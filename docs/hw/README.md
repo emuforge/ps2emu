@@ -5,7 +5,7 @@ emulates it, where its facts are from, and what is missing or not known. No part
 what the interfaces between the parts fix, and grows with its part.
 
 **ps2tek** is used at commit [`1c9166066c3ab9ad089a4d12088acaa9476df4b6`](https://github.com/psi-rockin/ps2tek/tree/1c9166066c3ab9ad089a4d12088acaa9476df4b6)
-(2022-01-27), for facts only, under the caveat in [`ATTRIBUTION.md`](../ATTRIBUTION.md#a-caveat-about-ps2tek).
+(2022-01-27), for facts only, under the caveat in [`ATTRIBUTION.md`](../../ATTRIBUTION.md#a-caveat-about-ps2tek).
 Section names in quotes on these pages are ps2tek's.
 
 - [The Emotion Engine](ee.md): the R5900 processor, its COP0 and COP1.

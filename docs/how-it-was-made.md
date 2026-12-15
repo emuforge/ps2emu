@@ -13,6 +13,7 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
 | Only publicly accessible documents; ps2tek for facts only, under the caveat in `ATTRIBUTION.md` (2026-12-15) | |
 | ps2autotests used, pinned by commit, outside the repository; ps2sdk only as the toolchain that builds them, not as a source (2026-12-15) | |
 | The place of each option in `docs/features.md` as proposed; WebAssembly decided after the interpreters are measured (2026-12-15) | |
+| Builds and `tools/check.sh` run in throwaway `rust:1.100.0` containers on an owner-approved build host, with capped CPU, memory and disk use; external test suites need a separate decision before running there (2026-12-15) | First `tools/check.sh` run on the interfaces, `Cargo.lock`, and the formatting and link fixes it found |
 
 ## How it was built, in order
 
@@ -22,6 +23,8 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
    the deadline and lazy catch-up, the EE's memory map, the bus device, the DMA handshake, the interrupt lines, the
    GIF's paths, one savestate section per crate with a layout test), [the architecture](architecture.md) and a
    page per part in [the hardware](hw/README.md), each value with its source or marked as not known. No part runs yet.
+   Verified with `tools/check.sh` (format, clippy, unit and savestate layout tests, `cargo-deny` and `forge-docs`)
+   and its generated `Cargo.lock`.
 
 ## Verification methods
 

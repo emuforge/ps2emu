@@ -138,7 +138,8 @@ pub const IO_BLOCKS: [(IoBlock, Span); 13] = [
 /// The I/O block of an offset in [`Region::Io`], and the offset in it.
 #[must_use]
 pub fn decode_io(offset: u32) -> Option<(IoBlock, u32)> {
-    let (block, span) = IO_BLOCKS.iter().copied().find(|&(_, span)| span.offset(offset).is_some())?;
+    let (block, span) =
+        IO_BLOCKS.iter().copied().find(|&(_, span)| span.offset(offset).is_some())?;
     let base = if block == IoBlock::Misc { 0xF000 } else { span.start };
     Some((block, offset - base))
 }
