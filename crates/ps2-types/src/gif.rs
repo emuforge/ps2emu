@@ -1,0 +1,38 @@
+//! The GIF's three paths to the GS, and what the GS takes from it.
+//!
+//! The GS is given register writes and image data by the GIF, never bus
+//! writes, except for its privileged registers, which are a
+//! [`crate::bus::Device`] at [`crate::map::Region::GsPrivileged`].
+
+use crate::Cycle;
+
+/// A way into the GIF (ps2tek, "Graphics Interface (GIF)").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum GifPath {
+    /// From VU1's `XGKICK`. The highest priority.
+    Path1 = 1,
+    /// From VIF1's `DIRECT` and `DIRECTHL`.
+    Path2 = 2,
+    /// From DMA channel 2. The lowest priority, and the only one with a FIFO
+    /// (16 quadwords).
+    Path3 = 3,
+}
+
+impl GifPath {
+    /// The paths, highest priority first.
+    pub const BY_PRIORITY: [Self; 3] = [Self::Path1, Self::Path2, Self::Path3];
+}
+
+/// What the GS takes from the GIF.
+pub trait GsInput {
+    /// A write to one of the GS's general registers, by its address (`0x00` to
+    /// `0x7F`), as the GIF makes it from a packed, reglist or A+D write.
+    fn write_reg(&mut self, reg: u8, value: u64, now: Cycle);
+    /// 64 bits of image data for a transfer into the GS's memory (`HWREG`, and
+    /// the GIF's image mode).
+    fn write_image(&mut self, value: u64, now: Cycle);
+    /// 64 bits of image data from the GS's memory, when the transfer goes the
+    /// other way (`BUSDIR`); `None` when there is none yet.
+    fn read_image(&mut self, now: Cycle) -> Option<u64>;
+}

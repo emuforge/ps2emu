@@ -1,0 +1,13 @@
+[package]
+name = "ps2-types"
+description = "What the PlayStation 2's parts share where they meet: time, the bus, DMA, interrupts and the GIF's paths."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

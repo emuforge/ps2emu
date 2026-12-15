@@ -15,6 +15,24 @@ homepage = "https://emuforge.org/emulators/ps2emu/"
 # Released as binaries from GitHub, not as crates.
 publish = false
 
+[workspace.dependencies]
+# What every emuforge emulator shares, pinned to one commit of emuforge/forge.
+forge-state = { git = "https://github.com/emuforge/forge", rev = "1c1def12f3047ab312e722f86f7682455c9c19b5" }
+ps2-types = { path = "crates/ps2-types" }
+ps2-ee = { path = "crates/ps2-ee" }
+ps2-bus = { path = "crates/ps2-bus" }
+ps2-vu = { path = "crates/ps2-vu" }
+ps2-vif = { path = "crates/ps2-vif" }
+ps2-gif = { path = "crates/ps2-gif" }
+ps2-gs = { path = "crates/ps2-gs" }
+ps2-ipu = { path = "crates/ps2-ipu" }
+ps2-iop = { path = "crates/ps2-iop" }
+ps2-sif = { path = "crates/ps2-sif" }
+ps2-spu2 = { path = "crates/ps2-spu2" }
+ps2-cdvd = { path = "crates/ps2-cdvd" }
+ps2-sio2 = { path = "crates/ps2-sio2" }
+ps2-bios = { path = "crates/ps2-bios" }
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"

@@ -10,11 +10,18 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
 | Our own implementation from scratch, with no base, under `MPL-2.0` (2026-12-15) | The survey of sources, tests and options, from licenses, READMEs and public documentation |
 | Our own BIOS, `ps2-bios`; the owner's own BIOS dumps only for comparison at the boundary, on the owner's machine | `ATTRIBUTION.md`, `ROADMAP.md`, `docs/features.md` and `docs/overview.md` |
 | Agents' training knowledge is not a source for hardware values or the BIOS | The milestone plan and the interfaces between the parts |
+| Only publicly accessible documents; ps2tek for facts only, under the caveat in `ATTRIBUTION.md` (2026-12-15) | |
+| ps2autotests used, pinned by commit, outside the repository; ps2sdk only as the toolchain that builds them, not as a source (2026-12-15) | |
+| The place of each option in `docs/features.md` as proposed; WebAssembly decided after the interpreters are measured (2026-12-15) | |
 
 ## How it was built, in order
 
 1. **The scaffold** (2026-12-15): `./harness new ps2emu ps2 "PlayStation 2" MPL-2.0`, then the license, the credits,
    the roadmap, the features and the overview, with no emulator code.
+2. **The interfaces** (2026-12-15): every crate, with the types between the parts (the time base and clock domains,
+   the deadline and lazy catch-up, the EE's memory map, the bus device, the DMA handshake, the interrupt lines, the
+   GIF's paths, one savestate section per crate with a layout test), [the architecture](architecture.md) and a
+   page per part in [the hardware](hw/README.md), each value with its source or marked as not known. No part runs yet.
 
 ## Verification methods
 

@@ -14,7 +14,7 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 |---|---|
 | One binary with standard wrapping: standalone, `--core` and the C API (`forge-c`) | planned |
 | libretro | planned, through forge's adapter for live cores (Vulkan through the front end's device; no rewind, run-ahead or netplay) |
-| WebAssembly | to be decided: the interpreters only, if a measurement shows that they are fast enough to be useful |
+| WebAssembly | to be decided by the owner after the interpreters are measured: the interpreters only, if they are fast enough to be useful |
 | A game from its file on the command line, and the base's options | planned |
 | The menu overlay, from forge: pause, savestates, controls, settings, reset and quit | planned |
 | Window and fullscreen, aspect ratio (4:3 and 16:9 as the game sets the output), integer scaling, VSync, frame rate on screen, screenshots | planned |
@@ -56,11 +56,11 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 
 Everything else is an
 [extra](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras):
-an optional crate that plugs in. There are none yet. These are the candidates from the options survey; the owner
-decides where each sits. A default-built extra is off by default, costs nothing while off, and is in standalone,
+an optional crate that plugs in. There are none yet. These are the candidates from the options survey, in the places the owner chose
+(2026-12-15). A default-built extra is off by default, costs nothing while off, and is in standalone,
 in WebAssembly where it is pure Rust, and in libretro unless RetroArch has it already.
 
-| Candidate | Proposed place |
+| Candidate | Place |
 |---|---|
 | Deinterlacing of the console's interlaced output (bob, blend, adaptive) | default-built extra |
 | Texture filtering beyond the console's own (forced bilinear or trilinear) | default-built extra |

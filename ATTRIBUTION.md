@@ -59,7 +59,8 @@ So:
 - Disassemblies, decompilations, listings or traces of the console's BIOS, of its disc and security controllers'
   firmware, and of games, and their bytes. Where a public document rests on one of these, that part is not used.
 - What an agent learned in its training, as a source for hardware values or for `ps2-bios`.
-- A community development kit (such as ps2sdk) as a source, until an owner decides it.
+- A community development kit (such as ps2sdk) as a source for facts. It may only build test programs, outside the
+  repository ([below](#documents-and-tests)); its use as a source would be asked of an owner again.
 - Tests with a license that does not allow their use here, in the repository or in a published build.
 
 ## What is ported
@@ -68,15 +69,16 @@ Nothing. ps2emu has no base and no ported part.
 
 ## Documents and tests
 
-Facts only are taken from documents. A test that is committed has a license that allows it. Rows marked *pending*
-wait for an owner's decision and are not used until then.
+Facts only are taken from documents. A test that is committed has a license that allows it. Only publicly accessible documents
+are used (owner decision, 2026-12-15), and each one is listed here before it is first used.
 
 | What | By | License | Used for |
 |---|---|---|---|
 | [ps2tek](https://psi-rockin.github.io/ps2tek/), at a commit named in `docs/hw/README.md` | psi-rockin and contributors | none stated: [see the caveat](#a-caveat-about-ps2tek) | the memory and I/O maps, the EE and its timers, interrupt controller and DMAC, the GIF, GS, VIF, VU and IPU, the I/O processor and its peripherals, and the SIF. Facts only |
 | The MIPS architecture manuals (MIPS III, MIPS IV) | MIPS Technologies | public documents | the instruction sets that the EE and the I/O processor share with other MIPS processors |
 | ECMA-119 (ISO 9660), ECMA-130 (CD-ROM), ECMA-267 (DVD-ROM) and ECMA-167 with OSTA UDF | Ecma International, OSTA | public standards | the discs' sectors and file systems |
-| ps2autotests | its authors | ISC, as its repository states (to be read in its `LICENSE.md` and pinned by commit) | *pending.* Test programs with expected results recorded on a console. Building them needs ps2sdk, which is a decision of its own. Their expected values are data, never proof |
+| ps2autotests | its authors | ISC, as its repository states (to be read in its `LICENSE.md` and pinned by commit) | allowed by an owner (2026-12-15), pinned by commit. Test programs with expected results recorded on a console, built and run from a folder outside the repository (`$PS2_TESTS`). Their expected values are data, never proof |
+| ps2sdk (ps2dev) | its authors | AFL-2.0 | the toolchain that builds the test programs above, outside the repository. Nothing of it is in ps2emu, and it is not a source for facts |
 | The console's own BIOS, from a dump that an owner made of their own console | | | **local comparison only,** through [forge-firmware](https://github.com/emuforge/forge/tree/main/crates/forge-firmware), watched only at its boundary, and never disassembled; none of its bytes are in the repository. No dump, name, hash or location is in this repository or any published page. The tool is a developer switch that is off by default, and results never come from it |
 | Owners' own game discs | | | local checks and sweeps only, on the owners' machines. No game is in the repository or any build |
 

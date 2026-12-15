@@ -1,0 +1,17 @@
+[package]
+name = "ps2-vu"
+description = "The two vector units, VU0 and VU1, with their memories."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-state.workspace = true
+ps2-types.workspace = true
