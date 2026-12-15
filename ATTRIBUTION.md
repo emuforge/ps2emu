@@ -1,0 +1,103 @@
+# Attribution
+
+**ps2emu is our own implementation, written from public documentation and tests,** and not a port of an
+emulator. It has no base. Our code is MPL-2.0 (`COPYING`). No part of it is ported from another project, and
+porting one would need a new decision by an owner, with its own entry below. It is not called a clean room:
+AI agents write it with a person, and what they learned in their training cannot be ruled out.
+[How it was made](docs/how-it-was-made.md) says how, and
+[the harness](https://github.com/emuforge/harness/blob/main/guides/from-scratch.md) has the general rules.
+
+It will rest on the research of many people. They have no part in ps2emu: please report its problems here, and not
+to them. If somebody is missing or something is wrong, please say so: that comes first.
+
+## The people whose research it rests on
+
+- **psi-rockin and the contributors of ps2tek,** for the PlayStation 2 technical reference that the hardware pages
+  will rest on most. [The caveat](#a-caveat-about-ps2tek) below is part of this entry.
+- **The authors of the test programs below,** once an owner allows each and its license is checked.
+- **MIPS Technologies,** for the public MIPS architecture manuals that the processors' instruction sets rest on.
+- **The standards bodies** whose public standards for discs and file systems are used below.
+
+## A caveat about ps2tek
+
+ps2tek is allowed here as a **documentation source, for facts only**, under this caveat, which is recorded before
+it is first used. What the document says of itself and its sources:
+
+- It says that it is "far from complete" and "usable as a reference for what information is documented", and
+  marks many registers as not known or needing more research.
+- It has **no license or copyright statement.** Nothing in it gives a right to copy its text.
+- It has no list of sources. **In a few places it names another emulator as where a value comes from,** and it
+  describes some logic as "used in emulators".
+- Some names in it are said to come from symbols left in games' own I/O processor modules, and some function names
+  are said to be made up.
+
+So:
+
+- **Only facts are taken.** No text, table or diagram is copied. A table that is in the hardware is made from a
+  published formula or measurement, or checked against a test.
+- **A value or a piece of logic that ps2tek says comes from an emulator is not used** as if it were the hardware's.
+  Where nothing else gives it, the code and `docs/status.md` mark it as resting on an emulator's description and not
+  on the hardware, and a test program or what games do has to check it, as
+  [the harness](https://github.com/emuforge/harness/blob/main/guides/from-scratch.md#sources) says. Where the document
+  only mentions in passing what an emulator does, that is not used.
+- **Its BIOS chapter** is used only for what games call and pass at the boundary, never as a description of the
+  original's code. `ps2-bios` rests on [what it rests on](#what-the-bios-rests-on).
+- Names that come from games' modules or are made up are not taken as the hardware's names. Our own names are used,
+  and a comment says which register or call they are.
+- It is used at one commit, which is named in `docs/hw/README.md` when it is first used.
+
+## Not used
+
+- The source of any other emulator of this console, in any language or form, whatever its license is. Other
+  emulators are run only as unmodified closed boxes, to compare their output with ours, and the hardware tests and
+  documentation decide when the two differ. Porting a part from a source whose license fits would need a new decision
+  by an owner.
+- **Any other project's BIOS replacement,** including open-source ones. The one that was considered says that another
+  emulator's source was consulted for it, which [the harness](https://github.com/emuforge/harness/blob/main/guides/firmware.md)
+  rules out as a source for ours whatever its license is. ps2emu's `ps2-bios` is our own.
+- Leaked or confidential documents, and the console maker's development kits, libraries and manuals.
+- Disassemblies, decompilations, listings or traces of the console's BIOS, of its disc and security controllers'
+  firmware, and of games, and their bytes. Where a public document rests on one of these, that part is not used.
+- What an agent learned in its training, as a source for hardware values or for `ps2-bios`.
+- A community development kit (such as ps2sdk) as a source, until an owner decides it.
+- Tests with a license that does not allow their use here, in the repository or in a published build.
+
+## What is ported
+
+Nothing. ps2emu has no base and no ported part.
+
+## Documents and tests
+
+Facts only are taken from documents. A test that is committed has a license that allows it. Rows marked *pending*
+wait for an owner's decision and are not used until then.
+
+| What | By | License | Used for |
+|---|---|---|---|
+| [ps2tek](https://psi-rockin.github.io/ps2tek/), at a commit named in `docs/hw/README.md` | psi-rockin and contributors | none stated: [see the caveat](#a-caveat-about-ps2tek) | the memory and I/O maps, the EE and its timers, interrupt controller and DMAC, the GIF, GS, VIF, VU and IPU, the I/O processor and its peripherals, and the SIF. Facts only |
+| The MIPS architecture manuals (MIPS III, MIPS IV) | MIPS Technologies | public documents | the instruction sets that the EE and the I/O processor share with other MIPS processors |
+| ECMA-119 (ISO 9660), ECMA-130 (CD-ROM), ECMA-267 (DVD-ROM) and ECMA-167 with OSTA UDF | Ecma International, OSTA | public standards | the discs' sectors and file systems |
+| ps2autotests | its authors | ISC, as its repository states (to be read in its `LICENSE.md` and pinned by commit) | *pending.* Test programs with expected results recorded on a console. Building them needs ps2sdk, which is a decision of its own. Their expected values are data, never proof |
+| The console's own BIOS, from a dump that an owner made of their own console | | | **local comparison only,** through [forge-firmware](https://github.com/emuforge/forge/tree/main/crates/forge-firmware), watched only at its boundary, and never disassembled; none of its bytes are in the repository. No dump, name, hash or location is in this repository or any published page. The tool is a developer switch that is off by default, and results never come from it |
+| Owners' own game discs | | | local checks and sweeps only, on the owners' machines. No game is in the repository or any build |
+
+## What the BIOS rests on
+
+`ps2-bios` (the EE kernel, the I/O processor's kernel and the `rom0:` modules that games load and call) is our own
+and rests on: public documents (above), and what games and tests are seen to do at the place where they meet it.
+The original BIOS is watched only at its boundary, from owners' own dumps, and never disassembled. None of its bytes
+are in the repository, and no value of it is allowed yet (each would be listed here when allowed). Each call goes in
+with a finding: the game or test that needs it, and what differed.
+
+## emuforge's own code that it reuses
+
+| What | From | License | Used for |
+|---|---|---|---|
+| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-c`, `forge-disc`, `forge-state`, `forge-firmware`, `forge-jit-memory` and others, listed as they are added) | emuforge | MPL-2.0 | the app, the C core API, discs, how state is saved, the firmware watch and executable JIT memory |
+| `ps1-r3000`, from [ps1emu](https://github.com/emuforge/ps1emu) | emuforge | MPL-2.0 | *planned:* the I/O processor's core, after it is moved into forge |
+
+## Crates that it is built with
+
+`cargo deny check` checks that the license of each is allowed (`deny.toml`).
+
+This software is based in part on the work of the Independent JPEG Group (through the `jpeg-encoder` crate, which writes
+screenshots).
