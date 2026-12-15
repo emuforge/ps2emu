@@ -1,0 +1,17 @@
+[package]
+name = "ps2-gif"
+description = "The GIF: its three paths to the GS and how one is chosen."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-state.workspace = true
+ps2-types.workspace = true

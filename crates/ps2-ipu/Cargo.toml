@@ -1,0 +1,17 @@
+[package]
+name = "ps2-ipu"
+description = "The image processing unit that decodes MPEG pictures."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-state.workspace = true
+ps2-types.workspace = true

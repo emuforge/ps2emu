@@ -1,0 +1,63 @@
+//! A device on a bus: reads and writes of 8 to 128 bits, each with its cost.
+//!
+//! Every part that answers on the Emotion Engine's bus is a [`Device`], given
+//! offsets from the start of its own region ([`crate::map`]). The bus itself is
+//! one too, with whole physical addresses, and the EE uses it through
+//! [`EeBus`]. The I/O processor's bus has the same shape, with its own map, and
+//! time is always counted in EE cycles on both.
+//!
+//! Each access says when it happens (`now`). A device that runs late
+//! ([`crate::sched::Timed`]) first catches up to `now` if what is read or
+//! written could depend on it, and only then answers: that is how a part can
+//! be left alone until somebody looks.
+
+use crate::Cycle;
+
+/// What an access costs, in EE cycles, on top of the instruction that made it.
+///
+/// Not known for most of the console: ps2tek gives a cache miss as at least
+/// four bus cycles and a main RAM access as about 40 EE cycles ("EE COP0
+/// Caches"), and nothing for the I/O registers. Each device's page in
+/// `docs/hw/` says which costs it uses and what they rest on; a timing test
+/// program run on a console would settle the rest.
+pub type Cost = u32;
+
+/// A part that answers reads and writes at offsets in its region.
+///
+/// An access is aligned to its size: the EE raises an address error for one
+/// that is not (MIPS IV manual, "Address Error Exception"), so a device never
+/// sees it. An offset that the device does not have is the device's to answer,
+/// and it logs it.
+pub trait Device {
+    /// Reads a byte.
+    fn read8(&mut self, offset: u32, now: Cycle) -> (u8, Cost);
+    /// Reads a halfword.
+    fn read16(&mut self, offset: u32, now: Cycle) -> (u16, Cost);
+    /// Reads a word.
+    fn read32(&mut self, offset: u32, now: Cycle) -> (u32, Cost);
+    /// Reads a doubleword.
+    fn read64(&mut self, offset: u32, now: Cycle) -> (u64, Cost);
+    /// Reads a quadword.
+    fn read128(&mut self, offset: u32, now: Cycle) -> (u128, Cost);
+    /// Writes a byte.
+    fn write8(&mut self, offset: u32, value: u8, now: Cycle) -> Cost;
+    /// Writes a halfword.
+    fn write16(&mut self, offset: u32, value: u16, now: Cycle) -> Cost;
+    /// Writes a word.
+    fn write32(&mut self, offset: u32, value: u32, now: Cycle) -> Cost;
+    /// Writes a doubleword.
+    fn write64(&mut self, offset: u32, value: u64, now: Cycle) -> Cost;
+    /// Writes a quadword.
+    fn write128(&mut self, offset: u32, value: u128, now: Cycle) -> Cost;
+}
+
+/// The Emotion Engine's bus as its processor sees it: a [`Device`] over the
+/// whole physical address space, and the scratchpad.
+///
+/// The scratchpad has no physical address ([`crate::map::SCRATCHPAD_VIRTUAL`]),
+/// and the DMAC reaches it too, so the bus owns it.
+pub trait EeBus: Device {
+    /// The scratchpad's bytes, with every DMA transfer that could change them
+    /// done up to `now`.
+    fn scratchpad(&mut self, now: Cycle) -> &mut [u8];
+}

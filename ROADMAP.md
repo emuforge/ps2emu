@@ -9,10 +9,11 @@ tests are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 
 0. **Decisions and scaffold.** *Decided* by the owner on 2026-12-15: from scratch under MPL-2.0, our own BIOS
    (`ps2-bios`), no console to measure on, the owner's own BIOS dumps for boundary comparison on the owner's machine
-   only. `./harness new ps2emu ps2 "PlayStation 2" MPL-2.0` was run on 2026-12-15. The first commit is the scaffold,
-   this file, `ATTRIBUTION.md`, `docs/features.md` and `docs/overview.md`, with no emulator code. *Open:* the sources
-   and tests in the owner's question card (ps2tek, ps2sdk, test programs) and where each option in `docs/features.md`
-   sits.
+   only; only publicly accessible documents, ps2tek under its caveat; ps2autotests pinned by commit, built with ps2sdk
+   outside the repository (ps2sdk is not a source); the options' places in `docs/features.md`. `./harness new ps2emu
+   ps2 "PlayStation 2" MPL-2.0` was run on 2026-12-15. The first commit is the scaffold, this file, `ATTRIBUTION.md`,
+   `docs/features.md` and `docs/overview.md`, with no emulator code. *Open:* WebAssembly, after the interpreters are
+   measured.
 1. **The interfaces first.** Every crate, empty, with the types that sit between the parts: the EE bus and its
    regions, the DMAC and its channels' handshake with each device, the SIF between EE and IOP, the GIF's three paths
    and the VIF, the interrupt lines, who owns the clock, what a call costs in time, how far one part may run ahead of

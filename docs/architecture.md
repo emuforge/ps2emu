@@ -1,12 +1,132 @@
 # Architecture
 
-How ps2emu is put together, and how its parts run and talk to each other. Nothing is
-built yet, so this only says what belongs here. Write each part with its code:
+How ps2emu is put together, and how its parts run and talk to each other. The crates and the types
+between them are there; the parts themselves are not built yet. What this page says of how they run is
+what those types fix, and each part's page in [the hardware](hw/README.md) says what it rests on.
 
-- **The parts:** the crates and the main files, and what each has.
-- **Time:** the console's clocks, which part leads, in which order the others run, and
-  when they have to catch up.
-- **How they talk:** for each pair of processors and chips, where they meet, such as
-  shared memory, ports, interrupts and DMA. Also who can stop or hold up whom.
-- **What runs late,** and why nothing can see that.
-- **Pictures, sound and savestates:** what the core gives a front end.
+## The parts
+
+Every crate is made before any part is built, so that one part's work never stops another's build. Each
+meets the others only through `ps2-types`.
+
+| Crate | What it has |
+|---|---|
+| `ps2-types` | What the parts share: the time base and clock domains, `Timed` and the deadline, the EE's physical map, the `Device` and `EeBus` traits, the DMA handshake, the interrupt lines, the GIF's paths and what the GS takes |
+| `ps2-ee` | The Emotion Engine's processor: the R5900 core, COP0 (exceptions, TLB, caches) and COP1 |
+| `ps2-bus` | The EE's bus: main RAM, the scratchpad, the DMAC, the interrupt controller and the timers |
+| `ps2-vu` | VU0 and VU1, with their code and data memories |
+| `ps2-vif` | VIF0 and VIF1 |
+| `ps2-gif` | The GIF: PATH1, PATH2 and PATH3, and which runs |
+| `ps2-gs` | The Graphics Synthesizer and its display controller |
+| `ps2-ipu` | The image processing unit |
+| `ps2-iop` | The I/O processor's RAM, DMA, interrupt controller and timers; its processor core is planned to be `ps1-r3000`, from ps1emu, once that is in forge |
+| `ps2-sif` | The SIF between the EE and the I/O processor |
+| `ps2-spu2` | SPU2, the sound processor |
+| `ps2-cdvd` | The CD and DVD drive |
+| `ps2-sio2` | SIO2: controllers, memory cards and the multitap |
+| `ps2-bios` | Our own BIOS: the EE kernel, the I/O processor's kernel and the `rom0:` modules |
+| `ps2emu-core` | The core: the order of the savestate's sections now; later the parts, the deadline and the emuforge interface |
+
+The app crates (`apps/ps2emu`, and `apps/ps2emu-core`, which exports `forge-c` as the PS2 is a live core)
+come with the milestone that makes them.
+
+## Time
+
+**The Emotion Engine's cycle is the one time base** (`Cycle`, EE cycles since power-on). Every other clock is
+a domain with a fixed ratio to it, and a part in another domain works out its own cycles from the EE's when it
+catches up, so no clock can drift. Time is counted in EE cycles everywhere, on the I/O processor's side too.
+
+| Clock | Rate | EE cycles to its own | Source |
+|---|---|---|---|
+| Emotion Engine, VU0 and VU1 | 294.912 MHz | 1 to 1 | ps2tek, "EE Architecture", "VU Architecture" |
+| The EE's bus and DMAC | half the EE's | 2 to 1 | ps2tek, "DMA Controller (DMAC)" (one quadword per bus cycle, at half the EE's clock) and "EE Timers" (about 147 MHz) |
+| I/O processor, the console's own mode | 36.864 MHz | 8 to 1 | ps2tek, "CDVD Reads and Seeks" (`IOP_CLOCK`); the ratio is worked out from the two clocks |
+| I/O processor, PlayStation mode | 33.8688 MHz | 1280 to 147 | ps2tek, "BIOS PlayStation Compatibility"; the ratio is worked out |
+| SPU2's samples | 48 kHz; 44.1 kHz in PlayStation mode | 6144 to 1; 327,680 to 49 | ps2tek, "BIOS PlayStation Compatibility"; the ratios are worked out |
+| A video line | 9370 bus cycles in NTSC, 9436 in PAL | 18,740 and 18,872 to 1 | ps2tek, "EE Timers" |
+| A frame | 262 lines in NTSC (240 out of blank, 22 in it), 312 in PAL (286 and 26) | | ps2tek, "EE Timers" |
+| The GS | not known: ps2tek gives only a fill rate | | a test program that times drawing would settle it |
+
+### Which part leads, and when the others run
+
+- **The Emotion Engine leads.** It runs instruction after instruction and compares its time with **one number,
+  the deadline**: the earliest next event of all the other parts. It never asks any part anything in its loop.
+- **Every other part is `Timed`.** It says when it could next be seen by another part or raise an interrupt
+  (`next_event`), which may be too early but is never too late, and runs over many cycles in one call
+  (`catch_up(to)`). A part that has nothing to do until somebody writes to it says `NEVER`.
+- **At the deadline,** the core catches up each part whose next event has come, in the order of the
+  savestate's sections, and gathers the earliest next event again.
+- **When the EE reads or writes a part,** the access carries its time, and the part first catches itself up to
+  it if the answer could depend on that. A write that gives a part an earlier next event moves the deadline
+  earlier (`Deadline::earlier`).
+- **Nobody catches a part up in every instruction.** Only what reads it back needs it: a status read, a
+  register that changes what it does, the deadline.
+- **Lazy and step by step give the same state.** Each part has a test that runs it both ways and compares
+  (`lazy_matches_stepped`).
+
+### What runs late, and what can see it
+
+- **Lazy parts** (the DMAC, the timers, the VIFs, the GIF, the GS, the IPU, the SIF, SPU2, the drive and SIO2)
+  are behind the EE between deadlines. Nothing can see that: everything that could see them is either a
+  deadline, when they catch up first, or an access, which makes them catch up first.
+- **The other processors, the I/O processor and the vector units in micro mode, run in slices.** A processor's
+  next instruction could change what the EE sees at any time, so it cannot give an exact next event without
+  being run. Each is caught up when the EE touches what it shares with it (the SIF's registers, the I/O
+  processor's RAM, a vector unit's memory or registers), and at least once per slice. **What one of them does
+  to another part is seen at most one slice late.** This is the one place where the design is not exact. How
+  short a slice has to be is **not known**: ps2autotests' SIF and VU tests and games will settle it, and the
+  value goes here with the test that set it.
+
+### Who can hold up whom
+
+- A **DMA channel** is held up by its peer: the peer says how many quadwords (or, on the I/O processor's side,
+  words) it took or gave, and a full FIFO takes fewer. The DMAC asks again when the peer's DMA request is up.
+- The **GIF** holds up a path while another one runs: PATH1 before PATH2 before PATH3, and a running path is
+  never taken over. A masked PATH3 waits with its data in its FIFO.
+- **VIF1's `DIRECTHL`** waits while PATH3 is in image mode (ps2tek, "VIF Commands").
+- How the DMAC shares the bus with the EE (`D_CTRL`'s cycle stealing and release cycle) is **not known** beyond
+  the registers ps2tek names; a timing test program would settle it.
+
+## How they talk
+
+| Between | Where they meet |
+|---|---|
+| EE and every device on its bus | `EeBus` and `Device`: reads and writes of 8 to 128 bits at an offset in the device's region, each with its cost in EE cycles |
+| EE and the scratchpad | through its virtual map only; the bus owns the scratchpad, as the DMAC reaches it too (`EeBus::scratchpad`) |
+| DMAC and VIF0, VIF1, GIF, IPU, SIF, scratchpad | `DmaPeer`: `dreq`, `transfer_qwords`, `end`; channels 0 to 9 |
+| I/O processor's DMA and SIF, drive, SPU2, SIO2 | `IopDmaPeer`: the same handshake in 32-bit words; channels 0 to 12 |
+| EE and I/O processor | the SIF: its FIFOs, with the EE's channels 5, 6 and 7 at one end and the I/O processor's 9, 10 and 2 at the other, its mailbox registers at the same offsets on both buses, and the EE's view of the I/O processor's RAM at 1C000000h |
+| VIF0 and VU0, VIF1 and VU1 | the VIF writes the unit's memories and starts its programs |
+| VU1, VIF1, DMAC and the GIF | PATH1 (`XGKICK`), PATH2 (`DIRECT`, `DIRECTHL`) and PATH3 (channel 2) |
+| GIF and GS | `GsInput`: register writes, and image data either way; never bus writes |
+| EE and the GS | the GS's privileged registers, a `Device` at 12000000h |
+| Every part and the interrupt controllers | `Lines`: a part raises a line, and the controller takes the raised lines when it catches up. On the EE, the controller drives INT0 and the DMAC drives INT1 |
+| The GS's display controller and the timers | the video lines and the vertical blank, by the timing above |
+
+## Pictures, sound and savestates
+
+The core will give a front end a picture per frame from the GS's display controller and SPU2's samples at
+48 kHz, through forge's interface; nothing of that is built yet.
+
+**Savestates** use forge's `forge-state`. Each crate with state has **one section with a version**, saved in
+this order, and its state is plain data: numbers, arrays and byte sequences, no pointers or handles. A test in
+each crate pins the section's layout (`the_saved_layout_of_..._is_pinned`).
+
+| Order | Tag | Version | Crate | What is in it now |
+|---|---|---|---|---|
+| 1 | `PS2 ` | 1 | `ps2emu-core` | the time |
+| 2 | `EE  ` | 1 | `ps2-ee` | the program counter |
+| 3 | `EBUS` | 1 | `ps2-bus` | its time, main RAM, the scratchpad, the interrupt controller, the DMAC and its ten channels, the four timers |
+| 4 | `VU  ` | 1 | `ps2-vu` | each unit's time and memories |
+| 5 | `VIF ` | 1 | `ps2-vif` | each VIF's time and status |
+| 6 | `GIF ` | 1 | `ps2-gif` | its time, its registers and which path runs |
+| 7 | `GS  ` | 1 | `ps2-gs` | its time, its memory and its privileged registers |
+| 8 | `IPU ` | 1 | `ps2-ipu` | its time and registers |
+| 9 | `SIF ` | 1 | `ps2-sif` | its time and registers |
+| 10 | `IOP ` | 1 | `ps2-iop` | its time, RAM, interrupt controller, DMA and timers |
+| 11 | `SPU2` | 1 | `ps2-spu2` | its time and sound memory |
+| 12 | `CDVD` | 1 | `ps2-cdvd` | its time and registers |
+| 13 | `SIO2` | 1 | `ps2-sio2` | its time and registers |
+
+`ps2-bios` has no section: what it keeps is in the processors' RAM. The rest of each part's state is added to
+its section as the part is built; [savestates](savestates.md) says how a section changes.

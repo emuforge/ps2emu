@@ -5,8 +5,8 @@ on ps2emu belongs in its compatibility database on emuforge.org, and never here.
 
 ## The console
 
-Nothing runs yet. Replace this with a table of each hardware subsystem (CPU, video, sound,
-cartridges/discs, input, built-in BIOS/firmware, savestates) and its current state.
+Nothing runs yet. Every part has its crate, with the types it shares with the others and its savestate
+section ([architecture](architecture.md)); no part is built.
 
 ## The app
 
@@ -25,5 +25,7 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 ## Known gaps and guesses
 
-List hardware behaviors that are simplified, unmeasured, or guessed, and point to where each is
-documented in `docs/hw/`.
+- **The other processors run in slices:** what the I/O processor or a vector unit in micro mode does to another
+  part is seen at most one slice late, and the slice's length is not known yet
+  ([architecture](architecture.md#what-runs-late-and-what-can-see-it)).
+- Each page in [the hardware](hw/README.md) lists what is not known for its part.
