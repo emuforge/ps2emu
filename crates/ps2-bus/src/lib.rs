@@ -8,84 +8,79 @@
 //! lines through [`ps2_types::irq::Lines`]; the controller drives the EE's
 //! INT0 and the DMAC its INT1.
 //!
-//! Not built yet: only the state that other parts and the savestate rely on
-//! is here. The registers are ps2tek's ("DMAC I/O", "EE Timers", "EE Interrupt
-//! Controller (INTC)").
+//! All register addresses, bit layouts and timings rest on ps2tek ("Memory
+//! Map", "I/O Maps", "EE Timers", "DMA Controller (DMAC)", "DMAC I/O",
+//! "DMAC Chain Mode", "DMAC MFIFO", "DMAC Interrupts", "EE Interrupt
+//! Controller (INTC)"), used under the caveat in `ATTRIBUTION.md`.
+//!
+//! Not known:
+//! - Access costs in EE cycles for I/O registers and cached vs uncached memory
+//!   (`ps2_types::bus::Cost`); ps2tek gives about 40 EE cycles for an uncached
+//!   main RAM access ("EE COP0 Caches") and nothing for I/O. Zero extra cycles
+//!   are returned by the bus here until timing tests settle exact uncached RAM
+//!   and I/O wait costs (`ps2-ee` models cache-miss fills separately).
+//! - What answers in address-space gaps, and whether regions mirror beyond
+//!   their documented sizes; unmapped reads return 0 and writes are ignored.
+//! - `MCH_DRD` (1000F430h) and `MCH_RICM` (1000F440h): ps2tek's RDRAM set-up
+//!   section describes emulator logic and is not used; both wait on a hardware
+//!   test.
 #![forbid(unsafe_code)]
 
+pub mod dmac;
+pub mod intc;
+pub mod timer;
+
+#[cfg(test)]
+mod tests;
+
+pub use dmac::{Channel, DmaPeers, Dmac, NoPeers, RAM_LEN};
+pub use timer::Timer;
+
 use forge_state::{StateIo, state_struct};
+use ps2_types::Cycle;
+use ps2_types::bus::{Cost, Device, EeBus};
+use ps2_types::dma::EeChannel;
+use ps2_types::irq::{EeIrq, Lines};
+use ps2_types::map::{self, IoBlock, Region};
+use ps2_types::sched::Timed;
 
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"EBUS";
 /// The savestate section's version.
 pub const VERSION: u32 = 1;
 
-/// A DMA channel's registers (ps2tek, "DMAC I/O"). `ASR0` and `ASR1` are used
-/// by VIF0, VIF1 and the GIF only, and `SADR` by the scratchpad's channels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Channel {
-    /// `Dn_CHCR`, at +00h.
-    pub chcr: u32,
-    /// `Dn_MADR`, at +10h.
-    pub madr: u32,
-    /// `Dn_QWC`, at +20h.
-    pub qwc: u32,
-    /// `Dn_TADR`, at +30h.
-    pub tadr: u32,
-    /// `Dn_ASR0`, at +40h.
-    pub asr0: u32,
-    /// `Dn_ASR1`, at +50h.
-    pub asr1: u32,
-    /// `Dn_SADR`, at +80h.
-    pub sadr: u32,
-}
+/// Size of the scratchpad in bytes: 16 KB (ps2tek, "Memory Map").
+pub const SCRATCHPAD_LEN: usize = map::SCRATCHPAD_LEN as usize;
 
-state_struct!(Channel { chcr, madr, qwc, tadr, asr0, asr1, sadr });
+/// Size of the BIOS ROM in bytes: 4 MB (ps2tek, "Memory Map").
+pub const ROM_LEN: usize = 4 << 20;
 
-/// The DMAC's own registers (ps2tek, "DMAC I/O").
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Dmac {
-    /// `D_CTRL`, at 1000E000h.
-    pub ctrl: u32,
-    /// `D_STAT`, at 1000E010h.
-    pub stat: u32,
-    /// `D_PCR`, at 1000E020h.
-    pub pcr: u32,
-    /// `D_SQWC`, at 1000E030h.
-    pub sqwc: u32,
-    /// `D_RBSR`, at 1000E040h.
-    pub rbsr: u32,
-    /// `D_RBOR`, at 1000E050h.
-    pub rbor: u32,
-    /// `D_STADR`, at 1000E060h.
-    pub stadr: u32,
-    /// What `D_ENABLER` (1000F520h) reads and `D_ENABLEW` (1000F590h) writes.
-    pub enable: u32,
-}
+/// Offset of `KPUTCHAR` in [`IoBlock::Misc`] (1000F180h; ps2tek, "I/O Maps").
+pub const KPUTCHAR_OFFSET: u32 = 0x180;
+/// Offset of `MCH_DRD` in [`IoBlock::Misc`] (1000F430h; ps2tek, "I/O Maps").
+pub const MCH_DRD_OFFSET: u32 = 0x430;
+/// Offset of `MCH_RICM` in [`IoBlock::Misc`] (1000F440h; ps2tek, "I/O Maps").
+pub const MCH_RICM_OFFSET: u32 = 0x440;
+/// Offset of `D_ENABLER` in [`IoBlock::Misc`] (1000F520h; ps2tek, "I/O Maps").
+pub const D_ENABLER_OFFSET: u32 = 0x520;
+/// Offset of `D_ENABLEW` in [`IoBlock::Misc`] (1000F590h; ps2tek, "I/O Maps").
+pub const D_ENABLEW_OFFSET: u32 = 0x590;
 
-state_struct!(Dmac { ctrl, stat, pcr, sqwc, rbsr, rbor, stadr, enable });
+/// Fixed capacity of the non-allocating `KPUTCHAR` capture buffer.
+const KPUTCHAR_CAP: usize = 256;
 
-/// One of the four timers (ps2tek, "EE Timers"). `HOLD` is there on timers 0
-/// and 1 only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Timer {
-    /// `Tn_COUNT`, at +00h.
-    pub count: u32,
-    /// `Tn_MODE`, at +10h.
-    pub mode: u32,
-    /// `Tn_COMP`, at +20h.
-    pub comp: u32,
-    /// `Tn_HOLD`, at +30h.
-    pub hold: u32,
-}
-
-state_struct!(Timer { count, mode, comp, hold });
+/// Extra bus cost returned for memory and I/O accesses.
+///
+/// Not known for I/O registers; ps2tek ("EE COP0 Caches") notes roughly 40 EE
+/// cycles for an uncached main RAM access. Exact uncached RAM and I/O access
+/// wait costs await timing tests (`ps2-ee` models cache-miss fills separately).
+const ACCESS_COST: Cost = 0;
 
 /// The bus and what it holds.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bus {
     /// The cycle that the DMAC and timers have caught up to.
-    pub at: u64,
+    pub at: Cycle,
     /// Main RAM, 32 MB.
     pub ram: Vec<u8>,
     /// The scratchpad, 16 KB.
@@ -94,38 +89,583 @@ pub struct Bus {
     pub intc_stat: u32,
     /// `INTC_MASK`.
     pub intc_mask: u32,
-    /// Lines raised since the controller last took them ([`ps2_types::irq::Lines`]).
+    /// Lines raised since the controller last took them ([`Lines`]).
     pub raised: u32,
     /// The DMAC's own registers.
     pub dmac: Dmac,
-    /// The ten channels, by number ([`ps2_types::dma::EeChannel`]).
+    /// The ten channels, by number ([`EeChannel`]).
     pub channels: [Channel; 10],
     /// The four timers.
     pub timers: [Timer; 4],
+    /// Whether scanline and VBLANK timings use PAL (`true`) or NTSC (`false`).
+    pub pal: bool,
     /// The BIOS ROM, 4 MB: `ps2-bios`'s, and never saved, as it never changes.
     pub rom: Vec<u8>,
+    /// Fixed non-allocating buffer capturing bytes written to `KPUTCHAR`.
+    kputchar_buf: [u8; KPUTCHAR_CAP],
+    /// Number of valid bytes in `kputchar_buf`.
+    kputchar_len: u16,
 }
 
-state_struct!(
-    Bus { at, ram, scratchpad, intc_stat, intc_mask, raised, dmac, channels, timers } skip { rom }
-);
-
-impl Bus {
-    /// Saves or loads the bus's section.
-    pub fn state_section(&mut self, io: &mut StateIo) {
-        io.section(SECTION, VERSION, |io, _version| io.io(self));
+impl Default for Bus {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            ram: Vec::new(),
+            scratchpad: Vec::new(),
+            intc_stat: 0,
+            intc_mask: 0,
+            raised: 0,
+            dmac: Dmac::default(),
+            channels: [Channel::default(); 10],
+            timers: [Timer::default(); 4],
+            pal: false,
+            rom: Vec::new(),
+            kputchar_buf: [0; KPUTCHAR_CAP],
+            kputchar_len: 0,
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+state_struct!(
+    Bus { at, ram, scratchpad, intc_stat, intc_mask, raised, dmac, channels, timers, pal }
+    skip { rom, kputchar_buf, kputchar_len }
+);
 
-    #[test]
-    fn the_saved_layout_of_the_bus_is_pinned() {
-        let mut io = StateIo::probe();
-        Bus::default().state_section(&mut io);
-        let words = 3 + 8 + 10 * 7 + 4 * 4;
-        assert_eq!(io.shape(), format!("EBUSv1{{8,seq(1,)seq(1,){}}}", "4,".repeat(words)));
+impl Bus {
+    /// Creates a powered-on bus with 32 MB main RAM filled with `ram_fill`,
+    /// 16 KB zeroed scratchpad, 4 MB zeroed ROM, and `D_ENABLER` set to the
+    /// documented boot value (`0x1201`; ps2tek, "DMAC I/O").
+    #[must_use]
+    pub fn new(ram_fill: u8, pal: bool) -> Self {
+        let mut bus = Self {
+            ram: vec![ram_fill; RAM_LEN],
+            scratchpad: vec![0; SCRATCHPAD_LEN],
+            rom: vec![0; ROM_LEN],
+            pal,
+            ..Self::default()
+        };
+        bus.dmac.enable = dmac::D_ENABLER_BOOT;
+        bus
+    }
+
+    /// Resets the bus without reallocating RAM, scratchpad, or ROM buffers.
+    pub fn reset(&mut self, ram_fill: u8) {
+        self.at = 0;
+        self.ram.fill(ram_fill);
+        self.scratchpad.fill(0);
+        self.intc_stat = 0;
+        self.intc_mask = 0;
+        self.raised = 0;
+        self.dmac = Dmac { enable: dmac::D_ENABLER_BOOT, ..Dmac::default() };
+        self.channels = [Channel::default(); 10];
+        self.timers = [Timer::default(); 4];
+        self.kputchar_buf.fill(0);
+        self.kputchar_len = 0;
+    }
+
+    /// Copies BIOS ROM bytes into the 4 MB ROM buffer (zero-padding any tail).
+    pub fn load_rom(&mut self, data: &[u8]) {
+        if self.rom.len() != ROM_LEN {
+            self.rom.resize(ROM_LEN, 0);
+        }
+        let n = data.len().min(ROM_LEN);
+        self.rom[..n].copy_from_slice(&data[..n]);
+        self.rom[n..].fill(0);
+    }
+
+    /// Bytes written to `KPUTCHAR` (1000F180h) since the last clear.
+    #[must_use]
+    pub fn kputchar_output(&self) -> &[u8] {
+        &self.kputchar_buf[..usize::from(self.kputchar_len)]
+    }
+
+    /// Clears the `KPUTCHAR` capture buffer without allocating.
+    pub fn clear_kputchar(&mut self) {
+        self.kputchar_buf.fill(0);
+        self.kputchar_len = 0;
+    }
+
+    /// Saves or loads the bus's section, rejecting invalid RAM or scratchpad
+    /// sizes on load so the core cannot panic on corrupted states.
+    pub fn state_section(&mut self, io: &mut StateIo) {
+        io.section(SECTION, VERSION, |io, _version| {
+            io.io(self);
+            if io.loading() && io.failed().is_none() {
+                self.clear_kputchar();
+                if self.ram.len() != RAM_LEN {
+                    io.fail(format!("EBUS ram length {} is not {RAM_LEN}", self.ram.len()));
+                } else if self.scratchpad.len() != SCRATCHPAD_LEN {
+                    io.fail(format!(
+                        "EBUS scratchpad length {} is not {SCRATCHPAD_LEN}",
+                        self.scratchpad.len()
+                    ));
+                }
+            }
+        });
+    }
+
+    /// Whether the interrupt controller asserts INT0 to the EE.
+    #[must_use]
+    pub const fn int0_asserted(&self) -> bool {
+        intc::int0_asserted(self.intc_stat, self.intc_mask, self.raised)
+    }
+
+    /// Whether the DMAC asserts INT1 to the EE.
+    #[must_use]
+    pub const fn int1_asserted(&self) -> bool {
+        self.dmac.int1_asserted()
+    }
+
+    /// Current value of COP0 condition line `CPCOND0` driven by `D_PCR` and `D_STAT`.
+    #[must_use]
+    pub const fn cpcond0(&self) -> bool {
+        self.dmac.cpcond0()
+    }
+
+    /// Whether the DMAC is enabled and at least one channel has `CHCR.STR` set.
+    #[must_use]
+    pub fn any_dma_active(&self) -> bool {
+        self.dmac.enabled() && self.channels.iter().any(Channel::active)
+    }
+
+    /// Whether the DMAC is enabled and at least one channel is currently
+    /// runnable (active, permitted by `D_PCR`, and not stalled on `dreq` or
+    /// MFIFO empty).
+    #[must_use]
+    pub fn any_dma_runnable(&self) -> bool {
+        self.dmac.enabled() && dmac::has_runnable_channel(&self.dmac, &self.channels)
+    }
+
+    /// Clears `waiting_dreq` on `ch` at `now` so the DMAC will re-query its
+    /// peer, catching up to `now` first so idle time before the wakeup is
+    /// never credited to the waking channel.
+    pub fn wake_dma_channel(&mut self, ch: EeChannel, now: Cycle, peers: &mut dyn DmaPeers) {
+        let state = &self.channels[ch as usize];
+        if state.active() && state.waiting_dreq && now > self.at {
+            self.catch_up_with_peers(now, peers);
+        }
+        dmac::wake_channel(&mut self.channels, ch);
+    }
+
+    /// Re-queries `dreq(now)` for every active external channel waiting on its
+    /// peer, catching up to `now` before clearing `waiting_dreq` so idle time
+    /// before the wakeup is never retroactively granted as DMA bandwidth.
+    ///
+    /// Returns `true` if any channel was woken.
+    pub fn poll_dma_peers(&mut self, now: Cycle, peers: &mut dyn DmaPeers) -> bool {
+        let ready = dmac::ready_waiting_mask(&self.channels, now, peers);
+        if ready == 0 {
+            return false;
+        }
+        if now > self.at {
+            self.catch_up_with_peers(now, peers);
+        }
+        dmac::wake_channel_mask(&mut self.channels, ready)
+    }
+
+    /// Raises one EE interrupt line at `now`, latching `T0_HOLD` and `T1_HOLD`
+    /// if the line is [`EeIrq::Sbus`] (ps2tek, "EE Timers").
+    pub fn raise_irq(&mut self, line: EeIrq, now: Cycle) {
+        self.raise_irq_with_peers(line, now, &mut NoPeers);
+    }
+
+    /// Raises one EE interrupt line at `now`, catching up with `peers` before
+    /// latching `T0_HOLD` and `T1_HOLD` when `line` is [`EeIrq::Sbus`].
+    pub fn raise_irq_with_peers(&mut self, line: EeIrq, now: Cycle, peers: &mut dyn DmaPeers) {
+        if line == EeIrq::Sbus {
+            self.catch_up_with_peers(now, peers);
+            self.timers[0].latch_hold();
+            self.timers[1].latch_hold();
+        }
+        intc::raise_line(&mut self.raised, line);
+        intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
+    }
+
+    /// Takes all raised EE lines from `lines` at `now`, latching `T0_HOLD` and
+    /// `T1_HOLD` if [`EeIrq::Sbus`] was raised.
+    pub fn absorb_lines(&mut self, lines: &mut Lines, now: Cycle) {
+        self.absorb_lines_with_peers(lines, now, &mut NoPeers);
+    }
+
+    /// Takes all raised EE lines from `lines` at `now`, catching up with `peers`
+    /// before latching `T0_HOLD` and `T1_HOLD` if [`EeIrq::Sbus`] was raised.
+    pub fn absorb_lines_with_peers(
+        &mut self,
+        lines: &mut Lines,
+        now: Cycle,
+        peers: &mut dyn DmaPeers,
+    ) {
+        let taken = intc::take_lines(&mut self.raised, lines);
+        if (taken & (1 << (EeIrq::Sbus as u32))) != 0 {
+            self.catch_up_with_peers(now, peers);
+            self.timers[0].latch_hold();
+            self.timers[1].latch_hold();
+        }
+        intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
+    }
+
+    /// Catches up timers and DMAC to `to` using `peers` for external DMA channels.
+    pub fn catch_up_with_peers(&mut self, to: Cycle, peers: &mut dyn DmaPeers) {
+        let sbus_bit = 1u32 << (EeIrq::Sbus as u32);
+        let sbus_pending = (self.raised & sbus_bit) != 0;
+
+        if to > self.at {
+            let from = self.at;
+            for (i, t) in self.timers.iter_mut().enumerate() {
+                t.advance(from, to, self.pal, timer::TIMER_IRQS[i], &mut self.raised);
+            }
+            if sbus_pending {
+                self.timers[0].latch_hold();
+                self.timers[1].latch_hold();
+            }
+            dmac::advance(
+                &mut self.dmac,
+                &mut self.channels,
+                &mut self.ram,
+                &mut self.scratchpad,
+                from,
+                to,
+                peers,
+            );
+            self.at = to;
+        } else if sbus_pending {
+            self.timers[0].latch_hold();
+            self.timers[1].latch_hold();
+        }
+
+        intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
+    }
+
+    /// Returns the scratchpad slice after catching up any runnable DMA to `now`.
+    pub fn scratchpad_with_peers(&mut self, now: Cycle, peers: &mut dyn DmaPeers) -> &mut [u8] {
+        if self.any_dma_runnable() && now > self.at {
+            self.catch_up_with_peers(now, peers);
+        }
+        &mut self.scratchpad
+    }
+
+    /// Reads `N` little-endian bytes from main RAM at `offset`, catching up
+    /// runnable DMA first.
+    #[must_use]
+    pub fn read_ram_with_peers<const N: usize>(
+        &mut self,
+        offset: u32,
+        now: Cycle,
+        peers: &mut dyn DmaPeers,
+    ) -> ([u8; N], Cost) {
+        if self.any_dma_runnable() && now > self.at {
+            self.catch_up_with_peers(now, peers);
+        }
+        let mut out = [0u8; N];
+        let off = offset as usize;
+        if let Some(slice) = self.ram.get(off..off + N) {
+            out.copy_from_slice(slice);
+        }
+        (out, ACCESS_COST)
+    }
+
+    /// Writes `N` little-endian bytes to main RAM at `offset`, catching up
+    /// runnable DMA first.
+    pub fn write_ram_with_peers<const N: usize>(
+        &mut self,
+        offset: u32,
+        bytes: [u8; N],
+        now: Cycle,
+        peers: &mut dyn DmaPeers,
+    ) -> Cost {
+        if self.any_dma_runnable() && now > self.at {
+            self.catch_up_with_peers(now, peers);
+        }
+        let off = offset as usize;
+        if let Some(slice) = self.ram.get_mut(off..off + N) {
+            slice.copy_from_slice(&bytes);
+        }
+        ACCESS_COST
+    }
+
+    /// Reads `N` little-endian bytes from the read-only BIOS ROM at `offset`.
+    #[must_use]
+    pub fn read_rom<const N: usize>(&self, offset: u32) -> ([u8; N], Cost) {
+        let mut out = [0u8; N];
+        let off = offset as usize;
+        if let Some(slice) = self.rom.get(off..off + N) {
+            out.copy_from_slice(slice);
+        }
+        (out, ACCESS_COST)
+    }
+
+    /// Reads a bus-owned I/O register (`Timers`, `DmacChannels`, `Dmac`,
+    /// `Intc`, or `Misc`) of width `width` bytes (1, 2, 4, 8, or 16).
+    ///
+    /// Returns `None` for I/O blocks owned by sibling crates (`Ipu`, `Gif`,
+    /// `Vif0`, `Vif1`, `GifFifo`, `IpuFifo`, `Sif`).
+    pub fn read_local_io(
+        &mut self,
+        block: IoBlock,
+        offset: u32,
+        width: u8,
+        now: Cycle,
+        peers: &mut dyn DmaPeers,
+    ) -> Option<(u128, Cost)> {
+        let aligned = offset & !3;
+        let shift = (offset & 3) * 8;
+        let word = match block {
+            IoBlock::Timers => {
+                self.catch_up_with_peers(now, peers);
+                let idx = (aligned / timer::TIMER_STRIDE) as usize;
+                let reg = aligned % timer::TIMER_STRIDE;
+                self.timers.get(idx).map_or(0, |t| t.read32(reg, idx < 2))
+            }
+            IoBlock::DmacChannels => {
+                self.catch_up_with_peers(now, peers);
+                if let Some((ch, reg)) = dmac::decode_channel(aligned) {
+                    dmac::read_channel(ch, &self.channels[ch as usize], reg)
+                } else {
+                    0
+                }
+            }
+            IoBlock::Dmac => {
+                self.catch_up_with_peers(now, peers);
+                self.dmac.read32(aligned)
+            }
+            IoBlock::Intc => {
+                self.catch_up_with_peers(now, peers);
+                intc::read32(self.intc_stat, self.intc_mask, aligned)
+            }
+            IoBlock::Misc => match aligned {
+                D_ENABLER_OFFSET => {
+                    self.catch_up_with_peers(now, peers);
+                    self.dmac.enable
+                }
+                // KPUTCHAR (write-only), D_ENABLEW (write-only), MCH_DRD/MCH_RICM
+                // (not known), and undocumented offsets all read as 0.
+                _ => 0,
+            },
+            _ => return None,
+        };
+
+        let val = match width {
+            1 => u128::from((word >> shift) & 0xFF),
+            2 => u128::from((word >> shift) & 0xFFFF),
+            _ => u128::from(word),
+        };
+        Some((val, ACCESS_COST))
+    }
+
+    /// Writes a bus-owned I/O register (`Timers`, `DmacChannels`, `Dmac`,
+    /// `Intc`, or `Misc`) of width `width` bytes (1, 2, 4, 8, or 16).
+    ///
+    /// Returns `None` for I/O blocks owned by sibling crates. Sub-word writes
+    /// preserve untouched bytes on read/write registers while keeping untouched
+    /// write-1-to-clear and write-1-to-toggle bits zero so they have no effect.
+    pub fn write_local_io(
+        &mut self,
+        block: IoBlock,
+        offset: u32,
+        width: u8,
+        value: u128,
+        now: Cycle,
+        peers: &mut dyn DmaPeers,
+    ) -> Option<Cost> {
+        let aligned = offset & !3;
+        let shift = (offset & 3) * 8;
+        let low32 = value as u32;
+        let lane_mask: u32 = match width {
+            1 => 0xFF << shift,
+            2 => 0xFFFF << shift,
+            _ => 0xFFFF_FFFF,
+        };
+        let shifted = if width < 4 { (low32 << shift) & lane_mask } else { low32 };
+
+        match block {
+            IoBlock::Timers => {
+                self.catch_up_with_peers(now, peers);
+                let idx = (aligned / timer::TIMER_STRIDE) as usize;
+                let reg = aligned % timer::TIMER_STRIDE;
+                if let Some(t) = self.timers.get_mut(idx) {
+                    let has_hold = idx < 2;
+                    let merged = if width >= 4 {
+                        low32
+                    } else if reg == timer::MODE_OFFSET {
+                        // Config bits (0..=9) are RW; flag bits (10..=11) are W1C.
+                        let old_cfg = t.mode & 0x03FF;
+                        let new_cfg = (old_cfg & !lane_mask) | (shifted & 0x03FF);
+                        let w1c = shifted & (timer::MODE_EQUF | timer::MODE_OVFF);
+                        new_cfg | w1c
+                    } else {
+                        let old = t.read32(reg, has_hold);
+                        (old & !lane_mask) | shifted
+                    };
+                    t.write32(reg, merged, has_hold);
+                }
+            }
+            IoBlock::DmacChannels => {
+                self.catch_up_with_peers(now, peers);
+                if let Some((ch, reg)) = dmac::decode_channel(aligned) {
+                    let merged = if width >= 4 {
+                        low32
+                    } else {
+                        let old = dmac::read_channel(ch, &self.channels[ch as usize], reg);
+                        (old & !lane_mask) | shifted
+                    };
+                    dmac::write_channel(&self.dmac, &mut self.channels, ch, reg, merged);
+                }
+            }
+            IoBlock::Dmac => {
+                self.catch_up_with_peers(now, peers);
+                let merged = if width >= 4 || aligned == dmac::D_STAT_OFFSET {
+                    // Every writable bit of D_STAT is write-1-to-clear or write-1-to-toggle,
+                    // so untouched lanes must stay 0.
+                    shifted
+                } else {
+                    let old = self.dmac.read32(aligned);
+                    (old & !lane_mask) | shifted
+                };
+                self.dmac.write32(aligned, merged);
+                if aligned == dmac::D_CTRL_OFFSET {
+                    dmac::clear_stale_mfifo_stalls(&self.dmac, &mut self.channels);
+                }
+            }
+            IoBlock::Intc => {
+                self.catch_up_with_peers(now, peers);
+                // Both INTC_STAT (W1C) and INTC_MASK (W1T) treat 0 bits as no effect.
+                intc::write32(&mut self.intc_stat, &mut self.intc_mask, aligned, shifted);
+            }
+            IoBlock::Misc => {
+                if offset == KPUTCHAR_OFFSET {
+                    let len = usize::from(self.kputchar_len);
+                    if len < KPUTCHAR_CAP {
+                        self.kputchar_buf[len] = (value & 0xFF) as u8;
+                        self.kputchar_len += 1;
+                    }
+                } else if aligned == D_ENABLEW_OFFSET {
+                    self.catch_up_with_peers(now, peers);
+                    self.dmac.enable =
+                        if width >= 4 { low32 } else { (self.dmac.enable & !lane_mask) | shifted };
+                }
+                // D_ENABLER (read-only), MCH_DRD/MCH_RICM (not known), stray
+                // KPUTCHAR sub-offsets, and undocumented offsets ignore writes.
+            }
+            _ => return None,
+        }
+        Some(ACCESS_COST)
+    }
+
+    /// Reads `N` little-endian bytes from physical address `phys` on standalone
+    /// `Bus` (using `peers` for any DMA catch-up).
+    fn read_phys<const N: usize>(&mut self, phys: u32, now: Cycle) -> ([u8; N], Cost) {
+        let Some((region, offset)) = map::decode(phys) else {
+            return ([0u8; N], ACCESS_COST);
+        };
+        match region {
+            Region::Ram => self.read_ram_with_peers::<N>(offset, now, &mut NoPeers),
+            Region::Rom => self.read_rom::<N>(offset),
+            Region::Io => {
+                let Some((block, block_off)) = map::decode_io(offset) else {
+                    return ([0u8; N], ACCESS_COST);
+                };
+                if let Some((val, cost)) =
+                    self.read_local_io(block, block_off, N as u8, now, &mut NoPeers)
+                {
+                    let full = val.to_le_bytes();
+                    let mut out = [0u8; N];
+                    out.copy_from_slice(&full[..N]);
+                    (out, cost)
+                } else {
+                    ([0u8; N], ACCESS_COST)
+                }
+            }
+            _ => ([0u8; N], ACCESS_COST),
+        }
+    }
+
+    /// Writes `N` little-endian bytes to physical address `phys` on standalone `Bus`.
+    fn write_phys<const N: usize>(&mut self, phys: u32, bytes: [u8; N], now: Cycle) -> Cost {
+        let Some((region, offset)) = map::decode(phys) else {
+            return ACCESS_COST;
+        };
+        match region {
+            Region::Ram => self.write_ram_with_peers::<N>(offset, bytes, now, &mut NoPeers),
+            Region::Rom => ACCESS_COST,
+            Region::Io => {
+                let Some((block, block_off)) = map::decode_io(offset) else {
+                    return ACCESS_COST;
+                };
+                let mut full = [0u8; 16];
+                full[..N].copy_from_slice(&bytes);
+                let val = u128::from_le_bytes(full);
+                self.write_local_io(block, block_off, N as u8, val, now, &mut NoPeers)
+                    .unwrap_or(ACCESS_COST)
+            }
+            _ => ACCESS_COST,
+        }
+    }
+}
+
+impl Timed for Bus {
+    fn next_event(&self) -> Cycle {
+        let mut next = dmac::next_event(&self.dmac, &self.channels, self.at);
+        for t in &self.timers {
+            next = next.min(t.next_event(self.at, self.pal));
+        }
+        next
+    }
+
+    fn catch_up(&mut self, to: Cycle) {
+        self.catch_up_with_peers(to, &mut NoPeers);
+    }
+}
+
+impl Device for Bus {
+    fn read8(&mut self, offset: u32, now: Cycle) -> (u8, Cost) {
+        let (b, c) = self.read_phys::<1>(offset, now);
+        (b[0], c)
+    }
+
+    fn read16(&mut self, offset: u32, now: Cycle) -> (u16, Cost) {
+        let (b, c) = self.read_phys::<2>(offset, now);
+        (u16::from_le_bytes(b), c)
+    }
+
+    fn read32(&mut self, offset: u32, now: Cycle) -> (u32, Cost) {
+        let (b, c) = self.read_phys::<4>(offset, now);
+        (u32::from_le_bytes(b), c)
+    }
+
+    fn read64(&mut self, offset: u32, now: Cycle) -> (u64, Cost) {
+        let (b, c) = self.read_phys::<8>(offset, now);
+        (u64::from_le_bytes(b), c)
+    }
+
+    fn read128(&mut self, offset: u32, now: Cycle) -> (u128, Cost) {
+        let (b, c) = self.read_phys::<16>(offset, now);
+        (u128::from_le_bytes(b), c)
+    }
+
+    fn write8(&mut self, offset: u32, value: u8, now: Cycle) -> Cost {
+        self.write_phys::<1>(offset, [value], now)
+    }
+
+    fn write16(&mut self, offset: u32, value: u16, now: Cycle) -> Cost {
+        self.write_phys::<2>(offset, value.to_le_bytes(), now)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32, now: Cycle) -> Cost {
+        self.write_phys::<4>(offset, value.to_le_bytes(), now)
+    }
+
+    fn write64(&mut self, offset: u32, value: u64, now: Cycle) -> Cost {
+        self.write_phys::<8>(offset, value.to_le_bytes(), now)
+    }
+
+    fn write128(&mut self, offset: u32, value: u128, now: Cycle) -> Cost {
+        self.write_phys::<16>(offset, value.to_le_bytes(), now)
+    }
+}
+
+impl EeBus for Bus {
+    fn scratchpad(&mut self, now: Cycle) -> &mut [u8] {
+        self.scratchpad_with_peers(now, &mut NoPeers)
     }
 }

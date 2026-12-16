@@ -2,9 +2,10 @@
 //!
 //! A DMA controller never reaches into a part. It asks it whether it wants to
 //! move data ([`DmaPeer::dreq`]), gives it or takes from it a number of units
-//! ([`DmaPeer::transfer_qwords`]), and tells it when the transfer has ended
-//! ([`DmaPeer::end`]). The part says how many it took or gave, so a full FIFO
-//! holds the channel up without either side knowing the other's insides.
+//! ([`DmaPeer::transfer_qwords`], plus [`DmaPeer::transfer_tag_upper`] for
+//! `CHCR.TTE`), and tells it when the transfer has ended ([`DmaPeer::end`]).
+//! The part says how many it took or gave, so a full FIFO holds the channel up
+//! without either side knowing the other's insides.
 //!
 //! The Emotion Engine's DMAC moves quadwords ([`DmaPeer`]); the I/O processor's
 //! DMA moves 32-bit words ([`IopDmaPeer`]).
@@ -35,6 +36,16 @@ pub trait DmaPeer {
     /// [`Direction::FromPeer`]. Returns how many were moved, which is fewer
     /// when the part cannot take or give more now.
     fn transfer_qwords(&mut self, dir: Direction, data: &mut [Qword], now: Cycle) -> usize;
+    /// Transfers the upper 64 bits (bits 64..127) of a source-chain DMAtag
+    /// before `QWC` when `CHCR.TTE` is set (ps2tek, "DMAC Chain Mode").
+    ///
+    /// Returns `true` if accepted, or `false` if the peer cannot accept it now
+    /// (holding up the channel as a short [`Self::transfer_qwords`] does). Used
+    /// by VIF0 and VIF1, where those 64 bits hold two 32-bit VIFcodes; peers
+    /// without `TTE` behavior ignore it and return `true` by default.
+    fn transfer_tag_upper(&mut self, _upper: u64, _now: Cycle) -> bool {
+        true
+    }
     /// The channel's transfer has ended.
     fn end(&mut self, now: Cycle);
 }

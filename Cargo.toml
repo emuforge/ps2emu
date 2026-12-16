@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "apps/*"]
 # An extra has its own workspace and lock file, so that it cannot change what
 # the standard build is made of.
 exclude = ["extras"]
@@ -32,6 +32,7 @@ ps2-spu2 = { path = "crates/ps2-spu2" }
 ps2-cdvd = { path = "crates/ps2-cdvd" }
 ps2-sio2 = { path = "crates/ps2-sio2" }
 ps2-bios = { path = "crates/ps2-bios" }
+ps2emu-core = { path = "crates/ps2emu-core" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
