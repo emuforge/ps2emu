@@ -1,0 +1,333 @@
+//! PlayStation 2 8 MB Flash Memory Card protocol and superblock helpers.
+//!
+//! All commands, default geometry (`512`-byte page + `16`-byte ECC spare, `16` pages per erase
+//! block, `16,384` total pages), and superblock fields come from ps2tek, "SIO2 PS2 Memcards"
+//! and "SIO2 PS2 Memcard Filesystem".
+//!
+//! Flash memory bytes live outside the savestate (`docs/savestates.md` and Commandment 6:
+//! loading a savestate never overwrites player save data).
+
+use forge_state::state_struct;
+
+/// Peripheral selection byte for a memory card (ps2tek, "SIO2 Registers").
+pub const PERIPHERAL_ID: u8 = 0x81;
+
+/// User data bytes per page on a standard Sony 8 MB memory card (ps2tek, "SIO2 PS2 Memcards").
+pub const PAGE_DATA_SIZE: u16 = 512;
+/// ECC spare bytes per page (ps2tek, "SIO2 PS2 Memcards").
+pub const PAGE_SPARE_SIZE: u16 = 16;
+/// Raw bytes per page including ECC spare (`512 + 16 = 528`).
+pub const RAW_PAGE_SIZE: usize = (PAGE_DATA_SIZE + PAGE_SPARE_SIZE) as usize;
+/// Pages per erase block on a standard 8 MB card (`16`).
+pub const PAGES_PER_ERASE_BLOCK: u16 = 16;
+/// Total pages on a standard 8 MB card (`16,384`).
+pub const TOTAL_PAGES: u32 = 16_384;
+/// Total raw byte size of a standard 8 MB memory card (`528 * 16,384 = 8,650,752`).
+pub const CARD_BYTE_SIZE: usize = RAW_PAGE_SIZE * TOTAL_PAGES as usize;
+/// Default command terminator byte on reset (`0x55`, ps2tek "SIO2 PS2 Memcards").
+pub const DEFAULT_TERMINATOR: u8 = 0x55;
+/// Standard reply acknowledgement byte (`0x2B`, ps2tek "SIO2 PS2 Memcards").
+pub const REPLY_ACK: u8 = 0x2B;
+/// Superblock magic string (28 bytes, ps2tek "SIO2 PS2 Memcard Filesystem").
+pub const SUPERBLOCK_MAGIC: &[u8; 28] = b"Sony PS2 Memory Card Format ";
+
+/// Protocol state of one PS2 memory card slot (saved in the `SIO2` savestate section;
+/// the 8 MB flash bytes themselves are stored separately so savestates never lose saves).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemcardState {
+    /// Whether a memory card is inserted in this slot.
+    pub connected: bool,
+    /// Current command terminator byte (defaults to `0x55`, changed via `27h Set Terminator`).
+    pub terminator: u8,
+    /// Page (sector) address selected by `21h` / `22h` / `23h`.
+    pub active_page: u32,
+    /// Byte offset within the current raw 528-byte page for `42h Write Data` / `43h Read Data`.
+    pub byte_offset: u16,
+    /// Reported data bytes per page (default `512`).
+    pub page_size: u16,
+    /// Reported pages per erase block (default `16`).
+    pub erase_block_pages: u16,
+    /// Reported total page count (default `16,384`).
+    pub total_pages: u32,
+}
+
+impl Default for MemcardState {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            terminator: DEFAULT_TERMINATOR,
+            active_page: 0,
+            byte_offset: 0,
+            page_size: PAGE_DATA_SIZE,
+            erase_block_pages: PAGES_PER_ERASE_BLOCK,
+            total_pages: TOTAL_PAGES,
+        }
+    }
+}
+
+state_struct!(MemcardState {
+    connected,
+    terminator,
+    active_page,
+    byte_offset,
+    page_size,
+    erase_block_pages,
+    total_pages,
+});
+
+impl MemcardState {
+    /// Creates a connected standard 8 MB PS2 memory card state.
+    #[must_use]
+    pub fn standard_8mb() -> Self {
+        Self { connected: true, ..Self::default() }
+    }
+
+    /// Raw bytes per page (`page_size + 16`).
+    #[must_use]
+    pub const fn raw_page_size(&self) -> usize {
+        self.page_size as usize + PAGE_SPARE_SIZE as usize
+    }
+
+    /// Processes one memory card command frame `cmd` (starting with peripheral byte `0x81`)
+    /// against `storage` (raw card flash bytes) and writes the reply into `out`.
+    ///
+    /// Returns `0` when disconnected. Allocates no heap memory.
+    pub fn execute(&mut self, storage: &mut [u8], cmd: &[u8], out: &mut [u8]) -> usize {
+        if !self.connected || cmd.len() < 2 || out.len() < cmd.len() {
+            return 0;
+        }
+        let len = cmd.len();
+        out[..len].fill(0x00);
+        out[0] = 0xFF;
+        let opcode = cmd[1];
+        let term = self.terminator;
+
+        match opcode {
+            // 11h Probe / 12h Unk12 (flush) / 81h Read/Write End: Reply = 2B + Terminator.
+            0x11 | 0x12 | 0x81 => {
+                if len >= 3 {
+                    out[1] = REPLY_ACK;
+                    out[2] = term;
+                }
+            }
+            // 21h Start Erase / 22h Start Write / 23h Start Read:
+            // Command: [81, op, addr0..addr3, XX, XX] (8 bytes)
+            // Reply:   [FF, 5 XX bytes, 2B, Terminator]
+            0x21..=0x23 => {
+                if len >= 6 {
+                    self.active_page = u32::from_le_bytes([cmd[2], cmd[3], cmd[4], cmd[5]]);
+                    self.byte_offset = 0;
+                }
+                if len >= 8 {
+                    out[6] = REPLY_ACK;
+                    out[7] = term;
+                }
+            }
+            // 26h Get Specs:
+            // Reply: [FF, 2B, page_size(2 LE), erase_block(2 LE), total_pages(4 LE), xor, term]
+            0x26 => {
+                if len >= 12 {
+                    let ps = self.page_size.to_le_bytes();
+                    let eb = self.erase_block_pages.to_le_bytes();
+                    let tp = self.total_pages.to_le_bytes();
+                    let xor = ps[0] ^ ps[1] ^ eb[0] ^ eb[1] ^ tp[0] ^ tp[1] ^ tp[2] ^ tp[3];
+                    out[1] = REPLY_ACK;
+                    out[2] = ps[0];
+                    out[3] = ps[1];
+                    out[4] = eb[0];
+                    out[5] = eb[1];
+                    out[6] = tp[0];
+                    out[7] = tp[1];
+                    out[8] = tp[2];
+                    out[9] = tp[3];
+                    out[10] = xor;
+                    out[11] = term;
+                }
+            }
+            // 27h Set Terminator:
+            // Command: [81, 27, new_term, XX] -> Reply: [FF, XX, 2B, old_term]
+            0x27 => {
+                if len >= 4 {
+                    let old = self.terminator;
+                    self.terminator = cmd[2];
+                    out[2] = REPLY_ACK;
+                    out[3] = old;
+                }
+            }
+            // 28h Get Terminator:
+            // Command: [81, 28, XX, XX] -> Reply: [FF, 2B, term, 55]
+            0x28 => {
+                if len >= 4 {
+                    out[1] = REPLY_ACK;
+                    out[2] = term;
+                    out[3] = DEFAULT_TERMINATOR;
+                }
+            }
+            // 42h Write Data:
+            // Command: [81, 42, size, 128 data bytes, XX, XX] (133 bytes)
+            // Reply:   [FF, 2B, term, 129 XX bytes, term]
+            0x42 => {
+                if len >= 4 {
+                    let count = usize::from(cmd[2]).min(128).min(len.saturating_sub(3));
+                    let raw_page = self.raw_page_size();
+                    let base = (self.active_page as usize)
+                        .saturating_mul(raw_page)
+                        .saturating_add(usize::from(self.byte_offset));
+                    for i in 0..count {
+                        if let Some(dst_idx) = base.checked_add(i)
+                            && dst_idx < storage.len()
+                        {
+                            storage[dst_idx] = cmd[3 + i];
+                        }
+                    }
+                    self.byte_offset = self.byte_offset.saturating_add(count as u16);
+                    out[1] = REPLY_ACK;
+                    out[2] = term;
+                    if len >= 5 {
+                        out[len - 1] = term;
+                    }
+                }
+            }
+            // 43h Read Data (note: ps2tek's table body has a typo "Command: 42" under 43h):
+            // Command: [81, 43, size, 130 XX bytes] (133 bytes)
+            // Reply:   [FF, 2B, term, 128 data bytes, xor_checksum, term]
+            0x43 => {
+                if len >= 5 {
+                    let count = usize::from(cmd[2]).min(128).min(len.saturating_sub(5));
+                    let raw_page = self.raw_page_size();
+                    let base = (self.active_page as usize)
+                        .saturating_mul(raw_page)
+                        .saturating_add(usize::from(self.byte_offset));
+                    out[1] = REPLY_ACK;
+                    out[2] = term;
+                    let mut xor = 0u8;
+                    for i in 0..count {
+                        let b = base
+                            .checked_add(i)
+                            .and_then(|idx| storage.get(idx).copied())
+                            .unwrap_or(0xFF);
+                        out[3 + i] = b;
+                        xor ^= b;
+                    }
+                    self.byte_offset = self.byte_offset.saturating_add(count as u16);
+                    // Checksum immediately follows the 128-byte data slot (or at len - 2).
+                    let csum_idx = (3 + 128).min(len - 2);
+                    out[csum_idx] = xor;
+                    out[len - 1] = term;
+                }
+            }
+            // 82h Erase Block: fills `(page_size + 16) * erase_block_pages` bytes with 0xFF.
+            0x82 => {
+                let raw_page = self.raw_page_size();
+                let block_pages = u32::from(self.erase_block_pages).max(1);
+                let aligned_page = (self.active_page / block_pages) * block_pages;
+                let start = (aligned_page as usize).saturating_mul(raw_page);
+                let block_bytes = (block_pages as usize).saturating_mul(raw_page);
+                let end = start.saturating_add(block_bytes).min(storage.len());
+                if start < end {
+                    storage[start..end].fill(0xFF);
+                }
+                if len >= 3 {
+                    out[1] = REPLY_ACK;
+                    out[2] = term;
+                }
+            }
+            // BFh UnkBF / F3h AuthF3 / F7h AuthF7: Reply = [FF, XX, 2B, Terminator].
+            0xBF | 0xF3 | 0xF7 => {
+                if len >= 4 {
+                    out[2] = REPLY_ACK;
+                    out[3] = term;
+                }
+            }
+            // F0h AuthXorF0: ps2tek notes exact SECRMAN XOR algorithm as TODO ("not known").
+            0xF0 => {
+                if len >= 4 {
+                    out[2] = REPLY_ACK;
+                    out[len - 1] = term;
+                }
+            }
+            _ => {
+                if len >= 3 {
+                    out[1] = REPLY_ACK;
+                    out[2] = term;
+                }
+            }
+        }
+        len
+    }
+}
+
+/// Parsed fields of a PS2 memory card superblock (page 0, ps2tek "SIO2 PS2 Memcard Filesystem").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Superblock {
+    /// Bytes per page (default `512`).
+    pub page_size: u16,
+    /// Pages per cluster (default `2`).
+    pub pages_per_cluster: u16,
+    /// Pages per erase block (default `16`).
+    pub pages_per_erase_block: u16,
+    /// Total clusters in the card (default `8,192`).
+    pub total_clusters: u32,
+    /// First allocatable cluster offset.
+    pub alloc_offset: u32,
+    /// Cluster count after `alloc_offset`.
+    pub alloc_end: u32,
+    /// Root directory cluster relative to `alloc_offset` (default `0`).
+    pub root_dir_cluster: u32,
+    /// Primary backup erase block (default `1,023`).
+    pub backup_block1: u32,
+    /// Secondary backup erase block (default `1,022`).
+    pub backup_block2: u32,
+    /// Memory card type (`2` = PS2 memory card).
+    pub card_type: u8,
+    /// Card flags (default `0x52`).
+    pub card_flags: u8,
+}
+
+impl Superblock {
+    /// Formats a default 8 MB PS2 memory card superblock into page 0 (`512` bytes).
+    pub fn format_default(page: &mut [u8; PAGE_DATA_SIZE as usize]) {
+        page.fill(0);
+        page[0..28].copy_from_slice(SUPERBLOCK_MAGIC);
+        page[28..35].copy_from_slice(b"1.2.0.0");
+        page[40..42].copy_from_slice(&PAGE_DATA_SIZE.to_le_bytes());
+        page[42..44].copy_from_slice(&2u16.to_le_bytes());
+        page[44..46].copy_from_slice(&PAGES_PER_ERASE_BLOCK.to_le_bytes());
+        page[46..48].copy_from_slice(&(-256i16).to_le_bytes());
+        page[48..52].copy_from_slice(&8192u32.to_le_bytes());
+        page[52..56].copy_from_slice(&41u32.to_le_bytes());
+        page[56..60].copy_from_slice(&8135u32.to_le_bytes());
+        page[60..64].copy_from_slice(&0u32.to_le_bytes());
+        page[64..68].copy_from_slice(&1023u32.to_le_bytes());
+        page[68..72].copy_from_slice(&1022u32.to_le_bytes());
+        // Indirect FAT cluster index 0 = cluster 8.
+        page[80..84].copy_from_slice(&8u32.to_le_bytes());
+        // Bad block list (32 entries at bytes 208..336): -1 = unused.
+        for entry in page[208..336].as_chunks_mut::<4>().0 {
+            entry.copy_from_slice(&(-1i32).to_le_bytes());
+        }
+        page[384] = 2;
+        page[385] = 0x52;
+    }
+
+    /// Parses a 512-byte page as a PS2 memory card superblock.
+    #[must_use]
+    pub fn parse(page: &[u8; PAGE_DATA_SIZE as usize]) -> Option<Self> {
+        if &page[0..28] != SUPERBLOCK_MAGIC {
+            return None;
+        }
+        Some(Self {
+            page_size: u16::from_le_bytes([page[40], page[41]]),
+            pages_per_cluster: u16::from_le_bytes([page[42], page[43]]),
+            pages_per_erase_block: u16::from_le_bytes([page[44], page[45]]),
+            total_clusters: u32::from_le_bytes([page[48], page[49], page[50], page[51]]),
+            alloc_offset: u32::from_le_bytes([page[52], page[53], page[54], page[55]]),
+            alloc_end: u32::from_le_bytes([page[56], page[57], page[58], page[59]]),
+            root_dir_cluster: u32::from_le_bytes([page[60], page[61], page[62], page[63]]),
+            backup_block1: u32::from_le_bytes([page[64], page[65], page[66], page[67]]),
+            backup_block2: u32::from_le_bytes([page[68], page[69], page[70], page[71]]),
+            card_type: page[384],
+            card_flags: page[385],
+        })
+    }
+}

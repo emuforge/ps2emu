@@ -1,8 +1,8 @@
 # Architecture
 
-How ps2emu is put together, and how its parts run and talk to each other. The crates, the types between
-them, `ps2-ee`, `ps2-bus`, `ps2emu-core` and `apps/ps2emu-dev` are in place; the remaining hardware crates
-are being built on those interfaces. Each part's page in [the hardware](hw/README.md) says what it rests on.
+How ps2emu is put together, and how its parts run and talk to each other. All hardware subsystem crates,
+`ps2emu-core` and `apps/ps2emu-dev` are implemented on the shared `ps2-types` interfaces; `ps2-bios` and the
+front ends are built next. Each part's page in [the hardware](hw/README.md) says what it rests on.
 
 ## The parts
 
@@ -19,7 +19,7 @@ meets the others only through `ps2-types`.
 | `ps2-gif` | The GIF: PATH1, PATH2 and PATH3, and which runs |
 | `ps2-gs` | The Graphics Synthesizer and its display controller |
 | `ps2-ipu` | The image processing unit |
-| `ps2-iop` | The I/O processor's RAM, DMA, interrupt controller and timers; its processor core is planned to be `ps1-r3000`, from ps1emu, once that is in forge |
+| `ps2-iop` | The I/O processor's `forge-r3000` MIPS I core, 2 MB RAM, 13-channel DMA, 26-line interrupt controller and six timers |
 | `ps2-sif` | The SIF between the EE and the I/O processor |
 | `ps2-spu2` | SPU2, the sound processor |
 | `ps2-cdvd` | The CD and DVD drive |
@@ -107,8 +107,10 @@ catches up, so no clock can drift. Time is counted in EE cycles everywhere, on t
 
 ## Pictures, sound and savestates
 
-The core will give a front end a picture per frame from the GS's display controller and SPU2's samples at
-48 kHz, through forge's interface; nothing of that is built yet.
+`ps2emu-core` exposes explicit 1x RGBA8888 picture readout from the GS's display controller
+(`Machine::readout_picture`) and 48 kHz interleaved stereo sample draining from SPU2 (`Machine::drain_sound`).
+Front ends (`apps/ps2emu`, `apps/ps2emu-core` exporting `forge-c`, and `apps/ps2emu-lab`) will consume those
+outputs in Milestone 5.
 
 **Savestates** use forge's `forge-state`. Each crate with state has **one section with a version**, saved in
 this order, and its state is plain data: numbers, arrays and byte sequences, no pointers or handles. A test in
@@ -119,16 +121,16 @@ each crate pins the section's layout (`the_saved_layout_of_..._is_pinned`).
 | 1 | `PS2 ` | 1 | `ps2emu-core` | the time, slice length, and which sliced processors (IOP, VU0/VU1 micro) are active |
 | 2 | `EE  ` | 1 | `ps2-ee` | its time, PC, delay-slot state, 32 128-bit GPRs, `HI`/`LO`/`HI1`/`LO1`/`SA`, COP0 registers, 48-entry TLB and timer, COP1 registers and FPU state, and visible I-Cache and D-Cache state |
 | 3 | `EBUS` | 1 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, raised lines, the DMAC and its ten channels (including in-flight chain/MFIFO/interleave state), the four timers, and the PAL/NTSC timing flag |
-| 4 | `VU  ` | 1 | `ps2-vu` | each unit's time and memories |
-| 5 | `VIF ` | 1 | `ps2-vif` | each VIF's time and status |
-| 6 | `GIF ` | 1 | `ps2-gif` | its time, its registers and which path runs |
-| 7 | `GS  ` | 1 | `ps2-gs` | its time, its memory and its privileged registers |
-| 8 | `IPU ` | 1 | `ps2-ipu` | its time and registers |
-| 9 | `SIF ` | 1 | `ps2-sif` | its time and registers |
-| 10 | `IOP ` | 1 | `ps2-iop` | its time, RAM, interrupt controller, DMA and timers |
-| 11 | `SPU2` | 1 | `ps2-spu2` | its time and sound memory |
-| 12 | `CDVD` | 1 | `ps2-cdvd` | its time and registers |
-| 13 | `SIO2` | 1 | `ps2-sio2` | its time and registers |
+| 4 | `VU  ` | 1 | `ps2-vu` | VU0 and VU1 memories, `vf`/`vi`/`ACC`/`Q`/`P`/`I`/`R`/`TPC`/`CMSAR0`, flags, FMAC/FDIV/EFU/XGKICK pipelines, signals, IRQs and slice length |
+| 5 | `VIF ` | 1 | `ps2-vif` | VIF0 and VIF1 registers, FIFOs, command/UNPACK state, PATH3 mask, signals, IRQs and action queues |
+| 6 | `GIF ` | 1 | `ps2-gif` | its time, registers, arbiter, PATH3 mask/DMA flags, GIFtag parser state, internal `Q` and 16-quadword PATH3 FIFO |
+| 7 | `GS  ` | 1 | `ps2-gs` | its time, 4 MB VRAM, 19 privileged registers, video timing, IRQs, general/context/transfer registers, CLUT cache and vertex queue |
+| 8 | `IPU ` | 1 | `ps2-ipu` | its time, control/BP registers, internal and input/output FIFOs, active command state, `IQ`/`VQ` tables, thresholds and macroblock buffers |
+| 9 | `SIF ` | 1 | `ps2-sif` | its time, six mailbox/control registers and three fixed-capacity word FIFOs (`sif0`, `sif1`, `sif2`) |
+| 10 | `IOP ` | 1 | `ps2-iop` | its EE/IOP cycles, PS1/PAL flags, `forge-r3000` CPU core, 2 MB RAM, INTC, 13 DMA channels/control registers and six timers |
+| 11 | `SPU2` | 1 | `ps2-spu2` | its time, 2 MB sound memory, both cores' registers/AutoDMA state, global volumes, sample counter, IRQs and sample ring buffer |
+| 12 | `CDVD` | 1 | `ps2-cdvd` | its time, N/S command registers and FIFOs, drive status, disc metadata, NVRAM config, RTC state, sector/TOC buffers and IRQs |
+| 13 | `SIO2` | 1 | `ps2-sio2` | its time, `SEND3`/`SEND1..2`/`CTRL`/`RECV1..3`/`ISTAT`, FIFOs, transfer timing and pad/memory-card/multitap protocol state (8 MB card flash excluded) |
 
 `ps2-bios` has no section: what it keeps is in the processors' RAM. The rest of each part's state is added to
 its section as the part is built; [savestates](savestates.md) says how a section changes.

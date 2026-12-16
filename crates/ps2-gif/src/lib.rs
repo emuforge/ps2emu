@@ -4,17 +4,28 @@
 //! PATH1 comes from VU1's `XGKICK`, PATH2 from VIF1's `DIRECT` and `DIRECTHL`,
 //! and PATH3 from DMA channel 2, which reaches it as a
 //! [`ps2_types::dma::DmaPeer`]. One path runs at a time; when it stops, the
-//! highest-priority path that waits starts ([`Arbiter`]). The GIF gives the GS
-//! register writes and image data ([`ps2_types::gif::GsInput`]).
+//! highest-priority path that waits starts ([`Arbiter`]). The GIF reads
+//! GIFtags (`PACKED`, `REGLIST`, `IMAGE`) and gives the GS register writes and
+//! image data ([`ps2_types::gif::GsInput`]).
 //!
-//! What ps2tek ("Graphics Interface (GIF)", "GIF PATH3 Masking") does not say
-//! is not known yet: what intermittent mode (`GIF_MODE` bit 2) does, and at
-//! which points a running PATH3 can be interrupted. ps2autotests' GIF tests
-//! and games would settle it; `docs/hw/gif.md` keeps the list.
+//! What ps2tek ("Graphics Interface (GIF)", "GIF I/O", "GIF PATH3 Masking")
+//! does not say is not known yet: what intermittent mode (`GIF_MODE` bit 2)
+//! does, at which points a running PATH3 can be interrupted, what happens when
+//! `A+D` is used on PATH3 while PATH1 runs, and how long the GIF takes per
+//! quadword. `docs/hw/gif.md` keeps the list.
 #![forbid(unsafe_code)]
 
+pub mod regs;
+pub mod tag;
+
 use forge_state::{StateIo, state_struct};
-use ps2_types::gif::GifPath;
+use ps2_types::Cycle;
+use ps2_types::bus::{Cost, Device};
+use ps2_types::dma::{Direction, DmaPeer, Qword};
+use ps2_types::gif::{GifPath, GsInput};
+use ps2_types::sched::{NEVER, Timed};
+use regs::{ctrl, mode, offset, stat};
+use tag::{GifFormat, GifTag, gs_reg, packed_reg, reg_descriptor};
 
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"GIF ";
@@ -24,6 +35,10 @@ pub const VERSION: u32 = 1;
 /// PATH3's FIFO holds 16 quadwords (ps2tek, "Graphics Interface (GIF)" and
 /// `GIF_STAT`'s FIFO count). PATH1 and PATH2 have none.
 pub const PATH3_FIFO_QWORDS: usize = 16;
+
+/// IEEE 754 bit pattern for `1.0f32`, used to initialize the GS `Q` register
+/// when reading a GIFtag (ps2tek, "GIFtags").
+const FLOAT_ONE_BITS: u32 = 1.0_f32.to_bits();
 
 /// Which path runs, and which wait.
 ///
@@ -48,6 +63,12 @@ impl Arbiter {
         self.queued |= 1 << path as u8;
     }
 
+    /// Whether `path` is currently queued waiting to start.
+    #[must_use]
+    pub const fn is_queued(self, path: GifPath) -> bool {
+        (self.queued & (1 << path as u8)) != 0
+    }
+
     /// The path that runs, if one does.
     #[must_use]
     pub const fn active(self) -> Option<GifPath> {
@@ -61,6 +82,12 @@ impl Arbiter {
 
     /// The running path has stopped at the end of a packet.
     pub const fn stop(&mut self) {
+        self.active = 0;
+    }
+
+    /// Clears active and queued paths on GIF reset, preserving `path3_masked`.
+    pub const fn reset_paths(&mut self) {
+        self.queued = 0;
         self.active = 0;
     }
 
@@ -81,40 +108,889 @@ impl Arbiter {
 }
 
 /// The GIF's state.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// All fields are fixed-size plain data so the GIF allocates nothing while
+/// running and saves directly into its one `forge-state` section.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gif {
     /// The cycle the GIF has caught up to.
     pub at: u64,
     /// What was last written to `GIF_MODE` (10003010h).
     pub mode: u32,
-    /// `GIF_STAT` (10003020h).
+    /// What was last written to `GIF_CTRL` (10003000h); bit 3 is temporary
+    /// stop.
+    pub ctrl: u32,
+    /// Cached `GIF_STAT` (10003020h), kept in sync with live state.
     pub stat: u32,
-    /// `GIF_P3CNT` (10003090h).
+    /// `GIF_P3CNT` (10003090h): PATH3 backwards loop counter when interrupted.
     pub p3cnt: u32,
-    /// `GIF_P3TAG` (100030A0h).
+    /// `GIF_P3TAG` (100030A0h): bits 0..=31 of PATH3 GIFtag when interrupted.
     pub p3tag: u32,
-    /// Which path runs.
+    /// `GIF_TAG0`..`GIF_TAG3` (10003040h..10003070h): most recently read
+    /// GIFtag, four 32-bit words little-endian.
+    pub last_tag: [u32; 4],
+    /// Which path runs and which wait.
     pub arbiter: Arbiter,
+    /// Whether `GIF_MODE` bit 0 currently masks PATH3 (`GIF_STAT` bit 0).
+    pub mode_mask_active: bool,
+    /// Whether `GIF_MODE` bit 0 was written while GIF DMA was active and will
+    /// take effect when that DMA transfer ends (ps2tek, "GIF I/O").
+    pub mode_mask_pending: bool,
+    /// Whether VIF1 `MSKPATH3` currently masks PATH3 (`GIF_STAT` bit 1).
+    pub vif_mask_active: bool,
+    /// Whether DMA channel 2 has an ongoing PATH3 transfer.
+    pub path3_dma_active: bool,
+    /// Transfer direction (`GIF_STAT` bit 12): `false` = EE->GS,
+    /// `true` = GS->EE.
+    pub dir_gs_to_ee: bool,
+    /// `true` while consuming payload quadwords after a GIFtag; `false` when
+    /// expecting the next GIFtag.
+    pub in_tag_data: bool,
+    /// Backwards loop counter from `NLOOP` (`0..=32767`; decrements to 0).
+    pub tag_nloop_rem: u16,
+    /// `EOP` bit of the current GIFtag.
+    pub tag_eop: bool,
+    /// `FLG` bits 58..=59 of the current GIFtag (`0=PACKED`, `1=REGLIST`,
+    /// `2|3=IMAGE`).
+    pub tag_flg: u8,
+    /// Decoded `NREGS` of the current GIFtag (`1..=16`).
+    pub tag_nregs: u8,
+    /// Current 0-based register descriptor index (`0..tag_nregs`).
+    pub tag_reg_idx: u8,
+    /// Bits 64..=127 (`REGS`) of the current GIFtag.
+    pub tag_regs: u64,
+    /// VU1 data address being transferred (`GIF_CNT` bits 20..=29, 10 bits).
+    pub vu_addr: u16,
+    /// Internal `Q` register (IEEE 754 `f32` bits), initialized to `1.0f` when
+    /// reading a GIFtag and updated by PACKED `STQ` (ps2tek, "GIFtags", "GIF
+    /// Data Formats").
+    pub internal_q: u32,
+    /// Lower 64-bit halves of the 16-quadword PATH3 FIFO (stored as two `u64`
+    /// arrays because `forge-state` encodes primitives up to 64 bits).
+    pub fifo_lo: [u64; PATH3_FIFO_QWORDS],
+    /// Upper 64-bit halves of the 16-quadword PATH3 FIFO.
+    pub fifo_hi: [u64; PATH3_FIFO_QWORDS],
+    /// Index of the oldest quadword in the PATH3 FIFO (`0..16`).
+    pub fifo_head: u8,
+    /// Number of quadwords currently in the PATH3 FIFO (`0..=16`).
+    pub fifo_len: u8,
 }
 
-state_struct!(Gif { at, mode, stat, p3cnt, p3tag, arbiter });
+impl Default for Gif {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            mode: 0,
+            ctrl: 0,
+            stat: 0,
+            p3cnt: 0,
+            p3tag: 0,
+            last_tag: [0; 4],
+            arbiter: Arbiter::default(),
+            mode_mask_active: false,
+            mode_mask_pending: false,
+            vif_mask_active: false,
+            path3_dma_active: false,
+            dir_gs_to_ee: false,
+            in_tag_data: false,
+            tag_nloop_rem: 0,
+            tag_eop: false,
+            tag_flg: 0,
+            tag_nregs: 0,
+            tag_reg_idx: 0,
+            tag_regs: 0,
+            vu_addr: 0,
+            internal_q: FLOAT_ONE_BITS,
+            fifo_lo: [0; PATH3_FIFO_QWORDS],
+            fifo_hi: [0; PATH3_FIFO_QWORDS],
+            fifo_head: 0,
+            fifo_len: 0,
+        }
+    }
+}
+
+state_struct!(Gif {
+    at,
+    mode,
+    ctrl,
+    stat,
+    p3cnt,
+    p3tag,
+    last_tag,
+    arbiter,
+    mode_mask_active,
+    mode_mask_pending,
+    vif_mask_active,
+    path3_dma_active,
+    dir_gs_to_ee,
+    in_tag_data,
+    tag_nloop_rem,
+    tag_eop,
+    tag_flg,
+    tag_nregs,
+    tag_reg_idx,
+    tag_regs,
+    vu_addr,
+    internal_q,
+    fifo_lo,
+    fifo_hi,
+    fifo_head,
+    fifo_len,
+});
 
 impl Gif {
+    /// Creates a new GIF in its power-on state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Saves or loads the GIF's section.
     pub fn state_section(&mut self, io: &mut StateIo) {
         io.section(SECTION, VERSION, |io, _version| io.io(self));
+        if io.loading() {
+            // Clamp indices and bitfields loaded from a stream so no array
+            // access can panic or leave inconsistent arbiter/mask state.
+            self.fifo_head &= (PATH3_FIFO_QWORDS as u8) - 1;
+            self.fifo_len = self.fifo_len.min(PATH3_FIFO_QWORDS as u8);
+            self.tag_flg &= 0x3;
+            self.tag_nloop_rem &= 0x7FFF;
+            self.tag_nregs = self.tag_nregs.min(16);
+            if self.in_tag_data && self.tag_nregs == 0 {
+                self.tag_nregs = 16;
+            }
+            let max_reg_idx = if self.in_tag_data { self.tag_nregs.saturating_sub(1) } else { 15 };
+            self.tag_reg_idx = self.tag_reg_idx.min(max_reg_idx);
+            self.vu_addr &= 0x3FF;
+            self.ctrl &= ctrl::PSE;
+            self.mode &= mode::M3R | mode::IMT;
+            if self.arbiter.active > 3 {
+                self.arbiter.active = 0;
+            }
+            self.arbiter.queued &= 0x0E;
+            self.sync_path3_mask();
+        }
+    }
+
+    /// Whether transfers are paused by `GIF_CTRL` bit 3 (ps2tek, "GIF I/O").
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        (self.ctrl & ctrl::PSE) != 0
+    }
+
+    /// Whether PATH3 is currently active in `IMAGE` mode.
+    ///
+    /// VIF1's `DIRECTHL` command checks this and stalls while PATH3 is
+    /// transferring image data (ps2tek, "VIF Commands").
+    #[must_use]
+    pub const fn path3_in_image_mode(&self) -> bool {
+        matches!(self.arbiter.active(), Some(GifPath::Path3))
+            && self.in_tag_data
+            && matches!(GifFormat::from_flg(self.tag_flg), GifFormat::Image)
+    }
+
+    /// Number of quadwords currently buffered in the 16-quadword PATH3 FIFO.
+    #[must_use]
+    pub const fn fifo_qwords(&self) -> usize {
+        self.fifo_len as usize
+    }
+
+    /// Sets or clears the VIF1-side PATH3 mask (`MSKPATH3`; ps2tek, "VIF
+    /// Commands" and "GIF PATH3 Masking").
+    pub fn set_vif_path3_mask(&mut self, masked: bool) {
+        self.vif_mask_active = masked;
+        self.sync_path3_mask();
+    }
+
+    /// Sets the transfer direction reflected in `GIF_STAT` bit 12 (`false` for
+    /// EE->GS, `true` for GS->EE; ps2tek, "GIF I/O" and "GS Transfers").
+    pub fn set_direction_gs_to_ee(&mut self, gs_to_ee: bool) {
+        self.dir_gs_to_ee = gs_to_ee;
+        self.refresh_stat();
+    }
+
+    /// Sets the 10-bit VU1 data address reported in `GIF_CNT` bits 20..=29
+    /// when PATH1 transfers (ps2tek, "GIF I/O").
+    pub const fn set_vu_addr(&mut self, addr: u16) {
+        self.vu_addr = addr & 0x3FF;
+    }
+
+    /// Marks `path` as waiting for the GIF (`GIF_STAT` bits 6..=8).
+    pub fn request_path(&mut self, path: GifPath) {
+        self.arbiter.queue(path);
+        self.refresh_stat();
+    }
+
+    /// Pushes one quadword directly into the PATH3 FIFO (as a 128-bit write to
+    /// `IoBlock::GifFifo` at `10006000h` does; ps2tek, "I/O Maps"). Returns
+    /// `false` if the 16-quadword FIFO is full.
+    pub fn push_path3_fifo(&mut self, qw: Qword) -> bool {
+        if usize::from(self.fifo_len) >= PATH3_FIFO_QWORDS {
+            return false;
+        }
+        let tail = (usize::from(self.fifo_head) + usize::from(self.fifo_len)) % PATH3_FIFO_QWORDS;
+        self.fifo_lo[tail] = qw as u64;
+        self.fifo_hi[tail] = (qw >> 64) as u64;
+        self.fifo_len += 1;
+        if !self.dir_gs_to_ee {
+            self.arbiter.queue(GifPath::Path3);
+        }
+        self.refresh_stat();
+        true
+    }
+
+    /// Pops one quadword from the PATH3 FIFO, or `None` if empty.
+    fn pop_path3_fifo(&mut self) -> Option<Qword> {
+        if self.fifo_len == 0 {
+            return None;
+        }
+        let idx = usize::from(self.fifo_head);
+        let qw = u128::from(self.fifo_lo[idx]) | (u128::from(self.fifo_hi[idx]) << 64);
+        self.fifo_head = ((idx + 1) % PATH3_FIFO_QWORDS) as u8;
+        self.fifo_len -= 1;
+        Some(qw)
+    }
+
+    /// Feeds one quadword on `path` (`Path1`, `Path2`, or `Path3`) into `gs`.
+    ///
+    /// Returns `true` if the quadword was accepted and processed, or `false` if
+    /// the GIF is paused or another path owns the GIF (in which case `path` is
+    /// queued in the arbiter).
+    pub fn feed_qword<G: GsInput>(
+        &mut self,
+        path: GifPath,
+        qw: Qword,
+        gs: &mut G,
+        now: Cycle,
+    ) -> bool {
+        self.catch_up(now);
+        if self.is_paused() || self.dir_gs_to_ee {
+            self.arbiter.queue(path);
+            self.refresh_stat();
+            return false;
+        }
+        if self.arbiter.active() != Some(path) {
+            self.arbiter.queue(path);
+            if self.arbiter.choose() != Some(path) {
+                self.refresh_stat();
+                return false;
+            }
+        }
+        self.process_qword(qw, gs, now);
+        self.refresh_stat();
+        true
+    }
+
+    /// Feeds as many quadwords as accepted from `qwords` on `path` into `gs`,
+    /// returning how many were consumed.
+    pub fn feed_slice<G: GsInput>(
+        &mut self,
+        path: GifPath,
+        qwords: &[Qword],
+        gs: &mut G,
+        now: Cycle,
+    ) -> usize {
+        let mut consumed = 0;
+        for &qw in qwords {
+            if !self.feed_qword(path, qw, gs, now) {
+                break;
+            }
+            consumed += 1;
+        }
+        consumed
+    }
+
+    /// Drains quadwords waiting in the PATH3 FIFO into `gs` whenever the GIF
+    /// is not paused, PATH3 is unmasked, and the arbiter grants PATH3 the bus.
+    /// Returns how many quadwords were sent to `gs`.
+    pub fn drain_path3<G: GsInput>(&mut self, gs: &mut G, now: Cycle) -> usize {
+        self.catch_up(now);
+        if self.is_paused() || self.dir_gs_to_ee {
+            self.refresh_stat();
+            return 0;
+        }
+        let mut drained = 0;
+        while self.fifo_len > 0 {
+            if self.arbiter.active() != Some(GifPath::Path3) {
+                self.arbiter.queue(GifPath::Path3);
+                if self.arbiter.choose() != Some(GifPath::Path3) {
+                    break;
+                }
+            }
+            let Some(qw) = self.pop_path3_fifo() else {
+                break;
+            };
+            self.process_qword(qw, gs, now);
+            drained += 1;
+            // If PATH3 just ended a packet and still has buffered data, re-queue
+            // it so a higher-priority waiting path can take the next turn.
+            if self.arbiter.active().is_none() && self.fifo_len > 0 {
+                self.arbiter.queue(GifPath::Path3);
+            }
+        }
+        self.refresh_stat();
+        drained
+    }
+
+    /// Pulls available 64-bit doubleword pairs from `gs` into the PATH3 FIFO
+    /// when `dir_gs_to_ee` is set (GS->EE local-to-host transfer; ps2tek, "GS
+    /// Transfers" and "GIF I/O"). Returns how many quadwords were buffered.
+    pub fn pump_gs_to_ee<G: GsInput>(&mut self, gs: &mut G, now: Cycle) -> usize {
+        self.catch_up(now);
+        if self.is_paused() || !self.dir_gs_to_ee {
+            return 0;
+        }
+        let mut pulled = 0;
+        while usize::from(self.fifo_len) < PATH3_FIFO_QWORDS {
+            let Some(lo) = gs.read_image(now) else {
+                break;
+            };
+            let hi = gs.read_image(now).unwrap_or(0);
+            let qw = u128::from(lo) | (u128::from(hi) << 64);
+            let tail =
+                (usize::from(self.fifo_head) + usize::from(self.fifo_len)) % PATH3_FIFO_QWORDS;
+            self.fifo_lo[tail] = qw as u64;
+            self.fifo_hi[tail] = (qw >> 64) as u64;
+            self.fifo_len += 1;
+            pulled += 1;
+        }
+        self.refresh_stat();
+        pulled
+    }
+
+    /// Reads `GIF_STAT` (`10003020h`) computed from the current state (ps2tek,
+    /// "GIF I/O").
+    #[must_use]
+    pub const fn stat_value(&self) -> u32 {
+        let mut s = 0u32;
+        if self.mode_mask_active {
+            s |= stat::M3R;
+        }
+        if self.vif_mask_active {
+            s |= stat::M3P;
+        }
+        if (self.mode & mode::IMT) != 0 {
+            s |= stat::IMT;
+        }
+        if self.is_paused() {
+            s |= stat::PSE;
+        }
+        // Bit 5 (IP3: PATH3 interrupted by intermittent mode?) is not known yet.
+        if self.arbiter.is_queued(GifPath::Path3) {
+            s |= stat::P3Q;
+        }
+        if self.arbiter.is_queued(GifPath::Path2) {
+            s |= stat::P2Q;
+        }
+        if self.arbiter.is_queued(GifPath::Path1) {
+            s |= stat::P1Q;
+        }
+        if self.arbiter.active().is_some() {
+            s |= stat::OPH;
+        }
+        s |= ((self.arbiter.active & 0x3) as u32) << stat::APU_SHIFT;
+        if self.dir_gs_to_ee {
+            s |= stat::DIR;
+        }
+        s |= ((self.fifo_len & 0x1F) as u32) << stat::FQC_SHIFT;
+        s
+    }
+
+    /// Reads `GIF_CNT` (`10003080h`, ps2tek, "GIF I/O").
+    ///
+    /// Bits 16..=19 encode the register descriptor in progress: `1` = lowest
+    /// (`0`), `2` = 2nd lowest (`1`), ..., `15` = 15th lowest (`14`), `0` =
+    /// highest (`15`). Only readable while paused by `GIF_CTRL`.
+    #[must_use]
+    pub const fn cnt_value(&self) -> u32 {
+        if !self.is_paused() {
+            return 0;
+        }
+        let reg_field =
+            if self.in_tag_data && !matches!(GifFormat::from_flg(self.tag_flg), GifFormat::Image) {
+                ((self.tag_reg_idx + 1) & 0xF) as u32
+            } else {
+                0
+            };
+        ((self.tag_nloop_rem & 0x7FFF) as u32)
+            | (reg_field << 16)
+            | (((self.vu_addr & 0x3FF) as u32) << 20)
+    }
+
+    /// Processes a single quadword for the currently active path.
+    fn process_qword<G: GsInput>(&mut self, qw: Qword, gs: &mut G, now: Cycle) {
+        if !self.in_tag_data {
+            self.begin_tag(qw, gs, now);
+            return;
+        }
+        match GifFormat::from_flg(self.tag_flg) {
+            GifFormat::Packed => self.process_packed(qw, gs, now),
+            GifFormat::Reglist => self.process_reglist(qw, gs, now),
+            GifFormat::Image => self.process_image(qw, gs, now),
+        }
+    }
+
+    /// Parses a GIFtag quadword and sets up payload state (ps2tek, "GIFtags").
+    fn begin_tag<G: GsInput>(&mut self, qw: Qword, gs: &mut G, now: Cycle) {
+        self.last_tag = [qw as u32, (qw >> 32) as u32, (qw >> 64) as u32, (qw >> 96) as u32];
+        // ps2tek ("GIFtags"): GS Q is initialized to 1.0f when reading a GIFtag.
+        self.internal_q = FLOAT_ONE_BITS;
+        let tag = GifTag::from_qword(qw);
+        self.tag_eop = tag.eop;
+        self.tag_flg = tag.flg;
+        self.tag_nregs = tag.nregs;
+        self.tag_reg_idx = 0;
+        self.tag_regs = tag.regs;
+        self.tag_nloop_rem = tag.nloop;
+
+        // ps2tek ("GIFtags"): When NLOOP == 0, all fields are ignored except
+        // EOP and no further processing is done.
+        if tag.nloop == 0 {
+            self.in_tag_data = false;
+            if tag.eop {
+                self.arbiter.stop();
+            }
+            return;
+        }
+
+        // ps2tek ("GIFtags"): Bits 47..=57 are sent to GS PRIM if bit 46 == 1.
+        // Whether PRE takes effect in IMAGE mode is not separately stated in
+        // ps2tek; we apply it whenever NLOOP > 0 and PRE == 1.
+        if tag.pre {
+            gs.write_reg(gs_reg::PRIM, u64::from(tag.prim), now);
+        }
+        self.in_tag_data = true;
+    }
+
+    /// Processes one quadword in `PACKED` format (ps2tek, "GIF Data Formats").
+    fn process_packed<G: GsInput>(&mut self, qw: Qword, gs: &mut G, now: Cycle) {
+        let reg = reg_descriptor(self.tag_regs, self.tag_reg_idx);
+        let lo = qw as u64;
+        let hi = (qw >> 64) as u64;
+        match reg {
+            packed_reg::PRIM => gs.write_reg(gs_reg::PRIM, lo & 0x7FF, now),
+            packed_reg::RGBA => {
+                let r = lo & 0xFF;
+                let g = (lo >> 32) & 0xFF;
+                let b = hi & 0xFF;
+                let a = (hi >> 32) & 0xFF;
+                let val = r | (g << 8) | (b << 16) | (a << 24) | (u64::from(self.internal_q) << 32);
+                gs.write_reg(gs_reg::RGBAQ, val, now);
+            }
+            packed_reg::STQ => {
+                // ps2tek: bits 0..=31 S, 32..=63 T, 64..=95 Q.
+                self.internal_q = (hi & 0xFFFF_FFFF) as u32;
+                gs.write_reg(gs_reg::ST, lo, now);
+            }
+            packed_reg::UV => {
+                let u = lo & 0x3FFF;
+                let v = (lo >> 32) & 0x3FFF;
+                gs.write_reg(gs_reg::UV, u | (v << 16), now);
+            }
+            packed_reg::XYZF2 => {
+                // ps2tek: X 0..=15, Y 32..=47, Z 68..=91 (24-bit), F 100..=107,
+                // bit 111 disables drawing (1=XYZF3, 0=XYZF2).
+                let x = lo & 0xFFFF;
+                let y = (lo >> 32) & 0xFFFF;
+                let z = (hi >> 4) & 0xFF_FFFF;
+                let f = (hi >> 36) & 0xFF;
+                let adc = ((hi >> 47) & 1) != 0;
+                let val = x | (y << 16) | (z << 32) | (f << 56);
+                let target = if adc { gs_reg::XYZF3 } else { gs_reg::XYZF2 };
+                gs.write_reg(target, val, now);
+            }
+            packed_reg::XYZ2 => {
+                // ps2tek: X 0..=15, Y 32..=47, Z 64..=95 (32-bit), bit 111
+                // disables drawing (1=XYZ3, 0=XYZ2).
+                let x = lo & 0xFFFF;
+                let y = (lo >> 32) & 0xFFFF;
+                let z = hi & 0xFFFF_FFFF;
+                let adc = ((hi >> 47) & 1) != 0;
+                let val = x | (y << 16) | (z << 32);
+                let target = if adc { gs_reg::XYZ3 } else { gs_reg::XYZ2 };
+                gs.write_reg(target, val, now);
+            }
+            packed_reg::FOG => {
+                // ps2tek ("GIF Data Formats"): bits 100..=107 -> F; ("GS Fog"):
+                // FOG register bits 0..=7 hold F.
+                let f = (hi >> 36) & 0xFF;
+                gs.write_reg(gs_reg::FOG, f, now);
+            }
+            packed_reg::AD => {
+                // ps2tek: bits 0..=63 data, bits 64..=71 register address.
+                let addr = (hi & 0xFF) as u8;
+                if addr == gs_reg::HWREG {
+                    gs.write_image(lo, now);
+                } else {
+                    gs.write_reg(addr, lo, now);
+                }
+            }
+            packed_reg::NOP => {}
+            other => {
+                // ps2tek: all other descriptors send the lower 64 bits directly
+                // to the register and discard the upper 64 bits.
+                gs.write_reg(other, lo, now);
+            }
+        }
+        self.advance_reg();
+    }
+
+    /// Processes one quadword (up to two doublewords) in `REGLIST` format
+    /// (ps2tek, "GIF Data Formats").
+    fn process_reglist<G: GsInput>(&mut self, qw: Qword, gs: &mut G, now: Cycle) {
+        let lo = qw as u64;
+        let hi = (qw >> 64) as u64;
+        self.emit_reglist_dword(lo, gs, now);
+        if !self.in_tag_data {
+            // ps2tek: when NREGS * NLOOP is odd, the last doubleword is
+            // discarded.
+            return;
+        }
+        self.emit_reglist_dword(hi, gs, now);
+    }
+
+    /// Emits one 64-bit doubleword in `REGLIST` format and advances the loop.
+    fn emit_reglist_dword<G: GsInput>(&mut self, dw: u64, gs: &mut G, now: Cycle) {
+        let reg = reg_descriptor(self.tag_regs, self.tag_reg_idx);
+        if reg != packed_reg::NOP {
+            gs.write_reg(reg, dw, now);
+        }
+        self.advance_reg();
+    }
+
+    /// Processes one quadword (two `HWREG` doublewords) in `IMAGE` format
+    /// (ps2tek, "GIF Data Formats").
+    fn process_image<G: GsInput>(&mut self, qw: Qword, gs: &mut G, now: Cycle) {
+        gs.write_image(qw as u64, now);
+        gs.write_image((qw >> 64) as u64, now);
+        self.tag_nloop_rem = self.tag_nloop_rem.saturating_sub(1);
+        if self.tag_nloop_rem == 0 {
+            self.finish_tag();
+        }
+    }
+
+    /// Advances the register descriptor index and `NLOOP` counter.
+    fn advance_reg(&mut self) {
+        self.tag_reg_idx += 1;
+        if self.tag_reg_idx >= self.tag_nregs {
+            self.tag_reg_idx = 0;
+            self.tag_nloop_rem = self.tag_nloop_rem.saturating_sub(1);
+            if self.tag_nloop_rem == 0 {
+                self.finish_tag();
+            }
+        }
+    }
+
+    /// Finishes the current GIFtag, stopping the active path on `EOP`.
+    fn finish_tag(&mut self) {
+        self.in_tag_data = false;
+        if self.tag_eop {
+            self.arbiter.stop();
+        }
+    }
+
+    /// Updates `arbiter.path3_masked` from both mask sources and refreshes
+    /// `GIF_STAT`.
+    fn sync_path3_mask(&mut self) {
+        self.arbiter.path3_masked = self.mode_mask_active || self.vif_mask_active;
+        self.refresh_stat();
+    }
+
+    /// Synchronizes cached `self.stat` with [`Self::stat_value`].
+    fn refresh_stat(&mut self) {
+        self.stat = self.stat_value();
+    }
+
+    /// Handles a write to `GIF_CTRL` (`10003000h`; ps2tek, "GIF I/O").
+    fn write_ctrl(&mut self, value: u32) {
+        if (value & ctrl::RST) != 0 {
+            self.arbiter.reset_paths();
+            self.in_tag_data = false;
+            self.tag_nloop_rem = 0;
+            self.tag_eop = false;
+            self.tag_flg = 0;
+            self.tag_nregs = 0;
+            self.tag_reg_idx = 0;
+            self.tag_regs = 0;
+            self.vu_addr = 0;
+            self.p3cnt = 0;
+            self.p3tag = 0;
+            self.last_tag = [0; 4];
+            self.fifo_head = 0;
+            self.fifo_len = 0;
+            self.internal_q = FLOAT_ONE_BITS;
+        }
+        self.ctrl = value & ctrl::PSE;
+        self.refresh_stat();
+    }
+
+    /// Handles a write to `GIF_MODE` (`10003010h`; ps2tek, "GIF I/O").
+    fn write_mode(&mut self, value: u32) {
+        self.mode = value & (mode::M3R | mode::IMT);
+        if (value & mode::M3R) != 0 {
+            if self.path3_dma_active {
+                // ps2tek: When PATH3 is masked by GIF_MODE and GIF DMA is
+                // ongoing, the mask applies once GIF DMA ends its transfer.
+                self.mode_mask_pending = true;
+            } else {
+                self.mode_mask_active = true;
+                self.mode_mask_pending = false;
+            }
+        } else {
+            self.mode_mask_active = false;
+            self.mode_mask_pending = false;
+        }
+        self.sync_path3_mask();
+    }
+
+    /// Reads one 32-bit GIF I/O register at `offset` in
+    /// [`ps2_types::map::IoBlock::Gif`] (ps2tek, "GIF I/O").
+    fn read_reg32(&self, off: u32) -> u32 {
+        let paused = self.is_paused();
+        match off & !0xF {
+            offset::STAT => self.stat_value(),
+            offset::TAG0 if paused => self.last_tag[0],
+            offset::TAG1 if paused => self.last_tag[1],
+            offset::TAG2 if paused => self.last_tag[2],
+            offset::TAG3 if paused => self.last_tag[3],
+            offset::CNT => self.cnt_value(),
+            offset::P3CNT if paused => self.p3cnt,
+            offset::P3TAG if paused => self.p3tag,
+            _ => 0,
+        }
+    }
+
+    /// Writes one 32-bit GIF I/O register at `offset` in
+    /// [`ps2_types::map::IoBlock::Gif`] (ps2tek, "GIF I/O").
+    fn write_reg32(&mut self, off: u32, value: u32) {
+        match off & !0xF {
+            offset::CTRL => self.write_ctrl(value),
+            offset::MODE => self.write_mode(value),
+            _ => {}
+        }
+    }
+}
+
+impl Timed for Gif {
+    /// The GIF has no autonomous timer or interrupt; its per-quadword cycle
+    /// latency is not known (ps2tek gives none; see `docs/hw/gif.md`).
+    fn next_event(&self) -> Cycle {
+        NEVER
+    }
+
+    fn catch_up(&mut self, to: Cycle) {
+        if to > self.at {
+            self.at = to;
+        }
+    }
+}
+
+impl Device for Gif {
+    fn read8(&mut self, offset: u32, now: Cycle) -> (u8, Cost) {
+        self.catch_up(now);
+        let shift = (offset & 3) * 8;
+        // Access cost not known (ps2tek gives no I/O register latency).
+        (((self.read_reg32(offset) >> shift) & 0xFF) as u8, 0)
+    }
+
+    fn read16(&mut self, offset: u32, now: Cycle) -> (u16, Cost) {
+        self.catch_up(now);
+        let shift = (offset & 2) * 8;
+        (((self.read_reg32(offset) >> shift) & 0xFFFF) as u16, 0)
+    }
+
+    fn read32(&mut self, offset: u32, now: Cycle) -> (u32, Cost) {
+        self.catch_up(now);
+        (self.read_reg32(offset), 0)
+    }
+
+    fn read64(&mut self, offset: u32, now: Cycle) -> (u64, Cost) {
+        self.catch_up(now);
+        (u64::from(self.read_reg32(offset)), 0)
+    }
+
+    fn read128(&mut self, offset: u32, now: Cycle) -> (u128, Cost) {
+        self.catch_up(now);
+        (u128::from(self.read_reg32(offset)), 0)
+    }
+
+    fn write8(&mut self, offset: u32, value: u8, now: Cycle) -> Cost {
+        self.catch_up(now);
+        let shift = (offset & 3) * 8;
+        self.write_reg32(offset, u32::from(value) << shift);
+        0
+    }
+
+    fn write16(&mut self, offset: u32, value: u16, now: Cycle) -> Cost {
+        self.catch_up(now);
+        let shift = (offset & 2) * 8;
+        self.write_reg32(offset, u32::from(value) << shift);
+        0
+    }
+
+    fn write32(&mut self, offset: u32, value: u32, now: Cycle) -> Cost {
+        self.catch_up(now);
+        self.write_reg32(offset, value);
+        0
+    }
+
+    fn write64(&mut self, offset: u32, value: u64, now: Cycle) -> Cost {
+        self.catch_up(now);
+        self.write_reg32(offset, value as u32);
+        0
+    }
+
+    fn write128(&mut self, offset: u32, value: u128, now: Cycle) -> Cost {
+        self.catch_up(now);
+        self.write_reg32(offset, value as u32);
+        0
+    }
+}
+
+impl DmaPeer for Gif {
+    /// PATH3 requests DMA whenever the GIF is not paused and the 16-quadword
+    /// FIFO can accept (EE->GS) or provide (GS->EE) data. Even when PATH3 is
+    /// masked, the FIFO accepts up to 16 quadwords from DMA (ps2tek, "GIF
+    /// PATH3 Masking").
+    fn dreq(&mut self, now: Cycle) -> bool {
+        self.catch_up(now);
+        if self.is_paused() {
+            return false;
+        }
+        if self.dir_gs_to_ee {
+            self.fifo_len > 0
+        } else {
+            usize::from(self.fifo_len) < PATH3_FIFO_QWORDS
+        }
+    }
+
+    fn transfer_qwords(&mut self, dir: Direction, data: &mut [Qword], now: Cycle) -> usize {
+        self.catch_up(now);
+        if self.is_paused() || data.is_empty() {
+            return 0;
+        }
+        let mut moved = 0;
+        match dir {
+            Direction::ToPeer => {
+                if self.dir_gs_to_ee {
+                    return 0;
+                }
+                self.path3_dma_active = true;
+                for &qw in data.iter() {
+                    if !self.push_path3_fifo(qw) {
+                        break;
+                    }
+                    moved += 1;
+                }
+            }
+            Direction::FromPeer => {
+                if !self.dir_gs_to_ee {
+                    return 0;
+                }
+                self.path3_dma_active = true;
+                for slot in data.iter_mut() {
+                    let Some(qw) = self.pop_path3_fifo() else {
+                        break;
+                    };
+                    *slot = qw;
+                    moved += 1;
+                }
+                self.refresh_stat();
+            }
+        }
+        moved
+    }
+
+    fn end(&mut self, now: Cycle) {
+        self.catch_up(now);
+        self.path3_dma_active = false;
+        if self.mode_mask_pending {
+            self.mode_mask_active = true;
+            self.mode_mask_pending = false;
+            self.sync_path3_mask();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ps2_types::sched::lazy_matches_stepped;
+
+    /// Records every `GsInput` call from the GIF for assertions.
+    #[derive(Default)]
+    struct MockGs {
+        regs: Vec<(u8, u64)>,
+        images: Vec<u64>,
+        read_queue: Vec<u64>,
+    }
+
+    impl GsInput for MockGs {
+        fn write_reg(&mut self, reg: u8, value: u64, _now: Cycle) {
+            self.regs.push((reg, value));
+        }
+
+        fn write_image(&mut self, value: u64, _now: Cycle) {
+            self.images.push(value);
+        }
+
+        fn read_image(&mut self, _now: Cycle) -> Option<u64> {
+            if self.read_queue.is_empty() { None } else { Some(self.read_queue.remove(0)) }
+        }
+    }
+
+    fn make_tag(
+        nloop: u16,
+        eop: bool,
+        pre: bool,
+        prim: u16,
+        flg: u8,
+        nregs: u8,
+        regs: u64,
+    ) -> Qword {
+        let lo = u64::from(nloop & 0x7FFF)
+            | (u64::from(eop) << 15)
+            | (u64::from(pre) << 46)
+            | (u64::from(prim & 0x7FF) << 47)
+            | (u64::from(flg & 0x3) << 58)
+            | (u64::from(nregs & 0xF) << 60);
+        u128::from(lo) | (u128::from(regs) << 64)
+    }
 
     #[test]
     fn the_saved_layout_of_the_gif_is_pinned() {
         let mut io = StateIo::probe();
         Gif::default().state_section(&mut io);
-        assert_eq!(io.shape(), "GIF v1{8,4,4,4,4,1,1,1,}");
+        let expected = format!(
+            "GIF v1{{8,4,4,4,4,4,4,4,4,4,1,1,1,1,1,1,1,1,1,2,1,1,1,1,8,2,4,{}{}1,1,}}",
+            "8,".repeat(PATH3_FIFO_QWORDS),
+            "8,".repeat(PATH3_FIFO_QWORDS),
+        );
+        assert_eq!(io.shape(), expected);
+    }
+
+    #[test]
+    fn gif_savestate_round_trip_preserves_state() {
+        let mut gif = Gif::new();
+        gif.at = 12_345;
+        gif.write32(offset::MODE, mode::IMT, 100);
+        gif.set_vif_path3_mask(true);
+        assert!(gif.push_path3_fifo(0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00));
+        let mut io = StateIo::save();
+        gif.state_section(&mut io);
+        let bytes = io.into_bytes();
+
+        let mut loaded = Gif::new();
+        let mut load_io = StateIo::load(bytes);
+        loaded.state_section(&mut load_io);
+        assert_eq!(load_io.failed(), None);
+        assert_eq!(loaded, gif);
+    }
+
+    #[test]
+    fn gif_lazy_catch_up_matches_stepped() {
+        let gif = Gif::new();
+        assert!(lazy_matches_stepped(&gif, 0, 500));
     }
 
     #[test]
@@ -148,5 +1024,355 @@ mod tests {
         assert_eq!(arbiter.choose(), None);
         arbiter.path3_masked = false;
         assert_eq!(arbiter.choose(), Some(GifPath::Path3));
+    }
+
+    #[test]
+    fn giftag_nloop_zero_ignores_pre_and_respects_eop() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        // NLOOP=0, EOP=true, PRE=true, PRIM=3 (should be ignored per ps2tek).
+        let tag = make_tag(0, true, true, 3, 0, 1, 0xE);
+        assert!(gif.feed_qword(GifPath::Path1, tag, &mut gs, 10));
+        assert!(gs.regs.is_empty());
+        assert_eq!(gif.arbiter.active(), None);
+    }
+
+    #[test]
+    fn packed_mode_unpacks_rgba_stq_uv_xyz2_xyzf2_fog_ad_and_nop() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        // 9 descriptors: STQ(2), RGBA(1), UV(3), XYZF2(4), XYZ2(5), FOG(A),
+        // A+D(E), NOP(F), and descriptor 8 = PRIM(0x0) in bits 32..=35.
+        let regs = 0x2
+            | (0x1 << 4)
+            | (0x3 << 8)
+            | (0x4 << 12)
+            | (0x5 << 16)
+            | (0xA << 20)
+            | (0xE << 24)
+            | (0xF << 28);
+        let tag = make_tag(1, true, true, 0x03, 0, 9, regs);
+        let q_bits = 2.0_f32.to_bits();
+        let s_bits = 0.5_f32.to_bits();
+        let t_bits = 0.25_f32.to_bits();
+        let stq_qw = u128::from(s_bits) | (u128::from(t_bits) << 32) | (u128::from(q_bits) << 64);
+        let rgba_qw = u128::from(0x12u64)
+            | (u128::from(0x34u64) << 32)
+            | (u128::from(0x56u64) << 64)
+            | (u128::from(0x78u64) << 96);
+        let uv_qw = u128::from(0x123u64) | (u128::from(0x456u64) << 32);
+        // XYZF2 with ADC=1 -> should target XYZF3 (0x0C).
+        let xyzf_qw = u128::from(0x0100u64)
+            | (u128::from(0x0200u64) << 32)
+            | (u128::from(0xAB_CDEFu64) << 68)
+            | (u128::from(0x99u64) << 100)
+            | (1u128 << 111);
+        // XYZ2 with ADC=0 -> targets XYZ2 (0x05).
+        let xyz2_qw = u128::from(0x0300u64)
+            | (u128::from(0x0400u64) << 32)
+            | (u128::from(0x1122_3344u64) << 64);
+        let fog_qw = u128::from(0x5Au64) << 100;
+        let ad_qw = u128::from(0xDEAD_BEEF_CAFE_BABEu64) | (u128::from(0x4Cu64) << 64);
+        let nop_qw = u128::MAX;
+        let prim_qw = u128::from(0x06u64);
+
+        let packet =
+            [tag, stq_qw, rgba_qw, uv_qw, xyzf_qw, xyz2_qw, fog_qw, ad_qw, nop_qw, prim_qw];
+        assert_eq!(gif.feed_slice(GifPath::Path1, &packet, &mut gs, 20), packet.len());
+        assert_eq!(gif.arbiter.active(), None);
+        assert_eq!(
+            gs.regs,
+            vec![
+                (gs_reg::PRIM, 0x03),
+                (gs_reg::ST, u64::from(s_bits) | (u64::from(t_bits) << 32)),
+                (gs_reg::RGBAQ, 0x7856_3412 | (u64::from(q_bits) << 32)),
+                (gs_reg::UV, 0x0123 | (0x0456 << 16)),
+                (gs_reg::XYZF3, 0x0100 | (0x0200 << 16) | (0xAB_CDEF << 32) | (0x99 << 56)),
+                (gs_reg::XYZ2, 0x0300 | (0x0400 << 16) | (0x1122_3344 << 32)),
+                (gs_reg::FOG, 0x5A),
+                (0x4C, 0xDEAD_BEEF_CAFE_BABE),
+                (gs_reg::PRIM, 0x06),
+            ]
+        );
+    }
+
+    #[test]
+    fn giftag_initializes_q_to_one() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        // Set Q to 5.0 in first tag, then read a second tag that only writes RGBA.
+        let tag1 = make_tag(1, true, false, 0, 0, 1, 0x2);
+        let stq = u128::from(5.0_f32.to_bits()) << 64;
+        let tag2 = make_tag(1, true, false, 0, 0, 1, 0x1);
+        let rgba = 0xFFu128;
+        assert_eq!(gif.feed_slice(GifPath::Path2, &[tag1, stq, tag2, rgba], &mut gs, 30), 4);
+        assert_eq!(gs.regs[1], (gs_reg::RGBAQ, 0xFF | (u64::from(FLOAT_ONE_BITS) << 32)));
+    }
+
+    #[test]
+    fn reglist_mode_discards_trailing_doubleword_when_count_is_odd() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        // NLOOP=1, NREGS=3 (odd): RGBAQ(1), XYZ2(5), XYZ2(5).
+        let tag = make_tag(1, true, false, 0, 1, 3, 0x1 | (0x5 << 4) | (0x5 << 8));
+        let qw0 = u128::from(0x1111u64) | (u128::from(0x2222u64) << 64);
+        let qw1 = u128::from(0x3333u64) | (u128::from(0x9999u64) << 64);
+        assert_eq!(gif.feed_slice(GifPath::Path2, &[tag, qw0, qw1], &mut gs, 40), 3);
+        assert_eq!(
+            gs.regs,
+            vec![(gs_reg::RGBAQ, 0x1111), (gs_reg::XYZ2, 0x2222), (gs_reg::XYZ2, 0x3333)]
+        );
+        assert_eq!(gif.arbiter.active(), None);
+    }
+
+    #[test]
+    fn image_mode_sends_two_hwreg_doublewords_per_quadword() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        let tag = make_tag(2, true, false, 0, 2, 0, 0);
+        let qw0 =
+            u128::from(0xAAAA_BBBB_CCCC_DDDDu64) | (u128::from(0x1111_2222_3333_4444u64) << 64);
+        let qw1 =
+            u128::from(0x5555_6666_7777_8888u64) | (u128::from(0x9999_0000_EEEE_FFFFu64) << 64);
+        assert!(gif.feed_qword(GifPath::Path3, tag, &mut gs, 50));
+        assert!(gif.path3_in_image_mode());
+        assert_eq!(gif.feed_slice(GifPath::Path3, &[qw0, qw1], &mut gs, 52), 2);
+        assert!(!gif.path3_in_image_mode());
+        assert_eq!(
+            gs.images,
+            vec![
+                0xAAAA_BBBB_CCCC_DDDD,
+                0x1111_2222_3333_4444,
+                0x5555_6666_7777_8888,
+                0x9999_0000_EEEE_FFFF,
+            ]
+        );
+    }
+
+    #[test]
+    fn path3_fifo_accepts_16_qwords_while_masked_and_drains_when_unmasked() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        // Mask PATH3 via VIF1 before DMA starts (ps2tek, "GIF PATH3 Masking").
+        gif.set_vif_path3_mask(true);
+        assert_ne!(gif.read32(offset::STAT, 0).0 & stat::M3P, 0);
+
+        let tag = make_tag(15, true, false, 0, 2, 0, 0);
+        let mut dma_buf = [0u128; 17];
+        dma_buf[0] = tag;
+        for (i, slot) in dma_buf[1..].iter_mut().enumerate() {
+            *slot = u128::from(i as u64 + 1);
+        }
+        assert!(gif.dreq(10));
+        // Only 16 quadwords fit in the PATH3 FIFO.
+        assert_eq!(gif.transfer_qwords(Direction::ToPeer, &mut dma_buf, 10), 16);
+        assert!(!gif.dreq(10));
+        assert_eq!(gif.fifo_qwords(), 16);
+        assert_eq!(gif.drain_path3(&mut gs, 12), 0);
+        assert!(gs.images.is_empty());
+
+        // Lift mask: all 16 quadwords (1 tag + 15 IMAGE qwords = 30 dwords) drain.
+        gif.set_vif_path3_mask(false);
+        assert_eq!(gif.drain_path3(&mut gs, 20), 16);
+        assert_eq!(gs.images.len(), 30);
+        assert_eq!(gif.fifo_qwords(), 0);
+        assert!(gif.dreq(20));
+    }
+
+    #[test]
+    fn gif_mode_path3_mask_waits_until_ongoing_dma_ends() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        let tag = make_tag(1, true, false, 0, 2, 0, 0);
+        let mut buf = [tag, 42u128];
+        assert_eq!(gif.transfer_qwords(Direction::ToPeer, &mut buf, 10), 2);
+        // Mask PATH3 via GIF_MODE while DMA is still active: must defer!
+        gif.write32(offset::MODE, mode::M3R, 12);
+        assert!(!gif.arbiter.path3_masked);
+        assert_eq!(gif.drain_path3(&mut gs, 14), 2);
+        assert_eq!(gs.images.len(), 2);
+
+        // When DMA ends, the pending mask activates.
+        gif.end(16);
+        assert!(gif.arbiter.path3_masked);
+        assert_ne!(gif.read32(offset::STAT, 16).0 & stat::M3R, 0);
+
+        // Mismatched direction or empty transfer must not leave path3_dma_active set.
+        let mut idle_gif = Gif::new();
+        let mut empty: [u128; 0] = [];
+        assert_eq!(idle_gif.transfer_qwords(Direction::ToPeer, &mut empty, 0), 0);
+        assert_eq!(idle_gif.transfer_qwords(Direction::FromPeer, &mut buf, 2), 0);
+        idle_gif.write32(offset::MODE, mode::M3R, 4);
+        assert!(idle_gif.arbiter.path3_masked);
+    }
+
+    #[test]
+    fn path1_waits_for_running_path3_packet_then_wins_before_next_path3_packet() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        // Queue two 2-qword packets on PATH3.
+        let p3_tag = make_tag(1, true, false, 0, 0, 1, 0x0);
+        let p3_data1 = 1u128;
+        let p3_data2 = 2u128;
+        assert!(gif.push_path3_fifo(p3_tag));
+        assert!(gif.push_path3_fifo(p3_data1));
+        assert!(gif.push_path3_fifo(p3_tag));
+        assert!(gif.push_path3_fifo(p3_data2));
+
+        // Start PATH3 by consuming its first quadword (the tag).
+        assert_eq!(gif.arbiter.choose(), Some(GifPath::Path3));
+        let first = gif.pop_path3_fifo().unwrap();
+        gif.process_qword(first, &mut gs, 10);
+
+        // VU1 tries PATH1 while PATH3 is mid-packet: PATH1 must wait.
+        let p1_tag = make_tag(1, true, false, 0, 0, 1, 0x0);
+        let p1_data = 5u128;
+        assert!(!gif.feed_qword(GifPath::Path1, p1_tag, &mut gs, 12));
+        assert!(gif.arbiter.is_queued(GifPath::Path1));
+
+        // Drain PATH3: finishes packet 1 (EOP), then sees PATH1 queued and stops!
+        assert_eq!(gif.drain_path3(&mut gs, 14), 1);
+        assert_eq!(gs.regs, vec![(gs_reg::PRIM, 1)]);
+        assert_eq!(gif.fifo_qwords(), 2);
+
+        // PATH1 now runs before PATH3's second packet.
+        assert_eq!(gif.feed_slice(GifPath::Path1, &[p1_tag, p1_data], &mut gs, 16), 2);
+        assert_eq!(gs.regs, vec![(gs_reg::PRIM, 1), (gs_reg::PRIM, 5)]);
+
+        // Now PATH3's second packet drains.
+        assert_eq!(gif.drain_path3(&mut gs, 18), 2);
+        assert_eq!(gs.regs, vec![(gs_reg::PRIM, 1), (gs_reg::PRIM, 5), (gs_reg::PRIM, 2)]);
+    }
+
+    #[test]
+    fn gif_tag_and_cnt_registers_are_only_readable_while_paused() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        let tag = make_tag(4, true, false, 0, 0, 2, 0x1 | (0x5 << 4));
+        assert!(gif.feed_qword(GifPath::Path1, tag, &mut gs, 10));
+        // Not paused: TAG0..3 and CNT read as 0.
+        assert_eq!(gif.read32(offset::TAG0, 12).0, 0);
+        assert_eq!(gif.read32(offset::CNT, 12).0, 0);
+
+        // Pause via GIF_CTRL bit 3.
+        gif.write32(offset::CTRL, ctrl::PSE, 14);
+        assert_eq!(gif.read32(offset::TAG0, 16).0, tag as u32);
+        assert_eq!(gif.read32(offset::TAG2, 16).0, (tag >> 64) as u32);
+        // NLOOP remaining = 4, reg index 0 -> field value 1 (lowest).
+        assert_eq!(gif.read32(offset::CNT, 16).0, 4 | (1 << 16));
+
+        // Reset via GIF_CTRL bit 0 clears pause and state.
+        gif.write32(offset::CTRL, ctrl::RST, 18);
+        assert!(!gif.is_paused());
+        assert_eq!(gif.arbiter.active(), None);
+    }
+
+    #[test]
+    fn gs_to_ee_pump_fills_fifo_for_dma_from_peer() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs {
+            read_queue: vec![0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+            ..MockGs::default()
+        };
+        gif.set_direction_gs_to_ee(true);
+        assert!(!gif.dreq(10));
+        assert_eq!(gif.pump_gs_to_ee(&mut gs, 12), 1);
+        assert!(gif.dreq(12));
+        let mut out = [0u128; 2];
+        assert_eq!(gif.transfer_qwords(Direction::FromPeer, &mut out, 14), 1);
+        assert_eq!(
+            out[0],
+            u128::from(0x1111_2222_3333_4444u64) | (u128::from(0x5555_6666_7777_8888u64) << 64)
+        );
+    }
+
+    #[test]
+    fn giftag_nregs_zero_decodes_as_sixteen_registers() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        // 16 descriptors: 15 NOPs (0xF) followed by PRIM (0x0) in the highest nibble.
+        let regs = 0x0FFF_FFFF_FFFF_FFFFu64;
+        let tag = make_tag(1, true, false, 0, 0, 0, regs);
+        let mut packet = [0u128; 17];
+        packet[0] = tag;
+        packet[16] = 0x04;
+        assert_eq!(gif.feed_slice(GifPath::Path1, &packet, &mut gs, 100), 17);
+        assert_eq!(gs.regs, vec![(gs_reg::PRIM, 0x04)]);
+        assert_eq!(gif.arbiter.active(), None);
+    }
+
+    #[test]
+    fn multi_tag_packet_holds_path_until_eop_is_set() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        let tag1 = make_tag(1, false, false, 0, 0, 1, 0x0);
+        let tag2 = make_tag(1, true, false, 0, 0, 1, 0x0);
+        assert_eq!(gif.feed_slice(GifPath::Path2, &[tag1, 1], &mut gs, 10), 2);
+        // EOP was false: PATH2 still owns the GIF, so PATH1 must wait.
+        assert_eq!(gif.arbiter.active(), Some(GifPath::Path2));
+        assert!(!gif.feed_qword(GifPath::Path1, tag2, &mut gs, 12));
+        // Second tag with EOP=true finishes PATH2.
+        assert_eq!(gif.feed_slice(GifPath::Path2, &[tag2, 2], &mut gs, 14), 2);
+        assert_eq!(gif.arbiter.active(), None);
+        assert_eq!(gs.regs, vec![(gs_reg::PRIM, 1), (gs_reg::PRIM, 2)]);
+    }
+
+    #[test]
+    fn packed_ad_to_hwreg_forwards_to_write_image_and_other_regs_pass_lower_64_bits() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        // Two descriptors: A+D (0xE) and TEX0_1 (0x6, passthrough).
+        let tag = make_tag(1, true, false, 0, 0, 2, 0xE | (0x6 << 4));
+        let ad_hwreg = u128::from(0xCAFE_BABE_1234_5678u64) | (u128::from(gs_reg::HWREG) << 64);
+        let tex0_qw = u128::from(0x0011_2233_4455_6677u64) | (u128::from(0xFFFF_FFFFu64) << 64);
+        assert_eq!(gif.feed_slice(GifPath::Path1, &[tag, ad_hwreg, tex0_qw], &mut gs, 10), 3);
+        assert_eq!(gs.images, vec![0xCAFE_BABE_1234_5678]);
+        assert_eq!(gs.regs, vec![(0x06, 0x0011_2233_4455_6677)]);
+    }
+
+    #[test]
+    fn loading_out_of_range_gif_state_clamps_fifo_and_tag_cursors() {
+        let mut bad = Gif::new();
+        bad.fifo_head = 0xFF;
+        bad.fifo_len = 0xFF;
+        bad.tag_flg = 0xFF;
+        bad.tag_nloop_rem = 0xFFFF;
+        bad.tag_nregs = 0;
+        bad.in_tag_data = true;
+        bad.tag_reg_idx = 0xFF;
+        bad.vu_addr = 0xFFFF;
+        bad.arbiter.active = 9;
+        bad.arbiter.queued = 0xFF;
+
+        let mut io = StateIo::save();
+        bad.state_section(&mut io);
+        let bytes = io.into_bytes();
+
+        let mut loaded = Gif::new();
+        let mut load_io = StateIo::load(bytes);
+        loaded.state_section(&mut load_io);
+        assert_eq!(load_io.failed(), None);
+        assert!(usize::from(loaded.fifo_head) < PATH3_FIFO_QWORDS);
+        assert_eq!(usize::from(loaded.fifo_len), PATH3_FIFO_QWORDS);
+        assert!(loaded.tag_flg <= 3);
+        assert_eq!(loaded.tag_nloop_rem, 0x7FFF);
+        assert_eq!(loaded.tag_nregs, 16);
+        assert_eq!(loaded.tag_reg_idx, 15);
+        assert_eq!(loaded.vu_addr, 0x3FF);
+        assert_eq!(loaded.arbiter.active, 0);
+        assert_eq!(loaded.arbiter.queued, 0x0E);
+
+        // When in_tag_data with tag_nregs = 3, tag_reg_idx clamps to 2 (0..tag_nregs).
+        let mut bad2 = Gif::new();
+        bad2.in_tag_data = true;
+        bad2.tag_nregs = 3;
+        bad2.tag_reg_idx = 0xFF;
+        let mut io2 = StateIo::save();
+        bad2.state_section(&mut io2);
+        let mut loaded2 = Gif::new();
+        let mut load_io2 = StateIo::load(io2.into_bytes());
+        loaded2.state_section(&mut load_io2);
+        assert_eq!(load_io2.failed(), None);
+        assert_eq!(loaded2.tag_reg_idx, 2);
     }
 }

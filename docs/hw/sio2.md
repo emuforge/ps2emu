@@ -1,14 +1,50 @@
 # SIO2
 
-The serial interface to the controllers, memory cards and the multitap, on the I/O processor's bus. Crate:
-`ps2-sio2`. **Not built yet.**
+The serial interface to the controllers, memory cards and the multitap, on the I/O processor's bus at
+`1F808200h`. Crate: `ps2-sio2`.
 
-Registers: `SEND3` at 1F808200h (40h bytes), `SEND1` and `SEND2` at 1F808240h, `FIFOIN` 1F808260h, `FIFOOUT`
-1F808264h, `CTRL` 1F808268h, `RECV1` to `RECV3` at 1F80826Ch, 1F808270h and 1F808274h (ps2tek, "I/O Maps",
-"SIO2 Registers"). It moves data with the I/O processor's DMA channels 11 and 12 (`IopDmaPeer`) and raises its
-SIO2 line.
+## Implemented
+
+- **Registers (`1F808200h`–`1F808280h`, `Device`):** `SEND3` (`1F808200h`, 16 words: port bits 0–1, real length
+  bits 18–26; note ps2tek has a bit-width typo writing `18-24`, while 133-byte memory card `42h`/`43h` frames require
+  the 9-bit `18-26` width matching bits `8-16`), `SEND1`/`SEND2` (`1F808240h`, 8 words), `FIFOIN` (`1F808260h`),
+  `FIFOOUT` (`1F808264h`), `CTRL` (`1F808268h`: bit 0 start, bits 2–3 reset), `RECV1` (`1F80826Ch`: `1100h` connected,
+  `1D100h` disconnected), `RECV2` (`1F808270h`: `0Fh`), `RECV3` (`1F808274h`), and `ISTAT` (`1F808280h`, W1C).
+- **DMA & IRQs:** `Sio2InDma` (IOP DMA channel 11) feeds `FIFOIN`, `Sio2OutDma` (IOP DMA channel 12) drains
+  `FIFOOUT` through `IopDmaPeer` with fixed 2,048-byte FIFOs (no runtime heap allocation), raising `IopIrq::Sio2`
+  on transfer completion.
+- **DualShock / DualShock 2 controllers (`pad.rs`, peripheral `01h`):** digital (`41h`), analog (`73h`), DualShock 2
+  analog+pressure (`79h`), and config mode (`F3h`); commands `41h` (Query Masked Mode), `42h` (Read Data), `43h`
+  (Enter/Exit Config Mode), `45h` (Query Model and Mode), `46h` (Query Act), `47h` (Query Comb), `4Ch` (Query Mode),
+  `4Dh` (Vibration Toggle), and `4Fh` (Set Button Mask).
+  - Note on ps2tek stick axis order: "SIO2 Standard Controllers" both duplicates the fourth label ("Analog right
+    joystick, x-axis") and lists Y before X (`ry, rx, ly, lx`), whereas `pad.rs` emits `rx, ry, lx, ly`. The exact
+    X/Y axis order needs verification against a pad test or hardware.
+- **PS2 8 MB flash memory cards (`memcard.rs`, peripheral `81h`):** `11h` Probe, `12h` Flush, `21h`/`22h`/`23h`
+  Start Erase/Write/Read, `26h` Get Specs (512-byte page + 16-byte ECC spare, 16 pages/erase block, 16,384 pages,
+  XOR checksum `52h`), `27h`/`28h` Set/Get Terminator (reset `55h`), `42h` Write Data, `43h` Read Data (with XOR
+  checksum; note ps2tek's table body has a typo `Command: 42` under `43h`), `81h` Read/Write End, `82h` Erase Block
+  (`FFh` fill), `BFh`/`F0h`/`F3h`/`F7h` detection/auth responses, plus superblock formatting/parsing. Backing flash
+  bytes are excluded from savestates so loading a savestate never loses saves.
+- **Multitap (`multitap.rs`, peripheral `21h`):** slot-selection state scaffold; command bytes await a documented
+  source (below).
+- **Timing & savestates:** implements `Timed` (`next_event` / `catch_up`, tested with `lazy_matches_stepped`) and
+  savestate section `SIO2` v1 with pinned layout test.
+
+## Sources
+
+| Fact | Source |
+|---|---|
+| Register map, `SEND3`/`CTRL`/`RECV1`–`RECV3`/`ISTAT`, peripheral IDs (`01h`, `21h`, `61h`, `81h`), `SIO2MAN` transfer flow | ps2tek, "I/O Maps", "SIO2 Registers" |
+| DualShock / DualShock 2 header, mode bytes, commands `41h`–`4Dh` (and `4Fh` reference), button bits and pressure order | ps2tek, "SIO2 Controller Commands", "SIO2 Standard Controllers" |
+| PS2 memory card geometry, commands `11h`–`F7h`, XOR checksums, superblock layout | ps2tek, "SIO2 PS2 Memcards", "SIO2 PS2 Memcard Filesystem" |
 
 ## Not known yet
 
-- How long a transfer takes, and the controllers' and memory cards' protocols: the SIO2 ticket will list what
-  documents and tests they rest on.
+- **Transfer duration (`CYCLES_PER_BYTE_PLACEHOLDER`):** ps2tek does not document SIO2 baud rate or transfer latency;
+  currently uses 1 IOP cycle (8 EE cycles) per byte as a placeholder until a hardware timing test settles it.
+- **Multitap (`21h`) subcommands:** ps2tek lists only peripheral byte `21h` and not its slot-selection command bytes.
+- **Memory card `F0h AuthXorF0` (SECRMAN / MagicGate) algorithm:** marked TODO in ps2tek.
+- **Controller `4Fh` exact reply bytes and `4Dh` rumble motor bit mapping:** ps2tek notes `4Dh` rumble mapping is
+  unknown and mentions `4Fh` only by number.
+- **`SEND1`/`SEND2` register semantics, `RECV3`, and `CTRL`/`ISTAT` upper bits.**
