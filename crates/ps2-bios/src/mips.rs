@@ -245,6 +245,11 @@ impl Assembler {
         self.emit(i_type(0x0C, rs, rt, imm));
     }
 
+    /// `XORI rt, rs, imm`.
+    pub fn xori(&mut self, rt: u8, rs: u8, imm: u16) {
+        self.emit(i_type(0x0E, rs, rt, imm));
+    }
+
     /// `ADDIU rt, rs, imm`.
     pub fn addiu(&mut self, rt: u8, rs: u8, imm: i16) {
         self.emit(i_type(0x09, rs, rt, imm as u16));
@@ -296,6 +301,11 @@ impl Assembler {
         self.emit(r_type(rs, rt, rd, 0, 0x25));
     }
 
+    /// `XOR rd, rs, rt`.
+    pub fn xor(&mut self, rd: u8, rs: u8, rt: u8) {
+        self.emit(r_type(rs, rt, rd, 0, 0x26));
+    }
+
     /// `NOR rd, rs, rt`.
     pub fn nor(&mut self, rd: u8, rs: u8, rt: u8) {
         self.emit(r_type(rs, rt, rd, 0, 0x27));
@@ -321,6 +331,11 @@ impl Assembler {
         self.emit(r_type(0, rt, rd, sa, 0x02));
     }
 
+    /// `SRA rd, rt, sa`.
+    pub fn sra(&mut self, rd: u8, rt: u8, sa: u8) {
+        self.emit(r_type(0, rt, rd, sa, 0x03));
+    }
+
     /// `SLLV rd, rt, rs`.
     pub fn sllv(&mut self, rd: u8, rt: u8, rs: u8) {
         self.emit(r_type(rs, rt, rd, 0, 0x04));
@@ -329,6 +344,11 @@ impl Assembler {
     /// `SRLV rd, rt, rs`.
     pub fn srlv(&mut self, rd: u8, rt: u8, rs: u8) {
         self.emit(r_type(rs, rt, rd, 0, 0x06));
+    }
+
+    /// `SRAV rd, rt, rs`.
+    pub fn srav(&mut self, rd: u8, rt: u8, rs: u8) {
+        self.emit(r_type(rs, rt, rd, 0, 0x07));
     }
 
     /// `MOVE rd, rs` (`or rd, rs, $zero`).
@@ -361,9 +381,29 @@ impl Assembler {
         self.emit(i_type(0x28, base, rt, offset as u16));
     }
 
+    /// `SH rt, offset(base)`.
+    pub fn sh(&mut self, rt: u8, base: u8, offset: i16) {
+        self.emit(i_type(0x29, base, rt, offset as u16));
+    }
+
+    /// `LB rt, offset(base)`.
+    pub fn lb(&mut self, rt: u8, base: u8, offset: i16) {
+        self.emit(i_type(0x20, base, rt, offset as u16));
+    }
+
+    /// `LH rt, offset(base)`.
+    pub fn lh(&mut self, rt: u8, base: u8, offset: i16) {
+        self.emit(i_type(0x21, base, rt, offset as u16));
+    }
+
     /// `LBU rt, offset(base)`.
     pub fn lbu(&mut self, rt: u8, base: u8, offset: i16) {
         self.emit(i_type(0x24, base, rt, offset as u16));
+    }
+
+    /// `LHU rt, offset(base)`.
+    pub fn lhu(&mut self, rt: u8, base: u8, offset: i16) {
+        self.emit(i_type(0x25, base, rt, offset as u16));
     }
 
     /// `BEQ rs, rt, target`.
@@ -384,6 +424,13 @@ impl Assembler {
     pub fn blez(&mut self, rs: u8, target: Label) {
         let idx = self.words.len();
         self.emit(i_type(0x06, rs, 0, 0));
+        self.fixups.push(Fixup { word_index: idx, label: target, kind: FixupKind::Branch });
+    }
+
+    /// `BGTZ rs, target`.
+    pub fn bgtz(&mut self, rs: u8, target: Label) {
+        let idx = self.words.len();
+        self.emit(i_type(0x07, rs, 0, 0));
         self.fixups.push(Fixup { word_index: idx, label: target, kind: FixupKind::Branch });
     }
 
@@ -418,6 +465,32 @@ impl Assembler {
         let idx = self.words.len();
         self.emit(j_type(0x03, 0));
         self.fixups.push(Fixup { word_index: idx, label: target, kind: FixupKind::Jump });
+    }
+
+    /// `JAL addr` to an explicit absolute virtual address in the same 256 MB region.
+    pub fn jal_abs(&mut self, addr: u32) {
+        self.emit(j_type(0x03, addr));
+    }
+
+    /// `BAL target` (`BGEZAL $zero, target`, PC-relative link for PIC code).
+    pub fn bal(&mut self, target: Label) {
+        let idx = self.words.len();
+        self.emit(i_type(0x01, reg::ZERO, 0x11, 0));
+        self.fixups.push(Fixup { word_index: idx, label: target, kind: FixupKind::Branch });
+    }
+
+    /// Emits raw bytes padded with trailing zeroes to a 4-byte boundary.
+    pub fn emit_bytes_padded(&mut self, data: &[u8]) {
+        let padded_len = (data.len() + 3) & !3;
+        for chunk_start in (0..padded_len).step_by(4) {
+            let mut w = [0u8; 4];
+            for (i, slot) in w.iter_mut().enumerate() {
+                if chunk_start + i < data.len() {
+                    *slot = data[chunk_start + i];
+                }
+            }
+            self.emit(u32::from_le_bytes(w));
+        }
     }
 
     /// `JR rs`.

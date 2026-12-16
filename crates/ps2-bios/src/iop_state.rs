@@ -1,0 +1,728 @@
+//! Shared IOP RAM layout, IOP hardware MMIO constants, and reusable MIPS I
+//! (R3000A) assembly subroutines for `IOPBOOT`, `LOADCORE`, `MODLOAD`, and
+//! core `rom0:` modules (`docs/hw/bios.md`).
+//!
+//! All mutable IOP firmware state resides strictly in IOP RAM
+//! (`0000_0000h..001F_FFFFh`), which `ps2-iop`'s `IOP ` savestate section
+//! already persists. Because `0000_0200h..0000_3FFFh` sits inside KUSEG below
+//! `0x7FFF`, kernel code can address low-RAM state slots directly via signed
+//! 16-bit offsets from `$zero`.
+//!
+//! Every MIPS I load (`lw`, `lh`, `lhu`, `lb`, `lbu`, `mfc0`) emitted here
+//! respects the R3000A load-delay slot so `forge-r3000` executes every routine
+//! cleanly.
+
+use crate::irx::{
+    EXPORT_MAGIC, IMPORT_MAGIC, R_MIPS_26, R_MIPS_32, R_MIPS_HI16, R_MIPS_LO16, STUB_ADDIU_ZERO_HI,
+};
+use crate::mips::{Assembler, reg};
+
+// ---------------------------------------------------------------------------
+// IOP RAM layout (`0000_0000h..001F_FFFFh`, 2 MB).
+// ---------------------------------------------------------------------------
+
+/// Total IOP RAM size in bytes: 2 MB (`ps2tek`, "Memory Map").
+pub const IOP_RAM_SIZE: u32 = 0x0020_0000;
+/// End of `SYSMEM`-managed IOP heap (leaving 64 KB at top for IOP stack).
+pub const IOP_HEAP_END: u32 = 0x001F_0000;
+/// Initial IOP stack pointer (top of 2 MB RAM, KUSEG).
+pub const IOP_STACK_TOP: u32 = 0x001F_FF00;
+/// Start of `SYSMEM`-managed IOP heap (first 16 KB reserved for kernel state
+/// and SIF1 receive buffer).
+pub const IOP_HEAP_START: u32 = 0x0000_4000;
+/// Fixed ROMDIR base in KSEG1 ROM (`RESET` is padded to `0x1000` bytes).
+pub const IOP_ROMDIR_ADDR: u32 = 0xBFC0_1000;
+/// KSEG1 ROM base (`1FC0_0000h`).
+pub const IOP_ROM_BASE: u32 = 0xBFC0_0000;
+
+// Fixed IOP kernel state slots (addressed via signed 16-bit offset from `$zero`).
+/// Pointer to `ROMDIR` in KSEG1 ROM (`0xBFC0_1000`).
+pub const STATE_ROMDIR_ADDR: i16 = 0x0200;
+/// Total IOP RAM size reported by `SYSMEM` `06h` (`0x0020_0000`).
+pub const STATE_SYSMEM_TOTAL: i16 = 0x0204;
+/// `SYSMEM` `Kprintf` handler pointer (`0Fh`).
+pub const STATE_SYSMEM_KPRINTF_FN: i16 = 0x0208;
+/// `SYSMEM` `Kprintf` context pointer (`0Fh`).
+pub const STATE_SYSMEM_KPRINTF_CTX: i16 = 0x020C;
+/// Head pointer of registered `41C00000h` `LOADCORE` export tables.
+pub const STATE_LC_EXPORT_HEAD: i16 = 0x0210;
+/// Head pointer of tracked `41E00000h` `LOADCORE` import tables.
+pub const STATE_LC_IMPORT_HEAD: i16 = 0x0214;
+/// Number of registered `LOADCORE` post-boot callbacks (max 8).
+pub const STATE_LC_POSTBOOT_COUNT: i16 = 0x0218;
+/// Post-boot callback table: 8 entries x 12 bytes `{ func, prio, stat_ptr }`
+/// (`0x0220..0x0280`).
+pub const STATE_LC_POSTBOOT_TABLE: i16 = 0x0220;
+/// `EXCEPMAN` default exception handler (`0x0280`).
+pub const STATE_EXCEP_DEFAULT: i16 = 0x0280;
+/// `EXCEPMAN` per-ExcCode table: 16 entries x 4 bytes (`0x0284..0x02C4`).
+pub const STATE_EXCEP_TABLE: i16 = 0x0284;
+/// `INTRMANI` IRQ handler table: 26 entries x 8 bytes `{ fn, arg }` (`0x02C8..0x0398`).
+pub const STATE_INTR_TABLE: i16 = 0x02C8;
+/// `SIFMAN` EE SIF0 receive address (set by `80000000h`/`80000002h`, fallback `MSCOM`).
+pub const STATE_SIF_EE_RECV: i16 = 0x03A0;
+/// `SIFMAN` IOP SIF1 receive address (`0x0000_3000`, published in `SMCOM`).
+pub const STATE_SIF_IOP_RECV: i16 = 0x03A4;
+/// `SIFMAN` monotonically increasing SIF0 DMA ID counter.
+pub const STATE_SIF_DMA_ID: i16 = 0x03A8;
+/// `SIFMAN` DMA interrupt callback function pointer (`1Eh`).
+pub const STATE_SIF_DMA_CB_FN: i16 = 0x03AC;
+/// `SIFMAN` DMA interrupt callback arg pointer (`1Eh`).
+pub const STATE_SIF_DMA_CB_ARG: i16 = 0x03B0;
+/// `SIFMAN` init flag (`1Dh`).
+pub const STATE_SIF_INIT_DONE: i16 = 0x03B4;
+/// `SIFMAN` 32-byte aligned SIF0 chain tag + EE DMAtag buffer (`0x03C0..0x03E0`).
+pub const STATE_SIF0_TAG_BUF: i16 = 0x03C0;
+/// `SIFCMD` 32 software registers (`SREG[0..32]`, `0x03E0..0x0460`).
+pub const STATE_SIF_SREG_BASE: i16 = 0x03E0;
+/// `SIFCMD` head pointer of registered `SifRpcServerData` list (`0x0460`).
+pub const STATE_SIF_RPC_HEAD: i16 = 0x0460;
+/// `SIFCMD` user command handler table: 16 entries x 12 bytes `{ cid, fn, arg }` (`0x0468..0x0528`).
+pub const STATE_SIF_USR_CMDS: i16 = 0x0468;
+/// `IOMAN` driver table: 8 entries x 8 bytes `{ name_ptr, ops_ptr }` (`0x0530..0x0570`).
+pub const STATE_IOMAN_DRVS: i16 = 0x0530;
+/// `IOMAN` open FD table: 8 entries x 16 bytes `{ in_use, rom_off, size, pos }` (`0x0580..0x0600`).
+pub const STATE_IOMAN_FDS: i16 = 0x0580;
+/// `MODLOAD` next module ID counter (starts at 1, `0x0600`).
+pub const STATE_MODLOAD_NEXT_ID: i16 = 0x0600;
+/// `MODLOAD` loaded module table: 32 entries x 8 bytes `{ base, entry }` (`0x0604..0x0704`).
+pub const STATE_MODLOAD_TABLE: i16 = 0x0604;
+/// `LOADCORE` boot mode array: 8 entries x 4 bytes (`0x0710..0x0730`).
+pub const STATE_LC_BOOT_MODES: i16 = 0x0710;
+/// `SIFCMD` 128-byte staging buffer for outgoing `REND` / `SET_SREG` packets (`0x0780..0x0800`).
+pub const STATE_SIFCMD_TX_BUF: i16 = 0x0780;
+/// `SIFCMD` 32-byte staging array of 2 `SifDmaTransfer` structs (`0x0750..0x0770`).
+pub const STATE_SIFCMD_DMA_LIST: i16 = 0x0750;
+/// `SIFCMD` pending-HI16 scratch / small boot string scratch (`0x0730..0x0750`).
+pub const STATE_SCRATCH_NAME: i16 = 0x0730;
+
+/// `SYSMEM` block descriptor table (`0x0800..0x0FFF`): 64 slots x 16 bytes
+/// `{ addr: u32, size: u32, flags: u32, pad: u32 }` where `flags = 1` means
+/// allocated and `flags = 0` with `size > 0` means free.
+pub const SYSMEM_TABLE_ADDR: i16 = 0x0800;
+/// Number of 16-byte slots in the `SYSMEM` block descriptor table.
+pub const SYSMEM_SLOTS: i16 = 64;
+/// End of `SYSMEM` block descriptor table (`0x0800 + 64 * 16 = 0x0C00`).
+pub const SYSMEM_TABLE_END: i16 = 0x0C00;
+
+/// Dedicated IOP SIF1 receive buffer address published in `SMCOM` (`0x0000_3000`).
+pub const IOP_SIF1_RECV_ADDR: u32 = 0x0000_3000;
+
+// ---------------------------------------------------------------------------
+// IOP hardware MMIO addresses (KSEG1 uncached; `ps2tek`, "I/O Maps").
+// ---------------------------------------------------------------------------
+
+/// IOP SIF `MSCOM` (`1D00_0000h`).
+pub const IOP_SIF_MSCOM: u32 = 0xBD00_0000;
+/// IOP SIF `SMCOM` (`1D00_0010h`).
+pub const IOP_SIF_SMCOM: u32 = 0xBD00_0010;
+/// IOP SIF `MSFLG` (`1D00_0020h`).
+pub const IOP_SIF_MSFLG: u32 = 0xBD00_0020;
+/// IOP SIF `SMFLG` (`1D00_0030h`).
+pub const IOP_SIF_SMFLG: u32 = 0xBD00_0030;
+
+/// IOP INTC `I_STAT` (`1F80_1070h`).
+pub const IOP_I_STAT: u32 = 0xBF80_1070;
+/// IOP INTC `I_MASK` (`1F80_1074h`).
+pub const IOP_I_MASK: u32 = 0xBF80_1074;
+/// IOP INTC `I_CTRL` (`1F80_1078h`).
+pub const IOP_I_CTRL: u32 = 0xBF80_1078;
+
+/// IOP DMA channels 0..6 base (`1F80_1080h`, stride `0x10`).
+pub const IOP_DMA_LO_BASE: u32 = 0xBF80_1080;
+/// IOP DMA `DPCR` (`1F80_10F0h`).
+pub const IOP_DMA_DPCR: u32 = 0xBF80_10F0;
+/// IOP DMA `DICR` (`1F80_10F4h`).
+pub const IOP_DMA_DICR: u32 = 0xBF80_10F4;
+/// IOP DMA channels 7..12 base (`1F80_1500h`, stride `0x10`).
+pub const IOP_DMA_HI_BASE: u32 = 0xBF80_1500;
+/// IOP DMA channel 9 (`SIF0`) base (`1F80_1520h`).
+pub const IOP_DMA_SIF0: u32 = 0xBF80_1520;
+/// IOP DMA channel 10 (`SIF1`) base (`1F80_1530h`).
+pub const IOP_DMA_SIF1: u32 = 0xBF80_1530;
+/// IOP DMA `DPCR2` (`1F80_1570h`).
+pub const IOP_DMA_DPCR2: u32 = 0xBF80_1570;
+/// IOP DMA `DICR2` (`1F80_1574h`).
+pub const IOP_DMA_DICR2: u32 = 0xBF80_1574;
+/// IOP DMA `DMACEN` (`1F80_1578h`).
+pub const IOP_DMA_DMACEN: u32 = 0xBF80_1578;
+/// IOP DMA `DMACINTEN` (`1F80_157Ch`).
+pub const IOP_DMA_DMACINTEN: u32 = 0xBF80_157C;
+
+/// IOP SIO2 register base (`1F80_8200h`).
+pub const IOP_SIO2_BASE: u32 = 0xBF80_8200;
+/// IOP CDVD register base (`1F40_2004h`).
+pub const IOP_CDVD_BASE: u32 = 0xBF40_2004;
+/// IOP SPU2 register base (`1F90_0000h`).
+pub const IOP_SPU2_BASE: u32 = 0xBF90_0000;
+
+/// Emits a position-independent MIPS I subroutine that looks up a NUL-terminated
+/// ASCII filename (`$a0`) in `ROMDIR` at `0xBFC0_1000`.
+///
+/// Output:
+/// - `$v0` = KSEG1 ROM address of file payload (`0xBFC0_0000 + offset`), or `0`
+///   if not found.
+/// - `$v1` = `file_size` in bytes (or `0` if not found).
+///
+/// Clobbers `$t0`..`$t7`. Preserves `$a0`, `$s0`..`$s7`, `$ra`.
+pub fn emit_romdir_find_subroutine(a: &mut Assembler) {
+    let not_found = a.new_label();
+    let entry_loop = a.new_label();
+    let cmp_loop = a.new_label();
+    let next_entry = a.new_label();
+    let matched = a.new_label();
+
+    a.li32(reg::T0, IOP_ROMDIR_ADDR); // dir entry cursor
+    a.mov(reg::T1, reg::ZERO); // running file offset from ROM base
+
+    a.bind(entry_loop);
+    // Stop on zero-named terminator entry.
+    a.lbu(reg::T2, reg::T0, 0);
+    a.nop();
+    a.beq(reg::T2, reg::ZERO, not_found);
+    a.nop();
+
+    // Compare entry name (up to 10 bytes) with NUL-terminated `$a0`.
+    a.mov(reg::T3, reg::T0);
+    a.mov(reg::T4, reg::A0);
+    a.addiu(reg::T5, reg::ZERO, 10);
+    a.bind(cmp_loop);
+    a.lbu(reg::T6, reg::T3, 0);
+    a.lbu(reg::T7, reg::T4, 0);
+    a.nop();
+    a.bne(reg::T6, reg::T7, next_entry);
+    a.nop();
+    a.beq(reg::T6, reg::ZERO, matched);
+    a.nop();
+    a.addiu(reg::T3, reg::T3, 1);
+    a.addiu(reg::T4, reg::T4, 1);
+    a.addiu(reg::T5, reg::T5, -1);
+    a.bne(reg::T5, reg::ZERO, cmp_loop);
+    a.nop();
+    // 10 bytes matched; verify target string also ends at NUL.
+    a.lbu(reg::T7, reg::T4, 0);
+    a.nop();
+    a.beq(reg::T7, reg::ZERO, matched);
+    a.nop();
+
+    a.bind(next_entry);
+    // Advance running offset by align16(file_size).
+    a.lw(reg::T2, reg::T0, 12);
+    a.nop();
+    a.addiu(reg::T2, reg::T2, 15);
+    a.addiu(reg::T3, reg::ZERO, -16);
+    a.and(reg::T2, reg::T2, reg::T3);
+    a.addu(reg::T1, reg::T1, reg::T2);
+    a.addiu(reg::T0, reg::T0, 16);
+    a.beq(reg::ZERO, reg::ZERO, entry_loop);
+    a.nop();
+
+    a.bind(matched);
+    a.li32(reg::T2, IOP_ROM_BASE);
+    a.addu(reg::V0, reg::T2, reg::T1);
+    a.lw(reg::V1, reg::T0, 12);
+    a.nop();
+    a.jr(reg::RA);
+    a.nop();
+
+    a.bind(not_found);
+    a.mov(reg::V0, reg::ZERO);
+    a.mov(reg::V1, reg::ZERO);
+    a.jr(reg::RA);
+    a.nop();
+}
+
+/// Emits a position-independent MIPS I subroutine that allocates an aligned
+/// block from the `SYSMEM` table at `0x0800` using first-fit (mode 0).
+///
+/// Input: `$a0` = byte size.
+/// Output: `$v0` = 256-byte-aligned address, or `0` on failure.
+/// Clobbers `$t0`..`$t7`. Preserves `$s0`..`$s7`, `$ra`.
+pub fn emit_sysmem_first_fit_subroutine(a: &mut Assembler) {
+    let fail = a.new_label();
+    let scan = a.new_label();
+    let scan_next = a.new_label();
+    let found = a.new_label();
+    let split_search = a.new_label();
+    let split_next = a.new_label();
+    let split_done = a.new_label();
+
+    a.blez(reg::A0, fail);
+    a.nop();
+    // aligned = (size + 0xFF) & !0xFF
+    a.addiu(reg::T0, reg::A0, 0xFF);
+    a.addiu(reg::T1, reg::ZERO, -256);
+    a.and(reg::T0, reg::T0, reg::T1); // $t0 = aligned size
+
+    a.addiu(reg::T1, reg::ZERO, SYSMEM_TABLE_ADDR);
+    a.addiu(reg::T2, reg::ZERO, SYSMEM_TABLE_END);
+
+    a.bind(scan);
+    a.beq(reg::T1, reg::T2, fail);
+    a.nop();
+    a.lw(reg::T3, reg::T1, 4); // size
+    a.lw(reg::T4, reg::T1, 8); // flags
+    a.nop();
+    a.bne(reg::T4, reg::ZERO, scan_next); // skip allocated
+    a.nop();
+    a.sltu(reg::T5, reg::T3, reg::T0); // size < aligned?
+    a.beq(reg::T5, reg::ZERO, found);
+    a.nop();
+
+    a.bind(scan_next);
+    a.addiu(reg::T1, reg::T1, 16);
+    a.beq(reg::ZERO, reg::ZERO, scan);
+    a.nop();
+
+    a.bind(found);
+    a.lw(reg::V0, reg::T1, 0); // block addr
+    a.subu(reg::T5, reg::T3, reg::T0); // remainder = blk.size - aligned
+    a.addiu(reg::T6, reg::ZERO, 1);
+    a.sw(reg::T0, reg::T1, 4); // blk.size = aligned
+    a.sw(reg::T6, reg::T1, 8); // blk.flags = 1 (allocated)
+    a.beq(reg::T5, reg::ZERO, split_done);
+    a.nop();
+
+    // Find an unused slot (size == 0) for the free remainder block.
+    a.addu(reg::T6, reg::V0, reg::T0); // rem_addr = addr + aligned
+    a.addiu(reg::T7, reg::ZERO, SYSMEM_TABLE_ADDR);
+    a.bind(split_search);
+    a.beq(reg::T7, reg::T2, split_done);
+    a.nop();
+    a.lw(reg::T4, reg::T7, 4);
+    a.nop();
+    a.bne(reg::T4, reg::ZERO, split_next);
+    a.nop();
+    a.sw(reg::T6, reg::T7, 0);
+    a.sw(reg::T5, reg::T7, 4);
+    a.sw(reg::ZERO, reg::T7, 8);
+    a.beq(reg::ZERO, reg::ZERO, split_done);
+    a.nop();
+    a.bind(split_next);
+    a.addiu(reg::T7, reg::T7, 16);
+    a.beq(reg::ZERO, reg::ZERO, split_search);
+    a.nop();
+
+    a.bind(split_done);
+    a.jr(reg::RA);
+    a.nop();
+
+    a.bind(fail);
+    a.mov(reg::V0, reg::ZERO);
+    a.jr(reg::RA);
+    a.nop();
+}
+
+/// Emits a position-independent MIPS I subroutine that loads and relocates a
+/// standard ELF32 MIPS IRX from `$a0` (ROM or RAM buffer) into `$a1`
+/// (`load_base`, already allocated) and applies `R_MIPS_32`, `R_MIPS_26`,
+/// `R_MIPS_HI16`, and `R_MIPS_LO16` relocations.
+///
+/// Input: `$a0` = ELF buffer pointer, `$a1` = target `load_base`.
+/// Output: `$v0` = relocated entry point (`load_base + e_entry`, or `0` on bad
+/// magic), `$v1` = `p_memsz`.
+///
+/// Saves and restores `$s0`..`$s5` on stack.
+pub fn emit_elf32_relocate_subroutine(a: &mut Assembler) {
+    let bad = a.new_label();
+    let ph_loop = a.new_label();
+    let ph_next = a.new_label();
+    let ph_found = a.new_label();
+    let copy_loop = a.new_label();
+    let copy_done = a.new_label();
+    let zero_loop = a.new_label();
+    let zero_done = a.new_label();
+    let sh_loop = a.new_label();
+    let sh_next = a.new_label();
+    let rel_loop = a.new_label();
+    let rel_next = a.new_label();
+    let try_r26 = a.new_label();
+    let try_rhi = a.new_label();
+    let try_rlo = a.new_label();
+    let done = a.new_label();
+
+    a.addiu(reg::SP, reg::SP, -32);
+    a.sw(reg::S0, reg::SP, 0);
+    a.sw(reg::S1, reg::SP, 4);
+    a.sw(reg::S2, reg::SP, 8);
+    a.sw(reg::S3, reg::SP, 12);
+    a.sw(reg::S4, reg::SP, 16);
+    a.sw(reg::S5, reg::SP, 20);
+    a.sw(reg::RA, reg::SP, 24);
+
+    // Check `\x7FELF` magic word (0x464C457F LE).
+    a.lw(reg::T0, reg::A0, 0);
+    a.li32(reg::T1, 0x464C_457F);
+    a.bne(reg::T0, reg::T1, bad);
+    a.nop();
+
+    // Locate first PT_LOAD program header.
+    a.lw(reg::S0, reg::A0, 28); // e_phoff
+    a.lhu(reg::S1, reg::A0, 42); // e_phentsize
+    a.lhu(reg::S2, reg::A0, 44); // e_phnum
+    a.nop();
+    a.addu(reg::S0, reg::A0, reg::S0);
+    a.bind(ph_loop);
+    a.beq(reg::S2, reg::ZERO, bad);
+    a.nop();
+    a.lw(reg::T0, reg::S0, 0); // p_type
+    a.addiu(reg::T1, reg::ZERO, 1); // PT_LOAD
+    a.beq(reg::T0, reg::T1, ph_found);
+    a.nop();
+    a.bind(ph_next);
+    a.addu(reg::S0, reg::S0, reg::S1);
+    a.addiu(reg::S2, reg::S2, -1);
+    a.beq(reg::ZERO, reg::ZERO, ph_loop);
+    a.nop();
+
+    a.bind(ph_found);
+    a.lw(reg::T0, reg::S0, 4); // p_offset
+    a.lw(reg::T1, reg::S0, 16); // p_filesz
+    a.lw(reg::S5, reg::S0, 20); // p_memsz (saved for return in $v1)
+    a.nop();
+    a.addu(reg::T2, reg::A0, reg::T0); // src = elf + p_offset
+    a.mov(reg::T3, reg::A1); // dst = load_base
+    a.mov(reg::T4, reg::T1); // remaining filesz bytes
+
+    // Copy word-by-word (`p_filesz` is 4-byte padded for all our IRXs; handle
+    // byte tail safely via byte loop if needed, word loop for speed!).
+    a.bind(copy_loop);
+    a.sltiu(reg::T5, reg::T4, 4);
+    a.bne(reg::T5, reg::ZERO, copy_done);
+    a.nop();
+    a.lw(reg::T6, reg::T2, 0);
+    a.addiu(reg::T2, reg::T2, 4);
+    a.sw(reg::T6, reg::T3, 0);
+    a.addiu(reg::T3, reg::T3, 4);
+    a.addiu(reg::T4, reg::T4, -4);
+    a.beq(reg::ZERO, reg::ZERO, copy_loop);
+    a.nop();
+    a.bind(copy_done);
+
+    // Zero any BSS tail (`p_memsz - p_filesz`).
+    a.subu(reg::T4, reg::S5, reg::T1);
+    a.bind(zero_loop);
+    a.blez(reg::T4, zero_done);
+    a.nop();
+    a.sb(reg::ZERO, reg::T3, 0);
+    a.addiu(reg::T3, reg::T3, 1);
+    a.addiu(reg::T4, reg::T4, -1);
+    a.beq(reg::ZERO, reg::ZERO, zero_loop);
+    a.nop();
+    a.bind(zero_done);
+
+    // Walk section headers for SHT_REL (type == 9).
+    a.lw(reg::S0, reg::A0, 32); // e_shoff
+    a.lhu(reg::S1, reg::A0, 46); // e_shentsize
+    a.lhu(reg::S2, reg::A0, 48); // e_shnum
+    a.nop();
+    a.addu(reg::S0, reg::A0, reg::S0);
+    a.mov(reg::S4, reg::ZERO); // pending R_MIPS_HI16 address (0 = none)
+
+    a.bind(sh_loop);
+    a.beq(reg::S2, reg::ZERO, done);
+    a.nop();
+    a.lw(reg::T0, reg::S0, 4); // sh_type
+    a.addiu(reg::T1, reg::ZERO, 9); // SHT_REL
+    a.bne(reg::T0, reg::T1, sh_next);
+    a.nop();
+
+    // Process SHT_REL entries (8 bytes each: r_offset, r_info).
+    a.lw(reg::T2, reg::S0, 16); // sh_offset
+    a.lw(reg::T3, reg::S0, 20); // sh_size
+    a.nop();
+    a.addu(reg::T2, reg::A0, reg::T2); // rel_ptr
+    a.addu(reg::S3, reg::T2, reg::T3); // rel_end
+
+    a.bind(rel_loop);
+    a.beq(reg::T2, reg::S3, sh_next);
+    a.nop();
+    a.lw(reg::T4, reg::T2, 0); // r_offset
+    a.lw(reg::T5, reg::T2, 4); // r_info
+    a.nop();
+    a.andi(reg::T5, reg::T5, 0xFF); // r_type
+    a.addu(reg::T6, reg::A1, reg::T4); // target_word_addr = load_base + r_offset
+
+    // R_MIPS_32 (2): *p += load_base
+    a.addiu(reg::T7, reg::ZERO, i16::from(R_MIPS_32));
+    a.bne(reg::T5, reg::T7, try_r26);
+    a.nop();
+    a.lw(reg::T8, reg::T6, 0);
+    a.nop();
+    a.addu(reg::T8, reg::T8, reg::A1);
+    a.sw(reg::T8, reg::T6, 0);
+    a.beq(reg::ZERO, reg::ZERO, rel_next);
+    a.nop();
+
+    // R_MIPS_26 (4): target26 += load_base >> 2
+    a.bind(try_r26);
+    a.addiu(reg::T7, reg::ZERO, i16::from(R_MIPS_26));
+    a.bne(reg::T5, reg::T7, try_rhi);
+    a.nop();
+    a.lw(reg::T8, reg::T6, 0);
+    a.li32(reg::T9, 0x03FF_FFFF);
+    a.and(reg::T7, reg::T8, reg::T9); // old target26
+    a.srl(reg::T0, reg::A1, 2); // load_base >> 2
+    a.addu(reg::T7, reg::T7, reg::T0);
+    a.and(reg::T7, reg::T7, reg::T9);
+    a.li32(reg::T9, 0xFC00_0000);
+    a.and(reg::T8, reg::T8, reg::T9);
+    a.or(reg::T8, reg::T8, reg::T7);
+    a.sw(reg::T8, reg::T6, 0);
+    a.beq(reg::ZERO, reg::ZERO, rel_next);
+    a.nop();
+
+    // R_MIPS_HI16 (5): remember HI16 instruction address in $s4 until paired LO16
+    a.bind(try_rhi);
+    a.addiu(reg::T7, reg::ZERO, i16::from(R_MIPS_HI16));
+    a.bne(reg::T5, reg::T7, try_rlo);
+    a.nop();
+    a.mov(reg::S4, reg::T6);
+    a.beq(reg::ZERO, reg::ZERO, rel_next);
+    a.nop();
+
+    // R_MIPS_LO16 (6): resolve pending HI16 (if any) + LO16 with signed carry!
+    a.bind(try_rlo);
+    a.addiu(reg::T7, reg::ZERO, i16::from(R_MIPS_LO16));
+    a.bne(reg::T5, reg::T7, rel_next);
+    a.nop();
+    a.lw(reg::T8, reg::T6, 0); // lo_insn
+    a.nop();
+    // Sign-extend low 16 bits of lo_insn: (lo << 16) >> 16 (arithmetic)
+    a.sll(reg::T0, reg::T8, 16);
+    a.sra(reg::T0, reg::T0, 16); // alo (signed i32)
+    let skip_hi = a.new_label();
+    a.beq(reg::S4, reg::ZERO, skip_hi);
+    a.nop();
+    a.lw(reg::T9, reg::S4, 0); // hi_insn
+    a.nop();
+    a.sll(reg::T1, reg::T9, 16); // ahi = (hi_insn & 0xFFFF) << 16
+    a.addu(reg::T1, reg::T1, reg::T0); // ahl = ahi + alo
+    a.addu(reg::T1, reg::T1, reg::A1); // sum = ahl + load_base
+    // new_hi = ((sum + 0x8000) >> 16) & 0xFFFF
+    a.li32(reg::T7, 0x0000_8000);
+    a.addu(reg::T1, reg::T1, reg::T7);
+    a.srl(reg::T1, reg::T1, 16);
+    a.li32(reg::T7, 0xFFFF_0000);
+    a.and(reg::T9, reg::T9, reg::T7);
+    a.or(reg::T9, reg::T9, reg::T1);
+    a.sw(reg::T9, reg::S4, 0);
+    a.mov(reg::S4, reg::ZERO);
+    a.bind(skip_hi);
+    a.addu(reg::T0, reg::T0, reg::A1);
+    a.andi(reg::T0, reg::T0, 0xFFFF);
+    a.li32(reg::T7, 0xFFFF_0000);
+    a.and(reg::T8, reg::T8, reg::T7);
+    a.or(reg::T8, reg::T8, reg::T0);
+    a.sw(reg::T8, reg::T6, 0);
+
+    a.bind(rel_next);
+    a.addiu(reg::T2, reg::T2, 8);
+    a.beq(reg::ZERO, reg::ZERO, rel_loop);
+    a.nop();
+
+    a.bind(sh_next);
+    a.addu(reg::S0, reg::S0, reg::S1);
+    a.addiu(reg::S2, reg::S2, -1);
+    a.beq(reg::ZERO, reg::ZERO, sh_loop);
+    a.nop();
+
+    a.bind(done);
+    a.lw(reg::T0, reg::A0, 24); // e_entry
+    a.nop();
+    a.addu(reg::V0, reg::A1, reg::T0);
+    a.mov(reg::V1, reg::S5);
+    a.lw(reg::S0, reg::SP, 0);
+    a.lw(reg::S1, reg::SP, 4);
+    a.lw(reg::S2, reg::SP, 8);
+    a.lw(reg::S3, reg::SP, 12);
+    a.lw(reg::S4, reg::SP, 16);
+    a.lw(reg::S5, reg::SP, 20);
+    a.lw(reg::RA, reg::SP, 24);
+    a.addiu(reg::SP, reg::SP, 32);
+    a.jr(reg::RA);
+    a.nop();
+
+    a.bind(bad);
+    a.mov(reg::V0, reg::ZERO);
+    a.mov(reg::V1, reg::ZERO);
+    a.lw(reg::S0, reg::SP, 0);
+    a.lw(reg::S1, reg::SP, 4);
+    a.lw(reg::S2, reg::SP, 8);
+    a.lw(reg::S3, reg::SP, 12);
+    a.lw(reg::S4, reg::SP, 16);
+    a.lw(reg::S5, reg::SP, 20);
+    a.lw(reg::RA, reg::SP, 24);
+    a.addiu(reg::SP, reg::SP, 32);
+    a.jr(reg::RA);
+    a.nop();
+}
+
+/// Emits a position-independent MIPS I subroutine that patches one import table
+/// (`$a0` = import table addr) against one export table (`$a1` = export table
+/// addr): replaces each `(jr $ra; addiu $zero, $zero, X)` stub's word 0 with
+/// `j target` (`0x0800_0000 | ((target >> 2) & 0x03FF_FFFF)`).
+///
+/// Clobbers `$t0`..`$t7`. Preserves `$a0`, `$a1`, `$s0`..`$s7`, `$ra`.
+pub fn emit_patch_import_table_subroutine(a: &mut Assembler) {
+    let count_loop = a.new_label();
+    let count_done = a.new_label();
+    let stub_loop = a.new_label();
+    let stub_next = a.new_label();
+    let stub_done = a.new_label();
+
+    // Count non-zero exports in `$a1` (starting at `$a1 + 20`, terminated by 0).
+    a.addiu(reg::T0, reg::A1, 20); // export array base
+    a.mov(reg::T1, reg::ZERO); // exp_count
+    let stop_count = a.new_label();
+    a.bind(count_loop);
+    a.sll(reg::T2, reg::T1, 2);
+    a.addu(reg::T2, reg::T0, reg::T2);
+    a.lw(reg::T3, reg::T2, 0);
+    a.nop();
+    a.beq(reg::T3, reg::ZERO, stop_count);
+    a.nop();
+    a.bind(count_done);
+    a.addiu(reg::T1, reg::T1, 1);
+    a.sltiu(reg::T4, reg::T1, 128);
+    a.bne(reg::T4, reg::ZERO, count_loop);
+    a.nop();
+    a.bind(stop_count);
+
+    // Patch each 8-byte stub starting at `$a0 + 20`.
+    a.addiu(reg::T2, reg::A0, 20);
+    a.bind(stub_loop);
+    a.lw(reg::T3, reg::T2, 0); // w0 (jr $ra or previous j target)
+    a.lw(reg::T4, reg::T2, 4); // w1 (addiu $zero, $zero, X)
+    a.nop();
+    a.or(reg::T5, reg::T3, reg::T4);
+    a.beq(reg::T5, reg::ZERO, stub_done);
+    a.nop();
+    // Check `(w1 & 0xFFFF_0000) == 0x2400_0000`.
+    a.li32(reg::T5, 0xFFFF_0000);
+    a.and(reg::T5, reg::T4, reg::T5);
+    a.li32(reg::T6, STUB_ADDIU_ZERO_HI);
+    a.bne(reg::T5, reg::T6, stub_next);
+    a.nop();
+    a.andi(reg::T5, reg::T4, 0xFFFF); // export index X
+    a.sltu(reg::T6, reg::T5, reg::T1); // X < exp_count?
+    a.beq(reg::T6, reg::ZERO, stub_next);
+    a.nop();
+    a.sll(reg::T5, reg::T5, 2);
+    a.addu(reg::T5, reg::T0, reg::T5);
+    a.lw(reg::T6, reg::T5, 0); // target function address
+    a.nop();
+    a.beq(reg::T6, reg::ZERO, stub_next);
+    a.nop();
+    // Encode `j target` = 0x0800_0000 | ((target >> 2) & 0x03FF_FFFF).
+    a.srl(reg::T6, reg::T6, 2);
+    a.li32(reg::T7, 0x03FF_FFFF);
+    a.and(reg::T6, reg::T6, reg::T7);
+    a.lui(reg::T7, 0x0800);
+    a.or(reg::T6, reg::T6, reg::T7);
+    a.sw(reg::T6, reg::T2, 0);
+
+    a.bind(stub_next);
+    a.addiu(reg::T2, reg::T2, 8);
+    a.beq(reg::ZERO, reg::ZERO, stub_loop);
+    a.nop();
+
+    a.bind(stub_done);
+    a.jr(reg::RA);
+    a.nop();
+}
+
+/// Emits a position-independent MIPS I subroutine that scans a loaded module
+/// image `[base=$a0, base+size=$a1)` for every `41E00000h` import table, links
+/// it into `STATE_LC_IMPORT_HEAD`, finds the matching `41C00000h` export table
+/// in `STATE_LC_EXPORT_HEAD` by 8-byte name, and patches its stubs.
+///
+/// Calls `patch_sub` via relative `bal` (must be emitted alongside it!).
+/// Saves and restores `$s0`..`$s3` and `$ra`.
+pub fn emit_scan_and_link_imports_subroutine(a: &mut Assembler) {
+    let scan_loop = a.new_label();
+    let scan_next = a.new_label();
+    let exp_loop = a.new_label();
+    let exp_next = a.new_label();
+    let done = a.new_label();
+    let patch_sub = a.new_label();
+
+    a.addiu(reg::SP, reg::SP, -24);
+    a.sw(reg::S0, reg::SP, 0);
+    a.sw(reg::S1, reg::SP, 4);
+    a.sw(reg::S2, reg::SP, 8);
+    a.sw(reg::S3, reg::SP, 12);
+    a.sw(reg::RA, reg::SP, 16);
+
+    a.mov(reg::S0, reg::A0); // cursor
+    a.addu(reg::S1, reg::A0, reg::A1); // end
+    a.addiu(reg::S1, reg::S1, -20); // need at least 20 bytes for header
+    a.li32(reg::S2, IMPORT_MAGIC);
+
+    a.bind(scan_loop);
+    a.sltu(reg::T0, reg::S1, reg::S0); // end < cursor?
+    a.bne(reg::T0, reg::ZERO, done);
+    a.nop();
+    a.lw(reg::T0, reg::S0, 0);
+    a.nop();
+    a.bne(reg::T0, reg::S2, scan_next);
+    a.nop();
+
+    // Found `41E00000h` import table at `$s0`! Prepend to `STATE_LC_IMPORT_HEAD`.
+    a.lw(reg::T1, reg::ZERO, STATE_LC_IMPORT_HEAD);
+    a.nop();
+    a.sw(reg::T1, reg::S0, 4); // imp->next = head
+    a.sw(reg::S0, reg::ZERO, STATE_LC_IMPORT_HEAD);
+
+    // Search `STATE_LC_EXPORT_HEAD` for matching 8-byte name (`+12`, `+16`).
+    a.lw(reg::T2, reg::S0, 12); // imp name w0
+    a.lw(reg::T3, reg::S0, 16); // imp name w1
+    a.lw(reg::S3, reg::ZERO, STATE_LC_EXPORT_HEAD);
+    a.nop();
+    a.bind(exp_loop);
+    a.beq(reg::S3, reg::ZERO, scan_next);
+    a.nop();
+    a.lw(reg::T4, reg::S3, 0); // check EXPORT_MAGIC
+    a.li32(reg::T5, EXPORT_MAGIC);
+    a.bne(reg::T4, reg::T5, exp_next);
+    a.nop();
+    a.lw(reg::T4, reg::S3, 12);
+    a.lw(reg::T5, reg::S3, 16);
+    a.nop();
+    a.bne(reg::T2, reg::T4, exp_next);
+    a.nop();
+    a.bne(reg::T3, reg::T5, exp_next);
+    a.nop();
+
+    // Match found: patch stubs!
+    a.mov(reg::A0, reg::S0);
+    a.mov(reg::A1, reg::S3);
+    a.bal(patch_sub);
+    a.nop();
+    a.beq(reg::ZERO, reg::ZERO, scan_next);
+    a.nop();
+
+    a.bind(exp_next);
+    a.lw(reg::S3, reg::S3, 4); // exp->next
+    a.nop();
+    a.beq(reg::ZERO, reg::ZERO, exp_loop);
+    a.nop();
+
+    a.bind(scan_next);
+    a.addiu(reg::S0, reg::S0, 4);
+    a.beq(reg::ZERO, reg::ZERO, scan_loop);
+    a.nop();
+
+    a.bind(done);
+    a.lw(reg::S0, reg::SP, 0);
+    a.lw(reg::S1, reg::SP, 4);
+    a.lw(reg::S2, reg::SP, 8);
+    a.lw(reg::S3, reg::SP, 12);
+    a.lw(reg::RA, reg::SP, 16);
+    a.addiu(reg::SP, reg::SP, 24);
+    a.jr(reg::RA);
+    a.nop();
+
+    a.bind(patch_sub);
+    emit_patch_import_table_subroutine(a);
+}

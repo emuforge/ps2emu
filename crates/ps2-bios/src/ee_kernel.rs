@@ -47,12 +47,23 @@ const DATA_GS_IMR_HI: i16 = 0x14;
 const DATA_VSYNC_FLAG_PTR: i16 = 0x18;
 const DATA_VSYNC_CSR_PTR: i16 = 0x1C;
 const DATA_BOOT_DONE: i16 = 0x20;
+const DATA_SIF_DMA_ID: i16 = 0x24;
+const DATA_SIF_LAST_ID: i16 = 0x28;
+
+/// Physical address of the 4 KB EE SIF1 source-chain descriptor buffer in EE
+/// kernel RAM (`0001_2000h`..`0001_2FFFh`), used by syscall `77h`.
+pub const EE_SIF_CHAIN_PHYS: u32 = 0x0001_2000;
+/// KSEG0 virtual address of the EE SIF1 source-chain descriptor buffer.
+const EE_SIF_CHAIN_ADDR: u32 = EE_KERNEL_BASE | EE_SIF_CHAIN_PHYS;
 
 // EE hardware register addresses (KSEG1 uncached; `ps2tek`, "I/O Maps").
 const EE_D_CTRL: u32 = 0xB000_E000;
 const EE_D_STAT: u32 = 0xB000_E010;
 const EE_D5_CHCR: u32 = 0xB000_C000;
 const EE_D5_QWC: u32 = 0xB000_C020;
+const EE_D6_CHCR: u32 = 0xB000_C400;
+const EE_D6_QWC: u32 = 0xB000_C420;
+const EE_D6_TADR: u32 = 0xB000_C430;
 const EE_INTC_STAT: u32 = 0xB000_F000;
 const EE_INTC_MASK: u32 = 0xB000_F010;
 const EE_SIF_MSFLG: u32 = 0xB000_F220;
@@ -141,6 +152,8 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let lbl_sys_71 = a.new_label();
     let lbl_sys_73 = a.new_label();
     let lbl_sys_74 = a.new_label();
+    let lbl_sys_76 = a.new_label();
+    let lbl_sys_77 = a.new_label();
     let lbl_sys_78 = a.new_label();
     let lbl_sys_7b = a.new_label();
     let lbl_sys_7f = a.new_label();
@@ -323,6 +336,15 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.sw(reg::ZERO, reg::T0, DATA_VSYNC_FLAG_PTR);
     a.sw(reg::ZERO, reg::T0, DATA_VSYNC_CSR_PTR);
     a.sw(reg::ZERO, reg::T0, DATA_BOOT_DONE);
+    a.addiu(reg::T1, reg::ZERO, 1);
+    a.sw(reg::T1, reg::T0, DATA_SIF_DMA_ID);
+    a.sw(reg::ZERO, reg::T0, DATA_SIF_LAST_ID);
+
+    // Enable EE DMAC master bit (`D_CTRL.DMAE = 1`) so SIF0/SIF1 transfers work
+    // immediately after boot (`ps2tek`, "DMAC I/O").
+    a.li32(reg::T0, EE_D_CTRL);
+    a.addiu(reg::T1, reg::ZERO, 1);
+    a.sw(reg::T1, reg::T0, 0);
 
     // Populate the 256-entry syscall table at `EE_SYSCALL_TABLE_ADDR` via a
     // subroutine emitted once all handler labels are bound.
@@ -457,8 +479,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.lw(reg::K1, reg::K0, DATA_VSYNC_FLAG_PTR);
     a.beq(reg::K1, reg::ZERO, irq_done);
     a.nop();
-    // Store 1 without clobbering user GPRs (preserve $t0 on kernel data scratch?
-    // Even simpler: use $k0 for immediate 1, then reload $k0).
+    // Write 1 using $k0 so user GPRs remain untouched, then reload kernel data base.
     a.addiu(reg::K0, reg::ZERO, 1);
     a.sw(reg::K0, reg::K1, 0);
     a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
@@ -797,6 +818,162 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jr(reg::RA);
     a.nop();
 
+    // Syscall `76h` (Query SIF DMA transfer status: `> 0` queued, `0` active,
+    // `< 0` done; `ps2tek`, "BIOS EE Syscalls" 76h).
+    a.bind(lbl_sys_76);
+    let sys76_done = a.new_label();
+    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.lw(reg::T1, reg::T0, DATA_SIF_LAST_ID);
+    a.bne(reg::A0, reg::T1, sys76_done);
+    a.nop();
+    a.li32(reg::T0, EE_D6_CHCR);
+    a.lw(reg::T1, reg::T0, 0);
+    a.andi(reg::T1, reg::T1, 0x0100);
+    a.beq(reg::T1, reg::ZERO, sys76_done);
+    a.nop();
+    a.mov(reg::V0, reg::ZERO); // active
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(sys76_done);
+    a.addiu(reg::V0, reg::ZERO, -1); // completed
+    a.jr(reg::RA);
+    a.nop();
+
+    // Syscall `77h` (Queue SIF1 DMA transfer array `($a0 = sdd, $a1 = len)` and
+    // return a non-zero transfer ID; `ps2tek`, "BIOS EE Syscalls" 77h, "SIF DMA").
+    // Not known: `SifDmaTransfer.attr` flag meanings (`docs/hw/bios.md`).
+    a.bind(lbl_sys_77);
+    let sys77_zero = a.new_label();
+    a.blez(reg::A1, sys77_zero);
+    a.nop();
+    // Wait if an earlier SIF1 transfer is still active before reusing the chain buffer.
+    a.li32(reg::T0, EE_D6_CHCR);
+    let sys77_wait = a.here();
+    a.lw(reg::T1, reg::T0, 0);
+    a.andi(reg::T1, reg::T1, 0x0100);
+    a.bne(reg::T1, reg::ZERO, sys77_wait);
+    a.nop();
+
+    // Clamp `len` to 64 descriptors (64 * 48 = 3072 <= 4096 B chain buffer).
+    a.mov(reg::T1, reg::A1);
+    a.sltiu(reg::T2, reg::T1, 65);
+    let sys77_len_ok = a.new_label();
+    a.bne(reg::T2, reg::ZERO, sys77_len_ok);
+    a.nop();
+    a.addiu(reg::T1, reg::ZERO, 64);
+    a.bind(sys77_len_ok);
+
+    a.mov(reg::T0, reg::A0); // sdd pointer
+    a.li32(reg::T2, EE_SIF_CHAIN_ADDR); // chain write cursor
+    let sys77_loop = a.here();
+    a.lw(reg::T3, reg::T0, 0); // src
+    a.lw(reg::T4, reg::T0, 4); // dest (IOP RAM)
+    a.lw(reg::T5, reg::T0, 8); // size in bytes
+    a.addiu(reg::T5, reg::T5, 15);
+    a.srl(reg::T5, reg::T5, 4); // qwc = (size + 15) >> 4
+    a.sll(reg::T6, reg::T5, 2); // words = qwc * 4
+
+    // Convert `src` to EE DMAC physical address (or SPR bit 31 for 7000_xxxxh).
+    let sys77_not_spr = a.new_label();
+    let sys77_addr_ok = a.new_label();
+    a.li32(reg::T7, 0xFFFF_C000);
+    a.and(reg::T8, reg::T3, reg::T7);
+    a.li32(reg::T7, 0x7000_0000);
+    a.bne(reg::T8, reg::T7, sys77_not_spr);
+    a.nop();
+    a.andi(reg::T3, reg::T3, 0x3FF0);
+    a.lui(reg::T7, 0x8000);
+    a.or(reg::T3, reg::T3, reg::T7);
+    a.beq(reg::ZERO, reg::ZERO, sys77_addr_ok);
+    a.nop();
+    a.bind(sys77_not_spr);
+    a.li32(reg::T7, 0x01FF_FFF0);
+    a.and(reg::T3, reg::T3, reg::T7);
+    a.bind(sys77_addr_ok);
+
+    // Mask IOP destination address to 24 bits; set IOP tag IRQ bit 30 on the
+    // final descriptor while keeping END=0 so IOP ch 10 stays armed.
+    a.li32(reg::T7, 0x00FF_FFFF);
+    a.and(reg::T4, reg::T4, reg::T7);
+    a.addiu(reg::T7, reg::ZERO, 1);
+    let sys77_not_last_tag = a.new_label();
+    a.bne(reg::T1, reg::T7, sys77_not_last_tag);
+    a.nop();
+    a.lui(reg::T7, 0x4000);
+    a.or(reg::T4, reg::T4, reg::T7);
+    a.bind(sys77_not_last_tag);
+
+    // QW0: EE DMAC `cnt` tag (ID=1, QWC=1) carrying the 4-word IOP SIF1 tag.
+    a.li32(reg::T7, 0x1000_0001);
+    a.sw(reg::T7, reg::T2, 0);
+    a.sw(reg::ZERO, reg::T2, 4);
+    a.sw(reg::ZERO, reg::T2, 8);
+    a.sw(reg::ZERO, reg::T2, 12);
+
+    // QW1: IOP SIF1 destination chain tag (`[iop_dst | flags, words, 0, 0]`).
+    a.sw(reg::T4, reg::T2, 16);
+    a.sw(reg::T6, reg::T2, 20);
+    a.sw(reg::ZERO, reg::T2, 24);
+    a.sw(reg::ZERO, reg::T2, 28);
+
+    // QW2: EE DMAC `refe` (ID=0, last) or `ref` (ID=3, continuing) for payload.
+    let sys77_refe = a.new_label();
+    let sys77_write_ref = a.new_label();
+    a.addiu(reg::T7, reg::ZERO, 1);
+    a.beq(reg::T1, reg::T7, sys77_refe);
+    a.nop();
+    a.lui(reg::T7, 0x3000);
+    a.or(reg::T7, reg::T7, reg::T5);
+    a.beq(reg::ZERO, reg::ZERO, sys77_write_ref);
+    a.nop();
+    a.bind(sys77_refe);
+    a.mov(reg::T7, reg::T5);
+    a.bind(sys77_write_ref);
+    a.sw(reg::T7, reg::T2, 32);
+    a.sw(reg::T3, reg::T2, 36);
+    a.sw(reg::ZERO, reg::T2, 40);
+    a.sw(reg::ZERO, reg::T2, 44);
+
+    a.addiu(reg::T0, reg::T0, 16);
+    a.addiu(reg::T2, reg::T2, 48);
+    a.addiu(reg::T1, reg::T1, -1);
+    a.bne(reg::T1, reg::ZERO, sys77_loop);
+    a.nop();
+
+    // Ensure EE DMAC master enable (`D_CTRL.DMAE = 1`) and launch ch 6 (SIF1).
+    a.li32(reg::T0, EE_D_CTRL);
+    a.lw(reg::T1, reg::T0, 0);
+    a.ori(reg::T1, reg::T1, 1);
+    a.sw(reg::T1, reg::T0, 0);
+
+    a.li32(reg::T0, EE_D6_QWC);
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.li32(reg::T0, EE_D6_TADR);
+    a.li32(reg::T1, EE_SIF_CHAIN_PHYS);
+    a.sw(reg::T1, reg::T0, 0);
+    a.li32(reg::T0, EE_D6_CHCR);
+    a.li32(reg::T1, 0x0105); // DIR=1, MOD=1 (chain), STR=1
+    a.sw(reg::T1, reg::T0, 0);
+
+    // Allocate and return a non-zero positive transfer ID.
+    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.lw(reg::V0, reg::T0, DATA_SIF_DMA_ID);
+    a.sw(reg::V0, reg::T0, DATA_SIF_LAST_ID);
+    a.addiu(reg::T1, reg::V0, 1);
+    let sys77_id_ok = a.new_label();
+    a.bgtz(reg::T1, sys77_id_ok);
+    a.nop();
+    a.addiu(reg::T1, reg::ZERO, 1);
+    a.bind(sys77_id_ok);
+    a.sw(reg::T1, reg::T0, DATA_SIF_DMA_ID);
+    a.jr(reg::RA);
+    a.nop();
+
+    a.bind(sys77_zero);
+    a.mov(reg::V0, reg::ZERO);
+    a.jr(reg::RA);
+    a.nop();
+
     // Syscall `78h` (Arm SIF0 destination chain: `D5_QWC = 0`, `D5_CHCR = 184h`;
     // `ps2tek`, "BIOS EE Syscalls" 78h, "SIF DMA").
     a.bind(lbl_sys_78);
@@ -821,7 +998,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // 256-entry syscall table at `EE_SYSCALL_TABLE_ADDR` at boot time.
     // ------------------------------------------------------------------------
     let unimpl_addr = a.label_addr(lbl_unimpl).expect("lbl_unimpl bound");
-    let installed: [(usize, Label); 18] = [
+    let installed: [(usize, Label); 20] = [
         (0x01, lbl_sys_01),
         (0x02, lbl_sys_02),
         (0x04, lbl_sys_04),
@@ -837,6 +1014,8 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         (0x71, lbl_sys_71),
         (0x73, lbl_sys_73),
         (0x74, lbl_sys_74),
+        (0x76, lbl_sys_76),
+        (0x77, lbl_sys_77),
         (0x78, lbl_sys_78),
         (0x7B, lbl_sys_7b),
         (0x7F, lbl_sys_7f),

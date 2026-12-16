@@ -16,15 +16,20 @@
 
 pub mod ee_kernel;
 pub mod iop_boot;
+pub mod iop_kernel;
+pub mod iop_modules;
+pub mod iop_state;
+pub mod irx;
 pub mod mips;
 pub mod romdir;
+pub mod sif_rpc;
 pub mod system_cnf;
 
 use std::sync::Arc;
 
 use ee_kernel::{EE_KERNEL_BASE, EE_KERNEL_ENTRY, EE_SYSCALL_TABLE_ADDR, EeKernelBuild};
 use mips::{Assembler, cop0, reg};
-use romdir::{ROM_LEN, RomFile, align16, build_romdir_image};
+use romdir::{ENTRY_LEN, ROM_LEN, RomFile, align16, build_romdir_image};
 
 /// Physical base address of the shared 4 MB BIOS ROM (`ps2tek`, "Memory Map").
 pub const ROM_PHYS_BASE: u32 = 0x1FC0_0000;
@@ -32,19 +37,16 @@ pub const ROM_PHYS_BASE: u32 = 0x1FC0_0000;
 pub const RESET_VECTOR: u32 = 0xBFC0_0000;
 
 /// Fixed ROM offset where our assembled EE kernel image is stored inside the
-/// `EELOAD` / `EEKERNEL` payload so `RESET` can copy it to `8000_0000h`.
-///
-/// Placed at a deterministic 4 KB-aligned offset (`RESET` is padded to 4 KB).
+/// `EELOAD` payload so `RESET` can copy it to `8000_0000h`.
 const EE_KERNEL_ROM_OFFSET: u32 = 0x0000_2000;
 
 /// Our own 16-byte `ROMVER` string (exact retail byte semantics are not known;
 /// `docs/hw/bios.md`).
 const ROMVER_BYTES: &[u8; 16] = b"0100EC20261216\n\0";
 
-/// Minimal `IOPBTCONF` boot script listing core boot modules (`ps2tek`,
-/// "BIOS IOP IOPBOOT").
-const IOPBTCONF_BYTES: &[u8] =
-    b"@800\nSYSMEM\nLOADCORE\nEXCEPMAN\nINTRMANI\nDMACMAN\nTIMEMANI\nSIFMAN\nSIFCMD\nEESYNC\n";
+/// Boot-resident IOP module script parsed by `LOADCORE` (`ps2tek`, "BIOS IOP
+/// IOPBOOT", "BIOS List of IOP Modules").
+const IOPBTCONF_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nEXCEPMAN\nINTRMANI\nDMACMAN\nTIMEMANI\nIOMAN\nROMDRV\nMODLOAD\nSIFMAN\nSIFCMD\nLOADFILE\nFILEIO\nEESYNC\n";
 
 /// Minimal `IOPBTCON2` reboot script (`ps2tek`, "BIOS IOP REBOOT").
 const IOPBTCON2_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nMODLOAD\nUDNL\n";
@@ -71,8 +73,6 @@ pub fn build() -> BiosBuild {
     let lbl_iop_boot = a.new_label();
 
     // Distinguish EE (`PRId >= 0x59`) from IOP (`PRId < 0x59`).
-    // Works for both `PRID_TX79 = 0x3800` / retail EE `PRId` and
-    // `IOP_PRID_PS2 = 0x0010` / PS1 `PRId`.
     a.mfc0(reg::K0, cop0::PRID);
     a.nop(); // R3000A load-delay slot safety
     a.sltiu(reg::K1, reg::K0, 0x59);
@@ -97,7 +97,7 @@ pub fn build() -> BiosBuild {
     a.jr(reg::T0);
     a.nop();
 
-    // IOP boot path (`PRId < 0x59`, R3000A MIPS I code).
+    // IOP boot path (`PRId < 0x59`, R3000A MIPS I code): jump into `IOPBOOT`.
     a.bind(lbl_iop_boot);
     iop_boot::emit_iop_boot(&mut a);
 
@@ -105,49 +105,61 @@ pub fn build() -> BiosBuild {
     a.pad_to_offset(0x1000);
     let reset_bytes = a.finish();
 
-    // Pack `ROMDIR` with `ROMVER`, `IOPBTCONF`, `IOPBTCON2`, and `EELOAD`.
-    let files = vec![
-        RomFile { name: "ROMVER", data: ROMVER_BYTES.to_vec() },
-        RomFile { name: "IOPBTCONF", data: IOPBTCONF_BYTES.to_vec() },
-        RomFile { name: "IOPBTCON2", data: IOPBTCON2_BYTES.to_vec() },
-        RomFile { name: "EELOAD", data: ee_kernel.image.clone() },
+    // Assemble IOP bootloader, boot-resident kernel/service IRXs, and on-demand
+    // `rom0:` IRXs packed after `EELOAD` in `ROMDIR`.
+    let iop_files = vec![
+        RomFile { name: "IOPBOOT", data: iop_boot::build_iopboot() },
+        RomFile { name: "SYSMEM", data: iop_kernel::build_sysmem_irx() },
+        RomFile { name: "LOADCORE", data: iop_kernel::build_loadcore_irx() },
+        RomFile { name: "EXCEPMAN", data: iop_kernel::build_excepman_irx() },
+        RomFile { name: "INTRMANI", data: iop_kernel::build_intrmani_irx() },
+        RomFile { name: "DMACMAN", data: iop_kernel::build_dmacman_irx() },
+        RomFile { name: "TIMEMANI", data: iop_kernel::build_timemani_irx() },
+        RomFile { name: "IOMAN", data: iop_kernel::build_ioman_irx() },
+        RomFile { name: "ROMDRV", data: iop_kernel::build_romdrv_irx() },
+        RomFile { name: "MODLOAD", data: iop_kernel::build_modload_irx() },
+        RomFile { name: "SIFMAN", data: iop_kernel::build_sifman_irx() },
+        RomFile { name: "SIFCMD", data: iop_kernel::build_sifcmd_irx() },
+        RomFile { name: "LOADFILE", data: iop_kernel::build_loadfile_irx() },
+        RomFile { name: "FILEIO", data: iop_kernel::build_fileio_irx() },
+        RomFile { name: "EESYNC", data: iop_kernel::build_eesync_irx() },
+        RomFile { name: "SIO2MAN", data: iop_modules::build_sio2man_irx() },
+        RomFile { name: "PADMAN", data: iop_modules::build_padman_irx() },
+        RomFile { name: "MCMAN", data: iop_modules::build_mcman_irx() },
+        RomFile { name: "MCSERV", data: iop_modules::build_mcserv_irx() },
+        RomFile { name: "CDVDMAN", data: iop_modules::build_cdvdman_irx() },
+        RomFile { name: "CDVDFSV", data: iop_modules::build_cdvdfsv_irx() },
+        RomFile { name: "LIBSD", data: iop_modules::build_libsd_irx() },
     ];
-    let mut rom = build_romdir_image(reset_bytes, files);
 
-    // Also place the EE kernel image at the fixed `EE_KERNEL_ROM_OFFSET`
-    // (`0x2000`) used by `RESET`'s copy loop. Verify it does not overlap
-    // `ROMDIR` or earlier files.
-    let (_, entries) = romdir::parse_romdir(&rom).expect("built ROMDIR parses");
-    let eeload = entries.iter().find(|e| e.name == "EELOAD").expect("EELOAD entry present");
+    // Compute exact `ROMPAD` size so `EELOAD` lands exactly at `EE_KERNEL_ROM_OFFSET`.
+    let extra_count = 5 + iop_files.len(); // ROMVER, IOPBTCONF, IOPBTCON2, ROMPAD, EELOAD + iop_files
+    let total_entries = 3 + extra_count + 1; // RESET, ROMDIR, EXTINFO + extras + terminator
+    let pre_pad_end = 0x1000
+        + total_entries * ENTRY_LEN
+        + align16(ROMVER_BYTES.len())
+        + align16(IOPBTCONF_BYTES.len())
+        + align16(IOPBTCON2_BYTES.len());
     let kernel_off = EE_KERNEL_ROM_OFFSET as usize;
     assert!(
-        eeload.offset <= kernel_off,
-        "ROMDIR metadata exceeded fixed EE_KERNEL_ROM_OFFSET (EELOAD at 0x{:X})",
-        eeload.offset
+        pre_pad_end <= kernel_off,
+        "ROMDIR metadata exceeded fixed EE_KERNEL_ROM_OFFSET (at 0x{pre_pad_end:X})"
     );
-    // Copy EE kernel at `EE_KERNEL_ROM_OFFSET` and ensure `ROMDIR` stays intact
-    // by padding `IOPBTCON2` if needed; simpler: rebuild with a pad file so
-    // `EELOAD` itself sits at `EE_KERNEL_ROM_OFFSET`!
-    let pad_len = kernel_off - eeload.offset;
-    if pad_len > 0 {
-        let mut reset_bytes_2 = Vec::with_capacity(0x1000);
-        reset_bytes_2.extend_from_slice(&rom[..0x1000]);
-        // Recompute with an extra `ROMPAD` entry (adds 16 bytes to ROMDIR).
-        let adjusted_pad = pad_len.saturating_sub(romdir::ENTRY_LEN);
-        let files2 = vec![
-            RomFile { name: "ROMVER", data: ROMVER_BYTES.to_vec() },
-            RomFile { name: "IOPBTCONF", data: IOPBTCONF_BYTES.to_vec() },
-            RomFile { name: "IOPBTCON2", data: IOPBTCON2_BYTES.to_vec() },
-            RomFile { name: "ROMPAD", data: vec![0u8; align16(adjusted_pad)] },
-            RomFile { name: "EELOAD", data: ee_kernel.image.clone() },
-        ];
-        rom = build_romdir_image(reset_bytes_2, files2);
-    }
+    let pad_len = kernel_off - pre_pad_end;
 
-    let (_, entries2) = romdir::parse_romdir(&rom).expect("built ROMDIR parses");
-    let eeload2 = entries2.iter().find(|e| e.name == "EELOAD").expect("EELOAD entry present");
+    let mut files = Vec::with_capacity(extra_count);
+    files.push(RomFile { name: "ROMVER", data: ROMVER_BYTES.to_vec() });
+    files.push(RomFile { name: "IOPBTCONF", data: IOPBTCONF_BYTES.to_vec() });
+    files.push(RomFile { name: "IOPBTCON2", data: IOPBTCON2_BYTES.to_vec() });
+    files.push(RomFile { name: "ROMPAD", data: vec![0u8; pad_len] });
+    files.push(RomFile { name: "EELOAD", data: ee_kernel.image.clone() });
+    files.extend(iop_files);
+
+    let rom = build_romdir_image(reset_bytes, files);
+    let (_, entries) = romdir::parse_romdir(&rom).expect("built ROMDIR parses");
+    let eeload = entries.iter().find(|e| e.name == "EELOAD").expect("EELOAD entry present");
     assert_eq!(
-        eeload2.offset, kernel_off,
+        eeload.offset, kernel_off,
         "EELOAD must sit exactly at EE_KERNEL_ROM_OFFSET (0x{kernel_off:X})"
     );
     assert_eq!(rom.len(), ROM_LEN);
@@ -194,11 +206,11 @@ pub fn overlay_ee_kernel(ee_ram: &mut [u8], build: &BiosBuild, preserve_ranges: 
         }
     }
 
-    // 3. Initialize our kernel data block (`0001_1000h`..`0001_1024h`) to boot
+    // 3. Initialize our kernel data block (`0001_1000h`..`0001_102Ch`) to boot
     //    defaults so swapped-in `ps2-bios` handlers do not observe unrelated
     //    bytes from another firmware's kernel RAM.
     let data_phys = (ee_kernel::EE_KERNEL_DATA_ADDR - EE_KERNEL_BASE) as usize;
-    let default_words: [u32; 9] = [0, 0, 0x01FF_0000, 0x01FF_0000, 0, 0, 0, 0, 1];
+    let default_words: [u32; 11] = [0, 0, 0x01FF_0000, 0x01FF_0000, 0, 0, 0, 0, 1, 1, 0];
     for (i, &word) in default_words.iter().enumerate() {
         let base = data_phys + i * 4;
         for (j, &b) in word.to_le_bytes().iter().enumerate() {
@@ -226,13 +238,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_valid_deterministic_4mb_rom() {
+    fn builds_valid_deterministic_4mb_rom_with_stage2_irx_entries() {
         let a = build();
         let b = build();
         assert_eq!(a.rom.len(), ROM_LEN);
         assert_eq!(a.rom, b.rom, "ROM build must be deterministic");
         let summary = romdir::validate_rom_structure(&a.rom).expect("valid ROMDIR");
-        assert!(summary.entry_count >= 5);
+        assert!(summary.entry_count >= 28);
+
+        let (_, entries) = romdir::parse_romdir(&a.rom).expect("ROMDIR parses");
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        for required in [
+            "RESET",
+            "ROMDIR",
+            "EXTINFO",
+            "ROMVER",
+            "IOPBTCONF",
+            "IOPBTCON2",
+            "EELOAD",
+            "IOPBOOT",
+            "SYSMEM",
+            "LOADCORE",
+            "EXCEPMAN",
+            "INTRMANI",
+            "DMACMAN",
+            "TIMEMANI",
+            "IOMAN",
+            "ROMDRV",
+            "MODLOAD",
+            "SIFMAN",
+            "SIFCMD",
+            "LOADFILE",
+            "FILEIO",
+            "EESYNC",
+            "SIO2MAN",
+            "PADMAN",
+            "MCMAN",
+            "MCSERV",
+            "CDVDMAN",
+            "CDVDFSV",
+            "LIBSD",
+        ] {
+            assert!(names.contains(&required), "missing ROMDIR entry `{required}`");
+        }
+
+        // Verify every ELF32 IRX entry relocates cleanly at a 256-byte-aligned base.
+        for irx_name in [
+            "SYSMEM", "LOADCORE", "EXCEPMAN", "INTRMANI", "DMACMAN", "TIMEMANI", "IOMAN", "ROMDRV",
+            "MODLOAD", "SIFMAN", "SIFCMD", "LOADFILE", "FILEIO", "EESYNC", "SIO2MAN", "PADMAN",
+            "MCMAN", "MCSERV", "CDVDMAN", "CDVDFSV", "LIBSD",
+        ] {
+            let entry = entries.iter().find(|e| e.name == irx_name).unwrap();
+            let slice = &a.rom[entry.offset..entry.offset + entry.file_size as usize];
+            let rel = irx::relocate_irx_elf(slice, 0x0001_0000)
+                .unwrap_or_else(|e| panic!("IRX `{irx_name}` failed to relocate: {e:?}"));
+            assert!(!rel.image.is_empty(), "IRX `{irx_name}` must have non-empty image");
+        }
     }
 
     #[test]
