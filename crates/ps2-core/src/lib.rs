@@ -659,9 +659,11 @@ fn drain_vif_actions(
                 vu.write_data_qword(usize::from(qword_addr), merged);
             }
             ps2_vif::VifAction::StartVu { byte_addr } => {
+                vu.catch_up(now);
                 vu.start_micro(byte_addr);
             }
             ps2_vif::VifAction::ContinueVu => {
+                vu.catch_up(now);
                 vu.continue_micro();
             }
             ps2_vif::VifAction::Path2Qword(words) => {
@@ -1442,6 +1444,13 @@ impl EeBus for BusView<'_> {
             if !self.vus.vu1.running {
                 *self.vu1_micro_active = false;
             }
+        }
+        if let Some(byte_addr) = self.vus.vu0.take_vu1_start() {
+            self.catch_up_vu1_on_access(now);
+            self.vus.vu1.start_micro(byte_addr);
+            *self.vu1_micro_active = true;
+            self.deadline.earlier(self.vus.vu1.at.saturating_add(self.slice_cycles));
+            self.deadline.earlier(self.vus.vu1.next_event());
         }
         if self.vus.vu0.running {
             *self.vu0_micro_active = true;

@@ -39,7 +39,7 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 | Disc images: ISO (DVD), BIN with CUE (CD), and CHD, through `forge-disc` | done (including ISO 9660 and UDF filesystem readers) |
 | ELF programs, started without a disc | done |
 | Each region (NTSC-J, NTSC-U/C, PAL), and 50 Hz and 60 Hz output | done |
-| The Emotion Engine (R5900 with its FPU), VU0 and VU1, the VIFs, the GIF, the DMAC, the IPU, timers and interrupts | done for EE, bus/DMAC/INTC/timers, and GIF; VU/VIF/IPU core paths done, remaining micro/UNPACK/MPEG-2 decode planned |
+| The Emotion Engine (R5900 with its FPU), VU0 and VU1, the VIFs, the GIF, the DMAC, the IPU, timers and interrupts | done for EE, bus/DMAC/INTC/timers, GIF, VU0/VU1, and VIF0/VIF1; IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decode planned |
 | The Graphics Synthesizer and its CRT controller (interlaced and progressive output) | done (exact 1x software renderer; intra-page swizzle planned) |
 | The I/O processor, its DMA, timers and interrupts, and the SIF between the two processors | done |
 | The SPU2 (two sound cores) | planned (register map, 2 MB RAM, normal DMA and AutoDMA done; per-voice ADPCM/ADSR/reverb planned) |
@@ -50,7 +50,7 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 | GunCon 2 light gun, best effort | to be decided |
 | USB devices (wheels, keyboard, and others that games use) | to be decided |
 | The network adapter and hard disk (DEV9) | to be decided |
-| Our own BIOS, `ps2-bios`: the EE kernel, the I/O processor's kernel and the `rom0:` modules | planned (Stage 1 boot and 18 EE syscalls done; Stages 2 and 3 planned) |
+| Our own BIOS, `ps2-bios`: the EE kernel, the I/O processor's kernel and the `rom0:` modules | planned (Stage 1/2 and Stage 3 P0/P1 EE/IOP syscalls and 21 IRXs done; IOP `THREADMAN`/`SYSCLIB`, `UDNL` reboot, and disc/ELF launcher planned) |
 
 ## Extras
 

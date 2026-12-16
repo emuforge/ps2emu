@@ -415,6 +415,77 @@ fn vif_intstall_mark_does_not_stall_and_vis_reports_vps_decoding_and_fqc_zero() 
 }
 
 #[test]
+fn vif_intstall_exact_packet_sequences_report_fqc_zero_on_vis_and_resume_on_stc() {
+    // Source: `ps2autotests` (`97469ff`), `tests/dma/vif/intstall.cpp` and
+    // `intstall.expected`. Mirrors all three 3-quadword packets on VIF0 and VIF1
+    // where the stalled `STMASK 0xBBBBBBBB` immediately follows the `(I)` command,
+    // leaving 2 (`NOP (I)`) or 1 (`STMASK (I)`) quadwords still buffered in FIFO.
+    for unit in [VifUnit::Vif0, VifUnit::Vif1] {
+        // 1. NOP (I): STMASK(0xAAAAAAAA), NOP(I), STMASK(0xBBBBBBBB), NOP, NOP, STMASK(0xCCCCCCCC).
+        let mut vif = Vif::new(unit);
+        let mut pkt_nop = [
+            qword(cmd(0x20, 0, 0), 0xAAAA_AAAA, cmd(0x80, 0, 0), cmd(0x20, 0, 0)),
+            qword(0xBBBB_BBBB, cmd(0x00, 0, 0), cmd(0x00, 0, 0), cmd(0x20, 0, 0)),
+            qword(0xCCCC_CCCC, 0, 0, 0),
+        ];
+        assert_eq!(vif.transfer_qwords(Direction::ToPeer, &mut pkt_nop, 0), 3);
+        assert!(lazy_matches_stepped(&vif, 0, 30));
+        vif.catch_up(30);
+        assert_eq!(vif.fifo_len, 2);
+        assert_eq!(vif.read32(REG_MASK, 30).0, 0xAAAA_AAAA);
+        assert_eq!(vif.read32(REG_STAT, 30).0, 0x0000_0C02);
+        assert_eq!(vif.take_irq_lines().take(), 1 << unit.irq() as u32);
+
+        // Clearing stall with FBRST.STC exposes buffered FQC and resumes remaining commands.
+        vif.write32(REG_FBRST, fbrst::STC, 31);
+        assert_eq!((vif.read32(REG_STAT, 31).0 & stat::FQC_MASK) >> stat::FQC_SHIFT, 2);
+        vif.catch_up(60);
+        assert_eq!(vif.read32(REG_MASK, 60).0, 0xCCCC_CCCC);
+        assert_eq!(vif.read32(REG_STAT, 60).0, 0);
+
+        // 2. MARK (I): STMASK(0xAAAAAAAA), MARK(I, 0xBEEF), STMASK(0xBBBBBBBB),
+        // NOP, NOP, STMASK(0xCCCCCCCC).
+        vif.write32(REG_FBRST, fbrst::RST, 61);
+        let mut pkt_mark = [
+            qword(cmd(0x20, 0, 0), 0xAAAA_AAAA, cmd(0x87, 0, 0xBEEF), cmd(0x20, 0, 0)),
+            qword(0xBBBB_BBBB, cmd(0x00, 0, 0), cmd(0x00, 0, 0), cmd(0x20, 0, 0)),
+            qword(0xCCCC_CCCC, 0, 0, 0),
+        ];
+        assert_eq!(vif.transfer_qwords(Direction::ToPeer, &mut pkt_mark, 62), 3);
+        assert!(lazy_matches_stepped(&vif, 62, 92));
+        vif.catch_up(92);
+        assert_eq!(vif.fifo_len, 0);
+        assert_eq!(vif.read32(REG_MARK, 92).0, 0xBEEF);
+        assert_eq!(vif.read32(REG_MASK, 92).0, 0xCCCC_CCCC);
+        assert_eq!(vif.read32(REG_STAT, 92).0, 0x0000_0840);
+        assert_eq!(vif.take_irq_lines().take(), 1 << unit.irq() as u32);
+
+        // 3. STMASK (I): STMASK(0xAAAAAAAA), STMASK(I, 0xFFFFFFFF), STMASK(0xBBBBBBBB),
+        // NOP, NOP, STMASK(0xCCCCCCCC).
+        vif.write32(REG_FBRST, fbrst::RST, 93);
+        let mut pkt_stmask = [
+            qword(cmd(0x20, 0, 0), 0xAAAA_AAAA, cmd(0xA0, 0, 0), 0xFFFF_FFFF),
+            qword(cmd(0x20, 0, 0), 0xBBBB_BBBB, cmd(0x00, 0, 0), cmd(0x00, 0, 0)),
+            qword(cmd(0x20, 0, 0), 0xCCCC_CCCC, 0, 0),
+        ];
+        assert_eq!(vif.transfer_qwords(Direction::ToPeer, &mut pkt_stmask, 94), 3);
+        assert!(lazy_matches_stepped(&vif, 94, 124));
+        vif.catch_up(124);
+        assert_eq!(vif.fifo_len, 1);
+        assert_eq!(vif.read32(REG_MASK, 124).0, 0xFFFF_FFFF);
+        assert_eq!(vif.read32(REG_STAT, 124).0, 0x0000_0C02);
+        assert_eq!(vif.take_irq_lines().take(), 1 << unit.irq() as u32);
+
+        // Clearing stall with FBRST.STC exposes buffered FQC and resumes remaining commands.
+        vif.write32(REG_FBRST, fbrst::STC, 125);
+        assert_eq!((vif.read32(REG_STAT, 125).0 & stat::FQC_MASK) >> stat::FQC_SHIFT, 1);
+        vif.catch_up(160);
+        assert_eq!(vif.read32(REG_MASK, 160).0, 0xCCCC_CCCC);
+        assert_eq!(vif.read32(REG_STAT, 160).0, 0);
+    }
+}
+
+#[test]
 fn vif_unpack_v2_replicates_xy_v4_5_expands_5551_and_no_data_reports_vps1_and_num() {
     // Source: `ps2autotests` (`97469ff`), `dma/vif/unpack.elf`.
     let mut vif0 = Vif::new(VifUnit::Vif0);

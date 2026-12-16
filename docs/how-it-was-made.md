@@ -106,6 +106,18 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
     Re-running the pinned 55-ELF `ps2autotests` suite advanced results from `21 / 55` to **46 / 55 exact byte-for-byte
     `.expected` passes** and **55 / 55 clean `stop="exit"`** (100% on `cpu/ee/*` 6/6, `cpu/ee_cop0/*` 1/1, `cpu/ee_simd/*` 6/6,
     `cpu/vu0_macro/*` 2/2, `dma/dmac/*` 2/2, `dma/spr/*` 3/3, `gs/*` 2/2, `kernel/ee/*` 10/10, and `memory/ee/*` 1/1).
+11. **P1 `ps2autotests` Wave 2** (2026-12-16):
+    wired `CTC2 $31` (`CMSAR1`) -> `Vu::take_vu1_start` -> `BusView::exec_cop2` -> `vu1.start_micro` (and `vu.catch_up`
+    before VIF `StartVu`/`ContinueVu`) in `ps2-vu` and `ps2-core` with zero savestate layout change; completed all 31
+    non-`0x40` VU micro-mode lower 32-bit binary encodings and all 18 VU1 Special2 extensions (`MFP`, `XTOP`, `XITOP`,
+    `XGKICK`, `WAITP`, and the 13 EFU ops), fixed `FSOR` bitwise Status readback, updated `ps2_add` to a 1-guard-bit
+    finite alignment shifter, and implemented pure-integer VU1 EFU arithmetic and Hastings (1955) polynomial
+    approximations in `ps2-vu`; reported `VIFn_STAT.FQC = 0` while stalled on `STAT.VIS` (preserving internal FIFO
+    buffering for `FBRST.STC` resume) in `ps2-vif`; and superseded outer delay-slot redirects on taken `BC1F`/`BC1T`
+    (keeping `BC1FL`/`BC1TL` and integer `BEQ` on target 2) in `ps2-ee`. Re-running the pinned 55-ELF `ps2autotests`
+    suite advanced results from `46 / 55` to **54 / 55 exact byte-for-byte `.expected` passes** and **55 / 55 clean
+    `stop="exit"`** (+8 ELFs, 0 regressions; 100% on 12 of 13 categories including `cpu/ee_fpu/*` 9/9 and `dma/vif/*`
+    6/6, plus `vu/*` 6/7 exact and `vu/lower/efu.elf` at 198/208 lines exact with 10 entries within 1-2 ULPs).
 
 ## Verification methods
 
@@ -123,25 +135,25 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
   (`the_saved_layout_of_..._is_pinned`).
 - **External hardware test suites:** `SingleStepTests/r3000` (55,000 / 55,000 PASS against `forge-r3000`),
   `ps2autotests` (ISC, pinned at commit `97469ffbed8631277b94e28d01dabd702aa97ef3` outside the repository under
-  `$PS2_TESTS`: 55 EE ELFs run via `ps2emu-dev run --bios --headless --kputchar`, currently 46 / 55 exact
+  `$PS2_TESTS`: 55 EE ELFs run via `ps2emu-dev run --bios --headless --kputchar`, currently 54 / 55 exact
   byte-for-byte `.expected` passes and 55 / 55 clean `stop="exit"`), and custom freestanding ELFs built with
   pinned `ps2dev/ps2dev` (`-ffreestanding -nostdlib`).
 
 ## What this can and cannot show
 
-- **Verified so far:** workspace build, lint, license, documentation, 285 workspace unit and integration tests across
+- **Verified so far:** workspace build, lint, license, documentation, 292 workspace unit and integration tests across
   all 19 members, savestate layout pins, atomic savestate reload determinism, lazy-vs-stepped timing equivalence across
   all Milestone 2 and Milestone 3 hardware crates, `SingleStepTests/r3000` (55,000 / 55,000 on `forge-r3000`),
   `ps2-bios` Stage 1, Stage 2, and Stage 3 P0/P1 boot, EE cooperative threads/semaphores, INTC/DMAC handler queues, IRX
   relocation/linking, SIF CMD/RPC (`sceSifGetOtherData`, `FILEIO 80000001h` `fno=3` stdout), and `rom0:`
-  hardware-driver tests, 18 synthetic mock-ROM `forge-firmware` boundary tests, pinned `ps2autotests` (46 / 55 exact
-  byte-for-byte `.expected` passes and 55 / 55 clean `stop="exit"` across EE CPU integer/SIMD/COP0/FPU, VU0 macro, DMAC,
-  SPR, VIF, GS, EE kernel threads/interrupts, and EE memory),
+  hardware-driver tests, 18 synthetic mock-ROM `forge-firmware` boundary tests, pinned `ps2autotests` (54 / 55 exact
+  byte-for-byte `.expected` passes and 55 / 55 clean `stop="exit"` across EE CPU integer/SIMD/COP0/FPU, VU0 macro,
+  VU0/VU1 micro, DMAC, SPR, VIF, GS, EE kernel threads/interrupts, and EE memory, plus 198 / 208 lines exact on
+  `vu/lower/efu.elf`),
   and shared `forge-r3000`, `forge-disc` DVD/UDF, and `forge-firmware` checks pinned at `emuforge/forge` `7f55c95`.
 - **Not verified yet:** no hardware console measurements have been run; live `compare` against an owner's local BIOS
-  dump runs on the owner's machine only; 9 / 55 pinned `ps2autotests` ELFs still report mismatches (7 `vu/*` micro-mode
-  ELFs awaiting unverified micro-mode lower binary encodings outside `bits 31..25 == 0x40` and VU1 EFU/XGKICK,
-  `dma/vif/intstall.elf` `FQC` count on `VIS` stall, and `cpu/ee_fpu/branchdelay.elf` `bc1t` delay-slot branch);
+  dump runs on the owner's machine only; 1 / 55 pinned `ps2autotests` ELF (`vu/lower/efu.elf`) has 10 remaining 1-2 ULP
+  lines awaiting hardware verification of VU1 EFU internal reciprocal and Booth carry-in rounding;
   `ps2-bios` Stage 3 remaining work (IOP `THREADMAN`/`SYSCLIB`, `UDNL` reboot, disc/ELF launcher), SPU2 voice
   synthesis, and IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding are not implemented yet; and no commercial games have been
   booted.

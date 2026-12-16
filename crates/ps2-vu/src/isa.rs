@@ -10,28 +10,21 @@
 //!   positions `rt = 20..16`, `rd = 15..11`, `sa = 10..6`).
 //! - `ps2autotests` (`97469ff`): `cpu/vu0_macro/integer.elf` confirms `VIADDI`
 //!   signed 5-bit immediate in bits `10..6` and `VIADD`/`VISUB`/`VIAND`/`VIOR`
-//!   register positions; `vu/lower/integer.elf` confirms 15-bit unsigned
-//!   immediates for `IADDIU`/`ISUBIU`; `vu/upper/clip.elf` confirms 12-bit
-//!   `FCGET` readback.
-//!
-//! Not known from ps2tek (`1c91660`):
-//! - Raw 32-bit binary encodings for micro-mode lower instructions outside the
-//!   `bit 31 = 1` (`bits 31..25 == 0x40`) Special1/Special2 group (branches,
-//!   offset loads/stores, `IADDIU`/`ISUBIU`, flag ops, `XTOP`/`XITOP`/`XGKICK`,
-//!   EFU ops, `WAITP`, `MFP`). Those instructions are represented in [`LowerOp`]
-//!   so execution, pipelines, and tests work directly, while [`decode_lower`]
-//!   returns [`LowerOp::Unknown`] for unverified binary words until an approved
-//!   public encoding source or black-box `ps2autotests` trace settles them.
-//! - Bit ordering of the 4-bit field mask inside bits `24..21` (`dest`) and the
-//!   bit positions of component selectors `fsf`/`ftf` in Special2. Marked on the
-//!   decoding helpers below.
+//!   register positions; `vu/assemble/{types.h,encoding.h,ops.cpp}` confirm
+//!   the micro-mode lower 32-bit binary encodings outside `bits 31..25 == 0x40`,
+//!   the VU1 Special2 extensions (`MFP`, `XTOP`, `XITOP`, `XGKICK`, `WAITP`,
+//!   and the 13 EFU ops), `FieldMask` bit order (`24=x..21=w`), Special2
+//!   `fsf`/`ftf` positions (`22..21` / `24..23`), and split `IMM15`
+//!   (`(imm & 0x7FF) | ((imm & 0x7800) << 10)`); `vu/lower/integer.elf`
+//!   confirms 15-bit unsigned immediates for `IADDIU`/`ISUBIU`; `vu/upper/clip.elf`
+//!   confirms 12-bit `FCGET` readback; `vu/test_runner.cpp` confirms bitwise
+//!   `FSOR` status readback.
 
 /// Component field mask for `{x, y, z, w}` (bit 3 = x, bit 2 = y, bit 1 = z, bit 0 = w).
 ///
-/// The internal bit order matches ps2tek's MAC flag layout (`Ox, Oy, Oz, Ow` from
-/// MSB to LSB). Whether the encoded 4-bit field in bits `24..21` of COP2/VU
-/// instructions uses `24=x..21=w` is not explicitly stated in ps2tek (`1c91660`);
-/// `ps2autotests` `vu/` would settle it.
+/// Matches ps2tek's MAC flag layout (`Ox, Oy, Oz, Ow` from MSB to LSB) and the
+/// encoded `DEST` field in bits `24..21` (`ps2autotests` `97469ff`,
+/// `vu/assemble/{types.h,encoding.h}`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FieldMask(pub u8);
 
@@ -985,7 +978,8 @@ pub enum LowerOp {
         /// 12-bit immediate mask.
         imm12: u16,
     },
-    /// `FSOR`: writes `1` to `vi[it]` if `((status_flags | imm12) & 0x0FFF) == 0x0FFF`, else `0`.
+    /// `FSOR`: `vi[it] = (status_flags | imm12) & 0x0FFF` (`ps2autotests`
+    /// `97469ff`, `vu/test_runner.cpp`).
     Fsor {
         /// Destination integer register `it`.
         it: u8,
@@ -1273,31 +1267,116 @@ pub fn decode_upper(word: u32) -> (UpperCtrl, Option<UpperOp>) {
 /// Decodes a VU micro-mode 32-bit lower instruction word.
 ///
 /// When `bits 31..25 == 0x40` (`bit 31 = 1`), bits `24..0` share the
-/// `COP2 Special1` and `COP2 Special2` tables documented in ps2tek (`1c91660`,
-/// "EE Instruction Decoding"): `IADD`, `ISUB`, `IADDI`, `IAND`, `IOR`, `MOVE`,
-/// `MR32`, `LQI`, `SQI`, `LQD`, `SQD`, `DIV`, `SQRT`, `RSQRT`, `WAITQ`, `MTIR`,
-/// `MFIR`, `ILWR`, `ISWR`, `RNEXT`, `RGET`, `RINIT`, `RXOR`, and `NOP`.
+/// `COP2 Special1` and `COP2 Special2` tables from ps2tek (`1c91660`,
+/// "EE Instruction Decoding") plus the VU micro-mode/VU1 Special2 extensions
+/// (`MFP`, `XTOP`, `XITOP`, `XGKICK`, `WAITP`, and the 13 EFU ops).
 ///
-/// Remaining lower instructions (`bits 31..25 != 0x40` and VU1-only Special2
-/// extensions) do not have binary encoding tables in pinned ps2tek (`1c91660`)
-/// and return [`LowerOp::Unknown`] until verified.
+/// When `bits 31..25 != 0x40`, bits `31..25` select offset loads/stores
+/// (`LQ`, `SQ`, `ILW`, `ISW`), unsigned integer immediate ALU (`IADDIU`,
+/// `ISUBIU`), flag instructions (`FC*`, `FS*`, `FM*`), and branches/jumps
+/// (`B`, `BAL`, `JR`, `JALR`, `IB*`), verified against `ps2autotests`
+/// (`97469ff`) `tests/vu/assemble/{types.h,encoding.h,ops.cpp}`.
 #[must_use]
 pub fn decode_lower(word: u32) -> LowerOp {
-    if (word >> 25) == 0x40 {
+    let op7 = ((word >> 25) & 0x7F) as u8;
+    if op7 == 0x40 {
         return match decode_special1(word) {
             Cop2Instr::Lower(op) => op,
             Cop2Instr::Upper(UpperOp::Nop) => LowerOp::Nop,
-            _ => LowerOp::Unknown(word),
+            _ => decode_micro_special2(word),
         };
     }
-    LowerOp::Unknown(word)
+
+    let dest = FieldMask::new(((word >> 21) & 0x0F) as u8);
+    let ft = ((word >> 16) & 0x1F) as u8;
+    let fs = ((word >> 11) & 0x1F) as u8;
+    let it = ft & 0x0F;
+    let is = fs & 0x0F;
+    // Signed 11-bit offset in bits 10..0 (`SIMM11`).
+    let simm11 = (((word & 0x07FF) as i16) << 5) >> 5;
+    // Split 15-bit immediate: low 11 bits in 10..0, high 4 bits in 24..21 (`IMM15`).
+    let imm15 = ((word & 0x07FF) | ((word >> 10) & 0x7800)) as u16;
+    let imm12 = imm15 & 0x0FFF;
+    let imm24 = word & 0x00FF_FFFF;
+
+    match op7 {
+        0x00 => LowerOp::Lq { dest, ft, is, offset: simm11 },
+        0x01 => LowerOp::Sq { dest, fs, it, offset: simm11 },
+        0x04 => LowerOp::Ilw { dest, it, is, offset: simm11 },
+        0x05 => LowerOp::Isw { dest, it, is, offset: simm11 },
+        0x08 => LowerOp::Iaddiu { it, is, imm: imm15 },
+        0x09 => LowerOp::Isubiu { it, is, imm: imm15 },
+        0x10 => LowerOp::Fceq { imm24 },
+        0x11 => LowerOp::Fcset { imm24 },
+        0x12 => LowerOp::Fcand { imm24 },
+        0x13 => LowerOp::Fcor { imm24 },
+        0x14 => LowerOp::Fseq { it, imm12 },
+        0x15 => LowerOp::Fsset { imm12 },
+        0x16 => LowerOp::Fsand { it, imm12 },
+        0x17 => LowerOp::Fsor { it, imm12 },
+        0x18 => LowerOp::Fmeq { it, is },
+        0x1A => LowerOp::Fmand { it, is },
+        0x1B => LowerOp::Fmor { it, is },
+        0x1C => LowerOp::Fcget { it },
+        0x20 => LowerOp::Branch { offset: simm11 },
+        0x21 => LowerOp::BranchAndLink { it, offset: simm11 },
+        0x24 => LowerOp::Jr { is },
+        0x25 => LowerOp::Jalr { it, is },
+        0x28 => LowerOp::Ibeq { is, it, offset: simm11 },
+        0x29 => LowerOp::Ibne { is, it, offset: simm11 },
+        0x2C => LowerOp::Ibltz { is, offset: simm11 },
+        0x2D => LowerOp::Ibgtz { is, offset: simm11 },
+        0x2E => LowerOp::Iblez { is, offset: simm11 },
+        0x2F => LowerOp::Ibgez { is, offset: simm11 },
+        _ => LowerOp::Unknown(word),
+    }
+}
+
+/// Decodes VU micro-mode/VU1 Special2 lower extensions (`bits 31..25 == 0x40`,
+/// `func = 0x3C..=0x3F`) that are not part of EE COP2 macro mode.
+///
+/// Verified against `ps2autotests` (`97469ff`) `tests/vu/assemble/ops.cpp`.
+fn decode_micro_special2(word: u32) -> LowerOp {
+    let func = (word & 0x3F) as u8;
+    if func < 0x3C {
+        return LowerOp::Unknown(word);
+    }
+    let dest = FieldMask::new(((word >> 21) & 0x0F) as u8);
+    let ft = ((word >> 16) & 0x1F) as u8;
+    let fs = ((word >> 11) & 0x1F) as u8;
+    let flo = (word & 0x03) as u8;
+    let fhi = ((word >> 6) & 0x1F) as u8;
+    let op = flo | (fhi << 2);
+    let fsf = Bc::from_bits(((word >> 21) & 0x03) as u8);
+
+    match op {
+        0x64 => LowerOp::Mfp { dest, ft },
+        0x68 => LowerOp::Xtop { it: ft & 0x0F },
+        0x69 => LowerOp::Xitop { it: ft & 0x0F },
+        0x6C => LowerOp::XgKick { is: fs & 0x0F },
+        0x70 => LowerOp::Efu { op: EfuOp::Esadd, fs, fsf: Bc::X },
+        0x71 => LowerOp::Efu { op: EfuOp::Ersadd, fs, fsf: Bc::X },
+        0x72 => LowerOp::Efu { op: EfuOp::Eleng, fs, fsf: Bc::X },
+        0x73 => LowerOp::Efu { op: EfuOp::Erleng, fs, fsf: Bc::X },
+        0x74 => LowerOp::Efu { op: EfuOp::EatanXy, fs, fsf: Bc::X },
+        0x75 => LowerOp::Efu { op: EfuOp::EatanXz, fs, fsf: Bc::X },
+        0x76 => LowerOp::Efu { op: EfuOp::Esum, fs, fsf: Bc::X },
+        0x78 => LowerOp::Efu { op: EfuOp::Esqrt, fs, fsf },
+        0x79 => LowerOp::Efu { op: EfuOp::Ersqrt, fs, fsf },
+        0x7A => LowerOp::Efu { op: EfuOp::Ercpr, fs, fsf },
+        0x7B => LowerOp::WaitP,
+        0x7C => LowerOp::Efu { op: EfuOp::Esin, fs, fsf },
+        0x7D => LowerOp::Efu { op: EfuOp::Eatan, fs, fsf },
+        0x7E => LowerOp::Efu { op: EfuOp::Eexp, fs, fsf },
+        _ => LowerOp::Unknown(word),
+    }
 }
 
 /// Decodes COP2 Special1 (`fmt = 1xxxx`) and Special2 (`func = 0x3C..=0x3F`).
 ///
 /// Field extraction:
-/// - `dest`: bits `24..21` (the 4 free bits in `fmt = 1xxxx`; bit order `x..w`
-///   is not explicitly confirmed in ps2tek and awaits `ps2autotests` `vu/`).
+/// - `dest`: bits `24..21` (`24=x..21=w`, confirmed by `ps2autotests`
+///   `97469ff` `vu/assemble/{types.h,encoding.h}`).
 /// - `ft = bits 20..16`, `fs = bits 15..11`, `fd = bits 10..6` (MIPS III/IV
 ///   standard COP2 `rt`/`rd`/`sa` positions).
 /// - `func = bits 5..0`; for Special2 (`func >= 0x3C`), `opcode = flo | (fhi << 2)`
@@ -1373,9 +1452,8 @@ fn decode_special2(word: u32, dest: FieldMask, ft: u8, fs: u8) -> Cop2Instr {
     let flo = (word & 0x03) as u8;
     let fhi = ((word >> 6) & 0x1F) as u8;
     let op = flo | (fhi << 2);
-    // Component selectors `fsf` and `ftf`: ps2tek does not draw their bit
-    // positions in Special2; extracted from bits 22..21 and 24..23 as a
-    // documented placeholder until `ps2autotests` `vu/` settles them.
+    // Component selectors `fsf` (bits 22..21) and `ftf` (bits 24..23),
+    // confirmed by `ps2autotests` (`97469ff`) `vu/assemble/encoding.h`.
     let fsf = Bc::from_bits(((word >> 21) & 0x03) as u8);
     let ftf = Bc::from_bits(((word >> 23) & 0x03) as u8);
 

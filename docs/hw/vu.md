@@ -37,7 +37,7 @@ Verified against `ps2autotests` (`97469ff`) `cpu/vu0_macro/transfer.elf` and `cp
 | `27` | `CMSAR0` | 16-bit instruction address (`0xFFFF`) | Low 16 bits (used by `VCALLMSR` as `cmsar0 * 8`) |
 | `28` | `FBRST` | `0` | `RS0`/`FB0` (bits 0..1) on VU0; `RS1`/`FB1` (bits 8..9) queued for VU1 |
 | `29` | `VPU-STAT` | Bit 0 = VU0 running (`VBS0`), bit 8 = VU1 running (`VBS1`) | Ignored (read-only) |
-| `31` | `CMSAR1` | 16-bit instruction address (`0xFFFF`) | Low 16 bits |
+| `31` | `CMSAR1` | 16-bit instruction address (`0xFFFF`) | Low 16 bits; writing `CMSAR1` via `CTC2` starts VU1 at `cmsar1 * 8` (`ps2autotests` `97469ff` `vu/test_runner.cpp`) |
 
 ### Floating-point format
 
@@ -45,7 +45,15 @@ The VUs use the PS2 single-precision float format (ps2tek, "EE COP1 Floating Poi
 
 - Denormals (exponent `0x00`) flush to signed zero on arithmetic.
 - Exponent `0xFF` is a normal finite number (`+/- 2^128 * 1.mantissa`), not NaN or Infinity.
-- Rounding is round-towards-zero.
+- Rounding is round-towards-zero. FMAC addition uses a 1-guard-bit finite alignment shifter with no sticky
+  borrow (`diff >= 25` shifts the smaller significand to zero), confirmed by `ps2autotests` (`97469ff`)
+  `vu/games/triace.elf` (`0x4254_6666 + 0xB3E2_A618 == 0x4254_6666`) and `vu/lower/efu.elf`.
+- VU1 EFU operations use sequential PS2 float arithmetic (`ESUM`, `ESADD`), Hastings (1955) polynomial
+  approximations (`EATAN`/`EATANxy`/`EATANxz` 8-term odd polynomial with `pi/4` added before `t^15`;
+  `EEXP` 6-term `1/(1 + sum)^4` with `1.0` added before `x^6`; `ESIN` 5-term Sheet 16 odd polynomial in
+  radians), a 49-bit radicand square root (`isqrt(m << 25)` RNE for even unbiased exponents, `isqrt(m << 24)`
+  truncated for odd unbiased exponents, matching all 32 `ESQRT`/`ELENG` vectors), and a truncated radix-4
+  Booth multiplier discarding the low 3 columns (`ps2autotests` `97469ff`, `vu/lower/efu.elf`).
 
 ## Pipelines and execution
 
@@ -69,10 +77,17 @@ carry `I` (load lower word into `I`), `E` (end microprogram after one delay slot
 - VU0 acts as EE COP2 in macro mode (`ps2_types::cop2::Cop2` implemented by `Vu`): decodes `QMFC2`,
   `QMTC2`, `CFC2`, `CTC2`, `BC2F`/`T`/`FL`/`TL`, `VCALLMS`, `VCALLMSR`, and the COP2 `Special1`/`Special2`
   tables (ps2tek, "EE Instruction Decoding"), plus `LQC2` and `SQC2`.
-- In micro mode, `decode_lower` decodes the `bit 31 = 1` (`bits 31..25 == 0x40`) Special1/Special2 lower
-  instruction group directly from ps2tek's `COP2 Special1` and `COP2 Special2` tables (`IADD`, `ISUB`,
-  `IADDI`, `IAND`, `IOR`, `MOVE`, `MR32`, `LQI`, `SQI`, `LQD`, `SQD`, `DIV`, `SQRT`, `RSQRT`, `WAITQ`,
-  `MTIR`, `MFIR`, `ILWR`, `ISWR`, `RNEXT`, `RGET`, `RINIT`, `RXOR`, `NOP`).
+- In micro mode, `decode_lower` decodes both the `bit 31 = 1` (`bits 31..25 == 0x40`) Special1/Special2
+  group (including VU micro/VU1 extensions `MFP`, `XTOP`, `XITOP`, `XGKICK`, `WAITP`, and all 13 EFU ops)
+  and the `bits 31..25 != 0x40` group (`LQ`, `SQ`, `ILW`, `ISW`, `IADDIU`, `ISUBIU`, `FCEQ`, `FCSET`,
+  `FCAND`, `FCOR`, `FCGET`, `FSEQ`, `FSSET`, `FSAND`, `FSOR`, `FMEQ`, `FMAND`, `FMOR`, `B`, `BAL`, `JR`,
+  `JALR`, `IBEQ`, `IBNE`, `IBLTZ`, `IBGTZ`, `IBLEZ`, `IBGEZ`), verified against `ps2autotests` (`97469ff`)
+  `tests/vu/assemble/{types.h,encoding.h,ops.cpp}`. `FSOR` performs a bitwise OR of the 12-bit Status
+  register with `imm12` (`ps2autotests` `97469ff`, `vu/test_runner.cpp`).
+- Operand subfield positions settled by `ps2autotests` (`97469ff`) `vu/assemble/{types.h,encoding.h}`:
+  `dest` in bits `24..21` (`24=x, 23=y, 22=z, 21=w`), `fsf` in bits `22..21`, `ftf` in bits `24..23`,
+  signed `SIMM11` in bits `10..0`, split `IMM15` as `(imm & 0x7FF) | ((imm & 0x7800) << 10)`, and `IMM24`
+  in bits `23..0`.
 - [The VIFs](vif.md) upload microprograms (`MPG`), unpack data (`UNPACK`), supply `ITOP`/`TOP`, and start
   execution (`MSCAL`/`MSCALF`/`MSCNT`).
 - VU1 streams GIF packets to [the GIF](gif.md) PATH1 with `XGKICK` into a fixed-capacity plain-data staging
@@ -89,26 +104,17 @@ halt) when the core polls at `next_event()` deadlines without an intervening EE 
 
 ## Not known yet
 
-- **Micro-mode lower 32-bit binary encodings (`bits 31..25 != 0x40` and VU1-only extensions):** ps2tek
-  (`1c91660`) has no lower-instruction opcode table for branches (`B`, `BAL`, `JR`, `JALR`, `IBEQ`, `IBNE`,
-  `IBLTZ`, `IBGTZ`, `IBLEZ`, `IBGEZ`), offset loads/stores (`LQ`, `SQ`, `ILW`, `ISW`), unsigned integer
-  immediates (`IADDIU`, `ISUBIU`), flag ops (`FCEQ`, `FCSET`, `FCAND`, `FCOR`, `FCGET`, `FSEQ`, `FSSET`,
-  `FSAND`, `FSOR`, `FMEQ`, `FMAND`, `FMOR`), `XTOP`, `XITOP`, `XGKICK`, `MFP`, `WAITP`, or the 13 VU1 EFU
-  instructions. `ps2-vu` implements all of these through typed `LowerOp` variants while `decode_lower`
-  returns `LowerOp::Unknown` for unverified raw words until an approved public reference or black-box
-  `ps2autotests` trace settles their bit encodings.
-- **Operand subfield bit positions:** `dest` bit order within bits 24..21, `fsf`/`ftf` selector positions in
-  Special2, `QMFC2.I`/`QMTC2.I` interlock bit position, and the exact hardware meaning of COP2 control
-  register `vi24` (`0x0000_0C0C` observed in `transfer.elf`) are not explicitly drawn in ps2tek (`1c91660`);
-  `ps2autotests` `vu/` would settle them. (`VIADDI`'s signed 5-bit immediate in bits `10..6`, `CFC2`/`CTC2`
-  control registers `0..=31`, `TPC >> 3`, `IADDIU`/`ISUBIU` 15-bit immediates, and `FCGET` 12-bit readback
-  are settled by `ps2autotests` `97469ff`.)
-- **Floating-point and instruction edge cases:** the hardware round-towards-zero LSB quirk, overflow clamp
-  value (`0x7FFF_FFFF` vs `0x7F7F_FFFF`), `U` vs `Z` flag interaction on non-zero underflow, `DIV`/`RSQRT`
-  result bits on `0/0` or `x/0`, `MAX`/`MINI` tie-breaking on `+0.0` vs `-0.0`, `FTOI` overflow clamping,
-  `MADD`/`MSUB` intermediate rounding, and EFU polynomial approximation ULPs (`EATAN` uses a hardware
-  polynomial whose `-1.0` singularity and `0.0` residual appear in `efu.elf`); `ps2autotests` `vu/` will
-  settle them. (`CLIP` strict `>`/`<` boundaries and the 23-bit `RNEXT` LFSR `x^23 + x^5 + 1` are settled by
-  `ps2autotests` `97469ff` `clip.elf` and `random.elf`.)
+- **Operand subfield and control register details:** `QMFC2.I`/`QMTC2.I` interlock bit position, `VCALLMS`
+  immediate scaling, and the exact hardware meaning of COP2 control registers `vi19` (`0x0000_2E30`) and
+  `vi24` (`0x0000_0C0C`) observed in `transfer.elf` are not explicitly drawn in ps2tek (`1c91660`);
+  targeted hardware tests would settle them.
+- **Floating-point and EFU edge cases:** overflow clamp value (`0x7FFF_FFFF` vs `0x7F7F_FFFF`), `U` vs `Z`
+  flag interaction on non-zero underflow, `DIV`/`RSQRT` result bits on `0/0` or `x/0`, `MAX`/`MINI`
+  tie-breaking on `+0.0` vs `-0.0`, `FTOI` overflow clamping, `MADD`/`MSUB` intermediate rounding, and
+  two remaining 1-2 ULP details in VU1 EFU (`efu.elf` matches 198/208 entries bit-for-bit): the internal
+  VU1 EFU reciprocal rounding algorithm on 5 mantissas (`ERCPR` `CVF_GARBAGE2`/`CVF_3PI_OVER2`, `ERSQRT`
+  `CVF_PI_OVER2`, `ERLENG` `CVF_PI_OVER2`/`CVF_PI`/`CVF_3PI_OVER2`) and the exact Booth carry-in truncation
+  depth reconciling `ESIN` (`CVF_ONE`/`CVF_NEGONE`/`CVF_DECREASING`/`CVF_MAX_MANTISSA`) with `EATAN`
+  (`CVF_ZERO`/`CVF_MAX`).
 - **Timing:** VU bus access cost in EE cycles, PATH1 quadwords-per-cycle rate, and the production slice
   length needed by commercial games (`ps2autotests` `vu/` and games will settle them).

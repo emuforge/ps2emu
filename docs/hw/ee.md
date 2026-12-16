@@ -56,6 +56,7 @@ reaches memory and devices only through `EeBus` ([the bus](bus.md)). Scratchpad 
 | 16 KB 2-way I-Cache (128 lines x 64 B), 8 KB 2-way write-back D-Cache (64 lines x 64 B), LRF replacement, D-Cache way locking, and minimum 4 bus cycles (8 EE cycles) per cache miss fill | ps2tek, "EE COP0 Caches"; TX79 Rev. 2.0, App. C |
 | COP0 `Count` increments every EE cycle; `Count == Compare` raises the timer interrupt and writing `Compare` clears it | ps2tek, "EE COP0 Timer" |
 | Single-precision COP1 format: no NaN/Inf (exponent 255 normal), denormals flushed to zero, round-toward-zero FMAC, `FCR0 = 0x0000_2E30`, `FCR31 = 0x0100_0001` reset and `0x0083_C078` writable mask, `SQRT.S` reading `ft`, two-operand `RSQRT.S` (`fs / sqrt(|ft|)`), `MAX.S`/`MIN.S` `+0.0 > -0.0` | ps2tek, "EE COP1 Registers", "EE COP1 Floating Point Format"; `ps2autotests` (`97469ff`) `cpu/ee_fpu/*` |
+| Back-to-back delay-slot branch chains: 4 taken `BC1T` land at the 4th target (`00000004`), while 4 taken `BC1TL` and 4 taken `BEQ` land at the 2nd target (`00000002`) | `ps2autotests` (`97469ff`) `cpu/ee_fpu/branchdelay.elf`, `cpu/ee/branchdelay.elf` |
 
 ## Settled from TX79 and `ps2autotests`
 
@@ -84,12 +85,23 @@ reaches memory and devices only through `EeBus` ([the bus](bus.md)). Scratchpad 
   settles that `PDIVBW` stores the full 32-bit dividend in `HI`/`HI1` on divide-by-zero (without truncating to 16
   bits), `PHMADH` places the odd halfword product `A[2i+1]*B[2i+1]` in the upper 32 bits of `LO`/`HI`/`LO1`/`HI1`,
   and `PHMSBH` places `!(A[2i+1]*B[2i+1])` in the upper 32 bits.
+- **COP1 `BC1F`/`BC1T` vs `BC1FL`/`BC1TL` branch-in-delay-slot behaviour.** MIPS IV Rev. 3.2 and TX79 Rev. 2.0
+  mark branches inside another branch's delay slot as UNPREDICTABLE. `ps2autotests` (`97469ff`)
+  `cpu/ee_fpu/branchdelay.elf` and `cpu/ee/branchdelay.elf` settle the R5900 hardware split: four back-to-back
+  taken `BC1T` instructions followed by `NOP` land at the fourth branch's target (`00000004`), whereas four
+  back-to-back taken `BC1TL` instructions and four taken integer `BEQ` instructions land at the second branch's
+  target (`00000002`). Integer branches and Branch Likely (`BC1FL`/`BC1TL`, statically predicted taken) redirect
+  fetch to the first target immediately after the delay slot (so the first target runs as the second branch's
+  delay slot before jumping to the second target), whereas a taken non-likely `BC1F`/`BC1T` in a delay slot
+  supersedes the outer pending redirect and continues sequentially into its own delay slot at `pc + 4` before
+  branching to its own target.
 
 ## Not known yet
 
-- **COP1 `BC1T`/`BC1TL` branch-in-delay-slot edge case (`cpu/ee_fpu/branchdelay.elf`).** `ps2tek` and TX79 Rev. 2.0
-  mark branches inside branch delay slots unpredictable; exact hardware behaviour for COP1 branches in delay slots
-  awaits targeted verification against `cpu/ee_fpu/branchdelay.elf`.
+- **Mixed branch-in-delay-slot combinations not covered by `ps2autotests`.** Cases such as a not-taken
+  `BC1F`/`BC1T` inside a taken branch's delay slot, `BC1T` inside an integer `BEQ`'s delay slot, or `BC0*`/`BC2*`
+  chains are UNPREDICTABLE in MIPS IV / TX79 and are not exercised by `ps2autotests` (`97469ff`); a dedicated
+  hardware test covering mixed delay-slot branch combinations would settle them.
 - **Exact PS2 R5900 `PRId` revision byte.** `PRId` currently reports TX79's implementation byte `0x38`
   (`0x0000_3800`, TX79 Table 4-15); the exact retail PS2 R5900 `Imp`/`Rev` value awaits a dedicated `PRId` test.
   (`BC0` `CPCOND0` is wired from the DMAC's `D_PCR`/`D_STAT` condition; see [the bus](bus.md#the-dmac).)

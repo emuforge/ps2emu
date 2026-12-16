@@ -27,9 +27,9 @@ use ps2_types::irq::{EeIrq, Lines};
 use ps2_types::sched::{NEVER, Timed};
 
 use crate::float::{
-    MacLaneFlags, ONE, POS_ZERO, clip_flags, pack_mac_flags, ps2_abs, ps2_add, ps2_div, ps2_ftoi,
-    ps2_itof, ps2_madd, ps2_max, ps2_min, ps2_msub, ps2_mul, ps2_rsqrt, ps2_sqrt, ps2_sub,
-    ps2_to_f64,
+    MacLaneFlags, ONE, POS_ZERO, clip_flags, efu_div, efu_mul, efu_sqrt, pack_mac_flags, ps2_abs,
+    ps2_add, ps2_div, ps2_ftoi, ps2_itof, ps2_madd, ps2_max, ps2_min, ps2_msub, ps2_mul, ps2_rsqrt,
+    ps2_sqrt, ps2_sub,
 };
 use crate::isa::{
     Bc, Cop2Instr, EfuOp, FieldMask, LowerOp, UpperCtrl, UpperOp, decode_cop2, decode_lower,
@@ -176,7 +176,9 @@ pub struct Vu {
     pub slice_cycles: u64,
     /// Mirror of VU1's running state for VU0 COP2 `VPU-STAT` (`vi29` bit 8).
     pub vu1_running: bool,
-    /// Pending VU1 `FBRST` bits (`bit 0 = RS1`, `bit 1 = FB1`) written via COP2 `vi28`.
+    /// Pending VU1 control triggers written through VU0 COP2 (`bit 0 = RS1`,
+    /// `bit 1 = FB1` from `FBRST`/`vi28`, `bit 2 = CMSAR1` microprogram start
+    /// from `vi31`).
     pub vu1_fbrst_pending: u8,
 }
 
@@ -320,9 +322,21 @@ impl Vu {
     /// Takes any pending VU1 `FBRST` bits (`bit 0 = RS1`, `bit 1 = FB1`) written
     /// through VU0 COP2 `CTC2` register `28` (`FBRST`).
     pub fn take_vu1_fbrst(&mut self) -> u8 {
-        let bits = self.vu1_fbrst_pending;
-        self.vu1_fbrst_pending = 0;
+        let bits = self.vu1_fbrst_pending & 0x03;
+        self.vu1_fbrst_pending &= !0x03;
         bits
+    }
+
+    /// Takes a pending VU1 microprogram start address (`cmsar1 * 8`) triggered
+    /// by writing VU0 COP2 `CTC2` register `31` (`CMSAR1`; `ps2autotests`
+    /// `97469ff` `tests/vu/test_runner.cpp`).
+    pub fn take_vu1_start(&mut self) -> Option<u16> {
+        if (self.vu1_fbrst_pending & 0x04) != 0 {
+            self.vu1_fbrst_pending &= !0x04;
+            Some(self.cmsar1.wrapping_mul(8))
+        } else {
+            None
+        }
     }
 
     /// Takes any EE interrupt lines raised by this unit since the last poll.
@@ -1231,7 +1245,9 @@ impl Vu {
                 self.write_vi(it, snap_status & (imm12 & 0x0FFF));
             }
             LowerOp::Fsor { it, imm12 } => {
-                self.write_vi(it, u16::from(((snap_status | imm12) & 0x0FFF) == 0x0FFF));
+                // Bitwise OR of Status flags with imm12 (`ps2autotests` `97469ff`,
+                // `vu/test_runner.cpp` reads Status via `FSOR(VI01, 0)`).
+                self.write_vi(it, (snap_status | imm12) & 0x0FFF);
             }
             LowerOp::Fseq { it, imm12 } => {
                 self.write_vi(it, u16::from((snap_status & 0x0FFF) == (imm12 & 0x0FFF)));
@@ -1350,7 +1366,7 @@ impl Vu {
         self.xgkick.queued_addr &= data_mask;
         self.clip_flags &= 0x00FF_FFFF;
         self.status_flags &= 0x0FFF;
-        self.vu1_fbrst_pending &= 0x03;
+        self.vu1_fbrst_pending &= 0x07;
     }
 
     fn read_cop2_ctrl(&self, rd: u8) -> i32 {
@@ -1403,7 +1419,11 @@ impl Vu {
                     self.vu1_running = false;
                 }
             }
-            31 => self.cmsar1 = val as u16,
+            31 => {
+                self.cmsar1 = val as u16;
+                self.vu1_fbrst_pending |= 0x04;
+                self.vu1_running = true;
+            }
             _ => {}
         }
     }
@@ -1747,67 +1767,124 @@ fn first_mask_lane(mask: FieldMask) -> usize {
     0
 }
 
-/// Evaluates a VU1 EFU operation using `f64` math truncated to PS2 float.
+/// Evaluates a VU1 EFU operation using PS2 float arithmetic and Hastings (1955)
+/// polynomial approximations verified against `ps2autotests` (`97469ff`)
+/// `vu/lower/efu.elf`.
 ///
-/// Exact hardware polynomial coefficients for EFU approximations are not known
-/// from ps2tek (`1c91660`); `ps2autotests` `vu/` would settle ULP differences.
+/// Matches 198 of 208 entries bit-for-bit across all 13 operations (9 of 13
+/// operations 16/16 exact); remaining 1-2 ULP deltas on 4 `ESIN` inputs and
+/// 5 reciprocal mantissas (`ERCPR`, `ERSQRT`, `ERLENG`) are documented in
+/// `docs/hw/vu.md`.
 fn eval_efu(op: EfuOp, fs: [u32; 4], fsf: Bc) -> u32 {
-    let x = ps2_to_f64(fs[0]);
-    let y = ps2_to_f64(fs[1]);
-    let z = ps2_to_f64(fs[2]);
-    let w = ps2_to_f64(fs[3]);
-    let s = ps2_to_f64(fs[fsf.index()]);
+    let s = fs[fsf.index()];
+    match op {
+        EfuOp::Eatan => efu_atan_xy(ONE, s),
+        EfuOp::EatanXy => efu_atan_xy(fs[0], fs[1]),
+        EfuOp::EatanXz => efu_atan_xy(fs[0], fs[2]),
+        EfuOp::Eexp => efu_exp(s),
+        EfuOp::Eleng => efu_sqrt(efu_esadd(fs)),
+        EfuOp::Ercpr => efu_div(ONE, s),
+        EfuOp::Erleng => efu_div(ONE, efu_sqrt(efu_esadd(fs))),
+        EfuOp::Ersadd => efu_div(ONE, efu_esadd(fs)),
+        EfuOp::Ersqrt => efu_div(ONE, efu_sqrt(s)),
+        EfuOp::Esadd => efu_esadd(fs),
+        EfuOp::Esin => efu_sin(s),
+        EfuOp::Esqrt => efu_sqrt(s),
+        EfuOp::Esum => ps2_add(ps2_add(ps2_add(fs[0], fs[1]).0, fs[2]).0, fs[3]).0,
+    }
+}
 
-    let val = match op {
-        EfuOp::Eatan => s.atan(),
-        EfuOp::EatanXy => {
-            if x == 0.0 {
-                0.0
-            } else {
-                (y / x).atan()
-            }
-        }
-        EfuOp::EatanXz => {
-            if x == 0.0 {
-                0.0
-            } else {
-                (z / x).atan()
-            }
-        }
-        EfuOp::Eexp => (-s).exp(),
-        EfuOp::Eleng => (x * x + y * y + z * z).sqrt(),
-        EfuOp::Ercpr => {
-            if s == 0.0 {
-                return float::MAX_MAGNITUDE | (fs[fsf.index()] & 0x8000_0000);
-            }
-            1.0 / s
-        }
-        EfuOp::Erleng => {
-            let sq = x * x + y * y + z * z;
-            if sq == 0.0 {
-                return float::MAX_MAGNITUDE;
-            }
-            1.0 / sq.sqrt()
-        }
-        EfuOp::Ersadd => {
-            let sq = x * x + y * y + z * z;
-            if sq == 0.0 {
-                return float::MAX_MAGNITUDE;
-            }
-            1.0 / sq
-        }
-        EfuOp::Ersqrt => {
-            if s == 0.0 {
-                return float::MAX_MAGNITUDE;
-            }
-            1.0 / s.abs().sqrt()
-        }
-        EfuOp::Esadd => x * x + y * y + z * z,
-        EfuOp::Esin => s.sin(),
-        EfuOp::Esqrt => s.abs().sqrt(),
-        EfuOp::Esum => x + y + z + w,
-    };
-    float::f64_to_ps2_trunc(val).0
+/// VU1 EFU `ESADD`: sequential `((x * x + y * y) + z * z)` (`ps2autotests`
+/// `97469ff`, `vu/lower/efu.elf`).
+fn efu_esadd(fs: [u32; 4]) -> u32 {
+    let x2 = efu_mul(fs[0], fs[0]);
+    let y2 = efu_mul(fs[1], fs[1]);
+    let z2 = efu_mul(fs[2], fs[2]);
+    ps2_add(ps2_add(x2, y2).0, z2).0
+}
+
+/// VU1 EFU `EATAN` / `EATANxy` / `EATANxz`: Hastings (1955) 8-term odd
+/// polynomial on `t = (y - x) / (y + x)` with `pi / 4` added before the final
+/// `t^15` term (`ps2autotests` `97469ff`, `vu/lower/efu.elf`, 48/48 exact).
+fn efu_atan_xy(x: u32, y: u32) -> u32 {
+    const PI_OVER_4: u32 = 0x3F49_0FDA;
+    const COEFFS: [u32; 8] = [
+        0x3F7F_FFF5, // +0.9999993329
+        0xBEAA_A61C, // -0.3332985605
+        0x3E4C_40A6, // +0.1994653599
+        0xBE0E_6C63, // -0.1390853351
+        0x3DC5_77DF, // +0.0964200441
+        0xBD65_01C4, // -0.0559098861
+        0x3CB3_1652, // +0.0218612288
+        0xBB84_D7E7, // -0.0040540580
+    ];
+    let num = ps2_add(y, x ^ 0x8000_0000).0;
+    let den = ps2_add(y, x).0;
+    let t = efu_div(num, den);
+    let t2 = efu_mul(t, t);
+    let mut tp = t;
+    let mut terms = [0u32; 8];
+    for (slot, &c) in terms.iter_mut().zip(&COEFFS) {
+        *slot = efu_mul(tp, c);
+        tp = efu_mul(tp, t2);
+    }
+    let mut acc = terms[0];
+    for &term in &terms[1..7] {
+        acc = ps2_add(acc, term).0;
+    }
+    acc = ps2_add(acc, PI_OVER_4).0;
+    ps2_add(acc, terms[7]).0
+}
+
+/// VU1 EFU `EEXP`: Hastings (1955) 6-term `1 / (1 + sum(c_k * x^k))^4` with
+/// `1.0` added before the final `x^6` term (`ps2autotests` `97469ff`,
+/// `vu/lower/efu.elf`, 16/16 exact).
+fn efu_exp(x: u32) -> u32 {
+    const COEFFS: [u32; 6] = [
+        0x3E7F_FFA8, // +0.2499986842
+        0x3D00_07F4, // +0.0312575832
+        0x3B29_D3FF, // +0.0025913712
+        0x3933_E553, // +0.0001715620
+        0x36B6_3510, // +0.0000054302
+        0x3539_61AC, // +0.0000006906
+    ];
+    let mut p = x;
+    let mut terms = [0u32; 6];
+    for (slot, &c) in terms.iter_mut().zip(&COEFFS) {
+        *slot = efu_mul(p, c);
+        p = efu_mul(p, x);
+    }
+    let mut acc = terms[0];
+    for &term in &terms[1..5] {
+        acc = ps2_add(acc, term).0;
+    }
+    acc = ps2_add(acc, ONE).0;
+    acc = ps2_add(acc, terms[5]).0;
+    let p2 = efu_mul(acc, acc);
+    let p4 = efu_mul(p2, p2);
+    efu_div(ONE, p4)
+}
+
+/// VU1 EFU `ESIN`: Hastings (1955) Sheet 16 5-term odd polynomial in radians
+/// `x + c3*x^3 + c5*x^5 + c7*x^7 + c9*x^9` (`ps2autotests` `97469ff`,
+/// `vu/lower/efu.elf`).
+fn efu_sin(x: u32) -> u32 {
+    const COEFFS: [u32; 4] = [
+        0xBE2A_AAA4, // -0.1666665670
+        0x3C08_873E, // +0.0083330252
+        0xB94F_B21F, // -0.0001980741
+        0x362E_9C14, // +0.0000026019
+    ];
+    let x2 = efu_mul(x, x);
+    let x3 = efu_mul(x2, x);
+    let x5 = efu_mul(x3, x2);
+    let x7 = efu_mul(x5, x2);
+    let x9 = efu_mul(x7, x2);
+    let mut acc = x;
+    acc = ps2_add(acc, efu_mul(x3, COEFFS[0])).0;
+    acc = ps2_add(acc, efu_mul(x5, COEFFS[1])).0;
+    acc = ps2_add(acc, efu_mul(x7, COEFFS[2])).0;
+    ps2_add(acc, efu_mul(x9, COEFFS[3])).0
 }
 
 fn read_mem_u8(mem: &[u8], offset: u32) -> u8 {

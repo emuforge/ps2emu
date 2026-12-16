@@ -56,10 +56,12 @@ Supported commands (ps2tek, "VIF Commands", "VIF UNPACK"):
   `dma/vif/stmod.elf`). While waiting for `UNPACK` payload on an empty FIFO, `STAT.VPS` reports `1`
   (`Waiting for data following command`).
 - Interrupt bit (bit 31 of `CMD`): when `ERR.MII == 0`, sets `STAT.INT` and raises EE `VIF0`/`VIF1` IRQ
-  after the command completes. For non-`MARK` commands, stalls with `STAT.VIS` and `STAT.VPS = 2`
-  (`Decoding command`) on the next non-`MARK`, non-padding-`NOP` command; `MARK` with bit 31 set sets
-  `STAT.INT` and `STAT.MRK` and raises the IRQ without stalling (`ps2autotests` `97469ff`,
-  `dma/vif/intstall.elf`).
+  after the command completes. For non-`MARK` commands, stalls with `STAT.VIS`, `STAT.VPS = 2`
+  (`Decoding command`), and `STAT.FQC = 0` on the next non-`MARK`, non-padding-`NOP` command even when
+  the DMAC has already transferred remaining quadwords of the packet into the VIF FIFO; `ps2-vif` retains
+  those buffered quadwords internally so `FBRST.STC` resumes them cleanly and `dreq` enforces the 8- or
+  16-quadword FIFO capacity. `MARK` with bit 31 set sets `STAT.INT` and `STAT.MRK` and raises the IRQ
+  without stalling (`ps2autotests` `97469ff`, `dma/vif/intstall.elf`).
 - Direct CPU FIFO writes: EE bus blocks `Vif0Fifo` (`10004000h`) and `Vif1Fifo` (`10005000h`) route to
   `Vif::fifo_device()` (`ps2autotests` `97469ff`, `dma/vif/basic.elf`).
 
@@ -76,3 +78,7 @@ drops, stalling the DMAC. Once PATH3 leaves IMAGE mode, VIF1 resumes and streams
 - Exact double-buffering swap timing (`ITOPS` to `ITOP`, `TOPS` to `TOP`, `DBF` toggle) on `MSCAL`/`MSCALF`/
   `MSCNT`, and exact cycle costs of VIF command decoding and unpacking.
 - What `STAT.ER0` (DMAtag mismatch) checks (ps2tek notes "don't know what this means").
+- Whether `STAT.FQC` also reads `0` during other stalls (`VSS`, `VFS`, `ER0`, `ER1`), and what `STAT.FQC`
+  reads immediately after `FBRST.STC` cancels a `VIS` stall while buffered quadwords remain in the FIFO
+  (neither ps2tek `1c91660` nor `ps2autotests` `97469ff` `dma/vif/intstall.elf` settles those cases; a
+  hardware test reading `VIFn_STAT` across `FBRST.STC`, `FBRST.STP`, and `FBRST.FBK` would settle them).

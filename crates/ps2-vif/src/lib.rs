@@ -299,7 +299,9 @@ pub struct Vif {
     pub fifo: [[u32; 4]; VIF1_FIFO_QWORDS],
     /// Index of the oldest quadword in `fifo`.
     pub fifo_head: u8,
-    /// Number of quadwords currently held in `fifo` (`STAT.FQC`).
+    /// Number of quadwords currently held in `fifo` (reported in `STAT.FQC`,
+    /// except while stalled on `STAT.VIS` where `FQC` reads `0`; `ps2autotests`
+    /// `97469ff`, `dma/vif/intstall.elf`).
     pub fifo_len: u8,
     /// Active 128-bit quadword popped from `fifo` into the VIF decoder.
     pub cur_qw: [u32; 4],
@@ -899,7 +901,13 @@ impl Vif {
             }
         };
         s |= vps;
-        s |= (u32::from(self.fifo_len) & 0x1F) << stat::FQC_SHIFT;
+        // `ps2autotests` (`97469ff`, `dma/vif/intstall.elf`): while stalled on
+        // `STAT.VIS`, `VIFn_STAT.FQC` reads `0` even though the DMAC already
+        // transferred the remaining quadwords into the VIF FIFO. Retain
+        // `fifo_len` internally so `FBRST.STC` still resumes buffered commands
+        // and `dreq` enforces the 8-/16-quadword FIFO capacity (`docs/hw/vif.md`).
+        let fqc = if (self.stat & stat::VIS) != 0 { 0 } else { u32::from(self.fifo_len) & 0x1F };
+        s |= fqc << stat::FQC_SHIFT;
         self.stat = s;
     }
 

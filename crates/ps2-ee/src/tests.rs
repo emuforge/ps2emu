@@ -1278,3 +1278,72 @@ fn cop0_performance_counters_mask_specifiers_and_counting_match_tx79_and_ps2auto
     assert!(ee.gpr[10].lo > 0x1111_1111, "PCR0 must advance when CTE + mode + event=1");
     assert_eq!(ee.gpr[11].lo, 0x2222_2222, "PCR1 must stay unchanged when mode bits are 0");
 }
+
+#[test]
+fn cop1_bc1t_vs_bc1tl_and_beq_delay_slot_branch_chains_match_ps2autotests() {
+    // Source: `ps2autotests` (`97469ff`) `tests/cpu/ee_fpu/branchdelay.elf`
+    // (`bc1t` -> 4, `bc1tl` -> 2) and `tests/cpu/ee/branchdelay.elf` (`beq` -> 2).
+    let run_chain = |cond_insn: u32, branch: fn(u16) -> u32| -> u64 {
+        let mut ee = ee_in_kseg1();
+        let mut bus = TestBus::new(0x1000);
+        let program = [
+            cond_insn,             // 0x00: set FCR31.C (or NOP)
+            branch(4),             // 0x04: branch -> target1 (0x18)
+            branch(6),             // 0x08: branch -> target2 (0x24)
+            branch(8),             // 0x0C: branch -> target3 (0x30)
+            branch(10),            // 0x10: branch -> target4 (0x3C)
+            0,                     // 0x14: NOP
+            i_type(0x09, 0, 1, 1), // 0x18 (target1): ADDIU r1, r0, 1
+            j_type(0x02, 18),      // 0x1C: J skip (0x48)
+            0,                     // 0x20: NOP
+            i_type(0x09, 0, 1, 2), // 0x24 (target2): ADDIU r1, r0, 2
+            j_type(0x02, 18),      // 0x28: J skip (0x48)
+            0,                     // 0x2C: NOP
+            i_type(0x09, 0, 1, 3), // 0x30 (target3): ADDIU r1, r0, 3
+            j_type(0x02, 18),      // 0x34: J skip (0x48)
+            0,                     // 0x38: NOP
+            i_type(0x09, 0, 1, 4), // 0x3C (target4): ADDIU r1, r0, 4
+            j_type(0x02, 18),      // 0x40: J skip (0x48)
+            0,                     // 0x44: NOP
+            0,                     // 0x48 (skip): NOP
+        ];
+        bus.write_code(0, &program);
+        for _ in 0..16 {
+            if ee.pc == 0xA000_0048 {
+                break;
+            }
+            ee.step(&mut bus);
+        }
+        assert_eq!(ee.pc, 0xA000_0048);
+        ee.gpr[1].lo
+    };
+
+    let c_eq_s = r_type(0x11, 0x10, 0, 0, 0, 0x32); // C.EQ.S f0, f0 -> C = 1
+    let c_f_s = r_type(0x11, 0x10, 0, 0, 0, 0x30); // C.F.S  f0, f0 -> C = 0
+
+    // 4-chained taken BC1T / BC1F supersede outer pending redirects and reach target4.
+    assert_eq!(run_chain(c_eq_s, |off| i_type(0x11, 0x08, 0x01, off)), 4);
+    assert_eq!(run_chain(c_f_s, |off| i_type(0x11, 0x08, 0x00, off)), 4);
+
+    // 4-chained taken BC1TL / BC1FL and integer BEQ reach target2.
+    assert_eq!(run_chain(c_eq_s, |off| i_type(0x11, 0x08, 0x03, off)), 2);
+    assert_eq!(run_chain(c_f_s, |off| i_type(0x11, 0x08, 0x02, off)), 2);
+    assert_eq!(run_chain(0, |off| i_type(0x04, 0, 0, off)), 2);
+
+    // A not-taken BC1F inside a taken BC1T's delay slot does not cancel the outer BC1T.
+    let mut ee = ee_in_kseg1();
+    let mut bus = TestBus::new(0x1000);
+    let program = [
+        c_eq_s,                      // 0x00: C.EQ.S f0, f0 -> C = 1
+        i_type(0x11, 0x08, 0x01, 2), // 0x04: BC1T +2 -> 0x10 (taken)
+        i_type(0x11, 0x08, 0x00, 4), // 0x08: BC1F +4 -> 0x1C (not taken)
+        i_type(0x09, 0, 1, 99),      // 0x0C: skipped
+        i_type(0x09, 0, 1, 1),       // 0x10: target of BC1T
+    ];
+    bus.write_code(0, &program);
+    for _ in 0..4 {
+        ee.step(&mut bus);
+    }
+    assert_eq!(ee.gpr[1].lo, 1);
+    assert_eq!(ee.pc, 0xA000_0014);
+}

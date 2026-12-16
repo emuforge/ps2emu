@@ -9,9 +9,10 @@
 //!   (`+/- 2^128 * 1.mantissa`).
 //! - No denormals: exponent `0x00` is truncated (flushed) to signed zero on every
 //!   arithmetic operation.
-//! - Rounding mode is always round-towards-zero. ps2tek notes a hardware LSB
-//!   quirk whose details are not well understood; exact bit-level rounding edge
-//!   cases remain not known until `ps2autotests` `vu/` settles them.
+//! - Rounding mode is always round-towards-zero. FMAC addition uses a finite
+//!   alignment shifter with 1 guard bit and no sticky borrow (`diff >= 25`
+//!   shifts the smaller significand to zero), confirmed by `ps2autotests`
+//!   (`97469ff`) `vu/games/triace.elf` and `vu/lower/efu.elf`.
 
 /// Bit pattern of `+0.0`.
 pub const POS_ZERO: u32 = 0x0000_0000;
@@ -146,11 +147,12 @@ pub fn f64_to_ps2_trunc(val: f64) -> (u32, MacLaneFlags) {
     (out, MacLaneFlags { overflow, underflow: false, sign: sign != 0, zero: false })
 }
 
-/// Adds two PS2 floats with exact round-towards-zero semantics.
+/// Adds two PS2 floats with finite-shifter round-towards-zero semantics.
 ///
-/// Handles large exponent differences accurately in integer arithmetic so that
-/// subtracting a tiny value from a large value truncates toward zero instead of
-/// relying on host `f64` round-to-nearest.
+/// Uses a 1-guard-bit alignment shifter with no sticky borrow (`diff >= 25`
+/// shifts the smaller significand to zero), matching `ps2autotests` (`97469ff`)
+/// `vu/games/triace.elf` (`0x42546666 + 0xB3E2A618 == 0x42546666`) and
+/// `vu/lower/efu.elf` (`ESUM`, `ESADD`, `EATAN`, `EEXP`, `ESIN`).
 #[must_use]
 pub fn ps2_add(a: u32, b: u32) -> (u32, MacLaneFlags) {
     let a = flush_denormal(a);
@@ -173,50 +175,38 @@ pub fn ps2_add(a: u32, b: u32) -> (u32, MacLaneFlags) {
     let sb = (b >> 31) != 0;
     let ea = ((a >> 23) & 0xFF) as i32;
     let eb = ((b >> 23) & 0xFF) as i32;
-    let ma = (1u64 << 23) | u64::from(a & MANT_MASK);
-    let mb = (1u64 << 23) | u64::from(b & MANT_MASK);
+    let ma = (1u32 << 23) | (a & MANT_MASK);
+    let mb = (1u32 << 23) | (b & MANT_MASK);
 
     // Order operands so `big` has the larger (or equal) magnitude.
     let (s_big, e_big, m_big, s_small, e_small, m_small) =
         if (ea, ma) >= (eb, mb) { (sa, ea, ma, sb, eb, mb) } else { (sb, eb, mb, sa, ea, ma) };
 
     let diff = (e_big - e_small) as u32;
+    let ma_s = m_big << 1;
+    let mb_s = if diff < 32 { (m_small << 1) >> diff } else { 0 };
     if s_big == s_small {
-        // Same sign: align small significand with extra precision, truncate.
-        let shift = diff.min(30);
-        let sum = (m_big << 30) + ((m_small << 30) >> shift);
-        let (exp, mant) = if sum >= (1u64 << 54) {
-            (e_big + 1, ((sum >> 31) & 0x7F_FFFF) as u32)
+        let sum = ma_s + mb_s;
+        let (exp, mant) = if sum >= (1u32 << 25) {
+            (e_big + 1, (sum >> 2) & MANT_MASK)
         } else {
-            (e_big, ((sum >> 30) & 0x7F_FFFF) as u32)
+            (e_big, (sum >> 1) & MANT_MASK)
         };
         pack_result(s_big, exp, mant)
     } else {
-        // Opposite sign: exact cancellation or magnitude subtraction.
         if diff == 0 && m_big == m_small {
             return (
                 POS_ZERO,
                 MacLaneFlags { overflow: false, underflow: false, sign: false, zero: true },
             );
         }
-        // Keep a sticky bit for any bits shifted out of `m_small`, since
-        // subtracting a tiny non-zero value from `m_big` reduces the truncated
-        // significand by 1 ULP under round-towards-zero.
-        let (aligned_small, sticky) = if diff <= 30 {
-            let shifted = (m_small << 30) >> diff;
-            let lost_mask = if diff == 0 { 0 } else { (1u64 << diff) - 1 };
-            let lost = (m_small << 30) & lost_mask;
-            (shifted, u64::from(lost != 0))
-        } else {
-            (0, 1)
-        };
-        let mut res = (m_big << 30) - aligned_small - sticky;
+        let mut res = ma_s - mb_s;
         let mut exp = e_big;
-        while res < (1u64 << 53) {
+        while res < (1u32 << 24) {
             res <<= 1;
             exp -= 1;
         }
-        let mant = ((res >> 30) & 0x7F_FFFF) as u32;
+        let mant = (res >> 1) & MANT_MASK;
         pack_result(s_big, exp, mant)
     }
 }
@@ -427,6 +417,139 @@ pub fn clip_flags(vec: [u32; 4], w_bits: u32) -> u32 {
         flags |= 1 << 5; // -z
     }
     flags
+}
+
+/// VU1 EFU truncated radix-4 Booth multiplier discarding the low 3 columns.
+///
+/// Reproduces the PS2 radix-4 Booth bit-0/bit-2 carry-in omission observed in
+/// `ps2autotests` (`97469ff`) `vu/lower/efu.elf` (`EATAN`, `EATANxy`, `EATANxz`,
+/// `EEXP`, `ESADD`) and `cpu/ee_fpu/muldiv.elf` (`1.0 * 0x3FFF_FFFF ==
+/// 0x3FFF_FFFE`).
+#[must_use]
+pub(crate) fn efu_mul(a: u32, b: u32) -> u32 {
+    let sa = (a >> 31) != 0;
+    let sb = (b >> 31) != 0;
+    let ea = ((a >> 23) & 0xFF) as i32;
+    let eb = ((b >> 23) & 0xFF) as i32;
+    let sign_bit = if sa ^ sb { SIGN_MASK } else { 0 };
+    if ea == 0 || eb == 0 {
+        return sign_bit;
+    }
+
+    let ma = i64::from((1u32 << 23) | (a & MANT_MASK));
+    let mb = (1u32 << 23) | (b & MANT_MASK);
+    let b_ext = mb << 1;
+    let mut total = 0i64;
+    for i in 0..13u32 {
+        let shift = 2 * i;
+        let d: i64 = match (b_ext >> shift) & 7 {
+            0 | 7 => 0,
+            1 | 2 => 1,
+            3 => 2,
+            4 => -2,
+            _ => -1,
+        };
+        let (row, cin) = if d >= 0 {
+            ((d * ma) << shift, 0)
+        } else {
+            ((d * ma - 1) << shift, if shift >= 3 { 1i64 << shift } else { 0 })
+        };
+        total += (row & !7) + cin;
+    }
+
+    let mut exp = ea + eb - 127;
+    let sig = if total >= (1i64 << 47) {
+        exp += 1;
+        (total >> 24) as u32
+    } else {
+        (total >> 23) as u32
+    };
+    if exp <= 0 {
+        return sign_bit;
+    }
+    if exp > 255 {
+        return sign_bit | MAX_MAGNITUDE;
+    }
+    sign_bit | ((exp as u32) << 23) | (sig & MANT_MASK)
+}
+
+/// VU1 EFU divider (`num / den`) in pure integer arithmetic.
+///
+/// Produces a 24-bit truncated quotient when `m_num >= m_den` and a 25-bit
+/// round-to-nearest-even quotient when `m_num < m_den`, matching
+/// `ps2autotests` (`97469ff`) `vu/lower/efu.elf` (`EATAN`, `EATANxy`,
+/// `EATANxz`, `EEXP`, `ERSADD`).
+#[must_use]
+pub(crate) const fn efu_div(num: u32, den: u32) -> u32 {
+    let sign_bit = (num ^ den) & SIGN_MASK;
+    let ea = ((num >> 23) & 0xFF) as i32;
+    let eb = ((den >> 23) & 0xFF) as i32;
+    if eb == 0 {
+        return sign_bit | MAX_MAGNITUDE;
+    }
+    if ea == 0 {
+        return sign_bit;
+    }
+    let ma = ((1u32 << 23) | (num & MANT_MASK)) as u64;
+    let mb = ((1u32 << 23) | (den & MANT_MASK)) as u64;
+    let mut exp = ea - eb + 127;
+    let q = if ma >= mb {
+        (ma << 23) / mb
+    } else {
+        exp -= 1;
+        let scaled = ma << 24;
+        let mut q = scaled / mb;
+        let rem = scaled % mb;
+        if (rem << 1) > mb || ((rem << 1) == mb && (q & 1) != 0) {
+            q += 1;
+            if q >= (1u64 << 24) {
+                q >>= 1;
+                exp += 1;
+            }
+        }
+        q
+    };
+    if exp <= 0 {
+        return sign_bit;
+    }
+    if exp > 255 {
+        return sign_bit | MAX_MAGNITUDE;
+    }
+    sign_bit | ((exp as u32) << 23) | ((q as u32) & MANT_MASK)
+}
+
+/// VU1 EFU square root (`sqrt(|val|)`) in pure integer arithmetic.
+///
+/// Uses a 49-bit radicand: even unbiased exponents compute `isqrt(m << 25)`
+/// with round-to-nearest-even, while odd unbiased exponents compute
+/// `isqrt(m << 24)` truncated, matching all 32 `ESQRT` and `ELENG` outputs in
+/// `ps2autotests` (`97469ff`) `vu/lower/efu.elf`.
+#[must_use]
+pub(crate) const fn efu_sqrt(val: u32) -> u32 {
+    let ea = ((val >> 23) & 0xFF) as i32;
+    if ea == 0 {
+        return POS_ZERO;
+    }
+    let ma = ((1u32 << 23) | (val & MANT_MASK)) as u64;
+    let unbiased = ea - 127;
+    let mut res_exp = unbiased.div_euclid(2) + 127;
+    let sig = if (unbiased & 1) == 0 {
+        let rad = ma << 25;
+        let s2 = rad.isqrt();
+        let rem = rad - s2 * s2;
+        let mut sig = (s2 >> 1) as u32;
+        if (s2 & 1) != 0 && (rem > 0 || (s2 & 2) != 0) {
+            sig += 1;
+            if sig >= (1u32 << 24) {
+                sig >>= 1;
+                res_exp += 1;
+            }
+        }
+        sig
+    } else {
+        (ma << 24).isqrt() as u32
+    };
+    ((res_exp as u32) << 23) | (sig & MANT_MASK)
 }
 
 /// Helper: computes flags for an already-flushed non-zero PS2 float.

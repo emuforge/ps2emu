@@ -596,6 +596,34 @@ impl Ee {
         }
     }
 
+    /// Applies a non-likely COP1 delayed branch (`BC1F`/`BC1T`).
+    ///
+    /// Both MIPS IV Rev 3.2 and Toshiba TX79 Rev. 2.0 mark placing a branch in
+    /// another branch's delay slot as UNPREDICTABLE. On PS2 R5900 hardware
+    /// (`ps2autotests` `97469ff` `tests/cpu/ee_fpu/branchdelay.elf`), four
+    /// back-to-back taken `BC1T` instructions land at the fourth target
+    /// (`00000004`), whereas four back-to-back taken `BC1TL` instructions (and
+    /// integer `BEQ` in `tests/cpu/ee/branchdelay.elf`) land at the second
+    /// target (`00000002`).
+    ///
+    /// Integer branches and Branch Likely (`BC1FL`/`BC1TL`, statically
+    /// predicted taken) redirect fetch to the first target immediately after
+    /// the delay slot, so the first target runs as the second branch's delay
+    /// slot before jumping to the second target. A taken non-likely
+    /// `BC1F`/`BC1T` in a delay slot instead supersedes the outer pending
+    /// branch redirect and advances sequentially to its own delay slot at
+    /// `pc + 4` before branching to its own target.
+    #[inline]
+    fn branch_cop1(&mut self, taken: bool, pc: u32, word: Word, in_delay_slot: bool) {
+        self.in_delay_slot = true;
+        if taken {
+            if in_delay_slot {
+                self.pc = pc.wrapping_add(4);
+            }
+            self.next_pc = Self::branch_target(pc, word);
+        }
+    }
+
     /// Dispatches and executes one decoded instruction word, returning any
     /// extra data-memory cycle cost.
     fn execute(
@@ -1628,10 +1656,10 @@ impl Ee {
                 // BC1
                 let cond = self.cop1.condition();
                 match ft {
-                    0x00 => self.branch(!cond, pc, word),        // BC1F
-                    0x01 => self.branch(cond, pc, word),         // BC1T
-                    0x02 => self.branch_likely(!cond, pc, word), // BC1FL
-                    0x03 => self.branch_likely(cond, pc, word),  // BC1TL
+                    0x00 => self.branch_cop1(!cond, pc, word, in_delay_slot), // BC1F
+                    0x01 => self.branch_cop1(cond, pc, word, in_delay_slot),  // BC1T
+                    0x02 => self.branch_likely(!cond, pc, word),              // BC1FL
+                    0x03 => self.branch_likely(cond, pc, word),               // BC1TL
                     _ => self.raise_level1(
                         pc,
                         in_delay_slot,
