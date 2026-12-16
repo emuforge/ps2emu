@@ -14,8 +14,9 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
 | Toshiba *TX System RISC: TX79 Core Architecture* (Rev. 2.0) allowed as a public chip maker's data sheet for R5900 specifics (2026-12-15) | `ps2-ee` (R5900 interpreter, MMI, COP0, TLB, caches, COP1) and `docs/hw/ee.md` |
 | ps2autotests used, pinned by commit, outside the repository; ps2sdk only as the toolchain that builds them, not as a source (2026-12-15) | `ps2-bus` (RAM, scratchpad, 10-channel DMAC, INTC, 4 timers), `ps2emu-core` (scheduler, ELF32 sideloader, `FrameClock`, atomic 13-section savestates) and `apps/ps2emu-dev` |
 | The place of each option in `docs/features.md` as proposed; WebAssembly decided after the interpreters are measured (2026-12-15) | Shared `forge-r3000` (from `ps1-r3000`) and `forge-disc` DVD/UDF additions; Milestone 3 hardware subsystems (`ps2-gif`, `ps2-gs`, `ps2-vu`, `ps2-vif`, `ps2-iop`, `ps2-sif`, `ps2-cdvd`, `ps2-spu2`, `ps2-sio2`, `ps2-ipu`), their `docs/hw/` pages, and full `ps2emu-core` wiring |
-| Builds and `tools/check.sh` run in throwaway `rust:1.100.0` containers on an owner-approved build host, with capped CPU, memory and disk use; external test suites need a separate decision before running there (2026-12-15) | `tools/check.sh` runs on the interfaces, Milestone 2, `forge` shared crates, Milestone 3, and Milestone 4 Stages 1 and 2 (plus `ps2emu-dev --features firmware` checks), `Cargo.lock`, and the formatting and link fixes they found |
+| Builds and `tools/check.sh` run in throwaway `rust:1.100.0` containers on an owner-approved build host, with capped CPU, memory and disk use; external test suites need a separate decision before running there (2026-12-15) | `tools/check.sh` runs on the interfaces, Milestone 2, `forge` shared crates, Milestone 3, Milestone 4 Stages 1 and 2, and Milestone 5 (plus `ps2emu-dev --features firmware`, `libps2emu_core.so`, and `forge_theme::Look::of` checks), `Cargo.lock`, and the formatting and link fixes they found |
 | Reviewed commits and approved pushes go directly to `main` (not PR branches) to avoid unneeded CI usage, while keeping the human confirmation gate before every commit and push (2026-12-15) | `ps2-bios` Stage 1 (MIPS assembler, `ROMDIR`, `SYSTEM.CNF`, dual-CPU boot, 18 EE syscalls), Stage 2 (`76h`/`77h` SIF DMA, `IOPBOOT`, 14 boot-resident IOP kernel/service IRXs, `LOADCORE`/ELF32 MIPS relocations, SIF CMD/RPC, and 7 core `rom0:` IRXs), zero-cost observer hooks, `forge-firmware` `Watched::returned` hook, and `apps/ps2emu-dev --features firmware` `compare` boundary watch |
+| Chose logo Candidate D (horizontal Fat PS2 cantilevered case: cobalt `ps2`, intake louvers, recessed lower tier with controller port bays, and green/blue power/eject LEDs) for `assets/logo/` and app icons (2026-12-16) | Milestone 5: renamed `crates/ps2emu-core` to `crates/ps2-core`, added `ps2-cdvd::fs` (ISO 9660/UDF) and `ps2-core::identify`, DualShock 2 rumble motors in `ps2-sio2`, `apps/ps2emu` (standalone + `Pace::Own` live core + 8 MB memory card persistence), `apps/ps2emu-core` (`forge-c` v0.2 cdylib), `apps/ps2emu-lab`, brand-free DualShock 2 controller SVG/layout, `assets/logo/ps2emu-{text,icon,mark}.svg`, `packaging/linux/ps2emu.{desktop,png}`, `packaging/android/{icon.png,background}`, CI release job, and Milestone 5 documentation audit |
 
 ## How it was built, in order
 
@@ -63,6 +64,18 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
    truncated-input tests in `ps2-cdvd`, `ps2-spu2`, `ps2-sio2` (verifying 8 MB memory-card flash exclusion across
    load), and `ps2-ipu`. Verified with full `tools/check.sh` and `ps2emu-dev --features firmware` clippy and tests on
    the owner-approved build host.
+8. **Front ends, live core, lab, controller art, logo, packaging, and documentation audit (Milestone 5)** (2026-12-16):
+   renamed `crates/ps2emu-core` to `crates/ps2-core` so `apps/ps2emu-core` exports the pure `forge-c` v0.2
+   cdylib for `forge/release/` without a Cargo package-name collision; added read-only ECMA-119 ISO 9660 and
+   ECMA-167/OSTA UDF disc filesystem readers (`ps2-cdvd::fs`), canonical lowercase title identification
+   (`ps2-core::identify`), and DualShock 2 rumble motors (`ps2-sio2`); implemented `apps/ps2emu` (standalone
+   app and `Pace::Own` live core with 8 MB memory card persistence in `cards/port1.sav` and `cards/port2.sav`
+   preserved across savestates), `apps/ps2emu-core` (`forge_c::export!`), and `apps/ps2emu-lab` (`forge-lab`
+   `identify`, `sweep`, `summary`, `pack`, `serve`, `ask`, `reload`); added brand-free DualShock 2 controller
+   vector art and normalized layout (`assets/controller/`), `packaging/linux/ps2emu.desktop`, and the `release`
+   job in `.github/workflows/ci.yml`; wired the owner-chosen horizontal Fat PS2 cantilevered-case logo into
+   `assets/logo/ps2emu-{text,icon,mark}.svg`, `packaging/linux/ps2emu.png`, `packaging/android/{icon.png,background}`,
+   and `README.md`; and audited all `docs/` pages, `ATTRIBUTION.md`, and repository templates against the harness.
 
 ## Verification methods
 
@@ -91,9 +104,9 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
   `forge-r3000`, `forge-disc` DVD/UDF, and `forge-firmware` checks.
 - **Not verified yet:** no external `ps2autotests` ROMs, `SingleStepTests/r3000` dataset, or hardware console
   measurements have been run yet; live `compare` against an owner's local BIOS dump runs on the owner's machine
-  only; `ps2-bios` Stage 3 (EE/IOP cooperative threading, `SYSCLIB`, `UDNL` reboot, disc/ELF launcher), front ends
-  (Milestone 5), VU micro-mode lower binary decoding and EE COP2 wiring, VIF `V4-5`/`CYCLE`/`MASK`/`MODE`
-  1..=3 unpacking, SPU2 voice synthesis, and IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding are not implemented
-  yet; and no commercial games have been booted.
+  only; `ps2-bios` Stage 3 (EE/IOP cooperative threading, `SYSCLIB`, `UDNL` reboot, disc/ELF launcher), VU
+  micro-mode lower binary decoding and EE COP2 wiring, VIF `V4-5`/`CYCLE`/`MASK`/`MODE` 1..=3 unpacking, SPU2
+  voice synthesis, and IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding are not implemented yet; and no commercial games
+  have been booted.
 - CI does not run commercial games or retail BIOS dumps. Per-game results belong only in the compatibility database
   (`ps2emu-compatibility`) and never in this repository.

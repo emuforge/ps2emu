@@ -1,8 +1,10 @@
-# ps2emu
+<p align="center">
+  <img src="assets/logo/ps2emu-text.svg" alt="ps2emu" width="420">
+</p>
 
-A PlayStation 2 emulator core in Rust, part of [emuforge](https://emuforge.org).
+A PlayStation 2 emulator in Rust, part of [emuforge](https://emuforge.org).
 
-It has only just been started: `docs/status.md` says what works.
+`docs/status.md` says what works today and what is still in progress.
 
 - **Documentation:** <https://emuforge.org/emulators/ps2emu/docs/>
 - **What games do on it:** <https://emuforge.org/emulators/ps2emu/compatibility/>

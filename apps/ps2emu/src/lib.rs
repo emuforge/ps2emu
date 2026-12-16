@@ -1,0 +1,1236 @@
+//! PlayStation 2 standalone app and `forge-app` live core (`Pace::Own`) adapter.
+//!
+//! Exposes [`EMULATOR`], [`CORE`], [`ASSETS`], [`DESKTOP`], [`load_path`], and
+//! [`identify_for_c`] so both the standalone binary (`src/main.rs`), the
+//! `forge-c` shared library (`apps/ps2emu-core`), and multi-core front ends
+//! share one implementation.
+#![cfg_attr(not(all(target_os = "android", feature = "activity")), forbid(unsafe_code))]
+#![deny(unsafe_code)]
+
+use std::io::Read;
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use forge_app::desktop;
+use forge_app::screen::Screen;
+use forge_app::standalone::{
+    Axis, Button, Console, Core, Emulator, Input, Memory, Opens, PLAYERS, Pace, Setting, SoundFeed,
+    Start, Values, Waker,
+};
+use forge_disc::Disc;
+use ps2_bios::system_cnf::VideoMode;
+use ps2_core::identify::{
+    MediaKind, TitleIdentity, identify_elf_bytes, identify_path, read_disc_file,
+};
+use ps2_core::{Machine, PowerOn, VideoStandard};
+use ps2_gs::DisplayCircuit;
+use ps2_gs::vram::Psm;
+use ps2_sio2::memcard::{CARD_BYTE_SIZE, MemcardState};
+use ps2_sio2::pad::{Pad, PadInput, buttons as pad_buttons};
+use ps2_types::clock::EE_HZ;
+
+/// Embedded brand-free PlayStation 2 controller diagram SVG.
+const CONTROLLER_SVG: &str = include_str!("../../../assets/controller/ps2emu-controller.svg");
+/// Embedded controller hotspot and stick layout TOML.
+const CONTROLLER_LAYOUT: &str = include_str!("../../../assets/controller/ps2emu-layout.toml");
+/// Embedded emulator icon PNG bytes.
+const ICON_PNG: &[u8] = include_bytes!("../../../packaging/linux/ps2emu.png");
+/// Embedded Linux Freedesktop `.desktop` entry.
+const DESKTOP_ENTRY: &str = include_str!("../../../packaging/linux/ps2emu.desktop");
+
+/// Setting index: console region (`Auto`, `NTSC-U/C`, `NTSC-J`, `PAL`).
+pub const SETTING_REGION: usize = 0;
+/// Setting index: optical disc speed (`Console`, `Fast`).
+pub const SETTING_DISC_SPEED: usize = 1;
+/// Setting index: CPU execution engine (`Interpreter`).
+pub const SETTING_CPU: usize = 2;
+/// Setting index: port 1 8 MB memory card presence.
+pub const SETTING_PORT1_CARD: usize = 3;
+/// Setting index: port 2 8 MB memory card presence.
+pub const SETTING_PORT2_CARD: usize = 4;
+
+/// Maximum pre-allocated RGBA8888 display buffer size (1024 x 512 x 4 = 2 MiB).
+const MAX_FRAME_WIDTH: u16 = 1024;
+const MAX_FRAME_HEIGHT: u16 = 512;
+const MAX_FRAME_BYTES: usize = MAX_FRAME_WIDTH as usize * MAX_FRAME_HEIGHT as usize * 4;
+/// Default display width in pixels when GS `FRAME_1` width is zero.
+const DEFAULT_WIDTH: u16 = 640;
+/// Default NTSC display height in pixels.
+const DEFAULT_HEIGHT_NTSC: u16 = 448;
+/// Default PAL display height in pixels.
+const DEFAULT_HEIGHT_PAL: u16 = 512;
+/// Maximum standalone `.elf` file size accepted by [`load_path`] (64 MiB).
+const MAX_ELF_BYTES: usize = 64 << 20;
+
+/// DualShock 2 buttons in bit-index order (16 buttons).
+pub static BUTTONS: [Button; 16] = [
+    Button { name: "up", pad: "up" },
+    Button { name: "down", pad: "down" },
+    Button { name: "left", pad: "left" },
+    Button { name: "right", pad: "right" },
+    Button { name: "cross", pad: "south" },
+    Button { name: "circle", pad: "east" },
+    Button { name: "square", pad: "west" },
+    Button { name: "triangle", pad: "north" },
+    Button { name: "l1", pad: "l1" },
+    Button { name: "r1", pad: "r1" },
+    Button { name: "l2", pad: "l2" },
+    Button { name: "r2", pad: "r2" },
+    Button { name: "l3", pad: "l3" },
+    Button { name: "r3", pad: "r3" },
+    Button { name: "select", pad: "select" },
+    Button { name: "start", pad: "start" },
+];
+
+/// DualShock 2 analog stick axes (4 axes).
+pub static AXES: [Axis; 4] = [
+    Axis { names: ["left_stick_left", "left_stick_right"], pad: "left_x", keys: i16::MAX },
+    Axis { names: ["left_stick_down", "left_stick_up"], pad: "left_y", keys: i16::MAX },
+    Axis { names: ["right_stick_left", "right_stick_right"], pad: "right_x", keys: i16::MAX },
+    Axis { names: ["right_stick_down", "right_stick_up"], pad: "right_y", keys: i16::MAX },
+];
+
+/// Indices into [`BUTTONS`] for the 12 DualShock 2 pressure-sensitive buttons in
+/// ps2tek order (Right, Left, Up, Down, Triangle, Circle, Cross, Square, L1, R1, L2, R2).
+pub static ANALOG: [usize; 12] = [3, 2, 0, 1, 7, 5, 4, 6, 8, 9, 10, 11];
+
+/// Flat core settings list ordered most-used to least-used (Commandment 5).
+pub static SETTINGS: [Setting; 5] = [
+    Setting {
+        name: "region",
+        label: "Region",
+        values: Values::Choice(&["Auto", "NTSC-U/C", "NTSC-J", "PAL"]),
+        default: 0,
+        at_reset: true,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    },
+    Setting {
+        name: "disc_speed",
+        label: "Disc speed",
+        values: Values::Choice(&["Console", "Fast"]),
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    },
+    Setting {
+        name: "cpu",
+        label: "CPU",
+        values: Values::Choice(&["Interpreter"]),
+        default: 0,
+        at_reset: true,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    },
+    Setting {
+        name: "port1_card",
+        label: "Memory card 1",
+        values: Values::Toggle,
+        default: 1,
+        at_reset: true,
+        on_controls: true,
+        excludes: "",
+        per_game: false,
+    },
+    Setting {
+        name: "port2_card",
+        label: "Memory card 2",
+        values: Values::Toggle,
+        default: 0,
+        at_reset: true,
+        on_controls: true,
+        excludes: "",
+        per_game: false,
+    },
+];
+
+/// PlayStation 2 memory regions exposed to tools and scripts.
+pub static MEMORY: [Memory; 5] = [
+    Memory { name: "ee_ram", size: 32 << 20, about: "Emotion Engine main RAM (32 MiB)" },
+    Memory { name: "scratchpad", size: 16 << 10, about: "Emotion Engine scratchpad RAM (16 KiB)" },
+    Memory {
+        name: "iop_ram",
+        size: ps2_core::IOP_RAM_LEN as u64,
+        about: "I/O Processor main RAM (2 MiB)",
+    },
+    Memory {
+        name: "vram",
+        size: ps2_gs::VRAM_LEN as u64,
+        about: "Graphics Synthesizer local VRAM (4 MiB)",
+    },
+    Memory { name: "spu2_ram", size: ps2_spu2::RAM_LEN as u64, about: "SPU2 sound RAM (2 MiB)" },
+];
+
+/// Emulator descriptor for `forge-app`.
+pub static EMULATOR: Emulator = Emulator {
+    name: "ps2emu",
+    version: env!("CARGO_PKG_VERSION"),
+    commit: option_env!("EMUFORGE_BUILD_COMMIT"),
+    files: &["iso", "cue", "chd", "elf"],
+    buttons: &BUTTONS,
+    own_screen: false,
+    settings: &SETTINGS,
+    help: "PlayStation 2 emulator (.iso, .cue, .chd, .elf). Built-in BIOS; no ROM needed.\n",
+    load: load_bytes,
+};
+
+/// Core descriptor combining [`EMULATOR`] with path-based disc/ELF loading.
+pub static CORE: Core = Core { emulator: &EMULATOR, opens: Opens::Paths(load_path) };
+
+/// Desktop integration metadata (app id, icon PNG, `.desktop` entry).
+pub static DESKTOP: desktop::App =
+    desktop::App { id: "ps2emu", icon: Some(ICON_PNG), entry: Some(DESKTOP_ENTRY) };
+
+/// Integrator assets and canonical identifier exported through `forge-c` v0.2.
+pub static ASSETS: forge_c::Assets = forge_c::Assets {
+    system_id: "ps2",
+    system_name: "PlayStation 2",
+    controller_svg: Some(CONTROLLER_SVG),
+    controller_layout: Some(CONTROLLER_LAYOUT),
+    icon_png: Some(ICON_PNG),
+    license: "MPL-2.0",
+    repository: "emuforge/ps2emu",
+    identify: Some(identify_for_c),
+};
+
+/// Canonical game identification callback for `forge-c`'s `emuforge_identify`.
+///
+/// # Errors
+/// Returns an error if `path` cannot be identified as a valid PlayStation 2
+/// disc image or standalone `.elf`.
+pub fn identify_for_c(path: &Path) -> Result<forge_c::Identity, String> {
+    let id = identify_path(path)?;
+    Ok(forge_c::Identity {
+        id: id.id,
+        label: id.label,
+        serial: id.serial,
+        region: id.region,
+        version: id.version,
+        header_skip: 0,
+    })
+}
+
+/// Android NativeActivity entry point.
+#[cfg(all(target_os = "android", feature = "activity"))]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub fn android_main(app: forge_app::standalone::AndroidApp) {
+    forge_app::standalone::android_main_with_paths(&EMULATOR, load_path, app);
+}
+
+/// Resolves the active [`VideoStandard`] from the `region` setting and parsed
+/// media identity.
+fn resolve_video_standard(region_setting: i32, identity: &TitleIdentity) -> VideoStandard {
+    match region_setting {
+        1 | 2 => VideoStandard::Ntsc,
+        3 => VideoStandard::Pal,
+        _ => match identity.video_mode {
+            Some(VideoMode::Pal) => VideoStandard::Pal,
+            Some(VideoMode::Ntsc) => VideoStandard::Ntsc,
+            None => {
+                if identity.region.as_deref() == Some("EU") {
+                    VideoStandard::Pal
+                } else {
+                    VideoStandard::Ntsc
+                }
+            }
+        },
+    }
+}
+
+/// Scales a signed horizontal stick axis (`-32767..=32767`, right positive) to
+/// DualShock 2's `0x00..=0xFF` range (`0x80` centered).
+#[must_use]
+pub fn scale_axis_x(v: i16) -> u8 {
+    if v == 0 { 0x80 } else { (((i32::from(v) + 32_768) * 255) / 65_535).clamp(0, 255) as u8 }
+}
+
+/// Scales a signed vertical stick axis (`-32767..=32767`, up positive) to
+/// DualShock 2's `0x00..=0xFF` range (`0x00` up, `0x80` centered, `0xFF` down).
+#[must_use]
+pub fn scale_axis_y(v: i16) -> u8 {
+    if v == 0 { 0x80 } else { (((-i32::from(v) + 32_768) * 255) / 65_535).clamp(0, 255) as u8 }
+}
+
+/// Converts a `forge-app` [`Input`] into a DualShock 2 [`PadInput`].
+#[must_use]
+pub fn input_to_pad(input: &Input) -> PadInput {
+    let b = input.buttons;
+    let mut mask = 0xFFFFu16;
+    let map: [(u32, u16); 16] = [
+        (1 << 0, pad_buttons::UP),
+        (1 << 1, pad_buttons::DOWN),
+        (1 << 2, pad_buttons::LEFT),
+        (1 << 3, pad_buttons::RIGHT),
+        (1 << 4, pad_buttons::CROSS),
+        (1 << 5, pad_buttons::CIRCLE),
+        (1 << 6, pad_buttons::SQUARE),
+        (1 << 7, pad_buttons::TRIANGLE),
+        (1 << 8, pad_buttons::L1),
+        (1 << 9, pad_buttons::R1),
+        (1 << 10, pad_buttons::L2),
+        (1 << 11, pad_buttons::R2),
+        (1 << 12, pad_buttons::L3),
+        (1 << 13, pad_buttons::R3),
+        (1 << 14, pad_buttons::SELECT),
+        (1 << 15, pad_buttons::START),
+    ];
+    for (src_bit, dst_bit) in map {
+        if (b & src_bit) != 0 {
+            mask &= !dst_bit;
+        }
+    }
+
+    let mut pressures = [0u8; 12];
+    for (i, &btn_idx) in ANALOG.iter().enumerate() {
+        let p = input.pressure[i];
+        pressures[i] = if p != 0 {
+            p
+        } else if (b & (1u32 << btn_idx)) != 0 {
+            0xFF
+        } else {
+            0
+        };
+    }
+
+    PadInput {
+        buttons: mask,
+        lx: scale_axis_x(input.axes[0]),
+        ly: scale_axis_y(input.axes[1]),
+        rx: scale_axis_x(input.axes[2]),
+        ry: scale_axis_y(input.axes[3]),
+        pressures,
+    }
+}
+
+/// Derives an exact 1x [`DisplayCircuit`] from the GS's `FRAME_1` context
+/// register, falling back to `640x448` (NTSC) or `640x512` (PAL) when `FRAME_1`
+/// has zero width.
+fn display_circuit_for(machine: &Machine) -> DisplayCircuit {
+    let default_height =
+        if machine.video_standard().is_pal() { DEFAULT_HEIGHT_PAL } else { DEFAULT_HEIGHT_NTSC };
+    let frame1 = &machine.gs.contexts[0];
+    let fbw = frame1.frame_width_blocks();
+    if fbw == 0 {
+        return DisplayCircuit {
+            fbp_pages: 0,
+            fbw_blocks: (DEFAULT_WIDTH / 64) as u8,
+            psm: Psm::Ct32,
+            dbx: 0,
+            dby: 0,
+            width: DEFAULT_WIDTH,
+            height: default_height,
+        };
+    }
+    let clamped_fbw = fbw.min(u32::from(MAX_FRAME_WIDTH / 64));
+    let psm = match frame1.frame_psm() {
+        p @ (Psm::Ct32 | Psm::Ct24 | Psm::Ct16 | Psm::Ct16S) => p,
+        _ => Psm::Ct32,
+    };
+    DisplayCircuit {
+        fbp_pages: (frame1.frame & 0x1FF) as u16,
+        fbw_blocks: clamped_fbw as u8,
+        psm,
+        dbx: 0,
+        dby: 0,
+        width: (clamped_fbw * 64) as u16,
+        height: default_height,
+    }
+}
+
+/// Reads a 1x RGBA8888 frame from `machine` into `out_rgba`, returning
+/// `(width, height, byte_len)`.
+fn readout_display(machine: &Machine, out_rgba: &mut [u8]) -> (u32, u32, usize) {
+    let circuit = display_circuit_for(machine);
+    let written = machine.readout_picture(circuit, out_rgba);
+    (u32::from(circuit.width), u32::from(circuit.height), written)
+}
+
+/// Boots either a sideloaded ELF (with built-in `ps2-bios` EE kernel overlay)
+/// or resets cleanly at `BFC00000h` with built-in `ps2-bios`.
+fn boot_machine(machine: &mut Machine, boot_elf: Option<&[u8]>) -> Result<(), String> {
+    if let Some(elf_bytes) = boot_elf {
+        let parsed = ps2_core::elf::parse_elf(elf_bytes)
+            .map_err(|e| format!("invalid PlayStation 2 executable: {e}"))?;
+        let preserve: Vec<(u32, u32)> = parsed
+            .segments
+            .iter()
+            .map(|seg| (seg.ram_offset as u32, (seg.ram_offset + seg.memsz) as u32))
+            .collect();
+        machine
+            .load_elf(elf_bytes)
+            .map_err(|e| format!("failed to load PlayStation 2 executable: {e}"))?;
+        machine.install_builtin_ee_kernel(&preserve);
+    } else {
+        machine.reset(PowerOn::default());
+        machine.install_bios_rom(ps2_bios::build_rom());
+    }
+    Ok(())
+}
+
+/// Turns on a PlayStation 2 console from a disc image (`.iso`, `.cue`, `.chd`)
+/// or standalone `.elf` path using the built-in `ps2-bios`.
+///
+/// # Errors
+/// Returns a human-readable error if the media cannot be read or identified,
+/// is a PlayStation 1 disc, or an existing port memory card save has an
+/// invalid byte size.
+pub fn load_path(path: &Path, start: &Start) -> Result<Box<dyn Console>, String> {
+    let identity = identify_path(path)?;
+    match identity.kind {
+        MediaKind::StandaloneElf => {
+            let mut file = forge_disc::opened::open(path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let mut elf_bytes = Vec::new();
+            file.by_ref()
+                .take((MAX_ELF_BYTES + 1) as u64)
+                .read_to_end(&mut elf_bytes)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            if elf_bytes.len() > MAX_ELF_BYTES {
+                return Err(format!("{}: ELF exceeds {} bytes", path.display(), MAX_ELF_BYTES));
+            }
+            Ps2Console::start(identity, None, Some(elf_bytes), start)
+        }
+        MediaKind::RetailDisc | MediaKind::HomebrewDisc => {
+            let mut disc = Disc::open(path)?;
+            let boot_refs: Vec<&str> = identity.boot_path.iter().map(String::as_str).collect();
+            let boot_elf = read_disc_file(&mut disc, &boot_refs)
+                .ok()
+                .filter(|bytes| ps2_core::elf::parse_elf(bytes).is_ok());
+            Ps2Console::start(identity, Some(disc), boot_elf, start)
+        }
+    }
+}
+
+/// Fallback [`Emulator::load`] handler supporting in-memory standalone `.elf`
+/// bytes while directing disc images to path-based loading.
+fn load_bytes(bytes: &[u8], start: &Start) -> Result<Box<dyn Console>, String> {
+    let identity = identify_elf_bytes(bytes, start.game_name()).map_err(|_| {
+        "PlayStation 2 disc images (.iso, .cue, .chd) must be opened by path".to_owned()
+    })?;
+    Ps2Console::start(identity, None, Some(bytes.to_vec()), start)
+}
+
+/// Worker thread synchronization gate.
+///
+/// Lock order invariant: `gate` is never held while locking `machine`, so
+/// deadlock between the host thread and worker thread is impossible.
+#[derive(Debug)]
+struct Gate {
+    running: bool,
+    shutdown: bool,
+    host_wants_machine: bool,
+    worker_in_frame: bool,
+    worker_exited: bool,
+}
+
+/// Live host-to-worker inputs and runtime-mutable settings.
+#[derive(Debug)]
+struct LiveInput {
+    inputs: [Input; PLAYERS],
+    plugged: [bool; 2],
+    fast_disc: bool,
+    rumble_enabled: bool,
+    motors: [[f32; 2]; 2],
+}
+
+/// Double-buffered RGBA8888 presentation slot shared between worker and host.
+#[derive(Debug)]
+struct SharedFrame {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    ready: bool,
+}
+
+/// Shared state between [`Ps2Console`] (host thread) and its background worker thread.
+struct Shared {
+    gate: Mutex<Gate>,
+    cvar: Condvar,
+    machine: Mutex<Machine>,
+    live: Mutex<LiveInput>,
+    frame: Mutex<SharedFrame>,
+    sound_feed: Mutex<Option<SoundFeed>>,
+    card_dirty: Mutex<[bool; 2]>,
+    waker: Waker,
+}
+
+/// Runs `f` with exclusive access to `shared.machine` at a clean frame boundary.
+fn with_machine<R>(shared: &Shared, f: impl FnOnce(&mut Machine) -> R) -> R {
+    {
+        let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        gate.host_wants_machine = true;
+        shared.cvar.notify_all();
+        while gate.worker_in_frame && !gate.worker_exited {
+            gate = shared.cvar.wait(gate).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+    let result = {
+        let mut machine = shared.machine.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&mut machine)
+    };
+    {
+        let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        gate.host_wants_machine = false;
+        shared.cvar.notify_all();
+    }
+    result
+}
+
+/// Live (`Pace::Own`) PlayStation 2 console adapter for `forge-app` and `forge-c`.
+pub struct Ps2Console {
+    identity: TitleIdentity,
+    video: VideoStandard,
+    boot_elf: Option<Vec<u8>>,
+    shared: Arc<Shared>,
+    worker: Option<JoinHandle<()>>,
+    last_size: (u32, u32),
+    /// Pre-allocated host-side memory card snapshots returned by [`Console::card`].
+    card_snapshots: [Option<Vec<u8>>; 2],
+}
+
+impl Ps2Console {
+    fn start(
+        identity: TitleIdentity,
+        disc: Option<Disc>,
+        boot_elf: Option<Vec<u8>>,
+        start: &Start,
+    ) -> Result<Box<dyn Console>, String> {
+        let region_setting = start.get(SETTING_REGION).copied().unwrap_or(0);
+        let fast_disc = start.get(SETTING_DISC_SPEED).copied().unwrap_or(0) != 0;
+        let card_enabled = [
+            start.get(SETTING_PORT1_CARD).copied().unwrap_or(1) != 0,
+            start.get(SETTING_PORT2_CARD).copied().unwrap_or(0) != 0,
+        ];
+
+        // Load and validate external 8 MB memory cards before starting worker thread.
+        let mut card_snapshots: [Option<Vec<u8>>; 2] = [None, None];
+        for (port, &enabled) in card_enabled.iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            let bytes = match start.card(port)? {
+                Some(existing) => {
+                    if existing.len() != CARD_BYTE_SIZE {
+                        return Err(start.wrong_card(
+                            port,
+                            &format!(
+                                "expected a {CARD_BYTE_SIZE}-byte PS2 memory card, got {} bytes",
+                                existing.len()
+                            ),
+                        ));
+                    }
+                    existing
+                }
+                None => vec![0xFFu8; CARD_BYTE_SIZE],
+            };
+            card_snapshots[port] = Some(bytes);
+        }
+
+        let video = resolve_video_standard(region_setting, &identity);
+        let mut machine = Machine::new(PowerOn::default(), video.is_pal());
+        machine.install_bios_rom(ps2_bios::build_rom());
+        machine.sio2.pads[0] = Pad::dualshock2();
+        machine.sio2.pads[1] = Pad::default();
+
+        for (port, snap) in card_snapshots.iter().enumerate() {
+            if let Some(bytes) = snap {
+                machine.sio2.memcards[port] = MemcardState::standard_8mb();
+                machine.sio2.memcard_data[port] = bytes.clone();
+            } else {
+                machine.sio2.memcards[port] = MemcardState::default();
+                machine.sio2.memcard_data[port].clear();
+            }
+        }
+
+        if let Some(disc) = disc {
+            machine.attach_disc(disc);
+        }
+
+        boot_machine(&mut machine, boot_elf.as_deref())?;
+
+        let default_h = if video.is_pal() { DEFAULT_HEIGHT_PAL } else { DEFAULT_HEIGHT_NTSC };
+        let frame_rate = EE_HZ as f64 / video.ee_cycles_per_frame() as f64;
+        let frame_duration = Duration::from_secs_f64(1.0 / frame_rate);
+
+        let shared = Arc::new(Shared {
+            gate: Mutex::new(Gate {
+                running: true,
+                shutdown: false,
+                host_wants_machine: false,
+                worker_in_frame: false,
+                worker_exited: false,
+            }),
+            cvar: Condvar::new(),
+            machine: Mutex::new(machine),
+            live: Mutex::new(LiveInput {
+                inputs: [Input::default(); PLAYERS],
+                plugged: [true, false],
+                fast_disc,
+                rumble_enabled: true,
+                motors: [[0.0, 0.0]; 2],
+            }),
+            frame: Mutex::new(SharedFrame {
+                rgba: vec![0u8; MAX_FRAME_BYTES],
+                width: u32::from(DEFAULT_WIDTH),
+                height: u32::from(default_h),
+                ready: false,
+            }),
+            sound_feed: Mutex::new(None),
+            card_dirty: Mutex::new([false; 2]),
+            waker: start.waker(),
+        });
+
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("ps2emu-worker".into())
+            .spawn(move || worker_loop(worker_shared, frame_duration))
+            .map_err(|e| format!("cannot start PlayStation 2 worker thread: {e}"))?;
+
+        Ok(Box::new(Self {
+            identity,
+            video,
+            boot_elf,
+            shared,
+            worker: Some(worker),
+            last_size: (u32::from(DEFAULT_WIDTH), u32::from(default_h)),
+            card_snapshots,
+        }))
+    }
+
+    /// Copies the live memory card bytes out of `machine.sio2` into the
+    /// pre-allocated host snapshots without reallocating.
+    fn sync_cards_from_machine(&mut self) {
+        {
+            let mut dirty = self.shared.card_dirty.lock().unwrap_or_else(PoisonError::into_inner);
+            *dirty = [false; 2];
+        }
+
+        let snapshots = &mut self.card_snapshots;
+        with_machine(&self.shared, |machine| {
+            for (snap, src) in snapshots.iter_mut().zip(machine.sio2.memcard_data.iter()) {
+                if let Some(snap) = snap.as_mut()
+                    && src.len() == snap.len()
+                {
+                    snap.copy_from_slice(src);
+                }
+            }
+        });
+    }
+
+    /// Refreshes host-side memory card snapshots only when the worker flagged
+    /// SIO2 memory card activity.
+    fn sync_cards_if_dirty(&mut self) {
+        let any_dirty = {
+            let dirty = self.shared.card_dirty.lock().unwrap_or_else(PoisonError::into_inner);
+            dirty[0] || dirty[1]
+        };
+        if any_dirty {
+            self.sync_cards_from_machine();
+        }
+    }
+
+    /// Stops and joins the background worker thread cleanly (idempotent).
+    fn stop_worker(&mut self) {
+        {
+            let mut gate = self.shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            gate.shutdown = true;
+            gate.running = false;
+            self.shared.cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        self.sync_cards_from_machine();
+    }
+}
+
+impl Drop for Ps2Console {
+    fn drop(&mut self) {
+        self.stop_worker();
+    }
+}
+
+/// Background live-core execution loop for [`Ps2Console`].
+fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
+    let mut local_rgba = vec![0u8; MAX_FRAME_BYTES];
+    let mut pcm = [0i16; ps2_spu2::SAMPLE_RING_CAPACITY];
+
+    loop {
+        {
+            let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            while (!gate.running || gate.host_wants_machine) && !gate.shutdown {
+                gate = shared.cvar.wait(gate).unwrap_or_else(PoisonError::into_inner);
+            }
+            if gate.shutdown {
+                gate.worker_exited = true;
+                shared.cvar.notify_all();
+                return;
+            }
+            gate.worker_in_frame = true;
+        }
+
+        let frame_start = Instant::now();
+        let (width, height, byte_len, cards_touched) = {
+            let (inputs, plugged, rumble_enabled) = {
+                let live = shared.live.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = live.fast_disc;
+                (live.inputs, live.plugged, live.rumble_enabled)
+            };
+
+            let mut machine = shared.machine.lock().unwrap_or_else(PoisonError::into_inner);
+            for ((pad, &is_plugged), input) in
+                machine.sio2.pads.iter_mut().zip(plugged.iter()).zip(inputs.iter())
+            {
+                pad.set_connected(is_plugged);
+                if is_plugged {
+                    pad.input = input_to_pad(input);
+                }
+            }
+
+            let mc_before = [
+                (
+                    machine.sio2.memcards[0].active_page,
+                    machine.sio2.memcards[0].byte_offset,
+                    machine.sio2.at,
+                ),
+                (
+                    machine.sio2.memcards[1].active_page,
+                    machine.sio2.memcards[1].byte_offset,
+                    machine.sio2.at,
+                ),
+            ];
+
+            machine.run_frame();
+
+            let motors = if rumble_enabled {
+                [machine.sio2.pads[0].motors_normalized(), machine.sio2.pads[1].motors_normalized()]
+            } else {
+                [[0.0, 0.0]; 2]
+            };
+            {
+                let mut live = shared.live.lock().unwrap_or_else(PoisonError::into_inner);
+                live.motors = motors;
+            }
+
+            let (w, h, len) = readout_display(&machine, &mut local_rgba);
+
+            // Drain SPU2 stereo PCM into the attached SoundFeed (or discard if no device).
+            let feed = shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            loop {
+                let n = machine.drain_sound(&mut pcm);
+                if n == 0 {
+                    break;
+                }
+                if let Some(ref feed) = feed {
+                    feed.push(&pcm[..n]);
+                }
+            }
+
+            let touched = [
+                machine.sio2.memcards[0].connected
+                    && (
+                        machine.sio2.memcards[0].active_page,
+                        machine.sio2.memcards[0].byte_offset,
+                        machine.sio2.at,
+                    ) != mc_before[0],
+                machine.sio2.memcards[1].connected
+                    && (
+                        machine.sio2.memcards[1].active_page,
+                        machine.sio2.memcards[1].byte_offset,
+                        machine.sio2.at,
+                    ) != mc_before[1],
+            ];
+
+            (w, h, len, touched)
+        };
+
+        if cards_touched[0] || cards_touched[1] {
+            let mut dirty = shared.card_dirty.lock().unwrap_or_else(PoisonError::into_inner);
+            dirty[0] |= cards_touched[0];
+            dirty[1] |= cards_touched[1];
+        }
+
+        {
+            let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            if byte_len > 0 && byte_len <= frame.rgba.len() {
+                frame.rgba[..byte_len].copy_from_slice(&local_rgba[..byte_len]);
+                frame.width = width;
+                frame.height = height;
+                frame.ready = true;
+            }
+        }
+
+        {
+            let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            gate.worker_in_frame = false;
+            shared.cvar.notify_all();
+        }
+
+        // Wake the host immediately once the frame is published.
+        shared.waker.wake();
+
+        // Pace to real-time console frame rate, waking early on pause/save/shutdown.
+        let elapsed = frame_start.elapsed();
+        if elapsed < frame_duration {
+            let remaining = frame_duration - elapsed;
+            let gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if gate.running && !gate.shutdown && !gate.host_wants_machine {
+                let _ = shared.cvar.wait_timeout(gate, remaining);
+            }
+        }
+    }
+}
+
+impl Console for Ps2Console {
+    fn data(&self) -> Vec<u8> {
+        self.identity.id.as_bytes().to_vec()
+    }
+
+    fn game_id(&self) -> Option<String> {
+        Some(self.identity.id.clone())
+    }
+
+    fn title(&self) -> Option<String> {
+        self.identity.label.clone().or_else(|| self.identity.serial.clone())
+    }
+
+    fn about(&self) -> (&'static str, String) {
+        if let Some(serial) = &self.identity.serial {
+            ("Serial", serial.clone())
+        } else {
+            let prefix_len = self.identity.id.len().min(12);
+            ("ELF", self.identity.id[..prefix_len].to_owned())
+        }
+    }
+
+    fn pace(&self) -> Pace {
+        Pace::Own
+    }
+
+    fn run(&mut self, running: bool) {
+        {
+            let mut gate = self.shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            gate.running = running;
+            self.shared.cvar.notify_all();
+            if !running {
+                while gate.worker_in_frame && !gate.worker_exited {
+                    gate = self.shared.cvar.wait(gate).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+        if !running {
+            self.sync_cards_from_machine();
+        }
+    }
+
+    fn sound_feed(&mut self, feed: SoundFeed) {
+        let mut slot = self.shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(feed);
+    }
+
+    fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
+        {
+            let mut live = self.shared.live.lock().unwrap_or_else(PoisonError::into_inner);
+            live.inputs = *input;
+        }
+        self.sync_cards_if_dirty();
+        Ok(())
+    }
+
+    fn axes(&self) -> &'static [Axis] {
+        &AXES
+    }
+
+    fn analog(&self) -> &'static [usize] {
+        &ANALOG
+    }
+
+    fn rumbles(&self) -> bool {
+        true
+    }
+
+    fn set_rumble(&mut self, on: bool) {
+        let mut live = self.shared.live.lock().unwrap_or_else(PoisonError::into_inner);
+        live.rumble_enabled = on;
+    }
+
+    fn motors(&self, player: usize) -> [f32; 2] {
+        let live = self.shared.live.lock().unwrap_or_else(PoisonError::into_inner);
+        if !live.rumble_enabled || player >= 2 {
+            return [0.0, 0.0];
+        }
+        live.motors[player]
+    }
+
+    fn plug(&mut self, player: usize, plugged: bool) {
+        if player < 2 {
+            let mut live = self.shared.live.lock().unwrap_or_else(PoisonError::into_inner);
+            live.plugged[player] = plugged;
+        }
+    }
+
+    fn turn_off(&mut self) {
+        self.stop_worker();
+    }
+
+    fn reset(&mut self) -> bool {
+        let boot_elf = self.boot_elf.clone();
+        let res = with_machine(&self.shared, |machine| {
+            let boot = boot_machine(machine, boot_elf.as_deref());
+            if boot.is_ok() {
+                let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                let (w, h, len) = readout_display(machine, &mut frame.rgba);
+                if len > 0 {
+                    frame.width = w;
+                    frame.height = h;
+                    frame.ready = true;
+                }
+            }
+            boot
+        });
+        self.sync_cards_from_machine();
+        if res.is_ok() {
+            self.shared.waker.wake();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        let shown = {
+            let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            if !frame.ready {
+                None
+            } else {
+                let (w, h) = (frame.width, frame.height);
+                let needed = w as usize * h as usize * 4;
+                if frame.rgba.len() >= needed {
+                    let dst = screen.pixels(w, h);
+                    if dst.len() == needed {
+                        dst.copy_from_slice(&frame.rgba[..needed]);
+                    }
+                }
+                frame.ready = false;
+                Some((w, h))
+            }
+        };
+        if let Some(size) = shown {
+            self.last_size = size;
+        }
+        self.sync_cards_if_dirty();
+        Ok(())
+    }
+
+    fn square(&self) -> f64 {
+        let (w, h) = self.last_size;
+        if h == 0 { 4.0 / 3.0 } else { f64::from(w) / f64::from(h) }
+    }
+
+    fn sound(&self) -> &[i16] {
+        &[]
+    }
+
+    fn sound_rate(&self) -> f64 {
+        48_000.0
+    }
+
+    fn frame_rate(&self) -> f64 {
+        EE_HZ as f64 / self.video.ee_cycles_per_frame() as f64
+    }
+
+    fn set(&mut self, setting: usize, value: i32) {
+        if setting == SETTING_DISC_SPEED {
+            let mut live = self.shared.live.lock().unwrap_or_else(PoisonError::into_inner);
+            live.fast_disc = value != 0;
+        }
+    }
+
+    fn save(&mut self) -> Result<Vec<u8>, String> {
+        let bytes = with_machine(&self.shared, Machine::save_state);
+        self.sync_cards_from_machine();
+        Ok(bytes)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let result = with_machine(&self.shared, |machine| {
+            machine.load_all(state)?;
+            let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            let (w, h, len) = readout_display(machine, &mut frame.rgba);
+            if len > 0 {
+                frame.width = w;
+                frame.height = h;
+                frame.ready = true;
+            }
+            Ok::<(), String>(())
+        });
+        self.sync_cards_from_machine();
+        if result.is_ok() {
+            self.shared.waker.wake();
+        }
+        result
+    }
+
+    fn battery(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn card(&self, port: usize) -> Option<&[u8]> {
+        self.card_snapshots.get(port)?.as_deref()
+    }
+
+    fn memory(&self) -> &'static [Memory] {
+        &MEMORY
+    }
+
+    fn read_memory(&mut self, region: usize, at: u64, into: &mut [u8]) -> Result<(), String> {
+        with_machine(&self.shared, |machine| {
+            let slice: &[u8] = match region {
+                0 => &machine.bus.ram,
+                1 => &machine.bus.scratchpad,
+                2 => &machine.iop.ram,
+                3 => &machine.gs.vram,
+                4 => &machine.spu2.ram,
+                _ => return Err(format!("unknown memory region {region}")),
+            };
+            let start = usize::try_from(at).map_err(|_| "memory offset out of range".to_owned())?;
+            let end = start
+                .checked_add(into.len())
+                .filter(|&end| end <= slice.len())
+                .ok_or_else(|| format!("read out of range for region {region}"))?;
+            into.copy_from_slice(&slice[start..end]);
+            Ok(())
+        })
+    }
+
+    fn write_memory(&mut self, region: usize, at: u64, from: &[u8]) -> Result<(), String> {
+        with_machine(&self.shared, |machine| {
+            let slice: &mut [u8] = match region {
+                0 => &mut machine.bus.ram,
+                1 => &mut machine.bus.scratchpad,
+                2 => &mut machine.iop.ram,
+                3 => &mut machine.gs.vram,
+                4 => &mut machine.spu2.ram,
+                _ => return Err(format!("unknown memory region {region}")),
+            };
+            let start = usize::try_from(at).map_err(|_| "memory offset out of range".to_owned())?;
+            let end = start
+                .checked_add(from.len())
+                .filter(|&end| end <= slice.len())
+                .ok_or_else(|| format!("write out of range for region {region}"))?;
+            slice[start..end].copy_from_slice(from);
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use forge_app::session::Session;
+    use ps2_core::elf::{
+        EHDR_SIZE, ELF_MAGIC, ELFCLASS32, ELFDATA2LSB, EM_MIPS, ET_EXEC, EV_CURRENT, PHDR_SIZE,
+        PT_LOAD,
+    };
+
+    use super::*;
+
+    fn build_nop_loop_elf() -> Vec<u8> {
+        // Entry at 0x0010_0000: `j 0x0010_0000; nop`.
+        let code: [u8; 8] = [
+            0x00, 0x00, 0x04, 0x08, // j 0x0010_0000
+            0x00, 0x00, 0x00, 0x00, // nop
+        ];
+        let entry: u32 = 0x0010_0000;
+        let phoff = EHDR_SIZE as u32;
+        let mut out = vec![0u8; EHDR_SIZE + PHDR_SIZE];
+        out[0..4].copy_from_slice(&ELF_MAGIC);
+        out[4] = ELFCLASS32;
+        out[5] = ELFDATA2LSB;
+        out[6] = EV_CURRENT;
+        out[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        out[18..20].copy_from_slice(&EM_MIPS.to_le_bytes());
+        out[20..24].copy_from_slice(&u32::from(EV_CURRENT).to_le_bytes());
+        out[24..28].copy_from_slice(&entry.to_le_bytes());
+        out[28..32].copy_from_slice(&phoff.to_le_bytes());
+        out[40..42].copy_from_slice(&(EHDR_SIZE as u16).to_le_bytes());
+        out[42..44].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+        out[44..46].copy_from_slice(&1u16.to_le_bytes());
+        let data_off = out.len() as u32;
+        out.extend_from_slice(&code);
+        let b = EHDR_SIZE;
+        out[b..b + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        out[b + 4..b + 8].copy_from_slice(&data_off.to_le_bytes());
+        out[b + 8..b + 12].copy_from_slice(&entry.to_le_bytes());
+        out[b + 12..b + 16].copy_from_slice(&entry.to_le_bytes());
+        out[b + 16..b + 20].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        out[b + 20..b + 24].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        out[b + 24..b + 28].copy_from_slice(&5u32.to_le_bytes());
+        out[b + 28..b + 32].copy_from_slice(&4u32.to_le_bytes());
+        out
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ps2emu-app-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn controls_axes_analog_settings_and_memory_tables_match_design_lock() {
+        assert_eq!(BUTTONS.len(), 16);
+        assert_eq!(AXES.len(), 4);
+        assert_eq!(ANALOG, [3, 2, 0, 1, 7, 5, 4, 6, 8, 9, 10, 11]);
+        assert_eq!(SETTINGS.len(), 5);
+        assert_eq!(SETTINGS[0].name, "region");
+        assert_eq!(SETTINGS[1].name, "disc_speed");
+        assert_eq!(SETTINGS[2].name, "cpu");
+        assert_eq!(SETTINGS[3].name, "port1_card");
+        assert_eq!(SETTINGS[4].name, "port2_card");
+        assert_eq!(MEMORY.len(), 5);
+        assert_eq!(MEMORY[0].name, "ee_ram");
+        assert_eq!(MEMORY[1].name, "scratchpad");
+        assert_eq!(MEMORY[2].name, "iop_ram");
+        assert_eq!(MEMORY[3].name, "vram");
+        assert_eq!(MEMORY[4].name, "spu2_ram");
+    }
+
+    #[test]
+    fn dualshock2_axis_scaling_and_button_mapping_match_ps2tek() {
+        assert_eq!(scale_axis_x(0), 0x80);
+        assert_eq!(scale_axis_y(0), 0x80);
+        assert_eq!(scale_axis_x(i16::MAX), 0xFF);
+        assert_eq!(scale_axis_x(-i16::MAX), 0x00);
+        assert_eq!(scale_axis_y(i16::MAX), 0x00);
+        assert_eq!(scale_axis_y(-i16::MAX), 0xFF);
+
+        // Press Cross (bit 4) and Start (bit 15), set Right pressure (ANALOG[0] = bit 3) = 123.
+        let mut pressure = [0u8; 16];
+        pressure[0] = 123;
+        let input = Input {
+            buttons: (1 << 4) | (1 << 15),
+            axes: [i16::MAX, i16::MAX, -i16::MAX, -i16::MAX],
+            pressure,
+        };
+        let pad = input_to_pad(&input);
+        assert_eq!(pad.buttons, !pad_buttons::CROSS & !pad_buttons::START);
+        assert_eq!((pad.lx, pad.ly, pad.rx, pad.ry), (0xFF, 0x00, 0x00, 0xFF));
+        assert_eq!(pad.pressures[0], 123); // Right analog pressure
+        assert_eq!(pad.pressures[6], 0xFF); // Cross digital press -> full pressure
+    }
+
+    #[test]
+    fn live_core_runs_produces_frame_preserves_memcard_and_shuts_down_cleanly() {
+        let dir = temp_dir("live-core");
+        let data_dir = dir.join("data");
+        let elf = build_nop_loop_elf();
+        let elf_path = dir.join("loop.elf");
+        std::fs::write(&elf_path, &elf).expect("write test elf");
+
+        // Pre-populate a valid 8 MB memory card on port 1 with a recognizable marker.
+        let cards_dir = data_dir.join("cards");
+        std::fs::create_dir_all(&cards_dir).expect("create cards dir");
+        let mut card = vec![0xFFu8; CARD_BYTE_SIZE];
+        card[0..4].copy_from_slice(b"MC01");
+        std::fs::write(cards_dir.join("port1.sav"), &card).expect("write port1 card");
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let waker = Waker::from_fn(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        });
+
+        let mut session =
+            Session::open(CORE, &elf_path, &data_dir, false, &[], waker).expect("open ELF session");
+        assert_eq!(session.pace(), Pace::Own);
+        assert_eq!(session.id(), ps2_core::identify::sha1_hex(&elf));
+
+        // Wait up to 15 seconds for the worker thread to produce its first frame.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while wakes.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(wakes.load(Ordering::Acquire) >= 1, "worker thread must wake host on first frame");
+
+        // Pause cleanly and verify present() returns a picture once and then unchanged.
+        session.console().run(false);
+        let mut mem = Vec::new();
+        let mut scratch = Vec::new();
+        {
+            let mut screen = Screen::in_memory(&mut mem, &mut scratch);
+            session.console().present(&mut screen).expect("first present succeeds");
+        }
+        assert_eq!(mem.len(), 640 * 448 * 4);
+        mem.clear();
+        {
+            let mut screen = Screen::in_memory(&mut mem, &mut scratch);
+            session.console().present(&mut screen).expect("second present unchanged");
+        }
+        assert!(mem.is_empty(), "present() must leave screen untouched when no new frame is ready");
+
+        // Verify savestate save/load succeeds and preserves memory card flash bytes.
+        let saved = session.console().save().expect("save state");
+        assert!(!saved.is_empty());
+        session.console().load_state(&saved).expect("load state");
+        let port1 = session.console_ref().card(0).expect("port 1 memory card attached");
+        assert_eq!(port1.len(), CARD_BYTE_SIZE);
+        assert_eq!(&port1[0..4], b"MC01");
+        assert!(session.console_ref().card(1).is_none());
+
+        // Verify memory inspection on ee_ram.
+        let mut word = [0u8; 4];
+        session.console().read_memory(0, 0x0010_0000, &mut word).expect("read ee_ram");
+        assert_eq!(word, [0x00, 0x00, 0x04, 0x08]);
+
+        session.console().turn_off();
+        drop(session);
+
+        // Corrupt card size must be rejected via Start::wrong_card without overwriting the file.
+        std::fs::write(cards_dir.join("port1.sav"), b"too-short").expect("write corrupt card");
+        let err = Session::open(CORE, &elf_path, &data_dir, false, &[], Waker::none())
+            .map(|_| ())
+            .unwrap_err();
+        assert!(err.contains("port1.sav"), "unexpected card error: {err}");
+        assert_eq!(std::fs::read(cards_dir.join("port1.sav")).expect("read back"), b"too-short");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packaging_icons_and_logo_assets_are_valid() {
+        // Linux icon (256x256 PNG) embedded via DESKTOP / ASSETS.
+        assert!(ICON_PNG.len() > 24);
+        assert_eq!(&ICON_PNG[0..8], b"\x89PNG\r\n\x1a\n");
+        let w = u32::from_be_bytes(ICON_PNG[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(ICON_PNG[20..24].try_into().unwrap());
+        assert_eq!((w, h), (256, 256));
+
+        // Android adaptive icon (432x432 PNG) and plate background hex.
+        let android_png = include_bytes!("../../../packaging/android/icon.png");
+        assert_eq!(&android_png[0..8], b"\x89PNG\r\n\x1a\n");
+        let aw = u32::from_be_bytes(android_png[16..20].try_into().unwrap());
+        let ah = u32::from_be_bytes(android_png[20..24].try_into().unwrap());
+        assert_eq!((aw, ah), (432, 432));
+        let android_bg = include_str!("../../../packaging/android/background").trim();
+        assert_eq!(android_bg, "#0A0E16");
+
+        // Logo SVGs follow guides/logos.md (shared emu path, aria-label).
+        let text_svg = include_str!("../../../assets/logo/ps2emu-text.svg");
+        let icon_svg = include_str!("../../../assets/logo/ps2emu-icon.svg");
+        let mark_svg = include_str!("../../../assets/logo/ps2emu-mark.svg");
+        assert!(text_svg.contains("aria-label=\"ps2emu\""));
+        assert!(text_svg.contains("M135.36 79.44L135.36 54.91L144.01 46.17"));
+        assert!(icon_svg.contains("viewBox=\"0 0 120 120\""));
+        assert!(mark_svg.contains("aria-label=\"ps2emu\""));
+    }
+}

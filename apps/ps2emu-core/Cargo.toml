@@ -1,0 +1,27 @@
+[package]
+name = "ps2emu-core"
+description = "PlayStation 2 emulator shared library exporting emuforge's C API (forge-c v0.2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-c.workspace = true
+ps2emu = { path = "../ps2emu", default-features = false }
+
+[dev-dependencies]
+forge-app.workspace = true
+forge-disc.workspace = true
+ps2-core.workspace = true
+ps2-sio2.workspace = true
+serde_json = "1"

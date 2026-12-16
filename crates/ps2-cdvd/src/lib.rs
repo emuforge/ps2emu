@@ -14,6 +14,8 @@
 //! `docs/hw/cdvd.md`).
 #![forbid(unsafe_code)]
 
+pub mod fs;
+
 use forge_disc::{DVD_DATA_FRAME, DVD_DATA_START_PSN, DVD_SECTOR, Disc, DiscKind, SECTOR, udf};
 use forge_state::{StateIo, state_enum, state_struct};
 use ps2_types::Cycle;

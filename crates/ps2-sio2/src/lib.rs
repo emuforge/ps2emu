@@ -206,6 +206,9 @@ impl Sio2 {
             mt.pad_slot %= multitap::SLOTS as u8;
             mt.memcard_slot %= multitap::SLOTS as u8;
         }
+        for pad in &mut self.pads {
+            pad.motors = [0, 0];
+        }
     }
 
     /// Takes and clears any pending interrupt lines raised by SIO2.
@@ -684,6 +687,41 @@ mod tests {
     }
 
     #[test]
+    fn dualshock2_rumble_updates_through_sio2_transfers() {
+        let mut sio2 = Sio2::default();
+        sio2.pads[0] = Pad::dualshock2();
+        let mut now = 0;
+
+        // Enter config mode, configure 4Dh vibration mapping (slot 0 = small, slot 1 = large),
+        // then exit config mode.
+        let _ = run_command(&mut sio2, 0, &[0x01, 0x43, 0x00, 0x01, 0x00], &mut now);
+        let _ = run_command(
+            &mut sio2,
+            0,
+            &[0x01, 0x4D, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF],
+            &mut now,
+        );
+        let _ = run_command(
+            &mut sio2,
+            0,
+            &[0x01, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            &mut now,
+        );
+
+        // Poll 42h with small motor on (0x01) and large motor at 0xC0.
+        let _ = run_command(
+            &mut sio2,
+            0,
+            &[0x01, 0x42, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x00, 0x00],
+            &mut now,
+        );
+        assert_eq!(sio2.pads[0].motors, [0xFF, 0xC0]);
+        let norm = sio2.pads[0].motors_normalized();
+        assert!((norm[0] - (192.0 / 255.0)).abs() < 1e-6);
+        assert!((norm[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn memcard_probe_specs_erase_write_read_and_superblock_match_ps2tek() {
         let mut sio2 = Sio2::default();
         sio2.memcards[0] = MemcardState::standard_8mb();
@@ -840,6 +878,7 @@ mod tests {
                 ly: 0xC0,
                 pressures: [10, 20, 30, 40, 50, 60, 255, 70, 80, 90, 100, 110],
             },
+            motors: [0xFF, 0x80],
         };
         original.pads[1] = Pad {
             connected: true,
@@ -856,6 +895,7 @@ mod tests {
                 ly: 0xD0,
                 pressures: [1; 12],
             },
+            motors: [0x00, 0x40],
         };
         original.memcards[0] = MemcardState {
             connected: true,
@@ -917,14 +957,20 @@ mod tests {
         let expected_flash1 = vec![0x7E; CARD_BYTE_SIZE];
         target.memcard_data[0] = expected_flash0.clone();
         target.memcard_data[1] = expected_flash1.clone();
+        target.pads[0].motors = [0xFF, 0xCC];
 
         let mut load = StateIo::load(bytes.clone());
         target.state_section(&mut load);
         assert_eq!(load.failed(), None);
 
-        // (a) Controller, register, FIFO, pad, memcard controller, and multitap state restored.
+        // (a) Controller, register, FIFO, pad, memcard controller, and multitap state restored,
+        //     while transient rumble motors reset to [0, 0] on load.
+        assert_eq!(target.pads[0].motors, [0, 0]);
+        assert_eq!(target.pads[1].motors, [0, 0]);
         let mut expected_state = original.clone();
         expected_state.memcard_data = [expected_flash0.clone(), expected_flash1.clone()];
+        expected_state.pads[0].motors = [0, 0];
+        expected_state.pads[1].motors = [0, 0];
         assert_eq!(target, expected_state);
 
         // (b) Target 8 MB memcard_data flash bytes remained completely untouched across load.

@@ -1,6 +1,6 @@
 # Savestates
 
-How ps2emu saves and restores the console's state with forge's `forge-state`. `ps2emu-core` saves and loads
+How ps2emu saves and restores the console's state with forge's `forge-state`. `ps2-core` saves and loads
 all 13 sections in order (`Machine::save_all` and `Machine::load_all`), and each part fills in its section as
 it is built.
 
@@ -12,7 +12,7 @@ section is a four-letter tag, a version and a length, and then the crate's plain
 
 | Order | Tag | Version | Crate | Contents |
 |---|---|---|---|---|
-| 1 | `PS2 ` | 1 | `ps2emu-core` | the EE cycle that the machine has reached, the processor slice length, and active flags for the IOP and VU0/VU1 micro mode |
+| 1 | `PS2 ` | 1 | `ps2-core` | the EE cycle that the machine has reached, the processor slice length, and active flags for the IOP and VU0/VU1 micro mode |
 | 2 | `EE  ` | 1 | `ps2-ee` | its time, PC, delay-slot state, 32 128-bit GPRs, `HI`/`LO`/`HI1`/`LO1`/`SA`, COP0 registers, 48-entry TLB and timer, COP1 registers and FPU state, and visible I-Cache and D-Cache state |
 | 3 | `EBUS` | 1 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, the raised lines, the DMAC's registers, its ten channels' registers and in-flight transfer state, the four timers' registers, and the PAL/NTSC flag |
 | 4 | `VU  ` | 1 | `ps2-vu` | VU0's and VU1's unit ID, time, code and data memory, `vf00..vf31`, `vi00..vi15`, `ACC`, `Q`, `P`, `I`, `R`, `TPC`, `CMSAR0`, MAC/CLIP/Status flags, execution/delay-slot/interlock flags, FMAC/FDIV/EFU/XGKICK pipelines, external signals, raised IRQs and slice length |

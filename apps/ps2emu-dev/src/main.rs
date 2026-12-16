@@ -1,4 +1,4 @@
-//! Runs `ps2emu-core` without a window, for developers: sideloads an ELF32
+//! Runs `ps2-core` without a window, for developers: sideloads an ELF32
 //! little-endian MIPS executable straight into EE main RAM (no BIOS needed),
 //! runs the core headless for N frames or until a target PC, and implements the
 //! `run`, `verify`, `core`, and `reload` commands that forge's `tools/builds.py`
@@ -13,11 +13,11 @@ use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use ps2_types::Cycle;
-use ps2emu_core::elf;
-use ps2emu_core::{
+use ps2_core::elf;
+use ps2_core::{
     DEFAULT_SIDELOAD_SP, Machine, PowerOn, RunSummary, Settings, StopReason, VideoStandard,
 };
+use ps2_types::Cycle;
 
 const DEFAULT_FRAMES: usize = 60;
 const DEFAULT_UNTIL_PC_FRAMES: usize = 600;

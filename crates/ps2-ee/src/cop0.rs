@@ -502,7 +502,7 @@ pub struct Cop0 {
     /// `$30` - `ErrorEPC`.
     pub error_epc: u32,
     /// External `CPCOND0` condition signal tested by `BC0F`/`BC0T`/`BC0FL`/`BC0TL`.
-    /// Driven by `ps2emu-core` from the DMAC's `D_PCR`/`D_STAT` condition
+    /// Driven by `ps2-core` from the DMAC's `D_PCR`/`D_STAT` condition
     /// (`((~D_PCR[9:0] | D_STAT[9:0]) & 0x3FF) == 0x3FF`; ps2tek, "DMAC I/O",
     /// `docs/hw/bus.md`).
     pub cpcond0: bool,

@@ -1,5 +1,5 @@
 [package]
-name = "ps2emu-core"
+name = "ps2-core"
 description = "The PlayStation 2 as a library: a core that any front end can be built on."
 version.workspace = true
 edition.workspace = true
@@ -13,7 +13,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+forge-disc.workspace = true
 forge-state.workspace = true
+sha1.workspace = true
 ps2-types.workspace = true
 ps2-ee.workspace = true
 ps2-bus.workspace = true

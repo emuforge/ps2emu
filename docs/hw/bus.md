@@ -9,12 +9,12 @@ Emotion Engine to every other device. Crate: `ps2-bus`; the map and the traits a
 |---|---|---|---|
 | 00000000h | 32 MB | main RAM | `ps2-bus` |
 | 10000000h | 64 KB | the I/O registers (below) | each device |
-| 11000000h | 4 KB | VU0's code memory | `ps2-vu`, routed by `ps2emu-core` |
-| 11004000h | 4 KB | VU0's data memory | `ps2-vu`, routed by `ps2emu-core` |
-| 11008000h | 16 KB | VU1's code memory | `ps2-vu`, routed by `ps2emu-core` |
-| 1100C000h | 16 KB | VU1's data memory | `ps2-vu`, routed by `ps2emu-core` |
-| 12000000h | 8 KB | the GS's privileged registers | `ps2-gs`, routed by `ps2emu-core` |
-| 1C000000h | 2 MB | the I/O processor's RAM | `ps2-iop`, routed by `ps2emu-core` |
+| 11000000h | 4 KB | VU0's code memory | `ps2-vu`, routed by `ps2-core` |
+| 11004000h | 4 KB | VU0's data memory | `ps2-vu`, routed by `ps2-core` |
+| 11008000h | 16 KB | VU1's code memory | `ps2-vu`, routed by `ps2-core` |
+| 1100C000h | 16 KB | VU1's data memory | `ps2-vu`, routed by `ps2-core` |
+| 12000000h | 8 KB | the GS's privileged registers | `ps2-gs`, routed by `ps2-core` |
+| 1C000000h | 2 MB | the I/O processor's RAM | `ps2-iop`, routed by `ps2-core` |
 | 1FC00000h | 4 MB | the BIOS ROM | `ps2-bus`, holding `ps2-bios` |
 
 The I/O registers, as offsets from 10000000h: the timers at 0000h, 0800h, 1000h and 1800h; the IPU at 2000h;

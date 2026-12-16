@@ -233,6 +233,18 @@ fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
 /// Parses and validates an ELF32 little-endian MIPS executable without copying
 /// its segments yet.
 ///
+/// Alias for [`parse`] matching the canonical title identity contract.
+///
+/// # Errors
+/// Returns an [`ElfError`] if the image fails header, bounds, alignment, or EE
+/// main RAM checks.
+pub fn parse_elf(bytes: &[u8]) -> Result<ElfImage, ElfError> {
+    parse(bytes)
+}
+
+/// Parses and validates an ELF32 little-endian MIPS executable without copying
+/// its segments yet.
+///
 /// # Errors
 /// Returns an [`ElfError`] if the image fails header, bounds, alignment, or EE
 /// main RAM checks.

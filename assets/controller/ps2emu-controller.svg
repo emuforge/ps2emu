@@ -1,0 +1,185 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 260" aria-label="ps2emu controller">
+  <defs>
+    <linearGradient id="body-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#353F52"/>
+      <stop offset="48%" stop-color="#242C3A"/>
+      <stop offset="100%" stop-color="#191F2A"/>
+    </linearGradient>
+    <linearGradient id="shoulder-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3E495E"/>
+      <stop offset="100%" stop-color="#1F2634"/>
+    </linearGradient>
+    <linearGradient id="trigger-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#303A4D"/>
+      <stop offset="100%" stop-color="#181E29"/>
+    </linearGradient>
+    <linearGradient id="island-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1B212D"/>
+      <stop offset="100%" stop-color="#283142"/>
+    </linearGradient>
+    <linearGradient id="well-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0E131C"/>
+      <stop offset="100%" stop-color="#1C2432"/>
+    </linearGradient>
+    <linearGradient id="btn-cap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3B465B"/>
+      <stop offset="100%" stop-color="#1C222E"/>
+    </linearGradient>
+    <linearGradient id="dpad-key" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#364155"/>
+      <stop offset="100%" stop-color="#1B212D"/>
+    </linearGradient>
+    <linearGradient id="stick-cap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3D485D"/>
+      <stop offset="55%" stop-color="#252D3C"/>
+      <stop offset="100%" stop-color="#181E29"/>
+    </linearGradient>
+  </defs>
+
+  <!-- L2 / R2 Rear Trigger Ledges -->
+  <g id="triggers">
+    <path d="M 79 38 L 79 25 Q 79 20 84 20 L 116 20 Q 121 20 121 25 L 121 38 Z"
+          fill="url(#trigger-fill)" stroke="#94A3B8" stroke-width="1.8" stroke-linejoin="round"/>
+    <line x1="87" y1="25.5" x2="113" y2="25.5" stroke="#64748B" stroke-width="1.3" stroke-linecap="round"/>
+
+    <path d="M 279 38 L 279 25 Q 279 20 284 20 L 316 20 Q 321 20 321 25 L 321 38 Z"
+          fill="url(#trigger-fill)" stroke="#94A3B8" stroke-width="1.8" stroke-linejoin="round"/>
+    <line x1="287" y1="25.5" x2="313" y2="25.5" stroke="#64748B" stroke-width="1.3" stroke-linecap="round"/>
+  </g>
+
+  <!-- L1 / R1 Front Shoulder Bumpers (tucked cleanly into top dome) -->
+  <g id="shoulders">
+    <path d="M 69 57 L 69 49 Q 69 38 82 37 L 118 37 Q 131 38 131 49 L 131 57 Z"
+          fill="url(#shoulder-fill)" stroke="#CBD5E1" stroke-width="1.8" stroke-linejoin="round"/>
+    <path d="M 76 42.5 Q 100 40.5 124 42.5"
+          fill="none" stroke="#64748B" stroke-width="1.1" stroke-linecap="round"/>
+
+    <path d="M 269 57 L 269 49 Q 269 38 282 37 L 318 37 Q 331 38 331 49 L 331 57 Z"
+          fill="url(#shoulder-fill)" stroke="#CBD5E1" stroke-width="1.8" stroke-linejoin="round"/>
+    <path d="M 276 42.5 Q 300 40.5 324 42.5"
+          fill="none" stroke="#64748B" stroke-width="1.1" stroke-linecap="round"/>
+  </g>
+
+  <!-- Top Cord Strain-Relief Collar -->
+  <path d="M 192 59 L 193 52.5 Q 200 50.5 207 52.5 L 208 59 Z"
+        fill="#1E2532" stroke="#94A3B8" stroke-width="1.6" stroke-linejoin="round"/>
+
+  <!-- Main Controller Body Silhouette -->
+  <path id="shell"
+        d="M 146 58
+           L 254 58
+           C 272 51, 290 49, 308 52
+           C 336 56, 353 76, 357 108
+           C 361 136, 374 184, 370 216
+           C 367 236, 355 245, 340 245
+           C 324 245, 313 234, 303 214
+           C 295 198, 289 185, 282 182
+           C 278 180, 276 184, 273 188
+           C 267 196, 258 200, 248 200
+           C 232 200, 220 193, 215 182
+           C 208 184, 192 184, 185 182
+           C 180 193, 168 200, 152 200
+           C 142 200, 133 196, 127 188
+           C 124 184, 122 180, 118 182
+           C 111 185, 105 198, 97 214
+           C 87 234, 76 245, 60 245
+           C 45 245, 33 236, 30 216
+           C 26 184, 39 136, 43 108
+           C 47 76, 64 56, 92 52
+           C 110 49, 128 51, 146 58 Z"
+        fill="url(#body-fill)" stroke="#94A3B8" stroke-width="2.2" stroke-linejoin="round"/>
+
+  <!-- Subtle Inner Shell Contours (Grip Sculpting & Top Bridge Line) -->
+  <path d="M 52 150 C 44 178, 41 206, 46 226 C 49 234, 55 237, 62 237"
+        fill="none" stroke="#475569" stroke-width="1.3" stroke-linecap="round"/>
+  <path d="M 348 150 C 356 178, 359 206, 354 226 C 351 234, 345 237, 338 237"
+        fill="none" stroke="#475569" stroke-width="1.3" stroke-linecap="round"/>
+  <path d="M 150 64.5 L 250 64.5"
+        fill="none" stroke="#475569" stroke-width="1.2" stroke-linecap="round"/>
+
+  <!-- Left Circular Island (Split 4-Way D-Pad Housing) -->
+  <g id="dpad-island">
+    <circle cx="100" cy="108" r="39" fill="url(#island-fill)" stroke="#94A3B8" stroke-width="1.6"/>
+    <circle cx="100" cy="108" r="34" fill="#141923" stroke="#334155" stroke-width="1.1"/>
+    <circle cx="100" cy="108" r="5.5" fill="#1C2330" stroke="#475569" stroke-width="1.0"/>
+
+    <!-- D-Pad Up -->
+    <path d="M 92 79 Q 92 77 94 77 L 106 77 Q 108 77 108 79 L 108 93 L 100 100 L 92 93 Z"
+          fill="url(#dpad-key)" stroke="#CBD5E1" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="100,82 96.5,87.5 103.5,87.5" fill="#64748B"/>
+
+    <!-- D-Pad Down -->
+    <path d="M 92 137 Q 92 139 94 139 L 106 139 Q 108 139 108 137 L 108 123 L 100 116 L 92 123 Z"
+          fill="url(#dpad-key)" stroke="#CBD5E1" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="100,134 96.5,128.5 103.5,128.5" fill="#64748B"/>
+
+    <!-- D-Pad Left -->
+    <path d="M 71 100 Q 69 100 69 102 L 69 114 Q 69 116 71 116 L 85 116 L 92 108 L 85 100 Z"
+          fill="url(#dpad-key)" stroke="#CBD5E1" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="74,108 79.5,104.5 79.5,111.5" fill="#64748B"/>
+
+    <!-- D-Pad Right -->
+    <path d="M 129 100 Q 131 100 131 102 L 131 114 Q 131 116 129 116 L 115 116 L 108 108 L 115 100 Z"
+          fill="url(#dpad-key)" stroke="#CBD5E1" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="126,108 120.5,104.5 120.5,111.5" fill="#64748B"/>
+  </g>
+
+  <!-- Right Circular Island (4 Diamond Face Buttons, Clean Brand-Free Accents) -->
+  <g id="face-island">
+    <circle cx="300" cy="108" r="39" fill="url(#island-fill)" stroke="#94A3B8" stroke-width="1.6"/>
+    <circle cx="300" cy="108" r="34" fill="#141923" stroke="#334155" stroke-width="1.1"/>
+
+    <!-- North button (Triangle slot) -->
+    <circle cx="300" cy="87" r="11" fill="url(#btn-cap)" stroke="#CBD5E1" stroke-width="1.5"/>
+    <circle cx="300" cy="87" r="7.2" fill="none" stroke="#4C9A8A" stroke-width="1.8"/>
+
+    <!-- East button (Circle slot) -->
+    <circle cx="321" cy="108" r="11" fill="url(#btn-cap)" stroke="#CBD5E1" stroke-width="1.5"/>
+    <circle cx="321" cy="108" r="7.2" fill="none" stroke="#B5656A" stroke-width="1.8"/>
+
+    <!-- South button (Cross slot) -->
+    <circle cx="300" cy="129" r="11" fill="url(#btn-cap)" stroke="#CBD5E1" stroke-width="1.5"/>
+    <circle cx="300" cy="129" r="7.2" fill="none" stroke="#5B84B8" stroke-width="1.8"/>
+
+    <!-- West button (Square slot) -->
+    <circle cx="279" cy="108" r="11" fill="url(#btn-cap)" stroke="#CBD5E1" stroke-width="1.5"/>
+    <circle cx="279" cy="108" r="7.2" fill="none" stroke="#9676B0" stroke-width="1.8"/>
+  </g>
+
+  <!-- Center Cluster (Select, Start, Analog Indicator Button + LED) -->
+  <g id="center-cluster">
+    <rect x="160" y="94" width="80" height="41" rx="8" fill="#171D27" stroke="#334155" stroke-width="1.2"/>
+
+    <!-- Select (horizontal rectangle) -->
+    <rect x="167" y="100.5" width="18" height="9" rx="2.2"
+          fill="url(#btn-cap)" stroke="#CBD5E1" stroke-width="1.5"/>
+
+    <!-- Start (right-pointing triangle) -->
+    <path d="M 215 101 Q 215 99.5 216.6 100.1 L 232 104.2 Q 233.6 105 232 105.8 L 216.6 109.9 Q 215 110.5 215 109 Z"
+          fill="url(#btn-cap)" stroke="#CBD5E1" stroke-width="1.5" stroke-linejoin="round"/>
+
+    <!-- Analog Mode LED Indicator -->
+    <circle cx="200" cy="113" r="2.4" fill="#B94A4A" stroke="#0F141E" stroke-width="1.0"/>
+
+    <!-- Analog Mode Button -->
+    <rect x="192" y="121" width="16" height="7.5" rx="3.2"
+          fill="#262F3E" stroke="#94A3B8" stroke-width="1.3"/>
+  </g>
+
+  <!-- Twin Lower Analog Stick Wells & Caps -->
+  <g id="analog-sticks">
+    <!-- Left Stick Pod -->
+    <circle cx="152" cy="166" r="30" fill="url(#island-fill)" stroke="#94A3B8" stroke-width="1.6"/>
+    <circle cx="152" cy="166" r="24" fill="url(#well-fill)" stroke="#334155" stroke-width="1.2"/>
+    <circle cx="152" cy="166" r="17" fill="url(#stick-cap)" stroke="#CBD5E1" stroke-width="1.7"/>
+    <circle cx="152" cy="166" r="11.5" fill="none" stroke="#64748B" stroke-width="1.2"/>
+    <circle cx="152" cy="166" r="4.5" fill="#1D2431" stroke="#475569" stroke-width="1.0"/>
+
+    <!-- Right Stick Pod -->
+    <circle cx="248" cy="166" r="30" fill="url(#island-fill)" stroke="#94A3B8" stroke-width="1.6"/>
+    <circle cx="248" cy="166" r="24" fill="url(#well-fill)" stroke="#334155" stroke-width="1.2"/>
+    <circle cx="248" cy="166" r="17" fill="url(#stick-cap)" stroke="#CBD5E1" stroke-width="1.7"/>
+    <circle cx="248" cy="166" r="11.5" fill="none" stroke="#64748B" stroke-width="1.2"/>
+    <circle cx="248" cy="166" r="4.5" fill="#1D2431" stroke="#475569" stroke-width="1.0"/>
+  </g>
+</svg>

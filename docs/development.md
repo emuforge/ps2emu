@@ -2,7 +2,7 @@
 
 You need the Rust toolchain that `rust-toolchain.toml` names.
 
-```
+```text
 cargo build --release
 cargo test --workspace
 tools/check.sh          # everything CI runs; before every push
@@ -11,23 +11,36 @@ tools/check.sh clippy   # only one of its parts: format, clippy, tests, licenses
 
 `tools/check.sh` also needs two tools:
 
-```
+```text
 cargo install --locked cargo-deny
 cargo install --locked --git https://github.com/emuforge/forge forge-docs
 ```
 
 ## Playing
 
-The standalone app (`apps/ps2emu`) and `forge-c` shared library (`apps/ps2emu-core`) are not built
-yet.
+Build and run the standalone app (`apps/ps2emu`) with a PlayStation 2 disc image (`.iso`, `.cue`,
+`.chd`) or `.elf` executable (or omit `GAME` to open the file picker):
+
+```text
+cargo run --release -p ps2emu -- path/to/game.iso
+```
+
+Build the pure `forge-c` v0.2 live core shared library (`apps/ps2emu-core`, outputting
+`libps2emu_core.so`, `libps2emu_core.dylib`, or `ps2emu_core.dll` under `target/release/`):
+
+```text
+cargo build --release -p ps2emu-core
+```
+
+See [Using ps2emu](using.md) for all standalone CLI flags, controls, settings, and `forge-c` host
+integration details.
 
 ## Without a window (`ps2emu-dev`)
 
 `apps/ps2emu-dev` sideloads an ELF32 little-endian MIPS executable straight into EE main RAM (no
-BIOS needed) and runs `ps2emu-core` headless. It exits with status `3` when the core refuses the
-ELF.
+BIOS needed) and runs `ps2-core` headless. It exits with status `3` when the core refuses the ELF.
 
-```
+```text
 ps2emu-dev run GAME.elf [--frames N] [--until-pc HEX | --stop-pc HEX] [--max-cycles N | --cycles N]
                         [--pal] [--headless] [--times N] [--ram-fill BYTE] [--seed N]
                         [--sp HEX] [--regs] [--dump-addr HEX:LEN] [--kputchar]
@@ -61,12 +74,13 @@ reading or disassembling it ([the BIOS](hw/bios.md),
 [the harness's firmware guide](https://github.com/emuforge/harness/blob/main/guides/firmware.md)),
 `apps/ps2emu-dev` has an opt-in `firmware` Cargo feature that is **off by default**:
 
-```
+```text
 cargo run -p ps2emu-dev --features firmware -- compare GAME.elf --firmware PATH [--frames N] [--detail N] [--only HEX]
 ```
 
 - The `firmware` feature lives strictly on `apps/ps2emu-dev` and is never enabled in the standard
-  build, `ps2emu-core`, CI, or any published binary.
+  build, `ps2-core`, `apps/ps2emu`, `apps/ps2emu-core`, `apps/ps2emu-lab`, CI, or any published
+  binary.
 - Measured commands (`run`, `verify`, `core`, `reload`) refuse to start when `ps2emu-dev` is built
   with `--features firmware`. Published or measured results never come from this build.
 - No dump hash, name, path, or byte is stored in this repository; `--firmware` checks only 4 MB
@@ -74,7 +88,32 @@ cargo run -p ps2emu-dev --features firmware -- compare GAME.elf --firmware PATH 
 
 ## The lab (`ps2emu-lab`)
 
-`apps/ps2emu-lab` is not built yet.
+`apps/ps2emu-lab` is the unattended batch runner and interactive session tool built on `forge-lab`
+and `ps2-core`. It reads disc images and ELFs strictly read-only and refuses titles listed on the
+`forge-lab` block list.
+
+```text
+ps2emu-lab identify GAME|FOLDER...
+ps2emu-lab sweep GAME|FOLDER... [--jobs N] [--seconds N] [--again OUTCOME] [--out DIR]
+ps2emu-lab summary [--out DIR]
+ps2emu-lab pack FOLDER --database DIR [--out DIR]
+ps2emu-lab serve GAME [--out DIR]
+ps2emu-lab ask SOCKET COMMAND...
+ps2emu-lab reload GAME [--seconds N]
+```
+
+- `identify` prints canonical title identity (`ps2_core::identify::identify_path`: lowercase serial
+  for retail PS2 discs, `BOOT2` SHA-1 for homebrew discs, or raw ELF SHA-1) for one or more files or
+  folders.
+- `sweep` runs each discovered title in an isolated per-title subprocess with wall-clock timeout,
+  records up to two representative JPEG frames and peak audio level, and writes run records under
+  `--out`. Use `--again OUTCOME` to re-run only titles matching a prior outcome.
+- `summary` groups recorded sweep outcomes and failure signatures (`forge_lab::report::signature`).
+- `pack` validates sweep output against `DIR/titles.json` and writes a compatibility database batch
+  (`forge_lab::batch::write`); it refuses builds stamped `-dirty` by `build.rs`.
+- `serve` starts an interactive Unix-socket session for `GAME`, and `ask` sends commands (`press`,
+  `wait`, `settle`, `save`, `load`, `mark`, `prove`, `quit`) to that socket.
+- `reload` runs a headless savestate round-trip determinism check for `GAME`.
 
 ## This documentation
 

@@ -1,0 +1,195 @@
+version = 1
+emulator = "ps2emu"
+viewbox = [400, 260]
+
+[[control]]
+id = "up"
+label = "D-Pad Up"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.2500
+y = 0.3404
+w = 0.0400
+h = 0.0885
+analog = true
+
+[[control]]
+id = "down"
+label = "D-Pad Down"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.2500
+y = 0.4904
+w = 0.0400
+h = 0.0885
+analog = true
+
+[[control]]
+id = "left"
+label = "D-Pad Left"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.2013
+y = 0.4154
+w = 0.0575
+h = 0.0615
+analog = true
+
+[[control]]
+id = "right"
+label = "D-Pad Right"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.2988
+y = 0.4154
+w = 0.0575
+h = 0.0615
+analog = true
+
+[[control]]
+id = "cross"
+label = "Cross"
+group = "face"
+shape = "circle"
+x = 0.7500
+y = 0.4962
+r = 0.0275
+analog = true
+
+[[control]]
+id = "circle"
+label = "Circle"
+group = "face"
+shape = "circle"
+x = 0.8025
+y = 0.4154
+r = 0.0275
+analog = true
+
+[[control]]
+id = "square"
+label = "Square"
+group = "face"
+shape = "circle"
+x = 0.6975
+y = 0.4154
+r = 0.0275
+analog = true
+
+[[control]]
+id = "triangle"
+label = "Triangle"
+group = "face"
+shape = "circle"
+x = 0.7500
+y = 0.3346
+r = 0.0275
+analog = true
+
+[[control]]
+id = "l1"
+label = "L1"
+group = "shoulder"
+shape = "pill"
+x = 0.2500
+y = 0.1692
+w = 0.1550
+h = 0.0538
+analog = true
+
+[[control]]
+id = "r1"
+label = "R1"
+group = "shoulder"
+shape = "pill"
+x = 0.7500
+y = 0.1692
+w = 0.1550
+h = 0.0538
+analog = true
+
+[[control]]
+id = "l2"
+label = "L2"
+group = "trigger"
+shape = "trigger"
+x = 0.2500
+y = 0.1077
+w = 0.1050
+h = 0.0577
+analog = true
+
+[[control]]
+id = "r2"
+label = "R2"
+group = "trigger"
+shape = "trigger"
+x = 0.7500
+y = 0.1077
+w = 0.1050
+h = 0.0577
+analog = true
+
+[[control]]
+id = "l3"
+label = "L3"
+group = "left_stick"
+shape = "stick"
+x = 0.3800
+y = 0.6385
+r = 0.0425
+analog = false
+
+[[control]]
+id = "r3"
+label = "R3"
+group = "right_stick"
+shape = "stick"
+x = 0.6200
+y = 0.6385
+r = 0.0425
+analog = false
+
+[[control]]
+id = "select"
+label = "Select"
+group = "center"
+shape = "rect"
+x = 0.4400
+y = 0.4038
+w = 0.0450
+h = 0.0346
+analog = false
+
+[[control]]
+id = "start"
+label = "Start"
+group = "center"
+shape = "rect"
+x = 0.5600
+y = 0.4038
+w = 0.0450
+h = 0.0385
+analog = false
+
+[[stick]]
+id = "left"
+label = "Left Stick"
+x_axis = ["left_stick_left", "left_stick_right"]
+y_axis = ["left_stick_down", "left_stick_up"]
+press = "l3"
+x = 0.3800
+y = 0.6385
+r = 0.0600
+gate = "circle"
+
+[[stick]]
+id = "right"
+label = "Right Stick"
+x_axis = ["right_stick_left", "right_stick_right"]
+y_axis = ["right_stick_down", "right_stick_up"]
+press = "r3"
+x = 0.6200
+y = 0.6385
+r = 0.0600
+gate = "circle"

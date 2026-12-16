@@ -139,6 +139,11 @@ pub struct Pad {
     pub rumble_map: [u8; 6],
     /// Current controller inputs.
     pub input: PadInput,
+    /// Transient motor actuation levels captured from `42h Read Data` via `rumble_map`:
+    /// `motors[0]` is the small / high-frequency motor (`0x00` off, `0xFF` on) and `motors[1]` is
+    /// the large / low-frequency motor (`0x00..=0xFF`). Skipped in savestates so the pinned `SIO2`
+    /// layout is unchanged and loading a savestate never leaves host motors running.
+    pub motors: [u8; 2],
 }
 
 impl Default for Pad {
@@ -151,11 +156,15 @@ impl Default for Pad {
             button_mask: [0xFF, 0xFF, 0x03],
             rumble_map: [0xFF; 6],
             input: PadInput::default(),
+            motors: [0, 0],
         }
     }
 }
 
-state_struct!(Pad { connected, kind, mode, config_mode, button_mask, rumble_map, input });
+state_struct!(
+    Pad { connected, kind, mode, config_mode, button_mask, rumble_map, input }
+    skip { motors }
+);
 
 impl Pad {
     /// Creates a connected DualShock 2 controller in default digital mode.
@@ -164,12 +173,36 @@ impl Pad {
         Self { connected: true, ..Self::default() }
     }
 
+    /// Connects or disconnects this controller, resetting transient rumble motors when unplugged.
+    pub fn set_connected(&mut self, connected: bool) {
+        self.connected = connected;
+        if !connected {
+            self.motors = [0, 0];
+        }
+    }
+
+    /// Returns the current rumble motor strengths as `[large_low, small_high]` in `0.0..=1.0`
+    /// for `forge-app`'s `Console::motors`. Returns `[0.0, 0.0]` when disconnected.
+    #[must_use]
+    pub fn motors_normalized(&self) -> [f32; 2] {
+        if !self.connected {
+            return [0.0, 0.0];
+        }
+        let large_low = f32::from(self.motors[1]) / 255.0;
+        let small_high = if self.motors[0] != 0 { 1.0 } else { 0.0 };
+        [large_low, small_high]
+    }
+
     /// Processes one SIO2 command frame `cmd` (starting with peripheral byte `0x01`) and writes
     /// the reply bytes into `out`, returning the number of reply bytes written.
     ///
     /// Returns `0` when the controller is disconnected. Allocates no heap memory.
     pub fn execute(&mut self, cmd: &[u8], out: &mut [u8]) -> usize {
-        if !self.connected || cmd.len() < 3 || out.len() < cmd.len() {
+        if !self.connected {
+            self.motors = [0, 0];
+            return 0;
+        }
+        if cmd.len() < 3 || out.len() < cmd.len() {
             return 0;
         }
         let len = cmd.len();
@@ -206,6 +239,7 @@ impl Pad {
             // 42h - Read Data.
             0x42 => {
                 out[1] = if self.config_mode { 0xF3 } else { self.mode.id_byte() };
+                self.apply_rumble(&cmd[3..len]);
                 self.write_poll_data(&mut out[3..len], true);
             }
             // 43h - Enter/Exit Config Mode.
@@ -267,6 +301,12 @@ impl Pad {
                 copy_payload(&mut out[3..len], &old);
                 if len >= 9 {
                     self.rumble_map.copy_from_slice(&cmd[3..9]);
+                    if !self.rumble_map.contains(&0x00) {
+                        self.motors[0] = 0;
+                    }
+                    if !self.rumble_map.contains(&0x01) {
+                        self.motors[1] = 0;
+                    }
                 }
             }
             // 4Fh - Configure Poll Response Mask (referenced by ps2tek under 41h; exact reply
@@ -287,6 +327,21 @@ impl Pad {
             }
         }
         len
+    }
+
+    fn apply_rumble(&mut self, data: &[u8]) {
+        for (i, &mapping) in self.rumble_map.iter().enumerate() {
+            let Some(&value) = data.get(i) else {
+                break;
+            };
+            match mapping {
+                // Motor 0: small / high-frequency motor (on/off).
+                0x00 => self.motors[0] = if value != 0 { 0xFF } else { 0x00 },
+                // Motor 1: large / low-frequency motor (0x00..=0xFF).
+                0x01 => self.motors[1] = value,
+                _ => {}
+            }
+        }
     }
 
     fn write_poll_data(&self, dst: &mut [u8], include_pressures: bool) {
@@ -315,4 +370,92 @@ impl Pad {
 fn copy_payload(dst: &mut [u8], src: &[u8]) {
     let n = dst.len().min(src.len());
     dst[..n].copy_from_slice(&src[..n]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send(pad: &mut Pad, cmd: &[u8]) -> Vec<u8> {
+        let mut out = vec![0xFF; cmd.len()];
+        let n = pad.execute(cmd, &mut out);
+        out.truncate(n);
+        out
+    }
+
+    #[test]
+    fn rumble_motors_stay_zero_until_4dh_maps_them() {
+        let mut pad = Pad::dualshock2();
+        assert_eq!(pad.motors, [0, 0]);
+        assert_eq!(pad.motors_normalized(), [0.0, 0.0]);
+
+        // Default rumble_map is [0xFF; 6], so non-zero bytes in 42h do not drive motors.
+        let reply = send(&mut pad, &[0x01, 0x42, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(reply.len(), 9);
+        assert_eq!(pad.motors, [0, 0]);
+        assert_eq!(pad.motors_normalized(), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn rumble_4dh_and_42h_drive_both_motors_and_normalize() {
+        let mut pad = Pad::dualshock2();
+
+        // Enter config mode (43h), map motor 0 (small/high) to byte 0 and motor 1 (large/low) to
+        // byte 1 via 4Dh, then exit config mode.
+        let _ = send(&mut pad, &[0x01, 0x43, 0x00, 0x01, 0x00]);
+        let r4d = send(&mut pad, &[0x01, 0x4D, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(&r4d[3..9], &[0xFF; 6]);
+        let _ = send(&mut pad, &[0x01, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+        // Drive small motor on (0x01) and large motor at half strength (0x80).
+        let _ = send(&mut pad, &[0x01, 0x42, 0x00, 0x01, 0x80, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(pad.motors, [0xFF, 0x80]);
+        let norm = pad.motors_normalized();
+        assert!((norm[0] - (128.0 / 255.0)).abs() < 1e-6);
+        assert!((norm[1] - 1.0).abs() < 1e-6);
+
+        // Turn small motor off, drive large motor to full (0xFF).
+        let _ = send(&mut pad, &[0x01, 0x42, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(pad.motors, [0x00, 0xFF]);
+        assert_eq!(pad.motors_normalized(), [1.0, 0.0]);
+
+        // Stop both motors.
+        let _ = send(&mut pad, &[0x01, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(pad.motors, [0, 0]);
+        assert_eq!(pad.motors_normalized(), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn rumble_4dh_custom_slot_mapping_unmapping_and_disconnect_reset() {
+        let mut pad = Pad::dualshock2();
+
+        // Map large motor (0x01) to slot 1 and small motor (0x00) to slot 3.
+        let _ = send(&mut pad, &[0x01, 0x43, 0x00, 0x01, 0x00]);
+        let _ = send(&mut pad, &[0x01, 0x4D, 0x00, 0xFF, 0x01, 0xFF, 0x00, 0xFF, 0xFF]);
+        let _ = send(&mut pad, &[0x01, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+        let _ = send(&mut pad, &[0x01, 0x42, 0x00, 0x99, 0x40, 0x88, 0x01, 0x00, 0x00]);
+        assert_eq!(pad.motors, [0xFF, 0x40]);
+
+        // Unmapping via 4Dh clears motors immediately.
+        let _ = send(&mut pad, &[0x01, 0x43, 0x00, 0x01, 0x00]);
+        let _ = send(&mut pad, &[0x01, 0x4D, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(pad.motors, [0, 0]);
+
+        // Re-enable, activate, then disconnect via set_connected(false).
+        let _ = send(&mut pad, &[0x01, 0x4D, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let _ = send(&mut pad, &[0x01, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let _ = send(&mut pad, &[0x01, 0x42, 0x00, 0xFF, 0xC0, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(pad.motors, [0xFF, 0xC0]);
+
+        pad.set_connected(false);
+        assert_eq!(pad.motors, [0, 0]);
+        assert_eq!(pad.motors_normalized(), [0.0, 0.0]);
+
+        // Even if connected is cleared directly, motors_normalized reports zero and execute clears.
+        pad.motors = [0xFF, 0x80];
+        assert_eq!(pad.motors_normalized(), [0.0, 0.0]);
+        assert_eq!(send(&mut pad, &[0x01, 0x42, 0x00, 0x01, 0xFF]).len(), 0);
+        assert_eq!(pad.motors, [0, 0]);
+    }
 }

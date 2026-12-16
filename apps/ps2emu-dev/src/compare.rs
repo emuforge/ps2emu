@@ -12,8 +12,8 @@ use std::sync::Arc;
 use forge_firmware::{Call, Memory, Options as CompareOptions, Register, Watched, Write};
 use ps2_bios::BiosBuild;
 use ps2_bios::romdir::{ROM_LEN, validate_rom_structure};
-use ps2emu_core::elf;
-use ps2emu_core::{
+use ps2_core::elf;
+use ps2_core::{
     IOP_RAM_LEN, LoadedElf, Machine, MachineObserver, Settings, StepObserver, ee_status as status,
 };
 
