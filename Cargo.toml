@@ -17,17 +17,13 @@ publish = false
 
 [workspace.dependencies]
 # What every emuforge emulator shares, pinned to one commit of emuforge/forge.
-# Local paths while the forge-r3000, forge-disc DVD/UDF, and forge-firmware
-# Watched::returned change-shared commits remain local
-# (guides/playbooks/change-shared.md); switch to git + rev matching
-# forge-state and drop [patch] once pushed to emuforge/forge.
-forge-app = { path = "../forge/crates/forge-app" }
-forge-c = { path = "../forge/crates/forge-c" }
-forge-disc = { path = "../forge/crates/forge-disc" }
-forge-firmware = { path = "../forge/crates/forge-firmware" }
-forge-lab = { path = "../forge" }
-forge-r3000 = { path = "../forge/crates/forge-r3000" }
-forge-state = { git = "https://github.com/emuforge/forge", rev = "1c1def12f3047ab312e722f86f7682455c9c19b5" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
+forge-firmware = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
+forge-lab = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
+forge-r3000 = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
 jpeg-encoder = "0.7"
 sha1 = "0.10"
 ps2-types = { path = "crates/ps2-types" }
@@ -61,8 +57,3 @@ opt-level = 1
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
-
-# Keep forge-state on the same local forge crate instance as forge-r3000 while
-# the forge-r3000 and forge-disc change-shared commits remain local.
-[patch."https://github.com/emuforge/forge"]
-forge-state = { path = "../forge/crates/forge-state" }
