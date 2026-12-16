@@ -18,21 +18,45 @@ cargo install --locked --git https://github.com/emuforge/forge forge-docs
 
 ## Playing
 
-Document how to run `target/release/ps2emu` with a game file, its default controls, any console
-settings in the menu, and how to build `ps2emu-libretro` and `ps2emu-wasm` once those crates exist.
+The standalone app (`apps/ps2emu`) and `forge-c` shared library (`apps/ps2emu-core`) are not built
+yet.
 
 ## Without a window (`ps2emu-dev`)
 
-Document only the subcommands, flags, and Cargo features that `ps2emu-dev` actually implements
-(`run`, `core`, `verify`, `reload`, `shot`, and comparing two builds with `forge`'s
-`tools/builds.py`). If this console has a BIOS, boot ROM, or firmware replacement and `ps2emu-dev`
-implements the opt-in `firmware` Cargo feature (`--features firmware` with `compare`), document
-that here per [the harness's firmware rules](https://github.com/emuforge/harness/blob/main/guides/firmware.md).
+`apps/ps2emu-dev` sideloads an ELF32 little-endian MIPS executable straight into EE main RAM (no
+BIOS needed) and runs `ps2emu-core` headless. It exits with status `3` when the core refuses the
+ELF.
+
+```
+ps2emu-dev run GAME.elf [--frames N] [--until-pc HEX | --stop-pc HEX] [--max-cycles N | --cycles N]
+                        [--pal] [--headless] [--times N] [--ram-fill BYTE] [--seed N]
+                        [--sp HEX] [--regs] [--dump-addr HEX:LEN] [--kputchar]
+ps2emu-dev verify GAME.elf --out FILE [--frames N] [--pal] [--ram-fill BYTE] [--seed N] [--sp HEX]
+ps2emu-dev core GAME.elf --out FILE [--frames N] [--pal] [--headless] [--ram-fill BYTE] [--seed N] [--sp HEX]
+ps2emu-dev reload GAME.elf [--frames N] [--pal] [--ram-fill BYTE] [--seed N] [--sp HEX]
+ps2emu-dev info GAME.elf
+```
+
+- `run` runs the core headless and prints a final JSON line per repetition with `frames`, `cycles`,
+  `pc`, `stop` (`frames`, `cycles` or `pc`), `us` (CPU microseconds per frame) and `ram` (16-hex
+  hash of EE main RAM). When `--until-pc HEX` (or `--stop-pc HEX`) is given and the target PC is
+  not reached within the frame or cycle budget, it exits with status `1`. Optional `--regs`,
+  `--dump-addr HEX:LEN` and `--kputchar` diagnostics write to stderr so the last stdout line stays
+  parseable JSON.
+- `verify` writes 32 bytes per frame (four little-endian 64-bit hashes: memory, picture, sound,
+  state) to `--out`.
+- `core` writes 8 bytes per frame (little-endian 64-bit hash of program-visible memory and state) to
+  `--out`. Output with `--headless` matches output without it.
+- `reload` runs two consoles, periodically saves state from one, advances the other (toggling
+  `--headless`), loads the saved state into it, and fails if any following frame differs.
+- `info` prints the ELF entry point, flags and validated `PT_LOAD` segments.
+
+Two builds can be compared with `forge`'s `tools/builds.py` (`compare`, `reload`, `times`, `sweep`)
+using `run`, `verify`, `core` and `reload`.
 
 ## The lab (`ps2emu-lab`)
 
-Document how to run `ps2emu-lab` (`sweep`, `summary`, `steady`, `identify`) and what identifies a
-title in `apps/ps2emu-lab/games.tsv` once the lab exists.
+`apps/ps2emu-lab` is not built yet.
 
 ## This documentation
 

@@ -1,0 +1,1227 @@
+//! The Emotion Engine's DMA controller (DMAC): ten channels, normal, chain and
+//! interleave modes, MFIFO ring buffer, `CPCOND0`, and INT1 interrupts.
+//!
+//! All documented registers, bit layouts, tag IDs, MFIFO rules and interrupt
+//! rules are from ps2tek, "DMA Controller (DMAC)", "DMAC I/O", "DMAC Chain
+//! Mode", "DMAC MFIFO" and "DMAC Interrupts".
+//!
+//! Channels 0 through 7 talk to their peripheral strictly through
+//! [`ps2_types::dma::DmaPeer`] via [`DmaPeers`], never reaching into a peer's
+//! internals. Channels 8 (`SPR_FROM`) and 9 (`SPR_TO`) move between main RAM
+//! and the bus's own scratchpad.
+//!
+//! Not known (timing tests and ps2autotests `dma/` will settle these):
+//! - Cycle stealing (`D_CTRL.RELE` / `RCYC`) and bus arbitration priority
+//!   between simultaneously active channels; this implementation serves the
+//!   lowest-numbered ready channel at 1 quadword per bus cycle.
+//! - Stall control (`D_CTRL.STS` / `STD`, `D_STADR`, `refs`, `cnts`): ps2tek
+//!   names the fields without a protocol description or `D_STADR` layout.
+//! - Whether starting normal or interleave mode with `QWC == 0` ends
+//!   immediately or transfers 65,536 quadwords; it ends on the next bus cycle
+//!   here.
+//! - Whether out-of-range RAM DMA addresses wrap or raise `BUSERR`; addresses
+//!   wrap within 32 MB main RAM here.
+//! - `CHCR.TTE` transfers bits 64..127 (64 bits) of a source-chain DMAtag
+//!   before `QWC` via [`DmaPeer::transfer_tag_upper`] on external channels
+//!   (such as VIF0 and VIF1). `CHCR.TTE` behavior on `SPR_TO` is not known
+//!   from ps2tek; it currently writes the zero-extended 64 bits to scratchpad
+//!   as one quadword.
+
+use forge_state::state_struct;
+use ps2_types::Cycle;
+use ps2_types::clock::Domain;
+use ps2_types::dma::{Direction, DmaPeer, EeChannel, Qword};
+use ps2_types::map::SCRATCHPAD_LEN;
+use ps2_types::sched::NEVER;
+
+/// Size of main RAM in bytes: 32 MB (ps2tek, "Memory Map").
+pub const RAM_LEN: usize = 32 << 20;
+/// Size of scratchpad RAM in bytes: 16 KB (ps2tek, "Memory Map").
+const SPR_LEN: usize = SCRATCHPAD_LEN as usize;
+
+/// Per-channel register offset: `Dn_CHCR` (+00h).
+pub const CHCR_OFFSET: u32 = 0x00;
+/// Per-channel register offset: `Dn_MADR` (+10h).
+pub const MADR_OFFSET: u32 = 0x10;
+/// Per-channel register offset: `Dn_QWC` (+20h).
+pub const QWC_OFFSET: u32 = 0x20;
+/// Per-channel register offset: `Dn_TADR` (+30h).
+pub const TADR_OFFSET: u32 = 0x30;
+/// Per-channel register offset: `Dn_ASR0` (+40h; VIF0, VIF1, GIF only).
+pub const ASR0_OFFSET: u32 = 0x40;
+/// Per-channel register offset: `Dn_ASR1` (+50h; VIF0, VIF1, GIF only).
+pub const ASR1_OFFSET: u32 = 0x50;
+/// Per-channel register offset: `Dn_SADR` (+80h; SPR_FROM, SPR_TO only).
+pub const SADR_OFFSET: u32 = 0x80;
+
+/// Global DMAC register offset in `IoBlock::Dmac`: `D_CTRL` (1000E000h).
+pub const D_CTRL_OFFSET: u32 = 0x00;
+/// Global DMAC register offset in `IoBlock::Dmac`: `D_STAT` (1000E010h).
+pub const D_STAT_OFFSET: u32 = 0x10;
+/// Global DMAC register offset in `IoBlock::Dmac`: `D_PCR` (1000E020h).
+pub const D_PCR_OFFSET: u32 = 0x20;
+/// Global DMAC register offset in `IoBlock::Dmac`: `D_SQWC` (1000E030h).
+pub const D_SQWC_OFFSET: u32 = 0x30;
+/// Global DMAC register offset in `IoBlock::Dmac`: `D_RBSR` (1000E040h).
+pub const D_RBSR_OFFSET: u32 = 0x40;
+/// Global DMAC register offset in `IoBlock::Dmac`: `D_RBOR` (1000E050h).
+pub const D_RBOR_OFFSET: u32 = 0x50;
+/// Global DMAC register offset in `IoBlock::Dmac`: `D_STADR` (1000E060h).
+pub const D_STADR_OFFSET: u32 = 0x60;
+
+/// Boot value of `D_ENABLER` (1000F520h) expected by SCPH-39001
+/// (ps2tek, "DMAC I/O"; ps2tek marks other BIOS versions with a question mark).
+pub const D_ENABLER_BOOT: u32 = 0x1201;
+
+/// `D_ENABLER` / `D_ENABLEW` bit 16: DMAC disabled when set (ps2tek, "DMAC I/O").
+pub const D_ENABLE_DISABLED: u32 = 1 << 16;
+
+/// `Dn_CHCR` bit 0: direction (0 = to memory, 1 = from memory; VIF1 and SIF2 only).
+pub const CHCR_DIR: u32 = 1;
+/// `Dn_CHCR` bits 2..=3 shift: transfer mode (0 = normal, 1 = chain, 2 = interleave).
+pub const CHCR_MOD_SHIFT: u32 = 2;
+/// `Dn_CHCR` bits 4..=5 shift: address stack pointer (0..=2).
+pub const CHCR_ASP_SHIFT: u32 = 4;
+/// `Dn_CHCR` bit 6: transfer DMAtag upper 64 bits (source chain mode only).
+pub const CHCR_TTE: u32 = 1 << 6;
+/// `Dn_CHCR` bit 7: enable IRQ bit in DMAtag.
+pub const CHCR_TIE: u32 = 1 << 7;
+/// `Dn_CHCR` bit 8: start / busy.
+pub const CHCR_STR: u32 = 1 << 8;
+/// Writable bit mask of `Dn_CHCR` (bits 0, 2..=8, 16..=31; ps2tek, "DMAC I/O").
+const CHCR_MASK: u32 = 0xFFFF_01FD;
+
+/// `D_CTRL` bit 0: global DMA enable.
+pub const D_CTRL_DMAE: u32 = 1;
+/// `D_CTRL` bits 2..=3 shift: MFIFO drain channel (2 = VIF1, 3 = GIF).
+pub const D_CTRL_MFD_SHIFT: u32 = 2;
+/// Writable bit mask of `D_CTRL` (bits 0..=10; ps2tek, "DMAC I/O").
+const D_CTRL_MASK: u32 = 0x0000_07FF;
+
+/// `D_STAT` bit 13: DMA stall interrupt status.
+pub const D_STAT_SIS: u32 = 1 << 13;
+/// `D_STAT` bit 14: MFIFO empty interrupt status.
+pub const D_STAT_MEIS: u32 = 1 << 14;
+/// `D_STAT` bit 15: BUSERR interrupt status (unmaskable; ps2tek, "DMAC Interrupts").
+pub const D_STAT_BEIS: u32 = 1 << 15;
+/// `D_STAT` write-1-to-clear status bits: channels 0..=9, SIS, MEIS, BEIS.
+const D_STAT_STATUS_MASK: u32 = 0x0000_E3FF;
+/// `D_STAT` maskable status bits: channels 0..=9, SIS, MEIS (all except BEIS).
+const D_STAT_MASKABLE_STATUS: u32 = 0x0000_63FF;
+/// `D_STAT` write-1-to-toggle mask bits: channels 0..=9 (16..=25), SIM (29), MEIM (30).
+const D_STAT_MASK_BITS: u32 = 0x63FF_0000;
+
+/// `D_PCR` bit 31: priority control enable (ps2tek, "DMAC I/O").
+pub const D_PCR_PCE: u32 = 1 << 31;
+/// Writable bit mask of `D_PCR` (bits 0..=9, 16..=25, 31; ps2tek, "DMAC I/O").
+const D_PCR_MASK: u32 = 0x83FF_03FF;
+
+/// Writable bit mask of `D_SQWC` (bits 0..=7, 16..=23; ps2tek, "DMAC I/O").
+const D_SQWC_MASK: u32 = 0x00FF_00FF;
+
+/// Address mask for `MADR`, `TADR`, `ASR0`, `ASR1` (lower 4 bits must be 0,
+/// bit 31 selects scratchpad; ps2tek, "DMAC I/O").
+const ADDR_MASK: u32 = 0xFFFF_FFF0;
+/// Bit 31 of `MADR`/`TADR`/`ASR` selects scratchpad instead of main RAM.
+const ADDR_SPR_BIT: u32 = 0x8000_0000;
+/// Address mask for `D_RBSR` and `D_RBOR` (bits 4..=30; ps2tek, "DMAC I/O").
+const RING_MASK: u32 = 0x7FFF_FFF0;
+/// Address mask for `Dn_SADR` (bits 4..=13; ps2tek, "DMAC I/O").
+const SADR_MASK: u32 = 0x0000_3FF0;
+
+/// Stack buffer size for batched peer transfers (no heap allocation).
+const BATCH_QWORDS: usize = 16;
+
+/// Provides the [`DmaPeer`] for each external EE DMA channel (`Vif0`..=`Sif2`).
+///
+/// Channels 8 (`SPR_FROM`) and 9 (`SPR_TO`) move between main RAM and the
+/// bus's own scratchpad and do not go through an external peer.
+pub trait DmaPeers {
+    /// Returns the peer at the other end of `channel`, or `None` if detached.
+    fn peer(&mut self, channel: EeChannel) -> Option<&mut dyn DmaPeer>;
+}
+
+/// A [`DmaPeers`] with no external peers attached (used for standalone bus and
+/// timer/scratchpad tests).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoPeers;
+
+impl DmaPeers for NoPeers {
+    fn peer(&mut self, _channel: EeChannel) -> Option<&mut dyn DmaPeer> {
+        None
+    }
+}
+
+/// A DMA channel's registers and plain-data in-flight transfer state
+/// (ps2tek, "DMAC I/O" and "DMAC Chain Mode").
+///
+/// `ASR0` and `ASR1` are used by VIF0, VIF1 and the GIF only, and `SADR` by
+/// the scratchpad's channels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Channel {
+    /// `Dn_CHCR`, at +00h.
+    pub chcr: u32,
+    /// `Dn_MADR`, at +10h.
+    pub madr: u32,
+    /// `Dn_QWC`, at +20h.
+    pub qwc: u32,
+    /// `Dn_TADR`, at +30h.
+    pub tadr: u32,
+    /// `Dn_ASR0`, at +40h.
+    pub asr0: u32,
+    /// `Dn_ASR1`, at +50h.
+    pub asr1: u32,
+    /// `Dn_SADR`, at +80h.
+    pub sadr: u32,
+    /// In chain mode, whether the transfer stops once the current `QWC` reaches 0.
+    pub tag_end: bool,
+    /// In source chain mode, whether the current packet is a `cnt` tag (advancing `TADR`).
+    pub tag_cnt: bool,
+    /// In source chain mode with `TTE`, whether `tte_data` awaits transfer before `QWC`.
+    pub tte_pending: bool,
+    /// Upper 64 bits of the current DMAtag awaiting `TTE` transfer.
+    pub tte_data: u64,
+    /// On the MFIFO drain channel, whether `MADR` wraps within `D_RBOR`/`D_RBSR`.
+    pub mfifo_packet: bool,
+    /// On the MFIFO drain channel, whether stalled waiting for `SPR_FROM.MADR` to advance.
+    pub mfifo_stalled: bool,
+    /// Whether the channel saw `dreq == false` or a full/empty peer FIFO and awaits wakeup.
+    pub waiting_dreq: bool,
+    /// In interleave mode, quadwords moved in the current `TQWC` burst.
+    pub interleave_transferred: u8,
+}
+
+state_struct!(Channel {
+    chcr,
+    madr,
+    qwc,
+    tadr,
+    asr0,
+    asr1,
+    sadr,
+    tag_end,
+    tag_cnt,
+    tte_pending,
+    tte_data,
+    mfifo_packet,
+    mfifo_stalled,
+    waiting_dreq,
+    interleave_transferred,
+});
+
+impl Channel {
+    /// Whether `CHCR.STR` (bit 8) is set.
+    #[must_use]
+    pub const fn active(&self) -> bool {
+        (self.chcr & CHCR_STR) != 0
+    }
+
+    /// Transfer mode from `CHCR.MOD` (0 = normal, 1 = chain, 2 = interleave).
+    #[must_use]
+    pub const fn mode(&self) -> u32 {
+        (self.chcr >> CHCR_MOD_SHIFT) & 0x3
+    }
+
+    /// Address stack pointer from `CHCR.ASP` (0..=3).
+    #[must_use]
+    const fn asp(&self) -> u32 {
+        (self.chcr >> CHCR_ASP_SHIFT) & 0x3
+    }
+
+    /// Sets `CHCR.ASP` (bits 4..=5).
+    const fn set_asp(&mut self, asp: u32) {
+        self.chcr = (self.chcr & !(0x3 << CHCR_ASP_SHIFT)) | ((asp & 0x3) << CHCR_ASP_SHIFT);
+    }
+
+    /// Clears transient transfer state when a transfer completes.
+    const fn clear_transfer_state(&mut self) {
+        self.chcr &= !CHCR_STR;
+        self.tag_end = false;
+        self.tag_cnt = false;
+        self.tte_pending = false;
+        self.tte_data = 0;
+        self.mfifo_packet = false;
+        self.mfifo_stalled = false;
+        self.waiting_dreq = false;
+        self.interleave_transferred = 0;
+    }
+}
+
+/// The DMAC's own registers (ps2tek, "DMAC I/O").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dmac {
+    /// `D_CTRL`, at 1000E000h.
+    pub ctrl: u32,
+    /// `D_STAT`, at 1000E010h.
+    pub stat: u32,
+    /// `D_PCR`, at 1000E020h.
+    pub pcr: u32,
+    /// `D_SQWC`, at 1000E030h.
+    pub sqwc: u32,
+    /// `D_RBSR`, at 1000E040h.
+    pub rbsr: u32,
+    /// `D_RBOR`, at 1000E050h.
+    pub rbor: u32,
+    /// `D_STADR`, at 1000E060h.
+    pub stadr: u32,
+    /// What `D_ENABLER` (1000F520h) reads and `D_ENABLEW` (1000F590h) writes.
+    pub enable: u32,
+}
+
+state_struct!(Dmac { ctrl, stat, pcr, sqwc, rbsr, rbor, stadr, enable });
+
+impl Dmac {
+    /// Whether the DMAC is globally enabled (`D_CTRL.DMAE == 1` and
+    /// `D_ENABLER.16 == 0`; ps2tek, "DMAC I/O").
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        (self.ctrl & D_CTRL_DMAE) != 0 && (self.enable & D_ENABLE_DISABLED) == 0
+    }
+
+    /// Whether the DMAC asserts INT1 to the EE: `(status & mask) != 0 || BUSERR`
+    /// (ps2tek, "DMAC Interrupts").
+    #[must_use]
+    pub const fn int1_asserted(&self) -> bool {
+        let status = self.stat & D_STAT_MASKABLE_STATUS;
+        let mask = (self.stat >> 16) & D_STAT_MASKABLE_STATUS;
+        (status & mask) != 0 || (self.stat & D_STAT_BEIS) != 0
+    }
+
+    /// COP0 condition line `CPCOND0`: `((~D_PCR[9:0] | D_STAT[9:0]) & 0x3FF) == 0x3FF`
+    /// (ps2tek, "DMAC I/O").
+    #[must_use]
+    pub const fn cpcond0(&self) -> bool {
+        ((!self.pcr | self.stat) & 0x03FF) == 0x03FF
+    }
+
+    /// Whether channel `ch` is permitted to run under `D_PCR`
+    /// (`D_PCR.31 == 0` or `D_PCR.(16 + ch) == 1`; ps2tek, "DMAC I/O").
+    #[must_use]
+    pub const fn channel_permitted(&self, ch: EeChannel) -> bool {
+        (self.pcr & D_PCR_PCE) == 0 || (self.pcr & (1 << (16 + ch as u32))) != 0
+    }
+
+    /// The configured MFIFO drain channel from `D_CTRL.MFD` (2 = VIF1, 3 = GIF;
+    /// ps2tek, "DMAC I/O" and "DMAC MFIFO").
+    #[must_use]
+    pub const fn mfifo_drain(&self) -> Option<EeChannel> {
+        match (self.ctrl >> D_CTRL_MFD_SHIFT) & 0x3 {
+            2 => Some(EeChannel::Vif1),
+            3 => Some(EeChannel::Gif),
+            _ => None,
+        }
+    }
+
+    /// Wraps `addr` into the MFIFO ring buffer: `D_RBOR | (addr & D_RBSR)`
+    /// (ps2tek, "DMAC MFIFO").
+    #[must_use]
+    pub const fn wrap_mfifo(&self, addr: u32) -> u32 {
+        (self.rbor & RING_MASK) | (addr & (self.rbsr & RING_MASK))
+    }
+
+    /// Reads a global DMAC register in `IoBlock::Dmac` (1000E000h..1000E060h).
+    #[must_use]
+    pub const fn read32(&self, offset: u32) -> u32 {
+        match offset {
+            D_CTRL_OFFSET => self.ctrl & D_CTRL_MASK,
+            D_STAT_OFFSET => self.stat & (D_STAT_STATUS_MASK | D_STAT_MASK_BITS),
+            D_PCR_OFFSET => self.pcr & D_PCR_MASK,
+            D_SQWC_OFFSET => self.sqwc & D_SQWC_MASK,
+            D_RBSR_OFFSET => self.rbsr & RING_MASK,
+            D_RBOR_OFFSET => self.rbor & RING_MASK,
+            D_STADR_OFFSET => self.stadr,
+            _ => 0,
+        }
+    }
+
+    /// Writes a global DMAC register in `IoBlock::Dmac` (1000E000h..1000E060h).
+    pub const fn write32(&mut self, offset: u32, value: u32) {
+        match offset {
+            D_CTRL_OFFSET => self.ctrl = value & D_CTRL_MASK,
+            D_STAT_OFFSET => {
+                self.stat &= !(value & D_STAT_STATUS_MASK);
+                self.stat ^= value & D_STAT_MASK_BITS;
+            }
+            D_PCR_OFFSET => self.pcr = value & D_PCR_MASK,
+            D_SQWC_OFFSET => self.sqwc = value & D_SQWC_MASK,
+            D_RBSR_OFFSET => self.rbsr = value & RING_MASK,
+            D_RBOR_OFFSET => self.rbor = value & RING_MASK,
+            D_STADR_OFFSET => self.stadr = value,
+            _ => {}
+        }
+    }
+}
+
+/// Decodes a channel and register offset within [`ps2_types::map::IoBlock::DmacChannels`]
+/// (offsets from 10008000h; ps2tek, "I/O Maps").
+#[must_use]
+pub const fn decode_channel(offset: u32) -> Option<(EeChannel, u32)> {
+    let reg = offset & 0x3FF;
+    let ch = match offset & !0x3FF {
+        0x0000 => EeChannel::Vif0,
+        0x1000 => EeChannel::Vif1,
+        0x2000 => EeChannel::Gif,
+        0x3000 => EeChannel::IpuFrom,
+        0x3400 => EeChannel::IpuTo,
+        0x4000 => EeChannel::Sif0,
+        0x4400 => EeChannel::Sif1,
+        0x4800 => EeChannel::Sif2,
+        0x5000 => EeChannel::SprFrom,
+        0x5400 => EeChannel::SprTo,
+        _ => return None,
+    };
+    Some((ch, reg))
+}
+
+/// Whether `ch` has `ASR0` and `ASR1` (VIF0, VIF1 and GIF only; ps2tek, "DMAC I/O").
+#[must_use]
+pub const fn has_asr(ch: EeChannel) -> bool {
+    matches!(ch, EeChannel::Vif0 | EeChannel::Vif1 | EeChannel::Gif)
+}
+
+/// Whether `ch` has `SADR` (SPR_FROM and SPR_TO only; ps2tek, "DMAC I/O").
+#[must_use]
+pub const fn has_sadr(ch: EeChannel) -> bool {
+    matches!(ch, EeChannel::SprFrom | EeChannel::SprTo)
+}
+
+/// Transfer direction of `ch`: `CHCR.DIR` is only effective for VIF1 and SIF2
+/// (ps2tek, "DMAC I/O").
+#[must_use]
+pub const fn channel_direction(ch: EeChannel, chcr: u32) -> Direction {
+    match ch {
+        EeChannel::Vif0
+        | EeChannel::Gif
+        | EeChannel::IpuTo
+        | EeChannel::Sif1
+        | EeChannel::SprTo => Direction::ToPeer,
+        EeChannel::IpuFrom | EeChannel::Sif0 | EeChannel::SprFrom => Direction::FromPeer,
+        EeChannel::Vif1 | EeChannel::Sif2 => {
+            if (chcr & CHCR_DIR) != 0 {
+                Direction::ToPeer
+            } else {
+                Direction::FromPeer
+            }
+        }
+    }
+}
+
+/// Reads a 32-bit register of `ch`.
+#[must_use]
+pub const fn read_channel(ch: EeChannel, state: &Channel, reg: u32) -> u32 {
+    match reg {
+        CHCR_OFFSET => state.chcr & CHCR_MASK,
+        MADR_OFFSET => state.madr & ADDR_MASK,
+        QWC_OFFSET => state.qwc & 0xFFFF,
+        TADR_OFFSET => state.tadr & ADDR_MASK,
+        ASR0_OFFSET if has_asr(ch) => state.asr0 & ADDR_MASK,
+        ASR1_OFFSET if has_asr(ch) => state.asr1 & ADDR_MASK,
+        SADR_OFFSET if has_sadr(ch) => state.sadr & SADR_MASK,
+        _ => 0,
+    }
+}
+
+/// Writes a 32-bit register of `ch` and updates channel start/MFIFO wake state.
+pub fn write_channel(
+    dmac: &Dmac,
+    channels: &mut [Channel; 10],
+    ch: EeChannel,
+    reg: u32,
+    value: u32,
+) {
+    let idx = ch as usize;
+    match reg {
+        CHCR_OFFSET => {
+            let was_active = channels[idx].active();
+            let new_chcr = value & CHCR_MASK;
+            channels[idx].chcr = new_chcr;
+            let now_active = (new_chcr & CHCR_STR) != 0;
+            if now_active && !was_active {
+                let state = &mut channels[idx];
+                state.waiting_dreq = false;
+                state.mfifo_stalled = false;
+                state.tte_pending = false;
+                state.tte_data = 0;
+                state.mfifo_packet = false;
+                state.interleave_transferred = 0;
+                // DMA Resuming (ps2tek, "DMAC Chain Mode"): if a source chain
+                // transfer starts with QWC > 0, CHCR.TAG is treated as the last
+                // read DMAtag (so REFE, END, or IRQ+TIE stops after QWC).
+                let is_chain = state.mode() == 1;
+                let is_source = channel_direction(ch, new_chcr) == Direction::ToPeer;
+                if is_chain && is_source && state.qwc > 0 {
+                    let tag_id = (new_chcr >> 28) & 0x7;
+                    let tag_irq = (new_chcr >> 31) != 0;
+                    let tie = (new_chcr & CHCR_TIE) != 0;
+                    state.tag_end = tag_id == 0 || tag_id == 7 || (tag_irq && tie);
+                    state.tag_cnt = tag_id == 1;
+                    state.mfifo_packet =
+                        dmac.mfifo_drain() == Some(ch) && !matches!(tag_id, 0 | 3 | 4);
+                } else {
+                    state.tag_end = false;
+                    state.tag_cnt = false;
+                    state.mfifo_packet = false;
+                }
+            } else if !now_active {
+                channels[idx].clear_transfer_state();
+            }
+        }
+        MADR_OFFSET => {
+            channels[idx].madr = value & ADDR_MASK;
+            if ch == EeChannel::SprFrom {
+                wake_mfifo_drain(dmac, channels);
+            } else if dmac.mfifo_drain() == Some(ch) {
+                channels[idx].mfifo_stalled = false;
+            }
+        }
+        QWC_OFFSET => channels[idx].qwc = value & 0xFFFF,
+        TADR_OFFSET => {
+            channels[idx].tadr = value & ADDR_MASK;
+            if dmac.mfifo_drain() == Some(ch) {
+                channels[idx].mfifo_stalled = false;
+            }
+        }
+        ASR0_OFFSET if has_asr(ch) => channels[idx].asr0 = value & ADDR_MASK,
+        ASR1_OFFSET if has_asr(ch) => channels[idx].asr1 = value & ADDR_MASK,
+        SADR_OFFSET if has_sadr(ch) => channels[idx].sadr = value & SADR_MASK,
+        _ => {}
+    }
+}
+
+/// Active MFIFO read pointer for a drain channel (`MADR` while draining an
+/// inline MFIFO packet, `TADR` when fetching the next DMAtag).
+#[must_use]
+const fn mfifo_read_ptr(dmac: &Dmac, state: &Channel) -> u32 {
+    let ptr = if state.qwc > 0 && state.mfifo_packet { state.madr } else { state.tadr };
+    dmac.wrap_mfifo(ptr)
+}
+
+/// Clears `mfifo_stalled` on the active MFIFO drain channel when `SPR_FROM.MADR`
+/// no longer equals the drain channel's wrapped read pointer.
+fn wake_mfifo_drain(dmac: &Dmac, channels: &mut [Channel; 10]) {
+    if let Some(drain) = dmac.mfifo_drain() {
+        let drain_idx = drain as usize;
+        let spr_madr = dmac.wrap_mfifo(channels[EeChannel::SprFrom as usize].madr);
+        if channels[drain_idx].mfifo_stalled
+            && mfifo_read_ptr(dmac, &channels[drain_idx]) != spr_madr
+        {
+            channels[drain_idx].mfifo_stalled = false;
+        }
+    }
+}
+
+/// Clears `mfifo_stalled` on every channel that is no longer the active MFIFO
+/// drain channel (after `D_CTRL.MFD` is disabled or retargeted).
+pub fn clear_stale_mfifo_stalls(dmac: &Dmac, channels: &mut [Channel; 10]) {
+    let active_drain = dmac.mfifo_drain();
+    for ch in EeChannel::ALL {
+        if active_drain != Some(ch) {
+            channels[ch as usize].mfifo_stalled = false;
+        }
+    }
+}
+
+/// Clears `waiting_dreq` on `ch` so the DMAC will re-query its peer.
+pub const fn wake_channel(channels: &mut [Channel; 10], ch: EeChannel) {
+    channels[ch as usize].waiting_dreq = false;
+}
+
+/// Returns a bitmask of active external channels currently waiting on their
+/// peer whose `dreq(now)` is now asserted, without clearing `waiting_dreq`.
+#[must_use]
+pub fn ready_waiting_mask(channels: &[Channel; 10], now: Cycle, peers: &mut dyn DmaPeers) -> u16 {
+    let mut mask = 0u16;
+    for ch in EeChannel::ALL {
+        if matches!(ch, EeChannel::SprFrom | EeChannel::SprTo) {
+            continue;
+        }
+        let state = &channels[ch as usize];
+        if state.active()
+            && state.waiting_dreq
+            && let Some(peer) = peers.peer(ch)
+            && peer.dreq(now)
+        {
+            mask |= 1 << (ch as u16);
+        }
+    }
+    mask
+}
+
+/// Clears `waiting_dreq` on every active channel whose bit is set in `mask`,
+/// returning `true` if at least one channel was woken.
+pub fn wake_channel_mask(channels: &mut [Channel; 10], mask: u16) -> bool {
+    let mut woke = false;
+    for ch in EeChannel::ALL {
+        if (mask & (1 << (ch as u16))) != 0 {
+            let state = &mut channels[ch as usize];
+            if state.active() && state.waiting_dreq {
+                state.waiting_dreq = false;
+                woke = true;
+            }
+        }
+    }
+    woke
+}
+
+/// Whether at least one channel is currently runnable (active, permitted by
+/// `D_PCR`, and not stalled on `dreq` or MFIFO empty).
+#[must_use]
+pub fn has_runnable_channel(dmac: &Dmac, channels: &[Channel; 10]) -> bool {
+    first_runnable_channel(dmac, channels).is_some()
+}
+
+/// Earliest EE cycle after `at` at which the DMAC could make a visible change
+/// or raise INT1. Returns [`NEVER`] when idle or when all active channels are
+/// stalled waiting on `dreq` or MFIFO data.
+#[must_use]
+pub fn next_event(dmac: &Dmac, channels: &[Channel; 10], at: Cycle) -> Cycle {
+    if !dmac.enabled() {
+        return NEVER;
+    }
+    let Some(ch) = first_runnable_channel(dmac, channels) else {
+        return NEVER;
+    };
+    let state = &channels[ch as usize];
+    let bus_now = Domain::BUS.own_at(at);
+    let bus_ticks = match ch {
+        EeChannel::SprFrom | EeChannel::SprTo => {
+            let drain_stalled =
+                dmac.mfifo_drain().is_some_and(|d| channels[d as usize].mfifo_stalled);
+            if ch == EeChannel::SprFrom && drain_stalled {
+                // One quadword from SPR_FROM advances MADR and un-stalls the MFIFO drain.
+                1
+            } else if !state.tte_pending && state.qwc > 0 {
+                u64::from(state.qwc)
+            } else {
+                1
+            }
+        }
+        _ => 1,
+    };
+    Domain::BUS.ee_at(bus_now.saturating_add(bus_ticks))
+}
+
+/// Finds the lowest-numbered active channel permitted by `D_PCR` and not
+/// currently stalled on `dreq` or MFIFO empty.
+#[must_use]
+fn first_runnable_channel(dmac: &Dmac, channels: &[Channel; 10]) -> Option<EeChannel> {
+    for ch in EeChannel::ALL {
+        let state = &channels[ch as usize];
+        if state.active()
+            && dmac.channel_permitted(ch)
+            && !state.waiting_dreq
+            && !state.mfifo_stalled
+        {
+            return Some(ch);
+        }
+    }
+    None
+}
+
+/// Advances the DMAC from `from` to `to`, transferring at 1 quadword per bus
+/// cycle (`Domain::BUS`, 2 EE cycles; ps2tek, "DMA Controller (DMAC)").
+pub fn advance(
+    dmac: &mut Dmac,
+    channels: &mut [Channel; 10],
+    ram: &mut [u8],
+    scratchpad: &mut [u8],
+    from: Cycle,
+    to: Cycle,
+    peers: &mut dyn DmaPeers,
+) {
+    if to <= from || !dmac.enabled() {
+        return;
+    }
+    let bus_start = Domain::BUS.own_at(from);
+    let bus_end = Domain::BUS.own_at(to);
+    let mut remaining = bus_end.saturating_sub(bus_start);
+    let mut done = 0u64;
+
+    while remaining > 0 {
+        if !dmac.enabled() {
+            break;
+        }
+        let Some(ch) = first_runnable_channel(dmac, channels) else {
+            break;
+        };
+        let bus_now = Domain::BUS.ee_at(bus_start + done + 1);
+        let consumed = step_channel(
+            dmac,
+            channels,
+            ram,
+            scratchpad,
+            ch,
+            remaining,
+            bus_start + done,
+            bus_now,
+            peers,
+        );
+        done += consumed;
+        remaining -= consumed;
+    }
+}
+
+/// Runs one step or batch on `ch`, returning how many bus cycles were consumed.
+#[allow(clippy::too_many_arguments)]
+fn step_channel(
+    dmac: &mut Dmac,
+    channels: &mut [Channel; 10],
+    ram: &mut [u8],
+    scratchpad: &mut [u8],
+    ch: EeChannel,
+    remaining: u64,
+    bus_base: u64,
+    now: Cycle,
+    peers: &mut dyn DmaPeers,
+) -> u64 {
+    let idx = ch as usize;
+    let is_chain = channels[idx].mode() == 1;
+    let is_interleave = channels[idx].mode() == 2;
+    let dir = channel_direction(ch, channels[idx].chcr);
+
+    if channels[idx].tte_pending {
+        return step_tte(dmac, channels, scratchpad, ch, now, peers);
+    }
+
+    if channels[idx].qwc > 0 {
+        return step_data(
+            dmac,
+            channels,
+            ram,
+            scratchpad,
+            ch,
+            dir,
+            is_chain,
+            is_interleave,
+            remaining,
+            bus_base,
+            now,
+            peers,
+        );
+    }
+
+    if !is_chain || channels[idx].tag_end {
+        finish_channel(dmac, channels, ch, now, peers);
+        return 1;
+    }
+
+    // Chain mode with QWC == 0 and !tag_end: fetch the next DMAtag.
+    if dir == Direction::ToPeer {
+        step_source_tag(dmac, channels, ram, scratchpad, ch, now, peers)
+    } else {
+        step_dest_tag(dmac, channels, scratchpad, ch, now, peers)
+    }
+}
+
+/// Transfers the pending upper 64 bits of a source-chain DMAtag (`CHCR.TTE`;
+/// ps2tek, "DMAC Chain Mode").
+///
+/// External channels deliver those 64 bits through
+/// [`ps2_types::dma::DmaPeer::transfer_tag_upper`]. `CHCR.TTE` behavior on
+/// `SPR_TO` is not known from ps2tek; it currently writes the zero-extended
+/// 64 bits to scratchpad as one quadword.
+fn step_tte(
+    dmac: &mut Dmac,
+    channels: &mut [Channel; 10],
+    scratchpad: &mut [u8],
+    ch: EeChannel,
+    now: Cycle,
+    peers: &mut dyn DmaPeers,
+) -> u64 {
+    let idx = ch as usize;
+    let upper = channels[idx].tte_data;
+
+    if ch == EeChannel::SprTo {
+        write_spr_qword(scratchpad, channels[idx].sadr, u128::from(upper));
+        channels[idx].sadr = channels[idx].sadr.wrapping_add(16) & SADR_MASK;
+    } else {
+        let Some(peer) = peers.peer(ch) else {
+            channels[idx].waiting_dreq = true;
+            return 0;
+        };
+        if !peer.dreq(now) || !peer.transfer_tag_upper(upper, now) {
+            channels[idx].waiting_dreq = true;
+            return 0;
+        }
+    }
+
+    channels[idx].tte_pending = false;
+    channels[idx].tte_data = 0;
+    if channels[idx].qwc == 0 && channels[idx].tag_end {
+        finish_channel(dmac, channels, ch, now, peers);
+    }
+    1
+}
+
+/// Transfers data quadwords for `ch` (up to `remaining` bus cycles).
+#[allow(clippy::too_many_arguments)]
+fn step_data(
+    dmac: &mut Dmac,
+    channels: &mut [Channel; 10],
+    ram: &mut [u8],
+    scratchpad: &mut [u8],
+    ch: EeChannel,
+    dir: Direction,
+    is_chain: bool,
+    is_interleave: bool,
+    remaining: u64,
+    bus_base: u64,
+    now: Cycle,
+    peers: &mut dyn DmaPeers,
+) -> u64 {
+    let idx = ch as usize;
+    let tqwc = ((dmac.sqwc >> 16) & 0xFF) as u8;
+    let sqwc = dmac.sqwc & 0xFF;
+
+    let mut limit = remaining.min(u64::from(channels[idx].qwc));
+    if is_interleave && tqwc > 0 {
+        let burst_left = u64::from(tqwc.saturating_sub(channels[idx].interleave_transferred));
+        limit = limit.min(burst_left.max(1));
+    }
+
+    // Internal scratchpad channels move directly between main RAM and scratchpad.
+    if ch == EeChannel::SprFrom || ch == EeChannel::SprTo {
+        let mfifo_spr = ch == EeChannel::SprFrom && dmac.mfifo_drain().is_some();
+        let drain_stalled =
+            mfifo_spr && dmac.mfifo_drain().is_some_and(|d| channels[d as usize].mfifo_stalled);
+        if drain_stalled {
+            // Wake the MFIFO drain channel as soon as the first quadword lands.
+            limit = 1;
+        }
+
+        for _ in 0..limit {
+            let madr = channels[idx].madr;
+            let sadr = channels[idx].sadr;
+            if ch == EeChannel::SprFrom {
+                let q = read_spr_qword(scratchpad, sadr);
+                write_ram_qword(ram, madr, q);
+            } else {
+                let q = read_ram_qword(ram, madr);
+                write_spr_qword(scratchpad, sadr, q);
+            }
+            channels[idx].sadr = sadr.wrapping_add(16) & SADR_MASK;
+            channels[idx].madr = if mfifo_spr {
+                dmac.wrap_mfifo(madr.wrapping_add(16))
+            } else {
+                madr.wrapping_add(16) & 0x7FFF_FFF0
+            };
+            if channels[idx].tag_cnt {
+                channels[idx].tadr = advance_addr(dmac, channels[idx].tadr, 16, false);
+            }
+            channels[idx].qwc -= 1;
+            if is_interleave && tqwc > 0 {
+                channels[idx].interleave_transferred =
+                    channels[idx].interleave_transferred.wrapping_add(1);
+                if channels[idx].interleave_transferred >= tqwc {
+                    channels[idx].interleave_transferred = 0;
+                    let skip_bytes = sqwc.wrapping_mul(16);
+                    channels[idx].madr = if mfifo_spr {
+                        dmac.wrap_mfifo(channels[idx].madr.wrapping_add(skip_bytes))
+                    } else {
+                        channels[idx].madr.wrapping_add(skip_bytes) & 0x7FFF_FFF0
+                    };
+                }
+            }
+        }
+
+        if mfifo_spr {
+            wake_mfifo_drain(dmac, channels);
+        }
+        if channels[idx].qwc == 0 && (!is_chain || channels[idx].tag_end) {
+            let end_now = Domain::BUS.ee_at(bus_base + limit);
+            finish_channel(dmac, channels, ch, end_now, peers);
+        }
+        return limit;
+    }
+
+    // External channels 0..=7 talk to their peer through DmaPeer only.
+    let Some(peer) = peers.peer(ch) else {
+        channels[idx].waiting_dreq = true;
+        return 0;
+    };
+    if !peer.dreq(now) {
+        channels[idx].waiting_dreq = true;
+        return 0;
+    }
+
+    let mut batch = limit.min(BATCH_QWORDS as u64) as usize;
+    let mut buf = [0u128; BATCH_QWORDS];
+    let mfifo_wrap = channels[idx].mfifo_packet;
+
+    if mfifo_wrap {
+        let spr_madr = dmac.wrap_mfifo(channels[EeChannel::SprFrom as usize].madr);
+        let cur = dmac.wrap_mfifo(channels[idx].madr);
+        if cur == spr_madr {
+            dmac.stat |= D_STAT_MEIS;
+            channels[idx].mfifo_stalled = true;
+            return 0;
+        }
+        let mut avail = 0usize;
+        let mut probe = cur;
+        while avail < batch && probe != spr_madr {
+            avail += 1;
+            probe = dmac.wrap_mfifo(probe.wrapping_add(16));
+        }
+        batch = avail;
+    }
+
+    if dir == Direction::ToPeer {
+        let mut addr = channels[idx].madr;
+        for slot in &mut buf[..batch] {
+            *slot = read_dma_qword(ram, scratchpad, addr);
+            addr = advance_addr(dmac, addr, 16, mfifo_wrap);
+        }
+    }
+
+    let moved = peer.transfer_qwords(dir, &mut buf[..batch], now).min(batch);
+    if moved == 0 {
+        channels[idx].waiting_dreq = true;
+        return 0;
+    }
+
+    if dir == Direction::FromPeer {
+        let mut addr = channels[idx].madr;
+        for &q in &buf[..moved] {
+            write_dma_qword(ram, scratchpad, addr, q);
+            addr = advance_addr(dmac, addr, 16, mfifo_wrap);
+        }
+    }
+
+    for _ in 0..moved {
+        channels[idx].madr = advance_addr(dmac, channels[idx].madr, 16, mfifo_wrap);
+        if channels[idx].tag_cnt {
+            channels[idx].tadr = advance_addr(dmac, channels[idx].tadr, 16, mfifo_wrap);
+        }
+        channels[idx].qwc -= 1;
+        if is_interleave && tqwc > 0 {
+            channels[idx].interleave_transferred =
+                channels[idx].interleave_transferred.wrapping_add(1);
+            if channels[idx].interleave_transferred >= tqwc {
+                channels[idx].interleave_transferred = 0;
+                let skip_bytes = sqwc.wrapping_mul(16);
+                channels[idx].madr = advance_addr(dmac, channels[idx].madr, skip_bytes, mfifo_wrap);
+            }
+        }
+    }
+
+    if moved < batch {
+        channels[idx].waiting_dreq = true;
+    }
+
+    if channels[idx].qwc == 0 && (!is_chain || channels[idx].tag_end) {
+        let end_now = Domain::BUS.ee_at(bus_base + moved as u64);
+        finish_channel(dmac, channels, ch, end_now, peers);
+    }
+
+    moved as u64
+}
+
+/// Fetches and decodes one source-chain DMAtag from `TADR` (ps2tek, "DMAC Chain
+/// Mode" and "DMAC MFIFO").
+fn step_source_tag(
+    dmac: &mut Dmac,
+    channels: &mut [Channel; 10],
+    ram: &[u8],
+    scratchpad: &[u8],
+    ch: EeChannel,
+    now: Cycle,
+    peers: &mut dyn DmaPeers,
+) -> u64 {
+    let idx = ch as usize;
+    let is_mfifo_drain = dmac.mfifo_drain() == Some(ch);
+
+    if is_mfifo_drain {
+        channels[idx].tadr = dmac.wrap_mfifo(channels[idx].tadr);
+        let spr_madr = dmac.wrap_mfifo(channels[EeChannel::SprFrom as usize].madr);
+        if channels[idx].tadr == spr_madr {
+            dmac.stat |= D_STAT_MEIS;
+            channels[idx].mfifo_stalled = true;
+            return 0;
+        }
+    }
+
+    let tadr = channels[idx].tadr;
+    let tag = read_dma_qword(ram, scratchpad, tadr);
+
+    let qwc = (tag & 0xFFFF) as u32;
+    let pce = ((tag >> 26) & 0x3) as u8;
+    let id = ((tag >> 28) & 0x7) as u8;
+    let irq = ((tag >> 31) & 1) != 0;
+    let addr = ((tag >> 32) as u32) & ADDR_MASK;
+
+    apply_pce(dmac, pce);
+
+    let state = &mut channels[idx];
+    state.chcr = (state.chcr & 0x0000_FFFF) | ((tag as u32) & 0xFFFF_0000);
+    state.qwc = qwc;
+    state.tag_end = false;
+    state.tag_cnt = false;
+
+    let next_after_tag = advance_addr(dmac, tadr, 16, is_mfifo_drain);
+    let is_ref_tag = matches!(id, 0 | 3 | 4);
+
+    match id {
+        // 0: refe
+        0 => {
+            state.madr = addr;
+            state.tadr = next_after_tag;
+            state.tag_end = true;
+        }
+        // 1: cnt (MADR = TADR + 16; TADR follows MADR past the QWC quadwords)
+        1 => {
+            state.madr = next_after_tag;
+            state.tadr = next_after_tag;
+            state.tag_cnt = true;
+        }
+        // 2: next
+        2 => {
+            state.madr = next_after_tag;
+            state.tadr = addr;
+        }
+        // 3: ref, 4: refs (stall control protocol for refs is not known from ps2tek)
+        3 | 4 => {
+            state.madr = addr;
+            state.tadr = next_after_tag;
+        }
+        // 5: call (ASR0/ASR1 exist on VIF0, VIF1 and GIF only)
+        5 => {
+            state.madr = next_after_tag;
+            let saved = advance_addr(dmac, state.madr, qwc.wrapping_mul(16), is_mfifo_drain);
+            if has_asr(ch) {
+                match state.asp() {
+                    0 => {
+                        state.asr0 = saved;
+                        state.set_asp(1);
+                        state.tadr = addr;
+                    }
+                    1 => {
+                        state.asr1 = saved;
+                        state.set_asp(2);
+                        state.tadr = addr;
+                    }
+                    _ => {
+                        // Stack overflow behavior is not documented in ps2tek; stop cleanly.
+                        state.tag_end = true;
+                    }
+                }
+            } else {
+                state.tag_end = true;
+            }
+        }
+        // 6: ret
+        6 => {
+            state.madr = next_after_tag;
+            if has_asr(ch) {
+                match state.asp() {
+                    2 => {
+                        state.tadr = state.asr1;
+                        state.set_asp(1);
+                    }
+                    1 => {
+                        state.tadr = state.asr0;
+                        state.set_asp(0);
+                    }
+                    _ => state.tag_end = true,
+                }
+            } else {
+                state.tag_end = true;
+            }
+        }
+        // 7: end
+        _ => {
+            state.madr = next_after_tag;
+            state.tag_end = true;
+        }
+    }
+
+    if irq && (state.chcr & CHCR_TIE) != 0 {
+        state.tag_end = true;
+    }
+
+    if is_mfifo_drain {
+        state.tadr = dmac.wrap_mfifo(state.tadr);
+        if !is_ref_tag {
+            state.mfifo_packet = true;
+            if state.qwc != 0 {
+                state.madr = dmac.wrap_mfifo(state.madr);
+            }
+        } else {
+            state.mfifo_packet = false;
+            // ps2tek ("DMAC MFIFO"): if REF/REFE/REFS has QWC != 0 and TADR meets
+            // SPR_FROM.MADR, MEIS is still raised without stalling the transfer.
+            let spr_madr = dmac.wrap_mfifo(channels[EeChannel::SprFrom as usize].madr);
+            if channels[idx].qwc != 0 && channels[idx].tadr == spr_madr {
+                dmac.stat |= D_STAT_MEIS;
+            }
+        }
+    } else {
+        state.mfifo_packet = false;
+    }
+
+    if (channels[idx].chcr & CHCR_TTE) != 0 {
+        channels[idx].tte_pending = true;
+        channels[idx].tte_data = (tag >> 64) as u64;
+    } else if channels[idx].qwc == 0 && channels[idx].tag_end {
+        finish_channel(dmac, channels, ch, now, peers);
+    }
+
+    1
+}
+
+/// Fetches and decodes one destination-chain DMAtag from the peer (or scratchpad
+/// for `SPR_FROM`; ps2tek, "DMAC Chain Mode").
+fn step_dest_tag(
+    dmac: &mut Dmac,
+    channels: &mut [Channel; 10],
+    scratchpad: &[u8],
+    ch: EeChannel,
+    now: Cycle,
+    peers: &mut dyn DmaPeers,
+) -> u64 {
+    let idx = ch as usize;
+    let tag = if ch == EeChannel::SprFrom {
+        let q = read_spr_qword(scratchpad, channels[idx].sadr);
+        channels[idx].sadr = channels[idx].sadr.wrapping_add(16) & SADR_MASK;
+        q
+    } else {
+        let Some(peer) = peers.peer(ch) else {
+            channels[idx].waiting_dreq = true;
+            return 0;
+        };
+        if !peer.dreq(now) {
+            channels[idx].waiting_dreq = true;
+            return 0;
+        }
+        let mut buf = [0u128; 1];
+        if peer.transfer_qwords(Direction::FromPeer, &mut buf, now) == 0 {
+            channels[idx].waiting_dreq = true;
+            return 0;
+        }
+        buf[0]
+    };
+
+    let qwc = (tag & 0xFFFF) as u32;
+    let pce = ((tag >> 26) & 0x3) as u8;
+    let id = ((tag >> 28) & 0x7) as u8;
+    let irq = ((tag >> 31) & 1) != 0;
+    let addr = ((tag >> 32) as u32) & ADDR_MASK;
+
+    apply_pce(dmac, pce);
+
+    let state = &mut channels[idx];
+    state.chcr = (state.chcr & 0x0000_FFFF) | ((tag as u32) & 0xFFFF_0000);
+    state.qwc = qwc;
+    state.madr = if ch == EeChannel::SprFrom { addr & 0x7FFF_FFF0 } else { addr };
+    state.tag_cnt = false;
+    state.mfifo_packet = false;
+    // Dest chain tag IDs (ps2tek, "DMAC Chain Mode"): 0 = cnt, 1 = cnts, 7 = end.
+    // Other IDs (2..=6) are not documented and treated as continuing.
+    state.tag_end = id == 7 || (irq && (state.chcr & CHCR_TIE) != 0);
+
+    if state.qwc == 0 && state.tag_end {
+        finish_channel(dmac, channels, ch, now, peers);
+    }
+
+    1
+}
+
+/// Applies the DMAtag `PCE` field (bits 26..=27) to `D_PCR.31` (ps2tek, "DMAC Chain Mode").
+const fn apply_pce(dmac: &mut Dmac, pce: u8) {
+    match pce {
+        2 => dmac.pcr &= !D_PCR_PCE,
+        3 => dmac.pcr |= D_PCR_PCE,
+        _ => {}
+    }
+}
+
+/// Finishes `ch`, clears `STR`, notifies external peer (`DmaPeer::end`), and
+/// raises the channel's bit in `D_STAT` (ps2tek, "DMAC Interrupts").
+fn finish_channel(
+    dmac: &mut Dmac,
+    channels: &mut [Channel; 10],
+    ch: EeChannel,
+    now: Cycle,
+    peers: &mut dyn DmaPeers,
+) {
+    channels[ch as usize].clear_transfer_state();
+    dmac.stat |= 1 << (ch as u32);
+    if !matches!(ch, EeChannel::SprFrom | EeChannel::SprTo)
+        && let Some(peer) = peers.peer(ch)
+    {
+        peer.end(now);
+    }
+}
+
+/// Advances a DMA address by `bytes`, preserving bit 31 (scratchpad selection)
+/// or wrapping within the MFIFO ring buffer when `mfifo_wrap` is set.
+#[must_use]
+const fn advance_addr(dmac: &Dmac, addr: u32, bytes: u32, mfifo_wrap: bool) -> u32 {
+    if (addr & ADDR_SPR_BIT) != 0 {
+        ADDR_SPR_BIT | (addr.wrapping_add(bytes) & SADR_MASK)
+    } else if mfifo_wrap {
+        dmac.wrap_mfifo(addr.wrapping_add(bytes))
+    } else {
+        addr.wrapping_add(bytes) & 0x7FFF_FFF0
+    }
+}
+
+/// Reads a 128-bit little-endian quadword from RAM or scratchpad per bit 31.
+#[must_use]
+fn read_dma_qword(ram: &[u8], scratchpad: &[u8], addr: u32) -> Qword {
+    if (addr & ADDR_SPR_BIT) != 0 {
+        read_spr_qword(scratchpad, addr)
+    } else {
+        read_ram_qword(ram, addr)
+    }
+}
+
+/// Writes a 128-bit little-endian quadword to RAM or scratchpad per bit 31.
+fn write_dma_qword(ram: &mut [u8], scratchpad: &mut [u8], addr: u32, value: Qword) {
+    if (addr & ADDR_SPR_BIT) != 0 {
+        write_spr_qword(scratchpad, addr, value);
+    } else {
+        write_ram_qword(ram, addr, value);
+    }
+}
+
+/// Reads a 16-byte aligned quadword from main RAM (wrapping within 32 MB).
+#[must_use]
+fn read_ram_qword(ram: &[u8], addr: u32) -> Qword {
+    if ram.len() < 16 {
+        return 0;
+    }
+    let off = ((addr as usize) & !0xF) % (ram.len() & !0xF);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&ram[off..off + 16]);
+    Qword::from_le_bytes(bytes)
+}
+
+/// Writes a 16-byte aligned quadword to main RAM (wrapping within 32 MB).
+fn write_ram_qword(ram: &mut [u8], addr: u32, value: Qword) {
+    if ram.len() < 16 {
+        return;
+    }
+    let off = ((addr as usize) & !0xF) % (ram.len() & !0xF);
+    ram[off..off + 16].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Reads a 16-byte aligned quadword from scratchpad RAM (wrapping within 16 KB).
+#[must_use]
+fn read_spr_qword(scratchpad: &[u8], addr: u32) -> Qword {
+    if scratchpad.len() < 16 {
+        return 0;
+    }
+    let off = ((addr as usize) & (SPR_LEN - 1) & !0xF) % (scratchpad.len() & !0xF);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&scratchpad[off..off + 16]);
+    Qword::from_le_bytes(bytes)
+}
+
+/// Writes a 16-byte aligned quadword to scratchpad RAM (wrapping within 16 KB).
+fn write_spr_qword(scratchpad: &mut [u8], addr: u32, value: Qword) {
+    if scratchpad.len() < 16 {
+        return;
+    }
+    let off = ((addr as usize) & (SPR_LEN - 1) & !0xF) % (scratchpad.len() & !0xF);
+    scratchpad[off..off + 16].copy_from_slice(&value.to_le_bytes());
+}

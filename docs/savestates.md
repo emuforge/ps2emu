@@ -1,7 +1,8 @@
 # Savestates
 
-How ps2emu saves and restores the console's state with forge's `forge-state`. Nothing is saved yet: the
-sections and their layout tests are there, and the parts fill them in as they are built.
+How ps2emu saves and restores the console's state with forge's `forge-state`. `ps2emu-core` saves and loads
+all 13 sections in order (`Machine::save_all` and `Machine::load_all`), and each part fills in its section as
+it is built.
 
 ## File format and sections
 
@@ -11,9 +12,9 @@ section is a four-letter tag, a version and a length, and then the crate's plain
 
 | Order | Tag | Version | Crate | Contents |
 |---|---|---|---|---|
-| 1 | `PS2 ` | 1 | `ps2emu-core` | the EE cycle that the machine has reached |
-| 2 | `EE  ` | 1 | `ps2-ee` | the program counter |
-| 3 | `EBUS` | 1 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, the raised lines, the DMAC's registers, its ten channels' registers, the four timers' registers |
+| 1 | `PS2 ` | 1 | `ps2emu-core` | the EE cycle that the machine has reached, the processor slice length, and active flags for the IOP and VU0/VU1 micro mode |
+| 2 | `EE  ` | 1 | `ps2-ee` | its time, PC, delay-slot state, 32 128-bit GPRs, `HI`/`LO`/`HI1`/`LO1`/`SA`, COP0 registers, 48-entry TLB and timer, COP1 registers and FPU state, and visible I-Cache and D-Cache state |
+| 3 | `EBUS` | 1 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, the raised lines, the DMAC's registers, its ten channels' registers and in-flight transfer state, the four timers' registers, and the PAL/NTSC flag |
 | 4 | `VU  ` | 1 | `ps2-vu` | VU0's and VU1's time, code memory and data memory |
 | 5 | `VIF ` | 1 | `ps2-vif` | VIF0's and VIF1's time and `STAT` |
 | 6 | `GIF ` | 1 | `ps2-gif` | its time, `GIF_MODE`, `GIF_STAT`, `GIF_P3CNT`, `GIF_P3TAG`, the waiting and running paths, PATH3's mask |

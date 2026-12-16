@@ -1,8 +1,8 @@
 # Architecture
 
-How ps2emu is put together, and how its parts run and talk to each other. The crates and the types
-between them are there; the parts themselves are not built yet. What this page says of how they run is
-what those types fix, and each part's page in [the hardware](hw/README.md) says what it rests on.
+How ps2emu is put together, and how its parts run and talk to each other. The crates, the types between
+them, `ps2-ee`, `ps2-bus`, `ps2emu-core` and `apps/ps2emu-dev` are in place; the remaining hardware crates
+are being built on those interfaces. Each part's page in [the hardware](hw/README.md) says what it rests on.
 
 ## The parts
 
@@ -25,10 +25,11 @@ meets the others only through `ps2-types`.
 | `ps2-cdvd` | The CD and DVD drive |
 | `ps2-sio2` | SIO2: controllers, memory cards and the multitap |
 | `ps2-bios` | Our own BIOS: the EE kernel, the I/O processor's kernel and the `rom0:` modules |
-| `ps2emu-core` | The core: the order of the savestate's sections now; later the parts, the deadline and the emuforge interface |
+| `ps2emu-core` | The core: owns every part in `Machine`, drives the one `Deadline` and video `FrameClock`, catches parts up at the deadline and on access, enforces the processor slice rule, sideloads ELF32 MIPS executables into EE RAM (`elf`), and saves or restores all 13 savestate sections in order |
+| `apps/ps2emu-dev` | Headless developer CLI for sideloading ELFs and running `run`, `verify`, `core`, `reload` and `info` ([Development](development.md)) |
 
-The app crates (`apps/ps2emu`, and `apps/ps2emu-core`, which exports `forge-c` as the PS2 is a live core)
-come with the milestone that makes them.
+The remaining app crates (`apps/ps2emu`, `apps/ps2emu-core` exporting `forge-c` as the PS2 is a live
+core, and `apps/ps2emu-lab`) come with the milestones that make them.
 
 ## Time
 
@@ -74,8 +75,9 @@ catches up, so no clock can drift. Time is counted in EE cycles everywhere, on t
   being run. Each is caught up when the EE touches what it shares with it (the SIF's registers, the I/O
   processor's RAM, a vector unit's memory or registers), and at least once per slice. **What one of them does
   to another part is seen at most one slice late.** This is the one place where the design is not exact. How
-  short a slice has to be is **not known**: ps2autotests' SIF and VU tests and games will settle it, and the
-  value goes here with the test that set it.
+  short a slice has to be is **not known**: custom SIF ELFs, ps2autotests' VU tests and games will settle it,
+  and the value goes here with the test that set it. `ps2emu-core` starts with `DEFAULT_PROCESSOR_SLICE = 256` EE
+  cycles (32 IOP cycles at 8:1) as an initial deterministic slice length.
 
 ### Who can hold up whom
 
@@ -93,7 +95,7 @@ catches up, so no clock can drift. Time is counted in EE cycles everywhere, on t
 |---|---|
 | EE and every device on its bus | `EeBus` and `Device`: reads and writes of 8 to 128 bits at an offset in the device's region, each with its cost in EE cycles |
 | EE and the scratchpad | through its virtual map only; the bus owns the scratchpad, as the DMAC reaches it too (`EeBus::scratchpad`) |
-| DMAC and VIF0, VIF1, GIF, IPU, SIF, scratchpad | `DmaPeer`: `dreq`, `transfer_qwords`, `end`; channels 0 to 9 |
+| DMAC and VIF0, VIF1, GIF, IPU, SIF, scratchpad | `DmaPeer`: `dreq`, `transfer_qwords`, `transfer_tag_upper`, `end`; channels 0 to 9 |
 | I/O processor's DMA and SIF, drive, SPU2, SIO2 | `IopDmaPeer`: the same handshake in 32-bit words; channels 0 to 12 |
 | EE and I/O processor | the SIF: its FIFOs, with the EE's channels 5, 6 and 7 at one end and the I/O processor's 9, 10 and 2 at the other, its mailbox registers at the same offsets on both buses, and the EE's view of the I/O processor's RAM at 1C000000h |
 | VIF0 and VU0, VIF1 and VU1 | the VIF writes the unit's memories and starts its programs |
@@ -114,9 +116,9 @@ each crate pins the section's layout (`the_saved_layout_of_..._is_pinned`).
 
 | Order | Tag | Version | Crate | What is in it now |
 |---|---|---|---|---|
-| 1 | `PS2 ` | 1 | `ps2emu-core` | the time |
-| 2 | `EE  ` | 1 | `ps2-ee` | the program counter |
-| 3 | `EBUS` | 1 | `ps2-bus` | its time, main RAM, the scratchpad, the interrupt controller, the DMAC and its ten channels, the four timers |
+| 1 | `PS2 ` | 1 | `ps2emu-core` | the time, slice length, and which sliced processors (IOP, VU0/VU1 micro) are active |
+| 2 | `EE  ` | 1 | `ps2-ee` | its time, PC, delay-slot state, 32 128-bit GPRs, `HI`/`LO`/`HI1`/`LO1`/`SA`, COP0 registers, 48-entry TLB and timer, COP1 registers and FPU state, and visible I-Cache and D-Cache state |
+| 3 | `EBUS` | 1 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, raised lines, the DMAC and its ten channels (including in-flight chain/MFIFO/interleave state), the four timers, and the PAL/NTSC timing flag |
 | 4 | `VU  ` | 1 | `ps2-vu` | each unit's time and memories |
 | 5 | `VIF ` | 1 | `ps2-vif` | each VIF's time and status |
 | 6 | `GIF ` | 1 | `ps2-gif` | its time, its registers and which path runs |

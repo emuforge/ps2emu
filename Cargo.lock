@@ -131,3 +131,11 @@ dependencies = [
  "ps2-vif",
  "ps2-vu",
 ]
+
+[[package]]
+name = "ps2emu-dev"
+version = "0.1.0"
+dependencies = [
+ "ps2-types",
+ "ps2emu-core",
+]
