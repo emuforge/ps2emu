@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ee_kernel;
+pub mod ee_threads;
 pub mod iop_boot;
 pub mod iop_kernel;
 pub mod iop_modules;
@@ -206,22 +207,115 @@ pub fn overlay_ee_kernel(ee_ram: &mut [u8], build: &BiosBuild, preserve_ranges: 
         }
     }
 
-    // 3. Initialize our kernel data block (`0001_1000h`..`0001_102Ch`) to boot
-    //    defaults so swapped-in `ps2-bios` handlers do not observe unrelated
-    //    bytes from another firmware's kernel RAM.
-    let data_phys = (ee_kernel::EE_KERNEL_DATA_ADDR - EE_KERNEL_BASE) as usize;
-    let default_words: [u32; 11] = [0, 0, 0x01FF_0000, 0x01FF_0000, 0, 0, 0, 0, 1, 1, 0];
-    for (i, &word) in default_words.iter().enumerate() {
-        let base = data_phys + i * 4;
+    // Helper closures honoring `preserve_ranges` byte-by-byte.
+    let write_word = |ram: &mut [u8], phys_base: u32, word: u32| {
+        let base = phys_base as usize;
         for (j, &b) in word.to_le_bytes().iter().enumerate() {
-            let phys = (base + j) as u32;
-            if base + j < ee_ram.len() && !is_preserved(phys) {
-                ee_ram[base + j] = b;
+            let phys = phys_base + j as u32;
+            if base + j < ram.len() && !is_preserved(phys) {
+                ram[base + j] = b;
             }
         }
-    }
+    };
+    let fill_words = |ram: &mut [u8], phys_start: u32, count: usize, word: u32| {
+        for i in 0..count {
+            write_word(ram, phys_start + (i as u32) * 4, word);
+        }
+    };
 
-    // 4. Install `EENULL` idle stub at `0008_1FC0h` (assembled via `Assembler`)
+    // 3. Initialize kernel scalar variables (`0001_1000h..0001_1043h`) and
+    //    32 software SIF register slots (`0001_1100h..0001_117Fh`).
+    let data_phys = ee_kernel::EE_KERNEL_DATA_ADDR - EE_KERNEL_BASE;
+    let default_words: [u32; 17] = [
+        0,           // saved_user_sp
+        0,           // neg_saved_ra
+        0x01FF_0000, // main_stack_base
+        0x01FF_0000, // heap_end
+        0,           // gs_imr_lo
+        0,           // gs_imr_hi
+        0,           // vsync_flag_ptr
+        0,           // vsync_csr_ptr
+        1,           // boot_done
+        1,           // sif_dma_id
+        0,           // sif_last_id
+        1,           // cur_tid (main thread = 1)
+        0,           // need_resched
+        1,           // next_handler_id
+        0,           // irq_resched
+        0,           // irq_depth
+        0,           // config_word (syscalls 4Ah/4Bh)
+    ];
+    for (i, &word) in default_words.iter().enumerate() {
+        write_word(ee_ram, data_phys + (i as u32) * 4, word);
+    }
+    fill_words(ee_ram, ee_kernel::EE_SIF_SREG_ADDR - EE_KERNEL_BASE, 32, 0);
+
+    // 4. Initialize Stage 3 TCB table (`0002_0000h..0002_7FFFh`): zero all 256
+    //    entries, then seed `tid = 0` (`EENULL`) and `tid = 1` (main thread).
+    let tcb_phys = ee_threads::EE_TCB_TABLE_ADDR - EE_KERNEL_BASE;
+    fill_words(
+        ee_ram,
+        tcb_phys,
+        ((ee_threads::EE_MAX_THREADS * ee_threads::EE_TCB_SIZE) / 4) as usize,
+        0,
+    );
+    let null_kseg0 = EE_KERNEL_BASE | ee_kernel::EE_NULL_PHYS;
+    // TCB 0 (`EENULL`)
+    write_word(ee_ram, tcb_phys + ee_threads::TCB_PREV as u32, u32::MAX);
+    write_word(ee_ram, tcb_phys + ee_threads::TCB_NEXT as u32, u32::MAX);
+    write_word(ee_ram, tcb_phys + ee_threads::TCB_STATUS as u32, ee_threads::THS_READY);
+    write_word(ee_ram, tcb_phys + ee_threads::TCB_FUNC as u32, null_kseg0);
+    write_word(ee_ram, tcb_phys + ee_threads::TCB_ENTRY_FUNC as u32, null_kseg0);
+    write_word(ee_ram, tcb_phys + ee_threads::TCB_CUR_PRIO as u32, 128);
+    write_word(ee_ram, tcb_phys + ee_threads::TCB_INIT_PRIO as u32, 128);
+    write_word(ee_ram, tcb_phys + ee_threads::TCB_SEMA_ID as u32, u32::MAX);
+    // TCB 1 (main thread)
+    let tcb1_phys = tcb_phys + ee_threads::EE_TCB_SIZE;
+    write_word(ee_ram, tcb1_phys + ee_threads::TCB_PREV as u32, u32::MAX);
+    write_word(ee_ram, tcb1_phys + ee_threads::TCB_NEXT as u32, u32::MAX);
+    write_word(ee_ram, tcb1_phys + ee_threads::TCB_STATUS as u32, ee_threads::THS_RUN);
+    write_word(ee_ram, tcb1_phys + ee_threads::TCB_SEMA_ID as u32, u32::MAX);
+    write_word(ee_ram, tcb1_phys + ee_threads::TCB_INIT_STACK as u32, 0x01FF_0000);
+    write_word(ee_ram, tcb1_phys + ee_threads::TCB_HEAP_BASE as u32, 0x01FF_0000);
+    write_word(ee_ram, tcb1_phys + ee_threads::TCB_STACK_SIZE as u32, 0x0001_0000);
+
+    // 5. Initialize 128 per-priority ready queues (`0002_8000h..0002_83FFh`) to `-1`.
+    fill_words(
+        ee_ram,
+        ee_threads::EE_READY_QUEUE_ADDR - EE_KERNEL_BASE,
+        (ee_threads::EE_PRIORITY_COUNT * 2) as usize,
+        u32::MAX,
+    );
+
+    // 6. Zero 256 semaphores (`0003_0000h..0003_3FFFh`).
+    fill_words(
+        ee_ram,
+        ee_threads::EE_SEMA_TABLE_ADDR - EE_KERNEL_BASE,
+        ((ee_threads::EE_MAX_SEMAS * ee_threads::EE_SEMA_SIZE) / 4) as usize,
+        0,
+    );
+
+    // 7. Zero INTC/DMAC handler tables (`0003_4000h..0003_583Fh`) and set all
+    //    16 INTC cause heads and 16 DMAC channel heads to `-1`.
+    let hdl_phys = ee_threads::EE_HANDLER_TABLE_ADDR - EE_KERNEL_BASE;
+    let hdl_end = (ee_threads::EE_DMAC_NODES_ADDR
+        + ee_threads::EE_HANDLER_NODE_COUNT * ee_threads::EE_HANDLER_NODE_SIZE)
+        - EE_KERNEL_BASE;
+    fill_words(ee_ram, hdl_phys, ((hdl_end - hdl_phys) / 4) as usize, 0);
+    fill_words(
+        ee_ram,
+        ee_threads::EE_INTC_HEADS_ADDR - EE_KERNEL_BASE,
+        ee_threads::EE_HANDLER_CAUSE_COUNT as usize,
+        u32::MAX,
+    );
+    fill_words(
+        ee_ram,
+        ee_threads::EE_DMAC_HEADS_ADDR - EE_KERNEL_BASE,
+        ee_threads::EE_HANDLER_CAUSE_COUNT as usize,
+        u32::MAX,
+    );
+
+    // 8. Install `EENULL` idle stub at `0008_1FC0h` (assembled via `Assembler`)
     //    if not preserved.
     let null_phys = ee_kernel::EE_NULL_PHYS as usize;
     let null_bytes = ee_kernel::assemble_ee_null();
@@ -303,6 +397,7 @@ mod tests {
         ram[0x0007_6000] = 0xAB;
         ram[0x0008_2000] = 0xCD;
         ram[0x0001_01D0] = 0x55; // custom syscall 74h slot
+        ram[0x0001_1040] = 0x77; // config word overwritten with 0 by overlay
 
         overlay_ee_kernel(
             &mut ram,
@@ -321,5 +416,105 @@ mod tests {
             ram[0x0001_01FF],
         ]);
         assert_eq!(sys7f, bios.ee_kernel.syscall_table[0x7F]);
+
+        // Verify Stage 3 tables initialized by `overlay_ee_kernel`:
+        // `cur_tid == 1`, TCB 1 status == THS_RUN, ready queue 0 head == -1,
+        // INTC cause 0 head == -1, DMAC channel 0 head == -1.
+        let rd32 =
+            |off: usize| u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]);
+        assert_eq!(rd32(0x0001_102C), 1);
+        assert_eq!(rd32(0x0001_1040), 0);
+        assert_eq!(rd32(0x0002_0088), ee_threads::THS_RUN);
+        assert_eq!(rd32(0x0002_8000), u32::MAX);
+        assert_eq!(rd32(0x0003_4000), u32::MAX);
+        assert_eq!(rd32(0x0003_5000), u32::MAX);
+    }
+
+    #[test]
+    fn stage3_syscalls_populated_and_kernel_fits_64kb() {
+        let bios = build();
+        assert!(
+            bios.ee_kernel.image.len() <= 0x1_0000,
+            "EE kernel exceeded 64 KB: 0x{:X}",
+            bios.ee_kernel.image.len()
+        );
+
+        let table = &bios.ee_kernel.syscall_table;
+        // Slot `0x55` is unimplemented and serves as the `lbl_unimpl` sentinel.
+        let unimpl = table[0x55];
+        for &slot in &[
+            0x10usize, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x29, 0x2A,
+            0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
+            0x39, 0x3A, 0x3C, 0x3D, 0x3E, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x4A, 0x4B,
+            0x79, 0x7A,
+        ] {
+            assert_ne!(table[slot], unimpl, "Stage 3 syscall slot 0x{slot:02X} must be populated");
+            assert!(
+                table[slot] >= EE_KERNEL_BASE && table[slot] < EE_SYSCALL_TABLE_ADDR,
+                "Stage 3 syscall 0x{slot:02X} target 0x{:08X} out of kernel range",
+                table[slot]
+            );
+        }
+
+        // ELF-installed or not-yet-observed syscalls remain unimplemented.
+        for &slot in &[0x56usize, 0x5A, 0x5B, 0x82] {
+            assert_eq!(table[slot], unimpl, "Syscall slot 0x{slot:02X} must remain unimplemented");
+        }
+    }
+
+    #[test]
+    fn sifcmd_exports_17h_and_fileio_links_ioman_write_and_get_other_data() {
+        let mut ram = vec![0u8; iop_state::IOP_RAM_SIZE as usize];
+        let rd32 =
+            |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let find_magic = |buf: &[u8], base: u32, magic: u32| -> Vec<u32> {
+            (0..buf.len().saturating_sub(20))
+                .step_by(4)
+                .filter(|&off| rd32(buf, off) == magic)
+                .map(|off| base + off as u32)
+                .collect()
+        };
+
+        let ioman = irx::relocate_irx_elf(&iop_kernel::build_ioman_irx(), 0x0001_0000)
+            .expect("IOMAN relocates");
+        let sifcmd = irx::relocate_irx_elf(&iop_kernel::build_sifcmd_irx(), 0x0002_0000)
+            .expect("SIFCMD relocates");
+        let fileio = irx::relocate_irx_elf(&iop_kernel::build_fileio_irx(), 0x0003_0000)
+            .expect("FILEIO relocates");
+
+        ram[0x0001_0000..0x0001_0000 + ioman.image.len()].copy_from_slice(&ioman.image);
+        ram[0x0002_0000..0x0002_0000 + sifcmd.image.len()].copy_from_slice(&sifcmd.image);
+        ram[0x0003_0000..0x0003_0000 + fileio.image.len()].copy_from_slice(&fileio.image);
+
+        let ioman_exps = find_magic(&ioman.image, ioman.load_base, irx::EXPORT_MAGIC);
+        let sifcmd_exps = find_magic(&sifcmd.image, sifcmd.load_base, irx::EXPORT_MAGIC);
+        assert_eq!(ioman_exps.len(), 1);
+        assert_eq!(sifcmd_exps.len(), 1);
+
+        // Verify SIFCMD export 0x17 (`sceSifGetOtherData`) is distinct from an
+        // unpopulated sparse stub slot (`0x16`) and sits inside SIFCMD's image.
+        let sc_exp_off = sifcmd_exps[0] as usize;
+        let slot_16 = rd32(&ram, sc_exp_off + 20 + 0x16 * 4);
+        let slot_17 = rd32(&ram, sc_exp_off + 20 + 0x17 * 4);
+        let slot_18 = rd32(&ram, sc_exp_off + 20 + 0x18 * 4);
+        assert_ne!(slot_17, 0);
+        assert_ne!(slot_17, slot_16, "SIFCMD export 0x17 must not be the default stub");
+        assert!(
+            slot_17 >= sifcmd.load_base && slot_17 < sifcmd.load_base + sifcmd.image.len() as u32
+        );
+        assert_ne!(slot_18, 0);
+
+        // Verify FILEIO links 3 IOMAN imports (`04h`, `05h`, `07h`) and 2 SIFCMD
+        // imports (`11h`, `17h`).
+        let mut linker = irx::LoadCoreLinker::default();
+        assert!(linker.register_export(&mut ram, ioman_exps[0]));
+        assert!(linker.register_export(&mut ram, sifcmd_exps[0]));
+
+        let fio_imps = find_magic(&fileio.image, fileio.load_base, irx::IMPORT_MAGIC);
+        let mut total_patched = 0usize;
+        for imp in fio_imps {
+            total_patched += linker.link_import(&mut ram, imp);
+        }
+        assert_eq!(total_patched, 5, "FILEIO must link 3 IOMAN + 2 SIFCMD stubs");
     }
 }

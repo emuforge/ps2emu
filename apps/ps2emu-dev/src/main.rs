@@ -15,12 +15,19 @@ use std::time::Instant;
 
 use ps2_core::elf;
 use ps2_core::{
-    DEFAULT_SIDELOAD_SP, Machine, PowerOn, RunSummary, Settings, StopReason, VideoStandard,
+    DEFAULT_SIDELOAD_SP, IopTtyRing, KPUTCHAR_CAP, Machine, MachineObserver, PowerOn, RunOptions,
+    RunSummary, Settings, StepObserver, StopReason, VideoStandard,
 };
 use ps2_types::Cycle;
 
 const DEFAULT_FRAMES: usize = 60;
 const DEFAULT_UNTIL_PC_FRAMES: usize = 600;
+const EE_COMMON_VECTOR: u32 = 0x8000_0180;
+const EXC_CODE_SYSCALL: u32 = 8;
+const DEFAULT_IOP_SIF1_RECV_ADDR: u32 = 0x0000_3000;
+const SIF_CMD_RPC_BIND: u32 = 0x8000_0009;
+const SIF_CMD_RPC_CALL: u32 = 0x8000_000A;
+const TRACE_SYSCALLS_LINE_CAP: usize = 256;
 
 const USAGE: &str = "\
 usage: ps2emu-dev COMMAND ELF [options]
@@ -49,6 +56,8 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
   --regs                `run`: print final EE PC and GPR summary to stderr
   --dump-addr HEX:LEN   `run`: hex-dump LEN bytes of EE RAM or scratchpad at HEX to stderr
   --kputchar            `run`: print bytes written to KPUTCHAR (0x1000F180) to stderr
+  --bios                `run`: boot built-in ps2-bios before loading the ELF (alias: --with-bios)
+  --trace-syscalls      `run`: log EE SYSCALL entries and SIF1 BIND/CALL packets to stderr
 
 It ends with status 3 when the core refuses the ELF.
 ";
@@ -78,6 +87,8 @@ struct Options {
     regs: bool,
     dump_addr: Option<DumpRange>,
     kputchar: bool,
+    bios: bool,
+    trace_syscalls: bool,
     #[cfg(feature = "firmware")]
     firmware: Option<String>,
     #[cfg(feature = "firmware")]
@@ -167,6 +178,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         regs: false,
         dump_addr: None,
         kputchar: false,
+        bios: false,
+        trace_syscalls: false,
         #[cfg(feature = "firmware")]
         firmware: None,
         #[cfg(feature = "firmware")]
@@ -222,6 +235,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 opts.dump_addr = Some(parse_dump_range(raw)?);
             }
             "--kputchar" => opts.kputchar = true,
+            "--bios" | "--with-bios" => opts.bios = true,
+            "--trace-syscalls" => opts.trace_syscalls = true,
             #[cfg(feature = "firmware")]
             "--firmware" => {
                 opts.firmware = Some(next_arg(rest, &mut i, "--firmware")?.to_owned());
@@ -268,19 +283,40 @@ fn cpu_seconds(start: Instant) -> f64 {
     ran.map_or_else(|| start.elapsed().as_secs_f64(), |ns| ns / 1e9)
 }
 
-/// Builds a machine with the ELF loaded, returning a `refused: ...` error on bad ELFs.
+/// Builds a machine with the ELF loaded (optionally after booting built-in
+/// `ps2-bios`), returning `(machine, exit_pc)` or a `refused: ...` error on
+/// bad ELFs.
+fn load_machine_for_opts(
+    elf_bytes: &[u8],
+    settings: Settings,
+    sp: u32,
+    headless: bool,
+    bios: bool,
+) -> Result<(Machine, Option<u32>), String> {
+    let mut machine = Machine::with_settings(settings);
+    machine.set_headless(headless);
+    if bios {
+        let (_loaded, exit_pc) = machine
+            .load_elf_with_bios(elf_bytes, settings.power_on, sp)
+            .map_err(|e| format!("refused: {e}"))?;
+        Ok((machine, Some(exit_pc)))
+    } else {
+        machine
+            .load_elf_with_options(elf_bytes, settings.power_on, sp)
+            .map_err(|e| format!("refused: {e}"))?;
+        Ok((machine, None))
+    }
+}
+
+/// Builds a bare-metal machine with the ELF sideloaded, returning a
+/// `refused: ...` error on bad ELFs.
 fn load_machine(
     elf_bytes: &[u8],
     settings: Settings,
     sp: u32,
     headless: bool,
 ) -> Result<Machine, String> {
-    let mut machine = Machine::with_settings(settings);
-    machine.set_headless(headless);
-    machine
-        .load_elf_with_options(elf_bytes, settings.power_on, sp)
-        .map_err(|e| format!("refused: {e}"))?;
-    Ok(machine)
+    load_machine_for_opts(elf_bytes, settings, sp, headless, false).map(|(m, _)| m)
 }
 
 /// The four per-frame hashes written by `verify`: memory, picture, sound, state.
@@ -402,11 +438,278 @@ fn format_run_json(summary: RunSummary, us: f64, ram: u64) -> String {
         StopReason::FrameLimit => "frames",
         StopReason::CycleLimit => "cycles",
         StopReason::ReachedPc => "pc",
+        StopReason::Exited => "exit",
     };
     let RunSummary { frames, cycles, pc, .. } = summary;
     format!(
         "{{\"frames\":{frames},\"cycles\":{cycles},\"pc\":\"0x{pc:08x}\",\"stop\":\"{stop_str}\",\"us\":{us:.2},\"ram\":\"{ram:016x}\"}}"
     )
+}
+
+/// Zero-cost observer used by `run_traced` to step via [`Machine::step_ee_observed`].
+struct TraceNoopObserver;
+
+impl StepObserver for TraceNoopObserver {}
+impl MachineObserver for TraceNoopObserver {}
+
+/// Writes one bounded trace line (or a single truncation marker when `cap` is
+/// reached) without mutating guest state.
+fn write_trace_line(out: &mut impl Write, logged: &mut usize, cap: usize, line: &str) {
+    if *logged < cap {
+        let _ = writeln!(out, "{line}");
+        *logged += 1;
+    } else if *logged == cap {
+        let _ = writeln!(out, "[trace] ... truncated after {cap} lines");
+        *logged += 1;
+    }
+}
+
+/// Formats an EE `SYSCALL` entry captured at `0x8000_0180` (`ExcCode == 8`).
+fn format_syscall_trace(v1: i32, a0: u32, a1: u32, a2: u32, a3: u32, epc: u32) -> String {
+    if v1 < 0 {
+        let mag = v1.unsigned_abs();
+        format!(
+            "[trace] syscall v1=-0x{mag:02x} ({v1}) a0=0x{a0:08x} a1=0x{a1:08x} a2=0x{a2:08x} a3=0x{a3:08x} epc=0x{epc:08x}"
+        )
+    } else {
+        format!(
+            "[trace] syscall v1=0x{v1:02x} ({v1}) a0=0x{a0:08x} a1=0x{a1:08x} a2=0x{a2:08x} a3=0x{a3:08x} epc=0x{epc:08x}"
+        )
+    }
+}
+
+/// Reads a little-endian `u32` from a 64-byte SIF1 packet buffer.
+fn pkt_u32(pkt: &[u8; 64], off: usize) -> u32 {
+    u32::from_le_bytes([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]])
+}
+
+/// Snapshots the 64-byte IOP SIF1 receive buffer at `SMCOM` (falling back to
+/// `0x0000_3000`) without mutating guest IOP RAM.
+fn read_sif1_recv_pkt(machine: &Machine) -> Option<[u8; 64]> {
+    let ram = &machine.iop.ram;
+    let addr = if machine.sif.smcom != 0
+        && (machine.sif.smcom as usize).checked_add(64).is_some_and(|end| end <= ram.len())
+    {
+        machine.sif.smcom as usize
+    } else {
+        DEFAULT_IOP_SIF1_RECV_ADDR as usize
+    };
+    let slice = ram.get(addr..addr + 64)?;
+    let mut pkt = [0u8; 64];
+    pkt.copy_from_slice(slice);
+    Some(pkt)
+}
+
+/// Formats a SIF1 `BIND` or `CALL` packet observed in IOP RAM, if `pkt` carries
+/// a `BIND` (`0x8000_0009`) or `CALL` (`0x8000_000A`) command ID.
+fn format_sif1_trace(machine: &Machine, pkt: &[u8; 64]) -> Option<String> {
+    let cid = pkt_u32(pkt, 8);
+    match cid {
+        SIF_CMD_RPC_BIND => {
+            let rec_id = pkt_u32(pkt, 16);
+            let rpc_id = pkt_u32(pkt, 24);
+            let client = pkt_u32(pkt, 28);
+            let sid = pkt_u32(pkt, 32);
+            Some(format!(
+                "[trace] sif1 BIND sid=0x{sid:08x} client=0x{client:08x} rpc_id=0x{rpc_id:08x} rec_id=0x{rec_id:08x}"
+            ))
+        }
+        SIF_CMD_RPC_CALL => {
+            let fno = pkt_u32(pkt, 32);
+            let send_size = pkt_u32(pkt, 36);
+            let receive = pkt_u32(pkt, 40);
+            let recv_size = pkt_u32(pkt, 44);
+            let rmode = pkt_u32(pkt, 48);
+            let server = pkt_u32(pkt, 52);
+            let ram_len = machine.iop.ram.len();
+            if server != 0 && (server as usize).checked_add(12).is_some_and(|e| e <= ram_len) {
+                let sid = machine.iop.read_ram32(server);
+                let buff = machine.iop.read_ram32(server + 8);
+                if send_size > 0
+                    && buff != 0
+                    && (buff as usize).checked_add(16).is_some_and(|e| e <= ram_len)
+                {
+                    let w0 = machine.iop.read_ram32(buff);
+                    let w1 = machine.iop.read_ram32(buff + 4);
+                    let w2 = machine.iop.read_ram32(buff + 8);
+                    let w3 = machine.iop.read_ram32(buff + 12);
+                    if send_size > 16
+                        && (buff as usize).checked_add(32).is_some_and(|e| e <= ram_len)
+                    {
+                        let w4 = machine.iop.read_ram32(buff + 16);
+                        let w5 = machine.iop.read_ram32(buff + 20);
+                        let w6 = machine.iop.read_ram32(buff + 24);
+                        let w7 = machine.iop.read_ram32(buff + 28);
+                        let start = buff as usize;
+                        let preview_len = (send_size as usize).min(64).min(ram_len - start);
+                        let ascii: String = machine.iop.ram[start..start + preview_len]
+                            .iter()
+                            .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
+                            .collect();
+                        return Some(format!(
+                            "[trace] sif1 CALL sid=0x{sid:08x} fno=0x{fno:x} send={send_size} recv=0x{receive:08x} recv_size={recv_size} rmode=0x{rmode:x} server=0x{server:08x} buff=[0x{w0:08x},0x{w1:08x},0x{w2:08x},0x{w3:08x}] buff16=[0x{w4:08x},0x{w5:08x},0x{w6:08x},0x{w7:08x}] ascii=\"{ascii}\""
+                        ));
+                    }
+                    return Some(format!(
+                        "[trace] sif1 CALL sid=0x{sid:08x} fno=0x{fno:x} send={send_size} recv=0x{receive:08x} recv_size={recv_size} rmode=0x{rmode:x} server=0x{server:08x} buff=[0x{w0:08x},0x{w1:08x},0x{w2:08x},0x{w3:08x}]"
+                    ));
+                }
+                return Some(format!(
+                    "[trace] sif1 CALL sid=0x{sid:08x} fno=0x{fno:x} send={send_size} recv=0x{receive:08x} recv_size={recv_size} rmode=0x{rmode:x} server=0x{server:08x}"
+                ));
+            }
+            Some(format!(
+                "[trace] sif1 CALL fno=0x{fno:x} send={send_size} recv=0x{receive:08x} recv_size={recv_size} rmode=0x{rmode:x} server=0x{server:08x}"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Drains buffered `KPUTCHAR` and optional read-only IOP TTY ring bytes into `sink`.
+fn drain_traced_sinks(
+    machine: &mut Machine,
+    sink: &mut Option<&mut Vec<u8>>,
+    ring: Option<IopTtyRing>,
+    tty_read_pos: &mut u32,
+) {
+    if let Some(out) = sink.as_deref_mut() {
+        let _ = machine.drain_kputchar_into(out);
+        if let Some(r) = ring {
+            let _ = machine.drain_iop_tty_into(r, tty_read_pos, out);
+        }
+    }
+}
+
+/// Runs `machine` via [`Machine::step_ee_observed`] while logging EE `SYSCALL`
+/// entries (`0x8000_0180`, `ExcCode == 8`) and changed SIF1 `BIND`/`CALL`
+/// packets in IOP RAM (`SMCOM` / `0x0000_3000`) to `trace_out` up to
+/// `line_cap` lines, without mutating guest state.
+fn run_traced(
+    machine: &mut Machine,
+    mut opts: RunOptions<'_>,
+    trace_out: &mut impl Write,
+    line_cap: usize,
+) -> RunSummary {
+    let start_cycle = machine.now;
+    machine.ee.at = machine.now;
+    machine.refresh_deadline();
+    if machine.deadline().reached(machine.now) {
+        machine.catch_up_due();
+    }
+    let mut tty_read_pos = opts.iop_tty_ring.map_or(0, |ring| machine.iop_tty_pos(ring));
+    let mut last_sif1_pkt = read_sif1_recv_pkt(machine).unwrap_or([0u8; 64]);
+    let mut lines_logged = 0usize;
+    let mut observer = TraceNoopObserver;
+
+    if opts.target_pc == Some(machine.ee.pc) {
+        drain_traced_sinks(machine, &mut opts.kputchar_sink, opts.iop_tty_ring, &mut tty_read_pos);
+        return RunSummary { stop: StopReason::ReachedPc, frames: 0, cycles: 0, pc: machine.ee.pc };
+    }
+    if opts.exit_pc == Some(machine.ee.pc) {
+        drain_traced_sinks(machine, &mut opts.kputchar_sink, opts.iop_tty_ring, &mut tty_read_pos);
+        return RunSummary { stop: StopReason::Exited, frames: 0, cycles: 0, pc: machine.ee.pc };
+    }
+
+    let cpf = machine.frame_clock().cycles_per_frame();
+    let cycle_cap = opts.max_cycles.map(|limit| start_cycle.saturating_add(limit));
+    let mut frames_done = 0usize;
+
+    while frames_done < opts.max_frames {
+        let frame_end = machine.now.saturating_add(cpf);
+        let segment_end = cycle_cap.map_or(frame_end, |cap| frame_end.min(cap));
+        while machine.now < segment_end {
+            let prev_pc = machine.ee.pc;
+            let prev_iop_at = machine.iop.at;
+            let _ = machine.step_ee_observed(&mut observer);
+
+            if machine.ee.pc == EE_COMMON_VECTOR && prev_pc != EE_COMMON_VECTOR {
+                let exc_code = (machine.ee.cop0.cause_value() >> 2) & 0x1F;
+                if exc_code == EXC_CODE_SYSCALL {
+                    let line = format_syscall_trace(
+                        machine.ee.gpr[3].lo_u32() as i32,
+                        machine.ee.gpr[4].lo_u32(),
+                        machine.ee.gpr[5].lo_u32(),
+                        machine.ee.gpr[6].lo_u32(),
+                        machine.ee.gpr[7].lo_u32(),
+                        machine.ee.cop0.epc,
+                    );
+                    write_trace_line(trace_out, &mut lines_logged, line_cap, &line);
+                }
+            }
+
+            if let Some(pkt) = read_sif1_recv_pkt(machine)
+                && pkt != last_sif1_pkt
+            {
+                last_sif1_pkt = pkt;
+                if let Some(line) = format_sif1_trace(machine, &pkt) {
+                    write_trace_line(trace_out, &mut lines_logged, line_cap, &line);
+                }
+            }
+
+            if let Some(out) = opts.kputchar_sink.as_deref_mut() {
+                if machine.iop.at != prev_iop_at {
+                    let _ = machine.drain_kputchar_into(out);
+                    if let Some(ring) = opts.iop_tty_ring {
+                        let _ = machine.drain_iop_tty_into(ring, &mut tty_read_pos, out);
+                    }
+                } else if machine.kputchar_output().len() >= KPUTCHAR_CAP / 2 {
+                    let _ = machine.drain_kputchar_into(out);
+                }
+            }
+
+            if opts.target_pc == Some(machine.ee.pc) {
+                drain_traced_sinks(
+                    machine,
+                    &mut opts.kputchar_sink,
+                    opts.iop_tty_ring,
+                    &mut tty_read_pos,
+                );
+                return RunSummary {
+                    stop: StopReason::ReachedPc,
+                    frames: frames_done,
+                    cycles: machine.now - start_cycle,
+                    pc: machine.ee.pc,
+                };
+            }
+            if opts.exit_pc == Some(machine.ee.pc) {
+                drain_traced_sinks(
+                    machine,
+                    &mut opts.kputchar_sink,
+                    opts.iop_tty_ring,
+                    &mut tty_read_pos,
+                );
+                return RunSummary {
+                    stop: StopReason::Exited,
+                    frames: frames_done,
+                    cycles: machine.now - start_cycle,
+                    pc: machine.ee.pc,
+                };
+            }
+        }
+        if machine.now >= frame_end {
+            frames_done += 1;
+        }
+        drain_traced_sinks(machine, &mut opts.kputchar_sink, opts.iop_tty_ring, &mut tty_read_pos);
+        if let Some(cap) = cycle_cap
+            && machine.now >= cap
+        {
+            return RunSummary {
+                stop: StopReason::CycleLimit,
+                frames: frames_done,
+                cycles: machine.now - start_cycle,
+                pc: machine.ee.pc,
+            };
+        }
+    }
+
+    drain_traced_sinks(machine, &mut opts.kputchar_sink, opts.iop_tty_ring, &mut tty_read_pos);
+    RunSummary {
+        stop: StopReason::FrameLimit,
+        frames: frames_done,
+        cycles: machine.now - start_cycle,
+        pc: machine.ee.pc,
+    }
 }
 
 /// Formats a slice of EE main RAM or scratchpad at `range` as hex lines.
@@ -509,16 +812,31 @@ fn dispatch(opts: &Options, elf_bytes: &[u8]) -> Result<(), String> {
         }
         "run" => {
             for _ in 0..opts.times {
-                let mut machine = load_machine(elf_bytes, settings, opts.sp, opts.headless)?;
+                let (mut machine, exit_pc) =
+                    load_machine_for_opts(elf_bytes, settings, opts.sp, opts.headless, opts.bios)?;
+                let mut kputchar_sink = opts.kputchar.then(Vec::new);
+                let run_opts = RunOptions {
+                    max_frames: frames,
+                    max_cycles: opts.max_cycles,
+                    target_pc: opts.until_pc,
+                    exit_pc,
+                    kputchar_sink: kputchar_sink.as_mut(),
+                    iop_tty_ring: opts.bios.then_some(IopTtyRing::BIOS_DEFAULT),
+                };
                 let start = Instant::now();
                 let before = cpu_seconds(start);
-                let summary = machine.run_headless(frames, opts.max_cycles, opts.until_pc);
+                let summary = if opts.trace_syscalls {
+                    let mut stderr = std::io::stderr().lock();
+                    run_traced(&mut machine, run_opts, &mut stderr, TRACE_SYSCALLS_LINE_CAP)
+                } else {
+                    machine.run_headless_with_options(run_opts)
+                };
                 let elapsed_s = (cpu_seconds(start) - before).max(0.0);
                 let denom = summary.frames.max(1) as f64;
                 let us = elapsed_s * 1e6 / denom;
                 let ram = hash_bytes(1, machine.ram());
-                if opts.kputchar {
-                    let text = String::from_utf8_lossy(machine.kputchar_output());
+                if let Some(bytes) = kputchar_sink {
+                    let text = String::from_utf8_lossy(&bytes);
                     eprint!("{text}");
                 }
                 if opts.regs {
@@ -771,6 +1089,8 @@ mod tests {
             regs: true,
             dump_addr: Some(DumpRange { addr: 0x0020_0000, len: 4 }),
             kputchar: false,
+            bios: false,
+            trace_syscalls: false,
         };
         assert!(dispatch(&ok_opts, &elf).is_ok());
 
@@ -807,5 +1127,172 @@ mod tests {
             let err = dispatch(&opts, &elf).unwrap_err();
             assert!(err.contains("refuse to run"), "unexpected error for {cmd}: {err}");
         }
+    }
+
+    /// Encodes an R5900 program that streams `count` bytes to `KPUTCHAR`
+    /// (`0x1000_F180`), invokes `SYSCALL 0x7F`, `SYSCALL -0x7F`, and
+    /// `SYSCALL 0x04` (`Exit`), then spins as fallback.
+    fn make_bios_kputchar_and_exit_elf(entry: u32, count: u16) -> Vec<u8> {
+        let words: [u32; 19] = [
+            (15u32 << 26) | (8u32 << 16) | 0x1000, // 00: lui $t0, 0x1000
+            (13u32 << 26) | (8u32 << 21) | (8u32 << 16) | 0xF180, // 04: ori $t0, $t0, 0xF180
+            (9u32 << 26) | (9u32 << 16),           // 08: addiu $t1, $zero, 0
+            (13u32 << 26) | (10u32 << 16) | u32::from(count), // 0C: ori $t2, $zero, count
+            (12u32 << 26) | (9u32 << 21) | (11u32 << 16) | 0x000F, // 10: andi $t3, $t1, 15
+            (9u32 << 26) | (11u32 << 21) | (11u32 << 16) | u32::from(b'a'), // 14: + 'a'
+            (40u32 << 26) | (8u32 << 21) | (11u32 << 16), // 18: sb $t3, 0($t0)
+            (9u32 << 26) | (9u32 << 21) | (9u32 << 16) | 1, // 1C: addiu $t1, $t1, 1
+            (5u32 << 26) | (9u32 << 21) | (10u32 << 16) | u32::from((-5i16) as u16), // 20: bne -5
+            0,                                     // 24: nop
+            (9u32 << 26) | (4u32 << 16) | 0x0042,  // 28: addiu $a0, $zero, 0x42
+            (9u32 << 26) | (3u32 << 16) | 0x007F,  // 2C: addiu $v1, $zero, 0x7F
+            0x0000_000C,                           // 30: syscall (GetMemorySize)
+            (9u32 << 26) | (3u32 << 16) | u32::from((-0x7Fi16) as u16), // 34: $v1 = -0x7F
+            0x0000_000C,                           // 38: syscall (-0x7F)
+            (9u32 << 26) | (3u32 << 16) | 0x0004,  // 3C: addiu $v1, $zero, 0x04
+            0x0000_000C,                           // 40: syscall (Exit)
+            (4u32 << 26) | 0xFFFF,                 // 44: beq $zero, $zero, -1
+            0,                                     // 48: nop
+        ];
+        let mut payload = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            payload.extend_from_slice(&w.to_le_bytes());
+        }
+        make_elf(entry, &payload)
+    }
+
+    #[test]
+    fn cli_parses_bios_with_bios_and_trace_syscalls_flags() {
+        let bare: Vec<String> = ["run", "a.elf"].into_iter().map(String::from).collect();
+        let opts = parse_args(&bare).expect("parses bare");
+        assert!(!opts.bios);
+        assert!(!opts.trace_syscalls);
+
+        let with_bios: Vec<String> =
+            ["run", "a.elf", "--bios", "--trace-syscalls"].into_iter().map(String::from).collect();
+        let opts = parse_args(&with_bios).expect("parses --bios --trace-syscalls");
+        assert!(opts.bios);
+        assert!(opts.trace_syscalls);
+
+        let alias: Vec<String> =
+            ["run", "a.elf", "--with-bios"].into_iter().map(String::from).collect();
+        let opts = parse_args(&alias).expect("parses --with-bios");
+        assert!(opts.bios);
+        assert!(!opts.trace_syscalls);
+    }
+
+    #[test]
+    fn run_json_formats_exited_stop_reason() {
+        let summary =
+            RunSummary { stop: StopReason::Exited, frames: 0, cycles: 12_345, pc: 0x8000_1234 };
+        let line = format_run_json(summary, 5.25, 0x1234);
+        assert!(line.contains("\"stop\":\"exit\""));
+        assert!(line.contains("\"pc\":\"0x80001234\""));
+    }
+
+    #[test]
+    fn run_traced_logs_syscalls_streams_kputchar_and_stops_on_exit() {
+        let entry = 0x0010_0000u32;
+        let count: u16 = 5000;
+        let elf = make_bios_kputchar_and_exit_elf(entry, count);
+
+        let (mut machine, exit_pc) =
+            load_machine_for_opts(&elf, Settings::default(), DEFAULT_SIDELOAD_SP, true, true)
+                .expect("loads with BIOS");
+        assert!(exit_pc.is_some());
+
+        let mut sink = Vec::new();
+        let mut trace_buf = Vec::new();
+        let summary = run_traced(
+            &mut machine,
+            RunOptions {
+                max_frames: 1,
+                max_cycles: Some(250_000),
+                target_pc: None,
+                exit_pc,
+                kputchar_sink: Some(&mut sink),
+                iop_tty_ring: Some(IopTtyRing::BIOS_DEFAULT),
+            },
+            &mut trace_buf,
+            TRACE_SYSCALLS_LINE_CAP,
+        );
+        assert_eq!(summary.stop, StopReason::Exited);
+        assert_eq!(Some(summary.pc), exit_pc);
+
+        let expected: Vec<u8> = (0..usize::from(count)).map(|i| b'a' + (i as u8 & 0x0F)).collect();
+        assert_eq!(sink, expected);
+
+        let trace = String::from_utf8(trace_buf).expect("valid utf8 trace");
+        assert!(trace.contains("syscall v1=0x7f (127) a0=0x00000042"), "trace:\n{trace}");
+        assert!(trace.contains("epc=0x00100030"), "trace:\n{trace}");
+        assert!(trace.contains("syscall v1=-0x7f (-127)"), "trace:\n{trace}");
+        assert!(trace.contains("epc=0x00100038"), "trace:\n{trace}");
+        assert!(trace.contains("syscall v1=0x04 (4)"), "trace:\n{trace}");
+        assert!(trace.contains("epc=0x00100040"), "trace:\n{trace}");
+    }
+
+    #[test]
+    fn sif1_trace_formats_bind_and_call_packets_and_enforces_line_cap() {
+        let mut machine = Machine::new(PowerOn::default(), false);
+
+        // Synthetic BIND packet (`8000_0009h`) for FILEIO (`8000_0001h`).
+        let mut bind_pkt = [0u8; 64];
+        bind_pkt[8..12].copy_from_slice(&SIF_CMD_RPC_BIND.to_le_bytes());
+        bind_pkt[16..20].copy_from_slice(&1u32.to_le_bytes());
+        bind_pkt[24..28].copy_from_slice(&2u32.to_le_bytes());
+        bind_pkt[28..32].copy_from_slice(&0x0018_0000u32.to_le_bytes());
+        bind_pkt[32..36].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+        let bind_line = format_sif1_trace(&machine, &bind_pkt).expect("formats BIND");
+        assert!(bind_line.contains("sif1 BIND sid=0x80000001 client=0x00180000"));
+
+        // Synthetic CALL packet (`8000_000Ah`) pointing to server struct + buff in IOP RAM.
+        let srv_addr = 0x0001_0000u32;
+        let buff_addr = 0x0001_0100u32;
+        machine.iop.write_ram32(srv_addr, 0x8000_0001);
+        machine.iop.write_ram32(srv_addr + 8, buff_addr);
+        machine.iop.write_ram32(buff_addr, 1);
+        machine.iop.write_ram32(buff_addr + 4, 0xDEAD_BEEF);
+        let mut call_pkt = [0u8; 64];
+        call_pkt[8..12].copy_from_slice(&SIF_CMD_RPC_CALL.to_le_bytes());
+        call_pkt[32..36].copy_from_slice(&3u32.to_le_bytes()); // fno = 3
+        call_pkt[36..40].copy_from_slice(&16u32.to_le_bytes()); // send_size
+        call_pkt[40..44].copy_from_slice(&0x0022_0000u32.to_le_bytes()); // receive
+        call_pkt[44..48].copy_from_slice(&16u32.to_le_bytes()); // recv_size
+        call_pkt[52..56].copy_from_slice(&srv_addr.to_le_bytes()); // server
+        let call_line = format_sif1_trace(&machine, &call_pkt).expect("formats CALL");
+        assert!(call_line.contains("sif1 CALL sid=0x80000001 fno=0x3 send=16"));
+        assert!(call_line.contains("buff=[0x00000001,0xdeadbeef,0x00000000,0x00000000]"));
+
+        // Line cap writes `cap` lines plus one truncation marker, ignoring the rest.
+        let mut out = Vec::new();
+        let mut logged = 0usize;
+        for i in 0..5 {
+            write_trace_line(&mut out, &mut logged, 2, &format!("line {i}"));
+        }
+        let text = String::from_utf8(out).expect("utf8");
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.contains("truncated after 2 lines"));
+    }
+
+    #[test]
+    #[cfg(not(feature = "firmware"))]
+    fn dispatch_run_with_bios_kputchar_and_trace_syscalls_succeeds() {
+        let elf = make_bios_kputchar_and_exit_elf(0x0010_0000, 64);
+        let args: Vec<String> = [
+            "run",
+            "bios.elf",
+            "--bios",
+            "--kputchar",
+            "--trace-syscalls",
+            "--frames",
+            "1",
+            "--max-cycles",
+            "200000",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let opts = parse_args(&args).expect("parses");
+        assert!(dispatch(&opts, &elf).is_ok());
     }
 }

@@ -105,6 +105,14 @@ pub const SYSMEM_SLOTS: i16 = 64;
 /// End of `SYSMEM` block descriptor table (`0x0800 + 64 * 16 = 0x0C00`).
 pub const SYSMEM_TABLE_END: i16 = 0x0C00;
 
+/// Monotonically increasing byte count written to the `IOMAN` stdout/stderr
+/// (`fd=1/2`) TTY ring buffer in IOP RAM (`0x0000_0C00`), zeroed at IOP boot.
+pub const STATE_TTY_WRITE_POS: i16 = 0x0C00;
+/// 4 KB read-only host-observable IOP `IOMAN` TTY ring buffer (`0x0000_1000..0x0000_1FFF`).
+pub const IOP_TTY_RING_ADDR: u32 = 0x0000_1000;
+/// Byte capacity of the IOP `IOMAN` TTY ring buffer (power of two; mask `0x0FFF`).
+pub const IOP_TTY_RING_SIZE: u32 = 0x0000_1000;
+
 /// Dedicated IOP SIF1 receive buffer address published in `SMCOM` (`0x0000_3000`).
 pub const IOP_SIF1_RECV_ADDR: u32 = 0x0000_3000;
 

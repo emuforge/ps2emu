@@ -232,6 +232,48 @@ fn kputchar_captures_bytes_without_allocating_and_mch_registers_return_zero() {
     assert_eq!(bus.read32(0x1000_F440, 0).0, 0);
 }
 
+#[test]
+fn kputchar_drains_and_streams_more_than_cap_without_changing_savestate_layout() {
+    assert_eq!(KPUTCHAR_CAP, 4096);
+    let mut bus = Bus::new(0, false);
+    assert_eq!(bus.kputchar_len(), 0);
+
+    // Stream 6000 bytes across multiple drains (> KPUTCHAR_CAP) with zero loss.
+    let total = 6000usize;
+    let mut expected = Vec::with_capacity(total);
+    let mut drained = Vec::new();
+    for i in 0..total {
+        let byte = b'A' + (i % 26) as u8;
+        expected.push(byte);
+        bus.write8(0x1000_F180, byte, 0);
+        if bus.kputchar_len() >= KPUTCHAR_CAP / 2 {
+            let n = bus.drain_kputchar_into(&mut drained);
+            assert_eq!(n, KPUTCHAR_CAP / 2);
+            assert_eq!(bus.kputchar_len(), 0);
+            assert!(bus.kputchar_output().is_empty());
+        }
+    }
+    let tail = bus.drain_kputchar_into(&mut drained);
+    assert_eq!(tail, total % (KPUTCHAR_CAP / 2));
+    assert_eq!(bus.kputchar_len(), 0);
+    assert_eq!(bus.drain_kputchar_into(&mut drained), 0);
+    assert_eq!(drained, expected);
+
+    // Draining leaves `kputchar_buf` clean and keeps the EBUS savestate layout pinned.
+    assert_eq!(bus, Bus::new(0, false));
+    let mut io = StateIo::probe();
+    Bus::default().state_section(&mut io);
+    let channel_shape = "4,4,4,4,4,4,4,1,1,1,8,1,1,1,1,";
+    let expected_shape = format!(
+        "EBUSv1{{8,seq(1,)seq(1,){}{}{}{}1,}}",
+        "4,".repeat(3),
+        "4,".repeat(8),
+        channel_shape.repeat(10),
+        "4,".repeat(16),
+    );
+    assert_eq!(io.shape(), expected_shape);
+}
+
 // ---------------------------------------------------------------------------
 // INTC registers: INTC_STAT (1000F000h) and INTC_MASK (1000F010h)
 // ---------------------------------------------------------------------------
