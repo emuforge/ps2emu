@@ -18,7 +18,7 @@ read-only from the EE bus; `FBRST` is write-only, `ERR` is read/write, and writi
 | `+030h` | `VIFn_MARK` | R/W | 16-bit mark; write clears `STAT.MRK` |
 | `+040h` | `VIFn_CYCLE` | R | `CL` (0..7), `WL` (8..15) |
 | `+050h` | `VIFn_MODE` | R | Addition mode (0..1) |
-| `+060h` | `VIFn_NUM` | R | Untransferred data count in `MPG`/`UNPACK` (0..7) |
+| `+060h` | `VIFn_NUM` | R | Untransferred data count in `MPG`/`UNPACK` (8-bit `0..=255` on VIF0; 9-bit `0..=256` on VIF1; `ps2autotests` `97469ff`, `dma/vif/unpack.elf`) |
 | `+070h` | `VIFn_MASK` | R | 32-bit write mask matrix |
 | `+080h` | `VIFn_CODE` | R | Last or stalled VIF command word |
 | `+090h` | `VIFn_ITOPS` | R | Staged 10-bit `ITOPS` |
@@ -45,11 +45,23 @@ Supported commands (ps2tek, "VIF Commands", "VIF UNPACK"):
   (`14h`), `MSCALF` (`15h`, VIF1), `MSCNT` (`17h`), `MPG` (`4Ah`, `NUM == 0` loads 2048 bytes).
 - GIF PATH2: `DIRECT` (`50h`, VIF1) and `DIRECTHL` (`51h`, VIF1); `IMMEDIATE == 0` transfers 65,536
   quadwords; `DIRECTHL` stalls with `STAT.VGW` while PATH3 is in IMAGE mode.
-- `UNPACK` (`60h..7Fh`): `S-32`/`S-16`/`S-8`, `V2-32`/`V2-16`/`V2-8`, `V3-32`/`V3-16`/`V3-8`,
-  `V4-32`/`V4-16`/`V4-8` with sign or zero extension (`IMMEDIATE` bit 14), VIF1 `TOPS` addition
-  (`IMMEDIATE` bit 15), and trailing 32-bit word alignment.
-- Interrupt bit (bit 31 of `CMD`): when `ERR.MII == 0`, sets `STAT.INT`, raises EE `VIF0`/`VIF1` IRQ after
-  the command completes, and stalls with `STAT.VIS` on the following command except `MARK`.
+- `UNPACK` (`60h..7Fh`): `S-32`/`S-16`/`S-8`, `V2-32`/`V2-16`/`V2-8` (replicating `[x, y]` into
+  `[x, y, x, y]`), `V3-32`/`V3-16`/`V3-8` (`w = 0`), `V4-32`/`V4-16`/`V4-8`, and `V4-5` (16-bit 5:5:5:1
+  expanded to `[r<<3, g<<3, b<<3, a<<7]`), with sign or zero extension (`IMMEDIATE` bit 14), VIF1 `TOPS`
+  addition (`IMMEDIATE` bit 15), trailing 32-bit word alignment, `VIFn_CYCLE` (`WL == 0` contiguous filling
+  write without cycle reset consuming input for cycles `< CL` and filling for cycles `>= CL`, `0 < WL <= CL`
+  skipping write, `WL > CL` filling write including `CL == 0` zero-payload fills), `VIFn_MODE` (`0` normal, `1` offset `data + ROW`, `2` difference `ROW = data + ROW`, `3` write
+  `data` and update `ROW = data`), and `VIFn_MASK` 2-bit per-lane codes per cycle (`0` DATA, `1` ROW, `2`
+  COL, `3` write-protect; `ps2autotests` `97469ff`, `dma/vif/unpack.elf`, `dma/vif/stcycl.elf`,
+  `dma/vif/stmod.elf`). While waiting for `UNPACK` payload on an empty FIFO, `STAT.VPS` reports `1`
+  (`Waiting for data following command`).
+- Interrupt bit (bit 31 of `CMD`): when `ERR.MII == 0`, sets `STAT.INT` and raises EE `VIF0`/`VIF1` IRQ
+  after the command completes. For non-`MARK` commands, stalls with `STAT.VIS` and `STAT.VPS = 2`
+  (`Decoding command`) on the next non-`MARK`, non-padding-`NOP` command; `MARK` with bit 31 set sets
+  `STAT.INT` and `STAT.MRK` and raises the IRQ without stalling (`ps2autotests` `97469ff`,
+  `dma/vif/intstall.elf`).
+- Direct CPU FIFO writes: EE bus blocks `Vif0Fifo` (`10004000h`) and `Vif1Fifo` (`10005000h`) route to
+  `Vif::fifo_device()` (`ps2autotests` `97469ff`, `dma/vif/basic.elf`).
 
 **An example: VIF1 `DIRECTHL` during PATH3 IMAGE transfer.** DMA channel 1 pushes quadwords into VIF1's
 16-quadword FIFO. VIF1 decodes `MSKPATH3` (emitting `SetPath3Mask(true)` to [the GIF](gif.md)) and then
@@ -59,12 +71,6 @@ drops, stalling the DMAC. Once PATH3 leaves IMAGE mode, VIF1 resumes and streams
 
 ## Not known yet
 
-- The VIF FIFOs' bus addresses on the EE map (not given by ps2tek `1c91660`).
-- `UNPACK V4-5` (`6Fh`/`7Fh`) bitfield extraction (blank diagram in ps2tek `1c91660`); `S-8`/`V2-8`/
-  `V3-8`/`V4-8` diagrams are also blank in ps2tek and need `ps2autotests` verification.
-- `VIFn_CYCLE` (`CL` vs `WL`) skipping and filling write algorithms, `VIFn_MASK` 2-bit per-component mask
-  codes, and `VIFn_MODE` addition decompression equations for modes 1 to 3 (named in ps2tek without bit
-  definitions); a public VIF specification or `ps2autotests` would settle them.
 - `OFFSET` command wording discrepancy in ps2tek: "VIF Commands" says "BASE is set to TOPS", while "VIF I/O
   Registers" defines `STAT.DBF = 0` as `TOPS = BASE`; `ps2-vif` sets `TOPS = BASE` and clears `DBF`.
 - Exact double-buffering swap timing (`ITOPS` to `ITOP`, `TOPS` to `TOP`, `DBF` toggle) on `MSCAL`/`MSCALF`/

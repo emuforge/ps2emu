@@ -27,6 +27,7 @@ use ps2_ee::cop0::{Cop0, TlbEntry, status};
 use ps2_iop::IopPeripherals;
 use ps2_types::Cycle;
 use ps2_types::bus::{Cost, Device, EeBus};
+use ps2_types::cop2::{Cop2, Cop2Outcome};
 use ps2_types::dma::{Direction, DmaPeer, EeChannel, IopChannel, IopDmaPeer, Qword};
 use ps2_types::gif::GifPath;
 use ps2_types::irq::Lines;
@@ -618,6 +619,7 @@ fn sync_vif_and_vu_signals(vus: &mut ps2_vu::Vus, vifs: &mut ps2_vif::Vifs, gif:
         gif_path3_image_mode: gif.path3_in_image_mode(),
     };
     vus.vu0.signals.vif_itop = vifs.vif0.itop as u16;
+    vus.vu0.vu1_running = vus.vu1.running;
     vus.vu1.signals = ps2_vu::VuSignals {
         gif_path1_ready: !gif_paused && matches!(active, None | Some(GifPath::Path1)),
         vif_itop: vifs.vif1.itop as u16,
@@ -633,7 +635,7 @@ fn drain_vif_actions(
     gs: &mut ps2_gs::Gs,
     now: Cycle,
 ) {
-    while let Some(action) = vif.pop_action() {
+    while let Some((action, lane_mask)) = vif.pop_action_with_mask() {
         match action {
             ps2_vif::VifAction::WriteVuCode { byte_addr, word } => {
                 let len = vu.code.len();
@@ -643,7 +645,18 @@ fn drain_vif_actions(
                 }
             }
             ps2_vif::VifAction::WriteVuData { qword_addr, value } => {
-                vu.write_data_qword(usize::from(qword_addr), value);
+                let merged = if lane_mask == 0xF {
+                    value
+                } else {
+                    let mut cur = vu.read_data_qword(usize::from(qword_addr));
+                    for lane in 0..4 {
+                        if ((lane_mask >> lane) & 1) != 0 {
+                            cur[lane] = value[lane];
+                        }
+                    }
+                    cur
+                };
+                vu.write_data_qword(usize::from(qword_addr), merged);
             }
             ps2_vif::VifAction::StartVu { byte_addr } => {
                 vu.start_micro(byte_addr);
@@ -658,6 +671,28 @@ fn drain_vif_actions(
                 gif.set_vif_path3_mask(masked);
             }
         }
+    }
+}
+
+/// Catches up a VIF to `to` while draining its bounded action queue in chunks
+/// so large fill-write `UNPACK` commands (up to 256 quadwords) never stall on
+/// [`ps2_vif::ACTION_QUEUE_LEN`].
+fn catch_up_vif_to(
+    vif: &mut ps2_vif::Vif,
+    vu: &mut ps2_vu::Vu,
+    gif: &mut ps2_gif::Gif,
+    gs: &mut ps2_gs::Gs,
+    to: Cycle,
+) {
+    while vif.at < to {
+        if vif.next_event() >= to {
+            vif.catch_up(to);
+            drain_vif_actions(vif, vu, gif, gs, to);
+            break;
+        }
+        let chunk_end = vif.at.saturating_add(24).min(to);
+        vif.catch_up(chunk_end);
+        drain_vif_actions(vif, vu, gif, gs, chunk_end);
     }
 }
 
@@ -1017,6 +1052,13 @@ impl BusView<'_> {
                         self.catch_up_bus_if_dma_runnable(now);
                         self.catch_up_vu0_on_access(now);
                         sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                        catch_up_vif_to(
+                            &mut self.vifs.vif0,
+                            &mut self.vus.vu0,
+                            self.gif,
+                            self.gs,
+                            now,
+                        );
                         let res = device_read_bytes::<N, _>(&mut self.vifs.vif0, block_off, now);
                         self.pump_graphics_pipeline(now);
                         res
@@ -1025,7 +1067,32 @@ impl BusView<'_> {
                         self.catch_up_bus_if_dma_runnable(now);
                         self.catch_up_vu1_on_access(now);
                         sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                        catch_up_vif_to(
+                            &mut self.vifs.vif1,
+                            &mut self.vus.vu1,
+                            self.gif,
+                            self.gs,
+                            now,
+                        );
                         let res = device_read_bytes::<N, _>(&mut self.vifs.vif1, block_off, now);
+                        self.pump_graphics_pipeline(now);
+                        res
+                    }
+                    IoBlock::Vif0Fifo => {
+                        self.catch_up_bus_if_dma_runnable(now);
+                        self.catch_up_vu0_on_access(now);
+                        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                        let mut dev = self.vifs.vif0.fifo_device();
+                        let res = device_read_bytes::<N, _>(&mut dev, block_off, now);
+                        self.pump_graphics_pipeline(now);
+                        res
+                    }
+                    IoBlock::Vif1Fifo => {
+                        self.catch_up_bus_if_dma_runnable(now);
+                        self.catch_up_vu1_on_access(now);
+                        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                        let mut dev = self.vifs.vif1.fifo_device();
+                        let res = device_read_bytes::<N, _>(&mut dev, block_off, now);
                         self.pump_graphics_pipeline(now);
                         res
                     }
@@ -1062,21 +1129,33 @@ impl BusView<'_> {
                 }
             }
             Region::Vu0Code => {
+                self.catch_up_bus_if_dma_runnable(now);
+                sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                catch_up_vif_to(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
                 self.catch_up_vu0_on_access(now);
                 let mut dev = self.vus.vu0.code_bus();
                 device_read_bytes::<N, _>(&mut dev, offset, now)
             }
             Region::Vu0Data => {
+                self.catch_up_bus_if_dma_runnable(now);
+                sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                catch_up_vif_to(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
                 self.catch_up_vu0_on_access(now);
                 let mut dev = self.vus.vu0.data_bus();
                 device_read_bytes::<N, _>(&mut dev, offset, now)
             }
             Region::Vu1Code => {
+                self.catch_up_bus_if_dma_runnable(now);
+                sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
                 self.catch_up_vu1_on_access(now);
                 let mut dev = self.vus.vu1.code_bus();
                 device_read_bytes::<N, _>(&mut dev, offset, now)
             }
             Region::Vu1Data => {
+                self.catch_up_bus_if_dma_runnable(now);
+                sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
                 self.catch_up_vu1_on_access(now);
                 let mut dev = self.vus.vu1.data_bus();
                 device_read_bytes::<N, _>(&mut dev, offset, now)
@@ -1184,6 +1263,24 @@ impl BusView<'_> {
                         self.pump_graphics_pipeline(now);
                         cost
                     }
+                    IoBlock::Vif0Fifo => {
+                        self.catch_up_bus_if_dma_runnable(now);
+                        self.catch_up_vu0_on_access(now);
+                        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                        let mut dev = self.vifs.vif0.fifo_device();
+                        let cost = device_write_bytes::<N, _>(&mut dev, block_off, bytes, now);
+                        self.pump_graphics_pipeline(now);
+                        cost
+                    }
+                    IoBlock::Vif1Fifo => {
+                        self.catch_up_bus_if_dma_runnable(now);
+                        self.catch_up_vu1_on_access(now);
+                        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                        let mut dev = self.vifs.vif1.fifo_device();
+                        let cost = device_write_bytes::<N, _>(&mut dev, block_off, bytes, now);
+                        self.pump_graphics_pipeline(now);
+                        cost
+                    }
                     IoBlock::Gif => {
                         self.catch_up_bus_if_dma_runnable(now);
                         let cost = device_write_bytes::<N, _>(self.gif, block_off, bytes, now);
@@ -1217,21 +1314,33 @@ impl BusView<'_> {
                 }
             }
             Region::Vu0Code => {
+                self.catch_up_bus_if_dma_runnable(now);
+                sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                catch_up_vif_to(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
                 self.catch_up_vu0_on_access(now);
                 let mut dev = self.vus.vu0.code_bus();
                 device_write_bytes::<N, _>(&mut dev, offset, bytes, now)
             }
             Region::Vu0Data => {
+                self.catch_up_bus_if_dma_runnable(now);
+                sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                catch_up_vif_to(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
                 self.catch_up_vu0_on_access(now);
                 let mut dev = self.vus.vu0.data_bus();
                 device_write_bytes::<N, _>(&mut dev, offset, bytes, now)
             }
             Region::Vu1Code => {
+                self.catch_up_bus_if_dma_runnable(now);
+                sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
                 self.catch_up_vu1_on_access(now);
                 let mut dev = self.vus.vu1.code_bus();
                 device_write_bytes::<N, _>(&mut dev, offset, bytes, now)
             }
             Region::Vu1Data => {
+                self.catch_up_bus_if_dma_runnable(now);
+                sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
                 self.catch_up_vu1_on_access(now);
                 let mut dev = self.vus.vu1.data_bus();
                 device_write_bytes::<N, _>(&mut dev, offset, bytes, now)
@@ -1318,6 +1427,38 @@ impl EeBus for BusView<'_> {
                 MachineDmaPeers { vifs: self.vifs, gif: self.gif, ipu: self.ipu, sif: self.sif };
             self.bus.scratchpad_with_peers(now, &mut internal)
         }
+    }
+
+    fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome {
+        self.catch_up_vu0_on_access(now);
+        if self.vus.vu1.running {
+            self.catch_up_vu1_on_access(now);
+        }
+        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+        let outcome = self.vus.vu0.exec_cop2(word, rt_value, now);
+        let fbrst = self.vus.vu0.take_vu1_fbrst();
+        if fbrst != 0 {
+            self.vus.vu1.apply_fbrst(fbrst);
+            if !self.vus.vu1.running {
+                *self.vu1_micro_active = false;
+            }
+        }
+        if self.vus.vu0.running {
+            *self.vu0_micro_active = true;
+            self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
+            self.deadline.earlier(self.vus.vu0.next_event());
+        }
+        outcome
+    }
+
+    fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle) {
+        self.catch_up_vu0_on_access(now);
+        self.vus.vu0.lqc2(ft, value, now);
+    }
+
+    fn sqc2(&mut self, ft: u8, now: Cycle) -> [u32; 4] {
+        self.catch_up_vu0_on_access(now);
+        self.vus.vu0.sqc2(ft, now)
     }
 }
 
@@ -1904,8 +2045,7 @@ impl Machine {
         // 5. VIF: VIF0 and VIF1
         sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
         if force_all || self.vifs.vif0.next_event() <= now {
-            self.vifs.vif0.catch_up(now);
-            drain_vif_actions(
+            catch_up_vif_to(
                 &mut self.vifs.vif0,
                 &mut self.vus.vu0,
                 &mut self.gif,
@@ -1917,8 +2057,7 @@ impl Machine {
             }
         }
         if force_all || self.vifs.vif1.next_event() <= now {
-            self.vifs.vif1.catch_up(now);
-            drain_vif_actions(
+            catch_up_vif_to(
                 &mut self.vifs.vif1,
                 &mut self.vus.vu1,
                 &mut self.gif,
@@ -4342,6 +4481,14 @@ mod tests {
         p.addiu(reg::V1, reg::ZERO, 0x56);
         p.syscall();
 
+        // Also mimic the post-`TEST END` index-1 overwrite (`0xFFFF8000`).
+        p.addiu(reg::A0, reg::ZERO, 1);
+        p.addiu(reg::A1, reg::ZERO, 0x6000);
+        p.li32(reg::A2, 0xFFFF_8000);
+        p.addiu(reg::A3, reg::ZERO, 0x1E1F);
+        p.addiu(reg::V1, reg::ZERO, 0x56);
+        p.syscall();
+
         p.li32(reg::T0, out_addr);
         p.li32(reg::T1, 0x1234_5678);
         p.sw(reg::T1, reg::T0, 0);
@@ -4372,18 +4519,19 @@ mod tests {
             .expect("ELF loads with BIOS");
 
         // Verify boot TLB layout: Scratchpad at index 0, 32 MB cached main RAM
-        // at index 1, `COP0.Wired = 14`.
-        assert_eq!(m.ee.cop0.wired, 14);
+        // at `EE_BOOT_TLB_CACHED_RAM_INDEX` (34), `COP0.Wired = EE_BOOT_TLB_WIRED` (47).
+        let ram_idx = ps2_bios::ee_kernel::EE_BOOT_TLB_CACHED_RAM_INDEX as usize;
+        assert_eq!(m.ee.cop0.wired, ps2_bios::ee_kernel::EE_BOOT_TLB_WIRED);
         assert!(m.ee.cop0.tlb[0].scratchpad, "TLB index 0 must be Scratchpad");
         assert_eq!(m.ee.cop0.tlb[0].vpn2, 0x7000_0000 >> 13);
         assert_eq!(m.ee.cop0.tlb[0].mask, 0x003);
         assert!(m.ee.cop0.tlb[0].v0 && m.ee.cop0.tlb[0].d0 && !m.ee.cop0.tlb[0].v1);
-        assert!(!m.ee.cop0.tlb[1].scratchpad, "TLB index 1 must be cached main RAM");
-        assert_eq!(m.ee.cop0.tlb[1].vpn2, 0);
-        assert_eq!(m.ee.cop0.tlb[1].mask, 0xFFF);
-        assert_eq!(m.ee.cop0.tlb[1].pfn0, 0);
-        assert_eq!(m.ee.cop0.tlb[1].pfn1, 0x0100_0000 >> 12);
-        assert!(m.ee.cop0.tlb[1].v0 && m.ee.cop0.tlb[1].v1);
+        assert!(!m.ee.cop0.tlb[ram_idx].scratchpad, "boot RAM slot must be cached main RAM");
+        assert_eq!(m.ee.cop0.tlb[ram_idx].vpn2, 0);
+        assert_eq!(m.ee.cop0.tlb[ram_idx].mask, 0xFFF);
+        assert_eq!(m.ee.cop0.tlb[ram_idx].pfn0, 0);
+        assert_eq!(m.ee.cop0.tlb[ram_idx].pfn1, 0x0100_0000 >> 12);
+        assert!(m.ee.cop0.tlb[ram_idx].v0 && m.ee.cop0.tlb[ram_idx].v1);
 
         let summary = m.run_headless_with_options(RunOptions {
             max_frames: 1,
@@ -4397,8 +4545,9 @@ mod tests {
         assert!(m.ee.cop0.tlb[0].scratchpad);
         assert_eq!(m.ee.cop0.tlb[0].mask, 0);
         assert_eq!(m.ee.cop0.tlb[0].vpn2, 0x7000_0000 >> 13);
-        assert_eq!(m.ee.cop0.tlb[1].vpn2, 0);
-        assert_eq!(m.ee.cop0.tlb[1].mask, 0xFFF);
+        assert_eq!(m.ee.cop0.tlb[1].vpn2, 0xFFFF_8000 >> 13);
+        assert_eq!(m.ee.cop0.tlb[ram_idx].vpn2, 0);
+        assert_eq!(m.ee.cop0.tlb[ram_idx].mask, 0xFFF);
     }
 
     #[test]

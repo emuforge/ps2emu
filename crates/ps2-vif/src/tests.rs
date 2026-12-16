@@ -7,8 +7,9 @@ use ps2_types::irq::EeIrq;
 use ps2_types::sched::{NEVER, Timed, lazy_matches_stepped};
 
 use crate::regs::{
-    REG_BASE, REG_C0, REG_C3, REG_CYCLE, REG_ERR, REG_FBRST, REG_ITOP, REG_ITOPS, REG_MARK,
-    REG_MASK, REG_MODE, REG_OFST, REG_R0, REG_R3, REG_STAT, REG_TOP, REG_TOPS, err, fbrst, stat,
+    REG_BASE, REG_C0, REG_C3, REG_CODE, REG_CYCLE, REG_ERR, REG_FBRST, REG_ITOP, REG_ITOPS,
+    REG_MARK, REG_MASK, REG_MODE, REG_NUM, REG_OFST, REG_R0, REG_R1, REG_R2, REG_R3, REG_STAT,
+    REG_TOP, REG_TOPS, err, fbrst, stat,
 };
 use crate::{VIF0_FIFO_QWORDS, VIF1_FIFO_QWORDS, Vif, VifAction, VifUnit, Vifs};
 
@@ -26,11 +27,11 @@ fn the_saved_layout_of_the_vifs_is_pinned() {
     Vifs::default().state_section(&mut io);
 
     let vif = format!(
-        "1,8,{}1,1,1,1,1,2,4,1,1,1,1,1,1,2,2,2,{}1,1,{}4,{}1,1,",
+        "1,8,{}1,1,4,4,4,4,1,1,1,2,4,1,1,1,1,1,1,2,2,2,{}1,{}4,{}1,1,",
         "4,".repeat(14 + 4 + 4 + 16 * 4),
-        "1,".repeat(16),
+        "1,".repeat(3 + 16 + 1 + 4 + 1),
         "1,".repeat(6),
-        "1,2,1,4,4,4,4,".repeat(32),
+        "1,2,1,1,4,4,4,4,".repeat(32),
     );
     assert_eq!(io.shape(), format!("VIF v1{{{vif}{vif}}}"));
 }
@@ -320,13 +321,17 @@ fn savestate_load_normalizes_out_of_range_fifo_action_and_unpack_indices() {
     let mut corrupt = Vifs::new();
     corrupt.vif0.fifo_head = 200;
     corrupt.vif0.fifo_len = 250;
-    corrupt.vif0.fifo_word_idx = 99;
+    corrupt.vif0.cur_qw_rem = 99;
     corrupt.vif0.actions_head = 150;
     corrupt.vif0.actions_len = 200;
+    corrupt.vif0.actions[0].lane_mask = 0xFF;
     corrupt.vif0.sub_index = 77;
     corrupt.vif0.unpack.fmt_nibble = 0x2; // S-8 (1 byte per vector)
     corrupt.vif0.unpack.buf_len = 200;
-    corrupt.vif0.unpack.remaining_vectors = 2;
+    corrupt.vif0.unpack.word_rem = 99;
+    corrupt.vif0.unpack.wl = 4;
+    corrupt.vif0.unpack.cycle_idx = 11;
+    corrupt.vif0.unpack.remaining_outputs = 2;
     corrupt.vif0.unpack.remaining_words = 1;
     corrupt.vif0.phase = crate::CmdPhase::Unpack;
     corrupt.vif0.fifo[8] = [0x0102_0304, 0, 0, 0];
@@ -342,11 +347,14 @@ fn savestate_load_normalizes_out_of_range_fifo_action_and_unpack_indices() {
 
     assert_eq!(loaded.vif0.fifo_head, 8);
     assert_eq!(loaded.vif0.fifo_len, VIF0_FIFO_QWORDS as u8);
-    assert_eq!(loaded.vif0.fifo_word_idx, 3);
+    assert_eq!(loaded.vif0.cur_qw_rem, 4);
     assert_eq!(loaded.vif0.actions_head, 22);
     assert_eq!(loaded.vif0.actions_len, 32);
+    assert_eq!(loaded.vif0.actions[0].lane_mask, 0x0F);
     assert_eq!(loaded.vif0.sub_index, 1);
     assert_eq!(loaded.vif0.unpack.buf_len, 0);
+    assert_eq!(loaded.vif0.unpack.word_rem, 4);
+    assert_eq!(loaded.vif0.unpack.cycle_idx, 3);
 
     // Draining actions and stepping UNPACK after load must not panic.
     for _ in 0..32 {
@@ -354,4 +362,358 @@ fn savestate_load_normalizes_out_of_range_fifo_action_and_unpack_indices() {
     }
     assert_eq!(loaded.vif0.actions_len, 0);
     loaded.vif0.catch_up(4);
+}
+
+#[test]
+fn vif_intstall_mark_does_not_stall_and_vis_reports_vps_decoding_and_fqc_zero() {
+    // Source: `ps2autotests` (`97469ff`), `dma/vif/intstall.elf`.
+    for unit in [VifUnit::Vif0, VifUnit::Vif1] {
+        // 1. NOP (I): sets INT and VIS with VPS=2 and FQC=0; skips padding NOPs
+        // and stalls before the following STMASK.
+        let mut vif = Vif::new(unit);
+        let mut pkt_nop = [
+            qword(cmd(0x20, 0, 0), 0xAAAA_AAAA, cmd(0x80, 0, 0), 0),
+            qword(0, 0, 0, 0),
+            qword(cmd(0x20, 0, 0), 0xCCCC_CCCC, 0, 0),
+        ];
+        assert_eq!(vif.transfer_qwords(Direction::ToPeer, &mut pkt_nop, 0), 3);
+        vif.catch_up(30);
+        assert_eq!(vif.read32(REG_MASK, 30).0, 0xAAAA_AAAA);
+        assert_eq!(vif.read32(REG_STAT, 30).0, 0x0000_0C02);
+
+        // Clearing stall with FBRST.STC resumes and executes the stalled STMASK.
+        vif.write32(REG_FBRST, fbrst::STC, 31);
+        vif.catch_up(40);
+        assert_eq!(vif.read32(REG_MASK, 40).0, 0xCCCC_CCCC);
+        assert_eq!(vif.read32(REG_STAT, 40).0, 0);
+
+        // 2. MARK (I): sets INT and MRK, raises IRQ, and does NOT stall (VIS=0).
+        vif.write32(REG_FBRST, fbrst::RST, 41);
+        let mut pkt_mark = [
+            qword(cmd(0x20, 0, 0), 0xAAAA_AAAA, cmd(0x87, 0, 0x1234), 0),
+            qword(0, 0, 0, 0),
+            qword(cmd(0x20, 0, 0), 0xCCCC_CCCC, 0, 0),
+        ];
+        assert_eq!(vif.transfer_qwords(Direction::ToPeer, &mut pkt_mark, 42), 3);
+        vif.catch_up(70);
+        assert_eq!(vif.read32(REG_MASK, 70).0, 0xCCCC_CCCC);
+        assert_eq!(vif.read32(REG_STAT, 70).0, 0x0000_0840);
+        assert_eq!(vif.take_irq_lines().take(), 1 << unit.irq() as u32);
+
+        // 3. STMASK (I): executes STMASK (0xFFFFFFFF), then stalls before next STMASK.
+        vif.write32(REG_FBRST, fbrst::RST, 71);
+        let mut pkt_stmask = [
+            qword(cmd(0x20, 0, 0), 0xAAAA_AAAA, cmd(0xA0, 0, 0), 0xFFFF_FFFF),
+            qword(0, 0, 0, 0),
+            qword(cmd(0x20, 0, 0), 0xCCCC_CCCC, 0, 0),
+        ];
+        assert_eq!(vif.transfer_qwords(Direction::ToPeer, &mut pkt_stmask, 72), 3);
+        vif.catch_up(100);
+        assert_eq!(vif.read32(REG_MASK, 100).0, 0xFFFF_FFFF);
+        assert_eq!(vif.read32(REG_STAT, 100).0, 0x0000_0C02);
+    }
+}
+
+#[test]
+fn vif_unpack_v2_replicates_xy_v4_5_expands_5551_and_no_data_reports_vps1_and_num() {
+    // Source: `ps2autotests` (`97469ff`), `dma/vif/unpack.elf`.
+    let mut vif0 = Vif::new(VifUnit::Vif0);
+    // V2-8 signed (0x66), V2-8 unsigned (0x66 + bit14), V2-16 signed (0x65),
+    // V2-32 (0x64), V4-5 (0x6F).
+    let mut pkt = [
+        qword(cmd(0x66, 1, 0x0000), 0x0000_9988, cmd(0x66, 1, 0x4001), 0x0000_9988),
+        qword(cmd(0x65, 1, 0x0002), 0x9999_8888, cmd(0x64, 1, 0x0003), 0x8888_8888),
+        qword(0x9999_9999, cmd(0x6F, 1, 0x0004), 0x0000_FFFF, 0),
+    ];
+    assert_eq!(vif0.transfer_qwords(Direction::ToPeer, &mut pkt, 0), 3);
+    vif0.catch_up(40);
+
+    assert_eq!(
+        vif0.pop_action(),
+        Some(VifAction::WriteVuData {
+            qword_addr: 0,
+            value: [0xFFFF_FF88, 0xFFFF_FF99, 0xFFFF_FF88, 0xFFFF_FF99],
+        })
+    );
+    assert_eq!(
+        vif0.pop_action(),
+        Some(VifAction::WriteVuData {
+            qword_addr: 1,
+            value: [0x0000_0088, 0x0000_0099, 0x0000_0088, 0x0000_0099],
+        })
+    );
+    assert_eq!(
+        vif0.pop_action(),
+        Some(VifAction::WriteVuData {
+            qword_addr: 2,
+            value: [0xFFFF_8888, 0xFFFF_9999, 0xFFFF_8888, 0xFFFF_9999],
+        })
+    );
+    assert_eq!(
+        vif0.pop_action(),
+        Some(VifAction::WriteVuData {
+            qword_addr: 3,
+            value: [0x8888_8888, 0x9999_9999, 0x8888_8888, 0x9999_9999],
+        })
+    );
+    assert_eq!(
+        vif0.pop_action(),
+        Some(VifAction::WriteVuData {
+            qword_addr: 4,
+            value: [0x0000_00F8, 0x0000_00F8, 0x0000_00F8, 0x0000_0080],
+        })
+    );
+    assert_eq!(vif0.pop_action(), None);
+
+    // No-data UNPACK (NUM=1, 255, 0=256): VPS=1 (WAIT_DATA), VIF0 NUM wraps at 8 bits
+    // while VIF1 NUM reports 256.
+    for (unit, expected_num_256) in [(VifUnit::Vif0, 0u32), (VifUnit::Vif1, 256u32)] {
+        for (raw_num, want_num) in [(1u8, 1u32), (255u8, 255u32), (0u8, expected_num_256)] {
+            let mut vif = Vif::new(unit);
+            assert_eq!(vif.read32(REG_STAT, 0).0 & stat::VPS_MASK, stat::VPS_IDLE);
+            let mut nodata = [qword(0, 0, 0, cmd(0x62, raw_num, 0))];
+            assert_eq!(vif.transfer_qwords(Direction::ToPeer, &mut nodata, 0), 1);
+            vif.catch_up(10);
+            assert_eq!(vif.read32(REG_STAT, 10).0 & stat::VPS_MASK, stat::VPS_WAIT_DATA);
+            assert_eq!(vif.read32(REG_CODE, 10).0, cmd(0x62, raw_num, 0));
+            assert_eq!(vif.read32(REG_NUM, 10).0, want_num);
+        }
+    }
+
+    // Set 4096 bytes UNPACK via CL=0, WL=1 filling write with NUM=0 (256 qwords) and 0 payload.
+    let mut fill_vif = Vif::new(VifUnit::Vif0);
+    let mut fill_pkt = [
+        qword(cmd(0x30, 0, 0), 0xFFEE_DDCC, 0xFFEE_DDCC, 0x3322_1100),
+        qword(0x3322_1100, cmd(0x01, 0, 0x0100), cmd(0x6C, 0, 0), 0),
+    ];
+    assert_eq!(fill_vif.transfer_qwords(Direction::ToPeer, &mut fill_pkt, 0), 2);
+    let mut emitted = 0usize;
+    let mut first = None;
+    let mut last = None;
+    let mut t = 0u64;
+    while emitted < 256 && t < 600 {
+        t += 10;
+        fill_vif.catch_up(t);
+        while let Some(action) = fill_vif.pop_action() {
+            if let VifAction::WriteVuData { qword_addr, value } = action {
+                if first.is_none() {
+                    first = Some((qword_addr, value));
+                }
+                last = Some((qword_addr, value));
+                emitted += 1;
+            }
+        }
+    }
+    assert_eq!(emitted, 256);
+    assert_eq!(first, Some((0, [0xFFEE_DDCC, 0xFFEE_DDCC, 0x3322_1100, 0x3322_1100])));
+    assert_eq!(last, Some((255, [0xFFEE_DDCC, 0xFFEE_DDCC, 0x3322_1100, 0x3322_1100])));
+    assert_eq!(fill_vif.read32(REG_STAT, t).0 & stat::VPS_MASK, stat::VPS_IDLE);
+
+    // Set 4096 bytes UNPACK via CL=1, WL=0 filling write (`STCOL` + `STMASK=0xAAAA_AAAA` +
+    // masked `UNPACK S-8 NUM=0`): consumes 1 input byte for cycle 0 (`COL[0]`), fills cycles
+    // 1..=255 (`COL[1]`, `COL[2]`, then `COL[3]` for 3..=255; `dma/vif/unpack.elf`).
+    let mut wl0_vif = Vif::new(VifUnit::Vif0);
+    let mut wl0_pkt = [
+        qword(cmd(0x31, 0, 0), 0xFFEE_DDCC, 0xBBAA_9988, 0x7766_5544),
+        qword(0x3322_1100, cmd(0x20, 0, 0), 0xAAAA_AAAA, cmd(0x01, 0, 0x0001)),
+        qword(cmd(0x72, 0, 0), 0, 0, 0),
+    ];
+    assert_eq!(wl0_vif.transfer_qwords(Direction::ToPeer, &mut wl0_pkt, 0), 3);
+    let mut wl0_emitted = 0usize;
+    let mut wl0_first = None;
+    let mut wl0_last = None;
+    let mut wl0_t = 0u64;
+    while wl0_emitted < 256 && wl0_t < 600 {
+        wl0_t += 10;
+        wl0_vif.catch_up(wl0_t);
+        while let Some(action) = wl0_vif.pop_action() {
+            if let VifAction::WriteVuData { qword_addr, value } = action {
+                if wl0_first.is_none() {
+                    wl0_first = Some((qword_addr, value));
+                }
+                wl0_last = Some((qword_addr, value));
+                wl0_emitted += 1;
+            }
+        }
+    }
+    assert_eq!(wl0_emitted, 256);
+    assert_eq!(wl0_first, Some((0, [0xFFEE_DDCC; 4])));
+    assert_eq!(wl0_last, Some((255, [0x3322_1100; 4])));
+    assert_eq!(wl0_vif.read32(REG_STAT, wl0_t).0 & stat::VPS_MASK, stat::VPS_IDLE);
+}
+
+#[test]
+fn vif_stcycl_skipping_and_filling_writes_match_ps2autotests() {
+    // Source: `ps2autotests` (`97469ff`), `dma/vif/stcycl.elf`.
+    // Helper: runs STCOL=[1,2,3,4], STMASK=0xAAAA_AAAA (all COL), STCYCL(cl, wl),
+    // masked UNPACK S-32 NUM=8 into a 256-qword VU0 mirror and returns first 16 qwords' X lane.
+    let run_case = |cl: u8, wl: u8| -> [u32; 16] {
+        let mut vif = Vif::new(VifUnit::Vif0);
+        let cycle_imm = u16::from(cl) | (u16::from(wl) << 8);
+        let mut setup = [
+            qword(cmd(0x31, 0, 0), 1, 2, 3),
+            qword(4, cmd(0x20, 0, 0), 0xAAAA_AAAA, cmd(0x01, 0, cycle_imm)),
+            qword(cmd(0x70, 8, 0), 0, 0, 0),
+            qword(0, 0, 0, 0),
+            qword(0, 0, 0, 0),
+        ];
+        // For CL=0, WL>0, UNPACK consumes 0 payload words, so trailing 0s are NOPs.
+        assert_eq!(vif.transfer_qwords(Direction::ToPeer, &mut setup, 0), 5);
+        let mut vumem = [0u32; 256];
+        vif.catch_up(80);
+        while let Some(action) = vif.pop_action() {
+            if let VifAction::WriteVuData { qword_addr, value } = action {
+                vumem[usize::from(qword_addr & 0xFF)] = value[0];
+            }
+        }
+        let mut out = [0u32; 16];
+        out.copy_from_slice(&vumem[..16]);
+        out
+    };
+
+    // WL == 0: contiguous writes, cycle counter does not reset (12344444...).
+    assert_eq!(run_case(0, 0), [1, 2, 3, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(run_case(8, 0), [1, 2, 3, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Skipping write (CL=4, WL=3): 1230123012000000.
+    assert_eq!(run_case(4, 3), [1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 0, 0, 0, 0, 0, 0]);
+    // Skipping write with VU0 256-qword wrap (CL=255, WL=4): 23440000...
+    assert_eq!(run_case(255, 4), [2, 3, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Filling write (CL=0, WL=5): 12344123... (0 input words consumed).
+    assert_eq!(run_case(0, 5), [1, 2, 3, 4, 4, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Filling write (CL=1, WL=4): 12341234... (only 2 input vectors consumed).
+    assert_eq!(run_case(1, 4), [1, 2, 3, 4, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn vif_stmod_modes_0_to_3_and_write_mask_codes_0_to_3_match_ps2autotests() {
+    // Source: `ps2autotests` (`97469ff`), `dma/vif/stmod.elf`.
+    // Diagonal ROW mask (code 1 on lane == cycle):
+    // cyc0: x=1 (0x01), cyc1: y=1 (0x04), cyc2: z=1 (0x10), cyc3: w=1 (0x40).
+    let diag_mask: u32 = 0x4010_0401;
+
+    let run_mode = |mode: u16, masked: bool| -> ([[u32; 4]; 4], [u32; 4]) {
+        let mut vif = Vif::new(VifUnit::Vif0);
+        let unpack_op = if masked { 0x7C } else { 0x6C };
+        let mut pkt = [
+            qword(cmd(0x30, 0, 0), 0x1000, 0x1000, 0x1000),
+            qword(0x1000, cmd(0x20, 0, 0), diag_mask, cmd(0x05, 0, mode)),
+            qword(cmd(0x01, 0, 0x0404), 0, 0, cmd(unpack_op, 4, 0)),
+            qword(0, 1, 2, 3),
+            qword(4, 5, 6, 7),
+            qword(8, 9, 10, 11),
+            qword(12, 13, 14, 15),
+        ];
+        assert_eq!(vif.transfer_qwords(Direction::ToPeer, &mut pkt, 0), 7);
+        vif.catch_up(100);
+        let mut mem = [[0u32; 4]; 4];
+        while let Some(action) = vif.pop_action() {
+            if let VifAction::WriteVuData { qword_addr, value } = action {
+                mem[usize::from(qword_addr)] = value;
+            }
+        }
+        let row = [
+            vif.read32(REG_R0, 100).0,
+            vif.read32(REG_R1, 100).0,
+            vif.read32(REG_R2, 100).0,
+            vif.read32(REG_R3, 100).0,
+        ];
+        (mem, row)
+    };
+
+    // Mode 0 (normal) with diagonal mask.
+    let (m0, r0) = run_mode(0, true);
+    assert_eq!(
+        m0,
+        [[0x1000, 1, 2, 3], [4, 0x1000, 6, 7], [8, 9, 0x1000, 11], [12, 13, 14, 0x1000]]
+    );
+    assert_eq!(r0, [0x1000; 4]);
+
+    // Mode 1 (offset) unmasked and masked.
+    let (m1u, r1u) = run_mode(1, false);
+    assert_eq!(
+        m1u,
+        [
+            [0x1000, 0x1001, 0x1002, 0x1003],
+            [0x1004, 0x1005, 0x1006, 0x1007],
+            [0x1008, 0x1009, 0x100A, 0x100B],
+            [0x100C, 0x100D, 0x100E, 0x100F],
+        ]
+    );
+    assert_eq!(r1u, [0x1000; 4]);
+    let (m1m, _) = run_mode(1, true);
+    assert_eq!(m1m[1], [0x1004, 0x1000, 0x1006, 0x1007]);
+
+    // Mode 2 (difference) unmasked and masked.
+    let (m2u, r2u) = run_mode(2, false);
+    assert_eq!(m2u[3], [0x1018, 0x101C, 0x1020, 0x1024]);
+    assert_eq!(r2u, [0x1018, 0x101C, 0x1020, 0x1024]);
+    let (m2m, r2m) = run_mode(2, true);
+    assert_eq!(
+        m2m,
+        [
+            [0x1000, 0x1001, 0x1002, 0x1003],
+            [0x1004, 0x1001, 0x1008, 0x100A],
+            [0x100C, 0x100A, 0x1008, 0x1015],
+            [0x1018, 0x1017, 0x1016, 0x1015],
+        ]
+    );
+    assert_eq!(r2m, [0x1018, 0x1017, 0x1016, 0x1015]);
+
+    // Mode 3 unmasked and masked.
+    let (m3u, r3u) = run_mode(3, false);
+    assert_eq!(m3u[3], [12, 13, 14, 15]);
+    assert_eq!(r3u, [12, 13, 14, 15]);
+    let (m3m, r3m) = run_mode(3, true);
+    assert_eq!(m3m, [[0x1000, 1, 2, 3], [4, 1, 6, 7], [8, 9, 6, 11], [12, 13, 14, 11]]);
+    assert_eq!(r3m, [12, 13, 14, 11]);
+
+    // Write-protect (mask code 3): partial lane mask and full-quadword skip.
+    let mut wp = Vif::new(VifUnit::Vif0);
+    // cyc0: x=DATA(0), y=WP(3), z=DATA(0), w=WP(3) -> 0b11_00_11_00 = 0xCC
+    // cyc1: all WP(3) -> 0xFF
+    let mut wp_pkt = [
+        qword(cmd(0x20, 0, 0), 0x0000_FFCC, cmd(0x01, 0, 0x0202), cmd(0x7C, 2, 0x0005)),
+        qword(0x11, 0x22, 0x33, 0x44),
+        qword(0x55, 0x66, 0x77, 0x88),
+    ];
+    assert_eq!(wp.transfer_qwords(Direction::ToPeer, &mut wp_pkt, 0), 3);
+    wp.catch_up(30);
+    // Cycle 0 emits with lane_mask = 0b0101 (lanes x and z writable, y and w write-protected).
+    assert_eq!(
+        wp.pop_action_with_mask(),
+        Some((VifAction::WriteVuData { qword_addr: 5, value: [0x11, 0, 0x33, 0] }, 0b0101))
+    );
+    // Cycle 1 had all 4 lanes write-protected, so no WriteVuData action is emitted.
+    assert_eq!(wp.pop_action_with_mask(), None);
+}
+
+#[test]
+fn vif_fifo_device_direct_writes_and_mutated_savestate_roundtrip() {
+    let mut vifs = Vifs::new();
+    // 32-bit, 64-bit, and 128-bit direct writes to VIF0 FIFO (`10004000h`).
+    {
+        let mut dev = vifs.vif0.fifo_device();
+        dev.write32(0, cmd(0x01, 0, 0x0401), 0);
+        dev.write64(0, u64::from(cmd(0x20, 0, 0)) | (0x1234_5678u64 << 32), 5);
+        dev.write128(0, qword(cmd(0x30, 0, 0), 10, 20, 30), 10);
+        dev.write128(0, qword(40, cmd(0x70, 4, 0), 0x0000_0001, 0), 15);
+    }
+    // Pause mid-UNPACK so `cur_qw`, `unpack`, and `actions` are all populated.
+    vifs.vif0.catch_up(19);
+
+    let mut save = StateIo::save();
+    vifs.state_section(&mut save);
+    let bytes = save.into_bytes();
+
+    let mut loaded = Vifs::default();
+    let mut load = StateIo::load(bytes);
+    loaded.state_section(&mut load);
+    assert_eq!(load.failed(), None);
+    assert_eq!(loaded, vifs);
+
+    loaded.vif0.catch_up(60);
+    assert_eq!(loaded.vif0.read32(REG_CYCLE, 60).0, 0x0401);
+    assert_eq!(loaded.vif0.read32(REG_MASK, 60).0, 0x1234_5678);
+    assert_eq!(loaded.vif0.read32(REG_R0, 60).0, 10);
+    assert_eq!(loaded.vif0.read32(REG_R3, 60).0, 40);
 }

@@ -606,8 +606,10 @@ impl Ee {
                 self.set_gpr128(rd, Reg128::from_bytes(out));
             }
             MmiOp::Qfsrv => {
-                // TX79 Rev. 2.0, p. B-161: funnel shift right across `rs || rt`.
-                let shift = self.sa & 0x7F;
+                // TX79 Rev. 2.0, p. B-161; `ps2autotests` `97469ff`
+                // `cpu/ee_simd/funnel.elf`: `SA` holds a 4-bit byte shift count
+                // (`0..=15`), shifting `rs || rt` right by `(SA & 0xF) * 8` bits.
+                let shift = (self.sa & 0x0F) * 8;
                 let a = self.gpr128(rs).as_u128();
                 let b = self.gpr128(rt).as_u128();
                 let out = if shift == 0 { b } else { (a << (128 - shift)) | (b >> shift) };
@@ -722,23 +724,24 @@ impl Ee {
             }
             MmiOp::Phmadh => {
                 // TX79 Rev. 2.0, pp. B-84..B-85: `prod_i = A[2i+1]*B[2i+1] + A[2i]*B[2i]`.
-                // `LO[63:32]`, `HI[63:32]`, `LO1[63:32]`, `HI1[63:32]` are
-                // documented as `Undefined` in TX79 (zero-extended here; exact
-                // PS2 hardware upper-32-bit values not known until
-                // `ps2autotests` `cpu/`).
+                // `ps2autotests` `97469ff` `cpu/ee_simd/muldiv.elf` observes that
+                // hardware places the odd product `A[2i+1]*B[2i+1]` in the upper
+                // 32 bits of `LO`, `HI`, `LO1`, `HI1`.
                 let a = self.gpr128(rs).to_u16s();
                 let b = self.gpr128(rt).to_u16s();
                 let mut p = [0u32; 4];
+                let mut odd_p = [0u32; 4];
                 for i in 0..4 {
                     let even = i32::from(a[i * 2] as i16).wrapping_mul(i32::from(b[i * 2] as i16));
                     let odd =
                         i32::from(a[i * 2 + 1] as i16).wrapping_mul(i32::from(b[i * 2 + 1] as i16));
+                    odd_p[i] = odd as u32;
                     p[i] = odd.wrapping_add(even) as u32;
                 }
-                self.lo = u64::from(p[0]);
-                self.hi = u64::from(p[1]);
-                self.lo1 = u64::from(p[2]);
-                self.hi1 = u64::from(p[3]);
+                self.lo = u64::from(p[0]) | (u64::from(odd_p[0]) << 32);
+                self.hi = u64::from(p[1]) | (u64::from(odd_p[1]) << 32);
+                self.lo1 = u64::from(p[2]) | (u64::from(odd_p[2]) << 32);
+                self.hi1 = u64::from(p[3]) | (u64::from(odd_p[3]) << 32);
                 self.set_gpr128(rd, Reg128::from_u32s(p));
             }
             MmiOp::Pand => {
@@ -777,23 +780,24 @@ impl Ee {
             }
             MmiOp::Phmsbh => {
                 // TX79 Rev. 2.0, pp. B-86..B-87: `prod_i = A[2i+1]*B[2i+1] - A[2i]*B[2i]`
-                // (odd minus even). `LO[63:32]`, `HI[63:32]`, `LO1[63:32]`,
-                // `HI1[63:32]` are documented as `Undefined` in TX79
-                // (zero-extended here; exact PS2 hardware upper-32-bit values
-                // not known until `ps2autotests` `cpu/`).
+                // (odd minus even). `ps2autotests` `97469ff` `cpu/ee_simd/muldiv.elf`
+                // observes that hardware places `!(A[2i+1]*B[2i+1])` in the upper
+                // 32 bits of `LO`, `HI`, `LO1`, `HI1`.
                 let a = self.gpr128(rs).to_u16s();
                 let b = self.gpr128(rt).to_u16s();
                 let mut p = [0u32; 4];
+                let mut neg_odd = [0u32; 4];
                 for i in 0..4 {
                     let even = i32::from(a[i * 2] as i16).wrapping_mul(i32::from(b[i * 2] as i16));
                     let odd =
                         i32::from(a[i * 2 + 1] as i16).wrapping_mul(i32::from(b[i * 2 + 1] as i16));
+                    neg_odd[i] = !(odd as u32);
                     p[i] = odd.wrapping_sub(even) as u32;
                 }
-                self.lo = u64::from(p[0]);
-                self.hi = u64::from(p[1]);
-                self.lo1 = u64::from(p[2]);
-                self.hi1 = u64::from(p[3]);
+                self.lo = u64::from(p[0]) | (u64::from(neg_odd[0]) << 32);
+                self.hi = u64::from(p[1]) | (u64::from(neg_odd[1]) << 32);
+                self.lo1 = u64::from(p[2]) | (u64::from(neg_odd[2]) << 32);
+                self.hi1 = u64::from(p[3]) | (u64::from(neg_odd[3]) << 32);
                 self.set_gpr128(rd, Reg128::from_u32s(p));
             }
             MmiOp::Pexeh => {
@@ -824,7 +828,10 @@ impl Ee {
                 self.set_gpr128(rd, Reg128::from_u32s([p[0], p[2], p[4], p[6]]));
             }
             MmiOp::Pdivbw => {
-                // TX79 Rev. 2.0, p. B-66: 4 signed words divided by rt[15..0].
+                // TX79 Rev. 2.0, p. B-66; `ps2autotests` `97469ff`
+                // `cpu/ee_simd/muldiv.elf`: 4 signed words divided by
+                // `rt[15..0]`. On divide-by-zero the full 32-bit dividend is
+                // stored in `HI` without truncating to 16 bits.
                 let a = self.gpr128(rs).to_u32s();
                 let divisor = i32::from(self.gpr128(rt).lo as i16);
                 let mut q = [0u32; 4];
@@ -832,7 +839,7 @@ impl Ee {
                 for i in 0..4 {
                     let (qi, ri) = signed_div32(a[i] as i32, divisor);
                     q[i] = qi as u32;
-                    r[i] = i32::from(ri as i16) as u32;
+                    r[i] = ri as u32;
                 }
                 self.lo = u64::from(q[0]) | (u64::from(q[1]) << 32);
                 self.lo1 = u64::from(q[2]) | (u64::from(q[3]) << 32);

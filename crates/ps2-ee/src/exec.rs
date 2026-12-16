@@ -16,12 +16,14 @@
 
 use ps2_types::Cycle;
 use ps2_types::bus::{Cost, Device, EeBus};
+use ps2_types::cop2::Cop2Outcome;
 use ps2_types::sched::{Deadline, Timed};
 
 use crate::Ee;
 use crate::cop0::{AccessKind, CacheMode, ExcCode, Level1Kind, Translation, status};
 use crate::cop1;
 use crate::decode::{Word, op, regimm, special};
+use crate::reg::Reg128;
 
 /// Zero-cost generic hook for observing EE physical data reads and writes
 /// during [`Ee::step_observed`] (never invoked on instruction fetches or
@@ -106,6 +108,21 @@ impl<B: EeBus, O: StepObserver> EeBus for WithObserver<'_, B, O> {
     #[inline(always)]
     fn scratchpad(&mut self, now: Cycle) -> &mut [u8] {
         self.bus.scratchpad(now)
+    }
+
+    #[inline(always)]
+    fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome {
+        self.bus.exec_cop2(word, rt_value, now)
+    }
+
+    #[inline(always)]
+    fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle) {
+        self.bus.lqc2(ft, value, now);
+    }
+
+    #[inline(always)]
+    fn sqc2(&mut self, ft: u8, now: Cycle) -> [u32; 4] {
+        self.bus.sqc2(ft, now)
     }
 }
 
@@ -213,11 +230,13 @@ impl Ee {
         }
     }
 
-    /// Advances the EE clock and synchronizes COP0's `Count`/`Compare` timer.
+    /// Advances the EE clock, COP0's `Count`/`Compare` timer, and COP0's
+    /// performance counters (`PCR0`/`PCR1`).
     #[inline]
     fn tick(&mut self, cycles: Cycle) {
         self.at = self.at.saturating_add(cycles);
         self.cop0.timer.catch_up(self.at);
+        self.cop0.tick_perf(cycles as u32);
     }
 
     /// Raises a Level 1 exception and redirects `pc`/`next_pc` to the vector.
@@ -327,7 +346,8 @@ impl Ee {
         // ps2tek; see `docs/hw/ee.md`).
         let data_cost = self.execute(Word(raw), current_pc, delay, bus);
         self.cop0.tick_random();
-        self.tick(1 + Cycle::from(fetch_cost) + Cycle::from(data_cost));
+        let cycles = 1 + Cycle::from(fetch_cost) + Cycle::from(data_cost);
+        self.tick(cycles);
         self.at - start
     }
 
@@ -570,7 +590,7 @@ impl Ee {
             self.in_delay_slot = true;
             self.next_pc = Self::branch_target(pc, word);
         } else {
-            self.pc = pc.wrapping_add(8);
+            self.pc = self.pc.wrapping_add(4);
             self.next_pc = self.pc.wrapping_add(4);
             self.in_delay_slot = false;
         }
@@ -711,7 +731,7 @@ impl Ee {
             }
             op::COP0 => self.exec_cop0(word, pc, in_delay_slot),
             op::COP1 => self.exec_cop1(word, pc, in_delay_slot),
-            op::COP2 | op::LQC2 | op::SQC2 => {
+            op::COP2 => {
                 if !self.cop0.coprocessor_usable(2) {
                     self.raise_level1(
                         pc,
@@ -720,9 +740,72 @@ impl Ee {
                         Level1Kind::General,
                         Some(2),
                     );
+                    return 0;
                 }
-                // COP2 (VU0 macro mode) lives in `ps2-vu` (milestone 3).
+                let rt_val = self.gpr128(word.rt()).to_u32s();
+                match bus.exec_cop2(word.0, rt_val, self.at) {
+                    Cop2Outcome::Completed
+                    | Cop2Outcome::UnknownControlReg { .. }
+                    | Cop2Outcome::Reserved(_) => {}
+                    Cop2Outcome::Stalled => {
+                        let saved_next = self.pc;
+                        self.pc = pc;
+                        self.next_pc = saved_next;
+                        self.in_delay_slot = in_delay_slot;
+                    }
+                    Cop2Outcome::WriteGpr { rt, value } => {
+                        self.set_gpr_u128(usize::from(rt), Reg128::from_u32s(value).as_u128());
+                    }
+                    Cop2Outcome::WriteGpr32 { rt, value } => {
+                        self.set_gpr_i32(usize::from(rt), value);
+                    }
+                    Cop2Outcome::Branch { taken, likely, offset: _ } => {
+                        if likely {
+                            self.branch_likely(taken, pc, word);
+                        } else {
+                            self.branch(taken, pc, word);
+                        }
+                    }
+                }
                 0
+            }
+            op::LQC2 => {
+                if !self.cop0.coprocessor_usable(2) {
+                    self.raise_level1(
+                        pc,
+                        in_delay_slot,
+                        ExcCode::CoprocessorUnusable,
+                        Level1Kind::General,
+                        Some(2),
+                    );
+                    return 0;
+                }
+                let vaddr = self.gpr_u32(word.rs()).wrapping_add(word.simm() as u32) & !0xF;
+                if let Some((bytes, cost)) =
+                    self.load_bytes_checked::<16>(vaddr, pc, in_delay_slot, bus)
+                {
+                    let words = Reg128::from_bytes(bytes).to_u32s();
+                    bus.lqc2(word.rt() as u8, words, self.at);
+                    cost
+                } else {
+                    0
+                }
+            }
+            op::SQC2 => {
+                if !self.cop0.coprocessor_usable(2) {
+                    self.raise_level1(
+                        pc,
+                        in_delay_slot,
+                        ExcCode::CoprocessorUnusable,
+                        Level1Kind::General,
+                        Some(2),
+                    );
+                    return 0;
+                }
+                let vaddr = self.gpr_u32(word.rs()).wrapping_add(word.simm() as u32) & !0xF;
+                let words = bus.sqc2(word.rt() as u8, self.at);
+                let val = Reg128::from_u32s(words).to_bytes();
+                self.store_bytes_checked::<16>(vaddr, val, pc, in_delay_slot, bus).unwrap_or(0)
             }
             op::MMI => {
                 self.exec_mmi(word, pc, in_delay_slot);
@@ -1202,16 +1285,15 @@ impl Ee {
                 self.set_gpr_u64(word.rd(), res);
             }
             special::MFSA => {
-                // TX79 Rev. 2.0 (pp. B-17, B-20): `SA` encoding is
-                // implementation-defined and intended for context-switch
-                // save/restore via `MFSA`/`MTSA` (`MTSAB`/`MTSAH` set the
-                // active 0..=120 bit shift used by `QFSRV`). Exact PS2 R5900
-                // bit-width of `SA` is not known (`ps2autotests` `cpu/`).
-                self.set_gpr_u64(word.rd(), u64::from(self.sa));
+                // TX79 Rev. 2.0 (p. B-17) and `ps2autotests` `97469ff`
+                // `cpu/ee_simd/funnel.elf`: `SA` holds a 4-bit byte shift
+                // amount (`0..=15`).
+                self.set_gpr_u64(word.rd(), u64::from(self.sa & 0x0F));
             }
             special::MTSA => {
-                // TX79 Rev. 2.0 (p. B-20): restores `SA` saved by `MFSA`.
-                self.sa = self.gpr_u32(word.rs());
+                // TX79 Rev. 2.0 (p. B-20) and `ps2autotests` `97469ff`
+                // `cpu/ee_simd/funnel.elf`: masks `SA` to bits 3..0 (bytes).
+                self.sa = self.gpr_u32(word.rs()) & 0x0F;
             }
             special::SLT => {
                 let res = u64::from(self.gpr_i64(word.rs()) < self.gpr_i64(word.rt()));
@@ -1386,16 +1468,17 @@ impl Ee {
                 }
             }
             regimm::MTSAB => {
-                // TX79 Rev. 2.0, Appendix B, p. B-21:
-                // `SA <- (GPR[rs][3..0] xor imm[3..0]) * 8`.
-                let bytes = (self.gpr_u32(word.rs()) ^ u32::from(word.imm())) & 0x0F;
-                self.sa = bytes * 8;
+                // TX79 Rev. 2.0, Appendix B, p. B-21; `ps2autotests` `97469ff`
+                // `cpu/ee_simd/funnel.elf`: `SA` stores byte count
+                // `(GPR[rs][3..0] ^ imm[3..0])` (`0..=15`).
+                self.sa = (self.gpr_u32(word.rs()) ^ u32::from(word.imm())) & 0x0F;
             }
             regimm::MTSAH => {
-                // TX79 Rev. 2.0, Appendix B, p. B-22:
-                // `SA <- (GPR[rs][2..0] xor imm[2..0]) * 16`.
+                // TX79 Rev. 2.0, Appendix B, p. B-22; `ps2autotests` `97469ff`
+                // `cpu/ee_simd/funnel.elf`: `SA` stores byte count
+                // `((GPR[rs][2..0] ^ imm[2..0]) * 2)` (`0, 2, ..., 14`).
                 let halfs = (self.gpr_u32(word.rs()) ^ u32::from(word.imm())) & 0x07;
-                self.sa = halfs * 16;
+                self.sa = halfs * 2;
             }
             _ => {
                 self.raise_level1(
@@ -1438,14 +1521,24 @@ impl Ee {
 
         match fmt {
             0x00 => {
-                // MFC0 rt, rd
-                let val = self.cop0.read_reg(word.rd() as u8);
+                // MFC0 rt, rd (and MFPS/MFPC when rd == 25)
+                let rd = word.rd() as u8;
+                let val = if rd == crate::cop0::reg::PERF {
+                    self.cop0.read_perf(word.funct())
+                } else {
+                    self.cop0.read_reg(rd)
+                };
                 self.set_gpr_i32(word.rt(), val as i32);
             }
             0x04 => {
-                // MTC0 rt, rd
+                // MTC0 rt, rd (and MTPS/MTPC when rd == 25)
+                let rd = word.rd() as u8;
                 let val = self.gpr_u32(word.rt());
-                self.cop0.write_reg(word.rd() as u8, val);
+                if rd == crate::cop0::reg::PERF {
+                    self.cop0.write_perf(word.funct(), val);
+                } else {
+                    self.cop0.write_reg(rd, val);
+                }
             }
             0x08 => {
                 // BC0
@@ -1553,26 +1646,78 @@ impl Ee {
                 let a = self.cop1.fpr[fs];
                 let b = self.cop1.fpr[ft];
                 match word.funct() {
-                    0x00 => self.cop1.fpr[fd] = cop1::add(a, b),
-                    0x01 => self.cop1.fpr[fd] = cop1::sub(a, b),
-                    0x02 => self.cop1.fpr[fd] = cop1::mul(a, b),
-                    0x03 => self.cop1.fpr[fd] = cop1::div(a, b),
-                    // MIPS IV Instruction Set Rev 3.2, p. B-88: `SQRT.S fd, fs`.
-                    // Whether the PS2 R5900 reads `ft` instead of `fs` is not
-                    // known (TX79 Ch. 10/App. D cover standard IEEE-754 FPU;
-                    // `ps2autotests` `cpu/` settles it).
-                    0x04 => self.cop1.fpr[fd] = cop1::sqrt(a),
+                    0x00 => {
+                        let (res, ovf, udf) = cop1::add_with_flags(a, b);
+                        self.cop1.fpr[fd] = res;
+                        self.cop1.set_fmac_flags(ovf, udf);
+                    }
+                    0x01 => {
+                        let (res, ovf, udf) = cop1::sub_with_flags(a, b);
+                        self.cop1.fpr[fd] = res;
+                        self.cop1.set_fmac_flags(ovf, udf);
+                    }
+                    0x02 => {
+                        let (res, ovf, udf) = cop1::mul_with_flags(a, b);
+                        self.cop1.fpr[fd] = res;
+                        self.cop1.set_fmac_flags(ovf, udf);
+                    }
+                    0x03 => {
+                        let (res, inv, div0) = cop1::div_with_flags(a, b);
+                        self.cop1.fpr[fd] = res;
+                        self.cop1.set_fdiv_flags(inv, div0);
+                    }
+                    0x04 => {
+                        // `SQRT.S fd, ft` reads `ft` on the PS2 R5900
+                        // (`ps2autotests` `97469ff` `cpu/ee_fpu/sqrt.elf`).
+                        let (res, inv, div0) = cop1::sqrt_with_flags(b);
+                        self.cop1.fpr[fd] = res;
+                        self.cop1.set_fdiv_flags(inv, div0);
+                    }
                     0x05 => self.cop1.fpr[fd] = cop1::abs(a),
                     0x06 => self.cop1.fpr[fd] = a,
                     0x07 => self.cop1.fpr[fd] = cop1::neg(a),
-                    0x16 => self.cop1.fpr[fd] = cop1::rsqrt(a),
-                    0x18 => self.cop1.acc = cop1::add(a, b),
-                    0x19 => self.cop1.acc = cop1::sub(a, b),
-                    0x1A => self.cop1.acc = cop1::mul(a, b),
-                    0x1C => self.cop1.fpr[fd] = cop1::add(self.cop1.acc, cop1::mul(a, b)),
-                    0x1D => self.cop1.fpr[fd] = cop1::sub(self.cop1.acc, cop1::mul(a, b)),
-                    0x1E => self.cop1.acc = cop1::add(self.cop1.acc, cop1::mul(a, b)),
-                    0x1F => self.cop1.acc = cop1::sub(self.cop1.acc, cop1::mul(a, b)),
+                    0x16 => {
+                        // `RSQRT.S fd, fs, ft` computes `fs / sqrt(|ft|)` on
+                        // the PS2 R5900 (`ps2autotests` `97469ff` `sqrt.elf`).
+                        let (res, inv, div0) = cop1::rsqrt_with_flags(a, b);
+                        self.cop1.fpr[fd] = res;
+                        self.cop1.set_fdiv_flags(inv, div0);
+                    }
+                    0x18 => {
+                        let (res, ovf, udf) = cop1::add_with_flags(a, b);
+                        self.cop1.acc = res;
+                        self.cop1.set_fmac_flags(ovf, udf);
+                    }
+                    0x19 => {
+                        let (res, ovf, udf) = cop1::sub_with_flags(a, b);
+                        self.cop1.acc = res;
+                        self.cop1.set_fmac_flags(ovf, udf);
+                    }
+                    0x1A => {
+                        let (res, ovf, udf) = cop1::mul_with_flags(a, b);
+                        self.cop1.acc = res;
+                        self.cop1.set_fmac_flags(ovf, udf);
+                    }
+                    0x1C => {
+                        let (res, ovf, udf) = cop1::madd_with_flags(self.cop1.acc, a, b);
+                        self.cop1.fpr[fd] = res;
+                        self.cop1.set_fmac_flags(ovf, udf);
+                    }
+                    0x1D => {
+                        let (res, ovf, udf) = cop1::msub_with_flags(self.cop1.acc, a, b);
+                        self.cop1.fpr[fd] = res;
+                        self.cop1.set_fmac_flags(ovf, udf);
+                    }
+                    0x1E => {
+                        let (res, ovf, udf) = cop1::madd_with_flags(self.cop1.acc, a, b);
+                        self.cop1.acc = res;
+                        self.cop1.set_fmac_flags(ovf, udf);
+                    }
+                    0x1F => {
+                        let (res, ovf, udf) = cop1::msub_with_flags(self.cop1.acc, a, b);
+                        self.cop1.acc = res;
+                        self.cop1.set_fmac_flags(ovf, udf);
+                    }
                     0x24 => self.cop1.fpr[fd] = cop1::cvt_w_s(a),
                     0x28 => self.cop1.fpr[fd] = cop1::max(a, b),
                     0x29 => self.cop1.fpr[fd] = cop1::min(a, b),

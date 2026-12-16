@@ -1,22 +1,30 @@
-//! VU instruction types, upper control bits, and COP2 (VU0 macro mode) decoding.
+//! VU instruction types, upper control bits, COP2 (VU0 macro mode), and micro-mode decoding.
 //!
 //! Sources:
 //! - ps2tek (`1c91660`), "VU Instruction Format and Decoding" (64-bit upper/lower
 //!   layout, upper control bits `I`, `E`, `M`, `D`, `T`).
 //! - ps2tek (`1c91660`), "EE Instruction Decoding" (COP2, BC2, COP2 Special1,
-//!   COP2 Special2 opcode tables).
+//!   COP2 Special2 opcode tables, shared with micro-mode upper instructions and
+//!   the `bit 31 = 1` lower instruction group).
 //! - MIPS III and MIPS IV architecture manuals (standard COP2 operand bit
 //!   positions `rt = 20..16`, `rd = 15..11`, `sa = 10..6`).
+//! - `ps2autotests` (`97469ff`): `cpu/vu0_macro/integer.elf` confirms `VIADDI`
+//!   signed 5-bit immediate in bits `10..6` and `VIADD`/`VISUB`/`VIAND`/`VIOR`
+//!   register positions; `vu/lower/integer.elf` confirms 15-bit unsigned
+//!   immediates for `IADDIU`/`ISUBIU`; `vu/upper/clip.elf` confirms 12-bit
+//!   `FCGET` readback.
 //!
 //! Not known from ps2tek (`1c91660`):
-//! - Micro-mode lower 32-bit binary instruction encodings (branches, loads/stores,
-//!   flag ops, EFU ops, `XGKICK`, `XITOP`, `XTOP`). Those instructions are
-//!   represented in [`LowerOp`] so execution, pipelines, and tests work directly,
-//!   while raw lower-word binary decoding returns [`LowerOp::Unknown`] until an
-//!   approved public encoding source or `ps2autotests` `vu/` settles them.
+//! - Raw 32-bit binary encodings for micro-mode lower instructions outside the
+//!   `bit 31 = 1` (`bits 31..25 == 0x40`) Special1/Special2 group (branches,
+//!   offset loads/stores, `IADDIU`/`ISUBIU`, flag ops, `XTOP`/`XITOP`/`XGKICK`,
+//!   EFU ops, `WAITP`, `MFP`). Those instructions are represented in [`LowerOp`]
+//!   so execution, pipelines, and tests work directly, while [`decode_lower`]
+//!   returns [`LowerOp::Unknown`] for unverified binary words until an approved
+//!   public encoding source or black-box `ps2autotests` trace settles them.
 //! - Bit ordering of the 4-bit field mask inside bits `24..21` (`dest`) and the
-//!   bit positions of component selectors `fsf`/`ftf` and immediate operands
-//!   (`VIADDI`, `VCALLMS`). Marked on the decoding helpers below.
+//!   bit positions of component selectors `fsf`/`ftf` in Special2. Marked on the
+//!   decoding helpers below.
 
 /// Component field mask for `{x, y, z, w}` (bit 3 = x, bit 2 = y, bit 1 = z, bit 0 = w).
 ///
@@ -715,6 +723,26 @@ pub enum LowerOp {
         /// Signed immediate.
         imm: i16,
     },
+    /// `IADDIU`: `it = is + (imm & 0x7FFF)` (`ps2autotests` `97469ff`,
+    /// `vu/lower/integer.elf`).
+    Iaddiu {
+        /// Destination integer register `it`.
+        it: u8,
+        /// Source integer register `is`.
+        is: u8,
+        /// 15-bit unsigned immediate.
+        imm: u16,
+    },
+    /// `ISUBIU`: `it = is - (imm & 0x7FFF)` (`ps2autotests` `97469ff`,
+    /// `vu/lower/integer.elf`).
+    Isubiu {
+        /// Destination integer register `it`.
+        it: u8,
+        /// Source integer register `is`.
+        is: u8,
+        /// 15-bit unsigned immediate.
+        imm: u16,
+    },
     /// `IAND`: `id = is & it`.
     Iand {
         /// Destination integer register.
@@ -788,6 +816,28 @@ pub enum LowerOp {
         /// Address integer register `it` (pre-decremented).
         it: u8,
     },
+    /// `LQ`: loads quadword from VU data memory at `(vi[is] + offset) * 16` into `ft`.
+    Lq {
+        /// Destination mask.
+        dest: FieldMask,
+        /// Destination vector register `ft`.
+        ft: u8,
+        /// Base address integer register `is`.
+        is: u8,
+        /// Signed quadword offset.
+        offset: i16,
+    },
+    /// `SQ`: stores `fs` (masked) to VU data memory at `(vi[it] + offset) * 16`.
+    Sq {
+        /// Destination mask.
+        dest: FieldMask,
+        /// Source vector register `fs`.
+        fs: u8,
+        /// Base address integer register `it`.
+        it: u8,
+        /// Signed quadword offset.
+        offset: i16,
+    },
     /// `MTIR`: moves low 16 bits of `fs.fsf` into `vi[it]`.
     Mtir {
         /// Destination integer register `it`.
@@ -824,7 +874,30 @@ pub enum LowerOp {
         /// Address integer register `is`.
         is: u8,
     },
-    /// `RNEXT`: advances RNG `R` and writes to `ft` (LFSR polynomial not known from ps2tek).
+    /// `ILW`: loads 16-bit integer from `(vi[is] + offset) * 16` lane `dest` into `vi[it]`.
+    Ilw {
+        /// Lane selector mask (one of x/y/z/w).
+        dest: FieldMask,
+        /// Destination integer register `it`.
+        it: u8,
+        /// Base address integer register `is`.
+        is: u8,
+        /// Signed quadword offset.
+        offset: i16,
+    },
+    /// `ISW`: stores `vi[it]` to `(vi[is] + offset) * 16` in lanes selected by `dest`.
+    Isw {
+        /// Destination lane mask.
+        dest: FieldMask,
+        /// Source integer register `it`.
+        it: u8,
+        /// Base address integer register `is`.
+        is: u8,
+        /// Signed quadword offset.
+        offset: i16,
+    },
+    /// `RNEXT`: advances 23-bit LFSR `R` (`x^23 + x^5 + 1`, verified against
+    /// `ps2autotests` `97469ff` `vu/lower/random.elf`) and writes `1.0 | R` to `ft`.
     Rnext {
         /// Destination mask.
         dest: FieldMask,
@@ -859,6 +932,72 @@ pub enum LowerOp {
         it: u8,
         /// Source integer register `is`.
         is: u8,
+    },
+    /// `FMEQ`: `vi[it] = u16::from(vi[is] == mac_flags)` (4-cycle delayed MAC flags).
+    Fmeq {
+        /// Destination integer register `it`.
+        it: u8,
+        /// Source integer register `is`.
+        is: u8,
+    },
+    /// `FMOR`: `vi[it] = vi[is] | mac_flags` (4-cycle delayed MAC flags).
+    Fmor {
+        /// Destination integer register `it`.
+        it: u8,
+        /// Source integer register `is`.
+        is: u8,
+    },
+    /// `FCSET`: sets 24-bit CLIP flags register to `imm24`.
+    Fcset {
+        /// 24-bit immediate value.
+        imm24: u32,
+    },
+    /// `FCGET`: reads low 12 bits of the 4-cycle delayed CLIP flags into `vi[it]`
+    /// (`ps2autotests` `97469ff`, `vu/upper/clip.elf`).
+    Fcget {
+        /// Destination integer register `it`.
+        it: u8,
+    },
+    /// `FCAND`: writes `1` to `vi01` if `(clip_flags & imm24) != 0`, else `0`.
+    Fcand {
+        /// 24-bit immediate mask.
+        imm24: u32,
+    },
+    /// `FCOR`: writes `1` to `vi01` if `((clip_flags | imm24) & 0xFFFFFF) == 0xFFFFFF`, else `0`.
+    Fcor {
+        /// 24-bit immediate mask.
+        imm24: u32,
+    },
+    /// `FCEQ`: writes `1` to `vi01` if `(clip_flags & 0xFFFFFF) == (imm24 & 0xFFFFFF)`, else `0`.
+    Fceq {
+        /// 24-bit immediate value.
+        imm24: u32,
+    },
+    /// `FSSET`: writes sticky bits `11..6` (`0x0FC0`) of the Status flags register.
+    Fsset {
+        /// 12-bit immediate value (sticky bits `11..6` applied).
+        imm12: u16,
+    },
+    /// `FSAND`: `vi[it] = status_flags & (imm12 & 0x0FFF)`.
+    Fsand {
+        /// Destination integer register `it`.
+        it: u8,
+        /// 12-bit immediate mask.
+        imm12: u16,
+    },
+    /// `FSOR`: writes `1` to `vi[it]` if `((status_flags | imm12) & 0x0FFF) == 0x0FFF`, else `0`.
+    Fsor {
+        /// Destination integer register `it`.
+        it: u8,
+        /// 12-bit immediate mask.
+        imm12: u16,
+    },
+    /// `FSEQ`: writes `1` to `vi[it]` if `(status_flags & 0x0FFF) == (imm12 & 0x0FFF)`, else `0`.
+    Fseq {
+        /// Destination integer register `it`.
+        it: u8,
+        /// 12-bit immediate value.
+        imm12: u16,
     },
     /// `XITOP`: reads VIF `ITOP` register into `vi[it]` (ps2tek, "VIF Commands").
     Xitop {
@@ -923,6 +1062,34 @@ pub enum LowerOp {
         is: u8,
         /// Source integer register `it`.
         it: u8,
+        /// Signed instruction offset from delay slot address.
+        offset: i16,
+    },
+    /// Branch if `(vi[is] as i16) < 0`, with 1-instruction delay slot.
+    Ibltz {
+        /// Source integer register `is`.
+        is: u8,
+        /// Signed instruction offset from delay slot address.
+        offset: i16,
+    },
+    /// Branch if `(vi[is] as i16) > 0`, with 1-instruction delay slot.
+    Ibgtz {
+        /// Source integer register `is`.
+        is: u8,
+        /// Signed instruction offset from delay slot address.
+        offset: i16,
+    },
+    /// Branch if `(vi[is] as i16) <= 0`, with 1-instruction delay slot.
+    Iblez {
+        /// Source integer register `is`.
+        is: u8,
+        /// Signed instruction offset from delay slot address.
+        offset: i16,
+    },
+    /// Branch if `(vi[is] as i16) >= 0`, with 1-instruction delay slot.
+    Ibgez {
+        /// Source integer register `is`.
+        is: u8,
         /// Signed instruction offset from delay slot address.
         offset: i16,
     },
@@ -1103,6 +1270,29 @@ pub fn decode_upper(word: u32) -> (UpperCtrl, Option<UpperOp>) {
     }
 }
 
+/// Decodes a VU micro-mode 32-bit lower instruction word.
+///
+/// When `bits 31..25 == 0x40` (`bit 31 = 1`), bits `24..0` share the
+/// `COP2 Special1` and `COP2 Special2` tables documented in ps2tek (`1c91660`,
+/// "EE Instruction Decoding"): `IADD`, `ISUB`, `IADDI`, `IAND`, `IOR`, `MOVE`,
+/// `MR32`, `LQI`, `SQI`, `LQD`, `SQD`, `DIV`, `SQRT`, `RSQRT`, `WAITQ`, `MTIR`,
+/// `MFIR`, `ILWR`, `ISWR`, `RNEXT`, `RGET`, `RINIT`, `RXOR`, and `NOP`.
+///
+/// Remaining lower instructions (`bits 31..25 != 0x40` and VU1-only Special2
+/// extensions) do not have binary encoding tables in pinned ps2tek (`1c91660`)
+/// and return [`LowerOp::Unknown`] until verified.
+#[must_use]
+pub fn decode_lower(word: u32) -> LowerOp {
+    if (word >> 25) == 0x40 {
+        return match decode_special1(word) {
+            Cop2Instr::Lower(op) => op,
+            Cop2Instr::Upper(UpperOp::Nop) => LowerOp::Nop,
+            _ => LowerOp::Unknown(word),
+        };
+    }
+    LowerOp::Unknown(word)
+}
+
 /// Decodes COP2 Special1 (`fmt = 1xxxx`) and Special2 (`func = 0x3C..=0x3F`).
 ///
 /// Field extraction:
@@ -1164,8 +1354,8 @@ fn decode_special1(word: u32) -> Cop2Instr {
         0x30 => Cop2Instr::Lower(LowerOp::Iadd { id: fd & 0x0F, is: fs & 0x0F, it: ft & 0x0F }),
         0x31 => Cop2Instr::Lower(LowerOp::Isub { id: fd & 0x0F, is: fs & 0x0F, it: ft & 0x0F }),
         0x32 => {
-            // Sign-extend 5-bit immediate in bits 10..6 (exact position not
-            // explicitly drawn in ps2tek; `ps2autotests` `vu/` would settle it).
+            // Sign-extend 5-bit immediate in bits 10..6 (confirmed by
+            // `ps2autotests` `97469ff` `cpu/vu0_macro/integer.elf`).
             let imm = ((fd as i8) << 3 >> 3) as i16;
             Cop2Instr::Lower(LowerOp::Iaddi { it: ft & 0x0F, is: fs & 0x0F, imm })
         }

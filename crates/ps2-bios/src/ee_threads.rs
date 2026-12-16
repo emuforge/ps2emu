@@ -1279,7 +1279,8 @@ pub fn emit_stage3_handlers(
     a.addiu(reg::T5, reg::ZERO, -1);
     a.sw(reg::T5, reg::T2, TCB_PREV);
     a.sw(reg::T5, reg::T2, TCB_NEXT);
-    a.mov(reg::V0, reg::ZERO);
+    // Return deleted thread ID on success (`ps2autotests` `delete.elf`, `exit.elf`).
+    a.mov(reg::V0, reg::A0);
     a.jr(reg::RA);
     a.nop();
     a.bind(s21_fail);
@@ -1360,7 +1361,8 @@ pub fn emit_stage3_handlers(
     a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_NEED_RESCHED);
-    a.mov(reg::V0, reg::ZERO);
+    // Return started thread ID on success (`ps2autotests` `exit.elf`, `terminate.elf`).
+    a.mov(reg::V0, reg::A0);
     a.lw(reg::RA, reg::SP, 0);
     a.addiu(reg::SP, reg::SP, 16);
     a.jr(reg::RA);
@@ -1909,19 +1911,30 @@ pub fn emit_stage3_handlers(
     a.nop();
 
     // Syscalls `30h` (`ReferThreadStatus`) / `31h` (`iReferThreadStatus`).
-    // Writes the 9 `ps2tek` `ThreadParam` words (`0x00..0x20`).
+    // Resolves `tid == 0` to `cur_tid`, skips struct writes when `$a1 == NULL`
+    // (still returning `tcb.status`), and writes the 9 `ps2tek` `ThreadParam`
+    // words (`0x00..=0x20`) plus `wait_type` (`0x24`), `sema_id` (`0x28`), and
+    // `wakeup_count` (`0x2C`) (`ps2autotests` `stat.elf` and `wakeup.elf`).
     a.bind(lbls.sys_30);
     let s30_fail = a.new_label();
-    a.beq(reg::A1, reg::ZERO, s30_fail);
+    let s30_have_tid = a.new_label();
+    let s30_done = a.new_label();
+    a.mov(reg::T0, reg::A0);
+    a.bne(reg::T0, reg::ZERO, s30_have_tid);
     a.nop();
-    a.sltiu(reg::T0, reg::A0, EE_MAX_THREADS as i16);
-    a.beq(reg::T0, reg::ZERO, s30_fail);
+    a.li32(reg::T1, EE_KERNEL_DATA_ADDR);
+    a.lw(reg::T0, reg::T1, DATA_CUR_TID);
+    a.bind(s30_have_tid);
+    a.sltiu(reg::T1, reg::T0, EE_MAX_THREADS as i16);
+    a.beq(reg::T1, reg::ZERO, s30_fail);
     a.nop();
-    a.sll(reg::T1, reg::A0, 7);
+    a.sll(reg::T1, reg::T0, 7);
     a.li32(reg::T2, EE_TCB_TABLE_ADDR);
     a.addu(reg::T1, reg::T2, reg::T1);
     a.lw(reg::V0, reg::T1, TCB_STATUS);
     a.beq(reg::V0, reg::ZERO, s30_fail);
+    a.nop();
+    a.beq(reg::A1, reg::ZERO, s30_done);
     a.nop();
     a.sw(reg::V0, reg::A1, 0x00); // status
     a.lw(reg::T3, reg::T1, TCB_ENTRY_FUNC);
@@ -1940,6 +1953,13 @@ pub fn emit_stage3_handlers(
     a.sw(reg::T3, reg::A1, 0x1C); // attr
     a.lw(reg::T3, reg::T1, TCB_OPTION);
     a.sw(reg::T3, reg::A1, 0x20); // option
+    a.lw(reg::T3, reg::T1, TCB_WAIT_TYPE);
+    a.sw(reg::T3, reg::A1, 0x24); // wait_type
+    a.lw(reg::T3, reg::T1, TCB_SEMA_ID);
+    a.sw(reg::T3, reg::A1, 0x28); // wait_id (sema_id)
+    a.lw(reg::T3, reg::T1, TCB_WAKEUP_COUNT);
+    a.sw(reg::T3, reg::A1, 0x2C); // wakeup_count
+    a.bind(s30_done);
     a.jr(reg::RA);
     a.nop();
     a.bind(s30_fail);
@@ -1992,7 +2012,9 @@ pub fn emit_stage3_handlers(
     a.sw(reg::T3, reg::T0, DATA_NEED_RESCHED);
 
     a.bind(s32_done);
-    a.mov(reg::V0, reg::ZERO);
+    // Return calling thread ID on both wakeupCount > 0 and sleep paths
+    // (`ps2autotests` `sleep.elf`).
+    a.mov(reg::V0, reg::A0);
     a.lw(reg::RA, reg::SP, 0);
     a.addiu(reg::SP, reg::SP, 16);
     a.jr(reg::RA);

@@ -1,19 +1,14 @@
-//! VIF `UNPACK` (`60h..7Fh`) format decoding and decompression.
+//! VIF `UNPACK` (`60h..7Fh`) format decoding, `STCYCL` skipping/filling writes,
+//! `STMOD` addition decompression, and `STMASK` write masking.
 //!
-//! Source: ps2tek (`1c91660`), "VIF Commands" (`60h-7Fh UNPACK`) and "VIF UNPACK"
-//! (packing diagrams for `S-32`, `S-16`, `V2-32`, `V2-16`, `V3-32`, `V3-16`,
-//! `V4-32`, `V4-16`).
-//!
-//! Not known from ps2tek (`1c91660`):
-//! - `S-8`, `V2-8`, `V3-8`, `V4-8` have blank diagrams in ps2tek; they follow
-//!   the same sign/zero-extended element expansion as `-16`/`-32`, subject to
-//!   verification by `ps2autotests`.
-//! - `V4-5` (`6Fh`/`7Fh`) bitfield extraction is blank in ps2tek; marked not
-//!   known until `ps2autotests` or an approved VIF reference settles it.
-//! - Exact `VIFn_CYCLE` (`CL` vs `WL`) skipping/filling algorithm, `VIFn_MODE`
-//!   (`0..=3`) addition formulas, and `VIFn_MASK` 2-bit per-component codes are
-//!   not detailed in ps2tek; simple 1:1 unmasked `MODE == 0` unpacking runs
-//!   directly while the remaining modes await a cited source or test.
+//! Sources:
+//! - ps2tek (`1c91660`), "VIF Commands" (`01h STCYCL`, `05h STMOD`, `20h STMASK`,
+//!   `30h STROW`, `31h STCOL`, `60h-7Fh UNPACK`) and "VIF UNPACK".
+//! - `ps2autotests` (`97469ff`), `dma/vif/unpack.elf` (`V2-*` Z/W lane
+//!   replication, `V3-*` W=0, `V4-5` 5:5:5:1 expansion, `Set 4096 bytes`),
+//!   `dma/vif/stmod.elf` (`MODE` `0..=3` with and without masking), and
+//!   `dma/vif/stcycl.elf` (`WL == 0`, skipping `0 < WL <= CL`, filling `WL > CL`,
+//!   and `COL`/`ROW`/`MASK` cycle indexing).
 
 use forge_state::state_struct;
 
@@ -28,26 +23,32 @@ pub enum UnpackFormat {
     S16 = 0x1,
     /// `62h`/`72h` `S-8`: 1 x 8-bit scalar extended and broadcast to `{x, y, z, w}`.
     S8 = 0x2,
-    /// `64h`/`74h` `V2-32`: 2 x 32-bit components (`x, y`; `z, w` indeterminate).
+    /// `64h`/`74h` `V2-32`: 2 x 32-bit components replicated to `{x, y, x, y}`
+    /// (`ps2autotests` `dma/vif/unpack.elf`).
     V2_32 = 0x4,
-    /// `65h`/`75h` `V2-16`: 2 x 16-bit components extended (`x, y`; `z, w` indeterminate).
+    /// `65h`/`75h` `V2-16`: 2 x 16-bit components extended and replicated to `{x, y, x, y}`
+    /// (`ps2autotests` `dma/vif/unpack.elf`).
     V2_16 = 0x5,
-    /// `66h`/`76h` `V2-8`: 2 x 8-bit components extended (`x, y`; `z, w` indeterminate).
+    /// `66h`/`76h` `V2-8`: 2 x 8-bit components extended and replicated to `{x, y, x, y}`
+    /// (`ps2autotests` `dma/vif/unpack.elf`).
     V2_8 = 0x6,
-    /// `68h`/`78h` `V3-32`: 3 x 32-bit components (`x, y, z`; `w` indeterminate).
+    /// `68h`/`78h` `V3-32`: 3 x 32-bit components `{x, y, z, 0}`
+    /// (`ps2autotests` `dma/vif/unpack.elf`).
     V3_32 = 0x8,
-    /// `69h`/`79h` `V3-16`: 3 x 16-bit components extended (`x, y, z`; `w` indeterminate).
+    /// `69h`/`79h` `V3-16`: 3 x 16-bit components extended `{x, y, z, 0}`
+    /// (`ps2autotests` `dma/vif/unpack.elf`).
     V3_16 = 0x9,
-    /// `6Ah`/`7Ah` `V3-8`: 3 x 8-bit components extended (`x, y, z`; `w` indeterminate).
+    /// `6Ah`/`7Ah` `V3-8`: 3 x 8-bit components extended `{x, y, z, 0}`
+    /// (`ps2autotests` `dma/vif/unpack.elf`).
     V3_8 = 0xA,
-    /// `6Ch`/`7Ch` `V4-32`: 4 x 32-bit components (`x, y, z, w`).
+    /// `6Ch`/`7Ch` `V4-32`: 4 x 32-bit components `{x, y, z, w}`.
     V4_32 = 0xC,
-    /// `6Dh`/`7Dh` `V4-16`: 4 x 16-bit components extended (`x, y, z, w`).
+    /// `6Dh`/`7Dh` `V4-16`: 4 x 16-bit components extended `{x, y, z, w}`.
     V4_16 = 0xD,
-    /// `6Eh`/`7Eh` `V4-8`: 4 x 8-bit components extended (`x, y, z, w`).
+    /// `6Eh`/`7Eh` `V4-8`: 4 x 8-bit components extended `{x, y, z, w}`.
     V4_8 = 0xE,
-    /// `6Fh`/`7Fh` `V4-5`: 16-bit packed 4-component format (bit split not known
-    /// from ps2tek `1c91660`).
+    /// `6Fh`/`7Fh` `V4-5`: 16-bit packed 5:5:5:1 expanded to
+    /// `{(r<<3), (g<<3), (b<<3), (a<<7)}` (`ps2autotests` `dma/vif/unpack.elf`).
     V4_5 = 0xF,
 }
 
@@ -104,6 +105,9 @@ impl UnpackFormat {
 ///
 /// When `unsigned` is `true` (`IMMEDIATE` bit 14 set), narrow elements are
 /// zero-extended; otherwise they are sign-extended (ps2tek, "VIF Commands").
+/// `V2-*` replicates `[x, y]` into `[x, y, x, y]`, `V3-*` sets `w = 0`, and
+/// `V4-5` expands 16-bit 5:5:5:1 into `[r<<3, g<<3, b<<3, a<<7]`
+/// (`ps2autotests` `97469ff`, `dma/vif/unpack.elf`).
 #[must_use]
 pub fn unpack_vector(fmt: UnpackFormat, bytes: &[u8], unsigned: bool) -> [u32; 4] {
     let ext16 = |lo: u8, hi: u8| -> u32 {
@@ -119,9 +123,21 @@ pub fn unpack_vector(fmt: UnpackFormat, bytes: &[u8], unsigned: bool) -> [u32; 4
         UnpackFormat::S32 => [u32_at(0); 4],
         UnpackFormat::S16 => [ext16(bytes[0], bytes[1]); 4],
         UnpackFormat::S8 => [ext8(bytes[0]); 4],
-        UnpackFormat::V2_32 => [u32_at(0), u32_at(4), 0, 0],
-        UnpackFormat::V2_16 => [ext16(bytes[0], bytes[1]), ext16(bytes[2], bytes[3]), 0, 0],
-        UnpackFormat::V2_8 => [ext8(bytes[0]), ext8(bytes[1]), 0, 0],
+        UnpackFormat::V2_32 => {
+            let x = u32_at(0);
+            let y = u32_at(4);
+            [x, y, x, y]
+        }
+        UnpackFormat::V2_16 => {
+            let x = ext16(bytes[0], bytes[1]);
+            let y = ext16(bytes[2], bytes[3]);
+            [x, y, x, y]
+        }
+        UnpackFormat::V2_8 => {
+            let x = ext8(bytes[0]);
+            let y = ext8(bytes[1]);
+            [x, y, x, y]
+        }
         UnpackFormat::V3_32 => [u32_at(0), u32_at(4), u32_at(8), 0],
         UnpackFormat::V3_16 => {
             [ext16(bytes[0], bytes[1]), ext16(bytes[2], bytes[3]), ext16(bytes[4], bytes[5]), 0]
@@ -136,18 +152,105 @@ pub fn unpack_vector(fmt: UnpackFormat, bytes: &[u8], unsigned: bool) -> [u32; 4
         ],
         UnpackFormat::V4_8 => [ext8(bytes[0]), ext8(bytes[1]), ext8(bytes[2]), ext8(bytes[3])],
         UnpackFormat::V4_5 => {
-            // Not known: ps2tek (1c91660) lists `6Fh/7Fh UNPACK V4-5` with a
-            // blank body and does not state its bit-to-lane extraction layout.
-            // `ps2autotests` or an approved public VIF spec would settle it.
-            [0, 0, 0, 0]
+            let raw = u16::from_le_bytes([bytes[0], bytes[1]]);
+            [
+                u32::from((raw & 0x001F) << 3),
+                u32::from(((raw >> 5) & 0x001F) << 3),
+                u32::from(((raw >> 10) & 0x001F) << 3),
+                u32::from(((raw >> 15) & 0x0001) << 7),
+            ]
         }
     }
 }
 
+/// Applies `VIFn_MODE` addition decompression and `VIFn_MASK` (`0` = DATA,
+/// `1` = ROW, `2` = COL, `3` = write-protect) to one unpacked or filled vector.
+///
+/// Returns `(value, lane_mask)` where bit `i` (`0..=3`) of `lane_mask` is `1`
+/// when lane `i` is written and `0` when write-protected. Updates `row` on
+/// unmasked `DATA` lanes for `MODE == 2` (difference: `row += data`) and
+/// `MODE == 3` (`row = data`), leaving `row` unchanged on masked or filling
+/// lanes (`ps2autotests` `97469ff`, `dma/vif/stmod.elf` and `dma/vif/stcycl.elf`).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mask_and_mode(
+    data: [u32; 4],
+    is_fill: bool,
+    masked: bool,
+    mode: u32,
+    mask: u32,
+    row: &mut [u32; 4],
+    col: [u32; 4],
+    cycle_idx: u8,
+) -> ([u32; 4], u8) {
+    let cyc = usize::from(cycle_idx.min(3));
+    let mut out = [0u32; 4];
+    let mut lane_mask = 0u8;
+    for i in 0..4 {
+        let code = if masked { ((mask >> (cyc * 8 + i * 2)) & 0x3) as u8 } else { 0 };
+        match code {
+            0 => {
+                let val = if is_fill {
+                    row[i]
+                } else {
+                    match mode & 0x3 {
+                        0 => data[i],
+                        1 => data[i].wrapping_add(row[i]),
+                        2 => {
+                            let sum = data[i].wrapping_add(row[i]);
+                            row[i] = sum;
+                            sum
+                        }
+                        _ => {
+                            row[i] = data[i];
+                            data[i]
+                        }
+                    }
+                };
+                out[i] = val;
+                lane_mask |= 1 << i;
+            }
+            1 => {
+                out[i] = row[i];
+                lane_mask |= 1 << i;
+            }
+            2 => {
+                out[i] = col[cyc];
+                lane_mask |= 1 << i;
+            }
+            _ => {
+                // Code 3: write-protect; do not write lane `i` or update `row`.
+            }
+        }
+    }
+    (out, lane_mask)
+}
+
+/// Result of advancing one `UNPACK` processing step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnpackStep {
+    /// Consumed input bytes into the staging buffer; no quadword emitted yet.
+    NeedMoreBytes,
+    /// Produced one output quadword (with 4-bit write mask) and advanced
+    /// address and cycle counters.
+    Emit {
+        /// Target quadword address in VU data memory (`0..=1023`).
+        qword_addr: u16,
+        /// Decompressed/masked 128-bit vector `[x, y, z, w]`.
+        value: [u32; 4],
+        /// 4-bit write mask (`bit i = 1` writes lane `i`, `0` = write-protected).
+        lane_mask: u8,
+        /// Whether this was the final output quadword of the `UNPACK`.
+        done: bool,
+    },
+    /// `UNPACK` already had zero remaining outputs and finished immediately.
+    Finished,
+}
+
 /// Plain-data streaming state for an in-progress `UNPACK` command.
 ///
-/// Uses a fixed 16-byte staging buffer so streaming across arbitrary FIFO
-/// boundaries never allocates.
+/// Uses fixed staging buffers so streaming across arbitrary FIFO and action
+/// queue boundaries never allocates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UnpackState {
     /// Encoded low nibble of `CMD` (`0x0..=0xF`).
@@ -158,14 +261,25 @@ pub struct UnpackState {
     pub unsigned: bool,
     /// Current target quadword address in VU data memory (`0..=1023`).
     pub addr_qwords: u16,
-    /// Remaining vectors to emit (`0` when done).
-    pub remaining_vectors: u16,
-    /// Remaining 32-bit input words (including trailing alignment padding).
+    /// Remaining output quadwords to write (`0` when done).
+    pub remaining_outputs: u16,
+    /// Remaining 32-bit input words expected from the FIFO.
     pub remaining_words: u16,
-    /// Staging byte buffer for assembling one vector across 32-bit words.
+    /// Latched `VIFn_CYCLE.CL` at command start.
+    pub cl: u8,
+    /// Latched `VIFn_CYCLE.WL` at command start.
+    pub wl: u8,
+    /// Current cycle index within the `WL` write cycle (`0..WL`, or saturating
+    /// up to `255` when `WL == 0`).
+    pub cycle_idx: u8,
+    /// Staging byte buffer for assembling one input vector across 32-bit words.
     pub buf: [u8; 16],
     /// Number of valid bytes currently in `buf`.
     pub buf_len: u8,
+    /// Bytes of the current 32-bit input word being consumed.
+    pub word_bytes: [u8; 4],
+    /// Unread bytes remaining in `word_bytes` (`0..=4`; `0` = empty).
+    pub word_rem: u8,
 }
 
 state_struct!(UnpackState {
@@ -173,14 +287,20 @@ state_struct!(UnpackState {
     masked,
     unsigned,
     addr_qwords,
-    remaining_vectors,
+    remaining_outputs,
     remaining_words,
+    cl,
+    wl,
+    cycle_idx,
     buf,
     buf_len,
+    word_bytes,
+    word_rem,
 });
 
 impl UnpackState {
-    /// Initializes streaming state for an `UNPACK` command.
+    /// Initializes streaming state for an `UNPACK` command with latched
+    /// `VIFn_CYCLE` (`cl`, `wl`).
     #[must_use]
     pub fn start(
         fmt: UnpackFormat,
@@ -188,60 +308,167 @@ impl UnpackState {
         unsigned: bool,
         start_qword: u16,
         count: u16,
+        cl: u8,
+        wl: u8,
     ) -> Self {
-        let words = fmt.input_words(usize::from(count)) as u16;
+        let input_vectors = if wl == 0 && cl > 0 {
+            usize::from(count.min(u16::from(cl)))
+        } else if wl > cl {
+            let full = count / u16::from(wl);
+            let rem = count % u16::from(wl);
+            usize::from(full) * usize::from(cl) + usize::from(rem.min(u16::from(cl)))
+        } else {
+            usize::from(count)
+        };
+        let words = fmt.input_words(input_vectors) as u16;
         Self {
             fmt_nibble: fmt as u8,
             masked,
             unsigned,
             addr_qwords: start_qword & 0x03FF,
-            remaining_vectors: count,
+            remaining_outputs: count,
             remaining_words: words,
+            cl,
+            wl,
+            cycle_idx: 0,
             buf: [0; 16],
             buf_len: 0,
+            word_bytes: [0; 4],
+            word_rem: 0,
         }
     }
 
-    /// Clamps staging cursor and target address after loading a savestate.
+    /// Clamps staging cursors, cycle index, and target address after loading a
+    /// savestate.
     pub fn normalize(&mut self) {
         let max_buf = UnpackFormat::from_low_nibble(self.fmt_nibble)
             .map_or(0, |fmt| fmt.bytes_per_vector().saturating_sub(1))
             .min(15) as u8;
         self.buf_len = self.buf_len.min(max_buf);
+        self.word_rem = self.word_rem.min(4);
         self.addr_qwords &= 0x03FF;
+        if self.wl > 0 && self.cycle_idx >= self.wl {
+            self.cycle_idx %= self.wl;
+        }
     }
 
-    /// Feeds one 32-bit little-endian input word and invokes `emit(qword_addr, vector)`
-    /// for every complete vector produced (up to 4 vectors for `S-8`).
-    ///
-    /// Returns `true` when all input words for this `UNPACK` have been consumed.
-    pub fn push_word(&mut self, word: u32, mut emit: impl FnMut(u16, [u32; 4])) -> bool {
-        let Some(fmt) = UnpackFormat::from_low_nibble(self.fmt_nibble) else {
-            self.remaining_vectors = 0;
-            self.remaining_words = 0;
-            return true;
-        };
-        let bytes = word.to_le_bytes();
-        let vec_bytes = fmt.bytes_per_vector();
+    /// Whether the current output quadword is a filling-write cycle
+    /// (`(WL == 0 && CL > 0)` or `WL > CL`, with `cycle_idx >= CL`), consuming
+    /// no input stream data.
+    #[must_use]
+    pub const fn is_fill_cycle(&self) -> bool {
+        ((self.wl == 0 && self.cl > 0) || self.wl > self.cl) && self.cycle_idx >= self.cl
+    }
 
-        for b in bytes {
-            if self.remaining_vectors == 0 {
-                break;
+    /// Whether `UNPACK` is blocked waiting for a 32-bit word from the VIF FIFO.
+    #[must_use]
+    pub const fn needs_input_word(&self) -> bool {
+        self.remaining_outputs > 0 && !self.is_fill_cycle() && self.word_rem == 0
+    }
+
+    /// Whether `UNPACK` can advance one step given whether a FIFO word is ready.
+    #[must_use]
+    pub const fn can_advance(&self, has_fifo_word: bool) -> bool {
+        self.remaining_outputs == 0 || !self.needs_input_word() || has_fifo_word
+    }
+
+    fn advance_after_emit(&mut self) {
+        self.remaining_outputs = self.remaining_outputs.saturating_sub(1);
+        if self.wl == 0 {
+            self.addr_qwords = (self.addr_qwords + 1) & 0x03FF;
+            self.cycle_idx = self.cycle_idx.saturating_add(1);
+        } else if self.wl <= self.cl {
+            let next_cyc = self.cycle_idx.wrapping_add(1);
+            if next_cyc >= self.wl {
+                self.cycle_idx = 0;
+                let skip = u16::from(self.cl - self.wl);
+                self.addr_qwords = (self.addr_qwords + 1 + skip) & 0x03FF;
+            } else {
+                self.cycle_idx = next_cyc;
+                self.addr_qwords = (self.addr_qwords + 1) & 0x03FF;
             }
+        } else {
+            self.addr_qwords = (self.addr_qwords + 1) & 0x03FF;
+            let next_cyc = self.cycle_idx.wrapping_add(1);
+            self.cycle_idx = if next_cyc >= self.wl { 0 } else { next_cyc };
+        }
+    }
+
+    /// Advances `UNPACK` by at most one 32-bit input word or one emitted output
+    /// quadword, applying `STCYCL`, `STMOD`, and `STMASK` (`ROW`/`COL`/write-protect).
+    pub fn step(
+        &mut self,
+        next_word: impl FnOnce() -> Option<u32>,
+        mode: u32,
+        mask: u32,
+        row: &mut [u32; 4],
+        col: [u32; 4],
+    ) -> UnpackStep {
+        if self.remaining_outputs == 0 {
+            self.word_rem = 0;
+            return UnpackStep::Finished;
+        }
+        let Some(fmt) = UnpackFormat::from_low_nibble(self.fmt_nibble) else {
+            self.remaining_outputs = 0;
+            self.remaining_words = 0;
+            self.word_rem = 0;
+            return UnpackStep::Finished;
+        };
+
+        if self.is_fill_cycle() {
+            let addr = self.addr_qwords;
+            let (value, lane_mask) = apply_mask_and_mode(
+                [0; 4],
+                true,
+                self.masked,
+                mode,
+                mask,
+                row,
+                col,
+                self.cycle_idx,
+            );
+            self.advance_after_emit();
+            let done = self.remaining_outputs == 0;
+            if done {
+                self.word_rem = 0;
+            }
+            return UnpackStep::Emit { qword_addr: addr, value, lane_mask, done };
+        }
+
+        if self.word_rem == 0 {
+            let Some(word) = next_word() else {
+                return UnpackStep::NeedMoreBytes;
+            };
+            self.word_bytes = word.to_le_bytes();
+            self.word_rem = 4;
+            self.remaining_words = self.remaining_words.saturating_sub(1);
+        }
+
+        let vec_bytes = fmt.bytes_per_vector();
+        while self.word_rem > 0 && usize::from(self.buf_len) < vec_bytes {
+            let b = self.word_bytes[usize::from(4 - self.word_rem)];
+            self.word_rem -= 1;
             if usize::from(self.buf_len) >= self.buf.len() {
                 self.buf_len = 0;
             }
             self.buf[usize::from(self.buf_len)] = b;
             self.buf_len += 1;
-            if usize::from(self.buf_len) >= vec_bytes {
-                let vec = unpack_vector(fmt, &self.buf[..vec_bytes], self.unsigned);
-                emit(self.addr_qwords, vec);
-                self.addr_qwords = (self.addr_qwords + 1) & 0x03FF;
-                self.remaining_vectors -= 1;
-                self.buf_len = 0;
-            }
         }
-        self.remaining_words = self.remaining_words.saturating_sub(1);
-        self.remaining_words == 0
+
+        if usize::from(self.buf_len) >= vec_bytes {
+            let data = unpack_vector(fmt, &self.buf[..vec_bytes], self.unsigned);
+            let addr = self.addr_qwords;
+            let (value, lane_mask) =
+                apply_mask_and_mode(data, false, self.masked, mode, mask, row, col, self.cycle_idx);
+            self.buf_len = 0;
+            self.advance_after_emit();
+            let done = self.remaining_outputs == 0;
+            if done {
+                self.word_rem = 0;
+            }
+            UnpackStep::Emit { qword_addr: addr, value, lane_mask, done }
+        } else {
+            UnpackStep::NeedMoreBytes
+        }
     }
 }

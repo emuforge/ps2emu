@@ -398,8 +398,9 @@ pub const fn pack_mac_flags(lanes: [MacLaneFlags; 4], mask: u8) -> u16 {
 /// Computes the 6-bit CLIP flag result for `xyz` against `|w|`
 /// (ps2tek, "VU Registers", "Clip Flags": `bits 5..0 = {-z, +z, -y, +y, -x, +x}`).
 ///
-/// Exact strict vs non-strict boundary inequality (`>` vs `>=`) at `+/-|w|` is
-/// not stated in ps2tek (`1c91660`); `ps2autotests` `vu/` would settle it.
+/// Strict inequality (`>` / `<`) at `+/-|w|`, signed zero equality (`0` vs `-0`),
+/// and finite `MIN`/`MAX` bounds are confirmed by `ps2autotests` (`97469ff`)
+/// `vu/upper/clip.elf`.
 #[must_use]
 pub fn clip_flags(vec: [u32; 4], w_bits: u32) -> u32 {
     let w = ps2_to_f64(w_bits & !SIGN_MASK);

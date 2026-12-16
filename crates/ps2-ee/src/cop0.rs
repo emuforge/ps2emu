@@ -167,6 +167,42 @@ pub mod config {
     pub const RESET_VALUE: u32 = IC_16KB | DC_8KB | 3;
 }
 
+/// Bit masks for COP0 `PCCR` (`$25`, `MFPS`/`MTPS`), from Toshiba *TX System
+/// RISC: TX79 Core Architecture* (Rev. 2.0, Chapter 4, Tables 4-20..4-22) and
+/// `ps2autotests` `97469ff` `cpu/ee_cop0/performance.elf`.
+pub mod pccr {
+    /// Bit 1: `EXL0` - Counter 0 enabled in Level 1 exception mode (`EXL = 1`).
+    pub const EXL0: u32 = 1 << 1;
+    /// Bit 2: `K0` - Counter 0 enabled in Kernel mode.
+    pub const K0: u32 = 1 << 2;
+    /// Bit 3: `S0` - Counter 0 enabled in Supervisor mode.
+    pub const S0: u32 = 1 << 3;
+    /// Bit 4: `U0` - Counter 0 enabled in User mode.
+    pub const U0: u32 = 1 << 4;
+    /// Bits 9..5: `Event0` selector shift for Counter 0.
+    pub const EVENT0_SHIFT: u32 = 5;
+    /// Bit 11: `EXL1` - Counter 1 enabled in Level 1 exception mode (`EXL = 1`).
+    pub const EXL1: u32 = 1 << 11;
+    /// Bit 12: `K1` - Counter 1 enabled in Kernel mode.
+    pub const K1: u32 = 1 << 12;
+    /// Bit 13: `S1` - Counter 1 enabled in Supervisor mode.
+    pub const S1: u32 = 1 << 13;
+    /// Bit 14: `U1` - Counter 1 enabled in User mode.
+    pub const U1: u32 = 1 << 14;
+    /// Bits 19..15: `Event1` selector shift for Counter 1.
+    pub const EVENT1_SHIFT: u32 = 15;
+    /// 5-bit event selector mask for `Event0` and `Event1`.
+    pub const EVENT_MASK: u32 = 0x1F;
+    /// Bit 31: `CTE` - Global performance counter enable.
+    pub const CTE: u32 = 1 << 31;
+    /// Writable bit mask of `PCCR` (`CTE`, bits 19..11, and bits 9..1;
+    /// `0x7FFF_FFFF` writes `0x000F_FBFE` in `ps2autotests` `performance.elf`).
+    pub const WRITABLE_MASK: u32 = 0x800F_FBFE;
+    /// Event code `1`: processor cycles (both Counter 0 and Counter 1;
+    /// `ps2autotests` `97469ff` `cpu/ee_cop0/performance.elf`).
+    pub const EVENT_PROCESSOR_CYCLES: u32 = 1;
+}
+
 /// Default `PRId` (`$15`) implementation field for the TX79/C790 core
 /// (`Imp = 0x38`; TX79 Rev. 2.0, Chapter 4, Table 4-15, p. 4-22). Exact PS2
 /// R5900 revision byte awaits `ps2autotests` `cpu/`.
@@ -493,8 +529,12 @@ pub struct Cop0 {
     pub bad_paddr: u32,
     /// `$24` - `Debug`.
     pub debug: u32,
-    /// `$25` - `Perf`.
+    /// `$25` - Performance counter control register (`PCCR`, `MFPS`/`MTPS`).
     pub perf: u32,
+    /// `$25` - Performance counter 0 (`PCR0`, even `MFPC`/`MTPC` specifiers).
+    pub pcr0: u32,
+    /// `$25` - Performance counter 1 (`PCR1`, odd `MFPC`/`MTPC` specifiers).
+    pub pcr1: u32,
     /// `$28` - `TagLo`.
     pub tag_lo: u32,
     /// `$29` - `TagHi`.
@@ -529,6 +569,8 @@ state_struct!(Cop0 {
     bad_paddr,
     debug,
     perf,
+    pcr0,
+    pcr1,
     tag_lo,
     tag_hi,
     error_epc,
@@ -576,6 +618,8 @@ impl Cop0 {
             bad_paddr: 0,
             debug: 0,
             perf: 0,
+            pcr0: 0,
+            pcr1: 0,
             tag_lo: 0,
             tag_hi: 0,
             error_epc: 0,
@@ -771,11 +815,85 @@ impl Cop0 {
                     (self.config & !config::WRITABLE_MASK) | (value & config::WRITABLE_MASK);
             }
             reg::DEBUG => self.debug = value,
-            reg::PERF => self.perf = value,
+            reg::PERF => self.perf = value & pccr::WRITABLE_MASK,
             reg::TAG_LO => self.tag_lo = value,
             reg::TAG_HI => self.tag_hi = value,
             reg::ERROR_EPC => self.error_epc = value,
             _ => {}
+        }
+    }
+
+    /// Reads COP0 register `$25` (`MFPS` when `funct & 1 == 0`, `MFPC` when
+    /// `funct & 1 == 1`; TX79 Rev. 2.0 Appendix A and `ps2autotests` `97469ff`
+    /// `cpu/ee_cop0/performance.elf`).
+    ///
+    /// Any `MFPS` specifier (`0..=31`) returns `PCCR`. Even `MFPC` specifiers
+    /// (`(funct >> 1) & 1 == 0`) return `PCR0`; odd specifiers return `PCR1`.
+    #[must_use]
+    pub const fn read_perf(&self, funct: u8) -> u32 {
+        if (funct & 1) == 0 {
+            self.perf
+        } else if (funct & 2) == 0 {
+            self.pcr0
+        } else {
+            self.pcr1
+        }
+    }
+
+    /// Writes COP0 register `$25` (`MTPS` when `funct & 1 == 0`, `MTPC` when
+    /// `funct & 1 == 1`; TX79 Rev. 2.0 Appendix A and `ps2autotests` `97469ff`
+    /// `cpu/ee_cop0/performance.elf`).
+    ///
+    /// `MTPS` updates `PCCR` (masked by [`pccr::WRITABLE_MASK`]) only for
+    /// specifier `0` (`funct == 0`); non-zero `MTPS` specifiers are no-ops.
+    /// Even `MTPC` specifiers write `PCR0`; odd specifiers write `PCR1`.
+    pub const fn write_perf(&mut self, funct: u8, value: u32) {
+        if (funct & 1) == 0 {
+            if funct == 0 {
+                self.perf = value & pccr::WRITABLE_MASK;
+            }
+        } else if (funct & 2) == 0 {
+            self.pcr0 = value;
+        } else {
+            self.pcr1 = value;
+        }
+    }
+
+    /// Returns whether performance counter `counter` (`0` or `1`) is enabled
+    /// in the current `Status` privilege/exception mode (TX79 Rev. 2.0, Ch. 4).
+    #[must_use]
+    const fn perf_mode_enabled(&self, counter: u8) -> bool {
+        if (self.perf & pccr::CTE) == 0 || (self.status & status::ERL) != 0 {
+            return false;
+        }
+        let shift = if counter == 0 { 1 } else { 11 };
+        let mode_bit = if (self.status & status::EXL) != 0 {
+            1u32 << shift
+        } else {
+            match (self.status & status::KSU_MASK) >> 3 {
+                0 => 1u32 << (shift + 1),
+                1 => 1u32 << (shift + 2),
+                2 => 1u32 << (shift + 3),
+                _ => 0,
+            }
+        };
+        (self.perf & mode_bit) != 0
+    }
+
+    /// Advances `PCR0` and `PCR1` for `cycles` EE cycles when `PCCR.CTE`, the
+    /// current mode bit, and processor-cycle event selection (`1`) are set
+    /// (TX79 Rev. 2.0, Ch. 4; `ps2autotests` `performance.elf`).
+    pub const fn tick_perf(&mut self, cycles: u32) {
+        if (self.perf & pccr::CTE) == 0 {
+            return;
+        }
+        let ev0 = (self.perf >> pccr::EVENT0_SHIFT) & pccr::EVENT_MASK;
+        if self.perf_mode_enabled(0) && ev0 == pccr::EVENT_PROCESSOR_CYCLES {
+            self.pcr0 = self.pcr0.wrapping_add(cycles);
+        }
+        let ev1 = (self.perf >> pccr::EVENT1_SHIFT) & pccr::EVENT_MASK;
+        if self.perf_mode_enabled(1) && ev1 == pccr::EVENT_PROCESSOR_CYCLES {
+            self.pcr1 = self.pcr1.wrapping_add(cycles);
         }
     }
 

@@ -43,7 +43,9 @@ It moves one quadword per bus cycle (2 EE cycles; ps2tek, "DMA Controller (DMAC)
 All three transfer modes are implemented (ps2tek, "DMAC I/O", "DMAC Chain Mode", "DMAC MFIFO"):
 
 - **Normal mode** (`CHCR.MOD = 0`): transfers `QWC` quadwords, updating `MADR` (and `SADR` on SPR channels) on
-  every quadword, then clears `STR` and sets the channel's bit in `D_STAT`.
+  every quadword, then clears `STR` and sets the channel's bit in `D_STAT`. On `SPR_FROM` and `SPR_TO`, `MADR`
+  always addresses main RAM (scratchpad is addressed via `SADR`), so writes to `MADR` mask bit 31 to 0
+  (`0x7FFF_FFF0`, observed in `ps2autotests` `97469ff` `dma/spr/normal.elf`).
 - **Chain mode** (`CHCR.MOD = 1`): source chain supports all eight tag IDs (`refe`, `cnt`, `next`, `ref`,
   `refs`, `call`, `ret`, `end`), the two-entry `ASR0`/`ASR1` stack on VIF0/VIF1/GIF, `PCE` updates to
   `D_PCR.31`, `IRQ` + `CHCR.TIE` termination, `CHCR.TTE`, and resuming when started with `QWC > 0`.

@@ -15,6 +15,7 @@
 
 pub mod bus;
 pub mod clock;
+pub mod cop2;
 pub mod dma;
 pub mod gif;
 pub mod irq;

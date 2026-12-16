@@ -6,10 +6,12 @@ use ps2_types::irq::EeIrq;
 use ps2_types::sched::{NEVER, Timed, lazy_matches_stepped};
 
 use crate::float::{
-    MAX_MAGNITUDE, NEG_ZERO, ONE, POS_ZERO, ps2_add, ps2_div, ps2_ftoi, ps2_itof, ps2_mul,
-    ps2_rsqrt, ps2_sqrt, ps2_sub,
+    MAX_MAGNITUDE, NEG_ZERO, ONE, POS_ZERO, clip_flags, ps2_add, ps2_div, ps2_ftoi, ps2_itof,
+    ps2_mul, ps2_rsqrt, ps2_sqrt, ps2_sub,
 };
-use crate::isa::{Bc, Cop2Instr, EfuOp, FieldMask, LowerOp, UpperCtrl, UpperOp, decode_cop2};
+use crate::isa::{
+    Bc, Cop2Instr, EfuOp, FieldMask, LowerOp, UpperCtrl, UpperOp, decode_cop2, decode_lower,
+};
 use crate::{Cop2, Cop2Outcome, Unit, Vu, Vus};
 
 fn f(v: f32) -> u32 {
@@ -57,11 +59,11 @@ fn the_saved_layout_of_the_vector_units_is_pinned() {
 
     let xgkick_qwords = "4,".repeat(16 * 4);
     let vu = format!(
-        "1,8,seq(1,)seq(1,){}{}{}{}{}{}{}{}1,2,1,4,1,1,2,1,{}1,1,1,2,2,4,8,",
+        "1,8,seq(1,)seq(1,){}{}{}{}{}{}{}{}1,2,1,4,1,1,2,1,{}1,1,1,2,2,4,8,1,1,",
         "4,".repeat(32 * 4),
         "2,".repeat(16),
         "4,".repeat(8),
-        "2,2,2,4,2,1,1,1,2,1,",
+        "2,2,2,2,4,2,1,1,1,2,1,",
         "1,1,1,".repeat(6),
         "1,1,2,1,1,".repeat(4),
         "1,1,4,1,1,",
@@ -77,6 +79,12 @@ fn vector_units_roundtrip_through_savestate_without_loss() {
     vus.vu0.vf[3] = [f(1.5), f(-2.25), f(3.0), f(4.5)];
     vus.vu0.vi[5] = 0x1234;
     vus.vu0.q = f(0.5);
+    vus.vu0.cmsar0 = 0x0024;
+    vus.vu0.cmsar1 = 0x0180;
+    vus.vu0.clip_flags = 0x0012_3456;
+    vus.vu0.status_flags = 0x0FC3;
+    vus.vu0.vu1_running = true;
+    vus.vu0.vu1_fbrst_pending = 0x02;
     vus.vu1.p = f(2.0);
     vus.vu1.tpc = 0x40;
     vus.vu1.running = true;
@@ -410,10 +418,7 @@ fn cop2_macro_mode_decodes_and_executes_ps2tek_table_entries() {
     let viadd = enc_cop2(0x10, 5, 5, 6, 0x30);
     assert_eq!(vu0.exec_cop2(viadd, [0; 4], 7), Cop2Outcome::Completed);
     let cfc2 = enc_cop2(0x02, 2, 6, 0, 0);
-    assert_eq!(
-        vu0.exec_cop2(cfc2, [0; 4], 8),
-        Cop2Outcome::WriteGpr { rt: 2, value: [14, 0, 0, 0] }
-    );
+    assert_eq!(vu0.exec_cop2(cfc2, [0; 4], 8), Cop2Outcome::WriteGpr32 { rt: 2, value: 14 });
 
     // BC2F taken when VU0 is idle; VCALLMS starts microprogram, then BC2T is taken.
     let bc2f = enc_cop2(0x08, 0, 0, 0, 4);
@@ -513,6 +518,9 @@ fn savestate_load_normalizes_out_of_range_indices_and_hardwired_regs() {
     corrupt.vu0.data.resize(3, 0);
     corrupt.vu0.tpc = 4095;
     corrupt.vu0.running = true;
+    corrupt.vu0.clip_flags = 0xFF12_3456;
+    corrupt.vu0.status_flags = 0xFFFF;
+    corrupt.vu0.vu1_fbrst_pending = 0xFF;
     corrupt.vu1.xgkick.out_head = 200;
     corrupt.vu1.xgkick.out_len = 250;
     corrupt.vu1.xgkick.out_qwords[8] = [1, 2, 3, 4];
@@ -531,6 +539,9 @@ fn savestate_load_normalizes_out_of_range_indices_and_hardwired_regs() {
     assert_eq!(loaded.vu0.code.len(), Unit::Vu0.mem_len());
     assert_eq!(loaded.vu0.data.len(), Unit::Vu0.mem_len());
     assert_eq!(loaded.vu0.tpc & 7, 0);
+    assert_eq!(loaded.vu0.clip_flags, 0x0012_3456);
+    assert_eq!(loaded.vu0.status_flags, 0x0FFF);
+    assert_eq!(loaded.vu0.vu1_fbrst_pending, 0x03);
     assert_eq!(loaded.vu1.xgkick.out_head, 8);
     assert_eq!(loaded.vu1.xgkick.out_len, 16);
 
@@ -597,4 +608,310 @@ fn vu1_back_to_back_efu_on_writeback_cycle_commits_first_result() {
     }
     assert_eq!(waitp_stalls, 9);
     assert_eq!(vu.p, f(10.0));
+}
+
+#[test]
+fn cfc2_and_ctc2_control_register_map_matches_transfer_elf() {
+    // Sources: ps2tek (1c91660), "VU Registers"; `ps2autotests` (`97469ff`),
+    // `cpu/vu0_macro/transfer.elf` and `cpu/vu0_macro/integer.elf`.
+    let mut vu0 = Vu::new(Unit::Vu0);
+
+    let write_all_ones = |vu: &mut Vu, rd: u8, now: u64| -> i32 {
+        let ctc2 = enc_cop2(0x06, 1, rd, 0, 0);
+        assert_eq!(vu.exec_cop2(ctc2, [0xFFFF_FFFF, 0, 0, 0], now), Cop2Outcome::Completed);
+        let cfc2 = enc_cop2(0x02, 2, rd, 0, 0);
+        match vu.exec_cop2(cfc2, [0; 4], now) {
+            Cop2Outcome::WriteGpr32 { rt: 2, value } => value,
+            other => panic!("unexpected CFC2 outcome for rd={rd}: {other:?}"),
+        }
+    };
+
+    assert_eq!(write_all_ones(&mut vu0, 0, 0), 0x0000_0000);
+    // vi01..=vi15 zero-extend 16-bit values to 32-bit.
+    assert_eq!(write_all_ones(&mut vu0, 1, 0), 0x0000_FFFF);
+    assert_eq!(write_all_ones(&mut vu0, 16, 0), 0x0000_0FC0);
+    assert_eq!(write_all_ones(&mut vu0, 17, 0), 0x0000_0000);
+    assert_eq!(write_all_ones(&mut vu0, 18, 0), 0x00FF_FFFF);
+    assert_eq!(write_all_ones(&mut vu0, 19, 0), 0x0000_2E30);
+    assert_eq!(write_all_ones(&mut vu0, 20, 0), 0x007F_FFFF);
+    assert_eq!(write_all_ones(&mut vu0, 21, 0), -1);
+    assert_eq!(write_all_ones(&mut vu0, 22, 0), -1);
+    assert_eq!(write_all_ones(&mut vu0, 23, 0), 0x0000_0000);
+    assert_eq!(write_all_ones(&mut vu0, 24, 0), 0x0000_0C0C);
+    assert_eq!(write_all_ones(&mut vu0, 25, 0), 0x0000_0000);
+    assert_eq!(write_all_ones(&mut vu0, 27, 0), 0x0000_FFFF);
+    assert_eq!(write_all_ones(&mut vu0, 28, 0), 0x0000_0000);
+    assert_eq!(vu0.take_vu1_fbrst(), 0x03);
+    assert_eq!(write_all_ones(&mut vu0, 29, 0), 0x0000_0000);
+    assert_eq!(write_all_ones(&mut vu0, 31, 0), 0x0000_FFFF);
+
+    // Clearing CLIP (`vi18`) via CTC2 leaves it 0.
+    let ctc2_clip_zero = enc_cop2(0x06, 1, 18, 0, 0);
+    let cfc2_clip = enc_cop2(0x02, 2, 18, 0, 0);
+    assert_eq!(vu0.exec_cop2(ctc2_clip_zero, [0; 4], 1), Cop2Outcome::Completed);
+    assert_eq!(vu0.exec_cop2(cfc2_clip, [0; 4], 1), Cop2Outcome::WriteGpr32 { rt: 2, value: 0 });
+
+    // VCALLMSR uses CMSAR0 in 8-byte instruction units; TPC (`vi26`) returns `tpc >> 3`.
+    vu0.write_micro_pair(29, enc_upper_nop(UpperCtrl { e: true, ..UpperCtrl::default() }), 0);
+    vu0.write_micro_pair(30, enc_upper_nop(UpperCtrl::default()), 0);
+    let ctc2_cmsar0 = enc_cop2(0x06, 1, 27, 0, 0);
+    assert_eq!(vu0.exec_cop2(ctc2_cmsar0, [29, 0, 0, 0], 2), Cop2Outcome::Completed);
+    let vcallmsr = enc_cop2(0x10, 0, 0, 0, 0x39);
+    assert_eq!(vu0.exec_cop2(vcallmsr, [0; 4], 2), Cop2Outcome::Completed);
+    // While running, VPU-STAT (`vi29`) reports VBS0 (bit 0) and VBS1 (bit 8).
+    vu0.vu1_running = true;
+    let cfc2_stat = enc_cop2(0x02, 3, 29, 0, 0);
+    assert_eq!(
+        vu0.exec_cop2(cfc2_stat, [0; 4], 2),
+        Cop2Outcome::WriteGpr32 { rt: 3, value: 0x0101 }
+    );
+    // After VU0 completes the E-bit delay slot at instruction 30, TPC reads 31 (`0x1F`).
+    let cfc2_tpc = enc_cop2(0x02, 4, 26, 0, 0);
+    assert_eq!(vu0.exec_cop2(cfc2_tpc, [0; 4], 10), Cop2Outcome::WriteGpr32 { rt: 4, value: 0x1F });
+    assert!(!vu0.running);
+}
+
+#[test]
+fn decode_lower_decodes_special1_and_special2_and_executes_in_micro_mode() {
+    // Source: ps2tek (1c91660), "EE Instruction Decoding" (COP2 Special1/Special2).
+    let enc_low_s1 = |dest: u8, ft: u8, fs: u8, fd: u8, func: u8| -> u32 {
+        (0x40 << 25)
+            | (u32::from(dest & 0x0F) << 21)
+            | (u32::from(ft & 0x1F) << 16)
+            | (u32::from(fs & 0x1F) << 11)
+            | (u32::from(fd & 0x1F) << 6)
+            | u32::from(func & 0x3F)
+    };
+    let enc_low_s2 = |dest: u8, ft: u8, fs: u8, op: u8| -> u32 {
+        let fhi = (op >> 2) & 0x1F;
+        let flo = op & 0x03;
+        enc_low_s1(dest, ft, fs, fhi, 0x3C | flo)
+    };
+
+    assert_eq!(decode_lower(enc_low_s1(0, 2, 1, 3, 0x30)), LowerOp::Iadd { id: 3, is: 1, it: 2 });
+    assert_eq!(decode_lower(enc_low_s1(0, 2, 1, 3, 0x31)), LowerOp::Isub { id: 3, is: 1, it: 2 });
+    assert_eq!(
+        decode_lower(enc_low_s1(0, 2, 1, 0x10, 0x32)),
+        LowerOp::Iaddi { it: 2, is: 1, imm: -16 }
+    );
+    assert_eq!(decode_lower(enc_low_s1(0, 2, 1, 3, 0x34)), LowerOp::Iand { id: 3, is: 1, it: 2 });
+    assert_eq!(decode_lower(enc_low_s1(0, 2, 1, 3, 0x35)), LowerOp::Ior { id: 3, is: 1, it: 2 });
+    assert_eq!(
+        decode_lower(enc_low_s2(0x0F, 4, 5, 0x30)),
+        LowerOp::Move { dest: FieldMask::XYZW, ft: 4, fs: 5 }
+    );
+    assert_eq!(
+        decode_lower(enc_low_s2(0x0F, 4, 5, 0x31)),
+        LowerOp::Mr32 { dest: FieldMask::XYZW, ft: 4, fs: 5 }
+    );
+    assert_eq!(
+        decode_lower(enc_low_s2(0x0F, 2, 1, 0x34)),
+        LowerOp::Lqi { dest: FieldMask::XYZW, ft: 2, is: 1 }
+    );
+    assert_eq!(
+        decode_lower(enc_low_s2(0x0F, 3, 2, 0x35)),
+        LowerOp::Sqi { dest: FieldMask::XYZW, fs: 2, it: 3 }
+    );
+    assert_eq!(
+        decode_lower(enc_low_s2(0x06, 2, 1, 0x38)),
+        LowerOp::Div { fs: 1, fsf: Bc::Z, ft: 2, ftf: Bc::Y }
+    );
+    assert_eq!(decode_lower(enc_low_s2(0, 0, 0, 0x3B)), LowerOp::WaitQ);
+    assert_eq!(
+        decode_lower(enc_low_s2(0x0F, 6, 0, 0x40)),
+        LowerOp::Rnext { dest: FieldMask::XYZW, ft: 6 }
+    );
+    assert_eq!(decode_lower(enc_low_s2(0, 0, 0, 0x2F)), LowerOp::Nop);
+    assert_eq!(decode_lower(0x0000_0000), LowerOp::Unknown(0x0000_0000));
+
+    // Execute raw encoded lower words in micro mode: load qword 0 into vf1, store to qword 2.
+    let mut vu = Vu::new(Unit::Vu0);
+    vu.write_data_qword(0, [f(1.0), f(2.0), f(3.0), f(4.0)]);
+    let nop_u = enc_upper_nop(UpperCtrl::default());
+    let end_u = enc_upper_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
+    // 0: IADDI vi2, vi0, 2
+    vu.write_micro_pair(0, nop_u, enc_low_s1(0, 2, 0, 2, 0x32));
+    // 1: LQI.xyzw vf1, (vi1++)  (vi1 = 0 -> reads qword 0, vi1 becomes 1)
+    vu.write_micro_pair(1, nop_u, enc_low_s2(0x0F, 1, 1, 0x34));
+    // 2: SQI.xyzw vf1, (vi2++)  (stalls 3 cycles on FMAC RAW, then writes qword 2)
+    vu.write_micro_pair(2, end_u, enc_low_s2(0x0F, 2, 1, 0x35));
+    // 3: E-bit delay slot
+    vu.write_micro_pair(3, nop_u, enc_low_s2(0, 0, 0, 0x2F));
+
+    vu.start_micro(0);
+    vu.catch_up(20);
+    assert!(!vu.running);
+    assert_eq!(vu.read_vi(1), 1);
+    assert_eq!(vu.read_vi(2), 3);
+    assert_eq!(vu.read_data_qword(2), [f(1.0), f(2.0), f(3.0), f(4.0)]);
+}
+
+#[test]
+fn rnext_23_bit_lfsr_matches_random_elf_sequences() {
+    // Source: `ps2autotests` (`97469ff`), `vu/lower/random.elf`.
+    let cases: &[(u32, [u32; 4])] = &[
+        (0x0000_0000, [0x3F80_0000, 0x3F80_0000, 0x3F80_0000, 0x3F80_0000]),
+        (0x007F_FFFF, [0x3FFF_FFFE, 0x3FFF_FFFC, 0x3FFF_FFF8, 0x3FFF_FFF0]),
+        (0x0023_4567, [0x3FC6_8ACE, 0x3F8D_159D, 0x3F9A_2B3B, 0x3FB4_5677]),
+        (0x002B_CDEF, [0x3FD7_9BDE, 0x3FAF_37BC, 0x3FDE_6F79, 0x3FBC_DEF2]),
+        (0x005C_BA98, [0x3FB9_7530, 0x3FF2_EA61, 0x3FE5_D4C3, 0x3FCB_A987]),
+        (0x0054_3210, [0x3FA8_6420, 0x3FD0_C840, 0x3FA1_9081, 0x3FC3_2102]),
+    ];
+
+    for &(seed, expected) in cases {
+        let mut vu = Vu::new(Unit::Vu0);
+        vu.running = true;
+        vu.vf[1][0] = seed;
+        assert!(vu.step_typed(
+            UpperCtrl::default(),
+            UpperOp::Nop,
+            LowerOp::Rinit { fs: 1, fsf: Bc::X },
+        ));
+        assert!(vu.step_typed(
+            UpperCtrl::default(),
+            UpperOp::Nop,
+            LowerOp::Rget { dest: FieldMask::XYZW, ft: 2 },
+        ));
+        assert_eq!(vu.vf[2], [0x3F80_0000 | (seed & 0x007F_FFFF); 4]);
+
+        for &exp in &expected {
+            assert!(vu.step_typed(
+                UpperCtrl::default(),
+                UpperOp::Nop,
+                LowerOp::Rnext { dest: FieldMask::XYZW, ft: 3 },
+            ));
+            assert_eq!(vu.vf[3], [exp; 4], "seed={seed:#08x}");
+        }
+    }
+
+    // Verify RXOR sequence from `vu/lower/random.elf`.
+    let mut vu = Vu::new(Unit::Vu0);
+    vu.running = true;
+    vu.vf[1] = [0x0023_4567, 0x002B_CDEF, 0x005C_BA98, 0x0054_3210];
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Nop,
+        LowerOp::Rinit { fs: 1, fsf: Bc::X },
+    ));
+    assert_eq!(vu.r, 0x3FA3_4567);
+    assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Rxor { fs: 1, fsf: Bc::Y }));
+    assert_eq!(vu.r, 0x3F88_8888);
+    assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Rxor { fs: 1, fsf: Bc::Z }));
+    assert_eq!(vu.r, 0x3FD4_3210);
+    assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Rxor { fs: 1, fsf: Bc::W }));
+    assert_eq!(vu.r, 0x3F80_0000);
+}
+
+#[test]
+fn clip_flags_strict_bounds_and_fcget_12_bit_delay_match_clip_elf() {
+    // Source: ps2tek (1c91660), "VU Registers" ("Clip Flags");
+    // `ps2autotests` (`97469ff`), `vu/upper/clip.elf`.
+    let full_pos = [f(2.0), f(2.0), f(2.0), f(2.0)];
+    let full_neg = [f(-2.0), f(-2.0), f(-2.0), f(-2.0)];
+    let half_pos = [f(2.0), f(-2.0), f(2.0), f(2.0)];
+    let half_neg = [f(-2.0), f(2.0), f(-2.0), f(-2.0)];
+    let min_v = [0xFFFF_FFFF; 4];
+    let max_v = [MAX_MAGNITUDE; 4];
+
+    assert_eq!(clip_flags(full_pos, f(-1.0)), 0x15);
+    assert_eq!(clip_flags(full_neg, f(-1.0)), 0x2A);
+    assert_eq!(clip_flags(half_pos, f(-1.0)), 0x19);
+    assert_eq!(clip_flags(half_neg, f(-1.0)), 0x26);
+    assert_eq!(clip_flags([POS_ZERO; 4], NEG_ZERO), 0x00);
+    assert_eq!(clip_flags([NEG_ZERO; 4], POS_ZERO), 0x00);
+    assert_eq!(clip_flags(full_pos, f(2.0)), 0x00);
+    assert_eq!(clip_flags(min_v, POS_ZERO), 0x2A);
+    assert_eq!(clip_flags(max_v, POS_ZERO), 0x15);
+    assert_eq!(clip_flags([POS_ZERO; 4], 0xFFFF_FFFF), 0x00);
+    assert_eq!(clip_flags([POS_ZERO; 4], MAX_MAGNITUDE), 0x00);
+
+    // Multi test: 4 consecutive CLIPs + FCGET every cycle reads low 12 bits with 4-cycle delay.
+    let mut vu = Vu::new(Unit::Vu0);
+    vu.running = true;
+    vu.vf[1] = full_pos;
+    vu.vf[2] = full_neg;
+    vu.vf[3] = half_pos;
+    vu.vf[4] = half_neg;
+    vu.vf[5] = [POS_ZERO, POS_ZERO, POS_ZERO, f(-1.0)];
+
+    let uppers = [
+        UpperOp::Clip { fs: 1, ft: 5 },
+        UpperOp::Clip { fs: 2, ft: 5 },
+        UpperOp::Clip { fs: 3, ft: 5 },
+        UpperOp::Clip { fs: 4, ft: 5 },
+        UpperOp::Nop,
+        UpperOp::Nop,
+        UpperOp::Nop,
+        UpperOp::Nop,
+        UpperOp::Nop,
+        UpperOp::Nop,
+    ];
+    let mut seen = [0u16; 10];
+    for (i, &up) in uppers.iter().enumerate() {
+        assert!(vu.step_typed(UpperCtrl::default(), up, LowerOp::Fcget { it: 1 }));
+        seen[i] = vu.read_vi(1);
+    }
+    assert_eq!(
+        seen,
+        [0x0000, 0x0000, 0x0000, 0x0000, 0x0015, 0x056A, 0x0A99, 0x0666, 0x0666, 0x0666]
+    );
+}
+
+#[test]
+fn lower_offset_memory_integer_immediate_flag_ops_and_jalr_same_reg_work() {
+    // Source: `ps2autotests` (`97469ff`), `vu/lower/integer.elf` and `vu/lower/branch.elf`.
+    let mut vu = Vu::new(Unit::Vu0);
+    vu.running = true;
+
+    // IADDIU / ISUBIU use 15-bit unsigned immediates modulo 2^16.
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Nop,
+        LowerOp::Isubiu { it: 1, is: 0, imm: 0xFFFF },
+    ));
+    assert_eq!(vu.read_vi(1), 0x8001);
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Nop,
+        LowerOp::Iaddiu { it: 2, is: 1, imm: 0x7FFF },
+    ));
+    assert_eq!(vu.read_vi(2), 0x0000);
+
+    // LQ/SQ and ILW/ISW offset addressing.
+    vu.vf[1] = [f(5.0), f(6.0), f(7.0), f(8.0)];
+    vu.vi[3] = 4;
+    vu.vi[4] = 0xABCD;
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Nop,
+        LowerOp::Sq { dest: FieldMask::XYZW, fs: 1, it: 3, offset: -1 },
+    ));
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Nop,
+        LowerOp::Lq { dest: FieldMask::XYZW, ft: 2, is: 3, offset: -1 },
+    ));
+    assert_eq!(vu.vf[2], [f(5.0), f(6.0), f(7.0), f(8.0)]);
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Nop,
+        LowerOp::Isw { dest: FieldMask::Y, it: 4, is: 3, offset: 2 },
+    ));
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Nop,
+        LowerOp::Ilw { dest: FieldMask::Y, it: 5, is: 3, offset: 2 },
+    ));
+    assert_eq!(vu.read_vi(5), 0xABCD);
+
+    // JALR with same register (`it == is`) reads old target before writing return link.
+    vu.tpc = 2 * 8;
+    vu.vi[6] = 6;
+    assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Jalr { it: 6, is: 6 }));
+    assert_eq!(vu.read_vi(6), 4);
+    assert!(vu.branch_pending);
+    assert_eq!(vu.branch_target, 6 * 8);
+    // Delay slot completes and jumps to instruction 6.
+    assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Nop));
+    assert_eq!(vu.tpc, 6 * 8);
 }

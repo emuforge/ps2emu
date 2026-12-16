@@ -122,6 +122,10 @@ const D_SQWC_MASK: u32 = 0x00FF_00FF;
 /// Address mask for `MADR`, `TADR`, `ASR0`, `ASR1` (lower 4 bits must be 0,
 /// bit 31 selects scratchpad; ps2tek, "DMAC I/O").
 const ADDR_MASK: u32 = 0xFFFF_FFF0;
+/// Address mask for `SPR_FROM` and `SPR_TO` `MADR` (bits 4..=30 only; bit 31
+/// is forced to 0 because SPR channels always address main RAM via `MADR` and
+/// scratchpad via `SADR`; `ps2autotests` `97469ff` `dma/spr/normal.elf`).
+const SPR_MADR_MASK: u32 = 0x7FFF_FFF0;
 /// Bit 31 of `MADR`/`TADR`/`ASR` selects scratchpad instead of main RAM.
 const ADDR_SPR_BIT: u32 = 0x8000_0000;
 /// Address mask for `D_RBSR` and `D_RBOR` (bits 4..=30; ps2tek, "DMAC I/O").
@@ -439,12 +443,19 @@ pub const fn channel_direction(ch: EeChannel, chcr: u32) -> Direction {
     }
 }
 
+/// Returns the writable/readable `MADR` bit mask for `ch` (`SPR_FROM` and
+/// `SPR_TO` mask bit 31 to 0; other channels preserve bit 31).
+#[must_use]
+const fn madr_mask(ch: EeChannel) -> u32 {
+    if has_sadr(ch) { SPR_MADR_MASK } else { ADDR_MASK }
+}
+
 /// Reads a 32-bit register of `ch`.
 #[must_use]
 pub const fn read_channel(ch: EeChannel, state: &Channel, reg: u32) -> u32 {
     match reg {
         CHCR_OFFSET => state.chcr & CHCR_MASK,
-        MADR_OFFSET => state.madr & ADDR_MASK,
+        MADR_OFFSET => state.madr & madr_mask(ch),
         QWC_OFFSET => state.qwc & 0xFFFF,
         TADR_OFFSET => state.tadr & ADDR_MASK,
         ASR0_OFFSET if has_asr(ch) => state.asr0 & ADDR_MASK,
@@ -500,7 +511,7 @@ pub fn write_channel(
             }
         }
         MADR_OFFSET => {
-            channels[idx].madr = value & ADDR_MASK;
+            channels[idx].madr = value & madr_mask(ch);
             if ch == EeChannel::SprFrom {
                 wake_mfifo_drain(dmac, channels);
             } else if dmac.mfifo_drain() == Some(ch) {
@@ -986,29 +997,29 @@ fn step_source_tag(
     match id {
         // 0: refe
         0 => {
-            state.madr = addr;
+            state.madr = addr & madr_mask(ch);
             state.tadr = next_after_tag;
             state.tag_end = true;
         }
         // 1: cnt (MADR = TADR + 16; TADR follows MADR past the QWC quadwords)
         1 => {
-            state.madr = next_after_tag;
+            state.madr = next_after_tag & madr_mask(ch);
             state.tadr = next_after_tag;
             state.tag_cnt = true;
         }
         // 2: next
         2 => {
-            state.madr = next_after_tag;
+            state.madr = next_after_tag & madr_mask(ch);
             state.tadr = addr;
         }
         // 3: ref, 4: refs (stall control protocol for refs is not known from ps2tek)
         3 | 4 => {
-            state.madr = addr;
+            state.madr = addr & madr_mask(ch);
             state.tadr = next_after_tag;
         }
         // 5: call (ASR0/ASR1 exist on VIF0, VIF1 and GIF only)
         5 => {
-            state.madr = next_after_tag;
+            state.madr = next_after_tag & madr_mask(ch);
             let saved = advance_addr(dmac, state.madr, qwc.wrapping_mul(16), is_mfifo_drain);
             if has_asr(ch) {
                 match state.asp() {
@@ -1033,7 +1044,7 @@ fn step_source_tag(
         }
         // 6: ret
         6 => {
-            state.madr = next_after_tag;
+            state.madr = next_after_tag & madr_mask(ch);
             if has_asr(ch) {
                 match state.asp() {
                     2 => {
@@ -1052,7 +1063,7 @@ fn step_source_tag(
         }
         // 7: end
         _ => {
-            state.madr = next_after_tag;
+            state.madr = next_after_tag & madr_mask(ch);
             state.tag_end = true;
         }
     }

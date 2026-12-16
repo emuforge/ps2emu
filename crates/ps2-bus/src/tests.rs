@@ -438,9 +438,10 @@ fn every_dmac_channel_register_respects_its_mask_and_channel_availability() {
         bus.write32(base + dmac::CHCR_OFFSET, 0xFFFF_FEFF, 0);
         assert_eq!(bus.read32(base + dmac::CHCR_OFFSET, 0).0, 0xFFFF_00FD);
 
-        // MADR & TADR: lower 4 bits cleared, bit 31 preserved.
+        // MADR & TADR: lower 4 bits cleared; bit 31 cleared on SPR channels, preserved elsewhere.
         bus.write32(base + dmac::MADR_OFFSET, 0x8000_123F, 0);
-        assert_eq!(bus.read32(base + dmac::MADR_OFFSET, 0).0, 0x8000_1230);
+        let expected_madr = if dmac::has_sadr(ch) { 0x0000_1230 } else { 0x8000_1230 };
+        assert_eq!(bus.read32(base + dmac::MADR_OFFSET, 0).0, expected_madr);
         bus.write32(base + dmac::TADR_OFFSET, 0x8000_456F, 0);
         assert_eq!(bus.read32(base + dmac::TADR_OFFSET, 0).0, 0x8000_4560);
 
@@ -584,6 +585,35 @@ fn spr_to_and_spr_from_move_quadwords_in_normal_and_interleave_modes() {
     assert_eq!(bus.read128(0x220, 16).0, 0); // skipped by SQWC=1
     assert_eq!(bus.read128(0x230, 16).0, 0x1002);
     assert_eq!(bus.read128(0x240, 16).0, 0x1003);
+}
+
+#[test]
+fn spr_channels_clear_madr_bit_31_on_write_and_advance_in_normal_mode() {
+    // Source: `ps2autotests` (`97469ff`) `tests/dma/spr/normal.elf`.
+    let mut bus = Bus::new(0, false);
+    bus.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
+    bus.write128(0x100, 0xDEAD_BEEF_CAFE_BABEu128, 0);
+
+    // Writing MADR with bit 31 set on SPR_TO clears bit 31 immediately on write.
+    let spr_to = EeChannel::SprTo.base();
+    bus.write32(spr_to + dmac::MADR_OFFSET, 0x8000_0100, 0);
+    assert_eq!(bus.read32(spr_to + dmac::MADR_OFFSET, 0).0, 0x0000_0100);
+    bus.write32(spr_to + dmac::SADR_OFFSET, 0x0000_0040, 0);
+    bus.write32(spr_to + dmac::QWC_OFFSET, 1, 0);
+    bus.write32(spr_to + dmac::CHCR_OFFSET, dmac::CHCR_STR, 0);
+    bus.catch_up(4);
+    assert_eq!(bus.read32(spr_to + dmac::MADR_OFFSET, 4).0, 0x0000_0110);
+
+    // Same for SPR_FROM: bit 31 cleared immediately on write, and data reaches RAM 0x200.
+    let spr_from = EeChannel::SprFrom.base();
+    bus.write32(spr_from + dmac::MADR_OFFSET, 0x8000_0200, 4);
+    assert_eq!(bus.read32(spr_from + dmac::MADR_OFFSET, 4).0, 0x0000_0200);
+    bus.write32(spr_from + dmac::SADR_OFFSET, 0x0000_0040, 4);
+    bus.write32(spr_from + dmac::QWC_OFFSET, 1, 4);
+    bus.write32(spr_from + dmac::CHCR_OFFSET, dmac::CHCR_STR, 4);
+    bus.catch_up(8);
+    assert_eq!(bus.read32(spr_from + dmac::MADR_OFFSET, 8).0, 0x0000_0210);
+    assert_eq!(bus.read128(0x200, 8).0, 0xDEAD_BEEF_CAFE_BABEu128);
 }
 
 #[test]

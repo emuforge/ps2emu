@@ -14,7 +14,12 @@ blank timing.
   `70h`, `DISPLAY1` `80h`, `DISPFB2` `90h`, `DISPLAY2` `A0h`, `EXTBUF` `B0h`, `EXTDATA` `C0h`, `EXTWRITE`
   `D0h`, `BGCOLOR` `E0h`, `CSR` `1000h`, `IMR` `1010h`, `BUSDIR` `1040h` and `SIGLBLID` `1080h` (ps2tek,
   "I/O Maps").
-- It raises the EE's GS line (`EeIrq::Gs`; ps2tek, "EE Interrupt Controller (INTC)").
+- It raises the EE's GS line (`EeIrq::Gs`; ps2tek, "EE Interrupt Controller (INTC)"). Writing internal
+  `SIGNAL` (`60h`) performs a masked update on `SIGLBLID[31:0]` using `id = value[31:0]` and
+  `mask = value[63:32]` (`(old & !mask) | (id & mask)`), sets `CSR[SIGNAL]` (bit 0, write-1-to-clear), and
+  raises `EeIrq::Gs` when unmasked in `IMR` (`ps2autotests` `97469ff`, `gs/signal.elf`). Writing internal
+  `LABEL` (`62h`) performs the same masked update on `SIGLBLID[63:32]` without modifying `SIGLBLID[31:0]`
+  or raising `CSR[SIGNAL]` (`ps2autotests` `97469ff`, `gs/label.elf`).
 - **The video timing** is the display controller's: in NTSC a frame has 262 lines, 240 out of vertical blank
   and 22 in it; in PAL 312, 286 and 26; a line is 9,370 bus cycles (18,740 EE cycles) in NTSC and 9,436 bus
   cycles (18,872 EE cycles) in PAL (ps2tek, "EE Timers"). Vertical blank start raises `EeIrq::VblankStart`
@@ -51,9 +56,11 @@ display controller reads out the 1x RGBA8888 picture from VRAM via `DisplayCircu
 ## Not known yet
 
 - **The GS's own clock:** ps2tek gives only a fill rate; a timing test program on hardware would settle it.
-- **Bit layouts of `CSR`, `IMR`, and `SIGLBLID`, and which events (`SIGNAL`, `FINISH`, `LABEL`) raise
-  `EeIrq::Gs`:** ps2tek lists the registers without their bit layouts. ps2autotests `gs/` and test programs
-  that trigger each event will settle them.
+- **Remaining bit layouts of `CSR` and `IMR`, and `FINISH` (`61h`) event signaling:** `CSR[SIGNAL]` (bit 0,
+  write-1-to-clear) and `SIGLBLID` (`[31:0]` = `SIGNAL` ID, `[63:32]` = `LABEL` ID) are settled by
+  `ps2autotests` (`97469ff`, `gs/signal.elf` and `gs/label.elf`); `IMR` bit 8 (`SIGMSK`) gates `EeIrq::Gs`
+  provisionally, while the remaining `CSR` (`FINISH`, `HSINT`, `VSINT`, `EDWINT`, `FIELD`, `FIFO`) and `IMR`
+  bit positions await further test programs.
 - **Bit layouts of PCRTC privileged registers (`PMODE`, `SMODE1`, `SMODE2`, `SRFSH`, `SYNCH1`, `SYNCH2`,
   `SYNCV`, `DISPFB1/2`, `DISPLAY1/2`, `EXTBUF`, `EXTDATA`, `EXTWRITE`, `BGCOLOR`):** ps2tek names them
   without bit layouts; the display controller currently takes explicit `DisplayCircuit` parameters until a

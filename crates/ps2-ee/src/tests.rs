@@ -11,7 +11,7 @@ use ps2_types::bus::{Cost, Device, EeBus};
 use ps2_types::map::SCRATCHPAD_LEN;
 use ps2_types::sched::{Deadline, Timed, lazy_matches_stepped};
 
-use crate::cop0::{self, Cop0Timer, ExcCode, TLB_ENTRIES, cause, config, status};
+use crate::cop0::{self, Cop0Timer, ExcCode, TLB_ENTRIES, cause, config, pccr, status};
 use crate::cop1;
 use crate::reg::Reg128;
 use crate::{Ee, RESET_VECTOR, kseg_physical};
@@ -187,7 +187,7 @@ fn the_saved_layout_of_the_ee_is_pinned() {
     let cop0 = format!(
         "{}8,4,4,1,{}1,{}",
         "4,".repeat(8),
-        "4,".repeat(12),
+        "4,".repeat(14),
         tlb_entry.repeat(TLB_ENTRIES),
     );
     let cop1 = "4,".repeat(35);
@@ -208,10 +208,14 @@ fn saving_and_loading_ee_state_round_trips_every_field() {
     src.lo1 = 0xEEEE_FFFF_0000_1111;
     src.sa = 12;
     src.cop0.epc = 0x8000_1234;
+    src.cop0.perf = pccr::CTE | pccr::K0 | (pccr::EVENT_PROCESSOR_CYCLES << pccr::EVENT0_SHIFT);
+    src.cop0.pcr0 = 0x1122_3344;
+    src.cop0.pcr1 = 0x5566_7788;
     src.cop0.timer.count = 99;
     src.cop0.timer.compare = 500;
     src.cop1.fpr[5] = 0x3F80_0000;
     src.cop1.acc = 0x4000_0000;
+    src.cop1.fcr31 = cop1::FCR31_RESET | cop1::FCR31_COND | cop1::FCR31_SO;
     src.caches.dcache_data[0] = 0xAB;
 
     let mut save = StateIo::save();
@@ -610,7 +614,7 @@ fn cop1_ps2_floating_point_format_and_instructions_match_ps2tek_and_mips_iv() {
     assert_eq!(cop1::mul(two, two), four);
     assert_eq!(cop1::div(four, two), two);
     assert_eq!(cop1::sqrt(four), two);
-    assert_eq!(cop1::rsqrt(four), 0x3F00_0000); // 1.0 / sqrt(4.0) = 0.5
+    assert_eq!(cop1::rsqrt(one, four), 0x3F00_0000); // 1.0 / sqrt(4.0) = 0.5
     assert_eq!(cop1::cvt_w_s(0x4049_0FDB), 3); // trunc(3.1415927) = 3
     assert_eq!(cop1::cvt_w_s(0xC049_0FDB), (-3i32) as u32);
     assert_eq!(cop1::cvt_s_w((-42i32) as u32), 0xC228_0000);
@@ -722,7 +726,7 @@ fn mmi_pack_extend_permute_rgba5_plzcw_and_qfsrv_match_tx79() {
         r_type(0x1C, 3, 0, 11, 0x00, 0x04),  // PLZCW  r11, r3
         r_type(0x1C, 0, 4, 12, 0x1E, 0x08),  // PEXT5  r12, r4
         r_type(0x1C, 0, 12, 13, 0x1F, 0x08), // PPAC5 r13, r12
-        i_type(0x01, 5, 0x18, 0),            // MTSAB  r5, 0 => SA = 4 * 8 = 32
+        i_type(0x01, 5, 0x18, 0),            // MTSAB  r5, 0 => SA = 4 bytes (32 bits)
         r_type(0x1C, 1, 2, 14, 0x1B, 0x28),  // QFSRV  r14, r1, r2 (shift right 32 bits)
     ];
     bus.write_code(0, &program);
@@ -738,7 +742,7 @@ fn mmi_pack_extend_permute_rgba5_plzcw_and_qfsrv_match_tx79() {
     assert_eq!(ee.gpr[11].lo, 0x0000_000B_0000_0007);
     assert_eq!(ee.gpr[12].to_u32s()[0], (1 << 31) | (1 << 19) | (16 << 11) | (31 << 3));
     assert_eq!(ee.gpr[13].to_u32s()[0], 0x861F);
-    assert_eq!(ee.sa, 32);
+    assert_eq!(ee.sa, 4);
     assert_eq!(ee.gpr[14].to_u32s(), [0xB0, 0xC0, 0xD0, 0x10]);
 }
 
@@ -1054,4 +1058,223 @@ fn loading_savestate_enforces_zero_register() {
     loaded.state_section(&mut load);
     assert_eq!(load.failed(), None);
     assert_eq!(loaded.gpr[0], Reg128::ZERO, "GPR 0 must always normalize to zero on load");
+}
+
+#[test]
+fn cop1_fcr0_fcr31_reset_aliasing_and_exception_flags_match_ps2autotests() {
+    // Source: `ps2autotests` (`97469ff`) `tests/cpu/ee_fpu/{fcr,transfer}.elf`.
+    let mut ee = ee_in_kseg1();
+    let mut bus = TestBus::new(0x1000);
+
+    // Reset values and register aliasing: fcr0..15 -> 0x0000_2E30, fcr16..31 -> 0x0100_0001.
+    for fs in 0u8..16 {
+        assert_eq!(ee.cop1.read_ctrl(fs), 0x0000_2E30);
+    }
+    for fs in 16u8..32 {
+        assert_eq!(ee.cop1.read_ctrl(fs), 0x0100_0001);
+    }
+
+    // Writing 0xFFFF_FFFF to fcr0..15 is ignored; writing to fcr31 keeps 0x0183_C079.
+    ee.cop1.write_ctrl(0, 0xFFFF_FFFF);
+    assert_eq!(ee.cop1.read_ctrl(0), 0x0000_2E30);
+    ee.cop1.write_ctrl(31, 0xFFFF_FFFF);
+    assert_eq!(ee.cop1.read_ctrl(31), 0x0183_C079);
+    assert_eq!(ee.cop1.read_ctrl(16), 0x0183_C079);
+
+    // Individual FCR31 masks observed in `fcr.elf`.
+    ee.cop1.write_ctrl(31, 0x0000_0003); // RM forced to 01, FS forced to 1
+    assert_eq!(ee.cop1.read_ctrl(31), 0x0100_0001);
+    ee.cop1.write_ctrl(31, 0x0000_007C); // sticky flags SI|SD|SO|SU only
+    assert_eq!(ee.cop1.read_ctrl(31), 0x0100_0079);
+    ee.cop1.write_ctrl(31, 0x0001_F000); // cause bits D|O|U only
+    assert_eq!(ee.cop1.read_ctrl(31), 0x0101_C001);
+    ee.cop1.write_ctrl(31, 0x0002_0000); // cause bit I
+    assert_eq!(ee.cop1.read_ctrl(31), 0x0102_0001);
+    ee.cop1.write_ctrl(31, 0x0080_0000); // condition bit C
+    assert_eq!(ee.cop1.read_ctrl(31), 0x0180_0001);
+
+    // Verify interpreter FCR31 flag updates on sqrt(-1), 0/0, 1/0, and overflow.
+    ee.cop1.fpr[1] = 0xBF80_0000; // -1.0
+    ee.cop1.fpr[2] = 0x0000_0000; // +0.0
+    ee.cop1.fpr[3] = 0x3F80_0000; // +1.0
+    ee.cop1.fpr[4] = 0x7FFF_FFFF; // max positive
+    let program = [
+        r_type(0x11, 0x06, 0, 31, 0, 0),   // CTC1 r0, fcr31 (reset flags)
+        r_type(0x11, 0x10, 1, 0, 5, 0x04), // SQRT.S f5, f1 (reads ft = f1 = -1.0)
+        r_type(0x11, 0x02, 1, 31, 0, 0),   // CFC1 r1, fcr31 -> 0x0102_0041
+        r_type(0x11, 0x06, 0, 31, 0, 0),   // CTC1 r0, fcr31
+        r_type(0x11, 0x10, 2, 2, 6, 0x03), // DIV.S f6, f2, f2 (0.0 / 0.0)
+        r_type(0x11, 0x02, 2, 31, 0, 0),   // CFC1 r2, fcr31 -> 0x0102_0041
+        r_type(0x11, 0x06, 0, 31, 0, 0),   // CTC1 r0, fcr31
+        r_type(0x11, 0x10, 2, 3, 7, 0x03), // DIV.S f7, f3, f2 (1.0 / 0.0)
+        r_type(0x11, 0x02, 3, 31, 0, 0),   // CFC1 r3, fcr31 -> 0x0101_0021
+        r_type(0x11, 0x06, 0, 31, 0, 0),   // CTC1 r0, fcr31
+        r_type(0x11, 0x10, 4, 4, 8, 0x00), // ADD.S f8, f4, f4 (overflow)
+        r_type(0x11, 0x02, 4, 31, 0, 0),   // CFC1 r4, fcr31 -> 0x0100_8011
+    ];
+    bus.write_code(0, &program);
+    for _ in 0..program.len() {
+        ee.step(&mut bus);
+    }
+
+    assert_eq!(ee.cop1.fpr[5], 0x3F80_0000);
+    assert_eq!(ee.gpr[1].lo, 0x0102_0041);
+    assert_eq!(ee.cop1.fpr[6], cop1::MAX_POS_BITS);
+    assert_eq!(ee.gpr[2].lo, 0x0102_0041);
+    assert_eq!(ee.cop1.fpr[7], cop1::MAX_POS_BITS);
+    assert_eq!(ee.gpr[3].lo, 0x0101_0021);
+    assert_eq!(ee.cop1.fpr[8], cop1::MAX_POS_BITS);
+    assert_eq!(ee.gpr[4].lo, 0x0100_8011);
+}
+
+#[test]
+fn cop1_arithmetic_muldiv_sqrt_and_rsqrt_edge_cases_match_ps2autotests() {
+    // Source: `ps2autotests` (`97469ff`) `tests/cpu/ee_fpu/{arithmetic,muldiv,sqrt}.elf`.
+    let one = 0x3F80_0000;
+    let max_mant = 0x3FFF_FFFF;
+    let max_exp = 0x7F80_0001;
+    let cf_max = 0x7FFF_FFFF;
+    let cf_min = 0xFFFF_FFFF;
+
+    // Large exponent-difference add/sub does not borrow 1 from the larger operand.
+    assert_eq!(cop1::add(cf_min, one), cf_min);
+    assert_eq!(cop1::add(one, cf_min), cf_min);
+    assert_eq!(cop1::sub(max_exp, one), max_exp);
+    assert_eq!(cop1::sub(one, max_exp), 0xFF80_0001);
+    assert_eq!(cop1::sub(cf_max, one), cf_max);
+    assert_eq!(cop1::sub(one, cf_max), cf_min);
+
+    // MAX.S / MIN.S treat +0.0 as strictly greater than -0.0.
+    assert_eq!(cop1::max(0x8000_0000, 0x0000_0000), 0x0000_0000);
+    assert_eq!(cop1::max(0x0000_0000, 0x8000_0000), 0x0000_0000);
+    assert_eq!(cop1::min(0x0000_0000, 0x8000_0000), 0x8000_0000);
+    assert_eq!(cop1::min(0x8000_0000, 0x0000_0000), 0x8000_0000);
+
+    // MUL asymmetry from PS2 radix-4 Booth bit-0 carry omission, and DIV RNE rounding.
+    assert_eq!(cop1::mul(one, max_mant), 0x3FFF_FFFE);
+    assert_eq!(cop1::mul(max_mant, one), 0x3FFF_FFFF);
+    assert_eq!(cop1::mul(one, cf_max), 0x7FFF_FFFE);
+    assert_eq!(cop1::mul(cf_max, one), 0x7FFF_FFFF);
+    assert_eq!(cop1::mul(one, cf_min), 0xFFFF_FFFE);
+    assert_eq!(cop1::mul(one, max_exp), max_exp);
+    assert_eq!(cop1::div(one, max_mant), 0x3F00_0001);
+
+    // MADD / MSUB do not clamp intermediate product exponents before combining with ACC.
+    assert_eq!(cop1::madd(cf_min, cf_max, cf_max), cf_max);
+    assert_eq!(cop1::madd(cf_max, cf_max, cf_min), cf_min);
+    assert_eq!(cop1::msub(cf_max, cf_max, cf_max), cf_min);
+    assert_eq!(cop1::msub(0x7F80_0000, 0x7F80_0000, 0x7F80_0000), cf_min);
+    assert_eq!(cop1::msub(0xFF80_0000, 0xFF80_0000, 0x7F80_0000), cf_max);
+    assert_eq!(cop1::msub(max_exp, one, one), max_exp);
+
+    // SQRT (RNE) and two-operand RSQRT (fs / sqrt(|ft|)).
+    assert_eq!(cop1::sqrt(cf_max), 0x5FB5_04F3);
+    assert_eq!(cop1::sqrt(cf_min), 0x5FB5_04F3);
+    assert_eq!(cop1::sqrt(max_mant), 0x3FB5_04F3);
+    assert_eq!(cop1::sqrt(max_exp), 0x5F80_0000);
+    assert_eq!(cop1::rsqrt(0x8000_0000, 0x0000_0000), cf_min);
+    assert_eq!(cop1::rsqrt(0x4000_0000, 0x4000_0000), 0x3FB5_04F3);
+    assert_eq!(cop1::rsqrt(0x4040_0000, 0x4040_0000), 0x3FDD_B3D7);
+    assert_eq!(cop1::rsqrt(cf_max, cf_max), 0x5FB5_04F2);
+    assert_eq!(cop1::rsqrt(cf_min, cf_max), 0xDFB5_04F2);
+    assert_eq!(cop1::rsqrt(one, 0x41C8_0000), 0x3E4C_CCCD); // 1.0 / sqrt(25.0) = 0.2
+    assert_eq!(cop1::rsqrt(one, max_mant), 0x3F35_04F3);
+    assert_eq!(cop1::rsqrt(one, max_exp), 0x1F80_0000);
+    assert_eq!(cop1::rsqrt(one, cf_max), 0x1F35_04F3);
+}
+
+#[test]
+fn simd_funnel_sa_mask_pdivbw_and_phmadh_phmsbh_upper_halves_match_ps2autotests() {
+    // Source: TX79 Rev. 2.0 App. B; `ps2autotests` (`97469ff`)
+    // `tests/cpu/ee_simd/{funnel,muldiv}.elf`.
+    let mut ee = ee_in_kseg1();
+    let mut bus = TestBus::new(0x1000);
+
+    ee.gpr[1].set_lo_u64(0xFFFF); // MTSA masks to 0x0F
+    ee.gpr[2].set_lo_u64(16); // MTSA masks to 0
+    ee.gpr[3].set_lo_u64(5); // MTSAB 5 ^ 1 = 4 bytes; MTSAH 5 ^ 1 = 4 * 2 = 8 bytes
+    ee.gpr[4] = Reg128::from_u32s([0x8000_0000, 0xFFFF_FFFF, 0x1234_5678, 0x7FFF_FFFF]);
+    ee.gpr[5] = Reg128::ZERO; // divisor 0 for PDIVBW
+    ee.gpr[6] = Reg128::from_u32s([0x1234_1234, 0, 0x1234_1234, 0]);
+    ee.gpr[7] = Reg128::from_u32s([0x5678_5678, 0, 0x5678_5678, 0]);
+
+    let program = [
+        r_type(0x00, 1, 0, 0, 0, 0x29),     // MTSA r1 -> SA = 0x0F
+        r_type(0x00, 0, 0, 8, 0, 0x28),     // MFSA r8 -> 0x0F
+        r_type(0x00, 2, 0, 0, 0, 0x29),     // MTSA r2 -> SA = 0
+        r_type(0x00, 0, 0, 9, 0, 0x28),     // MFSA r9 -> 0
+        i_type(0x01, 3, 0x18, 1),           // MTSAB r3, 1 -> SA = 4
+        r_type(0x00, 0, 0, 10, 0, 0x28),    // MFSA r10 -> 4
+        i_type(0x01, 3, 0x19, 1),           // MTSAH r3, 1 -> SA = 8
+        r_type(0x00, 0, 0, 11, 0, 0x28),    // MFSA r11 -> 8
+        r_type(0x1C, 4, 5, 0, 0x1D, 0x09),  // PDIVBW r4, r5 (div by 0 keeps full 32-bit HI)
+        r_type(0x1C, 0, 0, 12, 0x08, 0x09), // PMFHI r12
+        r_type(0x1C, 6, 7, 13, 0x11, 0x09), // PHMADH r13, r6, r7
+        r_type(0x1C, 0, 0, 14, 0x09, 0x09), // PMFLO r14
+        r_type(0x1C, 6, 7, 15, 0x15, 0x09), // PHMSBH r15, r6, r7
+        r_type(0x1C, 0, 0, 16, 0x09, 0x09), // PMFLO r16
+    ];
+    bus.write_code(0, &program);
+    for _ in 0..program.len() {
+        ee.step(&mut bus);
+    }
+
+    assert_eq!(ee.gpr[8].lo, 0x0F);
+    assert_eq!(ee.gpr[9].lo, 0);
+    assert_eq!(ee.gpr[10].lo, 4);
+    assert_eq!(ee.gpr[11].lo, 8);
+    assert_eq!(ee.gpr[12].to_u32s(), [0x8000_0000, 0xFFFF_FFFF, 0x1234_5678, 0x7FFF_FFFF]);
+    // PHMADH: even = odd = 0x1234 * 0x5678 = 0x0626_0060; sum = 0x0C4C_00C0; upper 32 = odd.
+    assert_eq!(ee.gpr[14].lo, 0x0626_0060_0C4C_00C0);
+    // PHMSBH: odd - even = 0; upper 32 = !odd = 0xF9D9_FF9F.
+    assert_eq!(ee.gpr[16].lo, 0xF9D9_FF9F_0000_0000);
+}
+
+#[test]
+fn cop0_performance_counters_mask_specifiers_and_counting_match_tx79_and_ps2autotests() {
+    // Source: TX79 Rev. 2.0 Ch. 4 Tables 4-20..4-22 & App. A (`MFPS`/`MTPS`/`MFPC`/`MTPC`);
+    // `ps2autotests` (`97469ff`) `tests/cpu/ee_cop0/performance.elf`.
+    let mut ee = ee_in_kseg1();
+    let mut bus = TestBus::new(0x1000);
+
+    // PCCR write mask: 0x7FFF_FFFF masks to 0x000F_FBFE; non-zero MTPS specifier is a no-op.
+    ee.gpr[1].set_lo_u64(0x7FFF_FFFF);
+    ee.gpr[2].set_lo_u64(0x1111_1111);
+    ee.gpr[3].set_lo_u64(0x2222_2222);
+    ee.gpr[4].set_lo_u64(0x0000_8020);
+    // Enable Counter 0 in all modes for processor cycles (event 1), Counter 1 disabled.
+    let c0_only = pccr::CTE
+        | pccr::EXL0
+        | pccr::K0
+        | pccr::S0
+        | pccr::U0
+        | (pccr::EVENT_PROCESSOR_CYCLES << pccr::EVENT0_SHIFT);
+    ee.gpr[5].set_lo_u64(u64::from(c0_only));
+
+    let program = [
+        r_type(0x10, 0x04, 1, 25, 0, 0x00), // MTPS r1, 0 -> PCCR = 0x000F_FBFE
+        r_type(0x10, 0x00, 6, 25, 0, 0x04), // MFPS r6, 2 -> reads PCCR (any specifier)
+        r_type(0x10, 0x04, 4, 25, 0, 0x02), // MTPS r4, 1 -> no-op (non-zero specifier)
+        r_type(0x10, 0x00, 7, 25, 0, 0x00), // MFPS r7, 0 -> still 0x000F_FBFE
+        r_type(0x10, 0x04, 2, 25, 0, 0x05), // MTPC r2, 2 (even -> PCR0)
+        r_type(0x10, 0x04, 3, 25, 0, 0x07), // MTPC r3, 3 (odd -> PCR1)
+        r_type(0x10, 0x00, 8, 25, 0, 0x01), // MFPC r8, 0 (even -> PCR0)
+        r_type(0x10, 0x00, 9, 25, 0, 0x03), // MFPC r9, 1 (odd -> PCR1)
+        r_type(0x10, 0x04, 5, 25, 0, 0x00), // MTPS r5, 0 -> enable PCR0 cycle counting
+        0,                                  // NOP (1 cycle)
+        0,                                  // NOP (1 cycle)
+        r_type(0x10, 0x00, 10, 25, 0, 0x01), // MFPC r10, 0 -> PCR0 incremented
+        r_type(0x10, 0x00, 11, 25, 0, 0x03), // MFPC r11, 1 -> PCR1 unchanged
+    ];
+    bus.write_code(0, &program);
+    for _ in 0..program.len() {
+        ee.step(&mut bus);
+    }
+
+    assert_eq!(ee.gpr[6].lo, 0x000F_FBFE);
+    assert_eq!(ee.gpr[7].lo, 0x000F_FBFE);
+    assert_eq!(ee.gpr[8].lo, 0x1111_1111);
+    assert_eq!(ee.gpr[9].lo, 0x2222_2222);
+    assert!(ee.gpr[10].lo > 0x1111_1111, "PCR0 must advance when CTE + mode + event=1");
+    assert_eq!(ee.gpr[11].lo, 0x2222_2222, "PCR1 must stay unchanged when mode bits are 0");
 }

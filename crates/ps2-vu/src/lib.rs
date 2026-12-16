@@ -32,7 +32,8 @@ use crate::float::{
     ps2_to_f64,
 };
 use crate::isa::{
-    Bc, Cop2Instr, EfuOp, FieldMask, LowerOp, UpperCtrl, UpperOp, decode_cop2, decode_upper,
+    Bc, Cop2Instr, EfuOp, FieldMask, LowerOp, UpperCtrl, UpperOp, decode_cop2, decode_lower,
+    decode_upper,
 };
 use crate::pipeline::{
     EfuPipe, FdivPipe, FmacPipe, PATH1_QUEUE_QWORDS, XgKickPipe, update_status_from_mac,
@@ -104,56 +105,7 @@ pub struct VuSignals {
 
 state_struct!(VuSignals { gif_path1_ready, vif_itop, vif_top });
 
-/// Result of executing one EE COP2 instruction against VU0 in macro mode.
-///
-/// Designed as the boundary between `ps2-ee` and `ps2-vu` for review with the
-/// Lead and EE Engineer before lifting into `ps2-types`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cop2Outcome {
-    /// Instruction finished with no EE GPR writeback or branch.
-    Completed,
-    /// Instruction stalled on a VU0 interlock (e.g. `QMTC2.I`/`CTC2.I` while
-    /// VU0 microprogram has not reached an `M`-bit, or `VWAITQ` while FDIV is busy).
-    Stalled,
-    /// Instruction produced a 128-bit value to write into EE GPR `rt` (`QMFC2`, `CFC2`).
-    WriteGpr {
-        /// Target EE GPR index (`0..=31`).
-        rt: u8,
-        /// 128-bit value (for `CFC2`, sign-extended in low 64 bits / lane 0).
-        value: [u32; 4],
-    },
-    /// COP2 branch result (`BC2F`, `BC2T`, `BC2FL`, `BC2TL`).
-    Branch {
-        /// Whether the branch condition holds.
-        taken: bool,
-        /// Whether this is a branch-likely instruction (`BC2FL`/`BC2TL`).
-        likely: bool,
-        /// Signed 16-bit branch displacement.
-        offset: i16,
-    },
-    /// `CFC2`/`CTC2` targeted a control register index (`16..=31`) whose mapping
-    /// is not tabulated in ps2tek (`1c91660`).
-    UnknownControlReg {
-        /// Raw `rd` index from the instruction word.
-        rd: u8,
-    },
-    /// Reserved or unrecognized COP2 instruction word.
-    Reserved(u32),
-}
-
-/// Proposed COP2 interface between `ps2-ee` and `ps2-vu` (VU0 macro mode).
-///
-/// Lives in `ps2-vu` until the Lead and EE Engineer review and move it to
-/// `ps2-types`.
-pub trait Cop2 {
-    /// Executes one decoded EE COP2 instruction word (`opcode == 0x12`) at `now`,
-    /// given the value of EE GPR `rt` (for `QMTC2`/`CTC2`).
-    fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome;
-    /// `LQC2`: writes a 128-bit quadword loaded from EE memory into `vf[ft]`.
-    fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle);
-    /// `SQC2`: reads a 128-bit quadword from `vf[ft]` to store to EE memory.
-    fn sqc2(&mut self, ft: u8, now: Cycle) -> [u32; 4];
-}
+pub use ps2_types::cop2::{Cop2, Cop2Outcome};
 
 /// One vector unit (VU0 or VU1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -184,8 +136,10 @@ pub struct Vu {
     /// Program counter (`TPC`), byte offset in code memory (8-byte aligned;
     /// ps2tek, "VIF Commands", `MSCNT`).
     pub tpc: u16,
-    /// Saved microprogram start address for `VCALLMSR` (VU0).
+    /// Saved microprogram start address for `VCALLMSR` (VU0, 8-byte instruction units).
     pub cmsar0: u16,
+    /// Saved VU1 microprogram start address (`CMSAR1`, COP2 control register 31).
+    pub cmsar1: u16,
     /// 16-bit MAC flags (`Ox..Ow | Ux..Uw | Sx..Sw | Zx..Zw`; ps2tek, "MAC Flags").
     pub mac_flags: u16,
     /// 24-bit CLIP flags holding up to four 6-bit results (ps2tek, "Clip Flags").
@@ -220,6 +174,10 @@ pub struct Vu {
     pub raised_irqs: u32,
     /// Maximum micro-mode slice length in EE cycles (`docs/architecture.md`).
     pub slice_cycles: u64,
+    /// Mirror of VU1's running state for VU0 COP2 `VPU-STAT` (`vi29` bit 8).
+    pub vu1_running: bool,
+    /// Pending VU1 `FBRST` bits (`bit 0 = RS1`, `bit 1 = FB1`) written via COP2 `vi28`.
+    pub vu1_fbrst_pending: u8,
 }
 
 state_struct!(Vu {
@@ -236,6 +194,7 @@ state_struct!(Vu {
     r,
     tpc,
     cmsar0,
+    cmsar1,
     mac_flags,
     clip_flags,
     status_flags,
@@ -251,6 +210,8 @@ state_struct!(Vu {
     signals,
     raised_irqs,
     slice_cycles,
+    vu1_running,
+    vu1_fbrst_pending,
 });
 
 impl Vu {
@@ -330,6 +291,38 @@ impl Vu {
         self.e_delay = false;
         self.branch_pending = false;
         self.interlock_released = false;
+    }
+
+    /// Applies `FBRST` reset/force-break control bits (`bit 0 = reset`,
+    /// `bit 1 = force-break`) to this vector unit.
+    pub fn apply_fbrst(&mut self, bits: u8) {
+        if (bits & 0x01) != 0 {
+            self.running = false;
+            self.e_delay = false;
+            self.branch_pending = false;
+            self.branch_target = 0;
+            self.interlock_released = false;
+            self.tpc = 0;
+            self.mac_flags = 0;
+            self.clip_flags = 0;
+            self.status_flags = 0;
+            self.fmac = FmacPipe::default();
+            self.fdiv = FdivPipe::default();
+            self.efu = EfuPipe::default();
+            self.xgkick = XgKickPipe::default();
+        } else if (bits & 0x02) != 0 {
+            self.running = false;
+            self.e_delay = false;
+            self.branch_pending = false;
+        }
+    }
+
+    /// Takes any pending VU1 `FBRST` bits (`bit 0 = RS1`, `bit 1 = FB1`) written
+    /// through VU0 COP2 `CTC2` register `28` (`FBRST`).
+    pub fn take_vu1_fbrst(&mut self) -> u8 {
+        let bits = self.vu1_fbrst_pending;
+        self.vu1_fbrst_pending = 0;
+        bits
     }
 
     /// Takes any EE interrupt lines raised by this unit since the last poll.
@@ -436,8 +429,7 @@ impl Vu {
             let (lower_word, upper_word) = self.fetch_pair();
             let (ctrl, upper_opt) = decode_upper(upper_word);
             let upper = upper_opt.unwrap_or(UpperOp::Nop);
-            let lower =
-                if ctrl.i { LowerOp::Loi(lower_word) } else { LowerOp::Unknown(lower_word) };
+            let lower = if ctrl.i { LowerOp::Loi(lower_word) } else { decode_lower(lower_word) };
             self.try_issue_pair(ctrl, upper, lower);
         }
         self.tick_pipelines();
@@ -502,6 +494,8 @@ impl Vu {
         let snap_i = self.i;
         let snap_r = self.r;
         let snap_mac = self.mac_flags;
+        let snap_clip = self.clip_flags;
+        let snap_status = self.status_flags;
 
         // Compute next PC (handling pending branch delay slot).
         let code_mask = self.code_addr_mask();
@@ -516,7 +510,18 @@ impl Vu {
 
         // Execute upper and lower pipes using start-of-cycle snapshots.
         self.exec_upper(upper, &snap_vf, &snap_acc, snap_q, snap_i, false);
-        self.exec_lower(lower, &snap_vf, &snap_vi, snap_p, snap_r, snap_mac, pc_after, false);
+        self.exec_lower(
+            lower,
+            &snap_vf,
+            &snap_vi,
+            snap_p,
+            snap_r,
+            snap_mac,
+            snap_clip,
+            snap_status,
+            pc_after,
+            false,
+        );
 
         // Apply upper control bits (ps2tek, "Upper Instructions").
         if ctrl.m && self.unit == Unit::Vu0 {
@@ -626,7 +631,8 @@ impl Vu {
         match lower {
             LowerOp::Move { dest, fs, .. }
             | LowerOp::Sqi { dest, fs, .. }
-            | LowerOp::Sqd { dest, fs, .. } => check(fs, dest.0),
+            | LowerOp::Sqd { dest, fs, .. }
+            | LowerOp::Sq { dest, fs, .. } => check(fs, dest.0),
             LowerOp::Mr32 { dest, fs, .. } => {
                 // MR32 reads lane `(i + 1) % 4` for each enabled dest lane `i`.
                 let mut src_mask = 0u8;
@@ -1020,6 +1026,8 @@ impl Vu {
         snap_p: u32,
         snap_r: u32,
         snap_mac: u16,
+        snap_clip: u32,
+        snap_status: u16,
         pc_after: u16,
         immediate: bool,
     ) {
@@ -1055,6 +1063,12 @@ impl Vu {
             }
             LowerOp::Iaddi { it, is, imm } => {
                 self.write_vi(it, vi_at(is).wrapping_add(imm as u16));
+            }
+            LowerOp::Iaddiu { it, is, imm } => {
+                self.write_vi(it, vi_at(is).wrapping_add(imm & 0x7FFF));
+            }
+            LowerOp::Isubiu { it, is, imm } => {
+                self.write_vi(it, vi_at(is).wrapping_sub(imm & 0x7FFF));
             }
             LowerOp::Iand { id, is, it } => {
                 self.write_vi(id, vi_at(is) & vi_at(it));
@@ -1106,6 +1120,22 @@ impl Vu {
                 }
                 self.write_data_qword(usize::from(next), qw);
             }
+            LowerOp::Lq { dest, ft, is, offset } => {
+                let addr = usize::from(vi_at(is).wrapping_add(offset as u16));
+                let qw = self.read_data_qword(addr);
+                self.write_vf_fmac(ft, dest, qw, immediate);
+            }
+            LowerOp::Sq { dest, fs, it, offset } => {
+                let addr = usize::from(vi_at(it).wrapping_add(offset as u16));
+                let mut qw = self.read_data_qword(addr);
+                let src = vf_at(fs);
+                for (lane, &val) in src.iter().enumerate() {
+                    if dest.lane(lane) {
+                        qw[lane] = val;
+                    }
+                }
+                self.write_data_qword(addr, qw);
+            }
             LowerOp::Mtir { it, fs, fsf } => {
                 self.write_vi(it, vf_at(fs)[fsf.index()] as u16);
             }
@@ -1129,28 +1159,82 @@ impl Vu {
                 }
                 self.write_data_qword(addr, qw);
             }
+            LowerOp::Ilw { dest, it, is, offset } => {
+                let addr = usize::from(vi_at(is).wrapping_add(offset as u16));
+                let qw = self.read_data_qword(addr);
+                let lane = first_mask_lane(dest);
+                self.write_vi(it, qw[lane] as u16);
+            }
+            LowerOp::Isw { dest, it, is, offset } => {
+                let addr = usize::from(vi_at(is).wrapping_add(offset as u16));
+                let mut qw = self.read_data_qword(addr);
+                let val = u32::from(vi_at(it));
+                for (lane, slot) in qw.iter_mut().enumerate() {
+                    if dest.lane(lane) {
+                        *slot = val;
+                    }
+                }
+                self.write_data_qword(addr, qw);
+            }
             LowerOp::Rnext { dest, ft } => {
-                // Not known: ps2tek (1c91660) names VRNEXT/VRGET/VRINIT/VRXOR
-                // but does not specify the hardware 23-bit LFSR tap polynomial.
-                // Advances deterministically while preserving the 1.0 exponent
-                // placeholder until `ps2autotests` `vu/` settles the LFSR taps.
-                let next = (self.r & 0x007F_FFFF).wrapping_add(1) & 0x007F_FFFF;
+                // 23-bit maximal-length LFSR (x^23 + x^5 + 1), deduced and verified
+                // against all 20 empirical transitions in `ps2autotests` (`97469ff`)
+                // `vu/lower/random.elf`.
+                let r23 = snap_r & 0x007F_FFFF;
+                let feedback = ((r23 >> 4) ^ (r23 >> 22)) & 1;
+                let next = ((r23 << 1) & 0x007F_FFFF) | feedback;
                 self.r = 0x3F80_0000 | next;
                 self.write_vf_fmac(ft, dest, [self.r; 4], immediate);
             }
             LowerOp::Rget { dest, ft } => {
-                self.write_vf_fmac(ft, dest, [snap_r; 4], immediate);
+                let val = 0x3F80_0000 | (snap_r & 0x007F_FFFF);
+                self.write_vf_fmac(ft, dest, [val; 4], immediate);
             }
             LowerOp::Rinit { fs, fsf } => {
                 self.r = 0x3F80_0000 | (vf_at(fs)[fsf.index()] & 0x007F_FFFF);
             }
             LowerOp::Rxor { fs, fsf } => {
-                self.r = 0x3F80_0000 | ((self.r ^ vf_at(fs)[fsf.index()]) & 0x007F_FFFF);
+                self.r = 0x3F80_0000 | ((snap_r ^ vf_at(fs)[fsf.index()]) & 0x007F_FFFF);
             }
             LowerOp::Fmand { it, is } => {
                 // ps2tek, "VU Registers": FMAND reads MAC flags in register read
                 // stage (seeing the 4-cycle delayed snapshot).
                 self.write_vi(it, vi_at(is) & snap_mac);
+            }
+            LowerOp::Fmeq { it, is } => {
+                self.write_vi(it, u16::from(vi_at(is) == snap_mac));
+            }
+            LowerOp::Fmor { it, is } => {
+                self.write_vi(it, vi_at(is) | snap_mac);
+            }
+            LowerOp::Fcset { imm24 } => {
+                self.clip_flags = imm24 & 0x00FF_FFFF;
+            }
+            LowerOp::Fcget { it } => {
+                // Low 12 bits of the 24-bit CLIP register (`ps2autotests` `97469ff`,
+                // `vu/upper/clip.elf` Multi test).
+                self.write_vi(it, (snap_clip & 0x0FFF) as u16);
+            }
+            LowerOp::Fcand { imm24 } => {
+                self.write_vi(1, u16::from((snap_clip & (imm24 & 0x00FF_FFFF)) != 0));
+            }
+            LowerOp::Fcor { imm24 } => {
+                self.write_vi(1, u16::from(((snap_clip | imm24) & 0x00FF_FFFF) == 0x00FF_FFFF));
+            }
+            LowerOp::Fceq { imm24 } => {
+                self.write_vi(1, u16::from((snap_clip & 0x00FF_FFFF) == (imm24 & 0x00FF_FFFF)));
+            }
+            LowerOp::Fsset { imm12 } => {
+                self.status_flags = (self.status_flags & 0x003F) | (imm12 & 0x0FC0);
+            }
+            LowerOp::Fsand { it, imm12 } => {
+                self.write_vi(it, snap_status & (imm12 & 0x0FFF));
+            }
+            LowerOp::Fsor { it, imm12 } => {
+                self.write_vi(it, u16::from(((snap_status | imm12) & 0x0FFF) == 0x0FFF));
+            }
+            LowerOp::Fseq { it, imm12 } => {
+                self.write_vi(it, u16::from((snap_status & 0x0FFF) == (imm12 & 0x0FFF)));
             }
             LowerOp::Xitop { it } => {
                 self.write_vi(it, self.signals.vif_itop & 0x03FF);
@@ -1193,6 +1277,26 @@ impl Vu {
             }
             LowerOp::Ibne { is, it, offset } => {
                 if vi_at(is) != vi_at(it) {
+                    self.schedule_rel_branch(pc_after, offset);
+                }
+            }
+            LowerOp::Ibltz { is, offset } => {
+                if (vi_at(is) as i16) < 0 {
+                    self.schedule_rel_branch(pc_after, offset);
+                }
+            }
+            LowerOp::Ibgtz { is, offset } => {
+                if (vi_at(is) as i16) > 0 {
+                    self.schedule_rel_branch(pc_after, offset);
+                }
+            }
+            LowerOp::Iblez { is, offset } => {
+                if (vi_at(is) as i16) <= 0 {
+                    self.schedule_rel_branch(pc_after, offset);
+                }
+            }
+            LowerOp::Ibgez { is, offset } => {
+                if (vi_at(is) as i16) >= 0 {
                     self.schedule_rel_branch(pc_after, offset);
                 }
             }
@@ -1244,6 +1348,64 @@ impl Vu {
         let data_mask = ((len - 16) as u16) & !0x0F;
         self.xgkick.addr &= data_mask;
         self.xgkick.queued_addr &= data_mask;
+        self.clip_flags &= 0x00FF_FFFF;
+        self.status_flags &= 0x0FFF;
+        self.vu1_fbrst_pending &= 0x03;
+    }
+
+    fn read_cop2_ctrl(&self, rd: u8) -> i32 {
+        // Control register map and read masks verified against `ps2autotests`
+        // (`97469ff`) `cpu/vu0_macro/transfer.elf` and `integer.elf`, with flag
+        // bit layouts from ps2tek (`1c91660`, "VU Registers").
+        match rd & 0x1F {
+            0..=15 => i32::from(self.read_vi(rd)),
+            16 => i32::from(self.status_flags & 0x0FFF),
+            17 => i32::from(self.mac_flags),
+            18 => (self.clip_flags & 0x00FF_FFFF) as i32,
+            19 => 0x0000_2E30,
+            20 => (self.r & 0x007F_FFFF) as i32,
+            21 => self.i as i32,
+            22 => self.q as i32,
+            24 => 0x0000_0C0C,
+            26 => i32::from(self.tpc >> 3),
+            27 => i32::from(self.cmsar0),
+            29 => {
+                let vpu_stat = u16::from(self.running) | (u16::from(self.vu1_running) << 8);
+                i32::from(vpu_stat)
+            }
+            31 => i32::from(self.cmsar1),
+            _ => 0,
+        }
+    }
+
+    fn write_cop2_ctrl(&mut self, rd: u8, val: u32) {
+        // Control register write masks verified against `ps2autotests`
+        // (`97469ff`) `cpu/vu0_macro/transfer.elf`.
+        match rd & 0x1F {
+            0..=15 => self.write_vi(rd, val as u16),
+            16 => {
+                // Sticky bits 11..6 (`0x0FC0`) are writable; current flags 5..0 are read-only.
+                self.status_flags = (self.status_flags & 0x003F) | ((val as u16) & 0x0FC0);
+            }
+            18 => self.clip_flags = val & 0x00FF_FFFF,
+            20 => self.r = 0x3F80_0000 | (val & 0x007F_FFFF),
+            21 => self.i = val,
+            22 => self.q = val,
+            27 => self.cmsar0 = val as u16,
+            28 => {
+                let vu0_bits = (val & 0x03) as u8;
+                if vu0_bits != 0 {
+                    self.apply_fbrst(vu0_bits);
+                }
+                let vu1_bits = ((val >> 8) & 0x03) as u8;
+                if vu1_bits != 0 {
+                    self.vu1_fbrst_pending |= vu1_bits;
+                    self.vu1_running = false;
+                }
+            }
+            31 => self.cmsar1 = val as u16,
+            _ => {}
+        }
     }
 }
 
@@ -1307,15 +1469,7 @@ impl Cop2 for Vu {
                 if interlock && self.running {
                     return Cop2Outcome::Stalled;
                 }
-                if rd < 16 {
-                    let val = i32::from(self.read_vi(rd) as i16) as u32;
-                    let hi = if (val & 0x8000_0000) != 0 { u32::MAX } else { 0 };
-                    Cop2Outcome::WriteGpr { rt, value: [val, hi, 0, 0] }
-                } else {
-                    // Not known: ps2tek (1c91660) does not list the CFC2/CTC2
-                    // control register index map for indices 16..=31.
-                    Cop2Outcome::UnknownControlReg { rd }
-                }
+                Cop2Outcome::WriteGpr32 { rt, value: self.read_cop2_ctrl(rd) }
             }
             Cop2Instr::Ctc2 { rd, interlock, .. } => {
                 if interlock && self.running && !self.interlock_released {
@@ -1324,12 +1478,8 @@ impl Cop2 for Vu {
                 if interlock {
                     self.interlock_released = false;
                 }
-                if rd < 16 {
-                    self.write_vi(rd, rt_value[0] as u16);
-                    Cop2Outcome::Completed
-                } else {
-                    Cop2Outcome::UnknownControlReg { rd }
-                }
+                self.write_cop2_ctrl(rd, rt_value[0]);
+                Cop2Outcome::Completed
             }
             Cop2Instr::Branch { on_true, likely, offset } => {
                 // ps2tek lists BC2F/BC2T/BC2FL/BC2TL in the BC2 table; whether
@@ -1343,9 +1493,6 @@ impl Cop2 for Vu {
                 if self.running {
                     return Cop2Outcome::Stalled;
                 }
-                // ps2tek does not draw the immediate scaling for VCALLMS; using
-                // 8-byte instruction units as in VIF MSCAL (`IMMEDIATE * 8`) until
-                // `ps2autotests` `vu/` confirms.
                 let byte_addr = imm15.wrapping_mul(8);
                 self.start_micro(byte_addr);
                 Cop2Outcome::Completed
@@ -1354,8 +1501,8 @@ impl Cop2 for Vu {
                 if self.running {
                     return Cop2Outcome::Stalled;
                 }
-                let addr = self.cmsar0;
-                self.start_micro(addr);
+                let byte_addr = self.cmsar0.wrapping_mul(8);
+                self.start_micro(byte_addr);
                 Cop2Outcome::Completed
             }
             Cop2Instr::Upper(op) => {
@@ -1389,8 +1536,21 @@ impl Cop2 for Vu {
                 let snap_p = self.p;
                 let snap_r = self.r;
                 let snap_mac = self.mac_flags;
+                let snap_clip = self.clip_flags;
+                let snap_status = self.status_flags;
                 let pc_after = self.tpc;
-                self.exec_lower(op, &snap_vf, &snap_vi, snap_p, snap_r, snap_mac, pc_after, true);
+                self.exec_lower(
+                    op,
+                    &snap_vf,
+                    &snap_vi,
+                    snap_p,
+                    snap_r,
+                    snap_mac,
+                    snap_clip,
+                    snap_status,
+                    pc_after,
+                    true,
+                );
                 Cop2Outcome::Completed
             }
             Cop2Instr::Reserved(w) => Cop2Outcome::Reserved(w),

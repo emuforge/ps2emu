@@ -96,6 +96,10 @@ pub enum IoBlock {
     Vif0,
     /// VIF1's registers.
     Vif1,
+    /// VIF0's direct CPU FIFO (`10004000h`).
+    Vif0Fifo,
+    /// VIF1's direct CPU FIFO (`10005000h`).
+    Vif1Fifo,
     /// The GIF's FIFO.
     GifFifo,
     /// The IPU's FIFOs: out at +0h, in at +10h.
@@ -117,14 +121,16 @@ pub enum IoBlock {
 
 /// Every block, with its span as an offset from the start of [`Region::Io`].
 ///
-/// Not known: what is at 4000h to 5FFFh. ps2tek does not give the VIF FIFOs'
-/// addresses; it would settle them, or a test program that writes there.
-pub const IO_BLOCKS: [(IoBlock, Span); 13] = [
+/// VIF0/VIF1 direct CPU FIFOs at `4000h` and `5000h` are confirmed by
+/// `ps2autotests` (`tests/dma/vif/basic.elf`).
+pub const IO_BLOCKS: [(IoBlock, Span); 15] = [
     (IoBlock::Timers, Span { start: 0x0000, len: 0x2000 }),
     (IoBlock::Ipu, Span { start: 0x2000, len: 0x1000 }),
     (IoBlock::Gif, Span { start: 0x3000, len: 0x800 }),
     (IoBlock::Vif0, Span { start: 0x3800, len: 0x400 }),
     (IoBlock::Vif1, Span { start: 0x3C00, len: 0x400 }),
+    (IoBlock::Vif0Fifo, Span { start: 0x4000, len: 0x1000 }),
+    (IoBlock::Vif1Fifo, Span { start: 0x5000, len: 0x1000 }),
     (IoBlock::GifFifo, Span { start: 0x6000, len: 0x1000 }),
     (IoBlock::IpuFifo, Span { start: 0x7000, len: 0x1000 }),
     (IoBlock::DmacChannels, Span { start: 0x8000, len: 0x6000 }),
@@ -178,7 +184,8 @@ mod tests {
         assert_eq!(decode_io(0x7010), Some((IoBlock::IpuFifo, 0x10)));
         assert_eq!(decode_io(0xF180), Some((IoBlock::Misc, 0x180)));
         assert_eq!(decode_io(0xF590), Some((IoBlock::Misc, 0x590)));
-        assert_eq!(decode_io(0x4000), None);
+        assert_eq!(decode_io(0x4000), Some((IoBlock::Vif0Fifo, 0)));
+        assert_eq!(decode_io(0x5000), Some((IoBlock::Vif1Fifo, 0)));
         assert_eq!(decode(0x1200_1080), Some((Region::GsPrivileged, 0x1080)));
         assert_eq!(decode(0x1FFF_FFFF), Some((Region::Rom, (4 << 20) - 1)));
         assert_eq!(decode(0x0200_0000), None);

@@ -114,11 +114,13 @@ pub mod reg {
     pub const TRXDIR: u8 = 0x53;
     /// `54h`: host-to-local transfer 64-bit data port.
     pub const HWREG: u8 = 0x54;
-    /// `60h`: SIGNAL event register (CSR/IMR bit layout not in ps2tek).
+    /// `60h`: SIGNAL event register (`[31:0]` = ID, `[63:32]` = mask; updates
+    /// `SIGLBLID[31:0]` and sets `CSR[SIGNAL]`, `ps2autotests` `gs/signal.elf`).
     pub const SIGNAL: u8 = 0x60;
     /// `61h`: FINISH event register (CSR/IMR bit layout not in ps2tek).
     pub const FINISH: u8 = 0x61;
-    /// `62h`: LABEL event register (CSR/IMR bit layout not in ps2tek).
+    /// `62h`: LABEL event register (`[31:0]` = ID, `[63:32]` = mask; updates
+    /// `SIGLBLID[63:32]`, `ps2autotests` `gs/label.elf`).
     pub const LABEL: u8 = 0x62;
 }
 

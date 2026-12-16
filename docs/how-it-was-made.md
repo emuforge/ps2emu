@@ -93,6 +93,19 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
    (`55 / 55` `unhandled_syscall_exl`, `0` stdout bytes) to **21 / 55 exact byte-for-byte `.expected` passes** (100% on
    `tests/cpu/ee/*` 6/6, `tests/dma/dmac/*` 2/2, and `tests/memory/ee/*` 1/1), with `55 / 55` non-empty stdout
    (`578,501` bytes captured), `53 / 55` completing `-- TEST END`, and zero panics, timeouts, or unimplemented syscalls.
+10. **P1 `ps2autotests` Wave 1** (2026-12-16):
+    lifted `Cop2`/`Cop2Outcome` into `ps2-types::cop2`, wired EE COP2/`LQC2`/`SQC2` -> VU0 macro mode, VU1 `FBRST`/`VPU-STAT`,
+    and direct CPU `Vif0Fifo`/`Vif1Fifo` access in `ps2-core`; relocated `ps2-bios` boot TLB windows to indices `34..=46`
+    (`Wired = 47`), fixed INTC/DMAC handler chain negative-return termination, and fixed `DeleteThread`/`StartThread`/`SleepThread`
+    return values and `ReferThreadStatus` (`tid == 0`, `wait_type`, `sema_id`, `wakeup_count`); implemented EE FPU `FCR0`/`FCR31`
+    defaults/aliasing and FMAC/FDIV clamping/rounding/flags, EE SIMD `SA` masking and `PDIVBW`/`PHMADH`/`PHMSBH`, EE COP0
+    `PCCR`/`PCR0`/`PCR1` performance counters, and SPR DMA `MADR` bit-31 masking; implemented VU0 `CFC2`/`CTC2` control
+    register mapping, 23-bit `RNEXT` LFSR, and Special1/2 micro-mode lower decode; implemented GS `SIGNAL`/`LABEL` masked
+    `SIGLBLID` updates and W1C `CSR[SIGNAL]`, and VIF `UNPACK` (`V2-*`, `V4-5`, `STCYCL` skip/fill including `WL == 0`,
+    `STMOD`, `STMASK` with partial-lane protect, and `MARK`/interrupt stalls) with chunked VIF action draining in `ps2-core`.
+    Re-running the pinned 55-ELF `ps2autotests` suite advanced results from `21 / 55` to **46 / 55 exact byte-for-byte
+    `.expected` passes** and **55 / 55 clean `stop="exit"`** (100% on `cpu/ee/*` 6/6, `cpu/ee_cop0/*` 1/1, `cpu/ee_simd/*` 6/6,
+    `cpu/vu0_macro/*` 2/2, `dma/dmac/*` 2/2, `dma/spr/*` 3/3, `gs/*` 2/2, `kernel/ee/*` 10/10, and `memory/ee/*` 1/1).
 
 ## Verification methods
 
@@ -110,25 +123,25 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
   (`the_saved_layout_of_..._is_pinned`).
 - **External hardware test suites:** `SingleStepTests/r3000` (55,000 / 55,000 PASS against `forge-r3000`),
   `ps2autotests` (ISC, pinned at commit `97469ffbed8631277b94e28d01dabd702aa97ef3` outside the repository under
-  `$PS2_TESTS`: 55 EE ELFs run via `ps2emu-dev run --bios --headless --kputchar`, currently 21 / 55 exact
-  byte-for-byte `.expected` passes and 53 / 55 reaching `-- TEST END`), and custom freestanding ELFs built with
+  `$PS2_TESTS`: 55 EE ELFs run via `ps2emu-dev run --bios --headless --kputchar`, currently 46 / 55 exact
+  byte-for-byte `.expected` passes and 55 / 55 clean `stop="exit"`), and custom freestanding ELFs built with
   pinned `ps2dev/ps2dev` (`-ffreestanding -nostdlib`).
 
 ## What this can and cannot show
 
-- **Verified so far:** workspace build, lint, license, documentation, 267 workspace unit and integration tests across
+- **Verified so far:** workspace build, lint, license, documentation, 285 workspace unit and integration tests across
   all 19 members, savestate layout pins, atomic savestate reload determinism, lazy-vs-stepped timing equivalence across
   all Milestone 2 and Milestone 3 hardware crates, `SingleStepTests/r3000` (55,000 / 55,000 on `forge-r3000`),
-  `ps2-bios` Stage 1, Stage 2, and Stage 3 P0 boot, EE cooperative threads/semaphores, INTC/DMAC handler queues, IRX
+  `ps2-bios` Stage 1, Stage 2, and Stage 3 P0/P1 boot, EE cooperative threads/semaphores, INTC/DMAC handler queues, IRX
   relocation/linking, SIF CMD/RPC (`sceSifGetOtherData`, `FILEIO 80000001h` `fno=3` stdout), and `rom0:`
-  hardware-driver tests, 18 synthetic mock-ROM `forge-firmware` boundary tests, pinned `ps2autotests` (21 / 55 exact
-  byte-for-byte `.expected` passes across EE CPU integer, SIMD, FPU, DMAC, SPR, VIF, EE kernel threads, and EE memory),
+  hardware-driver tests, 18 synthetic mock-ROM `forge-firmware` boundary tests, pinned `ps2autotests` (46 / 55 exact
+  byte-for-byte `.expected` passes and 55 / 55 clean `stop="exit"` across EE CPU integer/SIMD/COP0/FPU, VU0 macro, DMAC,
+  SPR, VIF, GS, EE kernel threads/interrupts, and EE memory),
   and shared `forge-r3000`, `forge-disc` DVD/UDF, and `forge-firmware` checks pinned at `emuforge/forge` `7f55c95`.
 - **Not verified yet:** no hardware console measurements have been run; live `compare` against an owner's local BIOS
-  dump runs on the owner's machine only; 34 / 55 pinned `ps2autotests` ELFs still report hardware or kernel edge-case
-  mismatches (principally VU0 macro and VU0/VU1 micro execution, EE FPU non-IEEE clamping/rounding and FCR defaults,
-  VIF FIFO/STAT/`STCYCL`/`STMOD`/`UNPACK`, GS `SIGNAL`/`LABEL` masked updates, EE COP0 performance counters, and
-  `ps2-bios` thread/INTC/DMAC handler return-value and ordering edge cases plus TLB index 1 shutdown handling);
+  dump runs on the owner's machine only; 9 / 55 pinned `ps2autotests` ELFs still report mismatches (7 `vu/*` micro-mode
+  ELFs awaiting unverified micro-mode lower binary encodings outside `bits 31..25 == 0x40` and VU1 EFU/XGKICK,
+  `dma/vif/intstall.elf` `FQC` count on `VIS` stall, and `cpu/ee_fpu/branchdelay.elf` `bc1t` delay-slot branch);
   `ps2-bios` Stage 3 remaining work (IOP `THREADMAN`/`SYSCLIB`, `UDNL` reboot, disc/ELF launcher), SPU2 voice
   synthesis, and IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding are not implemented yet; and no commercial games have been
   booted.

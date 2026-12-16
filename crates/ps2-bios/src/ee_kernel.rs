@@ -29,8 +29,8 @@
 
 use crate::ee_threads::{
     CTX_RA, CTX_V0, EE_DMAC_HEADS_ADDR, EE_DMAC_NODES_ADDR, EE_INTC_HEADS_ADDR, EE_INTC_NODES_ADDR,
-    HNODE_ARG, HNODE_HANDLER, HNODE_NEXT, alloc_stage3_labels, emit_context_switch_helpers,
-    emit_stage3_boot_init, emit_stage3_handlers,
+    HNODE_ARG, HNODE_HANDLER, HNODE_ID, HNODE_NEXT, alloc_stage3_labels,
+    emit_context_switch_helpers, emit_stage3_boot_init, emit_stage3_handlers,
 };
 use crate::mips::{Assembler, Label, cop0, reg};
 
@@ -111,6 +111,140 @@ const EE_GS_IMR: u32 = 0xB200_1010;
 
 /// Main RAM size in bytes returned by syscall `7Fh` (32 MB; `ps2tek`, "Memory Map").
 pub const EE_MAIN_RAM_SIZE: u32 = 0x0200_0000;
+
+/// TLB index where EE boot places the 16 KB Scratchpad mapping (`7000_0000h`).
+pub const EE_BOOT_TLB_SCRATCHPAD_INDEX: u32 = 0;
+/// Starting TLB index for the 13 non-scratchpad boot windows (`34..=46`),
+/// beginning with 32 MB cached main RAM (`0000_0000h..01FF_FFFFh`).
+///
+/// Indices `1..=33` remain at unreachable reset `kseg0` VPN2s so sequential
+/// `InitTLB` shutdown writes (`SYSCALL 56h(0, ...)`, `56h(1, 0x6000,
+/// 0xFFFF8000, 0x1e1f, 0x1f1f)`, and higher indices) never unmap cached user
+/// RAM while executing from `0010_xxxx` (`ps2autotests` shutdown observation).
+pub const EE_BOOT_TLB_CACHED_RAM_INDEX: u32 = 34;
+/// Initial `COP0.Wired` value after EE boot (`< 48`, leaving index `47` as the
+/// random slot while protecting indices `0..=46`).
+pub const EE_BOOT_TLB_WIRED: u32 = 47;
+
+const MASK_16KB: u32 = 0x003;
+const MASK_1MB: u32 = 0x0FF;
+const MASK_4MB: u32 = 0x3FF;
+const MASK_16MB: u32 = 0xFFF;
+const CACHE_UNCACHED: u32 = 2;
+const CACHE_CACHED: u32 = 3;
+const CACHE_UCA: u32 = 7;
+
+/// Initial EE boot TLB entries `(index, mask12, vpn2_addr, lo0, lo1)` installed
+/// at boot (`ps2tek`, "Memory Map", "EE COP0 Memory Management"; `ps2autotests`
+/// shutdown `InitTLB` index-0 and index-1 `SYSCALL 56h` observation).
+pub const EE_BOOT_TLB_ENTRIES: [(u32, u32, u32, u32, u32); 14] = [
+    // 0: 16 KB scratchpad RAM (7000_0000h..7000_3FFFh, EntryLo0.S = 1)
+    (
+        EE_BOOT_TLB_SCRATCHPAD_INDEX,
+        MASK_16KB,
+        0x7000_0000,
+        (1u32 << 31) | entry_lo(0x0000_0000, CACHE_UNCACHED, true, true, true),
+        entry_lo(0x0000_0000, CACHE_UNCACHED, false, false, true),
+    ),
+    // 34: 32 MB cached main RAM (0000_0000h..01FF_FFFFh)
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX,
+        MASK_16MB,
+        0x0000_0000,
+        entry_lo(0x0000_0000, CACHE_CACHED, true, true, true),
+        entry_lo(0x0100_0000, CACHE_CACHED, true, true, true),
+    ),
+    // 35: 32 MB uncached main RAM (2000_0000h..21FF_FFFFh)
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX + 1,
+        MASK_16MB,
+        0x2000_0000,
+        entry_lo(0x0000_0000, CACHE_UNCACHED, true, true, true),
+        entry_lo(0x0100_0000, CACHE_UNCACHED, true, true, true),
+    ),
+    // 36..=42: 31 MB uncached accelerated main RAM (3010_0000h..31FF_FFFFh)
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX + 2,
+        MASK_1MB,
+        0x3000_0000,
+        entry_lo(0x0000_0000, CACHE_UCA, false, false, true),
+        entry_lo(0x0010_0000, CACHE_UCA, true, true, true),
+    ),
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX + 3,
+        MASK_1MB,
+        0x3020_0000,
+        entry_lo(0x0020_0000, CACHE_UCA, true, true, true),
+        entry_lo(0x0030_0000, CACHE_UCA, true, true, true),
+    ),
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX + 4,
+        MASK_1MB,
+        0x3040_0000,
+        entry_lo(0x0040_0000, CACHE_UCA, true, true, true),
+        entry_lo(0x0050_0000, CACHE_UCA, true, true, true),
+    ),
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX + 5,
+        MASK_1MB,
+        0x3060_0000,
+        entry_lo(0x0060_0000, CACHE_UCA, true, true, true),
+        entry_lo(0x0070_0000, CACHE_UCA, true, true, true),
+    ),
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX + 6,
+        MASK_4MB,
+        0x3080_0000,
+        entry_lo(0x0080_0000, CACHE_UCA, true, true, true),
+        entry_lo(0x00C0_0000, CACHE_UCA, true, true, true),
+    ),
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX + 7,
+        MASK_4MB,
+        0x3100_0000,
+        entry_lo(0x0100_0000, CACHE_UCA, true, true, true),
+        entry_lo(0x0140_0000, CACHE_UCA, true, true, true),
+    ),
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX + 8,
+        MASK_4MB,
+        0x3180_0000,
+        entry_lo(0x0180_0000, CACHE_UCA, true, true, true),
+        entry_lo(0x01C0_0000, CACHE_UCA, true, true, true),
+    ),
+    // 43: I/O + VU0/VU1 (1000_0000h..11FF_FFFFh)
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX + 9,
+        MASK_16MB,
+        0x1000_0000,
+        entry_lo(0x1000_0000, CACHE_UNCACHED, true, true, true),
+        entry_lo(0x1100_0000, CACHE_UNCACHED, true, true, true),
+    ),
+    // 44: GS privileged registers (1200_0000h..13FF_FFFFh)
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX + 10,
+        MASK_16MB,
+        0x1200_0000,
+        entry_lo(0x1200_0000, CACHE_UNCACHED, true, true, true),
+        entry_lo(0x1300_0000, CACHE_UNCACHED, true, true, true),
+    ),
+    // 45: IOP RAM (1C00_0000h..1DFF_FFFFh)
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX + 11,
+        MASK_16MB,
+        0x1C00_0000,
+        entry_lo(0x1C00_0000, CACHE_UNCACHED, true, true, true),
+        entry_lo(0x1D00_0000, CACHE_UNCACHED, true, true, true),
+    ),
+    // 46: BIOS ROM window (1E00_0000h..1FFF_FFFFh)
+    (
+        EE_BOOT_TLB_CACHED_RAM_INDEX + 12,
+        MASK_16MB,
+        0x1E00_0000,
+        entry_lo(0x1E00_0000, CACHE_UNCACHED, true, true, true),
+        entry_lo(0x1F00_0000, CACHE_UNCACHED, true, true, true),
+    ),
+];
 
 /// Assembled EE kernel image plus resolved runtime entry addresses.
 #[derive(Clone, Debug)]
@@ -241,118 +375,31 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.mtc0(reg::T0, cop0::STATUS);
     a.sync();
 
-    // Set up initial EE boot TLB windows (`ps2tek`, "Memory Map",
-    // "EE COP0 Memory Management"). Scratchpad sits at index 0 per runtime
-    // `SYSCALL 56h(0, 0, 0x70000000, 0x80000007)` observation; exact 48-entry
-    // retail TLB layout beyond this is not known and will be settled by a
-    // TLBR test program (`docs/hw/bios.md`).
-    const MASK_16KB: u32 = 0x003;
-    const MASK_1MB: u32 = 0x0FF;
-    const MASK_4MB: u32 = 0x3FF;
-    const MASK_16MB: u32 = 0xFFF;
-    const UNCACHED: u32 = 2;
-    const CACHED: u32 = 3;
-    const UCA: u32 = 7;
+    // Clear all 48 TLB slots to unreachable `kseg0` VPN2s so soft-reset boots
+    // never inherit stale mappings in reserved indices `1..=33` or `47`, then
+    // install `EE_BOOT_TLB_ENTRIES` (`0` = Scratchpad, `34..=46` = main RAM /
+    // I/O / GS / IOP / ROM, `COP0.Wired = 47`). Exact 48-entry retail boot TLB
+    // layout remains not known (`docs/hw/bios.md`).
+    a.mtc0(reg::ZERO, cop0::PAGE_MASK);
+    a.mtc0(reg::ZERO, cop0::ENTRY_LO0);
+    a.mtc0(reg::ZERO, cop0::ENTRY_LO1);
+    a.mov(reg::T0, reg::ZERO);
+    a.li32(reg::T1, 0x8000_0000);
+    a.addiu(reg::T2, reg::ZERO, 48);
+    let clear_tlb = a.here();
+    a.mtc0(reg::T0, cop0::INDEX);
+    a.mtc0(reg::T1, cop0::ENTRY_HI);
+    a.sync();
+    a.tlbwi();
+    a.addiu(reg::T0, reg::T0, 1);
+    a.addiu(reg::T1, reg::T1, 0x2000);
+    a.bne(reg::T0, reg::T2, clear_tlb);
+    a.nop();
 
-    let tlb_entries: [(u32, u32, u32, u32); 14] = [
-        // 0: 16 KB scratchpad RAM (7000_0000h..7000_3FFFh, EntryLo0.S = 1)
-        (
-            MASK_16KB,
-            0x7000_0000,
-            (1u32 << 31) | entry_lo(0x0000_0000, UNCACHED, true, true, true),
-            entry_lo(0x0000_0000, UNCACHED, false, false, true),
-        ),
-        // 1: 32 MB cached main RAM (0000_0000h..01FF_FFFFh)
-        (
-            MASK_16MB,
-            0x0000_0000,
-            entry_lo(0x0000_0000, CACHED, true, true, true),
-            entry_lo(0x0100_0000, CACHED, true, true, true),
-        ),
-        // 2: 32 MB uncached main RAM (2000_0000h..21FF_FFFFh)
-        (
-            MASK_16MB,
-            0x2000_0000,
-            entry_lo(0x0000_0000, UNCACHED, true, true, true),
-            entry_lo(0x0100_0000, UNCACHED, true, true, true),
-        ),
-        // 3..=9: 31 MB uncached accelerated main RAM (3010_0000h..31FF_FFFFh)
-        (
-            MASK_1MB,
-            0x3000_0000,
-            entry_lo(0x0000_0000, UCA, false, false, true),
-            entry_lo(0x0010_0000, UCA, true, true, true),
-        ),
-        (
-            MASK_1MB,
-            0x3020_0000,
-            entry_lo(0x0020_0000, UCA, true, true, true),
-            entry_lo(0x0030_0000, UCA, true, true, true),
-        ),
-        (
-            MASK_1MB,
-            0x3040_0000,
-            entry_lo(0x0040_0000, UCA, true, true, true),
-            entry_lo(0x0050_0000, UCA, true, true, true),
-        ),
-        (
-            MASK_1MB,
-            0x3060_0000,
-            entry_lo(0x0060_0000, UCA, true, true, true),
-            entry_lo(0x0070_0000, UCA, true, true, true),
-        ),
-        (
-            MASK_4MB,
-            0x3080_0000,
-            entry_lo(0x0080_0000, UCA, true, true, true),
-            entry_lo(0x00C0_0000, UCA, true, true, true),
-        ),
-        (
-            MASK_4MB,
-            0x3100_0000,
-            entry_lo(0x0100_0000, UCA, true, true, true),
-            entry_lo(0x0140_0000, UCA, true, true, true),
-        ),
-        (
-            MASK_4MB,
-            0x3180_0000,
-            entry_lo(0x0180_0000, UCA, true, true, true),
-            entry_lo(0x01C0_0000, UCA, true, true, true),
-        ),
-        // 10: I/O + VU0/VU1 (1000_0000h..11FF_FFFFh)
-        (
-            MASK_16MB,
-            0x1000_0000,
-            entry_lo(0x1000_0000, UNCACHED, true, true, true),
-            entry_lo(0x1100_0000, UNCACHED, true, true, true),
-        ),
-        // 11: GS privileged registers (1200_0000h..13FF_FFFFh)
-        (
-            MASK_16MB,
-            0x1200_0000,
-            entry_lo(0x1200_0000, UNCACHED, true, true, true),
-            entry_lo(0x1300_0000, UNCACHED, true, true, true),
-        ),
-        // 12: IOP RAM (1C00_0000h..1DFF_FFFFh)
-        (
-            MASK_16MB,
-            0x1C00_0000,
-            entry_lo(0x1C00_0000, UNCACHED, true, true, true),
-            entry_lo(0x1D00_0000, UNCACHED, true, true, true),
-        ),
-        // 13: BIOS ROM window (1E00_0000h..1FFF_FFFFh)
-        (
-            MASK_16MB,
-            0x1E00_0000,
-            entry_lo(0x1E00_0000, UNCACHED, true, true, true),
-            entry_lo(0x1F00_0000, UNCACHED, true, true, true),
-        ),
-    ];
-
-    for (idx, &(mask, vpn2, lo0, lo1)) in tlb_entries.iter().enumerate() {
-        emit_tlb_entry(&mut a, idx as u32, mask, vpn2, lo0, lo1);
+    for &(idx, mask, vpn2, lo0, lo1) in &EE_BOOT_TLB_ENTRIES {
+        emit_tlb_entry(&mut a, idx, mask, vpn2, lo0, lo1);
     }
-    a.li32(reg::T0, tlb_entries.len() as u32);
+    a.li32(reg::T0, EE_BOOT_TLB_WIRED);
     a.mtc0(reg::T0, cop0::WIRED);
 
     // Install idle thread stub (`EENULL`: `beq $zero, $zero, -1; nop`) at
@@ -623,25 +670,41 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.sll(reg::T0, reg::S2, 5);
     a.li32(reg::T1, EE_INTC_NODES_ADDR);
     a.addu(reg::T0, reg::T1, reg::T0);
+    a.lw(reg::T1, reg::T0, HNODE_ID);
+    a.beq(reg::T1, reg::ZERO, int0_next);
+    a.nop();
     a.lw(reg::S3, reg::T0, HNODE_NEXT);
     a.lw(reg::T9, reg::T0, HNODE_HANDLER);
     a.lw(reg::A1, reg::T0, HNODE_ARG);
     a.mov(reg::A0, reg::S1); // cause
     a.mov(reg::A2, reg::T9); // handler addr
+    // Reserve 0($sp)..12($sp) as the 16-byte MIPS ABI argument save area.
     a.addiu(reg::SP, reg::SP, -32);
-    a.sw(reg::S0, reg::SP, 0);
-    a.sw(reg::S1, reg::SP, 4);
-    a.sw(reg::S2, reg::SP, 8);
-    a.sw(reg::S3, reg::SP, 12);
+    a.sw(reg::S0, reg::SP, 16);
+    a.sw(reg::S1, reg::SP, 20);
+    a.sw(reg::S2, reg::SP, 24);
+    a.sw(reg::S3, reg::SP, 28);
     a.jalr(reg::RA, reg::T9);
     a.nop();
-    a.lw(reg::S0, reg::SP, 0);
-    a.lw(reg::S1, reg::SP, 4);
-    a.lw(reg::S2, reg::SP, 8);
-    a.lw(reg::S3, reg::SP, 12);
+    a.lw(reg::S0, reg::SP, 16);
+    a.lw(reg::S1, reg::SP, 20);
+    a.lw(reg::S2, reg::SP, 24);
+    a.lw(reg::S3, reg::SP, 28);
     a.addiu(reg::SP, reg::SP, 32);
-    a.beq(reg::V0, reg::ZERO, int0_next); // stop chain if handler returns 0
+    // Stop chain only on a negative 32-bit int return (`< 0`); returning `0`
+    // or positive continues to the next handler (`ps2autotests` `intc_order`).
+    a.sll(reg::V0, reg::V0, 0);
+    a.bltz(reg::V0, int0_next);
     a.nop();
+    a.sll(reg::T0, reg::S2, 5);
+    a.li32(reg::T1, EE_INTC_NODES_ADDR);
+    a.addu(reg::T0, reg::T1, reg::T0);
+    a.lw(reg::T1, reg::T0, HNODE_ID);
+    let int0_use_saved = a.new_label();
+    a.beq(reg::T1, reg::ZERO, int0_use_saved);
+    a.nop();
+    a.lw(reg::S3, reg::T0, HNODE_NEXT);
+    a.bind(int0_use_saved);
     a.mov(reg::S2, reg::S3);
     a.beq(reg::ZERO, reg::ZERO, int0_chain);
     a.nop();
@@ -685,25 +748,41 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.sll(reg::T0, reg::S2, 5);
     a.li32(reg::T1, EE_DMAC_NODES_ADDR);
     a.addu(reg::T0, reg::T1, reg::T0);
+    a.lw(reg::T1, reg::T0, HNODE_ID);
+    a.beq(reg::T1, reg::ZERO, int1_next);
+    a.nop();
     a.lw(reg::S3, reg::T0, HNODE_NEXT);
     a.lw(reg::T9, reg::T0, HNODE_HANDLER);
     a.lw(reg::A1, reg::T0, HNODE_ARG);
     a.mov(reg::A0, reg::S1); // channel
     a.mov(reg::A2, reg::T9); // handler addr
+    // Reserve 0($sp)..12($sp) as the 16-byte MIPS ABI argument save area.
     a.addiu(reg::SP, reg::SP, -32);
-    a.sw(reg::S0, reg::SP, 0);
-    a.sw(reg::S1, reg::SP, 4);
-    a.sw(reg::S2, reg::SP, 8);
-    a.sw(reg::S3, reg::SP, 12);
+    a.sw(reg::S0, reg::SP, 16);
+    a.sw(reg::S1, reg::SP, 20);
+    a.sw(reg::S2, reg::SP, 24);
+    a.sw(reg::S3, reg::SP, 28);
     a.jalr(reg::RA, reg::T9);
     a.nop();
-    a.lw(reg::S0, reg::SP, 0);
-    a.lw(reg::S1, reg::SP, 4);
-    a.lw(reg::S2, reg::SP, 8);
-    a.lw(reg::S3, reg::SP, 12);
+    a.lw(reg::S0, reg::SP, 16);
+    a.lw(reg::S1, reg::SP, 20);
+    a.lw(reg::S2, reg::SP, 24);
+    a.lw(reg::S3, reg::SP, 28);
     a.addiu(reg::SP, reg::SP, 32);
-    a.beq(reg::V0, reg::ZERO, int1_next); // stop chain if handler returns 0
+    // Stop chain only on a negative 32-bit int return (`< 0`); returning `0`
+    // or positive continues to the next handler (`ps2autotests` `dmac_order`).
+    a.sll(reg::V0, reg::V0, 0);
+    a.bltz(reg::V0, int1_next);
     a.nop();
+    a.sll(reg::T0, reg::S2, 5);
+    a.li32(reg::T1, EE_DMAC_NODES_ADDR);
+    a.addu(reg::T0, reg::T1, reg::T0);
+    a.lw(reg::T1, reg::T0, HNODE_ID);
+    let int1_use_saved = a.new_label();
+    a.beq(reg::T1, reg::ZERO, int1_use_saved);
+    a.nop();
+    a.lw(reg::S3, reg::T0, HNODE_NEXT);
+    a.bind(int1_use_saved);
     a.mov(reg::S2, reg::S3);
     a.beq(reg::ZERO, reg::ZERO, int1_chain);
     a.nop();

@@ -463,6 +463,116 @@ mod tests {
     }
 
     #[test]
+    fn boot_tlb_layout_survives_index_0_and_index_1_overwrites() {
+        assert_eq!(ee_kernel::EE_BOOT_TLB_SCRATCHPAD_INDEX, 0);
+        assert_eq!(ee_kernel::EE_BOOT_TLB_CACHED_RAM_INDEX, 34);
+        assert_eq!(ee_kernel::EE_BOOT_TLB_WIRED, 47);
+
+        #[derive(Clone, Copy)]
+        struct Slot {
+            mask12: u32,
+            vpn2: u32,
+            lo0: u32,
+            lo1: u32,
+        }
+
+        // Seed 48 slots with unreachable `kseg0` VPN2s, matching EE boot clear.
+        let mut tlb = [Slot { mask12: 0, vpn2: 0, lo0: 0, lo1: 0 }; 48];
+        for (i, slot) in tlb.iter_mut().enumerate() {
+            slot.vpn2 = (0x8000_0000u32 >> 13) + i as u32;
+        }
+
+        let mut used = [false; 48];
+        for &(idx, mask12, vpn2_addr, lo0, lo1) in &ee_kernel::EE_BOOT_TLB_ENTRIES {
+            let i = idx as usize;
+            assert!(i < 48, "boot TLB index {idx} out of range");
+            assert!(
+                idx < ee_kernel::EE_BOOT_TLB_WIRED,
+                "boot TLB index {idx} must be protected below Wired"
+            );
+            assert!(!used[i], "duplicate boot TLB index {idx}");
+            assert!(
+                idx == 0 || idx >= ee_kernel::EE_BOOT_TLB_CACHED_RAM_INDEX,
+                "boot TLB index {idx} must not occupy reserved indices 1..34"
+            );
+            used[i] = true;
+            tlb[i] = Slot { mask12, vpn2: (vpn2_addr >> 13) & !mask12, lo0, lo1 };
+        }
+
+        // Simulate both observed `ps2autotests` shutdown `InitTLB` `SYSCALL 56h`
+        // overwrites at index 0 (Scratchpad) and index 1 (`FFFF_8000h`).
+        tlb[0] = Slot { mask12: 0, vpn2: 0x7000_0000u32 >> 13, lo0: 0x8000_0007, lo1: 0 };
+        tlb[1] =
+            Slot { mask12: 0x003, vpn2: (0xFFFF_8000u32 >> 13) & !0x003, lo0: 0x1E1F, lo1: 0x1F1F };
+
+        let lookup = |vaddr: u32| -> Option<(usize, u32)> {
+            let va_vpn2 = vaddr >> 13;
+            for (i, slot) in tlb.iter().enumerate() {
+                if (va_vpn2 & !slot.mask12) == slot.vpn2 {
+                    let page_shift = 12 + slot.mask12.count_ones();
+                    let odd = ((vaddr >> page_shift) & 1) != 0;
+                    let lo = if odd { slot.lo1 } else { slot.lo0 };
+                    return Some((i, lo));
+                }
+            }
+            None
+        };
+
+        // Scratchpad at index 0 (`EntryLo0.S = 1`, `V = 1`) and `FFFF_8000h` at index 1.
+        let (sp_idx, sp_lo) = lookup(0x7000_0000).expect("scratchpad mapped");
+        assert_eq!(sp_idx, 0);
+        assert_ne!(sp_lo & (1 << 31), 0);
+        assert_ne!(sp_lo & 0x2, 0);
+
+        let (k3_idx, k3_lo) = lookup(0xFFFF_8000).expect("kseg3 FFFF_8000h mapped");
+        assert_eq!(k3_idx, 1);
+        assert_eq!((k3_lo >> 6) & 0xF_FFFF, 0x78);
+
+        // Cached main RAM, uncached main RAM, UCA, I/O, GS, IOP, and ROM survive intact.
+        for (vaddr, expected_idx) in [
+            (0x0010_0000u32, 34usize),
+            (0x01FF_FF00, 34),
+            (0x2010_0000, 35),
+            (0x3010_0000, 36),
+            (0x31FF_FFF0, 42),
+            (0x1000_F000, 43),
+            (0x1200_1000, 44),
+            (0x1C00_0000, 45),
+            (0x1FC0_0000, 46),
+        ] {
+            let (hit_idx, lo) = lookup(vaddr).unwrap_or_else(|| panic!("0x{vaddr:08X} unmapped"));
+            assert_eq!(hit_idx, expected_idx, "0x{vaddr:08X} hit wrong TLB index");
+            assert_ne!(lo & 0x2, 0, "0x{vaddr:08X} must have Valid bit set");
+        }
+        // `3000_0000h` (first 1 MB of UCA) remains invalid (`V = 0`).
+        let (uca0_idx, uca0_lo) = lookup(0x3000_0000).expect("3000_0000h matches UCA entry");
+        assert_eq!(uca0_idx, 36);
+        assert_eq!(uca0_lo & 0x2, 0);
+    }
+
+    #[test]
+    fn ee_kernel_p1_irq_return_check_and_thread_status_fields_present() {
+        let bios = build();
+        let bytes = &bios.ee_kernel.image;
+        let words: Vec<u32> =
+            bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+
+        // Both INTC (`INT0`) and DMAC (`INT1`) chains sign-extend `$v0` (`sll $v0, $v0, 0`)
+        // and stop only on negative return (`bltz $v0, target`).
+        let neg_stop_pairs = words
+            .windows(2)
+            .filter(|w| w[0] == 0x0002_1000 && (w[1] & 0xFFFF_0000) == 0x0440_0000)
+            .count();
+        assert_eq!(neg_stop_pairs, 2, "expected INTC and DMAC negative-return chain stop checks");
+
+        // `ReferThreadStatus` (`30h`) writes `wait_type` (`0x24`), `sema_id` (`0x28`),
+        // and `wakeup_count` (`0x2C`) via `sw $t3, off($a1)`.
+        assert!(words.contains(&0xACAB_0024), "missing ReferThreadStatus wait_type store");
+        assert!(words.contains(&0xACAB_0028), "missing ReferThreadStatus sema_id store");
+        assert!(words.contains(&0xACAB_002C), "missing ReferThreadStatus wakeup_count store");
+    }
+
+    #[test]
     fn sifcmd_exports_17h_and_fileio_links_ioman_write_and_get_other_data() {
         let mut ram = vec![0u8; iop_state::IOP_RAM_SIZE as usize];
         let rd32 =

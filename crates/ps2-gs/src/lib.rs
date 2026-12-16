@@ -10,8 +10,10 @@
 //! [`ps2_types::irq::IopIrq`]).
 //!
 //! All documented register addresses, formats, and formulas come from ps2tek
-//! at the commit named in `docs/hw/README.md`. Items ps2tek omits (the GS's
-//! own clock, `CSR`/`IMR`/`SIGLBLID` and PCRTC register bit layouts, intra-page
+//! at the commit named in `docs/hw/README.md`, with `SIGNAL`/`LABEL` masked
+//! `SIGLBLID` updates and `CSR[SIGNAL]` write-1-to-clear behavior verified
+//! against `ps2autotests` (`97469ff`). Items not yet settled (the GS's own
+//! clock, remaining `CSR`/`IMR` and PCRTC register bit layouts, intra-page
 //! VRAM and CSM1 CLUT swizzle tables, and `CLAMP`/`TEXA`/`DIMX`/`DTHE`/`PABE`/
 //! `FBA`/`SCANMSK` bit layouts) remain listed in `docs/hw/gs.md`.
 #![forbid(unsafe_code)]
@@ -40,6 +42,13 @@ use texture::ClutCache;
 pub const SECTION: [u8; 4] = *b"GS  ";
 /// The savestate section's version.
 pub const VERSION: u32 = 1;
+
+/// `GS_CSR` bit 0 (`SIGNAL`): set on internal `SIGNAL` (`60h`) write, cleared
+/// by writing `1` (`ps2autotests` `97469ff`, `gs/signal.elf`).
+pub const CSR_SIGNAL: u64 = 1 << 0;
+/// `GS_IMR` bit 8 (`SIGMSK`): when `0`, a `SIGNAL` event raises `EeIrq::Gs`;
+/// when `1`, it is masked (provisional; other `IMR` bits await tests).
+pub const IMR_SIGMSK: u64 = 1 << 8;
 
 /// A privileged register, in the order of their offsets (ps2tek, "I/O Maps").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -191,11 +200,13 @@ pub struct Gs {
     pub colclamp: u64,
     /// `49h` `PABE`.
     pub pabe: u64,
-    /// `60h` `SIGNAL` (event/IRQ bit layout in `CSR`/`IMR` not in ps2tek).
+    /// `60h` `SIGNAL` (low 32 bits = ID, high 32 bits = mask; updates
+    /// `SIGLBLID[31:0]` and sets `CSR[SIGNAL]`, `ps2autotests` `gs/signal.elf`).
     pub signal_reg: u64,
     /// `61h` `FINISH` (event/IRQ bit layout in `CSR`/`IMR` not in ps2tek).
     pub finish_reg: u64,
-    /// `62h` `LABEL` (event/IRQ bit layout in `CSR`/`IMR` not in ps2tek).
+    /// `62h` `LABEL` (low 32 bits = ID, high 32 bits = mask; updates
+    /// `SIGLBLID[63:32]`, `ps2autotests` `gs/label.elf`).
     pub label_reg: u64,
     /// Drawing contexts 1 (`[0]`) and 2 (`[1]`).
     pub contexts: [Context; 2],
@@ -482,9 +493,24 @@ impl Gs {
         }
     }
 
-    fn write_priv64(&mut self, offset: u32, value: u64) {
-        if let Some(r) = Privileged::from_offset(offset) {
-            self.privileged[r as usize] = value;
+    fn write_priv_masked(&mut self, offset: u32, written: u64, byte_mask: u64) {
+        let Some(r) = Privileged::from_offset(offset) else {
+            return;
+        };
+        let idx = r as usize;
+        let old = self.privileged[idx];
+        match r {
+            Privileged::Csr => {
+                // `CSR[SIGNAL]` (bit 0) is write-1-to-clear (`ps2autotests`
+                // `97469ff`, `gs/signal.elf`).
+                let w1c = CSR_SIGNAL & byte_mask;
+                let after_clear = old & !(written & w1c);
+                let non_w1c = byte_mask & !CSR_SIGNAL;
+                self.privileged[idx] = (after_clear & !non_w1c) | (written & non_w1c);
+            }
+            _ => {
+                self.privileged[idx] = (old & !byte_mask) | (written & byte_mask);
+            }
         }
     }
 }
@@ -571,9 +597,38 @@ impl GsInput for Gs {
                 transfer::start_transfer(&mut self.vram, &mut self.transfer, (value & 0x3) as u8);
             }
             reg::HWREG => transfer::write_hwreg(&mut self.vram, &mut self.transfer, value),
-            reg::SIGNAL => self.signal_reg = value,
+            reg::SIGNAL => {
+                // `ps2autotests` (`97469ff`, `gs/signal.elf`): masked update of
+                // `SIGLBLID[31:0]` using `id = value[31:0]` and `mask = value[63:32]`,
+                // setting `CSR[SIGNAL]` (bit 0) and raising `EeIrq::Gs` if unmasked.
+                self.signal_reg = value;
+                let id = value as u32;
+                let mask = (value >> 32) as u32;
+                let siglbl = self.privileged[Privileged::Siglblid as usize];
+                let old_id = siglbl as u32;
+                let new_id = (old_id & !mask) | (id & mask);
+                self.privileged[Privileged::Siglblid as usize] =
+                    (siglbl & 0xFFFF_FFFF_0000_0000) | u64::from(new_id);
+                self.privileged[Privileged::Csr as usize] |= CSR_SIGNAL;
+                if (self.privileged[Privileged::Imr as usize] & IMR_SIGMSK) == 0 {
+                    let mut ee = Lines(self.ee_irqs);
+                    ee.raise_ee(EeIrq::Gs);
+                    self.ee_irqs = ee.0;
+                }
+            }
             reg::FINISH => self.finish_reg = value,
-            reg::LABEL => self.label_reg = value,
+            reg::LABEL => {
+                // `ps2autotests` (`97469ff`, `gs/label.elf`): masked update of
+                // `SIGLBLID[63:32]` using `lbl = value[31:0]` and `mask = value[63:32]`.
+                self.label_reg = value;
+                let lbl = value as u32;
+                let mask = (value >> 32) as u32;
+                let siglbl = self.privileged[Privileged::Siglblid as usize];
+                let old_lbl = (siglbl >> 32) as u32;
+                let new_lbl = (old_lbl & !mask) | (lbl & mask);
+                self.privileged[Privileged::Siglblid as usize] =
+                    (siglbl & 0x0000_0000_FFFF_FFFF) | (u64::from(new_lbl) << 32);
+            }
             _ => {}
         }
     }
@@ -673,39 +728,33 @@ impl Device for Gs {
     fn write8(&mut self, offset: u32, value: u8, now: Cycle) -> Cost {
         self.catch_up(now);
         let shift = (offset & 7) * 8;
-        let old = self.read_priv64(offset);
-        let updated = (old & !(0xFFu64 << shift)) | (u64::from(value) << shift);
-        self.write_priv64(offset, updated);
+        self.write_priv_masked(offset, u64::from(value) << shift, 0xFFu64 << shift);
         0
     }
 
     fn write16(&mut self, offset: u32, value: u16, now: Cycle) -> Cost {
         self.catch_up(now);
         let shift = (offset & 6) * 8;
-        let old = self.read_priv64(offset);
-        let updated = (old & !(0xFFFFu64 << shift)) | (u64::from(value) << shift);
-        self.write_priv64(offset, updated);
+        self.write_priv_masked(offset, u64::from(value) << shift, 0xFFFFu64 << shift);
         0
     }
 
     fn write32(&mut self, offset: u32, value: u32, now: Cycle) -> Cost {
         self.catch_up(now);
         let shift = (offset & 4) * 8;
-        let old = self.read_priv64(offset);
-        let updated = (old & !(0xFFFF_FFFFu64 << shift)) | (u64::from(value) << shift);
-        self.write_priv64(offset, updated);
+        self.write_priv_masked(offset, u64::from(value) << shift, 0xFFFF_FFFFu64 << shift);
         0
     }
 
     fn write64(&mut self, offset: u32, value: u64, now: Cycle) -> Cost {
         self.catch_up(now);
-        self.write_priv64(offset, value);
+        self.write_priv_masked(offset, value, u64::MAX);
         0
     }
 
     fn write128(&mut self, offset: u32, value: u128, now: Cycle) -> Cost {
         self.catch_up(now);
-        self.write_priv64(offset, value as u64);
+        self.write_priv_masked(offset, value as u64, u64::MAX);
         0
     }
 }
@@ -1263,5 +1312,55 @@ mod tests {
         assert_eq!(loaded.transfer.carry_len, 2);
         assert_eq!(loaded.prmodecont, 1);
         assert_eq!(loaded.colclamp, 1);
+    }
+
+    #[test]
+    fn signal_and_label_update_siglblid_masked_and_csr_signal_is_w1c() {
+        // Source: `ps2autotests` (`97469ff`), `gs/label.elf` and `gs/signal.elf`.
+        let mut gs = Gs::new();
+
+        // 1. LABEL masked set and clear on SIGLBLID[63:32], preserving SIGLBLID[31:0].
+        gs.write64(Privileged::Siglblid.offset(), 0x0000_0000_7654_3210, 1);
+        gs.write_reg(reg::LABEL, (0x0000_00F0u64 << 32) | 0xFFFF_FFFF, 2);
+        assert_eq!(gs.read64(Privileged::Siglblid.offset(), 3).0, 0x0000_00F0_7654_3210);
+        assert_eq!(gs.read64(Privileged::Csr.offset(), 3).0 & CSR_SIGNAL, 0);
+        assert_eq!(gs.take_ee_irqs(), 0);
+
+        gs.write64(Privileged::Siglblid.offset(), 0x3333_3333_3333_3333, 4);
+        gs.write_reg(reg::LABEL, 0x0000_00F0u64 << 32, 5);
+        assert_eq!(gs.read64(Privileged::Siglblid.offset(), 6).0, 0x3333_3303_3333_3333);
+
+        // 2. SIGNAL masked set on SIGLBLID[31:0], sets CSR[SIGNAL], raises EeIrq::Gs when unmasked.
+        gs.write64(Privileged::Siglblid.offset(), 0x7654_3210_0000_0000, 7);
+        gs.write_reg(reg::SIGNAL, (0x0000_00F0u64 << 32) | 0xFFFF_FFFF, 8);
+        assert_eq!(gs.read64(Privileged::Siglblid.offset(), 9).0, 0x7654_3210_0000_00F0);
+        assert_eq!(gs.read64(Privileged::Csr.offset(), 9).0 & CSR_SIGNAL, 1);
+        assert_eq!(gs.take_ee_irqs(), 1 << (EeIrq::Gs as u32));
+
+        // 3. CSR[SIGNAL] is write-1-to-clear; writing 0 or upper 32 bits preserves it.
+        gs.write64(Privileged::Csr.offset(), 0, 10);
+        assert_eq!(gs.read64(Privileged::Csr.offset(), 10).0 & CSR_SIGNAL, 1);
+        gs.write32(Privileged::Csr.offset() + 4, 0, 11);
+        assert_eq!(gs.read64(Privileged::Csr.offset(), 11).0 & CSR_SIGNAL, 1);
+        gs.write32(Privileged::Csr.offset(), 1, 12);
+        assert_eq!(gs.read64(Privileged::Csr.offset(), 12).0 & CSR_SIGNAL, 0);
+
+        // 4. SIGNAL masked clear with IMR[SIGMSK] set suppresses EeIrq::Gs while still setting CSR.
+        gs.write64(Privileged::Imr.offset(), IMR_SIGMSK, 13);
+        gs.write64(Privileged::Siglblid.offset(), 0x3333_3333_3333_3333, 14);
+        gs.write_reg(reg::SIGNAL, 0x0000_00F0u64 << 32, 15);
+        assert_eq!(gs.read64(Privileged::Siglblid.offset(), 16).0, 0x3333_3333_3333_3303);
+        assert_eq!(gs.read64(Privileged::Csr.offset(), 16).0 & CSR_SIGNAL, 1);
+        assert_eq!(gs.take_ee_irqs(), 0);
+
+        // 5. Mutated savestate round-trip preserves CSR, IMR, SIGLBLID, SIGNAL, and LABEL.
+        let mut save_io = StateIo::save();
+        gs.state_section(&mut save_io);
+        let bytes = save_io.into_bytes();
+        let mut loaded = Gs::default();
+        let mut load_io = StateIo::load(bytes);
+        loaded.state_section(&mut load_io);
+        assert_eq!(load_io.failed(), None);
+        assert_eq!(loaded, gs);
     }
 }

@@ -12,6 +12,7 @@
 //! be left alone until somebody looks.
 
 use crate::Cycle;
+use crate::cop2::Cop2Outcome;
 
 /// What an access costs, in EE cycles, on top of the instruction that made it.
 ///
@@ -60,4 +61,19 @@ pub trait EeBus: Device {
     /// The scratchpad's bytes, with every DMA transfer that could change them
     /// done up to `now`.
     fn scratchpad(&mut self, now: Cycle) -> &mut [u8];
+
+    /// Executes one EE COP2 instruction (`opcode == 0x12`) against VU0 in
+    /// macro mode. Standalone bus implementations without VU0 default to a
+    /// no-op completion.
+    fn exec_cop2(&mut self, _word: u32, _rt_value: [u32; 4], _now: Cycle) -> Cop2Outcome {
+        Cop2Outcome::Completed
+    }
+
+    /// Writes a 128-bit quadword loaded by `LQC2` into VU0 `vf[ft]`.
+    fn lqc2(&mut self, _ft: u8, _value: [u32; 4], _now: Cycle) {}
+
+    /// Reads a 128-bit quadword from VU0 `vf[ft]` for `SQC2`.
+    fn sqc2(&mut self, _ft: u8, _now: Cycle) -> [u32; 4] {
+        [0; 4]
+    }
 }
