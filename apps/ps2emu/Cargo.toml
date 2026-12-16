@@ -1,0 +1,30 @@
+[package]
+name = "ps2emu"
+description = "PlayStation 2 emulator standalone app and forge-app live core adapter."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["activity"]
+# Exports `android_main` for standalone Android NativeActivity builds.
+# Disabled when embedded inside another library (such as `apps/ps2emu-core` or a multi-core frontend).
+activity = []
+
+[dependencies]
+forge-app.workspace = true
+forge-c.workspace = true
+forge-disc.workspace = true
+ps2-bios.workspace = true
+ps2-core.workspace = true
+ps2-gs.workspace = true
+ps2-sio2.workspace = true
+ps2-spu2.workspace = true
+ps2-types.workspace = true

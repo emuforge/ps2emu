@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ps2emu
+Comment=PlayStation 2 emulator
+Exec=ps2emu %f
+Icon=ps2emu
+Categories=Game;Emulator;
+Terminal=false
+StartupWMClass=ps2emu

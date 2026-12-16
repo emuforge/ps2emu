@@ -12,23 +12,23 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 
 | Feature | State |
 |---|---|
-| One binary with standard wrapping: standalone, `--core` and the C API (`forge-c`) | planned |
-| libretro | planned, through forge's adapter for live cores (Vulkan through the front end's device; no rewind, run-ahead or netplay) |
+| One binary with standard wrapping: standalone, `--core` and the C API (`forge-c`) | done |
+| libretro | planned, through forge's adapter for live cores (no libretro dual-export; live core uses `forge-c`) |
 | WebAssembly | to be decided by the owner after the interpreters are measured: the interpreters only, if they are fast enough to be useful |
-| A game from its file on the command line, and the base's options | planned |
-| The menu overlay, from forge: pause, savestates, controls, settings, reset and quit | planned |
-| Window and fullscreen, aspect ratio (4:3 and 16:9 as the game sets the output), integer scaling, VSync, frame rate on screen, screenshots | planned |
-| Sound and volume | planned |
-| Gamepads on every port, plugged in at any time, and the keyboard | planned |
-| Standard button mapping, with every control able to be mapped again | planned |
-| The console's own saves: memory cards | planned |
-| Ten savestate slots for each game, with pictures, and starting from a state | planned |
-| Settings kept between runs, and changed while a game runs where the console allows it | planned |
+| A game from its file on the command line, and the base's options | done |
+| The menu overlay, from forge: pause, savestates, controls, settings, reset and quit | done |
+| Window and fullscreen, aspect ratio (4:3 and 16:9 as the game sets the output), integer scaling, VSync, frame rate on screen, screenshots | done |
+| Sound and volume | done (SPU2 AutoDMA and volume wired; per-voice synthesis planned) |
+| Gamepads on every port, plugged in at any time, and the keyboard | done |
+| Standard button mapping, with every control able to be mapped again | done |
+| The console's own saves: memory cards | done (`cards/port1.sav` and `cards/port2.sav`, preserved across savestates) |
+| Ten savestate slots for each game, with pictures, and starting from a state | done |
+| Settings kept between runs, and changed while a game runs where the console allows it | done |
 | Rewind and fast forward | not for this console: a live core has no replay standard |
 | Render scale, antialiasing (FXAA) and anisotropic filtering (the console draws in 3D) | planned, after the exact 1x software renderer |
-| Rumble, with a setting to turn it off | planned (the DualShock 2's two motors) |
-| The drive's own speed, or fast loading | planned |
-| A choice of ways to run the CPUs, and `--cpu` (interpreter, then recompilers for the EE and VUs) | planned |
+| Rumble, with a setting to turn it off | done (the DualShock 2's two motors; pauses while menu is open) |
+| The drive's own speed, or fast loading | done (setting wired in `ps2emu`; CDVD fast-timing override planned) |
+| A choice of ways to run the CPUs, and `--cpu` (interpreter, then recompilers for the EE and VUs) | done for `Interpreter`; EE and VU recompilers planned |
 | Asking the host for its performance profile | planned |
 | A widescreen setting of the console's own | not for this console: the console has none; games that offer 16:9 set it themselves |
 
@@ -36,21 +36,21 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 
 | Hardware | State |
 |---|---|
-| Disc images: ISO (DVD), BIN with CUE (CD), and CHD, through `forge-disc` | planned; DVD support is added to `forge-disc` |
-| ELF programs, started without a disc | planned |
-| Each region (NTSC-J, NTSC-U/C, PAL), and 50 Hz and 60 Hz output | planned |
-| The Emotion Engine (R5900 with its FPU), VU0 and VU1, the VIFs, the GIF, the DMAC, the IPU, timers and interrupts | planned |
-| The Graphics Synthesizer and its CRT controller (interlaced and progressive output) | planned |
-| The I/O processor, its DMA, timers and interrupts, and the SIF between the two processors | planned |
-| The SPU2 (two sound cores) | planned |
-| The CDVD drive: CD and DVD, single and dual layer | planned |
-| DualShock 2, with its analog sticks, pressure-sensitive buttons and two motors, on both ports | planned |
-| Memory cards (8 MB, the console's own size), one in each slot | planned |
-| Multitap, for up to eight controllers | planned |
+| Disc images: ISO (DVD), BIN with CUE (CD), and CHD, through `forge-disc` | done (including ISO 9660 and UDF filesystem readers) |
+| ELF programs, started without a disc | done |
+| Each region (NTSC-J, NTSC-U/C, PAL), and 50 Hz and 60 Hz output | done |
+| The Emotion Engine (R5900 with its FPU), VU0 and VU1, the VIFs, the GIF, the DMAC, the IPU, timers and interrupts | done for EE, bus/DMAC/INTC/timers, and GIF; VU/VIF/IPU core paths done, remaining micro/UNPACK/MPEG-2 decode planned |
+| The Graphics Synthesizer and its CRT controller (interlaced and progressive output) | done (exact 1x software renderer; intra-page swizzle planned) |
+| The I/O processor, its DMA, timers and interrupts, and the SIF between the two processors | done |
+| The SPU2 (two sound cores) | planned (register map, 2 MB RAM, normal DMA and AutoDMA done; per-voice ADPCM/ADSR/reverb planned) |
+| The CDVD drive: CD and DVD, single and dual layer | done |
+| DualShock 2, with its analog sticks, pressure-sensitive buttons and two motors, on both ports | done |
+| Memory cards (8 MB, the console's own size), one in each slot | done |
+| Multitap, for up to eight controllers | planned (scaffold in `ps2-sio2`; subcommands not known) |
 | GunCon 2 light gun, best effort | to be decided |
-| USB devices (wheels, keyboard, and others that games use) | to be surveyed |
-| The network adapter and hard disk (DEV9) | to be surveyed |
-| Our own BIOS, `ps2-bios`: the EE kernel, the I/O processor's kernel and the `rom0:` modules | planned |
+| USB devices (wheels, keyboard, and others that games use) | to be decided |
+| The network adapter and hard disk (DEV9) | to be decided |
+| Our own BIOS, `ps2-bios`: the EE kernel, the I/O processor's kernel and the `rom0:` modules | planned (Stage 1 boot and 18 EE syscalls done; Stages 2 and 3 planned) |
 
 ## Extras
 

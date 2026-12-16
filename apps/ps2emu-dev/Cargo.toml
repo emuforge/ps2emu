@@ -21,6 +21,6 @@ firmware = ["dep:forge-firmware", "dep:ps2-bios"]
 
 [dependencies]
 ps2-types.workspace = true
-ps2emu-core.workspace = true
+ps2-core.workspace = true
 ps2-bios = { workspace = true, optional = true }
 forge-firmware = { workspace = true, optional = true }

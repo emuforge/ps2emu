@@ -16,8 +16,10 @@
 
 pub mod elf;
 pub mod frame;
+pub mod identify;
 
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use forge_state::{StateIo, state_struct};
 use ps2_bus::DmaPeers;
@@ -135,7 +137,27 @@ pub struct Machine {
     pub cdvd: ps2_cdvd::Cdvd,
     /// SIO2.
     pub sio2: ps2_sio2::Sio2,
+    /// Attached optical disc image backing CDVD sector reads (excluded from savestates).
+    disc: Option<DiscHandle>,
 }
+
+/// Shared handle to an attached [`forge_disc::Disc`] kept outside savestates.
+#[derive(Clone)]
+struct DiscHandle(Arc<Mutex<forge_disc::Disc>>);
+
+impl fmt::Debug for DiscHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DiscHandle(..)")
+    }
+}
+
+impl PartialEq for DiscHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for DiscHandle {}
 
 impl Default for Machine {
     fn default() -> Self {
@@ -160,13 +182,31 @@ impl Default for Machine {
             spu2: ps2_spu2::Spu2::default(),
             cdvd: ps2_cdvd::Cdvd::default(),
             sio2: ps2_sio2::Sio2::default(),
+            disc: None,
         }
     }
 }
 
 state_struct!(
     Machine { now, slice_cycles, iop_active, vu0_micro_active, vu1_micro_active }
-    skip { deadline, frame_clock, headless, ee, bus, vus, vifs, gif, gs, ipu, sif, iop, spu2, cdvd, sio2 }
+    skip {
+        deadline,
+        frame_clock,
+        headless,
+        ee,
+        bus,
+        vus,
+        vifs,
+        gif,
+        gs,
+        ipu,
+        sif,
+        iop,
+        spu2,
+        cdvd,
+        sio2,
+        disc,
+    }
 );
 
 /// Internal EE DMA peer router wiring `ps2-bus`'s DMAC channels 0..=7 to the
@@ -273,9 +313,75 @@ struct MachineIopPeripherals<'a, 'b> {
     rom: &'a [u8],
     sif: &'a mut ps2_sif::Sif,
     cdvd: &'a mut ps2_cdvd::Cdvd,
+    disc: Option<&'a DiscHandle>,
     spu2: &'a mut ps2_spu2::Spu2,
     sio2: &'a mut ps2_sio2::Sio2,
     on_read: Option<&'a mut (dyn FnMut(u32, u8) + 'b)>,
+}
+
+/// Fills `cdvd.sector_buf` from the attached [`forge_disc::Disc`] whenever a
+/// CDVD sector read finishes, leaving the deterministic zero-filled fallback
+/// when no disc is attached or a sector cannot be read.
+fn fill_cdvd_sector(cdvd: &mut ps2_cdvd::Cdvd, disc: Option<&DiscHandle>) {
+    if !cdvd.needs_sector_fill {
+        return;
+    }
+    cdvd.needs_sector_fill = false;
+    let Some(handle) = disc else {
+        return;
+    };
+    let mut disc = handle.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let lba = cdvd.fill_sector_lba;
+    match cdvd.read_kind {
+        ps2_cdvd::ReadKind::Dvd => {
+            let mut frame = [0u8; forge_disc::DVD_DATA_FRAME];
+            if disc.read_dvd_frame(lba, &mut frame).is_ok() {
+                cdvd.sector_buf[..forge_disc::DVD_DATA_FRAME].copy_from_slice(&frame);
+                cdvd.sector_pos = 0;
+                cdvd.sector_len = forge_disc::DVD_DATA_FRAME as u16;
+            }
+        }
+        ps2_cdvd::ReadKind::Cd => {
+            let block = usize::from(cdvd.block_size);
+            match block {
+                forge_disc::DVD_SECTOR => {
+                    let mut user = [0u8; forge_disc::DVD_SECTOR];
+                    if disc.read_user_sector(lba, &mut user).is_ok() {
+                        cdvd.sector_buf[..forge_disc::DVD_SECTOR].copy_from_slice(&user);
+                        cdvd.sector_pos = 0;
+                        cdvd.sector_len = forge_disc::DVD_SECTOR as u16;
+                    }
+                }
+                2328 | 2340 => {
+                    let mut raw = [0u8; forge_disc::SECTOR];
+                    if disc.read(lba, &mut raw).is_ok() {
+                        let start = if block == 2340 { 12 } else { 24 };
+                        cdvd.sector_buf[..block].copy_from_slice(&raw[start..start + block]);
+                        cdvd.sector_pos = 0;
+                        cdvd.sector_len = block as u16;
+                    }
+                }
+                _ => {}
+            }
+        }
+        ps2_cdvd::ReadKind::None | ps2_cdvd::ReadKind::Toc => {}
+    }
+}
+
+/// Applies optical disc geometry metadata from `disc` to `cdvd`.
+fn apply_disc_metadata(cdvd: &mut ps2_cdvd::Cdvd, disc: &mut forge_disc::Disc) {
+    let kind = disc.kind();
+    let sectors = disc.sectors();
+    let layer_break = kind.layer_break().unwrap_or(0);
+    let is_dvd = kind.is_dvd();
+    let disc_type_code = match kind {
+        forge_disc::DiscKind::DvdSingleLayer | forge_disc::DiscKind::DvdDualLayer { .. } => {
+            let _ = forge_disc::udf::has_udf(disc);
+            ps2_cdvd::disc_type::PS2_DVD
+        }
+        forge_disc::DiscKind::Cd => ps2_cdvd::disc_type::PS2_CD,
+    };
+    cdvd.set_disc_metadata(disc_type_code, sectors, layer_break, is_dvd);
 }
 
 impl MachineIopPeripherals<'_, '_> {
@@ -294,7 +400,9 @@ impl IopPeripherals for MachineIopPeripherals<'_, '_> {
         if (ps2_sif::IOP_BASE..Self::SIF_END).contains(&phys_addr) {
             self.sif.iop_device().read8(phys_addr - ps2_sif::IOP_BASE, now).0
         } else if (ps2_cdvd::BASE..Self::CDVD_END).contains(&phys_addr) {
-            self.cdvd.read8(phys_addr - ps2_cdvd::BASE, now).0
+            let v = self.cdvd.read8(phys_addr - ps2_cdvd::BASE, now).0;
+            fill_cdvd_sector(self.cdvd, self.disc);
+            v
         } else if (ps2_sio2::BASE..Self::SIO2_END).contains(&phys_addr) {
             self.sio2.read8(phys_addr - ps2_sio2::BASE, now).0
         } else if (ps2_spu2::BASE..Self::SPU2_END).contains(&phys_addr) {
@@ -308,7 +416,9 @@ impl IopPeripherals for MachineIopPeripherals<'_, '_> {
         if (ps2_sif::IOP_BASE..Self::SIF_END).contains(&phys_addr) {
             self.sif.iop_device().read16(phys_addr - ps2_sif::IOP_BASE, now).0
         } else if (ps2_cdvd::BASE..Self::CDVD_END).contains(&phys_addr) {
-            self.cdvd.read16(phys_addr - ps2_cdvd::BASE, now).0
+            let v = self.cdvd.read16(phys_addr - ps2_cdvd::BASE, now).0;
+            fill_cdvd_sector(self.cdvd, self.disc);
+            v
         } else if (ps2_sio2::BASE..Self::SIO2_END).contains(&phys_addr) {
             self.sio2.read16(phys_addr - ps2_sio2::BASE, now).0
         } else if (ps2_spu2::BASE..Self::SPU2_END).contains(&phys_addr) {
@@ -322,7 +432,9 @@ impl IopPeripherals for MachineIopPeripherals<'_, '_> {
         if (ps2_sif::IOP_BASE..Self::SIF_END).contains(&phys_addr) {
             self.sif.iop_device().read32(phys_addr - ps2_sif::IOP_BASE, now).0
         } else if (ps2_cdvd::BASE..Self::CDVD_END).contains(&phys_addr) {
-            self.cdvd.read32(phys_addr - ps2_cdvd::BASE, now).0
+            let v = self.cdvd.read32(phys_addr - ps2_cdvd::BASE, now).0;
+            fill_cdvd_sector(self.cdvd, self.disc);
+            v
         } else if (ps2_sio2::BASE..Self::SIO2_END).contains(&phys_addr) {
             self.sio2.read32(phys_addr - ps2_sio2::BASE, now).0
         } else if (ps2_spu2::BASE..Self::SPU2_END).contains(&phys_addr) {
@@ -337,6 +449,7 @@ impl IopPeripherals for MachineIopPeripherals<'_, '_> {
             let _ = self.sif.iop_device().write8(phys_addr - ps2_sif::IOP_BASE, value, now);
         } else if (ps2_cdvd::BASE..Self::CDVD_END).contains(&phys_addr) {
             let _ = self.cdvd.write8(phys_addr - ps2_cdvd::BASE, value, now);
+            fill_cdvd_sector(self.cdvd, self.disc);
         } else if (ps2_sio2::BASE..Self::SIO2_END).contains(&phys_addr) {
             let _ = self.sio2.write8(phys_addr - ps2_sio2::BASE, value, now);
         } else if (ps2_spu2::BASE..Self::SPU2_END).contains(&phys_addr) {
@@ -349,6 +462,7 @@ impl IopPeripherals for MachineIopPeripherals<'_, '_> {
             let _ = self.sif.iop_device().write16(phys_addr - ps2_sif::IOP_BASE, value, now);
         } else if (ps2_cdvd::BASE..Self::CDVD_END).contains(&phys_addr) {
             let _ = self.cdvd.write16(phys_addr - ps2_cdvd::BASE, value, now);
+            fill_cdvd_sector(self.cdvd, self.disc);
         } else if (ps2_sio2::BASE..Self::SIO2_END).contains(&phys_addr) {
             let _ = self.sio2.write16(phys_addr - ps2_sio2::BASE, value, now);
         } else if (ps2_spu2::BASE..Self::SPU2_END).contains(&phys_addr) {
@@ -361,6 +475,7 @@ impl IopPeripherals for MachineIopPeripherals<'_, '_> {
             let _ = self.sif.iop_device().write32(phys_addr - ps2_sif::IOP_BASE, value, now);
         } else if (ps2_cdvd::BASE..Self::CDVD_END).contains(&phys_addr) {
             let _ = self.cdvd.write32(phys_addr - ps2_cdvd::BASE, value, now);
+            fill_cdvd_sector(self.cdvd, self.disc);
         } else if (ps2_sio2::BASE..Self::SIO2_END).contains(&phys_addr) {
             let _ = self.sio2.write32(phys_addr - ps2_sio2::BASE, value, now);
         } else if (ps2_spu2::BASE..Self::SPU2_END).contains(&phys_addr) {
@@ -393,7 +508,10 @@ impl IopPeripherals for MachineIopPeripherals<'_, '_> {
             IopChannel::Sif2 => {
                 self.sif.iop_dma(ps2_sif::Port::Sif2).transfer_words(dir, data, now)
             }
-            IopChannel::Cdvd => self.cdvd.transfer_words(dir, data, now),
+            IopChannel::Cdvd => {
+                fill_cdvd_sector(self.cdvd, self.disc);
+                self.cdvd.transfer_words(dir, data, now)
+            }
             IopChannel::Spu2Core0 => self.spu2.core_dma(0).transfer_words(dir, data, now),
             IopChannel::Spu2Core1 => self.spu2.core_dma(1).transfer_words(dir, data, now),
             IopChannel::Sif0 => {
@@ -623,6 +741,7 @@ pub struct BusView<'a> {
     pub cdvd: &'a mut ps2_cdvd::Cdvd,
     /// SIO2.
     pub sio2: &'a mut ps2_sio2::Sio2,
+    disc: Option<&'a DiscHandle>,
     deadline: &'a mut Deadline,
     slice_cycles: Cycle,
     iop_active: bool,
@@ -723,6 +842,7 @@ impl BusView<'_> {
                 rom: &self.bus.rom,
                 sif: self.sif,
                 cdvd: self.cdvd,
+                disc: self.disc,
                 spu2: self.spu2,
                 sio2: self.sio2,
                 on_read: None,
@@ -926,6 +1046,7 @@ impl BusView<'_> {
                     rom: &self.bus.rom,
                     sif: self.sif,
                     cdvd: self.cdvd,
+                    disc: self.disc,
                     spu2: self.spu2,
                     sio2: self.sio2,
                     on_read: None,
@@ -1081,6 +1202,7 @@ impl BusView<'_> {
                     rom: &self.bus.rom,
                     sif: self.sif,
                     cdvd: self.cdvd,
+                    disc: self.disc,
                     spu2: self.spu2,
                     sio2: self.sio2,
                     on_read: None,
@@ -1191,9 +1313,22 @@ impl Machine {
             spu2: ps2_spu2::Spu2::new(),
             cdvd: ps2_cdvd::Cdvd::default(),
             sio2: ps2_sio2::Sio2::default(),
+            disc: None,
         };
         m.refresh_deadline();
         m
+    }
+
+    /// Attaches an optical disc image to the CDVD drive (kept outside savestates).
+    pub fn attach_disc(&mut self, mut disc: forge_disc::Disc) {
+        apply_disc_metadata(&mut self.cdvd, &mut disc);
+        self.disc = Some(DiscHandle(Arc::new(Mutex::new(disc))));
+    }
+
+    /// Ejects and detaches any attached optical disc from the CDVD drive.
+    pub fn detach_disc(&mut self) {
+        self.disc = None;
+        self.cdvd.eject(self.now);
     }
 
     /// Creates a powered-on console from [`Settings`].
@@ -1247,6 +1382,10 @@ impl Machine {
         self.spu2 = ps2_spu2::Spu2 { ram: spu_ram, ..ps2_spu2::Spu2::default() };
 
         self.cdvd = ps2_cdvd::Cdvd::default();
+        if let Some(handle) = &self.disc {
+            let mut disc = handle.0.lock().unwrap_or_else(PoisonError::into_inner);
+            apply_disc_metadata(&mut self.cdvd, &mut disc);
+        }
         // Preserve external memory card flash buffers across reset (Commandment 6).
         let memcard_data = std::mem::take(&mut self.sio2.memcard_data);
         let pads = std::mem::take(&mut self.sio2.pads);
@@ -1653,6 +1792,7 @@ impl Machine {
         }
         if force_all || self.cdvd.next_event() <= now {
             self.cdvd.catch_up(now);
+            fill_cdvd_sector(&mut self.cdvd, self.disc.as_ref());
         }
         if force_all || self.sio2.next_event() <= now {
             self.sio2.catch_up(now);
@@ -1669,6 +1809,7 @@ impl Machine {
                 rom: &self.bus.rom,
                 sif: &mut self.sif,
                 cdvd: &mut self.cdvd,
+                disc: self.disc.as_ref(),
                 spu2: &mut self.spu2,
                 sio2: &mut self.sio2,
                 on_read: on_iop_read,
@@ -1797,6 +1938,7 @@ impl Machine {
                 spu2: &mut self.spu2,
                 cdvd: &mut self.cdvd,
                 sio2: &mut self.sio2,
+                disc: self.disc.as_ref(),
                 deadline: &mut self.deadline,
                 slice_cycles: self.slice_cycles,
                 iop_active: self.iop_active,
@@ -1826,6 +1968,7 @@ impl Machine {
                 spu2: &mut self.spu2,
                 cdvd: &mut self.cdvd,
                 sio2: &mut self.sio2,
+                disc: self.disc.as_ref(),
                 deadline: &mut self.deadline,
                 slice_cycles: self.slice_cycles,
                 iop_active: self.iop_active,

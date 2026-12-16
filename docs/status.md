@@ -18,21 +18,32 @@ Every part has its crate, its shared interfaces (`ps2-types`) and its savestate 
 | VIF0 and VIF1 (FIFO, commands, UNPACK, PATH2) | `ps2-vif` | Partially implemented (8/16-quadword FIFOs, `MPG`/`MSCAL`/`MSCALF`/`MSCNT`/`DIRECT`/`DIRECTHL`/`MSKPATH3`/`FLUSHE`/`FLUSH`/`FLUSHA`, double-buffer `BASE`/`OFFSET`/`TOPS`/`ITOPS` tracking, and 1:1 unmasked `MODE == 0` `UNPACK` for `S`/`V2`/`V3`/`V4` at 32/16/8-bit widths; `V4-5`, `VIFn_CYCLE` skip/fill, `VIFn_MASK` write masking and `VIFn_MODE` 1..=3 decompression pending; unit tests and `lazy_matches_stepped` verified; `ps2autotests` `vif/` pending) |
 | I/O Processor (`forge-r3000`, 2 MB RAM, 13-ch DMAC, INTC, 6 timers) | `ps2-iop` | Implemented (MIPS I R3000A via shared `forge-r3000`, 26-line INTC, 6 timers with exact rational external clocks, 13-channel DMAC with burst/slice/linked-list/chain modes and OTC; unit tests, SIF loopback integration tests and `lazy_matches_stepped` verified; `ps2autotests` `iop/` pending) |
 | Subsystem Interface (EE <-> IOP mailboxes and SIF0/1/2 FIFOs) | `ps2-sif` | Implemented (dual-bus register rules for `MSCOM`/`SMCOM`/`MSFLG`/`SMFLG`/`CTRL`/`BD6` and fixed-capacity SIF0/SIF1/SIF2 FIFOs with DMA backpressure; unit and loopback tests verified; custom SIF ELFs pending) |
-| CD/DVD drive (`forge-disc` CD, ECMA-267 DVD-ROM, ECMA-167/OSTA UDF) | `ps2-cdvd` | Implemented (N/S commands, 24x CD / 4x DVD seek and read timing, 2048/2328/2340 B CD and 2064 B DVD frames over IOP DMA ch 3, deterministic RTC; unit tests and `lazy_matches_stepped` verified; custom CDVD ELFs pending) |
+| CD/DVD drive (`forge-disc` CD, ECMA-267 DVD-ROM, ECMA-119 ISO 9660, ECMA-167/OSTA UDF) | `ps2-cdvd` | Implemented (N/S commands, 24x CD / 4x DVD seek and read timing, 2048/2328/2340 B CD and 2064 B DVD frames over IOP DMA ch 3, deterministic RTC, read-only ISO 9660 and UDF filesystem readers for `SYSTEM.CNF` and `BOOT2`; unit tests and `lazy_matches_stepped` verified; custom CDVD ELFs pending) |
 | Sound Processor (SPU2 register map, 2 MB RAM, normal and AutoDMA) | `ps2-spu2` | Partially implemented (full 2-core register map, 2 MB sound RAM, manual FIFO and normal IOP DMA ch 4/7 with `IRQA`, double-buffered AutoDMA stereo PCM at 48 kHz / 44.1 kHz; per-voice ADPCM/ADSR/interpolation/reverb omitted as undocumented in ps2tek; unit tests and `lazy_matches_stepped` verified) |
-| Serial I/O 2 (DualShock 2, 8 MB memory card, multitap scaffold) | `ps2-sio2` | Implemented (register map, 2 KB FIFOs, IOP DMA ch 11/12, DualShock/DualShock 2 commands, 8 MB PS2 flash memory card commands and superblock excluding flash from savestates; multitap subcommands and MagicGate `F0h` XOR not known; unit tests verified) |
+| Serial I/O 2 (DualShock 2, 8 MB memory card, multitap scaffold) | `ps2-sio2` | Implemented (register map, 2 KB FIFOs, IOP DMA ch 11/12, DualShock/DualShock 2 commands including analog pressures and two rumble motors, 8 MB PS2 flash memory card commands and superblock excluding flash from savestates; multitap subcommands and MagicGate `F0h` XOR not known; unit tests verified) |
 | Image Processing Unit (bitstream FIFO, `BCLR`/`FDEC`/`SETIQ`/`SETVQ`/`CSC`/`PACK`/`SETTH`) | `ps2-ipu` | Partially implemented (control/BP/TOP registers, 8-quadword FIFOs, DMA ch 3/4, `BCLR`/`FDEC`/`SCD`/`SETIQ`/`SETVQ`/`CSC`/`PACK`/`SETTH`; MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decode tables set `ECD` pending full H.262 decode; unit tests verified) |
-| Core scheduler, ELF sideloader, frame clock, subsystem wiring and savestates | `ps2emu-core` | Implemented (one `Deadline` EE loop, NTSC/PAL `FrameClock`, ELF32 MIPS sideloader, EE DMAC and IOP peripheral routing across all Milestone 3 crates, VIF/VU/GIF/GS pipeline pumping, atomic 13-section save/load, picture readout and sound drain; unit and cross-subsystem integration tests verified) |
-| Built-in BIOS (`ps2-bios`) | `ps2-bios` | Stage 2 implemented (MIPS assembler, deterministic 4 MB `ROMDIR`/`EXTINFO`/`ROMVER` image, `SYSTEM.CNF` parser, shared `BFC00000h` reset vector, 20 EE syscalls including `76h`/`77h`/`78h` SIF DMA, `IOPBOOT`, 14 boot-resident relocatable ELF32 MIPS I IOP kernel/service IRXs including `SYSMEM`/`LOADCORE`/`MODLOAD`/`SIFMAN`/`SIFCMD`/`LOADFILE`/`FILEIO`/`EESYNC`, and 7 on-demand `rom0:` IRXs `SIO2MAN`/`PADMAN`/`MCMAN`/`MCSERV`/`CDVDMAN`/`CDVDFSV`/`LIBSD` driving real SIO2/CDVD/SPU2 hardware; unit and dual-CPU integration tests verified; Stage 3 EE/IOP cooperative threading, `SYSCLIB`, `UDNL` reboot and disc/ELF launcher pending; `docs/hw/bios.md`) |
+| Core scheduler, ELF sideloader, canonical title identity, frame clock, subsystem wiring and savestates | `ps2-core` | Implemented (one `Deadline` EE loop, NTSC/PAL `FrameClock`, ELF32 MIPS sideloader, canonical `identify` shared by all front ends, EE DMAC and IOP peripheral routing across all hardware crates, VIF/VU/GIF/GS pipeline pumping, atomic 13-section save/load, picture readout and sound drain; unit and cross-subsystem integration tests verified) |
+| Built-in BIOS (`ps2-bios`) | `ps2-bios` | Stage 2 implemented (MIPS assembler, deterministic 4 MB `ROMDIR`/`EXTINFO`/`ROMVER` image, `SYSTEM.CNF` parser, shared `BFC00000h` reset vector, 20 EE syscalls including `76h`/`77h`/`78h` SIF DMA, `IOPBOOT`, 14 boot-resident relocatable ELF32 MIPS I IOP kernel/service IRXs including `SYSMEM`/`LOADCORE`/`MODLOAD`/`SIFMAN`/`SIFCMD`/`LOADFILE`/`FILEIO`/`EESYNC`, and 7 on-demand `rom0:` IRXs `SIO2MAN`/`PADMAN`/`MCMAN`/`MCSERV`/`CDVDMAN`/`CDVDFSV`/`LIBSD` driving real SIO2/CDVD/SPU2 hardware; unit and dual-CPU integration tests verified; Stage 3 EE/IOP cooperative threading, `SYSCLIB`, `UDNL` reboot and disc/ELF launcher pending; [the BIOS](hw/bios.md)) |
 
 ## The app
 
-- `apps/ps2emu-dev`: headless ELF32 sideloader and developer CLI implementing `run` (with
-  `--frames`, `--until-pc` / `--stop-pc`, `--max-cycles` / `--cycles`, `--regs`, `--dump-addr`,
-  `--kputchar`, `us` and `ram` JSON), `verify`, `core` (with `--headless`), `reload`, `info`, and
-  the opt-in `--features firmware` `compare` boundary watch (off by default; refuses measured
-  commands when enabled; [Development](development.md)).
-- `apps/ps2emu`, `apps/ps2emu-core` (`forge-c`) and `apps/ps2emu-lab` are not built yet.
+- `apps/ps2emu`: standalone PlayStation 2 emulator app (`forge-app::standalone`, `Pace::Own` live
+  core on a dedicated worker thread with clean unload/reload), loading `.iso`, `.cue`, `.chd`, and
+  `.elf` files, exposing DualShock 2 controls (16 buttons, 4 stick axes, 12 analog pressures, and
+  two rumble motors), flat settings (`region`, `disc_speed`, `cpu`, `port1_card`, `port2_card`),
+  persistent 8 MB memory cards (`cards/port1.sav`, `cards/port2.sav`) preserved across savestates,
+  Linux desktop integration (`packaging/linux/ps2emu.desktop`, `packaging/linux/ps2emu.png`), and
+  Android `android_main` entry point with adaptive icon (`packaging/android/icon.png`,
+  `packaging/android/background`; [Using ps2emu](using.md)).
+- `apps/ps2emu-core`: pure `forge-c` v0.2 cdylib (`forge_c::export!(ps2emu::CORE, ps2emu::ASSETS)`)
+  for live-core front ends, embedding the brand-free DualShock 2 controller SVG, normalized layout
+  TOML, icon PNG, and canonical `identify`.
+- `apps/ps2emu-lab`: unattended batch runner and interactive session tool on `forge-lab`
+  implementing `identify`, `sweep`, `summary`, `pack`, `serve`, `ask`, and `reload`
+  ([Development](development.md)).
+- `apps/ps2emu-dev`: headless ELF32 sideloader and developer CLI implementing `run`, `verify`,
+  `core`, `reload`, `info`, and the opt-in `--features firmware` `compare` boundary watch (off by
+  default; refuses measured commands when enabled; [Development](development.md)).
 
 ## Commandments not kept yet
 
@@ -41,10 +52,11 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 | | Missing |
 |---|---|
-| 1 to 5 | `apps/ps2emu` and `apps/ps2emu-core` (`forge-c`), `ps2-bios` Stage 3 (EE/IOP cooperative threading, `UDNL` reboot, disc/ELF launcher), button mapping, menu and settings |
-| 6 | external memory card file persistence and unload/reload through `forge-c` (savestate versioning, layout pins, and flash exclusion from savestates are in place) |
-| 7 to 9 | `ps2-bios` Stage 3, remaining SPU2 voice synthesis and IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding, `apps/ps2emu-lab`, external test suites (`$PS2_TESTS`), and speed standard |
-| 10 | nothing is missing yet: `ATTRIBUTION.md` names each source as it is used |
+| 3 | `ps2-bios` Stage 3 (EE/IOP cooperative threading, `SYSCLIB`, `UDNL` reboot, and disc/ELF launcher) so commercial PlayStation 2 discs boot with no proprietary BIOS |
+| 7 | remaining hardware subsystems and edge cases: SPU2 per-voice ADPCM/ADSR/interpolation/reverb, IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding, VU micro-mode lower 32-bit binary decoding and EE COP2 wiring, VIF `V4-5`/`CYCLE`/`MASK`/`MODE` 1..=3 unpacking, and GS intra-page VRAM/CLUT swizzle |
+| 8 | automatic speed standard and benchmark measurements; EE and VU recompilers on `forge-jit-memory`; WebAssembly target to be decided by the owner after the interpreters are measured |
+| 9 | external hardware test suites (`$PS2_TESTS` / `ps2autotests` and custom freestanding ELFs) and playtest sweeps on owners' libraries |
+| 10 | nothing is missing (`ATTRIBUTION.md` names each source and license, enforced by `cargo deny check`) |
 
 ## Known gaps and guesses
 
@@ -55,11 +67,11 @@ and what is missing here. Take a row out when a test shows that it is kept.
   `crates/ps2-cdvd/src/lib.rs` (`EMULATOR_CONTIGUOUS_DELTA_CD = 8`, `EMULATOR_CONTIGUOUS_DELTA_DVD = 16`,
   `EMULATOR_MECHACON_VERSION = 00020603h`, `EMULATOR_FORBID_DVD_RESULT = 0x05`,
   `EMULATOR_OPEN_CONFIG_RESULT = 0x00`) rest on values that ps2tek credits to emulator behavior rather than
-  hardware measurement, and remain marked for hardware/test-program verification (`docs/hw/cdvd.md`).
+  hardware measurement, and remain marked for hardware/test-program verification ([CD/DVD](hw/cdvd.md)).
 - **Deferred hardware detail awaiting public sources or tests:** VU micro-mode lower 32-bit binary encodings
-  and EE COP2 macro-mode wiring (`docs/hw/vu.md`), VIF `UNPACK V4-5`, `VIFn_CYCLE` skip/fill, `VIFn_MASK`
-  write masking and `VIFn_MODE` 1..=3 decompression (`docs/hw/vif.md`), SPU2 per-voice
-  ADPCM/ADSR/interpolation/reverb (`docs/hw/spu2.md`), IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` macroblock decode
-  tables (`docs/hw/ipu.md`), SIO2 multitap (`21h`) subcommands and MagicGate (`F0h`) XOR (`docs/hw/sio2.md`),
-  and intra-page GS VRAM / CSM1 CLUT swizzle tables (`docs/hw/gs.md`).
+  and EE COP2 macro-mode wiring ([VU](hw/vu.md)), VIF `UNPACK V4-5`, `VIFn_CYCLE` skip/fill, `VIFn_MASK`
+  write masking and `VIFn_MODE` 1..=3 decompression ([VIF](hw/vif.md)), SPU2 per-voice
+  ADPCM/ADSR/interpolation/reverb ([SPU2](hw/spu2.md)), IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` macroblock decode
+  tables ([IPU](hw/ipu.md)), SIO2 multitap (`21h`) subcommands and MagicGate (`F0h`) XOR ([SIO2](hw/sio2.md)),
+  and intra-page GS VRAM / CSM1 CLUT swizzle tables ([GS](hw/gs.md)).
 - Each page in [the hardware](hw/README.md) lists what is not known for its part.

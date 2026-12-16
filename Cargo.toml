@@ -21,10 +21,15 @@ publish = false
 # Watched::returned change-shared commits remain local
 # (guides/playbooks/change-shared.md); switch to git + rev matching
 # forge-state and drop [patch] once pushed to emuforge/forge.
+forge-app = { path = "../forge/crates/forge-app" }
+forge-c = { path = "../forge/crates/forge-c" }
 forge-disc = { path = "../forge/crates/forge-disc" }
 forge-firmware = { path = "../forge/crates/forge-firmware" }
+forge-lab = { path = "../forge" }
 forge-r3000 = { path = "../forge/crates/forge-r3000" }
 forge-state = { git = "https://github.com/emuforge/forge", rev = "1c1def12f3047ab312e722f86f7682455c9c19b5" }
+jpeg-encoder = "0.7"
+sha1 = "0.10"
 ps2-types = { path = "crates/ps2-types" }
 ps2-ee = { path = "crates/ps2-ee" }
 ps2-bus = { path = "crates/ps2-bus" }
@@ -39,7 +44,7 @@ ps2-spu2 = { path = "crates/ps2-spu2" }
 ps2-cdvd = { path = "crates/ps2-cdvd" }
 ps2-sio2 = { path = "crates/ps2-sio2" }
 ps2-bios = { path = "crates/ps2-bios" }
-ps2emu-core = { path = "crates/ps2emu-core" }
+ps2-core = { path = "crates/ps2-core" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

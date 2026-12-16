@@ -220,7 +220,7 @@ To verify and grow `ps2-bios` against an owner's own dump without ever reading o
 
 ### Feature gate and dump rules
 
-- **Developer switch only:** compiled only under `--features firmware` in `apps/ps2emu-dev` (off by default), invoked via `--firmware PATH` with a `compare` subcommand. Never built into `ps2emu`, `ps2emu-core`, `ps2emu-lab`, CI, or any published binary; any measured run refuses to start when `firmware` is enabled.
+- **Developer switch only:** compiled only under `--features firmware` in `apps/ps2emu-dev` (off by default), invoked via `--firmware PATH` with a `compare` subcommand. Never built into `ps2-core`, `ps2emu`, `ps2emu-core`, `ps2emu-lab`, CI, or any published binary; any measured run refuses to start when `firmware` is enabled.
 - **No dump hashes, names, or paths in the repository:** per the owner rule recorded in [`ATTRIBUTION.md`](../../ATTRIBUTION.md#documents-and-tests), `ps2emu-dev` does not embed a `forge_firmware::Known` table or any dump name, hash, or path in source or documentation. It checks only structural validity locally (4 MB file size and a readable `ROMDIR` `"RESET"` entry) and keeps all logs, savestates, and dumps strictly on the owner's local machine.
 - **No disassembly and no byte leakage:** instruction fetches inside firmware are never logged, and every byte read as data from the original's ROM or firmware RAM masks matching bytes in the diff as `rom` (or summarizes bulk reads at or above `Options::bulk` only as destination address ranges and byte counts).
 
@@ -256,7 +256,7 @@ Each call added to `ps2-bios` carries a finding in its code comment, commit, and
 
 #### Stage 1 implemented calls (boot and core EE syscalls)
 
-Verified end-to-end on real R5900 and R3000A execution via `cargo test --workspace --locked` (`ps2emu_core::tests::ps2_bios_boots_ee_and_iop_to_sif_sync_and_launcher` and `ps2_bios_stage1_ee_syscalls_work_end_to_end`) and `cargo test -p ps2emu-dev --features firmware`:
+Verified end-to-end on real R5900 and R3000A execution via `cargo test --workspace --locked` (`ps2_core::tests::ps2_bios_boots_ee_and_iop_to_sif_sync_and_launcher` and `ps2_bios_stage1_ee_syscalls_work_end_to_end`) and `cargo test -p ps2emu-dev --features firmware`:
 
 | Call | Boundary behavior implemented | Finding / test | Still a guess (settled by) |
 |---|---|---|---|
@@ -297,7 +297,7 @@ Verified end-to-end on real R5900 and R3000A execution via `cargo test --workspa
 No breaking change to `ps2-types` is required. Stage 1 wires:
 
 - `ps2-bus` holding the 4 MB ROM image produced by `ps2-bios` behind read-only `Arc<[u8]>` at `Region::Rom` (`1FC00000h`), with `ps2-iop` reading the same ROM slice.
-- `ps2-ee::StepObserver` (defaulting to zero-sized `NoopObserver`), `ps2-iop::IopPeripherals::on_data_read` (default no-op), and `ps2emu-core::MachineObserver` for zero-cost PC, data-read, and I/O-write observation. The `firmware` Cargo feature lives strictly on `apps/ps2emu-dev` and never on `ps2-ee`, `ps2-iop`, `ps2-bus`, `ps2-bios`, or `ps2emu-core`, so the standard build stays untouched.
+- `ps2-ee::StepObserver` (defaulting to zero-sized `NoopObserver`), `ps2-iop::IopPeripherals::on_data_read` (default no-op), and `ps2-core::MachineObserver` for zero-cost PC, data-read, and I/O-write observation. The `firmware` Cargo feature lives strictly on `apps/ps2emu-dev` and never on `ps2-ee`, `ps2-iop`, `ps2-bus`, `ps2-bios`, or `ps2-core`, so the standard build stays untouched.
 - `forge-firmware` default `Watched::returned(&self, call: &Call) -> bool` hook (`change-shared`, in local `forge` branch).
 - `ATTRIBUTION.md` includes the public *System V ABI: MIPS RISC Processor Supplement* (3rd Edition, 1996) alongside the TIS ELF32 specification for Stage 2 `LOADCORE`/`MODLOAD` IRX relocation.
 - Stage 2 `CDVDMAN` drives `ps2-cdvd` (`forge-disc`) sector reads; Stage 3 will also use `ps2-cdvd` for the disc/ELF launcher.

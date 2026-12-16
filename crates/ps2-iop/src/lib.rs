@@ -74,7 +74,7 @@ pub const EE_IOP_RAM_COST: Cost = 0;
 
 /// External devices attached to the I/O processor's bus and DMA channels.
 ///
-/// The core (`ps2emu-core`) implements this trait to connect the SIF, CDVD,
+/// The core (`ps2-core`) implements this trait to connect the SIF, CDVD,
 /// SPU2, SIO2, and the shared 4 MB BIOS ROM without coupling `ps2-iop` to
 /// those crates.
 pub trait IopPeripherals {

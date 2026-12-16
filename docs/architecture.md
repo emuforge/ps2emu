@@ -1,36 +1,39 @@
 # Architecture
 
 How ps2emu is put together, and how its parts run and talk to each other. All hardware subsystem crates,
-`ps2emu-core`, `ps2-bios` Stage 1, and `apps/ps2emu-dev` (including the opt-in `--features firmware` boundary
-watch) are implemented on the shared `ps2-types` interfaces; `ps2-bios` Stages 2 and 3 and the front ends
-are built next. Each part's page in [the hardware](hw/README.md) says what it rests on.
+`ps2-core`, `ps2-bios` Stage 1, and the Milestone 5 apps (`apps/ps2emu`, `apps/ps2emu-core`,
+`apps/ps2emu-lab`, and `apps/ps2emu-dev` including the opt-in `--features firmware` boundary watch) are
+implemented on the shared `ps2-types` interfaces; `ps2-bios` Stages 2 and 3 and the remaining hardware
+gaps are built next. Each part's page in [the hardware](hw/README.md) says what it rests on.
 
 ## The parts
 
 Every crate is made before any part is built, so that one part's work never stops another's build. Each
-meets the others only through `ps2-types`.
+hardware crate meets the others only through `ps2-types`, and `ps2-core` stays a pure-Rust library with zero
+window, audio, or UI dependencies so `apps/ps2emu-core` can export the `forge-c` cdylib cleanly alongside
+the standalone app and headless tools.
 
-| Crate | What it has |
+| Crate / App | What it has |
 |---|---|
-| `ps2-types` | What the parts share: the time base and clock domains, `Timed` and the deadline, the EE's physical map, the `Device` and `EeBus` traits, the DMA handshake, the interrupt lines, the GIF's paths and what the GS takes |
-| `ps2-ee` | The Emotion Engine's processor: the R5900 core, COP0 (exceptions, TLB, caches) and COP1 |
-| `ps2-bus` | The EE's bus: main RAM, the scratchpad, the DMAC, the interrupt controller and the timers |
-| `ps2-vu` | VU0 and VU1, with their code and data memories |
-| `ps2-vif` | VIF0 and VIF1 |
-| `ps2-gif` | The GIF: PATH1, PATH2 and PATH3, and which runs |
-| `ps2-gs` | The Graphics Synthesizer and its display controller |
-| `ps2-ipu` | The image processing unit |
-| `ps2-iop` | The I/O processor's `forge-r3000` MIPS I core, 2 MB RAM, 13-channel DMA, 26-line interrupt controller and six timers |
-| `ps2-sif` | The SIF between the EE and the I/O processor |
-| `ps2-spu2` | SPU2, the sound processor |
-| `ps2-cdvd` | The CD and DVD drive |
-| `ps2-sio2` | SIO2: controllers, memory cards and the multitap |
-| `ps2-bios` | Our own BIOS: the EE kernel, the I/O processor's kernel and the `rom0:` modules |
-| `ps2emu-core` | The core: owns every part in `Machine`, drives the one `Deadline` and video `FrameClock`, catches parts up at the deadline and on access, enforces the processor slice rule, sideloads ELF32 MIPS executables into EE RAM (`elf`), and saves or restores all 13 savestate sections in order |
+| `crates/ps2-types` | What the parts share: the time base and clock domains, `Timed` and the deadline, the EE's physical map, the `Device` and `EeBus` traits, the DMA handshake, the interrupt lines, the GIF's paths and what the GS takes |
+| `crates/ps2-ee` | The Emotion Engine's processor: the R5900 core, COP0 (exceptions, TLB, caches) and COP1 |
+| `crates/ps2-bus` | The EE's bus: main RAM, the scratchpad, the DMAC, the interrupt controller and the timers |
+| `crates/ps2-vu` | VU0 and VU1, with their code and data memories |
+| `crates/ps2-vif` | VIF0 and VIF1 |
+| `crates/ps2-gif` | The GIF: PATH1, PATH2 and PATH3, and which runs |
+| `crates/ps2-gs` | The Graphics Synthesizer and its display controller |
+| `crates/ps2-ipu` | The image processing unit |
+| `crates/ps2-iop` | The I/O processor's `forge-r3000` MIPS I core, 2 MB RAM, 13-channel DMA, 26-line interrupt controller and six timers |
+| `crates/ps2-sif` | The SIF between the EE and the I/O processor |
+| `crates/ps2-spu2` | SPU2, the sound processor |
+| `crates/ps2-cdvd` | The CD and DVD drive, plus read-only ISO 9660 and UDF filesystem readers (`fs`) |
+| `crates/ps2-sio2` | SIO2: DualShock 2 controllers (with analog pressures and rumble), 8 MB memory cards, and multitap scaffold |
+| `crates/ps2-bios` | Our own BIOS: the EE kernel, the I/O processor's kernel and the `rom0:` modules |
+| `crates/ps2-core` | The pure-Rust core library: owns every part in `Machine`, drives the one `Deadline` and video `FrameClock`, catches parts up at the deadline and on access, enforces the processor slice rule, sideloads ELF32 MIPS executables (`elf`), computes canonical title identity (`identify`), and saves or restores all 13 savestate sections in order |
+| `apps/ps2emu` | Standalone app and `forge-app::standalone` live-core (`Pace::Own`) adapter: worker thread, DualShock 2 controls, flat settings, 8 MB memory card persistence, Linux desktop integration, and Android `android_main` ([Using ps2emu](using.md)) |
+| `apps/ps2emu-core` | Thin `cdylib` crate exporting the `forge-c` v0.2 C ABI (`forge_c::export!(ps2emu::CORE, ps2emu::ASSETS)`) with embedded DualShock 2 controller SVG, normalized layout TOML, icon PNG, and canonical `identify` |
+| `apps/ps2emu-lab` | Unattended batch runner and interactive Unix-socket session tool on `forge-lab` (`identify`, `sweep`, `summary`, `pack`, `serve`, `ask`, `reload`; [Development](development.md)) |
 | `apps/ps2emu-dev` | Headless developer CLI for sideloading ELFs and running `run`, `verify`, `core`, `reload`, `info`, and opt-in `--features firmware` `compare` ([Development](development.md)) |
-
-The remaining app crates (`apps/ps2emu`, `apps/ps2emu-core` exporting `forge-c` as the PS2 is a live
-core, and `apps/ps2emu-lab`) come with the milestones that make them.
 
 ## Time
 
@@ -77,7 +80,7 @@ catches up, so no clock can drift. Time is counted in EE cycles everywhere, on t
   processor's RAM, a vector unit's memory or registers), and at least once per slice. **What one of them does
   to another part is seen at most one slice late.** This is the one place where the design is not exact. How
   short a slice has to be is **not known**: custom SIF ELFs, ps2autotests' VU tests and games will settle it,
-  and the value goes here with the test that set it. `ps2emu-core` starts with `DEFAULT_PROCESSOR_SLICE = 256` EE
+  and the value goes here with the test that set it. `ps2-core` starts with `DEFAULT_PROCESSOR_SLICE = 256` EE
   cycles (32 IOP cycles at 8:1) as an initial deterministic slice length.
 
 ### Who can hold up whom
@@ -108,10 +111,12 @@ catches up, so no clock can drift. Time is counted in EE cycles everywhere, on t
 
 ## Pictures, sound and savestates
 
-`ps2emu-core` exposes explicit 1x RGBA8888 picture readout from the GS's display controller
+`ps2-core` exposes explicit 1x RGBA8888 picture readout from the GS's display controller
 (`Machine::readout_picture`) and 48 kHz interleaved stereo sample draining from SPU2 (`Machine::drain_sound`).
-Front ends (`apps/ps2emu`, `apps/ps2emu-core` exporting `forge-c`, and `apps/ps2emu-lab`) will consume those
-outputs in Milestone 5.
+`apps/ps2emu` drives `Machine::run_frame` on its live-core (`Pace::Own`) worker thread, pushing audio into
+`SoundFeed`, signaling the host `Waker` when each frame is ready, and sharing the same core adapter with
+`apps/ps2emu-core` (`forge-c` v0.2). `apps/ps2emu-lab` and `apps/ps2emu-dev` consume `ps2-core` directly
+for unattended sweeps and headless verification.
 
 **Savestates** use forge's `forge-state`. Each crate with state has **one section with a version**, saved in
 this order, and its state is plain data: numbers, arrays and byte sequences, no pointers or handles. A test in
@@ -119,7 +124,7 @@ each crate pins the section's layout (`the_saved_layout_of_..._is_pinned`).
 
 | Order | Tag | Version | Crate | What is in it now |
 |---|---|---|---|---|
-| 1 | `PS2 ` | 1 | `ps2emu-core` | the time, slice length, and which sliced processors (IOP, VU0/VU1 micro) are active |
+| 1 | `PS2 ` | 1 | `ps2-core` | the time, slice length, and which sliced processors (IOP, VU0/VU1 micro) are active |
 | 2 | `EE  ` | 1 | `ps2-ee` | its time, PC, delay-slot state, 32 128-bit GPRs, `HI`/`LO`/`HI1`/`LO1`/`SA`, COP0 registers, 48-entry TLB and timer, COP1 registers and FPU state, and visible I-Cache and D-Cache state |
 | 3 | `EBUS` | 1 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, raised lines, the DMAC and its ten channels (including in-flight chain/MFIFO/interleave state), the four timers, and the PAL/NTSC timing flag |
 | 4 | `VU  ` | 1 | `ps2-vu` | VU0 and VU1 memories, `vf`/`vi`/`ACC`/`Q`/`P`/`I`/`R`/`TPC`/`CMSAR0`, flags, FMAC/FDIV/EFU/XGKICK pipelines, signals, IRQs and slice length |

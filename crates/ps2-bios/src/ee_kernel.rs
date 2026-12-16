@@ -479,7 +479,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.lw(reg::K1, reg::K0, DATA_VSYNC_FLAG_PTR);
     a.beq(reg::K1, reg::ZERO, irq_done);
     a.nop();
-    // Write 1 using $k0 so user GPRs remain untouched, then reload kernel data base.
+    // Write 1 using $k0 so user GPRs remain untouched, then reload the kernel data base.
     a.addiu(reg::K0, reg::ZERO, 1);
     a.sw(reg::K0, reg::K1, 0);
     a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
