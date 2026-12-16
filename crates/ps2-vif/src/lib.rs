@@ -3,15 +3,34 @@
 //!
 //! VIF0 feeds VU0 and VIF1 feeds VU1, as ps2tek implies without saying it
 //! ("Vector Interface (VIF)"); VIF1 also sends to the GIF's PATH2 with
-//! `DIRECT` and `DIRECTHL` (ps2tek, "VIF Commands"). Each takes data from its
-//! DMA channel ([`ps2_types::dma::EeChannel::Vif0`], `Vif1`) as a
+//! `DIRECT` and `DIRECTHL` and masks PATH3 with `MSKPATH3` (ps2tek `1c91660`,
+//! "VIF Commands", "GIF PATH3 Masking"). Each takes data from its DMA channel
+//! ([`ps2_types::dma::EeChannel::Vif0`], `Vif1`) as a
 //! [`ps2_types::dma::DmaPeer`]; its FIFO filling up is what holds the channel up.
 //!
-//! Not built yet: only the state that other parts and the savestate rely on
-//! is here.
+//! Every register, status bit, and command below cites its ps2tek (`1c91660`)
+//! section or is marked as not known with what would settle it (`docs/hw/vif.md`).
 #![forbid(unsafe_code)]
 
-use forge_state::{StateIo, state_struct};
+pub mod regs;
+pub mod unpack;
+
+#[cfg(test)]
+mod tests;
+
+use forge_state::{StateIo, state_enum, state_struct};
+use ps2_types::Cycle;
+use ps2_types::bus::{Cost, Device};
+use ps2_types::dma::{Direction, DmaPeer, Qword};
+use ps2_types::irq::{EeIrq, Lines};
+use ps2_types::sched::{NEVER, Timed};
+
+use crate::regs::{
+    REG_BASE, REG_C0, REG_C1, REG_C2, REG_C3, REG_CODE, REG_CYCLE, REG_ERR, REG_FBRST, REG_ITOP,
+    REG_ITOPS, REG_MARK, REG_MASK, REG_MODE, REG_NUM, REG_OFST, REG_R0, REG_R1, REG_R2, REG_R3,
+    REG_STAT, REG_TOP, REG_TOPS, err, fbrst, stat,
+};
+use crate::unpack::{UnpackFormat, UnpackState};
 
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"VIF ";
@@ -23,18 +42,1061 @@ pub const VIF0_FIFO_QWORDS: usize = 8;
 /// VIF1's FIFO holds at most 16 quadwords (ps2tek, `VIF1_STAT.FQC`).
 pub const VIF1_FIFO_QWORDS: usize = 16;
 
-/// One VIF.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Vif {
-    /// The cycle the VIF has caught up to.
-    pub at: u64,
-    /// `VIFn_STAT`.
-    pub stat: u32,
+/// Fixed capacity of the plain-data pending action ring buffer emitted to the
+/// VU and GIF at sync boundaries (no heap allocation while running).
+pub const ACTION_QUEUE_LEN: usize = 32;
+
+/// Which of the two VIFs a [`Vif`] represents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VifUnit {
+    /// VIF0 (DMA channel 0, 8-quadword FIFO, feeds VU0).
+    #[default]
+    Vif0,
+    /// VIF1 (DMA channel 1, 16-quadword FIFO, feeds VU1 and GIF PATH2/MSKPATH3).
+    Vif1,
 }
 
-state_struct!(Vif { at, stat });
+state_enum!(VifUnit { Vif0, Vif1 });
 
-/// Both VIFs, saved in one section.
+impl VifUnit {
+    /// Maximum FIFO capacity in quadwords (ps2tek, `VIFn_STAT.FQC`).
+    #[must_use]
+    pub const fn fifo_capacity(self) -> usize {
+        match self {
+            Self::Vif0 => VIF0_FIFO_QWORDS,
+            Self::Vif1 => VIF1_FIFO_QWORDS,
+        }
+    }
+
+    /// EE interrupt line raised when a VIF command has bit 31 set and `ERR.MII == 0`
+    /// (ps2tek, "EE Interrupt Controller (INTC)", "VIF Commands").
+    #[must_use]
+    pub const fn irq(self) -> EeIrq {
+        match self {
+            Self::Vif0 => EeIrq::Vif0,
+            Self::Vif1 => EeIrq::Vif1,
+        }
+    }
+}
+
+/// External status signals from the paired VU and (for VIF1) the GIF, updated by
+/// the core before [`Timed::catch_up`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VifSignals {
+    /// Whether the paired VU is currently executing a microprogram (`STAT.VEW`).
+    pub vu_running: bool,
+    /// Whether GIF PATH1 is active (VIF1 `FLUSH`, `FLUSHA`, `MSCALF`).
+    pub gif_path1_active: bool,
+    /// Whether GIF PATH2 is active (VIF1 `FLUSH`, `FLUSHA`, `MSCALF`).
+    pub gif_path2_active: bool,
+    /// Whether GIF PATH2 can accept quadwords now (`DIRECT`/`DIRECTHL`; when
+    /// `false`, sets `STAT.VGW` and stalls).
+    pub gif_path2_ready: bool,
+    /// Whether GIF PATH3 has a pending transfer request (`FLUSHA`).
+    pub gif_path3_pending: bool,
+    /// Whether GIF PATH3 is currently transferring in IMAGE mode (stalls
+    /// `DIRECTHL`, does not stall `DIRECT`; ps2tek, "VIF Commands").
+    pub gif_path3_image_mode: bool,
+}
+
+state_struct!(VifSignals {
+    vu_running,
+    gif_path1_active,
+    gif_path2_active,
+    gif_path2_ready,
+    gif_path3_pending,
+    gif_path3_image_mode,
+});
+
+/// High-level action produced by a VIF for its paired VU or for the GIF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VifAction {
+    /// Write one 32-bit word into VU code memory at `byte_addr` (`MPG`).
+    WriteVuCode {
+        /// Byte offset in VU code memory (4-byte aligned).
+        byte_addr: u16,
+        /// 32-bit instruction word.
+        word: u32,
+    },
+    /// Write one 128-bit quadword into VU data memory at `qword_addr * 16` (`UNPACK`).
+    WriteVuData {
+        /// Quadword offset in VU data memory (`0..=1023`).
+        qword_addr: u16,
+        /// 128-bit vector `[x, y, z, w]`.
+        value: [u32; 4],
+    },
+    /// Start VU microprogram execution at `byte_addr` (`MSCAL` / `MSCALF`).
+    StartVu {
+        /// Byte offset in VU code memory (`IMMEDIATE * 8`).
+        byte_addr: u16,
+    },
+    /// Resume VU microprogram execution at `TPC` (`MSCNT`).
+    ContinueVu,
+    /// Send one 128-bit quadword to GIF PATH2 (`DIRECT` / `DIRECTHL`, VIF1 only).
+    Path2Qword([u32; 4]),
+    /// Set or clear the VIF1-side GIF PATH3 mask (`MSKPATH3`, VIF1 only).
+    SetPath3Mask(bool),
+}
+
+/// Plain-data savestate slot storing one [`VifAction`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActionSlot {
+    /// Tag: `1` = WriteVuCode, `2` = WriteVuData, `3` = StartVu, `4` = ContinueVu,
+    /// `5` = Path2Qword, `6` = SetPath3Mask.
+    pub kind: u8,
+    /// Address operand (byte or quadword offset).
+    pub addr: u16,
+    /// Boolean operand (for `SetPath3Mask`).
+    pub flag: bool,
+    /// Quadword payload (word in lane 0 for `WriteVuCode`).
+    pub data: [u32; 4],
+}
+
+state_struct!(ActionSlot { kind, addr, flag, data });
+
+impl ActionSlot {
+    fn from_action(action: VifAction) -> Self {
+        match action {
+            VifAction::WriteVuCode { byte_addr, word } => {
+                Self { kind: 1, addr: byte_addr, flag: false, data: [word, 0, 0, 0] }
+            }
+            VifAction::WriteVuData { qword_addr, value } => {
+                Self { kind: 2, addr: qword_addr, flag: false, data: value }
+            }
+            VifAction::StartVu { byte_addr } => {
+                Self { kind: 3, addr: byte_addr, flag: false, data: [0; 4] }
+            }
+            VifAction::ContinueVu => Self { kind: 4, addr: 0, flag: false, data: [0; 4] },
+            VifAction::Path2Qword(qw) => Self { kind: 5, addr: 0, flag: false, data: qw },
+            VifAction::SetPath3Mask(mask) => Self { kind: 6, addr: 0, flag: mask, data: [0; 4] },
+        }
+    }
+
+    fn to_action(self) -> Option<VifAction> {
+        match self.kind {
+            1 => Some(VifAction::WriteVuCode { byte_addr: self.addr, word: self.data[0] }),
+            2 => Some(VifAction::WriteVuData { qword_addr: self.addr, value: self.data }),
+            3 => Some(VifAction::StartVu { byte_addr: self.addr }),
+            4 => Some(VifAction::ContinueVu),
+            5 => Some(VifAction::Path2Qword(self.data)),
+            6 => Some(VifAction::SetPath3Mask(self.flag)),
+            _ => None,
+        }
+    }
+}
+
+/// Active multi-word or stalled VIF command state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CmdPhase {
+    /// Ready to fetch the next 32-bit VIF command word.
+    #[default]
+    Idle,
+    /// Waiting for 1 word for `STMASK` (`20h`).
+    StMask,
+    /// Waiting for `STROW` (`30h`) words (`row_index` in `0..4`).
+    StRow,
+    /// Waiting for `STCOL` (`31h`) words (`col_index` in `0..4`).
+    StCol,
+    /// Waiting for VU idle (`FLUSHE` `10h`).
+    WaitFlushE,
+    /// Waiting for VU + PATH1/PATH2 idle (`FLUSH` `11h`, VIF1).
+    WaitFlush,
+    /// Waiting for VU + PATH1/PATH2 idle + no PATH3 pending (`FLUSHA` `13h`, VIF1).
+    WaitFlushA,
+    /// Waiting to start VU at `pending_addr` (`MSCAL` `14h`).
+    WaitMscal,
+    /// Waiting to start VU at `pending_addr` after PATH1/PATH2 idle (`MSCALF` `15h`, VIF1).
+    WaitMscalf,
+    /// Waiting to resume VU at `TPC` (`MSCNT` `17h`).
+    WaitMscnt,
+    /// Waiting for VU idle before transferring `MPG` (`4Ah`) words.
+    WaitMpg,
+    /// Transferring `MPG` (`4Ah`) words into VU code memory.
+    MpgData,
+    /// Transferring `DIRECT` (`50h`, VIF1) quadwords to GIF PATH2.
+    Direct,
+    /// Transferring `DIRECTHL` (`51h`, VIF1) quadwords to GIF PATH2 (stalls on PATH3 IMAGE).
+    DirectHl,
+    /// Decompressing `UNPACK` (`60h..7Fh`) data into VU data memory.
+    Unpack,
+}
+
+state_enum!(CmdPhase {
+    Idle,
+    StMask,
+    StRow,
+    StCol,
+    WaitFlushE,
+    WaitFlush,
+    WaitFlushA,
+    WaitMscal,
+    WaitMscalf,
+    WaitMscnt,
+    WaitMpg,
+    MpgData,
+    Direct,
+    DirectHl,
+    Unpack,
+});
+
+/// One VIF (VIF0 or VIF1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Vif {
+    /// Which unit this is (VIF0 or VIF1).
+    pub unit: VifUnit,
+    /// The EE cycle the VIF has caught up to.
+    pub at: u64,
+    /// `VIFn_STAT` (`10003800h`/`10003C00h`).
+    pub stat: u32,
+    /// `VIFn_ERR` (`10003820h`/`10003C20h`).
+    pub err: u32,
+    /// `VIFn_MARK` (`10003830h`/`10003C30h`, low 16 bits).
+    pub mark: u32,
+    /// `VIFn_CYCLE` (`10003840h`/`10003C40h`, `CL` in 0..7, `WL` in 8..15).
+    pub cycle: u32,
+    /// `VIFn_MODE` (`10003850h`/`10003C50h`, low 2 bits).
+    pub mode: u32,
+    /// `VIFn_NUM` (`10003860h`/`10003C60h`, low 8 bits).
+    pub num: u32,
+    /// `VIFn_MASK` (`10003870h`/`10003C70h`).
+    pub mask: u32,
+    /// `VIFn_CODE` (`10003880h`/`10003C80h`, last/current VIF command word).
+    pub code: u32,
+    /// `VIFn_ITOPS` (`10003890h`/`10003C90h`, low 10 bits).
+    pub itops: u32,
+    /// `VIF1_BASE` (`10003CA0h`, VIF1 only, low 10 bits).
+    pub base: u32,
+    /// `VIF1_OFST` (`10003CB0h`, VIF1 only, low 10 bits).
+    pub ofst: u32,
+    /// `VIF1_TOPS` (`10003CC0h`, VIF1 only, low 10 bits).
+    pub tops: u32,
+    /// `VIFn_ITOP` (`100038D0h`/`10003CD0h`, low 10 bits).
+    pub itop: u32,
+    /// `VIF1_TOP` (`10003CE0h`, VIF1 only, low 10 bits).
+    pub top: u32,
+    /// `VIFn_R0..R3` (`10003900h..30h`/`10003D00h..30h`).
+    pub row: [u32; 4],
+    /// `VIFn_C0..C3` (`10003940h..70h`/`10003D40h..70h`).
+    pub col: [u32; 4],
+    /// Fixed-capacity quadword FIFO (up to 8 used on VIF0, 16 on VIF1).
+    pub fifo: [[u32; 4]; VIF1_FIFO_QWORDS],
+    /// Index of the oldest quadword in `fifo`.
+    pub fifo_head: u8,
+    /// Number of quadwords currently held in `fifo`.
+    pub fifo_len: u8,
+    /// Next 32-bit word index (`0..=3`) inside `fifo[fifo_head]`.
+    pub fifo_word_idx: u8,
+    /// Current command execution phase.
+    pub phase: CmdPhase,
+    /// Word cursor for `STROW`/`STCOL` (`0..=3`).
+    pub sub_index: u8,
+    /// Pending VU byte address for `MSCAL`/`MSCALF`/`MPG`.
+    pub pending_addr: u16,
+    /// Remaining words (`MPG`) or quadwords (`DIRECT`/`DIRECTHL`).
+    pub remaining_units: u32,
+    /// Whether the active command had bit 31 (interrupt bit) set.
+    pub pending_irq_bit: bool,
+    /// Set after an interrupt-bit command finishes so the *following* command
+    /// (except `MARK`) stalls with `STAT.VIS` (ps2tek, "VIF Commands").
+    pub stall_next_on_int: bool,
+    /// Set by `FBRST.STP` so the VIF stalls with `STAT.VSS` after the current
+    /// command finishes (ps2tek, "VIF I/O Registers").
+    pub stop_after_cmd: bool,
+    /// Streaming `UNPACK` state when `phase == CmdPhase::Unpack`.
+    pub unpack: UnpackState,
+    /// Latest VIF1-side PATH3 mask value set by `MSKPATH3` (bit 15 of `IMM`).
+    pub path3_masked: bool,
+    /// External signals from VU and GIF.
+    pub signals: VifSignals,
+    /// Interrupt lines raised since the controller last took them
+    /// ([`ps2_types::irq::Lines`]).
+    pub raised_irqs: u32,
+    /// Fixed-capacity ring buffer of actions emitted for VU / GIF.
+    pub actions: [ActionSlot; ACTION_QUEUE_LEN],
+    /// Read cursor in `actions`.
+    pub actions_head: u8,
+    /// Number of queued actions in `actions`.
+    pub actions_len: u8,
+}
+
+state_struct!(Vif {
+    unit,
+    at,
+    stat,
+    err,
+    mark,
+    cycle,
+    mode,
+    num,
+    mask,
+    code,
+    itops,
+    base,
+    ofst,
+    tops,
+    itop,
+    top,
+    row,
+    col,
+    fifo,
+    fifo_head,
+    fifo_len,
+    fifo_word_idx,
+    phase,
+    sub_index,
+    pending_addr,
+    remaining_units,
+    pending_irq_bit,
+    stall_next_on_int,
+    stop_after_cmd,
+    unpack,
+    path3_masked,
+    signals,
+    raised_irqs,
+    actions,
+    actions_head,
+    actions_len,
+});
+
+impl Vif {
+    /// Creates a powered-on VIF (`VifUnit::Vif0` or `VifUnit::Vif1`).
+    #[must_use]
+    pub fn new(unit: VifUnit) -> Self {
+        Self {
+            unit,
+            signals: VifSignals { gif_path2_ready: true, ..VifSignals::default() },
+            ..Self::default()
+        }
+    }
+
+    /// Resets the VIF and clears its FIFO (`FBRST.RST`; ps2tek, "VIF I/O Registers").
+    pub fn reset(&mut self) {
+        let unit = self.unit;
+        let at = self.at;
+        let signals = self.signals;
+        *self = Self { unit, at, signals, ..Self::default() };
+    }
+
+    /// Free capacity in the FIFO, in quadwords.
+    #[must_use]
+    pub fn fifo_free_qwords(&self) -> usize {
+        self.unit.fifo_capacity().saturating_sub(usize::from(self.fifo_len))
+    }
+
+    /// Pops the oldest emitted [`VifAction`] for the core to apply to VU / GIF.
+    pub fn pop_action(&mut self) -> Option<VifAction> {
+        if self.actions_len == 0 {
+            return None;
+        }
+        let head = usize::from(self.actions_head) % ACTION_QUEUE_LEN;
+        let slot = self.actions[head];
+        self.actions_head = ((head + 1) % ACTION_QUEUE_LEN) as u8;
+        self.actions_len -= 1;
+        slot.to_action()
+    }
+
+    /// Takes any EE interrupt lines raised since the last poll.
+    pub fn take_irq_lines(&mut self) -> Lines {
+        let mut lines = Lines(self.raised_irqs);
+        let taken = lines.take();
+        self.raised_irqs = 0;
+        Lines(taken)
+    }
+
+    /// Returns whether the VIF can make progress on the next cycle.
+    fn can_step(&self) -> bool {
+        if (self.stat & stat::STALL_MASK) != 0 {
+            return false;
+        }
+        // Leave enough headroom in the action queue (UNPACK S-8 emits up to 4
+        // vectors from one 32-bit word).
+        if usize::from(self.actions_len) + 4 > ACTION_QUEUE_LEN {
+            return false;
+        }
+        match self.phase {
+            CmdPhase::Idle
+            | CmdPhase::StMask
+            | CmdPhase::StRow
+            | CmdPhase::StCol
+            | CmdPhase::MpgData
+            | CmdPhase::Unpack => self.fifo_len > 0,
+            CmdPhase::WaitFlushE
+            | CmdPhase::WaitMscal
+            | CmdPhase::WaitMscnt
+            | CmdPhase::WaitMpg => !self.signals.vu_running,
+            CmdPhase::WaitFlush | CmdPhase::WaitMscalf => {
+                !self.signals.vu_running
+                    && !self.signals.gif_path1_active
+                    && !self.signals.gif_path2_active
+            }
+            CmdPhase::WaitFlushA => {
+                !self.signals.vu_running
+                    && !self.signals.gif_path1_active
+                    && !self.signals.gif_path2_active
+                    && !self.signals.gif_path3_pending
+            }
+            CmdPhase::Direct => self.fifo_len > 0 && self.signals.gif_path2_ready,
+            CmdPhase::DirectHl => {
+                self.fifo_len > 0
+                    && self.signals.gif_path2_ready
+                    && !self.signals.gif_path3_image_mode
+            }
+        }
+    }
+
+    /// Advances one VIF processing cycle (timing per word/quadword is not known
+    /// from ps2tek `1c91660`; 1 word/quadword per cycle is a placeholder until a
+    /// timing test settles it).
+    fn step_one_cycle(&mut self) {
+        self.refresh_stat_flags();
+        if !self.can_step() {
+            self.at += 1;
+            return;
+        }
+
+        match self.phase {
+            CmdPhase::Idle => self.decode_next_command(),
+            CmdPhase::StMask => {
+                if let Some(word) = self.pop_word() {
+                    self.mask = word;
+                    self.finish_command();
+                }
+            }
+            CmdPhase::StRow => {
+                if let Some(word) = self.pop_word() {
+                    self.row[usize::from(self.sub_index & 3)] = word;
+                    self.sub_index += 1;
+                    if self.sub_index >= 4 {
+                        self.sub_index = 0;
+                        self.finish_command();
+                    }
+                }
+            }
+            CmdPhase::StCol => {
+                if let Some(word) = self.pop_word() {
+                    self.col[usize::from(self.sub_index & 3)] = word;
+                    self.sub_index += 1;
+                    if self.sub_index >= 4 {
+                        self.sub_index = 0;
+                        self.finish_command();
+                    }
+                }
+            }
+            CmdPhase::WaitFlushE | CmdPhase::WaitFlush | CmdPhase::WaitFlushA => {
+                self.finish_command();
+            }
+            CmdPhase::WaitMscal | CmdPhase::WaitMscalf => {
+                let addr = self.pending_addr;
+                self.latch_itop_and_top_on_vu_start();
+                self.push_action(VifAction::StartVu { byte_addr: addr });
+                self.finish_command();
+            }
+            CmdPhase::WaitMscnt => {
+                self.latch_itop_and_top_on_vu_start();
+                self.push_action(VifAction::ContinueVu);
+                self.finish_command();
+            }
+            CmdPhase::WaitMpg => {
+                self.phase = CmdPhase::MpgData;
+            }
+            CmdPhase::MpgData => {
+                if let Some(word) = self.pop_word() {
+                    let addr = self.pending_addr;
+                    self.push_action(VifAction::WriteVuCode { byte_addr: addr, word });
+                    self.pending_addr = self.pending_addr.wrapping_add(4);
+                    self.remaining_units = self.remaining_units.saturating_sub(1);
+                    // NUM counts remaining 64-bit instructions (8-byte units).
+                    self.num = (self.remaining_units.div_ceil(2)) & 0xFF;
+                    if self.remaining_units == 0 {
+                        self.finish_command();
+                    }
+                }
+            }
+            CmdPhase::Direct | CmdPhase::DirectHl => {
+                if let Some(qw) = self.pop_qword() {
+                    self.push_action(VifAction::Path2Qword(qw));
+                    self.remaining_units = self.remaining_units.saturating_sub(1);
+                    if self.remaining_units == 0 {
+                        self.finish_command();
+                    }
+                }
+            }
+            CmdPhase::Unpack => {
+                if let Some(word) = self.pop_word() {
+                    let mut emitted = [(0u16, [0u32; 4]); 4];
+                    let mut count = 0usize;
+                    let done = self.unpack.push_word(word, |addr, vec| {
+                        if count < emitted.len() {
+                            emitted[count] = (addr, vec);
+                            count += 1;
+                        }
+                    });
+                    for &(addr, vec) in &emitted[..count] {
+                        self.push_action(VifAction::WriteVuData { qword_addr: addr, value: vec });
+                    }
+                    self.num = u32::from(self.unpack.remaining_vectors) & 0xFF;
+                    if done {
+                        self.finish_command();
+                    }
+                }
+            }
+        }
+        self.refresh_stat_flags();
+        self.at += 1;
+    }
+
+    fn decode_next_command(&mut self) {
+        let Some(word) = self.peek_word() else {
+            return;
+        };
+        let cmd_byte = ((word >> 24) & 0xFF) as u8;
+        let op = cmd_byte & 0x7F;
+        let irq_bit = (cmd_byte & 0x80) != 0;
+
+        // ps2tek ("VIF Commands"): "when set, a VIF interrupt is generated after
+        // the command executes, and the VIF stalls on the following command
+        // except for the MARK command."
+        if self.stall_next_on_int && op != 0x07 {
+            self.stall_next_on_int = false;
+            if (self.err & err::MII) == 0 {
+                self.stat |= stat::VIS;
+                return;
+            }
+        }
+
+        let _ = self.pop_word();
+        self.code = word;
+        let num = (word >> 16) & 0xFF;
+        let imm = (word & 0xFFFF) as u16;
+        self.pending_irq_bit = irq_bit;
+
+        let is_vif1 = self.unit == VifUnit::Vif1;
+        match op {
+            0x00 => {
+                // NOP
+                self.finish_command();
+            }
+            0x01 => {
+                // STCYCL: CYCLE.CL = IMM[7:0], CYCLE.WL = IMM[15:8].
+                self.cycle = u32::from(imm);
+                self.finish_command();
+            }
+            0x02 if is_vif1 => {
+                // OFFSET (VIF1): OFST = IMM[9:0], STAT.DBF = 0, TOPS = BASE.
+                // Note: ps2tek "VIF Commands" writes "BASE is set to TOPS", while
+                // "VIF I/O Registers" states `DBF=0 => TOPS = BASE`. Setting
+                // `TOPS = BASE` matches `STAT.DBF = 0` (`docs/hw/vif.md`).
+                self.ofst = u32::from(imm & 0x03FF);
+                self.stat &= !stat::DBF;
+                self.tops = self.base;
+                self.finish_command();
+            }
+            0x03 if is_vif1 => {
+                // BASE (VIF1): BASE = IMM[9:0].
+                self.base = u32::from(imm & 0x03FF);
+                self.finish_command();
+            }
+            0x04 => {
+                // ITOP: stages ITOPS[9:0]; active ITOP latches on VU start
+                // (`MSCAL`/`MSCALF`/`MSCNT`) so a running VU's `XITOP` is not
+                // overwritten mid-program (ps2tek, "VIF I/O Registers", "VIF Commands").
+                self.itops = u32::from(imm & 0x03FF);
+                self.finish_command();
+            }
+            0x05 => {
+                // STMOD: MODE = IMM[1:0].
+                self.mode = u32::from(imm & 0x03);
+                self.finish_command();
+            }
+            0x06 if is_vif1 => {
+                // MSKPATH3 (VIF1): PATH3 mask = bit 15 of IMM (ps2tek, "VIF Commands").
+                let masked = (imm & 0x8000) != 0;
+                self.path3_masked = masked;
+                self.push_action(VifAction::SetPath3Mask(masked));
+                self.finish_command();
+            }
+            0x07 => {
+                // MARK: sets MARK = IMM and STAT.MRK = 1.
+                self.mark = u32::from(imm);
+                self.stat |= stat::MRK;
+                self.finish_command();
+            }
+            0x10 => {
+                // FLUSHE: stall until VU is idle.
+                if self.signals.vu_running {
+                    self.phase = CmdPhase::WaitFlushE;
+                } else {
+                    self.finish_command();
+                }
+            }
+            0x11 if is_vif1 => {
+                // FLUSH (VIF1): stall until VU and PATH1/PATH2 idle.
+                if self.signals.vu_running
+                    || self.signals.gif_path1_active
+                    || self.signals.gif_path2_active
+                {
+                    self.phase = CmdPhase::WaitFlush;
+                } else {
+                    self.finish_command();
+                }
+            }
+            0x13 if is_vif1 => {
+                // FLUSHA (VIF1): stall until VU, PATH1/PATH2 idle, no PATH3 pending.
+                if self.signals.vu_running
+                    || self.signals.gif_path1_active
+                    || self.signals.gif_path2_active
+                    || self.signals.gif_path3_pending
+                {
+                    self.phase = CmdPhase::WaitFlushA;
+                } else {
+                    self.finish_command();
+                }
+            }
+            0x14 => {
+                // MSCAL: start VU at IMMEDIATE * 8 (stalling if VU active).
+                self.pending_addr = imm.wrapping_mul(8);
+                if self.signals.vu_running {
+                    self.phase = CmdPhase::WaitMscal;
+                } else {
+                    let addr = self.pending_addr;
+                    self.latch_itop_and_top_on_vu_start();
+                    self.push_action(VifAction::StartVu { byte_addr: addr });
+                    self.finish_command();
+                }
+            }
+            0x15 if is_vif1 => {
+                // MSCALF (VIF1): wait for VU + PATH1/PATH2 idle, then start VU.
+                self.pending_addr = imm.wrapping_mul(8);
+                if self.signals.vu_running
+                    || self.signals.gif_path1_active
+                    || self.signals.gif_path2_active
+                {
+                    self.phase = CmdPhase::WaitMscalf;
+                } else {
+                    let addr = self.pending_addr;
+                    self.latch_itop_and_top_on_vu_start();
+                    self.push_action(VifAction::StartVu { byte_addr: addr });
+                    self.finish_command();
+                }
+            }
+            0x17 => {
+                // MSCNT: continue VU from TPC (stalling if VU active).
+                if self.signals.vu_running {
+                    self.phase = CmdPhase::WaitMscnt;
+                } else {
+                    self.latch_itop_and_top_on_vu_start();
+                    self.push_action(VifAction::ContinueVu);
+                    self.finish_command();
+                }
+            }
+            0x20 => {
+                // STMASK: next 1 word -> MASK.
+                self.phase = CmdPhase::StMask;
+            }
+            0x30 => {
+                // STROW: next 4 words -> R0..R3.
+                self.sub_index = 0;
+                self.phase = CmdPhase::StRow;
+            }
+            0x31 => {
+                // STCOL: next 4 words -> C0..C3.
+                self.sub_index = 0;
+                self.phase = CmdPhase::StCol;
+            }
+            0x4A => {
+                // MPG: load (NUM == 0 ? 256 : NUM) * 8 bytes into VU code at IMM * 8.
+                let qwords_or_insts = if num == 0 { 256u32 } else { num };
+                self.pending_addr = imm.wrapping_mul(8);
+                self.remaining_units = qwords_or_insts * 2; // 2 words per 8-byte instruction
+                self.num = num;
+                self.phase =
+                    if self.signals.vu_running { CmdPhase::WaitMpg } else { CmdPhase::MpgData };
+            }
+            0x50 if is_vif1 => {
+                // DIRECT (VIF1): send (IMM == 0 ? 65536 : IMM) quadwords to PATH2.
+                self.remaining_units = if imm == 0 { 65_536 } else { u32::from(imm) };
+                self.align_fifo_to_qword();
+                self.phase = CmdPhase::Direct;
+            }
+            0x51 if is_vif1 => {
+                // DIRECTHL (VIF1): same as DIRECT, stalls while PATH3 is in IMAGE mode.
+                self.remaining_units = if imm == 0 { 65_536 } else { u32::from(imm) };
+                self.align_fifo_to_qword();
+                self.phase = CmdPhase::DirectHl;
+            }
+            0x60..=0x7F => {
+                // UNPACK: bits 0..3 = format, bit 4 = write masking,
+                // IMM[9:0] = qword addr (+ TOPS if VIF1 and IMM[15]), IMM[14] = zero-extend.
+                let Some(fmt) = UnpackFormat::from_low_nibble(op) else {
+                    self.flag_invalid_cmd();
+                    return;
+                };
+                let masked = (op & 0x10) != 0;
+                let unsigned = (imm & 0x4000) != 0;
+                let mut addr = imm & 0x03FF;
+                if is_vif1 && (imm & 0x8000) != 0 {
+                    addr = (addr + (self.tops as u16)) & 0x03FF;
+                }
+                let count = if num == 0 { 256u16 } else { num as u16 };
+                self.num = num;
+                self.unpack = UnpackState::start(fmt, masked, unsigned, addr, count);
+                self.phase = CmdPhase::Unpack;
+            }
+            _ => {
+                self.flag_invalid_cmd();
+            }
+        }
+    }
+
+    fn flag_invalid_cmd(&mut self) {
+        if (self.err & err::ME1) == 0 {
+            self.stat |= stat::ER1;
+        }
+        self.phase = CmdPhase::Idle;
+        self.pending_irq_bit = false;
+    }
+
+    fn latch_itop_and_top_on_vu_start(&mut self) {
+        // Latches staged ITOPS into ITOP. For VIF1 double buffering, toggles DBF
+        // and updates TOP/TOPS per `STAT.DBF` (`0 => BASE`, `1 => BASE + OFST`;
+        // ps2tek, "VIF I/O Registers"). Exact swap timing awaits `ps2autotests`.
+        self.itop = self.itops & 0x03FF;
+        if self.unit == VifUnit::Vif1 {
+            self.top = self.tops & 0x03FF;
+            self.stat ^= stat::DBF;
+            self.tops = if (self.stat & stat::DBF) != 0 {
+                (self.base + self.ofst) & 0x03FF
+            } else {
+                self.base & 0x03FF
+            };
+        }
+    }
+
+    fn finish_command(&mut self) {
+        self.phase = CmdPhase::Idle;
+        if self.pending_irq_bit {
+            self.pending_irq_bit = false;
+            if (self.err & err::MII) == 0 {
+                self.stat |= stat::INT;
+                self.stall_next_on_int = true;
+                let mut lines = Lines(self.raised_irqs);
+                lines.raise_ee(self.unit.irq());
+                self.raised_irqs = lines.0;
+            }
+        }
+        if self.stop_after_cmd {
+            self.stop_after_cmd = false;
+            self.stat |= stat::VSS;
+        }
+    }
+
+    fn refresh_stat_flags(&mut self) {
+        // Update VEW, VGW, VPS, and FQC dynamically from live state.
+        let mut s = self.stat & !(stat::VPS_MASK | stat::VEW | stat::VGW | stat::FQC_MASK);
+        if self.signals.vu_running {
+            s |= stat::VEW;
+        }
+        if self.unit == VifUnit::Vif1 {
+            let gif_wait = match self.phase {
+                CmdPhase::Direct => !self.signals.gif_path2_ready,
+                CmdPhase::DirectHl => {
+                    !self.signals.gif_path2_ready || self.signals.gif_path3_image_mode
+                }
+                CmdPhase::WaitFlush | CmdPhase::WaitMscalf => {
+                    self.signals.gif_path1_active || self.signals.gif_path2_active
+                }
+                CmdPhase::WaitFlushA => {
+                    self.signals.gif_path1_active
+                        || self.signals.gif_path2_active
+                        || self.signals.gif_path3_pending
+                }
+                _ => false,
+            };
+            if gif_wait {
+                s |= stat::VGW;
+            }
+        } else {
+            s &= !(stat::VGW | stat::DBF | stat::FDR);
+        }
+
+        let vps = match self.phase {
+            CmdPhase::Idle => stat::VPS_IDLE,
+            CmdPhase::StMask | CmdPhase::StRow | CmdPhase::StCol => stat::VPS_WAIT_DATA,
+            CmdPhase::WaitFlushE
+            | CmdPhase::WaitFlush
+            | CmdPhase::WaitFlushA
+            | CmdPhase::WaitMscal
+            | CmdPhase::WaitMscalf
+            | CmdPhase::WaitMscnt
+            | CmdPhase::WaitMpg => stat::VPS_DECODING,
+            CmdPhase::MpgData | CmdPhase::Direct | CmdPhase::DirectHl | CmdPhase::Unpack => {
+                stat::VPS_TRANSFERRING
+            }
+        };
+        s |= vps;
+        s |= (u32::from(self.fifo_len) & 0x1F) << stat::FQC_SHIFT;
+        self.stat = s;
+    }
+
+    fn push_fifo_qword(&mut self, qw: Qword) -> bool {
+        if usize::from(self.fifo_len) >= self.unit.fifo_capacity() {
+            return false;
+        }
+        let tail = (usize::from(self.fifo_head) + usize::from(self.fifo_len)) % VIF1_FIFO_QWORDS;
+        self.fifo[tail] = qword_to_words(qw);
+        self.fifo_len += 1;
+        true
+    }
+
+    fn peek_word(&self) -> Option<u32> {
+        if self.fifo_len == 0 {
+            return None;
+        }
+        let head = usize::from(self.fifo_head) % VIF1_FIFO_QWORDS;
+        Some(self.fifo[head][usize::from(self.fifo_word_idx & 3)])
+    }
+
+    fn pop_word(&mut self) -> Option<u32> {
+        let word = self.peek_word()?;
+        self.fifo_word_idx += 1;
+        if self.fifo_word_idx >= 4 {
+            self.fifo_word_idx = 0;
+            self.fifo_head = (self.fifo_head + 1) % (VIF1_FIFO_QWORDS as u8);
+            self.fifo_len -= 1;
+        }
+        Some(word)
+    }
+
+    fn align_fifo_to_qword(&mut self) {
+        if self.fifo_word_idx != 0 && self.fifo_len > 0 {
+            self.fifo_word_idx = 0;
+            self.fifo_head = (self.fifo_head + 1) % (VIF1_FIFO_QWORDS as u8);
+            self.fifo_len -= 1;
+        }
+    }
+
+    fn pop_qword(&mut self) -> Option<[u32; 4]> {
+        self.align_fifo_to_qword();
+        if self.fifo_len == 0 {
+            return None;
+        }
+        let head = usize::from(self.fifo_head) % VIF1_FIFO_QWORDS;
+        let qw = self.fifo[head];
+        self.fifo_head = ((head + 1) % VIF1_FIFO_QWORDS) as u8;
+        self.fifo_len -= 1;
+        Some(qw)
+    }
+
+    fn push_action(&mut self, action: VifAction) {
+        if usize::from(self.actions_len) >= ACTION_QUEUE_LEN {
+            return;
+        }
+        let tail =
+            (usize::from(self.actions_head) + usize::from(self.actions_len)) % ACTION_QUEUE_LEN;
+        self.actions[tail] = ActionSlot::from_action(action);
+        self.actions_len += 1;
+    }
+
+    fn read_reg(&mut self, offset: u32) -> u32 {
+        self.refresh_stat_flags();
+        let is_vif1 = self.unit == VifUnit::Vif1;
+        match offset {
+            REG_STAT => self.stat,
+            REG_ERR => self.err,
+            REG_MARK => self.mark,
+            REG_CYCLE => self.cycle,
+            REG_MODE => self.mode,
+            REG_NUM => self.num,
+            REG_MASK => self.mask,
+            REG_CODE => self.code,
+            REG_ITOPS => self.itops,
+            REG_BASE if is_vif1 => self.base,
+            REG_OFST if is_vif1 => self.ofst,
+            REG_TOPS if is_vif1 => self.tops,
+            REG_ITOP => self.itop,
+            REG_TOP if is_vif1 => self.top,
+            REG_R0 => self.row[0],
+            REG_R1 => self.row[1],
+            REG_R2 => self.row[2],
+            REG_R3 => self.row[3],
+            REG_C0 => self.col[0],
+            REG_C1 => self.col[1],
+            REG_C2 => self.col[2],
+            REG_C3 => self.col[3],
+            _ => 0,
+        }
+    }
+
+    fn write_reg(&mut self, offset: u32, value: u32) {
+        match offset {
+            REG_FBRST => {
+                if (value & fbrst::RST) != 0 {
+                    self.reset();
+                    return;
+                }
+                if (value & fbrst::FBK) != 0 {
+                    self.stat |= stat::VFS;
+                }
+                if (value & fbrst::STP) != 0 {
+                    if self.phase == CmdPhase::Idle {
+                        self.stat |= stat::VSS;
+                    } else {
+                        self.stop_after_cmd = true;
+                    }
+                }
+                if (value & fbrst::STC) != 0 {
+                    self.stat &= !stat::STC_CLEAR_MASK;
+                    self.stall_next_on_int = false;
+                    self.stop_after_cmd = false;
+                }
+            }
+            REG_ERR => {
+                self.err = value & (err::MII | err::ME0 | err::ME1);
+            }
+            REG_MARK => {
+                // ps2tek, "VIF I/O Registers": writes clear MRK flag in VIFn_STAT.
+                self.mark = value & 0xFFFF;
+                self.stat &= !stat::MRK;
+            }
+            _ => {}
+        }
+        self.refresh_stat_flags();
+    }
+
+    fn normalize_after_load(&mut self) {
+        self.fifo_head %= VIF1_FIFO_QWORDS as u8;
+        self.fifo_len = self.fifo_len.min(self.unit.fifo_capacity() as u8);
+        self.fifo_word_idx &= 3;
+        self.actions_head %= ACTION_QUEUE_LEN as u8;
+        self.actions_len = self.actions_len.min(ACTION_QUEUE_LEN as u8);
+        self.sub_index &= 3;
+        self.unpack.normalize();
+    }
+}
+
+impl Timed for Vif {
+    fn next_event(&self) -> Cycle {
+        if self.can_step() { self.at.saturating_add(1) } else { NEVER }
+    }
+
+    fn catch_up(&mut self, to: Cycle) {
+        if to <= self.at {
+            return;
+        }
+        while self.at < to {
+            if !self.can_step() {
+                self.refresh_stat_flags();
+                self.at = to;
+                break;
+            }
+            self.step_one_cycle();
+        }
+    }
+}
+
+impl DmaPeer for Vif {
+    fn dreq(&mut self, now: Cycle) -> bool {
+        self.catch_up(now);
+        if self.unit == VifUnit::Vif1 && (self.stat & stat::FDR) != 0 {
+            self.fifo_len > 0
+        } else {
+            self.fifo_free_qwords() > 0
+        }
+    }
+
+    fn transfer_qwords(&mut self, dir: Direction, data: &mut [Qword], now: Cycle) -> usize {
+        self.catch_up(now);
+        let mut moved = 0usize;
+        match dir {
+            Direction::ToPeer => {
+                for &qw in data.iter() {
+                    if !self.push_fifo_qword(qw) {
+                        break;
+                    }
+                    moved += 1;
+                }
+            }
+            Direction::FromPeer => {
+                if self.unit == VifUnit::Vif1 && (self.stat & stat::FDR) != 0 {
+                    for dst in data.iter_mut() {
+                        let Some(words) = self.pop_qword() else {
+                            break;
+                        };
+                        *dst = words_to_qword(words);
+                        moved += 1;
+                    }
+                }
+            }
+        }
+        self.refresh_stat_flags();
+        moved
+    }
+
+    fn end(&mut self, now: Cycle) {
+        self.catch_up(now);
+    }
+}
+
+impl Device for Vif {
+    fn read8(&mut self, offset: u32, now: Cycle) -> (u8, Cost) {
+        self.catch_up(now);
+        let shift = (offset & 3) * 8;
+        ((self.read_reg(offset & !3) >> shift) as u8, 0)
+    }
+
+    fn read16(&mut self, offset: u32, now: Cycle) -> (u16, Cost) {
+        self.catch_up(now);
+        let shift = (offset & 2) * 8;
+        ((self.read_reg(offset & !3) >> shift) as u16, 0)
+    }
+
+    fn read32(&mut self, offset: u32, now: Cycle) -> (u32, Cost) {
+        self.catch_up(now);
+        (self.read_reg(offset), 0)
+    }
+
+    fn read64(&mut self, offset: u32, now: Cycle) -> (u64, Cost) {
+        self.catch_up(now);
+        (u64::from(self.read_reg(offset)), 0)
+    }
+
+    fn read128(&mut self, offset: u32, now: Cycle) -> (u128, Cost) {
+        self.catch_up(now);
+        (u128::from(self.read_reg(offset)), 0)
+    }
+
+    fn write8(&mut self, offset: u32, value: u8, now: Cycle) -> Cost {
+        self.catch_up(now);
+        self.write_reg(offset & !3, u32::from(value));
+        0
+    }
+
+    fn write16(&mut self, offset: u32, value: u16, now: Cycle) -> Cost {
+        self.catch_up(now);
+        self.write_reg(offset & !3, u32::from(value));
+        0
+    }
+
+    fn write32(&mut self, offset: u32, value: u32, now: Cycle) -> Cost {
+        self.catch_up(now);
+        self.write_reg(offset, value);
+        0
+    }
+
+    fn write64(&mut self, offset: u32, value: u64, now: Cycle) -> Cost {
+        self.catch_up(now);
+        self.write_reg(offset, value as u32);
+        0
+    }
+
+    fn write128(&mut self, offset: u32, value: u128, now: Cycle) -> Cost {
+        self.catch_up(now);
+        self.write_reg(offset, value as u32);
+        0
+    }
+}
+
+/// Both VIFs, saved in one section (`VIF `).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Vifs {
     /// VIF0.
@@ -46,20 +1108,29 @@ pub struct Vifs {
 state_struct!(Vifs { vif0, vif1 });
 
 impl Vifs {
+    /// Creates both VIFs with their documented unit identities and FIFO sizes.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { vif0: Vif::new(VifUnit::Vif0), vif1: Vif::new(VifUnit::Vif1) }
+    }
+
     /// Saves or loads the VIFs' section.
     pub fn state_section(&mut self, io: &mut StateIo) {
         io.section(SECTION, VERSION, |io, _version| io.io(self));
+        if io.loading() {
+            self.vif0.normalize_after_load();
+            self.vif1.normalize_after_load();
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn qword_to_words(qw: Qword) -> [u32; 4] {
+    [qw as u32, (qw >> 32) as u32, (qw >> 64) as u32, (qw >> 96) as u32]
+}
 
-    #[test]
-    fn the_saved_layout_of_the_vifs_is_pinned() {
-        let mut io = StateIo::probe();
-        Vifs::default().state_section(&mut io);
-        assert_eq!(io.shape(), "VIF v1{8,4,8,4,}");
-    }
+fn words_to_qword(words: [u32; 4]) -> Qword {
+    u128::from(words[0])
+        | (u128::from(words[1]) << 32)
+        | (u128::from(words[2]) << 64)
+        | (u128::from(words[3]) << 96)
 }

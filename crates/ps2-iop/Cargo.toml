@@ -13,5 +13,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+forge-r3000.workspace = true
 forge-state.workspace = true
 ps2-types.workspace = true
+
+[dev-dependencies]
+ps2-sif.workspace = true

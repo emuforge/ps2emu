@@ -17,6 +17,11 @@ publish = false
 
 [workspace.dependencies]
 # What every emuforge emulator shares, pinned to one commit of emuforge/forge.
+# Local paths while the forge-r3000 and forge-disc DVD/UDF change-shared commits
+# remain local (guides/playbooks/change-shared.md); switch to git + rev matching
+# forge-state and drop [patch] once pushed to emuforge/forge.
+forge-disc = { path = "../forge/crates/forge-disc" }
+forge-r3000 = { path = "../forge/crates/forge-r3000" }
 forge-state = { git = "https://github.com/emuforge/forge", rev = "1c1def12f3047ab312e722f86f7682455c9c19b5" }
 ps2-types = { path = "crates/ps2-types" }
 ps2-ee = { path = "crates/ps2-ee" }
@@ -49,3 +54,8 @@ opt-level = 1
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
+
+# Keep forge-state on the same local forge crate instance as forge-r3000 while
+# the forge-r3000 and forge-disc change-shared commits remain local.
+[patch."https://github.com/emuforge/forge"]
+forge-state = { path = "../forge/crates/forge-state" }

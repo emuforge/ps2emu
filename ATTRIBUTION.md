@@ -78,7 +78,8 @@ are used (owner decision, 2026-12-15), and each one is listed here before it is 
 | [ps2tek](https://psi-rockin.github.io/ps2tek/), at a commit named in `docs/hw/README.md` | psi-rockin and contributors | none stated: [see the caveat](#a-caveat-about-ps2tek) | the memory and I/O maps, the EE and its timers, interrupt controller and DMAC, the GIF, GS, VIF, VU and IPU, the I/O processor and its peripherals, and the SIF. Facts only |
 | The MIPS architecture manuals (MIPS III, MIPS IV, and MIPS R4000 Microprocessor User's Manual, 2nd Edition) | MIPS Technologies | public documents | the instruction sets and COP0/TLB architecture that the EE and the I/O processor share with other MIPS processors |
 | *TX System RISC: TX79 Core Architecture* (Rev. 2.0) | Toshiba Corporation | public chip maker's data sheet | R5900-specific MMI instructions, `CACHE` sub-opcodes, 3-operand multiply/accumulate, `LQ`/`SQ`, and COP0/COP1 specifics. Facts only; built from scratch (owner approval 2026-12-15) |
-| ECMA-119 (ISO 9660), ECMA-130 (CD-ROM), ECMA-267 (DVD-ROM) and ECMA-167 with OSTA UDF | Ecma International, OSTA | public standards | the discs' sectors and file systems |
+| ECMA-119 (ISO 9660), ECMA-130 (CD-ROM), ECMA-267 (DVD-ROM) and ECMA-167 with OSTA UDF | Ecma International, OSTA | public standards | the discs' sectors and file systems (`forge-disc`, `ps2-cdvd`) |
+| ITU-T Rec. H.262 (ISO/IEC 13818-2) and ITU-R Rec. BT.601 | ITU, ISO/IEC | public standards | MPEG-2 bitstream framing and YCbCr-to-RGB color space conversion (`ps2-ipu` `07h CSC` and future `IDEC`/`BDEC`/`VDEC` decoding). Facts only |
 | *Tool Interface Standard (TIS) Executable and Linking Format (ELF) Specification* (Version 1.2, May 1995) | TIS Committee | public specification | the ELF32 header and program header layout used to sideload MIPS executables into EE main RAM (`ps2emu-core::elf`). Facts only |
 | ps2autotests | its authors | ISC (root `LICENSE.md`) and AFL-2.0 (`common/` helpers), pinned at `97469ffbed8631277b94e28d01dabd702aa97ef3` | allowed by an owner (2026-12-15), pinned by commit. Test programs with expected results recorded on a console, built and run from a folder outside the repository (`$PS2_TESTS`). Their expected values are data, never proof |
 | ps2sdk (ps2dev) | its authors | AFL-2.0 | the toolchain that builds the test programs above, outside the repository. Nothing of it is in ps2emu, and it is not a source for facts |
@@ -97,8 +98,7 @@ with a finding: the game or test that needs it, and what differed.
 
 | What | From | License | Used for |
 |---|---|---|---|
-| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-c`, `forge-disc`, `forge-state`, `forge-firmware`, `forge-jit-memory` and others, listed as they are added) | emuforge | MPL-2.0 | the app, the C core API, discs, how state is saved, the firmware watch and executable JIT memory |
-| `ps1-r3000`, from [ps1emu](https://github.com/emuforge/ps1emu) | emuforge | MPL-2.0 | *planned:* the I/O processor's core, after it is moved into forge |
+| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-c`, `forge-disc`, `forge-r3000`, `forge-state`, `forge-firmware`, `forge-jit-memory` and others, listed as they are added) | emuforge | MPL-2.0 | the app, the C core API, CD/DVD discs and UDF (`forge-disc`), the IOP MIPS I core (`forge-r3000`, generalized from `ps1emu`'s MPL-2.0 `ps1-r3000`), how state is saved (`forge-state`), the firmware watch and executable JIT memory |
 
 ## Crates that it is built with
 

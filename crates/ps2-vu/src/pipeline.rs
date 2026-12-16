@@ -1,0 +1,473 @@
+//! Plain-data VU pipeline state: FMAC hazards and flag delays, FDIV, EFU, and XGKICK.
+//!
+//! Source: ps2tek (`1c91660`), "VU Registers" (4-cycle MAC/CLIP flag delay) and
+//! "VU Pipelining" (FMAC 6-stage pipeline and 3-cycle RAW stall, FDIV 7/13-cycle
+//! latencies, VU1 EFU 11..54-cycle latencies, VU1 XGKICK double-kick stall).
+//!
+//! All queues are fixed-size arrays so running allocates no heap memory and the
+//! entire pipeline state saves cleanly in `forge-state`.
+
+use forge_state::state_struct;
+
+/// Maximum pending FMAC VF writes tracked concurrently (up to 2 per cycle over 3
+/// stall cycles).
+pub const FMAC_HAZARD_SLOTS: usize = 6;
+
+/// Depth of the 4-cycle FMAC MAC/CLIP flag writeback queue (ps2tek, "VU Registers").
+pub const FLAG_DELAY_SLOTS: usize = 4;
+
+/// Fixed capacity (in quadwords) of the staged XGKICK PATH1 output buffer.
+///
+/// The core drains staged quadwords to `ps2-gif` (`GifPath::Path1`) at each sync
+/// boundary; when full, the XGKICK transfer pauses without allocating.
+pub const PATH1_QUEUE_QWORDS: usize = 16;
+
+/// One pending VF register write in the FMAC pipeline (ps2tek, "FMAC Pipeline").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FmacWrite {
+    /// Target `vf` register (`1..=31`; `0` means slot unused).
+    pub reg: u8,
+    /// Per-field bitmask (`bit 3 = x, bit 2 = y, bit 1 = z, bit 0 = w`).
+    pub mask: u8,
+    /// Remaining stall cycles (`0` means writeback completed).
+    pub cycles_left: u8,
+}
+
+state_struct!(FmacWrite { reg, mask, cycles_left });
+
+/// One pending MAC/CLIP flag writeback in the 4-cycle FMAC pipeline
+/// (ps2tek, "VU Registers", "MAC Flags" and "Clip Flags").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlagWrite {
+    /// Remaining cycles until writeback (`0` means slot unused).
+    pub cycles_left: u8,
+    /// Whether this entry updates MAC flags (and Status Z/S/U/O).
+    pub update_mac: bool,
+    /// New 16-bit MAC flag value to commit.
+    pub mac: u16,
+    /// Whether this entry shifts a 6-bit result into the 24-bit CLIP register.
+    pub update_clip: bool,
+    /// 6-bit CLIP flag result (`bits 5..0 = {-z, +z, -y, +y, -x, +x}`).
+    pub clip_bits: u8,
+}
+
+state_struct!(FlagWrite { cycles_left, update_mac, mac, update_clip, clip_bits });
+
+/// FMAC RAW hazard tracker and 4-cycle MAC/CLIP flag delay queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FmacPipe {
+    /// Pending VF writes that can stall subsequent FMAC readers up to 3 cycles.
+    pub hazards: [FmacWrite; FMAC_HAZARD_SLOTS],
+    /// Pending MAC/CLIP flag updates delayed by 4 cycles.
+    pub flags: [FlagWrite; FLAG_DELAY_SLOTS],
+}
+
+state_struct!(FmacPipe { hazards, flags });
+
+impl FmacPipe {
+    /// Returns the number of stall cycles needed before reading `reg` with field
+    /// mask `mask`.
+    ///
+    /// Hazard checks apply only to `vf01..=vf31` per field; `vf00`, `ACC`, `I`,
+    /// `Q`, `P`, and `R` are never hazard-checked (ps2tek, "FMAC Pipeline").
+    #[must_use]
+    pub fn hazard_stall(&self, reg: u8, mask: u8) -> u8 {
+        if reg == 0 || mask == 0 {
+            return 0;
+        }
+        let mut stall = 0u8;
+        for entry in &self.hazards {
+            if entry.cycles_left > 0 && entry.reg == reg && (entry.mask & mask) != 0 {
+                stall = stall.max(entry.cycles_left);
+            }
+        }
+        stall
+    }
+
+    /// Records a new VF write that will complete after 3 stall cycles (initial
+    /// counter is 4 because the pipeline ticks once at the end of the issue cycle).
+    pub fn record_write(&mut self, reg: u8, mask: u8) {
+        if reg == 0 || mask == 0 {
+            return;
+        }
+        // Reuse an empty slot or overwrite the oldest slot if full.
+        if let Some(slot) = self.hazards.iter_mut().find(|e| e.cycles_left == 0) {
+            *slot = FmacWrite { reg, mask, cycles_left: 4 };
+            return;
+        }
+        let mut oldest = 0usize;
+        for (i, entry) in self.hazards.iter().enumerate() {
+            if entry.cycles_left < self.hazards[oldest].cycles_left {
+                oldest = i;
+            }
+        }
+        self.hazards[oldest] = FmacWrite { reg, mask, cycles_left: 4 };
+    }
+
+    /// Schedules a MAC flag update to commit 4 cycles from now.
+    pub fn schedule_mac(&mut self, mac: u16) {
+        self.push_flag(FlagWrite {
+            cycles_left: 4,
+            update_mac: true,
+            mac,
+            update_clip: false,
+            clip_bits: 0,
+        });
+    }
+
+    /// Schedules a 6-bit CLIP flag update to commit 4 cycles from now.
+    pub fn schedule_clip(&mut self, clip_bits: u8) {
+        self.push_flag(FlagWrite {
+            cycles_left: 4,
+            update_mac: false,
+            mac: 0,
+            update_clip: true,
+            clip_bits: clip_bits & 0x3F,
+        });
+    }
+
+    fn push_flag(&mut self, write: FlagWrite) {
+        if let Some(slot) = self.flags.iter_mut().find(|e| e.cycles_left == 0) {
+            *slot = write;
+            return;
+        }
+        let mut oldest = 0usize;
+        for (i, entry) in self.flags.iter().enumerate() {
+            if entry.cycles_left < self.flags[oldest].cycles_left {
+                oldest = i;
+            }
+        }
+        self.flags[oldest] = write;
+    }
+
+    /// Advances the FMAC pipeline by one VU cycle, committing any flags whose
+    /// 4-cycle delay has elapsed.
+    pub fn tick(&mut self, mac_flags: &mut u16, clip_flags: &mut u32, status_flags: &mut u16) {
+        for entry in &mut self.hazards {
+            if entry.cycles_left > 0 {
+                entry.cycles_left -= 1;
+                if entry.cycles_left == 0 {
+                    entry.reg = 0;
+                    entry.mask = 0;
+                }
+            }
+        }
+        for entry in &mut self.flags {
+            if entry.cycles_left > 0 {
+                entry.cycles_left -= 1;
+                if entry.cycles_left == 0 {
+                    if entry.update_mac {
+                        *mac_flags = entry.mac;
+                        update_status_from_mac(status_flags, entry.mac);
+                    }
+                    if entry.update_clip {
+                        *clip_flags = ((*clip_flags << 6) | u32::from(entry.clip_bits)) & 0xFF_FFFF;
+                    }
+                    *entry = FlagWrite::default();
+                }
+            }
+        }
+    }
+
+    /// Returns whether any pending FMAC hazard or delayed flag write is active.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.hazards.iter().any(|e| e.cycles_left > 0)
+            || self.flags.iter().any(|e| e.cycles_left > 0)
+    }
+
+    /// Returns the soonest remaining cycle count for any pending flag commit.
+    #[must_use]
+    pub fn soonest_event(&self) -> Option<u64> {
+        self.flags.iter().filter(|e| e.cycles_left > 0).map(|e| u64::from(e.cycles_left)).min()
+    }
+}
+
+/// Updates the `Z`, `S`, `U`, `O` status bits and their sticky counterparts
+/// `ZS`, `SS`, `US`, `OS` from the 16-bit MAC flag register
+/// (ps2tek, "VU Registers", "Status Flags").
+pub fn update_status_from_mac(status: &mut u16, mac: u16) {
+    let z = u16::from((mac & 0x000F) != 0);
+    let s = u16::from((mac & 0x00F0) != 0);
+    let u = u16::from((mac & 0x0F00) != 0);
+    let o = u16::from((mac & 0xF000) != 0);
+    let current = z | (s << 1) | (u << 2) | (o << 3);
+    // Preserve I (bit 4), D (bit 5), and all sticky bits (bits 6..11).
+    *status = (*status & !0x000F) | current | (current << 6);
+}
+
+/// FDIV pipeline state (`DIV`, `SQRT`: 7 cycles; `RSQRT`: 13 cycles; ps2tek,
+/// "FDIV Pipeline").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FdivPipe {
+    /// Whether an FDIV operation is currently in flight.
+    pub busy: bool,
+    /// Remaining cycles until `Q` and Status `I`/`D` are updated.
+    pub cycles_left: u8,
+    /// Result waiting to be written into `Q`.
+    pub pending_q: u32,
+    /// Pending `I` (invalid) status flag.
+    pub pending_invalid: bool,
+    /// Pending `D` (division by zero) status flag.
+    pub pending_div_zero: bool,
+}
+
+state_struct!(FdivPipe { busy, cycles_left, pending_q, pending_invalid, pending_div_zero });
+
+impl FdivPipe {
+    /// Latency for `DIV` and `SQRT` in VU cycles (ps2tek, "FDIV Pipeline").
+    pub const DIV_SQRT_LATENCY: u8 = 7;
+    /// Latency for `RSQRT` in VU cycles (ps2tek, "FDIV Pipeline").
+    pub const RSQRT_LATENCY: u8 = 13;
+
+    /// Starts a new FDIV operation. Callers must stall while `self.busy` first.
+    pub fn start(&mut self, latency: u8, result: u32, invalid: bool, div_zero: bool) {
+        self.busy = true;
+        self.cycles_left = latency;
+        self.pending_q = result;
+        self.pending_invalid = invalid;
+        self.pending_div_zero = div_zero;
+    }
+
+    /// Advances the FDIV pipeline by one cycle, writing `Q` and Status `I`/`D`
+    /// when complete.
+    pub fn tick(&mut self, q: &mut u32, status_flags: &mut u16) {
+        if !self.busy {
+            return;
+        }
+        self.cycles_left = self.cycles_left.saturating_sub(1);
+        if self.cycles_left == 0 {
+            *q = self.pending_q;
+            let i_bit = u16::from(self.pending_invalid) << 4;
+            let d_bit = u16::from(self.pending_div_zero) << 5;
+            // Clear current I/D (bits 4..5), set new I/D, OR into sticky IS/DS (bits 10..11).
+            *status_flags = (*status_flags & !0x0030) | i_bit | d_bit | ((i_bit | d_bit) << 6);
+            self.busy = false;
+        }
+    }
+}
+
+/// VU1 Elementary Function Unit (EFU) pipeline state (ps2tek, "EFU Pipeline").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EfuPipe {
+    /// Whether an EFU operation is currently in flight.
+    pub busy: bool,
+    /// Remaining cycles until `P` is updated.
+    pub cycles_left: u8,
+    /// Result waiting to be written into `P`.
+    pub pending_p: u32,
+}
+
+state_struct!(EfuPipe { busy, cycles_left, pending_p });
+
+impl EfuPipe {
+    /// Returns whether issuing another EFU instruction or `WAITP` must stall.
+    ///
+    /// ps2tek ("EFU Pipeline"): "hazard checks do not occur for the writeback
+    /// stage, meaning that a stall lasts for one cycle less than usual."
+    #[must_use]
+    pub const fn should_stall(&self) -> bool {
+        self.busy && self.cycles_left > 1
+    }
+
+    /// Commits a completing writeback (`cycles_left == 1`) into `p` before a
+    /// back-to-back EFU instruction starts on the same cycle.
+    pub fn commit_writeback(&mut self, p: &mut u32) {
+        if self.busy && self.cycles_left == 1 {
+            *p = self.pending_p;
+            self.busy = false;
+            self.cycles_left = 0;
+        }
+    }
+
+    /// Starts a new EFU operation with its documented latency.
+    pub fn start(&mut self, latency: u8, result: u32) {
+        self.busy = true;
+        self.cycles_left = latency;
+        self.pending_p = result;
+    }
+
+    /// Advances the EFU pipeline by one cycle, writing `P` when complete.
+    pub fn tick(&mut self, p: &mut u32) {
+        if !self.busy {
+            return;
+        }
+        self.cycles_left = self.cycles_left.saturating_sub(1);
+        if self.cycles_left == 0 {
+            *p = self.pending_p;
+            self.busy = false;
+        }
+    }
+}
+
+/// VU1 `XGKICK` -> GIF PATH1 streaming state (ps2tek, "XGKICK Pipeline", "GIFtags").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XgKickPipe {
+    /// Whether a PATH1 transfer is currently active.
+    pub active: bool,
+    /// Next byte address in VU1 data memory (16-byte aligned, wraps at 16 KB).
+    pub addr: u16,
+    /// Whether the next quadword read from VU1 data memory is a GIFtag.
+    pub reading_tag: bool,
+    /// Remaining data quadwords for the current GIFtag primitive.
+    pub remaining_qwords: u32,
+    /// Whether the current GIFtag has `EOP == 1`.
+    pub current_eop: bool,
+    /// Whether a second `XGKICK` is queued behind the active transfer.
+    pub queued: bool,
+    /// Queued start address (byte offset in VU1 data memory).
+    pub queued_addr: u16,
+    /// Set by a second `XGKICK` while active so the instruction *after* the
+    /// second `XGKICK` stalls until the first transfer completes (ps2tek,
+    /// "XGKICK Pipeline").
+    pub stall_after_second: bool,
+    /// Fixed-capacity ring buffer of quadwords staged for `GifPath::Path1`.
+    pub out_qwords: [[u32; 4]; PATH1_QUEUE_QWORDS],
+    /// Read cursor in `out_qwords`.
+    pub out_head: u8,
+    /// Number of staged quadwords in `out_qwords`.
+    pub out_len: u8,
+}
+
+state_struct!(XgKickPipe {
+    active,
+    addr,
+    reading_tag,
+    remaining_qwords,
+    current_eop,
+    queued,
+    queued_addr,
+    stall_after_second,
+    out_qwords,
+    out_head,
+    out_len,
+});
+
+impl XgKickPipe {
+    /// Starts or queues an `XGKICK` transfer from byte address `addr` in VU1
+    /// data memory (ps2tek, "XGKICK Pipeline").
+    pub fn kick(&mut self, addr: u16) {
+        let aligned = addr & 0x3FF0;
+        if !self.active {
+            self.start_transfer(aligned);
+        } else {
+            self.queued = true;
+            self.queued_addr = aligned;
+            self.stall_after_second = true;
+        }
+    }
+
+    fn start_transfer(&mut self, addr: u16) {
+        self.active = true;
+        self.addr = addr & 0x3FF0;
+        self.reading_tag = true;
+        self.remaining_qwords = 0;
+        self.current_eop = false;
+    }
+
+    /// Pops the oldest staged PATH1 quadword for the GIF, if any.
+    pub fn pop_qword(&mut self) -> Option<[u32; 4]> {
+        if self.out_len == 0 {
+            return None;
+        }
+        let head = usize::from(self.out_head) % PATH1_QUEUE_QWORDS;
+        let qw = self.out_qwords[head];
+        self.out_head = ((head + 1) % PATH1_QUEUE_QWORDS) as u8;
+        self.out_len -= 1;
+        Some(qw)
+    }
+
+    /// Advances an active `XGKICK` transfer by one quadword if `gif_ready` and
+    /// the staging buffer has room.
+    ///
+    /// GIFtag parsing follows ps2tek (`1c91660`), "GIFtags":
+    /// - bits `0..14`: `NLOOP`
+    /// - bit `15`: `EOP`
+    /// - bits `58..59`: `FLG` (`0` = PACKED, `1` = REGLIST, `2 | 3` = IMAGE)
+    /// - bits `60..63`: `NREGS` (`0` means 16)
+    ///
+    /// Exact quadwords-per-cycle rate of PATH1 is not stated in ps2tek (`1c91660`);
+    /// streaming one quadword per VU cycle while ready is a documented placeholder
+    /// until a timing test settles it.
+    pub fn tick(&mut self, vu1_data: &[u8], gif_ready: bool) {
+        if !self.active || !gif_ready || usize::from(self.out_len) >= PATH1_QUEUE_QWORDS {
+            return;
+        }
+        if vu1_data.len() < 16 {
+            self.finish_transfer();
+            return;
+        }
+        let base = usize::from(self.addr) % vu1_data.len();
+        let qw = read_qword_le(vu1_data, base);
+        self.push_qword(qw);
+        self.addr = ((base + 16) % vu1_data.len()) as u16;
+
+        if self.reading_tag {
+            let lo = u64::from(qw[0]) | (u64::from(qw[1]) << 32);
+            let nloop = (lo & 0x7FFF) as u32;
+            let eop = ((lo >> 15) & 1) != 0;
+            let flg = (lo >> 58) & 0x3;
+            let nregs_raw = ((lo >> 60) & 0xF) as u32;
+            let nregs = if nregs_raw == 0 { 16 } else { nregs_raw };
+
+            self.current_eop = eop;
+            if nloop == 0 {
+                // ps2tek, "GIFtags": "When NLOOP == 0, all fields are ignored
+                // except EOP and no further processing is done."
+                if eop {
+                    self.finish_transfer();
+                } else {
+                    self.reading_tag = true;
+                }
+            } else {
+                let data_qwords = match flg {
+                    0 => nloop * nregs,               // PACKED: 1 qw per reg
+                    1 => (nloop * nregs).div_ceil(2), // REGLIST: 2 regs per qw
+                    _ => nloop,                       // IMAGE: NLOOP qwords
+                };
+                self.remaining_qwords = data_qwords;
+                self.reading_tag = false;
+            }
+        } else {
+            self.remaining_qwords = self.remaining_qwords.saturating_sub(1);
+            if self.remaining_qwords == 0 {
+                if self.current_eop {
+                    self.finish_transfer();
+                } else {
+                    self.reading_tag = true;
+                }
+            }
+        }
+    }
+
+    fn push_qword(&mut self, qw: [u32; 4]) {
+        let tail = (usize::from(self.out_head) + usize::from(self.out_len)) % PATH1_QUEUE_QWORDS;
+        self.out_qwords[tail] = qw;
+        self.out_len += 1;
+    }
+
+    fn finish_transfer(&mut self) {
+        self.active = false;
+        self.stall_after_second = false;
+        if self.queued {
+            self.queued = false;
+            let next = self.queued_addr;
+            self.start_transfer(next);
+        }
+    }
+}
+
+/// Reads a little-endian 128-bit quadword as `[u32; 4]` from `mem` at `offset`.
+fn read_qword_le(mem: &[u8], offset: usize) -> [u32; 4] {
+    let mut out = [0u32; 4];
+    for (i, lane) in out.iter_mut().enumerate() {
+        let p = (offset + i * 4) % mem.len();
+        *lane = u32::from_le_bytes([
+            mem[p],
+            mem[(p + 1) % mem.len()],
+            mem[(p + 2) % mem.len()],
+            mem[(p + 3) % mem.len()],
+        ]);
+    }
+    out
+}

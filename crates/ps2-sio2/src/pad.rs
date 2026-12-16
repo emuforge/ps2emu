@@ -1,0 +1,318 @@
+//! DualShock and DualShock 2 controller protocol over SIO2.
+//!
+//! Commands, mode bytes, button bit layouts, and pressure byte order come from
+//! ps2tek, "SIO2 Controller Commands" and "SIO2 Standard Controllers".
+
+use forge_state::{state_enum, state_struct};
+
+/// Peripheral selection byte for a controller (ps2tek, "SIO2 Registers").
+pub const PERIPHERAL_ID: u8 = 0x01;
+
+/// Controller hardware model reported by command `45h Query Model and Mode`
+/// (ps2tek, "SIO2 Controller Commands").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PadKind {
+    /// Original DualShock (`model = 0x01`).
+    DualShock,
+    /// DualShock 2 (`model = 0x03`).
+    #[default]
+    DualShock2,
+}
+
+state_enum!(PadKind { DualShock, DualShock2 });
+
+impl PadKind {
+    /// Model byte returned in `45h Query Model and Mode`.
+    #[must_use]
+    pub const fn model_byte(self) -> u8 {
+        match self {
+            Self::DualShock => 0x01,
+            Self::DualShock2 => 0x03,
+        }
+    }
+}
+
+/// Active operating mode of a DualShock / DualShock 2 controller
+/// (ps2tek, "SIO2 Controller Commands").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PadMode {
+    /// Digital mode (`41h`: 2 button bytes).
+    #[default]
+    Digital,
+    /// Analog mode (`73h`: 2 button bytes + 4 stick axis bytes).
+    Analog,
+    /// DualShock 2 analog + pressure mode (`79h`: 2 button + 4 stick + 12 pressure bytes).
+    DualShock2,
+}
+
+state_enum!(PadMode { Digital, Analog, DualShock2 });
+
+impl PadMode {
+    /// Mode byte returned in the second byte of `42h`/`43h` replies.
+    #[must_use]
+    pub const fn id_byte(self) -> u8 {
+        match self {
+            Self::Digital => 0x41,
+            Self::Analog => 0x73,
+            Self::DualShock2 => 0x79,
+        }
+    }
+}
+
+/// Button bit masks in the 16-bit button state word (active-low: `0` = pressed, `1` = released;
+/// ps2tek, "SIO2 Standard Controllers").
+pub mod buttons {
+    /// Bit 0: Select.
+    pub const SELECT: u16 = 1;
+    /// Bit 1: L3.
+    pub const L3: u16 = 1 << 1;
+    /// Bit 2: R3.
+    pub const R3: u16 = 1 << 2;
+    /// Bit 3: Start.
+    pub const START: u16 = 1 << 3;
+    /// Bit 4: D-pad Up.
+    pub const UP: u16 = 1 << 4;
+    /// Bit 5: D-pad Right.
+    pub const RIGHT: u16 = 1 << 5;
+    /// Bit 6: D-pad Down.
+    pub const DOWN: u16 = 1 << 6;
+    /// Bit 7: D-pad Left.
+    pub const LEFT: u16 = 1 << 7;
+    /// Bit 8: L2.
+    pub const L2: u16 = 1 << 8;
+    /// Bit 9: R2.
+    pub const R2: u16 = 1 << 9;
+    /// Bit 10: L1.
+    pub const L1: u16 = 1 << 10;
+    /// Bit 11: R1.
+    pub const R1: u16 = 1 << 11;
+    /// Bit 12: Triangle.
+    pub const TRIANGLE: u16 = 1 << 12;
+    /// Bit 13: Circle.
+    pub const CIRCLE: u16 = 1 << 13;
+    /// Bit 14: Cross.
+    pub const CROSS: u16 = 1 << 14;
+    /// Bit 15: Square.
+    pub const SQUARE: u16 = 1 << 15;
+}
+
+/// Live input state of a DualShock / DualShock 2 controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PadInput {
+    /// Active-low button bitmask (`0` = pressed, `1` = released; `0xFFFF` = none pressed).
+    pub buttons: u16,
+    /// Right stick X axis (`0x00` left, `0x80` centered, `0xFF` right).
+    pub rx: u8,
+    /// Right stick Y axis (`0x00` up, `0x80` centered, `0xFF` down).
+    pub ry: u8,
+    /// Left stick X axis (`0x00` left, `0x80` centered, `0xFF` right).
+    pub lx: u8,
+    /// Left stick Y axis (`0x00` up, `0x80` centered, `0xFF` down).
+    pub ly: u8,
+    /// DualShock 2 analog button pressures (`0x00` none to `0xFF` max), in ps2tek order:
+    /// Right, Left, Up, Down, Triangle, Circle, Cross, Square, L1, R1, L2, R2.
+    pub pressures: [u8; 12],
+}
+
+impl Default for PadInput {
+    fn default() -> Self {
+        Self { buttons: 0xFFFF, rx: 0x80, ry: 0x80, lx: 0x80, ly: 0x80, pressures: [0; 12] }
+    }
+}
+
+state_struct!(PadInput { buttons, rx, ry, lx, ly, pressures });
+
+/// A DualShock or DualShock 2 controller connected to an SIO2 port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pad {
+    /// Whether a controller is connected on this port.
+    pub connected: bool,
+    /// DualShock vs DualShock 2 model.
+    pub kind: PadKind,
+    /// Current reporting mode (`Digital`, `Analog`, or `DualShock2`).
+    pub mode: PadMode,
+    /// Whether the controller is currently in configuration (escape) mode (`F3h`).
+    pub config_mode: bool,
+    /// Three button-mask bytes reported by `41h Query Masked Mode` and updated by `4Fh`.
+    pub button_mask: [u8; 3],
+    /// Six vibration configuration bytes updated by `4Dh Vibration Toggle` (reset to `0xFF`).
+    pub rumble_map: [u8; 6],
+    /// Current controller inputs.
+    pub input: PadInput,
+}
+
+impl Default for Pad {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            kind: PadKind::DualShock2,
+            mode: PadMode::Digital,
+            config_mode: false,
+            button_mask: [0xFF, 0xFF, 0x03],
+            rumble_map: [0xFF; 6],
+            input: PadInput::default(),
+        }
+    }
+}
+
+state_struct!(Pad { connected, kind, mode, config_mode, button_mask, rumble_map, input });
+
+impl Pad {
+    /// Creates a connected DualShock 2 controller in default digital mode.
+    #[must_use]
+    pub fn dualshock2() -> Self {
+        Self { connected: true, ..Self::default() }
+    }
+
+    /// Processes one SIO2 command frame `cmd` (starting with peripheral byte `0x01`) and writes
+    /// the reply bytes into `out`, returning the number of reply bytes written.
+    ///
+    /// Returns `0` when the controller is disconnected. Allocates no heap memory.
+    pub fn execute(&mut self, cmd: &[u8], out: &mut [u8]) -> usize {
+        if !self.connected || cmd.len() < 3 || out.len() < cmd.len() {
+            return 0;
+        }
+        let len = cmd.len();
+        out[..len].fill(0xFF);
+        let opcode = cmd[1];
+
+        // Header byte 0 is always 0xFF; byte 2 is always 0x5A (ps2tek, "SIO2 Controller Commands").
+        out[0] = 0xFF;
+        out[2] = 0x5A;
+
+        // Outside config mode, only 42h (Read Data) and 43h (Enter/Exit Config) are accepted.
+        if !self.config_mode && opcode != 0x42 && opcode != 0x43 {
+            out[1] = self.mode.id_byte();
+            return len;
+        }
+
+        match opcode {
+            // 41h - Query Masked Mode (config mode only).
+            0x41 => {
+                out[1] = 0xF3;
+                let payload = match self.mode {
+                    PadMode::Digital => [0x00; 6],
+                    PadMode::Analog | PadMode::DualShock2 => [
+                        self.button_mask[0],
+                        self.button_mask[1],
+                        self.button_mask[2],
+                        0x00,
+                        0x00,
+                        0x5A,
+                    ],
+                };
+                copy_payload(&mut out[3..len], &payload);
+            }
+            // 42h - Read Data.
+            0x42 => {
+                out[1] = if self.config_mode { 0xF3 } else { self.mode.id_byte() };
+                self.write_poll_data(&mut out[3..len], true);
+            }
+            // 43h - Enter/Exit Config Mode.
+            0x43 => {
+                let enter = cmd.get(3).copied().unwrap_or(0) != 0;
+                if self.config_mode {
+                    out[1] = 0xF3;
+                    copy_payload(&mut out[3..len], &[0x00; 6]);
+                    if !enter {
+                        self.config_mode = false;
+                    }
+                } else {
+                    out[1] = self.mode.id_byte();
+                    // ps2tek: same as Read Data, without pressure values in DS2 mode.
+                    self.write_poll_data(&mut out[3..len], false);
+                    if enter {
+                        self.config_mode = true;
+                    }
+                }
+            }
+            // 45h - Query Model and Mode.
+            0x45 => {
+                out[1] = 0xF3;
+                let analog = u8::from(self.mode != PadMode::Digital);
+                let payload = [self.kind.model_byte(), 0x02, analog, 0x02, 0x01, 0x00];
+                copy_payload(&mut out[3..len], &payload);
+            }
+            // 46h - Query Act (index 0 or 1).
+            0x46 => {
+                out[1] = 0xF3;
+                let index = cmd.get(3).copied().unwrap_or(0);
+                let payload = match index {
+                    0 => [0x00, 0x00, 0x01, 0x02, 0x00, 0x0A],
+                    1 => [0x00, 0x00, 0x01, 0x01, 0x01, 0x14],
+                    _ => [0x00; 6],
+                };
+                copy_payload(&mut out[3..len], &payload);
+            }
+            // 47h - Query Comb.
+            0x47 => {
+                out[1] = 0xF3;
+                copy_payload(&mut out[3..len], &[0x00, 0x00, 0x02, 0x00, 0x01, 0x00]);
+            }
+            // 4Ch - Query Mode (index 0 -> 4, index 1 -> 7).
+            0x4C => {
+                out[1] = 0xF3;
+                let index = cmd.get(3).copied().unwrap_or(0);
+                let val = match index {
+                    0 => 0x04,
+                    1 => 0x07,
+                    _ => 0x00,
+                };
+                copy_payload(&mut out[3..len], &[0x00, 0x00, 0x00, val, 0x00, 0x00]);
+            }
+            // 4Dh - Vibration Toggle: returns old 6 bytes and stores new 6 bytes.
+            0x4D => {
+                out[1] = 0xF3;
+                let old = self.rumble_map;
+                copy_payload(&mut out[3..len], &old);
+                if len >= 9 {
+                    self.rumble_map.copy_from_slice(&cmd[3..9]);
+                }
+            }
+            // 4Fh - Configure Poll Response Mask (referenced by ps2tek under 41h; exact reply
+            // bytes beyond storing the 3 mask bytes are not detailed in ps2tek).
+            0x4F => {
+                out[1] = 0xF3;
+                if len >= 6 {
+                    self.button_mask.copy_from_slice(&cmd[3..6]);
+                    if self.kind == PadKind::DualShock2 && self.button_mask[2] != 0 {
+                        self.mode = PadMode::DualShock2;
+                    }
+                }
+                copy_payload(&mut out[3..len], &[0x00, 0x00, 0x00, 0x00, 0x00, 0x5A]);
+            }
+            _ => {
+                out[1] = 0xF3;
+                copy_payload(&mut out[3..len], &[0x00; 6]);
+            }
+        }
+        len
+    }
+
+    fn write_poll_data(&self, dst: &mut [u8], include_pressures: bool) {
+        let btns = self.input.buttons.to_le_bytes();
+        if dst.len() >= 2 {
+            dst[0] = btns[0];
+            dst[1] = btns[1];
+        }
+        if self.mode == PadMode::Digital {
+            return;
+        }
+        // Note: ps2tek "SIO2 Standard Controllers" lists the 4 stick bytes with a typo on the
+        // 4th label ("Analog right joystick, x-axis" twice); the 4 axes are right X/Y and left X/Y.
+        if dst.len() >= 6 {
+            dst[2] = self.input.rx;
+            dst[3] = self.input.ry;
+            dst[4] = self.input.lx;
+            dst[5] = self.input.ly;
+        }
+        if include_pressures && self.mode == PadMode::DualShock2 && dst.len() >= 18 {
+            dst[6..18].copy_from_slice(&self.input.pressures);
+        }
+    }
+}
+
+fn copy_payload(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    dst[..n].copy_from_slice(&src[..n]);
+}

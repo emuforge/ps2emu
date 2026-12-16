@@ -15,16 +15,16 @@ section is a four-letter tag, a version and a length, and then the crate's plain
 | 1 | `PS2 ` | 1 | `ps2emu-core` | the EE cycle that the machine has reached, the processor slice length, and active flags for the IOP and VU0/VU1 micro mode |
 | 2 | `EE  ` | 1 | `ps2-ee` | its time, PC, delay-slot state, 32 128-bit GPRs, `HI`/`LO`/`HI1`/`LO1`/`SA`, COP0 registers, 48-entry TLB and timer, COP1 registers and FPU state, and visible I-Cache and D-Cache state |
 | 3 | `EBUS` | 1 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, the raised lines, the DMAC's registers, its ten channels' registers and in-flight transfer state, the four timers' registers, and the PAL/NTSC flag |
-| 4 | `VU  ` | 1 | `ps2-vu` | VU0's and VU1's time, code memory and data memory |
-| 5 | `VIF ` | 1 | `ps2-vif` | VIF0's and VIF1's time and `STAT` |
-| 6 | `GIF ` | 1 | `ps2-gif` | its time, `GIF_MODE`, `GIF_STAT`, `GIF_P3CNT`, `GIF_P3TAG`, the waiting and running paths, PATH3's mask |
-| 7 | `GS  ` | 1 | `ps2-gs` | its time, its 4 MB memory, its 19 privileged registers |
-| 8 | `IPU ` | 1 | `ps2-ipu` | its time, `IPU_CMD`, `IPU_CTRL`, `IPU_BP`, the top of the bit stream |
-| 9 | `SIF ` | 1 | `ps2-sif` | its time and its six registers |
-| 10 | `IOP ` | 1 | `ps2-iop` | its time, its RAM, `I_STAT`, `I_MASK`, `I_CTRL`, the raised lines, its 13 DMA channels, its DMA control registers, its six timers |
-| 11 | `SPU2` | 1 | `ps2-spu2` | its time and its 2 MB sound memory |
-| 12 | `CDVD` | 1 | `ps2-cdvd` | its time and its registers |
-| 13 | `SIO2` | 1 | `ps2-sio2` | its time, `SEND3`, `CTRL`, `RECV1` to `RECV3` |
+| 4 | `VU  ` | 1 | `ps2-vu` | VU0's and VU1's unit ID, time, code and data memory, `vf00..vf31`, `vi00..vi15`, `ACC`, `Q`, `P`, `I`, `R`, `TPC`, `CMSAR0`, MAC/CLIP/Status flags, execution/delay-slot/interlock flags, FMAC/FDIV/EFU/XGKICK pipelines, external signals, raised IRQs and slice length |
+| 5 | `VIF ` | 1 | `ps2-vif` | VIF0's and VIF1's unit ID, time, I/O registers (`STAT` through `C3`), FIFO buffer and cursors, command phase, `UNPACK` streaming state, PATH3 mask, external signals, raised IRQs and pending action queue |
+| 6 | `GIF ` | 1 | `ps2-gif` | its time, `GIF_MODE`, `GIF_CTRL`, `GIF_STAT`, `GIF_P3CNT`, `GIF_P3TAG`, `GIF_TAG0..3`, the arbiter, PATH3 mask and DMA flags, transfer direction, active GIFtag parser state, internal `Q`, and the 16-quadword PATH3 FIFO |
+| 7 | `GS  ` | 1 | `ps2-gs` | its time, its 4 MB memory, its 19 privileged registers, video standard and vertical blank timing state, pending EE/IOP IRQ lines, general drawing registers, both drawing contexts, transfer state, 256-entry CLUT cache with `CBP0`/`CBP1`, and vertex queue |
+| 8 | `IPU ` | 1 | `ps2-ipu` | its time, `IPU_CTRL`, `IPU_BP`, bit offset, internal 2-quadword buffer, input/output 8-quadword FIFOs, active command state, `IQ`/`VQ` tables, `TH0`/`TH1`, and macroblock staging buffers |
+| 9 | `SIF ` | 1 | `ps2-sif` | its time, its six registers, and its three fixed-capacity word FIFOs (`sif0`, `sif1`, `sif2`) |
+| 10 | `IOP ` | 1 | `ps2-iop` | its EE and IOP cycles, PS1/PAL mode flags, its `forge-r3000` CPU core, its 2 MB RAM, `I_STAT`, `I_MASK`, `I_CTRL`, the raised lines, its 13 DMA channels with in-flight transfer state, its DMA control registers and IRQ edge latch, and its six timers with fractional phase |
+| 11 | `SPU2` | 1 | `ps2-spu2` | its time, its 2 MB sound memory, both cores' voice/control/AutoDMA registers and cursors, global volume registers, PS1 mode flag, sample counter, raised IRQs, and output sample ring buffer |
+| 12 | `CDVD` | 1 | `ps2-cdvd` | its time, N/S command registers and parameter/result FIFOs, drive/sticky status, disc metadata, NVRAM config buffer, RTC clock state, active seek/read phase, sector/TOC buffers, and raised IRQs (external disc image excluded) |
+| 13 | `SIO2` | 1 | `ps2-sio2` | its time, `SEND3`, `SEND1`/`SEND2`, `CTRL`, `RECV1` to `RECV3`, `ISTAT`, raised IRQs, input/output FIFOs, transfer timing state, and attached pad/memory-card/multitap protocol state (8 MB memory card flash bytes excluded) |
 
 The BIOS ROM is not saved, as it never changes; `ps2-bios` keeps nothing outside the processors' RAM.
 

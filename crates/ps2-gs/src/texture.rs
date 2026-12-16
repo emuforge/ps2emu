@@ -1,0 +1,231 @@
+//! GS texture sampling, CLUT cache management, and texture color functions.
+//!
+//! `TEX0`/`TEX1`/`TEX2` fields, LOD calculation, `STQ` -> `UV` conversion,
+//! CLUT cache control (`CLD` 0..=5), and the four color functions (`Modulate`,
+//! `Decal`, `Highlight`, `Highlight2`) follow ps2tek ("GS Textures").
+//!
+//! **Not known yet:**
+//! - Exact CSM1 16x16 CLUT entry swizzling is not documented in ps2tek; entries
+//!   are read linearly from `CBP` in VRAM until settled by a public spec or
+//!   ps2autotests `gs/`.
+//! - `CLAMP_1/2` and `TEXA` bit layouts are not documented in ps2tek; texture
+//!   coordinates wrap modulo `(tex_width, tex_height)` by default.
+
+use crate::regs::{Context, Tex0Config};
+use crate::vram::{Psm, read_pixel_raw, rgba5551_to_rgba32};
+use forge_state::state_struct;
+
+/// Number of entries in the GS CLUT cache (256 entries for 8-bit palettes).
+pub const CLUT_ENTRIES: usize = 256;
+
+/// On-chip CLUT cache and `CBP0`/`CBP1` tracking registers (ps2tek, "GS
+/// Textures", `TEX0` bits 61..=63).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClutCache {
+    /// Cached RGBA8888 palette entries (up to 256).
+    pub entries: [u32; CLUT_ENTRIES],
+    /// `CBP0`: cached CLUT base pointer 0 (14 bits).
+    pub cbp0: u16,
+    /// `CBP1`: cached CLUT base pointer 1 (14 bits).
+    pub cbp1: u16,
+}
+
+impl Default for ClutCache {
+    fn default() -> Self {
+        Self { entries: [0; CLUT_ENTRIES], cbp0: 0, cbp1: 0 }
+    }
+}
+
+state_struct!(ClutCache { entries, cbp0, cbp1 });
+
+impl ClutCache {
+    /// Applies `TEX0`/`TEX2` CLUT cache load control (`CLD` bits 61..=63;
+    /// ps2tek, "GS Textures"):
+    /// - `0`: do not reload
+    /// - `1`: reload cache
+    /// - `2`: reload cache and copy `CBP` to `CBP0`
+    /// - `3`: reload cache and copy `CBP` to `CBP1`
+    /// - `4`: if `CBP != CBP0`, reload cache and copy `CBP` to `CBP0`
+    /// - `5`: if `CBP != CBP1`, reload cache and copy `CBP` to `CBP1`
+    pub fn maybe_reload(&mut self, vram: &[u8], tex0: Tex0Config) {
+        let cbp = tex0.cbp as u16;
+        let should_reload = match tex0.cld {
+            1 => true,
+            2 => {
+                self.cbp0 = cbp;
+                true
+            }
+            3 => {
+                self.cbp1 = cbp;
+                true
+            }
+            4 if cbp != self.cbp0 => {
+                self.cbp0 = cbp;
+                true
+            }
+            5 if cbp != self.cbp1 => {
+                self.cbp1 = cbp;
+                true
+            }
+            _ => false,
+        };
+        if !should_reload {
+            return;
+        }
+        let count = tex0.psm.clut_entries();
+        if count == 0 {
+            return;
+        }
+        let base_offset = if tex0.csm2 { 0 } else { usize::from(tex0.csa) * 16 };
+        let width = if count == 256 { 16u32 } else { 8u32 };
+        for i in 0..count {
+            let x = (i as u32) % width;
+            let y = (i as u32) / width;
+            let raw = read_pixel_raw(vram, tex0.cbp, 1, tex0.cpsm, x, y);
+            let rgba = match tex0.cpsm {
+                Psm::Ct16 | Psm::Ct16S => rgba5551_to_rgba32(raw as u16),
+                _ => raw,
+            };
+            let dst = (base_offset + i) & 0xFF;
+            self.entries[dst] = rgba;
+        }
+    }
+}
+
+/// Samples a texel from VRAM/CLUT using `TEX0` and `TEX1` of `ctx` at texel
+/// coordinates `(u, v)` and perspective `q` (ps2tek, "GS Textures").
+#[must_use]
+pub fn sample_texture(
+    vram: &[u8],
+    clut: &ClutCache,
+    ctx: &Context,
+    u: f32,
+    v: f32,
+    q: f32,
+) -> [u8; 4] {
+    let tex0 = Tex0Config::from_u64(ctx.tex0);
+    let bilinear = select_bilinear(ctx.tex1, q);
+    if !bilinear {
+        let tx = wrap_coord(u.floor() as i32, tex0.width);
+        let ty = wrap_coord(v.floor() as i32, tex0.height);
+        return fetch_texel(vram, clut, tex0, tx, ty);
+    }
+    // Bilinear filtering around texel center (u - 0.5, v - 0.5) using 4-bit
+    // fractional weights.
+    let uf = u - 0.5;
+    let vf = v - 0.5;
+    let x0_i = uf.floor() as i32;
+    let y0_i = vf.floor() as i32;
+    let fx = (((uf - x0_i as f32) * 16.0) as i32).clamp(0, 16) as u32;
+    let fy = (((vf - y0_i as f32) * 16.0) as i32).clamp(0, 16) as u32;
+    let ix0 = wrap_coord(x0_i, tex0.width);
+    let iy0 = wrap_coord(y0_i, tex0.height);
+    let ix1 = wrap_coord(x0_i + 1, tex0.width);
+    let iy1 = wrap_coord(y0_i + 1, tex0.height);
+
+    let c00 = fetch_texel(vram, clut, tex0, ix0, iy0);
+    let c10 = fetch_texel(vram, clut, tex0, ix1, iy0);
+    let c01 = fetch_texel(vram, clut, tex0, ix0, iy1);
+    let c11 = fetch_texel(vram, clut, tex0, ix1, iy1);
+
+    let w00 = (16 - fx) * (16 - fy);
+    let w10 = fx * (16 - fy);
+    let w01 = (16 - fx) * fy;
+    let w11 = fx * fy;
+    std::array::from_fn(|ch| {
+        let sum = u32::from(c00[ch]) * w00
+            + u32::from(c10[ch]) * w10
+            + u32::from(c01[ch]) * w01
+            + u32::from(c11[ch]) * w11;
+        ((sum + 128) >> 8).min(255) as u8
+    })
+}
+
+/// Computes `LOD` from `TEX1` and `Q` and returns whether bilinear filtering
+/// applies (ps2tek, "GS Textures").
+#[must_use]
+pub fn select_bilinear(tex1: u64, q: f32) -> bool {
+    let lcm = (tex1 & 1) != 0;
+    let mmag = ((tex1 >> 5) & 1) != 0;
+    let mmin = ((tex1 >> 6) & 0x7) as u8;
+    let l = ((tex1 >> 19) & 0x3) as u32;
+    // K is a 12-bit signed fixed-point number (7 whole bits, 4 fractional).
+    let k_raw = ((tex1 >> 32) & 0xFFF) as u16;
+    let k_signed = ((k_raw as i16) << 4) >> 4;
+    let k = f32::from(k_signed) / 16.0;
+    let lod = if lcm || q == 0.0 || !q.is_finite() {
+        k
+    } else {
+        (1.0 / q.abs()).log2() * ((1u32 << l) as f32) + k
+    };
+    if lod < 0.0 { mmag } else { matches!(mmin, 1 | 4 | 5) }
+}
+
+/// Applies the GS texture color function (`TEX0.tfx` and `TEX0.tcc`; ps2tek,
+/// "GS Textures"):
+/// - `0` Modulate: `C = (Cv * Ct) >> 7`, `A = Av` (RGB) or `(Av * At) >> 7` (RGBA)
+/// - `1` Decal: `C = Ct`, `A = Av` (RGB) or `At` (RGBA)
+/// - `2` Highlight: `C = ((Cv * Ct) >> 7) + Av`, `A = Av` (RGB) or `At + Av` (RGBA)
+/// - `3` Highlight2: `C = ((Cv * Ct) >> 7) + Av`, `A = Av` (RGB) or `At` (RGBA)
+#[must_use]
+pub fn apply_color_function(tfx: u8, tcc_rgba: bool, vtx: [u8; 4], tex: [u8; 4]) -> [u8; 4] {
+    let rv = u32::from(vtx[0]);
+    let gv = u32::from(vtx[1]);
+    let bv = u32::from(vtx[2]);
+    let av = u32::from(vtx[3]);
+    let rt = u32::from(tex[0]);
+    let gt = u32::from(tex[1]);
+    let bt = u32::from(tex[2]);
+    let at = u32::from(tex[3]);
+
+    let (r, g, b, a) = match tfx & 0x3 {
+        0 => {
+            let a = if tcc_rgba { (av * at) >> 7 } else { av };
+            ((rv * rt) >> 7, (gv * gt) >> 7, (bv * bt) >> 7, a)
+        }
+        1 => {
+            let a = if tcc_rgba { at } else { av };
+            (rt, gt, bt, a)
+        }
+        2 => {
+            let a = if tcc_rgba { at + av } else { av };
+            (((rv * rt) >> 7) + av, ((gv * gt) >> 7) + av, ((bv * bt) >> 7) + av, a)
+        }
+        _ => {
+            let a = if tcc_rgba { at } else { av };
+            (((rv * rt) >> 7) + av, ((gv * gt) >> 7) + av, ((bv * bt) >> 7) + av, a)
+        }
+    };
+    [r.min(255) as u8, g.min(255) as u8, b.min(255) as u8, a.min(255) as u8]
+}
+
+#[inline]
+fn wrap_coord(coord: i32, size: u32) -> u32 {
+    if size == 0 {
+        return 0;
+    }
+    coord.rem_euclid(size as i32) as u32
+}
+
+#[inline]
+fn fetch_texel(vram: &[u8], clut: &ClutCache, tex0: Tex0Config, x: u32, y: u32) -> [u8; 4] {
+    let raw = read_pixel_raw(vram, tex0.tbp0, tex0.tbw, tex0.psm, x, y);
+    let rgba32 = if tex0.psm.is_indexed() {
+        let base_offset = if tex0.csm2 { 0 } else { usize::from(tex0.csa) * 16 };
+        let idx = (base_offset + (raw as usize)) & 0xFF;
+        clut.entries[idx]
+    } else {
+        match tex0.psm {
+            Psm::Ct32 | Psm::Z32 => raw,
+            Psm::Ct24 | Psm::Z24 => raw | 0x8000_0000,
+            Psm::Ct16 | Psm::Ct16S | Psm::Z16 | Psm::Z16S => rgba5551_to_rgba32(raw as u16),
+            _ => raw,
+        }
+    };
+    [
+        (rgba32 & 0xFF) as u8,
+        ((rgba32 >> 8) & 0xFF) as u8,
+        ((rgba32 >> 16) & 0xFF) as u8,
+        ((rgba32 >> 24) & 0xFF) as u8,
+    ]
+}

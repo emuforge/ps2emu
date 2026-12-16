@@ -1,27 +1,45 @@
-//! The Graphics Synthesizer: its memory, its drawing, and the display
-//! controller that shows a picture and keeps the video timing.
+//! The Graphics Synthesizer: its 4 MB local memory, exact 1x software
+//! renderer, host/local/VRAM transfers, privileged registers, and display
+//! controller (PCRTC) picture output and video timing.
 //!
 //! The GS takes register writes and image data from the GIF
 //! ([`ps2_types::gif::GsInput`]). Its privileged registers are a
 //! [`ps2_types::bus::Device`] at [`ps2_types::map::Region::GsPrivileged`],
-//! at the offsets of [`Privileged`]. It raises the EE's GS line
-//! ([`ps2_types::irq::EeIrq::Gs`]), and the video timing raises the vertical
-//! blank lines on both processors.
+//! at the offsets of [`Privileged`]. The video timing raises the vertical
+//! blank start and end lines on both processors ([`ps2_types::irq::EeIrq`] and
+//! [`ps2_types::irq::IopIrq`]).
 //!
-//! Not built yet: only the state that other parts and the savestate rely on
-//! is here. Not known: the GS's own clock (ps2tek gives only a fill rate) and
-//! the bit layouts of `CSR` and `IMR`; `docs/hw/gs.md` keeps the list.
+//! All documented register addresses, formats, and formulas come from ps2tek
+//! at the commit named in `docs/hw/README.md`. Items ps2tek omits (the GS's
+//! own clock, `CSR`/`IMR`/`SIGLBLID` and PCRTC register bit layouts, intra-page
+//! VRAM and CSM1 CLUT swizzle tables, and `CLAMP`/`TEXA`/`DIMX`/`DTHE`/`PABE`/
+//! `FBA`/`SCANMSK` bit layouts) remain listed in `docs/hw/gs.md`.
 #![forbid(unsafe_code)]
 
+pub mod crtc;
+pub mod raster;
+pub mod regs;
+pub mod texture;
+pub mod transfer;
+pub mod vram;
+
+pub use crtc::{DisplayCircuit, VideoStandard, VideoTiming};
+pub use vram::VRAM_LEN;
+
 use forge_state::{StateIo, state_struct};
+use ps2_types::Cycle;
+use ps2_types::bus::{Cost, Device};
+use ps2_types::gif::GsInput;
+use ps2_types::irq::{EeIrq, IopIrq, Lines};
+use ps2_types::sched::Timed;
+use raster::{DrawEnv, draw_primitive};
+use regs::{Context, DrawAttrs, PrimType, Tex0Config, TransferState, Vertex, reg};
+use texture::ClutCache;
 
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"GS  ";
 /// The savestate section's version.
 pub const VERSION: u32 = 1;
-
-/// The GS's local memory: 4 MB (ps2tek, "Memory Map").
-pub const VRAM_LEN: usize = 4 << 20;
 
 /// A privileged register, in the order of their offsets (ps2tek, "I/O Maps").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -84,61 +102,708 @@ impl Privileged {
             other => other as u32 * 0x10,
         }
     }
-}
 
-/// A video standard's timing, as ps2tek gives it ("EE Timers").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VideoTiming {
-    /// Lines out of vertical blank.
-    pub active_lines: u32,
-    /// Lines in vertical blank.
-    pub blank_lines: u32,
-    /// The EE's bus cycles in a line.
-    pub bus_cycles_per_line: u32,
-}
-
-impl VideoTiming {
-    /// NTSC: 240 and 22 lines, 9370 bus cycles each.
-    pub const NTSC: Self = Self { active_lines: 240, blank_lines: 22, bus_cycles_per_line: 9370 };
-    /// PAL: 286 and 26 lines, 9436 bus cycles each.
-    pub const PAL: Self = Self { active_lines: 286, blank_lines: 26, bus_cycles_per_line: 9436 };
-
-    /// Lines in a frame.
+    /// Looks up a privileged register by its 16-byte-aligned offset in
+    /// [`ps2_types::map::Region::GsPrivileged`].
     #[must_use]
-    pub const fn lines(self) -> u32 {
-        self.active_lines + self.blank_lines
+    pub const fn from_offset(offset: u32) -> Option<Self> {
+        match offset & !0xF {
+            0x0000 => Some(Self::Pmode),
+            0x0010 => Some(Self::Smode1),
+            0x0020 => Some(Self::Smode2),
+            0x0030 => Some(Self::Srfsh),
+            0x0040 => Some(Self::Synch1),
+            0x0050 => Some(Self::Synch2),
+            0x0060 => Some(Self::Syncv),
+            0x0070 => Some(Self::Dispfb1),
+            0x0080 => Some(Self::Display1),
+            0x0090 => Some(Self::Dispfb2),
+            0x00A0 => Some(Self::Display2),
+            0x00B0 => Some(Self::Extbuf),
+            0x00C0 => Some(Self::Extdata),
+            0x00D0 => Some(Self::Extwrite),
+            0x00E0 => Some(Self::Bgcolor),
+            0x1000 => Some(Self::Csr),
+            0x1010 => Some(Self::Imr),
+            0x1040 => Some(Self::Busdir),
+            0x1080 => Some(Self::Siglblid),
+            _ => None,
+        }
     }
 }
 
 /// The GS's state.
+///
+/// All drawing, transfer, CLUT, and video-timing state is plain data stored in
+/// one `forge-state` section. `vram` is allocated once at construction by
+/// [`Gs::new`] and never reallocated while running.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Gs {
     /// The cycle the GS has caught up to.
     pub at: u64,
-    /// Its local memory.
+    /// Its 4 MB local memory.
     pub vram: Vec<u8>,
     /// The privileged registers, as [`Privileged::ALL`] orders them.
     pub privileged: [u64; 19],
+    /// Selected video standard (NTSC or PAL).
+    pub standard: VideoStandard,
+    /// EE cycles elapsed within the current video frame (`0..frame_cycles`).
+    pub frame_cycle: u64,
+    /// Whether the display controller is currently in vertical blank.
+    pub in_vblank: bool,
+    /// Interlaced field parity toggled at each vertical blank end.
+    pub odd_field: bool,
+    /// Total completed video frames since power-on.
+    pub frame_count: u64,
+    /// Raised EE interrupt lines (`Lines` bitmask: `VblankStart`, `VblankEnd`,
+    /// `Gs`).
+    pub ee_irqs: u32,
+    /// Raised IOP interrupt lines (`Lines` bitmask: `VblankStart`,
+    /// `VblankEnd`).
+    pub iop_irqs: u32,
+    /// `00h` `PRIM`.
+    pub prim: u64,
+    /// `01h` `RGBAQ`.
+    pub rgbaq: u64,
+    /// `02h` `ST` (lower 8 bits of both `S` and `T` zeroed on write).
+    pub st: u64,
+    /// `03h` `UV`.
+    pub uv: u64,
+    /// `0Ah` `FOG` (`F` value, bits 0..=7).
+    pub fog: u8,
+    /// `1Ah` `PRMODECONT`.
+    pub prmodecont: u64,
+    /// `1Bh` `PRMODE`.
+    pub prmode: u64,
+    /// `1Ch` `TEXCLUT`.
+    pub texclut: u64,
+    /// `22h` `SCANMSK`.
+    pub scanmsk: u64,
+    /// `3Bh` `TEXA`.
+    pub texa: u64,
+    /// `3Dh` `FOGCOL`.
+    pub fogcol: u64,
+    /// `44h` `DIMX`.
+    pub dimx: u64,
+    /// `45h` `DTHE`.
+    pub dthe: u64,
+    /// `46h` `COLCLAMP`.
+    pub colclamp: u64,
+    /// `49h` `PABE`.
+    pub pabe: u64,
+    /// `60h` `SIGNAL` (event/IRQ bit layout in `CSR`/`IMR` not in ps2tek).
+    pub signal_reg: u64,
+    /// `61h` `FINISH` (event/IRQ bit layout in `CSR`/`IMR` not in ps2tek).
+    pub finish_reg: u64,
+    /// `62h` `LABEL` (event/IRQ bit layout in `CSR`/`IMR` not in ps2tek).
+    pub label_reg: u64,
+    /// Drawing contexts 1 (`[0]`) and 2 (`[1]`).
+    pub contexts: [Context; 2],
+    /// Active transfer registers and pixel cursor.
+    pub transfer: TransferState,
+    /// On-chip CLUT cache and `CBP0`/`CBP1` pointers.
+    pub clut: ClutCache,
+    /// Vertex queue (up to 3 vertices for triangles).
+    pub vtx_queue: [Vertex; 3],
+    /// Number of valid vertices currently in `vtx_queue` (`0..=2`).
+    pub vtx_count: u8,
 }
 
-state_struct!(Gs { at, vram, privileged });
+state_struct!(Gs {
+    at,
+    vram,
+    privileged,
+    standard,
+    frame_cycle,
+    in_vblank,
+    odd_field,
+    frame_count,
+    ee_irqs,
+    iop_irqs,
+    prim,
+    rgbaq,
+    st,
+    uv,
+    fog,
+    prmodecont,
+    prmode,
+    texclut,
+    scanmsk,
+    texa,
+    fogcol,
+    dimx,
+    dthe,
+    colclamp,
+    pabe,
+    signal_reg,
+    finish_reg,
+    label_reg,
+    contexts,
+    transfer,
+    clut,
+    vtx_queue,
+    vtx_count,
+});
 
 impl Gs {
+    /// Creates a new GS with its 4 MB VRAM allocated once at power-on.
+    ///
+    /// `PRMODECONT` defaults to `1` (`PRIM` supplies drawing attributes) and
+    /// `COLCLAMP` defaults to `1` (clamp RGB to `[0, 255]`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self { vram: vec![0u8; VRAM_LEN], prmodecont: 1, colclamp: 1, ..Self::default() }
+    }
+
     /// Saves or loads the GS's section.
     pub fn state_section(&mut self, io: &mut StateIo) {
         io.section(SECTION, VERSION, |io, _version| io.io(self));
+        if io.loading() {
+            let timing = self.standard.timing();
+            self.frame_cycle %= timing.frame_cycles();
+            self.in_vblank = self.frame_cycle >= timing.vblank_start_cycle();
+            self.vtx_count = self.vtx_count.min(2);
+            self.transfer.trxdir = self.transfer.trxdir.min(3);
+            self.transfer.tx = self.transfer.tx.min(0xFFF);
+            self.transfer.ty = self.transfer.ty.min(0xFFF);
+            self.transfer.carry_len = self.transfer.carry_len.min(2);
+            self.prmodecont &= 1;
+            self.colclamp &= 1;
+        }
+    }
+
+    /// Selects the video standard (`NTSC` or `PAL`), keeping `frame_cycle` in
+    /// bounds for the new timing.
+    pub fn set_standard(&mut self, standard: VideoStandard) {
+        self.standard = standard;
+        let timing = standard.timing();
+        self.frame_cycle %= timing.frame_cycles();
+        self.in_vblank = self.frame_cycle >= timing.vblank_start_cycle();
+    }
+
+    /// Current scanline within the video frame (`0..timing.lines()`).
+    #[must_use]
+    pub const fn current_scanline(&self) -> u32 {
+        let line_cycles = self.standard.timing().ee_cycles_per_line();
+        (self.frame_cycle / line_cycles) as u32
+    }
+
+    /// Reads one privileged register directly by variant.
+    #[must_use]
+    pub const fn privileged_reg(&self, reg: Privileged) -> u64 {
+        self.privileged[reg as usize]
+    }
+
+    /// Writes one privileged register directly by variant.
+    pub const fn set_privileged_reg(&mut self, reg: Privileged, value: u64) {
+        self.privileged[reg as usize] = value;
+    }
+
+    /// Takes the EE interrupt lines raised by the GS since the last call
+    /// (vertical blank start/end, and GS events).
+    #[must_use]
+    pub fn take_ee_irqs(&mut self) -> u32 {
+        let mut lines = Lines(self.ee_irqs);
+        let taken = lines.take();
+        self.ee_irqs = lines.0;
+        taken
+    }
+
+    /// Takes the IOP interrupt lines raised by the GS since the last call
+    /// (vertical blank start/end).
+    #[must_use]
+    pub fn take_iop_irqs(&mut self) -> u32 {
+        let mut lines = Lines(self.iop_irqs);
+        let taken = lines.take();
+        self.iop_irqs = lines.0;
+        taken
+    }
+
+    /// Reads an exact 1x RGBA8888 picture from VRAM using `circuit` into
+    /// `out_rgba` with zero allocation while running.
+    pub fn readout_frame(&self, circuit: DisplayCircuit, out_rgba: &mut [u8]) -> usize {
+        crtc::readout_rgba8(&self.vram, circuit, out_rgba)
+    }
+
+    /// Records a vertex kick (`XYZ2`, `XYZ3`, `XYZF2`, `XYZF3`) and draws the
+    /// primitive when complete and `drawing_kick` is `true` (ps2tek, "GS
+    /// Vertex Attributes").
+    fn vertex_kick(&mut self, value: u64, has_fog_24z: bool, drawing_kick: bool) {
+        let attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
+        let ctx = self.contexts[attrs.context];
+        let (ofx, ofy) = ctx.xyoffset();
+        let raw_x = (value & 0xFFFF) as i32;
+        let raw_y = ((value >> 16) & 0xFFFF) as i32;
+        let z =
+            if has_fog_24z { ((value >> 32) & 0x00FF_FFFF) as u32 } else { (value >> 32) as u32 };
+
+        let vtx = Vertex {
+            sx: raw_x - ofx,
+            sy: raw_y - ofy,
+            z,
+            r: (self.rgbaq & 0xFF) as u8,
+            g: ((self.rgbaq >> 8) & 0xFF) as u8,
+            b: ((self.rgbaq >> 16) & 0xFF) as u8,
+            a: ((self.rgbaq >> 24) & 0xFF) as u8,
+            fog: self.fog,
+            s_bits: (self.st & 0xFFFF_FFFF) as u32,
+            t_bits: (self.st >> 32) as u32,
+            q_bits: (self.rgbaq >> 32) as u32,
+            u: (self.uv & 0x3FFF) as u16,
+            v: ((self.uv >> 16) & 0x3FFF) as u16,
+        };
+
+        match attrs.prim_type {
+            PrimType::Point => {
+                self.vtx_queue[0] = vtx;
+                if drawing_kick {
+                    self.kick_draw(attrs, ctx, 1);
+                }
+                self.vtx_count = 0;
+            }
+            PrimType::Line | PrimType::Sprite => {
+                if self.vtx_count == 0 {
+                    self.vtx_queue[0] = vtx;
+                    self.vtx_count = 1;
+                } else {
+                    self.vtx_queue[1] = vtx;
+                    if drawing_kick {
+                        self.kick_draw(attrs, ctx, 2);
+                    }
+                    self.vtx_count = 0;
+                }
+            }
+            PrimType::LineStrip => {
+                if self.vtx_count == 0 {
+                    self.vtx_queue[0] = vtx;
+                    self.vtx_count = 1;
+                } else {
+                    self.vtx_queue[1] = vtx;
+                    if drawing_kick {
+                        self.kick_draw(attrs, ctx, 2);
+                    }
+                    self.vtx_queue[0] = vtx;
+                    self.vtx_count = 1;
+                }
+            }
+            PrimType::Triangle => match self.vtx_count {
+                0 => {
+                    self.vtx_queue[0] = vtx;
+                    self.vtx_count = 1;
+                }
+                1 => {
+                    self.vtx_queue[1] = vtx;
+                    self.vtx_count = 2;
+                }
+                _ => {
+                    self.vtx_queue[2] = vtx;
+                    if drawing_kick {
+                        self.kick_draw(attrs, ctx, 3);
+                    }
+                    self.vtx_count = 0;
+                }
+            },
+            PrimType::TriangleStrip => match self.vtx_count {
+                0 => {
+                    self.vtx_queue[0] = vtx;
+                    self.vtx_count = 1;
+                }
+                1 => {
+                    self.vtx_queue[1] = vtx;
+                    self.vtx_count = 2;
+                }
+                _ => {
+                    self.vtx_queue[2] = vtx;
+                    if drawing_kick {
+                        self.kick_draw(attrs, ctx, 3);
+                    }
+                    self.vtx_queue[0] = self.vtx_queue[1];
+                    self.vtx_queue[1] = vtx;
+                    self.vtx_count = 2;
+                }
+            },
+            PrimType::TriangleFan => match self.vtx_count {
+                0 => {
+                    self.vtx_queue[0] = vtx;
+                    self.vtx_count = 1;
+                }
+                1 => {
+                    self.vtx_queue[1] = vtx;
+                    self.vtx_count = 2;
+                }
+                _ => {
+                    self.vtx_queue[2] = vtx;
+                    if drawing_kick {
+                        self.kick_draw(attrs, ctx, 3);
+                    }
+                    self.vtx_queue[1] = vtx;
+                    self.vtx_count = 2;
+                }
+            },
+            PrimType::Reserved => {}
+        }
+    }
+
+    fn kick_draw(&mut self, attrs: DrawAttrs, ctx: Context, count: u8) {
+        let vertices = self.vtx_queue;
+        let mut env = DrawEnv {
+            vram: &mut self.vram,
+            clut: &self.clut,
+            ctx,
+            attrs,
+            fogcol: self.fogcol,
+            colclamp: self.colclamp,
+        };
+        draw_primitive(&mut env, &vertices, count);
+    }
+
+    fn raise_vblank_start(&mut self) {
+        let mut ee = Lines(self.ee_irqs);
+        ee.raise_ee(EeIrq::VblankStart);
+        self.ee_irqs = ee.0;
+        let mut iop = Lines(self.iop_irqs);
+        iop.raise_iop(IopIrq::VblankStart);
+        self.iop_irqs = iop.0;
+    }
+
+    fn raise_vblank_end(&mut self) {
+        let mut ee = Lines(self.ee_irqs);
+        ee.raise_ee(EeIrq::VblankEnd);
+        self.ee_irqs = ee.0;
+        let mut iop = Lines(self.iop_irqs);
+        iop.raise_iop(IopIrq::VblankEnd);
+        self.iop_irqs = iop.0;
+    }
+
+    fn read_priv64(&self, offset: u32) -> u64 {
+        match Privileged::from_offset(offset) {
+            Some(r) => self.privileged[r as usize],
+            None => 0,
+        }
+    }
+
+    fn write_priv64(&mut self, offset: u32, value: u64) {
+        if let Some(r) = Privileged::from_offset(offset) {
+            self.privileged[r as usize] = value;
+        }
+    }
+}
+
+impl GsInput for Gs {
+    fn write_reg(&mut self, addr: u8, value: u64, now: Cycle) {
+        self.catch_up(now);
+        match addr {
+            reg::PRIM => {
+                self.prim = value;
+                self.vtx_count = 0;
+            }
+            reg::RGBAQ => self.rgbaq = value,
+            reg::ST => {
+                // ps2tek ("GS Textures"): lower 8 bits of S and T are rounded
+                // down to zero.
+                self.st = value & 0xFFFF_FF00_FFFF_FF00;
+            }
+            reg::UV => self.uv = value,
+            reg::XYZF2 => {
+                self.fog = ((value >> 56) & 0xFF) as u8;
+                self.vertex_kick(value, true, true);
+            }
+            reg::XYZ2 => self.vertex_kick(value, false, true),
+            reg::XYZF3 => {
+                self.fog = ((value >> 56) & 0xFF) as u8;
+                self.vertex_kick(value, true, false);
+            }
+            reg::XYZ3 => self.vertex_kick(value, false, false),
+            reg::TEX0_1 => {
+                self.contexts[0].tex0 = value;
+                self.clut.maybe_reload(&self.vram, Tex0Config::from_u64(value));
+            }
+            reg::TEX0_2 => {
+                self.contexts[1].tex0 = value;
+                self.clut.maybe_reload(&self.vram, Tex0Config::from_u64(value));
+            }
+            reg::CLAMP_1 => self.contexts[0].clamp = value,
+            reg::CLAMP_2 => self.contexts[1].clamp = value,
+            reg::FOG => self.fog = (value & 0xFF) as u8,
+            reg::TEX1_1 => self.contexts[0].tex1 = value,
+            reg::TEX1_2 => self.contexts[1].tex1 = value,
+            reg::TEX2_1 => {
+                self.contexts[0].apply_tex2(value);
+                self.clut.maybe_reload(&self.vram, Tex0Config::from_u64(self.contexts[0].tex0));
+            }
+            reg::TEX2_2 => {
+                self.contexts[1].apply_tex2(value);
+                self.clut.maybe_reload(&self.vram, Tex0Config::from_u64(self.contexts[1].tex0));
+            }
+            reg::XYOFFSET_1 => self.contexts[0].xyoffset = value,
+            reg::XYOFFSET_2 => self.contexts[1].xyoffset = value,
+            reg::PRMODECONT => self.prmodecont = value & 1,
+            reg::PRMODE => self.prmode = value,
+            reg::TEXCLUT => self.texclut = value,
+            reg::SCANMSK => self.scanmsk = value,
+            reg::MIPTBP1_1 => self.contexts[0].miptbp1 = value,
+            reg::MIPTBP1_2 => self.contexts[1].miptbp1 = value,
+            reg::MIPTBP2_1 => self.contexts[0].miptbp2 = value,
+            reg::MIPTBP2_2 => self.contexts[1].miptbp2 = value,
+            reg::TEXA => self.texa = value,
+            reg::FOGCOL => self.fogcol = value,
+            reg::TEXFLUSH => {}
+            reg::SCISSOR_1 => self.contexts[0].scissor = value,
+            reg::SCISSOR_2 => self.contexts[1].scissor = value,
+            reg::ALPHA_1 => self.contexts[0].alpha = value,
+            reg::ALPHA_2 => self.contexts[1].alpha = value,
+            reg::DIMX => self.dimx = value,
+            reg::DTHE => self.dthe = value,
+            reg::COLCLAMP => self.colclamp = value & 1,
+            reg::TEST_1 => self.contexts[0].test = value,
+            reg::TEST_2 => self.contexts[1].test = value,
+            reg::PABE => self.pabe = value,
+            reg::FBA_1 => self.contexts[0].fba = value,
+            reg::FBA_2 => self.contexts[1].fba = value,
+            reg::FRAME_1 => self.contexts[0].frame = value,
+            reg::FRAME_2 => self.contexts[1].frame = value,
+            reg::ZBUF_1 => self.contexts[0].zbuf = value,
+            reg::ZBUF_2 => self.contexts[1].zbuf = value,
+            reg::BITBLTBUF => self.transfer.bitbltbuf = value,
+            reg::TRXPOS => self.transfer.trxpos = value,
+            reg::TRXREG => self.transfer.trxreg = value,
+            reg::TRXDIR => {
+                transfer::start_transfer(&mut self.vram, &mut self.transfer, (value & 0x3) as u8);
+            }
+            reg::HWREG => transfer::write_hwreg(&mut self.vram, &mut self.transfer, value),
+            reg::SIGNAL => self.signal_reg = value,
+            reg::FINISH => self.finish_reg = value,
+            reg::LABEL => self.label_reg = value,
+            _ => {}
+        }
+    }
+
+    fn write_image(&mut self, value: u64, now: Cycle) {
+        self.catch_up(now);
+        transfer::write_hwreg(&mut self.vram, &mut self.transfer, value);
+    }
+
+    fn read_image(&mut self, now: Cycle) -> Option<u64> {
+        self.catch_up(now);
+        // ps2tek ("GS Transfers"): BUSDIR must be set for VRAM->GIF.
+        if (self.privileged_reg(Privileged::Busdir) & 1) == 0 {
+            return None;
+        }
+        transfer::read_hwreg(&self.vram, &mut self.transfer)
+    }
+}
+
+impl Timed for Gs {
+    /// Returns the exact EE cycle of the next vertical blank start or end
+    /// transition (ps2tek, "EE Timers"). Never late.
+    fn next_event(&self) -> Cycle {
+        let timing = self.standard.timing();
+        let vb_start = timing.vblank_start_cycle();
+        let frame_len = timing.frame_cycles();
+        let delta = if self.frame_cycle < vb_start {
+            vb_start - self.frame_cycle
+        } else {
+            frame_len - self.frame_cycle
+        };
+        self.at.saturating_add(delta)
+    }
+
+    fn catch_up(&mut self, to: Cycle) {
+        if to <= self.at {
+            return;
+        }
+        let timing = self.standard.timing();
+        let vb_start = timing.vblank_start_cycle();
+        let frame_len = timing.frame_cycles();
+        let mut remaining = to - self.at;
+        while remaining > 0 {
+            let next_boundary = if self.frame_cycle < vb_start {
+                vb_start - self.frame_cycle
+            } else {
+                frame_len - self.frame_cycle
+            };
+            let step = remaining.min(next_boundary);
+            self.frame_cycle += step;
+            self.at += step;
+            remaining -= step;
+            if self.frame_cycle == vb_start {
+                self.in_vblank = true;
+                self.raise_vblank_start();
+            } else if self.frame_cycle >= frame_len {
+                self.frame_cycle = 0;
+                self.in_vblank = false;
+                self.odd_field = !self.odd_field;
+                self.frame_count += 1;
+                self.raise_vblank_end();
+            }
+        }
+    }
+}
+
+impl Device for Gs {
+    fn read8(&mut self, offset: u32, now: Cycle) -> (u8, Cost) {
+        self.catch_up(now);
+        let shift = (offset & 7) * 8;
+        // Access cost not known (ps2tek gives no I/O register latency).
+        (((self.read_priv64(offset) >> shift) & 0xFF) as u8, 0)
+    }
+
+    fn read16(&mut self, offset: u32, now: Cycle) -> (u16, Cost) {
+        self.catch_up(now);
+        let shift = (offset & 6) * 8;
+        (((self.read_priv64(offset) >> shift) & 0xFFFF) as u16, 0)
+    }
+
+    fn read32(&mut self, offset: u32, now: Cycle) -> (u32, Cost) {
+        self.catch_up(now);
+        let shift = (offset & 4) * 8;
+        (((self.read_priv64(offset) >> shift) & 0xFFFF_FFFF) as u32, 0)
+    }
+
+    fn read64(&mut self, offset: u32, now: Cycle) -> (u64, Cost) {
+        self.catch_up(now);
+        (self.read_priv64(offset), 0)
+    }
+
+    fn read128(&mut self, offset: u32, now: Cycle) -> (u128, Cost) {
+        self.catch_up(now);
+        (u128::from(self.read_priv64(offset)), 0)
+    }
+
+    fn write8(&mut self, offset: u32, value: u8, now: Cycle) -> Cost {
+        self.catch_up(now);
+        let shift = (offset & 7) * 8;
+        let old = self.read_priv64(offset);
+        let updated = (old & !(0xFFu64 << shift)) | (u64::from(value) << shift);
+        self.write_priv64(offset, updated);
+        0
+    }
+
+    fn write16(&mut self, offset: u32, value: u16, now: Cycle) -> Cost {
+        self.catch_up(now);
+        let shift = (offset & 6) * 8;
+        let old = self.read_priv64(offset);
+        let updated = (old & !(0xFFFFu64 << shift)) | (u64::from(value) << shift);
+        self.write_priv64(offset, updated);
+        0
+    }
+
+    fn write32(&mut self, offset: u32, value: u32, now: Cycle) -> Cost {
+        self.catch_up(now);
+        let shift = (offset & 4) * 8;
+        let old = self.read_priv64(offset);
+        let updated = (old & !(0xFFFF_FFFFu64 << shift)) | (u64::from(value) << shift);
+        self.write_priv64(offset, updated);
+        0
+    }
+
+    fn write64(&mut self, offset: u32, value: u64, now: Cycle) -> Cost {
+        self.catch_up(now);
+        self.write_priv64(offset, value);
+        0
+    }
+
+    fn write128(&mut self, offset: u32, value: u128, now: Cycle) -> Cost {
+        self.catch_up(now);
+        self.write_priv64(offset, value as u64);
+        0
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vram::{Psm, read_fb_rgba32, read_pixel_raw, write_pixel_raw};
+    use ps2_types::sched::lazy_matches_stepped;
+
+    fn pack_frame(fbp_pages: u64, fbw_blocks: u64, psm: Psm, fbmsk: u32) -> u64 {
+        (fbp_pages & 0x1FF)
+            | ((fbw_blocks & 0x3F) << 16)
+            | ((psm as u64 & 0x3F) << 24)
+            | (u64::from(fbmsk) << 32)
+    }
+
+    fn pack_zbuf(zbp_pages: u64, psm: Psm, zmsk: bool) -> u64 {
+        (zbp_pages & 0x1FF) | ((psm as u64 & 0x0F) << 24) | (u64::from(zmsk) << 32)
+    }
+
+    fn pack_scissor(x0: u64, x1: u64, y0: u64, y1: u64) -> u64 {
+        (x0 & 0x7FF) | ((x1 & 0x7FF) << 16) | ((y0 & 0x7FF) << 32) | ((y1 & 0x7FF) << 48)
+    }
+
+    fn pack_rgbaq(r: u8, g: u8, b: u8, a: u8, q: f32) -> u64 {
+        u64::from(r)
+            | (u64::from(g) << 8)
+            | (u64::from(b) << 16)
+            | (u64::from(a) << 24)
+            | (u64::from(q.to_bits()) << 32)
+    }
+
+    fn pack_xyz2(x_px: u16, y_px: u16, z: u32) -> u64 {
+        u64::from(x_px << 4) | (u64::from(y_px << 4) << 16) | (u64::from(z) << 32)
+    }
+
+    fn pack_xyzf2(x_px: u16, y_px: u16, z24: u32, fog: u8) -> u64 {
+        u64::from(x_px << 4)
+            | (u64::from(y_px << 4) << 16)
+            | (u64::from(z24 & 0xFF_FFFF) << 32)
+            | (u64::from(fog) << 56)
+    }
+
+    fn setup_64x64_rgba32() -> Gs {
+        let mut gs = Gs::new();
+        // Framebuffer at page 0, width 1 (64 px), PSMCT32, unmasked.
+        gs.write_reg(reg::FRAME_1, pack_frame(0, 1, Psm::Ct32, 0), 0);
+        // Z-buffer at page 10, PSMZ32, unmasked.
+        gs.write_reg(reg::ZBUF_1, pack_zbuf(10, Psm::Z32, false), 0);
+        // Scissor [0..=63] x [0..=63].
+        gs.write_reg(reg::SCISSOR_1, pack_scissor(0, 63, 0, 63), 0);
+        // Depth test enabled, ALWAYS pass (bit 16=1, bits 17..=18=1).
+        gs.write_reg(reg::TEST_1, (1 << 16) | (1 << 17), 0);
+        gs
+    }
 
     #[test]
     fn the_saved_layout_of_the_gs_is_pinned() {
         let mut io = StateIo::probe();
         Gs::default().state_section(&mut io);
-        assert_eq!(io.shape(), format!("GS  v1{{8,seq(1,){}}}", "8,".repeat(19)));
+        let context_shape = "8,".repeat(12);
+        let transfer_shape = "8,8,8,1,2,2,1,1,1,1,";
+        let clut_shape = format!("{}2,2,", "4,".repeat(texture::CLUT_ENTRIES));
+        let vertex_shape = "4,4,4,1,1,1,1,1,4,4,4,2,2,";
+        let regs_shape = "8,8,8,8,1,8,8,8,8,8,8,8,8,8,8,8,8,8,";
+        let expected = format!(
+            "GS  v1{{8,seq(1,){}1,8,1,1,8,4,4,{}{}{}{}{}{}{}{}1,}}",
+            "8,".repeat(19),
+            regs_shape,
+            context_shape,
+            context_shape,
+            transfer_shape,
+            clut_shape,
+            vertex_shape,
+            vertex_shape,
+            vertex_shape,
+        );
+        assert_eq!(io.shape(), expected);
+    }
+
+    #[test]
+    fn gs_savestate_round_trip_preserves_state() {
+        let mut gs = setup_64x64_rgba32();
+        gs.write_reg(reg::PRIM, PrimType::Point as u64, 10);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(10, 20, 30, 0x80, 1.0), 10);
+        gs.write_reg(reg::XYZ2, pack_xyz2(5, 7, 100), 10);
+        gs.catch_up(50_000);
+
+        let mut io = StateIo::save();
+        gs.state_section(&mut io);
+        let bytes = io.into_bytes();
+
+        let mut loaded = Gs::default();
+        let mut load_io = StateIo::load(bytes);
+        loaded.state_section(&mut load_io);
+        assert_eq!(load_io.failed(), None);
+        assert_eq!(loaded, gs);
     }
 
     #[test]
@@ -150,11 +815,453 @@ mod tests {
         for pair in Privileged::ALL.windows(2) {
             assert!(pair[0].offset() < pair[1].offset());
         }
+        let mut gs = Gs::new();
+        gs.write64(Privileged::Bgcolor.offset(), 0x0011_2233, 5);
+        assert_eq!(gs.read64(Privileged::Bgcolor.offset(), 6).0, 0x0011_2233);
+        assert_eq!(gs.read32(Privileged::Bgcolor.offset(), 6).0, 0x0011_2233);
+        gs.write32(Privileged::Siglblid.offset() + 4, 0xABCD_1234, 8);
+        assert_eq!(gs.read64(Privileged::Siglblid.offset(), 9).0, 0xABCD_1234_0000_0000);
     }
 
     #[test]
     fn a_frame_has_262_lines_in_ntsc_and_312_in_pal() {
         assert_eq!(VideoTiming::NTSC.lines(), 262);
         assert_eq!(VideoTiming::PAL.lines(), 312);
+        assert_eq!(VideoTiming::NTSC.ee_cycles_per_line(), 18_740);
+        assert_eq!(VideoTiming::PAL.ee_cycles_per_line(), 18_872);
+    }
+
+    #[test]
+    fn video_timing_raises_vblank_start_and_end_on_ee_and_iop_and_matches_stepped() {
+        // Test lazy vs stepped over a window crossing VBLANK start and end.
+        let mut gs = Gs::new();
+        let vb_start = VideoTiming::NTSC.vblank_start_cycle();
+        let frame_len = VideoTiming::NTSC.frame_cycles();
+        // Jump close to VBLANK start so stepped test stays fast while crossing
+        // both VBLANK start and VBLANK end boundaries.
+        gs.catch_up(vb_start - 50);
+        assert!(!gs.in_vblank);
+        assert_eq!(gs.take_ee_irqs(), 0);
+        assert_eq!(gs.take_iop_irqs(), 0);
+        assert!(lazy_matches_stepped(&gs, vb_start - 50, vb_start + 50));
+
+        // Catch up to VBLANK start and verify both EE and IOP lines.
+        gs.catch_up(vb_start);
+        assert!(gs.in_vblank);
+        assert_eq!(gs.take_ee_irqs(), 1 << (EeIrq::VblankStart as u32));
+        assert_eq!(gs.take_iop_irqs(), 1 << (IopIrq::VblankStart as u32));
+
+        // Cross VBLANK end with lazy vs stepped.
+        gs.catch_up(frame_len - 50);
+        assert!(lazy_matches_stepped(&gs, frame_len - 50, frame_len + 50));
+        gs.catch_up(frame_len);
+        assert!(!gs.in_vblank);
+        assert!(gs.odd_field);
+        assert_eq!(gs.frame_count, 1);
+        assert_eq!(gs.take_ee_irqs(), 1 << (EeIrq::VblankEnd as u32));
+        assert_eq!(gs.take_iop_irqs(), 1 << (IopIrq::VblankEnd as u32));
+
+        // Verify PAL timing boundaries as well.
+        let mut pal = Gs::new();
+        pal.set_standard(VideoStandard::Pal);
+        let pal_vb = VideoTiming::PAL.vblank_start_cycle();
+        pal.catch_up(pal_vb);
+        assert!(pal.in_vblank);
+        assert_eq!(pal.current_scanline(), 286);
+        assert_eq!(pal.take_ee_irqs(), 1 << (EeIrq::VblankStart as u32));
+        assert_eq!(pal.take_iop_irqs(), 1 << (IopIrq::VblankStart as u32));
+    }
+
+    #[test]
+    fn point_primitive_respects_xyoffset_and_scissor_and_xyz3_does_not_draw() {
+        let mut gs = setup_64x64_rgba32();
+        // XYOFFSET = (10.0, 20.0) in 12.4 fixed-point (ps2tek, "GS Vertex Attributes").
+        gs.write_reg(reg::XYOFFSET_1, (10u64 << 4) | ((20u64 << 4) << 32), 0);
+        gs.write_reg(reg::PRIM, PrimType::Point as u64, 0);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0xAA, 0xBB, 0xCC, 0x80, 1.0), 0);
+        // Vertex at (15, 27) - offset (10, 20) = pixel (5, 7).
+        gs.write_reg(reg::XYZ2, pack_xyz2(15, 27, 42), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 5, 7), 0x80CC_BBAA);
+        assert_eq!(read_pixel_raw(&gs.vram, 10 * 32, 1, Psm::Z32, 5, 7), 42);
+
+        // XYZ3 does not draw (ps2tek, "GS Vertex Attributes").
+        gs.write_reg(reg::XYZ3, pack_xyz2(16, 27, 99), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 6, 7), 0);
+
+        // Scissor rejects pixel outside [0..=63].
+        gs.write_reg(reg::SCISSOR_1, pack_scissor(0, 4, 0, 4), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(15, 25, 1), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 5, 5), 0);
+    }
+
+    #[test]
+    fn line_and_line_strip_draw_expected_pixels() {
+        let mut gs = setup_64x64_rgba32();
+        // LineStrip with Gouraud shading (bit 3).
+        gs.write_reg(reg::PRIM, (PrimType::LineStrip as u64) | (1 << 3), 0);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0, 0, 0, 0x80, 1.0), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(2, 2, 10), 0);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(200, 0, 0, 0x80, 1.0), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(6, 2, 10), 0);
+        // Horizontal segment from x=2..=6: midpoint x=4 has red=100.
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 2, 2) & 0xFF, 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 4, 2) & 0xFF, 100);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 6, 2) & 0xFF, 200);
+        // Third vertex continues strip from (6, 2) to (6, 4).
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(200, 100, 0, 0x80, 1.0), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(6, 4, 10), 0);
+        assert_eq!((read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 6, 3) >> 8) & 0xFF, 50);
+    }
+
+    #[test]
+    fn two_triangles_forming_a_quad_cover_every_pixel_once_regardless_of_winding() {
+        let mut gs = setup_64x64_rgba32();
+        // Use additive alpha blend (A=Src, B=0, C=FIX=0x80, D=Dst) so any
+        // double-drawn pixel on the shared diagonal would add twice!
+        gs.write_reg(reg::ALPHA_1, (2 << 2) | (2 << 4) | (1 << 6) | (0x80 << 8), 0);
+        // TriangleStrip with alpha blend (bit 6).
+        gs.write_reg(reg::PRIM, (PrimType::TriangleStrip as u64) | (1 << 6), 0);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(10, 20, 30, 0x80, 1.0), 0);
+        // Quad [4..12) x [4..12) as two opposing-winding strip triangles.
+        gs.write_reg(reg::XYZ2, pack_xyz2(4, 4, 1), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(12, 4, 1), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(4, 12, 1), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(12, 12, 1), 0);
+
+        for y in 3..13 {
+            for x in 3..13 {
+                let px = read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, x, y);
+                let inside = (4..12).contains(&x) && (4..12).contains(&y);
+                let want = if inside { 0x801E_140A } else { 0 };
+                assert_eq!(px, want, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn sprite_primitive_fills_exact_rectangle_and_reads_out_through_crtc() {
+        let mut gs = setup_64x64_rgba32();
+        gs.write_reg(reg::PRIM, PrimType::Sprite as u64, 0);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0x11, 0x22, 0x33, 0x80, 1.0), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(2, 3, 50), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(6, 5, 50), 0);
+
+        let mut frame = [0u8; 8 * 8 * 4];
+        let circuit = DisplayCircuit {
+            fbp_pages: 0,
+            fbw_blocks: 1,
+            psm: Psm::Ct32,
+            dbx: 0,
+            dby: 0,
+            width: 8,
+            height: 8,
+        };
+        assert_eq!(gs.readout_frame(circuit, &mut frame), frame.len());
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let off = (y * 8 + x) * 4;
+                let inside = (2..6).contains(&x) && (3..5).contains(&y);
+                let want = if inside { [0x11, 0x22, 0x33, 0xFF] } else { [0, 0, 0, 0xFF] };
+                assert_eq!(&frame[off..off + 4], &want, "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn fog_alpha_blend_colclamp_and_fbmask_follow_ps2tek_formulas() {
+        let mut gs = setup_64x64_rgba32();
+        // Pre-populate pixel (1, 1) with dst = (100, 50, 20, 0x80).
+        write_pixel_raw(&mut gs.vram, 0, 1, Psm::Ct32, 1, 1, 0x8014_3264);
+
+        // 1. Fog test (ps2tek, "GS Fog"):
+        // ((F * in) >> 8) + (((255 - F) * FOGCOL) >> 8).
+        // in = (200, 0, 0), F = 128, FOGCOL = (0, 200, 0) ->
+        // R = (128*200)>>8 = 100, G = (127*200)>>8 = 99.
+        gs.write_reg(reg::FOGCOL, 200 << 8, 0);
+        gs.write_reg(reg::PRIM, (PrimType::Point as u64) | (1 << 5), 0);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(200, 0, 0, 0x40, 1.0), 0);
+        gs.write_reg(reg::XYZF2, pack_xyzf2(0, 0, 10, 128), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 0, 0), 0x4000_6364);
+
+        // 2. Alpha blend + COLCLAMP=0 (AND 0xFF) vs COLCLAMP=1 (clamp):
+        // A=Src (200), B=0, C=FIX (0x80=128), D=Dst (100) ->
+        // (((200 - 0) * 128) >> 7) + 100 = 300.
+        gs.write_reg(reg::ALPHA_1, (2 << 2) | (2 << 4) | (1 << 6) | (0x80 << 8), 0);
+        gs.write_reg(reg::COLCLAMP, 0, 0); // wrap (& 0xFF): 300 & 0xFF = 44.
+        gs.write_reg(reg::PRIM, (PrimType::Point as u64) | (1 << 6), 0);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(200, 0, 0, 0x80, 1.0), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(1, 1, 10), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 1, 1) & 0xFF, 44);
+
+        // 3. FBMASK on PSMCT16: bit 63 of FRAME masks bit 15 of 16-bit color
+        // (ps2tek, "GS Frame and Z Buffers").
+        gs.write_reg(reg::FRAME_1, pack_frame(2, 1, Psm::Ct16, 0x8000_0000), 0);
+        // Set existing 16-bit pixel at (0, 0) with alpha bit 15 = 1.
+        write_pixel_raw(&mut gs.vram, 2 * 32, 1, Psm::Ct16, 0, 0, 0x8000);
+        gs.write_reg(reg::PRIM, PrimType::Point as u64, 0);
+        // Draw with alpha = 0 (bit 7 = 0), red = 0xF8 (5-bit 31).
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0xF8, 0, 0, 0, 1.0), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(0, 0, 10), 0);
+        // Alpha bit 15 must remain 1 because bit 63 of FRAME masked it.
+        assert_eq!(read_pixel_raw(&gs.vram, 2 * 32, 1, Psm::Ct16, 0, 0), 0x801F);
+    }
+
+    #[test]
+    fn alpha_test_date_and_depth_test_match_ps2tek() {
+        let mut gs = setup_64x64_rgba32();
+        // Alpha test: GREATER (6), AREF=0x40, AFAIL=ZB_ONLY (2).
+        // Depth test: GEQUAL (2).
+        let test = 1 | (6 << 1) | (0x40 << 4) | (2 << 12) | (1 << 16) | (2 << 17);
+        gs.write_reg(reg::TEST_1, test, 0);
+        gs.write_reg(reg::PRIM, PrimType::Point as u64, 0);
+
+        // Alpha=0x20 fails alpha test -> AFAIL=ZB_ONLY updates Z=500, leaves FB=0.
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0xFF, 0, 0, 0x20, 1.0), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(3, 3, 500), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 3, 3), 0);
+        assert_eq!(read_pixel_raw(&gs.vram, 10 * 32, 1, Psm::Z32, 3, 3), 500);
+
+        // Alpha=0x80 passes alpha test, but Z=400 < 500 fails GEQUAL depth test.
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0, 0xFF, 0, 0x80, 1.0), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(3, 3, 400), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 3, 3), 0);
+
+        // Alpha=0x80, Z=500 passes GEQUAL -> updates FB.
+        gs.write_reg(reg::XYZ2, pack_xyz2(3, 3, 500), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 3, 3), 0x8000_FF00);
+
+        // DATE enabled with DATM=0 (bit 7 of dst alpha must be 0): fails since
+        // dst alpha is 0x80 (bit 7 == 1).
+        gs.write_reg(reg::TEST_1, (1 << 14) | (1 << 16) | (1 << 17), 0);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0, 0, 0xFF, 0x00, 1.0), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(3, 3, 600), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 3, 3), 0x8000_FF00);
+    }
+
+    #[test]
+    fn textured_clut_sprite_and_st_low_bit_truncation_match_ps2tek() {
+        let mut gs = setup_64x64_rgba32();
+        // Verify ST rounds lower 8 bits of S and T down to zero (ps2tek, "GS Textures").
+        gs.write_reg(reg::ST, 0x3F80_00FF_3F80_00AB, 0);
+        assert_eq!(gs.st, 0x3F80_0000_3F80_0000);
+
+        // Put a 2-entry PSMCT32 CLUT at block 640 (page 20): index 1 = (100, 150, 200, 0x80).
+        write_pixel_raw(&mut gs.vram, 640, 1, Psm::Ct32, 1, 0, 0x80C8_9664);
+        // Put a PSMCT8 texture at block 704: texel (0, 0) = palette index 1.
+        write_pixel_raw(&mut gs.vram, 704, 1, Psm::Ct8, 0, 0, 1);
+
+        // TEX0: TBP0=704, TBW=1, PSM=PSMCT8(0x13), TW=3(8), TH=3(8),
+        // TCC=RGBA(1), TFX=Modulate(0), CBP=640, CPSM=PSMCT32(0), CSM=0, CSA=0, CLD=1.
+        let tex0 = 704u64
+            | (1u64 << 14)
+            | ((Psm::Ct8 as u64) << 20)
+            | (3u64 << 26)
+            | (3u64 << 30)
+            | (1u64 << 34)
+            | (640u64 << 37)
+            | (1u64 << 61);
+        gs.write_reg(reg::TEX0_1, tex0, 0);
+
+        // Draw textured point with vertex color (0x80, 0x40, 0x80, 0x80) ->
+        // Modulate: R=(128*100)>>7=100, G=(64*150)>>7=75, B=(128*200)>>7=200, A=(128*128)>>7=128.
+        gs.write_reg(reg::PRIM, (PrimType::Point as u64) | (1 << 4) | (1 << 8), 0);
+        gs.write_reg(reg::UV, 0, 0);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0x80, 0x40, 0x80, 0x80, 1.0), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(0, 0, 1), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 0, 0), 0x80C8_4B64);
+    }
+
+    #[test]
+    fn host_to_local_local_to_local_and_local_to_host_transfers_round_trip() {
+        let mut gs = Gs::new();
+        // 1. Host -> Local (PSMCT4, 16 pixels per 64-bit HWREG; ps2tek, "GS Transfers").
+        let bitblt = (32u64 << 32) | (1u64 << 48) | ((Psm::Ct4 as u64) << 56);
+        gs.write_reg(reg::BITBLTBUF, bitblt, 0);
+        gs.write_reg(reg::TRXPOS, 0, 0);
+        gs.write_reg(reg::TRXREG, 16 | (1 << 32), 0);
+        gs.write_reg(reg::TRXDIR, 0, 0);
+        gs.write_image(0xFEDC_BA98_7654_3210, 0);
+        for x in 0..16u32 {
+            assert_eq!(read_pixel_raw(&gs.vram, 32, 1, Psm::Ct4, x, 0), x);
+        }
+
+        // 2. Local -> Host with BUSDIR = 1 reads back the exact 64-bit doubleword.
+        let bitblt_read = 32u64 | (1u64 << 16) | ((Psm::Ct4 as u64) << 24);
+        gs.write_reg(reg::BITBLTBUF, bitblt_read, 10);
+        gs.write_reg(reg::TRXPOS, 0, 10);
+        gs.write_reg(reg::TRXREG, 16 | (1 << 32), 10);
+        gs.write_reg(reg::TRXDIR, 1, 10);
+        // Without BUSDIR=1, read_image returns None.
+        assert_eq!(gs.read_image(12), None);
+        gs.write64(Privileged::Busdir.offset(), 1, 14);
+        assert_eq!(gs.read_image(16), Some(0xFEDC_BA98_7654_3210));
+        assert_eq!(gs.read_image(18), None);
+
+        // 3. Overlapping Local -> Local copy (PSMCT32, LR->UL order = 3).
+        for x in 0..4u32 {
+            write_pixel_raw(&mut gs.vram, 0, 1, Psm::Ct32, x, 0, 0x100 + x);
+        }
+        let bitblt_l2l = (1u64 << 16) | (1u64 << 48);
+        gs.write_reg(reg::BITBLTBUF, bitblt_l2l, 20);
+        // Copy x=0..4 to x=2..6 using LR->UL (dir=3) so overlap does not clobber.
+        gs.write_reg(reg::TRXPOS, (2u64 << 32) | (3u64 << 59), 20);
+        gs.write_reg(reg::TRXREG, 4 | (1 << 32), 20);
+        gs.write_reg(reg::TRXDIR, 2, 20);
+        for x in 0..4u32 {
+            assert_eq!(read_pixel_raw(&gs.vram, 0, 1, Psm::Ct32, x + 2, 0), 0x100 + x);
+        }
+
+        // 4. 24-bit host->local->host transfer across 64-bit boundaries (4 pixels = 12 bytes).
+        let bitblt24 = 64u64
+            | (1u64 << 16)
+            | ((Psm::Ct24 as u64) << 24)
+            | (64u64 << 32)
+            | (1u64 << 48)
+            | ((Psm::Ct24 as u64) << 56);
+        gs.write_reg(reg::BITBLTBUF, bitblt24, 30);
+        gs.write_reg(reg::TRXPOS, 0, 30);
+        gs.write_reg(reg::TRXREG, 4 | (1 << 32), 30);
+        gs.write_reg(reg::TRXDIR, 0, 30);
+        // Pixels: 0x332211, 0x665544, 0x998877, 0xCCBBAA.
+        let dw0 = u64::from_le_bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        let dw1 = u64::from_le_bytes([0x99, 0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x00, 0x00]);
+        gs.write_image(dw0, 30);
+        gs.write_image(dw1, 30);
+        assert_eq!(read_pixel_raw(&gs.vram, 64, 1, Psm::Ct24, 0, 0), 0x33_2211);
+        assert_eq!(read_pixel_raw(&gs.vram, 64, 1, Psm::Ct24, 1, 0), 0x66_5544);
+        assert_eq!(read_pixel_raw(&gs.vram, 64, 1, Psm::Ct24, 2, 0), 0x99_8877);
+        assert_eq!(read_pixel_raw(&gs.vram, 64, 1, Psm::Ct24, 3, 0), 0xCC_BBAA);
+        gs.write_reg(reg::TRXDIR, 1, 32);
+        assert_eq!(gs.read_image(34), Some(dw0));
+        assert_eq!(gs.read_image(36), Some(dw1));
+        assert_eq!(gs.read_image(38), None);
+    }
+
+    #[test]
+    fn prmode_context2_triangle_fan_and_color_functions_follow_ps2tek() {
+        let mut gs = setup_64x64_rgba32();
+        // Configure Context 2 at framebuffer page 4 (block 128), width 1, PSMCT32.
+        gs.write_reg(reg::FRAME_2, pack_frame(4, 1, Psm::Ct32, 0), 0);
+        gs.write_reg(reg::ZBUF_2, pack_zbuf(12, Psm::Z32, false), 0);
+        gs.write_reg(reg::SCISSOR_2, pack_scissor(0, 63, 0, 63), 0);
+        gs.write_reg(reg::TEST_2, (1 << 16) | (1 << 17), 0);
+        // PRMODECONT = 0 -> attributes come from PRMODE (bit 9 = Context 2).
+        gs.write_reg(reg::PRMODECONT, 0, 0);
+        gs.write_reg(reg::PRMODE, 1 << 9, 0);
+        gs.write_reg(reg::PRIM, PrimType::TriangleFan as u64, 0);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0x10, 0x20, 0x30, 0x80, 1.0), 0);
+        // Fan with 4 vertices forming two triangles covering [0..4) x [0..4).
+        gs.write_reg(reg::XYZ2, pack_xyz2(0, 0, 1), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(4, 0, 1), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(4, 4, 1), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(0, 4, 1), 0);
+        // Drawn to Context 2 (page 4), Context 1 (page 0) stays untouched.
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 2, 2), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 4 * 32, 1, Psm::Ct32, 2, 2), 0x8030_2010);
+
+        // Verify all four texture color functions against ps2tek ("GS Textures").
+        let vtx = [0x80, 0x40, 0x20, 0x10];
+        let tex = [100, 200, 120, 0x60];
+        assert_eq!(texture::apply_color_function(0, false, vtx, tex), [100, 100, 30, 0x10]);
+        assert_eq!(texture::apply_color_function(0, true, vtx, tex), [100, 100, 30, 0x0C]);
+        assert_eq!(texture::apply_color_function(1, false, vtx, tex), [100, 200, 120, 0x10]);
+        assert_eq!(texture::apply_color_function(1, true, vtx, tex), [100, 200, 120, 0x60]);
+        assert_eq!(texture::apply_color_function(2, false, vtx, tex), [116, 116, 46, 0x10]);
+        assert_eq!(texture::apply_color_function(2, true, vtx, tex), [116, 116, 46, 0x70]);
+        assert_eq!(texture::apply_color_function(3, true, vtx, tex), [116, 116, 46, 0x60]);
+
+        // Verify PSMCT24 and PSMCT8H share a 32-bit word without clobbering each other.
+        write_pixel_raw(&mut gs.vram, 0, 1, Psm::Ct24, 10, 10, 0x0012_3456);
+        write_pixel_raw(&mut gs.vram, 0, 1, Psm::Ct8H, 10, 10, 0xAB);
+        assert_eq!(read_pixel_raw(&gs.vram, 0, 1, Psm::Ct24, 10, 10), 0x0012_3456);
+        assert_eq!(read_pixel_raw(&gs.vram, 0, 1, Psm::Ct8H, 10, 10), 0xAB);
+    }
+
+    #[test]
+    fn tex2_updates_format_and_clut_and_cld4_reloads_only_when_cbp_changes() {
+        let mut gs = setup_64x64_rgba32();
+        write_pixel_raw(&mut gs.vram, 640, 1, Psm::Ct32, 0, 0, 0x8011_2233);
+        write_pixel_raw(&mut gs.vram, 672, 1, Psm::Ct32, 0, 0, 0x8044_5566);
+        // Load CLUT from block 640 with CLD=4 (reload if CBP != CBP0, copy to CBP0).
+        let tex0 =
+            704u64 | (1u64 << 14) | ((Psm::Ct8 as u64) << 20) | (640u64 << 37) | (4u64 << 61);
+        gs.write_reg(reg::TEX0_1, tex0, 0);
+        assert_eq!(gs.clut.cbp0, 640);
+        assert_eq!(gs.clut.entries[0], 0x8011_2233);
+
+        // Mutate VRAM at block 640 and re-write TEX2 with same CBP=640, CLD=4:
+        // must NOT reload because CBP == CBP0.
+        write_pixel_raw(&mut gs.vram, 640, 1, Psm::Ct32, 0, 0, 0x80FF_FFFF);
+        let tex2_same = ((Psm::Ct8 as u64) << 20) | (640u64 << 37) | (4u64 << 61);
+        gs.write_reg(reg::TEX2_1, tex2_same, 0);
+        assert_eq!(gs.clut.entries[0], 0x8011_2233);
+        assert_eq!(Tex0Config::from_u64(gs.contexts[0].tex0).tbp0, 704);
+
+        // Write TEX2 with new CBP=672, CLD=4: reloads cache and updates CBP0.
+        let tex2_new = ((Psm::Ct8 as u64) << 20) | (672u64 << 37) | (4u64 << 61);
+        gs.write_reg(reg::TEX2_1, tex2_new, 0);
+        assert_eq!(gs.clut.cbp0, 672);
+        assert_eq!(gs.clut.entries[0], 0x8044_5566);
+    }
+
+    #[test]
+    fn gouraud_stq_textured_triangle_and_bilinear_lod_follow_ps2tek() {
+        let mut gs = setup_64x64_rgba32();
+        // 2x2 PSMCT32 texture at block 800: left column red=0, right column red=200.
+        write_pixel_raw(&mut gs.vram, 800, 1, Psm::Ct32, 0, 0, 0x8000_0000);
+        write_pixel_raw(&mut gs.vram, 800, 1, Psm::Ct32, 1, 0, 0x8000_00C8);
+        write_pixel_raw(&mut gs.vram, 800, 1, Psm::Ct32, 0, 1, 0x8000_0000);
+        write_pixel_raw(&mut gs.vram, 800, 1, Psm::Ct32, 1, 1, 0x8000_00C8);
+
+        // TEX0: TBP0=800, TBW=1, PSM=PSMCT32, TW=1 (2 px), TH=1 (2 px),
+        // TCC=RGB (0), TFX=Decal (1).
+        let tex0 = 800u64 | (1u64 << 14) | (1u64 << 26) | (1u64 << 30) | (1u64 << 35);
+        gs.write_reg(reg::TEX0_1, tex0, 0);
+        // TEX1: LCM=1 (LOD=K), MMAG=1 (bilinear when LOD<0), K=-1.0 (0xFF0 in 12-bit signed).
+        let tex1 = 1 | (1 << 5) | (0xFF0u64 << 32);
+        gs.write_reg(reg::TEX1_1, tex1, 0);
+        assert!(texture::select_bilinear(tex1, 1.0));
+
+        // Triangle with Gouraud (bit 3) + Textured (bit 4), STQ mode (bit 8 = 0).
+        gs.write_reg(reg::PRIM, (PrimType::Triangle as u64) | (1 << 3) | (1 << 4), 0);
+        let st_mid = u64::from(0.5_f32.to_bits()) | (u64::from(0.5_f32.to_bits()) << 32);
+        gs.write_reg(reg::ST, st_mid, 0);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0x80, 0x80, 0x80, 0x80, 1.0), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(0, 0, 10), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(8, 0, 10), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(0, 8, 10), 0);
+        // At (S=0.5, T=0.5, Q=1.0) on 2x2 texture -> U=1.0, V=1.0; bilinear around
+        // (0.5, 0.5) averages 0 and 200 -> red=100.
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 1, 1) & 0xFF, 100);
+    }
+
+    #[test]
+    fn loading_out_of_range_gs_state_clamps_indices_and_cursors() {
+        let mut bad = Gs::new();
+        bad.frame_cycle = u64::MAX - 10;
+        bad.vtx_count = 99;
+        bad.transfer.trxdir = 99;
+        bad.transfer.tx = 0xFFFF;
+        bad.transfer.ty = 0xFFFF;
+        bad.transfer.carry_len = 99;
+        bad.prmodecont = 0xFF;
+        bad.colclamp = 0xFF;
+
+        let mut io = StateIo::save();
+        bad.state_section(&mut io);
+        let bytes = io.into_bytes();
+
+        let mut loaded = Gs::default();
+        let mut load_io = StateIo::load(bytes);
+        loaded.state_section(&mut load_io);
+        assert_eq!(load_io.failed(), None);
+        assert!(loaded.frame_cycle < VideoTiming::NTSC.frame_cycles());
+        assert_eq!(loaded.vtx_count, 2);
+        assert_eq!(loaded.transfer.trxdir, 3);
+        assert_eq!(loaded.transfer.tx, 0xFFF);
+        assert_eq!(loaded.transfer.ty, 0xFFF);
+        assert_eq!(loaded.transfer.carry_len, 2);
+        assert_eq!(loaded.prmodecont, 1);
+        assert_eq!(loaded.colclamp, 1);
     }
 }

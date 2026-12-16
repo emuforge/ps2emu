@@ -138,7 +138,40 @@ const BATCH_QWORDS: usize = 16;
 /// bus's own scratchpad and do not go through an external peer.
 pub trait DmaPeers {
     /// Returns the peer at the other end of `channel`, or `None` if detached.
-    fn peer(&mut self, channel: EeChannel) -> Option<&mut dyn DmaPeer>;
+    fn peer(&mut self, _channel: EeChannel) -> Option<&mut dyn DmaPeer> {
+        None
+    }
+
+    /// Polls whether the peer on `channel` is asserting DREQ at `now`, or
+    /// returns `None` if no peer is attached to `channel`.
+    fn dreq(&mut self, channel: EeChannel, now: Cycle) -> Option<bool> {
+        self.peer(channel).map(|p| p.dreq(now))
+    }
+
+    /// Transfers up to `data.len()` quadwords with the peer on `channel`, or
+    /// returns `None` if no peer is attached.
+    fn transfer_qwords(
+        &mut self,
+        channel: EeChannel,
+        dir: Direction,
+        data: &mut [Qword],
+        now: Cycle,
+    ) -> Option<usize> {
+        self.peer(channel).map(|p| p.transfer_qwords(dir, data, now))
+    }
+
+    /// Delivers the upper 64 bits of a source-chain DMAtag when `CHCR.TTE` is
+    /// set, or returns `None` if no peer is attached.
+    fn transfer_tag_upper(&mut self, channel: EeChannel, upper: u64, now: Cycle) -> Option<bool> {
+        self.peer(channel).map(|p| p.transfer_tag_upper(upper, now))
+    }
+
+    /// Notifies the peer on `channel` that its transfer has ended.
+    fn end(&mut self, channel: EeChannel, now: Cycle) {
+        if let Some(p) = self.peer(channel) {
+            p.end(now);
+        }
+    }
 }
 
 /// A [`DmaPeers`] with no external peers attached (used for standalone bus and
@@ -536,11 +569,7 @@ pub fn ready_waiting_mask(channels: &[Channel; 10], now: Cycle, peers: &mut dyn 
             continue;
         }
         let state = &channels[ch as usize];
-        if state.active()
-            && state.waiting_dreq
-            && let Some(peer) = peers.peer(ch)
-            && peer.dreq(now)
-        {
+        if state.active() && state.waiting_dreq && peers.dreq(ch, now) == Some(true) {
             mask |= 1 << (ch as u16);
         }
     }
@@ -735,11 +764,9 @@ fn step_tte(
         write_spr_qword(scratchpad, channels[idx].sadr, u128::from(upper));
         channels[idx].sadr = channels[idx].sadr.wrapping_add(16) & SADR_MASK;
     } else {
-        let Some(peer) = peers.peer(ch) else {
-            channels[idx].waiting_dreq = true;
-            return 0;
-        };
-        if !peer.dreq(now) || !peer.transfer_tag_upper(upper, now) {
+        if peers.dreq(ch, now) != Some(true)
+            || peers.transfer_tag_upper(ch, upper, now) != Some(true)
+        {
             channels[idx].waiting_dreq = true;
             return 0;
         }
@@ -835,11 +862,7 @@ fn step_data(
     }
 
     // External channels 0..=7 talk to their peer through DmaPeer only.
-    let Some(peer) = peers.peer(ch) else {
-        channels[idx].waiting_dreq = true;
-        return 0;
-    };
-    if !peer.dreq(now) {
+    if peers.dreq(ch, now) != Some(true) {
         channels[idx].waiting_dreq = true;
         return 0;
     }
@@ -873,7 +896,7 @@ fn step_data(
         }
     }
 
-    let moved = peer.transfer_qwords(dir, &mut buf[..batch], now).min(batch);
+    let moved = peers.transfer_qwords(ch, dir, &mut buf[..batch], now).unwrap_or(0).min(batch);
     if moved == 0 {
         channels[idx].waiting_dreq = true;
         return 0;
@@ -1084,16 +1107,12 @@ fn step_dest_tag(
         channels[idx].sadr = channels[idx].sadr.wrapping_add(16) & SADR_MASK;
         q
     } else {
-        let Some(peer) = peers.peer(ch) else {
-            channels[idx].waiting_dreq = true;
-            return 0;
-        };
-        if !peer.dreq(now) {
+        if peers.dreq(ch, now) != Some(true) {
             channels[idx].waiting_dreq = true;
             return 0;
         }
         let mut buf = [0u128; 1];
-        if peer.transfer_qwords(Direction::FromPeer, &mut buf, now) == 0 {
+        if peers.transfer_qwords(ch, Direction::FromPeer, &mut buf, now).unwrap_or(0) == 0 {
             channels[idx].waiting_dreq = true;
             return 0;
         }
@@ -1145,10 +1164,8 @@ fn finish_channel(
 ) {
     channels[ch as usize].clear_transfer_state();
     dmac.stat |= 1 << (ch as u32);
-    if !matches!(ch, EeChannel::SprFrom | EeChannel::SprTo)
-        && let Some(peer) = peers.peer(ch)
-    {
-        peer.end(now);
+    if !matches!(ch, EeChannel::SprFrom | EeChannel::SprTo) {
+        peers.end(ch, now);
     }
 }
 

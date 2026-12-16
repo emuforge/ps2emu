@@ -18,11 +18,14 @@ pub mod elf;
 pub mod frame;
 
 use forge_state::{StateIo, state_struct};
-use ps2_bus::{DmaPeers, NoPeers};
+use ps2_bus::DmaPeers;
 use ps2_ee::cop0::{Cop0, TlbEntry, status};
+use ps2_iop::IopPeripherals;
 use ps2_types::Cycle;
 use ps2_types::bus::{Cost, Device, EeBus};
-use ps2_types::clock::Domain;
+use ps2_types::dma::{Direction, DmaPeer, EeChannel, IopChannel, IopDmaPeer, Qword};
+use ps2_types::gif::GifPath;
+use ps2_types::irq::Lines;
 use ps2_types::map::{self, IoBlock, Region};
 pub use ps2_types::sched::Deadline;
 use ps2_types::sched::{NEVER, Timed};
@@ -47,7 +50,7 @@ pub const VERSION: u32 = 1;
 ///
 /// Not known: custom SIF ELFs, ps2autotests' VU tests and games will settle
 /// how short a slice must be (`docs/architecture.md`). 256 EE cycles (32 IOP
-/// is the initial deterministic slice length.
+/// cycles at 8:1) is the initial deterministic slice length.
 pub const DEFAULT_PROCESSOR_SLICE: Cycle = 256;
 
 /// Extra bus cost returned for regions routed by the core when the target part
@@ -160,6 +163,414 @@ state_struct!(
     skip { deadline, frame_clock, headless, ee, bus, vus, vifs, gif, gs, ipu, sif, iop, spu2, cdvd, sio2 }
 );
 
+/// Internal EE DMA peer router wiring `ps2-bus`'s DMAC channels 0..=7 to the
+/// machine's VIF0, VIF1, GIF, IPU, and SIF without heap allocation.
+struct MachineDmaPeers<'a> {
+    vifs: &'a mut ps2_vif::Vifs,
+    gif: &'a mut ps2_gif::Gif,
+    ipu: &'a mut ps2_ipu::Ipu,
+    sif: &'a mut ps2_sif::Sif,
+}
+
+impl DmaPeers for MachineDmaPeers<'_> {
+    fn dreq(&mut self, channel: EeChannel, now: Cycle) -> Option<bool> {
+        match channel {
+            EeChannel::Vif0 => Some(self.vifs.vif0.dreq(now)),
+            EeChannel::Vif1 => Some(self.vifs.vif1.dreq(now)),
+            EeChannel::Gif => Some(self.gif.dreq(now)),
+            EeChannel::IpuFrom => Some(self.ipu.dma_from().dreq(now)),
+            EeChannel::IpuTo => Some(self.ipu.dma_to().dreq(now)),
+            EeChannel::Sif0 => Some(self.sif.ee_dma(ps2_sif::Port::Sif0).dreq(now)),
+            EeChannel::Sif1 => Some(self.sif.ee_dma(ps2_sif::Port::Sif1).dreq(now)),
+            EeChannel::Sif2 => Some(self.sif.ee_dma(ps2_sif::Port::Sif2).dreq(now)),
+            EeChannel::SprFrom | EeChannel::SprTo => None,
+        }
+    }
+
+    fn transfer_qwords(
+        &mut self,
+        channel: EeChannel,
+        dir: Direction,
+        data: &mut [Qword],
+        now: Cycle,
+    ) -> Option<usize> {
+        match channel {
+            EeChannel::Vif0 => Some(self.vifs.vif0.transfer_qwords(dir, data, now)),
+            EeChannel::Vif1 => Some(self.vifs.vif1.transfer_qwords(dir, data, now)),
+            EeChannel::Gif => Some(self.gif.transfer_qwords(dir, data, now)),
+            EeChannel::IpuFrom => Some(self.ipu.dma_from().transfer_qwords(dir, data, now)),
+            EeChannel::IpuTo => Some(self.ipu.dma_to().transfer_qwords(dir, data, now)),
+            EeChannel::Sif0 => {
+                Some(self.sif.ee_dma(ps2_sif::Port::Sif0).transfer_qwords(dir, data, now))
+            }
+            EeChannel::Sif1 => {
+                Some(self.sif.ee_dma(ps2_sif::Port::Sif1).transfer_qwords(dir, data, now))
+            }
+            EeChannel::Sif2 => {
+                Some(self.sif.ee_dma(ps2_sif::Port::Sif2).transfer_qwords(dir, data, now))
+            }
+            EeChannel::SprFrom | EeChannel::SprTo => None,
+        }
+    }
+
+    fn transfer_tag_upper(&mut self, channel: EeChannel, upper: u64, now: Cycle) -> Option<bool> {
+        match channel {
+            EeChannel::Vif0 => Some(self.vifs.vif0.transfer_tag_upper(upper, now)),
+            EeChannel::Vif1 => Some(self.vifs.vif1.transfer_tag_upper(upper, now)),
+            EeChannel::Gif => Some(self.gif.transfer_tag_upper(upper, now)),
+            EeChannel::IpuFrom => Some(self.ipu.dma_from().transfer_tag_upper(upper, now)),
+            EeChannel::IpuTo => Some(self.ipu.dma_to().transfer_tag_upper(upper, now)),
+            EeChannel::Sif0 => {
+                Some(self.sif.ee_dma(ps2_sif::Port::Sif0).transfer_tag_upper(upper, now))
+            }
+            EeChannel::Sif1 => {
+                Some(self.sif.ee_dma(ps2_sif::Port::Sif1).transfer_tag_upper(upper, now))
+            }
+            EeChannel::Sif2 => {
+                Some(self.sif.ee_dma(ps2_sif::Port::Sif2).transfer_tag_upper(upper, now))
+            }
+            EeChannel::SprFrom | EeChannel::SprTo => None,
+        }
+    }
+
+    fn end(&mut self, channel: EeChannel, now: Cycle) {
+        match channel {
+            EeChannel::Vif0 => self.vifs.vif0.end(now),
+            EeChannel::Vif1 => self.vifs.vif1.end(now),
+            EeChannel::Gif => self.gif.end(now),
+            EeChannel::IpuFrom => self.ipu.dma_from().end(now),
+            EeChannel::IpuTo => self.ipu.dma_to().end(now),
+            EeChannel::Sif0 => self.sif.ee_dma(ps2_sif::Port::Sif0).end(now),
+            EeChannel::Sif1 => self.sif.ee_dma(ps2_sif::Port::Sif1).end(now),
+            EeChannel::Sif2 => self.sif.ee_dma(ps2_sif::Port::Sif2).end(now),
+            EeChannel::SprFrom | EeChannel::SprTo => {}
+        }
+    }
+}
+
+/// Internal IOP peripheral router wiring `ps2-iop`'s external MMIO, BIOS ROM,
+/// and DMA channels to the machine's SIF, CDVD, SPU2, SIO2, and shared ROM.
+struct MachineIopPeripherals<'a> {
+    rom: &'a [u8],
+    sif: &'a mut ps2_sif::Sif,
+    cdvd: &'a mut ps2_cdvd::Cdvd,
+    spu2: &'a mut ps2_spu2::Spu2,
+    sio2: &'a mut ps2_sio2::Sio2,
+}
+
+impl MachineIopPeripherals<'_> {
+    const SIF_END: u32 = ps2_sif::IOP_BASE + 0x100;
+    const CDVD_END: u32 = ps2_cdvd::BASE + 0x15;
+    const SIO2_END: u32 = ps2_sio2::BASE + 0x84;
+    const SPU2_END: u32 = ps2_spu2::BASE + 0x800;
+}
+
+impl IopPeripherals for MachineIopPeripherals<'_> {
+    fn read_rom8(&mut self, offset: u32) -> u8 {
+        self.rom.get(offset as usize).copied().unwrap_or(0)
+    }
+
+    fn read8(&mut self, phys_addr: u32, now: Cycle) -> u8 {
+        if (ps2_sif::IOP_BASE..Self::SIF_END).contains(&phys_addr) {
+            self.sif.iop_device().read8(phys_addr - ps2_sif::IOP_BASE, now).0
+        } else if (ps2_cdvd::BASE..Self::CDVD_END).contains(&phys_addr) {
+            self.cdvd.read8(phys_addr - ps2_cdvd::BASE, now).0
+        } else if (ps2_sio2::BASE..Self::SIO2_END).contains(&phys_addr) {
+            self.sio2.read8(phys_addr - ps2_sio2::BASE, now).0
+        } else if (ps2_spu2::BASE..Self::SPU2_END).contains(&phys_addr) {
+            self.spu2.read8(phys_addr - ps2_spu2::BASE, now).0
+        } else {
+            0
+        }
+    }
+
+    fn read16(&mut self, phys_addr: u32, now: Cycle) -> u16 {
+        if (ps2_sif::IOP_BASE..Self::SIF_END).contains(&phys_addr) {
+            self.sif.iop_device().read16(phys_addr - ps2_sif::IOP_BASE, now).0
+        } else if (ps2_cdvd::BASE..Self::CDVD_END).contains(&phys_addr) {
+            self.cdvd.read16(phys_addr - ps2_cdvd::BASE, now).0
+        } else if (ps2_sio2::BASE..Self::SIO2_END).contains(&phys_addr) {
+            self.sio2.read16(phys_addr - ps2_sio2::BASE, now).0
+        } else if (ps2_spu2::BASE..Self::SPU2_END).contains(&phys_addr) {
+            self.spu2.read16(phys_addr - ps2_spu2::BASE, now).0
+        } else {
+            0
+        }
+    }
+
+    fn read32(&mut self, phys_addr: u32, now: Cycle) -> u32 {
+        if (ps2_sif::IOP_BASE..Self::SIF_END).contains(&phys_addr) {
+            self.sif.iop_device().read32(phys_addr - ps2_sif::IOP_BASE, now).0
+        } else if (ps2_cdvd::BASE..Self::CDVD_END).contains(&phys_addr) {
+            self.cdvd.read32(phys_addr - ps2_cdvd::BASE, now).0
+        } else if (ps2_sio2::BASE..Self::SIO2_END).contains(&phys_addr) {
+            self.sio2.read32(phys_addr - ps2_sio2::BASE, now).0
+        } else if (ps2_spu2::BASE..Self::SPU2_END).contains(&phys_addr) {
+            self.spu2.read32(phys_addr - ps2_spu2::BASE, now).0
+        } else {
+            0
+        }
+    }
+
+    fn write8(&mut self, phys_addr: u32, value: u8, now: Cycle) {
+        if (ps2_sif::IOP_BASE..Self::SIF_END).contains(&phys_addr) {
+            let _ = self.sif.iop_device().write8(phys_addr - ps2_sif::IOP_BASE, value, now);
+        } else if (ps2_cdvd::BASE..Self::CDVD_END).contains(&phys_addr) {
+            let _ = self.cdvd.write8(phys_addr - ps2_cdvd::BASE, value, now);
+        } else if (ps2_sio2::BASE..Self::SIO2_END).contains(&phys_addr) {
+            let _ = self.sio2.write8(phys_addr - ps2_sio2::BASE, value, now);
+        } else if (ps2_spu2::BASE..Self::SPU2_END).contains(&phys_addr) {
+            let _ = self.spu2.write8(phys_addr - ps2_spu2::BASE, value, now);
+        }
+    }
+
+    fn write16(&mut self, phys_addr: u32, value: u16, now: Cycle) {
+        if (ps2_sif::IOP_BASE..Self::SIF_END).contains(&phys_addr) {
+            let _ = self.sif.iop_device().write16(phys_addr - ps2_sif::IOP_BASE, value, now);
+        } else if (ps2_cdvd::BASE..Self::CDVD_END).contains(&phys_addr) {
+            let _ = self.cdvd.write16(phys_addr - ps2_cdvd::BASE, value, now);
+        } else if (ps2_sio2::BASE..Self::SIO2_END).contains(&phys_addr) {
+            let _ = self.sio2.write16(phys_addr - ps2_sio2::BASE, value, now);
+        } else if (ps2_spu2::BASE..Self::SPU2_END).contains(&phys_addr) {
+            let _ = self.spu2.write16(phys_addr - ps2_spu2::BASE, value, now);
+        }
+    }
+
+    fn write32(&mut self, phys_addr: u32, value: u32, now: Cycle) {
+        if (ps2_sif::IOP_BASE..Self::SIF_END).contains(&phys_addr) {
+            let _ = self.sif.iop_device().write32(phys_addr - ps2_sif::IOP_BASE, value, now);
+        } else if (ps2_cdvd::BASE..Self::CDVD_END).contains(&phys_addr) {
+            let _ = self.cdvd.write32(phys_addr - ps2_cdvd::BASE, value, now);
+        } else if (ps2_sio2::BASE..Self::SIO2_END).contains(&phys_addr) {
+            let _ = self.sio2.write32(phys_addr - ps2_sio2::BASE, value, now);
+        } else if (ps2_spu2::BASE..Self::SPU2_END).contains(&phys_addr) {
+            let _ = self.spu2.write32(phys_addr - ps2_spu2::BASE, value, now);
+        }
+    }
+
+    fn dma_dreq(&mut self, channel: IopChannel, now: Cycle) -> bool {
+        match channel {
+            IopChannel::Sif2 => self.sif.iop_dma(ps2_sif::Port::Sif2).dreq(now),
+            IopChannel::Cdvd => self.cdvd.dreq(now),
+            IopChannel::Spu2Core0 => self.spu2.core_dma(0).dreq(now),
+            IopChannel::Spu2Core1 => self.spu2.core_dma(1).dreq(now),
+            IopChannel::Sif0 => self.sif.iop_dma(ps2_sif::Port::Sif0).dreq(now),
+            IopChannel::Sif1 => self.sif.iop_dma(ps2_sif::Port::Sif1).dreq(now),
+            IopChannel::Sio2In => self.sio2.dma_in().dreq(now),
+            IopChannel::Sio2Out => self.sio2.dma_out().dreq(now),
+            _ => false,
+        }
+    }
+
+    fn dma_transfer_words(
+        &mut self,
+        channel: IopChannel,
+        dir: Direction,
+        data: &mut [u32],
+        now: Cycle,
+    ) -> usize {
+        match channel {
+            IopChannel::Sif2 => {
+                self.sif.iop_dma(ps2_sif::Port::Sif2).transfer_words(dir, data, now)
+            }
+            IopChannel::Cdvd => self.cdvd.transfer_words(dir, data, now),
+            IopChannel::Spu2Core0 => self.spu2.core_dma(0).transfer_words(dir, data, now),
+            IopChannel::Spu2Core1 => self.spu2.core_dma(1).transfer_words(dir, data, now),
+            IopChannel::Sif0 => {
+                self.sif.iop_dma(ps2_sif::Port::Sif0).transfer_words(dir, data, now)
+            }
+            IopChannel::Sif1 => {
+                self.sif.iop_dma(ps2_sif::Port::Sif1).transfer_words(dir, data, now)
+            }
+            IopChannel::Sio2In => self.sio2.dma_in().transfer_words(dir, data, now),
+            IopChannel::Sio2Out => self.sio2.dma_out().transfer_words(dir, data, now),
+            _ => 0,
+        }
+    }
+
+    fn dma_end(&mut self, channel: IopChannel, now: Cycle) {
+        match channel {
+            IopChannel::Sif2 => self.sif.iop_dma(ps2_sif::Port::Sif2).end(now),
+            IopChannel::Cdvd => self.cdvd.end(now),
+            IopChannel::Spu2Core0 => self.spu2.core_dma(0).end(now),
+            IopChannel::Spu2Core1 => self.spu2.core_dma(1).end(now),
+            IopChannel::Sif0 => self.sif.iop_dma(ps2_sif::Port::Sif0).end(now),
+            IopChannel::Sif1 => self.sif.iop_dma(ps2_sif::Port::Sif1).end(now),
+            IopChannel::Sio2In => self.sio2.dma_in().end(now),
+            IopChannel::Sio2Out => self.sio2.dma_out().end(now),
+            _ => {}
+        }
+    }
+}
+
+#[inline]
+const fn words_to_qword(words: [u32; 4]) -> Qword {
+    (words[0] as u128)
+        | ((words[1] as u128) << 32)
+        | ((words[2] as u128) << 64)
+        | ((words[3] as u128) << 96)
+}
+
+/// Refreshes plain-data cross-unit signals between VIF0/VIF1, VU0/VU1, and GIF.
+fn sync_vif_and_vu_signals(vus: &mut ps2_vu::Vus, vifs: &mut ps2_vif::Vifs, gif: &ps2_gif::Gif) {
+    vifs.vif0.signals.vu_running = vus.vu0.running;
+    let active = gif.arbiter.active();
+    let gif_paused = gif.is_paused();
+    vifs.vif1.signals = ps2_vif::VifSignals {
+        vu_running: vus.vu1.running,
+        gif_path1_active: active == Some(GifPath::Path1),
+        gif_path2_active: active == Some(GifPath::Path2),
+        gif_path2_ready: !gif_paused && matches!(active, None | Some(GifPath::Path2)),
+        gif_path3_pending: gif.arbiter.is_queued(GifPath::Path3) || active == Some(GifPath::Path3),
+        gif_path3_image_mode: gif.path3_in_image_mode(),
+    };
+    vus.vu0.signals.vif_itop = vifs.vif0.itop as u16;
+    vus.vu1.signals = ps2_vu::VuSignals {
+        gif_path1_ready: !gif_paused && matches!(active, None | Some(GifPath::Path1)),
+        vif_itop: vifs.vif1.itop as u16,
+        vif_top: vifs.vif1.top as u16,
+    };
+}
+
+/// Applies pending VIF actions to the paired VU and (for VIF1) to the GIF/GS.
+fn drain_vif_actions(
+    vif: &mut ps2_vif::Vif,
+    vu: &mut ps2_vu::Vu,
+    gif: &mut ps2_gif::Gif,
+    gs: &mut ps2_gs::Gs,
+    now: Cycle,
+) {
+    while let Some(action) = vif.pop_action() {
+        match action {
+            ps2_vif::VifAction::WriteVuCode { byte_addr, word } => {
+                let len = vu.code.len();
+                if len >= 4 {
+                    let off = (usize::from(byte_addr) & !3) % len;
+                    vu.code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            ps2_vif::VifAction::WriteVuData { qword_addr, value } => {
+                vu.write_data_qword(usize::from(qword_addr), value);
+            }
+            ps2_vif::VifAction::StartVu { byte_addr } => {
+                vu.start_micro(byte_addr);
+            }
+            ps2_vif::VifAction::ContinueVu => {
+                vu.continue_micro();
+            }
+            ps2_vif::VifAction::Path2Qword(words) => {
+                let _ = gif.feed_qword(GifPath::Path2, words_to_qword(words), gs, now);
+            }
+            ps2_vif::VifAction::SetPath3Mask(masked) => {
+                gif.set_vif_path3_mask(masked);
+            }
+        }
+    }
+}
+
+/// Streams ready VU1 `XGKICK` quadwords into GIF PATH1 and onto the GS.
+fn drain_vu1_path1(vu1: &mut ps2_vu::Vu, gif: &mut ps2_gif::Gif, gs: &mut ps2_gs::Gs, now: Cycle) {
+    while !gif.is_paused() && matches!(gif.arbiter.active(), None | Some(GifPath::Path1)) {
+        let Some(words) = vu1.pop_path1_qword() else {
+            break;
+        };
+        let _ = gif.feed_qword(GifPath::Path1, words_to_qword(words), gs, now);
+    }
+}
+
+/// Drains GIF PATH3 FIFO into the GS and pumps GS->EE readback when active.
+fn drain_gif_to_gs(gif: &mut ps2_gif::Gif, gs: &mut ps2_gs::Gs, now: Cycle) {
+    let _ = gif.drain_path3(gs, now);
+    let _ = gif.pump_gs_to_ee(gs, now);
+}
+
+/// Dispatches an `N`-byte read (`1`, `2`, `4`, `8`, or `16`) to any [`Device`].
+fn device_read_bytes<const N: usize, D: Device>(
+    dev: &mut D,
+    offset: u32,
+    now: Cycle,
+) -> ([u8; N], Cost) {
+    let mut out = [0u8; N];
+    let cost = match N {
+        1 => {
+            let (v, c) = dev.read8(offset, now);
+            out[0] = v;
+            c
+        }
+        2 => {
+            let (v, c) = dev.read16(offset, now);
+            out.copy_from_slice(&v.to_le_bytes());
+            c
+        }
+        4 => {
+            let (v, c) = dev.read32(offset, now);
+            out.copy_from_slice(&v.to_le_bytes());
+            c
+        }
+        8 => {
+            let (v, c) = dev.read64(offset, now);
+            out.copy_from_slice(&v.to_le_bytes());
+            c
+        }
+        16 => {
+            let (v, c) = dev.read128(offset, now);
+            out.copy_from_slice(&v.to_le_bytes());
+            c
+        }
+        _ => CORE_ACCESS_COST,
+    };
+    (out, cost)
+}
+
+/// Dispatches an `N`-byte write (`1`, `2`, `4`, `8`, or `16`) to any [`Device`].
+fn device_write_bytes<const N: usize, D: Device>(
+    dev: &mut D,
+    offset: u32,
+    bytes: [u8; N],
+    now: Cycle,
+) -> Cost {
+    let mut full = [0u8; 16];
+    full[..N].copy_from_slice(&bytes);
+    match N {
+        1 => dev.write8(offset, full[0], now),
+        2 => dev.write16(offset, u16::from_le_bytes([full[0], full[1]]), now),
+        4 => dev.write32(offset, u32::from_le_bytes([full[0], full[1], full[2], full[3]]), now),
+        8 => dev.write64(offset, u64::from_le_bytes(full[..8].try_into().unwrap_or([0; 8])), now),
+        16 => dev.write128(offset, u128::from_le_bytes(full), now),
+        _ => CORE_ACCESS_COST,
+    }
+}
+
+/// Resets a [`ps2_vu::Vu`] in place, reusing its existing code and data buffers.
+fn reset_vu_in_place(vu: &mut ps2_vu::Vu, unit: ps2_vu::Unit, slice_cycles: Cycle) {
+    let mut code = std::mem::take(&mut vu.code);
+    let mut data = std::mem::take(&mut vu.data);
+    let len = unit.mem_len();
+    code.fill(0);
+    if code.len() != len {
+        code.resize(len, 0);
+    }
+    data.fill(0);
+    if data.len() != len {
+        data.resize(len, 0);
+    }
+    let mut fresh = ps2_vu::Vu {
+        unit,
+        code,
+        data,
+        signals: ps2_vu::VuSignals { gif_path1_ready: true, vif_itop: 0, vif_top: 0 },
+        slice_cycles: slice_cycles.max(1),
+        ..ps2_vu::Vu::default()
+    };
+    fresh.vf[0] = [
+        ps2_vu::float::POS_ZERO,
+        ps2_vu::float::POS_ZERO,
+        ps2_vu::float::POS_ZERO,
+        ps2_vu::float::ONE,
+    ];
+    *vu = fresh;
+}
+
 /// Borrowed view of every part other than `ee`, implementing [`Device`] and
 /// [`EeBus`] so the EE's step function can borrow `Ee` and the bus together.
 pub struct BusView<'a> {
@@ -188,8 +599,8 @@ pub struct BusView<'a> {
     deadline: &'a mut Deadline,
     slice_cycles: Cycle,
     iop_active: bool,
-    vu0_micro_active: bool,
-    vu1_micro_active: bool,
+    vu0_micro_active: &'a mut bool,
+    vu1_micro_active: &'a mut bool,
     peers: Option<&'a mut dyn DmaPeers>,
 }
 
@@ -218,13 +629,78 @@ impl BusView<'_> {
         self.bus.cpcond0()
     }
 
-    /// Catches up the IOP to `now` on access to IOP RAM or SIF registers.
+    /// Forwards any pending EE interrupt lines from GS/VU/VIF/IPU into `ps2-bus`'s INTC.
+    fn forward_ee_irqs(&mut self, now: Cycle) {
+        let mut lines = Lines(
+            self.vus.vu0.take_irq_lines().take()
+                | self.vus.vu1.take_irq_lines().take()
+                | self.vifs.vif0.take_irq_lines().take()
+                | self.vifs.vif1.take_irq_lines().take()
+                | self.gs.take_ee_irqs()
+                | self.ipu.take_irqs().take(),
+        );
+        if lines.0 != 0 {
+            if let Some(peers) = self.peers.as_deref_mut() {
+                self.bus.absorb_lines_with_peers(&mut lines, now, peers);
+            } else {
+                let mut internal = MachineDmaPeers {
+                    vifs: self.vifs,
+                    gif: self.gif,
+                    ipu: self.ipu,
+                    sif: self.sif,
+                };
+                self.bus.absorb_lines_with_peers(&mut lines, now, &mut internal);
+            }
+        }
+    }
+
+    /// Forwards any pending IOP interrupt lines from GS/SPU2/CDVD/SIO2 into `ps2-iop`.
+    fn forward_iop_irqs(&mut self) {
+        self.iop.raised |= self.gs.take_iop_irqs()
+            | self.spu2.take_irqs().take()
+            | self.cdvd.take_irqs().take()
+            | self.sio2.take_irqs().take();
+    }
+
+    /// Pumps VIF actions, VU1 PATH1, and GIF PATH3 into the GS and tightens
+    /// the deadline for any newly runnable part.
+    fn pump_graphics_pipeline(&mut self, now: Cycle) {
+        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+        drain_vif_actions(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
+        drain_vif_actions(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
+        if self.vus.vu0.running {
+            *self.vu0_micro_active = true;
+        }
+        if self.vus.vu1.running {
+            *self.vu1_micro_active = true;
+        }
+        drain_vu1_path1(&mut self.vus.vu1, self.gif, self.gs, now);
+        drain_gif_to_gs(self.gif, self.gs, now);
+        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+        self.forward_ee_irqs(now);
+        self.forward_iop_irqs();
+        self.deadline.earlier(self.vifs.vif0.next_event());
+        self.deadline.earlier(self.vifs.vif1.next_event());
+        self.deadline.earlier(self.vus.vu0.next_event());
+        self.deadline.earlier(self.vus.vu1.next_event());
+        self.deadline.earlier(self.gs.next_event());
+        self.deadline.earlier(self.ipu.next_event());
+    }
+
+    /// Catches up the IOP (with all IOP peripherals attached) to `now` on
+    /// access to IOP RAM or SIF registers.
     fn catch_up_iop_on_access(&mut self, now: Cycle) {
         if now > self.iop.at {
-            // Compute IOP cycles elapsed in its 8:1 clock domain without drift;
-            // the IOP processor core itself is wired in milestone 3.
-            let _iop_cycles = Domain::IOP.own_at(now) - Domain::IOP.own_at(self.iop.at);
-            self.iop.at = now;
+            self.forward_iop_irqs();
+            let mut periph = MachineIopPeripherals {
+                rom: &self.bus.rom,
+                sif: self.sif,
+                cdvd: self.cdvd,
+                spu2: self.spu2,
+                sio2: self.sio2,
+            };
+            self.iop.catch_up_with(now, &mut periph);
+            self.forward_iop_irqs();
             if self.iop_active {
                 self.deadline.earlier(self.iop.at.saturating_add(self.slice_cycles));
             }
@@ -234,9 +710,16 @@ impl BusView<'_> {
     /// Catches up VU0 to `now` on access to VU0 memory or VIF0 registers.
     fn catch_up_vu0_on_access(&mut self, now: Cycle) {
         if now > self.vus.vu0.at {
-            self.vus.vu0.at = now;
-            if self.vu0_micro_active {
+            let was_running = self.vus.vu0.running;
+            sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+            self.vus.vu0.catch_up(now);
+            if was_running && !self.vus.vu0.running {
+                *self.vu0_micro_active = false;
+            }
+            self.forward_ee_irqs(now);
+            if *self.vu0_micro_active || self.vus.vu0.running {
                 self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
+                self.deadline.earlier(self.vus.vu0.next_event());
             }
         }
     }
@@ -244,9 +727,17 @@ impl BusView<'_> {
     /// Catches up VU1 to `now` on access to VU1 memory or VIF1 registers.
     fn catch_up_vu1_on_access(&mut self, now: Cycle) {
         if now > self.vus.vu1.at {
-            self.vus.vu1.at = now;
-            if self.vu1_micro_active {
+            let was_running = self.vus.vu1.running;
+            sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+            self.vus.vu1.catch_up(now);
+            if was_running && !self.vus.vu1.running {
+                *self.vu1_micro_active = false;
+            }
+            drain_vu1_path1(&mut self.vus.vu1, self.gif, self.gs, now);
+            self.forward_ee_irqs(now);
+            if *self.vu1_micro_active || self.vus.vu1.running {
                 self.deadline.earlier(self.vus.vu1.at.saturating_add(self.slice_cycles));
+                self.deadline.earlier(self.vus.vu1.next_event());
             }
         }
     }
@@ -256,27 +747,19 @@ impl BusView<'_> {
     /// never observe stale DMA state on a bus boundary.
     fn catch_up_bus_if_dma_runnable(&mut self, now: Cycle) {
         if self.bus.any_dma_runnable() && now > self.bus.at {
-            let mut fallback = NoPeers;
-            let peers: &mut dyn DmaPeers = self.peers.as_deref_mut().unwrap_or(&mut fallback);
-            self.bus.catch_up_with_peers(now, peers);
+            if let Some(peers) = self.peers.as_deref_mut() {
+                self.bus.catch_up_with_peers(now, peers);
+            } else {
+                let mut internal = MachineDmaPeers {
+                    vifs: self.vifs,
+                    gif: self.gif,
+                    ipu: self.ipu,
+                    sif: self.sif,
+                };
+                self.bus.catch_up_with_peers(now, &mut internal);
+            }
+            self.pump_graphics_pipeline(now);
         }
-    }
-
-    fn read_slice<const N: usize>(buf: &[u8], offset: u32) -> ([u8; N], Cost) {
-        let mut out = [0u8; N];
-        let off = offset as usize;
-        if let Some(slice) = buf.get(off..off + N) {
-            out.copy_from_slice(slice);
-        }
-        (out, CORE_ACCESS_COST)
-    }
-
-    fn write_slice<const N: usize>(buf: &mut [u8], offset: u32, bytes: [u8; N]) -> Cost {
-        let off = offset as usize;
-        if let Some(slice) = buf.get_mut(off..off + N) {
-            slice.copy_from_slice(&bytes);
-        }
-        CORE_ACCESS_COST
     }
 
     fn read_phys<const N: usize>(&mut self, phys: u32, now: Cycle) -> ([u8; N], Cost) {
@@ -285,9 +768,17 @@ impl BusView<'_> {
         };
         match region {
             Region::Ram => {
-                let mut fallback = NoPeers;
-                let peers: &mut dyn DmaPeers = self.peers.as_deref_mut().unwrap_or(&mut fallback);
-                self.bus.read_ram_with_peers::<N>(offset, now, peers)
+                if let Some(peers) = self.peers.as_deref_mut() {
+                    self.bus.read_ram_with_peers::<N>(offset, now, peers)
+                } else {
+                    let mut internal = MachineDmaPeers {
+                        vifs: self.vifs,
+                        gif: self.gif,
+                        ipu: self.ipu,
+                        sif: self.sif,
+                    };
+                    self.bus.read_ram_with_peers::<N>(offset, now, &mut internal)
+                }
             }
             Region::Rom => self.bus.read_rom::<N>(offset),
             Region::Io => {
@@ -300,13 +791,21 @@ impl BusView<'_> {
                     | IoBlock::Dmac
                     | IoBlock::Intc
                     | IoBlock::Misc => {
-                        let mut fallback = NoPeers;
-                        let peers: &mut dyn DmaPeers =
-                            self.peers.as_deref_mut().unwrap_or(&mut fallback);
-                        let (val, cost) = self
-                            .bus
-                            .read_local_io(block, block_off, N as u8, now, peers)
-                            .unwrap_or((0, CORE_ACCESS_COST));
+                        let (val, cost) = if let Some(peers) = self.peers.as_deref_mut() {
+                            self.bus
+                                .read_local_io(block, block_off, N as u8, now, peers)
+                                .unwrap_or((0, CORE_ACCESS_COST))
+                        } else {
+                            let mut internal = MachineDmaPeers {
+                                vifs: self.vifs,
+                                gif: self.gif,
+                                ipu: self.ipu,
+                                sif: self.sif,
+                            };
+                            self.bus
+                                .read_local_io(block, block_off, N as u8, now, &mut internal)
+                                .unwrap_or((0, CORE_ACCESS_COST))
+                        };
                         let full = val.to_le_bytes();
                         let mut out = [0u8; N];
                         out.copy_from_slice(&full[..N]);
@@ -315,56 +814,95 @@ impl BusView<'_> {
                     IoBlock::Sif => {
                         self.catch_up_bus_if_dma_runnable(now);
                         self.catch_up_iop_on_access(now);
-                        self.sif.at = self.sif.at.max(now);
-                        ([0u8; N], CORE_ACCESS_COST)
+                        let mut dev = self.sif.ee_device();
+                        device_read_bytes::<N, _>(&mut dev, block_off, now)
                     }
                     IoBlock::Vif0 => {
                         self.catch_up_bus_if_dma_runnable(now);
                         self.catch_up_vu0_on_access(now);
-                        self.vifs.vif0.at = self.vifs.vif0.at.max(now);
-                        ([0u8; N], CORE_ACCESS_COST)
+                        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                        let res = device_read_bytes::<N, _>(&mut self.vifs.vif0, block_off, now);
+                        self.pump_graphics_pipeline(now);
+                        res
                     }
                     IoBlock::Vif1 => {
                         self.catch_up_bus_if_dma_runnable(now);
                         self.catch_up_vu1_on_access(now);
-                        self.vifs.vif1.at = self.vifs.vif1.at.max(now);
-                        ([0u8; N], CORE_ACCESS_COST)
+                        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                        let res = device_read_bytes::<N, _>(&mut self.vifs.vif1, block_off, now);
+                        self.pump_graphics_pipeline(now);
+                        res
                     }
-                    IoBlock::Gif | IoBlock::GifFifo => {
+                    IoBlock::Gif => {
                         self.catch_up_bus_if_dma_runnable(now);
-                        self.gif.at = self.gif.at.max(now);
-                        ([0u8; N], CORE_ACCESS_COST)
+                        drain_gif_to_gs(self.gif, self.gs, now);
+                        device_read_bytes::<N, _>(self.gif, block_off, now)
                     }
-                    IoBlock::Ipu | IoBlock::IpuFifo => {
+                    IoBlock::GifFifo => {
                         self.catch_up_bus_if_dma_runnable(now);
-                        self.ipu.at = self.ipu.at.max(now);
-                        ([0u8; N], CORE_ACCESS_COST)
+                        drain_gif_to_gs(self.gif, self.gs, now);
+                        let mut qw = [0u128; 1];
+                        if self.gif.dir_gs_to_ee {
+                            let _ = self.gif.transfer_qwords(Direction::FromPeer, &mut qw, now);
+                        }
+                        let full = qw[0].to_le_bytes();
+                        let mut out = [0u8; N];
+                        out.copy_from_slice(&full[..N]);
+                        (out, CORE_ACCESS_COST)
+                    }
+                    IoBlock::Ipu => {
+                        self.catch_up_bus_if_dma_runnable(now);
+                        let res = device_read_bytes::<N, _>(self.ipu, block_off, now);
+                        self.forward_ee_irqs(now);
+                        res
+                    }
+                    IoBlock::IpuFifo => {
+                        self.catch_up_bus_if_dma_runnable(now);
+                        let mut dev = self.ipu.fifo_device();
+                        let res = device_read_bytes::<N, _>(&mut dev, block_off, now);
+                        self.forward_ee_irqs(now);
+                        res
                     }
                 }
             }
             Region::Vu0Code => {
                 self.catch_up_vu0_on_access(now);
-                Self::read_slice::<N>(&self.vus.vu0.code, offset)
+                let mut dev = self.vus.vu0.code_bus();
+                device_read_bytes::<N, _>(&mut dev, offset, now)
             }
             Region::Vu0Data => {
                 self.catch_up_vu0_on_access(now);
-                Self::read_slice::<N>(&self.vus.vu0.data, offset)
+                let mut dev = self.vus.vu0.data_bus();
+                device_read_bytes::<N, _>(&mut dev, offset, now)
             }
             Region::Vu1Code => {
                 self.catch_up_vu1_on_access(now);
-                Self::read_slice::<N>(&self.vus.vu1.code, offset)
+                let mut dev = self.vus.vu1.code_bus();
+                device_read_bytes::<N, _>(&mut dev, offset, now)
             }
             Region::Vu1Data => {
                 self.catch_up_vu1_on_access(now);
-                Self::read_slice::<N>(&self.vus.vu1.data, offset)
+                let mut dev = self.vus.vu1.data_bus();
+                device_read_bytes::<N, _>(&mut dev, offset, now)
             }
             Region::GsPrivileged => {
-                self.gs.at = self.gs.at.max(now);
-                ([0u8; N], CORE_ACCESS_COST)
+                drain_gif_to_gs(self.gif, self.gs, now);
+                let res = device_read_bytes::<N, _>(self.gs, offset, now);
+                self.forward_ee_irqs(now);
+                self.forward_iop_irqs();
+                res
             }
             Region::IopRam => {
                 self.catch_up_iop_on_access(now);
-                Self::read_slice::<N>(&self.iop.ram, offset)
+                let mut periph = MachineIopPeripherals {
+                    rom: &self.bus.rom,
+                    sif: self.sif,
+                    cdvd: self.cdvd,
+                    spu2: self.spu2,
+                    sio2: self.sio2,
+                };
+                let mut dev = self.iop.ram_device_with(&mut periph);
+                device_read_bytes::<N, _>(&mut dev, offset, now)
             }
         }
     }
@@ -375,9 +913,17 @@ impl BusView<'_> {
         };
         match region {
             Region::Ram => {
-                let mut fallback = NoPeers;
-                let peers: &mut dyn DmaPeers = self.peers.as_deref_mut().unwrap_or(&mut fallback);
-                self.bus.write_ram_with_peers::<N>(offset, bytes, now, peers)
+                if let Some(peers) = self.peers.as_deref_mut() {
+                    self.bus.write_ram_with_peers::<N>(offset, bytes, now, peers)
+                } else {
+                    let mut internal = MachineDmaPeers {
+                        vifs: self.vifs,
+                        gif: self.gif,
+                        ipu: self.ipu,
+                        sif: self.sif,
+                    };
+                    self.bus.write_ram_with_peers::<N>(offset, bytes, now, &mut internal)
+                }
             }
             Region::Rom => CORE_ACCESS_COST,
             Region::Io => {
@@ -393,71 +939,124 @@ impl BusView<'_> {
                         let mut full = [0u8; 16];
                         full[..N].copy_from_slice(&bytes);
                         let val = u128::from_le_bytes(full);
-                        let mut fallback = NoPeers;
-                        let peers: &mut dyn DmaPeers =
-                            self.peers.as_deref_mut().unwrap_or(&mut fallback);
-                        let cost = self
-                            .bus
-                            .write_local_io(block, block_off, N as u8, val, now, peers)
-                            .unwrap_or(CORE_ACCESS_COST);
+                        let cost = if let Some(peers) = self.peers.as_deref_mut() {
+                            self.bus
+                                .write_local_io(block, block_off, N as u8, val, now, peers)
+                                .unwrap_or(CORE_ACCESS_COST)
+                        } else {
+                            let mut internal = MachineDmaPeers {
+                                vifs: self.vifs,
+                                gif: self.gif,
+                                ipu: self.ipu,
+                                sif: self.sif,
+                            };
+                            self.bus
+                                .write_local_io(block, block_off, N as u8, val, now, &mut internal)
+                                .unwrap_or(CORE_ACCESS_COST)
+                        };
                         // A write to timers, DMAC, or D_ENABLEW can bring the
                         // bus's next event earlier than the current deadline.
                         self.deadline.earlier(self.bus.next_event());
+                        if matches!(block, IoBlock::DmacChannels | IoBlock::Dmac) {
+                            self.pump_graphics_pipeline(now);
+                        }
                         cost
                     }
                     IoBlock::Sif => {
                         self.catch_up_bus_if_dma_runnable(now);
                         self.catch_up_iop_on_access(now);
-                        self.sif.at = self.sif.at.max(now);
-                        CORE_ACCESS_COST
+                        let mut dev = self.sif.ee_device();
+                        device_write_bytes::<N, _>(&mut dev, block_off, bytes, now)
                     }
                     IoBlock::Vif0 => {
                         self.catch_up_bus_if_dma_runnable(now);
                         self.catch_up_vu0_on_access(now);
-                        self.vifs.vif0.at = self.vifs.vif0.at.max(now);
-                        CORE_ACCESS_COST
+                        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                        let cost =
+                            device_write_bytes::<N, _>(&mut self.vifs.vif0, block_off, bytes, now);
+                        self.pump_graphics_pipeline(now);
+                        cost
                     }
                     IoBlock::Vif1 => {
                         self.catch_up_bus_if_dma_runnable(now);
                         self.catch_up_vu1_on_access(now);
-                        self.vifs.vif1.at = self.vifs.vif1.at.max(now);
+                        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                        let cost =
+                            device_write_bytes::<N, _>(&mut self.vifs.vif1, block_off, bytes, now);
+                        self.pump_graphics_pipeline(now);
+                        cost
+                    }
+                    IoBlock::Gif => {
+                        self.catch_up_bus_if_dma_runnable(now);
+                        let cost = device_write_bytes::<N, _>(self.gif, block_off, bytes, now);
+                        self.pump_graphics_pipeline(now);
+                        cost
+                    }
+                    IoBlock::GifFifo => {
+                        self.catch_up_bus_if_dma_runnable(now);
+                        let mut full = [0u8; 16];
+                        full[..N].copy_from_slice(&bytes);
+                        self.gif.catch_up(now);
+                        let _ = self.gif.push_path3_fifo(u128::from_le_bytes(full));
+                        self.pump_graphics_pipeline(now);
                         CORE_ACCESS_COST
                     }
-                    IoBlock::Gif | IoBlock::GifFifo => {
+                    IoBlock::Ipu => {
                         self.catch_up_bus_if_dma_runnable(now);
-                        self.gif.at = self.gif.at.max(now);
-                        CORE_ACCESS_COST
+                        let cost = device_write_bytes::<N, _>(self.ipu, block_off, bytes, now);
+                        self.forward_ee_irqs(now);
+                        self.deadline.earlier(self.ipu.next_event());
+                        cost
                     }
-                    IoBlock::Ipu | IoBlock::IpuFifo => {
+                    IoBlock::IpuFifo => {
                         self.catch_up_bus_if_dma_runnable(now);
-                        self.ipu.at = self.ipu.at.max(now);
-                        CORE_ACCESS_COST
+                        let mut dev = self.ipu.fifo_device();
+                        let cost = device_write_bytes::<N, _>(&mut dev, block_off, bytes, now);
+                        self.forward_ee_irqs(now);
+                        self.deadline.earlier(self.ipu.next_event());
+                        cost
                     }
                 }
             }
             Region::Vu0Code => {
                 self.catch_up_vu0_on_access(now);
-                Self::write_slice::<N>(&mut self.vus.vu0.code, offset, bytes)
+                let mut dev = self.vus.vu0.code_bus();
+                device_write_bytes::<N, _>(&mut dev, offset, bytes, now)
             }
             Region::Vu0Data => {
                 self.catch_up_vu0_on_access(now);
-                Self::write_slice::<N>(&mut self.vus.vu0.data, offset, bytes)
+                let mut dev = self.vus.vu0.data_bus();
+                device_write_bytes::<N, _>(&mut dev, offset, bytes, now)
             }
             Region::Vu1Code => {
                 self.catch_up_vu1_on_access(now);
-                Self::write_slice::<N>(&mut self.vus.vu1.code, offset, bytes)
+                let mut dev = self.vus.vu1.code_bus();
+                device_write_bytes::<N, _>(&mut dev, offset, bytes, now)
             }
             Region::Vu1Data => {
                 self.catch_up_vu1_on_access(now);
-                Self::write_slice::<N>(&mut self.vus.vu1.data, offset, bytes)
+                let mut dev = self.vus.vu1.data_bus();
+                device_write_bytes::<N, _>(&mut dev, offset, bytes, now)
             }
             Region::GsPrivileged => {
-                self.gs.at = self.gs.at.max(now);
-                CORE_ACCESS_COST
+                drain_gif_to_gs(self.gif, self.gs, now);
+                let cost = device_write_bytes::<N, _>(self.gs, offset, bytes, now);
+                self.forward_ee_irqs(now);
+                self.forward_iop_irqs();
+                self.deadline.earlier(self.gs.next_event());
+                cost
             }
             Region::IopRam => {
                 self.catch_up_iop_on_access(now);
-                Self::write_slice::<N>(&mut self.iop.ram, offset, bytes)
+                let mut periph = MachineIopPeripherals {
+                    rom: &self.bus.rom,
+                    sif: self.sif,
+                    cdvd: self.cdvd,
+                    spu2: self.spu2,
+                    sio2: self.sio2,
+                };
+                let mut dev = self.iop.ram_device_with(&mut periph);
+                device_write_bytes::<N, _>(&mut dev, offset, bytes, now)
             }
         }
     }
@@ -512,9 +1111,13 @@ impl Device for BusView<'_> {
 
 impl EeBus for BusView<'_> {
     fn scratchpad(&mut self, now: Cycle) -> &mut [u8] {
-        let mut fallback = NoPeers;
-        let peers: &mut dyn DmaPeers = self.peers.as_deref_mut().unwrap_or(&mut fallback);
-        self.bus.scratchpad_with_peers(now, peers)
+        if let Some(peers) = self.peers.as_deref_mut() {
+            self.bus.scratchpad_with_peers(now, peers)
+        } else {
+            let mut internal =
+                MachineDmaPeers { vifs: self.vifs, gif: self.gif, ipu: self.ipu, sif: self.sif };
+            self.bus.scratchpad_with_peers(now, &mut internal)
+        }
     }
 }
 
@@ -523,6 +1126,17 @@ impl Machine {
     /// power-on so nothing allocates while running.
     #[must_use]
     pub fn new(power_on: PowerOn, pal: bool) -> Self {
+        let mut vus = ps2_vu::Vus::new();
+        vus.vu0.slice_cycles = DEFAULT_PROCESSOR_SLICE;
+        vus.vu1.slice_cycles = DEFAULT_PROCESSOR_SLICE;
+
+        let mut gs = ps2_gs::Gs::new();
+        gs.set_standard(if pal { ps2_gs::VideoStandard::Pal } else { ps2_gs::VideoStandard::Ntsc });
+
+        let mut iop = ps2_iop::Iop::new();
+        iop.pal = pal;
+        iop.ram.fill(power_on.ram_fill);
+
         let mut m = Self {
             now: 0,
             slice_cycles: DEFAULT_PROCESSOR_SLICE,
@@ -534,28 +1148,14 @@ impl Machine {
             headless: false,
             ee: ps2_ee::Ee::new(),
             bus: ps2_bus::Bus::new(power_on.ram_fill, pal),
-            vus: ps2_vu::Vus {
-                vu0: ps2_vu::Vu {
-                    at: 0,
-                    code: vec![0; ps2_vu::VU0_MEM_LEN],
-                    data: vec![0; ps2_vu::VU0_MEM_LEN],
-                },
-                vu1: ps2_vu::Vu {
-                    at: 0,
-                    code: vec![0; ps2_vu::VU1_MEM_LEN],
-                    data: vec![0; ps2_vu::VU1_MEM_LEN],
-                },
-            },
-            vifs: ps2_vif::Vifs::default(),
-            gif: ps2_gif::Gif::default(),
-            gs: ps2_gs::Gs { at: 0, vram: vec![0; ps2_gs::VRAM_LEN], privileged: [0; 19] },
+            vus,
+            vifs: ps2_vif::Vifs::new(),
+            gif: ps2_gif::Gif::new(),
+            gs,
             ipu: ps2_ipu::Ipu::default(),
             sif: ps2_sif::Sif::default(),
-            iop: ps2_iop::Iop {
-                ram: vec![power_on.ram_fill; ps2_iop::RAM_LEN],
-                ..ps2_iop::Iop::default()
-            },
-            spu2: ps2_spu2::Spu2 { at: 0, ram: vec![0; ps2_spu2::RAM_LEN] },
+            iop,
+            spu2: ps2_spu2::Spu2::new(),
             cdvd: ps2_cdvd::Cdvd::default(),
             sio2: ps2_sio2::Sio2::default(),
         };
@@ -579,32 +1179,47 @@ impl Machine {
         self.vu1_micro_active = false;
         self.ee.reset();
         self.bus.reset(power_on.ram_fill);
-        self.vus.vu0.at = 0;
-        self.vus.vu0.code.fill(0);
-        self.vus.vu0.data.fill(0);
-        self.vus.vu1.at = 0;
-        self.vus.vu1.code.fill(0);
-        self.vus.vu1.data.fill(0);
-        self.vifs = ps2_vif::Vifs::default();
-        self.gif = ps2_gif::Gif::default();
-        self.gs.at = 0;
-        self.gs.vram.fill(0);
-        self.gs.privileged = [0; 19];
+        reset_vu_in_place(&mut self.vus.vu0, ps2_vu::Unit::Vu0, self.slice_cycles);
+        reset_vu_in_place(&mut self.vus.vu1, ps2_vu::Unit::Vu1, self.slice_cycles);
+        self.vifs.vif0.reset();
+        self.vifs.vif1.reset();
+        self.gif = ps2_gif::Gif::new();
+
+        let mut vram = std::mem::take(&mut self.gs.vram);
+        vram.fill(0);
+        if vram.len() != ps2_gs::VRAM_LEN {
+            vram.resize(ps2_gs::VRAM_LEN, 0);
+        }
+        let gs_std =
+            if self.bus.pal { ps2_gs::VideoStandard::Pal } else { ps2_gs::VideoStandard::Ntsc };
+        self.gs = ps2_gs::Gs {
+            vram,
+            prmodecont: 1,
+            colclamp: 1,
+            standard: gs_std,
+            ..ps2_gs::Gs::default()
+        };
+
         self.ipu = ps2_ipu::Ipu::default();
         self.sif = ps2_sif::Sif::default();
-        self.iop.at = 0;
+        self.iop.reset(false);
+        self.iop.pal = self.bus.pal;
         self.iop.ram.fill(power_on.ram_fill);
-        self.iop.i_stat = 0;
-        self.iop.i_mask = 0;
-        self.iop.i_ctrl = 0;
-        self.iop.raised = 0;
-        self.iop.channels = Default::default();
-        self.iop.dma_control = [0; 6];
-        self.iop.timers = Default::default();
-        self.spu2.at = 0;
-        self.spu2.ram.fill(0);
+
+        let mut spu_ram = std::mem::take(&mut self.spu2.ram);
+        spu_ram.fill(0);
+        if spu_ram.len() != ps2_spu2::RAM_LEN {
+            spu_ram.resize(ps2_spu2::RAM_LEN, 0);
+        }
+        self.spu2 = ps2_spu2::Spu2 { ram: spu_ram, ..ps2_spu2::Spu2::default() };
+
         self.cdvd = ps2_cdvd::Cdvd::default();
-        self.sio2 = ps2_sio2::Sio2::default();
+        // Preserve external memory card flash buffers across reset (Commandment 6).
+        let memcard_data = std::mem::take(&mut self.sio2.memcard_data);
+        let pads = std::mem::take(&mut self.sio2.pads);
+        let memcards = std::mem::take(&mut self.sio2.memcards);
+        self.sio2 = ps2_sio2::Sio2 { memcard_data, pads, memcards, ..ps2_sio2::Sio2::default() };
+
         self.frame_clock = FrameClock::new(self.video_standard());
         self.refresh_deadline();
     }
@@ -698,13 +1313,26 @@ impl Machine {
         &self.bus.scratchpad
     }
 
-    /// Latest rendered picture bytes (empty until `ps2-gs` renders frames).
+    /// Reads an exact 1x RGBA8888 frame from GS VRAM using `circuit` into
+    /// `out_rgba` with zero allocation while running.
+    pub fn readout_picture(&self, circuit: ps2_gs::DisplayCircuit, out_rgba: &mut [u8]) -> usize {
+        self.gs.readout_frame(circuit, out_rgba)
+    }
+
+    /// Latest rendered picture bytes (empty until a display circuit is configured
+    /// by the front end; use [`Self::readout_picture`] for explicit 1x VRAM readout).
     #[must_use]
     pub fn picture(&self) -> &[u8] {
         &[]
     }
 
-    /// Latest audio samples (empty until `ps2-spu2` renders samples).
+    /// Drains interleaved stereo 16-bit PCM samples generated by SPU2 into `out`
+    /// and returns the number of `i16` values written.
+    pub fn drain_sound(&mut self, out: &mut [i16]) -> usize {
+        self.spu2.drain_samples(out)
+    }
+
+    /// Latest audio samples (call [`Self::drain_sound`] to consume buffered SPU2 samples).
     #[must_use]
     pub fn sound(&self) -> &[i16] {
         &[]
@@ -729,8 +1357,9 @@ impl Machine {
     /// Saves all 13 sections in [`SECTIONS`] order into `io`.
     pub fn save_all(&mut self, io: &mut StateIo) {
         if !io.loading() {
-            let mut no_peers = NoPeers;
-            self.catch_up_frame_clock(self.now, &mut no_peers);
+            self.frame_clock.catch_up(self.now);
+            let _ = self.frame_clock.take_ee_lines();
+            let _ = self.frame_clock.take_iop_irqs();
         }
         self.state_section(io);
         self.ee.state_section(io);
@@ -812,34 +1441,43 @@ impl Machine {
     /// Sets the slice length for the other processors (must be at least 1 EE
     /// cycle) and refreshes the deadline.
     pub fn set_slice_cycles(&mut self, slice_cycles: Cycle) {
-        self.slice_cycles = slice_cycles.max(1);
+        let clamped = slice_cycles.max(1);
+        self.slice_cycles = clamped;
+        self.vus.vu0.slice_cycles = clamped;
+        self.vus.vu1.slice_cycles = clamped;
         self.refresh_deadline();
     }
 
-    /// Next slice deadline for the I/O processor, or [`NEVER`] when inactive.
+    /// Next slice or hardware deadline for the I/O processor, or [`NEVER`] when inactive.
     #[must_use]
-    pub const fn iop_next_event(&self) -> Cycle {
-        if self.iop_active { self.iop.at.saturating_add(self.slice_cycles) } else { NEVER }
+    pub fn iop_next_event(&self) -> Cycle {
+        if self.iop_active {
+            self.iop.at.saturating_add(self.slice_cycles).min(self.iop.next_event())
+        } else {
+            NEVER
+        }
     }
 
-    /// Next slice deadline for VU0 in micro mode, or [`NEVER`] when idle.
+    /// Next slice or pipeline deadline for VU0 in micro mode, or [`NEVER`] when idle.
     #[must_use]
-    pub const fn vu0_next_event(&self) -> Cycle {
-        if self.vu0_micro_active {
+    pub fn vu0_next_event(&self) -> Cycle {
+        let slice = if self.vu0_micro_active {
             self.vus.vu0.at.saturating_add(self.slice_cycles)
         } else {
             NEVER
-        }
+        };
+        slice.min(self.vus.vu0.next_event())
     }
 
-    /// Next slice deadline for VU1 in micro mode, or [`NEVER`] when idle.
+    /// Next slice or pipeline deadline for VU1 in micro mode, or [`NEVER`] when idle.
     #[must_use]
-    pub const fn vu1_next_event(&self) -> Cycle {
-        if self.vu1_micro_active {
+    pub fn vu1_next_event(&self) -> Cycle {
+        let slice = if self.vu1_micro_active {
             self.vus.vu1.at.saturating_add(self.slice_cycles)
         } else {
             NEVER
-        }
+        };
+        slice.min(self.vus.vu1.next_event())
     }
 
     /// Synchronizes INT0, INT1, and `CPCOND0` from the bus into the EE's COP0.
@@ -850,18 +1488,15 @@ impl Machine {
         self.ee.cop0.cpcond0 = self.bus.cpcond0();
     }
 
-    /// Catches up the scanline/VBlank clock to `to` and forwards raised VBlank
-    /// lines to the EE INTC and IOP INTC.
-    fn catch_up_frame_clock(&mut self, to: Cycle, peers: &mut dyn DmaPeers) {
+    /// Advances the scanline/frame counter to `to`; `ps2-gs` owns raising
+    /// vertical-blank and GS interrupts on both EE and IOP.
+    fn catch_up_frame_clock(&mut self, to: Cycle) {
         if to <= self.frame_clock.at() {
             return;
         }
         self.frame_clock.catch_up(to);
-        let mut ee_lines = self.frame_clock.take_ee_lines();
-        if ee_lines.0 != 0 {
-            self.bus.absorb_lines_with_peers(&mut ee_lines, to, peers);
-        }
-        self.iop.raised |= self.frame_clock.take_iop_irqs();
+        let _ = self.frame_clock.take_ee_lines();
+        let _ = self.frame_clock.take_iop_irqs();
     }
 
     /// Recomputes [`Machine::deadline`] as the earliest next event across all
@@ -872,86 +1507,205 @@ impl Machine {
         self.deadline.earlier(self.bus.next_event());
         self.deadline.earlier(self.vu0_next_event());
         self.deadline.earlier(self.vu1_next_event());
+        self.deadline.earlier(self.vifs.vif0.next_event());
+        self.deadline.earlier(self.vifs.vif1.next_event());
+        self.deadline.earlier(self.gif.next_event());
+        self.deadline.earlier(self.gs.next_event());
+        self.deadline.earlier(self.ipu.next_event());
+        self.deadline.earlier(self.sif.next_event());
         self.deadline.earlier(self.iop_next_event());
+        self.deadline.earlier(self.spu2.next_event());
+        self.deadline.earlier(self.cdvd.next_event());
+        self.deadline.earlier(self.sio2.next_event());
+    }
+
+    /// Internal catch-up helper shared by due-only and catch-up-all paths.
+    fn catch_up_inner<'a>(
+        &mut self,
+        now: Cycle,
+        force_all: bool,
+        mut external_peers: Option<&mut (dyn DmaPeers + 'a)>,
+    ) {
+        if force_all || self.frame_clock.next_event() <= now {
+            self.catch_up_frame_clock(now);
+        }
+
+        // 3. EBUS: timers, DMAC, INTC
+        if force_all || self.bus.next_event() <= now {
+            if let Some(peers) = external_peers.as_deref_mut() {
+                self.bus.catch_up_with_peers(now, peers);
+            } else {
+                let mut internal = MachineDmaPeers {
+                    vifs: &mut self.vifs,
+                    gif: &mut self.gif,
+                    ipu: &mut self.ipu,
+                    sif: &mut self.sif,
+                };
+                self.bus.catch_up_with_peers(now, &mut internal);
+            }
+        }
+
+        // 4. VU: VU0 and VU1 (sliced when running in micro mode)
+        sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+        if force_all || self.vu0_next_event() <= now {
+            let was_running = self.vus.vu0.running;
+            self.vus.vu0.catch_up(now);
+            if was_running && !self.vus.vu0.running {
+                self.vu0_micro_active = false;
+            }
+        }
+        if force_all || self.vu1_next_event() <= now {
+            let was_running = self.vus.vu1.running;
+            self.vus.vu1.catch_up(now);
+            if was_running && !self.vus.vu1.running {
+                self.vu1_micro_active = false;
+            }
+        }
+        drain_vu1_path1(&mut self.vus.vu1, &mut self.gif, &mut self.gs, now);
+
+        // 5. VIF: VIF0 and VIF1
+        sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+        if force_all || self.vifs.vif0.next_event() <= now {
+            self.vifs.vif0.catch_up(now);
+            drain_vif_actions(
+                &mut self.vifs.vif0,
+                &mut self.vus.vu0,
+                &mut self.gif,
+                &mut self.gs,
+                now,
+            );
+            if self.vus.vu0.running {
+                self.vu0_micro_active = true;
+            }
+        }
+        if force_all || self.vifs.vif1.next_event() <= now {
+            self.vifs.vif1.catch_up(now);
+            drain_vif_actions(
+                &mut self.vifs.vif1,
+                &mut self.vus.vu1,
+                &mut self.gif,
+                &mut self.gs,
+                now,
+            );
+            if self.vus.vu1.running {
+                self.vu1_micro_active = true;
+            }
+        }
+
+        // 6. GIF
+        if force_all || self.gif.next_event() <= now {
+            self.gif.catch_up(now);
+        }
+        drain_gif_to_gs(&mut self.gif, &mut self.gs, now);
+
+        // 7. GS (CRT timing and VBlank IRQs)
+        if force_all || self.gs.next_event() <= now {
+            self.gs.catch_up(now);
+        }
+
+        // 8. IPU
+        if force_all || self.ipu.next_event() <= now {
+            self.ipu.catch_up(now);
+        }
+
+        // 9. SIF
+        if force_all || self.sif.next_event() <= now {
+            self.sif.catch_up(now);
+        }
+
+        // 11..=13. SPU2, CDVD, SIO2 (catch up before IOP so IOP sees due IRQs)
+        if force_all || self.spu2.next_event() <= now {
+            self.spu2.catch_up(now);
+        }
+        if force_all || self.cdvd.next_event() <= now {
+            self.cdvd.catch_up(now);
+        }
+        if force_all || self.sio2.next_event() <= now {
+            self.sio2.catch_up(now);
+        }
+
+        self.iop.raised |= self.gs.take_iop_irqs()
+            | self.spu2.take_irqs().take()
+            | self.cdvd.take_irqs().take()
+            | self.sio2.take_irqs().take();
+
+        // 10. IOP (sliced at 8:1 EE-to-IOP ratio, with SIF/CDVD/SPU2/SIO2/ROM attached)
+        if force_all || self.iop_next_event() <= now {
+            let mut periph = MachineIopPeripherals {
+                rom: &self.bus.rom,
+                sif: &mut self.sif,
+                cdvd: &mut self.cdvd,
+                spu2: &mut self.spu2,
+                sio2: &mut self.sio2,
+            };
+            self.iop.catch_up_with(now, &mut periph);
+        }
+
+        // Forward any IOP IRQs raised during IOP peripheral accesses.
+        self.iop.raised |= self.spu2.take_irqs().take()
+            | self.cdvd.take_irqs().take()
+            | self.sio2.take_irqs().take();
+
+        // Forward all EE interrupt lines raised by GS/VU/VIF/IPU into EE INTC,
+        // and wake any EE DMA channel whose peer just became ready.
+        let mut ee_lines = Lines(
+            self.vus.vu0.take_irq_lines().take()
+                | self.vus.vu1.take_irq_lines().take()
+                | self.vifs.vif0.take_irq_lines().take()
+                | self.vifs.vif1.take_irq_lines().take()
+                | self.gs.take_ee_irqs()
+                | self.ipu.take_irqs().take(),
+        );
+        if let Some(peers) = external_peers {
+            if ee_lines.0 != 0 {
+                self.bus.absorb_lines_with_peers(&mut ee_lines, now, peers);
+            }
+            self.bus.poll_dma_peers(now, peers);
+        } else {
+            let mut internal = MachineDmaPeers {
+                vifs: &mut self.vifs,
+                gif: &mut self.gif,
+                ipu: &mut self.ipu,
+                sif: &mut self.sif,
+            };
+            if ee_lines.0 != 0 {
+                self.bus.absorb_lines_with_peers(&mut ee_lines, now, &mut internal);
+            }
+            self.bus.poll_dma_peers(now, &mut internal);
+        }
+
+        drain_gif_to_gs(&mut self.gif, &mut self.gs, now);
+        sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+        self.sync_ee_signals();
+        self.refresh_deadline();
     }
 
     /// Catches up every part whose next event has come at `self.now`, in the
-    /// order of [`SECTIONS`], then gathers the earliest next event again.
+    /// order of [`SECTIONS`], using the machine's own hardware DMA peers, then
+    /// gathers the earliest next event again.
     pub fn catch_up_due(&mut self) {
-        let mut no_peers = NoPeers;
-        self.catch_up_due_with_peers(&mut no_peers);
+        self.catch_up_inner(self.now, false, None);
     }
 
     /// Catches up every due part at `self.now` using `peers` for external EE
     /// DMA channels, in the order of [`SECTIONS`], then refreshes the deadline.
     pub fn catch_up_due_with_peers(&mut self, peers: &mut dyn DmaPeers) {
-        let now = self.now;
-
-        if self.frame_clock.next_event() <= now {
-            self.catch_up_frame_clock(now, peers);
-        }
-
-        // 3. EBUS: timers, DMAC, INTC
-        if self.bus.next_event() <= now {
-            self.bus.catch_up_with_peers(now, peers);
-        }
-
-        // 4. VU: VU0 and VU1 (sliced when running in micro mode)
-        if self.vu0_next_event() <= now {
-            self.vus.vu0.at = self.vus.vu0.at.max(now);
-        }
-        if self.vu1_next_event() <= now {
-            self.vus.vu1.at = self.vus.vu1.at.max(now);
-        }
-
-        // 5..=9. VIF, GIF, GS, IPU, SIF (wired as milestones 3 crates land)
-
-        // 10. IOP (sliced at 8:1 EE-to-IOP ratio)
-        if self.iop_next_event() <= now {
-            let _iop_cycles = Domain::IOP.own_at(now) - Domain::IOP.own_at(self.iop.at);
-            self.iop.at = self.iop.at.max(now);
-        }
-
-        // 11..=13. SPU2, CDVD, SIO2 (wired as milestone 3 crates land)
-
-        // If any sibling part just became ready for DMA, wake waiting channels.
-        self.bus.poll_dma_peers(now, peers);
-
-        self.sync_ee_signals();
-        self.refresh_deadline();
+        self.catch_up_inner(self.now, false, Some(peers));
     }
 
     /// Catches up every part unconditionally to `to` in [`SECTIONS`] order
-    /// (for frame boundaries, savestates, and inspection) and refreshes the
-    /// deadline.
+    /// (for frame boundaries, savestates, and inspection) using the machine's
+    /// own hardware DMA peers and refreshes the deadline.
     pub fn catch_up_all(&mut self, to: Cycle) {
-        let mut no_peers = NoPeers;
-        self.catch_up_all_with_peers(to, &mut no_peers);
+        self.now = self.now.max(to);
+        self.catch_up_inner(self.now, true, None);
     }
 
     /// Catches up every part unconditionally to `to` using `peers` for external
     /// EE DMA channels, in [`SECTIONS`] order, and refreshes the deadline.
     pub fn catch_up_all_with_peers(&mut self, to: Cycle, peers: &mut dyn DmaPeers) {
         self.now = self.now.max(to);
-        let now = self.now;
-
-        self.catch_up_frame_clock(now, peers);
-        self.bus.catch_up_with_peers(now, peers);
-        self.vus.vu0.at = self.vus.vu0.at.max(now);
-        self.vus.vu1.at = self.vus.vu1.at.max(now);
-        self.vifs.vif0.at = self.vifs.vif0.at.max(now);
-        self.vifs.vif1.at = self.vifs.vif1.at.max(now);
-        self.gif.at = self.gif.at.max(now);
-        self.gs.at = self.gs.at.max(now);
-        self.ipu.at = self.ipu.at.max(now);
-        self.sif.at = self.sif.at.max(now);
-        self.iop.at = self.iop.at.max(now);
-        self.spu2.at = self.spu2.at.max(now);
-        self.cdvd.at = self.cdvd.at.max(now);
-        self.sio2.at = self.sio2.at.max(now);
-        self.bus.poll_dma_peers(now, peers);
-        self.sync_ee_signals();
-        self.refresh_deadline();
+        self.catch_up_inner(self.now, true, Some(peers));
     }
 
     /// Splits `self.ee` from a [`BusView`] borrowing the rest of the machine.
@@ -973,8 +1727,8 @@ impl Machine {
                 deadline: &mut self.deadline,
                 slice_cycles: self.slice_cycles,
                 iop_active: self.iop_active,
-                vu0_micro_active: self.vu0_micro_active,
-                vu1_micro_active: self.vu1_micro_active,
+                vu0_micro_active: &mut self.vu0_micro_active,
+                vu1_micro_active: &mut self.vu1_micro_active,
                 peers: None,
             },
         )
@@ -1002,25 +1756,40 @@ impl Machine {
                 deadline: &mut self.deadline,
                 slice_cycles: self.slice_cycles,
                 iop_active: self.iop_active,
-                vu0_micro_active: self.vu0_micro_active,
-                vu1_micro_active: self.vu1_micro_active,
+                vu0_micro_active: &mut self.vu0_micro_active,
+                vu1_micro_active: &mut self.vu1_micro_active,
                 peers: Some(peers),
             },
         )
     }
 
-    /// Runs the Emotion Engine's main loop until `self.now >= target`.
+    /// Runs the Emotion Engine's main loop until `self.now >= target`, using
+    /// the machine's own hardware DMA peers.
     ///
     /// The loop invokes `step_ee` for each instruction, adds the returned EE
     /// cycle count (at least 1) to `self.now`, and compares `self.now` against
     /// the single [`Deadline`] only. Parts are never polled per instruction;
     /// they catch up when the deadline is reached or on a bus access.
-    pub fn run_until<F>(&mut self, target: Cycle, step_ee: F) -> Cycle
+    pub fn run_until<F>(&mut self, target: Cycle, mut step_ee: F) -> Cycle
     where
         F: FnMut(&mut ps2_ee::Ee, &mut BusView<'_>, Cycle) -> Cycle,
     {
-        let mut no_peers = NoPeers;
-        self.run_until_with_peers(target, &mut no_peers, step_ee)
+        self.refresh_deadline();
+        if self.deadline.reached(self.now) {
+            self.catch_up_due();
+        }
+        while self.now < target {
+            let now = self.now;
+            let cycles = {
+                let (ee, mut view) = self.split_ee();
+                step_ee(ee, &mut view, now).max(1)
+            };
+            self.now = self.now.saturating_add(cycles);
+            if self.deadline.reached(self.now) {
+                self.catch_up_due();
+            }
+        }
+        self.now
     }
 
     /// Runs the Emotion Engine's main loop until `self.now >= target`, using
@@ -1053,10 +1822,11 @@ impl Machine {
     }
 
     /// Steps the R5900 Emotion Engine interpreter for one complete video frame
-    /// (262 scanlines in NTSC, 312 in PAL; ps2tek, "EE Timers").
+    /// (262 scanlines in NTSC, 312 in PAL; ps2tek, "EE Timers"), using the
+    /// machine's own hardware DMA peers.
     pub fn run_frame(&mut self) {
-        let mut no_peers = NoPeers;
-        self.run_frame_with_peers(&mut no_peers);
+        let frame_end = self.now.saturating_add(self.frame_clock.cycles_per_frame());
+        self.run_ee_until(frame_end);
     }
 
     /// Steps the R5900 Emotion Engine interpreter for one complete video frame,
@@ -1064,6 +1834,32 @@ impl Machine {
     pub fn run_frame_with_peers(&mut self, peers: &mut dyn DmaPeers) {
         let frame_end = self.now.saturating_add(self.frame_clock.cycles_per_frame());
         self.run_ee_until_with_peers(frame_end, peers);
+    }
+
+    /// Runs the R5900 Emotion Engine interpreter until `self.now >= target`
+    /// using the machine's own hardware DMA peers.
+    pub fn run_ee_until(&mut self, target: Cycle) -> Cycle {
+        self.ee.at = self.now;
+        self.sync_ee_signals();
+        self.refresh_deadline();
+        if self.deadline.reached(self.now) {
+            self.catch_up_due();
+        }
+        while self.now < target {
+            let cycles = {
+                let (ee, mut view) = self.split_ee();
+                ee.cop0.set_int0(view.int0_asserted());
+                ee.cop0.set_int1(view.int1_asserted());
+                ee.cop0.cpcond0 = view.cpcond0();
+                ee.step(&mut view).max(1)
+            };
+            self.now = self.now.saturating_add(cycles);
+            self.ee.at = self.now;
+            if self.deadline.reached(self.now) {
+                self.catch_up_due();
+            }
+        }
+        self.now
     }
 
     /// Runs the R5900 Emotion Engine interpreter until `self.now >= target`,
@@ -1095,7 +1891,8 @@ impl Machine {
 
     /// Runs the R5900 Emotion Engine headlessly for up to `max_frames` frames
     /// (and at most `max_cycles` EE cycles if given), optionally stopping
-    /// immediately when `self.ee.pc == target_pc`.
+    /// immediately when `self.ee.pc == target_pc`, using the machine's own
+    /// hardware DMA peers.
     #[must_use]
     pub fn run_headless(
         &mut self,
@@ -1103,8 +1900,7 @@ impl Machine {
         max_cycles: Option<Cycle>,
         target_pc: Option<u32>,
     ) -> RunSummary {
-        let mut no_peers = NoPeers;
-        self.run_headless_with_peers(max_frames, max_cycles, target_pc, &mut no_peers)
+        self.run_headless_inner(max_frames, max_cycles, target_pc, None)
     }
 
     /// Runs headlessly for up to `max_frames` frames (and at most `max_cycles`
@@ -1129,12 +1925,22 @@ impl Machine {
         target_pc: Option<u32>,
         peers: &mut dyn DmaPeers,
     ) -> RunSummary {
+        self.run_headless_inner(max_frames, max_cycles, target_pc, Some(peers))
+    }
+
+    fn run_headless_inner<'a>(
+        &mut self,
+        max_frames: usize,
+        max_cycles: Option<Cycle>,
+        target_pc: Option<u32>,
+        mut external_peers: Option<&mut (dyn DmaPeers + 'a)>,
+    ) -> RunSummary {
         let start_cycle = self.now;
         self.ee.at = self.now;
         self.sync_ee_signals();
         self.refresh_deadline();
         if self.deadline.reached(self.now) {
-            self.catch_up_due_with_peers(peers);
+            self.catch_up_inner(self.now, false, external_peers.as_deref_mut());
         }
         if target_pc == Some(self.ee.pc) {
             return RunSummary {
@@ -1152,8 +1958,14 @@ impl Machine {
             let frame_end = self.now.saturating_add(cpf);
             let segment_end = cycle_cap.map_or(frame_end, |cap| frame_end.min(cap));
             while self.now < segment_end {
-                let cycles = {
+                let cycles = if let Some(peers) = external_peers.as_deref_mut() {
                     let (ee, mut view) = self.split_ee_with_peers(peers);
+                    ee.cop0.set_int0(view.int0_asserted());
+                    ee.cop0.set_int1(view.int1_asserted());
+                    ee.cop0.cpcond0 = view.cpcond0();
+                    ee.step(&mut view).max(1)
+                } else {
+                    let (ee, mut view) = self.split_ee();
                     ee.cop0.set_int0(view.int0_asserted());
                     ee.cop0.set_int1(view.int1_asserted());
                     ee.cop0.cpcond0 = view.cpcond0();
@@ -1162,7 +1974,7 @@ impl Machine {
                 self.now = self.now.saturating_add(cycles);
                 self.ee.at = self.now;
                 if self.deadline.reached(self.now) {
-                    self.catch_up_due_with_peers(peers);
+                    self.catch_up_inner(self.now, false, external_peers.as_deref_mut());
                 }
                 if target_pc == Some(self.ee.pc) {
                     return RunSummary {
@@ -1724,5 +2536,164 @@ mod tests {
         assert_eq!(a.save_state(), b.save_state());
         let counter = u32::from_le_bytes(a.ram()[0x0020_0000..0x0020_0004].try_into().unwrap());
         assert!(counter > 1_000, "R5900 loop should advance counter, got {counter}");
+    }
+
+    #[test]
+    fn ee_dmac_path3_renders_a_sprite_in_gs_and_reads_back_rgba_pixels() {
+        let mut m = Machine::new(PowerOn::default(), false);
+        m.iop_active = false;
+
+        // Build an A+D GIFtag (NLOOP=9, EOP=1, FLG=PACKED, NREGS=1, REGS=0xE)
+        // followed by 9 (value, addr) quadwords drawing a 4x4 red sprite at (0,0)-(4,4).
+        let ad_tag: u128 = 9u128 | (1u128 << 15) | (1u128 << 60) | (0xEu128 << 64);
+        let ad = |addr: u64, val: u64| -> u128 { u128::from(val) | (u128::from(addr) << 64) };
+        let packet: [u128; 10] = [
+            ad_tag,
+            // FRAME_1 (0x4C): FBP=0, FBW=1 (64 px), PSM=PSMCT32 (0), FBMSK=0
+            ad(0x4C, 1u64 << 16),
+            // ZBUF_1 (0x4E): ZBP=10, PSMZ32 (0), ZMSK=1 (disable Z writes)
+            ad(0x4E, 10u64 | (1u64 << 32)),
+            // TEST_1 (0x47): ZTE=1, ZTST=ALWAYS (1)
+            ad(0x47, (1u64 << 16) | (1u64 << 17)),
+            // SCISSOR_1 (0x40): X0=0, X1=63, Y0=0, Y1=63
+            ad(0x40, (63u64 << 16) | (63u64 << 48)),
+            // XYOFFSET_1 (0x18): OFX=0, OFY=0
+            ad(0x18, 0),
+            // PRIM (0x00): Sprite (6)
+            ad(0x00, 6),
+            // RGBAQ (0x01): R=0xFF, G=0x22, B=0x44, A=0x80
+            ad(0x01, 0x8044_22FF),
+            // XYZ2 (0x05): (0, 0) in 12.4 fixed-point
+            ad(0x05, 0),
+            // XYZ2 (0x05): (4, 4) in 12.4 fixed-point
+            ad(0x05, (4u64 << 4) | ((4u64 << 4) << 16)),
+        ];
+        for (i, &qw) in packet.iter().enumerate() {
+            m.write128(0x1000 + (i as u32) * 16, qw, 0);
+        }
+
+        // Enable DMAC and start GIF channel (channel 2, 1000A000h) in normal mode.
+        m.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
+        m.write32(0x1000_A010, 0x1000, 0);
+        m.write32(0x1000_A020, packet.len() as u32, 0);
+        m.write32(0x1000_A000, dmac::CHCR_STR, 0);
+
+        m.run_until(200, |_ee, _view, _now| 1);
+        m.catch_up_all(200);
+
+        let circuit = ps2_gs::DisplayCircuit {
+            fbp_pages: 0,
+            fbw_blocks: 1,
+            psm: ps2_gs::vram::Psm::Ct32,
+            dbx: 0,
+            dby: 0,
+            width: 8,
+            height: 8,
+        };
+        let mut rgba = [0u8; 8 * 8 * 4];
+        let written = m.readout_picture(circuit, &mut rgba);
+        assert_eq!(written, rgba.len());
+        // Pixel (2, 2) inside sprite is (0xFF, 0x22, 0x44, 0xFF).
+        let inside = (2 * 8 + 2) * 4;
+        assert_eq!(&rgba[inside..inside + 4], &[0xFF, 0x22, 0x44, 0xFF]);
+        // Pixel (6, 6) outside sprite remains black with opaque alpha.
+        let outside = (6 * 8 + 6) * 4;
+        assert_eq!(&rgba[outside..outside + 4], &[0x00, 0x00, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn ee_and_iop_exchange_messages_through_sif_mailboxes_and_iop_rom() {
+        let mut m = Machine::new(PowerOn::default(), false);
+        m.set_slice_cycles(64);
+
+        // Place a small MIPS I program at BIOS ROM offset 0 (physical 0x1FC0_0000,
+        // IOP reset vector 0xBFC0_0000):
+        //   $t0 = 0xBD00_0000 (SIF IOP base, uncached kseg1)
+        //   $t1 = [0xBD00_0000] (read MSCOM)
+        //   $t1 = $t1 + 1
+        //   [0xBD00_0010] = $t1 (write SMCOM)
+        //   $t2 = 0x0001_0000
+        //   [0xBD00_0030] = $t2 (set SMFLG)
+        //   loop: b loop; nop
+        let lw = |rt: u32, base: u32, off: i16| -> u32 {
+            (35 << 26) | (base << 21) | (rt << 16) | (off as u16 as u32)
+        };
+        let iop_prog = encode_words(&[
+            lui(8, 0xBD00),  // $t0 = 0xBD00_0000
+            lw(9, 8, 0x00),  // $t1 = MSCOM
+            0,               // load delay nop
+            addiu(9, 9, 1),  // $t1 += 1
+            sw(9, 8, 0x10),  // SMCOM = $t1
+            lui(10, 0x0001), // $t2 = 0x0001_0000
+            sw(10, 8, 0x30), // SMFLG = 0x0001_0000
+            beq(0, 0, -1),   // spin
+            0,               // delay slot nop
+        ]);
+        m.bus.rom[..iop_prog.len()].copy_from_slice(&iop_prog);
+
+        // EE writes MSCOM = 0x1234_5678 at cycle 0.
+        m.write32(0x1000_F200, 0x1234_5678, 0);
+
+        // Advance long enough for IOP (8:1 clock ratio) to execute the ROM program.
+        m.run_until(512, |_ee, _view, _now| 1);
+
+        // EE reads SMCOM (0x1000_F210) and SMFLG (0x1000_F230).
+        let (smcom, _) = m.read32(0x1000_F210, 512);
+        let (smflg, _) = m.read32(0x1000_F230, 512);
+        assert_eq!(smcom, 0x1234_5679);
+        assert_eq!(smflg, 0x0001_0000);
+    }
+
+    #[test]
+    fn ee_vif1_direct_delivers_path2_packet_to_gs_and_spu2_produces_samples() {
+        let mut m = Machine::new(PowerOn::default(), false);
+        m.iop_active = false;
+
+        // VIF1 command word: NOP, NOP, NOP, DIRECT (0x50) with IMM=8 quadwords.
+        let vif_hdr: u128 = u128::from(0x5000_0008u32) << 96;
+        let ad_tag: u128 = 7u128 | (1u128 << 15) | (1u128 << 60) | (0xEu128 << 64);
+        let ad = |addr: u64, val: u64| -> u128 { u128::from(val) | (u128::from(addr) << 64) };
+        let packet: [u128; 9] = [
+            vif_hdr,
+            ad_tag,
+            ad(0x4C, 1u64 << 16),           // FRAME_1: FBP=0, FBW=1, PSMCT32
+            ad(0x4E, 10u64 | (1u64 << 32)), // ZBUF_1: ZBP=10, ZMSK=1
+            ad(0x47, (1u64 << 16) | (1u64 << 17)), // TEST_1: ZTE=1, ZTST=ALWAYS
+            ad(0x40, (63u64 << 16) | (63u64 << 48)), // SCISSOR_1: 64x64
+            ad(0x00, 0),                    // PRIM: Point (0)
+            ad(0x01, 0x8011_9933),          // RGBAQ: R=0x33, G=0x99, B=0x11
+            ad(0x05, (3u64 << 4) | ((5u64 << 4) << 16)), // XYZ2: (3, 5)
+        ];
+        for (i, &qw) in packet.iter().enumerate() {
+            m.write128(0x2000 + (i as u32) * 16, qw, 0);
+        }
+
+        // Start EE DMAC channel 1 (VIF1, 10009000h) in normal mode, DIR=1 (RAM -> VIF1).
+        m.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
+        m.write32(0x1000_9010, 0x2000, 0);
+        m.write32(0x1000_9020, packet.len() as u32, 0);
+        m.write32(0x1000_9000, dmac::CHCR_STR | dmac::CHCR_DIR, 0);
+
+        // Run past 2 SPU2 48 kHz sample periods (2 * 6144 = 12288 EE cycles).
+        m.run_until(12_300, |_ee, _view, _now| 1);
+        m.catch_up_all(12_300);
+
+        let circuit = ps2_gs::DisplayCircuit {
+            fbp_pages: 0,
+            fbw_blocks: 1,
+            psm: ps2_gs::vram::Psm::Ct32,
+            dbx: 0,
+            dby: 0,
+            width: 8,
+            height: 8,
+        };
+        let mut rgba = [0u8; 8 * 8 * 4];
+        assert_eq!(m.readout_picture(circuit, &mut rgba), rgba.len());
+        let px = (5 * 8 + 3) * 4;
+        assert_eq!(&rgba[px..px + 4], &[0x33, 0x99, 0x11, 0xFF]);
+
+        let mut audio = [0i16; 16];
+        let samples = m.drain_sound(&mut audio);
+        assert!(samples >= 4, "expected at least 2 stereo sample frames, got {samples}");
     }
 }
