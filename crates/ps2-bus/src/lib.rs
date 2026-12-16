@@ -59,10 +59,10 @@ pub const ROM_LEN: usize = 4 << 20;
 
 /// Offset of `KPUTCHAR` in [`IoBlock::Misc`] (1000F180h; ps2tek, "I/O Maps").
 pub const KPUTCHAR_OFFSET: u32 = 0x180;
-/// Offset of `MCH_DRD` in [`IoBlock::Misc`] (1000F430h; ps2tek, "I/O Maps").
-pub const MCH_DRD_OFFSET: u32 = 0x430;
-/// Offset of `MCH_RICM` in [`IoBlock::Misc`] (1000F440h; ps2tek, "I/O Maps").
-pub const MCH_RICM_OFFSET: u32 = 0x440;
+/// Offset of `MCH_RICM` (RDRAM interface command) in [`IoBlock::Misc`] (`1000_F430h`).
+pub const MCH_RICM_OFFSET: u32 = 0x430;
+/// Offset of `MCH_DRD` (RDRAM data) in [`IoBlock::Misc`] (`1000_F440h`).
+pub const MCH_DRD_OFFSET: u32 = 0x440;
 /// Offset of `D_ENABLER` in [`IoBlock::Misc`] (1000F520h; ps2tek, "I/O Maps").
 pub const D_ENABLER_OFFSET: u32 = 0x520;
 /// Offset of `D_ENABLEW` in [`IoBlock::Misc`] (1000F590h; ps2tek, "I/O Maps").
@@ -101,6 +101,14 @@ pub struct Bus {
     pub timers: [Timer; 4],
     /// Whether scanline and VBLANK timings use PAL (`true`) or NTSC (`false`).
     pub pal: bool,
+    /// Latched `MCH_RICM` (`1000_F430h`) Direct RDRAM interface command register.
+    pub mch_ricm: u32,
+    /// Latched `MCH_DRD` (`1000_F440h`) Direct RDRAM data register.
+    pub mch_drd: u32,
+    /// Direct RDRAM `INIT` (`0x21`) registers for two 16 MB devices (32 MB retail RDRAM).
+    pub rdram_init: [u16; 2],
+    /// Direct RDRAM `DEVID` (`0x40`) registers for two 16 MB devices.
+    pub rdram_devid: [u16; 2],
     /// The BIOS ROM, 4 MB: `ps2-bios`'s, shared read-only behind `Arc<[u8]>` so
     /// cloning a machine never copies 4 MB, and never saved as it never changes.
     pub rom: Arc<[u8]>,
@@ -123,6 +131,10 @@ impl Default for Bus {
             channels: [Channel::default(); 10],
             timers: [Timer::default(); 4],
             pal: false,
+            mch_ricm: 0,
+            mch_drd: 0,
+            rdram_init: [0x1F; 2],
+            rdram_devid: [0; 2],
             rom: Arc::from(Vec::new()),
             kputchar_buf: [0; KPUTCHAR_CAP],
             kputchar_len: 0,
@@ -131,7 +143,22 @@ impl Default for Bus {
 }
 
 state_struct!(
-    Bus { at, ram, scratchpad, intc_stat, intc_mask, raised, dmac, channels, timers, pal }
+    Bus {
+        at,
+        ram,
+        scratchpad,
+        intc_stat,
+        intc_mask,
+        raised,
+        dmac,
+        channels,
+        timers,
+        pal,
+        mch_ricm,
+        mch_drd,
+        rdram_init,
+        rdram_devid,
+    }
     skip { rom, kputchar_buf, kputchar_len }
 );
 
@@ -163,6 +190,10 @@ impl Bus {
         self.dmac = Dmac { enable: dmac::D_ENABLER_BOOT, ..Dmac::default() };
         self.channels = [Channel::default(); 10];
         self.timers = [Timer::default(); 4];
+        self.mch_ricm = 0;
+        self.mch_drd = 0;
+        self.rdram_init = [0x1F; 2];
+        self.rdram_devid = [0; 2];
         self.kputchar_buf.fill(0);
         self.kputchar_len = 0;
     }
@@ -463,12 +494,43 @@ impl Bus {
                 intc::read32(self.intc_stat, self.intc_mask, aligned)
             }
             IoBlock::Misc => match aligned {
+                MCH_RICM_OFFSET => 0,
+                MCH_DRD_OFFSET => {
+                    // Direct RDRAM serial register read (SOP = bits 9..6 == 0,
+                    // register address = bits 27..16, SDEV = bits 4..0) across
+                    // two 16 MB daisy-chained devices (32 MB total).
+                    if ((self.mch_ricm >> 6) & 0xF) == 0 {
+                        let sdev = (self.mch_ricm & 0x1F) as u16;
+                        let sa = (self.mch_ricm >> 16) & 0xFFF;
+                        let mut result = 0u32;
+                        for i in 0..2 {
+                            let init = self.rdram_init[i];
+                            if (init & 0x1F) == sdev {
+                                result = match sa {
+                                    0x21 => u32::from(init),          // INIT
+                                    0x23 => 0x0D0D,                   // CNFGA (128-Mbit / 16 MB)
+                                    0x24 => 0x0090,                   // CNFGB
+                                    0x40 => u32::from(self.rdram_devid[i]), // DEVID
+                                    _ => 0,
+                                };
+                                break;
+                            }
+                            // Bit 7 (SRP) must be set to repeat serial packets downstream.
+                            if (init & 0x80) == 0 {
+                                break;
+                            }
+                        }
+                        result
+                    } else {
+                        0
+                    }
+                }
                 D_ENABLER_OFFSET => {
                     self.catch_up_with_peers(now, peers);
                     self.dmac.enable
                 }
-                // KPUTCHAR (write-only), D_ENABLEW (write-only), MCH_DRD/MCH_RICM
-                // (not known), and undocumented offsets all read as 0.
+                // KPUTCHAR (write-only), D_ENABLEW (write-only), and undocumented
+                // offsets read as 0.
                 _ => 0,
             },
             _ => return None,
@@ -568,13 +630,49 @@ impl Bus {
                         self.kputchar_buf[len] = (value & 0xFF) as u8;
                         self.kputchar_len += 1;
                     }
+                } else if aligned == MCH_RICM_OFFSET {
+                    let sop = (low32 >> 6) & 0xF;
+                    let broadcast = (low32 & (1 << 5)) != 0;
+                    let sdev = (low32 & 0x1F) as u16;
+                    let sa = (low32 >> 16) & 0xFFF;
+                    match sop {
+                        // SWR (serial register write): apply to matching device(s) in chain.
+                        1 => {
+                            let val = (self.mch_drd & 0xFFFF) as u16;
+                            for i in 0..2 {
+                                let old_init = self.rdram_init[i];
+                                if broadcast || (old_init & 0x1F) == sdev {
+                                    match sa {
+                                        0x21 => self.rdram_init[i] = val,
+                                        0x40 => self.rdram_devid[i] = val,
+                                        _ => {}
+                                    }
+                                    if !broadcast {
+                                        break;
+                                    }
+                                }
+                                if !broadcast && (old_init & 0x80) == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        // SETR / serial reset opcodes: reset INIT to unenumerated 0x1F.
+                        0x2 | 0xB => {
+                            self.rdram_init = [0x1F; 2];
+                            self.rdram_devid = [0; 2];
+                        }
+                        _ => {}
+                    }
+                    self.mch_ricm = low32 & 0x7FFF_FFFF;
+                } else if aligned == MCH_DRD_OFFSET {
+                    self.mch_drd = low32;
                 } else if aligned == D_ENABLEW_OFFSET {
                     self.catch_up_with_peers(now, peers);
                     self.dmac.enable =
                         if width >= 4 { low32 } else { (self.dmac.enable & !lane_mask) | shifted };
                 }
-                // D_ENABLER (read-only), MCH_DRD/MCH_RICM (not known), stray
-                // KPUTCHAR sub-offsets, and undocumented offsets ignore writes.
+                // D_ENABLER (read-only), stray KPUTCHAR sub-offsets, and
+                // undocumented offsets ignore writes.
             }
             _ => return None,
         }
