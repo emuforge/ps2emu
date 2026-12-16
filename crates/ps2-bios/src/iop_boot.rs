@@ -16,9 +16,9 @@
 use crate::iop_state::{
     IOP_HEAP_END, IOP_HEAP_START, IOP_I_CTRL, IOP_I_MASK, IOP_RAM_SIZE, IOP_ROMDIR_ADDR,
     IOP_STACK_TOP, STATE_MODLOAD_NEXT_ID, STATE_ROMDIR_ADDR, STATE_SCRATCH_NAME,
-    STATE_SYSMEM_TOTAL, SYSMEM_TABLE_ADDR, SYSMEM_TABLE_END, emit_elf32_relocate_subroutine,
-    emit_romdir_find_subroutine, emit_scan_and_link_imports_subroutine,
-    emit_sysmem_first_fit_subroutine,
+    STATE_SYSMEM_TOTAL, STATE_TTY_WRITE_POS, SYSMEM_TABLE_ADDR, SYSMEM_TABLE_END,
+    emit_elf32_relocate_subroutine, emit_romdir_find_subroutine,
+    emit_scan_and_link_imports_subroutine, emit_sysmem_first_fit_subroutine,
 };
 use crate::mips::{Assembler, cop0, reg};
 
@@ -119,6 +119,7 @@ pub fn build_iopboot() -> Vec<u8> {
     a.sw(reg::T0, reg::ZERO, STATE_SYSMEM_TOTAL);
     a.addiu(reg::T0, reg::ZERO, 1);
     a.sw(reg::T0, reg::ZERO, STATE_MODLOAD_NEXT_ID);
+    a.sw(reg::ZERO, reg::ZERO, STATE_TTY_WRITE_POS);
 
     // 4. Initialize SYSMEM block table (`0x0800`):
     //    - Slot 0: [0x0000_0000, size = 0x4000, allocated]

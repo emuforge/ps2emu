@@ -36,10 +36,58 @@ use ps2_types::sched::{NEVER, Timed};
 
 pub use elf::{ElfError, LoadedElf};
 pub use frame::{FrameClock, RunSummary, Settings, StopReason, VideoStandard};
+pub use ps2_bus::KPUTCHAR_CAP;
 pub use ps2_ee::StepObserver;
 pub use ps2_ee::cop0::status as ee_status;
 /// Size of IOP main RAM in bytes (2 MB; `ps2tek`, "Memory Map").
 pub const IOP_RAM_LEN: usize = ps2_iop::RAM_LEN;
+
+/// Read-only descriptor of the IOP kernel's stdout ring buffer in IOP RAM.
+///
+/// Used by [`Machine::run_headless_with_options`] and
+/// [`Machine::drain_iop_tty_into`] to stream IOP `IOMAN` `fd=1`/`fd=2` output
+/// without ever writing to guest IOP RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IopTtyRing {
+    /// Physical IOP RAM address of the monotonically increasing `u32` byte
+    /// write counter.
+    pub write_pos_addr: u32,
+    /// Physical IOP RAM base address of the power-of-two ring buffer.
+    pub ring_addr: u32,
+    /// Ring buffer size in bytes (must be a non-zero power of two).
+    pub ring_size: u32,
+}
+
+impl IopTtyRing {
+    /// Default IOP TTY ring buffer layout used by `ps2-bios`
+    /// (`write_pos = 0x0000_0C00`, `ring = 0x0000_1000`, `size = 0x1000`).
+    pub const BIOS_DEFAULT: Self = Self {
+        write_pos_addr: ps2_bios::iop_state::STATE_TTY_WRITE_POS as u32,
+        ring_addr: ps2_bios::iop_state::IOP_TTY_RING_ADDR,
+        ring_size: ps2_bios::iop_state::IOP_TTY_RING_SIZE,
+    };
+}
+
+/// Options controlling a headless run via [`Machine::run_headless_with_options`].
+#[derive(Debug, Default)]
+pub struct RunOptions<'a> {
+    /// Maximum number of complete video frames to run.
+    pub max_frames: usize,
+    /// Optional hard EE cycle limit.
+    pub max_cycles: Option<Cycle>,
+    /// Optional target EE PC that ends the run with [`StopReason::ReachedPc`].
+    pub target_pc: Option<u32>,
+    /// Optional exit EE PC (e.g. BIOS launcher wait loop) that ends the run
+    /// with [`StopReason::Exited`].
+    pub exit_pc: Option<u32>,
+    /// Optional host sink receiving streamed `KPUTCHAR` (and
+    /// [`Self::iop_tty_ring`]) output bytes without truncating at
+    /// [`KPUTCHAR_CAP`].
+    pub kputchar_sink: Option<&'a mut Vec<u8>>,
+    /// Optional read-only IOP kernel TTY ring descriptor drained into
+    /// [`Self::kputchar_sink`] whenever both are `Some`.
+    pub iop_tty_ring: Option<IopTtyRing>,
+}
 
 /// Default initial EE stack pointer (`$sp`, `$29`) when sideloading an ELF
 /// without a BIOS: top of the 32 MB EE main RAM, 16-byte aligned.
@@ -1443,6 +1491,71 @@ impl Machine {
         Ok(loaded)
     }
 
+    /// Boots our built-in `ps2-bios` on both EE and IOP until its launcher wait
+    /// loop, then loads an ELF32 little-endian MIPS executable into EE main RAM
+    /// with EE kernel vectors, syscall table, TLB, and IOP services live.
+    ///
+    /// Validation completes before resetting or mutating console state, so a
+    /// refused ELF leaves the console untouched. Returns `(loaded, exit_pc)`
+    /// where `exit_pc` is the BIOS launcher wait loop address (also installed
+    /// in `$ra` so returning from `e_entry` exits cleanly).
+    ///
+    /// # Errors
+    /// Returns [`ElfError`] if the image is not a valid ELF32 little-endian
+    /// MIPS executable targeting EE main RAM.
+    ///
+    /// # Panics
+    /// Panics if the built-in `ps2-bios` fails to reach its launcher wait loop
+    /// within its deterministic 15,000,000-cycle boot budget.
+    pub fn load_elf_with_bios(
+        &mut self,
+        bytes: &[u8],
+        power_on: PowerOn,
+        initial_sp: u32,
+    ) -> Result<(LoadedElf, u32), ElfError> {
+        const BIOS_BOOT_BUDGET_CYCLES: Cycle = 15_000_000;
+        const BIOS_BOOT_MAX_FRAMES: usize = 10;
+
+        let _ = elf::parse(bytes)?;
+        self.reset(power_on);
+        let bios = ps2_bios::build();
+        let exit_pc = bios.ee_kernel.launcher_wait_addr;
+        self.install_bios_rom(Arc::clone(&bios.rom));
+        self.iop_active = true;
+        self.refresh_deadline();
+
+        let boot = self.run_until_pc(exit_pc, BIOS_BOOT_MAX_FRAMES, Some(BIOS_BOOT_BUDGET_CYCLES));
+        assert_eq!(
+            boot.stop,
+            StopReason::ReachedPc,
+            "built-in ps2-bios failed to reach launcher_wait_addr 0x{exit_pc:08x} \
+             (stopped at 0x{:08x}, iop_pc=0x{:08x}, smflg=0x{:08x})",
+            boot.pc,
+            self.iop.cpu.pc,
+            self.sif.smflg,
+        );
+
+        let loaded = elf::load_into_ram(bytes, &mut self.bus.ram)?;
+        self.ee.pc = loaded.entry;
+        self.ee.next_pc = loaded.entry.wrapping_add(4);
+        self.ee.in_delay_slot = false;
+        self.ee.gpr[29].set_lo_u64(u64::from(initial_sp));
+        self.ee.gpr[31].set_lo_u64(u64::from(exit_pc));
+        // Enable COP0..2, EI/DI (EDI), master interrupt enable (EIE),
+        // INT0 (INTC), INT1 (DMAC), and IE (0x7003_0C01), keeping
+        // BEV = DEV = EXL = ERL = 0.
+        self.ee.cop0.status = status::CU0
+            | status::CU1
+            | status::CU2
+            | status::EDI
+            | status::EIE
+            | status::IM_INT0
+            | status::IM_INT1
+            | status::IE;
+        self.refresh_deadline();
+        Ok((loaded, exit_pc))
+    }
+
     /// Enables or disables headless mode (skips host picture/sound rendering
     /// without altering guest-visible hardware state).
     pub const fn set_headless(&mut self, headless: bool) {
@@ -1514,6 +1627,58 @@ impl Machine {
     #[must_use]
     pub fn kputchar_output(&self) -> &[u8] {
         self.bus.kputchar_output()
+    }
+
+    /// Appends buffered EE `KPUTCHAR` bytes to `out`, resets the bus buffer,
+    /// and returns the number of bytes drained.
+    pub fn drain_kputchar_into(&mut self, out: &mut Vec<u8>) -> usize {
+        self.bus.drain_kputchar_into(out)
+    }
+
+    /// Reads the current guest write cursor from `ring` in IOP RAM without
+    /// mutating guest memory.
+    #[must_use]
+    pub fn iop_tty_pos(&self, ring: IopTtyRing) -> u32 {
+        if self.iop.ram.len() < IOP_RAM_LEN {
+            return 0;
+        }
+        self.iop.read_ram32(ring.write_pos_addr)
+    }
+
+    /// Copies newly written bytes since `*read_pos` from `ring` in IOP RAM into
+    /// `out` without ever modifying guest IOP RAM, advancing `*read_pos` and
+    /// returning the number of bytes appended.
+    pub fn drain_iop_tty_into(
+        &self,
+        ring: IopTtyRing,
+        read_pos: &mut u32,
+        out: &mut Vec<u8>,
+    ) -> usize {
+        if ring.ring_size == 0
+            || !ring.ring_size.is_power_of_two()
+            || self.iop.ram.len() < IOP_RAM_LEN
+        {
+            return 0;
+        }
+        let new_pos = self.iop.read_ram32(ring.write_pos_addr);
+        let written = new_pos.wrapping_sub(*read_pos);
+        if written == 0 {
+            return 0;
+        }
+        let count = written.min(ring.ring_size);
+        let start = new_pos.wrapping_sub(count);
+        let mask = ring.ring_size - 1;
+        let mut appended = 0usize;
+        for i in 0..count {
+            let pos = start.wrapping_add(i);
+            let addr = ring.ring_addr.wrapping_add(pos & mask) as usize;
+            if let Some(&byte) = self.iop.ram.get(addr) {
+                out.push(byte);
+                appended += 1;
+            }
+        }
+        *read_pos = new_pos;
+        appended
     }
 
     /// Saves or loads the core's own section (`PS2 `).
@@ -2116,7 +2281,23 @@ impl Machine {
         max_cycles: Option<Cycle>,
         target_pc: Option<u32>,
     ) -> RunSummary {
-        self.run_headless_inner(max_frames, max_cycles, target_pc, None)
+        self.run_headless_with_options(RunOptions {
+            max_frames,
+            max_cycles,
+            target_pc,
+            exit_pc: None,
+            kputchar_sink: None,
+            iop_tty_ring: None,
+        })
+    }
+
+    /// Runs the R5900 Emotion Engine headlessly using [`RunOptions`], supporting
+    /// clean BIOS exit detection (`exit_pc` -> [`StopReason::Exited`]),
+    /// non-truncating `KPUTCHAR` streaming (`kputchar_sink`), and read-only
+    /// IOP kernel TTY ring draining (`iop_tty_ring`).
+    #[must_use]
+    pub fn run_headless_with_options(&mut self, opts: RunOptions<'_>) -> RunSummary {
+        self.run_headless_inner(opts, None)
     }
 
     /// Runs headlessly for up to `max_frames` frames (and at most `max_cycles`
@@ -2141,14 +2322,22 @@ impl Machine {
         target_pc: Option<u32>,
         peers: &mut dyn DmaPeers,
     ) -> RunSummary {
-        self.run_headless_inner(max_frames, max_cycles, target_pc, Some(peers))
+        self.run_headless_inner(
+            RunOptions {
+                max_frames,
+                max_cycles,
+                target_pc,
+                exit_pc: None,
+                kputchar_sink: None,
+                iop_tty_ring: None,
+            },
+            Some(peers),
+        )
     }
 
     fn run_headless_inner<'a>(
         &mut self,
-        max_frames: usize,
-        max_cycles: Option<Cycle>,
-        target_pc: Option<u32>,
+        mut opts: RunOptions<'_>,
         mut external_peers: Option<&mut (dyn DmaPeers + 'a)>,
     ) -> RunSummary {
         let start_cycle = self.now;
@@ -2158,7 +2347,9 @@ impl Machine {
         if self.deadline.reached(self.now) {
             self.catch_up_inner(self.now, false, external_peers.as_deref_mut(), None);
         }
-        if target_pc == Some(self.ee.pc) {
+        let mut tty_read_pos = opts.iop_tty_ring.map_or(0, |ring| self.iop_tty_pos(ring));
+        if opts.target_pc == Some(self.ee.pc) {
+            drain_run_sinks(self, &mut opts.kputchar_sink, opts.iop_tty_ring, &mut tty_read_pos);
             return RunSummary {
                 stop: StopReason::ReachedPc,
                 frames: 0,
@@ -2166,11 +2357,15 @@ impl Machine {
                 pc: self.ee.pc,
             };
         }
+        if opts.exit_pc == Some(self.ee.pc) {
+            drain_run_sinks(self, &mut opts.kputchar_sink, opts.iop_tty_ring, &mut tty_read_pos);
+            return RunSummary { stop: StopReason::Exited, frames: 0, cycles: 0, pc: self.ee.pc };
+        }
         let cpf = self.frame_clock.cycles_per_frame();
-        let cycle_cap = max_cycles.map(|limit| start_cycle.saturating_add(limit));
+        let cycle_cap = opts.max_cycles.map(|limit| start_cycle.saturating_add(limit));
         let mut frames_done = 0usize;
 
-        while frames_done < max_frames {
+        while frames_done < opts.max_frames {
             let frame_end = self.now.saturating_add(cpf);
             let segment_end = cycle_cap.map_or(frame_end, |cap| frame_end.min(cap));
             while self.now < segment_end {
@@ -2191,10 +2386,40 @@ impl Machine {
                 self.ee.at = self.now;
                 if self.deadline.reached(self.now) {
                     self.catch_up_inner(self.now, false, external_peers.as_deref_mut(), None);
+                    drain_run_sinks(
+                        self,
+                        &mut opts.kputchar_sink,
+                        opts.iop_tty_ring,
+                        &mut tty_read_pos,
+                    );
+                } else if self.bus.kputchar_len() >= ps2_bus::KPUTCHAR_CAP / 2
+                    && let Some(out) = opts.kputchar_sink.as_deref_mut()
+                {
+                    let _ = self.bus.drain_kputchar_into(out);
                 }
-                if target_pc == Some(self.ee.pc) {
+                if opts.target_pc == Some(self.ee.pc) {
+                    drain_run_sinks(
+                        self,
+                        &mut opts.kputchar_sink,
+                        opts.iop_tty_ring,
+                        &mut tty_read_pos,
+                    );
                     return RunSummary {
                         stop: StopReason::ReachedPc,
+                        frames: frames_done,
+                        cycles: self.now - start_cycle,
+                        pc: self.ee.pc,
+                    };
+                }
+                if opts.exit_pc == Some(self.ee.pc) {
+                    drain_run_sinks(
+                        self,
+                        &mut opts.kputchar_sink,
+                        opts.iop_tty_ring,
+                        &mut tty_read_pos,
+                    );
+                    return RunSummary {
+                        stop: StopReason::Exited,
                         frames: frames_done,
                         cycles: self.now - start_cycle,
                         pc: self.ee.pc,
@@ -2204,6 +2429,7 @@ impl Machine {
             if self.now >= frame_end {
                 frames_done += 1;
             }
+            drain_run_sinks(self, &mut opts.kputchar_sink, opts.iop_tty_ring, &mut tty_read_pos);
             if let Some(cap) = cycle_cap
                 && self.now >= cap
             {
@@ -2216,11 +2442,28 @@ impl Machine {
             }
         }
 
+        drain_run_sinks(self, &mut opts.kputchar_sink, opts.iop_tty_ring, &mut tty_read_pos);
         RunSummary {
             stop: StopReason::FrameLimit,
             frames: frames_done,
             cycles: self.now - start_cycle,
             pc: self.ee.pc,
+        }
+    }
+}
+
+/// Drains buffered EE `KPUTCHAR` bytes and (when configured) read-only IOP TTY
+/// ring bytes into `sink`.
+fn drain_run_sinks(
+    machine: &mut Machine,
+    sink: &mut Option<&mut Vec<u8>>,
+    ring: Option<IopTtyRing>,
+    tty_read_pos: &mut u32,
+) {
+    if let Some(out) = sink.as_deref_mut() {
+        let _ = machine.bus.drain_kputchar_into(out);
+        if let Some(r) = ring {
+            let _ = machine.drain_iop_tty_into(r, tty_read_pos, out);
         }
     }
 }
@@ -3890,5 +4133,640 @@ mod tests {
         }
         assert_eq!(log.reads, vec![(0x1FC0_0000, 4)], "only data read recorded, never fetches");
         assert_eq!(log.writes, vec![(0x1200_1010, 0x0000_0A00, 8)]);
+    }
+
+    #[test]
+    fn load_elf_with_bios_boots_bios_and_syscall_exit_stops_with_exited() {
+        use ps2_bios::mips::{Assembler, reg};
+
+        let entry = 0x0010_0000u32;
+        let mut p = Assembler::new(entry);
+        // Call SYSCALL 7Fh (GetMemorySize -> 0x0200_0000) and record result at 0x0020_0000.
+        p.addiu(reg::V1, reg::ZERO, 0x7F);
+        p.syscall();
+        p.li32(reg::T0, 0x0020_0000);
+        p.sw(reg::V0, reg::T0, 0);
+        // Call SYSCALL 04h (Exit -> launcher_wait_addr).
+        p.addiu(reg::V1, reg::ZERO, 0x04);
+        p.syscall();
+        let spin = p.here();
+        p.beq(reg::ZERO, reg::ZERO, spin);
+        p.nop();
+        let prog = p.finish();
+
+        let elf = elf::build_test_elf(entry, &[(entry, &prog, prog.len() as u32)]);
+        let mut m = Machine::new(PowerOn::default(), false);
+
+        // Invalid ELF must be refused without mutating machine state.
+        let snapshot = m.clone();
+        assert!(
+            m.load_elf_with_bios(b"not an elf", PowerOn::default(), DEFAULT_SIDELOAD_SP).is_err()
+        );
+        assert_eq!(m, snapshot);
+
+        let (loaded, exit_pc) = m
+            .load_elf_with_bios(&elf, PowerOn::default(), 0x01FF_FF00)
+            .expect("ELF loads with BIOS");
+        assert_eq!(loaded.entry, entry);
+        assert_eq!(m.pc(), entry);
+        assert_eq!(m.ee.next_pc, entry + 4);
+        assert!(!m.ee.in_delay_slot);
+        assert_eq!(m.ee.gpr[29].lo_u32(), 0x01FF_FF00);
+        assert_eq!(m.ee.gpr[31].lo_u32(), exit_pc);
+        assert_eq!(m.ee.cop0.status, 0x7003_0C01);
+        assert!(m.iop_active);
+
+        let summary = m.run_headless_with_options(RunOptions {
+            max_frames: 1,
+            max_cycles: Some(200_000),
+            exit_pc: Some(exit_pc),
+            ..RunOptions::default()
+        });
+        assert_eq!(summary.stop, StopReason::Exited);
+        assert_eq!(summary.pc, exit_pc);
+        assert_eq!(m.read32(0x0020_0000, m.now).0, 0x0200_0000);
+    }
+
+    #[test]
+    fn streaming_kputchar_captures_over_6000_bytes_in_tight_loop_without_truncation() {
+        use ps2_bios::mips::{Assembler, reg};
+
+        const COUNT: usize = 6144;
+        let entry = 0x0010_0000u32;
+        let mut p = Assembler::new(entry);
+        p.li32(reg::T0, 0x1000_F180); // KPUTCHAR
+        p.mov(reg::T1, reg::ZERO); // i = 0
+        p.li32(reg::T2, COUNT as u32);
+        let loop_lbl = p.here();
+        p.andi(reg::T3, reg::T1, 0x1F);
+        p.addiu(reg::T3, reg::T3, i16::from(b'A'));
+        p.sb(reg::T3, reg::T0, 0);
+        p.addiu(reg::T1, reg::T1, 1);
+        p.bne(reg::T1, reg::T2, loop_lbl);
+        p.nop();
+        let done_pc = p.current_addr();
+        let done_lbl = p.here();
+        p.beq(reg::ZERO, reg::ZERO, done_lbl);
+        p.nop();
+        let prog = p.finish();
+
+        let elf = elf::build_test_elf(entry, &[(entry, &prog, prog.len() as u32)]);
+        let mut m = Machine::new(PowerOn::default(), false);
+        m.load_elf(&elf).expect("ELF loads");
+        m.iop_active = false;
+
+        let mut sink = Vec::new();
+        let summary = m.run_headless_with_options(RunOptions {
+            max_frames: 1,
+            max_cycles: Some(200_000),
+            target_pc: Some(done_pc),
+            kputchar_sink: Some(&mut sink),
+            ..RunOptions::default()
+        });
+        assert_eq!(summary.stop, StopReason::ReachedPc);
+        assert_eq!(sink.len(), COUNT);
+        assert_eq!(m.bus.kputchar_len(), 0);
+        let expected: Vec<u8> = (0..COUNT).map(|i| b'A' + (i as u8 & 0x1F)).collect();
+        assert_eq!(sink, expected);
+    }
+
+    #[test]
+    fn iop_tty_ring_drains_across_wraparound_without_modifying_iop_ram() {
+        use ps2_bios::mips::{Assembler, reg};
+
+        let ring = IopTtyRing::BIOS_DEFAULT;
+        let start_pos: u32 = 0x0FF0;
+        const COUNT: u32 = 48;
+
+        let entry = 0x0010_0000u32;
+        let mut p = Assembler::new(entry);
+        p.li32(reg::S0, 0xBC00_0000 + ring.ring_addr);
+        p.li32(reg::T0, start_pos);
+        p.mov(reg::T1, reg::ZERO);
+        p.li32(reg::T2, COUNT);
+        let loop_lbl = p.here();
+        p.andi(reg::T3, reg::T0, (ring.ring_size - 1) as u16);
+        p.addu(reg::T3, reg::S0, reg::T3);
+        p.addiu(reg::T4, reg::T1, i16::from(b'0'));
+        p.sb(reg::T4, reg::T3, 0);
+        p.addiu(reg::T0, reg::T0, 1);
+        p.addiu(reg::T1, reg::T1, 1);
+        p.bne(reg::T1, reg::T2, loop_lbl);
+        p.nop();
+        p.li32(reg::T5, 0xBC00_0000 + ring.write_pos_addr);
+        p.sw(reg::T0, reg::T5, 0);
+        let done_pc = p.current_addr();
+        let done_lbl = p.here();
+        p.beq(reg::ZERO, reg::ZERO, done_lbl);
+        p.nop();
+        let prog = p.finish();
+
+        let elf = elf::build_test_elf(entry, &[(entry, &prog, prog.len() as u32)]);
+        let mut m = Machine::new(PowerOn::default(), false);
+        m.load_elf(&elf).expect("ELF loads");
+        m.iop_active = false;
+
+        let ring_start = ring.ring_addr as usize;
+        let ring_end = ring_start + ring.ring_size as usize;
+        m.iop.ram[ring_start..ring_end].fill(0xEE);
+        m.iop.write_ram32(ring.write_pos_addr, start_pos);
+
+        let mut sink = Vec::new();
+        let summary = m.run_headless_with_options(RunOptions {
+            max_frames: 1,
+            max_cycles: Some(100_000),
+            target_pc: Some(done_pc),
+            kputchar_sink: Some(&mut sink),
+            iop_tty_ring: Some(ring),
+            ..RunOptions::default()
+        });
+        assert_eq!(summary.stop, StopReason::ReachedPc);
+
+        let expected: Vec<u8> = (0..COUNT as u8).map(|i| b'0' + i).collect();
+        assert_eq!(sink, expected);
+        // Guest IOP RAM and write cursor must remain completely untouched by host drain.
+        assert_eq!(m.iop.read_ram32(ring.write_pos_addr), start_pos + COUNT);
+        assert!(m.iop.ram[0x1020..0x1FF0].iter().all(|&b| b == 0xEE));
+        assert_eq!(&m.iop.ram[0x1FF0..0x2000], &expected[0..16]);
+        assert_eq!(&m.iop.ram[0x1000..0x1020], &expected[16..48]);
+
+        // Overrun clamp (> ring_size bytes) reads most recent ring_size bytes read-only.
+        let iop_ram_before = m.iop.ram.clone();
+        let mut overrun_out = Vec::new();
+        let mut rp = 0u32;
+        let drained = m.drain_iop_tty_into(ring, &mut rp, &mut overrun_out);
+        assert_eq!(drained, ring.ring_size as usize);
+        assert_eq!(rp, start_pos + COUNT);
+        assert_eq!(&overrun_out[overrun_out.len() - COUNT as usize..], expected.as_slice());
+        assert_eq!(m.iop.ram, iop_ram_before);
+    }
+
+    #[test]
+    fn ps2_bios_boot_tlb_places_scratchpad_at_index_0_and_survives_index_0_overwrite() {
+        use ps2_bios::mips::{Assembler, cop0, reg};
+
+        let entry = 0x0010_0000u32;
+        let handler_addr = 0x0010_1000u32;
+        let out_addr = 0x0020_0000u32;
+
+        // Custom `SYSCALL 56h($a0=index, $a1=mask, $a2=entry_hi, $a3=entry_lo0)`
+        // mimicking the `ps2autotests` shutdown TLB write to index 0.
+        let mut h = Assembler::new(handler_addr);
+        h.mtc0(reg::A0, cop0::INDEX);
+        h.mtc0(reg::A1, cop0::PAGE_MASK);
+        h.mtc0(reg::A2, cop0::ENTRY_HI);
+        h.mtc0(reg::A3, cop0::ENTRY_LO0);
+        h.mtc0(reg::ZERO, cop0::ENTRY_LO1);
+        h.sync();
+        h.tlbwi();
+        h.mov(reg::V0, reg::ZERO);
+        h.jr(reg::RA);
+        h.nop();
+        let handler_bytes = h.finish();
+
+        // Main program in cached user RAM (`0x0010_0000`):
+        // 1. Install `SYSCALL 56h` via `SYSCALL 74h`.
+        // 2. Overwrite TLB index 0 with `(0, 0, 0x7000_0000, 0x8000_0007)`.
+        // 3. Continue executing in cached user RAM, write sentinels to user RAM
+        //    and scratchpad, flush D-cache (`SYSCALL 64h(0)`), and exit (`04h`).
+        let mut p = Assembler::new(entry);
+        p.addiu(reg::A0, reg::ZERO, 0x56);
+        p.li32(reg::A1, handler_addr);
+        p.addiu(reg::V1, reg::ZERO, 0x74);
+        p.syscall();
+
+        p.mov(reg::A0, reg::ZERO);
+        p.mov(reg::A1, reg::ZERO);
+        p.li32(reg::A2, 0x7000_0000);
+        p.li32(reg::A3, 0x8000_0007);
+        p.addiu(reg::V1, reg::ZERO, 0x56);
+        p.syscall();
+
+        p.li32(reg::T0, out_addr);
+        p.li32(reg::T1, 0x1234_5678);
+        p.sw(reg::T1, reg::T0, 0);
+        p.li32(reg::T0, 0x7000_0000);
+        p.li32(reg::T1, 0xCAFE_BABE);
+        p.sw(reg::T1, reg::T0, 0);
+        p.mov(reg::A0, reg::ZERO);
+        p.addiu(reg::V1, reg::ZERO, 0x64);
+        p.syscall();
+
+        p.addiu(reg::V1, reg::ZERO, 0x04);
+        p.syscall();
+        let spin = p.here();
+        p.beq(reg::ZERO, reg::ZERO, spin);
+        p.nop();
+        let prog_bytes = p.finish();
+
+        let elf = elf::build_test_elf(
+            entry,
+            &[
+                (entry, &prog_bytes, prog_bytes.len() as u32),
+                (handler_addr, &handler_bytes, handler_bytes.len() as u32),
+            ],
+        );
+        let mut m = Machine::new(PowerOn::default(), false);
+        let (_, exit_pc) = m
+            .load_elf_with_bios(&elf, PowerOn::default(), 0x01FF_FF00)
+            .expect("ELF loads with BIOS");
+
+        // Verify boot TLB layout: Scratchpad at index 0, 32 MB cached main RAM
+        // at index 1, `COP0.Wired = 14`.
+        assert_eq!(m.ee.cop0.wired, 14);
+        assert!(m.ee.cop0.tlb[0].scratchpad, "TLB index 0 must be Scratchpad");
+        assert_eq!(m.ee.cop0.tlb[0].vpn2, 0x7000_0000 >> 13);
+        assert_eq!(m.ee.cop0.tlb[0].mask, 0x003);
+        assert!(m.ee.cop0.tlb[0].v0 && m.ee.cop0.tlb[0].d0 && !m.ee.cop0.tlb[0].v1);
+        assert!(!m.ee.cop0.tlb[1].scratchpad, "TLB index 1 must be cached main RAM");
+        assert_eq!(m.ee.cop0.tlb[1].vpn2, 0);
+        assert_eq!(m.ee.cop0.tlb[1].mask, 0xFFF);
+        assert_eq!(m.ee.cop0.tlb[1].pfn0, 0);
+        assert_eq!(m.ee.cop0.tlb[1].pfn1, 0x0100_0000 >> 12);
+        assert!(m.ee.cop0.tlb[1].v0 && m.ee.cop0.tlb[1].v1);
+
+        let summary = m.run_headless_with_options(RunOptions {
+            max_frames: 1,
+            max_cycles: Some(200_000),
+            exit_pc: Some(exit_pc),
+            ..RunOptions::default()
+        });
+        assert_eq!(summary.stop, StopReason::Exited, "stopped at 0x{:08X}", summary.pc);
+        assert_eq!(m.read32(out_addr, m.now).0, 0x1234_5678);
+        assert_eq!(u32::from_le_bytes(m.scratchpad()[0..4].try_into().unwrap()), 0xCAFE_BABE);
+        assert!(m.ee.cop0.tlb[0].scratchpad);
+        assert_eq!(m.ee.cop0.tlb[0].mask, 0);
+        assert_eq!(m.ee.cop0.tlb[0].vpn2, 0x7000_0000 >> 13);
+        assert_eq!(m.ee.cop0.tlb[1].vpn2, 0);
+        assert_eq!(m.ee.cop0.tlb[1].mask, 0xFFF);
+    }
+
+    #[test]
+    fn ps2_bios_fileio_write_and_sifcmd_get_other_data_end_to_end() {
+        use ps2_bios::mips::{Assembler, reg};
+        use ps2_bios::sif_rpc::{
+            SID_FILEIO_80000001, SIF_CMD_RPC_CALL, SIF_CMD_RPC_END, SIF_CMD_RPC_OTHER_DATA,
+            SifDmaTransfer, SifRpcBindPkt, SifRpcCallPkt, SifRpcRendPkt, encode_init_pkt,
+        };
+
+        let entry = 0x0010_0000u32;
+        let handler_addr = 0x0010_1000u32;
+        let ee_rx_rend = 0x0021_0000u32;
+        let ee_rx_replies = 0x0022_0000u32;
+        let rend_flag_addr = 0x0023_0000u32;
+        let captured_rend0_addr = 0x0023_0100u32;
+
+        let pkt_init_addr = 0x0020_0000u32;
+        let pkt_bind_addr = 0x0020_0040u32;
+        let sdd_init_addr = 0x0020_0080u32;
+        let sdd_bind_addr = 0x0020_00A0u32;
+        let other_rend_pkt_addr = 0x0020_0100u32;
+        let other_sdd_addr = 0x0020_0140u32;
+        let call_base = 0x0020_0200u32;
+
+        const CASE0_TEXT: &[u8] = b"ALIGNED_WRITE_24_BYTES!\n";
+        const CASE1_TEXT: &[u8] = b"UNALIGN_TAIL_IN_EE_RAM_29B!!\n";
+        const CASE2_TEXT: &[u8] = b"TINY";
+        const CASE3_TEXT: &[u8] = b"STDERR_OK!\n";
+        const CASE4_TEXT: &[u8] = b"MUST_NOT_APPEAR!";
+
+        // Assemble EE INT1 (DMAC ch 5 / SIF0) handler handling `0x8000_0008`
+        // (`REND`) and `0x8000_000C` (`OTHER_DATA` via `-0x77` `iSifSetDma`).
+        let mut h = Assembler::new(handler_addr);
+        h.addiu(reg::SP, reg::SP, -32);
+        h.sw(reg::S0, reg::SP, 0);
+        h.sw(reg::S1, reg::SP, 4);
+        h.sw(reg::S2, reg::SP, 8);
+        h.sw(reg::S3, reg::SP, 12);
+        h.sw(reg::RA, reg::SP, 16);
+
+        h.li32(reg::T0, ee_rx_rend | 0x2000_0000);
+        h.lw(reg::T1, reg::T0, 8); // cid
+        let h_try_other = h.new_label();
+        let h_rearm_only = h.new_label();
+        let h_done = h.new_label();
+
+        // `SIF_CMD_RPC_END` (`0x8000_0008`): re-arm SIF0 (`-0x78`) and set flag.
+        h.li32(reg::T2, SIF_CMD_RPC_END);
+        h.bne(reg::T1, reg::T2, h_try_other);
+        h.nop();
+        h.addiu(reg::V1, reg::ZERO, -0x78);
+        h.syscall();
+        h.li32(reg::T0, rend_flag_addr | 0x2000_0000);
+        h.addiu(reg::T1, reg::ZERO, 1);
+        h.sw(reg::T1, reg::T0, 0);
+        h.beq(reg::ZERO, reg::ZERO, h_done);
+        h.nop();
+
+        // `SIF_CMD_RPC_OTHER_DATA` (`0x8000_000C`): read `rd`/`src`/`dest`/`size`,
+        // re-arm SIF0, and DMA `[data -> dest, REND -> SMCOM]` via `-0x77`.
+        h.bind(h_try_other);
+        h.li32(reg::T2, SIF_CMD_RPC_OTHER_DATA);
+        h.bne(reg::T1, reg::T2, h_rearm_only);
+        h.nop();
+        h.lw(reg::S0, reg::T0, 28); // rd
+        h.lw(reg::S1, reg::T0, 32); // src (EE RAM)
+        h.lw(reg::S2, reg::T0, 36); // dest (IOP RAM)
+        h.lw(reg::S3, reg::T0, 40); // size
+        h.addiu(reg::V1, reg::ZERO, -0x78);
+        h.syscall();
+
+        // Populate `OTHER_DATA`'s `REND` with sentinel `rec_id`/`pkt_addr`/`rpc_id`
+        // to prove `SIFCMD` `try_call` preserves the outer `CALL`'s header on stack.
+        h.li32(reg::T0, other_rend_pkt_addr | 0x2000_0000);
+        h.addiu(reg::T1, reg::ZERO, 48);
+        h.sw(reg::T1, reg::T0, 0);
+        h.sw(reg::ZERO, reg::T0, 4);
+        h.li32(reg::T1, SIF_CMD_RPC_END);
+        h.sw(reg::T1, reg::T0, 8);
+        h.sw(reg::ZERO, reg::T0, 12);
+        h.li32(reg::T1, 0xDEAD_0001);
+        h.sw(reg::T1, reg::T0, 16);
+        h.li32(reg::T1, 0xDEAD_0002);
+        h.sw(reg::T1, reg::T0, 20);
+        h.li32(reg::T1, 0xDEAD_0003);
+        h.sw(reg::T1, reg::T0, 24);
+        h.sw(reg::S0, reg::T0, 28);
+        h.li32(reg::T1, SIF_CMD_RPC_OTHER_DATA);
+        h.sw(reg::T1, reg::T0, 32);
+        h.sw(reg::ZERO, reg::T0, 36);
+        h.sw(reg::ZERO, reg::T0, 40);
+        h.sw(reg::ZERO, reg::T0, 44);
+
+        h.li32(reg::T0, other_sdd_addr | 0x2000_0000);
+        h.sw(reg::S1, reg::T0, 0);
+        h.sw(reg::S2, reg::T0, 4);
+        h.sw(reg::S3, reg::T0, 8);
+        h.sw(reg::ZERO, reg::T0, 12);
+        h.li32(reg::T1, other_rend_pkt_addr);
+        h.sw(reg::T1, reg::T0, 16);
+        h.li32(reg::T1, ps2_bios::iop_state::IOP_SIF1_RECV_ADDR);
+        h.sw(reg::T1, reg::T0, 20);
+        h.addiu(reg::T1, reg::ZERO, 48);
+        h.sw(reg::T1, reg::T0, 24);
+        h.sw(reg::ZERO, reg::T0, 28);
+
+        h.mov(reg::A0, reg::T0);
+        h.addiu(reg::A1, reg::ZERO, 2);
+        h.addiu(reg::V1, reg::ZERO, -0x77);
+        h.syscall();
+        h.beq(reg::ZERO, reg::ZERO, h_done);
+        h.nop();
+
+        h.bind(h_rearm_only);
+        h.addiu(reg::V1, reg::ZERO, -0x78);
+        h.syscall();
+
+        h.bind(h_done);
+        h.mov(reg::V0, reg::ZERO);
+        h.lw(reg::S0, reg::SP, 0);
+        h.lw(reg::S1, reg::SP, 4);
+        h.lw(reg::S2, reg::SP, 8);
+        h.lw(reg::S3, reg::SP, 12);
+        h.lw(reg::RA, reg::SP, 16);
+        h.addiu(reg::SP, reg::SP, 32);
+        h.jr(reg::RA);
+        h.nop();
+        let handler_bytes = h.finish();
+
+        // Assemble main EE program: install INT1 SIF0 handler, INIT, BIND
+        // `SID_FILEIO_80000001`, run all 5 `FILEIO` `fno=3` calls, and exit.
+        let mut p = Assembler::new(entry);
+        // Install DMAC ch 5 (SIF0) handler, clear D_STAT.5, arm SIF0, enable DMAC ch 5.
+        p.addiu(reg::A0, reg::ZERO, 5);
+        p.li32(reg::A1, handler_addr);
+        p.mov(reg::A2, reg::ZERO);
+        p.mov(reg::A3, reg::ZERO);
+        p.addiu(reg::V1, reg::ZERO, 0x12);
+        p.syscall();
+        p.li32(reg::T0, 0xB000_E010);
+        p.addiu(reg::T1, reg::ZERO, 1 << 5);
+        p.sw(reg::T1, reg::T0, 0);
+        p.addiu(reg::V1, reg::ZERO, 0x78);
+        p.syscall();
+        p.addiu(reg::A0, reg::ZERO, 5);
+        p.addiu(reg::V1, reg::ZERO, 0x16);
+        p.syscall();
+
+        // 1. SIFCMD_INIT(opt=0, ee_rx_rend) and brief delay for IOP dispatch.
+        emit_ee_sif_send_and_wait(&mut p, sdd_init_addr, 1);
+        p.li32(reg::T0, 2_000);
+        let d_init = p.here();
+        p.addiu(reg::T0, reg::T0, -1);
+        p.bne(reg::T0, reg::ZERO, d_init);
+        p.nop();
+
+        // 2. BIND `SID_FILEIO_80000001` and wait for INT1 `REND` flag.
+        p.li32(reg::T0, rend_flag_addr | 0x2000_0000);
+        p.sw(reg::ZERO, reg::T0, 0);
+        emit_ee_sif_send_and_wait(&mut p, sdd_bind_addr, 1);
+        let wait_bind = p.here();
+        p.li32(reg::T0, rend_flag_addr | 0x2000_0000);
+        p.lw(reg::T1, reg::T0, 0);
+        p.beq(reg::T1, reg::ZERO, wait_bind);
+        p.nop();
+
+        // Read `server` (+36) and `buff` (+40) from BIND `REND` and patch all 5 calls.
+        p.li32(reg::T0, ee_rx_rend | 0x2000_0000);
+        p.lw(reg::S0, reg::T0, 36);
+        p.lw(reg::S1, reg::T0, 40);
+        for i in 0..5u32 {
+            let pkt_addr = call_base + i * 0x100;
+            let sdd_addr = pkt_addr + 0x80;
+            p.li32(reg::T2, pkt_addr | 0x2000_0000);
+            p.sw(reg::S0, reg::T2, 52);
+            p.li32(reg::T2, sdd_addr | 0x2000_0000);
+            p.sw(reg::S1, reg::T2, 4);
+        }
+
+        // 3. Execute all 5 `FILEIO` `fno=3` calls sequentially via INT1 `REND`.
+        for i in 0..5u32 {
+            let sdd_addr = (call_base + i * 0x100 + 0x80) | 0x2000_0000;
+            p.li32(reg::T0, rend_flag_addr | 0x2000_0000);
+            p.sw(reg::ZERO, reg::T0, 0);
+            emit_ee_sif_send_and_wait(&mut p, sdd_addr, 2);
+            let wait_call = p.here();
+            p.li32(reg::T0, rend_flag_addr | 0x2000_0000);
+            p.lw(reg::T1, reg::T0, 0);
+            p.beq(reg::T1, reg::ZERO, wait_call);
+            p.nop();
+
+            if i == 0 {
+                // Capture Case 0's `CALL` `REND` (48 bytes) right after it lands.
+                p.li32(reg::T0, ee_rx_rend | 0x2000_0000);
+                p.li32(reg::T1, captured_rend0_addr | 0x2000_0000);
+                for off in (0..48i16).step_by(4) {
+                    p.lw(reg::T2, reg::T0, off);
+                    p.sw(reg::T2, reg::T1, off);
+                }
+            }
+        }
+
+        // 4. Clean BIOS exit (`SYSCALL 04h`).
+        p.addiu(reg::V1, reg::ZERO, 0x04);
+        p.syscall();
+        let spin = p.here();
+        p.beq(reg::ZERO, reg::ZERO, spin);
+        p.nop();
+        let prog_bytes = p.finish();
+
+        let elf = elf::build_test_elf(
+            entry,
+            &[
+                (entry, &prog_bytes, prog_bytes.len() as u32),
+                (handler_addr, &handler_bytes, handler_bytes.len() as u32),
+            ],
+        );
+        let mut m = Machine::new(PowerOn::default(), false);
+        let (_, exit_pc) = m
+            .load_elf_with_bios(&elf, PowerOn::default(), 0x01FF_FF00)
+            .expect("ELF loads with BIOS");
+        let iop_recv = m.read32(0x1000_F210, m.now).0;
+        assert_eq!(iop_recv, ps2_bios::iop_state::IOP_SIF1_RECV_ADDR);
+
+        let wr = |ram: &mut [u8], addr: u32, bytes: &[u8]| {
+            let a = addr as usize;
+            ram[a..a + bytes.len()].copy_from_slice(bytes);
+        };
+
+        // Pre-fill reply slots with 0xCC so clean zeroing of words +4..+12 is verified.
+        m.bus.ram[ee_rx_replies as usize..ee_rx_replies as usize + 0x50].fill(0xCC);
+
+        // Write INIT and BIND packets and descriptors.
+        wr(&mut m.bus.ram, pkt_init_addr, &encode_init_pkt(0, ee_rx_rend));
+        wr(
+            &mut m.bus.ram,
+            pkt_bind_addr,
+            &SifRpcBindPkt {
+                rec_id: 1,
+                pkt_addr: pkt_bind_addr,
+                rpc_id: 1,
+                client: 0x0018_0000,
+                sid: SID_FILEIO_80000001,
+            }
+            .to_bytes(),
+        );
+        wr(
+            &mut m.bus.ram,
+            sdd_init_addr,
+            &SifDmaTransfer { src: pkt_init_addr, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+        );
+        wr(
+            &mut m.bus.ram,
+            sdd_bind_addr,
+            &SifDmaTransfer { src: pkt_bind_addr, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+        );
+
+        // Seed EE RAM text buffers with sentinel trailing bytes past exact lengths.
+        m.bus.ram[0x0024_0000..0x0024_0020].fill(b'X');
+        wr(&mut m.bus.ram, 0x0024_0000, CASE0_TEXT);
+        m.bus.ram[0x0024_0040..0x0024_0070].fill(b'Y');
+        wr(&mut m.bus.ram, 0x0024_0048, CASE1_TEXT);
+        m.bus.ram[0x0024_0080..0x0024_00A0].fill(b'Z');
+        m.bus.ram[0x0024_00C0..0x0024_00D0].fill(b'Q');
+        wr(&mut m.bus.ram, 0x0024_00C0, CASE3_TEXT);
+        wr(&mut m.bus.ram, 0x0024_0100, CASE4_TEXT);
+
+        fn fio_write_arg(fd: u32, ee_ptr: u32, size: u32, mis: u32, inline: &[u8]) -> [u8; 32] {
+            let mut buf = [0u8; 32];
+            buf[0..4].copy_from_slice(&fd.to_le_bytes());
+            buf[4..8].copy_from_slice(&ee_ptr.to_le_bytes());
+            buf[8..12].copy_from_slice(&size.to_le_bytes());
+            buf[12..16].copy_from_slice(&mis.to_le_bytes());
+            buf[16..16 + inline.len()].copy_from_slice(inline);
+            buf
+        }
+
+        // Case 0: 16-byte-aligned write (mis=0, stale inline junk must be ignored).
+        let mut case0 = fio_write_arg(1, 0x0024_0000, CASE0_TEXT.len() as u32, 0, &[]);
+        case0[16..32].fill(0xAA);
+        let cases: [[u8; 32]; 5] = [
+            case0,
+            // 1: unaligned write (mis=8, head inline + 21-byte tail in EE RAM at +8)
+            fio_write_arg(1, 0x0024_0048, CASE1_TEXT.len() as u32, 8, &CASE1_TEXT[..8]),
+            // 2: small fully-inline write (mis=4, size=4)
+            fio_write_arg(1, 0x0024_008C, CASE2_TEXT.len() as u32, 4, CASE2_TEXT),
+            // 3: stderr write (fd=2, mis=0)
+            fio_write_arg(2, 0x0024_00C0, CASE3_TEXT.len() as u32, 0, &[]),
+            // 4: non-TTY fd=99 (returns -1, emits 0 bytes)
+            fio_write_arg(99, 0x0024_0100, CASE4_TEXT.len() as u32, 0, &[]),
+        ];
+
+        for (idx, arg_bytes) in cases.iter().enumerate() {
+            let i = idx as u32;
+            let pkt_addr = call_base + i * 0x100;
+            let arg_addr = pkt_addr + 0x40;
+            let sdd_addr = pkt_addr + 0x80;
+            wr(
+                &mut m.bus.ram,
+                pkt_addr,
+                &SifRpcCallPkt {
+                    rec_id: 0x100 + i,
+                    pkt_addr,
+                    rpc_id: 0x200 + i,
+                    client: 0x0018_0000,
+                    rpc_number: 3,
+                    send_size: 32,
+                    receive: ee_rx_replies + i * 0x10,
+                    recv_size: 4,
+                    rmode: 1,
+                    server: 0,
+                }
+                .to_bytes(),
+            );
+            wr(&mut m.bus.ram, arg_addr, arg_bytes);
+            wr(
+                &mut m.bus.ram,
+                sdd_addr,
+                &SifDmaTransfer { src: arg_addr, dest: 0, size: 32, attr: 0 }.to_bytes(),
+            );
+            wr(
+                &mut m.bus.ram,
+                sdd_addr + 16,
+                &SifDmaTransfer { src: pkt_addr, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+            );
+        }
+
+        let mut sink = Vec::new();
+        let summary = m.run_headless_with_options(RunOptions {
+            max_frames: 2,
+            max_cycles: Some(5_000_000),
+            exit_pc: Some(exit_pc),
+            kputchar_sink: Some(&mut sink),
+            iop_tty_ring: Some(IopTtyRing::BIOS_DEFAULT),
+            ..RunOptions::default()
+        });
+        assert_eq!(summary.stop, StopReason::Exited, "stopped at 0x{:08X}", summary.pc);
+
+        // Verify exact byte-for-byte `IopTtyRing::BIOS_DEFAULT` output.
+        let mut expected_out = Vec::new();
+        expected_out.extend_from_slice(CASE0_TEXT);
+        expected_out.extend_from_slice(CASE1_TEXT);
+        expected_out.extend_from_slice(CASE2_TEXT);
+        expected_out.extend_from_slice(CASE3_TEXT);
+        assert_eq!(sink, expected_out);
+
+        // Verify exact `i32` return values and clean zeroed padding words in EE `receive`.
+        let expected_rets = [24i32, 29, 4, 11, -1];
+        for (idx, &expected_ret) in expected_rets.iter().enumerate() {
+            let base = ee_rx_replies + (idx as u32) * 0x10;
+            let got = m.read32(base, m.now).0 as i32;
+            assert_eq!(got, expected_ret, "FILEIO write case {idx} return value");
+            assert_eq!(m.read32(base + 4, m.now).0, 0);
+            assert_eq!(m.read32(base + 8, m.now).0, 0);
+            assert_eq!(m.read32(base + 12, m.now).0, 0);
+        }
+
+        // Verify Case 0's `CALL` `REND` preserved original `rec_id`/`pkt_addr`/`rpc_id`/`client`
+        // despite `sceSifGetOtherData`'s `REND` overwriting `SMCOM` with `0xDEAD_000x`!
+        let r0 = captured_rend0_addr as usize;
+        let rend0_raw: [u8; 48] = m.bus.ram[r0..r0 + 48].try_into().unwrap();
+        let rend0 = SifRpcRendPkt::from_bytes(&rend0_raw);
+        assert_eq!(rend0.header.cid, SIF_CMD_RPC_END);
+        assert_eq!(rend0.rec_id, 0x100);
+        assert_eq!(rend0.pkt_addr, call_base);
+        assert_eq!(rend0.rpc_id, 0x200);
+        assert_eq!(rend0.client, 0x0018_0000);
+        assert_eq!(rend0.trigger_cid, SIF_CMD_RPC_CALL);
     }
 }

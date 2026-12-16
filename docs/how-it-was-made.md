@@ -17,6 +17,7 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
 | Builds and `tools/check.sh` run in throwaway `rust:1.100.0` containers on an owner-approved build host, with capped CPU, memory and disk use; external test suites need a separate decision before running there (2026-12-15) | `tools/check.sh` runs on the interfaces, Milestone 2, `forge` shared crates, Milestone 3, Milestone 4 Stages 1 and 2, and Milestone 5 (plus `ps2emu-dev --features firmware`, `libps2emu_core.so`, and `forge_theme::Look::of` checks), `Cargo.lock`, and the formatting and link fixes they found |
 | Reviewed commits and approved pushes go directly to `main` (not PR branches) to avoid unneeded CI usage, while keeping the human confirmation gate before every commit and push (2026-12-15) | `ps2-bios` Stage 1 (MIPS assembler, `ROMDIR`, `SYSTEM.CNF`, dual-CPU boot, 18 EE syscalls), Stage 2 (`76h`/`77h` SIF DMA, `IOPBOOT`, 14 boot-resident IOP kernel/service IRXs, `LOADCORE`/ELF32 MIPS relocations, SIF CMD/RPC, and 7 core `rom0:` IRXs), zero-cost observer hooks, `forge-firmware` `Watched::returned` hook, and `apps/ps2emu-dev --features firmware` `compare` boundary watch |
 | Chose logo Candidate D (horizontal Fat PS2 cantilevered case: cobalt `ps2`, intake louvers, recessed lower tier with controller port bays, and green/blue power/eject LEDs) for `assets/logo/` and app icons (2026-12-16) | Milestone 5: renamed `crates/ps2emu-core` to `crates/ps2-core`, added `ps2-cdvd::fs` (ISO 9660/UDF) and `ps2-core::identify`, DualShock 2 rumble motors in `ps2-sio2`, `apps/ps2emu` (standalone + `Pace::Own` live core + 8 MB memory card persistence), `apps/ps2emu-core` (`forge-c` v0.2 cdylib), `apps/ps2emu-lab`, brand-free DualShock 2 controller SVG/layout, `assets/logo/ps2emu-{text,icon,mark}.svg`, `packaging/linux/ps2emu.{desktop,png}`, `packaging/android/{icon.png,background}`, CI release job, and Milestone 5 documentation audit |
+| Authorized pinned external test suites (`SingleStepTests/r3000`, `ps2autotests`, and custom freestanding ELFs built with pinned `ps2dev/ps2dev`) under `$PS2_TESTS` on the build host and launched the Stage 3 `ps2autotests` P0 wave (2026-12-16) | Verified `SingleStepTests/r3000` (55,000 / 55,000 pass on `forge-r3000`), pinned `emuforge/forge` to `7f55c95` in `Cargo.toml`/`Cargo.lock`, implemented `ps2emu-dev --bios`, `StopReason::Exited`, streaming `KPUTCHAR`/IOP-TTY stdout, `--trace-syscalls`, and `ps2-bios` Stage 3 P0 (EE cooperative threads/semaphores, INTC/DMAC handler queues, `4Ah`/`4Bh`, `79h`/`7Ah`, boot TLB index 0 scratchpad, `SIFCMD 17h`, and `FILEIO 80000001h` `fno=3` stdout sink), advancing pinned `ps2autotests` from `0 / 55` to `21 / 55` exact byte-for-byte `.expected` passes |
 
 ## How it was built, in order
 
@@ -76,6 +77,22 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
    job in `.github/workflows/ci.yml`; wired the owner-chosen horizontal Fat PS2 cantilevered-case logo into
    `assets/logo/ps2emu-{text,icon,mark}.svg`, `packaging/linux/ps2emu.png`, `packaging/android/{icon.png,background}`,
    and `README.md`; and audited all `docs/` pages, `ATTRIBUTION.md`, and repository templates against the harness.
+9. **External test suite pinning, `emuforge/forge` pin, and Stage 3 P0 BIOS/CLI unlocks** (2026-12-16):
+   pinned `$PS2_TESTS` outside the repository on the owner-approved build host (`SingleStepTests/r3000`, `ps2autotests`
+   commit `97469ffbed8631277b94e28d01dabd702aa97ef3`, and custom freestanding ELFs built with pinned `ps2dev/ps2dev`);
+   verified `SingleStepTests/r3000` at **55,000 / 55,000 PASS** (55/55 instruction files) against `forge-r3000` and
+   verified a freestanding `kputchar_smoke.elf` pipeline; pinned `emuforge/forge` dependencies in `Cargo.toml` and
+   `Cargo.lock` to commit `7f55c953de6713093e420bc5adf3864a3c442225`; added streaming `KPUTCHAR` (`KPUTCHAR_CAP = 4096`)
+   in `ps2-bus`, `StopReason::Exited`, `Machine::load_elf_with_bios`, and read-only `IopTtyRing` draining in
+   `ps2-core`, and `--bios` (`--with-bios`), `"stop":"exit"`, streaming `--kputchar`, and `--trace-syscalls` in
+   `apps/ps2emu-dev`; and implemented `ps2-bios` Stage 3 P0 (`10h..13h` INTC/DMAC handler queues and re-entrant
+   `80000200h` dispatch, `20h..26h`/`29h..3Ah`/`3Ch..3Eh` cooperative EE threads, `40h..46h` semaphores, `4Ah`/`4Bh`
+   config word, `79h`/`7Ah` SIF registers, boot TLB index 0 scratchpad, SIF1 `END|IRQ` batching, `SIFCMD 17h`
+   `sceSifGetOtherData`, and `FILEIO 80000001h` `fno=3` `write(fd=1/2)` routed to `IOMAN 07h` and the read-only IOP
+   TTY ring). Re-running the 55 pinned `ps2autotests` EE ELFs with `ps2emu-dev --bios` advanced results from `0 / 55`
+   (`55 / 55` `unhandled_syscall_exl`, `0` stdout bytes) to **21 / 55 exact byte-for-byte `.expected` passes** (100% on
+   `tests/cpu/ee/*` 6/6, `tests/dma/dmac/*` 2/2, and `tests/memory/ee/*` 1/1), with `55 / 55` non-empty stdout
+   (`578,501` bytes captured), `53 / 55` completing `-- TEST END`, and zero panics, timeouts, or unimplemented syscalls.
 
 ## Verification methods
 
@@ -91,22 +108,29 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
   IOP ROM/RAM execution; and `ps2emu-dev reload` headless savestate round-trip tests.
 - **Savestate layout pins:** each of the 13 crates pins its savestate section tag, version, and binary layout
   (`the_saved_layout_of_..._is_pinned`).
-- **External hardware test suites (planned):** `ps2autotests` (ISC, pinned by commit outside the repository under
-  `$PS2_TESTS`) plus custom freestanding ELFs for subsystems absent from `ps2autotests`, pending build-host approval
-  for external suites.
+- **External hardware test suites:** `SingleStepTests/r3000` (55,000 / 55,000 PASS against `forge-r3000`),
+  `ps2autotests` (ISC, pinned at commit `97469ffbed8631277b94e28d01dabd702aa97ef3` outside the repository under
+  `$PS2_TESTS`: 55 EE ELFs run via `ps2emu-dev run --bios --headless --kputchar`, currently 21 / 55 exact
+  byte-for-byte `.expected` passes and 53 / 55 reaching `-- TEST END`), and custom freestanding ELFs built with
+  pinned `ps2dev/ps2dev` (`-ffreestanding -nostdlib`).
 
 ## What this can and cannot show
 
-- **Verified so far:** workspace build, lint, license, documentation, unit tests, cross-subsystem integration tests,
-  savestate layout pins, atomic savestate reload determinism, lazy-vs-stepped timing equivalence across all
-  Milestone 2 and Milestone 3 hardware crates, `ps2-bios` Stage 1 and Stage 2 boot, EE syscall, IRX relocation/linking,
-  SIF CMD/RPC, and `rom0:` hardware-driver tests, synthetic mock-ROM `forge-firmware` boundary tests, and shared
-  `forge-r3000`, `forge-disc` DVD/UDF, and `forge-firmware` checks.
-- **Not verified yet:** no external `ps2autotests` ROMs, `SingleStepTests/r3000` dataset, or hardware console
-  measurements have been run yet; live `compare` against an owner's local BIOS dump runs on the owner's machine
-  only; `ps2-bios` Stage 3 (EE/IOP cooperative threading, `SYSCLIB`, `UDNL` reboot, disc/ELF launcher), VU
-  micro-mode lower binary decoding and EE COP2 wiring, VIF `V4-5`/`CYCLE`/`MASK`/`MODE` 1..=3 unpacking, SPU2
-  voice synthesis, and IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding are not implemented yet; and no commercial games
-  have been booted.
+- **Verified so far:** workspace build, lint, license, documentation, 267 workspace unit and integration tests across
+  all 19 members, savestate layout pins, atomic savestate reload determinism, lazy-vs-stepped timing equivalence across
+  all Milestone 2 and Milestone 3 hardware crates, `SingleStepTests/r3000` (55,000 / 55,000 on `forge-r3000`),
+  `ps2-bios` Stage 1, Stage 2, and Stage 3 P0 boot, EE cooperative threads/semaphores, INTC/DMAC handler queues, IRX
+  relocation/linking, SIF CMD/RPC (`sceSifGetOtherData`, `FILEIO 80000001h` `fno=3` stdout), and `rom0:`
+  hardware-driver tests, 18 synthetic mock-ROM `forge-firmware` boundary tests, pinned `ps2autotests` (21 / 55 exact
+  byte-for-byte `.expected` passes across EE CPU integer, SIMD, FPU, DMAC, SPR, VIF, EE kernel threads, and EE memory),
+  and shared `forge-r3000`, `forge-disc` DVD/UDF, and `forge-firmware` checks pinned at `emuforge/forge` `7f55c95`.
+- **Not verified yet:** no hardware console measurements have been run; live `compare` against an owner's local BIOS
+  dump runs on the owner's machine only; 34 / 55 pinned `ps2autotests` ELFs still report hardware or kernel edge-case
+  mismatches (principally VU0 macro and VU0/VU1 micro execution, EE FPU non-IEEE clamping/rounding and FCR defaults,
+  VIF FIFO/STAT/`STCYCL`/`STMOD`/`UNPACK`, GS `SIGNAL`/`LABEL` masked updates, EE COP0 performance counters, and
+  `ps2-bios` thread/INTC/DMAC handler return-value and ordering edge cases plus TLB index 1 shutdown handling);
+  `ps2-bios` Stage 3 remaining work (IOP `THREADMAN`/`SYSCLIB`, `UDNL` reboot, disc/ELF launcher), SPU2 voice
+  synthesis, and IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding are not implemented yet; and no commercial games have been
+  booted.
 - CI does not run commercial games or retail BIOS dumps. Per-game results belong only in the compatibility database
   (`ps2emu-compatibility`) and never in this repository.

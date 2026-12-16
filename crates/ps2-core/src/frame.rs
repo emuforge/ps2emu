@@ -74,9 +74,13 @@ pub enum StopReason {
     CycleLimit,
     /// The Emotion Engine program counter reached the target address.
     ReachedPc,
+    /// The guest program exited cleanly to the BIOS launcher wait loop.
+    Exited,
 }
 
-/// Summary returned by [`crate::Machine::run_headless`] and [`crate::Machine::run_until_pc`].
+/// Summary returned by [`crate::Machine::run_headless`],
+/// [`crate::Machine::run_headless_with_options`], and
+/// [`crate::Machine::run_until_pc`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunSummary {
     /// Why execution stopped.

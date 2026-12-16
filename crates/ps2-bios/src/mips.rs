@@ -351,6 +351,76 @@ impl Assembler {
         self.emit(r_type(rs, rt, rd, 0, 0x07));
     }
 
+    /// `DADDU rd, rs, rt` (MIPS III / R5900).
+    pub fn daddu(&mut self, rd: u8, rs: u8, rt: u8) {
+        self.emit(r_type(rs, rt, rd, 0, 0x2D));
+    }
+
+    /// `DSUBU rd, rs, rt` (MIPS III / R5900).
+    pub fn dsubu(&mut self, rd: u8, rs: u8, rt: u8) {
+        self.emit(r_type(rs, rt, rd, 0, 0x2F));
+    }
+
+    /// `DSLL rd, rt, sa` (MIPS III / R5900).
+    pub fn dsll(&mut self, rd: u8, rt: u8, sa: u8) {
+        self.emit(r_type(0, rt, rd, sa, 0x38));
+    }
+
+    /// `DSRL rd, rt, sa` (MIPS III / R5900).
+    pub fn dsrl(&mut self, rd: u8, rt: u8, sa: u8) {
+        self.emit(r_type(0, rt, rd, sa, 0x3A));
+    }
+
+    /// `MFHI rd` (MIPS I / III / R5900).
+    pub fn mfhi(&mut self, rd: u8) {
+        self.emit(r_type(0, 0, rd, 0, 0x10));
+    }
+
+    /// `MTHI rs` (MIPS I / III / R5900).
+    pub fn mthi(&mut self, rs: u8) {
+        self.emit(r_type(rs, 0, 0, 0, 0x11));
+    }
+
+    /// `MFLO rd` (MIPS I / III / R5900).
+    pub fn mflo(&mut self, rd: u8) {
+        self.emit(r_type(0, 0, rd, 0, 0x12));
+    }
+
+    /// `MTLO rs` (MIPS I / III / R5900).
+    pub fn mtlo(&mut self, rs: u8) {
+        self.emit(r_type(rs, 0, 0, 0, 0x13));
+    }
+
+    /// `MFHI1 rd` (R5900 `MMI` funct `0x10`; TX79 Rev. 2.0).
+    pub fn mfhi1(&mut self, rd: u8) {
+        self.emit((0x1Cu32 << 26) | r_type(0, 0, rd, 0, 0x10));
+    }
+
+    /// `MTHI1 rs` (R5900 `MMI` funct `0x11`; TX79 Rev. 2.0).
+    pub fn mthi1(&mut self, rs: u8) {
+        self.emit((0x1Cu32 << 26) | r_type(rs, 0, 0, 0, 0x11));
+    }
+
+    /// `MFLO1 rd` (R5900 `MMI` funct `0x12`; TX79 Rev. 2.0).
+    pub fn mflo1(&mut self, rd: u8) {
+        self.emit((0x1Cu32 << 26) | r_type(0, 0, rd, 0, 0x12));
+    }
+
+    /// `MTLO1 rs` (R5900 `MMI` funct `0x13`; TX79 Rev. 2.0).
+    pub fn mtlo1(&mut self, rs: u8) {
+        self.emit((0x1Cu32 << 26) | r_type(rs, 0, 0, 0, 0x13));
+    }
+
+    /// `MFSA rd` (R5900 `SPECIAL` funct `0x28`; TX79 Rev. 2.0).
+    pub fn mfsa(&mut self, rd: u8) {
+        self.emit(r_type(0, 0, rd, 0, 0x28));
+    }
+
+    /// `MTSA rs` (R5900 `SPECIAL` funct `0x29`; TX79 Rev. 2.0).
+    pub fn mtsa(&mut self, rs: u8) {
+        self.emit(r_type(rs, 0, 0, 0, 0x29));
+    }
+
     /// `MOVE rd, rs` (`or rd, rs, $zero`).
     pub fn mov(&mut self, rd: u8, rs: u8) {
         self.or(rd, rs, reg::ZERO);
@@ -366,6 +436,11 @@ impl Assembler {
         self.emit(i_type(0x37, base, rt, offset as u16));
     }
 
+    /// `LQ rt, offset(base)` (128-bit quadword load, R5900 opcode `0x1E`; TX79 Rev. 2.0).
+    pub fn lq(&mut self, rt: u8, base: u8, offset: i16) {
+        self.emit(i_type(0x1E, base, rt, offset as u16));
+    }
+
     /// `SW rt, offset(base)`.
     pub fn sw(&mut self, rt: u8, base: u8, offset: i16) {
         self.emit(i_type(0x2B, base, rt, offset as u16));
@@ -374,6 +449,21 @@ impl Assembler {
     /// `SD rt, offset(base)` (MIPS III / R5900 only).
     pub fn sd(&mut self, rt: u8, base: u8, offset: i16) {
         self.emit(i_type(0x3F, base, rt, offset as u16));
+    }
+
+    /// `SQ rt, offset(base)` (128-bit quadword store, R5900 opcode `0x1F`; TX79 Rev. 2.0).
+    pub fn sq(&mut self, rt: u8, base: u8, offset: i16) {
+        self.emit(i_type(0x1F, base, rt, offset as u16));
+    }
+
+    /// `LWC1 ft, offset(base)` (MIPS III / R5900 COP1 word load, opcode `0x31`).
+    pub fn lwc1(&mut self, ft: u8, base: u8, offset: i16) {
+        self.emit(i_type(0x31, base, ft, offset as u16));
+    }
+
+    /// `SWC1 ft, offset(base)` (MIPS III / R5900 COP1 word store, opcode `0x39`).
+    pub fn swc1(&mut self, ft: u8, base: u8, offset: i16) {
+        self.emit(i_type(0x39, base, ft, offset as u16));
     }
 
     /// `SB rt, offset(base)`.
@@ -528,6 +618,26 @@ impl Assembler {
         );
     }
 
+    /// `CFC1 rt, fs` (COP1 move control word from FPU; MIPS III / R5900).
+    pub fn cfc1(&mut self, rt: u8, fs: u8) {
+        self.emit(
+            (0x11u32 << 26)
+                | (0x02u32 << 21)
+                | (((rt & 0x1F) as u32) << 16)
+                | (((fs & 0x1F) as u32) << 11),
+        );
+    }
+
+    /// `CTC1 rt, fs` (COP1 move control word to FPU; MIPS III / R5900).
+    pub fn ctc1(&mut self, rt: u8, fs: u8) {
+        self.emit(
+            (0x11u32 << 26)
+                | (0x06u32 << 21)
+                | (((rt & 0x1F) as u32) << 16)
+                | (((fs & 0x1F) as u32) << 11),
+        );
+    }
+
     /// `TLBWI` (COP0 CO funct `0x02`; MIPS R4000 Ch. 4).
     pub fn tlbwi(&mut self) {
         self.emit(0x4200_0002);
@@ -623,5 +733,54 @@ mod tests {
         assert_eq!(words[4], 0x1000_FFFB); // beq $zero, $zero, -5 (lands on word 0)
         assert_eq!(words[5], 0x0000_0000); // nop
         assert_eq!(words[6], 0x4200_0018); // eret
+    }
+
+    #[test]
+    fn encodes_r5900_context_save_restore_instructions() {
+        let mut a = Assembler::new(0x8000_1000);
+        a.sq(reg::T0, reg::SP, 0x10);
+        a.lq(reg::T0, reg::SP, 0x10);
+        a.mfhi(reg::T0);
+        a.mthi(reg::T0);
+        a.mflo(reg::T0);
+        a.mtlo(reg::T0);
+        a.mfhi1(reg::T0);
+        a.mthi1(reg::T0);
+        a.mflo1(reg::T0);
+        a.mtlo1(reg::T0);
+        a.mfsa(reg::T0);
+        a.mtsa(reg::T0);
+        a.swc1(4, reg::SP, 0x20);
+        a.lwc1(4, reg::SP, 0x20);
+        a.cfc1(reg::T0, 31);
+        a.ctc1(reg::T0, 31);
+        a.daddu(reg::T0, reg::T1, reg::T2);
+        a.dsubu(reg::T0, reg::T1, reg::T2);
+        a.dsll(reg::T0, reg::T1, 4);
+        a.dsrl(reg::T0, reg::T1, 4);
+
+        let bytes = a.finish();
+        let words: Vec<u32> =
+            bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        assert_eq!(words[0], 0x7FA8_0010); // sq $t0, 0x10($sp)
+        assert_eq!(words[1], 0x7BA8_0010); // lq $t0, 0x10($sp)
+        assert_eq!(words[2], 0x0000_4010); // mfhi $t0
+        assert_eq!(words[3], 0x0100_0011); // mthi $t0
+        assert_eq!(words[4], 0x0000_4012); // mflo $t0
+        assert_eq!(words[5], 0x0100_0013); // mtlo $t0
+        assert_eq!(words[6], 0x7000_4010); // mfhi1 $t0
+        assert_eq!(words[7], 0x7100_0011); // mthi1 $t0
+        assert_eq!(words[8], 0x7000_4012); // mflo1 $t0
+        assert_eq!(words[9], 0x7100_0013); // mtlo1 $t0
+        assert_eq!(words[10], 0x0000_4028); // mfsa $t0
+        assert_eq!(words[11], 0x0100_0029); // mtsa $t0
+        assert_eq!(words[12], 0xE7A4_0020); // swc1 $f4, 0x20($sp)
+        assert_eq!(words[13], 0xC7A4_0020); // lwc1 $f4, 0x20($sp)
+        assert_eq!(words[14], 0x4448_F800); // cfc1 $t0, $31
+        assert_eq!(words[15], 0x44C8_F800); // ctc1 $t0, $31
+        assert_eq!(words[16], 0x012A_402D); // daddu $t0, $t1, $t2
+        assert_eq!(words[17], 0x012A_402F); // dsubu $t0, $t1, $t2
+        assert_eq!(words[18], 0x0009_4138); // dsll $t0, $t1, 4
+        assert_eq!(words[19], 0x0009_413A); // dsrl $t0, $t1, 4
     }
 }

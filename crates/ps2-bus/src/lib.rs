@@ -69,7 +69,7 @@ pub const D_ENABLER_OFFSET: u32 = 0x520;
 pub const D_ENABLEW_OFFSET: u32 = 0x590;
 
 /// Fixed capacity of the non-allocating `KPUTCHAR` capture buffer.
-const KPUTCHAR_CAP: usize = 256;
+pub const KPUTCHAR_CAP: usize = 4096;
 
 /// Extra bus cost returned for memory and I/O accesses.
 ///
@@ -185,10 +185,28 @@ impl Bus {
         }
     }
 
-    /// Bytes written to `KPUTCHAR` (1000F180h) since the last clear.
+    /// Bytes written to `KPUTCHAR` (1000F180h) since the last clear or drain.
     #[must_use]
     pub fn kputchar_output(&self) -> &[u8] {
         &self.kputchar_buf[..usize::from(self.kputchar_len)]
+    }
+
+    /// Number of buffered `KPUTCHAR` bytes waiting to be read or drained.
+    #[must_use]
+    pub fn kputchar_len(&self) -> usize {
+        usize::from(self.kputchar_len)
+    }
+
+    /// Appends buffered `KPUTCHAR` bytes to `out`, resets the buffer length to
+    /// zero, and returns the number of bytes drained.
+    pub fn drain_kputchar_into(&mut self, out: &mut Vec<u8>) -> usize {
+        let len = usize::from(self.kputchar_len);
+        if len > 0 {
+            out.extend_from_slice(&self.kputchar_buf[..len]);
+            self.kputchar_buf[..len].fill(0);
+            self.kputchar_len = 0;
+        }
+        len
     }
 
     /// Clears the `KPUTCHAR` capture buffer without allocating.

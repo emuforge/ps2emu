@@ -3,11 +3,12 @@
 //! Commands", "SIF RPC System Servers"; `docs/hw/bios.md`).
 //!
 //! All field offsets follow the documented 32-bit MIPS ABI layout from `ps2tek`.
-//! Unsettled details (including `SifDmaTransfer.attr` flags, `rmode` bits,
-//! `80000003h` `mode` bits beyond bit 31, the `ps2tek` contradiction between
-//! `80000001h` and `80000003h` (`FILEIO` vs `IOPHEAP`), and per-server RPC
-//! payload wire structs for `LOADFILE`, `FILEIO`, `PADMAN`, `MCSERV`, and
-//! `CDVDFSV`) are explicitly marked **not known** (`docs/hw/bios.md`).
+//! `80000001h` is settled as File I/O (with `fno = 3` write payload layout
+//! observed at runtime in `ps2autotests`). Unsettled details (including
+//! `SifDmaTransfer.attr` flags, `rmode` bits, `80000003h` `mode` bits beyond
+//! bit 31, and remaining per-server RPC payload wire structs for `LOADFILE`,
+//! `FILEIO` functions other than `fno = 3`, `PADMAN`, `MCSERV`, and `CDVDFSV`)
+//! are explicitly marked **not known** (`docs/hw/bios.md`).
 
 /// System SIF CMD ID: update the EE SIF0 receive address on the IOP.
 pub const SIF_CMD_CHANGE_SADDR: u32 = 0x8000_0000;
@@ -26,14 +27,14 @@ pub const SIF_CMD_RPC_CALL: u32 = 0x8000_000A;
 /// System SIF CMD ID: RPC get other data (`OTHER_DATA`).
 pub const SIF_CMD_RPC_OTHER_DATA: u32 = 0x8000_000C;
 
-/// System SIF RPC server ID `80000001h`.
+/// System SIF RPC server ID `80000001h` (`FILEIO` File I/O).
 ///
-/// **Not known (`ps2tek` contradiction):** "SIF RPC Basics" and "SIF RPC System
-/// Servers" map `80000001h` to File I/O and `80000003h` to IOP Heap, whereas
-/// "BIOS IOP FILEIO" swaps them. Settled by binding both servers in a test or
-/// boundary comparison run (`docs/hw/bios.md`).
+/// Settled as File I/O by `ps2autotests` runtime binding and `fno = 3`
+/// (`write`) observation, matching `ps2tek`, "SIF RPC Basics" and "SIF RPC
+/// System Servers" (resolving the swap in `ps2tek`, "BIOS IOP FILEIO").
 pub const SID_FILEIO_80000001: u32 = 0x8000_0001;
-/// System SIF RPC server ID `80000003h` (see [`SID_FILEIO_80000001`] note).
+/// System SIF RPC server ID `80000003h` (provisional IOP Heap; exact RPC wire
+/// structs not known; `docs/hw/bios.md`).
 pub const SID_FILEIO_80000003: u32 = 0x8000_0003;
 /// System SIF RPC server ID for `LOADFILE` (`ps2tek`, "SIF RPC System Servers").
 pub const SID_LOADFILE: u32 = 0x8000_0006;

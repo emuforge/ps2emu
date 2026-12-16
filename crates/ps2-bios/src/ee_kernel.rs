@@ -1,5 +1,5 @@
-//! Emotion Engine (R5900) boot kernel and Stage 1 syscall handlers, assembled
-//! deterministically from Rust source (`docs/hw/bios.md`).
+//! Emotion Engine (R5900) boot kernel and Stage 1 / Stage 3 syscall handlers,
+//! assembled deterministically from Rust source (`docs/hw/bios.md`).
 //!
 //! Layout inside EE kernel RAM (`0000_0000h`..`000F_FFFFh`, accessed via KSEG0
 //! `8000_0000h`..`800F_FFFFh`):
@@ -8,11 +8,18 @@
 //! - `8000_0100h`: Level-2 Debug vector
 //! - `8000_0180h`: Level-1 Common Exception vector (including `SYSCALL`)
 //! - `8000_0200h`: Level-1 Interrupt vector (`INT0` INTC, `INT1` DMAC, `INT5`)
-//! - `8000_1000h`: Kernel boot entry, exception/syscall dispatch, Stage 1 handlers
+//! - `8000_1000h`: Kernel boot entry, exception/syscall dispatch, Stage 1 & 3 handlers
 //! - `8001_0000h`: In-RAM 256-entry syscall pointer table (1 KB, patchable via `74h`)
-//! - `8001_1000h`: Kernel variables (saved user `$sp`, negative `$ra`, stack/heap,
-//!   `GS_IMR` shadow, VSync callback pointers)
-//! - `8001_FFF0h`: Top of EE kernel stack (grows down toward `8001_2000h`)
+//! - `8001_1000h..8001_17FFh`: Kernel scalar variables, 32 software SIF register slots
+//!   (`8001_1100h..8001_117Fh`), and positive-syscall register save frame (`8001_1400h`)
+//! - `8001_1800h..8001_1FFFh`: Interrupt-context CPU register save frame
+//! - `8001_2000h..8001_2FFFh`: EE SIF1 source-chain descriptor buffer
+//! - `8001_4000h..8001_BFFFh`: Dedicated interrupt handler stack (`top = 8001_BFF0h`)
+//! - `8001_C000h..8001_FFFFh`: Positive-syscall EE kernel stack (`top = 8001_FFF0h`)
+//! - `8002_0000h..8002_7FFFh`: 256 Thread Control Blocks x 128 B (`tid=0` EENULL, `tid=1` main)
+//! - `8002_8000h..8002_83FFh`: 128 per-priority ready queues `{ head: i32, tail: i32 }`
+//! - `8003_0000h..8003_3FFFh`: 256 Semaphores x 64 B
+//! - `8003_4000h..8003_7FFFh`: INTC and DMAC handler tables
 //! - `8008_1FC0h`: Idle thread stub (`EENULL`; `ps2tek`, "BIOS Boot Process")
 //! - `8007_6000h`..`8007_FFFFh` and `8008_2000h`..`8008_2FFFh`: kept free of our
 //!   kernel code and tables for game-installed patches (`docs/hw/bios.md`).
@@ -20,6 +27,11 @@
 //! Every syscall handler is identified by its hex `$v1` number from `ps2tek`
 //! ("BIOS EE Syscalls") and uses our own descriptive Rust names (`ATTRIBUTION.md`).
 
+use crate::ee_threads::{
+    CTX_RA, CTX_V0, EE_DMAC_HEADS_ADDR, EE_DMAC_NODES_ADDR, EE_INTC_HEADS_ADDR, EE_INTC_NODES_ADDR,
+    HNODE_ARG, HNODE_HANDLER, HNODE_NEXT, alloc_stage3_labels, emit_context_switch_helpers,
+    emit_stage3_boot_init, emit_stage3_handlers,
+};
 use crate::mips::{Assembler, Label, cop0, reg};
 
 /// KSEG0 base where the EE kernel image is loaded (`ps2tek`, "BIOS Boot Process").
@@ -30,18 +42,34 @@ pub const EE_KERNEL_ENTRY: u32 = 0x8000_1000;
 pub const EE_SYSCALL_TABLE_ADDR: u32 = 0x8001_0000;
 /// Number of entries in our default syscall table (`00h`..`FFh`).
 pub const EE_SYSCALL_TABLE_LEN: usize = 256;
-/// Kernel state variables base in KSEG0.
+/// Kernel state variables base in KSEG0 (`8001_1000h..8001_17FFh`).
 pub const EE_KERNEL_DATA_ADDR: u32 = 0x8001_1000;
-/// Top of the EE kernel stack used by positive `$v1` syscalls.
+/// 32 software SIF register slots (`8001_1100h..8001_117Fh`, zero-initialized).
+pub const EE_SIF_SREG_ADDR: u32 = 0x8001_1100;
+/// Positive-syscall saved user context frame (`8001_1400h..8001_167Fh`, 640 bytes).
+pub const EE_SYSCALL_FRAME_ADDR: u32 = 0x8001_1400;
+/// Interrupt-context CPU register save frame (`8001_1800h..8001_1A7Fh`, 640 bytes).
+pub const EE_IRQ_FRAME_ADDR: u32 = 0x8001_1800;
+/// Top of the dedicated interrupt handler stack (`8001_4000h..8001_BFFFh`).
+pub const EE_IRQ_STACK_TOP: u32 = 0x8001_BFF0;
+/// Top of the EE kernel stack used by positive `$v1` syscalls (`8001_C000h..8001_FFFFh`).
 pub const EE_KERNEL_STACK_TOP: u32 = 0x8001_FFF0;
 /// Idle thread stub (`EENULL`) physical address (`ps2tek`, "BIOS Boot Process").
 pub const EE_NULL_PHYS: u32 = 0x0008_1FC0;
 
+/// EE `COP0.Status` value after boot: `CU0 | CU1 | CU2 | EDI | EIE | IM_INT0 | IM_INT1 | IE`
+/// (`BEV = DEV = EXL = ERL = 0`) so `EI`/`DI` and INTC/DMAC handlers work immediately.
+pub const EE_BOOT_STATUS: u32 = 0x7003_0C01;
+/// EE `COP0.Status` while running user INTC/DMAC handlers: `EXL = 0, IE = 0, EIE = 0`
+/// so negative syscalls inside handlers can safely use `COP0.EPC` and `ERET` without
+/// allowing nested hardware interrupts.
+const EE_IRQ_HANDLER_STATUS: u32 = 0x7002_0C00;
+
 // Offsets inside `EE_KERNEL_DATA_ADDR` (`0x8001_1000`).
-const DATA_SAVED_USER_SP: i16 = 0x00;
-const DATA_NEG_SAVED_RA: i16 = 0x04;
-const DATA_MAIN_STACK_BASE: i16 = 0x08;
-const DATA_HEAP_END: i16 = 0x0C;
+pub(crate) const DATA_SAVED_USER_SP: i16 = 0x00;
+pub(crate) const DATA_NEG_SAVED_RA: i16 = 0x04;
+pub(crate) const DATA_MAIN_STACK_BASE: i16 = 0x08;
+pub(crate) const DATA_HEAP_END: i16 = 0x0C;
 const DATA_GS_IMR_LO: i16 = 0x10;
 const DATA_GS_IMR_HI: i16 = 0x14;
 const DATA_VSYNC_FLAG_PTR: i16 = 0x18;
@@ -49,6 +77,12 @@ const DATA_VSYNC_CSR_PTR: i16 = 0x1C;
 const DATA_BOOT_DONE: i16 = 0x20;
 const DATA_SIF_DMA_ID: i16 = 0x24;
 const DATA_SIF_LAST_ID: i16 = 0x28;
+pub(crate) const DATA_CUR_TID: i16 = 0x2C;
+pub(crate) const DATA_NEED_RESCHED: i16 = 0x30;
+pub(crate) const DATA_NEXT_HANDLER_ID: i16 = 0x34;
+pub(crate) const DATA_IRQ_RESCHED: i16 = 0x38;
+pub(crate) const DATA_IRQ_DEPTH: i16 = 0x3C;
+pub(crate) const DATA_CONFIG_WORD: i16 = 0x40;
 
 /// Physical address of the 4 KB EE SIF1 source-chain descriptor buffer in EE
 /// kernel RAM (`0001_2000h`..`0001_2FFFh`), used by syscall `77h`.
@@ -66,8 +100,11 @@ const EE_D6_QWC: u32 = 0xB000_C420;
 const EE_D6_TADR: u32 = 0xB000_C430;
 const EE_INTC_STAT: u32 = 0xB000_F000;
 const EE_INTC_MASK: u32 = 0xB000_F010;
+const EE_SIF_MSCOM: u32 = 0xB000_F200;
+const EE_SIF_SMCOM: u32 = 0xB000_F210;
 const EE_SIF_MSFLG: u32 = 0xB000_F220;
 const EE_SIF_SMFLG: u32 = 0xB000_F230;
+const EE_SIF_CTRL: u32 = 0xB000_F240;
 const EE_GS_SMODE2: u32 = 0xB200_0020;
 const EE_GS_CSR: u32 = 0xB200_1000;
 const EE_GS_IMR: u32 = 0xB200_1010;
@@ -134,8 +171,10 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let lbl_interrupt = a.new_label();
     let lbl_entry = a.new_label();
     let lbl_launcher_wait = a.new_label();
+    let lbl_save_context_body = a.new_label();
+    let lbl_restore_context_eret = a.new_label();
 
-    // Syscall handlers (identified by hex `$v1` number from `ps2tek`, "BIOS EE Syscalls").
+    // Stage 1 syscall handlers (identified by hex `$v1` number from `ps2tek`, "BIOS EE Syscalls").
     let lbl_unimpl = a.new_label();
     let lbl_sys_01 = a.new_label();
     let lbl_sys_02 = a.new_label();
@@ -144,9 +183,8 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let lbl_sys_15 = a.new_label();
     let lbl_sys_16 = a.new_label();
     let lbl_sys_17 = a.new_label();
-    let lbl_sys_3c = a.new_label();
-    let lbl_sys_3d = a.new_label();
-    let lbl_sys_3e = a.new_label();
+    let lbl_sys_4a = a.new_label();
+    let lbl_sys_4b = a.new_label();
     let lbl_sys_64 = a.new_label();
     let lbl_sys_70 = a.new_label();
     let lbl_sys_71 = a.new_label();
@@ -155,8 +193,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let lbl_sys_76 = a.new_label();
     let lbl_sys_77 = a.new_label();
     let lbl_sys_78 = a.new_label();
+    let lbl_sys_79 = a.new_label();
+    let lbl_sys_7a = a.new_label();
     let lbl_sys_7b = a.new_label();
     let lbl_sys_7f = a.new_label();
+
+    // Stage 3 syscall & scheduler labels (`10h..13h`, `20h..26h`, `29h..3Ah`,
+    // `3Ch..3Eh`, `40h..46h`).
+    let s3 = alloc_stage3_labels(&mut a);
 
     // ------------------------------------------------------------------------
     // Normal EE exception vectors (`ps2tek`, "EE COP0 Exception Handling").
@@ -192,14 +236,16 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.pad_to_offset(0x1000);
     a.bind(lbl_entry);
 
-    // Clear BEV/DEV/EXL/ERL and enable CU0 | CU1 | CU2 | EDI (0x7002_0000).
+    // Clear BEV/DEV/EXL/ERL and keep interrupts masked during early boot init.
     a.li32(reg::T0, 0x7002_0000);
     a.mtc0(reg::T0, cop0::STATUS);
     a.sync();
 
     // Set up initial EE boot TLB windows (`ps2tek`, "Memory Map",
-    // "EE COP0 Memory Management"). Exact 48-entry retail TLB layout is not
-    // known and will be settled by a TLBR test program (`docs/hw/bios.md`).
+    // "EE COP0 Memory Management"). Scratchpad sits at index 0 per runtime
+    // `SYSCALL 56h(0, 0, 0x70000000, 0x80000007)` observation; exact 48-entry
+    // retail TLB layout beyond this is not known and will be settled by a
+    // TLBR test program (`docs/hw/bios.md`).
     const MASK_16KB: u32 = 0x003;
     const MASK_1MB: u32 = 0x0FF;
     const MASK_4MB: u32 = 0x3FF;
@@ -209,21 +255,28 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     const UCA: u32 = 7;
 
     let tlb_entries: [(u32, u32, u32, u32); 14] = [
-        // 0: 32 MB cached main RAM (0000_0000h..01FF_FFFFh)
+        // 0: 16 KB scratchpad RAM (7000_0000h..7000_3FFFh, EntryLo0.S = 1)
+        (
+            MASK_16KB,
+            0x7000_0000,
+            (1u32 << 31) | entry_lo(0x0000_0000, UNCACHED, true, true, true),
+            entry_lo(0x0000_0000, UNCACHED, false, false, true),
+        ),
+        // 1: 32 MB cached main RAM (0000_0000h..01FF_FFFFh)
         (
             MASK_16MB,
             0x0000_0000,
             entry_lo(0x0000_0000, CACHED, true, true, true),
             entry_lo(0x0100_0000, CACHED, true, true, true),
         ),
-        // 1: 32 MB uncached main RAM (2000_0000h..21FF_FFFFh)
+        // 2: 32 MB uncached main RAM (2000_0000h..21FF_FFFFh)
         (
             MASK_16MB,
             0x2000_0000,
             entry_lo(0x0000_0000, UNCACHED, true, true, true),
             entry_lo(0x0100_0000, UNCACHED, true, true, true),
         ),
-        // 2..=8: 31 MB uncached accelerated main RAM (3010_0000h..31FF_FFFFh)
+        // 3..=9: 31 MB uncached accelerated main RAM (3010_0000h..31FF_FFFFh)
         (
             MASK_1MB,
             0x3000_0000,
@@ -266,40 +319,33 @@ pub fn build_ee_kernel() -> EeKernelBuild {
             entry_lo(0x0180_0000, UCA, true, true, true),
             entry_lo(0x01C0_0000, UCA, true, true, true),
         ),
-        // 9: I/O + VU0/VU1 (1000_0000h..11FF_FFFFh)
+        // 10: I/O + VU0/VU1 (1000_0000h..11FF_FFFFh)
         (
             MASK_16MB,
             0x1000_0000,
             entry_lo(0x1000_0000, UNCACHED, true, true, true),
             entry_lo(0x1100_0000, UNCACHED, true, true, true),
         ),
-        // 10: GS privileged registers (1200_0000h..13FF_FFFFh)
+        // 11: GS privileged registers (1200_0000h..13FF_FFFFh)
         (
             MASK_16MB,
             0x1200_0000,
             entry_lo(0x1200_0000, UNCACHED, true, true, true),
             entry_lo(0x1300_0000, UNCACHED, true, true, true),
         ),
-        // 11: IOP RAM (1C00_0000h..1DFF_FFFFh)
+        // 12: IOP RAM (1C00_0000h..1DFF_FFFFh)
         (
             MASK_16MB,
             0x1C00_0000,
             entry_lo(0x1C00_0000, UNCACHED, true, true, true),
             entry_lo(0x1D00_0000, UNCACHED, true, true, true),
         ),
-        // 12: BIOS ROM window (1E00_0000h..1FFF_FFFFh)
+        // 13: BIOS ROM window (1E00_0000h..1FFF_FFFFh)
         (
             MASK_16MB,
             0x1E00_0000,
             entry_lo(0x1E00_0000, UNCACHED, true, true, true),
             entry_lo(0x1F00_0000, UNCACHED, true, true, true),
-        ),
-        // 13: 16 KB scratchpad RAM (7000_0000h..7000_3FFFh, EntryLo0.S = 1)
-        (
-            MASK_16KB,
-            0x7000_0000,
-            (1u32 << 31) | entry_lo(0x0000_0000, UNCACHED, true, true, true),
-            entry_lo(0x0000_0000, UNCACHED, false, false, true),
         ),
     ];
 
@@ -324,7 +370,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         a.sw(reg::T1, reg::T0, 4);
     }
 
-    // Initialize kernel data block (`EE_KERNEL_DATA_ADDR`).
+    // Initialize kernel scalar data block (`EE_KERNEL_DATA_ADDR`).
     a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
     a.sw(reg::ZERO, reg::T0, DATA_SAVED_USER_SP);
     a.sw(reg::ZERO, reg::T0, DATA_NEG_SAVED_RA);
@@ -339,6 +385,15 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_SIF_DMA_ID);
     a.sw(reg::ZERO, reg::T0, DATA_SIF_LAST_ID);
+    a.sw(reg::T1, reg::T0, DATA_CUR_TID); // main thread tid = 1
+    a.sw(reg::ZERO, reg::T0, DATA_NEED_RESCHED);
+    a.sw(reg::T1, reg::T0, DATA_NEXT_HANDLER_ID); // handler IDs start at 1
+    a.sw(reg::ZERO, reg::T0, DATA_IRQ_RESCHED);
+    a.sw(reg::ZERO, reg::T0, DATA_IRQ_DEPTH);
+    a.sw(reg::ZERO, reg::T0, DATA_CONFIG_WORD);
+
+    // Initialize Stage 3 TCB, ready-queue, semaphore, handler, and SIF SREG tables.
+    emit_stage3_boot_init(&mut a);
 
     // Enable EE DMAC master bit (`D_CTRL.DMAE = 1`) so SIF0/SIF1 transfers work
     // immediately after boot (`ps2tek`, "DMAC I/O").
@@ -374,6 +429,12 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.li32(reg::T1, 1);
     a.sw(reg::T1, reg::T0, DATA_BOOT_DONE);
 
+    // Enable `CU0 | CU1 | CU2 | EDI | EIE | IM_INT0 | IM_INT1 | IE` (`0x7003_0C01`)
+    // now that all kernel tables and vectors are ready.
+    a.li32(reg::T0, EE_BOOT_STATUS);
+    a.mtc0(reg::T0, cop0::STATUS);
+    a.sync();
+
     // Enter minimal ROM launcher idle loop (`rom0:OSDSYS` role).
     a.bind(lbl_launcher_wait);
     a.beq(reg::ZERO, reg::ZERO, lbl_launcher_wait);
@@ -385,6 +446,12 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bind(lbl_tlb_refill);
     a.eret();
     a.nop();
+
+    // ------------------------------------------------------------------------
+    // Full 128-bit context save / restore subroutines shared by `8000_0180h`,
+    // `8000_0200h`, and `reschedule_from_frame`.
+    // ------------------------------------------------------------------------
+    emit_context_switch_helpers(&mut a, lbl_save_context_body, lbl_restore_context_eret);
 
     // ------------------------------------------------------------------------
     // Common Exception dispatcher (`8000_0180h` target; `ps2tek`, "BIOS EE Syscalls").
@@ -409,12 +476,18 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bltz(reg::V1, neg_syscall);
     a.nop();
 
-    // Positive `$v1`: switch to EE kernel stack, save `$ra`, dispatch via table.
+    // Positive `$v1`: save full 128-bit user context into `EE_SYSCALL_FRAME_ADDR`,
+    // switch to `EE_KERNEL_STACK_TOP`, dispatch via syscall table, store `$v0`
+    // into saved frame, and reschedule if `DATA_NEED_RESCHED != 0`.
+    a.li32(reg::K0, EE_SYSCALL_FRAME_ADDR);
+    a.sq(reg::RA, reg::K0, CTX_RA);
+    a.jal(lbl_save_context_body);
+    a.nop();
+
     a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
     a.sw(reg::SP, reg::K0, DATA_SAVED_USER_SP);
+    a.sw(reg::ZERO, reg::K0, DATA_NEED_RESCHED);
     a.li32(reg::SP, EE_KERNEL_STACK_TOP);
-    a.addiu(reg::SP, reg::SP, -16);
-    a.sw(reg::RA, reg::SP, 0);
 
     a.andi(reg::K0, reg::V1, 0xFF);
     a.sll(reg::K0, reg::K0, 2);
@@ -424,10 +497,13 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jalr(reg::RA, reg::K0);
     a.nop();
 
-    a.lw(reg::RA, reg::SP, 0);
-    a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
-    a.lw(reg::SP, reg::K0, DATA_SAVED_USER_SP);
-    a.eret();
+    a.li32(reg::K0, EE_SYSCALL_FRAME_ADDR);
+    a.sq(reg::V0, reg::K0, CTX_V0);
+    a.li32(reg::K1, EE_KERNEL_DATA_ADDR);
+    a.lw(reg::K1, reg::K1, DATA_NEED_RESCHED);
+    a.bne(reg::K1, reg::ZERO, s3.reschedule_from_frame);
+    a.nop();
+    a.j(lbl_restore_context_eret);
     a.nop();
 
     // Negative `$v1`: run on current stack without switching or rescheduling.
@@ -457,41 +533,200 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.nop();
 
     // ------------------------------------------------------------------------
-    // Interrupt dispatcher (`8000_0200h` target): updates VSync pointers set by
-    // syscall `73h` when INTC VBlank-start (bit 2) fires, then acknowledges.
+    // Re-entrant Interrupt dispatcher (`8000_0200h` target):
+    // 1. Early `73h` VSync flag/CSR update on `INTC` cause 2 (`VBlankStart`).
+    // 2. Save full 128-bit context to `EE_IRQ_FRAME_ADDR` (`8001_1800h`) and
+    //    switch `$sp` to `EE_IRQ_STACK_TOP` (`8001_BFF0h`).
+    // 3. Clear `COP0.Status.EXL` while keeping `IE = 0, EIE = 0` so negative
+    //    syscalls (`-34h`, `-43h`, `-77h`) inside handlers can safely use
+    //    `COP0.EPC` and `ERET` back into the handler.
+    // 4. Dispatch `INT0` (INTC) and `INT1` (DMAC) registered handler chains.
+    // 5. Re-set `EXL = 1`, reschedule if an `i*` syscall woke a higher-priority
+    //    thread (or while idling in `EENULL`), otherwise restore and `ERET`.
     // ------------------------------------------------------------------------
     a.bind(lbl_interrupt);
-    let irq_done = a.new_label();
+    let irq_after_vsync = a.new_label();
+    // Fast early `73h` VSync pointer update using only `$k0`/`$k1` so `GS_CSR`
+    // is captured as early as possible on `VBlankStart` (`ps2tek`, 73h).
     a.li32(reg::K0, EE_INTC_STAT);
     a.lw(reg::K1, reg::K0, 0);
-    a.andi(reg::K0, reg::K1, 1 << 2); // EeIrq::VBlankStart (bit 2)
-    a.beq(reg::K0, reg::ZERO, irq_done);
+    a.li32(reg::K0, EE_INTC_MASK);
+    a.lw(reg::K0, reg::K0, 0);
+    a.and(reg::K1, reg::K1, reg::K0);
+    a.andi(reg::K0, reg::K1, 1 << 2);
+    a.beq(reg::K0, reg::ZERO, irq_after_vsync);
     a.nop();
-    // Acknowledge VBlankStart in INTC_STAT (write-1-to-clear).
-    a.li32(reg::K0, EE_INTC_STAT);
-    a.li32(reg::K1, 1 << 2);
-    a.sw(reg::K1, reg::K0, 0);
-
-    // If syscall `73h` registered a non-NULL flag pointer, write 1 to it; if
-    // both flag and CSR pointers are non-NULL, write GS_CSR to `*csr_out`
-    // (`ps2tek`, "BIOS EE Syscalls" 73h).
     a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
     a.lw(reg::K1, reg::K0, DATA_VSYNC_FLAG_PTR);
-    a.beq(reg::K1, reg::ZERO, irq_done);
+    a.beq(reg::K1, reg::ZERO, irq_after_vsync);
     a.nop();
-    // Write 1 using $k0 so user GPRs remain untouched, then reload the kernel data base.
     a.addiu(reg::K0, reg::ZERO, 1);
     a.sw(reg::K0, reg::K1, 0);
     a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
     a.lw(reg::K1, reg::K0, DATA_VSYNC_CSR_PTR);
-    a.beq(reg::K1, reg::ZERO, irq_done);
+    a.beq(reg::K1, reg::ZERO, irq_after_vsync);
     a.nop();
     a.li32(reg::K0, EE_GS_CSR);
     a.lw(reg::K0, reg::K0, 0);
     a.sw(reg::K0, reg::K1, 0);
+    a.bind(irq_after_vsync);
 
-    a.bind(irq_done);
-    a.eret();
+    // Save full 128-bit context into `EE_IRQ_FRAME_ADDR` (user stack untouched).
+    a.li32(reg::K0, EE_IRQ_FRAME_ADDR);
+    a.sq(reg::RA, reg::K0, CTX_RA);
+    a.jal(lbl_save_context_body);
+    a.nop();
+
+    // Switch to dedicated interrupt stack and mark interrupt depth = 1.
+    a.li32(reg::SP, EE_IRQ_STACK_TOP);
+    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.addiu(reg::T1, reg::ZERO, 1);
+    a.sw(reg::T1, reg::T0, DATA_IRQ_DEPTH);
+    a.sw(reg::ZERO, reg::T0, DATA_IRQ_RESCHED);
+
+    // Clear `EXL` while keeping `IE = 0` and `EIE = 0` so negative syscalls
+    // inside user INTC/DMAC handlers can use `COP0.EPC` and `ERET` cleanly.
+    a.li32(reg::T0, EE_IRQ_HANDLER_STATUS);
+    a.mtc0(reg::T0, cop0::STATUS);
+    a.sync();
+
+    // --- INT0: INTC (`INTC_STAT & INTC_MASK`, bits 0..15) ---
+    let int0_done = a.new_label();
+    a.li32(reg::T0, EE_INTC_STAT);
+    a.lw(reg::S0, reg::T0, 0);
+    a.li32(reg::T1, EE_INTC_MASK);
+    a.lw(reg::T2, reg::T1, 0);
+    a.and(reg::S0, reg::S0, reg::T2);
+    a.andi(reg::S0, reg::S0, 0xFFFF);
+    a.beq(reg::S0, reg::ZERO, int0_done);
+    a.nop();
+
+    a.mov(reg::S1, reg::ZERO); // cause = 0..15
+    let int0_loop = a.here();
+    let int0_next = a.new_label();
+    a.addiu(reg::T0, reg::ZERO, 1);
+    a.sllv(reg::T0, reg::T0, reg::S1);
+    a.and(reg::T1, reg::S0, reg::T0);
+    a.beq(reg::T1, reg::ZERO, int0_next);
+    a.nop();
+    // W1C acknowledge bit `$s1` in `INTC_STAT`.
+    a.li32(reg::T1, EE_INTC_STAT);
+    a.sw(reg::T0, reg::T1, 0);
+    // Walk handler chain at `EE_INTC_HEADS_ADDR[$s1]`.
+    a.sll(reg::T0, reg::S1, 2);
+    a.li32(reg::T1, EE_INTC_HEADS_ADDR);
+    a.addu(reg::T0, reg::T1, reg::T0);
+    a.lw(reg::S2, reg::T0, 0); // node_idx
+    let int0_chain = a.here();
+    a.bltz(reg::S2, int0_next);
+    a.nop();
+    a.sll(reg::T0, reg::S2, 5);
+    a.li32(reg::T1, EE_INTC_NODES_ADDR);
+    a.addu(reg::T0, reg::T1, reg::T0);
+    a.lw(reg::S3, reg::T0, HNODE_NEXT);
+    a.lw(reg::T9, reg::T0, HNODE_HANDLER);
+    a.lw(reg::A1, reg::T0, HNODE_ARG);
+    a.mov(reg::A0, reg::S1); // cause
+    a.mov(reg::A2, reg::T9); // handler addr
+    a.addiu(reg::SP, reg::SP, -32);
+    a.sw(reg::S0, reg::SP, 0);
+    a.sw(reg::S1, reg::SP, 4);
+    a.sw(reg::S2, reg::SP, 8);
+    a.sw(reg::S3, reg::SP, 12);
+    a.jalr(reg::RA, reg::T9);
+    a.nop();
+    a.lw(reg::S0, reg::SP, 0);
+    a.lw(reg::S1, reg::SP, 4);
+    a.lw(reg::S2, reg::SP, 8);
+    a.lw(reg::S3, reg::SP, 12);
+    a.addiu(reg::SP, reg::SP, 32);
+    a.beq(reg::V0, reg::ZERO, int0_next); // stop chain if handler returns 0
+    a.nop();
+    a.mov(reg::S2, reg::S3);
+    a.beq(reg::ZERO, reg::ZERO, int0_chain);
+    a.nop();
+
+    a.bind(int0_next);
+    a.addiu(reg::S1, reg::S1, 1);
+    a.addiu(reg::T0, reg::ZERO, 16);
+    a.bne(reg::S1, reg::T0, int0_loop);
+    a.nop();
+    a.bind(int0_done);
+
+    // --- INT1: DMAC (`D_STAT` low 16 bits ANDed with high 16 mask bits) ---
+    let int1_done = a.new_label();
+    a.li32(reg::T0, EE_D_STAT);
+    a.lw(reg::T1, reg::T0, 0);
+    a.srl(reg::T2, reg::T1, 16);
+    a.and(reg::S0, reg::T1, reg::T2);
+    a.andi(reg::S0, reg::S0, 0xFFFF);
+    a.beq(reg::S0, reg::ZERO, int1_done);
+    a.nop();
+
+    a.mov(reg::S1, reg::ZERO); // channel = 0..15
+    let int1_loop = a.here();
+    let int1_next = a.new_label();
+    a.addiu(reg::T0, reg::ZERO, 1);
+    a.sllv(reg::T0, reg::T0, reg::S1);
+    a.and(reg::T1, reg::S0, reg::T0);
+    a.beq(reg::T1, reg::ZERO, int1_next);
+    a.nop();
+    // W1C acknowledge bit `$s1` in `D_STAT` (high 16 mask bits are 0 -> untouched).
+    a.li32(reg::T1, EE_D_STAT);
+    a.sw(reg::T0, reg::T1, 0);
+    // Walk handler chain at `EE_DMAC_HEADS_ADDR[$s1]`.
+    a.sll(reg::T0, reg::S1, 2);
+    a.li32(reg::T1, EE_DMAC_HEADS_ADDR);
+    a.addu(reg::T0, reg::T1, reg::T0);
+    a.lw(reg::S2, reg::T0, 0); // node_idx
+    let int1_chain = a.here();
+    a.bltz(reg::S2, int1_next);
+    a.nop();
+    a.sll(reg::T0, reg::S2, 5);
+    a.li32(reg::T1, EE_DMAC_NODES_ADDR);
+    a.addu(reg::T0, reg::T1, reg::T0);
+    a.lw(reg::S3, reg::T0, HNODE_NEXT);
+    a.lw(reg::T9, reg::T0, HNODE_HANDLER);
+    a.lw(reg::A1, reg::T0, HNODE_ARG);
+    a.mov(reg::A0, reg::S1); // channel
+    a.mov(reg::A2, reg::T9); // handler addr
+    a.addiu(reg::SP, reg::SP, -32);
+    a.sw(reg::S0, reg::SP, 0);
+    a.sw(reg::S1, reg::SP, 4);
+    a.sw(reg::S2, reg::SP, 8);
+    a.sw(reg::S3, reg::SP, 12);
+    a.jalr(reg::RA, reg::T9);
+    a.nop();
+    a.lw(reg::S0, reg::SP, 0);
+    a.lw(reg::S1, reg::SP, 4);
+    a.lw(reg::S2, reg::SP, 8);
+    a.lw(reg::S3, reg::SP, 12);
+    a.addiu(reg::SP, reg::SP, 32);
+    a.beq(reg::V0, reg::ZERO, int1_next); // stop chain if handler returns 0
+    a.nop();
+    a.mov(reg::S2, reg::S3);
+    a.beq(reg::ZERO, reg::ZERO, int1_chain);
+    a.nop();
+
+    a.bind(int1_next);
+    a.addiu(reg::S1, reg::S1, 1);
+    a.addiu(reg::T0, reg::ZERO, 16);
+    a.bne(reg::S1, reg::T0, int1_loop);
+    a.nop();
+    a.bind(int1_done);
+
+    // Interrupt epilogue: leave interrupt depth, re-assert `EXL = 1`, check reschedule.
+    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.sw(reg::ZERO, reg::T0, DATA_IRQ_DEPTH);
+    a.li32(reg::T1, EE_IRQ_HANDLER_STATUS | 0x0002); // EXL = 1
+    a.mtc0(reg::T1, cop0::STATUS);
+    a.sync();
+
+    a.lw(reg::K1, reg::T0, DATA_IRQ_RESCHED);
+    a.li32(reg::K0, EE_IRQ_FRAME_ADDR);
+    a.bne(reg::K1, reg::ZERO, s3.reschedule_from_frame);
+    a.nop();
+    a.j(lbl_restore_context_eret);
     a.nop();
 
     // ------------------------------------------------------------------------
@@ -632,56 +867,41 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jr(reg::RA);
     a.nop();
 
-    // Syscall `3Ch` (Set up main thread stack: `$a0 = gp, $a1 = stack,
-    // $a2 = stack_size, $a3 = args, $t0 = root`; `ps2tek`, "BIOS EE Syscalls" 3Ch).
-    // If `$a1 == -1`, stack base is `RDRAM_END - stack_size` and top is `RDRAM_END`;
-    // otherwise base is `$a1` and top is `$a1 + stack_size`. Returns stack top.
-    a.bind(lbl_sys_3c);
-    let stack_explicit = a.new_label();
-    a.addiu(reg::T1, reg::ZERO, -1);
-    a.bne(reg::A1, reg::T1, stack_explicit);
+    // Syscall `4Ah` (Write 32-bit config word from `*($a0)` into kernel data).
+    // Reflects the runtime 4-call save/write-0x2000/readback/restore trace
+    // (`4Bh(a)` -> `4Ah(b)` -> `4Bh(b)` -> `4Ah(a)`) observed in `ps2autotests`.
+    // Not known: exact hardware semantics of individual config bits.
+    a.bind(lbl_sys_4a);
+    let sys4a_null = a.new_label();
+    a.beq(reg::A0, reg::ZERO, sys4a_null);
     a.nop();
-    a.li32(reg::V0, EE_MAIN_RAM_SIZE);
-    a.subu(reg::T2, reg::V0, reg::A2); // stack base = RDRAM_END - stack_size
-    let stack_store = a.new_label();
-    a.beq(reg::ZERO, reg::ZERO, stack_store);
-    a.nop();
-    a.bind(stack_explicit);
-    a.mov(reg::T2, reg::A1);
-    a.addu(reg::V0, reg::A1, reg::A2);
-    a.bind(stack_store);
+    a.lw(reg::T0, reg::A0, 0);
     a.li32(reg::T1, EE_KERNEL_DATA_ADDR);
-    a.sw(reg::T2, reg::T1, DATA_MAIN_STACK_BASE);
+    a.sw(reg::T0, reg::T1, DATA_CONFIG_WORD);
+    a.mov(reg::V0, reg::ZERO);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(sys4a_null);
+    a.addiu(reg::V0, reg::ZERO, -1);
     a.jr(reg::RA);
     a.nop();
 
-    // Syscall `3Dh` (Set up heap: `$a0 = heap_start, $a1 = heap_size`;
-    // `ps2tek`, "BIOS EE Syscalls" 3Dh). If `$a1 == -1` (or `$a0 == -1`), heap
-    // ends at the main stack base; otherwise at `$a0 + $a1`.
-    a.bind(lbl_sys_3d);
-    let heap_use_stack = a.new_label();
-    a.addiu(reg::T1, reg::ZERO, -1);
-    a.beq(reg::A0, reg::T1, heap_use_stack);
+    // Syscall `4Bh` (Read 32-bit config word from kernel data into `*($a0)`).
+    // Reflects the runtime 4-call save/write-0x2000/readback/restore trace
+    // observed in `ps2autotests`.
+    // Not known: exact hardware semantics of individual config bits.
+    a.bind(lbl_sys_4b);
+    let sys4b_null = a.new_label();
+    a.beq(reg::A0, reg::ZERO, sys4b_null);
     a.nop();
-    a.beq(reg::A1, reg::T1, heap_use_stack);
-    a.nop();
-    a.addu(reg::V0, reg::A0, reg::A1);
-    let heap_store = a.new_label();
-    a.beq(reg::ZERO, reg::ZERO, heap_store);
-    a.nop();
-    a.bind(heap_use_stack);
     a.li32(reg::T1, EE_KERNEL_DATA_ADDR);
-    a.lw(reg::V0, reg::T1, DATA_MAIN_STACK_BASE);
-    a.bind(heap_store);
-    a.li32(reg::T1, EE_KERNEL_DATA_ADDR);
-    a.sw(reg::V0, reg::T1, DATA_HEAP_END);
+    a.lw(reg::T0, reg::T1, DATA_CONFIG_WORD);
+    a.sw(reg::T0, reg::A0, 0);
+    a.mov(reg::V0, reg::ZERO);
     a.jr(reg::RA);
     a.nop();
-
-    // Syscall `3Eh` (Return heap end; `ps2tek`, "BIOS EE Syscalls" 3Eh).
-    a.bind(lbl_sys_3e);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
-    a.lw(reg::V0, reg::T0, DATA_HEAP_END);
+    a.bind(sys4b_null);
+    a.addiu(reg::V0, reg::ZERO, -1);
     a.jr(reg::RA);
     a.nop();
 
@@ -891,15 +1111,16 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.and(reg::T3, reg::T3, reg::T7);
     a.bind(sys77_addr_ok);
 
-    // Mask IOP destination address to 24 bits; set IOP tag IRQ bit 30 on the
-    // final descriptor while keeping END=0 so IOP ch 10 stays armed.
+    // Mask IOP destination address to 24 bits; set both END (bit 31) and IRQ
+    // (bit 30) on the final descriptor so IOP ch 10 stops after draining this
+    // batch and waits for `LOADCORE` to dispatch and re-arm ch 10.
     a.li32(reg::T7, 0x00FF_FFFF);
     a.and(reg::T4, reg::T4, reg::T7);
     a.addiu(reg::T7, reg::ZERO, 1);
     let sys77_not_last_tag = a.new_label();
     a.bne(reg::T1, reg::T7, sys77_not_last_tag);
     a.nop();
-    a.lui(reg::T7, 0x4000);
+    a.lui(reg::T7, 0xC000);
     a.or(reg::T4, reg::T4, reg::T7);
     a.bind(sys77_not_last_tag);
 
@@ -986,6 +1207,139 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jr(reg::RA);
     a.nop();
 
+    // Syscall `79h` (`SifSetReg($a0 = reg, $a1 = val) -> 0`): writes SIF
+    // hardware registers `0x8000_0000..=0x8000_0004` or software SREG slots
+    // `0..32` (`EE_SIF_SREG_ADDR`).
+    // Not known: `0x8000_0001`/`0x8000_0003`/`0x8000_0004` and exact `79h`
+    // return value will be confirmed if any test invokes them.
+    a.bind(lbl_sys_79);
+    a.sll(reg::T1, reg::A0, 0);
+    let s79_chk1 = a.new_label();
+    let s79_chk2 = a.new_label();
+    let s79_chk3 = a.new_label();
+    let s79_chk4 = a.new_label();
+    let s79_sreg = a.new_label();
+    let s79_done = a.new_label();
+    a.li32(reg::T0, 0x8000_0000);
+    a.bne(reg::T1, reg::T0, s79_chk1);
+    a.nop();
+    a.li32(reg::T0, EE_SIF_SMCOM);
+    a.sw(reg::A1, reg::T0, 0);
+    a.beq(reg::ZERO, reg::ZERO, s79_done);
+    a.nop();
+    a.bind(s79_chk1);
+    a.li32(reg::T0, 0x8000_0001);
+    a.bne(reg::T1, reg::T0, s79_chk2);
+    a.nop();
+    a.li32(reg::T0, EE_SIF_MSCOM);
+    a.sw(reg::A1, reg::T0, 0);
+    a.beq(reg::ZERO, reg::ZERO, s79_done);
+    a.nop();
+    a.bind(s79_chk2);
+    a.li32(reg::T0, 0x8000_0002);
+    a.bne(reg::T1, reg::T0, s79_chk3);
+    a.nop();
+    a.li32(reg::T0, EE_SIF_SMFLG);
+    a.sw(reg::A1, reg::T0, 0);
+    a.beq(reg::ZERO, reg::ZERO, s79_done);
+    a.nop();
+    a.bind(s79_chk3);
+    a.li32(reg::T0, 0x8000_0003);
+    a.bne(reg::T1, reg::T0, s79_chk4);
+    a.nop();
+    a.li32(reg::T0, EE_SIF_MSFLG);
+    a.sw(reg::A1, reg::T0, 0);
+    a.beq(reg::ZERO, reg::ZERO, s79_done);
+    a.nop();
+    a.bind(s79_chk4);
+    a.li32(reg::T0, 0x8000_0004);
+    a.bne(reg::T1, reg::T0, s79_sreg);
+    a.nop();
+    a.li32(reg::T0, EE_SIF_CTRL);
+    a.sw(reg::A1, reg::T0, 0);
+    a.beq(reg::ZERO, reg::ZERO, s79_done);
+    a.nop();
+    a.bind(s79_sreg);
+    a.sltiu(reg::T0, reg::T1, 32);
+    a.beq(reg::T0, reg::ZERO, s79_done);
+    a.nop();
+    a.sll(reg::T0, reg::T1, 2);
+    a.li32(reg::T2, EE_SIF_SREG_ADDR);
+    a.addu(reg::T2, reg::T2, reg::T0);
+    a.sw(reg::A1, reg::T2, 0);
+    a.bind(s79_done);
+    a.mov(reg::V0, reg::ZERO);
+    a.jr(reg::RA);
+    a.nop();
+
+    // Syscall `7Ah` (`SifGetReg($a0 = reg) -> u32`): reads SIF hardware
+    // registers `0x8000_0000..=0x8000_0004` or software SREG slots `0..32`
+    // (`EE_SIF_SREG_ADDR`). Runtime `ps2autotests` traces observed `0x8000_0000`
+    // -> `SMCOM` (`1000_F210h`) and `0x8000_0002` -> `SMFLG` (`1000_F230h`).
+    // Not known: `0x8000_0001`/`0x8000_0003`/`0x8000_0004` will be confirmed
+    // if any test invokes them.
+    a.bind(lbl_sys_7a);
+    a.sll(reg::T1, reg::A0, 0);
+    let s7a_chk1 = a.new_label();
+    let s7a_chk2 = a.new_label();
+    let s7a_chk3 = a.new_label();
+    let s7a_chk4 = a.new_label();
+    let s7a_sreg = a.new_label();
+    let s7a_zero = a.new_label();
+    a.li32(reg::T0, 0x8000_0000);
+    a.bne(reg::T1, reg::T0, s7a_chk1);
+    a.nop();
+    a.li32(reg::T0, EE_SIF_SMCOM);
+    a.lw(reg::V0, reg::T0, 0);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(s7a_chk1);
+    a.li32(reg::T0, 0x8000_0001);
+    a.bne(reg::T1, reg::T0, s7a_chk2);
+    a.nop();
+    a.li32(reg::T0, EE_SIF_MSCOM);
+    a.lw(reg::V0, reg::T0, 0);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(s7a_chk2);
+    a.li32(reg::T0, 0x8000_0002);
+    a.bne(reg::T1, reg::T0, s7a_chk3);
+    a.nop();
+    a.li32(reg::T0, EE_SIF_SMFLG);
+    a.lw(reg::V0, reg::T0, 0);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(s7a_chk3);
+    a.li32(reg::T0, 0x8000_0003);
+    a.bne(reg::T1, reg::T0, s7a_chk4);
+    a.nop();
+    a.li32(reg::T0, EE_SIF_MSFLG);
+    a.lw(reg::V0, reg::T0, 0);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(s7a_chk4);
+    a.li32(reg::T0, 0x8000_0004);
+    a.bne(reg::T1, reg::T0, s7a_sreg);
+    a.nop();
+    a.li32(reg::T0, EE_SIF_CTRL);
+    a.lw(reg::V0, reg::T0, 0);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(s7a_sreg);
+    a.sltiu(reg::T0, reg::T1, 32);
+    a.beq(reg::T0, reg::ZERO, s7a_zero);
+    a.nop();
+    a.sll(reg::T0, reg::T1, 2);
+    a.li32(reg::T2, EE_SIF_SREG_ADDR);
+    a.addu(reg::T2, reg::T2, reg::T0);
+    a.lw(reg::V0, reg::T2, 0);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(s7a_zero);
+    a.mov(reg::V0, reg::ZERO);
+    a.jr(reg::RA);
+    a.nop();
+
     // Syscall `7Fh` (Return EE main RAM size in bytes: 32 MB; `ps2tek`,
     // "BIOS EE Syscalls" 7Fh).
     a.bind(lbl_sys_7f);
@@ -994,21 +1348,64 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.nop();
 
     // ------------------------------------------------------------------------
+    // Stage 3 INTC/DMAC handler, thread, semaphore, and scheduler emitters.
+    // ------------------------------------------------------------------------
+    emit_stage3_handlers(&mut a, &s3, lbl_restore_context_eret, lbl_launcher_wait);
+
+    // ------------------------------------------------------------------------
     // Now all handler labels are bound: emit `lbl_init_table` to populate the
     // 256-entry syscall table at `EE_SYSCALL_TABLE_ADDR` at boot time.
     // ------------------------------------------------------------------------
     let unimpl_addr = a.label_addr(lbl_unimpl).expect("lbl_unimpl bound");
-    let installed: [(usize, Label); 20] = [
+    let installed: &[(usize, Label)] = &[
         (0x01, lbl_sys_01),
         (0x02, lbl_sys_02),
         (0x04, lbl_sys_04),
+        (0x10, s3.sys_10),
+        (0x11, s3.sys_11),
+        (0x12, s3.sys_12),
+        (0x13, s3.sys_13),
         (0x14, lbl_sys_14),
         (0x15, lbl_sys_15),
         (0x16, lbl_sys_16),
         (0x17, lbl_sys_17),
-        (0x3C, lbl_sys_3c),
-        (0x3D, lbl_sys_3d),
-        (0x3E, lbl_sys_3e),
+        (0x20, s3.sys_20),
+        (0x21, s3.sys_21),
+        (0x22, s3.sys_22),
+        (0x23, s3.sys_23),
+        (0x24, s3.sys_24),
+        (0x25, s3.sys_25),
+        (0x26, s3.sys_26),
+        (0x29, s3.sys_29),
+        (0x2A, s3.sys_2a),
+        (0x2B, s3.sys_2b),
+        (0x2C, s3.sys_2c),
+        (0x2D, s3.sys_2d),
+        (0x2E, s3.sys_2e),
+        (0x2F, s3.sys_2f),
+        (0x30, s3.sys_30),
+        (0x31, s3.sys_30),
+        (0x32, s3.sys_32),
+        (0x33, s3.sys_33),
+        (0x34, s3.sys_34),
+        (0x35, s3.sys_35),
+        (0x36, s3.sys_35),
+        (0x37, s3.sys_37),
+        (0x38, s3.sys_37),
+        (0x39, s3.sys_39),
+        (0x3A, s3.sys_3a),
+        (0x3C, s3.sys_3c),
+        (0x3D, s3.sys_3d),
+        (0x3E, s3.sys_3e),
+        (0x40, s3.sys_40),
+        (0x41, s3.sys_41),
+        (0x42, s3.sys_42),
+        (0x43, s3.sys_43),
+        (0x44, s3.sys_44),
+        (0x45, s3.sys_45),
+        (0x46, s3.sys_45),
+        (0x4A, lbl_sys_4a),
+        (0x4B, lbl_sys_4b),
         (0x64, lbl_sys_64),
         (0x70, lbl_sys_70),
         (0x71, lbl_sys_71),
@@ -1017,11 +1414,13 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         (0x76, lbl_sys_76),
         (0x77, lbl_sys_77),
         (0x78, lbl_sys_78),
+        (0x79, lbl_sys_79),
+        (0x7A, lbl_sys_7a),
         (0x7B, lbl_sys_7b),
         (0x7F, lbl_sys_7f),
     ];
     let mut syscall_table = [unimpl_addr; EE_SYSCALL_TABLE_LEN];
-    for &(num, lbl) in &installed {
+    for &(num, lbl) in installed {
         syscall_table[num] = a.label_addr(lbl).expect("syscall label bound");
     }
 
@@ -1036,7 +1435,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.nop();
 
     a.li32(reg::T0, EE_SYSCALL_TABLE_ADDR);
-    for &(num, _) in &installed {
+    for &(num, _) in installed {
         let addr = syscall_table[num];
         a.li32(reg::T2, addr);
         a.sw(reg::T2, reg::T0, (num * 4) as i16);
