@@ -1,6 +1,6 @@
 # The BIOS
 
-`ps2-bios` is our own PlayStation 2 firmware: the boot path, the Emotion Engine (EE) kernel and syscalls, the I/O processor (IOP) kernel and dynamic module loader, SIF command and RPC services, and the `rom0:` modules that games load and call. **Design only; no code is written yet.** Implementation begins after this design is reviewed, one finding per call ([Roadmap](../../ROADMAP.md), milestone 4).
+`ps2-bios` is our own PlayStation 2 firmware: the boot path, the Emotion Engine (EE) kernel and syscalls, the I/O processor (IOP) kernel and dynamic module loader, SIF command and RPC services, and the `rom0:` modules that games load and call. **Stage 1 implemented:** deterministic 4 MB `ROMDIR` ROM built from Rust source, shared `BFC00000h` EE/IOP boot path with SIF boot sync, EE exception/syscall dispatch, 18 Stage 1 EE syscalls, canonical `SYSTEM.CNF` parser, and `apps/ps2emu-dev --features firmware` (`Watched` + `compare`). Remaining EE/IOP kernel calls, IRX `LOADCORE`/`MODLOAD`, and `rom0:` SIF RPC modules are added one finding per call ([Roadmap](../../ROADMAP.md), milestone 4).
 
 It rests on public documentation and on what games and test programs are seen to do at the boundary ([`ATTRIBUTION.md`](../../ATTRIBUTION.md#what-the-bios-rests-on)). `ps2tek` (pinned in [the hardware index](README.md), under [its caveat](../../ATTRIBUTION.md#a-caveat-about-ps2tek)) is used only for facts at the boundary: what games and game-loaded modules call, pass, and observe, and never as a description of the original's code. Because EE syscalls dispatch by `$v1` number and IOP modules link by numeric export index rather than symbol strings, and `ps2tek` notes that its function names come from unstripped game modules or are made up (for example in `DMACMAN`), our code identifies calls by hex number and our own names; literal strings are used only where the boundary matches them directly (`ROMDIR` entry names, `IOMAN` device names, and IOP export-table names). The original BIOS is watched only at its boundary on an owner's machine through forge's `forge-firmware`, behind a developer switch that is off by default; it is never disassembled, and no dump name, hash, path, or byte goes into this repository. Everything not settled by public documentation is marked **not known**, with what will settle it.
 
@@ -216,7 +216,7 @@ Other system RPC servers listed in `ps2tek` (`SDRDRV` `80000701h`, `MTAPMAN` `80
 
 ## Watching the original at the boundary (`forge-firmware`)
 
-To verify and grow `ps2-bios` against an owner's own dump without ever reading or disassembling it, `apps/ps2emu-dev` (once created in milestone 2/5) will implement forge's [`forge-firmware`](https://github.com/emuforge/forge/tree/main/crates/forge-firmware) boundary watcher, following [the harness's firmware guide](https://github.com/emuforge/harness/blob/main/guides/firmware.md).
+To verify and grow `ps2-bios` against an owner's own dump without ever reading or disassembling it, `apps/ps2emu-dev` implements forge's [`forge-firmware`](https://github.com/emuforge/forge/tree/main/crates/forge-firmware) boundary watcher behind `--features firmware` (off by default), following [the harness's firmware guide](https://github.com/emuforge/harness/blob/main/guides/firmware.md).
 
 ### Feature gate and dump rules
 
@@ -231,8 +231,8 @@ To verify and grow `ps2-bios` against an owner's own dump without ever reading o
 | `in_firmware(addr)` | True for ROM (`1FC00000h` to `1FFFFFFFh` and KSEG0/KSEG1 aliases `9FC00000h`, `BFC00000h`) and EE kernel RAM (`00000000h` to `000FFFFFh` and aliases `20000000h`, `80000000h`, `A0000000h`), **excluding** addresses written by the game (such as patch code at `80076000h` or `00082000h`). On the IOP, tracks the load ranges of `IOPBOOT`, core IOP kernel modules, and `rom0:`-loaded modules, excluding game-loaded IRXs |
 | `entered(from)` | Fires when the EE steps from `!in_firmware(from)` into a `SYSCALL` (`pc == 80000180h`, `Cause.ExcCode == 08h`) or a default kernel interrupt handler (`80000200h`, excluding game-installed handlers). Encodes the signed syscall number in `$v1` into `Call::entry` (`0x8000_0000` with the low 16 bits set to `v1 as u16`) with `Options::digits = 8` so each syscall is tracked and reported separately |
 | `sp()` and dead-stack masking | `forge-firmware` tracks `lowest_sp = lowest_sp.min(machine.sp())` and skips `[lowest_sp, call.back)` in `ram` (`stack: true`). Because positive EE syscalls switch `$sp` to an EE kernel stack in `00000000h` to `000FFFFFh` (below `ram.base = 00100000h`), `Watched::sp()` keeps reporting the last user-RAM `$sp` whenever `$sp` points into kernel RAM, so `lowest_sp` never drops below `00100000h` and never falsely hides real user-RAM writes |
-| Return detection (`change-shared` proposal) | `forge-firmware`'s `run_call` currently checks `!in_firmware(pc) && sp() >= call.back`. That handles non-rescheduling syscalls (with `call.back = user_sp`), but a rescheduling syscall (`22h`, `32h`, `44h`) can `ERET` to another thread with a lower `$sp`, and kernel dispatch can enter a game-registered interrupt callback while still in handler context. Before implementing `compare`, we will propose a default method `fn returned(&self, call: &Call) -> bool` on `Watched` in `forge-firmware` (defaulting to the current check) so PS2 can check `!in_firmware(pc) && !Status.EXL && !Status.ERL` (and not inside a kernel-invoked game callback) while keeping `call.back = user_sp` for dead-stack masking |
-| `registers` / `take_registers` | Low 64 bits of EE GPRs `$at` to `$ra` (`bytes: 8`; paired `*_hi` entries if upper 64 bits change), `HI`/`LO`/`HI1`/`LO1` (`bytes: 8`), `SA` (`bytes: 4`), `COP0.Status` (masked via `compared` to documented bits), and `COP1` FPRs/`FCR31`. Excludes free-running `COP0.Count` and `COP0.Random` |
+| Return detection (`Watched::returned`) | `forge-firmware`'s `Watched::returned(&self, call: &Call) -> bool` defaults to `!in_firmware(pc) && sp() >= call.back`. Because a rescheduling syscall (`22h`, `32h`, `44h`) can `ERET` to another thread with a lower `$sp`, and kernel dispatch can enter a game-registered interrupt callback while still in handler context, `Ps2Watched` overrides `returned` to check `!in_firmware(pc) && !Status.EXL && !Status.ERL` while keeping `call.back = user_sp` for dead-stack masking |
+| `registers` / `take_registers` | Low 64 bits of EE GPRs `$at` to `$ra` (`bytes: 8`; paired `*_hi` entries if upper 64 bits change), `HI`/`LO`/`HI1`/`LO1` (`bytes: 8`), `SA` (`bytes: 4`), `COP0.Status` (masked via `compared` to documented bits), and `COP1` `FCR31` (Stage 1 compares `fcr31`; full `COP1` FPR comparison is deferred to Stage 2). Excludes free-running `COP0.Count` and `COP0.Random` |
 | `memories` / `take_memory` | `ram`: EE user RAM `00100000h` to `01FFFFFFh` (`followed: true`, `stack: true`); EE kernel RAM `00000000h` to `000FFFFFh` is never exposed or compared. `spr`: 16 KB scratchpad (`followed: true`). Hardware snapshots (`gs_priv`, `dmac`, `intc`, `timers`, `sif`, `followed: false`), plus game-owned IOP RAM ranges only (never IOP kernel or `rom0:` code/data). The 4 MB ROM is held read-only behind `Arc<[u8]>` so cloning the machine for each call never copies ROM |
 | `note_writes` / `take_writes` | Records ordered EE I/O port writes; 64-bit and 128-bit I/O writes (such as GS privileged registers at `12000000h`) are split into consecutive little-endian 32-bit `Write` entries (`bytes: 4`) so `Write::value: u32` never truncates them |
 | `note_reads`, `take_reads`, `take_other_reads`, `firmware_byte` | Uses a disjoint 32-bit address space in `firmware_byte(u32)`: `0x0000_0000..=0x003F_FFFF` for 4 MB ROM offsets, `0x1000_0000..=0x100F_FFFF` for EE kernel RAM offsets (excluding game patches), and `0x2000_0000..=0x201F_FFFF` for IOP kernel and `rom0:` module RAM offsets. `take_reads` records EE data reads; `take_other_reads` records IOP and DMA reads so values crossing SIF into EE RAM are masked without falsely tripping `Options::bulk` |
@@ -247,22 +247,43 @@ Because the PS2 runs a stateful kernel in RAM on both CPUs:
 
 ### Record for every implemented call
 
-Each call added to `ps2-bios` after design approval carries a finding in its code comment, commit, and this page:
+Each call added to `ps2-bios` carries a finding in its code comment, commit, and this page:
 
 - What the call does at the boundary.
 - How it was found: the test program or game, the state or moment, the command run, and what differed before and matched after.
 - What remains a guess, and what test or game would settle it.
 - Which tests or games were re-run after the change.
 
+#### Stage 1 implemented calls (boot and core EE syscalls)
+
+Verified end-to-end on real R5900 and R3000A execution via `cargo test --workspace --locked` (`ps2emu_core::tests::ps2_bios_boots_ee_and_iop_to_sif_sync_and_launcher` and `ps2_bios_stage1_ee_syscalls_work_end_to_end`) and `cargo test -p ps2emu-dev --features firmware`:
+
+| Call | Boundary behavior implemented | Finding / test | Still a guess (settled by) |
+|---|---|---|---|
+| Boot (`BFC00000h`) | Shared `RESET` checks `COP0.PRId >= 59h` (EE) vs `< 59h` (IOP); EE copies kernel to `80000000h`, clears `BEV`/`DEV`/`ERL`, installs boot TLB and `EENULL` (`00081FC0h`), syncs SIF `MSFLG`/`SMFLG`; IOP installs `00000040h`/`00000080h` stubs, clears `BEV`, sets `SMFLG` `70000h` | `ps2tek` "BIOS Boot Process"; `ps2_bios_boots_ee_and_iop_to_sif_sync_and_launcher` | Exact 48-entry retail boot TLB layout and `MCH_DRD` handshake (`TLBR` test and boundary run) |
+| `01h` | Resets `INTC_MASK`/`INTC_STAT` always; resets DMAC `D_CTRL`/`D_STAT` when bit 0 is set | `ps2tek` "BIOS EE Syscalls"; `ps2_bios_stage1_ee_syscalls_work_end_to_end` | Reset register writes for VU/VIF/GIF/IPU bits 1 to 6 (boundary run) |
+| `02h` | Writes `GS_SMODE2` (`12000020h`) `INT` and `FFMD` bits from `(interlaced, display_mode, frame)` | `ps2tek` "BIOS EE Syscalls", "GS Privileged Registers"; `ps2_bios_stage1_ee_syscalls_work_end_to_end` | Exact `PMODE`/`SMODE1`/`SYNCH` writes (boundary run) |
+| `04h`, `7Bh` | Enters minimal ROM launcher wait loop (`rom0:OSDSYS` role) | `ps2tek` "BIOS EE Syscalls" | Argument forwarding when disc/ELF launcher grows |
+| `14h`, `15h` | Enables or disables bit `$a0` in `INTC_MASK` (`1000F010h`), returning `1` if changed else `0` | `ps2tek` "BIOS EE Syscalls", "EE Interrupt Controller (INTC)"; `ps2_bios_stage1_ee_syscalls_work_end_to_end` | Behaviour for out-of-range `$a0` (boundary run) |
+| `16h`, `17h` | Enables or disables mask bit `16 + $a0` in `D_STAT` (`1000E010h`), returning `1` if changed else `0` | `ps2tek` "BIOS EE Syscalls", "DMAC Interrupts"; `ps2_bios_stage1_ee_syscalls_work_end_to_end` | Behaviour for out-of-range `$a0` (boundary run) |
+| `3Ch` | Computes main stack top (`stack == -1` uses `RDRAM_END - stack_size` base, else `stack + stack_size`) and stores stack base | `ps2tek` "BIOS EE Syscalls"; `ps2_bios_stage1_ee_syscalls_work_end_to_end` | Exact `$v0` return when `stack == -1` and thread-block side effects (`ps2autotests` and boundary run) |
+| `3Dh`, `3Eh` | Sets heap end (`-1` uses main stack base, else `heap + size`) and returns stored heap end | `ps2tek` "BIOS EE Syscalls"; `ps2_bios_stage1_ee_syscalls_work_end_to_end` | Interaction with non-main threads (`ps2autotests` and boundary run) |
+| `64h` | Runs R5900 `CACHE` `DXWBIN` (mode `0`), `DXIN` (mode `1`), `IXIN` (mode `2`), or both (other) | `ps2tek` "BIOS EE Syscalls", TX79 Rev. 2.0 `CACHE`; `ps2_bios_stage1_ee_syscalls_work_end_to_end` | Exact cycle timing (hardware test) |
+| `70h`, `71h` | Reads tracked `GS_IMR` and writes 64-bit `GS_IMR` (`12001010h`), returning previous value | `ps2tek` "BIOS EE Syscalls"; `ps2_bios_stage1_ee_syscalls_work_end_to_end` | Boot default `GS_IMR` value (boundary run) |
+| `73h` | Stores VSync flag and CSR pointers updated by default `80000200h` VBlankStart interrupt path | `ps2tek` "BIOS EE Syscalls"; `ps2_bios_stage1_ee_syscalls_work_end_to_end` | Multiple-handler ordering once `10h` INTC queue is added |
+| `74h` | Patches `syscall_table[$a0 * 4]` with `$a1` without bounds check | `ps2tek` "BIOS EE Syscalls", "BIOS EE Patches"; `ps2_bios_stage1_ee_syscalls_work_end_to_end` | Exact table base offset to Timer 3 slot `12Ch` (boundary run) |
+| `78h` | Arms SIF0 destination chain (`D5_QWC = 0`, `D5_CHCR = 184h`) | `ps2tek` "BIOS EE Syscalls", "SIF DMA"; `ps2_bios_stage1_ee_syscalls_work_end_to_end` | Side effects when channel 5 is already active (boundary run) |
+| `7Fh` | Returns EE main RAM size `02000000h` (32 MB); also verified via negative `-7Fh` interrupt-context dispatch and `forge-firmware` end-to-end mock-ROM boot `compare` | `ps2tek` "BIOS EE Syscalls"; `ps2_bios_stage1_ee_syscalls_work_end_to_end` and `watched_compare_boots_mock_rom_hides_rom_and_iop_bytes_and_splits_64bit_io_writes` | None for standard 32 MB retail hardware |
+
 ## Interfaces needed from other crates
 
-No breaking change to `ps2-types` is required for this design. As other crates are built, `ps2-bios` and `ps2emu-dev --features firmware` will rely on:
+No breaking change to `ps2-types` is required. Stage 1 wires:
 
-- `ps2-bus` holding the 4 MB ROM image produced by `ps2-bios` at `Region::Rom` (`1FC00000h`), with `ps2-iop` reading the same ROM slice.
-- `ps2-ee` and `ps2-iop` providing zero-cost generic or trait observer hooks for PC, data-read, and I/O-write observation (for example, an `#[inline]` observer trait defaulting to a zero-sized no-op type, or bus-trait wrapping inside `apps/ps2emu-dev`). The `firmware` Cargo feature lives strictly on `apps/ps2emu-dev` and never on `ps2-ee`, `ps2-iop`, `ps2-bus`, `ps2-bios`, or `ps2emu-core`, so the standard build stays untouched.
-- `ps2-cdvd` (`forge-disc`) providing sector reads for disc boot and `CDVDMAN`.
-- Adding the public System V ABI / ELF32 and MIPS psABI specifications to `ATTRIBUTION.md` (through the Lead) before implementing ELF and IRX relocation in EE syscall `06h` and `MODLOAD`.
-- Adding the default `Watched::returned(&self, call: &Call) -> bool` hook to `forge-firmware` (`change-shared`) when implementing `apps/ps2emu-dev --features firmware`.
+- `ps2-bus` holding the 4 MB ROM image produced by `ps2-bios` behind read-only `Arc<[u8]>` at `Region::Rom` (`1FC00000h`), with `ps2-iop` reading the same ROM slice.
+- `ps2-ee::StepObserver` (defaulting to zero-sized `NoopObserver`), `ps2-iop::IopPeripherals::on_data_read` (default no-op), and `ps2emu-core::MachineObserver` for zero-cost PC, data-read, and I/O-write observation. The `firmware` Cargo feature lives strictly on `apps/ps2emu-dev` and never on `ps2-ee`, `ps2-iop`, `ps2-bus`, `ps2-bios`, or `ps2emu-core`, so the standard build stays untouched.
+- `forge-firmware` default `Watched::returned(&self, call: &Call) -> bool` hook (`change-shared`, in local `forge` branch).
+- `ATTRIBUTION.md` updated with the public *System V ABI: MIPS RISC Processor Supplement* (3rd Edition, 1996) alongside the TIS ELF32 specification before `MODLOAD` relocation code lands.
+- Next stages will also use `ps2-cdvd` (`forge-disc`) sector reads for disc boot and `CDVDMAN`.
 
 ## Not known yet
 
@@ -275,7 +296,7 @@ Every item below is unsettled in our allowed sources and stays marked as not kno
 - **`FILEIO` vs `IOPHEAP` server IDs (`80000001h` vs `80000003h`):** `ps2tek` contradicts itself between "SIF RPC Basics"/"SIF RPC System Servers" and "BIOS IOP FILEIO". Settled by binding both servers in a test or boundary run.
 - **SIF RPC request and reply wire formats** for `LOADFILE`, `FILEIO`/`IOPHEAP`, `CDVDFSV`, `MCSERV`, and `PADMAN` (the last two are `(todo)` in `ps2tek`, and `ps2tek` notes newer disc `LOADFILE`, `FILEIO`, and `CDVDFSV` modules change their interfaces). Settled one call at a time by tests and `forge-firmware` runs.
 - **IOP `THREADMAN` scheduling algorithm, exact 8-byte export-table name strings (beyond `"intrman"` and `"timrman"`), `export_table.mode`, and IOP module parameter structs** (`ThreadInfo`, `EventParam`, `SemaParam`, `MbxParam`, `FPoolParam`, `VPoolParam`, `SysClock`, `IODevice`, `IOStat`, `Sio2Transfer`, `sceCdRMode`, `sceCdlFILE`, `sceSdBatch`, `sceMcTblGetDir`). Settled by `ps2autotests` IOP tests and boundary runs.
-- **IRX relocatable ELF header and relocation types.** Settled by public ELF32/MIPS psABI specifications (once approved in `ATTRIBUTION.md`) and test IRXs built outside the repository with `ps2sdk`.
+- **IRX relocatable ELF header and relocation types.** Settled by the public ELF32 and MIPS psABI specifications (already listed in [`ATTRIBUTION.md`](../../ATTRIBUTION.md)) and test IRXs built outside the repository with `ps2sdk`.
 - **`ROMDIR` padding for non-16-byte-aligned files, end-of-directory rule, `EXTINFO` record format, and `ROMVER` 16-byte format.** Settled by inspecting `IOPRP` images, test builds, and boundary runs.
 - **`SYSTEM.CNF` key/value syntax for PS2 discs.** Settled by inspecting an owner's discs or an approved public reference.
 - **`SSBUSC`, `EECONF`, `INTRMANP`, `TIMEMANP`, and `DMACMAN` `DPCR3` (`12h`/`13h`).** Marked as needing research or undocumented in `ps2tek`; settled by tests and boundary runs.

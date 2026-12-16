@@ -5,6 +5,9 @@
 //! uses (`docs/development.md`).
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "firmware")]
+mod compare;
+
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
@@ -75,6 +78,12 @@ struct Options {
     regs: bool,
     dump_addr: Option<DumpRange>,
     kputchar: bool,
+    #[cfg(feature = "firmware")]
+    firmware: Option<String>,
+    #[cfg(feature = "firmware")]
+    detail: usize,
+    #[cfg(feature = "firmware")]
+    only: Option<u32>,
 }
 
 impl Options {
@@ -158,6 +167,12 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         regs: false,
         dump_addr: None,
         kputchar: false,
+        #[cfg(feature = "firmware")]
+        firmware: None,
+        #[cfg(feature = "firmware")]
+        detail: 0,
+        #[cfg(feature = "firmware")]
+        only: None,
     };
 
     let mut i = 0;
@@ -207,6 +222,20 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 opts.dump_addr = Some(parse_dump_range(raw)?);
             }
             "--kputchar" => opts.kputchar = true,
+            #[cfg(feature = "firmware")]
+            "--firmware" => {
+                opts.firmware = Some(next_arg(rest, &mut i, "--firmware")?.to_owned());
+            }
+            #[cfg(feature = "firmware")]
+            "--detail" => {
+                let raw = next_arg(rest, &mut i, "--detail")?;
+                opts.detail = raw.parse().map_err(|_| format!("--detail {raw}?"))?;
+            }
+            #[cfg(feature = "firmware")]
+            "--only" => {
+                let raw = next_arg(rest, &mut i, "--only")?;
+                opts.only = Some(parse_hex_u32(raw)?);
+            }
             other => return Err(format!("unknown option `{other}`")),
         }
         i += 1;
@@ -436,7 +465,32 @@ fn dispatch(opts: &Options, elf_bytes: &[u8]) -> Result<(), String> {
     let settings = opts.settings();
     let frames = opts.effective_frames();
 
+    // Standard-build invariant (`guides/firmware.md`, `docs/hw/bios.md`):
+    // measured commands refuse to start when `--features firmware` is enabled.
+    #[cfg(feature = "firmware")]
+    if matches!(opts.command.as_str(), "run" | "verify" | "core" | "reload") {
+        return Err(
+            "measured commands (run, verify, core, reload) refuse to run in a --features firmware build"
+                .into(),
+        );
+    }
+
     match opts.command.as_str() {
+        #[cfg(feature = "firmware")]
+        "compare" => {
+            let fw_path =
+                opts.firmware.as_deref().ok_or("--firmware PATH is needed for compare")?;
+            let report = compare::run_compare(
+                elf_bytes,
+                settings,
+                opts.sp,
+                fw_path,
+                frames,
+                opts.detail,
+                opts.only,
+            )?;
+            print!("{report}");
+        }
         "info" => {
             let image = elf::parse(elf_bytes).map_err(|e| format!("refused: {e}"))?;
             println!(
@@ -698,6 +752,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "firmware"))]
     fn dispatch_run_until_pc_reaches_main_loop_and_fails_when_unreachable() {
         let (elf, main_loop) = make_store_and_loop_elf(0x0010_0000);
         let ok_opts = Options {
@@ -740,5 +795,17 @@ mod tests {
         assert_eq!(spr, "0x70000000: 00 00 00 00\n");
 
         assert!(format_memory_dump(&machine, DumpRange { addr: 0x1FC0_0000, len: 4 }).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "firmware")]
+    fn measured_commands_refuse_to_run_when_firmware_feature_is_enabled() {
+        let elf = make_spin_elf(0x0010_0000);
+        for cmd in ["run", "verify", "core", "reload"] {
+            let args: Vec<String> = [cmd, "test.elf"].into_iter().map(String::from).collect();
+            let opts = parse_args(&args).expect("parses");
+            let err = dispatch(&opts, &elf).unwrap_err();
+            assert!(err.contains("refuse to run"), "unexpected error for {cmd}: {err}");
+        }
     }
 }

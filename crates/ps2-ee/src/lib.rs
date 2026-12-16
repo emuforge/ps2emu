@@ -35,6 +35,8 @@ use crate::cop0::Cop0;
 use crate::cop1::Cop1;
 use crate::reg::Reg128;
 
+pub use exec::{NoopObserver, StepObserver};
+
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"EE  ";
 /// The savestate section's version.

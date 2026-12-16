@@ -23,14 +23,15 @@ Every part has its crate, its shared interfaces (`ps2-types`) and its savestate 
 | Serial I/O 2 (DualShock 2, 8 MB memory card, multitap scaffold) | `ps2-sio2` | Implemented (register map, 2 KB FIFOs, IOP DMA ch 11/12, DualShock/DualShock 2 commands, 8 MB PS2 flash memory card commands and superblock excluding flash from savestates; multitap subcommands and MagicGate `F0h` XOR not known; unit tests verified) |
 | Image Processing Unit (bitstream FIFO, `BCLR`/`FDEC`/`SETIQ`/`SETVQ`/`CSC`/`PACK`/`SETTH`) | `ps2-ipu` | Partially implemented (control/BP/TOP registers, 8-quadword FIFOs, DMA ch 3/4, `BCLR`/`FDEC`/`SCD`/`SETIQ`/`SETVQ`/`CSC`/`PACK`/`SETTH`; MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decode tables set `ECD` pending full H.262 decode; unit tests verified) |
 | Core scheduler, ELF sideloader, frame clock, subsystem wiring and savestates | `ps2emu-core` | Implemented (one `Deadline` EE loop, NTSC/PAL `FrameClock`, ELF32 MIPS sideloader, EE DMAC and IOP peripheral routing across all Milestone 3 crates, VIF/VU/GIF/GS pipeline pumping, atomic 13-section save/load, picture readout and sound drain; unit and cross-subsystem integration tests verified) |
-| Built-in BIOS (`ps2-bios`) | `ps2-bios` | Boundary design written (`docs/hw/bios.md`); Stage 1 implementation is Milestone 4 |
+| Built-in BIOS (`ps2-bios`) | `ps2-bios` | Stage 1 implemented (MIPS assembler, deterministic 4 MB `ROMDIR`/`EXTINFO`/`ROMVER` image, `SYSTEM.CNF` parser, shared `BFC00000h` reset vector, EE/IOP boot and SIF sync, 18 Stage 1 EE syscalls, IOP exception stubs; unit and dual-CPU boot tests verified; Stage 2/3 IOP kernel, `LOADCORE`/IRX loader, SIF RPC and `rom0:` modules pending; `docs/hw/bios.md`) |
 
 ## The app
 
 - `apps/ps2emu-dev`: headless ELF32 sideloader and developer CLI implementing `run` (with
   `--frames`, `--until-pc` / `--stop-pc`, `--max-cycles` / `--cycles`, `--regs`, `--dump-addr`,
-  `--kputchar`, `us` and `ram` JSON), `verify`, `core` (with `--headless`), `reload` and `info`
-  ([Development](development.md)).
+  `--kputchar`, `us` and `ram` JSON), `verify`, `core` (with `--headless`), `reload`, `info`, and
+  the opt-in `--features firmware` `compare` boundary watch (off by default; refuses measured
+  commands when enabled; [Development](development.md)).
 - `apps/ps2emu`, `apps/ps2emu-core` (`forge-c`) and `apps/ps2emu-lab` are not built yet.
 
 ## Commandments not kept yet
@@ -40,9 +41,9 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 | | Missing |
 |---|---|
-| 1 to 5 | `apps/ps2emu` and `apps/ps2emu-core` (`forge-c`), `ps2-bios`, button mapping, menu and settings |
+| 1 to 5 | `apps/ps2emu` and `apps/ps2emu-core` (`forge-c`), `ps2-bios` Stages 2 and 3 (IOP kernel, IRX loader, SIF RPC, `rom0:` modules), button mapping, menu and settings |
 | 6 | external memory card file persistence and unload/reload through `forge-c` (savestate versioning, layout pins, and flash exclusion from savestates are in place) |
-| 7 to 9 | `ps2-bios`, remaining SPU2 voice synthesis and IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding, `apps/ps2emu-lab`, external test suites (`$PS2_TESTS`), and speed standard |
+| 7 to 9 | `ps2-bios` Stages 2 and 3, remaining SPU2 voice synthesis and IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding, `apps/ps2emu-lab`, external test suites (`$PS2_TESTS`), and speed standard |
 | 10 | nothing is missing yet: `ATTRIBUTION.md` names each source as it is used |
 
 ## Known gaps and guesses

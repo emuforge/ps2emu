@@ -17,6 +17,8 @@
 pub mod elf;
 pub mod frame;
 
+use std::sync::Arc;
+
 use forge_state::{StateIo, state_struct};
 use ps2_bus::DmaPeers;
 use ps2_ee::cop0::{Cop0, TlbEntry, status};
@@ -32,6 +34,10 @@ use ps2_types::sched::{NEVER, Timed};
 
 pub use elf::{ElfError, LoadedElf};
 pub use frame::{FrameClock, RunSummary, Settings, StopReason, VideoStandard};
+pub use ps2_ee::StepObserver;
+pub use ps2_ee::cop0::status as ee_status;
+/// Size of IOP main RAM in bytes (2 MB; `ps2tek`, "Memory Map").
+pub const IOP_RAM_LEN: usize = ps2_iop::RAM_LEN;
 
 /// Default initial EE stack pointer (`$sp`, `$29`) when sideloading an ELF
 /// without a BIOS: top of the 32 MB EE main RAM, 16-byte aligned.
@@ -248,24 +254,38 @@ impl DmaPeers for MachineDmaPeers<'_> {
     }
 }
 
+/// Zero-cost observer for single-stepping [`Machine::step_ee_observed`].
+///
+/// The standard build never instantiates a custom observer; developer tools
+/// (such as `apps/ps2emu-dev --features firmware`) implement this trait to
+/// capture EE/IOP data reads and EE I/O port writes without adding any Cargo
+/// feature to core crates (`docs/hw/bios.md`).
+pub trait MachineObserver: StepObserver {
+    /// Called when the IOP CPU reads `bytes` of data (never instruction
+    /// fetches) from IOP RAM or BIOS ROM at physical `phys_addr`.
+    #[inline(always)]
+    fn on_iop_data_read(&mut self, _phys_addr: u32, _bytes: u8) {}
+}
+
 /// Internal IOP peripheral router wiring `ps2-iop`'s external MMIO, BIOS ROM,
 /// and DMA channels to the machine's SIF, CDVD, SPU2, SIO2, and shared ROM.
-struct MachineIopPeripherals<'a> {
+struct MachineIopPeripherals<'a, 'b> {
     rom: &'a [u8],
     sif: &'a mut ps2_sif::Sif,
     cdvd: &'a mut ps2_cdvd::Cdvd,
     spu2: &'a mut ps2_spu2::Spu2,
     sio2: &'a mut ps2_sio2::Sio2,
+    on_read: Option<&'a mut (dyn FnMut(u32, u8) + 'b)>,
 }
 
-impl MachineIopPeripherals<'_> {
+impl MachineIopPeripherals<'_, '_> {
     const SIF_END: u32 = ps2_sif::IOP_BASE + 0x100;
     const CDVD_END: u32 = ps2_cdvd::BASE + 0x15;
     const SIO2_END: u32 = ps2_sio2::BASE + 0x84;
     const SPU2_END: u32 = ps2_spu2::BASE + 0x800;
 }
 
-impl IopPeripherals for MachineIopPeripherals<'_> {
+impl IopPeripherals for MachineIopPeripherals<'_, '_> {
     fn read_rom8(&mut self, offset: u32) -> u8 {
         self.rom.get(offset as usize).copied().unwrap_or(0)
     }
@@ -399,6 +419,13 @@ impl IopPeripherals for MachineIopPeripherals<'_> {
             IopChannel::Sio2In => self.sio2.dma_in().end(now),
             IopChannel::Sio2Out => self.sio2.dma_out().end(now),
             _ => {}
+        }
+    }
+
+    #[inline(always)]
+    fn on_data_read(&mut self, phys_addr: u32, bytes: u8) {
+        if let Some(cb) = self.on_read.as_deref_mut() {
+            cb(phys_addr, bytes);
         }
     }
 }
@@ -698,6 +725,7 @@ impl BusView<'_> {
                 cdvd: self.cdvd,
                 spu2: self.spu2,
                 sio2: self.sio2,
+                on_read: None,
             };
             self.iop.catch_up_with(now, &mut periph);
             self.forward_iop_irqs();
@@ -900,6 +928,7 @@ impl BusView<'_> {
                     cdvd: self.cdvd,
                     spu2: self.spu2,
                     sio2: self.sio2,
+                    on_read: None,
                 };
                 let mut dev = self.iop.ram_device_with(&mut periph);
                 device_read_bytes::<N, _>(&mut dev, offset, now)
@@ -1054,6 +1083,7 @@ impl BusView<'_> {
                     cdvd: self.cdvd,
                     spu2: self.spu2,
                     sio2: self.sio2,
+                    on_read: None,
                 };
                 let mut dev = self.iop.ram_device_with(&mut periph);
                 device_write_bytes::<N, _>(&mut dev, offset, bytes, now)
@@ -1137,6 +1167,9 @@ impl Machine {
         iop.pal = pal;
         iop.ram.fill(power_on.ram_fill);
 
+        let mut bus = ps2_bus::Bus::new(power_on.ram_fill, pal);
+        bus.set_rom_shared(ps2_bios::build_rom());
+
         let mut m = Self {
             now: 0,
             slice_cycles: DEFAULT_PROCESSOR_SLICE,
@@ -1147,7 +1180,7 @@ impl Machine {
             frame_clock: FrameClock::new(VideoStandard::from_pal(pal)),
             headless: false,
             ee: ps2_ee::Ee::new(),
-            bus: ps2_bus::Bus::new(power_on.ram_fill, pal),
+            bus,
             vus,
             vifs: ps2_vif::Vifs::new(),
             gif: ps2_gif::Gif::new(),
@@ -1519,12 +1552,13 @@ impl Machine {
         self.deadline.earlier(self.sio2.next_event());
     }
 
-    /// Internal catch-up helper shared by due-only and catch-up-all paths.
-    fn catch_up_inner<'a>(
+    /// Internal catch-up helper shared by due-only, observed, and catch-up-all paths.
+    fn catch_up_inner<'a, 'b>(
         &mut self,
         now: Cycle,
         force_all: bool,
         mut external_peers: Option<&mut (dyn DmaPeers + 'a)>,
+        on_iop_read: Option<&mut (dyn FnMut(u32, u8) + 'b)>,
     ) {
         if force_all || self.frame_clock.next_event() <= now {
             self.catch_up_frame_clock(now);
@@ -1637,6 +1671,7 @@ impl Machine {
                 cdvd: &mut self.cdvd,
                 spu2: &mut self.spu2,
                 sio2: &mut self.sio2,
+                on_read: on_iop_read,
             };
             self.iop.catch_up_with(now, &mut periph);
         }
@@ -1680,17 +1715,55 @@ impl Machine {
         self.refresh_deadline();
     }
 
+    /// Installs an already-allocated read-only 4 MB BIOS ROM image into the
+    /// bus without copying.
+    pub fn install_bios_rom(&mut self, rom: Arc<[u8]>) {
+        self.bus.set_rom_shared(rom);
+    }
+
+    /// Overlays our built-in `ps2-bios` EE kernel code, exception vectors, and
+    /// syscall table onto EE kernel RAM (`0000_0000h`..`000F_FFFFh`), skipping
+    /// any physical `[start, end)` ranges in `preserve_ranges`.
+    pub fn install_builtin_ee_kernel(&mut self, preserve_ranges: &[(u32, u32)]) {
+        let bios = ps2_bios::build();
+        self.bus.set_rom_shared(Arc::clone(&bios.rom));
+        ps2_bios::overlay_ee_kernel(&mut self.bus.ram, &bios, preserve_ranges);
+    }
+
+    /// Executes one Emotion Engine instruction (or takes a pending EE
+    /// interrupt) while notifying `observer` of EE physical data reads/writes
+    /// and IOP data reads. Returns `(cycles_spent, interrupt_taken)`.
+    pub fn step_ee_observed<O: MachineObserver>(&mut self, observer: &mut O) -> (Cycle, bool) {
+        self.ee.at = self.now;
+        let (cycles, irq_taken) = {
+            let (ee, mut view) = self.split_ee();
+            ee.cop0.set_int0(view.int0_asserted());
+            ee.cop0.set_int1(view.int1_asserted());
+            ee.cop0.cpcond0 = view.cpcond0();
+            let irq = ee.cop0.interrupt_pending();
+            let c = ee.step_observed(&mut view, observer).max(1);
+            (c, irq)
+        };
+        self.now = self.now.saturating_add(cycles);
+        self.ee.at = self.now;
+        if self.deadline.reached(self.now) {
+            let mut on_read = |phys: u32, bytes: u8| observer.on_iop_data_read(phys, bytes);
+            self.catch_up_inner(self.now, false, None, Some(&mut on_read));
+        }
+        (cycles, irq_taken)
+    }
+
     /// Catches up every part whose next event has come at `self.now`, in the
     /// order of [`SECTIONS`], using the machine's own hardware DMA peers, then
     /// gathers the earliest next event again.
     pub fn catch_up_due(&mut self) {
-        self.catch_up_inner(self.now, false, None);
+        self.catch_up_inner(self.now, false, None, None);
     }
 
     /// Catches up every due part at `self.now` using `peers` for external EE
     /// DMA channels, in the order of [`SECTIONS`], then refreshes the deadline.
     pub fn catch_up_due_with_peers(&mut self, peers: &mut dyn DmaPeers) {
-        self.catch_up_inner(self.now, false, Some(peers));
+        self.catch_up_inner(self.now, false, Some(peers), None);
     }
 
     /// Catches up every part unconditionally to `to` in [`SECTIONS`] order
@@ -1698,14 +1771,14 @@ impl Machine {
     /// own hardware DMA peers and refreshes the deadline.
     pub fn catch_up_all(&mut self, to: Cycle) {
         self.now = self.now.max(to);
-        self.catch_up_inner(self.now, true, None);
+        self.catch_up_inner(self.now, true, None, None);
     }
 
     /// Catches up every part unconditionally to `to` using `peers` for external
     /// EE DMA channels, in [`SECTIONS`] order, and refreshes the deadline.
     pub fn catch_up_all_with_peers(&mut self, to: Cycle, peers: &mut dyn DmaPeers) {
         self.now = self.now.max(to);
-        self.catch_up_inner(self.now, true, Some(peers));
+        self.catch_up_inner(self.now, true, Some(peers), None);
     }
 
     /// Splits `self.ee` from a [`BusView`] borrowing the rest of the machine.
@@ -1940,7 +2013,7 @@ impl Machine {
         self.sync_ee_signals();
         self.refresh_deadline();
         if self.deadline.reached(self.now) {
-            self.catch_up_inner(self.now, false, external_peers.as_deref_mut());
+            self.catch_up_inner(self.now, false, external_peers.as_deref_mut(), None);
         }
         if target_pc == Some(self.ee.pc) {
             return RunSummary {
@@ -1974,7 +2047,7 @@ impl Machine {
                 self.now = self.now.saturating_add(cycles);
                 self.ee.at = self.now;
                 if self.deadline.reached(self.now) {
-                    self.catch_up_inner(self.now, false, external_peers.as_deref_mut());
+                    self.catch_up_inner(self.now, false, external_peers.as_deref_mut(), None);
                 }
                 if target_pc == Some(self.ee.pc) {
                     return RunSummary {
@@ -2629,7 +2702,7 @@ mod tests {
             beq(0, 0, -1),   // spin
             0,               // delay slot nop
         ]);
-        m.bus.rom[..iop_prog.len()].copy_from_slice(&iop_prog);
+        m.bus.load_rom(&iop_prog);
 
         // EE writes MSCOM = 0x1234_5678 at cycle 0.
         m.write32(0x1000_F200, 0x1234_5678, 0);
@@ -2695,5 +2768,265 @@ mod tests {
         let mut audio = [0i16; 16];
         let samples = m.drain_sound(&mut audio);
         assert!(samples >= 4, "expected at least 2 stereo sample frames, got {samples}");
+    }
+
+    #[test]
+    fn ps2_bios_boots_ee_and_iop_to_sif_sync_and_launcher() {
+        let bios = ps2_bios::build();
+        let mut m = Machine::new(PowerOn::default(), false);
+        assert_eq!(m.ee.pc, ps2_bios::RESET_VECTOR);
+
+        // Run both EE (R5900) and IOP (R3000A) from BFC0_0000h through SIF
+        // boot synchronization into the minimal launcher wait loop.
+        let summary = m.run_until_pc(bios.ee_kernel.launcher_wait_addr, 1, Some(50_000));
+        assert_eq!(
+            summary.stop,
+            StopReason::ReachedPc,
+            "EE should reach launcher wait PC (stopped at 0x{:08X})",
+            summary.pc
+        );
+        assert_eq!(m.ee.cop0.status & (status::BEV | status::DEV | status::ERL | status::EXL), 0);
+
+        // Verify SIF boot flags set by EE (`MSFLG`) and IOP (`SMFLG`).
+        let (msflg, _) = m.read32(0x1000_F220, m.now);
+        let (smflg, _) = m.read32(0x1000_F230, m.now);
+        assert_eq!(msflg & 0x0003_0000, 0x0003_0000, "EE MSFLG = 0x{msflg:08X}");
+        assert_eq!(smflg & 0x0007_0000, 0x0007_0000, "IOP SMFLG = 0x{smflg:08X}");
+
+        // Verify EENULL idle stub at 0008_1FC0h and reserved patch regions untouched.
+        let (null_word, _) = m.read32(ps2_bios::ee_kernel::EE_NULL_PHYS, m.now);
+        assert_eq!(null_word, 0x1000_FFFF);
+        assert_eq!(m.bus.ram[0x0007_6000], 0);
+        assert_eq!(m.bus.ram[0x0008_2000], 0);
+
+        // Verify IOP cleared BEV and installed RAM exception vectors.
+        assert_eq!(m.iop.cpu.cop0.sr & (1 << 22), 0);
+        assert_eq!(m.iop.read_ram32(0x0040), 0x401A_7000);
+        assert_eq!(m.iop.read_ram32(0x0080), 0x401A_7000);
+    }
+
+    #[test]
+    fn ps2_bios_stage1_ee_syscalls_work_end_to_end() {
+        use ps2_bios::mips::{Assembler, reg};
+
+        let mut m = Machine::new(PowerOn::default(), false);
+        let entry = 0x0010_0000u32;
+        let out_base = 0x0020_0000u32;
+        let vsync_flag_addr = 0x0020_0100u32;
+        let vsync_csr_addr = 0x0020_0104u32;
+        let custom_handler_addr = 0x0010_1000u32;
+
+        // Custom patched syscall handler at 0x0010_1000: returns 0x1337.
+        let mut custom = Assembler::new(custom_handler_addr);
+        custom.li32(reg::V0, 0x1337);
+        custom.jr(reg::RA);
+        custom.nop();
+        let custom_bytes = custom.finish();
+
+        // Main R5900 test program calling Stage 1 syscalls and storing results.
+        let mut p = Assembler::new(entry);
+        p.li32(reg::S0, out_base);
+
+        // 1. Syscall 7Fh (GetMemorySize -> 0x0200_0000)
+        p.addiu(reg::V1, reg::ZERO, 0x7F);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x00);
+
+        // 2. Negative syscall -7Fh (interrupt-context dispatch preserves $sp)
+        p.mov(reg::S1, reg::SP);
+        p.addiu(reg::V1, reg::ZERO, -0x7F);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x04);
+        p.subu(reg::T0, reg::SP, reg::S1);
+        p.sw(reg::T0, reg::S0, 0x08);
+
+        // 3. Syscall 3Ch (stack=-1, size=0x10000 -> 0x0200_0000), 3Dh (heap=-1 -> 0x01FF_0000), 3Eh
+        p.addiu(reg::A1, reg::ZERO, -1);
+        p.li32(reg::A2, 0x0001_0000);
+        p.addiu(reg::V1, reg::ZERO, 0x3C);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x0C);
+
+        p.addiu(reg::A0, reg::ZERO, -1);
+        p.addiu(reg::A1, reg::ZERO, -1);
+        p.addiu(reg::V1, reg::ZERO, 0x3D);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x10);
+
+        p.addiu(reg::V1, reg::ZERO, 0x3E);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x14);
+
+        // 4. Syscalls 14h / 15h (INTC mask enable/disable + idempotent 0 return)
+        p.addiu(reg::A0, reg::ZERO, 2); // VBlankStart
+        p.addiu(reg::V1, reg::ZERO, 0x14);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x18); // 1 (changed)
+        p.addiu(reg::A0, reg::ZERO, 2);
+        p.addiu(reg::V1, reg::ZERO, 0x14);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x1C); // 0 (already enabled)
+        p.addiu(reg::A0, reg::ZERO, 2);
+        p.addiu(reg::V1, reg::ZERO, 0x15);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x20); // 1 (changed back)
+
+        // 5. Syscalls 16h / 17h (DMAC D_STAT mask enable/disable)
+        p.addiu(reg::A0, reg::ZERO, 5); // SIF0
+        p.addiu(reg::V1, reg::ZERO, 0x16);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x24); // 1
+        p.addiu(reg::A0, reg::ZERO, 5);
+        p.addiu(reg::V1, reg::ZERO, 0x17);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x28); // 1
+
+        // 6. Syscalls 70h / 71h (GS_IMR get/put) and 02h (GS SMODE2)
+        p.li32(reg::A0, 0x0000_0F00);
+        p.addiu(reg::V1, reg::ZERO, 0x71);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x2C); // previous IMR = 0
+        p.addiu(reg::V1, reg::ZERO, 0x70);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x30); // current IMR = 0xF00
+
+        p.addiu(reg::A0, reg::ZERO, 1); // interlaced = 1
+        p.addiu(reg::A1, reg::ZERO, 2); // NTSC
+        p.addiu(reg::A2, reg::ZERO, 1); // frame = 1
+        p.addiu(reg::V1, reg::ZERO, 0x02);
+        p.syscall();
+
+        // 7. Syscall 78h (arm SIF0 chain: D5_QWC=0, D5_CHCR=0x184)
+        p.addiu(reg::V1, reg::ZERO, 0x78);
+        p.syscall();
+
+        // 8. Syscall 64h (FlushCache modes 0, 1, 2, 3)
+        for mode in 0..=3i16 {
+            p.addiu(reg::A0, reg::ZERO, mode);
+            p.addiu(reg::V1, reg::ZERO, 0x64);
+            p.syscall();
+        }
+
+        // 9. Syscall 74h (patch syscall 5Ah -> custom_handler_addr) & call 5Ah
+        p.addiu(reg::A0, reg::ZERO, 0x5A);
+        p.li32(reg::A1, custom_handler_addr);
+        p.addiu(reg::V1, reg::ZERO, 0x74);
+        p.syscall();
+        p.addiu(reg::V1, reg::ZERO, 0x5A);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x34); // 0x1337
+
+        // 10. Unimplemented syscall 55h returns -1
+        p.addiu(reg::V1, reg::ZERO, 0x55);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, 0x38); // 0xFFFF_FFFF
+
+        // 11. Syscall 01h (reset INTC + DMAC)
+        p.addiu(reg::A0, reg::ZERO, 1);
+        p.addiu(reg::V1, reg::ZERO, 0x01);
+        p.syscall();
+
+        // 12. Syscall 73h (register VSync flag & CSR pointers) + enable VBlankStart IRQ
+        p.li32(reg::A0, vsync_flag_addr);
+        p.li32(reg::A1, vsync_csr_addr);
+        p.addiu(reg::V1, reg::ZERO, 0x73);
+        p.syscall();
+        p.addiu(reg::A0, reg::ZERO, 2);
+        p.addiu(reg::V1, reg::ZERO, 0x14);
+        p.syscall();
+
+        let done_pc = p.current_addr();
+        let done_lbl = p.here();
+        p.beq(reg::ZERO, reg::ZERO, done_lbl);
+        p.nop();
+        let prog_bytes = p.finish();
+
+        // Boot/install kernel, load our test program into user RAM, and run it.
+        m.iop_active = false;
+        m.install_builtin_ee_kernel(&[]);
+        install_sideload_tlb(&mut m.ee.cop0);
+        m.ee.cop0.status = status::CU0 | status::CU1 | status::CU2 | status::EDI;
+        m.ee.pc = entry;
+        m.ee.next_pc = entry + 4;
+        m.ee.gpr[29].set_lo_u64(0x01FF_FF00);
+        m.bus.ram[entry as usize..entry as usize + prog_bytes.len()].copy_from_slice(&prog_bytes);
+        m.bus.ram[custom_handler_addr as usize..custom_handler_addr as usize + custom_bytes.len()]
+            .copy_from_slice(&custom_bytes);
+
+        let summary = m.run_until_pc(done_pc, 1, Some(100_000));
+        assert_eq!(summary.stop, StopReason::ReachedPc, "stopped at 0x{:08X}", summary.pc);
+
+        let rd = |m: &mut Machine, off: u32| m.read32(out_base + off, m.now).0;
+        assert_eq!(rd(&mut m, 0x00), 0x0200_0000); // 7Fh
+        assert_eq!(rd(&mut m, 0x04), 0x0200_0000); // -7Fh
+        assert_eq!(rd(&mut m, 0x08), 0); // $sp unchanged
+        assert_eq!(rd(&mut m, 0x0C), 0x0200_0000); // 3Ch
+        assert_eq!(rd(&mut m, 0x10), 0x01FF_0000); // 3Dh
+        assert_eq!(rd(&mut m, 0x14), 0x01FF_0000); // 3Eh
+        assert_eq!(rd(&mut m, 0x18), 1); // 14h first enable
+        assert_eq!(rd(&mut m, 0x1C), 0); // 14h already enabled
+        assert_eq!(rd(&mut m, 0x20), 1); // 15h disable
+        assert_eq!(rd(&mut m, 0x24), 1); // 16h enable
+        assert_eq!(rd(&mut m, 0x28), 1); // 17h disable
+        assert_eq!(rd(&mut m, 0x2C), 0); // 71h previous GS_IMR
+        assert_eq!(rd(&mut m, 0x30), 0x0000_0F00); // 70h current GS_IMR
+        assert_eq!(rd(&mut m, 0x34), 0x1337); // 74h patched 5Ah
+        assert_eq!(rd(&mut m, 0x38), 0xFFFF_FFFF); // unimplemented 55h
+
+        // Hardware side effects of 02h and 78h.
+        assert_eq!(m.read64(0x1200_0020, m.now).0 & 0b11, 0b11);
+        assert_eq!(m.bus.channels[5].chcr, 0x0184);
+        assert_eq!(m.bus.channels[5].qwc, 0);
+
+        // Enable EE INT0 interrupts and raise VBlankStart to exercise 8000_0200h + 73h.
+        m.ee.cop0.status |= status::IM_INT0 | status::EIE | status::IE;
+        m.bus.intc_stat |= 1 << 2;
+        m.run_ee_until(m.now + 200);
+        assert_eq!(m.read32(vsync_flag_addr, m.now).0, 1);
+    }
+
+    #[test]
+    fn step_ee_observed_records_data_reads_writes_and_excludes_fetches() {
+        use ps2_bios::mips::{Assembler, reg};
+
+        #[derive(Default)]
+        struct Log {
+            reads: Vec<(u32, u8)>,
+            writes: Vec<(u32, u128, u8)>,
+        }
+        impl ps2_ee::StepObserver for Log {
+            fn on_data_read(&mut self, phys: u32, bytes: u8) {
+                self.reads.push((phys, bytes));
+            }
+            fn on_data_write(&mut self, phys: u32, value: u128, bytes: u8) {
+                self.writes.push((phys, value, bytes));
+            }
+        }
+        impl MachineObserver for Log {}
+
+        let mut m = Machine::new(PowerOn::default(), false);
+        m.iop_active = false;
+        let entry = 0x0010_0000u32;
+        let mut p = Assembler::new(entry);
+        // Read word from ROM offset 0 (physical 0x1FC0_0000), write 64-bit to GS_IMR (0x1200_1010).
+        p.li32(reg::T0, 0xBFC0_0000);
+        p.lw(reg::T1, reg::T0, 0);
+        p.li32(reg::T2, 0xB200_1010);
+        p.li32(reg::T3, 0x0000_0A00);
+        p.sd(reg::T3, reg::T2, 0);
+        let bytes = p.finish();
+
+        install_sideload_tlb(&mut m.ee.cop0);
+        m.ee.cop0.status = status::CU0 | status::CU1 | status::CU2 | status::EDI;
+        m.ee.pc = entry;
+        m.ee.next_pc = entry + 4;
+        m.bus.ram[entry as usize..entry as usize + bytes.len()].copy_from_slice(&bytes);
+
+        let mut log = Log::default();
+        for _ in 0..8 {
+            let _ = m.step_ee_observed(&mut log);
+        }
+        assert_eq!(log.reads, vec![(0x1FC0_0000, 4)], "only data read recorded, never fetches");
+        assert_eq!(log.writes, vec![(0x1200_1010, 0x0000_0A00, 8)]);
     }
 }
