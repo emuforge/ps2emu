@@ -122,6 +122,11 @@ pub trait IopPeripherals {
     /// Writes a 32-bit external MMIO register at physical address `phys_addr`.
     fn write32(&mut self, _phys_addr: u32, _value: u32, _now: Cycle) {}
 
+    /// Zero-cost hook notified when the IOP CPU reads `bytes` of data (never
+    /// instruction fetches) from IOP RAM or BIOS ROM at `phys_addr`.
+    #[inline(always)]
+    fn on_data_read(&mut self, _phys_addr: u32, _bytes: u8) {}
+
     /// Polls whether the DMA peer on `channel` is asserting DREQ at `now`.
     fn dma_dreq(&mut self, _channel: IopChannel, _now: Cycle) -> bool {
         false
@@ -752,9 +757,11 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
 
     fn read8(&mut self, phys_addr: u32) -> u8 {
         if phys_addr < RAM_LEN as u32 {
+            self.periph.on_data_read(phys_addr, 1);
             return self.ram_read8(phys_addr);
         }
         if self.is_bios_rom(phys_addr) {
+            self.periph.on_data_read(phys_addr, 1);
             return self.periph.read_rom8(phys_addr - ROM_BASE);
         }
         if let Some(reg) = decode_internal(phys_addr) {
@@ -767,9 +774,11 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
 
     fn read16(&mut self, phys_addr: u32) -> u16 {
         if phys_addr < RAM_LEN as u32 {
+            self.periph.on_data_read(phys_addr, 2);
             return self.ram_read16(phys_addr);
         }
         if self.is_bios_rom(phys_addr) {
+            self.periph.on_data_read(phys_addr, 2);
             return self.periph.read_rom16(phys_addr - ROM_BASE);
         }
         if let Some(reg) = decode_internal(phys_addr) {
@@ -782,9 +791,11 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
 
     fn read32(&mut self, phys_addr: u32) -> u32 {
         if phys_addr < RAM_LEN as u32 {
+            self.periph.on_data_read(phys_addr, 4);
             return self.ram_read32(phys_addr);
         }
         if self.is_bios_rom(phys_addr) {
+            self.periph.on_data_read(phys_addr, 4);
             return self.periph.read_rom32(phys_addr - ROM_BASE);
         }
         if let Some(reg) = decode_internal(phys_addr) {

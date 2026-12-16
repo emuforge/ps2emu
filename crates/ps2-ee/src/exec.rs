@@ -15,13 +15,111 @@
 //! - COP2 usability checks (`Status.CU2`) with a clean hook for VU0 macro mode
 
 use ps2_types::Cycle;
-use ps2_types::bus::{Cost, EeBus};
+use ps2_types::bus::{Cost, Device, EeBus};
 use ps2_types::sched::{Deadline, Timed};
 
 use crate::Ee;
 use crate::cop0::{AccessKind, CacheMode, ExcCode, Level1Kind, Translation, status};
 use crate::cop1;
 use crate::decode::{Word, op, regimm, special};
+
+/// Zero-cost generic hook for observing EE physical data reads and writes
+/// during [`Ee::step_observed`] (never invoked on instruction fetches or
+/// instruction-cache refills).
+///
+/// The standard build uses [`NoopObserver`], whose `#[inline(always)]` methods
+/// optimize away completely.
+pub trait StepObserver {
+    /// Called when an EE data load reads `bytes` bytes at physical `phys`.
+    #[inline(always)]
+    fn on_data_read(&mut self, _phys: u32, _bytes: u8) {}
+
+    /// Called when an EE data store writes `bytes` bytes of little-endian
+    /// `value` at physical `phys`.
+    #[inline(always)]
+    fn on_data_write(&mut self, _phys: u32, _value: u128, _bytes: u8) {}
+}
+
+/// Zero-sized default [`StepObserver`] used by [`Ee::step`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopObserver;
+
+impl StepObserver for NoopObserver {}
+
+trait InternalBus: EeBus {
+    #[inline(always)]
+    fn note_data_read(&mut self, _phys: u32, _bytes: u8) {}
+
+    #[inline(always)]
+    fn note_data_write(&mut self, _phys: u32, _value: u128, _bytes: u8) {}
+}
+
+struct WithObserver<'a, B, O> {
+    bus: &'a mut B,
+    obs: &'a mut O,
+}
+
+impl<B: EeBus, O: StepObserver> Device for WithObserver<'_, B, O> {
+    #[inline(always)]
+    fn read8(&mut self, offset: u32, now: Cycle) -> (u8, Cost) {
+        self.bus.read8(offset, now)
+    }
+    #[inline(always)]
+    fn read16(&mut self, offset: u32, now: Cycle) -> (u16, Cost) {
+        self.bus.read16(offset, now)
+    }
+    #[inline(always)]
+    fn read32(&mut self, offset: u32, now: Cycle) -> (u32, Cost) {
+        self.bus.read32(offset, now)
+    }
+    #[inline(always)]
+    fn read64(&mut self, offset: u32, now: Cycle) -> (u64, Cost) {
+        self.bus.read64(offset, now)
+    }
+    #[inline(always)]
+    fn read128(&mut self, offset: u32, now: Cycle) -> (u128, Cost) {
+        self.bus.read128(offset, now)
+    }
+    #[inline(always)]
+    fn write8(&mut self, offset: u32, value: u8, now: Cycle) -> Cost {
+        self.bus.write8(offset, value, now)
+    }
+    #[inline(always)]
+    fn write16(&mut self, offset: u32, value: u16, now: Cycle) -> Cost {
+        self.bus.write16(offset, value, now)
+    }
+    #[inline(always)]
+    fn write32(&mut self, offset: u32, value: u32, now: Cycle) -> Cost {
+        self.bus.write32(offset, value, now)
+    }
+    #[inline(always)]
+    fn write64(&mut self, offset: u32, value: u64, now: Cycle) -> Cost {
+        self.bus.write64(offset, value, now)
+    }
+    #[inline(always)]
+    fn write128(&mut self, offset: u32, value: u128, now: Cycle) -> Cost {
+        self.bus.write128(offset, value, now)
+    }
+}
+
+impl<B: EeBus, O: StepObserver> EeBus for WithObserver<'_, B, O> {
+    #[inline(always)]
+    fn scratchpad(&mut self, now: Cycle) -> &mut [u8] {
+        self.bus.scratchpad(now)
+    }
+}
+
+impl<B: EeBus, O: StepObserver> InternalBus for WithObserver<'_, B, O> {
+    #[inline(always)]
+    fn note_data_read(&mut self, phys: u32, bytes: u8) {
+        self.obs.on_data_read(phys, bytes);
+    }
+
+    #[inline(always)]
+    fn note_data_write(&mut self, phys: u32, value: u128, bytes: u8) {
+        self.obs.on_data_write(phys, value, bytes);
+    }
+}
 
 /// Performs 32-bit signed division for `DIV` and `DIV1` (MIPS IV Instruction
 /// Set Rev 3.2, `DIV`).
@@ -151,6 +249,21 @@ impl Ee {
     /// `self.at`, COP0 `Count` and COP0 `Random`, and returning the EE cycles
     /// spent.
     pub fn step(&mut self, bus: &mut impl EeBus) -> Cycle {
+        self.step_observed(bus, &mut NoopObserver)
+    }
+
+    /// Executes one instruction (or takes a pending interrupt) while notifying
+    /// `observer` of physical data reads and writes.
+    pub fn step_observed(
+        &mut self,
+        bus: &mut impl EeBus,
+        observer: &mut impl StepObserver,
+    ) -> Cycle {
+        let mut wrapped = WithObserver { bus, obs: observer };
+        self.step_inner(&mut wrapped)
+    }
+
+    fn step_inner(&mut self, bus: &mut impl InternalBus) -> Cycle {
         let start = self.at;
         let current_pc = self.pc;
         let delay = self.in_delay_slot;
@@ -225,7 +338,7 @@ impl Ee {
         vaddr: u32,
         pc: u32,
         in_delay_slot: bool,
-        bus: &mut impl EeBus,
+        bus: &mut impl InternalBus,
     ) -> Option<([u8; N], Cost)> {
         if (vaddr & ((N as u32) - 1)) != 0 {
             self.cop0.record_bad_vaddr(vaddr, false);
@@ -266,7 +379,7 @@ impl Ee {
         &mut self,
         vaddr: u32,
         target: Translation,
-        bus: &mut impl EeBus,
+        bus: &mut impl InternalBus,
     ) -> ([u8; N], Cost) {
         let mask = !((N as u32) - 1);
         let aligned_va = vaddr & mask;
@@ -282,6 +395,7 @@ impl Ee {
             }
             Translation::Physical { phys, cache } => {
                 let aligned_pa = phys & mask;
+                bus.note_data_read(aligned_pa, N as u8);
                 match cache {
                     CacheMode::Cached if self.cop0.dcache_enabled() => {
                         self.caches.dcache_read::<N>(aligned_va, aligned_pa, self.at, bus)
@@ -330,7 +444,7 @@ impl Ee {
         vaddr: u32,
         target: Translation,
         bytes: [u8; N],
-        bus: &mut impl EeBus,
+        bus: &mut impl InternalBus,
     ) -> Cost {
         let mask = !((N as u32) - 1);
         let aligned_va = vaddr & mask;
@@ -345,6 +459,9 @@ impl Ee {
             }
             Translation::Physical { phys, cache } => {
                 let aligned_pa = phys & mask;
+                let mut full = [0u8; 16];
+                full[..N].copy_from_slice(&bytes);
+                bus.note_data_write(aligned_pa, u128::from_le_bytes(full), N as u8);
                 match cache {
                     CacheMode::Cached if self.cop0.dcache_enabled() => {
                         self.caches.dcache_write::<N>(aligned_va, aligned_pa, bytes, self.at, bus)
@@ -387,7 +504,7 @@ impl Ee {
         vaddr: u32,
         pc: u32,
         in_delay_slot: bool,
-        bus: &mut impl EeBus,
+        bus: &mut impl InternalBus,
     ) -> Option<([u8; N], Cost)> {
         let target = self.translate_or_fault(vaddr, AccessKind::Load, pc, in_delay_slot)?;
         Some(self.read_translated::<N>(vaddr, target, bus))
@@ -401,7 +518,7 @@ impl Ee {
         bytes: [u8; N],
         pc: u32,
         in_delay_slot: bool,
-        bus: &mut impl EeBus,
+        bus: &mut impl InternalBus,
     ) -> Option<Cost> {
         if (vaddr & ((N as u32) - 1)) != 0 {
             self.cop0.record_bad_vaddr(vaddr, false);
@@ -424,7 +541,7 @@ impl Ee {
         bytes: [u8; N],
         pc: u32,
         in_delay_slot: bool,
-        bus: &mut impl EeBus,
+        bus: &mut impl InternalBus,
     ) -> Option<Cost> {
         let target = self.translate_or_fault(vaddr, AccessKind::Store, pc, in_delay_slot)?;
         Some(self.write_translated::<N>(vaddr, target, bytes, bus))
@@ -461,7 +578,13 @@ impl Ee {
 
     /// Dispatches and executes one decoded instruction word, returning any
     /// extra data-memory cycle cost.
-    fn execute(&mut self, word: Word, pc: u32, in_delay_slot: bool, bus: &mut impl EeBus) -> Cost {
+    fn execute(
+        &mut self,
+        word: Word,
+        pc: u32,
+        in_delay_slot: bool,
+        bus: &mut impl InternalBus,
+    ) -> Cost {
         match word.op() {
             op::SPECIAL => self.exec_special(word, pc, in_delay_slot),
             op::REGIMM => self.exec_regimm(word, pc, in_delay_slot),

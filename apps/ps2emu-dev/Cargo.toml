@@ -12,6 +12,15 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Developer-only boundary comparison against an owner's own local BIOS dump
+# (`guides/firmware.md`, `docs/hw/bios.md`). Off by default; never enabled on
+# core crates, standard builds, CI, or published binaries.
+firmware = ["dep:forge-firmware", "dep:ps2-bios"]
+
 [dependencies]
 ps2-types.workspace = true
 ps2emu-core.workspace = true
+ps2-bios = { workspace = true, optional = true }
+forge-firmware = { workspace = true, optional = true }

@@ -1,8 +1,9 @@
 # Architecture
 
 How ps2emu is put together, and how its parts run and talk to each other. All hardware subsystem crates,
-`ps2emu-core` and `apps/ps2emu-dev` are implemented on the shared `ps2-types` interfaces; `ps2-bios` and the
-front ends are built next. Each part's page in [the hardware](hw/README.md) says what it rests on.
+`ps2emu-core`, `ps2-bios` Stage 1, and `apps/ps2emu-dev` (including the opt-in `--features firmware` boundary
+watch) are implemented on the shared `ps2-types` interfaces; `ps2-bios` Stages 2 and 3 and the front ends
+are built next. Each part's page in [the hardware](hw/README.md) says what it rests on.
 
 ## The parts
 
@@ -26,7 +27,7 @@ meets the others only through `ps2-types`.
 | `ps2-sio2` | SIO2: controllers, memory cards and the multitap |
 | `ps2-bios` | Our own BIOS: the EE kernel, the I/O processor's kernel and the `rom0:` modules |
 | `ps2emu-core` | The core: owns every part in `Machine`, drives the one `Deadline` and video `FrameClock`, catches parts up at the deadline and on access, enforces the processor slice rule, sideloads ELF32 MIPS executables into EE RAM (`elf`), and saves or restores all 13 savestate sections in order |
-| `apps/ps2emu-dev` | Headless developer CLI for sideloading ELFs and running `run`, `verify`, `core`, `reload` and `info` ([Development](development.md)) |
+| `apps/ps2emu-dev` | Headless developer CLI for sideloading ELFs and running `run`, `verify`, `core`, `reload`, `info`, and opt-in `--features firmware` `compare` ([Development](development.md)) |
 
 The remaining app crates (`apps/ps2emu`, `apps/ps2emu-core` exporting `forge-c` as the PS2 is a live
 core, and `apps/ps2emu-lab`) come with the milestones that make them.

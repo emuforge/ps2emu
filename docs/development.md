@@ -54,6 +54,24 @@ ps2emu-dev info GAME.elf
 Two builds can be compared with `forge`'s `tools/builds.py` (`compare`, `reload`, `times`, `sweep`)
 using `run`, `verify`, `core` and `reload`.
 
+### Comparing `ps2-bios` against an owner's dump (`--features firmware`)
+
+To grow `ps2-bios` against an owner's own local 4 MB BIOS dump at the boundary without ever
+reading or disassembling it ([the BIOS](hw/bios.md),
+[the harness's firmware guide](https://github.com/emuforge/harness/blob/main/guides/firmware.md)),
+`apps/ps2emu-dev` has an opt-in `firmware` Cargo feature that is **off by default**:
+
+```
+cargo run -p ps2emu-dev --features firmware -- compare GAME.elf --firmware PATH [--frames N] [--detail N] [--only HEX]
+```
+
+- The `firmware` feature lives strictly on `apps/ps2emu-dev` and is never enabled in the standard
+  build, `ps2emu-core`, CI, or any published binary.
+- Measured commands (`run`, `verify`, `core`, `reload`) refuse to start when `ps2emu-dev` is built
+  with `--features firmware`. Published or measured results never come from this build.
+- No dump hash, name, path, or byte is stored in this repository; `--firmware` checks only 4 MB
+  size and a readable `ROMDIR` `"RESET"` entry locally.
+
 ## The lab (`ps2emu-lab`)
 
 `apps/ps2emu-lab` is not built yet.

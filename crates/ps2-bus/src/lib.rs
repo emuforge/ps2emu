@@ -36,6 +36,8 @@ mod tests;
 pub use dmac::{Channel, DmaPeers, Dmac, NoPeers, RAM_LEN};
 pub use timer::Timer;
 
+use std::sync::Arc;
+
 use forge_state::{StateIo, state_struct};
 use ps2_types::Cycle;
 use ps2_types::bus::{Cost, Device, EeBus};
@@ -99,8 +101,9 @@ pub struct Bus {
     pub timers: [Timer; 4],
     /// Whether scanline and VBLANK timings use PAL (`true`) or NTSC (`false`).
     pub pal: bool,
-    /// The BIOS ROM, 4 MB: `ps2-bios`'s, and never saved, as it never changes.
-    pub rom: Vec<u8>,
+    /// The BIOS ROM, 4 MB: `ps2-bios`'s, shared read-only behind `Arc<[u8]>` so
+    /// cloning a machine never copies 4 MB, and never saved as it never changes.
+    pub rom: Arc<[u8]>,
     /// Fixed non-allocating buffer capturing bytes written to `KPUTCHAR`.
     kputchar_buf: [u8; KPUTCHAR_CAP],
     /// Number of valid bytes in `kputchar_buf`.
@@ -120,7 +123,7 @@ impl Default for Bus {
             channels: [Channel::default(); 10],
             timers: [Timer::default(); 4],
             pal: false,
-            rom: Vec::new(),
+            rom: Arc::from(Vec::new()),
             kputchar_buf: [0; KPUTCHAR_CAP],
             kputchar_len: 0,
         }
@@ -141,7 +144,7 @@ impl Bus {
         let mut bus = Self {
             ram: vec![ram_fill; RAM_LEN],
             scratchpad: vec![0; SCRATCHPAD_LEN],
-            rom: vec![0; ROM_LEN],
+            rom: Arc::from(vec![0; ROM_LEN]),
             pal,
             ..Self::default()
         };
@@ -164,14 +167,22 @@ impl Bus {
         self.kputchar_len = 0;
     }
 
-    /// Copies BIOS ROM bytes into the 4 MB ROM buffer (zero-padding any tail).
+    /// Copies BIOS ROM bytes into a new read-only 4 MB `Arc<[u8]>` buffer
+    /// (zero-padding any tail).
     pub fn load_rom(&mut self, data: &[u8]) {
-        if self.rom.len() != ROM_LEN {
-            self.rom.resize(ROM_LEN, 0);
-        }
+        let mut buf = vec![0u8; ROM_LEN];
         let n = data.len().min(ROM_LEN);
-        self.rom[..n].copy_from_slice(&data[..n]);
-        self.rom[n..].fill(0);
+        buf[..n].copy_from_slice(&data[..n]);
+        self.rom = Arc::from(buf);
+    }
+
+    /// Installs an already-allocated read-only 4 MB BIOS ROM without copying.
+    pub fn set_rom_shared(&mut self, rom: Arc<[u8]>) {
+        if rom.len() == ROM_LEN {
+            self.rom = rom;
+        } else {
+            self.load_rom(&rom);
+        }
     }
 
     /// Bytes written to `KPUTCHAR` (1000F180h) since the last clear.
