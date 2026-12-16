@@ -1403,4 +1403,119 @@ mod tests {
         assert_eq!(u16::from_le_bytes([rgb16[0], rgb16[1]]), 0x0000);
         assert_eq!(u16::from_le_bytes([rgb16[4], rgb16[5]]), 0xFFFF);
     }
+
+    #[test]
+    fn mutated_savestate_round_trips_and_rejects_truncated_bytes() {
+        let mut original = Ipu {
+            at: 40_000,
+            cmd_result: 0x0000_01B3,
+            ctrl: (0x03D2_0000 & ctrl_bits::WRITABLE_MASK) | ctrl_bits::SCD,
+            bp: 24,
+            fp: 2,
+            internal_lo: [0x0123_4567_89AB_CDEF, 0x1111_2222_3333_4444],
+            internal_hi: [0xFEDC_BA98_7654_3210, 0x5555_6666_7777_8888],
+            in_fifo: QwordFifo { head: 3, len: 5, ..Default::default() },
+            out_fifo: QwordFifo { head: 6, len: 4, ..Default::default() },
+            has_run_cmd: true,
+            active_cmd: ActiveCmd::Csc,
+            active_opt: 0x0800_0003,
+            skip_bits_left: 17,
+            progress_bytes: 128,
+            mb_remaining: 3,
+            mb_out_pos: 160,
+            mb_out_len: 512,
+            event_at: 40_500,
+            irq_lines: 1 << (EeIrq::Ipu as u32),
+            th0: 0x0025,
+            th1: 0x0140,
+            ..Default::default()
+        };
+        for i in 0..FIFO_QWORDS {
+            original.in_fifo.lo[i] = 0xAAAA_0000_0000_0000 | (i as u64 * 0x101);
+            original.in_fifo.hi[i] = 0xBBBB_0000_0000_0000 | (i as u64 * 0x202);
+            original.out_fifo.lo[i] = 0xCCCC_0000_0000_0000 | (i as u64 * 0x303);
+            original.out_fifo.hi[i] = 0xDDDD_0000_0000_0000 | (i as u64 * 0x404);
+        }
+        for (i, b) in original.iq_intra.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(1);
+        }
+        for (i, b) in original.iq_non_intra.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(5);
+        }
+        for (i, v) in original.vq_clut.iter_mut().enumerate() {
+            *v = ((i as u16) << 10) | ((i as u16) << 5) | (i as u16);
+        }
+        for (i, b) in original.mb_in.iter_mut().enumerate() {
+            *b = ((i * 7) ^ 0x55) as u8;
+        }
+        for (i, b) in original.mb_out.iter_mut().enumerate() {
+            *b = ((i * 11) ^ 0xAA) as u8;
+        }
+
+        let now = original.at;
+        let orig_top = original.read64(reg::TOP, now).0;
+        let orig_bp = original.read32(reg::BP, now).0;
+        let orig_ctrl = original.read32(reg::CTRL, now).0;
+        let orig_to_dreq = original.dma_to().dreq(now);
+        let orig_from_dreq = original.dma_from().dreq(now);
+
+        let mut save = StateIo::save();
+        original.state_section(&mut save);
+        assert_eq!(save.failed(), None);
+        let bytes = save.into_bytes();
+
+        // Load into a differently mutated Ipu instance and assert exact equality.
+        let mut loaded = Ipu {
+            at: 9_999,
+            cmd_result: 0xDEAD_BEEF,
+            ctrl: ctrl_bits::ECD,
+            bp: 64,
+            fp: 1,
+            internal_lo: [0x9999; INTERNAL_QWORDS],
+            internal_hi: [0x8888; INTERNAL_QWORDS],
+            in_fifo: QwordFifo { lo: [1; FIFO_QWORDS], hi: [2; FIFO_QWORDS], head: 1, len: 2 },
+            out_fifo: QwordFifo { lo: [3; FIFO_QWORDS], hi: [4; FIFO_QWORDS], head: 2, len: 1 },
+            has_run_cmd: false,
+            active_cmd: ActiveCmd::Pack,
+            active_opt: 0x0000_0001,
+            skip_bits_left: 5,
+            progress_bytes: 64,
+            mb_remaining: 1,
+            mb_out_pos: 32,
+            mb_out_len: 128,
+            event_at: 10_200,
+            irq_lines: 0,
+            iq_intra: [0xFF; 64],
+            iq_non_intra: [0xEE; 64],
+            vq_clut: [0x7FFF; 16],
+            th0: 0x00FF,
+            th1: 0x00AA,
+            mb_in: [0x11; 1024],
+            mb_out: [0x22; 1024],
+        };
+        let mut load = StateIo::load(bytes.clone());
+        loaded.state_section(&mut load);
+        assert_eq!(load.failed(), None);
+        assert_eq!(loaded, original);
+        let loaded_at = loaded.at;
+        assert_eq!(loaded.read64(reg::TOP, loaded_at).0, orig_top);
+        assert_eq!(loaded.read32(reg::BP, loaded_at).0, orig_bp);
+        assert_eq!(loaded.read32(reg::CTRL, loaded_at).0, orig_ctrl);
+        assert_eq!(loaded.dma_to().dreq(loaded_at), orig_to_dreq);
+        assert_eq!(loaded.dma_from().dreq(loaded_at), orig_from_dreq);
+
+        // Truncated streams fail cleanly without panicking on subsequent operations.
+        for cut in [0usize, 8, bytes.len() / 2, bytes.len() - 1] {
+            let mut target = Ipu::default();
+            let mut trunc_load = StateIo::load(bytes[..cut].to_vec());
+            target.state_section(&mut trunc_load);
+            assert!(trunc_load.failed().is_some(), "expected error for truncated length {cut}");
+            let t = target.at;
+            let _ = target.read64(reg::TOP, t);
+            target.catch_up(t + 32);
+            let _ = target.pop_out_qword();
+            let mut q = [0u128; 2];
+            let _ = target.dma_from().transfer_qwords(Direction::FromPeer, &mut q, t + 32);
+        }
+    }
 }

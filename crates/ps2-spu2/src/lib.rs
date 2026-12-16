@@ -1001,4 +1001,127 @@ mod tests {
         let mut words = [0u32; 2];
         let _ = loaded.core_dma(0).transfer_words(Direction::ToPeer, &mut words, t);
     }
+
+    #[test]
+    fn mutated_savestate_round_trips_and_rejects_truncated_bytes() {
+        let mut original = Spu2::new();
+        original.at = 49_152;
+        original.mvol_l = 0x2468;
+        original.mvol_r = 0x1357;
+        original.evol_l = 0x0ABC;
+        original.evol_r = 0x0DEF;
+        original.avol_l = 0x3210;
+        original.avol_r = 0x210F;
+        original.ps1_mode = true;
+        original.samples_done = 1_234;
+
+        // Mutate 2 MB sound RAM across start, middle, and end.
+        original.ram[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        original.ram[0x08_0000..0x08_0004].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        original.ram[RAM_LEN - 4..].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+
+        // Mutate core/voice registers, manual FIFO/DMA state, IRQA, and AutoDMA cursors.
+        for (ci, core) in original.cores.iter_mut().enumerate() {
+            for (v, regs) in core.voice_regs.iter_mut().enumerate() {
+                for (r, slot) in regs.iter_mut().enumerate() {
+                    *slot = ((ci as u16 + 1) << 12) | ((v as u16) << 4) | (r as u16);
+                }
+            }
+            for (v, addrs) in core.voice_addrs.iter_mut().enumerate() {
+                for (s, slot) in addrs.iter_mut().enumerate() {
+                    *slot = (((ci as u32 + 1) << 16) | ((v as u32) << 4) | (s as u32))
+                        & (RAM_HALFWORDS - 1);
+                }
+            }
+            core.kon = 0x00A5_5A00 ^ (ci as u32 * 0x0011_1111);
+            core.koff = 0x005A_A500 ^ (ci as u32 * 0x0022_2222);
+            core.attr = 0xC031 ^ (ci as u16 * 0x0105);
+            core.endx = 0x0033_CC11 ^ (ci as u32 * 0x000F_0F0F);
+            core.statx = 0x0080 | (ci as u16);
+        }
+
+        // Configure IRQA + TSA on Core 0 and write through manual DATA register to trigger IRQA.
+        original.write16(reg::IRQA_HI, 0x0002, original.at);
+        original.write16(reg::IRQA_LO, 0x0004, original.at);
+        original.write16(reg::TSA_HI, 0x0002, original.at);
+        original.write16(reg::TSA_LO, 0x0003, original.at);
+        original.write16(reg::DATA, 0x4321, original.at);
+        original.write16(reg::DATA, 0x8765, original.at);
+        assert_eq!(original.irq_lines, 1 << (IopIrq::Spu2 as u32));
+        assert_eq!(original.cores[0].tsa, 0x0002_0005);
+
+        // Configure Core 1 normal DMA address and transfer 2 words into sound RAM.
+        let now = original.at;
+        original.write16(CORE_STRIDE + reg::IRQA_HI, 0x0004, now);
+        original.write16(CORE_STRIDE + reg::IRQA_LO, 0x0100, now);
+        original.write16(CORE_STRIDE + reg::TSA_HI, 0x0003, now);
+        original.write16(CORE_STRIDE + reg::TSA_LO, 0x0010, now);
+        let mut dma_words = [0x1122_3344u32, 0x5566_7788u32];
+        assert_eq!(original.core_dma(1).transfer_words(Direction::ToPeer, &mut dma_words, now), 2);
+
+        // Populate non-default AutoDMA buffer/cursor state on both cores.
+        original.cores[0].adma_ctrl = adma_ctrl::CORE0_WRITE;
+        original.cores[0].adma_read_buf = 1;
+        original.cores[0].adma_read_pos = 73;
+        original.cores[0].adma_write_buf = 0;
+        original.cores[0].adma_write_pos = 128;
+        original.cores[0].adma_buf_ready = [false, true];
+        original.cores[0].adma_buf_samples = [120, 256];
+
+        original.cores[1].adma_ctrl = adma_ctrl::CORE1_WRITE;
+        original.cores[1].adma_read_buf = 0;
+        original.cores[1].adma_read_pos = 19;
+        original.cores[1].adma_write_buf = 1;
+        original.cores[1].adma_write_pos = 64;
+        original.cores[1].adma_buf_ready = [true, false];
+        original.cores[1].adma_buf_samples = [256, 96];
+
+        // Populate non-default output sample ring state with non-zero head.
+        original.sample_head = 14;
+        original.sample_len = 24;
+        for (i, slot) in original.sample_ring.iter_mut().enumerate() {
+            *slot = ((i as i32 * 37) - 10_000) as i16;
+        }
+
+        let mut save = StateIo::save();
+        original.state_section(&mut save);
+        assert_eq!(save.failed(), None);
+        let bytes = save.into_bytes();
+
+        // Load into a differently mutated Spu2 instance and assert exact equality.
+        let mut loaded = Spu2::new();
+        loaded.at = 777;
+        loaded.ram.fill(0xAA);
+        loaded.mvol_l = 0x0001;
+        loaded.mvol_r = 0x0002;
+        loaded.ps1_mode = false;
+        loaded.samples_done = 99_999;
+        loaded.irq_lines = 0;
+        loaded.sample_head = 6;
+        loaded.sample_len = 4;
+        loaded.sample_ring.fill(-555);
+        loaded.cores[0].irqa = 0x0001_2345;
+        loaded.cores[0].tsa = 0x0000_9999;
+        loaded.cores[0].adma_read_pos = 5;
+        loaded.cores[1].kon = 0x00FF_FFFF;
+
+        let mut load = StateIo::load(bytes.clone());
+        loaded.state_section(&mut load);
+        assert_eq!(load.failed(), None);
+        assert_eq!(loaded, original);
+
+        // Truncated streams fail cleanly without panicking on subsequent operations.
+        for cut in [0usize, 8, bytes.len() / 2, bytes.len() - 1] {
+            let mut target = Spu2::new();
+            let mut trunc_load = StateIo::load(bytes[..cut].to_vec());
+            target.state_section(&mut trunc_load);
+            assert!(trunc_load.failed().is_some(), "expected error for truncated length {cut}");
+            let mut out = [0i16; 8];
+            let _ = target.drain_samples(&mut out);
+            let t = target.at + SAMPLE_DOMAIN.ee_at(2);
+            target.catch_up(t);
+            let mut words = [0u32; 2];
+            let _ = target.core_dma(0).transfer_words(Direction::ToPeer, &mut words, t);
+        }
+    }
 }

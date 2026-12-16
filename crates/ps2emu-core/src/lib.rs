@@ -2776,22 +2776,27 @@ mod tests {
         let mut m = Machine::new(PowerOn::default(), false);
         assert_eq!(m.ee.pc, ps2_bios::RESET_VECTOR);
 
-        // Run both EE (R5900) and IOP (R3000A) from BFC0_0000h through SIF
-        // boot synchronization into the minimal launcher wait loop.
-        let summary = m.run_until_pc(bios.ee_kernel.launcher_wait_addr, 1, Some(50_000));
+        // Run both EE (R5900) and IOP (R3000A) from BFC0_0000h through IOPBOOT,
+        // SYSMEM, LOADCORE, all 14 boot-resident IRXs, EESYNC post-boot callback,
+        // and EE SIF sync into the minimal launcher wait loop.
+        let summary = m.run_until_pc(bios.ee_kernel.launcher_wait_addr, 1, Some(15_000_000));
         assert_eq!(
             summary.stop,
             StopReason::ReachedPc,
-            "EE should reach launcher wait PC (stopped at 0x{:08X})",
-            summary.pc
+            "EE stopped at 0x{:08X} (iop_pc=0x{:08X}, smflg=0x{:08X})",
+            summary.pc,
+            m.iop.cpu.pc,
+            m.sif.smflg,
         );
         assert_eq!(m.ee.cop0.status & (status::BEV | status::DEV | status::ERL | status::EXL), 0);
 
-        // Verify SIF boot flags set by EE (`MSFLG`) and IOP (`SMFLG`).
+        // Verify SIF boot flags and SMCOM set by EE and IOP (`SIFMAN`, `SIFCMD`, `EESYNC`).
         let (msflg, _) = m.read32(0x1000_F220, m.now);
         let (smflg, _) = m.read32(0x1000_F230, m.now);
+        let (smcom, _) = m.read32(0x1000_F210, m.now);
         assert_eq!(msflg & 0x0003_0000, 0x0003_0000, "EE MSFLG = 0x{msflg:08X}");
         assert_eq!(smflg & 0x0007_0000, 0x0007_0000, "IOP SMFLG = 0x{smflg:08X}");
+        assert_eq!(smcom, ps2_bios::iop_state::IOP_SIF1_RECV_ADDR);
 
         // Verify EENULL idle stub at 0008_1FC0h and reserved patch regions untouched.
         let (null_word, _) = m.read32(ps2_bios::ee_kernel::EE_NULL_PHYS, m.now);
@@ -2799,10 +2804,724 @@ mod tests {
         assert_eq!(m.bus.ram[0x0007_6000], 0);
         assert_eq!(m.bus.ram[0x0008_2000], 0);
 
-        // Verify IOP cleared BEV and installed RAM exception vectors.
+        // Verify IOP cleared BEV and EXCEPMAN installed `j dispatch` at 0040h and 0080h.
         assert_eq!(m.iop.cpu.cop0.sr & (1 << 22), 0);
-        assert_eq!(m.iop.read_ram32(0x0040), 0x401A_7000);
-        assert_eq!(m.iop.read_ram32(0x0080), 0x401A_7000);
+        assert_eq!(m.iop.read_ram32(0x0040) >> 26, 0x02, "EXCEPMAN J at 0040h");
+        assert_eq!(m.iop.read_ram32(0x0080) >> 26, 0x02, "EXCEPMAN J at 0080h");
+
+        // Walk LOADCORE export list in IOP RAM and verify core resident libraries registered.
+        let mut exp_names = Vec::new();
+        let mut cur = m.iop.read_ram32(ps2_bios::iop_state::STATE_LC_EXPORT_HEAD as u32);
+        while cur != 0 && exp_names.len() < 32 {
+            assert_eq!(m.iop.read_ram32(cur), ps2_bios::irx::EXPORT_MAGIC);
+            let off = (cur as usize + 12) & (IOP_RAM_LEN - 1);
+            let raw = &m.iop.ram[off..off + 8];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(8);
+            exp_names.push(String::from_utf8_lossy(&raw[..end]).into_owned());
+            cur = m.iop.read_ram32(cur + 4);
+        }
+        for name in [
+            "sysmem", "loadcore", "excepman", "intrman", "dmacman", "timrman", "ioman", "modload",
+            "sifman", "sifcmd",
+        ] {
+            assert!(
+                exp_names.iter().any(|n| n == name),
+                "missing export `{name}` in {exp_names:?}"
+            );
+        }
+
+        // Walk SIFCMD RPC server list and verify LOADFILE + FILEIO servers registered.
+        let mut sids = Vec::new();
+        let mut srv = m.iop.read_ram32(ps2_bios::iop_state::STATE_SIF_RPC_HEAD as u32);
+        while srv != 0 && sids.len() < 32 {
+            sids.push(m.iop.read_ram32(srv));
+            srv = m.iop.read_ram32(srv + 0x3C);
+        }
+        assert!(sids.contains(&ps2_bios::sif_rpc::SID_LOADFILE));
+        assert!(sids.contains(&ps2_bios::sif_rpc::SID_FILEIO_80000001));
+        assert!(sids.contains(&ps2_bios::sif_rpc::SID_FILEIO_80000003));
+    }
+
+    /// Helper: locates a registered IOP export function address by library name and index.
+    fn find_iop_export(iop: &ps2_iop::Iop, lib_name: &str, export_idx: u32) -> u32 {
+        let mut cur = iop.read_ram32(ps2_bios::iop_state::STATE_LC_EXPORT_HEAD as u32);
+        let mut hops = 0;
+        while cur != 0 && hops < 64 {
+            let off = (cur as usize + 12) & (IOP_RAM_LEN - 1);
+            let raw = &iop.ram[off..off + 8];
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(8);
+            if &raw[..end] == lib_name.as_bytes() {
+                return iop.read_ram32(cur + 20 + export_idx * 4);
+            }
+            cur = iop.read_ram32(cur + 4);
+            hops += 1;
+        }
+        panic!("IOP export `{lib_name}`[{export_idx:#x}] not registered");
+    }
+
+    #[test]
+    fn ps2_bios_dynamic_irx_load_relocation_and_import_linking_on_iop() {
+        use ps2_bios::irx::{
+            EXPORT_NAME_LOADCORE, EXPORT_NAME_MODLOAD, EXPORT_NAME_SYSMEM, EXPORT_NAME_TIMRMAN,
+            IrxBuilder,
+        };
+        use ps2_bios::mips::{Assembler, reg};
+
+        let bios = ps2_bios::build();
+        let mut m = Machine::new(PowerOn::default(), false);
+        let summary = m.run_until_pc(bios.ee_kernel.launcher_wait_addr, 1, Some(15_000_000));
+        assert_eq!(summary.stop, StopReason::ReachedPc);
+
+        // Build a custom relocatable ELF32 MIPS I IRX exercising R_MIPS_32,
+        // R_MIPS_26, R_MIPS_HI16/LO16, export registration, and import-stub linking.
+        let mut b = IrxBuilder::new();
+        let lbl_start = b.asm.new_label();
+        let lbl_helper = b.asm.new_label();
+        let lbl_magic = b.asm.new_label();
+
+        let exp_tbl = b.emit_export_table("custmod", 0x0101, &[Some(lbl_start), Some(lbl_helper)]);
+        let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x06]);
+        let imp_query_mem = sm_stubs[0];
+        let tm_stubs = b.emit_import_table(EXPORT_NAME_TIMRMAN, 0x0101, &[0x10]);
+        let imp_tmr_irq = tm_stubs[0];
+        let lc_stubs = b.emit_import_table(EXPORT_NAME_LOADCORE, 0x0101, &[0x06]);
+        let imp_reg_lib = lc_stubs[0];
+
+        b.asm.bind(lbl_start);
+        b.asm.addiu(reg::SP, reg::SP, -16);
+        b.asm.sw(reg::RA, reg::SP, 0);
+        // 1. Call linked SYSMEM::QueryMemSize -> store at IOP 0x0010_0000.
+        b.jal_reloc(imp_query_mem);
+        b.asm.nop();
+        b.asm.li32(reg::T0, 0x0010_0000);
+        b.asm.sw(reg::V0, reg::T0, 0);
+        // 2. Call linked TIMEMANI::GetTimerIrqCode(4) -> store at IOP 0x0010_0004 (15).
+        b.asm.addiu(reg::A0, reg::ZERO, 4);
+        b.jal_reloc(imp_tmr_irq);
+        b.asm.nop();
+        b.asm.li32(reg::T0, 0x0010_0000);
+        b.asm.sw(reg::V0, reg::T0, 4);
+        // 3. Call relocated local helper reading `lbl_magic` via R_MIPS_HI16/LO16.
+        b.jal_reloc(lbl_helper);
+        b.asm.nop();
+        b.asm.li32(reg::T0, 0x0010_0000);
+        b.asm.sw(reg::V0, reg::T0, 8);
+        // 4. Register own `"custmod"` export table via linked LOADCORE export 06h.
+        b.la_reloc(reg::A0, exp_tbl);
+        b.jal_reloc(imp_reg_lib);
+        b.asm.nop();
+        b.asm.mov(reg::V0, reg::ZERO);
+        b.asm.lw(reg::RA, reg::SP, 0);
+        b.asm.addiu(reg::SP, reg::SP, 16);
+        b.asm.jr(reg::RA);
+        b.asm.nop();
+
+        b.asm.bind(lbl_helper);
+        b.la_reloc(reg::T0, lbl_magic);
+        b.asm.lw(reg::V0, reg::T0, 0);
+        b.asm.nop();
+        b.asm.jr(reg::RA);
+        b.asm.nop();
+
+        b.asm.bind(lbl_magic);
+        b.asm.emit(0xC0DE_51A2);
+
+        let custom_elf = b.finish_elf(lbl_start);
+        let elf_addr = 0x0012_0000u32;
+        m.iop.ram[elf_addr as usize..elf_addr as usize + custom_elf.len()]
+            .copy_from_slice(&custom_elf);
+
+        // Run a tiny IOP caller stub at 0x0011_0000 invoking MODLOAD::LoadModuleBuffer
+        // (0Ah) and MODLOAD::StartModule (08h), then writing done marker at 0x0010_000C.
+        let load_buf_fn = find_iop_export(&m.iop, EXPORT_NAME_MODLOAD, 0x0A);
+        let start_mod_fn = find_iop_export(&m.iop, EXPORT_NAME_MODLOAD, 0x08);
+        let stub_addr = 0x0011_0000u32;
+        let mut s = Assembler::new(stub_addr);
+        s.li32(reg::A0, elf_addr);
+        s.jal_abs(load_buf_fn);
+        s.nop();
+        s.mov(reg::A0, reg::V0);
+        s.mov(reg::A1, reg::ZERO);
+        s.mov(reg::A2, reg::ZERO);
+        s.mov(reg::A3, reg::ZERO);
+        s.jal_abs(start_mod_fn);
+        s.nop();
+        s.li32(reg::T0, 0x0010_0000);
+        s.sw(reg::V0, reg::T0, 12); // mod_id (> 0)
+        let spin = s.here();
+        s.beq(reg::ZERO, reg::ZERO, spin);
+        s.nop();
+        let stub_bytes = s.finish();
+        m.iop.ram[stub_addr as usize..stub_addr as usize + stub_bytes.len()]
+            .copy_from_slice(&stub_bytes);
+        m.iop.cpu.set_pc(stub_addr);
+
+        m.run_ee_until(m.now + 200_000);
+
+        assert_eq!(m.iop.read_ram32(0x0010_0000), 0x0020_0000, "SYSMEM::QueryMemSize");
+        assert_eq!(m.iop.read_ram32(0x0010_0004), 15, "TIMEMANI::GetTimerIrqCode(4)");
+        assert_eq!(m.iop.read_ram32(0x0010_0008), 0xC0DE_51A2, "relocated HI16/LO16 data");
+        assert!(m.iop.read_ram32(0x0010_000C) >= 1, "MODLOAD assigned positive module ID");
+        assert_ne!(find_iop_export(&m.iop, "custmod", 1), 0, "custmod registered in LOADCORE");
+    }
+
+    /// Emits EE R5900 code to send `len` `SifDmaTransfer` entries at `sdd_addr`
+    /// via syscall `77h` (`SifSetDma`) and wait until `76h` (`SifDmaStat`) < 0.
+    fn emit_ee_sif_send_and_wait(p: &mut ps2_bios::mips::Assembler, sdd_addr: u32, len: i16) {
+        use ps2_bios::mips::reg;
+        p.li32(reg::A0, sdd_addr);
+        p.addiu(reg::A1, reg::ZERO, len);
+        p.addiu(reg::V1, reg::ZERO, 0x77);
+        p.syscall();
+        p.mov(reg::S7, reg::V0);
+        let wait_tx = p.here();
+        p.mov(reg::A0, reg::S7);
+        p.addiu(reg::V1, reg::ZERO, 0x76);
+        p.syscall();
+        p.bgez(reg::V0, wait_tx);
+        p.nop();
+    }
+
+    /// Emits EE R5900 code to arm SIF0 (`78h`), clear `D_STAT` bit 5, run
+    /// `emit_tx`, and poll `D_STAT` bit 5 until the IOP's SIF0 reply lands.
+    fn emit_ee_sif_rpc_roundtrip(p: &mut ps2_bios::mips::Assembler, sdd_addr: u32, len: i16) {
+        use ps2_bios::mips::reg;
+        // Clear D_STAT bit 5 (W1C) and arm SIF0 destination chain (`78h`).
+        p.li32(reg::T0, 0xB000_E010);
+        p.addiu(reg::T1, reg::ZERO, 1 << 5);
+        p.sw(reg::T1, reg::T0, 0);
+        p.addiu(reg::V1, reg::ZERO, 0x78);
+        p.syscall();
+        emit_ee_sif_send_and_wait(p, sdd_addr, len);
+        // Wait for D_STAT bit 5 (SIF0 completion from IOP REND).
+        let wait_rx = p.here();
+        p.li32(reg::T0, 0xB000_E010);
+        p.lw(reg::T1, reg::T0, 0);
+        p.andi(reg::T1, reg::T1, 1 << 5);
+        p.beq(reg::T1, reg::ZERO, wait_rx);
+        p.nop();
+        p.sw(reg::T1, reg::T0, 0);
+    }
+
+    #[test]
+    fn ps2_bios_sif_rpc_bind_call_and_rend_end_to_end() {
+        use ps2_bios::mips::{Assembler, reg};
+        use ps2_bios::sif_rpc::{
+            SID_LOADFILE, SIF_CMD_RPC_BIND, SIF_CMD_RPC_CALL, SIF_CMD_RPC_END, SifDmaTransfer,
+            SifRpcBindPkt, SifRpcCallPkt, SifRpcRendPkt, encode_init_pkt, encode_sreg_pkt,
+        };
+
+        let bios = ps2_bios::build();
+        let mut m = Machine::new(PowerOn::default(), false);
+        let summary = m.run_until_pc(bios.ee_kernel.launcher_wait_addr, 1, Some(15_000_000));
+        assert_eq!(summary.stop, StopReason::ReachedPc);
+
+        let iop_recv = m.read32(0x1000_F210, m.now).0; // SMCOM = 0x0000_3000
+        assert_eq!(iop_recv, ps2_bios::iop_state::IOP_SIF1_RECV_ADDR);
+
+        let entry = 0x0010_0000u32;
+        let ee_rx_rend = 0x0021_0000u32;
+        let ee_rx_reply = 0x0022_0000u32;
+        let pkt_init_addr = 0x0020_0000u32;
+        let pkt_sreg_addr = 0x0020_0040u32;
+        let pkt_bind_addr = 0x0020_0080u32;
+        let pkt_call1_addr = 0x0020_0100u32;
+        let pkt_call2_addr = 0x0020_0180u32;
+        let payload1_addr = 0x0020_0200u32;
+        let payload2_addr = 0x0020_0240u32;
+        let sdd_init_addr = 0x0020_0300u32;
+        let sdd_sreg_addr = 0x0020_0320u32;
+        let sdd_bind_addr = 0x0020_0340u32;
+        let sdd_call1_addr = 0x0020_0360u32;
+        let sdd_call2_addr = 0x0020_03A0u32;
+
+        let wr = |ram: &mut [u8], addr: u32, bytes: &[u8]| {
+            let a = addr as usize;
+            ram[a..a + bytes.len()].copy_from_slice(bytes);
+        };
+
+        // Pre-build static SIF CMD / RPC packets in EE user RAM.
+        wr(&mut m.bus.ram, pkt_init_addr, &encode_init_pkt(0, ee_rx_rend));
+        wr(&mut m.bus.ram, pkt_sreg_addr, &encode_sreg_pkt(3, 0x1234_5678));
+        wr(
+            &mut m.bus.ram,
+            pkt_bind_addr,
+            &SifRpcBindPkt {
+                rec_id: 1,
+                pkt_addr: pkt_bind_addr,
+                rpc_id: 10,
+                client: 0x0018_0000,
+                sid: SID_LOADFILE,
+            }
+            .to_bytes(),
+        );
+        // Payload 1 for LOADFILE fno=2 (SifIopSetAddr): write 0xBEEF_CAFE to IOP 0x0010_0100.
+        wr(&mut m.bus.ram, payload1_addr, &0x0010_0100u32.to_le_bytes());
+        wr(&mut m.bus.ram, payload1_addr + 4, &0xBEEF_CAFEu32.to_le_bytes());
+        // Payload 2 for LOADFILE fno=3 (SifIopGetAddr): read IOP 0x0010_0100 back to EE.
+        wr(&mut m.bus.ram, payload2_addr, &0x0010_0100u32.to_le_bytes());
+
+        wr(
+            &mut m.bus.ram,
+            pkt_call1_addr,
+            &SifRpcCallPkt {
+                rec_id: 2,
+                pkt_addr: pkt_call1_addr,
+                rpc_id: 11,
+                client: 0x0018_0000,
+                rpc_number: 2,
+                send_size: 16,
+                receive: ee_rx_reply,
+                recv_size: 16,
+                rmode: 0,
+                server: 0, // filled at runtime from BIND REND!
+            }
+            .to_bytes(),
+        );
+        wr(
+            &mut m.bus.ram,
+            pkt_call2_addr,
+            &SifRpcCallPkt {
+                rec_id: 3,
+                pkt_addr: pkt_call2_addr,
+                rpc_id: 12,
+                client: 0x0018_0000,
+                rpc_number: 3,
+                send_size: 16,
+                receive: ee_rx_reply,
+                recv_size: 16,
+                rmode: 0,
+                server: 0, // filled at runtime from BIND REND!
+            }
+            .to_bytes(),
+        );
+
+        // SifDmaTransfer descriptors (call1/call2 dest[0] filled at runtime from REND.buff).
+        wr(
+            &mut m.bus.ram,
+            sdd_init_addr,
+            &SifDmaTransfer { src: pkt_init_addr, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+        );
+        wr(
+            &mut m.bus.ram,
+            sdd_sreg_addr,
+            &SifDmaTransfer { src: pkt_sreg_addr, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+        );
+        wr(
+            &mut m.bus.ram,
+            sdd_bind_addr,
+            &SifDmaTransfer { src: pkt_bind_addr, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+        );
+        wr(
+            &mut m.bus.ram,
+            sdd_call1_addr,
+            &SifDmaTransfer { src: payload1_addr, dest: 0, size: 16, attr: 0 }.to_bytes(),
+        );
+        wr(
+            &mut m.bus.ram,
+            sdd_call1_addr + 16,
+            &SifDmaTransfer { src: pkt_call1_addr, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+        );
+        wr(
+            &mut m.bus.ram,
+            sdd_call2_addr,
+            &SifDmaTransfer { src: payload2_addr, dest: 0, size: 16, attr: 0 }.to_bytes(),
+        );
+        wr(
+            &mut m.bus.ram,
+            sdd_call2_addr + 16,
+            &SifDmaTransfer { src: pkt_call2_addr, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+        );
+
+        // Assemble EE program running INIT -> SET_SREG -> BIND -> CALL(SetAddr) -> CALL(GetAddr).
+        let mut p = Assembler::new(entry);
+        // 1. SIFCMD_INIT(opt=0, ee_rx_rend) and SET_SREG(3, 0x1234_5678).
+        emit_ee_sif_send_and_wait(&mut p, sdd_init_addr, 1);
+        // Short delay so IOP processes INIT before SREG overwrites the receive buffer.
+        p.li32(reg::T0, 2_000);
+        let d1 = p.here();
+        p.addiu(reg::T0, reg::T0, -1);
+        p.bne(reg::T0, reg::ZERO, d1);
+        p.nop();
+        emit_ee_sif_send_and_wait(&mut p, sdd_sreg_addr, 1);
+        p.li32(reg::T0, 2_000);
+        let d2 = p.here();
+        p.addiu(reg::T0, reg::T0, -1);
+        p.bne(reg::T0, reg::ZERO, d2);
+        p.nop();
+
+        // 2. BIND LOADFILE (80000006h) and capture `server` (+36) and `buff` (+40) from REND!
+        emit_ee_sif_rpc_roundtrip(&mut p, sdd_bind_addr, 1);
+        p.li32(reg::T0, ee_rx_rend | 0x2000_0000); // uncached view of DMA-written REND
+        p.lw(reg::S0, reg::T0, 36); // bound server ptr
+        p.lw(reg::S1, reg::T0, 40); // server IOP buff ptr
+        // Save BIND REND trigger_cid (+32) at 0x0023_0000 for assertion.
+        p.lw(reg::T1, reg::T0, 32);
+        p.li32(reg::T2, 0x2023_0000);
+        p.sw(reg::T1, reg::T2, 0);
+        p.sw(reg::S0, reg::T2, 4);
+
+        // Patch call1/call2 packets (`server` at +52) and sdd[0].dest (+4 = `buff`).
+        p.li32(reg::T2, pkt_call1_addr | 0x2000_0000);
+        p.sw(reg::S0, reg::T2, 52);
+        p.li32(reg::T2, pkt_call2_addr | 0x2000_0000);
+        p.sw(reg::S0, reg::T2, 52);
+        p.li32(reg::T2, sdd_call1_addr | 0x2000_0000);
+        p.sw(reg::S1, reg::T2, 4);
+        p.li32(reg::T2, sdd_call2_addr | 0x2000_0000);
+        p.sw(reg::S1, reg::T2, 4);
+
+        // 3. CALL fno=2 (SifIopSetAddr) then CALL fno=3 (SifIopGetAddr).
+        emit_ee_sif_rpc_roundtrip(&mut p, sdd_call1_addr, 2);
+        emit_ee_sif_rpc_roundtrip(&mut p, sdd_call2_addr, 2);
+
+        let done_pc = p.current_addr();
+        let done_lbl = p.here();
+        p.beq(reg::ZERO, reg::ZERO, done_lbl);
+        p.nop();
+        let prog_bytes = p.finish();
+
+        m.bus.ram[entry as usize..entry as usize + prog_bytes.len()].copy_from_slice(&prog_bytes);
+        m.ee.pc = entry;
+        m.ee.next_pc = entry + 4;
+        m.ee.gpr[29].set_lo_u64(0x01FF_FF00);
+
+        let res = m.run_until_pc(done_pc, 1, Some(1_000_000));
+        assert_eq!(res.stop, StopReason::ReachedPc, "EE stopped at 0x{:08X}", res.pc);
+
+        // Verify SET_SREG[3] on IOP.
+        assert_eq!(
+            m.iop.read_ram32(ps2_bios::iop_state::STATE_SIF_SREG_BASE as u32 + 12),
+            0x1234_5678
+        );
+        // Verify BIND REND.
+        assert_eq!(m.read32(0x0023_0000, m.now).0, SIF_CMD_RPC_BIND);
+        assert_ne!(m.read32(0x0023_0004, m.now).0, 0);
+        // Verify final CALL REND landed at `ee_rx_rend`.
+        let rend_raw: [u8; 48] =
+            m.bus.ram[ee_rx_rend as usize..ee_rx_rend as usize + 48].try_into().unwrap();
+        let rend = SifRpcRendPkt::from_bytes(&rend_raw);
+        assert_eq!(rend.header.cid, SIF_CMD_RPC_END);
+        assert_eq!(rend.trigger_cid, SIF_CMD_RPC_CALL);
+        // Verify IOP RAM write and SIF0 reply readback to EE RAM!
+        assert_eq!(m.iop.read_ram32(0x0010_0100), 0xBEEF_CAFE);
+        assert_eq!(m.read32(ee_rx_reply, m.now).0, 0xBEEF_CAFE);
+    }
+
+    #[test]
+    fn ps2_bios_rom0_modules_drive_real_sio2_cdvd_and_spu2_hardware() {
+        use ps2_bios::irx::{
+            EXPORT_NAME_CDVDMAN, EXPORT_NAME_LIBSD, EXPORT_NAME_MCMAN, IrxBuilder,
+        };
+        use ps2_bios::mips::{Assembler, reg};
+        use ps2_bios::sif_rpc::{
+            SID_CDVDFSV_DISKREADY, SID_CDVDFSV_INIT, SID_CDVDFSV_SCMD, SID_LOADFILE, SID_MCSERV,
+            SID_PADMAN_0, SifDmaTransfer, SifRpcBindPkt, SifRpcCallPkt, encode_init_pkt,
+        };
+
+        let bios = ps2_bios::build();
+        let mut m = Machine::new(PowerOn::default(), false);
+        // Attach real DualShock 2 (with CROSS pressed) + 8 MB memory card with known page 1 data.
+        m.sio2 = ps2_sio2::Sio2::with_default_devices();
+        m.sio2.pads[0].input.buttons &= !ps2_sio2::pad::buttons::CROSS;
+        let page1_off = ps2_sio2::memcard::RAW_PAGE_SIZE;
+        m.sio2.memcard_data[0][page1_off..page1_off + 4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        // Configure real PS2 DVD disc metadata on `ps2-cdvd`.
+        m.cdvd.set_disc_metadata(ps2_cdvd::disc_type::PS2_DVD, 256, 0, true);
+
+        let summary = m.run_until_pc(bios.ee_kernel.launcher_wait_addr, 1, Some(15_000_000));
+        assert_eq!(summary.stop, StopReason::ReachedPc);
+        let iop_recv = m.read32(0x1000_F210, m.now).0;
+
+        // EE program:
+        // 1. INIT SIFCMD (`ee_rx_rend = 0x0021_0000`).
+        // 2. BIND LOADFILE (`80000006h`) and load all 7 `rom0:` modules by name:
+        //    SIO2MAN, PADMAN, MCMAN, MCSERV, CDVDMAN, CDVDFSV, LIBSD.
+        // 3. BIND & CALL PADMAN (`80000100h`) -> EE `0x0022_0000`.
+        // 4. BIND & CALL MCSERV (`80000400h`) -> EE `0x0022_0040`.
+        // 5. BIND & CALL CDVDFSV Init (`80000592h`), DiskReady (`8000059Ah`),
+        //    and SCmd (`80000593h` `08h ReadClock`) -> EE `0x0022_0080`..`0x0022_0100`.
+        let entry = 0x0010_0000u32;
+        let ee_rx_rend = 0x0021_0000u32;
+        let mut cursor = 0x0020_0000u32;
+        fn alloc_ee(ram: &mut [u8], cursor: &mut u32, data: &[u8]) -> u32 {
+            let addr = *cursor;
+            ram[addr as usize..addr as usize + data.len()].copy_from_slice(data);
+            *cursor = (addr + data.len() as u32 + 15) & !15;
+            addr
+        }
+
+        let pkt_init = alloc_ee(&mut m.bus.ram, &mut cursor, &encode_init_pkt(0, ee_rx_rend));
+        let sdd_init = alloc_ee(
+            &mut m.bus.ram,
+            &mut cursor,
+            &SifDmaTransfer { src: pkt_init, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+        );
+
+        let mut p = Assembler::new(entry);
+        emit_ee_sif_send_and_wait(&mut p, sdd_init, 1);
+        p.li32(reg::T0, 2_000);
+        let d0 = p.here();
+        p.addiu(reg::T0, reg::T0, -1);
+        p.bne(reg::T0, reg::ZERO, d0);
+        p.nop();
+
+        // Helper: emits EE BIND for `sid` -> stores `(server, buff)` in `($s0, $s1)`.
+        let emit_bind = |p: &mut Assembler, ram: &mut [u8], cursor: &mut u32, sid: u32| {
+            let pkt = alloc_ee(
+                ram,
+                cursor,
+                &SifRpcBindPkt { rec_id: 1, pkt_addr: 0, rpc_id: 1, client: 0x0018_0000, sid }
+                    .to_bytes(),
+            );
+            let sdd = alloc_ee(
+                ram,
+                cursor,
+                &SifDmaTransfer { src: pkt, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+            );
+            emit_ee_sif_rpc_roundtrip(p, sdd, 1);
+            p.li32(reg::T0, ee_rx_rend | 0x2000_0000);
+            p.lw(reg::S0, reg::T0, 36);
+            p.lw(reg::S1, reg::T0, 40);
+        };
+
+        // Helper: emits EE CALL to currently bound `($s0, $s1)` with `fno`,
+        // `payload`, and `ee_dst` reply buffer (`recv_size`).
+        let emit_call = |p: &mut Assembler,
+                         ram: &mut [u8],
+                         cursor: &mut u32,
+                         fno: u32,
+                         payload: &[u8],
+                         ee_dst: u32,
+                         recv_size: u32| {
+            let mut pay_aligned = payload.to_vec();
+            let sz = pay_aligned.len().div_ceil(16).max(1) * 16;
+            pay_aligned.resize(sz, 0);
+            let pay_addr = alloc_ee(ram, cursor, &pay_aligned);
+            let call_pkt = alloc_ee(
+                ram,
+                cursor,
+                &SifRpcCallPkt {
+                    rec_id: 2,
+                    pkt_addr: 0,
+                    rpc_id: 2,
+                    client: 0x0018_0000,
+                    rpc_number: fno,
+                    send_size: sz as u32,
+                    receive: ee_dst,
+                    recv_size,
+                    rmode: 0,
+                    server: 0,
+                }
+                .to_bytes(),
+            );
+            let mut sdd_bytes = [0u8; 32];
+            sdd_bytes[0..16].copy_from_slice(
+                &SifDmaTransfer { src: pay_addr, dest: 0, size: sz as u32, attr: 0 }.to_bytes(),
+            );
+            sdd_bytes[16..32].copy_from_slice(
+                &SifDmaTransfer { src: call_pkt, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+            );
+            let sdd = alloc_ee(ram, cursor, &sdd_bytes);
+            // Patch server ptr (+52) and sdd[0].dest (+4 = buff).
+            p.li32(reg::T2, call_pkt | 0x2000_0000);
+            p.sw(reg::S0, reg::T2, 52);
+            p.li32(reg::T2, sdd | 0x2000_0000);
+            p.sw(reg::S1, reg::T2, 4);
+            emit_ee_sif_rpc_roundtrip(p, sdd, 2);
+        };
+
+        // Load all 7 core `rom0:` modules via LOADFILE RPC (`80000006h`, fno=0).
+        emit_bind(&mut p, &mut m.bus.ram, &mut cursor, SID_LOADFILE);
+        for (i, path) in [
+            b"rom0:SIO2MAN\0".as_slice(),
+            b"rom0:PADMAN\0",
+            b"rom0:MCMAN\0",
+            b"rom0:MCSERV\0",
+            b"rom0:CDVDMAN\0",
+            b"rom0:CDVDFSV\0",
+            b"rom0:LIBSD\0",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            emit_call(
+                &mut p,
+                &mut m.bus.ram,
+                &mut cursor,
+                0,
+                path,
+                0x0023_0000 + (i as u32) * 16,
+                16,
+            );
+        }
+
+        // Call PADMAN (80000100h) on port 0.
+        emit_bind(&mut p, &mut m.bus.ram, &mut cursor, SID_PADMAN_0);
+        emit_call(&mut p, &mut m.bus.ram, &mut cursor, 0, &0u32.to_le_bytes(), 0x0022_0000, 16);
+
+        // Call MCSERV (80000400h) on port 0, slot 0.
+        emit_bind(&mut p, &mut m.bus.ram, &mut cursor, SID_MCSERV);
+        emit_call(&mut p, &mut m.bus.ram, &mut cursor, 0, &[0u8; 8], 0x0022_0040, 16);
+
+        // Call CDVDFSV Init (80000592h), DiskReady (8000059Ah), and SCmd (80000593h, 08h ReadClock).
+        emit_bind(&mut p, &mut m.bus.ram, &mut cursor, SID_CDVDFSV_INIT);
+        emit_call(&mut p, &mut m.bus.ram, &mut cursor, 0, &0u32.to_le_bytes(), 0x0022_0080, 16);
+
+        emit_bind(&mut p, &mut m.bus.ram, &mut cursor, SID_CDVDFSV_DISKREADY);
+        emit_call(&mut p, &mut m.bus.ram, &mut cursor, 0, &0u32.to_le_bytes(), 0x0022_00C0, 16);
+
+        let mut scmd_req = [0u8; 16];
+        scmd_req[0..4].copy_from_slice(&0x08u32.to_le_bytes()); // ReadClock S-command
+        emit_bind(&mut p, &mut m.bus.ram, &mut cursor, SID_CDVDFSV_SCMD);
+        emit_call(&mut p, &mut m.bus.ram, &mut cursor, 0, &scmd_req, 0x0022_0100, 32);
+
+        let done_pc = p.current_addr();
+        let done_lbl = p.here();
+        p.beq(reg::ZERO, reg::ZERO, done_lbl);
+        p.nop();
+        let prog_bytes = p.finish();
+
+        m.bus.ram[entry as usize..entry as usize + prog_bytes.len()].copy_from_slice(&prog_bytes);
+        m.ee.pc = entry;
+        m.ee.next_pc = entry + 4;
+        m.ee.gpr[29].set_lo_u64(0x01FF_FF00);
+
+        let res = m.run_until_pc(done_pc, 1, Some(3_000_000));
+        assert_eq!(res.stop, StopReason::ReachedPc, "EE stopped at 0x{:08X}", res.pc);
+
+        // 1. All 7 `rom0:` modules loaded with positive module IDs.
+        for i in 0..7u32 {
+            let mod_id = m.read32(0x0023_0000 + i * 16, m.now).0 as i32;
+            assert!(mod_id >= 1, "rom0 module {i} failed to load: mod_id={mod_id}");
+        }
+
+        // 2. PADMAN returned live DualShock 2 state (`RECV1 = 0x1100`, `[0xFF, 0x41, 0x5A, buttons]`).
+        assert_eq!(m.read32(0x0022_0000, m.now).0, ps2_sio2::RECV1_CONNECTED);
+        let pad_w1 = m.read32(0x0022_0004, m.now).0.to_le_bytes();
+        let pad_b4 = m.read32(0x0022_0008, m.now).0 as u8;
+        assert_eq!(&pad_w1[0..3], &[0xFF, 0x41, 0x5A]);
+        assert_eq!(u16::from_le_bytes([pad_w1[3], pad_b4]), !ps2_sio2::pad::buttons::CROSS);
+
+        // 3. MCSERV -> MCMAN -> SIO2MAN detected our 8 MB PS2 memory card (`detect=0, type=2`).
+        assert_eq!(m.read32(0x0022_0040, m.now).0, 0);
+        assert_eq!(m.read32(0x0022_0044, m.now).0, 2);
+
+        // 4. CDVDFSV -> CDVDMAN observed real `ps2-cdvd` PS2_DVD type, DiskReady=2, and RTC reply!
+        assert_eq!(m.read32(0x0022_0080, m.now).0, 1);
+        assert_eq!(m.read32(0x0022_0084, m.now).0, u32::from(ps2_cdvd::disc_type::PS2_DVD));
+        assert_eq!(m.read32(0x0022_00C0, m.now).0, 2);
+        assert_eq!(m.read32(0x0022_0100, m.now).0, 1);
+        assert_eq!(m.bus.ram[0x0022_0110], 0x00, "ReadClock status byte 0 == 0");
+
+        // 5. Now exercise IOP-side exported APIs of MCMAN (`12h McReadPage`),
+        //    CDVDMAN (`09h sceCdGetToc` + `0Bh sceCdSync`), and LIBSD (`04h sceSdInit`,
+        //    `07h sceSdSetSwitch`, `11h sceSdVoiceTrans`, `13h sceSdVoiceTransStatus`)
+        //    through a dynamically loaded IOP IRX!
+        let mut hb = IrxBuilder::new();
+        let hb_start = hb.asm.new_label();
+        let mc_stubs = hb.emit_import_table(EXPORT_NAME_MCMAN, 0x0101, &[0x12]);
+        let imp_mc_read = mc_stubs[0];
+        let cd_stubs = hb.emit_import_table(EXPORT_NAME_CDVDMAN, 0x0101, &[0x09, 0x0B]);
+        let imp_cd_toc = cd_stubs[0];
+        let imp_cd_sync = cd_stubs[1];
+        let sd_stubs = hb.emit_import_table(EXPORT_NAME_LIBSD, 0x0101, &[0x04, 0x07, 0x11, 0x13]);
+        let imp_sd_init = sd_stubs[0];
+        let imp_sd_switch = sd_stubs[1];
+        let imp_sd_vtrans = sd_stubs[2];
+        let imp_sd_vstat = sd_stubs[3];
+
+        hb.asm.bind(hb_start);
+        hb.asm.addiu(reg::SP, reg::SP, -32);
+        hb.asm.sw(reg::RA, reg::SP, 28);
+        // MCMAN::McReadPage(0, 0, 1, 0x0013_0000)
+        hb.asm.mov(reg::A0, reg::ZERO);
+        hb.asm.mov(reg::A1, reg::ZERO);
+        hb.asm.addiu(reg::A2, reg::ZERO, 1);
+        hb.asm.li32(reg::A3, 0x0013_0000);
+        hb.jal_reloc(imp_mc_read);
+        hb.asm.nop();
+        // CDVDMAN::sceCdGetToc(0x0013_1000) + sceCdSync(0)
+        hb.asm.li32(reg::A0, 0x0013_1000);
+        hb.jal_reloc(imp_cd_toc);
+        hb.asm.nop();
+        hb.asm.mov(reg::A0, reg::ZERO);
+        hb.jal_reloc(imp_cd_sync);
+        hb.asm.nop();
+        // LIBSD::sceSdInit(0), sceSdSetSwitch(0 (Core0 KON), 0x0000_0005),
+        // sceSdVoiceTrans(0, 0 (write), 0x0013_2000, 0x4000, 16) + wait.
+        hb.asm.mov(reg::A0, reg::ZERO);
+        hb.jal_reloc(imp_sd_init);
+        hb.asm.nop();
+        hb.asm.mov(reg::A0, reg::ZERO);
+        hb.asm.addiu(reg::A1, reg::ZERO, 0x0005);
+        hb.jal_reloc(imp_sd_switch);
+        hb.asm.nop();
+        hb.asm.mov(reg::A0, reg::ZERO); // chan 0 (Core 0)
+        hb.asm.mov(reg::A1, reg::ZERO); // mode 0 (write)
+        hb.asm.li32(reg::A2, 0x0013_2000); // IOP src
+        hb.asm.li32(reg::A3, 0x0000_4000); // SPU2 byte addr 0x4000 (halfword 0x2000)
+        hb.asm.addiu(reg::T0, reg::ZERO, 16);
+        hb.asm.sw(reg::T0, reg::SP, 16);
+        hb.jal_reloc(imp_sd_vtrans);
+        hb.asm.nop();
+        hb.asm.mov(reg::A0, reg::ZERO);
+        hb.asm.addiu(reg::A1, reg::ZERO, 1); // blocking wait
+        hb.jal_reloc(imp_sd_vstat);
+        hb.asm.nop();
+        // Mark completion at IOP 0x0013_3000.
+        hb.asm.li32(reg::T0, 0x0013_3000);
+        hb.asm.addiu(reg::T1, reg::ZERO, 1);
+        hb.asm.sw(reg::T1, reg::T0, 0);
+        hb.asm.mov(reg::V0, reg::ZERO);
+        hb.asm.lw(reg::RA, reg::SP, 28);
+        hb.asm.addiu(reg::SP, reg::SP, 32);
+        hb.asm.jr(reg::RA);
+        hb.asm.nop();
+
+        let hw_irx = hb.finish_elf(hb_start);
+        m.iop.ram[0x0014_0000..0x0014_0000 + hw_irx.len()].copy_from_slice(&hw_irx);
+        // Seed 16 bytes of PCM data at IOP 0x0013_2000 for LIBSD DMA into SPU2 RAM.
+        m.iop.write_ram32(0x0013_2000, 0x1122_3344);
+        m.iop.write_ram32(0x0013_2004, 0x5566_7788);
+
+        let load_buf_fn = find_iop_export(&m.iop, ps2_bios::irx::EXPORT_NAME_MODLOAD, 0x0A);
+        let start_mod_fn = find_iop_export(&m.iop, ps2_bios::irx::EXPORT_NAME_MODLOAD, 0x08);
+        let stub_addr = 0x0015_0000u32;
+        let mut s = Assembler::new(stub_addr);
+        s.li32(reg::A0, 0x0014_0000);
+        s.jal_abs(load_buf_fn);
+        s.nop();
+        s.mov(reg::A0, reg::V0);
+        s.mov(reg::A1, reg::ZERO);
+        s.mov(reg::A2, reg::ZERO);
+        s.mov(reg::A3, reg::ZERO);
+        s.jal_abs(start_mod_fn);
+        s.nop();
+        let spin = s.here();
+        s.beq(reg::ZERO, reg::ZERO, spin);
+        s.nop();
+        let stub_bytes = s.finish();
+        m.iop.ram[stub_addr as usize..stub_addr as usize + stub_bytes.len()]
+            .copy_from_slice(&stub_bytes);
+        m.iop.cpu.set_pc(stub_addr);
+
+        m.run_ee_until(m.now + 2_000_000);
+
+        assert_eq!(
+            m.iop.read_ram32(0x0013_3000),
+            1,
+            "IOP hardware-driver test IRX completed (iop_pc=0x{:08X})",
+            m.iop.cpu.pc
+        );
+        // Verify MCMAN::McReadPage read page 1 from real `ps2-sio2` flash!
+        assert_eq!(&m.iop.ram[0x0013_0000..0x0013_0004], &[0x11, 0x22, 0x33, 0x44]);
+        // Verify CDVDMAN::sceCdGetToc transferred DVD TOC over real IOP DMA ch 3!
+        assert_eq!(m.iop.ram[0x0013_1000], 0x04, "single-layer DVD TOC header byte");
+        // Verify LIBSD wrote Core 0 KON and DMA'd PCM words into real `ps2-spu2` RAM at 0x4000!
+        assert_eq!(m.spu2.cores[0].kon, 0x0000_0005);
+        assert_eq!(u32::from_le_bytes(m.spu2.ram[0x4000..0x4004].try_into().unwrap()), 0x1122_3344);
+        assert_eq!(u32::from_le_bytes(m.spu2.ram[0x4004..0x4008].try_into().unwrap()), 0x5566_7788);
     }
 
     #[test]

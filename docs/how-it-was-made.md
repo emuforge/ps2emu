@@ -14,8 +14,8 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
 | Toshiba *TX System RISC: TX79 Core Architecture* (Rev. 2.0) allowed as a public chip maker's data sheet for R5900 specifics (2026-12-15) | `ps2-ee` (R5900 interpreter, MMI, COP0, TLB, caches, COP1) and `docs/hw/ee.md` |
 | ps2autotests used, pinned by commit, outside the repository; ps2sdk only as the toolchain that builds them, not as a source (2026-12-15) | `ps2-bus` (RAM, scratchpad, 10-channel DMAC, INTC, 4 timers), `ps2emu-core` (scheduler, ELF32 sideloader, `FrameClock`, atomic 13-section savestates) and `apps/ps2emu-dev` |
 | The place of each option in `docs/features.md` as proposed; WebAssembly decided after the interpreters are measured (2026-12-15) | Shared `forge-r3000` (from `ps1-r3000`) and `forge-disc` DVD/UDF additions; Milestone 3 hardware subsystems (`ps2-gif`, `ps2-gs`, `ps2-vu`, `ps2-vif`, `ps2-iop`, `ps2-sif`, `ps2-cdvd`, `ps2-spu2`, `ps2-sio2`, `ps2-ipu`), their `docs/hw/` pages, and full `ps2emu-core` wiring |
-| Builds and `tools/check.sh` run in throwaway `rust:1.100.0` containers on an owner-approved build host, with capped CPU, memory and disk use; external test suites need a separate decision before running there (2026-12-15) | `tools/check.sh` runs on the interfaces, Milestone 2, `forge` shared crates, Milestone 3, and Milestone 4 Stage 1 (plus `ps2emu-dev --features firmware` checks), `Cargo.lock`, and the formatting and link fixes they found |
-| Reviewed commits and approved pushes go directly to `main` (not PR branches) to avoid unneeded CI usage, while keeping the human confirmation gate before every commit and push (2026-12-15) | `ps2-bios` Stage 1 (MIPS assembler, `ROMDIR`, `SYSTEM.CNF`, dual-CPU boot, 18 EE syscalls), zero-cost observer hooks, `forge-firmware` `Watched::returned` hook, and `apps/ps2emu-dev --features firmware` `compare` boundary watch |
+| Builds and `tools/check.sh` run in throwaway `rust:1.100.0` containers on an owner-approved build host, with capped CPU, memory and disk use; external test suites need a separate decision before running there (2026-12-15) | `tools/check.sh` runs on the interfaces, Milestone 2, `forge` shared crates, Milestone 3, and Milestone 4 Stages 1 and 2 (plus `ps2emu-dev --features firmware` checks), `Cargo.lock`, and the formatting and link fixes they found |
+| Reviewed commits and approved pushes go directly to `main` (not PR branches) to avoid unneeded CI usage, while keeping the human confirmation gate before every commit and push (2026-12-15) | `ps2-bios` Stage 1 (MIPS assembler, `ROMDIR`, `SYSTEM.CNF`, dual-CPU boot, 18 EE syscalls), Stage 2 (`76h`/`77h` SIF DMA, `IOPBOOT`, 14 boot-resident IOP kernel/service IRXs, `LOADCORE`/ELF32 MIPS relocations, SIF CMD/RPC, and 7 core `rom0:` IRXs), zero-cost observer hooks, `forge-firmware` `Watched::returned` hook, and `apps/ps2emu-dev --features firmware` `compare` boundary watch |
 
 ## How it was built, in order
 
@@ -53,6 +53,16 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
    `apps/ps2emu-dev --features firmware` `compare` command (off by default, structural-only ROM check, ROM and
    IOP kernel byte masking, and measured-command refusal). Verified with `forge-firmware` tests, full
    `tools/check.sh`, and `ps2emu-dev --features firmware` clippy and tests on the owner-approved build host.
+7. **The BIOS Stage 2 (IOP kernel, `LOADCORE`/IRX loader, SIF RPC, and core `rom0:` modules) and savestate test coverage** (2026-12-16):
+   expanded the deterministic 4 MB `ROMDIR` image with pure-Rust MIPS I `IOPBOOT`, 14 boot-resident relocatable ELF32 IRXs
+   (`SYSMEM`, `LOADCORE`, `EXCEPMAN`, `INTRMANI`, `DMACMAN`, `TIMEMANI`, `IOMAN`, `ROMDRV`, `MODLOAD`, `SIFMAN`,
+   `SIFCMD`, `LOADFILE`, `FILEIO`, `EESYNC`), and 7 on-demand `rom0:` IRXs (`SIO2MAN`, `PADMAN`, `MCMAN`, `MCSERV`,
+   `CDVDMAN`, `CDVDFSV`, `LIBSD`) driving real `ps2-sio2`, `ps2-cdvd`, and `ps2-spu2` hardware; wired EE syscalls
+   `76h` (`SifDmaStat`) and `77h` (`SifSetDma`) for end-to-end EE <-> IOP SIF CMD/RPC over real SIF0/SIF1 DMA; added
+   `ps2-bios` unit tests, 4 dual-CPU `ps2emu-core` integration tests, and per-crate mutated savestate round-trip and
+   truncated-input tests in `ps2-cdvd`, `ps2-spu2`, `ps2-sio2` (verifying 8 MB memory-card flash exclusion across
+   load), and `ps2-ipu`. Verified with full `tools/check.sh` and `ps2emu-dev --features firmware` clippy and tests on
+   the owner-approved build host.
 
 ## Verification methods
 
@@ -76,11 +86,12 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
 
 - **Verified so far:** workspace build, lint, license, documentation, unit tests, cross-subsystem integration tests,
   savestate layout pins, atomic savestate reload determinism, lazy-vs-stepped timing equivalence across all
-  Milestone 2 and Milestone 3 hardware crates, `ps2-bios` Stage 1 boot and syscall tests, synthetic mock-ROM
-  `forge-firmware` boundary tests, and shared `forge-r3000`, `forge-disc` DVD/UDF, and `forge-firmware` checks.
+  Milestone 2 and Milestone 3 hardware crates, `ps2-bios` Stage 1 and Stage 2 boot, EE syscall, IRX relocation/linking,
+  SIF CMD/RPC, and `rom0:` hardware-driver tests, synthetic mock-ROM `forge-firmware` boundary tests, and shared
+  `forge-r3000`, `forge-disc` DVD/UDF, and `forge-firmware` checks.
 - **Not verified yet:** no external `ps2autotests` ROMs, `SingleStepTests/r3000` dataset, or hardware console
   measurements have been run yet; live `compare` against an owner's local BIOS dump runs on the owner's machine
-  only; `ps2-bios` Stages 2 and 3 (IOP kernel, `LOADCORE`/IRX loader, SIF RPC, `rom0:` modules), front ends
+  only; `ps2-bios` Stage 3 (EE/IOP cooperative threading, `SYSCLIB`, `UDNL` reboot, disc/ELF launcher), front ends
   (Milestone 5), VU micro-mode lower binary decoding and EE COP2 wiring, VIF `V4-5`/`CYCLE`/`MASK`/`MODE`
   1..=3 unpacking, SPU2 voice synthesis, and IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding are not implemented
   yet; and no commercial games have been booted.

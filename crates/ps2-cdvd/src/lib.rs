@@ -1553,4 +1553,126 @@ mod tests {
         let mut words = [0u32; 4];
         let _ = loaded.transfer_words(Direction::FromPeer, &mut words, 100);
     }
+
+    #[test]
+    fn mutated_savestate_round_trips_and_rejects_truncated_bytes() {
+        let mut original = Cdvd {
+            at: 123_456,
+            n_command: 0x08,
+            i_stat: i_stat::DATA_READY | i_stat::CMD_COMPLETE,
+            status: drive_status::SPINNING | drive_status::READING,
+            sticky_status: drive_status::SPINNING | drive_status::READING | drive_status::PAUSED,
+            disc_type: disc_type::PS2_DVD,
+            s_command: 0x41,
+            error: 0x12,
+            n_status_reg: n_status::BUSY | n_status::READY,
+            irq_lines: 1 << (IopIrq::Cdvd as u32),
+            n_param_len: 8,
+            s_param_len: 6,
+            s_result_pos: 2,
+            s_result_len: 9,
+            phase: NPhase::ReadingSector,
+            read_kind: ReadKind::Dvd,
+            event_at: 175_000,
+            head_sector: 512,
+            target_sector: 520,
+            sectors_remaining: 4,
+            block_size: DVD_DATA_FRAME as u16,
+            disc_sectors: 2_000_000,
+            disc_layer_break: 1_000_000,
+            disc_is_dvd: true,
+            dvd_forbidden: true,
+            config_open: true,
+            config_offset: 32,
+            sector_pos: 128,
+            sector_len: DVD_DATA_FRAME as u16,
+            needs_sector_fill: true,
+            fill_sector_lba: 521,
+            rtc_epoch_secs: 157_766_405,
+            rtc_base_cycle: 100_000,
+            ..Default::default()
+        };
+        for (i, b) in original.n_params.iter_mut().enumerate() {
+            *b = (0xA0 + i) as u8;
+        }
+        for (i, b) in original.s_params.iter_mut().enumerate() {
+            *b = (0x50 + i) as u8;
+        }
+        for (i, b) in original.s_result.iter_mut().enumerate() {
+            *b = (0xC0 + i) as u8;
+        }
+        for (i, b) in original.config_nvram.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(7);
+        }
+        for (i, b) in original.sector_buf.iter_mut().enumerate() {
+            *b = ((i * 11) ^ 0x5A) as u8;
+        }
+        for (i, b) in original.toc_buf.iter_mut().enumerate() {
+            *b = ((i * 5) ^ 0xA5) as u8;
+        }
+
+        let mut save = StateIo::save();
+        original.state_section(&mut save);
+        assert_eq!(save.failed(), None);
+        let bytes = save.into_bytes();
+
+        // Load into a differently mutated instance so every field must be overwritten.
+        let mut loaded = Cdvd {
+            at: 999_999,
+            n_command: 0x06,
+            i_stat: i_stat::EJECT,
+            status: drive_status::SEEKING,
+            sticky_status: drive_status::TRAY_OPEN,
+            disc_type: disc_type::PS2_CD,
+            s_command: 0x08,
+            error: 0x33,
+            n_status_reg: n_status::BUSY,
+            irq_lines: 0,
+            n_params: [0x11; 16],
+            n_param_len: 3,
+            s_params: [0x22; 16],
+            s_param_len: 4,
+            s_result: [0x33; 16],
+            s_result_pos: 1,
+            s_result_len: 5,
+            phase: NPhase::Seeking,
+            read_kind: ReadKind::Cd,
+            event_at: 1_100_000,
+            head_sector: 99,
+            target_sector: 200,
+            sectors_remaining: 12,
+            block_size: 2048,
+            disc_sectors: 300_000,
+            disc_layer_break: 0,
+            disc_is_dvd: false,
+            dvd_forbidden: false,
+            config_open: false,
+            config_nvram: [0xEE; 64],
+            config_offset: 16,
+            sector_buf: [0xCC; SECTOR],
+            sector_pos: 16,
+            sector_len: 2048,
+            needs_sector_fill: false,
+            fill_sector_lba: 7,
+            toc_buf: [0xDD; DVD_DATA_FRAME],
+            rtc_epoch_secs: 42,
+            rtc_base_cycle: 10,
+        };
+        let mut load = StateIo::load(bytes.clone());
+        loaded.state_section(&mut load);
+        assert_eq!(load.failed(), None);
+        assert_eq!(loaded, original);
+
+        // Truncated streams fail cleanly without panicking on subsequent operations.
+        for cut in [0usize, 8, bytes.len() / 2, bytes.len() - 1] {
+            let mut target = Cdvd::default();
+            let mut trunc_load = StateIo::load(bytes[..cut].to_vec());
+            target.state_section(&mut trunc_load);
+            assert!(trunc_load.failed().is_some(), "expected error for truncated length {cut}");
+            let _ = target.read8(reg::S_RESULT, target.at);
+            target.catch_up(target.at + 64);
+            let mut words = [0u32; 4];
+            let _ = target.transfer_words(Direction::FromPeer, &mut words, target.at);
+        }
+    }
 }

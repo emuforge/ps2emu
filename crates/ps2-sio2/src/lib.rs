@@ -794,4 +794,172 @@ mod tests {
         let _ = loaded.read8(reg::FIFOOUT, 100);
         loaded.write32(reg::CTRL, 0x01, 100);
     }
+
+    #[test]
+    fn mutated_savestate_round_trips_preserves_8mb_memcard_flash_and_rejects_truncated_bytes() {
+        let mut original = Sio2 {
+            at: 88_000,
+            ctrl: 0x0000_03BC,
+            recv: [RECV1_CONNECTED, RECV2_DEFAULT, 0x1234_5678],
+            istat: 0x0001,
+            irq_lines: 1 << (IopIrq::Sio2 as u32),
+            fifo_in_len: 1_536,
+            fifo_out_pos: 37,
+            fifo_out_len: 1_792,
+            transfer_busy: true,
+            transfer_done_at: 96_000,
+            pending_recv1: RECV1_CONNECTED,
+            ..Default::default()
+        };
+        for (i, w) in original.send3.iter_mut().enumerate() {
+            *w = 0x0004_0000 | ((i as u32) << 8) | (i as u32 & 3);
+        }
+        for (i, w) in original.send12.iter_mut().enumerate() {
+            *w = 0x0005_0010 + i as u32 * 0x111;
+        }
+        for (i, b) in original.fifo_in.iter_mut().enumerate() {
+            *b = ((i * 13) ^ 0x3C) as u8;
+        }
+        for (i, b) in original.fifo_out.iter_mut().enumerate() {
+            *b = ((i * 17) ^ 0xC3) as u8;
+        }
+
+        // Non-default pad, memory card controller, and multitap state on both ports.
+        original.pads[0] = Pad {
+            connected: true,
+            kind: pad::PadKind::DualShock2,
+            mode: pad::PadMode::DualShock2,
+            config_mode: true,
+            button_mask: [0xAA, 0x55, 0x01],
+            rumble_map: [0x00, 0x01, 0x02, 0x03, 0xFF, 0xFE],
+            input: pad::PadInput {
+                buttons: !(pad::buttons::CROSS | pad::buttons::START),
+                rx: 0x10,
+                ry: 0xE0,
+                lx: 0x40,
+                ly: 0xC0,
+                pressures: [10, 20, 30, 40, 50, 60, 255, 70, 80, 90, 100, 110],
+            },
+        };
+        original.pads[1] = Pad {
+            connected: true,
+            kind: pad::PadKind::DualShock,
+            mode: pad::PadMode::Analog,
+            config_mode: false,
+            button_mask: [0xFF, 0x0F, 0x03],
+            rumble_map: [0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF],
+            input: pad::PadInput {
+                buttons: !pad::buttons::CIRCLE,
+                rx: 0x70,
+                ry: 0x90,
+                lx: 0x20,
+                ly: 0xD0,
+                pressures: [1; 12],
+            },
+        };
+        original.memcards[0] = MemcardState {
+            connected: true,
+            terminator: 0x66,
+            active_page: 4_096,
+            byte_offset: 256,
+            page_size: memcard::PAGE_DATA_SIZE,
+            erase_block_pages: memcard::PAGES_PER_ERASE_BLOCK,
+            total_pages: memcard::TOTAL_PAGES,
+        };
+        original.memcards[1] = MemcardState {
+            connected: true,
+            terminator: 0x77,
+            active_page: 12_345,
+            byte_offset: 128,
+            page_size: memcard::PAGE_DATA_SIZE,
+            erase_block_pages: memcard::PAGES_PER_ERASE_BLOCK,
+            total_pages: memcard::TOTAL_PAGES,
+        };
+        original.multitaps[0] = Multitap { connected: true, pad_slot: 2, memcard_slot: 1 };
+        original.multitaps[1] = Multitap { connected: true, pad_slot: 3, memcard_slot: 2 };
+
+        // Attach non-default full 8 MB flash images (528 * 16,384 = 8,650,752 bytes).
+        original.memcard_data[0] = vec![0xA1; CARD_BYTE_SIZE];
+        original.memcard_data[0][0..4].copy_from_slice(&[0x10, 0x20, 0x30, 0x40]);
+        original.memcard_data[0][CARD_BYTE_SIZE - 4..].copy_from_slice(&[0x40, 0x30, 0x20, 0x10]);
+        original.memcard_data[1] = vec![0xB2; CARD_BYTE_SIZE];
+
+        let mut save = StateIo::save();
+        original.state_section(&mut save);
+        assert_eq!(save.failed(), None);
+        let bytes = save.into_bytes();
+        // The 8 MB flash arrays must not be serialized into the savestate stream.
+        assert!(bytes.len() < CARD_BYTE_SIZE);
+
+        // Load into a differently mutated target holding distinct 8 MB flash bytes.
+        let mut target = Sio2 {
+            at: 12_345,
+            send3: [0x9999; 16],
+            send12: [0x8888; 8],
+            ctrl: 0x0000_0001,
+            recv: [RECV1_DISCONNECTED, 0, 0xDEAD_BEEF],
+            istat: 0,
+            irq_lines: 0,
+            fifo_in: [0xEE; FIFO_CAPACITY],
+            fifo_in_len: 10,
+            fifo_out: [0xDD; FIFO_CAPACITY],
+            fifo_out_pos: 2,
+            fifo_out_len: 12,
+            transfer_busy: false,
+            transfer_done_at: NEVER,
+            pending_recv1: RECV1_DISCONNECTED,
+            ..Default::default()
+        };
+        let mut expected_flash0 = vec![0x5C; CARD_BYTE_SIZE];
+        expected_flash0[0..4].copy_from_slice(&[0xDE, 0xAD, 0xC0, 0xDE]);
+        expected_flash0[CARD_BYTE_SIZE / 2] = 0x99;
+        expected_flash0[CARD_BYTE_SIZE - 4..].copy_from_slice(&[0xFE, 0xED, 0xFA, 0xCE]);
+        let expected_flash1 = vec![0x7E; CARD_BYTE_SIZE];
+        target.memcard_data[0] = expected_flash0.clone();
+        target.memcard_data[1] = expected_flash1.clone();
+
+        let mut load = StateIo::load(bytes.clone());
+        target.state_section(&mut load);
+        assert_eq!(load.failed(), None);
+
+        // (a) Controller, register, FIFO, pad, memcard controller, and multitap state restored.
+        let mut expected_state = original.clone();
+        expected_state.memcard_data = [expected_flash0.clone(), expected_flash1.clone()];
+        assert_eq!(target, expected_state);
+
+        // (b) Target 8 MB memcard_data flash bytes remained completely untouched across load.
+        assert_eq!(target.memcard_data[0], expected_flash0);
+        assert_eq!(target.memcard_data[1], expected_flash1);
+
+        // Also mutate original's 8 MB flash AFTER saving, dirty controller regs, reload, and
+        // confirm the post-save flash writes survive savestate load intact.
+        original.memcard_data[0][0..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        original.memcard_data[0][CARD_BYTE_SIZE - 1] = 0x77;
+        let post_save_flash0 = original.memcard_data[0].clone();
+        let post_save_flash1 = original.memcard_data[1].clone();
+        original.ctrl = 0;
+        original.fifo_in_len = 0;
+        original.memcards[0].terminator = 0x55;
+        let mut reload = StateIo::load(bytes.clone());
+        original.state_section(&mut reload);
+        assert_eq!(reload.failed(), None);
+        assert_eq!(original.ctrl, 0x0000_03BC);
+        assert_eq!(original.fifo_in_len, 1_536);
+        assert_eq!(original.memcards[0].terminator, 0x66);
+        assert_eq!(original.memcard_data[0], post_save_flash0);
+        assert_eq!(original.memcard_data[1], post_save_flash1);
+
+        // Truncated streams fail cleanly without panicking or disturbing memcard_data.
+        for cut in [0usize, 8, bytes.len() / 2, bytes.len() - 1] {
+            let mut bad_target = Sio2::default();
+            bad_target.memcard_data[0] = vec![0x33; 1024];
+            let mut trunc_load = StateIo::load(bytes[..cut].to_vec());
+            bad_target.state_section(&mut trunc_load);
+            assert!(trunc_load.failed().is_some(), "expected error for truncated length {cut}");
+            assert_eq!(bad_target.memcard_data[0], vec![0x33; 1024]);
+            let _ = bad_target.read8(reg::FIFOOUT, bad_target.at);
+            bad_target.write32(reg::CTRL, 0x01, bad_target.at);
+            bad_target.catch_up(bad_target.at + 32);
+        }
+    }
 }
