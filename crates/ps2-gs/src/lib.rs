@@ -12,10 +12,12 @@
 //! All documented register addresses, formats, and formulas come from ps2tek
 //! at the commit named in `docs/hw/README.md`, with `SIGNAL`/`LABEL` masked
 //! `SIGLBLID` updates and `CSR[SIGNAL]` write-1-to-clear behavior verified
-//! against `ps2autotests` (`97469ff`). Items not yet settled (the GS's own
-//! clock, remaining `CSR`/`IMR` and PCRTC register bit layouts, intra-page
-//! VRAM and CSM1 CLUT swizzle tables, and `CLAMP`/`TEXA`/`DIMX`/`DTHE`/`PABE`/
-//! `FBA`/`SCANMSK` bit layouts) remain listed in `docs/hw/gs.md`.
+//! against `ps2autotests` (`97469ff`), and PCRTC display readout (`PMODE`,
+//! `DISPFB1/2`, `DISPLAY1/2`) matching `FRAME` page/block/PSM units and game
+//! boundary observations. Items not yet settled (the GS's own clock, remaining
+//! `CSR`/`IMR` and PCRTC register bit layouts, intra-page VRAM and CSM1 CLUT
+//! swizzle tables, and `CLAMP`/`TEXA`/`DIMX`/`DTHE`/`PABE`/`FBA`/`SCANMSK`
+//! bit layouts) remain listed in `docs/hw/gs.md`.
 #![forbid(unsafe_code)]
 
 pub mod crtc;
@@ -25,7 +27,7 @@ pub mod texture;
 pub mod transfer;
 pub mod vram;
 
-pub use crtc::{DisplayCircuit, VideoStandard, VideoTiming};
+pub use crtc::{DisplayCircuit, VideoStandard, VideoTiming, pcrtc_display_circuit};
 pub use vram::VRAM_LEN;
 
 use forge_state::{StateIo, state_struct};
@@ -351,6 +353,57 @@ impl Gs {
         let taken = lines.take();
         self.iop_irqs = lines.0;
         taken
+    }
+
+    /// Resolves the active 1x [`DisplayCircuit`] from the PCRTC privileged
+    /// registers (`PMODE`, `DISPFB1/2`, `DISPLAY1/2`), falling back to drawing
+    /// context 1 (`FRAME_1`) when PCRTC has not been configured, and finally to
+    /// `640x448` (NTSC) or `640x512` (PAL) in `PSMCT32` at page 0.
+    #[must_use]
+    pub fn display_circuit(&self) -> DisplayCircuit {
+        if let Some(circuit) = crtc::pcrtc_display_circuit(
+            self.privileged[Privileged::Pmode as usize],
+            self.privileged[Privileged::Dispfb1 as usize],
+            self.privileged[Privileged::Display1 as usize],
+            self.privileged[Privileged::Dispfb2 as usize],
+            self.privileged[Privileged::Display2 as usize],
+            self.standard,
+        ) {
+            return circuit;
+        }
+
+        let default_height = match self.standard {
+            VideoStandard::Ntsc => 448,
+            VideoStandard::Pal => 512,
+        };
+        let frame1 = &self.contexts[0];
+        let fbw = frame1.frame_width_blocks();
+        if fbw > 0 {
+            let psm = match frame1.frame_psm() {
+                p @ (vram::Psm::Ct32 | vram::Psm::Ct24 | vram::Psm::Ct16 | vram::Psm::Ct16S) => p,
+                _ => vram::Psm::Ct32,
+            };
+            let width = (fbw * 64).clamp(64, 1024) as u16;
+            return DisplayCircuit {
+                fbp_pages: (frame1.frame & 0x1FF) as u16,
+                fbw_blocks: fbw as u8,
+                psm,
+                dbx: 0,
+                dby: 0,
+                width,
+                height: default_height,
+            };
+        }
+
+        DisplayCircuit {
+            fbp_pages: 0,
+            fbw_blocks: 10,
+            psm: vram::Psm::Ct32,
+            dbx: 0,
+            dby: 0,
+            width: 640,
+            height: default_height,
+        }
     }
 
     /// Reads an exact 1x RGBA8888 picture from VRAM using `circuit` into
@@ -1450,5 +1503,163 @@ mod tests {
         assert_eq!(after_reset & CSR_W1C_MASK, 0);
         assert_eq!(after_reset & CSR_RESET, 0);
         assert_eq!(after_reset & 0xC000, CSR_FIFO_EMPTY);
+    }
+
+    fn pack_dispfb(fbp_pages: u64, fbw_blocks: u64, psm: Psm, dbx: u64, dby: u64) -> u64 {
+        (fbp_pages & 0x1FF)
+            | ((fbw_blocks & 0x3F) << 9)
+            | ((psm as u64 & 0x1F) << 15)
+            | ((dbx & 0x7FF) << 32)
+            | ((dby & 0x7FF) << 43)
+    }
+
+    fn pack_display(magh: u64, magv: u64, dw: u64, dh: u64) -> u64 {
+        ((magh & 0xF) << 23) | ((magv & 0x3) << 27) | ((dw & 0xFFF) << 32) | ((dh & 0x7FF) << 44)
+    }
+
+    #[test]
+    fn pcrtc_display_circuit_decodes_en1_en2_fallbacks_and_clamps() {
+        // 1. PMODE.EN1 with non-zero FBP, MAGH=3, DW=2559, DH=447 -> 640x448.
+        let dispfb1 = pack_dispfb(70, 10, Psm::Ct32, 0, 0);
+        let display1 = pack_display(3, 0, 2559, 447);
+        assert_eq!(
+            pcrtc_display_circuit(0x1, dispfb1, display1, 0, 0, VideoStandard::Ntsc),
+            Some(DisplayCircuit {
+                fbp_pages: 70,
+                fbw_blocks: 10,
+                psm: Psm::Ct32,
+                dbx: 0,
+                dby: 0,
+                width: 640,
+                height: 448,
+            })
+        );
+
+        // 2. PMODE.EN2 selects DISPFB2/DISPLAY2 with DBX/DBY offset and PSMCT16.
+        let dispfb2 = pack_dispfb(12, 2, Psm::Ct16, 4, 2);
+        let display2 = pack_display(3, 1, 255, 127);
+        assert_eq!(
+            pcrtc_display_circuit(0x2, dispfb1, display1, dispfb2, display2, VideoStandard::Ntsc),
+            Some(DisplayCircuit {
+                fbp_pages: 12,
+                fbw_blocks: 2,
+                psm: Psm::Ct16,
+                dbx: 4,
+                dby: 2,
+                width: 64,
+                height: 64,
+            })
+        );
+
+        // 3. Zero DW/DH falls back to FBW*64 (clamped) and standard height (PAL=512).
+        let dispfb_wide = pack_dispfb(3, 20, Psm::Ct8, 0, 0);
+        assert_eq!(
+            pcrtc_display_circuit(0x1, dispfb_wide, 0, 0, 0, VideoStandard::Pal),
+            Some(DisplayCircuit {
+                fbp_pages: 3,
+                fbw_blocks: 20,
+                psm: Psm::Ct32,
+                dbx: 0,
+                dby: 0,
+                width: 1024,
+                height: 512,
+            })
+        );
+
+        // 4. Neither EN1 nor EN2 set: fall back to DISPFB1 if FBW > 0, else DISPFB2.
+        assert_eq!(
+            pcrtc_display_circuit(0x0, dispfb1, display1, dispfb2, display2, VideoStandard::Ntsc)
+                .map(|c| c.fbp_pages),
+            Some(70)
+        );
+        assert_eq!(
+            pcrtc_display_circuit(0x0, 0, 0, dispfb2, display2, VideoStandard::Ntsc)
+                .map(|c| c.fbp_pages),
+            Some(12)
+        );
+        assert_eq!(pcrtc_display_circuit(0x0, 0, 0, 0, 0, VideoStandard::Ntsc), None);
+
+        // 5. EN1 set with FBW1 == 0 and EN2 clear does not fall back to DISPFB2.
+        assert_eq!(pcrtc_display_circuit(0x1, 0, 0, dispfb2, display2, VideoStandard::Ntsc), None);
+    }
+
+    #[test]
+    fn gs_display_circuit_falls_back_cleanly_and_reads_vram_through_pcrtc() {
+        // 1. Default fallback when both PCRTC and FRAME_1 are zero.
+        let mut gs = Gs::new();
+        assert_eq!(
+            gs.display_circuit(),
+            DisplayCircuit {
+                fbp_pages: 0,
+                fbw_blocks: 10,
+                psm: Psm::Ct32,
+                dbx: 0,
+                dby: 0,
+                width: 640,
+                height: 448,
+            }
+        );
+        gs.set_standard(VideoStandard::Pal);
+        assert_eq!(gs.display_circuit().height, 512);
+        gs.set_standard(VideoStandard::Ntsc);
+
+        // 2. FRAME_1 fallback when PCRTC registers are zero.
+        gs.write_reg(reg::FRAME_1, pack_frame(8, 5, Psm::Ct24, 0), 1);
+        assert_eq!(
+            gs.display_circuit(),
+            DisplayCircuit {
+                fbp_pages: 8,
+                fbw_blocks: 5,
+                psm: Psm::Ct24,
+                dbx: 0,
+                dby: 0,
+                width: 320,
+                height: 448,
+            }
+        );
+
+        // 3. PCRTC circuit 1 overrides FRAME_1 and reads real RGBA8888 pixels from VRAM page 70.
+        gs.write_reg(reg::FRAME_1, pack_frame(70, 2, Psm::Ct32, 0), 2);
+        gs.write_reg(reg::SCISSOR_1, pack_scissor(0, 127, 0, 127), 2);
+        gs.write_reg(reg::TEST_1, (1 << 16) | (1 << 17), 2);
+        gs.write_reg(reg::PRIM, PrimType::Sprite as u64, 2);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0x12, 0x34, 0x56, 0x80, 1.0), 2);
+        gs.write_reg(reg::XYZ2, pack_xyz2(10, 12, 1), 2);
+        gs.write_reg(reg::XYZ2, pack_xyz2(20, 22, 1), 2);
+
+        gs.write64(Privileged::Pmode.offset(), 0x1, 3);
+        gs.write64(Privileged::Dispfb1.offset(), pack_dispfb(70, 2, Psm::Ct32, 0, 0), 3);
+        gs.write64(Privileged::Display1.offset(), pack_display(3, 0, 511, 127), 3);
+
+        let c1 = gs.display_circuit();
+        assert_eq!((c1.fbp_pages, c1.fbw_blocks, c1.width, c1.height), (70, 2, 128, 128));
+        let mut rgba = vec![0u8; usize::from(c1.width) * usize::from(c1.height) * 4];
+        assert_eq!(gs.readout_frame(c1, &mut rgba), rgba.len());
+        let hit = (15 * usize::from(c1.width) + 15) * 4;
+        assert_eq!(&rgba[hit..hit + 4], &[0x12, 0x34, 0x56, 0xFF]);
+        assert_eq!(&rgba[0..4], &[0x00, 0x00, 0x00, 0xFF]);
+
+        // 4. PCRTC circuit 2 with DBX/DBY offset and PSMCT16 reads shifted VRAM pixels.
+        gs.write_reg(reg::FRAME_1, pack_frame(12, 2, Psm::Ct16, 0), 4);
+        gs.write_reg(reg::PRIM, PrimType::Sprite as u64, 4);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0xF8, 0x80, 0x40, 0x80, 1.0), 4);
+        gs.write_reg(reg::XYZ2, pack_xyz2(6, 5, 1), 4);
+        gs.write_reg(reg::XYZ2, pack_xyz2(10, 9, 1), 4);
+
+        gs.write64(Privileged::Pmode.offset(), 0x2, 5);
+        gs.write64(Privileged::Dispfb2.offset(), pack_dispfb(12, 2, Psm::Ct16, 4, 2), 5);
+        gs.write64(Privileged::Display2.offset(), pack_display(3, 1, 255, 127), 5);
+
+        let c2 = gs.display_circuit();
+        assert_eq!(
+            (c2.fbp_pages, c2.fbw_blocks, c2.psm, c2.dbx, c2.dby, c2.width, c2.height),
+            (12, 2, Psm::Ct16, 4, 2, 64, 64)
+        );
+        let mut rgba2 = vec![0u8; usize::from(c2.width) * usize::from(c2.height) * 4];
+        assert_eq!(gs.readout_frame(c2, &mut rgba2), rgba2.len());
+        // Pixel (6, 5) in VRAM appears at (6 - dbx, 5 - dby) = (2, 3) in output.
+        let hit2 = (3 * usize::from(c2.width) + 2) * 4;
+        assert_eq!(&rgba2[hit2..hit2 + 4], &[0xF8, 0x80, 0x40, 0xFF]);
+        assert_eq!(&rgba2[0..4], &[0x00, 0x00, 0x00, 0xFF]);
     }
 }

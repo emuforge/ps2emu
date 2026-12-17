@@ -50,7 +50,7 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 | GunCon 2 light gun, best effort | to be decided |
 | USB devices (wheels, keyboard, and others that games use) | to be decided |
 | The network adapter and hard disk (DEV9) | to be decided |
-| Our own BIOS, `ps2-bios`: the EE kernel, the I/O processor's kernel and the `rom0:` modules | planned (Stage 1/2 and Stage 3 P0/P1 EE/IOP syscalls and 21 IRXs done; IOP `THREADMAN`/`SYSCLIB`, `UDNL` reboot, and disc/ELF launcher planned) |
+| Our own BIOS, `ps2-bios`: the EE kernel, the I/O processor's kernel and the `rom0:` modules | planned (Stage 1/2/3 EE/IOP syscalls and 26 IRXs including `THREADMAN` `thbase`/`thsemap`, `SYSCLIB`, `STDIO`, `VBLANK`, and threaded `SIFCMD` done; full `UDNL`/`IOPRP` disc module replacement and standalone `OSDSYS` disc/ELF launcher planned) |
 
 ## Extras
 

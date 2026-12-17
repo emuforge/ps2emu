@@ -1,0 +1,1054 @@
+//! End-to-end `ps2-bios` integration tests covering PR #1 BIOS paths,
+//! ISO 9660 extensionless `FOO.;1` lookup, and game-supplied IRX execution
+//! (`thbase`, `thsemap`, `sysclib`, `stdio`, `vblank`, and threaded
+//! `sifcmd` `sceSifRpcLoop` over custom SID `0x9000_0200`).
+
+use std::path::PathBuf;
+
+use forge_disc::Disc;
+use ps2_bios::irx::{
+    EXPORT_NAME_SIFCMD, EXPORT_NAME_STDIO, EXPORT_NAME_SYSCLIB, EXPORT_NAME_THBASE,
+    EXPORT_NAME_THSEMAP, EXPORT_NAME_VBLANK, IrxBuilder,
+};
+use ps2_bios::mips::{Assembler, reg};
+use ps2_bios::sif_rpc::{
+    SID_CDVDFSV_INIT, SID_CDVDFSV_NCMD, SID_CDVDFSV_SCMD, SID_CDVDFSV_SEARCH, SID_LOADFILE,
+    SID_SDRDRV, SIF_CMD_RESET, SIF_CMD_RPC_CALL, SIF_CMD_RPC_END, SifCmdHeader, SifDmaTransfer,
+    SifRpcBindPkt, SifRpcCallPkt, SifRpcRendPkt, encode_init_pkt,
+};
+use ps2_types::bus::Device;
+
+use crate::{DEFAULT_SIDELOAD_SP, IopTtyRing, Machine, PowerOn, StopReason};
+
+const DVD_SECTOR: usize = 2048;
+
+fn push_iso_dir_record(dir: &mut Vec<u8>, name: &[u8], lba: u32, size: u32, is_dir: bool) {
+    let mut rec_len = 33 + name.len();
+    if !rec_len.is_multiple_of(2) {
+        rec_len += 1;
+    }
+    let start = dir.len();
+    dir.resize(start + rec_len, 0);
+    let rec = &mut dir[start..start + rec_len];
+    rec[0] = rec_len as u8;
+    rec[2..6].copy_from_slice(&lba.to_le_bytes());
+    rec[6..10].copy_from_slice(&lba.to_be_bytes());
+    rec[10..14].copy_from_slice(&size.to_le_bytes());
+    rec[14..18].copy_from_slice(&size.to_be_bytes());
+    rec[25] = if is_dir { 0x02 } else { 0x00 };
+    rec[28..30].copy_from_slice(&1u16.to_le_bytes());
+    rec[30..32].copy_from_slice(&1u16.to_be_bytes());
+    rec[32] = name.len() as u8;
+    rec[33..33 + name.len()].copy_from_slice(name);
+}
+
+fn build_synthetic_iso(files: &[(&str, &[u8])]) -> (Vec<u8>, Vec<(String, u32, u32)>) {
+    let root_lba: u32 = 18;
+    let mut next_lba: u32 = 20;
+    let mut root_dir = Vec::new();
+    push_iso_dir_record(&mut root_dir, &[0x00], root_lba, DVD_SECTOR as u32, true);
+    push_iso_dir_record(&mut root_dir, &[0x01], root_lba, DVD_SECTOR as u32, true);
+
+    let mut extents: Vec<(u32, &[u8])> = Vec::new();
+    let mut table = Vec::new();
+    for &(name, data) in files {
+        let lba = next_lba;
+        let sectors = data.len().div_ceil(DVD_SECTOR).max(1) as u32;
+        next_lba += sectors;
+        push_iso_dir_record(&mut root_dir, name.as_bytes(), lba, data.len() as u32, false);
+        extents.push((lba, data));
+        table.push((name.to_owned(), lba, data.len() as u32));
+    }
+
+    let total_sectors = next_lba;
+    let mut image = vec![0u8; total_sectors as usize * DVD_SECTOR];
+
+    let pvd = &mut image[16 * DVD_SECTOR..17 * DVD_SECTOR];
+    pvd[0] = 1;
+    pvd[1..6].copy_from_slice(b"CD001");
+    pvd[6] = 1;
+    pvd[40..72].fill(b' ');
+    pvd[40..48].copy_from_slice(b"PS2TESTS");
+    pvd[80..84].copy_from_slice(&total_sectors.to_le_bytes());
+    pvd[84..88].copy_from_slice(&total_sectors.to_be_bytes());
+    pvd[128..130].copy_from_slice(&(DVD_SECTOR as u16).to_le_bytes());
+    pvd[130..132].copy_from_slice(&(DVD_SECTOR as u16).to_be_bytes());
+    pvd[156] = 34;
+    pvd[158..162].copy_from_slice(&root_lba.to_le_bytes());
+    pvd[162..166].copy_from_slice(&root_lba.to_be_bytes());
+    pvd[166..170].copy_from_slice(&(DVD_SECTOR as u32).to_le_bytes());
+    pvd[170..174].copy_from_slice(&(DVD_SECTOR as u32).to_be_bytes());
+    pvd[181] = 0x02;
+    pvd[188] = 1;
+    pvd[189] = 0x00;
+
+    let term = &mut image[17 * DVD_SECTOR..18 * DVD_SECTOR];
+    term[0] = 255;
+    term[1..6].copy_from_slice(b"CD001");
+    term[6] = 1;
+
+    image[18 * DVD_SECTOR..18 * DVD_SECTOR + root_dir.len()].copy_from_slice(&root_dir);
+    for (lba, data) in extents {
+        let off = lba as usize * DVD_SECTOR;
+        image[off..off + data.len()].copy_from_slice(data);
+    }
+    (image, table)
+}
+
+fn open_temp_iso(tag: &str, bytes: &[u8]) -> (PathBuf, Disc) {
+    let dir = std::env::temp_dir().join(format!("ps2-core-bios-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join(format!("{tag}.iso"));
+    std::fs::write(&path, bytes).expect("write synthetic iso");
+    let disc = Disc::open(&path).expect("open synthetic iso");
+    (path, disc)
+}
+
+fn wrap_ee_elf(entry: u32, code: &[u8]) -> Vec<u8> {
+    let ph_off: u32 = 52;
+    let code_off: u32 = 52 + 32;
+    let filesz = code.len() as u32;
+    let mut elf = vec![0u8; code_off as usize + code.len()];
+    elf[0..4].copy_from_slice(b"\x7FELF");
+    elf[4] = 1; // ELFCLASS32
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[18..20].copy_from_slice(&8u16.to_le_bytes()); // EM_MIPS
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..28].copy_from_slice(&entry.to_le_bytes());
+    elf[28..32].copy_from_slice(&ph_off.to_le_bytes());
+    elf[40..42].copy_from_slice(&52u16.to_le_bytes());
+    elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+    elf[44..46].copy_from_slice(&1u16.to_le_bytes());
+    let ph = &mut elf[52..84];
+    ph[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    ph[4..8].copy_from_slice(&code_off.to_le_bytes());
+    ph[8..12].copy_from_slice(&entry.to_le_bytes());
+    ph[12..16].copy_from_slice(&entry.to_le_bytes());
+    ph[16..20].copy_from_slice(&filesz.to_le_bytes());
+    ph[20..24].copy_from_slice(&filesz.to_le_bytes());
+    ph[24..28].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    ph[28..32].copy_from_slice(&16u32.to_le_bytes());
+    elf[code_off as usize..].copy_from_slice(code);
+    elf
+}
+
+/// Emits EE code that sends `len` `SifDmaTransfer` descriptors via syscall `77h`
+/// and waits for SIF1 completion (`76h < 0`), optionally waiting for a SIF0
+/// `REND` packet (`D_STAT` bit 5).
+fn emit_ee_sif_tx(p: &mut Assembler, sdd_addr: u32, len: i16, wait_sif0: bool) {
+    // Re-arm SIF0 destination chain (`78h`) and clear stale D_STAT bit 5.
+    if wait_sif0 {
+        p.li32(reg::T0, 0xB000_E010);
+        p.addiu(reg::T1, reg::ZERO, 1 << 5);
+        p.sw(reg::T1, reg::T0, 0);
+        p.addiu(reg::V1, reg::ZERO, 0x78);
+        p.syscall();
+    }
+    p.li32(reg::A0, sdd_addr);
+    p.addiu(reg::A1, reg::ZERO, len);
+    p.addiu(reg::V1, reg::ZERO, 0x77);
+    p.syscall();
+    p.mov(reg::S0, reg::V0);
+    let wait_tx = p.here();
+    p.mov(reg::A0, reg::S0);
+    p.addiu(reg::V1, reg::ZERO, 0x76);
+    p.syscall();
+    p.bgez(reg::V0, wait_tx);
+    p.nop();
+    if wait_sif0 {
+        let wait_rx = p.here();
+        p.li32(reg::T0, 0xB000_E010);
+        p.lw(reg::T1, reg::T0, 0);
+        p.andi(reg::T1, reg::T1, 1 << 5);
+        p.beq(reg::T1, reg::ZERO, wait_rx);
+        p.nop();
+        p.sw(reg::T1, reg::T0, 0);
+    }
+}
+
+/// Builds a tiny custom IRX whose `_start` writes `0xCAFE_1234` to IOP RAM
+/// `0x001E_0000` and returns `0` (`RESIDENT_END`).
+fn build_marker_irx() -> Vec<u8> {
+    let mut b = IrxBuilder::new();
+    let lbl_start = b.asm.new_label();
+    b.asm.bind(lbl_start);
+    b.asm.li32(reg::T0, 0x001E_0000);
+    b.asm.li32(reg::T1, 0xCAFE_1234);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+    b.finish_elf(lbl_start)
+}
+
+/// Builds a custom game-style IRX importing `thbase`, `thsemap`, `sysclib`,
+/// `stdio`, `vblank`, and `sifcmd` (`0Eh, 10h, 11h, 13h, 16h`).
+///
+/// `_start` exercises `sysclib` (`memset`/`sprintf`/`strlen`), prints
+/// `"IRX:S:beef:7\n"` via `stdio::printf` (to `IOMAN 07h` TTY ring), exercises
+/// `thsemap` (`CreateSema`/`PollSema`/`SignalSema`/`WaitSema`), queries
+/// `thbase::GetSystemTime`, registers a `vblank` start handler, and spawns a
+/// priority-32 IOP RPC thread running `sceSifSetRpcQueue` +
+/// `sceSifRegisterRpc(0x9000_0200)` + `sceSifRpcLoop`.
+fn build_custom_rpc_game_irx() -> Vec<u8> {
+    let mut b = IrxBuilder::new();
+    let lbl_start = b.asm.new_label();
+    let lbl_rpc_thread = b.asm.new_label();
+    let lbl_rpc_fn = b.asm.new_label();
+    let lbl_vblank_cb = b.asm.new_label();
+
+    let thbase = b.emit_import_table(EXPORT_NAME_THBASE, 0x0102, &[0x04, 0x06, 0x14, 0x22]);
+    let imp_create_thread = thbase[0];
+    let imp_start_thread = thbase[1];
+    let imp_get_tid = thbase[2];
+    let imp_get_systime = thbase[3];
+
+    let thsemap = b.emit_import_table(EXPORT_NAME_THSEMAP, 0x0101, &[0x04, 0x06, 0x08, 0x09]);
+    let imp_create_sema = thsemap[0];
+    let imp_signal_sema = thsemap[1];
+    let imp_wait_sema = thsemap[2];
+    let imp_poll_sema = thsemap[3];
+
+    let sysclib = b.emit_import_table(EXPORT_NAME_SYSCLIB, 0x0103, &[0x0E, 0x13, 0x1B]);
+    let imp_memset = sysclib[0];
+    let imp_sprintf = sysclib[1];
+    let imp_strlen = sysclib[2];
+
+    let stdio = b.emit_import_table(EXPORT_NAME_STDIO, 0x0103, &[0x04]);
+    let imp_printf = stdio[0];
+
+    let vblank = b.emit_import_table(EXPORT_NAME_VBLANK, 0x0101, &[0x08]);
+    let imp_reg_vblank = vblank[0];
+
+    let sifcmd = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x0E, 0x10, 0x11, 0x13, 0x16]);
+    let imp_sif_init_rpc = sifcmd[0];
+    let _imp_sif_call_rpc = sifcmd[1];
+    let imp_sif_reg_rpc = sifcmd[2];
+    let imp_sif_set_queue = sifcmd[3];
+    let imp_sif_rpc_loop = sifcmd[4];
+
+    // Module `.rodata` and `.data` buffers (relocated via `la_reloc`).
+    let str_fmt_sprintf = b.asm.here();
+    b.asm.emit_bytes_padded(b"S:%04x:%d\0");
+    let str_fmt_printf = b.asm.here();
+    b.asm.emit_bytes_padded(b"IRX:%s\n\0");
+
+    let data_vblank_count = b.asm.here();
+    b.asm.emit(0);
+    let data_sema_ok = b.asm.here();
+    b.asm.emit(0);
+    let data_sprintf_len = b.asm.here();
+    b.asm.emit(0);
+    let data_systime = b.asm.here();
+    b.asm.emit(0);
+    b.asm.emit(0);
+    let data_fmt_buf = b.asm.here();
+    for _ in 0..16 {
+        b.asm.emit(0); // 64 bytes
+    }
+    let data_qd = b.asm.here();
+    for _ in 0..8 {
+        b.asm.emit(0); // 32 bytes SifRpcDataQueue
+    }
+    let data_sd = b.asm.here();
+    for _ in 0..20 {
+        b.asm.emit(0); // 80 bytes SifRpcServerData
+    }
+    let data_rpc_buf = b.asm.here();
+    for _ in 0..16 {
+        b.asm.emit(0); // 64 bytes RPC I/O buffer
+    }
+
+    // 00h _start:
+    b.asm.bind(lbl_start);
+    b.asm.addiu(reg::SP, reg::SP, -48);
+    b.asm.sw(reg::S0, reg::SP, 32);
+    b.asm.sw(reg::S1, reg::SP, 36);
+    b.asm.sw(reg::RA, reg::SP, 40);
+
+    // 1. Exercise `sysclib::memset`, `sprintf`, `strlen`, and `stdio::printf`.
+    b.la_reloc(reg::A0, data_fmt_buf);
+    b.asm.mov(reg::A1, reg::ZERO);
+    b.asm.addiu(reg::A2, reg::ZERO, 64);
+    b.jal_reloc(imp_memset);
+    b.asm.nop();
+
+    b.la_reloc(reg::A0, data_fmt_buf);
+    b.la_reloc(reg::A1, str_fmt_sprintf);
+    b.asm.li32(reg::A2, 0xBEEF);
+    b.asm.addiu(reg::A3, reg::ZERO, 7);
+    b.jal_reloc(imp_sprintf);
+    b.asm.nop();
+
+    b.la_reloc(reg::A0, data_fmt_buf);
+    b.jal_reloc(imp_strlen);
+    b.asm.nop();
+    b.la_reloc(reg::T0, data_sprintf_len);
+    b.asm.sw(reg::V0, reg::T0, 0);
+
+    b.la_reloc(reg::A0, str_fmt_printf);
+    b.la_reloc(reg::A1, data_fmt_buf);
+    b.jal_reloc(imp_printf);
+    b.asm.nop();
+
+    // 2. Exercise `thsemap`: CreateSema(init=0, max=2) -> PollSema (<0) -> SignalSema x2 -> WaitSema (0).
+    //    Build SemaParam on stack SP+16..+32: { attr=0, option=0, initial=0, max=2 }.
+    b.asm.sw(reg::ZERO, reg::SP, 16);
+    b.asm.sw(reg::ZERO, reg::SP, 20);
+    b.asm.sw(reg::ZERO, reg::SP, 24);
+    b.asm.addiu(reg::T0, reg::ZERO, 2);
+    b.asm.sw(reg::T0, reg::SP, 28);
+    b.asm.addiu(reg::A0, reg::SP, 16);
+    b.jal_reloc(imp_create_sema);
+    b.asm.nop();
+    b.asm.mov(reg::S0, reg::V0); // sid
+
+    b.asm.mov(reg::A0, reg::S0);
+    b.jal_reloc(imp_poll_sema);
+    b.asm.nop();
+    b.asm.mov(reg::S1, reg::V0); // expect < 0
+
+    b.asm.mov(reg::A0, reg::S0);
+    b.jal_reloc(imp_signal_sema);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S0);
+    b.jal_reloc(imp_signal_sema);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S0);
+    b.jal_reloc(imp_wait_sema);
+    b.asm.nop();
+
+    // Mark `data_sema_ok = 1` if sid > 0 && poll < 0 && wait == 0.
+    let sema_skip = b.asm.new_label();
+    b.asm.blez(reg::S0, sema_skip);
+    b.asm.nop();
+    b.asm.bgez(reg::S1, sema_skip);
+    b.asm.nop();
+    b.asm.bne(reg::V0, reg::ZERO, sema_skip);
+    b.asm.nop();
+    b.la_reloc(reg::T0, data_sema_ok);
+    b.asm.addiu(reg::T1, reg::ZERO, 1);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.bind(sema_skip);
+
+    // 3. Query `thbase::GetSystemTime`.
+    b.la_reloc(reg::A0, data_systime);
+    b.jal_reloc(imp_get_systime);
+    b.asm.nop();
+
+    // 4. Register `vblank` start handler (`end = 0`, `prio = 1`, `arg = &data_vblank_count`).
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.la_reloc(reg::A2, lbl_vblank_cb);
+    b.la_reloc(reg::A3, data_vblank_count);
+    b.jal_reloc(imp_reg_vblank);
+    b.asm.nop();
+
+    // 5. Create & start priority-32 IOP RPC thread (`iop_thread_t` at SP+0..+20):
+    //    { attr=0x02000000 (TH_C), option=0, thread=lbl_rpc_thread, stacksize=0x800, priority=32 }.
+    b.asm.li32(reg::T0, 0x0200_0000);
+    b.asm.sw(reg::T0, reg::SP, 0);
+    b.asm.sw(reg::ZERO, reg::SP, 4);
+    b.la_reloc(reg::T0, lbl_rpc_thread);
+    b.asm.sw(reg::T0, reg::SP, 8);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x800);
+    b.asm.sw(reg::T0, reg::SP, 12);
+    b.asm.addiu(reg::T0, reg::ZERO, 32);
+    b.asm.sw(reg::T0, reg::SP, 16);
+    b.asm.mov(reg::A0, reg::SP);
+    b.jal_reloc(imp_create_thread);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::V0);
+    b.asm.mov(reg::A1, reg::ZERO);
+    b.jal_reloc(imp_start_thread);
+    b.asm.nop();
+
+    b.asm.mov(reg::V0, reg::ZERO); // RESIDENT_END
+    b.asm.lw(reg::S0, reg::SP, 32);
+    b.asm.lw(reg::S1, reg::SP, 36);
+    b.asm.lw(reg::RA, reg::SP, 40);
+    b.asm.addiu(reg::SP, reg::SP, 48);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // VBlank start callback: increments `*(u32*)$a0` and returns 1.
+    b.asm.bind(lbl_vblank_cb);
+    b.asm.lw(reg::T0, reg::A0, 0);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.sw(reg::T0, reg::A0, 0);
+    b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // IOP RPC server thread: `sceSifInitRpc` -> `sceSifSetRpcQueue` ->
+    // `sceSifRegisterRpc(0x9000_0200)` -> `sceSifRpcLoop(&qd)`.
+    b.asm.bind(lbl_rpc_thread);
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.jal_reloc(imp_sif_init_rpc);
+    b.asm.nop();
+    b.jal_reloc(imp_get_tid);
+    b.asm.nop();
+    b.la_reloc(reg::A0, data_qd);
+    b.asm.mov(reg::A1, reg::V0);
+    b.jal_reloc(imp_sif_set_queue);
+    b.asm.nop();
+
+    b.la_reloc(reg::A0, data_sd);
+    b.asm.li32(reg::A1, 0x9000_0200);
+    b.la_reloc(reg::A2, lbl_rpc_fn);
+    b.la_reloc(reg::A3, data_rpc_buf);
+    b.asm.sw(reg::ZERO, reg::SP, 16); // cfunc
+    b.asm.sw(reg::ZERO, reg::SP, 20); // cbuf
+    b.la_reloc(reg::T0, data_qd);
+    b.asm.sw(reg::T0, reg::SP, 24); // qd
+    b.jal_reloc(imp_sif_reg_rpc);
+    b.asm.nop();
+
+    b.la_reloc(reg::A0, data_qd);
+    b.jal_reloc(imp_sif_rpc_loop);
+    b.asm.nop();
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // RPC handler `rpc_fn($a0 = fno, $a1 = buf, $a2 = len) -> buf`:
+    //   out[0] = fno
+    //   out[1] = in[0] ^ 0xA5A5_5A5A
+    //   out[2] = in[1] + 100
+    //   out[3] = (vblank_count << 16) | (sema_ok << 8) | sprintf_len
+    b.asm.bind(lbl_rpc_fn);
+    b.asm.lw(reg::T0, reg::A1, 0);
+    b.asm.lw(reg::T1, reg::A1, 4);
+    b.asm.li32(reg::T2, 0xA5A5_5A5A);
+    b.asm.xor(reg::T0, reg::T0, reg::T2);
+    b.asm.addiu(reg::T1, reg::T1, 100);
+    b.asm.sw(reg::A0, reg::A1, 0);
+    b.asm.sw(reg::T0, reg::A1, 4);
+    b.asm.sw(reg::T1, reg::A1, 8);
+
+    b.la_reloc(reg::T3, data_vblank_count);
+    b.asm.lw(reg::T4, reg::T3, 0);
+    b.la_reloc(reg::T5, data_sema_ok);
+    b.asm.lw(reg::T6, reg::T5, 0);
+    b.la_reloc(reg::T7, data_sprintf_len);
+    b.asm.lw(reg::T8, reg::T7, 0);
+    b.asm.nop();
+    b.asm.sll(reg::T4, reg::T4, 16);
+    b.asm.sll(reg::T6, reg::T6, 8);
+    b.asm.or(reg::T4, reg::T4, reg::T6);
+    b.asm.or(reg::T4, reg::T4, reg::T8);
+    b.asm.sw(reg::T4, reg::A1, 12);
+    b.asm.mov(reg::V0, reg::A1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.finish_elf(lbl_start)
+}
+
+#[test]
+fn ps2_bios_pr1_paths_and_iso9660_trailing_dot_end_to_end() {
+    let marker_irx = build_marker_irx();
+    let foo_data = b"NOEXT-MATCH-OK!!";
+    let (iso_bytes, table) = build_synthetic_iso(&[
+        ("FOO.;1", foo_data),
+        ("DATA.BIN;1", b"PS2EMU-CDVD-OK!!"),
+        ("CUSTOM.IRX;1", &marker_irx),
+    ]);
+    let foo_lba = table.iter().find(|(n, _, _)| n == "FOO.;1").unwrap().1;
+    let (iso_path, disc) = open_temp_iso("pr1-paths", &iso_bytes);
+
+    let mut m = Machine::new(PowerOn::default(), false);
+    m.attach_disc(disc);
+
+    // EE test program addresses.
+    let entry = 0x0010_0000u32;
+    let ee_rx_rend = 0x0021_0000u32;
+    let ee_rx_reply = 0x0022_0000u32;
+    let out_base = 0x0023_0000u32;
+    let ee_cdlfile_dst = 0x0023_0100u32;
+    let ee_cdread_dst = 0x0023_0200u32;
+
+    let mut p = Assembler::new(entry);
+    let lbl_t3_handler = p.new_label();
+    let lbl_after_t3 = p.new_label();
+
+    // 1. Exercise EE syscalls `79h`/`7Ah` (`SifSetReg`/`SifGetReg` on software
+    //    `SREG[2]` = `0x8000_0002` and hardware `SIF_REG_SUBADDR` = `2`) and
+    //    `6Bh` (`SifStopDma`).
+    p.li32(reg::A0, 0x8000_0002);
+    p.li32(reg::A1, 0x5566_7788);
+    p.addiu(reg::V1, reg::ZERO, 0x79);
+    p.syscall();
+    p.li32(reg::A0, 0x8000_0002);
+    p.addiu(reg::V1, reg::ZERO, 0x7A);
+    p.syscall();
+    p.li32(reg::T0, out_base);
+    p.sw(reg::V0, reg::T0, 0); // out[0] = SifGetReg(0x8000_0002)
+
+    p.addiu(reg::A0, reg::ZERO, 2);
+    p.addiu(reg::V1, reg::ZERO, 0x7A);
+    p.syscall();
+    p.li32(reg::T0, out_base);
+    p.sw(reg::V0, reg::T0, 40); // out[10] = SifGetReg(2) == SMCOM (0x3000)
+
+    p.addiu(reg::V1, reg::ZERO, 0x6B);
+    p.syscall();
+    p.li32(reg::T0, out_base);
+    p.sw(reg::V0, reg::T0, 4); // out[1] = SifStopDma() (0)
+
+    // 2. Exercise patched kernel INTC slot `12Ch` (Timer 3) via `SYSCALL 74h`.
+    p.addiu(reg::A0, reg::ZERO, 0x12C);
+    p.li32(reg::A1, 0x1234_5678); // patched below after resolving `lbl_t3_handler`
+    let patch_t3_addr_off = p.byte_len() - 8;
+    p.addiu(reg::V1, reg::ZERO, 0x74);
+    p.syscall();
+
+    // Arm EE Timer 3 (`1000_1800h`): COUNT=0, COMP=32, MODE=0x0180 (CUE|CMPE, bus/1).
+    p.li32(reg::T0, 0xB000_1800);
+    p.sw(reg::ZERO, reg::T0, 0x00);
+    p.addiu(reg::T1, reg::ZERO, 32);
+    p.sw(reg::T1, reg::T0, 0x20);
+    p.addiu(reg::T1, reg::ZERO, 0x0180);
+    p.sw(reg::T1, reg::T0, 0x10);
+
+    // Wait for patched Timer 3 handler to set `out[2] = 0x7373_7373`.
+    let wait_t3 = p.here();
+    p.li32(reg::T0, out_base);
+    p.lw(reg::T1, reg::T0, 8);
+    p.beq(reg::T1, reg::ZERO, wait_t3);
+    p.nop();
+    p.beq(reg::ZERO, reg::ZERO, lbl_after_t3);
+    p.nop();
+
+    // Patched Timer 3 kernel handler (`0x12C`): sets `out[2]`, stops Timer 3, clears EQUF.
+    p.bind(lbl_t3_handler);
+    let t3_handler_addr = entry + p.byte_len() as u32;
+    p.li32(reg::T0, out_base);
+    p.li32(reg::T1, 0x7373_7373);
+    p.sw(reg::T1, reg::T0, 8);
+    p.li32(reg::T0, 0xB000_1800);
+    p.addiu(reg::T1, reg::ZERO, 0x0400); // clear EQUF, CUE=0
+    p.sw(reg::T1, reg::T0, 0x10);
+    p.addiu(reg::V0, reg::ZERO, -1); // stop chain
+    p.jr(reg::RA);
+    p.nop();
+
+    p.bind(lbl_after_t3);
+    // 3. Send SIF_CMD_INIT + SIF_CMD_RESET (`IOPRP250.IMG`).
+    let sdd_init = 0x0020_4000u32;
+    let sdd_reset = 0x0020_4020u32;
+    let sdd_bind = 0x0020_4040u32;
+    let sdd_call = 0x0020_4080u32; // 2 descriptors (payload + call pkt)
+    let pkt_bind = 0x0020_0080u32;
+    let pkt_call = 0x0020_0100u32;
+    let payload_buf = 0x0020_1000u32;
+
+    emit_ee_sif_tx(&mut p, sdd_reset, 1, false);
+    // Give IOP a slice to process SIF_CMD_RESET, then send SIF_CMD_INIT
+    // (SIF_CMD_RESET clears STATE_SIF_EE_RECV, matching real IOP reboot).
+    p.addiu(reg::T3, reg::ZERO, 2000);
+    let spin_reset = p.here();
+    p.addiu(reg::T3, reg::T3, -1);
+    p.bne(reg::T3, reg::ZERO, spin_reset);
+    p.nop();
+    emit_ee_sif_tx(&mut p, sdd_init, 1, false);
+    p.addiu(reg::T3, reg::ZERO, 2000);
+    let spin_init = p.here();
+    p.addiu(reg::T3, reg::T3, -1);
+    p.bne(reg::T3, reg::ZERO, spin_init);
+    p.nop();
+
+    // Helper: bind `sid` (stored at pkt_bind+32), fill pkt_call+52 (server) & sdd_call+4 (buff),
+    // then call `fno` with `send_size` and `recv_size`.
+    let emit_bind = |p: &mut Assembler, sid: u32| {
+        p.li32(reg::T0, pkt_bind);
+        p.li32(reg::T1, sid);
+        p.sw(reg::T1, reg::T0, 32);
+        emit_ee_sif_tx(p, sdd_bind, 1, true);
+        // Copy REND.server (+36) -> pkt_call+52 and REND.buff (+40) -> sdd_call+4.
+        p.li32(reg::T0, ee_rx_rend);
+        p.lw(reg::T1, reg::T0, 36); // server
+        p.lw(reg::T2, reg::T0, 40); // buff
+        p.li32(reg::T3, pkt_call);
+        p.sw(reg::T1, reg::T3, 52);
+        p.li32(reg::T4, sdd_call);
+        p.sw(reg::T2, reg::T4, 4);
+    };
+    let emit_call = |p: &mut Assembler, fno: u32, send_size: u32, recv_size: u32| {
+        p.li32(reg::T0, pkt_call);
+        p.li32(reg::T1, fno);
+        p.sw(reg::T1, reg::T0, 32); // rpc_number
+        p.li32(reg::T1, send_size);
+        p.sw(reg::T1, reg::T0, 36); // send_size
+        p.li32(reg::T1, recv_size);
+        p.sw(reg::T1, reg::T0, 44); // recv_size
+        p.li32(reg::T2, sdd_call);
+        p.li32(reg::T1, send_size);
+        p.sw(reg::T1, reg::T2, 8); // SifDmaTransfer[0].size
+        emit_ee_sif_tx(p, sdd_call, 2, true);
+    };
+
+    // 4. LOADFILE: `fno=0xFF` (version "2500"), `fno=0x00` cdrom0:\CUSTOM.IRX;1,
+    //    `rom0:LIBSD`, and `rom0:SDRDRV`.
+    emit_bind(&mut p, SID_LOADFILE);
+    emit_call(&mut p, 0xFF, 16, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 12); // out[3] = LOADFILE version word ("2500")
+
+    // Load `cdrom0:\CUSTOM.IRX;1` using 512-byte packet (path at +8).
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 0); // arglen = 0
+    for (i, chunk) in b"cdrom0:\\CUSTOM.IRX;1\0\0\0\0".chunks(4).enumerate() {
+        let w = u32::from_le_bytes(chunk.try_into().unwrap());
+        p.li32(reg::T1, w);
+        p.sw(reg::T1, reg::T0, (8 + i * 4) as i16);
+    }
+    emit_call(&mut p, 0x00, 512, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 16); // out[4] = CUSTOM.IRX mod id
+
+    // Load `rom0:LIBSD` and `rom0:SDRDRV` (short path wire).
+    for path_bytes in [b"rom0:LIBSD\0\0" as &[u8], b"rom0:SDRDRV\0"] {
+        p.li32(reg::T0, payload_buf);
+        for (i, chunk) in path_bytes.chunks(4).enumerate() {
+            let w = u32::from_le_bytes(chunk.try_into().unwrap());
+            p.li32(reg::T1, w);
+            p.sw(reg::T1, reg::T0, (i * 4) as i16);
+        }
+        emit_call(&mut p, 0x00, 32, 16);
+    }
+
+    // 5. SDRDRV (`80000701h`): call `0x8000` (`rSdInit`).
+    emit_bind(&mut p, SID_SDRDRV);
+    p.li32(reg::T0, payload_buf);
+    p.li32(reg::T1, 0x8000);
+    p.sw(reg::T1, reg::T0, 0);
+    p.sw(reg::ZERO, reg::T0, 4);
+    emit_call(&mut p, 0, 16, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 20); // out[5] = SDRDRV rSdInit reply (0)
+
+    // 6. CDVDFSV: Init (`80000592h`), S-cmd (`80000593h` fno=0x03 & 0x22),
+    //    SearchFile (`80000597h` 300-byte retail wire for `\FOO` -> `FOO.;1`),
+    //    and N-cmd (`80000595h` fno=0x01 reading `\FOO`'s sector to EE RAM).
+    emit_bind(&mut p, SID_CDVDFSV_INIT);
+    emit_call(&mut p, 0, 16, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 24); // out[6] = CdInit (1)
+
+    emit_bind(&mut p, SID_CDVDFSV_SCMD);
+    emit_call(&mut p, 0x03, 16, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 28); // out[7] = sceCdGetDiskType
+
+    emit_call(&mut p, 0x22, 16, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 32); // out[8] = sceCdMmode (1)
+
+    // SearchFile 300-byte packet: path at +36 (`"\\FOO\0"`), ee_dest at +292.
+    emit_bind(&mut p, SID_CDVDFSV_SEARCH);
+    p.li32(reg::T0, payload_buf);
+    p.li32(reg::T1, u32::from_le_bytes(*b"\\FOO"));
+    p.sw(reg::T1, reg::T0, 36);
+    p.sw(reg::ZERO, reg::T0, 40);
+    p.li32(reg::T1, ee_cdlfile_dst);
+    p.sw(reg::T1, reg::T0, 292);
+    emit_call(&mut p, 0, 304, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 36); // out[9] = SearchFile found (1)
+
+    // N-cmd `fno=0x01`: read `sceCdlFILE.lba` (at ee_cdlfile_dst+0), 1 sector into ee_cdread_dst.
+    emit_bind(&mut p, SID_CDVDFSV_NCMD);
+    p.li32(reg::T0, ee_cdlfile_dst);
+    p.lw(reg::T1, reg::T0, 0); // lba from SearchFile!
+    p.li32(reg::T2, payload_buf);
+    p.sw(reg::T1, reg::T2, 0);
+    p.addiu(reg::T1, reg::ZERO, 1);
+    p.sw(reg::T1, reg::T2, 4);
+    p.li32(reg::T1, ee_cdread_dst);
+    p.sw(reg::T1, reg::T2, 8);
+    emit_call(&mut p, 0x01, 32, 16);
+
+    // Exit cleanly via `$ra` (`launcher_wait_addr`).
+    p.jr(reg::RA);
+    p.nop();
+
+    // Patch `li32 $a1, t3_handler_addr` now that its address is known.
+    let mut code = p.finish();
+    let hi = ((t3_handler_addr >> 16) & 0xFFFF) as u16;
+    let lo = (t3_handler_addr & 0xFFFF) as u16;
+    let lui_a1 = 0x3C05_0000u32 | u32::from(hi);
+    let ori_a1 = 0x34A5_0000u32 | u32::from(lo);
+    code[patch_t3_addr_off..patch_t3_addr_off + 4].copy_from_slice(&lui_a1.to_le_bytes());
+    code[patch_t3_addr_off + 4..patch_t3_addr_off + 8].copy_from_slice(&ori_a1.to_le_bytes());
+
+    let elf = wrap_ee_elf(entry, &code);
+    let (_, exit_pc) =
+        m.load_elf_with_bios(&elf, PowerOn::default(), DEFAULT_SIDELOAD_SP).expect("bios boot");
+    // Verify fast LOADCORE boot finished well inside 1 frame (`< 4.9M` EE cycles).
+    assert!(m.now < 4_900_000, "ps2-bios boot exceeded 1-frame budget: {} cycles", m.now);
+
+    let iop_recv = m.read32(0x1000_F210, m.now).0;
+    let wr = |ram: &mut [u8], addr: u32, bytes: &[u8]| {
+        ram[addr as usize..addr as usize + bytes.len()].copy_from_slice(bytes);
+    };
+
+    // Populate static SIF packets and descriptors in EE RAM.
+    let pkt_init = 0x0020_0000u32;
+    let pkt_reset = 0x0020_0020u32;
+    wr(&mut m.bus.ram, pkt_init, &encode_init_pkt(0, ee_rx_rend));
+    let mut reset_bytes = [0u8; 96];
+    reset_bytes[0..16].copy_from_slice(
+        &SifCmdHeader { psize: 96, dsize: 0, dest: 0, cid: SIF_CMD_RESET, opt: 0 }.to_bytes(),
+    );
+    let reset_arg = b"rom0:UDNL cdrom0:\\IOPRP250.IMG;1\0";
+    reset_bytes[16..20].copy_from_slice(&(reset_arg.len() as u32).to_le_bytes());
+    reset_bytes[24..24 + reset_arg.len()].copy_from_slice(reset_arg);
+    wr(&mut m.bus.ram, pkt_reset, &reset_bytes);
+
+    wr(
+        &mut m.bus.ram,
+        pkt_bind,
+        &SifRpcBindPkt { rec_id: 1, pkt_addr: pkt_bind, rpc_id: 1, client: 0x0018_0000, sid: 0 }
+            .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        pkt_call,
+        &SifRpcCallPkt {
+            rec_id: 2,
+            pkt_addr: pkt_call,
+            rpc_id: 2,
+            client: 0x0018_0000,
+            rpc_number: 0,
+            send_size: 16,
+            receive: ee_rx_reply,
+            recv_size: 16,
+            rmode: 0,
+            server: 0,
+        }
+        .to_bytes(),
+    );
+
+    wr(
+        &mut m.bus.ram,
+        sdd_init,
+        &SifDmaTransfer { src: pkt_init, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_reset,
+        &SifDmaTransfer { src: pkt_reset, dest: iop_recv, size: 96, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_bind,
+        &SifDmaTransfer { src: pkt_bind, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call,
+        &SifDmaTransfer { src: payload_buf, dest: 0, size: 16, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call + 16,
+        &SifDmaTransfer { src: pkt_call, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+    );
+
+    let run = m.run_until_pc(exit_pc, 60, Some(300_000_000));
+    assert_eq!(
+        run.stop,
+        StopReason::ReachedPc,
+        "EE failed to finish PR #1 test at 0x{:08X}",
+        run.pc
+    );
+
+    let rd32 = |buf: &[u8], addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes([buf[a], buf[a + 1], buf[a + 2], buf[a + 3]])
+    };
+    assert_eq!(rd32(&m.bus.ram, out_base), 0x5566_7788, "SifSetReg/SifGetReg (79h/7Ah) SREG[2]");
+    assert_eq!(rd32(&m.bus.ram, out_base + 4), 0, "SifStopDma (6Bh)");
+    assert_eq!(
+        rd32(&m.bus.ram, out_base + 40),
+        ps2_bios::iop_state::IOP_SIF1_RECV_ADDR,
+        "SifGetReg(2) reads SMCOM"
+    );
+    assert_eq!(rd32(&m.bus.ram, out_base + 8), 0x7373_7373, "Patched Timer 3 INTC slot 12Ch");
+    assert_eq!(
+        rd32(&m.bus.ram, out_base + 12),
+        u32::from_le_bytes(*b"2500"),
+        "SIF_CMD_RESET + LOADFILE FFh"
+    );
+    assert!(
+        (rd32(&m.bus.ram, out_base + 16) as i32) > 0,
+        "LOADFILE 00h + MODLOAD cdrom0:\\CUSTOM.IRX;1"
+    );
+    assert_eq!(rd32(&m.iop.ram, 0x001E_0000), 0xCAFE_1234, "CUSTOM.IRX _start executed on IOP");
+    assert_eq!(rd32(&m.bus.ram, out_base + 20), 0, "SDRDRV rSdInit succeeded");
+    assert_eq!(m.spu2.read16(0x760, m.now).0, 0x3FFF, "SDRDRV drove LIBSD -> SPU2 MVOL_L");
+    assert_eq!(rd32(&m.bus.ram, out_base + 24), 1, "CDVDFSV Init (80000592h)");
+    assert_ne!(rd32(&m.bus.ram, out_base + 28), 0, "CDVDFSV S-cmd fno=0x03 disk type");
+    assert_eq!(rd32(&m.bus.ram, out_base + 32), 1, "CDVDFSV S-cmd fno=0x22 Mmode");
+    assert_eq!(rd32(&m.bus.ram, out_base + 36), 1, "CDVDFSV SearchFile (80000597h) matched \\FOO");
+    assert_eq!(
+        rd32(&m.bus.ram, ee_cdlfile_dst),
+        foo_lba,
+        "CDVDMAN 0Ah + CDVDFSV DMA'd exact FOO.;1 LBA"
+    );
+    assert_eq!(rd32(&m.bus.ram, ee_cdlfile_dst + 4), foo_data.len() as u32);
+    assert_eq!(
+        &m.bus.ram[ee_cdread_dst as usize..ee_cdread_dst as usize + foo_data.len()],
+        foo_data,
+        "CDVDFSV N-cmd Read delivered FOO.;1 bytes to EE RAM"
+    );
+
+    let _ = std::fs::remove_file(iso_path);
+}
+
+#[test]
+fn ps2_bios_game_irx_threads_stdio_vblank_and_custom_sif_rpc_end_to_end() {
+    let custom_irx = build_custom_rpc_game_irx();
+    let (iso_bytes, _) = build_synthetic_iso(&[("GAME.IRX;1", &custom_irx)]);
+    let (iso_path, disc) = open_temp_iso("game-irx-rpc", &iso_bytes);
+
+    let mut m = Machine::new(PowerOn::default(), false);
+    m.attach_disc(disc);
+
+    let entry = 0x0010_0000u32;
+    let ee_rx_rend = 0x0021_0000u32;
+    let ee_rx_reply = 0x0022_0000u32;
+    let pkt_init = 0x0020_0000u32;
+    let pkt_bind = 0x0020_0080u32;
+    let pkt_call = 0x0020_0100u32;
+    let payload_buf = 0x0020_1000u32;
+    let sdd_init = 0x0020_4000u32;
+    let sdd_bind = 0x0020_4040u32;
+    let sdd_call = 0x0020_4080u32;
+
+    let mut p = Assembler::new(entry);
+    emit_ee_sif_tx(&mut p, sdd_init, 1, false);
+
+    // 1. Bind LOADFILE (`80000006h`) and load `cdrom0:\GAME.IRX;1`.
+    p.li32(reg::T0, pkt_bind);
+    p.li32(reg::T1, SID_LOADFILE);
+    p.sw(reg::T1, reg::T0, 32);
+    emit_ee_sif_tx(&mut p, sdd_bind, 1, true);
+    p.li32(reg::T0, ee_rx_rend);
+    p.lw(reg::T1, reg::T0, 36);
+    p.lw(reg::T2, reg::T0, 40);
+    p.li32(reg::T3, pkt_call);
+    p.sw(reg::T1, reg::T3, 52);
+    p.li32(reg::T4, sdd_call);
+    p.sw(reg::T2, reg::T4, 4);
+
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 0);
+    for (i, chunk) in b"cdrom0:\\GAME.IRX;1\0\0".chunks(4).enumerate() {
+        let w = u32::from_le_bytes(chunk.try_into().unwrap());
+        p.li32(reg::T1, w);
+        p.sw(reg::T1, reg::T0, (8 + i * 4) as i16);
+    }
+    p.li32(reg::T0, pkt_call);
+    p.sw(reg::ZERO, reg::T0, 32); // fno = 0
+    p.addiu(reg::T1, reg::ZERO, 512);
+    p.sw(reg::T1, reg::T0, 36);
+    p.addiu(reg::T1, reg::ZERO, 16);
+    p.sw(reg::T1, reg::T0, 44);
+    p.li32(reg::T2, sdd_call);
+    p.addiu(reg::T1, reg::ZERO, 512);
+    p.sw(reg::T1, reg::T2, 8);
+    emit_ee_sif_tx(&mut p, sdd_call, 2, true);
+
+    // 2. Wait for at least one VBlankStart edge (`INTC_STAT` bit 2) plus a brief
+    //    delay so the IOP `VBLANK` poll hook runs the registered IRX callback.
+    p.li32(reg::T0, 0xB000_F000); // INTC_STAT
+    p.addiu(reg::T1, reg::ZERO, 1 << 2);
+    p.sw(reg::T1, reg::T0, 0); // clear stale VBlankStart
+    let wait_vb = p.here();
+    p.lw(reg::T2, reg::T0, 0);
+    p.and(reg::T2, reg::T2, reg::T1);
+    p.beq(reg::T2, reg::ZERO, wait_vb);
+    p.nop();
+    // Give IOP a few slices to poll VBlankStart in idle_loop.
+    p.li32(reg::T3, 8000);
+    let spin_vb = p.here();
+    p.addiu(reg::T3, reg::T3, -1);
+    p.bne(reg::T3, reg::ZERO, spin_vb);
+    p.nop();
+
+    // 3. Bind custom SID `0x9000_0200` registered by `\GAME.IRX;1`'s IOP RPC thread.
+    p.li32(reg::T0, pkt_bind);
+    p.li32(reg::T1, 0x9000_0200);
+    p.sw(reg::T1, reg::T0, 32);
+    emit_ee_sif_tx(&mut p, sdd_bind, 1, true);
+    p.li32(reg::T0, ee_rx_rend);
+    p.lw(reg::T1, reg::T0, 36);
+    p.lw(reg::T2, reg::T0, 40);
+    p.li32(reg::T3, pkt_call);
+    p.sw(reg::T1, reg::T3, 52);
+    p.li32(reg::T4, sdd_call);
+    p.sw(reg::T2, reg::T4, 4);
+
+    // 4. Call custom SID `0x9000_0200` `fno = 0x42` with `[0x1234_5678, 5]`.
+    p.li32(reg::T0, payload_buf);
+    p.li32(reg::T1, 0x1234_5678);
+    p.sw(reg::T1, reg::T0, 0);
+    p.addiu(reg::T1, reg::ZERO, 5);
+    p.sw(reg::T1, reg::T0, 4);
+
+    p.li32(reg::T0, pkt_call);
+    p.addiu(reg::T1, reg::ZERO, 0x42);
+    p.sw(reg::T1, reg::T0, 32); // rpc_number = 0x42
+    p.addiu(reg::T1, reg::ZERO, 16);
+    p.sw(reg::T1, reg::T0, 36); // send_size = 16
+    p.sw(reg::T1, reg::T0, 44); // recv_size = 16
+    p.li32(reg::T2, sdd_call);
+    p.sw(reg::T1, reg::T2, 8);
+    emit_ee_sif_tx(&mut p, sdd_call, 2, true);
+
+    p.jr(reg::RA);
+    p.nop();
+
+    let elf = wrap_ee_elf(entry, &p.finish());
+    let (_, exit_pc) =
+        m.load_elf_with_bios(&elf, PowerOn::default(), DEFAULT_SIDELOAD_SP).expect("bios boot");
+    assert!(m.now < 4_900_000, "ps2-bios boot exceeded 1-frame budget: {} cycles", m.now);
+
+    let iop_recv = m.read32(0x1000_F210, m.now).0;
+    let wr = |ram: &mut [u8], addr: u32, bytes: &[u8]| {
+        ram[addr as usize..addr as usize + bytes.len()].copy_from_slice(bytes);
+    };
+    wr(&mut m.bus.ram, pkt_init, &encode_init_pkt(0, ee_rx_rend));
+    wr(
+        &mut m.bus.ram,
+        pkt_bind,
+        &SifRpcBindPkt { rec_id: 1, pkt_addr: pkt_bind, rpc_id: 1, client: 0x0018_0000, sid: 0 }
+            .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        pkt_call,
+        &SifRpcCallPkt {
+            rec_id: 2,
+            pkt_addr: pkt_call,
+            rpc_id: 2,
+            client: 0x0018_0000,
+            rpc_number: 0,
+            send_size: 16,
+            receive: ee_rx_reply,
+            recv_size: 16,
+            rmode: 0,
+            server: 0,
+        }
+        .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_init,
+        &SifDmaTransfer { src: pkt_init, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_bind,
+        &SifDmaTransfer { src: pkt_bind, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call,
+        &SifDmaTransfer { src: payload_buf, dest: 0, size: 16, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call + 16,
+        &SifDmaTransfer { src: pkt_call, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+    );
+
+    let run = m.run_until_pc(exit_pc, 60, Some(300_000_000));
+    if run.stop != StopReason::ReachedPc {
+        let mut tty = Vec::new();
+        let mut cursor = 0u32;
+        let _ = m.drain_iop_tty_into(IopTtyRing::BIOS_DEFAULT, &mut cursor, &mut tty);
+        let rd_iop = |a: u32| {
+            u32::from_le_bytes([
+                m.iop.ram[a as usize],
+                m.iop.ram[a as usize + 1],
+                m.iop.ram[a as usize + 2],
+                m.iop.ram[a as usize + 3],
+            ])
+        };
+        let rd_ee = |a: u32| {
+            u32::from_le_bytes([
+                m.bus.ram[a as usize],
+                m.bus.ram[a as usize + 1],
+                m.bus.ram[a as usize + 2],
+                m.bus.ram[a as usize + 3],
+            ])
+        };
+        panic!(
+            "custom game IRX RPC round-trip stalled at EE 0x{:08X} (IOP 0x{:08X}, cur_tid={}, rpc_head=0x{:08X}, rend_cid=0x{:08X}, rend_trig=0x{:08X}, rend_srv=0x{:08X}, tty={:?})",
+            run.pc,
+            m.iop.cpu.pc,
+            rd_iop(0x0C0C),
+            rd_iop(0x0460),
+            rd_ee(ee_rx_rend + 8),
+            rd_ee(ee_rx_rend + 32),
+            rd_ee(ee_rx_rend + 36),
+            String::from_utf8_lossy(&tty),
+        );
+    }
+
+    // Verify `REND` echoed `SIF_CMD_RPC_CALL` and valid server pointer.
+    let rend_bytes: [u8; 48] =
+        m.bus.ram[ee_rx_rend as usize..ee_rx_rend as usize + 48].try_into().unwrap();
+    let rend = SifRpcRendPkt::from_bytes(&rend_bytes);
+    assert_eq!(rend.header.cid, SIF_CMD_RPC_END);
+    assert_eq!(rend.trigger_cid, SIF_CMD_RPC_CALL);
+    assert_ne!(rend.server, 0);
+
+    // Verify exact computed reply words from `\GAME.IRX;1`'s threaded RPC server.
+    let rd32 = |addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes([m.bus.ram[a], m.bus.ram[a + 1], m.bus.ram[a + 2], m.bus.ram[a + 3]])
+    };
+    assert_eq!(rd32(ee_rx_reply), 0x42, "custom SID 0x90000200 echoed fno");
+    assert_eq!(rd32(ee_rx_reply + 4), 0x1234_5678 ^ 0xA5A5_5A5A, "custom RPC xor payload");
+    assert_eq!(rd32(ee_rx_reply + 8), 105, "custom RPC add payload");
+    let flags = rd32(ee_rx_reply + 12);
+    let vblank_count = flags >> 16;
+    let sema_ok = (flags >> 8) & 0xFF;
+    let sprintf_len = flags & 0xFF;
+    assert_eq!(sprintf_len, 8, "sysclib::sprintf(\"S:%04x:%d\", 0xbeef, 7) length == 8");
+    assert_eq!(sema_ok, 1, "thsemap CreateSema/PollSema/SignalSema/WaitSema passed");
+    assert!(vblank_count >= 1, "vblank RegisterVblankHandler fired at least once");
+
+    // Verify `stdio::printf` landed in the host-observable IOP TTY ring!
+    let mut tty = Vec::new();
+    let mut cursor = 0u32;
+    let _ = m.drain_iop_tty_into(IopTtyRing::BIOS_DEFAULT, &mut cursor, &mut tty);
+    let tty_str = String::from_utf8_lossy(&tty);
+    assert!(
+        tty_str.contains("IRX:S:beef:7\n"),
+        "expected STDIO printf output in IOP TTY ring, got {tty_str:?}"
+    );
+
+    let _ = std::fs::remove_file(iso_path);
+}

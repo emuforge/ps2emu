@@ -87,6 +87,16 @@ pub const EXPORT_NAME_MCMAN: &str = "mcman";
 pub const EXPORT_NAME_CDVDMAN: &str = "cdvdman";
 /// Provisional export-table name for `LIBSD` (exact retail name not known).
 pub const EXPORT_NAME_LIBSD: &str = "libsd";
+/// Export-table name for `THREADMAN` basic threading (`ps2tek`, `ps2autotests`).
+pub const EXPORT_NAME_THBASE: &str = "thbase";
+/// Export-table name for `THREADMAN` semaphores (`ps2tek`, `ps2autotests`).
+pub const EXPORT_NAME_THSEMAP: &str = "thsemap";
+/// Export-table name for `SYSCLIB` (`ps2tek`, `ps2autotests`).
+pub const EXPORT_NAME_SYSCLIB: &str = "sysclib";
+/// Export-table name for `STDIO` (`ps2tek`, `ps2autotests`).
+pub const EXPORT_NAME_STDIO: &str = "stdio";
+/// Export-table name for `VBLANK` (`ps2tek`).
+pub const EXPORT_NAME_VBLANK: &str = "vblank";
 
 /// Size of an export or import table header in bytes (`magic`, `next`,
 /// `version`, `mode`, 8-byte `name`).

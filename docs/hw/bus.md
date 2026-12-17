@@ -27,7 +27,7 @@ ours: to where the next one starts.
 The scratchpad (16 KB) has no physical address; the EE reaches it through `EeBus::scratchpad`, and the DMAC
 reaches it through bit 31 of `MADR`, `TADR`, `ASR0`, `ASR1` or through `SPR_FROM`/`SPR_TO`'s `SADR`. Main RAM
 and scratchpad accesses catch up the DMAC first only while a DMA channel is active; ROM reads never catch up.
-`KPUTCHAR` (1000F180h) writes into a fixed 256-byte buffer without allocating.
+`KPUTCHAR` (1000F180h) writes into a fixed 4 KB buffer without allocating.
 
 ## The DMAC
 
@@ -90,9 +90,10 @@ against single-cycle stepping with `lazy_matches_stepped`.
 ## Memory controller (`MCH_RICM` and `MCH_DRD`)
 
 `MCH_RICM` (`1000F430h`) and `MCH_DRD` (`1000F440h`) model two 16 MB Direct RDRAM chips wired in a serial
-daisy chain (`32 MB` total) so retail and clean-room boot sequences enumerate RAM cleanly: `INIT` (`21h`,
-including bit 7 `SRP` serial-propagation gating and broadcast `SWR` reset to `SDEVID = 1Fh, SRP = 0`),
-`CNFGA` (`23h`, `0D0Dh`), `CNFGB` (`24h`, `0090h`), `DEVID` (`40h`), and `SETR` reset.
+daisy chain (`32 MB` total) so retail and our built-in BIOS boot sequences enumerate RAM cleanly: `INIT`
+(`21h`, including bit 7 `SRP` serial-propagation gating and broadcast `SWR` reset to `SDEVID = 1Fh, SRP = 0`),
+`CNFGA` (`23h`, `0D0Dh`), `CNFGB` (`24h`, `0090h`), `DEVID` (`40h`), and `SETR` reset. These registers and
+serial opcodes rest on the public Rambus Direct RDRAM 128-Mbit datasheet and owner BIOS boundary observations.
 
 ## Not known yet
 

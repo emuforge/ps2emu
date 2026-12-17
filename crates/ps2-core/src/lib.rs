@@ -18,6 +18,9 @@ pub mod elf;
 pub mod frame;
 pub mod identify;
 
+#[cfg(test)]
+mod bios_tests;
+
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -686,6 +689,9 @@ fn catch_up_vif_to(
     gs: &mut ps2_gs::Gs,
     to: Cycle,
 ) {
+    if vif.actions_len > 0 {
+        drain_vif_actions(vif, vu, gif, gs, vif.at);
+    }
     while vif.at < to {
         if vif.next_event() >= to {
             vif.catch_up(to);
@@ -1748,6 +1754,14 @@ impl Machine {
         &self.bus.scratchpad
     }
 
+    /// Returns the active GS display circuit decoded from PCRTC privileged
+    /// registers (`PMODE`, `DISPFB1/2`, `DISPLAY1/2`), falling back to
+    /// `FRAME_1` and then the video standard's default `640x448`/`640x512`.
+    #[must_use]
+    pub fn display_circuit(&self) -> ps2_gs::DisplayCircuit {
+        self.gs.display_circuit()
+    }
+
     /// Reads an exact 1x RGBA8888 frame from GS VRAM using `circuit` into
     /// `out_rgba` with zero allocation while running.
     pub fn readout_picture(&self, circuit: ps2_gs::DisplayCircuit, out_rgba: &mut [u8]) -> usize {
@@ -2053,7 +2067,7 @@ impl Machine {
 
         // 5. VIF: VIF0 and VIF1
         sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
-        if force_all || self.vifs.vif0.next_event() <= now {
+        if force_all || self.vifs.vif0.actions_len > 0 || self.vifs.vif0.next_event() <= now {
             catch_up_vif_to(
                 &mut self.vifs.vif0,
                 &mut self.vus.vu0,
@@ -2065,7 +2079,7 @@ impl Machine {
                 self.vu0_micro_active = true;
             }
         }
-        if force_all || self.vifs.vif1.next_event() <= now {
+        if force_all || self.vifs.vif1.actions_len > 0 || self.vifs.vif1.next_event() <= now {
             catch_up_vif_to(
                 &mut self.vifs.vif1,
                 &mut self.vus.vu1,

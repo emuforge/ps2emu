@@ -1,10 +1,12 @@
 //! Headless PlayStation 2 session driver over `ps2-core`.
 //!
 //! Loads standalone `.elf` executables or optical discs (`.iso`, `.cue`, `.chd`)
-//! strictly read-only, wires our built-in `ps2-bios` EE kernel and a DualShock 2
-//! controller on port 0, reads out 1x RGBA8888 frames from GS VRAM, encodes
-//! JPEGs with `jpeg-encoder`, computes 32x24 [`Print`] fingerprints, tracks
-//! SPU2 `audio_peak`, and supports savestate round-trips and control proving.
+//! strictly read-only, boots discs through our built-in `ps2-bios` (and
+//! sideloads standalone `.elf`s with the built-in EE kernel overlay), attaches
+//! a DualShock 2 controller on port 0, reads out 1x RGBA8888 frames from GS
+//! VRAM via PCRTC display registers, encodes JPEGs with `jpeg-encoder`,
+//! computes 32x24 [`Print`] fingerprints, tracks SPU2 `audio_peak`, and
+//! supports savestate round-trips and control proving.
 
 use std::path::Path;
 
@@ -13,8 +15,6 @@ use forge_lab::picture::{Control, Print};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use ps2_core::elf;
 use ps2_core::{DEFAULT_SIDELOAD_SP, Machine, PowerOn, Settings, VideoStandard};
-use ps2_gs::DisplayCircuit;
-use ps2_gs::vram::Psm;
 use ps2_sio2::pad::{Pad, PadInput, buttons};
 
 use crate::identify::{self, MediaKind, TitleIdentity};
@@ -67,41 +67,6 @@ pub(crate) fn pad_input_for_buttons(names: &[String]) -> Result<PadInput, String
         }
     }
     Ok(input)
-}
-
-/// Derives a 1x GS [`DisplayCircuit`] from `FRAME_1` (when configured) or falls
-/// back to 640x448 NTSC / 640x512 PAL in `PSMCT32`.
-fn display_circuit(machine: &Machine) -> DisplayCircuit {
-    let default_height = if machine.video_standard().is_pal() { 512 } else { 448 };
-    let ctx = &machine.gs.contexts[0];
-    let fbw = ctx.frame_width_blocks();
-    if fbw > 0 {
-        let fbp_pages = (ctx.frame & 0x1FF) as u16;
-        let width = ((fbw * 64) as u16).clamp(64, 1024);
-        let psm = match ctx.frame_psm() {
-            p @ (Psm::Ct32 | Psm::Ct24 | Psm::Ct16 | Psm::Ct16S) => p,
-            _ => Psm::Ct32,
-        };
-        DisplayCircuit {
-            fbp_pages,
-            fbw_blocks: fbw as u8,
-            psm,
-            dbx: 0,
-            dby: 0,
-            width,
-            height: default_height,
-        }
-    } else {
-        DisplayCircuit {
-            fbp_pages: 0,
-            fbw_blocks: 10,
-            psm: Psm::Ct32,
-            dbx: 0,
-            dby: 0,
-            width: 640,
-            height: default_height,
-        }
-    }
 }
 
 /// Converts milliseconds into a whole frame count at `rate` Hz (minimum 1 when
@@ -207,33 +172,40 @@ impl Ps2Session {
 
     /// Creates a headless session directly from validated ELF bytes and an
     /// optional read-only [`Disc`].
+    ///
+    /// Disc sessions boot through built-in `ps2-bios` (`load_elf_with_bios`)
+    /// with the disc and DualShock 2 pad attached; standalone `.elf` sessions
+    /// preserve direct sideloading with the built-in EE kernel overlay.
     pub(crate) fn from_elf_and_disc(
         elf_bytes: &[u8],
         disc: Option<Disc>,
         identity: TitleIdentity,
     ) -> Result<Self, String> {
-        let parsed = elf::parse(elf_bytes).map_err(|e| format!("invalid PS2 ELF: {e}"))?;
-        let preserve_ranges: Vec<(u32, u32)> = parsed
-            .segments
-            .iter()
-            .map(|seg| (seg.ram_offset as u32, (seg.ram_offset + seg.memsz) as u32))
-            .collect();
-
         let settings = Settings {
             video: VideoStandard::from_pal(identity.is_pal()),
             power_on: PowerOn::default(),
         };
         let mut machine = Machine::with_settings(settings);
-        machine
-            .load_elf_with_options(elf_bytes, settings.power_on, DEFAULT_SIDELOAD_SP)
-            .map_err(|e| format!("failed to load ELF: {e}"))?;
-        machine.install_builtin_ee_kernel(&preserve_ranges);
+        machine.sio2.pads[0] = Pad::dualshock2();
         if let Some(disc) = disc {
             machine.attach_disc(disc);
+            machine
+                .load_elf_with_bios(elf_bytes, settings.power_on, DEFAULT_SIDELOAD_SP)
+                .map_err(|e| format!("failed to boot disc ELF with BIOS: {e}"))?;
+        } else {
+            let parsed = elf::parse(elf_bytes).map_err(|e| format!("invalid PS2 ELF: {e}"))?;
+            let preserve_ranges: Vec<(u32, u32)> = parsed
+                .segments
+                .iter()
+                .map(|seg| (seg.ram_offset as u32, (seg.ram_offset + seg.memsz) as u32))
+                .collect();
+            machine
+                .load_elf_with_options(elf_bytes, settings.power_on, DEFAULT_SIDELOAD_SP)
+                .map_err(|e| format!("failed to load ELF: {e}"))?;
+            machine.install_builtin_ee_kernel(&preserve_ranges);
         }
-        machine.sio2.pads[0] = Pad::dualshock2();
 
-        let circuit = display_circuit(&machine);
+        let circuit = machine.gs.display_circuit();
         let width = usize::from(circuit.width);
         let height = usize::from(circuit.height);
         Ok(Self {
@@ -247,6 +219,16 @@ impl Ps2Session {
             audio_peak: 0,
             last_audio_hash: 1,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn machine(&self) -> &Machine {
+        &self.machine
+    }
+
+    #[cfg(test)]
+    pub(crate) fn machine_mut(&mut self) -> &mut Machine {
+        &mut self.machine
     }
 
     /// Frame rate of the configured video standard (60 Hz NTSC, 50 Hz PAL).
@@ -302,7 +284,7 @@ impl Ps2Session {
     /// Reads out the current 1x RGBA8888 frame from GS VRAM into the internal
     /// buffer and returns `(width, height, rgba_bytes)`.
     pub(crate) fn readout(&mut self) -> (usize, usize, &[u8]) {
-        let circuit = display_circuit(&self.machine);
+        let circuit = self.machine.gs.display_circuit();
         let width = usize::from(circuit.width);
         let height = usize::from(circuit.height);
         let needed = width * height * 4;

@@ -20,6 +20,8 @@ pub mod iop_boot;
 pub mod iop_kernel;
 pub mod iop_modules;
 pub mod iop_state;
+pub mod iop_sysclib;
+pub mod iop_threadman;
 pub mod irx;
 pub mod mips;
 pub mod romdir;
@@ -48,10 +50,10 @@ const ROMVER_BYTES: &[u8; 16] = b"0100EC20261216\n\0";
 /// Boot-resident IOP module script parsed by `LOADCORE` (`ps2tek`, "BIOS IOP
 /// IOPBOOT", "BIOS List of IOP Modules").
 ///
-/// Includes `CDVDMAN` and `CDVDFSV` as boot-resident services (`docs/hw/bios.md`:
-/// observed on Soulcalibur II `SLUS_206.43`, which immediately binds `0x80000592`
-/// `CDVDFSV` Init right after `sceSifInitRpc`).
-const IOPBTCONF_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nEXCEPMAN\nINTRMANI\nDMACMAN\nTIMEMANI\nIOMAN\nROMDRV\nCDVDMAN\nMODLOAD\nSIFMAN\nSIFCMD\nLOADFILE\nFILEIO\nCDVDFSV\nEESYNC\n";
+/// Includes `SYSCLIB`, `THREADMAN`, `VBLANK`, `STDIO`, `CDVDMAN`, and
+/// `CDVDFSV` as boot-resident services in strict dependency order so every
+/// boot module resolves its imports immediately (`docs/hw/bios.md`).
+const IOPBTCONF_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nEXCEPMAN\nINTRMANI\nDMACMAN\nTIMEMANI\nSYSCLIB\nTHREADMAN\nVBLANK\nIOMAN\nROMDRV\nSTDIO\nCDVDMAN\nMODLOAD\nSIFMAN\nSIFCMD\nLOADFILE\nFILEIO\nCDVDFSV\nEESYNC\n";
 
 /// Minimal `IOPBTCON2` reboot script (`ps2tek`, "BIOS IOP REBOOT").
 const IOPBTCON2_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nMODLOAD\nUDNL\n";
@@ -120,8 +122,12 @@ pub fn build() -> BiosBuild {
         RomFile { name: "INTRMANI", data: iop_kernel::build_intrmani_irx() },
         RomFile { name: "DMACMAN", data: iop_kernel::build_dmacman_irx() },
         RomFile { name: "TIMEMANI", data: iop_kernel::build_timemani_irx() },
+        RomFile { name: "SYSCLIB", data: iop_sysclib::build_sysclib_irx() },
+        RomFile { name: "THREADMAN", data: iop_threadman::build_threadman_irx() },
+        RomFile { name: "VBLANK", data: iop_threadman::build_vblank_irx() },
         RomFile { name: "IOMAN", data: iop_kernel::build_ioman_irx() },
         RomFile { name: "ROMDRV", data: iop_kernel::build_romdrv_irx() },
+        RomFile { name: "STDIO", data: iop_sysclib::build_stdio_irx() },
         RomFile { name: "MODLOAD", data: iop_kernel::build_modload_irx() },
         RomFile { name: "SIFMAN", data: iop_kernel::build_sifman_irx() },
         RomFile { name: "SIFCMD", data: iop_kernel::build_sifcmd_irx() },
@@ -362,8 +368,12 @@ mod tests {
             "INTRMANI",
             "DMACMAN",
             "TIMEMANI",
+            "SYSCLIB",
+            "THREADMAN",
+            "VBLANK",
             "IOMAN",
             "ROMDRV",
+            "STDIO",
             "MODLOAD",
             "SIFMAN",
             "SIFCMD",
@@ -377,15 +387,39 @@ mod tests {
             "CDVDMAN",
             "CDVDFSV",
             "LIBSD",
+            "SDRDRV",
         ] {
             assert!(names.contains(&required), "missing ROMDIR entry `{required}`");
         }
 
         // Verify every ELF32 IRX entry relocates cleanly at a 256-byte-aligned base.
         for irx_name in [
-            "SYSMEM", "LOADCORE", "EXCEPMAN", "INTRMANI", "DMACMAN", "TIMEMANI", "IOMAN", "ROMDRV",
-            "MODLOAD", "SIFMAN", "SIFCMD", "LOADFILE", "FILEIO", "EESYNC", "SIO2MAN", "PADMAN",
-            "MCMAN", "MCSERV", "CDVDMAN", "CDVDFSV", "LIBSD",
+            "SYSMEM",
+            "LOADCORE",
+            "EXCEPMAN",
+            "INTRMANI",
+            "DMACMAN",
+            "TIMEMANI",
+            "SYSCLIB",
+            "THREADMAN",
+            "VBLANK",
+            "IOMAN",
+            "ROMDRV",
+            "STDIO",
+            "MODLOAD",
+            "SIFMAN",
+            "SIFCMD",
+            "LOADFILE",
+            "FILEIO",
+            "EESYNC",
+            "SIO2MAN",
+            "PADMAN",
+            "MCMAN",
+            "MCSERV",
+            "CDVDMAN",
+            "CDVDFSV",
+            "LIBSD",
+            "SDRDRV",
         ] {
             let entry = entries.iter().find(|e| e.name == irx_name).unwrap();
             let slice = &a.rom[entry.offset..entry.offset + entry.file_size as usize];

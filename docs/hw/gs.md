@@ -24,6 +24,21 @@ blank timing.
   `gs/label.elf`). `CSR` also latches `VSINT` (bit 3, W1C) at vertical blank start, exposes `FIELD` (bit 13,
   toggled at vertical blank end), reports `FIFO` empty (`01b` in bits 15:14, since `ps2-gs` drains GIF writes
   synchronously) and GS `REV`/`ID` (`1Bh`/`55h` in bits 31:16), and handles write-only `RESET` (bit 9).
+- **PCRTC display readout (`PMODE`, `DISPFB1/2`, `DISPLAY1/2`):** `Gs::display_circuit` resolves the active
+  1x `DisplayCircuit` via `pcrtc_display_circuit`, matching `FRAME` page/block/PSM units (ps2tek, "GS Frame
+  and Z Buffers") and game boundary writes:
+  - `PMODE`: bit 0 = `EN1`, bit 1 = `EN2`. Circuit 1 (`DISPFB1`/`DISPLAY1`) is chosen when `EN1` is set and
+    `DISPFB1.FBW > 0`; else circuit 2 (`DISPFB2`/`DISPLAY2`) when `EN2` is set and `DISPFB2.FBW > 0`; else if
+    neither `EN1` nor `EN2` is set, circuit 1 when `DISPFB1.FBW > 0`, otherwise circuit 2 when `DISPFB2.FBW > 0`.
+  - `DISPFB1/2`: `FBP` in bits 8:0 (2,048-word pages), `FBW` in bits 14:9 (64-pixel blocks), `PSM` in bits
+    19:15 (`PSMCT32`, `PSMCT24`, `PSMCT16`, `PSMCT16S`, defaulting to `PSMCT32`), `DBX` in bits 42:32, and
+    `DBY` in bits 53:43.
+  - `DISPLAY1/2`: `MAGH` in bits 26:23, `MAGV` in bits 28:27, `DW` in bits 43:32, and `DH` in bits 54:44.
+    Output width is `((DW + 1) / (MAGH + 1)).clamp(64, 1024)` when `DW > 0` (else `(FBW * 64).clamp(64, 1024)`),
+    and output height is `((DH + 1) / (MAGV + 1)).clamp(64, 512)` when `DH > 0` (else `448` NTSC / `512` PAL).
+  - When no PCRTC circuit is configured (`FBW == 0`), `Gs::display_circuit` falls back to drawing context 1
+    (`FRAME_1`, preserving bare-metal and homebrew tests), and finally to `640x448` (NTSC) / `640x512` (PAL)
+    in `PSMCT32` at page 0.
 - **The video timing** is the display controller's: in NTSC a frame has 262 lines, 240 out of vertical blank
   and 22 in it; in PAL 312, 286 and 26; a line is 9,370 bus cycles (18,740 EE cycles) in NTSC and 9,436 bus
   cycles (18,872 EE cycles) in PAL (ps2tek, "EE Timers"). Vertical blank start raises `EeIrq::VblankStart`
@@ -64,10 +79,12 @@ display controller reads out the 1x RGBA8888 picture from VRAM via `DisplayCircu
   (`97469ff`, `gs/signal.elf` and `gs/label.elf`), and `CSR[FINISH]`, `CSR[VSINT]`, `CSR[FIELD]`, `CSR[FIFO]`,
   and `CSR[RESET]` are implemented; `HSINT`/`EDWINT` generation, `IMR[VSMSK]` raising `EeIrq::Gs` alongside
   `EeIrq::VblankStart`, and the exact `CSR[REV]` revision byte await further hardware tests.
-- **Bit layouts of PCRTC privileged registers (`PMODE`, `SMODE1`, `SMODE2`, `SRFSH`, `SYNCH1`, `SYNCH2`,
-  `SYNCV`, `DISPFB1/2`, `DISPLAY1/2`, `EXTBUF`, `EXTDATA`, `EXTWRITE`, `BGCOLOR`):** ps2tek names them
-  without bit layouts; the display controller currently takes explicit `DisplayCircuit` parameters until a
-  public specification or test programs settle the PCRTC fields.
+- **Unimplemented PCRTC privileged registers and fields (`SMODE1`, `SMODE2`, `SRFSH`, `SYNCH1`, `SYNCH2`,
+  `SYNCV`, two-circuit alpha blending in `PMODE`, `DISPLAY1/2` `DX`/`DY` positioning, `BGCOLOR`, `EXTBUF`,
+  `EXTDATA`, `EXTWRITE`):** ps2tek names these registers without full bit layouts; they are stored as raw
+  64-bit values in `privileged` while `Gs::display_circuit` decodes `PMODE.EN1/EN2`, `DISPFB1/2`, and
+  `DISPLAY1/2` readout fields. Two-circuit blending, background color compositing, and feedback write-back
+  (`EXTBUF`/`EXTDATA`/`EXTWRITE`) await a public specification or hardware test programs.
 - **Intra-page VRAM swizzle tables and CSM1 CLUT swizzling:** ps2tek notes that color, depth, 16-bit, 8-bit,
   and 4-bit formats swizzle differently within an 8 KB page, but does not give the block/column tables.
   Pixels inside each 8 KB page are stored row-major provisionally until a public specification or

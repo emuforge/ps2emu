@@ -128,7 +128,7 @@ fn the_saved_layout_of_the_bus_is_pinned() {
     Bus::default().state_section(&mut io);
     let channel_shape = "4,4,4,4,4,4,4,1,1,1,8,1,1,1,1,";
     let expected = format!(
-        "EBUSv1{{8,seq(1,)seq(1,){}{}{}{}1,4,4,2,2,2,2,}}",
+        "EBUSv2{{8,seq(1,)seq(1,){}{}{}{}1,4,4,2,2,2,2,}}",
         "4,".repeat(3),
         "4,".repeat(8),
         channel_shape.repeat(10),
@@ -145,6 +145,10 @@ fn a_bus_savestate_round_trips_and_rejects_invalid_memory_lengths() {
     original.write32(0x1000_F010, 0x0204, 0);
     original.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
     original.write32(0x1000_0020, 0x1234, 0);
+    original.mch_ricm = 0x0021_005F;
+    original.mch_drd = 0x08C0;
+    original.rdram_init = [0x08C0, 0x08C1];
+    original.rdram_devid = [0x0010, 0x0020];
 
     let mut save_io = StateIo::save();
     original.state_section(&mut save_io);
@@ -167,6 +171,96 @@ fn a_bus_savestate_round_trips_and_rejects_invalid_memory_lengths() {
     let mut bad_load = StateIo::load(bad_save.into_bytes());
     target.state_section(&mut bad_load);
     assert!(bad_load.failed().is_some());
+}
+
+#[test]
+fn ebus_v1_savestate_loads_with_rdram_defaults() {
+    let mut source = Bus::new(0x5A, true);
+    source.at = 1234;
+    source.write32(0x0000_0040, 0xCAFE_BABE, 1234);
+    source.scratchpad(1234)[0..4].copy_from_slice(&0x1357_2468u32.to_le_bytes());
+    source.write32(0x1000_E000, dmac::D_CTRL_DMAE, 1234);
+    source.write32(EeChannel::Gif.base() + dmac::MADR_OFFSET, 0x0000_1200, 1234);
+    source.write32(0x1000_0020, 0x4321, 1234);
+    source.intc_stat = 0x0015;
+    source.intc_mask = 0x0005;
+    source.raised = 0x0002;
+
+    let mut save_v1 = StateIo::save();
+    save_v1.section(SECTION, 1, |io, _| {
+        io.io(&mut source.at);
+        io.io(&mut source.ram);
+        io.io(&mut source.scratchpad);
+        io.io(&mut source.intc_stat);
+        io.io(&mut source.intc_mask);
+        io.io(&mut source.raised);
+        io.io(&mut source.dmac);
+        io.io(&mut source.channels);
+        io.io(&mut source.timers);
+        io.io(&mut source.pal);
+    });
+    assert_eq!(save_v1.failed(), None);
+    let v1_bytes = save_v1.into_bytes();
+
+    let mut loaded = Bus::new(0, false);
+    loaded.mch_ricm = 0x1234_5678;
+    loaded.mch_drd = 0x9ABC_DEF0;
+    loaded.rdram_init = [0x08C0, 0x08C1];
+    loaded.rdram_devid = [0x0001, 0x0002];
+    loaded.write8(0x1000_F180, b'Z', 0);
+    assert_eq!(loaded.kputchar_output(), b"Z");
+
+    let mut load_io = StateIo::load(v1_bytes);
+    loaded.state_section(&mut load_io);
+    assert_eq!(load_io.failed(), None);
+    assert!(loaded.kputchar_output().is_empty());
+
+    assert_eq!(loaded.at, source.at);
+    assert!(loaded.ram == source.ram, "loaded v1 RAM differs from source");
+    assert!(loaded.scratchpad == source.scratchpad, "loaded v1 scratchpad differs from source");
+    assert_eq!(loaded.intc_stat, source.intc_stat);
+    assert_eq!(loaded.intc_mask, source.intc_mask);
+    assert_eq!(loaded.raised, source.raised);
+    assert_eq!(loaded.dmac, source.dmac);
+    assert_eq!(loaded.channels, source.channels);
+    assert_eq!(loaded.timers, source.timers);
+    assert_eq!(loaded.pal, source.pal);
+
+    assert_eq!(loaded.mch_ricm, 0);
+    assert_eq!(loaded.mch_drd, 0);
+    assert_eq!(loaded.rdram_init, [0x1F; 2]);
+    assert_eq!(loaded.rdram_devid, [0; 2]);
+    assert!(loaded == source, "loaded v1 bus differs from source");
+
+    // A v1 section with invalid RAM length must still be rejected on load.
+    let mut bad_v1_src = Bus::default();
+    let mut bad_v1_save = StateIo::save();
+    bad_v1_save.section(SECTION, 1, |io, _| {
+        io.io(&mut bad_v1_src.at);
+        io.io(&mut bad_v1_src.ram);
+        io.io(&mut bad_v1_src.scratchpad);
+        io.io(&mut bad_v1_src.intc_stat);
+        io.io(&mut bad_v1_src.intc_mask);
+        io.io(&mut bad_v1_src.raised);
+        io.io(&mut bad_v1_src.dmac);
+        io.io(&mut bad_v1_src.channels);
+        io.io(&mut bad_v1_src.timers);
+        io.io(&mut bad_v1_src.pal);
+    });
+    let mut bad_v1_target = Bus::new(0, false);
+    let mut bad_v1_load = StateIo::load(bad_v1_save.into_bytes());
+    bad_v1_target.state_section(&mut bad_v1_load);
+    assert!(bad_v1_load.failed().is_some());
+
+    // Unsupported section versions (0 and > VERSION) fail cleanly.
+    for bad_version in [0u32, VERSION + 1] {
+        let mut bad_save = StateIo::save();
+        bad_save.section(SECTION, bad_version, |io, _| io.io(&mut Bus::default()));
+        let mut target = Bus::new(0, false);
+        let mut bad_load = StateIo::load(bad_save.into_bytes());
+        target.state_section(&mut bad_load);
+        assert!(bad_load.failed().is_some());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -275,7 +369,7 @@ fn kputchar_drains_and_streams_more_than_cap_without_changing_savestate_layout()
     Bus::default().state_section(&mut io);
     let channel_shape = "4,4,4,4,4,4,4,1,1,1,8,1,1,1,1,";
     let expected_shape = format!(
-        "EBUSv1{{8,seq(1,)seq(1,){}{}{}{}1,4,4,2,2,2,2,}}",
+        "EBUSv2{{8,seq(1,)seq(1,){}{}{}{}1,4,4,2,2,2,2,}}",
         "4,".repeat(3),
         "4,".repeat(8),
         channel_shape.repeat(10),

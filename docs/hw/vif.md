@@ -35,7 +35,15 @@ read-only from the EE bus; `FBRST` is write-only, `ERR` is read/write, and writi
 Each VIF implements `DmaPeer`, `Device`, and `Timed`. Its fixed-size FIFO holds up to 8 quadwords on VIF0
 and 16 on VIF1; when full, `transfer_qwords` accepts fewer quadwords and `dreq` drops, holding up DMA
 channel 0 or 1. `DmaPeer::transfer_tag_upper` delivers the two 32-bit VIF words packed in the upper 64 bits
-of `CHCR.TTE = 1` source-chain DMAtags before the tag payload.
+of `CHCR.TTE = 1` source-chain DMAtags before the tag payload. When the FIFO is empty and `DIRECT`/
+`DIRECTHL` is not active, `ps2-vif` places `[w2, w3]` directly into the active decoder quadword (`cur_qw`)
+or packs them behind 1 or 2 remaining unread words in `cur_qw` with zero padding words (never behind an
+unread VIF1 `DIRECT`/`DIRECTHL` command that would align `cur_qw` away). When queued quadwords remain in
+the FIFO or more than 2 unread words remain in `cur_qw`, `transfer_tag_upper` returns `false` to
+backpressure DMAC until the FIFO drains, so zero-word padding is never injected into an in-flight `UNPACK`,
+`MPG`, or `DIRECT`/`DIRECTHL` stream. If a `CHCR.TTE = 1` tag arrives mid-`DIRECT`/`DIRECTHL` after the
+FIFO has already drained, `transfer_tag_upper` accepts it without pushing a zero-padded quadword into the
+128-bit PATH2 stream so DMAC can deliver the remaining `DIRECT` quadwords without deadlocking.
 
 Supported commands (ps2tek, "VIF Commands", "VIF UNPACK"):
 
@@ -83,3 +91,6 @@ drops, stalling the DMAC. Once PATH3 leaves IMAGE mode, VIF1 resumes and streams
   reads immediately after `FBRST.STC` cancels a `VIS` stall while buffered quadwords remain in the FIFO
   (neither ps2tek `1c91660` nor `ps2autotests` `97469ff` `dma/vif/intstall.elf` settles those cases; a
   hardware test reading `VIFn_STAT` across `FBRST.STC`, `FBRST.STP`, and `FBRST.FBK` would settle them).
+- Hardware behavior when a `CHCR.TTE = 1` DMAtag arrives mid-`DIRECT`/`DIRECTHL` on an empty FIFO (not
+  documented in ps2tek `1c91660`; a hardware test splitting a `DIRECT` transfer across two `CHCR.TTE = 1`
+  tags and reading the resulting GIF PATH2 output would settle it).

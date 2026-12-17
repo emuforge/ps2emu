@@ -25,8 +25,6 @@ use ps2_core::identify::{
     MediaKind, TitleIdentity, identify_elf_bytes, identify_path, read_disc_file,
 };
 use ps2_core::{Machine, PowerOn, VideoStandard};
-use ps2_gs::DisplayCircuit;
-use ps2_gs::vram::Psm;
 use ps2_sio2::memcard::{CARD_BYTE_SIZE, MemcardState};
 use ps2_sio2::pad::{Pad, PadInput, buttons as pad_buttons};
 use ps2_types::clock::EE_HZ;
@@ -55,7 +53,7 @@ pub const SETTING_PORT2_CARD: usize = 4;
 const MAX_FRAME_WIDTH: u16 = 1024;
 const MAX_FRAME_HEIGHT: u16 = 512;
 const MAX_FRAME_BYTES: usize = MAX_FRAME_WIDTH as usize * MAX_FRAME_HEIGHT as usize * 4;
-/// Default display width in pixels when GS `FRAME_1` width is zero.
+/// Default display width in pixels before the first GS frame readout.
 const DEFAULT_WIDTH: u16 = 640;
 /// Default NTSC display height in pixels.
 const DEFAULT_HEIGHT_NTSC: u16 = 448;
@@ -309,64 +307,40 @@ pub fn input_to_pad(input: &Input) -> PadInput {
     }
 }
 
-/// Derives an exact 1x [`DisplayCircuit`] from the GS's `FRAME_1` context
-/// register, falling back to `640x448` (NTSC) or `640x512` (PAL) when `FRAME_1`
-/// has zero width.
-fn display_circuit_for(machine: &Machine) -> DisplayCircuit {
-    let default_height =
-        if machine.video_standard().is_pal() { DEFAULT_HEIGHT_PAL } else { DEFAULT_HEIGHT_NTSC };
-    let frame1 = &machine.gs.contexts[0];
-    let fbw = frame1.frame_width_blocks();
-    if fbw == 0 {
-        return DisplayCircuit {
-            fbp_pages: 0,
-            fbw_blocks: (DEFAULT_WIDTH / 64) as u8,
-            psm: Psm::Ct32,
-            dbx: 0,
-            dby: 0,
-            width: DEFAULT_WIDTH,
-            height: default_height,
-        };
-    }
-    let clamped_fbw = fbw.min(u32::from(MAX_FRAME_WIDTH / 64));
-    let psm = match frame1.frame_psm() {
-        p @ (Psm::Ct32 | Psm::Ct24 | Psm::Ct16 | Psm::Ct16S) => p,
-        _ => Psm::Ct32,
-    };
-    DisplayCircuit {
-        fbp_pages: (frame1.frame & 0x1FF) as u16,
-        fbw_blocks: clamped_fbw as u8,
-        psm,
-        dbx: 0,
-        dby: 0,
-        width: (clamped_fbw * 64) as u16,
-        height: default_height,
-    }
-}
-
 /// Reads a 1x RGBA8888 frame from `machine` into `out_rgba`, returning
 /// `(width, height, byte_len)`.
 fn readout_display(machine: &Machine, out_rgba: &mut [u8]) -> (u32, u32, usize) {
-    let circuit = display_circuit_for(machine);
+    let circuit = machine.gs.display_circuit();
     let written = machine.readout_picture(circuit, out_rgba);
     (u32::from(circuit.width), u32::from(circuit.height), written)
 }
 
-/// Boots either a sideloaded ELF (with built-in `ps2-bios` EE kernel overlay)
-/// or resets cleanly at `BFC00000h` with built-in `ps2-bios`.
-fn boot_machine(machine: &mut Machine, boot_elf: Option<&[u8]>) -> Result<(), String> {
+/// Boots either a disc executable through built-in `ps2-bios`
+/// (`load_elf_with_bios`), a standalone sideloaded ELF (with built-in EE kernel
+/// overlay), or resets cleanly at `BFC00000h` with built-in `ps2-bios`.
+fn boot_machine(
+    machine: &mut Machine,
+    boot_elf: Option<&[u8]>,
+    is_disc: bool,
+) -> Result<(), String> {
     if let Some(elf_bytes) = boot_elf {
-        let parsed = ps2_core::elf::parse_elf(elf_bytes)
-            .map_err(|e| format!("invalid PlayStation 2 executable: {e}"))?;
-        let preserve: Vec<(u32, u32)> = parsed
-            .segments
-            .iter()
-            .map(|seg| (seg.ram_offset as u32, (seg.ram_offset + seg.memsz) as u32))
-            .collect();
-        machine
-            .load_elf(elf_bytes)
-            .map_err(|e| format!("failed to load PlayStation 2 executable: {e}"))?;
-        machine.install_builtin_ee_kernel(&preserve);
+        if is_disc {
+            machine
+                .load_elf_with_bios(elf_bytes, PowerOn::default(), ps2_core::DEFAULT_SIDELOAD_SP)
+                .map_err(|e| format!("failed to boot PlayStation 2 disc executable: {e}"))?;
+        } else {
+            let parsed = ps2_core::elf::parse_elf(elf_bytes)
+                .map_err(|e| format!("invalid PlayStation 2 executable: {e}"))?;
+            let preserve: Vec<(u32, u32)> = parsed
+                .segments
+                .iter()
+                .map(|seg| (seg.ram_offset as u32, (seg.ram_offset + seg.memsz) as u32))
+                .collect();
+            machine
+                .load_elf(elf_bytes)
+                .map_err(|e| format!("failed to load PlayStation 2 executable: {e}"))?;
+            machine.install_builtin_ee_kernel(&preserve);
+        }
     } else {
         machine.reset(PowerOn::default());
         machine.install_bios_rom(ps2_bios::build_rom());
@@ -553,7 +527,8 @@ impl Ps2Console {
             machine.attach_disc(disc);
         }
 
-        boot_machine(&mut machine, boot_elf.as_deref())?;
+        let is_disc = identity.kind != MediaKind::StandaloneElf;
+        boot_machine(&mut machine, boot_elf.as_deref(), is_disc)?;
 
         let default_h = if video.is_pal() { DEFAULT_HEIGHT_PAL } else { DEFAULT_HEIGHT_NTSC };
         let frame_rate = EE_HZ as f64 / video.ee_cycles_per_frame() as f64;
@@ -882,8 +857,9 @@ impl Console for Ps2Console {
 
     fn reset(&mut self) -> bool {
         let boot_elf = self.boot_elf.clone();
+        let is_disc = self.identity.kind != MediaKind::StandaloneElf;
         let res = with_machine(&self.shared, |machine| {
-            let boot = boot_machine(machine, boot_elf.as_deref());
+            let boot = boot_machine(machine, boot_elf.as_deref(), is_disc);
             if boot.is_ok() {
                 let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
                 let (w, h, len) = readout_display(machine, &mut frame.rgba);
@@ -1232,5 +1208,84 @@ mod tests {
         assert!(text_svg.contains("M135.36 79.44L135.36 54.91L144.01 46.17"));
         assert!(icon_svg.contains("viewBox=\"0 0 120 120\""));
         assert!(mark_svg.contains("aria-label=\"ps2emu\""));
+    }
+
+    fn build_minimal_iso() -> Vec<u8> {
+        let total_sectors: u32 = 24;
+        let mut iso = vec![0u8; total_sectors as usize * forge_disc::DVD_SECTOR];
+        let pvd = &mut iso[16 * forge_disc::DVD_SECTOR..17 * forge_disc::DVD_SECTOR];
+        pvd[0] = 0x01;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[6] = 0x01;
+        pvd[80..84].copy_from_slice(&total_sectors.to_le_bytes());
+        pvd[84..88].copy_from_slice(&total_sectors.to_be_bytes());
+        pvd[128..130].copy_from_slice(&(forge_disc::DVD_SECTOR as u16).to_le_bytes());
+        pvd[130..132].copy_from_slice(&(forge_disc::DVD_SECTOR as u16).to_be_bytes());
+        let term = &mut iso[17 * forge_disc::DVD_SECTOR..18 * forge_disc::DVD_SECTOR];
+        term[0] = 0xFF;
+        term[1..6].copy_from_slice(b"CD001");
+        term[6] = 0x01;
+        iso
+    }
+
+    #[test]
+    fn readout_display_uses_pcrtc_dispfb1_display1_and_pmode_en1() {
+        use ps2_gs::Privileged;
+        use ps2_gs::vram::{Psm, write_pixel_raw};
+
+        let mut machine = Machine::new(PowerOn::default(), false);
+        // Write a bright pixel into non-zero VRAM page 70 (stride 2 blocks = 128 px).
+        write_pixel_raw(&mut machine.gs.vram, 70 * 32, 2, Psm::Ct32, 15, 12, 0x8056_3412);
+
+        // Program PCRTC circuit 1: PMODE.EN1=1, DISPFB1 FBP=70 FBW=2 PSM=Ct32,
+        // DISPLAY1 MAGH=3 DW=511 DH=127 -> 128x128.
+        let dispfb1 = 70u64 | (2u64 << 9);
+        let display1 = (3u64 << 23) | (511u64 << 32) | (127u64 << 44);
+        machine.gs.set_privileged_reg(Privileged::Pmode, 0x1);
+        machine.gs.set_privileged_reg(Privileged::Dispfb1, dispfb1);
+        machine.gs.set_privileged_reg(Privileged::Display1, display1);
+
+        let mut rgba = vec![0u8; MAX_FRAME_BYTES];
+        let (w, h, len) = readout_display(&machine, &mut rgba);
+        assert_eq!((w, h, len), (128, 128, 128 * 128 * 4));
+        let hit = (12 * 128 + 15) * 4;
+        assert_eq!(&rgba[hit..hit + 4], &[0x12, 0x34, 0x56, 0xFF]);
+        assert_eq!(&rgba[0..4], &[0x00, 0x00, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn boot_machine_uses_bios_for_discs_and_preserves_standalone_elf_sideload() {
+        let elf = build_nop_loop_elf();
+        let disc = Disc::from_iso_bytes(build_minimal_iso()).expect("valid minimal iso");
+
+        let mut machine = Machine::new(PowerOn::default(), false);
+        machine.sio2.pads[0] = Pad::dualshock2();
+        machine.sio2.memcards[0] = MemcardState::standard_8mb();
+        let mut card = vec![0xFFu8; CARD_BYTE_SIZE];
+        card[0..4].copy_from_slice(b"MC01");
+        machine.sio2.memcard_data[0] = card;
+        machine.attach_disc(disc);
+
+        // Disc boot runs through load_elf_with_bios while preserving disc, pad, and memcard.
+        boot_machine(&mut machine, Some(&elf), true).expect("disc boots with ps2-bios");
+        assert_eq!(machine.pc(), 0x0010_0000);
+        assert!(machine.now > 0);
+        assert_eq!(machine.sif.smflg & 0x0007_0000, 0x0007_0000);
+        assert_eq!(machine.ee.cop0.status, 0x7003_0C01);
+        assert_ne!(machine.cdvd.disc_type, 0);
+        assert!(machine.sio2.pads[0].connected);
+        assert_eq!(&machine.sio2.memcard_data[0][0..4], b"MC01");
+
+        // Standalone ELF keeps direct sideloading with built-in EE kernel overlay.
+        boot_machine(&mut machine, Some(&elf), false).expect("standalone elf sideloads");
+        assert_eq!(machine.pc(), 0x0010_0000);
+        assert_eq!(machine.now, 0);
+        assert_eq!(machine.sif.smflg, 0);
+        assert_ne!(machine.ee.cop0.status, 0x7003_0C01);
+
+        // Disc without ELF resets cleanly to BIOS entry at BFC00000h.
+        boot_machine(&mut machine, None, true).expect("disc without elf resets to bios");
+        assert_eq!(machine.pc(), 0xBFC0_0000);
+        assert_eq!(machine.now, 0);
     }
 }

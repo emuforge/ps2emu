@@ -6,10 +6,15 @@
 //! - PAL: 312 lines per frame (286 active, 26 vertical blank), 9,436 bus
 //!   cycles (18,872 EE cycles) per line.
 //!
-//! **Not known yet:** ps2tek lists the PCRTC privileged registers (`PMODE`,
-//! `SMODE1`, `SMODE2`, `DISPFB1/2`, `DISPLAY1/2`, `BGCOLOR`) without their bit
-//! layouts. [`DisplayCircuit`] lets callers read out a 1x RGBA8888 picture
-//! from VRAM without guessing undocumented bit positions in those registers.
+//! [`pcrtc_display_circuit`] decodes the active display circuit from `PMODE`
+//! (`EN1`/`EN2`), `DISPFB1/2` (`FBP`, `FBW`, `PSM`, `DBX`, `DBY`), and
+//! `DISPLAY1/2` (`MAGH`, `MAGV`, `DW`, `DH`) matching `FRAME` page/block/PSM
+//! units (ps2tek, "GS Frame and Z Buffers") and game boundary observations.
+//!
+//! **Not known yet:** remaining PCRTC privileged registers and fields
+//! (`SMODE1`, `SMODE2`, `SRFSH`, `SYNCH1/2`, `SYNCV`, two-circuit alpha
+//! blending in `PMODE`, `DISPLAY` `DX`/`DY` positioning, `BGCOLOR`, and
+//! `EXTBUF`/`EXTDATA`/`EXTWRITE`) are not yet decoded.
 
 use crate::vram::{Psm, read_fb_rgba32};
 use forge_state::state_enum;
@@ -103,6 +108,70 @@ pub struct DisplayCircuit {
     pub width: u16,
     /// Output picture height in pixels.
     pub height: u16,
+}
+
+/// Decodes the active PCRTC [`DisplayCircuit`] from `PMODE`, `DISPFB1/2`, and
+/// `DISPLAY1/2` privileged registers.
+///
+/// Circuit selection checks `PMODE.EN1` (bit 0) and `PMODE.EN2` (bit 1):
+/// - Circuit 1 (`DISPFB1`/`DISPLAY1`) when `EN1` is set and `DISPFB1.FBW > 0`.
+/// - Else circuit 2 (`DISPFB2`/`DISPLAY2`) when `EN2` is set and `DISPFB2.FBW > 0`.
+/// - Else when neither `EN1` nor `EN2` is set, circuit 1 if `DISPFB1.FBW > 0`,
+///   otherwise circuit 2 if `DISPFB2.FBW > 0`.
+/// - Returns `None` if no enabled or fallback circuit has a non-zero `FBW`.
+#[must_use]
+pub fn pcrtc_display_circuit(
+    pmode: u64,
+    dispfb1: u64,
+    display1: u64,
+    dispfb2: u64,
+    display2: u64,
+    standard: VideoStandard,
+) -> Option<DisplayCircuit> {
+    let en1 = (pmode & 1) != 0;
+    let en2 = ((pmode >> 1) & 1) != 0;
+    let fbw1 = ((dispfb1 >> 9) & 0x3F) as u8;
+    let fbw2 = ((dispfb2 >> 9) & 0x3F) as u8;
+
+    let (dispfb, display) = if en1 && fbw1 > 0 {
+        (dispfb1, display1)
+    } else if en2 && fbw2 > 0 {
+        (dispfb2, display2)
+    } else if !en1 && !en2 && fbw1 > 0 {
+        (dispfb1, display1)
+    } else if !en1 && !en2 && fbw2 > 0 {
+        (dispfb2, display2)
+    } else {
+        return None;
+    };
+
+    let fbp_pages = (dispfb & 0x1FF) as u16;
+    let fbw_blocks = ((dispfb >> 9) & 0x3F) as u8;
+    let psm = match Psm::from_u8(((dispfb >> 15) & 0x1F) as u8) {
+        p @ (Psm::Ct32 | Psm::Ct24 | Psm::Ct16 | Psm::Ct16S) => p,
+        _ => Psm::Ct32,
+    };
+    let dbx = ((dispfb >> 32) & 0x7FF) as u16;
+    let dby = ((dispfb >> 43) & 0x7FF) as u16;
+
+    let magh = ((display >> 23) & 0xF) as u32;
+    let magv = ((display >> 27) & 0x3) as u32;
+    let dw = ((display >> 32) & 0xFFF) as u32;
+    let dh = ((display >> 44) & 0x7FF) as u32;
+
+    let default_height = match standard {
+        VideoStandard::Ntsc => 448,
+        VideoStandard::Pal => 512,
+    };
+    let width = if dw > 0 {
+        ((dw + 1) / (magh + 1)).clamp(64, 1024) as u16
+    } else {
+        (u32::from(fbw_blocks) * 64).clamp(64, 1024) as u16
+    };
+    let height =
+        if dh > 0 { ((dh + 1) / (magv + 1)).clamp(64, 512) as u16 } else { default_height };
+
+    Some(DisplayCircuit { fbp_pages, fbw_blocks, psm, dbx, dby, width, height })
 }
 
 /// Reads an exact 1x RGBA8888 frame (4 bytes per pixel, opaque alpha `0xFF`,

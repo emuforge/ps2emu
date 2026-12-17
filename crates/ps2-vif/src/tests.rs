@@ -11,7 +11,7 @@ use crate::regs::{
     REG_MARK, REG_MASK, REG_MODE, REG_NUM, REG_OFST, REG_R0, REG_R1, REG_R2, REG_R3, REG_STAT,
     REG_TOP, REG_TOPS, err, fbrst, stat,
 };
-use crate::{VIF0_FIFO_QWORDS, VIF1_FIFO_QWORDS, Vif, VifAction, VifUnit, Vifs};
+use crate::{CmdPhase, VIF0_FIFO_QWORDS, VIF1_FIFO_QWORDS, Vif, VifAction, VifUnit, Vifs};
 
 fn cmd(op: u8, num: u8, imm: u16) -> u32 {
     (u32::from(op) << 24) | (u32::from(num) << 16) | u32::from(imm)
@@ -19,6 +19,10 @@ fn cmd(op: u8, num: u8, imm: u16) -> u32 {
 
 fn qword(w0: u32, w1: u32, w2: u32, w3: u32) -> u128 {
     u128::from(w0) | (u128::from(w1) << 32) | (u128::from(w2) << 64) | (u128::from(w3) << 96)
+}
+
+fn upper64(w2: u32, w3: u32) -> u64 {
+    u64::from(w2) | (u64::from(w3) << 32)
 }
 
 #[test]
@@ -809,4 +813,209 @@ fn transfer_tag_upper_feeds_tte_vif_commands_before_payload() {
         Some(VifAction::WriteVuCode { byte_addr: 12, word: 0x4444_4444 })
     );
     assert_eq!(vif0.pop_action(), None);
+}
+
+#[test]
+fn transfer_tag_upper_mid_unpack_packs_cur_qw_and_backpressures_fifo() {
+    // Part A: mid-UNPACK with cur_qw_rem == 2 and cur_qw_rem == 1 on an empty
+    // FIFO packs [w2, w3] directly behind unread words without zero padding.
+    let mut vif0 = Vif::new(VifUnit::Vif0);
+    let mut first = [qword(cmd(0x6C, 2, 0x0004), 0x1111_1111, 0x2222_2222, 0x3333_3333)];
+    assert_eq!(vif0.transfer_qwords(Direction::ToPeer, &mut first, 0), 1);
+    vif0.catch_up(2);
+    assert_eq!(vif0.phase, CmdPhase::Unpack);
+    assert_eq!(vif0.fifo_len, 0);
+    assert_eq!(vif0.cur_qw_rem, 2);
+
+    assert!(vif0.transfer_tag_upper(upper64(0x4444_4444, 0x5555_5555), 2));
+    assert_eq!(vif0.fifo_len, 0);
+    assert_eq!(vif0.cur_qw_rem, 4);
+    assert_eq!(vif0.cur_qw, [0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555]);
+
+    // Advance 3 cycles to consume 0x2222_2222..0x4444_4444, leaving cur_qw_rem == 1.
+    vif0.catch_up(5);
+    assert_eq!(vif0.fifo_len, 0);
+    assert_eq!(vif0.cur_qw_rem, 1);
+    assert!(vif0.transfer_tag_upper(upper64(0x6666_6666, 0x7777_7777), 5));
+    assert_eq!(vif0.fifo_len, 0);
+    assert_eq!(vif0.cur_qw_rem, 3);
+
+    let mut tail = [qword(0x8888_8888, cmd(0x07, 0, 0x55AA), 0, 0)];
+    assert_eq!(vif0.transfer_qwords(Direction::ToPeer, &mut tail, 5), 1);
+    assert!(lazy_matches_stepped(&vif0, 5, 25));
+    vif0.catch_up(25);
+
+    assert_eq!(
+        vif0.pop_action(),
+        Some(VifAction::WriteVuData {
+            qword_addr: 4,
+            value: [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444],
+        })
+    );
+    assert_eq!(
+        vif0.pop_action(),
+        Some(VifAction::WriteVuData {
+            qword_addr: 5,
+            value: [0x5555_5555, 0x6666_6666, 0x7777_7777, 0x8888_8888],
+        })
+    );
+    assert_eq!(vif0.pop_action(), None);
+    assert_eq!(vif0.read32(REG_MARK, 25).0, 0x55AA);
+    assert_eq!(vif0.read32(REG_STAT, 25).0 & stat::VPS_MASK, stat::VPS_IDLE);
+
+    // Part B: mid-UNPACK with non-empty FIFO backpressures until FIFO drains
+    // and cur_qw_rem <= 2, even when a payload word's top byte is 0x50.
+    let mut vif1 = Vif::new(VifUnit::Vif1);
+    let mut pkt =
+        [qword(cmd(0x6C, 3, 0x0010), 0xA0, 0xA1, 0xA2), qword(0xA3, 0xB0, 0x5000_00B1, 0xB2)];
+    assert_eq!(vif1.transfer_qwords(Direction::ToPeer, &mut pkt, 0), 2);
+    let upper = upper64(0xB3, 0xC0);
+
+    let mut accepted_at = None;
+    for t in 1..=10 {
+        if vif1.transfer_tag_upper(upper, t) {
+            accepted_at = Some(t);
+            break;
+        }
+    }
+    assert_eq!(accepted_at, Some(6));
+    assert_eq!(vif1.fifo_len, 0);
+    assert_eq!(vif1.cur_qw_rem, 4);
+
+    let mut tail1 = [qword(0xC1, 0xC2, 0xC3, cmd(0x07, 0, 0x7777))];
+    assert_eq!(vif1.transfer_qwords(Direction::ToPeer, &mut tail1, 6), 1);
+    assert!(lazy_matches_stepped(&vif1, 6, 30));
+    vif1.catch_up(30);
+
+    assert_eq!(
+        vif1.pop_action(),
+        Some(VifAction::WriteVuData { qword_addr: 0x10, value: [0xA0, 0xA1, 0xA2, 0xA3] })
+    );
+    assert_eq!(
+        vif1.pop_action(),
+        Some(VifAction::WriteVuData { qword_addr: 0x11, value: [0xB0, 0x5000_00B1, 0xB2, 0xB3] })
+    );
+    assert_eq!(
+        vif1.pop_action(),
+        Some(VifAction::WriteVuData { qword_addr: 0x12, value: [0xC0, 0xC1, 0xC2, 0xC3] })
+    );
+    assert_eq!(vif1.pop_action(), None);
+    assert_eq!(vif1.read32(REG_MARK, 30).0, 0x7777);
+    assert_eq!(vif1.read32(REG_STAT, 30).0 & stat::VPS_MASK, stat::VPS_IDLE);
+}
+
+#[test]
+fn transfer_tag_upper_mid_mpg_handles_non_empty_fifo_without_zero_words() {
+    let mut vif0 = Vif::new(VifUnit::Vif0);
+    let mut pkt = [
+        qword(cmd(0x4A, 4, 0x0002), 0x1000_0001, 0x1000_0002, 0x1000_0003),
+        qword(0x1000_0004, 0x1000_0005, 0x1000_0006, 0x1000_0007),
+    ];
+    assert_eq!(vif0.transfer_qwords(Direction::ToPeer, &mut pkt, 0), 2);
+    let upper = upper64(0x1000_0008, cmd(0x07, 0, 0xBEEF));
+
+    assert!(!vif0.transfer_tag_upper(upper, 1));
+    assert_eq!(vif0.phase, CmdPhase::MpgData);
+    assert_eq!(vif0.fifo_len, 1);
+
+    let mut accepted_at = None;
+    for t in 2..=12 {
+        if vif0.transfer_tag_upper(upper, t) {
+            accepted_at = Some(t);
+            break;
+        }
+    }
+    assert_eq!(accepted_at, Some(6));
+    assert_eq!(vif0.fifo_len, 0);
+    assert_eq!(vif0.cur_qw_rem, 4);
+    assert!(lazy_matches_stepped(&vif0, 6, 20));
+    vif0.catch_up(20);
+
+    for i in 0..8u16 {
+        let byte_addr = 16 + i * 4;
+        let word = 0x1000_0001 + u32::from(i);
+        assert_eq!(vif0.pop_action(), Some(VifAction::WriteVuCode { byte_addr, word }));
+    }
+    assert_eq!(vif0.pop_action(), None);
+    assert_eq!(vif0.read32(REG_MARK, 20).0, 0xBEEF);
+    assert_eq!(vif0.read32(REG_STAT, 20).0 & stat::VPS_MASK, stat::VPS_IDLE);
+}
+
+#[test]
+fn transfer_tag_upper_during_direct_preserves_path2_and_post_direct_commands() {
+    // Part A: DIRECT(2) with queued PATH2 quadwords backpressures until DIRECT
+    // completes, then executes the tag's VIF commands without corrupting PATH2.
+    let mut vif1 = Vif::new(VifUnit::Vif1);
+    let mut pkt = [
+        qword(0, 0, 0, cmd(0x50, 0, 2)),
+        qword(0x11, 0x22, 0x33, 0x44),
+        qword(0x55, 0x66, 0x77, 0x88),
+    ];
+    assert_eq!(vif1.transfer_qwords(Direction::ToPeer, &mut pkt, 0), 3);
+    vif1.catch_up(4);
+    assert_eq!(vif1.phase, CmdPhase::Direct);
+    assert_eq!(vif1.fifo_len, 2);
+
+    let post_cmd = upper64(cmd(0x07, 0, 0xCAFE), cmd(0x01, 0, 0x0404));
+    assert!(!vif1.transfer_tag_upper(post_cmd, 4));
+    assert!(!vif1.transfer_tag_upper(post_cmd, 5));
+    assert!(vif1.transfer_tag_upper(post_cmd, 6));
+    assert!(lazy_matches_stepped(&vif1, 6, 12));
+    vif1.catch_up(12);
+
+    assert_eq!(vif1.pop_action(), Some(VifAction::Path2Qword([0x11, 0x22, 0x33, 0x44])));
+    assert_eq!(vif1.pop_action(), Some(VifAction::Path2Qword([0x55, 0x66, 0x77, 0x88])));
+    assert_eq!(vif1.pop_action(), None);
+    assert_eq!(vif1.read32(REG_MARK, 12).0, 0xCAFE);
+    assert_eq!(vif1.read32(REG_CYCLE, 12).0, 0x0404);
+    assert_eq!(vif1.read32(REG_STAT, 12).0 & stat::VPS_MASK, stat::VPS_IDLE);
+
+    // Part B: split-tag DIRECT(2) on an empty FIFO accepts without injecting a
+    // zero-padded quadword into PATH2 or deadlocking DMAC.
+    let mut split = Vif::new(VifUnit::Vif1);
+    let mut part1 = [qword(0, 0, 0, cmd(0x50, 0, 2)), qword(0xAA, 0xBB, 0xCC, 0xDD)];
+    assert_eq!(split.transfer_qwords(Direction::ToPeer, &mut part1, 0), 2);
+    split.catch_up(5);
+    assert_eq!(split.phase, CmdPhase::Direct);
+    assert_eq!(split.fifo_len, 0);
+
+    assert!(split.transfer_tag_upper(0, 5));
+    assert_eq!(split.fifo_len, 0);
+    assert_eq!(split.cur_qw_rem, 0);
+
+    let mut part2 = [qword(0xEE, 0xFF, 0x12, 0x34)];
+    assert_eq!(split.transfer_qwords(Direction::ToPeer, &mut part2, 5), 1);
+    split.catch_up(10);
+    assert_eq!(split.pop_action(), Some(VifAction::Path2Qword([0xAA, 0xBB, 0xCC, 0xDD])));
+    assert_eq!(split.pop_action(), Some(VifAction::Path2Qword([0xEE, 0xFF, 0x12, 0x34])));
+    assert_eq!(split.pop_action(), None);
+    assert_eq!(split.read32(REG_STAT, 10).0 & stat::VPS_MASK, stat::VPS_IDLE);
+
+    // Part C: unread DIRECTHL in cur_qw (cur_qw_rem == 2, fifo_len == 0) is not
+    // packed ahead of [w2, w3], and stalled DIRECTHL backpressures until clear.
+    let mut directhl = Vif::new(VifUnit::Vif1);
+    directhl.signals.gif_path3_image_mode = true;
+    let mut hdr = [qword(0, 0, cmd(0x07, 0, 0x1234), cmd(0x51, 0, 1))];
+    assert_eq!(directhl.transfer_qwords(Direction::ToPeer, &mut hdr, 0), 1);
+    directhl.catch_up(2);
+    assert_eq!(directhl.fifo_len, 0);
+    assert_eq!(directhl.cur_qw_rem, 2);
+
+    let follow = upper64(cmd(0x01, 0, 0x0202), 0);
+    assert!(!directhl.transfer_tag_upper(follow, 2));
+    directhl.catch_up(4);
+    assert_eq!(directhl.phase, CmdPhase::DirectHl);
+
+    let mut body = [qword(0x10, 0x20, 0x30, 0x40)];
+    assert_eq!(directhl.transfer_qwords(Direction::ToPeer, &mut body, 4), 1);
+    assert!(!directhl.transfer_tag_upper(follow, 6));
+
+    directhl.signals.gif_path3_image_mode = false;
+    assert!(directhl.transfer_tag_upper(follow, 8));
+    directhl.catch_up(12);
+    assert_eq!(directhl.pop_action(), Some(VifAction::Path2Qword([0x10, 0x20, 0x30, 0x40])));
+    assert_eq!(directhl.pop_action(), None);
+    assert_eq!(directhl.read32(REG_MARK, 12).0, 0x1234);
+    assert_eq!(directhl.read32(REG_CYCLE, 12).0, 0x0202);
+    assert_eq!(directhl.read32(REG_STAT, 12).0 & stat::VPS_MASK, stat::VPS_IDLE);
 }

@@ -968,6 +968,20 @@ impl Vif {
         self.pop_fifo_qword_raw()
     }
 
+    fn cur_qw_has_pending_direct_cmd(&self) -> bool {
+        let data_words = match self.phase {
+            CmdPhase::StMask => 1,
+            CmdPhase::StRow | CmdPhase::StCol => 4 - u32::from(self.sub_index & 3),
+            CmdPhase::WaitMpg | CmdPhase::MpgData => self.remaining_units,
+            CmdPhase::Unpack => u32::from(self.unpack.remaining_words),
+            _ => 0,
+        };
+        let rem = usize::from(self.cur_qw_rem.min(4));
+        let start = 4 - rem;
+        let skip = (data_words as usize).min(rem);
+        self.cur_qw[start + skip..].iter().any(|&w| matches!((w >> 24) & 0x7F, 0x50 | 0x51))
+    }
+
     fn push_slot(&mut self, slot: ActionSlot) {
         if usize::from(self.actions_len) >= ACTION_QUEUE_LEN {
             return;
@@ -1143,23 +1157,52 @@ impl DmaPeer for Vif {
         if self.unit == VifUnit::Vif1 && (self.stat & stat::FDR) != 0 {
             return false;
         }
+        if matches!(self.phase, CmdPhase::Direct | CmdPhase::DirectHl) {
+            if self.fifo_len > 0 {
+                return false;
+            }
+            // Split-tag DIRECT/DIRECTHL with an empty FIFO: hardware behavior is
+            // not known from ps2tek (1c91660). Never inject zero-word padding
+            // into the 128-bit PATH2 stream, and accept the tag so DMAC can
+            // supply the remaining DIRECT quadwords without deadlocking.
+            self.refresh_stat_flags();
+            return true;
+        }
+        if self.fifo_len > 0 || self.cur_qw_rem > 2 {
+            // Backpressure DMAC until queued FIFO/decoder words drain to at most
+            // two unread words in `cur_qw`, avoiding any `[0, 0]` padding.
+            return false;
+        }
         let w2 = upper as u32;
         let w3 = (upper >> 32) as u32;
-        if self.cur_qw_rem == 0 && self.fifo_len == 0 {
+        if self.cur_qw_rem == 0 {
             // Feed the two upper tag words directly without padding NOPs.
             self.cur_qw = [0, 0, w2, w3];
             self.cur_qw_rem = 2;
             self.refresh_stat_flags();
             return true;
         }
-        if self.fifo_free_qwords() == 0 {
+        // On VIF1, do not pack `[w2, w3]` behind an unread `DIRECT`/`DIRECTHL`
+        // command in `cur_qw`, because decoding it calls `align_fifo_to_qword()`
+        // and would discard trailing words from `cur_qw`.
+        if self.unit == VifUnit::Vif1 && self.cur_qw_has_pending_direct_cmd() {
             return false;
         }
-        // Prefix two NOPs ahead of `[w2, w3]` so `[w2, w3]` execute immediately
-        // before the following payload quadwords.
-        let pushed = self.push_fifo_qword(u128::from(upper) << 64);
+        // Pack the 1 or 2 unread words at the tail of `cur_qw` ahead of `[w2, w3]`
+        // with zero padding (`pop_word` reads `cur_qw[4 - cur_qw_rem]`).
+        match self.cur_qw_rem {
+            1 => {
+                self.cur_qw = [0, self.cur_qw[3], w2, w3];
+                self.cur_qw_rem = 3;
+            }
+            2 => {
+                self.cur_qw = [self.cur_qw[2], self.cur_qw[3], w2, w3];
+                self.cur_qw_rem = 4;
+            }
+            _ => return false,
+        }
         self.refresh_stat_flags();
-        pushed
+        true
     }
 
     fn end(&mut self, now: Cycle) {

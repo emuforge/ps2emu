@@ -9,14 +9,14 @@
 //! 2. `IOPBOOT` (position-independent MIPS I code stored in `ROMDIR`) masks
 //!    IOP interrupts, installs fallback `0000_0040h`/`0000_0080h` exception
 //!    stubs, clears `COP0.Status.BEV`, initializes `SYSMEM`'s 256-byte-aligned
-//!    block table in IOP RAM (`0000_0800h`), loads and relocates `SYSMEM` and
+//!    block table in IOP RAM (`0000_5800h`), loads and relocates `SYSMEM` and
 //!    `LOADCORE` from `ROMDIR`, runs `SYSMEM._start(2 MB)`, links `LOADCORE`'s
 //!    imports, and transfers control to `LOADCORE._start`.
 
 use crate::iop_state::{
     IOP_HEAP_END, IOP_HEAP_START, IOP_I_CTRL, IOP_I_MASK, IOP_RAM_SIZE, IOP_ROMDIR_ADDR,
     IOP_STACK_TOP, STATE_MODLOAD_NEXT_ID, STATE_ROMDIR_ADDR, STATE_SCRATCH_NAME,
-    STATE_SYSMEM_TOTAL, STATE_TTY_WRITE_POS, SYSMEM_TABLE_ADDR, SYSMEM_TABLE_END,
+    STATE_SYSMEM_TOTAL, STATE_TH_CUR_TID, STATE_TTY_WRITE_POS, SYSMEM_TABLE_ADDR, SYSMEM_TABLE_END,
     emit_elf32_relocate_subroutine, emit_romdir_find_subroutine,
     emit_scan_and_link_imports_subroutine, emit_sysmem_first_fit_subroutine,
 };
@@ -103,14 +103,21 @@ pub fn build_iopboot() -> Vec<u8> {
     a.li32(reg::T0, IOP_I_MASK);
     a.sw(reg::ZERO, reg::T0, 0);
 
-    // 2. Zero IOP kernel state & SYSMEM block table (`0x0200..0x0C00`).
+    // 2. Zero IOP kernel state (`0x0200..0x1000`) and kernel tables +
+    //    `SYSMEM` block descriptor table (`0x4000..0x6000`).
     a.addiu(reg::T0, reg::ZERO, 0x0200);
-    a.addiu(reg::T1, reg::ZERO, SYSMEM_TABLE_END);
-    let zero_loop = a.here();
-    a.sw(reg::ZERO, reg::T0, 0);
+    a.addiu(reg::T1, reg::ZERO, 0x1000);
+    let zero_lo = a.here();
     a.addiu(reg::T0, reg::T0, 4);
-    a.bne(reg::T0, reg::T1, zero_loop);
-    a.nop();
+    a.bne(reg::T0, reg::T1, zero_lo);
+    a.sw(reg::ZERO, reg::T0, -4); // branch delay slot
+
+    a.addiu(reg::T0, reg::ZERO, 0x4000);
+    a.addiu(reg::T1, reg::ZERO, SYSMEM_TABLE_END);
+    let zero_hi = a.here();
+    a.addiu(reg::T0, reg::T0, 4);
+    a.bne(reg::T0, reg::T1, zero_hi);
+    a.sw(reg::ZERO, reg::T0, -4); // branch delay slot
 
     // 3. Seed low-RAM kernel globals.
     a.li32(reg::T0, IOP_ROMDIR_ADDR);
@@ -119,11 +126,12 @@ pub fn build_iopboot() -> Vec<u8> {
     a.sw(reg::T0, reg::ZERO, STATE_SYSMEM_TOTAL);
     a.addiu(reg::T0, reg::ZERO, 1);
     a.sw(reg::T0, reg::ZERO, STATE_MODLOAD_NEXT_ID);
+    a.sw(reg::T0, reg::ZERO, STATE_TH_CUR_TID);
     a.sw(reg::ZERO, reg::ZERO, STATE_TTY_WRITE_POS);
 
-    // 4. Initialize SYSMEM block table (`0x0800`):
-    //    - Slot 0: [0x0000_0000, size = 0x4000, allocated]
-    //    - Slot 1: [0x0000_4000, size = 0x1EC000, free]
+    // 4. Initialize SYSMEM block table (`0x5800`, 128 slots):
+    //    - Slot 0: [0x0000_0000, size = 0x6000, allocated]
+    //    - Slot 1: [0x0000_6000, size = 0x1EA000, free]
     a.sw(reg::ZERO, reg::ZERO, SYSMEM_TABLE_ADDR);
     a.li32(reg::T0, IOP_HEAP_START);
     a.sw(reg::T0, reg::ZERO, SYSMEM_TABLE_ADDR + 4);
@@ -164,13 +172,18 @@ pub fn build_iopboot() -> Vec<u8> {
     a.jalr(reg::RA, reg::V0);
     a.nop();
 
-    // 8. Load and jump to `LOADCORE` (`_start(0)`, never returns).
+    // 8. Load `LOADCORE`, enable the IOP's 4 KB L1 I-cache (`0xFFFE_0130`
+    //    bit 11 `IS1`) while still executing uncached from KSEG1 ROM, and jump
+    //    to `LOADCORE` (`_start(0)`, never returns).
     emit_store_scratch_name(&mut a, "LOADCORE");
     a.addiu(reg::A0, reg::ZERO, STATE_SCRATCH_NAME);
     a.bal(sub_load_rom_irx);
     a.nop();
     a.beq(reg::V0, reg::ZERO, halt);
     a.nop();
+    a.li32(reg::T0, 0xFFFE_0130);
+    a.addiu(reg::T1, reg::ZERO, 0x0800);
+    a.sw(reg::T1, reg::T0, 0);
     a.mov(reg::A0, reg::ZERO);
     a.jr(reg::V0);
     a.nop();

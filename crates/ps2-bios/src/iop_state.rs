@@ -4,7 +4,7 @@
 //!
 //! All mutable IOP firmware state resides strictly in IOP RAM
 //! (`0000_0000h..001F_FFFFh`), which `ps2-iop`'s `IOP ` savestate section
-//! already persists. Because `0000_0200h..0000_3FFFh` sits inside KUSEG below
+//! already persists. Because `0000_0200h..0000_5FFFh` sits inside KUSEG below
 //! `0x7FFF`, kernel code can address low-RAM state slots directly via signed
 //! 16-bit offsets from `$zero`.
 //!
@@ -27,9 +27,9 @@ pub const IOP_RAM_SIZE: u32 = 0x0020_0000;
 pub const IOP_HEAP_END: u32 = 0x001F_0000;
 /// Initial IOP stack pointer (top of 2 MB RAM, KUSEG).
 pub const IOP_STACK_TOP: u32 = 0x001F_FF00;
-/// Start of `SYSMEM`-managed IOP heap (first 16 KB reserved for kernel state
-/// and SIF1 receive buffer).
-pub const IOP_HEAP_START: u32 = 0x0000_4000;
+/// Start of `SYSMEM`-managed IOP heap (first 24 KB reserved for kernel state,
+/// TTY/CDVD/SIF1 buffers, `THREADMAN`/`VBLANK` tables, and `SYSMEM` table).
+pub const IOP_HEAP_START: u32 = 0x0000_6000;
 /// Fixed ROMDIR base in KSEG1 ROM (`RESET` is padded to `0x1000` bytes).
 pub const IOP_ROMDIR_ADDR: u32 = 0xBFC0_1000;
 /// KSEG1 ROM base (`1FC0_0000h`).
@@ -99,18 +99,47 @@ pub const STATE_SIFCMD_DMA_LIST: i16 = 0x0750;
 /// `SIFCMD` pending-HI16 scratch / small boot string scratch (`0x0730..0x0750`).
 pub const STATE_SCRATCH_NAME: i16 = 0x0730;
 
-/// `SYSMEM` block descriptor table (`0x0800..0x0FFF`): 64 slots x 16 bytes
-/// `{ addr: u32, size: u32, flags: u32, pad: u32 }` where `flags = 1` means
-/// allocated and `flags = 0` with `size > 0` means free.
-pub const SYSMEM_TABLE_ADDR: i16 = 0x0800;
-/// Number of 16-byte slots in the `SYSMEM` block descriptor table.
-pub const SYSMEM_SLOTS: i16 = 64;
-/// End of `SYSMEM` block descriptor table (`0x0800 + 64 * 16 = 0x0C00`).
-pub const SYSMEM_TABLE_END: i16 = 0x0C00;
-
 /// Monotonically increasing byte count written to the `IOMAN` stdout/stderr
 /// (`fd=1/2`) TTY ring buffer in IOP RAM (`0x0000_0C00`), zeroed at IOP boot.
 pub const STATE_TTY_WRITE_POS: i16 = 0x0C00;
+/// Count of `LOADCORE` import tables that found no matching export table yet.
+pub const STATE_LC_UNRESOLVED_COUNT: i16 = 0x0C04;
+/// Interrupt handler nesting depth (non-zero inside interrupt dispatch, read
+/// by `intrman` export `17h` `QueryIntrContext`).
+pub const STATE_INTR_DEPTH: i16 = 0x0C08;
+/// Current running IOP thread ID (`1` = boot/idle thread).
+pub const STATE_TH_CUR_TID: i16 = 0x0C0C;
+/// Pointer to `THREADMAN` scheduler/alarm tick hook called from `LOADCORE`'s
+/// idle loop.
+pub const STATE_TH_TICK_FN: i16 = 0x0C10;
+/// Low 32 bits of monotonic IOP system clock ticks (`THREADMAN`).
+pub const STATE_TH_SYSTIME_LO: i16 = 0x0C14;
+/// High 32 bits of monotonic IOP system clock ticks (`THREADMAN`).
+pub const STATE_TH_SYSTIME_HI: i16 = 0x0C18;
+/// Pointer to `VBLANK` poll/dispatch hook called from `LOADCORE`'s idle loop.
+pub const STATE_VBLANK_POLL_FN: i16 = 0x0C1C;
+/// Head pointer of registered `SifRpcDataQueue` list (`SIFCMD`).
+pub const STATE_SIF_RPC_QUEUE_HEAD: i16 = 0x0C20;
+/// Bitmask of allocated hardware timers `0..=5` (`TIMEMANI`).
+pub const STATE_TIMR_ALLOC_MASK: i16 = 0x0C24;
+/// `TIMEMANI` per-timer handler table: 6 timers x 16 bytes
+/// `{ cmp_fn, cmp_arg, ovf_fn, ovf_arg }` (`0x0C28..0x0C88`).
+pub const STATE_TIMR_HANDLERS: i16 = 0x0C28;
+/// `SIFCMD` user SIF1 callback function pointer (`1Ah`/`1Bh`).
+pub const STATE_SIF1_USER_CB_FN: i16 = 0x0C88;
+/// `SIFCMD` user SIF1 callback argument (`1Ah`/`1Bh`).
+pub const STATE_SIF1_USER_CB_ARG: i16 = 0x0C8C;
+/// `THREADMAN` system status flag (`thbase` `29h` `GetSystemStatusFlag`).
+pub const STATE_TH_SYS_STATUS: i16 = 0x0C90;
+/// `VBLANK` current phase (`0` = active display, `1` = inside VBlank).
+pub const STATE_VBLANK_STATE: i16 = 0x0C94;
+/// `VBLANK` monotonic VBlank-start edge counter.
+pub const STATE_VBLANK_START_CNT: i16 = 0x0C98;
+/// `VBLANK` monotonic VBlank-end edge counter.
+pub const STATE_VBLANK_END_CNT: i16 = 0x0C9C;
+/// `THREADMAN` monotonic ready-queue sequence counter for FIFO ordering.
+pub const STATE_TH_READY_SEQ: i16 = 0x0CA0;
+
 /// 4 KB read-only host-observable IOP `IOMAN` TTY ring buffer (`0x0000_1000..0x0000_1FFF`).
 pub const IOP_TTY_RING_ADDR: u32 = 0x0000_1000;
 /// Byte capacity of the IOP `IOMAN` TTY ring buffer (power of two; mask `0x0FFF`).
@@ -122,6 +151,28 @@ pub const IOP_CDVD_SECTOR_BUF: u32 = 0x0000_2000;
 
 /// Dedicated IOP SIF1 receive buffer address published in `SMCOM` (`0x0000_3000`).
 pub const IOP_SIF1_RECV_ADDR: u32 = 0x0000_3000;
+
+/// `THREADMAN` TCB table (`0x4000..0x5000`): 32 slots x 128 bytes (`tid` `1..=31`).
+pub const STATE_TH_TCB_TABLE: i16 = 0x4000;
+/// `THREADMAN` semaphore table (`0x5000..0x5400`): 32 slots x 32 bytes (`sid` `1..=31`).
+pub const STATE_TH_SEMA_TABLE: i16 = 0x5000;
+/// `THREADMAN` alarm table (`0x5400..0x5600`): 16 slots x 32 bytes.
+pub const STATE_TH_ALARM_TABLE: i16 = 0x5400;
+/// `VBLANK` handler table (`0x5600..0x5700`): 16 slots x 16 bytes
+/// `{ handler, arg, prio, end_flag }`.
+pub const STATE_VBLANK_HANDLERS: i16 = 0x5600;
+/// `VBLANK` waiting-thread table (`0x5700..0x5780`): 16 slots x 8 bytes
+/// `{ tid, end_flag }`.
+pub const STATE_VBLANK_WAITERS: i16 = 0x5700;
+
+/// `SYSMEM` block descriptor table (`0x5800..0x6000`): 128 slots x 16 bytes
+/// `{ addr: u32, size: u32, flags: u32, pad: u32 }` where `flags = 1` means
+/// allocated and `flags = 0` with `size > 0` means free.
+pub const SYSMEM_TABLE_ADDR: i16 = 0x5800;
+/// Number of 16-byte slots in the `SYSMEM` block descriptor table.
+pub const SYSMEM_SLOTS: i16 = 128;
+/// End of `SYSMEM` block descriptor table (`0x5800 + 128 * 16 = 0x6000`).
+pub const SYSMEM_TABLE_END: i16 = 0x6000;
 
 // ---------------------------------------------------------------------------
 // IOP hardware MMIO addresses (KSEG1 uncached; `ps2tek`, "I/O Maps").
@@ -248,7 +299,7 @@ pub fn emit_romdir_find_subroutine(a: &mut Assembler) {
 }
 
 /// Emits a position-independent MIPS I subroutine that allocates an aligned
-/// block from the `SYSMEM` table at `0x0800` using first-fit (mode 0).
+/// block from the `SYSMEM` table at `SYSMEM_TABLE_ADDR` using first-fit (mode 0).
 ///
 /// Input: `$a0` = byte size.
 /// Output: `$v0` = 256-byte-aligned address, or `0` on failure.
@@ -399,31 +450,72 @@ pub fn emit_elf32_relocate_subroutine(a: &mut Assembler) {
     a.mov(reg::T3, reg::A1); // dst = load_base
     a.mov(reg::T4, reg::T1); // remaining filesz bytes
 
-    // Copy word-by-word (`p_filesz` is 4-byte padded for all our IRXs; handle
-    // byte tail safely via byte loop if needed, word loop for speed!).
+    // Copy word-by-word using branch delay slots (5 instructions per word)
+    // followed by a 0..3 byte tail for unaligned `p_filesz`.
+    let copy_words_done = a.new_label();
+    a.addiu(reg::T5, reg::ZERO, -4);
+    a.and(reg::T4, reg::T1, reg::T5); // aligned_bytes = p_filesz & !3
+    a.addu(reg::T5, reg::T2, reg::T4); // src_end
+    a.beq(reg::T2, reg::T5, copy_words_done);
+    a.nop();
     a.bind(copy_loop);
-    a.sltiu(reg::T5, reg::T4, 4);
-    a.bne(reg::T5, reg::ZERO, copy_done);
-    a.nop();
     a.lw(reg::T6, reg::T2, 0);
-    a.addiu(reg::T2, reg::T2, 4);
+    a.addiu(reg::T2, reg::T2, 4); // fills load-delay slot of $t6
     a.sw(reg::T6, reg::T3, 0);
-    a.addiu(reg::T3, reg::T3, 4);
-    a.addiu(reg::T4, reg::T4, -4);
-    a.beq(reg::ZERO, reg::ZERO, copy_loop);
+    a.bne(reg::T2, reg::T5, copy_loop);
+    a.addiu(reg::T3, reg::T3, 4); // branch delay slot
+    a.bind(copy_words_done);
+
+    a.andi(reg::T4, reg::T1, 3);
+    a.beq(reg::T4, reg::ZERO, copy_done);
     a.nop();
+    let copy_tail = a.here();
+    a.lbu(reg::T6, reg::T2, 0);
+    a.addiu(reg::T2, reg::T2, 1); // fills load-delay slot of $t6
+    a.sb(reg::T6, reg::T3, 0);
+    a.addiu(reg::T4, reg::T4, -1);
+    a.bne(reg::T4, reg::ZERO, copy_tail);
+    a.addiu(reg::T3, reg::T3, 1); // branch delay slot
     a.bind(copy_done);
 
-    // Zero any BSS tail (`p_memsz - p_filesz`).
+    // Zero any BSS tail (`p_memsz - p_filesz`), word-by-word where aligned.
     a.subu(reg::T4, reg::S5, reg::T1);
-    a.bind(zero_loop);
     a.blez(reg::T4, zero_done);
+    a.nop();
+    let zero_words = a.new_label();
+    let zero_tail_chk = a.new_label();
+    a.bind(zero_loop);
+    a.andi(reg::T5, reg::T3, 3);
+    a.beq(reg::T5, reg::ZERO, zero_words);
     a.nop();
     a.sb(reg::ZERO, reg::T3, 0);
     a.addiu(reg::T3, reg::T3, 1);
     a.addiu(reg::T4, reg::T4, -1);
-    a.beq(reg::ZERO, reg::ZERO, zero_loop);
+    a.bgtz(reg::T4, zero_loop);
     a.nop();
+    a.beq(reg::ZERO, reg::ZERO, zero_done);
+    a.nop();
+
+    a.bind(zero_words);
+    a.addiu(reg::T5, reg::ZERO, -4);
+    a.and(reg::T5, reg::T4, reg::T5);
+    a.beq(reg::T5, reg::ZERO, zero_tail_chk);
+    a.nop();
+    a.addu(reg::T6, reg::T3, reg::T5);
+    a.subu(reg::T4, reg::T4, reg::T5);
+    let zero_wloop = a.here();
+    a.addiu(reg::T3, reg::T3, 4);
+    a.bne(reg::T3, reg::T6, zero_wloop);
+    a.sw(reg::ZERO, reg::T3, -4); // branch delay slot
+
+    a.bind(zero_tail_chk);
+    a.blez(reg::T4, zero_done);
+    a.nop();
+    let zero_tloop = a.here();
+    a.sb(reg::ZERO, reg::T3, 0);
+    a.addiu(reg::T4, reg::T4, -1);
+    a.bne(reg::T4, reg::ZERO, zero_tloop);
+    a.addiu(reg::T3, reg::T3, 1); // branch delay slot
     a.bind(zero_done);
 
     // Walk section headers for SHT_REL (type == 9).
@@ -655,10 +747,13 @@ pub fn emit_patch_import_table_subroutine(a: &mut Assembler) {
 /// Calls `patch_sub` via relative `bal` (must be emitted alongside it!).
 /// Saves and restores `$s0`..`$s3` and `$ra`.
 pub fn emit_scan_and_link_imports_subroutine(a: &mut Assembler) {
+    let scan_check = a.new_label();
     let scan_loop = a.new_label();
-    let scan_next = a.new_label();
+    let found_imp = a.new_label();
     let exp_loop = a.new_label();
     let exp_next = a.new_label();
+    let exp_unresolved = a.new_label();
+    let skip_imp = a.new_label();
     let done = a.new_label();
     let patch_sub = a.new_label();
 
@@ -669,33 +764,46 @@ pub fn emit_scan_and_link_imports_subroutine(a: &mut Assembler) {
     a.sw(reg::S3, reg::SP, 12);
     a.sw(reg::RA, reg::SP, 16);
 
-    a.mov(reg::S0, reg::A0); // cursor
-    a.addu(reg::S1, reg::A0, reg::A1); // end
-    a.addiu(reg::S1, reg::S1, -20); // need at least 20 bytes for header
-    a.li32(reg::S2, IMPORT_MAGIC);
-
-    a.bind(scan_loop);
-    a.sltu(reg::T0, reg::S1, reg::S0); // end < cursor?
+    // Need at least 20 bytes for an import table header.
+    a.sltiu(reg::T0, reg::A1, 20);
     a.bne(reg::T0, reg::ZERO, done);
     a.nop();
-    a.lw(reg::T0, reg::S0, 0);
-    a.nop();
-    a.bne(reg::T0, reg::S2, scan_next);
+
+    a.mov(reg::S0, reg::A0); // cursor
+    a.addu(reg::S1, reg::A0, reg::A1);
+    a.addiu(reg::S1, reg::S1, -19); // exclusive bound: cursor < S1 <=> cursor <= base + size - 20
+    a.li32(reg::S2, IMPORT_MAGIC);
+
+    a.bind(scan_check);
+    a.sltu(reg::T0, reg::S0, reg::S1);
+    a.beq(reg::T0, reg::ZERO, done);
     a.nop();
 
-    // Found `41E00000h` import table at `$s0`! Prepend to `STATE_LC_IMPORT_HEAD`.
-    a.lw(reg::T1, reg::ZERO, STATE_LC_IMPORT_HEAD);
+    // Tight word scan loop: 6 instructions per non-matching word, load-delay safe.
+    a.bind(scan_loop);
+    a.lw(reg::T0, reg::S0, 0);
+    a.addiu(reg::S0, reg::S0, 4); // fills load-delay slot of $t0
+    a.beq(reg::T0, reg::S2, found_imp);
+    a.sltu(reg::T1, reg::S0, reg::S1); // fills branch delay slot of beq
+    a.bne(reg::T1, reg::ZERO, scan_loop);
     a.nop();
-    a.sw(reg::T1, reg::S0, 4); // imp->next = head
+    a.beq(reg::ZERO, reg::ZERO, done);
+    a.nop();
+
+    // Found `41E00000h` import table at `$s0 - 4`! Prepend to `STATE_LC_IMPORT_HEAD`.
+    a.bind(found_imp);
+    a.addiu(reg::S0, reg::S0, -4);
+    a.lw(reg::T1, reg::ZERO, STATE_LC_IMPORT_HEAD);
+    a.lw(reg::T2, reg::S0, 12); // imp name w0
+    a.lw(reg::T3, reg::S0, 16); // imp name w1
+    a.sw(reg::T1, reg::S0, 4); // imp->next = head ($t1 ready after 2 loads)
     a.sw(reg::S0, reg::ZERO, STATE_LC_IMPORT_HEAD);
 
     // Search `STATE_LC_EXPORT_HEAD` for matching 8-byte name (`+12`, `+16`).
-    a.lw(reg::T2, reg::S0, 12); // imp name w0
-    a.lw(reg::T3, reg::S0, 16); // imp name w1
     a.lw(reg::S3, reg::ZERO, STATE_LC_EXPORT_HEAD);
     a.nop();
     a.bind(exp_loop);
-    a.beq(reg::S3, reg::ZERO, scan_next);
+    a.beq(reg::S3, reg::ZERO, exp_unresolved);
     a.nop();
     a.lw(reg::T4, reg::S3, 0); // check EXPORT_MAGIC
     a.li32(reg::T5, EXPORT_MAGIC);
@@ -709,12 +817,12 @@ pub fn emit_scan_and_link_imports_subroutine(a: &mut Assembler) {
     a.bne(reg::T3, reg::T5, exp_next);
     a.nop();
 
-    // Match found: patch stubs!
+    // Match found: patch stubs, then advance past the entire import table.
     a.mov(reg::A0, reg::S0);
     a.mov(reg::A1, reg::S3);
     a.bal(patch_sub);
     a.nop();
-    a.beq(reg::ZERO, reg::ZERO, scan_next);
+    a.beq(reg::ZERO, reg::ZERO, skip_imp);
     a.nop();
 
     a.bind(exp_next);
@@ -723,10 +831,26 @@ pub fn emit_scan_and_link_imports_subroutine(a: &mut Assembler) {
     a.beq(reg::ZERO, reg::ZERO, exp_loop);
     a.nop();
 
-    a.bind(scan_next);
-    a.addiu(reg::S0, reg::S0, 4);
-    a.beq(reg::ZERO, reg::ZERO, scan_loop);
+    // No matching export table registered yet: bump `STATE_LC_UNRESOLVED_COUNT`.
+    a.bind(exp_unresolved);
+    a.lw(reg::T0, reg::ZERO, STATE_LC_UNRESOLVED_COUNT);
     a.nop();
+    a.addiu(reg::T0, reg::T0, 1);
+    a.sw(reg::T0, reg::ZERO, STATE_LC_UNRESOLVED_COUNT);
+
+    // Skip past the import table header (20 B) + 8-byte stubs + 4-byte zero terminator.
+    a.bind(skip_imp);
+    a.addiu(reg::S0, reg::S0, 20);
+    let skip_imp_loop = a.here();
+    a.sltu(reg::T0, reg::S0, reg::S1);
+    a.beq(reg::T0, reg::ZERO, done);
+    a.nop();
+    a.lw(reg::T1, reg::S0, 0);
+    a.nop();
+    a.beq(reg::T1, reg::ZERO, scan_check);
+    a.addiu(reg::S0, reg::S0, 4); // delay slot: skips terminator word on exit
+    a.beq(reg::ZERO, reg::ZERO, skip_imp_loop);
+    a.addiu(reg::S0, reg::S0, 4); // delay slot: completes +8 advance past stub
 
     a.bind(done);
     a.lw(reg::S0, reg::SP, 0);

@@ -611,3 +611,59 @@ fn stamped_commit_has_12_lowercase_hex_chars_with_optional_dirty_suffix() {
         "non-hex commit stamp: {raw}"
     );
 }
+
+#[test]
+fn disc_session_boots_through_ps2_bios_and_standalone_elf_sideloads() {
+    let elf = make_spin_elf(0x0010_0000);
+    let cnf = b"BOOT2 = cdrom0:\\SLUS_200.62;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n";
+    let iso = make_iso("BIOS_BOOT", &[("SYSTEM.CNF;1", cnf), ("SLUS_200.62;1", &elf)], None);
+    let mut disc = Disc::from_iso_bytes(iso).expect("valid iso");
+    let disc_ident = identify::identify_disc(&mut disc).expect("identify disc");
+
+    let disc_session =
+        Ps2Session::from_elf_and_disc(&elf, Some(disc), disc_ident).expect("disc session boots");
+    assert_eq!(disc_session.machine().pc(), 0x0010_0000);
+    assert!(disc_session.machine().now > 0);
+    assert_eq!(disc_session.machine().sif.smflg & 0x0007_0000, 0x0007_0000);
+    assert_eq!(disc_session.machine().ee.cop0.status, 0x7003_0C01);
+    assert_ne!(disc_session.machine().cdvd.disc_type, 0);
+    assert!(disc_session.machine().sio2.pads[0].connected);
+
+    let elf_ident = identify::identify_elf_bytes(&elf, Some("spin")).expect("identify elf");
+    let elf_session =
+        Ps2Session::from_elf_and_disc(&elf, None, elf_ident).expect("standalone elf sideloads");
+    assert_eq!(elf_session.machine().pc(), 0x0010_0000);
+    assert_eq!(elf_session.machine().now, 0);
+    assert_eq!(elf_session.machine().sif.smflg, 0);
+    assert_ne!(elf_session.machine().ee.cop0.status, 0x7003_0C01);
+    assert!(elf_session.machine().sio2.pads[0].connected);
+}
+
+#[test]
+fn session_readout_uses_pcrtc_dispfb1_and_display1_pixels() {
+    use ps2_gs::Privileged;
+    use ps2_gs::vram::{Psm, write_pixel_raw};
+
+    let elf = make_spin_elf(0x0010_0000);
+    let ident = identify::identify_elf_bytes(&elf, Some("pcrtc")).expect("identify elf");
+    let mut session = Ps2Session::from_elf_and_disc(&elf, None, ident).expect("session");
+
+    // Populate a non-black pixel in VRAM page 70 (stride 2 blocks = 128 px).
+    write_pixel_raw(&mut session.machine_mut().gs.vram, 70 * 32, 2, Psm::Ct32, 15, 12, 0x8056_3412);
+
+    // Program PCRTC circuit 1: PMODE.EN1=1, DISPFB1 FBP=70 FBW=2 PSM=Ct32,
+    // DISPLAY1 MAGH=3 DW=511 DH=127 -> 128x128.
+    let dispfb1 = 70u64 | (2u64 << 9);
+    let display1 = (3u64 << 23) | (511u64 << 32) | (127u64 << 44);
+    session.machine_mut().gs.set_privileged_reg(Privileged::Pmode, 0x1);
+    session.machine_mut().gs.set_privileged_reg(Privileged::Dispfb1, dispfb1);
+    session.machine_mut().gs.set_privileged_reg(Privileged::Display1, display1);
+
+    let (w, h, rgba) = session.readout();
+    assert_eq!((w, h), (128, 128));
+    assert_eq!(rgba.len(), 128 * 128 * 4);
+    let hit = (12 * 128 + 15) * 4;
+    assert_eq!(&rgba[hit..hit + 4], &[0x12, 0x34, 0x56, 0xFF]);
+    assert_eq!(&rgba[0..4], &[0x00, 0x00, 0x00, 0xFF]);
+    assert!(session.print().is_some());
+}

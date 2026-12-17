@@ -13,6 +13,11 @@
 //! "DMAC Chain Mode", "DMAC MFIFO", "DMAC Interrupts", "EE Interrupt
 //! Controller (INTC)"), used under the caveat in `ATTRIBUTION.md`.
 //!
+//! `MCH_RICM` (1000F430h) and `MCH_DRD` (1000F440h) model the two-chip 16 MB
+//! Direct RDRAM serial daisy chain (`INIT` 21h, `CNFGA` 23h, `CNFGB` 24h,
+//! `DEVID` 40h, and `SETR` reset), resting on the public Rambus Direct RDRAM
+//! 128-Mbit datasheet and owner BIOS boundary observations.
+//!
 //! Not known:
 //! - Access costs in EE cycles for I/O registers and cached vs uncached memory
 //!   (`ps2_types::bus::Cost`); ps2tek gives about 40 EE cycles for an uncached
@@ -21,9 +26,10 @@
 //!   and I/O wait costs (`ps2-ee` models cache-miss fills separately).
 //! - What answers in address-space gaps, and whether regions mirror beyond
 //!   their documented sizes; unmapped reads return 0 and writes are ignored.
-//! - `MCH_DRD` (1000F430h) and `MCH_RICM` (1000F440h): ps2tek's RDRAM set-up
-//!   section describes emulator logic and is not used; both wait on a hardware
-//!   test.
+//! - Remaining Direct RDRAM serial control registers on `MCH_RICM` (1000F430h)
+//!   and `MCH_DRD` (1000F440h) beyond `INIT` (21h), `CNFGA` (23h), `CNFGB`
+//!   (24h), `DEVID` (40h), and `SETR` reset; reads return 0 and wait on
+//!   further hardware tests.
 #![forbid(unsafe_code)]
 
 pub mod dmac;
@@ -49,7 +55,7 @@ use ps2_types::sched::Timed;
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"EBUS";
 /// The savestate section's version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Size of the scratchpad in bytes: 16 KB (ps2tek, "Memory Map").
 pub const SCRATCHPAD_LEN: usize = map::SCRATCHPAD_LEN as usize;
@@ -246,11 +252,31 @@ impl Bus {
         self.kputchar_len = 0;
     }
 
-    /// Saves or loads the bus's section, rejecting invalid RAM or scratchpad
-    /// sizes on load so the core cannot panic on corrupted states.
+    /// Saves or loads the bus's section, reading both v1 (defaulting Direct
+    /// RDRAM chip state) and v2 layouts, and rejecting invalid RAM or
+    /// scratchpad sizes on load so the core cannot panic on corrupted states.
     pub fn state_section(&mut self, io: &mut StateIo) {
-        io.section(SECTION, VERSION, |io, _version| {
-            io.io(self);
+        io.section(SECTION, VERSION, |io, version| {
+            match version {
+                VERSION => io.io(self),
+                1 => {
+                    io.io(&mut self.at);
+                    io.io(&mut self.ram);
+                    io.io(&mut self.scratchpad);
+                    io.io(&mut self.intc_stat);
+                    io.io(&mut self.intc_mask);
+                    io.io(&mut self.raised);
+                    io.io(&mut self.dmac);
+                    io.io(&mut self.channels);
+                    io.io(&mut self.timers);
+                    io.io(&mut self.pal);
+                    self.mch_ricm = 0;
+                    self.mch_drd = 0;
+                    self.rdram_init = [0x1F; 2];
+                    self.rdram_devid = [0; 2];
+                }
+                _ => io.fail(format!("unsupported EBUS section version {version}")),
+            }
             if io.loading() && io.failed().is_none() {
                 self.clear_kputchar();
                 if self.ram.len() != RAM_LEN {

@@ -126,7 +126,7 @@ each crate pins the section's layout (`the_saved_layout_of_..._is_pinned`).
 |---|---|---|---|---|
 | 1 | `PS2 ` | 1 | `ps2-core` | the time, slice length, and which sliced processors (IOP, VU0/VU1 micro) are active |
 | 2 | `EE  ` | 1 | `ps2-ee` | its time, PC, delay-slot state, 32 128-bit GPRs, `HI`/`LO`/`HI1`/`LO1`/`SA`, COP0 registers, 48-entry TLB and timer, COP1 registers and FPU state, and visible I-Cache and D-Cache state |
-| 3 | `EBUS` | 1 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, raised lines, the DMAC and its ten channels (including in-flight chain/MFIFO/interleave state), the four timers, and the PAL/NTSC timing flag |
+| 3 | `EBUS` | 2 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, raised lines, the DMAC and its ten channels (including in-flight chain/MFIFO/interleave state), the four timers, the PAL/NTSC timing flag, and the `MCH_RICM`/`MCH_DRD` Direct RDRAM chip state (version 1 states remain readable with default RDRAM state) |
 | 4 | `VU  ` | 1 | `ps2-vu` | VU0 and VU1 memories, `vf`/`vi`/`ACC`/`Q`/`P`/`I`/`R`/`TPC`/`CMSAR0`, flags, FMAC/FDIV/EFU/XGKICK pipelines, signals, IRQs and slice length |
 | 5 | `VIF ` | 1 | `ps2-vif` | VIF0 and VIF1 registers, FIFOs, command/UNPACK state, PATH3 mask, signals, IRQs and action queues |
 | 6 | `GIF ` | 1 | `ps2-gif` | its time, registers, arbiter, PATH3 mask/DMA flags, GIFtag parser state, internal `Q` and 16-quadword PATH3 FIFO |

@@ -1093,6 +1093,19 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.mov(reg::S5, reg::T0);
     b.asm.bind(sf_set_next_done);
 
+    // Strip optional trailing '.' from caller component (`\FOO.;1` -> `FOO`).
+    let sf_comp_dot_done = b.asm.new_label();
+    b.asm.addiu(reg::T2, reg::S4, -1);
+    b.asm.addu(reg::T2, reg::S1, reg::T2);
+    b.asm.lbu(reg::T3, reg::T2, 0);
+    b.asm.addiu(reg::T4, reg::ZERO, b'.' as i16); // fills load-delay slot
+    b.asm.bne(reg::T3, reg::T4, sf_comp_dot_done);
+    b.asm.nop();
+    b.asm.addiu(reg::S4, reg::S4, -1);
+    b.asm.beq(reg::S4, reg::ZERO, sf_fail);
+    b.asm.nop();
+    b.asm.bind(sf_comp_dot_done);
+
     // 4. Scan sectors of current directory (`S6 = dir_lba`, `S7 = rem_bytes`).
     b.asm.mov(reg::S6, reg::S2);
     b.asm.mov(reg::S7, reg::S3);
@@ -1138,7 +1151,19 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.bind(sf_rlen_done);
 
-    // Strip trailing '.' if ISO9660 name ended with '.' (no extension).
+    // Strip trailing '.' if ISO 9660 name ended with '.' (extensionless file, e.g. `FOO.;1`).
+    let sf_rdot_done = b.asm.new_label();
+    b.asm.beq(reg::T3, reg::ZERO, sf_rdot_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T4, reg::T3, -1);
+    b.asm.addu(reg::T4, reg::T2, reg::T4);
+    b.asm.lbu(reg::T5, reg::T4, 0);
+    b.asm.addiu(reg::T6, reg::ZERO, b'.' as i16); // fills load-delay slot
+    b.asm.bne(reg::T5, reg::T6, sf_rdot_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T3, reg::T3, -1);
+    b.asm.bind(sf_rdot_done);
+
     let sf_rec_next = b.asm.new_label();
     b.asm.bne(reg::T3, reg::S4, sf_rec_next);
     b.asm.nop();
@@ -1506,8 +1531,11 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 80000593h CdSCmd RPC: dispatches by `fno` (`$a0`), settled on Soulcalibur II
-    // (`fno = 0x03` `sceCdGetDiskType`, `fno = 0x22` `sceCdMmode`) and ps2sdk `libcdvd`.
+    // 80000593h CdSCmd RPC: dispatches by `fno` (`$a0`).
+    // Grounded on retail game boundary observations (Soulcalibur II `SLUS_206.43`):
+    // `fno = 0x03` (`sceCdGetDiskType`) and `fno = 0x22` (`sceCdMmode`).
+    // Remaining `fno` dispatches (`0x01`, `0x04`, `0x05`, `0x0B`, `0x0C`) are
+    // provisional/unverified until settled by boundary observations.
     b.asm.bind(lbl_rpc_scmd);
     b.asm.addiu(reg::SP, reg::SP, -16);
     b.asm.sw(reg::S0, reg::SP, 0);
@@ -1804,12 +1832,13 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
 /// Builds the `rom0:LIBSD` relocatable ELF32 IRX (`ps2tek`, "BIOS IOP LIBSD",
 /// "I/O Maps" SPU2, "SPU2 AutoDMA").
 ///
-/// Registers provisional `"libsd"` exports (`02h`, `04h`..`0Ch`, `11h`, `13h`)
-/// driving real `ps2-spu2` registers at `1F90_0000h` and IOP DMA channels 4
-/// (Core 0) and 7 (Core 1).
+/// Registers `"libsd"` version `0x0105` with exports `00h`, `02h`, and
+/// `04h`..`21h` driving real `ps2-spu2` registers at `1F90_0000h` and IOP DMA
+/// channels 4 (Core 0) and 7 (Core 1).
 ///
 /// **Not known:** exact retail `entry` bitfield encoding for `sceSdSetParam` /
-/// `sceSdSetSwitch` / `sceSdSetAddr` / `sceSdSetCoreAttr` (`docs/hw/bios.md`).
+/// `sceSdSetSwitch` / `sceSdSetAddr` / `sceSdSetCoreAttr`, plus `sceSdBatch`
+/// and `sceSdEffectAttr` struct layouts (`docs/hw/bios.md`).
 /// Provisional mapping:
 /// - `05h`/`06h` (`SetParam`/`GetParam`): `entry` is a halfword-aligned byte
 ///   offset within `1F90_0000h..1F90_07FFh`.
@@ -1819,9 +1848,21 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
 ///   `(entry >> 8)` selects `0 = TSA`, `1 = IRQA` (halfword addresses).
 /// - `0Bh`/`0Ch` (`SetCoreAttr`/`GetCoreAttr`): `entry & 1` selects Core 0/1
 ///   `ATTR` (`+0x19A`).
+/// - `0Dh`/`0Eh` (`Note2Pitch`/`Pitch2Note`): 12-TET pitch conversion with
+///   base `0x1000` (provisional fine-tune handling).
+/// - `0Fh`/`10h` (`ProcBatch`/`ProcBatchEx`): clears `result[0..num]` if
+///   non-null and returns `0` (`sceSdBatch` layout not known).
 /// - `11h` (`VoiceTrans`) / `13h` (`VoiceTransStatus`): transfers `size` bytes
 ///   from IOP RAM `addr` to SPU2 byte address `spuaddr` via real IOP DMA ch 4
-///   (Core 0) or ch 7 (Core 1)!
+///   (Core 0) or ch 7 (Core 1).
+/// - `12h`/`14h`/`1Eh` (`BlockTrans`/`BlockTransStatus`/`StopTrans`): tracks
+///   per-channel block transfer active state in module `.data` and stops DMA
+///   ch 4/7 on `StopTrans` or `mode == 0`.
+/// - `15h`/`16h`/`1Ah`..`1Dh`: stores callback and interrupt handler pointers
+///   and arguments in module `.data`, returning previous callbacks / stored
+///   arguments cleanly.
+/// - `17h`..`19h`/`1Fh`..`21h`: effect configuration/clear stubs returning `0`
+///   (`sceSdEffectAttr` layout not known).
 #[must_use]
 pub fn build_libsd_irx() -> Vec<u8> {
     let mut b = IrxBuilder::new();
@@ -1836,8 +1877,22 @@ pub fn build_libsd_irx() -> Vec<u8> {
     let lbl_get_addr = b.asm.new_label();
     let lbl_set_attr = b.asm.new_label();
     let lbl_get_attr = b.asm.new_label();
+    let lbl_note2pitch = b.asm.new_label();
+    let lbl_pitch2note = b.asm.new_label();
+    let lbl_proc_batch = b.asm.new_label();
     let lbl_voice_trans = b.asm.new_label();
+    let lbl_block_trans = b.asm.new_label();
     let lbl_voice_stat = b.asm.new_label();
+    let lbl_block_stat = b.asm.new_label();
+    let lbl_set_trans_cb = b.asm.new_label();
+    let lbl_set_irq_cb = b.asm.new_label();
+    let lbl_ret_zero = b.asm.new_label();
+    let lbl_ret_void = b.asm.new_label();
+    let lbl_set_trans_intr = b.asm.new_label();
+    let lbl_set_spu2_intr = b.asm.new_label();
+    let lbl_get_trans_arg = b.asm.new_label();
+    let lbl_get_spu2_arg = b.asm.new_label();
+    let lbl_stop_trans = b.asm.new_label();
 
     let exports = sparse_exports(&[
         (0x00, lbl_start),
@@ -1851,12 +1906,54 @@ pub fn build_libsd_irx() -> Vec<u8> {
         (0x0A, lbl_get_addr),
         (0x0B, lbl_set_attr),
         (0x0C, lbl_get_attr),
+        (0x0D, lbl_note2pitch),
+        (0x0E, lbl_pitch2note),
+        (0x0F, lbl_proc_batch),
+        (0x10, lbl_proc_batch), // sceSdProcBatchEx
         (0x11, lbl_voice_trans),
+        (0x12, lbl_block_trans),
         (0x13, lbl_voice_stat),
+        (0x14, lbl_block_stat),
+        (0x15, lbl_set_trans_cb),
+        (0x16, lbl_set_irq_cb),
+        (0x17, lbl_ret_zero), // sceSdSetEffectAttr
+        (0x18, lbl_ret_void), // sceSdGetEffectAttr
+        (0x19, lbl_ret_zero), // sceSdClearEffectWorkArea
+        (0x1A, lbl_set_trans_intr),
+        (0x1B, lbl_set_spu2_intr),
+        (0x1C, lbl_get_trans_arg),
+        (0x1D, lbl_get_spu2_arg),
+        (0x1E, lbl_stop_trans),
+        (0x1F, lbl_ret_zero), // sceSdCleanEffectWorkArea
+        (0x20, lbl_ret_zero), // sceSdSetEffectMode
+        (0x21, lbl_ret_zero), // sceSdSetEffectModeParams
     ]);
-    let exp_tbl = b.emit_export_table(EXPORT_NAME_LIBSD, 0x0101, &exports);
+    let exp_tbl = b.emit_export_table(EXPORT_NAME_LIBSD, 0x0105, &exports);
     let lc_stubs = b.emit_import_table(EXPORT_NAME_LOADCORE, 0x0101, &[0x06]);
     let imp_reg_lib = lc_stubs[0];
+
+    // 12-TET semitone pitch table: round(4096 * 2^(k/12)) for k = 0..11.
+    let lbl_pitch_table = b.asm.here();
+    let semitone_pitches: [u16; 12] = [
+        0x1000, 0x10F3, 0x11F5, 0x1306, 0x1428, 0x155B, 0x16A0, 0x17F9, 0x1965, 0x1AE8, 0x1C82,
+        0x1E34,
+    ];
+    for pair in semitone_pitches.as_chunks::<2>().0 {
+        b.asm.emit(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+    }
+
+    // Module-private mutable callback/status words (11 x 4 bytes, zero-initialized):
+    // +0..+8:   sd_trans_cb[2] (15h)
+    // +8:       sd_irq_cb (16h)
+    // +12..+20: sd_trans_intr_fn[2] (1Ah)
+    // +20..+28: sd_trans_intr_arg[2] (1Ah / 1Ch)
+    // +28:      sd_spu2_intr_fn (1Bh)
+    // +32:      sd_spu2_intr_arg (1Bh / 1Dh)
+    // +36..+44: sd_block_active[2] (12h / 14h / 1Eh)
+    let lbl_sd_data = b.asm.here();
+    for _ in 0..11 {
+        b.asm.emit(0);
+    }
 
     b.asm.bind(lbl_start);
     b.asm.addiu(reg::SP, reg::SP, -16);
@@ -1892,6 +1989,7 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.sw(reg::T1, reg::T0, 0);
     b.asm.li32(reg::T0, IOP_DMA_DPCR2);
     b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.nop();
     b.asm.ori(reg::T1, reg::T1, 1 << 3);
     b.asm.sw(reg::T1, reg::T0, 0);
     b.asm.mov(reg::V0, reg::ZERO);
@@ -2094,6 +2192,290 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
+    // 0Dh ushort sceSdNote2Pitch($a0 = center_note, $a1 = center_fine, $a2 = note, $a3 = fine)
+    b.asm.bind(lbl_note2pitch);
+    b.asm.andi(reg::T0, reg::A0, 0xFFFF);
+    b.asm.andi(reg::T1, reg::A2, 0xFFFF);
+    b.asm.subu(reg::T2, reg::T1, reg::T0); // delta semitones
+    b.asm.mov(reg::T3, reg::ZERO); // octaves
+    let n2p_pos = b.asm.new_label();
+    let n2p_neg_loop = b.asm.here();
+    b.asm.bgez(reg::T2, n2p_pos);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::T2, 12);
+    b.asm.addiu(reg::T3, reg::T3, -1);
+    b.asm.beq(reg::ZERO, reg::ZERO, n2p_neg_loop);
+    b.asm.nop();
+    b.asm.bind(n2p_pos);
+    let n2p_lookup = b.asm.new_label();
+    let n2p_pos_loop = b.asm.here();
+    b.asm.slti(reg::T4, reg::T2, 12);
+    b.asm.bne(reg::T4, reg::ZERO, n2p_lookup);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::T2, -12);
+    b.asm.addiu(reg::T3, reg::T3, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, n2p_pos_loop);
+    b.asm.nop();
+    b.asm.bind(n2p_lookup);
+    b.la_reloc(reg::T0, lbl_pitch_table);
+    b.asm.sll(reg::T2, reg::T2, 1);
+    b.asm.addu(reg::T0, reg::T0, reg::T2);
+    b.asm.lhu(reg::V0, reg::T0, 0);
+    b.asm.nop();
+    let n2p_shift_down = b.asm.new_label();
+    let n2p_clamp = b.asm.new_label();
+    let n2p_ret = b.asm.new_label();
+    b.asm.beq(reg::T3, reg::ZERO, n2p_clamp);
+    b.asm.nop();
+    b.asm.bltz(reg::T3, n2p_shift_down);
+    b.asm.nop();
+    // Positive octave shift: if oct >= 2 -> clamp directly to 0x3FFF.
+    b.asm.slti(reg::T4, reg::T3, 2);
+    let n2p_max = b.asm.new_label();
+    b.asm.beq(reg::T4, reg::ZERO, n2p_max);
+    b.asm.nop();
+    b.asm.sllv(reg::V0, reg::V0, reg::T3);
+    b.asm.beq(reg::ZERO, reg::ZERO, n2p_clamp);
+    b.asm.nop();
+    b.asm.bind(n2p_shift_down);
+    b.asm.subu(reg::T3, reg::ZERO, reg::T3);
+    b.asm.sltiu(reg::T4, reg::T3, 16);
+    let n2p_zero = b.asm.new_label();
+    b.asm.beq(reg::T4, reg::ZERO, n2p_zero);
+    b.asm.nop();
+    b.asm.srlv(reg::V0, reg::V0, reg::T3);
+    b.asm.beq(reg::ZERO, reg::ZERO, n2p_clamp);
+    b.asm.nop();
+    b.asm.bind(n2p_zero);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.beq(reg::ZERO, reg::ZERO, n2p_ret);
+    b.asm.nop();
+    b.asm.bind(n2p_clamp);
+    b.asm.addiu(reg::T4, reg::ZERO, 0x3FFF);
+    b.asm.sltu(reg::T5, reg::T4, reg::V0); // 0x3FFF < V0?
+    b.asm.beq(reg::T5, reg::ZERO, n2p_ret);
+    b.asm.nop();
+    b.asm.bind(n2p_max);
+    b.asm.addiu(reg::V0, reg::ZERO, 0x3FFF);
+    b.asm.bind(n2p_ret);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 0Eh ushort sceSdPitch2Note($a0 = center_note, $a1 = center_fine, $a2 = pitch)
+    b.asm.bind(lbl_pitch2note);
+    b.asm.andi(reg::T0, reg::A2, 0xFFFF);
+    let p2n_zero = b.asm.new_label();
+    b.asm.beq(reg::T0, reg::ZERO, p2n_zero);
+    b.asm.nop();
+    b.asm.mov(reg::T1, reg::ZERO); // octaves
+    let p2n_norm_hi = b.asm.new_label();
+    let p2n_norm_lo = b.asm.here();
+    b.asm.sltiu(reg::T2, reg::T0, 0x1000);
+    b.asm.beq(reg::T2, reg::ZERO, p2n_norm_hi);
+    b.asm.nop();
+    b.asm.sll(reg::T0, reg::T0, 1);
+    b.asm.addiu(reg::T1, reg::T1, -1);
+    b.asm.beq(reg::ZERO, reg::ZERO, p2n_norm_lo);
+    b.asm.nop();
+    b.asm.bind(p2n_norm_hi);
+    let p2n_scan = b.asm.new_label();
+    let p2n_hi_loop = b.asm.here();
+    b.asm.sltiu(reg::T2, reg::T0, 0x2000);
+    b.asm.bne(reg::T2, reg::ZERO, p2n_scan);
+    b.asm.nop();
+    b.asm.srl(reg::T0, reg::T0, 1);
+    b.asm.addiu(reg::T1, reg::T1, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, p2n_hi_loop);
+    b.asm.nop();
+    b.asm.bind(p2n_scan);
+    b.la_reloc(reg::T3, lbl_pitch_table);
+    b.asm.addiu(reg::T2, reg::ZERO, 11); // semi = 11..0
+    let p2n_found = b.asm.new_label();
+    let p2n_scan_loop = b.asm.here();
+    b.asm.sll(reg::T4, reg::T2, 1);
+    b.asm.addu(reg::T4, reg::T3, reg::T4);
+    b.asm.lhu(reg::T5, reg::T4, 0);
+    b.asm.nop();
+    b.asm.sltu(reg::T6, reg::T0, reg::T5); // p < table[semi]?
+    b.asm.beq(reg::T6, reg::ZERO, p2n_found);
+    b.asm.nop();
+    b.asm.beq(reg::T2, reg::ZERO, p2n_found);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.beq(reg::ZERO, reg::ZERO, p2n_scan_loop);
+    b.asm.nop();
+    b.asm.bind(p2n_found);
+    // note = center_note + oct * 12 + semi, clamped to 0..=127.
+    b.asm.sll(reg::T4, reg::T1, 3);
+    b.asm.sll(reg::T5, reg::T1, 2);
+    b.asm.addu(reg::T4, reg::T4, reg::T5); // oct * 12
+    b.asm.andi(reg::T5, reg::A0, 0xFFFF);
+    b.asm.addu(reg::T5, reg::T5, reg::T4);
+    b.asm.addu(reg::T5, reg::T5, reg::T2);
+    let p2n_not_neg = b.asm.new_label();
+    b.asm.bgez(reg::T5, p2n_not_neg);
+    b.asm.nop();
+    b.asm.mov(reg::T5, reg::ZERO);
+    b.asm.bind(p2n_not_neg);
+    b.asm.slti(reg::T6, reg::T5, 128);
+    let p2n_pack = b.asm.new_label();
+    b.asm.bne(reg::T6, reg::ZERO, p2n_pack);
+    b.asm.nop();
+    b.asm.addiu(reg::T5, reg::ZERO, 127);
+    b.asm.bind(p2n_pack);
+    b.asm.sll(reg::V0, reg::T5, 8);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+    b.asm.bind(p2n_zero);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 0Fh sceSdProcBatch / 10h sceSdProcBatchEx($a0 = batch, $a1 = result, $a2 = num):
+    // Clears `result[0..num]` if non-null and returns 0 (`sceSdBatch` layout not known).
+    b.asm.bind(lbl_proc_batch);
+    let pb_done = b.asm.new_label();
+    b.asm.beq(reg::A1, reg::ZERO, pb_done);
+    b.asm.nop();
+    b.asm.mov(reg::T0, reg::A1);
+    b.asm.mov(reg::T1, reg::A2);
+    let pb_loop = b.asm.here();
+    b.asm.blez(reg::T1, pb_done);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 4);
+    b.asm.addiu(reg::T1, reg::T1, -1);
+    b.asm.beq(reg::ZERO, reg::ZERO, pb_loop);
+    b.asm.nop();
+    b.asm.bind(pb_done);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 12h int sceSdBlockTrans($a0 = chan, $a1 = mode, $a2 = addr, $a3 = size, ...)
+    // If mode == 0 or size == 0, delegates to StopTrans; else marks channel active and returns 0.
+    b.asm.bind(lbl_block_trans);
+    b.asm.andi(reg::T0, reg::A1, 0xFFFF);
+    b.asm.beq(reg::T0, reg::ZERO, lbl_stop_trans);
+    b.asm.nop();
+    b.asm.beq(reg::A3, reg::ZERO, lbl_stop_trans);
+    b.asm.nop();
+    b.la_reloc(reg::T1, lbl_sd_data);
+    b.asm.andi(reg::T2, reg::A0, 1);
+    b.asm.sll(reg::T2, reg::T2, 2);
+    b.asm.addu(reg::T1, reg::T1, reg::T2);
+    b.asm.addiu(reg::T3, reg::ZERO, 1);
+    b.asm.sw(reg::T3, reg::T1, 36); // sd_block_active[chan & 1] = 1
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 14h uint sceSdBlockTransStatus($a0 = chan, $a1 = flag)
+    b.asm.bind(lbl_block_stat);
+    b.la_reloc(reg::T1, lbl_sd_data);
+    b.asm.andi(reg::T2, reg::A0, 1);
+    b.asm.sll(reg::T2, reg::T2, 2);
+    b.asm.addu(reg::T1, reg::T1, reg::T2);
+    b.asm.lw(reg::V0, reg::T1, 36); // sd_block_active[chan & 1]
+    b.asm.nop();
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 15h SdIntrCallback sceSdSetTransCallback($a0 = core, $a1 = cb)
+    b.asm.bind(lbl_set_trans_cb);
+    b.la_reloc(reg::T0, lbl_sd_data);
+    b.asm.andi(reg::T1, reg::A0, 1);
+    b.asm.sll(reg::T1, reg::T1, 2);
+    b.asm.addu(reg::T0, reg::T0, reg::T1);
+    b.asm.lw(reg::V0, reg::T0, 0);
+    b.asm.sw(reg::A1, reg::T0, 0); // fills load-delay slot
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 16h SdIntrCallback sceSdSetIRQCallback($a0 = cb)
+    b.asm.bind(lbl_set_irq_cb);
+    b.la_reloc(reg::T0, lbl_sd_data);
+    b.asm.lw(reg::V0, reg::T0, 8);
+    b.asm.sw(reg::A0, reg::T0, 8); // fills load-delay slot
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 17h/19h/1Fh/20h/21h: effect config/clear stubs returning 0 (`sceSdEffectAttr` not known).
+    b.asm.bind(lbl_ret_zero);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 18h void sceSdGetEffectAttr($a0 = core, $a1 = attr): no-op (`sceSdEffectAttr` not known).
+    b.asm.bind(lbl_ret_void);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 1Ah sceSdTransIntrHandler sceSdSetTransIntrHandler($a0 = chan, $a1 = func, $a2 = arg)
+    b.asm.bind(lbl_set_trans_intr);
+    b.la_reloc(reg::T0, lbl_sd_data);
+    b.asm.andi(reg::T1, reg::A0, 1);
+    b.asm.sll(reg::T1, reg::T1, 2);
+    b.asm.addu(reg::T0, reg::T0, reg::T1);
+    b.asm.lw(reg::V0, reg::T0, 12); // old sd_trans_intr_fn[chan & 1]
+    b.asm.sw(reg::A1, reg::T0, 12); // fills load-delay slot
+    b.asm.sw(reg::A2, reg::T0, 20); // sd_trans_intr_arg[chan & 1]
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 1Bh sceSdSpu2IntrHandler sceSdSetSpu2IntrHandler($a0 = func, $a1 = arg)
+    b.asm.bind(lbl_set_spu2_intr);
+    b.la_reloc(reg::T0, lbl_sd_data);
+    b.asm.lw(reg::V0, reg::T0, 28); // old sd_spu2_intr_fn
+    b.asm.sw(reg::A0, reg::T0, 28); // fills load-delay slot
+    b.asm.sw(reg::A1, reg::T0, 32); // sd_spu2_intr_arg
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 1Ch void* sceSdGetTransIntrHandlerArgument($a0 = chan)
+    b.asm.bind(lbl_get_trans_arg);
+    b.la_reloc(reg::T0, lbl_sd_data);
+    b.asm.andi(reg::T1, reg::A0, 1);
+    b.asm.sll(reg::T1, reg::T1, 2);
+    b.asm.addu(reg::T0, reg::T0, reg::T1);
+    b.asm.lw(reg::V0, reg::T0, 20);
+    b.asm.nop();
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 1Dh void* sceSdGetSpu2IntrHandlerArgument()
+    b.asm.bind(lbl_get_spu2_arg);
+    b.la_reloc(reg::T0, lbl_sd_data);
+    b.asm.lw(reg::V0, reg::T0, 32);
+    b.asm.nop();
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 1Eh int sceSdStopTrans($a0 = chan): halts DMA ch 4/7 and clears block active flag.
+    b.asm.bind(lbl_stop_trans);
+    b.asm.andi(reg::T0, reg::A0, 1);
+    let st_core1 = b.asm.new_label();
+    let st_clear = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::ZERO, st_core1);
+    b.asm.nop();
+    b.asm.li32(reg::T5, IOP_DMA_LO_BASE + 0x40);
+    b.asm.beq(reg::ZERO, reg::ZERO, st_clear);
+    b.asm.nop();
+    b.asm.bind(st_core1);
+    b.asm.li32(reg::T5, IOP_DMA_HI_BASE);
+    b.asm.bind(st_clear);
+    b.asm.lw(reg::T1, reg::T5, 0x8);
+    b.asm.li32(reg::T2, !0x0100_0000u32); // fills load-delay slot
+    b.asm.and(reg::T1, reg::T1, reg::T2);
+    b.asm.sw(reg::T1, reg::T5, 0x8);
+    b.la_reloc(reg::T3, lbl_sd_data);
+    b.asm.sll(reg::T0, reg::T0, 2);
+    b.asm.addu(reg::T3, reg::T3, reg::T0);
+    b.asm.sw(reg::ZERO, reg::T3, 36);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
     b.finish_elf(lbl_start)
 }
 
@@ -2190,4 +2572,66 @@ pub fn build_sdrdrv_irx() -> Vec<u8> {
     b.asm.nop();
 
     b.finish_elf(lbl_start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iop_state::IOP_RAM_SIZE;
+    use crate::irx::{EXPORT_MAGIC, IMPORT_MAGIC, LoadCoreLinker, relocate_irx_elf};
+
+    fn rd32(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+
+    fn find_magic(buf: &[u8], base: u32, magic: u32) -> Vec<u32> {
+        (0..buf.len().saturating_sub(20))
+            .step_by(4)
+            .filter(|&off| rd32(buf, off) == magic)
+            .map(|off| base + off as u32)
+            .collect()
+    }
+
+    #[test]
+    fn libsd_relocates_exports_v0105_and_all_documented_slots() {
+        let elf = build_libsd_irx();
+        let rel = relocate_irx_elf(&elf, 0x0001_0000).expect("LIBSD relocates");
+        let exps = find_magic(&rel.image, rel.load_base, EXPORT_MAGIC);
+        assert_eq!(exps.len(), 1);
+        let exp_off = (exps[0] - rel.load_base) as usize;
+        assert_eq!(rd32(&rel.image, exp_off + 8) & 0xFFFF, 0x0105);
+        assert_eq!(&rel.image[exp_off + 12..exp_off + 20], b"libsd\0\0\0");
+
+        let unimpl_slot = rd32(&rel.image, exp_off + 20 + 4);
+        assert_ne!(unimpl_slot, 0);
+        assert_eq!(rd32(&rel.image, exp_off + 20 + 3 * 4), unimpl_slot);
+        for idx in [0x00, 0x02].into_iter().chain(0x04..=0x21) {
+            let addr = rd32(&rel.image, exp_off + 20 + idx * 4);
+            assert_ne!(addr, 0, "libsd export 0x{idx:02X} is zero");
+            assert_ne!(addr, unimpl_slot, "libsd export 0x{idx:02X} hit unimpl stub");
+            assert!(addr >= rel.load_base && addr < rel.load_base + rel.image.len() as u32);
+        }
+        assert_eq!(rd32(&rel.image, exp_off + 20 + 0x22 * 4), 0);
+    }
+
+    #[test]
+    fn cdvdman_and_cdvdfsv_relocate_and_link_all_cdvdman_imports() {
+        let mut ram = vec![0u8; IOP_RAM_SIZE as usize];
+        let cdvdman = relocate_irx_elf(&build_cdvdman_irx(), 0x0001_0000).expect("CDVDMAN");
+        let cdvdfsv = relocate_irx_elf(&build_cdvdfsv_irx(), 0x0002_0000).expect("CDVDFSV");
+        ram[0x0001_0000..0x0001_0000 + cdvdman.image.len()].copy_from_slice(&cdvdman.image);
+        ram[0x0002_0000..0x0002_0000 + cdvdfsv.image.len()].copy_from_slice(&cdvdfsv.image);
+
+        let cd_exps = find_magic(&cdvdman.image, cdvdman.load_base, EXPORT_MAGIC);
+        assert_eq!(cd_exps.len(), 1);
+        let mut linker = LoadCoreLinker::default();
+        assert!(linker.register_export(&mut ram, cd_exps[0]));
+
+        let fsv_imps = find_magic(&cdvdfsv.image, cdvdfsv.load_base, IMPORT_MAGIC);
+        let mut patched = 0usize;
+        for imp in fsv_imps {
+            patched += linker.link_import(&mut ram, imp);
+        }
+        assert_eq!(patched, 11, "CDVDFSV must link all 11 CDVDMAN imports");
+    }
 }
