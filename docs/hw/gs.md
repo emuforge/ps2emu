@@ -87,8 +87,9 @@ display controller reads out the 1x RGBA8888 picture from VRAM via `DisplayCircu
   (`EXTBUF`/`EXTDATA`/`EXTWRITE`) await a public specification or hardware test programs.
 - **Intra-page VRAM swizzle tables and CSM1 CLUT swizzling:** ps2tek notes that color, depth, 16-bit, 8-bit,
   and 4-bit formats swizzle differently within an 8 KB page, but does not give the block/column tables.
-  Pixels inside each 8 KB page are stored row-major provisionally until a public specification or
-  ps2autotests `gs/` settles the exact swizzle tables.
+  Pixels inside each 8 KB page are stored in provisional 2x2 block-tiled quads (32 blocks of 64 words per
+  page, bijective per page so adjacent 64-word CLUT blocks never collide) until a public specification or
+  ps2autotests `gs/` settles the exact hardware block/column swizzle tables.
 - **Bit layouts of `CLAMP_1/2`, `TEXCLUT`, `SCANMSK`, `MIPTBP1/2_1/2`, `TEXA`, `DIMX`, `DTHE`, `PABE`, and
   `FBA_1/2`:** ps2tek lists their register addresses without bit layouts; the raw 64-bit values are stored in
   state, texture coordinates wrap modulo texture size, and dithering/CLAMP/FBA/scanmask are not active

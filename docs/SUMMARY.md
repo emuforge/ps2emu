@@ -14,6 +14,7 @@
 # Design
 
 - [Architecture](architecture.md)
+- [Performance](performance.md)
 - [Savestates](savestates.md)
 - [How it was made](how-it-was-made.md)
 
