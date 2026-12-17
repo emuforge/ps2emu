@@ -33,9 +33,9 @@ use crate::iop_state::{
     emit_sysmem_first_fit_subroutine,
 };
 use crate::irx::{
-    EXPORT_MAGIC, EXPORT_NAME_DMACMAN, EXPORT_NAME_EXCEPMAN, EXPORT_NAME_INTRMAN,
-    EXPORT_NAME_IOMAN, EXPORT_NAME_LOADCORE, EXPORT_NAME_MODLOAD, EXPORT_NAME_SIFCMD,
-    EXPORT_NAME_SIFMAN, EXPORT_NAME_SYSMEM, EXPORT_NAME_TIMRMAN, IrxBuilder,
+    EXPORT_MAGIC, EXPORT_NAME_CDVDMAN, EXPORT_NAME_DMACMAN, EXPORT_NAME_EXCEPMAN,
+    EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LOADCORE, EXPORT_NAME_MODLOAD,
+    EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN, EXPORT_NAME_SYSMEM, EXPORT_NAME_TIMRMAN, IrxBuilder,
 };
 use crate::mips::{Label, cop0, reg};
 use crate::sif_rpc::{
@@ -1962,8 +1962,12 @@ pub fn build_modload_irx() -> Vec<u8> {
     let lc_stubs = b.emit_import_table(EXPORT_NAME_LOADCORE, 0x0101, &[0x04, 0x06]);
     let imp_flush_icache = lc_stubs[0];
     let imp_reg_lib = lc_stubs[1];
-    let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x04]);
+    let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x04, 0x05]);
     let imp_sysmem_alloc = sm_stubs[0];
+    let imp_sysmem_free = sm_stubs[1];
+    let cd_stubs = b.emit_import_table(EXPORT_NAME_CDVDMAN, 0x0101, &[0x06, 0x0A]);
+    let imp_cd_read = cd_stubs[0];
+    let imp_cd_search = cd_stubs[1];
 
     // 00h _start
     b.asm.bind(lbl_start);
@@ -1984,13 +1988,21 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 06h LoadModule($a0 = path): extracts the uppercase basename without
-    // directory prefix or `.irx;1` suffix (e.g. `cdrom0:\IRX\sio2man.irx;1` ->
-    // `SIO2MAN`), locates the IRX in `ROMDIR`, and delegates to `0Ah LoadModuleBuffer`.
+    // 06h LoadModule($a0 = path): first checks `ROMDIR` using the normalized
+    // uppercase basename (e.g. `cdrom0:\IRX\sio2man.irx;1` -> `SIO2MAN`); if
+    // not built into `rom0:`, searches ISO 9660 via `CDVDMAN` `0Ah`/`06h`,
+    // reads the IRX into a temporary `SYSMEM` buffer, loads via `0Ah
+    // LoadModuleBuffer`, and frees the temporary buffer.
     b.asm.bind(lbl_load_mod);
-    b.asm.addiu(reg::SP, reg::SP, -16);
-    b.asm.sw(reg::RA, reg::SP, 0);
+    b.asm.addiu(reg::SP, reg::SP, -64);
+    b.asm.sw(reg::S0, reg::SP, 36);
+    b.asm.sw(reg::S1, reg::SP, 40);
+    b.asm.sw(reg::S2, reg::SP, 44);
+    b.asm.sw(reg::RA, reg::SP, 48);
+    b.asm.mov(reg::S0, reg::A0); // save original path for cdrom0: fallback
     let lm_fail = b.asm.new_label();
+    let lm_ret = b.asm.new_label();
+    let lm_try_cd = b.asm.new_label();
     // 1. Find the start of the basename (byte after the last ':', '\\', or '/').
     b.asm.mov(reg::T0, reg::A0); // scan cursor
     b.asm.mov(reg::T3, reg::A0); // basename start
@@ -2059,19 +2071,68 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.addiu(reg::A0, reg::ZERO, STATE_SCRATCH_NAME);
     b.asm.bal(sub_find_romdir);
     b.asm.nop();
-    b.asm.beq(reg::V0, reg::ZERO, lm_fail);
+    b.asm.beq(reg::V0, reg::ZERO, lm_try_cd);
     b.asm.nop();
     b.asm.mov(reg::A0, reg::V0);
     b.jal_reloc(lbl_load_buf);
     b.asm.nop();
-    b.asm.lw(reg::RA, reg::SP, 0);
-    b.asm.addiu(reg::SP, reg::SP, 16);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lm_ret);
     b.asm.nop();
+
+    // 3. Fallback: search on `cdrom0:` via `CDVDMAN::sceCdSearchFile(SP+0, orig_path)`.
+    b.asm.bind(lm_try_cd);
+    b.asm.mov(reg::A0, reg::SP); // sceCdlFILE at SP+0..+32
+    b.asm.mov(reg::A1, reg::S0);
+    b.jal_reloc(imp_cd_search);
+    b.asm.nop();
+    b.asm.beq(reg::V0, reg::ZERO, lm_fail);
+    b.asm.nop();
+
+    // Allocate sector-rounded temporary buffer (`((size + 2047) >> 11) * 2048`).
+    b.asm.lw(reg::T0, reg::SP, 4); // size
+    b.asm.nop();
+    b.asm.blez(reg::T0, lm_fail);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::T0, 2047);
+    b.asm.srl(reg::S1, reg::T0, 11); // sectors
+    b.asm.sll(reg::A1, reg::S1, 11); // bytes
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.asm.mov(reg::A2, reg::ZERO);
+    b.jal_reloc(imp_sysmem_alloc);
+    b.asm.nop();
+    b.asm.beq(reg::V0, reg::ZERO, lm_fail);
+    b.asm.nop();
+    b.asm.mov(reg::S2, reg::V0); // temp buf
+
+    // Read file sectors from disc into temp buf.
+    b.asm.lw(reg::A0, reg::SP, 0); // lsn
+    b.asm.mov(reg::A1, reg::S1); // sectors
+    b.asm.mov(reg::A2, reg::S2); // buf
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(imp_cd_read);
+    b.asm.nop();
+
+    // Relocate + link via `lbl_load_buf`, then free temp buf (`S2`).
+    b.asm.mov(reg::A0, reg::S2);
+    b.jal_reloc(lbl_load_buf);
+    b.asm.nop();
+    b.asm.mov(reg::S1, reg::V0); // save module ID / error
+    b.asm.mov(reg::A0, reg::S2);
+    b.jal_reloc(imp_sysmem_free);
+    b.asm.nop();
+    b.asm.mov(reg::V0, reg::S1);
+    b.asm.beq(reg::ZERO, reg::ZERO, lm_ret);
+    b.asm.nop();
+
     b.asm.bind(lm_fail);
     b.asm.addiu(reg::V0, reg::ZERO, -203); // KE_NOFILE
-    b.asm.lw(reg::RA, reg::SP, 0);
-    b.asm.addiu(reg::SP, reg::SP, 16);
+
+    b.asm.bind(lm_ret);
+    b.asm.lw(reg::S0, reg::SP, 36);
+    b.asm.lw(reg::S1, reg::SP, 40);
+    b.asm.lw(reg::S2, reg::SP, 44);
+    b.asm.lw(reg::RA, reg::SP, 48);
+    b.asm.addiu(reg::SP, reg::SP, 64);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -2173,10 +2234,26 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.bne(reg::T0, reg::T1, lb_fail);
     b.asm.nop();
 
-    // Read p_memsz from first PT_LOAD.
+    // Locate first PT_LOAD program header (skipping PT_SCE_IOPMOD on retail IRXs)
+    // and read its `p_memsz`.
     b.asm.lw(reg::T0, reg::S0, 28); // e_phoff
+    b.asm.lhu(reg::T2, reg::S0, 42); // e_phentsize
+    b.asm.lhu(reg::T3, reg::S0, 44); // e_phnum
     b.asm.nop();
     b.asm.addu(reg::T0, reg::S0, reg::T0);
+    let lb_ph_found = b.asm.new_label();
+    let lb_ph_loop = b.asm.here();
+    b.asm.beq(reg::T3, reg::ZERO, lb_fail);
+    b.asm.nop();
+    b.asm.lw(reg::T4, reg::T0, 0); // p_type
+    b.asm.addiu(reg::T5, reg::ZERO, 1); // PT_LOAD
+    b.asm.beq(reg::T4, reg::T5, lb_ph_found);
+    b.asm.nop();
+    b.asm.addu(reg::T0, reg::T0, reg::T2);
+    b.asm.addiu(reg::T3, reg::T3, -1);
+    b.asm.beq(reg::ZERO, reg::ZERO, lb_ph_loop);
+    b.asm.nop();
+    b.asm.bind(lb_ph_found);
     b.asm.lw(reg::T1, reg::T0, 20); // p_memsz
     b.asm.nop();
 

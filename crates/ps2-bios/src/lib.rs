@@ -51,7 +51,7 @@ const ROMVER_BYTES: &[u8; 16] = b"0100EC20261216\n\0";
 /// Includes `CDVDMAN` and `CDVDFSV` as boot-resident services (`docs/hw/bios.md`:
 /// observed on Soulcalibur II `SLUS_206.43`, which immediately binds `0x80000592`
 /// `CDVDFSV` Init right after `sceSifInitRpc`).
-const IOPBTCONF_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nEXCEPMAN\nINTRMANI\nDMACMAN\nTIMEMANI\nIOMAN\nROMDRV\nMODLOAD\nSIFMAN\nSIFCMD\nLOADFILE\nFILEIO\nCDVDMAN\nCDVDFSV\nEESYNC\n";
+const IOPBTCONF_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nEXCEPMAN\nINTRMANI\nDMACMAN\nTIMEMANI\nIOMAN\nROMDRV\nCDVDMAN\nMODLOAD\nSIFMAN\nSIFCMD\nLOADFILE\nFILEIO\nCDVDFSV\nEESYNC\n";
 
 /// Minimal `IOPBTCON2` reboot script (`ps2tek`, "BIOS IOP REBOOT").
 const IOPBTCON2_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nMODLOAD\nUDNL\n";

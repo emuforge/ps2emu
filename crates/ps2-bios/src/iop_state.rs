@@ -116,6 +116,10 @@ pub const IOP_TTY_RING_ADDR: u32 = 0x0000_1000;
 /// Byte capacity of the IOP `IOMAN` TTY ring buffer (power of two; mask `0x0FFF`).
 pub const IOP_TTY_RING_SIZE: u32 = 0x0000_1000;
 
+/// Dedicated 4 KB IOP low-RAM scratch buffer (`0x0000_2000..0x0000_2FFF`) for
+/// `CDVDMAN` / `CDVDFSV` single-sector DMA reads (2064 B DVD / 2048 B CD).
+pub const IOP_CDVD_SECTOR_BUF: u32 = 0x0000_2000;
+
 /// Dedicated IOP SIF1 receive buffer address published in `SMCOM` (`0x0000_3000`).
 pub const IOP_SIF1_RECV_ADDR: u32 = 0x0000_3000;
 

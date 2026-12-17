@@ -16,12 +16,13 @@
 
 use crate::iop_kernel::sparse_exports;
 use crate::iop_state::{
-    IOP_CDVD_BASE, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE, IOP_DMA_LO_BASE, IOP_SIO2_BASE,
-    IOP_SPU2_BASE,
+    IOP_CDVD_BASE, IOP_CDVD_SECTOR_BUF, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE,
+    IOP_DMA_LO_BASE, IOP_SIO2_BASE, IOP_SPU2_BASE,
 };
 use crate::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD, EXPORT_NAME_LOADCORE,
-    EXPORT_NAME_MCMAN, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIO2MAN, EXPORT_NAME_SYSMEM, IrxBuilder,
+    EXPORT_NAME_MCMAN, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN, EXPORT_NAME_SIO2MAN,
+    EXPORT_NAME_SYSMEM, IrxBuilder,
 };
 use crate::mips::reg;
 use crate::sif_rpc::{
@@ -709,6 +710,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     let lbl_seek = b.asm.new_label();
     let lbl_get_err = b.asm.new_label();
     let lbl_get_toc = b.asm.new_label();
+    let lbl_search_file = b.asm.new_label();
     let lbl_sync = b.asm.new_label();
     let lbl_disk_type = b.asm.new_label();
     let lbl_disk_ready = b.asm.new_label();
@@ -724,6 +726,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
         (0x07, lbl_seek),
         (0x08, lbl_get_err),
         (0x09, lbl_get_toc),
+        (0x0A, lbl_search_file),
         (0x0B, lbl_sync),
         (0x0C, lbl_disk_type),
         (0x0D, lbl_disk_ready),
@@ -780,59 +783,123 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.nop();
 
     // 06h sceCdRead($a0 = lbn, $a1 = sectors, $a2 = buff, $a3 = mode_ptr):
-    // Arms IOP DMA ch 3 (CDVD, `1F80_10B0h`) and starts N-cmd `06h` (CD 2048 B)
-    // or `08h` (DVD 2064 B) based on `DISC_TYPE` (`1F40_200Fh`).
+    // Reads `sectors` 2048-byte user sectors via real `ps2-cdvd` N-cmd `06h`
+    // (CD, 2048 B) or `08h` (DVD, 2064 B -> strips 12-byte DVD header + 4-byte
+    // EDC) through IOP DMA ch 3 (`1F80_10B0h`) using `IOP_CDVD_SECTOR_BUF`.
     b.asm.bind(lbl_read);
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::S0, reg::SP, 0);
+    b.asm.sw(reg::S1, reg::SP, 4);
+    b.asm.sw(reg::S2, reg::SP, 8);
+    b.asm.sw(reg::S3, reg::SP, 12);
+    b.asm.sw(reg::S4, reg::SP, 16);
+    b.asm.sw(reg::RA, reg::SP, 20);
+    b.asm.mov(reg::S0, reg::A0); // lbn
+    b.asm.mov(reg::S1, reg::A1); // remaining sectors
+    b.asm.mov(reg::S2, reg::A2); // dst buff
+
+    // Ensure IOP DMA ch 3 (CDVD, DPCR bit 15) is enabled.
+    b.asm.li32(reg::T0, IOP_DMA_DPCR);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T2, 1 << 15);
+    b.asm.or(reg::T1, reg::T1, reg::T2);
+    b.asm.sw(reg::T1, reg::T0, 0);
+
+    // Choose CD (512 words, N-cmd 06h, hdr_off 0) vs DVD (516 words, N-cmd 08h, hdr_off 12).
     b.asm.li32(reg::T0, IOP_CDVD_BASE);
     b.asm.lbu(reg::T1, reg::T0, 0x0B); // DISC_TYPE
     b.asm.addiu(reg::T2, reg::ZERO, 0x14); // PS2_DVD
     let is_cd = b.asm.new_label();
-    let start_rd = b.asm.new_label();
+    let rd_loop = b.asm.new_label();
+    let rd_done = b.asm.new_label();
     b.asm.bne(reg::T1, reg::T2, is_cd);
     b.asm.nop();
-    b.asm.addiu(reg::T3, reg::ZERO, 516); // 2064 / 4 words
-    b.asm.addiu(reg::T4, reg::ZERO, 0x08); // ReadDvd
-    b.asm.beq(reg::ZERO, reg::ZERO, start_rd);
+    b.asm.addiu(reg::S3, reg::ZERO, 516); // 2064 / 4 words
+    b.asm.addiu(reg::S4, reg::ZERO, 0x08); // ReadDvd
+    b.asm.beq(reg::ZERO, reg::ZERO, rd_loop);
     b.asm.nop();
     b.asm.bind(is_cd);
-    b.asm.addiu(reg::T3, reg::ZERO, 512); // 2048 / 4 words
-    b.asm.addiu(reg::T4, reg::ZERO, 0x06); // ReadCd
+    b.asm.addiu(reg::S3, reg::ZERO, 512); // 2048 / 4 words
+    b.asm.addiu(reg::S4, reg::ZERO, 0x06); // ReadCd
 
-    b.asm.bind(start_rd);
-    // Program IOP DMA ch 3 (`IOP_DMA_LO_BASE + 0x30`): MADR, BCR, CHCR (slice mode, FromPeer).
+    b.asm.bind(rd_loop);
+    b.asm.blez(reg::S1, rd_done);
+    b.asm.nop();
+
+    // Arm IOP DMA ch 3 (`IOP_DMA_LO_BASE + 0x30`) for 1 sector into `IOP_CDVD_SECTOR_BUF`.
     b.asm.li32(reg::T5, IOP_DMA_LO_BASE + 0x30);
-    b.asm.li32(reg::T6, 0x001F_FFFF);
-    b.asm.and(reg::T6, reg::A2, reg::T6);
+    b.asm.li32(reg::T6, IOP_CDVD_SECTOR_BUF);
     b.asm.sw(reg::T6, reg::T5, 0x0); // MADR
-    b.asm.sll(reg::T6, reg::A1, 16);
-    b.asm.or(reg::T6, reg::T6, reg::T3); // BCR = (sectors << 16) | block_words
+    b.asm.li32(reg::T6, 1 << 16);
+    b.asm.or(reg::T6, reg::T6, reg::S3); // BCR = (1 << 16) | block_words
     b.asm.sw(reg::T6, reg::T5, 0x4);
     b.asm.li32(reg::T6, 0x0100_0200); // slice mode 1, FromPeer, START=1
     b.asm.sw(reg::T6, reg::T5, 0x8);
 
-    // Push 11 N-command params (`lbn` 4 B LE, `sectors` 4 B LE, 0, 0, 0).
+    // Push 11 N-command params (`lbn` 4 B LE, `sectors = 1` 4 B LE, 0, 0, 0).
+    b.asm.li32(reg::T0, IOP_CDVD_BASE);
     for shift in [0u8, 8, 16, 24] {
         if shift == 0 {
-            b.asm.sb(reg::A0, reg::T0, 0x01);
+            b.asm.sb(reg::S0, reg::T0, 0x01);
         } else {
-            b.asm.srl(reg::T6, reg::A0, shift);
+            b.asm.srl(reg::T6, reg::S0, shift);
             b.asm.sb(reg::T6, reg::T0, 0x01);
         }
     }
-    for shift in [0u8, 8, 16, 24] {
-        if shift == 0 {
-            b.asm.sb(reg::A1, reg::T0, 0x01);
-        } else {
-            b.asm.srl(reg::T6, reg::A1, shift);
-            b.asm.sb(reg::T6, reg::T0, 0x01);
-        }
+    b.asm.addiu(reg::T6, reg::ZERO, 1);
+    b.asm.sb(reg::T6, reg::T0, 0x01);
+    for _ in 0..6 {
+        b.asm.sb(reg::ZERO, reg::T0, 0x01);
     }
-    b.asm.sb(reg::ZERO, reg::T0, 0x01);
-    b.asm.sb(reg::ZERO, reg::T0, 0x01);
-    b.asm.sb(reg::ZERO, reg::T0, 0x01);
-    // Start N-command!
-    b.asm.sb(reg::T4, reg::T0, 0x00);
+    // Start N-command and wait for CDVD BUSY == 0 and DMA ch 3 START == 0.
+    b.asm.sb(reg::S4, reg::T0, 0x00);
+    let rd_wait = b.asm.here();
+    b.asm.lbu(reg::T1, reg::T0, 0x01); // N_STATUS
+    b.asm.lw(reg::T2, reg::T5, 0x08); // D3_CHCR
+    b.asm.nop();
+    b.asm.andi(reg::T1, reg::T1, 0x80);
+    b.asm.bne(reg::T1, reg::ZERO, rd_wait);
+    b.asm.nop();
+    b.asm.lui(reg::T3, 0x0100);
+    b.asm.and(reg::T2, reg::T2, reg::T3);
+    b.asm.bne(reg::T2, reg::ZERO, rd_wait);
+    b.asm.nop();
+
+    // Copy 512 words (2048 B) from `IOP_CDVD_SECTOR_BUF + (12 if DVD else 0)` to `S2`.
+    // Overlap-safe even when `S2 == IOP_CDVD_SECTOR_BUF` because dst <= src.
+    b.asm.li32(reg::T1, IOP_CDVD_SECTOR_BUF);
+    b.asm.addiu(reg::T2, reg::ZERO, 0x08);
+    let cp_no_hdr = b.asm.new_label();
+    b.asm.bne(reg::S4, reg::T2, cp_no_hdr);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::T1, 12);
+    b.asm.bind(cp_no_hdr);
+    b.asm.mov(reg::T2, reg::S2);
+    b.asm.addiu(reg::T3, reg::ZERO, 512);
+    let cp_loop = b.asm.here();
+    b.asm.lw(reg::T4, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 4);
+    b.asm.sw(reg::T4, reg::T2, 0);
+    b.asm.addiu(reg::T2, reg::T2, 4);
+    b.asm.addiu(reg::T3, reg::T3, -1);
+    b.asm.bne(reg::T3, reg::ZERO, cp_loop);
+    b.asm.nop();
+
+    b.asm.addiu(reg::S0, reg::S0, 1);
+    b.asm.addiu(reg::S1, reg::S1, -1);
+    b.asm.addiu(reg::S2, reg::S2, 2048);
+    b.asm.beq(reg::ZERO, reg::ZERO, rd_loop);
+    b.asm.nop();
+
+    b.asm.bind(rd_done);
     b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.lw(reg::S0, reg::SP, 0);
+    b.asm.lw(reg::S1, reg::SP, 4);
+    b.asm.lw(reg::S2, reg::SP, 8);
+    b.asm.lw(reg::S3, reg::SP, 12);
+    b.asm.lw(reg::S4, reg::SP, 16);
+    b.asm.lw(reg::RA, reg::SP, 20);
+    b.asm.addiu(reg::SP, reg::SP, 32);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -874,6 +941,336 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T1, reg::ZERO, 0x09);
     b.asm.sb(reg::T1, reg::T0, 0x00);
     b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 0Ah sceCdSearchFile($a0 = sceCdlFILE* fp_out, $a1 = const char* path) -> 1 / 0:
+    // Walks ECMA-119 (ISO 9660) PVD at LBA 16 and directory records through
+    // real `lbl_read` (`06h sceCdRead`), matching path components case-insensitively
+    // and ignoring optional `;1` version suffixes.
+    b.asm.bind(lbl_search_file);
+    b.asm.addiu(reg::SP, reg::SP, -40);
+    b.asm.sw(reg::S0, reg::SP, 0);
+    b.asm.sw(reg::S1, reg::SP, 4);
+    b.asm.sw(reg::S2, reg::SP, 8);
+    b.asm.sw(reg::S3, reg::SP, 12);
+    b.asm.sw(reg::S4, reg::SP, 16);
+    b.asm.sw(reg::S5, reg::SP, 20);
+    b.asm.sw(reg::S6, reg::SP, 24);
+    b.asm.sw(reg::S7, reg::SP, 28);
+    b.asm.sw(reg::RA, reg::SP, 32);
+    b.asm.mov(reg::S0, reg::A0); // fp_out
+    b.asm.mov(reg::S1, reg::A1); // path cursor
+
+    let sf_fail = b.asm.new_label();
+    let sf_ret = b.asm.new_label();
+
+    // 1. Read PVD at LBA 16 into `IOP_CDVD_SECTOR_BUF`.
+    b.asm.addiu(reg::A0, reg::ZERO, 16);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(lbl_read);
+    b.asm.nop();
+
+    // Verify PVD type == 1 and read Root Directory Extent LBA (+158) & Data Length (+166).
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.lbu(reg::T1, reg::T0, 0);
+    b.asm.addiu(reg::T2, reg::ZERO, 1);
+    b.asm.bne(reg::T1, reg::T2, sf_fail);
+    b.asm.nop();
+
+    // S2 = cur_dir_lba (u32 LE at +158)
+    b.asm.lbu(reg::T1, reg::T0, 158);
+    b.asm.lbu(reg::T2, reg::T0, 159);
+    b.asm.lbu(reg::T3, reg::T0, 160);
+    b.asm.lbu(reg::T4, reg::T0, 161);
+    b.asm.nop();
+    b.asm.sll(reg::T2, reg::T2, 8);
+    b.asm.sll(reg::T3, reg::T3, 16);
+    b.asm.sll(reg::T4, reg::T4, 24);
+    b.asm.or(reg::S2, reg::T1, reg::T2);
+    b.asm.or(reg::S2, reg::S2, reg::T3);
+    b.asm.or(reg::S2, reg::S2, reg::T4);
+
+    // S3 = cur_dir_size (u32 LE at +166)
+    b.asm.lbu(reg::T1, reg::T0, 166);
+    b.asm.lbu(reg::T2, reg::T0, 167);
+    b.asm.lbu(reg::T3, reg::T0, 168);
+    b.asm.lbu(reg::T4, reg::T0, 169);
+    b.asm.nop();
+    b.asm.sll(reg::T2, reg::T2, 8);
+    b.asm.sll(reg::T3, reg::T3, 16);
+    b.asm.sll(reg::T4, reg::T4, 24);
+    b.asm.or(reg::S3, reg::T1, reg::T2);
+    b.asm.or(reg::S3, reg::S3, reg::T3);
+    b.asm.or(reg::S3, reg::S3, reg::T4);
+
+    // 2. Skip optional device prefix (`cdrom0:`) if ':' appears before '\\' / '/' / '\0'.
+    b.asm.mov(reg::T0, reg::S1);
+    let sf_colon_done = b.asm.new_label();
+    let sf_colon_loop = b.asm.here();
+    b.asm.lbu(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.beq(reg::T1, reg::ZERO, sf_colon_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'\\' as i16);
+    b.asm.beq(reg::T1, reg::T2, sf_colon_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'/' as i16);
+    b.asm.beq(reg::T1, reg::T2, sf_colon_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b':' as i16);
+    let sf_colon_next = b.asm.new_label();
+    b.asm.bne(reg::T1, reg::T2, sf_colon_next);
+    b.asm.nop();
+    b.asm.addiu(reg::S1, reg::T0, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_colon_done);
+    b.asm.nop();
+    b.asm.bind(sf_colon_next);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_colon_loop);
+    b.asm.nop();
+    b.asm.bind(sf_colon_done);
+
+    // 3. Component walk loop.
+    let sf_comp_loop = b.asm.here();
+    // Skip any leading '\\' or '/'.
+    let sf_skip_sep_done = b.asm.new_label();
+    let sf_skip_sep = b.asm.here();
+    b.asm.lbu(reg::T1, reg::S1, 0);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'\\' as i16);
+    let sf_adv_sep = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::T2, sf_adv_sep);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'/' as i16);
+    b.asm.bne(reg::T1, reg::T2, sf_skip_sep_done);
+    b.asm.nop();
+    b.asm.bind(sf_adv_sep);
+    b.asm.addiu(reg::S1, reg::S1, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_skip_sep);
+    b.asm.nop();
+    b.asm.bind(sf_skip_sep_done);
+
+    // Measure component length S4 (stopping at '\\', '/', ';', or '\0') and set
+    // S5 = next cursor after separator (0 if final component).
+    b.asm.mov(reg::T0, reg::S1);
+    let sf_len_done = b.asm.new_label();
+    let sf_len_loop = b.asm.here();
+    b.asm.lbu(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.beq(reg::T1, reg::ZERO, sf_len_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'\\' as i16);
+    b.asm.beq(reg::T1, reg::T2, sf_len_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'/' as i16);
+    b.asm.beq(reg::T1, reg::T2, sf_len_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b';' as i16);
+    b.asm.beq(reg::T1, reg::T2, sf_len_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_len_loop);
+    b.asm.nop();
+    b.asm.bind(sf_len_done);
+    b.asm.subu(reg::S4, reg::T0, reg::S1); // comp_len
+    b.asm.beq(reg::S4, reg::ZERO, sf_fail);
+    b.asm.nop();
+
+    // S5 = T0 if *T0 is '\\' or '/', else 0 (final component).
+    b.asm.mov(reg::S5, reg::ZERO);
+    b.asm.addiu(reg::T2, reg::ZERO, b'\\' as i16);
+    let sf_is_dir = b.asm.new_label();
+    let sf_set_next_done = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::T2, sf_is_dir);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'/' as i16);
+    b.asm.bne(reg::T1, reg::T2, sf_set_next_done);
+    b.asm.nop();
+    b.asm.bind(sf_is_dir);
+    b.asm.mov(reg::S5, reg::T0);
+    b.asm.bind(sf_set_next_done);
+
+    // 4. Scan sectors of current directory (`S6 = dir_lba`, `S7 = rem_bytes`).
+    b.asm.mov(reg::S6, reg::S2);
+    b.asm.mov(reg::S7, reg::S3);
+    let sf_sec_loop = b.asm.here();
+    b.asm.blez(reg::S7, sf_fail);
+    b.asm.nop();
+
+    b.asm.mov(reg::A0, reg::S6);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(lbl_read);
+    b.asm.nop();
+
+    // Walk directory records in `IOP_CDVD_SECTOR_BUF` (`T0 = rec_ptr`, `T8 = sec_end`).
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.addiu(reg::T8, reg::T0, 2048);
+    let sf_next_sec = b.asm.new_label();
+    let sf_rec_loop = b.asm.here();
+    b.asm.sltu(reg::T1, reg::T0, reg::T8);
+    b.asm.beq(reg::T1, reg::ZERO, sf_next_sec);
+    b.asm.nop();
+    b.asm.lbu(reg::T9, reg::T0, 0); // rec_len
+    b.asm.nop();
+    b.asm.beq(reg::T9, reg::ZERO, sf_next_sec);
+    b.asm.nop();
+
+    // Effective record name length = bytes before ';' in rec[33..33+name_len].
+    b.asm.lbu(reg::T1, reg::T0, 32); // raw name_len
+    b.asm.addiu(reg::T2, reg::T0, 33); // rec_name_ptr
+    b.asm.mov(reg::T3, reg::ZERO); // effective len
+    let sf_rlen_done = b.asm.new_label();
+    let sf_rlen_loop = b.asm.here();
+    b.asm.beq(reg::T3, reg::T1, sf_rlen_done);
+    b.asm.nop();
+    b.asm.addu(reg::T4, reg::T2, reg::T3);
+    b.asm.lbu(reg::T5, reg::T4, 0);
+    b.asm.addiu(reg::T6, reg::ZERO, b';' as i16);
+    b.asm.beq(reg::T5, reg::T6, sf_rlen_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T3, reg::T3, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_rlen_loop);
+    b.asm.nop();
+    b.asm.bind(sf_rlen_done);
+
+    // Strip trailing '.' if ISO9660 name ended with '.' (no extension).
+    let sf_rec_next = b.asm.new_label();
+    b.asm.bne(reg::T3, reg::S4, sf_rec_next);
+    b.asm.nop();
+
+    // Case-insensitive byte comparison of `T3` bytes between `S1` and `T2`.
+    b.asm.mov(reg::T4, reg::ZERO);
+    let sf_cmp_match = b.asm.new_label();
+    let sf_cmp_loop = b.asm.here();
+    b.asm.beq(reg::T4, reg::S4, sf_cmp_match);
+    b.asm.nop();
+    b.asm.addu(reg::T5, reg::S1, reg::T4);
+    b.asm.lbu(reg::T5, reg::T5, 0);
+    b.asm.addu(reg::T6, reg::T2, reg::T4);
+    b.asm.lbu(reg::T6, reg::T6, 0);
+    b.asm.nop();
+    // Uppercase T5 if 'a'..='z'
+    let sf_u1 = b.asm.new_label();
+    b.asm.sltiu(reg::T7, reg::T5, b'a' as i16);
+    b.asm.bne(reg::T7, reg::ZERO, sf_u1);
+    b.asm.nop();
+    b.asm.sltiu(reg::T7, reg::T5, (b'z' + 1) as i16);
+    b.asm.beq(reg::T7, reg::ZERO, sf_u1);
+    b.asm.nop();
+    b.asm.addiu(reg::T5, reg::T5, -32);
+    b.asm.bind(sf_u1);
+    // Uppercase T6 if 'a'..='z'
+    let sf_u2 = b.asm.new_label();
+    b.asm.sltiu(reg::T7, reg::T6, b'a' as i16);
+    b.asm.bne(reg::T7, reg::ZERO, sf_u2);
+    b.asm.nop();
+    b.asm.sltiu(reg::T7, reg::T6, (b'z' + 1) as i16);
+    b.asm.beq(reg::T7, reg::ZERO, sf_u2);
+    b.asm.nop();
+    b.asm.addiu(reg::T6, reg::T6, -32);
+    b.asm.bind(sf_u2);
+    b.asm.bne(reg::T5, reg::T6, sf_rec_next);
+    b.asm.nop();
+    b.asm.addiu(reg::T4, reg::T4, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_cmp_loop);
+    b.asm.nop();
+
+    // Match! Extract extent_lba (u32 LE at rec+2) into S2 and data_len (u32 LE at rec+10) into S3.
+    b.asm.bind(sf_cmp_match);
+    b.asm.lbu(reg::T1, reg::T0, 2);
+    b.asm.lbu(reg::T2, reg::T0, 3);
+    b.asm.lbu(reg::T3, reg::T0, 4);
+    b.asm.lbu(reg::T4, reg::T0, 5);
+    b.asm.nop();
+    b.asm.sll(reg::T2, reg::T2, 8);
+    b.asm.sll(reg::T3, reg::T3, 16);
+    b.asm.sll(reg::T4, reg::T4, 24);
+    b.asm.or(reg::S2, reg::T1, reg::T2);
+    b.asm.or(reg::S2, reg::S2, reg::T3);
+    b.asm.or(reg::S2, reg::S2, reg::T4);
+
+    b.asm.lbu(reg::T1, reg::T0, 10);
+    b.asm.lbu(reg::T2, reg::T0, 11);
+    b.asm.lbu(reg::T3, reg::T0, 12);
+    b.asm.lbu(reg::T4, reg::T0, 13);
+    b.asm.nop();
+    b.asm.sll(reg::T2, reg::T2, 8);
+    b.asm.sll(reg::T3, reg::T3, 16);
+    b.asm.sll(reg::T4, reg::T4, 24);
+    b.asm.or(reg::S3, reg::T1, reg::T2);
+    b.asm.or(reg::S3, reg::S3, reg::T3);
+    b.asm.or(reg::S3, reg::S3, reg::T4);
+
+    // If S5 != 0, descend into subdirectory (`S1 = S5`, continue component loop).
+    let sf_found_file = b.asm.new_label();
+    b.asm.beq(reg::S5, reg::ZERO, sf_found_file);
+    b.asm.nop();
+    b.asm.mov(reg::S1, reg::S5);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_comp_loop);
+    b.asm.nop();
+
+    // Final component matched! Populate `sceCdlFILE` at `S0`:
+    // `+0: lsn`, `+4: size`, `+8..+24: name[16]`, `+24..+32: date[8]`.
+    b.asm.bind(sf_found_file);
+    b.asm.sw(reg::S2, reg::S0, 0);
+    b.asm.sw(reg::S3, reg::S0, 4);
+    // Copy up to 15 bytes of raw ISO name + NUL into `S0 + 8`.
+    b.asm.lbu(reg::T1, reg::T0, 32);
+    b.asm.addiu(reg::T2, reg::T0, 33);
+    b.asm.addiu(reg::T3, reg::S0, 8);
+    b.asm.mov(reg::T4, reg::ZERO);
+    let sf_ncopy_done = b.asm.new_label();
+    let sf_ncopy = b.asm.here();
+    b.asm.sltiu(reg::T5, reg::T4, 15);
+    b.asm.beq(reg::T5, reg::ZERO, sf_ncopy_done);
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::T1, sf_ncopy_done);
+    b.asm.nop();
+    b.asm.lbu(reg::T5, reg::T2, 0);
+    b.asm.addiu(reg::T2, reg::T2, 1);
+    b.asm.sb(reg::T5, reg::T3, 0);
+    b.asm.addiu(reg::T3, reg::T3, 1);
+    b.asm.addiu(reg::T4, reg::T4, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_ncopy);
+    b.asm.nop();
+    b.asm.bind(sf_ncopy_done);
+    b.asm.sb(reg::ZERO, reg::T3, 0);
+    b.asm.sw(reg::ZERO, reg::S0, 24);
+    b.asm.sw(reg::ZERO, reg::S0, 28);
+    b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_ret);
+    b.asm.nop();
+
+    b.asm.bind(sf_rec_next);
+    b.asm.addu(reg::T0, reg::T0, reg::T9);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_rec_loop);
+    b.asm.nop();
+
+    b.asm.bind(sf_next_sec);
+    b.asm.addiu(reg::S6, reg::S6, 1);
+    b.asm.addiu(reg::S7, reg::S7, -2048);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_sec_loop);
+    b.asm.nop();
+
+    b.asm.bind(sf_fail);
+    b.asm.mov(reg::V0, reg::ZERO);
+
+    b.asm.bind(sf_ret);
+    b.asm.lw(reg::S0, reg::SP, 0);
+    b.asm.lw(reg::S1, reg::SP, 4);
+    b.asm.lw(reg::S2, reg::SP, 8);
+    b.asm.lw(reg::S3, reg::SP, 12);
+    b.asm.lw(reg::S4, reg::SP, 16);
+    b.asm.lw(reg::S5, reg::SP, 20);
+    b.asm.lw(reg::S6, reg::SP, 24);
+    b.asm.lw(reg::S7, reg::SP, 28);
+    b.asm.lw(reg::RA, reg::SP, 32);
+    b.asm.addiu(reg::SP, reg::SP, 40);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -1023,26 +1420,33 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let imp_alloc = sm_stubs[0];
     let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11]);
     let imp_reg_rpc = sc_stubs[0];
+    let sif_stubs = b.emit_import_table(EXPORT_NAME_SIFMAN, 0x0101, &[0x07]);
+    let imp_sif_set_dma = sif_stubs[0];
     let cd_stubs = b.emit_import_table(
         EXPORT_NAME_CDVDMAN,
         0x0101,
-        &[0x04, 0x05, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D],
+        &[0x04, 0x05, 0x06, 0x07, 0x0A, 0x0B, 0x0C, 0x0D, 0x0F, 0x1C, 0x1D],
     );
     let imp_cd_init = cd_stubs[0];
     let imp_cd_standby = cd_stubs[1];
-    let imp_cd_sync = cd_stubs[2];
-    let imp_cd_type = cd_stubs[3];
-    let imp_cd_ready = cd_stubs[4];
-    let imp_cd_status = cd_stubs[5];
-    let imp_cd_scmd = cd_stubs[6];
+    let imp_cd_read = cd_stubs[2];
+    let imp_cd_seek = cd_stubs[3];
+    let imp_cd_search = cd_stubs[4];
+    let imp_cd_sync = cd_stubs[5];
+    let imp_cd_type = cd_stubs[6];
+    let imp_cd_ready = cd_stubs[7];
+    let imp_cd_stop = cd_stubs[8];
+    let imp_cd_status = cd_stubs[9];
+    let imp_cd_scmd = cd_stubs[10];
 
-    // 00h _start: allocate 1280 B (5 x 256 B slots) and register all 5 servers.
+    // 00h _start: allocate 3200 B (5 x 640 B slots: 128 B struct + 512 B RPC
+    // buffer each so 292-byte CdSearchFile packets fit cleanly) and register all 5 servers.
     b.asm.bind(lbl_start);
     b.asm.addiu(reg::SP, reg::SP, -40);
     b.asm.sw(reg::S0, reg::SP, 32);
     b.asm.sw(reg::RA, reg::SP, 36);
     b.asm.mov(reg::A0, reg::ZERO);
-    b.asm.addiu(reg::A1, reg::ZERO, 1280);
+    b.asm.addiu(reg::A1, reg::ZERO, 3200);
     b.asm.mov(reg::A2, reg::ZERO);
     b.jal_reloc(imp_alloc);
     b.asm.nop();
@@ -1061,11 +1465,11 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     .into_iter()
     .enumerate()
     {
-        let off = (idx * 256) as i16;
+        let off = (idx * 640) as i16;
         b.asm.addiu(reg::A0, reg::S0, off); // sd (+0..+72)
         b.asm.li32(reg::A1, sid);
         b.la_reloc(reg::A2, handler);
-        b.asm.addiu(reg::A3, reg::S0, off + 128); // 128 B RPC buffer
+        b.asm.addiu(reg::A3, reg::S0, off + 128); // 512 B RPC buffer
         b.asm.sw(reg::ZERO, reg::SP, 16);
         b.asm.sw(reg::ZERO, reg::SP, 20);
         b.asm.sw(reg::ZERO, reg::SP, 24);
@@ -1207,30 +1611,126 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 80000595h CdNCmd RPC: provisional standby + sync.
+    // 80000595h CdNCmd RPC: dispatches `fno = 0x01` (`sceCdRead` -> CDVDMAN
+    // 06h -> SIFMAN 07h DMA to EE RAM), `0x05` (`sceCdSeek`), `0x06` (`Standby`),
+    // `0x07` (`Stop`), and other N-commands.
     b.asm.bind(lbl_rpc_ncmd);
-    b.asm.addiu(reg::SP, reg::SP, -16);
-    b.asm.sw(reg::S0, reg::SP, 0);
-    b.asm.sw(reg::RA, reg::SP, 4);
-    b.asm.mov(reg::S0, reg::A1);
+    b.asm.addiu(reg::SP, reg::SP, -48);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::S1, reg::SP, 20);
+    b.asm.sw(reg::S2, reg::SP, 24);
+    b.asm.sw(reg::S3, reg::SP, 28);
+    b.asm.sw(reg::RA, reg::SP, 32);
+    b.asm.mov(reg::S0, reg::A1); // buf
+    let ncmd_try_05 = b.asm.new_label();
+    let ncmd_try_06 = b.asm.new_label();
+    let ncmd_try_07 = b.asm.new_label();
+    let ncmd_ok1 = b.asm.new_label();
+    let ncmd_ret = b.asm.new_label();
+
+    // fno = 0x01: sceCdRead `{ lbn (+0), sectors (+4), ee_buf (+8), ... }`.
+    b.asm.addiu(reg::T0, reg::ZERO, 0x01);
+    b.asm.bne(reg::A0, reg::T0, ncmd_try_05);
+    b.asm.nop();
+    b.asm.lw(reg::S1, reg::S0, 0); // lbn
+    b.asm.lw(reg::S2, reg::S0, 4); // sectors
+    b.asm.lw(reg::S3, reg::S0, 8); // ee_buf
+    b.asm.nop();
+    let nrd_loop = b.asm.here();
+    b.asm.blez(reg::S2, ncmd_ok1);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(imp_cd_read);
+    b.asm.nop();
+    // Build SifDmaTransfer at SP+0..+16: { src=IOP_CDVD_SECTOR_BUF, dest=ee_buf, size=2048, attr=0 }.
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.sw(reg::T0, reg::SP, 0);
+    b.asm.sw(reg::S3, reg::SP, 4);
+    b.asm.addiu(reg::T0, reg::ZERO, 2048);
+    b.asm.sw(reg::T0, reg::SP, 8);
+    b.asm.sw(reg::ZERO, reg::SP, 12);
+    b.asm.mov(reg::A0, reg::SP);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+    b.asm.addiu(reg::S1, reg::S1, 1);
+    b.asm.addiu(reg::S2, reg::S2, -1);
+    b.asm.addiu(reg::S3, reg::S3, 2048);
+    b.asm.beq(reg::ZERO, reg::ZERO, nrd_loop);
+    b.asm.nop();
+
+    // fno = 0x05: sceCdSeek(buf[0]) + sync.
+    b.asm.bind(ncmd_try_05);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x05);
+    b.asm.bne(reg::A0, reg::T0, ncmd_try_06);
+    b.asm.nop();
+    b.asm.lw(reg::A0, reg::S0, 0);
+    b.asm.nop();
+    b.jal_reloc(imp_cd_seek);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.jal_reloc(imp_cd_sync);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, ncmd_ok1);
+    b.asm.nop();
+
+    // fno = 0x06: sceCdStandby + sync.
+    b.asm.bind(ncmd_try_06);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x06);
+    b.asm.bne(reg::A0, reg::T0, ncmd_try_07);
+    b.asm.nop();
     b.jal_reloc(imp_cd_standby);
     b.asm.nop();
     b.asm.mov(reg::A0, reg::ZERO);
     b.jal_reloc(imp_cd_sync);
     b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, ncmd_ok1);
+    b.asm.nop();
+
+    // fno = 0x07: sceCdStop + sync.
+    b.asm.bind(ncmd_try_07);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x07);
+    b.asm.bne(reg::A0, reg::T0, ncmd_ok1);
+    b.asm.nop();
+    b.jal_reloc(imp_cd_stop);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.jal_reloc(imp_cd_sync);
+    b.asm.nop();
+
+    b.asm.bind(ncmd_ok1);
     b.asm.addiu(reg::T0, reg::ZERO, 1);
     b.asm.sw(reg::T0, reg::S0, 0);
+
+    b.asm.bind(ncmd_ret);
+    b.asm.mov(reg::V0, reg::S0);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::S1, reg::SP, 20);
+    b.asm.lw(reg::S2, reg::SP, 24);
+    b.asm.lw(reg::S3, reg::SP, 28);
+    b.asm.lw(reg::RA, reg::SP, 32);
+    b.asm.addiu(reg::SP, reg::SP, 48);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 80000597h CdSearchFile RPC: `{ sceCdlFILE (+0..32), result (+32), path[256] (+36) }`.
+    b.asm.bind(lbl_rpc_search);
+    b.asm.addiu(reg::SP, reg::SP, -16);
+    b.asm.sw(reg::S0, reg::SP, 0);
+    b.asm.sw(reg::RA, reg::SP, 4);
+    b.asm.mov(reg::S0, reg::A1);
+    b.asm.mov(reg::A0, reg::S0); // fp_out at +0
+    b.asm.addiu(reg::A1, reg::S0, 36); // path at +0x24
+    b.jal_reloc(imp_cd_search);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 32); // status at +0x20 (1 found, 0 not found)
     b.asm.mov(reg::V0, reg::S0);
     b.asm.lw(reg::S0, reg::SP, 0);
     b.asm.lw(reg::RA, reg::SP, 4);
     b.asm.addiu(reg::SP, reg::SP, 16);
-    b.asm.jr(reg::RA);
-    b.asm.nop();
-
-    // 80000597h CdSearchFile RPC: placeholder returning 0 (not known).
-    b.asm.bind(lbl_rpc_search);
-    b.asm.sw(reg::ZERO, reg::A1, 0);
-    b.asm.mov(reg::V0, reg::A1);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
