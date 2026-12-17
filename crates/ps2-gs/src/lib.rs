@@ -46,9 +46,32 @@ pub const VERSION: u32 = 1;
 /// `GS_CSR` bit 0 (`SIGNAL`): set on internal `SIGNAL` (`60h`) write, cleared
 /// by writing `1` (`ps2autotests` `97469ff`, `gs/signal.elf`).
 pub const CSR_SIGNAL: u64 = 1 << 0;
+/// `GS_CSR` bit 1 (`FINISH`): set on internal `FINISH` (`61h`) write, cleared
+/// by writing `1`.
+pub const CSR_FINISH: u64 = 1 << 1;
+/// `GS_CSR` bit 2 (`HSINT`): HSync event bit, cleared by writing `1`.
+pub const CSR_HSINT: u64 = 1 << 2;
+/// `GS_CSR` bit 3 (`VSINT`): VSync event bit, set on VBlank start and cleared
+/// by writing `1`.
+pub const CSR_VSINT: u64 = 1 << 3;
+/// `GS_CSR` bit 4 (`EDWINT`): rectangular write termination event, W1C.
+pub const CSR_EDWINT: u64 = 1 << 4;
+/// Mask of write-1-to-clear event status bits in `GS_CSR`.
+const CSR_W1C_MASK: u64 = CSR_SIGNAL | CSR_FINISH | CSR_HSINT | CSR_VSINT | CSR_EDWINT;
+/// `GS_CSR` bit 9 (`RESET`): write `1` to reset GS drawing/transfer pipelines.
+pub const CSR_RESET: u64 = 1 << 9;
+/// `GS_CSR` bit 13 (`FIELD`): currently displayed field (`0` = even, `1` = odd).
+pub const CSR_FIELD: u64 = 1 << 13;
+/// `GS_CSR` bits 15:14 (`FIFO`): `01b` = GIF/GS FIFO empty.
+pub const CSR_FIFO_EMPTY: u64 = 1 << 14;
+/// Read-only GS identification (`ID = 0x55`, `REV = 0x1B`) in `GS_CSR[31:16]`.
+const CSR_REV_ID: u64 = (0x55u64 << 24) | (0x1Bu64 << 16);
 /// `GS_IMR` bit 8 (`SIGMSK`): when `0`, a `SIGNAL` event raises `EeIrq::Gs`;
-/// when `1`, it is masked (provisional; other `IMR` bits await tests).
+/// when `1`, it is masked.
 pub const IMR_SIGMSK: u64 = 1 << 8;
+/// `GS_IMR` bit 9 (`FINISHMSK`): when `0`, a `FINISH` event raises `EeIrq::Gs`;
+/// when `1`, it is masked.
+pub const IMR_FINISHMSK: u64 = 1 << 9;
 
 /// A privileged register, in the order of their offsets (ps2tek, "I/O Maps").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -469,6 +492,7 @@ impl Gs {
     }
 
     fn raise_vblank_start(&mut self) {
+        self.privileged[Privileged::Csr as usize] |= CSR_VSINT;
         let mut ee = Lines(self.ee_irqs);
         ee.raise_ee(EeIrq::VblankStart);
         self.ee_irqs = ee.0;
@@ -488,6 +512,13 @@ impl Gs {
 
     fn read_priv64(&self, offset: u32) -> u64 {
         match Privileged::from_offset(offset) {
+            Some(Privileged::Csr) => {
+                // `ps2-gs` drains GIF register/image writes synchronously, so
+                // the GS FIFO is always reported empty (`01b` in bits 15:14).
+                let latched = self.privileged[Privileged::Csr as usize] & CSR_W1C_MASK;
+                let field = if self.odd_field { CSR_FIELD } else { 0 };
+                latched | field | CSR_FIFO_EMPTY | CSR_REV_ID
+            }
             Some(r) => self.privileged[r as usize],
             None => 0,
         }
@@ -501,12 +532,17 @@ impl Gs {
         let old = self.privileged[idx];
         match r {
             Privileged::Csr => {
-                // `CSR[SIGNAL]` (bit 0) is write-1-to-clear (`ps2autotests`
-                // `97469ff`, `gs/signal.elf`).
-                let w1c = CSR_SIGNAL & byte_mask;
-                let after_clear = old & !(written & w1c);
-                let non_w1c = byte_mask & !CSR_SIGNAL;
-                self.privileged[idx] = (after_clear & !non_w1c) | (written & non_w1c);
+                if (written & byte_mask & CSR_RESET) != 0 {
+                    self.vtx_count = 0;
+                    self.transfer = TransferState::default();
+                    self.privileged[idx] = 0;
+                } else {
+                    // Event status bits (`SIGNAL`, `FINISH`, `HSINT`, `VSINT`,
+                    // `EDWINT`) are write-1-to-clear; action/status bits are
+                    // write-only or read-only.
+                    let w1c = CSR_W1C_MASK & byte_mask;
+                    self.privileged[idx] = (old & CSR_W1C_MASK) & !(written & w1c);
+                }
             }
             _ => {
                 self.privileged[idx] = (old & !byte_mask) | (written & byte_mask);
@@ -616,7 +652,15 @@ impl GsInput for Gs {
                     self.ee_irqs = ee.0;
                 }
             }
-            reg::FINISH => self.finish_reg = value,
+            reg::FINISH => {
+                self.finish_reg = value;
+                self.privileged[Privileged::Csr as usize] |= CSR_FINISH;
+                if (self.privileged[Privileged::Imr as usize] & IMR_FINISHMSK) == 0 {
+                    let mut ee = Lines(self.ee_irqs);
+                    ee.raise_ee(EeIrq::Gs);
+                    self.ee_irqs = ee.0;
+                }
+            }
             reg::LABEL => {
                 // `ps2autotests` (`97469ff`, `gs/label.elf`): masked update of
                 // `SIGLBLID[63:32]` using `lbl = value[31:0]` and `mask = value[63:32]`.
@@ -1362,5 +1406,43 @@ mod tests {
         loaded.state_section(&mut load_io);
         assert_eq!(load_io.failed(), None);
         assert_eq!(loaded, gs);
+    }
+
+    #[test]
+    fn csr_reports_fifo_empty_field_toggle_vsint_and_finish() {
+        let mut gs = Gs::new();
+        let csr0 = gs.read64(Privileged::Csr.offset(), 0).0;
+        assert_eq!(csr0 & 0xC000, CSR_FIFO_EMPTY);
+        assert_eq!(csr0 & CSR_FIELD, 0);
+        assert_eq!(csr0 & CSR_VSINT, 0);
+
+        // FINISH raises CSR[FINISH] and EeIrq::Gs unless IMR[FINISHMSK] is set.
+        gs.write_reg(reg::FINISH, 1, 5);
+        assert_ne!(gs.read64(Privileged::Csr.offset(), 6).0 & CSR_FINISH, 0);
+        assert_eq!(gs.take_ee_irqs(), 1 << (EeIrq::Gs as u32));
+        gs.write64(Privileged::Csr.offset(), CSR_FINISH, 7);
+        assert_eq!(gs.read64(Privileged::Csr.offset(), 8).0 & CSR_FINISH, 0);
+
+        gs.write64(Privileged::Imr.offset(), IMR_FINISHMSK, 9);
+        gs.write_reg(reg::FINISH, 1, 10);
+        assert_ne!(gs.read64(Privileged::Csr.offset(), 11).0 & CSR_FINISH, 0);
+        assert_eq!(gs.take_ee_irqs(), 0);
+
+        // VBlank start sets VSINT; VBlank end toggles FIELD.
+        let timing = VideoTiming::NTSC;
+        gs.catch_up(timing.vblank_start_cycle());
+        assert_ne!(gs.read64(Privileged::Csr.offset(), timing.vblank_start_cycle()).0 & CSR_VSINT, 0);
+        gs.write64(Privileged::Csr.offset(), CSR_VSINT, timing.vblank_start_cycle());
+        assert_eq!(gs.read64(Privileged::Csr.offset(), timing.vblank_start_cycle()).0 & CSR_VSINT, 0);
+
+        gs.catch_up(timing.frame_cycles());
+        assert_ne!(gs.read64(Privileged::Csr.offset(), timing.frame_cycles()).0 & CSR_FIELD, 0);
+
+        // CSR[RESET] clears latched events without leaving bit 9 stuck on readback.
+        gs.write64(Privileged::Csr.offset(), CSR_RESET, timing.frame_cycles());
+        let after_reset = gs.read64(Privileged::Csr.offset(), timing.frame_cycles()).0;
+        assert_eq!(after_reset & CSR_W1C_MASK, 0);
+        assert_eq!(after_reset & CSR_RESET, 0);
+        assert_eq!(after_reset & 0xC000, CSR_FIFO_EMPTY);
     }
 }
