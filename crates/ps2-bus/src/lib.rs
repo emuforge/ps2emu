@@ -84,6 +84,19 @@ pub const KPUTCHAR_CAP: usize = 4096;
 /// wait costs await timing tests (`ps2-ee` models cache-miss fills separately).
 const ACCESS_COST: Cost = 0;
 
+/// Non-serialized cached boolean ignored by structural equality checks.
+#[derive(Clone, Copy, Debug, Default)]
+struct CachedBool(bool);
+
+impl PartialEq for CachedBool {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedBool {}
+
 /// The bus and what it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bus {
@@ -122,6 +135,9 @@ pub struct Bus {
     kputchar_buf: [u8; KPUTCHAR_CAP],
     /// Number of valid bytes in `kputchar_buf`.
     kputchar_len: u16,
+    /// Cached result of `dmac.enabled() && dmac::has_runnable_channel(...)` so
+    /// hot main RAM accesses and `next_event()` avoid scanning all 10 channels.
+    dma_runnable_cached: CachedBool,
 }
 
 impl Default for Bus {
@@ -144,6 +160,7 @@ impl Default for Bus {
             rom: Arc::from(Vec::new()),
             kputchar_buf: [0; KPUTCHAR_CAP],
             kputchar_len: 0,
+            dma_runnable_cached: CachedBool(false),
         }
     }
 }
@@ -165,7 +182,7 @@ state_struct!(
         rdram_init,
         rdram_devid,
     }
-    skip { rom, kputchar_buf, kputchar_len }
+    skip { rom, kputchar_buf, kputchar_len, dma_runnable_cached }
 );
 
 impl Bus {
@@ -202,6 +219,7 @@ impl Bus {
         self.rdram_devid = [0; 2];
         self.kputchar_buf.fill(0);
         self.kputchar_len = 0;
+        self.dma_runnable_cached = CachedBool(false);
     }
 
     /// Copies BIOS ROM bytes into a new read-only 4 MB `Arc<[u8]>` buffer
@@ -250,6 +268,7 @@ impl Bus {
     pub fn clear_kputchar(&mut self) {
         self.kputchar_buf.fill(0);
         self.kputchar_len = 0;
+        self.dma_runnable_cached = CachedBool(false);
     }
 
     /// Saves or loads the bus's section, reading both v1 (defaulting Direct
@@ -279,6 +298,7 @@ impl Bus {
             }
             if io.loading() && io.failed().is_none() {
                 self.clear_kputchar();
+                self.refresh_dma_runnable_cache();
                 if self.ram.len() != RAM_LEN {
                     io.fail(format!("EBUS ram length {} is not {RAM_LEN}", self.ram.len()));
                 } else if self.scratchpad.len() != SCRATCHPAD_LEN {
@@ -315,12 +335,21 @@ impl Bus {
         self.dmac.enabled() && self.channels.iter().any(Channel::active)
     }
 
+    /// Recomputes the cached `dma_runnable_cached` flag from `dmac` and `channels`.
+    #[inline]
+    pub fn refresh_dma_runnable_cache(&mut self) {
+        self.dma_runnable_cached = CachedBool(
+            self.dmac.enabled() && dmac::has_runnable_channel(&self.dmac, &self.channels),
+        );
+    }
+
     /// Whether the DMAC is enabled and at least one channel is currently
     /// runnable (active, permitted by `D_PCR`, and not stalled on `dreq` or
     /// MFIFO empty).
+    #[inline]
     #[must_use]
-    pub fn any_dma_runnable(&self) -> bool {
-        self.dmac.enabled() && dmac::has_runnable_channel(&self.dmac, &self.channels)
+    pub const fn any_dma_runnable(&self) -> bool {
+        self.dma_runnable_cached.0
     }
 
     /// Clears `waiting_dreq` on `ch` at `now` so the DMAC will re-query its
@@ -332,6 +361,7 @@ impl Bus {
             self.catch_up_with_peers(now, peers);
         }
         dmac::wake_channel(&mut self.channels, ch);
+        self.refresh_dma_runnable_cache();
     }
 
     /// Re-queries `dreq(now)` for every active external channel waiting on its
@@ -347,7 +377,11 @@ impl Bus {
         if now > self.at {
             self.catch_up_with_peers(now, peers);
         }
-        dmac::wake_channel_mask(&mut self.channels, ready)
+        let woke = dmac::wake_channel_mask(&mut self.channels, ready);
+        if woke {
+            self.refresh_dma_runnable_cache();
+        }
+        woke
     }
 
     /// Raises one EE interrupt line at `now`, latching `T0_HOLD` and `T1_HOLD`
@@ -405,15 +439,18 @@ impl Bus {
                 self.timers[0].latch_hold();
                 self.timers[1].latch_hold();
             }
-            dmac::advance(
-                &mut self.dmac,
-                &mut self.channels,
-                &mut self.ram,
-                &mut self.scratchpad,
-                from,
-                to,
-                peers,
-            );
+            if self.dma_runnable_cached.0 {
+                dmac::advance(
+                    &mut self.dmac,
+                    &mut self.channels,
+                    &mut self.ram,
+                    &mut self.scratchpad,
+                    from,
+                    to,
+                    peers,
+                );
+                self.refresh_dma_runnable_cache();
+            }
             self.at = to;
         } else if sbus_pending {
             self.timers[0].latch_hold();
@@ -627,6 +664,7 @@ impl Bus {
                         (old & !lane_mask) | shifted
                     };
                     dmac::write_channel(&self.dmac, &mut self.channels, ch, reg, merged);
+                    self.refresh_dma_runnable_cache();
                 }
             }
             IoBlock::Dmac => {
@@ -643,6 +681,7 @@ impl Bus {
                 if aligned == dmac::D_CTRL_OFFSET {
                     dmac::clear_stale_mfifo_stalls(&self.dmac, &mut self.channels);
                 }
+                self.refresh_dma_runnable_cache();
             }
             IoBlock::Intc => {
                 self.catch_up_with_peers(now, peers);
@@ -696,6 +735,7 @@ impl Bus {
                     self.catch_up_with_peers(now, peers);
                     self.dmac.enable =
                         if width >= 4 { low32 } else { (self.dmac.enable & !lane_mask) | shifted };
+                    self.refresh_dma_runnable_cache();
                 }
                 // D_ENABLER (read-only), stray KPUTCHAR sub-offsets, and
                 // undocumented offsets ignore writes.
@@ -757,8 +797,13 @@ impl Bus {
 }
 
 impl Timed for Bus {
+    #[inline]
     fn next_event(&self) -> Cycle {
-        let mut next = dmac::next_event(&self.dmac, &self.channels, self.at);
+        let mut next = if self.dma_runnable_cached.0 {
+            dmac::next_event(&self.dmac, &self.channels, self.at)
+        } else {
+            ps2_types::sched::NEVER
+        };
         for t in &self.timers {
             next = next.min(t.next_event(self.at, self.pal));
         }
@@ -820,5 +865,15 @@ impl Device for Bus {
 impl EeBus for Bus {
     fn scratchpad(&mut self, now: Cycle) -> &mut [u8] {
         self.scratchpad_with_peers(now, &mut NoPeers)
+    }
+
+    #[inline]
+    fn fast_ram(&self) -> Option<&[u8]> {
+        (!self.dma_runnable_cached.0).then_some(self.ram.as_slice())
+    }
+
+    #[inline]
+    fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
+        (!self.dma_runnable_cached.0).then_some(self.ram.as_mut_slice())
     }
 }

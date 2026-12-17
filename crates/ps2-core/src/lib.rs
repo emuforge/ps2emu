@@ -1119,10 +1119,23 @@ pub struct BusView<'a> {
     iop_active: bool,
     vu0_micro_active: &'a mut bool,
     vu1_micro_active: &'a mut bool,
+    signals_dirty: bool,
     peers: Option<&'a mut dyn DmaPeers>,
 }
 
 impl BusView<'_> {
+    /// Syncs `INT0`, `INT1`, and `CPCOND0` into `cop0` only when a bus access
+    /// may have changed them, and returns the current deadline cycle.
+    #[inline]
+    fn sync_signals_and_deadline(&mut self, cop0: &mut Cop0) -> Cycle {
+        if self.signals_dirty {
+            self.signals_dirty = false;
+            cop0.set_int0(self.bus.int0_asserted());
+            cop0.set_int1(self.bus.int1_asserted());
+            cop0.cpcond0 = self.bus.cpcond0();
+        }
+        self.deadline.at()
+    }
     /// Current deadline that the EE loop compares with.
     #[must_use]
     pub const fn deadline(&self) -> Deadline {
@@ -1302,6 +1315,7 @@ impl BusView<'_> {
             }
             Region::Rom => self.bus.read_rom::<N>(offset),
             Region::Io => {
+                self.signals_dirty = true;
                 let Some((block, block_off)) = map::decode_io(offset) else {
                     return ([0u8; N], CORE_ACCESS_COST);
                 };
@@ -1450,6 +1464,7 @@ impl BusView<'_> {
                 device_read_bytes::<N, _>(&mut dev, offset, now)
             }
             Region::GsPrivileged => {
+                self.signals_dirty = true;
                 drain_gif_to_gs(self.gif, self.gs, now);
                 let res = device_read_bytes::<N, _>(self.gs, offset, now);
                 self.forward_ee_irqs(now);
@@ -1477,6 +1492,9 @@ impl BusView<'_> {
         let Some((region, offset)) = map::decode(phys) else {
             return CORE_ACCESS_COST;
         };
+        if !matches!(region, Region::Ram | Region::Rom) {
+            self.signals_dirty = true;
+        }
         match region {
             Region::Ram => {
                 if let Some(peers) = self.peers.as_deref_mut() {
@@ -1635,6 +1653,7 @@ impl BusView<'_> {
                 device_write_bytes::<N, _>(&mut dev, offset, bytes, now)
             }
             Region::GsPrivileged => {
+                self.signals_dirty = true;
                 drain_gif_to_gs(self.gif, self.gs, now);
                 let cost = device_write_bytes::<N, _>(self.gs, offset, bytes, now);
                 self.forward_ee_irqs(now);
@@ -1755,6 +1774,16 @@ impl EeBus for BusView<'_> {
     fn sqc2(&mut self, ft: u8, now: Cycle) -> [u32; 4] {
         self.catch_up_vu0_on_access(now);
         self.vus.vu0.sqc2(ft, now)
+    }
+
+    #[inline]
+    fn fast_ram(&self) -> Option<&[u8]> {
+        (!self.bus.any_dma_runnable()).then_some(self.bus.ram.as_slice())
+    }
+
+    #[inline]
+    fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
+        (!self.bus.any_dma_runnable()).then_some(self.bus.ram.as_mut_slice())
     }
 }
 
@@ -1932,6 +1961,7 @@ impl Machine {
         // interrupts masked until the program enables them.
         self.ee.cop0.status = status::CU0 | status::CU1 | status::CU2 | status::EDI;
         install_sideload_tlb(&mut self.ee.cop0);
+        self.ee.invalidate_tlb_cache();
         self.refresh_deadline();
         Ok(loaded)
     }
@@ -2614,6 +2644,7 @@ impl Machine {
                 iop_active: self.iop_active,
                 vu0_micro_active: &mut self.vu0_micro_active,
                 vu1_micro_active: &mut self.vu1_micro_active,
+                signals_dirty: true,
                 peers: None,
             },
         )
@@ -2644,6 +2675,7 @@ impl Machine {
                 iop_active: self.iop_active,
                 vu0_micro_active: &mut self.vu0_micro_active,
                 vu1_micro_active: &mut self.vu1_micro_active,
+                signals_dirty: true,
                 peers: Some(peers),
             },
         )
@@ -2732,14 +2764,11 @@ impl Machine {
             self.catch_up_due();
         }
         while self.now < target {
-            let cycles = {
+            let reached = {
                 let (ee, mut view) = self.split_ee();
-                ee.cop0.set_int0(view.int0_asserted());
-                ee.cop0.set_int1(view.int1_asserted());
-                ee.cop0.cpcond0 = view.cpcond0();
-                ee.step(&mut view).max(1)
+                ee.run_slice(target, &mut view, |cop0, v| v.sync_signals_and_deadline(cop0))
             };
-            self.now = self.now.saturating_add(cycles);
+            self.now = reached;
             self.ee.at = self.now;
             if self.deadline.reached(self.now) {
                 self.catch_up_due();
@@ -2759,14 +2788,11 @@ impl Machine {
             self.catch_up_due_with_peers(peers);
         }
         while self.now < target {
-            let cycles = {
+            let reached = {
                 let (ee, mut view) = self.split_ee_with_peers(peers);
-                ee.cop0.set_int0(view.int0_asserted());
-                ee.cop0.set_int1(view.int1_asserted());
-                ee.cop0.cpcond0 = view.cpcond0();
-                ee.step(&mut view).max(1)
+                ee.run_slice(target, &mut view, |cop0, v| v.sync_signals_and_deadline(cop0))
             };
-            self.now = self.now.saturating_add(cycles);
+            self.now = reached;
             self.ee.at = self.now;
             if self.deadline.reached(self.now) {
                 self.catch_up_due_with_peers(peers);
@@ -2870,65 +2896,89 @@ impl Machine {
         let cycle_cap = opts.max_cycles.map(|limit| start_cycle.saturating_add(limit));
         let mut frames_done = 0usize;
 
+        let fast_slice =
+            opts.target_pc.is_none() && opts.exit_pc.is_none() && opts.kputchar_sink.is_none();
+
         while frames_done < opts.max_frames {
             let frame_end = self.now.saturating_add(cpf);
             let segment_end = cycle_cap.map_or(frame_end, |cap| frame_end.min(cap));
-            while self.now < segment_end {
-                let cycles = if let Some(peers) = external_peers.as_deref_mut() {
-                    let (ee, mut view) = self.split_ee_with_peers(peers);
-                    ee.cop0.set_int0(view.int0_asserted());
-                    ee.cop0.set_int1(view.int1_asserted());
-                    ee.cop0.cpcond0 = view.cpcond0();
-                    ee.step(&mut view).max(1)
-                } else {
-                    let (ee, mut view) = self.split_ee();
-                    ee.cop0.set_int0(view.int0_asserted());
-                    ee.cop0.set_int1(view.int1_asserted());
-                    ee.cop0.cpcond0 = view.cpcond0();
-                    ee.step(&mut view).max(1)
-                };
-                self.now = self.now.saturating_add(cycles);
-                self.ee.at = self.now;
-                if self.deadline.reached(self.now) {
-                    self.catch_up_inner(self.now, false, external_peers.as_deref_mut(), None);
-                    drain_run_sinks(
-                        self,
-                        &mut opts.kputchar_sink,
-                        opts.iop_tty_ring,
-                        &mut tty_read_pos,
-                    );
-                } else if self.bus.kputchar_len() >= ps2_bus::KPUTCHAR_CAP / 2
-                    && let Some(out) = opts.kputchar_sink.as_deref_mut()
-                {
-                    let _ = self.bus.drain_kputchar_into(out);
-                }
-                if opts.target_pc == Some(self.ee.pc) {
-                    drain_run_sinks(
-                        self,
-                        &mut opts.kputchar_sink,
-                        opts.iop_tty_ring,
-                        &mut tty_read_pos,
-                    );
-                    return RunSummary {
-                        stop: StopReason::ReachedPc,
-                        frames: frames_done,
-                        cycles: self.now - start_cycle,
-                        pc: self.ee.pc,
+            if fast_slice {
+                while self.now < segment_end {
+                    let reached = if let Some(peers) = external_peers.as_deref_mut() {
+                        let (ee, mut view) = self.split_ee_with_peers(peers);
+                        ee.run_slice(segment_end, &mut view, |cop0, v| {
+                            v.sync_signals_and_deadline(cop0)
+                        })
+                    } else {
+                        let (ee, mut view) = self.split_ee();
+                        ee.run_slice(segment_end, &mut view, |cop0, v| {
+                            v.sync_signals_and_deadline(cop0)
+                        })
                     };
+                    self.now = reached;
+                    self.ee.at = self.now;
+                    if self.deadline.reached(self.now) {
+                        self.catch_up_inner(self.now, false, external_peers.as_deref_mut(), None);
+                    }
                 }
-                if opts.exit_pc == Some(self.ee.pc) {
-                    drain_run_sinks(
-                        self,
-                        &mut opts.kputchar_sink,
-                        opts.iop_tty_ring,
-                        &mut tty_read_pos,
-                    );
-                    return RunSummary {
-                        stop: StopReason::Exited,
-                        frames: frames_done,
-                        cycles: self.now - start_cycle,
-                        pc: self.ee.pc,
+            } else {
+                while self.now < segment_end {
+                    let cycles = if let Some(peers) = external_peers.as_deref_mut() {
+                        let (ee, mut view) = self.split_ee_with_peers(peers);
+                        ee.cop0.set_int0(view.int0_asserted());
+                        ee.cop0.set_int1(view.int1_asserted());
+                        ee.cop0.cpcond0 = view.cpcond0();
+                        ee.step(&mut view).max(1)
+                    } else {
+                        let (ee, mut view) = self.split_ee();
+                        ee.cop0.set_int0(view.int0_asserted());
+                        ee.cop0.set_int1(view.int1_asserted());
+                        ee.cop0.cpcond0 = view.cpcond0();
+                        ee.step(&mut view).max(1)
                     };
+                    self.now = self.now.saturating_add(cycles);
+                    self.ee.at = self.now;
+                    if self.deadline.reached(self.now) {
+                        self.catch_up_inner(self.now, false, external_peers.as_deref_mut(), None);
+                        drain_run_sinks(
+                            self,
+                            &mut opts.kputchar_sink,
+                            opts.iop_tty_ring,
+                            &mut tty_read_pos,
+                        );
+                    } else if self.bus.kputchar_len() >= ps2_bus::KPUTCHAR_CAP / 2
+                        && let Some(out) = opts.kputchar_sink.as_deref_mut()
+                    {
+                        let _ = self.bus.drain_kputchar_into(out);
+                    }
+                    if opts.target_pc == Some(self.ee.pc) {
+                        drain_run_sinks(
+                            self,
+                            &mut opts.kputchar_sink,
+                            opts.iop_tty_ring,
+                            &mut tty_read_pos,
+                        );
+                        return RunSummary {
+                            stop: StopReason::ReachedPc,
+                            frames: frames_done,
+                            cycles: self.now - start_cycle,
+                            pc: self.ee.pc,
+                        };
+                    }
+                    if opts.exit_pc == Some(self.ee.pc) {
+                        drain_run_sinks(
+                            self,
+                            &mut opts.kputchar_sink,
+                            opts.iop_tty_ring,
+                            &mut tty_read_pos,
+                        );
+                        return RunSummary {
+                            stop: StopReason::Exited,
+                            frames: frames_done,
+                            cycles: self.now - start_cycle,
+                            pc: self.ee.pc,
+                        };
+                    }
                 }
             }
             if self.now >= frame_end {

@@ -217,23 +217,56 @@ impl Timer {
         }
 
         let (num, den) = self.clock_ratio(index, ps1_mode, pal);
-        let sub = u128::from(self.sub_tick.min(den - 1));
-        let need_num = u128::from(ticks_needed) * u128::from(den) - sub;
-        let delta_iop = need_num.div_ceil(u128::from(num));
-        let delta_u64 = delta_iop.min(u128::from(u64::MAX)) as u64;
+        let sub = u64::from(self.sub_tick.min(den - 1));
+        let delta_u64 = if num == 1 {
+            if let Some(prod) = ticks_needed.checked_mul(u64::from(den)) {
+                prod - sub
+            } else {
+                let need_num = u128::from(ticks_needed) * u128::from(den) - u128::from(sub);
+                need_num.min(u128::from(u64::MAX)) as u64
+            }
+        } else if ticks_needed <= (1u64 << 32) {
+            let need_num = ticks_needed * u64::from(den) - sub;
+            need_num.div_ceil(u64::from(num))
+        } else {
+            let need_num = u128::from(ticks_needed) * u128::from(den) - u128::from(sub);
+            let delta_iop = need_num.div_ceil(u128::from(num));
+            delta_iop.min(u128::from(u64::MAX)) as u64
+        };
         now_iop.saturating_add(delta_u64)
     }
 
     /// Advances the timer by `delta_iop` IOP cycles and returns whether its
     /// interrupt line was raised during this interval.
+    #[inline]
     pub fn advance(&mut self, index: usize, delta_iop: u64, ps1_mode: bool, pal: bool) -> bool {
         if delta_iop == 0 {
             return false;
         }
         let (num, den) = self.clock_ratio(index, ps1_mode, pal);
-        let total = u128::from(self.sub_tick) + u128::from(delta_iop) * u128::from(num);
-        let ticks = (total / u128::from(den)) as u64;
-        self.sub_tick = (total % u128::from(den)) as u32;
+        let ticks = if num == 1 && den == 1 && self.sub_tick == 0 {
+            delta_iop
+        } else if num == 1 && den.is_power_of_two() && delta_iop <= (u64::MAX - u64::from(den)) {
+            let total = u64::from(self.sub_tick) + delta_iop;
+            let shift = den.trailing_zeros();
+            self.sub_tick = (total as u32) & (den - 1);
+            total >> shift
+        } else if delta_iop <= (1u64 << 40) {
+            let total = u64::from(self.sub_tick) + delta_iop * u64::from(num);
+            if den.is_power_of_two() {
+                let shift = den.trailing_zeros();
+                self.sub_tick = (total as u32) & (den - 1);
+                total >> shift
+            } else {
+                let den64 = u64::from(den);
+                self.sub_tick = (total % den64) as u32;
+                total / den64
+            }
+        } else {
+            let total = u128::from(self.sub_tick) + u128::from(delta_iop) * u128::from(num);
+            self.sub_tick = (total % u128::from(den)) as u32;
+            (total / u128::from(den)) as u64
+        };
         if ticks == 0 {
             return false;
         }
@@ -256,10 +289,19 @@ impl Timer {
 
     /// Advances the counter by `ticks` timer ticks in O(1) iterations,
     /// matching single-tick stepping bit-for-bit.
+    #[inline]
     fn advance_ticks(&mut self, index: usize, mut remaining: u64) -> bool {
         let mask = Self::mask(index);
         let limit = Self::limit(index);
         let target = u64::from(self.target & mask);
+        let cur0 = u64::from(self.count & mask);
+        let next_stop = if cur0 < target { target } else { limit };
+        if let Some(next_cur) = cur0.checked_add(remaining)
+            && next_cur < next_stop
+        {
+            self.count = next_cur as u32;
+            return false;
+        }
         let zero_return = (self.mode & MODE_ZERO_RETURN) != 0;
         let cmp_irq = (self.mode & MODE_CMP_IRQ) != 0;
         let ovf_irq = (self.mode & MODE_OVF_IRQ) != 0;

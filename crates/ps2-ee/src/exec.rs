@@ -124,6 +124,16 @@ impl<B: EeBus, O: StepObserver> EeBus for WithObserver<'_, B, O> {
     fn sqc2(&mut self, ft: u8, now: Cycle) -> [u32; 4] {
         self.bus.sqc2(ft, now)
     }
+
+    #[inline(always)]
+    fn fast_ram(&self) -> Option<&[u8]> {
+        self.bus.fast_ram()
+    }
+
+    #[inline(always)]
+    fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
+        self.bus.fast_ram_mut()
+    }
 }
 
 impl<B: EeBus, O: StepObserver> InternalBus for WithObserver<'_, B, O> {
@@ -264,6 +274,107 @@ impl Ee {
         self.at
     }
 
+    /// Executes instructions until `self.at` reaches `target` or the dynamic
+    /// deadline returned by `next_limit_and_sync`, keeping `bus` live across
+    /// the whole slice without per-instruction bus-view reconstruction.
+    ///
+    /// Pure two-instruction self-loops (`beq $zero, $zero, -1; nop` and
+    /// `j self; nop`) with no pending interrupt fast-forward in O(1) to
+    /// `limit.min(cop0.timer.next_event())` while preserving `at`, `Count`,
+    /// `Random`, and performance counters bit-for-bit.
+    pub fn run_slice<B: EeBus>(
+        &mut self,
+        target: Cycle,
+        bus: &mut B,
+        mut next_limit_and_sync: impl FnMut(&mut crate::cop0::Cop0, &mut B) -> Cycle,
+    ) -> Cycle {
+        let mut obs = NoopObserver;
+        loop {
+            let limit = target.min(next_limit_and_sync(&mut self.cop0, bus));
+            if self.at >= limit {
+                break;
+            }
+            let mut wrapped = WithObserver { bus, obs: &mut obs };
+            if self.try_skip_idle_loop(limit, &mut wrapped) {
+                continue;
+            }
+            self.step_inner(&mut wrapped);
+        }
+        self.at
+    }
+
+    /// Fast-forwards a pure two-instruction self-loop (`beq $zero, $zero, -1; nop`
+    /// or `j self; nop`) in O(1) cycles when no interrupt is pending and both
+    /// fetches hit contiguous fast RAM with zero fetch cost.
+    #[inline]
+    fn try_skip_idle_loop(&mut self, limit: Cycle, bus: &mut impl InternalBus) -> bool {
+        if self.in_delay_slot
+            || self.cop0.interrupt_pending()
+            || self.next_pc != self.pc.wrapping_add(4)
+            || (self.pc & 3) != 0
+            || (self.pc & 0x0FFF) > 0x0FF8
+            || self.cop0.icache_enabled()
+        {
+            return false;
+        }
+        let Ok(Translation::Physical { phys, .. }) =
+            self.translate_cached(self.pc, AccessKind::Fetch)
+        else {
+            return false;
+        };
+        let Some(ram) = bus.fast_ram() else {
+            return false;
+        };
+        let off = phys as usize;
+        if off + 8 > ram.len() {
+            return false;
+        }
+        let w0 = u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]);
+        let w1 = u32::from_le_bytes([ram[off + 4], ram[off + 5], ram[off + 6], ram[off + 7]]);
+        if w1 != 0 {
+            return false;
+        }
+        let is_self_beq = w0 == 0x1000_FFFF;
+        let is_self_j = w0 == (0x0800_0000 | ((self.pc >> 2) & 0x03FF_FFFF));
+        if !is_self_beq && !is_self_j {
+            return false;
+        }
+        let skip_to = limit.min(self.cop0.timer.next_event());
+        if skip_to < self.at + 2 {
+            return false;
+        }
+        let iters = ((skip_to - self.at) / 2).min(u64::from(u32::MAX / 2));
+        let skip_cycles = iters * 2;
+        self.cop0.tick_random_n(skip_cycles);
+        self.tick(skip_cycles);
+        true
+    }
+
+    /// Translates `vaddr` using the derived 4 KB software TLB cache on hot
+    /// `kuseg` paths, falling back to `Cop0::translate_with_writable` on miss.
+    #[inline]
+    fn translate_cached(
+        &mut self,
+        vaddr: u32,
+        access: AccessKind,
+    ) -> Result<Translation, crate::cop0::TranslationFault> {
+        if vaddr < 0x8000_0000 {
+            if (self.cop0.status & status::ERL) != 0 {
+                return Ok(Translation::Physical { phys: vaddr, cache: CacheMode::Uncached });
+            }
+            let ctx_key = self.cop0.tlb_ctx_key();
+            if let Some(hit) =
+                self.tlb_cache.lookup(vaddr, ctx_key, matches!(access, AccessKind::Store))
+            {
+                return Ok(hit);
+            }
+            let (target, writable) = self.cop0.translate_with_writable(vaddr, access)?;
+            self.tlb_cache.insert(vaddr, ctx_key, target, writable);
+            return Ok(target);
+        }
+        self.cop0.translate(vaddr, access)
+    }
+
     /// Executes one instruction (or takes a pending interrupt), advancing
     /// `self.at`, COP0 `Count` and COP0 `Random`, and returning the EE cycles
     /// spent.
@@ -308,7 +419,7 @@ impl Ee {
             return self.at - start;
         }
 
-        let (raw, fetch_cost) = match self.cop0.translate(current_pc, AccessKind::Fetch) {
+        let (raw, fetch_cost) = match self.translate_cached(current_pc, AccessKind::Fetch) {
             Ok(Translation::Scratchpad { offset }) => {
                 let sp = bus.scratchpad(self.at);
                 let off = offset as usize;
@@ -324,7 +435,22 @@ impl Ee {
                     self.caches.fetch32(current_pc, phys, self.at, bus)
                 }
                 CacheMode::Cached | CacheMode::Uncached | CacheMode::UncachedAccelerated => {
-                    bus.read32(phys, self.at)
+                    if let Some(ram) = bus.fast_ram() {
+                        let off = phys as usize;
+                        if off + 4 <= ram.len() {
+                            let word = u32::from_le_bytes([
+                                ram[off],
+                                ram[off + 1],
+                                ram[off + 2],
+                                ram[off + 3],
+                            ]);
+                            (word, 0)
+                        } else {
+                            bus.read32(phys, self.at)
+                        }
+                    } else {
+                        bus.read32(phys, self.at)
+                    }
                 }
             },
             Err(fault) => {
@@ -383,7 +509,7 @@ impl Ee {
         pc: u32,
         in_delay_slot: bool,
     ) -> Option<Translation> {
-        match self.cop0.translate(vaddr, access) {
+        match self.translate_cached(vaddr, access) {
             Ok(target) => Some(target),
             Err(fault) => {
                 self.cop0.record_bad_vaddr(vaddr, fault.is_tlb);
@@ -421,6 +547,14 @@ impl Ee {
                         self.caches.dcache_read::<N>(aligned_va, aligned_pa, self.at, bus)
                     }
                     CacheMode::Cached | CacheMode::Uncached | CacheMode::UncachedAccelerated => {
+                        if let Some(ram) = bus.fast_ram() {
+                            let off = aligned_pa as usize;
+                            if off + N <= ram.len() {
+                                let mut out = [0u8; N];
+                                out.copy_from_slice(&ram[off..off + N]);
+                                return (out, 0);
+                            }
+                        }
                         let mut out = [0u8; N];
                         let cost = match N {
                             1 => {
@@ -487,6 +621,13 @@ impl Ee {
                         self.caches.dcache_write::<N>(aligned_va, aligned_pa, bytes, self.at, bus)
                     }
                     CacheMode::Cached | CacheMode::Uncached | CacheMode::UncachedAccelerated => {
+                        if let Some(ram) = bus.fast_ram_mut() {
+                            let off = aligned_pa as usize;
+                            if off + N <= ram.len() {
+                                ram[off..off + N].copy_from_slice(&bytes);
+                                return 0;
+                            }
+                        }
                         let slice: &[u8] = &bytes;
                         match N {
                             1 => bus.write8(aligned_pa, slice[0], self.at),
@@ -1587,8 +1728,14 @@ impl Ee {
             }
             0x10 => match word.funct() {
                 0x01 => self.cop0.tlbr(),
-                0x02 => self.cop0.tlbwi(),
-                0x06 => self.cop0.tlbwr(),
+                0x02 => {
+                    self.cop0.tlbwi();
+                    self.tlb_cache.invalidate();
+                }
+                0x06 => {
+                    self.cop0.tlbwr();
+                    self.tlb_cache.invalidate();
+                }
                 0x08 => self.cop0.tlbp(),
                 0x18 => {
                     let target = self.cop0.eret();

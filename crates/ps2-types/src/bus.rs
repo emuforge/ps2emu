@@ -76,4 +76,20 @@ pub trait EeBus: Device {
     fn sqc2(&mut self, _ft: u8, _now: Cycle) -> [u32; 4] {
         [0; 4]
     }
+
+    /// Direct read-only slice of EE main RAM (`0000_0000h..01FF_FFFFh`) when no
+    /// DMA channel is runnable and main RAM access cost is zero. Returning
+    /// `None` falls back to [`Device`] reads.
+    #[inline]
+    fn fast_ram(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// Direct writable slice of EE main RAM (`0000_0000h..01FF_FFFFh`) when no
+    /// DMA channel is runnable and main RAM access cost is zero. Returning
+    /// `None` falls back to [`Device`] writes.
+    #[inline]
+    fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
+        None
+    }
 }

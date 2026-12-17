@@ -1399,3 +1399,116 @@ fn scratchpad_tlb_entry_maps_full_16kb_window_even_with_4kb_pagemask() {
     );
     assert_eq!(ee.cop0.bad_vaddr, 0x7000_4000);
 }
+
+#[test]
+fn tick_random_n_and_idle_loop_skip_match_single_stepping() {
+    // Verify O(1) `tick_random_n` matches repeated `tick_random` for every wired bound.
+    for wired in [0u32, 1, 7, 31, 46, 47, 50] {
+        for initial in [0u32, 1, 7, 25, 47, 63] {
+            for n in [0u64, 1, 2, 3, 47, 48, 49, 137, 1000] {
+                let mut stepped = cop0::Cop0::new();
+                stepped.wired = wired;
+                stepped.random = initial;
+                for _ in 0..n {
+                    stepped.tick_random();
+                }
+                let mut fast = cop0::Cop0::new();
+                fast.wired = wired;
+                fast.random = initial;
+                fast.tick_random_n(n);
+                assert_eq!(
+                    fast.random, stepped.random,
+                    "tick_random_n mismatch for wired={wired} initial={initial} n={n}"
+                );
+            }
+        }
+    }
+
+    // Verify `run_slice` idle-loop skip matches single-stepping bit-for-bit across
+    // both even/odd limits and COP0 Count==Compare timer expiration.
+    struct FastRamBus {
+        ram: Vec<u8>,
+        sp: [u8; 0x4000],
+    }
+    impl Device for FastRamBus {
+        fn read8(&mut self, o: u32, _: Cycle) -> (u8, Cost) {
+            (self.ram.get(o as usize).copied().unwrap_or(0), 0)
+        }
+        fn read16(&mut self, o: u32, _: Cycle) -> (u16, Cost) {
+            let i = o as usize;
+            (u16::from_le_bytes([self.ram[i], self.ram[i + 1]]), 0)
+        }
+        fn read32(&mut self, o: u32, _: Cycle) -> (u32, Cost) {
+            let i = o as usize;
+            (
+                u32::from_le_bytes([
+                    self.ram[i],
+                    self.ram[i + 1],
+                    self.ram[i + 2],
+                    self.ram[i + 3],
+                ]),
+                0,
+            )
+        }
+        fn read64(&mut self, o: u32, _: Cycle) -> (u64, Cost) {
+            let i = o as usize;
+            (u64::from_le_bytes(self.ram[i..i + 8].try_into().unwrap()), 0)
+        }
+        fn read128(&mut self, o: u32, _: Cycle) -> (u128, Cost) {
+            let i = o as usize;
+            (u128::from_le_bytes(self.ram[i..i + 16].try_into().unwrap()), 0)
+        }
+        fn write8(&mut self, o: u32, v: u8, _: Cycle) -> Cost {
+            self.ram[o as usize] = v;
+            0
+        }
+        fn write16(&mut self, o: u32, v: u16, _: Cycle) -> Cost {
+            self.ram[o as usize..o as usize + 2].copy_from_slice(&v.to_le_bytes());
+            0
+        }
+        fn write32(&mut self, o: u32, v: u32, _: Cycle) -> Cost {
+            self.ram[o as usize..o as usize + 4].copy_from_slice(&v.to_le_bytes());
+            0
+        }
+        fn write64(&mut self, o: u32, v: u64, _: Cycle) -> Cost {
+            self.ram[o as usize..o as usize + 8].copy_from_slice(&v.to_le_bytes());
+            0
+        }
+        fn write128(&mut self, o: u32, v: u128, _: Cycle) -> Cost {
+            self.ram[o as usize..o as usize + 16].copy_from_slice(&v.to_le_bytes());
+            0
+        }
+    }
+    impl EeBus for FastRamBus {
+        fn scratchpad(&mut self, _: Cycle) -> &mut [u8] {
+            &mut self.sp
+        }
+        fn fast_ram(&self) -> Option<&[u8]> {
+            Some(&self.ram)
+        }
+        fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
+            Some(&mut self.ram)
+        }
+    }
+
+    for (limit, compare) in [(256u64, 500u32), (255, 500), (256, 100), (256, 101)] {
+        let mut bus = FastRamBus { ram: vec![0; 0x10000], sp: [0; 0x4000] };
+        // `beq $zero, $zero, -1; nop` at 0x8000_0000.
+        bus.ram[0..4].copy_from_slice(&0x1000_FFFFu32.to_le_bytes());
+        bus.ram[4..8].copy_from_slice(&0u32.to_le_bytes());
+
+        let mut base = Ee::new();
+        base.pc = 0x8000_0000;
+        base.next_pc = 0x8000_0004;
+        base.cop0.status = status::IE | status::EIE | status::IM_TIMER;
+        base.cop0.wired = 5;
+        base.cop0.timer.write_compare(compare);
+        let mut fast = base.clone();
+
+        while base.at < limit {
+            base.step(&mut bus);
+        }
+        fast.run_slice(limit, &mut bus, |_, _| limit);
+        assert_eq!(fast, base, "run_slice diverged for limit={limit} compare={compare}");
+    }
+}

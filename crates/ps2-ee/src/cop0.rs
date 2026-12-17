@@ -499,6 +499,19 @@ impl Timed for Cop0Timer {
     }
 }
 
+/// Non-serialized version counter ignored by structural equality checks.
+#[derive(Clone, Copy, Debug, Default)]
+struct TlbVersion(u32);
+
+impl PartialEq for TlbVersion {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for TlbVersion {}
+
 /// Complete COP0 register file and 48-entry TLB.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cop0 {
@@ -557,35 +570,40 @@ pub struct Cop0 {
     pub cpcond0: bool,
     /// The 48-entry TLB (ps2tek, "EE COP0 Memory Management").
     pub tlb: [TlbEntry; TLB_ENTRIES],
+    /// Monotonic version incremented on every TLB mutation (never serialized).
+    tlb_version: TlbVersion,
 }
 
-state_struct!(Cop0 {
-    index,
-    random,
-    entry_lo0,
-    entry_lo1,
-    context,
-    page_mask,
-    wired,
-    bad_vaddr,
-    timer,
-    entry_hi,
-    status,
-    cause,
-    epc,
-    prid,
-    config,
-    bad_paddr,
-    debug,
-    perf,
-    pcr0,
-    pcr1,
-    tag_lo,
-    tag_hi,
-    error_epc,
-    cpcond0,
-    tlb,
-});
+state_struct!(
+    Cop0 {
+        index,
+        random,
+        entry_lo0,
+        entry_lo1,
+        context,
+        page_mask,
+        wired,
+        bad_vaddr,
+        timer,
+        entry_hi,
+        status,
+        cause,
+        epc,
+        prid,
+        config,
+        bad_paddr,
+        debug,
+        perf,
+        pcr0,
+        pcr1,
+        tag_lo,
+        tag_hi,
+        error_epc,
+        cpcond0,
+        tlb,
+    }
+    skip { tlb_version }
+);
 
 impl Default for Cop0 {
     fn default() -> Self {
@@ -634,12 +652,15 @@ impl Cop0 {
             error_epc: 0,
             cpcond0: false,
             tlb,
+            tlb_version: TlbVersion(1),
         }
     }
 
     /// Resets COP0 to its power-on state at cycle 0.
     pub fn reset(&mut self) {
+        let next_ver = self.tlb_version.0.wrapping_add(1);
         *self = Self::new();
+        self.tlb_version = TlbVersion(next_ver);
     }
 
     /// Current effective privilege level (ps2tek, "EE COP0 Exception
@@ -757,6 +778,44 @@ impl Cop0 {
         } else {
             self.random -= 1;
         }
+    }
+
+    /// Decrements `Random` `n` times in O(1), matching `n` calls to
+    /// [`Self::tick_random`] bit-for-bit.
+    #[inline]
+    pub const fn tick_random_n(&mut self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let raw = self.wired & 0x3F;
+        let max_idx = (TLB_ENTRIES - 1) as u32;
+        let wired = if raw > max_idx { max_idx } else { raw };
+        // First tick normalizes any out-of-range `random`.
+        if self.random <= wired || self.random >= TLB_ENTRIES as u32 {
+            self.random = max_idx;
+        } else {
+            self.random -= 1;
+        }
+        let rem_ticks = n - 1;
+        if rem_ticks == 0 {
+            return;
+        }
+        let span = (max_idx - wired + 1) as u64;
+        let step = rem_ticks % span;
+        let off = (self.random - wired) as u64;
+        let next_off = if off >= step { off - step } else { off + span - step };
+        self.random = wired + (next_off as u32);
+    }
+
+    /// Compact context key covering every COP0 register bit and TLB mutation
+    /// version that affects virtual-to-physical translation.
+    #[inline]
+    #[must_use]
+    pub const fn tlb_ctx_key(&self) -> u64 {
+        let low = (self.status & (status::KSU_MASK | status::EXL | status::ERL))
+            | ((self.entry_hi & 0xFF) << 8)
+            | ((self.config & config::K0_MASK) << 16);
+        (low as u64) | ((self.tlb_version.0 as u64) << 32)
     }
 
     /// Reads a COP0 register (`MFC0`).
@@ -946,6 +1005,7 @@ impl Cop0 {
         // EntryLo0 and EntryLo1 have their G bit set."
         let global = (self.entry_lo0 & 1) != 0 && (self.entry_lo1 & 1) != 0;
         let scratchpad = (self.entry_lo0 & (1 << 31)) != 0;
+        self.tlb_version = TlbVersion(self.tlb_version.0.wrapping_add(1));
         self.tlb[idx] = TlbEntry {
             mask: mask12,
             vpn2,
@@ -1114,6 +1174,120 @@ impl Cop0 {
             _ => CacheMode::Uncached,
         };
         Ok(Translation::Physical { phys, cache })
+    }
+
+    /// Like [`Self::translate`], also returning whether the translated page
+    /// permits stores (`D == 1` for TLB-mapped pages, always `true` for
+    /// direct-mapped segments).
+    pub fn translate_with_writable(
+        &self,
+        vaddr: u32,
+        access: AccessKind,
+    ) -> Result<(Translation, bool), TranslationFault> {
+        let priv_level = self.privilege();
+        let addr_err = TranslationFault {
+            code: match access {
+                AccessKind::Fetch | AccessKind::Load => ExcCode::AddressErrorLoad,
+                AccessKind::Store => ExcCode::AddressErrorStore,
+            },
+            kind: Level1Kind::General,
+            is_tlb: false,
+        };
+
+        match vaddr >> 29 {
+            0..=3 => {
+                if (self.status & status::ERL) != 0 {
+                    return Ok((
+                        Translation::Physical { phys: vaddr, cache: CacheMode::Uncached },
+                        true,
+                    ));
+                }
+            }
+            4 => {
+                if priv_level != Privilege::Kernel {
+                    return Err(addr_err);
+                }
+                let cache = match self.config & config::K0_MASK {
+                    3 => CacheMode::Cached,
+                    7 => CacheMode::UncachedAccelerated,
+                    _ => CacheMode::Uncached,
+                };
+                return Ok((
+                    Translation::Physical { phys: crate::kseg_physical(vaddr), cache },
+                    true,
+                ));
+            }
+            5 => {
+                if priv_level != Privilege::Kernel {
+                    return Err(addr_err);
+                }
+                return Ok((
+                    Translation::Physical {
+                        phys: crate::kseg_physical(vaddr),
+                        cache: CacheMode::Uncached,
+                    },
+                    true,
+                ));
+            }
+            6 => {
+                if priv_level == Privilege::User {
+                    return Err(addr_err);
+                }
+            }
+            7 => {
+                if priv_level != Privilege::Kernel {
+                    return Err(addr_err);
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        let vpn2 = vaddr >> 13;
+        let asid = (self.entry_hi & 0xFF) as u8;
+        let matched = self.tlb.iter().find(|entry| entry.matches(vpn2, asid));
+        let Some(entry) = matched else {
+            return Err(TranslationFault {
+                code: match access {
+                    AccessKind::Fetch | AccessKind::Load => ExcCode::TlbLoad,
+                    AccessKind::Store => ExcCode::TlbStore,
+                },
+                kind: Level1Kind::TlbRefill,
+                is_tlb: true,
+            });
+        };
+
+        let (v, d, c, phys) = entry.translate(vaddr);
+        if !v {
+            return Err(TranslationFault {
+                code: match access {
+                    AccessKind::Fetch | AccessKind::Load => ExcCode::TlbLoad,
+                    AccessKind::Store => ExcCode::TlbStore,
+                },
+                kind: Level1Kind::General,
+                is_tlb: true,
+            });
+        }
+        if matches!(access, AccessKind::Store) && !d {
+            return Err(TranslationFault {
+                code: ExcCode::TlbModified,
+                kind: Level1Kind::General,
+                is_tlb: true,
+            });
+        }
+
+        if entry.scratchpad {
+            return Ok((
+                Translation::Scratchpad { offset: vaddr & (ps2_types::map::SCRATCHPAD_LEN - 1) },
+                d,
+            ));
+        }
+
+        let cache = match c {
+            3 => CacheMode::Cached,
+            7 => CacheMode::UncachedAccelerated,
+            _ => CacheMode::Uncached,
+        };
+        Ok((Translation::Physical { phys, cache }, d))
     }
 
     /// Raises a Level 1 exception and returns the vector PC to jump to
