@@ -1023,14 +1023,18 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let imp_alloc = sm_stubs[0];
     let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11]);
     let imp_reg_rpc = sc_stubs[0];
-    let cd_stubs =
-        b.emit_import_table(EXPORT_NAME_CDVDMAN, 0x0101, &[0x04, 0x05, 0x0B, 0x0C, 0x0D, 0x1D]);
+    let cd_stubs = b.emit_import_table(
+        EXPORT_NAME_CDVDMAN,
+        0x0101,
+        &[0x04, 0x05, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D],
+    );
     let imp_cd_init = cd_stubs[0];
     let imp_cd_standby = cd_stubs[1];
     let imp_cd_sync = cd_stubs[2];
     let imp_cd_type = cd_stubs[3];
     let imp_cd_ready = cd_stubs[4];
-    let imp_cd_scmd = cd_stubs[5];
+    let imp_cd_status = cd_stubs[5];
+    let imp_cd_scmd = cd_stubs[6];
 
     // 00h _start: allocate 1280 B (5 x 256 B slots) and register all 5 servers.
     b.asm.bind(lbl_start);
@@ -1098,12 +1102,88 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 80000593h CdSCmd RPC: provisional `{ cmd (+0), in_size (+4), in_bytes (+8..16) }` -> result at `+16`.
+    // 80000593h CdSCmd RPC: dispatches by `fno` (`$a0`), settled on Soulcalibur II
+    // (`fno = 0x03` `sceCdGetDiskType`, `fno = 0x22` `sceCdMmode`) and ps2sdk `libcdvd`.
     b.asm.bind(lbl_rpc_scmd);
     b.asm.addiu(reg::SP, reg::SP, -16);
     b.asm.sw(reg::S0, reg::SP, 0);
     b.asm.sw(reg::RA, reg::SP, 4);
     b.asm.mov(reg::S0, reg::A1);
+    let scmd_try_03 = b.asm.new_label();
+    let scmd_try_04 = b.asm.new_label();
+    let scmd_try_05 = b.asm.new_label();
+    let scmd_try_0b = b.asm.new_label();
+    let scmd_raw = b.asm.new_label();
+    let scmd_try_0c = b.asm.new_label();
+    let scmd_ok1 = b.asm.new_label();
+    let scmd_ret = b.asm.new_label();
+
+    // fno = 0x00 (provisional test wire) or 0x0B (sceCdApplySCmd): raw S-cmd forwarding.
+    b.asm.beq(reg::A0, reg::ZERO, scmd_raw);
+    b.asm.nop();
+
+    // fno = 0x01: sceCdReadClock -> S-cmd 08h into buf+4, ret=1 at buf+0.
+    b.asm.addiu(reg::T0, reg::ZERO, 0x01);
+    b.asm.bne(reg::A0, reg::T0, scmd_try_03);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::ZERO, 0x08);
+    b.asm.mov(reg::A1, reg::ZERO);
+    b.asm.mov(reg::A2, reg::ZERO);
+    b.asm.addiu(reg::A3, reg::S0, 4);
+    b.jal_reloc(imp_cd_scmd);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, scmd_ret);
+    b.asm.nop();
+
+    // fno = 0x03: sceCdGetDiskType -> CDVDMAN 0Ch (`0x14` PS2DVD, `0x12` PS2CD, etc.).
+    b.asm.bind(scmd_try_03);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x03);
+    b.asm.bne(reg::A0, reg::T0, scmd_try_04);
+    b.asm.nop();
+    b.jal_reloc(imp_cd_type);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, scmd_ret);
+    b.asm.nop();
+
+    // fno = 0x04: sceCdGetError -> 0 (SCECdErNO).
+    b.asm.bind(scmd_try_04);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x04);
+    b.asm.bne(reg::A0, reg::T0, scmd_try_05);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, scmd_ret);
+    b.asm.nop();
+
+    // fno = 0x05: sceCdTrayReq -> [1, 0] (success, tray not opened).
+    b.asm.bind(scmd_try_05);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x05);
+    b.asm.bne(reg::A0, reg::T0, scmd_try_0c);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::S0, 0);
+    b.asm.sw(reg::ZERO, reg::S0, 4);
+    b.asm.beq(reg::ZERO, reg::ZERO, scmd_ret);
+    b.asm.nop();
+
+    // fno = 0x0C: sceCdStatus -> CDVDMAN 1Ch.
+    b.asm.bind(scmd_try_0c);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x0C);
+    b.asm.bne(reg::A0, reg::T0, scmd_try_0b);
+    b.asm.nop();
+    b.jal_reloc(imp_cd_status);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, scmd_ret);
+    b.asm.nop();
+
+    // fno = 0x0B: sceCdApplySCmd -> raw S-cmd forwarding.
+    b.asm.bind(scmd_try_0b);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x0B);
+    b.asm.bne(reg::A0, reg::T0, scmd_ok1);
+    b.asm.nop();
+    b.asm.bind(scmd_raw);
     b.asm.lw(reg::A0, reg::S0, 0);
     b.asm.addiu(reg::A1, reg::S0, 8);
     b.asm.lw(reg::A2, reg::S0, 4);
@@ -1111,6 +1191,15 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.jal_reloc(imp_cd_scmd);
     b.asm.nop();
     b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, scmd_ret);
+    b.asm.nop();
+
+    // fno = 0x22 (sceCdMmode) and other S-cmd helpers: return 1 (success).
+    b.asm.bind(scmd_ok1);
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::S0, 0);
+
+    b.asm.bind(scmd_ret);
     b.asm.mov(reg::V0, reg::S0);
     b.asm.lw(reg::S0, reg::SP, 0);
     b.asm.lw(reg::RA, reg::SP, 4);

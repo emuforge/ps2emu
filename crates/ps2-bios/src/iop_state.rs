@@ -77,6 +77,9 @@ pub const STATE_SIF0_TAG_BUF: i16 = 0x03C0;
 pub const STATE_SIF_SREG_BASE: i16 = 0x03E0;
 /// `SIFCMD` head pointer of registered `SifRpcServerData` list (`0x0460`).
 pub const STATE_SIF_RPC_HEAD: i16 = 0x0460;
+/// Active IOPRP version word reported by `LOADFILE` `fno = 0xFF` (4 ASCII bytes,
+/// e.g. `"2500"` after `SIF_CMD_RESET` with `IOPRP250.IMG`, `0x0464`).
+pub const STATE_IOP_RP_VERSION: i16 = 0x0464;
 /// `SIFCMD` user command handler table: 16 entries x 12 bytes `{ cid, fn, arg }` (`0x0468..0x0528`).
 pub const STATE_SIF_USR_CMDS: i16 = 0x0468;
 /// `IOMAN` driver table: 8 entries x 8 bytes `{ name_ptr, ops_ptr }` (`0x0530..0x0570`).
