@@ -466,6 +466,19 @@ impl DmaPeer for EeDmaPort<'_> {
     }
 }
 
+impl Sif {
+    /// Non-mutating IOP-side DMA readiness snapshot for `port`.
+    #[inline]
+    #[must_use]
+    pub fn iop_dreq_ready(&self, port: Port) -> bool {
+        match port {
+            Port::Sif0 => self.sif0.free_words() > 0,
+            Port::Sif1 => !self.sif1.is_empty(),
+            Port::Sif2 => !self.sif2.is_empty() || self.sif2.free_words() > 0,
+        }
+    }
+}
+
 /// I/O processor DMA endpoint for one SIF port (`IopDmaPeer`, 32-bit word units).
 pub struct IopDmaPort<'a> {
     sif: &'a mut Sif,

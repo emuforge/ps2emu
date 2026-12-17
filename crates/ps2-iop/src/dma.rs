@@ -401,6 +401,29 @@ pub fn any_channel_active(channels: &[Channel; 13], dma_control: &[u32; 6]) -> b
     false
 }
 
+/// Returns whether any enabled, busy, non-halted channel is currently ready to
+/// transfer (memory-only OTC, forced burst, or its peripheral `dreq` is true).
+#[inline]
+#[must_use]
+pub fn any_channel_ready(
+    channels: &[Channel; 13],
+    dma_control: &[u32; 6],
+    mut dreq: impl FnMut(IopChannel) -> bool,
+) -> bool {
+    if (dma_control[IDX_DMACEN] & DMACEN_ENABLE) == 0 {
+        return false;
+    }
+    for (idx, ch) in channels.iter().enumerate() {
+        if ch.is_busy() && channel_enabled(dma_control, idx) && !is_channel_halted(ch) {
+            let forced = (ch.chcr & CHCR_FORCE) != 0;
+            if idx == (IopChannel::Otc as usize) || forced || dreq(ALL_CHANNELS[idx]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` when `ch` is paused (forced burst with bit 29) or hung
 /// (slice mode with bit 8, per ps2tek "IOP DMA").
 #[inline]

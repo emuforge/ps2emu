@@ -831,6 +831,19 @@ pub struct CoreDma<'a> {
     core: usize,
 }
 
+impl Spu2 {
+    /// Non-mutating IOP-side DMA readiness snapshot for `core` (`0` or `1`).
+    #[inline]
+    #[must_use]
+    pub fn core_dma_dreq_ready(&self, core: usize) -> bool {
+        if self.cores[core].adma_write_active(core) {
+            self.cores[core].adma_needs_data(core)
+        } else {
+            true
+        }
+    }
+}
+
 impl IopDmaPeer for CoreDma<'_> {
     fn dreq(&mut self, now: Cycle) -> bool {
         self.spu2.catch_up(now);

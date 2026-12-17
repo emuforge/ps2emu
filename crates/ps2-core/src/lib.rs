@@ -1543,6 +1543,9 @@ impl BusView<'_> {
                         self.deadline.earlier(self.bus.next_event());
                         if matches!(block, IoBlock::DmacChannels | IoBlock::Dmac) {
                             self.pump_graphics_pipeline(now);
+                            if self.iop_active && self.sif.iop_dreq_ready(ps2_sif::Port::Sif1) {
+                                self.deadline.earlier(self.iop.at.saturating_add(8));
+                            }
                         }
                         cost
                     }
@@ -2322,11 +2325,31 @@ impl Machine {
         self.refresh_deadline();
     }
 
+    /// Non-mutating IOP DMA peer readiness check matching [`MachineIopPeripherals::dma_dreq`].
+    #[inline]
+    fn iop_channel_dreq(&self, channel: IopChannel) -> bool {
+        match channel {
+            IopChannel::Sif2 => self.sif.iop_dreq_ready(ps2_sif::Port::Sif2),
+            IopChannel::Cdvd => self.cdvd.dma_dreq_ready(),
+            IopChannel::Spu2Core0 => self.spu2.core_dma_dreq_ready(0),
+            IopChannel::Spu2Core1 => self.spu2.core_dma_dreq_ready(1),
+            IopChannel::Sif0 => self.sif.iop_dreq_ready(ps2_sif::Port::Sif0),
+            IopChannel::Sif1 => self.sif.iop_dreq_ready(ps2_sif::Port::Sif1),
+            IopChannel::Sio2In => self.sio2.dma_in_ready(),
+            IopChannel::Sio2Out => self.sio2.dma_out_ready(),
+            _ => false,
+        }
+    }
+
     /// Next slice or hardware deadline for the I/O processor, or [`NEVER`] when inactive.
+    #[inline]
     #[must_use]
     pub fn iop_next_event(&self) -> Cycle {
         if self.iop_active {
-            self.iop.at.saturating_add(self.slice_cycles).min(self.iop.next_event())
+            self.iop
+                .at
+                .saturating_add(self.slice_cycles)
+                .min(self.iop.next_event_with_dreq(|ch| self.iop_channel_dreq(ch)))
         } else {
             NEVER
         }

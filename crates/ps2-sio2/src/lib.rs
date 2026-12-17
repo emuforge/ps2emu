@@ -495,6 +495,22 @@ pub struct Sio2InDma<'a> {
     sio2: &'a mut Sio2,
 }
 
+impl Sio2 {
+    /// Non-mutating IOP-side `SIO2in` DMA readiness snapshot.
+    #[inline]
+    #[must_use]
+    pub fn dma_in_ready(&self) -> bool {
+        usize::from(self.fifo_in_len) + 4 <= FIFO_CAPACITY
+    }
+
+    /// Non-mutating IOP-side `SIO2out` DMA readiness snapshot.
+    #[inline]
+    #[must_use]
+    pub fn dma_out_ready(&self) -> bool {
+        !self.transfer_busy && self.fifo_out_pos < self.fifo_out_len
+    }
+}
+
 impl IopDmaPeer for Sio2InDma<'_> {
     fn dreq(&mut self, now: Cycle) -> bool {
         self.sio2.catch_up(now);

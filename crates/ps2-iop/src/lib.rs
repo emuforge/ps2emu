@@ -342,6 +342,33 @@ impl Iop {
         earliest
     }
 
+    /// Earliest IOP cycle at which any timer or ready DMA channel needs service.
+    #[inline]
+    #[must_use]
+    fn next_hw_event_iop_with(&self, dreq: impl FnMut(IopChannel) -> bool) -> u64 {
+        let mut earliest = self.next_timer_event_iop();
+        if dma::any_channel_ready(&self.channels, &self.dma_control, dreq) {
+            earliest = earliest.min(self.iop_cycle.saturating_add(dma::CYCLES_PER_WORD));
+        }
+        earliest
+    }
+
+    /// Earliest EE cycle at which an IOP timer, ready DMA channel (queried via
+    /// `dreq`), or the IOP slice expires.
+    #[inline]
+    #[must_use]
+    pub fn next_event_with_dreq(&self, dreq: impl FnMut(IopChannel) -> bool) -> Cycle {
+        let domain = self.domain();
+        let next_hw_iop = self.next_hw_event_iop_with(dreq);
+        let hw_ee = if next_hw_iop == u64::MAX || next_hw_iop > u64::MAX / domain.ee {
+            NEVER
+        } else {
+            domain.ee_at(next_hw_iop)
+        };
+        let slice_ee = self.at.saturating_add(DEFAULT_SLICE_EE_CYCLES);
+        hw_ee.min(slice_ee)
+    }
+
     /// Earliest IOP cycle at which any timer or active DMA channel needs service.
     #[must_use]
     fn next_hw_event_iop(&self, dma_stalled: bool) -> u64 {
@@ -365,7 +392,12 @@ impl Iop {
 
         if target_iop > self.iop_cycle || target_iop > self.cpu.cycles {
             loop {
-                let next_hw = self.next_hw_event_iop(dma_stalled);
+                let next_hw = if dma_stalled {
+                    self.next_timer_event_iop()
+                } else {
+                    let ee_now = domain.ee_at(self.iop_cycle);
+                    self.next_hw_event_iop_with(|ch| periph.dma_dreq(ch, ee_now))
+                };
                 let step_target = target_iop.min(next_hw);
 
                 if self.cpu.cycles < step_target {
@@ -507,25 +539,27 @@ fn advance_hw_to<P: IopPeripherals>(
         }
     }
 
-    if !*dma_stalled && dma::any_channel_active(channels, dma_control) {
+    if !*dma_stalled {
         let domain = if ps1_mode { Domain::IOP_PS1 } else { Domain::IOP };
         let ee_now = domain.ee_at(target_iop);
-        let word_budget = delta / dma::CYCLES_PER_WORD;
-        if word_budget > 0 {
-            let outcome = dma::step_dma(
-                channels,
-                dma_control,
-                dma_irq_prev,
-                ram,
-                periph,
-                ee_now,
-                word_budget,
-            );
-            if outcome.raise_irq {
-                intc::raise_line(i_stat, IopIrq::Dma);
-            }
-            if !outcome.progressed && dma::any_channel_active(channels, dma_control) {
-                *dma_stalled = true;
+        if dma::any_channel_ready(channels, dma_control, |ch| periph.dma_dreq(ch, ee_now)) {
+            let word_budget = delta / dma::CYCLES_PER_WORD;
+            if word_budget > 0 {
+                let outcome = dma::step_dma(
+                    channels,
+                    dma_control,
+                    dma_irq_prev,
+                    ram,
+                    periph,
+                    ee_now,
+                    word_budget,
+                );
+                if outcome.raise_irq {
+                    intc::raise_line(i_stat, IopIrq::Dma);
+                }
+                if !outcome.progressed && dma::any_channel_active(channels, dma_control) {
+                    *dma_stalled = true;
+                }
             }
         }
     }

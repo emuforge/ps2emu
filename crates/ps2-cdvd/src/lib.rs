@@ -1088,6 +1088,15 @@ pub struct CdvdDrive {
     disc: Option<Disc>,
 }
 
+impl Cdvd {
+    /// Non-mutating IOP-side DMA readiness snapshot.
+    #[inline]
+    #[must_use]
+    pub const fn dma_dreq_ready(&self) -> bool {
+        matches!(self.phase, NPhase::WaitingDma) && self.sector_pos < self.sector_len
+    }
+}
+
 impl CdvdDrive {
     /// Creates an empty drive with no disc inserted.
     #[must_use]
@@ -1248,6 +1257,15 @@ impl Device for CdvdDrive {
     fn write128(&mut self, offset: u32, value: u128, now: Cycle) -> Cost {
         self.catch_up(now);
         self.state.write128(offset, value, now)
+    }
+}
+
+impl CdvdDrive {
+    /// Non-mutating IOP-side DMA readiness snapshot.
+    #[inline]
+    #[must_use]
+    pub fn dma_dreq_ready(&self) -> bool {
+        self.state.phase == NPhase::WaitingDma && self.state.sector_pos < self.state.sector_len
     }
 }
 
