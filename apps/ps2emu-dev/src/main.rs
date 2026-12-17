@@ -802,16 +802,16 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
             let fw_path =
                 opts.firmware.as_deref().ok_or("--firmware PATH is needed for compare")?;
             let disc = disc_path.map(Disc::open).transpose()?;
-            let report = compare::run_compare(
+            let report = compare::run_compare(compare::CompareRequest {
                 elf_bytes,
                 disc,
                 settings,
-                opts.sp,
-                fw_path,
+                initial_sp: opts.sp,
+                firmware_path: fw_path,
                 frames,
-                opts.detail,
-                opts.only,
-            )?;
+                detail: opts.detail,
+                only: opts.only,
+            })?;
             print!("{report}");
         }
         "info" => {
@@ -827,13 +827,27 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 for i in 0..usize::from(phnum) {
                     let base = phoff as usize + i * usize::from(phentsize);
                     if base + elf::PHDR_SIZE <= elf_bytes.len() {
-                        let p_type = u32::from_le_bytes(elf_bytes[base..base + 4].try_into().unwrap_or([0; 4]));
-                        let p_off = u32::from_le_bytes(elf_bytes[base + 4..base + 8].try_into().unwrap_or([0; 4]));
-                        let p_vaddr = u32::from_le_bytes(elf_bytes[base + 8..base + 12].try_into().unwrap_or([0; 4]));
-                        let p_paddr = u32::from_le_bytes(elf_bytes[base + 12..base + 16].try_into().unwrap_or([0; 4]));
-                        let p_filesz = u32::from_le_bytes(elf_bytes[base + 16..base + 20].try_into().unwrap_or([0; 4]));
-                        let p_memsz = u32::from_le_bytes(elf_bytes[base + 20..base + 24].try_into().unwrap_or([0; 4]));
-                        let p_flags = u32::from_le_bytes(elf_bytes[base + 24..base + 28].try_into().unwrap_or([0; 4]));
+                        let p_type = u32::from_le_bytes(
+                            elf_bytes[base..base + 4].try_into().unwrap_or([0; 4]),
+                        );
+                        let p_off = u32::from_le_bytes(
+                            elf_bytes[base + 4..base + 8].try_into().unwrap_or([0; 4]),
+                        );
+                        let p_vaddr = u32::from_le_bytes(
+                            elf_bytes[base + 8..base + 12].try_into().unwrap_or([0; 4]),
+                        );
+                        let p_paddr = u32::from_le_bytes(
+                            elf_bytes[base + 12..base + 16].try_into().unwrap_or([0; 4]),
+                        );
+                        let p_filesz = u32::from_le_bytes(
+                            elf_bytes[base + 16..base + 20].try_into().unwrap_or([0; 4]),
+                        );
+                        let p_memsz = u32::from_le_bytes(
+                            elf_bytes[base + 20..base + 24].try_into().unwrap_or([0; 4]),
+                        );
+                        let p_flags = u32::from_le_bytes(
+                            elf_bytes[base + 24..base + 28].try_into().unwrap_or([0; 4]),
+                        );
                         println!(
                             "  raw[{i}] type={p_type} off=0x{p_off:x} vaddr=0x{p_vaddr:08x} paddr=0x{p_paddr:08x} filesz=0x{p_filesz:x} memsz=0x{p_memsz:x} flags=0x{p_flags:x}"
                         );

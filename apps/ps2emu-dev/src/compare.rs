@@ -355,7 +355,7 @@ fn overlay_user_elf(
     let _ = validate_user_elf(elf_bytes)?;
     let loaded =
         elf::load_into_ram(elf_bytes, &mut machine.bus.ram).map_err(|e| format!("refused: {e}"))?;
-    invalidate_ee_caches(machine, |phys| phys >= EE_USER_RAM_BASE && phys < EE_RAM_END);
+    invalidate_ee_caches(machine, |phys| (EE_USER_RAM_BASE..EE_RAM_END).contains(&phys));
     machine.ee.pc = loaded.entry;
     machine.ee.next_pc = loaded.entry.wrapping_add(4);
     machine.ee.in_delay_slot = false;
@@ -606,7 +606,7 @@ impl Watched for Ps2Watched {
                 let start = EE_USER_RAM_BASE as usize;
                 self.machine.bus.ram[start..].copy_from_slice(&from.machine.bus.ram[start..]);
                 invalidate_ee_caches(&mut self.machine, |phys| {
-                    phys >= EE_USER_RAM_BASE && phys < EE_RAM_END
+                    (EE_USER_RAM_BASE..EE_RAM_END).contains(&phys)
                 });
             }
             "spr" => {
@@ -682,37 +682,41 @@ impl Watched for Ps2Watched {
     }
 }
 
-/// Boots an owner's local 4 MB BIOS ROM dump at `firmware_path` from
-/// `BFC0_0000h`, overlays `elf_bytes` into EE user RAM (`>= 0010_0000h`), and
-/// runs `forge_firmware::compare` for `frames` frames.
+/// Parameters for [`run_compare`].
+pub struct CompareRequest<'a> {
+    pub elf_bytes: &'a [u8],
+    pub disc: Option<forge_disc::Disc>,
+    pub settings: Settings,
+    pub initial_sp: u32,
+    pub firmware_path: &'a str,
+    pub frames: usize,
+    pub detail: usize,
+    pub only: Option<u32>,
+}
+
+/// Boots an owner's local 4 MB BIOS ROM dump at `request.firmware_path` from
+/// `BFC0_0000h`, overlays `request.elf_bytes` into EE user RAM (`>= 0010_0000h`),
+/// and runs `forge_firmware::compare` for `request.frames` frames.
 ///
 /// # Errors
 /// Returns an error if the ELF is refused, the ROM file cannot be read or fails
 /// structural validation, or the ROM fails to install its EE vector within the
 /// boot budget.
-pub fn run_compare(
-    elf_bytes: &[u8],
-    disc: Option<forge_disc::Disc>,
-    settings: Settings,
-    initial_sp: u32,
-    firmware_path: &str,
-    frames: usize,
-    detail: usize,
-    only: Option<u32>,
-) -> Result<String, String> {
-    let rom_bytes = std::fs::read(firmware_path).map_err(|e| format!("{firmware_path}: {e}"))?;
+pub fn run_compare(request: CompareRequest<'_>) -> Result<String, String> {
+    let rom_bytes = std::fs::read(request.firmware_path)
+        .map_err(|e| format!("{}: {e}", request.firmware_path))?;
     let mut watched = Ps2Watched::boot_with_elf(
-        settings,
+        request.settings,
         rom_bytes,
-        elf_bytes,
-        disc,
-        initial_sp,
+        request.elf_bytes,
+        request.disc,
+        request.initial_sp,
         DEFAULT_BOOT_BUDGET_CYCLES,
     )?;
     let options = CompareOptions {
-        frames,
-        detail,
-        only,
+        frames: request.frames,
+        detail: request.detail,
+        only: request.only,
         digits: 8,
         budget: 1,
         follow: 1,

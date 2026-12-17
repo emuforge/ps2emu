@@ -507,9 +507,9 @@ impl Bus {
                             let init = self.rdram_init[i];
                             if (init & 0x1F) == sdev {
                                 result = match sa {
-                                    0x21 => u32::from(init),          // INIT
-                                    0x23 => 0x0D0D,                   // CNFGA (128-Mbit / 16 MB)
-                                    0x24 => 0x0090,                   // CNFGB
+                                    0x21 => u32::from(init),                // INIT
+                                    0x23 => 0x0D0D, // CNFGA (128-Mbit / 16 MB)
+                                    0x24 => 0x0090, // CNFGB
                                     0x40 => u32::from(self.rdram_devid[i]), // DEVID
                                     _ => 0,
                                 };

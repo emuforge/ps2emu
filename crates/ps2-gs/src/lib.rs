@@ -1431,9 +1431,15 @@ mod tests {
         // VBlank start sets VSINT; VBlank end toggles FIELD.
         let timing = VideoTiming::NTSC;
         gs.catch_up(timing.vblank_start_cycle());
-        assert_ne!(gs.read64(Privileged::Csr.offset(), timing.vblank_start_cycle()).0 & CSR_VSINT, 0);
+        assert_ne!(
+            gs.read64(Privileged::Csr.offset(), timing.vblank_start_cycle()).0 & CSR_VSINT,
+            0
+        );
         gs.write64(Privileged::Csr.offset(), CSR_VSINT, timing.vblank_start_cycle());
-        assert_eq!(gs.read64(Privileged::Csr.offset(), timing.vblank_start_cycle()).0 & CSR_VSINT, 0);
+        assert_eq!(
+            gs.read64(Privileged::Csr.offset(), timing.vblank_start_cycle()).0 & CSR_VSINT,
+            0
+        );
 
         gs.catch_up(timing.frame_cycles());
         assert_ne!(gs.read64(Privileged::Csr.offset(), timing.frame_cycles()).0 & CSR_FIELD, 0);

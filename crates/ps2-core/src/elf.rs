@@ -511,8 +511,7 @@ mod tests {
     fn devkit_extended_ram_segment_above_32mb_is_skipped() {
         let code = [0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x04, 0x00];
         let tail = [1, 2, 3, 4, 5, 6, 7, 8];
-        let elf =
-            build_test_elf(0x0010_0008, &[(0x0010_0000, &code, 16), (0x0200_0000, &tail, 8)]);
+        let elf = build_test_elf(0x0010_0008, &[(0x0010_0000, &code, 16), (0x0200_0000, &tail, 8)]);
         let mut ram = vec![0xAA; EE_RAM_LEN];
 
         let info = load_into_ram(&elf, &mut ram).expect("devkit extended RAM tail is skipped");
