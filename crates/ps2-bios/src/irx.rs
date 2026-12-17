@@ -91,6 +91,14 @@ pub const EXPORT_NAME_LIBSD: &str = "libsd";
 pub const EXPORT_NAME_THBASE: &str = "thbase";
 /// Export-table name for `THREADMAN` semaphores (`ps2tek`, `ps2autotests`).
 pub const EXPORT_NAME_THSEMAP: &str = "thsemap";
+/// Export-table name for `THREADMAN` event flags (`ps2tek`, `ps2autotests`).
+pub const EXPORT_NAME_THEVENT: &str = "thevent";
+/// Export-table name for `THREADMAN` message boxes (`ps2tek`, `ps2autotests`).
+pub const EXPORT_NAME_THMSGBX: &str = "thmsgbx";
+/// Export-table name for `THREADMAN` variable-length memory pools (`ps2tek`, `ps2autotests`).
+pub const EXPORT_NAME_THVPOOL: &str = "thvpool";
+/// Export-table name for `THREADMAN` fixed-length memory pools (`ps2tek`, `ps2autotests`).
+pub const EXPORT_NAME_THFPOOL: &str = "thfpool";
 /// Export-table name for `SYSCLIB` (`ps2tek`, `ps2autotests`).
 pub const EXPORT_NAME_SYSCLIB: &str = "sysclib";
 /// Export-table name for `STDIO` (`ps2tek`, `ps2autotests`).

@@ -104,10 +104,11 @@ fn open_temp_iso(tag: &str, bytes: &[u8]) -> (PathBuf, Disc) {
     (path, disc)
 }
 
-fn wrap_ee_elf(entry: u32, code: &[u8]) -> Vec<u8> {
+fn wrap_ee_elf_with_bss(entry: u32, code: &[u8], bss_len: u32) -> Vec<u8> {
     let ph_off: u32 = 52;
     let code_off: u32 = 52 + 32;
     let filesz = code.len() as u32;
+    let memsz = filesz + bss_len;
     let mut elf = vec![0u8; code_off as usize + code.len()];
     elf[0..4].copy_from_slice(b"\x7FELF");
     elf[4] = 1; // ELFCLASS32
@@ -127,11 +128,15 @@ fn wrap_ee_elf(entry: u32, code: &[u8]) -> Vec<u8> {
     ph[8..12].copy_from_slice(&entry.to_le_bytes());
     ph[12..16].copy_from_slice(&entry.to_le_bytes());
     ph[16..20].copy_from_slice(&filesz.to_le_bytes());
-    ph[20..24].copy_from_slice(&filesz.to_le_bytes());
+    ph[20..24].copy_from_slice(&memsz.to_le_bytes());
     ph[24..28].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
     ph[28..32].copy_from_slice(&16u32.to_le_bytes());
     elf[code_off as usize..].copy_from_slice(code);
     elf
+}
+
+fn wrap_ee_elf(entry: u32, code: &[u8]) -> Vec<u8> {
+    wrap_ee_elf_with_bss(entry, code, 0)
 }
 
 /// Emits EE code that sends `len` `SifDmaTransfer` descriptors via syscall `77h`
@@ -1051,4 +1056,382 @@ fn ps2_bios_game_irx_threads_stdio_vblank_and_custom_sif_rpc_end_to_end() {
     );
 
     let _ = std::fs::remove_file(iso_path);
+}
+
+fn read_cstr_ee(ram: &[u8], addr: u32) -> String {
+    let start = (addr & 0x01FF_FFFF) as usize;
+    let end = ram[start..].iter().position(|&b| b == 0).unwrap_or(0);
+    String::from_utf8_lossy(&ram[start..start + end]).into_owned()
+}
+
+fn emit_copy_cstr(p: &mut Assembler, src_reg: u8, dst_addr: u32) {
+    p.mov(reg::T0, src_reg);
+    p.li32(reg::T1, dst_addr);
+    let done = p.new_label();
+    let lp = p.here();
+    p.lbu(reg::T2, reg::T0, 0);
+    p.sb(reg::T2, reg::T1, 0);
+    p.beq(reg::T2, reg::ZERO, done);
+    p.nop();
+    p.addiu(reg::T0, reg::T0, 1);
+    p.addiu(reg::T1, reg::T1, 1);
+    p.beq(reg::ZERO, reg::ZERO, lp);
+    p.nop();
+    p.bind(done);
+}
+
+#[test]
+fn ps2_bios_cold_boot_osdsys_launches_disc_boot2_elf_end_to_end() {
+    let entry = 0x0010_0000u32;
+    let out_base = 0x0024_0000u32;
+    let argv0_copy = 0x0024_0100u32;
+
+    let mut p = Assembler::new(entry);
+    // Record entry args (`$a0 = argc`, `$a1 = argv`), `argv[0]`, and `argv[1]` (NULL).
+    p.li32(reg::T8, out_base);
+    p.sw(reg::A0, reg::T8, 0); // out[0] = argc
+    p.sw(reg::A1, reg::T8, 4); // out[1] = argv
+    p.lw(reg::S0, reg::A1, 0); // argv[0]
+    p.lw(reg::S1, reg::A1, 4); // argv[1]
+    p.sw(reg::S0, reg::T8, 8); // out[2] = argv[0] ptr
+    p.sw(reg::S1, reg::T8, 12); // out[3] = argv[1] ptr (0)
+    emit_copy_cstr(&mut p, reg::S0, argv0_copy);
+
+    // Emit "OSDSYS-OK\n" to EE KPUTCHAR (`0x1000_F180`).
+    p.li32(reg::T0, 0x1000_F180);
+    for &b in b"OSDSYS-OK\n" {
+        p.addiu(reg::T1, reg::ZERO, i16::from(b));
+        p.sb(reg::T1, reg::T0, 0);
+    }
+
+    // Write marker word and exit cleanly via SYSCALL 04h (`Exit`).
+    p.li32(reg::T8, out_base);
+    p.li32(reg::T0, 0x05D5_B007);
+    p.sw(reg::T0, reg::T8, 16); // out[4] = marker
+    p.addiu(reg::V1, reg::ZERO, 0x04);
+    p.syscall();
+    p.nop();
+
+    let boot_elf = wrap_ee_elf_with_bss(entry, &p.finish(), 64);
+    let system_cnf = b"BOOT2 = cdrom0:\\SLUS_999.99;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n";
+    let (iso_bytes, _) =
+        build_synthetic_iso(&[("SYSTEM.CNF;1", system_cnf), ("SLUS_999.99;1", &boot_elf)]);
+    let (iso_path, disc) = open_temp_iso("osdsys-cold-boot", &iso_bytes);
+
+    let mut m = Machine::new(PowerOn::default(), false);
+    m.attach_disc(disc);
+    let exit_pc = m.boot_bios(PowerOn::default());
+    assert_eq!(m.ee.pc, ps2_bios::RESET_VECTOR);
+
+    // Allow enough frames for real 333ms CDVD spinup + PVD + SYSTEM.CNF + ELF read.
+    let run = m.run_until_pc(exit_pc, 180, Some(900_000_000));
+    assert_eq!(
+        run.stop,
+        StopReason::ReachedPc,
+        "cold-boot OSDSYS disc launch stalled at EE 0x{:08X} (IOP 0x{:08X})",
+        run.pc,
+        m.iop.cpu.pc,
+    );
+
+    let rd32 = |addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes([m.bus.ram[a], m.bus.ram[a + 1], m.bus.ram[a + 2], m.bus.ram[a + 3]])
+    };
+    assert_eq!(rd32(out_base + 16), 0x05D5_B007, "BOOT2 ELF executed and wrote marker");
+    assert_eq!(rd32(out_base), 1, "argc == 1");
+    assert!(rd32(out_base + 4) >= 0x01FF_E000, "argv staged in top user RAM");
+    assert_eq!(rd32(out_base + 12), 0, "argv[1] == NULL");
+    assert_eq!(
+        read_cstr_ee(&m.bus.ram, argv0_copy),
+        "cdrom0:\\SLUS_999.99;1",
+        "argv[0] matches SYSTEM.CNF BOOT2 path"
+    );
+    assert_eq!(m.kputchar_output(), b"OSDSYS-OK\n", "BOOT2 ELF wrote KPUTCHAR");
+
+    let _ = std::fs::remove_file(iso_path);
+}
+
+#[test]
+fn ps2_bios_syscall_06h_loadexecps2_resets_kernel_and_passes_argv() {
+    // Stage 2 ELF (`NEXT.ELF;1`): verifies argc == 2, both argv strings, fresh
+    // main tid == 1, old tid 2 and old semaphore 0 cleared, and BSS zeroed.
+    let next_entry = 0x0012_0000u32;
+    let out_base = 0x0026_0000u32;
+    let arg0_copy = 0x0026_0100u32;
+    let arg1_copy = 0x0026_0200u32;
+
+    let mut p2 = Assembler::new(next_entry);
+    p2.li32(reg::T8, out_base);
+    p2.sw(reg::A0, reg::T8, 0); // out[0] = argc
+    p2.sw(reg::A1, reg::T8, 4); // out[1] = argv
+    p2.lw(reg::S0, reg::A1, 0); // argv[0]
+    p2.lw(reg::S1, reg::A1, 4); // argv[1]
+    p2.lw(reg::S2, reg::A1, 8); // argv[2] (NULL)
+    p2.sw(reg::S2, reg::T8, 8); // out[2] = argv[2]
+    emit_copy_cstr(&mut p2, reg::S0, arg0_copy);
+    emit_copy_cstr(&mut p2, reg::S1, arg1_copy);
+
+    // GetThreadId (2Fh) -> must be 1.
+    p2.addiu(reg::V1, reg::ZERO, 0x2F);
+    p2.syscall();
+    p2.li32(reg::T8, out_base);
+    p2.sw(reg::V0, reg::T8, 12); // out[3] = tid (1)
+
+    // ReferThreadStatus (30h) on old helper tid=2 -> must fail (< 0).
+    p2.addiu(reg::A0, reg::ZERO, 2);
+    p2.li32(reg::A1, out_base + 0x80);
+    p2.addiu(reg::V1, reg::ZERO, 0x30);
+    p2.syscall();
+    p2.li32(reg::T8, out_base);
+    p2.sw(reg::V0, reg::T8, 16); // out[4] = ReferThreadStatus(2) (< 0)
+
+    // PollSema (45h) on old semaphore sid=1 -> must fail (-1).
+    p2.addiu(reg::A0, reg::ZERO, 1);
+    p2.addiu(reg::V1, reg::ZERO, 0x45);
+    p2.syscall();
+    p2.li32(reg::T8, out_base);
+    p2.sw(reg::V0, reg::T8, 20); // out[5] = PollSema(1) (-1)
+
+    // CreateSema (40h) -> must allocate fresh sid=1.
+    p2.li32(reg::T0, out_base + 0x40);
+    p2.sw(reg::ZERO, reg::T0, 0); // count = 0
+    p2.addiu(reg::T1, reg::ZERO, 1);
+    p2.sw(reg::T1, reg::T0, 4); // max_count = 1
+    p2.sw(reg::ZERO, reg::T0, 8); // init_count = 0
+    p2.mov(reg::A0, reg::T0);
+    p2.addiu(reg::V1, reg::ZERO, 0x40);
+    p2.syscall();
+    p2.li32(reg::T8, out_base);
+    p2.sw(reg::V0, reg::T8, 24); // out[6] = fresh sid (1)
+
+    // Marker + clean SYSCALL 04h exit.
+    p2.li32(reg::T0, 0xC4A1_0002);
+    p2.sw(reg::T0, reg::T8, 28); // out[7] = marker
+    p2.addiu(reg::V1, reg::ZERO, 0x04);
+    p2.syscall();
+    p2.nop();
+
+    let next_code = p2.finish();
+    let bss_addr = next_entry + next_code.len() as u32;
+    let next_elf = wrap_ee_elf_with_bss(next_entry, &next_code, 32);
+
+    let (iso_bytes, _) = build_synthetic_iso(&[("NEXT.ELF;1", &next_elf)]);
+    let (iso_path, disc) = open_temp_iso("loadexecps2-chain", &iso_bytes);
+
+    // Stage 1 ELF: creates a helper thread (tid=2) + semaphore (sid=0), dirties
+    // `NEXT.ELF`'s future BSS region, then calls SYSCALL 06h(`"cdrom0:\\NEXT.ELF;1"`, 2, argv).
+    let entry1 = 0x0010_0000u32;
+    let param_base = 0x0025_0000u32;
+    let path_addr = 0x0025_0100u32;
+    let arg1_addr = 0x0025_0180u32;
+    let argv_addr = 0x0025_0200u32;
+
+    let mut p1 = Assembler::new(entry1);
+    let helper_fn = p1.new_label();
+    let after_helper = p1.new_label();
+
+    p1.beq(reg::ZERO, reg::ZERO, after_helper);
+    p1.nop();
+    p1.bind(helper_fn);
+    let helper_addr = entry1 + p1.byte_len() as u32;
+    p1.addiu(reg::V1, reg::ZERO, 0x23); // ExitThread
+    p1.syscall();
+    p1.nop();
+
+    p1.bind(after_helper);
+    // Dirty the target BSS word so we confirm LoadExecPS2 zeroes `p_memsz - p_filesz`.
+    p1.li32(reg::T0, bss_addr);
+    p1.li32(reg::T1, 0xDEAD_BEEF);
+    p1.sw(reg::T1, reg::T0, 0);
+
+    // CreateThread (20h) -> creates tid=2.
+    p1.li32(reg::T0, param_base);
+    p1.sw(reg::ZERO, reg::T0, 0); // status
+    p1.li32(reg::T1, helper_addr);
+    p1.sw(reg::T1, reg::T0, 4); // func
+    p1.li32(reg::T1, 0x0025_8000);
+    p1.sw(reg::T1, reg::T0, 8); // stack
+    p1.addiu(reg::T1, reg::ZERO, 0x1000);
+    p1.sw(reg::T1, reg::T0, 12); // stack_size
+    p1.sw(reg::ZERO, reg::T0, 16); // gp
+    p1.addiu(reg::T1, reg::ZERO, 32);
+    p1.sw(reg::T1, reg::T0, 20); // init_priority
+    p1.mov(reg::A0, reg::T0);
+    p1.addiu(reg::V1, reg::ZERO, 0x20);
+    p1.syscall();
+
+    // CreateSema (40h) with init_count = 1 -> creates sid=0 (pollable before LoadExecPS2).
+    p1.li32(reg::T0, param_base + 0x40);
+    p1.addiu(reg::T1, reg::ZERO, 1);
+    p1.sw(reg::T1, reg::T0, 0); // count = 1
+    p1.sw(reg::T1, reg::T0, 4); // max_count = 1
+    p1.sw(reg::T1, reg::T0, 8); // init_count = 1
+    p1.mov(reg::A0, reg::T0);
+    p1.addiu(reg::V1, reg::ZERO, 0x40);
+    p1.syscall();
+
+    // Invoke SYSCALL 06h (`LoadExecPS2(path_addr, 2, argv_addr)`).
+    p1.li32(reg::A0, path_addr);
+    p1.addiu(reg::A1, reg::ZERO, 2);
+    p1.li32(reg::A2, argv_addr);
+    p1.addiu(reg::V1, reg::ZERO, 0x06);
+    p1.syscall();
+    p1.nop();
+
+    let elf1 = wrap_ee_elf(entry1, &p1.finish());
+
+    let mut m = Machine::new(PowerOn::default(), false);
+    m.attach_disc(disc);
+    let (_, exit_pc) =
+        m.load_elf_with_bios(&elf1, PowerOn::default(), DEFAULT_SIDELOAD_SP).expect("load elf1");
+
+    let wr = |ram: &mut [u8], addr: u32, bytes: &[u8]| {
+        ram[addr as usize..addr as usize + bytes.len()].copy_from_slice(bytes);
+    };
+    wr(&mut m.bus.ram, path_addr, b"cdrom0:\\NEXT.ELF;1\0");
+    wr(&mut m.bus.ram, arg1_addr, b"--stage=2\0");
+    wr(&mut m.bus.ram, argv_addr, &path_addr.to_le_bytes());
+    wr(&mut m.bus.ram, argv_addr + 4, &arg1_addr.to_le_bytes());
+    wr(&mut m.bus.ram, argv_addr + 8, &0u32.to_le_bytes());
+
+    let run = m.run_until_pc(exit_pc, 180, Some(900_000_000));
+    assert_eq!(
+        run.stop,
+        StopReason::ReachedPc,
+        "LoadExecPS2 chain-load stalled at EE 0x{:08X} (IOP 0x{:08X})",
+        run.pc,
+        m.iop.cpu.pc,
+    );
+
+    let rd32 = |addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes([m.bus.ram[a], m.bus.ram[a + 1], m.bus.ram[a + 2], m.bus.ram[a + 3]])
+    };
+    assert_eq!(rd32(out_base + 28), 0xC4A1_0002, "NEXT.ELF executed");
+    assert_eq!(rd32(out_base), 2, "NEXT.ELF received argc == 2");
+    assert!(rd32(out_base + 4) >= 0x01FF_E000, "argv staged in top user RAM");
+    assert_eq!(rd32(out_base + 8), 0, "argv[2] == NULL");
+    assert_eq!(read_cstr_ee(&m.bus.ram, arg0_copy), "cdrom0:\\NEXT.ELF;1");
+    assert_eq!(read_cstr_ee(&m.bus.ram, arg1_copy), "--stage=2");
+    assert_eq!(rd32(out_base + 12), 1, "GetThreadId() == 1 after LoadExecPS2");
+    assert!((rd32(out_base + 16) as i32) < 0, "old helper tid 2 cleared");
+    assert_eq!(rd32(out_base + 20) as i32, -1, "old semaphore 1 cleared");
+    assert_eq!(rd32(out_base + 24), 1, "fresh CreateSema allocates sid 1");
+    assert_eq!(rd32(bss_addr), 0, "PT_LOAD BSS region zeroed by LoadExecPS2");
+
+    let _ = std::fs::remove_file(iso_path);
+}
+
+#[test]
+fn ps2_bios_syscall_07h_execps2_resets_state_and_sets_registers() {
+    let entry = 0x0010_0000u32;
+    let out_base = 0x0027_0000u32;
+    let custom_gp = 0x0018_8000u32;
+    let custom_argc = 3u32;
+    let custom_argv = 0x0027_1000u32;
+
+    let mut p = Assembler::new(entry);
+    let lbl_target = p.new_label();
+    let lbl_after_target = p.new_label();
+
+    p.beq(reg::ZERO, reg::ZERO, lbl_after_target);
+    p.nop();
+
+    // Target function entered via SYSCALL 07h (`ExecPS2`).
+    p.bind(lbl_target);
+    let target_addr = entry + p.byte_len() as u32;
+    p.li32(reg::T0, out_base);
+    p.sw(reg::A0, reg::T0, 0); // out[0] = argc
+    p.sw(reg::A1, reg::T0, 4); // out[1] = argv
+    p.sw(reg::GP, reg::T0, 8); // out[2] = gp
+    p.sw(reg::SP, reg::T0, 12); // out[3] = sp
+    p.sw(reg::RA, reg::T0, 16); // out[4] = ra (launcher_wait_addr)
+    p.sw(reg::S0, reg::T0, 20); // out[5] = $s0 (must be 0)
+    p.sw(reg::S7, reg::T0, 24); // out[6] = $s7 (must be 0)
+    p.sw(reg::T5, reg::T0, 28); // out[7] = $t5 (must be 0)
+
+    // Verify old semaphore 1 was cleared and GetThreadId() == 1.
+    p.mov(reg::S1, reg::RA);
+    p.addiu(reg::V1, reg::ZERO, 0x2F);
+    p.syscall();
+    p.li32(reg::T0, out_base);
+    p.sw(reg::V0, reg::T0, 32); // out[8] = tid (1)
+
+    p.addiu(reg::A0, reg::ZERO, 1);
+    p.addiu(reg::V1, reg::ZERO, 0x45); // PollSema(1)
+    p.syscall();
+    p.li32(reg::T0, out_base);
+    p.sw(reg::V0, reg::T0, 36); // out[9] = PollSema(1) (-1)
+
+    p.li32(reg::T1, 0xE7EC_0007);
+    p.sw(reg::T1, reg::T0, 40); // out[10] = marker
+    // Return via `$ra` (`launcher_wait_addr`).
+    p.jr(reg::S1);
+    p.nop();
+
+    p.bind(lbl_after_target);
+    // Create a semaphore (sid=0, init_count=1) so we verify ExecPS2 clears it.
+    p.li32(reg::T0, out_base + 0x80);
+    p.addiu(reg::T1, reg::ZERO, 1);
+    p.sw(reg::T1, reg::T0, 0);
+    p.sw(reg::T1, reg::T0, 4);
+    p.sw(reg::T1, reg::T0, 8);
+    p.mov(reg::A0, reg::T0);
+    p.addiu(reg::V1, reg::ZERO, 0x40);
+    p.syscall();
+
+    // Dirty user registers before calling ExecPS2.
+    p.li32(reg::S0, 0x1111_2222);
+    p.li32(reg::S7, 0x3333_4444);
+    p.li32(reg::T5, 0x5555_6666);
+
+    p.li32(reg::A0, target_addr);
+    p.li32(reg::A1, custom_gp);
+    p.addiu(reg::A2, reg::ZERO, custom_argc as i16);
+    p.li32(reg::A3, custom_argv);
+    p.addiu(reg::V1, reg::ZERO, 0x07);
+    p.syscall();
+    p.nop();
+
+    let elf = wrap_ee_elf(entry, &p.finish());
+    let mut m = Machine::new(PowerOn::default(), false);
+    let (_, exit_pc) =
+        m.load_elf_with_bios(&elf, PowerOn::default(), DEFAULT_SIDELOAD_SP).expect("load elf");
+
+    let run = m.run_until_pc(exit_pc, 10, Some(50_000_000));
+    assert_eq!(run.stop, StopReason::ReachedPc, "ExecPS2 target failed at 0x{:08X}", run.pc);
+
+    let rd32 = |addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes([m.bus.ram[a], m.bus.ram[a + 1], m.bus.ram[a + 2], m.bus.ram[a + 3]])
+    };
+    assert_eq!(rd32(out_base + 40), 0xE7EC_0007, "ExecPS2 target executed");
+    assert_eq!(rd32(out_base), custom_argc, "$a0 == argc");
+    assert_eq!(rd32(out_base + 4), custom_argv, "$a1 == argv");
+    assert_eq!(rd32(out_base + 8), custom_gp, "$gp == custom_gp");
+    assert_eq!(rd32(out_base + 12), 0x01FF_0000, "$sp == 0x01FF_0000");
+    assert_eq!(rd32(out_base + 16), exit_pc, "$ra == launcher_wait_addr");
+    assert_eq!(rd32(out_base + 20), 0, "$s0 zeroed");
+    assert_eq!(rd32(out_base + 24), 0, "$s7 zeroed");
+    assert_eq!(rd32(out_base + 28), 0, "$t5 zeroed");
+    assert_eq!(rd32(out_base + 32), 1, "GetThreadId() == 1");
+    assert_eq!(rd32(out_base + 36) as i32, -1, "old semaphore cleared by ExecPS2");
+}
+
+#[test]
+fn ps2_bios_cold_boot_without_disc_reaches_launcher_within_one_frame() {
+    let mut m = Machine::new(PowerOn::default(), false);
+    let exit_pc = m.boot_bios(PowerOn::default());
+    assert_eq!(m.ee.pc, ps2_bios::RESET_VECTOR);
+
+    let run = m.run_until_pc(exit_pc, 1, Some(4_900_000));
+    assert_eq!(
+        run.stop,
+        StopReason::ReachedPc,
+        "no-disc cold boot failed to reach launcher_wait_addr 0x{exit_pc:08X} \
+         (stopped at 0x{:08X}, cycles={})",
+        run.pc,
+        m.now,
+    );
+    assert!(m.now < 4_900_000, "no-disc cold boot exceeded 1 frame: {} EE cycles", m.now);
 }

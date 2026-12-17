@@ -12,10 +12,11 @@
 //! Every MIPS I load (`lw`, `lh`, `lhu`, `lb`, `lbu`) emitted here respects
 //! the R3000A load-delay slot so `forge-r3000` executes every routine cleanly.
 //!
-//! **Not known:** exact retail `ctype_table` bitflag assignments, whether
-//! `wmemcopy`/`wmemset` `size` is in bytes or words, and exact retail `%p`
-//! prefix/zero-padding formatting. Provisional standard-C / byte-count
-//! implementations are used until settled by boundary comparison.
+//! **Not known:** exact retail `ctype_table` bitflag assignments and whether
+//! `wmemcopy`/`wmemset` `size` is in bytes or words. Provisional standard-C /
+//! byte-count implementations are used until settled by boundary comparison.
+//! (`%p` emits lowercase hex with no `"0x"` prefix per observed
+//! `tests/kernel/iop/libc/sprintf.expected`.)
 
 use crate::iop_kernel::sparse_exports;
 use crate::irx::{
@@ -1739,13 +1740,12 @@ fn emit_sysclib_fmt_ops(
     b.asm.beq(reg::ZERO, reg::ZERO, fmt_int);
     b.asm.nop();
 
-    // '%p': provisional standard "0x" + lowercase hex (exact retail prefix/padding not known).
+    // '%p': lowercase hex without "0x" prefix (matches `tests/kernel/iop/libc/sprintf.expected`).
     b.asm.bind(conv_p);
     b.asm.lw(reg::T0, reg::S3, 0);
     b.asm.addiu(reg::S3, reg::S3, 4);
     b.asm.sw(reg::ZERO, reg::SP, 96);
-    b.asm.addiu(reg::T3, reg::ZERO, 2); // "0x"
-    b.asm.sw(reg::T3, reg::SP, 100);
+    b.asm.sw(reg::ZERO, reg::SP, 100);
     b.asm.addiu(reg::T1, reg::ZERO, 16);
     b.asm.mov(reg::T2, reg::ZERO);
 
@@ -1972,9 +1972,10 @@ fn emit_sysclib_fmt_ops(
 /// Builds the `rom0:STDIO` relocatable ELF32 IRX (`ps2tek`, "BIOS IOP STDIO").
 ///
 /// Registers `"stdio"` version `0x0103` with exports `00h`, `04h`..`0Eh`.
-/// Formatted output (`printf`, `fdprintf`, `vfdprintf`) formats into a
-/// 256-byte stack buffer via `sysclib 2Ah` (`vsprintf`) and writes through
-/// `ioman 07h` (`write`, routing `fd=1`/`fd=2` to `IOP_TTY_RING_ADDR`).
+/// Formatted output (`printf`, `fdprintf`, `vfdprintf`) streams arbitrarily
+/// long formatted text through `sysclib 12h` (`prnt`) using a 64-byte stack
+/// chunk buffer flushed via `ioman 07h` (`write`, routing `fd=1`/`fd=2` to
+/// `IOP_TTY_RING_ADDR`).
 #[must_use]
 pub fn build_stdio_irx() -> Vec<u8> {
     let mut b = IrxBuilder::new();
@@ -1988,6 +1989,7 @@ pub fn build_stdio_irx() -> Vec<u8> {
     let lbl_fdputc = b.asm.new_label();
     let lbl_fdputs = b.asm.new_label();
     let lbl_vfdprintf = b.asm.new_label();
+    let lbl_vfd_putc = b.asm.new_label();
 
     let exports = sparse_exports(&[
         (0x00, lbl_start),
@@ -2008,9 +2010,9 @@ pub fn build_stdio_irx() -> Vec<u8> {
     let imp_reg_lib = lc_stubs[0];
     let io_stubs = b.emit_import_table(EXPORT_NAME_IOMAN, 0x0101, &[0x07]);
     let imp_write = io_stubs[0];
-    let sc_stubs = b.emit_import_table(EXPORT_NAME_SYSCLIB, 0x0103, &[0x1B, 0x2A]);
-    let imp_strlen = sc_stubs[0];
-    let imp_vsprintf = sc_stubs[1];
+    let sc_stubs = b.emit_import_table(EXPORT_NAME_SYSCLIB, 0x0103, &[0x12, 0x1B]);
+    let imp_prnt = sc_stubs[0];
+    let imp_strlen = sc_stubs[1];
 
     // 00h _start: register `"stdio"` v0103 export table with LOADCORE.
     b.asm.bind(lbl_start);
@@ -2135,30 +2137,75 @@ pub fn build_stdio_irx() -> Vec<u8> {
     b.asm.addiu(reg::A2, reg::SP, 8);
     // Fall through into 0Eh vfdprintf($a0 = fd, $a1 = fmt, $a2 = ap).
     b.asm.bind(lbl_vfdprintf);
-    // Frame (288 bytes): 0..15 arg home, 16..271 stack buf (256 B), 272..283 saved regs.
-    b.asm.addiu(reg::SP, reg::SP, -288);
-    b.asm.sw(reg::S0, reg::SP, 272);
-    b.asm.sw(reg::S1, reg::SP, 276);
-    b.asm.sw(reg::RA, reg::SP, 280);
-    b.asm.mov(reg::S0, reg::A0); // fd
-    b.asm.addiu(reg::A0, reg::SP, 16); // buf
-    b.jal_reloc(imp_vsprintf);
+    // Frame (112 bytes):
+    //   0..15:   outgoing arg home
+    //   16..79:  64-byte chunk buffer (ctx + 0)
+    //   80:      ctx.fd  (ctx + 64)
+    //   84:      ctx.len (ctx + 68)
+    //   88..103: saved $s0, $s1, $ra, $t6
+    // Streams via `sysclib 12h` (`prnt`) so arbitrarily large formatted strings
+    // never overflow small thread stacks, and preserves `$t6` across `printf`
+    // for callers with uninitialized `lwl`/`lwr` targets (`tests/cpu/iop/lsu`).
+    b.asm.addiu(reg::SP, reg::SP, -112);
+    b.asm.sw(reg::S0, reg::SP, 88);
+    b.asm.sw(reg::S1, reg::SP, 92);
+    b.asm.sw(reg::RA, reg::SP, 96);
+    b.asm.sw(reg::T6, reg::SP, 100);
+    b.asm.sw(reg::A0, reg::SP, 80); // ctx.fd
+    b.asm.sw(reg::ZERO, reg::SP, 84); // ctx.len = 0
+    b.asm.mov(reg::A3, reg::A2); // ap
+    b.asm.mov(reg::A2, reg::A1); // fmt
+    b.asm.addiu(reg::A1, reg::SP, 16); // ctx = &buf[0]
+    b.la_reloc(reg::A0, lbl_vfd_putc); // callback
+    b.jal_reloc(imp_prnt);
     b.asm.nop();
-    b.asm.mov(reg::S1, reg::V0); // formatted len
+    b.asm.mov(reg::S1, reg::V0); // total formatted len
+    b.asm.lw(reg::T0, reg::SP, 84); // remaining ctx.len
+    b.asm.nop();
     let vfd_done = b.asm.new_label();
-    b.asm.blez(reg::S1, vfd_done);
+    b.asm.blez(reg::T0, vfd_done);
     b.asm.nop();
-    b.asm.mov(reg::A0, reg::S0); // fd
+    b.asm.lw(reg::A0, reg::SP, 80); // ctx.fd
     b.asm.addiu(reg::A1, reg::SP, 16); // buf
-    b.asm.mov(reg::A2, reg::S1); // len
+    b.asm.mov(reg::A2, reg::T0); // len
     b.jal_reloc(imp_write);
     b.asm.nop();
     b.asm.bind(vfd_done);
     b.asm.mov(reg::V0, reg::S1);
-    b.asm.lw(reg::S0, reg::SP, 272);
-    b.asm.lw(reg::S1, reg::SP, 276);
-    b.asm.lw(reg::RA, reg::SP, 280);
-    b.asm.addiu(reg::SP, reg::SP, 288); // fills load-delay slot of $ra
+    b.asm.lw(reg::S0, reg::SP, 88);
+    b.asm.lw(reg::S1, reg::SP, 92);
+    b.asm.lw(reg::T6, reg::SP, 100);
+    b.asm.lw(reg::RA, reg::SP, 96);
+    b.asm.addiu(reg::SP, reg::SP, 112); // fills load-delay slot of $ra
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // Streaming `prnt` callback: `vfd_putc($a0 = ctx, $a1 = ch)`.
+    b.asm.bind(lbl_vfd_putc);
+    let vp_no_flush = b.asm.new_label();
+    b.asm.lw(reg::T0, reg::A0, 68); // len
+    b.asm.nop();
+    b.asm.addu(reg::T1, reg::A0, reg::T0);
+    b.asm.sb(reg::A1, reg::T1, 0);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.sw(reg::T0, reg::A0, 68);
+    b.asm.sltiu(reg::T1, reg::T0, 64);
+    b.asm.bne(reg::T1, reg::ZERO, vp_no_flush);
+    b.asm.nop();
+    b.asm.addiu(reg::SP, reg::SP, -24);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::RA, reg::SP, 20);
+    b.asm.mov(reg::S0, reg::A0); // ctx
+    b.asm.lw(reg::A0, reg::S0, 64); // fd
+    b.asm.mov(reg::A1, reg::S0); // buf
+    b.asm.addiu(reg::A2, reg::ZERO, 64);
+    b.jal_reloc(imp_write);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::S0, 68); // len = 0
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::RA, reg::SP, 20);
+    b.asm.addiu(reg::SP, reg::SP, 24); // fills load-delay slot of $ra
+    b.asm.bind(vp_no_flush);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -2248,7 +2295,7 @@ mod tests {
         for imp in stdio_imps {
             patched += linker.link_import(&mut ram, imp);
         }
-        // 1 IOMAN stub (`07h`) + 2 SYSCLIB stubs (`1Bh`, `2Ah`); LOADCORE not registered here.
+        // 1 IOMAN stub (`07h`) + 2 SYSCLIB stubs (`12h`, `1Bh`); LOADCORE not registered here.
         assert_eq!(patched, 3);
     }
 }

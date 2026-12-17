@@ -29,10 +29,15 @@
 
 use crate::ee_threads::{
     CTX_RA, CTX_V0, EE_DMAC_HEADS_ADDR, EE_DMAC_NODES_ADDR, EE_INTC_HEADS_ADDR, EE_INTC_NODES_ADDR,
-    HNODE_ARG, HNODE_HANDLER, HNODE_ID, HNODE_NEXT, alloc_stage3_labels,
-    emit_context_switch_helpers, emit_stage3_boot_init, emit_stage3_handlers,
+    EE_TCB_SIZE, EE_TCB_TABLE_ADDR, HNODE_ARG, HNODE_HANDLER, HNODE_ID, HNODE_NEXT, TCB_ENTRY_FUNC,
+    TCB_FUNC, TCB_GP, alloc_stage3_labels, emit_context_switch_helpers, emit_stage3_boot_init,
+    emit_stage3_handlers,
 };
 use crate::mips::{Assembler, Label, cop0, reg};
+use crate::sif_rpc::{
+    SID_CDVDFSV_INIT, SID_CDVDFSV_NCMD, SID_CDVDFSV_SCMD, SID_CDVDFSV_SEARCH, SIF_CMD_INIT,
+    SIF_CMD_RPC_BIND, SIF_CMD_RPC_CALL,
+};
 
 /// KSEG0 base where the EE kernel image is loaded (`ps2tek`, "BIOS Boot Process").
 pub const EE_KERNEL_BASE: u32 = 0x8000_0000;
@@ -87,8 +92,36 @@ pub(crate) const DATA_CONFIG_WORD: i16 = 0x40;
 /// Physical address of the 4 KB EE SIF1 source-chain descriptor buffer in EE
 /// kernel RAM (`0001_2000h`..`0001_2FFFh`), used by syscall `77h`.
 pub const EE_SIF_CHAIN_PHYS: u32 = 0x0001_2000;
-/// KSEG0 virtual address of the EE SIF1 source-chain descriptor buffer.
-const EE_SIF_CHAIN_ADDR: u32 = EE_KERNEL_BASE | EE_SIF_CHAIN_PHYS;
+/// KSEG1 uncached virtual address of the EE SIF1 source-chain descriptor buffer
+/// so DMAC ch 6 always observes freshly written chain tags even with D-cache on.
+const EE_SIF_CHAIN_ADDR: u32 = 0xA000_0000 | EE_SIF_CHAIN_PHYS;
+
+/// EE kernel scratch base for `LoadExecPS2` (`06h`) and `rom0:OSDSYS`
+/// (`8003_8000h..8003_BFFFh`), well clear of the game-patch regions
+/// `8007_6000h..8007_FFFFh` and `8008_1FC0h..8008_2FFFh`.
+const EE_LOADEXEC_SCRATCH_PHYS: u32 = 0x0003_8000;
+const SCRATCH_PATH_UC: u32 = 0xA000_0000 | EE_LOADEXEC_SCRATCH_PHYS;
+const SCRATCH_PKT_TX_PHYS: u32 = EE_LOADEXEC_SCRATCH_PHYS + 0x100;
+const SCRATCH_PKT_TX_UC: u32 = 0xA000_0000 | SCRATCH_PKT_TX_PHYS;
+const SCRATCH_SDD_UC: u32 = 0xA000_0000 | (EE_LOADEXEC_SCRATCH_PHYS + 0x180);
+const SCRATCH_PAYLOAD_PHYS: u32 = EE_LOADEXEC_SCRATCH_PHYS + 0x200;
+const SCRATCH_PAYLOAD_UC: u32 = 0xA000_0000 | SCRATCH_PAYLOAD_PHYS;
+const SCRATCH_REPLY_PHYS: u32 = EE_LOADEXEC_SCRATCH_PHYS + 0x400;
+const SCRATCH_REPLY_UC: u32 = 0xA000_0000 | SCRATCH_REPLY_PHYS;
+const SCRATCH_ARGV_PTR_UC: u32 = 0xA000_0000 | (EE_LOADEXEC_SCRATCH_PHYS + 0x600);
+const SCRATCH_SIF0_RECV_PHYS: u32 = EE_LOADEXEC_SCRATCH_PHYS + 0x800;
+const SCRATCH_SIF0_RECV_UC: u32 = 0xA000_0000 | SCRATCH_SIF0_RECV_PHYS;
+const SCRATCH_SYSCNF_PHYS: u32 = EE_LOADEXEC_SCRATCH_PHYS + 0x1000;
+const SCRATCH_SYSCNF_UC: u32 = 0xA000_0000 | SCRATCH_SYSCNF_PHYS;
+const SCRATCH_ARGV_TMP_K0: u32 = EE_KERNEL_BASE | (EE_LOADEXEC_SCRATCH_PHYS + 0x2000);
+
+/// Top user RAM area (`01FF_E000h..01FF_FFFFh`, 8 KB) where `LoadExecPS2` stages
+/// `(argc, argv)` above the default `01FF_0000h` stack so loading a new ELF
+/// never clobbers its arguments.
+const EE_ARGV_STAGE_USER: u32 = 0x01FF_E000;
+const EE_ARGV_STAGE_K0: u32 = EE_KERNEL_BASE | EE_ARGV_STAGE_USER;
+const EE_ARGV_STAGE_MAX: u32 = 0x2000;
+const EE_DEFAULT_MAIN_SP: u32 = 0x01FF_0000;
 
 // EE hardware register addresses (KSEG1 uncached; `ps2tek`, "I/O Maps").
 const EE_D_CTRL: u32 = 0xB000_E000;
@@ -252,6 +285,9 @@ pub struct EeKernelBuild {
     pub image: Vec<u8>,
     /// Pre-populated 256-entry syscall table (KSEG0 addresses) for `0x8001_0000`.
     pub syscall_table: [u32; EE_SYSCALL_TABLE_LEN],
+    /// KSEG0 address immediately after EE/IOP SIF sync, `DATA_BOOT_DONE = 1`,
+    /// and `EE_BOOT_STATUS` setup, right before entering `rom0:OSDSYS`.
+    pub boot_ready_addr: u32,
     /// KSEG0 address of the minimal launcher wait loop (`rom0:OSDSYS` role).
     pub launcher_wait_addr: u32,
 }
@@ -303,6 +339,8 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let lbl_common_exc = a.new_label();
     let lbl_interrupt = a.new_label();
     let lbl_entry = a.new_label();
+    let lbl_boot_ready = a.new_label();
+    let lbl_osdsys = a.new_label();
     let lbl_launcher_wait = a.new_label();
     let lbl_save_context_body = a.new_label();
     let lbl_restore_context_eret = a.new_label();
@@ -312,6 +350,8 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let lbl_sys_01 = a.new_label();
     let lbl_sys_02 = a.new_label();
     let lbl_sys_04 = a.new_label();
+    let lbl_sys_06 = a.new_label();
+    let lbl_sys_07 = a.new_label();
     let lbl_sys_14 = a.new_label();
     let lbl_sys_15 = a.new_label();
     let lbl_sys_16 = a.new_label();
@@ -440,7 +480,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.sw(reg::ZERO, reg::T0, DATA_CONFIG_WORD);
 
     // Initialize Stage 3 TCB, ready-queue, semaphore, handler, and SIF SREG tables.
-    emit_stage3_boot_init(&mut a);
+    emit_stage3_boot_init(&mut a, s3.reset_tables);
 
     // Enable EE DMAC master bit (`D_CTRL.DMAE = 1`) so SIF0/SIF1 transfers work
     // immediately after boot (`ps2tek`, "DMAC I/O"), and unmask `INTC_MASK` bit 12
@@ -500,7 +540,12 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.mtc0(reg::T0, cop0::STATUS);
     a.sync();
 
-    // Enter minimal ROM launcher idle loop (`rom0:OSDSYS` role).
+    // Boot-ready handoff point (ELF sideloaders stop here before `rom0:OSDSYS`).
+    a.bind(lbl_boot_ready);
+    a.j(lbl_osdsys);
+    a.nop();
+
+    // Minimal ROM launcher idle loop (`rom0:OSDSYS` idle / `SYSCALL 04h` exit target).
     a.bind(lbl_launcher_wait);
     a.beq(reg::ZERO, reg::ZERO, lbl_launcher_wait);
     a.nop();
@@ -1476,6 +1521,22 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     emit_stage3_handlers(&mut a, &s3, lbl_restore_context_eret, lbl_launcher_wait);
 
     // ------------------------------------------------------------------------
+    // Kernel SIF/CDVDFSV helpers, `LoadExecPS2` (`06h`), `ExecPS2` (`07h`),
+    // and standalone `rom0:OSDSYS` disc/ELF launcher.
+    // ------------------------------------------------------------------------
+    let sif_helpers = emit_kernel_sif_helpers(&mut a, lbl_sys_77, lbl_sys_78);
+    emit_sys_07_execps2(&mut a, lbl_sys_07, s3.reset_tables, lbl_launcher_wait);
+    emit_sys_06_loadexecps2(
+        &mut a,
+        lbl_sys_06,
+        lbl_sys_07,
+        lbl_sys_64,
+        lbl_launcher_wait,
+        &sif_helpers,
+    );
+    emit_osdsys_launcher(&mut a, lbl_osdsys, lbl_launcher_wait, &sif_helpers);
+
+    // ------------------------------------------------------------------------
     // Now all handler labels are bound: emit `lbl_init_table` to populate the
     // 256-entry syscall table at `EE_SYSCALL_TABLE_ADDR` at boot time.
     // ------------------------------------------------------------------------
@@ -1484,6 +1545,8 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         (0x01, lbl_sys_01),
         (0x02, lbl_sys_02),
         (0x04, lbl_sys_04),
+        (0x06, lbl_sys_06),
+        (0x07, lbl_sys_07),
         (0x10, s3.sys_10),
         (0x11, s3.sys_11),
         (0x12, s3.sys_12),
@@ -1575,6 +1638,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jr(reg::RA);
     a.nop();
 
+    let boot_ready_addr = a.label_addr(lbl_boot_ready).expect("boot ready bound");
     let launcher_wait_addr = a.label_addr(lbl_launcher_wait).expect("launcher wait bound");
     let image = a.finish();
     assert!(
@@ -1583,5 +1647,1104 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         image.len()
     );
 
-    EeKernelBuild { image, syscall_table, launcher_wait_addr }
+    EeKernelBuild { image, syscall_table, boot_ready_addr, launcher_wait_addr }
+}
+
+/// Internal MIPS helper subroutine labels shared by `LoadExecPS2` (`06h`) and
+/// `rom0:OSDSYS`.
+struct KernelSifHelpers {
+    kernel_sif_init: Label,
+    sif_rpc_bind: Label,
+    sif_rpc_call: Label,
+    cd_search_scratch_path: Label,
+    cd_read_sectors: Label,
+}
+
+/// Emits EE kernel-space SIF/CDVDFSV RPC helper subroutines using kernel scratch
+/// (`0003_8000h..0003_9FFFh`) via uncached KSEG1 (`A003_8000h..`) so DMA buffers
+/// remain coherent regardless of D-cache state.
+fn emit_kernel_sif_helpers(
+    a: &mut Assembler,
+    lbl_sys_77: Label,
+    lbl_sys_78: Label,
+) -> KernelSifHelpers {
+    let sub_sif_tx = a.new_label();
+    let kernel_sif_init = a.new_label();
+    let sif_rpc_bind = a.new_label();
+    let sif_rpc_call = a.new_label();
+    let cd_search_scratch_path = a.new_label();
+    let cd_read_sectors = a.new_label();
+
+    // `sub_sif_tx($a0 = len, $a1 = wait_sif0)`:
+    // Sends `$a0` descriptors from `SCRATCH_SDD_UC` via `lbl_sys_77`, waits for
+    // SIF1 `D6_CHCR.STR == 0`, and when `$a1 != 0` arms SIF0 before transmit and
+    // polls `D_STAT` bit 5 until the IOP `REND`/reply arrives.
+    a.bind(sub_sif_tx);
+    a.addiu(reg::SP, reg::SP, -16);
+    a.sw(reg::RA, reg::SP, 0);
+    a.sw(reg::S0, reg::SP, 4);
+    a.sw(reg::S1, reg::SP, 8);
+    a.mov(reg::S0, reg::A1); // wait_sif0
+    a.mov(reg::S1, reg::A0); // len
+
+    let tx_no_arm = a.new_label();
+    a.beq(reg::S0, reg::ZERO, tx_no_arm);
+    a.nop();
+    a.li32(reg::T0, EE_D_STAT);
+    a.addiu(reg::T1, reg::ZERO, 1 << 5);
+    a.sw(reg::T1, reg::T0, 0); // W1C clear stale SIF0 status
+    a.jal(lbl_sys_78); // D5_QWC = 0, D5_CHCR = 0x0184
+    a.nop();
+    a.bind(tx_no_arm);
+
+    a.li32(reg::A0, SCRATCH_SDD_UC);
+    a.mov(reg::A1, reg::S1);
+    a.jal(lbl_sys_77);
+    a.nop();
+
+    // Wait for SIF1 channel 6 completion (`D6_CHCR.STR == 0`).
+    a.li32(reg::T0, EE_D6_CHCR);
+    let wait_sif1 = a.here();
+    a.lw(reg::T1, reg::T0, 0);
+    a.andi(reg::T1, reg::T1, 0x0100);
+    a.bne(reg::T1, reg::ZERO, wait_sif1);
+    a.nop();
+
+    let tx_done = a.new_label();
+    a.beq(reg::S0, reg::ZERO, tx_done);
+    a.nop();
+    a.li32(reg::T0, EE_D_STAT);
+    let wait_sif0 = a.here();
+    a.lw(reg::T1, reg::T0, 0);
+    a.andi(reg::T1, reg::T1, 1 << 5);
+    a.beq(reg::T1, reg::ZERO, wait_sif0);
+    a.nop();
+    a.sw(reg::T1, reg::T0, 0); // W1C clear SIF0 status
+
+    a.bind(tx_done);
+    a.lw(reg::RA, reg::SP, 0);
+    a.lw(reg::S0, reg::SP, 4);
+    a.lw(reg::S1, reg::SP, 8);
+    a.addiu(reg::SP, reg::SP, 16);
+    a.jr(reg::RA);
+    a.nop();
+
+    // `sub_kernel_sif_init()`:
+    // Ensures DMAC master enable (`D_CTRL.DMAE = 1`) and sends `SIF_CMD_INIT`
+    // (`opt = 0` registering `SCRATCH_SIF0_RECV_PHYS`, then `opt = 1` waiting
+    // for IOP's `SET_SREG` SIF0 reply).
+    a.bind(kernel_sif_init);
+    a.addiu(reg::SP, reg::SP, -16);
+    a.sw(reg::RA, reg::SP, 0);
+
+    // Wait for any in-flight SIF1 transfer, then enable DMAC master bit.
+    a.li32(reg::T0, EE_D6_CHCR);
+    let init_wait_d6 = a.here();
+    a.lw(reg::T1, reg::T0, 0);
+    a.andi(reg::T1, reg::T1, 0x0100);
+    a.bne(reg::T1, reg::ZERO, init_wait_d6);
+    a.nop();
+    a.li32(reg::T0, EE_D_CTRL);
+    a.lw(reg::T1, reg::T0, 0);
+    a.ori(reg::T1, reg::T1, 1);
+    a.sw(reg::T1, reg::T0, 0);
+
+    // Clear SMFLG bit 17 (`0x0002_0000`, W1C) so we can unambiguously wait for
+    // IOP to process `SIF_CMD_INIT(opt = 0)`.
+    a.li32(reg::T0, EE_SIF_SMFLG);
+    a.li32(reg::T1, 0x0002_0000);
+    a.sw(reg::T1, reg::T0, 0);
+
+    // Build 32-byte `SIF_CMD_INIT(opt = 0, buff = SCRATCH_SIF0_RECV_PHYS)`.
+    a.li32(reg::T0, SCRATCH_PKT_TX_UC);
+    a.addiu(reg::T1, reg::ZERO, 32);
+    a.sw(reg::T1, reg::T0, 0);
+    a.sw(reg::ZERO, reg::T0, 4);
+    a.li32(reg::T1, SIF_CMD_INIT);
+    a.sw(reg::T1, reg::T0, 8);
+    a.sw(reg::ZERO, reg::T0, 12); // opt = 0
+    a.li32(reg::T1, SCRATCH_SIF0_RECV_PHYS);
+    a.sw(reg::T1, reg::T0, 16);
+    a.sw(reg::ZERO, reg::T0, 20);
+    a.sw(reg::ZERO, reg::T0, 24);
+    a.sw(reg::ZERO, reg::T0, 28);
+
+    // Build 1-entry SDD targeting IOP's `SMCOM` receive buffer.
+    a.li32(reg::T2, EE_SIF_SMCOM);
+    a.lw(reg::T2, reg::T2, 0);
+    a.li32(reg::T0, SCRATCH_SDD_UC);
+    a.li32(reg::T1, SCRATCH_PKT_TX_PHYS);
+    a.sw(reg::T1, reg::T0, 0);
+    a.sw(reg::T2, reg::T0, 4);
+    a.addiu(reg::T1, reg::ZERO, 32);
+    a.sw(reg::T1, reg::T0, 8);
+    a.sw(reg::ZERO, reg::T0, 12);
+
+    a.addiu(reg::A0, reg::ZERO, 1);
+    a.mov(reg::A1, reg::ZERO);
+    a.jal(sub_sif_tx);
+    a.nop();
+
+    // Poll `SMFLG & 0x0002_0000` until IOP acknowledges `opt = 0`.
+    a.li32(reg::T0, EE_SIF_SMFLG);
+    a.li32(reg::T2, 0x0002_0000);
+    let wait_opt0 = a.here();
+    a.lw(reg::T1, reg::T0, 0);
+    a.and(reg::T1, reg::T1, reg::T2);
+    a.beq(reg::T1, reg::ZERO, wait_opt0);
+    a.nop();
+
+    // Send `SIF_CMD_INIT(opt = 1)` and wait for IOP's SIF0 `SET_SREG` reply.
+    a.li32(reg::T0, SCRATCH_PKT_TX_UC);
+    a.addiu(reg::T1, reg::ZERO, 1);
+    a.sw(reg::T1, reg::T0, 12); // opt = 1
+    a.addiu(reg::A0, reg::ZERO, 1);
+    a.addiu(reg::A1, reg::ZERO, 1);
+    a.jal(sub_sif_tx);
+    a.nop();
+
+    a.lw(reg::RA, reg::SP, 0);
+    a.addiu(reg::SP, reg::SP, 16);
+    a.jr(reg::RA);
+    a.nop();
+
+    // `sub_sif_rpc_bind($a0 = sid) -> ($v0 = server, $v1 = buff)`.
+    a.bind(sif_rpc_bind);
+    a.addiu(reg::SP, reg::SP, -16);
+    a.sw(reg::RA, reg::SP, 0);
+
+    a.li32(reg::T0, SCRATCH_PKT_TX_UC);
+    a.addiu(reg::T1, reg::ZERO, 48);
+    a.sw(reg::T1, reg::T0, 0);
+    a.sw(reg::ZERO, reg::T0, 4);
+    a.li32(reg::T1, SIF_CMD_RPC_BIND);
+    a.sw(reg::T1, reg::T0, 8);
+    a.sw(reg::ZERO, reg::T0, 12);
+    a.addiu(reg::T1, reg::ZERO, 1);
+    a.sw(reg::T1, reg::T0, 16); // rec_id
+    a.li32(reg::T2, SCRATCH_PKT_TX_PHYS);
+    a.sw(reg::T2, reg::T0, 20); // pkt_addr
+    a.sw(reg::T1, reg::T0, 24); // rpc_id
+    a.li32(reg::T2, EE_LOADEXEC_SCRATCH_PHYS + 0x600);
+    a.sw(reg::T2, reg::T0, 28); // client
+    a.sw(reg::A0, reg::T0, 32); // sid
+    a.sw(reg::ZERO, reg::T0, 36);
+    a.sw(reg::ZERO, reg::T0, 40);
+    a.sw(reg::ZERO, reg::T0, 44);
+
+    a.li32(reg::T2, EE_SIF_SMCOM);
+    a.lw(reg::T2, reg::T2, 0);
+    a.li32(reg::T0, SCRATCH_SDD_UC);
+    a.li32(reg::T1, SCRATCH_PKT_TX_PHYS);
+    a.sw(reg::T1, reg::T0, 0);
+    a.sw(reg::T2, reg::T0, 4);
+    a.addiu(reg::T1, reg::ZERO, 48);
+    a.sw(reg::T1, reg::T0, 8);
+    a.sw(reg::ZERO, reg::T0, 12);
+
+    a.addiu(reg::A0, reg::ZERO, 1);
+    a.addiu(reg::A1, reg::ZERO, 1);
+    a.jal(sub_sif_tx);
+    a.nop();
+
+    a.li32(reg::T0, SCRATCH_SIF0_RECV_UC);
+    a.lw(reg::V0, reg::T0, 36); // REND.server
+    a.lw(reg::V1, reg::T0, 40); // REND.buff
+    a.lw(reg::RA, reg::SP, 0);
+    a.addiu(reg::SP, reg::SP, 16);
+    a.jr(reg::RA);
+    a.nop();
+
+    // `sub_sif_rpc_call($a0 = server, $a1 = iop_buff, $a2 = fno, $a3 = send_size, $t0 = recv_size)`:
+    // Sends payload from `SCRATCH_PAYLOAD_PHYS` and receives reply into `SCRATCH_REPLY_PHYS`.
+    a.bind(sif_rpc_call);
+    a.addiu(reg::SP, reg::SP, -16);
+    a.sw(reg::RA, reg::SP, 0);
+
+    a.li32(reg::T1, SCRATCH_PKT_TX_UC);
+    a.addiu(reg::T2, reg::ZERO, 64);
+    a.sw(reg::T2, reg::T1, 0);
+    a.sw(reg::ZERO, reg::T1, 4);
+    a.li32(reg::T2, SIF_CMD_RPC_CALL);
+    a.sw(reg::T2, reg::T1, 8);
+    a.sw(reg::ZERO, reg::T1, 12);
+    a.addiu(reg::T2, reg::ZERO, 2);
+    a.sw(reg::T2, reg::T1, 16); // rec_id
+    a.li32(reg::T3, SCRATCH_PKT_TX_PHYS);
+    a.sw(reg::T3, reg::T1, 20); // pkt_addr
+    a.sw(reg::T2, reg::T1, 24); // rpc_id
+    a.li32(reg::T3, EE_LOADEXEC_SCRATCH_PHYS + 0x600);
+    a.sw(reg::T3, reg::T1, 28); // client
+    a.sw(reg::A2, reg::T1, 32); // rpc_number (fno)
+    a.sw(reg::A3, reg::T1, 36); // send_size
+    a.li32(reg::T3, SCRATCH_REPLY_PHYS);
+    a.sw(reg::T3, reg::T1, 40); // receive
+    a.sw(reg::T0, reg::T1, 44); // recv_size
+    a.sw(reg::ZERO, reg::T1, 48); // rmode
+    a.sw(reg::A0, reg::T1, 52); // server
+    a.sw(reg::ZERO, reg::T1, 56);
+    a.sw(reg::ZERO, reg::T1, 60);
+
+    a.li32(reg::T2, EE_SIF_SMCOM);
+    a.lw(reg::T2, reg::T2, 0);
+    a.li32(reg::T1, SCRATCH_SDD_UC);
+    // Descriptor 0: payload -> iop_buff
+    a.li32(reg::T3, SCRATCH_PAYLOAD_PHYS);
+    a.sw(reg::T3, reg::T1, 0);
+    a.sw(reg::A1, reg::T1, 4);
+    a.sw(reg::A3, reg::T1, 8);
+    a.sw(reg::ZERO, reg::T1, 12);
+    // Descriptor 1: CALL packet -> IOP SMCOM
+    a.li32(reg::T3, SCRATCH_PKT_TX_PHYS);
+    a.sw(reg::T3, reg::T1, 16);
+    a.sw(reg::T2, reg::T1, 20);
+    a.addiu(reg::T3, reg::ZERO, 64);
+    a.sw(reg::T3, reg::T1, 24);
+    a.sw(reg::ZERO, reg::T1, 28);
+
+    a.addiu(reg::A0, reg::ZERO, 2);
+    a.addiu(reg::A1, reg::ZERO, 1);
+    a.jal(sub_sif_tx);
+    a.nop();
+
+    a.lw(reg::RA, reg::SP, 0);
+    a.addiu(reg::SP, reg::SP, 16);
+    a.jr(reg::RA);
+    a.nop();
+
+    // `sub_cd_search_scratch_path() -> $v0 = found (1/0)`:
+    // Calls `CDVDFSV` `80000597h` using the short wire (`send_size = 292 < 296`)
+    // with path from `SCRATCH_PATH_UC`, leaving `{ lsn (+0), size (+4), ..., found (+32) }`
+    // in `SCRATCH_REPLY_UC`.
+    a.bind(cd_search_scratch_path);
+    a.addiu(reg::SP, reg::SP, -16);
+    a.sw(reg::RA, reg::SP, 0);
+
+    // Zero the 36-byte `sceCdlFILE` prefix in `SCRATCH_PAYLOAD_UC`.
+    a.li32(reg::T0, SCRATCH_PAYLOAD_UC);
+    a.addiu(reg::T1, reg::T0, 36);
+    let zero_hdr = a.here();
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.addiu(reg::T0, reg::T0, 4);
+    a.bne(reg::T0, reg::T1, zero_hdr);
+    a.nop();
+
+    // Copy up to 255 bytes + NUL from `SCRATCH_PATH_UC` into `SCRATCH_PAYLOAD_UC + 36`.
+    a.li32(reg::T0, SCRATCH_PATH_UC);
+    a.li32(reg::T1, SCRATCH_PAYLOAD_UC + 36);
+    a.addiu(reg::T2, reg::ZERO, 255);
+    let cp_path_done = a.new_label();
+    let cp_path = a.here();
+    a.lbu(reg::T3, reg::T0, 0);
+    a.beq(reg::T3, reg::ZERO, cp_path_done);
+    a.nop();
+    a.sb(reg::T3, reg::T1, 0);
+    a.addiu(reg::T0, reg::T0, 1);
+    a.addiu(reg::T1, reg::T1, 1);
+    a.addiu(reg::T2, reg::T2, -1);
+    a.bne(reg::T2, reg::ZERO, cp_path);
+    a.nop();
+    a.bind(cp_path_done);
+    a.sb(reg::ZERO, reg::T1, 0);
+
+    a.li32(reg::A0, SID_CDVDFSV_SEARCH);
+    a.jal(sif_rpc_bind);
+    a.nop();
+    let srch_ret = a.new_label();
+    a.beq(reg::V0, reg::ZERO, srch_ret);
+    a.nop();
+
+    a.mov(reg::A0, reg::V0);
+    a.mov(reg::A1, reg::V1);
+    a.mov(reg::A2, reg::ZERO);
+    a.addiu(reg::A3, reg::ZERO, 292); // < 296 -> short wire returning found at +32
+    a.addiu(reg::T0, reg::ZERO, 48);
+    a.jal(sif_rpc_call);
+    a.nop();
+
+    a.li32(reg::T0, SCRATCH_REPLY_UC);
+    a.lw(reg::V0, reg::T0, 32); // found (1 / 0)
+    a.bind(srch_ret);
+    a.lw(reg::RA, reg::SP, 0);
+    a.addiu(reg::SP, reg::SP, 16);
+    a.jr(reg::RA);
+    a.nop();
+
+    // `sub_cd_read_sectors($a0 = lsn, $a1 = sectors, $a2 = ee_phys_dst) -> $v0 = 1 | 0`:
+    // Calls `CDVDFSV` `80000595h` `fno = 01h` (`sceCdRead`), DMAing sectors to `ee_phys_dst`.
+    a.bind(cd_read_sectors);
+    a.addiu(reg::SP, reg::SP, -32);
+    a.sw(reg::RA, reg::SP, 0);
+    a.sw(reg::S0, reg::SP, 4);
+    a.sw(reg::S1, reg::SP, 8);
+    a.sw(reg::S2, reg::SP, 12);
+    a.mov(reg::S0, reg::A0); // lsn
+    a.mov(reg::S1, reg::A1); // sectors
+    a.mov(reg::S2, reg::A2); // ee_phys_dst
+
+    a.li32(reg::A0, SID_CDVDFSV_NCMD);
+    a.jal(sif_rpc_bind);
+    a.nop();
+    let rd_ret = a.new_label();
+    a.beq(reg::V0, reg::ZERO, rd_ret);
+    a.nop();
+
+    a.li32(reg::T0, SCRATCH_PAYLOAD_UC);
+    a.sw(reg::S0, reg::T0, 0); // lbn
+    a.sw(reg::S1, reg::T0, 4); // sectors
+    a.sw(reg::S2, reg::T0, 8); // ee_buf (physical)
+    a.sw(reg::ZERO, reg::T0, 12);
+
+    a.mov(reg::A0, reg::V0);
+    a.mov(reg::A1, reg::V1);
+    a.addiu(reg::A2, reg::ZERO, 1); // fno = 01h sceCdRead
+    a.addiu(reg::A3, reg::ZERO, 32);
+    a.addiu(reg::T0, reg::ZERO, 16);
+    a.jal(sif_rpc_call);
+    a.nop();
+    a.addiu(reg::V0, reg::ZERO, 1);
+
+    a.bind(rd_ret);
+    a.lw(reg::RA, reg::SP, 0);
+    a.lw(reg::S0, reg::SP, 4);
+    a.lw(reg::S1, reg::SP, 8);
+    a.lw(reg::S2, reg::SP, 12);
+    a.addiu(reg::SP, reg::SP, 32);
+    a.jr(reg::RA);
+    a.nop();
+
+    KernelSifHelpers {
+        kernel_sif_init,
+        sif_rpc_bind,
+        sif_rpc_call,
+        cd_search_scratch_path,
+        cd_read_sectors,
+    }
+}
+
+/// Emits EE syscall `07h` (`ExecPS2($a0 = entry, $a1 = gp, $a2 = argc, $a3 = argv)`).
+///
+/// Resets Stage 3 thread/semaphore/handler tables and user kernel scalars,
+/// seeds TCB 0 (`EENULL`) and TCB 1 (main thread), zeroes all user GPRs except
+/// `$a0 = argc`, `$a1 = argv`, `$gp = gp`, `$sp = 01FF_0000h`, and
+/// `$ra = launcher_wait_addr`, then `ERET`s cleanly into `entry` (`ps2tek`,
+/// "BIOS EE Syscalls" `07h`). Never returns.
+fn emit_sys_07_execps2(
+    a: &mut Assembler,
+    lbl_sys_07: Label,
+    lbl_reset_tables: Label,
+    lbl_launcher_wait: Label,
+) {
+    a.bind(lbl_sys_07);
+    a.mov(reg::S0, reg::A0); // entry
+    a.mov(reg::S1, reg::A1); // gp
+    a.mov(reg::S2, reg::A2); // argc
+    a.mov(reg::S3, reg::A3); // argv
+
+    // Re-initialize Stage 3 tables (TCBs 0..255, 128 ready queues, 256 semas,
+    // INTC & DMAC handler chains, TCB 0 & TCB 1); preserves `$s0..$s3` & SREGs.
+    a.jal(lbl_reset_tables);
+    a.nop();
+
+    // Reset user kernel scalar state.
+    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.sw(reg::ZERO, reg::T0, DATA_SAVED_USER_SP);
+    a.sw(reg::ZERO, reg::T0, DATA_NEG_SAVED_RA);
+    a.li32(reg::T1, EE_DEFAULT_MAIN_SP);
+    a.sw(reg::T1, reg::T0, DATA_MAIN_STACK_BASE);
+    a.sw(reg::T1, reg::T0, DATA_HEAP_END);
+    a.sw(reg::ZERO, reg::T0, DATA_VSYNC_FLAG_PTR);
+    a.sw(reg::ZERO, reg::T0, DATA_VSYNC_CSR_PTR);
+    a.addiu(reg::T1, reg::ZERO, 1);
+    a.sw(reg::T1, reg::T0, DATA_CUR_TID);
+    a.sw(reg::ZERO, reg::T0, DATA_NEED_RESCHED);
+    a.sw(reg::T1, reg::T0, DATA_NEXT_HANDLER_ID);
+    a.sw(reg::ZERO, reg::T0, DATA_IRQ_RESCHED);
+    a.sw(reg::ZERO, reg::T0, DATA_IRQ_DEPTH);
+
+    // Seed TCB 1 (`entry`, `gp`).
+    a.li32(reg::T0, EE_TCB_TABLE_ADDR + EE_TCB_SIZE);
+    a.sw(reg::S0, reg::T0, TCB_FUNC);
+    a.sw(reg::S0, reg::T0, TCB_ENTRY_FUNC);
+    a.sw(reg::S1, reg::T0, TCB_GP);
+
+    // Set COP0.EPC = entry and COP0.Status = EE_BOOT_STATUS | EXL so ERET
+    // clears EXL and enters user `entry` with interrupts enabled.
+    a.mtc0(reg::S0, cop0::EPC);
+    a.li32(reg::T0, EE_BOOT_STATUS | 0x0002);
+    a.mtc0(reg::T0, cop0::STATUS);
+    a.sync();
+
+    a.mthi(reg::ZERO);
+    a.mtlo(reg::ZERO);
+    a.mthi1(reg::ZERO);
+    a.mtlo1(reg::ZERO);
+    a.mtsa(reg::ZERO);
+
+    // Zero a 16-byte quadword at `EE_SYSCALL_FRAME_ADDR` so `lq` clears all 128 bits.
+    a.li32(reg::K0, EE_SYSCALL_FRAME_ADDR);
+    a.sw(reg::ZERO, reg::K0, 0);
+    a.sw(reg::ZERO, reg::K0, 4);
+    a.sw(reg::ZERO, reg::K0, 8);
+    a.sw(reg::ZERO, reg::K0, 12);
+
+    for &r in &[
+        reg::AT,
+        reg::V0,
+        reg::V1,
+        reg::A0,
+        reg::A1,
+        reg::A2,
+        reg::A3,
+        reg::T0,
+        reg::T1,
+        reg::T2,
+        reg::T3,
+        reg::T4,
+        reg::T5,
+        reg::T6,
+        reg::T7,
+        reg::S4,
+        reg::S5,
+        reg::S6,
+        reg::S7,
+        reg::T8,
+        reg::T9,
+        reg::K1,
+        reg::GP,
+        reg::SP,
+        reg::FP,
+        reg::RA,
+    ] {
+        a.lq(r, reg::K0, 0);
+    }
+
+    a.mov(reg::A0, reg::S2); // argc
+    a.mov(reg::A1, reg::S3); // argv
+    a.mov(reg::GP, reg::S1); // gp
+    a.li32(reg::SP, EE_DEFAULT_MAIN_SP);
+    let launcher_wait_addr = a.label_addr(lbl_launcher_wait).expect("launcher wait bound");
+    a.li32(reg::RA, launcher_wait_addr);
+
+    a.lq(reg::S0, reg::K0, 0);
+    a.lq(reg::S1, reg::K0, 0);
+    a.lq(reg::S2, reg::K0, 0);
+    a.lq(reg::S3, reg::K0, 0);
+    a.lq(reg::K0, reg::K0, 0);
+
+    a.eret();
+    a.nop();
+}
+
+/// Emits EE syscall `06h` (`LoadExecPS2($a0 = path, $a1 = argc, $a2 = argv)`).
+///
+/// Copies `path` into EE kernel scratch (`8003_8000h`), safely stages
+/// `(argc, argv)` into top user RAM (`01FF_E000h..01FF_FFFFh`), reads the ELF
+/// from disc via real IOP `CDVDFSV` SIF RPCs (`80000592h`, `80000597h`,
+/// `80000595h`), validates and loads all `PT_LOAD` segments + zeroes BSS,
+/// flushes D-cache and I-cache, and chains directly into `07h` (`ExecPS2`).
+fn emit_sys_06_loadexecps2(
+    a: &mut Assembler,
+    lbl_sys_06: Label,
+    lbl_sys_07: Label,
+    lbl_sys_64: Label,
+    lbl_launcher_wait: Label,
+    sif: &KernelSifHelpers,
+) {
+    a.bind(lbl_sys_06);
+    let fail = a.new_label();
+
+    // 1. Copy `path` (up to 255 bytes + NUL) into `SCRATCH_PATH_UC`.
+    a.beq(reg::A0, reg::ZERO, fail);
+    a.nop();
+    a.li32(reg::T0, SCRATCH_PATH_UC);
+    let path_copied = a.new_label();
+    a.beq(reg::A0, reg::T0, path_copied);
+    a.nop();
+    a.mov(reg::T1, reg::A0);
+    a.addiu(reg::T2, reg::ZERO, 255);
+    let path_loop = a.here();
+    let path_end = a.new_label();
+    a.lbu(reg::T3, reg::T1, 0);
+    a.beq(reg::T3, reg::ZERO, path_end);
+    a.nop();
+    a.sb(reg::T3, reg::T0, 0);
+    a.addiu(reg::T1, reg::T1, 1);
+    a.addiu(reg::T0, reg::T0, 1);
+    a.addiu(reg::T2, reg::T2, -1);
+    a.bne(reg::T2, reg::ZERO, path_loop);
+    a.nop();
+    a.bind(path_end);
+    a.sb(reg::ZERO, reg::T0, 0);
+    a.bind(path_copied);
+
+    // Reject empty path.
+    a.li32(reg::T0, SCRATCH_PATH_UC);
+    a.lbu(reg::T1, reg::T0, 0);
+    a.beq(reg::T1, reg::ZERO, fail);
+    a.nop();
+
+    // 2. Stage `(argc = $a1, argv = $a2)` into `SCRATCH_ARGV_TMP_K0` first (so
+    //    caller-provided pointers anywhere in user RAM cannot self-overlap),
+    //    then copy to top user RAM `EE_ARGV_STAGE_K0` (`01FF_E000h..01FF_FFFFh`).
+    a.mov(reg::S6, reg::ZERO); // staged_argc
+    a.mov(reg::S7, reg::ZERO); // staged_argv
+    let argv_done = a.new_label();
+    a.blez(reg::A1, argv_done);
+    a.nop();
+    a.beq(reg::A2, reg::ZERO, argv_done);
+    a.nop();
+
+    // Clamp `argc` to 64 entries so the pointer table is at most 260 bytes.
+    a.mov(reg::S6, reg::A1);
+    a.sltiu(reg::T0, reg::S6, 65);
+    let argc_ok = a.new_label();
+    a.bne(reg::T0, reg::ZERO, argc_ok);
+    a.nop();
+    a.addiu(reg::S6, reg::ZERO, 64);
+    a.bind(argc_ok);
+
+    a.li32(reg::S7, EE_ARGV_STAGE_USER);
+    a.addiu(reg::T3, reg::S6, 1);
+    a.sll(reg::T3, reg::T3, 2); // str_off = (argc + 1) * 4
+
+    a.mov(reg::T0, reg::ZERO); // i = 0
+    a.li32(reg::T8, SCRATCH_ARGV_TMP_K0);
+    let argv_loop = a.here();
+    let argv_next = a.new_label();
+    a.sll(reg::T4, reg::T0, 2);
+    a.addu(reg::T5, reg::A2, reg::T4);
+    a.lw(reg::T1, reg::T5, 0); // src_ptr = argv[i]
+    a.addu(reg::T6, reg::T8, reg::T4); // &tmp_ptrs[i]
+    let argv_null_entry = a.new_label();
+    a.beq(reg::T1, reg::ZERO, argv_null_entry);
+    a.nop();
+
+    // Store user-mode pointer `EE_ARGV_STAGE_USER + str_off` into `tmp_ptrs[i]`.
+    a.addu(reg::T7, reg::S7, reg::T3);
+    a.sw(reg::T7, reg::T6, 0);
+
+    // Copy string bytes up to `EE_ARGV_STAGE_MAX - 1`.
+    let str_copy_done = a.new_label();
+    let str_copy_loop = a.here();
+    a.sltiu(reg::T5, reg::T3, (EE_ARGV_STAGE_MAX - 1) as i16);
+    a.beq(reg::T5, reg::ZERO, str_copy_done);
+    a.nop();
+    a.lbu(reg::T2, reg::T1, 0);
+    a.beq(reg::T2, reg::ZERO, str_copy_done);
+    a.nop();
+    a.addu(reg::T5, reg::T8, reg::T3);
+    a.sb(reg::T2, reg::T5, 0);
+    a.addiu(reg::T1, reg::T1, 1);
+    a.addiu(reg::T3, reg::T3, 1);
+    a.beq(reg::ZERO, reg::ZERO, str_copy_loop);
+    a.nop();
+
+    a.bind(str_copy_done);
+    a.addu(reg::T5, reg::T8, reg::T3);
+    a.sb(reg::ZERO, reg::T5, 0);
+    a.sltiu(reg::T5, reg::T3, (EE_ARGV_STAGE_MAX - 1) as i16);
+    a.beq(reg::T5, reg::ZERO, argv_next);
+    a.nop();
+    a.addiu(reg::T3, reg::T3, 1);
+    a.beq(reg::ZERO, reg::ZERO, argv_next);
+    a.nop();
+
+    a.bind(argv_null_entry);
+    a.sw(reg::ZERO, reg::T6, 0);
+
+    a.bind(argv_next);
+    a.addiu(reg::T0, reg::T0, 1);
+    a.bne(reg::T0, reg::S6, argv_loop);
+    a.nop();
+
+    // Trailing NULL pointer `argv[argc] = 0`.
+    a.sll(reg::T4, reg::S6, 2);
+    a.addu(reg::T6, reg::T8, reg::T4);
+    a.sw(reg::ZERO, reg::T6, 0);
+
+    // Copy staged block (`$t3 + 1` bytes, <= `EE_ARGV_STAGE_MAX`) to `EE_ARGV_STAGE_K0`.
+    a.mov(reg::T0, reg::T8);
+    a.li32(reg::T1, EE_ARGV_STAGE_K0);
+    a.addiu(reg::T3, reg::T3, 1);
+    a.addu(reg::T2, reg::T8, reg::T3);
+    let argv_commit = a.here();
+    a.lbu(reg::T4, reg::T0, 0);
+    a.sb(reg::T4, reg::T1, 0);
+    a.addiu(reg::T0, reg::T0, 1);
+    a.addiu(reg::T1, reg::T1, 1);
+    a.bne(reg::T0, reg::T2, argv_commit);
+    a.nop();
+    a.bind(argv_done);
+
+    // 3. Initialize SIF0/SIF1 (`SIF_CMD_INIT` opt=0 & opt=1) and `CDVDFSV` Init (`80000592h`).
+    a.jal(sif.kernel_sif_init);
+    a.nop();
+    a.li32(reg::A0, SID_CDVDFSV_INIT);
+    a.jal(sif.sif_rpc_bind);
+    a.nop();
+    let skip_cd_init = a.new_label();
+    a.beq(reg::V0, reg::ZERO, skip_cd_init);
+    a.nop();
+    a.li32(reg::T0, SCRATCH_PAYLOAD_UC);
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.mov(reg::A0, reg::V0);
+    a.mov(reg::A1, reg::V1);
+    a.mov(reg::A2, reg::ZERO);
+    a.addiu(reg::A3, reg::ZERO, 16);
+    a.addiu(reg::T0, reg::ZERO, 16);
+    a.jal(sif.sif_rpc_call);
+    a.nop();
+    a.bind(skip_cd_init);
+
+    // 4. Search `path` via `CDVDFSV` `80000597h` short wire.
+    a.jal(sif.cd_search_scratch_path);
+    a.nop();
+    a.beq(reg::V0, reg::ZERO, fail);
+    a.nop();
+
+    a.li32(reg::T0, SCRATCH_REPLY_UC);
+    a.lw(reg::S0, reg::T0, 0); // lsn
+    a.lw(reg::S1, reg::T0, 4); // file_size
+    a.sltiu(reg::T1, reg::S1, 52); // must hold at least 52-byte ELF32 header
+    a.bne(reg::T1, reg::ZERO, fail);
+    a.nop();
+    a.li32(reg::T1, 0x01EB_0000); // max ELF size leaving room below 01FC_0000h
+    a.sltu(reg::T2, reg::T1, reg::S1);
+    a.bne(reg::T2, reg::ZERO, fail);
+    a.nop();
+
+    // 5. Compute high EE RAM staging buffer `(0x01FC_0000 - aligned_size) & !0xFFF`
+    //    and DMA ELF sectors from disc via `CDVDFSV` `80000595h` `fno = 01h`.
+    a.addiu(reg::T1, reg::S1, 2047);
+    a.srl(reg::T1, reg::T1, 11); // sectors = ceil(file_size / 2048)
+    a.sll(reg::T2, reg::T1, 11); // aligned_size = sectors * 2048
+    a.li32(reg::T3, 0x01FC_0000);
+    a.subu(reg::S2, reg::T3, reg::T2);
+    a.li32(reg::T3, 0xFFFF_F000);
+    a.and(reg::S2, reg::S2, reg::T3); // staging_phys
+    a.li32(reg::T3, 0x0010_0000);
+    a.sltu(reg::T4, reg::S2, reg::T3);
+    a.bne(reg::T4, reg::ZERO, fail);
+    a.nop();
+
+    a.mov(reg::A0, reg::S0); // lsn
+    a.mov(reg::A1, reg::T1); // sectors
+    a.mov(reg::A2, reg::S2); // staging_phys
+    a.jal(sif.cd_read_sectors);
+    a.nop();
+    a.beq(reg::V0, reg::ZERO, fail);
+    a.nop();
+
+    // 6. Validate ELF32 little-endian MIPS executable header (`\x7FELF`,
+    //    `ELFCLASS32`, `ELFDATA2LSB`, `ET_EXEC`, `EM_MIPS`) via KSEG1 view.
+    a.li32(reg::T0, 0xA000_0000);
+    a.or(reg::S0, reg::S2, reg::T0); // elf_base (KSEG1 uncached)
+
+    a.lw(reg::T0, reg::S0, 0);
+    a.li32(reg::T1, 0x464C_457F); // "\x7FELF"
+    a.bne(reg::T0, reg::T1, fail);
+    a.nop();
+    a.lbu(reg::T0, reg::S0, 4); // EI_CLASS == 1 (ELFCLASS32)
+    a.addiu(reg::T1, reg::ZERO, 1);
+    a.bne(reg::T0, reg::T1, fail);
+    a.nop();
+    a.lbu(reg::T0, reg::S0, 5); // EI_DATA == 1 (ELFDATA2LSB)
+    a.bne(reg::T0, reg::T1, fail);
+    a.nop();
+    a.lhu(reg::T0, reg::S0, 16); // e_type == 2 (ET_EXEC)
+    a.addiu(reg::T1, reg::ZERO, 2);
+    a.bne(reg::T0, reg::T1, fail);
+    a.nop();
+    a.lhu(reg::T0, reg::S0, 18); // e_machine == 8 (EM_MIPS)
+    a.addiu(reg::T1, reg::ZERO, 8);
+    a.bne(reg::T0, reg::T1, fail);
+    a.nop();
+
+    a.lw(reg::S2, reg::S0, 24); // e_entry
+    a.lw(reg::S3, reg::S0, 28); // e_phoff
+    a.lhu(reg::S4, reg::S0, 42); // e_phentsize
+    a.lhu(reg::S5, reg::S0, 44); // e_phnum
+    a.sltiu(reg::T0, reg::S4, 32);
+    a.bne(reg::T0, reg::ZERO, fail);
+    a.nop();
+    a.beq(reg::S5, reg::ZERO, fail);
+    a.nop();
+
+    // 7. Walk all `PT_LOAD` (`p_type == 1`) program headers: copy `p_filesz`
+    //    bytes to `0x8000_0000 | (p_vaddr & 0x01FF_FFFF)` and zero BSS.
+    let ph_loop = a.here();
+    let ph_next = a.new_label();
+
+    // Bounds check: `e_phoff + 32 <= file_size` (and no u32 wrap).
+    a.addiu(reg::T0, reg::S3, 32);
+    a.sltu(reg::T1, reg::T0, reg::S3);
+    a.bne(reg::T1, reg::ZERO, fail);
+    a.nop();
+    a.sltu(reg::T1, reg::S1, reg::T0);
+    a.bne(reg::T1, reg::ZERO, fail);
+    a.nop();
+
+    a.addu(reg::T9, reg::S0, reg::S3); // ph ptr
+    a.lw(reg::T0, reg::T9, 0); // p_type
+    a.addiu(reg::T1, reg::ZERO, 1); // PT_LOAD
+    a.bne(reg::T0, reg::T1, ph_next);
+    a.nop();
+
+    a.lw(reg::T1, reg::T9, 4); // p_offset
+    a.lw(reg::T2, reg::T9, 8); // p_vaddr
+    a.lw(reg::T3, reg::T9, 16); // p_filesz
+    a.lw(reg::T4, reg::T9, 20); // p_memsz
+    // Validate `p_filesz <= p_memsz` and `p_offset + p_filesz <= file_size`.
+    a.sltu(reg::T0, reg::T4, reg::T3);
+    a.bne(reg::T0, reg::ZERO, fail);
+    a.nop();
+    a.addu(reg::T0, reg::T1, reg::T3);
+    a.sltu(reg::T5, reg::T0, reg::T1);
+    a.bne(reg::T5, reg::ZERO, fail);
+    a.nop();
+    a.sltu(reg::T5, reg::S1, reg::T0);
+    a.bne(reg::T5, reg::ZERO, fail);
+    a.nop();
+
+    a.addu(reg::T5, reg::S0, reg::T1); // src = elf_base + p_offset
+    a.li32(reg::T6, 0x01FF_FFFF);
+    a.and(reg::T6, reg::T2, reg::T6);
+    a.li32(reg::T7, EE_KERNEL_BASE);
+    a.or(reg::T6, reg::T6, reg::T7); // dst = 0x8000_0000 | (p_vaddr & 0x01FF_FFFF)
+    a.subu(reg::T4, reg::T4, reg::T3); // bss_len = p_memsz - p_filesz
+
+    // Copy `p_filesz` (`$t3`) bytes (4-byte word fast path when aligned).
+    let copy_bytes = a.new_label();
+    let copy_done = a.new_label();
+    a.or(reg::T0, reg::T5, reg::T6);
+    a.andi(reg::T0, reg::T0, 3);
+    a.bne(reg::T0, reg::ZERO, copy_bytes);
+    a.nop();
+    let copy_words = a.here();
+    a.sltiu(reg::T0, reg::T3, 4);
+    a.bne(reg::T0, reg::ZERO, copy_bytes);
+    a.nop();
+    a.lw(reg::T7, reg::T5, 0);
+    a.sw(reg::T7, reg::T6, 0);
+    a.addiu(reg::T5, reg::T5, 4);
+    a.addiu(reg::T6, reg::T6, 4);
+    a.addiu(reg::T3, reg::T3, -4);
+    a.beq(reg::ZERO, reg::ZERO, copy_words);
+    a.nop();
+
+    a.bind(copy_bytes);
+    a.beq(reg::T3, reg::ZERO, copy_done);
+    a.nop();
+    let copy_b_loop = a.here();
+    a.lbu(reg::T7, reg::T5, 0);
+    a.sb(reg::T7, reg::T6, 0);
+    a.addiu(reg::T5, reg::T5, 1);
+    a.addiu(reg::T6, reg::T6, 1);
+    a.addiu(reg::T3, reg::T3, -1);
+    a.bne(reg::T3, reg::ZERO, copy_b_loop);
+    a.nop();
+    a.bind(copy_done);
+
+    // Zero `bss_len` (`$t4`) bytes at `$t6` (word fast path when aligned).
+    let bss_bytes = a.new_label();
+    let bss_done = a.new_label();
+    a.andi(reg::T0, reg::T6, 3);
+    a.bne(reg::T0, reg::ZERO, bss_bytes);
+    a.nop();
+    let bss_words = a.here();
+    a.sltiu(reg::T0, reg::T4, 4);
+    a.bne(reg::T0, reg::ZERO, bss_bytes);
+    a.nop();
+    a.sw(reg::ZERO, reg::T6, 0);
+    a.addiu(reg::T6, reg::T6, 4);
+    a.addiu(reg::T4, reg::T4, -4);
+    a.beq(reg::ZERO, reg::ZERO, bss_words);
+    a.nop();
+
+    a.bind(bss_bytes);
+    a.beq(reg::T4, reg::ZERO, bss_done);
+    a.nop();
+    let bss_b_loop = a.here();
+    a.sb(reg::ZERO, reg::T6, 0);
+    a.addiu(reg::T6, reg::T6, 1);
+    a.addiu(reg::T4, reg::T4, -1);
+    a.bne(reg::T4, reg::ZERO, bss_b_loop);
+    a.nop();
+    a.bind(bss_done);
+
+    a.bind(ph_next);
+    a.addu(reg::S3, reg::S3, reg::S4);
+    a.addiu(reg::S5, reg::S5, -1);
+    a.bne(reg::S5, reg::ZERO, ph_loop);
+    a.nop();
+
+    // 8. Flush caches (`64h(0)` D-cache writeback+invalidate, `64h(2)` I-cache invalidate).
+    a.mov(reg::A0, reg::ZERO);
+    a.jal(lbl_sys_64);
+    a.nop();
+    a.addiu(reg::A0, reg::ZERO, 2);
+    a.jal(lbl_sys_64);
+    a.nop();
+
+    // 9. Chain directly into `07h` (`ExecPS2(e_entry, 0, staged_argc, staged_argv)`).
+    a.mov(reg::A0, reg::S2);
+    a.mov(reg::A1, reg::ZERO);
+    a.mov(reg::A2, reg::S6);
+    a.mov(reg::A3, reg::S7);
+    a.j(lbl_sys_07);
+    a.nop();
+
+    a.bind(fail);
+    a.j(lbl_launcher_wait);
+    a.nop();
+}
+
+/// Emits the standalone `rom0:OSDSYS` minimal disc/ELF launcher entered on cold
+/// boot immediately after `boot_ready_addr`.
+///
+/// 1. Queries `CDVDFSV` `80000593h` `fno = 03h` (`sceCdGetDiskType`); if `0`
+///    (no disc), jumps immediately to `launcher_wait_addr`.
+/// 2. Searches `\SYSTEM.CNF;1` via `80000597h` and reads 1 sector via `80000595h`.
+/// 3. Parses `BOOT2 = <path>` line-by-line (case-insensitive key, ASCII whitespace
+///    trimmed, ignores PS1 `BOOT`-only configs).
+/// 4. Invokes `SYSCALL 06h` (`LoadExecPS2(boot2_path, 1, &boot2_ptr)`).
+fn emit_osdsys_launcher(
+    a: &mut Assembler,
+    lbl_osdsys: Label,
+    lbl_launcher_wait: Label,
+    sif: &KernelSifHelpers,
+) {
+    a.bind(lbl_osdsys);
+    a.li32(reg::SP, EE_DEFAULT_MAIN_SP);
+
+    // 1. Initialize SIF0/SIF1 and query `sceCdGetDiskType` (`80000593h`, `fno = 03h`).
+    a.jal(sif.kernel_sif_init);
+    a.nop();
+    a.li32(reg::A0, SID_CDVDFSV_SCMD);
+    a.jal(sif.sif_rpc_bind);
+    a.nop();
+    a.beq(reg::V0, reg::ZERO, lbl_launcher_wait);
+    a.nop();
+
+    a.li32(reg::T0, SCRATCH_PAYLOAD_UC);
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.mov(reg::A0, reg::V0);
+    a.mov(reg::A1, reg::V1);
+    a.addiu(reg::A2, reg::ZERO, 0x03); // fno = 03h sceCdGetDiskType
+    a.addiu(reg::A3, reg::ZERO, 16);
+    a.addiu(reg::T0, reg::ZERO, 16);
+    a.jal(sif.sif_rpc_call);
+    a.nop();
+
+    a.li32(reg::T0, SCRATCH_REPLY_UC);
+    a.lw(reg::T1, reg::T0, 0);
+    a.beq(reg::T1, reg::ZERO, lbl_launcher_wait); // no disc -> idle immediately
+    a.nop();
+
+    // 2. Search `\SYSTEM.CNF;1` via `CDVDFSV` `80000597h`.
+    a.li32(reg::T0, SCRATCH_PATH_UC);
+    for (i, chunk) in b"\\SYSTEM.CNF;1\0\0\0".chunks(4).enumerate() {
+        let word = u32::from_le_bytes(chunk.try_into().expect("4-byte chunk"));
+        a.li32(reg::T1, word);
+        a.sw(reg::T1, reg::T0, (i * 4) as i16);
+    }
+    a.jal(sif.cd_search_scratch_path);
+    a.nop();
+    a.beq(reg::V0, reg::ZERO, lbl_launcher_wait);
+    a.nop();
+
+    a.li32(reg::T0, SCRATCH_REPLY_UC);
+    a.lw(reg::S0, reg::T0, 0); // lsn
+    a.lw(reg::S1, reg::T0, 4); // size
+    a.beq(reg::S1, reg::ZERO, lbl_launcher_wait);
+    a.nop();
+
+    // 3. Read 1 sector (`2048` B) of `SYSTEM.CNF` into `SCRATCH_SYSCNF_PHYS`.
+    a.mov(reg::A0, reg::S0);
+    a.addiu(reg::A1, reg::ZERO, 1);
+    a.li32(reg::A2, SCRATCH_SYSCNF_PHYS);
+    a.jal(sif.cd_read_sectors);
+    a.nop();
+    a.beq(reg::V0, reg::ZERO, lbl_launcher_wait);
+    a.nop();
+
+    // Guarantee NUL termination at `min(size, 2048)` inside `SCRATCH_SYSCNF_UC`.
+    a.sltiu(reg::T0, reg::S1, 2049);
+    let syscnf_len_ok = a.new_label();
+    a.bne(reg::T0, reg::ZERO, syscnf_len_ok);
+    a.nop();
+    a.addiu(reg::S1, reg::ZERO, 2048);
+    a.bind(syscnf_len_ok);
+    a.li32(reg::T0, SCRATCH_SYSCNF_UC);
+    a.addu(reg::T1, reg::T0, reg::S1);
+    a.sb(reg::ZERO, reg::T1, 0);
+
+    // 4. Parse `SYSTEM.CNF` line-by-line for case-insensitive `BOOT2 = <path>`.
+    a.li32(reg::S0, SCRATCH_SYSCNF_UC); // cursor
+    let skip_line = a.new_label();
+    let found_boot2 = a.new_label();
+
+    let line_loop = a.here();
+    // Skip leading ASCII spaces, tabs, and '\r'.
+    let skip_lead = a.here();
+    a.lbu(reg::T0, reg::S0, 0);
+    a.beq(reg::T0, reg::ZERO, lbl_launcher_wait);
+    a.nop();
+    let adv_lead = a.new_label();
+    a.addiu(reg::T1, reg::ZERO, b' ' as i16);
+    a.beq(reg::T0, reg::T1, adv_lead);
+    a.nop();
+    a.addiu(reg::T1, reg::ZERO, b'\t' as i16);
+    a.beq(reg::T0, reg::T1, adv_lead);
+    a.nop();
+    a.addiu(reg::T1, reg::ZERO, b'\r' as i16);
+    a.beq(reg::T0, reg::T1, adv_lead);
+    a.nop();
+    a.addiu(reg::T1, reg::ZERO, b'\n' as i16);
+    a.beq(reg::T0, reg::T1, adv_lead);
+    a.nop();
+    let lead_done = a.new_label();
+    a.beq(reg::ZERO, reg::ZERO, lead_done);
+    a.nop();
+    a.bind(adv_lead);
+    a.addiu(reg::S0, reg::S0, 1);
+    a.beq(reg::ZERO, reg::ZERO, skip_lead);
+    a.nop();
+    a.bind(lead_done);
+
+    // Match key `"BOOT2"` case-insensitively (`0x00 & 0xDF != 'B'` guards NUL).
+    for (off, ch) in [(0i16, b'B'), (1, b'O'), (2, b'O'), (3, b'T')] {
+        a.lbu(reg::T0, reg::S0, off);
+        a.andi(reg::T0, reg::T0, 0xDF);
+        a.addiu(reg::T1, reg::ZERO, ch as i16);
+        a.bne(reg::T0, reg::T1, skip_line);
+        a.nop();
+    }
+    a.lbu(reg::T0, reg::S0, 4);
+    a.addiu(reg::T1, reg::ZERO, b'2' as i16);
+    a.bne(reg::T0, reg::T1, skip_line);
+    a.nop();
+
+    // Advance past `"BOOT2"` and skip spaces/tabs before `'='`.
+    a.addiu(reg::T2, reg::S0, 5);
+    let skip_pre_eq = a.here();
+    let adv_pre_eq = a.new_label();
+    let pre_eq_done = a.new_label();
+    a.lbu(reg::T0, reg::T2, 0);
+    a.addiu(reg::T1, reg::ZERO, b' ' as i16);
+    a.beq(reg::T0, reg::T1, adv_pre_eq);
+    a.nop();
+    a.addiu(reg::T1, reg::ZERO, b'\t' as i16);
+    a.beq(reg::T0, reg::T1, adv_pre_eq);
+    a.nop();
+    a.beq(reg::ZERO, reg::ZERO, pre_eq_done);
+    a.nop();
+    a.bind(adv_pre_eq);
+    a.addiu(reg::T2, reg::T2, 1);
+    a.beq(reg::ZERO, reg::ZERO, skip_pre_eq);
+    a.nop();
+    a.bind(pre_eq_done);
+
+    a.addiu(reg::T1, reg::ZERO, b'=' as i16);
+    a.bne(reg::T0, reg::T1, skip_line);
+    a.nop();
+    a.addiu(reg::T2, reg::T2, 1); // past '='
+
+    // Skip spaces/tabs after `'='`.
+    let skip_post_eq = a.here();
+    let adv_post_eq = a.new_label();
+    let post_eq_done = a.new_label();
+    a.lbu(reg::T0, reg::T2, 0);
+    a.addiu(reg::T1, reg::ZERO, b' ' as i16);
+    a.beq(reg::T0, reg::T1, adv_post_eq);
+    a.nop();
+    a.addiu(reg::T1, reg::ZERO, b'\t' as i16);
+    a.beq(reg::T0, reg::T1, adv_post_eq);
+    a.nop();
+    a.beq(reg::ZERO, reg::ZERO, post_eq_done);
+    a.nop();
+    a.bind(adv_post_eq);
+    a.addiu(reg::T2, reg::T2, 1);
+    a.beq(reg::ZERO, reg::ZERO, skip_post_eq);
+    a.nop();
+    a.bind(post_eq_done);
+
+    // Copy value bytes up to 255 chars into `SCRATCH_PATH_UC` until '\r', '\n', or '\0'.
+    a.li32(reg::T3, SCRATCH_PATH_UC);
+    a.mov(reg::T4, reg::ZERO); // copied len
+    let val_copy_done = a.new_label();
+    let val_copy = a.here();
+    a.sltiu(reg::T5, reg::T4, 255);
+    a.beq(reg::T5, reg::ZERO, val_copy_done);
+    a.nop();
+    a.lbu(reg::T0, reg::T2, 0);
+    a.beq(reg::T0, reg::ZERO, val_copy_done);
+    a.nop();
+    a.addiu(reg::T1, reg::ZERO, b'\r' as i16);
+    a.beq(reg::T0, reg::T1, val_copy_done);
+    a.nop();
+    a.addiu(reg::T1, reg::ZERO, b'\n' as i16);
+    a.beq(reg::T0, reg::T1, val_copy_done);
+    a.nop();
+    a.sb(reg::T0, reg::T3, 0);
+    a.addiu(reg::T2, reg::T2, 1);
+    a.addiu(reg::T3, reg::T3, 1);
+    a.addiu(reg::T4, reg::T4, 1);
+    a.beq(reg::ZERO, reg::ZERO, val_copy);
+    a.nop();
+    a.bind(val_copy_done);
+
+    // Trim trailing ASCII spaces/tabs.
+    let trim_done = a.new_label();
+    let trim_loop = a.here();
+    a.beq(reg::T4, reg::ZERO, trim_done);
+    a.nop();
+    a.lbu(reg::T0, reg::T3, -1);
+    let do_trim = a.new_label();
+    a.addiu(reg::T1, reg::ZERO, b' ' as i16);
+    a.beq(reg::T0, reg::T1, do_trim);
+    a.nop();
+    a.addiu(reg::T1, reg::ZERO, b'\t' as i16);
+    a.bne(reg::T0, reg::T1, trim_done);
+    a.nop();
+    a.bind(do_trim);
+    a.addiu(reg::T3, reg::T3, -1);
+    a.addiu(reg::T4, reg::T4, -1);
+    a.beq(reg::ZERO, reg::ZERO, trim_loop);
+    a.nop();
+    a.bind(trim_done);
+    a.sb(reg::ZERO, reg::T3, 0);
+
+    a.bne(reg::T4, reg::ZERO, found_boot2);
+    a.nop();
+
+    // Advance `$s0` past the current line (`\n` or `\0`).
+    a.bind(skip_line);
+    let skip_eol = a.here();
+    a.lbu(reg::T0, reg::S0, 0);
+    a.beq(reg::T0, reg::ZERO, lbl_launcher_wait);
+    a.nop();
+    a.addiu(reg::S0, reg::S0, 1);
+    a.addiu(reg::T1, reg::ZERO, b'\n' as i16);
+    a.bne(reg::T0, reg::T1, skip_eol);
+    a.nop();
+    a.beq(reg::ZERO, reg::ZERO, line_loop);
+    a.nop();
+
+    // 5. Invoke `SYSCALL 06h` (`LoadExecPS2(boot2_path, 1, &boot2_ptr)`).
+    a.bind(found_boot2);
+    a.li32(reg::T0, SCRATCH_ARGV_PTR_UC);
+    a.li32(reg::T1, SCRATCH_PATH_UC);
+    a.sw(reg::T1, reg::T0, 0);
+    a.sw(reg::ZERO, reg::T0, 4);
+
+    a.mov(reg::A0, reg::T1);
+    a.addiu(reg::A1, reg::ZERO, 1);
+    a.mov(reg::A2, reg::T0);
+    a.addiu(reg::V1, reg::ZERO, 0x06);
+    a.syscall();
+    a.nop();
+    a.j(lbl_launcher_wait);
+    a.nop();
 }

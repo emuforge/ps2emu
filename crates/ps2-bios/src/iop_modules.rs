@@ -945,11 +945,12 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.nop();
 
     // 0Ah sceCdSearchFile($a0 = sceCdlFILE* fp_out, $a1 = const char* path) -> 1 / 0:
-    // Walks ECMA-119 (ISO 9660) PVD at LBA 16 and directory records through
-    // real `lbl_read` (`06h sceCdRead`), matching path components case-insensitively
-    // and ignoring optional `;1` version suffixes.
+    // Checks `DISC_TYPE != 0` at entry (returning 0 immediately when no disc is
+    // attached), then walks ECMA-119 (ISO 9660) PVD at LBA 16 or falls back to
+    // ECMA-167 / OSTA UDF (AVDP at LBA 256 -> MVDS -> Partition & LVD -> FSD ->
+    // Root File Entry -> FID directory walk) through real `lbl_read` (`06h`).
     b.asm.bind(lbl_search_file);
-    b.asm.addiu(reg::SP, reg::SP, -40);
+    b.asm.addiu(reg::SP, reg::SP, -56);
     b.asm.sw(reg::S0, reg::SP, 0);
     b.asm.sw(reg::S1, reg::SP, 4);
     b.asm.sw(reg::S2, reg::SP, 8);
@@ -964,8 +965,44 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
 
     let sf_fail = b.asm.new_label();
     let sf_ret = b.asm.new_label();
+    let sf_try_udf = b.asm.new_label();
 
-    // 1. Read PVD at LBA 16 into `IOP_CDVD_SECTOR_BUF`.
+    // 0. Check `DISC_TYPE` (`IOP_CDVD_BASE + 0x0B`): return 0 immediately if no disc.
+    b.asm.li32(reg::T0, IOP_CDVD_BASE);
+    b.asm.lbu(reg::T1, reg::T0, 0x0B);
+    b.asm.nop();
+    b.asm.beq(reg::T1, reg::ZERO, sf_fail);
+    b.asm.nop();
+
+    // 1. Skip optional device prefix (`cdrom0:`) if ':' appears before '\\' / '/' / '\0'.
+    b.asm.mov(reg::T0, reg::S1);
+    let sf_colon_done = b.asm.new_label();
+    let sf_colon_loop = b.asm.here();
+    b.asm.lbu(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.beq(reg::T1, reg::ZERO, sf_colon_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'\\' as i16);
+    b.asm.beq(reg::T1, reg::T2, sf_colon_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'/' as i16);
+    b.asm.beq(reg::T1, reg::T2, sf_colon_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b':' as i16);
+    let sf_colon_next = b.asm.new_label();
+    b.asm.bne(reg::T1, reg::T2, sf_colon_next);
+    b.asm.nop();
+    b.asm.addiu(reg::S1, reg::T0, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_colon_done);
+    b.asm.nop();
+    b.asm.bind(sf_colon_next);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_colon_loop);
+    b.asm.nop();
+    b.asm.bind(sf_colon_done);
+
+    // 2. Read LBA 16 into `IOP_CDVD_SECTOR_BUF` and check for ISO 9660 PVD (`\x01CD001`).
+    //    If not ISO 9660, fall back to ECMA-167 / OSTA UDF (`sf_try_udf`).
     b.asm.addiu(reg::A0, reg::ZERO, 16);
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
@@ -973,12 +1010,20 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.jal_reloc(lbl_read);
     b.asm.nop();
 
-    // Verify PVD type == 1 and read Root Directory Extent LBA (+158) & Data Length (+166).
     b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
-    b.asm.lbu(reg::T1, reg::T0, 0);
-    b.asm.addiu(reg::T2, reg::ZERO, 1);
-    b.asm.bne(reg::T1, reg::T2, sf_fail);
-    b.asm.nop();
+    for (off, expected) in [
+        (0i16, 1i16),
+        (1, b'C' as i16),
+        (2, b'D' as i16),
+        (3, b'0' as i16),
+        (4, b'0' as i16),
+        (5, b'1' as i16),
+    ] {
+        b.asm.lbu(reg::T1, reg::T0, off);
+        b.asm.addiu(reg::T2, reg::ZERO, expected); // fills load-delay slot
+        b.asm.bne(reg::T1, reg::T2, sf_try_udf);
+        b.asm.nop();
+    }
 
     // S2 = cur_dir_lba (u32 LE at +158)
     b.asm.lbu(reg::T1, reg::T0, 158);
@@ -1006,34 +1051,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.or(reg::S3, reg::S3, reg::T3);
     b.asm.or(reg::S3, reg::S3, reg::T4);
 
-    // 2. Skip optional device prefix (`cdrom0:`) if ':' appears before '\\' / '/' / '\0'.
-    b.asm.mov(reg::T0, reg::S1);
-    let sf_colon_done = b.asm.new_label();
-    let sf_colon_loop = b.asm.here();
-    b.asm.lbu(reg::T1, reg::T0, 0);
-    b.asm.nop();
-    b.asm.beq(reg::T1, reg::ZERO, sf_colon_done);
-    b.asm.nop();
-    b.asm.addiu(reg::T2, reg::ZERO, b'\\' as i16);
-    b.asm.beq(reg::T1, reg::T2, sf_colon_done);
-    b.asm.nop();
-    b.asm.addiu(reg::T2, reg::ZERO, b'/' as i16);
-    b.asm.beq(reg::T1, reg::T2, sf_colon_done);
-    b.asm.nop();
-    b.asm.addiu(reg::T2, reg::ZERO, b':' as i16);
-    let sf_colon_next = b.asm.new_label();
-    b.asm.bne(reg::T1, reg::T2, sf_colon_next);
-    b.asm.nop();
-    b.asm.addiu(reg::S1, reg::T0, 1);
-    b.asm.beq(reg::ZERO, reg::ZERO, sf_colon_done);
-    b.asm.nop();
-    b.asm.bind(sf_colon_next);
-    b.asm.addiu(reg::T0, reg::T0, 1);
-    b.asm.beq(reg::ZERO, reg::ZERO, sf_colon_loop);
-    b.asm.nop();
-    b.asm.bind(sf_colon_done);
-
-    // 3. Component walk loop.
+    // 3. ISO 9660 component walk loop.
     let sf_comp_loop = b.asm.here();
     // Skip any leading '\\' or '/'.
     let sf_skip_sep_done = b.asm.new_label();
@@ -1282,6 +1300,494 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, sf_sec_loop);
     b.asm.nop();
 
+    // ------------------------------------------------------------------------
+    // ECMA-167 / OSTA UDF fallback (`sf_try_udf`):
+    // AVDP (LBA 256, tag 2) -> MVDS (Partition tag 5 & LVD tag 6) ->
+    // FSD (tag 256) -> Root File Entry (tag 261/266) -> FID (tag 257) walk.
+    // ------------------------------------------------------------------------
+    b.asm.bind(sf_try_udf);
+    // Helper closure: reads unaligned little-endian u32 at `base + off` into `dst`
+    // using `$t1..$t4` (load-delay safe).
+    let emit_u32_le = |asm: &mut crate::mips::Assembler, dst: u8, base: u8, off: i16| {
+        asm.lbu(reg::T1, base, off);
+        asm.lbu(reg::T2, base, off + 1);
+        asm.lbu(reg::T3, base, off + 2);
+        asm.lbu(reg::T4, base, off + 3);
+        asm.nop();
+        asm.sll(reg::T2, reg::T2, 8);
+        asm.sll(reg::T3, reg::T3, 16);
+        asm.sll(reg::T4, reg::T4, 24);
+        asm.or(dst, reg::T1, reg::T2);
+        asm.or(dst, dst, reg::T3);
+        asm.or(dst, dst, reg::T4);
+    };
+
+    // 1. Read Anchor Volume Descriptor Pointer (AVDP) at sector 256.
+    b.asm.addiu(reg::A0, reg::ZERO, 256);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(lbl_read);
+    b.asm.nop();
+
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.lhu(reg::T1, reg::T0, 0); // tag id
+    b.asm.addiu(reg::T2, reg::ZERO, 2); // TAG_AVDP = 2
+    b.asm.bne(reg::T1, reg::T2, sf_fail);
+    b.asm.nop();
+    b.asm.lw(reg::S7, reg::T0, 16); // mvds_len
+    b.asm.lw(reg::S6, reg::T0, 20); // mvds_loc
+    b.asm.nop();
+    b.asm.srl(reg::S7, reg::S7, 11); // mvds_sectors = mvds_len / 2048
+    b.asm.blez(reg::S7, sf_fail);
+    b.asm.nop();
+    b.asm.sltiu(reg::T1, reg::S7, 65);
+    let udf_vds_cap_ok = b.asm.new_label();
+    b.asm.bne(reg::T1, reg::ZERO, udf_vds_cap_ok);
+    b.asm.nop();
+    b.asm.addiu(reg::S7, reg::ZERO, 64);
+    b.asm.bind(udf_vds_cap_ok);
+
+    // 2. Walk MVDS for Partition Descriptor (tag 5) and Logical Volume Descriptor (tag 6).
+    b.asm.addiu(reg::S2, reg::ZERO, -1); // part_start sentinel
+    b.asm.addiu(reg::S3, reg::ZERO, -1); // fsd_block sentinel
+    let udf_vds_loop = b.asm.here();
+    let udf_vds_done = b.asm.new_label();
+    let udf_vds_next = b.asm.new_label();
+    b.asm.blez(reg::S7, udf_vds_done);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S6);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(lbl_read);
+    b.asm.nop();
+
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.lhu(reg::T1, reg::T0, 0); // tag id
+    b.asm.addiu(reg::T2, reg::ZERO, 8); // TAG_TERMINATING
+    b.asm.beq(reg::T1, reg::T2, udf_vds_done);
+    b.asm.nop();
+    let udf_chk_lvd = b.asm.new_label();
+    let udf_chk_vdp = b.asm.new_label();
+    b.asm.addiu(reg::T2, reg::ZERO, 5); // TAG_PARTITION
+    b.asm.bne(reg::T1, reg::T2, udf_chk_lvd);
+    b.asm.nop();
+    b.asm.lw(reg::S2, reg::T0, 188); // Partition Starting Location
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_vds_next);
+    b.asm.nop();
+    b.asm.bind(udf_chk_lvd);
+    b.asm.addiu(reg::T2, reg::ZERO, 6); // TAG_LOGICAL_VOLUME
+    b.asm.bne(reg::T1, reg::T2, udf_chk_vdp);
+    b.asm.nop();
+    b.asm.lw(reg::S3, reg::T0, 252); // FSD block (LongAd at BP 248..264 -> block at +252)
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_vds_next);
+    b.asm.nop();
+    b.asm.bind(udf_chk_vdp);
+    b.asm.addiu(reg::T2, reg::ZERO, 3); // TAG_VOLUME_DESCRIPTOR_POINTER
+    b.asm.bne(reg::T1, reg::T2, udf_vds_next);
+    b.asm.nop();
+    b.asm.lw(reg::S7, reg::T0, 20); // next VDS length
+    b.asm.lw(reg::S6, reg::T0, 24); // next VDS location
+    b.asm.nop();
+    b.asm.srl(reg::S7, reg::S7, 11);
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_vds_loop);
+    b.asm.nop();
+    b.asm.bind(udf_vds_next);
+    b.asm.addiu(reg::S6, reg::S6, 1);
+    b.asm.addiu(reg::S7, reg::S7, -1);
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_vds_loop);
+    b.asm.nop();
+
+    b.asm.bind(udf_vds_done);
+    b.asm.addiu(reg::T1, reg::ZERO, -1);
+    b.asm.beq(reg::S2, reg::T1, sf_fail);
+    b.asm.nop();
+    b.asm.beq(reg::S3, reg::T1, sf_fail);
+    b.asm.nop();
+    b.asm.sw(reg::S2, reg::SP, 36); // save part_start
+
+    // 3. Read File Set Descriptor (tag 256) at `part_start + fsd_block`.
+    b.asm.addu(reg::A0, reg::S2, reg::S3);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(lbl_read);
+    b.asm.nop();
+
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.lhu(reg::T1, reg::T0, 0);
+    b.asm.addiu(reg::T2, reg::ZERO, 256); // TAG_FILE_SET
+    b.asm.bne(reg::T1, reg::T2, sf_fail);
+    b.asm.nop();
+    b.asm.lw(reg::S2, reg::T0, 404); // Root Directory ICB block (LongAd at BP 400..416)
+    b.asm.nop();
+
+    // 4. UDF component walk loop (`S2 = current directory ICB block`, `S1 = path cursor`).
+    let udf_comp_loop = b.asm.here();
+    let udf_skip_sep_done = b.asm.new_label();
+    let udf_skip_sep = b.asm.here();
+    b.asm.lbu(reg::T1, reg::S1, 0);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'\\' as i16);
+    let udf_adv_sep = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::T2, udf_adv_sep);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'/' as i16);
+    b.asm.bne(reg::T1, reg::T2, udf_skip_sep_done);
+    b.asm.nop();
+    b.asm.bind(udf_adv_sep);
+    b.asm.addiu(reg::S1, reg::S1, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_skip_sep);
+    b.asm.nop();
+    b.asm.bind(udf_skip_sep_done);
+
+    // Measure component length `S4` and next cursor `S5` (0 if final component).
+    b.asm.mov(reg::T0, reg::S1);
+    let udf_len_done = b.asm.new_label();
+    let udf_len_loop = b.asm.here();
+    b.asm.lbu(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.beq(reg::T1, reg::ZERO, udf_len_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'\\' as i16);
+    b.asm.beq(reg::T1, reg::T2, udf_len_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'/' as i16);
+    b.asm.beq(reg::T1, reg::T2, udf_len_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b';' as i16);
+    b.asm.beq(reg::T1, reg::T2, udf_len_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_len_loop);
+    b.asm.nop();
+    b.asm.bind(udf_len_done);
+    b.asm.subu(reg::S4, reg::T0, reg::S1);
+    b.asm.beq(reg::S4, reg::ZERO, sf_fail);
+    b.asm.nop();
+
+    b.asm.mov(reg::S5, reg::ZERO);
+    let udf_is_dir_sep = b.asm.new_label();
+    let udf_next_set = b.asm.new_label();
+    b.asm.addiu(reg::T2, reg::ZERO, b'\\' as i16);
+    b.asm.beq(reg::T1, reg::T2, udf_is_dir_sep);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'/' as i16);
+    b.asm.bne(reg::T1, reg::T2, udf_next_set);
+    b.asm.nop();
+    b.asm.bind(udf_is_dir_sep);
+    b.asm.mov(reg::S5, reg::T0);
+    b.asm.bind(udf_next_set);
+
+    // Strip optional trailing '.' from caller component (`\FOO.;1` -> `FOO`).
+    let udf_cdot_done = b.asm.new_label();
+    b.asm.addiu(reg::T2, reg::S4, -1);
+    b.asm.addu(reg::T2, reg::S1, reg::T2);
+    b.asm.lbu(reg::T3, reg::T2, 0);
+    b.asm.addiu(reg::T4, reg::ZERO, b'.' as i16);
+    b.asm.bne(reg::T3, reg::T4, udf_cdot_done);
+    b.asm.nop();
+    b.asm.addiu(reg::S4, reg::S4, -1);
+    b.asm.beq(reg::S4, reg::ZERO, sf_fail);
+    b.asm.nop();
+    b.asm.bind(udf_cdot_done);
+
+    // Read current directory File Entry (tag 261 or 266) at `part_start + S2`.
+    b.asm.lw(reg::T0, reg::SP, 36); // part_start
+    b.asm.nop();
+    b.asm.addu(reg::A0, reg::T0, reg::S2);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(lbl_read);
+    b.asm.nop();
+
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.lhu(reg::T1, reg::T0, 0); // tag id
+    b.asm.addiu(reg::T2, reg::ZERO, 261); // TAG_FILE_ENTRY
+    let udf_fe_ext = b.asm.new_label();
+    let udf_fe_parsed = b.asm.new_label();
+    b.asm.bne(reg::T1, reg::T2, udf_fe_ext);
+    b.asm.nop();
+    b.asm.lw(reg::T3, reg::T0, 168); // L_EA
+    b.asm.addiu(reg::T4, reg::ZERO, 176); // ea_base
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_fe_parsed);
+    b.asm.nop();
+    b.asm.bind(udf_fe_ext);
+    b.asm.addiu(reg::T2, reg::ZERO, 266); // TAG_EXTENDED_FILE_ENTRY
+    b.asm.bne(reg::T1, reg::T2, sf_fail);
+    b.asm.nop();
+    b.asm.lw(reg::T3, reg::T0, 208); // L_EA
+    b.asm.addiu(reg::T4, reg::ZERO, 216); // ea_base
+    b.asm.bind(udf_fe_parsed);
+    b.asm.addu(reg::T5, reg::T4, reg::T3); // ad_start offset inside sector
+    b.asm.lw(reg::S7, reg::T0, 56); // info_length (low 32)
+    b.asm.lhu(reg::T6, reg::T0, 34); // icb_flags
+    b.asm.nop();
+    b.asm.andi(reg::T6, reg::T6, 7); // ad_type
+
+    // `ad_type == 3`: inline FIDs directly inside the File Entry sector.
+    let udf_dir_ext = b.asm.new_label();
+    let udf_fid_loop = b.asm.new_label();
+    b.asm.addiu(reg::T7, reg::ZERO, 3);
+    b.asm.bne(reg::T6, reg::T7, udf_dir_ext);
+    b.asm.nop();
+    b.asm.addu(reg::T0, reg::T0, reg::T5); // T0 = inline FID start
+    b.asm.addu(reg::T8, reg::T0, reg::S7); // T8 = inline FID end
+    b.asm.mov(reg::S7, reg::ZERO); // no more sectors after inline data
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_fid_loop);
+    b.asm.nop();
+
+    // `ad_type == 0` (short_ad) or `1` (long_ad): block number is at `ad_start + 4`.
+    b.asm.bind(udf_dir_ext);
+    b.asm.sltiu(reg::T7, reg::T6, 2);
+    b.asm.beq(reg::T7, reg::ZERO, sf_fail);
+    b.asm.nop();
+    b.asm.addu(reg::T0, reg::T0, reg::T5);
+    emit_u32_le(&mut b.asm, reg::S6, reg::T0, 4); // dir extent block
+    b.asm.lw(reg::T1, reg::SP, 36); // part_start
+    b.asm.nop();
+    b.asm.addu(reg::S6, reg::S6, reg::T1); // dir_lba
+
+    let udf_sec_loop = b.asm.here();
+    b.asm.blez(reg::S7, sf_fail);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S6);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(lbl_read);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::T1, reg::S7);
+    b.asm.sltiu(reg::T2, reg::T1, 2049);
+    let udf_chunk_ok = b.asm.new_label();
+    b.asm.bne(reg::T2, reg::ZERO, udf_chunk_ok);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::ZERO, 2048);
+    b.asm.bind(udf_chunk_ok);
+    b.asm.addu(reg::T8, reg::T0, reg::T1);
+
+    // Walk File Identifier Descriptors (tag 257) in `[T0, T8)`.
+    let udf_next_sec = b.asm.new_label();
+    let udf_fid_next = b.asm.new_label();
+    b.asm.bind(udf_fid_loop);
+    b.asm.addiu(reg::T1, reg::T0, 38);
+    b.asm.sltu(reg::T2, reg::T8, reg::T1); // T8 < T0 + 38?
+    b.asm.bne(reg::T2, reg::ZERO, udf_next_sec);
+    b.asm.nop();
+    // Verify FID tag_id == 257 (`0x0101` LE).
+    b.asm.lbu(reg::T1, reg::T0, 0);
+    b.asm.lbu(reg::T2, reg::T0, 1);
+    b.asm.nop();
+    b.asm.sll(reg::T2, reg::T2, 8);
+    b.asm.or(reg::T1, reg::T1, reg::T2);
+    b.asm.addiu(reg::T2, reg::ZERO, 257);
+    b.asm.bne(reg::T1, reg::T2, udf_next_sec);
+    b.asm.nop();
+
+    // Compute `fid_len = (38 + L_IU + L_FI + 3) & !3` into `$t9`.
+    b.asm.lbu(reg::T3, reg::T0, 19); // L_FI
+    b.asm.lbu(reg::T4, reg::T0, 36); // L_IU lo
+    b.asm.lbu(reg::T5, reg::T0, 37); // L_IU hi
+    b.asm.nop();
+    b.asm.sll(reg::T5, reg::T5, 8);
+    b.asm.or(reg::T4, reg::T4, reg::T5); // L_IU
+    b.asm.addiu(reg::T9, reg::T4, 38);
+    b.asm.addu(reg::T9, reg::T9, reg::T3);
+    b.asm.addiu(reg::T9, reg::T9, 3);
+    b.asm.addiu(reg::T1, reg::ZERO, -4);
+    b.asm.and(reg::T9, reg::T9, reg::T1);
+    b.asm.beq(reg::T9, reg::ZERO, udf_next_sec);
+    b.asm.nop();
+
+    // Skip deleted (bit 2) and parent (bit 3) entries, and empty names (`L_FI < 2`).
+    b.asm.lbu(reg::T1, reg::T0, 18); // File Characteristics
+    b.asm.sltiu(reg::T2, reg::T3, 2); // fills load-delay slot
+    b.asm.bne(reg::T2, reg::ZERO, udf_fid_next);
+    b.asm.nop();
+    b.asm.andi(reg::T1, reg::T1, 0x0C);
+    b.asm.bne(reg::T1, reg::ZERO, udf_fid_next);
+    b.asm.nop();
+
+    // Decode OSTA CS0 name at `name_ptr = T0 + 38 + L_IU`:
+    //   comp_id == 8  -> char_ptr = name_ptr + 1, char_len = L_FI - 1, stride = 1
+    //   comp_id == 16 -> char_ptr = name_ptr + 2, char_len = (L_FI - 1) >> 1, stride = 2
+    b.asm.addiu(reg::T2, reg::T0, 38);
+    b.asm.addu(reg::T2, reg::T2, reg::T4); // name_ptr
+    b.asm.lbu(reg::T1, reg::T2, 0); // comp_id
+    b.asm.addiu(reg::T5, reg::ZERO, 8);
+    let udf_try_cs16 = b.asm.new_label();
+    let udf_cs_ready = b.asm.new_label();
+    b.asm.bne(reg::T1, reg::T5, udf_try_cs16);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::T2, 1); // char_ptr
+    b.asm.addiu(reg::T3, reg::T3, -1); // char_len
+    b.asm.addiu(reg::T5, reg::ZERO, 1); // stride = 1
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_cs_ready);
+    b.asm.nop();
+    b.asm.bind(udf_try_cs16);
+    b.asm.addiu(reg::T5, reg::ZERO, 16);
+    b.asm.bne(reg::T1, reg::T5, udf_fid_next);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::T2, 2); // char_ptr (low byte of first BE u16)
+    b.asm.addiu(reg::T3, reg::T3, -1);
+    b.asm.srl(reg::T3, reg::T3, 1); // char_len
+    b.asm.addiu(reg::T5, reg::ZERO, 2); // stride = 2
+
+    b.asm.bind(udf_cs_ready);
+    b.asm.bne(reg::T3, reg::S4, udf_fid_next);
+    b.asm.nop();
+
+    // Case-insensitive ASCII comparison of `S4` chars between `S1` and `T2` (stride `T5`).
+    b.asm.mov(reg::T4, reg::ZERO); // index i
+    b.asm.mov(reg::T6, reg::T2); // cursor in FID name
+    let udf_cmp_match = b.asm.new_label();
+    let udf_cmp_loop = b.asm.here();
+    b.asm.beq(reg::T4, reg::S4, udf_cmp_match);
+    b.asm.nop();
+    b.asm.addu(reg::T1, reg::S1, reg::T4);
+    b.asm.lbu(reg::T1, reg::T1, 0);
+    b.asm.lbu(reg::T7, reg::T6, 0);
+    b.asm.nop();
+    let udf_u1 = b.asm.new_label();
+    b.asm.sltiu(reg::T3, reg::T1, b'a' as i16);
+    b.asm.bne(reg::T3, reg::ZERO, udf_u1);
+    b.asm.nop();
+    b.asm.sltiu(reg::T3, reg::T1, (b'z' + 1) as i16);
+    b.asm.beq(reg::T3, reg::ZERO, udf_u1);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::T1, -32);
+    b.asm.bind(udf_u1);
+    let udf_u2 = b.asm.new_label();
+    b.asm.sltiu(reg::T3, reg::T7, b'a' as i16);
+    b.asm.bne(reg::T3, reg::ZERO, udf_u2);
+    b.asm.nop();
+    b.asm.sltiu(reg::T3, reg::T7, (b'z' + 1) as i16);
+    b.asm.beq(reg::T3, reg::ZERO, udf_u2);
+    b.asm.nop();
+    b.asm.addiu(reg::T7, reg::T7, -32);
+    b.asm.bind(udf_u2);
+    b.asm.bne(reg::T1, reg::T7, udf_fid_next);
+    b.asm.nop();
+    b.asm.addiu(reg::T4, reg::T4, 1);
+    b.asm.addu(reg::T6, reg::T6, reg::T5);
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_cmp_loop);
+    b.asm.nop();
+
+    // Matched! Save `char_ptr` (`T2`) and `stride` (`T5`), extract child ICB block (`T0 + 24`).
+    b.asm.bind(udf_cmp_match);
+    b.asm.sw(reg::T2, reg::SP, 44);
+    b.asm.sw(reg::T5, reg::SP, 40);
+    emit_u32_le(&mut b.asm, reg::S2, reg::T0, 24);
+
+    // If `S5 != 0`, descend into subdirectory (`S1 = S5`, continue component walk).
+    let udf_found_file = b.asm.new_label();
+    b.asm.beq(reg::S5, reg::ZERO, udf_found_file);
+    b.asm.nop();
+    b.asm.mov(reg::S1, reg::S5);
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_comp_loop);
+    b.asm.nop();
+
+    // Final component matched: copy up to 15 ASCII chars into `S0 + 8` while
+    // `IOP_CDVD_SECTOR_BUF` still holds the FID, then read the file's File Entry.
+    b.asm.bind(udf_found_file);
+    b.asm.lw(reg::T2, reg::SP, 44); // char_ptr
+    b.asm.lw(reg::T5, reg::SP, 40); // stride
+    b.asm.addiu(reg::T3, reg::S0, 8); // dst name[16]
+    b.asm.mov(reg::T4, reg::ZERO);
+    let udf_ncp_done = b.asm.new_label();
+    let udf_ncp = b.asm.here();
+    b.asm.sltiu(reg::T1, reg::T4, 15);
+    b.asm.beq(reg::T1, reg::ZERO, udf_ncp_done);
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::S4, udf_ncp_done);
+    b.asm.nop();
+    b.asm.lbu(reg::T1, reg::T2, 0);
+    b.asm.addu(reg::T2, reg::T2, reg::T5);
+    b.asm.sb(reg::T1, reg::T3, 0);
+    b.asm.addiu(reg::T3, reg::T3, 1);
+    b.asm.addiu(reg::T4, reg::T4, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_ncp);
+    b.asm.nop();
+    b.asm.bind(udf_ncp_done);
+    b.asm.sb(reg::ZERO, reg::T3, 0);
+
+    // Read child File Entry at `part_start + S2`.
+    b.asm.lw(reg::T0, reg::SP, 36); // part_start
+    b.asm.nop();
+    b.asm.addu(reg::A0, reg::T0, reg::S2);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(lbl_read);
+    b.asm.nop();
+
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.lhu(reg::T1, reg::T0, 0);
+    b.asm.addiu(reg::T2, reg::ZERO, 261); // TAG_FILE_ENTRY
+    let udf_cfe_ext = b.asm.new_label();
+    let udf_cfe_parsed = b.asm.new_label();
+    b.asm.bne(reg::T1, reg::T2, udf_cfe_ext);
+    b.asm.nop();
+    b.asm.lw(reg::T3, reg::T0, 168); // L_EA
+    b.asm.addiu(reg::T4, reg::ZERO, 176);
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_cfe_parsed);
+    b.asm.nop();
+    b.asm.bind(udf_cfe_ext);
+    b.asm.addiu(reg::T2, reg::ZERO, 266); // TAG_EXTENDED_FILE_ENTRY
+    b.asm.bne(reg::T1, reg::T2, sf_fail);
+    b.asm.nop();
+    b.asm.lw(reg::T3, reg::T0, 208); // L_EA
+    b.asm.addiu(reg::T4, reg::ZERO, 216);
+    b.asm.bind(udf_cfe_parsed);
+    b.asm.addu(reg::T5, reg::T4, reg::T3); // ad_start
+    b.asm.lw(reg::S3, reg::T0, 56); // file_size
+    b.asm.lhu(reg::T6, reg::T0, 34); // icb_flags
+    b.asm.nop();
+    b.asm.andi(reg::T6, reg::T6, 7); // ad_type
+    b.asm.addu(reg::T0, reg::T0, reg::T5);
+
+    let udf_ad_ext = b.asm.new_label();
+    let udf_have_blk = b.asm.new_label();
+    b.asm.sltiu(reg::T7, reg::T6, 2); // ad_type 0 (short_ad) or 1 (long_ad)
+    b.asm.beq(reg::T7, reg::ZERO, udf_ad_ext);
+    b.asm.nop();
+    emit_u32_le(&mut b.asm, reg::S2, reg::T0, 4);
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_have_blk);
+    b.asm.nop();
+    b.asm.bind(udf_ad_ext);
+    b.asm.addiu(reg::T7, reg::ZERO, 2); // ad_type 2 (ext_ad)
+    b.asm.bne(reg::T6, reg::T7, sf_fail);
+    b.asm.nop();
+    emit_u32_le(&mut b.asm, reg::S2, reg::T0, 12);
+
+    b.asm.bind(udf_have_blk);
+    b.asm.lw(reg::T1, reg::SP, 36); // part_start
+    b.asm.nop();
+    b.asm.addu(reg::S2, reg::S2, reg::T1); // file_lba
+    b.asm.sw(reg::S2, reg::S0, 0);
+    b.asm.sw(reg::S3, reg::S0, 4);
+    b.asm.sw(reg::ZERO, reg::S0, 24);
+    b.asm.sw(reg::ZERO, reg::S0, 28);
+    b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sf_ret);
+    b.asm.nop();
+
+    b.asm.bind(udf_fid_next);
+    b.asm.addu(reg::T0, reg::T0, reg::T9);
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_fid_loop);
+    b.asm.nop();
+
+    b.asm.bind(udf_next_sec);
+    b.asm.addiu(reg::S6, reg::S6, 1);
+    b.asm.addiu(reg::S7, reg::S7, -2048);
+    b.asm.beq(reg::ZERO, reg::ZERO, udf_sec_loop);
+    b.asm.nop();
+
     b.asm.bind(sf_fail);
     b.asm.mov(reg::V0, reg::ZERO);
 
@@ -1295,7 +1801,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.lw(reg::S6, reg::SP, 24);
     b.asm.lw(reg::S7, reg::SP, 28);
     b.asm.lw(reg::RA, reg::SP, 32);
-    b.asm.addiu(reg::SP, reg::SP, 40);
+    b.asm.addiu(reg::SP, reg::SP, 56);
     b.asm.jr(reg::RA);
     b.asm.nop();
 

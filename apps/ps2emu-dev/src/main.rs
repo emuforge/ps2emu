@@ -60,8 +60,10 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
   --sp HEX              initial EE $sp for ELF sideloading (default 0x02000000)
   --regs                `run`: print final EE PC and GPR summary to stderr
   --dump-addr HEX:LEN   `run`: hex-dump LEN bytes of EE RAM or scratchpad at HEX to stderr
-  --kputchar            `run`: print bytes written to KPUTCHAR (0x1000F180) to stderr
+  --kputchar            `run`: print bytes written to KPUTCHAR (0x1000F180) and IOP TTY to stderr
   --bios                `run`: boot built-in ps2-bios before loading the ELF (alias: --with-bios)
+  --irx                 `run`: load and execute an IOP .irx module under built-in ps2-bios
+                        (auto-enabled when the input file has a .irx extension)
   --trace-syscalls      `run`: log EE SYSCALL entries and SIF1 BIND/CALL packets to stderr
 
 It ends with status 3 when the core refuses the ELF.
@@ -93,6 +95,7 @@ struct Options {
     dump_addr: Option<DumpRange>,
     kputchar: bool,
     bios: bool,
+    irx: bool,
     trace_syscalls: bool,
     #[cfg(feature = "firmware")]
     firmware: Option<String>,
@@ -108,6 +111,14 @@ impl Options {
             video: if self.pal { VideoStandard::Pal } else { VideoStandard::Ntsc },
             power_on: PowerOn { ram_fill: self.ram_fill, seed: self.seed },
         }
+    }
+
+    fn is_irx_mode(&self) -> bool {
+        self.irx
+            || Path::new(&self.elf_path)
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|e| e.eq_ignore_ascii_case("irx"))
     }
 
     fn effective_frames(&self) -> usize {
@@ -184,6 +195,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         dump_addr: None,
         kputchar: false,
         bios: false,
+        irx: false,
         trace_syscalls: false,
         #[cfg(feature = "firmware")]
         firmware: None,
@@ -241,6 +253,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             "--kputchar" => opts.kputchar = true,
             "--bios" | "--with-bios" => opts.bios = true,
+            "--irx" => opts.irx = true,
             "--trace-syscalls" => opts.trace_syscalls = true,
             #[cfg(feature = "firmware")]
             "--firmware" => {
@@ -870,16 +883,24 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
             }
         }
         "run" => {
+            let is_irx = opts.is_irx_mode();
             for _ in 0..opts.times {
-                let disc = disc_path.map(Disc::open).transpose()?;
-                let (mut machine, exit_pc) = load_machine_for_opts(
-                    elf_bytes,
-                    disc,
-                    settings,
-                    opts.sp,
-                    opts.headless,
-                    opts.bios,
-                )?;
+                let (mut machine, exit_pc) = if is_irx {
+                    let mut m = Machine::with_settings(settings);
+                    m.set_headless(opts.headless);
+                    let exit_pc = m.load_irx_with_bios(elf_bytes, settings.power_on)?;
+                    (m, Some(exit_pc))
+                } else {
+                    let disc = disc_path.map(Disc::open).transpose()?;
+                    load_machine_for_opts(
+                        elf_bytes,
+                        disc,
+                        settings,
+                        opts.sp,
+                        opts.headless,
+                        opts.bios,
+                    )?
+                };
                 let mut kputchar_sink = opts.kputchar.then(Vec::new);
                 let run_opts = RunOptions {
                     max_frames: frames,
@@ -887,7 +908,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     target_pc: opts.until_pc,
                     exit_pc,
                     kputchar_sink: kputchar_sink.as_mut(),
-                    iop_tty_ring: opts.bios.then_some(IopTtyRing::BIOS_DEFAULT),
+                    iop_tty_ring: (opts.bios || is_irx).then_some(IopTtyRing::BIOS_DEFAULT),
                 };
                 let start = Instant::now();
                 let before = cpu_seconds(start);
@@ -1173,6 +1194,7 @@ mod tests {
             dump_addr: Some(DumpRange { addr: 0x0020_0000, len: 4 }),
             kputchar: false,
             bios: false,
+            irx: false,
             trace_syscalls: false,
         };
         assert!(dispatch(&ok_opts, &elf, None).is_ok());
@@ -1377,5 +1399,68 @@ mod tests {
         .collect();
         let opts = parse_args(&args).expect("parses");
         assert!(dispatch(&opts, &elf, None).is_ok());
+    }
+
+    #[test]
+    fn cli_detects_irx_extension_and_explicit_irx_flag() {
+        let by_ext: Vec<String> = ["run", "tests/alu.irx"].into_iter().map(String::from).collect();
+        let opts = parse_args(&by_ext).expect("parses .irx");
+        assert!(!opts.irx);
+        assert!(opts.is_irx_mode());
+
+        let by_flag: Vec<String> =
+            ["run", "module.bin", "--irx"].into_iter().map(String::from).collect();
+        let opts = parse_args(&by_flag).expect("parses --irx");
+        assert!(opts.irx);
+        assert!(opts.is_irx_mode());
+
+        let elf_only: Vec<String> = ["run", "test.elf"].into_iter().map(String::from).collect();
+        let opts = parse_args(&elf_only).expect("parses .elf");
+        assert!(!opts.is_irx_mode());
+    }
+
+    #[test]
+    #[cfg(not(feature = "firmware"))]
+    fn dispatch_run_irx_mode_executes_module_and_exits_cleanly() {
+        // Minimal valid ELF32 MIPS relocatable IRX (`addiu $v0, $zero, 1; jr $ra; nop`).
+        let words: [u32; 3] = [
+            0x2402_0001, // addiu $v0, $zero, 1 (MODULE_NO_RESIDENT_END)
+            0x03E0_0008, // jr $ra
+            0x0000_0000, // nop
+        ];
+        let mut payload = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            payload.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut irx_bytes = vec![0u8; elf::EHDR_SIZE + elf::PHDR_SIZE];
+        irx_bytes[0..4].copy_from_slice(&elf::ELF_MAGIC);
+        irx_bytes[4] = elf::ELFCLASS32;
+        irx_bytes[5] = elf::ELFDATA2LSB;
+        irx_bytes[6] = elf::EV_CURRENT;
+        irx_bytes[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        irx_bytes[18..20].copy_from_slice(&elf::EM_MIPS.to_le_bytes());
+        irx_bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        irx_bytes[24..28].copy_from_slice(&0u32.to_le_bytes()); // e_entry = 0
+        irx_bytes[28..32].copy_from_slice(&(elf::EHDR_SIZE as u32).to_le_bytes());
+        irx_bytes[40..42].copy_from_slice(&(elf::EHDR_SIZE as u16).to_le_bytes());
+        irx_bytes[42..44].copy_from_slice(&(elf::PHDR_SIZE as u16).to_le_bytes());
+        irx_bytes[44..46].copy_from_slice(&1u16.to_le_bytes());
+        let data_off = irx_bytes.len() as u32;
+        irx_bytes.extend_from_slice(&payload);
+        let ph = elf::EHDR_SIZE;
+        irx_bytes[ph..ph + 4].copy_from_slice(&elf::PT_LOAD.to_le_bytes());
+        irx_bytes[ph + 4..ph + 8].copy_from_slice(&data_off.to_le_bytes());
+        irx_bytes[ph + 16..ph + 20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        irx_bytes[ph + 20..ph + 24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        irx_bytes[ph + 24..ph + 28].copy_from_slice(&7u32.to_le_bytes());
+        irx_bytes[ph + 28..ph + 32].copy_from_slice(&16u32.to_le_bytes());
+
+        let args: Vec<String> =
+            ["run", "smoke.irx", "--headless", "--kputchar", "--max-cycles", "5000000"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        let opts = parse_args(&args).expect("parses");
+        assert!(dispatch(&opts, &irx_bytes, None).is_ok());
     }
 }

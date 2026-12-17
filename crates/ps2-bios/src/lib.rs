@@ -55,8 +55,9 @@ const ROMVER_BYTES: &[u8; 16] = b"0100EC20261216\n\0";
 /// boot module resolves its imports immediately (`docs/hw/bios.md`).
 const IOPBTCONF_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nEXCEPMAN\nINTRMANI\nDMACMAN\nTIMEMANI\nSYSCLIB\nTHREADMAN\nVBLANK\nIOMAN\nROMDRV\nSTDIO\nCDVDMAN\nMODLOAD\nSIFMAN\nSIFCMD\nLOADFILE\nFILEIO\nCDVDFSV\nEESYNC\n";
 
-/// Minimal `IOPBTCON2` reboot script (`ps2tek`, "BIOS IOP REBOOT").
-const IOPBTCON2_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nMODLOAD\nUDNL\n";
+/// `IOPBTCON2` reboot script (`ps2tek`, "BIOS IOP REBOOT", "BIOS IOP IOPBOOT").
+const IOPBTCON2_BYTES: &[u8] =
+    b"@800\nSYSMEM\nLOADCORE\nEXCEPMAN\nINTRMANI\nDMACMAN\nCDVDMAN\nMODLOAD\nUDNL\n";
 
 /// Complete build output of `ps2-bios` at startup.
 #[derive(Clone, Debug)]
@@ -129,6 +130,7 @@ pub fn build() -> BiosBuild {
         RomFile { name: "ROMDRV", data: iop_kernel::build_romdrv_irx() },
         RomFile { name: "STDIO", data: iop_sysclib::build_stdio_irx() },
         RomFile { name: "MODLOAD", data: iop_kernel::build_modload_irx() },
+        RomFile { name: "UDNL", data: iop_kernel::build_udnl_irx() },
         RomFile { name: "SIFMAN", data: iop_kernel::build_sifman_irx() },
         RomFile { name: "SIFCMD", data: iop_kernel::build_sifcmd_irx() },
         RomFile { name: "LOADFILE", data: iop_kernel::build_loadfile_irx() },
@@ -375,6 +377,7 @@ mod tests {
             "ROMDRV",
             "STDIO",
             "MODLOAD",
+            "UDNL",
             "SIFMAN",
             "SIFCMD",
             "LOADFILE",
@@ -407,6 +410,7 @@ mod tests {
             "ROMDRV",
             "STDIO",
             "MODLOAD",
+            "UDNL",
             "SIFMAN",
             "SIFCMD",
             "LOADFILE",

@@ -190,26 +190,38 @@ pub struct Machine {
     /// SIO2.
     pub sio2: ps2_sio2::Sio2,
     /// Attached optical disc image backing CDVD sector reads (excluded from savestates).
-    disc: Option<DiscHandle>,
+    disc: Option<DiscSource>,
 }
 
-/// Shared handle to an attached [`forge_disc::Disc`] kept outside savestates.
+/// Backing storage for an attached optical disc (kept outside savestates).
 #[derive(Clone)]
-struct DiscHandle(Arc<Mutex<forge_disc::Disc>>);
+enum DiscSource {
+    /// A disc image opened via `forge-disc` (ISO, BIN/CUE, CHD).
+    Forge(Arc<Mutex<forge_disc::Disc>>),
+    /// An in-memory read-only 2048-byte-sector ISO 9660 / UDF image.
+    Memory(Arc<[u8]>),
+}
 
-impl fmt::Debug for DiscHandle {
+impl fmt::Debug for DiscSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DiscHandle(..)")
+        match self {
+            Self::Forge(_) => f.write_str("DiscSource::Forge(..)"),
+            Self::Memory(bytes) => write!(f, "DiscSource::Memory({} bytes)", bytes.len()),
+        }
     }
 }
 
-impl PartialEq for DiscHandle {
+impl PartialEq for DiscSource {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        match (self, other) {
+            (Self::Forge(a), Self::Forge(b)) => Arc::ptr_eq(a, b),
+            (Self::Memory(a), Self::Memory(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 }
 
-impl Eq for DiscHandle {}
+impl Eq for DiscSource {}
 
 impl Default for Machine {
     fn default() -> Self {
@@ -365,75 +377,344 @@ struct MachineIopPeripherals<'a, 'b> {
     rom: &'a [u8],
     sif: &'a mut ps2_sif::Sif,
     cdvd: &'a mut ps2_cdvd::Cdvd,
-    disc: Option<&'a DiscHandle>,
+    disc: Option<&'a DiscSource>,
     spu2: &'a mut ps2_spu2::Spu2,
     sio2: &'a mut ps2_sio2::Sio2,
     on_read: Option<&'a mut (dyn FnMut(u32, u8) + 'b)>,
 }
 
-/// Fills `cdvd.sector_buf` from the attached [`forge_disc::Disc`] whenever a
-/// CDVD sector read finishes, leaving the deterministic zero-filled fallback
-/// when no disc is attached or a sector cannot be read.
-fn fill_cdvd_sector(cdvd: &mut ps2_cdvd::Cdvd, disc: Option<&DiscHandle>) {
+/// Fills `cdvd.sector_buf` from the attached [`DiscSource`] whenever a CDVD
+/// sector read finishes, leaving the deterministic zero-filled fallback when no
+/// disc is attached or a sector cannot be read.
+fn fill_cdvd_sector(cdvd: &mut ps2_cdvd::Cdvd, disc: Option<&DiscSource>) {
     if !cdvd.needs_sector_fill {
         return;
     }
     cdvd.needs_sector_fill = false;
-    let Some(handle) = disc else {
+    let Some(source) = disc else {
         return;
     };
-    let mut disc = handle.0.lock().unwrap_or_else(PoisonError::into_inner);
     let lba = cdvd.fill_sector_lba;
-    match cdvd.read_kind {
-        ps2_cdvd::ReadKind::Dvd => {
-            let mut frame = [0u8; forge_disc::DVD_DATA_FRAME];
-            if disc.read_dvd_frame(lba, &mut frame).is_ok() {
-                cdvd.sector_buf[..forge_disc::DVD_DATA_FRAME].copy_from_slice(&frame);
-                cdvd.sector_pos = 0;
-                cdvd.sector_len = forge_disc::DVD_DATA_FRAME as u16;
+    match source {
+        DiscSource::Forge(handle) => {
+            let mut disc = handle.lock().unwrap_or_else(PoisonError::into_inner);
+            match cdvd.read_kind {
+                ps2_cdvd::ReadKind::Dvd => {
+                    let mut frame = [0u8; forge_disc::DVD_DATA_FRAME];
+                    if disc.read_dvd_frame(lba, &mut frame).is_ok() {
+                        cdvd.sector_buf[..forge_disc::DVD_DATA_FRAME].copy_from_slice(&frame);
+                        cdvd.sector_pos = 0;
+                        cdvd.sector_len = forge_disc::DVD_DATA_FRAME as u16;
+                    }
+                }
+                ps2_cdvd::ReadKind::Cd => {
+                    let block = usize::from(cdvd.block_size);
+                    match block {
+                        forge_disc::DVD_SECTOR => {
+                            let mut user = [0u8; forge_disc::DVD_SECTOR];
+                            if disc.read_user_sector(lba, &mut user).is_ok() {
+                                cdvd.sector_buf[..forge_disc::DVD_SECTOR].copy_from_slice(&user);
+                                cdvd.sector_pos = 0;
+                                cdvd.sector_len = forge_disc::DVD_SECTOR as u16;
+                            }
+                        }
+                        2328 | 2340 => {
+                            let mut raw = [0u8; forge_disc::SECTOR];
+                            if disc.read(lba, &mut raw).is_ok() {
+                                let start = if block == 2340 { 12 } else { 24 };
+                                cdvd.sector_buf[..block]
+                                    .copy_from_slice(&raw[start..start + block]);
+                                cdvd.sector_pos = 0;
+                                cdvd.sector_len = block as u16;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ps2_cdvd::ReadKind::None | ps2_cdvd::ReadKind::Toc => {}
             }
         }
-        ps2_cdvd::ReadKind::Cd => {
-            let block = usize::from(cdvd.block_size);
-            match block {
-                forge_disc::DVD_SECTOR => {
-                    let mut user = [0u8; forge_disc::DVD_SECTOR];
-                    if disc.read_user_sector(lba, &mut user).is_ok() {
-                        cdvd.sector_buf[..forge_disc::DVD_SECTOR].copy_from_slice(&user);
+        DiscSource::Memory(bytes) => {
+            let Some(off) = (lba as usize).checked_mul(forge_disc::DVD_SECTOR) else {
+                return;
+            };
+            let Some(user) = bytes.get(off..off + forge_disc::DVD_SECTOR) else {
+                return;
+            };
+            match cdvd.read_kind {
+                ps2_cdvd::ReadKind::Dvd => {
+                    let mut frame = [0u8; forge_disc::DVD_DATA_FRAME];
+                    let sector_id = 0x0003_0000u32.wrapping_add(lba);
+                    frame[0..4].copy_from_slice(&sector_id.to_be_bytes());
+                    frame[12..12 + forge_disc::DVD_SECTOR].copy_from_slice(user);
+                    cdvd.sector_buf[..forge_disc::DVD_DATA_FRAME].copy_from_slice(&frame);
+                    cdvd.sector_pos = 0;
+                    cdvd.sector_len = forge_disc::DVD_DATA_FRAME as u16;
+                }
+                ps2_cdvd::ReadKind::Cd => {
+                    if usize::from(cdvd.block_size) == forge_disc::DVD_SECTOR {
+                        cdvd.sector_buf[..forge_disc::DVD_SECTOR].copy_from_slice(user);
                         cdvd.sector_pos = 0;
                         cdvd.sector_len = forge_disc::DVD_SECTOR as u16;
                     }
                 }
-                2328 | 2340 => {
-                    let mut raw = [0u8; forge_disc::SECTOR];
-                    if disc.read(lba, &mut raw).is_ok() {
-                        let start = if block == 2340 { 12 } else { 24 };
-                        cdvd.sector_buf[..block].copy_from_slice(&raw[start..start + block]);
-                        cdvd.sector_pos = 0;
-                        cdvd.sector_len = block as u16;
-                    }
-                }
-                _ => {}
+                ps2_cdvd::ReadKind::None | ps2_cdvd::ReadKind::Toc => {}
             }
         }
-        ps2_cdvd::ReadKind::None | ps2_cdvd::ReadKind::Toc => {}
     }
 }
 
-/// Applies optical disc geometry metadata from `disc` to `cdvd`.
-fn apply_disc_metadata(cdvd: &mut ps2_cdvd::Cdvd, disc: &mut forge_disc::Disc) {
-    let kind = disc.kind();
-    let sectors = disc.sectors();
-    let layer_break = kind.layer_break().unwrap_or(0);
-    let is_dvd = kind.is_dvd();
-    let disc_type_code = match kind {
-        forge_disc::DiscKind::DvdSingleLayer | forge_disc::DiscKind::DvdDualLayer { .. } => {
-            let _ = forge_disc::udf::has_udf(disc);
-            ps2_cdvd::disc_type::PS2_DVD
+/// Applies optical disc geometry metadata from `source` to `cdvd`.
+fn apply_disc_source_metadata(cdvd: &mut ps2_cdvd::Cdvd, source: &DiscSource) {
+    match source {
+        DiscSource::Forge(handle) => {
+            let mut disc = handle.lock().unwrap_or_else(PoisonError::into_inner);
+            let kind = disc.kind();
+            let sectors = disc.sectors();
+            let layer_break = kind.layer_break().unwrap_or(0);
+            let is_dvd = kind.is_dvd();
+            let disc_type_code = match kind {
+                forge_disc::DiscKind::DvdSingleLayer
+                | forge_disc::DiscKind::DvdDualLayer { .. } => {
+                    let _ = forge_disc::udf::has_udf(&mut disc);
+                    ps2_cdvd::disc_type::PS2_DVD
+                }
+                forge_disc::DiscKind::Cd => ps2_cdvd::disc_type::PS2_CD,
+            };
+            cdvd.set_disc_metadata(disc_type_code, sectors, layer_break, is_dvd);
         }
-        forge_disc::DiscKind::Cd => ps2_cdvd::disc_type::PS2_CD,
+        DiscSource::Memory(bytes) => {
+            let sectors = (bytes.len() / forge_disc::DVD_SECTOR) as u32;
+            cdvd.set_disc_metadata(ps2_cdvd::disc_type::PS2_CD, sectors, 0, false);
+        }
+    }
+}
+
+/// Builds a minimal in-memory ISO 9660 (ECMA-119) image containing a single
+/// root-directory file `name` (e.g. `"TEST.IRX;1"`) with `payload` bytes.
+fn build_single_file_iso(name: &str, payload: &[u8]) -> Vec<u8> {
+    const SEC: usize = forge_disc::DVD_SECTOR;
+    let root_lba: u32 = 18;
+    let file_lba: u32 = 19;
+    let file_sectors = payload.len().div_ceil(SEC).max(1) as u32;
+    let total_sectors = file_lba + file_sectors;
+
+    let mut image = vec![0u8; total_sectors as usize * SEC];
+
+    // Sector 16: Primary Volume Descriptor.
+    let pvd = &mut image[16 * SEC..17 * SEC];
+    pvd[0] = 1;
+    pvd[1..6].copy_from_slice(b"CD001");
+    pvd[6] = 1;
+    pvd[40..72].fill(b' ');
+    pvd[40..48].copy_from_slice(b"PS2IRX  ");
+    pvd[80..84].copy_from_slice(&total_sectors.to_le_bytes());
+    pvd[84..88].copy_from_slice(&total_sectors.to_be_bytes());
+    pvd[128..130].copy_from_slice(&(SEC as u16).to_le_bytes());
+    pvd[130..132].copy_from_slice(&(SEC as u16).to_be_bytes());
+    pvd[156] = 34;
+    pvd[158..162].copy_from_slice(&root_lba.to_le_bytes());
+    pvd[162..166].copy_from_slice(&root_lba.to_be_bytes());
+    pvd[166..170].copy_from_slice(&(SEC as u32).to_le_bytes());
+    pvd[170..174].copy_from_slice(&(SEC as u32).to_be_bytes());
+    pvd[181] = 0x02;
+    pvd[188] = 1;
+    pvd[189] = 0x00;
+
+    // Sector 17: Volume Descriptor Set Terminator.
+    let term = &mut image[17 * SEC..18 * SEC];
+    term[0] = 255;
+    term[1..6].copy_from_slice(b"CD001");
+    term[6] = 1;
+
+    // Sector 18: Root directory (`.`, `..`, and `name`).
+    let mut dir = Vec::new();
+    let push_rec = |out: &mut Vec<u8>, rec_name: &[u8], lba: u32, size: u32, is_dir: bool| {
+        let mut rec_len = 33 + rec_name.len();
+        if !rec_len.is_multiple_of(2) {
+            rec_len += 1;
+        }
+        let start = out.len();
+        out.resize(start + rec_len, 0);
+        let rec = &mut out[start..start + rec_len];
+        rec[0] = rec_len as u8;
+        rec[2..6].copy_from_slice(&lba.to_le_bytes());
+        rec[6..10].copy_from_slice(&lba.to_be_bytes());
+        rec[10..14].copy_from_slice(&size.to_le_bytes());
+        rec[14..18].copy_from_slice(&size.to_be_bytes());
+        rec[25] = if is_dir { 0x02 } else { 0x00 };
+        rec[28..30].copy_from_slice(&1u16.to_le_bytes());
+        rec[30..32].copy_from_slice(&1u16.to_be_bytes());
+        rec[32] = rec_name.len() as u8;
+        rec[33..33 + rec_name.len()].copy_from_slice(rec_name);
     };
-    cdvd.set_disc_metadata(disc_type_code, sectors, layer_break, is_dvd);
+    push_rec(&mut dir, &[0x00], root_lba, SEC as u32, true);
+    push_rec(&mut dir, &[0x01], root_lba, SEC as u32, true);
+    push_rec(&mut dir, name.as_bytes(), file_lba, payload.len() as u32, false);
+    image[18 * SEC..18 * SEC + dir.len()].copy_from_slice(&dir);
+
+    // Sectors 19..: file payload.
+    let dst_off = file_lba as usize * SEC;
+    image[dst_off..dst_off + payload.len()].copy_from_slice(payload);
+    image
+}
+
+/// Builds a tiny EE ELF32 executable that initializes SIFCMD, binds `LOADFILE`
+/// (`80000006h`), calls `fno = 00h` for `"cdrom0:\TEST.IRX;1"`, waits for
+/// `REND`, and exits cleanly via EE `SYSCALL 04h` (`Exit`).
+fn build_irx_loader_ee_elf() -> Vec<u8> {
+    use ps2_bios::iop_state::IOP_SIF1_RECV_ADDR;
+    use ps2_bios::mips::{Assembler, reg};
+    use ps2_bios::sif_rpc::{
+        SID_LOADFILE, SifDmaTransfer, SifRpcBindPkt, SifRpcCallPkt, encode_init_pkt,
+    };
+
+    const ENTRY: u32 = 0x0010_0000;
+    const DATA_BASE: u32 = 0x0020_0000;
+    const PKT_INIT: u32 = DATA_BASE;
+    const PKT_BIND: u32 = DATA_BASE + 0x0040;
+    const PKT_CALL: u32 = DATA_BASE + 0x0080;
+    const PAYLOAD_BUF: u32 = DATA_BASE + 0x0100;
+    const SDD_INIT: u32 = DATA_BASE + 0x0400;
+    const SDD_BIND: u32 = DATA_BASE + 0x0420;
+    const SDD_CALL: u32 = DATA_BASE + 0x0440;
+    const EE_RX_REND: u32 = 0x0021_0000;
+    const EE_RX_REPLY: u32 = 0x0022_0000;
+
+    let mut data = vec![0u8; 0x0500];
+    data[0x0000..0x0020].copy_from_slice(&encode_init_pkt(0, EE_RX_REND));
+    data[0x0040..0x0070].copy_from_slice(
+        &SifRpcBindPkt {
+            rec_id: 1,
+            pkt_addr: PKT_BIND,
+            rpc_id: 1,
+            client: 0x0018_0000,
+            sid: SID_LOADFILE,
+        }
+        .to_bytes(),
+    );
+    data[0x0080..0x00C0].copy_from_slice(
+        &SifRpcCallPkt {
+            rec_id: 2,
+            pkt_addr: PKT_CALL,
+            rpc_id: 2,
+            client: 0x0018_0000,
+            rpc_number: 0,
+            send_size: 512,
+            receive: EE_RX_REPLY,
+            recv_size: 16,
+            rmode: 0,
+            server: 0,
+        }
+        .to_bytes(),
+    );
+    let path = b"cdrom0:\\TEST.IRX;1\0";
+    data[0x0108..0x0108 + path.len()].copy_from_slice(path);
+    data[0x0400..0x0410].copy_from_slice(
+        &SifDmaTransfer { src: PKT_INIT, dest: IOP_SIF1_RECV_ADDR, size: 32, attr: 0 }.to_bytes(),
+    );
+    data[0x0420..0x0430].copy_from_slice(
+        &SifDmaTransfer { src: PKT_BIND, dest: IOP_SIF1_RECV_ADDR, size: 48, attr: 0 }.to_bytes(),
+    );
+    data[0x0440..0x0450].copy_from_slice(
+        &SifDmaTransfer { src: PAYLOAD_BUF, dest: 0, size: 512, attr: 0 }.to_bytes(),
+    );
+    data[0x0450..0x0460].copy_from_slice(
+        &SifDmaTransfer { src: PKT_CALL, dest: IOP_SIF1_RECV_ADDR, size: 64, attr: 0 }.to_bytes(),
+    );
+
+    let emit_tx = |p: &mut Assembler, sdd_addr: u32, len: i16, wait_sif0: bool| {
+        if wait_sif0 {
+            p.li32(reg::T0, 0xB000_E010);
+            p.addiu(reg::T1, reg::ZERO, 1 << 5);
+            p.sw(reg::T1, reg::T0, 0);
+            p.addiu(reg::V1, reg::ZERO, 0x78);
+            p.syscall();
+        }
+        p.li32(reg::A0, sdd_addr);
+        p.addiu(reg::A1, reg::ZERO, len);
+        p.addiu(reg::V1, reg::ZERO, 0x77);
+        p.syscall();
+        p.mov(reg::S0, reg::V0);
+        let wait_tx = p.here();
+        p.mov(reg::A0, reg::S0);
+        p.addiu(reg::V1, reg::ZERO, 0x76);
+        p.syscall();
+        p.bgez(reg::V0, wait_tx);
+        p.nop();
+        if wait_sif0 {
+            let wait_rx = p.here();
+            p.li32(reg::T0, 0xB000_E010);
+            p.lw(reg::T1, reg::T0, 0);
+            p.andi(reg::T1, reg::T1, 1 << 5);
+            p.beq(reg::T1, reg::ZERO, wait_rx);
+            p.nop();
+            p.addiu(reg::T1, reg::ZERO, 1 << 5);
+            p.sw(reg::T1, reg::T0, 0);
+        }
+    };
+
+    let mut p = Assembler::new(ENTRY);
+    // 1. SIF_CMD_INIT(opt=0, EE_RX_REND) + brief spin for IOP dispatch.
+    emit_tx(&mut p, SDD_INIT, 1, false);
+    p.addiu(reg::T3, reg::ZERO, 2000);
+    let spin_init = p.here();
+    p.addiu(reg::T3, reg::T3, -1);
+    p.bne(reg::T3, reg::ZERO, spin_init);
+    p.nop();
+
+    // 2. BIND LOADFILE (`80000006h`) and copy `server`/`buff` from REND.
+    emit_tx(&mut p, SDD_BIND, 1, true);
+    p.li32(reg::T0, EE_RX_REND | 0x2000_0000);
+    p.lw(reg::T1, reg::T0, 36); // server
+    p.lw(reg::T2, reg::T0, 40); // buff
+    p.li32(reg::T3, PKT_CALL | 0x2000_0000);
+    p.sw(reg::T1, reg::T3, 52);
+    p.li32(reg::T4, SDD_CALL | 0x2000_0000);
+    p.sw(reg::T2, reg::T4, 4);
+
+    // 3. CALL LOADFILE `fno = 00h` (`"cdrom0:\TEST.IRX;1"`) and wait for REND.
+    emit_tx(&mut p, SDD_CALL, 2, true);
+
+    // 4. Clean BIOS exit (`SYSCALL 04h` -> `launcher_wait_addr`).
+    p.addiu(reg::V1, reg::ZERO, 0x04);
+    p.syscall();
+    let spin = p.here();
+    p.beq(reg::ZERO, reg::ZERO, spin);
+    p.nop();
+    let code = p.finish();
+
+    // Pack into a 2-segment ELF32 little-endian MIPS executable.
+    let segments: [(u32, &[u8]); 2] = [(ENTRY, &code), (DATA_BASE, &data)];
+    let phoff = elf::EHDR_SIZE as u32;
+    let phnum = segments.len() as u16;
+    let mut out = vec![0u8; elf::EHDR_SIZE + segments.len() * elf::PHDR_SIZE];
+    out[0..4].copy_from_slice(&elf::ELF_MAGIC);
+    out[4] = elf::ELFCLASS32;
+    out[5] = elf::ELFDATA2LSB;
+    out[6] = elf::EV_CURRENT;
+    out[16..18].copy_from_slice(&elf::ET_EXEC.to_le_bytes());
+    out[18..20].copy_from_slice(&elf::EM_MIPS.to_le_bytes());
+    out[20..24].copy_from_slice(&u32::from(elf::EV_CURRENT).to_le_bytes());
+    out[24..28].copy_from_slice(&ENTRY.to_le_bytes());
+    out[28..32].copy_from_slice(&phoff.to_le_bytes());
+    out[40..42].copy_from_slice(&(elf::EHDR_SIZE as u16).to_le_bytes());
+    out[42..44].copy_from_slice(&(elf::PHDR_SIZE as u16).to_le_bytes());
+    out[44..46].copy_from_slice(&phnum.to_le_bytes());
+    for (idx, &(vaddr, bytes)) in segments.iter().enumerate() {
+        let p_offset = out.len() as u32;
+        out.extend_from_slice(bytes);
+        let base = elf::EHDR_SIZE + idx * elf::PHDR_SIZE;
+        out[base..base + 4].copy_from_slice(&elf::PT_LOAD.to_le_bytes());
+        out[base + 4..base + 8].copy_from_slice(&p_offset.to_le_bytes());
+        out[base + 8..base + 12].copy_from_slice(&vaddr.to_le_bytes());
+        out[base + 12..base + 16].copy_from_slice(&vaddr.to_le_bytes());
+        out[base + 16..base + 20].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out[base + 20..base + 24].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out[base + 24..base + 28].copy_from_slice(&7u32.to_le_bytes());
+        out[base + 28..base + 32].copy_from_slice(&16u32.to_le_bytes());
+    }
+    out
 }
 
 impl MachineIopPeripherals<'_, '_> {
@@ -832,7 +1113,7 @@ pub struct BusView<'a> {
     pub cdvd: &'a mut ps2_cdvd::Cdvd,
     /// SIO2.
     pub sio2: &'a mut ps2_sio2::Sio2,
-    disc: Option<&'a DiscHandle>,
+    disc: Option<&'a DiscSource>,
     deadline: &'a mut Deadline,
     slice_cycles: Cycle,
     iop_active: bool,
@@ -1524,9 +1805,18 @@ impl Machine {
     }
 
     /// Attaches an optical disc image to the CDVD drive (kept outside savestates).
-    pub fn attach_disc(&mut self, mut disc: forge_disc::Disc) {
-        apply_disc_metadata(&mut self.cdvd, &mut disc);
-        self.disc = Some(DiscHandle(Arc::new(Mutex::new(disc))));
+    pub fn attach_disc(&mut self, disc: forge_disc::Disc) {
+        let source = DiscSource::Forge(Arc::new(Mutex::new(disc)));
+        apply_disc_source_metadata(&mut self.cdvd, &source);
+        self.disc = Some(source);
+    }
+
+    /// Attaches an in-memory read-only 2048-byte-sector ISO 9660 / UDF image
+    /// to the CDVD drive (kept outside savestates).
+    pub fn attach_iso_bytes(&mut self, iso_bytes: impl Into<Arc<[u8]>>) {
+        let source = DiscSource::Memory(iso_bytes.into());
+        apply_disc_source_metadata(&mut self.cdvd, &source);
+        self.disc = Some(source);
     }
 
     /// Ejects and detaches any attached optical disc from the CDVD drive.
@@ -1586,9 +1876,8 @@ impl Machine {
         self.spu2 = ps2_spu2::Spu2 { ram: spu_ram, ..ps2_spu2::Spu2::default() };
 
         self.cdvd = ps2_cdvd::Cdvd::default();
-        if let Some(handle) = &self.disc {
-            let mut disc = handle.0.lock().unwrap_or_else(PoisonError::into_inner);
-            apply_disc_metadata(&mut self.cdvd, &mut disc);
+        if let Some(source) = &self.disc {
+            apply_disc_source_metadata(&mut self.cdvd, source);
         }
         // Preserve external memory card flash buffers across reset (Commandment 6).
         let memcard_data = std::mem::take(&mut self.sio2.memcard_data);
@@ -1675,16 +1964,18 @@ impl Machine {
         let _ = elf::parse(bytes)?;
         self.reset(power_on);
         let bios = ps2_bios::build();
+        let boot_ready_pc = bios.ee_kernel.boot_ready_addr;
         let exit_pc = bios.ee_kernel.launcher_wait_addr;
         self.install_bios_rom(Arc::clone(&bios.rom));
         self.iop_active = true;
         self.refresh_deadline();
 
-        let boot = self.run_until_pc(exit_pc, BIOS_BOOT_MAX_FRAMES, Some(BIOS_BOOT_BUDGET_CYCLES));
+        let boot =
+            self.run_until_pc(boot_ready_pc, BIOS_BOOT_MAX_FRAMES, Some(BIOS_BOOT_BUDGET_CYCLES));
         assert_eq!(
             boot.stop,
             StopReason::ReachedPc,
-            "built-in ps2-bios failed to reach launcher_wait_addr 0x{exit_pc:08x} \
+            "built-in ps2-bios failed to reach boot_ready_addr 0x{boot_ready_pc:08x} \
              (stopped at 0x{:08x}, iop_pc=0x{:08x}, smflg=0x{:08x})",
             boot.pc,
             self.iop.cpu.pc,
@@ -1710,6 +2001,58 @@ impl Machine {
             | status::IE;
         self.refresh_deadline();
         Ok((loaded, exit_pc))
+    }
+
+    /// Boots built-in `ps2-bios` and loads/executes an IOP `.irx` module from
+    /// an in-memory ISO 9660 image (`cdrom0:\TEST.IRX;1`) via `LOADFILE`
+    /// (`80000006h`, `fno = 00h`), returning the EE `exit_pc` reached via
+    /// `SYSCALL 04h` once `_start` finishes.
+    ///
+    /// Validation completes before mutating console state, so an invalid IRX
+    /// leaves the console untouched.
+    ///
+    /// # Errors
+    /// Returns an error string (prefixed with `"refused: "` for malformed ELF
+    /// headers) if `irx_bytes` is not a valid ELF32 MIPS IRX.
+    pub fn load_irx_with_bios(
+        &mut self,
+        irx_bytes: &[u8],
+        power_on: PowerOn,
+    ) -> Result<u32, String> {
+        if irx_bytes.len() < elf::EHDR_SIZE
+            || irx_bytes[0..4] != elf::ELF_MAGIC
+            || irx_bytes[4] != elf::ELFCLASS32
+            || irx_bytes[5] != elf::ELFDATA2LSB
+        {
+            return Err("refused: not a valid ELF32 little-endian IRX".into());
+        }
+        let iso = build_single_file_iso("TEST.IRX;1", irx_bytes);
+        self.attach_iso_bytes(iso);
+        let loader_elf = build_irx_loader_ee_elf();
+        let (_loaded, exit_pc) = self
+            .load_elf_with_bios(&loader_elf, power_on, DEFAULT_SIDELOAD_SP)
+            .map_err(|e| format!("failed to load built-in IRX loader ELF: {e}"))?;
+        // Pre-spin the virtual CDVD drive at sector 16 so synthetic `.irx`
+        // test runs do not spend ~98M EE cycles waiting on spindle spin-up.
+        self.cdvd.status |= ps2_cdvd::drive_status::SPINNING;
+        self.cdvd.head_sector = 16;
+        Ok(exit_pc)
+    }
+
+    /// Resets the machine and installs our built-in `ps2-bios` ROM for a pure
+    /// cold boot starting at `BFC0_0000h` through EE/IOP kernel initialization
+    /// and the standalone `rom0:OSDSYS` disc/ELF launcher.
+    ///
+    /// Returns `bios.ee_kernel.launcher_wait_addr` so callers can pass it to
+    /// [`Self::run_until_pc`] to detect clean `SYSCALL 04h` exit or no-disc idle.
+    pub fn boot_bios(&mut self, power_on: PowerOn) -> u32 {
+        self.reset(power_on);
+        let bios = ps2_bios::build();
+        let exit_pc = bios.ee_kernel.launcher_wait_addr;
+        self.install_bios_rom(Arc::clone(&bios.rom));
+        self.iop_active = true;
+        self.refresh_deadline();
+        exit_pc
     }
 
     /// Enables or disables headless mode (skips host picture/sound rendering
@@ -3777,7 +4120,7 @@ mod tests {
         // Configure real PS2 DVD disc metadata on `ps2-cdvd`.
         m.cdvd.set_disc_metadata(ps2_cdvd::disc_type::PS2_DVD, 256, 0, true);
 
-        let summary = m.run_until_pc(bios.ee_kernel.launcher_wait_addr, 1, Some(15_000_000));
+        let summary = m.run_until_pc(bios.ee_kernel.boot_ready_addr, 1, Some(15_000_000));
         assert_eq!(summary.stop, StopReason::ReachedPc);
         let iop_recv = m.read32(0x1000_F210, m.now).0;
 
@@ -4940,5 +5283,710 @@ mod tests {
         assert_eq!(rend0.rpc_id, 0x200);
         assert_eq!(rend0.client, 0x0018_0000);
         assert_eq!(rend0.trigger_cid, SIF_CMD_RPC_CALL);
+    }
+
+    /// Builds a minimal ELF32 MIPS IRX that includes a `PT_IOPMOD` (`0x7000_0080`)
+    /// program header at `PH[0]` before `PT_LOAD` at `PH[1]`, verifying that
+    /// `MODLOAD`/`LOADCORE` skip `PT_IOPMOD` and set `$gp = load_base + gp_off`.
+    fn build_iopmod_gp_test_irx(sentinel_addr: u32, gp_off: u32) -> Vec<u8> {
+        use ps2_bios::mips::{Assembler, reg};
+        // Code: stores `($gp - gp_off)` + `0x5544_0000`? Even better: stores
+        // `($gp)` at `sentinel_addr` and `0x5544_4631` at `sentinel_addr + 4`,
+        // then returns 1.
+        let mut a = Assembler::new(0);
+        a.li32(reg::T0, sentinel_addr);
+        a.sw(reg::GP, reg::T0, 0);
+        a.li32(reg::T1, 0x5544_4631);
+        a.sw(reg::T1, reg::T0, 4);
+        a.addiu(reg::V0, reg::ZERO, 1);
+        a.jr(reg::RA);
+        a.nop();
+        let code = a.finish();
+
+        // Layout:
+        //   0x00..0x34: Elf32_Ehdr (52 B)
+        //   0x34..0x54: PH[0] PT_IOPMOD (32 B)
+        //   0x54..0x74: PH[1] PT_LOAD (32 B)
+        //   0x74..0x94: iopmod struct (32 B): id=0, entry=0, gp=gp_off, ...
+        //   0x94..    : code
+        let iopmod_off: u32 = 52 + 64;
+        let code_off: u32 = iopmod_off + 32;
+        let mut out = vec![0u8; code_off as usize + code.len()];
+        out[0..4].copy_from_slice(b"\x7FELF");
+        out[4] = 1;
+        out[5] = 1;
+        out[6] = 1;
+        out[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        out[18..20].copy_from_slice(&8u16.to_le_bytes()); // EM_MIPS
+        out[20..24].copy_from_slice(&1u32.to_le_bytes());
+        out[24..28].copy_from_slice(&0u32.to_le_bytes()); // e_entry = 0
+        out[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+        out[40..42].copy_from_slice(&52u16.to_le_bytes());
+        out[42..44].copy_from_slice(&32u16.to_le_bytes());
+        out[44..46].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+
+        // PH[0]: PT_IOPMOD
+        let ph0 = 52;
+        out[ph0..ph0 + 4].copy_from_slice(&0x7000_0080u32.to_le_bytes());
+        out[ph0 + 4..ph0 + 8].copy_from_slice(&iopmod_off.to_le_bytes());
+        out[ph0 + 16..ph0 + 20].copy_from_slice(&32u32.to_le_bytes());
+        out[ph0 + 20..ph0 + 24].copy_from_slice(&32u32.to_le_bytes());
+
+        // PH[1]: PT_LOAD
+        let ph1 = 52 + 32;
+        out[ph1..ph1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        out[ph1 + 4..ph1 + 8].copy_from_slice(&code_off.to_le_bytes());
+        out[ph1 + 16..ph1 + 20].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        out[ph1 + 20..ph1 + 24].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        out[ph1 + 24..ph1 + 28].copy_from_slice(&7u32.to_le_bytes());
+        out[ph1 + 28..ph1 + 32].copy_from_slice(&16u32.to_le_bytes());
+
+        // iopmod struct at `iopmod_off`: { id (+0), entry (+4), gp (+8), text (+12) }
+        let im = iopmod_off as usize;
+        out[im + 8..im + 12].copy_from_slice(&gp_off.to_le_bytes());
+        out[im + 12..im + 16].copy_from_slice(&(code.len() as u32).to_le_bytes());
+
+        out[code_off as usize..].copy_from_slice(&code);
+        out
+    }
+
+    #[test]
+    fn ps2_bios_udnl_ioprp_reboot_replaces_module_and_preserves_version_and_smflg() {
+        use ps2_bios::irx::{EXPORT_NAME_LOADCORE, EXPORT_NAME_SIFMAN, IrxBuilder};
+        use ps2_bios::mips::{Assembler, reg};
+        use ps2_bios::romdir::align16;
+        use ps2_bios::sif_rpc::{
+            SID_LOADFILE, SIF_CMD_RESET, SifCmdHeader, SifDmaTransfer, SifRpcBindPkt,
+            SifRpcCallPkt, encode_init_pkt,
+        };
+
+        // 1. Build replacement `EESYNC` IRX: writes 0x5544_4E4C ("UDNL") to IOP
+        //    RAM 0x001E_1000 and installs the standard SMFLG |= 0x40000 callback.
+        let custom_eesync = {
+            let mut b = IrxBuilder::new();
+            let lbl_start = b.asm.new_label();
+            let lbl_cb = b.asm.new_label();
+            let lc = b.emit_import_table(EXPORT_NAME_LOADCORE, 0x0101, &[0x14]);
+            let sm = b.emit_import_table(EXPORT_NAME_SIFMAN, 0x0101, &[0x18]);
+            b.asm.bind(lbl_start);
+            b.asm.addiu(reg::SP, reg::SP, -16);
+            b.asm.sw(reg::RA, reg::SP, 0);
+            b.asm.li32(reg::T0, 0x001E_1000);
+            b.asm.li32(reg::T1, 0x5544_4E4C);
+            b.asm.sw(reg::T1, reg::T0, 0);
+            b.la_reloc(reg::A0, lbl_cb);
+            b.asm.addiu(reg::A1, reg::ZERO, 2);
+            b.asm.mov(reg::A2, reg::ZERO);
+            b.jal_reloc(lc[0]);
+            b.asm.nop();
+            b.asm.mov(reg::V0, reg::ZERO);
+            b.asm.lw(reg::RA, reg::SP, 0);
+            b.asm.addiu(reg::SP, reg::SP, 16);
+            b.asm.jr(reg::RA);
+            b.asm.nop();
+            b.asm.bind(lbl_cb);
+            b.asm.addiu(reg::SP, reg::SP, -16);
+            b.asm.sw(reg::RA, reg::SP, 0);
+            b.asm.li32(reg::A0, 0x0004_0000);
+            b.jal_reloc(sm[0]);
+            b.asm.nop();
+            b.asm.mov(reg::V0, reg::ZERO);
+            b.asm.lw(reg::RA, reg::SP, 0);
+            b.asm.addiu(reg::SP, reg::SP, 16);
+            b.asm.jr(reg::RA);
+            b.asm.nop();
+            b.finish_elf(lbl_start)
+        };
+
+        // 2. Build replacement on-demand `SIO2MAN` IRX: writes 0x4F56_4C59 ("OVLY")
+        //    to IOP RAM 0x001E_1004 when loaded via `MODLOAD 06h` after reboot.
+        let custom_sio2man = {
+            let mut b = IrxBuilder::new();
+            let lbl_start = b.asm.new_label();
+            b.asm.bind(lbl_start);
+            b.asm.li32(reg::T0, 0x001E_1004);
+            b.asm.li32(reg::T1, 0x4F56_4C59);
+            b.asm.sw(reg::T1, reg::T0, 0);
+            b.asm.mov(reg::V0, reg::ZERO);
+            b.asm.jr(reg::RA);
+            b.asm.nop();
+            b.finish_elf(lbl_start)
+        };
+
+        // 3. Pack synthetic `IOPRP250.IMG` with ROMDIR starting at offset 0.
+        let romdir_entries: [(&str, u32); 6] = [
+            ("RESET", 0),
+            ("ROMDIR", 6 * 16),
+            ("EXTINFO", 0),
+            ("EESYNC", custom_eesync.len() as u32),
+            ("SIO2MAN", custom_sio2man.len() as u32),
+            ("", 0),
+        ];
+        let mut ioprp = Vec::new();
+        for (name, size) in romdir_entries {
+            let mut rec = [0u8; 16];
+            rec[..name.len()].copy_from_slice(name.as_bytes());
+            rec[12..16].copy_from_slice(&size.to_le_bytes());
+            ioprp.extend_from_slice(&rec);
+        }
+        ioprp.extend_from_slice(&custom_eesync);
+        ioprp.resize(align16(ioprp.len()), 0);
+        ioprp.extend_from_slice(&custom_sio2man);
+        ioprp.resize(align16(ioprp.len()), 0);
+
+        let iso = build_single_file_iso("IOPRP250.IMG;1", &ioprp);
+
+        // 4. EE program: clear SMFLG, send SIF_CMD_RESET for IOPRP250.IMG, wait
+        //    for SMFLG |= 0x70000, SIF_CMD_INIT, bind LOADFILE, query FFh
+        //    ("2500"), load `rom0:SIO2MAN` (hits IOPRP overlay!), and exit.
+        let entry = 0x0010_0000u32;
+        let data_base = 0x0020_0000u32;
+        let pkt_reset = data_base;
+        let pkt_init = data_base + 0x80;
+        let pkt_bind = data_base + 0xC0;
+        let pkt_call = data_base + 0x100;
+        let payload_buf = data_base + 0x140;
+        let sdd_reset = data_base + 0x400;
+        let sdd_init = data_base + 0x420;
+        let sdd_bind = data_base + 0x440;
+        let sdd_call = data_base + 0x460;
+        let ee_rx_rend = 0x0021_0000u32;
+        let ee_rx_reply = 0x0022_0000u32;
+        let out_ver = 0x0023_0000u32;
+        let out_mod = 0x0023_0004u32;
+
+        let mut data = vec![0u8; 0x500];
+        let mut reset_pkt = [0u8; 96];
+        reset_pkt[0..16].copy_from_slice(
+            &SifCmdHeader { psize: 96, dsize: 0, dest: 0, cid: SIF_CMD_RESET, opt: 0 }.to_bytes(),
+        );
+        let reset_cmd = b"rom0:UDNL cdrom0:\\IOPRP250.IMG;1\0";
+        reset_pkt[16..20].copy_from_slice(&(reset_cmd.len() as u32).to_le_bytes());
+        reset_pkt[24..24 + reset_cmd.len()].copy_from_slice(reset_cmd);
+        data[0x000..0x060].copy_from_slice(&reset_pkt);
+        data[0x080..0x0A0].copy_from_slice(&encode_init_pkt(0, ee_rx_rend));
+        data[0x0C0..0x0F0].copy_from_slice(
+            &SifRpcBindPkt {
+                rec_id: 1,
+                pkt_addr: pkt_bind,
+                rpc_id: 1,
+                client: 0x0018_0000,
+                sid: SID_LOADFILE,
+            }
+            .to_bytes(),
+        );
+        data[0x100..0x140].copy_from_slice(
+            &SifRpcCallPkt {
+                rec_id: 2,
+                pkt_addr: pkt_call,
+                rpc_id: 2,
+                client: 0x0018_0000,
+                rpc_number: 0xFF,
+                send_size: 16,
+                receive: ee_rx_reply,
+                recv_size: 16,
+                rmode: 0,
+                server: 0,
+            }
+            .to_bytes(),
+        );
+        let sio_path = b"rom0:SIO2MAN\0";
+        data[0x140..0x140 + sio_path.len()].copy_from_slice(sio_path);
+        let iop_recv = ps2_bios::iop_state::IOP_SIF1_RECV_ADDR;
+        data[0x400..0x410].copy_from_slice(
+            &SifDmaTransfer { src: pkt_reset, dest: iop_recv, size: 96, attr: 0 }.to_bytes(),
+        );
+        data[0x420..0x430].copy_from_slice(
+            &SifDmaTransfer { src: pkt_init, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+        );
+        data[0x440..0x450].copy_from_slice(
+            &SifDmaTransfer { src: pkt_bind, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+        );
+        data[0x460..0x470].copy_from_slice(
+            &SifDmaTransfer { src: payload_buf, dest: 0, size: 32, attr: 0 }.to_bytes(),
+        );
+        data[0x470..0x480].copy_from_slice(
+            &SifDmaTransfer { src: pkt_call, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+        );
+
+        let emit_tx = |p: &mut Assembler, sdd_addr: u32, len: i16, wait_sif0: bool| {
+            if wait_sif0 {
+                p.li32(reg::T0, 0xB000_E010);
+                p.addiu(reg::T1, reg::ZERO, 1 << 5);
+                p.sw(reg::T1, reg::T0, 0);
+                p.addiu(reg::V1, reg::ZERO, 0x78);
+                p.syscall();
+            }
+            p.li32(reg::A0, sdd_addr);
+            p.addiu(reg::A1, reg::ZERO, len);
+            p.addiu(reg::V1, reg::ZERO, 0x77);
+            p.syscall();
+            p.mov(reg::S0, reg::V0);
+            let wt = p.here();
+            p.mov(reg::A0, reg::S0);
+            p.addiu(reg::V1, reg::ZERO, 0x76);
+            p.syscall();
+            p.bgez(reg::V0, wt);
+            p.nop();
+            if wait_sif0 {
+                let wrx = p.here();
+                p.li32(reg::T0, 0xB000_E010);
+                p.lw(reg::T1, reg::T0, 0);
+                p.andi(reg::T1, reg::T1, 1 << 5);
+                p.beq(reg::T1, reg::ZERO, wrx);
+                p.nop();
+                p.addiu(reg::T1, reg::ZERO, 1 << 5);
+                p.sw(reg::T1, reg::T0, 0);
+            }
+        };
+
+        let mut p = Assembler::new(entry);
+        // Clear EE SMFLG 0x70000 (W1C) and send SIF_CMD_RESET.
+        p.li32(reg::T0, 0xB000_F230);
+        p.li32(reg::T1, 0x0007_0000);
+        p.sw(reg::T1, reg::T0, 0);
+        emit_tx(&mut p, sdd_reset, 1, false);
+
+        // Wait until full UDNL/IOPRP reboot re-asserts SMFLG |= 0x70000!
+        let wait_smflg = p.here();
+        p.li32(reg::T0, 0xB000_F230);
+        p.lw(reg::T1, reg::T0, 0);
+        p.li32(reg::T2, 0x0007_0000);
+        p.and(reg::T1, reg::T1, reg::T2);
+        p.bne(reg::T1, reg::T2, wait_smflg);
+        p.nop();
+
+        // SIF_CMD_INIT + BIND LOADFILE + CALL FFh + CALL 00h ("rom0:SIO2MAN").
+        emit_tx(&mut p, sdd_init, 1, false);
+        p.addiu(reg::T3, reg::ZERO, 2000);
+        let sp_init = p.here();
+        p.addiu(reg::T3, reg::T3, -1);
+        p.bne(reg::T3, reg::ZERO, sp_init);
+        p.nop();
+        emit_tx(&mut p, sdd_bind, 1, true);
+        p.li32(reg::T0, ee_rx_rend | 0x2000_0000);
+        p.lw(reg::T1, reg::T0, 36);
+        p.lw(reg::T2, reg::T0, 40);
+        p.li32(reg::T3, pkt_call | 0x2000_0000);
+        p.sw(reg::T1, reg::T3, 52);
+        p.li32(reg::T4, sdd_call | 0x2000_0000);
+        p.sw(reg::T2, reg::T4, 4);
+
+        // Call LOADFILE FFh (version word).
+        emit_tx(&mut p, sdd_call, 2, true);
+        p.li32(reg::T0, ee_rx_reply | 0x2000_0000);
+        p.lw(reg::T1, reg::T0, 0);
+        p.li32(reg::T2, out_ver | 0x2000_0000);
+        p.sw(reg::T1, reg::T2, 0);
+
+        // Call LOADFILE 00h ("rom0:SIO2MAN" -> hits IOPRP250.IMG overlay!).
+        p.li32(reg::T0, pkt_call | 0x2000_0000);
+        p.sw(reg::ZERO, reg::T0, 32); // fno = 0
+        p.addiu(reg::T1, reg::ZERO, 32);
+        p.sw(reg::T1, reg::T0, 36); // send_size = 32
+        emit_tx(&mut p, sdd_call, 2, true);
+        p.li32(reg::T0, ee_rx_reply | 0x2000_0000);
+        p.lw(reg::T1, reg::T0, 0);
+        p.li32(reg::T2, out_mod | 0x2000_0000);
+        p.sw(reg::T1, reg::T2, 0);
+
+        p.addiu(reg::V1, reg::ZERO, 0x04);
+        p.syscall();
+        let spin = p.here();
+        p.beq(reg::ZERO, reg::ZERO, spin);
+        p.nop();
+        let code = p.finish();
+
+        let elf_bytes = elf::build_test_elf(
+            entry,
+            &[(entry, &code, code.len() as u32), (data_base, &data, data.len() as u32)],
+        );
+        let mut m = Machine::new(PowerOn::default(), false);
+        m.attach_iso_bytes(iso);
+        let (_, exit_pc) = m
+            .load_elf_with_bios(&elf_bytes, PowerOn::default(), DEFAULT_SIDELOAD_SP)
+            .expect("bios boot");
+        let summary = m.run_headless_with_options(RunOptions {
+            max_frames: 60,
+            max_cycles: Some(300_000_000),
+            exit_pc: Some(exit_pc),
+            ..RunOptions::default()
+        });
+        assert_eq!(
+            summary.stop,
+            StopReason::Exited,
+            "stopped at ee_pc=0x{:08X} iop_pc=0x{:08X} smflg=0x{:08X} udnl_cnt={} img0=(0x{:08X},0x{:08X},0x{:08X}) boot_mode={} eesync=0x{:08X}",
+            summary.pc,
+            m.iop.cpu.pc,
+            m.sif.smflg,
+            m.iop.read_ram32(0x0884),
+            m.iop.read_ram32(0x0888),
+            m.iop.read_ram32(0x088C),
+            m.iop.read_ram32(0x0890),
+            m.iop.read_ram32(0x0710),
+            m.iop.read_ram32(0x001E_1000),
+        );
+        assert_eq!(m.sif.smflg & 0x0007_0000, 0x0007_0000, "SMFLG |= 70000h after UDNL reboot");
+        assert_eq!(
+            m.read32(out_ver, m.now).0,
+            u32::from_le_bytes(*b"2500"),
+            "STATE_IOP_RP_VERSION preserved across reboot"
+        );
+        assert!(
+            (m.read32(out_mod, m.now).0 as i32) > 0,
+            "MODLOAD 06h loaded replacement SIO2MAN from IOPRP"
+        );
+        assert_eq!(
+            m.iop.read_ram32(0x001E_1000),
+            0x5544_4E4C,
+            "replacement EESYNC from IOPRP250.IMG ran during overlay boot"
+        );
+        assert_eq!(
+            m.iop.read_ram32(0x001E_1004),
+            0x4F56_4C59,
+            "replacement SIO2MAN from IOPRP250.IMG ran via MODLOAD 06h"
+        );
+    }
+
+    #[test]
+    fn ps2_bios_cdvdman_udf_lookup_loadfile_elf_and_no_disc_fast_return() {
+        use ps2_bios::mips::{Assembler, reg};
+        use ps2_bios::sif_rpc::{
+            SID_LOADFILE, SifDmaTransfer, SifRpcBindPkt, SifRpcCallPkt, encode_init_pkt,
+        };
+
+        const SEC: usize = forge_disc::DVD_SECTOR;
+
+        // Build a valid ECMA-167 / OSTA UDF image (no ISO 9660 PVD at sector 16):
+        //   - Root dir (block 1 FE, block 2 extent) has subdir "MODULES" (CS0-8) and "HELLO.ELF" (CS0-8)
+        //   - Subdir "MODULES" (block 3 FE, inline ad_type=3) has "TEST.IRX" (CS0-16)
+        //   - "TEST.IRX" (block 4 FE, block 5 data) has PT_IOPMOD with gp_off = 0x1234
+        //   - "HELLO.ELF" (block 6 FE, block 7 data) is a valid EE ELF at 0x0015_0000
+        let test_irx = build_iopmod_gp_test_irx(0x001E_2000, 0x1234);
+        let ee_payload: [u8; 16] = [
+            0x78, 0x56, 0x34, 0x12, 0xEF, 0xBE, 0xAD, 0xDE, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88,
+        ];
+        let hello_elf = elf::build_test_elf(0x0015_0000, &[(0x0015_0000, &ee_payload, 32)]);
+
+        let mut udf = vec![0u8; 280 * SEC];
+        let write_tag = |sec: &mut [u8], id: u16, loc: u32| {
+            sec[0..2].copy_from_slice(&id.to_le_bytes());
+            sec[2..4].copy_from_slice(&2u16.to_le_bytes());
+            sec[12..16].copy_from_slice(&loc.to_le_bytes());
+        };
+        let push_fid = |buf: &mut Vec<u8>, is_dir: bool, icb_blk: u32, cs0: &[u8]| {
+            let fid_len = (38 + cs0.len() + 3) & !3;
+            let start = buf.len();
+            buf.resize(start + fid_len, 0);
+            let f = &mut buf[start..start + fid_len];
+            f[0..2].copy_from_slice(&257u16.to_le_bytes()); // TAG_FILE_IDENTIFIER
+            f[18] = if is_dir { 0x02 } else { 0x00 };
+            f[19] = cs0.len() as u8;
+            f[20..24].copy_from_slice(&2048u32.to_le_bytes());
+            f[24..28].copy_from_slice(&icb_blk.to_le_bytes());
+            f[38..38 + cs0.len()].copy_from_slice(cs0);
+        };
+
+        // VRS at sectors 16..18 (BEA01, NSR02, TEA01; no ISO 9660 CD001).
+        udf[16 * SEC + 1..16 * SEC + 6].copy_from_slice(b"BEA01");
+        udf[17 * SEC + 1..17 * SEC + 6].copy_from_slice(b"NSR02");
+        udf[18 * SEC + 1..18 * SEC + 6].copy_from_slice(b"TEA01");
+
+        // AVDP at sector 256 -> MVDS at sector 32 (len = 4 * 2048).
+        {
+            let s = &mut udf[256 * SEC..257 * SEC];
+            write_tag(s, 2, 256);
+            s[16..20].copy_from_slice(&(4 * SEC as u32).to_le_bytes());
+            s[20..24].copy_from_slice(&32u32.to_le_bytes());
+        }
+        // MVDS[0] (sector 32): Partition Descriptor (tag 5, part_start = 260).
+        {
+            let s = &mut udf[32 * SEC..33 * SEC];
+            write_tag(s, 5, 32);
+            s[188..192].copy_from_slice(&260u32.to_le_bytes());
+            s[192..196].copy_from_slice(&20u32.to_le_bytes());
+        }
+        // MVDS[1] (sector 33): Logical Volume Descriptor (tag 6, FSD block = 0).
+        {
+            let s = &mut udf[33 * SEC..34 * SEC];
+            write_tag(s, 6, 33);
+            s[212..216].copy_from_slice(&(SEC as u32).to_le_bytes());
+            s[248..252].copy_from_slice(&(SEC as u32).to_le_bytes());
+            s[252..256].copy_from_slice(&0u32.to_le_bytes()); // FSD block 0
+        }
+        // MVDS[2] (sector 34): Terminating Descriptor (tag 8).
+        write_tag(&mut udf[34 * SEC..35 * SEC], 8, 34);
+
+        // Partition block 0 (sector 260): File Set Descriptor (tag 256, root ICB = block 1).
+        {
+            let s = &mut udf[260 * SEC..261 * SEC];
+            write_tag(s, 256, 0);
+            s[400..404].copy_from_slice(&(SEC as u32).to_le_bytes());
+            s[404..408].copy_from_slice(&1u32.to_le_bytes());
+        }
+        // Partition block 2 (sector 262): Root directory FIDs (extent-backed).
+        let mut root_fids = Vec::new();
+        push_fid(&mut root_fids, true, 3, b"\x08MODULES");
+        push_fid(&mut root_fids, false, 6, b"\x08HELLO.ELF");
+        udf[262 * SEC..262 * SEC + root_fids.len()].copy_from_slice(&root_fids);
+
+        // Partition block 1 (sector 261): Root directory File Entry (tag 261, ad_type=0).
+        {
+            let s = &mut udf[261 * SEC..262 * SEC];
+            write_tag(s, 261, 1);
+            s[27] = 4; // directory
+            s[34..36].copy_from_slice(&0u16.to_le_bytes()); // short_ad
+            s[56..60].copy_from_slice(&(root_fids.len() as u32).to_le_bytes());
+            s[172..176].copy_from_slice(&8u32.to_le_bytes());
+            s[176..180].copy_from_slice(&(root_fids.len() as u32).to_le_bytes());
+            s[180..184].copy_from_slice(&2u32.to_le_bytes()); // block 2
+        }
+        // Partition block 3 (sector 263): MODULES dir FE (inline ad_type=3, CS0-16 name "TEST.IRX").
+        {
+            let mut cs16 = vec![16u8];
+            for &ch in b"TEST.IRX" {
+                cs16.push(0);
+                cs16.push(ch);
+            }
+            let mut sub_fids = Vec::new();
+            push_fid(&mut sub_fids, false, 4, &cs16);
+            let s = &mut udf[263 * SEC..264 * SEC];
+            write_tag(s, 261, 3);
+            s[27] = 4;
+            s[34..36].copy_from_slice(&3u16.to_le_bytes()); // inline ad_type = 3
+            s[56..60].copy_from_slice(&(sub_fids.len() as u32).to_le_bytes());
+            s[172..176].copy_from_slice(&(sub_fids.len() as u32).to_le_bytes());
+            s[176..176 + sub_fids.len()].copy_from_slice(&sub_fids);
+        }
+        // Partition block 4 (sector 264): TEST.IRX File Entry (block 5).
+        {
+            let s = &mut udf[264 * SEC..265 * SEC];
+            write_tag(s, 261, 4);
+            s[27] = 5;
+            s[34..36].copy_from_slice(&0u16.to_le_bytes());
+            s[56..60].copy_from_slice(&(test_irx.len() as u32).to_le_bytes());
+            s[172..176].copy_from_slice(&8u32.to_le_bytes());
+            s[176..180].copy_from_slice(&(test_irx.len() as u32).to_le_bytes());
+            s[180..184].copy_from_slice(&5u32.to_le_bytes());
+        }
+        udf[265 * SEC..265 * SEC + test_irx.len()].copy_from_slice(&test_irx);
+
+        // Partition block 6 (sector 266): HELLO.ELF File Entry (block 7).
+        {
+            let s = &mut udf[266 * SEC..267 * SEC];
+            write_tag(s, 261, 6);
+            s[27] = 5;
+            s[34..36].copy_from_slice(&0u16.to_le_bytes());
+            s[56..60].copy_from_slice(&(hello_elf.len() as u32).to_le_bytes());
+            s[172..176].copy_from_slice(&8u32.to_le_bytes());
+            s[176..180].copy_from_slice(&(hello_elf.len() as u32).to_le_bytes());
+            s[180..184].copy_from_slice(&7u32.to_le_bytes());
+        }
+        udf[267 * SEC..267 * SEC + hello_elf.len()].copy_from_slice(&hello_elf);
+
+        // EE test program: bind LOADFILE, call fno=00h for `cdrom0:\MODULES\TEST.IRX;1`,
+        // then call fno=01h (SifLoadElf) for `cdrom0:\HELLO.ELF;1`, and exit.
+        let entry = 0x0010_0000u32;
+        let data_base = 0x0020_0000u32;
+        let pkt_init = data_base;
+        let pkt_bind = data_base + 0x40;
+        let pkt_call = data_base + 0x80;
+        let payload_irx = data_base + 0x100;
+        let payload_elf = data_base + 0x180;
+        let sdd_init = data_base + 0x400;
+        let sdd_bind = data_base + 0x420;
+        let sdd_call = data_base + 0x440;
+        let ee_rx_rend = 0x0021_0000u32;
+        let ee_rx_reply = 0x0022_0000u32;
+        let out_mod = 0x0023_0000u32;
+        let out_entry = 0x0023_0004u32;
+
+        let mut data = vec![0u8; 0x500];
+        let iop_recv = ps2_bios::iop_state::IOP_SIF1_RECV_ADDR;
+        data[0x000..0x020].copy_from_slice(&encode_init_pkt(0, ee_rx_rend));
+        data[0x040..0x070].copy_from_slice(
+            &SifRpcBindPkt {
+                rec_id: 1,
+                pkt_addr: pkt_bind,
+                rpc_id: 1,
+                client: 0x0018_0000,
+                sid: SID_LOADFILE,
+            }
+            .to_bytes(),
+        );
+        data[0x080..0x0C0].copy_from_slice(
+            &SifRpcCallPkt {
+                rec_id: 2,
+                pkt_addr: pkt_call,
+                rpc_id: 2,
+                client: 0x0018_0000,
+                rpc_number: 0,
+                send_size: 64,
+                receive: ee_rx_reply,
+                recv_size: 16,
+                rmode: 0,
+                server: 0,
+            }
+            .to_bytes(),
+        );
+        let p_irx = b"cdrom0:\\MODULES\\TEST.IRX;1\0";
+        data[0x100..0x100 + p_irx.len()].copy_from_slice(p_irx);
+        let p_elf = b"cdrom0:\\HELLO.ELF;1\0";
+        data[0x180..0x180 + p_elf.len()].copy_from_slice(p_elf);
+        data[0x400..0x410].copy_from_slice(
+            &SifDmaTransfer { src: pkt_init, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+        );
+        data[0x420..0x430].copy_from_slice(
+            &SifDmaTransfer { src: pkt_bind, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+        );
+        data[0x440..0x450].copy_from_slice(
+            &SifDmaTransfer { src: payload_irx, dest: 0, size: 64, attr: 0 }.to_bytes(),
+        );
+        data[0x450..0x460].copy_from_slice(
+            &SifDmaTransfer { src: pkt_call, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+        );
+
+        let emit_tx = |p: &mut Assembler, sdd_addr: u32, len: i16, wait_sif0: bool| {
+            if wait_sif0 {
+                p.li32(reg::T0, 0xB000_E010);
+                p.addiu(reg::T1, reg::ZERO, 1 << 5);
+                p.sw(reg::T1, reg::T0, 0);
+                p.addiu(reg::V1, reg::ZERO, 0x78);
+                p.syscall();
+            }
+            p.li32(reg::A0, sdd_addr);
+            p.addiu(reg::A1, reg::ZERO, len);
+            p.addiu(reg::V1, reg::ZERO, 0x77);
+            p.syscall();
+            p.mov(reg::S0, reg::V0);
+            let wt = p.here();
+            p.mov(reg::A0, reg::S0);
+            p.addiu(reg::V1, reg::ZERO, 0x76);
+            p.syscall();
+            p.bgez(reg::V0, wt);
+            p.nop();
+            if wait_sif0 {
+                let wrx = p.here();
+                p.li32(reg::T0, 0xB000_E010);
+                p.lw(reg::T1, reg::T0, 0);
+                p.andi(reg::T1, reg::T1, 1 << 5);
+                p.beq(reg::T1, reg::ZERO, wrx);
+                p.nop();
+                p.addiu(reg::T1, reg::ZERO, 1 << 5);
+                p.sw(reg::T1, reg::T0, 0);
+            }
+        };
+
+        let mut p = Assembler::new(entry);
+        emit_tx(&mut p, sdd_init, 1, false);
+        p.addiu(reg::T3, reg::ZERO, 2000);
+        let sp = p.here();
+        p.addiu(reg::T3, reg::T3, -1);
+        p.bne(reg::T3, reg::ZERO, sp);
+        p.nop();
+        emit_tx(&mut p, sdd_bind, 1, true);
+        p.li32(reg::T0, ee_rx_rend | 0x2000_0000);
+        p.lw(reg::T1, reg::T0, 36);
+        p.lw(reg::T2, reg::T0, 40);
+        p.li32(reg::T3, pkt_call | 0x2000_0000);
+        p.sw(reg::T1, reg::T3, 52);
+        p.li32(reg::T4, sdd_call | 0x2000_0000);
+        p.sw(reg::T2, reg::T4, 4);
+
+        // Call LOADFILE fno=00h (`cdrom0:\MODULES\TEST.IRX;1`).
+        emit_tx(&mut p, sdd_call, 2, true);
+        p.li32(reg::T0, ee_rx_reply | 0x2000_0000);
+        p.lw(reg::T1, reg::T0, 0);
+        p.li32(reg::T2, out_mod | 0x2000_0000);
+        p.sw(reg::T1, reg::T2, 0);
+
+        // Call LOADFILE fno=01h (`SifLoadElf` for `cdrom0:\HELLO.ELF;1`).
+        p.li32(reg::T0, pkt_call | 0x2000_0000);
+        p.addiu(reg::T1, reg::ZERO, 1);
+        p.sw(reg::T1, reg::T0, 32); // fno = 1
+        p.li32(reg::T0, sdd_call | 0x2000_0000);
+        p.li32(reg::T1, payload_elf);
+        p.sw(reg::T1, reg::T0, 0);
+        emit_tx(&mut p, sdd_call, 2, true);
+        p.li32(reg::T0, ee_rx_reply | 0x2000_0000);
+        p.lw(reg::T1, reg::T0, 0);
+        p.li32(reg::T2, out_entry | 0x2000_0000);
+        p.sw(reg::T1, reg::T2, 0);
+
+        p.addiu(reg::V1, reg::ZERO, 0x04);
+        p.syscall();
+        let halt = p.here();
+        p.beq(reg::ZERO, reg::ZERO, halt);
+        p.nop();
+        let code = p.finish();
+
+        let elf_bytes = elf::build_test_elf(
+            entry,
+            &[(entry, &code, code.len() as u32), (data_base, &data, data.len() as u32)],
+        );
+
+        // Run with UDF disc attached.
+        let mut m = Machine::new(PowerOn::default(), false);
+        m.attach_iso_bytes(udf);
+        let (_, exit_pc) = m
+            .load_elf_with_bios(&elf_bytes, PowerOn::default(), DEFAULT_SIDELOAD_SP)
+            .expect("bios boot");
+        let summary = m.run_headless_with_options(RunOptions {
+            max_frames: 60,
+            max_cycles: Some(300_000_000),
+            exit_pc: Some(exit_pc),
+            ..RunOptions::default()
+        });
+        let dbg_mod =
+            u32::from_le_bytes(m.ram()[out_mod as usize..out_mod as usize + 4].try_into().unwrap());
+        let dbg_ent = u32::from_le_bytes(
+            m.ram()[out_entry as usize..out_entry as usize + 4].try_into().unwrap(),
+        );
+        assert_eq!(
+            summary.stop,
+            StopReason::Exited,
+            "UDF run stopped at ee_pc=0x{:08X} iop_pc=0x{:08X} out_mod=0x{:08X} out_entry=0x{:08X} gp=0x{:08X} sent=0x{:08X}",
+            summary.pc,
+            m.iop.cpu.pc,
+            dbg_mod,
+            dbg_ent,
+            m.iop.read_ram32(0x001E_2000),
+            m.iop.read_ram32(0x001E_2004),
+        );
+        let mod_id = m.read32(out_mod, m.now).0;
+        assert!((mod_id as i32) > 0, "UDF TEST.IRX loaded");
+        assert_eq!(m.iop.read_ram32(0x001E_2004), 0x5544_4631, "UDF TEST.IRX executed");
+        let load_base =
+            m.iop.read_ram32(ps2_bios::iop_state::STATE_MODLOAD_TABLE as u32 + (mod_id - 1) * 8);
+        let observed_gp = m.iop.read_ram32(0x001E_2000);
+        assert_eq!(
+            observed_gp,
+            load_base + 0x1234,
+            "PT_IOPMOD $gp (0x{observed_gp:08X}) must equal load_base (0x{load_base:08X}) + 0x1234"
+        );
+        assert_eq!(m.read32(out_entry, m.now).0, 0x0015_0000, "LOADFILE 01h returned e_entry");
+        assert_eq!(
+            &m.ram()[0x0015_0000..0x0015_0010],
+            &ee_payload,
+            "LOADFILE 01h DMA'd HELLO.ELF payload into EE RAM"
+        );
+        assert_eq!(&m.ram()[0x0015_0010..0x0015_0020], &[0u8; 16], "LOADFILE 01h zeroed BSS tail");
+
+        // Verify no-disc fast return: with no disc attached, CDVDMAN 0Ah returns
+        // 0 immediately (never stalls DMA ch 3) and LOADFILE returns -203 / 0.
+        let mut m_nodisc = Machine::new(PowerOn::default(), false);
+        let (_, exit_pc2) = m_nodisc
+            .load_elf_with_bios(&elf_bytes, PowerOn::default(), DEFAULT_SIDELOAD_SP)
+            .expect("bios boot without disc");
+        let summary2 = m_nodisc.run_headless_with_options(RunOptions {
+            max_frames: 2,
+            max_cycles: Some(5_000_000),
+            exit_pc: Some(exit_pc2),
+            ..RunOptions::default()
+        });
+        assert_eq!(summary2.stop, StopReason::Exited, "no-disc run must not block");
+        assert_eq!(m_nodisc.read32(out_mod, m_nodisc.now).0 as i32, -203);
+        assert_eq!(m_nodisc.read32(out_entry, m_nodisc.now).0, 0);
     }
 }

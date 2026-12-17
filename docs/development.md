@@ -38,14 +38,17 @@ integration details.
 ## Without a window (`ps2emu-dev`)
 
 `apps/ps2emu-dev` loads an ELF32 little-endian MIPS executable straight into EE main RAM (bare-metal
-by default, or after booting `ps2-bios` with `--bios`) and runs `ps2-core` headless. It exits with
-status `3` when the core refuses the ELF.
+by default, or after booting `ps2-bios` with `--bios`), a disc image (`.iso`, `.cue`, `.chd`), or an
+IOP `.irx` module (auto-detected by `.irx` extension or forced with `--irx`) and runs `ps2-core`
+headless. It exits with status `3` when the core refuses the ELF or IRX.
 
 ```text
 ps2emu-dev run GAME.elf [--bios | --with-bios] [--frames N] [--until-pc HEX | --stop-pc HEX]
                         [--max-cycles N | --cycles N] [--pal] [--headless] [--times N]
                         [--ram-fill BYTE] [--seed N] [--sp HEX] [--regs] [--dump-addr HEX:LEN]
                         [--kputchar] [--trace-syscalls]
+ps2emu-dev run MODULE.irx [--irx] [--bios | --with-bios] [--frames N] [--max-cycles N | --cycles N]
+                          [--pal] [--headless] [--ram-fill BYTE] [--seed N] [--regs] [--kputchar]
 ps2emu-dev verify GAME.elf --out FILE [--frames N] [--pal] [--ram-fill BYTE] [--seed N] [--sp HEX]
 ps2emu-dev core GAME.elf --out FILE [--frames N] [--pal] [--headless] [--ram-fill BYTE] [--seed N] [--sp HEX]
 ps2emu-dev reload GAME.elf [--frames N] [--pal] [--ram-fill BYTE] [--seed N] [--sp HEX]
@@ -56,12 +59,15 @@ ps2emu-dev info GAME.elf
   `pc`, `stop` (`frames`, `cycles`, `pc` or `exit`), `us` (CPU microseconds per frame) and `ram`
   (16-hex hash of EE main RAM). Pass `--bios` (alias `--with-bios`) to boot `ps2-bios` through SIF
   sync before launching `GAME.elf`, stopping with `"stop":"exit"` when the ELF invokes `Exit`
-  (`04h`) or `LoadExecPS2` (`7Bh`). When `--until-pc HEX` (or `--stop-pc HEX`) is given and the
-  target PC is not reached within the frame or cycle budget, it exits with status `1`. Optional
-  `--regs`, `--dump-addr HEX:LEN`, `--kputchar` (streaming `KPUTCHAR` `1000F180h` plus, under
-  `--bios`, read-only IOP `IOMAN` TTY ring output beyond any fixed cap), and `--trace-syscalls`
-  (bounded EE `SYSCALL` and SIF1 `BIND`/`CALL` trace) write to stderr so the last stdout line stays
-  parseable JSON.
+  (`04h`) or `LoadExecPS2` (`7Bh`). When given an IOP `.irx` file (or `--irx`), `run` boots
+  built-in `ps2-bios`, loads, relocates, links, and starts the module on the IOP through `LOADFILE`
+  (`80000006h`) and `MODLOAD`/`LOADCORE`, streams `IopTtyRing` output (`stdio`/`IOMAN 07h`) to
+  stderr when `--kputchar` is passed, and stops with `"stop":"exit"` once `_start` returns. When
+  `--until-pc HEX` (or `--stop-pc HEX`) is given and the target PC is not reached within the frame
+  or cycle budget, it exits with status `1`. Optional `--regs`, `--dump-addr HEX:LEN`, `--kputchar`
+  (streaming `KPUTCHAR` `1000F180h` plus, under `--bios` or `.irx`, read-only IOP `IOMAN` TTY ring
+  output beyond any fixed cap), and `--trace-syscalls` (bounded EE `SYSCALL` and SIF1 `BIND`/`CALL`
+  trace) write to stderr so the last stdout line stays parseable JSON.
 - `verify` writes 32 bytes per frame (four little-endian 64-bit hashes: memory, picture, sound,
   state) to `--out`.
 - `core` writes 8 bytes per frame (little-endian 64-bit hash of program-visible memory and state) to
@@ -77,11 +83,12 @@ using `run`, `verify`, `core` and `reload`.
 
 Pinned external test suites (`SingleStepTests/r3000`, `ps2autotests`, and custom freestanding ELFs)
 live outside the repository under `$PS2_TESTS` ([`ATTRIBUTION.md`](../ATTRIBUTION.md)). Run a
-`ps2autotests` EE ELF through `ps2-bios` and compare stderr stdout output against its `.expected`
-file with:
+`ps2autotests` EE ELF or IOP IRX through `ps2-bios` and compare stderr stdout output against its
+`.expected` file with:
 
 ```text
 ps2emu-dev run "$PS2_TESTS/ps2autotests/tests/cpu/ee/alu.elf" --bios --headless --kputchar --max-cycles 100000000
+ps2emu-dev run "$PS2_TESTS/ps2autotests/tests/cpu/iop/alu.irx" --bios --headless --kputchar --max-cycles 200000000
 ```
 
 ### Comparing `ps2-bios` against an owner's dump (`--features firmware`)

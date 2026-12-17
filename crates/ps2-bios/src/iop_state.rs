@@ -4,7 +4,7 @@
 //!
 //! All mutable IOP firmware state resides strictly in IOP RAM
 //! (`0000_0000h..001F_FFFFh`), which `ps2-iop`'s `IOP ` savestate section
-//! already persists. Because `0000_0200h..0000_5FFFh` sits inside KUSEG below
+//! already persists. Because `0000_0200h..0000_77FFh` sits inside KUSEG below
 //! `0x7FFF`, kernel code can address low-RAM state slots directly via signed
 //! 16-bit offsets from `$zero`.
 //!
@@ -27,9 +27,9 @@ pub const IOP_RAM_SIZE: u32 = 0x0020_0000;
 pub const IOP_HEAP_END: u32 = 0x001F_0000;
 /// Initial IOP stack pointer (top of 2 MB RAM, KUSEG).
 pub const IOP_STACK_TOP: u32 = 0x001F_FF00;
-/// Start of `SYSMEM`-managed IOP heap (first 24 KB reserved for kernel state,
+/// Start of `SYSMEM`-managed IOP heap (first 30 KB reserved for kernel state,
 /// TTY/CDVD/SIF1 buffers, `THREADMAN`/`VBLANK` tables, and `SYSMEM` table).
-pub const IOP_HEAP_START: u32 = 0x0000_6000;
+pub const IOP_HEAP_START: u32 = 0x0000_7800;
 /// Fixed ROMDIR base in KSEG1 ROM (`RESET` is padded to `0x1000` bytes).
 pub const IOP_ROMDIR_ADDR: u32 = 0xBFC0_1000;
 /// KSEG1 ROM base (`1FC0_0000h`).
@@ -99,6 +99,24 @@ pub const STATE_SIFCMD_DMA_LIST: i16 = 0x0750;
 /// `SIFCMD` pending-HI16 scratch / small boot string scratch (`0x0730..0x0750`).
 pub const STATE_SCRATCH_NAME: i16 = 0x0730;
 
+/// Persistent reboot command line passed from `SIF_CMD_RESET` / `MODLOAD 04h`
+/// across `IOPBOOT` (`0x0800..0x0880`, NUL-terminated).
+pub const STATE_REBOOT_CMD: i16 = 0x0800;
+/// Persistent reboot mode word from `SIF_CMD_RESET` / `MODLOAD 04h` (`0x0880`).
+pub const STATE_REBOOT_MODE: i16 = 0x0880;
+/// Number of active `IOPRP*.IMG` overlays loaded by `UDNL` (`0..=4`, `0x0884`).
+pub const STATE_UDNL_IMG_COUNT: i16 = 0x0884;
+/// Active `IOPRP*.IMG` overlay descriptors (`0x0888..0x08C8`):
+/// 4 entries x 16 bytes `{ buf_ptr (+0), size (+4), romdir_ptr (+8), pad (+12) }`.
+pub const STATE_UDNL_IMG_TABLE: i16 = 0x0888;
+/// Preserved 4-byte ASCII `IOPRP<XYZ>` version word across `IOPBOOT` (`0x08C8`).
+pub const STATE_REBOOT_RP_VER: i16 = 0x08C8;
+/// `MODLOAD` per-module `$gp` table (`0x0B00..0x0B80`): 32 entries x 4 bytes
+/// indexed by `(module_id - 1) * 4`.
+pub const STATE_MODLOAD_GP_TABLE: i16 = 0x0B00;
+// `0x0800..0x0900`: Reserved for `UDNL`/reboot state.
+// `0x0B00..0x0B80`: Reserved for `STATE_MODLOAD_GP_TABLE` (32 x 4 B).
+
 /// Monotonically increasing byte count written to the `IOMAN` stdout/stderr
 /// (`fd=1/2`) TTY ring buffer in IOP RAM (`0x0000_0C00`), zeroed at IOP boot.
 pub const STATE_TTY_WRITE_POS: i16 = 0x0C00;
@@ -165,14 +183,29 @@ pub const STATE_VBLANK_HANDLERS: i16 = 0x5600;
 /// `{ tid, end_flag }`.
 pub const STATE_VBLANK_WAITERS: i16 = 0x5700;
 
-/// `SYSMEM` block descriptor table (`0x5800..0x6000`): 128 slots x 16 bytes
+/// `THREADMAN` event flag table (`0x5800..0x5C00`): 32 slots x 32 bytes (`efid` `1..=31`).
+pub const STATE_TH_EF_TABLE: i16 = 0x5800;
+/// `THREADMAN` message box table (`0x5C00..0x6000`): 32 slots x 32 bytes (`mbxid` `1..=31`).
+pub const STATE_TH_MBX_TABLE: i16 = 0x5C00;
+/// `THREADMAN` variable-length memory pool table (`0x6000..0x6400`): 32 slots x 32 bytes
+/// (`vplid` `1..=31`, backing memory allocated via `SYSMEM 04h`/`05h`).
+pub const STATE_TH_VPL_TABLE: i16 = 0x6000;
+/// `THREADMAN` fixed-length memory pool table (`0x6400..0x6800`): 32 slots x 32 bytes
+/// (`fplid` `1..=31`, backing memory allocated via `SYSMEM 04h`/`05h`).
+pub const STATE_TH_FPL_TABLE: i16 = 0x6400;
+/// `THREADMAN` per-thread auxiliary wait-state table (`0x6800..0x6C00`): 32 slots x 32 bytes
+/// (`tid` `1..=31`) storing wait sequence, event flag pattern/mode/result pointer,
+/// message box output pointer, and pool wait parameters.
+pub const STATE_TH_WAIT_AUX: i16 = 0x6800;
+
+/// `SYSMEM` block descriptor table (`0x7000..0x7800`): 128 slots x 16 bytes
 /// `{ addr: u32, size: u32, flags: u32, pad: u32 }` where `flags = 1` means
 /// allocated and `flags = 0` with `size > 0` means free.
-pub const SYSMEM_TABLE_ADDR: i16 = 0x5800;
+pub const SYSMEM_TABLE_ADDR: i16 = 0x7000;
 /// Number of 16-byte slots in the `SYSMEM` block descriptor table.
 pub const SYSMEM_SLOTS: i16 = 128;
-/// End of `SYSMEM` block descriptor table (`0x5800 + 128 * 16 = 0x6000`).
-pub const SYSMEM_TABLE_END: i16 = 0x6000;
+/// End of `SYSMEM` block descriptor table (`0x7000 + 128 * 16 = 0x7800`).
+pub const SYSMEM_TABLE_END: i16 = 0x7800;
 
 // ---------------------------------------------------------------------------
 // IOP hardware MMIO addresses (KSEG1 uncached; `ps2tek`, "I/O Maps").

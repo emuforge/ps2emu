@@ -263,6 +263,10 @@ pub struct Stage3Labels {
     pub sys_45: Label,
     /// Reschedule entry jumped to from positive syscall / IRQ epilogue (`$k0 = src_frame`).
     pub reschedule_from_frame: Label,
+    /// Callable subroutine resetting TCBs (`0..255`), 128 ready queues, 256
+    /// semaphores, INTC & DMAC handler chains, and seeding TCB 0 & TCB 1.
+    /// Clobbers `$t0..$t2`; preserves `$s0..$s7` and software `SREG[0..32]`.
+    pub reset_tables: Label,
 }
 
 /// Allocates all Stage 3 labels upfront so `ee_kernel.rs` can reference them
@@ -305,12 +309,14 @@ pub fn alloc_stage3_labels(a: &mut Assembler) -> Stage3Labels {
         sys_44: a.new_label(),
         sys_45: a.new_label(),
         reschedule_from_frame: a.new_label(),
+        reset_tables: a.new_label(),
     }
 }
 
-/// Emits boot-time initialization of the Stage 3 EE kernel tables (TCBs,
-/// ready queues, semaphores, INTC/DMAC handler queues, and software SIF regs).
-pub fn emit_stage3_boot_init(a: &mut Assembler) {
+/// Emits boot-time initialization of the software SIF register table and calls
+/// `lbl_reset_tables` to initialize Stage 3 TCB, ready-queue, semaphore, and
+/// INTC/DMAC handler tables.
+pub fn emit_stage3_boot_init(a: &mut Assembler, lbl_reset_tables: Label) {
     // 1. Zero 32 software SIF registers (`8001_1100h..8001_117Fh`).
     a.li32(reg::T0, EE_KERNEL_DATA_ADDR + 0x100);
     a.li32(reg::T1, EE_KERNEL_DATA_ADDR + 0x180);
@@ -320,7 +326,20 @@ pub fn emit_stage3_boot_init(a: &mut Assembler) {
     a.bne(reg::T0, reg::T1, zero_sreg);
     a.nop();
 
-    // 2. Zero TCB table (`8002_0000h..8002_7FFFh`).
+    // 2..7. Initialize TCBs, ready queues, semaphores, handler chains, and TCB 0/1.
+    a.jal(lbl_reset_tables);
+    a.nop();
+}
+
+/// Emits the reusable `lbl_reset_tables` subroutine shared by EE boot and
+/// syscall `07h` (`ExecPS2`).
+///
+/// Resets TCBs `0..255`, 128 ready queues, 256 semaphores, INTC & DMAC handler
+/// tables, and seeds TCB 0 (`EENULL`) and TCB 1 (main thread). Leaves software
+/// `SREG[0..32]` untouched. Clobbers only `$t0..$t2`.
+pub fn emit_stage3_reset_tables_subroutine(a: &mut Assembler, lbl_reset_tables: Label) {
+    a.bind(lbl_reset_tables);
+    // 1. Zero TCB table (`8002_0000h..8002_7FFFh`).
     a.li32(reg::T0, EE_TCB_TABLE_ADDR);
     a.li32(reg::T1, EE_TCB_TABLE_ADDR + EE_MAX_THREADS * EE_TCB_SIZE);
     let zero_tcb = a.here();
@@ -329,7 +348,7 @@ pub fn emit_stage3_boot_init(a: &mut Assembler) {
     a.bne(reg::T0, reg::T1, zero_tcb);
     a.nop();
 
-    // 3. Initialize all 128 ready queues (`8002_8000h..8002_83FFh`) to `-1`.
+    // 2. Initialize all 128 ready queues (`8002_8000h..8002_83FFh`) to `-1`.
     a.li32(reg::T0, EE_READY_QUEUE_ADDR);
     a.li32(reg::T1, EE_READY_QUEUE_ADDR + EE_PRIORITY_COUNT * 8);
     a.addiu(reg::T2, reg::ZERO, -1);
@@ -339,7 +358,7 @@ pub fn emit_stage3_boot_init(a: &mut Assembler) {
     a.bne(reg::T0, reg::T1, init_rq);
     a.nop();
 
-    // 4. Zero Semaphore table (`8003_0000h..8003_3FFFh`).
+    // 3. Zero Semaphore table (`8003_0000h..8003_3FFFh`).
     a.li32(reg::T0, EE_SEMA_TABLE_ADDR);
     a.li32(reg::T1, EE_SEMA_TABLE_ADDR + EE_MAX_SEMAS * EE_SEMA_SIZE);
     let zero_sema = a.here();
@@ -348,7 +367,7 @@ pub fn emit_stage3_boot_init(a: &mut Assembler) {
     a.bne(reg::T0, reg::T1, zero_sema);
     a.nop();
 
-    // 5. Zero INTC/DMAC handler tables (`8003_4000h..8003_583Fh`), then set the
+    // 4. Zero INTC/DMAC handler tables (`8003_4000h..8003_583Fh`), then set the
     //    16 INTC heads and 16 DMAC heads to `-1`.
     a.li32(reg::T0, EE_HANDLER_TABLE_ADDR);
     a.li32(reg::T1, EE_DMAC_NODES_ADDR + EE_HANDLER_NODE_COUNT * EE_HANDLER_NODE_SIZE);
@@ -375,7 +394,7 @@ pub fn emit_stage3_boot_init(a: &mut Assembler) {
     a.bne(reg::T0, reg::T1, init_dh);
     a.nop();
 
-    // 6. Initialize TCB 0 (`EENULL` idle thread at `8008_1FC0h`).
+    // 5. Initialize TCB 0 (`EENULL` idle thread at `8008_1FC0h`).
     a.li32(reg::T0, EE_TCB_TABLE_ADDR);
     a.addiu(reg::T1, reg::ZERO, -1);
     a.sw(reg::T1, reg::T0, TCB_PREV);
@@ -390,7 +409,7 @@ pub fn emit_stage3_boot_init(a: &mut Assembler) {
     a.sw(reg::T2, reg::T0, TCB_INIT_PRIO);
     a.sw(reg::T1, reg::T0, TCB_SEMA_ID);
 
-    // 7. Initialize TCB 1 (main thread, `THS_RUN`, priority `0`).
+    // 6. Initialize TCB 1 (main thread, `THS_RUN`, priority `0`).
     a.li32(reg::T0, EE_TCB_TABLE_ADDR + EE_TCB_SIZE);
     a.sw(reg::T1, reg::T0, TCB_PREV);
     a.sw(reg::T1, reg::T0, TCB_NEXT);
@@ -402,6 +421,8 @@ pub fn emit_stage3_boot_init(a: &mut Assembler) {
     a.sw(reg::T2, reg::T0, TCB_HEAP_BASE);
     a.li32(reg::T2, 0x0001_0000);
     a.sw(reg::T2, reg::T0, TCB_STACK_SIZE);
+    a.jr(reg::RA);
+    a.nop();
 }
 
 /// Emits `sub_save_context_body` and `sub_restore_context_and_eret` for full
@@ -537,6 +558,8 @@ pub fn emit_stage3_handlers(
     let sub_add_handler = a.new_label();
     let sub_remove_handler = a.new_label();
     let lbl_thread_return_exit = a.new_label();
+
+    emit_stage3_reset_tables_subroutine(a, lbls.reset_tables);
 
     // Small user-callable trampoline used as initial `$ra` for started threads:
     // if a thread function returns via `jr $ra`, invoke `ExitThread` (`23h`).
