@@ -249,6 +249,22 @@ impl Ee {
         self.cop0.tick_perf(cycles as u32);
     }
 
+    /// Fast 1-cycle specialization of [`Self::tick`] matching `Cop0Timer::catch_up`
+    /// and `Cop0::tick_perf(1)` bit-for-bit.
+    #[inline(always)]
+    fn tick_one(&mut self) {
+        self.at = self.at.saturating_add(1);
+        let next_count = self.cop0.timer.count.wrapping_add(1);
+        self.cop0.timer.count = next_count;
+        self.cop0.timer.at = self.at;
+        if next_count == self.cop0.timer.compare {
+            self.cop0.timer.pending = true;
+        }
+        if (self.cop0.perf & crate::cop0::pccr::CTE) != 0 {
+            self.cop0.tick_perf(1);
+        }
+    }
+
     /// Raises a Level 1 exception and redirects `pc`/`next_pc` to the vector.
     pub(crate) fn raise_level1(
         &mut self,
@@ -278,10 +294,10 @@ impl Ee {
     /// deadline returned by `next_limit_and_sync`, keeping `bus` live across
     /// the whole slice without per-instruction bus-view reconstruction.
     ///
-    /// Pure two-instruction self-loops (`beq $zero, $zero, -1; nop` and
-    /// `j self; nop`) with no pending interrupt fast-forward in O(1) to
-    /// `limit.min(cop0.timer.next_event())` while preserving `at`, `Count`,
-    /// `Random`, and performance counters bit-for-bit.
+    /// Keeps a 1-slot instruction-fetch page cache in registers so sequential
+    /// fetches inside the same 4 KB main RAM page skip TLB lookups, and
+    /// fast-forwards pure two-instruction self-loops (`beq $zero, $zero, -1; nop`
+    /// and `j self; nop`) in O(1) while preserving every architectural bit.
     pub fn run_slice<B: EeBus>(
         &mut self,
         target: Cycle,
@@ -289,70 +305,104 @@ impl Ee {
         mut next_limit_and_sync: impl FnMut(&mut crate::cop0::Cop0, &mut B) -> Cycle,
     ) -> Cycle {
         let mut obs = NoopObserver;
+        let mut fetch_vpage: u32 = u32::MAX;
+        let mut fetch_pbase: u32 = 0;
+        let mut fetch_ctx: u64 = u64::MAX;
+
         loop {
             let limit = target.min(next_limit_and_sync(&mut self.cop0, bus));
             if self.at >= limit {
                 break;
             }
-            let mut wrapped = WithObserver { bus, obs: &mut obs };
-            if self.try_skip_idle_loop(limit, &mut wrapped) {
-                continue;
+            let current_pc = self.pc;
+            let delay = self.in_delay_slot;
+            let ctx = self.cop0.tlb_ctx_key();
+            let vpage = current_pc >> 12;
+
+            if !self.cop0.interrupt_pending()
+                && (current_pc & 3) == 0
+                && !self.cop0.icache_enabled()
+                && vpage == fetch_vpage
+                && ctx == fetch_ctx
+                && let Some(ram) = bus.fast_ram()
+            {
+                let off = (fetch_pbase | (current_pc & 0x0FFF)) as usize;
+                if off + 4 <= ram.len() {
+                    let raw =
+                        u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]);
+
+                    // O(1) bit-exact fast-forward on pure 2-instruction self-loops.
+                    if (raw == 0x1000_FFFF || (raw >> 26) == 0x02)
+                        && !delay
+                        && self.next_pc == current_pc.wrapping_add(4)
+                        && (current_pc & 0x0FFF) <= 0x0FF8
+                        && off + 8 <= ram.len()
+                    {
+                        let w1 = u32::from_le_bytes([
+                            ram[off + 4],
+                            ram[off + 5],
+                            ram[off + 6],
+                            ram[off + 7],
+                        ]);
+                        if w1 == 0
+                            && (raw == 0x1000_FFFF
+                                || raw == (0x0800_0000 | ((current_pc >> 2) & 0x03FF_FFFF)))
+                        {
+                            let skip_to = limit.min(self.cop0.timer.next_event());
+                            if skip_to >= self.at + 2 {
+                                let iters = ((skip_to - self.at) / 2).min(u64::from(u32::MAX / 2));
+                                let skip_cycles = iters * 2;
+                                self.cop0.tick_random_n(skip_cycles);
+                                self.tick(skip_cycles);
+                                continue;
+                            }
+                        }
+                    }
+
+                    let next_slot = self.next_pc;
+                    self.pc = next_slot;
+                    self.next_pc = next_slot.wrapping_add(4);
+                    self.in_delay_slot = false;
+
+                    let data_cost = if raw == 0 {
+                        0
+                    } else {
+                        let mut wrapped = WithObserver { bus, obs: &mut obs };
+                        self.execute(Word(raw), current_pc, delay, &mut wrapped)
+                    };
+                    self.cop0.tick_random();
+                    if data_cost == 0 {
+                        self.tick_one();
+                    } else {
+                        self.tick(1 + Cycle::from(data_cost));
+                    }
+                    continue;
+                }
             }
+
+            // Populate the 1-slot fetch page cache on non-faulting fast RAM pages.
+            if !self.cop0.icache_enabled()
+                && (current_pc & 3) == 0
+                && let Ok(Translation::Physical { phys, .. }) =
+                    self.translate_cached(current_pc, AccessKind::Fetch)
+                && let Some(ram) = bus.fast_ram()
+                && ((phys & !0x0FFF) as usize) + 0x1000 <= ram.len()
+            {
+                fetch_vpage = vpage;
+                fetch_pbase = phys & !0x0FFF;
+                fetch_ctx = ctx;
+            }
+
+            let mut wrapped = WithObserver { bus, obs: &mut obs };
             self.step_inner(&mut wrapped);
         }
         self.at
     }
 
-    /// Fast-forwards a pure two-instruction self-loop (`beq $zero, $zero, -1; nop`
-    /// or `j self; nop`) in O(1) cycles when no interrupt is pending and both
-    /// fetches hit contiguous fast RAM with zero fetch cost.
-    #[inline]
-    fn try_skip_idle_loop(&mut self, limit: Cycle, bus: &mut impl InternalBus) -> bool {
-        if self.in_delay_slot
-            || self.cop0.interrupt_pending()
-            || self.next_pc != self.pc.wrapping_add(4)
-            || (self.pc & 3) != 0
-            || (self.pc & 0x0FFF) > 0x0FF8
-            || self.cop0.icache_enabled()
-        {
-            return false;
-        }
-        let Ok(Translation::Physical { phys, .. }) =
-            self.translate_cached(self.pc, AccessKind::Fetch)
-        else {
-            return false;
-        };
-        let Some(ram) = bus.fast_ram() else {
-            return false;
-        };
-        let off = phys as usize;
-        if off + 8 > ram.len() {
-            return false;
-        }
-        let w0 = u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]);
-        let w1 = u32::from_le_bytes([ram[off + 4], ram[off + 5], ram[off + 6], ram[off + 7]]);
-        if w1 != 0 {
-            return false;
-        }
-        let is_self_beq = w0 == 0x1000_FFFF;
-        let is_self_j = w0 == (0x0800_0000 | ((self.pc >> 2) & 0x03FF_FFFF));
-        if !is_self_beq && !is_self_j {
-            return false;
-        }
-        let skip_to = limit.min(self.cop0.timer.next_event());
-        if skip_to < self.at + 2 {
-            return false;
-        }
-        let iters = ((skip_to - self.at) / 2).min(u64::from(u32::MAX / 2));
-        let skip_cycles = iters * 2;
-        self.cop0.tick_random_n(skip_cycles);
-        self.tick(skip_cycles);
-        true
-    }
-
     /// Translates `vaddr` using the derived 4 KB software TLB cache on hot
-    /// `kuseg` paths, falling back to `Cop0::translate_with_writable` on miss.
-    #[inline]
+    /// `kuseg` paths and inlined `kseg0`/`kseg1` direct mapping, falling back
+    /// to `Cop0::translate_with_writable` on miss.
+    #[inline(always)]
     fn translate_cached(
         &mut self,
         vaddr: u32,
@@ -371,6 +421,18 @@ impl Ee {
             let (target, writable) = self.cop0.translate_with_writable(vaddr, access)?;
             self.tlb_cache.insert(vaddr, ctx_key, target, writable);
             return Ok(target);
+        }
+        if vaddr < 0xC000_0000 && self.cop0.privilege() == crate::cop0::Privilege::Kernel {
+            let cache = if vaddr < 0xA000_0000 {
+                match self.cop0.config & crate::cop0::config::K0_MASK {
+                    3 => CacheMode::Cached,
+                    7 => CacheMode::UncachedAccelerated,
+                    _ => CacheMode::Uncached,
+                }
+            } else {
+                CacheMode::Uncached
+            };
+            return Ok(Translation::Physical { phys: crate::kseg_physical(vaddr), cache });
         }
         self.cop0.translate(vaddr, access)
     }
@@ -401,7 +463,7 @@ impl Ee {
         // Check for an unmasked pending interrupt before fetching.
         if self.cop0.interrupt_pending() {
             self.raise_level1(current_pc, delay, ExcCode::Interrupt, Level1Kind::Interrupt, None);
-            self.tick(1);
+            self.tick_one();
             return self.at - start;
         }
 
@@ -415,7 +477,7 @@ impl Ee {
                 Level1Kind::General,
                 None,
             );
-            self.tick(1);
+            self.tick_one();
             return self.at - start;
         }
 
@@ -456,7 +518,7 @@ impl Ee {
             Err(fault) => {
                 self.cop0.record_bad_vaddr(current_pc, fault.is_tlb);
                 self.raise_level1(current_pc, delay, fault.code, fault.kind, None);
-                self.tick(1);
+                self.tick_one();
                 return self.at - start;
             }
         };
@@ -470,10 +532,14 @@ impl Ee {
         // Execute instruction; per-instruction base cost is 1 EE cycle
         // (dual-issue pairing and per-instruction latencies are not known from
         // ps2tek; see `docs/hw/ee.md`).
-        let data_cost = self.execute(Word(raw), current_pc, delay, bus);
+        let data_cost = if raw == 0 { 0 } else { self.execute(Word(raw), current_pc, delay, bus) };
         self.cop0.tick_random();
         let cycles = 1 + Cycle::from(fetch_cost) + Cycle::from(data_cost);
-        self.tick(cycles);
+        if cycles == 1 {
+            self.tick_one();
+        } else {
+            self.tick(cycles);
+        }
         self.at - start
     }
 
