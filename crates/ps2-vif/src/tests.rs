@@ -788,3 +788,25 @@ fn vif_fifo_device_direct_writes_and_mutated_savestate_roundtrip() {
     assert_eq!(loaded.vif0.read32(REG_R0, 60).0, 10);
     assert_eq!(loaded.vif0.read32(REG_R3, 60).0, 40);
 }
+
+#[test]
+fn transfer_tag_upper_feeds_tte_vif_commands_before_payload() {
+    // Source: EE DMAC CHCR.TTE = 1 transfers the upper 64 bits of a source-chain
+    // DMAtag (`word2`, `word3`) to VIF0/VIF1 before the tag's payload quadwords.
+    let mut vif0 = Vif::new(VifUnit::Vif0);
+    let upper = u64::from(0u32) | (u64::from(cmd(0x4A, 2, 0)) << 32); // NOP + MPG(num=2, addr=0)
+    assert!(vif0.transfer_tag_upper(upper, 0));
+    let mut payload = [qword(0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444)];
+    assert_eq!(vif0.transfer_qwords(Direction::ToPeer, &mut payload, 0), 1);
+
+    vif0.catch_up(20);
+    assert_eq!(vif0.read32(REG_STAT, 20).0 & stat::VPS_MASK, stat::VPS_IDLE);
+    assert_eq!(vif0.pop_action(), Some(VifAction::WriteVuCode { byte_addr: 0, word: 0x1111_1111 }));
+    assert_eq!(vif0.pop_action(), Some(VifAction::WriteVuCode { byte_addr: 4, word: 0x2222_2222 }));
+    assert_eq!(vif0.pop_action(), Some(VifAction::WriteVuCode { byte_addr: 8, word: 0x3333_3333 }));
+    assert_eq!(
+        vif0.pop_action(),
+        Some(VifAction::WriteVuCode { byte_addr: 12, word: 0x4444_4444 })
+    );
+    assert_eq!(vif0.pop_action(), None);
+}

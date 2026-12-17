@@ -1138,6 +1138,30 @@ impl DmaPeer for Vif {
         moved
     }
 
+    fn transfer_tag_upper(&mut self, upper: u64, now: Cycle) -> bool {
+        self.catch_up(now);
+        if self.unit == VifUnit::Vif1 && (self.stat & stat::FDR) != 0 {
+            return false;
+        }
+        let w2 = upper as u32;
+        let w3 = (upper >> 32) as u32;
+        if self.cur_qw_rem == 0 && self.fifo_len == 0 {
+            // Feed the two upper tag words directly without padding NOPs.
+            self.cur_qw = [0, 0, w2, w3];
+            self.cur_qw_rem = 2;
+            self.refresh_stat_flags();
+            return true;
+        }
+        if self.fifo_free_qwords() == 0 {
+            return false;
+        }
+        // Prefix two NOPs ahead of `[w2, w3]` so `[w2, w3]` execute immediately
+        // before the following payload quadwords.
+        let pushed = self.push_fifo_qword(u128::from(upper) << 64);
+        self.refresh_stat_flags();
+        pushed
+    }
+
     fn end(&mut self, now: Cycle) {
         self.catch_up(now);
     }
