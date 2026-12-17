@@ -443,10 +443,20 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     emit_stage3_boot_init(&mut a);
 
     // Enable EE DMAC master bit (`D_CTRL.DMAE = 1`) so SIF0/SIF1 transfers work
-    // immediately after boot (`ps2tek`, "DMAC I/O").
+    // immediately after boot (`ps2tek`, "DMAC I/O"), and unmask `INTC_MASK` bit 12
+    // (`Timer3`, kernel alarm timer; write-1-to-toggle).
     a.li32(reg::T0, EE_D_CTRL);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, 0);
+    let t3_mask_set = a.new_label();
+    a.li32(reg::T0, EE_INTC_MASK);
+    a.lw(reg::T1, reg::T0, 0);
+    a.andi(reg::T2, reg::T1, 1 << 12);
+    a.bne(reg::T2, reg::ZERO, t3_mask_set);
+    a.nop();
+    a.addiu(reg::T2, reg::ZERO, 1 << 12);
+    a.sw(reg::T2, reg::T0, 0);
+    a.bind(t3_mask_set);
 
     // Populate the 256-entry syscall table at `EE_SYSCALL_TABLE_ADDR` via a
     // subroutine emitted once all handler labels are bound.
@@ -667,6 +677,28 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // W1C acknowledge bit `$s1` in `INTC_STAT`.
     a.li32(reg::T1, EE_INTC_STAT);
     a.sw(reg::T0, reg::T1, 0);
+    // Check patched kernel INTC handler slot at `EE_SYSCALL_TABLE_ADDR + (0x120 + cause) * 4`
+    // (used by Sony's alarm patch, which calls `SetSyscall(0x12C, handler)` for Timer 3).
+    let int0_no_patch = a.new_label();
+    a.addiu(reg::T0, reg::S1, 0x120);
+    a.sll(reg::T0, reg::T0, 2);
+    a.li32(reg::T1, EE_SYSCALL_TABLE_ADDR);
+    a.addu(reg::T0, reg::T1, reg::T0);
+    a.lw(reg::T9, reg::T0, 0);
+    a.beq(reg::T9, reg::ZERO, int0_no_patch);
+    a.nop();
+    a.mov(reg::A0, reg::S1);
+    a.mov(reg::A1, reg::ZERO);
+    a.mov(reg::A2, reg::T9);
+    a.addiu(reg::SP, reg::SP, -32);
+    a.sw(reg::S0, reg::SP, 16);
+    a.sw(reg::S1, reg::SP, 20);
+    a.jalr(reg::RA, reg::T9);
+    a.nop();
+    a.lw(reg::S0, reg::SP, 16);
+    a.lw(reg::S1, reg::SP, 20);
+    a.addiu(reg::SP, reg::SP, 32);
+    a.bind(int0_no_patch);
     // Walk handler chain at `EE_INTC_HEADS_ADDR[$s1]`.
     a.sll(reg::T0, reg::S1, 2);
     a.li32(reg::T1, EE_INTC_HEADS_ADDR);
@@ -1532,6 +1564,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         a.li32(reg::T2, addr);
         a.sw(reg::T2, reg::T0, (num * 4) as i16);
     }
+    // Clear the 16 out-of-bounds INTC kernel patch slots (`0x120..0x130`).
+    a.li32(reg::T0, EE_SYSCALL_TABLE_ADDR + 0x120 * 4);
+    a.li32(reg::T1, EE_SYSCALL_TABLE_ADDR + 0x130 * 4);
+    let clear_intc_patch = a.here();
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.addiu(reg::T0, reg::T0, 4);
+    a.bne(reg::T0, reg::T1, clear_intc_patch);
+    a.nop();
     a.jr(reg::RA);
     a.nop();
 
