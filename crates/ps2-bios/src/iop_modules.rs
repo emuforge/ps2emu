@@ -17,7 +17,7 @@
 use crate::iop_kernel::sparse_exports;
 use crate::iop_state::{
     IOP_CDVD_BASE, IOP_CDVD_SECTOR_BUF, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE,
-    IOP_DMA_LO_BASE, IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_PAD_STATE_PTR,
+    IOP_DMA_LO_BASE, IOP_DMA_SIF0, IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_PAD_STATE_PTR,
 };
 use crate::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD, EXPORT_NAME_LOADCORE,
@@ -290,8 +290,6 @@ pub fn build_padman_irx() -> Vec<u8> {
 
     let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x04]);
     let imp_alloc = sm_stubs[0];
-    let sif_stubs = b.emit_import_table(EXPORT_NAME_SIFMAN, 0x0101, &[0x07]);
-    let imp_sif_set_dma = sif_stubs[0];
     let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11]);
     let imp_reg_rpc = sc_stubs[0];
     let sio_stubs = b.emit_import_table(EXPORT_NAME_SIO2MAN, 0x0101, &[0x19]);
@@ -305,18 +303,18 @@ pub fn build_padman_irx() -> Vec<u8> {
     // +0x400..+0x41F: 8 x u32 registered EE pad DMA buffers `(port*4 + slot)`
     // +0x420: u32 frame_counter (starts at 1)
     // +0x424: u32 ds2_init_mask (bit `port` set after DualShock 2 config)
-    // +0x430..+0x43F: SifDmaTransfer (16 bytes)
     // +0x440..+0x45F: Sio2Transfer (20 bytes)
     // +0x460..+0x47F: sio_in_buf (32 bytes)
     // +0x480..+0x49F: sio_out_buf (32 bytes)
+    // +0x4A0..+0x4BF: dedicated IOP ch 9 (SIF0) 2-tag chain + EE cnt DMAtag (32 B)
     // +0x500..+0x5FF: 256-byte dual pad DMA staging buffer (2 x 128 B)
     const OFF_EE_BUFS: i16 = 0x400;
     const OFF_FRAME: i16 = 0x420;
     const OFF_DS2_MASK: i16 = 0x424;
-    const OFF_DMA_LIST: i16 = 0x430;
     const OFF_SIO_XFER: i16 = 0x440;
     const OFF_SIO_IN: i16 = 0x460;
     const OFF_SIO_OUT: i16 = 0x480;
+    const OFF_DMA_TAG: i16 = 0x4A0;
     const OFF_PAD_DMA0: i16 = 0x500;
     const OFF_PAD_DMA1: i16 = 0x580;
 
@@ -450,6 +448,16 @@ pub fn build_padman_irx() -> Vec<u8> {
     b.asm.lw(reg::S2, reg::T0, OFF_EE_BUFS);
     b.asm.nop();
     b.asm.beq(reg::S2, reg::ZERO, poll_ret);
+    b.asm.nop();
+
+    // Non-blocking guard: skip if IOP DMA ch 9 (`SIF0`) is still active so a
+    // VBlank poll never stalls `LOADCORE` while EE is inside `SYSCALL 77h`
+    // (`SifSetDma`) with `D5_CHCR` paused.
+    b.asm.li32(reg::T0, IOP_DMA_SIF0);
+    b.asm.lw(reg::T1, reg::T0, 8);
+    b.asm.lui(reg::T2, 0x0100);
+    b.asm.and(reg::T1, reg::T1, reg::T2);
+    b.asm.bne(reg::T1, reg::ZERO, poll_ret);
     b.asm.nop();
 
     // Zero 128-byte staging buffer at `state + OFF_PAD_DMA0`.
@@ -668,16 +676,42 @@ pub fn build_padman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T0, reg::T0, 1);
     b.asm.sw(reg::T0, reg::S0, OFF_PAD_DMA1 + 0x58);
 
+    // Build a dedicated 2-tag IOP DMA ch 9 (`SIF0`) source chain in
+    // `state + OFF_DMA_TAG` and launch ch 9 asynchronously without busy-waiting
+    // so `LOADCORE` immediately resumes servicing `SIF1` (`ch 10`). Any later
+    // `SIFMAN 07h` waits at `wait_ch9_a` before touching ch 9.
+    // EE dest DMAtag quadword (`OFF_DMA_TAG + 16`): `cnt` (ID=0, QWC=16), `ee_buf`.
+    b.asm.addiu(reg::T0, reg::ZERO, 16); // QWC = 256 / 16
+    b.asm.sw(reg::T0, reg::S0, OFF_DMA_TAG + 16);
+    b.asm.li32(reg::T0, 0x01FF_FFF0);
+    b.asm.and(reg::T0, reg::S2, reg::T0); // masked EE dest address
+    b.asm.sw(reg::T0, reg::S0, OFF_DMA_TAG + 20);
+    b.asm.sw(reg::ZERO, reg::S0, OFF_DMA_TAG + 24);
+    b.asm.sw(reg::ZERO, reg::S0, OFF_DMA_TAG + 28);
+
+    // IOP ch 9 Tag 0: 4 words of EE DMAtag quadword at `OFF_DMA_TAG + 16`.
+    b.asm.addiu(reg::T0, reg::S0, OFF_DMA_TAG + 16);
+    b.asm.li32(reg::T1, 0x001F_FFFF);
+    b.asm.and(reg::T0, reg::T0, reg::T1);
+    b.asm.sw(reg::T0, reg::S0, OFF_DMA_TAG);
+    b.asm.addiu(reg::T0, reg::ZERO, 4);
+    b.asm.sw(reg::T0, reg::S0, OFF_DMA_TAG + 4);
+    // IOP ch 9 Tag 1: 64 words (256 B) payload at `OFF_PAD_DMA0` with END=1.
     b.asm.addiu(reg::T0, reg::S0, OFF_PAD_DMA0);
-    b.asm.sw(reg::T0, reg::S0, OFF_DMA_LIST);
-    b.asm.sw(reg::S2, reg::S0, OFF_DMA_LIST + 4); // ee_buf
-    b.asm.addiu(reg::T0, reg::ZERO, 256);
-    b.asm.sw(reg::T0, reg::S0, OFF_DMA_LIST + 8);
-    b.asm.sw(reg::ZERO, reg::S0, OFF_DMA_LIST + 12); // attr = 0 (keep EE SIF0 armed)
-    b.asm.addiu(reg::A0, reg::S0, OFF_DMA_LIST);
-    b.asm.addiu(reg::A1, reg::ZERO, 1);
-    b.jal_reloc(imp_sif_set_dma);
-    b.asm.nop();
+    b.asm.and(reg::T0, reg::T0, reg::T1);
+    b.asm.lui(reg::T2, 0x8000);
+    b.asm.or(reg::T0, reg::T0, reg::T2);
+    b.asm.sw(reg::T0, reg::S0, OFF_DMA_TAG + 8);
+    b.asm.addiu(reg::T0, reg::ZERO, 64);
+    b.asm.sw(reg::T0, reg::S0, OFF_DMA_TAG + 12);
+
+    // Kick IOP DMA ch 9 (`TADR = state + OFF_DMA_TAG`, `CHCR = 0x0100_0601`).
+    b.asm.li32(reg::T3, IOP_DMA_SIF0);
+    b.asm.addiu(reg::T0, reg::S0, OFF_DMA_TAG);
+    b.asm.and(reg::T0, reg::T0, reg::T1);
+    b.asm.sw(reg::T0, reg::T3, 12); // D9_TADR
+    b.asm.li32(reg::T0, 0x0100_0601); // FROM_RAM | mode 3 | START
+    b.asm.sw(reg::T0, reg::T3, 8); // D9_CHCR
 
     b.asm.bind(poll_ret);
     b.asm.lw(reg::S0, reg::SP, 12);

@@ -309,10 +309,36 @@ pub fn input_to_pad(input: &Input) -> PadInput {
 
 /// Reads a 1x RGBA8888 frame from `machine` into `out_rgba`, returning
 /// `(width, height, byte_len)`.
+///
+/// In interlaced `FRAME` mode (`SMODE2.INT == 1` and `SMODE2.FFMD == 1`), each
+/// field stores `DISPLAY.DH / 2` scanlines in VRAM (for example, 224 lines for
+/// a 448-line NTSC interlaced frame), so we read half the vertical lines and
+/// line-double them in-place to restore the full 4:3 frame height.
 fn readout_display(machine: &Machine, out_rgba: &mut [u8]) -> (u32, u32, usize) {
-    let circuit = machine.gs.display_circuit();
+    let mut circuit = machine.gs.display_circuit();
+    let smode2 = machine.gs.privileged[2];
+    let interlaced_frame = (smode2 & 0x3) == 0x3 && circuit.height > 256;
+    if interlaced_frame {
+        circuit.height = (circuit.height / 2).max(64);
+    }
     let written = machine.readout_picture(circuit, out_rgba);
-    (u32::from(circuit.width), u32::from(circuit.height), written)
+    let w = u32::from(circuit.width);
+    let h = u32::from(circuit.height);
+    if interlaced_frame && written > 0 && (h as usize) * 2 <= usize::from(MAX_FRAME_HEIGHT) {
+        let row_bytes = (w as usize) * 4;
+        let doubled = written * 2;
+        if doubled <= out_rgba.len() {
+            for y in (0..h as usize).rev() {
+                let src = y * row_bytes;
+                let dst0 = (y * 2) * row_bytes;
+                let dst1 = dst0 + row_bytes;
+                out_rgba.copy_within(src..src + row_bytes, dst1);
+                out_rgba.copy_within(src..src + row_bytes, dst0);
+            }
+            return (w, h * 2, doubled);
+        }
+    }
+    (w, h, written)
 }
 
 /// Boots either a disc executable through built-in `ps2-bios`
@@ -1251,6 +1277,30 @@ mod tests {
         let hit = (12 * 128 + 15) * 4;
         assert_eq!(&rgba[hit..hit + 4], &[0x12, 0x34, 0x56, 0xFF]);
         assert_eq!(&rgba[0..4], &[0x00, 0x00, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn readout_display_line_doubles_interlaced_frame_mode() {
+        use ps2_gs::Privileged;
+        use ps2_gs::vram::{Psm, write_fb_rgba32};
+
+        let mut machine = Machine::new(PowerOn::default(), false);
+        // PMODE: EN2 = 1; SMODE2: INT = 1, FFMD = 1 (interlaced FRAME mode).
+        machine.gs.set_privileged_reg(Privileged::Pmode, 0x62);
+        machine.gs.set_privileged_reg(Privileged::Smode2, 0x3);
+        // DISPFB2: FBP = 0x8C, FBW = 10 (640px), PSM = PSMCT24 (1).
+        machine.gs.set_privileged_reg(Privileged::Dispfb2, 0x948C);
+        // DISPLAY2: MAGH = 3 (4x), MAGV = 0 (1x), DW = 0x9FF (640px), DH = 0x1BF (448px).
+        machine.gs.set_privileged_reg(Privileged::Display2, 0x001B_F9FF_0183_7284);
+
+        write_fb_rgba32(&mut machine.gs.vram, 0x8C * 32, 10, Psm::Ct24, 10, 100, 0x0033_2211);
+        let mut rgba = vec![0u8; MAX_FRAME_BYTES];
+        let (w, h, len) = readout_display(&machine, &mut rgba);
+        assert_eq!((w, h, len), (640, 448, 640 * 448 * 4));
+        for row in [200usize, 201] {
+            let off = (row * 640 + 10) * 4;
+            assert_eq!(&rgba[off..off + 4], &[0x11, 0x22, 0x33, 0xFF]);
+        }
     }
 
     #[test]

@@ -836,6 +836,8 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.li32(reg::T0, IOP_DMA_SIF1);
     b.asm.li32(reg::T1, 0x0100_0700);
     b.asm.sw(reg::T1, reg::T0, 8);
+    b.asm.beq(reg::ZERO, reg::ZERO, idle_loop);
+    b.asm.nop();
 
     b.asm.bind(check_vblank);
     b.asm.lw(reg::T0, reg::ZERO, STATE_VBLANK_POLL_FN);
