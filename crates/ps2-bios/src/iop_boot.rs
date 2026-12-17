@@ -573,8 +573,10 @@ pub fn build_iopboot() -> Vec<u8> {
     a.nop();
 
     // Embedded PIC helper subroutines.
+    // `IOPBOOT` always loads our own `rom0:SYSMEM` and `rom0:LOADCORE` because
+    // it passes our internal `boot_mode` integer rather than retail `lc_params*`.
     a.bind(sub_find_romdir);
-    emit_overlay_romdir_find_subroutine(&mut a);
+    emit_romdir_find_subroutine(&mut a);
     a.bind(sub_scan_phdrs);
     emit_scan_irx_phdrs_subroutine(&mut a);
     a.bind(sub_sysmem_alloc);

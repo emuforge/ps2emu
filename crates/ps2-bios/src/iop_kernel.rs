@@ -540,6 +540,7 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     let lbl_reg_postboot = b.asm.new_label();
 
     let sub_find_romdir = b.asm.new_label();
+    let sub_find_rom0 = b.asm.new_label();
     let sub_scan_phdrs = b.asm.new_label();
     let sub_relocate = b.asm.new_label();
     let sub_link_imports = b.asm.new_label();
@@ -601,7 +602,7 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.bind(use_btconf);
     b.la_reloc(reg::A0, str_iopbtconf);
     b.asm.bind(find_bt_script);
-    b.asm.bal(sub_find_romdir);
+    b.asm.bal(sub_find_rom0);
     b.asm.nop();
     let postboot_phase = b.asm.new_label();
     b.asm.beq(reg::V0, reg::ZERO, postboot_phase);
@@ -689,9 +690,24 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.bind(not_loadcore);
 
     // Look up module in `ROMDIR`, allocate via SYSMEM, relocate, link, and start!
+    // Core kernel/SIF/CDVD/FS boot modules stay on our `rom0:` implementations
+    // because they share our internal low-RAM state block and cooperative idle
+    // loop; `EESYNC` (and any non-core overlay) checks `IOPRP*.IMG` overlays first.
     b.asm.addiu(reg::A0, reg::ZERO, STATE_SCRATCH_NAME);
+    b.asm.lw(reg::T0, reg::ZERO, STATE_SCRATCH_NAME);
+    b.asm.li32(reg::T1, u32::from_le_bytes(*b"EESY"));
+    let lc_use_overlay = b.asm.new_label();
+    let lc_found_mod = b.asm.new_label();
+    b.asm.beq(reg::T0, reg::T1, lc_use_overlay);
+    b.asm.nop();
+    b.asm.bal(sub_find_rom0);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, lc_found_mod);
+    b.asm.nop();
+    b.asm.bind(lc_use_overlay);
     b.asm.bal(sub_find_romdir);
     b.asm.nop();
+    b.asm.bind(lc_found_mod);
     b.asm.beq(reg::V0, reg::ZERO, skip_to_eol);
     b.asm.nop();
     b.asm.mov(reg::S2, reg::V0); // ROM ELF ptr
@@ -1118,6 +1134,8 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     // Embedded helper subroutines.
     b.asm.bind(sub_find_romdir);
     emit_overlay_romdir_find_subroutine(&mut b.asm);
+    b.asm.bind(sub_find_rom0);
+    emit_romdir_find_subroutine(&mut b.asm);
     b.asm.bind(sub_scan_phdrs);
     emit_scan_irx_phdrs_subroutine(&mut b.asm);
     b.asm.bind(sub_relocate);
