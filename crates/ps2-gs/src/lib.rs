@@ -1662,4 +1662,42 @@ mod tests {
         assert_eq!(&rgba2[hit2..hit2 + 4], &[0xF8, 0x80, 0x40, 0xFF]);
         assert_eq!(&rgba2[0..4], &[0x00, 0x00, 0x00, 0xFF]);
     }
+
+    #[test]
+    fn vram_block_tiling_isolates_adjacent_clut_blocks_and_bijects_every_page() {
+        let mut vram = vec![0u8; VRAM_LEN];
+        // Two adjacent 8x2 PSMCT32 CLUTs at blocks 0x3CF0 and 0x3CF1 must not collide.
+        for y in 0..2u32 {
+            for x in 0..8u32 {
+                vram::write_pixel_raw(&mut vram, 0x3CF0, 1, Psm::Ct32, x, y, 0x1000 + y * 8 + x);
+                vram::write_pixel_raw(&mut vram, 0x3CF1, 1, Psm::Ct32, x, y, 0x2000 + y * 8 + x);
+            }
+        }
+        for y in 0..2u32 {
+            for x in 0..8u32 {
+                assert_eq!(
+                    vram::read_pixel_raw(&vram, 0x3CF0, 1, Psm::Ct32, x, y),
+                    0x1000 + y * 8 + x
+                );
+                assert_eq!(
+                    vram::read_pixel_raw(&vram, 0x3CF1, 1, Psm::Ct32, x, y),
+                    0x2000 + y * 8 + x
+                );
+            }
+        }
+
+        // Every pixel inside one 8 KB page maps to a distinct `(word_addr, sub)` within 0..2048.
+        for psm in [Psm::Ct32, Psm::Ct16, Psm::Ct8, Psm::Ct4] {
+            let (pw, ph) = psm.page_dims();
+            let mut seen = std::collections::HashSet::with_capacity((pw * ph) as usize);
+            for y in 0..ph {
+                for x in 0..pw {
+                    let (word, sub) = vram::pixel_location(0, pw / 64, psm, x, y);
+                    assert!(word < vram::WORDS_PER_PAGE, "{psm:?} ({x},{y}) out of page: {word}");
+                    assert!(seen.insert((word, sub)), "{psm:?} duplicate location at ({x},{y})");
+                }
+            }
+            assert_eq!(seen.len(), (pw * ph) as usize);
+        }
+    }
 }

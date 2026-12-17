@@ -21,7 +21,7 @@
 //!   subpixel tie-breaking and edge cases.
 
 use crate::regs::{Context, DrawAttrs, PrimType, TestConfig, Tex0Config, Vertex};
-use crate::texture::{ClutCache, apply_color_function, sample_texture};
+use crate::texture::{ClutCache, apply_color_function, sample_texture_decoded};
 use crate::vram::{
     Psm, mask_z_for_psm, read_fb_rgba32, read_pixel_raw, write_fb_rgba32, write_pixel_raw,
 };
@@ -55,25 +55,77 @@ struct Fragment {
     q: f32,
 }
 
+/// Pre-decoded per-primitive context state hoisted out of the pixel loop.
+#[derive(Clone, Copy)]
+struct ShadeState {
+    sx0: i32,
+    sy0: i32,
+    sx1: i32,
+    sy1: i32,
+    tex0: Tex0Config,
+    tex1: u64,
+    test: TestConfig,
+    fbp: u32,
+    fbw: u32,
+    fpsm: Psm,
+    fb_mask: u32,
+    zbp: u32,
+    zpsm: Psm,
+    zbuf_masked: bool,
+    alpha_params: (u8, u8, u8, u8, u8),
+    fog_rgb: [u32; 3],
+    clamp: bool,
+}
+
+impl ShadeState {
+    #[inline]
+    fn from_env(env: &DrawEnv<'_>) -> Self {
+        let (sx0, sy0, sx1, sy1) = env.ctx.scissor_rect();
+        Self {
+            sx0,
+            sy0,
+            sx1,
+            sy1,
+            tex0: Tex0Config::from_u64(env.ctx.tex0),
+            tex1: env.ctx.tex1,
+            test: TestConfig::from_u64(env.ctx.test),
+            fbp: env.ctx.frame_base_blocks(),
+            fbw: env.ctx.frame_width_blocks(),
+            fpsm: env.ctx.frame_psm(),
+            fb_mask: env.ctx.frame_mask(),
+            zbp: env.ctx.zbuf_base_blocks(),
+            zpsm: env.ctx.zbuf_psm(),
+            zbuf_masked: env.ctx.zbuf_masked(),
+            alpha_params: env.ctx.alpha_params(),
+            fog_rgb: [
+                (env.fogcol & 0xFF) as u32,
+                ((env.fogcol >> 8) & 0xFF) as u32,
+                ((env.fogcol >> 16) & 0xFF) as u32,
+            ],
+            clamp: (env.colclamp & 1) != 0,
+        }
+    }
+}
+
 /// Dispatches rasterization for a completed primitive.
 pub fn draw_primitive(env: &mut DrawEnv<'_>, vertices: &[Vertex; 3], count: u8) {
+    let state = ShadeState::from_env(env);
     match env.attrs.prim_type {
-        PrimType::Point if count >= 1 => draw_point(env, vertices[0]),
+        PrimType::Point if count >= 1 => draw_point(env, &state, vertices[0]),
         PrimType::Line | PrimType::LineStrip if count >= 2 => {
-            draw_line(env, vertices[0], vertices[1]);
+            draw_line(env, &state, vertices[0], vertices[1]);
         }
         PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan if count >= 3 => {
-            draw_triangle(env, vertices[0], vertices[1], vertices[2]);
+            draw_triangle(env, &state, vertices[0], vertices[1], vertices[2]);
         }
-        PrimType::Sprite if count >= 2 => draw_sprite(env, vertices[0], vertices[1]),
+        PrimType::Sprite if count >= 2 => draw_sprite(env, &state, vertices[0], vertices[1]),
         _ => {}
     }
 }
 
 /// Rasterizes a single point primitive (ps2tek, "GS Primitives").
-fn draw_point(env: &mut DrawEnv<'_>, v0: Vertex) {
-    let tex0 = Tex0Config::from_u64(env.ctx.tex0);
-    let (u, v, q) = vertex_uv(v0, env.attrs.use_uv, tex0);
+fn draw_point(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex) {
+    let (u, v, q) = vertex_uv(v0, env.attrs.use_uv, state.tex0);
     let frag = Fragment {
         x: v0.sx >> 4,
         y: v0.sy >> 4,
@@ -84,27 +136,26 @@ fn draw_point(env: &mut DrawEnv<'_>, v0: Vertex) {
         v,
         q,
     };
-    shade_pixel(env, frag);
+    shade_pixel(env, state, frag);
 }
 
 /// Rasterizes an axis-aligned 2D sprite defined by two opposite corners
 /// (ps2tek, "GS Primitives").
-fn draw_sprite(env: &mut DrawEnv<'_>, v0: Vertex, v1: Vertex) {
-    let (sx0, sy0, sx1, sy1) = env.ctx.scissor_rect();
+fn draw_sprite(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vertex) {
     let min_x = (v0.sx.min(v1.sx) + 15) >> 4;
     let max_x = (v0.sx.max(v1.sx) + 15) >> 4;
     let min_y = (v0.sy.min(v1.sy) + 15) >> 4;
     let max_y = (v0.sy.max(v1.sy) + 15) >> 4;
 
-    let x_start = min_x.max(sx0);
-    let x_end = max_x.min(sx1 + 1);
-    let y_start = min_y.max(sy0);
-    let y_end = max_y.min(sy1 + 1);
+    let x_start = min_x.max(state.sx0).max(0);
+    let x_end = max_x.min(state.sx1 + 1);
+    let y_start = min_y.max(state.sy0).max(0);
+    let y_end = max_y.min(state.sy1 + 1);
     if x_start >= x_end || y_start >= y_end {
         return;
     }
 
-    let tex0 = Tex0Config::from_u64(env.ctx.tex0);
+    let tex0 = state.tex0;
     let u0 = f32::from(v0.u) / 16.0;
     let v_0 = f32::from(v0.v) / 16.0;
     let u1 = f32::from(v1.u) / 16.0;
@@ -140,13 +191,13 @@ fn draw_sprite(env: &mut DrawEnv<'_>, v0: Vertex, v1: Vertex) {
                 stq_to_uv(s, t, q, tex0)
             };
             let frag = Fragment { x: px, y: py, z, rgba, fog, u: tu, v: tv, q: tq };
-            shade_pixel(env, frag);
+            shade_pixel(env, state, frag);
         }
     }
 }
 
 /// Rasterizes a line segment using major-axis integer DDA.
-fn draw_line(env: &mut DrawEnv<'_>, v0: Vertex, v1: Vertex) {
+fn draw_line(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vertex) {
     let x0 = v0.sx >> 4;
     let y0 = v0.sy >> 4;
     let x1 = v1.sx >> 4;
@@ -154,12 +205,13 @@ fn draw_line(env: &mut DrawEnv<'_>, v0: Vertex, v1: Vertex) {
     let dx = x1 - x0;
     let dy = y1 - y0;
     let steps = dx.abs().max(dy.abs());
-    let tex0 = Tex0Config::from_u64(env.ctx.tex0);
+    let tex0 = state.tex0;
 
     if steps == 0 {
         let (u, v, q) = vertex_uv(v1, env.attrs.use_uv, tex0);
         shade_pixel(
             env,
+            state,
             Fragment {
                 x: x0,
                 y: y0,
@@ -210,7 +262,7 @@ fn draw_line(env: &mut DrawEnv<'_>, v0: Vertex, v1: Vertex) {
             let q = q0 + (q1 - q0) * frac;
             stq_to_uv(s, t, q, tex0)
         };
-        shade_pixel(env, Fragment { x: px, y: py, z, rgba, fog, u, v, q });
+        shade_pixel(env, state, Fragment { x: px, y: py, z, rgba, fog, u, v, q });
     }
 }
 
@@ -219,7 +271,7 @@ fn draw_line(env: &mut DrawEnv<'_>, v0: Vertex, v1: Vertex) {
 ///
 /// The GS has no native backface culling (ps2tek, "GS Vertex Attributes"), so
 /// both winding orders are rasterized.
-fn draw_triangle(env: &mut DrawEnv<'_>, v0: Vertex, v1: Vertex, v2: Vertex) {
+fn draw_triangle(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vertex, v2: Vertex) {
     let provoking = v2;
     let raw_area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
     if raw_area == 0 {
@@ -229,11 +281,10 @@ fn draw_triangle(env: &mut DrawEnv<'_>, v0: Vertex, v1: Vertex, v2: Vertex) {
     let (a, b, c, area) =
         if raw_area > 0 { (v0, v1, v2, raw_area) } else { (v0, v2, v1, -raw_area) };
 
-    let (sx0, sy0, sx1, sy1) = env.ctx.scissor_rect();
-    let min_x = (a.sx.min(b.sx).min(c.sx) >> 4).max(sx0);
-    let max_x = ((a.sx.max(b.sx).max(c.sx) + 15) >> 4).min(sx1);
-    let min_y = (a.sy.min(b.sy).min(c.sy) >> 4).max(sy0);
-    let max_y = ((a.sy.max(b.sy).max(c.sy) + 15) >> 4).min(sy1);
+    let min_x = (a.sx.min(b.sx).min(c.sx) >> 4).max(state.sx0).max(0);
+    let max_x = ((a.sx.max(b.sx).max(c.sx) + 15) >> 4).min(state.sx1);
+    let min_y = (a.sy.min(b.sy).min(c.sy) >> 4).max(state.sy0).max(0);
+    let max_y = ((a.sy.max(b.sy).max(c.sy) + 15) >> 4).min(state.sy1);
     if min_x > max_x || min_y > max_y {
         return;
     }
@@ -246,7 +297,7 @@ fn draw_triangle(env: &mut DrawEnv<'_>, v0: Vertex, v1: Vertex, v2: Vertex) {
     let bias2 = if is_top_left(a, b) { 0i64 } else { -1i64 };
 
     let inv_area_f64 = 1.0 / (area as f64);
-    let tex0 = Tex0Config::from_u64(env.ctx.tex0);
+    let tex0 = state.tex0;
 
     let sa = f32::from_bits(a.s_bits);
     let ta = f32::from_bits(a.t_bits);
@@ -304,7 +355,7 @@ fn draw_triangle(env: &mut DrawEnv<'_>, v0: Vertex, v1: Vertex, v2: Vertex) {
                 stq_to_uv(s, t, q, tex0)
             };
 
-            shade_pixel(env, Fragment { x: px, y: py, z, rgba, fog, u, v, q });
+            shade_pixel(env, state, Fragment { x: px, y: py, z, rgba, fog, u, v, q });
         }
     }
 }
@@ -312,10 +363,16 @@ fn draw_triangle(env: &mut DrawEnv<'_>, v0: Vertex, v1: Vertex, v2: Vertex) {
 /// Per-pixel pipeline: scissor -> texture -> fog -> alpha test -> destination
 /// alpha test -> depth test -> alpha blend + COLCLAMP -> FBMASK + FB write ->
 /// ZBUF write.
-fn shade_pixel(env: &mut DrawEnv<'_>, frag: Fragment) {
+#[inline]
+fn shade_pixel(env: &mut DrawEnv<'_>, state: &ShadeState, frag: Fragment) {
     // 1. Scissor test (ps2tek, "GS Tests and Pixel Control").
-    let (sx0, sy0, sx1, sy1) = env.ctx.scissor_rect();
-    if frag.x < sx0 || frag.x > sx1 || frag.y < sy0 || frag.y > sy1 || frag.x < 0 || frag.y < 0 {
+    if frag.x < state.sx0
+        || frag.x > state.sx1
+        || frag.y < state.sy0
+        || frag.y > state.sy1
+        || frag.x < 0
+        || frag.y < 0
+    {
         return;
     }
     let px = frag.x as u32;
@@ -324,9 +381,10 @@ fn shade_pixel(env: &mut DrawEnv<'_>, frag: Fragment) {
     // 2. Texture mapping & color function (ps2tek, "GS Textures").
     let mut color = frag.rgba;
     if env.attrs.textured {
-        let tex0 = Tex0Config::from_u64(env.ctx.tex0);
-        let texel = sample_texture(env.vram, env.clut, &env.ctx, frag.u, frag.v, frag.q);
-        color = apply_color_function(tex0.tfx, tex0.tcc_rgba, color, texel);
+        let texel = sample_texture_decoded(
+            env.vram, env.clut, state.tex0, state.tex1, frag.u, frag.v, frag.q,
+        );
+        color = apply_color_function(state.tex0.tfx, state.tex0.tcc_rgba, color, texel);
     }
 
     // 3. Fog (ps2tek, "GS Fog"):
@@ -334,19 +392,14 @@ fn shade_pixel(env: &mut DrawEnv<'_>, frag: Fragment) {
     if env.attrs.fog {
         let f = u32::from(frag.fog);
         let inv_f = 255 - f;
-        let fog_rgb = [
-            (env.fogcol & 0xFF) as u32,
-            ((env.fogcol >> 8) & 0xFF) as u32,
-            ((env.fogcol >> 16) & 0xFF) as u32,
-        ];
-        for (ch, &fog_c) in color[..3].iter_mut().zip(&fog_rgb) {
+        for (ch, &fog_c) in color[..3].iter_mut().zip(&state.fog_rgb) {
             let c = ((f * u32::from(*ch)) >> 8) + ((inv_f * fog_c) >> 8);
             *ch = c.min(255) as u8;
         }
     }
 
     // 4. Alpha test (ps2tek, "GS Tests and Pixel Control").
-    let test = TestConfig::from_u64(env.ctx.test);
+    let test = state.test;
     let mut write_fb = true;
     let mut write_zb = true;
     let mut write_alpha = true;
@@ -363,12 +416,14 @@ fn shade_pixel(env: &mut DrawEnv<'_>, frag: Fragment) {
         }
     }
 
-    let fbp = env.ctx.frame_base_blocks();
-    let fbw = env.ctx.frame_width_blocks();
-    let fpsm = env.ctx.frame_psm();
-    let dst_rgba32 = read_fb_rgba32(env.vram, fbp, fbw, fpsm, px, py);
+    let fbp = state.fbp;
+    let fbw = state.fbw;
+    let fpsm = state.fpsm;
+    let mask = state.fb_mask;
 
     // 5. Destination alpha test (ps2tek, "GS Tests and Pixel Control").
+    let mut dst_rgba32 = 0u32;
+    let mut dst_loaded = false;
     if test.date {
         let dst_pass = match fpsm {
             Psm::Ct24 | Psm::Z24 => true,
@@ -376,7 +431,11 @@ fn shade_pixel(env: &mut DrawEnv<'_>, frag: Fragment) {
                 let raw16 = read_pixel_raw(env.vram, fbp, fbw, fpsm, px, py);
                 (((raw16 >> 15) & 1) as u8) == test.datm
             }
-            _ => (((dst_rgba32 >> 31) & 1) as u8) == test.datm,
+            _ => {
+                dst_rgba32 = read_fb_rgba32(env.vram, fbp, fbw, fpsm, px, py);
+                dst_loaded = true;
+                (((dst_rgba32 >> 31) & 1) as u8) == test.datm
+            }
         };
         if !dst_pass {
             return;
@@ -384,31 +443,36 @@ fn shade_pixel(env: &mut DrawEnv<'_>, frag: Fragment) {
     }
 
     // 6. Depth test (ps2tek, "GS Tests and Pixel Control").
-    let zbp = env.ctx.zbuf_base_blocks();
-    let zpsm = env.ctx.zbuf_psm();
+    let zbp = state.zbp;
+    let zpsm = state.zpsm;
     let masked_z = mask_z_for_psm(frag.z, zpsm);
     if test.zte {
-        let zbuf_val = mask_z_for_psm(read_pixel_raw(env.vram, zbp, fbw, zpsm, px, py), zpsm);
         let z_pass = match test.ztst {
-            0 => false,                // NEVER
-            1 => true,                 // ALWAYS
-            2 => masked_z >= zbuf_val, // GEQUAL
-            _ => masked_z > zbuf_val,  // GREATER
+            0 => false, // NEVER
+            1 => true,  // ALWAYS
+            2 => masked_z >= mask_z_for_psm(read_pixel_raw(env.vram, zbp, fbw, zpsm, px, py), zpsm),
+            _ => masked_z > mask_z_for_psm(read_pixel_raw(env.vram, zbp, fbw, zpsm, px, py), zpsm),
         };
         if !z_pass {
             return;
         }
     }
 
+    // Load destination pixel only if blending or partial FB masking/alpha-keep needs it.
+    let need_dst = env.attrs.alpha_blend || (write_fb && (!write_alpha || mask != 0));
+    if need_dst && !dst_loaded {
+        dst_rgba32 = read_fb_rgba32(env.vram, fbp, fbw, fpsm, px, py);
+    }
+
     // 7. Alpha blending + COLCLAMP (ps2tek, "GS Alpha Blending"):
     // Output = (((A - B) * C) >> 7) + D
-    let dst_r = (dst_rgba32 & 0xFF) as i32;
-    let dst_g = ((dst_rgba32 >> 8) & 0xFF) as i32;
-    let dst_b = ((dst_rgba32 >> 16) & 0xFF) as i32;
     let dst_a = ((dst_rgba32 >> 24) & 0xFF) as i32;
 
     if env.attrs.alpha_blend {
-        let (sa, sb, sc, sd, fix) = env.ctx.alpha_params();
+        let dst_r = (dst_rgba32 & 0xFF) as i32;
+        let dst_g = ((dst_rgba32 >> 8) & 0xFF) as i32;
+        let dst_b = ((dst_rgba32 >> 16) & 0xFF) as i32;
+        let (sa, sb, sc, sd, fix) = state.alpha_params;
         let src_rgb = [i32::from(color[0]), i32::from(color[1]), i32::from(color[2])];
         let dst_rgb = [dst_r, dst_g, dst_b];
         let c_val = match sc {
@@ -417,7 +481,7 @@ fn shade_pixel(env: &mut DrawEnv<'_>, frag: Fragment) {
             2 => i32::from(fix),
             _ => 0,
         };
-        let clamp = (env.colclamp & 1) != 0;
+        let clamp = state.clamp;
         for (ch, (&src_c, &dst_c)) in color[..3].iter_mut().zip(src_rgb.iter().zip(&dst_rgb)) {
             let a_val = select_blend_rgb(sa, src_c, dst_c);
             let b_val = select_blend_rgb(sb, src_c, dst_c);
@@ -436,13 +500,12 @@ fn shade_pixel(env: &mut DrawEnv<'_>, frag: Fragment) {
             | (u32::from(color[1]) << 8)
             | (u32::from(color[2]) << 16)
             | (u32::from(out_a) << 24);
-        let mask = env.ctx.frame_mask();
         let final_rgba32 = (new_rgba32 & !mask) | (dst_rgba32 & mask);
         write_fb_rgba32(env.vram, fbp, fbw, fpsm, px, py, final_rgba32);
     }
 
     // 9. Z-buffer write (ps2tek, "GS Frame and Z Buffers").
-    if write_zb && !env.ctx.zbuf_masked() {
+    if write_zb && !state.zbuf_masked {
         write_pixel_raw(env.vram, zbp, fbw, zpsm, px, py, masked_z);
     }
 }

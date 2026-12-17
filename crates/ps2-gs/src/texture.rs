@@ -103,8 +103,22 @@ pub fn sample_texture(
     v: f32,
     q: f32,
 ) -> [u8; 4] {
-    let tex0 = Tex0Config::from_u64(ctx.tex0);
-    let bilinear = select_bilinear(ctx.tex1, q);
+    sample_texture_decoded(vram, clut, Tex0Config::from_u64(ctx.tex0), ctx.tex1, u, v, q)
+}
+
+/// Samples a texel using a pre-decoded [`Tex0Config`] and raw `TEX1` value.
+#[inline]
+#[must_use]
+pub(crate) fn sample_texture_decoded(
+    vram: &[u8],
+    clut: &ClutCache,
+    tex0: Tex0Config,
+    tex1: u64,
+    u: f32,
+    v: f32,
+    q: f32,
+) -> [u8; 4] {
+    let bilinear = select_bilinear(tex1, q);
     if !bilinear {
         let tx = wrap_coord(u.floor() as i32, tex0.width);
         let ty = wrap_coord(v.floor() as i32, tex0.height);
@@ -132,22 +146,50 @@ pub fn sample_texture(
     let w10 = fx * (16 - fy);
     let w01 = (16 - fx) * fy;
     let w11 = fx * fy;
-    std::array::from_fn(|ch| {
-        let sum = u32::from(c00[ch]) * w00
-            + u32::from(c10[ch]) * w10
-            + u32::from(c01[ch]) * w01
-            + u32::from(c11[ch]) * w11;
-        ((sum + 128) >> 8).min(255) as u8
-    })
+    [
+        (((u32::from(c00[0]) * w00
+            + u32::from(c10[0]) * w10
+            + u32::from(c01[0]) * w01
+            + u32::from(c11[0]) * w11
+            + 128)
+            >> 8)
+            .min(255)) as u8,
+        (((u32::from(c00[1]) * w00
+            + u32::from(c10[1]) * w10
+            + u32::from(c01[1]) * w01
+            + u32::from(c11[1]) * w11
+            + 128)
+            >> 8)
+            .min(255)) as u8,
+        (((u32::from(c00[2]) * w00
+            + u32::from(c10[2]) * w10
+            + u32::from(c01[2]) * w01
+            + u32::from(c11[2]) * w11
+            + 128)
+            >> 8)
+            .min(255)) as u8,
+        (((u32::from(c00[3]) * w00
+            + u32::from(c10[3]) * w10
+            + u32::from(c01[3]) * w01
+            + u32::from(c11[3]) * w11
+            + 128)
+            >> 8)
+            .min(255)) as u8,
+    ]
 }
 
 /// Computes `LOD` from `TEX1` and `Q` and returns whether bilinear filtering
 /// applies (ps2tek, "GS Textures").
+#[inline]
 #[must_use]
 pub fn select_bilinear(tex1: u64, q: f32) -> bool {
-    let lcm = (tex1 & 1) != 0;
     let mmag = ((tex1 >> 5) & 1) != 0;
     let mmin = ((tex1 >> 6) & 0x7) as u8;
+    let min_bilinear = matches!(mmin, 1 | 4 | 5);
+    if mmag == min_bilinear {
+        return mmag;
+    }
+    let lcm = (tex1 & 1) != 0;
     let l = ((tex1 >> 19) & 0x3) as u32;
     // K is a 12-bit signed fixed-point number (7 whole bits, 4 fractional).
     let k_raw = ((tex1 >> 32) & 0xFFF) as u16;
@@ -158,7 +200,7 @@ pub fn select_bilinear(tex1: u64, q: f32) -> bool {
     } else {
         (1.0 / q.abs()).log2() * ((1u32 << l) as f32) + k
     };
-    if lod < 0.0 { mmag } else { matches!(mmin, 1 | 4 | 5) }
+    if lod < 0.0 { mmag } else { min_bilinear }
 }
 
 /// Applies the GS texture color function (`TEX0.tfx` and `TEX0.tcc`; ps2tek,
@@ -199,10 +241,13 @@ pub fn apply_color_function(tfx: u8, tcc_rgba: bool, vtx: [u8; 4], tex: [u8; 4])
     [r.min(255) as u8, g.min(255) as u8, b.min(255) as u8, a.min(255) as u8]
 }
 
-#[inline]
+#[inline(always)]
 fn wrap_coord(coord: i32, size: u32) -> u32 {
     if size == 0 {
         return 0;
+    }
+    if size.is_power_of_two() {
+        return (coord as u32) & (size - 1);
     }
     coord.rem_euclid(size as i32) as u32
 }
