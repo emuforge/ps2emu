@@ -290,17 +290,21 @@ impl Ee {
         self.at
     }
 
-    /// Executes instructions until `self.at` reaches `target` or the dynamic
-    /// deadline returned by `next_limit_and_sync`, keeping `bus` live across
-    /// the whole slice without per-instruction bus-view reconstruction.
+    /// Executes instructions until `self.at` reaches `target`, the dynamic
+    /// deadline returned by `next_limit_and_sync`, or `self.pc` equals either
+    /// optional stop address (`stop_pc0` / `stop_pc1`, pass `u32::MAX` to
+    /// disable).
     ///
-    /// Keeps a 1-slot instruction-fetch page cache in registers so sequential
-    /// fetches inside the same 4 KB main RAM page skip TLB lookups, and
-    /// fast-forwards pure two-instruction self-loops (`beq $zero, $zero, -1; nop`
-    /// and `j self; nop`) in O(1) while preserving every architectural bit.
+    /// Keeps `bus` live across the whole slice without per-instruction bus-view
+    /// reconstruction, maintains a 1-slot instruction-fetch page cache in
+    /// registers, and fast-forwards pure two-instruction self-loops
+    /// (`beq $zero, $zero, -1; nop` and `j self; nop`) in O(1) while preserving
+    /// every architectural bit.
     pub fn run_slice<B: EeBus>(
         &mut self,
         target: Cycle,
+        stop_pc0: u32,
+        stop_pc1: u32,
         bus: &mut B,
         mut next_limit_and_sync: impl FnMut(&mut crate::cop0::Cop0, &mut B) -> Cycle,
     ) -> Cycle {
@@ -309,11 +313,8 @@ impl Ee {
         let mut fetch_pbase: u32 = 0;
         let mut fetch_ctx: u64 = u64::MAX;
 
+        let mut limit = target.min(next_limit_and_sync(&mut self.cop0, bus));
         loop {
-            let limit = target.min(next_limit_and_sync(&mut self.cop0, bus));
-            if self.at >= limit {
-                break;
-            }
             let current_pc = self.pc;
             let delay = self.in_delay_slot;
             let ctx = self.cop0.tlb_ctx_key();
@@ -332,9 +333,12 @@ impl Ee {
                         u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]);
 
                     // O(1) bit-exact fast-forward on pure 2-instruction self-loops.
+                    let delay_pc = current_pc.wrapping_add(4);
                     if (raw == 0x1000_FFFF || (raw >> 26) == 0x02)
                         && !delay
-                        && self.next_pc == current_pc.wrapping_add(4)
+                        && self.next_pc == delay_pc
+                        && stop_pc0 != delay_pc
+                        && stop_pc1 != delay_pc
                         && (current_pc & 0x0FFF) <= 0x0FF8
                         && off + 8 <= ram.len()
                     {
@@ -354,6 +358,9 @@ impl Ee {
                                 let skip_cycles = iters * 2;
                                 self.cop0.tick_random_n(skip_cycles);
                                 self.tick(skip_cycles);
+                                if self.at >= limit {
+                                    break;
+                                }
                                 continue;
                             }
                         }
@@ -376,6 +383,13 @@ impl Ee {
                     } else {
                         self.tick(1 + Cycle::from(data_cost));
                     }
+                    if self.pc == stop_pc0 || self.pc == stop_pc1 {
+                        break;
+                    }
+                    limit = target.min(next_limit_and_sync(&mut self.cop0, bus));
+                    if self.at >= limit {
+                        break;
+                    }
                     continue;
                 }
             }
@@ -395,6 +409,13 @@ impl Ee {
 
             let mut wrapped = WithObserver { bus, obs: &mut obs };
             self.step_inner(&mut wrapped);
+            if self.pc == stop_pc0 || self.pc == stop_pc1 {
+                break;
+            }
+            limit = target.min(next_limit_and_sync(&mut self.cop0, bus));
+            if self.at >= limit {
+                break;
+            }
         }
         self.at
     }

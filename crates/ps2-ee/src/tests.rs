@@ -1508,7 +1508,7 @@ fn tick_random_n_and_idle_loop_skip_match_single_stepping() {
         while base.at < limit {
             base.step(&mut bus);
         }
-        fast.run_slice(limit, &mut bus, |_, _| limit);
+        fast.run_slice(limit, u32::MAX, u32::MAX, &mut bus, |_, _| limit);
         assert_eq!(fast, base, "run_slice diverged for limit={limit} compare={compare}");
     }
 }

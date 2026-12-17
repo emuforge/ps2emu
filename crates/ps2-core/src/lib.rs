@@ -1299,6 +1299,9 @@ impl BusView<'_> {
         let Some((region, offset)) = map::decode(phys) else {
             return ([0u8; N], CORE_ACCESS_COST);
         };
+        if !matches!(region, Region::Rom) {
+            self.signals_dirty = true;
+        }
         match region {
             Region::Ram => {
                 if let Some(peers) = self.peers.as_deref_mut() {
@@ -1492,7 +1495,7 @@ impl BusView<'_> {
         let Some((region, offset)) = map::decode(phys) else {
             return CORE_ACCESS_COST;
         };
-        if !matches!(region, Region::Ram | Region::Rom) {
+        if !matches!(region, Region::Rom) {
             self.signals_dirty = true;
         }
         match region {
@@ -1731,6 +1734,9 @@ impl Device for BusView<'_> {
 
 impl EeBus for BusView<'_> {
     fn scratchpad(&mut self, now: Cycle) -> &mut [u8] {
+        if self.bus.any_dma_runnable() {
+            self.signals_dirty = true;
+        }
         if let Some(peers) = self.peers.as_deref_mut() {
             self.bus.scratchpad_with_peers(now, peers)
         } else {
@@ -1741,6 +1747,7 @@ impl EeBus for BusView<'_> {
     }
 
     fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome {
+        self.signals_dirty = true;
         self.catch_up_vu0_on_access(now);
         if self.vus.vu1.running {
             self.catch_up_vu1_on_access(now);
@@ -1770,11 +1777,13 @@ impl EeBus for BusView<'_> {
     }
 
     fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle) {
+        self.signals_dirty = true;
         self.catch_up_vu0_on_access(now);
         self.vus.vu0.lqc2(ft, value, now);
     }
 
     fn sqc2(&mut self, ft: u8, now: Cycle) -> [u32; 4] {
+        self.signals_dirty = true;
         self.catch_up_vu0_on_access(now);
         self.vus.vu0.sqc2(ft, now)
     }
@@ -2789,7 +2798,9 @@ impl Machine {
         while self.now < target {
             let reached = {
                 let (ee, mut view) = self.split_ee();
-                ee.run_slice(target, &mut view, |cop0, v| v.sync_signals_and_deadline(cop0))
+                ee.run_slice(target, u32::MAX, u32::MAX, &mut view, |cop0, v| {
+                    v.sync_signals_and_deadline(cop0)
+                })
             };
             self.now = reached;
             self.ee.at = self.now;
@@ -2813,7 +2824,9 @@ impl Machine {
         while self.now < target {
             let reached = {
                 let (ee, mut view) = self.split_ee_with_peers(peers);
-                ee.run_slice(target, &mut view, |cop0, v| v.sync_signals_and_deadline(cop0))
+                ee.run_slice(target, u32::MAX, u32::MAX, &mut view, |cop0, v| {
+                    v.sync_signals_and_deadline(cop0)
+                })
             };
             self.now = reached;
             self.ee.at = self.now;
@@ -2919,8 +2932,9 @@ impl Machine {
         let cycle_cap = opts.max_cycles.map(|limit| start_cycle.saturating_add(limit));
         let mut frames_done = 0usize;
 
-        let fast_slice =
-            opts.target_pc.is_none() && opts.exit_pc.is_none() && opts.kputchar_sink.is_none();
+        let stop_pc0 = opts.target_pc.unwrap_or(u32::MAX);
+        let stop_pc1 = opts.exit_pc.unwrap_or(u32::MAX);
+        let fast_slice = opts.kputchar_sink.is_none();
 
         while frames_done < opts.max_frames {
             let frame_end = self.now.saturating_add(cpf);
@@ -2929,12 +2943,12 @@ impl Machine {
                 while self.now < segment_end {
                     let reached = if let Some(peers) = external_peers.as_deref_mut() {
                         let (ee, mut view) = self.split_ee_with_peers(peers);
-                        ee.run_slice(segment_end, &mut view, |cop0, v| {
+                        ee.run_slice(segment_end, stop_pc0, stop_pc1, &mut view, |cop0, v| {
                             v.sync_signals_and_deadline(cop0)
                         })
                     } else {
                         let (ee, mut view) = self.split_ee();
-                        ee.run_slice(segment_end, &mut view, |cop0, v| {
+                        ee.run_slice(segment_end, stop_pc0, stop_pc1, &mut view, |cop0, v| {
                             v.sync_signals_and_deadline(cop0)
                         })
                     };
@@ -2942,6 +2956,22 @@ impl Machine {
                     self.ee.at = self.now;
                     if self.deadline.reached(self.now) {
                         self.catch_up_inner(self.now, false, external_peers.as_deref_mut(), None);
+                    }
+                    if opts.target_pc == Some(self.ee.pc) {
+                        return RunSummary {
+                            stop: StopReason::ReachedPc,
+                            frames: frames_done,
+                            cycles: self.now - start_cycle,
+                            pc: self.ee.pc,
+                        };
+                    }
+                    if opts.exit_pc == Some(self.ee.pc) {
+                        return RunSummary {
+                            stop: StopReason::Exited,
+                            frames: frames_done,
+                            cycles: self.now - start_cycle,
+                            pc: self.ee.pc,
+                        };
                     }
                 }
             } else {
