@@ -17,9 +17,13 @@ blank timing.
 - It raises the EE's GS line (`EeIrq::Gs`; ps2tek, "EE Interrupt Controller (INTC)"). Writing internal
   `SIGNAL` (`60h`) performs a masked update on `SIGLBLID[31:0]` using `id = value[31:0]` and
   `mask = value[63:32]` (`(old & !mask) | (id & mask)`), sets `CSR[SIGNAL]` (bit 0, write-1-to-clear), and
-  raises `EeIrq::Gs` when unmasked in `IMR` (`ps2autotests` `97469ff`, `gs/signal.elf`). Writing internal
-  `LABEL` (`62h`) performs the same masked update on `SIGLBLID[63:32]` without modifying `SIGLBLID[31:0]`
-  or raising `CSR[SIGNAL]` (`ps2autotests` `97469ff`, `gs/label.elf`).
+  raises `EeIrq::Gs` when unmasked in `IMR[SIGMSK]` (bit 8; `ps2autotests` `97469ff`, `gs/signal.elf`).
+  Writing internal `FINISH` (`61h`) sets `CSR[FINISH]` (bit 1, write-1-to-clear) and raises `EeIrq::Gs` when
+  unmasked in `IMR[FINISHMSK]` (bit 9). Writing internal `LABEL` (`62h`) performs the same masked update on
+  `SIGLBLID[63:32]` without modifying `SIGLBLID[31:0]` or raising `CSR[SIGNAL]` (`ps2autotests` `97469ff`,
+  `gs/label.elf`). `CSR` also latches `VSINT` (bit 3, W1C) at vertical blank start, exposes `FIELD` (bit 13,
+  toggled at vertical blank end), reports `FIFO` empty (`01b` in bits 15:14, since `ps2-gs` drains GIF writes
+  synchronously) and GS `REV`/`ID` (`1Bh`/`55h` in bits 31:16), and handles write-only `RESET` (bit 9).
 - **The video timing** is the display controller's: in NTSC a frame has 262 lines, 240 out of vertical blank
   and 22 in it; in PAL 312, 286 and 26; a line is 9,370 bus cycles (18,740 EE cycles) in NTSC and 9,436 bus
   cycles (18,872 EE cycles) in PAL (ps2tek, "EE Timers"). Vertical blank start raises `EeIrq::VblankStart`
@@ -56,11 +60,10 @@ display controller reads out the 1x RGBA8888 picture from VRAM via `DisplayCircu
 ## Not known yet
 
 - **The GS's own clock:** ps2tek gives only a fill rate; a timing test program on hardware would settle it.
-- **Remaining bit layouts of `CSR` and `IMR`, and `FINISH` (`61h`) event signaling:** `CSR[SIGNAL]` (bit 0,
-  write-1-to-clear) and `SIGLBLID` (`[31:0]` = `SIGNAL` ID, `[63:32]` = `LABEL` ID) are settled by
-  `ps2autotests` (`97469ff`, `gs/signal.elf` and `gs/label.elf`); `IMR` bit 8 (`SIGMSK`) gates `EeIrq::Gs`
-  provisionally, while the remaining `CSR` (`FINISH`, `HSINT`, `VSINT`, `EDWINT`, `FIELD`, `FIFO`) and `IMR`
-  bit positions await further test programs.
+- **Remaining `CSR`/`IMR` interrupt bits:** `CSR[SIGNAL]`/`SIGLBLID` are settled by `ps2autotests`
+  (`97469ff`, `gs/signal.elf` and `gs/label.elf`), and `CSR[FINISH]`, `CSR[VSINT]`, `CSR[FIELD]`, `CSR[FIFO]`,
+  and `CSR[RESET]` are implemented; `HSINT`/`EDWINT` generation, `IMR[VSMSK]` raising `EeIrq::Gs` alongside
+  `EeIrq::VblankStart`, and the exact `CSR[REV]` revision byte await further hardware tests.
 - **Bit layouts of PCRTC privileged registers (`PMODE`, `SMODE1`, `SMODE2`, `SRFSH`, `SYNCH1`, `SYNCH2`,
   `SYNCV`, `DISPFB1/2`, `DISPLAY1/2`, `EXTBUF`, `EXTDATA`, `EXTWRITE`, `BGCOLOR`):** ps2tek names them
   without bit layouts; the display controller currently takes explicit `DisplayCircuit` parameters until a

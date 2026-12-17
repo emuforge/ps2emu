@@ -34,7 +34,8 @@ read-only from the EE bus; `FBRST` is write-only, `ERR` is read/write, and writi
 
 Each VIF implements `DmaPeer`, `Device`, and `Timed`. Its fixed-size FIFO holds up to 8 quadwords on VIF0
 and 16 on VIF1; when full, `transfer_qwords` accepts fewer quadwords and `dreq` drops, holding up DMA
-channel 0 or 1.
+channel 0 or 1. `DmaPeer::transfer_tag_upper` delivers the two 32-bit VIF words packed in the upper 64 bits
+of `CHCR.TTE = 1` source-chain DMAtags before the tag payload.
 
 Supported commands (ps2tek, "VIF Commands", "VIF UNPACK"):
 
