@@ -27,7 +27,7 @@ use crate::irx::{
 use crate::mips::reg;
 use crate::sif_rpc::{
     SID_CDVDFSV_DISKREADY, SID_CDVDFSV_INIT, SID_CDVDFSV_NCMD, SID_CDVDFSV_SCMD,
-    SID_CDVDFSV_SEARCH, SID_MCSERV, SID_PADMAN_0, SID_PADMAN_1,
+    SID_CDVDFSV_SEARCH, SID_MCSERV, SID_PADMAN_0, SID_PADMAN_1, SID_SDRDRV,
 };
 
 /// Builds the `rom0:SIO2MAN` relocatable ELF32 IRX (`ps2tek`, "BIOS IOP
@@ -2045,6 +2045,101 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.lui(reg::T2, 0x0100);
     b.asm.and(reg::T1, reg::T1, reg::T2);
     b.asm.sltiu(reg::V0, reg::T1, 1); // 1 if done, 0 if busy
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.finish_elf(lbl_start)
+}
+
+/// Builds the `rom0:SDRDRV` relocatable ELF32 IRX (`sceSdRemote` SIF RPC server
+/// `80000701h` bridging EE sound-remote calls to `LIBSD`).
+#[must_use]
+pub fn build_sdrdrv_irx() -> Vec<u8> {
+    let mut b = IrxBuilder::new();
+    let lbl_start = b.asm.new_label();
+    let lbl_rpc = b.asm.new_label();
+
+    let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x04]);
+    let imp_alloc = sm_stubs[0];
+    let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11]);
+    let imp_reg_rpc = sc_stubs[0];
+    let sd_stubs = b.emit_import_table(EXPORT_NAME_LIBSD, 0x0101, &[0x04]);
+    let imp_sd_init = sd_stubs[0];
+
+    // 00h _start: allocate 512 B (SifRpcServerData + 384 B buffer) and register 80000701h.
+    b.asm.bind(lbl_start);
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::RA, reg::SP, 28);
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.asm.addiu(reg::A1, reg::ZERO, 512);
+    b.asm.mov(reg::A2, reg::ZERO);
+    b.jal_reloc(imp_alloc);
+    b.asm.nop();
+    let done = b.asm.new_label();
+    b.asm.beq(reg::V0, reg::ZERO, done);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::V0);
+    b.asm.li32(reg::A1, SID_SDRDRV);
+    b.la_reloc(reg::A2, lbl_rpc);
+    b.asm.addiu(reg::A3, reg::V0, 128);
+    b.asm.sw(reg::ZERO, reg::SP, 16);
+    b.asm.sw(reg::ZERO, reg::SP, 20);
+    b.asm.sw(reg::ZERO, reg::SP, 24);
+    b.jal_reloc(imp_reg_rpc);
+    b.asm.nop();
+    b.asm.bind(done);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.lw(reg::RA, reg::SP, 28);
+    b.asm.addiu(reg::SP, reg::SP, 32);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 80000701h sceSdRemote RPC: invokes `LIBSD::sceSdInit` on `0x8000`,
+    // returns 0 (success) or 1 (transfer complete) for status queries.
+    b.asm.bind(lbl_rpc);
+    b.asm.addiu(reg::SP, reg::SP, -16);
+    b.asm.sw(reg::S0, reg::SP, 0);
+    b.asm.sw(reg::RA, reg::SP, 4);
+    b.asm.mov(reg::S0, reg::A1);
+    b.asm.lw(reg::T0, reg::S0, 0); // command word
+    b.asm.nop();
+    let not_init = b.asm.new_label();
+    let not_stat = b.asm.new_label();
+    let ret = b.asm.new_label();
+    b.asm.li32(reg::T1, 0x8000); // rSdInit
+    b.asm.bne(reg::T0, reg::T1, not_init);
+    b.asm.nop();
+    b.asm.lw(reg::A0, reg::S0, 4);
+    b.asm.nop();
+    b.jal_reloc(imp_sd_init);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, ret);
+    b.asm.nop();
+
+    b.asm.bind(not_init);
+    // VoiceTransStatus (0x80D0) / BlockTransStatus (0x80E0): return 1 (complete).
+    b.asm.li32(reg::T1, 0x80D0);
+    let ret_one = b.asm.new_label();
+    b.asm.beq(reg::T0, reg::T1, ret_one);
+    b.asm.nop();
+    b.asm.li32(reg::T1, 0x80E0);
+    b.asm.bne(reg::T0, reg::T1, not_stat);
+    b.asm.nop();
+    b.asm.bind(ret_one);
+    b.asm.addiu(reg::T2, reg::ZERO, 1);
+    b.asm.sw(reg::T2, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, ret);
+    b.asm.nop();
+
+    b.asm.bind(not_stat);
+    b.asm.sw(reg::ZERO, reg::S0, 0);
+
+    b.asm.bind(ret);
+    b.asm.mov(reg::V0, reg::S0);
+    b.asm.lw(reg::S0, reg::SP, 0);
+    b.asm.lw(reg::RA, reg::SP, 4);
+    b.asm.addiu(reg::SP, reg::SP, 16);
     b.asm.jr(reg::RA);
     b.asm.nop();
 

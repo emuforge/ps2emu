@@ -54,6 +54,8 @@ pub const SID_CDVDFSV_NCMD: u32 = 0x8000_0595;
 pub const SID_CDVDFSV_SEARCH: u32 = 0x8000_0597;
 /// System SIF RPC server ID for `CDVDFSV` DiskReady (`ps2tek`).
 pub const SID_CDVDFSV_DISKREADY: u32 = 0x8000_059A;
+/// System SIF RPC server ID for `SDRDRV` (`sceSdRemote` bridge to `LIBSD`).
+pub const SID_SDRDRV: u32 = 0x8000_0701;
 
 /// 16-byte `SifCmdHeader` (`ps2tek`, "SIF RPC Structs and Definitions").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -135,6 +135,7 @@ pub fn build() -> BiosBuild {
         RomFile { name: "CDVDMAN", data: iop_modules::build_cdvdman_irx() },
         RomFile { name: "CDVDFSV", data: iop_modules::build_cdvdfsv_irx() },
         RomFile { name: "LIBSD", data: iop_modules::build_libsd_irx() },
+        RomFile { name: "SDRDRV", data: iop_modules::build_sdrdrv_irx() },
     ];
 
     // Compute exact `ROMPAD` size so `EELOAD` lands exactly at `EE_KERNEL_ROM_OFFSET`.
