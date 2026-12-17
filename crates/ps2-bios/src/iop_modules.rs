@@ -17,12 +17,12 @@
 use crate::iop_kernel::sparse_exports;
 use crate::iop_state::{
     IOP_CDVD_BASE, IOP_CDVD_SECTOR_BUF, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE,
-    IOP_DMA_LO_BASE, IOP_SIO2_BASE, IOP_SPU2_BASE,
+    IOP_DMA_LO_BASE, IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_PAD_STATE_PTR,
 };
 use crate::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD, EXPORT_NAME_LOADCORE,
     EXPORT_NAME_MCMAN, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN, EXPORT_NAME_SIO2MAN,
-    EXPORT_NAME_SYSMEM, IrxBuilder,
+    EXPORT_NAME_SYSMEM, EXPORT_NAME_VBLANK, IrxBuilder,
 };
 use crate::mips::reg;
 use crate::sif_rpc::{
@@ -269,33 +269,64 @@ pub fn build_sio2man_irx() -> Vec<u8> {
 }
 
 /// Builds the `rom0:PADMAN` relocatable ELF32 IRX (`ps2tek`, "SIF RPC System
-/// Servers" `80000100h`/`80000101h`, "BIOS IOP PADMAN" `(todo)`).
+/// Servers" `80000100h`/`80000101h`, "SIO2 Controller Commands").
 ///
-/// **Not known:** `ps2tek` marks `PADMAN` as `(todo)`; exact RPC function
-/// numbers and wire buffer layouts are not known (`docs/hw/bios.md`).
-/// Provisional handler polls DualShock 2 command `[0x01, 0x42, 0x00, 0x00,
-/// 0x00]` on `port = buf[0] & 1` via `SIO2MAN` export `19h` against real
-/// `ps2-sio2`, returning `[recv1, reply[0..4], reply[4]]` in `buf`.
+/// Supports both:
+/// - Standard `libpad` `fno == 1` RPC commands observed in retail titles
+///   (`0x12` init, `0x01` port open registering an EE 256-byte dual pad DMA
+///   buffer, `0x00` port close, `0x05` info mode, and mode/actuator stubs),
+///   plus per-frame `VBLANK` (`RegisterVblankHandler`) polling of real
+///   `ps2-sio2` DualShock 2 hardware (`43h`/`44h`/`4Fh`/`42h`) and SIF0 DMA
+///   updates to each open EE pad buffer.
+/// - Legacy `fno == 0` direct 5-byte DualShock 2 poll for unit tests.
 #[must_use]
 pub fn build_padman_irx() -> Vec<u8> {
     let mut b = IrxBuilder::new();
     let lbl_start = b.asm.new_label();
     let lbl_rpc = b.asm.new_label();
+    let lbl_vblank = b.asm.new_label();
+    let sub_poll_slot = b.asm.new_label();
+    let sub_sio_cmd = b.asm.new_label();
 
     let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x04]);
     let imp_alloc = sm_stubs[0];
+    let sif_stubs = b.emit_import_table(EXPORT_NAME_SIFMAN, 0x0101, &[0x07]);
+    let imp_sif_set_dma = sif_stubs[0];
     let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11]);
     let imp_reg_rpc = sc_stubs[0];
     let sio_stubs = b.emit_import_table(EXPORT_NAME_SIO2MAN, 0x0101, &[0x19]);
     let imp_sio_xfer = sio_stubs[0];
+    let vb_stubs = b.emit_import_table(EXPORT_NAME_VBLANK, 0x0101, &[0x08]);
+    let imp_reg_vblank = vb_stubs[0];
 
-    // 00h _start: register RPC servers 80000100h and 80000101h.
+    // State block layout (`0x600` = 1536 bytes allocated via SYSMEM):
+    // +0x000..+0x1FF: SID_PADMAN_0 server data + 256 B RPC buffer
+    // +0x200..+0x3FF: SID_PADMAN_1 server data + 256 B RPC buffer
+    // +0x400..+0x41F: 8 x u32 registered EE pad DMA buffers `(port*4 + slot)`
+    // +0x420: u32 frame_counter (starts at 1)
+    // +0x424: u32 ds2_init_mask (bit `port` set after DualShock 2 config)
+    // +0x430..+0x43F: SifDmaTransfer (16 bytes)
+    // +0x440..+0x45F: Sio2Transfer (20 bytes)
+    // +0x460..+0x47F: sio_in_buf (32 bytes)
+    // +0x480..+0x49F: sio_out_buf (32 bytes)
+    // +0x500..+0x5FF: 256-byte dual pad DMA staging buffer (2 x 128 B)
+    const OFF_EE_BUFS: i16 = 0x400;
+    const OFF_FRAME: i16 = 0x420;
+    const OFF_DS2_MASK: i16 = 0x424;
+    const OFF_DMA_LIST: i16 = 0x430;
+    const OFF_SIO_XFER: i16 = 0x440;
+    const OFF_SIO_IN: i16 = 0x460;
+    const OFF_SIO_OUT: i16 = 0x480;
+    const OFF_PAD_DMA0: i16 = 0x500;
+    const OFF_PAD_DMA1: i16 = 0x580;
+
+    // 00h _start: allocate state block, register 80000100h/80000101h, hook VBlank.
     b.asm.bind(lbl_start);
     b.asm.addiu(reg::SP, reg::SP, -40);
     b.asm.sw(reg::S0, reg::SP, 32);
     b.asm.sw(reg::RA, reg::SP, 36);
     b.asm.mov(reg::A0, reg::ZERO);
-    b.asm.addiu(reg::A1, reg::ZERO, 1024);
+    b.asm.addiu(reg::A1, reg::ZERO, 0x600);
     b.asm.mov(reg::A2, reg::ZERO);
     b.jal_reloc(imp_alloc);
     b.asm.nop();
@@ -304,17 +335,38 @@ pub fn build_padman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.mov(reg::S0, reg::V0);
 
-    for (slot_off, sid) in [(0i16, SID_PADMAN_0), (512i16, SID_PADMAN_1)] {
+    // Zero the 0x600-byte state block.
+    b.asm.mov(reg::T0, reg::S0);
+    b.asm.addiu(reg::T1, reg::S0, 0x600);
+    let z_state = b.asm.here();
+    b.asm.sw(reg::ZERO, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 4);
+    b.asm.bne(reg::T0, reg::T1, z_state);
+    b.asm.nop();
+
+    b.asm.sw(reg::S0, reg::ZERO, STATE_PAD_STATE_PTR);
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::S0, OFF_FRAME);
+
+    for (slot_off, sid) in [(0i16, SID_PADMAN_0), (0x200i16, SID_PADMAN_1)] {
         b.asm.addiu(reg::A0, reg::S0, slot_off);
         b.asm.li32(reg::A1, sid);
         b.la_reloc(reg::A2, lbl_rpc);
-        b.asm.addiu(reg::A3, reg::S0, slot_off + 256);
+        b.asm.addiu(reg::A3, reg::S0, slot_off + 0x100);
         b.asm.sw(reg::ZERO, reg::SP, 16);
         b.asm.sw(reg::ZERO, reg::SP, 20);
         b.asm.sw(reg::ZERO, reg::SP, 24);
         b.jal_reloc(imp_reg_rpc);
         b.asm.nop();
     }
+
+    // Register VBlankStart handler via `"vblank"` `08h` (`RegisterVblankHandler`).
+    b.asm.mov(reg::A0, reg::ZERO); // end_flag = 0 (VBlankStart)
+    b.asm.mov(reg::A1, reg::ZERO); // priority = 0
+    b.la_reloc(reg::A2, lbl_vblank);
+    b.asm.mov(reg::A3, reg::S0); // arg = state ptr
+    b.jal_reloc(imp_reg_vblank);
+    b.asm.nop();
 
     b.asm.bind(done);
     b.asm.mov(reg::V0, reg::ZERO);
@@ -324,19 +376,338 @@ pub fn build_padman_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // Provisional PADMAN RPC handler: runs 5-byte DualShock 2 poll `[0x01, 0x42, 0, 0, 0]`
-    // via `SIO2MAN` `19h` on `port = buf[0] & 1`.
+    // Per-frame VBlank poll callback: increment frame counter and poll all 8 slots.
+    b.asm.bind(lbl_vblank);
+    b.asm.addiu(reg::SP, reg::SP, -24);
+    b.asm.sw(reg::S0, reg::SP, 12);
+    b.asm.sw(reg::S1, reg::SP, 16);
+    b.asm.sw(reg::RA, reg::SP, 20);
+    b.asm.mov(reg::S0, reg::A0); // state ptr passed as VBlank handler arg
+    let vbl_ret = b.asm.new_label();
+    b.asm.beq(reg::S0, reg::ZERO, vbl_ret);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::S0, OFF_FRAME);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.sw(reg::T0, reg::S0, OFF_FRAME);
+    b.asm.mov(reg::S1, reg::ZERO);
+    let vbl_loop = b.asm.here();
+    b.asm.mov(reg::A0, reg::S1);
+    b.jal_reloc(sub_poll_slot);
+    b.asm.nop();
+    b.asm.addiu(reg::S1, reg::S1, 1);
+    b.asm.sltiu(reg::T0, reg::S1, 8);
+    b.asm.bne(reg::T0, reg::ZERO, vbl_loop);
+    b.asm.nop();
+    b.asm.bind(vbl_ret);
+    b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.lw(reg::S0, reg::SP, 12);
+    b.asm.lw(reg::S1, reg::SP, 16);
+    b.asm.lw(reg::RA, reg::SP, 20);
+    b.asm.addiu(reg::SP, reg::SP, 24);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // Helper: execute one SIO2 transfer using `state + OFF_SIO_IN` / `OFF_SIO_OUT`.
+    // `$a0 = port`, `$a1 = len`, `$s0 = state`. Returns `recv1` in `$v0`.
+    b.asm.bind(sub_sio_cmd);
+    b.asm.addiu(reg::SP, reg::SP, -16);
+    b.asm.sw(reg::RA, reg::SP, 12);
+    b.asm.sw(reg::A0, reg::S0, OFF_SIO_XFER);
+    b.asm.sw(reg::A1, reg::S0, OFF_SIO_XFER + 4);
+    b.asm.addiu(reg::T0, reg::S0, OFF_SIO_IN);
+    b.asm.sw(reg::T0, reg::S0, OFF_SIO_XFER + 8);
+    b.asm.addiu(reg::T0, reg::S0, OFF_SIO_OUT);
+    b.asm.sw(reg::T0, reg::S0, OFF_SIO_XFER + 12);
+    b.asm.sw(reg::ZERO, reg::S0, OFF_SIO_XFER + 16);
+    b.asm.addiu(reg::A0, reg::S0, OFF_SIO_XFER);
+    b.jal_reloc(imp_sio_xfer);
+    b.asm.nop();
+    b.asm.lw(reg::V0, reg::S0, OFF_SIO_XFER + 16); // recv1
+    b.asm.lw(reg::RA, reg::SP, 12);
+    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // Poll `(port, slot)` at `$a0 = idx (0..7)` and SIF0-DMA 256 B to `ee_buf` if open.
+    b.asm.bind(sub_poll_slot);
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::S0, reg::SP, 12);
+    b.asm.sw(reg::S1, reg::SP, 16);
+    b.asm.sw(reg::S2, reg::SP, 20);
+    b.asm.sw(reg::S3, reg::SP, 24);
+    b.asm.sw(reg::RA, reg::SP, 28);
+
+    b.asm.lw(reg::S0, reg::ZERO, STATE_PAD_STATE_PTR);
+    b.asm.andi(reg::S1, reg::A0, 7);
+    let poll_ret = b.asm.new_label();
+    b.asm.beq(reg::S0, reg::ZERO, poll_ret);
+    b.asm.nop();
+
+    // Load registered `ee_buf = state[OFF_EE_BUFS + idx*4]`.
+    b.asm.sll(reg::T0, reg::S1, 2);
+    b.asm.addu(reg::T0, reg::S0, reg::T0);
+    b.asm.lw(reg::S2, reg::T0, OFF_EE_BUFS);
+    b.asm.nop();
+    b.asm.beq(reg::S2, reg::ZERO, poll_ret);
+    b.asm.nop();
+
+    // Zero 128-byte staging buffer at `state + OFF_PAD_DMA0`.
+    b.asm.addiu(reg::T0, reg::S0, OFF_PAD_DMA0);
+    b.asm.addiu(reg::T1, reg::S0, OFF_PAD_DMA1);
+    let z_dma = b.asm.here();
+    b.asm.sw(reg::ZERO, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 4);
+    b.asm.bne(reg::T0, reg::T1, z_dma);
+    b.asm.nop();
+
+    // Only slot 0 has a physical controller port (no multitap); slots 1..3 report disconnected.
+    let poll_disconn = b.asm.new_label();
+    let poll_dma = b.asm.new_label();
+    b.asm.andi(reg::T0, reg::S1, 3); // slot
+    b.asm.bne(reg::T0, reg::ZERO, poll_disconn);
+    b.asm.nop();
+    b.asm.srl(reg::S3, reg::S1, 2); // port (0 or 1)
+
+    // If DualShock 2 analog+pressure mode has not been configured yet on this port,
+    // probe with 42h and send 43h(enter) -> 44h(analog) -> 4Fh(pressure) -> 43h(exit).
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sllv(reg::T1, reg::T0, reg::S3); // bit = 1 << port
+    b.asm.lw(reg::T2, reg::S0, OFF_DS2_MASK);
+    b.asm.nop();
+    b.asm.and(reg::T3, reg::T2, reg::T1);
+    let skip_ds2_init = b.asm.new_label();
+    b.asm.bne(reg::T3, reg::ZERO, skip_ds2_init);
+    b.asm.nop();
+
+    // Clear 32-byte sio_in_buf and probe 5-byte 42h.
+    for off in (0..24i16).step_by(4) {
+        b.asm.sw(reg::ZERO, reg::S0, OFF_SIO_IN + off);
+    }
+    b.asm.addiu(reg::T0, reg::ZERO, 0x01);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x42);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 1);
+    b.asm.mov(reg::A0, reg::S3);
+    b.asm.addiu(reg::A1, reg::ZERO, 5);
+    b.jal_reloc(sub_sio_cmd);
+    b.asm.nop();
+    b.asm.li32(reg::T0, 0x0000_1100);
+    b.asm.bne(reg::V0, reg::T0, poll_disconn);
+    b.asm.nop();
+
+    // 1) 43h Enter config mode: [0x01, 0x43, 0x00, 0x01, 0x00].
+    b.asm.addiu(reg::T0, reg::ZERO, 0x43);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 1);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x01);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 3);
+    b.asm.mov(reg::A0, reg::S3);
+    b.asm.addiu(reg::A1, reg::ZERO, 5);
+    b.jal_reloc(sub_sio_cmd);
+    b.asm.nop();
+
+    // 2) 44h Set analog mode + lock: [0x01, 0x44, 0x00, 0x01, 0x03, 0, 0, 0, 0].
+    b.asm.addiu(reg::T0, reg::ZERO, 0x44);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 1);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x01);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 3);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x03);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 4);
+    b.asm.mov(reg::A0, reg::S3);
+    b.asm.addiu(reg::A1, reg::ZERO, 9);
+    b.jal_reloc(sub_sio_cmd);
+    b.asm.nop();
+
+    // 3) 4Fh Enable pressure bytes: [0x01, 0x4F, 0x00, 0xFF, 0xFF, 0x03, 0, 0, 0].
+    b.asm.addiu(reg::T0, reg::ZERO, 0x4F);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 1);
+    b.asm.addiu(reg::T0, reg::ZERO, 0xFF);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 3);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 4);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x03);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 5);
+    b.asm.mov(reg::A0, reg::S3);
+    b.asm.addiu(reg::A1, reg::ZERO, 9);
+    b.jal_reloc(sub_sio_cmd);
+    b.asm.nop();
+
+    // 4) 43h Exit config mode: [0x01, 0x43, 0x00, 0x00, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A].
+    b.asm.addiu(reg::T0, reg::ZERO, 0x43);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 1);
+    b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 3);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x5A);
+    for off in 4..9i16 {
+        b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + off);
+    }
+    b.asm.mov(reg::A0, reg::S3);
+    b.asm.addiu(reg::A1, reg::ZERO, 9);
+    b.jal_reloc(sub_sio_cmd);
+    b.asm.nop();
+
+    // Mark port initialized in `ds2_init_mask`.
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sllv(reg::T1, reg::T0, reg::S3);
+    b.asm.lw(reg::T2, reg::S0, OFF_DS2_MASK);
+    b.asm.nop();
+    b.asm.or(reg::T2, reg::T2, reg::T1);
+    b.asm.sw(reg::T2, reg::S0, OFF_DS2_MASK);
+
+    b.asm.bind(skip_ds2_init);
+    // Poll 21-byte 42h Read Data (`[0x01, 0x42, 0, ...]`).
+    for off in (0..24i16).step_by(4) {
+        b.asm.sw(reg::ZERO, reg::S0, OFF_SIO_IN + off);
+    }
+    b.asm.addiu(reg::T0, reg::ZERO, 0x01);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x42);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 1);
+    b.asm.mov(reg::A0, reg::S3);
+    b.asm.addiu(reg::A1, reg::ZERO, 21);
+    b.jal_reloc(sub_sio_cmd);
+    b.asm.nop();
+
+    b.asm.li32(reg::T0, 0x0000_1100);
+    let pad_connected = b.asm.new_label();
+    b.asm.beq(reg::V0, reg::T0, pad_connected);
+    b.asm.nop();
+    // Port disconnected: clear its `ds2_init_mask` bit so reconnect re-initializes it.
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sllv(reg::T1, reg::T0, reg::S3);
+    b.asm.nor(reg::T1, reg::T1, reg::ZERO);
+    b.asm.lw(reg::T2, reg::S0, OFF_DS2_MASK);
+    b.asm.nop();
+    b.asm.and(reg::T2, reg::T2, reg::T1);
+    b.asm.sw(reg::T2, reg::S0, OFF_DS2_MASK);
+    b.asm.beq(reg::ZERO, reg::ZERO, poll_disconn);
+    b.asm.nop();
+
+    // Populate connected 128-byte pad DMA struct at `state + OFF_PAD_DMA0`.
+    // Field offsets observed directly from game `libpad` readers:
+    // +0x00 ok(u8), +0x01 mode(u8), +0x02..+0x13 18B SIO2 42h payload,
+    // +0x50 modeTable(u16[4]), +0x58 frame(u32), +0x60 length(u32),
+    // +0x64 model(u8), +0x65 modeCurId(u8), +0x68 nrOfModes(u8),
+    // +0x69 modeCurOffs(u8), +0x6A nrOfActuators(u8), +0x6B numActComb(u8),
+    // +0x70 state(u8), +0x71 reqState(u8), +0x72 ok(u8).
+    b.asm.bind(pad_connected);
+    b.asm.sb(reg::ZERO, reg::S0, OFF_PAD_DMA0); // data status ok = 0
+    b.asm.lbu(reg::T0, reg::S0, OFF_SIO_OUT + 1); // mode byte (0x79 / 0x73 / 0x41)
+    b.asm.nop();
+    b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0 + 1);
+    b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0 + 0x65); // modeCurId
+    // Copy 18 bytes (`out[3..21]` -> `dma0[2..20]`: buttons, sticks, 12 pressures).
+    b.asm.addiu(reg::T1, reg::S0, OFF_SIO_OUT + 3);
+    b.asm.addiu(reg::T2, reg::S0, OFF_PAD_DMA0 + 2);
+    b.asm.addiu(reg::T3, reg::ZERO, 18);
+    let cp_btn = b.asm.here();
+    b.asm.lbu(reg::T4, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 1);
+    b.asm.sb(reg::T4, reg::T2, 0);
+    b.asm.addiu(reg::T2, reg::T2, 1);
+    b.asm.addiu(reg::T3, reg::T3, -1);
+    b.asm.bne(reg::T3, reg::ZERO, cp_btn);
+    b.asm.nop();
+
+    b.asm.li32(reg::T0, 0x0007_0004); // modeTable = [4, 7]
+    b.asm.sw(reg::T0, reg::S0, OFF_PAD_DMA0 + 0x50);
+    b.asm.lw(reg::T0, reg::S0, OFF_FRAME);
+    b.asm.nop();
+    b.asm.sw(reg::T0, reg::S0, OFF_PAD_DMA0 + 0x58); // frame
+    b.asm.addiu(reg::T0, reg::ZERO, 32);
+    b.asm.sw(reg::T0, reg::S0, OFF_PAD_DMA0 + 0x60); // length = 32
+    b.asm.addiu(reg::T0, reg::ZERO, 3);
+    b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0 + 0x64); // model = DualShock 2 (3)
+    b.asm.addiu(reg::T0, reg::ZERO, 2);
+    b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0 + 0x68); // nrOfModes = 2
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0 + 0x69); // modeCurOffs = 1
+    b.asm.addiu(reg::T0, reg::ZERO, 2);
+    b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0 + 0x6A); // nrOfActuators = 2
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0 + 0x6B); // numActComb = 1
+    b.asm.addiu(reg::T0, reg::ZERO, 6);
+    b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0 + 0x70); // state = PAD_STATE_STABLE (6)
+    b.asm.sb(reg::ZERO, reg::S0, OFF_PAD_DMA0 + 0x71); // reqState = PAD_RSTAT_COMPLETE (0)
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0 + 0x72); // ok = 1
+    b.asm.beq(reg::ZERO, reg::ZERO, poll_dma);
+    b.asm.nop();
+
+    // Disconnected slot template.
+    b.asm.bind(poll_disconn);
+    b.asm.addiu(reg::T0, reg::ZERO, 0xFF);
+    b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0);
+    b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0 + 2);
+    b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0 + 3);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x80);
+    for off in 4..8i16 {
+        b.asm.sb(reg::T0, reg::S0, OFF_PAD_DMA0 + off);
+    }
+    b.asm.lw(reg::T0, reg::S0, OFF_FRAME);
+    b.asm.nop();
+    b.asm.sw(reg::T0, reg::S0, OFF_PAD_DMA0 + 0x58); // frame
+    b.asm.sw(reg::ZERO, reg::S0, OFF_PAD_DMA0 + 0x60); // length = 0
+    b.asm.sb(reg::ZERO, reg::S0, OFF_PAD_DMA0 + 0x70); // state = PAD_STATE_DISCONN (0)
+    b.asm.sb(reg::ZERO, reg::S0, OFF_PAD_DMA0 + 0x71); // reqState = 0
+    b.asm.sb(reg::ZERO, reg::S0, OFF_PAD_DMA0 + 0x72); // ok = 0
+
+    // Mirror 128 bytes into second half (`OFF_PAD_DMA1`) with `frame + 1` and DMA 256 B to EE.
+    b.asm.bind(poll_dma);
+    b.asm.addiu(reg::T0, reg::S0, OFF_PAD_DMA0);
+    b.asm.addiu(reg::T1, reg::S0, OFF_PAD_DMA1);
+    b.asm.addiu(reg::T2, reg::ZERO, 32);
+    let cp_half = b.asm.here();
+    b.asm.lw(reg::T3, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 4);
+    b.asm.sw(reg::T3, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 4);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, cp_half);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::S0, OFF_PAD_DMA1 + 0x58);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.sw(reg::T0, reg::S0, OFF_PAD_DMA1 + 0x58);
+
+    b.asm.addiu(reg::T0, reg::S0, OFF_PAD_DMA0);
+    b.asm.sw(reg::T0, reg::S0, OFF_DMA_LIST);
+    b.asm.sw(reg::S2, reg::S0, OFF_DMA_LIST + 4); // ee_buf
+    b.asm.addiu(reg::T0, reg::ZERO, 256);
+    b.asm.sw(reg::T0, reg::S0, OFF_DMA_LIST + 8);
+    b.asm.sw(reg::ZERO, reg::S0, OFF_DMA_LIST + 12); // attr = 0 (keep EE SIF0 armed)
+    b.asm.addiu(reg::A0, reg::S0, OFF_DMA_LIST);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+
+    b.asm.bind(poll_ret);
+    b.asm.lw(reg::S0, reg::SP, 12);
+    b.asm.lw(reg::S1, reg::SP, 16);
+    b.asm.lw(reg::S2, reg::SP, 20);
+    b.asm.lw(reg::S3, reg::SP, 24);
+    b.asm.lw(reg::RA, reg::SP, 28);
+    b.asm.addiu(reg::SP, reg::SP, 32);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // PADMAN RPC handler: `$a0 = fno`, `$a1 = buf`, `$a2 = len`.
     b.asm.bind(lbl_rpc);
     b.asm.addiu(reg::SP, reg::SP, -64);
-    b.asm.sw(reg::S0, reg::SP, 52);
+    b.asm.sw(reg::S0, reg::SP, 48);
+    b.asm.sw(reg::S1, reg::SP, 52);
     b.asm.sw(reg::RA, reg::SP, 56);
     b.asm.mov(reg::S0, reg::A1); // buf
+    b.asm.lw(reg::S1, reg::ZERO, STATE_PAD_STATE_PTR);
+    b.asm.nop();
 
+    let rpc_libpad = b.asm.new_label();
+    let rpc_ret = b.asm.new_label();
+    b.asm.bne(reg::A0, reg::ZERO, rpc_libpad);
+    b.asm.nop();
+
+    // Legacy `fno == 0` direct 5-byte poll (`[recv1, reply_w0, reply_b4]` in `buf[0..12]`).
     b.asm.lw(reg::T0, reg::S0, 0); // port
     b.asm.nop();
     b.asm.andi(reg::T0, reg::T0, 1);
-
-    // Command buffer at SP+24: [0x01, 0x42, 0x00, 0x00, 0x00].
     b.asm.addiu(reg::T1, reg::ZERO, 0x01);
     b.asm.sb(reg::T1, reg::SP, 24);
     b.asm.addiu(reg::T1, reg::ZERO, 0x42);
@@ -344,8 +715,6 @@ pub fn build_padman_irx() -> Vec<u8> {
     b.asm.sb(reg::ZERO, reg::SP, 26);
     b.asm.sb(reg::ZERO, reg::SP, 27);
     b.asm.sb(reg::ZERO, reg::SP, 28);
-
-    // Provisional Sio2Transfer at SP+0: { port, len=5, in=SP+24, out=SP+32, recv1 }.
     b.asm.sw(reg::T0, reg::SP, 0);
     b.asm.addiu(reg::T1, reg::ZERO, 5);
     b.asm.sw(reg::T1, reg::SP, 4);
@@ -354,12 +723,9 @@ pub fn build_padman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T1, reg::SP, 32);
     b.asm.sw(reg::T1, reg::SP, 12);
     b.asm.sw(reg::ZERO, reg::SP, 16);
-
     b.asm.mov(reg::A0, reg::SP);
     b.jal_reloc(imp_sio_xfer);
     b.asm.nop();
-
-    // Write `[recv1, reply_w0, reply_b4]` into `buf[0..12]`.
     b.asm.lw(reg::T0, reg::SP, 16); // recv1
     b.asm.lw(reg::T1, reg::SP, 32); // reply bytes 0..3
     b.asm.lbu(reg::T2, reg::SP, 36); // reply byte 4
@@ -367,9 +733,98 @@ pub fn build_padman_irx() -> Vec<u8> {
     b.asm.sw(reg::T0, reg::S0, 0);
     b.asm.sw(reg::T1, reg::S0, 4);
     b.asm.sw(reg::T2, reg::S0, 8);
+    b.asm.beq(reg::ZERO, reg::ZERO, rpc_ret);
+    b.asm.nop();
 
+    // Standard `libpad` (`fno == 1`): command ID in `buf[0]`, result in `buf[12]`.
+    b.asm.bind(rpc_libpad);
+    b.asm.lw(reg::T0, reg::S0, 0); // cmd
+    b.asm.nop();
+    let try_close = b.asm.new_label();
+    let try_info = b.asm.new_label();
+    let rpc_ok1 = b.asm.new_label();
+
+    // 0x01 PadPortOpen(port=buf[4], slot=buf[8], ee_buf=buf[16])
+    b.asm.addiu(reg::T1, reg::ZERO, 0x01);
+    b.asm.bne(reg::T0, reg::T1, try_close);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::S0, 4); // port
+    b.asm.lw(reg::T3, reg::S0, 8); // slot
+    b.asm.lw(reg::T4, reg::S0, 16); // ee_buf
+    b.asm.nop();
+    b.asm.andi(reg::T2, reg::T2, 1);
+    b.asm.andi(reg::T3, reg::T3, 3);
+    b.asm.sll(reg::T2, reg::T2, 2);
+    b.asm.or(reg::T2, reg::T2, reg::T3); // idx = port*4 + slot
+    b.asm.sll(reg::T3, reg::T2, 2);
+    b.asm.addu(reg::T3, reg::S1, reg::T3);
+    b.asm.sw(reg::T4, reg::T3, OFF_EE_BUFS);
+    b.asm.mov(reg::A0, reg::T2);
+    b.jal_reloc(sub_poll_slot);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, rpc_ok1);
+    b.asm.nop();
+
+    // 0x00 PadPortClose(port=buf[4], slot=buf[8])
+    b.asm.bind(try_close);
+    b.asm.bne(reg::T0, reg::ZERO, try_info);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::S0, 4);
+    b.asm.lw(reg::T3, reg::S0, 8);
+    b.asm.nop();
+    b.asm.andi(reg::T2, reg::T2, 1);
+    b.asm.andi(reg::T3, reg::T3, 3);
+    b.asm.sll(reg::T2, reg::T2, 2);
+    b.asm.or(reg::T2, reg::T2, reg::T3);
+    b.asm.sll(reg::T3, reg::T2, 2);
+    b.asm.addu(reg::T3, reg::S1, reg::T3);
+    b.asm.sw(reg::ZERO, reg::T3, OFF_EE_BUFS);
+    b.asm.beq(reg::ZERO, reg::ZERO, rpc_ok1);
+    b.asm.nop();
+
+    // 0x05 PadInfoMode(port, slot, info_mode=buf[12], index=buf[16])
+    b.asm.bind(try_info);
+    b.asm.addiu(reg::T1, reg::ZERO, 0x05);
+    b.asm.bne(reg::T0, reg::T1, rpc_ok1);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::S0, 12); // info_mode
+    b.asm.nop();
+    b.asm.mov(reg::T3, reg::ZERO);
+    let im_chk3 = b.asm.new_label();
+    let im_chk4 = b.asm.new_label();
+    let im_done = b.asm.new_label();
+    b.asm.addiu(reg::T1, reg::ZERO, 1);
+    b.asm.bne(reg::T2, reg::T1, im_chk3);
+    b.asm.nop();
+    b.asm.addiu(reg::T3, reg::ZERO, 7); // DualShock 2 mode ID
+    b.asm.beq(reg::ZERO, reg::ZERO, im_done);
+    b.asm.nop();
+    b.asm.bind(im_chk3);
+    b.asm.addiu(reg::T1, reg::ZERO, 3);
+    b.asm.bne(reg::T2, reg::T1, im_chk4);
+    b.asm.nop();
+    b.asm.addiu(reg::T3, reg::ZERO, 1); // cur exoffs = 1
+    b.asm.beq(reg::ZERO, reg::ZERO, im_done);
+    b.asm.nop();
+    b.asm.bind(im_chk4);
+    b.asm.addiu(reg::T1, reg::ZERO, 4);
+    b.asm.bne(reg::T2, reg::T1, im_done);
+    b.asm.nop();
+    b.asm.addiu(reg::T3, reg::ZERO, 2); // 2 modes (digital, analog)
+    b.asm.bind(im_done);
+    b.asm.sw(reg::T3, reg::S0, 12);
+    b.asm.beq(reg::ZERO, reg::ZERO, rpc_ret);
+    b.asm.nop();
+
+    // Default (`0x12` PadInit, `0x02` PadEnd, actuator/mode setters): return 1 at `buf[12]`.
+    b.asm.bind(rpc_ok1);
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::S0, 12);
+
+    b.asm.bind(rpc_ret);
     b.asm.mov(reg::V0, reg::S0);
-    b.asm.lw(reg::S0, reg::SP, 52);
+    b.asm.lw(reg::S0, reg::SP, 48);
+    b.asm.lw(reg::S1, reg::SP, 52);
     b.asm.lw(reg::RA, reg::SP, 56);
     b.asm.addiu(reg::SP, reg::SP, 64);
     b.asm.jr(reg::RA);

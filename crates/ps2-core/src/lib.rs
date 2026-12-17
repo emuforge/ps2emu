@@ -5989,4 +5989,166 @@ mod tests {
         assert_eq!(m_nodisc.read32(out_mod, m_nodisc.now).0 as i32, -203);
         assert_eq!(m_nodisc.read32(out_entry, m_nodisc.now).0, 0);
     }
+
+    #[test]
+    fn padman_libpad_vblank_dma_delivers_live_dualshock2_state() {
+        use ps2_bios::mips::{Assembler, reg};
+        use ps2_bios::sif_rpc::{
+            SID_LOADFILE, SID_PADMAN_0, SifDmaTransfer, SifRpcBindPkt, SifRpcCallPkt,
+            encode_init_pkt,
+        };
+        use ps2_sio2::pad::buttons as pad_buttons;
+
+        let bios = ps2_bios::build();
+        let mut m = Machine::new(PowerOn::default(), false);
+        m.sio2 = ps2_sio2::Sio2::with_default_devices();
+        m.sio2.pads[0].input.buttons = !pad_buttons::CROSS;
+        m.sio2.pads[0].input.lx = 0x22;
+        m.sio2.pads[0].input.pressures[6] = 0xE0; // Cross pressure
+
+        let boot = m.run_until_pc(bios.ee_kernel.launcher_wait_addr, 3, Some(15_000_000));
+        assert_eq!(boot.stop, StopReason::ReachedPc);
+
+        let iop_recv = m.read32(0x1000_F210, m.now).0;
+        let ee_rx_rend = 0x0021_0000u32;
+        let ee_pad_buf = 0x0024_0000u32;
+        let ee_reply = 0x0024_1000u32;
+        let entry = 0x0010_0000u32;
+        let mut cursor = 0x0020_0000u32;
+        let alloc = |ram: &mut [u8], cur: &mut u32, data: &[u8]| -> u32 {
+            let addr = *cur;
+            ram[addr as usize..addr as usize + data.len()].copy_from_slice(data);
+            *cur = (*cur + data.len() as u32 + 15) & !15;
+            addr
+        };
+        let pkt_init = alloc(&mut m.bus.ram, &mut cursor, &encode_init_pkt(0, ee_rx_rend));
+        let sdd_init = alloc(
+            &mut m.bus.ram,
+            &mut cursor,
+            &SifDmaTransfer { src: pkt_init, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+        );
+        let mut p = Assembler::new(entry);
+        emit_ee_sif_send_and_wait(&mut p, sdd_init, 1);
+        p.li32(reg::T0, 2_000);
+        let d0 = p.here();
+        p.addiu(reg::T0, reg::T0, -1);
+        p.bne(reg::T0, reg::ZERO, d0);
+        p.nop();
+
+        let emit_bind = |p: &mut Assembler, ram: &mut [u8], cur: &mut u32, sid: u32| {
+            let pkt = alloc(
+                ram,
+                cur,
+                &SifRpcBindPkt { rec_id: 1, pkt_addr: 0, rpc_id: 1, client: 0x0018_0000, sid }
+                    .to_bytes(),
+            );
+            let sdd = alloc(
+                ram,
+                cur,
+                &SifDmaTransfer { src: pkt, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+            );
+            emit_ee_sif_rpc_roundtrip(p, sdd, 1);
+            p.li32(reg::T0, ee_rx_rend | 0x2000_0000);
+            p.lw(reg::S0, reg::T0, 36); // server
+            p.lw(reg::S1, reg::T0, 40); // buff
+        };
+        let emit_call = |p: &mut Assembler,
+                         ram: &mut [u8],
+                         cur: &mut u32,
+                         fno: u32,
+                         payload: &[u8],
+                         dst: u32,
+                         recv_size: u32| {
+            let sz = (payload.len() + 15) & !15;
+            let mut padded = vec![0u8; sz];
+            padded[..payload.len()].copy_from_slice(payload);
+            let pay = alloc(ram, cur, &padded);
+            let pkt = alloc(
+                ram,
+                cur,
+                &SifRpcCallPkt {
+                    rec_id: 2,
+                    pkt_addr: 0,
+                    rpc_id: 2,
+                    client: 0x0018_0000,
+                    rpc_number: fno,
+                    send_size: sz as u32,
+                    receive: dst,
+                    recv_size,
+                    rmode: 0,
+                    server: 0,
+                }
+                .to_bytes(),
+            );
+            let mut sdd_bytes = [0u8; 32];
+            sdd_bytes[0..16].copy_from_slice(
+                &SifDmaTransfer { src: pay, dest: 0, size: sz as u32, attr: 0 }.to_bytes(),
+            );
+            sdd_bytes[16..32].copy_from_slice(
+                &SifDmaTransfer { src: pkt, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+            );
+            let sdd = alloc(ram, cur, &sdd_bytes);
+            p.li32(reg::T2, pkt | 0x2000_0000);
+            p.sw(reg::S0, reg::T2, 52);
+            p.li32(reg::T2, sdd | 0x2000_0000);
+            p.sw(reg::S1, reg::T2, 4);
+            emit_ee_sif_rpc_roundtrip(p, sdd, 2);
+        };
+
+        // Load SIO2MAN and PADMAN, then call PadInit (0x12) and PadPortOpen (0x01).
+        emit_bind(&mut p, &mut m.bus.ram, &mut cursor, SID_LOADFILE);
+        emit_call(&mut p, &mut m.bus.ram, &mut cursor, 0, b"rom0:SIO2MAN\0", ee_reply, 16);
+        emit_call(&mut p, &mut m.bus.ram, &mut cursor, 0, b"rom0:PADMAN\0", ee_reply, 16);
+        emit_bind(&mut p, &mut m.bus.ram, &mut cursor, SID_PADMAN_0);
+        let mut init_req = [0u8; 128];
+        init_req[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        emit_call(&mut p, &mut m.bus.ram, &mut cursor, 1, &init_req, ee_reply, 128);
+        let mut open_req = [0u8; 128];
+        open_req[0..4].copy_from_slice(&0x01u32.to_le_bytes()); // PadPortOpen
+        open_req[16..20].copy_from_slice(&ee_pad_buf.to_le_bytes());
+        emit_call(&mut p, &mut m.bus.ram, &mut cursor, 1, &open_req, ee_reply + 0x100, 128);
+        // Re-arm EE SIF0 destination chain (`78h`) so IOP VBlankStart polls land in `ee_pad_buf`.
+        p.addiu(reg::V1, reg::ZERO, 0x78);
+        p.syscall();
+        let spin = p.here();
+        p.beq(reg::ZERO, reg::ZERO, spin);
+        p.nop();
+        let prog = p.finish();
+        m.bus.ram[entry as usize..entry as usize + prog.len()].copy_from_slice(&prog);
+        m.ee.pc = entry;
+        m.ee.next_pc = entry + 4;
+        m.ee.gpr[29].set_lo_u64(0x01FF_FF00);
+
+        // Run 2 full frames so IOP VBlankStart polls update the dual-buffered EE pad DMA struct.
+        let _ = m.run_headless_with_options(RunOptions { max_frames: 2, ..RunOptions::default() });
+
+        let init_ret = m.read32(ee_reply + 12, m.now).0;
+        let open_ret = m.read32(ee_reply + 0x10C, m.now).0;
+        let w0 = m.read32(ee_reply, m.now).0;
+        assert_eq!(
+            init_ret,
+            1,
+            "PadInit must return 1 at +12 (pc=0x{:08X}, w0=0x{w0:08X}, s0=0x{:08X}, s1=0x{:08X})",
+            m.ee.pc,
+            m.ee.gpr[16].lo_u32(),
+            m.ee.gpr[17].lo_u32(),
+        );
+        assert_eq!(open_ret, 1, "PadPortOpen must return 1 at +12");
+        let buf = &m.bus.ram[ee_pad_buf as usize..ee_pad_buf as usize + 256];
+        assert_eq!(buf[0], 0, "data status ok must be 0");
+        assert_eq!(buf[1], 0x79, "DualShock 2 analog+pressure mode must be 0x79");
+        assert_eq!(u16::from_le_bytes([buf[2], buf[3]]), !pad_buttons::CROSS);
+        assert_eq!(buf[6], 0x22, "left stick X must reflect live DualShock 2 input");
+        assert_eq!(buf[14], 0xE0, "Cross pressure byte must reflect live DualShock 2 input");
+        assert_eq!(u32::from_le_bytes(buf[0x60..0x64].try_into().unwrap()), 32, "length at +0x60");
+        assert_eq!(buf[0x64], 3, "model must be DualShock 2 (3)");
+        assert_eq!(buf[0x65], 0x79, "modeCurId must be 0x79");
+        assert_eq!(buf[0x70], 6, "state must be PAD_STATE_STABLE (6)");
+        assert_eq!(buf[0x71], 0, "reqState must be PAD_RSTAT_COMPLETE (0)");
+        assert_eq!(buf[0x72], 1, "ok flag must be 1");
+        let frame0 = u32::from_le_bytes(buf[0x58..0x5C].try_into().unwrap());
+        let frame1 = u32::from_le_bytes(buf[0xD8..0xDC].try_into().unwrap());
+        assert!(frame0 >= 2, "VBlank polling must advance frame counter (got {frame0})");
+        assert_eq!(frame1, frame0 + 1, "second DMA half must carry frame + 1 at +0xD8");
+    }
 }

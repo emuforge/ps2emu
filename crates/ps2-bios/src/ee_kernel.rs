@@ -124,6 +124,8 @@ const EE_ARGV_STAGE_MAX: u32 = 0x2000;
 const EE_DEFAULT_MAIN_SP: u32 = 0x01FF_0000;
 
 // EE hardware register addresses (KSEG1 uncached; `ps2tek`, "I/O Maps").
+const EE_T3_COUNT: u32 = 0xB000_1800;
+const EE_T3_MODE: u32 = 0xB000_1810;
 const EE_D_CTRL: u32 = 0xB000_E000;
 const EE_D_STAT: u32 = 0xB000_E010;
 const EE_D5_CHCR: u32 = 0xB000_C000;
@@ -498,6 +500,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.sw(reg::T2, reg::T0, 0);
     a.bind(t3_mask_set);
 
+    // Start EE Timer 3 (`T3_COUNT = 0`, `T3_MODE = 0x0083`: HBLANK clock + CUE)
+    // as the BIOS alarm and H-blank timebase (`ps2tek`, "EE Timers").
+    a.li32(reg::T0, EE_T3_COUNT);
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.li32(reg::T0, EE_T3_MODE);
+    a.addiu(reg::T1, reg::ZERO, 0x0083);
+    a.sw(reg::T1, reg::T0, 0);
+
     // Populate the 256-entry syscall table at `EE_SYSCALL_TABLE_ADDR` via a
     // subroutine emitted once all handler labels are bound.
     let lbl_init_table = a.new_label();
@@ -658,6 +668,9 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let irq_after_vsync = a.new_label();
     // Fast early `73h` VSync pointer update using only `$k0`/`$k1` so `GS_CSR`
     // is captured as early as possible on `VBlankStart` (`ps2tek`, 73h).
+    // One-shot: clear both kernel pointers after delivering the VSync flag so
+    // callers like `sceGsSyncV` that pass stack-allocated pointers do not get
+    // later stack frames overwritten on subsequent VBlanks.
     a.li32(reg::K0, EE_INTC_STAT);
     a.lw(reg::K1, reg::K0, 0);
     a.li32(reg::K0, EE_INTC_MASK);
@@ -670,15 +683,17 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.lw(reg::K1, reg::K0, DATA_VSYNC_FLAG_PTR);
     a.beq(reg::K1, reg::ZERO, irq_after_vsync);
     a.nop();
+    a.sw(reg::ZERO, reg::K0, DATA_VSYNC_FLAG_PTR);
     a.addiu(reg::K0, reg::ZERO, 1);
     a.sw(reg::K0, reg::K1, 0);
     a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
     a.lw(reg::K1, reg::K0, DATA_VSYNC_CSR_PTR);
+    a.sw(reg::ZERO, reg::K0, DATA_VSYNC_CSR_PTR);
     a.beq(reg::K1, reg::ZERO, irq_after_vsync);
     a.nop();
     a.li32(reg::K0, EE_GS_CSR);
-    a.lw(reg::K0, reg::K0, 0);
-    a.sw(reg::K0, reg::K1, 0);
+    a.ld(reg::K0, reg::K0, 0);
+    a.sd(reg::K0, reg::K1, 0);
     a.bind(irq_after_vsync);
 
     // Save full 128-bit context into `EE_IRQ_FRAME_ADDR` (user stack untouched).
@@ -1555,6 +1570,10 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         (0x15, lbl_sys_15),
         (0x16, lbl_sys_16),
         (0x17, lbl_sys_17),
+        (0x1A, lbl_sys_14),
+        (0x1B, lbl_sys_15),
+        (0x1C, lbl_sys_16),
+        (0x1D, lbl_sys_17),
         (0x20, s3.sys_20),
         (0x21, s3.sys_21),
         (0x22, s3.sys_22),
