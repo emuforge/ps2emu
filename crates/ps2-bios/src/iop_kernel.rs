@@ -41,7 +41,7 @@ use crate::mips::{Label, cop0, reg};
 use crate::sif_rpc::{
     SID_FILEIO_80000001, SID_FILEIO_80000003, SID_LOADFILE, SIF_CMD_CHANGE_SADDR, SIF_CMD_INIT,
     SIF_CMD_RESET, SIF_CMD_RPC_BIND, SIF_CMD_RPC_CALL, SIF_CMD_RPC_END, SIF_CMD_RPC_OTHER_DATA,
-    SIF_CMD_SET_SREG,
+    SIF_CMD_SET_SREG, SIF_DMA_ERT, SIF_DMA_INT_O,
 };
 
 /// Builds a padded export slice of length `max_idx + 1` with `Some(lbl)` at
@@ -2455,8 +2455,10 @@ pub fn build_sifman_irx() -> Vec<u8> {
 
     // 07h sceSifSetDma($a0 = SifDmaTransfer*, $a1 = len):
     // Transfers `len` packets from IOP RAM to EE RAM over real IOP DMA ch 9 (SIF0).
-    // Earlier descriptors send EE dest-chain `cnt` tags (ID=0) so EE ch 5 stays
-    // armed; the final descriptor sends `end | irq` (ID=7, bit 31=1).
+    // Descriptors with `attr & (SIF_DMA_INT_O | SIF_DMA_ERT)` emit an EE
+    // dest-chain `end | irq` tag (ID=7, bit 31=1); descriptors with `attr == 0`
+    // (such as `CDVDFSV` `sceCdRead` sector DMAs) emit `cnt` (ID=0) so EE ch 5
+    // stays continuously armed until the final SIFCMD/REND packet arrives.
     b.asm.bind(lbl_set_dma);
     let sd_zero = b.asm.new_label();
     b.asm.blez(reg::A1, sd_zero);
@@ -2477,6 +2479,7 @@ pub fn build_sifman_irx() -> Vec<u8> {
     b.asm.lw(reg::T2, reg::T0, 0); // src (IOP RAM)
     b.asm.lw(reg::T3, reg::T0, 4); // dest (EE RAM)
     b.asm.lw(reg::T4, reg::T0, 8); // size
+    b.asm.lw(reg::T7, reg::T0, 12); // attr
     b.asm.nop();
     b.asm.li32(reg::T5, 0x001F_FFFF);
     b.asm.and(reg::T2, reg::T2, reg::T5);
@@ -2487,13 +2490,14 @@ pub fn build_sifman_irx() -> Vec<u8> {
     b.asm.sll(reg::T5, reg::T4, 2); // words = qwc * 4
 
     // Build EE destination DMAtag quadword at `STATE_SIF0_TAG_BUF + 16`.
-    b.asm.addiu(reg::T6, reg::ZERO, 1);
-    let not_last = b.asm.new_label();
-    b.asm.bne(reg::T1, reg::T6, not_last);
+    // Only set `ID = 7 (end) | IRQ = 1` when `attr & (SIF_DMA_INT_O | SIF_DMA_ERT)` is set.
+    b.asm.andi(reg::T6, reg::T7, (SIF_DMA_INT_O | SIF_DMA_ERT) as u16);
+    let not_end = b.asm.new_label();
+    b.asm.beq(reg::T6, reg::ZERO, not_end);
     b.asm.nop();
     b.asm.lui(reg::T6, 0xF000); // ID=7 (end) | IRQ=1
     b.asm.or(reg::T4, reg::T4, reg::T6);
-    b.asm.bind(not_last);
+    b.asm.bind(not_end);
     b.asm.sw(reg::T4, reg::ZERO, STATE_SIF0_TAG_BUF + 16);
     b.asm.sw(reg::T3, reg::ZERO, STATE_SIF0_TAG_BUF + 20);
     b.asm.sw(reg::ZERO, reg::ZERO, STATE_SIF0_TAG_BUF + 24);
@@ -2765,7 +2769,8 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::A1, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.asm.sw(reg::T1, reg::ZERO, STATE_SIFCMD_DMA_LIST + 4);
     b.asm.sw(reg::A2, reg::ZERO, STATE_SIFCMD_DMA_LIST + 8);
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
+    b.asm.addiu(reg::T2, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
+    b.asm.sw(reg::T2, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
     b.asm.addiu(reg::A0, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
@@ -2851,7 +2856,8 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::T9, reg::ZERO, STATE_SIFCMD_DMA_LIST + 4);
     b.asm.addiu(reg::T4, reg::ZERO, 48);
     b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 8);
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
+    b.asm.addiu(reg::T4, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
+    b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
     b.asm.addiu(reg::A0, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
@@ -3017,7 +3023,8 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::T9, reg::ZERO, STATE_SIFCMD_DMA_LIST + 4);
     b.asm.addiu(reg::T4, reg::ZERO, 32);
     b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 8);
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
+    b.asm.addiu(reg::T4, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
+    b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
     b.asm.addiu(reg::A0, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
@@ -3148,7 +3155,8 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::T9, reg::ZERO, STATE_SIFCMD_DMA_LIST + 4);
     b.asm.addiu(reg::T4, reg::ZERO, 48);
     b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 8);
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
+    b.asm.addiu(reg::T4, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
+    b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
     b.asm.addiu(reg::A0, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
@@ -3243,7 +3251,8 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::T9, reg::ZERO, STATE_SIFCMD_DMA_LIST + 20);
     b.asm.addiu(reg::T4, reg::ZERO, 48);
     b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 24);
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_SIFCMD_DMA_LIST + 28);
+    b.asm.addiu(reg::T4, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
+    b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 28);
     b.asm.addiu(reg::A0, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.asm.addiu(reg::A1, reg::ZERO, 2);
     b.jal_reloc(imp_sif_set_dma);
@@ -3256,7 +3265,8 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::T9, reg::ZERO, STATE_SIFCMD_DMA_LIST + 4);
     b.asm.addiu(reg::T4, reg::ZERO, 48);
     b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 8);
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
+    b.asm.addiu(reg::T4, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
+    b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
     b.asm.addiu(reg::A0, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
@@ -3291,7 +3301,8 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::T9, reg::ZERO, STATE_SIFCMD_DMA_LIST + 20);
     b.asm.addiu(reg::T7, reg::ZERO, 48);
     b.asm.sw(reg::T7, reg::ZERO, STATE_SIFCMD_DMA_LIST + 24);
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_SIFCMD_DMA_LIST + 28);
+    b.asm.addiu(reg::T7, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
+    b.asm.sw(reg::T7, reg::ZERO, STATE_SIFCMD_DMA_LIST + 28);
     b.asm.addiu(reg::A0, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.asm.addiu(reg::A1, reg::ZERO, 2);
     b.jal_reloc(imp_sif_set_dma);

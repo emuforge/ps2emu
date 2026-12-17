@@ -1716,21 +1716,67 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 80000597h CdSearchFile RPC: `{ sceCdlFILE (+0..32), result (+32), path[256] (+36) }`.
+    // 80000597h CdSearchFile RPC:
+    // - Retail 300-byte (`0x12C`) wire (`send_size >= 296`): `{ sceCdlFILE[36] (+0),
+    //   path[256] (+36), ee_dest (+292), layer (+296) }`, `recv_size = 4`: DMAs
+    //   the 36-byte `sceCdlFILE` to `ee_dest` via `SIFMAN 07h` (`attr = 0`) and
+    //   returns `found` (`1` or `0`) at `buf+0`.
+    // - Short test wire (`send_size < 296`): fills `sceCdlFILE` at `buf+0..32`
+    //   and writes `found` at `buf+32`.
     b.asm.bind(lbl_rpc_search);
-    b.asm.addiu(reg::SP, reg::SP, -16);
-    b.asm.sw(reg::S0, reg::SP, 0);
-    b.asm.sw(reg::RA, reg::SP, 4);
-    b.asm.mov(reg::S0, reg::A1);
+    b.asm.addiu(reg::SP, reg::SP, -40);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::S1, reg::SP, 20);
+    b.asm.sw(reg::S2, reg::SP, 24);
+    b.asm.sw(reg::RA, reg::SP, 28);
+    b.asm.mov(reg::S0, reg::A1); // buf
+    b.asm.mov(reg::S1, reg::A2); // send_size
     b.asm.mov(reg::A0, reg::S0); // fp_out at +0
     b.asm.addiu(reg::A1, reg::S0, 36); // path at +0x24
     b.jal_reloc(imp_cd_search);
     b.asm.nop();
-    b.asm.sw(reg::V0, reg::S0, 32); // status at +0x20 (1 found, 0 not found)
+    b.asm.mov(reg::S2, reg::V0); // found (1 / 0)
+
+    let srch_short = b.asm.new_label();
+    let srch_done = b.asm.new_label();
+    let srch_no_dma = b.asm.new_label();
+    b.asm.sltiu(reg::T0, reg::S1, 296);
+    b.asm.bne(reg::T0, reg::ZERO, srch_short);
+    b.asm.nop();
+
+    // Retail 300-byte packet: clear pad word at +32, DMA 36 bytes to `ee_dest`
+    // (`buf+292`) if found and non-null, then write `found` at `buf+0`.
+    b.asm.sw(reg::ZERO, reg::S0, 32);
+    b.asm.beq(reg::S2, reg::ZERO, srch_no_dma);
+    b.asm.nop();
+    b.asm.lw(reg::T1, reg::S0, 292); // ee_dest (+0x124)
+    b.asm.nop();
+    b.asm.beq(reg::T1, reg::ZERO, srch_no_dma);
+    b.asm.nop();
+    b.asm.sw(reg::S0, reg::SP, 0);
+    b.asm.sw(reg::T1, reg::SP, 4);
+    b.asm.addiu(reg::T0, reg::ZERO, 36);
+    b.asm.sw(reg::T0, reg::SP, 8);
+    b.asm.sw(reg::ZERO, reg::SP, 12); // attr = 0 (cnt, keep EE D5 armed)
+    b.asm.mov(reg::A0, reg::SP);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+    b.asm.bind(srch_no_dma);
+    b.asm.sw(reg::S2, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, srch_done);
+    b.asm.nop();
+
+    b.asm.bind(srch_short);
+    b.asm.sw(reg::S2, reg::S0, 32);
+
+    b.asm.bind(srch_done);
     b.asm.mov(reg::V0, reg::S0);
-    b.asm.lw(reg::S0, reg::SP, 0);
-    b.asm.lw(reg::RA, reg::SP, 4);
-    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::S1, reg::SP, 20);
+    b.asm.lw(reg::S2, reg::SP, 24);
+    b.asm.lw(reg::RA, reg::SP, 28);
+    b.asm.addiu(reg::SP, reg::SP, 40);
     b.asm.jr(reg::RA);
     b.asm.nop();
 

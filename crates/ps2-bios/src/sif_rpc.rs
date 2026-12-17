@@ -99,6 +99,13 @@ impl SifCmdHeader {
     }
 }
 
+/// `SifDmaTransfer::attr` bit: raise destination-side interrupt (`INT_O`) and
+/// terminate the peer receive DMA chain (`END | IRQ`).
+pub const SIF_DMA_INT_O: u32 = 0x04;
+/// `SifDmaTransfer::attr` bit: end-of-receive-tag (`ERT`, sets `END | IRQ` on
+/// the EE destination DMAtag).
+pub const SIF_DMA_ERT: u32 = 0x40;
+
 /// 16-byte `SifDmaTransfer` descriptor passed to EE syscall `77h` and IOP
 /// `SIFMAN` export `07h` (`ps2tek`, "SIF RPC Structs and Definitions").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
