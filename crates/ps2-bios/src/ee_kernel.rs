@@ -104,7 +104,6 @@ const EE_SIF_MSCOM: u32 = 0xB000_F200;
 const EE_SIF_SMCOM: u32 = 0xB000_F210;
 const EE_SIF_MSFLG: u32 = 0xB000_F220;
 const EE_SIF_SMFLG: u32 = 0xB000_F230;
-const EE_SIF_CTRL: u32 = 0xB000_F240;
 const EE_GS_SMODE2: u32 = 0xB200_0020;
 const EE_GS_CSR: u32 = 0xB200_1000;
 const EE_GS_IMR: u32 = 0xB200_1010;
@@ -320,6 +319,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let lbl_sys_4a = a.new_label();
     let lbl_sys_4b = a.new_label();
     let lbl_sys_64 = a.new_label();
+    let lbl_sys_6b = a.new_label();
     let lbl_sys_70 = a.new_label();
     let lbl_sys_71 = a.new_label();
     let lbl_sys_73 = a.new_label();
@@ -443,10 +443,20 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     emit_stage3_boot_init(&mut a);
 
     // Enable EE DMAC master bit (`D_CTRL.DMAE = 1`) so SIF0/SIF1 transfers work
-    // immediately after boot (`ps2tek`, "DMAC I/O").
+    // immediately after boot (`ps2tek`, "DMAC I/O"), and unmask `INTC_MASK` bit 12
+    // (`Timer3`, kernel alarm timer; write-1-to-toggle).
     a.li32(reg::T0, EE_D_CTRL);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, 0);
+    let t3_mask_set = a.new_label();
+    a.li32(reg::T0, EE_INTC_MASK);
+    a.lw(reg::T1, reg::T0, 0);
+    a.andi(reg::T2, reg::T1, 1 << 12);
+    a.bne(reg::T2, reg::ZERO, t3_mask_set);
+    a.nop();
+    a.addiu(reg::T2, reg::ZERO, 1 << 12);
+    a.sw(reg::T2, reg::T0, 0);
+    a.bind(t3_mask_set);
 
     // Populate the 256-entry syscall table at `EE_SYSCALL_TABLE_ADDR` via a
     // subroutine emitted once all handler labels are bound.
@@ -469,7 +479,15 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.beq(reg::T4, reg::ZERO, wait_iop);
     a.nop();
 
-    // 3. Signal EE SIFCMD ready (`MSFLG |= 0x20000`) and mark boot complete.
+    // 3. Mirror IOP's `SMCOM` receive buffer into software `SREG[0]`
+    // (`0x8000_0000`) so `SifGetReg(0x8000_0000)` returns it immediately after
+    // boot (matching the real BIOS boundary observation), then signal EE SIFCMD
+    // ready (`MSFLG |= 0x20000`) and mark boot complete.
+    a.li32(reg::T2, EE_SIF_SMCOM);
+    a.lw(reg::T3, reg::T2, 0);
+    a.li32(reg::T2, EE_SIF_SREG_ADDR);
+    a.sw(reg::T3, reg::T2, 0);
+
     a.li32(reg::T1, 0x0002_0000);
     a.sw(reg::T1, reg::T0, 0);
     a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
@@ -659,6 +677,28 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // W1C acknowledge bit `$s1` in `INTC_STAT`.
     a.li32(reg::T1, EE_INTC_STAT);
     a.sw(reg::T0, reg::T1, 0);
+    // Check patched kernel INTC handler slot at `EE_SYSCALL_TABLE_ADDR + (0x120 + cause) * 4`
+    // (used by Sony's alarm patch, which calls `SetSyscall(0x12C, handler)` for Timer 3).
+    let int0_no_patch = a.new_label();
+    a.addiu(reg::T0, reg::S1, 0x120);
+    a.sll(reg::T0, reg::T0, 2);
+    a.li32(reg::T1, EE_SYSCALL_TABLE_ADDR);
+    a.addu(reg::T0, reg::T1, reg::T0);
+    a.lw(reg::T9, reg::T0, 0);
+    a.beq(reg::T9, reg::ZERO, int0_no_patch);
+    a.nop();
+    a.mov(reg::A0, reg::S1);
+    a.mov(reg::A1, reg::ZERO);
+    a.mov(reg::A2, reg::T9);
+    a.addiu(reg::SP, reg::SP, -32);
+    a.sw(reg::S0, reg::SP, 16);
+    a.sw(reg::S1, reg::SP, 20);
+    a.jalr(reg::RA, reg::T9);
+    a.nop();
+    a.lw(reg::S0, reg::SP, 16);
+    a.lw(reg::S1, reg::SP, 20);
+    a.addiu(reg::SP, reg::SP, 32);
+    a.bind(int0_no_patch);
     // Walk handler chain at `EE_INTC_HEADS_ADDR[$s1]`.
     a.sll(reg::T0, reg::S1, 2);
     a.li32(reg::T1, EE_INTC_HEADS_ADDR);
@@ -1274,6 +1314,19 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jr(reg::RA);
     a.nop();
 
+    // Syscall `6Bh` (`SifStopDma()` -> 0): stops EE DMAC ch 5 (SIF0) by
+    // clearing `D5_CHCR` (`1000_C000h`) and `D5_QWC` (`1000_C020h`).
+    // Confirmed by `forge-firmware::compare` boundary observation (`1000C000`,
+    // `1000C020` written; `v0 = 0`).
+    a.bind(lbl_sys_6b);
+    a.li32(reg::T0, EE_D5_CHCR);
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.li32(reg::T0, EE_D5_QWC);
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.mov(reg::V0, reg::ZERO);
+    a.jr(reg::RA);
+    a.nop();
+
     // Syscall `78h` (Arm SIF0 destination chain: `D5_QWC = 0`, `D5_CHCR = 184h`;
     // `ps2tek`, "BIOS EE Syscalls" 78h, "SIF DMA").
     a.bind(lbl_sys_78);
@@ -1286,94 +1339,81 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jr(reg::RA);
     a.nop();
 
-    // Syscall `79h` (`SifSetReg($a0 = reg, $a1 = val) -> 0`): writes SIF
-    // hardware registers `0x8000_0000..=0x8000_0004` or software SREG slots
-    // `0..32` (`EE_SIF_SREG_ADDR`).
-    // Not known: `0x8000_0001`/`0x8000_0003`/`0x8000_0004` and exact `79h`
-    // return value will be confirmed if any test invokes them.
+    // Syscall `79h` (`SifSetReg($a0 = reg, $a1 = val) -> u32`):
+    // Confirmed by `forge-firmware::compare` boundary observation:
+    // - `1` (`SIF_REG_MAINADDR`): writes `MSCOM` (`1000_F200h`), returns readback
+    // - `2` (`SIF_REG_SUBADDR`): read-only from EE (no port write, returns 0)
+    // - `3` (`SIF_REG_MSFLAG`): writes `MSFLG` (`1000_F220h`), returns readback
+    // - `4` (`SIF_REG_SMFLAG`): writes `SMFLG` (`1000_F230h`, W1C), returns readback
+    // - `0x8000_0000..=0x8000_001F`: writes software `SREG[0..32]` (`EE_SIF_SREG_ADDR`)
     a.bind(lbl_sys_79);
     a.sll(reg::T1, reg::A0, 0);
-    let s79_chk1 = a.new_label();
-    let s79_chk2 = a.new_label();
     let s79_chk3 = a.new_label();
     let s79_chk4 = a.new_label();
     let s79_sreg = a.new_label();
-    let s79_done = a.new_label();
-    a.li32(reg::T0, 0x8000_0000);
-    a.bne(reg::T1, reg::T0, s79_chk1);
-    a.nop();
-    a.li32(reg::T0, EE_SIF_SMCOM);
-    a.sw(reg::A1, reg::T0, 0);
-    a.beq(reg::ZERO, reg::ZERO, s79_done);
-    a.nop();
-    a.bind(s79_chk1);
-    a.li32(reg::T0, 0x8000_0001);
-    a.bne(reg::T1, reg::T0, s79_chk2);
+    let s79_zero = a.new_label();
+    a.addiu(reg::T0, reg::ZERO, 1);
+    a.bne(reg::T1, reg::T0, s79_chk3);
     a.nop();
     a.li32(reg::T0, EE_SIF_MSCOM);
     a.sw(reg::A1, reg::T0, 0);
-    a.beq(reg::ZERO, reg::ZERO, s79_done);
-    a.nop();
-    a.bind(s79_chk2);
-    a.li32(reg::T0, 0x8000_0002);
-    a.bne(reg::T1, reg::T0, s79_chk3);
-    a.nop();
-    a.li32(reg::T0, EE_SIF_SMFLG);
-    a.sw(reg::A1, reg::T0, 0);
-    a.beq(reg::ZERO, reg::ZERO, s79_done);
+    a.lw(reg::V0, reg::T0, 0);
+    a.jr(reg::RA);
     a.nop();
     a.bind(s79_chk3);
-    a.li32(reg::T0, 0x8000_0003);
+    a.addiu(reg::T0, reg::ZERO, 3);
     a.bne(reg::T1, reg::T0, s79_chk4);
     a.nop();
     a.li32(reg::T0, EE_SIF_MSFLG);
     a.sw(reg::A1, reg::T0, 0);
-    a.beq(reg::ZERO, reg::ZERO, s79_done);
+    a.lw(reg::V0, reg::T0, 0);
+    a.jr(reg::RA);
     a.nop();
     a.bind(s79_chk4);
-    a.li32(reg::T0, 0x8000_0004);
+    a.addiu(reg::T0, reg::ZERO, 4);
     a.bne(reg::T1, reg::T0, s79_sreg);
     a.nop();
-    a.li32(reg::T0, EE_SIF_CTRL);
+    a.li32(reg::T0, EE_SIF_SMFLG);
     a.sw(reg::A1, reg::T0, 0);
-    a.beq(reg::ZERO, reg::ZERO, s79_done);
+    a.lw(reg::V0, reg::T0, 0);
+    a.jr(reg::RA);
     a.nop();
     a.bind(s79_sreg);
+    // Bit 31 set (`0x8000_0000..=0x8000_001F`) selects software SREG[0..32].
+    a.bgez(reg::T1, s79_zero);
+    a.nop();
+    a.li32(reg::T0, 0x7FFF_FFFF);
+    a.and(reg::T1, reg::T1, reg::T0);
     a.sltiu(reg::T0, reg::T1, 32);
-    a.beq(reg::T0, reg::ZERO, s79_done);
+    a.beq(reg::T0, reg::ZERO, s79_zero);
     a.nop();
     a.sll(reg::T0, reg::T1, 2);
     a.li32(reg::T2, EE_SIF_SREG_ADDR);
     a.addu(reg::T2, reg::T2, reg::T0);
     a.sw(reg::A1, reg::T2, 0);
-    a.bind(s79_done);
+    a.mov(reg::V0, reg::A1);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(s79_zero);
     a.mov(reg::V0, reg::ZERO);
     a.jr(reg::RA);
     a.nop();
 
-    // Syscall `7Ah` (`SifGetReg($a0 = reg) -> u32`): reads SIF hardware
-    // registers `0x8000_0000..=0x8000_0004` or software SREG slots `0..32`
-    // (`EE_SIF_SREG_ADDR`). Runtime `ps2autotests` traces observed `0x8000_0000`
-    // -> `SMCOM` (`1000_F210h`) and `0x8000_0002` -> `SMFLG` (`1000_F230h`).
-    // Not known: `0x8000_0001`/`0x8000_0003`/`0x8000_0004` will be confirmed
-    // if any test invokes them.
+    // Syscall `7Ah` (`SifGetReg($a0 = reg) -> u32`):
+    // Confirmed by `forge-firmware::compare` boundary observation:
+    // - `1` (`SIF_REG_MAINADDR`) -> `MSCOM` (`1000_F200h`)
+    // - `2` (`SIF_REG_SUBADDR`)  -> `SMCOM` (`1000_F210h`)
+    // - `3` (`SIF_REG_MSFLAG`)   -> `MSFLG` (`1000_F220h`)
+    // - `4` (`SIF_REG_SMFLAG`)   -> `SMFLG` (`1000_F230h`)
+    // - `0x8000_0000..=0x8000_001F` -> software `SREG[0..32]` (`EE_SIF_SREG_ADDR`)
     a.bind(lbl_sys_7a);
     a.sll(reg::T1, reg::A0, 0);
-    let s7a_chk1 = a.new_label();
     let s7a_chk2 = a.new_label();
     let s7a_chk3 = a.new_label();
     let s7a_chk4 = a.new_label();
     let s7a_sreg = a.new_label();
     let s7a_zero = a.new_label();
-    a.li32(reg::T0, 0x8000_0000);
-    a.bne(reg::T1, reg::T0, s7a_chk1);
-    a.nop();
-    a.li32(reg::T0, EE_SIF_SMCOM);
-    a.lw(reg::V0, reg::T0, 0);
-    a.jr(reg::RA);
-    a.nop();
-    a.bind(s7a_chk1);
-    a.li32(reg::T0, 0x8000_0001);
+    a.addiu(reg::T0, reg::ZERO, 1);
     a.bne(reg::T1, reg::T0, s7a_chk2);
     a.nop();
     a.li32(reg::T0, EE_SIF_MSCOM);
@@ -1381,15 +1421,15 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jr(reg::RA);
     a.nop();
     a.bind(s7a_chk2);
-    a.li32(reg::T0, 0x8000_0002);
+    a.addiu(reg::T0, reg::ZERO, 2);
     a.bne(reg::T1, reg::T0, s7a_chk3);
     a.nop();
-    a.li32(reg::T0, EE_SIF_SMFLG);
+    a.li32(reg::T0, EE_SIF_SMCOM);
     a.lw(reg::V0, reg::T0, 0);
     a.jr(reg::RA);
     a.nop();
     a.bind(s7a_chk3);
-    a.li32(reg::T0, 0x8000_0003);
+    a.addiu(reg::T0, reg::ZERO, 3);
     a.bne(reg::T1, reg::T0, s7a_chk4);
     a.nop();
     a.li32(reg::T0, EE_SIF_MSFLG);
@@ -1397,14 +1437,18 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jr(reg::RA);
     a.nop();
     a.bind(s7a_chk4);
-    a.li32(reg::T0, 0x8000_0004);
+    a.addiu(reg::T0, reg::ZERO, 4);
     a.bne(reg::T1, reg::T0, s7a_sreg);
     a.nop();
-    a.li32(reg::T0, EE_SIF_CTRL);
+    a.li32(reg::T0, EE_SIF_SMFLG);
     a.lw(reg::V0, reg::T0, 0);
     a.jr(reg::RA);
     a.nop();
     a.bind(s7a_sreg);
+    a.bgez(reg::T1, s7a_zero);
+    a.nop();
+    a.li32(reg::T0, 0x7FFF_FFFF);
+    a.and(reg::T1, reg::T1, reg::T0);
     a.sltiu(reg::T0, reg::T1, 32);
     a.beq(reg::T0, reg::ZERO, s7a_zero);
     a.nop();
@@ -1486,6 +1530,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         (0x4A, lbl_sys_4a),
         (0x4B, lbl_sys_4b),
         (0x64, lbl_sys_64),
+        (0x6B, lbl_sys_6b),
         (0x70, lbl_sys_70),
         (0x71, lbl_sys_71),
         (0x73, lbl_sys_73),
@@ -1519,6 +1564,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         a.li32(reg::T2, addr);
         a.sw(reg::T2, reg::T0, (num * 4) as i16);
     }
+    // Clear the 16 out-of-bounds INTC kernel patch slots (`0x120..0x130`).
+    a.li32(reg::T0, EE_SYSCALL_TABLE_ADDR + 0x120 * 4);
+    a.li32(reg::T1, EE_SYSCALL_TABLE_ADDR + 0x130 * 4);
+    let clear_intc_patch = a.here();
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.addiu(reg::T0, reg::T0, 4);
+    a.bne(reg::T0, reg::T1, clear_intc_patch);
+    a.nop();
     a.jr(reg::RA);
     a.nop();
 

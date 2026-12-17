@@ -128,7 +128,7 @@ fn the_saved_layout_of_the_bus_is_pinned() {
     Bus::default().state_section(&mut io);
     let channel_shape = "4,4,4,4,4,4,4,1,1,1,8,1,1,1,1,";
     let expected = format!(
-        "EBUSv1{{8,seq(1,)seq(1,){}{}{}{}1,}}",
+        "EBUSv1{{8,seq(1,)seq(1,){}{}{}{}1,4,4,2,2,2,2,}}",
         "4,".repeat(3),
         "4,".repeat(8),
         channel_shape.repeat(10),
@@ -225,10 +225,20 @@ fn kputchar_captures_bytes_without_allocating_and_mch_registers_return_zero() {
     bus.clear_kputchar();
     assert!(bus.kputchar_output().is_empty());
 
-    // MCH_DRD (1000F430h) and MCH_RICM (1000F440h): not known; return 0.
-    bus.write32(0x1000_F430, 0xFFFF_FFFF, 0);
-    bus.write32(0x1000_F440, 0xFFFF_FFFF, 0);
+    // MCH_RICM (1000F430h) and MCH_DRD (1000F440h): Direct RDRAM daisy-chain
+    // enumeration reports two 16 MB devices (32 MB total) on INIT (0x21) reads.
+    bus.write32(0x1000_F440, 0x085F, 0);
+    bus.write32(0x1000_F430, 0x8021_0060, 0); // Broadcast SWR INIT = 0x085F (SDEVID=0x1F, SRP=0)
     assert_eq!(bus.read32(0x1000_F430, 0).0, 0);
+    bus.write32(0x1000_F430, 0xB021_F01F, 0); // SRD INIT from SDEV=0x1F -> chip 0
+    assert_eq!(bus.read32(0x1000_F440, 0).0, 0x085F);
+    bus.write32(0x1000_F440, 0x08C0, 0);
+    bus.write32(0x1000_F430, 0x8021_005F, 0); // SWR INIT = 0x08C0 (SDEVID=0, SRP=1) to chip 0
+    bus.write32(0x1000_F430, 0xB021_F01F, 0); // SRD INIT from SDEV=0x1F -> chip 1
+    assert_eq!(bus.read32(0x1000_F440, 0).0, 0x085F);
+    bus.write32(0x1000_F440, 0x08C0, 0);
+    bus.write32(0x1000_F430, 0x8021_005F, 0); // SWR INIT = 0x08C0 to chip 1
+    bus.write32(0x1000_F430, 0xB021_F01F, 0); // SRD INIT from SDEV=0x1F -> no more chips
     assert_eq!(bus.read32(0x1000_F440, 0).0, 0);
 }
 
@@ -265,7 +275,7 @@ fn kputchar_drains_and_streams_more_than_cap_without_changing_savestate_layout()
     Bus::default().state_section(&mut io);
     let channel_shape = "4,4,4,4,4,4,4,1,1,1,8,1,1,1,1,";
     let expected_shape = format!(
-        "EBUSv1{{8,seq(1,)seq(1,){}{}{}{}1,}}",
+        "EBUSv1{{8,seq(1,)seq(1,){}{}{}{}1,4,4,2,2,2,2,}}",
         "4,".repeat(3),
         "4,".repeat(8),
         channel_shape.repeat(10),

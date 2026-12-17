@@ -1347,3 +1347,55 @@ fn cop1_bc1t_vs_bc1tl_and_beq_delay_slot_branch_chains_match_ps2autotests() {
     assert_eq!(ee.gpr[1].lo, 1);
     assert_eq!(ee.pc, 0xA000_0014);
 }
+
+#[test]
+fn scratchpad_tlb_entry_maps_full_16kb_window_even_with_4kb_pagemask() {
+    // Source: TX79 / EE Core User's Manual (TLB EntryLo0.S = 1 maps the fixed
+    // 16 KB scratchpad RAM at VPN2 regardless of PageMask).
+    let mut ee = ee_in_kseg1();
+    let mut bus = TestBus::new(0x1000);
+
+    // Install entry 0 at 0x7000_0000 with PageMask = 0 (4 KB), EntryLo0.S = 1,
+    // EntryLo0 valid + dirty + global, and EntryLo1 invalid.
+    ee.cop0.write_reg(cop0::reg::INDEX, 0);
+    ee.cop0.write_reg(cop0::reg::PAGE_MASK, 0);
+    ee.cop0.write_reg(cop0::reg::ENTRY_HI, 0x7000_0000);
+    ee.cop0.write_reg(cop0::reg::ENTRY_LO0, 0x8000_0000 | (1 << 2) | (1 << 1) | 1);
+    ee.cop0.write_reg(cop0::reg::ENTRY_LO1, 1);
+    ee.cop0.tlbwi();
+
+    // Write and read back at 0x7000_3FE0 (beyond the 8 KB dual-page span of
+    // PageMask=0, but within the 16 KB scratchpad window).
+    ee.gpr[1].set_lo_u64(0x7000_3FE0);
+    ee.gpr[2].set_lo_u64(0xCAFE_BABE);
+    ee.gpr[4].set_lo_u64(0x7000_4000); // just past 16 KB -> must miss TLB
+    bus.write_code(
+        0,
+        &[
+            i_type(0x2B, 1, 2, 0), // SW r2, 0(r1)
+            i_type(0x23, 1, 3, 0), // LW r3, 0(r1)
+            i_type(0x23, 4, 5, 0), // LW r5, 0(r4) -> TLB Refill
+        ],
+    );
+
+    ee.step(&mut bus);
+    ee.step(&mut bus);
+    assert_eq!(ee.gpr[3].lo, 0xFFFF_FFFF_CAFE_BABE);
+    assert_eq!(
+        u32::from_le_bytes([
+            bus.scratchpad[0x3FE0],
+            bus.scratchpad[0x3FE1],
+            bus.scratchpad[0x3FE2],
+            bus.scratchpad[0x3FE3],
+        ]),
+        0xCAFE_BABE
+    );
+
+    ee.step(&mut bus);
+    assert_eq!(ee.pc, 0x8000_0000, "0x7000_4000 must miss the 16 KB scratchpad window");
+    assert_eq!(
+        (ee.cop0.cause & cause::EXC_CODE_MASK) >> cause::EXC_CODE_SHIFT,
+        ExcCode::TlbLoad as u32
+    );
+    assert_eq!(ee.cop0.bad_vaddr, 0x7000_4000);
+}

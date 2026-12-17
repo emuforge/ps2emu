@@ -339,6 +339,17 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
         if p_memsz == 0 {
             continue;
         }
+        // Some retail PS2 executables linked with TOOL (128 MB) linker scripts
+        // carry a trailing `PT_LOAD` segment in devkit extended RAM
+        // (`0x0200_0000..0x0800_0000`) that does not exist on a 32 MB retail
+        // console (observed on Soulcalibur II `SLUS_206.43`: segment 1 at
+        // `vaddr = 0x0200_0000`, `memsz = 0x8`). Skip segments lying wholly in
+        // that 32..128 MB extended RAM window rather than refusing the ELF.
+        if p_vaddr >= EE_RAM_LEN as u32
+            && p_vaddr.checked_add(p_memsz).is_some_and(|end| end <= 0x0800_0000)
+        {
+            continue;
+        }
         let Some(ram_offset) = virtual_ram_offset(p_vaddr, p_memsz) else {
             return Err(ElfError::SegmentOutOfRam { index, vaddr: p_vaddr, memsz: p_memsz });
         };
@@ -494,6 +505,19 @@ mod tests {
             Err(ElfError::SegmentOutOfRam { index: 1, .. })
         ));
         assert_eq!(&ram[0x0010_0000..0x0010_0004], &[0x55; 4]);
+    }
+
+    #[test]
+    fn devkit_extended_ram_segment_above_32mb_is_skipped() {
+        let code = [0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x04, 0x00];
+        let tail = [1, 2, 3, 4, 5, 6, 7, 8];
+        let elf = build_test_elf(0x0010_0008, &[(0x0010_0000, &code, 16), (0x0200_0000, &tail, 8)]);
+        let mut ram = vec![0xAA; EE_RAM_LEN];
+
+        let info = load_into_ram(&elf, &mut ram).expect("devkit extended RAM tail is skipped");
+        assert_eq!(info.segments_loaded, 1);
+        assert_eq!(info.bytes_loaded, 8);
+        assert_eq!(&ram[0x0010_0000..0x0010_0008], &code);
     }
 
     #[test]

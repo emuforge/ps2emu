@@ -87,6 +87,13 @@ four gate modes (`GATM`), `ZRET` compare reset, and raises its `EeIrq::TimerN` l
 Both the DMAC and the four timers run lazily (`Timed::next_event` and `Timed::catch_up`) and are verified
 against single-cycle stepping with `lazy_matches_stepped`.
 
+## Memory controller (`MCH_RICM` and `MCH_DRD`)
+
+`MCH_RICM` (`1000F430h`) and `MCH_DRD` (`1000F440h`) model two 16 MB Direct RDRAM chips wired in a serial
+daisy chain (`32 MB` total) so retail and clean-room boot sequences enumerate RAM cleanly: `INIT` (`21h`,
+including bit 7 `SRP` serial-propagation gating and broadcast `SWR` reset to `SDEVID = 1Fh, SRP = 0`),
+`CNFGA` (`23h`, `0D0Dh`), `CNFGB` (`24h`, `0090h`), `DEVID` (`40h`), and `SETR` reset.
+
 ## Not known yet
 
 - What answers outside these regions, and whether any of them repeats beyond its size; unmapped reads return 0
@@ -110,5 +117,5 @@ against single-cycle stepping with `lazy_matches_stepped`.
 - What each memory and I/O access costs in EE cycles (0 extra cycles returned by the bus until timing tests
   settle exact uncached RAM and I/O wait costs; ps2tek notes roughly 40 EE cycles for an uncached RAM access,
   and `ps2-ee` models the 8 EE-cycle minimum cache-miss fill separately).
-- ps2tek pairs `MCH_DRD` with F430h in its map and with F440h in its RAM set-up section, which it says is
-  logic "used in emulators": that section is not used, and the two registers return 0 and wait for a test.
+- Remaining Direct RDRAM control registers beyond `INIT` (`21h`), `CNFGA` (`23h`), `CNFGB` (`24h`), `DEVID`
+  (`40h`), and `SETR` reset on `MCH_RICM`/`MCH_DRD` return 0 and wait for further hardware tests.

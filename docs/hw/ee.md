@@ -24,7 +24,8 @@ reaches memory and devices only through `EeBus` ([the bus](bus.md)). Scratchpad 
   nested `EXL` handling, `Config` cache enables (`ICE`, `DCE`) and `K0` coherency control, performance counters
   (`PCCR`, `PCR0`, `PCR1` via `MFPS`/`MTPS`/`MFPC`/`MTPC` with mode-gated cycle and instruction counting), the
   48-entry even/odd TLB (4 KB to 16 MB page masks, `ASID`, `G` requiring both `EntryLo0.G` and `EntryLo1.G`,
-  `V`/`D`/`C`, and scratchpad `S`), `Random` bounded by `[Wired, 47]`, and the `Count`/`Compare` timer as a
+  `V`/`D`/`C`, and scratchpad `S`, where `EntryLo0.S == 1` always maps the fixed 16 KB window `vaddr[31:14]`
+  even with `PageMask == 0`), `Random` bounded by `[Wired, 47]`, and the `Count`/`Compare` timer as a
   `Timed` part (`Cop0Timer`, verified with `lazy_matches_stepped`).
 - **Caches:** models the visible behaviour of the 16 KB 2-way instruction cache (128 lines, 64-byte ways,
   7-bit index in virtual bits 12..6, physical tag bits 31..12) and 8 KB 2-way write-back data cache (64 lines,

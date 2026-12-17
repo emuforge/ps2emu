@@ -396,9 +396,13 @@ impl TlbEntry {
 
     /// Returns whether `vpn2_query` (bits 31..13 of a VA) and `asid_query`
     /// match this entry (MIPS R4000 User's Manual, Appendix A `TLBP`).
+    ///
+    /// When `EntryLo0.S` (`scratchpad`) is set, the R5900 maps a single 16 KB
+    /// scratchpad window (`vaddr[31:14]`, ignoring `PageMask`; TX79 Rev. 2.0
+    /// Ch. 6 "Scratchpad RAM", `ps2tek` "EE COP0 Memory Management").
     #[must_use]
     pub const fn matches(self, vpn2_query: u32, asid_query: u8) -> bool {
-        let mask19 = !(self.mask as u32 & 0x0FFF);
+        let mask19 = if self.scratchpad { !1u32 } else { !(self.mask as u32 & 0x0FFF) };
         ((self.vpn2 & mask19) == (vpn2_query & mask19)) && (self.global || self.asid == asid_query)
     }
 
@@ -406,8 +410,13 @@ impl TlbEntry {
     ///
     /// Computes the page size from `mask` (4 KB when `mask == 0`, 16 KB when
     /// `0x003`, ..., 16 MB when `0xFFF`; ps2tek, "EE COP0 Memory Management").
+    /// Scratchpad entries (`EntryLo0.S == 1`) always map the 16 KB window
+    /// using `EntryLo0`'s `V`/`D`/`C` bits.
     #[must_use]
     pub const fn translate(self, vaddr: u32) -> (bool, bool, u8, u32) {
+        if self.scratchpad {
+            return (self.v0, self.d0, self.c0, vaddr & (ps2_types::map::SCRATCHPAD_LEN - 1));
+        }
         // Number of bits in one page offset: 12 + count_ones(mask) for valid
         // masks (0x000 => 12, 0x003 => 14, 0x00F => 16, ..., 0xFFF => 24).
         let page_bits = 12 + (self.mask & 0x0FFF).count_ones();

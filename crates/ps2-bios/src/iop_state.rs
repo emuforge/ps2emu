@@ -77,6 +77,9 @@ pub const STATE_SIF0_TAG_BUF: i16 = 0x03C0;
 pub const STATE_SIF_SREG_BASE: i16 = 0x03E0;
 /// `SIFCMD` head pointer of registered `SifRpcServerData` list (`0x0460`).
 pub const STATE_SIF_RPC_HEAD: i16 = 0x0460;
+/// Active IOPRP version word reported by `LOADFILE` `fno = 0xFF` (4 ASCII bytes,
+/// e.g. `"2500"` after `SIF_CMD_RESET` with `IOPRP250.IMG`, `0x0464`).
+pub const STATE_IOP_RP_VERSION: i16 = 0x0464;
 /// `SIFCMD` user command handler table: 16 entries x 12 bytes `{ cid, fn, arg }` (`0x0468..0x0528`).
 pub const STATE_SIF_USR_CMDS: i16 = 0x0468;
 /// `IOMAN` driver table: 8 entries x 8 bytes `{ name_ptr, ops_ptr }` (`0x0530..0x0570`).
@@ -112,6 +115,10 @@ pub const STATE_TTY_WRITE_POS: i16 = 0x0C00;
 pub const IOP_TTY_RING_ADDR: u32 = 0x0000_1000;
 /// Byte capacity of the IOP `IOMAN` TTY ring buffer (power of two; mask `0x0FFF`).
 pub const IOP_TTY_RING_SIZE: u32 = 0x0000_1000;
+
+/// Dedicated 4 KB IOP low-RAM scratch buffer (`0x0000_2000..0x0000_2FFF`) for
+/// `CDVDMAN` / `CDVDFSV` single-sector DMA reads (2064 B DVD / 2048 B CD).
+pub const IOP_CDVD_SECTOR_BUF: u32 = 0x0000_2000;
 
 /// Dedicated IOP SIF1 receive buffer address published in `SMCOM` (`0x0000_3000`).
 pub const IOP_SIF1_RECV_ADDR: u32 = 0x0000_3000;

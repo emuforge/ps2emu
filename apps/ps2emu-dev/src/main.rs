@@ -8,12 +8,16 @@
 #[cfg(feature = "firmware")]
 mod compare;
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use forge_disc::Disc;
 use ps2_core::elf;
+use ps2_core::identify::{identify_disc, read_disc_file};
 use ps2_core::{
     DEFAULT_SIDELOAD_SP, IopTtyRing, KPUTCHAR_CAP, Machine, MachineObserver, PowerOn, RunOptions,
     RunSummary, Settings, StepObserver, StopReason, VideoStandard,
@@ -25,9 +29,10 @@ const DEFAULT_UNTIL_PC_FRAMES: usize = 600;
 const EE_COMMON_VECTOR: u32 = 0x8000_0180;
 const EXC_CODE_SYSCALL: u32 = 8;
 const DEFAULT_IOP_SIF1_RECV_ADDR: u32 = 0x0000_3000;
+const SIF_CMD_RESET: u32 = 0x8000_0003;
 const SIF_CMD_RPC_BIND: u32 = 0x8000_0009;
 const SIF_CMD_RPC_CALL: u32 = 0x8000_000A;
-const TRACE_SYSCALLS_LINE_CAP: usize = 256;
+const TRACE_SYSCALLS_LINE_CAP: usize = 512;
 
 const USAGE: &str = "\
 usage: ps2emu-dev COMMAND ELF [options]
@@ -283,11 +288,12 @@ fn cpu_seconds(start: Instant) -> f64 {
     ran.map_or_else(|| start.elapsed().as_secs_f64(), |ns| ns / 1e9)
 }
 
-/// Builds a machine with the ELF loaded (optionally after booting built-in
-/// `ps2-bios`), returning `(machine, exit_pc)` or a `refused: ...` error on
-/// bad ELFs.
+/// Builds a machine with the ELF loaded (optionally attaching a read-only disc
+/// and booting built-in `ps2-bios`), returning `(machine, exit_pc)` or a
+/// `refused: ...` error on bad ELFs.
 fn load_machine_for_opts(
     elf_bytes: &[u8],
+    disc: Option<Disc>,
     settings: Settings,
     sp: u32,
     headless: bool,
@@ -295,6 +301,9 @@ fn load_machine_for_opts(
 ) -> Result<(Machine, Option<u32>), String> {
     let mut machine = Machine::with_settings(settings);
     machine.set_headless(headless);
+    if let Some(disc) = disc {
+        machine.attach_disc(disc);
+    }
     if bios {
         let (_loaded, exit_pc) = machine
             .load_elf_with_bios(elf_bytes, settings.power_on, sp)
@@ -316,7 +325,7 @@ fn load_machine(
     sp: u32,
     headless: bool,
 ) -> Result<Machine, String> {
-    load_machine_for_opts(elf_bytes, settings, sp, headless, false).map(|(m, _)| m)
+    load_machine_for_opts(elf_bytes, None, settings, sp, headless, false).map(|(m, _)| m)
 }
 
 /// The four per-frame hashes written by `verify`: memory, picture, sound, state.
@@ -500,11 +509,20 @@ fn read_sif1_recv_pkt(machine: &Machine) -> Option<[u8; 64]> {
     Some(pkt)
 }
 
-/// Formats a SIF1 `BIND` or `CALL` packet observed in IOP RAM, if `pkt` carries
-/// a `BIND` (`0x8000_0009`) or `CALL` (`0x8000_000A`) command ID.
+/// Formats a SIF1 `RESET`, `BIND`, or `CALL` packet observed in IOP RAM.
 fn format_sif1_trace(machine: &Machine, pkt: &[u8; 64]) -> Option<String> {
     let cid = pkt_u32(pkt, 8);
     match cid {
+        SIF_CMD_RESET => {
+            let arglen = (pkt_u32(pkt, 16) as usize).min(40);
+            let mode = pkt_u32(pkt, 20);
+            let arg: String = pkt[24..24 + arglen]
+                .iter()
+                .take_while(|&&b| b != 0)
+                .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
+                .collect();
+            Some(format!("[trace] sif1 RESET mode=0x{mode:08x} arglen={arglen} arg=\"{arg}\""))
+        }
         SIF_CMD_RPC_BIND => {
             let rec_id = pkt_u32(pkt, 16);
             let rpc_id = pkt_u32(pkt, 24);
@@ -764,7 +782,7 @@ fn format_regs(machine: &Machine) -> String {
     out
 }
 
-fn dispatch(opts: &Options, elf_bytes: &[u8]) -> Result<(), String> {
+fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Result<(), String> {
     let settings = opts.settings();
     let frames = opts.effective_frames();
 
@@ -783,18 +801,59 @@ fn dispatch(opts: &Options, elf_bytes: &[u8]) -> Result<(), String> {
         "compare" => {
             let fw_path =
                 opts.firmware.as_deref().ok_or("--firmware PATH is needed for compare")?;
-            let report = compare::run_compare(
+            let disc = disc_path.map(Disc::open).transpose()?;
+            let report = compare::run_compare(compare::CompareRequest {
                 elf_bytes,
+                disc,
                 settings,
-                opts.sp,
-                fw_path,
+                initial_sp: opts.sp,
+                firmware_path: fw_path,
                 frames,
-                opts.detail,
-                opts.only,
-            )?;
+                detail: opts.detail,
+                only: opts.only,
+            })?;
             print!("{report}");
         }
         "info" => {
+            if elf_bytes.len() >= elf::EHDR_SIZE && elf_bytes[0..4] == elf::ELF_MAGIC {
+                let entry = u32::from_le_bytes(elf_bytes[24..28].try_into().unwrap_or([0; 4]));
+                let phoff = u32::from_le_bytes(elf_bytes[28..32].try_into().unwrap_or([0; 4]));
+                let flags = u32::from_le_bytes(elf_bytes[36..40].try_into().unwrap_or([0; 4]));
+                let phentsize = u16::from_le_bytes(elf_bytes[42..44].try_into().unwrap_or([0; 2]));
+                let phnum = u16::from_le_bytes(elf_bytes[44..46].try_into().unwrap_or([0; 2]));
+                println!(
+                    "raw_ehdr: entry=0x{entry:08x} phoff=0x{phoff:x} flags=0x{flags:08x} phentsize={phentsize} phnum={phnum}"
+                );
+                for i in 0..usize::from(phnum) {
+                    let base = phoff as usize + i * usize::from(phentsize);
+                    if base + elf::PHDR_SIZE <= elf_bytes.len() {
+                        let p_type = u32::from_le_bytes(
+                            elf_bytes[base..base + 4].try_into().unwrap_or([0; 4]),
+                        );
+                        let p_off = u32::from_le_bytes(
+                            elf_bytes[base + 4..base + 8].try_into().unwrap_or([0; 4]),
+                        );
+                        let p_vaddr = u32::from_le_bytes(
+                            elf_bytes[base + 8..base + 12].try_into().unwrap_or([0; 4]),
+                        );
+                        let p_paddr = u32::from_le_bytes(
+                            elf_bytes[base + 12..base + 16].try_into().unwrap_or([0; 4]),
+                        );
+                        let p_filesz = u32::from_le_bytes(
+                            elf_bytes[base + 16..base + 20].try_into().unwrap_or([0; 4]),
+                        );
+                        let p_memsz = u32::from_le_bytes(
+                            elf_bytes[base + 20..base + 24].try_into().unwrap_or([0; 4]),
+                        );
+                        let p_flags = u32::from_le_bytes(
+                            elf_bytes[base + 24..base + 28].try_into().unwrap_or([0; 4]),
+                        );
+                        println!(
+                            "  raw[{i}] type={p_type} off=0x{p_off:x} vaddr=0x{p_vaddr:08x} paddr=0x{p_paddr:08x} filesz=0x{p_filesz:x} memsz=0x{p_memsz:x} flags=0x{p_flags:x}"
+                        );
+                    }
+                }
+            }
             let image = elf::parse(elf_bytes).map_err(|e| format!("refused: {e}"))?;
             println!(
                 "entry=0x{:08x} flags=0x{:08x} phnum={} load_segments={}",
@@ -812,8 +871,15 @@ fn dispatch(opts: &Options, elf_bytes: &[u8]) -> Result<(), String> {
         }
         "run" => {
             for _ in 0..opts.times {
-                let (mut machine, exit_pc) =
-                    load_machine_for_opts(elf_bytes, settings, opts.sp, opts.headless, opts.bios)?;
+                let disc = disc_path.map(Disc::open).transpose()?;
+                let (mut machine, exit_pc) = load_machine_for_opts(
+                    elf_bytes,
+                    disc,
+                    settings,
+                    opts.sp,
+                    opts.headless,
+                    opts.bios,
+                )?;
                 let mut kputchar_sink = opts.kputchar.then(Vec::new);
                 let run_opts = RunOptions {
                     max_frames: frames,
@@ -880,14 +946,31 @@ fn dispatch(opts: &Options, elf_bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn load_input_media(path: &Path) -> Result<(Vec<u8>, Option<&Path>), String> {
+    let ext = path.extension().and_then(OsStr::to_str).unwrap_or("");
+    if ext.eq_ignore_ascii_case("iso")
+        || ext.eq_ignore_ascii_case("cue")
+        || ext.eq_ignore_ascii_case("chd")
+    {
+        let mut disc = Disc::open(path)?;
+        let identity = identify_disc(&mut disc)?;
+        let boot_refs: Vec<&str> = identity.boot_path.iter().map(String::as_str).collect();
+        let elf_bytes = read_disc_file(&mut disc, &boot_refs)?;
+        return Ok((elf_bytes, Some(path)));
+    }
+    let elf_bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((elf_bytes, None))
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     if args.first().is_some_and(|a| a == "--help" || a == "-h") {
         print!("{USAGE}");
         return Ok(());
     }
     let opts = parse_args(args)?;
-    let elf_bytes = std::fs::read(&opts.elf_path).map_err(|e| format!("{}: {e}", opts.elf_path))?;
-    dispatch(&opts, &elf_bytes)
+    let path = Path::new(&opts.elf_path);
+    let (elf_bytes, disc_path) = load_input_media(path)?;
+    dispatch(&opts, &elf_bytes, disc_path)
 }
 
 fn main() -> ExitCode {
@@ -1092,10 +1175,10 @@ mod tests {
             bios: false,
             trace_syscalls: false,
         };
-        assert!(dispatch(&ok_opts, &elf).is_ok());
+        assert!(dispatch(&ok_opts, &elf, None).is_ok());
 
         let miss_opts = Options { until_pc: Some(0x0010_0040), max_cycles: Some(200), ..ok_opts };
-        assert!(dispatch(&miss_opts, &elf).is_err());
+        assert!(dispatch(&miss_opts, &elf, None).is_err());
     }
 
     #[test]
@@ -1124,7 +1207,7 @@ mod tests {
         for cmd in ["run", "verify", "core", "reload"] {
             let args: Vec<String> = [cmd, "test.elf"].into_iter().map(String::from).collect();
             let opts = parse_args(&args).expect("parses");
-            let err = dispatch(&opts, &elf).unwrap_err();
+            let err = dispatch(&opts, &elf, None).unwrap_err();
             assert!(err.contains("refuse to run"), "unexpected error for {cmd}: {err}");
         }
     }
@@ -1197,7 +1280,7 @@ mod tests {
         let elf = make_bios_kputchar_and_exit_elf(entry, count);
 
         let (mut machine, exit_pc) =
-            load_machine_for_opts(&elf, Settings::default(), DEFAULT_SIDELOAD_SP, true, true)
+            load_machine_for_opts(&elf, None, Settings::default(), DEFAULT_SIDELOAD_SP, true, true)
                 .expect("loads with BIOS");
         assert!(exit_pc.is_some());
 
@@ -1293,6 +1376,6 @@ mod tests {
         .map(String::from)
         .collect();
         let opts = parse_args(&args).expect("parses");
-        assert!(dispatch(&opts, &elf).is_ok());
+        assert!(dispatch(&opts, &elf, None).is_ok());
     }
 }

@@ -289,10 +289,9 @@ fn validate_user_elf(elf_bytes: &[u8]) -> Result<elf::ElfImage, String> {
 /// physical `0000_0180h`, and either completes SIF boot sync (`MSFLG & 20000h`
 /// and `SMFLG & 40000h`) or reaches `max_cycles`.
 ///
-/// Never includes any ROM bytes in error messages.
+/// Never includes any ROM bytes or firmware PCs in error messages.
 fn boot_firmware_rom(machine: &mut Machine, max_cycles: u64) -> Result<(), String> {
-    let start = machine.now;
-    let limit = start.saturating_add(max_cycles);
+    let limit = machine.now.saturating_add(max_cycles);
     while machine.now < limit {
         let target = machine.now.saturating_add(BOOT_POLL_CHUNK_CYCLES).min(limit);
         machine.run_ee_until(target);
@@ -324,6 +323,27 @@ fn boot_firmware_rom(machine: &mut Machine, max_cycles: u64) -> Result<(), Strin
     ))
 }
 
+/// Invalidates EE instruction and data cache lines whose physical 4 KB page
+/// base satisfies `predicate` (so direct RAM/ROM overlays never execute or
+/// read stale cached bytes from the replaced image).
+fn invalidate_ee_caches(machine: &mut Machine, predicate: impl Fn(u32) -> bool) {
+    for line in &mut machine.ee.caches.icache_tags {
+        for tag in line {
+            if tag.valid && predicate(tag.pfn << 12) {
+                tag.valid = false;
+            }
+        }
+    }
+    for line in &mut machine.ee.caches.dcache_tags {
+        for tag in line {
+            if tag.valid && predicate(tag.pfn << 12) {
+                tag.valid = false;
+                tag.dirty = false;
+            }
+        }
+    }
+}
+
 /// Overlays a validated user ELF into EE user RAM (`>= 0010_0000h`) without
 /// resetting EE kernel RAM (`0000_0000h..000F_FFFFh`) or IOP RAM, then points
 /// the EE at `e_entry` with `$sp = initial_sp` and `EXL`/`ERL` cleared.
@@ -335,6 +355,7 @@ fn overlay_user_elf(
     let _ = validate_user_elf(elf_bytes)?;
     let loaded =
         elf::load_into_ram(elf_bytes, &mut machine.bus.ram).map_err(|e| format!("refused: {e}"))?;
+    invalidate_ee_caches(machine, |phys| (EE_USER_RAM_BASE..EE_RAM_END).contains(&phys));
     machine.ee.pc = loaded.entry;
     machine.ee.next_pc = loaded.entry.wrapping_add(4);
     machine.ee.in_delay_slot = false;
@@ -346,8 +367,9 @@ fn overlay_user_elf(
 
 impl Ps2Watched {
     /// Validates `original_rom` structurally (4 MB + readable `ROMDIR` `"RESET"`,
-    /// no hash table), boots it from `BFC0_0000h` in a fresh [`Machine`], and
-    /// overlays `elf_bytes` into EE user RAM (`>= 0010_0000h`).
+    /// no hash table), boots it from `BFC0_0000h` in a fresh [`Machine`] (with
+    /// optional read-only `disc` attached), and overlays `elf_bytes` into EE
+    /// user RAM (`>= 0010_0000h`).
     ///
     /// # Errors
     /// Returns an error if `elf_bytes` is refused, `original_rom` fails
@@ -357,6 +379,7 @@ impl Ps2Watched {
         settings: Settings,
         original_rom: Vec<u8>,
         elf_bytes: &[u8],
+        disc: Option<forge_disc::Disc>,
         initial_sp: u32,
         boot_budget_cycles: u64,
     ) -> Result<Self, String> {
@@ -364,6 +387,9 @@ impl Ps2Watched {
         validate_rom_structure(&original_rom).map_err(|e| format!("invalid BIOS ROM: {e}"))?;
         let mut machine = Machine::with_settings(settings);
         machine.set_headless(true);
+        if let Some(disc) = disc {
+            machine.attach_disc(disc);
+        }
         let shared_orig: Arc<[u8]> = Arc::from(original_rom);
         machine.install_bios_rom(shared_orig);
         boot_firmware_rom(&mut machine, boot_budget_cycles)?;
@@ -579,6 +605,9 @@ impl Watched for Ps2Watched {
             "ram" => {
                 let start = EE_USER_RAM_BASE as usize;
                 self.machine.bus.ram[start..].copy_from_slice(&from.machine.bus.ram[start..]);
+                invalidate_ee_caches(&mut self.machine, |phys| {
+                    (EE_USER_RAM_BASE..EE_RAM_END).contains(&phys)
+                });
             }
             "spr" => {
                 self.machine.bus.scratchpad.copy_from_slice(&from.machine.bus.scratchpad);
@@ -637,38 +666,57 @@ impl Watched for Ps2Watched {
     fn use_ours(&mut self) {
         self.machine.install_bios_rom(Arc::clone(&self.ours.rom));
         ps2_bios::overlay_ee_kernel(&mut self.machine.bus.ram, &self.ours, &self.game_patch_ranges);
+        let patches = self.game_patch_ranges.clone();
+        invalidate_ee_caches(&mut self.machine, |phys| {
+            let page_end = phys.saturating_add(4096);
+            if (ROM_PHYS_BASE..ROM_PHYS_END).contains(&phys) {
+                return true;
+            }
+            if phys < EE_USER_RAM_BASE {
+                // Keep cached bytes for pages overlapping a game-written patch.
+                let overlaps_patch = patches.iter().any(|&(s, e)| s < page_end && e > phys);
+                return !overlaps_patch;
+            }
+            false
+        });
     }
 }
 
-/// Boots an owner's local 4 MB BIOS ROM dump at `firmware_path` from
-/// `BFC0_0000h`, overlays `elf_bytes` into EE user RAM (`>= 0010_0000h`), and
-/// runs `forge_firmware::compare` for `frames` frames.
+/// Parameters for [`run_compare`].
+pub struct CompareRequest<'a> {
+    pub elf_bytes: &'a [u8],
+    pub disc: Option<forge_disc::Disc>,
+    pub settings: Settings,
+    pub initial_sp: u32,
+    pub firmware_path: &'a str,
+    pub frames: usize,
+    pub detail: usize,
+    pub only: Option<u32>,
+}
+
+/// Boots an owner's local 4 MB BIOS ROM dump at `request.firmware_path` from
+/// `BFC0_0000h`, overlays `request.elf_bytes` into EE user RAM (`>= 0010_0000h`),
+/// and runs `forge_firmware::compare` for `request.frames` frames.
 ///
 /// # Errors
 /// Returns an error if the ELF is refused, the ROM file cannot be read or fails
 /// structural validation, or the ROM fails to install its EE vector within the
 /// boot budget.
-pub fn run_compare(
-    elf_bytes: &[u8],
-    settings: Settings,
-    initial_sp: u32,
-    firmware_path: &str,
-    frames: usize,
-    detail: usize,
-    only: Option<u32>,
-) -> Result<String, String> {
-    let rom_bytes = std::fs::read(firmware_path).map_err(|e| format!("{firmware_path}: {e}"))?;
+pub fn run_compare(request: CompareRequest<'_>) -> Result<String, String> {
+    let rom_bytes = std::fs::read(request.firmware_path)
+        .map_err(|e| format!("{}: {e}", request.firmware_path))?;
     let mut watched = Ps2Watched::boot_with_elf(
-        settings,
+        request.settings,
         rom_bytes,
-        elf_bytes,
-        initial_sp,
+        request.elf_bytes,
+        request.disc,
+        request.initial_sp,
         DEFAULT_BOOT_BUDGET_CYCLES,
     )?;
     let options = CompareOptions {
-        frames,
-        detail,
-        only,
+        frames: request.frames,
+        detail: request.detail,
+        only: request.only,
         digits: 8,
         budget: 1,
         follow: 1,
@@ -836,6 +884,7 @@ mod tests {
             Settings::default(),
             mock_rom,
             &elf_bytes,
+            None,
             0x01FF_FF00,
             1_000_000,
         )
@@ -901,6 +950,7 @@ mod tests {
             Settings::default(),
             dead_rom,
             &elf_bytes,
+            None,
             0x01FF_FF00,
             10_000,
         )
@@ -924,6 +974,7 @@ mod tests {
             Settings::default(),
             mock_rom,
             &kernel_elf,
+            None,
             0x01FF_FF00,
             10_000,
         )
@@ -946,6 +997,7 @@ mod tests {
             Settings::default(),
             mock_rom,
             &elf_bytes,
+            None,
             0x01FF_FF00,
             1_000_000,
         )
@@ -984,6 +1036,7 @@ mod tests {
                 Settings::default(),
                 vec![0u8; 1024],
                 &elf_bytes,
+                None,
                 0x01FF_FF00,
                 10_000,
             )
@@ -994,6 +1047,7 @@ mod tests {
                 Settings::default(),
                 vec![0u8; ROM_LEN],
                 &elf_bytes,
+                None,
                 0x01FF_FF00,
                 10_000,
             )

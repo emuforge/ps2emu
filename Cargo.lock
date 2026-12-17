@@ -2088,6 +2088,7 @@ dependencies = [
 name = "ps2emu-dev"
 version = "0.1.0"
 dependencies = [
+ "forge-disc",
  "forge-firmware",
  "ps2-bios",
  "ps2-core",
