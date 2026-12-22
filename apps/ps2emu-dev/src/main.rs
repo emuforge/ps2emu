@@ -1258,7 +1258,15 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                             .backend_mut()
                             .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
                             .map_or(0, |vk| vk.total_vertices);
+                        let prev_vram = machine
+                            .gs
+                            .backend_mut()
+                            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                            .map_or(0, |vk| vk.total_vram_upload_bytes);
                         machine.run_frame();
+                        if opts.use_vulkan && !(opts.diag_last > 0 && f >= diag_from) {
+                            let _ = machine.gs.readout_display_frame_pipelined(&mut rgba_tmp);
+                        }
                         let run_ms = ft0.elapsed().as_secs_f64() * 1e3;
                         let mut audio_peak = 0u16;
                         let mut drained = 0usize;
@@ -1292,19 +1300,23 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                             let dfb1 = machine.gs.privileged_reg(ps2_gs::Privileged::Dispfb1);
                             let dfb2 = machine.gs.privileged_reg(ps2_gs::Privileged::Dispfb2);
                             let sm2 = machine.gs.privileged_reg(ps2_gs::Privileged::Smode2);
-                            let (flushes, verts) = machine
+                            let (flushes, verts, vram_kb) = machine
                                 .gs
                                 .backend_mut()
                                 .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
-                                .map_or((0, 0), |vk| {
-                                    (vk.flush_count - prev_flushes, vk.total_vertices - prev_verts)
+                                .map_or((0, 0, 0), |vk| {
+                                    (
+                                        vk.flush_count - prev_flushes,
+                                        vk.total_vertices - prev_verts,
+                                        (vk.total_vram_upload_bytes - prev_vram) / 1024,
+                                    )
                                 });
                             let d4 = machine.iop.channels[4];
                             let d7 = machine.iop.channels[7];
                             eprintln!(
                                 "[diag f={f:04}] run={run_ms:5.2}ms rd={rd_ms:4.2}ms luma={luma:5.1} \
                                  pmode=0x{pmode:x} dfb1=0x{dfb1:x} dfb2=0x{dfb2:x} sm2=0x{sm2:x} odd={} \
-                                 circ=(fbp=0x{:x},fbw={},{}x{}) f1=0x{:x} vk=(fl={flushes},v={verts}) \
+                                 circ=(fbp=0x{:x},fbw={},{}x{}) f1=0x{:x} vk=(fl={flushes},v={verts},up={vram_kb}KB) \
                                  spu=(adma={:x}/{:x},act={:06x}/{:06x},peak={audio_peak},n={drained}) \
                                  dma4=(m={:06x},b={:08x},c={:08x}) dma7=(m={:06x},b={:08x},c={:08x}) \
                                  dicr=({:08x},{:08x}) size={}x{}",
@@ -1350,6 +1362,38 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                                 );
                                 let _ = std::fs::write(&out_p, &jpeg);
                             }
+                        }
+                    }
+                    if opts.diag_last > 0 {
+                        if let Some(s) = machine.ee_jit_stats() {
+                            eprintln!(
+                                "[jit ee] blocks={} inv={} dma_inv={} smc={} flushes={} entries={} interp={} lim={} uncomp={} near={} slow={} cnone={} last_slow=0x{:08x}(0x{:08x}) last_cnone=0x{:08x}(0x{:08x})",
+                                s.blocks_compiled,
+                                s.page_invalidations,
+                                s.dma_invalidations,
+                                s.smc_hits,
+                                s.full_flushes,
+                                s.entries,
+                                s.interp_steps,
+                                s.exit_limit,
+                                s.exit_uncompiled,
+                                s.exit_near_limit,
+                                s.exit_interp_step,
+                                s.compile_none,
+                                s.last_slow_pc,
+                                s.last_slow_word,
+                                s.last_cnone_pc,
+                                s.last_cnone_word,
+                            );
+                        }
+                        if let Some(s) = machine.vu0_jit_stats() {
+                            eprintln!("[jit vu0] {s:?}");
+                        }
+                        if let Some(s) = machine.vu1_jit_stats() {
+                            eprintln!("[jit vu1] {s:?}");
+                        }
+                        if let Some(s) = machine.iop_jit_stats() {
+                            eprintln!("[jit iop] {s:?}");
                         }
                     }
                     if let Some(wav_path) = opts.dump_audio.as_deref() {

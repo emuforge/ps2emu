@@ -41,14 +41,31 @@ impl Domain {
     pub const IOP_PS1: Self = Self { ee: 1280, own: 147 };
 
     /// How many of this clock's cycles have ended by the EE cycle `t`.
+    #[inline(always)]
     #[must_use]
     pub const fn own_at(self, t: Cycle) -> u64 {
+        if self.own == 1 {
+            if self.ee == 8 {
+                return t >> 3;
+            }
+            if self.ee == 2 {
+                return t >> 1;
+            }
+            if self.ee.is_power_of_two() {
+                return t >> self.ee.trailing_zeros();
+            }
+            return t / self.ee;
+        }
         (t as u128 * self.own as u128 / self.ee as u128) as u64
     }
 
     /// The first EE cycle by which this clock has done `n` cycles.
+    #[inline(always)]
     #[must_use]
     pub const fn ee_at(self, n: u64) -> Cycle {
+        if self.own == 1 {
+            return n.wrapping_mul(self.ee);
+        }
         (n as u128 * self.ee as u128).div_ceil(self.own as u128) as Cycle
     }
 }

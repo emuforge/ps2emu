@@ -681,41 +681,53 @@ impl Gif {
         pulled
     }
 
-    /// Direct PATH3 DMA `ToPeer` fast-path that streams `IMAGE`-mode quadword
-    /// bursts straight into `gs.write_image_qwords` without bouncing through the
-    /// 16-qword PATH3 FIFO when PATH3 owns the bus and the FIFO is empty.
+    /// Direct PATH3 DMA `ToPeer` fast-path that streams GIFtags and `IMAGE` /
+    /// `PACKED` / `REGLIST` quadword bursts straight into `gs` without bouncing
+    /// through the 16-qword PATH3 FIFO when PATH3 owns the bus and the FIFO is empty.
     pub fn transfer_qwords_path3_direct<G: GsInput>(
         &mut self,
         data: &[Qword],
         gs: &mut G,
         now: Cycle,
     ) -> usize {
-        if self.fifo_len == 0
-            && !self.is_paused()
-            && !self.dir_gs_to_ee
-            && self.in_tag_data
-            && matches!(GifFormat::from_flg(self.tag_flg), GifFormat::Image)
-            && !data.is_empty()
-        {
+        if self.fifo_len != 0 || self.is_paused() || self.dir_gs_to_ee || data.is_empty() {
+            return 0;
+        }
+        if self.arbiter.active() != Some(GifPath::Path3) {
+            self.arbiter.queue(GifPath::Path3);
+            if self.arbiter.choose() != Some(GifPath::Path3) {
+                return 0;
+            }
+        }
+        self.catch_up(now);
+        let mut pos = 0usize;
+        while pos < data.len() {
             if self.arbiter.active() != Some(GifPath::Path3) {
                 self.arbiter.queue(GifPath::Path3);
                 if self.arbiter.choose() != Some(GifPath::Path3) {
-                    return 0;
+                    break;
                 }
             }
-            let n = data.len().min(usize::from(self.tag_nloop_rem));
-            if n > 0 {
-                self.catch_up(now);
-                gs.write_image_qwords(&data[..n], now);
-                self.tag_nloop_rem -= n as u16;
-                if self.tag_nloop_rem == 0 {
-                    self.finish_tag();
+            if self.in_tag_data && matches!(GifFormat::from_flg(self.tag_flg), GifFormat::Image) {
+                let n = (data.len() - pos).min(usize::from(self.tag_nloop_rem));
+                if n > 0 {
+                    gs.write_image_qwords(&data[pos..pos + n], now);
+                    pos += n;
+                    self.tag_nloop_rem -= n as u16;
+                    if self.tag_nloop_rem == 0 {
+                        self.finish_tag();
+                    }
+                    continue;
                 }
-                self.refresh_stat();
-                return n;
             }
+            self.process_qword(data[pos], gs, now);
+            pos += 1;
         }
-        0
+        if self.arbiter.active() != Some(GifPath::Path3) {
+            self.arbiter.unqueue(GifPath::Path3);
+        }
+        self.refresh_stat();
+        pos
     }
 
     /// Reads `GIF_STAT` (`10003020h`) computed from the current state (ps2tek,

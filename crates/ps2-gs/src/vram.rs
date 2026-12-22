@@ -287,6 +287,11 @@ pub(crate) const fn block_16(by: usize, bx: usize) -> usize {
 }
 
 #[inline(always)]
+pub(crate) const fn block_16s(by: usize, bx: usize) -> usize {
+    BLOCK_16S[by][bx] as usize
+}
+
+#[inline(always)]
 pub(crate) const fn col_32(row: usize, x: usize) -> usize {
     COL_32[row][x] as usize
 }

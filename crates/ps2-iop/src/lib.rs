@@ -476,15 +476,15 @@ impl Iop {
 
         if target_iop > self.iop_cycle || target_iop > self.cpu.cycles {
             loop {
+                let timer_ev = self.next_timer_event_iop();
                 let next_hw = if dma_stalled {
-                    self.next_timer_event_iop()
+                    timer_ev
                 } else {
                     let ee_now = domain.ee_at(self.iop_cycle);
-                    let timer_ev = self.next_timer_event_iop();
                     if dma::any_channel_ready(&self.channels, &self.dma_control, |ch| {
                         periph.dma_dreq(ch, ee_now)
                     }) {
-                        timer_ev.min(self.iop_cycle.saturating_add(dma::CYCLES_PER_WORD))
+                        timer_ev.min(self.iop_cycle.saturating_add(64 * dma::CYCLES_PER_WORD))
                     } else {
                         dma_stalled = true;
                         timer_ev
@@ -493,7 +493,7 @@ impl Iop {
                 let step_target = target_iop.min(next_hw);
 
                 if self.cpu.cycles < step_target {
-                    let cached_timer_ev = self.next_timer_event_iop();
+                    let cached_timer_ev = timer_ev;
                     let Self {
                         cpu,
                         ram,

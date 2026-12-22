@@ -134,7 +134,7 @@ const RING_MASK: u32 = 0x7FFF_FFF0;
 const SADR_MASK: u32 = 0x0000_3FF0;
 
 /// Stack buffer size for batched peer transfers (no heap allocation).
-const BATCH_QWORDS: usize = 64;
+const BATCH_QWORDS: usize = 256;
 
 /// Provides the [`DmaPeer`] for each external EE DMA channel (`Vif0`..=`Sif2`).
 ///
@@ -947,11 +947,16 @@ fn step_data(
 
     let max_batch: u64 = match ch {
         EeChannel::Vif0 => 8,
-        EeChannel::Vif1 => 16,
+        EeChannel::Vif1 => 64,
         _ => BATCH_QWORDS as u64,
     };
     let mut batch = limit.min(max_batch) as usize;
     let mfifo_wrap = channels[idx].mfifo_packet;
+
+    let rbsr_mask = dmac.rbsr & RING_MASK;
+    let mfifo_pow2 = mfifo_wrap
+        && (rbsr_mask + 16).is_power_of_two()
+        && ((dmac.rbor & RING_MASK) & rbsr_mask) == 0;
 
     if mfifo_wrap {
         let spr_madr = dmac.wrap_mfifo(channels[EeChannel::SprFrom as usize].madr);
@@ -961,13 +966,18 @@ fn step_data(
             channels[idx].mfifo_stalled = true;
             return 0;
         }
-        let mut avail = 0usize;
-        let mut probe = cur;
-        while avail < batch && probe != spr_madr {
-            avail += 1;
-            probe = dmac.wrap_mfifo(probe.wrapping_add(16));
-        }
-        batch = avail;
+        let avail = if mfifo_pow2 {
+            ((spr_madr.wrapping_sub(cur) & rbsr_mask) >> 4) as usize
+        } else {
+            let mut a = 0usize;
+            let mut probe = cur;
+            while a < batch && probe != spr_madr {
+                a += 1;
+                probe = dmac.wrap_mfifo(probe.wrapping_add(16));
+            }
+            a
+        };
+        batch = batch.min(avail);
     }
 
     let mut run_transfer = |buf_slice: &mut [u128]| -> usize {
@@ -975,15 +985,55 @@ fn step_data(
             let addr = channels[idx].madr;
             let byte_len = batch * 16;
             if !mfifo_wrap
-                && (addr & 0x8000_0000) == 0
+                && (addr & ADDR_SPR_BIT) == 0
                 && (addr as usize).checked_add(byte_len).is_some_and(|end| end <= ram.len())
             {
                 let base = (addr as usize) & !0xF;
                 let src = &ram[base..base + byte_len];
-                for (i, slot) in buf_slice.iter_mut().enumerate() {
-                    let off = i * 16;
-                    let bytes: [u8; 16] = src[off..off + 16].try_into().unwrap_or([0; 16]);
-                    *slot = u128::from_le_bytes(bytes);
+                let (chunks, _) = src.as_chunks::<16>();
+                for (slot, chunk) in buf_slice.iter_mut().zip(chunks) {
+                    *slot = u128::from_le_bytes(*chunk);
+                }
+            } else if mfifo_pow2 && (addr & ADDR_SPR_BIT) == 0 {
+                let ring_base = (dmac.rbor & RING_MASK) as usize;
+                let ring_size = (rbsr_mask + 16) as usize;
+                if ring_base.checked_add(ring_size).is_some_and(|end| end <= ram.len()) {
+                    let off = (addr & rbsr_mask) as usize;
+                    let first_qws = ((ring_size - off) >> 4).min(batch);
+                    let first_bytes = first_qws * 16;
+                    let (c0, _) =
+                        ram[ring_base + off..ring_base + off + first_bytes].as_chunks::<16>();
+                    for (slot, chunk) in buf_slice[..first_qws].iter_mut().zip(c0) {
+                        *slot = u128::from_le_bytes(*chunk);
+                    }
+                    let rem_qws = batch - first_qws;
+                    if rem_qws > 0 {
+                        let rem_bytes = rem_qws * 16;
+                        let (c1, _) = ram[ring_base..ring_base + rem_bytes].as_chunks::<16>();
+                        for (slot, chunk) in buf_slice[first_qws..].iter_mut().zip(c1) {
+                            *slot = u128::from_le_bytes(*chunk);
+                        }
+                    }
+                } else {
+                    let mut cur = addr;
+                    for slot in buf_slice.iter_mut() {
+                        *slot = read_dma_qword(ram, scratchpad, cur);
+                        cur = advance_addr(dmac, cur, 16, mfifo_wrap);
+                    }
+                }
+            } else if (addr & ADDR_SPR_BIT) != 0 && scratchpad.len() >= 16384 {
+                let off = (addr & SADR_MASK) as usize;
+                let first_qws = ((16384 - off) >> 4).min(batch);
+                let (c0, _) = scratchpad[off..off + first_qws * 16].as_chunks::<16>();
+                for (slot, chunk) in buf_slice[..first_qws].iter_mut().zip(c0) {
+                    *slot = u128::from_le_bytes(*chunk);
+                }
+                let rem_qws = batch - first_qws;
+                if rem_qws > 0 {
+                    let (c1, _) = scratchpad[..rem_qws * 16].as_chunks::<16>();
+                    for (slot, chunk) in buf_slice[first_qws..].iter_mut().zip(c1) {
+                        *slot = u128::from_le_bytes(*chunk);
+                    }
                 }
             } else {
                 let mut cur = addr;
@@ -1008,6 +1058,9 @@ fn step_data(
     let moved = if batch <= 16 {
         let mut small_buf = [0u128; 16];
         run_transfer(&mut small_buf[..batch])
+    } else if batch <= 64 {
+        let mut med_buf = [0u128; 64];
+        run_transfer(&mut med_buf[..batch])
     } else {
         let mut large_buf = [0u128; BATCH_QWORDS];
         run_transfer(&mut large_buf[..batch])
@@ -1017,11 +1070,11 @@ fn step_data(
         return 0;
     }
 
-    if !mfifo_wrap && !(is_interleave && tqwc > 0) {
+    if (!mfifo_wrap || mfifo_pow2) && !(is_interleave && tqwc > 0) {
         let step_bytes = (moved as u32).wrapping_mul(16);
-        channels[idx].madr = advance_addr(dmac, channels[idx].madr, step_bytes, false);
+        channels[idx].madr = advance_addr(dmac, channels[idx].madr, step_bytes, mfifo_wrap);
         if channels[idx].tag_cnt {
-            channels[idx].tadr = advance_addr(dmac, channels[idx].tadr, step_bytes, false);
+            channels[idx].tadr = advance_addr(dmac, channels[idx].tadr, step_bytes, mfifo_wrap);
         }
         channels[idx].qwc -= moved as u32;
     } else {

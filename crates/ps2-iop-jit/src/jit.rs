@@ -23,8 +23,9 @@ const CODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum MIPS I instructions compiled into a single basic block.
 const MAX_BLOCK_INSNS: usize = 64;
 
-/// Number of entries in the direct-mapped PC dispatch table (`64K` entries = 1 MiB).
-const DISPATCH_LEN: usize = 1 << 16;
+/// Number of entries in the direct-mapped PC dispatch table (`512K` entries = 8 MiB
+/// virtual, demand-paged; covers all 2 MiB of IOP RAM with zero hash collisions).
+const DISPATCH_LEN: usize = 1 << 19;
 const DISPATCH_MASK: u32 = (DISPATCH_LEN as u32) - 1;
 
 /// Number of 4 KiB pages in 2 MiB IOP Main RAM (`512` pages = `8` x `u64`).

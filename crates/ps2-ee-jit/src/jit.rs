@@ -38,8 +38,9 @@ const MAX_BLOCK_INSNS: usize = 64;
 /// out to single-stepping so mid-block or delay-slot stop PCs are never skipped.
 const STOP_PC_GUARD: u32 = ((MAX_BLOCK_INSNS as u32) + 4) * 4;
 
-/// Number of entries in the tagged direct-mapped PC dispatch table (`256K` entries = 4 MiB).
-const DISPATCH_LEN: usize = 1 << 18;
+/// Number of entries in the tagged direct-mapped PC dispatch table (`1M` entries = 16 MiB
+/// virtual, demand-paged; covers 4 MiB of contiguous EE code with zero hash collisions).
+const DISPATCH_LEN: usize = 1 << 20;
 const DISPATCH_MASK: u32 = (DISPATCH_LEN as u32) - 1;
 
 /// Number of 4 KiB pages in 32 MiB EE Main RAM (`8,192` pages = `128` x `u64`).
@@ -4007,7 +4008,7 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         }
         if phys == ctx.poll_phys
             && v == ctx.poll_val
-            && now.saturating_sub(ctx.poll_last_cycle) <= 512
+            && now.saturating_sub(ctx.poll_last_cycle) <= 1024
         {
             ctx.poll_streak = ctx.poll_streak.saturating_add(1);
         } else {
