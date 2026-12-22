@@ -102,6 +102,23 @@ Additional verified optimization rounds targeting real-time 60 fps 3D gameplay (
      swizzle math in `ps2_gs::transfer::write_hwreg_qwords`, specialized unmasked `bulk_unpack_direct`
      and `NOP` skipping in `ps2-vif`, and wired `Cdvd::fast_disc` to the `disc_speed` setting.
 
+9. **Wide JIT dispatch tables, 256-byte Vulkan VRAM diffs, direct GIF/DMAC batching, and O(1)
+   clock shifts (`ps2-ee-jit`, `ps2-iop-jit`, `ps2-gs-vk`, `ps2-bus`, `ps2-gif`, `ps2-iop`,
+   `ps2-core`):**
+   - Widened EE (`1 << 20`) and IOP (`1 << 19`) direct-mapped JIT dispatch tables and replaced
+     64-bit divisions in clock conversions with O(1) bit shifts.
+   - Switched Vulkan VRAM dirty tracking to 256-byte granularity, cutting Character Select VRAM
+     upload volume by 38% (`1,904 KB/frame -> 1,173 KB/frame`).
+   - Added direct GIF PATH3 forwarding, wider EE DMAC bursts, and 64-word IOP DMA bursts, cutting
+     90-frame Soulcalibur II Character Select retired instructions from `14.90B` to `14.34B`
+     (`-552M` instructions).
+10. **MMIO status-poll fast-forward for EE and IOP JITs (`ps2-ee-jit`, `ps2-iop-jit`):**
+    - Added O(1) fast-forward for unchanged MMIO status-polling spin loops in both JITs to eliminate
+      disc-loading CPU spikes without changing observable timing or RAM state.
+    - Cut Soulcalibur II cold-boot disc loading (`frames 0..45`) by **40.3%**
+      (`15.69B -> 9.37B` retired instructions, `-6.32B` instructions) with bit-for-bit identical
+      EE RAM hash.
+
 ## Next performance milestones
 
 - Further EE COP2/COP1 and VU1 register allocation improvements for heavier 3D titles.
