@@ -40,8 +40,8 @@ const RT_HEIGHT_1X: u32 = 512;
 const INITIAL_VTX_CAP: usize = 65_536;
 /// Initial draw metadata buffer capacity (16,384 primitives = 512 KiB).
 const INITIAL_META_CAP: usize = 16_384;
-/// Initial CLUT snapshot pool capacity (256 slots x 512 words = 512 KiB).
-const INITIAL_CLUT_SLOTS: usize = 256;
+/// Initial CLUT snapshot pool capacity (512 slots x 512 words = 1 MiB).
+const INITIAL_CLUT_SLOTS: usize = 512;
 /// Stride of one packed vertex in bytes (`pos_z_fog(16) + rgba(16) + stq(12) + meta_idx(4)`).
 const VTX_BYTES: usize = 48;
 /// Stride of one packed `DrawMeta` in bytes (8 x `u32`).
@@ -94,6 +94,12 @@ struct DrawRun {
     vertex_count: u32,
 }
 
+#[derive(Clone, Copy)]
+enum FrameCmd {
+    VramCopy { src_off: u64, dst_off: u64, size: u64 },
+    DrawRuns { run_start: usize, run_end: usize },
+}
+
 /// Hardware Vulkan 1.1 Graphics Synthesizer backend.
 pub struct VulkanGsBackend {
     ctx: VkContext,
@@ -134,11 +140,19 @@ pub struct VulkanGsBackend {
     clut_hashes: Vec<u64>,
     last_clut_gen: u64,
     last_clut_slot: u32,
+    last_tex0_raw: Option<u64>,
+    last_rt_mark: Option<(RtKey, Psm, i32)>,
+    last_meta: Option<([u32; 8], u32)>,
     runs: Vec<DrawRun>,
+    frame_cmds: Vec<FrameCmd>,
+    cmd_run_cursor: usize,
+    vram_upload_staging: Vec<u8>,
     /// 512-bit dirty page mask (each bit = one 8 KiB GS VRAM page to upload).
     dirty_vram_pages: [u64; 8],
     /// 512-bit mask of VRAM pages referenced by queued draws in `self.runs`.
     sampled_vram_pages: [u64; 8],
+    /// 512-bit mask of VRAM pages targeted as color RTs by queued draws in `self.runs`.
+    queued_rt_pages: [u64; 8],
     cpu_vram_shadow: Vec<u8>,
     active_scale: u32,
     /// Total GPU flushes executed (useful for diagnostics/benchmarks).
@@ -298,9 +312,16 @@ impl VulkanGsBackend {
             clut_hashes: Vec::with_capacity(32),
             last_clut_gen: 0,
             last_clut_slot: 0,
+            last_tex0_raw: None,
+            last_rt_mark: None,
+            last_meta: None,
             runs: Vec::with_capacity(1024),
+            frame_cmds: Vec::with_capacity(64),
+            cmd_run_cursor: 0,
+            vram_upload_staging: Vec::with_capacity(VRAM_LEN),
             dirty_vram_pages: [u64::MAX; 8],
             sampled_vram_pages: [0; 8],
+            queued_rt_pages: [0; 8],
             cpu_vram_shadow: vec![0u8; VRAM_LEN],
             active_scale: config.render_scale,
             flush_count: 0,
@@ -374,6 +395,17 @@ impl VulkanGsBackend {
     }
 
     fn ensure_staging_gpu_buffers(&mut self) -> Result<(), String> {
+        if self.vram_upload_staging.len() as u64 > self.vram_stage.size {
+            self.ctx.wait_idle();
+            let cap = (self.vram_upload_staging.len() as u64).next_power_of_two();
+            let nb = self.ctx.create_buffer(
+                cap,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                BufferMem::HostUpload,
+            )?;
+            let old = std::mem::replace(&mut self.vram_stage, nb);
+            self.ctx.destroy_buffer(old);
+        }
         if self.vtx_staging.len() as u64 > self.vtx_buf.size {
             self.ctx.wait_idle();
             let cap = (self.vtx_staging.len() as u64).next_power_of_two();
@@ -584,14 +616,63 @@ impl VulkanGsBackend {
         Ok(())
     }
 
-    fn flush_draws(&mut self) -> Result<(), String> {
-        let any_vram_dirty = self.dirty_vram_pages.iter().any(|&w| w != 0);
-        if self.runs.is_empty() && !any_vram_dirty {
-            return Ok(());
+    /// Closes any open range of `self.runs[self.cmd_run_cursor..]` into `self.frame_cmds`.
+    fn close_open_draw_runs(&mut self) {
+        if self.cmd_run_cursor < self.runs.len() {
+            self.frame_cmds.push(FrameCmd::DrawRuns {
+                run_start: self.cmd_run_cursor,
+                run_end: self.runs.len(),
+            });
+            self.cmd_run_cursor = self.runs.len();
+            self.sampled_vram_pages = [0; 8];
+            self.last_tex0_raw = None;
+        }
+    }
+
+    /// Snapshots all currently set bits in `self.dirty_vram_pages` from
+    /// `self.cpu_vram_shadow` into `self.vram_upload_staging` and appends
+    /// corresponding `FrameCmd::VramCopy` entries in exact chronological order.
+    fn commit_dirty_vram_copies(&mut self) {
+        if !self.dirty_vram_pages.iter().any(|&w| w != 0) {
+            return;
+        }
+        let mut page = 0usize;
+        while page < 512 {
+            if (self.dirty_vram_pages[page >> 6] & (1u64 << (page & 63))) == 0 {
+                page += 1;
+                continue;
+            }
+            let start = page;
+            while page < 512 && (self.dirty_vram_pages[page >> 6] & (1u64 << (page & 63))) != 0 {
+                page += 1;
+            }
+            let dst_off = start * 8192;
+            let len = (page - start) * 8192;
+            let src_off = self.vram_upload_staging.len() as u64;
+            self.vram_upload_staging
+                .extend_from_slice(&self.cpu_vram_shadow[dst_off..dst_off + len]);
+            self.frame_cmds.push(FrameCmd::VramCopy {
+                src_off,
+                dst_off: dst_off as u64,
+                size: len as u64,
+            });
+        }
+        self.dirty_vram_pages = [0; 8];
+    }
+
+    /// Prepares staged buffers and records all pending VRAM uploads and draw passes
+    /// into an open Vulkan command buffer. Returns `Ok(true)` when a command buffer
+    /// was opened and recorded (caller must submit it), or `Ok(false)` when nothing
+    /// was pending.
+    fn prepare_and_record_draws(&mut self) -> Result<bool, String> {
+        self.close_open_draw_runs();
+        self.commit_dirty_vram_copies();
+        if self.frame_cmds.is_empty() {
+            return Ok(false);
         }
         self.ensure_staging_gpu_buffers()?;
 
-        // Upload staged vertices, metadata, CLUTs, and only dirty 8 KiB VRAM page ranges.
+        // Upload staged vertices, metadata, CLUTs, and snapshotted VRAM upload bytes.
         if !self.vtx_staging.is_empty()
             && let Some(dst) = self.vtx_buf.as_mut_slice()
         {
@@ -609,29 +690,10 @@ impl VulkanGsBackend {
                 dst[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
         }
-        let mut copy_regions: Vec<vk::BufferCopy> = Vec::new();
-        if any_vram_dirty && let Some(dst) = self.vram_stage.as_mut_slice() {
-            let mut page = 0usize;
-            while page < 512 {
-                if (self.dirty_vram_pages[page >> 6] & (1u64 << (page & 63))) == 0 {
-                    page += 1;
-                    continue;
-                }
-                let start = page;
-                while page < 512 && (self.dirty_vram_pages[page >> 6] & (1u64 << (page & 63))) != 0
-                {
-                    page += 1;
-                }
-                let off = start * 8192;
-                let len = (page - start) * 8192;
-                dst[off..off + len].copy_from_slice(&self.cpu_vram_shadow[off..off + len]);
-                copy_regions.push(vk::BufferCopy {
-                    src_offset: off as u64,
-                    dst_offset: off as u64,
-                    size: len as u64,
-                });
-            }
-            self.dirty_vram_pages = [0; 8];
+        if !self.vram_upload_staging.is_empty()
+            && let Some(dst) = self.vram_stage.as_mut_slice()
+        {
+            dst[..self.vram_upload_staging.len()].copy_from_slice(&self.vram_upload_staging);
         }
 
         // Pre-create all needed RTs, framebuffers, and pipelines before recording.
@@ -647,7 +709,7 @@ impl VulkanGsBackend {
         }
 
         // Upload any RTs that were overwritten by CPU VRAM writes before drawing on them.
-        // We collect keys first so descriptor updates happen cleanly outside borrow conflicts.
+        // Leading VRAM copies are executed first so `vram_buf` holds fresh CPU pixels.
         let mut rts_needing_upload: Vec<RtKey> = Vec::new();
         for run in &self.runs {
             if let Some(rt) = self.color_rts.get(&run.rt_key)
@@ -657,20 +719,30 @@ impl VulkanGsBackend {
                 rts_needing_upload.push(run.rt_key);
             }
         }
+        let mut cmd_start_idx = 0usize;
         if !rts_needing_upload.is_empty() {
-            // Execute VRAM->RT uploads in a short pre-pass (ds_blit binds one RT at a time).
-            for rk in rts_needing_upload {
-                if !copy_regions.is_empty() {
-                    self.ctx.begin_cmd()?;
-                    self.ctx.cmd_copy_buffer_regions(
-                        &self.vram_stage,
-                        &self.vram_buf,
-                        &copy_regions,
-                    );
-                    self.ctx.cmd_full_barrier();
-                    self.ctx.submit_and_wait()?;
-                    copy_regions.clear();
+            let mut leading_copies: Vec<vk::BufferCopy> = Vec::new();
+            while cmd_start_idx < self.frame_cmds.len() {
+                if let FrameCmd::VramCopy { src_off, dst_off, size } =
+                    self.frame_cmds[cmd_start_idx]
+                {
+                    leading_copies.push(vk::BufferCopy {
+                        src_offset: src_off,
+                        dst_offset: dst_off,
+                        size,
+                    });
+                    cmd_start_idx += 1;
+                } else {
+                    break;
                 }
+            }
+            if !leading_copies.is_empty() {
+                self.ctx.begin_cmd()?;
+                self.ctx.cmd_copy_buffer_regions(&self.vram_stage, &self.vram_buf, &leading_copies);
+                self.ctx.cmd_full_barrier();
+                self.ctx.submit_and_wait()?;
+            }
+            for rk in rts_needing_upload {
                 let (w1, h1, psm_u) = {
                     let rt = &self.color_rts[&rk];
                     let eff_h = if rt.used_height_1x > 0 {
@@ -715,12 +787,6 @@ impl VulkanGsBackend {
 
         self.ctx.begin_cmd()?;
 
-        // Copy only dirty 8 KiB VRAM page ranges to GPU `vram_buf`.
-        if !copy_regions.is_empty() {
-            self.ctx.cmd_copy_buffer_regions(&self.vram_stage, &self.vram_buf, &copy_regions);
-            self.ctx.cmd_full_barrier();
-        }
-
         // Initialize any freshly created UNDEFINED RTs / depth targets once.
         for rt in self.color_rts.values_mut() {
             if rt.image.layout == vk::ImageLayout::UNDEFINED {
@@ -733,103 +799,147 @@ impl VulkanGsBackend {
             }
         }
 
-        // Group consecutive runs targeting the same (RT, ZB) into one render pass!
+        // Execute interleaved VRAM copies and render passes inside ONE command buffer.
         let scale = self.active_scale;
-        let mut idx = 0usize;
-        while idx < run_count {
-            let rt_key = self.runs[idx].rt_key;
-            let zb_key = self.runs[idx].zb_key;
-            let fb = run_fbs[idx];
+        let mut copy_batch: Vec<vk::BufferCopy> = Vec::new();
+        let mut ci = cmd_start_idx;
+        while ci < self.frame_cmds.len() {
+            match self.frame_cmds[ci] {
+                FrameCmd::VramCopy { .. } => {
+                    copy_batch.clear();
+                    while ci < self.frame_cmds.len() {
+                        if let FrameCmd::VramCopy { src_off, dst_off, size } = self.frame_cmds[ci] {
+                            copy_batch.push(vk::BufferCopy {
+                                src_offset: src_off,
+                                dst_offset: dst_off,
+                                size,
+                            });
+                            ci += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.ctx.cmd_copy_buffer_regions(&self.vram_stage, &self.vram_buf, &copy_batch);
+                    self.ctx.cmd_full_barrier();
+                }
+                FrameCmd::DrawRuns { run_start, run_end } => {
+                    let mut idx = run_start;
+                    while idx < run_end {
+                        let rt_key = self.runs[idx].rt_key;
+                        let zb_key = self.runs[idx].zb_key;
+                        let fb = run_fbs[idx];
 
-            // Track maximum scissored bottom Y across this batch so `used_height_1x`
-            // matches the actual framebuffer height (e.g. 448 for NTSC, 256 for RTT).
-            let mut batch_max_y = 0u32;
-            {
-                let mut j = idx;
-                while j < run_count
-                    && self.runs[j].rt_key == rt_key
-                    && self.runs[j].zb_key == zb_key
-                {
-                    let sy1 = (self.runs[j].scissor_1x[3] + 1).clamp(1, RT_HEIGHT_1X as i32) as u32;
-                    batch_max_y = batch_max_y.max(sy1);
-                    j += 1;
+                        let mut batch_max_y = 0u32;
+                        {
+                            let mut j = idx;
+                            while j < run_end
+                                && self.runs[j].rt_key == rt_key
+                                && self.runs[j].zb_key == zb_key
+                            {
+                                let sy1 = (self.runs[j].scissor_1x[3] + 1)
+                                    .clamp(1, RT_HEIGHT_1X as i32)
+                                    as u32;
+                                batch_max_y = batch_max_y.max(sy1);
+                                j += 1;
+                            }
+                        }
+
+                        let (w_1x, h_1x) = {
+                            let rt = self.color_rts.get_mut(&rt_key).unwrap();
+                            self.ctx.cmd_transition_image(
+                                &mut rt.image,
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            );
+                            rt.dirty_in_vram = true;
+                            rt.has_gpu_draws = true;
+                            rt.psm = self.runs[idx].fb_psm;
+                            rt.used_height_1x =
+                                rt.used_height_1x.max(batch_max_y).min(rt.height_1x);
+                            (rt.width_1x, rt.height_1x)
+                        };
+                        {
+                            let zb = self.depth_rts.get_mut(&zb_key).unwrap();
+                            self.ctx.cmd_transition_image(
+                                &mut zb.image,
+                                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                            );
+                        }
+
+                        let mut push_vert = [0u8; 16];
+                        push_vert[0..4].copy_from_slice(&(2.0f32 / w_1x as f32).to_le_bytes());
+                        push_vert[4..8].copy_from_slice(&(2.0f32 / h_1x as f32).to_le_bytes());
+                        push_vert[8..12].copy_from_slice(&scale.to_le_bytes());
+                        self.ctx.cmd_begin_render_pass(
+                            &self.gfx,
+                            fb,
+                            w_1x * scale,
+                            h_1x * scale,
+                            self.ds_gfx,
+                            &self.vtx_buf,
+                            &push_vert,
+                        );
+
+                        while idx < run_end
+                            && self.runs[idx].rt_key == rt_key
+                            && self.runs[idx].zb_key == zb_key
+                        {
+                            let run = self.runs[idx];
+                            let sx0 = (run.scissor_1x[0].max(0) as u32 * scale).min(w_1x * scale);
+                            let sy0 = (run.scissor_1x[1].max(0) as u32 * scale).min(h_1x * scale);
+                            let sx1 =
+                                ((run.scissor_1x[2] + 1).max(0) as u32 * scale).min(w_1x * scale);
+                            let sy1 =
+                                ((run.scissor_1x[3] + 1).max(0) as u32 * scale).min(h_1x * scale);
+                            let scissor = vk::Rect2D {
+                                offset: vk::Offset2D { x: sx0 as i32, y: sy0 as i32 },
+                                extent: vk::Extent2D {
+                                    width: sx1.saturating_sub(sx0),
+                                    height: sy1.saturating_sub(sy0),
+                                },
+                            };
+                            if scissor.extent.width > 0 && scissor.extent.height > 0 {
+                                let c = run.blend_fix;
+                                self.ctx.cmd_draw_run(
+                                    run_pipes[idx],
+                                    scissor,
+                                    [c, c, c, c],
+                                    run.first_vertex,
+                                    run.vertex_count,
+                                );
+                            }
+                            self.total_vertices += u64::from(run.vertex_count);
+                            idx += 1;
+                        }
+                        self.ctx.cmd_end_render_pass();
+                        self.ctx.cmd_full_barrier();
+                    }
+                    ci += 1;
                 }
             }
-
-            let (w_1x, h_1x) = {
-                let rt = self.color_rts.get_mut(&rt_key).unwrap();
-                self.ctx
-                    .cmd_transition_image(&mut rt.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-                rt.dirty_in_vram = true;
-                rt.has_gpu_draws = true;
-                rt.psm = self.runs[idx].fb_psm;
-                rt.used_height_1x = rt.used_height_1x.max(batch_max_y).min(rt.height_1x);
-                (rt.width_1x, rt.height_1x)
-            };
-            {
-                let zb = self.depth_rts.get_mut(&zb_key).unwrap();
-                self.ctx.cmd_transition_image(
-                    &mut zb.image,
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                );
-            }
-
-            let mut push_vert = [0u8; 16];
-            push_vert[0..4].copy_from_slice(&(2.0f32 / w_1x as f32).to_le_bytes());
-            push_vert[4..8].copy_from_slice(&(2.0f32 / h_1x as f32).to_le_bytes());
-            push_vert[8..12].copy_from_slice(&scale.to_le_bytes());
-            self.ctx.cmd_begin_render_pass(
-                &self.gfx,
-                fb,
-                w_1x * scale,
-                h_1x * scale,
-                self.ds_gfx,
-                &self.vtx_buf,
-                &push_vert,
-            );
-
-            while idx < run_count
-                && self.runs[idx].rt_key == rt_key
-                && self.runs[idx].zb_key == zb_key
-            {
-                let run = self.runs[idx];
-                let sx0 = (run.scissor_1x[0].max(0) as u32 * scale).min(w_1x * scale);
-                let sy0 = (run.scissor_1x[1].max(0) as u32 * scale).min(h_1x * scale);
-                let sx1 = ((run.scissor_1x[2] + 1).max(0) as u32 * scale).min(w_1x * scale);
-                let sy1 = ((run.scissor_1x[3] + 1).max(0) as u32 * scale).min(h_1x * scale);
-                let scissor = vk::Rect2D {
-                    offset: vk::Offset2D { x: sx0 as i32, y: sy0 as i32 },
-                    extent: vk::Extent2D {
-                        width: sx1.saturating_sub(sx0),
-                        height: sy1.saturating_sub(sy0),
-                    },
-                };
-                if scissor.extent.width > 0 && scissor.extent.height > 0 {
-                    let c = run.blend_fix;
-                    self.ctx.cmd_draw_run(
-                        run_pipes[idx],
-                        scissor,
-                        [c, c, c, c],
-                        run.first_vertex,
-                        run.vertex_count,
-                    );
-                }
-                self.total_vertices += u64::from(run.vertex_count);
-                idx += 1;
-            }
-            self.ctx.cmd_end_render_pass();
-            self.ctx.cmd_full_barrier();
         }
 
-        self.ctx.submit_and_wait()?;
         self.vtx_staging.clear();
         self.meta_staging.clear();
         self.clut_staging.clear();
         self.clut_hashes.clear();
         self.last_clut_gen = 0;
+        self.last_tex0_raw = None;
+        self.last_rt_mark = None;
+        self.last_meta = None;
         self.runs.clear();
+        self.frame_cmds.clear();
+        self.cmd_run_cursor = 0;
+        self.vram_upload_staging.clear();
         self.sampled_vram_pages = [0; 8];
+        self.queued_rt_pages = [0; 8];
         self.flush_count += 1;
+        Ok(true)
+    }
+
+    fn flush_draws(&mut self) -> Result<(), String> {
+        if self.prepare_and_record_draws()? {
+            self.ctx.submit_and_wait()?;
+        }
         Ok(())
     }
 
@@ -845,7 +955,8 @@ impl VulkanGsBackend {
         first_vertex: u32,
         vertex_count: u32,
     ) {
-        if let Some(last) = self.runs.last_mut()
+        if self.runs.len() > self.cmd_run_cursor
+            && let Some(last) = self.runs.last_mut()
             && last.rt_key == rt_key
             && last.zb_key == zb_key
             && last.key == key
@@ -887,55 +998,58 @@ impl GsBackend for VulkanGsBackend {
         self.config
     }
 
-    fn on_vram_write(&mut self, vram: &[u8]) {
+    fn on_vram_write(&mut self, vram: &[u8], dirty_pages: [u64; 8]) {
         if vram.len() < VRAM_LEN {
             return;
         }
-        // Diff 512 x 8 KiB pages against shadow; flush queued draws if the new
-        // CPU upload overlaps either a sampled texture page OR a queued RT page.
+        // Only inspect 8 KiB pages marked in `dirty_pages` instead of scanning all 4 MiB.
         let mut changed = [0u64; 8];
         let mut any_changed = false;
         let mut overlaps_queued = false;
-        for page in 0..512usize {
-            let off = page * 8192;
-            if vram[off..off + 8192] != self.cpu_vram_shadow[off..off + 8192] {
-                let bit = 1u64 << (page & 63);
-                changed[page >> 6] |= bit;
-                any_changed = true;
-                if (self.sampled_vram_pages[page >> 6] & bit) != 0 {
-                    overlaps_queued = true;
+        let has_runs = self.cmd_run_cursor < self.runs.len();
+        let has_frame_draws = !self.runs.is_empty();
+        let mut overlaps_rt = false;
+        for (word_idx, &dirty_word) in dirty_pages.iter().enumerate() {
+            let mut w = dirty_word;
+            while w != 0 {
+                let bit_idx = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let page = (word_idx << 6) | bit_idx;
+                let off = page * 8192;
+                if vram[off..off + 8192] != self.cpu_vram_shadow[off..off + 8192] {
+                    let bit = 1u64 << bit_idx;
+                    changed[word_idx] |= bit;
+                    any_changed = true;
+                    if has_runs && (self.sampled_vram_pages[word_idx] & bit) != 0 {
+                        overlaps_queued = true;
+                    }
+                    if has_frame_draws && (self.queued_rt_pages[word_idx] & bit) != 0 {
+                        overlaps_rt = true;
+                    }
                 }
             }
         }
         if !any_changed {
             return;
         }
-        if !overlaps_queued && !self.runs.is_empty() {
-            for run in &self.runs {
-                let run_h = (run.scissor_1x[3] + 1).clamp(32, RT_HEIGHT_1X as i32) as u32;
-                let span = Self::rt_page_span(run.rt_key.fbw_blocks, run.fb_psm, run_h) as usize;
-                let start = run.rt_key.fbp_pages as usize;
-                let end = (start + span).min(512);
-                for page in start..end {
-                    if (changed[page >> 6] & (1u64 << (page & 63))) != 0 {
-                        overlaps_queued = true;
-                        break;
-                    }
-                }
-                if overlaps_queued {
-                    break;
-                }
-            }
-        }
-        if overlaps_queued && !self.runs.is_empty() {
+        if overlaps_rt {
+            // CPU overwrote a render target drawn earlier in this frame: flush pending
+            // draws first so subsequent draws upload the fresh CPU pixels cleanly.
             let _ = self.flush_draws();
+        } else if overlaps_queued {
+            // Defer into the same Vulkan command buffer instead of stalling on a fence:
+            // close the open draw batch so it sees the old VRAM bytes before updating shadow.
+            self.close_open_draw_runs();
         }
-        for page in 0..512usize {
-            let bit = 1u64 << (page & 63);
-            if (changed[page >> 6] & bit) != 0 {
+        for (word_idx, &chg_word) in changed.iter().enumerate() {
+            let mut w = chg_word;
+            while w != 0 {
+                let bit_idx = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let page = (word_idx << 6) | bit_idx;
                 let off = page * 8192;
                 self.cpu_vram_shadow[off..off + 8192].copy_from_slice(&vram[off..off + 8192]);
-                self.dirty_vram_pages[page >> 6] |= bit;
+                self.dirty_vram_pages[word_idx] |= 1u64 << bit_idx;
             }
         }
         // CPU VRAM is now newer than any cached GPU RT whose active page range was
@@ -965,9 +1079,19 @@ impl GsBackend for VulkanGsBackend {
                 }
             }
         }
+        if self.vram_upload_staging.len() >= 16 * 1024 * 1024 {
+            let _ = self.flush_draws();
+        }
     }
 
     fn on_draw(&mut self, prim: &GsDrawPrim, _vram: &[u8], clut: &ClutCache) -> bool {
+        // Snapshot any newly uploaded CPU VRAM pages into `frame_cmds` before
+        // queuing draws that may sample them (closing any open prior draw batch
+        // so strict chronological ordering is preserved inside one command buffer).
+        if self.dirty_vram_pages.iter().any(|&w| w != 0) {
+            self.close_open_draw_runs();
+            self.commit_dirty_vram_copies();
+        }
         let fb_psm = prim.ctx.frame_psm();
         let fbp_pages = (prim.ctx.frame & 0x1FF) as u32;
         let fbw_blocks = prim.ctx.frame_width_blocks().max(1);
@@ -979,26 +1103,42 @@ impl GsBackend for VulkanGsBackend {
         // If this textured draw samples another RT that has dirty GPU draws,
         // flush & downsample that RT into `vram_buf` (automatic RTT!).
         let tex0 = Tex0Config::from_u64(prim.ctx.tex0);
-        if prim.attrs.textured {
+        if prim.attrs.textured && self.last_tex0_raw != Some(prim.ctx.tex0) {
             if let Some(rtt_key) = self.find_overlapping_dirty_rt(tex0.tbp0, rt_key) {
                 let _ = self.flush_draws();
                 let _ = self.sync_rt_to_vram_gpu(rtt_key);
             }
-            // Record sampled VRAM pages so a later overlapping CPU upload triggers a flush.
-            let start_page = ((tex0.tbp0 / 32) as usize) & 511;
-            let (pw, ph) = tex0.psm.page_dims();
-            let pages_w = tex0.width.div_ceil(pw.max(1)).max(1) as usize;
-            let pages_h = tex0.height.div_ceil(ph.max(1)).max(1) as usize;
-            let span = (pages_w * pages_h).min(64);
-            for d in 0..span {
-                let p = (start_page + d) & 511;
-                self.sampled_vram_pages[p >> 6] |= 1u64 << (p & 63);
+            // Record exact sampled VRAM pages so a later overlapping CPU upload triggers a flush.
+            let tex_mask = ps2_gs::vram::rect_page_mask(
+                tex0.tbp0,
+                tex0.tbw,
+                tex0.psm,
+                0,
+                0,
+                tex0.width,
+                tex0.height,
+            );
+            for (dst, src) in self.sampled_vram_pages.iter_mut().zip(tex_mask) {
+                *dst |= src;
             }
+            self.last_tex0_raw = Some(prim.ctx.tex0);
         }
 
         let (sx0, sy0, sx1, sy1) = prim.ctx.scissor_rect();
         if sx0 > sx1 || sy0 > sy1 {
             return true;
+        }
+        // Record queued RT pages for O(1) overlap checking in `on_vram_write`.
+        let rt_mark = (rt_key, fb_psm, sy1);
+        if self.last_rt_mark != Some(rt_mark) {
+            let rt_h = (sy1 + 1).clamp(32, RT_HEIGHT_1X as i32) as u32;
+            let rt_span = Self::rt_page_span(rt_key.fbw_blocks, fb_psm, rt_h) as usize;
+            let rt_start = rt_key.fbp_pages as usize;
+            let rt_end = (rt_start + rt_span).min(512);
+            for p in rt_start..rt_end {
+                self.queued_rt_pages[p >> 6] |= 1u64 << (p & 63);
+            }
+            self.last_rt_mark = Some(rt_mark);
         }
 
         let test = TestConfig::from_u64(prim.ctx.test);
@@ -1063,7 +1203,6 @@ impl GsBackend for VulkanGsBackend {
         let ta1 = ((prim.texa >> 32) & 0xFF) as u32;
         let aem = ((prim.texa >> 15) & 1) as u32;
 
-        let meta_idx = (self.meta_staging.len() / META_BYTES) as u32;
         let w0 = (tex0.tbp0 & 0x3FFF)
             | ((tex0.tbw & 0x3F) << 14)
             | (((tex0.psm as u32) & 0x3F) << 21)
@@ -1099,9 +1238,21 @@ impl GsBackend for VulkanGsBackend {
             | (((prim.scanmsk & 3) as u32) << 27);
         let w6 = clut_slot;
         let w7 = u32::from(alpha_fix);
-        for w in [w0, w1, w2, w3, w4, w5, w6, w7] {
-            self.meta_staging.extend_from_slice(&w.to_le_bytes());
-        }
+        let meta_words = [w0, w1, w2, w3, w4, w5, w6, w7];
+        let meta_idx = if let Some((prev_words, prev_idx)) = self.last_meta
+            && prev_words == meta_words
+        {
+            prev_idx
+        } else {
+            let idx = (self.meta_staging.len() / META_BYTES) as u32;
+            let mut m = [0u8; META_BYTES];
+            for (i, w) in meta_words.iter().enumerate() {
+                m[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            self.meta_staging.extend_from_slice(&m);
+            self.last_meta = Some((meta_words, idx));
+            idx
+        };
 
         // Pack vertices (expanding Sprite, Line, Point to triangles).
         let first_vertex = (self.vtx_staging.len() / VTX_BYTES) as u32;
@@ -1264,7 +1415,7 @@ impl GsBackend for VulkanGsBackend {
         }
 
         // Flush proactively if CLUT pool gets large to keep memory bounded.
-        if self.clut_hashes.len() >= 250 || self.runs.len() >= 8192 {
+        if self.clut_hashes.len() >= 1024 || self.runs.len() >= 8192 {
             let _ = self.flush_draws();
         }
         true
@@ -1323,8 +1474,15 @@ impl GsBackend for VulkanGsBackend {
         self.clut_staging.clear();
         self.clut_hashes.clear();
         self.last_clut_gen = 0;
+        self.last_tex0_raw = None;
+        self.last_rt_mark = None;
+        self.last_meta = None;
         self.runs.clear();
+        self.frame_cmds.clear();
+        self.cmd_run_cursor = 0;
+        self.vram_upload_staging.clear();
         self.sampled_vram_pages = [0; 8];
+        self.queued_rt_pages = [0; 8];
         self.destroy_all_rts();
         if vram.len() >= VRAM_LEN {
             self.cpu_vram_shadow[..VRAM_LEN].copy_from_slice(&vram[..VRAM_LEN]);
@@ -1340,13 +1498,15 @@ impl GsBackend for VulkanGsBackend {
         odd_field: bool,
         out_rgba: &mut Vec<u8>,
     ) -> Option<(u32, u32)> {
-        self.flush_draws().ok()?;
-
         let scale = self.active_scale;
         let out_w = (u32::from(circuit.width).max(64) * scale).min(8192);
         let out_h = (u32::from(circuit.height).max(64) * scale).min(8192);
         let pixels = (out_w as usize) * (out_h as usize);
         self.ensure_out_buffers(pixels).ok()?;
+
+        // Record any pending draws + deinterlace + FXAA + readback into ONE
+        // command buffer submission instead of two separate fence stalls per frame.
+        let cmd_open = self.prepare_and_record_draws().ok()?;
 
         let rt_key = RtKey {
             fbp_pages: u32::from(circuit.fbp_pages),
@@ -1388,7 +1548,9 @@ impl GsBackend for VulkanGsBackend {
             circuit.psm as u32,
         ]);
 
-        self.ctx.begin_cmd().ok()?;
+        if !cmd_open {
+            self.ctx.begin_cmd().ok()?;
+        }
         if use_rt && let Some(rt) = self.color_rts.get_mut(&rt_key) {
             self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
         }
@@ -1504,16 +1666,20 @@ fn push_raw_vertex(
     stq: [f32; 3],
     meta_idx: u32,
 ) {
-    for f in pos_z_fog {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
-    for f in rgba {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
-    for f in stq {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
-    out.extend_from_slice(&meta_idx.to_le_bytes());
+    let mut buf = [0u8; VTX_BYTES];
+    buf[0..4].copy_from_slice(&pos_z_fog[0].to_le_bytes());
+    buf[4..8].copy_from_slice(&pos_z_fog[1].to_le_bytes());
+    buf[8..12].copy_from_slice(&pos_z_fog[2].to_le_bytes());
+    buf[12..16].copy_from_slice(&pos_z_fog[3].to_le_bytes());
+    buf[16..20].copy_from_slice(&rgba[0].to_le_bytes());
+    buf[20..24].copy_from_slice(&rgba[1].to_le_bytes());
+    buf[24..28].copy_from_slice(&rgba[2].to_le_bytes());
+    buf[28..32].copy_from_slice(&rgba[3].to_le_bytes());
+    buf[32..36].copy_from_slice(&stq[0].to_le_bytes());
+    buf[36..40].copy_from_slice(&stq[1].to_le_bytes());
+    buf[40..44].copy_from_slice(&stq[2].to_le_bytes());
+    buf[44..48].copy_from_slice(&meta_idx.to_le_bytes());
+    out.extend_from_slice(&buf);
 }
 
 fn pack_u32s(words: &[u32]) -> Vec<u8> {

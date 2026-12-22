@@ -134,7 +134,7 @@ const RING_MASK: u32 = 0x7FFF_FFF0;
 const SADR_MASK: u32 = 0x0000_3FF0;
 
 /// Stack buffer size for batched peer transfers (no heap allocation).
-const BATCH_QWORDS: usize = 16;
+const BATCH_QWORDS: usize = 64;
 
 /// Provides the [`DmaPeer`] for each external EE DMA channel (`Vif0`..=`Sif2`).
 ///
@@ -639,10 +639,25 @@ pub fn next_event(dmac: &Dmac, channels: &[Channel; 10], at: Cycle) -> Cycle {
         EeChannel::Vif1 | EeChannel::Gif => {
             let irq_watched = (dmac.stat & (1u32 << (16 + ch as u32))) != 0;
             let cpc_watched = (dmac.pcr & (1u32 << (ch as u32))) != 0;
-            if !irq_watched && !cpc_watched {
+            if (!irq_watched && !cpc_watched)
+                || (state.mode() == 1 && !state.tag_end && (state.chcr & CHCR_TIE) == 0)
+            {
                 512
             } else if !state.tte_pending && state.qwc > 0 {
                 u64::from(state.qwc).min(512)
+            } else {
+                1
+            }
+        }
+        EeChannel::Sif0 | EeChannel::Sif1 | EeChannel::Sif2 => {
+            let irq_watched = (dmac.stat & (1u32 << (16 + ch as u32))) != 0;
+            let cpc_watched = (dmac.pcr & (1u32 << (ch as u32))) != 0;
+            if (!irq_watched && !cpc_watched)
+                || (state.mode() == 1 && !state.tag_end && (state.chcr & CHCR_TIE) == 0)
+            {
+                256
+            } else if !state.tte_pending && state.qwc > 0 {
+                u64::from(state.qwc).min(256)
             } else {
                 1
             }

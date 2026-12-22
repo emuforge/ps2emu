@@ -485,14 +485,15 @@ impl Gif {
             }
             if self.in_tag_data && matches!(GifFormat::from_flg(self.tag_flg), GifFormat::Image) {
                 let n = usize::from(self.fifo_len).min(usize::from(self.tag_nloop_rem));
-                for _ in 0..n {
+                let mut batch = [0u128; PATH3_FIFO_QWORDS];
+                for slot in &mut batch[..n] {
                     let idx = usize::from(self.fifo_head);
                     let lo = self.fifo_lo[idx];
                     let hi = self.fifo_hi[idx];
                     self.fifo_head = ((idx + 1) % PATH3_FIFO_QWORDS) as u8;
-                    gs.write_image(lo, now);
-                    gs.write_image(hi, now);
+                    *slot = u128::from(lo) | (u128::from(hi) << 64);
                 }
+                gs.write_image_qwords(&batch[..n], now);
                 self.fifo_len -= n as u8;
                 drained += n;
                 self.tag_nloop_rem -= n as u16;
@@ -546,6 +547,43 @@ impl Gif {
         }
         self.refresh_stat();
         pulled
+    }
+
+    /// Direct PATH3 DMA `ToPeer` fast-path that streams `IMAGE`-mode quadword
+    /// bursts straight into `gs.write_image_qwords` without bouncing through the
+    /// 16-qword PATH3 FIFO when PATH3 owns the bus and the FIFO is empty.
+    pub fn transfer_qwords_path3_direct<G: GsInput>(
+        &mut self,
+        data: &[Qword],
+        gs: &mut G,
+        now: Cycle,
+    ) -> usize {
+        if self.fifo_len == 0
+            && !self.is_paused()
+            && !self.dir_gs_to_ee
+            && self.in_tag_data
+            && matches!(GifFormat::from_flg(self.tag_flg), GifFormat::Image)
+            && !data.is_empty()
+        {
+            if self.arbiter.active() != Some(GifPath::Path3) {
+                self.arbiter.queue(GifPath::Path3);
+                if self.arbiter.choose() != Some(GifPath::Path3) {
+                    return 0;
+                }
+            }
+            let n = data.len().min(usize::from(self.tag_nloop_rem));
+            if n > 0 {
+                self.catch_up(now);
+                gs.write_image_qwords(&data[..n], now);
+                self.tag_nloop_rem -= n as u16;
+                if self.tag_nloop_rem == 0 {
+                    self.finish_tag();
+                }
+                self.refresh_stat();
+                return n;
+            }
+        }
+        0
     }
 
     /// Reads `GIF_STAT` (`10003020h`) computed from the current state (ps2tek,
@@ -753,8 +791,7 @@ impl Gif {
     /// Processes one quadword (two `HWREG` doublewords) in `IMAGE` format
     /// (ps2tek, "GIF Data Formats").
     fn process_image<G: GsInput>(&mut self, qw: Qword, gs: &mut G, now: Cycle) {
-        gs.write_image(qw as u64, now);
-        gs.write_image((qw >> 64) as u64, now);
+        gs.write_image_qwords(&[qw], now);
         self.tag_nloop_rem = self.tag_nloop_rem.saturating_sub(1);
         if self.tag_nloop_rem == 0 {
             self.finish_tag();

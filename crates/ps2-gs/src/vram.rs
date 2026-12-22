@@ -433,6 +433,56 @@ pub const fn pixel_location(
     }
 }
 
+/// Computes a conservative 512-bit mask of 8 KiB GS VRAM pages touched by a
+/// pixel rectangle `(sx..sx+w, sy..sy+h)` in buffer `(base_blocks, bw_blocks, psm)`.
+#[must_use]
+pub fn rect_page_mask(
+    base_blocks: u32,
+    bw_blocks: u32,
+    psm: Psm,
+    sx: u32,
+    sy: u32,
+    w: u32,
+    h: u32,
+) -> [u64; 8] {
+    if w == 0 || h == 0 {
+        return [0; 8];
+    }
+    let bw_b = bw_blocks.max(1);
+    let (pw, ph) = psm.page_dims();
+    let pages_per_row = match psm {
+        Psm::Ct8 | Psm::Ct4 => (bw_b >> 1).max(1),
+        _ => bw_b,
+    };
+    let w_clamped = w.min(2048);
+    let h_clamped = h.min(2048);
+    let x0 = sx & 0x7FF;
+    let y0 = sy & 0x7FF;
+    let x_start = x0 / pw;
+    let y_start = y0 / ph;
+    let x_pages = ((x0 + w_clamped - 1) / pw) - x_start + 1;
+    let y_pages = ((y0 + h_clamped - 1) / ph) - y_start + 1;
+    let max_x_pages = 2048 / pw;
+    let max_y_pages = 2048 / ph;
+    let base_page = base_blocks / 32;
+    let unaligned = (base_blocks & 31) != 0;
+    let mut mask = [0u64; 8];
+    for dy in 0..y_pages.min(max_y_pages) {
+        let py = (y_start + dy) % max_y_pages;
+        let row_base = py * pages_per_row;
+        for dx in 0..x_pages.min(max_x_pages) {
+            let px = (x_start + dx) % max_x_pages;
+            let p0 = (base_page + row_base + px) as usize & 511;
+            mask[p0 >> 6] |= 1u64 << (p0 & 63);
+            if unaligned {
+                let p1 = (p0 + 1) & 511;
+                mask[p1 >> 6] |= 1u64 << (p1 & 63);
+            }
+        }
+    }
+    mask
+}
+
 /// Reads the raw pixel value (width according to `psm`) at `(x, y)`.
 #[inline(always)]
 #[must_use]
@@ -668,6 +718,110 @@ pub fn write_ct4_hex(
             let n1 = ((hi_half >> (i * 4)) & 0x0F) as u8;
             vram[off + byte_idx0] = (vram[off + byte_idx0] & 0xF0) | n0;
             vram[off + byte_idx1] = (vram[off + byte_idx1] & 0xF0) | n1;
+        }
+    }
+}
+
+/// Fast 16-pixel VRAM write for sixteen horizontally adjacent pixels
+/// `(x..x + 16, y)` when `(x & 15) == 0` in `PSMT8` (one 128-bit quadword,
+/// single page/block swizzle computation).
+#[inline(always)]
+pub fn write_ct8_16(
+    vram: &mut [u8],
+    base_blocks: u32,
+    bw_blocks: u32,
+    x: u32,
+    y: u32,
+    lo: u64,
+    hi: u64,
+) {
+    if vram.len() < VRAM_LEN {
+        return;
+    }
+    let bw_b = if bw_blocks == 0 { 1 } else { bw_blocks };
+    let ppr_raw = bw_b >> 1;
+    let pages_per_row = if ppr_raw == 0 { 1 } else { ppr_raw };
+    let page = (y >> 6) * pages_per_row + (x >> 7);
+    let bx = ((x & 127) >> 4) as usize;
+    let by = ((y & 63) >> 4) as usize;
+    let block = BLOCK_32[by][bx] as usize;
+    let ly = (y & 15) as usize;
+    let col = ly >> 2;
+    let cy = ly & 3;
+    let xor = ((col ^ (cy >> 1)) & 1) << 2;
+    let sub0 = cy >> 1;
+    let sub1 = 2 | sub0;
+    let base_col = (base_blocks as usize * WORDS_PER_BLOCK)
+        + (page as usize * WORDS_PER_PAGE)
+        + (block * WORDS_PER_BLOCK)
+        + (col << 4);
+    let row = &COL_32[cy & 1];
+    let b0 = lo.to_le_bytes();
+    let b1 = hi.to_le_bytes();
+    for i in 0..8usize {
+        let w = (base_col + usize::from(row[i ^ xor])) & (VRAM_WORDS - 1);
+        let off = w * 4;
+        vram[off + sub0] = b0[i];
+        vram[off + sub1] = b1[i];
+    }
+}
+
+/// Fast 32-pixel VRAM write for thirty-two horizontally adjacent pixels
+/// `(x..x + 32, y)` when `(x & 31) == 0` in `PSMT4` (one 128-bit quadword,
+/// single page/block swizzle computation).
+#[inline(always)]
+pub fn write_ct4_32(
+    vram: &mut [u8],
+    base_blocks: u32,
+    bw_blocks: u32,
+    x: u32,
+    y: u32,
+    lo: u64,
+    hi: u64,
+) {
+    if vram.len() < VRAM_LEN {
+        return;
+    }
+    let bw_b = if bw_blocks == 0 { 1 } else { bw_blocks };
+    let ppr_raw = bw_b >> 1;
+    let pages_per_row = if ppr_raw == 0 { 1 } else { ppr_raw };
+    let page = (y >> 7) * pages_per_row + (x >> 7);
+    let bx = ((x & 127) >> 5) as usize;
+    let by = ((y & 127) >> 4) as usize;
+    let block = BLOCK_16[by][bx] as usize;
+    let ly = (y & 15) as usize;
+    let col = ly >> 2;
+    let cy = ly & 3;
+    let xor = ((col ^ (cy >> 1)) & 1) << 2;
+    let base_col = (base_blocks as usize * WORDS_PER_BLOCK)
+        + (page as usize * WORDS_PER_PAGE)
+        + (block * WORDS_PER_BLOCK)
+        + (col << 4);
+    let row = &COL_32[cy & 1];
+    let hi_nib = (cy >> 1) != 0;
+    let w0 = lo as u32;
+    let w1 = (lo >> 32) as u32;
+    let w2 = hi as u32;
+    let w3 = (hi >> 32) as u32;
+    if hi_nib {
+        for i in 0..8usize {
+            let w = (base_col + usize::from(row[i ^ xor])) & (VRAM_WORDS - 1);
+            let off = w * 4;
+            let sh = i * 4;
+            vram[off] = (vram[off] & 0x0F) | ((((w0 >> sh) & 0x0F) as u8) << 4);
+            vram[off + 1] = (vram[off + 1] & 0x0F) | ((((w1 >> sh) & 0x0F) as u8) << 4);
+            vram[off + 2] = (vram[off + 2] & 0x0F) | ((((w2 >> sh) & 0x0F) as u8) << 4);
+            vram[off + 3] = (vram[off + 3] & 0x0F) | ((((w3 >> sh) & 0x0F) as u8) << 4);
+        }
+    } else {
+        for i in 0..8usize {
+            let w = (base_col + usize::from(row[i ^ xor])) & (VRAM_WORDS - 1);
+            let off = w * 4;
+            let sh = i * 4;
+            vram[off] = (vram[off] & 0xF0) | (((w0 >> sh) & 0x0F) as u8);
+            vram[off + 1] = (vram[off + 1] & 0xF0) | (((w1 >> sh) & 0x0F) as u8);
+            vram[off + 2] = (vram[off + 2] & 0xF0) | (((w2 >> sh) & 0x0F) as u8);
+            vram[off + 3] = (vram[off + 3] & 0xF0) | (((w3 >> sh) & 0x0F) as u8);
         }
     }
 }

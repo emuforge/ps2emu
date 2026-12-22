@@ -6,8 +6,8 @@
 
 use crate::regs::TransferState;
 use crate::vram::{
-    Psm, read_pixel_raw, write_ct4_hex, write_ct8_oct, write_ct16_quad, write_ct32_pair,
-    write_pixel_raw,
+    Psm, read_pixel_raw, write_ct4_32, write_ct4_hex, write_ct8_16, write_ct8_oct, write_ct16_quad,
+    write_ct32_pair, write_pixel_raw,
 };
 
 /// Starts a transfer when `TRXDIR` (`53h`) is written (ps2tek, "GS
@@ -26,6 +26,128 @@ pub fn start_transfer(vram: &mut [u8], tr: &mut TransferState, dir: u8) {
     if tr.trxdir == 2 {
         exec_local_to_local(vram, tr);
         tr.trxdir = 3;
+    }
+}
+
+/// Writes a slice of 128-bit GIF `IMAGE`-mode quadwords (`lo` then `hi`) into
+/// VRAM for an active host-to-local transfer (`TRXDIR == 0`), hoisting register
+/// decoding out of the inner loop.
+pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u128]) {
+    if tr.trxdir != 0 || qwords.is_empty() {
+        return;
+    }
+    let (w, h) = tr.size();
+    if w == 0 || h == 0 || u32::from(tr.ty) >= h {
+        tr.trxdir = 3;
+        return;
+    }
+    let dbp = tr.dbp();
+    let dbw = tr.dbw();
+    let dpsm = tr.dpsm();
+    let (dsax, dsay) = tr.dst_pos();
+
+    match dpsm {
+        Psm::Ct32 | Psm::Z32 => {
+            for &qw in qwords {
+                if tr.trxdir != 0 {
+                    break;
+                }
+                let lo = qw as u64;
+                let hi = (qw >> 64) as u64;
+                let tx = u32::from(tr.tx);
+                let ty = u32::from(tr.ty);
+                let x0 = (dsax + tx) & 0x7FF;
+                if tx + 4 <= w && (x0 & 1) == 0 {
+                    let y = (dsay + ty) & 0x7FF;
+                    write_ct32_pair(vram, dbp, dbw, dpsm, x0, y, lo);
+                    write_ct32_pair(vram, dbp, dbw, dpsm, (x0 + 2) & 0x7FF, y, hi);
+                    advance_cursor_n(tr, 4, w, h);
+                } else {
+                    write_hwreg(vram, tr, lo);
+                    write_hwreg(vram, tr, hi);
+                }
+            }
+        }
+        Psm::Ct16 | Psm::Ct16S | Psm::Z16 | Psm::Z16S => {
+            for &qw in qwords {
+                if tr.trxdir != 0 {
+                    break;
+                }
+                let lo = qw as u64;
+                let hi = (qw >> 64) as u64;
+                let tx = u32::from(tr.tx);
+                let ty = u32::from(tr.ty);
+                let x0 = (dsax + tx) & 0x7FF;
+                if tx + 8 <= w && (x0 & 3) == 0 {
+                    let y = (dsay + ty) & 0x7FF;
+                    write_ct16_quad(vram, dbp, dbw, dpsm, x0, y, lo);
+                    write_ct16_quad(vram, dbp, dbw, dpsm, (x0 + 4) & 0x7FF, y, hi);
+                    advance_cursor_n(tr, 8, w, h);
+                } else {
+                    write_hwreg(vram, tr, lo);
+                    write_hwreg(vram, tr, hi);
+                }
+            }
+        }
+        Psm::Ct8 => {
+            for &qw in qwords {
+                if tr.trxdir != 0 {
+                    break;
+                }
+                let lo = qw as u64;
+                let hi = (qw >> 64) as u64;
+                let tx = u32::from(tr.tx);
+                let ty = u32::from(tr.ty);
+                let x0 = (dsax + tx) & 0x7FF;
+                if tx + 16 <= w && (x0 & 15) == 0 {
+                    let y = (dsay + ty) & 0x7FF;
+                    write_ct8_16(vram, dbp, dbw, x0, y, lo, hi);
+                    advance_cursor_n(tr, 16, w, h);
+                } else if tx + 16 <= w && (x0 & 7) == 0 {
+                    let y = (dsay + ty) & 0x7FF;
+                    write_ct8_oct(vram, dbp, dbw, x0, y, lo);
+                    write_ct8_oct(vram, dbp, dbw, (x0 + 8) & 0x7FF, y, hi);
+                    advance_cursor_n(tr, 16, w, h);
+                } else {
+                    write_hwreg(vram, tr, lo);
+                    write_hwreg(vram, tr, hi);
+                }
+            }
+        }
+        Psm::Ct4 => {
+            for &qw in qwords {
+                if tr.trxdir != 0 {
+                    break;
+                }
+                let lo = qw as u64;
+                let hi = (qw >> 64) as u64;
+                let tx = u32::from(tr.tx);
+                let ty = u32::from(tr.ty);
+                let x0 = (dsax + tx) & 0x7FF;
+                if tx + 32 <= w && (x0 & 31) == 0 {
+                    let y = (dsay + ty) & 0x7FF;
+                    write_ct4_32(vram, dbp, dbw, x0, y, lo, hi);
+                    advance_cursor_n(tr, 32, w, h);
+                } else if tx + 32 <= w && (x0 & 15) == 0 {
+                    let y = (dsay + ty) & 0x7FF;
+                    write_ct4_hex(vram, dbp, dbw, x0, y, lo);
+                    write_ct4_hex(vram, dbp, dbw, (x0 + 16) & 0x7FF, y, hi);
+                    advance_cursor_n(tr, 32, w, h);
+                } else {
+                    write_hwreg(vram, tr, lo);
+                    write_hwreg(vram, tr, hi);
+                }
+            }
+        }
+        _ => {
+            for &qw in qwords {
+                if tr.trxdir != 0 {
+                    break;
+                }
+                write_hwreg(vram, tr, qw as u64);
+                write_hwreg(vram, tr, (qw >> 64) as u64);
+            }
+        }
     }
 }
 

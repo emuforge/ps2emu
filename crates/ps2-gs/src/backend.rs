@@ -96,7 +96,9 @@ pub trait GsBackend: Send + Any {
     fn config(&self) -> GsRenderConfig;
 
     /// Notifies the backend that CPU/DMA transfers modified canonical 4 MB VRAM.
-    fn on_vram_write(&mut self, vram: &[u8]);
+    /// `dirty_pages` is a 512-bit mask of 8 KiB GS VRAM pages touched since the
+    /// last notification (`[u64::MAX; 8]` means check all pages).
+    fn on_vram_write(&mut self, vram: &[u8], dirty_pages: [u64; 8]);
 
     /// Submits one completed primitive to the hardware renderer.
     ///
@@ -138,20 +140,29 @@ pub trait GsBackend: Send + Any {
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
-/// Non-serialized slot holding an optional [`GsBackend`] while preserving
-/// `Clone`, `Debug`, `Default`, `PartialEq`, and `Eq` on [`crate::Gs`].
+/// Non-serialized slot holding an optional [`GsBackend`] and its dirty VRAM
+/// page bitmask while preserving `Clone`, `Debug`, `Default`, `PartialEq`, and
+/// `Eq` on [`crate::Gs`].
 #[derive(Default)]
-pub(crate) struct BackendSlot(pub(crate) Option<Box<dyn GsBackend>>);
+pub(crate) struct BackendSlot {
+    pub(crate) backend: Option<Box<dyn GsBackend>>,
+    pub(crate) dirty_pages: [u64; 8],
+    pub(crate) transfer_marked: bool,
+}
 
 impl Clone for BackendSlot {
     fn clone(&self) -> Self {
-        Self(None)
+        Self::default()
     }
 }
 
 impl fmt::Debug for BackendSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(if self.0.is_some() { "BackendSlot(Some(..))" } else { "BackendSlot(None)" })
+        f.write_str(if self.backend.is_some() {
+            "BackendSlot(Some(..))"
+        } else {
+            "BackendSlot(None)"
+        })
     }
 }
 

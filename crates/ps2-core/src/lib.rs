@@ -588,7 +588,9 @@ impl DmaPeers for MachineDmaPeers<'_> {
                                 );
                             }
                         }
-                        if total >= data.len() || moved == 0 || self.vifs.vif1.fifo_free_qwords() == 0
+                        if total >= data.len()
+                            || moved == 0
+                            || self.vifs.vif1.fifo_free_qwords() == 0
                         {
                             break;
                         }
@@ -601,11 +603,17 @@ impl DmaPeers for MachineDmaPeers<'_> {
                     let mut total = 0usize;
                     while total < data.len() {
                         let q_now = now.saturating_add((total as u64) * 2);
+                        let direct =
+                            self.gif.transfer_qwords_path3_direct(&data[total..], self.gs, q_now);
+                        if direct > 0 {
+                            total += direct;
+                            continue;
+                        }
                         let moved = self.gif.transfer_qwords(dir, &mut data[total..], q_now);
                         total += moved;
                         if moved > 0 {
                             // Drain PATH3 FIFO immediately after each burst (including full
-                            // 16-qword DMAC batches) so PATH3 transfers at full bus bandwidth
+                            // DMAC batches) so PATH3 transfers at full bus bandwidth
                             // instead of stalling on a full 16-qword FIFO between slices.
                             let drain_to = now.saturating_add((total as u64) * 2);
                             drain_gif_to_gs(self.gif, self.gs, drain_to);
@@ -2999,11 +3007,7 @@ impl Machine {
             let vif1_waiting = self.vus.vu1.running
                 && (self.bus.channels[EeChannel::Vif1 as usize].active()
                     || self.vifs.vif1.fifo_free_qwords() < 16);
-            let step = if vif1_waiting {
-                self.slice_cycles.min(ps2_vu::DEFAULT_SLICE_CYCLES)
-            } else {
-                self.slice_cycles
-            };
+            let step = if vif1_waiting { self.slice_cycles.min(512) } else { self.slice_cycles };
             self.vus.vu1.at.saturating_add(step)
         } else {
             NEVER

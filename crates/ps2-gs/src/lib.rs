@@ -329,7 +329,9 @@ impl Gs {
             self.prmodecont &= 1;
             self.colclamp &= 1;
             self.vram_cpu_dirty = false;
-            if let Some(backend) = self.backend.0.as_deref_mut() {
+            self.backend.dirty_pages = [0; 8];
+            self.backend.transfer_marked = false;
+            if let Some(backend) = self.backend.backend.as_deref_mut() {
                 backend.on_load_state(&self.vram, &self.clut);
             }
         }
@@ -352,9 +354,11 @@ impl Gs {
             standard,
             ..Self::default()
         };
-        if let Some(b) = backend.0.as_deref_mut() {
+        if let Some(b) = backend.backend.as_deref_mut() {
             b.on_load_state(&self.vram, &self.clut);
         }
+        backend.dirty_pages = [0; 8];
+        backend.transfer_marked = false;
         self.backend = backend;
     }
 
@@ -364,24 +368,63 @@ impl Gs {
             b.on_load_state(&self.vram, &self.clut);
         }
         self.vram_cpu_dirty = false;
-        self.backend = backend::BackendSlot(backend);
+        self.backend =
+            backend::BackendSlot { backend, dirty_pages: [0; 8], transfer_marked: false };
     }
 
     /// Detaches and returns any attached hardware rendering backend without
     /// altering guest GS state.
     pub fn take_backend(&mut self) -> Option<Box<dyn GsBackend>> {
-        self.backend.0.take()
+        self.backend.dirty_pages = [0; 8];
+        self.backend.transfer_marked = false;
+        self.backend.backend.take()
     }
 
     /// Returns a mutable reference to the attached hardware backend, if any.
     pub fn backend_mut(&mut self) -> Option<&mut dyn GsBackend> {
-        self.backend.0.as_deref_mut()
+        self.backend.backend.as_deref_mut()
     }
 
     /// Returns `true` when a hardware rendering backend is attached.
     #[must_use]
     pub fn has_backend(&self) -> bool {
-        self.backend.0.is_some()
+        self.backend.backend.is_some()
+    }
+
+    #[inline]
+    fn mark_current_transfer_dirty(&mut self) {
+        if self.backend.backend.is_none() || self.backend.transfer_marked {
+            return;
+        }
+        let (w, h) = self.transfer.size();
+        let (dsax, dsay) = self.transfer.dst_pos();
+        let mask = vram::rect_page_mask(
+            self.transfer.dbp(),
+            self.transfer.dbw(),
+            self.transfer.dpsm(),
+            dsax,
+            dsay,
+            w,
+            h,
+        );
+        for (dst, src) in self.backend.dirty_pages.iter_mut().zip(mask) {
+            *dst |= src;
+        }
+        self.backend.transfer_marked = true;
+    }
+
+    #[inline]
+    fn flush_dirty_vram_to_backend(&mut self) {
+        if !self.vram_cpu_dirty {
+            return;
+        }
+        let dirty_pages = self.backend.dirty_pages;
+        if let Some(b) = self.backend.backend.as_deref_mut() {
+            b.on_vram_write(&self.vram, dirty_pages);
+        }
+        self.backend.dirty_pages = [0; 8];
+        self.backend.transfer_marked = false;
+        self.vram_cpu_dirty = false;
     }
 
     /// Selects the video standard (`NTSC` or `PAL`), keeping `frame_cycle` in
@@ -642,18 +685,13 @@ impl Gs {
     /// hardware backend (upscaled + FXAA + deinterlacing) when present or
     /// falling back to exact 1x software readout. Returns `(width, height)`.
     pub fn readout_display_frame_scaled(&mut self, out_rgba: &mut Vec<u8>) -> (u32, u32) {
-        if self.backend.0.is_some() {
+        if self.backend.backend.is_some() {
             let circuit = self.display_circuit();
             let smode2 = self.privileged[Privileged::Smode2 as usize];
             let interlaced_frame = (smode2 & 0x3) == 0x3 && circuit.height > 256;
             let odd_field = self.odd_field;
-            if self.vram_cpu_dirty {
-                if let Some(b) = self.backend.0.as_deref_mut() {
-                    b.on_vram_write(&self.vram);
-                }
-                self.vram_cpu_dirty = false;
-            }
-            if let Some(b) = self.backend.0.as_deref_mut()
+            self.flush_dirty_vram_to_backend();
+            if let Some(b) = self.backend.backend.as_deref_mut()
                 && let Some((w, h)) =
                     b.render_display(&self.vram, circuit, interlaced_frame, odd_field, out_rgba)
             {
@@ -671,11 +709,8 @@ impl Gs {
 
     fn kick_draw(&mut self, attrs: DrawAttrs, ctx: Context, count: u8) {
         let vertices = self.vtx_queue;
-        if let Some(backend) = self.backend.0.as_deref_mut() {
-            if self.vram_cpu_dirty {
-                backend.on_vram_write(&self.vram);
-                self.vram_cpu_dirty = false;
-            }
+        if self.backend.backend.is_some() {
+            self.flush_dirty_vram_to_backend();
             let prim = GsDrawPrim {
                 attrs,
                 ctx,
@@ -687,7 +722,9 @@ impl Gs {
                 vertices,
                 vertex_count: count,
             };
-            if backend.on_draw(&prim, &self.vram, &self.clut) {
+            if let Some(backend) = self.backend.backend.as_deref_mut()
+                && backend.on_draw(&prim, &self.vram, &self.clut)
+            {
                 return;
             }
         }
@@ -871,18 +908,22 @@ impl GsInput for Gs {
             reg::FRAME_2 => self.contexts[1].frame = value,
             reg::ZBUF_1 => self.contexts[0].zbuf = value,
             reg::ZBUF_2 => self.contexts[1].zbuf = value,
-            reg::BITBLTBUF => self.transfer.bitbltbuf = value,
-            reg::TRXPOS => self.transfer.trxpos = value,
-            reg::TRXREG => self.transfer.trxreg = value,
+            reg::BITBLTBUF => {
+                self.transfer.bitbltbuf = value;
+                self.backend.transfer_marked = false;
+            }
+            reg::TRXPOS => {
+                self.transfer.trxpos = value;
+                self.backend.transfer_marked = false;
+            }
+            reg::TRXREG => {
+                self.transfer.trxreg = value;
+                self.backend.transfer_marked = false;
+            }
             reg::TRXDIR => {
                 let dir = (value & 0x3) as u8;
-                if dir == 1
-                    && let Some(backend) = self.backend.0.as_deref_mut()
-                {
-                    if self.vram_cpu_dirty {
-                        backend.on_vram_write(&self.vram);
-                        self.vram_cpu_dirty = false;
-                    }
+                if dir == 1 && self.backend.backend.is_some() {
+                    self.flush_dirty_vram_to_backend();
                     let sbp = (self.transfer.bitbltbuf & 0x3FFF) as u32;
                     let sbw = (((self.transfer.bitbltbuf >> 16) & 0x3F) as u32).max(1);
                     let spsm = vram::Psm::from_u8(((self.transfer.bitbltbuf >> 24) & 0x3F) as u8);
@@ -890,16 +931,32 @@ impl GsInput for Gs {
                     let sy = ((self.transfer.trxpos >> 16) & 0x7FF) as u32;
                     let w = (self.transfer.trxreg & 0xFFF) as u32;
                     let h = ((self.transfer.trxreg >> 32) & 0xFFF) as u32;
-                    backend.on_local_to_host_readback(&mut self.vram, sbp, sbw, spsm, sx, sy, w, h);
+                    if let Some(backend) = self.backend.backend.as_deref_mut() {
+                        backend.on_local_to_host_readback(
+                            &mut self.vram,
+                            sbp,
+                            sbw,
+                            spsm,
+                            sx,
+                            sy,
+                            w,
+                            h,
+                        );
+                    }
                 }
+                self.backend.transfer_marked = false;
                 transfer::start_transfer(&mut self.vram, &mut self.transfer, dir);
                 if dir == 2 {
+                    self.mark_current_transfer_dirty();
                     self.vram_cpu_dirty = true;
                 }
             }
             reg::HWREG => {
+                if self.transfer.trxdir == 0 {
+                    self.mark_current_transfer_dirty();
+                    self.vram_cpu_dirty = true;
+                }
                 transfer::write_hwreg(&mut self.vram, &mut self.transfer, value);
-                self.vram_cpu_dirty = true;
             }
             reg::SIGNAL => {
                 // `ps2autotests` (`97469ff`, `gs/signal.elf`): masked update of
@@ -947,8 +1004,20 @@ impl GsInput for Gs {
 
     fn write_image(&mut self, value: u64, now: Cycle) {
         self.catch_up(now);
+        if self.transfer.trxdir == 0 {
+            self.mark_current_transfer_dirty();
+            self.vram_cpu_dirty = true;
+        }
         transfer::write_hwreg(&mut self.vram, &mut self.transfer, value);
-        self.vram_cpu_dirty = true;
+    }
+
+    fn write_image_qwords(&mut self, qwords: &[u128], now: Cycle) {
+        self.catch_up(now);
+        if self.transfer.trxdir == 0 && !qwords.is_empty() {
+            self.mark_current_transfer_dirty();
+            self.vram_cpu_dirty = true;
+            transfer::write_hwreg_qwords(&mut self.vram, &mut self.transfer, qwords);
+        }
     }
 
     fn read_image(&mut self, now: Cycle) -> Option<u64> {

@@ -32,6 +32,14 @@ pub trait GsInput {
     /// 64 bits of image data for a transfer into the GS's memory (`HWREG`, and
     /// the GIF's image mode).
     fn write_image(&mut self, value: u64, now: Cycle);
+    /// Batched 128-bit image quadwords for a GIF `IMAGE` mode transfer (low 64
+    /// bits first, then high 64 bits). Defaults to calling [`Self::write_image`].
+    fn write_image_qwords(&mut self, qwords: &[u128], now: Cycle) {
+        for &qw in qwords {
+            self.write_image(qw as u64, now);
+            self.write_image((qw >> 64) as u64, now);
+        }
+    }
     /// 64 bits of image data from the GS's memory, when the transfer goes the
     /// other way (`BUSDIR`); `None` when there is none yet.
     fn read_image(&mut self, now: Cycle) -> Option<u64>;

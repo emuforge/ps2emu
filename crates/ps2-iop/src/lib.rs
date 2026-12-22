@@ -419,7 +419,9 @@ impl Iop {
     fn next_hw_event_iop_with(&self, dreq: impl FnMut(IopChannel) -> bool) -> u64 {
         let mut earliest = self.next_timer_event_iop();
         if dma::any_channel_ready(&self.channels, &self.dma_control, dreq) {
-            earliest = earliest.min(self.iop_cycle.saturating_add(dma::CYCLES_PER_WORD));
+            // Wake the EE in 256-word IOP DMA bursts (2048 EE cycles) instead of every
+            // 1 word (8 EE cycles); EE SIF/DMA accesses still catch up IOP immediately.
+            earliest = earliest.min(self.iop_cycle.saturating_add(256 * dma::CYCLES_PER_WORD));
         }
         earliest
     }
