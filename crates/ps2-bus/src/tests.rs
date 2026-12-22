@@ -1295,3 +1295,73 @@ fn external_peer_multi_qword_batching_partial_accept_and_interleave() {
     assert_eq!(ipeer.tx_log, vec![0xE0, 0xE1, 0xE2, 0xE3]);
     assert_eq!(ipeer.end_count, 1);
 }
+
+#[test]
+fn dmac_wait_for_dreq_resumes_stalled_channel_within_same_slice() {
+    struct DelayedReadyPeer {
+        tx_log: Vec<u128>,
+        tx_cycles: Vec<Cycle>,
+        busy_until: Cycle,
+        end_count: usize,
+    }
+
+    impl DmaPeers for DelayedReadyPeer {
+        fn dreq(&mut self, channel: EeChannel, now: Cycle) -> Option<bool> {
+            (channel == EeChannel::Vif1).then_some(now >= self.busy_until)
+        }
+
+        fn transfer_qwords(
+            &mut self,
+            channel: EeChannel,
+            dir: Direction,
+            data: &mut [Qword],
+            now: Cycle,
+        ) -> Option<usize> {
+            if channel != EeChannel::Vif1 || dir != Direction::ToPeer || now < self.busy_until {
+                return Some(0);
+            }
+            // Accept 2 quadwords, then simulate a 20-cycle VU1/VIF1 busy stall.
+            let take = data.len().min(2);
+            for (i, &q) in data[..take].iter().enumerate() {
+                self.tx_log.push(q);
+                self.tx_cycles.push(now + (i as u64) * 2);
+            }
+            self.busy_until = now + (take as u64) * 2 + 20;
+            Some(take)
+        }
+
+        fn end(&mut self, channel: EeChannel, _now: Cycle) {
+            if channel == EeChannel::Vif1 {
+                self.end_count += 1;
+            }
+        }
+
+        fn wait_for_dreq(&mut self, channel: EeChannel, now: Cycle, limit: Cycle) -> Option<Cycle> {
+            if channel == EeChannel::Vif1 && self.busy_until > now && self.busy_until <= limit {
+                Some(self.busy_until)
+            } else {
+                None
+            }
+        }
+    }
+
+    let mut bus = Bus::new(0, false);
+    bus.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
+    for i in 0..6u32 {
+        bus.write128(0x100 + i * 16, u128::from(0xA0 + i), 0);
+    }
+    let vif1 = EeChannel::Vif1.base();
+    bus.write32(vif1 + dmac::MADR_OFFSET, 0x100, 0);
+    bus.write32(vif1 + dmac::QWC_OFFSET, 6, 0);
+    bus.write32(vif1 + dmac::CHCR_OFFSET, dmac::CHCR_DIR | dmac::CHCR_STR, 0);
+
+    let mut peer =
+        DelayedReadyPeer { tx_log: Vec::new(), tx_cycles: Vec::new(), busy_until: 0, end_count: 0 };
+
+    // One 100-cycle slice must transfer all 3 bursts (6 quadwords total) with
+    // exact 20-cycle stalls between bursts instead of aborting on the first stall.
+    bus.catch_up_with_peers(100, &mut peer);
+    assert_eq!(peer.tx_log, vec![0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5]);
+    assert_eq!(peer.end_count, 1);
+    assert!(!bus.channels[EeChannel::Vif1 as usize].active());
+}

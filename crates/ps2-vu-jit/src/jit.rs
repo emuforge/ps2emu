@@ -170,6 +170,13 @@ fn build_lane_masks() -> [[u32; 4]; 16] {
     masks
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopMode {
+    None,
+    Cop2Ready,
+    VifReady { wait_path1: bool },
+}
+
 impl VuJit {
     /// Allocates W^X code memory via `forge-jit-memory` and emits entry/exit
     /// trampolines for the given vector unit (`Unit::Vu0` or `Unit::Vu1`).
@@ -269,7 +276,7 @@ impl VuJit {
     /// possible, falling back cleanly to `vu.step_one_cycle()` for `E`/`D`/`T`/`M`
     /// bits, `XGKICK`, `EFU`, flag-delay edge cases, or idle pipelines.
     pub fn catch_up(&mut self, vu: &mut Vu, to: Cycle) {
-        self.catch_up_inner(vu, to, None::<fn([u32; 4]) -> bool>, false);
+        self.catch_up_inner(vu, to, None::<fn([u32; 4]) -> bool>, StopMode::None);
     }
 
     /// Advances VU0 up to `to`, stopping immediately at the exact cycle VU0
@@ -277,7 +284,7 @@ impl VuJit {
     /// so stalled EE COP2 interlocks (`QMFC2.I`, `CFC2.I`, `VWAITQ`) resume
     /// without single-stepping 1 cycle at a time.
     pub fn catch_up_until_cop2_ready(&mut self, vu: &mut Vu, to: Cycle) {
-        self.catch_up_inner(vu, to, None::<fn([u32; 4]) -> bool>, true);
+        self.catch_up_inner(vu, to, None::<fn([u32; 4]) -> bool>, StopMode::Cop2Ready);
     }
 
     /// Advances VU1 to `to`, streaming `XGKICK` PATH1 quadwords directly into
@@ -290,7 +297,21 @@ impl VuJit {
         to: Cycle,
         on_path1_qw: impl FnMut([u32; 4]) -> bool,
     ) {
-        self.catch_up_inner(vu, to, Some(on_path1_qw), false);
+        self.catch_up_inner(vu, to, Some(on_path1_qw), StopMode::None);
+    }
+
+    /// Advances VU1 up to `to` with direct PATH1 streaming, stopping at the
+    /// exact cycle VIF1 can resume (`!vu.running` and, if `wait_path1` is set,
+    /// `!vu.xgkick.active && vu.xgkick.out_len == 0`) without fast-forwarding
+    /// `vu.at` to `to`.
+    pub fn catch_up_with_path1_sink_until_vif_ready(
+        &mut self,
+        vu: &mut Vu,
+        to: Cycle,
+        wait_path1: bool,
+        on_path1_qw: impl FnMut([u32; 4]) -> bool,
+    ) {
+        self.catch_up_inner(vu, to, Some(on_path1_qw), StopMode::VifReady { wait_path1 });
     }
 
     fn catch_up_inner<F: FnMut([u32; 4]) -> bool>(
@@ -298,13 +319,16 @@ impl VuJit {
         vu: &mut Vu,
         to: Cycle,
         mut path1_sink: Option<F>,
-        stop_on_cop2_ready: bool,
+        stop_mode: StopMode,
     ) {
         if to <= vu.at {
             return;
         }
         if vu.code.len() != self.unit.mem_len() || vu.data.len() != self.unit.mem_len() {
-            vu.catch_up(to);
+            match stop_mode {
+                StopMode::VifReady { wait_path1 } => vu.catch_up_until_vif_ready(to, wait_path1),
+                _ => vu.catch_up(to),
+            }
             return;
         }
         if self.cached_code_gen != vu.code_gen.0 {
@@ -315,11 +339,20 @@ impl VuJit {
         }
 
         while vu.at < to {
-            if stop_on_cop2_ready && !vu.running && !vu.fdiv.busy {
-                break;
+            match stop_mode {
+                StopMode::Cop2Ready if !vu.running && !vu.fdiv.busy => break,
+                StopMode::VifReady { wait_path1 }
+                    if !vu.running
+                        && (!wait_path1 || (!vu.xgkick.active && vu.xgkick.out_len == 0)) =>
+                {
+                    break;
+                }
+                _ => {}
             }
             if vu.is_completely_idle() {
-                vu.at = to;
+                if !matches!(stop_mode, StopMode::VifReady { .. }) {
+                    vu.at = to;
+                }
                 break;
             }
 
@@ -330,7 +363,7 @@ impl VuJit {
                     vu.fmac.tick(&mut vu.mac_flags, &mut vu.clip_flags, &mut vu.status_flags);
                     vu.at += 1;
                 }
-                if !vu.fmac.is_active() {
+                if !vu.fmac.is_active() && !matches!(stop_mode, StopMode::VifReady { .. }) {
                     vu.at = to;
                 }
                 break;
@@ -371,7 +404,9 @@ impl VuJit {
                     }
                     continue;
                 }
-                vu.at = to;
+                if !matches!(stop_mode, StopMode::VifReady { .. }) {
+                    vu.at = to;
+                }
                 break;
             }
 

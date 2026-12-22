@@ -64,4 +64,15 @@ impl VuJit {
         use ps2_types::sched::Timed;
         vu.catch_up(to);
     }
+
+    /// Fallback PATH1 streaming catch-up until VIF ready.
+    pub fn catch_up_with_path1_sink_until_vif_ready(
+        &mut self,
+        vu: &mut ps2_vu::Vu,
+        to: ps2_types::Cycle,
+        wait_path1: bool,
+        _on_path1_qw: impl FnMut([u32; 4]) -> bool,
+    ) {
+        vu.catch_up_until_vif_ready(to, wait_path1);
+    }
 }

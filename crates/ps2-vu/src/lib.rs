@@ -1522,6 +1522,27 @@ impl Timed for Vu {
     }
 }
 
+impl Vu {
+    /// Advances the VU up to `to`, stopping at the exact cycle the unit becomes
+    /// ready for a stalled VIF (`!running` and, when `wait_path1` is set, also
+    /// `!xgkick.active && xgkick.out_len == 0`) without fast-forwarding `self.at`
+    /// past that completion cycle.
+    pub fn catch_up_until_vif_ready(&mut self, to: Cycle, wait_path1: bool) {
+        if to <= self.at {
+            return;
+        }
+        while self.at < to {
+            if !self.running && (!wait_path1 || (!self.xgkick.active && self.xgkick.out_len == 0)) {
+                break;
+            }
+            if self.is_completely_idle() {
+                break;
+            }
+            self.step_one_cycle();
+        }
+    }
+}
+
 impl Cop2 for Vu {
     fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome {
         if !self.running && !self.fdiv.busy && !self.efu.busy {

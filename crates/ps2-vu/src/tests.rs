@@ -1347,3 +1347,24 @@ fn vu1_efu_binary_microprogram_matches_efu_expected_vectors() {
     vu.start_micro(0);
     assert!(lazy_matches_stepped(&vu, 0, 80));
 }
+
+#[test]
+fn catch_up_until_vif_ready_stops_at_exact_completion_cycle() {
+    let nop = 0x0000_02FFu32;
+    let e_nop = 0x4000_02FFu32;
+    let lower_nop = 0x8000_033Cu32;
+
+    let mut vu = Vu::new(Unit::Vu1);
+    vu.write_micro_pair(0, nop, lower_nop);
+    vu.write_micro_pair(1, nop, lower_nop);
+    vu.write_micro_pair(2, e_nop, lower_nop);
+    vu.write_micro_pair(3, nop, lower_nop);
+    vu.at = 100;
+    vu.start_micro(0);
+
+    // Microprogram runs 4 cycles (pairs 0, 1, 2 with E-bit, and delay slot pair 3)
+    // and must stop at cycle 104 without fast-forwarding `at` to the 1000 limit.
+    vu.catch_up_until_vif_ready(1000, false);
+    assert!(!vu.running);
+    assert_eq!(vu.at, 104);
+}

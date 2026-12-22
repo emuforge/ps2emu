@@ -176,6 +176,15 @@ pub trait DmaPeers {
             p.end(now);
         }
     }
+
+    /// If `channel` is currently waiting on `dreq` because a paired unit behind
+    /// the peer (such as VU1 behind VIF1) is busy, optionally advances that
+    /// unit up to `limit` and returns the earliest EE cycle `<= limit` at which
+    /// `dreq` becomes asserted again. Returns `None` if still stalled through
+    /// `limit`.
+    fn wait_for_dreq(&mut self, _channel: EeChannel, _now: Cycle, _limit: Cycle) -> Option<Cycle> {
+        None
+    }
 }
 
 /// A [`DmaPeers`] with no external peers attached (used for standalone bus and
@@ -704,12 +713,38 @@ pub fn advance(
     let bus_end = Domain::BUS.own_at(to);
     let mut remaining = bus_end.saturating_sub(bus_start);
     let mut done = 0u64;
+    let mut last_wake_bus: Option<u64> = None;
 
     while remaining > 0 {
         if !dmac.enabled() {
             break;
         }
         let Some(ch) = first_runnable_channel(dmac, channels) else {
+            let cur_bus = bus_start + done;
+            let ee_now = Domain::BUS.ee_at(cur_bus);
+            let mut woke_any = false;
+            for ch in EeChannel::ALL {
+                let state = &channels[ch as usize];
+                if state.active()
+                    && dmac.channel_permitted(ch)
+                    && state.waiting_dreq
+                    && !state.mfifo_stalled
+                    && let Some(ready_at) = peers.wait_for_dreq(ch, ee_now, to)
+                {
+                    let next_bus = Domain::BUS.own_at(ready_at).clamp(cur_bus, bus_end);
+                    if next_bus > cur_bus || last_wake_bus != Some(cur_bus) {
+                        last_wake_bus = Some(next_bus);
+                        done = next_bus - bus_start;
+                        remaining = bus_end - next_bus;
+                        channels[ch as usize].waiting_dreq = false;
+                        woke_any = true;
+                        break;
+                    }
+                }
+            }
+            if woke_any {
+                continue;
+            }
             break;
         };
         let bus_now = Domain::BUS.ee_at(bus_start + done + 1);

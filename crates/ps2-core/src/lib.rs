@@ -470,6 +470,37 @@ struct MachineDmaPeers<'a> {
     gs: &'a mut ps2_gs::Gs,
     ipu: &'a mut ps2_ipu::Ipu,
     sif: &'a mut ps2_sif::Sif,
+    vu1_jit: Option<&'a mut ps2_vu_jit::VuJit>,
+}
+
+impl MachineDmaPeers<'_> {
+    #[inline]
+    fn sync_vu1_signals(&mut self) {
+        let active = self.gif.arbiter.active();
+        self.vus.vu1.signals = ps2_vu::VuSignals {
+            gif_path1_ready: !self.gif.is_paused()
+                && !self.gif.dir_gs_to_ee
+                && matches!(active, None | Some(GifPath::Path1)),
+            vif_itop: self.vifs.vif1.itop as u16,
+            vif_top: self.vifs.vif1.top as u16,
+        };
+    }
+
+    #[inline]
+    fn catch_up_vu1_to(&mut self, now: Cycle) {
+        let busy =
+            self.vus.vu1.running || self.vus.vu1.xgkick.active || self.vus.vu1.xgkick.out_len > 0;
+        if busy && self.vus.vu1.at < now {
+            self.sync_vu1_signals();
+            catch_up_vu1_streaming(
+                &mut self.vus.vu1,
+                self.vu1_jit.as_deref_mut(),
+                self.gif,
+                self.gs,
+                now,
+            );
+        }
+    }
 }
 
 /// Pumps GS->GIF local-to-host VRAM readback quadwords into VIF1's FIFO when
@@ -503,6 +534,7 @@ impl DmaPeers for MachineDmaPeers<'_> {
                 Some(self.vifs.vif0.dreq(now))
             }
             EeChannel::Vif1 => {
+                self.catch_up_vu1_to(now);
                 if self.vifs.vif1.at < now {
                     catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
                 }
@@ -539,6 +571,7 @@ impl DmaPeers for MachineDmaPeers<'_> {
                 Some(self.vifs.vif0.transfer_qwords(dir, data, now))
             }
             EeChannel::Vif1 => {
+                self.catch_up_vu1_to(now);
                 if self.vifs.vif1.at < now {
                     catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
                 }
@@ -557,6 +590,7 @@ impl DmaPeers for MachineDmaPeers<'_> {
                     let mut total = 0usize;
                     while total < data.len() {
                         let q_now = now.saturating_add((total as u64) * 2);
+                        self.catch_up_vu1_to(q_now);
                         if self.vifs.vif1.at < q_now {
                             catch_up_vif_to(
                                 &mut self.vifs.vif1,
@@ -573,6 +607,7 @@ impl DmaPeers for MachineDmaPeers<'_> {
                             // progress so 16-qword DMAC batches never fill VIF1's 16-qword
                             // FIFO and falsely stall DMAC on `waiting_dreq` between bursts.
                             let drain_to = now.saturating_add((total as u64) * 2);
+                            self.catch_up_vu1_to(drain_to);
                             refresh_single_vif_signals(
                                 &mut self.vifs.vif1,
                                 &self.vus.vu1,
@@ -651,6 +686,7 @@ impl DmaPeers for MachineDmaPeers<'_> {
                 Some(self.vifs.vif0.transfer_tag_upper(upper, now))
             }
             EeChannel::Vif1 => {
+                self.catch_up_vu1_to(now);
                 if self.vifs.vif1.at < now {
                     catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
                 }
@@ -684,6 +720,79 @@ impl DmaPeers for MachineDmaPeers<'_> {
             EeChannel::Sif2 => self.sif.ee_dma(ps2_sif::Port::Sif2).end(now),
             EeChannel::SprFrom | EeChannel::SprTo => {}
         }
+    }
+
+    fn wait_for_dreq(&mut self, channel: EeChannel, now: Cycle, limit: Cycle) -> Option<Cycle> {
+        if channel != EeChannel::Vif1 || now >= limit {
+            return None;
+        }
+        if self.vifs.vif1.is_reverse_fdr() {
+            return None;
+        }
+        let mut cur = now;
+        while cur < limit {
+            if self.gif.arbiter.active() == Some(GifPath::Path3) {
+                return None;
+            }
+            refresh_single_vif_signals(&mut self.vifs.vif1, &self.vus.vu1, self.gif);
+            if self.vifs.vif1.fifo_free_qwords() > 0 {
+                return Some(cur);
+            }
+            // Case 1: VIF1 itself can step (e.g. unpacking compressed V4-8 / V3-16
+            // vertices out of a full 16-qword FIFO). Advance VIF1 in small steps
+            // until at least one FIFO slot opens (or VIF1 hits a VU1/GIF stall).
+            if self.vifs.vif1.can_step() {
+                let step_to = cur.saturating_add(16).min(limit);
+                self.catch_up_vu1_to(step_to);
+                catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, step_to);
+                cur = self.vifs.vif1.at.max(step_to).min(limit);
+                if self.vifs.vif1.fifo_free_qwords() > 0 {
+                    return Some(cur);
+                }
+                continue;
+            }
+            // Case 2: VIF1 is stalled on VU1 running (`MSCAL`/`MSCNT`/`FLUSH`).
+            if self.vus.vu1.running && self.vus.vu1.at < limit {
+                self.sync_vu1_signals();
+                catch_up_vu1_streaming_until_vif_ready(
+                    &mut self.vus.vu1,
+                    self.vu1_jit.as_deref_mut(),
+                    self.gif,
+                    self.gs,
+                    limit,
+                    false,
+                );
+                cur = self.vus.vu1.at.max(cur).min(limit);
+                catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, cur);
+                if self.vifs.vif1.fifo_free_qwords() > 0 {
+                    return Some(cur);
+                }
+                continue;
+            }
+            // Case 3: VIF1 is stalled on VU1 XGKICK PATH1 (`FLUSH`/`MSCALF`).
+            if (self.vus.vu1.xgkick.active || self.vus.vu1.xgkick.out_len > 0)
+                && self.vus.vu1.at < limit
+                && self.gif.arbiter.active() != Some(GifPath::Path3)
+            {
+                self.sync_vu1_signals();
+                catch_up_vu1_streaming_until_vif_ready(
+                    &mut self.vus.vu1,
+                    self.vu1_jit.as_deref_mut(),
+                    self.gif,
+                    self.gs,
+                    limit,
+                    true,
+                );
+                cur = self.vus.vu1.at.max(cur).min(limit);
+                catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, cur);
+                if self.vifs.vif1.fifo_free_qwords() > 0 {
+                    return Some(cur);
+                }
+                continue;
+            }
+            break;
+        }
+        None
     }
 }
 
@@ -1313,11 +1422,15 @@ fn drain_vif_actions(
             }
             ps2_vif::VifAction::StartVu { byte_addr } => {
                 vu.catch_up(now);
+                vu.signals.vif_itop = vif.itop as u16;
+                vu.signals.vif_top = vif.top as u16;
                 vu.start_micro(byte_addr);
                 vif.signals.vu_running = vu.running;
             }
             ps2_vif::VifAction::ContinueVu => {
                 vu.catch_up(now);
+                vu.signals.vif_itop = vif.itop as u16;
+                vu.signals.vif_top = vif.top as u16;
                 vu.continue_micro();
                 vif.signals.vu_running = vu.running;
             }
@@ -1443,6 +1556,61 @@ fn catch_up_vu1_streaming(
             if vu1.is_completely_idle() {
                 vu1.at = now;
             }
+            break;
+        }
+    }
+}
+
+/// Runs VU1 up to `limit` (via `vu1_jit` if active), stopping at the exact
+/// cycle VU1 becomes ready for a stalled VIF1 (`!running` and, when
+/// `wait_path1` is set, also `!xgkick.active && xgkick.out_len == 0`) without
+/// fast-forwarding `vu1.at` past that completion cycle.
+fn catch_up_vu1_streaming_until_vif_ready(
+    vu1: &mut ps2_vu::Vu,
+    vu1_jit: Option<&mut ps2_vu_jit::VuJit>,
+    gif: &mut ps2_gif::Gif,
+    gs: &mut ps2_gs::Gs,
+    limit: Cycle,
+    wait_path1: bool,
+) {
+    if let Some(jit) = vu1_jit {
+        jit.catch_up_with_path1_sink_until_vif_ready(vu1, limit, wait_path1, |words| {
+            if gif.is_paused() || gif.dir_gs_to_ee {
+                return false;
+            }
+            if !matches!(gif.arbiter.active(), None | Some(GifPath::Path1)) {
+                gif.request_path(GifPath::Path1);
+                return false;
+            }
+            let _ = gif.feed_qword_fast(GifPath::Path1, words_to_qword(words), gs, limit);
+            true
+        });
+        gif.finish_burst();
+        drain_vu1_path1(vu1, gif, gs, vu1.at);
+        vu1.signals.gif_path1_ready = !gif.is_paused()
+            && !gif.dir_gs_to_ee
+            && matches!(gif.arbiter.active(), None | Some(GifPath::Path1));
+        return;
+    }
+    while vu1.at < limit {
+        if !vu1.running && (!wait_path1 || (!vu1.xgkick.active && vu1.xgkick.out_len == 0)) {
+            break;
+        }
+        let step_to = if vu1.xgkick.active && vu1.signals.gif_path1_ready {
+            let room = ps2_vu::pipeline::PATH1_QUEUE_QWORDS
+                .saturating_sub(usize::from(vu1.xgkick.out_len))
+                .max(1) as u64;
+            vu1.at.saturating_add(room).min(limit)
+        } else {
+            limit
+        };
+        let prev_at = vu1.at;
+        vu1.catch_up_until_vif_ready(step_to, wait_path1);
+        drain_vu1_path1(vu1, gif, gs, vu1.at);
+        vu1.signals.gif_path1_ready = !gif.is_paused()
+            && !gif.dir_gs_to_ee
+            && matches!(gif.arbiter.active(), None | Some(GifPath::Path1));
+        if vu1.at <= prev_at || vu1.is_completely_idle() {
             break;
         }
     }
@@ -1656,6 +1824,7 @@ impl BusView<'_> {
                     gs: self.gs,
                     ipu: self.ipu,
                     sif: self.sif,
+                    vu1_jit: self.vu1_jit.as_deref_mut(),
                 };
                 self.bus.absorb_lines_with_peers(&mut lines, now, &mut internal);
             }
@@ -1780,6 +1949,7 @@ impl BusView<'_> {
                     gs: self.gs,
                     ipu: self.ipu,
                     sif: self.sif,
+                    vu1_jit: self.vu1_jit.as_deref_mut(),
                 };
                 self.bus.catch_up_with_peers(now, &mut internal);
             }
@@ -1806,6 +1976,7 @@ impl BusView<'_> {
                         gs: self.gs,
                         ipu: self.ipu,
                         sif: self.sif,
+                        vu1_jit: self.vu1_jit.as_deref_mut(),
                     };
                     self.bus.read_ram_with_peers::<N>(offset, now, &mut internal)
                 }
@@ -1834,6 +2005,7 @@ impl BusView<'_> {
                                 gs: self.gs,
                                 ipu: self.ipu,
                                 sif: self.sif,
+                                vu1_jit: self.vu1_jit.as_deref_mut(),
                             };
                             self.bus
                                 .read_local_io(block, block_off, N as u8, now, &mut internal)
@@ -2007,6 +2179,7 @@ impl BusView<'_> {
                         gs: self.gs,
                         ipu: self.ipu,
                         sif: self.sif,
+                        vu1_jit: self.vu1_jit.as_deref_mut(),
                     };
                     self.bus.write_ram_with_peers::<N>(offset, bytes, now, &mut internal)
                 }
@@ -2037,6 +2210,7 @@ impl BusView<'_> {
                                 gs: self.gs,
                                 ipu: self.ipu,
                                 sif: self.sif,
+                                vu1_jit: self.vu1_jit.as_deref_mut(),
                             };
                             self.bus
                                 .write_local_io(block, block_off, N as u8, val, now, &mut internal)
@@ -2250,6 +2424,7 @@ impl EeBus for BusView<'_> {
                 gs: self.gs,
                 ipu: self.ipu,
                 sif: self.sif,
+                vu1_jit: self.vu1_jit.as_deref_mut(),
             };
             self.bus.scratchpad_with_peers(now, &mut internal)
         }
@@ -3129,6 +3304,9 @@ impl Machine {
         }
 
         // 3. EBUS: timers, DMAC, INTC
+        if self.cpu_mode == CpuMode::Jit {
+            self.vu_jits.ensure_init();
+        }
         if force_all || self.bus.next_event() <= now {
             if let Some(peers) = external_peers.as_deref_mut() {
                 self.bus.catch_up_with_peers(now, peers);
@@ -3140,6 +3318,11 @@ impl Machine {
                     gs: &mut self.gs,
                     ipu: &mut self.ipu,
                     sif: &mut self.sif,
+                    vu1_jit: if self.cpu_mode == CpuMode::Jit {
+                        self.vu_jits.vu1.as_deref_mut()
+                    } else {
+                        None
+                    },
                 };
                 self.bus.catch_up_with_peers(now, &mut internal);
             }
@@ -3153,9 +3336,6 @@ impl Machine {
 
         // 4. VU: VU0 and VU1 (sliced when running in micro mode)
         sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
-        if self.cpu_mode == CpuMode::Jit {
-            self.vu_jits.ensure_init();
-        }
         if force_all || self.vu0_next_event() <= now {
             let was_running = self.vus.vu0.running;
             if self.cpu_mode == CpuMode::Jit
@@ -3296,6 +3476,11 @@ impl Machine {
                 gs: &mut self.gs,
                 ipu: &mut self.ipu,
                 sif: &mut self.sif,
+                vu1_jit: if self.cpu_mode == CpuMode::Jit {
+                    self.vu_jits.vu1.as_deref_mut()
+                } else {
+                    None
+                },
             };
             if ee_lines.0 != 0 {
                 self.bus.absorb_lines_with_peers(&mut ee_lines, now, &mut internal);
