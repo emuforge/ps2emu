@@ -529,18 +529,6 @@ impl Vu {
             return false;
         }
 
-        // Snapshot registers at register-read (`T`) stage before either pipe writes.
-        let snap_vf = self.vf;
-        let snap_vi = self.vi;
-        let snap_acc = self.acc;
-        let snap_q = self.q;
-        let snap_p = self.p;
-        let snap_i = self.i;
-        let snap_r = self.r;
-        let snap_mac = self.mac_flags;
-        let snap_clip = self.clip_flags;
-        let snap_status = self.status_flags;
-
         // Compute next PC (handling pending branch delay slot).
         let code_mask = self.code_addr_mask();
         let pc_after = self.tpc.wrapping_add(8) & code_mask;
@@ -552,20 +540,97 @@ impl Vu {
         };
         self.tpc = next_pc;
 
-        // Execute upper and lower pipes using start-of-cycle snapshots.
-        self.exec_upper(upper, &snap_vf, &snap_acc, snap_q, snap_i, false);
-        self.exec_lower(
-            lower,
-            &snap_vf,
-            &snap_vi,
-            snap_p,
-            snap_r,
-            snap_mac,
-            snap_clip,
-            snap_status,
-            pc_after,
-            false,
-        );
+        // Fast-path NOP+NOP (very common on E-bit + delay slot exits): avoid
+        // copying 512 bytes of `self.vf` when neither pipe reads or writes VF.
+        if !matches!(upper, UpperOp::Nop) || !matches!(lower, LowerOp::Nop) {
+            if matches!(upper, UpperOp::Nop)
+                && matches!(
+                    lower,
+                    LowerOp::XgKick { .. }
+                        | LowerOp::WaitQ
+                        | LowerOp::WaitP
+                        | LowerOp::Branch { .. }
+                        | LowerOp::BranchAndLink { .. }
+                        | LowerOp::Ibeq { .. }
+                        | LowerOp::Ibne { .. }
+                        | LowerOp::Ibltz { .. }
+                        | LowerOp::Ibgtz { .. }
+                        | LowerOp::Iblez { .. }
+                        | LowerOp::Ibgez { .. }
+                        | LowerOp::Jr { .. }
+                        | LowerOp::Jalr { .. }
+                        | LowerOp::Iadd { .. }
+                        | LowerOp::Isub { .. }
+                        | LowerOp::Iaddi { .. }
+                        | LowerOp::Iand { .. }
+                        | LowerOp::Ior { .. }
+                        | LowerOp::Iaddiu { .. }
+                        | LowerOp::Isubiu { .. }
+                        | LowerOp::Xitop { .. }
+                        | LowerOp::Xtop { .. }
+                        | LowerOp::Fcget { .. }
+                        | LowerOp::Fcset { .. }
+                        | LowerOp::Fcand { .. }
+                        | LowerOp::Fcor { .. }
+                        | LowerOp::Fceq { .. }
+                        | LowerOp::Fsset { .. }
+                        | LowerOp::Fsand { .. }
+                        | LowerOp::Fsor { .. }
+                        | LowerOp::Fseq { .. }
+                        | LowerOp::Fmand { .. }
+                        | LowerOp::Fmeq { .. }
+                        | LowerOp::Fmor { .. }
+                        | LowerOp::Loi(_)
+                )
+            {
+                let snap_vi = self.vi;
+                let snap_p = self.p;
+                let snap_r = self.r;
+                let snap_mac = self.mac_flags;
+                let snap_clip = self.clip_flags;
+                let snap_status = self.status_flags;
+                static ZERO_VF: [[u32; 4]; 32] = [[0; 4]; 32];
+                self.exec_lower(
+                    lower,
+                    &ZERO_VF,
+                    &snap_vi,
+                    snap_p,
+                    snap_r,
+                    snap_mac,
+                    snap_clip,
+                    snap_status,
+                    pc_after,
+                    false,
+                );
+            } else {
+                // Snapshot registers at register-read (`T`) stage before either pipe writes.
+                let snap_vf = self.vf;
+                let snap_vi = self.vi;
+                let snap_acc = self.acc;
+                let snap_q = self.q;
+                let snap_p = self.p;
+                let snap_i = self.i;
+                let snap_r = self.r;
+                let snap_mac = self.mac_flags;
+                let snap_clip = self.clip_flags;
+                let snap_status = self.status_flags;
+
+                // Execute upper and lower pipes using start-of-cycle snapshots.
+                self.exec_upper(upper, &snap_vf, &snap_acc, snap_q, snap_i, false);
+                self.exec_lower(
+                    lower,
+                    &snap_vf,
+                    &snap_vi,
+                    snap_p,
+                    snap_r,
+                    snap_mac,
+                    snap_clip,
+                    snap_status,
+                    pc_after,
+                    false,
+                );
+            }
+        }
 
         // Apply upper control bits (ps2tek, "Upper Instructions").
         if ctrl.m && self.unit == Unit::Vu0 {

@@ -1201,11 +1201,10 @@ impl Vif {
         }
 
         while self.at < to {
-            // Fast bulk path 1: unmasked MODE=0 UNPACK with clean word/buffer alignment
-            // and non-filling STCYCL (wl > 0 && wl <= cl).
+            // Fast bulk path 1: MODE=0 UNPACK (unmasked or masked) with clean
+            // word/buffer alignment and non-filling STCYCL (wl > 0 && wl <= cl).
             if self.phase == CmdPhase::Unpack
                 && self.actions_len == 0
-                && !self.unpack.masked
                 && self.mode == 0
                 && self.unpack.buf_len == 0
                 && self.unpack.word_rem == 0
@@ -1306,9 +1305,9 @@ impl Vif {
         self.refresh_stat_flags();
     }
 
-    /// Fast inner loop for contiguous/skipping unmasked `MODE == 0` `UNPACK`
-    /// formats (`V4_32`, `V3_32`, `V2_32`, `S32`, `V4_16`, `V2_16`, `V4_8`),
-    /// writing unpacked 128-bit vectors straight into `vu_data`.
+    /// Fast inner loop for contiguous/skipping `MODE == 0` `UNPACK` formats
+    /// (both unmasked and `STMASK`-masked), writing unpacked 128-bit vectors
+    /// straight into `vu_data`.
     fn bulk_unpack_direct(
         &mut self,
         to: Cycle,
@@ -1320,26 +1319,83 @@ impl Vif {
         let Some(fmt) = UnpackFormat::from_low_nibble(self.unpack.fmt_nibble) else {
             return false;
         };
+
+        let masked = self.unpack.masked;
+        let mask = self.mask;
+        let row = self.row;
+        let col = self.col;
+        let unsigned = self.unpack.unsigned;
+        let wl = self.unpack.wl;
+        let skip = u16::from(self.unpack.cl - wl);
+        let mut addr = self.unpack.addr_qwords;
+        let mut cyc = self.unpack.cycle_idx;
+
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        fn write_qw_maybe_masked(
+            vu_data: &mut [u8],
+            vu_qw_len: usize,
+            vu_qw_mask: usize,
+            vu_pow2: bool,
+            addr: u16,
+            val: [u32; 4],
+            masked: bool,
+            mask: u32,
+            row: [u32; 4],
+            col: [u32; 4],
+            cyc: u8,
+        ) {
+            let idx = if vu_pow2 {
+                usize::from(addr) & vu_qw_mask
+            } else {
+                usize::from(addr) % vu_qw_len
+            };
+            let off = idx * 16;
+            if !masked {
+                vu_data[off..off + 4].copy_from_slice(&val[0].to_le_bytes());
+                vu_data[off + 4..off + 8].copy_from_slice(&val[1].to_le_bytes());
+                vu_data[off + 8..off + 12].copy_from_slice(&val[2].to_le_bytes());
+                vu_data[off + 12..off + 16].copy_from_slice(&val[3].to_le_bytes());
+                return;
+            }
+            let c = usize::from(cyc.min(3));
+            let m = (mask >> (c * 8)) as u8;
+            if m == 0 {
+                vu_data[off..off + 4].copy_from_slice(&val[0].to_le_bytes());
+                vu_data[off + 4..off + 8].copy_from_slice(&val[1].to_le_bytes());
+                vu_data[off + 8..off + 12].copy_from_slice(&val[2].to_le_bytes());
+                vu_data[off + 12..off + 16].copy_from_slice(&val[3].to_le_bytes());
+                return;
+            }
+            for lane in 0..4usize {
+                let code = (m >> (lane * 2)) & 3;
+                let w = match code {
+                    0 => val[lane],
+                    1 => row[lane],
+                    2 => col[c],
+                    _ => continue,
+                };
+                let loff = off + lane * 4;
+                vu_data[loff..loff + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+
+        let avail_words = u64::from(self.cur_qw_rem) + u64::from(self.fifo_len) * 4;
+        let budget = to.saturating_sub(self.at);
+
         let words_per_vec: u64 = match fmt {
             UnpackFormat::V4_32 => 4,
             UnpackFormat::V3_32 => 3,
             UnpackFormat::V2_32 | UnpackFormat::V4_16 => 2,
             UnpackFormat::S32 | UnpackFormat::V2_16 | UnpackFormat::V4_8 => 1,
             UnpackFormat::V3_16 => {
-                // Fast paired V3-16 unpack: 2 vectors = 12 bytes = 3 words = 6 cycles.
-                let avail_words = u64::from(self.cur_qw_rem) + u64::from(self.fifo_len) * 4;
-                let budget = to.saturating_sub(self.at);
+                // Paired V3-16 unpack: 2 vectors = 12 bytes = 3 words = 4 cycles.
                 let max_pairs = (avail_words / 3)
-                    .min(budget / 6)
+                    .min(budget / 4)
                     .min(u64::from(self.unpack.remaining_outputs) / 2);
                 if max_pairs == 0 {
                     return false;
                 }
-                let unsigned = self.unpack.unsigned;
-                let wl = self.unpack.wl;
-                let skip = u16::from(self.unpack.cl - wl);
-                let mut addr = self.unpack.addr_qwords;
-                let mut cyc = self.unpack.cycle_idx;
                 let ext16 = |v: u16| -> u32 {
                     if unsigned { u32::from(v) } else { i32::from(v as i16) as u32 }
                 };
@@ -1351,16 +1407,10 @@ impl Vif {
                     let v1 =
                         [ext16((w1 >> 16) as u16), ext16(w2 as u16), ext16((w2 >> 16) as u16), 0];
                     for val in [v0, v1] {
-                        let idx = if vu_pow2 {
-                            usize::from(addr) & vu_qw_mask
-                        } else {
-                            usize::from(addr) % vu_qw_len
-                        };
-                        let off = idx * 16;
-                        vu_data[off..off + 4].copy_from_slice(&val[0].to_le_bytes());
-                        vu_data[off + 4..off + 8].copy_from_slice(&val[1].to_le_bytes());
-                        vu_data[off + 8..off + 12].copy_from_slice(&val[2].to_le_bytes());
-                        vu_data[off + 12..off + 16].copy_from_slice(&val[3].to_le_bytes());
+                        write_qw_maybe_masked(
+                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val, masked, mask, row,
+                            col, cyc,
+                        );
                         let next_cyc = cyc.wrapping_add(1);
                         if next_cyc >= wl {
                             cyc = 0;
@@ -1378,49 +1428,185 @@ impl Vif {
                 self.unpack.remaining_words =
                     self.unpack.remaining_words.saturating_sub((max_pairs * 3) as u16);
                 self.num = u32::from(self.unpack.remaining_outputs);
-                self.at += max_pairs * 6;
+                self.at += max_pairs * 4;
                 if self.unpack.remaining_outputs == 0 {
                     self.finish_command();
                 }
                 return true;
             }
-            _ => return false,
+            UnpackFormat::V3_8 => {
+                // Quad V3-8 unpack: 4 vectors = 12 bytes = 3 words = 6 cycles.
+                let max_quads = (avail_words / 3)
+                    .min(budget / 6)
+                    .min(u64::from(self.unpack.remaining_outputs) / 4);
+                if max_quads == 0 {
+                    return false;
+                }
+                let ext8 = |b: u8| -> u32 {
+                    if unsigned { u32::from(b) } else { i32::from(b as i8) as u32 }
+                };
+                for _ in 0..max_quads {
+                    let b0 = self.pop_word().unwrap_or(0).to_le_bytes();
+                    let b1 = self.pop_word().unwrap_or(0).to_le_bytes();
+                    let b2 = self.pop_word().unwrap_or(0).to_le_bytes();
+                    let vecs = [
+                        [ext8(b0[0]), ext8(b0[1]), ext8(b0[2]), 0],
+                        [ext8(b0[3]), ext8(b1[0]), ext8(b1[1]), 0],
+                        [ext8(b1[2]), ext8(b1[3]), ext8(b2[0]), 0],
+                        [ext8(b2[1]), ext8(b2[2]), ext8(b2[3]), 0],
+                    ];
+                    for val in vecs {
+                        write_qw_maybe_masked(
+                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val, masked, mask, row,
+                            col, cyc,
+                        );
+                        let next_cyc = cyc.wrapping_add(1);
+                        if next_cyc >= wl {
+                            cyc = 0;
+                            addr = (addr + 1 + skip) & 0x03FF;
+                        } else {
+                            cyc = next_cyc;
+                            addr = (addr + 1) & 0x03FF;
+                        }
+                    }
+                }
+                let vecs = (max_quads * 4) as u16;
+                self.unpack.addr_qwords = addr;
+                self.unpack.cycle_idx = cyc;
+                self.unpack.remaining_outputs -= vecs;
+                self.unpack.remaining_words =
+                    self.unpack.remaining_words.saturating_sub((max_quads * 3) as u16);
+                self.num = u32::from(self.unpack.remaining_outputs);
+                self.at += max_quads * 6;
+                if self.unpack.remaining_outputs == 0 {
+                    self.finish_command();
+                }
+                return true;
+            }
+            UnpackFormat::S16 | UnpackFormat::V2_8 | UnpackFormat::V4_5 => {
+                // 2 vectors per 32-bit word = 2 cycles per word.
+                let max_words =
+                    avail_words.min(budget / 2).min(u64::from(self.unpack.remaining_outputs) / 2);
+                if max_words == 0 {
+                    return false;
+                }
+                let ext16 = |v: u16| -> u32 {
+                    if unsigned { u32::from(v) } else { i32::from(v as i16) as u32 }
+                };
+                let ext8 = |b: u8| -> u32 {
+                    if unsigned { u32::from(b) } else { i32::from(b as i8) as u32 }
+                };
+                for _ in 0..max_words {
+                    let w = self.pop_word().unwrap_or(0);
+                    let pair = match fmt {
+                        UnpackFormat::S16 => {
+                            let a = ext16(w as u16);
+                            let b = ext16((w >> 16) as u16);
+                            [[a; 4], [b; 4]]
+                        }
+                        UnpackFormat::V2_8 => {
+                            let x0 = ext8(w as u8);
+                            let y0 = ext8((w >> 8) as u8);
+                            let x1 = ext8((w >> 16) as u8);
+                            let y1 = ext8((w >> 24) as u8);
+                            [[x0, y0, x0, y0], [x1, y1, x1, y1]]
+                        }
+                        UnpackFormat::V4_5 => {
+                            let r0 = w as u16;
+                            let r1 = (w >> 16) as u16;
+                            [
+                                [
+                                    u32::from((r0 & 0x1F) << 3),
+                                    u32::from(((r0 >> 5) & 0x1F) << 3),
+                                    u32::from(((r0 >> 10) & 0x1F) << 3),
+                                    u32::from(((r0 >> 15) & 1) << 7),
+                                ],
+                                [
+                                    u32::from((r1 & 0x1F) << 3),
+                                    u32::from(((r1 >> 5) & 0x1F) << 3),
+                                    u32::from(((r1 >> 10) & 0x1F) << 3),
+                                    u32::from(((r1 >> 15) & 1) << 7),
+                                ],
+                            ]
+                        }
+                        _ => unreachable!(),
+                    };
+                    for val in pair {
+                        write_qw_maybe_masked(
+                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val, masked, mask, row,
+                            col, cyc,
+                        );
+                        let next_cyc = cyc.wrapping_add(1);
+                        if next_cyc >= wl {
+                            cyc = 0;
+                            addr = (addr + 1 + skip) & 0x03FF;
+                        } else {
+                            cyc = next_cyc;
+                            addr = (addr + 1) & 0x03FF;
+                        }
+                    }
+                }
+                let vecs = (max_words * 2) as u16;
+                self.unpack.addr_qwords = addr;
+                self.unpack.cycle_idx = cyc;
+                self.unpack.remaining_outputs -= vecs;
+                self.unpack.remaining_words =
+                    self.unpack.remaining_words.saturating_sub(max_words as u16);
+                self.num = u32::from(self.unpack.remaining_outputs);
+                self.at += max_words * 2;
+                if self.unpack.remaining_outputs == 0 {
+                    self.finish_command();
+                }
+                return true;
+            }
+            UnpackFormat::S8 => {
+                // 4 vectors per 32-bit word = 4 cycles per word.
+                let max_words =
+                    avail_words.min(budget / 4).min(u64::from(self.unpack.remaining_outputs) / 4);
+                if max_words == 0 {
+                    return false;
+                }
+                let ext8 = |b: u8| -> u32 {
+                    if unsigned { u32::from(b) } else { i32::from(b as i8) as u32 }
+                };
+                for _ in 0..max_words {
+                    let b = self.pop_word().unwrap_or(0).to_le_bytes();
+                    for byte in b {
+                        let v = ext8(byte);
+                        write_qw_maybe_masked(
+                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, [v; 4], masked, mask,
+                            row, col, cyc,
+                        );
+                        let next_cyc = cyc.wrapping_add(1);
+                        if next_cyc >= wl {
+                            cyc = 0;
+                            addr = (addr + 1 + skip) & 0x03FF;
+                        } else {
+                            cyc = next_cyc;
+                            addr = (addr + 1) & 0x03FF;
+                        }
+                    }
+                }
+                let vecs = (max_words * 4) as u16;
+                self.unpack.addr_qwords = addr;
+                self.unpack.cycle_idx = cyc;
+                self.unpack.remaining_outputs -= vecs;
+                self.unpack.remaining_words =
+                    self.unpack.remaining_words.saturating_sub(max_words as u16);
+                self.num = u32::from(self.unpack.remaining_outputs);
+                self.at += max_words * 4;
+                if self.unpack.remaining_outputs == 0 {
+                    self.finish_command();
+                }
+                return true;
+            }
         };
 
-        let avail_words = u64::from(self.cur_qw_rem) + u64::from(self.fifo_len) * 4;
-        let budget = to.saturating_sub(self.at);
         let max_vecs = (avail_words / words_per_vec)
             .min(budget / words_per_vec)
             .min(u64::from(self.unpack.remaining_outputs));
         if max_vecs == 0 {
             return false;
-        }
-
-        let unsigned = self.unpack.unsigned;
-        let wl = self.unpack.wl;
-        let skip = u16::from(self.unpack.cl - wl);
-        let mut addr = self.unpack.addr_qwords;
-        let mut cyc = self.unpack.cycle_idx;
-
-        #[inline(always)]
-        fn write_qw_full(
-            vu_data: &mut [u8],
-            vu_qw_len: usize,
-            vu_qw_mask: usize,
-            vu_pow2: bool,
-            addr: u16,
-            val: [u32; 4],
-        ) {
-            let idx = if vu_pow2 {
-                usize::from(addr) & vu_qw_mask
-            } else {
-                usize::from(addr) % vu_qw_len
-            };
-            let off = idx * 16;
-            vu_data[off..off + 4].copy_from_slice(&val[0].to_le_bytes());
-            vu_data[off + 4..off + 8].copy_from_slice(&val[1].to_le_bytes());
-            vu_data[off + 8..off + 12].copy_from_slice(&val[2].to_le_bytes());
-            vu_data[off + 12..off + 16].copy_from_slice(&val[3].to_le_bytes());
         }
 
         for _ in 0..max_vecs {
@@ -1495,7 +1681,9 @@ impl Vif {
                 _ => unreachable!(),
             };
 
-            write_qw_full(vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val);
+            write_qw_maybe_masked(
+                vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val, masked, mask, row, col, cyc,
+            );
             let next_cyc = cyc.wrapping_add(1);
             if next_cyc >= wl {
                 cyc = 0;

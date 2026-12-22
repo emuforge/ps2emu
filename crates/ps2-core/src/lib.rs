@@ -2245,12 +2245,12 @@ impl EeBus for BusView<'_> {
 
     #[inline]
     fn fast_ram(&self) -> Option<&[u8]> {
-        (!self.bus.any_ram_writing_dma_runnable()).then_some(self.bus.ram.as_slice())
+        Some(self.bus.ram.as_slice())
     }
 
     #[inline]
     fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
-        (!self.bus.any_ram_writing_dma_runnable()).then_some(self.bus.ram.as_mut_slice())
+        Some(self.bus.ram.as_mut_slice())
     }
 
     #[inline]

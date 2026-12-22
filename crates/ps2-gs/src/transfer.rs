@@ -42,16 +42,28 @@ pub fn write_hwreg(vram: &mut [u8], tr: &mut TransferState, value: u64) {
     let dpsm = tr.dpsm();
     let (dsax, dsay) = tr.dst_pos();
 
+    let tx = u32::from(tr.tx);
+    let ty = u32::from(tr.ty);
+
     match dpsm.transfer_bpp() {
         32 => {
-            for i in 0..2 {
-                if !active_cursor(tr, h) {
-                    break;
+            if tx + 2 <= w {
+                let y = (dsay + ty) & 0x7FF;
+                let x0 = (dsax + tx) & 0x7FF;
+                let x1 = (dsax + tx + 1) & 0x7FF;
+                write_pixel_raw(vram, dbp, dbw, dpsm, x0, y, value as u32);
+                write_pixel_raw(vram, dbp, dbw, dpsm, x1, y, (value >> 32) as u32);
+                advance_cursor_n(tr, 2, w, h);
+            } else {
+                for i in 0..2 {
+                    if !active_cursor(tr, h) {
+                        break;
+                    }
+                    let px = ((value >> (i * 32)) & 0xFFFF_FFFF) as u32;
+                    let (x, y) = dst_xy(dsax, dsay, tr);
+                    write_pixel_raw(vram, dbp, dbw, dpsm, x, y, px);
+                    advance_cursor(tr, w, h);
                 }
-                let px = ((value >> (i * 32)) & 0xFFFF_FFFF) as u32;
-                let (x, y) = dst_xy(dsax, dsay, tr);
-                write_pixel_raw(vram, dbp, dbw, dpsm, x, y, px);
-                advance_cursor(tr, w, h);
             }
         }
         24 => {
@@ -76,40 +88,82 @@ pub fn write_hwreg(vram: &mut [u8], tr: &mut TransferState, value: u64) {
             }
         }
         16 => {
-            for i in 0..4 {
-                if !active_cursor(tr, h) {
-                    break;
+            if tx + 4 <= w {
+                let y = (dsay + ty) & 0x7FF;
+                for i in 0..4u32 {
+                    let px = ((value >> (i * 16)) & 0xFFFF) as u32;
+                    write_pixel_raw(vram, dbp, dbw, dpsm, (dsax + tx + i) & 0x7FF, y, px);
                 }
-                let px = ((value >> (i * 16)) & 0xFFFF) as u32;
-                let (x, y) = dst_xy(dsax, dsay, tr);
-                write_pixel_raw(vram, dbp, dbw, dpsm, x, y, px);
-                advance_cursor(tr, w, h);
+                advance_cursor_n(tr, 4, w, h);
+            } else {
+                for i in 0..4 {
+                    if !active_cursor(tr, h) {
+                        break;
+                    }
+                    let px = ((value >> (i * 16)) & 0xFFFF) as u32;
+                    let (x, y) = dst_xy(dsax, dsay, tr);
+                    write_pixel_raw(vram, dbp, dbw, dpsm, x, y, px);
+                    advance_cursor(tr, w, h);
+                }
             }
         }
         8 => {
-            for i in 0..8 {
-                if !active_cursor(tr, h) {
-                    break;
+            if tx + 8 <= w {
+                let y = (dsay + ty) & 0x7FF;
+                for i in 0..8u32 {
+                    let px = ((value >> (i * 8)) & 0xFF) as u32;
+                    write_pixel_raw(vram, dbp, dbw, dpsm, (dsax + tx + i) & 0x7FF, y, px);
                 }
-                let px = ((value >> (i * 8)) & 0xFF) as u32;
-                let (x, y) = dst_xy(dsax, dsay, tr);
-                write_pixel_raw(vram, dbp, dbw, dpsm, x, y, px);
-                advance_cursor(tr, w, h);
+                advance_cursor_n(tr, 8, w, h);
+            } else {
+                for i in 0..8 {
+                    if !active_cursor(tr, h) {
+                        break;
+                    }
+                    let px = ((value >> (i * 8)) & 0xFF) as u32;
+                    let (x, y) = dst_xy(dsax, dsay, tr);
+                    write_pixel_raw(vram, dbp, dbw, dpsm, x, y, px);
+                    advance_cursor(tr, w, h);
+                }
             }
         }
         4 => {
             // ps2tek: "PSMCT4 will have 16 4-bit pixels per doubleword."
-            for i in 0..16 {
-                if !active_cursor(tr, h) {
-                    break;
+            if tx + 16 <= w {
+                let y = (dsay + ty) & 0x7FF;
+                for i in 0..16u32 {
+                    let px = ((value >> (i * 4)) & 0x0F) as u32;
+                    write_pixel_raw(vram, dbp, dbw, dpsm, (dsax + tx + i) & 0x7FF, y, px);
                 }
-                let px = ((value >> (i * 4)) & 0x0F) as u32;
-                let (x, y) = dst_xy(dsax, dsay, tr);
-                write_pixel_raw(vram, dbp, dbw, dpsm, x, y, px);
-                advance_cursor(tr, w, h);
+                advance_cursor_n(tr, 16, w, h);
+            } else {
+                for i in 0..16 {
+                    if !active_cursor(tr, h) {
+                        break;
+                    }
+                    let px = ((value >> (i * 4)) & 0x0F) as u32;
+                    let (x, y) = dst_xy(dsax, dsay, tr);
+                    write_pixel_raw(vram, dbp, dbw, dpsm, x, y, px);
+                    advance_cursor(tr, w, h);
+                }
             }
         }
         _ => {}
+    }
+}
+
+#[inline(always)]
+fn advance_cursor_n(tr: &mut TransferState, n: u32, w: u32, h: u32) {
+    let next_x = u32::from(tr.tx) + n;
+    if next_x >= w {
+        tr.tx = 0;
+        let next_y = u32::from(tr.ty) + 1;
+        tr.ty = next_y as u16;
+        if next_y >= h {
+            tr.trxdir = 3;
+        }
+    } else {
+        tr.tx = next_x as u16;
     }
 }
 

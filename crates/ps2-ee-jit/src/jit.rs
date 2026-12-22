@@ -929,6 +929,7 @@ impl EeJit {
 
         self.asm.clear();
         let mut slow_stubs: Vec<SlowStub> = Vec::new();
+        let mut cold_mem_stubs: Vec<ColdMemStub> = Vec::new();
         let lbl_near = self.asm.new_label();
         let lbl_loop_top = self.asm.new_label();
 
@@ -941,9 +942,27 @@ impl EeJit {
         self.asm.cmp_rr64(Reg::Rax, Reg::R14);
         self.asm.jcc(Cc::A, lbl_near);
         self.asm.bind(lbl_go);
-        self.asm.bind(lbl_loop_top);
 
         let body_len = if ends_with_branch { block_len - 2 } else { block_len };
+
+        // Generalized O(1) fast-forward for pure-ALU countdown self-loops
+        // (e.g. `pref; addiu $v0, +0x40; addiu $v1, -1; nop; nop; bgtz $v1, self; nop`).
+        if ends_with_branch
+            && (3..=16).contains(&block_len)
+            && words[block_len - 1] == 0
+            && let Some(loop_info) =
+                analyze_countdown_loop(&words[..body_len], Word(words[body_len]), start_pc)
+        {
+            emit_countdown_fast_forward(
+                &mut self.asm,
+                &loop_info,
+                block_len as u32,
+                start_pc.wrapping_add((block_len * 4) as u32),
+                lbl_loop_top,
+            );
+        }
+
+        self.asm.bind(lbl_loop_top);
 
         for (i, &raw) in words.iter().enumerate().take(body_len) {
             let cur_pc = start_pc.wrapping_add((i * 4) as u32);
@@ -957,6 +976,7 @@ impl EeJit {
                     false,
                     i as i32,
                     &mut slow_stubs,
+                    &mut cold_mem_stubs,
                 );
             }
         }
@@ -977,6 +997,7 @@ impl EeJit {
                 start_pc,
                 lbl_loop_top,
                 &mut slow_stubs,
+                &mut cold_mem_stubs,
             );
         } else if stopped_uninlineable {
             let next_pc = start_pc.wrapping_add((block_len * 4) as u32);
@@ -1000,6 +1021,12 @@ impl EeJit {
         self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
         self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
         self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+
+        // Out-of-line non-KUSEG memory dispatch stubs (scratchpad, uncached, UCAB, KSEG, EE I/O)
+        // kept separate from hot KUSEG RAM code for compact L1 instruction-cache footprint.
+        for mstub in cold_mem_stubs {
+            emit_cold_mem_stub(&mut self.asm, mstub);
+        }
 
         // Cold slow-path / SMC / post-IO-exit / stall-to-limit stubs.
         for stub in slow_stubs {
@@ -1095,6 +1122,143 @@ struct SlowStub {
     stall_limit_exit: bool,
 }
 
+struct ColdMemStub {
+    label: Label,
+    lbl_ram: Label,
+    lbl_done: Label,
+    lbl_slow: Label,
+    lbl_io_exit: Label,
+    opc: u8,
+    rt: usize,
+    cycles_before: i32,
+    is_store: bool,
+}
+
+struct CountdownLoop {
+    ctr: usize,
+    /// `(reg_idx, net_delta, is_32bit_addiu)` for all modified registers (`reg_idx != ctr`).
+    updates: Vec<(usize, i64, bool)>,
+}
+
+/// Detects a pure-ALU countdown self-loop ending in `bgtz $ctr, start_pc; nop`
+/// or `bne $ctr, $0, start_pc; nop` whose body contains only `NOP`, `PREF`,
+/// `ADDIU $r, $r, imm`, and `DADDIU $r, $r, imm` with net `$ctr` delta `-1`.
+fn analyze_countdown_loop(body: &[u32], br: Word, start_pc: u32) -> Option<CountdownLoop> {
+    let br_pc = start_pc.wrapping_add((body.len() * 4) as u32);
+    let ds_pc = br_pc.wrapping_add(4);
+    let rel_target = ds_pc.wrapping_add((br.simm() as u32) << 2);
+    if rel_target != start_pc {
+        return None;
+    }
+    let ctr = match br.op() {
+        op::BGTZ if br.rt() == 0 && br.rs() != 0 => br.rs(),
+        op::BNE if br.rt() == 0 && br.rs() != 0 => br.rs(),
+        op::BNE if br.rs() == 0 && br.rt() != 0 => br.rt(),
+        _ => return None,
+    };
+
+    let mut mode = [0u8; 32]; // 0 = untouched, 1 = ADDIU (32-bit), 2 = DADDIU (64-bit)
+    let mut delta = [0i64; 32];
+    for &raw in body {
+        if raw == 0 {
+            continue;
+        }
+        let w = Word(raw);
+        match w.op() {
+            op::PREF => {}
+            op::ADDIU => {
+                let r = w.rt();
+                if r == 0 || w.rs() != r {
+                    return None;
+                }
+                if mode[r] == 2 {
+                    return None;
+                }
+                mode[r] = 1;
+                delta[r] = delta[r].checked_add(i64::from(w.simm()))?;
+            }
+            op::DADDIU => {
+                let r = w.rt();
+                if r == 0 || w.rs() != r {
+                    return None;
+                }
+                if mode[r] == 1 {
+                    return None;
+                }
+                mode[r] = 2;
+                delta[r] = delta[r].checked_add(i64::from(w.simm()))?;
+            }
+            _ => return None,
+        }
+    }
+
+    if mode[ctr] == 0 || delta[ctr] != -1 {
+        return None;
+    }
+
+    let mut updates = Vec::new();
+    for r in 1..32 {
+        if r != ctr && mode[r] != 0 {
+            updates.push((r, delta[r], mode[r] == 1));
+        }
+    }
+    Some(CountdownLoop { ctr, updates })
+}
+
+/// Emits an O(1) fast-forward preamble for a validated [`CountdownLoop`],
+/// falling through to `lbl_loop_top` whenever `c0` is out of range, a stop PC
+/// is active, or the loop exceeds the remaining slice cycle budget.
+fn emit_countdown_fast_forward(
+    a: &mut Asm,
+    info: &CountdownLoop,
+    block_len: u32,
+    fallthrough: u32,
+    lbl_loop_top: Label,
+) {
+    a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+    a.jcc(Cc::E, lbl_loop_top);
+    a.cmp_rr64(Reg::R14, Reg::R13);
+    a.jcc(Cc::Be, lbl_loop_top);
+    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(info.ctr));
+    a.cmp_ri64(Reg::Rax, 1);
+    a.jcc(Cc::L, lbl_loop_top);
+    a.cmp_ri64(Reg::Rax, 0x1000_0000);
+    a.jcc(Cc::G, lbl_loop_top);
+
+    // rdx = c0 * block_len; rcx = r14 - r13; if rdx > rcx -> normal loop.
+    a.mov_rr64(Reg::Rdx, Reg::Rax);
+    a.mov_ri32(Reg::Rcx, block_len);
+    a.imul_rr64(Reg::Rdx, Reg::Rcx);
+    a.mov_rr64(Reg::Rcx, Reg::R14);
+    a.sub_rr64(Reg::Rcx, Reg::R13);
+    a.cmp_rr64(Reg::Rdx, Reg::Rcx);
+    a.jcc(Cc::A, lbl_loop_top);
+
+    // Commit O(1) cycle advance and register deltas, then chain straight to `fallthrough`.
+    a.add_rr64(Reg::R13, Reg::Rdx);
+    a.mov_mi64_sext32(Reg::Rbx, gpr_lo(info.ctr), 0);
+    for &(r, d, is_32) in &info.updates {
+        if is_32 {
+            a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(r));
+            if d != 0 {
+                a.mov_ri64(Reg::Rcx, d as u64);
+                a.imul_rr64(Reg::Rcx, Reg::Rax);
+                a.add_rr32(Reg::Rdx, Reg::Rcx);
+            }
+            a.movsxd(Reg::Rdx, Reg::Rdx);
+            a.mov_mr64(Reg::Rbx, gpr_lo(r), Reg::Rdx);
+        } else if d != 0 {
+            a.mov_ri64(Reg::Rcx, d as u64);
+            a.imul_rr64(Reg::Rcx, Reg::Rax);
+            a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(r));
+            a.add_rr64(Reg::Rdx, Reg::Rcx);
+            a.mov_mr64(Reg::Rbx, gpr_lo(r), Reg::Rdx);
+        }
+    }
+    a.mov_ri32(Reg::Rdi, fallthrough);
+    emit_chain_dispatch(a);
+}
+
 /// Translates a fetch PC to a physical offset inside 32 MiB EE Main RAM.
 fn translate_fetch_ram(cop0: &Cop0, pc: u32) -> Option<u32> {
     if (pc & 3) != 0 {
@@ -1177,9 +1341,11 @@ fn emit_trampolines(
 fn emit_chain_dispatch(a: &mut Asm) {
     let lbl_limit = a.new_label();
     let lbl_uncompiled = a.new_label();
+    let lbl_skip_stop = a.new_label();
 
-    // Check proximity to stop_pc0 / stop_pc1 (u32::MAX when disabled; never
-    // within STOP_PC_GUARD of any valid RAM/ROM address).
+    // Fast skip when no debugger stop PCs are active (almost always true).
+    a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+    a.jcc(Cc::Ne, lbl_skip_stop);
     a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC0);
     a.sub_rr32(Reg::Rax, Reg::Rdi);
     a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
@@ -1188,6 +1354,7 @@ fn emit_chain_dispatch(a: &mut Asm) {
     a.sub_rr32(Reg::Rax, Reg::Rdi);
     a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
     a.jcc(Cc::B, lbl_limit);
+    a.bind(lbl_skip_stop);
 
     // Reject chaining to kernel-segment PCs when not in kernel mode.
     let lbl_priv_ok = a.new_label();
@@ -1373,6 +1540,7 @@ fn can_inline_non_branch(w: Word) -> bool {
 }
 
 /// Emits one inlineable non-branch R5900 instruction.
+#[allow(clippy::too_many_arguments)]
 fn emit_inline_insn(
     a: &mut Asm,
     w: Word,
@@ -1381,6 +1549,7 @@ fn emit_inline_insn(
     in_delay_slot: bool,
     cycles_before: i32,
     slow_stubs: &mut Vec<SlowStub>,
+    cold_mem_stubs: &mut Vec<ColdMemStub>,
 ) {
     let rs = w.rs();
     let rt = w.rt();
@@ -1519,10 +1688,28 @@ fn emit_inline_insn(
         | op::LQ
         | op::LWC1
         | op::LQC2 => {
-            emit_load(a, w, cur_pc, next_pc, in_delay_slot, cycles_before, slow_stubs);
+            emit_load(
+                a,
+                w,
+                cur_pc,
+                next_pc,
+                in_delay_slot,
+                cycles_before,
+                slow_stubs,
+                cold_mem_stubs,
+            );
         }
         op::SB | op::SH | op::SW | op::SD | op::SQ | op::SWC1 | op::SQC2 => {
-            emit_store(a, w, cur_pc, next_pc, in_delay_slot, cycles_before, slow_stubs);
+            emit_store(
+                a,
+                w,
+                cur_pc,
+                next_pc,
+                in_delay_slot,
+                cycles_before,
+                slow_stubs,
+                cold_mem_stubs,
+            );
         }
         op::SPECIAL => emit_special(
             a,
@@ -3221,35 +3408,17 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     u32::from(after != before || cost != 0 || bus.has_dirty_ram_pages())
 }
 
-/// Emits fastmem address translation for `EAX = vaddr`, jumping to `lbl_ram`
-/// (`RAX = phys_off` in `0..32 MiB`), `lbl_spr` (`RAX = spr_off` in `0..16 KiB`),
-/// `lbl_io` (`RAX = phys_io` in `0x1000_0000..0x1200_2000`), or `lbl_slow` on
-/// ROM/non-linear TLB/alignment fault.
-fn emit_fast_addr_check(
+/// Emits cold-path address translation for `EAX = vaddr` (already verified aligned
+/// and `>= RAM_LEN`), jumping to `lbl_ram` (`RAX = phys_off` in `0..32 MiB`),
+/// `lbl_spr` (`RAX = spr_off` in `0..16 KiB`), `lbl_io` (`RAX = phys_io` in
+/// `0x1000_0000..0x1200_2000`), or `lbl_slow`.
+fn emit_cold_addr_dispatch(
     a: &mut Asm,
-    align_mask: u32,
     lbl_ram: Label,
     lbl_spr: Label,
     lbl_io: Label,
     lbl_slow: Label,
 ) {
-    if align_mask != 0 {
-        a.test_ri32(Reg::Rax, align_mask);
-        a.jcc(Cc::Ne, lbl_slow);
-    }
-
-    // Fast case 1: KUSEG 0x0000_0000..0x0200_0000
-    let chk_more = a.new_label();
-    a.cmp_ri32(Reg::Rax, RAM_LEN as i32);
-    a.jcc(Cc::Ae, chk_more);
-    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KUSEG_RAM);
-    a.jcc(Cc::Ne, lbl_ram);
-    a.jmp(lbl_slow);
-
-    // Case 2: Scratchpad 0x7000_0000..0x7000_4000, Uncached 0x2000_0000..0x2200_0000,
-    // Uncached Accelerated 0x3000_0000..0x3200_0000, EE I/O 0x1000_0000..0x1200_2000,
-    // or KSEG0/KSEG1 RAM/IO.
-    a.bind(chk_more);
     // Scratchpad check: (eax - 0x7000_0000) < 0x4000
     let chk_uncached = a.new_label();
     a.mov_rr32(Reg::Rdx, Reg::Rax);
@@ -3318,75 +3487,8 @@ fn emit_fast_addr_check(
     a.jmp(lbl_slow);
 }
 
-fn emit_load(
-    a: &mut Asm,
-    w: Word,
-    cur_pc: u32,
-    next_pc: u32,
-    in_delay_slot: bool,
-    cycles_before: i32,
-    slow_stubs: &mut Vec<SlowStub>,
-) {
-    let rs = w.rs();
-    let rt = w.rt();
-    let opc = w.op();
-    let lbl_slow = a.new_label();
-    let lbl_io_exit = a.new_label();
-    let lbl_ram = a.new_label();
-    let lbl_spr = a.new_label();
-    let lbl_io = a.new_label();
-    let lbl_done = a.new_label();
-
-    slow_stubs.push(SlowStub {
-        label: lbl_slow,
-        pc: cur_pc,
-        next_pc,
-        next_pc_from_br_target: in_delay_slot,
-        in_delay_slot,
-        cycles_before,
-        is_smc: false,
-        post_io_exit: false,
-        stall_limit_exit: false,
-    });
-    slow_stubs.push(SlowStub {
-        label: lbl_io_exit,
-        pc: cur_pc,
-        next_pc,
-        next_pc_from_br_target: in_delay_slot,
-        in_delay_slot,
-        cycles_before,
-        is_smc: false,
-        post_io_exit: true,
-        stall_limit_exit: false,
-    });
-
-    if opc == op::LWC1 {
-        a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
-        a.jcc(Cc::E, lbl_slow);
-    } else if opc == op::LQC2 {
-        a.test_mi8(Reg::Rbp, OFF_CU2_ENABLED, 1);
-        a.jcc(Cc::E, lbl_slow);
-    }
-
-    a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-    let simm = w.simm();
-    if simm != 0 {
-        a.add_ri32(Reg::Rax, simm);
-    }
-    if opc == op::LQ || opc == op::LQC2 {
-        a.and_ri32(Reg::Rax, !0xF);
-    }
-
-    let align_mask = match opc {
-        op::LB | op::LBU | op::LQ | op::LQC2 => 0,
-        op::LH | op::LHU => 1,
-        op::LW | op::LWU | op::LWC1 => 3,
-        op::LD => 7,
-        _ => 0,
-    };
-    emit_fast_addr_check(a, align_mask, lbl_ram, lbl_spr, lbl_io, lbl_slow);
-
-    let emit_read_from = |a: &mut Asm, base: Reg| match opc {
+fn emit_read_from_base(a: &mut Asm, opc: u8, rt: usize, cycles_before: i32, base: Reg) {
+    match opc {
         op::LB => {
             if rt != 0 {
                 a.movsx_rm8_64_sib(Reg::Rcx, base, Reg::Rax, 0, 0);
@@ -3460,110 +3562,11 @@ fn emit_load(
             a.bind(lbl_lqc2_done);
         }
         _ => unreachable!(),
-    };
-
-    a.bind(lbl_ram);
-    emit_read_from(a, Reg::R12);
-    a.jmp(lbl_done);
-
-    a.bind(lbl_spr);
-    a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_SCRATCHPAD_PTR);
-    emit_read_from(a, Reg::Rsi);
-    a.jmp(lbl_done);
-
-    a.bind(lbl_io);
-    a.mov_rr64(Reg::Rdi, Reg::Rbp);
-    a.mov_rr32(Reg::Rsi, Reg::Rax);
-    a.mov_ri32(Reg::Rdx, u32::from(opc) | ((rt as u32) << 8));
-    a.lea_mem(Reg::Rcx, Reg::R13, cycles_before);
-    a.call_mem(Reg::Rbp, OFF_IO_LOAD_HELPER);
-    a.test_rr32(Reg::Rax, Reg::Rax);
-    a.jcc(Cc::Ne, lbl_io_exit);
-
-    a.bind(lbl_done);
+    }
 }
 
-fn emit_store(
-    a: &mut Asm,
-    w: Word,
-    cur_pc: u32,
-    next_pc: u32,
-    in_delay_slot: bool,
-    cycles_before: i32,
-    slow_stubs: &mut Vec<SlowStub>,
-) {
-    let rs = w.rs();
-    let rt = w.rt();
-    let opc = w.op();
-    let lbl_slow = a.new_label();
-    let lbl_smc = a.new_label();
-    let lbl_io_exit = a.new_label();
-    let lbl_ram = a.new_label();
-    let lbl_spr = a.new_label();
-    let lbl_io = a.new_label();
-    let lbl_done = a.new_label();
-
-    slow_stubs.push(SlowStub {
-        label: lbl_slow,
-        pc: cur_pc,
-        next_pc,
-        next_pc_from_br_target: in_delay_slot,
-        in_delay_slot,
-        cycles_before,
-        is_smc: false,
-        post_io_exit: false,
-        stall_limit_exit: false,
-    });
-    slow_stubs.push(SlowStub {
-        label: lbl_smc,
-        pc: cur_pc,
-        next_pc,
-        next_pc_from_br_target: in_delay_slot,
-        in_delay_slot,
-        cycles_before,
-        is_smc: true,
-        post_io_exit: false,
-        stall_limit_exit: false,
-    });
-    slow_stubs.push(SlowStub {
-        label: lbl_io_exit,
-        pc: cur_pc,
-        next_pc,
-        next_pc_from_br_target: in_delay_slot,
-        in_delay_slot,
-        cycles_before,
-        is_smc: false,
-        post_io_exit: true,
-        stall_limit_exit: false,
-    });
-
-    if opc == op::SWC1 {
-        a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
-        a.jcc(Cc::E, lbl_slow);
-    } else if opc == op::SQC2 {
-        a.test_mi8(Reg::Rbp, OFF_CU2_ENABLED, 1);
-        a.jcc(Cc::E, lbl_slow);
-    }
-
-    a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-    let simm = w.simm();
-    if simm != 0 {
-        a.add_ri32(Reg::Rax, simm);
-    }
-    if opc == op::SQ || opc == op::SQC2 {
-        a.and_ri32(Reg::Rax, !0xF);
-    }
-
-    let align_mask = match opc {
-        op::SB | op::SQ | op::SQC2 => 0,
-        op::SH => 1,
-        op::SW | op::SWC1 => 3,
-        op::SD => 7,
-        _ => 0,
-    };
-    emit_fast_addr_check(a, align_mask, lbl_ram, lbl_spr, lbl_io, lbl_slow);
-
-    let emit_write_to = |a: &mut Asm, base: Reg| match opc {
+fn emit_write_to_base(a: &mut Asm, opc: u8, rt: usize, cycles_before: i32, base: Reg) {
+    match opc {
         op::SB => {
             a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
             a.mov_mr8_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
@@ -3614,7 +3617,225 @@ fn emit_store(
             }
         }
         _ => unreachable!(),
+    }
+}
+
+fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub) {
+    let lbl_spr = a.new_label();
+    let lbl_io = a.new_label();
+    a.bind(stub.label);
+    emit_cold_addr_dispatch(a, stub.lbl_ram, lbl_spr, lbl_io, stub.lbl_slow);
+
+    a.bind(lbl_spr);
+    a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_SCRATCHPAD_PTR);
+    if stub.is_store {
+        emit_write_to_base(a, stub.opc, stub.rt, stub.cycles_before, Reg::Rsi);
+    } else {
+        emit_read_from_base(a, stub.opc, stub.rt, stub.cycles_before, Reg::Rsi);
+    }
+    a.jmp(stub.lbl_done);
+
+    a.bind(lbl_io);
+    a.mov_rr64(Reg::Rdi, Reg::Rbp);
+    a.mov_rr32(Reg::Rsi, Reg::Rax);
+    a.mov_ri32(Reg::Rdx, u32::from(stub.opc) | ((stub.rt as u32) << 8));
+    a.lea_mem(Reg::Rcx, Reg::R13, stub.cycles_before);
+    a.call_mem(Reg::Rbp, if stub.is_store { OFF_IO_STORE_HELPER } else { OFF_IO_LOAD_HELPER });
+    a.test_rr32(Reg::Rax, Reg::Rax);
+    a.jcc(Cc::Ne, stub.lbl_io_exit);
+    a.jmp(stub.lbl_done);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_load(
+    a: &mut Asm,
+    w: Word,
+    cur_pc: u32,
+    next_pc: u32,
+    in_delay_slot: bool,
+    cycles_before: i32,
+    slow_stubs: &mut Vec<SlowStub>,
+    cold_mem_stubs: &mut Vec<ColdMemStub>,
+) {
+    let rs = w.rs();
+    let rt = w.rt();
+    let opc = w.op();
+    let lbl_slow = a.new_label();
+    let lbl_io_exit = a.new_label();
+    let lbl_cold = a.new_label();
+    let lbl_ram = a.new_label();
+    let lbl_done = a.new_label();
+
+    slow_stubs.push(SlowStub {
+        label: lbl_slow,
+        pc: cur_pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: false,
+        post_io_exit: false,
+        stall_limit_exit: false,
+    });
+    slow_stubs.push(SlowStub {
+        label: lbl_io_exit,
+        pc: cur_pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: false,
+        post_io_exit: true,
+        stall_limit_exit: false,
+    });
+    cold_mem_stubs.push(ColdMemStub {
+        label: lbl_cold,
+        lbl_ram,
+        lbl_done,
+        lbl_slow,
+        lbl_io_exit,
+        opc,
+        rt,
+        cycles_before,
+        is_store: false,
+    });
+
+    if opc == op::LWC1 {
+        a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
+        a.jcc(Cc::E, lbl_slow);
+    } else if opc == op::LQC2 {
+        a.test_mi8(Reg::Rbp, OFF_CU2_ENABLED, 1);
+        a.jcc(Cc::E, lbl_slow);
+    }
+
+    a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+    let simm = w.simm();
+    if simm != 0 {
+        a.add_ri32(Reg::Rax, simm);
+    }
+    if opc == op::LQ || opc == op::LQC2 {
+        a.and_ri32(Reg::Rax, !0xF);
+    }
+
+    let align_mask = match opc {
+        op::LB | op::LBU | op::LQ | op::LQC2 => 0,
+        op::LH | op::LHU => 1,
+        op::LW | op::LWU | op::LWC1 => 3,
+        op::LD => 7,
+        _ => 0,
     };
+    if align_mask != 0 {
+        a.test_ri32(Reg::Rax, align_mask);
+        a.jcc(Cc::Ne, lbl_slow);
+    }
+    a.cmp_ri32(Reg::Rax, RAM_LEN as i32);
+    a.jcc(Cc::Ae, lbl_cold);
+    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KUSEG_RAM);
+    a.jcc(Cc::E, lbl_slow);
+
+    a.bind(lbl_ram);
+    emit_read_from_base(a, opc, rt, cycles_before, Reg::R12);
+    a.bind(lbl_done);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_store(
+    a: &mut Asm,
+    w: Word,
+    cur_pc: u32,
+    next_pc: u32,
+    in_delay_slot: bool,
+    cycles_before: i32,
+    slow_stubs: &mut Vec<SlowStub>,
+    cold_mem_stubs: &mut Vec<ColdMemStub>,
+) {
+    let rs = w.rs();
+    let rt = w.rt();
+    let opc = w.op();
+    let lbl_slow = a.new_label();
+    let lbl_smc = a.new_label();
+    let lbl_io_exit = a.new_label();
+    let lbl_cold = a.new_label();
+    let lbl_ram = a.new_label();
+    let lbl_done = a.new_label();
+
+    slow_stubs.push(SlowStub {
+        label: lbl_slow,
+        pc: cur_pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: false,
+        post_io_exit: false,
+        stall_limit_exit: false,
+    });
+    slow_stubs.push(SlowStub {
+        label: lbl_smc,
+        pc: cur_pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: true,
+        post_io_exit: false,
+        stall_limit_exit: false,
+    });
+    slow_stubs.push(SlowStub {
+        label: lbl_io_exit,
+        pc: cur_pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: false,
+        post_io_exit: true,
+        stall_limit_exit: false,
+    });
+    cold_mem_stubs.push(ColdMemStub {
+        label: lbl_cold,
+        lbl_ram,
+        lbl_done,
+        lbl_slow,
+        lbl_io_exit,
+        opc,
+        rt,
+        cycles_before,
+        is_store: true,
+    });
+
+    if opc == op::SWC1 {
+        a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
+        a.jcc(Cc::E, lbl_slow);
+    } else if opc == op::SQC2 {
+        a.test_mi8(Reg::Rbp, OFF_CU2_ENABLED, 1);
+        a.jcc(Cc::E, lbl_slow);
+    }
+
+    a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+    let simm = w.simm();
+    if simm != 0 {
+        a.add_ri32(Reg::Rax, simm);
+    }
+    if opc == op::SQ || opc == op::SQC2 {
+        a.and_ri32(Reg::Rax, !0xF);
+    }
+
+    let align_mask = match opc {
+        op::SB | op::SQ | op::SQC2 => 0,
+        op::SH => 1,
+        op::SW | op::SWC1 => 3,
+        op::SD => 7,
+        _ => 0,
+    };
+    if align_mask != 0 {
+        a.test_ri32(Reg::Rax, align_mask);
+        a.jcc(Cc::Ne, lbl_slow);
+    }
+    a.cmp_ri32(Reg::Rax, RAM_LEN as i32);
+    a.jcc(Cc::Ae, lbl_cold);
+    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KUSEG_RAM);
+    a.jcc(Cc::E, lbl_slow);
 
     // Main RAM store: check 4 KiB SMC code page bitmap first (`bt`).
     a.bind(lbl_ram);
@@ -3622,25 +3843,7 @@ fn emit_store(
     a.shr_ri32(Reg::Rcx, 12);
     a.bt_mr64(Reg::Rbp, OFF_CODE_PAGE_BITMAP, Reg::Rcx);
     a.jcc(Cc::B, lbl_smc);
-    emit_write_to(a, Reg::R12);
-    a.jmp(lbl_done);
-
-    // Scratchpad store (no compiled blocks reside in scratchpad).
-    a.bind(lbl_spr);
-    a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_SCRATCHPAD_PTR);
-    emit_write_to(a, Reg::Rsi);
-    a.jmp(lbl_done);
-
-    // Physical EE I/O store via zero-exit helper.
-    a.bind(lbl_io);
-    a.mov_rr64(Reg::Rdi, Reg::Rbp);
-    a.mov_rr32(Reg::Rsi, Reg::Rax);
-    a.mov_ri32(Reg::Rdx, u32::from(opc) | ((rt as u32) << 8));
-    a.lea_mem(Reg::Rcx, Reg::R13, cycles_before);
-    a.call_mem(Reg::Rbp, OFF_IO_STORE_HELPER);
-    a.test_rr32(Reg::Rax, Reg::Rax);
-    a.jcc(Cc::Ne, lbl_io_exit);
-
+    emit_write_to_base(a, opc, rt, cycles_before, Reg::R12);
     a.bind(lbl_done);
 }
 
@@ -3658,6 +3861,7 @@ fn emit_branch_and_delay(
     start_pc: u32,
     lbl_loop_top: Label,
     slow_stubs: &mut Vec<SlowStub>,
+    cold_mem_stubs: &mut Vec<ColdMemStub>,
 ) {
     let fallthrough = br_pc.wrapping_add(8);
     let rel_target = ds_pc.wrapping_add((br.simm() as u32) << 2);
@@ -3786,8 +3990,9 @@ fn emit_branch_and_delay(
             a.jcc(Cc::Ne, lbl_chain);
             a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
             a.jcc(Cc::E, lbl_chain);
-            a.cmp_rr64(Reg::R13, Reg::R14);
-            a.jcc(Cc::B, lbl_loop_top);
+            a.lea_mem(Reg::Rax, Reg::R13, cycles_before_br + 2);
+            a.cmp_rr64(Reg::Rax, Reg::R14);
+            a.jcc(Cc::Be, lbl_loop_top);
             a.bind(lbl_chain);
         }
         emit_chain_dispatch(a);
@@ -3800,7 +4005,7 @@ fn emit_branch_and_delay(
         // If the delay slot faults/MMIOs/SMCs, the cold stub reads `ctx.br_target`
         // into `ctx.next_pc`, sets `ctx.in_delay_slot = 1`, and advances cycles by
         // `cycles_before_br + 1` (the branch itself already executed!).
-        emit_inline_insn(a, ds, ds_pc, 0, true, cycles_before_br + 1, slow_stubs);
+        emit_inline_insn(a, ds, ds_pc, 0, true, cycles_before_br + 1, slow_stubs, cold_mem_stubs);
         emit_fast_tail(a);
     } else {
         // Non-inlineable delay slot (e.g. COP0/COP2/SYSCALL/branch-in-delay-slot):
@@ -4084,6 +4289,35 @@ mod tests {
             0x0000_0000, // nop
         ];
         run_lockstep(&program, 0x0010_0000, 500);
+    }
+
+    #[test]
+    fn jit_matches_interpreter_bit_for_bit_on_countdown_fast_forward_loop() {
+        // Matches real game countdown delay loops (`pref; addiu $2, +0x40; addiu $3, -1;
+        // nop; nop; bgtz $3, self; nop`), both completing inside a slice and crossing a slice.
+        let program = [
+            0x3C02_0010, // lui   $2, 0x0010
+            0x2403_003C, // addiu $3, $0, 60
+            // loop (0x0010_0008):
+            0xCC40_0000, // pref  0, 0($2)
+            0x2442_0040, // addiu $2, $2, 0x40
+            0x2463_FFFF, // addiu $3, $3, -1
+            0x0000_0000, // nop
+            0x0000_0000, // nop
+            0x1C60_FFFA, // bgtz  $3, loop (-6)
+            0x0000_0000, // nop
+            // Also test a bne countdown loop with 64-bit daddiu pointer step:
+            0x2404_0014, // addiu $4, $0, 20
+            0x64A5_0008, // daddiu $5, $5, 8
+            0x2484_FFFF, // addiu $4, $4, -1
+            0x1480_FFFD, // bne   $4, $0, -3
+            0x0000_0000, // nop
+            0x1000_FFFF, // beq   $0, $0, -1
+            0x0000_0000, // nop
+        ];
+        run_lockstep(&program, 0x0010_0000, 1000);
+        // Also verify mid-loop slice cutoff matches bit-for-bit!
+        run_lockstep(&program, 0x0010_0000, 150);
     }
 
     #[test]
