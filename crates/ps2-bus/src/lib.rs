@@ -454,10 +454,11 @@ impl Bus {
     }
 
     /// Fast-path read of `Tn_COUNT` for an ungated, non-IRQ enabled timer,
-    /// avoiding `next_event` recomputation and `intc::absorb_raised` during
-    /// tight game polling loops (such as `T3_COUNT` frame waits).
+    /// returning `(count, next_tick_ee_cycle)` so tight game polling loops
+    /// (such as `T3_COUNT` HBlank/VSync waits) avoid `next_event` recomputation
+    /// and can fast-forward unchanged poll cycles cleanly without skipping ticks.
     #[inline]
-    pub fn fast_read_timer_count(&mut self, idx: usize, now: Cycle) -> Option<u32> {
+    pub fn fast_read_timer_count(&mut self, idx: usize, now: Cycle) -> Option<(u32, Cycle)> {
         let t = self.timers.get_mut(idx)?;
         let mode = t.mode;
         // Require CUE=1, GATE=0, CMPE=0, OVFE=0, ZRET=0 so no IRQ or compare
@@ -472,9 +473,19 @@ impl Bus {
         {
             return None;
         }
+        let clks = mode & timer::MODE_CLKS_MASK;
         let from = self.timer_cache.at[idx];
+        let next_tick = match clks {
+            0 => ((now >> 1) + 1) << 1,
+            1 => ((now >> 5) + 1) << 5,
+            2 => ((now >> 9) + 1) << 9,
+            _ => {
+                let line = if self.pal { timer::PAL_EE_PER_LINE } else { timer::NTSC_EE_PER_LINE };
+                ((now / line) + 1) * line
+            }
+        };
         if now > from {
-            let ticks = match mode & timer::MODE_CLKS_MASK {
+            let ticks = match clks {
                 0 => (now >> 1) - (from >> 1),
                 1 => (now >> 5) - (from >> 5),
                 2 => (now >> 9) - (from >> 9),
@@ -493,7 +504,7 @@ impl Bus {
             }
             self.timer_cache.at[idx] = now;
         }
-        Some(t.count)
+        Some((t.count, next_tick))
     }
 
     /// Synchronizes all four EE timers to `to` and absorbs any raised IRQs.

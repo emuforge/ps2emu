@@ -2242,7 +2242,7 @@ impl EeBus for BusView<'_> {
     }
 
     #[inline]
-    fn fast_read32_io(&mut self, phys: u32, now: Cycle) -> Option<u32> {
+    fn fast_read32_io(&mut self, phys: u32, now: Cycle) -> Option<(u32, Cycle)> {
         match phys {
             0x1000_0000 => self.bus.fast_read_timer_count(0, now),
             0x1000_0800 => self.bus.fast_read_timer_count(1, now),

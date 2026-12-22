@@ -101,6 +101,11 @@ struct JitContext {
     synced_cycles: u64,
     limit: u64,
     stall_delta: u64,
+    poll_last_cycle: u64,
+    poll_phys: u32,
+    poll_val: u32,
+    poll_streak: u32,
+    _poll_pad: u32,
     hi: u64,
     lo: u64,
     hi1: u64,
@@ -282,6 +287,11 @@ impl EeJit {
             synced_cycles: 0,
             limit: 0,
             stall_delta: 0,
+            poll_last_cycle: 0,
+            poll_phys: 0,
+            poll_val: 0,
+            poll_streak: 0,
+            _poll_pad: 0,
             hi: 0,
             lo: 0,
             hi1: 0,
@@ -665,6 +675,7 @@ impl EeJit {
                 ctx.synced_cycles = start_cycles;
                 ctx.limit = jit_limit;
                 ctx.stall_delta = 0;
+                ctx.poll_streak = 0;
                 ctx.hi = ee.hi;
                 ctx.lo = ee.lo;
                 ctx.hi1 = ee.hi1;
@@ -3373,9 +3384,10 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
     let opc = (opc_and_rt & 0xFF) as u8;
     let rt = ((opc_and_rt >> 8) & 0x1F) as usize;
 
-    // Ultra-fast path for side-effect-free 32-bit timer counter reads (e.g. T3_COUNT polling).
+    // Ultra-fast path for side-effect-free 32-bit timer counter reads (e.g. T3_COUNT polling),
+    // with exact O(1) idle-poll fast-forward bounded by both `next_tick` and `ctx.limit`.
     if matches!(opc, op::LW | op::LWU)
-        && let Some(v) = bus.fast_read32_io(phys, now)
+        && let Some((v, next_tick)) = bus.fast_read32_io(phys, now)
     {
         if rt != 0 {
             gprs[rt] = if opc == op::LW {
@@ -3384,8 +3396,33 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
                 Reg128::from_u64(u64::from(v))
             };
         }
+        if phys == ctx.poll_phys
+            && v == ctx.poll_val
+            && now.saturating_sub(ctx.poll_last_cycle) <= 512
+        {
+            ctx.poll_streak = ctx.poll_streak.saturating_add(1);
+        } else {
+            ctx.poll_phys = phys;
+            ctx.poll_val = v;
+            ctx.poll_streak = 1;
+        }
+        ctx.poll_last_cycle = now;
+        if ctx.poll_streak >= 6
+            && ctx.exact_limit == 0
+            && ctx.no_stop_pc != 0
+            && next_tick > now + 64
+            && ctx.limit > now + 64
+        {
+            let skip_to = next_tick.min(ctx.limit);
+            if skip_to > now + 32 {
+                ctx.stall_delta = skip_to - now;
+                ctx.poll_streak = 0;
+                return 2;
+            }
+        }
         return 0;
     }
+    ctx.poll_streak = 0;
 
     let before = bus.jit_signal_state();
     let cost = match opc {
@@ -3481,6 +3518,7 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     let gprs = unsafe { core::slice::from_raw_parts(ctx.gpr_ptr, 32) };
     let opc = (opc_and_rt & 0xFF) as u8;
     let rt = ((opc_and_rt >> 8) & 0x1F) as usize;
+    ctx.poll_streak = 0;
 
     let before = bus.jit_signal_state();
     let cost = match opc {
@@ -3741,8 +3779,17 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub) {
     a.mov_ri32(Reg::Rdx, u32::from(stub.opc) | ((stub.rt as u32) << 8));
     a.lea_mem(Reg::Rcx, Reg::R13, stub.cycles_before);
     a.call_mem(Reg::Rbp, if stub.is_store { OFF_IO_STORE_HELPER } else { OFF_IO_LOAD_HELPER });
-    a.test_rr32(Reg::Rax, Reg::Rax);
-    a.jcc(Cc::Ne, stub.lbl_io_exit);
+    if stub.is_store {
+        a.test_rr32(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::Ne, stub.lbl_io_exit);
+    } else {
+        a.cmp_ri32(Reg::Rax, 1);
+        a.jcc(Cc::E, stub.lbl_io_exit);
+        a.cmp_ri32(Reg::Rax, 2);
+        a.jcc(Cc::Ne, stub.lbl_done);
+        a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
+        a.add_rr64(Reg::R13, Reg::Rdx);
+    }
     a.jmp(stub.lbl_done);
 }
 

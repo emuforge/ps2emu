@@ -139,10 +139,12 @@ pub trait EeBus: Device {
     }
 
     /// Fast-path 32-bit read for free-running side-effect-free EE I/O registers
-    /// (such as ungated, non-IRQ `T0_COUNT..T3_COUNT` polling loops). Returning
+    /// (such as ungated, non-IRQ `T0_COUNT..T3_COUNT` polling loops). Returns
+    /// `(value, next_tick_ee_cycle)` where `next_tick_ee_cycle` is the earliest
+    /// EE cycle at which the register can change (`<= now` if unknown). Returning
     /// `None` falls back to [`Device::read32`].
     #[inline]
-    fn fast_read32_io(&mut self, _phys: u32, _now: Cycle) -> Option<u32> {
+    fn fast_read32_io(&mut self, _phys: u32, _now: Cycle) -> Option<(u32, Cycle)> {
         None
     }
 
