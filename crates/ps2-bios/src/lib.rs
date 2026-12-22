@@ -631,18 +631,23 @@ mod tests {
 
         let ioman = irx::relocate_irx_elf(&iop_kernel::build_ioman_irx(), 0x0001_0000)
             .expect("IOMAN relocates");
+        let sifman = irx::relocate_irx_elf(&iop_kernel::build_sifman_irx(), 0x0001_8000)
+            .expect("SIFMAN relocates");
         let sifcmd = irx::relocate_irx_elf(&iop_kernel::build_sifcmd_irx(), 0x0002_0000)
             .expect("SIFCMD relocates");
         let fileio = irx::relocate_irx_elf(&iop_kernel::build_fileio_irx(), 0x0003_0000)
             .expect("FILEIO relocates");
 
         ram[0x0001_0000..0x0001_0000 + ioman.image.len()].copy_from_slice(&ioman.image);
+        ram[0x0001_8000..0x0001_8000 + sifman.image.len()].copy_from_slice(&sifman.image);
         ram[0x0002_0000..0x0002_0000 + sifcmd.image.len()].copy_from_slice(&sifcmd.image);
         ram[0x0003_0000..0x0003_0000 + fileio.image.len()].copy_from_slice(&fileio.image);
 
         let ioman_exps = find_magic(&ioman.image, ioman.load_base, irx::EXPORT_MAGIC);
+        let sifman_exps = find_magic(&sifman.image, sifman.load_base, irx::EXPORT_MAGIC);
         let sifcmd_exps = find_magic(&sifcmd.image, sifcmd.load_base, irx::EXPORT_MAGIC);
         assert_eq!(ioman_exps.len(), 1);
+        assert_eq!(sifman_exps.len(), 1);
         assert_eq!(sifcmd_exps.len(), 1);
 
         // Verify SIFCMD export 0x17 (`sceSifGetOtherData`) is distinct from an
@@ -658,10 +663,11 @@ mod tests {
         );
         assert_ne!(slot_18, 0);
 
-        // Verify FILEIO links 3 IOMAN imports (`04h`, `05h`, `07h`) and 2 SIFCMD
-        // imports (`11h`, `17h`).
+        // Verify FILEIO links 5 IOMAN imports (`04h..=08h`), 1 SIFMAN (`07h`),
+        // and 3 SIFCMD imports (`0Ch`, `11h`, `17h`).
         let mut linker = irx::LoadCoreLinker::default();
         assert!(linker.register_export(&mut ram, ioman_exps[0]));
+        assert!(linker.register_export(&mut ram, sifman_exps[0]));
         assert!(linker.register_export(&mut ram, sifcmd_exps[0]));
 
         let fio_imps = find_magic(&fileio.image, fileio.load_base, irx::IMPORT_MAGIC);
@@ -669,6 +675,6 @@ mod tests {
         for imp in fio_imps {
             total_patched += linker.link_import(&mut ram, imp);
         }
-        assert_eq!(total_patched, 5, "FILEIO must link 3 IOMAN + 2 SIFCMD stubs");
+        assert_eq!(total_patched, 9, "FILEIO must link 5 IOMAN + 1 SIFMAN + 3 SIFCMD stubs");
     }
 }

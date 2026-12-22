@@ -26,6 +26,8 @@ pub const SIF_CMD_RPC_BIND: u32 = 0x8000_0009;
 pub const SIF_CMD_RPC_CALL: u32 = 0x8000_000A;
 /// System SIF CMD ID: RPC get other data (`OTHER_DATA`).
 pub const SIF_CMD_RPC_OTHER_DATA: u32 = 0x8000_000C;
+/// System SIF CMD ID: `FILEIO` async operation completion notification (`0x8000_0011`).
+pub const SIF_CMD_FIO: u32 = 0x8000_0011;
 
 /// System SIF RPC server ID `80000001h` (`FILEIO` File I/O).
 ///

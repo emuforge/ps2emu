@@ -19,7 +19,8 @@ pub use crate::iop_mc::{build_mcman_irx, build_mcserv_irx};
 use crate::iop_state::{
     IOP_CDVD_BASE, IOP_CDVD_SECTOR_BUF, IOP_DMA_DICR, IOP_DMA_DICR2, IOP_DMA_DMACEN,
     IOP_DMA_DMACINTEN, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE, IOP_DMA_LO_BASE, IOP_DMA_SIF0,
-    IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_CDVD_STREAM_LSN, STATE_PAD_STATE_PTR,
+    IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_CDVD_READ_FN, STATE_CDVD_SEARCH_FN, STATE_CDVD_STREAM_LSN,
+    STATE_PAD_STATE_PTR,
 };
 use crate::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD,
@@ -928,10 +929,15 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     let cdrom_name = b.asm.here();
     b.asm.emit_bytes_padded(b"cdrom\0");
 
-    // 00h _start: register `"cdvdman"` exports and `"cdrom"` IOMAN driver.
+    // 00h _start: register `"cdvdman"` exports, publish `lbl_search_file` /
+    // `lbl_read` hooks for `IOMAN` `cdrom0:` access, and register `"cdrom"`.
     b.asm.bind(lbl_start);
     b.asm.addiu(reg::SP, reg::SP, -16);
     b.asm.sw(reg::RA, reg::SP, 0);
+    b.la_reloc(reg::T0, lbl_search_file);
+    b.asm.sw(reg::T0, reg::ZERO, STATE_CDVD_SEARCH_FN);
+    b.la_reloc(reg::T0, lbl_read);
+    b.asm.sw(reg::T0, reg::ZERO, STATE_CDVD_READ_FN);
     b.la_reloc(reg::A0, exp_tbl);
     b.jal_reloc(imp_reg_lib);
     b.asm.nop();

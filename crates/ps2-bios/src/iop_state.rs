@@ -84,8 +84,9 @@ pub const STATE_IOP_RP_VERSION: i16 = 0x0464;
 pub const STATE_SIF_USR_CMDS: i16 = 0x0468;
 /// `IOMAN` driver table: 8 entries x 8 bytes `{ name_ptr, ops_ptr }` (`0x0530..0x0570`).
 pub const STATE_IOMAN_DRVS: i16 = 0x0530;
-/// `IOMAN` open FD table: 8 entries x 16 bytes `{ in_use, rom_off, size, pos }` (`0x0580..0x0600`).
-pub const STATE_IOMAN_FDS: i16 = 0x0580;
+/// `IOMAN` open FD table: 16 entries x 16 bytes `{ in_use, rom_or_lba, size, pos }`
+/// (`0x0D00..0x0E00`; slots `0..=2` reserved for stdin/stdout/stderr, `open` allocates `3..=15`).
+pub const STATE_IOMAN_FDS: i16 = 0x0D00;
 /// `MODLOAD` next module ID counter (starts at 1, `0x0600`).
 pub const STATE_MODLOAD_NEXT_ID: i16 = 0x0600;
 /// `MODLOAD` loaded module table: 32 entries x 8 bytes `{ base, entry }` (`0x0604..0x0704`).
@@ -165,6 +166,10 @@ pub const STATE_MC_STATE_PTR: i16 = 0x0CA8;
 pub const STATE_CDVD_STREAM_LSN: i16 = 0x0CAC;
 /// `FILEIO` EE interrupt-completion data struct pointer registered by `fno = 0xFF` (`0x0CB0`).
 pub const STATE_FIO_INTR_DATA: i16 = 0x0CB0;
+/// `CDVDMAN` `sceCdSearchFile` (`0Ah`) function pointer registered at `CDVDMAN._start` (`0x0CB4`).
+pub const STATE_CDVD_SEARCH_FN: i16 = 0x0CB4;
+/// `CDVDMAN` `sceCdRead` (`06h`) function pointer registered at `CDVDMAN._start` (`0x0CB8`).
+pub const STATE_CDVD_READ_FN: i16 = 0x0CB8;
 
 /// 4 KB read-only host-observable IOP `IOMAN` TTY ring buffer (`0x0000_1000..0x0000_1FFF`).
 pub const IOP_TTY_RING_ADDR: u32 = 0x0000_1000;

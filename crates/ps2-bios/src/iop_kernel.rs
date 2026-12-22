@@ -21,23 +21,23 @@ use crate::iop_boot::{
     emit_scan_irx_phdrs_subroutine,
 };
 use crate::iop_state::{
-    IOP_DMA_DICR, IOP_DMA_DICR2, IOP_DMA_DMACEN, IOP_DMA_DMACINTEN, IOP_DMA_DPCR, IOP_DMA_DPCR2,
-    IOP_DMA_HI_BASE, IOP_DMA_LO_BASE, IOP_DMA_SIF0, IOP_DMA_SIF1, IOP_I_CTRL, IOP_I_MASK,
-    IOP_I_STAT, IOP_ROM_BASE, IOP_SIF_MSCOM, IOP_SIF_MSFLG, IOP_SIF_SMCOM, IOP_SIF_SMFLG,
-    IOP_SIF1_RECV_ADDR, IOP_TTY_RING_ADDR, IOP_TTY_RING_SIZE, STATE_EXCEP_DEFAULT,
-    STATE_EXCEP_TABLE, STATE_INTR_DEPTH, STATE_INTR_TABLE, STATE_IOMAN_DRVS, STATE_IOMAN_FDS,
-    STATE_IOP_RP_VERSION, STATE_LC_BOOT_MODES, STATE_LC_EXPORT_HEAD, STATE_LC_IMPORT_HEAD,
-    STATE_LC_POSTBOOT_COUNT, STATE_LC_POSTBOOT_TABLE, STATE_LC_UNRESOLVED_COUNT,
-    STATE_MODLOAD_NEXT_ID, STATE_MODLOAD_TABLE, STATE_SCRATCH_NAME, STATE_SIF_DMA_CB_ARG,
-    STATE_SIF_DMA_CB_FN, STATE_SIF_DMA_ID, STATE_SIF_EE_RECV, STATE_SIF_INIT_DONE,
-    STATE_SIF_IOP_RECV, STATE_SIF_RPC_HEAD, STATE_SIF_RPC_QUEUE_HEAD, STATE_SIF_SREG_BASE,
-    STATE_SIF_USR_CMDS, STATE_SIF0_TAG_BUF, STATE_SIF1_USER_CB_ARG, STATE_SIF1_USER_CB_FN,
-    STATE_SIFCMD_DMA_LIST, STATE_SIFCMD_TX_BUF, STATE_SYSMEM_KPRINTF_CTX, STATE_SYSMEM_KPRINTF_FN,
-    STATE_SYSMEM_TOTAL, STATE_TH_TICK_FN, STATE_TIMR_ALLOC_MASK, STATE_TIMR_HANDLERS,
-    STATE_TTY_WRITE_POS, STATE_VBLANK_POLL_FN, SYSMEM_TABLE_ADDR, SYSMEM_TABLE_END,
-    emit_elf32_relocate_subroutine, emit_patch_import_table_subroutine,
-    emit_romdir_find_subroutine, emit_scan_and_link_imports_subroutine,
-    emit_sysmem_first_fit_subroutine,
+    IOP_CDVD_SECTOR_BUF, IOP_DMA_DICR, IOP_DMA_DICR2, IOP_DMA_DMACEN, IOP_DMA_DMACINTEN,
+    IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE, IOP_DMA_LO_BASE, IOP_DMA_SIF0, IOP_DMA_SIF1,
+    IOP_I_CTRL, IOP_I_MASK, IOP_I_STAT, IOP_ROM_BASE, IOP_SIF_MSCOM, IOP_SIF_MSFLG, IOP_SIF_SMCOM,
+    IOP_SIF_SMFLG, IOP_SIF1_RECV_ADDR, IOP_TTY_RING_ADDR, IOP_TTY_RING_SIZE, STATE_CDVD_READ_FN,
+    STATE_CDVD_SEARCH_FN, STATE_EXCEP_DEFAULT, STATE_EXCEP_TABLE, STATE_FIO_INTR_DATA,
+    STATE_INTR_DEPTH, STATE_INTR_TABLE, STATE_IOMAN_DRVS, STATE_IOMAN_FDS, STATE_IOP_RP_VERSION,
+    STATE_LC_BOOT_MODES, STATE_LC_EXPORT_HEAD, STATE_LC_IMPORT_HEAD, STATE_LC_POSTBOOT_COUNT,
+    STATE_LC_POSTBOOT_TABLE, STATE_LC_UNRESOLVED_COUNT, STATE_MODLOAD_NEXT_ID, STATE_MODLOAD_TABLE,
+    STATE_SCRATCH_NAME, STATE_SIF_DMA_CB_ARG, STATE_SIF_DMA_CB_FN, STATE_SIF_DMA_ID,
+    STATE_SIF_EE_RECV, STATE_SIF_INIT_DONE, STATE_SIF_IOP_RECV, STATE_SIF_RPC_HEAD,
+    STATE_SIF_RPC_QUEUE_HEAD, STATE_SIF_SREG_BASE, STATE_SIF_USR_CMDS, STATE_SIF0_TAG_BUF,
+    STATE_SIF1_USER_CB_ARG, STATE_SIF1_USER_CB_FN, STATE_SIFCMD_DMA_LIST, STATE_SIFCMD_TX_BUF,
+    STATE_SYSMEM_KPRINTF_CTX, STATE_SYSMEM_KPRINTF_FN, STATE_SYSMEM_TOTAL, STATE_TH_TICK_FN,
+    STATE_TIMR_ALLOC_MASK, STATE_TIMR_HANDLERS, STATE_TTY_WRITE_POS, STATE_VBLANK_POLL_FN,
+    SYSMEM_TABLE_ADDR, SYSMEM_TABLE_END, emit_elf32_relocate_subroutine,
+    emit_patch_import_table_subroutine, emit_romdir_find_subroutine,
+    emit_scan_and_link_imports_subroutine, emit_sysmem_first_fit_subroutine,
 };
 use crate::irx::{
     EXPORT_MAGIC, EXPORT_NAME_CDVDMAN, EXPORT_NAME_DMACMAN, EXPORT_NAME_EXCEPMAN,
@@ -47,9 +47,9 @@ use crate::irx::{
 };
 use crate::mips::{Label, cop0, reg};
 use crate::sif_rpc::{
-    SID_FILEIO_80000001, SID_FILEIO_80000003, SID_LOADFILE, SIF_CMD_CHANGE_SADDR, SIF_CMD_INIT,
-    SIF_CMD_RESET, SIF_CMD_RPC_BIND, SIF_CMD_RPC_CALL, SIF_CMD_RPC_END, SIF_CMD_RPC_OTHER_DATA,
-    SIF_CMD_SET_SREG, SIF_DMA_ERT, SIF_DMA_INT_O,
+    SID_FILEIO_80000001, SID_FILEIO_80000003, SID_LOADFILE, SIF_CMD_CHANGE_SADDR, SIF_CMD_FIO,
+    SIF_CMD_INIT, SIF_CMD_RESET, SIF_CMD_RPC_BIND, SIF_CMD_RPC_CALL, SIF_CMD_RPC_END,
+    SIF_CMD_RPC_OTHER_DATA, SIF_CMD_SET_SREG, SIF_DMA_ERT, SIF_DMA_INT_O,
 };
 
 /// Builds a padded export slice of length `max_idx + 1` with `Some(lbl)` at
@@ -2241,16 +2241,23 @@ pub fn build_ioman_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 04h open($a0 = path, $a1 = mode): strips optional `rom0:` prefix, looks
-    // up filename in `ROMDIR`, allocates an FD slot `0..7`.
+    // 04h open($a0 = path, $a1 = mode): supports `cdrom0:`/`cdrom:` via
+    // `CDVDMAN` `STATE_CDVD_SEARCH_FN` (`in_use = 2`) and `rom0:` / bare names
+    // via `ROMDIR` (`in_use = 1`), allocating FD slots `3..=15` so `0..=2`
+    // remain reserved for stdin/stdout/stderr.
     b.asm.bind(lbl_open);
-    b.asm.addiu(reg::SP, reg::SP, -16);
-    b.asm.sw(reg::RA, reg::SP, 0);
+    b.asm.addiu(reg::SP, reg::SP, -64);
+    b.asm.sw(reg::S0, reg::SP, 40);
+    b.asm.sw(reg::S1, reg::SP, 44);
+    b.asm.sw(reg::RA, reg::SP, 48);
+    b.asm.mov(reg::S0, reg::A0); // original path
     let open_fail = b.asm.new_label();
     let colon_scan = b.asm.new_label();
     let no_colon = b.asm.new_label();
     let after_prefix = b.asm.new_label();
-    b.asm.mov(reg::T0, reg::A0);
+    let open_cdrom = b.asm.new_label();
+    let open_alloc_fd = b.asm.new_label();
+    b.asm.mov(reg::T0, reg::S0);
     b.asm.bind(colon_scan);
     b.asm.lbu(reg::T1, reg::T0, 0);
     b.asm.nop();
@@ -2262,33 +2269,65 @@ pub fn build_ioman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T0, reg::T0, 1);
     b.asm.beq(reg::ZERO, reg::ZERO, colon_scan);
     b.asm.nop();
+
     b.asm.bind(after_prefix);
-    b.asm.addiu(reg::A0, reg::T0, 1); // right after ':'
+    // Check if device prefix begins with `'c'` or `'C'` (`cdrom0:` / `cdrom:`).
+    b.asm.lbu(reg::T1, reg::S0, 0);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'c' as i16);
+    b.asm.beq(reg::T1, reg::T2, open_cdrom);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'C' as i16);
+    b.asm.beq(reg::T1, reg::T2, open_cdrom);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::T0, 1); // right after ':' for rom0:
     b.asm.bind(no_colon);
     b.asm.bal(sub_find_romdir);
     b.asm.nop();
     b.asm.beq(reg::V0, reg::ZERO, open_fail);
     b.asm.nop();
-    // Allocate a free FD slot (0..7) at `STATE_IOMAN_FDS`.
-    b.asm.mov(reg::T0, reg::ZERO); // fd index
-    b.asm.addiu(reg::T1, reg::ZERO, STATE_IOMAN_FDS);
+    b.asm.addiu(reg::S1, reg::ZERO, 1); // in_use = 1 (rom0:)
+    b.asm.beq(reg::ZERO, reg::ZERO, open_alloc_fd);
+    b.asm.nop();
+
+    // `cdrom0:` / `cdrom:` lookup via `CDVDMAN 0Ah` (`STATE_CDVD_SEARCH_FN`).
+    b.asm.bind(open_cdrom);
+    b.asm.lw(reg::T2, reg::ZERO, STATE_CDVD_SEARCH_FN);
+    b.asm.nop();
+    b.asm.beq(reg::T2, reg::ZERO, open_fail);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::SP); // 36-byte sceCdlFILE at SP+0..+36
+    b.asm.mov(reg::A1, reg::S0); // full path (sceCdSearchFile strips `cdrom0:`)
+    b.asm.jalr(reg::RA, reg::T2);
+    b.asm.nop();
+    b.asm.beq(reg::V0, reg::ZERO, open_fail);
+    b.asm.nop();
+    b.asm.lw(reg::V0, reg::SP, 0); // start_lba
+    b.asm.lw(reg::V1, reg::SP, 4); // file_size
+    b.asm.addiu(reg::S1, reg::ZERO, 2); // in_use = 2 (cdrom0:)
+
+    // Allocate a free FD slot (`3..=15`) at `STATE_IOMAN_FDS`.
+    b.asm.bind(open_alloc_fd);
+    b.asm.addiu(reg::T0, reg::ZERO, 3); // fd index starts at 3
+    b.asm.addiu(reg::T1, reg::ZERO, STATE_IOMAN_FDS + 48);
     let fd_scan = b.asm.here();
     let fd_next = b.asm.new_label();
-    b.asm.sltiu(reg::T2, reg::T0, 8);
+    b.asm.sltiu(reg::T2, reg::T0, 16);
     b.asm.beq(reg::T2, reg::ZERO, open_fail);
     b.asm.nop();
     b.asm.lw(reg::T3, reg::T1, 0); // in_use
     b.asm.nop();
     b.asm.bne(reg::T3, reg::ZERO, fd_next);
     b.asm.nop();
-    b.asm.addiu(reg::T3, reg::ZERO, 1);
-    b.asm.sw(reg::T3, reg::T1, 0); // in_use = 1
-    b.asm.sw(reg::V0, reg::T1, 4); // rom_addr
+    b.asm.sw(reg::S1, reg::T1, 0); // in_use (1 = rom0, 2 = cdrom0)
+    b.asm.sw(reg::V0, reg::T1, 4); // rom_addr or start_lba
     b.asm.sw(reg::V1, reg::T1, 8); // size
     b.asm.sw(reg::ZERO, reg::T1, 12); // pos = 0
     b.asm.mov(reg::V0, reg::T0); // return fd
-    b.asm.lw(reg::RA, reg::SP, 0);
-    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.lw(reg::S0, reg::SP, 40);
+    b.asm.lw(reg::S1, reg::SP, 44);
+    b.asm.lw(reg::RA, reg::SP, 48);
+    b.asm.addiu(reg::SP, reg::SP, 64);
     b.asm.jr(reg::RA);
     b.asm.nop();
     b.asm.bind(fd_next);
@@ -2298,14 +2337,16 @@ pub fn build_ioman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.bind(open_fail);
     b.asm.addiu(reg::V0, reg::ZERO, -1);
-    b.asm.lw(reg::RA, reg::SP, 0);
-    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.lw(reg::S0, reg::SP, 40);
+    b.asm.lw(reg::S1, reg::SP, 44);
+    b.asm.lw(reg::RA, reg::SP, 48);
+    b.asm.addiu(reg::SP, reg::SP, 64);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
     // 05h close($a0 = fd)
     b.asm.bind(lbl_close);
-    b.asm.sltiu(reg::T0, reg::A0, 8);
+    b.asm.sltiu(reg::T0, reg::A0, 16);
     let cl_bad = b.asm.new_label();
     b.asm.beq(reg::T0, reg::ZERO, cl_bad);
     b.asm.nop();
@@ -2320,23 +2361,37 @@ pub fn build_ioman_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 06h read($a0 = fd, $a1 = dst, $a2 = size)
+    // 06h read($a0 = fd, $a1 = dst, $a2 = size): supports `rom0:` (`in_use = 1`)
+    // and `cdrom0:` (`in_use = 2` via `CDVDMAN 06h` `STATE_CDVD_READ_FN`).
     b.asm.bind(lbl_read);
+    b.asm.addiu(reg::SP, reg::SP, -48);
+    b.asm.sw(reg::S0, reg::SP, 0);
+    b.asm.sw(reg::S1, reg::SP, 4);
+    b.asm.sw(reg::S2, reg::SP, 8);
+    b.asm.sw(reg::S3, reg::SP, 12);
+    b.asm.sw(reg::S4, reg::SP, 16);
+    b.asm.sw(reg::S5, reg::SP, 20);
+    b.asm.sw(reg::S6, reg::SP, 24);
+    b.asm.sw(reg::RA, reg::SP, 28);
     let rd_bad = b.asm.new_label();
-    b.asm.sltiu(reg::T0, reg::A0, 8);
+    let rd_zero = b.asm.new_label();
+    let rd_ret = b.asm.new_label();
+    let rd_cdrom = b.asm.new_label();
+    b.asm.sltiu(reg::T0, reg::A0, 16);
     b.asm.beq(reg::T0, reg::ZERO, rd_bad);
     b.asm.nop();
     b.asm.sll(reg::T0, reg::A0, 4);
     b.asm.addiu(reg::T0, reg::T0, STATE_IOMAN_FDS);
     b.asm.lw(reg::T1, reg::T0, 0); // in_use
-    b.asm.lw(reg::T2, reg::T0, 4); // rom_addr
+    b.asm.lw(reg::T2, reg::T0, 4); // rom_addr or start_lba
     b.asm.lw(reg::T3, reg::T0, 8); // file_size
     b.asm.lw(reg::T4, reg::T0, 12); // pos
     b.asm.nop();
     b.asm.beq(reg::T1, reg::ZERO, rd_bad);
     b.asm.nop();
+    b.asm.blez(reg::A2, rd_zero);
+    b.asm.nop();
     b.asm.subu(reg::T5, reg::T3, reg::T4); // avail = file_size - pos
-    let rd_zero = b.asm.new_label();
     b.asm.blez(reg::T5, rd_zero);
     b.asm.nop();
     b.asm.sltu(reg::T6, reg::A2, reg::T5); // size < avail?
@@ -2345,14 +2400,20 @@ pub fn build_ioman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.mov(reg::T5, reg::A2); // to_read = min(size, avail)
     b.asm.bind(rd_clamped);
+
+    // Dispatch `in_use == 2` (`cdrom0:`) vs `in_use == 1` (`rom0:`).
+    b.asm.addiu(reg::T6, reg::ZERO, 2);
+    b.asm.beq(reg::T1, reg::T6, rd_cdrom);
+    b.asm.nop();
+
+    // `rom0:` direct memory copy.
     b.asm.addu(reg::T2, reg::T2, reg::T4); // src = rom_addr + pos
     b.asm.mov(reg::T6, reg::A1); // dst
     b.asm.mov(reg::V0, reg::T5); // return value
     b.asm.addu(reg::T4, reg::T4, reg::T5);
     b.asm.sw(reg::T4, reg::T0, 12); // update pos
     let rd_loop = b.asm.here();
-    let rd_done = b.asm.new_label();
-    b.asm.beq(reg::T5, reg::ZERO, rd_done);
+    b.asm.beq(reg::T5, reg::ZERO, rd_ret);
     b.asm.nop();
     b.asm.lbu(reg::T7, reg::T2, 0);
     b.asm.addiu(reg::T2, reg::T2, 1);
@@ -2361,15 +2422,107 @@ pub fn build_ioman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T5, reg::T5, -1);
     b.asm.beq(reg::ZERO, reg::ZERO, rd_loop);
     b.asm.nop();
-    b.asm.bind(rd_done);
-    b.asm.jr(reg::RA);
+
+    // `cdrom0:` sector-by-sector read via `STATE_CDVD_READ_FN` (`CDVDMAN 06h`).
+    b.asm.bind(rd_cdrom);
+    b.asm.mov(reg::S0, reg::T0); // fd slot ptr
+    b.asm.mov(reg::S1, reg::T2); // start_lba
+    b.asm.mov(reg::S2, reg::A1); // dst cursor
+    b.asm.mov(reg::S3, reg::T4); // byte pos
+    b.asm.mov(reg::S4, reg::T5); // remaining bytes
+    b.asm.mov(reg::S5, reg::T5); // total to return
+    b.asm.lw(reg::S6, reg::ZERO, STATE_CDVD_READ_FN);
     b.asm.nop();
+    b.asm.beq(reg::S6, reg::ZERO, rd_bad);
+    b.asm.nop();
+
+    let cd_rd_loop = b.asm.here();
+    let cd_rd_done = b.asm.new_label();
+    b.asm.blez(reg::S4, cd_rd_done);
+    b.asm.nop();
+    b.asm.srl(reg::T0, reg::S3, 11); // sector index = pos >> 11
+    b.asm.addu(reg::A0, reg::S1, reg::T0); // lba = start_lba + sector_index
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.asm.jalr(reg::RA, reg::S6);
+    b.asm.nop();
+
+    // `sec_off = pos & 0x7FF`, `chunk = min(S4, 2048 - sec_off)`.
+    b.asm.andi(reg::T0, reg::S3, 0x07FF);
+    b.asm.addiu(reg::T1, reg::ZERO, 2048);
+    b.asm.subu(reg::T1, reg::T1, reg::T0); // sec_avail
+    b.asm.sltu(reg::T2, reg::S4, reg::T1);
+    let cd_chunk_ok = b.asm.new_label();
+    b.asm.beq(reg::T2, reg::ZERO, cd_chunk_ok);
+    b.asm.nop();
+    b.asm.mov(reg::T1, reg::S4);
+    b.asm.bind(cd_chunk_ok);
+
+    b.asm.li32(reg::T2, IOP_CDVD_SECTOR_BUF);
+    b.asm.addu(reg::T2, reg::T2, reg::T0); // src = IOP_CDVD_SECTOR_BUF + sec_off
+    b.asm.mov(reg::T3, reg::S2); // dst
+    b.asm.mov(reg::T4, reg::T1); // count
+
+    // Fast word copy when `((src | dst) & 3) == 0 && count >= 4`.
+    b.asm.or(reg::T5, reg::T2, reg::T3);
+    b.asm.andi(reg::T5, reg::T5, 3);
+    let cd_cp_byte = b.asm.new_label();
+    b.asm.bne(reg::T5, reg::ZERO, cd_cp_byte);
+    b.asm.nop();
+    let cd_cp_word = b.asm.here();
+    b.asm.sltiu(reg::T5, reg::T4, 4);
+    b.asm.bne(reg::T5, reg::ZERO, cd_cp_byte);
+    b.asm.nop();
+    b.asm.lw(reg::T6, reg::T2, 0);
+    b.asm.addiu(reg::T2, reg::T2, 4);
+    b.asm.sw(reg::T6, reg::T3, 0);
+    b.asm.addiu(reg::T3, reg::T3, 4);
+    b.asm.addiu(reg::T4, reg::T4, -4);
+    b.asm.beq(reg::ZERO, reg::ZERO, cd_cp_word);
+    b.asm.nop();
+
+    b.asm.bind(cd_cp_byte);
+    let cd_cp_done = b.asm.new_label();
+    b.asm.beq(reg::T4, reg::ZERO, cd_cp_done);
+    b.asm.nop();
+    b.asm.lbu(reg::T6, reg::T2, 0);
+    b.asm.addiu(reg::T2, reg::T2, 1);
+    b.asm.sb(reg::T6, reg::T3, 0);
+    b.asm.addiu(reg::T3, reg::T3, 1);
+    b.asm.addiu(reg::T4, reg::T4, -1);
+    b.asm.beq(reg::ZERO, reg::ZERO, cd_cp_byte);
+    b.asm.nop();
+
+    b.asm.bind(cd_cp_done);
+    b.asm.addu(reg::S3, reg::S3, reg::T1); // pos += chunk
+    b.asm.addu(reg::S2, reg::S2, reg::T1); // dst += chunk
+    b.asm.subu(reg::S4, reg::S4, reg::T1); // rem -= chunk
+    b.asm.beq(reg::ZERO, reg::ZERO, cd_rd_loop);
+    b.asm.nop();
+
+    b.asm.bind(cd_rd_done);
+    b.asm.sw(reg::S3, reg::S0, 12); // store updated pos
+    b.asm.mov(reg::V0, reg::S5); // return total read
+    b.asm.beq(reg::ZERO, reg::ZERO, rd_ret);
+    b.asm.nop();
+
     b.asm.bind(rd_zero);
     b.asm.mov(reg::V0, reg::ZERO);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, rd_ret);
     b.asm.nop();
     b.asm.bind(rd_bad);
     b.asm.addiu(reg::V0, reg::ZERO, -1);
+    b.asm.bind(rd_ret);
+    b.asm.lw(reg::S0, reg::SP, 0);
+    b.asm.lw(reg::S1, reg::SP, 4);
+    b.asm.lw(reg::S2, reg::SP, 8);
+    b.asm.lw(reg::S3, reg::SP, 12);
+    b.asm.lw(reg::S4, reg::SP, 16);
+    b.asm.lw(reg::S5, reg::SP, 20);
+    b.asm.lw(reg::S6, reg::SP, 24);
+    b.asm.lw(reg::RA, reg::SP, 28);
+    b.asm.addiu(reg::SP, reg::SP, 48);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -2415,7 +2568,7 @@ pub fn build_ioman_irx() -> Vec<u8> {
     // 08h lseek($a0 = fd, $a1 = pos, $a2 = whence)
     b.asm.bind(lbl_lseek);
     let ls_bad = b.asm.new_label();
-    b.asm.sltiu(reg::T0, reg::A0, 8);
+    b.asm.sltiu(reg::T0, reg::A0, 16);
     b.asm.beq(reg::T0, reg::ZERO, ls_bad);
     b.asm.nop();
     b.asm.sll(reg::T0, reg::A0, 4);
@@ -5445,13 +5598,18 @@ pub fn build_fileio_irx() -> Vec<u8> {
     let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x04, 0x05]);
     let imp_alloc = sm_stubs[0];
     let imp_free = sm_stubs[1];
-    let io_stubs = b.emit_import_table(EXPORT_NAME_IOMAN, 0x0101, &[0x04, 0x05, 0x07]);
+    let io_stubs = b.emit_import_table(EXPORT_NAME_IOMAN, 0x0101, &[0x04, 0x05, 0x06, 0x07, 0x08]);
     let imp_open = io_stubs[0];
     let imp_close = io_stubs[1];
-    let imp_write = io_stubs[2];
-    let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11, 0x17]);
-    let imp_reg_rpc = sc_stubs[0];
-    let imp_get_other_data = sc_stubs[1];
+    let imp_read = io_stubs[2];
+    let imp_write = io_stubs[3];
+    let imp_lseek = io_stubs[4];
+    let sif_stubs = b.emit_import_table(EXPORT_NAME_SIFMAN, 0x0101, &[0x07]);
+    let imp_sif_set_dma = sif_stubs[0];
+    let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x0C, 0x11, 0x17]);
+    let imp_send_cmd = sc_stubs[0];
+    let imp_reg_rpc = sc_stubs[1];
+    let imp_get_other_data = sc_stubs[2];
 
     // 00h _start: allocate 6144 B (2 servers + 2 buffers) and register 80000001h & 80000003h.
     b.asm.bind(lbl_start);
@@ -5499,31 +5657,75 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.nop();
 
     // File I/O RPC handler (`80000001h`):
-    // - `fno = 0`: provisional open (`buf[0] = mode`, `buf+4 = path`)
-    // - `fno = 1`: provisional close (`buf[0] = fd`)
-    // - `fno = 3`: write (`buf = [fd, ee_ptr, size, mis, mis_data[16]]`;
-    //   observed runtime wire format); sinks `fd = 1/2` to `IOMAN` `07h` and
-    //   fetches `size - mis` bytes from EE RAM via `SIFCMD` `17h`
-    // - other `fno`: safely returns 0 without guessing unrequested wire formats.
+    // Retail wire formats (observed on THPS3, MGS2, and Resident Evil 4):
+    // - `fno = 0xFF`: init (`buf[0] = ee_intr_data_ptr`), replies with 4-byte ASCII
+    //   `STATE_IOP_RP_VERSION` at `buf[0]` and `0` at `buf[4]`.
+    // - `fno = 0` (`send >= 1044`): open `{ sema, ee_res, res_sz, flags, mode, path[1024] }`
+    //   -> `IOMAN 04h`, sends `SIF_CMD_FIO` (`0x8000_0011`) completion; shorter
+    //   packets preserve the legacy `{ mode, path }` test contract.
+    // - `fno = 1` (`send >= 20`): close `{ sema, ee_res, res_sz, fd, ... }`
+    //   -> `IOMAN 05h`, sends `SIF_CMD_FIO`; shorter packets keep legacy `{ fd }`.
+    // - `fno = 2` (`send >= 24`): read `{ sema, ee_res, res_sz, fd, ee_ptr, size, ... }`
+    //   -> streams 64-byte aligned bulk via `SIFMAN 07h` + unaligned head/tail
+    //   in `_fio_intr_data` (`size1/size2/dest1/dest2/buf1[64]/buf2[64]`) + `SIF_CMD_FIO`.
+    // - `fno = 3`: write (`send >= 48`: retail `{ sema, ee_res, res_sz, fd, ee_ptr,
+    //   size, mis, mis_data[16] }` + `SIF_CMD_FIO`; `send < 48`: `ps2autotests` wire).
+    // - `fno = 4` (`send >= 24`): lseek `{ sema, ee_res, res_sz, fd, offset, whence }`
+    //   -> `IOMAN 08h`, sends `SIF_CMD_FIO`.
+    // Scratch inside the 4096-byte RPC buffer (`S0`):
+    // - `S0 + 1280` (`intr_struct`, 176 B)
+    // - `S0 + 1472` (`cmd_pkt`, 16 B)
+    // - `S0 + 1536` (`io_chunk`, 2048 B)
     b.asm.bind(lbl_fio_rpc);
-    b.asm.addiu(reg::SP, reg::SP, -48);
+    b.asm.addiu(reg::SP, reg::SP, -64);
     b.asm.sw(reg::S0, reg::SP, 20);
     b.asm.sw(reg::S1, reg::SP, 24);
     b.asm.sw(reg::S2, reg::SP, 28);
     b.asm.sw(reg::S3, reg::SP, 32);
     b.asm.sw(reg::S4, reg::SP, 36);
     b.asm.sw(reg::S5, reg::SP, 40);
-    b.asm.sw(reg::RA, reg::SP, 44);
-    b.asm.mov(reg::S0, reg::A1);
+    b.asm.sw(reg::S6, reg::SP, 44);
+    b.asm.sw(reg::S7, reg::SP, 48);
+    b.asm.sw(reg::RA, reg::SP, 52);
+    b.asm.mov(reg::S0, reg::A1); // RPC buffer (4096 B)
+    b.asm.mov(reg::S7, reg::A2); // send_size
 
     let fio_chk_close = b.asm.new_label();
+    let fio_chk_read = b.asm.new_label();
     let fio_chk_write = b.asm.new_label();
+    let fio_chk_lseek = b.asm.new_label();
+    let fio_chk_init = b.asm.new_label();
+    let fio_send_intr = b.asm.new_label();
     let fio_unknown = b.asm.new_label();
     let fio_ret = b.asm.new_label();
 
-    // fno == 0: provisional open
+    // fno == 0: open
     b.asm.bne(reg::A0, reg::ZERO, fio_chk_close);
     b.asm.nop();
+    let fio_open_legacy = b.asm.new_label();
+    b.asm.sltiu(reg::T0, reg::S7, 1044);
+    b.asm.bne(reg::T0, reg::ZERO, fio_open_legacy);
+    b.asm.nop();
+    // Retail open: copy `{ sema, fno=0, ee_res, res_sz }` into `intr_struct` (`S0+1280`).
+    b.asm.lw(reg::T0, reg::S0, 0);
+    b.asm.lw(reg::T1, reg::S0, 4);
+    b.asm.lw(reg::T2, reg::S0, 8);
+    b.asm.nop();
+    b.asm.sw(reg::T0, reg::S0, 1280);
+    b.asm.sw(reg::ZERO, reg::S0, 1284);
+    b.asm.sw(reg::T1, reg::S0, 1288);
+    b.asm.sw(reg::T2, reg::S0, 1292);
+    b.asm.addiu(reg::A0, reg::S0, 20); // path at buf+20
+    b.asm.lw(reg::A1, reg::S0, 12); // flags at buf+12
+    b.asm.nop();
+    b.jal_reloc(imp_open);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 1296); // result_val = fd (or -1)
+    b.asm.addiu(reg::A0, reg::ZERO, 32);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_send_intr);
+    b.asm.nop();
+
+    b.asm.bind(fio_open_legacy);
     b.asm.addiu(reg::A0, reg::S0, 4); // path at buf+4
     b.asm.lw(reg::A1, reg::S0, 0); // mode at buf+0
     b.asm.nop();
@@ -5533,11 +5735,33 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
     b.asm.nop();
 
-    // fno == 1: provisional close
+    // fno == 1: close
     b.asm.bind(fio_chk_close);
     b.asm.addiu(reg::T0, reg::ZERO, 1);
-    b.asm.bne(reg::A0, reg::T0, fio_chk_write);
+    b.asm.bne(reg::A0, reg::T0, fio_chk_read);
     b.asm.nop();
+    let fio_close_legacy = b.asm.new_label();
+    b.asm.sltiu(reg::T0, reg::S7, 20);
+    b.asm.bne(reg::T0, reg::ZERO, fio_close_legacy);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::S0, 0);
+    b.asm.lw(reg::T1, reg::S0, 4);
+    b.asm.lw(reg::T2, reg::S0, 8);
+    b.asm.addiu(reg::T3, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::S0, 1280);
+    b.asm.sw(reg::T3, reg::S0, 1284);
+    b.asm.sw(reg::T1, reg::S0, 1288);
+    b.asm.sw(reg::T2, reg::S0, 1292);
+    b.asm.lw(reg::A0, reg::S0, 12); // fd
+    b.asm.nop();
+    b.jal_reloc(imp_close);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 1296);
+    b.asm.addiu(reg::A0, reg::ZERO, 32);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_send_intr);
+    b.asm.nop();
+
+    b.asm.bind(fio_close_legacy);
     b.asm.lw(reg::A0, reg::S0, 0);
     b.asm.nop();
     b.jal_reloc(imp_close);
@@ -5546,23 +5770,209 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
     b.asm.nop();
 
-    // fno == 3: write(fd, ee_ptr, size, mis, mis_data[16])
-    let fio_chk_init = b.asm.new_label();
-    b.asm.bind(fio_chk_write);
-    b.asm.addiu(reg::T0, reg::ZERO, 3);
-    b.asm.bne(reg::A0, reg::T0, fio_chk_init);
+    // fno == 2: read `{ sema, ee_res, res_sz, fd, ee_ptr, size, ... }`
+    b.asm.bind(fio_chk_read);
+    b.asm.addiu(reg::T0, reg::ZERO, 2);
+    b.asm.bne(reg::A0, reg::T0, fio_chk_write);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::S0, 0);
+    b.asm.lw(reg::T1, reg::S0, 4);
+    b.asm.lw(reg::T2, reg::S0, 8);
+    b.asm.addiu(reg::T3, reg::ZERO, 2);
+    b.asm.sw(reg::T0, reg::S0, 1280);
+    b.asm.sw(reg::T3, reg::S0, 1284);
+    b.asm.sw(reg::T1, reg::S0, 1288);
+    b.asm.sw(reg::T2, reg::S0, 1292);
+    b.asm.sw(reg::ZERO, reg::S0, 1300); // size1 = 0
+    b.asm.sw(reg::ZERO, reg::S0, 1304); // size2 = 0
+    b.asm.sw(reg::ZERO, reg::S0, 1308); // dest1 = 0
+    b.asm.sw(reg::ZERO, reg::S0, 1312); // dest2 = 0
+
+    b.asm.lw(reg::S1, reg::S0, 12); // fd
+    b.asm.lw(reg::S2, reg::S0, 16); // ee_ptr
+    b.asm.lw(reg::S3, reg::S0, 20); // req_size
+    b.asm.mov(reg::S4, reg::ZERO); // total_read = 0
+    let fio_rd_finish = b.asm.new_label();
+    b.asm.blez(reg::S3, fio_rd_finish);
     b.asm.nop();
 
+    // Leading bytes into `buf1` (`S0+1316`): all bytes if `req_size <= 64`,
+    // else `(64 - (ee_ptr & 63)) & 63` to reach 64-byte EE DCache alignment.
+    let fio_rd_head_align = b.asm.new_label();
+    let fio_rd_mid_loop = b.asm.new_label();
+    b.asm.sltiu(reg::T0, reg::S3, 65);
+    b.asm.beq(reg::T0, reg::ZERO, fio_rd_head_align);
+    b.asm.nop();
+    b.asm.mov(reg::S5, reg::S3);
+    let fio_rd_do_head = b.asm.new_label();
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_rd_do_head);
+    b.asm.nop();
+
+    b.asm.bind(fio_rd_head_align);
+    b.asm.andi(reg::T0, reg::S2, 63);
+    b.asm.beq(reg::T0, reg::ZERO, fio_rd_mid_loop);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::ZERO, 64);
+    b.asm.subu(reg::S5, reg::T1, reg::T0);
+
+    b.asm.bind(fio_rd_do_head);
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.addiu(reg::A1, reg::S0, 1316); // intr_struct + 36 = buf1[64]
+    b.asm.mov(reg::A2, reg::S5);
+    b.jal_reloc(imp_read);
+    b.asm.nop();
+    b.asm.blez(reg::V0, fio_rd_finish);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 1300); // size1
+    b.asm.sw(reg::S2, reg::S0, 1308); // dest1
+    b.asm.addu(reg::S4, reg::S4, reg::V0);
+    b.asm.addu(reg::S2, reg::S2, reg::V0);
+    b.asm.subu(reg::S3, reg::S3, reg::V0);
+    b.asm.bne(reg::V0, reg::S5, fio_rd_finish); // short read -> EOF
+    b.asm.nop();
+
+    // 64-byte aligned bulk loop (`req_size >= 64`): stream up to 2048 B per chunk
+    // into `io_chunk` (`S0+1536`) and DMA directly to `ee_ptr` via `SIFMAN 07h`.
+    b.asm.bind(fio_rd_mid_loop);
+    let fio_rd_tail = b.asm.new_label();
+    b.asm.sltiu(reg::T0, reg::S3, 64);
+    b.asm.bne(reg::T0, reg::ZERO, fio_rd_tail);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::ZERO, -64);
+    b.asm.and(reg::S5, reg::S3, reg::T0); // aligned remaining
+    b.asm.sltiu(reg::T0, reg::S5, 2049);
+    let fio_rd_chk_ok = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::ZERO, fio_rd_chk_ok);
+    b.asm.nop();
+    b.asm.addiu(reg::S5, reg::ZERO, 2048);
+    b.asm.bind(fio_rd_chk_ok);
+
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.addiu(reg::A1, reg::S0, 1536); // io_chunk
+    b.asm.mov(reg::A2, reg::S5);
+    b.jal_reloc(imp_read);
+    b.asm.nop();
+    b.asm.blez(reg::V0, fio_rd_finish);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::SP, 56); // save actual bytes read across SIFMAN 07h
+
+    // Split `actual` into 64-byte aligned part (`S6`) + unaligned EOF remainder (`SP+60`).
+    b.asm.addiu(reg::T0, reg::ZERO, -64);
+    b.asm.and(reg::S6, reg::V0, reg::T0);
+    b.asm.andi(reg::T1, reg::V0, 63);
+    b.asm.sw(reg::T1, reg::SP, 60);
+    let fio_rd_no_dma = b.asm.new_label();
+    b.asm.beq(reg::S6, reg::ZERO, fio_rd_no_dma);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::S0, 1536);
+    b.asm.sw(reg::T0, reg::SP, 0);
+    b.asm.sw(reg::S2, reg::SP, 4);
+    b.asm.sw(reg::S6, reg::SP, 8);
+    b.asm.sw(reg::ZERO, reg::SP, 12); // attr = 0
+    b.asm.mov(reg::A0, reg::SP);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+    b.asm.addu(reg::S4, reg::S4, reg::S6);
+    b.asm.addu(reg::S2, reg::S2, reg::S6);
+    b.asm.subu(reg::S3, reg::S3, reg::S6);
+    b.asm.bind(fio_rd_no_dma);
+
+    b.asm.lw(reg::T9, reg::SP, 60); // reload EOF remainder
+    b.asm.nop();
+    let fio_rd_no_eof_rem = b.asm.new_label();
+    b.asm.beq(reg::T9, reg::ZERO, fio_rd_no_eof_rem);
+    b.asm.nop();
+    // Copy `T9` trailing EOF bytes from `S0+1536+S6` to `buf2` (`S0+1380`).
+    b.asm.addiu(reg::T0, reg::S0, 1536);
+    b.asm.addu(reg::T0, reg::T0, reg::S6);
+    b.asm.addiu(reg::T1, reg::S0, 1380); // intr_struct + 100 = buf2[64]
+    b.asm.mov(reg::T2, reg::T9);
+    let eof_cp = b.asm.here();
+    b.asm.lbu(reg::T3, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.sb(reg::T3, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 1);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, eof_cp);
+    b.asm.nop();
+    b.asm.sw(reg::T9, reg::S0, 1304); // size2
+    b.asm.sw(reg::S2, reg::S0, 1312); // dest2
+    b.asm.addu(reg::S4, reg::S4, reg::T9);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_rd_finish);
+    b.asm.nop();
+
+    b.asm.bind(fio_rd_no_eof_rem);
+    b.asm.lw(reg::T8, reg::SP, 56); // reload actual bytes read
+    b.asm.nop();
+    b.asm.bne(reg::T8, reg::S5, fio_rd_finish); // short read on 64 B boundary -> EOF
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_rd_mid_loop);
+    b.asm.nop();
+
+    // Trailing bytes (`0 < req_size < 64`) into `buf2` (`S0+1380`).
+    b.asm.bind(fio_rd_tail);
+    b.asm.blez(reg::S3, fio_rd_finish);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.addiu(reg::A1, reg::S0, 1380); // intr_struct + 100 = buf2[64]
+    b.asm.mov(reg::A2, reg::S3);
+    b.jal_reloc(imp_read);
+    b.asm.nop();
+    b.asm.blez(reg::V0, fio_rd_finish);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 1304); // size2
+    b.asm.sw(reg::S2, reg::S0, 1312); // dest2
+    b.asm.addu(reg::S4, reg::S4, reg::V0);
+
+    b.asm.bind(fio_rd_finish);
+    b.asm.sw(reg::S4, reg::S0, 1296); // result_val = total bytes read
+    b.asm.addiu(reg::A0, reg::ZERO, 176); // full 164 B struct rounded up to 16 B
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_send_intr);
+    b.asm.nop();
+
+    // fno == 3: write (retail 48-byte `{ sema, ee_res, res_sz, fd, ee_ptr, size,
+    // mis, mis_data[16] }` when `send_size >= 48`; legacy `ps2autotests` wire when `< 48`).
+    b.asm.bind(fio_chk_write);
+    b.asm.addiu(reg::T0, reg::ZERO, 3);
+    b.asm.bne(reg::A0, reg::T0, fio_chk_lseek);
+    b.asm.nop();
+
+    let fio_wr_legacy_hdr = b.asm.new_label();
+    let fio_wr_body = b.asm.new_label();
+    b.asm.sltiu(reg::T0, reg::S7, 48);
+    b.asm.bne(reg::T0, reg::ZERO, fio_wr_legacy_hdr);
+    b.asm.nop();
+    // Retail write: save completion header and load args from `buf+12..+28`.
+    b.asm.lw(reg::T0, reg::S0, 0);
+    b.asm.lw(reg::T1, reg::S0, 4);
+    b.asm.lw(reg::T2, reg::S0, 8);
+    b.asm.addiu(reg::T3, reg::ZERO, 3);
+    b.asm.sw(reg::T0, reg::S0, 1280);
+    b.asm.sw(reg::T3, reg::S0, 1284);
+    b.asm.sw(reg::T1, reg::S0, 1288);
+    b.asm.sw(reg::T2, reg::S0, 1292);
+    b.asm.lw(reg::S1, reg::S0, 12); // fd
+    b.asm.lw(reg::S3, reg::S0, 16); // ee_ptr
+    b.asm.lw(reg::S2, reg::S0, 20); // size
+    b.asm.lw(reg::S4, reg::S0, 24); // mis
+    b.asm.addiu(reg::S6, reg::S0, 28); // mis_data ptr
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_wr_body);
+    b.asm.nop();
+
+    b.asm.bind(fio_wr_legacy_hdr);
     b.asm.lw(reg::S1, reg::S0, 0); // fd
     b.asm.lw(reg::S3, reg::S0, 4); // ee_ptr
     b.asm.lw(reg::S2, reg::S0, 8); // size
     b.asm.lw(reg::S4, reg::S0, 12); // mis
-    b.asm.nop();
+    b.asm.addiu(reg::S6, reg::S0, 16); // mis_data ptr
 
+    b.asm.bind(fio_wr_body);
     // Only stdout (`fd = 1`) and stderr (`fd = 2`) are supported; other fds return -1.
     let fio_wr_fd_ok = b.asm.new_label();
     let fio_wr_bad_fd = b.asm.new_label();
     let fio_wr_zero = b.asm.new_label();
+    let fio_wr_finish_val = b.asm.new_label();
     b.asm.addiu(reg::T0, reg::ZERO, 1);
     b.asm.beq(reg::S1, reg::T0, fio_wr_fd_ok);
     b.asm.nop();
@@ -5589,19 +5999,19 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.mov(reg::S4, reg::S2);
     b.asm.bind(fio_mis_le_sz);
 
-    // Emit inline leading unaligned bytes (`buff + 16`, length `mis`) when `mis > 0`.
+    // Emit inline leading unaligned bytes (`S6`, length `mis`) when `mis > 0`.
     let fio_after_mis = b.asm.new_label();
     b.asm.beq(reg::S4, reg::ZERO, fio_after_mis);
     b.asm.nop();
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.addiu(reg::A1, reg::S0, 16);
+    b.asm.mov(reg::A1, reg::S6);
     b.asm.mov(reg::A2, reg::S4);
     b.jal_reloc(imp_write);
     b.asm.nop();
     b.asm.bind(fio_after_mis);
 
     // Pull remaining `rem = size - mis` bytes from EE RAM at `cur_ee = ee_ptr + mis`
-    // in chunks of up to 2048 B (`buff + 32` = rd, `buff + 64` = chunk dest).
+    // in chunks of up to 2048 B (`S0+1488` = rd, `S0+1536` = io_chunk).
     b.asm.addu(reg::S3, reg::S3, reg::S4); // cur_ee = ee_ptr + mis
     b.asm.subu(reg::S4, reg::S2, reg::S4); // rem = size - mis
 
@@ -5623,17 +6033,17 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.addiu(reg::T0, reg::ZERO, -16);
     b.asm.and(reg::A3, reg::A3, reg::T0);
 
-    // SIFCMD.sceSifGetOtherData(buff + 32, cur_ee, buff + 64, dma_size, mode=0)
-    b.asm.addiu(reg::A0, reg::S0, 32);
+    // SIFCMD.sceSifGetOtherData(S0 + 1488, cur_ee, S0 + 1536, dma_size, mode=0)
+    b.asm.addiu(reg::A0, reg::S0, 1488);
     b.asm.mov(reg::A1, reg::S3);
-    b.asm.addiu(reg::A2, reg::S0, 64);
+    b.asm.addiu(reg::A2, reg::S0, 1536);
     b.asm.sw(reg::ZERO, reg::SP, 16);
     b.jal_reloc(imp_get_other_data);
     b.asm.nop();
 
-    // IOMAN.write(fd, buff + 64, chunk) -- exact `chunk`, never `dma_size`.
+    // IOMAN.write(fd, S0 + 1536, chunk) -- exact `chunk`, never `dma_size`.
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.addiu(reg::A1, reg::S0, 64);
+    b.asm.addiu(reg::A1, reg::S0, 1536);
     b.asm.mov(reg::A2, reg::S5);
     b.jal_reloc(imp_write);
     b.asm.nop();
@@ -5643,40 +6053,71 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, fio_wr_loop);
     b.asm.nop();
 
-    // Reply with original `size` in `buff[0]` and clean zeroes in `buff[4..16]`.
     b.asm.bind(fio_wr_done);
-    b.asm.sw(reg::S2, reg::S0, 0);
-    b.asm.sw(reg::ZERO, reg::S0, 4);
-    b.asm.sw(reg::ZERO, reg::S0, 8);
-    b.asm.sw(reg::ZERO, reg::S0, 12);
-    b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
+    b.asm.mov(reg::T8, reg::S2);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_wr_finish_val);
     b.asm.nop();
 
     b.asm.bind(fio_wr_bad_fd);
-    b.asm.addiu(reg::T0, reg::ZERO, -1);
-    b.asm.sw(reg::T0, reg::S0, 0);
-    b.asm.sw(reg::ZERO, reg::S0, 4);
-    b.asm.sw(reg::ZERO, reg::S0, 8);
-    b.asm.sw(reg::ZERO, reg::S0, 12);
-    b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
+    b.asm.addiu(reg::T8, reg::ZERO, -1);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_wr_finish_val);
     b.asm.nop();
 
     b.asm.bind(fio_wr_zero);
-    b.asm.sw(reg::ZERO, reg::S0, 0);
+    b.asm.mov(reg::T8, reg::ZERO);
+
+    b.asm.bind(fio_wr_finish_val);
+    let fio_wr_ret_legacy = b.asm.new_label();
+    b.asm.sltiu(reg::T0, reg::S7, 48);
+    b.asm.bne(reg::T0, reg::ZERO, fio_wr_ret_legacy);
+    b.asm.nop();
+    b.asm.sw(reg::T8, reg::S0, 1296);
+    b.asm.addiu(reg::A0, reg::ZERO, 32);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_send_intr);
+    b.asm.nop();
+
+    b.asm.bind(fio_wr_ret_legacy);
+    b.asm.sw(reg::T8, reg::S0, 0);
     b.asm.sw(reg::ZERO, reg::S0, 4);
     b.asm.sw(reg::ZERO, reg::S0, 8);
     b.asm.sw(reg::ZERO, reg::S0, 12);
     b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
     b.asm.nop();
 
-    // fno == 0xFF: FIO_F_INIT / version handshake; return 4-byte ASCII IOPRP
-    // version word in `buf[0]` (and zero `buf[4]` for 8-byte SDK 3.0+ replies).
+    // fno == 4: lseek `{ sema, ee_res, res_sz, fd, offset, whence }`
+    b.asm.bind(fio_chk_lseek);
+    b.asm.addiu(reg::T0, reg::ZERO, 4);
+    b.asm.bne(reg::A0, reg::T0, fio_chk_init);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::S0, 0);
+    b.asm.lw(reg::T1, reg::S0, 4);
+    b.asm.lw(reg::T2, reg::S0, 8);
+    b.asm.addiu(reg::T3, reg::ZERO, 4);
+    b.asm.sw(reg::T0, reg::S0, 1280);
+    b.asm.sw(reg::T3, reg::S0, 1284);
+    b.asm.sw(reg::T1, reg::S0, 1288);
+    b.asm.sw(reg::T2, reg::S0, 1292);
+    b.asm.lw(reg::A0, reg::S0, 12); // fd
+    b.asm.lw(reg::A1, reg::S0, 16); // offset
+    b.asm.lw(reg::A2, reg::S0, 20); // whence
+    b.asm.nop();
+    b.jal_reloc(imp_lseek);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 1296);
+    b.asm.addiu(reg::A0, reg::ZERO, 32);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_send_intr);
+    b.asm.nop();
+
+    // fno == 0xFF: FIO_F_INIT / version handshake; record EE `_fio_intr_data`
+    // pointer from `buf[0]` and return 4-byte ASCII IOPRP version in `buf[0]`.
     b.asm.bind(fio_chk_init);
     b.asm.addiu(reg::T0, reg::ZERO, 0xFF);
     b.asm.bne(reg::A0, reg::T0, fio_unknown);
     b.asm.nop();
+    b.asm.lw(reg::T0, reg::S0, 0); // ee_intr_data
     b.asm.lw(reg::T1, reg::ZERO, STATE_IOP_RP_VERSION);
     b.asm.nop();
+    b.asm.sw(reg::T0, reg::ZERO, STATE_FIO_INTR_DATA);
     let fio_have_ver = b.asm.new_label();
     b.asm.bne(reg::T1, reg::ZERO, fio_have_ver);
     b.asm.nop();
@@ -5684,6 +6125,36 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.bind(fio_have_ver);
     b.asm.sw(reg::T1, reg::S0, 0);
     b.asm.sw(reg::ZERO, reg::S0, 4);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
+    b.asm.nop();
+
+    // Common retail completion tail: `$a0` = DMA size of `intr_struct` (`S0+1280`).
+    // DMAs `intr_struct` to EE `STATE_FIO_INTR_DATA` (`attr = 0`), then fires
+    // `SIF_CMD_FIO` (`0x8000_0011`) to signal the waiting EE semaphore.
+    b.asm.bind(fio_send_intr);
+    b.asm.lw(reg::T1, reg::ZERO, STATE_FIO_INTR_DATA);
+    b.asm.nop();
+    let fio_no_intr_ptr = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::ZERO, fio_no_intr_ptr);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::S0, 1280);
+    b.asm.sw(reg::T0, reg::SP, 0);
+    b.asm.sw(reg::T1, reg::SP, 4);
+    b.asm.sw(reg::A0, reg::SP, 8);
+    b.asm.sw(reg::ZERO, reg::SP, 12); // attr = 0
+    b.asm.mov(reg::A0, reg::SP);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+    b.asm.li32(reg::A0, SIF_CMD_FIO);
+    b.asm.addiu(reg::A1, reg::S0, 1472); // 16-byte cmd_pkt
+    b.asm.addiu(reg::A2, reg::ZERO, 16);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(imp_send_cmd);
+    b.asm.nop();
+    b.asm.bind(fio_no_intr_ptr);
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::S0, 0); // non-zero = RPC request accepted by FILEIO
     b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
     b.asm.nop();
 
@@ -5698,8 +6169,10 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.lw(reg::S3, reg::SP, 32);
     b.asm.lw(reg::S4, reg::SP, 36);
     b.asm.lw(reg::S5, reg::SP, 40);
-    b.asm.lw(reg::RA, reg::SP, 44);
-    b.asm.addiu(reg::SP, reg::SP, 48);
+    b.asm.lw(reg::S6, reg::SP, 44);
+    b.asm.lw(reg::S7, reg::SP, 48);
+    b.asm.lw(reg::RA, reg::SP, 52);
+    b.asm.addiu(reg::SP, reg::SP, 64);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
