@@ -489,7 +489,6 @@ impl Vif {
     /// from ps2tek `1c91660`; 1 word/quadword per cycle is a placeholder until a
     /// timing test settles it).
     fn step_one_cycle(&mut self) {
-        self.refresh_stat_flags();
         if !self.can_step() {
             self.at += 1;
             return;
@@ -1139,14 +1138,353 @@ impl Vif {
         self.sub_index &= 3;
         self.unpack.normalize();
     }
+    /// Catches up the VIF directly to `to`, writing unpacked vectors straight
+    /// into `vu_data` (bypassing the 32-entry action queue for common unmasked
+    /// `UNPACK` formats and `DIRECT` PATH2 transfers) and delivering non-data
+    /// actions via `on_action`.
+    ///
+    /// If `on_action` returns `false` (for example, PATH2 waiting on GIF
+    /// arbitration), the action is left queued and streaming stops cleanly.
+    pub fn catch_up_direct(
+        &mut self,
+        to: Cycle,
+        vu_data: &mut [u8],
+        mut on_action: impl FnMut(VifAction, u8, Cycle) -> bool,
+    ) {
+        let vu_qw_len = vu_data.len() / 16;
+        let vu_qw_mask = vu_qw_len.saturating_sub(1);
+        let vu_pow2 = vu_qw_len.is_power_of_two() && vu_qw_len > 0;
+
+        // Drain any previously queued actions first.
+        while self.actions_len > 0 {
+            let head = usize::from(self.actions_head) % ACTION_QUEUE_LEN;
+            let slot = self.actions[head];
+            let Some(action) = slot.to_action() else {
+                self.actions_head = ((head + 1) % ACTION_QUEUE_LEN) as u8;
+                self.actions_len -= 1;
+                continue;
+            };
+            let mask = slot.lane_mask & 0x0F;
+            if let VifAction::WriteVuData { qword_addr, value } = action {
+                self.actions_head = ((head + 1) % ACTION_QUEUE_LEN) as u8;
+                self.actions_len -= 1;
+                if vu_qw_len > 0 {
+                    write_vu_data_masked(
+                        vu_data, vu_qw_len, vu_qw_mask, vu_pow2, qword_addr, value, mask,
+                    );
+                }
+                continue;
+            }
+            if !on_action(action, mask, self.at) {
+                self.refresh_stat_flags();
+                return;
+            }
+            self.actions_head = ((head + 1) % ACTION_QUEUE_LEN) as u8;
+            self.actions_len -= 1;
+        }
+
+        if to <= self.at {
+            self.refresh_stat_flags();
+            return;
+        }
+
+        if self.is_reverse_fdr() || (self.stat & stat::STALL_MASK) != 0 {
+            self.at = to;
+            self.refresh_stat_flags();
+            return;
+        }
+
+        while self.at < to {
+            // Fast bulk path 1: unmasked MODE=0 UNPACK with clean word/buffer alignment
+            // and non-filling STCYCL (wl > 0 && wl <= cl).
+            if self.phase == CmdPhase::Unpack
+                && self.actions_len == 0
+                && !self.unpack.masked
+                && self.mode == 0
+                && self.unpack.buf_len == 0
+                && self.unpack.word_rem == 0
+                && self.unpack.wl > 0
+                && self.unpack.wl <= self.unpack.cl
+                && vu_qw_len > 0
+            {
+                let advanced = self.bulk_unpack_direct(to, vu_data, vu_qw_len, vu_qw_mask, vu_pow2);
+                if advanced {
+                    if self.is_reverse_fdr() || (self.stat & stat::STALL_MASK) != 0 {
+                        self.at = to;
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            // Fast bulk path 2: DIRECT / DIRECTHL PATH2 quadwords straight to GIF.
+            if matches!(self.phase, CmdPhase::Direct | CmdPhase::DirectHl)
+                && self.actions_len == 0
+                && self.fifo_len > 0
+                && self.signals.gif_path2_ready
+                && (self.phase == CmdPhase::Direct || !self.signals.gif_path3_image_mode)
+            {
+                self.align_fifo_to_qword();
+                let mut blocked = false;
+                while self.at < to && self.fifo_len > 0 && self.remaining_units > 0 {
+                    let head = usize::from(self.fifo_head) % VIF1_FIFO_QWORDS;
+                    let qw = self.fifo[head];
+                    if !on_action(VifAction::Path2Qword(qw), 0x0F, self.at) {
+                        blocked = true;
+                        break;
+                    }
+                    self.fifo_head = ((head + 1) % VIF1_FIFO_QWORDS) as u8;
+                    self.fifo_len -= 1;
+                    self.remaining_units -= 1;
+                    self.at += 1;
+                    if self.remaining_units == 0 {
+                        self.finish_command();
+                        break;
+                    }
+                }
+                if blocked {
+                    break;
+                }
+                if self.is_reverse_fdr() || (self.stat & stat::STALL_MASK) != 0 {
+                    self.at = to;
+                    break;
+                }
+                continue;
+            }
+
+            if !self.can_step() {
+                self.at = to;
+                break;
+            }
+            self.step_one_cycle();
+
+            // Drain any action(s) emitted by this step immediately.
+            let mut blocked = false;
+            while self.actions_len > 0 {
+                let head = usize::from(self.actions_head) % ACTION_QUEUE_LEN;
+                let slot = self.actions[head];
+                let Some(action) = slot.to_action() else {
+                    self.actions_head = ((head + 1) % ACTION_QUEUE_LEN) as u8;
+                    self.actions_len -= 1;
+                    continue;
+                };
+                let mask = slot.lane_mask & 0x0F;
+                if let VifAction::WriteVuData { qword_addr, value } = action {
+                    self.actions_head = ((head + 1) % ACTION_QUEUE_LEN) as u8;
+                    self.actions_len -= 1;
+                    if vu_qw_len > 0 {
+                        write_vu_data_masked(
+                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, qword_addr, value, mask,
+                        );
+                    }
+                    continue;
+                }
+                if !on_action(action, mask, self.at) {
+                    blocked = true;
+                    break;
+                }
+                self.actions_head = ((head + 1) % ACTION_QUEUE_LEN) as u8;
+                self.actions_len -= 1;
+            }
+            if blocked {
+                break;
+            }
+        }
+        self.refresh_stat_flags();
+    }
+
+    /// Fast inner loop for contiguous/skipping unmasked `MODE == 0` `UNPACK`
+    /// formats (`V4_32`, `V3_32`, `V2_32`, `S32`, `V4_16`, `V2_16`, `V4_8`),
+    /// writing unpacked 128-bit vectors straight into `vu_data`.
+    fn bulk_unpack_direct(
+        &mut self,
+        to: Cycle,
+        vu_data: &mut [u8],
+        vu_qw_len: usize,
+        vu_qw_mask: usize,
+        vu_pow2: bool,
+    ) -> bool {
+        let Some(fmt) = UnpackFormat::from_low_nibble(self.unpack.fmt_nibble) else {
+            return false;
+        };
+        let words_per_vec: u64 = match fmt {
+            UnpackFormat::V4_32 => 4,
+            UnpackFormat::V3_32 => 3,
+            UnpackFormat::V2_32 | UnpackFormat::V4_16 => 2,
+            UnpackFormat::S32 | UnpackFormat::V2_16 | UnpackFormat::V4_8 => 1,
+            _ => return false,
+        };
+
+        let avail_words = u64::from(self.cur_qw_rem) + u64::from(self.fifo_len) * 4;
+        let budget = to.saturating_sub(self.at);
+        let max_vecs = (avail_words / words_per_vec)
+            .min(budget / words_per_vec)
+            .min(u64::from(self.unpack.remaining_outputs));
+        if max_vecs == 0 {
+            return false;
+        }
+
+        let unsigned = self.unpack.unsigned;
+        let wl = self.unpack.wl;
+        let skip = u16::from(self.unpack.cl - wl);
+        let mut addr = self.unpack.addr_qwords;
+        let mut cyc = self.unpack.cycle_idx;
+
+        #[inline(always)]
+        fn write_qw_full(
+            vu_data: &mut [u8],
+            vu_qw_len: usize,
+            vu_qw_mask: usize,
+            vu_pow2: bool,
+            addr: u16,
+            val: [u32; 4],
+        ) {
+            let idx = if vu_pow2 {
+                usize::from(addr) & vu_qw_mask
+            } else {
+                usize::from(addr) % vu_qw_len
+            };
+            let off = idx * 16;
+            vu_data[off..off + 4].copy_from_slice(&val[0].to_le_bytes());
+            vu_data[off + 4..off + 8].copy_from_slice(&val[1].to_le_bytes());
+            vu_data[off + 8..off + 12].copy_from_slice(&val[2].to_le_bytes());
+            vu_data[off + 12..off + 16].copy_from_slice(&val[3].to_le_bytes());
+        }
+
+        for _ in 0..max_vecs {
+            let val = match fmt {
+                UnpackFormat::V4_32 => {
+                    if self.cur_qw_rem == 0 {
+                        let head = usize::from(self.fifo_head) % VIF1_FIFO_QWORDS;
+                        let qw = self.fifo[head];
+                        self.fifo_head = ((head + 1) % VIF1_FIFO_QWORDS) as u8;
+                        self.fifo_len -= 1;
+                        qw
+                    } else {
+                        [
+                            self.pop_word().unwrap_or(0),
+                            self.pop_word().unwrap_or(0),
+                            self.pop_word().unwrap_or(0),
+                            self.pop_word().unwrap_or(0),
+                        ]
+                    }
+                }
+                UnpackFormat::V3_32 => [
+                    self.pop_word().unwrap_or(0),
+                    self.pop_word().unwrap_or(0),
+                    self.pop_word().unwrap_or(0),
+                    0,
+                ],
+                UnpackFormat::V2_32 => {
+                    let x = self.pop_word().unwrap_or(0);
+                    let y = self.pop_word().unwrap_or(0);
+                    [x, y, x, y]
+                }
+                UnpackFormat::S32 => {
+                    let x = self.pop_word().unwrap_or(0);
+                    [x; 4]
+                }
+                UnpackFormat::V4_16 => {
+                    let w0 = self.pop_word().unwrap_or(0);
+                    let w1 = self.pop_word().unwrap_or(0);
+                    if unsigned {
+                        [w0 & 0xFFFF, w0 >> 16, w1 & 0xFFFF, w1 >> 16]
+                    } else {
+                        [
+                            i32::from(w0 as i16) as u32,
+                            i32::from((w0 >> 16) as i16) as u32,
+                            i32::from(w1 as i16) as u32,
+                            i32::from((w1 >> 16) as i16) as u32,
+                        ]
+                    }
+                }
+                UnpackFormat::V2_16 => {
+                    let w0 = self.pop_word().unwrap_or(0);
+                    let (x, y) = if unsigned {
+                        (w0 & 0xFFFF, w0 >> 16)
+                    } else {
+                        (i32::from(w0 as i16) as u32, i32::from((w0 >> 16) as i16) as u32)
+                    };
+                    [x, y, x, y]
+                }
+                UnpackFormat::V4_8 => {
+                    let w0 = self.pop_word().unwrap_or(0);
+                    if unsigned {
+                        [w0 & 0xFF, (w0 >> 8) & 0xFF, (w0 >> 16) & 0xFF, w0 >> 24]
+                    } else {
+                        [
+                            i32::from(w0 as i8) as u32,
+                            i32::from((w0 >> 8) as i8) as u32,
+                            i32::from((w0 >> 16) as i8) as u32,
+                            i32::from((w0 >> 24) as i8) as u32,
+                        ]
+                    }
+                }
+                _ => unreachable!(),
+            };
+
+            write_qw_full(vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val);
+            let next_cyc = cyc.wrapping_add(1);
+            if next_cyc >= wl {
+                cyc = 0;
+                addr = (addr + 1 + skip) & 0x03FF;
+            } else {
+                cyc = next_cyc;
+                addr = (addr + 1) & 0x03FF;
+            }
+        }
+
+        let words_used = (max_vecs * words_per_vec) as u16;
+        self.unpack.addr_qwords = addr;
+        self.unpack.cycle_idx = cyc;
+        self.unpack.remaining_outputs -= max_vecs as u16;
+        self.unpack.remaining_words = self.unpack.remaining_words.saturating_sub(words_used);
+        self.num = u32::from(self.unpack.remaining_outputs);
+        self.at += max_vecs * words_per_vec;
+        if self.unpack.remaining_outputs == 0 {
+            self.finish_command();
+        }
+        true
+    }
+}
+
+#[inline]
+fn write_vu_data_masked(
+    vu_data: &mut [u8],
+    vu_qw_len: usize,
+    vu_qw_mask: usize,
+    vu_pow2: bool,
+    qword_addr: u16,
+    value: [u32; 4],
+    lane_mask: u8,
+) {
+    let idx = if vu_pow2 {
+        usize::from(qword_addr) & vu_qw_mask
+    } else {
+        usize::from(qword_addr) % vu_qw_len
+    };
+    let off = idx * 16;
+    if lane_mask == 0x0F {
+        vu_data[off..off + 4].copy_from_slice(&value[0].to_le_bytes());
+        vu_data[off + 4..off + 8].copy_from_slice(&value[1].to_le_bytes());
+        vu_data[off + 8..off + 12].copy_from_slice(&value[2].to_le_bytes());
+        vu_data[off + 12..off + 16].copy_from_slice(&value[3].to_le_bytes());
+    } else {
+        for (lane, &w) in value.iter().enumerate() {
+            if ((lane_mask >> lane) & 1) != 0 {
+                let loff = off + lane * 4;
+                vu_data[loff..loff + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+    }
 }
 
 impl Timed for Vif {
     fn next_event(&self) -> Cycle {
         if self.can_step() {
-            // Batch up to 64 cycles per scheduler wakeup while remaining exact
+            // Batch up to 512 cycles per scheduler wakeup while remaining exact
             // when fewer words remain in the FIFO.
-            let burst = (u64::from(self.fifo_len) * 4).clamp(1, 64);
+            let burst = (u64::from(self.fifo_len) * 4).clamp(1, 512);
             self.at.saturating_add(burst)
         } else {
             NEVER

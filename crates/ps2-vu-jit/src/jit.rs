@@ -245,6 +245,28 @@ impl VuJit {
     /// possible, falling back cleanly to `vu.step_one_cycle()` for `E`/`D`/`T`/`M`
     /// bits, `XGKICK`, `EFU`, flag-delay edge cases, or idle pipelines.
     pub fn catch_up(&mut self, vu: &mut Vu, to: Cycle) {
+        self.catch_up_inner(vu, to, None::<fn([u32; 4]) -> bool>);
+    }
+
+    /// Advances VU1 to `to`, streaming `XGKICK` PATH1 quadwords directly into
+    /// `on_path1_qw` without 16-qword staging buffer round-trips or 16-cycle
+    /// chunking. If `on_path1_qw` returns `false`, PATH1 backpressure stalls
+    /// cleanly without dropping any quadword.
+    pub fn catch_up_with_path1_sink(
+        &mut self,
+        vu: &mut Vu,
+        to: Cycle,
+        on_path1_qw: impl FnMut([u32; 4]) -> bool,
+    ) {
+        self.catch_up_inner(vu, to, Some(on_path1_qw));
+    }
+
+    fn catch_up_inner<F: FnMut([u32; 4]) -> bool>(
+        &mut self,
+        vu: &mut Vu,
+        to: Cycle,
+        mut path1_sink: Option<F>,
+    ) {
         if to <= vu.at {
             return;
         }
@@ -265,7 +287,46 @@ impl VuJit {
                 break;
             }
 
-            // Fast-path XGKICK double-kick stall: tick xgkick directly without
+            // Fast-path: VU1 finished running (after E-bit) and is only draining
+            // XGKICK PATH1 (and/or at most 4 cycles of FMAC tail). Stream all
+            // remaining XGKICK quadwords straight into the sink in one loop!
+            if self.unit == Unit::Vu1
+                && !vu.running
+                && !vu.e_delay
+                && !vu.fdiv.busy
+                && !vu.efu.busy
+                && let Some(sink) = path1_sink.as_mut()
+            {
+                // Drain any <= 4-cycle FMAC tail first.
+                while vu.at < to && vu.fmac.is_active() {
+                    vu.fmac.tick(&mut vu.mac_flags, &mut vu.clip_flags, &mut vu.status_flags);
+                    if vu.xgkick.active {
+                        let spent = vu.xgkick.stream_direct(&vu.data, 1, &mut *sink);
+                        if spent == 0 && vu.xgkick.active {
+                            vu.signals.gif_path1_ready = false;
+                        }
+                    }
+                    vu.at += 1;
+                }
+                if vu.at >= to {
+                    break;
+                }
+                if vu.xgkick.active {
+                    let budget = to.saturating_sub(vu.at);
+                    let spent = vu.xgkick.stream_direct(&vu.data, budget, &mut *sink);
+                    vu.at += spent;
+                    if vu.xgkick.active && vu.at < to {
+                        // Backpressured by GIF PATH1; advance clock in O(1).
+                        vu.signals.gif_path1_ready = false;
+                        vu.at = to;
+                    }
+                    continue;
+                }
+                vu.at = to;
+                break;
+            }
+
+            // Fast-path XGKICK double-kick stall: stream xgkick directly without
             // full VU instruction fetch/decode when no other pipelines are busy.
             if self.unit == Unit::Vu1
                 && vu.xgkick.stall_after_second
@@ -273,6 +334,18 @@ impl VuJit {
                 && !vu.fdiv.busy
                 && !vu.efu.busy
             {
+                if let Some(sink) = path1_sink.as_mut() {
+                    while vu.at < to && vu.xgkick.stall_after_second {
+                        let spent = vu.xgkick.stream_direct(&vu.data, 1, &mut *sink);
+                        if spent == 0 {
+                            vu.signals.gif_path1_ready = false;
+                            vu.at = to;
+                            break;
+                        }
+                        vu.at += spent;
+                    }
+                    continue;
+                }
                 if !vu.signals.gif_path1_ready
                     || usize::from(vu.xgkick.out_len) >= ps2_vu::pipeline::PATH1_QUEUE_QWORDS
                 {
@@ -301,6 +374,12 @@ impl VuJit {
                 || vu.fmac.flags.iter().any(|f| f.cycles_left > 0 && f.update_clip)
             {
                 vu.step_one_cycle();
+                if self.unit == Unit::Vu1
+                    && vu.xgkick.out_len > 0
+                    && let Some(sink) = path1_sink.as_mut()
+                {
+                    let _ = vu.xgkick.stream_direct(&vu.data, 0, &mut *sink);
+                }
                 self.stats.interp_cycles += 1;
                 continue;
             }
@@ -326,6 +405,12 @@ impl VuJit {
                     vu.code[tpc + 7],
                 ]);
                 vu.step_one_cycle();
+                if self.unit == Unit::Vu1
+                    && vu.xgkick.out_len > 0
+                    && let Some(sink) = path1_sink.as_mut()
+                {
+                    let _ = vu.xgkick.stream_direct(&vu.data, 0, &mut *sink);
+                }
                 self.stats.interp_cycles += 1;
                 continue;
             }
@@ -415,11 +500,18 @@ impl VuJit {
 
             // Advance active VU1 XGKICK streaming for the elapsed cycles.
             if self.unit == Unit::Vu1 && vu.xgkick.active && delta > 0 {
-                for _ in 0..delta {
-                    if !vu.xgkick.active {
-                        break;
+                if let Some(sink) = path1_sink.as_mut() {
+                    let spent = vu.xgkick.stream_direct(&vu.data, delta, &mut *sink);
+                    if spent < delta && vu.xgkick.active {
+                        vu.signals.gif_path1_ready = false;
                     }
-                    vu.xgkick.tick(&vu.data, vu.signals.gif_path1_ready);
+                } else {
+                    for _ in 0..delta {
+                        if !vu.xgkick.active {
+                            break;
+                        }
+                        vu.xgkick.tick(&vu.data, vu.signals.gif_path1_ready);
+                    }
                 }
             }
 
@@ -431,6 +523,12 @@ impl VuJit {
                 EXIT_INTERP | EXIT_NEAR_LIMIT => {
                     if vu.at < to {
                         vu.step_one_cycle();
+                        if self.unit == Unit::Vu1
+                            && vu.xgkick.out_len > 0
+                            && let Some(sink) = path1_sink.as_mut()
+                        {
+                            let _ = vu.xgkick.stream_direct(&vu.data, 0, &mut *sink);
+                        }
                         self.stats.interp_cycles += 1;
                     }
                 }

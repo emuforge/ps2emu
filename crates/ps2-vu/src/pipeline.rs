@@ -440,6 +440,100 @@ impl XgKickPipe {
         }
     }
 
+    /// Streams up to `max_cycles` quadwords directly from `vu1_data` into
+    /// `on_qword` without staging through the 16-qword ring buffer. Returns
+    /// the number of quadword cycles streamed (`0..=max_cycles`).
+    ///
+    /// If `on_qword` returns `false`, streaming stops immediately without
+    /// consuming that quadword.
+    pub fn stream_direct(
+        &mut self,
+        vu1_data: &[u8],
+        max_cycles: u64,
+        mut on_qword: impl FnMut([u32; 4]) -> bool,
+    ) -> u64 {
+        // Flush any previously staged quadwords first so ordering stays exact.
+        while self.out_len > 0 {
+            let head = usize::from(self.out_head) % PATH1_QUEUE_QWORDS;
+            let qw = self.out_qwords[head];
+            if !on_qword(qw) {
+                return 0;
+            }
+            self.out_head = ((head + 1) % PATH1_QUEUE_QWORDS) as u8;
+            self.out_len -= 1;
+        }
+
+        if !self.active || max_cycles == 0 {
+            return 0;
+        }
+        let len = vu1_data.len();
+        if len < 16 {
+            self.finish_transfer();
+            return 0;
+        }
+        let mask = len - 1;
+        let is_pow2 = len.is_power_of_two();
+        let mut spent = 0u64;
+
+        while spent < max_cycles && self.active {
+            let base =
+                if is_pow2 { usize::from(self.addr) & mask } else { usize::from(self.addr) % len };
+            let qw = if base + 16 <= len {
+                let s = &vu1_data[base..base + 16];
+                [
+                    u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                    u32::from_le_bytes([s[4], s[5], s[6], s[7]]),
+                    u32::from_le_bytes([s[8], s[9], s[10], s[11]]),
+                    u32::from_le_bytes([s[12], s[13], s[14], s[15]]),
+                ]
+            } else {
+                read_qword_le(vu1_data, base)
+            };
+            if !on_qword(qw) {
+                break;
+            }
+            self.addr =
+                if is_pow2 { ((base + 16) & mask) as u16 } else { ((base + 16) % len) as u16 };
+            spent += 1;
+
+            if self.reading_tag {
+                let lo = u64::from(qw[0]) | (u64::from(qw[1]) << 32);
+                let nloop = (lo & 0x7FFF) as u32;
+                let eop = ((lo >> 15) & 1) != 0;
+                let flg = (lo >> 58) & 0x3;
+                let nregs_raw = ((lo >> 60) & 0xF) as u32;
+                let nregs = if nregs_raw == 0 { 16 } else { nregs_raw };
+
+                self.current_eop = eop;
+                if nloop == 0 {
+                    if eop {
+                        self.finish_transfer();
+                    } else {
+                        self.reading_tag = true;
+                    }
+                } else {
+                    let data_qwords = match flg {
+                        0 => nloop * nregs,
+                        1 => (nloop * nregs).div_ceil(2),
+                        _ => nloop,
+                    };
+                    self.remaining_qwords = data_qwords;
+                    self.reading_tag = false;
+                }
+            } else {
+                self.remaining_qwords = self.remaining_qwords.saturating_sub(1);
+                if self.remaining_qwords == 0 {
+                    if self.current_eop {
+                        self.finish_transfer();
+                    } else {
+                        self.reading_tag = true;
+                    }
+                }
+            }
+        }
+        spent
+    }
+
     fn push_qword(&mut self, qw: [u32; 4]) {
         let tail = (usize::from(self.out_head) + usize::from(self.out_len)) % PATH1_QUEUE_QWORDS;
         self.out_qwords[tail] = qw;
@@ -458,7 +552,17 @@ impl XgKickPipe {
 }
 
 /// Reads a little-endian 128-bit quadword as `[u32; 4]` from `mem` at `offset`.
+#[inline]
 fn read_qword_le(mem: &[u8], offset: usize) -> [u32; 4] {
+    if offset + 16 <= mem.len() {
+        let s = &mem[offset..offset + 16];
+        return [
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+            u32::from_le_bytes([s[4], s[5], s[6], s[7]]),
+            u32::from_le_bytes([s[8], s[9], s[10], s[11]]),
+            u32::from_le_bytes([s[12], s[13], s[14], s[15]]),
+        ];
+    }
     let mut out = [0u32; 4];
     for (i, lane) in out.iter_mut().enumerate() {
         let p = (offset + i * 4) % mem.len();

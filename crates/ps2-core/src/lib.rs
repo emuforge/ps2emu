@@ -416,6 +416,7 @@ state_struct!(
 /// Internal EE DMA peer router wiring `ps2-bus`'s DMAC channels 0..=7 to the
 /// machine's VIF0, VIF1, GIF, GS, IPU, and SIF without heap allocation.
 struct MachineDmaPeers<'a> {
+    vus: &'a mut ps2_vu::Vus,
     vifs: &'a mut ps2_vif::Vifs,
     gif: &'a mut ps2_gif::Gif,
     gs: &'a mut ps2_gs::Gs,
@@ -484,10 +485,53 @@ impl DmaPeers for MachineDmaPeers<'_> {
                     }
                     Some(total)
                 } else {
-                    Some(self.vifs.vif1.transfer_qwords(dir, data, now))
+                    let mut total = 0usize;
+                    while total < data.len() {
+                        let q_now = now.saturating_add((total as u64) * 2);
+                        let moved = self.vifs.vif1.transfer_qwords(dir, &mut data[total..], q_now);
+                        total += moved;
+                        if total >= data.len() || moved == 0 {
+                            break;
+                        }
+                        // VIF1's 16-qword FIFO filled while more DMAC quadwords are
+                        // ready in this burst: immediately unpack/stream VIF1 into VU1/GIF
+                        // if VIF1 can make progress so large meshes avoid 16-qword stalls.
+                        let drain_to = now.saturating_add((total as u64) * 2);
+                        refresh_single_vif_signals(&mut self.vifs.vif1, &self.vus.vu1, self.gif);
+                        if !self.vifs.vif1.can_step() {
+                            break;
+                        }
+                        catch_up_vif_to(
+                            &mut self.vifs.vif1,
+                            &mut self.vus.vu1,
+                            self.gif,
+                            self.gs,
+                            drain_to,
+                        );
+                        if self.vifs.vif1.fifo_free_qwords() == 0 {
+                            break;
+                        }
+                    }
+                    Some(total)
                 }
             }
-            EeChannel::Gif => Some(self.gif.transfer_qwords(dir, data, now)),
+            EeChannel::Gif => {
+                if dir == Direction::ToPeer {
+                    let mut total = 0usize;
+                    while total < data.len() {
+                        let q_now = now.saturating_add((total as u64) * 2);
+                        let moved = self.gif.transfer_qwords(dir, &mut data[total..], q_now);
+                        total += moved;
+                        if total >= data.len() || moved == 0 {
+                            break;
+                        }
+                        drain_gif_to_gs(self.gif, self.gs, q_now);
+                    }
+                    Some(total)
+                } else {
+                    Some(self.gif.transfer_qwords(dir, data, now))
+                }
+            }
             EeChannel::IpuFrom => Some(self.ipu.dma_from().transfer_qwords(dir, data, now)),
             EeChannel::IpuTo => Some(self.ipu.dma_to().transfer_qwords(dir, data, now)),
             EeChannel::Sif0 => {
@@ -1178,9 +1222,8 @@ fn drain_vif_actions(
     refresh_single_vif_signals(vif, vu, gif);
 }
 
-/// Catches up a VIF to `to` while draining its bounded action queue in chunks
-/// so large fill-write `UNPACK` commands (up to 256 quadwords) never stall on
-/// [`ps2_vif::ACTION_QUEUE_LEN`].
+/// Catches up a VIF directly to `to`, bypassing the 32-entry action queue for
+/// bulk unmasked `UNPACK` and `DIRECT` PATH2 transfers.
 fn catch_up_vif_to(
     vif: &mut ps2_vif::Vif,
     vu: &mut ps2_vu::Vu,
@@ -1188,33 +1231,87 @@ fn catch_up_vif_to(
     gs: &mut ps2_gs::Gs,
     to: Cycle,
 ) {
-    if vif.actions_len > 0 {
-        drain_vif_actions(vif, vu, gif, gs, vif.at);
-    } else {
+    loop {
         refresh_single_vif_signals(vif, vu, gif);
-    }
-    while vif.at < to {
-        if !vif.can_step() {
-            vif.catch_up(to);
-            drain_vif_actions(vif, vu, gif, gs, to);
-            break;
+        let mut code_written = false;
+        let mut stop_for_vu_cmd = false;
+        {
+            let vu_data = &mut vu.data;
+            let vu_code = &mut vu.code;
+            vif.catch_up_direct(to, vu_data, |action, _mask, at| match action {
+                ps2_vif::VifAction::Path2Qword(words) => {
+                    if gif.is_paused() || gif.dir_gs_to_ee {
+                        return false;
+                    }
+                    if !matches!(gif.arbiter.active(), None | Some(GifPath::Path2)) {
+                        gif.request_path(GifPath::Path2);
+                        return false;
+                    }
+                    let _ = gif.feed_qword(GifPath::Path2, words_to_qword(words), gs, at);
+                    true
+                }
+                ps2_vif::VifAction::WriteVuCode { byte_addr, word } => {
+                    let len = vu_code.len();
+                    if len >= 4 {
+                        let off = (usize::from(byte_addr) & !3) % len;
+                        vu_code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                        code_written = true;
+                    }
+                    true
+                }
+                ps2_vif::VifAction::WriteVuData { .. } => true,
+                ps2_vif::VifAction::StartVu { .. } | ps2_vif::VifAction::ContinueVu => {
+                    stop_for_vu_cmd = true;
+                    false
+                }
+                ps2_vif::VifAction::SetPath3Mask(masked) => {
+                    gif.set_vif_path3_mask(masked);
+                    true
+                }
+            });
         }
-        let chunk_end = vif.at.saturating_add(24).min(to);
-        vif.catch_up(chunk_end);
-        drain_vif_actions(vif, vu, gif, gs, chunk_end);
+        if code_written {
+            vu.bump_code_gen();
+        }
+        if stop_for_vu_cmd {
+            drain_vif_actions(vif, vu, gif, gs, vif.at);
+            if vif.at < to {
+                continue;
+            }
+        }
+        break;
     }
+    refresh_single_vif_signals(vif, vu, gif);
 }
 
-/// Runs VU1 up to `now` (via `vu1_jit` if active), draining `XGKICK` PATH1
-/// quadwords straight into `gif`/`gs` whenever the 16-qword staging buffer
-/// fills so VU1 can stream full 3D mesh batches without 16-cycle machine wakeups.
+/// Runs VU1 up to `now` (via `vu1_jit` if active), streaming `XGKICK` PATH1
+/// quadwords straight into `gif`/`gs` in a single JIT call without 16-cycle
+/// staging buffer chunking.
 fn catch_up_vu1_streaming(
     vu1: &mut ps2_vu::Vu,
-    mut vu1_jit: Option<&mut ps2_vu_jit::VuJit>,
+    vu1_jit: Option<&mut ps2_vu_jit::VuJit>,
     gif: &mut ps2_gif::Gif,
     gs: &mut ps2_gs::Gs,
     now: Cycle,
 ) {
+    if let Some(jit) = vu1_jit {
+        jit.catch_up_with_path1_sink(vu1, now, |words| {
+            if gif.is_paused() || gif.dir_gs_to_ee {
+                return false;
+            }
+            if !matches!(gif.arbiter.active(), None | Some(GifPath::Path1)) {
+                gif.request_path(GifPath::Path1);
+                return false;
+            }
+            let _ = gif.feed_qword(GifPath::Path1, words_to_qword(words), gs, now);
+            true
+        });
+        drain_vu1_path1(vu1, gif, gs, now);
+        vu1.signals.gif_path1_ready = !gif.is_paused()
+            && !gif.dir_gs_to_ee
+            && matches!(gif.arbiter.active(), None | Some(GifPath::Path1));
+        return;
+    }
     while vu1.at < now {
         let step_to = if vu1.xgkick.active && vu1.signals.gif_path1_ready {
             let room = ps2_vu::pipeline::PATH1_QUEUE_QWORDS
@@ -1225,11 +1322,7 @@ fn catch_up_vu1_streaming(
             now
         };
         let prev_at = vu1.at;
-        if let Some(jit) = vu1_jit.as_deref_mut() {
-            jit.catch_up(vu1, step_to);
-        } else {
-            vu1.catch_up(step_to);
-        }
+        vu1.catch_up(step_to);
         drain_vu1_path1(vu1, gif, gs, now);
         vu1.signals.gif_path1_ready = !gif.is_paused()
             && !gif.dir_gs_to_ee
@@ -1444,6 +1537,7 @@ impl BusView<'_> {
                 self.bus.absorb_lines_with_peers(&mut lines, now, peers);
             } else {
                 let mut internal = MachineDmaPeers {
+                    vus: self.vus,
                     vifs: self.vifs,
                     gif: self.gif,
                     gs: self.gs,
@@ -1563,6 +1657,7 @@ impl BusView<'_> {
                 self.bus.catch_up_with_peers(now, peers);
             } else {
                 let mut internal = MachineDmaPeers {
+                    vus: self.vus,
                     vifs: self.vifs,
                     gif: self.gif,
                     gs: self.gs,
@@ -1588,6 +1683,7 @@ impl BusView<'_> {
                     self.bus.read_ram_with_peers::<N>(offset, now, peers)
                 } else {
                     let mut internal = MachineDmaPeers {
+                        vus: self.vus,
                         vifs: self.vifs,
                         gif: self.gif,
                         gs: self.gs,
@@ -1615,6 +1711,7 @@ impl BusView<'_> {
                                 .unwrap_or((0, CORE_ACCESS_COST))
                         } else {
                             let mut internal = MachineDmaPeers {
+                                vus: self.vus,
                                 vifs: self.vifs,
                                 gif: self.gif,
                                 gs: self.gs,
@@ -1787,6 +1884,7 @@ impl BusView<'_> {
                     self.bus.write_ram_with_peers::<N>(offset, bytes, now, peers)
                 } else {
                     let mut internal = MachineDmaPeers {
+                        vus: self.vus,
                         vifs: self.vifs,
                         gif: self.gif,
                         gs: self.gs,
@@ -1816,6 +1914,7 @@ impl BusView<'_> {
                                 .unwrap_or(CORE_ACCESS_COST)
                         } else {
                             let mut internal = MachineDmaPeers {
+                                vus: self.vus,
                                 vifs: self.vifs,
                                 gif: self.gif,
                                 gs: self.gs,
@@ -2028,6 +2127,7 @@ impl EeBus for BusView<'_> {
             self.bus.scratchpad_with_peers(now, peers)
         } else {
             let mut internal = MachineDmaPeers {
+                vus: self.vus,
                 vifs: self.vifs,
                 gif: self.gif,
                 gs: self.gs,
@@ -2838,6 +2938,7 @@ impl Machine {
                 self.bus.catch_up_with_peers(now, peers);
             } else {
                 let mut internal = MachineDmaPeers {
+                    vus: &mut self.vus,
                     vifs: &mut self.vifs,
                     gif: &mut self.gif,
                     gs: &mut self.gs,
@@ -2845,6 +2946,9 @@ impl Machine {
                     sif: &mut self.sif,
                 };
                 self.bus.catch_up_with_peers(now, &mut internal);
+            }
+            if self.vus.vu1.running {
+                self.vu1_micro_active = true;
             }
             if force_all {
                 self.bus.sync_all_timers(now);
@@ -2982,6 +3086,7 @@ impl Machine {
             self.bus.poll_dma_peers(now, peers);
         } else {
             let mut internal = MachineDmaPeers {
+                vus: &mut self.vus,
                 vifs: &mut self.vifs,
                 gif: &mut self.gif,
                 gs: &mut self.gs,
