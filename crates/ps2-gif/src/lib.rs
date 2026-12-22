@@ -356,6 +356,40 @@ impl Gif {
         Some(qw)
     }
 
+    /// Fast streaming variant of [`Self::feed_qword`] for inner PATH1/PATH2
+    /// loops that defer [`Self::finish_burst`] (`refresh_stat`) until after
+    /// the burst finishes.
+    #[inline]
+    pub fn feed_qword_fast<G: GsInput>(
+        &mut self,
+        path: GifPath,
+        qw: Qword,
+        gs: &mut G,
+        now: Cycle,
+    ) -> bool {
+        if now > self.at {
+            self.at = now;
+        }
+        if self.is_paused() || self.dir_gs_to_ee {
+            self.arbiter.queue(path);
+            return false;
+        }
+        if self.arbiter.active() != Some(path) {
+            self.arbiter.queue(path);
+            if self.arbiter.choose() != Some(path) {
+                return false;
+            }
+        }
+        self.process_qword(qw, gs, now);
+        true
+    }
+
+    /// Refreshes cached `GIF_STAT` after a [`Self::feed_qword_fast`] burst.
+    #[inline]
+    pub fn finish_burst(&mut self) {
+        self.refresh_stat();
+    }
+
     /// Feeds one quadword on `path` (`Path1`, `Path2`, or `Path3`) into `gs`.
     ///
     /// Returns `true` if the quadword was accepted and processed, or `false` if

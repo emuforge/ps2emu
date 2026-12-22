@@ -712,6 +712,13 @@ impl Asm {
         self.modrm_sib(src.lo(), base, index, scale, disp);
     }
 
+    pub fn cmp_mi32(&mut self, base: Reg, disp: i32, imm: u32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x81);
+        self.modrm_mem(7, base, disp);
+        self.emit32(imm);
+    }
+
     pub fn test_rr64(&mut self, a: Reg, b: Reg) {
         self.rex(true, b.hi(), 0, a.hi());
         self.emit(0x85);

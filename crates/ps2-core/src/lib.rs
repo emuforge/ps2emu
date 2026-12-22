@@ -1282,7 +1282,7 @@ fn catch_up_vif_to(
                         gif.request_path(GifPath::Path2);
                         return false;
                     }
-                    let _ = gif.feed_qword(GifPath::Path2, words_to_qword(words), gs, at);
+                    let _ = gif.feed_qword_fast(GifPath::Path2, words_to_qword(words), gs, at);
                     true
                 }
                 ps2_vif::VifAction::WriteVuCode { byte_addr, word } => {
@@ -1305,6 +1305,7 @@ fn catch_up_vif_to(
                 }
             });
         }
+        gif.finish_burst();
         if code_written {
             vu.bump_code_gen();
         }
@@ -1338,9 +1339,10 @@ fn catch_up_vu1_streaming(
                 gif.request_path(GifPath::Path1);
                 return false;
             }
-            let _ = gif.feed_qword(GifPath::Path1, words_to_qword(words), gs, now);
+            let _ = gif.feed_qword_fast(GifPath::Path1, words_to_qword(words), gs, now);
             true
         });
+        gif.finish_burst();
         drain_vu1_path1(vu1, gif, gs, now);
         vu1.signals.gif_path1_ready = !gif.is_paused()
             && !gif.dir_gs_to_ee

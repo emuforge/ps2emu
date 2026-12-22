@@ -940,6 +940,7 @@ impl Vif {
         self.cur_qw_rem > 0 || self.fifo_len > 0
     }
 
+    #[inline(always)]
     fn pop_fifo_qword_raw(&mut self) -> Option<[u32; 4]> {
         if self.fifo_len == 0 {
             return None;
@@ -951,6 +952,7 @@ impl Vif {
         Some(qw)
     }
 
+    #[inline(always)]
     fn ensure_cur_qw(&mut self) {
         if self.cur_qw_rem == 0
             && let Some(qw) = self.pop_fifo_qword_raw()
@@ -960,6 +962,7 @@ impl Vif {
         }
     }
 
+    #[inline(always)]
     fn peek_word_loading(&mut self) -> Option<u32> {
         self.ensure_cur_qw();
         if self.cur_qw_rem == 0 {
@@ -968,6 +971,7 @@ impl Vif {
         Some(self.cur_qw[usize::from(4 - self.cur_qw_rem)])
     }
 
+    #[inline(always)]
     fn pop_word(&mut self) -> Option<u32> {
         let word = self.peek_word_loading()?;
         self.cur_qw_rem -= 1;

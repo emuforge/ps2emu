@@ -916,8 +916,7 @@ impl EeJit {
 
             self.asm.bind(lbl_exit_loop);
             self.asm.add_ri64(Reg::R13, if is_likely { 1 } else { 2 });
-            self.asm.mov_ri32(Reg::Rdi, start_pc.wrapping_add(8));
-            emit_chain_dispatch(&mut self.asm);
+            emit_chain_dispatch_const(&mut self.asm, start_pc.wrapping_add(8));
 
             self.asm.bind(lbl_near);
             self.asm.mov_mi32(Reg::Rbp, OFF_PC, start_pc);
@@ -1053,8 +1052,7 @@ impl EeJit {
         } else {
             let next_pc = start_pc.wrapping_add((block_len * 4) as u32);
             self.asm.add_ri64(Reg::R13, block_len as i32);
-            self.asm.mov_ri32(Reg::Rdi, next_pc);
-            emit_chain_dispatch(&mut self.asm);
+            emit_chain_dispatch_const(&mut self.asm, next_pc);
         }
 
         // Near-limit exit stub.
@@ -1298,8 +1296,7 @@ fn emit_countdown_fast_forward(
             a.mov_mr64(Reg::Rbx, gpr_lo(r), Reg::Rdx);
         }
     }
-    a.mov_ri32(Reg::Rdi, fallthrough);
-    emit_chain_dispatch(a);
+    emit_chain_dispatch_const(a, fallthrough);
 }
 
 /// Translates a fetch PC to a physical offset inside 32 MiB EE Main RAM.
@@ -1378,6 +1375,55 @@ fn emit_trampolines(
     // into W^X executable memory inside `code`.
     let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
     Ok((enter_fn, exit_ptr, exit_interp_ptr))
+}
+
+/// Emits direct block-to-block dispatch chaining for a compile-time constant
+/// `target_pc` (avoiding runtime slot shifts/masks and KSEG privilege checks).
+fn emit_chain_dispatch_const(a: &mut Asm, target_pc: u32) {
+    let lbl_limit = a.new_label();
+    let lbl_uncompiled = a.new_label();
+    let lbl_skip_stop = a.new_label();
+
+    a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+    a.jcc(Cc::Ne, lbl_skip_stop);
+    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC0);
+    a.add_ri32(Reg::Rax, -(target_pc as i32));
+    a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
+    a.jcc(Cc::B, lbl_limit);
+    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC1);
+    a.add_ri32(Reg::Rax, -(target_pc as i32));
+    a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
+    a.jcc(Cc::B, lbl_limit);
+    a.bind(lbl_skip_stop);
+
+    if (target_pc as i32) < 0 {
+        a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KSEG_RAM);
+        a.jcc(Cc::E, lbl_limit);
+    }
+
+    a.cmp_rr64(Reg::R13, Reg::R14);
+    a.jcc(Cc::Ae, lbl_limit);
+
+    let slot_off = (((target_pc >> 2) & DISPATCH_MASK) << 4) as i32;
+    a.cmp_mi32(Reg::R15, slot_off, target_pc);
+    a.jcc(Cc::Ne, lbl_uncompiled);
+    // `exit_interp_ptr` (stored in dispatch slots for non-inlineable PCs) expects EDI = target_pc.
+    a.mov_ri32(Reg::Rdi, target_pc);
+    a.jmp_mem(Reg::R15, slot_off + 8);
+
+    a.bind(lbl_limit);
+    a.mov_mi32(Reg::Rbp, OFF_PC, target_pc);
+    a.mov_mi32(Reg::Rbp, OFF_NEXT_PC, target_pc.wrapping_add(4));
+    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+
+    a.bind(lbl_uncompiled);
+    a.mov_mi32(Reg::Rbp, OFF_PC, target_pc);
+    a.mov_mi32(Reg::Rbp, OFF_NEXT_PC, target_pc.wrapping_add(4));
+    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_UNCOMPILED);
+    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
 }
 
 /// Emits direct block-to-block dispatch chaining for `EDI = next_pc`.
@@ -2670,7 +2716,7 @@ fn emit_cop1(
             }
         },
         0x14 => {
-            // CVT.S.W via zero-exit helper.
+            // CVT.S.W fd, fs
             a.mov_rr64(Reg::Rdi, Reg::Rbp);
             a.mov_ri32(Reg::Rsi, w.0);
             a.call_mem(Reg::Rbp, OFF_COP1_HELPER);
@@ -4127,9 +4173,17 @@ fn emit_branch_and_delay(
         _ => unreachable!(),
     }
 
+    let const_target = match br.op() {
+        op::J | op::JAL => Some(jump_target),
+        _ => None,
+    };
     let can_self_loop = !is_likely && rel_target == start_pc;
     let emit_fast_tail = |a: &mut Asm| {
         a.add_ri64(Reg::R13, cycles_before_br + 2);
+        if let Some(target_pc) = const_target {
+            emit_chain_dispatch_const(a, target_pc);
+            return;
+        }
         a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
         if can_self_loop {
             let lbl_chain = a.new_label();
@@ -4170,8 +4224,7 @@ fn emit_branch_and_delay(
         // Likely branch NOT taken: delay slot is nullified (`+1` cycle, jump to `fallthrough`).
         a.bind(lbl_not_taken_likely);
         a.add_ri64(Reg::R13, cycles_before_br + 1);
-        a.mov_ri32(Reg::Rdi, fallthrough);
-        emit_chain_dispatch(a);
+        emit_chain_dispatch_const(a, fallthrough);
     }
 }
 
