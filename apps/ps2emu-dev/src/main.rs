@@ -25,6 +25,7 @@ use ps2_core::{
 use ps2_gs::{GsDeinterlaceMode, GsRenderConfig, GsTextureFilter};
 use ps2_gs_vk::VulkanGsBackend;
 use ps2_sio2::memcard::{MemcardState, Superblock};
+use ps2_sio2::pad::{Pad, buttons as pad_buttons};
 use ps2_types::Cycle;
 
 const DEFAULT_FRAMES: usize = 60;
@@ -81,6 +82,8 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
   --filter MODE         Vulkan texture filter: native, bilinear, or nearest
   --deinterlace MODE    Vulkan deinterlace mode: bob, blend, or weave
   --memcard             attach an unformatted 8 MB PS2 memory card in port 1
+  --press F:BTN:LEN     hold pad 1 button BTN starting at frame F for LEN frames
+  --diag-last N         print per-frame GS/SPU2/timing diagnostics for the last N frames
 
 It ends with status 3 when the core refuses the ELF.
 ";
@@ -90,6 +93,14 @@ It ends with status 3 when the core refuses the ELF.
 struct DumpRange {
     addr: u32,
     len: usize,
+}
+
+/// A scheduled button press (`--press FRAME:BTN:LEN`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PadPress {
+    start_frame: usize,
+    end_frame: usize,
+    mask: u16,
 }
 
 /// Parsed command-line options for `ps2emu-dev`.
@@ -122,6 +133,8 @@ struct Options {
     use_vulkan: bool,
     render_config: GsRenderConfig,
     memcard: bool,
+    presses: Vec<PadPress>,
+    diag_last: usize,
     #[cfg(feature = "firmware")]
     firmware: Option<String>,
     #[cfg(feature = "firmware")]
@@ -192,6 +205,33 @@ fn parse_dump_range(text: &str) -> Result<DumpRange, String> {
     Ok(DumpRange { addr, len })
 }
 
+/// Parses `--press FRAME:BTN:LEN`.
+fn parse_press(text: &str) -> Result<PadPress, String> {
+    let parts: Vec<&str> = text.split(':').collect();
+    let [start_s, btn_s, len_s] = parts.as_slice() else {
+        return Err(format!("--press expects FRAME:BTN:LEN, got `{text}`"));
+    };
+    let start_frame: usize =
+        start_s.parse().map_err(|_| format!("invalid frame `{start_s}` in --press"))?;
+    let len: usize = len_s.parse().map_err(|_| format!("invalid len `{len_s}` in --press"))?;
+    let mask = match btn_s.to_ascii_lowercase().as_str() {
+        "start" => pad_buttons::START,
+        "select" => pad_buttons::SELECT,
+        "cross" | "x" => pad_buttons::CROSS,
+        "circle" | "o" => pad_buttons::CIRCLE,
+        "square" => pad_buttons::SQUARE,
+        "triangle" => pad_buttons::TRIANGLE,
+        "up" => pad_buttons::UP,
+        "down" => pad_buttons::DOWN,
+        "left" => pad_buttons::LEFT,
+        "right" => pad_buttons::RIGHT,
+        "l1" => pad_buttons::L1,
+        "r1" => pad_buttons::R1,
+        _ => return Err(format!("unknown button `{btn_s}` in --press")),
+    };
+    Ok(PadPress { start_frame, end_frame: start_frame.saturating_add(len), mask })
+}
+
 /// Consumes the next CLI argument for `name`, advancing `i`.
 fn next_arg<'a>(rest: &'a [String], i: &mut usize, name: &str) -> Result<&'a str, String> {
     *i += 1;
@@ -231,6 +271,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         use_vulkan: false,
         render_config: GsRenderConfig::default(),
         memcard: false,
+        presses: Vec::new(),
+        diag_last: 0,
         #[cfg(feature = "firmware")]
         firmware: None,
         #[cfg(feature = "firmware")]
@@ -357,6 +399,14 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 };
             }
             "--memcard" => opts.memcard = true,
+            "--press" => {
+                let raw = next_arg(rest, &mut i, "--press")?;
+                opts.presses.push(parse_press(raw)?);
+            }
+            "--diag-last" => {
+                let raw = next_arg(rest, &mut i, "--diag-last")?;
+                opts.diag_last = raw.parse().map_err(|_| format!("--diag-last {raw}?"))?;
+            }
             #[cfg(feature = "firmware")]
             "--firmware" => {
                 opts.firmware = Some(next_arg(rest, &mut i, "--firmware")?.to_owned());
@@ -1152,6 +1202,9 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     machine.sio2.memcards[0] = MemcardState::standard_8mb();
                     machine.sio2.memcard_data[0] = Superblock::format_8mb_image();
                 }
+                if !opts.presses.is_empty() && opts.load_state.is_none() {
+                    machine.sio2.pads[0] = Pad::dualshock2();
+                }
                 if opts.use_vulkan {
                     let vk = VulkanGsBackend::new(opts.render_config)?;
                     machine.gs.set_backend(Some(Box::new(vk)));
@@ -1171,6 +1224,127 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     let mut stderr = std::io::stderr().lock();
                     let cap = if opts.trace_syscalls { TRACE_SYSCALLS_LINE_CAP } else { 4096 };
                     run_traced(&mut machine, run_opts, opts.trace_syscalls, &mut stderr, cap)
+                } else if !opts.presses.is_empty() || opts.diag_last > 0 {
+                    let start_cyc = machine.now;
+                    let diag_from = frames.saturating_sub(opts.diag_last);
+                    let mut rgba_tmp = Vec::new();
+                    let mut pcm_tmp = [0i16; 4096];
+                    for f in 0..frames {
+                        let mut mask = 0xFFFFu16;
+                        for p in &opts.presses {
+                            if f >= p.start_frame && f < p.end_frame {
+                                mask &= !p.mask;
+                            }
+                        }
+                        machine.sio2.pads[0].input.buttons = mask;
+                        let ft0 = Instant::now();
+                        let prev_flushes = machine
+                            .gs
+                            .backend_mut()
+                            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                            .map_or(0, |vk| vk.flush_count);
+                        let prev_verts = machine
+                            .gs
+                            .backend_mut()
+                            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                            .map_or(0, |vk| vk.total_vertices);
+                        machine.run_frame();
+                        let run_ms = ft0.elapsed().as_secs_f64() * 1e3;
+                        let mut audio_peak = 0u16;
+                        let mut drained = 0usize;
+                        loop {
+                            let n = machine.drain_sound(&mut pcm_tmp);
+                            if n == 0 {
+                                break;
+                            }
+                            drained += n;
+                            for &s in &pcm_tmp[..n] {
+                                audio_peak = audio_peak.max(s.unsigned_abs());
+                            }
+                        }
+                        if opts.diag_last > 0 && f >= diag_from {
+                            let rt0 = Instant::now();
+                            let (w, h) = machine.gs.readout_display_frame_scaled(&mut rgba_tmp);
+                            let rd_ms = rt0.elapsed().as_secs_f64() * 1e3;
+                            let mut luma_sum = 0u64;
+                            let mut px_cnt = 0u64;
+                            for px in rgba_tmp.as_chunks::<4>().0.iter().step_by(16) {
+                                luma_sum += u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]);
+                                px_cnt += 3;
+                            }
+                            let luma =
+                                if px_cnt > 0 { luma_sum as f64 / px_cnt as f64 } else { 0.0 };
+                            let circ = machine.gs.display_circuit();
+                            let pmode = machine.gs.privileged_reg(ps2_gs::Privileged::Pmode);
+                            let dfb1 = machine.gs.privileged_reg(ps2_gs::Privileged::Dispfb1);
+                            let dfb2 = machine.gs.privileged_reg(ps2_gs::Privileged::Dispfb2);
+                            let sm2 = machine.gs.privileged_reg(ps2_gs::Privileged::Smode2);
+                            let (flushes, verts) = machine
+                                .gs
+                                .backend_mut()
+                                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                                .map_or((0, 0), |vk| {
+                                    (vk.flush_count - prev_flushes, vk.total_vertices - prev_verts)
+                                });
+                            let d4 = machine.iop.channels[4];
+                            let d7 = machine.iop.channels[7];
+                            eprintln!(
+                                "[diag f={f:04}] run={run_ms:5.2}ms rd={rd_ms:4.2}ms luma={luma:5.1} \
+                                 pmode=0x{pmode:x} dfb1=0x{dfb1:x} dfb2=0x{dfb2:x} sm2=0x{sm2:x} odd={} \
+                                 circ=(fbp=0x{:x},fbw={},{}x{}) f1=0x{:x} vk=(fl={flushes},v={verts}) \
+                                 spu=(adma={:x}/{:x},act={:06x}/{:06x},peak={audio_peak},n={drained}) \
+                                 dma4=(m={:06x},b={:08x},c={:08x}) dma7=(m={:06x},b={:08x},c={:08x}) \
+                                 dicr=({:08x},{:08x}) size={}x{}",
+                                u8::from(machine.gs.odd_field),
+                                circ.fbp_pages,
+                                circ.fbw_blocks,
+                                circ.width,
+                                circ.height,
+                                machine.gs.contexts[0].frame & 0xFFFF,
+                                machine.spu2.cores[0].adma_ctrl,
+                                machine.spu2.cores[1].adma_ctrl,
+                                machine.spu2.cores[0].active_voices,
+                                machine.spu2.cores[1].active_voices,
+                                d4.madr,
+                                d4.bcr,
+                                d4.chcr,
+                                d7.madr,
+                                d7.bcr,
+                                d7.chcr,
+                                machine.iop.dma_control[1],
+                                machine.iop.dma_control[3],
+                                w,
+                                h,
+                            );
+                            if let Some(tpl) = opts.dump_frame.as_deref()
+                                && tpl.contains("{f}")
+                                && w > 0
+                                && h > 0
+                                && !rgba_tmp.is_empty()
+                            {
+                                let out_p = tpl.replace("{f}", &format!("{f:04}"));
+                                let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+                                for px in rgba_tmp.as_chunks::<4>().0 {
+                                    rgb.extend_from_slice(&px[..3]);
+                                }
+                                let mut jpeg = Vec::new();
+                                let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 92);
+                                let _ = encoder.encode(
+                                    &rgb,
+                                    w as u16,
+                                    h as u16,
+                                    jpeg_encoder::ColorType::Rgb,
+                                );
+                                let _ = std::fs::write(&out_p, &jpeg);
+                            }
+                        }
+                    }
+                    RunSummary {
+                        stop: StopReason::FrameLimit,
+                        frames,
+                        cycles: machine.now.saturating_sub(start_cyc),
+                        pc: machine.ee.pc,
+                    }
                 } else {
                     machine.run_headless_with_options(run_opts)
                 };
@@ -1515,6 +1689,8 @@ mod tests {
             cpu_mode: CpuMode::Jit,
             use_vulkan: false,
             render_config: GsRenderConfig::default(),
+            presses: Vec::new(),
+            diag_last: 0,
         };
         assert!(dispatch(&ok_opts, &elf, None).is_ok());
 
