@@ -122,13 +122,14 @@ void main() {
     vec3 rgb;
     if (pc.interlaced != 0u) {
         // Interlaced FRAME mode: active field has height `src_height_px` (= out_height / 2).
-        // `odd_field == 1` carries even display scanlines (2k); `odd_field == 0` carries
-        // odd display scanlines (2k + 1) because CSR.FIELD flips at VBlank end before readout.
+        // Because the game samples CSR.FIELD before VBlank end and flips XYOFFSET by 0.5px
+        // for the upcoming field, `odd_field == 0` carries even display scanlines (2k) and
+        // `odd_field == 1` carries odd display scanlines (2k + 1).
         uint scale = max(pc.scale, 1u);
         uint src_h_1x = max(pc.src_height_px / scale, 1u);
         uint line_1x = uy / scale;
         uint sub_y = uy - line_1x * scale;
-        uint field_parity = 1u - (pc.odd_field & 1u);
+        uint field_parity = pc.odd_field & 1u;
         uint k = min(line_1x >> 1u, src_h_1x - 1u);
 
         if ((line_1x & 1u) == field_parity) {

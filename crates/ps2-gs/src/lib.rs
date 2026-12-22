@@ -556,9 +556,9 @@ impl Gs {
             let doubled = written.saturating_mul(2);
             let h_usize = h as usize;
             if doubled <= out_rgba.len() {
-                // `odd_field == true` carries even display scanlines (2k);
-                // `odd_field == false` carries odd display scanlines (2k + 1).
-                let field_parity = usize::from(!self.odd_field);
+                // `odd_field == false` carries even display scanlines (2k);
+                // `odd_field == true` carries odd display scanlines (2k + 1).
+                let field_parity = usize::from(self.odd_field);
                 for y in (0..h_usize).rev() {
                     let src = y * row_bytes;
                     let dst = (y * 2 + field_parity) * row_bytes;

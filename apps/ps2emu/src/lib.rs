@@ -1449,20 +1449,20 @@ mod tests {
         let mut rgba = vec![0u8; MAX_FRAME_BYTES];
         let (w, h, len) = readout_display(&mut machine, &mut rgba);
         assert_eq!((w, h, len), (640, 448, 640 * 448 * 4));
-        // `odd_field == false` places field row 100 on odd display scanline 201
-        // and linearly interpolates missing even scanlines 200 and 202.
-        let exact_off = (201 * 640 + 10) * 4;
+        // `odd_field == false` places field row 100 on even display scanline 200
+        // and linearly interpolates missing odd scanlines 199 and 201.
+        let exact_off = (200 * 640 + 10) * 4;
         assert_eq!(&rgba[exact_off..exact_off + 4], &[0x11, 0x22, 0x33, 0xFF]);
-        for interp_row in [200usize, 202] {
+        for interp_row in [199usize, 201] {
             let off = (interp_row * 640 + 10) * 4;
             assert_eq!(&rgba[off..off + 4], &[0x09, 0x11, 0x1A, 0xFF]);
         }
-        // `odd_field == true` places field row 100 on even display scanline 200.
+        // `odd_field == true` places field row 100 on odd display scanline 201.
         machine.gs.odd_field = true;
         let (w2, h2, len2) = readout_display(&mut machine, &mut rgba);
         assert_eq!((w2, h2, len2), (640, 448, 640 * 448 * 4));
-        let even_off = (200 * 640 + 10) * 4;
-        assert_eq!(&rgba[even_off..even_off + 4], &[0x11, 0x22, 0x33, 0xFF]);
+        let odd_off = (201 * 640 + 10) * 4;
+        assert_eq!(&rgba[odd_off..odd_off + 4], &[0x11, 0x22, 0x33, 0xFF]);
     }
 
     #[test]
