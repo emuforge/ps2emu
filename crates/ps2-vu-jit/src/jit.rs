@@ -32,6 +32,8 @@ const EXIT_LIMIT: u32 = 0;
 const EXIT_UNCOMPILED: u32 = 1;
 const EXIT_INTERP: u32 = 2;
 const EXIT_NEAR_LIMIT: u32 = 3;
+const EXIT_XGKICK: u32 = 4;
+const EXIT_EBIT_DONE: u32 = 5;
 
 /// Shared control and constant table pinned in `RBP` while running compiled VU code.
 #[repr(C, align(16))]
@@ -72,8 +74,9 @@ struct VuJitContext {
     vu_mxcsr: u32,
     vif_itop: u16,
     vif_top: u16,
+    xgkick_addr: u16,
     branch_pending: u8,
-    _pad: [u8; 3],
+    _pad: [u8; 1],
 }
 
 const OFF_LANE_MASKS: i32 = offset_of!(VuJitContext, lane_masks) as i32;
@@ -105,6 +108,7 @@ const OFF_EXIT_REASON: i32 = offset_of!(VuJitContext, exit_reason) as i32;
 const OFF_VU_MXCSR: i32 = offset_of!(VuJitContext, vu_mxcsr) as i32;
 const OFF_VIF_ITOP: i32 = offset_of!(VuJitContext, vif_itop) as i32;
 const OFF_VIF_TOP: i32 = offset_of!(VuJitContext, vif_top) as i32;
+const OFF_XGKICK_ADDR: i32 = offset_of!(VuJitContext, xgkick_addr) as i32;
 const OFF_BRANCH_PENDING: i32 = offset_of!(VuJitContext, branch_pending) as i32;
 
 type EnterFn = unsafe extern "C" fn(*mut VuJitContext, *const u8);
@@ -198,8 +202,9 @@ impl VuJit {
             vu_mxcsr: VU_MXCSR,
             vif_itop: 0,
             vif_top: 0,
+            xgkick_addr: 0,
             branch_pending: 0,
-            _pad: [0; 3],
+            _pad: [0; 1],
         });
         ctx.dispatch_ptr = dispatch.as_ptr();
 
@@ -296,6 +301,19 @@ impl VuJit {
             }
             if vu.is_completely_idle() {
                 vu.at = to;
+                break;
+            }
+
+            // Fast-path: VU0/VU1 is not running and only has <= 4 cycles of
+            // FMAC flag tail to drain (no XGKICK/FDIV/EFU active).
+            if !vu.running && !vu.e_delay && !vu.fdiv.busy && !vu.efu.busy && !vu.xgkick.active {
+                while vu.at < to && vu.fmac.is_active() {
+                    vu.fmac.tick(&mut vu.mac_flags, &mut vu.clip_flags, &mut vu.status_flags);
+                    vu.at += 1;
+                }
+                if !vu.fmac.is_active() {
+                    vu.at = to;
+                }
                 break;
             }
 
@@ -511,14 +529,18 @@ impl VuJit {
             }
 
             // Advance active VU1 XGKICK streaming for the elapsed cycles.
-            if self.unit == Unit::Vu1 && vu.xgkick.active && delta > 0 {
+            // On EXIT_XGKICK, `delta - 1` cycles elapsed before `kick()` and
+            // 1 cycle elapses on the `XGKICK` cycle itself after `kick()`.
+            let is_xgkick_exit = self.ctx.exit_reason == EXIT_XGKICK;
+            let pre_kick_cycles = if is_xgkick_exit { delta.saturating_sub(1) } else { delta };
+            if self.unit == Unit::Vu1 && vu.xgkick.active && pre_kick_cycles > 0 {
                 if let Some(sink) = path1_sink.as_mut() {
-                    let spent = vu.xgkick.stream_direct(&vu.data, delta, &mut *sink);
-                    if spent < delta && vu.xgkick.active {
+                    let spent = vu.xgkick.stream_direct(&vu.data, pre_kick_cycles, &mut *sink);
+                    if spent < pre_kick_cycles && vu.xgkick.active {
                         vu.signals.gif_path1_ready = false;
                     }
                 } else {
-                    for _ in 0..delta {
+                    for _ in 0..pre_kick_cycles {
                         if !vu.xgkick.active {
                             break;
                         }
@@ -531,6 +553,25 @@ impl VuJit {
                 EXIT_LIMIT => break,
                 EXIT_UNCOMPILED => {
                     // Loop immediately compiles the target PC and re-enters JIT.
+                }
+                EXIT_XGKICK => {
+                    if self.unit == Unit::Vu1 {
+                        vu.xgkick.kick(self.ctx.xgkick_addr);
+                        if vu.xgkick.active {
+                            if let Some(sink) = path1_sink.as_mut() {
+                                let spent = vu.xgkick.stream_direct(&vu.data, 1, &mut *sink);
+                                if spent == 0 && vu.xgkick.active {
+                                    vu.signals.gif_path1_ready = false;
+                                }
+                            } else {
+                                vu.xgkick.tick(&vu.data, vu.signals.gif_path1_ready);
+                            }
+                        }
+                    }
+                }
+                EXIT_EBIT_DONE => {
+                    vu.running = false;
+                    vu.e_delay = false;
                 }
                 EXIT_INTERP | EXIT_NEAR_LIMIT => {
                     if vu.at < to {
@@ -562,6 +603,8 @@ impl VuJit {
             [(0, UpperCtrl::default(), UpperOp::Nop, LowerOp::Nop); MAX_BLOCK_PAIRS];
         let mut count = 0usize;
         let mut ends_with_branch = false;
+        let mut ends_with_xgkick = false;
+        let mut ends_with_ebit = false;
         let mut stopped_interp = false;
 
         let mut pc = start_tpc;
@@ -575,8 +618,55 @@ impl VuJit {
             let upper = upper_opt.unwrap_or(UpperOp::Nop);
             let lower = if ctrl.i { LowerOp::Loi(lower_w) } else { decode_lower(lower_w) };
 
-            if ctrl.e || ctrl.d || ctrl.t || ctrl.m || !can_inline_upper(upper) {
+            if ctrl.d || ctrl.t || ctrl.m || !can_inline_upper(upper) {
                 stopped_interp = true;
+                break;
+            }
+            if ctrl.e {
+                // Inline E-bit pair + its delay-slot pair natively when both are inlineable.
+                if count + 2 <= MAX_BLOCK_PAIRS
+                    && !is_lower_branch(lower)
+                    && can_inline_lower(lower)
+                {
+                    let ds_pc = pc.wrapping_add(8) & mask;
+                    let ds_off = usize::from(ds_pc);
+                    let ds_lw = u32::from_le_bytes([
+                        code[ds_off],
+                        code[ds_off + 1],
+                        code[ds_off + 2],
+                        code[ds_off + 3],
+                    ]);
+                    let ds_uw = u32::from_le_bytes([
+                        code[ds_off + 4],
+                        code[ds_off + 5],
+                        code[ds_off + 6],
+                        code[ds_off + 7],
+                    ]);
+                    let (ds_ctrl, ds_uopt) = decode_upper(ds_uw);
+                    let ds_u = ds_uopt.unwrap_or(UpperOp::Nop);
+                    let ds_l = if ds_ctrl.i { LowerOp::Loi(ds_lw) } else { decode_lower(ds_lw) };
+                    if !ds_ctrl.e
+                        && !ds_ctrl.d
+                        && !ds_ctrl.t
+                        && !ds_ctrl.m
+                        && can_inline_upper(ds_u)
+                        && !is_lower_branch(ds_l)
+                        && can_inline_lower(ds_l)
+                    {
+                        pairs[count] = (pc, ctrl, upper, lower);
+                        pairs[count + 1] = (ds_pc, ds_ctrl, ds_u, ds_l);
+                        count += 2;
+                        ends_with_ebit = true;
+                        break;
+                    }
+                }
+                stopped_interp = true;
+                break;
+            }
+            if is_vu1 && matches!(lower, LowerOp::XgKick { .. }) {
+                pairs[count] = (pc, ctrl, upper, lower);
+                count += 1;
+                ends_with_xgkick = true;
                 break;
             }
             if is_lower_branch(lower) {
@@ -626,7 +716,13 @@ impl VuJit {
         self.asm.clear();
         let mut slow_exits: Vec<(Label, u16, i32)> = Vec::new();
 
-        let body_len = if ends_with_branch { count - 2 } else { count };
+        let body_len = if ends_with_branch || ends_with_ebit {
+            count - 2
+        } else if ends_with_xgkick {
+            count - 1
+        } else {
+            count
+        };
         for (idx, &(cur_pc, _ctrl, upper, lower)) in pairs.iter().enumerate().take(body_len) {
             emit_pair(
                 &mut self.asm,
@@ -640,7 +736,61 @@ impl VuJit {
             );
         }
 
-        if ends_with_branch {
+        if ends_with_ebit {
+            let e_idx = body_len;
+            let (e_pc, _e_ctrl, e_upper, e_lower) = pairs[e_idx];
+            let (ds_pc, _ds_ctrl, ds_upper, ds_lower) = pairs[e_idx + 1];
+            // Only complete E-bit + delay slot together if >= 2 cycles remain before `limit`.
+            let lbl_need_interp = self.asm.new_label();
+            slow_exits.push((lbl_need_interp, e_pc, e_idx as i32));
+            self.asm.lea_mem(Reg::Rax, Reg::R13, (e_idx + 2) as i32);
+            self.asm.cmp_rr64(Reg::Rax, Reg::R14);
+            self.asm.jcc(Cc::A, lbl_need_interp);
+
+            emit_pair(
+                &mut self.asm,
+                e_upper,
+                e_lower,
+                e_pc,
+                e_idx as i32,
+                self.data_qw_mask,
+                is_vu1,
+                &mut slow_exits,
+            );
+            emit_pair(
+                &mut self.asm,
+                ds_upper,
+                ds_lower,
+                ds_pc,
+                (e_idx + 1) as i32,
+                self.data_qw_mask,
+                is_vu1,
+                &mut slow_exits,
+            );
+            let next_pc = ds_pc.wrapping_add(8) & mask;
+            self.asm.add_ri64(Reg::R13, count as i32);
+            self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(next_pc));
+            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_EBIT_DONE);
+            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+        } else if ends_with_xgkick {
+            let x_idx = body_len;
+            let (x_pc, _x_ctrl, x_upper, x_lower) = pairs[x_idx];
+            let LowerOp::XgKick { is } = x_lower else { unreachable!() };
+            emit_upper(&mut self.asm, x_upper, x_idx as i32, None, &mut slow_exits, x_pc);
+            if is == 0 {
+                self.asm.xor_rr32(Reg::Rax, Reg::Rax);
+            } else {
+                self.asm.movzx_rm16(Reg::Rax, Reg::R12, i32::from(is) * 2);
+                self.asm.and_ri32(Reg::Rax, 0x03FF);
+                self.asm.shl_ri32(Reg::Rax, 4);
+            }
+            self.asm.mov_mr16(Reg::Rbp, OFF_XGKICK_ADDR, Reg::Rax);
+            let next_pc = x_pc.wrapping_add(8) & mask;
+            self.asm.add_ri64(Reg::R13, count as i32);
+            self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(next_pc));
+            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_XGKICK);
+            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+        } else if ends_with_branch {
             let br_idx = body_len;
             let (br_pc, _br_ctrl, br_upper, br_lower) = pairs[br_idx];
             let (ds_pc, ds_ctrl, ds_upper, ds_lower) = pairs[br_idx + 1];

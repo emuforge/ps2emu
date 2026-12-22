@@ -95,6 +95,7 @@ struct JitContext {
     mfc0_helper: *const u8,
     lane_masks: [[u32; 4]; 16],
     abs_mask: [u32; 4],
+    fixed_scales: [[u32; 4]; 6],
     tmp_qword: [u32; 4],
     cycles: u64,
     synced_cycles: u64,
@@ -122,9 +123,10 @@ struct JitContext {
     exact_limit: u8,
     cpcond0: u8,
     cop0_usable: u8,
+    ei_di_enabled: u8,
     vu0_idle: u8,
     no_stop_pc: u8,
-    _pad: [u8; 7],
+    _pad: [u8; 6],
     /// 4 KiB physical RAM page bitmap marking pages that hold compiled blocks.
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
 }
@@ -137,6 +139,7 @@ const OFF_EXIT_TRAMPOLINE: i32 = offset_of!(JitContext, exit_trampoline) as i32;
 const OFF_FPU_F_PTR: i32 = offset_of!(JitContext, fpu_f_ptr) as i32;
 const OFF_COP1_HELPER: i32 = offset_of!(JitContext, cop1_helper) as i32;
 const OFF_DIV_HELPER: i32 = offset_of!(JitContext, div_helper) as i32;
+const OFF_COP0_PTR: i32 = offset_of!(JitContext, cop0_ptr) as i32;
 const OFF_VU0_VF_PTR: i32 = offset_of!(JitContext, vu0_vf_ptr) as i32;
 const OFF_VU0_ACC_PTR: i32 = offset_of!(JitContext, vu0_acc_ptr) as i32;
 const OFF_VU0_Q_PTR: i32 = offset_of!(JitContext, vu0_q_ptr) as i32;
@@ -149,6 +152,7 @@ const OFF_IO_STORE_HELPER: i32 = offset_of!(JitContext, io_store_helper) as i32;
 const OFF_MFC0_HELPER: i32 = offset_of!(JitContext, mfc0_helper) as i32;
 const OFF_LANE_MASKS: i32 = offset_of!(JitContext, lane_masks) as i32;
 const OFF_ABS_MASK: i32 = offset_of!(JitContext, abs_mask) as i32;
+const OFF_FIXED_SCALES: i32 = offset_of!(JitContext, fixed_scales) as i32;
 const OFF_TMP_QWORD: i32 = offset_of!(JitContext, tmp_qword) as i32;
 const OFF_CYCLES: i32 = offset_of!(JitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(JitContext, limit) as i32;
@@ -174,9 +178,12 @@ const OFF_CU2_ENABLED: i32 = offset_of!(JitContext, cu2_enabled) as i32;
 const OFF_EXACT_LIMIT: i32 = offset_of!(JitContext, exact_limit) as i32;
 const OFF_CPCOND0: i32 = offset_of!(JitContext, cpcond0) as i32;
 const OFF_COP0_USABLE: i32 = offset_of!(JitContext, cop0_usable) as i32;
+const OFF_EI_DI_ENABLED: i32 = offset_of!(JitContext, ei_di_enabled) as i32;
 const OFF_VU0_IDLE: i32 = offset_of!(JitContext, vu0_idle) as i32;
 const OFF_NO_STOP_PC: i32 = offset_of!(JitContext, no_stop_pc) as i32;
 const OFF_CODE_PAGE_BITMAP: i32 = offset_of!(JitContext, code_page_bitmap) as i32;
+const OFF_COP0_STATUS: i32 = offset_of!(Cop0, status) as i32;
+const OFF_COP0_CAUSE: i32 = offset_of!(Cop0, cause) as i32;
 
 const FAST_KUSEG_RAM: u8 = 0x01;
 const FAST_UNCACHED_RAM: u8 = 0x02;
@@ -262,6 +269,14 @@ impl EeJit {
             mfc0_helper: jit_mfc0_helper as *const () as *const u8,
             lane_masks: build_vu_lane_masks(),
             abs_mask: [0x7FFF_FFFF; 4],
+            fixed_scales: [
+                [(1.0f32 / 16.0).to_bits(); 4],    // VITOF4  (op2 0x11)
+                [(1.0f32 / 4096.0).to_bits(); 4],  // VITOF12 (op2 0x12)
+                [(1.0f32 / 32768.0).to_bits(); 4], // VITOF15 (op2 0x13)
+                [16.0f32.to_bits(); 4],            // VFTOI4  (op2 0x15)
+                [4096.0f32.to_bits(); 4],          // VFTOI12 (op2 0x16)
+                [32768.0f32.to_bits(); 4],         // VFTOI15 (op2 0x17)
+            ],
             tmp_qword: [0; 4],
             cycles: 0,
             synced_cycles: 0,
@@ -289,9 +304,10 @@ impl EeJit {
             exact_limit: 0,
             cpcond0: 0,
             cop0_usable: 0,
+            ei_di_enabled: 0,
             vu0_idle: 0,
             no_stop_pc: 1,
-            _pad: [0; 7],
+            _pad: [0; 6],
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
         });
         ctx.dispatch_ptr = dispatch.as_ptr();
@@ -669,6 +685,7 @@ impl EeJit {
                 ctx.exact_limit = u8::from(exact_limit);
                 ctx.cpcond0 = u8::from(ee.cop0.cpcond0);
                 ctx.cop0_usable = u8::from(is_kernel || (ee.cop0.status & status::CU0) != 0);
+                ctx.ei_di_enabled = u8::from(ee.cop0.ei_di_enabled());
                 ctx.vu0_idle = vu0_idle;
                 ctx.no_stop_pc = u8::from(stop_pc0 == u32::MAX && stop_pc1 == u32::MAX);
             }
@@ -1514,7 +1531,8 @@ fn can_inline_non_branch(w: Word) -> bool {
                 || (w.funct() == 0x08 && matches!(w.sa(), 0x00 | 0x01 | 0x12)) // PADDW / PSUBW / PEXTLW
                 || (w.funct() == 0x28 && w.sa() == 0x12) // PEXTUW
         }
-        op::COP0 => w.rs() == 0x00, // MFC0 / MFPS / MFPC
+        op::COP0 => w.rs() == 0x00 || (w.rs() == 0x10 && matches!(w.funct(), 0x38 | 0x39)), // MFC0 / MFPS / MFPC / EI / DI
+        op::CACHE => matches!(w.rt() as u8, 0x02 | 0x06 | 0x0A | 0x0C), // BTAC no-ops
         op::COP1 => match w.rs() {
             0x00 | 0x02 | 0x04 | 0x06 => true, // MFC1 / CFC1 / MTC1 / CTC1
             0x10 => matches!(
@@ -1725,7 +1743,71 @@ fn emit_inline_insn(
         ),
         op::MMI => emit_mmi(a, w, rs, rt, rd),
         op::COP0 => {
-            // MFC0 / MFPS / MFPC (rs == 0x00).
+            if w.rs() == 0x10 && matches!(w.funct(), 0x38 | 0x39) {
+                // EI (0x38) / DI (0x39): obey Status.EDI without exiting JIT unless
+                // EI unmasks an already-pending interrupt.
+                let lbl_done = a.new_label();
+                a.test_mi8(Reg::Rbp, OFF_EI_DI_ENABLED, 1);
+                a.jcc(Cc::E, lbl_done);
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_COP0_PTR);
+                a.mov_rm32(Reg::Rax, Reg::Rdx, OFF_COP0_STATUS);
+                if w.funct() == 0x38 {
+                    a.or_ri32(Reg::Rax, status::EIE);
+                    a.mov_mr32(Reg::Rdx, OFF_COP0_STATUS, Reg::Rax);
+                    // Exit to take IRQ only if IE=1, EXL=0, ERL=0, and (Status & Cause & 0x8C00) != 0.
+                    let lbl_irq_exit = a.new_label();
+                    slow_stubs.push(SlowStub {
+                        label: lbl_irq_exit,
+                        pc: cur_pc,
+                        next_pc,
+                        next_pc_from_br_target: in_delay_slot,
+                        in_delay_slot,
+                        cycles_before,
+                        is_smc: false,
+                        post_io_exit: true,
+                        stall_limit_exit: false,
+                    });
+                    a.test_ri32(Reg::Rax, status::IE);
+                    a.jcc(Cc::E, lbl_done);
+                    a.test_ri32(Reg::Rax, status::EXL | status::ERL);
+                    a.jcc(Cc::Ne, lbl_done);
+                    a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_COP0_CAUSE);
+                    a.and_rr64(Reg::Rax, Reg::Rcx);
+                    a.test_ri32(Reg::Rax, 0x8C00);
+                    a.jcc(Cc::Ne, lbl_irq_exit);
+                } else {
+                    a.and_ri32(Reg::Rax, !status::EIE);
+                    a.mov_mr32(Reg::Rdx, OFF_COP0_STATUS, Reg::Rax);
+                }
+                a.bind(lbl_done);
+            } else {
+                // MFC0 / MFPS / MFPC (rs == 0x00).
+                let slow = a.new_label();
+                slow_stubs.push(SlowStub {
+                    label: slow,
+                    pc: cur_pc,
+                    next_pc,
+                    next_pc_from_br_target: in_delay_slot,
+                    in_delay_slot,
+                    cycles_before,
+                    is_smc: false,
+                    post_io_exit: false,
+                    stall_limit_exit: false,
+                });
+                a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
+                a.jcc(Cc::E, slow);
+                a.mov_rr64(Reg::Rdi, Reg::Rbp);
+                a.mov_ri32(Reg::Rsi, w.0);
+                a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
+                a.call_mem(Reg::Rbp, OFF_MFC0_HELPER);
+                if rt != 0 {
+                    a.movsxd(Reg::Rax, Reg::Rax);
+                    a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+                }
+            }
+        }
+        op::CACHE => {
+            // BTAC sub-ops (`0x02 | 0x06 | 0x0A | 0x0C`): no-op when COP0 usable.
             let slow = a.new_label();
             slow_stubs.push(SlowStub {
                 label: slow,
@@ -1740,14 +1822,6 @@ fn emit_inline_insn(
             });
             a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
             a.jcc(Cc::E, slow);
-            a.mov_rr64(Reg::Rdi, Reg::Rbp);
-            a.mov_ri32(Reg::Rsi, w.0);
-            a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
-            a.call_mem(Reg::Rbp, OFF_MFC0_HELPER);
-            if rt != 0 {
-                a.movsxd(Reg::Rax, Reg::Rax);
-                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
-            }
         }
         op::COP1 => {
             emit_cop1(a, w, cur_pc, next_pc, in_delay_slot, cycles_before, slow_stubs);
@@ -2742,8 +2816,7 @@ fn can_inline_cop2_sse2(word: u32) -> bool {
                     matches!(
                         op2,
                         0x00..=0x0F
-                            | 0x10
-                            | 0x14
+                            | 0x10..=0x17
                             | 0x18..=0x1E
                             | 0x20..=0x2A
                             | 0x2C..=0x31
@@ -2992,7 +3065,7 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32) {
             a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
             store_masked(a, Reg::Rcx, 0, 0x0E, Xmm::Xmm0);
         }
-        0x10 | 0x14 | 0x1D | 0x30 | 0x31 => {
+        0x10..=0x17 | 0x1D | 0x30 | 0x31 => {
             // Unary ops writing to `vf[ft]` (skip if ft == 0 or dest == 0).
             if ft == 0 || dest == 0 {
                 return;
@@ -3000,7 +3073,19 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32) {
             a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
             match op2 {
                 0x10 => a.cvtdq2ps_xx(Xmm::Xmm0, Xmm::Xmm0),
+                0x11..=0x13 => {
+                    a.cvtdq2ps_xx(Xmm::Xmm0, Xmm::Xmm0);
+                    let idx = i32::from(op2 - 0x11);
+                    a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_FIXED_SCALES + idx * 16);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
                 0x14 => a.cvttps2dq_xx(Xmm::Xmm0, Xmm::Xmm0),
+                0x15..=0x17 => {
+                    let idx = i32::from(op2 - 0x15 + 3);
+                    a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_FIXED_SCALES + idx * 16);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                    a.cvttps2dq_xx(Xmm::Xmm0, Xmm::Xmm0);
+                }
                 0x1D => {
                     a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ABS_MASK);
                     a.andps_xx(Xmm::Xmm0, Xmm::Xmm1);

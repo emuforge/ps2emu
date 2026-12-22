@@ -448,8 +448,16 @@ fn pump_gs_to_vif1(
 impl DmaPeers for MachineDmaPeers<'_> {
     fn dreq(&mut self, channel: EeChannel, now: Cycle) -> Option<bool> {
         match channel {
-            EeChannel::Vif0 => Some(self.vifs.vif0.dreq(now)),
+            EeChannel::Vif0 => {
+                if self.vifs.vif0.at < now {
+                    catch_up_vif_to(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
+                }
+                Some(self.vifs.vif0.dreq(now))
+            }
             EeChannel::Vif1 => {
+                if self.vifs.vif1.at < now {
+                    catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
+                }
                 pump_gs_to_vif1(&mut self.vifs.vif1, self.gif, self.gs, now);
                 Some(self.vifs.vif1.dreq(now))
             }
@@ -471,8 +479,16 @@ impl DmaPeers for MachineDmaPeers<'_> {
         now: Cycle,
     ) -> Option<usize> {
         match channel {
-            EeChannel::Vif0 => Some(self.vifs.vif0.transfer_qwords(dir, data, now)),
+            EeChannel::Vif0 => {
+                if self.vifs.vif0.at < now {
+                    catch_up_vif_to(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
+                }
+                Some(self.vifs.vif0.transfer_qwords(dir, data, now))
+            }
             EeChannel::Vif1 => {
+                if self.vifs.vif1.at < now {
+                    catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
+                }
                 if dir == Direction::FromPeer {
                     let mut total = 0usize;
                     while total < data.len() {
@@ -488,6 +504,15 @@ impl DmaPeers for MachineDmaPeers<'_> {
                     let mut total = 0usize;
                     while total < data.len() {
                         let q_now = now.saturating_add((total as u64) * 2);
+                        if self.vifs.vif1.at < q_now {
+                            catch_up_vif_to(
+                                &mut self.vifs.vif1,
+                                &mut self.vus.vu1,
+                                self.gif,
+                                self.gs,
+                                q_now,
+                            );
+                        }
                         let moved = self.vifs.vif1.transfer_qwords(dir, &mut data[total..], q_now);
                         total += moved;
                         if total >= data.len() || moved == 0 {
@@ -549,8 +574,18 @@ impl DmaPeers for MachineDmaPeers<'_> {
 
     fn transfer_tag_upper(&mut self, channel: EeChannel, upper: u64, now: Cycle) -> Option<bool> {
         match channel {
-            EeChannel::Vif0 => Some(self.vifs.vif0.transfer_tag_upper(upper, now)),
-            EeChannel::Vif1 => Some(self.vifs.vif1.transfer_tag_upper(upper, now)),
+            EeChannel::Vif0 => {
+                if self.vifs.vif0.at < now {
+                    catch_up_vif_to(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
+                }
+                Some(self.vifs.vif0.transfer_tag_upper(upper, now))
+            }
+            EeChannel::Vif1 => {
+                if self.vifs.vif1.at < now {
+                    catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
+                }
+                Some(self.vifs.vif1.transfer_tag_upper(upper, now))
+            }
             EeChannel::Gif => Some(self.gif.transfer_tag_upper(upper, now)),
             EeChannel::IpuFrom => Some(self.ipu.dma_from().transfer_tag_upper(upper, now)),
             EeChannel::IpuTo => Some(self.ipu.dma_to().transfer_tag_upper(upper, now)),
@@ -2221,7 +2256,7 @@ impl EeBus for BusView<'_> {
     fn fast_vu0_ptrs_mut(
         &mut self,
     ) -> Option<(&mut [[u32; 4]; 32], &mut [u32; 4], &mut u32, &mut u32)> {
-        if !self.vus.vu0.running && self.vus.vu0.is_completely_idle() {
+        if !self.vus.vu0.running && !self.vus.vu0.fdiv.busy && !self.vus.vu0.efu.busy {
             let vu0 = &mut self.vus.vu0;
             Some((&mut vu0.vf, &mut vu0.acc, &mut vu0.q, &mut vu0.i))
         } else {
@@ -2230,14 +2265,14 @@ impl EeBus for BusView<'_> {
     }
 
     fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle) {
-        if self.vus.vu0.running || !self.vus.vu0.is_completely_idle() {
+        if self.vus.vu0.running || self.vus.vu0.fdiv.busy || self.vus.vu0.efu.busy {
             self.catch_up_vu0_on_access(now);
         }
         self.vus.vu0.lqc2(ft, value, now);
     }
 
     fn sqc2(&mut self, ft: u8, now: Cycle) -> [u32; 4] {
-        if self.vus.vu0.running || !self.vus.vu0.is_completely_idle() {
+        if self.vus.vu0.running || self.vus.vu0.fdiv.busy || self.vus.vu0.efu.busy {
             self.catch_up_vu0_on_access(now);
         }
         self.vus.vu0.sqc2(ft, now)

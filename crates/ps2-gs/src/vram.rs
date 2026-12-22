@@ -511,6 +511,167 @@ pub fn write_pixel_raw(
     }
 }
 
+/// Fast paired 32-bit VRAM write for two horizontally adjacent pixels
+/// `(x, y)` and `(x + 1, y)` when `(x & 1) == 0` in `PSMCT32` / `PSMZ32`.
+#[inline(always)]
+pub fn write_ct32_pair(
+    vram: &mut [u8],
+    base_blocks: u32,
+    bw_blocks: u32,
+    psm: Psm,
+    x: u32,
+    y: u32,
+    value: u64,
+) {
+    if vram.len() < VRAM_LEN {
+        return;
+    }
+    let word = if matches!(psm, Psm::Z32) {
+        pixel_word_z32(base_blocks, bw_blocks, x, y)
+    } else {
+        pixel_word_ct32(base_blocks, bw_blocks, x, y)
+    };
+    let off = word * 4;
+    vram[off..off + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Fast quad 16-bit VRAM write for four horizontally adjacent pixels
+/// `(x..x + 4, y)` when `(x & 3) == 0` in `PSMCT16`/`PSMCT16S`/`PSMZ16`/`PSMZ16S`.
+#[inline(always)]
+pub fn write_ct16_quad(
+    vram: &mut [u8],
+    base_blocks: u32,
+    bw_blocks: u32,
+    psm: Psm,
+    x: u32,
+    y: u32,
+    value: u64,
+) {
+    if vram.len() < VRAM_LEN {
+        return;
+    }
+    let bw_b = if bw_blocks == 0 { 1 } else { bw_blocks };
+    let page = (y >> 6) * bw_b + (x >> 6);
+    let bx = ((x & 63) >> 4) as usize;
+    let by = ((y & 63) >> 3) as usize;
+    let block = match psm {
+        Psm::Ct16 => BLOCK_16[by][bx] as usize,
+        Psm::Ct16S => BLOCK_16S[by][bx] as usize,
+        Psm::Z16 => (BLOCK_16[by][bx] ^ 24) as usize,
+        _ => (BLOCK_16S[by][bx] ^ 24) as usize,
+    };
+    let lx0 = (x & 7) as usize;
+    let ly = (y & 7) as usize;
+    let col = ly >> 1;
+    let base_col = (base_blocks as usize * WORDS_PER_BLOCK)
+        + (page as usize * WORDS_PER_PAGE)
+        + (block * WORDS_PER_BLOCK)
+        + (col << 4);
+    let sub_byte = (((x & 15) >> 3) as usize) * 2;
+    let row = &COL_32[ly & 1];
+    let bytes = value.to_le_bytes();
+    for i in 0..4usize {
+        let w = (base_col + usize::from(row[lx0 + i])) & (VRAM_WORDS - 1);
+        let off = w * 4 + sub_byte;
+        vram[off] = bytes[i * 2];
+        vram[off + 1] = bytes[i * 2 + 1];
+    }
+}
+
+/// Fast 8-pixel VRAM write for eight horizontally adjacent pixels
+/// `(x..x + 8, y)` when `(x & 7) == 0` in `PSMT8`.
+#[inline(always)]
+pub fn write_ct8_oct(
+    vram: &mut [u8],
+    base_blocks: u32,
+    bw_blocks: u32,
+    x: u32,
+    y: u32,
+    value: u64,
+) {
+    if vram.len() < VRAM_LEN {
+        return;
+    }
+    let bw_b = if bw_blocks == 0 { 1 } else { bw_blocks };
+    let ppr_raw = bw_b >> 1;
+    let pages_per_row = if ppr_raw == 0 { 1 } else { ppr_raw };
+    let page = (y >> 6) * pages_per_row + (x >> 7);
+    let bx = ((x & 127) >> 4) as usize;
+    let by = ((y & 63) >> 4) as usize;
+    let block = BLOCK_32[by][bx] as usize;
+    let ly = (y & 15) as usize;
+    let col = ly >> 2;
+    let cy = ly & 3;
+    let xor = ((col ^ (cy >> 1)) & 1) << 2;
+    let sub = ((((x & 15) >> 3) as usize) << 1) | (cy >> 1);
+    let base_col = (base_blocks as usize * WORDS_PER_BLOCK)
+        + (page as usize * WORDS_PER_PAGE)
+        + (block * WORDS_PER_BLOCK)
+        + (col << 4);
+    let row = &COL_32[cy & 1];
+    let bytes = value.to_le_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        let w = (base_col + usize::from(row[i ^ xor])) & (VRAM_WORDS - 1);
+        vram[w * 4 + sub] = b;
+    }
+}
+
+/// Fast 16-pixel VRAM write for sixteen horizontally adjacent pixels
+/// `(x..x + 16, y)` when `(x & 15) == 0` in `PSMT4`.
+#[inline(always)]
+pub fn write_ct4_hex(
+    vram: &mut [u8],
+    base_blocks: u32,
+    bw_blocks: u32,
+    x: u32,
+    y: u32,
+    value: u64,
+) {
+    if vram.len() < VRAM_LEN {
+        return;
+    }
+    let bw_b = if bw_blocks == 0 { 1 } else { bw_blocks };
+    let ppr_raw = bw_b >> 1;
+    let pages_per_row = if ppr_raw == 0 { 1 } else { ppr_raw };
+    let page = (y >> 7) * pages_per_row + (x >> 7);
+    let bx = ((x & 127) >> 5) as usize;
+    let by = ((y & 127) >> 4) as usize;
+    let block = BLOCK_16[by][bx] as usize;
+    let ly = (y & 15) as usize;
+    let col = ly >> 2;
+    let cy = ly & 3;
+    let xor = ((col ^ (cy >> 1)) & 1) << 2;
+    let base_col = (base_blocks as usize * WORDS_PER_BLOCK)
+        + (page as usize * WORDS_PER_PAGE)
+        + (block * WORDS_PER_BLOCK)
+        + (col << 4);
+    let row = &COL_32[cy & 1];
+    let byte_idx0 = ((x & 31) >> 3) as usize; // 0 or 2
+    let byte_idx1 = byte_idx0 + 1; // 1 or 3
+    let hi_nib = (cy >> 1) != 0;
+    let lo_half = value as u32;
+    let hi_half = (value >> 32) as u32;
+    if hi_nib {
+        for i in 0..8usize {
+            let w = (base_col + usize::from(row[i ^ xor])) & (VRAM_WORDS - 1);
+            let off = w * 4;
+            let n0 = ((lo_half >> (i * 4)) & 0x0F) as u8;
+            let n1 = ((hi_half >> (i * 4)) & 0x0F) as u8;
+            vram[off + byte_idx0] = (vram[off + byte_idx0] & 0x0F) | (n0 << 4);
+            vram[off + byte_idx1] = (vram[off + byte_idx1] & 0x0F) | (n1 << 4);
+        }
+    } else {
+        for i in 0..8usize {
+            let w = (base_col + usize::from(row[i ^ xor])) & (VRAM_WORDS - 1);
+            let off = w * 4;
+            let n0 = ((lo_half >> (i * 4)) & 0x0F) as u8;
+            let n1 = ((hi_half >> (i * 4)) & 0x0F) as u8;
+            vram[off + byte_idx0] = (vram[off + byte_idx0] & 0xF0) | n0;
+            vram[off + byte_idx1] = (vram[off + byte_idx1] & 0xF0) | n1;
+        }
+    }
+}
+
 /// Reads a framebuffer color pixel as 32-bit RGBA8888.
 #[inline]
 #[must_use]

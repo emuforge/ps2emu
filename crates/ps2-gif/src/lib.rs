@@ -395,13 +395,40 @@ impl Gif {
         gs: &mut G,
         now: Cycle,
     ) -> usize {
+        if qwords.is_empty() {
+            return 0;
+        }
+        self.catch_up(now);
+        if self.is_paused() || self.dir_gs_to_ee {
+            self.arbiter.queue(path);
+            self.refresh_stat();
+            return 0;
+        }
         let mut consumed = 0;
-        for &qw in qwords {
-            if !self.feed_qword(path, qw, gs, now) {
-                break;
+        while consumed < qwords.len() {
+            if self.arbiter.active() != Some(path) {
+                self.arbiter.queue(path);
+                if self.arbiter.choose() != Some(path) {
+                    break;
+                }
             }
+            if self.in_tag_data && matches!(GifFormat::from_flg(self.tag_flg), GifFormat::Image) {
+                let n = (qwords.len() - consumed).min(usize::from(self.tag_nloop_rem));
+                for &qw in &qwords[consumed..consumed + n] {
+                    gs.write_image(qw as u64, now);
+                    gs.write_image((qw >> 64) as u64, now);
+                }
+                consumed += n;
+                self.tag_nloop_rem -= n as u16;
+                if self.tag_nloop_rem == 0 {
+                    self.finish_tag();
+                }
+                continue;
+            }
+            self.process_qword(qwords[consumed], gs, now);
             consumed += 1;
         }
+        self.refresh_stat();
         consumed
     }
 
@@ -410,7 +437,7 @@ impl Gif {
     /// Returns how many quadwords were sent to `gs`.
     pub fn drain_path3<G: GsInput>(&mut self, gs: &mut G, now: Cycle) -> usize {
         self.catch_up(now);
-        if self.is_paused() || self.dir_gs_to_ee {
+        if self.fifo_len == 0 || self.is_paused() || self.dir_gs_to_ee {
             self.refresh_stat();
             return 0;
         }
@@ -421,6 +448,27 @@ impl Gif {
                 if self.arbiter.choose() != Some(GifPath::Path3) {
                     break;
                 }
+            }
+            if self.in_tag_data && matches!(GifFormat::from_flg(self.tag_flg), GifFormat::Image) {
+                let n = usize::from(self.fifo_len).min(usize::from(self.tag_nloop_rem));
+                for _ in 0..n {
+                    let idx = usize::from(self.fifo_head);
+                    let lo = self.fifo_lo[idx];
+                    let hi = self.fifo_hi[idx];
+                    self.fifo_head = ((idx + 1) % PATH3_FIFO_QWORDS) as u8;
+                    gs.write_image(lo, now);
+                    gs.write_image(hi, now);
+                }
+                self.fifo_len -= n as u8;
+                drained += n;
+                self.tag_nloop_rem -= n as u16;
+                if self.tag_nloop_rem == 0 {
+                    self.finish_tag();
+                }
+                if self.arbiter.active().is_none() && self.fifo_len > 0 {
+                    self.arbiter.queue(GifPath::Path3);
+                }
+                continue;
             }
             let Some(qw) = self.pop_path3_fifo() else {
                 break;

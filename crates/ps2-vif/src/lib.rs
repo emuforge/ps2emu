@@ -1201,11 +1201,10 @@ impl Vif {
         }
 
         while self.at < to {
-            // Fast bulk path 1: MODE=0 UNPACK (unmasked or masked) with clean
-            // word/buffer alignment and non-filling STCYCL (wl > 0 && wl <= cl).
+            // Fast bulk path 1: UNPACK (any MODE 0..=3, unmasked or STMASK-masked)
+            // with clean word/buffer alignment and non-filling STCYCL (wl > 0 && wl <= cl).
             if self.phase == CmdPhase::Unpack
                 && self.actions_len == 0
-                && self.mode == 0
                 && self.unpack.buf_len == 0
                 && self.unpack.word_rem == 0
                 && self.unpack.wl > 0
@@ -1220,6 +1219,71 @@ impl Vif {
                     }
                     continue;
                 }
+            }
+
+            // Fast bulk path 1b: filling-write STCYCL (`wl == 0 || wl > cl`) while
+            // currently in a fill cycle (`is_fill_cycle()`): emit consecutive fill
+            // vectors straight into `vu_data` without touching the FIFO.
+            if self.phase == CmdPhase::Unpack
+                && self.actions_len == 0
+                && self.unpack.is_fill_cycle()
+                && vu_qw_len > 0
+            {
+                let masked = self.unpack.masked;
+                let mask = self.mask;
+                let row = self.row;
+                let col = self.col;
+                while self.at < to
+                    && self.unpack.remaining_outputs > 0
+                    && self.unpack.is_fill_cycle()
+                {
+                    let addr = self.unpack.addr_qwords;
+                    let cyc = self.unpack.cycle_idx;
+                    let idx = if vu_pow2 {
+                        usize::from(addr) & vu_qw_mask
+                    } else {
+                        usize::from(addr) % vu_qw_len
+                    };
+                    let off = idx * 16;
+                    if !masked {
+                        vu_data[off..off + 4].copy_from_slice(&row[0].to_le_bytes());
+                        vu_data[off + 4..off + 8].copy_from_slice(&row[1].to_le_bytes());
+                        vu_data[off + 8..off + 12].copy_from_slice(&row[2].to_le_bytes());
+                        vu_data[off + 12..off + 16].copy_from_slice(&row[3].to_le_bytes());
+                    } else {
+                        let c = usize::from(cyc.min(3));
+                        let m = (mask >> (c * 8)) as u8;
+                        for (lane, &r) in row.iter().enumerate() {
+                            let w = match (m >> (lane * 2)) & 3 {
+                                0 | 1 => r,
+                                2 => col[c],
+                                _ => continue,
+                            };
+                            let loff = off + lane * 4;
+                            vu_data[loff..loff + 4].copy_from_slice(&w.to_le_bytes());
+                        }
+                    }
+                    self.unpack.remaining_outputs -= 1;
+                    self.unpack.addr_qwords = (addr + 1) & 0x03FF;
+                    if self.unpack.wl == 0 {
+                        self.unpack.cycle_idx = cyc.saturating_add(1);
+                    } else {
+                        let next_cyc = cyc.wrapping_add(1);
+                        self.unpack.cycle_idx =
+                            if next_cyc >= self.unpack.wl { 0 } else { next_cyc };
+                    }
+                    self.at += 1;
+                }
+                self.num = u32::from(self.unpack.remaining_outputs);
+                if self.unpack.remaining_outputs == 0 {
+                    self.unpack.word_rem = 0;
+                    self.finish_command();
+                }
+                if self.is_reverse_fdr() || (self.stat & stat::STALL_MASK) != 0 {
+                    self.at = to;
+                    break;
+                }
+                continue;
             }
 
             // Fast bulk path 2: DIRECT / DIRECTHL PATH2 quadwords straight to GIF.
@@ -1305,8 +1369,8 @@ impl Vif {
         self.refresh_stat_flags();
     }
 
-    /// Fast inner loop for contiguous/skipping `MODE == 0` `UNPACK` formats
-    /// (both unmasked and `STMASK`-masked), writing unpacked 128-bit vectors
+    /// Fast inner loop for contiguous/skipping `UNPACK` formats (any `MODE`
+    /// `0..=3`, unmasked or `STMASK`-masked), writing unpacked 128-bit vectors
     /// straight into `vu_data`.
     fn bulk_unpack_direct(
         &mut self,
@@ -1320,9 +1384,10 @@ impl Vif {
             return false;
         };
 
+        let mode = self.mode & 3;
         let masked = self.unpack.masked;
         let mask = self.mask;
-        let row = self.row;
+        let mut row = self.row;
         let col = self.col;
         let unsigned = self.unpack.unsigned;
         let wl = self.unpack.wl;
@@ -1339,9 +1404,10 @@ impl Vif {
             vu_pow2: bool,
             addr: u16,
             val: [u32; 4],
+            mode: u32,
             masked: bool,
             mask: u32,
-            row: [u32; 4],
+            row: &mut [u32; 4],
             col: [u32; 4],
             cyc: u8,
         ) {
@@ -1351,7 +1417,7 @@ impl Vif {
                 usize::from(addr) % vu_qw_len
             };
             let off = idx * 16;
-            if !masked {
+            if !masked && mode == 0 {
                 vu_data[off..off + 4].copy_from_slice(&val[0].to_le_bytes());
                 vu_data[off + 4..off + 8].copy_from_slice(&val[1].to_le_bytes());
                 vu_data[off + 8..off + 12].copy_from_slice(&val[2].to_le_bytes());
@@ -1359,18 +1425,49 @@ impl Vif {
                 return;
             }
             let c = usize::from(cyc.min(3));
-            let m = (mask >> (c * 8)) as u8;
+            let m = if masked { (mask >> (c * 8)) as u8 } else { 0 };
             if m == 0 {
-                vu_data[off..off + 4].copy_from_slice(&val[0].to_le_bytes());
-                vu_data[off + 4..off + 8].copy_from_slice(&val[1].to_le_bytes());
-                vu_data[off + 8..off + 12].copy_from_slice(&val[2].to_le_bytes());
-                vu_data[off + 12..off + 16].copy_from_slice(&val[3].to_le_bytes());
+                let out = match mode {
+                    0 => val,
+                    1 => [
+                        val[0].wrapping_add(row[0]),
+                        val[1].wrapping_add(row[1]),
+                        val[2].wrapping_add(row[2]),
+                        val[3].wrapping_add(row[3]),
+                    ],
+                    2 => {
+                        for lane in 0..4 {
+                            row[lane] = val[lane].wrapping_add(row[lane]);
+                        }
+                        *row
+                    }
+                    _ => {
+                        *row = val;
+                        val
+                    }
+                };
+                vu_data[off..off + 4].copy_from_slice(&out[0].to_le_bytes());
+                vu_data[off + 4..off + 8].copy_from_slice(&out[1].to_le_bytes());
+                vu_data[off + 8..off + 12].copy_from_slice(&out[2].to_le_bytes());
+                vu_data[off + 12..off + 16].copy_from_slice(&out[3].to_le_bytes());
                 return;
             }
             for lane in 0..4usize {
                 let code = (m >> (lane * 2)) & 3;
                 let w = match code {
-                    0 => val[lane],
+                    0 => match mode {
+                        0 => val[lane],
+                        1 => val[lane].wrapping_add(row[lane]),
+                        2 => {
+                            let s = val[lane].wrapping_add(row[lane]);
+                            row[lane] = s;
+                            s
+                        }
+                        _ => {
+                            row[lane] = val[lane];
+                            val[lane]
+                        }
+                    },
                     1 => row[lane],
                     2 => col[c],
                     _ => continue,
@@ -1408,8 +1505,8 @@ impl Vif {
                         [ext16((w1 >> 16) as u16), ext16(w2 as u16), ext16((w2 >> 16) as u16), 0];
                     for val in [v0, v1] {
                         write_qw_maybe_masked(
-                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val, masked, mask, row,
-                            col, cyc,
+                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val, mode, masked, mask,
+                            &mut row, col, cyc,
                         );
                         let next_cyc = cyc.wrapping_add(1);
                         if next_cyc >= wl {
@@ -1422,6 +1519,7 @@ impl Vif {
                     }
                 }
                 let vecs = (max_pairs * 2) as u16;
+                self.row = row;
                 self.unpack.addr_qwords = addr;
                 self.unpack.cycle_idx = cyc;
                 self.unpack.remaining_outputs -= vecs;
@@ -1457,8 +1555,8 @@ impl Vif {
                     ];
                     for val in vecs {
                         write_qw_maybe_masked(
-                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val, masked, mask, row,
-                            col, cyc,
+                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val, mode, masked, mask,
+                            &mut row, col, cyc,
                         );
                         let next_cyc = cyc.wrapping_add(1);
                         if next_cyc >= wl {
@@ -1471,6 +1569,7 @@ impl Vif {
                     }
                 }
                 let vecs = (max_quads * 4) as u16;
+                self.row = row;
                 self.unpack.addr_qwords = addr;
                 self.unpack.cycle_idx = cyc;
                 self.unpack.remaining_outputs -= vecs;
@@ -1533,8 +1632,8 @@ impl Vif {
                     };
                     for val in pair {
                         write_qw_maybe_masked(
-                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val, masked, mask, row,
-                            col, cyc,
+                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val, mode, masked, mask,
+                            &mut row, col, cyc,
                         );
                         let next_cyc = cyc.wrapping_add(1);
                         if next_cyc >= wl {
@@ -1547,6 +1646,7 @@ impl Vif {
                     }
                 }
                 let vecs = (max_words * 2) as u16;
+                self.row = row;
                 self.unpack.addr_qwords = addr;
                 self.unpack.cycle_idx = cyc;
                 self.unpack.remaining_outputs -= vecs;
@@ -1574,8 +1674,8 @@ impl Vif {
                     for byte in b {
                         let v = ext8(byte);
                         write_qw_maybe_masked(
-                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, [v; 4], masked, mask,
-                            row, col, cyc,
+                            vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, [v; 4], mode, masked,
+                            mask, &mut row, col, cyc,
                         );
                         let next_cyc = cyc.wrapping_add(1);
                         if next_cyc >= wl {
@@ -1588,6 +1688,7 @@ impl Vif {
                     }
                 }
                 let vecs = (max_words * 4) as u16;
+                self.row = row;
                 self.unpack.addr_qwords = addr;
                 self.unpack.cycle_idx = cyc;
                 self.unpack.remaining_outputs -= vecs;
@@ -1682,7 +1783,8 @@ impl Vif {
             };
 
             write_qw_maybe_masked(
-                vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val, masked, mask, row, col, cyc,
+                vu_data, vu_qw_len, vu_qw_mask, vu_pow2, addr, val, mode, masked, mask, &mut row,
+                col, cyc,
             );
             let next_cyc = cyc.wrapping_add(1);
             if next_cyc >= wl {
@@ -1695,6 +1797,7 @@ impl Vif {
         }
 
         let words_used = (max_vecs * words_per_vec) as u16;
+        self.row = row;
         self.unpack.addr_qwords = addr;
         self.unpack.cycle_idx = cyc;
         self.unpack.remaining_outputs -= max_vecs as u16;
