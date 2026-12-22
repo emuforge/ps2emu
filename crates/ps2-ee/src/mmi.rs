@@ -85,14 +85,29 @@ const fn sat_i32_to_i16(v: i32) -> u16 {
     }
 }
 
-impl Ee {
-    /// Reads the full 128-bit value of GPR `idx` (`$zero` is always zero).
+/// Borrowed subset of EE register state accessed by `op == 0x1C` (`MMI`)
+/// instructions, shared by both the exact interpreter and `ps2-ee-jit`.
+pub struct MmiRegs<'a> {
+    /// 32 general-purpose 128-bit registers (`gpr[0]` is hardwired zero).
+    pub gpr: &'a mut [Reg128; 32],
+    /// Primary 64-bit `HI` accumulator.
+    pub hi: u64,
+    /// Primary 64-bit `LO` accumulator.
+    pub lo: u64,
+    /// Secondary 64-bit `HI1` accumulator.
+    pub hi1: u64,
+    /// Secondary 64-bit `LO1` accumulator.
+    pub lo1: u64,
+    /// Funnel shift amount (`SA`, byte count `0..=15`).
+    pub sa: u32,
+}
+
+impl MmiRegs<'_> {
     #[inline]
-    pub(crate) const fn gpr128(&self, idx: usize) -> Reg128 {
+    const fn gpr128(&self, idx: usize) -> Reg128 {
         if idx == 0 { Reg128::ZERO } else { self.gpr[idx] }
     }
 
-    /// Writes a full 128-bit `Reg128` to GPR `idx` (writes to `$zero` ignored).
     #[inline]
     const fn set_gpr128(&mut self, idx: usize, val: Reg128) {
         if idx != 0 {
@@ -100,20 +115,31 @@ impl Ee {
         }
     }
 
-    /// Executes an `op == 0x1C` (`MMI`) instruction word (TX79 Rev. 2.0,
-    /// Appendix B).
-    pub(crate) fn exec_mmi(&mut self, word: Word, pc: u32, in_delay_slot: bool) {
-        let Some(mmi) = decode_mmi(word) else {
-            self.raise_level1(
-                pc,
-                in_delay_slot,
-                ExcCode::ReservedInstruction,
-                Level1Kind::General,
-                None,
-            );
-            return;
-        };
+    #[inline]
+    const fn gpr_u64(&self, idx: usize) -> u64 {
+        if idx == 0 { 0 } else { self.gpr[idx].lo }
+    }
 
+    #[inline]
+    const fn gpr_u32(&self, idx: usize) -> u32 {
+        self.gpr_u64(idx) as u32
+    }
+
+    #[inline]
+    const fn gpr_i32(&self, idx: usize) -> i32 {
+        self.gpr_u32(idx) as i32
+    }
+
+    #[inline]
+    const fn set_gpr_u64(&mut self, idx: usize, val: u64) {
+        if idx != 0 {
+            self.gpr[idx].lo = val;
+        }
+    }
+
+    /// Executes an already-decoded [`MmiOp`] against this register state.
+    /// Returns `false` if the `sa` sub-encoding is reserved (`PMFHL`/`PMTHL`).
+    pub fn exec_decoded(&mut self, mmi: MmiOp, word: Word) -> bool {
         let rs = word.rs();
         let rt = word.rt();
         let rd = word.rd();
@@ -258,15 +284,7 @@ impl Ee {
                     ]);
                     self.set_gpr128(rd, out);
                 }
-                _ => {
-                    self.raise_level1(
-                        pc,
-                        in_delay_slot,
-                        ExcCode::ReservedInstruction,
-                        Level1Kind::General,
-                        None,
-                    );
-                }
+                _ => return false,
             },
             MmiOp::Pmthl => {
                 if sa == 0 {
@@ -276,13 +294,7 @@ impl Ee {
                     self.lo1 = (self.lo1 & 0xFFFF_FFFF_0000_0000) | u64::from(w[2]);
                     self.hi1 = (self.hi1 & 0xFFFF_FFFF_0000_0000) | u64::from(w[3]);
                 } else {
-                    self.raise_level1(
-                        pc,
-                        in_delay_slot,
-                        ExcCode::ReservedInstruction,
-                        Level1Kind::General,
-                        None,
-                    );
+                    return false;
                 }
             }
 
@@ -950,5 +962,51 @@ impl Ee {
                 self.set_gpr128(rd, Reg128::from_u32s([w[0], w[2], w[1], w[3]]));
             }
         }
+        true
+    }
+}
+
+impl Ee {
+    /// Reads the full 128-bit value of GPR `idx` (`$zero` is always zero).
+    #[inline]
+    pub(crate) const fn gpr128(&self, idx: usize) -> Reg128 {
+        if idx == 0 { Reg128::ZERO } else { self.gpr[idx] }
+    }
+
+    /// Executes an `op == 0x1C` (`MMI`) instruction word (TX79 Rev. 2.0,
+    /// Appendix B).
+    pub(crate) fn exec_mmi(&mut self, word: Word, pc: u32, in_delay_slot: bool) {
+        let Some(mmi) = decode_mmi(word) else {
+            self.raise_level1(
+                pc,
+                in_delay_slot,
+                ExcCode::ReservedInstruction,
+                Level1Kind::General,
+                None,
+            );
+            return;
+        };
+        let mut regs = MmiRegs {
+            gpr: &mut self.gpr,
+            hi: self.hi,
+            lo: self.lo,
+            hi1: self.hi1,
+            lo1: self.lo1,
+            sa: self.sa,
+        };
+        if !regs.exec_decoded(mmi, word) {
+            self.raise_level1(
+                pc,
+                in_delay_slot,
+                ExcCode::ReservedInstruction,
+                Level1Kind::General,
+                None,
+            );
+            return;
+        }
+        self.hi = regs.hi;
+        self.lo = regs.lo;
+        self.hi1 = regs.hi1;
+        self.lo1 = regs.lo1;
     }
 }

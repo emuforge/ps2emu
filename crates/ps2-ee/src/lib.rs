@@ -23,7 +23,7 @@ pub mod cop0;
 pub mod cop1;
 pub mod decode;
 mod exec;
-mod mmi;
+pub mod mmi;
 pub mod reg;
 
 use forge_state::{StateIo, state_struct};

@@ -783,6 +783,12 @@ impl Asm {
         self.modrm_reg(dst.lo(), src.lo());
     }
 
+    pub fn div_r64(&mut self, divisor: Reg) {
+        self.rex(true, 0, 0, divisor.hi());
+        self.emit(0xF7);
+        self.modrm_reg(6, divisor.lo());
+    }
+
     // --- Shifts ---
 
     pub fn shl_ri32(&mut self, dst: Reg, imm: u8) {

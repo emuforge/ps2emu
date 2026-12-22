@@ -12,8 +12,10 @@ use core::mem::offset_of;
 
 use forge_jit_memory::CodeMemory;
 use ps2_ee::Ee;
+use ps2_ee::cache::Caches;
 use ps2_ee::cop0::{AccessKind, Cop0, Privilege, Translation, status};
-use ps2_ee::decode::{Word, op, regimm, special};
+use ps2_ee::decode::{Word, decode_mmi, op, regimm, special};
+use ps2_ee::mmi::MmiRegs;
 use ps2_ee::reg::Reg128;
 use ps2_types::Cycle;
 use ps2_types::bus::EeBus;
@@ -83,6 +85,7 @@ struct JitContext {
     div_helper: *const u8,
     bus_ptr: *mut (),
     cop0_ptr: *mut Cop0,
+    caches_ptr: *mut Caches,
     vu0_vf_ptr: *mut [u32; 4],
     vu0_acc_ptr: *mut [u32; 4],
     vu0_q_ptr: *mut u32,
@@ -95,6 +98,8 @@ struct JitContext {
     io_load_helper: *const u8,
     io_store_helper: *const u8,
     mfc0_helper: *const u8,
+    mmi_helper: *const u8,
+    cache_helper: *const u8,
     lane_masks: [[u32; 4]; 16],
     abs_mask: [u32; 4],
     exp_mask: [u32; 4],
@@ -162,6 +167,8 @@ const OFF_SQC2_HELPER: i32 = offset_of!(JitContext, sqc2_helper) as i32;
 const OFF_IO_LOAD_HELPER: i32 = offset_of!(JitContext, io_load_helper) as i32;
 const OFF_IO_STORE_HELPER: i32 = offset_of!(JitContext, io_store_helper) as i32;
 const OFF_MFC0_HELPER: i32 = offset_of!(JitContext, mfc0_helper) as i32;
+const OFF_MMI_HELPER: i32 = offset_of!(JitContext, mmi_helper) as i32;
+const OFF_CACHE_HELPER: i32 = offset_of!(JitContext, cache_helper) as i32;
 const OFF_LANE_MASKS: i32 = offset_of!(JitContext, lane_masks) as i32;
 const OFF_ABS_MASK: i32 = offset_of!(JitContext, abs_mask) as i32;
 const OFF_EXP_MASK: i32 = offset_of!(JitContext, exp_mask) as i32;
@@ -272,6 +279,7 @@ impl EeJit {
             div_helper: jit_div_helper as *const () as *const u8,
             bus_ptr: core::ptr::null_mut(),
             cop0_ptr: core::ptr::null_mut(),
+            caches_ptr: core::ptr::null_mut(),
             vu0_vf_ptr: core::ptr::null_mut(),
             vu0_acc_ptr: core::ptr::null_mut(),
             vu0_q_ptr: core::ptr::null_mut(),
@@ -284,6 +292,8 @@ impl EeJit {
             io_load_helper: core::ptr::null(),
             io_store_helper: core::ptr::null(),
             mfc0_helper: jit_mfc0_helper as *const () as *const u8,
+            mmi_helper: jit_mmi_helper as *const () as *const u8,
+            cache_helper: jit_cache_helper as *const () as *const u8,
             lane_masks: build_vu_lane_masks(),
             abs_mask: [0x7FFF_FFFF; 4],
             exp_mask: [0x7F80_0000; 4],
@@ -687,6 +697,7 @@ impl EeJit {
                 ctx.fpu_f_ptr = ee.cop1.fpr.as_mut_ptr();
                 ctx.bus_ptr = (bus as *mut B).cast::<()>();
                 ctx.cop0_ptr = (&mut ee.cop0) as *mut Cop0;
+                ctx.caches_ptr = (&mut ee.caches) as *mut Caches;
                 ctx.vu0_vf_ptr = vu0_vf_ptr;
                 ctx.vu0_acc_ptr = vu0_acc_ptr;
                 ctx.vu0_q_ptr = vu0_q_ptr;
@@ -1026,6 +1037,7 @@ impl EeJit {
                 &mut self.asm,
                 &loop_info,
                 block_len as u32,
+                start_pc,
                 start_pc.wrapping_add((block_len * 4) as u32),
                 lbl_loop_top,
             );
@@ -1056,6 +1068,8 @@ impl EeJit {
             let ds_pc = br_pc.wrapping_add(4);
             let br_word = Word(words[br_idx]);
             let ds_word = Word(words[br_idx + 1]);
+            let poll_loop_cycles =
+                analyze_idempotent_poll_loop(ram, phys_start, start_pc, br_word, br_pc, ds_pc);
             emit_branch_and_delay(
                 &mut self.asm,
                 br_word,
@@ -1065,6 +1079,7 @@ impl EeJit {
                 br_idx as i32,
                 start_pc,
                 lbl_loop_top,
+                poll_loop_cycles,
                 &mut slow_stubs,
                 &mut cold_mem_stubs,
             );
@@ -1202,6 +1217,285 @@ struct ColdMemStub {
     is_store: bool,
 }
 
+/// Detects a small (<= 16 insns) single-page idempotent RAM-polling loop
+/// `[rel_target ..= ds_pc]` ending in a non-linking conditional backward branch
+/// to `rel_target <= start_pc`.
+///
+/// Soundness: every register written in the loop is either unconditionally
+/// overwritten before any read on every iteration, or only written in the delay
+/// slot and overwritten before first read at the top of the next iteration; any
+/// store targets an invariant `$sp` stack slot not skipped by forward branches
+/// and never read before being stored in the same iteration; and every `LW`/`LWU`
+/// is statically provably in main RAM (`$sp` or `LUI < 0x0200`) so a hardware
+/// timer polling loop (`0x1000_0000`) can never be misclassified.
+///
+/// Returns `Some(iter_cycles)` (the straight-line cycle count of one iteration)
+/// when safe to fast-forward `R13` in multiples of `iter_cycles` up to `R14`.
+fn analyze_idempotent_poll_loop(
+    ram: &[u8],
+    phys_start: u32,
+    start_pc: u32,
+    br: Word,
+    br_pc: u32,
+    ds_pc: u32,
+) -> Option<u32> {
+    // Only non-likely, non-linking conditional relative branches.
+    let is_cond_br = match br.op() {
+        op::BEQ | op::BNE | op::BLEZ | op::BGTZ => true,
+        op::REGIMM => matches!(br.rt(), regimm::BLTZ | regimm::BGEZ),
+        _ => false,
+    };
+    if !is_cond_br {
+        return None;
+    }
+    let rel_target = ds_pc.wrapping_add((br.simm() as u32) << 2);
+    if rel_target > start_pc {
+        return None;
+    }
+    let back_bytes = start_pc.wrapping_sub(rel_target);
+    let total_bytes = ds_pc.wrapping_sub(rel_target).checked_add(4)?;
+    let n_insns = (total_bytes / 4) as usize;
+    if !(2..=16).contains(&n_insns) {
+        return None;
+    }
+    // Must stay inside the same 4 KiB physical page as `phys_start`.
+    let page_base = (phys_start as usize) & !0x0FFF;
+    let phys_rel = (phys_start as usize).checked_sub(back_bytes as usize)?;
+    if phys_rel < page_base || phys_rel + (total_bytes as usize) > page_base + 0x1000 {
+        return None;
+    }
+    if phys_rel + (total_bytes as usize) > ram.len() {
+        return None;
+    }
+
+    let mut insns = [Word(0); 16];
+    for (i, slot) in insns.iter_mut().enumerate().take(n_insns) {
+        let off = phys_rel + i * 4;
+        *slot = Word(u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]));
+    }
+
+    // Pass 1: classify every instruction, collect written regs, forward branch targets,
+    // and check that all instructions are pure ALU / RAM loads / `$sp` stores / fwd branches.
+    let mut written_regs = 0u32;
+    let mut max_fwd_target_idx = 0usize;
+    let mut any_store = false;
+    let mut sp_store_indices: [(usize, i32); 4] = [(0, 0); 4];
+    let mut sp_store_count = 0usize;
+
+    for (i, &w) in insns.iter().enumerate().take(n_insns) {
+        if i == n_insns - 2 {
+            // The final backward branch itself (already validated above).
+            continue;
+        }
+        if w.0 == 0 || w.op() == op::PREF {
+            continue;
+        }
+        let opc = w.op();
+        match opc {
+            op::LUI => {
+                if w.rt() != 0 {
+                    written_regs |= 1u32 << w.rt();
+                }
+            }
+            op::ADDIU | op::ORI | op::ANDI | op::XORI | op::SLTI | op::SLTIU => {
+                if w.rt() != 0 {
+                    written_regs |= 1u32 << w.rt();
+                }
+            }
+            op::SPECIAL => {
+                let ok = matches!(
+                    w.funct(),
+                    special::SLL
+                        | special::SRL
+                        | special::SRA
+                        | special::SLLV
+                        | special::SRLV
+                        | special::SRAV
+                        | special::MOVZ
+                        | special::MOVN
+                        | special::ADD
+                        | special::ADDU
+                        | special::SUB
+                        | special::SUBU
+                        | special::AND
+                        | special::OR
+                        | special::XOR
+                        | special::NOR
+                        | special::SLT
+                        | special::SLTU
+                );
+                if !ok {
+                    return None;
+                }
+                if w.rd() != 0 {
+                    written_regs |= 1u32 << w.rd();
+                }
+            }
+            op::LB | op::LBU | op::LH | op::LHU | op::LW | op::LWU | op::LD => {
+                if w.rt() != 0 {
+                    written_regs |= 1u32 << w.rt();
+                }
+            }
+            op::SB | op::SH | op::SW | op::SD => {
+                // Only allow invariant `$sp` stack spill slots; reject delay-slot stores.
+                if i == n_insns - 1 || w.rs() != 29 || sp_store_count >= sp_store_indices.len() {
+                    return None;
+                }
+                any_store = true;
+                sp_store_indices[sp_store_count] = (i, w.simm());
+                sp_store_count += 1;
+            }
+            op::BEQ | op::BNE | op::BLEZ | op::BGTZ | op::REGIMM => {
+                if i == n_insns - 1 {
+                    return None;
+                }
+                if opc == op::REGIMM && !matches!(w.rt(), regimm::BLTZ | regimm::BGEZ) {
+                    return None;
+                }
+                let f_ds_pc = rel_target.wrapping_add(((i + 1) * 4) as u32);
+                let f_target = f_ds_pc.wrapping_add((w.simm() as u32) << 2);
+                if f_target <= f_ds_pc || f_target > br_pc {
+                    return None;
+                }
+                let tidx = ((f_target.wrapping_sub(rel_target)) / 4) as usize;
+                max_fwd_target_idx = max_fwd_target_idx.max(tidx);
+            }
+            _ => return None,
+        }
+    }
+
+    if any_store {
+        // `$sp` (r29) must be loop-invariant, and no `$sp` store may be skipped by a fwd branch.
+        if (written_regs & (1u32 << 29)) != 0 {
+            return None;
+        }
+        for &(s_idx, _) in &sp_store_indices[..sp_store_count] {
+            if s_idx < max_fwd_target_idx {
+                return None;
+            }
+        }
+    }
+
+    // Pass 2: verify every read of any `written_reg` occurs strictly AFTER it was
+    // unconditionally defined in this iteration (before any forward branch), AND
+    // every `LW`/`LWU` is provably in main RAM (`$sp` or `LUI < 0x0200`) so we
+    // never fast-forward a hardware timer poll (`0x1000_0000`), AND every `$sp` load
+    // matches a prior `$sp` store in the same iteration.
+    let mut uncond_def = 0u32;
+    let mut known_ram_base = 1u32 << 29; // `$sp` is stack in RAM
+    let mut seen_branch = false;
+    let mut sp_stored_offsets = [i32::MIN; 4];
+    let mut sp_stored_len = 0usize;
+
+    let check_read = |reg: usize, written: u32, def: u32| -> bool {
+        if reg == 0 {
+            return true;
+        }
+        let bit = 1u32 << reg;
+        (written & bit) == 0 || (def & bit) != 0
+    };
+
+    for &w in &insns[..n_insns] {
+        if w.0 == 0 || w.op() == op::PREF {
+            continue;
+        }
+        let opc = w.op();
+        let in_uncond_prefix = !seen_branch;
+        match opc {
+            op::LUI => {
+                let rt = w.rt();
+                if rt != 0 {
+                    if in_uncond_prefix {
+                        uncond_def |= 1u32 << rt;
+                    }
+                    let imm = w.imm();
+                    if (imm & 0x1FFF) < 0x0200 {
+                        known_ram_base |= 1u32 << rt;
+                    } else {
+                        known_ram_base &= !(1u32 << rt);
+                    }
+                }
+            }
+            op::ADDIU | op::ORI | op::ANDI | op::XORI | op::SLTI | op::SLTIU => {
+                if !check_read(w.rs(), written_regs, uncond_def) {
+                    return None;
+                }
+                let rt = w.rt();
+                if rt != 0 {
+                    if in_uncond_prefix {
+                        uncond_def |= 1u32 << rt;
+                    }
+                    if opc == op::ADDIU && (known_ram_base & (1u32 << w.rs())) != 0 {
+                        known_ram_base |= 1u32 << rt;
+                    } else {
+                        known_ram_base &= !(1u32 << rt);
+                    }
+                }
+            }
+            op::SPECIAL => {
+                let reads_rs = !matches!(w.funct(), special::SLL | special::SRL | special::SRA);
+                if reads_rs && !check_read(w.rs(), written_regs, uncond_def) {
+                    return None;
+                }
+                if !check_read(w.rt(), written_regs, uncond_def) {
+                    return None;
+                }
+                let rd = w.rd();
+                if rd != 0 {
+                    if in_uncond_prefix {
+                        uncond_def |= 1u32 << rd;
+                    }
+                    known_ram_base &= !(1u32 << rd);
+                }
+            }
+            op::LB | op::LBU | op::LH | op::LHU | op::LW | op::LWU | op::LD => {
+                if !check_read(w.rs(), written_regs, uncond_def) {
+                    return None;
+                }
+                // Guard against hardware timer polling (`fast_read32_io` only fires on LW/LWU).
+                if matches!(opc, op::LW | op::LWU) && (known_ram_base & (1u32 << w.rs())) == 0 {
+                    return None;
+                }
+                if any_store
+                    && w.rs() == 29
+                    && !sp_stored_offsets[..sp_stored_len].contains(&w.simm())
+                {
+                    return None;
+                }
+                let rt = w.rt();
+                if rt != 0 {
+                    if in_uncond_prefix {
+                        uncond_def |= 1u32 << rt;
+                    }
+                    known_ram_base &= !(1u32 << rt);
+                }
+            }
+            op::SB | op::SH | op::SW | op::SD => {
+                if !check_read(w.rs(), written_regs, uncond_def)
+                    || !check_read(w.rt(), written_regs, uncond_def)
+                {
+                    return None;
+                }
+                sp_stored_offsets[sp_stored_len] = w.simm();
+                sp_stored_len += 1;
+            }
+            op::BEQ | op::BNE | op::BLEZ | op::BGTZ | op::REGIMM => {
+                if !check_read(w.rs(), written_regs, uncond_def) {
+                    return None;
+                }
+                if matches!(opc, op::BEQ | op::BNE) && !check_read(w.rt(), written_regs, uncond_def)
+                {
+                    return None;
+                }
+                seen_branch = true;
+            }
+            _ => return None,
+        }
+    }
+
+    Some(n_insns as u32)
+}
+
 struct CountdownLoop {
     ctr: usize,
     /// `(reg_idx, net_delta, is_32bit_addiu)` for all modified registers (`reg_idx != ctr`).
@@ -1274,15 +1568,20 @@ fn analyze_countdown_loop(body: &[u32], br: Word, start_pc: u32) -> Option<Count
 }
 
 /// Emits an O(1) fast-forward preamble for a validated [`CountdownLoop`],
-/// falling through to `lbl_loop_top` whenever `c0` is out of range, a stop PC
-/// is active, or the loop exceeds the remaining slice cycle budget.
+/// advancing either the entire loop (`c0 * block_len <= r14 - r13`) or the
+/// maximum whole number of iterations that fits inside `r14 - r13`.
 fn emit_countdown_fast_forward(
     a: &mut Asm,
     info: &CountdownLoop,
     block_len: u32,
+    start_pc: u32,
     fallthrough: u32,
     lbl_loop_top: Label,
 ) {
+    let lbl_partial = a.new_label();
+    let lbl_apply_updates = a.new_label();
+    let lbl_exit_partial = a.new_label();
+
     a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
     a.jcc(Cc::E, lbl_loop_top);
     a.cmp_rr64(Reg::R14, Reg::R13);
@@ -1293,18 +1592,38 @@ fn emit_countdown_fast_forward(
     a.cmp_ri64(Reg::Rax, 0x1000_0000);
     a.jcc(Cc::G, lbl_loop_top);
 
-    // rdx = c0 * block_len; rcx = r14 - r13; if rdx > rcx -> normal loop.
+    // rdx = c0 * block_len; rcx = r14 - r13; if rdx > rcx -> partial fast-forward.
     a.mov_rr64(Reg::Rdx, Reg::Rax);
     a.mov_ri32(Reg::Rcx, block_len);
     a.imul_rr64(Reg::Rdx, Reg::Rcx);
     a.mov_rr64(Reg::Rcx, Reg::R14);
     a.sub_rr64(Reg::Rcx, Reg::R13);
     a.cmp_rr64(Reg::Rdx, Reg::Rcx);
-    a.jcc(Cc::A, lbl_loop_top);
+    a.jcc(Cc::A, lbl_partial);
 
-    // Commit O(1) cycle advance and register deltas, then chain straight to `fallthrough`.
+    // Full completion: Rax = c0, Rdx = c0 * block_len, gpr[ctr] = 0.
     a.add_rr64(Reg::R13, Reg::Rdx);
     a.mov_mi64_sext32(Reg::Rbx, gpr_lo(info.ctr), 0);
+    a.jmp(lbl_apply_updates);
+
+    // Partial completion: iters = (r14 - r13) / block_len. If 0, fall through to loop body.
+    a.bind(lbl_partial);
+    a.mov_rr64(Reg::Rsi, Reg::Rax); // save c0
+    a.mov_rr64(Reg::Rax, Reg::Rcx); // rem = r14 - r13
+    a.xor_rr32(Reg::Rdx, Reg::Rdx);
+    a.mov_ri32(Reg::Rcx, block_len);
+    a.div_r64(Reg::Rcx); // Rax = iters (< c0), Rdx = rem % block_len
+    a.test_rr64(Reg::Rax, Reg::Rax);
+    a.jcc(Cc::E, lbl_loop_top);
+    // R13 += iters * block_len; gpr[ctr] = c0 - iters (> 0).
+    a.mov_rr64(Reg::Rdx, Reg::Rax);
+    a.imul_rr64(Reg::Rdx, Reg::Rcx);
+    a.add_rr64(Reg::R13, Reg::Rdx);
+    a.sub_rr64(Reg::Rsi, Reg::Rax);
+    a.mov_mr64(Reg::Rbx, gpr_lo(info.ctr), Reg::Rsi);
+
+    // Shared register update epilogue (`Rax` = iterations advanced).
+    a.bind(lbl_apply_updates);
     for &(r, d, is_32) in &info.updates {
         if is_32 {
             a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(r));
@@ -1323,7 +1642,13 @@ fn emit_countdown_fast_forward(
             a.mov_mr64(Reg::Rbx, gpr_lo(r), Reg::Rdx);
         }
     }
+    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(info.ctr));
+    a.test_rr64(Reg::Rax, Reg::Rax);
+    a.jcc(Cc::Ne, lbl_exit_partial);
     emit_chain_dispatch_const(a, fallthrough);
+
+    a.bind(lbl_exit_partial);
+    emit_chain_dispatch_const(a, start_pc);
 }
 
 /// Translates a fetch PC to a physical offset inside 32 MiB EE Main RAM.
@@ -1623,18 +1948,15 @@ fn can_inline_non_branch(w: Word) -> bool {
                 | special::MFSA
                 | special::MTSA
         ),
-        op::MMI => {
-            // Inline hot MMI: MADD/MADDU/MADD1/MADDU1, MFHI1/MTHI1/MFLO1/MTLO1,
-            // MULT1/MULTU1/DIV1/DIVU1, POR/PNOR/PAND/PXOR, PADDW/PSUBW,
-            // PEXTLW/PEXTUW, PCPYLD/PCPYUD.
-            matches!(w.funct(), 0x00 | 0x01 | 0x10..=0x13 | 0x18..=0x1B | 0x20 | 0x21)
-                || (w.funct() == 0x29 && matches!(w.sa(), 0x0E | 0x12 | 0x13)) // PCPYUD / POR / PNOR
-                || (w.funct() == 0x09 && matches!(w.sa(), 0x0E | 0x12 | 0x13)) // PCPYLD / PAND / PXOR
-                || (w.funct() == 0x08 && matches!(w.sa(), 0x00 | 0x01 | 0x12)) // PADDW / PSUBW / PEXTLW
-                || (w.funct() == 0x28 && w.sa() == 0x12) // PEXTUW
-        }
+        op::REGIMM => matches!(w.rt(), regimm::MTSAB | regimm::MTSAH),
+        op::MMI => match decode_mmi(w) {
+            Some(ps2_ee::decode::MmiOp::Pmfhl) => w.sa() <= 4,
+            Some(ps2_ee::decode::MmiOp::Pmthl) => w.sa() == 0,
+            Some(_) => true,
+            None => false,
+        },
         op::COP0 => w.rs() == 0x00 || (w.rs() == 0x10 && matches!(w.funct(), 0x38 | 0x39)), // MFC0 / MFPS / MFPC / EI / DI
-        op::CACHE => matches!(w.rt() as u8, 0x02 | 0x06 | 0x0A | 0x0C), // BTAC no-ops
+        op::CACHE => (w.rt() as u8) != 0x0E, // All BTAC, I-Cache (except IFL), and D-Cache ops
         op::COP1 => match w.rs() {
             0x00 | 0x02 | 0x04 | 0x06 => true, // MFC1 / CFC1 / MTC1 / CTC1
             0x10 => matches!(
@@ -1843,6 +2165,28 @@ fn emit_inline_insn(
             cycles_before,
             slow_stubs,
         ),
+        op::REGIMM => {
+            // MTSAB (0x18): SA = (GPR[rs][3..0] ^ imm[3..0])
+            // MTSAH (0x19): SA = ((GPR[rs][2..0] ^ imm[2..0]) * 2)
+            if rs == 0 {
+                let imm = u32::from(w.imm());
+                let sa = if rt == regimm::MTSAB { imm & 0x0F } else { (imm & 0x07) * 2 };
+                a.mov_mi32(Reg::Rbp, OFF_SA, sa);
+            } else {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                let imm = i32::from(w.imm());
+                if imm != 0 {
+                    a.xor_ri64(Reg::Rax, imm);
+                }
+                if rt == regimm::MTSAB {
+                    a.and_ri32(Reg::Rax, 0x0F);
+                } else {
+                    a.and_ri32(Reg::Rax, 0x07);
+                    a.shl_ri32(Reg::Rax, 1);
+                }
+                a.mov_mr32(Reg::Rbp, OFF_SA, Reg::Rax);
+            }
+        }
         op::MMI => emit_mmi(a, w, rs, rt, rd),
         op::COP0 => {
             if w.rs() == 0x10 && matches!(w.funct(), 0x38 | 0x39) {
@@ -1909,7 +2253,6 @@ fn emit_inline_insn(
             }
         }
         op::CACHE => {
-            // BTAC sub-ops (`0x02 | 0x06 | 0x0A | 0x0C`): no-op when COP0 usable.
             let slow = a.new_label();
             slow_stubs.push(SlowStub {
                 label: slow,
@@ -1924,6 +2267,15 @@ fn emit_inline_insn(
             });
             a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
             a.jcc(Cc::E, slow);
+            // BTAC sub-ops (`0x02 | 0x06 | 0x0A | 0x0C`) are no-ops when COP0 is usable;
+            // all other non-IFL sub-ops run through zero-exit `jit_cache_helper`.
+            if !matches!(w.rt() as u8, 0x02 | 0x06 | 0x0A | 0x0C) {
+                a.mov_rr64(Reg::Rdi, Reg::Rbp);
+                a.mov_ri32(Reg::Rsi, w.0);
+                a.call_mem(Reg::Rbp, OFF_CACHE_HELPER);
+                a.test_rr32(Reg::Rax, Reg::Rax);
+                a.jcc(Cc::Ne, slow);
+            }
         }
         op::COP1 => {
             emit_cop1(a, w, cur_pc, next_pc, in_delay_slot, cycles_before, slow_stubs);
@@ -2605,7 +2957,12 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize) {
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd) + 8, Reg::Rax);
             }
         }
-        _ => unreachable!("non-inlineable MMI"),
+        _ => {
+            // Zero-exit helper for all remaining decoded R5900 MMI instructions.
+            a.mov_rr64(Reg::Rdi, Reg::Rbp);
+            a.mov_ri32(Reg::Rsi, w.0);
+            a.call_mem(Reg::Rbp, OFF_MMI_HELPER);
+        }
     }
 }
 
@@ -3484,6 +3841,146 @@ unsafe extern "C" fn jit_mfc0_helper(ctx_ptr: *mut JitContext, raw_word: u32, no
     if rd == ps2_ee::cop0::reg::PERF { cop0.read_perf(w.funct()) } else { cop0.read_reg(rd) }
 }
 
+/// Zero-exit helper executing any decoded R5900 `MMI` instruction that is not
+/// natively inlined in x86_64/SSE2.
+unsafe extern "C" fn jit_mmi_helper(ctx_ptr: *mut JitContext, raw_word: u32) {
+    // SAFETY: `ctx_ptr` and `ctx.gpr_ptr` are uniquely borrowed for `run_slice`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
+    let gpr = unsafe { &mut *(ctx.gpr_ptr.cast::<[Reg128; 32]>()) };
+    let word = Word(raw_word);
+    if let Some(mmi) = decode_mmi(word) {
+        let mut regs =
+            MmiRegs { gpr, hi: ctx.hi, lo: ctx.lo, hi1: ctx.hi1, lo1: ctx.lo1, sa: ctx.sa };
+        regs.exec_decoded(mmi, word);
+        ctx.hi = regs.hi;
+        ctx.lo = regs.lo;
+        ctx.hi1 = regs.hi1;
+        ctx.lo1 = regs.lo1;
+    }
+}
+
+/// Zero-exit `CACHE` helper for non-IFL I-Cache and D-Cache operations.
+///
+/// Returns `0` when completed with zero bus cost and no exception, or `1`
+/// (before mutating any state) if a TLB fault or dirty D-cache writeback
+/// requires falling back to the exact interpreter.
+unsafe extern "C" fn jit_cache_helper(ctx_ptr: *mut JitContext, raw_word: u32) -> u32 {
+    // SAFETY: `ctx_ptr` is uniquely borrowed for the duration of `run_slice`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`), disjoint from `cop0` and `caches`.
+    let gprs = unsafe { core::slice::from_raw_parts(ctx.gpr_ptr, 32) };
+    // SAFETY: `ctx.cop0_ptr` points to `Ee::cop0`, disjoint from `gpr` and `caches`.
+    let cop0 = unsafe { &mut *ctx.cop0_ptr };
+    // SAFETY: `ctx.caches_ptr` points to `Ee::caches`, disjoint from `gpr` and `cop0`.
+    let caches = unsafe { &mut *ctx.caches_ptr };
+
+    let w = Word(raw_word);
+    let rs = w.rs();
+    let base = if rs == 0 { 0 } else { gprs[rs].lo_u64() as u32 };
+    let vaddr = base.wrapping_add(w.simm() as u32);
+    let way = (vaddr & 1) as usize;
+    let icache_line = ((vaddr >> 6) & 0x7F) as usize;
+    let dcache_line = ((vaddr >> 6) & 0x3F) as usize;
+
+    match w.rt() as u8 {
+        0x00 => {
+            cop0.tag_lo = caches.icache_index_load_tag(icache_line, way);
+            0
+        }
+        0x01 => {
+            cop0.tag_lo = caches.icache_index_load_data(vaddr, way);
+            0
+        }
+        0x04 => {
+            caches.icache_index_store_tag(icache_line, way, cop0.tag_lo);
+            0
+        }
+        0x05 => {
+            caches.icache_index_store_data(vaddr, way, cop0.tag_lo);
+            0
+        }
+        0x07 => {
+            caches.icache_index_invalidate(icache_line, way);
+            0
+        }
+        0x0B => match cop0.translate(vaddr, AccessKind::Load) {
+            Ok(Translation::Physical { phys, .. }) => {
+                caches.icache_hit_invalidate(vaddr, phys);
+                0
+            }
+            Ok(Translation::Scratchpad { .. }) => 0,
+            Err(_) => 1,
+        },
+        0x10 => {
+            cop0.tag_lo = caches.dcache_index_load_tag(dcache_line, way);
+            0
+        }
+        0x11 => {
+            cop0.tag_lo = caches.dcache_index_load_data(vaddr, way);
+            0
+        }
+        0x12 => {
+            caches.dcache_index_store_tag(dcache_line, way, cop0.tag_lo);
+            0
+        }
+        0x13 => {
+            caches.dcache_index_store_data(vaddr, way, cop0.tag_lo);
+            0
+        }
+        0x14 => {
+            // DXWBIN: fall back to interpreter only if the way actually has dirty data to write back.
+            let tag = &mut caches.dcache_tags[dcache_line][way];
+            if tag.valid && tag.dirty {
+                return 1;
+            }
+            tag.valid = false;
+            tag.dirty = false;
+            tag.locked = false;
+            0
+        }
+        0x16 => {
+            // DXIN: invalidate without writeback.
+            let tag = &mut caches.dcache_tags[dcache_line][way];
+            tag.valid = false;
+            tag.dirty = false;
+            tag.locked = false;
+            0
+        }
+        0x18 | 0x1A | 0x1C => match cop0.translate(vaddr, AccessKind::Load) {
+            Ok(Translation::Physical { phys, .. }) => {
+                let writeback = w.rt() != 0x1A;
+                let invalidate = w.rt() != 0x1C;
+                let pfn = phys >> 12;
+                if let Some(hit_way) =
+                    caches.dcache_tags[dcache_line].iter().position(|t| t.valid && t.pfn == pfn)
+                {
+                    let tag = &mut caches.dcache_tags[dcache_line][hit_way];
+                    if writeback && tag.dirty {
+                        return 1;
+                    }
+                    if invalidate {
+                        tag.valid = false;
+                        tag.dirty = false;
+                        tag.locked = false;
+                    }
+                    cop0.set_cache_hit(true);
+                } else {
+                    cop0.set_cache_hit(false);
+                }
+                0
+            }
+            Ok(Translation::Scratchpad { .. }) => {
+                cop0.set_cache_hit(false);
+                0
+            }
+            Err(_) => 1,
+        },
+        0x0E => 1,
+        _ => 0,
+    }
+}
+
 /// Zero-exit EE MMIO load helper for aligned physical EE I/O addresses
 /// (`0x1000_0000..0x1200_2000`). Writes the loaded value into `gpr[rt]` (or
 /// `fpu_f[rt]` / VU0 `vf[rt]`) and returns `1` only if `INT0`/`INT1`/`CPCOND0`
@@ -4126,6 +4623,7 @@ fn emit_branch_and_delay(
     cycles_before_br: i32,
     start_pc: u32,
     lbl_loop_top: Label,
+    poll_loop_cycles: Option<u32>,
     slow_stubs: &mut Vec<SlowStub>,
     cold_mem_stubs: &mut Vec<ColdMemStub>,
 ) {
@@ -4258,6 +4756,36 @@ fn emit_branch_and_delay(
             return;
         }
         a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
+        if let Some(iter_cycles) = poll_loop_cycles {
+            // Idempotent RAM-polling loop: once iteration 1 takes the backward branch
+            // to `rel_target` without faulting/MMIO/SMC, all subsequent iterations until
+            // `R14` (next hardware event) are identical. Advance `R13` in exact multiples
+            // of `iter_cycles` past `R14` and exit `EXIT_LIMIT`.
+            let lbl_no_poll_ff = a.new_label();
+            a.cmp_ri32(Reg::Rdi, rel_target as i32);
+            a.jcc(Cc::Ne, lbl_no_poll_ff);
+            a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+            a.jcc(Cc::E, lbl_no_poll_ff);
+            a.test_mi8(Reg::Rbp, OFF_EXACT_LIMIT, 1);
+            a.jcc(Cc::Ne, lbl_no_poll_ff);
+            a.cmp_rr64(Reg::R13, Reg::R14);
+            a.jcc(Cc::Ae, lbl_no_poll_ff);
+
+            a.mov_rr64(Reg::Rax, Reg::R14);
+            a.sub_rr64(Reg::Rax, Reg::R13);
+            a.add_ri64(Reg::Rax, (iter_cycles - 1) as i32);
+            a.xor_rr32(Reg::Rdx, Reg::Rdx);
+            a.mov_ri32(Reg::Rcx, iter_cycles);
+            a.div_r64(Reg::Rcx);
+            a.imul_rr64(Reg::Rax, Reg::Rcx);
+            a.add_rr64(Reg::R13, Reg::Rax);
+            a.mov_mi32(Reg::Rbp, OFF_PC, rel_target);
+            a.mov_mi32(Reg::Rbp, OFF_NEXT_PC, rel_target.wrapping_add(4));
+            a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+            a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+            a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+            a.bind(lbl_no_poll_ff);
+        }
         if can_self_loop {
             let lbl_chain = a.new_label();
             a.cmp_ri32(Reg::Rdi, start_pc as i32);
@@ -4612,5 +5140,87 @@ mod tests {
             0x0000_0000, // nop
         ];
         run_lockstep(&program, 0x0010_0000, 200);
+    }
+
+    #[test]
+    fn jit_matches_interpreter_on_mtsab_mtsah_extended_mmi_and_cache_ops() {
+        // Exercises zero-exit MTSAB, MTSAH, QFSRV, PCGTW, PEXTLH, PREVH, PSRAW,
+        // and CACHE DXLTG / DXWBIN / DHWBIN with 0 interpreter exits.
+        let program = [
+            0x3C01_1234,                // lui   $1, 0x1234
+            0x3421_5678,                // ori   $1, $1, 0x5678
+            0x3C02_9ABC,                // lui   $2, 0x9ABC
+            0x3442_DEF0,                // ori   $2, $2, 0xDEF0
+            0x7022_1C88,                // pextlw $3, $1, $2
+            0x7041_2488,                // pextlw $4, $2, $1
+            0x0420_0005 | (0x18 << 16), // mtsab $1, 5
+            0x7064_2EC9,                // qfsrv $5, $3, $4 (MMI1 sa=0x1B)
+            0x0440_0003 | (0x19 << 16), // mtsah $2, 3
+            0x7064_36C9,                // qfsrv $6, $3, $4
+            0x7064_3888,                // pcgtw $7, $3, $4 (MMI0 sa=0x02? Wait: sa=0x02 is PCGTW!)
+            0x7064_4588,                // pextlh $8, $3, $4 (MMI0 sa=0x16)
+            0x7003_4EE8,                // prevh $9, $3 (MMI2 sa=0x1B)
+            0x7003_513E,                // psraw $10, $3, 4 (MMI fn=0x3E)
+            0x3C0B_0010,                // lui   $11, 0x0010 (0x0010_0000)
+            0xBD70_0000,                // cache 0x10 (DXLTG), 0($11)
+            0xBD74_0000,                // cache 0x14 (DXWBIN), 0($11)
+            0xBD78_0000,                // cache 0x18 (DHWBIN), 0($11)
+            0x1000_FFFF,                // beq   $0, $0, -1
+            0x0000_0000,                // nop
+        ];
+        let mut bus_interp = TestBus::new();
+        let mut bus_jit = TestBus::new();
+        bus_interp.write_words(0x0010_0000, &program);
+        bus_jit.write_words(0x0010_0000, &program);
+        let mut ee_interp = Ee::new();
+        ee_interp.pc = 0x0010_0000;
+        ee_interp.next_pc = 0x0010_0004;
+        let mut ee_jit = ee_interp.clone();
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        let end_i = ee_interp.run_slice(200, u32::MAX, u32::MAX, &mut bus_interp, |_, _| 200);
+        let end_j = jit.run_slice(&mut ee_jit, 200, u32::MAX, u32::MAX, &mut bus_jit, |_, _| 200);
+        assert_eq!(end_j, end_i);
+        assert_eq!(ee_jit.gpr, ee_interp.gpr);
+        assert_eq!(ee_jit.sa, ee_interp.sa);
+        assert_eq!(ee_jit.cop0.tag_lo, ee_interp.cop0.tag_lo);
+        assert_eq!(ee_jit.cop0.status, ee_interp.cop0.status);
+        assert_eq!(jit.stats().interp_steps, 0, "MTSAB/MTSAH/MMI/CACHE must not exit JIT");
+    }
+
+    #[test]
+    fn jit_fast_forwards_idempotent_ram_poll_loop() {
+        // Pure RAM-polling loop waiting for a flag at 0x0020_0000 to become non-zero.
+        let program = [
+            0x3C01_0020, // lui   $1, 0x0020
+            0x8C22_0000, // lw    $2, 0($1)
+            0x1040_FFFE, // beq   $2, $0, -2 (back to lw $2, 0($1))
+            0x0000_0000, // nop
+        ];
+        let mut bus_interp = TestBus::new();
+        let mut bus_jit = TestBus::new();
+        bus_interp.write_words(0x0010_0000, &program);
+        bus_jit.write_words(0x0010_0000, &program);
+        let mut ee_interp = Ee::new();
+        ee_interp.pc = 0x0010_0000;
+        ee_interp.next_pc = 0x0010_0004;
+        let mut ee_jit = ee_interp.clone();
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        // Soft slice (limit = 10_000 inside target = 50_000) enables poll fast-forward.
+        let end_j =
+            jit.run_slice(&mut ee_jit, 50_000, u32::MAX, u32::MAX, &mut bus_jit, |_, _| 10_000);
+        assert!(end_j >= 10_000);
+        assert_eq!(ee_jit.pc, 0x0010_0004);
+        // Verify exact lockstep when the flag is already set (exit immediately).
+        bus_interp.write_words(0x0020_0000, &[1]);
+        bus_jit.write_words(0x0020_0000, &[1]);
+        let mut ee_i2 = Ee::new();
+        ee_i2.pc = 0x0010_0000;
+        ee_i2.next_pc = 0x0010_0004;
+        let mut ee_j2 = ee_i2.clone();
+        let mut jit2 = EeJit::new().expect("EeJit initializes");
+        let _ = ee_i2.run_slice(20, u32::MAX, u32::MAX, &mut bus_interp, |_, _| 20);
+        let _ = jit2.run_slice(&mut ee_j2, 20, u32::MAX, u32::MAX, &mut bus_jit, |_, _| 20);
+        assert_eq!(ee_j2.gpr, ee_i2.gpr);
+        assert_eq!(ee_j2.pc, ee_i2.pc);
     }
 }

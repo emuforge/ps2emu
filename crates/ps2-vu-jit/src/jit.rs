@@ -420,7 +420,8 @@ impl VuJit {
                 || vu.branch_pending
                 || vu.efu.busy
                 || vu.xgkick.stall_after_second
-                || vu.fmac.flags.iter().any(|f| f.cycles_left > 0 && f.update_clip)
+                || (vu.fmac.is_active()
+                    && vu.fmac.flags.iter().any(|f| f.cycles_left > 0 && f.update_clip))
             {
                 vu.step_one_cycle();
                 if self.unit == Unit::Vu1
@@ -479,18 +480,22 @@ impl VuJit {
             // (sorted newest at slot 0, oldest at highest occupied slot).
             let mut pending_clips = [(0u8, 0u8); 4];
             let mut n_clips = 0usize;
-            for f in &mut vu.fmac.flags {
-                if f.cycles_left > 0 && f.update_clip {
-                    pending_clips[n_clips] = (f.cycles_left, f.clip_bits & 0x3F);
-                    n_clips += 1;
-                    f.update_clip = false;
-                    if !f.update_mac {
-                        f.cycles_left = 0;
+            if vu.fmac.is_active() {
+                for f in &mut vu.fmac.flags {
+                    if f.cycles_left > 0 && f.update_clip {
+                        pending_clips[n_clips] = (f.cycles_left, f.clip_bits & 0x3F);
+                        n_clips += 1;
+                        f.update_clip = false;
+                        if !f.update_mac {
+                            f.cycles_left = 0;
+                        }
                     }
                 }
+                if n_clips > 1 {
+                    // Sort by cycles_left descending (largest = newest at index 0).
+                    pending_clips[..n_clips].sort_by_key(|a| core::cmp::Reverse(a.0));
+                }
             }
-            // Sort by cycles_left descending (largest = newest at index 0).
-            pending_clips[..n_clips].sort_by_key(|a| core::cmp::Reverse(a.0));
 
             {
                 let ctx = &mut *self.ctx;
@@ -543,18 +548,20 @@ impl VuJit {
             // commit entries due by `end_at` and return future entries to `vu.fmac`.
             let mut future_clips = [(0u8, 0u8); 4];
             let mut n_future_clips = 0usize;
-            for k in (0..4).rev() {
-                let at = self.ctx.clip_p_at[k];
-                if at == u64::MAX {
-                    continue;
-                }
-                let bits = (self.ctx.clip_p_bits[k] & 0x3F) as u8;
-                if at <= end_at {
-                    vu.clip_flags = ((vu.clip_flags << 6) | u32::from(bits)) & 0x00FF_FFFF;
-                } else {
-                    let rem = (at - end_at).min(4) as u8;
-                    future_clips[n_future_clips] = (rem, bits);
-                    n_future_clips += 1;
+            if self.ctx.clip_p_at[0] != u64::MAX {
+                for k in (0..4).rev() {
+                    let at = self.ctx.clip_p_at[k];
+                    if at == u64::MAX {
+                        continue;
+                    }
+                    let bits = (self.ctx.clip_p_bits[k] & 0x3F) as u8;
+                    if at <= end_at {
+                        vu.clip_flags = ((vu.clip_flags << 6) | u32::from(bits)) & 0x00FF_FFFF;
+                    } else {
+                        let rem = (at - end_at).min(4) as u8;
+                        future_clips[n_future_clips] = (rem, bits);
+                        n_future_clips += 1;
+                    }
                 }
             }
             vu.interlock_released = self.ctx.interlock_released != 0;
@@ -580,12 +587,9 @@ impl VuJit {
             }
 
             // Advance pending FMAC hazard/MAC-flag slots for elapsed JIT cycles.
-            if delta >= 4 {
-                for _ in 0..4 {
-                    vu.fmac.tick(&mut vu.mac_flags, &mut 0u32, &mut vu.status_flags);
-                }
-            } else if delta > 0 {
-                for _ in 0..delta {
+            if delta > 0 && vu.fmac.is_active() {
+                let steps = delta.min(4);
+                for _ in 0..steps {
                     vu.fmac.tick(&mut vu.mac_flags, &mut 0u32, &mut vu.status_flags);
                 }
             }
@@ -704,7 +708,7 @@ impl VuJit {
             let upper = upper_opt.unwrap_or(UpperOp::Nop);
             let lower = if ctrl.i { LowerOp::Loi(lower_w) } else { decode_lower(lower_w) };
 
-            if ctrl.d || ctrl.t || (ctrl.m && !ctrl.e) || !can_inline_upper(upper) {
+            if ctrl.d || ctrl.t || !can_inline_upper(upper) {
                 stopped_interp = true;
                 break;
             }
@@ -731,8 +735,7 @@ impl VuJit {
                     let (ds_ctrl, ds_uopt) = decode_upper(ds_uw);
                     let ds_u = ds_uopt.unwrap_or(UpperOp::Nop);
                     let ds_l = if ds_ctrl.i { LowerOp::Loi(ds_lw) } else { decode_lower(ds_lw) };
-                    if !ds_ctrl.e
-                        && !ds_ctrl.d
+                    if !ds_ctrl.d
                         && !ds_ctrl.t
                         && can_inline_upper(ds_u)
                         && !is_lower_branch(ds_l)
@@ -2853,5 +2856,42 @@ mod tests {
         assert_eq!(vu_j.vf[18][0], vu_i.vf[18][0], "RSQRT 0/max parity mismatch");
         assert_eq!(vu_j.vf[19][0], 0xFF7F_FFFF, "RSQRT -10/0 -> ADDq must stay negative finite");
         assert_eq!(vu_j.q, vu_i.q, "RSQRT -10/0 Q register must match bit-exact");
+    }
+
+    #[test]
+    fn vu0_jit_compiles_mbit_microprogram_bit_exact() {
+        let mut vu_i = Vu::new(Unit::Vu0);
+        vu_i.vf[1] = [f(1.5), f(-2.0), f(3.25), f(4.0)];
+        vu_i.vf[2] = [f(0.5), f(6.0), f(-1.25), f(2.0)];
+
+        let u_nop_m = enc_u_nop(UpperCtrl { m: true, ..UpperCtrl::default() });
+        let u_nop = enc_u_nop(UpperCtrl::default());
+        let u_nop_e = enc_u_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
+        let s1_u = |dest: FieldMask, ft: u8, fs: u8, fd: u8, funct: u32| -> u32 {
+            (u32::from(dest.0) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (u32::from(fd) << 6)
+                | funct
+        };
+        let u_add_m = s1_u(FieldMask::XYZW, 2, 1, 3, 0x28) | (1 << 29); // ADD + M-bit
+        let l_nop = 0x8000_033Cu32;
+
+        let prog: &[(u32, u32)] =
+            &[(u_add_m, l_nop), (u_nop_m, l_nop), (u_nop_e, l_nop), (u_nop, l_nop)];
+        for (idx, &(u, l)) in prog.iter().enumerate() {
+            vu_i.write_micro_pair(idx, u, l);
+        }
+        vu_i.start_micro(0);
+        let mut vu_j = vu_i.clone();
+        vu_i.catch_up(40);
+        let mut jit = VuJit::new(Unit::Vu0).expect("VuJit initializes");
+        jit.catch_up(&mut vu_j, 40);
+
+        assert_eq!(vu_j.vf[3], vu_i.vf[3], "VU0 M-bit ADD mismatch");
+        assert_eq!(vu_j.interlock_released, vu_i.interlock_released);
+        assert!(vu_j.interlock_released, "VU0 M-bit must set interlock_released");
+        assert_eq!(vu_j.running, vu_i.running);
+        assert_eq!(jit.stats().interp_cycles, 0, "VU0 M-bit microprogram must compile natively");
     }
 }
