@@ -928,6 +928,29 @@ fn format_regs(machine: &Machine) -> String {
             vstats.blocks_compiled, vstats.entries, vstats.flushes, vstats.interp_cycles,
         ));
     }
+    let spu_ram_nz = machine.spu2.ram.iter().filter(|&&b| b != 0).count();
+    out.push_str(&format!(
+        "spu2: c0(kon=0x{:06x} act=0x{:06x} adma=0x{:04x} attr=0x{:04x} vmixl=0x{:06x} vmixr=0x{:06x} tsa=0x{:05x}) c1(kon=0x{:06x} act=0x{:06x} adma=0x{:04x} attr=0x{:04x} vmixl=0x{:06x} vmixr=0x{:06x} tsa=0x{:05x}) mvol=(0x{:04x},0x{:04x}) c1_mvol=(0x{:04x},0x{:04x}) ram_nz={}\n",
+        machine.spu2.cores[0].kon,
+        machine.spu2.cores[0].active_voices,
+        machine.spu2.cores[0].adma_ctrl,
+        machine.spu2.cores[0].attr,
+        machine.spu2.cores[0].vmixl,
+        machine.spu2.cores[0].vmixr,
+        machine.spu2.cores[0].tsa,
+        machine.spu2.cores[1].kon,
+        machine.spu2.cores[1].active_voices,
+        machine.spu2.cores[1].adma_ctrl,
+        machine.spu2.cores[1].attr,
+        machine.spu2.cores[1].vmixl,
+        machine.spu2.cores[1].vmixr,
+        machine.spu2.cores[1].tsa,
+        machine.spu2.mvol_l,
+        machine.spu2.mvol_r,
+        machine.spu2.c1_mvol_l,
+        machine.spu2.c1_mvol_r,
+        spu_ram_nz,
+    ));
     out
 }
 

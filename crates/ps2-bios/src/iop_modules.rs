@@ -2752,7 +2752,7 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.nop();
 
     // 07h sceSdSetSwitch($a0 = entry, $a1 = mask24) / 08h sceSdGetSwitch($a0 = entry).
-    // `entry & 1` = core; `(entry >> 8)`: 0 = KON (+0x190), 1 = KOFF (+0x194), 2 = ENDX (+0x340).
+    // `entry & 1` = core; `(entry >> 8)`: 0 = KON (+0x1A0), 1 = KOFF (+0x1A4), 2 = ENDX (+0x340).
     for (lbl, is_write) in [(lbl_set_switch, true), (lbl_get_switch, false)] {
         b.asm.bind(lbl);
         b.asm.andi(reg::T0, reg::A0, 1);
@@ -2766,14 +2766,14 @@ pub fn build_libsd_irx() -> Vec<u8> {
         let sw_go = b.asm.new_label();
         b.asm.bne(reg::T2, reg::ZERO, sw_koff);
         b.asm.nop();
-        b.asm.addiu(reg::T1, reg::T1, 0x190);
+        b.asm.addiu(reg::T1, reg::T1, 0x1A0);
         b.asm.beq(reg::ZERO, reg::ZERO, sw_go);
         b.asm.nop();
         b.asm.bind(sw_koff);
         b.asm.addiu(reg::T3, reg::ZERO, 1);
         b.asm.bne(reg::T2, reg::T3, sw_endx);
         b.asm.nop();
-        b.asm.addiu(reg::T1, reg::T1, 0x194);
+        b.asm.addiu(reg::T1, reg::T1, 0x1A4);
         b.asm.beq(reg::ZERO, reg::ZERO, sw_go);
         b.asm.nop();
         b.asm.bind(sw_endx);

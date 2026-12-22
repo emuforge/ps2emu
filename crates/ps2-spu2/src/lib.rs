@@ -7,14 +7,14 @@
 //! [`IopIrq::Spu2`] on interrupt-address matches, and generates stereo samples
 //! in [`SAMPLE_DOMAIN`] (48 kHz) or [`SAMPLE_DOMAIN_PS1`] (44.1 kHz).
 //!
-//! Implemented from ps2tek: full register map storage, 2 MB sound RAM, manual
-//! FIFO and normal DMA transfers with `IRQA` interrupt matching, and double-
-//! buffered AutoDMA (`MEMIN`) stereo PCM streaming for both cores. Per-voice
-//! ADPCM decoding, ADSR envelopes, pitch/interpolation, and reverb are not
-//! documented in ps2tek (`docs/hw/spu2.md`).
+//! Implemented: full register map storage, 2 MB sound RAM, manual FIFO and
+//! normal DMA transfers with `IRQA` interrupt matching, double-buffered
+//! AutoDMA (`MEMIN`) stereo PCM streaming for both cores, and 48-voice (24 per
+//! core) Sony BRR ADPCM decoding, 4.12 fixed-point pitch interpolation, ADSR
+//! envelope generation, `KON`/`KOFF`/`ENDX`, and stereo mixing.
 #![forbid(unsafe_code)]
 
-use forge_state::{StateIo, state_struct};
+use forge_state::{StateIo, state_enum, state_struct};
 use ps2_types::Cycle;
 use ps2_types::bus::{Cost, Device};
 use ps2_types::clock::Domain;
@@ -24,8 +24,9 @@ use ps2_types::sched::{NEVER, Timed};
 
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"SPU2";
-/// The savestate section's version.
-pub const VERSION: u32 = 1;
+/// The savestate section's version (`v2` adds per-voice ADPCM/ADSR state and
+/// `VMIXL`/`VMIXR`/`MMIX`/Core 1 master volume; `v1` loads with defaults).
+pub const VERSION: u32 = 2;
 
 /// Base physical address on the I/O processor's bus (ps2tek, "I/O Maps").
 pub const BASE: u32 = 0x1F90_0000;
@@ -102,22 +103,41 @@ pub mod adma_ctrl {
 /// Register offsets within one core bank (`0x000..0x400`) and global area (`0x760..0x76C`),
 /// from [`BASE`] (ps2tek, "I/O Maps").
 pub mod reg {
-    /// `0x000..0x180`: 24 voices × 16 bytes of voice registers.
+    /// `0x000..0x180`: 24 voices × 16 bytes of voice registers
+    /// (`VOLL`, `VOLR`, `PITCH`, `ADSR1`, `ADSR2`, `ENVX`, `VOLXL`, `VOLXR`).
     pub const VOICE_REGS_END: u32 = 0x180;
-    /// `0x190`: Key ON low (voices 0–15).
-    pub const KON_LO: u32 = 0x190;
-    /// `0x192`: Key ON high (voices 16–23).
-    pub const KON_HI: u32 = 0x192;
-    /// `0x194`: Key OFF low (voices 0–15).
-    pub const KOFF_LO: u32 = 0x194;
-    /// `0x196`: Key OFF high (voices 16–23).
-    pub const KOFF_HI: u32 = 0x196;
+    /// `0x188`: Voice Mix Left dry low (voices 0–15).
+    pub const VMIXL_LO: u32 = 0x188;
+    /// `0x18A`: Voice Mix Left dry high (voices 16–23).
+    pub const VMIXL_HI: u32 = 0x18A;
+    /// `0x18C`: Voice Mix Left wet low (voices 0–15).
+    pub const VMIXEL_LO: u32 = 0x18C;
+    /// `0x18E`: Voice Mix Left wet high (voices 16–23).
+    pub const VMIXEL_HI: u32 = 0x18E;
+    /// `0x190`: Voice Mix Right dry low (voices 0–15).
+    pub const VMIXR_LO: u32 = 0x190;
+    /// `0x192`: Voice Mix Right dry high (voices 16–23).
+    pub const VMIXR_HI: u32 = 0x192;
+    /// `0x194`: Voice Mix Right wet low (voices 0–15).
+    pub const VMIXER_LO: u32 = 0x194;
+    /// `0x196`: Voice Mix Right wet high (voices 16–23).
+    pub const VMIXER_HI: u32 = 0x196;
+    /// `0x198`: Core master mix control (`MMIX`).
+    pub const MMIX: u32 = 0x198;
     /// `0x19A`: Core attributes (`ATTR`).
     pub const ATTR: u32 = 0x19A;
     /// `0x19C`: Interrupt address high (`IRQA` H).
     pub const IRQA_HI: u32 = 0x19C;
     /// `0x19E`: Interrupt address low (`IRQA` L).
     pub const IRQA_LO: u32 = 0x19E;
+    /// `0x1A0`: Key ON low (voices 0–15).
+    pub const KON_LO: u32 = 0x1A0;
+    /// `0x1A2`: Key ON high (voices 16–23).
+    pub const KON_HI: u32 = 0x1A2;
+    /// `0x1A4`: Key OFF low (voices 0–15).
+    pub const KOFF_LO: u32 = 0x1A4;
+    /// `0x1A6`: Key OFF high (voices 16–23).
+    pub const KOFF_HI: u32 = 0x1A6;
     /// `0x1A8`: DMA transfer address high (`TSA` H).
     pub const TSA_HI: u32 = 0x1A8;
     /// `0x1AA`: DMA transfer address low (`TSA` L).
@@ -137,22 +157,211 @@ pub mod reg {
     /// `0x344`: Status register (`STATX`).
     pub const STATX: u32 = 0x344;
 
-    /// `0x760`: Master Volume Left.
+    /// `0x760`: Core 0 Master Volume Left.
     pub const MVOL_L: u32 = 0x760;
-    /// `0x762`: Master Volume Right.
+    /// `0x762`: Core 0 Master Volume Right.
     pub const MVOL_R: u32 = 0x762;
-    /// `0x764`: Effect Volume Left.
+    /// `0x764`: Core 0 Effect Volume Left.
     pub const EVOL_L: u32 = 0x764;
-    /// `0x766`: Effect Volume Right.
+    /// `0x766`: Core 0 Effect Volume Right.
     pub const EVOL_R: u32 = 0x766;
-    /// `0x768`: Core 1 External Input Volume Left.
+    /// `0x768`: Core 0 External / AutoDMA Input Volume Left.
     pub const AVOL_L: u32 = 0x768;
-    /// `0x76A`: Core 1 External Input Volume Right.
+    /// `0x76A`: Core 0 External / AutoDMA Input Volume Right.
     pub const AVOL_R: u32 = 0x76A;
+    /// `0x788`: Core 1 Master Volume Left.
+    pub const C1_MVOL_L: u32 = 0x788;
+    /// `0x78A`: Core 1 Master Volume Right.
+    pub const C1_MVOL_R: u32 = 0x78A;
+    /// `0x78C`: Core 1 Effect Volume Left.
+    pub const C1_EVOL_L: u32 = 0x78C;
+    /// `0x78E`: Core 1 Effect Volume Right.
+    pub const C1_EVOL_R: u32 = 0x78E;
+    /// `0x790`: Core 1 AutoDMA Input Volume Left.
+    pub const C1_AVOL_L: u32 = 0x790;
+    /// `0x792`: Core 1 AutoDMA Input Volume Right.
+    pub const C1_AVOL_R: u32 = 0x792;
 }
 
 /// Capacity of the fixed stereo output ring buffer in `i16` samples (2,048 stereo frames).
 pub const SAMPLE_RING_CAPACITY: usize = 4096;
+
+/// Sony PlayStation SPU/SPU2 ADPCM positive filter coefficients (`f0 / 64`).
+const ADPCM_F0: [i32; 5] = [0, 60, 115, 98, 122];
+/// Sony PlayStation SPU/SPU2 ADPCM negative filter coefficients (`f1 / 64`).
+const ADPCM_F1: [i32; 5] = [0, 0, -52, -55, -60];
+
+/// ADSR envelope phase for one SPU2 voice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdsrPhase {
+    /// Voice is silent / inactive.
+    #[default]
+    Off,
+    /// Rising from `0` toward `0x7FFF`.
+    Attack,
+    /// Exponentially falling from `0x7FFF` toward the sustain level.
+    Decay,
+    /// Holding or ramping at sustain rate.
+    Sustain,
+    /// Keyed off; falling toward `0`.
+    Release,
+}
+
+state_enum!(AdsrPhase { Off, Attack, Decay, Sustain, Release });
+
+/// Per-voice BRR ADPCM decoder, pitch phase, and ADSR envelope state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoiceState {
+    /// Current ADSR envelope phase (`Off` means voice is inactive).
+    pub phase: AdsrPhase,
+    /// Current 15-bit ADSR envelope level (`0..=0x7FFF`).
+    pub env: i32,
+    /// Sample countdown until the next ADSR step when rate shift > 11.
+    pub env_wait: u32,
+    /// Fractional 4.12 pitch counter (`bits 16..12 = sample index 0..28`, `bits 11..0 = frac`).
+    pub pitch_counter: u32,
+    /// Decoded 28 signed 16-bit PCM samples of the current 16-byte BRR block.
+    pub samples: [i16; 28],
+    /// Last decoded sample of the previous block (for boundary interpolation).
+    pub prev_sample: i16,
+    /// Previous decoded ADPCM sample `s[n-1]` (predictor history).
+    pub old: i16,
+    /// Second previous decoded ADPCM sample `s[n-2]` (predictor history).
+    pub older: i16,
+    /// Flags byte of the currently loaded 16-byte BRR block.
+    pub block_flags: u8,
+    /// Whether the current BRR block at `NAX` has been decoded into `samples`.
+    pub block_loaded: bool,
+}
+
+state_struct!(VoiceState {
+    phase,
+    env,
+    env_wait,
+    pitch_counter,
+    samples,
+    prev_sample,
+    old,
+    older,
+    block_flags,
+    block_loaded,
+});
+
+impl VoiceState {
+    /// Resets voice playback state on Key ON (`KON`).
+    fn key_on(&mut self) {
+        self.phase = AdsrPhase::Attack;
+        self.env = 0;
+        self.env_wait = 0;
+        self.pitch_counter = 0;
+        self.samples = [0; 28];
+        self.prev_sample = 0;
+        self.old = 0;
+        self.older = 0;
+        self.block_flags = 0;
+        self.block_loaded = false;
+    }
+
+    /// Advances the 15-bit ADSR envelope by one 48 kHz sample period.
+    fn step_adsr(&mut self, adsr1: u16, adsr2: u16) {
+        if self.phase == AdsrPhase::Off {
+            self.env = 0;
+            return;
+        }
+        if self.env_wait > 0 {
+            self.env_wait -= 1;
+            return;
+        }
+
+        let (rate, decreasing, exponential) = match self.phase {
+            AdsrPhase::Off => return,
+            AdsrPhase::Attack => {
+                let am = (adsr1 & 0x8000) != 0;
+                let ar = ((adsr1 >> 8) & 0x7F) as u32;
+                (ar, false, am)
+            }
+            AdsrPhase::Decay => {
+                let dr = ((adsr1 >> 4) & 0x0F) as u32;
+                (dr << 2, true, true)
+            }
+            AdsrPhase::Sustain => {
+                let sm = (adsr2 & 0x8000) != 0;
+                let sd = (adsr2 & 0x4000) != 0;
+                let sr = ((adsr2 >> 6) & 0x7F) as u32;
+                if sr == 0x7F {
+                    return; // Infinite sustain hold
+                }
+                (sr, sd, sm)
+            }
+            AdsrPhase::Release => {
+                let rm = (adsr2 & 0x0020) != 0;
+                let rr = (adsr2 & 0x001F) as u32;
+                (rr << 2, true, rm)
+            }
+        };
+
+        let shift = rate >> 2;
+        let base_step = if decreasing { -(8 - (rate & 3) as i32) } else { 7 - (rate & 3) as i32 };
+
+        let mut step = if shift <= 11 { base_step << (11 - shift) } else { base_step };
+        let mut wait = if shift > 11 { (1u32 << (shift - 11).min(20)) - 1 } else { 0 };
+
+        if exponential {
+            if decreasing {
+                step = (step * self.env) >> 15;
+                if step == 0 {
+                    step = -1;
+                }
+            } else if self.env >= 0x6000 {
+                if shift < 10 {
+                    step >>= 2;
+                    if step == 0 {
+                        step = 1;
+                    }
+                } else {
+                    wait = wait.saturating_mul(4).saturating_add(3);
+                }
+            }
+        }
+
+        self.env_wait = wait;
+        self.env = (self.env + step).clamp(0, 0x7FFF);
+
+        match self.phase {
+            AdsrPhase::Attack if self.env >= 0x7FFF => {
+                self.env = 0x7FFF;
+                self.phase = AdsrPhase::Decay;
+                self.env_wait = 0;
+            }
+            AdsrPhase::Decay => {
+                let sl = i32::from(adsr1 & 0x0F);
+                let sustain_level = (((sl + 1) << 11) - 1).min(0x7FFF);
+                if self.env <= sustain_level {
+                    self.phase = AdsrPhase::Sustain;
+                    self.env_wait = 0;
+                }
+            }
+            AdsrPhase::Release if self.env <= 0 => {
+                self.env = 0;
+                self.phase = AdsrPhase::Off;
+                self.env_wait = 0;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Converts a 16-bit SPU2 volume register (`VOLL`/`VOLR`/`MVOL`) to a signed
+/// 15-bit fixed-point scale in `-32768..=32766`.
+#[inline]
+const fn volume_scale(reg: u16) -> i32 {
+    if (reg & 0x8000) == 0 {
+        ((reg << 1) as i16) as i32
+    } else {
+        // Sweep mode: approximate as nominal full volume until sweep envelopes are modeled.
+        0x3FFF
+    }
+}
 
 /// State of one SPU2 core (Core 0 or Core 1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -191,6 +400,20 @@ pub struct Core {
     /// Valid sample count in each double buffer (supports partial blocks `< 1024` bytes,
     /// ps2tek "SPU2 AutoDMA").
     pub adma_buf_samples: [u16; 2],
+    /// Dry left voice mix enable bitmask (`+0x188`/`+0x18A`).
+    pub vmixl: u32,
+    /// Wet left voice mix enable bitmask (`+0x18C`/`+0x18E`).
+    pub vmixel: u32,
+    /// Dry right voice mix enable bitmask (`+0x190`/`+0x192`).
+    pub vmixr: u32,
+    /// Wet right voice mix enable bitmask (`+0x194`/`+0x196`).
+    pub vmixer: u32,
+    /// Master mix enable register (`+0x198`).
+    pub mmix: u16,
+    /// Bitmask of voices currently active (`phase != AdsrPhase::Off`).
+    pub active_voices: u32,
+    /// Per-voice BRR ADPCM decoder and ADSR envelope runtime state.
+    pub voices: [VoiceState; VOICES_PER_CORE],
 }
 
 state_struct!(Core {
@@ -210,6 +433,13 @@ state_struct!(Core {
     adma_write_pos,
     adma_buf_ready,
     adma_buf_samples,
+    vmixl,
+    vmixel,
+    vmixr,
+    vmixer,
+    mmix,
+    active_voices,
+    voices,
 });
 
 impl Core {
@@ -249,8 +479,20 @@ pub struct Spu2 {
     pub evol_r: u16,
     /// Core 1 external input volume left (`1F900768h`).
     pub avol_l: u16,
-    /// Core 1 external input volume right (`1F90076Ah`).
+    /// Core 0 external input volume right (`1F90076Ah`).
     pub avol_r: u16,
+    /// Core 1 master volume left (`1F900788h`).
+    pub c1_mvol_l: u16,
+    /// Core 1 master volume right (`1F90078Ah`).
+    pub c1_mvol_r: u16,
+    /// Core 1 effect volume left (`1F90078Ch`).
+    pub c1_evol_l: u16,
+    /// Core 1 effect volume right (`1F90078Eh`).
+    pub c1_evol_r: u16,
+    /// Core 1 AutoDMA input volume left (`1F900790h`).
+    pub c1_avol_l: u16,
+    /// Core 1 AutoDMA input volume right (`1F900792h`).
+    pub c1_avol_r: u16,
     /// Whether SPU2 runs at PlayStation mode's 44.1 kHz (`true`) or PS2's 48 kHz (`false`).
     /// Note: ps2tek does not document which register bit switches this mode.
     pub ps1_mode: bool,
@@ -278,6 +520,12 @@ impl Default for Spu2 {
             evol_r: 0,
             avol_l: 0,
             avol_r: 0,
+            c1_mvol_l: 0x3FFF,
+            c1_mvol_r: 0x3FFF,
+            c1_evol_l: 0,
+            c1_evol_r: 0,
+            c1_avol_l: 0,
+            c1_avol_r: 0,
             ps1_mode: false,
             samples_done: 0,
             irq_lines: 0,
@@ -298,6 +546,12 @@ state_struct!(Spu2 {
     evol_r,
     avol_l,
     avol_r,
+    c1_mvol_l,
+    c1_mvol_r,
+    c1_evol_l,
+    c1_evol_r,
+    c1_avol_l,
+    c1_avol_r,
     ps1_mode,
     samples_done,
     irq_lines,
@@ -313,10 +567,60 @@ impl Spu2 {
         Self { ram: vec![0; RAM_LEN], ..Self::default() }
     }
 
-    /// Saves or loads SPU2's section.
+    /// Saves or loads SPU2's section (`v2` current; `v1` loads with default voice state).
     pub fn state_section(&mut self, io: &mut StateIo) {
-        io.section(SECTION, VERSION, |io, _version| io.io(self));
-        if io.loading() {
+        io.section(SECTION, VERSION, |io, version| match version {
+            VERSION => io.io(self),
+            1 => {
+                io.io(&mut self.at);
+                io.io(&mut self.ram);
+                for c in &mut self.cores {
+                    io.io(&mut c.voice_regs);
+                    io.io(&mut c.voice_addrs);
+                    io.io(&mut c.kon);
+                    io.io(&mut c.koff);
+                    io.io(&mut c.attr);
+                    io.io(&mut c.irqa);
+                    io.io(&mut c.tsa);
+                    io.io(&mut c.adma_ctrl);
+                    io.io(&mut c.endx);
+                    io.io(&mut c.statx);
+                    io.io(&mut c.adma_read_buf);
+                    io.io(&mut c.adma_read_pos);
+                    io.io(&mut c.adma_write_buf);
+                    io.io(&mut c.adma_write_pos);
+                    io.io(&mut c.adma_buf_ready);
+                    io.io(&mut c.adma_buf_samples);
+                    c.vmixl = 0x00FF_FFFF;
+                    c.vmixel = 0;
+                    c.vmixr = 0x00FF_FFFF;
+                    c.vmixer = 0;
+                    c.mmix = 0x0FFC;
+                    c.active_voices = 0;
+                    c.voices = [VoiceState::default(); VOICES_PER_CORE];
+                }
+                io.io(&mut self.mvol_l);
+                io.io(&mut self.mvol_r);
+                io.io(&mut self.evol_l);
+                io.io(&mut self.evol_r);
+                io.io(&mut self.avol_l);
+                io.io(&mut self.avol_r);
+                self.c1_mvol_l = self.mvol_l;
+                self.c1_mvol_r = self.mvol_r;
+                self.c1_evol_l = 0;
+                self.c1_evol_r = 0;
+                self.c1_avol_l = 0;
+                self.c1_avol_r = 0;
+                io.io(&mut self.ps1_mode);
+                io.io(&mut self.samples_done);
+                io.io(&mut self.irq_lines);
+                io.io(&mut self.sample_ring);
+                io.io(&mut self.sample_head);
+                io.io(&mut self.sample_len);
+            }
+            _ => io.fail(format!("unsupported SPU2 section version {version}")),
+        });
+        if io.loading() && io.failed().is_none() {
             self.normalize_after_load();
         }
     }
@@ -334,6 +638,17 @@ impl Spu2 {
             core.adma_buf_samples[1] = core.adma_buf_samples[1].min(ADMA_BLOCK_SAMPLES as u16);
             core.irqa &= RAM_HALFWORDS - 1;
             core.tsa &= RAM_HALFWORDS - 1;
+            let mut active = 0u32;
+            for (v, vs) in core.voices.iter_mut().enumerate() {
+                vs.env = vs.env.clamp(0, 0x7FFF);
+                if (vs.pitch_counter >> 12) >= 28 {
+                    vs.pitch_counter = 0;
+                }
+                if vs.phase != AdsrPhase::Off {
+                    active |= 1u32 << v;
+                }
+            }
+            core.active_voices = active;
         }
     }
 
@@ -422,11 +737,197 @@ impl Spu2 {
         self.sample_len += 2;
     }
 
-    /// Advances SPU2 by one stereo sample period, mixing active AutoDMA streams.
+    /// Decodes one 16-byte Sony SPU/SPU2 BRR ADPCM block at `block_hw_addr`
+    /// into `core.voices[v].samples` and advances `NAX` by 8 halfwords.
+    fn decode_voice_block(&mut self, core_idx: usize, v: usize) {
+        let block_addr = self.cores[core_idx].voice_addrs[v][2] & (RAM_HALFWORDS - 1);
+        // Check IRQA on block fetch.
+        self.check_irqa(block_addr);
+        let byte_base = ((block_addr as usize) * 2) % self.ram.len().max(16);
+        if byte_base + 16 > self.ram.len() {
+            let core = &mut self.cores[core_idx];
+            core.voices[v].phase = AdsrPhase::Off;
+            core.active_voices &= !(1u32 << v);
+            return;
+        }
+
+        let hdr = self.ram[byte_base];
+        let flags = self.ram[byte_base + 1];
+        let mut shift = hdr & 0x0F;
+        if shift > 12 {
+            shift = 9;
+        }
+        let filter = usize::from((hdr >> 4) & 0x07).min(4);
+        let f0 = ADPCM_F0[filter];
+        let f1 = ADPCM_F1[filter];
+
+        let mut raw = [0u8; 14];
+        raw.copy_from_slice(&self.ram[byte_base + 2..byte_base + 16]);
+
+        let core = &mut self.cores[core_idx];
+        if (flags & 0x04) != 0 {
+            // LOOP_START: record loop start halfword address (`LSA`).
+            core.voice_addrs[v][1] = block_addr;
+        }
+        // Advance `NAX` to the next 16-byte (8-halfword) block.
+        core.voice_addrs[v][2] = (block_addr + 8) & (RAM_HALFWORDS - 1);
+
+        let vs = &mut core.voices[v];
+        vs.prev_sample = vs.samples[27];
+        let mut old = i32::from(vs.old);
+        let mut older = i32::from(vs.older);
+        for (i, &b) in raw.iter().enumerate() {
+            let lo_nib = i32::from(((b as i8) << 4) >> 4);
+            let hi_nib = i32::from((b as i8) >> 4);
+            for (sub, nib) in [lo_nib, hi_nib].into_iter().enumerate() {
+                let s = (nib << 12) >> shift;
+                let pred = (old * f0 + older * f1 + 32) >> 6;
+                let out = (s + pred).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+                vs.samples[i * 2 + sub] = out as i16;
+                older = old;
+                old = out;
+            }
+        }
+        vs.old = old as i16;
+        vs.older = older as i16;
+        vs.block_flags = flags;
+        vs.block_loaded = true;
+    }
+
+    /// Triggers Key ON for all voices set in `mask` on `core_idx`.
+    fn apply_kon(&mut self, core_idx: usize, mask: u32) {
+        let mask24 = mask & 0x00FF_FFFF;
+        if mask24 == 0 {
+            return;
+        }
+        let core = &mut self.cores[core_idx];
+        core.endx &= !mask24;
+        let mut bits = mask24;
+        while bits != 0 {
+            let v = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let ssa = core.voice_addrs[v][0] & (RAM_HALFWORDS - 1);
+            core.voice_addrs[v][2] = ssa;
+            core.voices[v].key_on();
+            core.voice_regs[v][5] = 0;
+            core.active_voices |= 1u32 << v;
+        }
+    }
+
+    /// Triggers Key OFF (transition to ADSR Release) for all voices set in `mask`.
+    fn apply_koff(&mut self, core_idx: usize, mask: u32) {
+        let mut bits = mask & 0x00FF_FFFF & self.cores[core_idx].active_voices;
+        let core = &mut self.cores[core_idx];
+        while bits != 0 {
+            let v = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if core.voices[v].phase != AdsrPhase::Off {
+                core.voices[v].phase = AdsrPhase::Release;
+                core.voices[v].env_wait = 0;
+            }
+        }
+    }
+
+    /// Advances SPU2 by one stereo sample period, mixing all 48 BRR ADPCM voices
+    /// and active AutoDMA streams.
     fn step_sample(&mut self) {
         let mut mix_l = 0i32;
         let mut mix_r = 0i32;
 
+        // 1. Hardware ADPCM voices (24 voices per core).
+        for core_idx in 0..CORES {
+            let mut active = self.cores[core_idx].active_voices;
+            if active == 0 {
+                continue;
+            }
+            let mut core_l = 0i32;
+            let mut core_r = 0i32;
+            while active != 0 {
+                let v = active.trailing_zeros() as usize;
+                active &= active - 1;
+                if !self.cores[core_idx].voices[v].block_loaded {
+                    self.decode_voice_block(core_idx, v);
+                    if self.cores[core_idx].voices[v].phase == AdsrPhase::Off {
+                        continue;
+                    }
+                }
+
+                let (raw_sample, pitch_step, adsr1, adsr2, vol_l_reg, vol_r_reg) = {
+                    let core = &self.cores[core_idx];
+                    let vs = &core.voices[v];
+                    let idx = ((vs.pitch_counter >> 12) as usize).min(27);
+                    let frac = (vs.pitch_counter & 0x0FFF) as i32;
+                    let s0 = i32::from(if idx == 0 { vs.prev_sample } else { vs.samples[idx - 1] });
+                    let s1 = i32::from(vs.samples[idx]);
+                    let interp = s0 + (((s1 - s0) * frac) >> 12);
+                    let regs = core.voice_regs[v];
+                    (interp, u32::from(regs[2].min(0x3FFF)), regs[3], regs[4], regs[0], regs[1])
+                };
+
+                // Step ADSR envelope & apply voice volume.
+                let (env, stopped) = {
+                    let core = &mut self.cores[core_idx];
+                    let vs = &mut core.voices[v];
+                    vs.step_adsr(adsr1, adsr2);
+                    let e = vs.env;
+                    core.voice_regs[v][5] = e as u16;
+                    if vs.phase == AdsrPhase::Off {
+                        core.active_voices &= !(1u32 << v);
+                        (0, true)
+                    } else {
+                        (e, false)
+                    }
+                };
+                if stopped {
+                    continue;
+                }
+
+                let env_sample = (raw_sample * env) >> 15;
+                let vl = (env_sample * volume_scale(vol_l_reg)) >> 15;
+                let vr = (env_sample * volume_scale(vol_r_reg)) >> 15;
+                core_l += vl;
+                core_r += vr;
+
+                // Advance 4.12 pitch counter across 28-sample BRR blocks.
+                let mut next_pc = self.cores[core_idx].voices[v].pitch_counter + pitch_step;
+                while (next_pc >> 12) >= 28 {
+                    next_pc -= 28 << 12;
+                    let flags = self.cores[core_idx].voices[v].block_flags;
+                    if (flags & 0x01) != 0 {
+                        let core = &mut self.cores[core_idx];
+                        core.endx |= 1u32 << v;
+                        if (flags & 0x02) != 0 {
+                            // LOOP_REPEAT: jump to loop start address (`LSA`).
+                            let lsa = core.voice_addrs[v][1] & (RAM_HALFWORDS - 1);
+                            core.voice_addrs[v][2] = lsa;
+                        } else {
+                            // One-shot end: silence voice.
+                            core.voices[v].phase = AdsrPhase::Off;
+                            core.voices[v].env = 0;
+                            core.voice_regs[v][5] = 0;
+                            core.active_voices &= !(1u32 << v);
+                            break;
+                        }
+                    }
+                    self.decode_voice_block(core_idx, v);
+                    if self.cores[core_idx].voices[v].phase == AdsrPhase::Off {
+                        break;
+                    }
+                }
+                self.cores[core_idx].voices[v].pitch_counter = next_pc;
+            }
+
+            // Apply per-core master volume (`0x3FFF` = unity).
+            let (mvl, mvr) = if core_idx == 0 {
+                (volume_scale(self.mvol_l), volume_scale(self.mvol_r))
+            } else {
+                (volume_scale(self.c1_mvol_l), volume_scale(self.c1_mvol_r))
+            };
+            mix_l += (core_l * mvl) >> 15;
+            mix_r += (core_r * mvr) >> 15;
+        }
+
+        // 2. AutoDMA (`MEMIN`) stereo PCM streams.
         for core_idx in 0..CORES {
             if !self.cores[core_idx].adma_write_active(core_idx) {
                 continue;
@@ -471,6 +972,12 @@ impl Spu2 {
             reg::EVOL_R => return self.evol_r,
             reg::AVOL_L => return self.avol_l,
             reg::AVOL_R => return self.avol_r,
+            reg::C1_MVOL_L => return self.c1_mvol_l,
+            reg::C1_MVOL_R => return self.c1_mvol_r,
+            reg::C1_EVOL_L => return self.c1_evol_l,
+            reg::C1_EVOL_R => return self.c1_evol_r,
+            reg::C1_AVOL_L => return self.c1_avol_l,
+            reg::C1_AVOL_R => return self.c1_avol_r,
             _ => {}
         }
         let core_idx = (offset / CORE_STRIDE) as usize;
@@ -493,6 +1000,15 @@ impl Spu2 {
             return if is_low { val as u16 } else { (val >> 16) as u16 };
         }
         match local {
+            reg::VMIXL_LO => core.vmixl as u16,
+            reg::VMIXL_HI => (core.vmixl >> 16) as u16,
+            reg::VMIXEL_LO => core.vmixel as u16,
+            reg::VMIXEL_HI => (core.vmixel >> 16) as u16,
+            reg::VMIXR_LO => core.vmixr as u16,
+            reg::VMIXR_HI => (core.vmixr >> 16) as u16,
+            reg::VMIXER_LO => core.vmixer as u16,
+            reg::VMIXER_HI => (core.vmixer >> 16) as u16,
+            reg::MMIX => core.mmix,
             reg::KON_LO => core.kon as u16,
             reg::KON_HI => (core.kon >> 16) as u16,
             reg::KOFF_LO => core.koff as u16,
@@ -543,6 +1059,30 @@ impl Spu2 {
                 self.avol_r = value;
                 return;
             }
+            reg::C1_MVOL_L => {
+                self.c1_mvol_l = value;
+                return;
+            }
+            reg::C1_MVOL_R => {
+                self.c1_mvol_r = value;
+                return;
+            }
+            reg::C1_EVOL_L => {
+                self.c1_evol_l = value;
+                return;
+            }
+            reg::C1_EVOL_R => {
+                self.c1_evol_r = value;
+                return;
+            }
+            reg::C1_AVOL_L => {
+                self.c1_avol_l = value;
+                return;
+            }
+            reg::C1_AVOL_R => {
+                self.c1_avol_r = value;
+                return;
+            }
             _ => {}
         }
         let core_idx = (offset / CORE_STRIDE) as usize;
@@ -570,24 +1110,60 @@ impl Spu2 {
             return;
         }
         match local {
-            reg::KON_LO => {
+            reg::VMIXL_LO => {
                 let c = &mut self.cores[core_idx];
-                c.kon = (c.kon & 0x00FF_0000) | u32::from(value);
-                c.endx &= !u32::from(value);
+                c.vmixl = (c.vmixl & 0x00FF_0000) | u32::from(value);
+            }
+            reg::VMIXL_HI => {
+                let c = &mut self.cores[core_idx];
+                c.vmixl = (c.vmixl & 0x0000_FFFF) | (u32::from(value & 0x00FF) << 16);
+            }
+            reg::VMIXEL_LO => {
+                let c = &mut self.cores[core_idx];
+                c.vmixel = (c.vmixel & 0x00FF_0000) | u32::from(value);
+            }
+            reg::VMIXEL_HI => {
+                let c = &mut self.cores[core_idx];
+                c.vmixel = (c.vmixel & 0x0000_FFFF) | (u32::from(value & 0x00FF) << 16);
+            }
+            reg::VMIXR_LO => {
+                let c = &mut self.cores[core_idx];
+                c.vmixr = (c.vmixr & 0x00FF_0000) | u32::from(value);
+            }
+            reg::VMIXR_HI => {
+                let c = &mut self.cores[core_idx];
+                c.vmixr = (c.vmixr & 0x0000_FFFF) | (u32::from(value & 0x00FF) << 16);
+            }
+            reg::VMIXER_LO => {
+                let c = &mut self.cores[core_idx];
+                c.vmixer = (c.vmixer & 0x00FF_0000) | u32::from(value);
+            }
+            reg::VMIXER_HI => {
+                let c = &mut self.cores[core_idx];
+                c.vmixer = (c.vmixer & 0x0000_FFFF) | (u32::from(value & 0x00FF) << 16);
+            }
+            reg::MMIX => {
+                self.cores[core_idx].mmix = value;
+            }
+            reg::KON_LO => {
+                let mask = u32::from(value);
+                self.cores[core_idx].kon = (self.cores[core_idx].kon & 0x00FF_0000) | mask;
+                self.apply_kon(core_idx, mask);
             }
             reg::KON_HI => {
                 let hi = u32::from(value & 0x00FF) << 16;
-                let c = &mut self.cores[core_idx];
-                c.kon = (c.kon & 0x0000_FFFF) | hi;
-                c.endx &= !hi;
+                self.cores[core_idx].kon = (self.cores[core_idx].kon & 0x0000_FFFF) | hi;
+                self.apply_kon(core_idx, hi);
             }
             reg::KOFF_LO => {
-                let c = &mut self.cores[core_idx];
-                c.koff = (c.koff & 0x00FF_0000) | u32::from(value);
+                let mask = u32::from(value);
+                self.cores[core_idx].koff = (self.cores[core_idx].koff & 0x00FF_0000) | mask;
+                self.apply_koff(core_idx, mask);
             }
             reg::KOFF_HI => {
-                let c = &mut self.cores[core_idx];
-                c.koff = (c.koff & 0x0000_FFFF) | (u32::from(value & 0x00FF) << 16);
+                let hi = u32::from(value & 0x00FF) << 16;
+                self.cores[core_idx].koff = (self.cores[core_idx].koff & 0x0000_FFFF) | hi;
+                self.apply_koff(core_idx, hi);
             }
             reg::ATTR => {
                 self.cores[core_idx].attr = value;
@@ -907,17 +1483,65 @@ mod tests {
     fn the_saved_layout_of_spu2_is_pinned() {
         let mut io = StateIo::probe();
         Spu2::default().state_section(&mut io);
+        let voice_shape = format!("1,4,4,4,{s}2,2,2,1,1,", s = "2,".repeat(28));
         let core_shape = format!(
-            "{vr}{va}4,4,2,4,4,2,4,2,1,2,1,2,1,1,2,2,",
+            "{vr}{va}4,4,2,4,4,2,4,2,1,2,1,2,1,1,2,2,4,4,4,4,2,4,{vs}",
             vr = "2,".repeat(VOICES_PER_CORE * 8),
             va = "4,".repeat(VOICES_PER_CORE * 3),
+            vs = voice_shape.repeat(VOICES_PER_CORE),
         );
         let expected = format!(
-            "SPU2v1{{8,seq(1,){c}{c}2,2,2,2,2,2,1,8,4,{ring}2,2,}}",
+            "SPU2v2{{8,seq(1,){c}{c}2,2,2,2,2,2,2,2,2,2,2,2,1,8,4,{ring}2,2,}}",
             c = core_shape,
             ring = "2,".repeat(SAMPLE_RING_CAPACITY),
         );
         assert_eq!(io.shape(), expected);
+    }
+
+    #[test]
+    fn voice_brr_adpcm_adsr_kon_koff_and_looping_produce_stereo_audio() {
+        let mut spu2 = Spu2::new();
+        // Write a 16-byte BRR ADPCM block at halfword address 0x1000 (byte 0x2000):
+        // shift = 0 (max scale), filter = 0 (direct PCM), flags = 0x03 (LOOP_END | LOOP_REPEAT).
+        let base = 0x2000usize;
+        spu2.ram[base] = 0x00; // shift=0, filter=0
+        spu2.ram[base + 1] = 0x03; // LOOP_END | LOOP_REPEAT
+        // Fill 14 data bytes with alternating +4 / -4 nibbles (0xC4 -> lo=+4, hi=-4).
+        spu2.ram[base + 2..base + 16].fill(0xC4);
+
+        // Configure Core 0 Voice 0: full L/R volume (0x3FFF), pitch 1.0x (0x1000),
+        // fast attack / infinite sustain (ADSR1=0x000F, ADSR2=0x1FC0), SSA=LSA=0x1000.
+        spu2.write16(0x000, 0x3FFF, 0); // VOLL
+        spu2.write16(0x002, 0x3FFF, 0); // VOLR
+        spu2.write16(0x004, 0x1000, 0); // PITCH = 1.0x
+        spu2.write16(0x006, 0x000F, 0); // ADSR1: Ar=0 (instant), Dr=0, Sl=15
+        spu2.write16(0x008, 0x1FC0, 0); // ADSR2: Sr=0x7F (hold), Rr=0
+        spu2.write16(reg::VOICE_ADDRS_START, 0x0000, 0); // SSA hi
+        spu2.write16(reg::VOICE_ADDRS_START + 2, 0x1000, 0); // SSA lo
+        spu2.write16(reg::VOICE_ADDRS_START + 4, 0x0000, 0); // LSA hi
+        spu2.write16(reg::VOICE_ADDRS_START + 6, 0x1000, 0); // LSA lo
+
+        // Trigger Key ON on voice 0 via hardware KON_LO (+0x1A0).
+        spu2.write16(reg::KON_LO, 0x0001, 0);
+        assert_eq!(spu2.cores[0].active_voices, 1);
+
+        // Advance 64 samples (2+ BRR blocks -> tests looping + ENDX + non-zero stereo output).
+        let t1 = SAMPLE_DOMAIN.ee_at(64);
+        spu2.catch_up(t1);
+        assert_ne!(spu2.cores[0].endx & 1, 0, "LOOP_END should set ENDX bit 0");
+        assert_eq!(spu2.cores[0].active_voices, 1, "LOOP_REPEAT keeps voice active");
+
+        let mut out = [0i16; 128];
+        let n = spu2.drain_samples(&mut out);
+        assert_eq!(n, 128);
+        let peak = out.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak > 1000, "expected audible BRR ADPCM peak > 1000, got {peak}");
+
+        // Trigger Key OFF via hardware KOFF_LO (+0x1A4) and verify envelope releases to Off.
+        spu2.write16(reg::KOFF_LO, 0x0001, t1);
+        let t2 = SAMPLE_DOMAIN.ee_at(160);
+        spu2.catch_up(t2);
+        assert_eq!(spu2.cores[0].active_voices, 0, "KOFF release should silence voice");
     }
 
     #[test]
