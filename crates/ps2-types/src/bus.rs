@@ -23,9 +23,11 @@ use crate::cop2::Cop2Outcome;
 /// program run on a console would settle the rest.
 pub type Cost = u32;
 
-/// Borrowed VU0 register pointers (`vf`, `acc`, `q`, `i`) exposed to `ps2-ee-jit`
-/// when VU0 is completely idle so COP2 macro ops execute inline via SSE2.
-pub type Vu0FastPtrs<'a> = (&'a mut [[u32; 4]; 32], &'a mut [u32; 4], &'a mut u32, &'a mut u32);
+/// Borrowed VU0 register pointers (`vf`, `acc`, `q`, `i`, `mac_flags`,
+/// `status_flags`) exposed to `ps2-ee-jit` when VU0 is completely idle so COP2
+/// macro ops execute inline via SSE2 with exact MAC/Status flag updates.
+pub type Vu0FastPtrs<'a> =
+    (&'a mut [[u32; 4]; 32], &'a mut [u32; 4], &'a mut u32, &'a mut u32, &'a mut u16, &'a mut u16);
 
 /// A part that answers reads and writes at offsets in its region.
 ///

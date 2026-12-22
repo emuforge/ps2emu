@@ -753,212 +753,212 @@ impl Vu {
         // before mutating `self.vf` so zero 512-byte snapshot is ever copied!
         match op {
             UpperOp::Add { dest, fd, fs, ft } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), self.vf_val(ft), ps2_add);
+                let (res, fl) = map2_add(dest, self.vf_val(fs), self.vf_val(ft));
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::AddBc { dest, fd, fs, ft, bc } => {
                 let b = [self.vf_val(ft)[bc.index()]; 4];
-                let (res, fl) = map2_flags(self.vf_val(fs), b, ps2_add);
+                let (res, fl) = map2_add(dest, self.vf_val(fs), b);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::AddI { dest, fd, fs } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), [snap_i; 4], ps2_add);
+                let (res, fl) = map2_add(dest, self.vf_val(fs), [snap_i; 4]);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::AddQ { dest, fd, fs } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), [snap_q; 4], ps2_add);
+                let (res, fl) = map2_add(dest, self.vf_val(fs), [snap_q; 4]);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Adda { dest, fs, ft } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), self.vf_val(ft), ps2_add);
+                let (res, fl) = map2_add(dest, self.vf_val(fs), self.vf_val(ft));
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::AddaBc { dest, fs, ft, bc } => {
                 let b = [self.vf_val(ft)[bc.index()]; 4];
-                let (res, fl) = map2_flags(self.vf_val(fs), b, ps2_add);
+                let (res, fl) = map2_add(dest, self.vf_val(fs), b);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::AddaI { dest, fs } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), [snap_i; 4], ps2_add);
+                let (res, fl) = map2_add(dest, self.vf_val(fs), [snap_i; 4]);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::AddaQ { dest, fs } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), [snap_q; 4], ps2_add);
+                let (res, fl) = map2_add(dest, self.vf_val(fs), [snap_q; 4]);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Sub { dest, fd, fs, ft } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), self.vf_val(ft), ps2_sub);
+                let (res, fl) = map2_sub(dest, self.vf_val(fs), self.vf_val(ft));
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::SubBc { dest, fd, fs, ft, bc } => {
                 let b = [self.vf_val(ft)[bc.index()]; 4];
-                let (res, fl) = map2_flags(self.vf_val(fs), b, ps2_sub);
+                let (res, fl) = map2_sub(dest, self.vf_val(fs), b);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::SubI { dest, fd, fs } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), [snap_i; 4], ps2_sub);
+                let (res, fl) = map2_sub(dest, self.vf_val(fs), [snap_i; 4]);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::SubQ { dest, fd, fs } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), [snap_q; 4], ps2_sub);
+                let (res, fl) = map2_sub(dest, self.vf_val(fs), [snap_q; 4]);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Suba { dest, fs, ft } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), self.vf_val(ft), ps2_sub);
+                let (res, fl) = map2_sub(dest, self.vf_val(fs), self.vf_val(ft));
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::SubaBc { dest, fs, ft, bc } => {
                 let b = [self.vf_val(ft)[bc.index()]; 4];
-                let (res, fl) = map2_flags(self.vf_val(fs), b, ps2_sub);
+                let (res, fl) = map2_sub(dest, self.vf_val(fs), b);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::SubaI { dest, fs } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), [snap_i; 4], ps2_sub);
+                let (res, fl) = map2_sub(dest, self.vf_val(fs), [snap_i; 4]);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::SubaQ { dest, fs } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), [snap_q; 4], ps2_sub);
+                let (res, fl) = map2_sub(dest, self.vf_val(fs), [snap_q; 4]);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Mul { dest, fd, fs, ft } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), self.vf_val(ft), ps2_mul);
+                let (res, fl) = map2_mul(dest, self.vf_val(fs), self.vf_val(ft));
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MulBc { dest, fd, fs, ft, bc } => {
                 let b = [self.vf_val(ft)[bc.index()]; 4];
-                let (res, fl) = map2_flags(self.vf_val(fs), b, ps2_mul);
+                let (res, fl) = map2_mul(dest, self.vf_val(fs), b);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MulI { dest, fd, fs } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), [snap_i; 4], ps2_mul);
+                let (res, fl) = map2_mul(dest, self.vf_val(fs), [snap_i; 4]);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MulQ { dest, fd, fs } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), [snap_q; 4], ps2_mul);
+                let (res, fl) = map2_mul(dest, self.vf_val(fs), [snap_q; 4]);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Mula { dest, fs, ft } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), self.vf_val(ft), ps2_mul);
+                let (res, fl) = map2_mul(dest, self.vf_val(fs), self.vf_val(ft));
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MulaBc { dest, fs, ft, bc } => {
                 let b = [self.vf_val(ft)[bc.index()]; 4];
-                let (res, fl) = map2_flags(self.vf_val(fs), b, ps2_mul);
+                let (res, fl) = map2_mul(dest, self.vf_val(fs), b);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MulaI { dest, fs } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), [snap_i; 4], ps2_mul);
+                let (res, fl) = map2_mul(dest, self.vf_val(fs), [snap_i; 4]);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MulaQ { dest, fs } => {
-                let (res, fl) = map2_flags(self.vf_val(fs), [snap_q; 4], ps2_mul);
+                let (res, fl) = map2_mul(dest, self.vf_val(fs), [snap_q; 4]);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Madd { dest, fd, fs, ft } => {
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), self.vf_val(ft), ps2_madd);
+                let (res, fl) = map3_madd(dest, *snap_acc, self.vf_val(fs), self.vf_val(ft));
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MaddBc { dest, fd, fs, ft, bc } => {
                 let b = [self.vf_val(ft)[bc.index()]; 4];
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), b, ps2_madd);
+                let (res, fl) = map3_madd(dest, *snap_acc, self.vf_val(fs), b);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MaddI { dest, fd, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_i; 4], ps2_madd);
+                let (res, fl) = map3_madd(dest, *snap_acc, self.vf_val(fs), [snap_i; 4]);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MaddQ { dest, fd, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_q; 4], ps2_madd);
+                let (res, fl) = map3_madd(dest, *snap_acc, self.vf_val(fs), [snap_q; 4]);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Madda { dest, fs, ft } => {
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), self.vf_val(ft), ps2_madd);
+                let (res, fl) = map3_madd(dest, *snap_acc, self.vf_val(fs), self.vf_val(ft));
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MaddaBc { dest, fs, ft, bc } => {
                 let b = [self.vf_val(ft)[bc.index()]; 4];
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), b, ps2_madd);
+                let (res, fl) = map3_madd(dest, *snap_acc, self.vf_val(fs), b);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MaddaI { dest, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_i; 4], ps2_madd);
+                let (res, fl) = map3_madd(dest, *snap_acc, self.vf_val(fs), [snap_i; 4]);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MaddaQ { dest, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_q; 4], ps2_madd);
+                let (res, fl) = map3_madd(dest, *snap_acc, self.vf_val(fs), [snap_q; 4]);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Msub { dest, fd, fs, ft } => {
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), self.vf_val(ft), ps2_msub);
+                let (res, fl) = map3_msub(dest, *snap_acc, self.vf_val(fs), self.vf_val(ft));
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MsubBc { dest, fd, fs, ft, bc } => {
                 let b = [self.vf_val(ft)[bc.index()]; 4];
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), b, ps2_msub);
+                let (res, fl) = map3_msub(dest, *snap_acc, self.vf_val(fs), b);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MsubI { dest, fd, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_i; 4], ps2_msub);
+                let (res, fl) = map3_msub(dest, *snap_acc, self.vf_val(fs), [snap_i; 4]);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MsubQ { dest, fd, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_q; 4], ps2_msub);
+                let (res, fl) = map3_msub(dest, *snap_acc, self.vf_val(fs), [snap_q; 4]);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Msuba { dest, fs, ft } => {
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), self.vf_val(ft), ps2_msub);
+                let (res, fl) = map3_msub(dest, *snap_acc, self.vf_val(fs), self.vf_val(ft));
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MsubaBc { dest, fs, ft, bc } => {
                 let b = [self.vf_val(ft)[bc.index()]; 4];
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), b, ps2_msub);
+                let (res, fl) = map3_msub(dest, *snap_acc, self.vf_val(fs), b);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MsubaI { dest, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_i; 4], ps2_msub);
+                let (res, fl) = map3_msub(dest, *snap_acc, self.vf_val(fs), [snap_i; 4]);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MsubaQ { dest, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_q; 4], ps2_msub);
+                let (res, fl) = map3_msub(dest, *snap_acc, self.vf_val(fs), [snap_q; 4]);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
@@ -967,7 +967,7 @@ impl Vu {
                 let t = self.vf_val(ft);
                 let a = [s[1], s[2], s[0], POS_ZERO];
                 let b = [t[2], t[0], t[1], POS_ZERO];
-                let (res, fl) = map2_flags(a, b, ps2_mul);
+                let (res, fl) = map2_mul(FieldMask::XYZ, a, b);
                 self.write_acc(FieldMask::XYZ, res);
                 finish_mac(self, FieldMask::XYZ, fl);
             }
@@ -976,7 +976,7 @@ impl Vu {
                 let t = self.vf_val(ft);
                 let a = [s[1], s[2], s[0], POS_ZERO];
                 let b = [t[2], t[0], t[1], POS_ZERO];
-                let (res, fl) = map3_flags(*snap_acc, a, b, ps2_msub);
+                let (res, fl) = map3_msub(FieldMask::XYZ, *snap_acc, a, b);
                 self.write_vf_fmac(fd, FieldMask::XYZ, res, immediate_flags);
                 finish_mac(self, FieldMask::XYZ, fl);
             }
@@ -1524,7 +1524,11 @@ impl Timed for Vu {
 
 impl Cop2 for Vu {
     fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome {
-        self.catch_up(now);
+        if !self.running && !self.fdiv.busy && !self.efu.busy {
+            self.at = self.at.max(now);
+        } else {
+            self.catch_up(now);
+        }
         match decode_cop2(word) {
             Cop2Instr::Qmfc2 { rt, rd, interlock } => {
                 if interlock && self.running {
@@ -1787,33 +1791,77 @@ impl Vus {
     }
 }
 
-fn map2_flags(
-    a: [u32; 4],
-    b: [u32; 4],
-    f: fn(u32, u32) -> (u32, MacLaneFlags),
-) -> ([u32; 4], [MacLaneFlags; 4]) {
+fn map2_add(dest: FieldMask, a: [u32; 4], b: [u32; 4]) -> ([u32; 4], [MacLaneFlags; 4]) {
     let mut vals = [0u32; 4];
     let mut flags = [MacLaneFlags::default(); 4];
     for i in 0..4 {
-        let (v, fl) = f(a[i], b[i]);
-        vals[i] = v;
-        flags[i] = fl;
+        if dest.lane(i) {
+            let (v, fl) = ps2_add(a[i], b[i]);
+            vals[i] = v;
+            flags[i] = fl;
+        }
     }
     (vals, flags)
 }
 
-fn map3_flags(
+fn map2_sub(dest: FieldMask, a: [u32; 4], b: [u32; 4]) -> ([u32; 4], [MacLaneFlags; 4]) {
+    let mut vals = [0u32; 4];
+    let mut flags = [MacLaneFlags::default(); 4];
+    for i in 0..4 {
+        if dest.lane(i) {
+            let (v, fl) = ps2_sub(a[i], b[i]);
+            vals[i] = v;
+            flags[i] = fl;
+        }
+    }
+    (vals, flags)
+}
+
+fn map2_mul(dest: FieldMask, a: [u32; 4], b: [u32; 4]) -> ([u32; 4], [MacLaneFlags; 4]) {
+    let mut vals = [0u32; 4];
+    let mut flags = [MacLaneFlags::default(); 4];
+    for i in 0..4 {
+        if dest.lane(i) {
+            let (v, fl) = ps2_mul(a[i], b[i]);
+            vals[i] = v;
+            flags[i] = fl;
+        }
+    }
+    (vals, flags)
+}
+
+fn map3_madd(
+    dest: FieldMask,
     acc: [u32; 4],
     a: [u32; 4],
     b: [u32; 4],
-    f: fn(u32, u32, u32) -> (u32, MacLaneFlags),
 ) -> ([u32; 4], [MacLaneFlags; 4]) {
     let mut vals = [0u32; 4];
     let mut flags = [MacLaneFlags::default(); 4];
     for i in 0..4 {
-        let (v, fl) = f(acc[i], a[i], b[i]);
-        vals[i] = v;
-        flags[i] = fl;
+        if dest.lane(i) {
+            let (v, fl) = ps2_madd(acc[i], a[i], b[i]);
+            vals[i] = v;
+            flags[i] = fl;
+        }
+    }
+    (vals, flags)
+}
+
+fn map3_msub(
+    dest: FieldMask,
+    acc: [u32; 4],
+    a: [u32; 4],
+    b: [u32; 4],
+) -> ([u32; 4], [MacLaneFlags; 4]) {
+    let mut vals = [0u32; 4];
+    let mut flags = [MacLaneFlags::default(); 4];
+    for i in 0..4 {
+        if dest.lane(i) {
+            let (v, fl) = ps2_msub(acc[i], a[i], b[i]);
+            vals[i] = v;
+            flags[i] = fl;
+        }
     }
     (vals, flags)
 }

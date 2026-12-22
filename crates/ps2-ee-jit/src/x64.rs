@@ -960,4 +960,53 @@ impl Asm {
         self.emit(0x5B);
         self.modrm_reg(dst as u8, src as u8);
     }
+
+    pub fn pcmpeqd_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x76);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn pcmpgtd_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x66);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn movmskps_rx(&mut self, dst: Reg, src: Xmm) {
+        self.rex(false, dst.hi(), 0, 0);
+        self.emit(0x0F);
+        self.emit(0x50);
+        self.modrm_reg(dst.lo(), src as u8);
+    }
+
+    pub fn movzx_rm16(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(false, dst.hi(), 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0xB7);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    pub fn mov_mr16(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.emit(0x66);
+        self.rex(false, src.hi(), 0, base.hi());
+        self.emit(0x89);
+        self.modrm_mem(src.lo(), base, disp);
+    }
+
+    pub fn stmxcsr(&mut self, base: Reg, disp: i32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0xAE);
+        self.modrm_mem(3, base, disp);
+    }
+
+    pub fn ldmxcsr(&mut self, base: Reg, disp: i32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0xAE);
+        self.modrm_mem(2, base, disp);
+    }
 }

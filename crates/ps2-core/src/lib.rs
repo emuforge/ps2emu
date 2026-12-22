@@ -2313,12 +2313,17 @@ impl EeBus for BusView<'_> {
     }
 
     #[inline]
-    fn fast_vu0_ptrs_mut(
-        &mut self,
-    ) -> Option<(&mut [[u32; 4]; 32], &mut [u32; 4], &mut u32, &mut u32)> {
+    fn fast_vu0_ptrs_mut(&mut self) -> Option<ps2_types::bus::Vu0FastPtrs<'_>> {
         if !self.vus.vu0.running && !self.vus.vu0.fdiv.busy && !self.vus.vu0.efu.busy {
             let vu0 = &mut self.vus.vu0;
-            Some((&mut vu0.vf, &mut vu0.acc, &mut vu0.q, &mut vu0.i))
+            Some((
+                &mut vu0.vf,
+                &mut vu0.acc,
+                &mut vu0.q,
+                &mut vu0.i,
+                &mut vu0.mac_flags,
+                &mut vu0.status_flags,
+            ))
         } else {
             None
         }
@@ -7038,5 +7043,88 @@ mod tests {
         let frame1 = u32::from_le_bytes(buf[0xD8..0xDC].try_into().unwrap());
         assert!(frame0 >= 2, "VBlank polling must advance frame counter (got {frame0})");
         assert_eq!(frame1, frame0 + 1, "second DMA half must carry frame + 1 at +0xD8");
+    }
+
+    #[test]
+    fn ee_jit_cop2_macro_guards_max_float_and_matches_interpreter_mac_flags() {
+        let entry = 0x8010_0000u32;
+        let phys = 0x0010_0000usize;
+        let cop2_s1 = |dest: u8, ft: u8, fs: u8, fd: u8, func: u8| -> u32 {
+            (0x12u32 << 26)
+                | ((0x10u32 | u32::from(dest & 0xF)) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (u32::from(fd) << 6)
+                | u32::from(func)
+        };
+        let cfc2 = |rt: u8, rd: u8| -> u32 {
+            (0x12u32 << 26) | (0x02u32 << 21) | (u32::from(rt) << 16) | (u32::from(rd) << 11)
+        };
+        // Program exercises:
+        // 1) VSUB.xyzw vf00, vf01, vf02 -> tests vf00 discard + Z/S MAC/Status flags via CFC2
+        // 2) VMUL.xyzw vf05, vf03, vf04 -> 0x7FFF_FFFF (PS2 finite max / IEEE qNaN) * 0.0 == 0.0!
+        // 3) VMUL.xyzw vf06, vf07, vf08 -> 1e38 * 10.0 overflows to 0x7FFF_FFFF + O flag!
+        let program = [
+            cop2_s1(0x0F, 2, 1, 0, 0x2C), // vsub.xyzw vf00, vf01, vf02
+            cfc2(1, 17),                  // cfc2 $1, vi17 (MAC flags)
+            cfc2(2, 16),                  // cfc2 $2, vi16 (Status flags)
+            cop2_s1(0x0F, 4, 3, 5, 0x2A), // vmul.xyzw vf05, vf03, vf04 (max * 0.0)
+            cfc2(3, 17),                  // cfc2 $3, vi17 (MAC flags)
+            cop2_s1(0x0F, 8, 7, 6, 0x2A), // vmul.xyzw vf06, vf07, vf08 (overflow)
+            cfc2(4, 17),                  // cfc2 $4, vi17 (MAC flags)
+            cfc2(5, 16),                  // cfc2 $5, vi16 (Status flags)
+            0x1000_FFFF,                  // beq $0, $0, -1
+            0x0000_0000,                  // nop
+        ];
+
+        let build_machine = |mode: CpuMode| -> Machine {
+            let mut m = Machine::new(PowerOn::default(), false);
+            m.set_cpu_mode(mode);
+            m.ee.pc = entry;
+            m.ee.next_pc = entry + 4;
+            m.ee.cop0.status |= ee_status::CU2;
+            for (i, &w) in program.iter().enumerate() {
+                let off = phys + i * 4;
+                m.bus.ram[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            m.vus.vu0.vf[1] =
+                [1.0f32.to_bits(), 2.0f32.to_bits(), (-3.0f32).to_bits(), 4.0f32.to_bits()];
+            m.vus.vu0.vf[2] =
+                [1.0f32.to_bits(), 5.0f32.to_bits(), (-3.0f32).to_bits(), 1.0f32.to_bits()];
+            // vf03 holds PS2 finite max (IEEE qNaN bit pattern) multiplied by 0.0 in vf04.
+            m.vus.vu0.vf[3] = [0x7FFF_FFFF, 0xFFFF_FFFF, 0x7F80_0000, 2.0f32.to_bits()];
+            m.vus.vu0.vf[4] =
+                [0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 3.0f32.to_bits()];
+            // vf07 * vf08 triggers overflow into 0x7FFF_FFFF.
+            m.vus.vu0.vf[7] = [1.0e38f32.to_bits(); 4];
+            m.vus.vu0.vf[8] = [10.0f32.to_bits(); 4];
+            m
+        };
+
+        let mut m_interp = build_machine(CpuMode::Interpreter);
+        let mut m_jit = build_machine(CpuMode::Jit);
+        let _ = m_interp.run_headless_with_options(RunOptions {
+            max_frames: 1,
+            max_cycles: Some(400),
+            ..RunOptions::default()
+        });
+        let _ = m_jit.run_headless_with_options(RunOptions {
+            max_frames: 1,
+            max_cycles: Some(400),
+            ..RunOptions::default()
+        });
+
+        for r in 1..=5usize {
+            assert_eq!(
+                m_jit.ee.gpr[r].lo_u32(),
+                m_interp.ee.gpr[r].lo_u32(),
+                "GPR ${r} COP2 MAC/Status flag mismatch"
+            );
+        }
+        assert_eq!(m_jit.vus.vu0.vf[5], [0, 0x8000_0000, 0, 6.0f32.to_bits()]);
+        assert_eq!(m_jit.vus.vu0.vf[5], m_interp.vus.vu0.vf[5], "max * 0.0 must not NaN-poison");
+        assert_eq!(m_jit.vus.vu0.vf[6], m_interp.vus.vu0.vf[6], "overflow clamp mismatch");
+        assert_eq!(m_jit.vus.vu0.mac_flags, m_interp.vus.vu0.mac_flags);
+        assert_eq!(m_jit.vus.vu0.status_flags, m_interp.vus.vu0.status_flags);
     }
 }

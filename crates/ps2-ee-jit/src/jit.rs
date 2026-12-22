@@ -87,6 +87,8 @@ struct JitContext {
     vu0_acc_ptr: *mut [u32; 4],
     vu0_q_ptr: *mut u32,
     vu0_i_ptr: *mut u32,
+    vu0_mac_ptr: *mut u16,
+    vu0_status_ptr: *mut u16,
     cop2_helper: *const u8,
     lqc2_helper: *const u8,
     sqc2_helper: *const u8,
@@ -95,7 +97,9 @@ struct JitContext {
     mfc0_helper: *const u8,
     lane_masks: [[u32; 4]; 16],
     abs_mask: [u32; 4],
-    fixed_scales: [[u32; 4]; 6],
+    exp_mask: [u32; 4],
+    ovf_guard_max: [u32; 4],
+    mac_rev_lut: [u8; 16],
     tmp_qword: [u32; 4],
     cycles: u64,
     synced_cycles: u64,
@@ -120,6 +124,7 @@ struct JitContext {
     sa: u32,
     fcr31: u32,
     fpu_acc: u32,
+    vu_mxcsr: u32,
     tmp_addr: u32,
     in_delay_slot: u8,
     fast_ram_flags: u8,
@@ -149,6 +154,8 @@ const OFF_VU0_VF_PTR: i32 = offset_of!(JitContext, vu0_vf_ptr) as i32;
 const OFF_VU0_ACC_PTR: i32 = offset_of!(JitContext, vu0_acc_ptr) as i32;
 const OFF_VU0_Q_PTR: i32 = offset_of!(JitContext, vu0_q_ptr) as i32;
 const OFF_VU0_I_PTR: i32 = offset_of!(JitContext, vu0_i_ptr) as i32;
+const OFF_VU0_MAC_PTR: i32 = offset_of!(JitContext, vu0_mac_ptr) as i32;
+const OFF_VU0_STATUS_PTR: i32 = offset_of!(JitContext, vu0_status_ptr) as i32;
 const OFF_COP2_HELPER: i32 = offset_of!(JitContext, cop2_helper) as i32;
 const OFF_LQC2_HELPER: i32 = offset_of!(JitContext, lqc2_helper) as i32;
 const OFF_SQC2_HELPER: i32 = offset_of!(JitContext, sqc2_helper) as i32;
@@ -157,7 +164,9 @@ const OFF_IO_STORE_HELPER: i32 = offset_of!(JitContext, io_store_helper) as i32;
 const OFF_MFC0_HELPER: i32 = offset_of!(JitContext, mfc0_helper) as i32;
 const OFF_LANE_MASKS: i32 = offset_of!(JitContext, lane_masks) as i32;
 const OFF_ABS_MASK: i32 = offset_of!(JitContext, abs_mask) as i32;
-const OFF_FIXED_SCALES: i32 = offset_of!(JitContext, fixed_scales) as i32;
+const OFF_EXP_MASK: i32 = offset_of!(JitContext, exp_mask) as i32;
+const OFF_OVF_GUARD_MAX: i32 = offset_of!(JitContext, ovf_guard_max) as i32;
+const OFF_MAC_REV_LUT: i32 = offset_of!(JitContext, mac_rev_lut) as i32;
 const OFF_TMP_QWORD: i32 = offset_of!(JitContext, tmp_qword) as i32;
 const OFF_CYCLES: i32 = offset_of!(JitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(JitContext, limit) as i32;
@@ -175,6 +184,7 @@ const OFF_STOP_PC0: i32 = offset_of!(JitContext, stop_pc0) as i32;
 const OFF_STOP_PC1: i32 = offset_of!(JitContext, stop_pc1) as i32;
 const OFF_SA: i32 = offset_of!(JitContext, sa) as i32;
 const OFF_FCR31: i32 = offset_of!(JitContext, fcr31) as i32;
+const OFF_VU_MXCSR: i32 = offset_of!(JitContext, vu_mxcsr) as i32;
 const OFF_TMP_ADDR: i32 = offset_of!(JitContext, tmp_addr) as i32;
 const OFF_IN_DELAY_SLOT: i32 = offset_of!(JitContext, in_delay_slot) as i32;
 const OFF_FAST_RAM_FLAGS: i32 = offset_of!(JitContext, fast_ram_flags) as i32;
@@ -266,6 +276,8 @@ impl EeJit {
             vu0_acc_ptr: core::ptr::null_mut(),
             vu0_q_ptr: core::ptr::null_mut(),
             vu0_i_ptr: core::ptr::null_mut(),
+            vu0_mac_ptr: core::ptr::null_mut(),
+            vu0_status_ptr: core::ptr::null_mut(),
             cop2_helper: core::ptr::null(),
             lqc2_helper: core::ptr::null(),
             sqc2_helper: core::ptr::null(),
@@ -274,14 +286,9 @@ impl EeJit {
             mfc0_helper: jit_mfc0_helper as *const () as *const u8,
             lane_masks: build_vu_lane_masks(),
             abs_mask: [0x7FFF_FFFF; 4],
-            fixed_scales: [
-                [(1.0f32 / 16.0).to_bits(); 4],    // VITOF4  (op2 0x11)
-                [(1.0f32 / 4096.0).to_bits(); 4],  // VITOF12 (op2 0x12)
-                [(1.0f32 / 32768.0).to_bits(); 4], // VITOF15 (op2 0x13)
-                [16.0f32.to_bits(); 4],            // VFTOI4  (op2 0x15)
-                [4096.0f32.to_bits(); 4],          // VFTOI12 (op2 0x16)
-                [32768.0f32.to_bits(); 4],         // VFTOI15 (op2 0x17)
-            ],
+            exp_mask: [0x7F80_0000; 4],
+            ovf_guard_max: [0x7F7F_FFFE; 4],
+            mac_rev_lut: [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15],
             tmp_qword: [0; 4],
             cycles: 0,
             synced_cycles: 0,
@@ -306,6 +313,7 @@ impl EeJit {
             sa: 0,
             fcr31: 0,
             fpu_acc: 0,
+            vu_mxcsr: 0xFFC0,
             tmp_addr: 0,
             in_delay_slot: 0,
             fast_ram_flags: 0,
@@ -621,18 +629,35 @@ impl EeJit {
                     core::ptr::null_mut()
                 }
             };
-            let (vu0_vf_ptr, vu0_acc_ptr, vu0_q_ptr, vu0_i_ptr, vu0_idle) =
-                if let Some((vf, acc, q, i_reg)) = bus.fast_vu0_ptrs_mut() {
-                    (vf.as_mut_ptr(), acc as *mut [u32; 4], q as *mut u32, i_reg as *mut u32, 1u8)
-                } else {
-                    (
-                        core::ptr::null_mut(),
-                        core::ptr::null_mut(),
-                        core::ptr::null_mut(),
-                        core::ptr::null_mut(),
-                        0u8,
-                    )
-                };
+            let (
+                vu0_vf_ptr,
+                vu0_acc_ptr,
+                vu0_q_ptr,
+                vu0_i_ptr,
+                vu0_mac_ptr,
+                vu0_status_ptr,
+                vu0_idle,
+            ) = if let Some((vf, acc, q, i_reg, mac, status)) = bus.fast_vu0_ptrs_mut() {
+                (
+                    vf.as_mut_ptr(),
+                    acc as *mut [u32; 4],
+                    q as *mut u32,
+                    i_reg as *mut u32,
+                    mac as *mut u16,
+                    status as *mut u16,
+                    1u8,
+                )
+            } else {
+                (
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    0u8,
+                )
+            };
             let ram_ptr = {
                 let Some(ram) = bus.fast_ram_mut() else {
                     return ee.run_slice(target, stop_pc0, stop_pc1, bus, next_limit_and_sync);
@@ -666,6 +691,8 @@ impl EeJit {
                 ctx.vu0_acc_ptr = vu0_acc_ptr;
                 ctx.vu0_q_ptr = vu0_q_ptr;
                 ctx.vu0_i_ptr = vu0_i_ptr;
+                ctx.vu0_mac_ptr = vu0_mac_ptr;
+                ctx.vu0_status_ptr = vu0_status_ptr;
                 ctx.cop2_helper = jit_cop2_helper::<B> as *const () as *const u8;
                 ctx.lqc2_helper = jit_lqc2_helper::<B> as *const () as *const u8;
                 ctx.sqc2_helper = jit_sqc2_helper::<B> as *const () as *const u8;
@@ -1326,9 +1353,10 @@ fn emit_trampolines(
     code: &mut CodeMemory,
     asm: &mut Asm,
 ) -> Result<(EnterFn, *const u8, *const u8), String> {
-    // 1. Exit trampoline: save R13 -> ctx.cycles, restore callee-saved regs, ret.
+    // 1. Exit trampoline: save R13 -> ctx.cycles, restore host MXCSR & callee-saved regs, ret.
     asm.clear();
     asm.mov_mr64(Reg::Rbp, OFF_CYCLES, Reg::R13);
+    asm.ldmxcsr(Reg::Rsp, 0);
     asm.add_ri64(Reg::Rsp, 8);
     asm.pop(Reg::R15);
     asm.pop(Reg::R14);
@@ -1362,6 +1390,8 @@ fn emit_trampolines(
     asm.push(Reg::R15);
     asm.sub_ri64(Reg::Rsp, 8);
     asm.mov_rr64(Reg::Rbp, Reg::Rdi);
+    asm.stmxcsr(Reg::Rsp, 0);
+    asm.ldmxcsr(Reg::Rbp, OFF_VU_MXCSR);
     asm.mov_rm64(Reg::Rbx, Reg::Rbp, OFF_GPR_PTR);
     asm.mov_rm64(Reg::R12, Reg::Rbp, OFF_RAM_PTR);
     asm.mov_rm64(Reg::R13, Reg::Rbp, OFF_CYCLES);
@@ -1933,7 +1963,7 @@ fn emit_inline_insn(
                 let lbl_cop2_done = a.new_label();
                 a.test_mi8(Reg::Rbp, OFF_VU0_IDLE, 1);
                 a.jcc(Cc::E, lbl_helper);
-                emit_cop2_sse2(a, w.0);
+                emit_cop2_sse2(a, w.0, lbl_helper);
                 a.jmp(lbl_cop2_done);
 
                 a.bind(lbl_helper);
@@ -2882,17 +2912,14 @@ fn can_inline_cop2_sse2(word: u32) -> bool {
         0x10..=0x1F => {
             let func = (word & 0x3F) as u8;
             match func {
-                0x00..=0x2F => true,
+                // FMAC ops (`VADD*`, `VSUB*`, `VMUL*`, `VMADD*`, `VMSUB*`, `VOPMSUB`);
+                // `VMAX`/`VMIN` stay on `jit_cop2_helper` for exact PS2 sign-magnitude order.
+                0x00..=0x0F | 0x18..=0x1C | 0x1E | 0x20..=0x2A | 0x2C..=0x2E => true,
                 0x3C..=0x3F => {
                     let op2 = (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2);
-                    matches!(
-                        op2,
-                        0x00..=0x0F
-                            | 0x10..=0x17
-                            | 0x18..=0x1E
-                            | 0x20..=0x2A
-                            | 0x2C..=0x31
-                    )
+                    // Accumulator FMAC ops + flag-free `VABS`/`VNOP`/`VMOVE`/`VMR32`;
+                    // `VITOF*`/`VFTOI*` stay on exact `jit_cop2_helper`.
+                    matches!(op2, 0x00..=0x0F | 0x18..=0x1E | 0x20..=0x2A | 0x2C..=0x31)
                 }
                 _ => false,
             }
@@ -2901,10 +2928,88 @@ fn can_inline_cop2_sse2(word: u32) -> bool {
     }
 }
 
+/// Guards an SSE2 FMAC result `val` against IEEE Inf/NaN (`exp == 0xFF`) in any
+/// active lane of `dest` (jumping to `lbl_helper` BEFORE mutating `vf`/`acc` so
+/// exact `ps2-vu` integer/f64 math handles PS2 finite `0x7FFF_FFFF` without NaN
+/// poisoning), and updates `vu0.mac_flags` (`Z`, `S`, `O=0`) + `vu0.status_flags`.
+/// Leaves `val` and `Rdx` untouched when returning normally.
+fn emit_vu0_guard_and_flags(a: &mut Asm, val: Xmm, dest: u8, lbl_helper: Label) {
+    let d = u32::from(dest & 0x0F);
+    if d == 0 {
+        a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_MAC_PTR);
+        a.xor_rr32(Reg::Rax, Reg::Rax);
+        a.mov_mr16(Reg::Rcx, 0, Reg::Rax);
+        a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_STATUS_PTR);
+        a.movzx_rm16(Reg::Rax, Reg::Rcx, 0);
+        a.and_ri32(Reg::Rax, !0x000F);
+        a.mov_mr16(Reg::Rcx, 0, Reg::Rax);
+        return;
+    }
+
+    // Active lanes in SSE movmskps bit order (bit 0=x, 1=y, 2=z, 3=w).
+    let dest_sse =
+        u32::from(((dest & 8) >> 3) | ((dest & 4) >> 1) | ((dest & 2) << 1) | ((dest & 1) << 3));
+
+    // 1. Guard: if ANY active lane has `|val| >= 0x7F7F_FFFF` (SSE2 RTZ overflow
+    //    clamp, Inf, NaN, or PS2 finite `exp == 0xFF`), bail out to exact
+    //    `jit_cop2_helper` BEFORE writing `vf`/`acc`!
+    a.movaps_xx(Xmm::Xmm3, val);
+    a.movups_xm(Xmm::Xmm4, Reg::Rbp, OFF_ABS_MASK);
+    a.andps_xx(Xmm::Xmm3, Xmm::Xmm4);
+    a.movaps_xx(Xmm::Xmm5, Xmm::Xmm3);
+    a.movups_xm(Xmm::Xmm4, Reg::Rbp, OFF_OVF_GUARD_MAX);
+    a.pcmpgtd_xx(Xmm::Xmm5, Xmm::Xmm4);
+    a.movmskps_rx(Reg::Rax, Xmm::Xmm5);
+    a.test_ri32(Reg::Rax, dest_sse);
+    a.jcc(Cc::Ne, lbl_helper);
+
+    // 2. Zero (`Z`, bits 3..0): exp == 0 (exact PS2 zero + FTZ/DAZ).
+    a.movups_xm(Xmm::Xmm4, Reg::Rbp, OFF_EXP_MASK);
+    a.andps_xx(Xmm::Xmm3, Xmm::Xmm4);
+    a.pxor_xx(Xmm::Xmm5, Xmm::Xmm5);
+    a.pcmpeqd_xx(Xmm::Xmm5, Xmm::Xmm3);
+    a.movmskps_rx(Reg::Rax, Xmm::Xmm5);
+    a.movzx_rm8_sib(Reg::Rax, Reg::Rbp, Reg::Rax, 0, OFF_MAC_REV_LUT);
+    a.and_ri32(Reg::Rax, d);
+
+    // 3. Sign (`S`, bits 7..4).
+    a.movmskps_rx(Reg::Rcx, val);
+    a.movzx_rm8_sib(Reg::Rcx, Reg::Rbp, Reg::Rcx, 0, OFF_MAC_REV_LUT);
+    a.and_ri32(Reg::Rcx, d);
+
+    // 4. Current status (`Z=bit0, S=bit1`; `O=0` guaranteed by guard above) in `Rsi`.
+    a.cmp_ri32(Reg::Rax, 0);
+    a.setcc(Cc::Ne, Reg::Rsi);
+    a.movzx_rr8_32(Reg::Rsi, Reg::Rsi);
+    a.cmp_ri32(Reg::Rcx, 0);
+    a.setcc(Cc::Ne, Reg::Rdi);
+    a.movzx_rr8_32(Reg::Rdi, Reg::Rdi);
+    a.shl_ri32(Reg::Rdi, 1);
+    a.or_rr32(Reg::Rsi, Reg::Rdi);
+
+    // 5. Store `mac_flags = Z | (S << 4)`.
+    a.shl_ri32(Reg::Rcx, 4);
+    a.or_rr32(Reg::Rax, Reg::Rcx);
+    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_MAC_PTR);
+    a.mov_mr16(Reg::Rcx, 0, Reg::Rax);
+
+    // 6. Update `status_flags` (preserve I/D and sticky bits, OR current into sticky).
+    a.mov_rr32(Reg::Rax, Reg::Rsi);
+    a.shl_ri32(Reg::Rax, 6);
+    a.or_rr32(Reg::Rsi, Reg::Rax);
+    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_STATUS_PTR);
+    a.movzx_rm16(Reg::Rax, Reg::Rcx, 0);
+    a.and_ri32(Reg::Rax, !0x000F);
+    a.or_rr32(Reg::Rax, Reg::Rsi);
+    a.mov_mr16(Reg::Rcx, 0, Reg::Rax);
+}
+
 /// Emits native x86_64/SSE2 for an inlineable VU0 COP2 macro-mode instruction
-/// directly against `ctx.vu0_vf_ptr`, `ctx.vu0_acc_ptr`, `ctx.vu0_q_ptr`, and
-/// `ctx.vu0_i_ptr` (called only when `ctx.vu0_idle != 0`).
-fn emit_cop2_sse2(a: &mut Asm, word: u32) {
+/// directly against `ctx.vu0_vf_ptr`, `ctx.vu0_acc_ptr`, `ctx.vu0_q_ptr`,
+/// `ctx.vu0_i_ptr`, `ctx.vu0_mac_ptr`, and `ctx.vu0_status_ptr` (called only
+/// when `ctx.vu0_idle != 0`). Any FMAC lane producing `exp == 0xFF` jumps to
+/// `lbl_helper` before writing state.
+fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label) {
     let fmt = ((word >> 21) & 0x1F) as u8;
     let rt = ((word >> 16) & 0x1F) as usize;
     let rd = ((word >> 11) & 0x1F) as usize;
@@ -2963,10 +3068,6 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32) {
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
 
     if func < 0x3C {
-        // Special1 (writes to vf[fd], except vf00 is hardwired).
-        if fd == 0 {
-            return;
-        }
         if func == 0x2E {
             // VOPMSUB: fd.xyz = acc.xyz - fs.yzx * ft.zxy
             a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
@@ -2977,10 +3078,14 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32) {
             a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
             a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
             a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
-            store_masked(a, Reg::Rdx, (fd as i32) * 16, 0x0E, Xmm::Xmm2);
+            emit_vu0_guard_and_flags(a, Xmm::Xmm2, 0x0E, lbl_helper);
+            if fd != 0 {
+                store_masked(a, Reg::Rdx, (fd as i32) * 16, 0x0E, Xmm::Xmm2);
+            }
             return;
         }
         if dest == 0 {
+            emit_vu0_guard_and_flags(a, Xmm::Xmm0, 0, lbl_helper);
             return;
         }
         a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
@@ -3008,14 +3113,6 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32) {
                 a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
                 a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
             }
-            0x10..=0x13 => {
-                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
-                a.maxps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x14..=0x17 => {
-                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
-                a.minps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
             0x18..=0x1B => {
                 load_rhs_bc(a, Reg::Rdx, ft, func & 3);
                 a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
@@ -3024,17 +3121,9 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32) {
                 load_rhs_scalar(a, OFF_VU0_Q_PTR);
                 a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
             }
-            0x1D => {
-                load_rhs_scalar(a, OFF_VU0_I_PTR);
-                a.maxps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
             0x1E => {
                 load_rhs_scalar(a, OFF_VU0_I_PTR);
                 a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x1F => {
-                load_rhs_scalar(a, OFF_VU0_I_PTR);
-                a.minps_xx(Xmm::Xmm0, Xmm::Xmm1);
             }
             0x20 => {
                 load_rhs_scalar(a, OFF_VU0_Q_PTR);
@@ -3097,10 +3186,6 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32) {
                 a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
                 a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
             }
-            0x2B => {
-                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
-                a.maxps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
             0x2C => {
                 a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
                 a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
@@ -3113,13 +3198,12 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32) {
                 a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
                 a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
             }
-            0x2F => {
-                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
-                a.minps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
             _ => unreachable!(),
         }
-        store_masked(a, Reg::Rdx, (fd as i32) * 16, dest, Xmm::Xmm0);
+        emit_vu0_guard_and_flags(a, Xmm::Xmm0, dest, lbl_helper);
+        if fd != 0 {
+            store_masked(a, Reg::Rdx, (fd as i32) * 16, dest, Xmm::Xmm0);
+        }
         return;
     }
 
@@ -3134,30 +3218,16 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32) {
             a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
             a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xD2);
             a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            emit_vu0_guard_and_flags(a, Xmm::Xmm0, 0x0E, lbl_helper);
             a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
             store_masked(a, Reg::Rcx, 0, 0x0E, Xmm::Xmm0);
         }
-        0x10..=0x17 | 0x1D | 0x30 | 0x31 => {
-            // Unary ops writing to `vf[ft]` (skip if ft == 0 or dest == 0).
+        0x1D | 0x30 | 0x31 => {
             if ft == 0 || dest == 0 {
                 return;
             }
             a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
             match op2 {
-                0x10 => a.cvtdq2ps_xx(Xmm::Xmm0, Xmm::Xmm0),
-                0x11..=0x13 => {
-                    a.cvtdq2ps_xx(Xmm::Xmm0, Xmm::Xmm0);
-                    let idx = i32::from(op2 - 0x11);
-                    a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_FIXED_SCALES + idx * 16);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x14 => a.cvttps2dq_xx(Xmm::Xmm0, Xmm::Xmm0),
-                0x15..=0x17 => {
-                    let idx = i32::from(op2 - 0x15 + 3);
-                    a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_FIXED_SCALES + idx * 16);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                    a.cvttps2dq_xx(Xmm::Xmm0, Xmm::Xmm0);
-                }
                 0x1D => {
                     a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ABS_MASK);
                     a.andps_xx(Xmm::Xmm0, Xmm::Xmm1);
@@ -3169,8 +3239,8 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32) {
             store_masked(a, Reg::Rdx, (ft as i32) * 16, dest, Xmm::Xmm0);
         }
         _ => {
-            // Accumulator ops writing to `vu0.acc`.
             if dest == 0 {
+                emit_vu0_guard_and_flags(a, Xmm::Xmm0, 0, lbl_helper);
                 return;
             }
             a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
@@ -3285,6 +3355,7 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32) {
                 }
                 _ => unreachable!(),
             }
+            emit_vu0_guard_and_flags(a, Xmm::Xmm0, dest, lbl_helper);
             a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
             store_masked(a, Reg::Rcx, 0, dest, Xmm::Xmm0);
         }
@@ -3316,11 +3387,13 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
 
     let sync_vu0 = |ctx: &mut JitContext, bus: &mut B| {
-        if let Some((vf, acc, q, i_reg)) = bus.fast_vu0_ptrs_mut() {
+        if let Some((vf, acc, q, i_reg, mac, status)) = bus.fast_vu0_ptrs_mut() {
             ctx.vu0_vf_ptr = vf.as_mut_ptr();
             ctx.vu0_acc_ptr = acc as *mut [u32; 4];
             ctx.vu0_q_ptr = q as *mut u32;
             ctx.vu0_i_ptr = i_reg as *mut u32;
+            ctx.vu0_mac_ptr = mac as *mut u16;
+            ctx.vu0_status_ptr = status as *mut u16;
             ctx.vu0_idle = 1;
         } else {
             ctx.vu0_idle = 0;

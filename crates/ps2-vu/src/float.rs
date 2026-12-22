@@ -201,11 +201,9 @@ pub fn ps2_add(a: u32, b: u32) -> (u32, MacLaneFlags) {
             );
         }
         let mut res = ma_s - mb_s;
-        let mut exp = e_big;
-        while res < (1u32 << 24) {
-            res <<= 1;
-            exp -= 1;
-        }
+        let shift = res.leading_zeros().saturating_sub(7);
+        res <<= shift;
+        let exp = e_big - (shift as i32);
         let mant = (res >> 1) & MANT_MASK;
         pack_result(s_big, exp, mant)
     }

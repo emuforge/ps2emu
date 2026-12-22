@@ -168,7 +168,7 @@ fn emuforge_hello_and_assets_expose_ps2_metadata() {
     assert_eq!(hello["emulator"]["opens"], "paths");
     assert_eq!(hello["emulator"]["own_screen"], false);
     assert_eq!(hello["buttons_schema"].as_array().expect("buttons array").len(), 16);
-    assert_eq!(hello["settings_schema"].as_array().expect("settings array").len(), 5);
+    assert_eq!(hello["settings_schema"].as_array().expect("settings array").len(), 11);
     assert_eq!(hello["assets"]["controller_svg"], true);
     assert_eq!(hello["assets"]["controller_layout"], true);
     assert_eq!(hello["assets"]["icon_png"], true);
