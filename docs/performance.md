@@ -118,6 +118,18 @@ Additional verified optimization rounds targeting real-time 60 fps 3D gameplay (
     - Cut Soulcalibur II cold-boot disc loading (`frames 0..45`) by **40.3%**
       (`15.69B -> 9.37B` retired instructions, `-6.32B` instructions) with bit-for-bit identical
       EE RAM hash.
+11. **Lazy IOP timers, multi-register IOP poll fast-forward, and 32 KB multi-sector `CDVDFSV`/`CDVDMAN`
+    streaming (`ps2-iop`, `ps2-iop-jit`, `ps2-bios`):**
+    - Deferred IOP timer updates inside `IopBusView` until `cached_timer_ev` is reached, a timer or
+      INTC register is touched, or the slice ends (eliminating `22.3%` `advance_hw_to` overhead
+      seen in live profiling), and aligned `IopBusView::next_event` DMA bursts to 64 words.
+    - Extended `ps2-iop-jit` MMIO poll fast-forward from 1 register to a 4-register poll set (plus
+      SIO2 and SPU2 status registers) so multi-register status-polling loops fast-forward in O(1).
+    - Upgraded `CDVDMAN` `06h` to issue one multi-sector N-command per read with a 4x-unrolled
+      sector copy, and `CDVDFSV` `sceCdRead`/`StRead` to stage up to 16 sectors (32 KB) per
+      `CDVDMAN` + `SIFMAN` transfer. Cut 250-frame Soulcalibur II cold boot average from
+      `8.41 ms/frame` to `2.83 ms/frame` and kept Character Select disc-streaming frames under
+      `1.35 ms/frame` CPU time.
 
 ## Next performance milestones
 

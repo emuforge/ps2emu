@@ -511,6 +511,7 @@ impl Iop {
                         dirty_ram_pages,
                         ..
                     } = self;
+                    let timer_cycle = *iop_cycle;
                     let mut bus = IopBusView {
                         ram,
                         i_stat,
@@ -522,6 +523,7 @@ impl Iop {
                         dma_irq_prev,
                         timers,
                         iop_cycle,
+                        timer_cycle,
                         ps1_mode: *ps1_mode,
                         pal: *pal,
                         dma_stalled: &mut dma_stalled,
@@ -530,6 +532,7 @@ impl Iop {
                         periph,
                     };
                     runner.run_until(cpu, &mut bus, step_target);
+                    bus.flush_timers();
                 }
 
                 let hw_target = self.cpu.cycles.min(target_iop);
@@ -720,6 +723,7 @@ struct IopBusView<'a, P: IopPeripherals> {
     dma_irq_prev: &'a mut bool,
     timers: &'a mut [Timer; 6],
     iop_cycle: &'a mut u64,
+    timer_cycle: u64,
     ps1_mode: bool,
     pal: bool,
     dma_stalled: &'a mut bool,
@@ -735,7 +739,27 @@ impl<P: IopPeripherals> IopBusView<'_, P> {
         domain.ee_at(*self.iop_cycle)
     }
 
+    #[inline]
+    fn flush_timers(&mut self) {
+        let target = *self.iop_cycle;
+        if target > self.timer_cycle {
+            let delta = target - self.timer_cycle;
+            self.timer_cycle = target;
+            for (idx, timer) in self.timers.iter_mut().enumerate() {
+                if timer.advance(idx, delta, self.ps1_mode, self.pal) {
+                    intc::raise_line(self.i_stat, timers::TIMER_IRQS[idx]);
+                }
+            }
+            if target >= self.cached_timer_ev {
+                self.refresh_cached_timer_ev();
+            }
+        }
+    }
+
     fn write_internal_subword(&mut self, reg: InternalReg, shift: u32, value: u32, mask: u32) {
+        if matches!(reg, InternalReg::Timer(..) | InternalReg::Intc(..)) {
+            self.flush_timers();
+        }
         let lane_val = (value & mask) << shift;
         let lane_mask = mask << shift;
         match reg {
@@ -776,16 +800,23 @@ impl<P: IopPeripherals> IopBusView<'_, P> {
 
     fn read_internal32(&mut self, reg: InternalReg) -> u32 {
         match reg {
-            InternalReg::Intc(off) => intc::read32(*self.i_stat, *self.i_mask, self.i_ctrl, off),
+            InternalReg::Intc(off) => {
+                self.flush_timers();
+                intc::read32(*self.i_stat, *self.i_mask, self.i_ctrl, off)
+            }
             InternalReg::DmaChannel(idx, off) => self.channels[idx].read32(off),
             InternalReg::DmaControl(idx) => self.dma_control[idx],
-            InternalReg::Timer(idx, off) => self.timers[idx].read32(idx, off),
+            InternalReg::Timer(idx, off) => {
+                self.flush_timers();
+                self.timers[idx].read32(idx, off)
+            }
         }
     }
 
     fn write_internal32(&mut self, reg: InternalReg, value: u32) {
         match reg {
             InternalReg::Intc(off) => {
+                self.flush_timers();
                 intc::write32(self.i_stat, self.i_mask, self.i_ctrl, off, value);
             }
             InternalReg::DmaChannel(idx, off) => {
@@ -815,6 +846,7 @@ impl<P: IopPeripherals> IopBusView<'_, P> {
                 *self.dma_stalled = false;
             }
             InternalReg::Timer(idx, off) => {
+                self.flush_timers();
                 self.timers[idx].write32(idx, off, value);
                 self.refresh_cached_timer_ev();
             }
@@ -1015,30 +1047,51 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
     fn next_event(&self) -> u64 {
         let mut earliest = self.cached_timer_ev;
         if !*self.dma_stalled && dma::any_channel_active(self.channels, self.dma_control) {
-            earliest = earliest.min(self.iop_cycle.saturating_add(dma::CYCLES_PER_WORD));
+            earliest = earliest.min(self.iop_cycle.saturating_add(64 * dma::CYCLES_PER_WORD));
         }
         earliest
     }
 
     fn set_cycle(&mut self, cycle: u64) {
-        advance_hw_to(
-            cycle,
-            self.iop_cycle,
-            self.ps1_mode,
-            self.pal,
-            self.timers,
-            self.i_stat,
-            self.raised,
-            self.channels,
-            self.dma_control,
-            self.dma_irq_prev,
-            self.ram,
-            self.dirty_ram_pages,
-            self.dma_stalled,
-            self.periph,
-        );
-        if *self.iop_cycle >= self.cached_timer_ev {
-            self.refresh_cached_timer_ev();
+        intc::latch_raised(self.i_stat, self.raised);
+        if cycle <= *self.iop_cycle {
+            return;
+        }
+        let delta = cycle - *self.iop_cycle;
+        *self.iop_cycle = cycle;
+        if cycle >= self.cached_timer_ev {
+            self.flush_timers();
+        }
+        if !*self.dma_stalled {
+            let domain = if self.ps1_mode { Domain::IOP_PS1 } else { Domain::IOP };
+            let ee_now = domain.ee_at(cycle);
+            if dma::any_channel_ready(self.channels, self.dma_control, |ch| {
+                self.periph.dma_dreq(ch, ee_now)
+            }) {
+                let word_budget = delta / dma::CYCLES_PER_WORD;
+                if word_budget > 0 {
+                    let outcome = dma::step_dma(
+                        self.channels,
+                        self.dma_control,
+                        self.dma_irq_prev,
+                        self.ram,
+                        self.dirty_ram_pages,
+                        self.periph,
+                        ee_now,
+                        word_budget,
+                    );
+                    if outcome.raise_irq {
+                        intc::raise_line(self.i_stat, IopIrq::Dma);
+                    }
+                    if !outcome.progressed
+                        && dma::any_channel_active(self.channels, self.dma_control)
+                    {
+                        *self.dma_stalled = true;
+                    }
+                }
+            } else {
+                *self.dma_stalled = true;
+            }
         }
     }
 }

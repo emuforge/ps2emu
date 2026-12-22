@@ -86,10 +86,10 @@ struct IopJitContext {
     branch_taken: u8,
     load_delay_reg: u8,
     _pad: u8,
-    poll_phys: u32,
-    poll_val: u32,
+    poll_phys: [u32; 4],
+    poll_val: [u32; 4],
+    poll_len: u32,
     poll_streak: u32,
-    _pad2: u32,
     poll_last_cycle: u64,
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
     dma_dirty_pages: [u64; CODE_BITMAP_WORDS],
@@ -573,10 +573,10 @@ impl IopCpuRunner for IopJit {
                 branch_taken: 0,
                 load_delay_reg: 0,
                 _pad: 0,
-                poll_phys: 0,
-                poll_val: 0,
+                poll_phys: [0; 4],
+                poll_val: [0; 4],
+                poll_len: 0,
                 poll_streak: 0,
-                _pad2: 0,
                 poll_last_cycle: 0,
                 code_page_bitmap: self.code_page_bitmap,
                 dma_dirty_pages: [0; CODE_BITMAP_WORDS],
@@ -1734,26 +1734,42 @@ unsafe extern "C" fn jit_iop_read_helper<B: IopJitBus>(
         let cop0 = unsafe { &mut *ctx.cop0_ptr };
         cop0.set_irq_pending(bus.irq_pending());
         if cop0.interrupt_ready() {
+            ctx.poll_len = 0;
             ctx.poll_streak = 0;
             return 1;
         }
         if is_pollable_iop_status_reg(phys) {
-            if phys == ctx.poll_phys
-                && val == ctx.poll_val
-                && now.saturating_sub(ctx.poll_last_cycle) <= 128
-            {
-                ctx.poll_streak = ctx.poll_streak.saturating_add(1);
-            } else {
-                ctx.poll_phys = phys;
-                ctx.poll_val = val;
-                ctx.poll_streak = 1;
+            if now.saturating_sub(ctx.poll_last_cycle) > 128 {
+                ctx.poll_len = 0;
+                ctx.poll_streak = 0;
+            }
+            let len = (ctx.poll_len as usize).min(4);
+            let found = ctx.poll_phys[..len].iter().position(|&p| p == phys);
+            match found {
+                Some(i) if ctx.poll_val[i] == val => {
+                    ctx.poll_streak = ctx.poll_streak.saturating_add(1);
+                }
+                _ => {
+                    if found.is_none() && len < 4 {
+                        ctx.poll_phys[len] = phys;
+                        ctx.poll_val[len] = val;
+                        ctx.poll_len = (len + 1) as u32;
+                    } else {
+                        ctx.poll_phys[0] = phys;
+                        ctx.poll_val[0] = val;
+                        ctx.poll_len = 1;
+                        ctx.poll_streak = 0;
+                    }
+                }
             }
             ctx.poll_last_cycle = now;
             if ctx.poll_streak >= 3 && ctx.limit > now + 32 {
+                ctx.poll_len = 0;
                 ctx.poll_streak = 0;
                 return 4;
             }
         } else {
+            ctx.poll_len = 0;
             ctx.poll_streak = 0;
         }
     }
@@ -1773,6 +1789,11 @@ const fn is_pollable_iop_status_reg(phys: u32) -> bool {
             | 0x1F80_1070
             | 0x1F80_10F4
             | 0x1F80_1574
+            | 0x1F80_826C
+            | 0x1F80_8270
+            | 0x1F80_8274
+            | 0x1F90_0344
+            | 0x1F90_0744
             | 0x1D00_0000..=0x1D00_0060
     ) || (phys >= 0x1F80_1088 && phys <= 0x1F80_10EC && (phys & 0xF) == 8)
         || (phys >= 0x1F80_1508 && phys <= 0x1F80_155C && (phys & 0xF) == 8)
@@ -1794,6 +1815,7 @@ unsafe extern "C" fn jit_iop_write_helper<B: IopJitBus>(
     }
     // SAFETY: `ctx_ptr` is uniquely borrowed for the synchronous duration of `IopJit::run_until`.
     let ctx = unsafe { &mut *ctx_ptr };
+    ctx.poll_len = 0;
     ctx.poll_streak = 0;
     // SAFETY: `ctx.bus_ptr` points to the `B` passed into `IopJit::run_until`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };

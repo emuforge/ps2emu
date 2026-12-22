@@ -19,8 +19,8 @@ pub use crate::iop_mc::{build_mcman_irx, build_mcserv_irx};
 use crate::iop_state::{
     IOP_CDVD_BASE, IOP_CDVD_SECTOR_BUF, IOP_DMA_DICR, IOP_DMA_DICR2, IOP_DMA_DMACEN,
     IOP_DMA_DMACINTEN, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE, IOP_DMA_LO_BASE, IOP_DMA_SIF0,
-    IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_CDVD_READ_FN, STATE_CDVD_SEARCH_FN, STATE_CDVD_STREAM_LSN,
-    STATE_PAD_STATE_PTR,
+    IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_CDVD_READ_BUF, STATE_CDVD_READ_FN, STATE_CDVD_SEARCH_FN,
+    STATE_CDVD_STREAM_LSN, STATE_PAD_STATE_PTR,
 };
 use crate::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD,
@@ -378,6 +378,14 @@ pub fn build_padman_irx() -> Vec<u8> {
     b.asm.mov(reg::A3, reg::S0); // arg = state ptr
     b.jal_reloc(imp_reg_vblank);
     b.asm.nop();
+
+    // Allocate 32 KB (16-sector) staging buffer for multi-sector `sceCdRead` / `StRead`.
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.asm.li32(reg::A1, 32768);
+    b.asm.mov(reg::A2, reg::ZERO);
+    b.jal_reloc(imp_alloc);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::ZERO, STATE_CDVD_READ_BUF);
 
     b.asm.bind(done);
     b.asm.mov(reg::V0, reg::ZERO);
@@ -1001,33 +1009,23 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.lbu(reg::T1, reg::T0, 0x0B); // DISC_TYPE
     b.asm.addiu(reg::T2, reg::ZERO, 0x14); // PS2_DVD
     let is_cd = b.asm.new_label();
-    let rd_loop = b.asm.new_label();
+    let rd_start = b.asm.new_label();
     let rd_done = b.asm.new_label();
+    b.asm.blez(reg::S1, rd_done);
+    b.asm.nop();
     b.asm.bne(reg::T1, reg::T2, is_cd);
     b.asm.nop();
     b.asm.addiu(reg::S3, reg::ZERO, 516); // 2064 / 4 words
     b.asm.addiu(reg::S4, reg::ZERO, 0x08); // ReadDvd
-    b.asm.beq(reg::ZERO, reg::ZERO, rd_loop);
+    b.asm.beq(reg::ZERO, reg::ZERO, rd_start);
     b.asm.nop();
     b.asm.bind(is_cd);
     b.asm.addiu(reg::S3, reg::ZERO, 512); // 2048 / 4 words
     b.asm.addiu(reg::S4, reg::ZERO, 0x06); // ReadCd
 
-    b.asm.bind(rd_loop);
-    b.asm.blez(reg::S1, rd_done);
-    b.asm.nop();
-
-    // Arm IOP DMA ch 3 (`IOP_DMA_LO_BASE + 0x30`) for 1 sector into `IOP_CDVD_SECTOR_BUF`.
-    b.asm.li32(reg::T5, IOP_DMA_LO_BASE + 0x30);
-    b.asm.li32(reg::T6, IOP_CDVD_SECTOR_BUF);
-    b.asm.sw(reg::T6, reg::T5, 0x0); // MADR
-    b.asm.li32(reg::T6, 1 << 16);
-    b.asm.or(reg::T6, reg::T6, reg::S3); // BCR = (1 << 16) | block_words
-    b.asm.sw(reg::T6, reg::T5, 0x4);
-    b.asm.li32(reg::T6, 0x0100_0200); // slice mode 1, FromPeer, START=1
-    b.asm.sw(reg::T6, reg::T5, 0x8);
-
-    // Push 11 N-command params (`lbn` 4 B LE, `sectors = 1` 4 B LE, 0, 0, 0).
+    // Issue ONE multi-sector N-command (`lbn` 4 B LE, `sectors` 4 B LE, 0, 0, 0)
+    // so the drive pays only a single seek for the whole contiguous transfer.
+    b.asm.bind(rd_start);
     b.asm.li32(reg::T0, IOP_CDVD_BASE);
     for shift in [0u8, 8, 16, 24] {
         if shift == 0 {
@@ -1037,26 +1035,64 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
             b.asm.sb(reg::T6, reg::T0, 0x01);
         }
     }
-    b.asm.addiu(reg::T6, reg::ZERO, 1);
-    b.asm.sb(reg::T6, reg::T0, 0x01);
-    for _ in 0..6 {
+    for shift in [0u8, 8, 16, 24] {
+        if shift == 0 {
+            b.asm.sb(reg::S1, reg::T0, 0x01);
+        } else {
+            b.asm.srl(reg::T6, reg::S1, shift);
+            b.asm.sb(reg::T6, reg::T0, 0x01);
+        }
+    }
+    for _ in 0..3 {
         b.asm.sb(reg::ZERO, reg::T0, 0x01);
     }
-    // Start N-command and wait for CDVD BUSY == 0 and DMA ch 3 START == 0.
     b.asm.sb(reg::S4, reg::T0, 0x00);
-    let rd_wait = b.asm.here();
+
+    // Abort cleanly if the drive immediately rejected the command (e.g. no disc).
     b.asm.lbu(reg::T1, reg::T0, 0x01); // N_STATUS
-    b.asm.lw(reg::T2, reg::T5, 0x08); // D3_CHCR
     b.asm.nop();
-    b.asm.andi(reg::T1, reg::T1, 0x80);
-    b.asm.bne(reg::T1, reg::ZERO, rd_wait);
-    b.asm.nop();
-    b.asm.lui(reg::T3, 0x0100);
-    b.asm.and(reg::T2, reg::T2, reg::T3);
-    b.asm.bne(reg::T2, reg::ZERO, rd_wait);
+    b.asm.andi(reg::T1, reg::T1, 0x01); // ERROR (bit 0)
+    b.asm.bne(reg::T1, reg::ZERO, rd_done);
     b.asm.nop();
 
-    // Copy 512 words (2048 B) from `IOP_CDVD_SECTOR_BUF + (12 if DVD else 0)` to `S2`.
+    b.asm.li32(reg::T5, IOP_DMA_LO_BASE + 0x30);
+    let rd_loop = b.asm.here();
+    // Arm IOP DMA ch 3 (`IOP_DMA_LO_BASE + 0x30`) for 1 sector into `IOP_CDVD_SECTOR_BUF`.
+    b.asm.li32(reg::T6, IOP_CDVD_SECTOR_BUF);
+    b.asm.sw(reg::T6, reg::T5, 0x0); // MADR
+    b.asm.li32(reg::T6, 1 << 16);
+    b.asm.or(reg::T6, reg::T6, reg::S3); // BCR = (1 << 16) | block_words
+    b.asm.sw(reg::T6, reg::T5, 0x4);
+    b.asm.li32(reg::T6, 0x0100_0200); // slice mode 1, FromPeer, START=1
+    b.asm.sw(reg::T6, reg::T5, 0x8);
+
+    // Wait for DMA ch 3 START == 0 (aborting if CDVD clears BUSY while DMA is still armed).
+    b.asm.lui(reg::T3, 0x0100);
+    let rd_wait = b.asm.here();
+    let rd_got_sector = b.asm.new_label();
+    b.asm.lw(reg::T2, reg::T5, 0x08); // D3_CHCR
+    b.asm.nop();
+    b.asm.and(reg::T2, reg::T2, reg::T3);
+    b.asm.beq(reg::T2, reg::ZERO, rd_got_sector);
+    b.asm.nop();
+    b.asm.lbu(reg::T1, reg::T0, 0x01); // N_STATUS
+    b.asm.nop();
+    b.asm.andi(reg::T1, reg::T1, 0x80); // BUSY
+    b.asm.bne(reg::T1, reg::ZERO, rd_wait);
+    b.asm.nop();
+    // Re-check D3_CHCR in case the final DMA word completed on the N_STATUS read cycle.
+    b.asm.lw(reg::T2, reg::T5, 0x08);
+    b.asm.nop();
+    b.asm.and(reg::T2, reg::T2, reg::T3);
+    b.asm.beq(reg::T2, reg::ZERO, rd_got_sector);
+    b.asm.nop();
+    // N-command finished early without draining DMA (error): stop DMA ch 3 and exit.
+    b.asm.sw(reg::ZERO, reg::T5, 0x08);
+    b.asm.beq(reg::ZERO, reg::ZERO, rd_done);
+    b.asm.nop();
+
+    b.asm.bind(rd_got_sector);
+    // Copy 512 words (2048 B, 4x unrolled) from `IOP_CDVD_SECTOR_BUF + (12 if DVD else 0)` to `S2`.
     // Overlap-safe even when `S2 == IOP_CDVD_SECTOR_BUF` because dst <= src.
     b.asm.li32(reg::T1, IOP_CDVD_SECTOR_BUF);
     b.asm.addiu(reg::T2, reg::ZERO, 0x08);
@@ -1066,20 +1102,33 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T1, reg::T1, 12);
     b.asm.bind(cp_no_hdr);
     b.asm.mov(reg::T2, reg::S2);
-    b.asm.addiu(reg::T3, reg::ZERO, 512);
+    b.asm.addiu(reg::T3, reg::ZERO, 128);
     let cp_loop = b.asm.here();
     b.asm.lw(reg::T4, reg::T1, 0);
-    b.asm.addiu(reg::T1, reg::T1, 4);
+    b.asm.lw(reg::T6, reg::T1, 4);
+    b.asm.lw(reg::T7, reg::T1, 8);
+    b.asm.lw(reg::T8, reg::T1, 12);
     b.asm.sw(reg::T4, reg::T2, 0);
-    b.asm.addiu(reg::T2, reg::T2, 4);
+    b.asm.sw(reg::T6, reg::T2, 4);
+    b.asm.sw(reg::T7, reg::T2, 8);
+    b.asm.sw(reg::T8, reg::T2, 12);
+    b.asm.addiu(reg::T1, reg::T1, 16);
+    b.asm.addiu(reg::T2, reg::T2, 16);
     b.asm.addiu(reg::T3, reg::T3, -1);
     b.asm.bne(reg::T3, reg::ZERO, cp_loop);
     b.asm.nop();
 
-    b.asm.addiu(reg::S0, reg::S0, 1);
     b.asm.addiu(reg::S1, reg::S1, -1);
     b.asm.addiu(reg::S2, reg::S2, 2048);
-    b.asm.beq(reg::ZERO, reg::ZERO, rd_loop);
+    b.asm.bne(reg::S1, reg::ZERO, rd_loop);
+    b.asm.nop();
+
+    // Ensure N_STATUS BUSY has cleared after the final sector drains.
+    let rd_wait_end = b.asm.here();
+    b.asm.lbu(reg::T1, reg::T0, 0x01);
+    b.asm.nop();
+    b.asm.andi(reg::T1, reg::T1, 0x80);
+    b.asm.bne(reg::T1, reg::ZERO, rd_wait_end);
     b.asm.nop();
 
     b.asm.bind(rd_done);
@@ -2200,6 +2249,14 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
         b.asm.nop();
     }
 
+    // Allocate 32 KB (16-sector) staging buffer for multi-sector `sceCdRead` / `StRead`.
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.asm.li32(reg::A1, 32768);
+    b.asm.mov(reg::A2, reg::ZERO);
+    b.jal_reloc(imp_alloc);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::ZERO, STATE_CDVD_READ_BUF);
+
     b.asm.bind(done);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.lw(reg::S0, reg::SP, 32);
@@ -2357,6 +2414,8 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let ncmd_ret = b.asm.new_label();
 
     // fno = 0x01: sceCdRead `{ lbn (+0), sectors (+4), ee_buf (+8), ... }`.
+    // Chunk up to 16 sectors (32 KB) per `CDVDMAN 06h` + `SIFMAN 07h` transfer
+    // when `STATE_CDVD_READ_BUF` is available, falling back to 1-sector reads.
     b.asm.addiu(reg::T0, reg::ZERO, 0x01);
     b.asm.bne(reg::A0, reg::T0, ncmd_try_05);
     b.asm.nop();
@@ -2367,26 +2426,41 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let nrd_loop = b.asm.here();
     b.asm.blez(reg::S2, ncmd_ok1);
     b.asm.nop();
+    b.asm.lw(reg::T0, reg::ZERO, STATE_CDVD_READ_BUF);
+    b.asm.addiu(reg::S4, reg::ZERO, 16);
+    let nrd_have_buf = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::ZERO, nrd_have_buf);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.addiu(reg::S4, reg::ZERO, 1);
+    b.asm.bind(nrd_have_buf);
+    // chunk ($s4) = min($s2, max_sectors)
+    b.asm.slt(reg::T1, reg::S2, reg::S4);
+    let nrd_cap_ok = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::ZERO, nrd_cap_ok);
+    b.asm.nop();
+    b.asm.mov(reg::S4, reg::S2);
+    b.asm.bind(nrd_cap_ok);
+    b.asm.sw(reg::T0, reg::SP, 0); // save buf in SifDmaTransfer.src
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.addiu(reg::A1, reg::ZERO, 1);
-    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A1, reg::S4);
+    b.asm.mov(reg::A2, reg::T0);
     b.asm.mov(reg::A3, reg::ZERO);
     b.jal_reloc(imp_cd_read);
     b.asm.nop();
-    // Build SifDmaTransfer at SP+0..+16: { src=IOP_CDVD_SECTOR_BUF, dest=ee_buf, size=2048, attr=0 }.
-    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
-    b.asm.sw(reg::T0, reg::SP, 0);
+    // Build SifDmaTransfer at SP+0..+16: { src=buf, dest=ee_buf, size=chunk*2048, attr=0 }.
+    b.asm.sll(reg::T0, reg::S4, 11); // chunk * 2048
     b.asm.sw(reg::S3, reg::SP, 4);
-    b.asm.addiu(reg::T0, reg::ZERO, 2048);
     b.asm.sw(reg::T0, reg::SP, 8);
     b.asm.sw(reg::ZERO, reg::SP, 12);
     b.asm.mov(reg::A0, reg::SP);
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
-    b.asm.addiu(reg::S1, reg::S1, 1);
-    b.asm.addiu(reg::S2, reg::S2, -1);
-    b.asm.addiu(reg::S3, reg::S3, 2048);
+    b.asm.sll(reg::T0, reg::S4, 11);
+    b.asm.addu(reg::S1, reg::S1, reg::S4);
+    b.asm.subu(reg::S2, reg::S2, reg::S4);
+    b.asm.addu(reg::S3, reg::S3, reg::T0);
     b.asm.beq(reg::ZERO, reg::ZERO, nrd_loop);
     b.asm.nop();
 
@@ -2488,25 +2562,44 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let st_rd_loop = b.asm.here();
     b.asm.blez(reg::S2, st_read_done);
     b.asm.nop();
+    b.asm.lw(reg::T0, reg::ZERO, STATE_CDVD_READ_BUF);
+    b.asm.addiu(reg::T2, reg::ZERO, 16);
+    let st_have_buf = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::ZERO, st_have_buf);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.addiu(reg::T2, reg::ZERO, 1);
+    b.asm.bind(st_have_buf);
+    b.asm.slt(reg::T1, reg::S2, reg::T2);
+    let st_cap_ok = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::ZERO, st_cap_ok);
+    b.asm.nop();
+    b.asm.mov(reg::T2, reg::S2);
+    b.asm.bind(st_cap_ok);
+    b.asm.sw(reg::T0, reg::SP, 0); // src = buf
+    b.asm.sw(reg::T2, reg::SP, 40); // save chunk count across jal
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.addiu(reg::A1, reg::ZERO, 1);
-    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A1, reg::T2);
+    b.asm.mov(reg::A2, reg::T0);
     b.asm.mov(reg::A3, reg::ZERO);
     b.jal_reloc(imp_cd_read);
     b.asm.nop();
-    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
-    b.asm.sw(reg::T0, reg::SP, 0);
+    b.asm.lw(reg::T2, reg::SP, 40);
+    b.asm.nop();
+    b.asm.sll(reg::T0, reg::T2, 11); // chunk * 2048
     b.asm.sw(reg::S3, reg::SP, 4);
-    b.asm.addiu(reg::T0, reg::ZERO, 2048);
     b.asm.sw(reg::T0, reg::SP, 8);
     b.asm.sw(reg::ZERO, reg::SP, 12);
     b.asm.mov(reg::A0, reg::SP);
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
-    b.asm.addiu(reg::S1, reg::S1, 1);
-    b.asm.addiu(reg::S2, reg::S2, -1);
-    b.asm.addiu(reg::S3, reg::S3, 2048);
+    b.asm.lw(reg::T2, reg::SP, 40);
+    b.asm.nop();
+    b.asm.sll(reg::T0, reg::T2, 11);
+    b.asm.addu(reg::S1, reg::S1, reg::T2);
+    b.asm.subu(reg::S2, reg::S2, reg::T2);
+    b.asm.addu(reg::S3, reg::S3, reg::T0);
     b.asm.beq(reg::ZERO, reg::ZERO, st_rd_loop);
     b.asm.nop();
 
@@ -3948,6 +4041,14 @@ pub fn build_sdrdrv_irx() -> Vec<u8> {
     b.asm.sw(reg::ZERO, reg::SP, 24);
     b.jal_reloc(imp_reg_rpc);
     b.asm.nop();
+    // Allocate 32 KB (16-sector) staging buffer for multi-sector `sceCdRead` / `StRead`.
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.asm.li32(reg::A1, 32768);
+    b.asm.mov(reg::A2, reg::ZERO);
+    b.jal_reloc(imp_alloc);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::ZERO, STATE_CDVD_READ_BUF);
+
     b.asm.bind(done);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.lw(reg::RA, reg::SP, 28);
