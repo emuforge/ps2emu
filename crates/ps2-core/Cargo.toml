@@ -18,6 +18,7 @@ forge-state.workspace = true
 sha1.workspace = true
 ps2-types.workspace = true
 ps2-ee.workspace = true
+ps2-ee-jit.workspace = true
 ps2-bus.workspace = true
 ps2-vu.workspace = true
 ps2-vif.workspace = true

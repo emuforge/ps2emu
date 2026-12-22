@@ -92,4 +92,12 @@ pub trait EeBus: Device {
     fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
         None
     }
+
+    /// Copies and clears the 4 KiB physical RAM page dirty bitmap accumulated
+    /// by DMA or bus writes since the last check. Returns `true` if any bit
+    /// was set and written into `out`.
+    #[inline]
+    fn take_dirty_ram_pages(&mut self, _out: &mut [u64; 128]) -> bool {
+        false
+    }
 }

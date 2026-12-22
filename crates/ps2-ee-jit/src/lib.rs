@@ -1,0 +1,119 @@
+//! Bit-exact native x86_64 dynamic recompiler for the PlayStation 2 Emotion
+//! Engine (R5900).
+//!
+//! Compiles EE basic blocks directly into host x86_64 machine code stored in
+//! W^X dual-mapped executable memory provided by `forge-jit-memory`. All hot
+//! integer ALU, 64-bit arithmetic, direct RAM/scratchpad loads and stores
+//! (including 128-bit `LQ`/`SQ`), branches, jumps, and block-to-block chaining
+//! run natively while preserving bit-identical `COP0.Count`, `COP0.Random`,
+//! `COP0.Perf`, and exception semantics against the [`ps2_ee::Ee`] interpreter.
+//!
+//! On unsupported hosts (such as WebAssembly or non-x86_64/non-Unix targets),
+//! [`EeJit::new`] returns `Err(...)` so callers fall back cleanly to the
+//! pure-Rust interpreter.
+#![deny(unsafe_code)]
+
+/// Diagnostic counters for EE JIT profiling and testing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JitStats {
+    /// Total basic blocks compiled.
+    pub blocks_compiled: u64,
+    /// Total 4 KiB page invalidations (CPU SMC or EE DMA writes).
+    pub page_invalidations: u64,
+    /// Total full cache flushes (reset, savestate load, TLB change, or heap full).
+    pub full_flushes: u64,
+    /// Total interpreter fallback steps taken.
+    pub interp_steps: u64,
+    /// Total compiled block entries from Rust.
+    pub entries: u64,
+    /// Total self-modifying code hits detected by compiled stores.
+    pub smc_hits: u64,
+    /// Total DMA-triggered code page invalidations.
+    pub dma_invalidations: u64,
+    /// Exits due to cycle limit / stop_pc.
+    pub exit_limit: u64,
+    /// Exits due to uncompiled direct-chain target.
+    pub exit_uncompiled: u64,
+    /// Exits due to remaining slice cycles < block_len.
+    pub exit_near_limit: u64,
+    /// Exits due to slow-path instruction (MMIO/COP/unaligned/unimplemented).
+    pub exit_interp_step: u64,
+    /// Times `compile_block` returned `None` (first insn uninlineable or non-RAM).
+    pub compile_none: u64,
+    /// Most recent PC and raw instruction word that returned `None` from `compile_block`.
+    pub last_cnone_pc: u32,
+    /// Raw instruction word at `last_cnone_pc` (0 if non-RAM).
+    pub last_cnone_word: u32,
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+mod jit;
+#[cfg(all(target_arch = "x86_64", unix))]
+mod x64;
+
+#[cfg(all(target_arch = "x86_64", unix))]
+pub use jit::EeJit;
+
+#[cfg(not(all(target_arch = "x86_64", unix)))]
+mod stub {
+    use ps2_ee::Ee;
+    use ps2_ee::cop0::Cop0;
+    use ps2_types::Cycle;
+    use ps2_types::bus::EeBus;
+
+    use crate::JitStats;
+
+    /// Fallback stub on hosts without native x86_64 Unix JIT support.
+    #[derive(Debug)]
+    pub struct EeJit;
+
+    impl EeJit {
+        /// Always returns `Err` on unsupported targets so callers fall back to
+        /// the pure-Rust interpreter.
+        pub fn new() -> Result<Self, String> {
+            Err("EE native JIT is only available on x86_64 Unix hosts".into())
+        }
+
+        /// Discards compiled blocks (no-op on unsupported hosts).
+        pub fn invalidate_all(&mut self) {}
+
+        /// Invalidates any compiled blocks on 4 KiB pages marked in `dirty`.
+        pub fn invalidate_dirty_pages(&mut self, _dirty: &[u64; 128]) {}
+
+        /// Returns zeroed diagnostic statistics.
+        #[must_use]
+        pub const fn stats(&self) -> JitStats {
+            JitStats {
+                blocks_compiled: 0,
+                page_invalidations: 0,
+                full_flushes: 0,
+                interp_steps: 0,
+                entries: 0,
+                smc_hits: 0,
+                dma_invalidations: 0,
+            }
+        }
+
+        /// Runs the EE interpreter directly on unsupported hosts.
+        pub fn run_slice<B: EeBus>(
+            &mut self,
+            ee: &mut Ee,
+            target: Cycle,
+            stop_pc0: u32,
+            stop_pc1: u32,
+            bus: &mut B,
+            next_limit_and_sync: impl FnMut(&mut Cop0, &mut B) -> Cycle,
+        ) -> Cycle {
+            ee.run_slice(target, stop_pc0, stop_pc1, bus, next_limit_and_sync)
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", unix)))]
+pub use stub::EeJit;
+
+/// Returns `true` when this host target supports the native R5900 EE JIT.
+#[must_use]
+pub const fn is_supported() -> bool {
+    cfg!(all(target_arch = "x86_64", unix))
+}

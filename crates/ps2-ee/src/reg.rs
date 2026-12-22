@@ -12,6 +12,7 @@ use forge_state::state_struct;
 
 /// A 128-bit general-purpose register stored as little-endian `[lo, hi]`
 /// doublewords.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Reg128 {
     /// Low 64 bits (bits 63..0), used by standard MIPS III/IV instructions.

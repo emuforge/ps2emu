@@ -43,6 +43,7 @@ pub use frame::{FrameClock, RunSummary, Settings, StopReason, VideoStandard};
 pub use ps2_bus::KPUTCHAR_CAP;
 pub use ps2_ee::StepObserver;
 pub use ps2_ee::cop0::status as ee_status;
+pub use ps2_ee_jit::JitStats;
 /// Size of IOP main RAM in bytes (2 MB; `ps2tek`, "Memory Map").
 pub const IOP_RAM_LEN: usize = ps2_iop::RAM_LEN;
 
@@ -144,6 +145,60 @@ pub struct PowerOn {
     pub seed: u64,
 }
 
+/// Emotion Engine CPU execution backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CpuMode {
+    /// Use the native dynamic recompiler when available on this host, falling
+    /// back transparently to the pure-Rust interpreter otherwise.
+    #[default]
+    Jit,
+    /// Force the pure-Rust R5900 interpreter.
+    Interpreter,
+}
+
+/// Non-serialized host-local EE JIT slot ignored by savestates and equality.
+#[derive(Default)]
+struct EeJitSlot {
+    jit: Option<Box<ps2_ee_jit::EeJit>>,
+    init_attempted: bool,
+}
+
+impl EeJitSlot {
+    fn get_or_init(&mut self) -> Option<&mut ps2_ee_jit::EeJit> {
+        if !self.init_attempted {
+            self.init_attempted = true;
+            self.jit = ps2_ee_jit::EeJit::new().ok().map(Box::new);
+        }
+        self.jit.as_deref_mut()
+    }
+
+    fn invalidate_all(&mut self) {
+        if let Some(jit) = self.jit.as_deref_mut() {
+            jit.invalidate_all();
+        }
+    }
+}
+
+impl Clone for EeJitSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for EeJitSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.jit.is_some() { "EeJitSlot(active)" } else { "EeJitSlot(none)" })
+    }
+}
+
+impl PartialEq for EeJitSlot {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for EeJitSlot {}
+
 /// The console: every hardware part, the master EE cycle, the one [`Deadline`]
 /// the EE loop compares with, and the slice rule for the other processors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +220,10 @@ pub struct Machine {
     frame_clock: FrameClock,
     /// Whether host picture/sound rendering is skipped without altering guest state.
     headless: bool,
+    /// Selected Emotion Engine CPU backend (excluded from savestates).
+    cpu_mode: CpuMode,
+    /// Lazily-initialized native EE dynamic recompiler (excluded from savestates).
+    ee_jit: EeJitSlot,
     /// The Emotion Engine's processor (R5900, COP0, COP1).
     pub ee: ps2_ee::Ee,
     /// The EE's bus: main RAM, scratchpad, DMAC, INTC, timers, BIOS ROM.
@@ -234,6 +293,8 @@ impl Default for Machine {
             deadline: Deadline::default(),
             frame_clock: FrameClock::new(VideoStandard::Ntsc),
             headless: false,
+            cpu_mode: CpuMode::default(),
+            ee_jit: EeJitSlot::default(),
             ee: ps2_ee::Ee::default(),
             bus: ps2_bus::Bus::default(),
             vus: ps2_vu::Vus::default(),
@@ -257,6 +318,8 @@ state_struct!(
         deadline,
         frame_clock,
         headless,
+        cpu_mode,
+        ee_jit,
         ee,
         bus,
         vus,
@@ -1847,6 +1910,11 @@ impl EeBus for BusView<'_> {
     fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
         (!self.bus.any_dma_runnable()).then_some(self.bus.ram.as_mut_slice())
     }
+
+    #[inline]
+    fn take_dirty_ram_pages(&mut self, out: &mut [u64; 128]) -> bool {
+        self.bus.dma_dirty_pages.take_into(out)
+    }
 }
 
 impl Machine {
@@ -1877,6 +1945,8 @@ impl Machine {
             deadline: Deadline::default(),
             frame_clock: FrameClock::new(VideoStandard::from_pal(pal)),
             headless: false,
+            cpu_mode: CpuMode::default(),
+            ee_jit: EeJitSlot::default(),
             ee: ps2_ee::Ee::new(),
             bus,
             vus,
@@ -1932,6 +2002,8 @@ impl Machine {
         self.vu1_micro_active = false;
         self.ee.reset();
         self.bus.reset(power_on.ram_fill);
+        self.bus.dma_dirty_pages.clear();
+        self.ee_jit.invalidate_all();
         reset_vu_in_place(&mut self.vus.vu0, ps2_vu::Unit::Vu0, self.slice_cycles);
         reset_vu_in_place(&mut self.vus.vu1, ps2_vu::Unit::Vu1, self.slice_cycles);
         self.vifs.vif0.reset();
@@ -2014,6 +2086,8 @@ impl Machine {
         let _ = elf::parse(bytes)?;
         self.reset(power_on);
         let loaded = elf::load_into_ram(bytes, &mut self.bus.ram)?;
+        self.ee_jit.invalidate_all();
+        self.bus.dma_dirty_pages.clear();
         self.ee.pc = loaded.entry;
         self.ee.next_pc = loaded.entry.wrapping_add(4);
         self.ee.in_delay_slot = false;
@@ -2075,6 +2149,8 @@ impl Machine {
         );
 
         let loaded = elf::load_into_ram(bytes, &mut self.bus.ram)?;
+        self.ee_jit.invalidate_all();
+        self.bus.dma_dirty_pages.clear();
         self.ee.pc = loaded.entry;
         self.ee.next_pc = loaded.entry.wrapping_add(4);
         self.ee.in_delay_slot = false;
@@ -2346,6 +2422,9 @@ impl Machine {
         }
         staged.frame_clock = FrameClock::at_cycle(staged.now, staged.video_standard());
         staged.refresh_deadline();
+        staged.ee_jit = std::mem::take(&mut self.ee_jit);
+        staged.ee_jit.invalidate_all();
+        staged.bus.dma_dirty_pages.clear();
         *self = staged;
         Ok(())
     }
@@ -2651,6 +2730,77 @@ impl Machine {
         let bios = ps2_bios::build();
         self.bus.set_rom_shared(Arc::clone(&bios.rom));
         ps2_bios::overlay_ee_kernel(&mut self.bus.ram, &bios, preserve_ranges);
+        self.ee_jit.invalidate_all();
+        self.bus.dma_dirty_pages.clear();
+    }
+
+    /// Selects the Emotion Engine execution backend (`CpuMode::Jit` or
+    /// `CpuMode::Interpreter`).
+    pub fn set_cpu_mode(&mut self, mode: CpuMode) {
+        self.cpu_mode = mode;
+    }
+
+    /// Returns the currently selected Emotion Engine execution backend.
+    #[must_use]
+    pub const fn cpu_mode(&self) -> CpuMode {
+        self.cpu_mode
+    }
+
+    /// Invalidates all compiled EE JIT blocks (e.g. after direct host RAM edits).
+    pub fn invalidate_jit(&mut self) {
+        self.ee_jit.invalidate_all();
+        self.bus.dma_dirty_pages.clear();
+    }
+
+    /// Returns EE JIT diagnostic counters if the JIT has been initialized.
+    #[must_use]
+    pub fn ee_jit_stats(&self) -> Option<JitStats> {
+        self.ee_jit.jit.as_deref().map(ps2_ee_jit::EeJit::stats)
+    }
+
+    /// Runs one EE slice up to `target` (stopping early at `stop_pc0` or
+    /// `stop_pc1`) using either the native EE JIT or the interpreter.
+    fn run_ee_slice<'a>(
+        &'a mut self,
+        target: Cycle,
+        stop_pc0: u32,
+        stop_pc1: u32,
+        peers: Option<&'a mut dyn DmaPeers>,
+    ) -> Cycle {
+        let jit = match self.cpu_mode {
+            CpuMode::Jit => self.ee_jit.get_or_init(),
+            CpuMode::Interpreter => None,
+        };
+        let mut view = BusView {
+            bus: &mut self.bus,
+            vus: &mut self.vus,
+            vifs: &mut self.vifs,
+            gif: &mut self.gif,
+            gs: &mut self.gs,
+            ipu: &mut self.ipu,
+            sif: &mut self.sif,
+            iop: &mut self.iop,
+            spu2: &mut self.spu2,
+            cdvd: &mut self.cdvd,
+            sio2: &mut self.sio2,
+            disc: self.disc.as_ref(),
+            deadline: &mut self.deadline,
+            slice_cycles: self.slice_cycles,
+            iop_active: self.iop_active,
+            vu0_micro_active: &mut self.vu0_micro_active,
+            vu1_micro_active: &mut self.vu1_micro_active,
+            signals_dirty: true,
+            peers,
+        };
+        if let Some(jit) = jit {
+            jit.run_slice(&mut self.ee, target, stop_pc0, stop_pc1, &mut view, |cop0, v| {
+                v.sync_signals_and_deadline(cop0)
+            })
+        } else {
+            self.ee.run_slice(target, stop_pc0, stop_pc1, &mut view, |cop0, v| {
+                v.sync_signals_and_deadline(cop0)
+            })
+        }
     }
 
     /// Executes one Emotion Engine instruction (or takes a pending EE
@@ -2846,12 +2996,7 @@ impl Machine {
             self.catch_up_due();
         }
         while self.now < target {
-            let reached = {
-                let (ee, mut view) = self.split_ee();
-                ee.run_slice(target, u32::MAX, u32::MAX, &mut view, |cop0, v| {
-                    v.sync_signals_and_deadline(cop0)
-                })
-            };
+            let reached = self.run_ee_slice(target, u32::MAX, u32::MAX, None);
             self.now = reached;
             self.ee.at = self.now;
             if self.deadline.reached(self.now) {
@@ -2872,12 +3017,7 @@ impl Machine {
             self.catch_up_due_with_peers(peers);
         }
         while self.now < target {
-            let reached = {
-                let (ee, mut view) = self.split_ee_with_peers(peers);
-                ee.run_slice(target, u32::MAX, u32::MAX, &mut view, |cop0, v| {
-                    v.sync_signals_and_deadline(cop0)
-                })
-            };
+            let reached = self.run_ee_slice(target, u32::MAX, u32::MAX, Some(peers));
             self.now = reached;
             self.ee.at = self.now;
             if self.deadline.reached(self.now) {
@@ -2992,15 +3132,9 @@ impl Machine {
             if fast_slice {
                 while self.now < segment_end {
                     let reached = if let Some(peers) = external_peers.as_deref_mut() {
-                        let (ee, mut view) = self.split_ee_with_peers(peers);
-                        ee.run_slice(segment_end, stop_pc0, stop_pc1, &mut view, |cop0, v| {
-                            v.sync_signals_and_deadline(cop0)
-                        })
+                        self.run_ee_slice(segment_end, stop_pc0, stop_pc1, Some(peers))
                     } else {
-                        let (ee, mut view) = self.split_ee();
-                        ee.run_slice(segment_end, stop_pc0, stop_pc1, &mut view, |cop0, v| {
-                            v.sync_signals_and_deadline(cop0)
-                        })
+                        self.run_ee_slice(segment_end, stop_pc0, stop_pc1, None)
                     };
                     self.now = reached;
                     self.ee.at = self.now;

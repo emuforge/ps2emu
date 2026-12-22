@@ -84,6 +84,78 @@ pub const KPUTCHAR_CAP: usize = 4096;
 /// wait costs await timing tests (`ps2-ee` models cache-miss fills separately).
 const ACCESS_COST: Cost = 0;
 
+/// Non-serialized 4 KB page dirty bitmap for EE DMA writes into 32 MB main RAM
+/// (8,192 pages = 128 x `u64` words), used by `ps2-ee-jit` for O(1) DMA SMC
+/// invalidation without affecting savestates or structural equality.
+#[derive(Clone, Copy, Debug)]
+pub struct DmaDirtyPages {
+    /// One bit per 4 KB physical page in 32 MB EE Main RAM.
+    pub pages: [u64; 128],
+    /// Fast summary flag indicating whether any bit in `pages` is set.
+    pub any: bool,
+}
+
+impl Default for DmaDirtyPages {
+    fn default() -> Self {
+        Self { pages: [0u64; 128], any: false }
+    }
+}
+
+impl PartialEq for DmaDirtyPages {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DmaDirtyPages {}
+
+impl DmaDirtyPages {
+    /// Marks the 4 KB physical RAM page containing byte offset `off` as dirty.
+    #[inline(always)]
+    pub fn mark_offset(&mut self, off: usize) {
+        let page = (off >> 12) & 0x1FFF;
+        self.pages[page >> 6] |= 1u64 << (page & 63);
+        self.any = true;
+    }
+
+    /// Marks the 4 KB physical RAM page(s) overlapping `[off, off + len)` as dirty.
+    #[inline(always)]
+    pub fn mark_range(&mut self, off: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let first = (off >> 12) & 0x1FFF;
+        let last = (off.saturating_add(len - 1) >> 12) & 0x1FFF;
+        self.pages[first >> 6] |= 1u64 << (first & 63);
+        if last != first {
+            self.pages[last >> 6] |= 1u64 << (last & 63);
+        }
+        self.any = true;
+    }
+
+    /// Copies and clears all dirty page bits into `out`, returning `true` if any were set.
+    #[inline]
+    pub fn take_into(&mut self, out: &mut [u64; 128]) -> bool {
+        if !self.any {
+            return false;
+        }
+        *out = self.pages;
+        self.pages.fill(0);
+        self.any = false;
+        true
+    }
+
+    /// Clears all dirty page bits.
+    #[inline]
+    pub fn clear(&mut self) {
+        if self.any {
+            self.pages.fill(0);
+            self.any = false;
+        }
+    }
+}
+
 /// Non-serialized cached boolean ignored by structural equality checks.
 #[derive(Clone, Copy, Debug, Default)]
 struct CachedBool(bool);
@@ -138,6 +210,8 @@ pub struct Bus {
     /// Cached result of `dmac.enabled() && dmac::has_runnable_channel(...)` so
     /// hot main RAM accesses and `next_event()` avoid scanning all 10 channels.
     dma_runnable_cached: CachedBool,
+    /// Non-serialized 4 KB page dirty bitmap updated on every DMAC write to EE RAM.
+    pub dma_dirty_pages: DmaDirtyPages,
 }
 
 impl Default for Bus {
@@ -161,6 +235,7 @@ impl Default for Bus {
             kputchar_buf: [0; KPUTCHAR_CAP],
             kputchar_len: 0,
             dma_runnable_cached: CachedBool(false),
+            dma_dirty_pages: DmaDirtyPages::default(),
         }
     }
 }
@@ -182,7 +257,7 @@ state_struct!(
         rdram_init,
         rdram_devid,
     }
-    skip { rom, kputchar_buf, kputchar_len, dma_runnable_cached }
+    skip { rom, kputchar_buf, kputchar_len, dma_runnable_cached, dma_dirty_pages }
 );
 
 impl Bus {
@@ -445,6 +520,7 @@ impl Bus {
                     &mut self.channels,
                     &mut self.ram,
                     &mut self.scratchpad,
+                    &mut self.dma_dirty_pages,
                     from,
                     to,
                     peers,
@@ -503,6 +579,7 @@ impl Bus {
         let off = offset as usize;
         if let Some(slice) = self.ram.get_mut(off..off + N) {
             slice.copy_from_slice(&bytes);
+            self.dma_dirty_pages.mark_range(off, N);
         }
         ACCESS_COST
     }

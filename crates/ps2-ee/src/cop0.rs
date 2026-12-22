@@ -818,6 +818,100 @@ impl Cop0 {
         (low as u64) | ((self.tlb_version.0 as u64) << 32)
     }
 
+    /// Compact key covering the COP0 state that determines TLB-backed fastmem
+    /// mappings (`ERL`, `EntryHi.ASID`, and `tlb_version`). Privilege changes
+    /// (`KSU`/`EXL`) are excluded so syscalls and interrupts never flush the
+    /// JIT cache.
+    #[must_use]
+    #[inline]
+    pub const fn fast_tlb_key(&self) -> u64 {
+        let low = (self.status & status::ERL) | ((self.entry_hi & 0xFF) << 8);
+        (low as u64) | ((self.tlb_version.0 as u64) << 32)
+    }
+
+    /// Bitmask describing which virtual address windows are linearly mapped to
+    /// writable 32 MB EE Main RAM or 16 KB Scratchpad under the current TLB
+    /// and `ERL` state (excluding privilege-dependent `kseg0`/`kseg1`, which
+    /// callers OR in dynamically via [`Self::privilege`]):
+    /// - bit 0 (`0x01`): `0000_0000h..0200_0000h` -> physical RAM `0..32 MB`
+    /// - bit 1 (`0x02`): `2000_0000h..2200_0000h` -> physical RAM `0..32 MB`
+    /// - bit 3 (`0x08`): `7000_0000h..7000_4000h` -> 16 KB Scratchpad
+    #[must_use]
+    pub fn fast_ram_flags(&self) -> u8 {
+        let mut flags = 0u8;
+        if (self.status & status::ERL) != 0 {
+            flags |= 0x01;
+            return flags;
+        }
+        // Check 0000_0000h..0200_0000h in 1 MB steps and ensure no smaller
+        // overlapping TLB entry overrides any page inside them.
+        let mut kuseg_ok = true;
+        let mut uncached_ok = true;
+        for mb in 0..32u32 {
+            let va_k = mb << 20;
+            match self.translate_with_writable(va_k, AccessKind::Store) {
+                Ok((Translation::Physical { phys, .. }, true)) if phys == va_k => {}
+                _ => {
+                    kuseg_ok = false;
+                    break;
+                }
+            }
+        }
+        for mb in 0..32u32 {
+            let va_u = 0x2000_0000 + (mb << 20);
+            match self.translate_with_writable(va_u, AccessKind::Store) {
+                Ok((Translation::Physical { phys, .. }, true)) if phys == (mb << 20) => {}
+                _ => {
+                    uncached_ok = false;
+                    break;
+                }
+            }
+        }
+        // Ensure no valid TLB entry covers a sub-1 MB page inside 0..32 MB or
+        // 2000_0000h..2200_0000h with a different mapping.
+        let asid = self.entry_hi & 0xFF;
+        for entry in &self.tlb {
+            let page_size = (u32::from(entry.mask) + 1) << 12;
+            let vpn2_base = entry.vpn2 << 13;
+            let span = page_size.saturating_mul(2);
+            if !entry.global && u32::from(entry.asid) != asid {
+                continue;
+            }
+            if page_size < (1 << 20) {
+                if vpn2_base < 0x0200_0000 {
+                    kuseg_ok = false;
+                }
+                if (0x2000_0000..0x2200_0000).contains(&vpn2_base) {
+                    uncached_ok = false;
+                }
+            } else if span == 0 {
+                kuseg_ok = false;
+                uncached_ok = false;
+            }
+        }
+        if kuseg_ok {
+            flags |= 0x01;
+        }
+        if uncached_ok {
+            flags |= 0x02;
+        }
+        let mut spr_ok = true;
+        for page in 0..4u32 {
+            let off = page << 12;
+            if !matches!(
+                self.translate_with_writable(0x7000_0000 + off, AccessKind::Store),
+                Ok((Translation::Scratchpad { offset }, true)) if offset == off
+            ) {
+                spr_ok = false;
+                break;
+            }
+        }
+        if spr_ok {
+            flags |= 0x08;
+        }
+        flags
+    }
+
     /// Reads a COP0 register (`MFC0`).
     ///
     /// Unimplemented register numbers return 0 (not known whether hardware

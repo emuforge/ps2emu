@@ -1,0 +1,18 @@
+[package]
+name = "ps2-ee-jit"
+description = "Bit-exact native x86_64 dynamic recompiler for the PlayStation 2 Emotion Engine (R5900)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ps2-types.workspace = true
+ps2-ee.workspace = true
+forge-jit-memory.workspace = true

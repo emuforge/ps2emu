@@ -21,6 +21,7 @@ forge-app = { git = "https://github.com/emuforge/forge", rev = "7f55c953de671309
 forge-c = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
 forge-disc = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
 forge-firmware = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
 forge-lab = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
 forge-r3000 = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
 forge-state = { git = "https://github.com/emuforge/forge", rev = "7f55c953de6713093e420bc5adf3864a3c442225" }
@@ -28,6 +29,7 @@ jpeg-encoder = "0.7"
 sha1 = "0.10"
 ps2-types = { path = "crates/ps2-types" }
 ps2-ee = { path = "crates/ps2-ee" }
+ps2-ee-jit = { path = "crates/ps2-ee-jit" }
 ps2-bus = { path = "crates/ps2-bus" }
 ps2-vu = { path = "crates/ps2-vu" }
 ps2-vif = { path = "crates/ps2-vif" }

@@ -19,8 +19,8 @@ use forge_disc::Disc;
 use ps2_core::elf;
 use ps2_core::identify::{identify_disc, read_disc_file};
 use ps2_core::{
-    DEFAULT_SIDELOAD_SP, IopTtyRing, KPUTCHAR_CAP, Machine, MachineObserver, PowerOn, RunOptions,
-    RunSummary, Settings, StepObserver, StopReason, VideoStandard,
+    CpuMode, DEFAULT_SIDELOAD_SP, IopTtyRing, KPUTCHAR_CAP, Machine, MachineObserver, PowerOn,
+    RunOptions, RunSummary, Settings, StepObserver, StopReason, VideoStandard,
 };
 use ps2_types::Cycle;
 
@@ -67,6 +67,7 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
   --trace-syscalls      `run`: log EE SYSCALL entries and SIF1 BIND/CALL packets to stderr
   --trace-sif           `run`: log SIF1 RESET/BIND/CALL packets to stderr (without syscall spam)
   --dump-frame PATH     `run`: write the final displayed 1x frame as JPEG to PATH
+  --cpu MODE            EE CPU backend: auto, jit (default), or interpreter
 
 It ends with status 3 when the core refuses the ELF.
 ";
@@ -101,6 +102,7 @@ struct Options {
     trace_syscalls: bool,
     trace_sif: bool,
     dump_frame: Option<String>,
+    cpu_mode: CpuMode,
     #[cfg(feature = "firmware")]
     firmware: Option<String>,
     #[cfg(feature = "firmware")]
@@ -203,6 +205,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         trace_syscalls: false,
         trace_sif: false,
         dump_frame: None,
+        cpu_mode: CpuMode::Jit,
         #[cfg(feature = "firmware")]
         firmware: None,
         #[cfg(feature = "firmware")]
@@ -265,6 +268,14 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--dump-frame" => {
                 opts.dump_frame = Some(next_arg(rest, &mut i, "--dump-frame")?.to_owned());
             }
+            "--cpu" => {
+                let raw = next_arg(rest, &mut i, "--cpu")?;
+                opts.cpu_mode = match raw {
+                    "auto" | "jit" => CpuMode::Jit,
+                    "interpreter" | "interp" => CpuMode::Interpreter,
+                    _ => return Err(format!("--cpu expects auto|jit|interpreter, got `{raw}`")),
+                };
+            }
             #[cfg(feature = "firmware")]
             "--firmware" => {
                 opts.firmware = Some(next_arg(rest, &mut i, "--firmware")?.to_owned());
@@ -321,9 +332,11 @@ fn load_machine_for_opts(
     sp: u32,
     headless: bool,
     bios: bool,
+    cpu_mode: CpuMode,
 ) -> Result<(Machine, Option<u32>), String> {
     let mut machine = Machine::with_settings(settings);
     machine.set_headless(headless);
+    machine.set_cpu_mode(cpu_mode);
     if let Some(disc) = disc {
         machine.attach_disc(disc);
     }
@@ -347,8 +360,9 @@ fn load_machine(
     settings: Settings,
     sp: u32,
     headless: bool,
+    cpu_mode: CpuMode,
 ) -> Result<Machine, String> {
-    load_machine_for_opts(elf_bytes, None, settings, sp, headless, false).map(|(m, _)| m)
+    load_machine_for_opts(elf_bytes, None, settings, sp, headless, false, cpu_mode).map(|(m, _)| m)
 }
 
 /// The four per-frame hashes written by `verify`: memory, picture, sound, state.
@@ -370,16 +384,18 @@ fn core_hash(machine: &mut Machine, state_buf: &mut Vec<u8>) -> u64 {
 }
 
 /// Runs `verify` or `core`, writing binary little-endian hashes into `out`.
+#[allow(clippy::too_many_arguments)]
 fn run_hashes(
     command: &str,
     elf_bytes: &[u8],
     settings: Settings,
     sp: u32,
     headless: bool,
+    cpu_mode: CpuMode,
     frames: usize,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    let mut machine = load_machine(elf_bytes, settings, sp, headless)?;
+    let mut machine = load_machine(elf_bytes, settings, sp, headless, cpu_mode)?;
     let mut state_buf = Vec::new();
     for _ in 0..frames {
         machine.run_frame();
@@ -402,10 +418,11 @@ fn run_reload(
     elf_bytes: &[u8],
     settings: Settings,
     sp: u32,
+    cpu_mode: CpuMode,
     frames: usize,
 ) -> Result<usize, String> {
-    let mut old = load_machine(elf_bytes, settings, sp, false)?;
-    let mut other = load_machine(elf_bytes, settings, sp, false)?;
+    let mut old = load_machine(elf_bytes, settings, sp, false, cpu_mode)?;
+    let mut other = load_machine(elf_bytes, settings, sp, false, cpu_mode)?;
     let mut state_buf = Vec::new();
     let mut old_buf = Vec::new();
     let mut other_buf = Vec::new();
@@ -804,6 +821,25 @@ fn format_regs(machine: &Machine) -> String {
         }
         out.push('\n');
     }
+    if let Some(stats) = machine.ee_jit_stats() {
+        out.push_str(&format!(
+            "jit: blocks={} entries={} interp={} smc={} page_inv={} dma_inv={} flushes={} limit={} uncomp={} near={} slow={} cnone={} last_cnone=0x{:08x}:0x{:08x}\n",
+            stats.blocks_compiled,
+            stats.entries,
+            stats.interp_steps,
+            stats.smc_hits,
+            stats.page_invalidations,
+            stats.dma_invalidations,
+            stats.full_flushes,
+            stats.exit_limit,
+            stats.exit_uncompiled,
+            stats.exit_near_limit,
+            stats.exit_interp_step,
+            stats.compile_none,
+            stats.last_cnone_pc,
+            stats.last_cnone_word,
+        ));
+    }
     out
 }
 
@@ -900,6 +936,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 let (mut machine, exit_pc) = if is_irx {
                     let mut m = Machine::with_settings(settings);
                     m.set_headless(opts.headless);
+                    m.set_cpu_mode(opts.cpu_mode);
                     let exit_pc = m.load_irx_with_bios(elf_bytes, settings.power_on)?;
                     (m, Some(exit_pc))
                 } else {
@@ -911,6 +948,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                         opts.sp,
                         opts.headless,
                         opts.bios,
+                        opts.cpu_mode,
                     )?
                 };
                 let mut kputchar_sink = opts.kputchar.then(Vec::new);
@@ -936,7 +974,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     let (w, h, len) = machine.gs.readout_display_frame(&mut rgba);
                     if w > 0 && h > 0 && len > 0 {
                         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-                        for px in rgba[..len].chunks_exact(4) {
+                        for px in rgba[..len].as_chunks::<4>().0 {
                             rgb.extend_from_slice(&px[..3]);
                         }
                         let mut jpeg = Vec::new();
@@ -982,13 +1020,14 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 settings,
                 opts.sp,
                 opts.headless,
+                opts.cpu_mode,
                 frames,
                 &mut writer,
             )?;
             println!("{frames} frames");
         }
         "reload" => {
-            let checked = run_reload(elf_bytes, settings, opts.sp, frames)?;
+            let checked = run_reload(elf_bytes, settings, opts.sp, opts.cpu_mode, frames)?;
             println!("{checked} frames after loading were the same");
         }
         other => return Err(format!("unknown command `{other}`\n\n{USAGE}")),
@@ -1158,16 +1197,43 @@ mod tests {
         let settings = Settings::default();
 
         let mut verify_out = Vec::new();
-        run_hashes("verify", &elf, settings, DEFAULT_SIDELOAD_SP, false, 1, &mut verify_out)
-            .expect("verify succeeds");
+        run_hashes(
+            "verify",
+            &elf,
+            settings,
+            DEFAULT_SIDELOAD_SP,
+            false,
+            CpuMode::Jit,
+            1,
+            &mut verify_out,
+        )
+        .expect("verify succeeds");
         assert_eq!(verify_out.len(), 32);
 
         let mut core_normal = Vec::new();
         let mut core_headless = Vec::new();
-        run_hashes("core", &elf, settings, DEFAULT_SIDELOAD_SP, false, 1, &mut core_normal)
-            .expect("core succeeds");
-        run_hashes("core", &elf, settings, DEFAULT_SIDELOAD_SP, true, 1, &mut core_headless)
-            .expect("core --headless succeeds");
+        run_hashes(
+            "core",
+            &elf,
+            settings,
+            DEFAULT_SIDELOAD_SP,
+            false,
+            CpuMode::Jit,
+            1,
+            &mut core_normal,
+        )
+        .expect("core succeeds");
+        run_hashes(
+            "core",
+            &elf,
+            settings,
+            DEFAULT_SIDELOAD_SP,
+            true,
+            CpuMode::Jit,
+            1,
+            &mut core_headless,
+        )
+        .expect("core --headless succeeds");
         assert_eq!(core_normal.len(), 8);
         assert_eq!(core_normal, core_headless);
     }
@@ -1175,15 +1241,21 @@ mod tests {
     #[test]
     fn reload_succeeds_and_checks_frames() {
         let elf = make_spin_elf(0x0010_0000);
-        let checked =
-            run_reload(&elf, Settings::default(), DEFAULT_SIDELOAD_SP, 2).expect("reload succeeds");
+        let checked = run_reload(&elf, Settings::default(), DEFAULT_SIDELOAD_SP, CpuMode::Jit, 2)
+            .expect("reload succeeds");
         assert_eq!(checked, 1);
     }
 
     #[test]
     fn bad_elf_returns_refused_error_for_status_3() {
-        let err = load_machine(b"not an elf", Settings::default(), DEFAULT_SIDELOAD_SP, false)
-            .unwrap_err();
+        let err = load_machine(
+            b"not an elf",
+            Settings::default(),
+            DEFAULT_SIDELOAD_SP,
+            false,
+            CpuMode::Jit,
+        )
+        .unwrap_err();
         assert!(err.starts_with("refused: "), "unexpected error: {err}");
     }
 
@@ -1227,6 +1299,7 @@ mod tests {
             trace_syscalls: false,
             trace_sif: false,
             dump_frame: None,
+            cpu_mode: CpuMode::Jit,
         };
         assert!(dispatch(&ok_opts, &elf, None).is_ok());
 
@@ -1238,7 +1311,8 @@ mod tests {
     fn memory_dump_formats_ram_and_scratchpad_and_rejects_unmapped_ranges() {
         let (elf, main_loop) = make_store_and_loop_elf(0x0010_0000);
         let mut machine =
-            load_machine(&elf, Settings::default(), DEFAULT_SIDELOAD_SP, true).expect("loads");
+            load_machine(&elf, Settings::default(), DEFAULT_SIDELOAD_SP, true, CpuMode::Jit)
+                .expect("loads");
         let summary = machine.run_until_pc(main_loop, 1, Some(1_000));
         assert_eq!(summary.stop, StopReason::ReachedPc);
 
@@ -1332,9 +1406,16 @@ mod tests {
         let count: u16 = 5000;
         let elf = make_bios_kputchar_and_exit_elf(entry, count);
 
-        let (mut machine, exit_pc) =
-            load_machine_for_opts(&elf, None, Settings::default(), DEFAULT_SIDELOAD_SP, true, true)
-                .expect("loads with BIOS");
+        let (mut machine, exit_pc) = load_machine_for_opts(
+            &elf,
+            None,
+            Settings::default(),
+            DEFAULT_SIDELOAD_SP,
+            true,
+            true,
+            CpuMode::Jit,
+        )
+        .expect("loads with BIOS");
         assert!(exit_pc.is_some());
 
         let mut sink = Vec::new();

@@ -693,6 +693,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-jit-memory"
+version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "forge-lab"
 version = "0.1.0"
 source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
@@ -1957,6 +1965,7 @@ dependencies = [
  "ps2-bus",
  "ps2-cdvd",
  "ps2-ee",
+ "ps2-ee-jit",
  "ps2-gif",
  "ps2-gs",
  "ps2-iop",
@@ -1975,6 +1984,15 @@ name = "ps2-ee"
 version = "0.1.0"
 dependencies = [
  "forge-state",
+ "ps2-types",
+]
+
+[[package]]
+name = "ps2-ee-jit"
+version = "0.1.0"
+dependencies = [
+ "forge-jit-memory",
+ "ps2-ee",
  "ps2-types",
 ]
 
@@ -2090,6 +2108,7 @@ version = "0.1.0"
 dependencies = [
  "forge-disc",
  "forge-firmware",
+ "jpeg-encoder",
  "ps2-bios",
  "ps2-core",
  "ps2-types",

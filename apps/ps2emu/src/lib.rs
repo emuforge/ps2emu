@@ -24,7 +24,7 @@ use ps2_bios::system_cnf::VideoMode;
 use ps2_core::identify::{
     MediaKind, TitleIdentity, identify_elf_bytes, identify_path, read_disc_file,
 };
-use ps2_core::{Machine, PowerOn, VideoStandard};
+use ps2_core::{CpuMode, Machine, PowerOn, VideoStandard};
 use ps2_sio2::memcard::{CARD_BYTE_SIZE, MemcardState};
 use ps2_sio2::pad::{Pad, PadInput, buttons as pad_buttons};
 use ps2_types::clock::EE_HZ;
@@ -42,7 +42,7 @@ const DESKTOP_ENTRY: &str = include_str!("../../../packaging/linux/ps2emu.deskto
 pub const SETTING_REGION: usize = 0;
 /// Setting index: optical disc speed (`Console`, `Fast`).
 pub const SETTING_DISC_SPEED: usize = 1;
-/// Setting index: CPU execution engine (`Interpreter`).
+/// Setting index: CPU execution engine (`Automatic`, `JIT`, `Interpreter`).
 pub const SETTING_CPU: usize = 2;
 /// Setting index: port 1 8 MB memory card presence.
 pub const SETTING_PORT1_CARD: usize = 3;
@@ -119,7 +119,7 @@ pub static SETTINGS: [Setting; 5] = [
     Setting {
         name: "cpu",
         label: "CPU",
-        values: Values::Choice(&["Interpreter"]),
+        values: Values::Choice(&["Automatic", "JIT", "Interpreter"]),
         default: 0,
         at_reset: true,
         on_controls: false,
@@ -504,6 +504,10 @@ impl Ps2Console {
     ) -> Result<Box<dyn Console>, String> {
         let region_setting = start.get(SETTING_REGION).copied().unwrap_or(0);
         let fast_disc = start.get(SETTING_DISC_SPEED).copied().unwrap_or(0) != 0;
+        let cpu_mode = match start.get(SETTING_CPU).copied().unwrap_or(0) {
+            2 => CpuMode::Interpreter,
+            _ => CpuMode::Jit,
+        };
         let card_enabled = [
             start.get(SETTING_PORT1_CARD).copied().unwrap_or(1) != 0,
             start.get(SETTING_PORT2_CARD).copied().unwrap_or(0) != 0,
@@ -535,6 +539,7 @@ impl Ps2Console {
 
         let video = resolve_video_standard(region_setting, &identity);
         let mut machine = Machine::new(PowerOn::default(), video.is_pal());
+        machine.set_cpu_mode(cpu_mode);
         machine.install_bios_rom(ps2_bios::build_rom());
         machine.sio2.pads[0] = Pad::dualshock2();
         machine.sio2.pads[1] = Pad::default();

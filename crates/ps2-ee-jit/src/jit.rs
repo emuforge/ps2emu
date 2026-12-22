@@ -1,0 +1,2283 @@
+//! Native x86_64 dynamic recompiler for the PlayStation 2 Emotion Engine
+//! (R5900).
+//!
+//! All `unsafe` code in `ps2-ee-jit` is isolated in this module:
+//! - Entering compiled x86_64 machine code stored in `forge_jit_memory::CodeMemory`.
+//! - Passing raw pointers to `Ee::gpr`, EE main RAM, EE scratchpad, and the
+//!   dispatch table that stay valid for the synchronous duration of one
+//!   [`EeJit::run_slice`] call.
+#![allow(unsafe_code)]
+
+use core::mem::offset_of;
+
+use forge_jit_memory::CodeMemory;
+use ps2_ee::Ee;
+use ps2_ee::cop0::{AccessKind, Cop0, Privilege, Translation, status};
+use ps2_ee::decode::{Word, op, regimm, special};
+use ps2_ee::reg::Reg128;
+use ps2_types::Cycle;
+use ps2_types::bus::EeBus;
+use ps2_types::map::SCRATCHPAD_LEN;
+
+/// Size of EE Main RAM in bytes (32 MiB).
+const RAM_LEN: usize = 32 * 1024 * 1024;
+use ps2_types::sched::Timed;
+
+use crate::JitStats;
+use crate::x64::{Asm, Cc, Label, Reg, Xmm};
+
+/// Executable code cache capacity (32 MiB virtual; OS demand-pages only touched pages).
+const CODE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum R5900 instructions compiled into a single basic block.
+const MAX_BLOCK_INSNS: usize = 64;
+
+/// Byte distance ahead of `stop_pc0`/`stop_pc1` within which execution drops
+/// out to single-stepping so mid-block or delay-slot stop PCs are never skipped.
+const STOP_PC_GUARD: u32 = ((MAX_BLOCK_INSNS as u32) + 4) * 4;
+
+/// Number of entries in the tagged direct-mapped PC dispatch table (`256K` entries = 4 MiB).
+const DISPATCH_LEN: usize = 1 << 18;
+const DISPATCH_MASK: u32 = (DISPATCH_LEN as u32) - 1;
+
+/// Number of 4 KiB pages in 32 MiB EE Main RAM (`8,192` pages = `128` x `u64`).
+const RAM_PAGES: usize = RAM_LEN / 4096;
+const CODE_BITMAP_WORDS: usize = RAM_PAGES / 64;
+
+/// Exit reasons written to [`JitContext::exit_reason`] before returning to Rust.
+const EXIT_LIMIT: u32 = 0;
+const EXIT_UNCOMPILED: u32 = 1;
+const EXIT_NEAR_LIMIT: u32 = 2;
+const EXIT_INTERP_STEP: u32 = 3;
+const EXIT_SMC: u32 = 4;
+
+/// Tagged direct-mapped block dispatch entry (`16` bytes, indexed by `(pc >> 2) & DISPATCH_MASK`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DispatchEntry {
+    /// Virtual PC tag (`u32::MAX` = empty slot, since valid PCs are 4-byte aligned).
+    pc: u32,
+    /// Lower 16 bits: physical 4 KiB page (`0..8192`). Upper 16 bits: compiled
+    /// block length in instructions (`block_len`).
+    page_and_len: u32,
+    /// Executable host code pointer.
+    code: *const u8,
+}
+
+impl Default for DispatchEntry {
+    fn default() -> Self {
+        Self { pc: u32::MAX, page_and_len: 0xFFFF, code: core::ptr::null() }
+    }
+}
+
+/// Shared control state pinned in `RBP` while running compiled x86_64 code.
+#[repr(C)]
+struct JitContext {
+    gpr_ptr: *mut Reg128,
+    ram_ptr: *mut u8,
+    scratchpad_ptr: *mut u8,
+    dispatch_ptr: *const DispatchEntry,
+    exit_trampoline: *const u8,
+    fpu_f_ptr: *mut u32,
+    cycles: u64,
+    limit: u64,
+    hi: u64,
+    lo: u64,
+    hi1: u64,
+    lo1: u64,
+    br_target: u32,
+    pc: u32,
+    next_pc: u32,
+    exit_reason: u32,
+    smc_phys: u32,
+    stop_pc0: u32,
+    stop_pc1: u32,
+    sa: u32,
+    fcr31: u32,
+    in_delay_slot: u8,
+    fast_ram_flags: u8,
+    cu1_enabled: u8,
+    _pad: u8,
+    /// 4 KiB physical RAM page bitmap marking pages that hold compiled blocks.
+    code_page_bitmap: [u64; CODE_BITMAP_WORDS],
+}
+
+const OFF_GPR_PTR: i32 = offset_of!(JitContext, gpr_ptr) as i32;
+const OFF_RAM_PTR: i32 = offset_of!(JitContext, ram_ptr) as i32;
+const OFF_SCRATCHPAD_PTR: i32 = offset_of!(JitContext, scratchpad_ptr) as i32;
+const OFF_DISPATCH_PTR: i32 = offset_of!(JitContext, dispatch_ptr) as i32;
+const OFF_EXIT_TRAMPOLINE: i32 = offset_of!(JitContext, exit_trampoline) as i32;
+const OFF_FPU_F_PTR: i32 = offset_of!(JitContext, fpu_f_ptr) as i32;
+const OFF_CYCLES: i32 = offset_of!(JitContext, cycles) as i32;
+const OFF_LIMIT: i32 = offset_of!(JitContext, limit) as i32;
+const OFF_HI: i32 = offset_of!(JitContext, hi) as i32;
+const OFF_LO: i32 = offset_of!(JitContext, lo) as i32;
+const OFF_HI1: i32 = offset_of!(JitContext, hi1) as i32;
+const OFF_LO1: i32 = offset_of!(JitContext, lo1) as i32;
+const OFF_BR_TARGET: i32 = offset_of!(JitContext, br_target) as i32;
+const OFF_PC: i32 = offset_of!(JitContext, pc) as i32;
+const OFF_NEXT_PC: i32 = offset_of!(JitContext, next_pc) as i32;
+const OFF_EXIT_REASON: i32 = offset_of!(JitContext, exit_reason) as i32;
+const OFF_SMC_PHYS: i32 = offset_of!(JitContext, smc_phys) as i32;
+const OFF_STOP_PC0: i32 = offset_of!(JitContext, stop_pc0) as i32;
+const OFF_STOP_PC1: i32 = offset_of!(JitContext, stop_pc1) as i32;
+const OFF_SA: i32 = offset_of!(JitContext, sa) as i32;
+const OFF_FCR31: i32 = offset_of!(JitContext, fcr31) as i32;
+const OFF_IN_DELAY_SLOT: i32 = offset_of!(JitContext, in_delay_slot) as i32;
+const OFF_FAST_RAM_FLAGS: i32 = offset_of!(JitContext, fast_ram_flags) as i32;
+const OFF_CU1_ENABLED: i32 = offset_of!(JitContext, cu1_enabled) as i32;
+const OFF_CODE_PAGE_BITMAP: i32 = offset_of!(JitContext, code_page_bitmap) as i32;
+
+const FAST_KUSEG_RAM: u8 = 0x01;
+const FAST_UNCACHED_RAM: u8 = 0x02;
+const FAST_KSEG_RAM: u8 = 0x04;
+const FAST_SCRATCHPAD: u8 = 0x08;
+
+/// Byte offset of `gpr[idx].lo` relative to `RBX`.
+#[inline(always)]
+const fn gpr_lo(idx: usize) -> i32 {
+    (idx as i32) * 16
+}
+
+/// Entry trampoline function type (`RDI = ctx`, `RSI = block_code`).
+type EnterFn = unsafe extern "C" fn(*mut JitContext, *const u8);
+
+/// Native x86_64 dynamic recompiler for the PlayStation 2 Emotion Engine.
+pub struct EeJit {
+    code: CodeMemory,
+    enter_fn: EnterFn,
+    exit_trampoline: *const u8,
+    exit_interp_trampoline: *const u8,
+    dispatch: Vec<DispatchEntry>,
+    /// Per-4KiB-page list of occupied `dispatch` slot indices for O(page) SMC invalidation.
+    page_slots: Vec<Vec<u32>>,
+    ctx: Box<JitContext>,
+    asm: Asm,
+    cached_tlb_ctx: u64,
+    cached_fast_flags: u8,
+    stats: JitStats,
+}
+
+// SAFETY: `EeJit` owns its `CodeMemory`, dispatch table, and `JitContext` exclusively
+// with no shared aliasing across threads; all raw pointers in `JitContext` are either
+// to owned allocations or refreshed synchronously inside `run_slice`.
+unsafe impl Send for EeJit {}
+
+impl core::fmt::Debug for EeJit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EeJit")
+            .field("code_used", &self.code.used())
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+impl EeJit {
+    /// Allocates W^X executable code memory via `forge-jit-memory` and emits
+    /// the entry/exit trampolines.
+    pub fn new() -> Result<Self, String> {
+        let mut code = CodeMemory::new(CODE_CACHE_BYTES)
+            .map_err(|e| format!("forge-jit-memory allocation failed: {e}"))?;
+        let mut asm = Asm::new();
+        let (enter_fn, exit_trampoline, exit_interp_trampoline) =
+            emit_trampolines(&mut code, &mut asm)?;
+
+        let dispatch = vec![DispatchEntry::default(); DISPATCH_LEN];
+        let mut ctx = Box::new(JitContext {
+            gpr_ptr: core::ptr::null_mut(),
+            ram_ptr: core::ptr::null_mut(),
+            scratchpad_ptr: core::ptr::null_mut(),
+            dispatch_ptr: dispatch.as_ptr(),
+            exit_trampoline,
+            fpu_f_ptr: core::ptr::null_mut(),
+            cycles: 0,
+            limit: 0,
+            hi: 0,
+            lo: 0,
+            hi1: 0,
+            lo1: 0,
+            br_target: 0,
+            pc: 0,
+            next_pc: 0,
+            exit_reason: EXIT_LIMIT,
+            smc_phys: 0,
+            stop_pc0: u32::MAX,
+            stop_pc1: u32::MAX,
+            sa: 0,
+            fcr31: 0,
+            in_delay_slot: 0,
+            fast_ram_flags: 0,
+            cu1_enabled: 0,
+            _pad: 0,
+            code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
+        });
+        ctx.dispatch_ptr = dispatch.as_ptr();
+
+        Ok(Self {
+            code,
+            enter_fn,
+            exit_trampoline,
+            exit_interp_trampoline,
+            dispatch,
+            page_slots: vec![Vec::new(); RAM_PAGES],
+            ctx,
+            asm,
+            cached_tlb_ctx: u64::MAX,
+            cached_fast_flags: 0,
+            stats: JitStats::default(),
+        })
+    }
+
+    /// Returns diagnostic statistics accumulated by this JIT instance.
+    #[must_use]
+    pub const fn stats(&self) -> JitStats {
+        self.stats
+    }
+
+    /// Discards all compiled blocks and resets the code cache (preserving the
+    /// entry/exit trampolines).
+    pub fn invalidate_all(&mut self) {
+        self.code.reset();
+        let (enter_fn, exit_trampoline, exit_interp_trampoline) =
+            emit_trampolines(&mut self.code, &mut self.asm).expect("trampolines fit in code cache");
+        self.enter_fn = enter_fn;
+        self.exit_trampoline = exit_trampoline;
+        self.exit_interp_trampoline = exit_interp_trampoline;
+        self.ctx.exit_trampoline = exit_trampoline;
+        self.dispatch.fill(DispatchEntry::default());
+        for slots in &mut self.page_slots {
+            slots.clear();
+        }
+        self.ctx.code_page_bitmap.fill(0);
+        self.cached_tlb_ctx = u64::MAX;
+        self.stats.full_flushes += 1;
+    }
+
+    /// Invalidates all compiled blocks residing on physical 4 KiB page `page`.
+    fn invalidate_page(&mut self, page: usize) {
+        if page >= RAM_PAGES {
+            return;
+        }
+        let word = page >> 6;
+        let bit = 1u64 << (page & 63);
+        if (self.ctx.code_page_bitmap[word] & bit) == 0 {
+            return;
+        }
+        self.ctx.code_page_bitmap[word] &= !bit;
+        for &slot in &self.page_slots[page] {
+            let entry = &mut self.dispatch[slot as usize];
+            if (entry.page_and_len & 0xFFFF) as usize == page {
+                *entry = DispatchEntry::default();
+            }
+        }
+        self.page_slots[page].clear();
+        self.stats.page_invalidations += 1;
+    }
+
+    /// Invalidates any compiled blocks on 4 KiB pages marked dirty in `dirty`
+    /// (called when EE DMA writes into 32 MiB EE Main RAM).
+    pub fn invalidate_dirty_pages(&mut self, dirty: &[u64; CODE_BITMAP_WORDS]) {
+        for (w, &mask) in dirty.iter().enumerate() {
+            let mut overlap = mask & self.ctx.code_page_bitmap[w];
+            while overlap != 0 {
+                let tz = overlap.trailing_zeros() as usize;
+                let page = (w << 6) | tz;
+                self.invalidate_page(page);
+                self.stats.dma_invalidations += 1;
+                overlap &= overlap - 1;
+            }
+        }
+    }
+
+    /// Runs the Emotion Engine using compiled x86_64 blocks up to `target` or
+    /// the dynamic deadline returned by `next_limit_and_sync`, matching
+    /// [`Ee::run_slice`] bit-for-bit.
+    pub fn run_slice<B: EeBus>(
+        &mut self,
+        ee: &mut Ee,
+        target: Cycle,
+        stop_pc0: u32,
+        stop_pc1: u32,
+        bus: &mut B,
+        mut next_limit_and_sync: impl FnMut(&mut Cop0, &mut B) -> Cycle,
+    ) -> Cycle {
+        let mut limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+        if ee.at >= limit {
+            return ee.at;
+        }
+
+        // Refresh fastmem TLB flags only when TLB/ASID/ERL changes (NOT on EXL/KSU!).
+        let tlb_ctx = ee.cop0.fast_tlb_key();
+        if tlb_ctx != self.cached_tlb_ctx {
+            let new_flags = ee.cop0.fast_ram_flags();
+            if self.cached_tlb_ctx != u64::MAX {
+                self.invalidate_all();
+            }
+            self.cached_tlb_ctx = tlb_ctx;
+            self.cached_fast_flags = new_flags;
+        }
+
+        // Flush any pages dirtied by DMA or bus writes since the last JIT entry.
+        let mut dirty = [0u64; 128];
+        if bus.take_dirty_ram_pages(&mut dirty) {
+            self.invalidate_dirty_pages(&dirty);
+        }
+
+        // Fall back to exact interpreter when caches are enabled or no fast RAM slice exists.
+        if ee.cop0.icache_enabled() || ee.cop0.dcache_enabled() || bus.fast_ram().is_none() {
+            return ee.run_slice(target, stop_pc0, stop_pc1, bus, next_limit_and_sync);
+        }
+
+        loop {
+            if ee.at >= limit || ee.pc == stop_pc0 || ee.pc == stop_pc1 {
+                break;
+            }
+
+            // Interrupts, delay-slot resumes, or unaligned PCs step cleanly via the interpreter.
+            if ee.cop0.interrupt_pending() || ee.in_delay_slot || (ee.pc & 3) != 0 {
+                ee.step(bus);
+                self.stats.interp_steps += 1;
+                if bus.take_dirty_ram_pages(&mut dirty) {
+                    self.invalidate_dirty_pages(&dirty);
+                }
+                limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                continue;
+            }
+
+            // Re-check COP0 TLB/ASID/ERL context if an earlier interpreter step mutated it.
+            let cur_tlb_ctx = ee.cop0.fast_tlb_key();
+            if cur_tlb_ctx != self.cached_tlb_ctx {
+                if ee.cop0.icache_enabled() || ee.cop0.dcache_enabled() {
+                    return ee.run_slice(target, stop_pc0, stop_pc1, bus, next_limit_and_sync);
+                }
+                let new_flags = ee.cop0.fast_ram_flags();
+                self.invalidate_all();
+                self.cached_tlb_ctx = cur_tlb_ctx;
+                self.cached_fast_flags = new_flags;
+            }
+
+            let is_kernel = ee.cop0.privilege() == Privilege::Kernel;
+            let pc = ee.pc;
+            let priv_fault = (pc & 0x8000_0000) != 0 && !is_kernel;
+            let near_stop = (stop_pc0 != u32::MAX && stop_pc0.wrapping_sub(pc) < STOP_PC_GUARD)
+                || (stop_pc1 != u32::MAX && stop_pc1.wrapping_sub(pc) < STOP_PC_GUARD);
+            if priv_fault || near_stop {
+                ee.step(bus);
+                self.stats.interp_steps += 1;
+                if bus.take_dirty_ram_pages(&mut dirty) {
+                    self.invalidate_dirty_pages(&dirty);
+                }
+                limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                continue;
+            }
+            // Compute tight cycle cap including COP0 Count/Compare timer event.
+            let timer_ev = ee.cop0.timer.next_event();
+            let jit_limit = limit.min(timer_ev);
+            if ee.at >= jit_limit {
+                ee.step(bus);
+                self.stats.interp_steps += 1;
+                if bus.take_dirty_ram_pages(&mut dirty) {
+                    self.invalidate_dirty_pages(&dirty);
+                }
+                limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                continue;
+            }
+
+            let slot = ((pc >> 2) & DISPATCH_MASK) as usize;
+            let entry = self.dispatch[slot];
+            let (code_ptr, block_len) = if entry.pc == pc && !entry.code.is_null() {
+                if entry.code == self.exit_interp_trampoline {
+                    ee.step(bus);
+                    self.stats.interp_steps += 1;
+                    if bus.take_dirty_ram_pages(&mut dirty) {
+                        self.invalidate_dirty_pages(&dirty);
+                    }
+                    limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                    continue;
+                }
+                (entry.code, u64::from(entry.page_and_len >> 16))
+            } else {
+                // Avoid compiling throwaway mid-block suffix blocks right at the
+                // end of a slice when only a few cycles remain before `jit_limit`.
+                if jit_limit.saturating_sub(ee.at) < 16 {
+                    while ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
+                        ee.step(bus);
+                        self.stats.interp_steps += 1;
+                        if bus.take_dirty_ram_pages(&mut dirty) {
+                            self.invalidate_dirty_pages(&dirty);
+                        }
+                        if target.min(next_limit_and_sync(&mut ee.cop0, bus)) < limit {
+                            break;
+                        }
+                    }
+                    limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                    continue;
+                }
+                match self.compile_block(ee, pc, bus) {
+                    Some((ptr, len)) => (ptr, u64::from(len)),
+                    None => {
+                        self.stats.compile_none += 1;
+                        ee.step(bus);
+                        self.stats.interp_steps += 1;
+                        if bus.take_dirty_ram_pages(&mut dirty) {
+                            self.invalidate_dirty_pages(&dirty);
+                        }
+                        limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                        continue;
+                    }
+                }
+            };
+
+            if ee.at.saturating_add(block_len) > jit_limit {
+                self.stats.exit_near_limit += 1;
+                while ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
+                    ee.step(bus);
+                    self.stats.interp_steps += 1;
+                    if bus.take_dirty_ram_pages(&mut dirty) {
+                        self.invalidate_dirty_pages(&dirty);
+                    }
+                    if target.min(next_limit_and_sync(&mut ee.cop0, bus)) < limit {
+                        break;
+                    }
+                }
+                limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                continue;
+            }
+
+            // Acquire raw RAM and scratchpad pointers for the synchronous JIT call.
+            let scratchpad_ptr = {
+                let sp = bus.scratchpad(ee.at);
+                if sp.len() >= SCRATCHPAD_LEN as usize {
+                    sp.as_mut_ptr()
+                } else {
+                    core::ptr::null_mut()
+                }
+            };
+            let Some(ram) = bus.fast_ram_mut() else {
+                return ee.run_slice(target, stop_pc0, stop_pc1, bus, next_limit_and_sync);
+            };
+            if ram.len() < RAM_LEN {
+                return ee.run_slice(target, stop_pc0, stop_pc1, bus, next_limit_and_sync);
+            }
+
+            let start_cycles = ee.at;
+            let mut fast_flags = self.cached_fast_flags;
+            if is_kernel {
+                fast_flags |= FAST_KSEG_RAM;
+            }
+            if scratchpad_ptr.is_null() {
+                fast_flags &= !FAST_SCRATCHPAD;
+            }
+
+            {
+                let ctx = &mut *self.ctx;
+                ctx.gpr_ptr = ee.gpr.as_mut_ptr();
+                ctx.ram_ptr = ram.as_mut_ptr();
+                ctx.scratchpad_ptr = scratchpad_ptr;
+                ctx.dispatch_ptr = self.dispatch.as_ptr();
+                ctx.exit_trampoline = self.exit_trampoline;
+                ctx.fpu_f_ptr = ee.cop1.fpr.as_mut_ptr();
+                ctx.cycles = start_cycles;
+                ctx.limit = jit_limit;
+                ctx.hi = ee.hi;
+                ctx.lo = ee.lo;
+                ctx.hi1 = ee.hi1;
+                ctx.lo1 = ee.lo1;
+                ctx.pc = pc;
+                ctx.next_pc = ee.next_pc;
+                ctx.in_delay_slot = 0;
+                ctx.exit_reason = EXIT_LIMIT;
+                ctx.smc_phys = 0;
+                ctx.stop_pc0 = stop_pc0;
+                ctx.stop_pc1 = stop_pc1;
+                ctx.sa = ee.sa;
+                ctx.fcr31 = ee.cop1.fcr31;
+                ctx.fast_ram_flags = fast_flags;
+                ctx.cu1_enabled = u8::from((ee.cop0.status & status::CU1) != 0);
+            }
+
+            self.stats.entries += 1;
+            let ctx_ptr: *mut JitContext = &mut *self.ctx;
+            // SAFETY: `enter_fn` and `code_ptr` are valid x86_64 machine code in
+            // `self.code` (W^X executable view), and all pointers inside `ctx_ptr`
+            // remain uniquely borrowed and valid until `enter_fn` returns synchronously.
+            unsafe {
+                (self.enter_fn)(ctx_ptr, code_ptr);
+            }
+
+            // Flush architectural state and exact COP0 Count/Random/Perf deltas back to `ee`.
+            let delta = self.ctx.cycles.saturating_sub(start_cycles);
+            ee.hi = self.ctx.hi;
+            ee.lo = self.ctx.lo;
+            ee.hi1 = self.ctx.hi1;
+            ee.lo1 = self.ctx.lo1;
+            ee.sa = self.ctx.sa;
+            ee.pc = self.ctx.pc;
+            ee.next_pc = self.ctx.next_pc;
+            ee.in_delay_slot = self.ctx.in_delay_slot != 0;
+            ee.gpr[0] = Reg128::ZERO;
+            if delta > 0 {
+                ee.cop0.tick_random_n(delta);
+                ee.tick_cycles(delta);
+            }
+
+            match self.ctx.exit_reason {
+                EXIT_LIMIT => {
+                    self.stats.exit_limit += 1;
+                    limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                }
+                EXIT_UNCOMPILED => {
+                    self.stats.exit_uncompiled += 1;
+                }
+                EXIT_NEAR_LIMIT => {
+                    self.stats.exit_near_limit += 1;
+                    while ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
+                        ee.step(bus);
+                        self.stats.interp_steps += 1;
+                        if bus.take_dirty_ram_pages(&mut dirty) {
+                            self.invalidate_dirty_pages(&dirty);
+                        }
+                        if target.min(next_limit_and_sync(&mut ee.cop0, bus)) < limit {
+                            break;
+                        }
+                    }
+                    limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                }
+                EXIT_INTERP_STEP => {
+                    self.stats.exit_interp_step += 1;
+                    if ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
+                        ee.step(bus);
+                        self.stats.interp_steps += 1;
+                        if bus.take_dirty_ram_pages(&mut dirty) {
+                            self.invalidate_dirty_pages(&dirty);
+                        }
+                    }
+                    limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                }
+                EXIT_SMC => {
+                    let phys = self.ctx.smc_phys as usize;
+                    self.stats.smc_hits += 1;
+                    self.invalidate_page(phys >> 12);
+                    ee.step(bus);
+                    self.stats.interp_steps += 1;
+                    if bus.take_dirty_ram_pages(&mut dirty) {
+                        self.invalidate_dirty_pages(&dirty);
+                    }
+                    limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                }
+                _ => {
+                    limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                }
+            }
+        }
+        ee.at
+    }
+
+    /// Translates `pc` into physical EE main RAM and compiles a basic block
+    /// starting at `pc`. Returns `None` if `pc` is not in main RAM (e.g. BIOS
+    /// ROM or scratchpad) or if the very first instruction is not inlineable.
+    fn compile_block<B: EeBus>(
+        &mut self,
+        ee: &mut Ee,
+        start_pc: u32,
+        bus: &B,
+    ) -> Option<(*const u8, u16)> {
+        let phys_start = translate_fetch_ram(&ee.cop0, start_pc)?;
+        let ram = bus.fast_ram()?;
+        if (phys_start as usize) + 4 > ram.len() {
+            return None;
+        }
+        let phys_page = (phys_start as usize) >> 12;
+        if phys_page >= RAM_PAGES {
+            return None;
+        }
+
+        // Reserve space; if code heap is nearly full, flush cleanly.
+        if self.code.used() + 32_768 > self.code.capacity() {
+            self.invalidate_all();
+            self.cached_tlb_ctx = ee.cop0.fast_tlb_key();
+            self.cached_fast_flags = ee.cop0.fast_ram_flags();
+        }
+
+        let page_end_off = ((phys_start as usize) & !0x0FFF) + 0x1000;
+        let max_words = ((page_end_off - (phys_start as usize)) / 4).min(MAX_BLOCK_INSNS);
+        if max_words == 0 {
+            return None;
+        }
+
+        // Read raw words for this block (staying inside a single 4 KiB page so
+        // SMC invalidation is strictly single-page!).
+        let mut words = [0u32; MAX_BLOCK_INSNS];
+        for (i, slot) in words.iter_mut().enumerate().take(max_words) {
+            let off = (phys_start as usize) + i * 4;
+            *slot = u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]);
+        }
+
+        // Special-case pure 2-instruction idle self-loops (`beq $0,$0,-1; nop`
+        // or `j self; nop`) for O(1) fast-forward right inside the JIT!
+        if max_words >= 2
+            && words[1] == 0
+            && (words[0] == 0x1000_FFFF
+                || words[0] == (0x0800_0000 | ((start_pc >> 2) & 0x03FF_FFFF)))
+        {
+            self.asm.clear();
+            let lbl_near = self.asm.new_label();
+            // If r13 + 2 > r14, exit near-limit to let interpreter finish 1 cycle.
+            self.asm.lea_mem(Reg::Rax, Reg::R13, 2);
+            self.asm.cmp_rr64(Reg::Rax, Reg::R14);
+            self.asm.jcc(Cc::A, lbl_near);
+            // rax = (r14 - r13) & !1; r13 += rax
+            self.asm.mov_rr64(Reg::Rax, Reg::R14);
+            self.asm.sub_rr64(Reg::Rax, Reg::R13);
+            self.asm.and_ri64(Reg::Rax, !1);
+            self.asm.add_rr64(Reg::R13, Reg::Rax);
+            self.asm.mov_mi32(Reg::Rbp, OFF_PC, start_pc);
+            self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, start_pc.wrapping_add(4));
+            self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+
+            self.asm.bind(lbl_near);
+            self.asm.mov_mi32(Reg::Rbp, OFF_PC, start_pc);
+            self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, start_pc.wrapping_add(4));
+            self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
+            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+
+            return self.install_block(start_pc, phys_page, 2);
+        }
+
+        // First scan how many instructions this block will cover so we can emit
+        // a single exact budget check at block entry (`r13 + max_insns > r14`).
+        let mut block_len = 0usize;
+        let mut ends_with_branch = false;
+        let mut stopped_uninlineable = false;
+        for (i, &raw) in words.iter().enumerate().take(max_words) {
+            let w = Word(raw);
+            if is_branch_or_jump(w) {
+                // Need room in the same page for the delay slot too.
+                if i + 1 < max_words {
+                    block_len = i + 2;
+                    ends_with_branch = true;
+                } else {
+                    stopped_uninlineable = true;
+                }
+                break;
+            }
+            if !can_inline_non_branch(w) {
+                stopped_uninlineable = true;
+                break;
+            }
+            block_len = i + 1;
+        }
+        if block_len == 0 {
+            self.stats.last_cnone_pc = start_pc;
+            self.stats.last_cnone_word = words[0];
+            // Cache this non-inlineable RAM PC as pointing to the shared
+            // `exit_interp_trampoline` so subsequent hits skip `compile_block`
+            // completely (zero code-cache allocation; invalidated on SMC/DMA).
+            let slot = ((start_pc >> 2) & DISPATCH_MASK) as usize;
+            let page_and_len = (phys_page as u32) | (1u32 << 16);
+            self.dispatch[slot] = DispatchEntry {
+                pc: start_pc,
+                page_and_len,
+                code: self.exit_interp_trampoline,
+            };
+            let w = phys_page >> 6;
+            let bit = 1u64 << (phys_page & 63);
+            self.ctx.code_page_bitmap[w] |= bit;
+            self.page_slots[phys_page].push(slot as u32);
+            return None;
+        }
+
+        self.asm.clear();
+        let mut slow_stubs: Vec<SlowStub> = Vec::new();
+        let lbl_near = self.asm.new_label();
+
+        // Entry budget guard: if `r13 + block_len > r14`, exit immediately so
+        // the interpreter finishes the final `< block_len` cycles with exact timing.
+        self.asm.lea_mem(Reg::Rax, Reg::R13, block_len as i32);
+        self.asm.cmp_rr64(Reg::Rax, Reg::R14);
+        self.asm.jcc(Cc::A, lbl_near);
+
+        let body_len = if ends_with_branch { block_len - 2 } else { block_len };
+
+        for (i, &raw) in words.iter().enumerate().take(body_len) {
+            let cur_pc = start_pc.wrapping_add((i * 4) as u32);
+            let w = Word(raw);
+            if raw != 0 {
+                emit_inline_insn(
+                    &mut self.asm,
+                    w,
+                    cur_pc,
+                    cur_pc.wrapping_add(4),
+                    false,
+                    i as i32,
+                    &mut slow_stubs,
+                );
+            }
+        }
+
+        if ends_with_branch {
+            let br_idx = body_len;
+            let br_pc = start_pc.wrapping_add((br_idx * 4) as u32);
+            let ds_pc = br_pc.wrapping_add(4);
+            let br_word = Word(words[br_idx]);
+            let ds_word = Word(words[br_idx + 1]);
+            emit_branch_and_delay(
+                &mut self.asm,
+                br_word,
+                ds_word,
+                br_pc,
+                ds_pc,
+                br_idx as i32,
+                &mut slow_stubs,
+            );
+        } else if stopped_uninlineable {
+            let next_pc = start_pc.wrapping_add((block_len * 4) as u32);
+            self.asm.add_ri64(Reg::R13, block_len as i32);
+            self.asm.mov_mi32(Reg::Rbp, OFF_PC, next_pc);
+            self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, next_pc.wrapping_add(4));
+            self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_INTERP_STEP);
+            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+        } else {
+            let next_pc = start_pc.wrapping_add((block_len * 4) as u32);
+            self.asm.add_ri64(Reg::R13, block_len as i32);
+            self.asm.mov_ri32(Reg::Rdi, next_pc);
+            emit_chain_dispatch(&mut self.asm);
+        }
+
+        // Near-limit exit stub.
+        self.asm.bind(lbl_near);
+        self.asm.mov_mi32(Reg::Rbp, OFF_PC, start_pc);
+        self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, start_pc.wrapping_add(4));
+        self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+        self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
+        self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+
+        // Cold slow-path / SMC / uncompiled-delay-slot stubs.
+        for stub in slow_stubs {
+            self.asm.bind(stub.label);
+            if stub.cycles_before > 0 {
+                self.asm.add_ri64(Reg::R13, stub.cycles_before);
+            }
+            self.asm.mov_mi32(Reg::Rbp, OFF_PC, stub.pc);
+            if stub.next_pc_from_br_target {
+                self.asm.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
+                self.asm.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rax);
+            } else {
+                self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, stub.next_pc);
+            }
+            self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, u8::from(stub.in_delay_slot));
+            if stub.is_smc {
+                self.asm.mov_mr32(Reg::Rbp, OFF_SMC_PHYS, Reg::Rax);
+                self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_SMC);
+            } else {
+                self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_INTERP_STEP);
+            }
+            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+        }
+
+        self.install_block(start_pc, phys_page, block_len as u16)
+    }
+
+    fn install_block(
+        &mut self,
+        start_pc: u32,
+        phys_page: usize,
+        block_len: u16,
+    ) -> Option<(*const u8, u16)> {
+        self.code.align(16);
+        let bytes = self.asm.finish();
+        let ptr = self.code.push(bytes)?;
+        let slot = ((start_pc >> 2) & DISPATCH_MASK) as usize;
+        let page_and_len = (phys_page as u32) | (u32::from(block_len) << 16);
+        self.dispatch[slot] = DispatchEntry { pc: start_pc, page_and_len, code: ptr };
+        let w = phys_page >> 6;
+        let bit = 1u64 << (phys_page & 63);
+        self.ctx.code_page_bitmap[w] |= bit;
+        self.page_slots[phys_page].push(slot as u32);
+        self.stats.blocks_compiled += 1;
+        Some((ptr, block_len))
+    }
+}
+
+struct SlowStub {
+    label: Label,
+    pc: u32,
+    next_pc: u32,
+    next_pc_from_br_target: bool,
+    in_delay_slot: bool,
+    cycles_before: i32,
+    is_smc: bool,
+}
+
+/// Translates a fetch PC to a physical offset inside 32 MiB EE Main RAM.
+fn translate_fetch_ram(cop0: &Cop0, pc: u32) -> Option<u32> {
+    if (pc & 3) != 0 {
+        return None;
+    }
+    let phys = if pc < 0x8000_0000 {
+        match cop0.translate(pc, AccessKind::Fetch).ok()? {
+            Translation::Physical { phys, .. } => phys,
+            Translation::Scratchpad { .. } => return None,
+        }
+    } else if pc < 0xC000_0000 {
+        if cop0.privilege() != ps2_ee::cop0::Privilege::Kernel {
+            return None;
+        }
+        pc & 0x1FFF_FFFF
+    } else {
+        return None;
+    };
+    (phys < RAM_LEN as u32).then_some(phys)
+}
+
+/// Emits the shared System V AMD64 entry, exit, and `exit_interp` trampolines
+/// into `code`.
+fn emit_trampolines(
+    code: &mut CodeMemory,
+    asm: &mut Asm,
+) -> Result<(EnterFn, *const u8, *const u8), String> {
+    // 1. Exit trampoline: save R13 -> ctx.cycles, restore callee-saved regs, ret.
+    asm.clear();
+    asm.mov_mr64(Reg::Rbp, OFF_CYCLES, Reg::R13);
+    asm.add_ri64(Reg::Rsp, 8);
+    asm.pop(Reg::R15);
+    asm.pop(Reg::R14);
+    asm.pop(Reg::R13);
+    asm.pop(Reg::R12);
+    asm.pop(Reg::Rbp);
+    asm.pop(Reg::Rbx);
+    asm.ret();
+    code.align(16);
+    let exit_ptr = code.push(asm.finish()).ok_or("failed to allocate exit trampoline")?;
+
+    // 2. Shared non-inlineable target trampoline (entered from chain dispatch with EDI = pc).
+    asm.clear();
+    asm.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
+    asm.add_ri32(Reg::Rdi, 4);
+    asm.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
+    asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+    asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_INTERP_STEP);
+    asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+    code.align(16);
+    let exit_interp_ptr =
+        code.push(asm.finish()).ok_or("failed to allocate exit_interp trampoline")?;
+
+    // 3. Entry trampoline: RDI = ctx, RSI = block_ptr.
+    asm.clear();
+    asm.push(Reg::Rbx);
+    asm.push(Reg::Rbp);
+    asm.push(Reg::R12);
+    asm.push(Reg::R13);
+    asm.push(Reg::R14);
+    asm.push(Reg::R15);
+    asm.sub_ri64(Reg::Rsp, 8);
+    asm.mov_rr64(Reg::Rbp, Reg::Rdi);
+    asm.mov_rm64(Reg::Rbx, Reg::Rbp, OFF_GPR_PTR);
+    asm.mov_rm64(Reg::R12, Reg::Rbp, OFF_RAM_PTR);
+    asm.mov_rm64(Reg::R13, Reg::Rbp, OFF_CYCLES);
+    asm.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
+    asm.mov_rm64(Reg::R15, Reg::Rbp, OFF_DISPATCH_PTR);
+    asm.jmp_reg(Reg::Rsi);
+    code.align(16);
+    let enter_ptr = code.push(asm.finish()).ok_or("failed to allocate enter trampoline")?;
+
+    // SAFETY: `enter_ptr` points to the System V AMD64 entry trampoline just emitted
+    // into W^X executable memory inside `code`.
+    let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
+    Ok((enter_fn, exit_ptr, exit_interp_ptr))
+}
+
+/// Emits direct block-to-block dispatch chaining for `EDI = next_pc`.
+fn emit_chain_dispatch(a: &mut Asm) {
+    let lbl_limit = a.new_label();
+    let lbl_uncompiled = a.new_label();
+
+    // Check proximity to stop_pc0 / stop_pc1 (u32::MAX when disabled; never
+    // within STOP_PC_GUARD of any valid RAM/ROM address).
+    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC0);
+    a.sub_rr32(Reg::Rax, Reg::Rdi);
+    a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
+    a.jcc(Cc::B, lbl_limit);
+    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC1);
+    a.sub_rr32(Reg::Rax, Reg::Rdi);
+    a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
+    a.jcc(Cc::B, lbl_limit);
+
+    // Reject chaining to kernel-segment PCs when not in kernel mode.
+    let lbl_priv_ok = a.new_label();
+    a.cmp_ri32(Reg::Rdi, 0);
+    a.jcc(Cc::Ge, lbl_priv_ok);
+    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KSEG_RAM);
+    a.jcc(Cc::E, lbl_limit);
+    a.bind(lbl_priv_ok);
+
+    // Check cycle budget.
+    a.cmp_rr64(Reg::R13, Reg::R14);
+    a.jcc(Cc::Ae, lbl_limit);
+
+    // Direct-mapped tag lookup: slot = (edi >> 2) & DISPATCH_MASK; off = slot << 4.
+    a.mov_rr32(Reg::Rax, Reg::Rdi);
+    a.shr_ri32(Reg::Rax, 2);
+    a.and_ri32(Reg::Rax, DISPATCH_MASK);
+    a.shl_ri64(Reg::Rax, 4);
+    a.cmp_mr32_sib(Reg::R15, Reg::Rax, 0, 0, Reg::Rdi);
+    a.jcc(Cc::Ne, lbl_uncompiled);
+    a.jmp_sib(Reg::R15, Reg::Rax, 0, 8);
+
+    a.bind(lbl_limit);
+    a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
+    a.add_ri32(Reg::Rdi, 4);
+    a.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
+    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+
+    a.bind(lbl_uncompiled);
+    a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
+    a.add_ri32(Reg::Rdi, 4);
+    a.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
+    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_UNCOMPILED);
+    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+}
+
+#[inline]
+fn is_branch_or_jump(w: Word) -> bool {
+    match w.op() {
+        op::J
+        | op::JAL
+        | op::BEQ
+        | op::BNE
+        | op::BLEZ
+        | op::BGTZ
+        | op::BEQL
+        | op::BNEL
+        | op::BLEZL
+        | op::BGTZL => true,
+        op::SPECIAL => matches!(w.funct(), special::JR | special::JALR),
+        op::REGIMM => matches!(
+            w.rt(),
+            regimm::BLTZ
+                | regimm::BGEZ
+                | regimm::BLTZL
+                | regimm::BGEZL
+                | regimm::BLTZAL
+                | regimm::BGEZAL
+                | regimm::BLTZALL
+                | regimm::BGEZALL
+        ),
+        op::COP1 => w.rs() == 0x08 && matches!(w.rt() & 0x1F, 0..=3),
+        op::COP0 => w.rs() == 0x08 && matches!(w.rt() & 0x1F, 0..=3),
+        _ => false,
+    }
+}
+
+#[inline]
+fn can_inline_non_branch(w: Word) -> bool {
+    if w.0 == 0 {
+        return true;
+    }
+    match w.op() {
+        op::ADDIU
+        | op::DADDIU
+        | op::SLTI
+        | op::SLTIU
+        | op::ANDI
+        | op::ORI
+        | op::XORI
+        | op::LUI
+        | op::LB
+        | op::LBU
+        | op::LH
+        | op::LHU
+        | op::LW
+        | op::LWU
+        | op::LD
+        | op::LQ
+        | op::SB
+        | op::SH
+        | op::SW
+        | op::SD
+        | op::SQ
+        | op::LWC1
+        | op::SWC1
+        | op::PREF => true,
+        op::SPECIAL => matches!(
+            w.funct(),
+            special::SLL
+                | special::SRL
+                | special::SRA
+                | special::SLLV
+                | special::SRLV
+                | special::SRAV
+                | special::MOVZ
+                | special::MOVN
+                | special::SYNC
+                | special::MFHI
+                | special::MTHI
+                | special::MFLO
+                | special::MTLO
+                | special::DSLLV
+                | special::DSRLV
+                | special::DSRAV
+                | special::MULT
+                | special::MULTU
+                | special::ADDU
+                | special::SUBU
+                | special::AND
+                | special::OR
+                | special::XOR
+                | special::NOR
+                | special::SLT
+                | special::SLTU
+                | special::DADDU
+                | special::DSUBU
+                | special::DSLL
+                | special::DSRL
+                | special::DSRA
+                | special::DSLL32
+                | special::DSRL32
+                | special::DSRA32
+                | special::MFSA
+                | special::MTSA
+        ),
+        op::MMI => {
+            // Inline hot MMI: MFHI1/MTHI1/MFLO1/MTLO1/MULT1/MULTU1, POR/PXOR/PAND/PNOR/PADDW.
+            matches!(w.funct(), 0x10 | 0x11 | 0x12 | 0x13 | 0x18 | 0x19)
+                || (w.funct() == 0x29 && matches!(w.sa(), 0x12 | 0x13)) // POR / PNOR
+                || (w.funct() == 0x09 && matches!(w.sa(), 0x12 | 0x13)) // PAND / PXOR
+                || (w.funct() == 0x08 && w.sa() == 0x00) // PADDW
+        }
+        op::COP1 => matches!(w.rs(), 0x00 | 0x04), // MFC1 / MTC1
+        _ => false,
+    }
+}
+
+/// Emits one inlineable non-branch R5900 instruction.
+fn emit_inline_insn(
+    a: &mut Asm,
+    w: Word,
+    cur_pc: u32,
+    next_pc: u32,
+    in_delay_slot: bool,
+    cycles_before: i32,
+    slow_stubs: &mut Vec<SlowStub>,
+) {
+    let rs = w.rs();
+    let rt = w.rt();
+    let rd = w.rd();
+
+    match w.op() {
+        op::ADDIU => {
+            if rt != 0 {
+                if rs == 0 {
+                    a.mov_mi64_sext32(Reg::Rbx, gpr_lo(rt), w.simm());
+                } else {
+                    a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                    let simm = w.simm();
+                    if simm != 0 {
+                        a.add_ri32(Reg::Rax, simm);
+                    }
+                    a.movsxd(Reg::Rax, Reg::Rax);
+                    a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+                }
+            }
+        }
+        op::DADDIU => {
+            if rt != 0 {
+                if rs == 0 {
+                    a.mov_mi64_sext32(Reg::Rbx, gpr_lo(rt), w.simm());
+                } else {
+                    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                    let simm = w.simm();
+                    if simm != 0 {
+                        a.add_ri64(Reg::Rax, simm);
+                    }
+                    a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+                }
+            }
+        }
+        op::SLTI => {
+            if rt != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.cmp_ri64(Reg::Rax, w.simm());
+                a.setcc(Cc::L, Reg::Rax);
+                a.movzx_rr8_32(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+            }
+        }
+        op::SLTIU => {
+            if rt != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.cmp_ri64(Reg::Rax, w.simm());
+                a.setcc(Cc::B, Reg::Rax);
+                a.movzx_rr8_32(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+            }
+        }
+        op::ANDI => {
+            if rt != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.and_ri64(Reg::Rax, i32::from(w.imm()));
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+            }
+        }
+        op::ORI => {
+            if rt != 0 {
+                if rs == 0 {
+                    a.mov_mi64_sext32(Reg::Rbx, gpr_lo(rt), i32::from(w.imm()));
+                } else {
+                    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                    let imm = i32::from(w.imm());
+                    if imm != 0 {
+                        a.or_ri64(Reg::Rax, imm);
+                    }
+                    a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+                }
+            }
+        }
+        op::XORI => {
+            if rt != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.xor_ri64(Reg::Rax, i32::from(w.imm()));
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+            }
+        }
+        op::LUI => {
+            if rt != 0 {
+                let val = (i32::from(w.imm() as i16)) << 16;
+                a.mov_mi64_sext32(Reg::Rbx, gpr_lo(rt), val);
+            }
+        }
+        op::LB | op::LBU | op::LH | op::LHU | op::LW | op::LWU | op::LD | op::LQ | op::LWC1 => {
+            emit_load(a, w, cur_pc, next_pc, in_delay_slot, cycles_before, slow_stubs);
+        }
+        op::SB | op::SH | op::SW | op::SD | op::SQ | op::SWC1 => {
+            emit_store(a, w, cur_pc, next_pc, in_delay_slot, cycles_before, slow_stubs);
+        }
+        op::SPECIAL => emit_special(a, w, rs, rt, rd),
+        op::MMI => emit_mmi(a, w, rs, rt, rd),
+        op::COP1 => {
+            // MFC1 (rs=0x00) / MTC1 (rs=0x04), guarded by COP0.Status.CU1.
+            let slow = a.new_label();
+            slow_stubs.push(SlowStub {
+                label: slow,
+                pc: cur_pc,
+                next_pc,
+                next_pc_from_br_target: in_delay_slot,
+                in_delay_slot,
+                cycles_before,
+                is_smc: false,
+            });
+            a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
+            a.jcc(Cc::E, slow);
+            a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+            if rs == 0x00 {
+                if rt != 0 {
+                    a.movsxd_rm(Reg::Rax, Reg::Rdx, (rd as i32) * 4);
+                    a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+                }
+            } else {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.mov_mr32(Reg::Rdx, (rd as i32) * 4, Reg::Rax);
+            }
+        }
+        op::PREF => {}
+        _ => unreachable!("non-inlineable op passed to emit_inline_insn"),
+    }
+}
+
+fn emit_special(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize) {
+    match w.funct() {
+        special::SYNC => {}
+        special::SLL => {
+            if rd != 0 {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                let sa = w.sa();
+                if sa != 0 {
+                    a.shl_ri32(Reg::Rax, sa);
+                }
+                a.movsxd(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::SRL => {
+            if rd != 0 {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                let sa = w.sa();
+                if sa != 0 {
+                    a.shr_ri32(Reg::Rax, sa);
+                }
+                a.movsxd(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::SRA => {
+            if rd != 0 {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                let sa = w.sa();
+                if sa != 0 {
+                    a.sar_ri32(Reg::Rax, sa);
+                }
+                a.movsxd(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::SLLV => {
+            if rd != 0 {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rs));
+                a.shl_cl32(Reg::Rax);
+                a.movsxd(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::SRLV => {
+            if rd != 0 {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rs));
+                a.shr_cl32(Reg::Rax);
+                a.movsxd(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::SRAV => {
+            if rd != 0 {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rs));
+                a.sar_cl32(Reg::Rax);
+                a.movsxd(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::DSLL => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                let sa = w.sa();
+                if sa != 0 {
+                    a.shl_ri64(Reg::Rax, sa);
+                }
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::DSRL => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                let sa = w.sa();
+                if sa != 0 {
+                    a.shr_ri64(Reg::Rax, sa);
+                }
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::DSRA => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                let sa = w.sa();
+                if sa != 0 {
+                    a.sar_ri64(Reg::Rax, sa);
+                }
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::DSLL32 => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.shl_ri64(Reg::Rax, w.sa() + 32);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::DSRL32 => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.shr_ri64(Reg::Rax, w.sa() + 32);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::DSRA32 => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.sar_ri64(Reg::Rax, w.sa() + 32);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::DSLLV => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rs));
+                a.shl_cl64(Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::DSRLV => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rs));
+                a.shr_cl64(Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::DSRAV => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rs));
+                a.sar_cl64(Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::ADDU => {
+            if rd != 0 {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                if rt != 0 {
+                    a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                    a.add_rr32(Reg::Rax, Reg::Rdx);
+                }
+                a.movsxd(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::SUBU => {
+            if rd != 0 {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                a.sub_rr32(Reg::Rax, Reg::Rdx);
+                a.movsxd(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::DADDU => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                if rt != 0 {
+                    a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                    a.add_rr64(Reg::Rax, Reg::Rdx);
+                }
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::DSUBU => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                a.sub_rr64(Reg::Rax, Reg::Rdx);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::AND => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                a.and_rr64(Reg::Rax, Reg::Rdx);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::OR => {
+            if rd != 0 {
+                if rt == 0 {
+                    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                } else if rs == 0 {
+                    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                } else {
+                    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                    a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                    a.or_rr64(Reg::Rax, Reg::Rdx);
+                }
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::XOR => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                a.xor_rr64(Reg::Rax, Reg::Rdx);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::NOR => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                a.or_rr64(Reg::Rax, Reg::Rdx);
+                a.not_r64(Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::SLT => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                a.cmp_rr64(Reg::Rax, Reg::Rdx);
+                a.setcc(Cc::L, Reg::Rax);
+                a.movzx_rr8_32(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::SLTU => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                a.cmp_rr64(Reg::Rax, Reg::Rdx);
+                a.setcc(Cc::B, Reg::Rax);
+                a.movzx_rr8_32(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::MOVZ => {
+            if rd != 0 {
+                let skip = a.new_label();
+                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                a.test_rr64(Reg::Rdx, Reg::Rdx);
+                a.jcc(Cc::Ne, skip);
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+                a.bind(skip);
+            }
+        }
+        special::MOVN => {
+            if rd != 0 {
+                let skip = a.new_label();
+                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                a.test_rr64(Reg::Rdx, Reg::Rdx);
+                a.jcc(Cc::E, skip);
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+                a.bind(skip);
+            }
+        }
+        special::MFHI => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_HI);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::MTHI => {
+            a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            a.mov_mr64(Reg::Rbp, OFF_HI, Reg::Rax);
+        }
+        special::MFLO => {
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_LO);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::MTLO => {
+            a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            a.mov_mr64(Reg::Rbp, OFF_LO, Reg::Rax);
+        }
+        special::MULT => {
+            a.movsxd_rm(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            a.movsxd_rm(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            a.imul_rr64(Reg::Rax, Reg::Rdx);
+            a.mov_rr64(Reg::Rdx, Reg::Rax);
+            a.movsxd(Reg::Rax, Reg::Rax);
+            a.sar_ri64(Reg::Rdx, 32);
+            a.mov_mr64(Reg::Rbp, OFF_LO, Reg::Rax);
+            a.mov_mr64(Reg::Rbp, OFF_HI, Reg::Rdx);
+            if rd != 0 {
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::MULTU => {
+            a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            a.imul_rr64(Reg::Rax, Reg::Rdx);
+            a.mov_rr64(Reg::Rdx, Reg::Rax);
+            a.movsxd(Reg::Rax, Reg::Rax);
+            a.sar_ri64(Reg::Rdx, 32);
+            a.mov_mr64(Reg::Rbp, OFF_LO, Reg::Rax);
+            a.mov_mr64(Reg::Rbp, OFF_HI, Reg::Rdx);
+            if rd != 0 {
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::MFSA => {
+            if rd != 0 {
+                a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_SA);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        special::MTSA => {
+            a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            a.and_ri32(Reg::Rax, 0x0F);
+            a.mov_mr32(Reg::Rbp, OFF_SA, Reg::Rax);
+        }
+        _ => unreachable!("non-inlineable SPECIAL funct"),
+    }
+}
+
+fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize) {
+    match w.funct() {
+        0x10 => {
+            // MFHI1
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_HI1);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        0x11 => {
+            // MTHI1
+            a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            a.mov_mr64(Reg::Rbp, OFF_HI1, Reg::Rax);
+        }
+        0x12 => {
+            // MFLO1
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_LO1);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        0x13 => {
+            // MTLO1
+            a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            a.mov_mr64(Reg::Rbp, OFF_LO1, Reg::Rax);
+        }
+        0x18 => {
+            // MULT1
+            a.movsxd_rm(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            a.movsxd_rm(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            a.imul_rr64(Reg::Rax, Reg::Rdx);
+            a.mov_rr64(Reg::Rdx, Reg::Rax);
+            a.movsxd(Reg::Rax, Reg::Rax);
+            a.sar_ri64(Reg::Rdx, 32);
+            a.mov_mr64(Reg::Rbp, OFF_LO1, Reg::Rax);
+            a.mov_mr64(Reg::Rbp, OFF_HI1, Reg::Rdx);
+            if rd != 0 {
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        0x19 => {
+            // MULTU1
+            a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            a.imul_rr64(Reg::Rax, Reg::Rdx);
+            a.mov_rr64(Reg::Rdx, Reg::Rax);
+            a.movsxd(Reg::Rax, Reg::Rax);
+            a.sar_ri64(Reg::Rdx, 32);
+            a.mov_mr64(Reg::Rbp, OFF_LO1, Reg::Rax);
+            a.mov_mr64(Reg::Rbp, OFF_HI1, Reg::Rdx);
+            if rd != 0 {
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
+        0x08 if w.sa() == 0x00 => {
+            // PADDW
+            if rd != 0 {
+                a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rs));
+                a.movdqu_xm(Xmm::Xmm1, Reg::Rbx, gpr_lo(rt));
+                a.paddd_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.movdqu_mx(Reg::Rbx, gpr_lo(rd), Xmm::Xmm0);
+            }
+        }
+        0x09 if w.sa() == 0x12 => {
+            // PAND
+            if rd != 0 {
+                a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rs));
+                a.movdqu_xm(Xmm::Xmm1, Reg::Rbx, gpr_lo(rt));
+                a.pand_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.movdqu_mx(Reg::Rbx, gpr_lo(rd), Xmm::Xmm0);
+            }
+        }
+        0x09 if w.sa() == 0x13 => {
+            // PXOR
+            if rd != 0 {
+                a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rs));
+                a.movdqu_xm(Xmm::Xmm1, Reg::Rbx, gpr_lo(rt));
+                a.pxor_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.movdqu_mx(Reg::Rbx, gpr_lo(rd), Xmm::Xmm0);
+            }
+        }
+        0x29 if w.sa() == 0x12 => {
+            // POR
+            if rd != 0 {
+                a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rs));
+                a.movdqu_xm(Xmm::Xmm1, Reg::Rbx, gpr_lo(rt));
+                a.por_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.movdqu_mx(Reg::Rbx, gpr_lo(rd), Xmm::Xmm0);
+            }
+        }
+        0x29 if w.sa() == 0x13 => {
+            // PNOR
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+                a.or_rr64(Reg::Rax, Reg::Rdx);
+                a.not_r64(Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs) + 8);
+                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt) + 8);
+                a.or_rr64(Reg::Rax, Reg::Rdx);
+                a.not_r64(Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd) + 8, Reg::Rax);
+            }
+        }
+        _ => unreachable!("non-inlineable MMI"),
+    }
+}
+
+/// Emits fastmem address translation for `EAX = vaddr`, jumping to `lbl_ram`
+/// (`RAX = phys_off` in `0..32 MiB`), `lbl_spr` (`RAX = spr_off` in `0..16 KiB`),
+/// or `lbl_slow` on MMIO/ROM/non-linear TLB/alignment fault.
+fn emit_fast_addr_check(a: &mut Asm, align_mask: u32, lbl_ram: Label, lbl_spr: Label, lbl_slow: Label) {
+    if align_mask != 0 {
+        a.test_ri32(Reg::Rax, align_mask);
+        a.jcc(Cc::Ne, lbl_slow);
+    }
+
+    // Fast case 1: KUSEG 0x0000_0000..0x0200_0000
+    let chk_more = a.new_label();
+    a.cmp_ri32(Reg::Rax, RAM_LEN as i32);
+    a.jcc(Cc::Ae, chk_more);
+    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KUSEG_RAM);
+    a.jcc(Cc::Ne, lbl_ram);
+    a.jmp(lbl_slow);
+
+    // Case 2: Uncached 0x2000_0000..0x2200_0000, Scratchpad 0x7000_0000..0x7000_4000,
+    // or KSEG0/KSEG1 0x8000_0000..0x8200_0000 / 0xA000_0000..0xA200_0000.
+    a.bind(chk_more);
+    // Scratchpad check: (eax - 0x7000_0000) < 0x4000
+    let chk_uncached = a.new_label();
+    a.mov_rr32(Reg::Rdx, Reg::Rax);
+    a.add_ri32(Reg::Rdx, -(0x7000_0000u32 as i32));
+    a.cmp_ri32(Reg::Rdx, SCRATCHPAD_LEN as i32);
+    a.jcc(Cc::Ae, chk_uncached);
+    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_SCRATCHPAD);
+    a.jcc(Cc::E, lbl_slow);
+    a.mov_rr32(Reg::Rax, Reg::Rdx);
+    a.jmp(lbl_spr);
+
+    // Uncached 0x2000_0000..0x2200_0000
+    a.bind(chk_uncached);
+    let chk_kseg = a.new_label();
+    a.mov_rr32(Reg::Rdx, Reg::Rax);
+    a.add_ri32(Reg::Rdx, -(0x2000_0000u32 as i32));
+    a.cmp_ri32(Reg::Rdx, RAM_LEN as i32);
+    a.jcc(Cc::Ae, chk_kseg);
+    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_UNCACHED_RAM);
+    a.jcc(Cc::E, lbl_slow);
+    a.mov_rr32(Reg::Rax, Reg::Rdx);
+    a.jmp(lbl_ram);
+
+    // KSEG0/KSEG1: (eax & 0xC000_0000) == 0x8000_0000 && (eax & 0x1FFF_FFFF) < 0x0200_0000
+    a.bind(chk_kseg);
+    a.mov_rr32(Reg::Rdx, Reg::Rax);
+    a.and_ri32(Reg::Rdx, 0xC000_0000);
+    a.cmp_ri32(Reg::Rdx, 0x8000_0000u32 as i32);
+    a.jcc(Cc::Ne, lbl_slow);
+    a.and_ri32(Reg::Rax, 0x1FFF_FFFF);
+    a.cmp_ri32(Reg::Rax, RAM_LEN as i32);
+    a.jcc(Cc::Ae, lbl_slow);
+    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KSEG_RAM);
+    a.jcc(Cc::Ne, lbl_ram);
+    a.jmp(lbl_slow);
+}
+
+fn emit_load(
+    a: &mut Asm,
+    w: Word,
+    cur_pc: u32,
+    next_pc: u32,
+    in_delay_slot: bool,
+    cycles_before: i32,
+    slow_stubs: &mut Vec<SlowStub>,
+) {
+    let rs = w.rs();
+    let rt = w.rt();
+    let opc = w.op();
+    let lbl_slow = a.new_label();
+    let lbl_ram = a.new_label();
+    let lbl_spr = a.new_label();
+    let lbl_done = a.new_label();
+
+    slow_stubs.push(SlowStub {
+        label: lbl_slow,
+        pc: cur_pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: false,
+    });
+
+    if opc == op::LWC1 {
+        a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
+        a.jcc(Cc::E, lbl_slow);
+    }
+
+    a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+    let simm = w.simm();
+    if simm != 0 {
+        a.add_ri32(Reg::Rax, simm);
+    }
+    if opc == op::LQ {
+        a.and_ri32(Reg::Rax, !0xF);
+    }
+
+    let align_mask = match opc {
+        op::LB | op::LBU | op::LQ => 0,
+        op::LH | op::LHU => 1,
+        op::LW | op::LWU | op::LWC1 => 3,
+        op::LD => 7,
+        _ => 0,
+    };
+    emit_fast_addr_check(a, align_mask, lbl_ram, lbl_spr, lbl_slow);
+
+    let emit_read_from = |a: &mut Asm, base: Reg| match opc {
+        op::LB => {
+            if rt != 0 {
+                a.movsx_rm8_64_sib(Reg::Rcx, base, Reg::Rax, 0, 0);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rcx);
+            }
+        }
+        op::LBU => {
+            if rt != 0 {
+                a.movzx_rm8_sib(Reg::Rcx, base, Reg::Rax, 0, 0);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rcx);
+            }
+        }
+        op::LH => {
+            if rt != 0 {
+                a.movsx_rm16_64_sib(Reg::Rcx, base, Reg::Rax, 0, 0);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rcx);
+            }
+        }
+        op::LHU => {
+            if rt != 0 {
+                a.movzx_rm16_sib(Reg::Rcx, base, Reg::Rax, 0, 0);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rcx);
+            }
+        }
+        op::LW => {
+            if rt != 0 {
+                a.movsxd_rm_sib(Reg::Rcx, base, Reg::Rax, 0, 0);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rcx);
+            }
+        }
+        op::LWU => {
+            if rt != 0 {
+                a.mov_rm32_sib(Reg::Rcx, base, Reg::Rax, 0, 0);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rcx);
+            }
+        }
+        op::LD => {
+            if rt != 0 {
+                a.mov_rm64_sib(Reg::Rcx, base, Reg::Rax, 0, 0);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rcx);
+            }
+        }
+        op::LQ => {
+            if rt != 0 {
+                a.movdqu_xm_sib(Xmm::Xmm0, base, Reg::Rax, 0, 0);
+                a.movdqu_mx(Reg::Rbx, gpr_lo(rt), Xmm::Xmm0);
+            }
+        }
+        op::LWC1 => {
+            a.mov_rm32_sib(Reg::Rcx, base, Reg::Rax, 0, 0);
+            a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+            a.mov_mr32(Reg::Rdx, (rt as i32) * 4, Reg::Rcx);
+        }
+        _ => unreachable!(),
+    };
+
+    a.bind(lbl_ram);
+    emit_read_from(a, Reg::R12);
+    a.jmp(lbl_done);
+
+    a.bind(lbl_spr);
+    a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_SCRATCHPAD_PTR);
+    emit_read_from(a, Reg::Rsi);
+
+    a.bind(lbl_done);
+}
+
+fn emit_store(
+    a: &mut Asm,
+    w: Word,
+    cur_pc: u32,
+    next_pc: u32,
+    in_delay_slot: bool,
+    cycles_before: i32,
+    slow_stubs: &mut Vec<SlowStub>,
+) {
+    let rs = w.rs();
+    let rt = w.rt();
+    let opc = w.op();
+    let lbl_slow = a.new_label();
+    let lbl_smc = a.new_label();
+    let lbl_ram = a.new_label();
+    let lbl_spr = a.new_label();
+    let lbl_done = a.new_label();
+
+    slow_stubs.push(SlowStub {
+        label: lbl_slow,
+        pc: cur_pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: false,
+    });
+    slow_stubs.push(SlowStub {
+        label: lbl_smc,
+        pc: cur_pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: true,
+    });
+
+    if opc == op::SWC1 {
+        a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
+        a.jcc(Cc::E, lbl_slow);
+    }
+
+    a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+    let simm = w.simm();
+    if simm != 0 {
+        a.add_ri32(Reg::Rax, simm);
+    }
+    if opc == op::SQ {
+        a.and_ri32(Reg::Rax, !0xF);
+    }
+
+    let align_mask = match opc {
+        op::SB | op::SQ => 0,
+        op::SH => 1,
+        op::SW | op::SWC1 => 3,
+        op::SD => 7,
+        _ => 0,
+    };
+    emit_fast_addr_check(a, align_mask, lbl_ram, lbl_spr, lbl_slow);
+
+    let emit_write_to = |a: &mut Asm, base: Reg| match opc {
+        op::SB => {
+            a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
+            a.mov_mr8_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
+        }
+        op::SH => {
+            a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
+            a.mov_mr16_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
+        }
+        op::SW => {
+            a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
+            a.mov_mr32_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
+        }
+        op::SD => {
+            a.mov_rm64(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
+            a.mov_mr64_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
+        }
+        op::SQ => {
+            a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rt));
+            a.movdqu_mx_sib(base, Reg::Rax, 0, 0, Xmm::Xmm0);
+        }
+        op::SWC1 => {
+            a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+            a.mov_rm32(Reg::Rcx, Reg::Rdx, (rt as i32) * 4);
+            a.mov_mr32_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
+        }
+        _ => unreachable!(),
+    };
+
+    // Main RAM store: check 4 KiB SMC code page bitmap first (`bt`).
+    a.bind(lbl_ram);
+    a.mov_rr32(Reg::Rcx, Reg::Rax);
+    a.shr_ri32(Reg::Rcx, 12);
+    a.bt_mr64(Reg::Rbp, OFF_CODE_PAGE_BITMAP, Reg::Rcx);
+    a.jcc(Cc::B, lbl_smc);
+    emit_write_to(a, Reg::R12);
+    a.jmp(lbl_done);
+
+    // Scratchpad store (no compiled blocks reside in scratchpad).
+    a.bind(lbl_spr);
+    a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_SCRATCHPAD_PTR);
+    emit_write_to(a, Reg::Rsi);
+
+    a.bind(lbl_done);
+}
+
+/// Emits a branch or jump together with its delay slot and chains directly into
+/// the resolved target PC.
+fn emit_branch_and_delay(
+    a: &mut Asm,
+    br: Word,
+    ds: Word,
+    br_pc: u32,
+    ds_pc: u32,
+    cycles_before_br: i32,
+    slow_stubs: &mut Vec<SlowStub>,
+) {
+    let fallthrough = br_pc.wrapping_add(8);
+    let rel_target = ds_pc.wrapping_add((br.simm() as u32) << 2);
+    let jump_target = (ds_pc & 0xF000_0000) | (br.target() << 2);
+
+    // COP0 BC0* branches (e.g. BC0F/BC0T testing CPCOND0): hand off to interpreter
+    // cleanly at `br_pc` since `CPCOND0` depends on DMAC state.
+    if br.op() == op::COP0 {
+        let lbl_slow = a.new_label();
+        slow_stubs.push(SlowStub {
+            label: lbl_slow,
+            pc: br_pc,
+            next_pc: ds_pc,
+            next_pc_from_br_target: false,
+            in_delay_slot: false,
+            cycles_before: cycles_before_br,
+            is_smc: false,
+        });
+        a.jmp(lbl_slow);
+        return;
+    }
+
+    // COP1 BC1* branches: check CU1 enabled first.
+    if br.op() == op::COP1 {
+        let lbl_slow = a.new_label();
+        slow_stubs.push(SlowStub {
+            label: lbl_slow,
+            pc: br_pc,
+            next_pc: ds_pc,
+            next_pc_from_br_target: false,
+            in_delay_slot: false,
+            cycles_before: cycles_before_br,
+            is_smc: false,
+        });
+        a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
+        a.jcc(Cc::E, lbl_slow);
+    }
+
+    // Determine whether this is a likely branch (nullifies delay slot when not taken).
+    let is_likely = matches!(br.op(), op::BEQL | op::BNEL | op::BLEZL | op::BGTZL)
+        || (br.op() == op::REGIMM
+            && matches!(
+                br.rt(),
+                regimm::BLTZL | regimm::BGEZL | regimm::BLTZALL | regimm::BGEZALL
+            ))
+        || (br.op() == op::COP1 && matches!(br.rt() & 0x1F, 2 | 3));
+
+    // Evaluate branch target into `ctx.br_target` BEFORE running the delay slot.
+    let lbl_not_taken_likely = a.new_label();
+    let rs = br.rs();
+    let rt = br.rt();
+
+    match br.op() {
+        op::J => {
+            a.mov_mi32(Reg::Rbp, OFF_BR_TARGET, jump_target);
+        }
+        op::JAL => {
+            a.mov_mi64_sext32(Reg::Rbx, gpr_lo(31), fallthrough as i32);
+            a.mov_mi32(Reg::Rbp, OFF_BR_TARGET, jump_target);
+        }
+        op::SPECIAL => {
+            // JR / JALR
+            a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            a.mov_mr32(Reg::Rbp, OFF_BR_TARGET, Reg::Rax);
+            if br.funct() == special::JALR && br.rd() != 0 {
+                a.mov_mi64_sext32(Reg::Rbx, gpr_lo(br.rd()), fallthrough as i32);
+            }
+        }
+        op::BEQ | op::BEQL | op::BNE | op::BNEL => {
+            a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            a.cmp_rr64(Reg::Rax, Reg::Rdx);
+            let taken_cc = if matches!(br.op(), op::BEQ | op::BEQL) { Cc::E } else { Cc::Ne };
+            emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
+        }
+        op::BLEZ | op::BLEZL | op::BGTZ | op::BGTZL => {
+            a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            a.cmp_ri64(Reg::Rax, 0);
+            let taken_cc = if matches!(br.op(), op::BLEZ | op::BLEZL) { Cc::Le } else { Cc::G };
+            emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
+        }
+        op::REGIMM => {
+            let sub = br.rt();
+            let links = matches!(
+                sub,
+                regimm::BLTZAL | regimm::BGEZAL | regimm::BLTZALL | regimm::BGEZALL
+            );
+            a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+            if links {
+                a.mov_mi64_sext32(Reg::Rbx, gpr_lo(31), fallthrough as i32);
+            }
+            a.cmp_ri64(Reg::Rax, 0);
+            let taken_cc = if matches!(
+                sub,
+                regimm::BLTZ | regimm::BLTZL | regimm::BLTZAL | regimm::BLTZALL
+            ) {
+                Cc::L
+            } else {
+                Cc::Ge
+            };
+            emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
+        }
+        op::COP1 => {
+            let sub = br.rt() & 0x1F;
+            a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FCR31);
+            a.test_ri32(Reg::Rax, ps2_ee::cop1::FCR31_COND);
+            let taken_cc = if (sub & 1) == 0 { Cc::E } else { Cc::Ne }; // BC1F / BC1FL vs BC1T / BC1TL
+            emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
+        }
+        _ => unreachable!(),
+    }
+
+    // Execute delay slot instruction if inlineable (and not itself a branch).
+    if ds.0 == 0 {
+        a.add_ri64(Reg::R13, cycles_before_br + 2);
+        a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
+        emit_chain_dispatch(a);
+    } else if !is_branch_or_jump(ds) && can_inline_non_branch(ds) {
+        // If the delay slot faults/MMIOs/SMCs, the cold stub reads `ctx.br_target`
+        // into `ctx.next_pc`, sets `ctx.in_delay_slot = 1`, and advances cycles by
+        // `cycles_before_br + 1` (the branch itself already executed!).
+        emit_inline_insn(a, ds, ds_pc, 0, true, cycles_before_br + 1, slow_stubs);
+        a.add_ri64(Reg::R13, cycles_before_br + 2);
+        a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
+        emit_chain_dispatch(a);
+    } else {
+        // Non-inlineable delay slot (e.g. COP0/COP2/SYSCALL/branch-in-delay-slot):
+        // branch has completed (`cycles_before_br + 1`), hand delay slot to interpreter.
+        a.add_ri64(Reg::R13, cycles_before_br + 1);
+        a.mov_mi32(Reg::Rbp, OFF_PC, ds_pc);
+        a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
+        a.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rax);
+        a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 1);
+        a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_INTERP_STEP);
+        a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+    }
+
+    if is_likely {
+        // Likely branch NOT taken: delay slot is nullified (`+1` cycle, jump to `fallthrough`).
+        a.bind(lbl_not_taken_likely);
+        a.add_ri64(Reg::R13, cycles_before_br + 1);
+        a.mov_ri32(Reg::Rdi, fallthrough);
+        emit_chain_dispatch(a);
+    }
+}
+
+fn emit_cond_target(
+    a: &mut Asm,
+    taken_cc: Cc,
+    is_likely: bool,
+    rel_target: u32,
+    fallthrough: u32,
+    lbl_not_taken_likely: Label,
+) {
+    if is_likely {
+        let inv = invert_cc(taken_cc);
+        a.jcc(inv, lbl_not_taken_likely);
+        a.mov_mi32(Reg::Rbp, OFF_BR_TARGET, rel_target);
+    } else {
+        a.mov_ri32(Reg::Rax, fallthrough);
+        a.mov_ri32(Reg::Rdx, rel_target);
+        a.cmovcc32(taken_cc, Reg::Rax, Reg::Rdx);
+        a.mov_mr32(Reg::Rbp, OFF_BR_TARGET, Reg::Rax);
+    }
+}
+
+#[inline]
+const fn invert_cc(cc: Cc) -> Cc {
+    match cc {
+        Cc::O => Cc::No,
+        Cc::No => Cc::O,
+        Cc::B => Cc::Ae,
+        Cc::Ae => Cc::B,
+        Cc::E => Cc::Ne,
+        Cc::Ne => Cc::E,
+        Cc::Be => Cc::A,
+        Cc::A => Cc::Be,
+        Cc::S => Cc::Ns,
+        Cc::Ns => Cc::S,
+        Cc::L => Cc::Ge,
+        Cc::Ge => Cc::L,
+        Cc::Le => Cc::G,
+        Cc::G => Cc::Le,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ps2_types::bus::{Cost, Device};
+    use ps2_types::cop2::Cop2Outcome;
+
+    struct TestBus {
+        ram: Vec<u8>,
+        scratchpad: Vec<u8>,
+    }
+
+    impl TestBus {
+        fn new() -> Self {
+            Self { ram: vec![0u8; RAM_LEN], scratchpad: vec![0u8; SCRATCHPAD_LEN as usize] }
+        }
+
+        fn write_words(&mut self, addr: u32, words: &[u32]) {
+            let mut off = (addr as usize) & (RAM_LEN - 1);
+            for &w in words {
+                self.ram[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                off += 4;
+            }
+        }
+    }
+
+    impl Device for TestBus {
+        fn read8(&mut self, offset: u32, _now: Cycle) -> (u8, Cost) {
+            let off = offset as usize;
+            (self.ram.get(off).copied().unwrap_or(0), 0)
+        }
+        fn read16(&mut self, offset: u32, _now: Cycle) -> (u16, Cost) {
+            let off = offset as usize;
+            let b = self.ram.get(off..off + 2).unwrap_or(&[0; 2]);
+            (u16::from_le_bytes([b[0], b[1]]), 0)
+        }
+        fn read32(&mut self, offset: u32, _now: Cycle) -> (u32, Cost) {
+            let off = offset as usize;
+            let b = self.ram.get(off..off + 4).unwrap_or(&[0; 4]);
+            (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), 0)
+        }
+        fn read64(&mut self, offset: u32, _now: Cycle) -> (u64, Cost) {
+            let off = offset as usize;
+            let b = self.ram.get(off..off + 8).unwrap_or(&[0; 8]);
+            (u64::from_le_bytes(b.try_into().unwrap()), 0)
+        }
+        fn read128(&mut self, offset: u32, _now: Cycle) -> (u128, Cost) {
+            let off = offset as usize;
+            let b = self.ram.get(off..off + 16).unwrap_or(&[0; 16]);
+            (u128::from_le_bytes(b.try_into().unwrap()), 0)
+        }
+        fn write8(&mut self, offset: u32, value: u8, _now: Cycle) -> Cost {
+            let off = offset as usize;
+            if let Some(slot) = self.ram.get_mut(off) {
+                *slot = value;
+            }
+            0
+        }
+        fn write16(&mut self, offset: u32, value: u16, _now: Cycle) -> Cost {
+            let off = offset as usize;
+            if let Some(slot) = self.ram.get_mut(off..off + 2) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+            0
+        }
+        fn write32(&mut self, offset: u32, value: u32, _now: Cycle) -> Cost {
+            let off = offset as usize;
+            if let Some(slot) = self.ram.get_mut(off..off + 4) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+            0
+        }
+        fn write64(&mut self, offset: u32, value: u64, _now: Cycle) -> Cost {
+            let off = offset as usize;
+            if let Some(slot) = self.ram.get_mut(off..off + 8) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+            0
+        }
+        fn write128(&mut self, offset: u32, value: u128, _now: Cycle) -> Cost {
+            let off = offset as usize;
+            if let Some(slot) = self.ram.get_mut(off..off + 16) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+            0
+        }
+    }
+
+    impl EeBus for TestBus {
+        fn scratchpad(&mut self, _now: Cycle) -> &mut [u8] {
+            &mut self.scratchpad
+        }
+        fn exec_cop2(&mut self, _word: u32, _rt: [u32; 4], _now: Cycle) -> Cop2Outcome {
+            Cop2Outcome::Completed
+        }
+        fn lqc2(&mut self, _ft: u8, _value: [u32; 4], _now: Cycle) {}
+        fn sqc2(&mut self, _ft: u8, _now: Cycle) -> [u32; 4] {
+            [0; 4]
+        }
+        fn fast_ram(&self) -> Option<&[u8]> {
+            Some(&self.ram)
+        }
+        fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
+            Some(&mut self.ram)
+        }
+    }
+
+    fn run_lockstep(words: &[u32], start_pc: u32, cycles: Cycle) {
+        let mut bus_interp = TestBus::new();
+        let mut bus_jit = TestBus::new();
+        bus_interp.write_words(start_pc, words);
+        bus_jit.write_words(start_pc, words);
+
+        let mut ee_interp = Ee::new();
+        ee_interp.pc = start_pc;
+        ee_interp.next_pc = start_pc + 4;
+        let mut ee_jit = ee_interp.clone();
+
+        let mut jit = EeJit::new().expect("EeJit initializes on x86_64 Linux");
+        let end_i = ee_interp.run_slice(cycles, u32::MAX, u32::MAX, &mut bus_interp, |_, _| cycles);
+        let end_j =
+            jit.run_slice(&mut ee_jit, cycles, u32::MAX, u32::MAX, &mut bus_jit, |_, _| cycles);
+
+        assert_eq!(end_j, end_i, "cycle mismatch");
+        assert_eq!(ee_jit.pc, ee_interp.pc, "pc mismatch");
+        assert_eq!(ee_jit.next_pc, ee_interp.next_pc, "next_pc mismatch");
+        assert_eq!(ee_jit.in_delay_slot, ee_interp.in_delay_slot, "delay slot mismatch");
+        assert_eq!(ee_jit.gpr, ee_interp.gpr, "GPR mismatch");
+        assert_eq!(ee_jit.hi, ee_interp.hi, "HI mismatch");
+        assert_eq!(ee_jit.lo, ee_interp.lo, "LO mismatch");
+        assert_eq!(ee_jit.hi1, ee_interp.hi1, "HI1 mismatch");
+        assert_eq!(ee_jit.lo1, ee_interp.lo1, "LO1 mismatch");
+        assert_eq!(ee_jit.sa, ee_interp.sa, "SA mismatch");
+        assert_eq!(ee_jit.cop0.timer.count, ee_interp.cop0.timer.count, "COP0.Count mismatch");
+        assert_eq!(ee_jit.cop0.random, ee_interp.cop0.random, "COP0.Random mismatch");
+        assert_eq!(bus_jit.ram, bus_interp.ram, "RAM mismatch");
+        assert!(jit.stats().blocks_compiled > 0, "expected compiled blocks");
+    }
+
+    #[test]
+    fn jit_matches_interpreter_bit_for_bit_on_alu_loops_loads_stores_and_lq_sq() {
+        // Loop summing squares into RAM, testing ADDIU, MULT, MFLO, SW, LW, LQ, SQ, BNE, J, and idle skip.
+        let program = [
+            0x2401_000A, // addiu $1, $0, 10        (loop count)
+            0x2402_0000, // addiu $2, $0, 0         (sum)
+            0x3C03_0020, // lui   $3, 0x0020        (base = 0x0020_0000)
+            // loop (pc + 12):
+            0x0021_2018, // mult  $4, $1, $1        (3-op R5900 MULT -> $4 = i*i)
+            0x0044_1021, // addu  $2, $2, $4        (sum += i*i)
+            0xAC62_0000, // sw    $2, 0($3)         (store sum to RAM)
+            0x8C65_0000, // lw    $5, 0($3)         (reload into $5)
+            0x2463_0004, // addiu $3, $3, 4         (ptr += 4)
+            0x2421_FFFF, // addiu $1, $1, -1        (i--)
+            0x1420_FFF9, // bne   $1, $0, loop      (branch back -7)
+            0x0000_0000, // nop
+            // 128-bit LQ / SQ round-trip at 0x0020_0000 -> 0x0020_0100:
+            0x3C06_0020, // lui   $6, 0x0020
+            0x78C7_0000, // lq    $7, 0($6)
+            0x7CC7_0100, // sq    $7, 0x100($6)
+            // Idle loop:
+            0x1000_FFFF, // beq   $0, $0, -1
+            0x0000_0000, // nop
+        ];
+        run_lockstep(&program, 0x0010_0000, 500);
+    }
+
+    #[test]
+    fn jit_detects_and_invalidates_self_modifying_code() {
+        // Patch the instruction at `target` from `addiu $2, $0, 1` to `addiu $2, $0, 42`
+        // after running it once, then jump back and run it again.
+        let program = [
+            0x3C01_0010, // lui   $1, 0x0010        ($1 = 0x0010_0000)
+            0x2403_0002, // addiu $3, $0, 2         (2 iterations)
+            // iter (0x0010_0008):
+            0x2402_0001, // addiu $2, $0, 1         <-- patched to `addiu $2, $0, 42`
+            0x3C04_2402, // lui   $4, 0x2402
+            0x3484_002A, // ori   $4, $4, 0x002A    ($4 = 0x2402_002A)
+            0xAC24_0008, // sw    $4, 8($1)         (SMC write to 0x0010_0008!)
+            0x2463_FFFF, // addiu $3, $3, -1
+            0x1460_FFFA, // bne   $3, $0, iter
+            0x0000_0000, // nop
+            0x1000_FFFF, // beq   $0, $0, -1
+            0x0000_0000, // nop
+        ];
+        run_lockstep(&program, 0x0010_0000, 200);
+    }
+}

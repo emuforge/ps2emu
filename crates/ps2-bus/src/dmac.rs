@@ -660,11 +660,13 @@ fn first_runnable_channel(dmac: &Dmac, channels: &[Channel; 10]) -> Option<EeCha
 
 /// Advances the DMAC from `from` to `to`, transferring at 1 quadword per bus
 /// cycle (`Domain::BUS`, 2 EE cycles; ps2tek, "DMA Controller (DMAC)").
+#[allow(clippy::too_many_arguments)]
 pub fn advance(
     dmac: &mut Dmac,
     channels: &mut [Channel; 10],
     ram: &mut [u8],
     scratchpad: &mut [u8],
+    dirty_pages: &mut crate::DmaDirtyPages,
     from: Cycle,
     to: Cycle,
     peers: &mut dyn DmaPeers,
@@ -690,6 +692,7 @@ pub fn advance(
             channels,
             ram,
             scratchpad,
+            dirty_pages,
             ch,
             remaining,
             bus_start + done,
@@ -708,6 +711,7 @@ fn step_channel(
     channels: &mut [Channel; 10],
     ram: &mut [u8],
     scratchpad: &mut [u8],
+    dirty_pages: &mut crate::DmaDirtyPages,
     ch: EeChannel,
     remaining: u64,
     bus_base: u64,
@@ -729,6 +733,7 @@ fn step_channel(
             channels,
             ram,
             scratchpad,
+            dirty_pages,
             ch,
             dir,
             is_chain,
@@ -798,6 +803,7 @@ fn step_data(
     channels: &mut [Channel; 10],
     ram: &mut [u8],
     scratchpad: &mut [u8],
+    dirty_pages: &mut crate::DmaDirtyPages,
     ch: EeChannel,
     dir: Direction,
     is_chain: bool,
@@ -832,7 +838,7 @@ fn step_data(
             let sadr = channels[idx].sadr;
             if ch == EeChannel::SprFrom {
                 let q = read_spr_qword(scratchpad, sadr);
-                write_ram_qword(ram, madr, q);
+                write_ram_qword(ram, dirty_pages, madr, q);
             } else {
                 let q = read_ram_qword(ram, madr);
                 write_spr_qword(scratchpad, sadr, q);
@@ -916,7 +922,7 @@ fn step_data(
     if dir == Direction::FromPeer {
         let mut addr = channels[idx].madr;
         for &q in &buf[..moved] {
-            write_dma_qword(ram, scratchpad, addr, q);
+            write_dma_qword(ram, scratchpad, dirty_pages, addr, q);
             addr = advance_addr(dmac, addr, 16, mfifo_wrap);
         }
     }
@@ -1204,11 +1210,17 @@ fn read_dma_qword(ram: &[u8], scratchpad: &[u8], addr: u32) -> Qword {
 }
 
 /// Writes a 128-bit little-endian quadword to RAM or scratchpad per bit 31.
-fn write_dma_qword(ram: &mut [u8], scratchpad: &mut [u8], addr: u32, value: Qword) {
+fn write_dma_qword(
+    ram: &mut [u8],
+    scratchpad: &mut [u8],
+    dirty_pages: &mut crate::DmaDirtyPages,
+    addr: u32,
+    value: Qword,
+) {
     if (addr & ADDR_SPR_BIT) != 0 {
         write_spr_qword(scratchpad, addr, value);
     } else {
-        write_ram_qword(ram, addr, value);
+        write_ram_qword(ram, dirty_pages, addr, value);
     }
 }
 
@@ -1225,12 +1237,13 @@ fn read_ram_qword(ram: &[u8], addr: u32) -> Qword {
 }
 
 /// Writes a 16-byte aligned quadword to main RAM (wrapping within 32 MB).
-fn write_ram_qword(ram: &mut [u8], addr: u32, value: Qword) {
+fn write_ram_qword(ram: &mut [u8], dirty_pages: &mut crate::DmaDirtyPages, addr: u32, value: Qword) {
     if ram.len() < 16 {
         return;
     }
     let off = ((addr as usize) & !0xF) % (ram.len() & !0xF);
     ram[off..off + 16].copy_from_slice(&value.to_le_bytes());
+    dirty_pages.mark_offset(off);
 }
 
 /// Reads a 16-byte aligned quadword from scratchpad RAM (wrapping within 16 KB).

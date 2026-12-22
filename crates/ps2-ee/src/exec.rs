@@ -241,6 +241,14 @@ impl Ee {
     }
 
     /// Advances the EE clock, COP0's `Count`/`Compare` timer, and COP0's
+    /// performance counters (`PCR0`/`PCR1`) by `cycles` (exposed for bit-exact
+    /// cycle flushing from `ps2-ee-jit`).
+    #[inline]
+    pub fn tick_cycles(&mut self, cycles: Cycle) {
+        self.tick(cycles);
+    }
+
+    /// Advances the EE clock, COP0's `Count`/`Compare` timer, and COP0's
     /// performance counters (`PCR0`/`PCR1`).
     #[inline]
     fn tick(&mut self, cycles: Cycle) {
