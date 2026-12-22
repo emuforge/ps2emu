@@ -758,6 +758,17 @@ impl Gs {
                     self.privileged[idx] = (old & CSR_W1C_MASK) & !(written & w1c);
                 }
             }
+            Privileged::Imr => {
+                let new_imr = (old & !byte_mask) | (written & byte_mask);
+                self.privileged[idx] = new_imr;
+                let csr = self.privileged[Privileged::Csr as usize] & CSR_W1C_MASK;
+                let newly_unmasked = ((old & !new_imr) >> 8) & (CSR_SIGNAL | CSR_FINISH);
+                if (csr & newly_unmasked) != 0 {
+                    let mut ee = Lines(self.ee_irqs);
+                    ee.raise_ee(EeIrq::Gs);
+                    self.ee_irqs = ee.0;
+                }
+            }
             _ => {
                 self.privileged[idx] = (old & !byte_mask) | (written & byte_mask);
             }
@@ -1987,5 +1998,25 @@ mod tests {
         // Odd column (y = 4..7): pixel (0, 4) -> word 16 + 8 = 24, byte 0.
         assert_eq!(vram::pixel_location(0, 2, Psm::Ct8, 0, 4), (24, 0));
         assert_eq!(vram::pixel_location(0, 2, Psm::Ct8, 4, 4), (16, 0));
+    }
+
+    #[test]
+    fn unmasking_imr_raises_gs_irq_when_signal_or_finish_is_already_latched() {
+        let mut gs = Gs::new();
+        // Mask SIGNAL and FINISH in IMR first.
+        gs.write64(Privileged::Imr.offset(), IMR_SIGMSK | IMR_FINISHMSK, 0);
+        gs.write_reg(reg::SIGNAL, 0x0000_FFFF_0000_1234, 10);
+        assert_ne!(gs.read64(Privileged::Csr.offset(), 10).0 & CSR_SIGNAL, 0);
+        assert_eq!(gs.take_ee_irqs(), 0, "masked SIGNAL must not raise EeIrq::Gs");
+
+        // Unmasking IMR.SIGMSK while CSR.SIGNAL is latched immediately raises EeIrq::Gs.
+        gs.write64(Privileged::Imr.offset(), IMR_FINISHMSK, 20);
+        assert_eq!(gs.take_ee_irqs(), 1 << (EeIrq::Gs as u32));
+
+        // Same for FINISH.
+        gs.write_reg(reg::FINISH, 0, 30);
+        assert_eq!(gs.take_ee_irqs(), 0, "masked FINISH must not raise EeIrq::Gs");
+        gs.write64(Privileged::Imr.offset(), 0, 40);
+        assert_eq!(gs.take_ee_irqs(), 1 << (EeIrq::Gs as u32));
     }
 }
