@@ -1856,6 +1856,7 @@ impl BusView<'_> {
         }
         drain_vu1_path1(&mut self.vus.vu1, self.gif, self.gs, now);
         drain_gif_to_gs(self.gif, self.gs, now);
+        pump_gs_to_vif1(&mut self.vifs.vif1, self.gif, self.gs, now);
         sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
         self.forward_ee_irqs(now);
         self.forward_iop_irqs();
@@ -2047,6 +2048,7 @@ impl BusView<'_> {
                             self.gs,
                             now,
                         );
+                        pump_gs_to_vif1(&mut self.vifs.vif1, self.gif, self.gs, now);
                         let res = device_read_bytes::<N, _>(&mut self.vifs.vif1, block_off, now);
                         self.pump_graphics_pipeline(now);
                         res
@@ -7400,5 +7402,116 @@ mod tests {
         assert_eq!(m_jit.vus.vu0.vf[6], m_interp.vus.vu0.vf[6], "overflow clamp mismatch");
         assert_eq!(m_jit.vus.vu0.mac_flags, m_interp.vus.vu0.mac_flags);
         assert_eq!(m_jit.vus.vu0.status_flags, m_interp.vus.vu0.status_flags);
+    }
+
+    #[test]
+    fn cpu_vif1_stat_poll_and_fifo_read128_pumps_gs_local_to_host_readback() {
+        // Regression: CPU polling `VIF1_STAT.FQC` (0x10003C00) and reading
+        // `VIF1_FIFO` via `LQ` (0x10005000) without DMAC CH1 must pump GS->GIF
+        // local-to-host readback quadwords into VIF1 and deliver all 6 quadwords
+        // intact (e.g. a PSMZ32 3x8 = 24-pixel depth probe).
+        let entry = 0x0010_0000u32;
+        let phys = entry as usize;
+        let dst_addr = 0x0010_1000u32;
+
+        // MIPS loop matching Soulcalibur II's CPU VIF1_FIFO readback loop:
+        //   $s1 = 6, $a1 = 0, $a2 = dst_addr
+        //   $v1 = 0x10003C00 (VIF1_STAT), $t0 = 0x10005000 (VIF1_FIFO), $a0 = 0x1F000000
+        // poll:
+        //   lw    $v0, 0($v1)
+        //   and   $v0, $v0, $a0
+        //   beq   $v0, $zero, poll
+        //   nop
+        //   lq    $v0, 0($t0)
+        //   addiu $a1, $a1, 1
+        //   slt   $t1, $a1, $s1
+        //   sq    $v0, 0($a2)
+        //   bne   $t1, $zero, poll
+        //   addiu $a2, $a2, 16
+        // done:
+        //   beq   $zero, $zero, done
+        //   nop
+        let program: [u32; 19] = [
+            0x3C03_1000, // lui   $v1, 0x1000
+            0x3463_3C00, // ori   $v1, $v1, 0x3C00 (VIF1_STAT)
+            0x3C08_1000, // lui   $t0, 0x1000
+            0x3508_5000, // ori   $t0, $t0, 0x5000 (VIF1_FIFO)
+            0x3C04_1F00, // lui   $a0, 0x1F00 (FQC mask)
+            0x2411_0006, // addiu $s1, $zero, 6
+            0x2405_0000, // addiu $a1, $zero, 0
+            0x3C06_0010, // lui   $a2, 0x0010
+            0x34C6_1000, // ori   $a2, $a2, 0x1000 (dst_addr)
+            // poll (index 9):
+            0x8C62_0000, // lw    $v0, 0($v1)
+            0x0044_1024, // and   $v0, $v0, $a0
+            0x1040_FFFD, // beq   $v0, $zero, poll (-3)
+            0x0000_0000, // nop
+            0x7902_0000, // lq    $v0, 0($t0)
+            0x24A5_0001, // addiu $a1, $a1, 1
+            0x00B1_482A, // slt   $t1, $a1, $s1
+            0x7CC2_0000, // sq    $v0, 0($a2)
+            0x1520_FFF7, // bne   $t1, $zero, poll (-9)
+            0x24C6_0010, // addiu $a2, $a2, 16
+        ];
+
+        for mode in [CpuMode::Interpreter, CpuMode::Jit] {
+            let mut m = Machine::new(PowerOn::default(), false);
+            m.set_cpu_mode(mode);
+            m.ee.pc = entry;
+            m.ee.next_pc = entry + 4;
+            for (i, &w) in program.iter().enumerate() {
+                let off = phys + i * 4;
+                m.bus.ram[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            // Append self-loop at `done` (index 19..20).
+            let done_off = phys + program.len() * 4;
+            m.bus.ram[done_off..done_off + 4].copy_from_slice(&0x1000_FFFFu32.to_le_bytes());
+            m.bus.ram[done_off + 4..done_off + 8].copy_from_slice(&0u32.to_le_bytes());
+
+            // Write 24 PSMZ32 pixels (3x8 = 6 quadwords) with zero-high-byte
+            // depth values into GS VRAM, then arm a GS -> EE Local-to-Host
+            // transfer (`TRXDIR=1`, `GS_BUSDIR=1`, `VIF1_STAT.FDR=1`).
+            use ps2_types::gif::GsInput as _;
+            let expected: [u128; 6] = [
+                0x0000_0001_0000_0000_0000_0002_0000_0000,
+                0x0000_1111_0000_2222_0000_3333_0000_4444,
+                0x0000_0000_0000_0000_0000_0000_0000_0000,
+                0x00AA_0001_00BB_0002_00CC_0003_00DD_0004,
+                0x0012_3456_0078_9ABC_0000_0000_00FE_DCBA,
+                0x0001_0203_0004_0506_0007_0809_000A_0B0C,
+            ];
+            let psmz32 = 0x30u64;
+            let bitblt_wr = (1u64 << 48) | (psmz32 << 56);
+            m.gs.write_reg(ps2_gs::regs::reg::BITBLTBUF, bitblt_wr, 0);
+            m.gs.write_reg(ps2_gs::regs::reg::TRXPOS, 0, 0);
+            m.gs.write_reg(ps2_gs::regs::reg::TRXREG, 3 | (8 << 32), 0);
+            m.gs.write_reg(ps2_gs::regs::reg::TRXDIR, 0, 0);
+            for &qw in &expected {
+                m.gs.write_image(qw as u64, 0);
+                m.gs.write_image((qw >> 64) as u64, 0);
+            }
+
+            let bitblt_rd = (1u64 << 16) | (psmz32 << 24);
+            m.gs.write_reg(ps2_gs::regs::reg::BITBLTBUF, bitblt_rd, 0);
+            m.gs.write_reg(ps2_gs::regs::reg::TRXPOS, 0, 0);
+            m.gs.write_reg(ps2_gs::regs::reg::TRXREG, 3 | (8 << 32), 0);
+            m.gs.write_reg(ps2_gs::regs::reg::TRXDIR, 1, 0);
+            m.gs.write64(ps2_gs::Privileged::Busdir.offset(), 1, 0);
+            m.gif.set_direction_gs_to_ee(true);
+            m.vifs.vif1.write32(ps2_vif::regs::REG_STAT, ps2_vif::regs::stat::FDR, 0);
+
+            let _ = m.run_headless_with_options(RunOptions {
+                max_frames: 1,
+                max_cycles: Some(2_000),
+                ..RunOptions::default()
+            });
+
+            assert_eq!(m.ee.gpr[5].lo_u32(), 6, "mode={mode:?}: must read all 6 quadwords");
+            for (i, &want) in expected.iter().enumerate() {
+                let off = (dst_addr as usize) + i * 16;
+                let got = u128::from_le_bytes(m.bus.ram[off..off + 16].try_into().unwrap());
+                assert_eq!(got, want, "mode={mode:?}: readback qword {i} mismatch");
+            }
+        }
     }
 }

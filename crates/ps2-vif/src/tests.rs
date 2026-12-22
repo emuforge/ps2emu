@@ -1029,3 +1029,46 @@ fn transfer_tag_upper_during_direct_preserves_path2_and_post_direct_commands() {
     assert_eq!(directhl.read32(REG_CYCLE, 12).0, 0x0202);
     assert_eq!(directhl.read32(REG_STAT, 12).0 & stat::VPS_MASK, stat::VPS_IDLE);
 }
+
+#[test]
+fn reverse_fdr_catch_up_and_fifo_reads_preserve_all_qwords() {
+    // Regression: when VIF1_STAT.FDR == 1 (GS -> EE reverse transfer), calling
+    // `Vif::catch_up` (from `read32(REG_STAT)` or `VifFifoDevice::read128`) must
+    // never load reverse-FIFO quadwords into `cur_qw` or skip zero-high-byte
+    // pixel/Z-buffer words as VIF NOPs.
+    let mut vif1 = Vif::new(VifUnit::Vif1);
+    vif1.write32(REG_STAT, stat::FDR, 0);
+
+    let expected = [
+        qword(0x0000_0000, 0x0012_3456, 0x0000_0001, 0x00AB_CDEF),
+        qword(0x0000_0002, 0x0000_0000, 0x00DE_AD00, 0x00BE_EF01),
+        qword(0x0011_2233, 0x0044_5566, 0x0077_8899, 0x00AA_BBCC),
+        qword(0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000),
+        qword(0x00FF_0001, 0x00FF_0002, 0x00FF_0003, 0x00FF_0004),
+        qword(0x0055_AA55, 0x0066_BB66, 0x0077_CC77, 0x0088_DD88),
+    ];
+    for &qw in &expected {
+        assert!(vif1.push_reverse_qword(qw));
+    }
+
+    let mut now = 10u64;
+    for (i, &want) in expected.iter().enumerate() {
+        let stat_val = vif1.read32(REG_STAT, now).0;
+        let fqc = (stat_val & stat::FQC_MASK) >> stat::FQC_SHIFT;
+        assert_eq!(fqc, (expected.len() - i) as u32, "FQC before read {i}");
+        now += 10;
+        let got = vif1.fifo_device().read128(0, now).0;
+        assert_eq!(got, want, "reverse FIFO qword {i} corrupted or dropped");
+        now += 10;
+    }
+    assert_eq!((vif1.read32(REG_STAT, now).0 & stat::FQC_MASK) >> stat::FQC_SHIFT, 0);
+
+    // Also verify `catch_up` does not skip NOP words while stalled (`STAT.VSS`).
+    let mut stalled = Vif::new(VifUnit::Vif1);
+    stalled.write32(REG_FBRST, fbrst::STP, 0);
+    let mut nops = [qword(0, 0, 0, 0)];
+    assert_eq!(stalled.transfer_qwords(Direction::ToPeer, &mut nops, 0), 1);
+    stalled.catch_up(50);
+    assert_eq!(stalled.fifo_len, 1);
+    assert_eq!(stalled.cur_qw_rem, 0);
+}

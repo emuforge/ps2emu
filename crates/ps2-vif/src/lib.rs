@@ -1223,6 +1223,10 @@ impl Vif {
         }
 
         while self.at < to {
+            if self.is_reverse_fdr() || (self.stat & stat::STALL_MASK) != 0 {
+                self.at = to;
+                break;
+            }
             // Fast bulk path 1: UNPACK (any MODE 0..=3, unmasked or STMASK-masked)
             // with clean word/buffer alignment and non-filling STCYCL (wl > 0 && wl <= cl).
             if self.phase == CmdPhase::Unpack
@@ -2129,7 +2133,16 @@ impl Timed for Vif {
         if to <= self.at {
             return;
         }
+        if self.is_reverse_fdr() || (self.stat & stat::STALL_MASK) != 0 {
+            self.at = to;
+            self.refresh_stat_flags();
+            return;
+        }
         while self.at < to {
+            if self.is_reverse_fdr() || (self.stat & stat::STALL_MASK) != 0 {
+                self.at = to;
+                break;
+            }
             // Fast bulk path 3: skip consecutive non-IRQ NOP words while Idle.
             if self.phase == CmdPhase::Idle
                 && !self.stall_next_on_int
