@@ -63,6 +63,11 @@ impl Arbiter {
         self.queued |= 1 << path as u8;
     }
 
+    /// Removes `path` from the waiting queue when it has no buffered data left.
+    pub const fn unqueue(&mut self, path: GifPath) {
+        self.queued &= !(1 << path as u8);
+    }
+
     /// Whether `path` is currently queued waiting to start.
     #[must_use]
     pub const fn is_queued(self, path: GifPath) -> bool {
@@ -332,7 +337,7 @@ impl Gif {
         self.fifo_lo[tail] = qw as u64;
         self.fifo_hi[tail] = (qw >> 64) as u64;
         self.fifo_len += 1;
-        if !self.dir_gs_to_ee {
+        if !self.dir_gs_to_ee && self.arbiter.active() != Some(GifPath::Path3) {
             self.arbiter.queue(GifPath::Path3);
         }
         self.refresh_stat();
@@ -427,6 +432,9 @@ impl Gif {
             if self.arbiter.active().is_none() && self.fifo_len > 0 {
                 self.arbiter.queue(GifPath::Path3);
             }
+        }
+        if self.fifo_len == 0 && self.arbiter.active() != Some(GifPath::Path3) {
+            self.arbiter.unqueue(GifPath::Path3);
         }
         self.refresh_stat();
         drained
@@ -1376,5 +1384,23 @@ mod tests {
         loaded2.state_section(&mut load_io2);
         assert_eq!(load_io2.failed(), None);
         assert_eq!(loaded2.tag_reg_idx, 2);
+    }
+
+    #[test]
+    fn path3_fifo_drain_clears_queued_bit_after_active_packet_ends() {
+        let mut gif = Gif::new();
+        let mut gs = MockGs::default();
+        // Start a 2-quadword PATH3 packet (1 tag + 1 A+D data qword, EOP=1).
+        let tag = make_tag(1, true, false, 0, 0, 1, 0xE);
+        let data = u128::from(0x1234u64) | (u128::from(0x06u64) << 64);
+        assert!(gif.push_path3_fifo(tag));
+        // Drain tag first so PATH3 becomes active, then push data while PATH3 is active.
+        assert_eq!(gif.drain_path3(&mut gs, 10), 1);
+        assert_eq!(gif.arbiter.active(), Some(GifPath::Path3));
+        assert!(gif.push_path3_fifo(data));
+        assert_eq!(gif.drain_path3(&mut gs, 11), 1);
+        // After EOP and empty FIFO, PATH3 must be neither active nor queued (so VIF1 FLUSHA never stalls).
+        assert_eq!(gif.arbiter.active(), None);
+        assert!(!gif.arbiter.is_queued(GifPath::Path3));
     }
 }

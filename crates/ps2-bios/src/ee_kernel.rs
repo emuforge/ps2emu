@@ -1245,13 +1245,24 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let sys77_zero = a.new_label();
     a.blez(reg::A1, sys77_zero);
     a.nop();
-    // Wait if an earlier SIF1 transfer is still active before reusing the chain buffer.
+    // Wait briefly if an earlier SIF1 transfer is still active before reusing
+    // the chain buffer; if still busy (e.g. IOP stalled waiting for EE to re-arm
+    // SIF0 in an interrupt handler), return 0 (standard `sceSifSetDma` busy
+    // status) so user mode retries with interrupts enabled instead of deadlocking.
     a.li32(reg::T0, EE_D6_CHCR);
+    a.addiu(reg::T2, reg::ZERO, 64);
     let sys77_wait = a.here();
     a.lw(reg::T1, reg::T0, 0);
     a.andi(reg::T1, reg::T1, 0x0100);
-    a.bne(reg::T1, reg::ZERO, sys77_wait);
+    let sys77_ready = a.new_label();
+    a.beq(reg::T1, reg::ZERO, sys77_ready);
     a.nop();
+    a.addiu(reg::T2, reg::T2, -1);
+    a.bne(reg::T2, reg::ZERO, sys77_wait);
+    a.nop();
+    a.beq(reg::ZERO, reg::ZERO, sys77_zero);
+    a.nop();
+    a.bind(sys77_ready);
 
     // Clamp `len` to 64 descriptors (64 * 48 = 3072 <= 4096 B chain buffer).
     a.mov(reg::T1, reg::A1);

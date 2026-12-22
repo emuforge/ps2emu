@@ -337,19 +337,44 @@ state_struct!(
 );
 
 /// Internal EE DMA peer router wiring `ps2-bus`'s DMAC channels 0..=7 to the
-/// machine's VIF0, VIF1, GIF, IPU, and SIF without heap allocation.
+/// machine's VIF0, VIF1, GIF, GS, IPU, and SIF without heap allocation.
 struct MachineDmaPeers<'a> {
     vifs: &'a mut ps2_vif::Vifs,
     gif: &'a mut ps2_gif::Gif,
+    gs: &'a mut ps2_gs::Gs,
     ipu: &'a mut ps2_ipu::Ipu,
     sif: &'a mut ps2_sif::Sif,
+}
+
+/// Pumps GS->GIF local-to-host VRAM readback quadwords into VIF1's FIFO when
+/// `VIF1_STAT.FDR == 1` and `GS_BUSDIR == 1` (ps2tek, "GS Transfers").
+fn pump_gs_to_vif1(
+    vif1: &mut ps2_vif::Vif,
+    gif: &mut ps2_gif::Gif,
+    gs: &mut ps2_gs::Gs,
+    now: Cycle,
+) {
+    if vif1.is_reverse_fdr() && gif.dir_gs_to_ee {
+        let _ = gif.pump_gs_to_ee(gs, now);
+        while vif1.has_reverse_fifo_space() {
+            let mut qw = [0u128; 1];
+            if gif.transfer_qwords(Direction::FromPeer, &mut qw, now) == 0 {
+                break;
+            }
+            let _ = vif1.push_reverse_qword(qw[0]);
+            let _ = gif.pump_gs_to_ee(gs, now);
+        }
+    }
 }
 
 impl DmaPeers for MachineDmaPeers<'_> {
     fn dreq(&mut self, channel: EeChannel, now: Cycle) -> Option<bool> {
         match channel {
             EeChannel::Vif0 => Some(self.vifs.vif0.dreq(now)),
-            EeChannel::Vif1 => Some(self.vifs.vif1.dreq(now)),
+            EeChannel::Vif1 => {
+                pump_gs_to_vif1(&mut self.vifs.vif1, self.gif, self.gs, now);
+                Some(self.vifs.vif1.dreq(now))
+            }
             EeChannel::Gif => Some(self.gif.dreq(now)),
             EeChannel::IpuFrom => Some(self.ipu.dma_from().dreq(now)),
             EeChannel::IpuTo => Some(self.ipu.dma_to().dreq(now)),
@@ -369,7 +394,23 @@ impl DmaPeers for MachineDmaPeers<'_> {
     ) -> Option<usize> {
         match channel {
             EeChannel::Vif0 => Some(self.vifs.vif0.transfer_qwords(dir, data, now)),
-            EeChannel::Vif1 => Some(self.vifs.vif1.transfer_qwords(dir, data, now)),
+            EeChannel::Vif1 => {
+                if dir == Direction::FromPeer {
+                    let mut total = 0usize;
+                    while total < data.len() {
+                        pump_gs_to_vif1(&mut self.vifs.vif1, self.gif, self.gs, now);
+                        let moved =
+                            self.vifs.vif1.transfer_qwords(dir, &mut data[total..], now);
+                        if moved == 0 {
+                            break;
+                        }
+                        total += moved;
+                    }
+                    Some(total)
+                } else {
+                    Some(self.vifs.vif1.transfer_qwords(dir, data, now))
+                }
+            }
             EeChannel::Gif => Some(self.gif.transfer_qwords(dir, data, now)),
             EeChannel::IpuFrom => Some(self.ipu.dma_from().transfer_qwords(dir, data, now)),
             EeChannel::IpuTo => Some(self.ipu.dma_to().transfer_qwords(dir, data, now)),
@@ -1288,6 +1329,7 @@ impl BusView<'_> {
                 let mut internal = MachineDmaPeers {
                     vifs: self.vifs,
                     gif: self.gif,
+                    gs: self.gs,
                     ipu: self.ipu,
                     sif: self.sif,
                 };
@@ -1397,6 +1439,7 @@ impl BusView<'_> {
                 let mut internal = MachineDmaPeers {
                     vifs: self.vifs,
                     gif: self.gif,
+                    gs: self.gs,
                     ipu: self.ipu,
                     sif: self.sif,
                 };
@@ -1421,6 +1464,7 @@ impl BusView<'_> {
                     let mut internal = MachineDmaPeers {
                         vifs: self.vifs,
                         gif: self.gif,
+                        gs: self.gs,
                         ipu: self.ipu,
                         sif: self.sif,
                     };
@@ -1447,6 +1491,7 @@ impl BusView<'_> {
                             let mut internal = MachineDmaPeers {
                                 vifs: self.vifs,
                                 gif: self.gif,
+                                gs: self.gs,
                                 ipu: self.ipu,
                                 sif: self.sif,
                             };
@@ -1508,6 +1553,7 @@ impl BusView<'_> {
                         self.catch_up_bus_if_dma_runnable(now);
                         self.catch_up_vu1_on_access(now);
                         sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+                        pump_gs_to_vif1(&mut self.vifs.vif1, self.gif, self.gs, now);
                         let mut dev = self.vifs.vif1.fifo_device();
                         let res = device_read_bytes::<N, _>(&mut dev, block_off, now);
                         self.pump_graphics_pipeline(now);
@@ -1617,6 +1663,7 @@ impl BusView<'_> {
                     let mut internal = MachineDmaPeers {
                         vifs: self.vifs,
                         gif: self.gif,
+                        gs: self.gs,
                         ipu: self.ipu,
                         sif: self.sif,
                     };
@@ -1645,6 +1692,7 @@ impl BusView<'_> {
                             let mut internal = MachineDmaPeers {
                                 vifs: self.vifs,
                                 gif: self.gif,
+                                gs: self.gs,
                                 ipu: self.ipu,
                                 sif: self.sif,
                             };
@@ -1853,8 +1901,13 @@ impl EeBus for BusView<'_> {
         if let Some(peers) = self.peers.as_deref_mut() {
             self.bus.scratchpad_with_peers(now, peers)
         } else {
-            let mut internal =
-                MachineDmaPeers { vifs: self.vifs, gif: self.gif, ipu: self.ipu, sif: self.sif };
+            let mut internal = MachineDmaPeers {
+                vifs: self.vifs,
+                gif: self.gif,
+                gs: self.gs,
+                ipu: self.ipu,
+                sif: self.sif,
+            };
             self.bus.scratchpad_with_peers(now, &mut internal)
         }
     }
@@ -2574,6 +2627,7 @@ impl Machine {
                 let mut internal = MachineDmaPeers {
                     vifs: &mut self.vifs,
                     gif: &mut self.gif,
+                    gs: &mut self.gs,
                     ipu: &mut self.ipu,
                     sif: &mut self.sif,
                 };
@@ -2702,6 +2756,7 @@ impl Machine {
             let mut internal = MachineDmaPeers {
                 vifs: &mut self.vifs,
                 gif: &mut self.gif,
+                gs: &mut self.gs,
                 ipu: &mut self.ipu,
                 sif: &mut self.sif,
             };

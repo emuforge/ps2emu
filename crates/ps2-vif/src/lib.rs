@@ -444,7 +444,7 @@ impl Vif {
 
     /// Returns whether the VIF can make progress on the next cycle.
     fn can_step(&self) -> bool {
-        if (self.stat & stat::STALL_MASK) != 0 {
+        if self.is_reverse_fdr() || (self.stat & stat::STALL_MASK) != 0 {
             return false;
         }
         // Leave enough headroom in the action queue (UNPACK S-8 emits up to 4
@@ -1055,6 +1055,13 @@ impl Vif {
 
     fn write_reg(&mut self, offset: u32, value: u32) {
         match offset {
+            REG_STAT if self.unit == VifUnit::Vif1 => {
+                if (value & stat::FDR) != 0 {
+                    self.stat |= stat::FDR;
+                } else {
+                    self.stat &= !stat::FDR;
+                }
+            }
             REG_FBRST => {
                 if (value & fbrst::RST) != 0 {
                     self.reset();
@@ -1093,6 +1100,30 @@ impl Vif {
     /// (`IoBlock::Vif0Fifo` at `10004000h`, `IoBlock::Vif1Fifo` at `10005000h`).
     pub const fn fifo_device(&mut self) -> VifFifoDevice<'_> {
         VifFifoDevice { vif: self }
+    }
+
+    /// Whether VIF1 is configured for reverse (`VIF1 -> EE Memory`) transfers (`VIF1_STAT.FDR`).
+    #[must_use]
+    pub const fn is_reverse_fdr(&self) -> bool {
+        matches!(self.unit, VifUnit::Vif1) && (self.stat & stat::FDR) != 0
+    }
+
+    /// Whether VIF1's FIFO has room for another reverse-readback quadword.
+    #[must_use]
+    pub const fn has_reverse_fifo_space(&self) -> bool {
+        self.is_reverse_fdr() && (self.fifo_len as usize) < VIF1_FIFO_QWORDS
+    }
+
+    /// Pushes one GS->GIF reverse-readback quadword into VIF1's FIFO when `FDR == 1`.
+    pub fn push_reverse_qword(&mut self, qw: Qword) -> bool {
+        if !self.is_reverse_fdr() {
+            return false;
+        }
+        let ok = self.push_fifo_qword(qw);
+        if ok {
+            self.refresh_stat_flags();
+        }
+        ok
     }
 
     fn normalize_after_load(&mut self) {

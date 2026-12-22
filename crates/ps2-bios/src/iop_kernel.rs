@@ -817,10 +817,17 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.and(reg::T1, reg::T1, reg::T3);
     b.asm.or(reg::T1, reg::T1, reg::T2);
     b.asm.sw(reg::T1, reg::T0, 0);
-    // Clear IopIrq::Dma (bit 3) in I_STAT (write-0-to-clear).
+    // Only clear IopIrq::Dma (bit 3) in I_STAT if no other DMA channel IRQ remains active (DICR.31 == 0).
+    let skip_clr_dma_irq = b.asm.new_label();
+    b.asm.li32(reg::T0, IOP_DMA_DICR);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.bltz(reg::T1, skip_clr_dma_irq);
+    b.asm.nop();
     b.asm.li32(reg::T0, IOP_I_STAT);
     b.asm.li32(reg::T1, !(1u32 << 3));
     b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.bind(skip_clr_dma_irq);
     // Invoke registered SIF1 DMA callback (`SIFCMD` packet dispatcher), then
     // re-arm IOP DMA ch 10 (SIF1) on both dispatch and null-callback paths so
     // back-to-back EE SIF1 packets drain one batch at a time.
@@ -2992,13 +2999,14 @@ pub fn build_sifman_irx() -> Vec<u8> {
     b.asm.or(reg::T1, reg::T1, reg::T2);
     b.asm.sw(reg::T1, reg::T0, 0);
 
-    // Enable master DMA IRQ in DICR and SIF1 IQE (bit 10) + SIF0 mask (bit 18)
-    // + SIF1 mask (bit 19) in DICR2 (`0x000C_0400`).
+    // Enable master DMA IRQ in DICR and SIF1 IQE (bit 10) + SIF1 mask (bit 19)
+    // in DICR2 (`0x0008_0400`). Leave SIF0 mask (bit 18) clear so unacknowledged
+    // SIF0 completions never pin `DICR.31 = 1` and mask SPU2 ch 4/7 DMA IRQs.
     b.asm.li32(reg::T0, IOP_DMA_DICR);
     b.asm.li32(reg::T1, 1 << 23);
     b.asm.sw(reg::T1, reg::T0, 0);
     b.asm.li32(reg::T0, IOP_DMA_DICR2);
-    b.asm.li32(reg::T1, (1 << 10) | (1 << 18) | (1 << 19));
+    b.asm.li32(reg::T1, (1 << 10) | (1 << 19));
     b.asm.sw(reg::T1, reg::T0, 0);
 
     // Publish IOP SIF1 receive buffer address (`0x0000_3000`) in `SMCOM`.
@@ -3674,14 +3682,22 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.and(reg::T3, reg::T1, reg::T2);
     b.asm.beq(reg::T3, reg::ZERO, god_poll);
     b.asm.nop();
-    // Acknowledge `DICR2` bit 27 while preserving `0x003F_1FFF` and clear `I_STAT` bit 3.
+    // Acknowledge `DICR2` bit 27 while preserving `0x003F_1FFF`, and only clear
+    // `I_STAT` bit 3 if no other DMA channel IRQ remains active (`DICR.31 == 0`).
     b.asm.li32(reg::T3, 0x003F_1FFF);
     b.asm.and(reg::T1, reg::T1, reg::T3);
     b.asm.or(reg::T1, reg::T1, reg::T2);
     b.asm.sw(reg::T1, reg::T0, 0);
+    let god_skip_clr = b.asm.new_label();
+    b.asm.li32(reg::T0, IOP_DMA_DICR);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.bltz(reg::T1, god_skip_clr);
+    b.asm.nop();
     b.asm.li32(reg::T0, IOP_I_STAT);
     b.asm.li32(reg::T1, !(1u32 << 3));
     b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.bind(god_skip_clr);
 
     // Check `SMCOM + 8` for `SIF_CMD_RPC_END` (`0x8000_0008`).
     b.asm.lw(reg::T0, reg::S0, 8);

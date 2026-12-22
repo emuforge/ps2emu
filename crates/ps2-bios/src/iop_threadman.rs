@@ -14,7 +14,7 @@
 
 use crate::iop_kernel::sparse_exports;
 use crate::iop_state::{
-    IOP_I_MASK, IOP_I_STAT, STATE_INTR_DEPTH, STATE_INTR_TABLE, STATE_TH_ALARM_TABLE,
+    IOP_DMA_DICR, IOP_I_MASK, IOP_I_STAT, STATE_INTR_DEPTH, STATE_INTR_TABLE, STATE_TH_ALARM_TABLE,
     STATE_TH_CUR_TID, STATE_TH_EF_TABLE, STATE_TH_FPL_TABLE, STATE_TH_MBX_TABLE,
     STATE_TH_READY_SEQ, STATE_TH_SEMA_TABLE, STATE_TH_SYS_STATUS, STATE_TH_SYSTIME_HI,
     STATE_TH_SYSTIME_LO, STATE_TH_TCB_TABLE, STATE_TH_TICK_FN, STATE_TH_VPL_TABLE,
@@ -4455,9 +4455,18 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.li32(reg::T3, IOP_I_MASK);
     b.asm.lw(reg::T4, reg::T3, 0);
     b.asm.andi(reg::T2, reg::T1, (1 << 0) | (1 << 11)); // fills load-delay slot
-    b.asm.and(reg::T4, reg::T1, reg::T4);
-    b.asm.andi(reg::T4, reg::T4, (1 << 3) | (1 << 9));
-    b.asm.or(reg::T2, reg::T2, reg::T4);
+    // Also synthesize DMA bit 3 when I_MASK enables IRQ 3 and DICR.31 is still
+    // asserted (prevents lost SPU2 ch 4/7 IRQs if a concurrent SIF1 ch 10 IRQ
+    // prevented a new DICR.31 rising edge).
+    b.asm.li32(reg::T5, IOP_DMA_DICR);
+    b.asm.lw(reg::T6, reg::T5, 0);
+    b.asm.and(reg::T7, reg::T1, reg::T4); // fills load-delay slot
+    b.asm.srl(reg::T6, reg::T6, 31); // 1 if DICR.31 set
+    b.asm.sll(reg::T6, reg::T6, 3); // move to bit 3
+    b.asm.and(reg::T6, reg::T6, reg::T4); // mask with I_MASK bit 3
+    b.asm.or(reg::T7, reg::T7, reg::T6);
+    b.asm.andi(reg::T7, reg::T7, (1 << 3) | (1 << 9));
+    b.asm.or(reg::T2, reg::T2, reg::T7);
     let poll_fast_ret = b.asm.new_label();
     b.asm.beq(reg::T2, reg::ZERO, poll_fast_ret);
     b.asm.nop();
@@ -4467,7 +4476,7 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.sw(reg::RA, reg::SP, 4);
     b.asm.mov(reg::S0, reg::T2); // latched IRQ bits
 
-    // Bit 3: IOP DMA (`IopIrq::Dma`) — dispatch registered `INTRMANI` handler.
+    // Bit 3: IOP DMA (`IopIrq::Dma`): dispatch registered `INTRMANI` handler.
     let poll_chk_spu2 = b.asm.new_label();
     b.asm.andi(reg::T3, reg::S0, 1 << 3);
     b.asm.beq(reg::T3, reg::ZERO, poll_chk_spu2);
@@ -4486,7 +4495,7 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
 
-    // Bit 9: SPU2 (`IopIrq::Spu2`) — dispatch registered `INTRMANI` handler.
+    // Bit 9: SPU2 (`IopIrq::Spu2`): dispatch registered `INTRMANI` handler.
     b.asm.bind(poll_chk_spu2);
     let poll_chk_start = b.asm.new_label();
     b.asm.andi(reg::T3, reg::S0, 1 << 9);
