@@ -405,6 +405,16 @@ impl Vif {
         self.unit.fifo_capacity().saturating_sub(usize::from(self.fifo_len))
     }
 
+    /// Peeks the oldest emitted [`VifAction`] without removing it.
+    #[must_use]
+    pub fn peek_action(&self) -> Option<VifAction> {
+        if self.actions_len == 0 {
+            return None;
+        }
+        let head = usize::from(self.actions_head) % ACTION_QUEUE_LEN;
+        self.actions[head].to_action()
+    }
+
     /// Pops the oldest emitted [`VifAction`] for the core to apply to VU / GIF.
     pub fn pop_action(&mut self) -> Option<VifAction> {
         self.pop_action_with_mask().map(|(action, _)| action)
@@ -517,11 +527,13 @@ impl Vif {
             CmdPhase::WaitMscal | CmdPhase::WaitMscalf => {
                 let addr = self.pending_addr;
                 self.latch_itop_and_top_on_vu_start();
+                self.signals.vu_running = true;
                 self.push_action(VifAction::StartVu { byte_addr: addr });
                 self.finish_command();
             }
             CmdPhase::WaitMscnt => {
                 self.latch_itop_and_top_on_vu_start();
+                self.signals.vu_running = true;
                 self.push_action(VifAction::ContinueVu);
                 self.finish_command();
             }
@@ -699,6 +711,7 @@ impl Vif {
                 } else {
                     let addr = self.pending_addr;
                     self.latch_itop_and_top_on_vu_start();
+                    self.signals.vu_running = true;
                     self.push_action(VifAction::StartVu { byte_addr: addr });
                     self.finish_command();
                 }
@@ -714,6 +727,7 @@ impl Vif {
                 } else {
                     let addr = self.pending_addr;
                     self.latch_itop_and_top_on_vu_start();
+                    self.signals.vu_running = true;
                     self.push_action(VifAction::StartVu { byte_addr: addr });
                     self.finish_command();
                 }
@@ -724,6 +738,7 @@ impl Vif {
                     self.phase = CmdPhase::WaitMscnt;
                 } else {
                     self.latch_itop_and_top_on_vu_start();
+                    self.signals.vu_running = true;
                     self.push_action(VifAction::ContinueVu);
                     self.finish_command();
                 }

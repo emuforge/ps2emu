@@ -190,12 +190,21 @@ fn vif_flush_mscal_mscnt_and_mpg_wait_for_vu_and_gif_signals() {
     assert_eq!(vif1.pop_action(), None);
 
     // Clear VU and PATH1: FLUSH completes, MSCALF starts VU at 3*8 = 24 and
-    // swaps TOP/TOPS (DBF 0->1), MPG writes 8 bytes at 2*8 = 16, MSCNT resumes VU.
+    // swaps TOP/TOPS (DBF 0->1), latching `vu_running = true` so the following
+    // MPG stalls until the VU finishes.
     vif1.signals.vu_running = false;
     vif1.signals.gif_path1_active = false;
-    vif1.catch_up(30);
+    vif1.catch_up(20);
 
     assert_eq!(vif1.pop_action(), Some(VifAction::StartVu { byte_addr: 24 }));
+    assert_eq!(vif1.pop_action(), None);
+    assert!(vif1.signals.vu_running);
+    assert_ne!(vif1.read32(REG_STAT, 20).0 & stat::VEW, 0);
+
+    // Once the VU finishes, MPG writes 8 bytes at 2*8 = 16 and MSCNT resumes VU.
+    vif1.signals.vu_running = false;
+    vif1.catch_up(30);
+
     assert_eq!(
         vif1.pop_action(),
         Some(VifAction::WriteVuCode { byte_addr: 16, word: 0xAAAA_BBBB })
@@ -206,6 +215,7 @@ fn vif_flush_mscal_mscnt_and_mpg_wait_for_vu_and_gif_signals() {
     );
     assert_eq!(vif1.pop_action(), Some(VifAction::ContinueVu));
     assert_eq!(vif1.pop_action(), None);
+    assert!(vif1.signals.vu_running);
 
     // After two VU starts (MSCALF then MSCNT), TOP latched BASE+OFST = 0x60
     // and DBF toggled back to 0.

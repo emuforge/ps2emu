@@ -894,21 +894,43 @@ fn sync_vif_and_vu_signals(vus: &mut ps2_vu::Vus, vifs: &mut ps2_vif::Vifs, gif:
     vifs.vif0.signals.vu_running = vus.vu0.running;
     let active = gif.arbiter.active();
     let gif_paused = gif.is_paused();
+    let vu1_xgkick_pending = vus.vu1.xgkick.active || vus.vu1.xgkick.out_len > 0;
     vifs.vif1.signals = ps2_vif::VifSignals {
         vu_running: vus.vu1.running,
-        gif_path1_active: active == Some(GifPath::Path1),
+        gif_path1_active: active == Some(GifPath::Path1) || vu1_xgkick_pending,
         gif_path2_active: active == Some(GifPath::Path2),
-        gif_path2_ready: !gif_paused && matches!(active, None | Some(GifPath::Path2)),
+        gif_path2_ready: !gif_paused
+            && !gif.dir_gs_to_ee
+            && matches!(active, None | Some(GifPath::Path2)),
         gif_path3_pending: gif.arbiter.is_queued(GifPath::Path3) || active == Some(GifPath::Path3),
         gif_path3_image_mode: gif.path3_in_image_mode(),
     };
     vus.vu0.signals.vif_itop = vifs.vif0.itop as u16;
     vus.vu0.vu1_running = vus.vu1.running;
     vus.vu1.signals = ps2_vu::VuSignals {
-        gif_path1_ready: !gif_paused && matches!(active, None | Some(GifPath::Path1)),
+        gif_path1_ready: !gif_paused
+            && !gif.dir_gs_to_ee
+            && matches!(active, None | Some(GifPath::Path1)),
         vif_itop: vifs.vif1.itop as u16,
         vif_top: vifs.vif1.top as u16,
     };
+}
+
+/// Refreshes one VIF's cross-unit signals against its paired VU and the GIF.
+fn refresh_single_vif_signals(vif: &mut ps2_vif::Vif, vu: &ps2_vu::Vu, gif: &ps2_gif::Gif) {
+    vif.signals.vu_running = vu.running;
+    if vif.unit == ps2_vif::VifUnit::Vif1 {
+        let active = gif.arbiter.active();
+        let gif_paused = gif.is_paused();
+        let vu1_xgkick_pending = vu.xgkick.active || vu.xgkick.out_len > 0;
+        vif.signals.gif_path1_active = active == Some(GifPath::Path1) || vu1_xgkick_pending;
+        vif.signals.gif_path2_active = active == Some(GifPath::Path2);
+        vif.signals.gif_path2_ready =
+            !gif_paused && !gif.dir_gs_to_ee && matches!(active, None | Some(GifPath::Path2));
+        vif.signals.gif_path3_pending =
+            gif.arbiter.is_queued(GifPath::Path3) || active == Some(GifPath::Path3);
+        vif.signals.gif_path3_image_mode = gif.path3_in_image_mode();
+    }
 }
 
 /// Applies pending VIF actions to the paired VU and (for VIF1) to the GIF/GS.
@@ -919,7 +941,19 @@ fn drain_vif_actions(
     gs: &mut ps2_gs::Gs,
     now: Cycle,
 ) {
-    while let Some((action, lane_mask)) = vif.pop_action_with_mask() {
+    while let Some(peeked) = vif.peek_action() {
+        if matches!(peeked, ps2_vif::VifAction::Path2Qword(_)) {
+            let ready = !gif.is_paused()
+                && !gif.dir_gs_to_ee
+                && matches!(gif.arbiter.active(), None | Some(GifPath::Path2));
+            if !ready {
+                gif.request_path(GifPath::Path2);
+                break;
+            }
+        }
+        let Some((action, lane_mask)) = vif.pop_action_with_mask() else {
+            break;
+        };
         match action {
             ps2_vif::VifAction::WriteVuCode { byte_addr, word } => {
                 let len = vu.code.len();
@@ -945,10 +979,12 @@ fn drain_vif_actions(
             ps2_vif::VifAction::StartVu { byte_addr } => {
                 vu.catch_up(now);
                 vu.start_micro(byte_addr);
+                vif.signals.vu_running = vu.running;
             }
             ps2_vif::VifAction::ContinueVu => {
                 vu.catch_up(now);
                 vu.continue_micro();
+                vif.signals.vu_running = vu.running;
             }
             ps2_vif::VifAction::Path2Qword(words) => {
                 let _ = gif.feed_qword(GifPath::Path2, words_to_qword(words), gs, now);
@@ -958,6 +994,7 @@ fn drain_vif_actions(
             }
         }
     }
+    refresh_single_vif_signals(vif, vu, gif);
 }
 
 /// Catches up a VIF to `to` while draining its bounded action queue in chunks
@@ -972,6 +1009,8 @@ fn catch_up_vif_to(
 ) {
     if vif.actions_len > 0 {
         drain_vif_actions(vif, vu, gif, gs, vif.at);
+    } else {
+        refresh_single_vif_signals(vif, vu, gif);
     }
     while vif.at < to {
         if vif.next_event() >= to {
@@ -987,7 +1026,16 @@ fn catch_up_vif_to(
 
 /// Streams ready VU1 `XGKICK` quadwords into GIF PATH1 and onto the GS.
 fn drain_vu1_path1(vu1: &mut ps2_vu::Vu, gif: &mut ps2_gif::Gif, gs: &mut ps2_gs::Gs, now: Cycle) {
-    while !gif.is_paused() && matches!(gif.arbiter.active(), None | Some(GifPath::Path1)) {
+    if vu1.xgkick.out_len > 0
+        && !gif.dir_gs_to_ee
+        && !matches!(gif.arbiter.active(), None | Some(GifPath::Path1))
+    {
+        gif.request_path(GifPath::Path1);
+    }
+    while !gif.is_paused()
+        && !gif.dir_gs_to_ee
+        && matches!(gif.arbiter.active(), None | Some(GifPath::Path1))
+    {
         let Some(words) = vu1.pop_path1_qword() else {
             break;
         };
@@ -1662,6 +1710,8 @@ impl BusView<'_> {
                 self.signals_dirty = true;
                 drain_gif_to_gs(self.gif, self.gs, now);
                 let cost = device_write_bytes::<N, _>(self.gs, offset, bytes, now);
+                let gs_to_ee = (self.gs.privileged_reg(ps2_gs::Privileged::Busdir) & 1) != 0;
+                self.gif.set_direction_gs_to_ee(gs_to_ee);
                 self.forward_ee_irqs(now);
                 self.forward_iop_irqs();
                 self.deadline.earlier(self.gs.next_event());
