@@ -4689,8 +4689,10 @@ pub fn build_loadfile_irx() -> Vec<u8> {
     let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x04, 0x05]);
     let imp_alloc = sm_stubs[0];
     let imp_free = sm_stubs[1];
-    let ml_stubs = b.emit_import_table(EXPORT_NAME_MODLOAD, 0x0101, &[0x07]);
+    let ml_stubs = b.emit_import_table(EXPORT_NAME_MODLOAD, 0x0101, &[0x07, 0x08, 0x0A]);
     let imp_load_start = ml_stubs[0];
+    let imp_start_mod = ml_stubs[1];
+    let imp_load_buf = ml_stubs[2];
     let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11, 0x13, 0x16]);
     let imp_reg_rpc = sc_stubs[0];
     let imp_set_queue = sc_stubs[1];
@@ -5192,14 +5194,45 @@ pub fn build_loadfile_irx() -> Vec<u8> {
     // 03h SifIopGetAddr: `buf[0] = *(u32*)buf[0]`.
     b.asm.bind(try_f3);
     b.asm.addiu(reg::T0, reg::ZERO, 3);
+    let try_f6 = b.asm.new_label();
     let try_fff = b.asm.new_label();
-    b.asm.bne(reg::A0, reg::T0, try_fff);
+    b.asm.bne(reg::A0, reg::T0, try_f6);
     b.asm.nop();
     b.asm.lw(reg::T1, reg::S0, 0);
     b.asm.nop();
     b.asm.lw(reg::T2, reg::T1, 0);
     b.asm.nop();
     b.asm.sw(reg::T2, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, f_ret);
+    b.asm.nop();
+
+    // 06h SifLoadModuleBuffer: `{ iop_buf (+0), arglen (+4), ..., args (+0x104) }`.
+    // Calls `MODLOAD 0Ah` (`LoadModuleBuffer`) + `MODLOAD 08h` (`StartModule`)
+    // and returns `{ mod_id (+0), start_ret (+4) }`.
+    b.asm.bind(try_f6);
+    b.asm.addiu(reg::T0, reg::ZERO, 6);
+    b.asm.bne(reg::A0, reg::T0, try_fff);
+    b.asm.nop();
+    b.asm.lw(reg::A0, reg::S0, 0); // iop_buf_ptr
+    b.asm.nop();
+    b.jal_reloc(imp_load_buf);
+    b.asm.nop();
+    let f6_bad = b.asm.new_label();
+    b.asm.blez(reg::V0, f6_bad);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::V0); // mod_id
+    b.asm.mov(reg::A1, reg::ZERO); // name = NULL
+    b.asm.lw(reg::A2, reg::S0, 4); // arglen
+    b.asm.addiu(reg::A3, reg::S0, 0x104); // args
+    b.jal_reloc(imp_start_mod);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0); // mod_id
+    b.asm.sw(reg::V1, reg::S0, 4); // start_ret
+    b.asm.beq(reg::ZERO, reg::ZERO, f_ret);
+    b.asm.nop();
+    b.asm.bind(f6_bad);
+    b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.sw(reg::ZERO, reg::S0, 4);
     b.asm.beq(reg::ZERO, reg::ZERO, f_ret);
     b.asm.nop();
 
