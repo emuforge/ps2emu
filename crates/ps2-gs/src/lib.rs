@@ -249,6 +249,8 @@ pub struct Gs {
     backend: backend::BackendSlot,
     /// Tracks pending Host->Local VRAM writes so the backend syncs lazily.
     vram_cpu_dirty: bool,
+    /// Cached decoded `PRIM`/`PRMODE`/`PRMODECONT` attributes (not part of savestates).
+    cached_attrs: DrawAttrs,
 }
 
 state_struct!(Gs {
@@ -288,6 +290,7 @@ state_struct!(Gs {
 } skip {
     backend,
     vram_cpu_dirty,
+    cached_attrs,
 });
 
 impl Gs {
@@ -303,6 +306,7 @@ impl Gs {
             prmodecont: 1,
             colclamp: 1,
             texa: 0x0000_0080_0000_0000,
+            cached_attrs: DrawAttrs::decode(0, 0, 1),
             ..Self::default()
         }
     }
@@ -328,6 +332,7 @@ impl Gs {
             self.transfer.carry_len = self.transfer.carry_len.min(2);
             self.prmodecont &= 1;
             self.colclamp &= 1;
+            self.cached_attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
             self.vram_cpu_dirty = false;
             self.backend.dirty_pages = [0; 8];
             self.backend.transfer_marked = false;
@@ -352,6 +357,7 @@ impl Gs {
             colclamp: 1,
             texa: 0x0000_0080_0000_0000,
             standard,
+            cached_attrs: DrawAttrs::decode(0, 0, 1),
             ..Self::default()
         };
         if let Some(b) = backend.backend.as_deref_mut() {
@@ -589,10 +595,10 @@ impl Gs {
     /// Records a vertex kick (`XYZ2`, `XYZ3`, `XYZF2`, `XYZF3`) and draws the
     /// primitive when complete and `drawing_kick` is `true` (ps2tek, "GS
     /// Vertex Attributes").
+    #[inline]
     fn vertex_kick(&mut self, value: u64, has_fog_24z: bool, drawing_kick: bool) {
-        let attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
-        let ctx = self.contexts[attrs.context];
-        let (ofx, ofy) = ctx.xyoffset();
+        let attrs = self.cached_attrs;
+        let (ofx, ofy) = self.contexts[attrs.context].xyoffset();
         let raw_x = (value & 0xFFFF) as i32;
         let raw_y = ((value >> 16) & 0xFFFF) as i32;
         let z =
@@ -618,6 +624,7 @@ impl Gs {
             PrimType::Point => {
                 self.vtx_queue[0] = vtx;
                 if drawing_kick {
+                    let ctx = self.contexts[attrs.context];
                     self.kick_draw(attrs, ctx, 1);
                 }
                 self.vtx_count = 0;
@@ -629,6 +636,7 @@ impl Gs {
                 } else {
                     self.vtx_queue[1] = vtx;
                     if drawing_kick {
+                        let ctx = self.contexts[attrs.context];
                         self.kick_draw(attrs, ctx, 2);
                     }
                     self.vtx_count = 0;
@@ -641,6 +649,7 @@ impl Gs {
                 } else {
                     self.vtx_queue[1] = vtx;
                     if drawing_kick {
+                        let ctx = self.contexts[attrs.context];
                         self.kick_draw(attrs, ctx, 2);
                     }
                     self.vtx_queue[0] = vtx;
@@ -659,6 +668,7 @@ impl Gs {
                 _ => {
                     self.vtx_queue[2] = vtx;
                     if drawing_kick {
+                        let ctx = self.contexts[attrs.context];
                         self.kick_draw(attrs, ctx, 3);
                     }
                     self.vtx_count = 0;
@@ -676,6 +686,7 @@ impl Gs {
                 _ => {
                     self.vtx_queue[2] = vtx;
                     if drawing_kick {
+                        let ctx = self.contexts[attrs.context];
                         self.kick_draw(attrs, ctx, 3);
                     }
                     self.vtx_queue[0] = self.vtx_queue[1];
@@ -695,6 +706,7 @@ impl Gs {
                 _ => {
                     self.vtx_queue[2] = vtx;
                     if drawing_kick {
+                        let ctx = self.contexts[attrs.context];
                         self.kick_draw(attrs, ctx, 3);
                     }
                     self.vtx_queue[1] = vtx;
@@ -838,12 +850,36 @@ impl Gs {
 }
 
 impl GsInput for Gs {
+    #[inline]
+    fn kick_packed_vertex(
+        &mut self,
+        st: u64,
+        rgbaq: u64,
+        xyz_val: u64,
+        has_fog_24z: bool,
+        drawing_kick: bool,
+        now: Cycle,
+    ) {
+        if now > self.at {
+            self.catch_up(now);
+        }
+        self.st = st & 0xFFFF_FF00_FFFF_FF00;
+        self.rgbaq = rgbaq;
+        if has_fog_24z {
+            self.fog = ((xyz_val >> 56) & 0xFF) as u8;
+        }
+        self.vertex_kick(xyz_val, has_fog_24z, drawing_kick);
+    }
+
     fn write_reg(&mut self, addr: u8, value: u64, now: Cycle) {
-        self.catch_up(now);
+        if now > self.at {
+            self.catch_up(now);
+        }
         match addr {
             reg::PRIM => {
                 self.prim = value;
                 self.vtx_count = 0;
+                self.cached_attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
             }
             reg::RGBAQ => self.rgbaq = value,
             reg::ST => {
@@ -905,8 +941,14 @@ impl GsInput for Gs {
             }
             reg::XYOFFSET_1 => self.contexts[0].xyoffset = value,
             reg::XYOFFSET_2 => self.contexts[1].xyoffset = value,
-            reg::PRMODECONT => self.prmodecont = value & 1,
-            reg::PRMODE => self.prmode = value,
+            reg::PRMODECONT => {
+                self.prmodecont = value & 1;
+                self.cached_attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
+            }
+            reg::PRMODE => {
+                self.prmode = value;
+                self.cached_attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
+            }
             reg::TEXCLUT => self.texclut = value,
             reg::SCANMSK => self.scanmsk = value,
             reg::MIPTBP1_1 => self.contexts[0].miptbp1 = value,

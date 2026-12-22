@@ -534,6 +534,134 @@ impl XgKickPipe {
         spent
     }
 
+    /// Streams up to `max_cycles` quadwords directly from `vu1_data` in
+    /// contiguous 16-byte-aligned chunks into `on_bytes` (which returns the
+    /// number of quadwords accepted) without per-qword closure calls or staging.
+    pub fn stream_direct_bytes(
+        &mut self,
+        vu1_data: &[u8],
+        max_cycles: u64,
+        mut on_bytes: impl FnMut(&[u8]) -> usize,
+    ) -> u64 {
+        while self.out_len > 0 {
+            let head = usize::from(self.out_head) % PATH1_QUEUE_QWORDS;
+            let qw = self.out_qwords[head];
+            let mut raw = [0u8; 16];
+            raw[0..4].copy_from_slice(&qw[0].to_le_bytes());
+            raw[4..8].copy_from_slice(&qw[1].to_le_bytes());
+            raw[8..12].copy_from_slice(&qw[2].to_le_bytes());
+            raw[12..16].copy_from_slice(&qw[3].to_le_bytes());
+            if on_bytes(&raw) == 0 {
+                return 0;
+            }
+            self.out_head = ((head + 1) % PATH1_QUEUE_QWORDS) as u8;
+            self.out_len -= 1;
+        }
+
+        if !self.active || max_cycles == 0 {
+            return 0;
+        }
+        let len = vu1_data.len();
+        if len < 16 {
+            self.finish_transfer();
+            return 0;
+        }
+        let mask = len - 1;
+        let is_pow2 = len.is_power_of_two();
+        let mut spent = 0u64;
+
+        while spent < max_cycles && self.active {
+            let base =
+                if is_pow2 { usize::from(self.addr) & mask } else { usize::from(self.addr) % len };
+            if !self.reading_tag && self.remaining_qwords > 0 && base + 16 <= len {
+                let budget = (max_cycles - spent) as usize;
+                let contig = (len - base) >> 4;
+                let want = budget.min(self.remaining_qwords as usize).min(contig);
+                if want > 0 {
+                    let accepted = on_bytes(&vu1_data[base..base + (want << 4)]).min(want);
+                    if accepted == 0 {
+                        break;
+                    }
+                    let next_base = base + (accepted << 4);
+                    self.addr = if is_pow2 {
+                        (next_base & mask) as u16
+                    } else {
+                        (next_base % len) as u16
+                    };
+                    spent += accepted as u64;
+                    self.remaining_qwords -= accepted as u32;
+                    if self.remaining_qwords == 0 {
+                        if self.current_eop {
+                            self.finish_transfer();
+                        } else {
+                            self.reading_tag = true;
+                        }
+                    }
+                    if accepted < want {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            let mut raw = [0u8; 16];
+            let slice: &[u8] = if base + 16 <= len {
+                &vu1_data[base..base + 16]
+            } else {
+                let qw = read_qword_le(vu1_data, base);
+                raw[0..4].copy_from_slice(&qw[0].to_le_bytes());
+                raw[4..8].copy_from_slice(&qw[1].to_le_bytes());
+                raw[8..12].copy_from_slice(&qw[2].to_le_bytes());
+                raw[12..16].copy_from_slice(&qw[3].to_le_bytes());
+                &raw
+            };
+            if on_bytes(slice) == 0 {
+                break;
+            }
+            self.addr =
+                if is_pow2 { ((base + 16) & mask) as u16 } else { ((base + 16) % len) as u16 };
+            spent += 1;
+
+            if self.reading_tag {
+                let lo = u64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]);
+                let nloop = (lo & 0x7FFF) as u32;
+                let eop = ((lo >> 15) & 1) != 0;
+                let flg = (lo >> 58) & 0x3;
+                let nregs_raw = ((lo >> 60) & 0xF) as u32;
+                let nregs = if nregs_raw == 0 { 16 } else { nregs_raw };
+
+                self.current_eop = eop;
+                if nloop == 0 {
+                    if eop {
+                        self.finish_transfer();
+                    } else {
+                        self.reading_tag = true;
+                    }
+                } else {
+                    let data_qwords = match flg {
+                        0 => nloop * nregs,
+                        1 => (nloop * nregs).div_ceil(2),
+                        _ => nloop,
+                    };
+                    self.remaining_qwords = data_qwords;
+                    self.reading_tag = false;
+                }
+            } else {
+                self.remaining_qwords = self.remaining_qwords.saturating_sub(1);
+                if self.remaining_qwords == 0 {
+                    if self.current_eop {
+                        self.finish_transfer();
+                    } else {
+                        self.reading_tag = true;
+                    }
+                }
+            }
+        }
+        spent
+    }
+
     fn push_qword(&mut self, qw: [u32; 4]) {
         let tail = (usize::from(self.out_head) + usize::from(self.out_len)) % PATH1_QUEUE_QWORDS;
         self.out_qwords[tail] = qw;

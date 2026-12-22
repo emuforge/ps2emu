@@ -1538,16 +1538,8 @@ fn catch_up_vu1_streaming(
     now: Cycle,
 ) {
     if let Some(jit) = vu1_jit {
-        jit.catch_up_with_path1_sink(vu1, now, |words| {
-            if gif.is_paused() || gif.dir_gs_to_ee {
-                return false;
-            }
-            if !matches!(gif.arbiter.active(), None | Some(GifPath::Path1)) {
-                gif.request_path(GifPath::Path1);
-                return false;
-            }
-            let _ = gif.feed_qword_fast(GifPath::Path1, words_to_qword(words), gs, now);
-            true
+        jit.catch_up_with_path1_bytes_sink(vu1, now, |bytes| {
+            gif.feed_path1_bytes(bytes, gs, now)
         });
         gif.finish_burst();
         drain_vu1_path1(vu1, gif, gs, now);
@@ -1593,16 +1585,8 @@ fn catch_up_vu1_streaming_until_vif_ready(
     wait_path1: bool,
 ) {
     if let Some(jit) = vu1_jit {
-        jit.catch_up_with_path1_sink_until_vif_ready(vu1, limit, wait_path1, |words| {
-            if gif.is_paused() || gif.dir_gs_to_ee {
-                return false;
-            }
-            if !matches!(gif.arbiter.active(), None | Some(GifPath::Path1)) {
-                gif.request_path(GifPath::Path1);
-                return false;
-            }
-            let _ = gif.feed_qword_fast(GifPath::Path1, words_to_qword(words), gs, limit);
-            true
+        jit.catch_up_with_path1_bytes_sink_until_vif_ready(vu1, limit, wait_path1, |bytes| {
+            gif.feed_path1_bytes(bytes, gs, limit)
         });
         gif.finish_burst();
         drain_vu1_path1(vu1, gif, gs, vu1.at);
@@ -2496,6 +2480,67 @@ impl EeBus for BusView<'_> {
             self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
         }
         outcome
+    }
+
+    fn exec_cop2_with_limit(
+        &mut self,
+        word: u32,
+        rt_value: [u32; 4],
+        now: Cycle,
+        limit: Cycle,
+    ) -> (Cop2Outcome, Cycle) {
+        // Single-shot VU0 interlock catch-up: when VU0 is running micro-mode and
+        // this COP2 instruction unconditionally interlocks until `!vu0.running`
+        // (`QMFC2.I`, `CFC2.I`, `VCALLMS`, `VCALLMSR`, or any CO=1 macro op),
+        // advance VU0 in ONE call up to `limit`, avoiding a mid-E-bit split
+        // (`now` landing 1 cycle before E-bit completion) and eliminating the
+        // second `exec_cop2` + interpreter fallback!
+        if self.vus.vu0.running && limit > now {
+            let rs = (word >> 21) & 0x1F;
+            let interlocks_until_done =
+                (matches!(rs, 0x01 | 0x02) && (word & 1) != 0) || (rs & 0x10) != 0;
+            if interlocks_until_done {
+                let func = word & 0x3F;
+                let op2 = (func & 3) | (((word >> 6) & 0x1F) << 2);
+                let wait_fdiv =
+                    (rs & 0x10) != 0 && func >= 0x3C && matches!(op2, 0x38..=0x3B);
+                self.vus.vu0.signals.vif_itop = self.vifs.vif0.itop as u16;
+                self.vus.vu0.vu1_running = self.vus.vu1.running;
+                if let Some(jit) = self.vu0_jit.as_deref_mut() {
+                    jit.catch_up_until_cop2_ready_ex(&mut self.vus.vu0, limit, wait_fdiv);
+                } else {
+                    while self.vus.vu0.at < limit
+                        && (self.vus.vu0.running || (wait_fdiv && self.vus.vu0.fdiv.busy))
+                    {
+                        self.vus.vu0.step_one_cycle();
+                    }
+                }
+                if !self.vus.vu0.running {
+                    *self.vu0_micro_active = false;
+                }
+                if self.vus.vu0.running || (wait_fdiv && self.vus.vu0.fdiv.busy) {
+                    return (Cop2Outcome::Stalled, self.vus.vu0.at.max(now));
+                }
+                let cur_now = self.vus.vu0.at.max(now);
+                if cur_now >= limit {
+                    return (Cop2Outcome::Stalled, cur_now);
+                }
+                let outcome = self.exec_cop2(word, rt_value, cur_now);
+                return (outcome, cur_now);
+            }
+        }
+        let mut cur_now = now;
+        let mut outcome = self.exec_cop2(word, rt_value, cur_now);
+        if matches!(outcome, Cop2Outcome::Stalled) && limit > cur_now {
+            let next_now = self.cop2_stall_advance(cur_now, limit);
+            if next_now > cur_now {
+                cur_now = next_now;
+                if cur_now < limit {
+                    outcome = self.exec_cop2(word, rt_value, cur_now);
+                }
+            }
+        }
+        (outcome, cur_now)
     }
 
     fn cop2_stall_advance(&mut self, now: Cycle, limit: Cycle) -> Cycle {

@@ -187,6 +187,12 @@ pub struct DrawAttrs {
     pub fix_fragment: bool,
 }
 
+impl Default for DrawAttrs {
+    fn default() -> Self {
+        Self::decode(0, 0, 1)
+    }
+}
+
 impl DrawAttrs {
     /// Decodes drawing attributes from `prim`, `prmode`, and `prmodecont`
     /// (ps2tek, "GS Primitives").

@@ -3757,20 +3757,13 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         }
     };
 
-    let mut cur_now = now;
-    let mut outcome = bus.exec_cop2(raw_word, rt_val, cur_now);
-    if matches!(outcome, Cop2Outcome::Stalled) && ctx.limit > cur_now {
-        let next_now = bus.cop2_stall_advance(cur_now, ctx.limit);
-        let adv = next_now.saturating_sub(cur_now);
-        if adv > 0 {
-            ctx.stall_delta = adv;
-            cur_now = next_now;
-            if cur_now < ctx.limit {
-                outcome = bus.exec_cop2(raw_word, rt_val, cur_now);
-            } else {
-                sync_vu0(ctx, bus);
-                return 2;
-            }
+    let (outcome, cur_now) = bus.exec_cop2_with_limit(raw_word, rt_val, now, ctx.limit);
+    let adv = cur_now.saturating_sub(now);
+    if adv > 0 {
+        ctx.stall_delta = adv;
+        if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= ctx.limit {
+            sync_vu0(ctx, bus);
+            return 2;
         }
     }
 

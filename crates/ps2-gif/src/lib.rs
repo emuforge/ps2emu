@@ -384,6 +384,142 @@ impl Gif {
         true
     }
 
+    /// Batched streaming variant for contiguous 16-byte-aligned PATH1 quadword
+    /// slices straight from VU1 data memory (defers `refresh_stat` to caller's
+    /// [`Self::finish_burst`]). Returns the number of 16-byte quadwords consumed.
+    #[inline]
+    pub fn feed_path1_bytes<G: GsInput>(
+        &mut self,
+        bytes: &[u8],
+        gs: &mut G,
+        now: Cycle,
+    ) -> usize {
+        let total_qw = bytes.len() >> 4;
+        if total_qw == 0 {
+            return 0;
+        }
+        if now > self.at {
+            self.at = now;
+        }
+        if self.is_paused() || self.dir_gs_to_ee {
+            self.arbiter.queue(GifPath::Path1);
+            return 0;
+        }
+        let mut consumed = 0usize;
+        while consumed < total_qw {
+            if self.arbiter.active() != Some(GifPath::Path1) {
+                self.arbiter.queue(GifPath::Path1);
+                if self.arbiter.choose() != Some(GifPath::Path1) {
+                    break;
+                }
+            }
+            // Ultra-fast inner loop for the universal VU1 3D vertex layout:
+            // PACKED 3-reg `STQ (2), RGBA (1), XYZF2 (4)` (`0x412`) or `XYZ2 (5)` (`0x512`).
+            if self.in_tag_data
+                && self.tag_flg == 0
+                && self.tag_nregs == 3
+                && self.tag_reg_idx == 0
+                && matches!(self.tag_regs & 0xFFF, 0x412 | 0x512)
+            {
+                let has_fog_24z = (self.tag_regs & 0xF00) == 0x400;
+                let avail_verts = (total_qw - consumed) / 3;
+                let verts = avail_verts.min(usize::from(self.tag_nloop_rem));
+                if verts > 0 {
+                    for _ in 0..verts {
+                        let off = consumed << 4;
+                        let st_lo = u64::from_le_bytes([
+                            bytes[off],
+                            bytes[off + 1],
+                            bytes[off + 2],
+                            bytes[off + 3],
+                            bytes[off + 4],
+                            bytes[off + 5],
+                            bytes[off + 6],
+                            bytes[off + 7],
+                        ]);
+                        let q_bits = u32::from_le_bytes([
+                            bytes[off + 8],
+                            bytes[off + 9],
+                            bytes[off + 10],
+                            bytes[off + 11],
+                        ]);
+                        self.internal_q = q_bits;
+
+                        let r = u64::from(bytes[off + 16]);
+                        let g = u64::from(bytes[off + 20]);
+                        let b = u64::from(bytes[off + 24]);
+                        let a = u64::from(bytes[off + 28]);
+                        let rgbaq = r | (g << 8) | (b << 16) | (a << 24) | (u64::from(q_bits) << 32);
+
+                        let xyz_lo = u64::from_le_bytes([
+                            bytes[off + 32],
+                            bytes[off + 33],
+                            bytes[off + 34],
+                            bytes[off + 35],
+                            bytes[off + 36],
+                            bytes[off + 37],
+                            bytes[off + 38],
+                            bytes[off + 39],
+                        ]);
+                        let xyz_hi = u64::from_le_bytes([
+                            bytes[off + 40],
+                            bytes[off + 41],
+                            bytes[off + 42],
+                            bytes[off + 43],
+                            bytes[off + 44],
+                            bytes[off + 45],
+                            bytes[off + 46],
+                            bytes[off + 47],
+                        ]);
+                        let x = xyz_lo & 0xFFFF;
+                        let y = (xyz_lo >> 32) & 0xFFFF;
+                        let adc = ((xyz_hi >> 47) & 1) != 0;
+                        let xyz_val = if has_fog_24z {
+                            let z = (xyz_hi >> 4) & 0xFF_FFFF;
+                            let f = (xyz_hi >> 36) & 0xFF;
+                            x | (y << 16) | (z << 32) | (f << 56)
+                        } else {
+                            let z = xyz_hi & 0xFFFF_FFFF;
+                            x | (y << 16) | (z << 32)
+                        };
+                        gs.kick_packed_vertex(st_lo, rgbaq, xyz_val, has_fog_24z, !adc, now);
+                        consumed += 3;
+                    }
+                    self.tag_nloop_rem -= verts as u16;
+                    if self.tag_nloop_rem == 0 {
+                        self.finish_tag();
+                    }
+                    continue;
+                }
+            }
+            let off = consumed << 4;
+            let lo = u64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]);
+            let hi = u64::from_le_bytes([
+                bytes[off + 8],
+                bytes[off + 9],
+                bytes[off + 10],
+                bytes[off + 11],
+                bytes[off + 12],
+                bytes[off + 13],
+                bytes[off + 14],
+                bytes[off + 15],
+            ]);
+            let qw = u128::from(lo) | (u128::from(hi) << 64);
+            self.process_qword(qw, gs, now);
+            consumed += 1;
+        }
+        consumed
+    }
+
     /// Refreshes cached `GIF_STAT` after a [`Self::feed_qword_fast`] burst.
     #[inline]
     pub fn finish_burst(&mut self) {

@@ -140,6 +140,31 @@ pub trait EeBus: Device {
         now
     }
 
+    /// Executes a COP2 instruction with an upper cycle `limit` for resolving
+    /// VU0 micro-mode interlocks in a single catch-up pass. Returns
+    /// `(outcome, resolved_cycle)` where `resolved_cycle >= now`.
+    #[inline]
+    fn exec_cop2_with_limit(
+        &mut self,
+        word: u32,
+        rt_value: [u32; 4],
+        now: Cycle,
+        limit: Cycle,
+    ) -> (Cop2Outcome, Cycle) {
+        let mut cur_now = now;
+        let mut outcome = self.exec_cop2(word, rt_value, cur_now);
+        if matches!(outcome, Cop2Outcome::Stalled) && limit > cur_now {
+            let next_now = self.cop2_stall_advance(cur_now, limit);
+            if next_now > cur_now {
+                cur_now = next_now;
+                if cur_now < limit {
+                    outcome = self.exec_cop2(word, rt_value, cur_now);
+                }
+            }
+        }
+        (outcome, cur_now)
+    }
+
     /// Fast-path 32-bit read for free-running side-effect-free EE I/O registers
     /// (such as ungated, non-IRQ `T0_COUNT..T3_COUNT` polling loops). Returns
     /// `(value, next_tick_ee_cycle)` where `next_tick_ee_cycle` is the earliest
