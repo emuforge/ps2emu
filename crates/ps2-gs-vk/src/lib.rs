@@ -137,6 +137,21 @@ enum FrameCmd {
     SyncVramToDepth { zb_key: ZbKey, zpsm: Psm, width_1x: u32, height_1x: u32 },
 }
 
+/// Per-frame host-visible staging/readback buffers and descriptor sets so one
+/// frame can execute asynchronously on the GPU while the CPU records the next.
+struct FrameSlot {
+    vram_stage: Buffer,
+    vtx_buf: Buffer,
+    meta_buf: Buffer,
+    clut_buf: Buffer,
+    out_readback: Buffer,
+    ds_gfx: vk::DescriptorSet,
+    ds_deint: vk::DescriptorSet,
+    in_flight: bool,
+    pending_dims: (u32, u32),
+    pending_bytes: usize,
+}
+
 /// Hardware Vulkan 1.1 Graphics Synthesizer backend.
 pub struct VulkanGsBackend {
     ctx: VkContext,
@@ -146,24 +161,21 @@ pub struct VulkanGsBackend {
     cp_deinterlace: ComputePipeline,
     cp_fxaa: ComputePipeline,
 
-    // Persistent GPU storage buffers.
+    // Persistent device-local GPU storage buffers.
     vram_buf: Buffer,
-    vram_stage: Buffer,
     vram_readback: Buffer,
-    vtx_buf: Buffer,
-    meta_buf: Buffer,
-    clut_buf: Buffer,
     out_buf_a: Buffer,
     out_buf_b: Buffer,
     prev_out_buf: Buffer,
-    out_readback: Buffer,
     out_buf_pixels: usize,
     prev_deint_dims: Option<(u32, u32)>,
 
-    // Reusable descriptor sets.
-    ds_gfx: vk::DescriptorSet,
+    // Double-buffered per-frame host-visible upload/readback slots.
+    slots: [FrameSlot; 2],
+    cur_slot: usize,
+
+    // Shared compute descriptor sets.
     ds_blit: vk::DescriptorSet,
-    ds_deint: vk::DescriptorSet,
     ds_fxaa: vk::DescriptorSet,
 
     // Cached upscaled render targets, depth targets, and framebuffers.
@@ -265,30 +277,10 @@ impl VulkanGsBackend {
                 | vk::BufferUsageFlags::TRANSFER_SRC,
             BufferMem::DeviceLocal,
         )?;
-        let vram_stage = ctx.create_buffer(
-            VRAM_LEN as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            BufferMem::HostUpload,
-        )?;
         let vram_readback = ctx.create_buffer(
             VRAM_LEN as u64,
             vk::BufferUsageFlags::TRANSFER_DST,
             BufferMem::HostReadback,
-        )?;
-        let vtx_buf = ctx.create_buffer(
-            (INITIAL_VTX_CAP * VTX_BYTES) as u64,
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-            BufferMem::HostUpload,
-        )?;
-        let meta_buf = ctx.create_buffer(
-            (INITIAL_META_CAP * META_BYTES) as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            BufferMem::HostUpload,
-        )?;
-        let clut_buf = ctx.create_buffer(
-            (INITIAL_CLUT_SLOTS * CLUT_SLOT_WORDS * 4) as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            BufferMem::HostUpload,
         )?;
 
         let init_pixels = (640 * config.render_scale * 512 * config.render_scale) as usize;
@@ -308,11 +300,6 @@ impl VulkanGsBackend {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             BufferMem::DeviceLocal,
         )?;
-        let out_readback = ctx.create_buffer(
-            out_bytes,
-            vk::BufferUsageFlags::TRANSFER_DST,
-            BufferMem::HostReadback,
-        )?;
 
         let dummy_rt = ctx.create_image_2d(
             16,
@@ -322,21 +309,61 @@ impl VulkanGsBackend {
             vk::ImageAspectFlags::COLOR,
         )?;
 
-        let ds_gfx = ctx.alloc_descriptor_set(gfx.set_layout)?;
-        ctx.write_desc_ssbo(ds_gfx, 0, &vram_buf);
-        ctx.write_desc_ssbo(ds_gfx, 1, &clut_buf);
-        ctx.write_desc_ssbo(ds_gfx, 2, &meta_buf);
+        let make_slot = || -> Result<FrameSlot, String> {
+            let vram_stage = ctx.create_buffer(
+                VRAM_LEN as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                BufferMem::HostUpload,
+            )?;
+            let vtx_buf = ctx.create_buffer(
+                (INITIAL_VTX_CAP * VTX_BYTES) as u64,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                BufferMem::HostUpload,
+            )?;
+            let meta_buf = ctx.create_buffer(
+                (INITIAL_META_CAP * META_BYTES) as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                BufferMem::HostUpload,
+            )?;
+            let clut_buf = ctx.create_buffer(
+                (INITIAL_CLUT_SLOTS * CLUT_SLOT_WORDS * 4) as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                BufferMem::HostUpload,
+            )?;
+            let out_readback = ctx.create_buffer(
+                out_bytes,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                BufferMem::HostReadback,
+            )?;
+            let ds_gfx = ctx.alloc_descriptor_set(gfx.set_layout)?;
+            ctx.write_desc_ssbo(ds_gfx, 0, &vram_buf);
+            ctx.write_desc_ssbo(ds_gfx, 1, &clut_buf);
+            ctx.write_desc_ssbo(ds_gfx, 2, &meta_buf);
+
+            let ds_deint = ctx.alloc_descriptor_set(cp_deinterlace.set_layout)?;
+            ctx.write_desc_ssbo(ds_deint, 0, &vram_buf);
+            ctx.write_desc_storage_image(ds_deint, 1, &dummy_rt);
+            ctx.write_desc_ssbo(ds_deint, 2, &out_buf_a);
+            ctx.write_desc_ssbo(ds_deint, 3, &prev_out_buf);
+            Ok(FrameSlot {
+                vram_stage,
+                vtx_buf,
+                meta_buf,
+                clut_buf,
+                out_readback,
+                ds_gfx,
+                ds_deint,
+                in_flight: false,
+                pending_dims: (0, 0),
+                pending_bytes: 0,
+            })
+        };
+        let slots = [make_slot()?, make_slot()?];
 
         let ds_blit = ctx.alloc_descriptor_set(cp_vram_blit.set_layout)?;
         ctx.write_desc_ssbo(ds_blit, 0, &vram_buf);
         ctx.write_desc_storage_image(ds_blit, 1, &dummy_rt);
         ctx.write_desc_ssbo(ds_blit, 2, &out_buf_b);
-
-        let ds_deint = ctx.alloc_descriptor_set(cp_deinterlace.set_layout)?;
-        ctx.write_desc_ssbo(ds_deint, 0, &vram_buf);
-        ctx.write_desc_storage_image(ds_deint, 1, &dummy_rt);
-        ctx.write_desc_ssbo(ds_deint, 2, &out_buf_a);
-        ctx.write_desc_ssbo(ds_deint, 3, &prev_out_buf);
 
         let ds_fxaa = ctx.alloc_descriptor_set(cp_fxaa.set_layout)?;
         ctx.write_desc_ssbo(ds_fxaa, 0, &out_buf_a);
@@ -350,20 +377,15 @@ impl VulkanGsBackend {
             cp_deinterlace,
             cp_fxaa,
             vram_buf,
-            vram_stage,
             vram_readback,
-            vtx_buf,
-            meta_buf,
-            clut_buf,
             out_buf_a,
             out_buf_b,
             prev_out_buf,
-            out_readback,
             out_buf_pixels: init_pixels,
             prev_deint_dims: None,
-            ds_gfx,
+            slots,
+            cur_slot: 0,
             ds_blit,
-            ds_deint,
             ds_fxaa,
             color_rts: HashMap::new(),
             depth_rts: HashMap::new(),
@@ -415,7 +437,28 @@ impl VulkanGsBackend {
         self.ctx.device_kind
     }
 
+    /// Waits for a specific frame slot if it is still executing on the GPU.
+    fn wait_slot_if_in_flight(&mut self, slot: usize) -> Result<(), String> {
+        let s = slot & 1;
+        if self.slots[s].in_flight {
+            self.ctx.wait_slot(s)?;
+            self.slots[s].in_flight = false;
+        }
+        Ok(())
+    }
+
+    /// Waits for any asynchronously submitted frame slots to complete on the GPU.
+    fn wait_all_in_flight(&mut self) {
+        for s in 0..2 {
+            if self.slots[s].in_flight {
+                let _ = self.ctx.wait_slot(s);
+                self.slots[s].in_flight = false;
+            }
+        }
+    }
+
     fn destroy_all_rts(&mut self) {
+        self.wait_all_in_flight();
         self.ctx.wait_idle();
         for (_, fb) in self.framebuffers.drain() {
             self.ctx.destroy_framebuffer(fb);
@@ -433,6 +476,7 @@ impl VulkanGsBackend {
         if pixels <= self.out_buf_pixels {
             return Ok(());
         }
+        self.wait_all_in_flight();
         self.ctx.wait_idle();
         let bytes = (pixels * 4) as u64;
         let new_a = self.ctx.create_buffer(
@@ -450,7 +494,12 @@ impl VulkanGsBackend {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             BufferMem::DeviceLocal,
         )?;
-        let new_rb = self.ctx.create_buffer(
+        let new_rb0 = self.ctx.create_buffer(
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            BufferMem::HostReadback,
+        )?;
+        let new_rb1 = self.ctx.create_buffer(
             bytes,
             vk::BufferUsageFlags::TRANSFER_DST,
             BufferMem::HostReadback,
@@ -458,15 +507,19 @@ impl VulkanGsBackend {
         let old_a = std::mem::replace(&mut self.out_buf_a, new_a);
         let old_b = std::mem::replace(&mut self.out_buf_b, new_b);
         let old_prev = std::mem::replace(&mut self.prev_out_buf, new_prev);
-        let old_rb = std::mem::replace(&mut self.out_readback, new_rb);
+        let old_rb0 = std::mem::replace(&mut self.slots[0].out_readback, new_rb0);
+        let old_rb1 = std::mem::replace(&mut self.slots[1].out_readback, new_rb1);
         self.ctx.destroy_buffer(old_a);
         self.ctx.destroy_buffer(old_b);
         self.ctx.destroy_buffer(old_prev);
-        self.ctx.destroy_buffer(old_rb);
+        self.ctx.destroy_buffer(old_rb0);
+        self.ctx.destroy_buffer(old_rb1);
         self.out_buf_pixels = pixels;
         self.prev_deint_dims = None;
-        self.ctx.write_desc_ssbo(self.ds_deint, 2, &self.out_buf_a);
-        self.ctx.write_desc_ssbo(self.ds_deint, 3, &self.prev_out_buf);
+        for slot in &self.slots {
+            self.ctx.write_desc_ssbo(slot.ds_deint, 2, &self.out_buf_a);
+            self.ctx.write_desc_ssbo(slot.ds_deint, 3, &self.prev_out_buf);
+        }
         self.ctx.write_desc_ssbo(self.ds_blit, 2, &self.out_buf_b);
         for rt in self.color_rts.values() {
             self.ctx.write_desc_ssbo(rt.ds_blit, 2, &self.out_buf_b);
@@ -476,55 +529,56 @@ impl VulkanGsBackend {
         Ok(())
     }
 
-    fn ensure_staging_gpu_buffers(&mut self) -> Result<(), String> {
-        if self.vram_upload_staging.len() as u64 > self.vram_stage.size {
-            self.ctx.wait_idle();
+    fn ensure_staging_gpu_buffers(&mut self, slot: usize) -> Result<(), String> {
+        let s = slot & 1;
+        if self.vram_upload_staging.len() as u64 > self.slots[s].vram_stage.size {
+            self.wait_slot_if_in_flight(s)?;
             let cap = (self.vram_upload_staging.len() as u64).next_power_of_two();
             let nb = self.ctx.create_buffer(
                 cap,
                 vk::BufferUsageFlags::TRANSFER_SRC,
                 BufferMem::HostUpload,
             )?;
-            let old = std::mem::replace(&mut self.vram_stage, nb);
+            let old = std::mem::replace(&mut self.slots[s].vram_stage, nb);
             self.ctx.destroy_buffer(old);
         }
         let vtx_bytes = (self.vtx_staging.len() * 4) as u64;
-        if vtx_bytes > self.vtx_buf.size {
-            self.ctx.wait_idle();
+        if vtx_bytes > self.slots[s].vtx_buf.size {
+            self.wait_slot_if_in_flight(s)?;
             let cap = vtx_bytes.next_power_of_two();
             let nb = self.ctx.create_buffer(
                 cap,
                 vk::BufferUsageFlags::VERTEX_BUFFER,
                 BufferMem::HostUpload,
             )?;
-            let old = std::mem::replace(&mut self.vtx_buf, nb);
+            let old = std::mem::replace(&mut self.slots[s].vtx_buf, nb);
             self.ctx.destroy_buffer(old);
         }
         let meta_bytes = (self.meta_staging.len() * 4) as u64;
-        if meta_bytes > self.meta_buf.size {
-            self.ctx.wait_idle();
+        if meta_bytes > self.slots[s].meta_buf.size {
+            self.wait_slot_if_in_flight(s)?;
             let cap = meta_bytes.next_power_of_two();
             let nb = self.ctx.create_buffer(
                 cap,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 BufferMem::HostUpload,
             )?;
-            let old = std::mem::replace(&mut self.meta_buf, nb);
+            let old = std::mem::replace(&mut self.slots[s].meta_buf, nb);
             self.ctx.destroy_buffer(old);
-            self.ctx.write_desc_ssbo(self.ds_gfx, 2, &self.meta_buf);
+            self.ctx.write_desc_ssbo(self.slots[s].ds_gfx, 2, &self.slots[s].meta_buf);
         }
         let clut_bytes = (self.clut_staging.len() * 4) as u64;
-        if clut_bytes > self.clut_buf.size {
-            self.ctx.wait_idle();
+        if clut_bytes > self.slots[s].clut_buf.size {
+            self.wait_slot_if_in_flight(s)?;
             let cap = clut_bytes.next_power_of_two();
             let nb = self.ctx.create_buffer(
                 cap,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 BufferMem::HostUpload,
             )?;
-            let old = std::mem::replace(&mut self.clut_buf, nb);
+            let old = std::mem::replace(&mut self.slots[s].clut_buf, nb);
             self.ctx.destroy_buffer(old);
-            self.ctx.write_desc_ssbo(self.ds_gfx, 1, &self.clut_buf);
+            self.ctx.write_desc_ssbo(self.slots[s].ds_gfx, 1, &self.slots[s].clut_buf);
         }
         Ok(())
     }
@@ -739,6 +793,8 @@ impl VulkanGsBackend {
         let scale = self.active_scale;
         let ds_blit = rt.ds_blit;
 
+        self.wait_all_in_flight();
+        self.ctx.select_slot(self.cur_slot);
         self.ctx.begin_cmd()?;
         if let Some(rt_mut) = self.color_rts.get_mut(&rt_key) {
             self.ctx.cmd_transition_image(&mut rt_mut.image, vk::ImageLayout::GENERAL);
@@ -819,29 +875,31 @@ impl VulkanGsBackend {
     }
 
     /// Prepares staged buffers and records all pending VRAM uploads and draw passes
-    /// into an open Vulkan command buffer. Returns `Ok(true)` when a command buffer
-    /// was opened and recorded (caller must submit it), or `Ok(false)` when nothing
-    /// was pending.
-    fn prepare_and_record_draws(&mut self) -> Result<bool, String> {
+    /// into an open Vulkan command buffer for `slot`. Returns `Ok(true)` when a
+    /// command buffer was opened and recorded (caller must submit it), or
+    /// `Ok(false)` when nothing was pending.
+    fn prepare_and_record_draws(&mut self, slot: usize) -> Result<bool, String> {
+        let s = slot & 1;
         self.close_open_draw_runs();
         self.commit_dirty_vram_copies();
         if self.frame_cmds.is_empty() {
             return Ok(false);
         }
-        self.ensure_staging_gpu_buffers()?;
+        self.wait_slot_if_in_flight(s)?;
+        self.ensure_staging_gpu_buffers(s)?;
 
         // Upload staged vertices, metadata, CLUTs, and snapshotted VRAM upload bytes.
         if !self.vtx_staging.is_empty() {
-            self.vtx_buf.copy_from_u32_slice(&self.vtx_staging);
+            self.slots[s].vtx_buf.copy_from_u32_slice(&self.vtx_staging);
         }
         if !self.meta_staging.is_empty() {
-            self.meta_buf.copy_from_u32_slice(&self.meta_staging);
+            self.slots[s].meta_buf.copy_from_u32_slice(&self.meta_staging);
         }
         if !self.clut_staging.is_empty() {
-            self.clut_buf.copy_from_u32_slice(&self.clut_staging);
+            self.slots[s].clut_buf.copy_from_u32_slice(&self.clut_staging);
         }
         if !self.vram_upload_staging.is_empty()
-            && let Some(dst) = self.vram_stage.as_mut_slice()
+            && let Some(dst) = self.slots[s].vram_stage.as_mut_slice()
         {
             dst[..self.vram_upload_staging.len()].copy_from_slice(&self.vram_upload_staging);
         }
@@ -870,7 +928,12 @@ impl VulkanGsBackend {
             run_pipes.push(pipe);
         }
 
+        self.ctx.select_slot(s);
         self.ctx.begin_cmd()?;
+        if self.slots[1 - s].in_flight {
+            // Order GPU reads/writes of shared VRAM/RTs after the prior async frame.
+            self.ctx.cmd_full_barrier();
+        }
 
         // Initialize any freshly created UNDEFINED RTs / depth targets once.
         for rt in self.color_rts.values_mut() {
@@ -904,7 +967,11 @@ impl VulkanGsBackend {
                             break;
                         }
                     }
-                    self.ctx.cmd_copy_buffer_regions(&self.vram_stage, &self.vram_buf, &copy_batch);
+                    self.ctx.cmd_copy_buffer_regions(
+                        &self.slots[s].vram_stage,
+                        &self.vram_buf,
+                        &copy_batch,
+                    );
                     self.ctx.cmd_full_barrier();
                 }
                 FrameCmd::UploadVramToRt { rt_key } => {
@@ -1051,8 +1118,8 @@ impl VulkanGsBackend {
                             fb,
                             w_1x * scale,
                             h_1x * scale,
-                            self.ds_gfx,
-                            &self.vtx_buf,
+                            self.slots[s].ds_gfx,
+                            &self.slots[s].vtx_buf,
                             &push_vert,
                         );
 
@@ -1117,10 +1184,155 @@ impl VulkanGsBackend {
     }
 
     fn flush_draws(&mut self) -> Result<(), String> {
-        if self.prepare_and_record_draws()? {
+        self.wait_all_in_flight();
+        let slot = self.cur_slot;
+        if self.prepare_and_record_draws(slot)? {
             self.ctx.submit_and_wait()?;
         }
         Ok(())
+    }
+
+    fn render_display_impl(
+        &mut self,
+        circuit: DisplayCircuit,
+        interlaced_frame: bool,
+        odd_field: bool,
+        out_rgba: &mut Vec<u8>,
+        pipelined: bool,
+    ) -> Option<(u32, u32)> {
+        let scale = self.active_scale;
+        let out_w = (u32::from(circuit.width).max(64) * scale).min(8192);
+        let out_h = (u32::from(circuit.height).max(64) * scale).min(8192);
+        let pixels = (out_w as usize) * (out_h as usize);
+        self.ensure_out_buffers(pixels).ok()?;
+
+        if !pipelined {
+            self.wait_all_in_flight();
+        }
+        let s = self.cur_slot;
+        self.wait_slot_if_in_flight(s).ok()?;
+
+        // Record any pending draws + deinterlace + FXAA + readback into ONE
+        // command buffer submission on slot `s`.
+        let cmd_open = self.prepare_and_record_draws(s).ok()?;
+
+        let rt_key = RtKey {
+            fbp_pages: u32::from(circuit.fbp_pages),
+            fbw_blocks: u32::from(circuit.fbw_blocks).max(1),
+        };
+        let use_rt = self.color_rts.get(&rt_key).is_some_and(|rt| rt.has_gpu_draws);
+
+        // Bind either the matching upscaled RT or `dummy_rt` (for VRAM fallback).
+        let ds_deint = self.slots[s].ds_deint;
+        if use_rt {
+            let rt = &self.color_rts[&rt_key];
+            self.ctx.write_desc_storage_image(ds_deint, 1, &rt.image);
+        } else {
+            self.ctx.write_desc_storage_image(ds_deint, 1, &self.dummy_rt);
+        }
+
+        let src_h_1x = if interlaced_frame {
+            (u32::from(circuit.height) / 2).max(64)
+        } else {
+            u32::from(circuit.height).max(64)
+        };
+        let deint_mode = match self.config.deinterlace {
+            GsDeinterlaceMode::Bob => 0u32,
+            GsDeinterlaceMode::Blend => 1u32,
+            GsDeinterlaceMode::Weave => 2u32,
+        };
+        let has_prev = interlaced_frame && self.prev_deint_dims == Some((out_w, out_h));
+        let push_deint = pack_u32s(&[
+            out_w,
+            out_h,
+            u32::from(circuit.dbx) * scale,
+            u32::from(circuit.dby) * scale,
+            src_h_1x * scale,
+            scale,
+            u32::from(use_rt),
+            deint_mode,
+            u32::from(interlaced_frame),
+            u32::from(odd_field),
+            u32::from(circuit.fbp_pages) * 32,
+            u32::from(circuit.fbw_blocks).max(1),
+            circuit.psm as u32,
+            u32::from(has_prev),
+        ]);
+
+        if !cmd_open {
+            self.ctx.select_slot(s);
+            self.ctx.begin_cmd().ok()?;
+            if self.slots[1 - s].in_flight {
+                self.ctx.cmd_full_barrier();
+            }
+        }
+        if use_rt && let Some(rt) = self.color_rts.get_mut(&rt_key) {
+            self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
+        }
+        self.ctx.cmd_dispatch_compute(
+            &self.cp_deinterlace,
+            ds_deint,
+            &push_deint,
+            out_w.div_ceil(16),
+            out_h.div_ceil(16),
+        );
+        self.ctx.cmd_full_barrier();
+
+        let byte_len = pixels * 4;
+        if interlaced_frame {
+            self.ctx.cmd_copy_buffer(&self.out_buf_a, &self.prev_out_buf, byte_len as u64);
+            self.prev_deint_dims = Some((out_w, out_h));
+        } else {
+            self.prev_deint_dims = None;
+        }
+
+        let final_buf = if self.config.fxaa {
+            let push_fxaa = pack_u32s(&[out_w, out_h, out_w, out_w]);
+            self.ctx.cmd_dispatch_compute(
+                &self.cp_fxaa,
+                self.ds_fxaa,
+                &push_fxaa,
+                out_w.div_ceil(16),
+                out_h.div_ceil(16),
+            );
+            self.ctx.cmd_full_barrier();
+            &self.out_buf_b
+        } else {
+            &self.out_buf_a
+        };
+
+        self.ctx.cmd_copy_buffer(final_buf, &self.slots[s].out_readback, byte_len as u64);
+
+        if !pipelined {
+            self.ctx.submit_and_wait().ok()?;
+            let src = self.slots[s].out_readback.as_slice()?;
+            out_rgba.resize(byte_len, 0);
+            out_rgba.copy_from_slice(&src[..byte_len]);
+            return Some((out_w, out_h));
+        }
+
+        self.ctx.submit_async().ok()?;
+        self.slots[s].in_flight = true;
+        self.slots[s].pending_dims = (out_w, out_h);
+        self.slots[s].pending_bytes = byte_len;
+
+        let prev = 1 - s;
+        self.cur_slot = prev;
+        if self.slots[prev].in_flight {
+            self.ctx.wait_slot(prev).ok()?;
+            self.slots[prev].in_flight = false;
+            let prev_bytes = self.slots[prev].pending_bytes;
+            let prev_dims = self.slots[prev].pending_dims;
+            let src = self.slots[prev].out_readback.as_slice()?;
+            out_rgba.resize(prev_bytes, 0);
+            out_rgba.copy_from_slice(&src[..prev_bytes]);
+            Some(prev_dims)
+        } else {
+            // Priming frame: Frame 0 is now executing asynchronously on the GPU
+            // while CPU begins Frame 1.
+            out_rgba.clear();
+            Some((0, 0))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1763,6 +1975,8 @@ impl GsBackend for VulkanGsBackend {
             let _ = self.sync_rt_to_vram_gpu(rk);
         }
         // Copy updated `vram_buf` back to CPU `vram`.
+        self.wait_all_in_flight();
+        self.ctx.select_slot(self.cur_slot);
         if self.ctx.begin_cmd().is_ok() {
             self.ctx.cmd_copy_buffer(&self.vram_buf, &self.vram_readback, VRAM_LEN as u64);
             if self.ctx.submit_and_wait().is_ok()
@@ -1810,103 +2024,18 @@ impl GsBackend for VulkanGsBackend {
         odd_field: bool,
         out_rgba: &mut Vec<u8>,
     ) -> Option<(u32, u32)> {
-        let scale = self.active_scale;
-        let out_w = (u32::from(circuit.width).max(64) * scale).min(8192);
-        let out_h = (u32::from(circuit.height).max(64) * scale).min(8192);
-        let pixels = (out_w as usize) * (out_h as usize);
-        self.ensure_out_buffers(pixels).ok()?;
+        self.render_display_impl(circuit, interlaced_frame, odd_field, out_rgba, false)
+    }
 
-        // Record any pending draws + deinterlace + FXAA + readback into ONE
-        // command buffer submission instead of two separate fence stalls per frame.
-        let cmd_open = self.prepare_and_record_draws().ok()?;
-
-        let rt_key = RtKey {
-            fbp_pages: u32::from(circuit.fbp_pages),
-            fbw_blocks: u32::from(circuit.fbw_blocks).max(1),
-        };
-        let use_rt = self.color_rts.get(&rt_key).is_some_and(|rt| rt.has_gpu_draws);
-
-        // Bind either the matching upscaled RT or `dummy_rt` (for VRAM fallback).
-        if use_rt {
-            let rt = &self.color_rts[&rt_key];
-            self.ctx.write_desc_storage_image(self.ds_deint, 1, &rt.image);
-        } else {
-            self.ctx.write_desc_storage_image(self.ds_deint, 1, &self.dummy_rt);
-        }
-
-        let src_h_1x = if interlaced_frame {
-            (u32::from(circuit.height) / 2).max(64)
-        } else {
-            u32::from(circuit.height).max(64)
-        };
-        let deint_mode = match self.config.deinterlace {
-            GsDeinterlaceMode::Bob => 0u32,
-            GsDeinterlaceMode::Blend => 1u32,
-            GsDeinterlaceMode::Weave => 2u32,
-        };
-        let has_prev = interlaced_frame && self.prev_deint_dims == Some((out_w, out_h));
-        let push_deint = pack_u32s(&[
-            out_w,
-            out_h,
-            u32::from(circuit.dbx) * scale,
-            u32::from(circuit.dby) * scale,
-            src_h_1x * scale,
-            scale,
-            u32::from(use_rt),
-            deint_mode,
-            u32::from(interlaced_frame),
-            u32::from(odd_field),
-            u32::from(circuit.fbp_pages) * 32,
-            u32::from(circuit.fbw_blocks).max(1),
-            circuit.psm as u32,
-            u32::from(has_prev),
-        ]);
-
-        if !cmd_open {
-            self.ctx.begin_cmd().ok()?;
-        }
-        if use_rt && let Some(rt) = self.color_rts.get_mut(&rt_key) {
-            self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
-        }
-        self.ctx.cmd_dispatch_compute(
-            &self.cp_deinterlace,
-            self.ds_deint,
-            &push_deint,
-            out_w.div_ceil(16),
-            out_h.div_ceil(16),
-        );
-        self.ctx.cmd_full_barrier();
-
-        let byte_len = pixels * 4;
-        if interlaced_frame {
-            self.ctx.cmd_copy_buffer(&self.out_buf_a, &self.prev_out_buf, byte_len as u64);
-            self.prev_deint_dims = Some((out_w, out_h));
-        } else {
-            self.prev_deint_dims = None;
-        }
-
-        let final_buf = if self.config.fxaa {
-            let push_fxaa = pack_u32s(&[out_w, out_h, out_w, out_w]);
-            self.ctx.cmd_dispatch_compute(
-                &self.cp_fxaa,
-                self.ds_fxaa,
-                &push_fxaa,
-                out_w.div_ceil(16),
-                out_h.div_ceil(16),
-            );
-            self.ctx.cmd_full_barrier();
-            &self.out_buf_b
-        } else {
-            &self.out_buf_a
-        };
-
-        self.ctx.cmd_copy_buffer(final_buf, &self.out_readback, byte_len as u64);
-        self.ctx.submit_and_wait().ok()?;
-
-        let src = self.out_readback.as_slice()?;
-        out_rgba.resize(byte_len, 0);
-        out_rgba.copy_from_slice(&src[..byte_len]);
-        Some((out_w, out_h))
+    fn render_display_pipelined(
+        &mut self,
+        _vram: &[u8],
+        circuit: DisplayCircuit,
+        interlaced_frame: bool,
+        odd_field: bool,
+        out_rgba: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
+        self.render_display_impl(circuit, interlaced_frame, odd_field, out_rgba, true)
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -1916,19 +2045,22 @@ impl GsBackend for VulkanGsBackend {
 
 impl Drop for VulkanGsBackend {
     fn drop(&mut self) {
+        self.wait_all_in_flight();
         self.ctx.wait_idle();
         self.destroy_all_rts();
         self.ctx.destroy_image_2d_in_place(&mut self.dummy_rt);
         self.ctx.destroy_buffer_in_place(&mut self.vram_buf);
-        self.ctx.destroy_buffer_in_place(&mut self.vram_stage);
         self.ctx.destroy_buffer_in_place(&mut self.vram_readback);
-        self.ctx.destroy_buffer_in_place(&mut self.vtx_buf);
-        self.ctx.destroy_buffer_in_place(&mut self.meta_buf);
-        self.ctx.destroy_buffer_in_place(&mut self.clut_buf);
+        for slot in &mut self.slots {
+            self.ctx.destroy_buffer_in_place(&mut slot.vram_stage);
+            self.ctx.destroy_buffer_in_place(&mut slot.vtx_buf);
+            self.ctx.destroy_buffer_in_place(&mut slot.meta_buf);
+            self.ctx.destroy_buffer_in_place(&mut slot.clut_buf);
+            self.ctx.destroy_buffer_in_place(&mut slot.out_readback);
+        }
         self.ctx.destroy_buffer_in_place(&mut self.out_buf_a);
         self.ctx.destroy_buffer_in_place(&mut self.out_buf_b);
         self.ctx.destroy_buffer_in_place(&mut self.prev_out_buf);
-        self.ctx.destroy_buffer_in_place(&mut self.out_readback);
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_vram_blit);
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_deinterlace);
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_fxaa);
@@ -2238,5 +2370,55 @@ mod tests {
         let (p1, p2) = resolve_alpha_test_passes(zb_only, true, 0x0F);
         assert_eq!(p1, (true, 6, true, 0x0F));
         assert_eq!(p2, Some((true, 3, true, 0)));
+    }
+
+    #[test]
+    fn vulkan_pipelined_async_frames_overlap_and_preserve_order() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let backend = VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, 0x8Cu64, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0); // ZTE=1, ALWAYS
+
+        let draw_solid = |gs: &mut Gs, rgba: u64| {
+            gs.write_reg(reg::PRIM, 6, 0);
+            gs.write_reg(reg::RGBAQ, rgba, 0);
+            gs.write_reg(reg::XYZ2, 100u64 << 32, 0);
+            gs.write_reg(reg::XYZ2, ((640u64 * 16) | ((448u64 * 16) << 16)) | (100u64 << 32), 0);
+        };
+
+        let mut rgba = Vec::new();
+        // Frame 0 (red): priming frame submits async and returns (0, 0).
+        draw_solid(&mut gs, 0x8000_00F0u64);
+        let dims0 = gs.readout_display_frame_pipelined(&mut rgba);
+        assert_eq!(dims0, (0, 0));
+        assert!(rgba.is_empty());
+
+        // Frame 1 (green): submits green async and returns Frame 0 (red).
+        draw_solid(&mut gs, 0x8000_E000u64);
+        let dims1 = gs.readout_display_frame_pipelined(&mut rgba);
+        assert_eq!(dims1, (640, 448));
+        let px = (100 * 640 + 100) * 4;
+        assert!(rgba[px] > 210 && rgba[px + 1] < 30 && rgba[px + 2] < 30, "expected red: {:?}", &rgba[px..px + 4]);
+
+        // Frame 2 (blue): submits blue async and returns Frame 1 (green).
+        draw_solid(&mut gs, 0x80D0_0000u64);
+        let dims2 = gs.readout_display_frame_pipelined(&mut rgba);
+        assert_eq!(dims2, (640, 448));
+        assert!(rgba[px + 1] > 200 && rgba[px] < 30 && rgba[px + 2] < 30, "expected green: {:?}", &rgba[px..px + 4]);
+
+        // Synchronous readout drains in-flight blue cleanly and returns Frame 2 (blue).
+        let dims3 = gs.readout_display_frame_scaled(&mut rgba);
+        assert_eq!(dims3, (640, 448));
+        assert!(rgba[px + 2] > 180 && rgba[px] < 30 && rgba[px + 1] < 30, "expected blue: {:?}", &rgba[px..px + 4]);
     }
 }

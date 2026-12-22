@@ -136,6 +136,23 @@ pub trait GsBackend: Send + Any {
         out_rgba: &mut Vec<u8>,
     ) -> Option<(u32, u32)>;
 
+    /// Pipelined variant of [`Self::render_display`] for live interactive
+    /// presentation: submits the current frame asynchronously on the GPU and
+    /// returns the completed previous frame's RGBA8888 pixels so CPU emulation
+    /// overlaps GPU rasterization. Returns `Some((0, 0))` (with empty `out_rgba`)
+    /// on the priming frame before the first GPU frame finishes. Defaults to
+    /// synchronous [`Self::render_display`].
+    fn render_display_pipelined(
+        &mut self,
+        vram: &[u8],
+        circuit: DisplayCircuit,
+        interlaced_frame: bool,
+        odd_field: bool,
+        out_rgba: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
+        self.render_display(vram, circuit, interlaced_frame, odd_field, out_rgba)
+    }
+
     /// Downcast hook for platform-specific presentation (e.g. zero-copy sharing).
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }

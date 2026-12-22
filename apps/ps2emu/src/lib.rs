@@ -381,11 +381,12 @@ pub fn input_to_pad(input: &Input) -> PadInput {
     }
 }
 
-/// Reads an RGBA8888 frame from `machine` into `out_rgba` (using the attached
-/// Vulkan hardware backend when active, or 1x software readout otherwise),
-/// returning `(width, height, byte_len)`.
+/// Reads an RGBA8888 frame from `machine` into `out_rgba` (using pipelined
+/// async Vulkan rendering when active so GPU work overlaps the next frame's
+/// CPU emulation, or 1x software readout otherwise), returning
+/// `(width, height, byte_len)`.
 fn readout_display(machine: &mut Machine, out_rgba: &mut Vec<u8>) -> (u32, u32, usize) {
-    let (w, h) = machine.gs.readout_display_frame_scaled(out_rgba);
+    let (w, h) = machine.gs.readout_display_frame_pipelined(out_rgba);
     let len = out_rgba.len();
     (w, h, len)
 }
@@ -803,19 +804,19 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
         }
 
         let (width, height, byte_len, cards_touched) = {
-            let (inputs, plugged, rumble_enabled, new_render_cfg) = {
+            let (inputs, plugged, fast_disc, rumble_enabled, new_render_cfg) = {
                 let mut live = shared.live.lock().unwrap_or_else(PoisonError::into_inner);
-                let _ = live.fast_disc;
                 let cfg = if live.render_config_dirty {
                     live.render_config_dirty = false;
                     Some(live.render_config)
                 } else {
                     None
                 };
-                (live.inputs, live.plugged, live.rumble_enabled, cfg)
+                (live.inputs, live.plugged, live.fast_disc, live.rumble_enabled, cfg)
             };
 
             let mut machine = shared.machine.lock().unwrap_or_else(PoisonError::into_inner);
+            machine.cdvd.fast_disc = fast_disc;
             if let Some(cfg) = new_render_cfg
                 && let Some(backend) = machine.gs.backend_mut()
             {
@@ -1443,10 +1444,20 @@ mod tests {
         let mut rgba = vec![0u8; MAX_FRAME_BYTES];
         let (w, h, len) = readout_display(&mut machine, &mut rgba);
         assert_eq!((w, h, len), (640, 448, 640 * 448 * 4));
-        for row in [200usize, 201] {
-            let off = (row * 640 + 10) * 4;
-            assert_eq!(&rgba[off..off + 4], &[0x11, 0x22, 0x33, 0xFF]);
+        // `odd_field == false` places field row 100 on odd display scanline 201
+        // and linearly interpolates missing even scanlines 200 and 202.
+        let exact_off = (201 * 640 + 10) * 4;
+        assert_eq!(&rgba[exact_off..exact_off + 4], &[0x11, 0x22, 0x33, 0xFF]);
+        for interp_row in [200usize, 202] {
+            let off = (interp_row * 640 + 10) * 4;
+            assert_eq!(&rgba[off..off + 4], &[0x09, 0x11, 0x1A, 0xFF]);
         }
+        // `odd_field == true` places field row 100 on even display scanline 200.
+        machine.gs.odd_field = true;
+        let (w2, h2, len2) = readout_display(&mut machine, &mut rgba);
+        assert_eq!((w2, h2, len2), (640, 448, 640 * 448 * 4));
+        let even_off = (200 * 640 + 10) * 4;
+        assert_eq!(&rgba[even_off..even_off + 4], &[0x11, 0x22, 0x33, 0xFF]);
     }
 
     #[test]

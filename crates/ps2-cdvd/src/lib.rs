@@ -384,6 +384,9 @@ pub struct Cdvd {
     pub rtc_epoch_secs: u64,
     /// EE cycle at which `rtc_epoch_secs` was anchored (no host wall clock is ever read).
     pub rtc_base_cycle: Cycle,
+    /// Optional host-configured fast disc speed (reduces optical seek/read delays;
+    /// not serialized into savestates so savestate layout stays pinned).
+    pub fast_disc: bool,
 }
 
 impl Default for Cdvd {
@@ -428,6 +431,7 @@ impl Default for Cdvd {
             toc_buf: [0; DVD_DATA_FRAME],
             rtc_epoch_secs: 0,
             rtc_base_cycle: 0,
+            fast_disc: false,
         }
     }
 }
@@ -472,6 +476,8 @@ state_struct!(Cdvd {
     toc_buf,
     rtc_epoch_secs,
     rtc_base_cycle,
+} skip {
+    fast_disc,
 });
 
 impl Cdvd {
@@ -624,8 +630,13 @@ impl Cdvd {
                 let spinning = (self.status & drive_status::SPINNING) != 0;
                 let block =
                     if self.disc_is_dvd { DVD_DATA_FRAME as u32 } else { DVD_SECTOR as u32 };
-                let dur =
-                    seek_timing_ee(spinning, self.head_sector, target, block, self.disc_is_dvd);
+                let dur = self.scale_seek_ee(seek_timing_ee(
+                    spinning,
+                    self.head_sector,
+                    target,
+                    block,
+                    self.disc_is_dvd,
+                ));
                 self.target_sector = target;
                 self.set_status(drive_status::SPINNING | drive_status::SEEKING);
                 self.phase = NPhase::Seeking;
@@ -644,13 +655,13 @@ impl Cdvd {
                     self.fail_n_command(0x01);
                 } else {
                     let spinning = (self.status & drive_status::SPINNING) != 0;
-                    let dur = seek_timing_ee(
+                    let dur = self.scale_seek_ee(seek_timing_ee(
                         spinning,
                         self.head_sector,
                         start,
                         u32::from(block_size),
                         false,
-                    );
+                    ));
                     self.target_sector = start;
                     self.sectors_remaining = count;
                     self.block_size = block_size;
@@ -668,13 +679,13 @@ impl Cdvd {
                     self.fail_n_command(0x01);
                 } else {
                     let spinning = (self.status & drive_status::SPINNING) != 0;
-                    let dur = seek_timing_ee(
+                    let dur = self.scale_seek_ee(seek_timing_ee(
                         spinning,
                         self.head_sector,
                         start,
                         DVD_DATA_FRAME as u32,
                         true,
-                    );
+                    ));
                     self.target_sector = start;
                     self.sectors_remaining = count;
                     self.block_size = DVD_DATA_FRAME as u16;
@@ -841,6 +852,16 @@ impl Cdvd {
         self.sector_len = len as u16;
     }
 
+    #[inline]
+    fn scale_seek_ee(&self, cycles: u64) -> u64 {
+        if self.fast_disc { (cycles / 16).max(Domain::IOP.ee * 64) } else { cycles }
+    }
+
+    #[inline]
+    fn scale_block_ee(&self, cycles: u64) -> u64 {
+        if self.fast_disc { (cycles / 8).max(Domain::IOP.ee * 32) } else { cycles }
+    }
+
     /// Advances the N command state machine once `self.event_at` is reached.
     fn step_event(&mut self) {
         match self.phase {
@@ -873,7 +894,7 @@ impl Cdvd {
                 self.head_sector = self.target_sector;
                 self.set_status(drive_status::SPINNING | drive_status::READING);
                 let is_dvd = self.read_kind == ReadKind::Dvd;
-                let dur = block_timing_ee(u32::from(self.block_size), is_dvd);
+                let dur = self.scale_block_ee(block_timing_ee(u32::from(self.block_size), is_dvd));
                 self.phase = NPhase::ReadingSector;
                 self.event_at = self.at.saturating_add(dur);
             }
@@ -897,7 +918,7 @@ impl Cdvd {
         self.needs_sector_fill = false;
         if self.sectors_remaining > 0 {
             let is_dvd = self.read_kind == ReadKind::Dvd;
-            let dur = block_timing_ee(u32::from(self.block_size), is_dvd);
+            let dur = self.scale_block_ee(block_timing_ee(u32::from(self.block_size), is_dvd));
             self.phase = NPhase::ReadingSector;
             self.event_at = self.at.saturating_add(dur);
         } else {
@@ -1677,6 +1698,7 @@ mod tests {
             toc_buf: [0xDD; DVD_DATA_FRAME],
             rtc_epoch_secs: 42,
             rtc_base_cycle: 10,
+            fast_disc: false,
         };
         let mut load = StateIo::load(bytes.clone());
         loaded.state_section(&mut load);

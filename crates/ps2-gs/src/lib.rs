@@ -721,17 +721,43 @@ impl Gs {
     /// hardware backend (upscaled + FXAA + deinterlacing) when present or
     /// falling back to exact 1x software readout. Returns `(width, height)`.
     pub fn readout_display_frame_scaled(&mut self, out_rgba: &mut Vec<u8>) -> (u32, u32) {
+        self.readout_display_frame_scaled_inner(out_rgba, false)
+    }
+
+    /// Pipelined variant of [`Self::readout_display_frame_scaled`] for live
+    /// interactive play, overlapping GPU rendering of frame N with CPU
+    /// emulation of frame N+1. Returns `(0, 0)` with empty `out_rgba` on the
+    /// initial priming frame.
+    pub fn readout_display_frame_pipelined(&mut self, out_rgba: &mut Vec<u8>) -> (u32, u32) {
+        self.readout_display_frame_scaled_inner(out_rgba, true)
+    }
+
+    fn readout_display_frame_scaled_inner(
+        &mut self,
+        out_rgba: &mut Vec<u8>,
+        pipelined: bool,
+    ) -> (u32, u32) {
         if self.backend.backend.is_some() {
             let circuit = self.display_circuit();
             let smode2 = self.privileged[Privileged::Smode2 as usize];
             let interlaced_frame = (smode2 & 0x3) == 0x3 && circuit.height > 256;
             let odd_field = self.odd_field;
             self.flush_dirty_vram_to_backend();
-            if let Some(b) = self.backend.backend.as_deref_mut()
-                && let Some((w, h)) =
+            if let Some(b) = self.backend.backend.as_deref_mut() {
+                let res = if pipelined {
+                    b.render_display_pipelined(
+                        &self.vram,
+                        circuit,
+                        interlaced_frame,
+                        odd_field,
+                        out_rgba,
+                    )
+                } else {
                     b.render_display(&self.vram, circuit, interlaced_frame, odd_field, out_rgba)
-            {
-                return (w, h);
+                };
+                if let Some((w, h)) = res {
+                    return (w, h);
+                }
             }
         }
         let needed = 1024 * 512 * 4;

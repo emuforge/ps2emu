@@ -189,13 +189,16 @@ pub struct GraphicsPipelines {
     cache: HashMap<PipelineKey, vk::Pipeline>,
 }
 
-/// Core Vulkan 1.1 headless device context.
+/// Core Vulkan 1.1 headless device context with 2 command/fence slots for
+/// 1-frame pipelined async submission.
 pub struct VkContext {
     _entry: ash::Entry,
     instance: ash::Instance,
     pub device: ash::Device,
     pub queue: vk::Queue,
     pub cmd_pool: vk::CommandPool,
+    pub cmd_bufs: [vk::CommandBuffer; 2],
+    pub fences: [vk::Fence; 2],
     pub cmd_buf: vk::CommandBuffer,
     pub fence: vk::Fence,
     pub desc_pool: vk::DescriptorPool,
@@ -282,14 +285,18 @@ impl VkContext {
         let alloc_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(cmd_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
+            .command_buffer_count(2);
         // SAFETY: `cmd_pool` is valid.
-        let cmd_buf = unsafe { device.allocate_command_buffers(&alloc_info) }
-            .map_err(|e| format!("vkAllocateCommandBuffers failed: {e}"))?[0];
+        let cbs = unsafe { device.allocate_command_buffers(&alloc_info) }
+            .map_err(|e| format!("vkAllocateCommandBuffers failed: {e}"))?;
+        let cmd_bufs = [cbs[0], cbs[1]];
         let fence_info = vk::FenceCreateInfo::default();
         // SAFETY: `device` is valid.
-        let fence = unsafe { device.create_fence(&fence_info, None) }
+        let fence0 = unsafe { device.create_fence(&fence_info, None) }
             .map_err(|e| format!("vkCreateFence failed: {e}"))?;
+        let fence1 = unsafe { device.create_fence(&fence_info, None) }
+            .map_err(|e| format!("vkCreateFence failed: {e}"))?;
+        let fences = [fence0, fence1];
 
         let pool_sizes = [
             vk::DescriptorPoolSize {
@@ -312,8 +319,10 @@ impl VkContext {
             device,
             queue,
             cmd_pool,
-            cmd_buf,
-            fence,
+            cmd_bufs,
+            fences,
+            cmd_buf: cmd_bufs[0],
+            fence: fences[0],
             desc_pool,
             mem_props,
             device_name,
@@ -893,8 +902,27 @@ impl VkContext {
         }
     }
 
-    /// Ends recording, submits `self.cmd_buf`, and waits on `self.fence`.
-    pub fn submit_and_wait(&self) -> Result<(), String> {
+    /// Selects command buffer and fence slot `0` or `1` for subsequent recording/submit.
+    #[inline]
+    pub fn select_slot(&mut self, slot: usize) {
+        let s = slot & 1;
+        self.cmd_buf = self.cmd_bufs[s];
+        self.fence = self.fences[s];
+    }
+
+    /// Waits for the fence of slot `0` or `1` to signal.
+    pub fn wait_slot(&self, slot: usize) -> Result<(), String> {
+        let f = self.fences[slot & 1];
+        // SAFETY: `f` is a valid fence that was submitted to `self.queue`.
+        unsafe {
+            self.device
+                .wait_for_fences(&[f], true, u64::MAX)
+                .map_err(|e| format!("vkWaitForFences failed: {e}"))
+        }
+    }
+
+    /// Ends recording and submits `self.cmd_buf` with `self.fence` without waiting.
+    pub fn submit_async(&self) -> Result<(), String> {
         // SAFETY: `self.cmd_buf` is in recording state and `self.fence` is valid.
         unsafe {
             self.device
@@ -907,7 +935,15 @@ impl VkContext {
             let submit = [vk::SubmitInfo::default().command_buffers(&bufs)];
             self.device
                 .queue_submit(self.queue, &submit, self.fence)
-                .map_err(|e| format!("vkQueueSubmit failed: {e}"))?;
+                .map_err(|e| format!("vkQueueSubmit failed: {e}"))
+        }
+    }
+
+    /// Ends recording, submits `self.cmd_buf`, and waits on `self.fence`.
+    pub fn submit_and_wait(&self) -> Result<(), String> {
+        self.submit_async()?;
+        // SAFETY: `self.fence` was just submitted in `submit_async`.
+        unsafe {
             self.device
                 .wait_for_fences(&[self.fence], true, u64::MAX)
                 .map_err(|e| format!("vkWaitForFences failed: {e}"))
@@ -1228,7 +1264,9 @@ impl Drop for VkContext {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_descriptor_pool(self.desc_pool, None);
-            self.device.destroy_fence(self.fence, None);
+            for f in self.fences {
+                self.device.destroy_fence(f, None);
+            }
             self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
