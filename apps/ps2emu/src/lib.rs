@@ -891,7 +891,12 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
             shared.cvar.notify_all();
         }
 
-        // Wake the host immediately once the frame is published.
+        // Wake the host only when a rendered frame was actually published
+        // (pipelined Vulkan returns `byte_len == 0` on the initial priming
+        // frame, which immediately proceeds to frame 1 without sleeping).
+        if byte_len == 0 {
+            continue;
+        }
         shared.waker.wake();
 
         // Pace to exact console frame rate with a deadline accumulator (reset if > 2 frames behind),

@@ -388,12 +388,7 @@ impl Gif {
     /// slices straight from VU1 data memory (defers `refresh_stat` to caller's
     /// [`Self::finish_burst`]). Returns the number of 16-byte quadwords consumed.
     #[inline]
-    pub fn feed_path1_bytes<G: GsInput>(
-        &mut self,
-        bytes: &[u8],
-        gs: &mut G,
-        now: Cycle,
-    ) -> usize {
+    pub fn feed_path1_bytes<G: GsInput>(&mut self, bytes: &[u8], gs: &mut G, now: Cycle) -> usize {
         let total_qw = bytes.len() >> 4;
         if total_qw == 0 {
             return 0;
@@ -449,7 +444,8 @@ impl Gif {
                         let g = u64::from(bytes[off + 20]);
                         let b = u64::from(bytes[off + 24]);
                         let a = u64::from(bytes[off + 28]);
-                        let rgbaq = r | (g << 8) | (b << 16) | (a << 24) | (u64::from(q_bits) << 32);
+                        let rgbaq =
+                            r | (g << 8) | (b << 16) | (a << 24) | (u64::from(q_bits) << 32);
 
                         let xyz_lo = u64::from_le_bytes([
                             bytes[off + 32],

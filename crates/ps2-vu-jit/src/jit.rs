@@ -339,7 +339,7 @@ impl VuJit {
             to,
             Some(|bytes: &[u8]| {
                 let mut n = 0usize;
-                for chunk in bytes.chunks_exact(16) {
+                for chunk in bytes.as_chunks::<16>().0 {
                     let qw = [
                         u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
                         u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
@@ -373,7 +373,7 @@ impl VuJit {
             to,
             Some(|bytes: &[u8]| {
                 let mut n = 0usize;
-                for chunk in bytes.chunks_exact(16) {
+                for chunk in bytes.as_chunks::<16>().0 {
                     let qw = [
                         u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
                         u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
@@ -1675,30 +1675,31 @@ fn emit_upper(
         ImmI,
         RegQ,
     }
-    let load_rhs = |a: &mut Asm, rhs: Rhs, dest: FieldMask, san: &SanTrack, cycle_idx: i32| -> bool {
-        match rhs {
-            Rhs::Vec(ft) => {
-                a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(ft));
-                san.vf_lanes_ok(ft, dest.0)
+    let load_rhs =
+        |a: &mut Asm, rhs: Rhs, dest: FieldMask, san: &SanTrack, cycle_idx: i32| -> bool {
+            match rhs {
+                Rhs::Vec(ft) => {
+                    a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(ft));
+                    san.vf_lanes_ok(ft, dest.0)
+                }
+                Rhs::Bc(ft, bc) => {
+                    a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(ft));
+                    a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
+                    san.vf_bc_ok(ft, bc)
+                }
+                Rhs::ImmI => {
+                    a.movss_xm(Xmm::Xmm1, Reg::Rbp, OFF_I_REG);
+                    a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00);
+                    false
+                }
+                Rhs::RegQ => {
+                    emit_fdiv_check_commit(a, cycle_idx);
+                    a.movss_xm(Xmm::Xmm1, Reg::Rbp, OFF_Q);
+                    a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00);
+                    false // PS2 FDIV/RSQRT overflow produces 0x7FFF_FFFF / 0xFFFF_FFFF (exp == 0xFF)
+                }
             }
-            Rhs::Bc(ft, bc) => {
-                a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(ft));
-                a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
-                san.vf_bc_ok(ft, bc)
-            }
-            Rhs::ImmI => {
-                a.movss_xm(Xmm::Xmm1, Reg::Rbp, OFF_I_REG);
-                a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00);
-                false
-            }
-            Rhs::RegQ => {
-                emit_fdiv_check_commit(a, cycle_idx);
-                a.movss_xm(Xmm::Xmm1, Reg::Rbp, OFF_Q);
-                a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00);
-                false // PS2 FDIV/RSQRT overflow produces 0x7FFF_FFFF / 0xFFFF_FFFF (exp == 0xFF)
-            }
-        }
-    };
+        };
 
     let write_vf_or_acc = |a: &mut Asm, dest: FieldMask, fd: Option<u8>, src: Xmm| {
         if let Some(reg) = fd {
@@ -1723,78 +1724,118 @@ fn emit_upper(
     // Under `VU_MXCSR` (RTZ + FTZ + DAZ), once operands are sanitized to `exp <= 0xFE`,
     // IEEE `addps`/`subps`/`mulps` saturate overflows directly to `+/-0x7F7F_FFFF`
     // and can never produce Inf or NaN.
-    let emit_fmac_add =
-        |a: &mut Asm, dest: FieldMask, fd: Option<u8>, lhs_ok: bool, rhs_ok: bool, san: &mut SanTrack| {
-            if !lhs_ok {
-                emit_sanitize_f32_vec(a, Xmm::Xmm0);
-            }
-            if !rhs_ok {
-                emit_sanitize_f32_vec(a, Xmm::Xmm1);
-            }
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
-            if let Some(r) = fd { san.mark_vf(r, dest.0, true); } else { san.mark_acc(dest.0, true); }
-        };
-    let emit_fmac_sub =
-        |a: &mut Asm, dest: FieldMask, fd: Option<u8>, lhs_ok: bool, rhs_ok: bool, san: &mut SanTrack| {
-            if !lhs_ok {
-                emit_sanitize_f32_vec(a, Xmm::Xmm0);
-            }
-            if !rhs_ok {
-                emit_sanitize_f32_vec(a, Xmm::Xmm1);
-            }
-            a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
-            if let Some(r) = fd { san.mark_vf(r, dest.0, true); } else { san.mark_acc(dest.0, true); }
-        };
-    let emit_fmac_mul =
-        |a: &mut Asm, dest: FieldMask, fd: Option<u8>, lhs_ok: bool, rhs_ok: bool, san: &mut SanTrack| {
-            if !lhs_ok {
-                emit_sanitize_f32_vec(a, Xmm::Xmm0);
-            }
-            if !rhs_ok {
-                emit_sanitize_f32_vec(a, Xmm::Xmm1);
-            }
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
-            if let Some(r) = fd { san.mark_vf(r, dest.0, true); } else { san.mark_acc(dest.0, true); }
-        };
-    let emit_fmac_madd =
-        |a: &mut Asm, dest: FieldMask, fd: Option<u8>, lhs_ok: bool, rhs_ok: bool, san: &mut SanTrack| {
-            if !lhs_ok {
-                emit_sanitize_f32_vec(a, Xmm::Xmm0);
-            }
-            if !rhs_ok {
-                emit_sanitize_f32_vec(a, Xmm::Xmm1);
-            }
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            if san.acc_lanes_ok(dest.0) {
-                a.addps_xx(Xmm::Xmm0, Xmm::Xmm11);
-            } else {
-                a.movaps_xx(Xmm::Xmm1, Xmm::Xmm11);
-                emit_sanitize_f32_vec(a, Xmm::Xmm1);
-                a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
-            if let Some(r) = fd { san.mark_vf(r, dest.0, true); } else { san.mark_acc(dest.0, true); }
-        };
-    let emit_fmac_msub =
-        |a: &mut Asm, dest: FieldMask, fd: Option<u8>, lhs_ok: bool, rhs_ok: bool, san: &mut SanTrack| {
-            if !lhs_ok {
-                emit_sanitize_f32_vec(a, Xmm::Xmm0);
-            }
-            if !rhs_ok {
-                emit_sanitize_f32_vec(a, Xmm::Xmm1);
-            }
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+    let emit_fmac_add = |a: &mut Asm,
+                         dest: FieldMask,
+                         fd: Option<u8>,
+                         lhs_ok: bool,
+                         rhs_ok: bool,
+                         san: &mut SanTrack| {
+        if !lhs_ok {
+            emit_sanitize_f32_vec(a, Xmm::Xmm0);
+        }
+        if !rhs_ok {
+            emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        }
+        a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
+        if let Some(r) = fd {
+            san.mark_vf(r, dest.0, true);
+        } else {
+            san.mark_acc(dest.0, true);
+        }
+    };
+    let emit_fmac_sub = |a: &mut Asm,
+                         dest: FieldMask,
+                         fd: Option<u8>,
+                         lhs_ok: bool,
+                         rhs_ok: bool,
+                         san: &mut SanTrack| {
+        if !lhs_ok {
+            emit_sanitize_f32_vec(a, Xmm::Xmm0);
+        }
+        if !rhs_ok {
+            emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        }
+        a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
+        if let Some(r) = fd {
+            san.mark_vf(r, dest.0, true);
+        } else {
+            san.mark_acc(dest.0, true);
+        }
+    };
+    let emit_fmac_mul = |a: &mut Asm,
+                         dest: FieldMask,
+                         fd: Option<u8>,
+                         lhs_ok: bool,
+                         rhs_ok: bool,
+                         san: &mut SanTrack| {
+        if !lhs_ok {
+            emit_sanitize_f32_vec(a, Xmm::Xmm0);
+        }
+        if !rhs_ok {
+            emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        }
+        a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
+        if let Some(r) = fd {
+            san.mark_vf(r, dest.0, true);
+        } else {
+            san.mark_acc(dest.0, true);
+        }
+    };
+    let emit_fmac_madd = |a: &mut Asm,
+                          dest: FieldMask,
+                          fd: Option<u8>,
+                          lhs_ok: bool,
+                          rhs_ok: bool,
+                          san: &mut SanTrack| {
+        if !lhs_ok {
+            emit_sanitize_f32_vec(a, Xmm::Xmm0);
+        }
+        if !rhs_ok {
+            emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        }
+        a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+        if san.acc_lanes_ok(dest.0) {
+            a.addps_xx(Xmm::Xmm0, Xmm::Xmm11);
+        } else {
             a.movaps_xx(Xmm::Xmm1, Xmm::Xmm11);
-            if !san.acc_lanes_ok(dest.0) {
-                emit_sanitize_f32_vec(a, Xmm::Xmm1);
-            }
-            a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
-            write_vf_or_acc(a, dest, fd, Xmm::Xmm1);
-            if let Some(r) = fd { san.mark_vf(r, dest.0, true); } else { san.mark_acc(dest.0, true); }
-        };
+            emit_sanitize_f32_vec(a, Xmm::Xmm1);
+            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+        }
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
+        if let Some(r) = fd {
+            san.mark_vf(r, dest.0, true);
+        } else {
+            san.mark_acc(dest.0, true);
+        }
+    };
+    let emit_fmac_msub = |a: &mut Asm,
+                          dest: FieldMask,
+                          fd: Option<u8>,
+                          lhs_ok: bool,
+                          rhs_ok: bool,
+                          san: &mut SanTrack| {
+        if !lhs_ok {
+            emit_sanitize_f32_vec(a, Xmm::Xmm0);
+        }
+        if !rhs_ok {
+            emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        }
+        a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+        a.movaps_xx(Xmm::Xmm1, Xmm::Xmm11);
+        if !san.acc_lanes_ok(dest.0) {
+            emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        }
+        a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm1);
+        if let Some(r) = fd {
+            san.mark_vf(r, dest.0, true);
+        } else {
+            san.mark_acc(dest.0, true);
+        }
+    };
 
     match op {
         UpperOp::Nop => {}

@@ -583,11 +583,8 @@ impl XgKickPipe {
                         break;
                     }
                     let next_base = base + (accepted << 4);
-                    self.addr = if is_pow2 {
-                        (next_base & mask) as u16
-                    } else {
-                        (next_base % len) as u16
-                    };
+                    self.addr =
+                        if is_pow2 { (next_base & mask) as u16 } else { (next_base % len) as u16 };
                     spent += accepted as u64;
                     self.remaining_qwords -= accepted as u32;
                     if self.remaining_qwords == 0 {

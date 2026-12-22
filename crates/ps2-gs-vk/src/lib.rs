@@ -1921,13 +1921,8 @@ impl GsBackend for VulkanGsBackend {
             prim.attrs.prim_type,
             PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
         ) {
-            self.last_draw_cache = Some(CachedDrawVal {
-                key: draw_key,
-                zpsm,
-                use_uv,
-                gouraud,
-                meta_idx,
-            });
+            self.last_draw_cache =
+                Some(CachedDrawVal { key: draw_key, zpsm, use_uv, gouraud, meta_idx });
         } else {
             self.last_draw_cache = None;
         }
@@ -2380,7 +2375,8 @@ mod tests {
         if devices.is_empty() {
             return;
         }
-        let backend = VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        let backend =
+            VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
         let mut gs = Gs::new();
         gs.set_backend(Some(Box::new(backend)));
         gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
@@ -2408,17 +2404,29 @@ mod tests {
         let dims1 = gs.readout_display_frame_pipelined(&mut rgba);
         assert_eq!(dims1, (640, 448));
         let px = (100 * 640 + 100) * 4;
-        assert!(rgba[px] > 210 && rgba[px + 1] < 30 && rgba[px + 2] < 30, "expected red: {:?}", &rgba[px..px + 4]);
+        assert!(
+            rgba[px] > 210 && rgba[px + 1] < 30 && rgba[px + 2] < 30,
+            "expected red: {:?}",
+            &rgba[px..px + 4]
+        );
 
         // Frame 2 (blue): submits blue async and returns Frame 1 (green).
         draw_solid(&mut gs, 0x80D0_0000u64);
         let dims2 = gs.readout_display_frame_pipelined(&mut rgba);
         assert_eq!(dims2, (640, 448));
-        assert!(rgba[px + 1] > 200 && rgba[px] < 30 && rgba[px + 2] < 30, "expected green: {:?}", &rgba[px..px + 4]);
+        assert!(
+            rgba[px + 1] > 200 && rgba[px] < 30 && rgba[px + 2] < 30,
+            "expected green: {:?}",
+            &rgba[px..px + 4]
+        );
 
         // Synchronous readout drains in-flight blue cleanly and returns Frame 2 (blue).
         let dims3 = gs.readout_display_frame_scaled(&mut rgba);
         assert_eq!(dims3, (640, 448));
-        assert!(rgba[px + 2] > 180 && rgba[px] < 30 && rgba[px + 1] < 30, "expected blue: {:?}", &rgba[px..px + 4]);
+        assert!(
+            rgba[px + 2] > 180 && rgba[px] < 30 && rgba[px + 1] < 30,
+            "expected blue: {:?}",
+            &rgba[px..px + 4]
+        );
     }
 }

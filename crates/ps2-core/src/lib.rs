@@ -1538,9 +1538,7 @@ fn catch_up_vu1_streaming(
     now: Cycle,
 ) {
     if let Some(jit) = vu1_jit {
-        jit.catch_up_with_path1_bytes_sink(vu1, now, |bytes| {
-            gif.feed_path1_bytes(bytes, gs, now)
-        });
+        jit.catch_up_with_path1_bytes_sink(vu1, now, |bytes| gif.feed_path1_bytes(bytes, gs, now));
         gif.finish_burst();
         drain_vu1_path1(vu1, gif, gs, now);
         vu1.signals.gif_path1_ready = !gif.is_paused()
@@ -2502,8 +2500,7 @@ impl EeBus for BusView<'_> {
             if interlocks_until_done {
                 let func = word & 0x3F;
                 let op2 = (func & 3) | (((word >> 6) & 0x1F) << 2);
-                let wait_fdiv =
-                    (rs & 0x10) != 0 && func >= 0x3C && matches!(op2, 0x38..=0x3B);
+                let wait_fdiv = (rs & 0x10) != 0 && func >= 0x3C && matches!(op2, 0x38..=0x3B);
                 self.vus.vu0.signals.vif_itop = self.vifs.vif0.itop as u16;
                 self.vus.vu0.vu1_running = self.vus.vu1.running;
                 if let Some(jit) = self.vu0_jit.as_deref_mut() {

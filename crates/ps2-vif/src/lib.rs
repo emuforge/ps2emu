@@ -1129,12 +1129,7 @@ impl Vif {
         let mask = VIF1_FIFO_QWORDS - 1;
         let mut tail = (usize::from(self.fifo_head) + usize::from(self.fifo_len)) & mask;
         for &qw in &data[..take] {
-            self.fifo[tail] = [
-                qw as u32,
-                (qw >> 32) as u32,
-                (qw >> 64) as u32,
-                (qw >> 96) as u32,
-            ];
+            self.fifo[tail] = [qw as u32, (qw >> 32) as u32, (qw >> 64) as u32, (qw >> 96) as u32];
             tail = (tail + 1) & mask;
         }
         self.fifo_len += take as u8;

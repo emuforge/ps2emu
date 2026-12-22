@@ -70,9 +70,40 @@ host:
 | 120 frames headless (unified Stage 3 BIOS with full `UDNL` `IOPRP250.IMG` reboot) | `208,756.82 us/frame` (4.79 fps, stalled pre-UDNL fix) | `67,559.08 us/frame` (14.80 fps, full boot to main loop) | `reload --frames 120`: 60/60 post-load frames identical |
 | 250 frames headless (unified Stage 3 BIOS, active GS + IOP `CRI_ADXI`/`NUSOUND`) | not measured | `89,097.78 us/frame` (11.22 fps) | deterministic single-threaded run |
 
+## JIT, pipeline, and Vulkan gameplay optimization rounds
+
+Additional verified optimization rounds targeting real-time 60 fps 3D gameplay (Soulcalibur II
+`SLUS_206.43`, 80,000+ vertices/frame, lockstep 60 fps internal presentation):
+
+6. **Cycle-accurate DMAC/VIF1/VU1 lockstep (`ps2-bus`, `ps2-vu`, `ps2-vu-jit`, `ps2-core`):**
+   - Added `DmaPeers::wait_for_dreq`, `Vu::catch_up_until_vif_ready`, and
+     `VuJit::catch_up_with_path1_bytes_sink_until_vif_ready` so `DMAC CH1 -> VIF1 -> VU1` resumes
+     within the same DMA slice instead of throwing away ~900+ EE cycles on every `MSCAL` or FIFO
+     stall, cutting per-frame `VIF1` DMA time from 7.28M to 3.08M EE cycles and locking internal
+     rendering at 60 fps with zero bone-matrix tearing.
+7. **Single-CB Vulkan rendering, draw-state caching, and 1-frame async pipelining (`ps2-gs`,
+   `ps2-gs-vk`, `apps/ps2emu`):**
+   - Consolidated VRAM copies, RT uploads, draw passes, RTT downsamples, depth syncs,
+     deinterlacing, and FXAA into one command buffer per frame (`fl = 1`).
+   - Added `CachedDrawKey` triangle-strip fast path, `u32` bulk staging copies, and a 512-bit
+     `dirty_rt_pages` bitmask in `VulkanGsBackend::on_draw`.
+   - Added double-buffered `FrameSlot` async GPU submission (`render_display_pipelined`) in
+     `VulkanGsBackend` and `Ps2Console` so frame N GPU rasterization overlaps frame N+1 CPU
+     emulation.
+8. **VU-JIT register pinning, XGKICK/GIF/GS vertex batching, VIF1 bulk unpack, and scanline VRAM
+   swizzle (`ps2-vu-jit`, `ps2-vu`, `ps2-gif`, `ps2-gs`, `ps2-vif`, `ps2-bus`, `ps2-core`,
+   `ps2-cdvd`):**
+   - Extended `ps2-vu-jit` x86_64 assembler to `Xmm0..Xmm15`, pinned `ACC` and float sanitize masks
+     in `Xmm8..Xmm11`, and added per-block lane-exact `SanTrack` to omit redundant float
+     sanitization.
+   - Added contiguous VU1 memory streaming (`XgKickPipe::stream_direct_bytes` ->
+     `Gif::feed_path1_bytes` -> `GsInput::kick_packed_vertex`) and cached `DrawAttrs` on `Gs`.
+   - Added single-shot VU0 interlock catch-up (`EeBus::exec_cop2_with_limit`), hoisted per-scanline
+     swizzle math in `ps2_gs::transfer::write_hwreg_qwords`, specialized unmasked `bulk_unpack_direct`
+     and `NOP` skipping in `ps2-vif`, and wired `Cdvd::fast_disc` to the `disc_speed` setting.
+
 ## Next performance milestones
 
-- Block-level JIT recompilers for EE (R5900) and VU0/VU1 on `forge-jit-memory` (see
-  [Roadmap](../ROADMAP.md)).
+- Further EE COP2/COP1 and VU1 register allocation improvements for heavier 3D titles.
 - Optional SIMD or scanline batching in `ps2-gs` for full-screen sprite fills and PCRTC display
   readout while preserving exact 1x software rasterizer output.

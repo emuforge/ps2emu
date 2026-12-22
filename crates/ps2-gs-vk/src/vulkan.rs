@@ -294,6 +294,7 @@ impl VkContext {
         // SAFETY: `device` is valid.
         let fence0 = unsafe { device.create_fence(&fence_info, None) }
             .map_err(|e| format!("vkCreateFence failed: {e}"))?;
+        // SAFETY: `device` is valid.
         let fence1 = unsafe { device.create_fence(&fence_info, None) }
             .map_err(|e| format!("vkCreateFence failed: {e}"))?;
         let fences = [fence0, fence1];
