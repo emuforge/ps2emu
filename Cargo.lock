@@ -1985,6 +1985,7 @@ dependencies = [
  "ps2-types",
  "ps2-vif",
  "ps2-vu",
+ "ps2-vu-jit",
  "sha1",
 ]
 
@@ -2090,6 +2091,15 @@ version = "0.1.0"
 dependencies = [
  "forge-state",
  "ps2-types",
+]
+
+[[package]]
+name = "ps2-vu-jit"
+version = "0.1.0"
+dependencies = [
+ "forge-jit-memory",
+ "ps2-types",
+ "ps2-vu",
 ]
 
 [[package]]

@@ -107,6 +107,21 @@ state_struct!(VuSignals { gif_path1_ready, vif_itop, vif_top });
 
 pub use ps2_types::cop2::{Cop2, Cop2Outcome};
 
+/// Non-serialized generation counter bumped whenever VU code memory is written
+/// or reloaded, so JIT caches can invalidate in O(1) without affecting
+/// savestate layout or architectural equality.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CodeGen(pub u64);
+
+impl PartialEq for CodeGen {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CodeGen {}
+
 /// One vector unit (VU0 or VU1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Vu {
@@ -180,41 +195,46 @@ pub struct Vu {
     /// `bit 1 = FB1` from `FBRST`/`vi28`, `bit 2 = CMSAR1` microprogram start
     /// from `vi31`).
     pub vu1_fbrst_pending: u8,
+    /// Non-serialized generation counter bumped on any write to `code` or load.
+    pub code_gen: CodeGen,
 }
 
-state_struct!(Vu {
-    unit,
-    at,
-    code,
-    data,
-    vf,
-    vi,
-    acc,
-    q,
-    p,
-    i,
-    r,
-    tpc,
-    cmsar0,
-    cmsar1,
-    mac_flags,
-    clip_flags,
-    status_flags,
-    running,
-    e_delay,
-    branch_pending,
-    branch_target,
-    interlock_released,
-    fmac,
-    fdiv,
-    efu,
-    xgkick,
-    signals,
-    raised_irqs,
-    slice_cycles,
-    vu1_running,
-    vu1_fbrst_pending,
-});
+state_struct!(
+    Vu {
+        unit,
+        at,
+        code,
+        data,
+        vf,
+        vi,
+        acc,
+        q,
+        p,
+        i,
+        r,
+        tpc,
+        cmsar0,
+        cmsar1,
+        mac_flags,
+        clip_flags,
+        status_flags,
+        running,
+        e_delay,
+        branch_pending,
+        branch_target,
+        interlock_released,
+        fmac,
+        fdiv,
+        efu,
+        xgkick,
+        signals,
+        raised_irqs,
+        slice_cycles,
+        vu1_running,
+        vu1_fbrst_pending,
+    }
+    skip { code_gen }
+);
 
 impl Vu {
     /// Creates a powered-on vector unit with pre-allocated code and data memory.
@@ -352,6 +372,13 @@ impl Vu {
         self.xgkick.pop_qword()
     }
 
+    /// Increments the non-serialized code-memory generation counter so any JIT
+    /// cache observing this unit invalidates stale compiled microprograms.
+    #[inline]
+    pub fn bump_code_gen(&mut self) {
+        self.code_gen.0 = self.code_gen.0.wrapping_add(1);
+    }
+
     /// Loads one 64-bit micro-instruction pair `(upper, lower)` into code memory
     /// at instruction index `inst_index` (byte offset `inst_index * 8`).
     ///
@@ -364,6 +391,7 @@ impl Vu {
         let off = (inst_index * 8) % self.code.len();
         self.code[off..off + 4].copy_from_slice(&lower.to_le_bytes());
         self.code[off + 4..off + 8].copy_from_slice(&upper.to_le_bytes());
+        self.bump_code_gen();
     }
 
     /// Writes a 128-bit quadword (`[x, y, z, w]`) into VU data memory at
@@ -438,7 +466,9 @@ impl Vu {
         (len - 1) as u16
     }
 
-    fn step_one_cycle(&mut self) {
+    /// Advances the vector unit by exactly one VU/EE cycle (micro-instruction
+    /// issue if running, plus FMAC/FDIV/EFU/XGKICK pipeline ticks).
+    pub fn step_one_cycle(&mut self) {
         if self.running {
             let (lower_word, upper_word) = self.fetch_pair();
             let (ctrl, upper_opt) = decode_upper(upper_word);
@@ -1367,6 +1397,7 @@ impl Vu {
         self.clip_flags &= 0x00FF_FFFF;
         self.status_flags &= 0x0FFF;
         self.vu1_fbrst_pending &= 0x07;
+        self.bump_code_gen();
     }
 
     fn read_cop2_ctrl(&self, rd: u8) -> i32 {
@@ -1626,26 +1657,31 @@ impl Device for VuCodeBus<'_> {
     fn write8(&mut self, offset: u32, value: u8, now: Cycle) -> Cost {
         self.vu.catch_up(now);
         write_mem_bytes(&mut self.vu.code, offset, &[value]);
+        self.vu.bump_code_gen();
         0
     }
     fn write16(&mut self, offset: u32, value: u16, now: Cycle) -> Cost {
         self.vu.catch_up(now);
         write_mem_bytes(&mut self.vu.code, offset, &value.to_le_bytes());
+        self.vu.bump_code_gen();
         0
     }
     fn write32(&mut self, offset: u32, value: u32, now: Cycle) -> Cost {
         self.vu.catch_up(now);
         write_mem_bytes(&mut self.vu.code, offset, &value.to_le_bytes());
+        self.vu.bump_code_gen();
         0
     }
     fn write64(&mut self, offset: u32, value: u64, now: Cycle) -> Cost {
         self.vu.catch_up(now);
         write_mem_bytes(&mut self.vu.code, offset, &value.to_le_bytes());
+        self.vu.bump_code_gen();
         0
     }
     fn write128(&mut self, offset: u32, value: u128, now: Cycle) -> Cost {
         self.vu.catch_up(now);
         write_mem_bytes(&mut self.vu.code, offset, &value.to_le_bytes());
+        self.vu.bump_code_gen();
         0
     }
 }

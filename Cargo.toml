@@ -32,6 +32,7 @@ ps2-ee = { path = "crates/ps2-ee" }
 ps2-ee-jit = { path = "crates/ps2-ee-jit" }
 ps2-bus = { path = "crates/ps2-bus" }
 ps2-vu = { path = "crates/ps2-vu" }
+ps2-vu-jit = { path = "crates/ps2-vu-jit" }
 ps2-vif = { path = "crates/ps2-vif" }
 ps2-gif = { path = "crates/ps2-gif" }
 ps2-gs = { path = "crates/ps2-gs" }

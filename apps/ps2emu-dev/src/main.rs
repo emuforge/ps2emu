@@ -922,6 +922,12 @@ fn format_regs(machine: &Machine) -> String {
             stats.last_cnone_word,
         ));
     }
+    if let Some(vstats) = machine.vu1_jit_stats() {
+        out.push_str(&format!(
+            "vu1_jit: blocks={} entries={} flushes={} interp_cycles={}\n",
+            vstats.blocks_compiled, vstats.entries, vstats.flushes, vstats.interp_cycles,
+        ));
+    }
     out
 }
 

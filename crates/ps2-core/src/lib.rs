@@ -44,6 +44,7 @@ pub use ps2_bus::KPUTCHAR_CAP;
 pub use ps2_ee::StepObserver;
 pub use ps2_ee::cop0::status as ee_status;
 pub use ps2_ee_jit::JitStats;
+pub use ps2_vu_jit::VuJitStats;
 /// Size of IOP main RAM in bytes (2 MB; `ps2tek`, "Memory Map").
 pub const IOP_RAM_LEN: usize = ps2_iop::RAM_LEN;
 
@@ -199,6 +200,53 @@ impl PartialEq for EeJitSlot {
 
 impl Eq for EeJitSlot {}
 
+/// Non-serialized host-local VU0/VU1 JIT slot ignored by savestates and equality.
+#[derive(Default)]
+struct VuJitSlot {
+    vu0: Option<Box<ps2_vu_jit::VuJit>>,
+    vu1: Option<Box<ps2_vu_jit::VuJit>>,
+    init_attempted: bool,
+}
+
+impl VuJitSlot {
+    fn ensure_init(&mut self) {
+        if !self.init_attempted {
+            self.init_attempted = true;
+            self.vu0 = ps2_vu_jit::VuJit::new(ps2_vu::Unit::Vu0).ok().map(Box::new);
+            self.vu1 = ps2_vu_jit::VuJit::new(ps2_vu::Unit::Vu1).ok().map(Box::new);
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        if let Some(j) = self.vu0.as_deref_mut() {
+            j.invalidate_all();
+        }
+        if let Some(j) = self.vu1.as_deref_mut() {
+            j.invalidate_all();
+        }
+    }
+}
+
+impl Clone for VuJitSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for VuJitSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.vu1.is_some() { "VuJitSlot(active)" } else { "VuJitSlot(none)" })
+    }
+}
+
+impl PartialEq for VuJitSlot {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for VuJitSlot {}
+
 /// The console: every hardware part, the master EE cycle, the one [`Deadline`]
 /// the EE loop compares with, and the slice rule for the other processors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,6 +272,8 @@ pub struct Machine {
     cpu_mode: CpuMode,
     /// Lazily-initialized native EE dynamic recompiler (excluded from savestates).
     ee_jit: EeJitSlot,
+    /// Lazily-initialized native VU0/VU1 SSE2 dynamic recompiler (excluded from savestates).
+    vu_jits: VuJitSlot,
     /// The Emotion Engine's processor (R5900, COP0, COP1).
     pub ee: ps2_ee::Ee,
     /// The EE's bus: main RAM, scratchpad, DMAC, INTC, timers, BIOS ROM.
@@ -295,6 +345,7 @@ impl Default for Machine {
             headless: false,
             cpu_mode: CpuMode::default(),
             ee_jit: EeJitSlot::default(),
+            vu_jits: VuJitSlot::default(),
             ee: ps2_ee::Ee::default(),
             bus: ps2_bus::Bus::default(),
             vus: ps2_vu::Vus::default(),
@@ -320,6 +371,7 @@ state_struct!(
         headless,
         cpu_mode,
         ee_jit,
+        vu_jits,
         ee,
         bus,
         vus,
@@ -1063,6 +1115,7 @@ fn drain_vif_actions(
                 if len >= 4 {
                     let off = (usize::from(byte_addr) & !3) % len;
                     vu.code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                    vu.bump_code_gen();
                 }
             }
             ps2_vif::VifAction::WriteVuData { qword_addr, value } => {
@@ -1999,6 +2052,7 @@ impl Machine {
             headless: false,
             cpu_mode: CpuMode::default(),
             ee_jit: EeJitSlot::default(),
+            vu_jits: VuJitSlot::default(),
             ee: ps2_ee::Ee::new(),
             bus,
             vus,
@@ -2056,6 +2110,7 @@ impl Machine {
         self.bus.reset(power_on.ram_fill);
         self.bus.dma_dirty_pages.clear();
         self.ee_jit.invalidate_all();
+        self.vu_jits.invalidate_all();
         reset_vu_in_place(&mut self.vus.vu0, ps2_vu::Unit::Vu0, self.slice_cycles);
         reset_vu_in_place(&mut self.vus.vu1, ps2_vu::Unit::Vu1, self.slice_cycles);
         self.vifs.vif0.reset();
@@ -2465,6 +2520,8 @@ impl Machine {
         staged.refresh_deadline();
         staged.ee_jit = std::mem::take(&mut self.ee_jit);
         staged.ee_jit.invalidate_all();
+        staged.vu_jits = std::mem::take(&mut self.vu_jits);
+        staged.vu_jits.invalidate_all();
         staged.bus.dma_dirty_pages.clear();
         *self = staged;
         Ok(())
@@ -2625,16 +2682,31 @@ impl Machine {
 
         // 4. VU: VU0 and VU1 (sliced when running in micro mode)
         sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+        if self.cpu_mode == CpuMode::Jit {
+            self.vu_jits.ensure_init();
+        }
         if force_all || self.vu0_next_event() <= now {
             let was_running = self.vus.vu0.running;
-            self.vus.vu0.catch_up(now);
+            if self.cpu_mode == CpuMode::Jit
+                && let Some(jit) = self.vu_jits.vu0.as_deref_mut()
+            {
+                jit.catch_up(&mut self.vus.vu0, now);
+            } else {
+                self.vus.vu0.catch_up(now);
+            }
             if was_running && !self.vus.vu0.running {
                 self.vu0_micro_active = false;
             }
         }
         if force_all || self.vu1_next_event() <= now {
             let was_running = self.vus.vu1.running;
-            self.vus.vu1.catch_up(now);
+            if self.cpu_mode == CpuMode::Jit
+                && let Some(jit) = self.vu_jits.vu1.as_deref_mut()
+            {
+                jit.catch_up(&mut self.vus.vu1, now);
+            } else {
+                self.vus.vu1.catch_up(now);
+            }
             if was_running && !self.vus.vu1.running {
                 self.vu1_micro_active = false;
             }
@@ -2789,9 +2861,10 @@ impl Machine {
         self.cpu_mode
     }
 
-    /// Invalidates all compiled EE JIT blocks (e.g. after direct host RAM edits).
+    /// Invalidates all compiled EE and VU JIT blocks (e.g. after direct host RAM edits).
     pub fn invalidate_jit(&mut self) {
         self.ee_jit.invalidate_all();
+        self.vu_jits.invalidate_all();
         self.bus.dma_dirty_pages.clear();
     }
 
@@ -2799,6 +2872,12 @@ impl Machine {
     #[must_use]
     pub fn ee_jit_stats(&self) -> Option<JitStats> {
         self.ee_jit.jit.as_deref().map(ps2_ee_jit::EeJit::stats)
+    }
+
+    /// Returns VU1 JIT diagnostic counters if the JIT has been initialized.
+    #[must_use]
+    pub fn vu1_jit_stats(&self) -> Option<VuJitStats> {
+        self.vu_jits.vu1.as_deref().map(ps2_vu_jit::VuJit::stats)
     }
 
     /// Runs one EE slice up to `target` (stopping early at `stop_pc0` or

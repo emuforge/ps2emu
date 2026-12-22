@@ -160,6 +160,8 @@ pub struct EeJit {
     asm: Asm,
     cached_tlb_ctx: u64,
     cached_fast_flags: u8,
+    has_uncached_blocks: bool,
+    has_nonlinear_blocks: bool,
     stats: JitStats,
 }
 
@@ -232,6 +234,8 @@ impl EeJit {
             asm,
             cached_tlb_ctx: u64::MAX,
             cached_fast_flags: 0,
+            has_uncached_blocks: false,
+            has_nonlinear_blocks: false,
             stats: JitStats::default(),
         })
     }
@@ -258,7 +262,33 @@ impl EeJit {
         }
         self.ctx.code_page_bitmap.fill(0);
         self.cached_tlb_ctx = u64::MAX;
+        self.has_uncached_blocks = false;
+        self.has_nonlinear_blocks = false;
         self.stats.full_flushes += 1;
+    }
+
+    /// Updates cached fastmem TLB flags when `fast_tlb_key()` changes, flushing
+    /// the code cache only if an existing compiled block's virtual-to-physical
+    /// fetch mapping could have changed.
+    #[inline]
+    fn sync_tlb_context(&mut self, cop0: &Cop0) {
+        let tlb_ctx = cop0.fast_tlb_key();
+        if tlb_ctx == self.cached_tlb_ctx {
+            return;
+        }
+        let new_flags = cop0.fast_ram_flags();
+        if self.cached_tlb_ctx != u64::MAX {
+            let kuseg_lost =
+                (self.cached_fast_flags & FAST_KUSEG_RAM) != 0 && (new_flags & FAST_KUSEG_RAM) == 0;
+            let uncached_lost = self.has_uncached_blocks
+                && (self.cached_fast_flags & FAST_UNCACHED_RAM) != 0
+                && (new_flags & FAST_UNCACHED_RAM) == 0;
+            if self.has_nonlinear_blocks || kuseg_lost || uncached_lost {
+                self.invalidate_all();
+            }
+        }
+        self.cached_tlb_ctx = tlb_ctx;
+        self.cached_fast_flags = new_flags;
     }
 
     /// Invalidates all compiled blocks residing on physical 4 KiB page `page`.
@@ -314,16 +344,9 @@ impl EeJit {
             return ee.at;
         }
 
-        // Refresh fastmem TLB flags only when TLB/ASID/ERL changes (NOT on EXL/KSU!).
-        let tlb_ctx = ee.cop0.fast_tlb_key();
-        if tlb_ctx != self.cached_tlb_ctx {
-            let new_flags = ee.cop0.fast_ram_flags();
-            if self.cached_tlb_ctx != u64::MAX {
-                self.invalidate_all();
-            }
-            self.cached_tlb_ctx = tlb_ctx;
-            self.cached_fast_flags = new_flags;
-        }
+        // Refresh fastmem TLB flags only when TLB/ASID/ERL changes, keeping compiled
+        // blocks whenever their virtual->physical fetch windows remain 1:1 linear.
+        self.sync_tlb_context(&ee.cop0);
 
         // Flush any pages dirtied by DMA or bus writes since the last JIT entry.
         let mut dirty = [0u64; 128];
@@ -353,15 +376,11 @@ impl EeJit {
             }
 
             // Re-check COP0 TLB/ASID/ERL context if an earlier interpreter step mutated it.
-            let cur_tlb_ctx = ee.cop0.fast_tlb_key();
-            if cur_tlb_ctx != self.cached_tlb_ctx {
+            if ee.cop0.fast_tlb_key() != self.cached_tlb_ctx {
                 if ee.cop0.icache_enabled() || ee.cop0.dcache_enabled() {
                     return ee.run_slice(target, stop_pc0, stop_pc1, bus, next_limit_and_sync);
                 }
-                let new_flags = ee.cop0.fast_ram_flags();
-                self.invalidate_all();
-                self.cached_tlb_ctx = cur_tlb_ctx;
-                self.cached_fast_flags = new_flags;
+                self.sync_tlb_context(&ee.cop0);
             }
 
             let is_kernel = ee.cop0.privilege() == Privilege::Kernel;
@@ -601,6 +620,22 @@ impl EeJit {
         let phys_page = (phys_start as usize) >> 12;
         if phys_page >= RAM_PAGES {
             return None;
+        }
+        // Track whether this block relies on uncached or non-linear TLB fetch mapping.
+        if start_pc < RAM_LEN as u32 {
+            if (self.cached_fast_flags & FAST_KUSEG_RAM) == 0 || phys_start != start_pc {
+                self.has_nonlinear_blocks = true;
+            }
+        } else if start_pc >= 0x2000_0000 && start_pc < 0x2000_0000 + RAM_LEN as u32 {
+            if (self.cached_fast_flags & FAST_UNCACHED_RAM) != 0
+                && phys_start == start_pc - 0x2000_0000
+            {
+                self.has_uncached_blocks = true;
+            } else {
+                self.has_nonlinear_blocks = true;
+            }
+        } else if !(0x8000_0000..0xC000_0000).contains(&start_pc) {
+            self.has_nonlinear_blocks = true;
         }
 
         // Reserve space; if code heap is nearly full, flush cleanly.
