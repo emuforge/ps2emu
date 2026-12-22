@@ -574,10 +574,9 @@ impl Gs {
                     };
                     let d_off = dst_row * row_bytes;
                     for i in 0..row_bytes {
-                        let avg = (u16::from(out_rgba[a_off + i])
-                            + u16::from(out_rgba[b_off + i])
-                            + 1)
-                            >> 1;
+                        let avg =
+                            (u16::from(out_rgba[a_off + i]) + u16::from(out_rgba[b_off + i]) + 1)
+                                >> 1;
                         out_rgba[d_off + i] = avg as u8;
                     }
                 }

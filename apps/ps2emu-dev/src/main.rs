@@ -71,6 +71,7 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
   --trace-syscalls      `run`: log EE SYSCALL entries and SIF1 BIND/CALL packets to stderr
   --trace-sif           `run`: log SIF1 RESET/BIND/CALL packets to stderr (without syscall spam)
   --dump-frame PATH     `run`: write the final displayed frame as JPEG to PATH
+  --dump-audio PATH     `run`: write drained stereo SPU2 audio as 48 kHz WAV to PATH
   --load-state PATH     `run`: load a ps2emu savestate before running frames
   --save-state PATH     `run`: save a ps2emu savestate after running frames
   --slice N             `run`: override processor slice length in EE cycles
@@ -126,6 +127,7 @@ struct Options {
     trace_syscalls: bool,
     trace_sif: bool,
     dump_frame: Option<String>,
+    dump_audio: Option<String>,
     load_state: Option<String>,
     save_state: Option<String>,
     slice_cycles: Option<Cycle>,
@@ -264,6 +266,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         trace_syscalls: false,
         trace_sif: false,
         dump_frame: None,
+        dump_audio: None,
         load_state: None,
         save_state: None,
         slice_cycles: None,
@@ -334,6 +337,9 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--trace-sif" => opts.trace_sif = true,
             "--dump-frame" => {
                 opts.dump_frame = Some(next_arg(rest, &mut i, "--dump-frame")?.to_owned());
+            }
+            "--dump-audio" => {
+                opts.dump_audio = Some(next_arg(rest, &mut i, "--dump-audio")?.to_owned());
             }
             "--load-state" => {
                 opts.load_state = Some(next_arg(rest, &mut i, "--load-state")?.to_owned());
@@ -1224,11 +1230,15 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     let mut stderr = std::io::stderr().lock();
                     let cap = if opts.trace_syscalls { TRACE_SYSCALLS_LINE_CAP } else { 4096 };
                     run_traced(&mut machine, run_opts, opts.trace_syscalls, &mut stderr, cap)
-                } else if !opts.presses.is_empty() || opts.diag_last > 0 {
+                } else if !opts.presses.is_empty()
+                    || opts.diag_last > 0
+                    || opts.dump_audio.is_some()
+                {
                     let start_cyc = machine.now;
                     let diag_from = frames.saturating_sub(opts.diag_last);
                     let mut rgba_tmp = Vec::new();
                     let mut pcm_tmp = [0i16; 4096];
+                    let mut wav_samples: Vec<i16> = Vec::new();
                     for f in 0..frames {
                         let mut mask = 0xFFFFu16;
                         for p in &opts.presses {
@@ -1258,6 +1268,9 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                                 break;
                             }
                             drained += n;
+                            if opts.dump_audio.is_some() {
+                                wav_samples.extend_from_slice(&pcm_tmp[..n]);
+                            }
                             for &s in &pcm_tmp[..n] {
                                 audio_peak = audio_peak.max(s.unsigned_abs());
                             }
@@ -1338,6 +1351,26 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                                 let _ = std::fs::write(&out_p, &jpeg);
                             }
                         }
+                    }
+                    if let Some(wav_path) = opts.dump_audio.as_deref() {
+                        let data_bytes = (wav_samples.len() * 2) as u32;
+                        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+                        wav.extend_from_slice(b"RIFF");
+                        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+                        wav.extend_from_slice(b"WAVEfmt ");
+                        wav.extend_from_slice(&16u32.to_le_bytes());
+                        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+                        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+                        wav.extend_from_slice(&48_000u32.to_le_bytes());
+                        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+                        wav.extend_from_slice(&4u16.to_le_bytes());
+                        wav.extend_from_slice(&16u16.to_le_bytes());
+                        wav.extend_from_slice(b"data");
+                        wav.extend_from_slice(&data_bytes.to_le_bytes());
+                        for s in &wav_samples {
+                            wav.extend_from_slice(&s.to_le_bytes());
+                        }
+                        std::fs::write(wav_path, &wav).map_err(|e| format!("{wav_path}: {e}"))?;
                     }
                     RunSummary {
                         stop: StopReason::FrameLimit,
@@ -1683,6 +1716,7 @@ mod tests {
             trace_syscalls: false,
             trace_sif: false,
             dump_frame: None,
+            dump_audio: None,
             load_state: None,
             save_state: None,
             slice_cycles: None,
