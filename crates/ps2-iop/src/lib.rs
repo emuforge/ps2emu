@@ -396,11 +396,20 @@ impl Iop {
                     self.next_timer_event_iop()
                 } else {
                     let ee_now = domain.ee_at(self.iop_cycle);
-                    self.next_hw_event_iop_with(|ch| periph.dma_dreq(ch, ee_now))
+                    let timer_ev = self.next_timer_event_iop();
+                    if dma::any_channel_ready(&self.channels, &self.dma_control, |ch| {
+                        periph.dma_dreq(ch, ee_now)
+                    }) {
+                        timer_ev.min(self.iop_cycle.saturating_add(dma::CYCLES_PER_WORD))
+                    } else {
+                        dma_stalled = true;
+                        timer_ev
+                    }
                 };
                 let step_target = target_iop.min(next_hw);
 
                 if self.cpu.cycles < step_target {
+                    let cached_timer_ev = self.next_timer_event_iop();
                     let Self {
                         cpu,
                         ram,
@@ -431,6 +440,7 @@ impl Iop {
                         ps1_mode: *ps1_mode,
                         pal: *pal,
                         dma_stalled: &mut dma_stalled,
+                        cached_timer_ev,
                         periph,
                     };
                     cpu.run_until(&mut bus, step_target);
@@ -561,6 +571,8 @@ fn advance_hw_to<P: IopPeripherals>(
                     *dma_stalled = true;
                 }
             }
+        } else {
+            *dma_stalled = true;
         }
     }
 }
@@ -621,6 +633,7 @@ struct IopBusView<'a, P: IopPeripherals> {
     ps1_mode: bool,
     pal: bool,
     dma_stalled: &'a mut bool,
+    cached_timer_ev: u64,
     periph: &'a mut P,
 }
 
@@ -712,8 +725,20 @@ impl<P: IopPeripherals> IopBusView<'_, P> {
             }
             InternalReg::Timer(idx, off) => {
                 self.timers[idx].write32(idx, off, value);
+                self.refresh_cached_timer_ev();
             }
         }
+    }
+
+    fn refresh_cached_timer_ev(&mut self) {
+        let mut earliest = u64::MAX;
+        for (idx, timer) in self.timers.iter().enumerate() {
+            let ev = timer.next_event_iop(idx, *self.iop_cycle, self.ps1_mode, self.pal);
+            if ev < earliest {
+                earliest = ev;
+            }
+        }
+        self.cached_timer_ev = earliest;
     }
 }
 
@@ -895,14 +920,9 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
         intc::irq_pending(*self.i_stat, *self.i_mask, *self.i_ctrl)
     }
 
+    #[inline(always)]
     fn next_event(&self) -> u64 {
-        let mut earliest = u64::MAX;
-        for (idx, timer) in self.timers.iter().enumerate() {
-            let ev = timer.next_event_iop(idx, *self.iop_cycle, self.ps1_mode, self.pal);
-            if ev < earliest {
-                earliest = ev;
-            }
-        }
+        let mut earliest = self.cached_timer_ev;
         if !*self.dma_stalled && dma::any_channel_active(self.channels, self.dma_control) {
             earliest = earliest.min(self.iop_cycle.saturating_add(dma::CYCLES_PER_WORD));
         }
@@ -925,6 +945,9 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
             self.dma_stalled,
             self.periph,
         );
+        if *self.iop_cycle >= self.cached_timer_ev {
+            self.refresh_cached_timer_ev();
+        }
     }
 }
 
