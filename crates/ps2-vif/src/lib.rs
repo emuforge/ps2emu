@@ -444,6 +444,7 @@ impl Vif {
 
     /// Returns whether the VIF can make progress on the next cycle.
     /// Returns `true` when the VIF can execute at least one cycle (non-empty FIFO and not stalled).
+    #[inline(always)]
     #[must_use]
     pub fn can_step(&self) -> bool {
         if self.is_reverse_fdr() || (self.stat & stat::STALL_MASK) != 0 {
@@ -1350,6 +1351,33 @@ impl Vif {
                 continue;
             }
 
+            // Fast bulk path 3: skip consecutive non-IRQ NOP words while Idle.
+            if self.phase == CmdPhase::Idle
+                && !self.stall_next_on_int
+                && !self.stop_after_cmd
+                && self.has_word()
+            {
+                let mut skipped = false;
+                while self.at < to {
+                    self.ensure_cur_qw();
+                    if self.cur_qw_rem == 0 {
+                        break;
+                    }
+                    let word = self.cur_qw[usize::from(4 - self.cur_qw_rem)];
+                    // NOP has cmd bits 30..24 == 0 and IRQ bit 31 == 0.
+                    if (word >> 24) != 0 {
+                        break;
+                    }
+                    self.cur_qw_rem -= 1;
+                    self.code = word;
+                    self.at += 1;
+                    skipped = true;
+                }
+                if skipped {
+                    continue;
+                }
+            }
+
             if !self.can_step() {
                 self.at = to;
                 break;
@@ -2107,6 +2135,33 @@ impl Timed for Vif {
             return;
         }
         while self.at < to {
+            // Fast bulk path 3: skip consecutive non-IRQ NOP words while Idle.
+            if self.phase == CmdPhase::Idle
+                && !self.stall_next_on_int
+                && !self.stop_after_cmd
+                && self.has_word()
+            {
+                let mut skipped = false;
+                while self.at < to {
+                    self.ensure_cur_qw();
+                    if self.cur_qw_rem == 0 {
+                        break;
+                    }
+                    let word = self.cur_qw[usize::from(4 - self.cur_qw_rem)];
+                    // NOP has cmd bits 30..24 == 0 and IRQ bit 31 == 0.
+                    if (word >> 24) != 0 {
+                        break;
+                    }
+                    self.cur_qw_rem -= 1;
+                    self.code = word;
+                    self.at += 1;
+                    skipped = true;
+                }
+                if skipped {
+                    continue;
+                }
+            }
+
             if !self.can_step() {
                 self.at = to;
                 break;

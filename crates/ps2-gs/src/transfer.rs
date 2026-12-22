@@ -6,8 +6,8 @@
 
 use crate::regs::TransferState;
 use crate::vram::{
-    Psm, read_pixel_raw, write_ct4_32, write_ct4_hex, write_ct8_16, write_ct8_oct, write_ct16_quad,
-    write_ct32_pair, write_pixel_raw,
+    Psm, read_pixel_raw, write_ct4_hex, write_ct8_oct, write_ct16_quad, write_ct32_pair,
+    write_pixel_raw,
 };
 
 /// Starts a transfer when `TRXDIR` (`53h`) is written (ps2tek, "GS
@@ -31,9 +31,9 @@ pub fn start_transfer(vram: &mut [u8], tr: &mut TransferState, dir: u8) {
 
 /// Writes a slice of 128-bit GIF `IMAGE`-mode quadwords (`lo` then `hi`) into
 /// VRAM for an active host-to-local transfer (`TRXDIR == 0`), hoisting register
-/// decoding out of the inner loop.
+/// decoding and per-scanline swizzle math out of the inner loop.
 pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u128]) {
-    if tr.trxdir != 0 || qwords.is_empty() {
+    if tr.trxdir != 0 || qwords.is_empty() || vram.len() < crate::vram::VRAM_LEN {
         return;
     }
     let (w, h) = tr.size();
@@ -45,26 +45,73 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
     let dbw = tr.dbw();
     let dpsm = tr.dpsm();
     let (dsax, dsay) = tr.dst_pos();
+    let bw_b = if dbw == 0 { 1 } else { dbw };
+    let base_words = (dbp as usize) * 64;
 
     match dpsm {
         Psm::Ct32 | Psm::Z32 => {
-            for &qw in qwords {
-                if tr.trxdir != 0 {
-                    break;
-                }
-                let lo = qw as u64;
-                let hi = (qw >> 64) as u64;
-                let tx = u32::from(tr.tx);
+            let is_z = matches!(dpsm, Psm::Z32);
+            let mut i = 0usize;
+            while i < qwords.len() && tr.trxdir == 0 {
+                let mut tx = u32::from(tr.tx);
                 let ty = u32::from(tr.ty);
                 let x0 = (dsax + tx) & 0x7FF;
                 if tx + 4 <= w && (x0 & 1) == 0 {
                     let y = (dsay + ty) & 0x7FF;
-                    write_ct32_pair(vram, dbp, dbw, dpsm, x0, y, lo);
-                    write_ct32_pair(vram, dbp, dbw, dpsm, (x0 + 2) & 0x7FF, y, hi);
-                    advance_cursor_n(tr, 4, w, h);
+                    let row_qws = ((w - tx) / 4) as usize;
+                    let n = row_qws.min(qwords.len() - i);
+                    let page_y = ((y >> 5) * bw_b) as usize;
+                    let by = ((y & 31) >> 3) as usize;
+                    let ly = (y & 7) as usize;
+                    let col_off = (ly >> 1) << 4;
+                    let col_row = ly & 1;
+                    for &qw in &qwords[i..i + n] {
+                        let lo = qw as u64;
+                        let hi = (qw >> 64) as u64;
+                        let cur_x0 = (dsax + tx) & 0x7FF;
+                        let cur_x2 = (cur_x0 + 2) & 0x7FF;
+                        // Write pair 0 (`cur_x0`, `cur_x0 + 1`).
+                        let p0 = page_y + (cur_x0 >> 6) as usize;
+                        let b0_raw = crate::vram::block_32(by, ((cur_x0 & 63) >> 3) as usize);
+                        let b0 = if is_z { b0_raw ^ 24 } else { b0_raw };
+                        let w0 = (base_words
+                            + p0 * 2048
+                            + b0 * 64
+                            + col_off
+                            + crate::vram::col_32(col_row, (cur_x0 & 7) as usize))
+                            & (crate::vram::VRAM_WORDS - 1);
+                        let o0 = w0 * 4;
+                        vram[o0..o0 + 8].copy_from_slice(&lo.to_le_bytes());
+                        // Write pair 1 (`cur_x2`, `cur_x2 + 1`).
+                        let p1 = page_y + (cur_x2 >> 6) as usize;
+                        let b1_raw = crate::vram::block_32(by, ((cur_x2 & 63) >> 3) as usize);
+                        let b1 = if is_z { b1_raw ^ 24 } else { b1_raw };
+                        let w1 = (base_words
+                            + p1 * 2048
+                            + b1 * 64
+                            + col_off
+                            + crate::vram::col_32(col_row, (cur_x2 & 7) as usize))
+                            & (crate::vram::VRAM_WORDS - 1);
+                        let o1 = w1 * 4;
+                        vram[o1..o1 + 8].copy_from_slice(&hi.to_le_bytes());
+                        tx += 4;
+                    }
+                    i += n;
+                    if tx >= w {
+                        tr.tx = 0;
+                        let next_y = ty + 1;
+                        tr.ty = next_y as u16;
+                        if next_y >= h {
+                            tr.trxdir = 3;
+                        }
+                    } else {
+                        tr.tx = tx as u16;
+                    }
                 } else {
-                    write_hwreg(vram, tr, lo);
-                    write_hwreg(vram, tr, hi);
+                    let qw = qwords[i];
+                    write_hwreg(vram, tr, qw as u64);
+                    write_hwreg(vram, tr, (qw >> 64) as u64);
+                    i += 1;
                 }
             }
         }
@@ -90,52 +137,159 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
             }
         }
         Psm::Ct8 => {
-            for &qw in qwords {
-                if tr.trxdir != 0 {
-                    break;
-                }
-                let lo = qw as u64;
-                let hi = (qw >> 64) as u64;
-                let tx = u32::from(tr.tx);
+            let ppr = (bw_b >> 1).max(1) as usize;
+            let mut i = 0usize;
+            while i < qwords.len() && tr.trxdir == 0 {
+                let mut tx = u32::from(tr.tx);
                 let ty = u32::from(tr.ty);
                 let x0 = (dsax + tx) & 0x7FF;
                 if tx + 16 <= w && (x0 & 15) == 0 {
                     let y = (dsay + ty) & 0x7FF;
-                    write_ct8_16(vram, dbp, dbw, x0, y, lo, hi);
-                    advance_cursor_n(tr, 16, w, h);
-                } else if tx + 16 <= w && (x0 & 7) == 0 {
-                    let y = (dsay + ty) & 0x7FF;
-                    write_ct8_oct(vram, dbp, dbw, x0, y, lo);
-                    write_ct8_oct(vram, dbp, dbw, (x0 + 8) & 0x7FF, y, hi);
-                    advance_cursor_n(tr, 16, w, h);
+                    let row_qws = ((w - tx) / 16) as usize;
+                    let n = row_qws.min(qwords.len() - i);
+                    let page_y = ((y >> 6) as usize) * ppr;
+                    let by = ((y & 63) >> 4) as usize;
+                    let ly = (y & 15) as usize;
+                    let col = ly >> 2;
+                    let cy = ly & 3;
+                    let xor = ((col ^ (cy >> 1)) & 1) << 2;
+                    let sub0 = cy >> 1;
+                    let sub1 = 2 | sub0;
+                    let col_off = col << 4;
+                    let row_idx = cy & 1;
+                    let mut x = x0;
+                    for &qw in &qwords[i..i + n] {
+                        let page = page_y + (x >> 7) as usize;
+                        let block = crate::vram::block_32(by, ((x & 127) >> 4) as usize);
+                        let base_col = base_words + page * 2048 + block * 64 + col_off;
+                        let b0 = (qw as u64).to_le_bytes();
+                        let b1 = ((qw >> 64) as u64).to_le_bytes();
+                        for lane in 0..8usize {
+                            let w_idx = (base_col + crate::vram::col_32(row_idx, lane ^ xor))
+                                & (crate::vram::VRAM_WORDS - 1);
+                            let off = w_idx * 4;
+                            vram[off + sub0] = b0[lane];
+                            vram[off + sub1] = b1[lane];
+                        }
+                        tx += 16;
+                        x = (x + 16) & 0x7FF;
+                    }
+                    i += n;
+                    if tx >= w {
+                        tr.tx = 0;
+                        let next_y = ty + 1;
+                        tr.ty = next_y as u16;
+                        if next_y >= h {
+                            tr.trxdir = 3;
+                        }
+                    } else {
+                        tr.tx = tx as u16;
+                    }
                 } else {
-                    write_hwreg(vram, tr, lo);
-                    write_hwreg(vram, tr, hi);
+                    let qw = qwords[i];
+                    let lo = qw as u64;
+                    let hi = (qw >> 64) as u64;
+                    if tx + 16 <= w && (x0 & 7) == 0 {
+                        let y = (dsay + ty) & 0x7FF;
+                        write_ct8_oct(vram, dbp, dbw, x0, y, lo);
+                        write_ct8_oct(vram, dbp, dbw, (x0 + 8) & 0x7FF, y, hi);
+                        advance_cursor_n(tr, 16, w, h);
+                    } else {
+                        write_hwreg(vram, tr, lo);
+                        write_hwreg(vram, tr, hi);
+                    }
+                    i += 1;
                 }
             }
         }
         Psm::Ct4 => {
-            for &qw in qwords {
-                if tr.trxdir != 0 {
-                    break;
-                }
-                let lo = qw as u64;
-                let hi = (qw >> 64) as u64;
-                let tx = u32::from(tr.tx);
+            let ppr = (bw_b >> 1).max(1) as usize;
+            let mut i = 0usize;
+            while i < qwords.len() && tr.trxdir == 0 {
+                let mut tx = u32::from(tr.tx);
                 let ty = u32::from(tr.ty);
                 let x0 = (dsax + tx) & 0x7FF;
                 if tx + 32 <= w && (x0 & 31) == 0 {
                     let y = (dsay + ty) & 0x7FF;
-                    write_ct4_32(vram, dbp, dbw, x0, y, lo, hi);
-                    advance_cursor_n(tr, 32, w, h);
-                } else if tx + 32 <= w && (x0 & 15) == 0 {
-                    let y = (dsay + ty) & 0x7FF;
-                    write_ct4_hex(vram, dbp, dbw, x0, y, lo);
-                    write_ct4_hex(vram, dbp, dbw, (x0 + 16) & 0x7FF, y, hi);
-                    advance_cursor_n(tr, 32, w, h);
+                    let row_qws = ((w - tx) / 32) as usize;
+                    let n = row_qws.min(qwords.len() - i);
+                    let page_y = ((y >> 7) as usize) * ppr;
+                    let by = ((y & 127) >> 4) as usize;
+                    let ly = (y & 15) as usize;
+                    let col = ly >> 2;
+                    let cy = ly & 3;
+                    let xor = ((col ^ (cy >> 1)) & 1) << 2;
+                    let col_off = col << 4;
+                    let row_idx = cy & 1;
+                    let hi_nib = (cy >> 1) != 0;
+                    let mut x = x0;
+                    for &qw in &qwords[i..i + n] {
+                        let page = page_y + (x >> 7) as usize;
+                        let block = crate::vram::block_16(by, ((x & 127) >> 5) as usize);
+                        let base_col = base_words + page * 2048 + block * 64 + col_off;
+                        let lo = qw as u64;
+                        let hi = (qw >> 64) as u64;
+                        let w0 = lo as u32;
+                        let w1 = (lo >> 32) as u32;
+                        let w2 = hi as u32;
+                        let w3 = (hi >> 32) as u32;
+                        if hi_nib {
+                            for lane in 0..8usize {
+                                let w_idx = (base_col + crate::vram::col_32(row_idx, lane ^ xor))
+                                    & (crate::vram::VRAM_WORDS - 1);
+                                let off = w_idx * 4;
+                                let sh = lane * 4;
+                                vram[off] = (vram[off] & 0x0F) | ((((w0 >> sh) & 0x0F) as u8) << 4);
+                                vram[off + 1] =
+                                    (vram[off + 1] & 0x0F) | ((((w1 >> sh) & 0x0F) as u8) << 4);
+                                vram[off + 2] =
+                                    (vram[off + 2] & 0x0F) | ((((w2 >> sh) & 0x0F) as u8) << 4);
+                                vram[off + 3] =
+                                    (vram[off + 3] & 0x0F) | ((((w3 >> sh) & 0x0F) as u8) << 4);
+                            }
+                        } else {
+                            for lane in 0..8usize {
+                                let w_idx = (base_col + crate::vram::col_32(row_idx, lane ^ xor))
+                                    & (crate::vram::VRAM_WORDS - 1);
+                                let off = w_idx * 4;
+                                let sh = lane * 4;
+                                vram[off] = (vram[off] & 0xF0) | (((w0 >> sh) & 0x0F) as u8);
+                                vram[off + 1] =
+                                    (vram[off + 1] & 0xF0) | (((w1 >> sh) & 0x0F) as u8);
+                                vram[off + 2] =
+                                    (vram[off + 2] & 0xF0) | (((w2 >> sh) & 0x0F) as u8);
+                                vram[off + 3] =
+                                    (vram[off + 3] & 0xF0) | (((w3 >> sh) & 0x0F) as u8);
+                            }
+                        }
+                        tx += 32;
+                        x = (x + 32) & 0x7FF;
+                    }
+                    i += n;
+                    if tx >= w {
+                        tr.tx = 0;
+                        let next_y = ty + 1;
+                        tr.ty = next_y as u16;
+                        if next_y >= h {
+                            tr.trxdir = 3;
+                        }
+                    } else {
+                        tr.tx = tx as u16;
+                    }
                 } else {
-                    write_hwreg(vram, tr, lo);
-                    write_hwreg(vram, tr, hi);
+                    let qw = qwords[i];
+                    let lo = qw as u64;
+                    let hi = (qw >> 64) as u64;
+                    if tx + 32 <= w && (x0 & 15) == 0 {
+                        let y = (dsay + ty) & 0x7FF;
+                        write_ct4_hex(vram, dbp, dbw, x0, y, lo);
+                        write_ct4_hex(vram, dbp, dbw, (x0 + 16) & 0x7FF, y, hi);
+                        advance_cursor_n(tr, 32, w, h);
+                    } else {
+                        write_hwreg(vram, tr, lo);
+                        write_hwreg(vram, tr, hi);
+                    }
+                    i += 1;
                 }
             }
         }

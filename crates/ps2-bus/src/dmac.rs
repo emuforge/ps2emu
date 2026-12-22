@@ -951,7 +951,6 @@ fn step_data(
         _ => BATCH_QWORDS as u64,
     };
     let mut batch = limit.min(max_batch) as usize;
-    let mut buf = [0u128; BATCH_QWORDS];
     let mfifo_wrap = channels[idx].mfifo_packet;
 
     if mfifo_wrap {
@@ -971,41 +970,51 @@ fn step_data(
         batch = avail;
     }
 
-    if dir == Direction::ToPeer {
-        let addr = channels[idx].madr;
-        let byte_len = batch * 16;
-        if !mfifo_wrap
-            && (addr & 0x8000_0000) == 0
-            && (addr as usize).checked_add(byte_len).is_some_and(|end| end <= ram.len())
-        {
-            let base = (addr as usize) & !0xF;
-            let src = &ram[base..base + byte_len];
-            for (i, slot) in buf[..batch].iter_mut().enumerate() {
-                let off = i * 16;
-                let bytes: [u8; 16] = src[off..off + 16].try_into().unwrap_or([0; 16]);
-                *slot = u128::from_le_bytes(bytes);
-            }
-        } else {
-            let mut cur = addr;
-            for slot in &mut buf[..batch] {
-                *slot = read_dma_qword(ram, scratchpad, cur);
-                cur = advance_addr(dmac, cur, 16, mfifo_wrap);
+    let mut run_transfer = |buf_slice: &mut [u128]| -> usize {
+        if dir == Direction::ToPeer {
+            let addr = channels[idx].madr;
+            let byte_len = batch * 16;
+            if !mfifo_wrap
+                && (addr & 0x8000_0000) == 0
+                && (addr as usize).checked_add(byte_len).is_some_and(|end| end <= ram.len())
+            {
+                let base = (addr as usize) & !0xF;
+                let src = &ram[base..base + byte_len];
+                for (i, slot) in buf_slice.iter_mut().enumerate() {
+                    let off = i * 16;
+                    let bytes: [u8; 16] = src[off..off + 16].try_into().unwrap_or([0; 16]);
+                    *slot = u128::from_le_bytes(bytes);
+                }
+            } else {
+                let mut cur = addr;
+                for slot in buf_slice.iter_mut() {
+                    *slot = read_dma_qword(ram, scratchpad, cur);
+                    cur = advance_addr(dmac, cur, 16, mfifo_wrap);
+                }
             }
         }
-    }
 
-    let moved = peers.transfer_qwords(ch, dir, &mut buf[..batch], now).unwrap_or(0).min(batch);
+        let moved = peers.transfer_qwords(ch, dir, buf_slice, now).unwrap_or(0).min(batch);
+        if moved > 0 && dir == Direction::FromPeer {
+            let mut addr = channels[idx].madr;
+            for &q in &buf_slice[..moved] {
+                write_dma_qword(ram, scratchpad, dirty_pages, addr, q);
+                addr = advance_addr(dmac, addr, 16, mfifo_wrap);
+            }
+        }
+        moved
+    };
+
+    let moved = if batch <= 16 {
+        let mut small_buf = [0u128; 16];
+        run_transfer(&mut small_buf[..batch])
+    } else {
+        let mut large_buf = [0u128; BATCH_QWORDS];
+        run_transfer(&mut large_buf[..batch])
+    };
     if moved == 0 {
         channels[idx].waiting_dreq = true;
         return 0;
-    }
-
-    if dir == Direction::FromPeer {
-        let mut addr = channels[idx].madr;
-        for &q in &buf[..moved] {
-            write_dma_qword(ram, scratchpad, dirty_pages, addr, q);
-            addr = advance_addr(dmac, addr, 16, mfifo_wrap);
-        }
     }
 
     if !mfifo_wrap && !(is_interleave && tqwc > 0) {

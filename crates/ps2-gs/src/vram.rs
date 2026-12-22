@@ -276,6 +276,21 @@ const BLOCK_16S: [[u8; 4]; 8] = [
 /// Hardware 8x2 32-bit word index table inside one 16-word (64-byte) column.
 const COL_32: [[u8; 8]; 2] = [[0, 1, 4, 5, 8, 9, 12, 13], [2, 3, 6, 7, 10, 11, 14, 15]];
 
+#[inline(always)]
+pub(crate) const fn block_32(by: usize, bx: usize) -> usize {
+    BLOCK_32[by][bx] as usize
+}
+
+#[inline(always)]
+pub(crate) const fn block_16(by: usize, bx: usize) -> usize {
+    BLOCK_16[by][bx] as usize
+}
+
+#[inline(always)]
+pub(crate) const fn col_32(row: usize, x: usize) -> usize {
+    COL_32[row][x] as usize
+}
+
 /// Fast VRAM 32-bit word address for `PSMCT32` / `PSMCT24` / `PSMT8H` / `PSMT4HL` / `PSMT4HH`.
 #[inline(always)]
 #[must_use]
