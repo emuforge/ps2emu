@@ -4114,7 +4114,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.li32(reg::T7, 0x3030_3030);
     b.asm.lw(reg::T1, reg::S0, 16); // arglen
     b.asm.addiu(reg::T2, reg::S0, 24); // arg cursor
-    b.asm.addiu(reg::T1, reg::T1, -8); // need at least 8 bytes ("IOPRPddd")
+    b.asm.addiu(reg::T1, reg::T1, -6); // need at least 6 bytes ("IOPRPd")
     let rp_done = b.asm.new_label();
     let rp_loop = b.asm.here();
     b.asm.bltz(reg::T1, rp_done);
@@ -4128,17 +4128,29 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
         b.asm.bne(reg::T3, reg::T4, rp_next);
         b.asm.nop();
     }
-    // Load the 3 version digits at +5, +6, +7 and pack [d0, d1, d2, '0'].
-    b.asm.lbu(reg::T3, reg::T2, 5);
-    b.asm.lbu(reg::T4, reg::T2, 6);
-    b.asm.lbu(reg::T5, reg::T2, 7);
+    // Extract 1..=4 ASCII digits immediately after "IOPRP", right-padding with
+    // '0' (so "IOPRP23.IMG" -> "2300", "IOPRP250.IMG" -> "2500", "IOPRP.IMG" -> "0000").
+    b.asm.addiu(reg::T5, reg::T2, 5); // digit cursor
+    b.asm.mov(reg::T6, reg::ZERO); // shift = 0, 8, 16, 24
+    let rp_dig_loop = b.asm.here();
+    b.asm.lbu(reg::T3, reg::T5, 0);
     b.asm.nop();
-    b.asm.sll(reg::T4, reg::T4, 8);
-    b.asm.sll(reg::T5, reg::T5, 16);
-    b.asm.li32(reg::T6, (b'0' as u32) << 24);
-    b.asm.or(reg::T7, reg::T3, reg::T4);
-    b.asm.or(reg::T7, reg::T7, reg::T5);
-    b.asm.or(reg::T7, reg::T7, reg::T6);
+    b.asm.addiu(reg::T4, reg::T3, -(b'0' as i16));
+    b.asm.sltiu(reg::T4, reg::T4, 10);
+    b.asm.beq(reg::T4, reg::ZERO, rp_done);
+    b.asm.nop();
+    // Clear byte lane at shift T6 in T7 and insert digit T3.
+    b.asm.addiu(reg::T4, reg::ZERO, 0xFF);
+    b.asm.sllv(reg::T4, reg::T4, reg::T6);
+    b.asm.nor(reg::T4, reg::T4, reg::ZERO);
+    b.asm.and(reg::T7, reg::T7, reg::T4);
+    b.asm.sllv(reg::T3, reg::T3, reg::T6);
+    b.asm.or(reg::T7, reg::T7, reg::T3);
+    b.asm.addiu(reg::T5, reg::T5, 1);
+    b.asm.addiu(reg::T6, reg::T6, 8);
+    b.asm.sltiu(reg::T4, reg::T6, 32);
+    b.asm.bne(reg::T4, reg::ZERO, rp_dig_loop);
+    b.asm.nop();
     b.asm.beq(reg::ZERO, reg::ZERO, rp_done);
     b.asm.nop();
     b.asm.bind(rp_next);
@@ -5275,6 +5287,114 @@ pub fn build_udnl_irx() -> Vec<u8> {
     b.asm.sw(reg::ZERO, reg::T3, 12);
     b.asm.addiu(reg::T2, reg::T2, 1);
     b.asm.sw(reg::T2, reg::ZERO, STATE_UDNL_IMG_COUNT);
+
+    // If `STATE_REBOOT_RP_VER` is still default `"0000"` (filename lacked version
+    // digits, e.g. `IOPRP.IMG`), infer the SDK version from `FILEIO`'s `EXTINFO`
+    // version record (ps2tek, "BIOS ROM Directory", type 0x02).
+    b.asm.lw(reg::T2, reg::ZERO, STATE_REBOOT_RP_VER);
+    b.asm.li32(reg::T3, 0x3030_3030);
+    b.asm.bne(reg::T2, reg::T3, tok_loop);
+    b.asm.nop();
+    // Walk ROMDIR entries from `T0` tracking `T4 = file_off`, `T5 = ext_off`,
+    // `T6 = extinfo_file_off`, `T7 = fileio_ext_off` (-1 = not found).
+    b.asm.mov(reg::T2, reg::T0);
+    b.asm.mov(reg::T4, reg::ZERO);
+    b.asm.mov(reg::T5, reg::ZERO);
+    b.asm.mov(reg::T6, reg::ZERO);
+    b.asm.addiu(reg::T7, reg::ZERO, -1);
+    let ext_scan = b.asm.here();
+    let ext_scan_done = b.asm.new_label();
+    b.asm.lbu(reg::T3, reg::T2, 0);
+    b.asm.nop();
+    b.asm.beq(reg::T3, reg::ZERO, ext_scan_done);
+    b.asm.nop();
+    // Check `"EXTINFO\0"` (`"EXTI"` + `"NFO\0"`).
+    let chk_fileio = b.asm.new_label();
+    b.asm.lw(reg::T8, reg::T2, 0);
+    b.asm.lw(reg::T9, reg::T2, 4);
+    b.asm.li32(reg::T3, u32::from_le_bytes(*b"EXTI"));
+    b.asm.bne(reg::T8, reg::T3, chk_fileio);
+    b.asm.nop();
+    b.asm.li32(reg::T3, u32::from_le_bytes(*b"NFO\0"));
+    b.asm.bne(reg::T9, reg::T3, chk_fileio);
+    b.asm.nop();
+    b.asm.mov(reg::T6, reg::T4);
+    b.asm.bind(chk_fileio);
+    // Check `"FILEIO\0\0"` (`"FILE"` + `"IO\0\0"`).
+    let ext_advance = b.asm.new_label();
+    b.asm.li32(reg::T3, u32::from_le_bytes(*b"FILE"));
+    b.asm.bne(reg::T8, reg::T3, ext_advance);
+    b.asm.nop();
+    b.asm.li32(reg::T3, u32::from_le_bytes(*b"IO\0\0"));
+    b.asm.bne(reg::T9, reg::T3, ext_advance);
+    b.asm.nop();
+    b.asm.mov(reg::T7, reg::T5);
+    b.asm.bind(ext_advance);
+    b.asm.lhu(reg::T8, reg::T2, 10); // ext_size
+    b.asm.lw(reg::T9, reg::T2, 12); // file_size
+    b.asm.nop();
+    b.asm.addu(reg::T5, reg::T5, reg::T8);
+    b.asm.addiu(reg::T9, reg::T9, 15);
+    b.asm.li32(reg::T3, !15u32);
+    b.asm.and(reg::T9, reg::T9, reg::T3);
+    b.asm.addu(reg::T4, reg::T4, reg::T9);
+    b.asm.addiu(reg::T2, reg::T2, 16);
+    b.asm.beq(reg::ZERO, reg::ZERO, ext_scan);
+    b.asm.nop();
+
+    b.asm.bind(ext_scan_done);
+    b.asm.beq(reg::T6, reg::ZERO, tok_loop);
+    b.asm.nop();
+    b.asm.bltz(reg::T7, tok_loop);
+    b.asm.nop();
+    // Walk up to 64 bytes of `FILEIO`'s EXTINFO TLV records for tag 0x02 (version).
+    b.asm.addu(reg::T2, reg::S1, reg::T6);
+    b.asm.addu(reg::T2, reg::T2, reg::T7);
+    b.asm.addiu(reg::T4, reg::T2, 64);
+    let tlv_loop = b.asm.here();
+    let tlv_ver_found = b.asm.new_label();
+    b.asm.sltu(reg::T3, reg::T2, reg::T4);
+    b.asm.beq(reg::T3, reg::ZERO, tok_loop);
+    b.asm.nop();
+    b.asm.lhu(reg::T8, reg::T2, 0); // value (version u16 for tag 0x02)
+    b.asm.lbu(reg::T9, reg::T2, 2); // extra data length
+    b.asm.lbu(reg::T3, reg::T2, 3); // tag
+    b.asm.nop();
+    b.asm.addiu(reg::T5, reg::ZERO, 2);
+    b.asm.beq(reg::T3, reg::T5, tlv_ver_found);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::T2, 4);
+    b.asm.addu(reg::T2, reg::T2, reg::T9);
+    b.asm.beq(reg::ZERO, reg::ZERO, tlv_loop);
+    b.asm.nop();
+
+    b.asm.bind(tlv_ver_found);
+    // Map `FILEIO` EXTINFO version (`u16` major.minor) to ASCII SDK version word:
+    // >= 0x0212 -> "3000", >= 0x020E -> "2500", >= 0x020A -> "2300", else "2000".
+    let ver_set = b.asm.new_label();
+    let ver_chk25 = b.asm.new_label();
+    let ver_chk23 = b.asm.new_label();
+    b.asm.sltiu(reg::T3, reg::T8, 0x0212);
+    b.asm.bne(reg::T3, reg::ZERO, ver_chk25);
+    b.asm.nop();
+    b.asm.li32(reg::T5, u32::from_le_bytes(*b"3000"));
+    b.asm.beq(reg::ZERO, reg::ZERO, ver_set);
+    b.asm.nop();
+    b.asm.bind(ver_chk25);
+    b.asm.sltiu(reg::T3, reg::T8, 0x020E);
+    b.asm.bne(reg::T3, reg::ZERO, ver_chk23);
+    b.asm.nop();
+    b.asm.li32(reg::T5, u32::from_le_bytes(*b"2500"));
+    b.asm.beq(reg::ZERO, reg::ZERO, ver_set);
+    b.asm.nop();
+    b.asm.bind(ver_chk23);
+    b.asm.sltiu(reg::T3, reg::T8, 0x020A);
+    b.asm.li32(reg::T5, u32::from_le_bytes(*b"2300"));
+    b.asm.beq(reg::T3, reg::ZERO, ver_set);
+    b.asm.nop();
+    b.asm.li32(reg::T5, u32::from_le_bytes(*b"2000"));
+    b.asm.bind(ver_set);
+    b.asm.sw(reg::T5, reg::ZERO, STATE_REBOOT_RP_VER);
     b.asm.beq(reg::ZERO, reg::ZERO, tok_loop);
     b.asm.nop();
 
@@ -5427,9 +5547,10 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.nop();
 
     // fno == 3: write(fd, ee_ptr, size, mis, mis_data[16])
+    let fio_chk_init = b.asm.new_label();
     b.asm.bind(fio_chk_write);
     b.asm.addiu(reg::T0, reg::ZERO, 3);
-    b.asm.bne(reg::A0, reg::T0, fio_unknown);
+    b.asm.bne(reg::A0, reg::T0, fio_chk_init);
     b.asm.nop();
 
     b.asm.lw(reg::S1, reg::S0, 0); // fd
@@ -5545,6 +5666,24 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.sw(reg::ZERO, reg::S0, 4);
     b.asm.sw(reg::ZERO, reg::S0, 8);
     b.asm.sw(reg::ZERO, reg::S0, 12);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
+    b.asm.nop();
+
+    // fno == 0xFF: FIO_F_INIT / version handshake; return 4-byte ASCII IOPRP
+    // version word in `buf[0]` (and zero `buf[4]` for 8-byte SDK 3.0+ replies).
+    b.asm.bind(fio_chk_init);
+    b.asm.addiu(reg::T0, reg::ZERO, 0xFF);
+    b.asm.bne(reg::A0, reg::T0, fio_unknown);
+    b.asm.nop();
+    b.asm.lw(reg::T1, reg::ZERO, STATE_IOP_RP_VERSION);
+    b.asm.nop();
+    let fio_have_ver = b.asm.new_label();
+    b.asm.bne(reg::T1, reg::ZERO, fio_have_ver);
+    b.asm.nop();
+    b.asm.li32(reg::T1, 0x3030_3030);
+    b.asm.bind(fio_have_ver);
+    b.asm.sw(reg::T1, reg::S0, 0);
+    b.asm.sw(reg::ZERO, reg::S0, 4);
     b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
     b.asm.nop();
 

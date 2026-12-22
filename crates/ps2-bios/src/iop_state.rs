@@ -161,6 +161,10 @@ pub const STATE_TH_READY_SEQ: i16 = 0x0CA0;
 pub const STATE_PAD_STATE_PTR: i16 = 0x0CA4;
 /// `MCMAN` `SYSMEM`-allocated 16 KB workspace pointer (`0x0CA8`).
 pub const STATE_MC_STATE_PTR: i16 = 0x0CA8;
+/// `CDVDFSV` active `sceCdStream` logical sector number (`0x0CAC`).
+pub const STATE_CDVD_STREAM_LSN: i16 = 0x0CAC;
+/// `FILEIO` EE interrupt-completion data struct pointer registered by `fno = 0xFF` (`0x0CB0`).
+pub const STATE_FIO_INTR_DATA: i16 = 0x0CB0;
 
 /// 4 KB read-only host-observable IOP `IOMAN` TTY ring buffer (`0x0000_1000..0x0000_1FFF`).
 pub const IOP_TTY_RING_ADDR: u32 = 0x0000_1000;

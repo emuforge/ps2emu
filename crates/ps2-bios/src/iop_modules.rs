@@ -19,7 +19,7 @@ pub use crate::iop_mc::{build_mcman_irx, build_mcserv_irx};
 use crate::iop_state::{
     IOP_CDVD_BASE, IOP_CDVD_SECTOR_BUF, IOP_DMA_DICR, IOP_DMA_DICR2, IOP_DMA_DMACEN,
     IOP_DMA_DMACINTEN, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE, IOP_DMA_LO_BASE, IOP_DMA_SIF0,
-    IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_PAD_STATE_PTR,
+    IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_CDVD_STREAM_LSN, STATE_PAD_STATE_PTR,
 };
 use crate::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD,
@@ -28,8 +28,8 @@ use crate::irx::{
 };
 use crate::mips::reg;
 use crate::sif_rpc::{
-    SID_CDVDFSV_DISKREADY, SID_CDVDFSV_INIT, SID_CDVDFSV_NCMD, SID_CDVDFSV_SCMD,
-    SID_CDVDFSV_SEARCH, SID_PADMAN_0, SID_PADMAN_1, SID_SDRDRV,
+    SID_CDVDFSV_DISKREADY, SID_CDVDFSV_DISKREADY_V2, SID_CDVDFSV_INIT, SID_CDVDFSV_NCMD,
+    SID_CDVDFSV_SCMD, SID_CDVDFSV_SEARCH, SID_PADMAN_0, SID_PADMAN_1, SID_SDRDRV,
 };
 
 /// Builds the `rom0:SIO2MAN` relocatable ELF32 IRX (`ps2tek`, "BIOS IOP
@@ -2155,14 +2155,14 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let imp_cd_status = cd_stubs[9];
     let imp_cd_scmd = cd_stubs[10];
 
-    // 00h _start: allocate 3200 B (5 x 640 B slots: 128 B struct + 512 B RPC
-    // buffer each so 292-byte CdSearchFile packets fit cleanly) and register all 5 servers.
+    // 00h _start: allocate 3840 B (6 x 640 B slots: 128 B struct + 512 B RPC
+    // buffer each so 292-byte CdSearchFile packets fit cleanly) and register all 6 servers.
     b.asm.bind(lbl_start);
     b.asm.addiu(reg::SP, reg::SP, -40);
     b.asm.sw(reg::S0, reg::SP, 32);
     b.asm.sw(reg::RA, reg::SP, 36);
     b.asm.mov(reg::A0, reg::ZERO);
-    b.asm.addiu(reg::A1, reg::ZERO, 3200);
+    b.asm.addiu(reg::A1, reg::ZERO, 3840);
     b.asm.mov(reg::A2, reg::ZERO);
     b.jal_reloc(imp_alloc);
     b.asm.nop();
@@ -2177,6 +2177,7 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
         (SID_CDVDFSV_NCMD, lbl_rpc_ncmd),
         (SID_CDVDFSV_SEARCH, lbl_rpc_search),
         (SID_CDVDFSV_DISKREADY, lbl_rpc_ready),
+        (SID_CDVDFSV_DISKREADY_V2, lbl_rpc_ready),
     ]
     .into_iter()
     .enumerate()
@@ -2332,18 +2333,20 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
 
     // 80000595h CdNCmd RPC: dispatches `fno = 0x01` (`sceCdRead` -> CDVDMAN
     // 06h -> SIFMAN 07h DMA to EE RAM), `0x05` (`sceCdSeek`), `0x06` (`Standby`),
-    // `0x07` (`Stop`), and other N-commands.
+    // `0x07` (`Stop`), `0x09` (`sceCdStream`), and other N-commands.
     b.asm.bind(lbl_rpc_ncmd);
     b.asm.addiu(reg::SP, reg::SP, -48);
     b.asm.sw(reg::S0, reg::SP, 16);
     b.asm.sw(reg::S1, reg::SP, 20);
     b.asm.sw(reg::S2, reg::SP, 24);
     b.asm.sw(reg::S3, reg::SP, 28);
-    b.asm.sw(reg::RA, reg::SP, 32);
+    b.asm.sw(reg::S4, reg::SP, 32);
+    b.asm.sw(reg::RA, reg::SP, 36);
     b.asm.mov(reg::S0, reg::A1); // buf
     let ncmd_try_05 = b.asm.new_label();
     let ncmd_try_06 = b.asm.new_label();
     let ncmd_try_07 = b.asm.new_label();
+    let ncmd_try_09 = b.asm.new_label();
     let ncmd_ok1 = b.asm.new_label();
     let ncmd_ret = b.asm.new_label();
 
@@ -2412,12 +2415,116 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     // fno = 0x07: sceCdStop + sync.
     b.asm.bind(ncmd_try_07);
     b.asm.addiu(reg::T0, reg::ZERO, 0x07);
-    b.asm.bne(reg::A0, reg::T0, ncmd_ok1);
+    b.asm.bne(reg::A0, reg::T0, ncmd_try_09);
     b.asm.nop();
     b.jal_reloc(imp_cd_stop);
     b.asm.nop();
     b.asm.mov(reg::A0, reg::ZERO);
     b.jal_reloc(imp_cd_sync);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, ncmd_ok1);
+    b.asm.nop();
+
+    // fno = 0x09: sceCdStream `{ p0 (+0), p1 (+4), p2 (+8), cmd (+12), p4 (+16) }`.
+    // Observed on `GTA III (USA)`:
+    // - `cmd = 5` (`StInit`): returns `1`.
+    // - `cmd = 1` / `4` / `9` (`StStart` / `StSeek`): sets `STATE_CDVD_STREAM_LSN = p0`, returns `1`.
+    // - `cmd = 2` (`StRead`): `p0 = mode`, `p1 = sectors`, `p2 = ee_buf`; reads
+    //   `sectors` starting at `STATE_CDVD_STREAM_LSN`, DMAs 2048 B/sector to
+    //   `ee_buf`, advances `STATE_CDVD_STREAM_LSN`, returns `sectors` in `buf[0]`.
+    // - `cmd = 6` (`StStat`): returns buffered sector count (`16`).
+    // - `cmd = 3` / `7` / `8` (`StStop` / `StPause` / `StResume`): returns `1`.
+    b.asm.bind(ncmd_try_09);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x09);
+    b.asm.bne(reg::A0, reg::T0, ncmd_ok1);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::S0, 12); // stream subcommand
+    b.asm.nop();
+
+    let st_try_read = b.asm.new_label();
+    let st_try_stat = b.asm.new_label();
+    let st_set_lsn = b.asm.new_label();
+
+    // cmd == 1 (StStart), 4 (StSeek), or 9 (StStart alt): record starting LSN.
+    b.asm.addiu(reg::T1, reg::ZERO, 1);
+    b.asm.beq(reg::T0, reg::T1, st_set_lsn);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::ZERO, 4);
+    b.asm.beq(reg::T0, reg::T1, st_set_lsn);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::ZERO, 9);
+    b.asm.bne(reg::T0, reg::T1, st_try_read);
+    b.asm.nop();
+    b.asm.bind(st_set_lsn);
+    b.asm.lw(reg::T1, reg::S0, 0);
+    b.asm.nop();
+    b.asm.sw(reg::T1, reg::ZERO, STATE_CDVD_STREAM_LSN);
+    b.asm.beq(reg::ZERO, reg::ZERO, ncmd_ok1);
+    b.asm.nop();
+
+    // cmd == 2 (StRead): read `sectors` (`buf[4]`) into `ee_buf` (`buf[8]`).
+    b.asm.bind(st_try_read);
+    b.asm.addiu(reg::T1, reg::ZERO, 2);
+    b.asm.bne(reg::T0, reg::T1, st_try_stat);
+    b.asm.nop();
+    b.asm.lw(reg::S1, reg::ZERO, STATE_CDVD_STREAM_LSN); // lsn
+    b.asm.lw(reg::S2, reg::S0, 4); // sectors
+    b.asm.lw(reg::S3, reg::S0, 8); // ee_buf
+    b.asm.nop();
+    b.asm.mov(reg::S4, reg::S2); // original requested count
+    let st_read_zero = b.asm.new_label();
+    let st_read_done = b.asm.new_label();
+    b.asm.blez(reg::S2, st_read_zero);
+    b.asm.nop();
+    b.asm.beq(reg::S3, reg::ZERO, st_read_zero);
+    b.asm.nop();
+
+    let st_rd_loop = b.asm.here();
+    b.asm.blez(reg::S2, st_read_done);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(imp_cd_read);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.sw(reg::T0, reg::SP, 0);
+    b.asm.sw(reg::S3, reg::SP, 4);
+    b.asm.addiu(reg::T0, reg::ZERO, 2048);
+    b.asm.sw(reg::T0, reg::SP, 8);
+    b.asm.sw(reg::ZERO, reg::SP, 12);
+    b.asm.mov(reg::A0, reg::SP);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+    b.asm.addiu(reg::S1, reg::S1, 1);
+    b.asm.addiu(reg::S2, reg::S2, -1);
+    b.asm.addiu(reg::S3, reg::S3, 2048);
+    b.asm.beq(reg::ZERO, reg::ZERO, st_rd_loop);
+    b.asm.nop();
+
+    b.asm.bind(st_read_done);
+    b.asm.sw(reg::S1, reg::ZERO, STATE_CDVD_STREAM_LSN);
+    b.asm.sw(reg::S4, reg::S0, 0); // sectors read
+    b.asm.sw(reg::ZERO, reg::S0, 4); // SCECdErNO
+    b.asm.beq(reg::ZERO, reg::ZERO, ncmd_ret);
+    b.asm.nop();
+
+    b.asm.bind(st_read_zero);
+    b.asm.sw(reg::ZERO, reg::S0, 0);
+    b.asm.sw(reg::ZERO, reg::S0, 4);
+    b.asm.beq(reg::ZERO, reg::ZERO, ncmd_ret);
+    b.asm.nop();
+
+    // cmd == 6 (StStat): report buffered sectors ready (`16`).
+    b.asm.bind(st_try_stat);
+    b.asm.addiu(reg::T1, reg::ZERO, 6);
+    b.asm.bne(reg::T0, reg::T1, ncmd_ok1);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::ZERO, 16);
+    b.asm.sw(reg::T1, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, ncmd_ret);
     b.asm.nop();
 
     b.asm.bind(ncmd_ok1);
@@ -2430,7 +2537,8 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.lw(reg::S1, reg::SP, 20);
     b.asm.lw(reg::S2, reg::SP, 24);
     b.asm.lw(reg::S3, reg::SP, 28);
-    b.asm.lw(reg::RA, reg::SP, 32);
+    b.asm.lw(reg::S4, reg::SP, 32);
+    b.asm.lw(reg::RA, reg::SP, 36);
     b.asm.addiu(reg::SP, reg::SP, 48);
     b.asm.jr(reg::RA);
     b.asm.nop();
