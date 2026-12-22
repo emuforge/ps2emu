@@ -258,9 +258,38 @@ impl Sio2 {
         self.fifo_out_len = 0;
     }
 
+    /// Computes the total input byte count declared by the active `SEND3` descriptors.
+    fn expected_send3_in_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for desc in self.send3 {
+            let cmd_len = ((desc >> 18) & 0x1FF) as usize;
+            if cmd_len == 0 {
+                break;
+            }
+            total += cmd_len;
+        }
+        total
+    }
+
+    /// Starts a transfer requested by `CTRL.0`: executes immediately if `fifo_in`
+    /// already holds all bytes declared by `SEND3` (PIO or pre-completed DMA),
+    /// otherwise stays armed (`transfer_busy = true, transfer_done_at = NEVER`)
+    /// until `SIO2in` DMA (channel 11) finishes delivering the input frame.
+    fn start_transfer(&mut self) {
+        let expected = self.expected_send3_in_bytes();
+        if expected > 0 && usize::from(self.fifo_in_len) < expected {
+            self.fifo_out_pos = 0;
+            self.fifo_out_len = 0;
+            self.transfer_busy = true;
+            self.transfer_done_at = NEVER;
+            return;
+        }
+        self.execute_send3();
+    }
+
     /// Executes the queued `SEND3` commands against `fifo_in`, populating `fifo_out` and
     /// scheduling the completion interrupt (ps2tek, "SIO2 Registers": "SIO2MAN Program Flow").
-    fn start_transfer(&mut self) {
+    fn execute_send3(&mut self) {
         self.fifo_out_pos = 0;
         self.fifo_out_len = 0;
         let mut in_pos = 0usize;
@@ -518,7 +547,7 @@ impl Sio2 {
     #[inline]
     #[must_use]
     pub fn dma_out_ready(&self) -> bool {
-        !self.transfer_busy && self.fifo_out_pos < self.fifo_out_len
+        !self.transfer_busy && self.fifo_out_len > 0
     }
 }
 
@@ -548,6 +577,9 @@ impl IopDmaPeer for Sio2InDma<'_> {
 
     fn end(&mut self, now: Cycle) {
         self.sio2.catch_up(now);
+        if self.sio2.transfer_busy && self.sio2.transfer_done_at == NEVER {
+            self.sio2.execute_send3();
+        }
     }
 }
 
@@ -559,31 +591,31 @@ pub struct Sio2OutDma<'a> {
 impl IopDmaPeer for Sio2OutDma<'_> {
     fn dreq(&mut self, now: Cycle) -> bool {
         self.sio2.catch_up(now);
-        !self.sio2.transfer_busy && self.sio2.fifo_out_pos < self.sio2.fifo_out_len
+        self.sio2.dma_out_ready()
     }
 
     fn transfer_words(&mut self, dir: Direction, data: &mut [u32], now: Cycle) -> usize {
         self.sio2.catch_up(now);
-        if dir != Direction::FromPeer || self.sio2.transfer_busy {
+        if dir != Direction::FromPeer || !self.sio2.dma_out_ready() {
             return 0;
         }
-        let mut moved = 0usize;
+        // Real `SIO2MAN` arms channel 12 with block-padded byte counts larger than
+        // `fifo_out_len`; `pop_fifo_out()` pads trailing bytes with `0x00` so the
+        // DMA block always completes.
         for slot in data.iter_mut() {
-            if self.sio2.fifo_out_pos >= self.sio2.fifo_out_len {
-                break;
-            }
             let b0 = self.sio2.pop_fifo_out();
             let b1 = self.sio2.pop_fifo_out();
             let b2 = self.sio2.pop_fifo_out();
             let b3 = self.sio2.pop_fifo_out();
             *slot = u32::from_le_bytes([b0, b1, b2, b3]);
-            moved += 1;
         }
-        moved
+        data.len()
     }
 
     fn end(&mut self, now: Cycle) {
         self.sio2.catch_up(now);
+        self.sio2.fifo_out_pos = 0;
+        self.sio2.fifo_out_len = 0;
     }
 }
 
@@ -1034,5 +1066,48 @@ mod tests {
             bad_target.write32(reg::CTRL, 0x01, bad_target.at);
             bad_target.catch_up(bad_target.at + 32);
         }
+    }
+
+    #[test]
+    fn dma_transfer_started_before_sio2in_completes_and_pads_sio2out_block() {
+        let mut sio2 = Sio2::default();
+        sio2.pads[0] = Pad::dualshock2();
+        let mut now = 0;
+
+        // Arm SEND3 for a 5-byte 42h controller poll, then write CTRL.0 before
+        // SIO2in DMA delivers the payload (real Sony SIO2MAN flow).
+        sio2.write32(reg::CTRL, 0x3BC, now);
+        sio2.write32(0, 5 << 18, now);
+        sio2.write32(reg::CTRL, 0x01, now);
+        assert!(sio2.transfer_busy);
+        assert_eq!(sio2.next_event(), NEVER);
+        assert!(!sio2.dma_out_ready());
+
+        // Deliver a 16-byte block-padded SIO2in DMA containing the 5-byte command.
+        let mut in_words = [
+            u32::from_le_bytes([0x01, 0x42, 0x00, 0x00]),
+            u32::from_le_bytes([0x00, 0x00, 0x00, 0x00]),
+            0,
+            0,
+        ];
+        assert_eq!(sio2.dma_in().transfer_words(Direction::ToPeer, &mut in_words, now), 4);
+        sio2.dma_in().end(now);
+        assert_ne!(sio2.next_event(), NEVER);
+
+        now = sio2.next_event();
+        sio2.catch_up(now);
+        assert!(!sio2.transfer_busy);
+        assert_eq!(sio2.read32(reg::RECV1, now).0, RECV1_CONNECTED);
+        assert!(sio2.dma_out_ready());
+
+        // Drain via a 16-byte (4-word) block-padded SIO2out DMA (larger than 5-byte reply).
+        let mut out_words = [0u32; 4];
+        assert_eq!(sio2.dma_out().transfer_words(Direction::FromPeer, &mut out_words, now), 4);
+        sio2.dma_out().end(now);
+        assert!(!sio2.dma_out_ready());
+        let reply = out_words[0].to_le_bytes();
+        assert_eq!(reply[0..3], [0xFF, 0x41, 0x5A]);
+        assert_eq!(reply[3], 0xFF);
+        assert_eq!(out_words[1].to_le_bytes()[0], 0xFF);
     }
 }
