@@ -762,72 +762,7 @@ impl VkContext {
             .depth_compare_op(compare_op);
 
         let write_mask = vk::ColorComponentFlags::from_raw(u32::from(key.color_mask & 0x0F));
-        let blend_att = match key.blend_kind {
-            // 0: opaque
-            0 => vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(false)
-                .color_write_mask(write_mask),
-            // 1: standard src-alpha lerp: Cs*As + Cd*(1-As)
-            1 => vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(write_mask),
-            // 2: additive: Cs*As + Cd
-            2 => vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                .dst_color_blend_factor(vk::BlendFactor::ONE)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(write_mask),
-            // 3: subtractive: Cd - Cs*As
-            3 => vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                .dst_color_blend_factor(vk::BlendFactor::ONE)
-                .color_blend_op(vk::BlendOp::REVERSE_SUBTRACT)
-                .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(write_mask),
-            // 4: constant FIX alpha lerp: Cs*FIX + Cd*(1-FIX)
-            4 => vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
-                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(write_mask),
-            // 5: constant FIX additive: Cs*FIX + Cd
-            5 => vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
-                .dst_color_blend_factor(vk::BlendFactor::ONE)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(write_mask),
-            // 6: dst-alpha lerp: Cs*Ad + Cd*(1-Ad)
-            _ => vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::DST_ALPHA)
-                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_DST_ALPHA)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(write_mask),
-        };
+        let blend_att = build_blend_attachment(key.blend_kind, write_mask);
         let blend_atts = [blend_att];
         let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts);
         let dyn_states = [
@@ -1235,4 +1170,96 @@ impl Drop for VkContext {
             self.instance.destroy_instance(None);
         }
     }
+}
+
+/// Maps `PipelineKey::blend_kind` to a Vulkan color blend attachment state.
+/// Covers all standard PS2 `((A - B) * C) >> 7 + D` blend equations.
+fn build_blend_attachment(
+    blend_kind: u8,
+    write_mask: vk::ColorComponentFlags,
+) -> vk::PipelineColorBlendAttachmentState {
+    if blend_kind == 0 {
+        return vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(write_mask);
+    }
+    let (src_c, dst_c, op_c) = match blend_kind {
+        // 1: Cs*As + Cd*(1-As)
+        1 => (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
+        // 2: Cs*As + Cd
+        2 => (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE, vk::BlendOp::ADD),
+        // 3: Cd - Cs*As
+        3 => (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE, vk::BlendOp::REVERSE_SUBTRACT),
+        // 4: Cs*FIX + Cd*(1-FIX)
+        4 => (
+            vk::BlendFactor::CONSTANT_ALPHA,
+            vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
+            vk::BlendOp::ADD,
+        ),
+        // 5: Cs*FIX + Cd
+        5 => (vk::BlendFactor::CONSTANT_ALPHA, vk::BlendFactor::ONE, vk::BlendOp::ADD),
+        // 6: Cs*Ad + Cd*(1-Ad)
+        6 => (vk::BlendFactor::DST_ALPHA, vk::BlendFactor::ONE_MINUS_DST_ALPHA, vk::BlendOp::ADD),
+        // 7: Cd (keep destination color)
+        7 => (vk::BlendFactor::ZERO, vk::BlendFactor::ONE, vk::BlendOp::ADD),
+        // 8: 0 (black)
+        8 => (vk::BlendFactor::ZERO, vk::BlendFactor::ZERO, vk::BlendOp::ADD),
+        // 9: Cd - Cs*FIX
+        9 => (vk::BlendFactor::CONSTANT_ALPHA, vk::BlendFactor::ONE, vk::BlendOp::REVERSE_SUBTRACT),
+        // 10: Cs*Ad + Cd
+        10 => (vk::BlendFactor::DST_ALPHA, vk::BlendFactor::ONE, vk::BlendOp::ADD),
+        // 11: Cd*As + Cs*(1-As)
+        11 => (vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendFactor::SRC_ALPHA, vk::BlendOp::ADD),
+        // 12: Cs*As
+        12 => (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ZERO, vk::BlendOp::ADD),
+        // 13: Cs*FIX
+        13 => (vk::BlendFactor::CONSTANT_ALPHA, vk::BlendFactor::ZERO, vk::BlendOp::ADD),
+        // 14: Cd*(1-As)
+        14 => (vk::BlendFactor::ZERO, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
+        // 15: Cd*(1-FIX)
+        15 => (vk::BlendFactor::ZERO, vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA, vk::BlendOp::ADD),
+        // 16: Cd*As
+        16 => (vk::BlendFactor::ZERO, vk::BlendFactor::SRC_ALPHA, vk::BlendOp::ADD),
+        // 17: Cd*FIX
+        17 => (vk::BlendFactor::ZERO, vk::BlendFactor::CONSTANT_ALPHA, vk::BlendOp::ADD),
+        // 18: Cs + Cd*As
+        18 => (vk::BlendFactor::ONE, vk::BlendFactor::SRC_ALPHA, vk::BlendOp::ADD),
+        // 19: Cs + Cd*FIX
+        19 => (vk::BlendFactor::ONE, vk::BlendFactor::CONSTANT_ALPHA, vk::BlendOp::ADD),
+        // 20: (Cs - Cd)*As
+        20 => (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::SRC_ALPHA, vk::BlendOp::SUBTRACT),
+        // 21: (Cd - Cs)*As
+        21 => {
+            (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::SRC_ALPHA, vk::BlendOp::REVERSE_SUBTRACT)
+        }
+        // 22: Cd - Cs*Ad
+        22 => (vk::BlendFactor::DST_ALPHA, vk::BlendFactor::ONE, vk::BlendOp::REVERSE_SUBTRACT),
+        // 23: Cd*(1-Ad)
+        23 => (vk::BlendFactor::ZERO, vk::BlendFactor::ONE_MINUS_DST_ALPHA, vk::BlendOp::ADD),
+        // 24: Cs*Ad
+        24 => (vk::BlendFactor::DST_ALPHA, vk::BlendFactor::ZERO, vk::BlendOp::ADD),
+        // 25: Cd*Ad
+        25 => (vk::BlendFactor::ZERO, vk::BlendFactor::DST_ALPHA, vk::BlendOp::ADD),
+        // 26: Cs + Cd*Ad
+        26 => (vk::BlendFactor::ONE, vk::BlendFactor::DST_ALPHA, vk::BlendOp::ADD),
+        // 27: Cd*Ad + Cs*(1-Ad)
+        27 => (vk::BlendFactor::ONE_MINUS_DST_ALPHA, vk::BlendFactor::DST_ALPHA, vk::BlendOp::ADD),
+        // 28: Cd*FIX + Cs*(1-FIX)
+        28 => (
+            vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
+            vk::BlendFactor::CONSTANT_ALPHA,
+            vk::BlendOp::ADD,
+        ),
+        // Fallback: standard src-alpha lerp
+        _ => (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
+    };
+    vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(src_c)
+        .dst_color_blend_factor(dst_c)
+        .color_blend_op(op_c)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+        .alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(write_mask)
 }

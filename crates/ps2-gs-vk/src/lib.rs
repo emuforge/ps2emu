@@ -65,11 +65,17 @@ struct ColorRt {
     image: Image2D,
     width_1x: u32,
     height_1x: u32,
+    /// Active rendered height in 1x GS pixels (derived from scissor/draw bounds),
+    /// preventing NTSC 448px or 256px RTT targets from falsely claiming 512px VRAM pages.
+    used_height_1x: u32,
     psm: Psm,
     /// True when GPU draws modified this RT since last downsample to `vram_ssbo`.
     dirty_in_vram: bool,
     /// True when this RT has been rendered to by GPU (eligible for upscaled display).
     has_gpu_draws: bool,
+    /// True when CPU VRAM writes overwrote pages in this RT and must be blitted into
+    /// the GPU RT (`vram_blit.comp` mode 0) before the next GPU draw pass on this RT.
+    needs_vram_upload: bool,
 }
 
 struct DepthRt {
@@ -436,9 +442,11 @@ impl VulkanGsBackend {
                     image: img,
                     width_1x,
                     height_1x,
+                    used_height_1x: 0,
                     psm: fb_psm,
                     dirty_in_vram: false,
                     has_gpu_draws: false,
+                    needs_vram_upload: false,
                 },
             );
         }
@@ -505,6 +513,17 @@ impl VulkanGsBackend {
         slot
     }
 
+    /// Returns the page count occupied by a color RT using its active `used_height_1x`.
+    fn rt_page_span(fbw_blocks: u32, psm: Psm, height_1x: u32) -> u32 {
+        let pages_w = fbw_blocks.max(1);
+        let h = height_1x.clamp(32, RT_HEIGHT_1X);
+        let pages_h = match psm {
+            Psm::Ct16 | Psm::Ct16S => h.div_ceil(64),
+            _ => h.div_ceil(32),
+        };
+        pages_w * pages_h
+    }
+
     /// Checks whether a texture starting at `tbp0_blocks` overlaps any dirty GPU RT.
     fn find_overlapping_dirty_rt(&self, tbp0_blocks: u32, current_rt: RtKey) -> Option<RtKey> {
         let t_page = tbp0_blocks / 32;
@@ -512,12 +531,9 @@ impl VulkanGsBackend {
             if rk == current_rt || !rt.dirty_in_vram {
                 continue;
             }
-            let pages_w = rk.fbw_blocks.max(1);
-            let pages_h = match rt.psm {
-                Psm::Ct16 | Psm::Ct16S => rt.height_1x.div_ceil(64),
-                _ => rt.height_1x.div_ceil(32),
-            };
-            let rt_end = rk.fbp_pages.saturating_add(pages_w * pages_h);
+            let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
+            let span = Self::rt_page_span(rk.fbw_blocks, rt.psm, eff_h);
+            let rt_end = rk.fbp_pages.saturating_add(span);
             if t_page >= rk.fbp_pages && t_page < rt_end {
                 return Some(rk);
             }
@@ -533,7 +549,8 @@ impl VulkanGsBackend {
             return Ok(());
         }
         let width_1x = rt.width_1x;
-        let height_1x = rt.height_1x;
+        let height_1x =
+            if rt.used_height_1x > 0 { rt.used_height_1x.min(rt.height_1x) } else { rt.height_1x };
         let psm = rt.psm as u32;
         let scale = self.active_scale;
 
@@ -629,6 +646,73 @@ impl VulkanGsBackend {
             run_pipes.push(pipe);
         }
 
+        // Upload any RTs that were overwritten by CPU VRAM writes before drawing on them.
+        // We collect keys first so descriptor updates happen cleanly outside borrow conflicts.
+        let mut rts_needing_upload: Vec<RtKey> = Vec::new();
+        for run in &self.runs {
+            if let Some(rt) = self.color_rts.get(&run.rt_key)
+                && rt.needs_vram_upload
+                && !rts_needing_upload.contains(&run.rt_key)
+            {
+                rts_needing_upload.push(run.rt_key);
+            }
+        }
+        if !rts_needing_upload.is_empty() {
+            // Execute VRAM->RT uploads in a short pre-pass (ds_blit binds one RT at a time).
+            for rk in rts_needing_upload {
+                if !copy_regions.is_empty() {
+                    self.ctx.begin_cmd()?;
+                    self.ctx.cmd_copy_buffer_regions(
+                        &self.vram_stage,
+                        &self.vram_buf,
+                        &copy_regions,
+                    );
+                    self.ctx.cmd_full_barrier();
+                    self.ctx.submit_and_wait()?;
+                    copy_regions.clear();
+                }
+                let (w1, h1, psm_u) = {
+                    let rt = &self.color_rts[&rk];
+                    let eff_h = if rt.used_height_1x > 0 {
+                        rt.used_height_1x.min(rt.height_1x)
+                    } else {
+                        rt.height_1x
+                    };
+                    (rt.width_1x, eff_h, rt.psm as u32)
+                };
+                self.ctx.write_desc_storage_image(self.ds_blit, 1, &self.color_rts[&rk].image);
+                self.ctx.begin_cmd()?;
+                if let Some(rt) = self.color_rts.get_mut(&rk) {
+                    if rt.image.layout == vk::ImageLayout::UNDEFINED {
+                        self.ctx.cmd_clear_color_image(&mut rt.image);
+                    }
+                    self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
+                }
+                let push = pack_u32s(&[
+                    0, // mode 0: 1x VRAM -> upscaled RT
+                    rk.fbp_pages * 32,
+                    rk.fbw_blocks.max(1),
+                    psm_u,
+                    w1,
+                    h1,
+                    self.active_scale,
+                    0,
+                ]);
+                self.ctx.cmd_dispatch_compute(
+                    &self.cp_vram_blit,
+                    self.ds_blit,
+                    &push,
+                    (w1 * self.active_scale).div_ceil(16),
+                    (h1 * self.active_scale).div_ceil(16),
+                );
+                self.ctx.cmd_full_barrier();
+                self.ctx.submit_and_wait()?;
+                if let Some(rt) = self.color_rts.get_mut(&rk) {
+                    rt.needs_vram_upload = false;
+                }
+            }
+        }
+
         self.ctx.begin_cmd()?;
 
         // Copy only dirty 8 KiB VRAM page ranges to GPU `vram_buf`.
@@ -657,6 +741,21 @@ impl VulkanGsBackend {
             let zb_key = self.runs[idx].zb_key;
             let fb = run_fbs[idx];
 
+            // Track maximum scissored bottom Y across this batch so `used_height_1x`
+            // matches the actual framebuffer height (e.g. 448 for NTSC, 256 for RTT).
+            let mut batch_max_y = 0u32;
+            {
+                let mut j = idx;
+                while j < run_count
+                    && self.runs[j].rt_key == rt_key
+                    && self.runs[j].zb_key == zb_key
+                {
+                    let sy1 = (self.runs[j].scissor_1x[3] + 1).clamp(1, RT_HEIGHT_1X as i32) as u32;
+                    batch_max_y = batch_max_y.max(sy1);
+                    j += 1;
+                }
+            }
+
             let (w_1x, h_1x) = {
                 let rt = self.color_rts.get_mut(&rt_key).unwrap();
                 self.ctx
@@ -664,6 +763,7 @@ impl VulkanGsBackend {
                 rt.dirty_in_vram = true;
                 rt.has_gpu_draws = true;
                 rt.psm = self.runs[idx].fb_psm;
+                rt.used_height_1x = rt.used_height_1x.max(batch_max_y).min(rt.height_1x);
                 (rt.width_1x, rt.height_1x)
             };
             {
@@ -732,6 +832,41 @@ impl VulkanGsBackend {
         self.flush_count += 1;
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_draw_run(
+        &mut self,
+        rt_key: RtKey,
+        zb_key: ZbKey,
+        fb_psm: Psm,
+        key: PipelineKey,
+        scissor_1x: [i32; 4],
+        blend_fix: f32,
+        first_vertex: u32,
+        vertex_count: u32,
+    ) {
+        if let Some(last) = self.runs.last_mut()
+            && last.rt_key == rt_key
+            && last.zb_key == zb_key
+            && last.key == key
+            && last.scissor_1x == scissor_1x
+            && (last.blend_fix - blend_fix).abs() < 1e-5
+            && last.first_vertex + last.vertex_count == first_vertex
+        {
+            last.vertex_count += vertex_count;
+        } else {
+            self.runs.push(DrawRun {
+                rt_key,
+                zb_key,
+                fb_psm,
+                key,
+                scissor_1x,
+                blend_fix,
+                first_vertex,
+                vertex_count,
+            });
+        }
+    }
 }
 
 impl GsBackend for VulkanGsBackend {
@@ -777,13 +912,10 @@ impl GsBackend for VulkanGsBackend {
         }
         if !overlaps_queued && !self.runs.is_empty() {
             for run in &self.runs {
-                let pages_w = run.rt_key.fbw_blocks.max(1);
-                let pages_h = match run.fb_psm {
-                    Psm::Ct16 | Psm::Ct16S => RT_HEIGHT_1X.div_ceil(64),
-                    _ => RT_HEIGHT_1X.div_ceil(32),
-                };
+                let run_h = (run.scissor_1x[3] + 1).clamp(32, RT_HEIGHT_1X as i32) as u32;
+                let span = Self::rt_page_span(run.rt_key.fbw_blocks, run.fb_psm, run_h) as usize;
                 let start = run.rt_key.fbp_pages as usize;
-                let end = (start + (pages_w * pages_h) as usize).min(512);
+                let end = (start + span).min(512);
                 for page in start..end {
                     if (changed[page >> 6] & (1u64 << (page & 63))) != 0 {
                         overlaps_queued = true;
@@ -806,21 +938,16 @@ impl GsBackend for VulkanGsBackend {
                 self.dirty_vram_pages[page >> 6] |= bit;
             }
         }
-        // CPU VRAM is now newer than any cached GPU RT whose page range was
-        // overwritten: clear `dirty_in_vram` so a later texture sample from
-        // those pages (e.g. font/HUD textures uploaded over finished scratch
-        // buffers) does not clobber the CPU upload with stale RT pixels!
+        // CPU VRAM is now newer than any cached GPU RT whose active page range was
+        // overwritten: clear `dirty_in_vram` and mark `needs_vram_upload` so future
+        // GPU draws on that RT composite over the fresh CPU pixels.
         for (&rk, rt) in &mut self.color_rts {
             if !rt.dirty_in_vram && !rt.has_gpu_draws {
                 continue;
             }
-            let pages_w = rk.fbw_blocks.max(1);
-            let pages_h = match rt.psm {
-                Psm::Ct16 | Psm::Ct16S => rt.height_1x.div_ceil(64),
-                _ => rt.height_1x.div_ceil(32),
-            };
+            let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
+            let total = Self::rt_page_span(rk.fbw_blocks, rt.psm, eff_h) as usize;
             let start = rk.fbp_pages as usize;
-            let total = (pages_w * pages_h) as usize;
             let end = (start + total).min(512);
             let mut hit_pages = 0usize;
             for page in start..end {
@@ -830,6 +957,7 @@ impl GsBackend for VulkanGsBackend {
             }
             if hit_pages > 0 {
                 rt.dirty_in_vram = false;
+                rt.needs_vram_upload = true;
                 // If CPU overwrote most of a framebuffer (e.g. FMV/2D upload),
                 // let display readout fall back to CPU VRAM until GPU draws again.
                 if hit_pages * 2 >= total.max(1) {
@@ -874,47 +1002,37 @@ impl GsBackend for VulkanGsBackend {
         }
 
         let test = TestConfig::from_u64(prim.ctx.test);
-        // Handle Z-test and Z-write settings.
+        // Handle Z-test and base Z-write settings.
         let (ztst, z_write_test) = if !test.zte { (1u8, false) } else { (test.ztst.min(3), true) };
-        let depth_write = z_write_test && !prim.ctx.zbuf_masked() && !(test.ate && test.afail == 1);
+        let base_depth_write = z_write_test && !prim.ctx.zbuf_masked();
 
-        // Compute color write mask from `FRAME.FBMSK` and `TEST.AFAIL`.
+        // Compute base color write mask from `FRAME.FBMSK`.
         let fb_mask = prim.ctx.frame_mask();
-        let mut color_mask = 0u8;
+        let mut base_color_mask = 0u8;
         if (fb_mask & 0x0000_00FF) != 0x0000_00FF {
-            color_mask |= 1;
+            base_color_mask |= 1;
         }
         if (fb_mask & 0x0000_FF00) != 0x0000_FF00 {
-            color_mask |= 2;
+            base_color_mask |= 2;
         }
         if (fb_mask & 0x00FF_0000) != 0x00FF_0000 {
-            color_mask |= 4;
+            base_color_mask |= 4;
         }
         if (fb_mask & 0xFF00_0000) != 0xFF00_0000 {
-            color_mask |= 8;
+            base_color_mask |= 8;
         }
-        if test.ate && test.afail == 2 && test.atst == 0 {
-            color_mask = 0; // ZB_ONLY on NEVER alpha test
-        }
+
+        // Resolve PS2 `ATE` + `AFAIL` into 1 pass (fast path) or 2 exact passes
+        // (`(ate_discard, atst, depth_write, color_mask)`).
+        let (pass1, pass2) = resolve_alpha_test_passes(test, base_depth_write, base_color_mask);
+        let (ate_discard, atst_p1, depth_write, color_mask) = pass1;
 
         // Decode PS2 ALPHA blending equation `((A - B) * C) >> 7 + D`.
         let (alpha_a, alpha_b, alpha_c, alpha_d, alpha_fix) = prim.ctx.alpha_params();
         let (blend_kind, alpha_scale_src, blend_fix) = if !prim.attrs.alpha_blend {
             (0u8, false, 1.0f32)
         } else {
-            let fix_f = (f32::from(alpha_fix) / 128.0).clamp(0.0, 1.0);
-            match (alpha_a, alpha_b, alpha_c, alpha_d) {
-                (0, 1, 0, 1) => (1, true, 1.0),
-                (0, 2, 0, 1) => (2, true, 1.0),
-                (2, 0, 0, 1) => (3, true, 1.0),
-                (0, 1, 2, 1) => (4, false, fix_f),
-                (0, 2, 2, 1) => (5, false, fix_f),
-                (0, 1, 1, 1) => (6, false, 1.0),
-                (0, 2, 2, 2) if alpha_fix >= 0x80 => (0, false, 1.0),
-                (_, _, 2, 1) => (4, false, fix_f),
-                (_, _, 1, 1) => (6, false, 1.0),
-                _ => (1, true, 1.0),
-            }
+            decode_ps2_alpha_blend(alpha_a, alpha_b, alpha_c, alpha_d, alpha_fix)
         };
 
         // Determine texture filtering mode (respecting `GsTextureFilter`).
@@ -967,12 +1085,11 @@ impl GsBackend for VulkanGsBackend {
             | (u32::from(is_16bit_clut) << 29)
             | (((prim.colclamp & 1) as u32) << 30)
             | (u32::from(prim.attrs.fog) << 31);
-        let ate_discard = test.ate && test.afail == 0;
         let w4 = ta0
             | (ta1 << 8)
             | (aem << 16)
             | (u32::from(ate_discard) << 17)
-            | (u32::from(test.atst & 7) << 18)
+            | (u32::from(atst_p1 & 7) << 18)
             | (u32::from(test.afail & 3) << 21)
             | (u32::from(test.aref) << 24);
         let w5 = ((prim.fogcol as u32) & 0x00FF_FFFF)
@@ -1113,30 +1230,37 @@ impl GsBackend for VulkanGsBackend {
         if added == 0 {
             return true;
         }
-        let key = PipelineKey { blend_kind, ztst, depth_write, color_mask };
         let scissor_1x = [sx0, sy0, sx1, sy1];
+        let key = PipelineKey { blend_kind, ztst, depth_write, color_mask };
+        self.push_draw_run(rt_key, zb_key, fb_psm, key, scissor_1x, blend_fix, first_vertex, added);
 
-        // Coalesce consecutive primitives sharing identical RT/ZB/pipeline/scissor/blend_fix!
-        if let Some(last) = self.runs.last_mut()
-            && last.rt_key == rt_key
-            && last.zb_key == zb_key
-            && last.key == key
-            && last.scissor_1x == scissor_1x
-            && (last.blend_fix - blend_fix).abs() < 1e-5
-            && last.first_vertex + last.vertex_count == first_vertex
-        {
-            last.vertex_count += added;
-        } else {
-            self.runs.push(DrawRun {
-                rt_key,
-                zb_key,
-                fb_psm,
-                key,
-                scissor_1x,
-                blend_fix,
-                first_vertex,
-                vertex_count: added,
-            });
+        // Emit optional second pass for `ATE` with `AFAIL = 1/2/3` (inverted alpha test
+        // on failing pixels with restricted write masks).
+        if let Some((ate2, atst2, dw2, cm2)) = pass2 {
+            let meta_idx2 = (self.meta_staging.len() / META_BYTES) as u32;
+            let w4_2 = ta0
+                | (ta1 << 8)
+                | (aem << 16)
+                | (u32::from(ate2) << 17)
+                | (u32::from(atst2 & 7) << 18)
+                | (u32::from(test.afail & 3) << 21)
+                | (u32::from(test.aref) << 24);
+            for w in [w0, w1, w2, w3, w4_2, w5, w6, w7] {
+                self.meta_staging.extend_from_slice(&w.to_le_bytes());
+            }
+            let first_v2 = (self.vtx_staging.len() / VTX_BYTES) as u32;
+            let src_start = (first_vertex as usize) * VTX_BYTES;
+            let src_len = (added as usize) * VTX_BYTES;
+            self.vtx_staging.reserve(src_len);
+            for vi in 0..(added as usize) {
+                let off = src_start + vi * VTX_BYTES;
+                self.vtx_staging.extend_from_within(off..off + VTX_BYTES - 4);
+                self.vtx_staging.extend_from_slice(&meta_idx2.to_le_bytes());
+            }
+            let key2 = PipelineKey { blend_kind, ztst, depth_write: dw2, color_mask: cm2 };
+            self.push_draw_run(
+                rt_key, zb_key, fb_psm, key2, scissor_1x, blend_fix, first_v2, added,
+            );
         }
 
         // Flush proactively if CLUT pool gets large to keep memory bounded.
@@ -1169,9 +1293,9 @@ impl GsBackend for VulkanGsBackend {
                 if !rt.dirty_in_vram {
                     return None;
                 }
-                let pages_w = rk.fbw_blocks.max(1);
-                let pages_h = rt.height_1x.div_ceil(32);
-                let rt_end = rk.fbp_pages.saturating_add(pages_w * pages_h);
+                let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
+                let span = Self::rt_page_span(rk.fbw_blocks, rt.psm, eff_h);
+                let rt_end = rk.fbp_pages.saturating_add(span);
                 if s_page >= rk.fbp_pages && s_page < rt_end { Some(rk) } else { None }
             })
             .collect();
@@ -1400,6 +1524,129 @@ fn pack_u32s(words: &[u32]) -> Vec<u8> {
     out
 }
 
+/// Decodes a PS2 `ALPHA` blend equation `((A - B) * C) >> 7 + D` into
+/// `(blend_kind, alpha_scale_src, blend_fix)`.
+/// `A, B, D`: `0 = Cs, 1 = Cd, 2 = 0`; `C`: `0 = As, 1 = Ad, 2 = FIX`.
+fn decode_ps2_alpha_blend(a: u8, b: u8, c: u8, d: u8, fix: u8) -> (u8, bool, f32) {
+    let fix_f = (f32::from(fix) / 128.0).clamp(0.0, 1.0);
+    // When A == B, `(A - B) * C == 0` so output is simply `D`.
+    if a == b {
+        return match d {
+            0 => (0, false, 1.0), // opaque Cs
+            1 => (7, false, 1.0), // keep Cd
+            _ => (8, false, 1.0), // black 0
+        };
+    }
+    match (a, b, c, d) {
+        // C = As (source alpha, scaled by 1/128 in raster.frag)
+        (0, 1, 0, 1) => (1, true, 1.0),  // Cs*As + Cd*(1-As)
+        (0, 2, 0, 1) => (2, true, 1.0),  // Cs*As + Cd
+        (2, 0, 0, 1) => (3, true, 1.0),  // Cd - Cs*As
+        (1, 0, 0, 0) => (11, true, 1.0), // Cd*As + Cs*(1-As)
+        (0, 2, 0, 2) => (12, true, 1.0), // Cs*As
+        (2, 1, 0, 1) => (14, true, 1.0), // Cd*(1-As)
+        (1, 2, 0, 2) => (16, true, 1.0), // Cd*As
+        (1, 2, 0, 0) => (18, true, 1.0), // Cs + Cd*As
+        (0, 1, 0, 2) => (20, true, 1.0), // (Cs - Cd)*As
+        (1, 0, 0, 2) => (21, true, 1.0), // (Cd - Cs)*As
+        // C = FIX (constant alpha `fix / 128.0`)
+        (0, 1, 2, 1) => (4, false, fix_f), // Cs*FIX + Cd*(1-FIX)
+        (0, 2, 2, 1) => (5, false, fix_f), // Cs*FIX + Cd
+        (2, 0, 2, 1) => (9, false, fix_f), // Cd - Cs*FIX
+        (0, 2, 2, 2) if fix >= 0x80 => (0, false, 1.0),
+        (0, 2, 2, 2) => (13, false, fix_f), // Cs*FIX
+        (2, 1, 2, 1) => (15, false, fix_f), // Cd*(1-FIX)
+        (1, 2, 2, 2) => (17, false, fix_f), // Cd*FIX
+        (1, 2, 2, 0) => (19, false, fix_f), // Cs + Cd*FIX
+        (1, 0, 2, 0) => (28, false, fix_f), // Cd*FIX + Cs*(1-FIX)
+        (0, 2, 2, 0) if fix == 0 => (0, false, 1.0),
+        // C = Ad (destination alpha)
+        (0, 1, 1, 1) => (6, false, 1.0),  // Cs*Ad + Cd*(1-Ad)
+        (0, 2, 1, 1) => (10, false, 1.0), // Cs*Ad + Cd
+        (2, 0, 1, 1) => (22, false, 1.0), // Cd - Cs*Ad
+        (2, 1, 1, 1) => (23, false, 1.0), // Cd*(1-Ad)
+        (0, 2, 1, 2) => (24, false, 1.0), // Cs*Ad
+        (1, 2, 1, 2) => (25, false, 1.0), // Cd*Ad
+        (1, 2, 1, 0) => (26, false, 1.0), // Cs + Cd*Ad
+        (1, 0, 1, 0) => (27, false, 1.0), // Cd*Ad + Cs*(1-Ad)
+        // Fallbacks for rare remaining combinations
+        (_, _, 2, 1) => (4, false, fix_f),
+        (_, _, 1, 1) => (6, false, 1.0),
+        _ => (1, true, 1.0),
+    }
+}
+
+/// Logical negation of PS2 `TEST.ATST` comparison mode (`0..=7`).
+#[inline]
+const fn invert_atst(atst: u8) -> u8 {
+    match atst & 7 {
+        0 => 1, // NEVER <-> ALWAYS
+        1 => 0,
+        2 => 5, // LESS <-> GEQUAL
+        3 => 6, // LEQUAL <-> GREATER
+        4 => 7, // EQUAL <-> NOTEQUAL
+        5 => 2,
+        6 => 3,
+        _ => 4,
+    }
+}
+
+/// Resolves PS2 `TEST` (`ATE`/`ATST`/`AFAIL`) into 1 pass (common path) or
+/// 2 exact passes `(ate_discard, atst, depth_write, color_mask)` for `AFAIL = 1/2/3`.
+type AlphaPass = (bool, u8, bool, u8);
+
+fn resolve_alpha_test_passes(
+    test: TestConfig,
+    base_depth_write: bool,
+    base_color_mask: u8,
+) -> (AlphaPass, Option<AlphaPass>) {
+    if !test.ate || test.atst == 1 {
+        // ATE disabled or ALWAYS passes.
+        return ((false, 1, base_depth_write, base_color_mask), None);
+    }
+    match test.afail & 3 {
+        // 0 = KEEP: discard failing pixels completely.
+        0 => ((true, test.atst, base_depth_write, base_color_mask), None),
+        // 1 = FB_ONLY: failing pixels write color only (no Z write).
+        1 => {
+            if test.atst == 0 || !base_depth_write {
+                ((false, 1, false, base_color_mask), None)
+            } else {
+                (
+                    (true, test.atst, true, base_color_mask),
+                    Some((true, invert_atst(test.atst), false, base_color_mask)),
+                )
+            }
+        }
+        // 2 = ZB_ONLY: failing pixels write Z only (no color write).
+        2 => {
+            if test.atst == 0 {
+                ((false, 1, base_depth_write, 0), None)
+            } else if !base_depth_write {
+                // With Z writes off, ZB_ONLY on fail is equivalent to KEEP.
+                ((true, test.atst, false, base_color_mask), None)
+            } else {
+                (
+                    (true, test.atst, true, base_color_mask),
+                    Some((true, invert_atst(test.atst), true, 0)),
+                )
+            }
+        }
+        // 3 = RGB_ONLY: failing pixels write RGB only (no A write, no Z write).
+        _ => {
+            let rgb_mask = base_color_mask & 0x07;
+            if test.atst == 0 || (!base_depth_write && rgb_mask == base_color_mask) {
+                ((false, 1, false, rgb_mask), None)
+            } else {
+                (
+                    (true, test.atst, base_depth_write, base_color_mask),
+                    Some((true, invert_atst(test.atst), false, rgb_mask)),
+                )
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1466,5 +1713,42 @@ mod tests {
             "center pixel: {:?}",
             &rgba[center..center + 4]
         );
+    }
+
+    #[test]
+    fn ps2_alpha_blend_and_afail_and_rt_page_span_are_exact() {
+        // A == B ignores C and outputs D directly.
+        assert_eq!(decode_ps2_alpha_blend(2, 2, 0, 0, 0x40), (0, false, 1.0));
+        assert_eq!(decode_ps2_alpha_blend(0, 0, 1, 1, 0x80), (7, false, 1.0));
+        assert_eq!(decode_ps2_alpha_blend(1, 1, 2, 2, 0x80), (8, false, 1.0));
+        // Dst-alpha additive and FIX-subtractive no longer mis-map to lerp.
+        assert_eq!(decode_ps2_alpha_blend(0, 2, 1, 1, 0x80), (10, false, 1.0));
+        assert_eq!(decode_ps2_alpha_blend(2, 0, 2, 1, 0x40), (9, false, 0.5));
+        assert_eq!(decode_ps2_alpha_blend(1, 0, 0, 0, 0x80), (11, true, 1.0));
+
+        // NTSC 640x448 CT32 occupies exactly 140 (0x8C) pages, not 160 (0xA0).
+        assert_eq!(VulkanGsBackend::rt_page_span(10, Psm::Ct32, 448), 0x8C);
+        assert_eq!(VulkanGsBackend::rt_page_span(10, Psm::Ct32, 512), 0xA0);
+
+        // ATE + AFAIL=1 (FB_ONLY) splits into passing (FB+Z) and failing (FB only) passes.
+        let fb_only = TestConfig {
+            ate: true,
+            atst: 6, // GREATER
+            aref: 0,
+            afail: 1,
+            date: false,
+            datm: 0,
+            zte: true,
+            ztst: 2,
+        };
+        let (p1, p2) = resolve_alpha_test_passes(fb_only, true, 0x0F);
+        assert_eq!(p1, (true, 6, true, 0x0F));
+        assert_eq!(p2, Some((true, 3, false, 0x0F)));
+
+        // ATE + AFAIL=2 (ZB_ONLY) splits into passing (FB+Z) and failing (Z only) passes.
+        let zb_only = TestConfig { afail: 2, ..fb_only };
+        let (p1, p2) = resolve_alpha_test_passes(zb_only, true, 0x0F);
+        assert_eq!(p1, (true, 6, true, 0x0F));
+        assert_eq!(p2, Some((true, 3, true, 0)));
     }
 }
