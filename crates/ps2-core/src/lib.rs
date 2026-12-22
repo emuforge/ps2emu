@@ -113,7 +113,7 @@ pub const VERSION: u32 = 1;
 /// Not known: custom SIF ELFs, ps2autotests' VU tests and games will settle
 /// how short a slice must be (`docs/architecture.md`). 256 EE cycles (32 IOP
 /// cycles at 8:1) is the initial deterministic slice length.
-pub const DEFAULT_PROCESSOR_SLICE: Cycle = 2048;
+pub const DEFAULT_PROCESSOR_SLICE: Cycle = 4096;
 
 /// Extra bus cost returned for regions routed by the core when the target part
 /// has not yet defined its own timing cost (not known; waits on timing tests).
@@ -2139,33 +2139,76 @@ impl EeBus for BusView<'_> {
     }
 
     fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome {
-        self.signals_dirty = true;
-        self.catch_up_vu0_on_access(now);
-        if self.vus.vu1.running {
-            self.catch_up_vu1_on_access(now);
+        let rs = (word >> 21) & 0x1F;
+        let is_ctrl = matches!(rs, 0x02 | 0x06); // CFC2 / CTC2
+        let vu0_idle = !self.vus.vu0.running && self.vus.vu0.is_completely_idle();
+        if !vu0_idle {
+            self.catch_up_vu0_on_access(now);
+        } else {
+            self.vus.vu0.at = self.vus.vu0.at.max(now);
         }
-        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+        if is_ctrl {
+            self.signals_dirty = true;
+            if self.vus.vu1.running {
+                self.catch_up_vu1_on_access(now);
+            }
+            sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+        }
         let outcome = self.vus.vu0.exec_cop2(word, rt_value, now);
-        let fbrst = self.vus.vu0.take_vu1_fbrst();
-        if fbrst != 0 {
-            self.vus.vu1.apply_fbrst(fbrst);
-            if !self.vus.vu1.running {
-                *self.vu1_micro_active = false;
+        if is_ctrl {
+            let fbrst = self.vus.vu0.take_vu1_fbrst();
+            if fbrst != 0 {
+                self.vus.vu1.apply_fbrst(fbrst);
+                if !self.vus.vu1.running {
+                    *self.vu1_micro_active = false;
+                }
+            }
+            if let Some(byte_addr) = self.vus.vu0.take_vu1_start() {
+                self.catch_up_vu1_on_access(now);
+                self.vus.vu1.start_micro(byte_addr);
+                *self.vu1_micro_active = true;
+                self.deadline.earlier(self.vus.vu1.at.saturating_add(self.slice_cycles));
+                self.deadline.earlier(self.vus.vu1.next_event());
             }
         }
-        if let Some(byte_addr) = self.vus.vu0.take_vu1_start() {
-            self.catch_up_vu1_on_access(now);
-            self.vus.vu1.start_micro(byte_addr);
-            *self.vu1_micro_active = true;
-            self.deadline.earlier(self.vus.vu1.at.saturating_add(self.slice_cycles));
-            self.deadline.earlier(self.vus.vu1.next_event());
-        }
         if self.vus.vu0.running {
+            self.signals_dirty = true;
             *self.vu0_micro_active = true;
             self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
             self.deadline.earlier(self.vus.vu0.next_event());
         }
         outcome
+    }
+
+    fn cop2_stall_advance(&mut self, now: Cycle, limit: Cycle) -> Cycle {
+        if limit <= now {
+            return now;
+        }
+        if !self.vus.vu0.running && !self.vus.vu0.fdiv.busy {
+            return now;
+        }
+        if self.vus.vu0.at < now {
+            self.catch_up_vu0_on_access(now);
+        }
+        if !self.vus.vu0.running && !self.vus.vu0.fdiv.busy {
+            return self.vus.vu0.at.max(now);
+        }
+        if let Some(jit) = self.vu0_jit.as_deref_mut() {
+            jit.catch_up_until_cop2_ready(&mut self.vus.vu0, limit);
+        } else {
+            while self.vus.vu0.at < limit && (self.vus.vu0.running || self.vus.vu0.fdiv.busy) {
+                self.vus.vu0.step_one_cycle();
+            }
+        }
+        if !self.vus.vu0.running {
+            *self.vu0_micro_active = false;
+        }
+        self.vus.vu0.at.max(now)
+    }
+
+    #[inline]
+    fn fast_vu0_vf_mut(&mut self) -> Option<&mut [[u32; 4]; 32]> {
+        (!self.vus.vu0.running && self.vus.vu0.is_completely_idle()).then_some(&mut self.vus.vu0.vf)
     }
 
     fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle) {

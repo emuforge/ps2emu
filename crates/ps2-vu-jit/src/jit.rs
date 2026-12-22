@@ -245,7 +245,15 @@ impl VuJit {
     /// possible, falling back cleanly to `vu.step_one_cycle()` for `E`/`D`/`T`/`M`
     /// bits, `XGKICK`, `EFU`, flag-delay edge cases, or idle pipelines.
     pub fn catch_up(&mut self, vu: &mut Vu, to: Cycle) {
-        self.catch_up_inner(vu, to, None::<fn([u32; 4]) -> bool>);
+        self.catch_up_inner(vu, to, None::<fn([u32; 4]) -> bool>, false);
+    }
+
+    /// Advances VU0 up to `to`, stopping immediately at the exact cycle VU0
+    /// finishes running micro-mode and FDIV (`!vu.running && !vu.fdiv.busy`)
+    /// so stalled EE COP2 interlocks (`QMFC2.I`, `CFC2.I`, `VWAITQ`) resume
+    /// without single-stepping 1 cycle at a time.
+    pub fn catch_up_until_cop2_ready(&mut self, vu: &mut Vu, to: Cycle) {
+        self.catch_up_inner(vu, to, None::<fn([u32; 4]) -> bool>, true);
     }
 
     /// Advances VU1 to `to`, streaming `XGKICK` PATH1 quadwords directly into
@@ -258,7 +266,7 @@ impl VuJit {
         to: Cycle,
         on_path1_qw: impl FnMut([u32; 4]) -> bool,
     ) {
-        self.catch_up_inner(vu, to, Some(on_path1_qw));
+        self.catch_up_inner(vu, to, Some(on_path1_qw), false);
     }
 
     fn catch_up_inner<F: FnMut([u32; 4]) -> bool>(
@@ -266,6 +274,7 @@ impl VuJit {
         vu: &mut Vu,
         to: Cycle,
         mut path1_sink: Option<F>,
+        stop_on_cop2_ready: bool,
     ) {
         if to <= vu.at {
             return;
@@ -282,6 +291,9 @@ impl VuJit {
         }
 
         while vu.at < to {
+            if stop_on_cop2_ready && !vu.running && !vu.fdiv.busy {
+                break;
+            }
             if vu.is_completely_idle() {
                 vu.at = to;
                 break;

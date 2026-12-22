@@ -83,6 +83,7 @@ struct JitContext {
     div_helper: *const u8,
     bus_ptr: *mut (),
     cop0_ptr: *mut Cop0,
+    vu0_vf_ptr: *mut [u32; 4],
     cop2_helper: *const u8,
     lqc2_helper: *const u8,
     sqc2_helper: *const u8,
@@ -93,6 +94,7 @@ struct JitContext {
     cycles: u64,
     synced_cycles: u64,
     limit: u64,
+    stall_delta: u64,
     hi: u64,
     lo: u64,
     hi1: u64,
@@ -115,7 +117,9 @@ struct JitContext {
     exact_limit: u8,
     cpcond0: u8,
     cop0_usable: u8,
-    _pad: u8,
+    vu0_idle: u8,
+    no_stop_pc: u8,
+    _pad: [u8; 7],
     /// 4 KiB physical RAM page bitmap marking pages that hold compiled blocks.
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
 }
@@ -128,6 +132,7 @@ const OFF_EXIT_TRAMPOLINE: i32 = offset_of!(JitContext, exit_trampoline) as i32;
 const OFF_FPU_F_PTR: i32 = offset_of!(JitContext, fpu_f_ptr) as i32;
 const OFF_COP1_HELPER: i32 = offset_of!(JitContext, cop1_helper) as i32;
 const OFF_DIV_HELPER: i32 = offset_of!(JitContext, div_helper) as i32;
+const OFF_VU0_VF_PTR: i32 = offset_of!(JitContext, vu0_vf_ptr) as i32;
 const OFF_COP2_HELPER: i32 = offset_of!(JitContext, cop2_helper) as i32;
 const OFF_LQC2_HELPER: i32 = offset_of!(JitContext, lqc2_helper) as i32;
 const OFF_SQC2_HELPER: i32 = offset_of!(JitContext, sqc2_helper) as i32;
@@ -137,6 +142,7 @@ const OFF_MFC0_HELPER: i32 = offset_of!(JitContext, mfc0_helper) as i32;
 const OFF_TMP_QWORD: i32 = offset_of!(JitContext, tmp_qword) as i32;
 const OFF_CYCLES: i32 = offset_of!(JitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(JitContext, limit) as i32;
+const OFF_STALL_DELTA: i32 = offset_of!(JitContext, stall_delta) as i32;
 const OFF_HI: i32 = offset_of!(JitContext, hi) as i32;
 const OFF_LO: i32 = offset_of!(JitContext, lo) as i32;
 const OFF_HI1: i32 = offset_of!(JitContext, hi1) as i32;
@@ -158,6 +164,8 @@ const OFF_CU2_ENABLED: i32 = offset_of!(JitContext, cu2_enabled) as i32;
 const OFF_EXACT_LIMIT: i32 = offset_of!(JitContext, exact_limit) as i32;
 const OFF_CPCOND0: i32 = offset_of!(JitContext, cpcond0) as i32;
 const OFF_COP0_USABLE: i32 = offset_of!(JitContext, cop0_usable) as i32;
+const OFF_VU0_IDLE: i32 = offset_of!(JitContext, vu0_idle) as i32;
+const OFF_NO_STOP_PC: i32 = offset_of!(JitContext, no_stop_pc) as i32;
 const OFF_CODE_PAGE_BITMAP: i32 = offset_of!(JitContext, code_page_bitmap) as i32;
 
 const FAST_KUSEG_RAM: u8 = 0x01;
@@ -232,6 +240,7 @@ impl EeJit {
             div_helper: jit_div_helper as *const () as *const u8,
             bus_ptr: core::ptr::null_mut(),
             cop0_ptr: core::ptr::null_mut(),
+            vu0_vf_ptr: core::ptr::null_mut(),
             cop2_helper: core::ptr::null(),
             lqc2_helper: core::ptr::null(),
             sqc2_helper: core::ptr::null(),
@@ -242,6 +251,7 @@ impl EeJit {
             cycles: 0,
             synced_cycles: 0,
             limit: 0,
+            stall_delta: 0,
             hi: 0,
             lo: 0,
             hi1: 0,
@@ -264,7 +274,9 @@ impl EeJit {
             exact_limit: 0,
             cpcond0: 0,
             cop0_usable: 0,
-            _pad: 0,
+            vu0_idle: 0,
+            no_stop_pc: 1,
+            _pad: [0; 7],
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
         });
         ctx.dispatch_ptr = dispatch.as_ptr();
@@ -568,6 +580,11 @@ impl EeJit {
                     core::ptr::null_mut()
                 }
             };
+            let (vu0_vf_ptr, vu0_idle) = if let Some(vf) = bus.fast_vu0_vf_mut() {
+                (vf.as_mut_ptr(), 1u8)
+            } else {
+                (core::ptr::null_mut(), 0u8)
+            };
             let ram_ptr = {
                 let Some(ram) = bus.fast_ram_mut() else {
                     return ee.run_slice(target, stop_pc0, stop_pc1, bus, next_limit_and_sync);
@@ -597,6 +614,7 @@ impl EeJit {
                 ctx.fpu_f_ptr = ee.cop1.fpr.as_mut_ptr();
                 ctx.bus_ptr = (bus as *mut B).cast::<()>();
                 ctx.cop0_ptr = (&mut ee.cop0) as *mut Cop0;
+                ctx.vu0_vf_ptr = vu0_vf_ptr;
                 ctx.cop2_helper = jit_cop2_helper::<B> as *const () as *const u8;
                 ctx.lqc2_helper = jit_lqc2_helper::<B> as *const () as *const u8;
                 ctx.sqc2_helper = jit_sqc2_helper::<B> as *const () as *const u8;
@@ -605,6 +623,7 @@ impl EeJit {
                 ctx.cycles = start_cycles;
                 ctx.synced_cycles = start_cycles;
                 ctx.limit = jit_limit;
+                ctx.stall_delta = 0;
                 ctx.hi = ee.hi;
                 ctx.lo = ee.lo;
                 ctx.hi1 = ee.hi1;
@@ -625,6 +644,8 @@ impl EeJit {
                 ctx.exact_limit = u8::from(exact_limit);
                 ctx.cpcond0 = u8::from(ee.cop0.cpcond0);
                 ctx.cop0_usable = u8::from(is_kernel || (ee.cop0.status & status::CU0) != 0);
+                ctx.vu0_idle = vu0_idle;
+                ctx.no_stop_pc = u8::from(stop_pc0 == u32::MAX && stop_pc1 == u32::MAX);
             }
 
             self.stats.entries += 1;
@@ -884,6 +905,7 @@ impl EeJit {
         self.asm.clear();
         let mut slow_stubs: Vec<SlowStub> = Vec::new();
         let lbl_near = self.asm.new_label();
+        let lbl_loop_top = self.asm.new_label();
 
         // Entry budget guard: only drop to exact single-stepping when
         // `ctx.exact_limit != 0` (near frame/test target, COP0 timer, or stop_pc).
@@ -894,6 +916,7 @@ impl EeJit {
         self.asm.cmp_rr64(Reg::Rax, Reg::R14);
         self.asm.jcc(Cc::A, lbl_near);
         self.asm.bind(lbl_go);
+        self.asm.bind(lbl_loop_top);
 
         let body_len = if ends_with_branch { block_len - 2 } else { block_len };
 
@@ -926,6 +949,8 @@ impl EeJit {
                 br_pc,
                 ds_pc,
                 br_idx as i32,
+                start_pc,
+                lbl_loop_top,
                 &mut slow_stubs,
             );
         } else if stopped_uninlineable {
@@ -951,7 +976,7 @@ impl EeJit {
         self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
         self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
 
-        // Cold slow-path / SMC / post-IO-exit stubs.
+        // Cold slow-path / SMC / post-IO-exit / stall-to-limit stubs.
         for stub in slow_stubs {
             self.asm.bind(stub.label);
             if stub.post_io_exit {
@@ -966,6 +991,24 @@ impl EeJit {
                     self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, stub.next_pc.wrapping_add(4));
                 }
                 self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+                self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+                self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+                continue;
+            }
+            if stub.stall_limit_exit {
+                if stub.cycles_before > 0 {
+                    self.asm.add_ri64(Reg::R13, stub.cycles_before);
+                }
+                self.asm.mov_rm64(Reg::Rax, Reg::Rbp, OFF_STALL_DELTA);
+                self.asm.add_rr64(Reg::R13, Reg::Rax);
+                self.asm.mov_mi32(Reg::Rbp, OFF_PC, stub.pc);
+                if stub.next_pc_from_br_target {
+                    self.asm.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
+                    self.asm.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rax);
+                } else {
+                    self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, stub.next_pc);
+                }
+                self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, u8::from(stub.in_delay_slot));
                 self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
                 self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
                 continue;
@@ -1024,6 +1067,7 @@ struct SlowStub {
     cycles_before: i32,
     is_smc: bool,
     post_io_exit: bool,
+    stall_limit_exit: bool,
 }
 
 /// Translates a fetch PC to a physical offset inside 32 MiB EE Main RAM.
@@ -1329,6 +1373,7 @@ fn emit_inline_insn(
                 cycles_before,
                 is_smc: false,
                 post_io_exit: false,
+                stall_limit_exit: false,
             });
             a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             a.add_ri32(Reg::Rax, w.simm());
@@ -1349,6 +1394,7 @@ fn emit_inline_insn(
                 cycles_before,
                 is_smc: false,
                 post_io_exit: false,
+                stall_limit_exit: false,
             });
             a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             a.add_ri64(Reg::Rax, w.simm());
@@ -1478,6 +1524,7 @@ fn emit_inline_insn(
                 cycles_before,
                 is_smc: false,
                 post_io_exit: false,
+                stall_limit_exit: false,
             });
             a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
             a.jcc(Cc::E, slow);
@@ -1495,6 +1542,7 @@ fn emit_inline_insn(
         }
         op::COP2 => {
             let slow = a.new_label();
+            let stall_limit = a.new_label();
             slow_stubs.push(SlowStub {
                 label: slow,
                 pc: cur_pc,
@@ -1504,15 +1552,70 @@ fn emit_inline_insn(
                 cycles_before,
                 is_smc: false,
                 post_io_exit: false,
+                stall_limit_exit: false,
+            });
+            slow_stubs.push(SlowStub {
+                label: stall_limit,
+                pc: cur_pc,
+                next_pc,
+                next_pc_from_br_target: in_delay_slot,
+                in_delay_slot,
+                cycles_before,
+                is_smc: false,
+                post_io_exit: false,
+                stall_limit_exit: true,
             });
             a.test_mi8(Reg::Rbp, OFF_CU2_ENABLED, 1);
             a.jcc(Cc::E, slow);
-            a.mov_rr64(Reg::Rdi, Reg::Rbp);
-            a.mov_ri32(Reg::Rsi, w.0);
-            a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
-            a.call_mem(Reg::Rbp, OFF_COP2_HELPER);
-            a.test_rr32(Reg::Rax, Reg::Rax);
-            a.jcc(Cc::Ne, slow);
+
+            // Fast inline path for QMFC2 (rs == 0x01) and QMTC2 (rs == 0x05)
+            // when VU0 is completely idle (zero extern "C" call overhead).
+            if rs == 0x01 || rs == 0x05 {
+                let lbl_helper = a.new_label();
+                let lbl_cop2_done = a.new_label();
+                a.test_mi8(Reg::Rbp, OFF_VU0_IDLE, 1);
+                a.jcc(Cc::E, lbl_helper);
+                if rs == 0x01 {
+                    // QMFC2 rt, rd: gpr[rt] = vu0.vf[rd]
+                    if rt != 0 {
+                        a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
+                        a.movdqu_xm(Xmm::Xmm0, Reg::Rdx, (rd as i32) * 16);
+                        a.movdqu_mx(Reg::Rbx, gpr_lo(rt), Xmm::Xmm0);
+                    }
+                } else {
+                    // QMTC2 rt, rd: vu0.vf[rd] = gpr[rt] (vf00 is hardwired)
+                    if rd != 0 {
+                        a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rt));
+                        a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
+                        a.movdqu_mx(Reg::Rdx, (rd as i32) * 16, Xmm::Xmm0);
+                    }
+                }
+                a.jmp(lbl_cop2_done);
+
+                a.bind(lbl_helper);
+                a.mov_rr64(Reg::Rdi, Reg::Rbp);
+                a.mov_ri32(Reg::Rsi, w.0);
+                a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
+                a.call_mem(Reg::Rbp, OFF_COP2_HELPER);
+                a.cmp_ri32(Reg::Rax, 1);
+                a.jcc(Cc::E, slow);
+                a.cmp_ri32(Reg::Rax, 2);
+                a.jcc(Cc::E, stall_limit);
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
+                a.add_rr64(Reg::R13, Reg::Rdx);
+                a.bind(lbl_cop2_done);
+            } else {
+                a.mov_rr64(Reg::Rdi, Reg::Rbp);
+                a.mov_ri32(Reg::Rsi, w.0);
+                a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
+                a.call_mem(Reg::Rbp, OFF_COP2_HELPER);
+                a.cmp_ri32(Reg::Rax, 1);
+                a.jcc(Cc::E, slow);
+                a.cmp_ri32(Reg::Rax, 2);
+                a.jcc(Cc::E, stall_limit);
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
+                a.add_rr64(Reg::R13, Reg::Rdx);
+            }
         }
         op::PREF => {}
         _ => unreachable!("non-inlineable op passed to emit_inline_insn"),
@@ -1680,6 +1783,7 @@ fn emit_special(
                 cycles_before,
                 is_smc: false,
                 post_io_exit: false,
+                stall_limit_exit: false,
             });
             a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
@@ -1701,6 +1805,7 @@ fn emit_special(
                 cycles_before,
                 is_smc: false,
                 post_io_exit: false,
+                stall_limit_exit: false,
             });
             a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
@@ -1722,6 +1827,7 @@ fn emit_special(
                 cycles_before,
                 is_smc: false,
                 post_io_exit: false,
+                stall_limit_exit: false,
             });
             a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
@@ -1742,6 +1848,7 @@ fn emit_special(
                 cycles_before,
                 is_smc: false,
                 post_io_exit: false,
+                stall_limit_exit: false,
             });
             a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
@@ -2169,6 +2276,7 @@ fn emit_cop1(
         cycles_before,
         is_smc: false,
         post_io_exit: false,
+        stall_limit_exit: false,
     });
     a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
     a.jcc(Cc::E, slow);
@@ -2413,7 +2521,11 @@ unsafe extern "C" fn jit_div_helper(ctx_ptr: *mut JitContext, a: u32, b: u32, mo
 }
 
 /// Zero-exit COP2 (VU0 macro mode) helper invoked directly from compiled EE blocks.
-/// Returns `0` on completion or `1` to fall back to the interpreter (e.g. stall/reserved).
+///
+/// Return codes:
+/// - `0`: completed (with optional VU0 interlock stall cycles stored in `ctx.stall_delta`)
+/// - `1`: fall back to exact interpreter (`Reserved`, `Branch`, `UnknownControlReg`, or 0-cycle stall)
+/// - `2`: stalled until `ctx.limit` (with stall cycles stored in `ctx.stall_delta`; exits cleanly with `EXIT_LIMIT`)
 unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     ctx_ptr: *mut JitContext,
     raw_word: u32,
@@ -2428,9 +2540,33 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
 
+    ctx.stall_delta = 0;
     let rt_idx = Word(raw_word).rt();
     let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
-    match bus.exec_cop2(raw_word, rt_val, now) {
+
+    let mut cur_now = now;
+    let mut outcome = bus.exec_cop2(raw_word, rt_val, cur_now);
+    if matches!(outcome, Cop2Outcome::Stalled) && ctx.limit > cur_now {
+        let next_now = bus.cop2_stall_advance(cur_now, ctx.limit);
+        let adv = next_now.saturating_sub(cur_now);
+        if adv > 0 {
+            ctx.stall_delta = adv;
+            cur_now = next_now;
+            if cur_now < ctx.limit {
+                outcome = bus.exec_cop2(raw_word, rt_val, cur_now);
+            } else {
+                if let Some(vf) = bus.fast_vu0_vf_mut() {
+                    ctx.vu0_vf_ptr = vf.as_mut_ptr();
+                    ctx.vu0_idle = 1;
+                } else {
+                    ctx.vu0_idle = 0;
+                }
+                return 2;
+            }
+        }
+    }
+
+    let status = match outcome {
         Cop2Outcome::Completed => 0,
         Cop2Outcome::WriteGpr { rt, value } => {
             let idx = usize::from(rt) & 0x1F;
@@ -2446,11 +2582,24 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
             }
             0
         }
-        Cop2Outcome::Stalled
-        | Cop2Outcome::Reserved(_)
+        Cop2Outcome::Stalled => {
+            if ctx.stall_delta > 0 {
+                2
+            } else {
+                1
+            }
+        }
+        Cop2Outcome::Reserved(_)
         | Cop2Outcome::Branch { .. }
         | Cop2Outcome::UnknownControlReg { .. } => 1,
+    };
+    if let Some(vf) = bus.fast_vu0_vf_mut() {
+        ctx.vu0_vf_ptr = vf.as_mut_ptr();
+        ctx.vu0_idle = 1;
+    } else {
+        ctx.vu0_idle = 0;
     }
+    status
 }
 
 /// Zero-exit `LQC2` helper delivering a 128-bit quadword from `ctx.tmp_qword` to VU0.
@@ -2754,6 +2903,7 @@ fn emit_load(
         cycles_before,
         is_smc: false,
         post_io_exit: false,
+        stall_limit_exit: false,
     });
     slow_stubs.push(SlowStub {
         label: lbl_io_exit,
@@ -2764,6 +2914,7 @@ fn emit_load(
         cycles_before,
         is_smc: false,
         post_io_exit: true,
+        stall_limit_exit: false,
     });
 
     if opc == op::LWC1 {
@@ -2848,11 +2999,22 @@ fn emit_load(
         }
         op::LQC2 => {
             a.movdqu_xm_sib(Xmm::Xmm0, base, Reg::Rax, 0, 0);
+            let lbl_helper = a.new_label();
+            let lbl_lqc2_done = a.new_label();
+            a.test_mi8(Reg::Rbp, OFF_VU0_IDLE, 1);
+            a.jcc(Cc::E, lbl_helper);
+            if rt != 0 {
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
+                a.movdqu_mx(Reg::Rdx, (rt as i32) * 16, Xmm::Xmm0);
+            }
+            a.jmp(lbl_lqc2_done);
+            a.bind(lbl_helper);
             a.movdqu_mx(Reg::Rbp, OFF_TMP_QWORD, Xmm::Xmm0);
             a.mov_rr64(Reg::Rdi, Reg::Rbp);
             a.mov_ri32(Reg::Rsi, rt as u32);
             a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
             a.call_mem(Reg::Rbp, OFF_LQC2_HELPER);
+            a.bind(lbl_lqc2_done);
         }
         _ => unreachable!(),
     };
@@ -2907,6 +3069,7 @@ fn emit_store(
         cycles_before,
         is_smc: false,
         post_io_exit: false,
+        stall_limit_exit: false,
     });
     slow_stubs.push(SlowStub {
         label: lbl_smc,
@@ -2917,6 +3080,7 @@ fn emit_store(
         cycles_before,
         is_smc: true,
         post_io_exit: false,
+        stall_limit_exit: false,
     });
     slow_stubs.push(SlowStub {
         label: lbl_io_exit,
@@ -2927,6 +3091,7 @@ fn emit_store(
         cycles_before,
         is_smc: false,
         post_io_exit: true,
+        stall_limit_exit: false,
     });
 
     if opc == op::SWC1 {
@@ -2982,6 +3147,14 @@ fn emit_store(
             a.mov_mr32_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
         }
         op::SQC2 => {
+            let lbl_helper = a.new_label();
+            let lbl_sqc2_write = a.new_label();
+            a.test_mi8(Reg::Rbp, OFF_VU0_IDLE, 1);
+            a.jcc(Cc::E, lbl_helper);
+            a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
+            a.movdqu_xm(Xmm::Xmm0, Reg::Rdx, (rt as i32) * 16);
+            a.jmp(lbl_sqc2_write);
+            a.bind(lbl_helper);
             a.mov_mr32(Reg::Rbp, OFF_TMP_ADDR, Reg::Rax);
             a.mov_rr64(Reg::Rdi, Reg::Rbp);
             a.mov_ri32(Reg::Rsi, rt as u32);
@@ -2989,6 +3162,7 @@ fn emit_store(
             a.call_mem(Reg::Rbp, OFF_SQC2_HELPER);
             a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_TMP_ADDR);
             a.movdqu_xm(Xmm::Xmm0, Reg::Rbp, OFF_TMP_QWORD);
+            a.bind(lbl_sqc2_write);
             if base == Reg::R12 {
                 a.movdqu_mx_sib(Reg::R12, Reg::Rax, 0, 0, Xmm::Xmm0);
             } else {
@@ -3028,7 +3202,9 @@ fn emit_store(
 }
 
 /// Emits a branch or jump together with its delay slot and chains directly into
-/// the resolved target PC.
+/// the resolved target PC (with a tight direct jump back to `lbl_loop_top` for
+/// self-loops when no debugger stop PC is active).
+#[allow(clippy::too_many_arguments)]
 fn emit_branch_and_delay(
     a: &mut Asm,
     br: Word,
@@ -3036,6 +3212,8 @@ fn emit_branch_and_delay(
     br_pc: u32,
     ds_pc: u32,
     cycles_before_br: i32,
+    start_pc: u32,
+    lbl_loop_top: Label,
     slow_stubs: &mut Vec<SlowStub>,
 ) {
     let fallthrough = br_pc.wrapping_add(8);
@@ -3054,6 +3232,7 @@ fn emit_branch_and_delay(
             cycles_before: cycles_before_br,
             is_smc: false,
             post_io_exit: false,
+            stall_limit_exit: false,
         });
         a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
         a.jcc(Cc::E, lbl_slow);
@@ -3071,6 +3250,7 @@ fn emit_branch_and_delay(
             cycles_before: cycles_before_br,
             is_smc: false,
             post_io_exit: false,
+            stall_limit_exit: false,
         });
         a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
         a.jcc(Cc::E, lbl_slow);
@@ -3153,19 +3333,32 @@ fn emit_branch_and_delay(
         _ => unreachable!(),
     }
 
-    // Execute delay slot instruction if inlineable (and not itself a branch).
-    if ds.0 == 0 {
+    let can_self_loop = !is_likely && rel_target == start_pc;
+    let emit_fast_tail = |a: &mut Asm| {
         a.add_ri64(Reg::R13, cycles_before_br + 2);
         a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
+        if can_self_loop {
+            let lbl_chain = a.new_label();
+            a.cmp_ri32(Reg::Rdi, start_pc as i32);
+            a.jcc(Cc::Ne, lbl_chain);
+            a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+            a.jcc(Cc::E, lbl_chain);
+            a.cmp_rr64(Reg::R13, Reg::R14);
+            a.jcc(Cc::B, lbl_loop_top);
+            a.bind(lbl_chain);
+        }
         emit_chain_dispatch(a);
+    };
+
+    // Execute delay slot instruction if inlineable (and not itself a branch).
+    if ds.0 == 0 {
+        emit_fast_tail(a);
     } else if !is_branch_or_jump(ds) && can_inline_non_branch(ds) {
         // If the delay slot faults/MMIOs/SMCs, the cold stub reads `ctx.br_target`
         // into `ctx.next_pc`, sets `ctx.in_delay_slot = 1`, and advances cycles by
         // `cycles_before_br + 1` (the branch itself already executed!).
         emit_inline_insn(a, ds, ds_pc, 0, true, cycles_before_br + 1, slow_stubs);
-        a.add_ri64(Reg::R13, cycles_before_br + 2);
-        a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
-        emit_chain_dispatch(a);
+        emit_fast_tail(a);
     } else {
         // Non-inlineable delay slot (e.g. COP0/COP2/SYSCALL/branch-in-delay-slot):
         // branch has completed (`cycles_before_br + 1`), hand delay slot to interpreter.

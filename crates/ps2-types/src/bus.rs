@@ -126,6 +126,21 @@ pub trait EeBus: Device {
         false
     }
 
+    /// Advances VU0 while an EE COP2 instruction is stalled on VU0 micro-mode
+    /// interlock (`QMFC2.I`, `CFC2.I`, `VCALLMS`, `VWAITQ`, etc.) up to `limit`,
+    /// stopping at the exact cycle VU0 becomes ready and returning that cycle.
+    #[inline]
+    fn cop2_stall_advance(&mut self, now: Cycle, _limit: Cycle) -> Cycle {
+        now
+    }
+
+    /// Direct writable access to VU0's 32 vector registers (`vf[0..32]`) when
+    /// VU0 is completely idle (not running micro-mode and no pipelines active).
+    #[inline]
+    fn fast_vu0_vf_mut(&mut self) -> Option<&mut [[u32; 4]; 32]> {
+        None
+    }
+
     /// Snapshot of `(irq_and_cpcond0_bits, deadline_cycle)` used by zero-exit
     /// JIT MMIO helpers to detect whether an I/O access changed `INT0`, `INT1`,
     /// `CPCOND0`, or tightened the machine deadline.
