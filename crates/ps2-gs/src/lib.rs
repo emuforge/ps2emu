@@ -426,6 +426,37 @@ impl Gs {
         crtc::readout_rgba8(&self.vram, circuit, out_rgba)
     }
 
+    /// Reads the active PCRTC display frame into `out_rgba`, automatically
+    /// line-doubling interlaced `FRAME` mode (`SMODE2.INT == 1` and
+    /// `SMODE2.FFMD == 1` with `height > 256`) so all front ends receive the
+    /// full 4:3 picture height. Returns `(width, height, byte_len)`.
+    pub fn readout_display_frame(&self, out_rgba: &mut [u8]) -> (u32, u32, usize) {
+        let mut circuit = self.display_circuit();
+        let smode2 = self.privileged[Privileged::Smode2 as usize];
+        let interlaced_frame = (smode2 & 0x3) == 0x3 && circuit.height > 256;
+        if interlaced_frame {
+            circuit.height = (circuit.height / 2).max(64);
+        }
+        let written = self.readout_frame(circuit, out_rgba);
+        let w = u32::from(circuit.width);
+        let h = u32::from(circuit.height);
+        if interlaced_frame && written > 0 {
+            let row_bytes = (w as usize) * 4;
+            let doubled = written.saturating_mul(2);
+            if doubled <= out_rgba.len() {
+                for y in (0..h as usize).rev() {
+                    let src = y * row_bytes;
+                    let dst0 = (y * 2) * row_bytes;
+                    let dst1 = dst0 + row_bytes;
+                    out_rgba.copy_within(src..src + row_bytes, dst1);
+                    out_rgba.copy_within(src..src + row_bytes, dst0);
+                }
+                return (w, h * 2, doubled);
+            }
+        }
+        (w, h, written)
+    }
+
     /// Records a vertex kick (`XYZ2`, `XYZ3`, `XYZF2`, `XYZF3`) and draws the
     /// primitive when complete and `drawing_kick` is `true` (ps2tek, "GS
     /// Vertex Attributes").

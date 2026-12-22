@@ -285,16 +285,14 @@ impl Ps2Session {
     /// buffer and returns `(width, height, rgba_bytes)`.
     pub(crate) fn readout(&mut self) -> (usize, usize, &[u8]) {
         let circuit = self.machine.gs.display_circuit();
-        let width = usize::from(circuit.width);
-        let height = usize::from(circuit.height);
-        let needed = width * height * 4;
-        if self.rgba_buf.len() != needed {
-            self.rgba_buf.resize(needed, 0);
+        let max_needed = usize::from(circuit.width) * usize::from(circuit.height) * 4;
+        if self.rgba_buf.len() < max_needed {
+            self.rgba_buf.resize(max_needed, 0);
         }
-        self.width = width;
-        self.height = height;
-        let _ = self.machine.readout_picture(circuit, &mut self.rgba_buf);
-        (self.width, self.height, &self.rgba_buf)
+        let (w, h, len) = self.machine.gs.readout_display_frame(&mut self.rgba_buf);
+        self.width = w as usize;
+        self.height = h as usize;
+        (self.width, self.height, &self.rgba_buf[..len])
     }
 
     /// Computes a 32x24 [`Print`] of the current video frame.

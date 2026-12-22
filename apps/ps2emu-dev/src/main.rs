@@ -65,6 +65,8 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
   --irx                 `run`: load and execute an IOP .irx module under built-in ps2-bios
                         (auto-enabled when the input file has a .irx extension)
   --trace-syscalls      `run`: log EE SYSCALL entries and SIF1 BIND/CALL packets to stderr
+  --trace-sif           `run`: log SIF1 RESET/BIND/CALL packets to stderr (without syscall spam)
+  --dump-frame PATH     `run`: write the final displayed 1x frame as JPEG to PATH
 
 It ends with status 3 when the core refuses the ELF.
 ";
@@ -97,6 +99,8 @@ struct Options {
     bios: bool,
     irx: bool,
     trace_syscalls: bool,
+    trace_sif: bool,
+    dump_frame: Option<String>,
     #[cfg(feature = "firmware")]
     firmware: Option<String>,
     #[cfg(feature = "firmware")]
@@ -197,6 +201,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         bios: false,
         irx: false,
         trace_syscalls: false,
+        trace_sif: false,
+        dump_frame: None,
         #[cfg(feature = "firmware")]
         firmware: None,
         #[cfg(feature = "firmware")]
@@ -255,6 +261,10 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--bios" | "--with-bios" => opts.bios = true,
             "--irx" => opts.irx = true,
             "--trace-syscalls" => opts.trace_syscalls = true,
+            "--trace-sif" => opts.trace_sif = true,
+            "--dump-frame" => {
+                opts.dump_frame = Some(next_arg(rest, &mut i, "--dump-frame")?.to_owned());
+            }
             #[cfg(feature = "firmware")]
             "--firmware" => {
                 opts.firmware = Some(next_arg(rest, &mut i, "--firmware")?.to_owned());
@@ -612,13 +622,14 @@ fn drain_traced_sinks(
     }
 }
 
-/// Runs `machine` via [`Machine::step_ee_observed`] while logging EE `SYSCALL`
-/// entries (`0x8000_0180`, `ExcCode == 8`) and changed SIF1 `BIND`/`CALL`
-/// packets in IOP RAM (`SMCOM` / `0x0000_3000`) to `trace_out` up to
-/// `line_cap` lines, without mutating guest state.
+/// Runs `machine` via [`Machine::step_ee_observed`] while logging optional EE
+/// `SYSCALL` entries (`0x8000_0180`, `ExcCode == 8`) and changed SIF1
+/// `RESET`/`BIND`/`CALL` packets in IOP RAM (`SMCOM` / `0x0000_3000`) to
+/// `trace_out` up to `line_cap` lines, without mutating guest state.
 fn run_traced(
     machine: &mut Machine,
     mut opts: RunOptions<'_>,
+    trace_syscalls: bool,
     trace_out: &mut impl Write,
     line_cap: usize,
 ) -> RunSummary {
@@ -654,7 +665,7 @@ fn run_traced(
             let prev_iop_at = machine.iop.at;
             let _ = machine.step_ee_observed(&mut observer);
 
-            if machine.ee.pc == EE_COMMON_VECTOR && prev_pc != EE_COMMON_VECTOR {
+            if trace_syscalls && machine.ee.pc == EE_COMMON_VECTOR && prev_pc != EE_COMMON_VECTOR {
                 let exc_code = (machine.ee.cop0.cause_value() >> 2) & 0x1F;
                 if exc_code == EXC_CODE_SYSCALL {
                     let line = format_syscall_trace(
@@ -669,7 +680,8 @@ fn run_traced(
                 }
             }
 
-            if let Some(pkt) = read_sif1_recv_pkt(machine)
+            if machine.iop.at != prev_iop_at
+                && let Some(pkt) = read_sif1_recv_pkt(machine)
                 && pkt != last_sif1_pkt
             {
                 last_sif1_pkt = pkt;
@@ -912,12 +924,29 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 };
                 let start = Instant::now();
                 let before = cpu_seconds(start);
-                let summary = if opts.trace_syscalls {
+                let summary = if opts.trace_syscalls || opts.trace_sif {
                     let mut stderr = std::io::stderr().lock();
-                    run_traced(&mut machine, run_opts, &mut stderr, TRACE_SYSCALLS_LINE_CAP)
+                    let cap = if opts.trace_syscalls { TRACE_SYSCALLS_LINE_CAP } else { 4096 };
+                    run_traced(&mut machine, run_opts, opts.trace_syscalls, &mut stderr, cap)
                 } else {
                     machine.run_headless_with_options(run_opts)
                 };
+                if let Some(path) = opts.dump_frame.as_deref() {
+                    let mut rgba = vec![0u8; 1024 * 1024 * 4];
+                    let (w, h, len) = machine.gs.readout_display_frame(&mut rgba);
+                    if w > 0 && h > 0 && len > 0 {
+                        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+                        for px in rgba[..len].chunks_exact(4) {
+                            rgb.extend_from_slice(&px[..3]);
+                        }
+                        let mut jpeg = Vec::new();
+                        let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 92);
+                        encoder
+                            .encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+                            .map_err(|e| format!("{path}: jpeg encode failed: {e}"))?;
+                        std::fs::write(path, &jpeg).map_err(|e| format!("{path}: {e}"))?;
+                    }
+                }
                 let elapsed_s = (cpu_seconds(start) - before).max(0.0);
                 let denom = summary.frames.max(1) as f64;
                 let us = elapsed_s * 1e6 / denom;
@@ -1196,6 +1225,8 @@ mod tests {
             bios: false,
             irx: false,
             trace_syscalls: false,
+            trace_sif: false,
+            dump_frame: None,
         };
         assert!(dispatch(&ok_opts, &elf, None).is_ok());
 
@@ -1318,6 +1349,7 @@ mod tests {
                 kputchar_sink: Some(&mut sink),
                 iop_tty_ring: Some(IopTtyRing::BIOS_DEFAULT),
             },
+            true,
             &mut trace_buf,
             TRACE_SYSCALLS_LINE_CAP,
         );
