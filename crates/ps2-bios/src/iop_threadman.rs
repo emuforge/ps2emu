@@ -18,8 +18,8 @@ use crate::iop_state::{
     STATE_TH_CUR_TID, STATE_TH_EF_TABLE, STATE_TH_FPL_TABLE, STATE_TH_MBX_TABLE,
     STATE_TH_READY_SEQ, STATE_TH_SEMA_TABLE, STATE_TH_SYS_STATUS, STATE_TH_SYSTIME_HI,
     STATE_TH_SYSTIME_LO, STATE_TH_TCB_TABLE, STATE_TH_TICK_FN, STATE_TH_VPL_TABLE,
-    STATE_TH_WAIT_AUX, STATE_VBLANK_END_CNT, STATE_VBLANK_HANDLERS, STATE_VBLANK_POLL_FN,
-    STATE_VBLANK_START_CNT, STATE_VBLANK_STATE, STATE_VBLANK_WAITERS,
+    STATE_TH_WAIT_AUX, STATE_TIMR_HANDLERS, STATE_VBLANK_END_CNT, STATE_VBLANK_HANDLERS,
+    STATE_VBLANK_POLL_FN, STATE_VBLANK_START_CNT, STATE_VBLANK_STATE, STATE_VBLANK_WAITERS,
 };
 use crate::irx::{
     EXPORT_NAME_LOADCORE, EXPORT_NAME_SYSMEM, EXPORT_NAME_THBASE, EXPORT_NAME_THEVENT,
@@ -4465,7 +4465,11 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.sll(reg::T6, reg::T6, 3); // move to bit 3
     b.asm.and(reg::T6, reg::T6, reg::T4); // mask with I_MASK bit 3
     b.asm.or(reg::T7, reg::T7, reg::T6);
-    b.asm.andi(reg::T7, reg::T7, (1 << 3) | (1 << 9));
+    b.asm.li32(
+        reg::T8,
+        (1 << 3) | (1 << 9) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 14) | (1 << 15) | (1 << 16),
+    );
+    b.asm.and(reg::T7, reg::T7, reg::T8);
     b.asm.or(reg::T2, reg::T2, reg::T7);
     let poll_fast_ret = b.asm.new_label();
     b.asm.beq(reg::T2, reg::ZERO, poll_fast_ret);
@@ -4497,9 +4501,9 @@ pub fn build_vblank_irx() -> Vec<u8> {
 
     // Bit 9: SPU2 (`IopIrq::Spu2`): dispatch registered `INTRMANI` handler.
     b.asm.bind(poll_chk_spu2);
-    let poll_chk_start = b.asm.new_label();
+    let poll_chk_tmrs = b.asm.new_label();
     b.asm.andi(reg::T3, reg::S0, 1 << 9);
-    b.asm.beq(reg::T3, reg::ZERO, poll_chk_start);
+    b.asm.beq(reg::T3, reg::ZERO, poll_chk_tmrs);
     b.asm.nop();
     b.asm.li32(reg::T0, IOP_I_STAT);
     b.asm.li32(reg::T1, !(1u32 << 9));
@@ -4507,7 +4511,7 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_TABLE + 9 * 8);
     b.asm.lw(reg::A0, reg::ZERO, STATE_INTR_TABLE + 9 * 8 + 4);
     b.asm.nop();
-    b.asm.beq(reg::T4, reg::ZERO, poll_chk_start);
+    b.asm.beq(reg::T4, reg::ZERO, poll_chk_tmrs);
     b.asm.nop();
     b.asm.addiu(reg::T5, reg::ZERO, 1);
     b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
@@ -4515,8 +4519,60 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
 
+    // Bits 4, 5, 6, 14, 15, 16: IOP hardware timers 0..5 (`TIMEMANI` / `INTRMANI`).
+    b.asm.bind(poll_chk_tmrs);
+    for (ti, &(irq_bit, tmr_base)) in [
+        (4u32, 0xBF80_1100u32),
+        (5, 0xBF80_1110),
+        (6, 0xBF80_1120),
+        (14, 0xBF80_1480),
+        (15, 0xBF80_1490),
+        (16, 0xBF80_14A0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let next_tmr = b.asm.new_label();
+        let try_intr = b.asm.new_label();
+        b.asm.li32(reg::T1, 1u32 << irq_bit);
+        b.asm.and(reg::T3, reg::S0, reg::T1);
+        b.asm.beq(reg::T3, reg::ZERO, next_tmr);
+        b.asm.nop();
+        // Ack I_STAT bit and read timer mode register (+4) to clear CMP/OVF flags.
+        b.asm.li32(reg::T0, IOP_I_STAT);
+        b.asm.li32(reg::T1, !(1u32 << irq_bit));
+        b.asm.sw(reg::T1, reg::T0, 0);
+        b.asm.li32(reg::T0, tmr_base);
+        b.asm.lw(reg::T2, reg::T0, 4); // clears hardware CMP/OVF flags
+        // Prefer TIMEMANI compare handler, then overflow handler, then INTRMANI handler.
+        let h_off = STATE_TIMR_HANDLERS + (ti as i16) * 16;
+        b.asm.lw(reg::T4, reg::ZERO, h_off); // cmp_fn
+        b.asm.lw(reg::A0, reg::ZERO, h_off + 4); // cmp_arg
+        b.asm.nop();
+        b.asm.beq(reg::T4, reg::ZERO, try_intr);
+        b.asm.nop();
+        b.asm.addiu(reg::T5, reg::ZERO, 1);
+        b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+        b.asm.jalr(reg::RA, reg::T4);
+        b.asm.nop();
+        b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+        b.asm.beq(reg::ZERO, reg::ZERO, next_tmr);
+        b.asm.nop();
+        b.asm.bind(try_intr);
+        b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_TABLE + (irq_bit as i16) * 8);
+        b.asm.lw(reg::A0, reg::ZERO, STATE_INTR_TABLE + (irq_bit as i16) * 8 + 4);
+        b.asm.nop();
+        b.asm.beq(reg::T4, reg::ZERO, next_tmr);
+        b.asm.nop();
+        b.asm.addiu(reg::T5, reg::ZERO, 1);
+        b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+        b.asm.jalr(reg::RA, reg::T4);
+        b.asm.nop();
+        b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+        b.asm.bind(next_tmr);
+    }
+
     // Bit 0: VblankStart.
-    b.asm.bind(poll_chk_start);
     let poll_chk_end = b.asm.new_label();
     b.asm.andi(reg::T3, reg::S0, 1);
     b.asm.beq(reg::T3, reg::ZERO, poll_chk_end);

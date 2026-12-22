@@ -1709,6 +1709,7 @@ pub fn build_timemani_irx() -> Vec<u8> {
     let lbl_start_tmr = b.asm.new_label();
     let lbl_stop_tmr = b.asm.new_label();
     let sub_tmr_base = b.asm.new_label();
+    let sub_tmr_irq_bit = b.asm.new_label();
 
     let exports = sparse_exports(&[
         (0x00, lbl_start),
@@ -1763,6 +1764,24 @@ pub fn build_timemani_irx() -> Vec<u8> {
     b.asm.sll(reg::T0, reg::T0, 4);
     b.asm.li32(reg::T1, 0xBF80_1480);
     b.asm.addu(reg::T0, reg::T1, reg::T0);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // Helper: compute `1 << irq_code` (`$t8`) for timer index `$a0` (`0..=5`).
+    b.asm.bind(sub_tmr_irq_bit);
+    let ib_hi = b.asm.new_label();
+    let ib_shift = b.asm.new_label();
+    b.asm.sltiu(reg::T7, reg::A0, 3);
+    b.asm.beq(reg::T7, reg::ZERO, ib_hi);
+    b.asm.nop();
+    b.asm.addiu(reg::T7, reg::A0, 4);
+    b.asm.beq(reg::ZERO, reg::ZERO, ib_shift);
+    b.asm.nop();
+    b.asm.bind(ib_hi);
+    b.asm.addiu(reg::T7, reg::A0, 11);
+    b.asm.bind(ib_shift);
+    b.asm.addiu(reg::T8, reg::ZERO, 1);
+    b.asm.sllv(reg::T8, reg::T8, reg::T7);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -1959,6 +1978,7 @@ pub fn build_timemani_irx() -> Vec<u8> {
     // 14h SetTimerHandler($a0 = timid, $a1 = compare, $a2 = handler, $a3 = common)
     b.asm.bind(lbl_set_handler);
     let sh_bad = b.asm.new_label();
+    let sh_no_en = b.asm.new_label();
     b.asm.sltiu(reg::T0, reg::A0, 6);
     b.asm.beq(reg::T0, reg::ZERO, sh_bad);
     b.asm.nop();
@@ -1970,6 +1990,20 @@ pub fn build_timemani_irx() -> Vec<u8> {
     b.asm.bal(sub_tmr_base);
     b.asm.nop();
     b.asm.sw(reg::A1, reg::T0, 8); // target = compare
+    b.asm.beq(reg::A2, reg::ZERO, sh_no_en);
+    b.asm.nop();
+    b.asm.lw(reg::T3, reg::T0, 4);
+    b.asm.nop();
+    b.asm.ori(reg::T3, reg::T3, 0x0058); // ZERO_RETURN | CMP_IRQ | REPEAT
+    b.asm.sw(reg::T3, reg::T0, 4);
+    b.asm.bal(sub_tmr_irq_bit);
+    b.asm.nop();
+    b.asm.li32(reg::T4, IOP_I_MASK);
+    b.asm.lw(reg::T5, reg::T4, 0);
+    b.asm.nop();
+    b.asm.or(reg::T5, reg::T5, reg::T8);
+    b.asm.sw(reg::T5, reg::T4, 0);
+    b.asm.bind(sh_no_en);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.jr(reg::T9);
     b.asm.nop();
@@ -1981,15 +2015,33 @@ pub fn build_timemani_irx() -> Vec<u8> {
     // 15h SetOverflowHandler($a0 = timid, $a1 = handler, $a2 = common)
     b.asm.bind(lbl_set_ovf_handler);
     let soh_bad = b.asm.new_label();
+    let soh_no_en = b.asm.new_label();
     b.asm.sltiu(reg::T0, reg::A0, 6);
     b.asm.beq(reg::T0, reg::ZERO, soh_bad);
     b.asm.nop();
+    b.asm.mov(reg::T9, reg::RA);
     b.asm.sll(reg::T2, reg::A0, 4);
     b.asm.addiu(reg::T2, reg::T2, STATE_TIMR_HANDLERS);
     b.asm.sw(reg::A1, reg::T2, 8);
     b.asm.sw(reg::A2, reg::T2, 12);
+    b.asm.beq(reg::A1, reg::ZERO, soh_no_en);
+    b.asm.nop();
+    b.asm.bal(sub_tmr_base);
+    b.asm.nop();
+    b.asm.lw(reg::T3, reg::T0, 4);
+    b.asm.nop();
+    b.asm.ori(reg::T3, reg::T3, 0x0060); // OVF_IRQ | REPEAT
+    b.asm.sw(reg::T3, reg::T0, 4);
+    b.asm.bal(sub_tmr_irq_bit);
+    b.asm.nop();
+    b.asm.li32(reg::T4, IOP_I_MASK);
+    b.asm.lw(reg::T5, reg::T4, 0);
+    b.asm.nop();
+    b.asm.or(reg::T5, reg::T5, reg::T8);
+    b.asm.sw(reg::T5, reg::T4, 0);
+    b.asm.bind(soh_no_en);
     b.asm.mov(reg::V0, reg::ZERO);
-    b.asm.jr(reg::RA);
+    b.asm.jr(reg::T9);
     b.asm.nop();
     b.asm.bind(soh_bad);
     b.asm.addiu(reg::V0, reg::ZERO, -1);
@@ -2066,16 +2118,44 @@ pub fn build_timemani_irx() -> Vec<u8> {
     // 17h StartHardTimer($a0 = timid)
     b.asm.bind(lbl_start_tmr);
     let st_bad = b.asm.new_label();
+    let st_no_cmp = b.asm.new_label();
+    let st_no_ovf = b.asm.new_label();
+    let st_no_irq = b.asm.new_label();
     b.asm.sltiu(reg::T0, reg::A0, 6);
     b.asm.beq(reg::T0, reg::ZERO, st_bad);
     b.asm.nop();
     b.asm.mov(reg::T9, reg::RA);
     b.asm.bal(sub_tmr_base);
     b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::T0, 0); // count = 0
     b.asm.lw(reg::T2, reg::T0, 4);
     b.asm.addiu(reg::T3, reg::ZERO, !1i16); // fills load-delay slot of $t2
     b.asm.and(reg::T2, reg::T2, reg::T3); // clear gate enable
+    b.asm.sll(reg::T4, reg::A0, 4);
+    b.asm.addiu(reg::T4, reg::T4, STATE_TIMR_HANDLERS);
+    b.asm.lw(reg::T5, reg::T4, 0); // cmp_fn
+    b.asm.lw(reg::T6, reg::T4, 8); // ovf_fn
+    b.asm.nop();
+    b.asm.beq(reg::T5, reg::ZERO, st_no_cmp);
+    b.asm.nop();
+    b.asm.ori(reg::T2, reg::T2, 0x0058); // ZERO_RETURN | CMP_IRQ | REPEAT
+    b.asm.bind(st_no_cmp);
+    b.asm.beq(reg::T6, reg::ZERO, st_no_ovf);
+    b.asm.nop();
+    b.asm.ori(reg::T2, reg::T2, 0x0060); // OVF_IRQ | REPEAT
+    b.asm.bind(st_no_ovf);
     b.asm.sw(reg::T2, reg::T0, 4);
+    b.asm.or(reg::T5, reg::T5, reg::T6);
+    b.asm.beq(reg::T5, reg::ZERO, st_no_irq);
+    b.asm.nop();
+    b.asm.bal(sub_tmr_irq_bit);
+    b.asm.nop();
+    b.asm.li32(reg::T4, IOP_I_MASK);
+    b.asm.lw(reg::T5, reg::T4, 0);
+    b.asm.nop();
+    b.asm.or(reg::T5, reg::T5, reg::T8);
+    b.asm.sw(reg::T5, reg::T4, 0);
+    b.asm.bind(st_no_irq);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.jr(reg::T9);
     b.asm.nop();
@@ -2097,6 +2177,14 @@ pub fn build_timemani_irx() -> Vec<u8> {
     b.asm.addiu(reg::T3, reg::ZERO, !0x30i16); // fills load-delay slot of $t2
     b.asm.and(reg::T2, reg::T2, reg::T3); // disable compare & overflow IRQs
     b.asm.sw(reg::T2, reg::T0, 4);
+    b.asm.bal(sub_tmr_irq_bit);
+    b.asm.nop();
+    b.asm.nor(reg::T8, reg::T8, reg::ZERO);
+    b.asm.li32(reg::T4, IOP_I_MASK);
+    b.asm.lw(reg::T5, reg::T4, 0);
+    b.asm.nop();
+    b.asm.and(reg::T5, reg::T5, reg::T8);
+    b.asm.sw(reg::T5, reg::T4, 0);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.jr(reg::T9);
     b.asm.nop();
@@ -2732,13 +2820,15 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.nop();
 
     // 08h StartModule($a0 = id, $a1 = name, $a2 = arglen, $a3 = args):
-    // saves caller `$gp`, loads module `$gp` from `STATE_MODLOAD_GP_TABLE` when
-    // non-zero, runs entry, restores `$gp`, and returns `$v0 = id`, `$v1 = ret`.
+    // builds standard PS2 IOP `(argc, char *argv[])` with `argv[0] = name` and
+    // `argv[1..]` pointing to each NUL-delimited argument inside `args[0..arglen]`,
+    // loads module `$gp` from `STATE_MODLOAD_GP_TABLE` when non-zero, runs entry,
+    // restores `$gp`, and returns `$v0 = id`, `$v1 = ret`.
     b.asm.bind(lbl_start_mod);
-    b.asm.addiu(reg::SP, reg::SP, -16);
-    b.asm.sw(reg::S0, reg::SP, 0);
-    b.asm.sw(reg::RA, reg::SP, 4);
-    b.asm.sw(reg::GP, reg::SP, 8);
+    b.asm.addiu(reg::SP, reg::SP, -160);
+    b.asm.sw(reg::S0, reg::SP, 144);
+    b.asm.sw(reg::RA, reg::SP, 148);
+    b.asm.sw(reg::GP, reg::SP, 152);
     let sm_bad = b.asm.new_label();
     b.asm.blez(reg::A0, sm_bad);
     b.asm.nop();
@@ -2756,29 +2846,84 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.beq(reg::T1, reg::ZERO, sm_bad);
     b.asm.nop();
+
+    // Build `char *argv[32]` at `SP+16..+143`: `argv[0] = name`, followed by each
+    // non-empty NUL-terminated string inside `args[0..arglen]`.
+    b.asm.mov(reg::T5, reg::ZERO); // argc = 0
+    b.asm.addiu(reg::T6, reg::SP, 16); // argv cursor
+    let sm_no_name = b.asm.new_label();
+    b.asm.beq(reg::A1, reg::ZERO, sm_no_name);
+    b.asm.nop();
+    b.asm.sw(reg::A1, reg::T6, 0);
+    b.asm.addiu(reg::T5, reg::T5, 1);
+    b.asm.addiu(reg::T6, reg::T6, 4);
+    b.asm.bind(sm_no_name);
+
+    let sm_args_done = b.asm.new_label();
+    b.asm.blez(reg::A2, sm_args_done);
+    b.asm.nop();
+    b.asm.beq(reg::A3, reg::ZERO, sm_args_done);
+    b.asm.nop();
+    b.asm.mov(reg::T7, reg::A3); // cur = args
+    b.asm.addu(reg::T8, reg::A3, reg::A2); // end = args + arglen
+    let sm_arg_loop = b.asm.here();
+    b.asm.sltu(reg::T9, reg::T7, reg::T8);
+    b.asm.beq(reg::T9, reg::ZERO, sm_args_done);
+    b.asm.nop();
+    b.asm.sltiu(reg::T9, reg::T5, 31);
+    b.asm.beq(reg::T9, reg::ZERO, sm_args_done);
+    b.asm.nop();
+    // Skip any NUL padding bytes before the next argument string.
+    b.asm.lbu(reg::T9, reg::T7, 0);
+    b.asm.nop();
+    let sm_got_arg = b.asm.new_label();
+    b.asm.bne(reg::T9, reg::ZERO, sm_got_arg);
+    b.asm.nop();
+    b.asm.addiu(reg::T7, reg::T7, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sm_arg_loop);
+    b.asm.nop();
+    b.asm.bind(sm_got_arg);
+    b.asm.sw(reg::T7, reg::T6, 0);
+    b.asm.addiu(reg::T5, reg::T5, 1);
+    b.asm.addiu(reg::T6, reg::T6, 4);
+    // Advance `cur` past this NUL-terminated string.
+    let sm_skip = b.asm.here();
+    b.asm.sltu(reg::T9, reg::T7, reg::T8);
+    b.asm.beq(reg::T9, reg::ZERO, sm_args_done);
+    b.asm.nop();
+    b.asm.lbu(reg::T9, reg::T7, 0);
+    b.asm.addiu(reg::T7, reg::T7, 1); // fills load-delay slot
+    b.asm.bne(reg::T9, reg::ZERO, sm_skip);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, sm_arg_loop);
+    b.asm.nop();
+
+    b.asm.bind(sm_args_done);
+    b.asm.sw(reg::ZERO, reg::T6, 0); // argv[argc] = NULL
+
     let sm_keep_gp = b.asm.new_label();
     b.asm.beq(reg::T4, reg::ZERO, sm_keep_gp);
     b.asm.nop();
     b.asm.mov(reg::GP, reg::T4);
     b.asm.bind(sm_keep_gp);
-    b.asm.mov(reg::A0, reg::A2); // argc/arglen
-    b.asm.mov(reg::A1, reg::A3); // argv/args
+    b.asm.mov(reg::A0, reg::T5); // argc
+    b.asm.addiu(reg::A1, reg::SP, 16); // argv
     b.asm.jalr(reg::RA, reg::T1);
     b.asm.nop();
     b.asm.mov(reg::V1, reg::V0);
     b.asm.mov(reg::V0, reg::S0);
-    b.asm.lw(reg::S0, reg::SP, 0);
-    b.asm.lw(reg::RA, reg::SP, 4);
-    b.asm.lw(reg::GP, reg::SP, 8);
-    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.lw(reg::S0, reg::SP, 144);
+    b.asm.lw(reg::RA, reg::SP, 148);
+    b.asm.lw(reg::GP, reg::SP, 152);
+    b.asm.addiu(reg::SP, reg::SP, 160);
     b.asm.jr(reg::RA);
     b.asm.nop();
     b.asm.bind(sm_bad);
     b.asm.addiu(reg::V0, reg::ZERO, -1);
-    b.asm.lw(reg::S0, reg::SP, 0);
-    b.asm.lw(reg::RA, reg::SP, 4);
-    b.asm.lw(reg::GP, reg::SP, 8);
-    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.lw(reg::S0, reg::SP, 144);
+    b.asm.lw(reg::RA, reg::SP, 148);
+    b.asm.lw(reg::GP, reg::SP, 152);
+    b.asm.addiu(reg::SP, reg::SP, 160);
     b.asm.jr(reg::RA);
     b.asm.nop();
 

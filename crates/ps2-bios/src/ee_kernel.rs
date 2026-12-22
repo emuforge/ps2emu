@@ -1250,7 +1250,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // SIF0 in an interrupt handler), return 0 (standard `sceSifSetDma` busy
     // status) so user mode retries with interrupts enabled instead of deadlocking.
     a.li32(reg::T0, EE_D6_CHCR);
-    a.addiu(reg::T2, reg::ZERO, 8192);
+    a.lui(reg::T2, 1); // 65536 poll iterations
     let sys77_wait = a.here();
     a.lw(reg::T1, reg::T0, 0);
     a.andi(reg::T1, reg::T1, 0x0100);
@@ -1272,6 +1272,12 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.nop();
     a.addiu(reg::T1, reg::ZERO, 64);
     a.bind(sys77_len_ok);
+
+    // Read IOP SIFCMD receive buffer address (`SMCOM & 0x00FF_FFFF`) into `$t9`.
+    a.li32(reg::T0, EE_SIF_SMCOM);
+    a.lw(reg::T9, reg::T0, 0);
+    a.li32(reg::T7, 0x00FF_FFFF);
+    a.and(reg::T9, reg::T9, reg::T7);
 
     a.mov(reg::T0, reg::A0); // sdd pointer
     a.li32(reg::T2, EE_SIF_CHAIN_ADDR); // chain write cursor
@@ -1301,15 +1307,22 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.and(reg::T3, reg::T3, reg::T7);
     a.bind(sys77_addr_ok);
 
-    // Mask IOP destination address to 24 bits; set both END (bit 31) and IRQ
-    // (bit 30) on the final descriptor so IOP ch 10 stops after draining this
-    // batch and waits for `LOADCORE` to dispatch and re-arm ch 10.
+    // Mask IOP destination address to 24 bits; set END (bit 31) + IRQ (bit 30)
+    // only on descriptors targeting `SMCOM` (SIFCMD/RPC packets that `LOADCORE`
+    // must dispatch before the next command overwrites `SMCOM`) or carrying
+    // `SIF_DMA_ERT` (`0x40`). Raw EE->IOP data transfers (e.g. CRI_ADXI/NUSOUND
+    // streaming buffers) leave END/IRQ clear so IOP ch 10 stays armed continuously.
     a.li32(reg::T7, 0x00FF_FFFF);
     a.and(reg::T4, reg::T4, reg::T7);
-    a.addiu(reg::T7, reg::ZERO, 1);
+    let sys77_set_end_irq = a.new_label();
     let sys77_not_last_tag = a.new_label();
-    a.bne(reg::T1, reg::T7, sys77_not_last_tag);
+    a.beq(reg::T4, reg::T9, sys77_set_end_irq);
     a.nop();
+    a.lw(reg::T8, reg::T0, 12); // attr
+    a.andi(reg::T8, reg::T8, 0x0040); // SIF_DMA_ERT
+    a.beq(reg::T8, reg::ZERO, sys77_not_last_tag);
+    a.nop();
+    a.bind(sys77_set_end_irq);
     a.lui(reg::T7, 0xC000);
     a.or(reg::T4, reg::T4, reg::T7);
     a.bind(sys77_not_last_tag);

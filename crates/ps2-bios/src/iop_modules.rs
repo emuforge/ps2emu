@@ -3109,26 +3109,64 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.nop();
 
     // 11h sceSdVoiceTrans($a0 = chan, $a1 = mode, $a2 = iop_addr, $a3 = spu_byte_addr, SP+16 = size):
-    // Programs Core 0/1 TSA, disables AutoDMA on this core, and starts real IOP
-    // DMA ch 4 (`1F80_10C0h`) or ch 7 (`1F80_1500h`). Uses 16-word (64 B) slice
-    // mode when size >= 64 so transfers up to 4 MiB never overflow 16-bit BCR.
+    // Programs Core 0/1 TSA. When `mode & 0x08` (`SD_TRANS_BY_IO`) is set, transfers
+    // halfwords directly via `SPU2 DATA` (`+0x1AC`) without disturbing AutoDMA or DMA
+    // channels; otherwise disables AutoDMA on this core and starts IOP DMA ch 4 or 7.
     b.asm.bind(lbl_voice_trans);
     b.asm.lw(reg::T7, reg::SP, 16); // size in bytes
     b.asm.andi(reg::T0, reg::A0, 1); // core 0 or 1
     b.asm.sll(reg::T1, reg::T0, 10);
     b.asm.li32(reg::T2, IOP_SPU2_BASE);
     b.asm.addu(reg::T2, reg::T2, reg::T1);
+    // Write TSA = spu_byte_addr >> 1 (halfword address).
+    b.asm.srl(reg::T3, reg::A3, 1);
+    b.asm.srl(reg::T4, reg::T3, 16);
+    b.asm.sh(reg::T4, reg::T2, 0x1A8); // TSA_HI
+    b.asm.sh(reg::T3, reg::T2, 0x1AA); // TSA_LO
+
+    // Check `mode & 0x08` (`SD_TRANS_BY_IO`): programmed I/O through `DATA` (`+0x1AC`).
+    let vt_by_dma = b.asm.new_label();
+    b.asm.andi(reg::T3, reg::A1, 0x08);
+    b.asm.beq(reg::T3, reg::ZERO, vt_by_dma);
+    b.asm.nop();
+    b.asm.mov(reg::T6, reg::A2); // iop cursor
+    b.asm.srl(reg::T5, reg::T7, 1); // halfword count
+    let vt_io_read = b.asm.new_label();
+    let vt_io_done = b.asm.new_label();
+    b.asm.andi(reg::T3, reg::A1, 1);
+    b.asm.bne(reg::T3, reg::ZERO, vt_io_read);
+    b.asm.nop();
+    let vt_io_wloop = b.asm.here();
+    b.asm.beq(reg::T5, reg::ZERO, vt_io_done);
+    b.asm.nop();
+    b.asm.lhu(reg::T4, reg::T6, 0);
+    b.asm.addiu(reg::T6, reg::T6, 2); // fills load-delay slot
+    b.asm.sh(reg::T4, reg::T2, 0x1AC); // DATA
+    b.asm.addiu(reg::T5, reg::T5, -1);
+    b.asm.beq(reg::ZERO, reg::ZERO, vt_io_wloop);
+    b.asm.nop();
+    b.asm.bind(vt_io_read);
+    let vt_io_rloop = b.asm.here();
+    b.asm.beq(reg::T5, reg::ZERO, vt_io_done);
+    b.asm.nop();
+    b.asm.lhu(reg::T4, reg::T2, 0x1AC); // DATA
+    b.asm.addiu(reg::T5, reg::T5, -1); // fills load-delay slot
+    b.asm.sh(reg::T4, reg::T6, 0);
+    b.asm.addiu(reg::T6, reg::T6, 2);
+    b.asm.beq(reg::ZERO, reg::ZERO, vt_io_rloop);
+    b.asm.nop();
+    b.asm.bind(vt_io_done);
+    b.asm.mov(reg::V0, reg::T7);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.asm.bind(vt_by_dma);
     // Clear AutoDMA on this core and mark block_active[core] = 0.
     b.asm.sh(reg::ZERO, reg::T2, 0x1B0); // ADMA_CTRL = 0
     b.la_reloc(reg::T3, lbl_sd_data);
     b.asm.sll(reg::T4, reg::T0, 2);
     b.asm.addu(reg::T3, reg::T3, reg::T4);
     b.asm.sw(reg::ZERO, reg::T3, 36); // sd_block_active[chan] = 0
-    // Write TSA = spu_byte_addr >> 1 (halfword address).
-    b.asm.srl(reg::T3, reg::A3, 1);
-    b.asm.srl(reg::T4, reg::T3, 16);
-    b.asm.sh(reg::T4, reg::T2, 0x1A8); // TSA_HI
-    b.asm.sh(reg::T3, reg::T2, 0x1AA); // TSA_LO
 
     // Select DMA channel base: Core 0 -> ch 4 (`1F80_10C0h`), Core 1 -> ch 7 (`1F80_1500h`).
     let vt_core1 = b.asm.new_label();
@@ -3422,7 +3460,7 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.sw(reg::T6, reg::T7, 0x4); // BCR
     b.asm.li32(reg::T6, 0x0100_0201); // CHCR: start + slice sync + from RAM
     b.asm.sw(reg::T6, reg::T7, 0x8); // CHCR
-    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.mov(reg::V0, reg::A3); // return transferred size on success
     b.asm.jr(reg::RA);
     b.asm.nop();
 
