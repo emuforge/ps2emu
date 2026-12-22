@@ -1250,7 +1250,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // SIF0 in an interrupt handler), return 0 (standard `sceSifSetDma` busy
     // status) so user mode retries with interrupts enabled instead of deadlocking.
     a.li32(reg::T0, EE_D6_CHCR);
-    a.addiu(reg::T2, reg::ZERO, 64);
+    a.addiu(reg::T2, reg::ZERO, 8192);
     let sys77_wait = a.here();
     a.lw(reg::T1, reg::T0, 0);
     a.andi(reg::T1, reg::T1, 0x0100);

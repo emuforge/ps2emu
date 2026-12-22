@@ -159,6 +159,8 @@ pub const STATE_VBLANK_END_CNT: i16 = 0x0C9C;
 pub const STATE_TH_READY_SEQ: i16 = 0x0CA0;
 /// `PADMAN` `SYSMEM`-allocated state block pointer (`0x0CA4`).
 pub const STATE_PAD_STATE_PTR: i16 = 0x0CA4;
+/// `MCMAN` `SYSMEM`-allocated 16 KB workspace pointer (`0x0CA8`).
+pub const STATE_MC_STATE_PTR: i16 = 0x0CA8;
 
 /// 4 KB read-only host-observable IOP `IOMAN` TTY ring buffer (`0x0000_1000..0x0000_1FFF`).
 pub const IOP_TTY_RING_ADDR: u32 = 0x0000_1000;

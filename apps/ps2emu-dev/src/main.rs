@@ -604,6 +604,17 @@ fn format_sif1_trace(machine: &Machine, pkt: &[u8; 64]) -> Option<String> {
                         let w5 = machine.iop.read_ram32(buff + 20);
                         let w6 = machine.iop.read_ram32(buff + 24);
                         let w7 = machine.iop.read_ram32(buff + 28);
+                        let extra32 = if send_size >= 48
+                            && (buff as usize).checked_add(48).is_some_and(|e| e <= ram_len)
+                        {
+                            let w8 = machine.iop.read_ram32(buff + 32);
+                            let w9 = machine.iop.read_ram32(buff + 36);
+                            let w10 = machine.iop.read_ram32(buff + 40);
+                            let w11 = machine.iop.read_ram32(buff + 44);
+                            format!(" buff32=[0x{w8:08x},0x{w9:08x},0x{w10:08x},0x{w11:08x}]")
+                        } else {
+                            String::new()
+                        };
                         let start = buff as usize;
                         let preview_len = (send_size as usize).min(64).min(ram_len - start);
                         let ascii: String = machine.iop.ram[start..start + preview_len]
@@ -611,7 +622,7 @@ fn format_sif1_trace(machine: &Machine, pkt: &[u8; 64]) -> Option<String> {
                             .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
                             .collect();
                         return Some(format!(
-                            "[trace] sif1 CALL sid=0x{sid:08x} fno=0x{fno:x} send={send_size} recv=0x{receive:08x} recv_size={recv_size} rmode=0x{rmode:x} server=0x{server:08x} buff=[0x{w0:08x},0x{w1:08x},0x{w2:08x},0x{w3:08x}] buff16=[0x{w4:08x},0x{w5:08x},0x{w6:08x},0x{w7:08x}] ascii=\"{ascii}\""
+                            "[trace] sif1 CALL sid=0x{sid:08x} fno=0x{fno:x} send={send_size} recv=0x{receive:08x} recv_size={recv_size} rmode=0x{rmode:x} server=0x{server:08x} buff=[0x{w0:08x},0x{w1:08x},0x{w2:08x},0x{w3:08x}] buff16=[0x{w4:08x},0x{w5:08x},0x{w6:08x},0x{w7:08x}]{extra32} ascii=\"{ascii}\""
                         ));
                     }
                     return Some(format!(
@@ -952,8 +963,8 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
             let is_irx = opts.is_irx_mode();
             for _ in 0..opts.times {
                 let (mut machine, exit_pc) = if let Some(state_path) = opts.load_state.as_deref() {
-                    let state_bytes = std::fs::read(state_path)
-                        .map_err(|e| format!("{state_path}: {e}"))?;
+                    let state_bytes =
+                        std::fs::read(state_path).map_err(|e| format!("{state_path}: {e}"))?;
                     let mut m = Machine::with_settings(settings);
                     m.set_headless(opts.headless);
                     m.set_cpu_mode(opts.cpu_mode);

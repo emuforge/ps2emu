@@ -18,6 +18,7 @@ pub mod ee_kernel;
 pub mod ee_threads;
 pub mod iop_boot;
 pub mod iop_kernel;
+pub mod iop_mc;
 pub mod iop_modules;
 pub mod iop_state;
 pub mod iop_sysclib;
@@ -138,8 +139,8 @@ pub fn build() -> BiosBuild {
         RomFile { name: "EESYNC", data: iop_kernel::build_eesync_irx() },
         RomFile { name: "SIO2MAN", data: iop_modules::build_sio2man_irx() },
         RomFile { name: "PADMAN", data: iop_modules::build_padman_irx() },
-        RomFile { name: "MCMAN", data: iop_modules::build_mcman_irx() },
-        RomFile { name: "MCSERV", data: iop_modules::build_mcserv_irx() },
+        RomFile { name: "MCMAN", data: iop_mc::build_mcman_irx() },
+        RomFile { name: "MCSERV", data: iop_mc::build_mcserv_irx() },
         RomFile { name: "CDVDMAN", data: iop_modules::build_cdvdman_irx() },
         RomFile { name: "CDVDFSV", data: iop_modules::build_cdvdfsv_irx() },
         RomFile { name: "LIBSD", data: iop_modules::build_libsd_irx() },

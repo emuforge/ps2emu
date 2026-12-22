@@ -3705,7 +3705,18 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.beq(reg::T0, reg::T1, god_done);
     b.asm.nop();
 
-    // Batch 1 delivered payload only; re-arm ch 10 and continue polling for `REND`.
+    // If an unrelated SIF1 packet (e.g. PADMAN CALL from another EE thread)
+    // arrived before EE's OTHER_DATA REND, dispatch it instead of dropping it.
+    let god_rearm = b.asm.new_label();
+    b.asm.beq(reg::T0, reg::ZERO, god_rearm);
+    b.asm.nop();
+    b.jal_reloc(lbl_dispatch_sif1);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::S0, 8);
+
+    // Batch 1 delivered payload only (or unrelated packet was dispatched);
+    // re-arm ch 10 and continue polling for `REND`.
+    b.asm.bind(god_rearm);
     b.asm.li32(reg::T0, IOP_DMA_SIF1);
     b.asm.li32(reg::T1, 0x0100_0700);
     b.asm.sw(reg::T1, reg::T0, 8);

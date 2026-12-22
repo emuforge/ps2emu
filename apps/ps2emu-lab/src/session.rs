@@ -15,6 +15,7 @@ use forge_lab::picture::{Control, Print};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use ps2_core::elf;
 use ps2_core::{DEFAULT_SIDELOAD_SP, Machine, PowerOn, Settings, VideoStandard};
+use ps2_sio2::memcard::{CARD_BYTE_SIZE, MemcardState};
 use ps2_sio2::pad::{Pad, PadInput, buttons};
 
 use crate::identify::{self, MediaKind, TitleIdentity};
@@ -187,6 +188,8 @@ impl Ps2Session {
         };
         let mut machine = Machine::with_settings(settings);
         machine.sio2.pads[0] = Pad::dualshock2();
+        machine.sio2.memcards[0] = MemcardState::standard_8mb();
+        machine.sio2.memcard_data[0] = vec![0xFF; CARD_BYTE_SIZE];
         if let Some(disc) = disc {
             machine.attach_disc(disc);
             machine
@@ -219,6 +222,19 @@ impl Ps2Session {
             audio_peak: 0,
             last_audio_hash: 1,
         })
+    }
+
+    /// Loads an existing 8 MB memory card image into port 0 if `bytes` has valid size.
+    pub(crate) fn load_memcard0(&mut self, bytes: Vec<u8>) {
+        if bytes.len() == CARD_BYTE_SIZE {
+            self.machine.sio2.memcards[0] = MemcardState::standard_8mb();
+            self.machine.sio2.memcard_data[0] = bytes;
+        }
+    }
+
+    /// Returns the raw 8 MB port 0 memory card flash bytes.
+    pub(crate) fn memcard0_bytes(&self) -> &[u8] {
+        &self.machine.sio2.memcard_data[0]
     }
 
     #[cfg(test)]

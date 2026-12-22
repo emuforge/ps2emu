@@ -1435,3 +1435,345 @@ fn ps2_bios_cold_boot_without_disc_reaches_launcher_within_one_frame() {
     );
     assert!(m.now < 4_900_000, "no-disc cold boot exceeded 1 frame: {} EE cycles", m.now);
 }
+
+#[test]
+fn ps2_bios_mcserv_formats_creates_writes_reads_and_deletes_on_8mb_memcard() {
+    use ps2_bios::sif_rpc::{
+        SID_LOADFILE, SID_MCSERV, SIF_CMD_INIT, SifCmdHeader, SifRpcBindPkt, SifRpcCallPkt,
+    };
+    use ps2_sio2::memcard::{CARD_BYTE_SIZE, MemcardState, Superblock};
+
+    let entry = 0x0010_0000u32;
+    let out_base = 0x0024_0000u32;
+    let ee_rx_rend = 0x0021_0000u32;
+    let ee_rx_reply = 0x0020_3000u32;
+    let ee_end_param = 0x0020_5000u32;
+    let ee_dir_buf = 0x0020_6000u32;
+    let ee_read_buf = 0x0020_7000u32;
+    let sdd_init = 0x0020_4000u32;
+    let sdd_bind = 0x0020_4040u32;
+    let sdd_call = 0x0020_4080u32;
+    let pkt_init = 0x0020_0040u32;
+    let pkt_bind = 0x0020_0080u32;
+    let pkt_call = 0x0020_0100u32;
+    let payload_buf = 0x0020_1000u32;
+
+    let mut p = Assembler::new(entry);
+    // Send SIF_CMD_INIT so IOP learns EE's `ee_rx_rend` buffer.
+    emit_ee_sif_tx(&mut p, sdd_init, 1, false);
+    p.addiu(reg::T3, reg::ZERO, 2000);
+    let spin_init = p.here();
+    p.addiu(reg::T3, reg::T3, -1);
+    p.bne(reg::T3, reg::ZERO, spin_init);
+    p.nop();
+
+    let emit_bind = |p: &mut Assembler, sid: u32| {
+        p.li32(reg::T0, pkt_bind);
+        p.li32(reg::T1, sid);
+        p.sw(reg::T1, reg::T0, 32);
+        emit_ee_sif_tx(p, sdd_bind, 1, true);
+        p.li32(reg::T0, ee_rx_rend);
+        p.lw(reg::T1, reg::T0, 36); // server
+        p.lw(reg::T2, reg::T0, 40); // buff
+        p.li32(reg::T3, pkt_call);
+        p.sw(reg::T1, reg::T3, 52);
+        p.li32(reg::T4, sdd_call);
+        p.sw(reg::T2, reg::T4, 4);
+    };
+
+    let emit_call = |p: &mut Assembler, fno: u32, send_size: u32, recv_size: u32| {
+        p.li32(reg::T0, pkt_call);
+        p.li32(reg::T1, fno);
+        p.sw(reg::T1, reg::T0, 32);
+        p.li32(reg::T1, send_size);
+        p.sw(reg::T1, reg::T0, 36);
+        p.li32(reg::T1, recv_size);
+        p.sw(reg::T1, reg::T0, 44);
+        p.li32(reg::T2, sdd_call);
+        p.li32(reg::T1, send_size);
+        p.sw(reg::T1, reg::T2, 8);
+        emit_ee_sif_tx(p, sdd_call, 2, true);
+    };
+
+    // Load `rom0:SIO2MAN`, `rom0:MCMAN`, `rom0:MCSERV` via LOADFILE, then bind MCSERV.
+    emit_bind(&mut p, SID_LOADFILE);
+    for path_bytes in [b"rom0:SIO2MAN\0\0\0\0" as &[u8], b"rom0:MCMAN\0\0", b"rom0:MCSERV\0"] {
+        p.li32(reg::T0, payload_buf);
+        for (i, chunk) in path_bytes.chunks(4).enumerate() {
+            let w = u32::from_le_bytes(chunk.try_into().unwrap());
+            p.li32(reg::T1, w);
+            p.sw(reg::T1, reg::T0, (i * 4) as i16);
+        }
+        emit_call(&mut p, 0x00, 32, 16);
+    }
+    emit_bind(&mut p, SID_MCSERV);
+
+    // 1. mcInit (0xFE) -> [0, 0x0220, 0x0220].
+    emit_call(&mut p, 0xFE, 48, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.lw(reg::T2, reg::T0, 4);
+    p.lw(reg::T3, reg::T0, 8);
+    p.li32(reg::T8, out_base);
+    p.sw(reg::T1, reg::T8, 0); // out[0] = init res
+    p.sw(reg::T2, reg::T8, 4); // out[1] = mcserv_ver
+    p.sw(reg::T3, reg::T8, 8); // out[2] = mcman_ver
+
+    // 2. mcGetInfo (0x01) on unformatted card -> res=-2, type=2, format@144=0.
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 4); // port=0
+    p.sw(reg::ZERO, reg::T0, 8); // slot=0
+    p.li32(reg::T1, ee_end_param);
+    p.sw(reg::T1, reg::T0, 28); // param=ee_end_param
+    emit_call(&mut p, 0x01, 48, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T0, ee_end_param);
+    p.lw(reg::T2, reg::T0, 0); // type
+    p.lw(reg::T3, reg::T0, 144); // format@+0x90
+    p.li32(reg::T8, out_base);
+    p.sw(reg::T1, reg::T8, 12); // out[3] = unfmt res (-2)
+    p.sw(reg::T2, reg::T8, 16); // out[4] = type (2)
+    p.sw(reg::T3, reg::T8, 20); // out[5] = format (0)
+
+    // 3. mcFormat (0x10) -> 0.
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 4);
+    p.sw(reg::ZERO, reg::T0, 8);
+    emit_call(&mut p, 0x10, 48, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T8, out_base);
+    p.sw(reg::T1, reg::T8, 24); // out[6] = format res (0)
+
+    // 4. mcGetInfo (0x01) after format -> free=8134, format@144=1.
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 4);
+    p.sw(reg::ZERO, reg::T0, 8);
+    p.li32(reg::T1, ee_end_param);
+    p.sw(reg::T1, reg::T0, 28);
+    emit_call(&mut p, 0x01, 48, 16);
+    p.li32(reg::T0, ee_end_param);
+    p.lw(reg::T1, reg::T0, 4); // free
+    p.lw(reg::T2, reg::T0, 144); // format@+0x90
+    p.li32(reg::T8, out_base);
+    p.sw(reg::T1, reg::T8, 28); // out[7] = free (8134)
+    p.sw(reg::T2, reg::T8, 32); // out[8] = format (1)
+
+    // 5. mcOpen mkdir (0x02, flags=0x40, "/SAVE") -> 0.
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 0); // port
+    p.sw(reg::ZERO, reg::T0, 4); // slot
+    p.addiu(reg::T1, reg::ZERO, 0x40);
+    p.sw(reg::T1, reg::T0, 8); // flags = mkdir
+    for (i, chunk) in b"/SAVE\0\0\0".chunks(4).enumerate() {
+        p.li32(reg::T1, u32::from_le_bytes(chunk.try_into().unwrap()));
+        p.sw(reg::T1, reg::T0, (20 + i * 4) as i16);
+    }
+    emit_call(&mut p, 0x02, 1044, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T8, out_base);
+    p.sw(reg::T1, reg::T8, 36); // out[9] = mkdir res (0)
+
+    // 6. mcOpen create file (0x02, flags=0x203, "/SAVE/data.bin") -> fd >= 0.
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 0);
+    p.sw(reg::ZERO, reg::T0, 4);
+    p.addiu(reg::T1, reg::ZERO, 0x203);
+    p.sw(reg::T1, reg::T0, 8);
+    for (i, chunk) in b"/SAVE/data.bin\0\0".chunks(4).enumerate() {
+        p.li32(reg::T1, u32::from_le_bytes(chunk.try_into().unwrap()));
+        p.sw(reg::T1, reg::T0, (20 + i * 4) as i16);
+    }
+    emit_call(&mut p, 0x02, 1044, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::S4, reg::T0, 0); // fd
+    p.li32(reg::T8, out_base);
+    p.sw(reg::S4, reg::T8, 40); // out[10] = fd
+
+    // 7. mcWrite (0x06): inline 16 bytes "EMUFORGE_PS2_MC!" (size=0, head=16, buf=0).
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::S4, reg::T0, 0); // fd
+    p.sw(reg::ZERO, reg::T0, 12); // bulk_size = 0
+    p.addiu(reg::T1, reg::ZERO, 16);
+    p.sw(reg::T1, reg::T0, 20); // head_len = 16
+    p.sw(reg::ZERO, reg::T0, 24); // ee_buf = 0
+    for (i, chunk) in b"EMUFORGE_PS2_MC!".chunks(4).enumerate() {
+        p.li32(reg::T1, u32::from_le_bytes(chunk.try_into().unwrap()));
+        p.sw(reg::T1, reg::T0, (32 + i * 4) as i16);
+    }
+    emit_call(&mut p, 0x06, 48, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T8, out_base);
+    p.sw(reg::T1, reg::T8, 44); // out[11] = bytes written (16)
+
+    // 8. mcClose (0x03).
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::S4, reg::T0, 0);
+    emit_call(&mut p, 0x03, 48, 16);
+
+    // 9. mcGetDir (0x0D, "/SAVE/*", maxent=8, table=ee_dir_buf) -> 3 (".", "..", "data.bin").
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 0);
+    p.sw(reg::ZERO, reg::T0, 4);
+    p.sw(reg::ZERO, reg::T0, 8);
+    p.addiu(reg::T1, reg::ZERO, 8);
+    p.sw(reg::T1, reg::T0, 12);
+    p.li32(reg::T1, ee_dir_buf);
+    p.sw(reg::T1, reg::T0, 16);
+    for (i, chunk) in b"/SAVE/*\0".chunks(4).enumerate() {
+        p.li32(reg::T1, u32::from_le_bytes(chunk.try_into().unwrap()));
+        p.sw(reg::T1, reg::T0, (20 + i * 4) as i16);
+    }
+    emit_call(&mut p, 0x0D, 1044, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T8, out_base);
+    p.sw(reg::T1, reg::T8, 48); // out[12] = getdir count (3)
+
+    // 10. mcOpen read-only + mcRead (0x05) into ee_read_buf + mcClose.
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 0);
+    p.sw(reg::ZERO, reg::T0, 4);
+    p.addiu(reg::T1, reg::ZERO, 1); // O_RDONLY
+    p.sw(reg::T1, reg::T0, 8);
+    for (i, chunk) in b"/SAVE/data.bin\0\0".chunks(4).enumerate() {
+        p.li32(reg::T1, u32::from_le_bytes(chunk.try_into().unwrap()));
+        p.sw(reg::T1, reg::T0, (20 + i * 4) as i16);
+    }
+    emit_call(&mut p, 0x02, 1044, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::S4, reg::T0, 0);
+
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::S4, reg::T0, 0); // fd
+    p.addiu(reg::T1, reg::ZERO, 16);
+    p.sw(reg::T1, reg::T0, 12); // size = 16
+    p.li32(reg::T1, ee_read_buf);
+    p.sw(reg::T1, reg::T0, 24); // ee_buf
+    p.li32(reg::T1, ee_end_param);
+    p.sw(reg::T1, reg::T0, 28); // ee_param
+    emit_call(&mut p, 0x05, 48, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T8, out_base);
+    p.sw(reg::T1, reg::T8, 52); // out[13] = bytes read (16)
+
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::S4, reg::T0, 0);
+    emit_call(&mut p, 0x03, 48, 16);
+
+    // 11. mcDelete (0x0F, "/SAVE/data.bin") -> 0.
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 0);
+    p.sw(reg::ZERO, reg::T0, 4);
+    p.sw(reg::ZERO, reg::T0, 8);
+    for (i, chunk) in b"/SAVE/data.bin\0\0".chunks(4).enumerate() {
+        p.li32(reg::T1, u32::from_le_bytes(chunk.try_into().unwrap()));
+        p.sw(reg::T1, reg::T0, (20 + i * 4) as i16);
+    }
+    emit_call(&mut p, 0x0F, 1044, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T8, out_base);
+    p.sw(reg::T1, reg::T8, 56); // out[14] = delete res (0)
+
+    // Done: Exit (04h).
+    p.addiu(reg::V1, reg::ZERO, 0x04);
+    p.syscall();
+    p.nop();
+
+    let elf = wrap_ee_elf(entry, &p.finish());
+    let mut m = Machine::new(PowerOn::default(), false);
+    m.sio2.memcards[0] = MemcardState::standard_8mb();
+    m.sio2.memcard_data[0] = vec![0xFFu8; CARD_BYTE_SIZE];
+    let (_, exit_pc) =
+        m.load_elf_with_bios(&elf, PowerOn::default(), DEFAULT_SIDELOAD_SP).expect("load elf");
+
+    // Stage SIF packets and SifDmaTransfer descriptors in EE RAM.
+    let iop_smcom = 0x0000_3000u32;
+    let init_pkt = SifCmdHeader { psize: 24, dsize: 0, dest: 0, cid: SIF_CMD_INIT, opt: 0 };
+    let mut init_bytes = [0u8; 32];
+    init_bytes[0..16].copy_from_slice(&init_pkt.to_bytes());
+    init_bytes[16..20].copy_from_slice(&ee_rx_rend.to_le_bytes());
+    m.bus.ram[pkt_init as usize..pkt_init as usize + 32].copy_from_slice(&init_bytes);
+
+    let bind_pkt = SifRpcBindPkt {
+        rec_id: 0,
+        pkt_addr: ee_rx_rend,
+        rpc_id: 1,
+        client: 0x0021_8000,
+        sid: SID_MCSERV,
+    };
+    m.bus.ram[pkt_bind as usize..pkt_bind as usize + 48].copy_from_slice(&bind_pkt.to_bytes());
+
+    let call_pkt = SifRpcCallPkt {
+        rec_id: 0,
+        pkt_addr: ee_rx_rend,
+        rpc_id: 2,
+        client: 0x0021_8000,
+        rpc_number: 0,
+        send_size: 48,
+        receive: ee_rx_reply,
+        recv_size: 16,
+        rmode: 1,
+        server: 0,
+    };
+    m.bus.ram[pkt_call as usize..pkt_call as usize + 64].copy_from_slice(&call_pkt.to_bytes());
+
+    let write_sdd = |ram: &mut [u8], addr: u32, src: u32, dst: u32, size: u32, attr: u32| {
+        let a = addr as usize;
+        ram[a..a + 4].copy_from_slice(&src.to_le_bytes());
+        ram[a + 4..a + 8].copy_from_slice(&dst.to_le_bytes());
+        ram[a + 8..a + 12].copy_from_slice(&size.to_le_bytes());
+        ram[a + 12..a + 16].copy_from_slice(&attr.to_le_bytes());
+    };
+    write_sdd(&mut m.bus.ram, sdd_init, pkt_init, iop_smcom, 32, 0);
+    write_sdd(&mut m.bus.ram, sdd_bind, pkt_bind, iop_smcom, 48, 0);
+    write_sdd(&mut m.bus.ram, sdd_call, payload_buf, 0, 48, 0);
+    write_sdd(&mut m.bus.ram, sdd_call + 16, pkt_call, iop_smcom, 64, 0);
+
+    let run = m.run_until_pc(exit_pc, 60, Some(300_000_000));
+    assert_eq!(
+        run.stop,
+        StopReason::ReachedPc,
+        "MCSERV test stalled at EE 0x{:08X} (IOP 0x{:08X})",
+        run.pc,
+        m.iop.cpu.pc,
+    );
+
+    let rd32 = |addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes([m.bus.ram[a], m.bus.ram[a + 1], m.bus.ram[a + 2], m.bus.ram[a + 3]])
+    };
+    assert_eq!(rd32(out_base), 0, "mcInit result == 0");
+    assert_eq!(rd32(out_base + 4), 0x0220, "mcserv version == 0x0220");
+    assert_eq!(rd32(out_base + 8), 0x0220, "mcman version == 0x0220");
+    assert_eq!(rd32(out_base + 12) as i32, -2, "unformatted mcGetInfo == -2");
+    assert_eq!(rd32(out_base + 16), 2, "PS2 memcard type == 2");
+    assert_eq!(rd32(out_base + 20), 0, "unformatted format@+0x90 == 0");
+    assert_eq!(rd32(out_base + 24), 0, "mcFormat == 0");
+    assert_eq!(rd32(out_base + 28), 8134, "free clusters after format == 8134");
+    assert_eq!(rd32(out_base + 32), 1, "formatted format@+0x90 == 1");
+    assert_eq!(rd32(out_base + 36), 0, "mkdir /SAVE == 0");
+    assert!(rd32(out_base + 40) as i32 >= 0, "create file fd >= 0");
+    assert_eq!(rd32(out_base + 44), 16, "mcWrite wrote 16 bytes");
+    assert_eq!(rd32(out_base + 48), 3, "mcGetDir found ., .., data.bin");
+    assert_eq!(rd32(out_base + 52), 16, "mcRead read 16 bytes");
+    assert_eq!(
+        &m.bus.ram[ee_read_buf as usize..ee_read_buf as usize + 16],
+        b"EMUFORGE_PS2_MC!",
+        "mcRead payload matches written bytes"
+    );
+    assert_eq!(rd32(out_base + 56), 0, "mcDelete == 0");
+
+    // Verify genuine Sony 8 MB MCFS superblock on raw flash storage page 0.
+    let page0: &[u8; 512] = m.sio2.memcard_data[0][..512].try_into().unwrap();
+    let sb = Superblock::parse(page0).expect("valid formatted Sony MCFS superblock");
+    assert_eq!(sb.page_size, 512);
+    assert_eq!(sb.total_clusters, 8192);
+    assert_eq!(sb.alloc_offset, 41);
+    assert_eq!(sb.alloc_end, 8135);
+}

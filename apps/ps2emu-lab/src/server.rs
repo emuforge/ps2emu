@@ -32,11 +32,26 @@ pub(crate) struct InteractiveSession {
 }
 
 impl InteractiveSession {
-    /// Initializes the session output and `states/` folders.
-    pub(crate) fn new(session: Ps2Session, out: PathBuf) -> Result<Self, String> {
+    /// Initializes the session output and `states/` folders, loading `memcard0.ps2`
+    /// if present so memory card saves persist across sessions.
+    pub(crate) fn new(mut session: Ps2Session, out: PathBuf) -> Result<Self, String> {
         std::fs::create_dir_all(out.join("states"))
             .map_err(|e| format!("{}: {e}", out.display()))?;
+        let mc_path = out.join("memcard0.ps2");
+        if let Ok(bytes) = std::fs::read(&mc_path) {
+            session.load_memcard0(bytes);
+        }
         Ok(Self { session, out, recorder: Recorder::default() })
+    }
+
+    /// Flushes port 0 memory card flash bytes to `out/memcard0.ps2`.
+    fn flush_memcard0(&self) -> Result<(), String> {
+        let bytes = self.session.memcard0_bytes();
+        if !bytes.is_empty() {
+            let path = self.out.join("memcard0.ps2");
+            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(())
     }
 
     /// Writes the current frame as `screen.jpg` inside the session directory.
@@ -132,6 +147,7 @@ impl InteractiveSession {
                     let bytes = self.session.save_state();
                     let path = self.out.join("states").join(format!("{name}.state"));
                     std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+                    self.flush_memcard0()?;
                     notes.push(format!("save({name})"));
                 }
                 Command::Load(name) => {
