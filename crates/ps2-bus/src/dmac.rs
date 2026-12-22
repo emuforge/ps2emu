@@ -917,10 +917,25 @@ fn step_data(
     }
 
     if dir == Direction::ToPeer {
-        let mut addr = channels[idx].madr;
-        for slot in &mut buf[..batch] {
-            *slot = read_dma_qword(ram, scratchpad, addr);
-            addr = advance_addr(dmac, addr, 16, mfifo_wrap);
+        let addr = channels[idx].madr;
+        let byte_len = batch * 16;
+        if !mfifo_wrap
+            && (addr & 0x8000_0000) == 0
+            && (addr as usize).checked_add(byte_len).is_some_and(|end| end <= ram.len())
+        {
+            let base = (addr as usize) & !0xF;
+            let src = &ram[base..base + byte_len];
+            for (i, slot) in buf[..batch].iter_mut().enumerate() {
+                let off = i * 16;
+                let bytes: [u8; 16] = src[off..off + 16].try_into().unwrap_or([0; 16]);
+                *slot = u128::from_le_bytes(bytes);
+            }
+        } else {
+            let mut cur = addr;
+            for slot in &mut buf[..batch] {
+                *slot = read_dma_qword(ram, scratchpad, cur);
+                cur = advance_addr(dmac, cur, 16, mfifo_wrap);
+            }
         }
     }
 
@@ -938,19 +953,29 @@ fn step_data(
         }
     }
 
-    for _ in 0..moved {
-        channels[idx].madr = advance_addr(dmac, channels[idx].madr, 16, mfifo_wrap);
+    if !mfifo_wrap && !(is_interleave && tqwc > 0) {
+        let step_bytes = (moved as u32).wrapping_mul(16);
+        channels[idx].madr = advance_addr(dmac, channels[idx].madr, step_bytes, false);
         if channels[idx].tag_cnt {
-            channels[idx].tadr = advance_addr(dmac, channels[idx].tadr, 16, mfifo_wrap);
+            channels[idx].tadr = advance_addr(dmac, channels[idx].tadr, step_bytes, false);
         }
-        channels[idx].qwc -= 1;
-        if is_interleave && tqwc > 0 {
-            channels[idx].interleave_transferred =
-                channels[idx].interleave_transferred.wrapping_add(1);
-            if channels[idx].interleave_transferred >= tqwc {
-                channels[idx].interleave_transferred = 0;
-                let skip_bytes = sqwc.wrapping_mul(16);
-                channels[idx].madr = advance_addr(dmac, channels[idx].madr, skip_bytes, mfifo_wrap);
+        channels[idx].qwc -= moved as u32;
+    } else {
+        for _ in 0..moved {
+            channels[idx].madr = advance_addr(dmac, channels[idx].madr, 16, mfifo_wrap);
+            if channels[idx].tag_cnt {
+                channels[idx].tadr = advance_addr(dmac, channels[idx].tadr, 16, mfifo_wrap);
+            }
+            channels[idx].qwc -= 1;
+            if is_interleave && tqwc > 0 {
+                channels[idx].interleave_transferred =
+                    channels[idx].interleave_transferred.wrapping_add(1);
+                if channels[idx].interleave_transferred >= tqwc {
+                    channels[idx].interleave_transferred = 0;
+                    let skip_bytes = sqwc.wrapping_mul(16);
+                    channels[idx].madr =
+                        advance_addr(dmac, channels[idx].madr, skip_bytes, mfifo_wrap);
+                }
             }
         }
     }

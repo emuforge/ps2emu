@@ -44,6 +44,10 @@ pub struct JitStats {
     pub last_cnone_pc: u32,
     /// Raw instruction word at `last_cnone_pc` (0 if non-RAM).
     pub last_cnone_word: u32,
+    /// Most recent PC that exited with `EXIT_INTERP_STEP`.
+    pub last_slow_pc: u32,
+    /// Raw instruction word at `last_slow_pc` (0 if non-RAM).
+    pub last_slow_word: u32,
 }
 
 #[cfg(all(target_arch = "x86_64", unix))]
@@ -91,6 +95,15 @@ mod stub {
                 entries: 0,
                 smc_hits: 0,
                 dma_invalidations: 0,
+                exit_limit: 0,
+                exit_uncompiled: 0,
+                exit_near_limit: 0,
+                exit_interp_step: 0,
+                compile_none: 0,
+                last_cnone_pc: 0,
+                last_cnone_word: 0,
+                last_slow_pc: 0,
+                last_slow_word: 0,
             }
         }
 

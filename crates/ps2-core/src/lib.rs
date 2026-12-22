@@ -3243,6 +3243,12 @@ impl Machine {
         self.ee_jit.jit.as_deref().map(ps2_ee_jit::EeJit::stats)
     }
 
+    /// Returns VU0 JIT diagnostic counters if the JIT has been initialized.
+    #[must_use]
+    pub fn vu0_jit_stats(&self) -> Option<VuJitStats> {
+        self.vu_jits.vu0.as_deref().map(ps2_vu_jit::VuJit::stats)
+    }
+
     /// Returns VU1 JIT diagnostic counters if the JIT has been initialized.
     #[must_use]
     pub fn vu1_jit_stats(&self) -> Option<VuJitStats> {

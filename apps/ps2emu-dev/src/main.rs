@@ -922,7 +922,7 @@ fn format_regs(machine: &Machine) -> String {
     ));
     if let Some(stats) = machine.ee_jit_stats() {
         out.push_str(&format!(
-            "jit: blocks={} entries={} interp={} smc={} page_inv={} dma_inv={} flushes={} limit={} uncomp={} near={} slow={} cnone={} last_cnone=0x{:08x}:0x{:08x}\n",
+            "jit: blocks={} entries={} interp={} smc={} page_inv={} dma_inv={} flushes={} limit={} uncomp={} near={} slow={} last_slow=0x{:08x}:0x{:08x} cnone={} last_cnone=0x{:08x}:0x{:08x}\n",
             stats.blocks_compiled,
             stats.entries,
             stats.interp_steps,
@@ -934,9 +934,23 @@ fn format_regs(machine: &Machine) -> String {
             stats.exit_uncompiled,
             stats.exit_near_limit,
             stats.exit_interp_step,
+            stats.last_slow_pc,
+            stats.last_slow_word,
             stats.compile_none,
             stats.last_cnone_pc,
             stats.last_cnone_word,
+        ));
+    }
+    if let Some(vstats) = machine.vu0_jit_stats() {
+        out.push_str(&format!(
+            "vu0_jit: blocks={} entries={} flushes={} interp_cycles={} last_interp=0x{:04x}:u=0x{:08x}:l=0x{:08x}\n",
+            vstats.blocks_compiled,
+            vstats.entries,
+            vstats.flushes,
+            vstats.interp_cycles,
+            vstats.last_interp_tpc,
+            vstats.last_interp_upper,
+            vstats.last_interp_lower,
         ));
     }
     if let Some(vstats) = machine.vu1_jit_stats() {

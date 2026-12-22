@@ -540,86 +540,31 @@ impl Vu {
         };
         self.tpc = next_pc;
 
-        // Fast-path NOP+NOP (very common on E-bit + delay slot exits): avoid
-        // copying 512 bytes of `self.vf` when neither pipe reads or writes VF.
+        // Execute upper and lower pipes with exact simultaneous start-of-cycle
+        // register-read semantics using only a 16-byte snapshot of upper's
+        // destination VF (zero 512-byte `self.vf` memcpy!).
         if !matches!(upper, UpperOp::Nop) || !matches!(lower, LowerOp::Nop) {
-            if matches!(upper, UpperOp::Nop)
-                && matches!(
-                    lower,
-                    LowerOp::XgKick { .. }
-                        | LowerOp::WaitQ
-                        | LowerOp::WaitP
-                        | LowerOp::Branch { .. }
-                        | LowerOp::BranchAndLink { .. }
-                        | LowerOp::Ibeq { .. }
-                        | LowerOp::Ibne { .. }
-                        | LowerOp::Ibltz { .. }
-                        | LowerOp::Ibgtz { .. }
-                        | LowerOp::Iblez { .. }
-                        | LowerOp::Ibgez { .. }
-                        | LowerOp::Jr { .. }
-                        | LowerOp::Jalr { .. }
-                        | LowerOp::Iadd { .. }
-                        | LowerOp::Isub { .. }
-                        | LowerOp::Iaddi { .. }
-                        | LowerOp::Iand { .. }
-                        | LowerOp::Ior { .. }
-                        | LowerOp::Iaddiu { .. }
-                        | LowerOp::Isubiu { .. }
-                        | LowerOp::Xitop { .. }
-                        | LowerOp::Xtop { .. }
-                        | LowerOp::Fcget { .. }
-                        | LowerOp::Fcset { .. }
-                        | LowerOp::Fcand { .. }
-                        | LowerOp::Fcor { .. }
-                        | LowerOp::Fceq { .. }
-                        | LowerOp::Fsset { .. }
-                        | LowerOp::Fsand { .. }
-                        | LowerOp::Fsor { .. }
-                        | LowerOp::Fseq { .. }
-                        | LowerOp::Fmand { .. }
-                        | LowerOp::Fmeq { .. }
-                        | LowerOp::Fmor { .. }
-                        | LowerOp::Loi(_)
-                )
-            {
-                let snap_vi = self.vi;
-                let snap_p = self.p;
-                let snap_r = self.r;
-                let snap_mac = self.mac_flags;
-                let snap_clip = self.clip_flags;
-                let snap_status = self.status_flags;
-                static ZERO_VF: [[u32; 4]; 32] = [[0; 4]; 32];
-                self.exec_lower(
-                    lower,
-                    &ZERO_VF,
-                    &snap_vi,
-                    snap_p,
-                    snap_r,
-                    snap_mac,
-                    snap_clip,
-                    snap_status,
-                    pc_after,
-                    false,
-                );
-            } else {
-                // Snapshot registers at register-read (`T`) stage before either pipe writes.
-                let snap_vf = self.vf;
-                let snap_vi = self.vi;
-                let snap_acc = self.acc;
-                let snap_q = self.q;
-                let snap_p = self.p;
-                let snap_i = self.i;
-                let snap_r = self.r;
-                let snap_mac = self.mac_flags;
-                let snap_clip = self.clip_flags;
-                let snap_status = self.status_flags;
+            let saved_vf = upper_dest_vf_reg(upper).map(|r| {
+                let idx = usize::from(r);
+                (r, self.vf[idx])
+            });
+            let snap_vi = self.vi;
+            let snap_acc = self.acc;
+            let snap_q = self.q;
+            let snap_p = self.p;
+            let snap_i = self.i;
+            let snap_r = self.r;
+            let snap_mac = self.mac_flags;
+            let snap_clip = self.clip_flags;
+            let snap_status = self.status_flags;
 
-                // Execute upper and lower pipes using start-of-cycle snapshots.
-                self.exec_upper(upper, &snap_vf, &snap_acc, snap_q, snap_i, false);
+            if !matches!(upper, UpperOp::Nop) {
+                self.exec_upper(upper, &snap_acc, snap_q, snap_i, false);
+            }
+            if !matches!(lower, LowerOp::Nop) {
                 self.exec_lower(
                     lower,
-                    &snap_vf,
+                    saved_vf,
                     &snap_vi,
                     snap_p,
                     snap_r,
@@ -780,20 +725,20 @@ impl Vu {
         stall
     }
 
+    #[inline(always)]
+    fn vf_val(&self, r: u8) -> [u32; 4] {
+        let idx = usize::from(r & 0x1F);
+        if idx == 0 { [POS_ZERO, POS_ZERO, POS_ZERO, ONE] } else { self.vf[idx] }
+    }
+
     fn exec_upper(
         &mut self,
         op: UpperOp,
-        snap_vf: &[[u32; 4]; 32],
         snap_acc: &[u32; 4],
         snap_q: u32,
         snap_i: u32,
         immediate_flags: bool,
     ) {
-        let vf_at = |r: u8| -> [u32; 4] {
-            let idx = usize::from(r & 0x1F);
-            if idx == 0 { [POS_ZERO, POS_ZERO, POS_ZERO, ONE] } else { snap_vf[idx] }
-        };
-
         let finish_mac = |vu: &mut Self, dest: FieldMask, lanes: [MacLaneFlags; 4]| {
             let mac = pack_mac_flags(lanes, dest.0);
             if immediate_flags {
@@ -804,220 +749,222 @@ impl Vu {
             }
         };
 
+        // Helper macro-like closures aren't needed; extract 2 source regs first
+        // before mutating `self.vf` so zero 512-byte snapshot is ever copied!
         match op {
             UpperOp::Add { dest, fd, fs, ft } => {
-                let (res, fl) = map2_flags(vf_at(fs), vf_at(ft), ps2_add);
+                let (res, fl) = map2_flags(self.vf_val(fs), self.vf_val(ft), ps2_add);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::AddBc { dest, fd, fs, ft, bc } => {
-                let b = [vf_at(ft)[bc.index()]; 4];
-                let (res, fl) = map2_flags(vf_at(fs), b, ps2_add);
+                let b = [self.vf_val(ft)[bc.index()]; 4];
+                let (res, fl) = map2_flags(self.vf_val(fs), b, ps2_add);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::AddI { dest, fd, fs } => {
-                let (res, fl) = map2_flags(vf_at(fs), [snap_i; 4], ps2_add);
+                let (res, fl) = map2_flags(self.vf_val(fs), [snap_i; 4], ps2_add);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::AddQ { dest, fd, fs } => {
-                let (res, fl) = map2_flags(vf_at(fs), [snap_q; 4], ps2_add);
+                let (res, fl) = map2_flags(self.vf_val(fs), [snap_q; 4], ps2_add);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Adda { dest, fs, ft } => {
-                let (res, fl) = map2_flags(vf_at(fs), vf_at(ft), ps2_add);
+                let (res, fl) = map2_flags(self.vf_val(fs), self.vf_val(ft), ps2_add);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::AddaBc { dest, fs, ft, bc } => {
-                let b = [vf_at(ft)[bc.index()]; 4];
-                let (res, fl) = map2_flags(vf_at(fs), b, ps2_add);
+                let b = [self.vf_val(ft)[bc.index()]; 4];
+                let (res, fl) = map2_flags(self.vf_val(fs), b, ps2_add);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::AddaI { dest, fs } => {
-                let (res, fl) = map2_flags(vf_at(fs), [snap_i; 4], ps2_add);
+                let (res, fl) = map2_flags(self.vf_val(fs), [snap_i; 4], ps2_add);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::AddaQ { dest, fs } => {
-                let (res, fl) = map2_flags(vf_at(fs), [snap_q; 4], ps2_add);
+                let (res, fl) = map2_flags(self.vf_val(fs), [snap_q; 4], ps2_add);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Sub { dest, fd, fs, ft } => {
-                let (res, fl) = map2_flags(vf_at(fs), vf_at(ft), ps2_sub);
+                let (res, fl) = map2_flags(self.vf_val(fs), self.vf_val(ft), ps2_sub);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::SubBc { dest, fd, fs, ft, bc } => {
-                let b = [vf_at(ft)[bc.index()]; 4];
-                let (res, fl) = map2_flags(vf_at(fs), b, ps2_sub);
+                let b = [self.vf_val(ft)[bc.index()]; 4];
+                let (res, fl) = map2_flags(self.vf_val(fs), b, ps2_sub);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::SubI { dest, fd, fs } => {
-                let (res, fl) = map2_flags(vf_at(fs), [snap_i; 4], ps2_sub);
+                let (res, fl) = map2_flags(self.vf_val(fs), [snap_i; 4], ps2_sub);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::SubQ { dest, fd, fs } => {
-                let (res, fl) = map2_flags(vf_at(fs), [snap_q; 4], ps2_sub);
+                let (res, fl) = map2_flags(self.vf_val(fs), [snap_q; 4], ps2_sub);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Suba { dest, fs, ft } => {
-                let (res, fl) = map2_flags(vf_at(fs), vf_at(ft), ps2_sub);
+                let (res, fl) = map2_flags(self.vf_val(fs), self.vf_val(ft), ps2_sub);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::SubaBc { dest, fs, ft, bc } => {
-                let b = [vf_at(ft)[bc.index()]; 4];
-                let (res, fl) = map2_flags(vf_at(fs), b, ps2_sub);
+                let b = [self.vf_val(ft)[bc.index()]; 4];
+                let (res, fl) = map2_flags(self.vf_val(fs), b, ps2_sub);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::SubaI { dest, fs } => {
-                let (res, fl) = map2_flags(vf_at(fs), [snap_i; 4], ps2_sub);
+                let (res, fl) = map2_flags(self.vf_val(fs), [snap_i; 4], ps2_sub);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::SubaQ { dest, fs } => {
-                let (res, fl) = map2_flags(vf_at(fs), [snap_q; 4], ps2_sub);
+                let (res, fl) = map2_flags(self.vf_val(fs), [snap_q; 4], ps2_sub);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Mul { dest, fd, fs, ft } => {
-                let (res, fl) = map2_flags(vf_at(fs), vf_at(ft), ps2_mul);
+                let (res, fl) = map2_flags(self.vf_val(fs), self.vf_val(ft), ps2_mul);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MulBc { dest, fd, fs, ft, bc } => {
-                let b = [vf_at(ft)[bc.index()]; 4];
-                let (res, fl) = map2_flags(vf_at(fs), b, ps2_mul);
+                let b = [self.vf_val(ft)[bc.index()]; 4];
+                let (res, fl) = map2_flags(self.vf_val(fs), b, ps2_mul);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MulI { dest, fd, fs } => {
-                let (res, fl) = map2_flags(vf_at(fs), [snap_i; 4], ps2_mul);
+                let (res, fl) = map2_flags(self.vf_val(fs), [snap_i; 4], ps2_mul);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MulQ { dest, fd, fs } => {
-                let (res, fl) = map2_flags(vf_at(fs), [snap_q; 4], ps2_mul);
+                let (res, fl) = map2_flags(self.vf_val(fs), [snap_q; 4], ps2_mul);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Mula { dest, fs, ft } => {
-                let (res, fl) = map2_flags(vf_at(fs), vf_at(ft), ps2_mul);
+                let (res, fl) = map2_flags(self.vf_val(fs), self.vf_val(ft), ps2_mul);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MulaBc { dest, fs, ft, bc } => {
-                let b = [vf_at(ft)[bc.index()]; 4];
-                let (res, fl) = map2_flags(vf_at(fs), b, ps2_mul);
+                let b = [self.vf_val(ft)[bc.index()]; 4];
+                let (res, fl) = map2_flags(self.vf_val(fs), b, ps2_mul);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MulaI { dest, fs } => {
-                let (res, fl) = map2_flags(vf_at(fs), [snap_i; 4], ps2_mul);
+                let (res, fl) = map2_flags(self.vf_val(fs), [snap_i; 4], ps2_mul);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MulaQ { dest, fs } => {
-                let (res, fl) = map2_flags(vf_at(fs), [snap_q; 4], ps2_mul);
+                let (res, fl) = map2_flags(self.vf_val(fs), [snap_q; 4], ps2_mul);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Madd { dest, fd, fs, ft } => {
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), vf_at(ft), ps2_madd);
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), self.vf_val(ft), ps2_madd);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MaddBc { dest, fd, fs, ft, bc } => {
-                let b = [vf_at(ft)[bc.index()]; 4];
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), b, ps2_madd);
+                let b = [self.vf_val(ft)[bc.index()]; 4];
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), b, ps2_madd);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MaddI { dest, fd, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), [snap_i; 4], ps2_madd);
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_i; 4], ps2_madd);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MaddQ { dest, fd, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), [snap_q; 4], ps2_madd);
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_q; 4], ps2_madd);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Madda { dest, fs, ft } => {
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), vf_at(ft), ps2_madd);
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), self.vf_val(ft), ps2_madd);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MaddaBc { dest, fs, ft, bc } => {
-                let b = [vf_at(ft)[bc.index()]; 4];
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), b, ps2_madd);
+                let b = [self.vf_val(ft)[bc.index()]; 4];
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), b, ps2_madd);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MaddaI { dest, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), [snap_i; 4], ps2_madd);
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_i; 4], ps2_madd);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MaddaQ { dest, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), [snap_q; 4], ps2_madd);
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_q; 4], ps2_madd);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Msub { dest, fd, fs, ft } => {
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), vf_at(ft), ps2_msub);
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), self.vf_val(ft), ps2_msub);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MsubBc { dest, fd, fs, ft, bc } => {
-                let b = [vf_at(ft)[bc.index()]; 4];
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), b, ps2_msub);
+                let b = [self.vf_val(ft)[bc.index()]; 4];
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), b, ps2_msub);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MsubI { dest, fd, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), [snap_i; 4], ps2_msub);
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_i; 4], ps2_msub);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MsubQ { dest, fd, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), [snap_q; 4], ps2_msub);
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_q; 4], ps2_msub);
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Msuba { dest, fs, ft } => {
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), vf_at(ft), ps2_msub);
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), self.vf_val(ft), ps2_msub);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MsubaBc { dest, fs, ft, bc } => {
-                let b = [vf_at(ft)[bc.index()]; 4];
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), b, ps2_msub);
+                let b = [self.vf_val(ft)[bc.index()]; 4];
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), b, ps2_msub);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MsubaI { dest, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), [snap_i; 4], ps2_msub);
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_i; 4], ps2_msub);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::MsubaQ { dest, fs } => {
-                let (res, fl) = map3_flags(*snap_acc, vf_at(fs), [snap_q; 4], ps2_msub);
+                let (res, fl) = map3_flags(*snap_acc, self.vf_val(fs), [snap_q; 4], ps2_msub);
                 self.write_acc(dest, res);
                 finish_mac(self, dest, fl);
             }
             UpperOp::Opmula { fs, ft } => {
-                let s = vf_at(fs);
-                let t = vf_at(ft);
+                let s = self.vf_val(fs);
+                let t = self.vf_val(ft);
                 let a = [s[1], s[2], s[0], POS_ZERO];
                 let b = [t[2], t[0], t[1], POS_ZERO];
                 let (res, fl) = map2_flags(a, b, ps2_mul);
@@ -1025,8 +972,8 @@ impl Vu {
                 finish_mac(self, FieldMask::XYZ, fl);
             }
             UpperOp::Opmsub { fd, fs, ft } => {
-                let s = vf_at(fs);
-                let t = vf_at(ft);
+                let s = self.vf_val(fs);
+                let t = self.vf_val(ft);
                 let a = [s[1], s[2], s[0], POS_ZERO];
                 let b = [t[2], t[0], t[1], POS_ZERO];
                 let (res, fl) = map3_flags(*snap_acc, a, b, ps2_msub);
@@ -1034,8 +981,8 @@ impl Vu {
                 finish_mac(self, FieldMask::XYZ, fl);
             }
             UpperOp::Max { dest, fd, fs, ft } => {
-                let s = vf_at(fs);
-                let t = vf_at(ft);
+                let s = self.vf_val(fs);
+                let t = self.vf_val(ft);
                 let res = [
                     ps2_max(s[0], t[0]),
                     ps2_max(s[1], t[1]),
@@ -1045,13 +992,13 @@ impl Vu {
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
             }
             UpperOp::MaxBc { dest, fd, fs, ft, bc } => {
-                let s = vf_at(fs);
-                let b = vf_at(ft)[bc.index()];
+                let s = self.vf_val(fs);
+                let b = self.vf_val(ft)[bc.index()];
                 let res = [ps2_max(s[0], b), ps2_max(s[1], b), ps2_max(s[2], b), ps2_max(s[3], b)];
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
             }
             UpperOp::MaxI { dest, fd, fs } => {
-                let s = vf_at(fs);
+                let s = self.vf_val(fs);
                 let res = [
                     ps2_max(s[0], snap_i),
                     ps2_max(s[1], snap_i),
@@ -1061,8 +1008,8 @@ impl Vu {
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
             }
             UpperOp::Mini { dest, fd, fs, ft } => {
-                let s = vf_at(fs);
-                let t = vf_at(ft);
+                let s = self.vf_val(fs);
+                let t = self.vf_val(ft);
                 let res = [
                     ps2_min(s[0], t[0]),
                     ps2_min(s[1], t[1]),
@@ -1072,13 +1019,13 @@ impl Vu {
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
             }
             UpperOp::MiniBc { dest, fd, fs, ft, bc } => {
-                let s = vf_at(fs);
-                let b = vf_at(ft)[bc.index()];
+                let s = self.vf_val(fs);
+                let b = self.vf_val(ft)[bc.index()];
                 let res = [ps2_min(s[0], b), ps2_min(s[1], b), ps2_min(s[2], b), ps2_min(s[3], b)];
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
             }
             UpperOp::MiniI { dest, fd, fs } => {
-                let s = vf_at(fs);
+                let s = self.vf_val(fs);
                 let res = [
                     ps2_min(s[0], snap_i),
                     ps2_min(s[1], snap_i),
@@ -1088,12 +1035,12 @@ impl Vu {
                 self.write_vf_fmac(fd, dest, res, immediate_flags);
             }
             UpperOp::Abs { dest, ft, fs } => {
-                let s = vf_at(fs);
+                let s = self.vf_val(fs);
                 let res = [ps2_abs(s[0]), ps2_abs(s[1]), ps2_abs(s[2]), ps2_abs(s[3])];
                 self.write_vf_fmac(ft, dest, res, immediate_flags);
             }
             UpperOp::Clip { fs, ft } => {
-                let bits = clip_flags(vf_at(fs), vf_at(ft)[3]) as u8;
+                let bits = clip_flags(self.vf_val(fs), self.vf_val(ft)[3]) as u8;
                 if immediate_flags {
                     self.clip_flags = ((self.clip_flags << 6) | u32::from(bits)) & 0xFF_FFFF;
                 } else {
@@ -1101,7 +1048,7 @@ impl Vu {
                 }
             }
             UpperOp::Itof { dest, ft, fs, frac_bits } => {
-                let s = vf_at(fs);
+                let s = self.vf_val(fs);
                 let fb = u32::from(frac_bits);
                 let res = [
                     ps2_itof(s[0], fb),
@@ -1112,7 +1059,7 @@ impl Vu {
                 self.write_vf_fmac(ft, dest, res, immediate_flags);
             }
             UpperOp::Ftoi { dest, ft, fs, frac_bits } => {
-                let s = vf_at(fs);
+                let s = self.vf_val(fs);
                 let fb = u32::from(frac_bits);
                 let res = [
                     ps2_ftoi(s[0], fb),
@@ -1130,7 +1077,7 @@ impl Vu {
     fn exec_lower(
         &mut self,
         op: LowerOp,
-        snap_vf: &[[u32; 4]; 32],
+        saved_vf: Option<(u8, [u32; 4])>,
         snap_vi: &[u16; 16],
         snap_p: u32,
         snap_r: u32,
@@ -1140,9 +1087,17 @@ impl Vu {
         pc_after: u16,
         immediate: bool,
     ) {
-        let vf_at = |r: u8| -> [u32; 4] {
-            let idx = usize::from(r & 0x1F);
-            if idx == 0 { [POS_ZERO, POS_ZERO, POS_ZERO, ONE] } else { snap_vf[idx] }
+        let vf_at = |vu: &Self, r: u8| -> [u32; 4] {
+            let idx = r & 0x1F;
+            if idx == 0 {
+                [POS_ZERO, POS_ZERO, POS_ZERO, ONE]
+            } else if let Some((sr, sval)) = saved_vf
+                && sr == idx
+            {
+                sval
+            } else {
+                vu.vf[usize::from(idx)]
+            }
         };
         let vi_at = |r: u8| -> u16 {
             let idx = usize::from(r & 0x0F);
@@ -1153,15 +1108,16 @@ impl Vu {
             LowerOp::Nop | LowerOp::WaitQ | LowerOp::WaitP | LowerOp::Unknown(_) => {}
             LowerOp::Loi(word) => self.i = word,
             LowerOp::Div { fs, fsf, ft, ftf } => {
-                let (res, fl) = ps2_div(vf_at(fs)[fsf.index()], vf_at(ft)[ftf.index()]);
+                let (res, fl) = ps2_div(vf_at(self, fs)[fsf.index()], vf_at(self, ft)[ftf.index()]);
                 self.fdiv.start(FdivPipe::DIV_SQRT_LATENCY, res, fl.invalid, fl.div_zero);
             }
             LowerOp::Sqrt { ft, ftf } => {
-                let (res, fl) = ps2_sqrt(vf_at(ft)[ftf.index()]);
+                let (res, fl) = ps2_sqrt(vf_at(self, ft)[ftf.index()]);
                 self.fdiv.start(FdivPipe::DIV_SQRT_LATENCY, res, fl.invalid, fl.div_zero);
             }
             LowerOp::Rsqrt { fs, fsf, ft, ftf } => {
-                let (res, fl) = ps2_rsqrt(vf_at(fs)[fsf.index()], vf_at(ft)[ftf.index()]);
+                let (res, fl) =
+                    ps2_rsqrt(vf_at(self, fs)[fsf.index()], vf_at(self, ft)[ftf.index()]);
                 self.fdiv.start(FdivPipe::RSQRT_LATENCY, res, fl.invalid, fl.div_zero);
             }
             LowerOp::Iadd { id, is, it } => {
@@ -1186,10 +1142,11 @@ impl Vu {
                 self.write_vi(id, vi_at(is) | vi_at(it));
             }
             LowerOp::Move { dest, ft, fs } => {
-                self.write_vf_fmac(ft, dest, vf_at(fs), immediate);
+                let v = vf_at(self, fs);
+                self.write_vf_fmac(ft, dest, v, immediate);
             }
             LowerOp::Mr32 { dest, ft, fs } => {
-                let s = vf_at(fs);
+                let s = vf_at(self, fs);
                 let rotated = [s[1], s[2], s[3], s[0]];
                 self.write_vf_fmac(ft, dest, rotated, immediate);
             }
@@ -1202,7 +1159,7 @@ impl Vu {
             LowerOp::Sqi { dest, fs, it } => {
                 let addr = usize::from(vi_at(it));
                 let mut qw = self.read_data_qword(addr);
-                let src = vf_at(fs);
+                let src = vf_at(self, fs);
                 for (lane, &val) in src.iter().enumerate() {
                     if dest.lane(lane) {
                         qw[lane] = val;
@@ -1221,7 +1178,7 @@ impl Vu {
                 let next = vi_at(it).wrapping_sub(1);
                 self.write_vi(it, next);
                 let mut qw = self.read_data_qword(usize::from(next));
-                let src = vf_at(fs);
+                let src = vf_at(self, fs);
                 for (lane, &val) in src.iter().enumerate() {
                     if dest.lane(lane) {
                         qw[lane] = val;
@@ -1237,7 +1194,7 @@ impl Vu {
             LowerOp::Sq { dest, fs, it, offset } => {
                 let addr = usize::from(vi_at(it).wrapping_add(offset as u16));
                 let mut qw = self.read_data_qword(addr);
-                let src = vf_at(fs);
+                let src = vf_at(self, fs);
                 for (lane, &val) in src.iter().enumerate() {
                     if dest.lane(lane) {
                         qw[lane] = val;
@@ -1246,7 +1203,8 @@ impl Vu {
                 self.write_data_qword(addr, qw);
             }
             LowerOp::Mtir { it, fs, fsf } => {
-                self.write_vi(it, vf_at(fs)[fsf.index()] as u16);
+                let v = vf_at(self, fs)[fsf.index()] as u16;
+                self.write_vi(it, v);
             }
             LowerOp::Mfir { dest, ft, is } => {
                 let ext = i32::from(vi_at(is) as i16) as u32;
@@ -1300,10 +1258,10 @@ impl Vu {
                 self.write_vf_fmac(ft, dest, [val; 4], immediate);
             }
             LowerOp::Rinit { fs, fsf } => {
-                self.r = 0x3F80_0000 | (vf_at(fs)[fsf.index()] & 0x007F_FFFF);
+                self.r = 0x3F80_0000 | (vf_at(self, fs)[fsf.index()] & 0x007F_FFFF);
             }
             LowerOp::Rxor { fs, fsf } => {
-                self.r = 0x3F80_0000 | ((snap_r ^ vf_at(fs)[fsf.index()]) & 0x007F_FFFF);
+                self.r = 0x3F80_0000 | ((snap_r ^ vf_at(self, fs)[fsf.index()]) & 0x007F_FFFF);
             }
             LowerOp::Fmand { it, is } => {
                 // ps2tek, "VU Registers": FMAND reads MAC flags in register read
@@ -1363,7 +1321,7 @@ impl Vu {
             }
             LowerOp::Efu { op, fs, fsf } => {
                 if self.unit == Unit::Vu1 {
-                    let res = eval_efu(op, vf_at(fs), fsf);
+                    let res = eval_efu(op, vf_at(self, fs), fsf);
                     self.efu.commit_writeback(&mut self.p);
                     self.efu.start(op.latency(), res);
                 }
@@ -1628,11 +1586,10 @@ impl Cop2 for Vu {
                 if self.running {
                     return Cop2Outcome::Stalled;
                 }
-                let snap_vf = self.vf;
                 let snap_acc = self.acc;
                 let snap_q = self.q;
                 let snap_i = self.i;
-                self.exec_upper(op, &snap_vf, &snap_acc, snap_q, snap_i, true);
+                self.exec_upper(op, &snap_acc, snap_q, snap_i, true);
                 Cop2Outcome::Completed
             }
             Cop2Instr::Lower(op) => {
@@ -1650,7 +1607,6 @@ impl Cop2 for Vu {
                 {
                     return Cop2Outcome::Stalled;
                 }
-                let snap_vf = self.vf;
                 let snap_vi = self.vi;
                 let snap_p = self.p;
                 let snap_r = self.r;
@@ -1660,7 +1616,7 @@ impl Cop2 for Vu {
                 let pc_after = self.tpc;
                 self.exec_lower(
                     op,
-                    &snap_vf,
+                    None,
                     &snap_vi,
                     snap_p,
                     snap_r,
@@ -1860,6 +1816,43 @@ fn map3_flags(
         flags[i] = fl;
     }
     (vals, flags)
+}
+
+#[inline]
+const fn upper_dest_vf_reg(op: UpperOp) -> Option<u8> {
+    let reg = match op {
+        UpperOp::Add { fd, .. }
+        | UpperOp::AddBc { fd, .. }
+        | UpperOp::AddI { fd, .. }
+        | UpperOp::AddQ { fd, .. }
+        | UpperOp::Sub { fd, .. }
+        | UpperOp::SubBc { fd, .. }
+        | UpperOp::SubI { fd, .. }
+        | UpperOp::SubQ { fd, .. }
+        | UpperOp::Mul { fd, .. }
+        | UpperOp::MulBc { fd, .. }
+        | UpperOp::MulI { fd, .. }
+        | UpperOp::MulQ { fd, .. }
+        | UpperOp::Madd { fd, .. }
+        | UpperOp::MaddBc { fd, .. }
+        | UpperOp::MaddI { fd, .. }
+        | UpperOp::MaddQ { fd, .. }
+        | UpperOp::Msub { fd, .. }
+        | UpperOp::MsubBc { fd, .. }
+        | UpperOp::MsubI { fd, .. }
+        | UpperOp::MsubQ { fd, .. }
+        | UpperOp::Opmsub { fd, .. }
+        | UpperOp::Max { fd, .. }
+        | UpperOp::MaxBc { fd, .. }
+        | UpperOp::MaxI { fd, .. }
+        | UpperOp::Mini { fd, .. }
+        | UpperOp::MiniBc { fd, .. }
+        | UpperOp::MiniI { fd, .. } => fd,
+        UpperOp::Abs { ft, .. } | UpperOp::Itof { ft, .. } | UpperOp::Ftoi { ft, .. } => ft,
+        _ => 0,
+    };
+    let r = reg & 0x1F;
+    if r == 0 { None } else { Some(r) }
 }
 
 fn first_mask_lane(mask: FieldMask) -> usize {

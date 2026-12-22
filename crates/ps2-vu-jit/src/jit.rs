@@ -76,7 +76,7 @@ struct VuJitContext {
     vif_top: u16,
     xgkick_addr: u16,
     branch_pending: u8,
-    _pad: [u8; 1],
+    interlock_released: u8,
 }
 
 const OFF_LANE_MASKS: i32 = offset_of!(VuJitContext, lane_masks) as i32;
@@ -110,6 +110,7 @@ const OFF_VIF_ITOP: i32 = offset_of!(VuJitContext, vif_itop) as i32;
 const OFF_VIF_TOP: i32 = offset_of!(VuJitContext, vif_top) as i32;
 const OFF_XGKICK_ADDR: i32 = offset_of!(VuJitContext, xgkick_addr) as i32;
 const OFF_BRANCH_PENDING: i32 = offset_of!(VuJitContext, branch_pending) as i32;
+const OFF_INTERLOCK_RELEASED: i32 = offset_of!(VuJitContext, interlock_released) as i32;
 
 type EnterFn = unsafe extern "C" fn(*mut VuJitContext, *const u8);
 
@@ -204,7 +205,7 @@ impl VuJit {
             vif_top: 0,
             xgkick_addr: 0,
             branch_pending: 0,
-            _pad: [0; 1],
+            interlock_released: 0,
         });
         ctx.dispatch_ptr = dispatch.as_ptr();
 
@@ -477,6 +478,7 @@ impl VuJit {
                 ctx.vif_itop = vu.signals.vif_itop;
                 ctx.vif_top = vu.signals.vif_top;
                 ctx.branch_pending = 0;
+                ctx.interlock_released = u8::from(vu.interlock_released);
             }
 
             self.stats.entries += 1;
@@ -496,6 +498,7 @@ impl VuJit {
             vu.q = self.ctx.q;
             vu.i = self.ctx.i_reg;
             vu.clip_flags = self.ctx.clip_flags & 0x00FF_FFFF;
+            vu.interlock_released = self.ctx.interlock_released != 0;
             vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
             vu.vi[0] = 0;
             if self.ctx.branch_pending != 0 {
@@ -575,6 +578,20 @@ impl VuJit {
                 }
                 EXIT_INTERP | EXIT_NEAR_LIMIT => {
                     if vu.at < to {
+                        let itpc = (vu.tpc & self.code_mask) as usize;
+                        self.stats.last_interp_tpc = itpc as u16;
+                        self.stats.last_interp_lower = u32::from_le_bytes([
+                            vu.code[itpc],
+                            vu.code[itpc + 1],
+                            vu.code[itpc + 2],
+                            vu.code[itpc + 3],
+                        ]);
+                        self.stats.last_interp_upper = u32::from_le_bytes([
+                            vu.code[itpc + 4],
+                            vu.code[itpc + 5],
+                            vu.code[itpc + 6],
+                            vu.code[itpc + 7],
+                        ]);
                         vu.step_one_cycle();
                         if self.unit == Unit::Vu1
                             && vu.xgkick.out_len > 0
@@ -618,7 +635,7 @@ impl VuJit {
             let upper = upper_opt.unwrap_or(UpperOp::Nop);
             let lower = if ctrl.i { LowerOp::Loi(lower_w) } else { decode_lower(lower_w) };
 
-            if ctrl.d || ctrl.t || ctrl.m || !can_inline_upper(upper) {
+            if ctrl.d || ctrl.t || (ctrl.m && !ctrl.e) || !can_inline_upper(upper) {
                 stopped_interp = true;
                 break;
             }
@@ -648,7 +665,6 @@ impl VuJit {
                     if !ds_ctrl.e
                         && !ds_ctrl.d
                         && !ds_ctrl.t
-                        && !ds_ctrl.m
                         && can_inline_upper(ds_u)
                         && !is_lower_branch(ds_l)
                         && can_inline_lower(ds_l)
@@ -715,6 +731,7 @@ impl VuJit {
 
         self.asm.clear();
         let mut slow_exits: Vec<(Label, u16, i32)> = Vec::new();
+        let mut stall_limit_exits: Vec<(Label, u16)> = Vec::new();
 
         let body_len = if ends_with_branch || ends_with_ebit {
             count - 2
@@ -723,7 +740,7 @@ impl VuJit {
         } else {
             count
         };
-        for (idx, &(cur_pc, _ctrl, upper, lower)) in pairs.iter().enumerate().take(body_len) {
+        for (idx, &(cur_pc, ctrl, upper, lower)) in pairs.iter().enumerate().take(body_len) {
             emit_pair(
                 &mut self.asm,
                 upper,
@@ -733,13 +750,17 @@ impl VuJit {
                 self.data_qw_mask,
                 is_vu1,
                 &mut slow_exits,
+                &mut stall_limit_exits,
             );
+            if !is_vu1 && ctrl.m {
+                self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
+            }
         }
 
         if ends_with_ebit {
             let e_idx = body_len;
-            let (e_pc, _e_ctrl, e_upper, e_lower) = pairs[e_idx];
-            let (ds_pc, _ds_ctrl, ds_upper, ds_lower) = pairs[e_idx + 1];
+            let (e_pc, e_ctrl, e_upper, e_lower) = pairs[e_idx];
+            let (ds_pc, ds_ctrl, ds_upper, ds_lower) = pairs[e_idx + 1];
             // Only complete E-bit + delay slot together if >= 2 cycles remain before `limit`.
             let lbl_need_interp = self.asm.new_label();
             slow_exits.push((lbl_need_interp, e_pc, e_idx as i32));
@@ -756,7 +777,11 @@ impl VuJit {
                 self.data_qw_mask,
                 is_vu1,
                 &mut slow_exits,
+                &mut stall_limit_exits,
             );
+            if !is_vu1 && e_ctrl.m {
+                self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
+            }
             emit_pair(
                 &mut self.asm,
                 ds_upper,
@@ -766,7 +791,11 @@ impl VuJit {
                 self.data_qw_mask,
                 is_vu1,
                 &mut slow_exits,
+                &mut stall_limit_exits,
             );
+            if !is_vu1 && ds_ctrl.m {
+                self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
+            }
             let next_pc = ds_pc.wrapping_add(8) & mask;
             self.asm.add_ri64(Reg::R13, count as i32);
             self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(next_pc));
@@ -792,18 +821,20 @@ impl VuJit {
             self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
         } else if ends_with_branch {
             let br_idx = body_len;
-            let (br_pc, _br_ctrl, br_upper, br_lower) = pairs[br_idx];
+            let (br_pc, br_ctrl, br_upper, br_lower) = pairs[br_idx];
             let (ds_pc, ds_ctrl, ds_upper, ds_lower) = pairs[br_idx + 1];
 
             // Execute the branch pair's upper op first (upper never modifies vi[]).
             emit_upper(&mut self.asm, br_upper, br_idx as i32, None, &mut slow_exits, br_pc);
+            if !is_vu1 && br_ctrl.m {
+                self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
+            }
             // Evaluate branch condition and target into `ctx.br_target` (and link vi[]).
             emit_branch_target(&mut self.asm, br_lower, br_pc, mask);
 
             let ds_inlineable = !ds_ctrl.e
                 && !ds_ctrl.d
                 && !ds_ctrl.t
-                && !ds_ctrl.m
                 && can_inline_upper(ds_upper)
                 && !is_lower_branch(ds_lower)
                 && can_inline_lower(ds_lower);
@@ -818,7 +849,11 @@ impl VuJit {
                     self.data_qw_mask,
                     is_vu1,
                     &mut slow_exits,
+                    &mut stall_limit_exits,
                 );
+                if !is_vu1 && ds_ctrl.m {
+                    self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
+                }
                 self.asm.add_ri64(Reg::R13, count as i32);
                 self.asm.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
                 emit_chain_dispatch(&mut self.asm);
@@ -843,7 +878,7 @@ impl VuJit {
             emit_chain_dispatch(&mut self.asm);
         }
 
-        // Cold FDIV-stall slow exits.
+        // Cold slow exits.
         for (lbl, pc_at, cycles_done) in slow_exits {
             self.asm.bind(lbl);
             if cycles_done > 0 {
@@ -851,6 +886,16 @@ impl VuJit {
             }
             self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(pc_at));
             self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_INTERP);
+            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+        }
+
+        // Cold FDIV-stall-to-limit exits (fast-forward straight to `r14` without
+        // dropping to `Vu::step_one_cycle`).
+        for (lbl, pc_at) in stall_limit_exits {
+            self.asm.bind(lbl);
+            self.asm.mov_rr64(Reg::R13, Reg::R14);
+            self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(pc_at));
+            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
             self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
         }
 
@@ -1149,7 +1194,24 @@ fn emit_pair(
     data_qw_mask: u32,
     is_vu1: bool,
     slow_exits: &mut Vec<(Label, u16, i32)>,
+    stall_limit_exits: &mut Vec<(Label, u16)>,
 ) {
+    // Hardware checks FDIV structural/WAITQ stall BEFORE issuing either the upper
+    // or lower instruction of the pair. Running this guard before `emit_upper`
+    // ensures `emit_upper` never executes twice on a stall and sees the newly
+    // committed `Q` on `WAITQ`!
+    if matches!(
+        lower,
+        LowerOp::WaitQ | LowerOp::Div { .. } | LowerOp::Sqrt { .. } | LowerOp::Rsqrt { .. }
+    ) {
+        emit_fdiv_pair_guard(
+            a,
+            cur_pc,
+            cycle_idx,
+            matches!(lower, LowerOp::WaitQ),
+            stall_limit_exits,
+        );
+    }
     let saved_vf = upper_dest_vf(upper).filter(|&u_fd| lower_reads_vf(lower, u_fd));
     if let Some(u_fd) = saved_vf {
         a.movups_xm(Xmm::Xmm6, Reg::Rbx, vf_off(u_fd));
@@ -1660,12 +1722,12 @@ fn emit_upper(
 fn emit_lower(
     a: &mut Asm,
     op: LowerOp,
-    cur_pc: u16,
+    _cur_pc: u16,
     cycle_idx: i32,
     saved_vf: Option<u8>,
     data_qw_mask: u32,
     is_vu1: bool,
-    slow_exits: &mut Vec<(Label, u16, i32)>,
+    _slow_exits: &mut Vec<(Label, u16, i32)>,
 ) {
     match op {
         LowerOp::Nop => {}
@@ -1673,40 +1735,10 @@ fn emit_lower(
             a.mov_mi32(Reg::Rbp, OFF_I_REG, word);
         }
         LowerOp::WaitQ => {
-            // If FDIV is still in flight at `r13 + cycle_idx`, fast-forward `r13`
-            // directly to `fdiv_ready_at - cycle_idx` when within `r14`, committing
-            // `pending_q -> q` without exiting the JIT!
-            let lbl_ok = a.new_label();
-            let lbl_commit = a.new_label();
-            let lbl_stall = a.new_label();
-            slow_exits.push((lbl_stall, cur_pc, cycle_idx));
-            a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FDIV_READY_AT);
-            // If fdiv_ready_at == u64::MAX (idle), rdx + 1 == 0 (64-bit).
-            a.lea_mem(Reg::Rcx, Reg::Rdx, 1);
-            a.xor_rr32(Reg::Rax, Reg::Rax);
-            a.cmp_rr64(Reg::Rcx, Reg::Rax);
-            a.jcc(Cc::E, lbl_ok);
-            // If `r13 + cycle_idx >= rdx`, already ready -> commit without advancing.
-            a.lea_mem(Reg::Rax, Reg::R13, cycle_idx);
-            a.cmp_rr64(Reg::Rax, Reg::Rdx);
-            a.jcc(Cc::Ae, lbl_commit);
-            // Still in flight: if `rdx > r14`, drop to interpreter for exact slice limit.
-            a.cmp_rr64(Reg::Rdx, Reg::R14);
-            a.jcc(Cc::A, lbl_stall);
-            // Fast-forward `r13 = rdx - cycle_idx` so `r13 + cycle_idx == fdiv_ready_at`!
-            a.mov_rr64(Reg::R13, Reg::Rdx);
-            if cycle_idx != 0 {
-                a.sub_ri64(Reg::R13, cycle_idx);
-            }
-            a.bind(lbl_commit);
-            a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_Q);
-            a.mov_mr32(Reg::Rbp, OFF_Q, Reg::Rcx);
-            a.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT, u32::MAX);
-            a.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT + 4, u32::MAX);
-            a.bind(lbl_ok);
+            // FDIV stall/fast-forward and `pending_q -> q` commit already handled
+            // by `emit_fdiv_pair_guard` at the start of `emit_pair`.
         }
         LowerOp::Div { fs, fsf, ft, ftf } => {
-            emit_fdiv_start_guard(a, cur_pc, cycle_idx, slow_exits);
             // Load raw bits to guard zero denominator cleanly without IEEE Inf/NaN.
             let s_r = fs & 0x1F;
             let t_r = ft & 0x1F;
@@ -1742,7 +1774,6 @@ fn emit_lower(
             a.mov_mr64(Reg::Rbp, OFF_FDIV_READY_AT, Reg::Rax);
         }
         LowerOp::Sqrt { ft, ftf } => {
-            emit_fdiv_start_guard(a, cur_pc, cycle_idx, slow_exits);
             emit_load_vf_lane_ss(a, Xmm::Xmm0, ft, ftf.index(), saved_vf);
             a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ABS_MASK);
             a.andps_xx(Xmm::Xmm0, Xmm::Xmm1);
@@ -1752,7 +1783,6 @@ fn emit_lower(
             a.mov_mr64(Reg::Rbp, OFF_FDIV_READY_AT, Reg::Rax);
         }
         LowerOp::Rsqrt { fs, fsf, ft, ftf } => {
-            emit_fdiv_start_guard(a, cur_pc, cycle_idx, slow_exits);
             let s_r = fs & 0x1F;
             let t_r = ft & 0x1F;
             if saved_vf == Some(s_r) {
@@ -2054,27 +2084,31 @@ fn emit_lower(
 
 /// Guards starting a new FDIV op (`DIV`/`SQRT`/`RSQRT`): commits any completed
 /// FDIV or exits to interpreter if a previous FDIV is still in flight.
-fn emit_fdiv_start_guard(
+fn emit_fdiv_pair_guard(
     a: &mut Asm,
     cur_pc: u16,
     cycle_idx: i32,
-    slow_exits: &mut Vec<(Label, u16, i32)>,
+    clear_ready_at: bool,
+    stall_limit_exits: &mut Vec<(Label, u16)>,
 ) {
     let lbl_ok = a.new_label();
     let lbl_commit = a.new_label();
-    let lbl_stall = a.new_label();
-    slow_exits.push((lbl_stall, cur_pc, cycle_idx));
+    let lbl_stall_limit = a.new_label();
+    stall_limit_exits.push((lbl_stall_limit, cur_pc));
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FDIV_READY_AT);
     // If fdiv_ready_at == u64::MAX (idle), rdx + 1 == 0 (64-bit).
     a.lea_mem(Reg::Rcx, Reg::Rdx, 1);
     a.xor_rr32(Reg::Rax, Reg::Rax);
     a.cmp_rr64(Reg::Rcx, Reg::Rax);
     a.jcc(Cc::E, lbl_ok);
+    // If `r13 + cycle_idx >= rdx`, already ready -> commit without advancing.
     a.lea_mem(Reg::Rax, Reg::R13, cycle_idx);
     a.cmp_rr64(Reg::Rax, Reg::Rdx);
     a.jcc(Cc::Ae, lbl_commit);
+    // Still in flight: if `rdx >= r14`, fast-forward to `r14` and exit with EXIT_LIMIT.
     a.cmp_rr64(Reg::Rdx, Reg::R14);
-    a.jcc(Cc::A, lbl_stall);
+    a.jcc(Cc::Ae, lbl_stall_limit);
+    // Fast-forward `r13 = rdx - cycle_idx` so `r13 + cycle_idx == fdiv_ready_at`.
     a.mov_rr64(Reg::R13, Reg::Rdx);
     if cycle_idx != 0 {
         a.sub_ri64(Reg::R13, cycle_idx);
@@ -2082,6 +2116,10 @@ fn emit_fdiv_start_guard(
     a.bind(lbl_commit);
     a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_Q);
     a.mov_mr32(Reg::Rbp, OFF_Q, Reg::Rcx);
+    if clear_ready_at {
+        a.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT, u32::MAX);
+        a.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT + 4, u32::MAX);
+    }
     a.bind(lbl_ok);
 }
 

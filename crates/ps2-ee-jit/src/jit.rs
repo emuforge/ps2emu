@@ -741,6 +741,21 @@ impl EeJit {
                 }
                 EXIT_INTERP_STEP => {
                     self.stats.exit_interp_step += 1;
+                    self.stats.last_slow_pc = ee.pc;
+                    if let Some(phys) = translate_fetch_ram(&ee.cop0, ee.pc)
+                        && let Some(ram) = bus.fast_ram()
+                        && (phys as usize) + 4 <= ram.len()
+                    {
+                        let off = phys as usize;
+                        self.stats.last_slow_word = u32::from_le_bytes([
+                            ram[off],
+                            ram[off + 1],
+                            ram[off + 2],
+                            ram[off + 3],
+                        ]);
+                    } else {
+                        self.stats.last_slow_word = 0;
+                    }
                     if ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
                         ee.step(bus);
                         self.stats.interp_steps += 1;
