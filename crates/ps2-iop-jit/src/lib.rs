@@ -1,0 +1,72 @@
+//! Native x86_64 dynamic recompiler for the PlayStation 2 I/O Processor
+//! (MIPS R3000A).
+//!
+//! Compiles MIPS I basic blocks in 2 MiB IOP RAM directly into native x86_64
+//! machine code with exact MIPS I load-delay semantics, 4 KiB page-granular
+//! self-modifying code and DMA invalidation, zero-exit MMIO helpers, and direct
+//! block-to-block dispatch chaining.
+//!
+//! On non-x86_64/non-Unix targets, [`IopJit`] transparently falls back to
+//! [`forge_r3000::Cpu::run_until`].
+#![deny(unsafe_code)]
+
+#[cfg(all(target_arch = "x86_64", unix))]
+mod jit;
+#[cfg(all(target_arch = "x86_64", unix))]
+mod x64;
+
+/// Diagnostic counters collected by [`IopJit`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IopJitStats {
+    /// Total compiled basic blocks emitted into the code cache.
+    pub blocks_compiled: u64,
+    /// Total native JIT entries.
+    pub entries: u64,
+    /// Total single-step interpreter fallbacks executed.
+    pub interp_steps: u64,
+    /// Total self-modifying code traps from CPU stores.
+    pub smc_hits: u64,
+    /// Total 4 KiB code pages invalidated due to DMA/EE/SMC writes.
+    pub page_invalidations: u64,
+    /// Total full code-cache flushes due to code buffer exhaustion.
+    pub flushes: u64,
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+pub use jit::IopJit;
+
+/// Fallback stub on non-x86_64/non-Unix targets that delegates to `Cpu::run_until`.
+#[cfg(not(all(target_arch = "x86_64", unix)))]
+#[derive(Debug, Default)]
+pub struct IopJit {
+    stats: IopJitStats,
+}
+
+#[cfg(not(all(target_arch = "x86_64", unix)))]
+impl IopJit {
+    /// Creates a fallback IOP JIT wrapper.
+    pub fn new() -> Result<Self, String> {
+        Ok(Self::default())
+    }
+
+    /// Returns diagnostic counters.
+    #[must_use]
+    pub const fn stats(&self) -> IopJitStats {
+        self.stats
+    }
+
+    /// Invalidates any compiled blocks.
+    pub fn invalidate_all(&mut self) {}
+}
+
+#[cfg(not(all(target_arch = "x86_64", unix)))]
+impl ps2_iop::IopCpuRunner for IopJit {
+    fn run_until<B: ps2_iop::IopJitBus>(
+        &mut self,
+        cpu: &mut forge_r3000::Cpu,
+        bus: &mut B,
+        target_cycle: u64,
+    ) {
+        cpu.run_until(bus, target_cycle);
+    }
+}

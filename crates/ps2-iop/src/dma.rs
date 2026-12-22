@@ -485,22 +485,26 @@ fn ram_read32(ram: &[u8], addr: u32) -> Option<u32> {
 }
 
 #[inline]
-fn ram_write32(ram: &mut [u8], addr: u32, value: u32) -> bool {
+fn ram_write32(ram: &mut [u8], dirty_pages: &mut [u64; 8], addr: u32, value: u32) -> bool {
     let a = (addr & !3) as usize;
     let Some(slice) = a.checked_add(4).and_then(|end| ram.get_mut(a..end)) else {
         return false;
     };
     slice.copy_from_slice(&value.to_le_bytes());
+    let page = (a >> 12) & 511;
+    dirty_pages[page >> 6] |= 1u64 << (page & 63);
     true
 }
 
 /// Steps active IOP DMA transfers for up to `max_words` 32-bit words,
 /// returning whether `IopIrq::Dma` rose and whether any channel made progress.
+#[allow(clippy::too_many_arguments)]
 pub fn step_dma<P: IopPeripherals>(
     channels: &mut [Channel; 13],
     dma_control: &mut [u32; 6],
     dma_irq_prev: &mut bool,
     ram: &mut [u8],
+    dirty_pages: &mut [u64; 8],
     periph: &mut P,
     now: Cycle,
     mut max_words: u64,
@@ -522,6 +526,7 @@ pub fn step_dma<P: IopPeripherals>(
             dma_control,
             dma_irq_prev,
             ram,
+            dirty_pages,
             periph,
             now,
             max_words,
@@ -550,19 +555,30 @@ fn step_single_channel<P: IopPeripherals>(
     dma_control: &mut [u32; 6],
     dma_irq_prev: &mut bool,
     ram: &mut [u8],
+    dirty_pages: &mut [u64; 8],
     periph: &mut P,
     now: Cycle,
     budget: u64,
 ) -> (u64, bool) {
     if idx == (IopChannel::Otc as usize) {
-        return step_otc(idx, ch, dma_control, dma_irq_prev, ram, budget);
+        return step_otc(idx, ch, dma_control, dma_irq_prev, ram, dirty_pages, budget);
     }
 
     match ch.mode() {
-        0 => step_burst(idx, ch, dma_control, dma_irq_prev, ram, periph, now, budget),
-        1 => step_slice(idx, ch, dma_control, dma_irq_prev, ram, periph, now, budget),
-        2 => step_linked_list(idx, ch, dma_control, dma_irq_prev, ram, periph, now, budget),
-        3 => step_chain(idx, ch, dma_control, dma_irq_prev, ram, periph, now, budget),
+        0 => step_burst(idx, ch, dma_control, dma_irq_prev, ram, dirty_pages, periph, now, budget),
+        1 => step_slice(idx, ch, dma_control, dma_irq_prev, ram, dirty_pages, periph, now, budget),
+        2 => step_linked_list(
+            idx,
+            ch,
+            dma_control,
+            dma_irq_prev,
+            ram,
+            dirty_pages,
+            periph,
+            now,
+            budget,
+        ),
+        3 => step_chain(idx, ch, dma_control, dma_irq_prev, ram, dirty_pages, periph, now, budget),
         _ => unreachable!(),
     }
 }
@@ -574,6 +590,7 @@ fn step_otc(
     dma_control: &mut [u32; 6],
     dma_irq_prev: &mut bool,
     ram: &mut [u8],
+    dirty_pages: &mut [u64; 8],
     budget: u64,
 ) -> (u64, bool) {
     let step_bytes: i32 = if (ch.chcr & CHCR_DECR) != 0 { -4 } else { 4 };
@@ -585,7 +602,7 @@ fn step_otc(
         }
         let next_madr = ch.madr.wrapping_add_signed(step_bytes) & 0x00FF_FFFF;
         let val = if ch.words_remaining == 1 { 0x00FF_FFFF } else { next_madr & 0x001F_FFFF };
-        if !ram_write32(ram, ch.madr, val) {
+        if !ram_write32(ram, dirty_pages, ch.madr, val) {
             return (moved, raise_bus_error(ch, dma_control, dma_irq_prev));
         }
         ch.madr = next_madr;
@@ -610,6 +627,7 @@ fn transfer_ram_chunk<P: IopPeripherals>(
     dma_control: &mut [u32; 6],
     dma_irq_prev: &mut bool,
     ram: &mut [u8],
+    dirty_pages: &mut [u64; 8],
     periph: &mut P,
     now: Cycle,
     count: usize,
@@ -640,7 +658,7 @@ fn transfer_ram_chunk<P: IopPeripherals>(
             let moved = periph.dma_transfer_words(channel, Direction::FromPeer, &mut buf[..n], now);
             let mut written = 0usize;
             for &word in &buf[..moved] {
-                if !ram_write32(ram, ch.madr, word) {
+                if !ram_write32(ram, dirty_pages, ch.madr, word) {
                     return (written, raise_bus_error(ch, dma_control, dma_irq_prev));
                 }
                 ch.madr = ch.madr.wrapping_add_signed(step_bytes) & 0x00FF_FFFF;
@@ -660,14 +678,24 @@ fn step_burst<P: IopPeripherals>(
     dma_control: &mut [u32; 6],
     dma_irq_prev: &mut bool,
     ram: &mut [u8],
+    dirty_pages: &mut [u64; 8],
     periph: &mut P,
     now: Cycle,
     budget: u64,
 ) -> (u64, bool) {
     let channel = ALL_CHANNELS[idx];
     let count = u64::from(ch.words_remaining).min(budget) as usize;
-    let (moved, err_irq) =
-        transfer_ram_chunk(channel, ch, dma_control, dma_irq_prev, ram, periph, now, count);
+    let (moved, err_irq) = transfer_ram_chunk(
+        channel,
+        ch,
+        dma_control,
+        dma_irq_prev,
+        ram,
+        dirty_pages,
+        periph,
+        now,
+        count,
+    );
     if err_irq || !ch.is_busy() {
         return (moved as u64, err_irq);
     }
@@ -689,6 +717,7 @@ fn step_slice<P: IopPeripherals>(
     dma_control: &mut [u32; 6],
     dma_irq_prev: &mut bool,
     ram: &mut [u8],
+    dirty_pages: &mut [u64; 8],
     periph: &mut P,
     now: Cycle,
     budget: u64,
@@ -702,8 +731,17 @@ fn step_slice<P: IopPeripherals>(
         return (0, irq);
     }
     let count = u64::from(ch.words_remaining).min(budget) as usize;
-    let (moved, err_irq) =
-        transfer_ram_chunk(channel, ch, dma_control, dma_irq_prev, ram, periph, now, count);
+    let (moved, err_irq) = transfer_ram_chunk(
+        channel,
+        ch,
+        dma_control,
+        dma_irq_prev,
+        ram,
+        dirty_pages,
+        periph,
+        now,
+        count,
+    );
     if err_irq || !ch.is_busy() {
         return (moved as u64, err_irq);
     }
@@ -738,6 +776,7 @@ fn step_linked_list<P: IopPeripherals>(
     dma_control: &mut [u32; 6],
     dma_irq_prev: &mut bool,
     ram: &mut [u8],
+    dirty_pages: &mut [u64; 8],
     periph: &mut P,
     now: Cycle,
     budget: u64,
@@ -785,8 +824,17 @@ fn step_linked_list<P: IopPeripherals>(
 
     if ch.header_pos == ch.header_len && ch.words_remaining > 0 && total_moved < budget {
         let count = u64::from(ch.words_remaining).min(budget - total_moved) as usize;
-        let (moved, err_irq) =
-            transfer_ram_chunk(channel, ch, dma_control, dma_irq_prev, ram, periph, now, count);
+        let (moved, err_irq) = transfer_ram_chunk(
+            channel,
+            ch,
+            dma_control,
+            dma_irq_prev,
+            ram,
+            dirty_pages,
+            periph,
+            now,
+            count,
+        );
         total_moved += moved as u64;
         if err_irq || !ch.is_busy() {
             return (total_moved, err_irq);
@@ -821,6 +869,7 @@ fn step_chain<P: IopPeripherals>(
     dma_control: &mut [u32; 6],
     dma_irq_prev: &mut bool,
     ram: &mut [u8],
+    dirty_pages: &mut [u64; 8],
     periph: &mut P,
     now: Cycle,
     budget: u64,
@@ -886,8 +935,17 @@ fn step_chain<P: IopPeripherals>(
         // Then transfer the tag's payload words from RAM.
         if ch.words_remaining > 0 && total_moved < budget {
             let count = u64::from(ch.words_remaining).min(budget - total_moved) as usize;
-            let (moved, err_irq) =
-                transfer_ram_chunk(channel, ch, dma_control, dma_irq_prev, ram, periph, now, count);
+            let (moved, err_irq) = transfer_ram_chunk(
+                channel,
+                ch,
+                dma_control,
+                dma_irq_prev,
+                ram,
+                dirty_pages,
+                periph,
+                now,
+                count,
+            );
             total_moved += moved as u64;
             if err_irq || !ch.is_busy() {
                 return (total_moved, err_irq);
@@ -928,8 +986,17 @@ fn step_chain<P: IopPeripherals>(
 
         if ch.words_remaining > 0 && total_moved < budget {
             let count = u64::from(ch.words_remaining).min(budget - total_moved) as usize;
-            let (moved, err_irq) =
-                transfer_ram_chunk(channel, ch, dma_control, dma_irq_prev, ram, periph, now, count);
+            let (moved, err_irq) = transfer_ram_chunk(
+                channel,
+                ch,
+                dma_control,
+                dma_irq_prev,
+                ram,
+                dirty_pages,
+                periph,
+                now,
+                count,
+            );
             total_moved += moved as u64;
             if err_irq || !ch.is_busy() {
                 return (total_moved, err_irq);

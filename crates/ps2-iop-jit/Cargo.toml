@@ -1,0 +1,18 @@
+[package]
+name = "ps2-iop-jit"
+description = "Native x86_64 dynamic recompiler for the PlayStation 2 I/O Processor (MIPS R3000A)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-jit-memory.workspace = true
+forge-r3000.workspace = true
+ps2-iop.workspace = true

@@ -965,6 +965,17 @@ fn format_regs(machine: &Machine) -> String {
             vstats.last_interp_lower,
         ));
     }
+    if let Some(istats) = machine.iop_jit_stats() {
+        out.push_str(&format!(
+            "iop_jit: blocks={} entries={} interp={} smc={} page_inv={} flushes={}\n",
+            istats.blocks_compiled,
+            istats.entries,
+            istats.interp_steps,
+            istats.smc_hits,
+            istats.page_invalidations,
+            istats.flushes,
+        ));
+    }
     let spu_ram_nz = machine.spu2.ram.iter().filter(|&&b| b != 0).count();
     out.push_str(&format!(
         "spu2: c0(kon=0x{:06x} act=0x{:06x} adma=0x{:04x} attr=0x{:04x} vmixl=0x{:06x} vmixr=0x{:06x} tsa=0x{:05x}) c1(kon=0x{:06x} act=0x{:06x} adma=0x{:04x} attr=0x{:04x} vmixl=0x{:06x} vmixr=0x{:06x} tsa=0x{:05x}) mvol=(0x{:04x},0x{:04x}) c1_mvol=(0x{:04x},0x{:04x}) ram_nz={}\n",

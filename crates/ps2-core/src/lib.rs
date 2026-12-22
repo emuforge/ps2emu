@@ -44,6 +44,7 @@ pub use ps2_bus::KPUTCHAR_CAP;
 pub use ps2_ee::StepObserver;
 pub use ps2_ee::cop0::status as ee_status;
 pub use ps2_ee_jit::JitStats;
+pub use ps2_iop_jit::IopJitStats;
 pub use ps2_vu_jit::VuJitStats;
 /// Size of IOP main RAM in bytes (2 MB; `ps2tek`, "Memory Map").
 pub const IOP_RAM_LEN: usize = ps2_iop::RAM_LEN;
@@ -200,6 +201,49 @@ impl PartialEq for EeJitSlot {
 
 impl Eq for EeJitSlot {}
 
+/// Non-serialized host-local IOP R3000A JIT slot ignored by savestates and equality.
+#[derive(Default)]
+struct IopJitSlot {
+    jit: Option<Box<ps2_iop_jit::IopJit>>,
+    init_attempted: bool,
+}
+
+impl IopJitSlot {
+    fn get_or_init(&mut self) -> Option<&mut ps2_iop_jit::IopJit> {
+        if !self.init_attempted {
+            self.init_attempted = true;
+            self.jit = ps2_iop_jit::IopJit::new().ok().map(Box::new);
+        }
+        self.jit.as_deref_mut()
+    }
+
+    fn invalidate_all(&mut self) {
+        if let Some(j) = self.jit.as_deref_mut() {
+            j.invalidate_all();
+        }
+    }
+}
+
+impl Clone for IopJitSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for IopJitSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.jit.is_some() { "IopJitSlot(active)" } else { "IopJitSlot(none)" })
+    }
+}
+
+impl PartialEq for IopJitSlot {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for IopJitSlot {}
+
 /// Non-serialized host-local VU0/VU1 JIT slot ignored by savestates and equality.
 #[derive(Default)]
 struct VuJitSlot {
@@ -295,6 +339,8 @@ pub struct Machine {
     ee_jit: EeJitSlot,
     /// Lazily-initialized native VU0/VU1 SSE2 dynamic recompiler (excluded from savestates).
     vu_jits: VuJitSlot,
+    /// Lazily-initialized native IOP R3000A dynamic recompiler (excluded from savestates).
+    iop_jit: IopJitSlot,
     /// Self-validating cache for `iop_next_event()` (excluded from savestates).
     iop_next_cache: CachedIopNext,
     /// The Emotion Engine's processor (R5900, COP0, COP1).
@@ -369,6 +415,7 @@ impl Default for Machine {
             cpu_mode: CpuMode::default(),
             ee_jit: EeJitSlot::default(),
             vu_jits: VuJitSlot::default(),
+            iop_jit: IopJitSlot::default(),
             iop_next_cache: CachedIopNext::default(),
             ee: ps2_ee::Ee::default(),
             bus: ps2_bus::Bus::default(),
@@ -396,6 +443,7 @@ state_struct!(
         cpu_mode,
         ee_jit,
         vu_jits,
+        iop_jit,
         iop_next_cache,
         ee,
         bus,
@@ -1138,6 +1186,11 @@ impl IopPeripherals for MachineIopPeripherals<'_, '_> {
             cb(phys_addr, bytes);
         }
     }
+
+    #[inline(always)]
+    fn has_data_read_hook(&self) -> bool {
+        self.on_read.is_some()
+    }
 }
 
 #[inline]
@@ -1520,6 +1573,7 @@ pub struct BusView<'a> {
     peers: Option<&'a mut dyn DmaPeers>,
     vu0_jit: Option<&'a mut ps2_vu_jit::VuJit>,
     vu1_jit: Option<&'a mut ps2_vu_jit::VuJit>,
+    iop_jit: Option<&'a mut ps2_iop_jit::IopJit>,
 }
 
 impl BusView<'_> {
@@ -1633,7 +1687,11 @@ impl BusView<'_> {
                 sio2: self.sio2,
                 on_read: None,
             };
-            self.iop.catch_up_with(now, &mut periph);
+            if let Some(jit) = self.iop_jit.as_deref_mut() {
+                self.iop.catch_up_with_runner(now, &mut periph, jit);
+            } else {
+                self.iop.catch_up_with(now, &mut periph);
+            }
             self.forward_iop_irqs();
             if self.iop_active {
                 self.deadline.earlier(self.iop.at.saturating_add(self.slice_cycles));
@@ -2355,6 +2413,7 @@ impl Machine {
             cpu_mode: CpuMode::default(),
             ee_jit: EeJitSlot::default(),
             vu_jits: VuJitSlot::default(),
+            iop_jit: IopJitSlot::default(),
             iop_next_cache: CachedIopNext::default(),
             ee: ps2_ee::Ee::new(),
             bus,
@@ -2414,6 +2473,7 @@ impl Machine {
         self.bus.dma_dirty_pages.clear();
         self.ee_jit.invalidate_all();
         self.vu_jits.invalidate_all();
+        self.iop_jit.invalidate_all();
         reset_vu_in_place(&mut self.vus.vu0, ps2_vu::Unit::Vu0, self.slice_cycles);
         reset_vu_in_place(&mut self.vus.vu1, ps2_vu::Unit::Vu1, self.slice_cycles);
         self.vifs.vif0.reset();
@@ -2826,6 +2886,8 @@ impl Machine {
         staged.ee_jit.invalidate_all();
         staged.vu_jits = std::mem::take(&mut self.vu_jits);
         staged.vu_jits.invalidate_all();
+        staged.iop_jit = std::mem::take(&mut self.iop_jit);
+        staged.iop_jit.invalidate_all();
         staged.bus.dma_dirty_pages.clear();
         *self = staged;
         Ok(())
@@ -3158,7 +3220,15 @@ impl Machine {
                 sio2: &mut self.sio2,
                 on_read: on_iop_read,
             };
-            self.iop.catch_up_with(now, &mut periph);
+            if self.cpu_mode == CpuMode::Jit && periph.on_read.is_none() {
+                if let Some(jit) = self.iop_jit.get_or_init() {
+                    self.iop.catch_up_with_runner(now, &mut periph, jit);
+                } else {
+                    self.iop.catch_up_with(now, &mut periph);
+                }
+            } else {
+                self.iop.catch_up_with(now, &mut periph);
+            }
             self.iop_next_cache.valid = false;
         }
 
@@ -3236,6 +3306,7 @@ impl Machine {
     pub fn invalidate_jit(&mut self) {
         self.ee_jit.invalidate_all();
         self.vu_jits.invalidate_all();
+        self.iop_jit.invalidate_all();
         self.bus.dma_dirty_pages.clear();
     }
 
@@ -3257,6 +3328,12 @@ impl Machine {
         self.vu_jits.vu1.as_deref().map(ps2_vu_jit::VuJit::stats)
     }
 
+    /// Returns IOP JIT diagnostic counters if the JIT has been initialized.
+    #[must_use]
+    pub fn iop_jit_stats(&self) -> Option<IopJitStats> {
+        self.iop_jit.jit.as_deref().map(ps2_iop_jit::IopJit::stats)
+    }
+
     /// Runs one EE slice up to `target` (stopping early at `stop_pc0` or
     /// `stop_pc1`) using either the native EE JIT or the interpreter.
     fn run_ee_slice<'a>(
@@ -3273,10 +3350,14 @@ impl Machine {
             }
             CpuMode::Interpreter => None,
         };
-        let (vu0_jit, vu1_jit) = if self.cpu_mode == CpuMode::Jit {
-            (self.vu_jits.vu0.as_deref_mut(), self.vu_jits.vu1.as_deref_mut())
+        let (vu0_jit, vu1_jit, iop_jit) = if self.cpu_mode == CpuMode::Jit {
+            (
+                self.vu_jits.vu0.as_deref_mut(),
+                self.vu_jits.vu1.as_deref_mut(),
+                self.iop_jit.get_or_init(),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let mut view = BusView {
             bus: &mut self.bus,
@@ -3300,6 +3381,7 @@ impl Machine {
             peers,
             vu0_jit,
             vu1_jit,
+            iop_jit,
         };
         if let Some(jit) = jit {
             jit.run_slice(&mut self.ee, target, stop_pc0, stop_pc1, &mut view, |cop0, v| {
@@ -3389,6 +3471,7 @@ impl Machine {
                 peers: None,
                 vu0_jit: None,
                 vu1_jit: None,
+                iop_jit: None,
             },
         )
     }
@@ -3422,6 +3505,7 @@ impl Machine {
                 peers: Some(peers),
                 vu0_jit: None,
                 vu1_jit: None,
+                iop_jit: None,
             },
         )
     }

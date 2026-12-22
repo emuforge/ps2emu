@@ -127,6 +127,12 @@ pub trait IopPeripherals {
     #[inline(always)]
     fn on_data_read(&mut self, _phys_addr: u32, _bytes: u8) {}
 
+    /// Returns `true` when [`Self::on_data_read`] is actively observing RAM/ROM reads.
+    #[inline(always)]
+    fn has_data_read_hook(&self) -> bool {
+        false
+    }
+
     /// Polls whether the DMA peer on `channel` is asserting DREQ at `now`.
     fn dma_dreq(&mut self, _channel: IopChannel, _now: Cycle) -> bool {
         false
@@ -153,9 +159,46 @@ pub struct NoPeripherals;
 
 impl IopPeripherals for NoPeripherals {}
 
+/// Extended R3000A bus view exposed to an [`IopCpuRunner`] (such as a JIT)
+/// for direct 2 MiB IOP RAM access and DMA/EE RAM dirty-page tracking.
+pub trait IopJitBus: Bus {
+    /// Mutable slice of the 2 MiB IOP Main RAM.
+    fn ram_mut(&mut self) -> &mut [u8];
+
+    /// Returns `true` when an external data-read observer is attached and RAM
+    /// loads must fall back to [`Bus::read8`]/`read16`/`read32`.
+    fn has_data_read_hook(&self) -> bool;
+
+    /// Returns and clears the 512-bit dirty 4 KiB RAM page bitmap written by
+    /// IOP DMA, EE `IopRamDevice`, resets, or savestate loads.
+    fn take_dirty_ram_pages(&mut self) -> [u64; 8];
+}
+
+/// Pluggable R3000A execution backend for [`Iop::catch_up_with_runner`].
+pub trait IopCpuRunner {
+    /// Runs `cpu` on `bus` until `cpu.cycles >= target_cycle` (or `bus.next_event()`).
+    fn run_until<B: IopJitBus>(&mut self, cpu: &mut Cpu, bus: &mut B, target_cycle: u64);
+}
+
+struct InterpRunner;
+
+impl IopCpuRunner for InterpRunner {
+    #[inline]
+    fn run_until<B: IopJitBus>(&mut self, cpu: &mut Cpu, bus: &mut B, target_cycle: u64) {
+        cpu.run_until(bus, target_cycle);
+    }
+}
+
+/// Marks the 4 KiB IOP RAM page containing `offset` as dirty for JIT code invalidation.
+#[inline(always)]
+fn mark_dirty_page(dirty: &mut [u64; 8], offset: usize) {
+    let page = (offset >> 12) & 511;
+    dirty[page >> 6] |= 1u64 << (page & 63);
+}
+
 /// The I/O processor's complete state: CPU core, 2 MB RAM, INTC, 13-channel
 /// DMAC, and six timers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Iop {
     /// The EE cycle the I/O processor has caught up to.
     pub at: u64,
@@ -187,7 +230,31 @@ pub struct Iop {
     pub dma_irq_prev: bool,
     /// The six timers (0..=2 are 16-bit, 3..=5 are 32-bit).
     pub timers: [Timer; 6],
+    /// Non-serialized 512-bit bitmap of 4 KiB IOP RAM pages modified externally
+    /// (by IOP DMA, EE writes, reset, or savestate load) since the last JIT sync.
+    pub dirty_ram_pages: [u64; 8],
 }
+
+impl PartialEq for Iop {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at
+            && self.iop_cycle == other.iop_cycle
+            && self.ps1_mode == other.ps1_mode
+            && self.pal == other.pal
+            && self.cpu == other.cpu
+            && self.ram == other.ram
+            && self.i_stat == other.i_stat
+            && self.i_mask == other.i_mask
+            && self.i_ctrl == other.i_ctrl
+            && self.raised == other.raised
+            && self.channels == other.channels
+            && self.dma_control == other.dma_control
+            && self.dma_irq_prev == other.dma_irq_prev
+            && self.timers == other.timers
+    }
+}
+
+impl Eq for Iop {}
 
 state_struct!(Iop {
     at,
@@ -204,7 +271,7 @@ state_struct!(Iop {
     dma_control,
     dma_irq_prev,
     timers,
-});
+} skip { dirty_ram_pages });
 
 impl Default for Iop {
     fn default() -> Self {
@@ -231,6 +298,7 @@ impl Iop {
             dma_control: dma::reset_control(false),
             dma_irq_prev: false,
             timers: [Timer::default(); 6],
+            dirty_ram_pages: [u64::MAX; 8],
         }
     }
 
@@ -254,6 +322,7 @@ impl Iop {
         self.dma_control = dma::reset_control(ps1_mode);
         self.dma_irq_prev = false;
         self.timers = [Timer::default(); 6];
+        self.dirty_ram_pages = [u64::MAX; 8];
     }
 
     /// Returns the active clock [`Domain`] (`Domain::IOP` or `Domain::IOP_PS1`).
@@ -289,6 +358,7 @@ impl Iop {
     pub fn write_ram32(&mut self, offset: u32, value: u32) {
         let a = (offset as usize) & (RAM_LEN - 4);
         self.ram[a..a + 4].copy_from_slice(&value.to_le_bytes());
+        mark_dirty_page(&mut self.dirty_ram_pages, a);
     }
 
     /// Returns the Emotion Engine's [`Device`] view of IOP RAM
@@ -314,6 +384,7 @@ impl Iop {
         io.section(SECTION, VERSION, |io, _version| {
             io.io(self);
             if io.loading() {
+                self.dirty_ram_pages = [u64::MAX; 8];
                 if self.ram.len() != RAM_LEN {
                     io.fail("IOP RAM length mismatch");
                     self.ram.resize(RAM_LEN, 0);
@@ -380,8 +451,19 @@ impl Iop {
     }
 
     /// Catches the IOP (CPU, timers, INTC, and DMA) up to EE cycle `to` with
-    /// external peripherals attached.
+    /// external peripherals attached using the built-in R3000A interpreter.
     pub fn catch_up_with(&mut self, to: Cycle, periph: &mut impl IopPeripherals) {
+        self.catch_up_with_runner(to, periph, &mut InterpRunner);
+    }
+
+    /// Catches the IOP (CPU, timers, INTC, and DMA) up to EE cycle `to` with
+    /// external peripherals attached, executing the R3000A CPU via `runner`.
+    pub fn catch_up_with_runner(
+        &mut self,
+        to: Cycle,
+        periph: &mut impl IopPeripherals,
+        runner: &mut impl IopCpuRunner,
+    ) {
         if to <= self.at {
             return;
         }
@@ -424,6 +506,7 @@ impl Iop {
                         iop_cycle,
                         ps1_mode,
                         pal,
+                        dirty_ram_pages,
                         ..
                     } = self;
                     let mut bus = IopBusView {
@@ -441,9 +524,10 @@ impl Iop {
                         pal: *pal,
                         dma_stalled: &mut dma_stalled,
                         cached_timer_ev,
+                        dirty_ram_pages,
                         periph,
                     };
-                    cpu.run_until(&mut bus, step_target);
+                    runner.run_until(cpu, &mut bus, step_target);
                 }
 
                 let hw_target = self.cpu.cycles.min(target_iop);
@@ -459,6 +543,7 @@ impl Iop {
                     &mut self.dma_control,
                     &mut self.dma_irq_prev,
                     &mut self.ram,
+                    &mut self.dirty_ram_pages,
                     &mut dma_stalled,
                     periph,
                 );
@@ -493,6 +578,7 @@ impl Iop {
             &mut self.dma_control,
             &mut self.dma_irq_prev,
             &mut self.ram,
+            &mut self.dirty_ram_pages,
             &mut dma_stalled,
             periph,
         );
@@ -533,6 +619,7 @@ fn advance_hw_to<P: IopPeripherals>(
     dma_control: &mut [u32; 6],
     dma_irq_prev: &mut bool,
     ram: &mut [u8],
+    dirty_ram_pages: &mut [u64; 8],
     dma_stalled: &mut bool,
     periph: &mut P,
 ) {
@@ -560,6 +647,7 @@ fn advance_hw_to<P: IopPeripherals>(
                     dma_control,
                     dma_irq_prev,
                     ram,
+                    dirty_ram_pages,
                     periph,
                     ee_now,
                     word_budget,
@@ -634,6 +722,7 @@ struct IopBusView<'a, P: IopPeripherals> {
     pal: bool,
     dma_stalled: &'a mut bool,
     cached_timer_ev: u64,
+    dirty_ram_pages: &'a mut [u64; 8],
     periph: &'a mut P,
 }
 
@@ -942,12 +1031,32 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
             self.dma_control,
             self.dma_irq_prev,
             self.ram,
+            self.dirty_ram_pages,
             self.dma_stalled,
             self.periph,
         );
         if *self.iop_cycle >= self.cached_timer_ev {
             self.refresh_cached_timer_ev();
         }
+    }
+}
+
+impl<P: IopPeripherals> IopJitBus for IopBusView<'_, P> {
+    #[inline(always)]
+    fn ram_mut(&mut self) -> &mut [u8] {
+        self.ram
+    }
+
+    #[inline(always)]
+    fn has_data_read_hook(&self) -> bool {
+        self.periph.has_data_read_hook()
+    }
+
+    #[inline(always)]
+    fn take_dirty_ram_pages(&mut self) -> [u64; 8] {
+        let dirty = *self.dirty_ram_pages;
+        *self.dirty_ram_pages = [0; 8];
+        dirty
     }
 }
 
@@ -1020,8 +1129,10 @@ impl<P: IopPeripherals> Device for IopRamDevice<'_, P> {
 
     fn write8(&mut self, offset: u32, value: u8, now: Cycle) -> Cost {
         self.catch_up(now);
-        if let Some(slot) = self.iop.ram.get_mut(offset as usize) {
+        let a = offset as usize;
+        if let Some(slot) = self.iop.ram.get_mut(a) {
             *slot = value;
+            mark_dirty_page(&mut self.iop.dirty_ram_pages, a);
         }
         EE_IOP_RAM_COST
     }
@@ -1031,6 +1142,7 @@ impl<P: IopPeripherals> Device for IopRamDevice<'_, P> {
         let a = offset as usize;
         if let Some(slice) = a.checked_add(2).and_then(|end| self.iop.ram.get_mut(a..end)) {
             slice.copy_from_slice(&value.to_le_bytes());
+            mark_dirty_page(&mut self.iop.dirty_ram_pages, a);
         }
         EE_IOP_RAM_COST
     }
@@ -1040,6 +1152,7 @@ impl<P: IopPeripherals> Device for IopRamDevice<'_, P> {
         let a = offset as usize;
         if let Some(slice) = a.checked_add(4).and_then(|end| self.iop.ram.get_mut(a..end)) {
             slice.copy_from_slice(&value.to_le_bytes());
+            mark_dirty_page(&mut self.iop.dirty_ram_pages, a);
         }
         EE_IOP_RAM_COST
     }
@@ -1049,6 +1162,7 @@ impl<P: IopPeripherals> Device for IopRamDevice<'_, P> {
         let a = offset as usize;
         if let Some(slice) = a.checked_add(8).and_then(|end| self.iop.ram.get_mut(a..end)) {
             slice.copy_from_slice(&value.to_le_bytes());
+            mark_dirty_page(&mut self.iop.dirty_ram_pages, a);
         }
         EE_IOP_RAM_COST
     }
@@ -1058,6 +1172,7 @@ impl<P: IopPeripherals> Device for IopRamDevice<'_, P> {
         let a = offset as usize;
         if let Some(slice) = a.checked_add(16).and_then(|end| self.iop.ram.get_mut(a..end)) {
             slice.copy_from_slice(&value.to_le_bytes());
+            mark_dirty_page(&mut self.iop.dirty_ram_pages, a);
         }
         EE_IOP_RAM_COST
     }

@@ -39,6 +39,7 @@ ps2-gs = { path = "crates/ps2-gs" }
 ps2-gs-vk = { path = "crates/ps2-gs-vk" }
 ps2-ipu = { path = "crates/ps2-ipu" }
 ps2-iop = { path = "crates/ps2-iop" }
+ps2-iop-jit = { path = "crates/ps2-iop-jit" }
 ps2-sif = { path = "crates/ps2-sif" }
 ps2-spu2 = { path = "crates/ps2-spu2" }
 ps2-cdvd = { path = "crates/ps2-cdvd" }

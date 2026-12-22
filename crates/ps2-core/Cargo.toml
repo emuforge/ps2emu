@@ -27,6 +27,7 @@ ps2-gif.workspace = true
 ps2-gs.workspace = true
 ps2-ipu.workspace = true
 ps2-iop.workspace = true
+ps2-iop-jit.workspace = true
 ps2-sif.workspace = true
 ps2-spu2.workspace = true
 ps2-cdvd.workspace = true
