@@ -126,6 +126,9 @@ pub struct Sio2 {
     pub multitaps: [Multitap; PORTS],
     /// Backing flash bytes for memory cards on ports 0 and 1 (excluded from savestates).
     pub memcard_data: [Vec<u8>; PORTS],
+    /// Monotonic counter incremented only when a memory card flash write (`42h`) or
+    /// erase (`82h`) modifies `memcard_data[port]` (excluded from savestates).
+    pub memcard_write_gen: [u64; PORTS],
 }
 
 impl Default for Sio2 {
@@ -150,6 +153,7 @@ impl Default for Sio2 {
             memcards: [MemcardState::default(), MemcardState::default()],
             multitaps: [Multitap::default(), Multitap::default()],
             memcard_data: [Vec::new(), Vec::new()],
+            memcard_write_gen: [0; PORTS],
         }
     }
 }
@@ -173,7 +177,7 @@ state_struct!(Sio2 {
     pads,
     memcards,
     multitaps,
-} skip { memcard_data });
+} skip { memcard_data, memcard_write_gen });
 
 impl Sio2 {
     /// Creates an SIO2 controller with a connected DualShock 2 on port 0 and an erased 8 MB
@@ -291,11 +295,18 @@ impl Sio2 {
                     pad::PERIPHERAL_ID => {
                         self.pads[port].execute(&cmd_buf[..clamped], &mut reply_buf[..clamped])
                     }
-                    memcard::PERIPHERAL_ID => self.memcards[port].execute(
-                        &mut self.memcard_data[port],
-                        &cmd_buf[..clamped],
-                        &mut reply_buf[..clamped],
-                    ),
+                    memcard::PERIPHERAL_ID => {
+                        let n = self.memcards[port].execute(
+                            &mut self.memcard_data[port],
+                            &cmd_buf[..clamped],
+                            &mut reply_buf[..clamped],
+                        );
+                        if n > 0 && matches!(cmd_buf.get(1).copied(), Some(0x42 | 0x82)) {
+                            self.memcard_write_gen[port] =
+                                self.memcard_write_gen[port].wrapping_add(1);
+                        }
+                        n
+                    }
                     multitap::PERIPHERAL_ID => {
                         self.multitaps[port].execute(&cmd_buf[..clamped], &mut reply_buf[..clamped])
                     }

@@ -756,17 +756,42 @@ impl GsBackend for VulkanGsBackend {
         if vram.len() < VRAM_LEN {
             return;
         }
-        // Diff 512 x 8 KiB pages against shadow; only flush queued draws if
-        // the new upload overwrites a page already sampled by queued draws!
+        // Diff 512 x 8 KiB pages against shadow; flush queued draws if the new
+        // CPU upload overlaps either a sampled texture page OR a queued RT page.
         let mut changed = [0u64; 8];
+        let mut any_changed = false;
         let mut overlaps_queued = false;
         for page in 0..512usize {
             let off = page * 8192;
             if vram[off..off + 8192] != self.cpu_vram_shadow[off..off + 8192] {
                 let bit = 1u64 << (page & 63);
                 changed[page >> 6] |= bit;
+                any_changed = true;
                 if (self.sampled_vram_pages[page >> 6] & bit) != 0 {
                     overlaps_queued = true;
+                }
+            }
+        }
+        if !any_changed {
+            return;
+        }
+        if !overlaps_queued && !self.runs.is_empty() {
+            for run in &self.runs {
+                let pages_w = run.rt_key.fbw_blocks.max(1);
+                let pages_h = match run.fb_psm {
+                    Psm::Ct16 | Psm::Ct16S => RT_HEIGHT_1X.div_ceil(64),
+                    _ => RT_HEIGHT_1X.div_ceil(32),
+                };
+                let start = run.rt_key.fbp_pages as usize;
+                let end = (start + (pages_w * pages_h) as usize).min(512);
+                for page in start..end {
+                    if (changed[page >> 6] & (1u64 << (page & 63))) != 0 {
+                        overlaps_queued = true;
+                        break;
+                    }
+                }
+                if overlaps_queued {
+                    break;
                 }
             }
         }
@@ -779,6 +804,37 @@ impl GsBackend for VulkanGsBackend {
                 let off = page * 8192;
                 self.cpu_vram_shadow[off..off + 8192].copy_from_slice(&vram[off..off + 8192]);
                 self.dirty_vram_pages[page >> 6] |= bit;
+            }
+        }
+        // CPU VRAM is now newer than any cached GPU RT whose page range was
+        // overwritten: clear `dirty_in_vram` so a later texture sample from
+        // those pages (e.g. font/HUD textures uploaded over finished scratch
+        // buffers) does not clobber the CPU upload with stale RT pixels!
+        for (&rk, rt) in &mut self.color_rts {
+            if !rt.dirty_in_vram && !rt.has_gpu_draws {
+                continue;
+            }
+            let pages_w = rk.fbw_blocks.max(1);
+            let pages_h = match rt.psm {
+                Psm::Ct16 | Psm::Ct16S => rt.height_1x.div_ceil(64),
+                _ => rt.height_1x.div_ceil(32),
+            };
+            let start = rk.fbp_pages as usize;
+            let total = (pages_w * pages_h) as usize;
+            let end = (start + total).min(512);
+            let mut hit_pages = 0usize;
+            for page in start..end {
+                if (changed[page >> 6] & (1u64 << (page & 63))) != 0 {
+                    hit_pages += 1;
+                }
+            }
+            if hit_pages > 0 {
+                rt.dirty_in_vram = false;
+                // If CPU overwrote most of a framebuffer (e.g. FMV/2D upload),
+                // let display readout fall back to CPU VRAM until GPU draws again.
+                if hit_pages * 2 >= total.max(1) {
+                    rt.has_gpu_draws = false;
+                }
             }
         }
     }

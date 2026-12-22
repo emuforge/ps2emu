@@ -367,6 +367,12 @@ impl Gs {
         self.backend = backend::BackendSlot(backend);
     }
 
+    /// Detaches and returns any attached hardware rendering backend without
+    /// altering guest GS state.
+    pub fn take_backend(&mut self) -> Option<Box<dyn GsBackend>> {
+        self.backend.0.take()
+    }
+
     /// Returns a mutable reference to the attached hardware backend, if any.
     pub fn backend_mut(&mut self) -> Option<&mut dyn GsBackend> {
         self.backend.0.as_deref_mut()

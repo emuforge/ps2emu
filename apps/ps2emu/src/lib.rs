@@ -825,18 +825,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
                 }
             }
 
-            let mc_before = [
-                (
-                    machine.sio2.memcards[0].active_page,
-                    machine.sio2.memcards[0].byte_offset,
-                    machine.sio2.at,
-                ),
-                (
-                    machine.sio2.memcards[1].active_page,
-                    machine.sio2.memcards[1].byte_offset,
-                    machine.sio2.at,
-                ),
-            ];
+            let mc_before = machine.sio2.memcard_write_gen;
 
             machine.run_frame();
 
@@ -866,17 +855,9 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
 
             let touched = [
                 machine.sio2.memcards[0].connected
-                    && (
-                        machine.sio2.memcards[0].active_page,
-                        machine.sio2.memcards[0].byte_offset,
-                        machine.sio2.at,
-                    ) != mc_before[0],
+                    && machine.sio2.memcard_write_gen[0] != mc_before[0],
                 machine.sio2.memcards[1].connected
-                    && (
-                        machine.sio2.memcards[1].active_page,
-                        machine.sio2.memcards[1].byte_offset,
-                        machine.sio2.at,
-                    ) != mc_before[1],
+                    && machine.sio2.memcard_write_gen[1] != mc_before[1],
             ];
 
             (w, h, len, touched)

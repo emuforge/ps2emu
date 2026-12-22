@@ -2889,6 +2889,10 @@ impl Machine {
         staged.iop_jit = std::mem::take(&mut self.iop_jit);
         staged.iop_jit.invalidate_all();
         staged.bus.dma_dirty_pages.clear();
+        // Preserve any attached hardware GS backend (e.g. Vulkan) across state
+        // loads and upload the loaded VRAM + CLUT cache to the GPU.
+        let gs_backend = self.gs.take_backend();
+        staged.gs.set_backend(gs_backend);
         *self = staged;
         Ok(())
     }
