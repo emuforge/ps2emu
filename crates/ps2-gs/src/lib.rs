@@ -43,7 +43,7 @@ use texture::ClutCache;
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"GS  ";
 /// The savestate section's version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// `GS_CSR` bit 0 (`SIGNAL`): set on internal `SIGNAL` (`60h`) write, cleared
 /// by writing `1` (`ps2autotests` `97469ff`, `gs/signal.elf`).
@@ -284,16 +284,30 @@ state_struct!(Gs {
 impl Gs {
     /// Creates a new GS with its 4 MB VRAM allocated once at power-on.
     ///
-    /// `PRMODECONT` defaults to `1` (`PRIM` supplies drawing attributes) and
-    /// `COLCLAMP` defaults to `1` (clamp RGB to `[0, 255]`).
+    /// `PRMODECONT` defaults to `1` (`PRIM` supplies drawing attributes),
+    /// `COLCLAMP` defaults to `1` (clamp RGB to `[0, 255]`), and `TEXA`
+    /// defaults to `TA0 = 0x00, AEM = 0, TA1 = 0x80`.
     #[must_use]
     pub fn new() -> Self {
-        Self { vram: vec![0u8; VRAM_LEN], prmodecont: 1, colclamp: 1, ..Self::default() }
+        Self {
+            vram: vec![0u8; VRAM_LEN],
+            prmodecont: 1,
+            colclamp: 1,
+            texa: 0x0000_0080_0000_0000,
+            ..Self::default()
+        }
     }
 
-    /// Saves or loads the GS's section.
+    /// Saves or loads the GS's section (preserving v1 load compatibility).
     pub fn state_section(&mut self, io: &mut StateIo) {
-        io.section(SECTION, VERSION, |io, _version| io.io(self));
+        io.section(SECTION, VERSION, |io, version| {
+            io.io(self);
+            if version >= 2 {
+                io.io(&mut self.clut.entries_hi);
+            } else if io.loading() {
+                self.clut.entries_hi = [0; texture::CLUT_ENTRIES];
+            }
+        });
         if io.loading() {
             let timing = self.standard.timing();
             self.frame_cycle %= timing.frame_cycles();
@@ -538,8 +552,11 @@ impl Gs {
             clut: &self.clut,
             ctx,
             attrs,
+            texa: self.texa,
             fogcol: self.fogcol,
             colclamp: self.colclamp,
+            pabe: self.pabe,
+            scanmsk: self.scanmsk,
         };
         draw_primitive(&mut env, &vertices, count);
     }
@@ -631,24 +648,44 @@ impl GsInput for Gs {
             reg::XYZ3 => self.vertex_kick(value, false, false),
             reg::TEX0_1 => {
                 self.contexts[0].tex0 = value;
-                self.clut.maybe_reload(&self.vram, Tex0Config::from_u64(value));
+                self.clut.maybe_reload(
+                    &self.vram,
+                    Tex0Config::from_u64(value),
+                    self.texclut,
+                    self.texa,
+                );
             }
             reg::TEX0_2 => {
                 self.contexts[1].tex0 = value;
-                self.clut.maybe_reload(&self.vram, Tex0Config::from_u64(value));
+                self.clut.maybe_reload(
+                    &self.vram,
+                    Tex0Config::from_u64(value),
+                    self.texclut,
+                    self.texa,
+                );
             }
             reg::CLAMP_1 => self.contexts[0].clamp = value,
             reg::CLAMP_2 => self.contexts[1].clamp = value,
-            reg::FOG => self.fog = (value & 0xFF) as u8,
+            reg::FOG => self.fog = ((value >> 56) & 0xFF) as u8,
             reg::TEX1_1 => self.contexts[0].tex1 = value,
             reg::TEX1_2 => self.contexts[1].tex1 = value,
             reg::TEX2_1 => {
                 self.contexts[0].apply_tex2(value);
-                self.clut.maybe_reload(&self.vram, Tex0Config::from_u64(self.contexts[0].tex0));
+                self.clut.maybe_reload(
+                    &self.vram,
+                    Tex0Config::from_u64(self.contexts[0].tex0),
+                    self.texclut,
+                    self.texa,
+                );
             }
             reg::TEX2_2 => {
                 self.contexts[1].apply_tex2(value);
-                self.clut.maybe_reload(&self.vram, Tex0Config::from_u64(self.contexts[1].tex0));
+                self.clut.maybe_reload(
+                    &self.vram,
+                    Tex0Config::from_u64(self.contexts[1].tex0),
+                    self.texclut,
+                    self.texa,
+                );
             }
             reg::XYOFFSET_1 => self.contexts[0].xyoffset = value,
             reg::XYOFFSET_2 => self.contexts[1].xyoffset = value,
@@ -916,10 +953,11 @@ mod tests {
         let context_shape = "8,".repeat(12);
         let transfer_shape = "8,8,8,1,2,2,1,1,1,1,";
         let clut_shape = format!("{}2,2,", "4,".repeat(texture::CLUT_ENTRIES));
+        let clut_hi_shape = "4,".repeat(texture::CLUT_ENTRIES);
         let vertex_shape = "4,4,4,1,1,1,1,1,4,4,4,2,2,";
         let regs_shape = "8,8,8,8,1,8,8,8,8,8,8,8,8,8,8,8,8,8,";
         let expected = format!(
-            "GS  v1{{8,seq(1,){}1,8,1,1,8,4,4,{}{}{}{}{}{}{}{}1,}}",
+            "GS  v2{{8,seq(1,){}1,8,1,1,8,4,4,{}{}{}{}{}{}{}{}1,{}}}",
             "8,".repeat(19),
             regs_shape,
             context_shape,
@@ -929,6 +967,7 @@ mod tests {
             vertex_shape,
             vertex_shape,
             vertex_shape,
+            clut_hi_shape,
         );
         assert_eq!(io.shape(), expected);
     }
@@ -1062,9 +1101,9 @@ mod tests {
     #[test]
     fn two_triangles_forming_a_quad_cover_every_pixel_once_regardless_of_winding() {
         let mut gs = setup_64x64_rgba32();
-        // Use additive alpha blend (A=Src, B=0, C=FIX=0x80, D=Dst) so any
-        // double-drawn pixel on the shared diagonal would add twice!
-        gs.write_reg(reg::ALPHA_1, (2 << 2) | (2 << 4) | (1 << 6) | (0x80 << 8), 0);
+        // Use additive alpha blend (A=Src, B=0, C=FIX=0x80 in bits 32..=39, D=Dst)
+        // so any double-drawn pixel on the shared diagonal would add twice!
+        gs.write_reg(reg::ALPHA_1, (2 << 2) | (2 << 4) | (1 << 6) | (0x80u64 << 32), 0);
         // TriangleStrip with alpha blend (bit 6).
         gs.write_reg(reg::PRIM, (PrimType::TriangleStrip as u64) | (1 << 6), 0);
         gs.write_reg(reg::RGBAQ, pack_rgbaq(10, 20, 30, 0x80, 1.0), 0);
@@ -1130,9 +1169,9 @@ mod tests {
         assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 0, 0), 0x4000_6364);
 
         // 2. Alpha blend + COLCLAMP=0 (AND 0xFF) vs COLCLAMP=1 (clamp):
-        // A=Src (200), B=0, C=FIX (0x80=128), D=Dst (100) ->
+        // A=Src (200), B=0, C=FIX (0x80=128 in bits 32..=39), D=Dst (100) ->
         // (((200 - 0) * 128) >> 7) + 100 = 300.
-        gs.write_reg(reg::ALPHA_1, (2 << 2) | (2 << 4) | (1 << 6) | (0x80 << 8), 0);
+        gs.write_reg(reg::ALPHA_1, (2 << 2) | (2 << 4) | (1 << 6) | (0x80u64 << 32), 0);
         gs.write_reg(reg::COLCLAMP, 0, 0); // wrap (& 0xFF): 300 & 0xFF = 44.
         gs.write_reg(reg::PRIM, (PrimType::Point as u64) | (1 << 6), 0);
         gs.write_reg(reg::RGBAQ, pack_rgbaq(200, 0, 0, 0x80, 1.0), 0);
@@ -1687,7 +1726,9 @@ mod tests {
         }
 
         // Every pixel inside one 8 KB page maps to a distinct `(word_addr, sub)` within 0..2048.
-        for psm in [Psm::Ct32, Psm::Ct16, Psm::Ct8, Psm::Ct4] {
+        for psm in
+            [Psm::Ct32, Psm::Ct16, Psm::Ct16S, Psm::Ct8, Psm::Ct4, Psm::Z32, Psm::Z16, Psm::Z16S]
+        {
             let (pw, ph) = psm.page_dims();
             let mut seen = std::collections::HashSet::with_capacity((pw * ph) as usize);
             for y in 0..ph {
@@ -1699,5 +1740,84 @@ mod tests {
             }
             assert_eq!(seen.len(), (pw * ph) as usize);
         }
+    }
+
+    #[test]
+    fn csm1_256_clut_swizzle_texa_clamp_pabe_fba_and_scanmsk_work() {
+        let mut gs = setup_64x64_rgba32();
+        // CSM1 256-entry CLUT at block 640: entries 8..15 live at (0..7, 1) and
+        // entries 16..23 live at (8..15, 0) in VRAM.
+        write_pixel_raw(&mut gs.vram, 640, 1, Psm::Ct32, 0, 1, 0x8000_00AA); // index 8
+        write_pixel_raw(&mut gs.vram, 640, 1, Psm::Ct32, 8, 0, 0x8000_BB00); // index 16
+        write_pixel_raw(&mut gs.vram, 704, 1, Psm::Ct8, 0, 0, 8);
+        write_pixel_raw(&mut gs.vram, 704, 1, Psm::Ct8, 1, 0, 16);
+
+        let tex0 = 704u64
+            | (1u64 << 14)
+            | ((Psm::Ct8 as u64) << 20)
+            | (3u64 << 26)
+            | (3u64 << 30)
+            | (1u64 << 34)
+            | (1u64 << 35) // Decal
+            | (640u64 << 37)
+            | (1u64 << 61); // CLD=1
+        gs.write_reg(reg::TEX0_1, tex0, 0);
+        assert_eq!(gs.clut.get(8), 0x8000_00AA);
+        assert_eq!(gs.clut.get(16), 0x8000_BB00);
+
+        // CLAMP_1: REGION_CLAMP U to [1..=1], CLAMP V.
+        gs.write_reg(reg::CLAMP_1, 2 | (1 << 2) | (1 << 4) | (1 << 14), 0);
+        gs.write_reg(reg::PRIM, (PrimType::Point as u64) | (1 << 4) | (1 << 8), 0);
+        gs.write_reg(reg::UV, 0, 0); // U=0 clamped to MINU=1 -> index 16 (0x8000_BB00)
+        gs.write_reg(reg::XYZ2, pack_xyz2(2, 2, 1), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 2, 2), 0x8000_BB00);
+
+        // TEXA: TA0=0x40, AEM=1, TA1=0xC0 on a 16-bit texture.
+        gs.write_reg(reg::TEXA, 0x40 | (1 << 15) | (0xC0u64 << 32), 0);
+        write_pixel_raw(&mut gs.vram, 768, 1, Psm::Ct16, 0, 0, 0x0000); // black + a=0 -> AEM=1 => A=0
+        write_pixel_raw(&mut gs.vram, 768, 1, Psm::Ct16, 1, 0, 0x001F); // red + a=0 => A=TA0=0x40
+        write_pixel_raw(&mut gs.vram, 768, 1, Psm::Ct16, 2, 0, 0x801F); // red + a=1 => A=TA1=0xC0
+        let tex0_16 = 768u64
+            | (1u64 << 14)
+            | ((Psm::Ct16 as u64) << 20)
+            | (3u64 << 26)
+            | (3u64 << 30)
+            | (1u64 << 34)
+            | (1u64 << 35);
+        gs.write_reg(reg::CLAMP_1, 0, 0);
+        gs.write_reg(reg::TEX0_1, tex0_16, 0);
+        gs.write_reg(reg::UV, 0, 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(3, 2, 1), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 3, 2) >> 24, 0x00);
+        gs.write_reg(reg::UV, 1 << 4, 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(4, 2, 1), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 4, 2) >> 24, 0x40);
+        gs.write_reg(reg::UV, 2 << 4, 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(5, 2, 1), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 5, 2) >> 24, 0xC0);
+
+        // FBA_1 forces alpha bit 7, SCANMSK=2 prohibits even Y rows.
+        gs.write_reg(reg::FBA_1, 1, 0);
+        gs.write_reg(reg::SCANMSK, 2, 0);
+        gs.write_reg(reg::PRIM, PrimType::Point as u64, 0);
+        gs.write_reg(reg::RGBAQ, pack_rgbaq(0x11, 0x22, 0x33, 0x10, 1.0), 0);
+        gs.write_reg(reg::XYZ2, pack_xyz2(6, 4, 1), 0); // even Y -> masked out
+        gs.write_reg(reg::XYZ2, pack_xyz2(6, 5, 1), 0); // odd Y -> drawn with alpha | 0x80 = 0x90
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 6, 4), 0);
+        assert_eq!(read_fb_rgba32(&gs.vram, 0, 1, Psm::Ct32, 6, 5), 0x9033_2211);
+    }
+
+    #[test]
+    fn hardware_psmt8_column_swizzle_matches_ps2_gs_byte_layout() {
+        // Verify PSMCT32 <-> PSMT8 hardware swizzle at block 0, column 0:
+        // pixel (0, 0) in PSMT8 -> word 0, byte 0; pixel (8, 0) -> word 0, byte 2;
+        // pixel (0, 2) -> word 8, byte 1; pixel (4, 2) -> word 0, byte 1.
+        assert_eq!(vram::pixel_location(0, 2, Psm::Ct8, 0, 0), (0, 0));
+        assert_eq!(vram::pixel_location(0, 2, Psm::Ct8, 8, 0), (0, 2));
+        assert_eq!(vram::pixel_location(0, 2, Psm::Ct8, 0, 2), (8, 1));
+        assert_eq!(vram::pixel_location(0, 2, Psm::Ct8, 4, 2), (0, 1));
+        // Odd column (y = 4..7): pixel (0, 4) -> word 16 + 8 = 24, byte 0.
+        assert_eq!(vram::pixel_location(0, 2, Psm::Ct8, 0, 4), (24, 0));
+        assert_eq!(vram::pixel_location(0, 2, Psm::Ct8, 4, 4), (16, 0));
     }
 }

@@ -21,7 +21,7 @@
 //!   subpixel tie-breaking and edge cases.
 
 use crate::regs::{Context, DrawAttrs, PrimType, TestConfig, Tex0Config, Vertex};
-use crate::texture::{ClutCache, apply_color_function, sample_texture_decoded};
+use crate::texture::{ClampConfig, ClutCache, apply_color_function, sample_texture_decoded};
 use crate::vram::{
     Psm, mask_z_for_psm, read_fb_rgba32, read_pixel_raw, write_fb_rgba32, write_pixel_raw,
 };
@@ -36,10 +36,16 @@ pub struct DrawEnv<'a> {
     pub ctx: Context,
     /// Decoded `PRIM`/`PRMODE` attributes.
     pub attrs: DrawAttrs,
+    /// `TEXA` register (`TA0` bits 0..=7, `AEM` bit 15, `TA1` bits 32..=39).
+    pub texa: u64,
     /// `FOGCOL` register (bits 0..=7 R, 8..=15 G, 16..=23 B).
     pub fogcol: u64,
     /// `COLCLAMP` register (bit 0: `1` = clamp `[0, 255]`, `0` = AND `0xFF`).
     pub colclamp: u64,
+    /// `PABE` register (bit 0: per-pixel alpha blending enable).
+    pub pabe: u64,
+    /// `SCANMSK` register (bits 0..=1: `2` = mask even Y, `3` = mask odd Y).
+    pub scanmsk: u64,
 }
 
 /// Interpolated fragment input to the per-pixel pipeline.
@@ -64,6 +70,8 @@ struct ShadeState {
     sy1: i32,
     tex0: Tex0Config,
     tex1: u64,
+    clamp: ClampConfig,
+    texa: u64,
     test: TestConfig,
     fbp: u32,
     fbw: u32,
@@ -74,7 +82,10 @@ struct ShadeState {
     zbuf_masked: bool,
     alpha_params: (u8, u8, u8, u8, u8),
     fog_rgb: [u32; 3],
-    clamp: bool,
+    colclamp: bool,
+    pabe: bool,
+    fba: bool,
+    scanmsk: u8,
 }
 
 impl ShadeState {
@@ -88,6 +99,8 @@ impl ShadeState {
             sy1,
             tex0: Tex0Config::from_u64(env.ctx.tex0),
             tex1: env.ctx.tex1,
+            clamp: ClampConfig::from_u64(env.ctx.clamp),
+            texa: env.texa,
             test: TestConfig::from_u64(env.ctx.test),
             fbp: env.ctx.frame_base_blocks(),
             fbw: env.ctx.frame_width_blocks(),
@@ -102,7 +115,10 @@ impl ShadeState {
                 ((env.fogcol >> 8) & 0xFF) as u32,
                 ((env.fogcol >> 16) & 0xFF) as u32,
             ],
-            clamp: (env.colclamp & 1) != 0,
+            colclamp: (env.colclamp & 1) != 0,
+            pabe: (env.pabe & 1) != 0,
+            fba: (env.ctx.fba & 1) != 0,
+            scanmsk: (env.scanmsk & 3) as u8,
         }
     }
 }
@@ -162,9 +178,9 @@ fn draw_sprite(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vertex
     let v_1 = f32::from(v1.v) / 16.0;
     let s0 = f32::from_bits(v0.s_bits);
     let t0 = f32::from_bits(v0.t_bits);
-    let q0 = f32::from_bits(v0.q_bits);
     let s1 = f32::from_bits(v1.s_bits);
     let t1 = f32::from_bits(v1.t_bits);
+    // GS sprites take Q from the provoking (second) vertex.
     let q1 = f32::from_bits(v1.q_bits);
     let span_x = (v1.sx - v0.sx) as f32 / 16.0;
     let span_y = (v1.sy - v0.sy) as f32 / 16.0;
@@ -187,8 +203,7 @@ fn draw_sprite(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vertex
             } else {
                 let s = s0 + (s1 - s0) * tx;
                 let t = t0 + (t1 - t0) * ty;
-                let q = q0 + (q1 - q0) * tx;
-                stq_to_uv(s, t, q, tex0)
+                stq_to_uv(s, t, q1, tex0)
             };
             let frag = Fragment { x: px, y: py, z, rgba, fog, u: tu, v: tv, q: tq };
             shade_pixel(env, state, frag);
@@ -378,11 +393,24 @@ fn shade_pixel(env: &mut DrawEnv<'_>, state: &ShadeState, frag: Fragment) {
     let px = frag.x as u32;
     let py = frag.y as u32;
 
+    // 1b. Scanline mask (`SCANMSK`: 2 = mask even Y, 3 = mask odd Y).
+    if (state.scanmsk == 2 && (py & 1) == 0) || (state.scanmsk == 3 && (py & 1) == 1) {
+        return;
+    }
+
     // 2. Texture mapping & color function (ps2tek, "GS Textures").
     let mut color = frag.rgba;
     if env.attrs.textured {
         let texel = sample_texture_decoded(
-            env.vram, env.clut, state.tex0, state.tex1, frag.u, frag.v, frag.q,
+            env.vram,
+            env.clut,
+            state.tex0,
+            state.tex1,
+            state.clamp,
+            state.texa,
+            frag.u,
+            frag.v,
+            frag.q,
         );
         color = apply_color_function(state.tex0.tfx, state.tex0.tcc_rgba, color, texel);
     }
@@ -459,7 +487,8 @@ fn shade_pixel(env: &mut DrawEnv<'_>, state: &ShadeState, frag: Fragment) {
     }
 
     // Load destination pixel only if blending or partial FB masking/alpha-keep needs it.
-    let need_dst = env.attrs.alpha_blend || (write_fb && (!write_alpha || mask != 0));
+    let do_blend = env.attrs.alpha_blend && (!state.pabe || (color[3] & 0x80) != 0);
+    let need_dst = do_blend || (write_fb && (!write_alpha || mask != 0));
     if need_dst && !dst_loaded {
         dst_rgba32 = read_fb_rgba32(env.vram, fbp, fbw, fpsm, px, py);
     }
@@ -468,7 +497,7 @@ fn shade_pixel(env: &mut DrawEnv<'_>, state: &ShadeState, frag: Fragment) {
     // Output = (((A - B) * C) >> 7) + D
     let dst_a = ((dst_rgba32 >> 24) & 0xFF) as i32;
 
-    if env.attrs.alpha_blend {
+    if do_blend {
         let dst_r = (dst_rgba32 & 0xFF) as i32;
         let dst_g = ((dst_rgba32 >> 8) & 0xFF) as i32;
         let dst_b = ((dst_rgba32 >> 16) & 0xFF) as i32;
@@ -481,7 +510,7 @@ fn shade_pixel(env: &mut DrawEnv<'_>, state: &ShadeState, frag: Fragment) {
             2 => i32::from(fix),
             _ => 0,
         };
-        let clamp = state.clamp;
+        let clamp = state.colclamp;
         for (ch, (&src_c, &dst_c)) in color[..3].iter_mut().zip(src_rgb.iter().zip(&dst_rgb)) {
             let a_val = select_blend_rgb(sa, src_c, dst_c);
             let b_val = select_blend_rgb(sb, src_c, dst_c);
@@ -491,11 +520,16 @@ fn shade_pixel(env: &mut DrawEnv<'_>, state: &ShadeState, frag: Fragment) {
         }
     }
 
-    // 8. Framebuffer mask and write (ps2tek, "GS Frame and Z Buffers"):
+    // 8. Framebuffer mask, FBA alpha correction, and write (ps2tek, "GS Frame
+    // and Z Buffers"):
     // final_color = (final_color & ~mask) | (frame_color & mask)
     // Applied before format conversion.
     if write_fb {
-        let out_a = if write_alpha { color[3] } else { dst_a as u8 };
+        let out_a = if write_alpha {
+            if state.fba { color[3] | 0x80 } else { color[3] }
+        } else {
+            dst_a as u8
+        };
         let new_rgba32 = u32::from(color[0])
             | (u32::from(color[1]) << 8)
             | (u32::from(color[2]) << 16)

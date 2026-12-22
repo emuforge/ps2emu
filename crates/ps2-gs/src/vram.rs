@@ -1,16 +1,10 @@
 //! GS local memory (4 MB VRAM) and pixel storage formats (`PSM`).
 //!
 //! Format codes, base-pointer units (`words / 2048` for pages, `words / 64`
-//! for blocks), and 8 KB page dimensions are from ps2tek ("Memory Map", "GS
-//! Frame and Z Buffers", "GS Transfers", "GS Textures", "GS Special Effects").
-//!
-//! **Not known yet:** ps2tek notes that color, depth, 16-bit, 8-bit, and 4-bit
-//! formats are swizzled differently inside each 8 KB page, but does not give
-//! the block and column lookup tables. Until a public specification or
-//! ps2autotests `gs/` settles those tables, pixels inside each 8 KB page are
-//! laid out row-major while preserving exact page size, block base alignment,
-//! 4 MB wrap-around, and shared 32-bit word packing for 24-bit and high-byte
-//! formats (`PSMCT24`, `PSMCT8H`, `PSMCT4HL`, `PSMCT4HH`).
+//! for blocks), 8 KB page dimensions, and hardware page/block/column swizzle
+//! mappings follow ps2tek ("Memory Map", "GS Frame and Z Buffers", "GS
+//! Transfers", "GS Textures", "GS Special Effects") and public PS2 GS memory
+//! architecture specifications.
 
 /// Size of the GS's local memory in bytes: 4 MB (ps2tek, "Memory Map").
 pub const VRAM_LEN: usize = 4 << 20;
@@ -163,6 +157,39 @@ impl Psm {
     }
 }
 
+/// Converts a 16-bit RGBA5551 value into 32-bit RGBA8888 using `TEXA`
+/// (`TA0` bits 0..=7, `AEM` bit 15, `TA1` bits 32..=39).
+#[inline]
+#[must_use]
+pub const fn rgba5551_to_rgba32_texa(c: u16, texa: u64) -> u32 {
+    let r = ((c & 0x001F) as u32) << 3;
+    let g = (((c >> 5) & 0x001F) as u32) << 3;
+    let b = (((c >> 10) & 0x001F) as u32) << 3;
+    let ta0 = (texa & 0xFF) as u32;
+    let aem = ((texa >> 15) & 1) != 0;
+    let ta1 = ((texa >> 32) & 0xFF) as u32;
+    let a = if (c & 0x8000) != 0 {
+        ta1
+    } else if aem && (c & 0x7FFF) == 0 {
+        0
+    } else {
+        ta0
+    };
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+/// Converts a 24-bit RGB888 value into 32-bit RGBA8888 using `TEXA`
+/// (`TA0` bits 0..=7, `AEM` bit 15).
+#[inline]
+#[must_use]
+pub const fn rgb24_to_rgba32_texa(c: u32, texa: u64) -> u32 {
+    let rgb = c & 0x00FF_FFFF;
+    let ta0 = (texa & 0xFF) as u32;
+    let aem = ((texa >> 15) & 1) != 0;
+    let a = if aem && rgb == 0 { 0 } else { ta0 };
+    rgb | (a << 24)
+}
+
 /// Converts a 16-bit RGBA5551 value into 32-bit RGBA8888.
 ///
 /// Bit 15 (the 1-bit alpha) maps to bit 31 (bit 7 of alpha, `0x80`), matching
@@ -213,17 +240,46 @@ pub fn write_word(vram: &mut [u8], word_addr: usize, value: u32) {
     vram[off + 3] = bytes[3];
 }
 
+/// Hardware 8x4 block index table inside an 8 KB page for `PSMCT32`, `PSMCT24`,
+/// `PSMT8`, `PSMT8H`, `PSMT4HL`, and `PSMT4HH`.
+const BLOCK_32: [[u8; 8]; 4] = [
+    [0, 1, 4, 5, 16, 17, 20, 21],
+    [2, 3, 6, 7, 18, 19, 22, 23],
+    [8, 9, 12, 13, 24, 25, 28, 29],
+    [10, 11, 14, 15, 26, 27, 30, 31],
+];
+
+/// Hardware 4x8 block index table inside an 8 KB page for `PSMCT16` and `PSMT4`.
+const BLOCK_16: [[u8; 4]; 8] = [
+    [0, 2, 8, 10],
+    [1, 3, 9, 11],
+    [4, 6, 12, 14],
+    [5, 7, 13, 15],
+    [16, 18, 24, 26],
+    [17, 19, 25, 27],
+    [20, 22, 28, 30],
+    [21, 23, 29, 31],
+];
+
+/// Hardware 4x8 block index table inside an 8 KB page for `PSMCT16S`.
+const BLOCK_16S: [[u8; 4]; 8] = [
+    [0, 2, 16, 18],
+    [1, 3, 17, 19],
+    [8, 10, 24, 26],
+    [9, 11, 25, 27],
+    [4, 6, 20, 22],
+    [5, 7, 21, 23],
+    [12, 14, 28, 30],
+    [13, 15, 29, 31],
+];
+
+/// Hardware 8x2 32-bit word index table inside one 16-word (64-byte) column.
+const COL_32: [[u8; 8]; 2] = [[0, 1, 4, 5, 8, 9, 12, 13], [2, 3, 6, 7, 10, 11, 14, 15]];
+
 /// Computes `(word_addr, sub_index)` in VRAM for pixel `(x, y)` in a buffer
 /// starting at `base_blocks` (in units of 64 words) with width `bw_blocks` (in
-/// units of 64 pixels).
-///
-/// Provisional block-tiled intra-page layout: each 8 KB page (2,048 words) is
-/// partitioned into 32 blocks of 64 words tiled in 2x2 block quads so single
-/// blocks (`8x8` 32-bit, `16x8` 16-bit, `16x16` 8-bit, `32x16` 4-bit) and
-/// 4-block (`16x16` 32-bit CLUT) regions remain contiguous and never collide
-/// across adjacent `base_blocks`. Exact hardware intra-page block/column
-/// swizzle tables are not in ps2tek and remain listed under `Not known yet` in
-/// `docs/hw/gs.md`.
+/// units of 64 pixels), using the PlayStation 2 GS hardware page, block, and
+/// column swizzle layout.
 #[inline(always)]
 #[must_use]
 pub const fn pixel_location(
@@ -234,37 +290,109 @@ pub const fn pixel_location(
     y: u32,
 ) -> (usize, u8) {
     let bw_b = if bw_blocks == 0 { 1 } else { bw_blocks };
-    let (pw_shift, ph_shift, bw_shift, bh_shift, bx_half_shift, sub_shift) = match psm {
-        // page 64x32, block 8x8 -> 8x4 blocks/page (blocks_x/2 = 4 = 1<<2), 1 px/word
-        Psm::Ct32 | Psm::Ct24 | Psm::Ct8H | Psm::Ct4Hl | Psm::Ct4Hh | Psm::Z32 | Psm::Z24 => {
-            (6u32, 5u32, 3u32, 3u32, 2u32, 0u32)
+    match psm {
+        Psm::Ct32 | Psm::Ct24 | Psm::Ct8H | Psm::Ct4Hl | Psm::Ct4Hh => {
+            // Page 64x32 (8x4 blocks of 8x8), 4 columns of 8x2 words.
+            let pages_per_row = bw_b;
+            let page = (y >> 5) * pages_per_row + (x >> 6);
+            let bx = ((x & 63) >> 3) as usize;
+            let by = ((y & 31) >> 3) as usize;
+            let block = BLOCK_32[by][bx] as usize;
+            let lx = (x & 7) as usize;
+            let ly = (y & 7) as usize;
+            let col = ly >> 1;
+            let word_in_block = (col << 4) | (COL_32[ly & 1][lx] as usize);
+            let word = (base_blocks as usize * WORDS_PER_BLOCK)
+                + (page as usize * WORDS_PER_PAGE)
+                + (block * WORDS_PER_BLOCK)
+                + word_in_block;
+            (word & (VRAM_WORDS - 1), 0)
         }
-        // page 64x64, block 16x8 -> 4x8 blocks/page (blocks_x/2 = 2 = 1<<1), 2 px/word
-        Psm::Ct16 | Psm::Ct16S | Psm::Z16 | Psm::Z16S => (6, 6, 4, 3, 1, 1),
-        // page 128x64, block 16x16 -> 8x4 blocks/page (blocks_x/2 = 4 = 1<<2), 4 px/word
-        Psm::Ct8 => (7, 6, 4, 4, 2, 2),
-        // page 128x128, block 32x16 -> 4x8 blocks/page (blocks_x/2 = 2 = 1<<1), 8 px/word
-        Psm::Ct4 => (7, 7, 5, 4, 1, 3),
-    };
-    // `bw_pixels = bw_b << 6`; `pages_per_row = (bw_pixels >> pw_shift).max(1)`.
-    let ppr_raw = (bw_b << 6) >> pw_shift;
-    let pages_per_row = if ppr_raw == 0 { 1 } else { ppr_raw };
-    let page_x = x >> pw_shift;
-    let page_y = y >> ph_shift;
-    let in_x = x & ((1u32 << pw_shift) - 1);
-    let in_y = y & ((1u32 << ph_shift) - 1);
-    let bx = in_x >> bw_shift;
-    let by = in_y >> bh_shift;
-    let block_in_page =
-        ((((by >> 1) << bx_half_shift) + (bx >> 1)) << 2) | ((by & 1) << 1) | (bx & 1);
-    let block_base = (base_blocks as usize * WORDS_PER_BLOCK)
-        + ((page_y * pages_per_row + page_x) as usize * WORDS_PER_PAGE)
-        + (block_in_page as usize * WORDS_PER_BLOCK);
-    let lx = in_x & ((1u32 << bw_shift) - 1);
-    let ly = in_y & ((1u32 << bh_shift) - 1);
-    let linear = ((ly << bw_shift) | lx) as usize;
-    let sub_mask = (1usize << sub_shift) - 1;
-    ((block_base + (linear >> sub_shift)) & (VRAM_WORDS - 1), (linear & sub_mask) as u8)
+        Psm::Z32 | Psm::Z24 => {
+            // Page 64x32 (8x4 blocks of 8x8), Z block table = BLOCK_32 ^ 24.
+            let pages_per_row = bw_b;
+            let page = (y >> 5) * pages_per_row + (x >> 6);
+            let bx = ((x & 63) >> 3) as usize;
+            let by = ((y & 31) >> 3) as usize;
+            let block = (BLOCK_32[by][bx] ^ 24) as usize;
+            let lx = (x & 7) as usize;
+            let ly = (y & 7) as usize;
+            let col = ly >> 1;
+            let word_in_block = (col << 4) | (COL_32[ly & 1][lx] as usize);
+            let word = (base_blocks as usize * WORDS_PER_BLOCK)
+                + (page as usize * WORDS_PER_PAGE)
+                + (block * WORDS_PER_BLOCK)
+                + word_in_block;
+            (word & (VRAM_WORDS - 1), 0)
+        }
+        Psm::Ct16 | Psm::Ct16S | Psm::Z16 | Psm::Z16S => {
+            // Page 64x64 (4x8 blocks of 16x8), 4 columns of 16x2 halfwords.
+            let pages_per_row = bw_b;
+            let page = (y >> 6) * pages_per_row + (x >> 6);
+            let bx = ((x & 63) >> 4) as usize;
+            let by = ((y & 63) >> 3) as usize;
+            let block = match psm {
+                Psm::Ct16 => BLOCK_16[by][bx] as usize,
+                Psm::Ct16S => BLOCK_16S[by][bx] as usize,
+                Psm::Z16 => (BLOCK_16[by][bx] ^ 24) as usize,
+                _ => (BLOCK_16S[by][bx] ^ 24) as usize,
+            };
+            let lx = (x & 15) as usize;
+            let ly = (y & 7) as usize;
+            let col = ly >> 1;
+            let word_in_block = (col << 4) | (COL_32[ly & 1][lx & 7] as usize);
+            let sub = (lx >> 3) as u8;
+            let word = (base_blocks as usize * WORDS_PER_BLOCK)
+                + (page as usize * WORDS_PER_PAGE)
+                + (block * WORDS_PER_BLOCK)
+                + word_in_block;
+            (word & (VRAM_WORDS - 1), sub)
+        }
+        Psm::Ct8 => {
+            // Page 128x64 (8x4 blocks of 16x16), 4 columns of 16x4 bytes.
+            let ppr_raw = bw_b >> 1;
+            let pages_per_row = if ppr_raw == 0 { 1 } else { ppr_raw };
+            let page = (y >> 6) * pages_per_row + (x >> 7);
+            let bx = ((x & 127) >> 4) as usize;
+            let by = ((y & 63) >> 4) as usize;
+            let block = BLOCK_32[by][bx] as usize;
+            let lx = (x & 15) as usize;
+            let ly = (y & 15) as usize;
+            let col = ly >> 2;
+            let cy = ly & 3;
+            let xor = ((col ^ (cy >> 1)) & 1) << 2;
+            let wx = (lx & 7) ^ xor;
+            let word_in_block = (col << 4) | (COL_32[cy & 1][wx] as usize);
+            let sub = (((lx >> 3) << 1) | (cy >> 1)) as u8;
+            let word = (base_blocks as usize * WORDS_PER_BLOCK)
+                + (page as usize * WORDS_PER_PAGE)
+                + (block * WORDS_PER_BLOCK)
+                + word_in_block;
+            (word & (VRAM_WORDS - 1), sub)
+        }
+        Psm::Ct4 => {
+            // Page 128x128 (4x8 blocks of 32x16), 4 columns of 32x4 nibbles.
+            let ppr_raw = bw_b >> 1;
+            let pages_per_row = if ppr_raw == 0 { 1 } else { ppr_raw };
+            let page = (y >> 7) * pages_per_row + (x >> 7);
+            let bx = ((x & 127) >> 5) as usize;
+            let by = ((y & 127) >> 4) as usize;
+            let block = BLOCK_16[by][bx] as usize;
+            let lx = (x & 31) as usize;
+            let ly = (y & 15) as usize;
+            let col = ly >> 2;
+            let cy = ly & 3;
+            let xor = ((col ^ (cy >> 1)) & 1) << 2;
+            let wx = (lx & 7) ^ xor;
+            let word_in_block = (col << 4) | (COL_32[cy & 1][wx] as usize);
+            let sub = (((lx >> 3) << 1) | (cy >> 1)) as u8;
+            let word = (base_blocks as usize * WORDS_PER_BLOCK)
+                + (page as usize * WORDS_PER_PAGE)
+                + (block * WORDS_PER_BLOCK)
+                + word_in_block;
+            (word & (VRAM_WORDS - 1), sub)
+        }
+    }
 }
 
 /// Reads the raw pixel value (width according to `psm`) at `(x, y)`.

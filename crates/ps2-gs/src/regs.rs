@@ -325,15 +325,15 @@ impl Context {
         (ofx, ofy)
     }
 
-    /// Alpha blend selectors `(a, b, c, d, fix)` (`ALPHA_1/2`; ps2tek, "GS
-    /// Alpha Blending").
+    /// Alpha blend selectors `(a, b, c, d, fix)` (`ALPHA_1/2`; `FIX` is in bits
+    /// `32..=39`).
     #[must_use]
     pub const fn alpha_params(&self) -> (u8, u8, u8, u8, u8) {
         let a = (self.alpha & 0x3) as u8;
         let b = ((self.alpha >> 2) & 0x3) as u8;
         let c = ((self.alpha >> 4) & 0x3) as u8;
         let d = ((self.alpha >> 6) & 0x3) as u8;
-        let fix = ((self.alpha >> 8) & 0xFF) as u8;
+        let fix = ((self.alpha >> 32) & 0xFF) as u8;
         (a, b, c, d, fix)
     }
 }

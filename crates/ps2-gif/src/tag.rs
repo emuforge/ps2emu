@@ -115,6 +115,10 @@ pub mod packed_reg {
     pub const XYZ2: u8 = 0x5;
     /// `0xA`: `FOG` (bits 100..=107 -> F).
     pub const FOG: u8 = 0xA;
+    /// `0xC`: `XYZF3` (unpacked vertex without drawing kick).
+    pub const XYZF3: u8 = 0xC;
+    /// `0xD`: `XYZ3` (unpacked vertex without drawing kick).
+    pub const XYZ3: u8 = 0xD;
     /// `0xE`: `A+D` (bits 0..=63 data, bits 64..=71 GS register address).
     pub const AD: u8 = 0xE;
     /// `0xF`: `NOP` (no output to GS).

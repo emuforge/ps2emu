@@ -587,34 +587,36 @@ impl Gif {
                 let v = (lo >> 32) & 0x3FFF;
                 gs.write_reg(gs_reg::UV, u | (v << 16), now);
             }
-            packed_reg::XYZF2 => {
+            packed_reg::XYZF2 | packed_reg::XYZF3 => {
                 // ps2tek: X 0..=15, Y 32..=47, Z 68..=91 (24-bit), F 100..=107,
-                // bit 111 disables drawing (1=XYZF3, 0=XYZF2).
+                // bit 111 disables drawing on XYZF2 (1=XYZF3, 0=XYZF2); XYZF3
+                // always disables drawing.
                 let x = lo & 0xFFFF;
                 let y = (lo >> 32) & 0xFFFF;
                 let z = (hi >> 4) & 0xFF_FFFF;
                 let f = (hi >> 36) & 0xFF;
-                let adc = ((hi >> 47) & 1) != 0;
+                let adc = reg == packed_reg::XYZF3 || ((hi >> 47) & 1) != 0;
                 let val = x | (y << 16) | (z << 32) | (f << 56);
                 let target = if adc { gs_reg::XYZF3 } else { gs_reg::XYZF2 };
                 gs.write_reg(target, val, now);
             }
-            packed_reg::XYZ2 => {
+            packed_reg::XYZ2 | packed_reg::XYZ3 => {
                 // ps2tek: X 0..=15, Y 32..=47, Z 64..=95 (32-bit), bit 111
-                // disables drawing (1=XYZ3, 0=XYZ2).
+                // disables drawing on XYZ2 (1=XYZ3, 0=XYZ2); XYZ3 always
+                // disables drawing.
                 let x = lo & 0xFFFF;
                 let y = (lo >> 32) & 0xFFFF;
                 let z = hi & 0xFFFF_FFFF;
-                let adc = ((hi >> 47) & 1) != 0;
+                let adc = reg == packed_reg::XYZ3 || ((hi >> 47) & 1) != 0;
                 let val = x | (y << 16) | (z << 32);
                 let target = if adc { gs_reg::XYZ3 } else { gs_reg::XYZ2 };
                 gs.write_reg(target, val, now);
             }
             packed_reg::FOG => {
-                // ps2tek ("GIF Data Formats"): bits 100..=107 -> F; ("GS Fog"):
-                // FOG register bits 0..=7 hold F.
+                // ps2tek ("GIF Data Formats"): bits 100..=107 -> F; GS FOG
+                // register stores F in bits 56..=63.
                 let f = (hi >> 36) & 0xFF;
-                gs.write_reg(gs_reg::FOG, f, now);
+                gs.write_reg(gs_reg::FOG, f << 56, now);
             }
             packed_reg::AD => {
                 // ps2tek: bits 0..=63 data, bits 64..=71 register address.
@@ -1089,7 +1091,7 @@ mod tests {
                 (gs_reg::UV, 0x0123 | (0x0456 << 16)),
                 (gs_reg::XYZF3, 0x0100 | (0x0200 << 16) | (0xAB_CDEF << 32) | (0x99 << 56)),
                 (gs_reg::XYZ2, 0x0300 | (0x0400 << 16) | (0x1122_3344 << 32)),
-                (gs_reg::FOG, 0x5A),
+                (gs_reg::FOG, 0x5A << 56),
                 (0x4C, 0xDEAD_BEEF_CAFE_BABE),
                 (gs_reg::PRIM, 0x06),
             ]

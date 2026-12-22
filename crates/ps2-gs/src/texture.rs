@@ -1,44 +1,102 @@
 //! GS texture sampling, CLUT cache management, and texture color functions.
 //!
 //! `TEX0`/`TEX1`/`TEX2` fields, LOD calculation, `STQ` -> `UV` conversion,
-//! CLUT cache control (`CLD` 0..=5), and the four color functions (`Modulate`,
-//! `Decal`, `Highlight`, `Highlight2`) follow ps2tek ("GS Textures").
-//!
-//! **Not known yet:**
-//! - Exact CSM1 16x16 CLUT entry swizzling is not documented in ps2tek; entries
-//!   are read linearly from `CBP` in VRAM until settled by a public spec or
-//!   ps2autotests `gs/`.
-//! - `CLAMP_1/2` and `TEXA` bit layouts are not documented in ps2tek; texture
-//!   coordinates wrap modulo `(tex_width, tex_height)` by default.
+//! CLUT cache control (`CLD` 0..=5), `CSM1`/`CSM2` (`TEXCLUT`) CLUT layout,
+//! `CLAMP_1/2` coordinate wrap/clamp/region modes, `TEXA` alpha expansion, and
+//! the four color functions (`Modulate`, `Decal`, `Highlight`, `Highlight2`)
+//! follow ps2tek ("GS Textures") and public PS2 GS register specifications.
 
 use crate::regs::{Context, Tex0Config};
-use crate::vram::{Psm, read_pixel_raw, rgba5551_to_rgba32};
+use crate::vram::{Psm, read_pixel_raw, rgb24_to_rgba32_texa, rgba5551_to_rgba32_texa};
 use forge_state::state_struct;
 
-/// Number of entries in the GS CLUT cache (256 entries for 8-bit palettes).
+/// Number of 32-bit entries in the lower half of the GS CLUT cache (256 entries
+/// for 32-bit palettes; 512 entries total across `entries` and `entries_hi` for
+/// 16-bit palettes).
 pub const CLUT_ENTRIES: usize = 256;
+
+/// Decoded `CLAMP_1/2` texture coordinate wrap/clamp configuration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClampConfig {
+    /// Horizontal wrap mode (`0=REPEAT`, `1=CLAMP`, `2=REGION_CLAMP`, `3=REGION_REPEAT`).
+    pub wms: u8,
+    /// Vertical wrap mode (`0=REPEAT`, `1=CLAMP`, `2=REGION_CLAMP`, `3=REGION_REPEAT`).
+    pub wmt: u8,
+    /// Lower U bound (`REGION_CLAMP`) or U mask (`REGION_REPEAT`).
+    pub minu: u32,
+    /// Upper U bound (`REGION_CLAMP`) or U offset (`REGION_REPEAT`).
+    pub maxu: u32,
+    /// Lower V bound (`REGION_CLAMP`) or V mask (`REGION_REPEAT`).
+    pub minv: u32,
+    /// Upper V bound (`REGION_CLAMP`) or V offset (`REGION_REPEAT`).
+    pub maxv: u32,
+}
+
+impl ClampConfig {
+    /// Decodes a 64-bit `CLAMP_1/2` register value.
+    #[inline]
+    #[must_use]
+    pub const fn from_u64(v: u64) -> Self {
+        Self {
+            wms: (v & 0x3) as u8,
+            wmt: ((v >> 2) & 0x3) as u8,
+            minu: ((v >> 4) & 0x3FF) as u32,
+            maxu: ((v >> 14) & 0x3FF) as u32,
+            minv: ((v >> 24) & 0x3FF) as u32,
+            maxv: ((v >> 34) & 0x3FF) as u32,
+        }
+    }
+}
 
 /// On-chip CLUT cache and `CBP0`/`CBP1` tracking registers (ps2tek, "GS
 /// Textures", `TEX0` bits 61..=63).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClutCache {
-    /// Cached RGBA8888 palette entries (up to 256).
+    /// Cached RGBA8888 palette entries `0..256`.
     pub entries: [u32; CLUT_ENTRIES],
-    /// `CBP0`: cached CLUT base pointer 0 (14 bits).
+    /// `CBP0`: cached CLUT base pointer 0 (`u16::MAX` when uninitialized).
     pub cbp0: u16,
-    /// `CBP1`: cached CLUT base pointer 1 (14 bits).
+    /// `CBP1`: cached CLUT base pointer 1 (`u16::MAX` when uninitialized).
     pub cbp1: u16,
+    /// Cached RGBA8888 palette entries `256..512` (used by 16-bit CLUTs with `CSA >= 16`).
+    pub entries_hi: [u32; CLUT_ENTRIES],
 }
 
 impl Default for ClutCache {
     fn default() -> Self {
-        Self { entries: [0; CLUT_ENTRIES], cbp0: 0, cbp1: 0 }
+        Self {
+            entries: [0; CLUT_ENTRIES],
+            cbp0: u16::MAX,
+            cbp1: u16::MAX,
+            entries_hi: [0; CLUT_ENTRIES],
+        }
     }
 }
 
-state_struct!(ClutCache { entries, cbp0, cbp1 });
+// Keep v1 layout (`entries`, `cbp0`, `cbp1`) in `state_struct!`; `entries_hi`
+// is serialized in `Gs::state_section` when `version >= 2`.
+state_struct!(ClutCache { entries, cbp0, cbp1 } skip { entries_hi });
 
 impl ClutCache {
+    /// Reads a cached RGBA8888 palette entry (`0..512`).
+    #[inline]
+    #[must_use]
+    pub const fn get(&self, idx: usize) -> u32 {
+        let i = idx & 0x1FF;
+        if i < CLUT_ENTRIES { self.entries[i] } else { self.entries_hi[i - CLUT_ENTRIES] }
+    }
+
+    /// Writes a cached RGBA8888 palette entry (`0..512`).
+    #[inline]
+    pub fn set(&mut self, idx: usize, rgba: u32) {
+        let i = idx & 0x1FF;
+        if i < CLUT_ENTRIES {
+            self.entries[i] = rgba;
+        } else {
+            self.entries_hi[i - CLUT_ENTRIES] = rgba;
+        }
+    }
+
     /// Applies `TEX0`/`TEX2` CLUT cache load control (`CLD` bits 61..=63;
     /// ps2tek, "GS Textures"):
     /// - `0`: do not reload
@@ -47,7 +105,7 @@ impl ClutCache {
     /// - `3`: reload cache and copy `CBP` to `CBP1`
     /// - `4`: if `CBP != CBP0`, reload cache and copy `CBP` to `CBP0`
     /// - `5`: if `CBP != CBP1`, reload cache and copy `CBP` to `CBP1`
-    pub fn maybe_reload(&mut self, vram: &[u8], tex0: Tex0Config) {
+    pub fn maybe_reload(&mut self, vram: &[u8], tex0: Tex0Config, texclut: u64, texa: u64) {
         let cbp = tex0.cbp as u16;
         let should_reload = match tex0.cld {
             1 => true,
@@ -76,24 +134,51 @@ impl ClutCache {
         if count == 0 {
             return;
         }
-        let base_offset = if tex0.csm2 { 0 } else { usize::from(tex0.csa) * 16 };
-        let width = if count == 256 { 16u32 } else { 8u32 };
-        for i in 0..count {
-            let x = (i as u32) % width;
-            let y = (i as u32) / width;
-            let raw = read_pixel_raw(vram, tex0.cbp, 1, tex0.cpsm, x, y);
-            let rgba = match tex0.cpsm {
-                Psm::Ct16 | Psm::Ct16S => rgba5551_to_rgba32(raw as u16),
-                _ => raw,
-            };
-            let dst = (base_offset + i) & 0xFF;
-            self.entries[dst] = rgba;
+        let is_16bit = matches!(tex0.cpsm, Psm::Ct16 | Psm::Ct16S);
+        let entry_mask = if is_16bit { 0x1FF } else { 0xFF };
+        let base_offset = if tex0.csm2 {
+            0
+        } else {
+            let csa = if is_16bit { usize::from(tex0.csa) } else { usize::from(tex0.csa & 0x0F) };
+            csa * 16
+        };
+
+        if tex0.csm2 {
+            // CSM2: linear 1-row strip at (COU * 16, COV) with buffer width CBW.
+            let cbw = (texclut & 0x3F) as u32;
+            let cou = (((texclut >> 6) & 0x3F) as u32) * 16;
+            let cov = ((texclut >> 12) & 0x3FF) as u32;
+            for i in 0..count {
+                let raw = read_pixel_raw(vram, tex0.cbp, cbw, tex0.cpsm, cou + (i as u32), cov);
+                let rgba = if is_16bit { rgba5551_to_rgba32_texa(raw as u16, texa) } else { raw };
+                self.set(i & entry_mask, rgba);
+            }
+        } else if count == 256 {
+            // CSM1 256-entry CLUT: 16x16 block with 8-entry pairs swapped in
+            // each 32-entry group (entries 8..15 <-> 16..23).
+            for i in 0..256usize {
+                let swizzled = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
+                let x = (swizzled & 0x0F) as u32;
+                let y = (swizzled >> 4) as u32;
+                let raw = read_pixel_raw(vram, tex0.cbp, 1, tex0.cpsm, x, y);
+                let rgba = if is_16bit { rgba5551_to_rgba32_texa(raw as u16, texa) } else { raw };
+                self.set((base_offset + i) & entry_mask, rgba);
+            }
+        } else {
+            // CSM1 16-entry CLUT: 8x2 tile at (0..7, 0..1).
+            for i in 0..16usize {
+                let x = (i & 7) as u32;
+                let y = (i >> 3) as u32;
+                let raw = read_pixel_raw(vram, tex0.cbp, 1, tex0.cpsm, x, y);
+                let rgba = if is_16bit { rgba5551_to_rgba32_texa(raw as u16, texa) } else { raw };
+                self.set((base_offset + i) & entry_mask, rgba);
+            }
         }
     }
 }
 
-/// Samples a texel from VRAM/CLUT using `TEX0` and `TEX1` of `ctx` at texel
-/// coordinates `(u, v)` and perspective `q` (ps2tek, "GS Textures").
+/// Samples a texel from VRAM/CLUT using `TEX0`, `TEX1`, and `CLAMP` of `ctx`
+/// at texel coordinates `(u, v)` and perspective `q` (ps2tek, "GS Textures").
 #[must_use]
 pub fn sample_texture(
     vram: &[u8],
@@ -103,26 +188,39 @@ pub fn sample_texture(
     v: f32,
     q: f32,
 ) -> [u8; 4] {
-    sample_texture_decoded(vram, clut, Tex0Config::from_u64(ctx.tex0), ctx.tex1, u, v, q)
+    sample_texture_decoded(
+        vram,
+        clut,
+        Tex0Config::from_u64(ctx.tex0),
+        ctx.tex1,
+        ClampConfig::from_u64(ctx.clamp),
+        0x0000_0080_0000_0000,
+        u,
+        v,
+        q,
+    )
 }
 
-/// Samples a texel using a pre-decoded [`Tex0Config`] and raw `TEX1` value.
+/// Samples a texel using pre-decoded `Tex0Config`, `TEX1`, `ClampConfig`, and `TEXA`.
 #[inline]
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sample_texture_decoded(
     vram: &[u8],
     clut: &ClutCache,
     tex0: Tex0Config,
     tex1: u64,
+    clamp: ClampConfig,
+    texa: u64,
     u: f32,
     v: f32,
     q: f32,
 ) -> [u8; 4] {
     let bilinear = select_bilinear(tex1, q);
     if !bilinear {
-        let tx = wrap_coord(u.floor() as i32, tex0.width);
-        let ty = wrap_coord(v.floor() as i32, tex0.height);
-        return fetch_texel(vram, clut, tex0, tx, ty);
+        let tx = clamp_coord(u.floor() as i32, tex0.width, clamp.wms, clamp.minu, clamp.maxu);
+        let ty = clamp_coord(v.floor() as i32, tex0.height, clamp.wmt, clamp.minv, clamp.maxv);
+        return fetch_texel(vram, clut, tex0, texa, tx, ty);
     }
     // Bilinear filtering around texel center (u - 0.5, v - 0.5) using 4-bit
     // fractional weights.
@@ -132,15 +230,15 @@ pub(crate) fn sample_texture_decoded(
     let y0_i = vf.floor() as i32;
     let fx = (((uf - x0_i as f32) * 16.0) as i32).clamp(0, 16) as u32;
     let fy = (((vf - y0_i as f32) * 16.0) as i32).clamp(0, 16) as u32;
-    let ix0 = wrap_coord(x0_i, tex0.width);
-    let iy0 = wrap_coord(y0_i, tex0.height);
-    let ix1 = wrap_coord(x0_i + 1, tex0.width);
-    let iy1 = wrap_coord(y0_i + 1, tex0.height);
+    let ix0 = clamp_coord(x0_i, tex0.width, clamp.wms, clamp.minu, clamp.maxu);
+    let iy0 = clamp_coord(y0_i, tex0.height, clamp.wmt, clamp.minv, clamp.maxv);
+    let ix1 = clamp_coord(x0_i + 1, tex0.width, clamp.wms, clamp.minu, clamp.maxu);
+    let iy1 = clamp_coord(y0_i + 1, tex0.height, clamp.wmt, clamp.minv, clamp.maxv);
 
-    let c00 = fetch_texel(vram, clut, tex0, ix0, iy0);
-    let c10 = fetch_texel(vram, clut, tex0, ix1, iy0);
-    let c01 = fetch_texel(vram, clut, tex0, ix0, iy1);
-    let c11 = fetch_texel(vram, clut, tex0, ix1, iy1);
+    let c00 = fetch_texel(vram, clut, tex0, texa, ix0, iy0);
+    let c10 = fetch_texel(vram, clut, tex0, texa, ix1, iy0);
+    let c01 = fetch_texel(vram, clut, tex0, texa, ix0, iy1);
+    let c11 = fetch_texel(vram, clut, tex0, texa, ix1, iy1);
 
     let w00 = (16 - fx) * (16 - fy);
     let w10 = fx * (16 - fy);
@@ -242,6 +340,19 @@ pub fn apply_color_function(tfx: u8, tcc_rgba: bool, vtx: [u8; 4], tex: [u8; 4])
 }
 
 #[inline(always)]
+fn clamp_coord(coord: i32, size: u32, mode: u8, min_v: u32, max_v: u32) -> u32 {
+    if size == 0 {
+        return 0;
+    }
+    match mode & 3 {
+        0 => wrap_coord(coord, size),
+        1 => coord.clamp(0, (size as i32).saturating_sub(1)) as u32,
+        2 => coord.clamp(min_v as i32, max_v as i32).max(0) as u32,
+        _ => ((coord as u32) & min_v) | max_v,
+    }
+}
+
+#[inline(always)]
 fn wrap_coord(coord: i32, size: u32) -> u32 {
     if size == 0 {
         return 0;
@@ -253,17 +364,33 @@ fn wrap_coord(coord: i32, size: u32) -> u32 {
 }
 
 #[inline]
-fn fetch_texel(vram: &[u8], clut: &ClutCache, tex0: Tex0Config, x: u32, y: u32) -> [u8; 4] {
+fn fetch_texel(
+    vram: &[u8],
+    clut: &ClutCache,
+    tex0: Tex0Config,
+    texa: u64,
+    x: u32,
+    y: u32,
+) -> [u8; 4] {
     let raw = read_pixel_raw(vram, tex0.tbp0, tex0.tbw, tex0.psm, x, y);
     let rgba32 = if tex0.psm.is_indexed() {
-        let base_offset = if tex0.csm2 { 0 } else { usize::from(tex0.csa) * 16 };
-        let idx = (base_offset + (raw as usize)) & 0xFF;
-        clut.entries[idx]
+        let is_16bit = matches!(tex0.cpsm, Psm::Ct16 | Psm::Ct16S);
+        let mask = if is_16bit { 0x1FF } else { 0xFF };
+        let base_offset = if tex0.csm2 {
+            0
+        } else {
+            let csa = if is_16bit { usize::from(tex0.csa) } else { usize::from(tex0.csa & 0x0F) };
+            csa * 16
+        };
+        let idx = (base_offset + (raw as usize)) & mask;
+        clut.get(idx)
     } else {
         match tex0.psm {
             Psm::Ct32 | Psm::Z32 => raw,
-            Psm::Ct24 | Psm::Z24 => raw | 0x8000_0000,
-            Psm::Ct16 | Psm::Ct16S | Psm::Z16 | Psm::Z16S => rgba5551_to_rgba32(raw as u16),
+            Psm::Ct24 | Psm::Z24 => rgb24_to_rgba32_texa(raw, texa),
+            Psm::Ct16 | Psm::Ct16S | Psm::Z16 | Psm::Z16S => {
+                rgba5551_to_rgba32_texa(raw as u16, texa)
+            }
             _ => raw,
         }
     };
