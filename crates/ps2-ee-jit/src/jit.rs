@@ -714,7 +714,6 @@ impl EeJit {
                 ctx.synced_cycles = start_cycles;
                 ctx.limit = jit_limit;
                 ctx.stall_delta = 0;
-                ctx.poll_streak = 0;
                 ctx.hi = ee.hi;
                 ctx.lo = ee.lo;
                 ctx.hi1 = ee.hi1;
@@ -4032,9 +4031,8 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         }
         return 0;
     }
-    ctx.poll_streak = 0;
-
     let before = bus.jit_signal_state();
+    let mut loaded_u32: Option<u32> = None;
     let cost = match opc {
         op::LB => {
             let (v, c) = bus.read8(phys, now);
@@ -4066,6 +4064,7 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         }
         op::LW => {
             let (v, c) = bus.read32(phys, now);
+            loaded_u32 = Some(v);
             if rt != 0 {
                 gprs[rt] = Reg128::from_u64(i64::from(v as i32) as u64);
             }
@@ -4073,6 +4072,7 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         }
         op::LWU => {
             let (v, c) = bus.read32(phys, now);
+            loaded_u32 = Some(v);
             if rt != 0 {
                 gprs[rt] = Reg128::from_u64(u64::from(v));
             }
@@ -4108,7 +4108,43 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         _ => 0,
     };
     let after = bus.jit_signal_state();
-    u32::from(after != before || cost != 0 || bus.has_dirty_ram_pages())
+    if after != before || bus.has_dirty_ram_pages() {
+        ctx.poll_streak = 0;
+        return 1;
+    }
+    if let Some(v) = loaded_u32
+        && is_pollable_ee_status_reg(phys)
+    {
+        if phys == ctx.poll_phys
+            && v == ctx.poll_val
+            && now.saturating_sub(ctx.poll_last_cycle) <= 512
+        {
+            ctx.poll_streak = ctx.poll_streak.saturating_add(1);
+        } else {
+            ctx.poll_phys = phys;
+            ctx.poll_val = v;
+            ctx.poll_streak = 1;
+        }
+        ctx.poll_last_cycle = now;
+        if ctx.poll_streak >= 3
+            && ctx.exact_limit == 0
+            && ctx.no_stop_pc != 0
+            && ctx.limit > now + 64
+        {
+            ctx.stall_delta = ctx.limit - now;
+            ctx.poll_streak = 0;
+            return 2;
+        }
+    } else {
+        ctx.poll_streak = 0;
+    }
+    u32::from(cost != 0)
+}
+
+#[inline]
+const fn is_pollable_ee_status_reg(phys: u32) -> bool {
+    matches!(phys, 0x1000_E010 | 0x1000_F000 | 0x1000_F200..=0x1000_F260 | 0x1200_1000)
+        || (phys >= 0x1000_8000 && phys <= 0x1000_D400 && (phys & 0xFF) == 0)
 }
 
 /// Zero-exit EE MMIO store helper for aligned physical EE I/O addresses

@@ -86,6 +86,11 @@ struct IopJitContext {
     branch_taken: u8,
     load_delay_reg: u8,
     _pad: u8,
+    poll_phys: u32,
+    poll_val: u32,
+    poll_streak: u32,
+    _pad2: u32,
+    poll_last_cycle: u64,
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
     dma_dirty_pages: [u64; CODE_BITMAP_WORDS],
 }
@@ -568,6 +573,11 @@ impl IopCpuRunner for IopJit {
                 branch_taken: 0,
                 load_delay_reg: 0,
                 _pad: 0,
+                poll_phys: 0,
+                poll_val: 0,
+                poll_streak: 0,
+                _pad2: 0,
+                poll_last_cycle: 0,
                 code_page_bitmap: self.code_page_bitmap,
                 dma_dirty_pages: [0; CODE_BITMAP_WORDS],
             };
@@ -1518,7 +1528,15 @@ fn emit_cold_stubs(
     for stub in cold_stubs {
         a.bind(stub.label);
         if stub.cycles_delta != 0 {
+            let lbl_ff_poll = a.new_label();
+            let lbl_after_cyc = a.new_label();
+            a.cmp_ri32(Reg::Rax, 4);
+            a.jcc(Cc::E, lbl_ff_poll);
             a.add_ri64(Reg::R13, stub.cycles_delta);
+            a.jmp(lbl_after_cyc);
+            a.bind(lbl_ff_poll);
+            a.mov_rr64(Reg::R13, Reg::R14);
+            a.bind(lbl_after_cyc);
         }
         a.mov_mi32(Reg::Rbp, OFF_PC, stub.pc);
         if stub.use_br_target {
@@ -1545,7 +1563,15 @@ fn emit_cold_stubs(
             a.mov_rm32(Reg::Rdx, Reg::Rbp, OFF_LOAD_DELAY_VAL);
             a.mov_mr32(Reg::Rbx, gpr_off(usize::from(stub.prev_load_reg)), Reg::Rdx);
         }
+        let lbl_ff_poll = a.new_label();
+        let lbl_after_cyc = a.new_label();
+        a.cmp_ri32(Reg::Rax, 4);
+        a.jcc(Cc::E, lbl_ff_poll);
         a.add_ri64(Reg::R13, stub.cycles_delta);
+        a.jmp(lbl_after_cyc);
+        a.bind(lbl_ff_poll);
+        a.mov_rr64(Reg::R13, Reg::R14);
+        a.bind(lbl_after_cyc);
         if stub.in_delay_slot {
             a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
             a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rax);
@@ -1606,7 +1632,15 @@ fn emit_cold_stubs(
         } else {
             a.mov_mi8(Reg::Rbp, OFF_LOAD_DELAY_REG, 0);
         }
+        let lbl_ff_poll = a.new_label();
+        let lbl_after_cyc = a.new_label();
+        a.cmp_ri32(Reg::Rax, 4);
+        a.jcc(Cc::E, lbl_ff_poll);
         a.add_ri64(Reg::R13, stub.cycles_delta);
+        a.jmp(lbl_after_cyc);
+        a.bind(lbl_ff_poll);
+        a.mov_rr64(Reg::R13, Reg::R14);
+        a.bind(lbl_after_cyc);
         if stub.in_delay_slot {
             a.mov_rm32(Reg::Rdx, Reg::Rbp, OFF_BR_TARGET);
             a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdx);
@@ -1700,10 +1734,48 @@ unsafe extern "C" fn jit_iop_read_helper<B: IopJitBus>(
         let cop0 = unsafe { &mut *ctx.cop0_ptr };
         cop0.set_irq_pending(bus.irq_pending());
         if cop0.interrupt_ready() {
+            ctx.poll_streak = 0;
             return 1;
+        }
+        if is_pollable_iop_status_reg(phys) {
+            if phys == ctx.poll_phys
+                && val == ctx.poll_val
+                && now.saturating_sub(ctx.poll_last_cycle) <= 128
+            {
+                ctx.poll_streak = ctx.poll_streak.saturating_add(1);
+            } else {
+                ctx.poll_phys = phys;
+                ctx.poll_val = val;
+                ctx.poll_streak = 1;
+            }
+            ctx.poll_last_cycle = now;
+            if ctx.poll_streak >= 3 && ctx.limit > now + 32 {
+                ctx.poll_streak = 0;
+                return 4;
+            }
+        } else {
+            ctx.poll_streak = 0;
         }
     }
     0
+}
+
+#[inline]
+const fn is_pollable_iop_status_reg(phys: u32) -> bool {
+    matches!(
+        phys,
+        0x1F40_2005
+            | 0x1F40_2008
+            | 0x1F40_200A
+            | 0x1F40_200B
+            | 0x1F40_200F
+            | 0x1F40_2017
+            | 0x1F80_1070
+            | 0x1F80_10F4
+            | 0x1F80_1574
+            | 0x1D00_0000..=0x1D00_0060
+    ) || (phys >= 0x1F80_1088 && phys <= 0x1F80_10EC && (phys & 0xF) == 8)
+        || (phys >= 0x1F80_1508 && phys <= 0x1F80_155C && (phys & 0xF) == 8)
 }
 
 /// Zero-exit IOP write helper for KSEG1 RAM and MMIO.
@@ -1722,6 +1794,7 @@ unsafe extern "C" fn jit_iop_write_helper<B: IopJitBus>(
     }
     // SAFETY: `ctx_ptr` is uniquely borrowed for the synchronous duration of `IopJit::run_until`.
     let ctx = unsafe { &mut *ctx_ptr };
+    ctx.poll_streak = 0;
     // SAFETY: `ctx.bus_ptr` points to the `B` passed into `IopJit::run_until`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
     let phys = virt_to_phys(vaddr);
