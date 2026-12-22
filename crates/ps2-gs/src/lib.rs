@@ -548,13 +548,38 @@ impl Gs {
         if interlaced_frame && written > 0 {
             let row_bytes = (w as usize) * 4;
             let doubled = written.saturating_mul(2);
+            let h_usize = h as usize;
             if doubled <= out_rgba.len() {
-                for y in (0..h as usize).rev() {
+                // `odd_field == true` carries even display scanlines (2k);
+                // `odd_field == false` carries odd display scanlines (2k + 1).
+                let field_parity = usize::from(!self.odd_field);
+                for y in (0..h_usize).rev() {
                     let src = y * row_bytes;
-                    let dst0 = (y * 2) * row_bytes;
-                    let dst1 = dst0 + row_bytes;
-                    out_rgba.copy_within(src..src + row_bytes, dst1);
-                    out_rgba.copy_within(src..src + row_bytes, dst0);
+                    let dst = (y * 2 + field_parity) * row_bytes;
+                    out_rgba.copy_within(src..src + row_bytes, dst);
+                }
+                for y in 0..h_usize {
+                    let dst_row = y * 2 + (1 - field_parity);
+                    let above_row = dst_row.saturating_sub(1);
+                    let below_row = (dst_row + 1).min(h_usize * 2 - 1);
+                    let a_off = if (above_row & 1) == field_parity {
+                        above_row * row_bytes
+                    } else {
+                        below_row * row_bytes
+                    };
+                    let b_off = if (below_row & 1) == field_parity {
+                        below_row * row_bytes
+                    } else {
+                        above_row * row_bytes
+                    };
+                    let d_off = dst_row * row_bytes;
+                    for i in 0..row_bytes {
+                        let avg = (u16::from(out_rgba[a_off + i])
+                            + u16::from(out_rgba[b_off + i])
+                            + 1)
+                            >> 1;
+                        out_rgba[d_off + i] = avg as u8;
+                    }
                 }
                 return (w, h * 2, doubled);
             }

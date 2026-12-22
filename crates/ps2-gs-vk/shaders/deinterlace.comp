@@ -17,6 +17,10 @@ layout(set = 0, binding = 2, std430) writeonly buffer OutBuf {
     uint out_rgba[];
 };
 
+layout(set = 0, binding = 3, std430) readonly buffer PrevBuf {
+    uint prev_rgba[];
+};
+
 layout(push_constant) uniform Push {
     uint out_width;
     uint out_height;
@@ -25,12 +29,13 @@ layout(push_constant) uniform Push {
     uint src_height_px; // active field height in RT pixels
     uint scale;
     uint use_rt;        // 1 = sample rt_img, 0 = sample vram[]
-    uint deinterlace;   // 0 = Bob (double/stretch), 1 = Blend, 2 = Weave
+    uint deinterlace;   // 0 = Adaptive Bob/Weave, 1 = Blend, 2 = Weave
     uint interlaced;    // 1 = interlaced FRAME mode
     uint odd_field;     // 0 or 1
     uint fbp_blocks;    // fbp_pages * 32
     uint fbw_blocks;    // fbw_blocks
     uint psm;           // 0=CT32, 1=CT24, 2=CT16, 10=CT16S
+    uint has_prev;      // 1 = prev_rgba contains prior interlaced frame at same size
 } pc;
 
 const uint BLOCK_32[32] = uint[32](
@@ -95,6 +100,19 @@ vec3 sample_src(uint sx, uint sy) {
     }
 }
 
+vec3 unpack_rgb(uint rgba) {
+    return vec3(
+        float(rgba & 255u),
+        float((rgba >> 8u) & 255u),
+        float((rgba >> 16u) & 255u)
+    ) * (1.0 / 255.0);
+}
+
+vec3 sample_field_line(uint sx, uint field_line_1x, uint sub_y, uint scale) {
+    uint sy = pc.src_y_px + min(field_line_1x * scale + sub_y, pc.src_height_px - 1u);
+    return sample_src(sx, sy);
+}
+
 void main() {
     uint ux = gl_GlobalInvocationID.x;
     uint uy = gl_GlobalInvocationID.y;
@@ -104,17 +122,56 @@ void main() {
     vec3 rgb;
     if (pc.interlaced != 0u) {
         // Interlaced FRAME mode: active field has height `src_height_px` (= out_height / 2).
-        float fy = (float(uy) + 0.5) * (float(pc.src_height_px) / float(pc.out_height)) - 0.5;
-        if (pc.deinterlace == 1u) {
-            // Blend: smooth vertical linear interpolation between adjacent field scanlines.
-            int y0 = clamp(int(floor(fy)), 0, int(pc.src_height_px) - 1);
-            int y1 = clamp(y0 + 1, 0, int(pc.src_height_px) - 1);
-            float t = clamp(fy - float(y0), 0.0, 1.0);
-            rgb = mix(sample_src(sx, pc.src_y_px + uint(y0)), sample_src(sx, pc.src_y_px + uint(y1)), t);
+        // `odd_field == 1` carries even display scanlines (2k); `odd_field == 0` carries
+        // odd display scanlines (2k + 1) because CSR.FIELD flips at VBlank end before readout.
+        uint scale = max(pc.scale, 1u);
+        uint src_h_1x = max(pc.src_height_px / scale, 1u);
+        uint line_1x = uy / scale;
+        uint sub_y = uy - line_1x * scale;
+        uint field_parity = 1u - (pc.odd_field & 1u);
+        uint k = min(line_1x >> 1u, src_h_1x - 1u);
+
+        if ((line_1x & 1u) == field_parity) {
+            vec3 curr = sample_field_line(sx, k, sub_y, scale);
+            if (pc.deinterlace == 1u) {
+                // Blend: 0.25 / 0.5 / 0.25 anti-flicker vertical filter.
+                uint k_prev = (k > 0u) ? (k - 1u) : 0u;
+                uint k_next = min(k + 1u, src_h_1x - 1u);
+                vec3 above = sample_field_line(sx, k_prev, sub_y, scale);
+                vec3 below = sample_field_line(sx, k_next, sub_y, scale);
+                rgb = 0.25 * above + 0.5 * curr + 0.25 * below;
+            } else {
+                rgb = curr;
+            }
         } else {
-            // Bob / Weave: map cleanly to the nearest upscaled field scanline.
-            uint sy = pc.src_y_px + min(uy >> 1u, pc.src_height_px - 1u);
-            rgb = sample_src(sx, sy);
+            uint k_above = (field_parity == 0u) ? k : ((k > 0u) ? (k - 1u) : 0u);
+            uint k_below = (field_parity == 0u) ? min(k + 1u, src_h_1x - 1u) : k;
+            vec3 curr_above = sample_field_line(sx, k_above, sub_y, scale);
+            vec3 curr_below = sample_field_line(sx, k_below, sub_y, scale);
+            vec3 bob = 0.5 * (curr_above + curr_below);
+
+            if (pc.deinterlace == 1u || pc.has_prev == 0u) {
+                rgb = bob;
+            } else if (pc.deinterlace == 2u) {
+                rgb = unpack_rgb(prev_rgba[uy * pc.out_width + ux]);
+            } else {
+                // Motion-adaptive Bob/Weave: weave static 2D menus/text cleanly with zero
+                // vertical jitter and fall back smoothly to field-compensated Bob on motion.
+                vec3 prev_mid = unpack_rgb(prev_rgba[uy * pc.out_width + ux]);
+                float motion = 0.0;
+                if (uy >= scale) {
+                    vec3 prev_above = unpack_rgb(prev_rgba[(uy - scale) * pc.out_width + ux]);
+                    vec3 d = abs(curr_above - prev_above);
+                    motion = max(motion, d.r + d.g + d.b);
+                }
+                if (uy + scale < pc.out_height) {
+                    vec3 prev_below = unpack_rgb(prev_rgba[(uy + scale) * pc.out_width + ux]);
+                    vec3 d = abs(curr_below - prev_below);
+                    motion = max(motion, d.r + d.g + d.b);
+                }
+                float t = smoothstep(0.03, 0.16, motion);
+                rgb = mix(prev_mid, bob, t);
+            }
         }
     } else {
         rgb = sample_src(sx, pc.src_y_px + uy);

@@ -118,8 +118,10 @@ pub struct VulkanGsBackend {
     clut_buf: Buffer,
     out_buf_a: Buffer,
     out_buf_b: Buffer,
+    prev_out_buf: Buffer,
     out_readback: Buffer,
     out_buf_pixels: usize,
+    prev_deint_dims: Option<(u32, u32)>,
 
     // Reusable descriptor sets.
     ds_gfx: vk::DescriptorSet,
@@ -195,8 +197,9 @@ impl VulkanGsBackend {
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::STORAGE_IMAGE,
                 vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_BUFFER,
             ],
-            52,
+            56,
         )?;
         let cp_fxaa = ctx.create_compute_pipeline(
             shaders::FXAA_COMP,
@@ -249,6 +252,11 @@ impl VulkanGsBackend {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             BufferMem::DeviceLocal,
         )?;
+        let prev_out_buf = ctx.create_buffer(
+            out_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            BufferMem::DeviceLocal,
+        )?;
         let out_readback = ctx.create_buffer(
             out_bytes,
             vk::BufferUsageFlags::TRANSFER_DST,
@@ -276,6 +284,7 @@ impl VulkanGsBackend {
         ctx.write_desc_ssbo(ds_deint, 0, &vram_buf);
         ctx.write_desc_storage_image(ds_deint, 1, &dummy_rt);
         ctx.write_desc_ssbo(ds_deint, 2, &out_buf_a);
+        ctx.write_desc_ssbo(ds_deint, 3, &prev_out_buf);
 
         let ds_fxaa = ctx.alloc_descriptor_set(cp_fxaa.set_layout)?;
         ctx.write_desc_ssbo(ds_fxaa, 0, &out_buf_a);
@@ -296,8 +305,10 @@ impl VulkanGsBackend {
             clut_buf,
             out_buf_a,
             out_buf_b,
+            prev_out_buf,
             out_readback,
             out_buf_pixels: init_pixels,
+            prev_deint_dims: None,
             ds_gfx,
             ds_blit,
             ds_deint,
@@ -376,6 +387,11 @@ impl VulkanGsBackend {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             BufferMem::DeviceLocal,
         )?;
+        let new_prev = self.ctx.create_buffer(
+            bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            BufferMem::DeviceLocal,
+        )?;
         let new_rb = self.ctx.create_buffer(
             bytes,
             vk::BufferUsageFlags::TRANSFER_DST,
@@ -383,12 +399,16 @@ impl VulkanGsBackend {
         )?;
         let old_a = std::mem::replace(&mut self.out_buf_a, new_a);
         let old_b = std::mem::replace(&mut self.out_buf_b, new_b);
+        let old_prev = std::mem::replace(&mut self.prev_out_buf, new_prev);
         let old_rb = std::mem::replace(&mut self.out_readback, new_rb);
         self.ctx.destroy_buffer(old_a);
         self.ctx.destroy_buffer(old_b);
+        self.ctx.destroy_buffer(old_prev);
         self.ctx.destroy_buffer(old_rb);
         self.out_buf_pixels = pixels;
+        self.prev_deint_dims = None;
         self.ctx.write_desc_ssbo(self.ds_deint, 2, &self.out_buf_a);
+        self.ctx.write_desc_ssbo(self.ds_deint, 3, &self.prev_out_buf);
         self.ctx.write_desc_ssbo(self.ds_fxaa, 0, &self.out_buf_a);
         self.ctx.write_desc_ssbo(self.ds_fxaa, 1, &self.out_buf_b);
         Ok(())
@@ -1483,6 +1503,7 @@ impl GsBackend for VulkanGsBackend {
         self.vram_upload_staging.clear();
         self.sampled_vram_pages = [0; 8];
         self.queued_rt_pages = [0; 8];
+        self.prev_deint_dims = None;
         self.destroy_all_rts();
         if vram.len() >= VRAM_LEN {
             self.cpu_vram_shadow[..VRAM_LEN].copy_from_slice(&vram[..VRAM_LEN]);
@@ -1532,6 +1553,7 @@ impl GsBackend for VulkanGsBackend {
             GsDeinterlaceMode::Blend => 1u32,
             GsDeinterlaceMode::Weave => 2u32,
         };
+        let has_prev = interlaced_frame && self.prev_deint_dims == Some((out_w, out_h));
         let push_deint = pack_u32s(&[
             out_w,
             out_h,
@@ -1546,6 +1568,7 @@ impl GsBackend for VulkanGsBackend {
             u32::from(circuit.fbp_pages) * 32,
             u32::from(circuit.fbw_blocks).max(1),
             circuit.psm as u32,
+            u32::from(has_prev),
         ]);
 
         if !cmd_open {
@@ -1563,6 +1586,14 @@ impl GsBackend for VulkanGsBackend {
         );
         self.ctx.cmd_full_barrier();
 
+        let byte_len = pixels * 4;
+        if interlaced_frame {
+            self.ctx.cmd_copy_buffer(&self.out_buf_a, &self.prev_out_buf, byte_len as u64);
+            self.prev_deint_dims = Some((out_w, out_h));
+        } else {
+            self.prev_deint_dims = None;
+        }
+
         let final_buf = if self.config.fxaa {
             let push_fxaa = pack_u32s(&[out_w, out_h, out_w, out_w]);
             self.ctx.cmd_dispatch_compute(
@@ -1578,7 +1609,6 @@ impl GsBackend for VulkanGsBackend {
             &self.out_buf_a
         };
 
-        let byte_len = pixels * 4;
         self.ctx.cmd_copy_buffer(final_buf, &self.out_readback, byte_len as u64);
         self.ctx.submit_and_wait().ok()?;
 
@@ -1606,6 +1636,7 @@ impl Drop for VulkanGsBackend {
         self.ctx.destroy_buffer_in_place(&mut self.clut_buf);
         self.ctx.destroy_buffer_in_place(&mut self.out_buf_a);
         self.ctx.destroy_buffer_in_place(&mut self.out_buf_b);
+        self.ctx.destroy_buffer_in_place(&mut self.prev_out_buf);
         self.ctx.destroy_buffer_in_place(&mut self.out_readback);
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_vram_blit);
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_deinterlace);
