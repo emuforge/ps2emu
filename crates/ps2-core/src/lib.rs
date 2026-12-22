@@ -2207,8 +2207,26 @@ impl EeBus for BusView<'_> {
     }
 
     #[inline]
-    fn fast_vu0_vf_mut(&mut self) -> Option<&mut [[u32; 4]; 32]> {
-        (!self.vus.vu0.running && self.vus.vu0.is_completely_idle()).then_some(&mut self.vus.vu0.vf)
+    fn fast_read32_io(&mut self, phys: u32, now: Cycle) -> Option<u32> {
+        match phys {
+            0x1000_0000 => self.bus.fast_read_timer_count(0, now),
+            0x1000_0800 => self.bus.fast_read_timer_count(1, now),
+            0x1000_1000 => self.bus.fast_read_timer_count(2, now),
+            0x1000_1800 => self.bus.fast_read_timer_count(3, now),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn fast_vu0_ptrs_mut(
+        &mut self,
+    ) -> Option<(&mut [[u32; 4]; 32], &mut [u32; 4], &mut u32, &mut u32)> {
+        if !self.vus.vu0.running && self.vus.vu0.is_completely_idle() {
+            let vu0 = &mut self.vus.vu0;
+            Some((&mut vu0.vf, &mut vu0.acc, &mut vu0.q, &mut vu0.i))
+        } else {
+            None
+        }
     }
 
     fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle) {

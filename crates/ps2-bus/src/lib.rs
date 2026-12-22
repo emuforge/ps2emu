@@ -453,6 +453,49 @@ impl Bus {
         }
     }
 
+    /// Fast-path read of `Tn_COUNT` for an ungated, non-IRQ enabled timer,
+    /// avoiding `next_event` recomputation and `intc::absorb_raised` during
+    /// tight game polling loops (such as `T3_COUNT` frame waits).
+    #[inline]
+    pub fn fast_read_timer_count(&mut self, idx: usize, now: Cycle) -> Option<u32> {
+        let t = self.timers.get_mut(idx)?;
+        let mode = t.mode;
+        // Require CUE=1, GATE=0, CMPE=0, OVFE=0, ZRET=0 so no IRQ or compare
+        // reset side effect can occur.
+        if (mode
+            & (timer::MODE_CUE
+                | timer::MODE_GATE
+                | timer::MODE_CMPE
+                | timer::MODE_OVFE
+                | timer::MODE_ZRET))
+            != timer::MODE_CUE
+        {
+            return None;
+        }
+        let from = self.timer_cache.at[idx];
+        if now > from {
+            let ticks = match mode & timer::MODE_CLKS_MASK {
+                0 => (now >> 1) - (from >> 1),
+                1 => (now >> 5) - (from >> 5),
+                2 => (now >> 9) - (from >> 9),
+                _ => {
+                    let line =
+                        if self.pal { timer::PAL_EE_PER_LINE } else { timer::NTSC_EE_PER_LINE };
+                    (now / line) - (from / line)
+                }
+            };
+            if ticks > 0 {
+                let new_sum = u64::from(t.count).wrapping_add(ticks);
+                if new_sum >= 0x1_0000 {
+                    t.mode |= timer::MODE_OVFF;
+                }
+                t.count = (new_sum & 0xFFFF) as u32;
+            }
+            self.timer_cache.at[idx] = now;
+        }
+        Some(t.count)
+    }
+
     /// Synchronizes all four EE timers to `to` and absorbs any raised IRQs.
     pub fn sync_all_timers(&mut self, to: Cycle) {
         for i in 0..4 {

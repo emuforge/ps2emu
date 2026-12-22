@@ -23,6 +23,10 @@ use crate::cop2::Cop2Outcome;
 /// program run on a console would settle the rest.
 pub type Cost = u32;
 
+/// Borrowed VU0 register pointers (`vf`, `acc`, `q`, `i`) exposed to `ps2-ee-jit`
+/// when VU0 is completely idle so COP2 macro ops execute inline via SSE2.
+pub type Vu0FastPtrs<'a> = (&'a mut [[u32; 4]; 32], &'a mut [u32; 4], &'a mut u32, &'a mut u32);
+
 /// A part that answers reads and writes at offsets in its region.
 ///
 /// An access is aligned to its size: the EE raises an address error for one
@@ -134,10 +138,18 @@ pub trait EeBus: Device {
         now
     }
 
-    /// Direct writable access to VU0's 32 vector registers (`vf[0..32]`) when
-    /// VU0 is completely idle (not running micro-mode and no pipelines active).
+    /// Fast-path 32-bit read for free-running side-effect-free EE I/O registers
+    /// (such as ungated, non-IRQ `T0_COUNT..T3_COUNT` polling loops). Returning
+    /// `None` falls back to [`Device::read32`].
     #[inline]
-    fn fast_vu0_vf_mut(&mut self) -> Option<&mut [[u32; 4]; 32]> {
+    fn fast_read32_io(&mut self, _phys: u32, _now: Cycle) -> Option<u32> {
+        None
+    }
+
+    /// Direct writable access to VU0's `(vf, acc, q, i)` registers when VU0 is
+    /// completely idle (not running micro-mode and no pipelines active).
+    #[inline]
+    fn fast_vu0_ptrs_mut(&mut self) -> Option<Vu0FastPtrs<'_>> {
         None
     }
 

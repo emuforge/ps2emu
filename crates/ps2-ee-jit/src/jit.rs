@@ -84,12 +84,17 @@ struct JitContext {
     bus_ptr: *mut (),
     cop0_ptr: *mut Cop0,
     vu0_vf_ptr: *mut [u32; 4],
+    vu0_acc_ptr: *mut [u32; 4],
+    vu0_q_ptr: *mut u32,
+    vu0_i_ptr: *mut u32,
     cop2_helper: *const u8,
     lqc2_helper: *const u8,
     sqc2_helper: *const u8,
     io_load_helper: *const u8,
     io_store_helper: *const u8,
     mfc0_helper: *const u8,
+    lane_masks: [[u32; 4]; 16],
+    abs_mask: [u32; 4],
     tmp_qword: [u32; 4],
     cycles: u64,
     synced_cycles: u64,
@@ -133,12 +138,17 @@ const OFF_FPU_F_PTR: i32 = offset_of!(JitContext, fpu_f_ptr) as i32;
 const OFF_COP1_HELPER: i32 = offset_of!(JitContext, cop1_helper) as i32;
 const OFF_DIV_HELPER: i32 = offset_of!(JitContext, div_helper) as i32;
 const OFF_VU0_VF_PTR: i32 = offset_of!(JitContext, vu0_vf_ptr) as i32;
+const OFF_VU0_ACC_PTR: i32 = offset_of!(JitContext, vu0_acc_ptr) as i32;
+const OFF_VU0_Q_PTR: i32 = offset_of!(JitContext, vu0_q_ptr) as i32;
+const OFF_VU0_I_PTR: i32 = offset_of!(JitContext, vu0_i_ptr) as i32;
 const OFF_COP2_HELPER: i32 = offset_of!(JitContext, cop2_helper) as i32;
 const OFF_LQC2_HELPER: i32 = offset_of!(JitContext, lqc2_helper) as i32;
 const OFF_SQC2_HELPER: i32 = offset_of!(JitContext, sqc2_helper) as i32;
 const OFF_IO_LOAD_HELPER: i32 = offset_of!(JitContext, io_load_helper) as i32;
 const OFF_IO_STORE_HELPER: i32 = offset_of!(JitContext, io_store_helper) as i32;
 const OFF_MFC0_HELPER: i32 = offset_of!(JitContext, mfc0_helper) as i32;
+const OFF_LANE_MASKS: i32 = offset_of!(JitContext, lane_masks) as i32;
+const OFF_ABS_MASK: i32 = offset_of!(JitContext, abs_mask) as i32;
 const OFF_TMP_QWORD: i32 = offset_of!(JitContext, tmp_qword) as i32;
 const OFF_CYCLES: i32 = offset_of!(JitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(JitContext, limit) as i32;
@@ -241,12 +251,17 @@ impl EeJit {
             bus_ptr: core::ptr::null_mut(),
             cop0_ptr: core::ptr::null_mut(),
             vu0_vf_ptr: core::ptr::null_mut(),
+            vu0_acc_ptr: core::ptr::null_mut(),
+            vu0_q_ptr: core::ptr::null_mut(),
+            vu0_i_ptr: core::ptr::null_mut(),
             cop2_helper: core::ptr::null(),
             lqc2_helper: core::ptr::null(),
             sqc2_helper: core::ptr::null(),
             io_load_helper: core::ptr::null(),
             io_store_helper: core::ptr::null(),
             mfc0_helper: jit_mfc0_helper as *const () as *const u8,
+            lane_masks: build_vu_lane_masks(),
+            abs_mask: [0x7FFF_FFFF; 4],
             tmp_qword: [0; 4],
             cycles: 0,
             synced_cycles: 0,
@@ -580,11 +595,18 @@ impl EeJit {
                     core::ptr::null_mut()
                 }
             };
-            let (vu0_vf_ptr, vu0_idle) = if let Some(vf) = bus.fast_vu0_vf_mut() {
-                (vf.as_mut_ptr(), 1u8)
-            } else {
-                (core::ptr::null_mut(), 0u8)
-            };
+            let (vu0_vf_ptr, vu0_acc_ptr, vu0_q_ptr, vu0_i_ptr, vu0_idle) =
+                if let Some((vf, acc, q, i_reg)) = bus.fast_vu0_ptrs_mut() {
+                    (vf.as_mut_ptr(), acc as *mut [u32; 4], q as *mut u32, i_reg as *mut u32, 1u8)
+                } else {
+                    (
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        0u8,
+                    )
+                };
             let ram_ptr = {
                 let Some(ram) = bus.fast_ram_mut() else {
                     return ee.run_slice(target, stop_pc0, stop_pc1, bus, next_limit_and_sync);
@@ -615,6 +637,9 @@ impl EeJit {
                 ctx.bus_ptr = (bus as *mut B).cast::<()>();
                 ctx.cop0_ptr = (&mut ee.cop0) as *mut Cop0;
                 ctx.vu0_vf_ptr = vu0_vf_ptr;
+                ctx.vu0_acc_ptr = vu0_acc_ptr;
+                ctx.vu0_q_ptr = vu0_q_ptr;
+                ctx.vu0_i_ptr = vu0_i_ptr;
                 ctx.cop2_helper = jit_cop2_helper::<B> as *const () as *const u8;
                 ctx.lqc2_helper = jit_lqc2_helper::<B> as *const () as *const u8;
                 ctx.sqc2_helper = jit_sqc2_helper::<B> as *const () as *const u8;
@@ -1568,28 +1593,14 @@ fn emit_inline_insn(
             a.test_mi8(Reg::Rbp, OFF_CU2_ENABLED, 1);
             a.jcc(Cc::E, slow);
 
-            // Fast inline path for QMFC2 (rs == 0x01) and QMTC2 (rs == 0x05)
+            // Fast inline SSE2 path for QMFC2/QMTC2 and hot VU0 macro vector ops
             // when VU0 is completely idle (zero extern "C" call overhead).
-            if rs == 0x01 || rs == 0x05 {
+            if can_inline_cop2_sse2(w.0) {
                 let lbl_helper = a.new_label();
                 let lbl_cop2_done = a.new_label();
                 a.test_mi8(Reg::Rbp, OFF_VU0_IDLE, 1);
                 a.jcc(Cc::E, lbl_helper);
-                if rs == 0x01 {
-                    // QMFC2 rt, rd: gpr[rt] = vu0.vf[rd]
-                    if rt != 0 {
-                        a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
-                        a.movdqu_xm(Xmm::Xmm0, Reg::Rdx, (rd as i32) * 16);
-                        a.movdqu_mx(Reg::Rbx, gpr_lo(rt), Xmm::Xmm0);
-                    }
-                } else {
-                    // QMTC2 rt, rd: vu0.vf[rd] = gpr[rt] (vf00 is hardwired)
-                    if rd != 0 {
-                        a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rt));
-                        a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
-                        a.movdqu_mx(Reg::Rdx, (rd as i32) * 16, Xmm::Xmm0);
-                    }
-                }
+                emit_cop2_sse2(a, w.0);
                 a.jmp(lbl_cop2_done);
 
                 a.bind(lbl_helper);
@@ -2520,6 +2531,422 @@ unsafe extern "C" fn jit_div_helper(ctx_ptr: *mut JitContext, a: u32, b: u32, mo
     }
 }
 
+fn build_vu_lane_masks() -> [[u32; 4]; 16] {
+    let mut masks = [[0u32; 4]; 16];
+    for (m, slot) in masks.iter_mut().enumerate() {
+        for (lane, word) in slot.iter_mut().enumerate() {
+            *word = if ((m >> (3 - lane)) & 1) != 0 { u32::MAX } else { 0 };
+        }
+    }
+    masks
+}
+
+#[inline]
+fn can_inline_cop2_sse2(word: u32) -> bool {
+    let fmt = ((word >> 21) & 0x1F) as u8;
+    match fmt {
+        0x01 | 0x05 => true, // QMFC2 / QMTC2
+        0x10..=0x1F => {
+            let func = (word & 0x3F) as u8;
+            match func {
+                0x00..=0x2F => true,
+                0x3C..=0x3F => {
+                    let op2 = (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2);
+                    matches!(
+                        op2,
+                        0x00..=0x0F
+                            | 0x10
+                            | 0x14
+                            | 0x18..=0x1E
+                            | 0x20..=0x2A
+                            | 0x2C..=0x31
+                    )
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Emits native x86_64/SSE2 for an inlineable VU0 COP2 macro-mode instruction
+/// directly against `ctx.vu0_vf_ptr`, `ctx.vu0_acc_ptr`, `ctx.vu0_q_ptr`, and
+/// `ctx.vu0_i_ptr` (called only when `ctx.vu0_idle != 0`).
+fn emit_cop2_sse2(a: &mut Asm, word: u32) {
+    let fmt = ((word >> 21) & 0x1F) as u8;
+    let rt = ((word >> 16) & 0x1F) as usize;
+    let rd = ((word >> 11) & 0x1F) as usize;
+
+    if fmt == 0x01 {
+        // QMFC2 rt, rd: gpr[rt] = vu0.vf[rd]
+        if rt != 0 {
+            a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
+            a.movdqu_xm(Xmm::Xmm0, Reg::Rdx, (rd as i32) * 16);
+            a.movdqu_mx(Reg::Rbx, gpr_lo(rt), Xmm::Xmm0);
+        }
+        return;
+    }
+    if fmt == 0x05 {
+        // QMTC2 rt, rd: vu0.vf[rd] = gpr[rt]
+        if rd != 0 {
+            a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rt));
+            a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
+            a.movdqu_mx(Reg::Rdx, (rd as i32) * 16, Xmm::Xmm0);
+        }
+        return;
+    }
+
+    let dest = ((word >> 21) & 0x0F) as u8;
+    let ft = rt;
+    let fs = rd;
+    let fd = ((word >> 6) & 0x1F) as usize;
+    let func = (word & 0x3F) as u8;
+
+    let store_masked = |a: &mut Asm, base: Reg, disp: i32, mask: u8, val: Xmm| {
+        if mask == 0 {
+            return;
+        }
+        if mask == 0x0F {
+            a.movups_mx(base, disp, val);
+        } else {
+            a.movups_xm(Xmm::Xmm4, Reg::Rbp, OFF_LANE_MASKS + i32::from(mask) * 16);
+            a.movups_xm(Xmm::Xmm5, base, disp);
+            a.andps_xx(val, Xmm::Xmm4);
+            a.andnps_xx(Xmm::Xmm4, Xmm::Xmm5);
+            a.orps_xx(val, Xmm::Xmm4);
+            a.movups_mx(base, disp, val);
+        }
+    };
+    let load_rhs_bc = |a: &mut Asm, base: Reg, reg_idx: usize, bc: u8| {
+        a.movups_xm(Xmm::Xmm1, base, (reg_idx as i32) * 16);
+        let imm = (bc & 3) * 0x55;
+        a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, imm);
+    };
+    let load_rhs_scalar = |a: &mut Asm, ptr_off: i32| {
+        a.mov_rm64(Reg::Rcx, Reg::Rbp, ptr_off);
+        a.movss_xm(Xmm::Xmm1, Reg::Rcx, 0);
+        a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00);
+    };
+
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
+
+    if func < 0x3C {
+        // Special1 (writes to vf[fd], except vf00 is hardwired).
+        if fd == 0 {
+            return;
+        }
+        if func == 0x2E {
+            // VOPMSUB: fd.xyz = acc.xyz - fs.yzx * ft.zxy
+            a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
+            a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0xC9);
+            a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+            a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xD2);
+            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+            a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+            a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
+            store_masked(a, Reg::Rdx, (fd as i32) * 16, 0x0E, Xmm::Xmm2);
+            return;
+        }
+        if dest == 0 {
+            return;
+        }
+        a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
+        match func {
+            0x00..=0x03 => {
+                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
+                a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x04..=0x07 => {
+                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
+                a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x08..=0x0B => {
+                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
+            }
+            0x0C..=0x0F => {
+                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
+            }
+            0x10..=0x13 => {
+                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
+                a.maxps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x14..=0x17 => {
+                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
+                a.minps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x18..=0x1B => {
+                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x1C => {
+                load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x1D => {
+                load_rhs_scalar(a, OFF_VU0_I_PTR);
+                a.maxps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x1E => {
+                load_rhs_scalar(a, OFF_VU0_I_PTR);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x1F => {
+                load_rhs_scalar(a, OFF_VU0_I_PTR);
+                a.minps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x20 => {
+                load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x21 => {
+                load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
+            }
+            0x22 => {
+                load_rhs_scalar(a, OFF_VU0_I_PTR);
+                a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x23 => {
+                load_rhs_scalar(a, OFF_VU0_I_PTR);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
+            }
+            0x24 => {
+                load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x25 => {
+                load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
+            }
+            0x26 => {
+                load_rhs_scalar(a, OFF_VU0_I_PTR);
+                a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x27 => {
+                load_rhs_scalar(a, OFF_VU0_I_PTR);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
+            }
+            0x28 => {
+                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x29 => {
+                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
+            }
+            0x2A => {
+                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x2B => {
+                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                a.maxps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x2C => {
+                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            0x2D => {
+                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
+            }
+            0x2F => {
+                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                a.minps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            _ => unreachable!(),
+        }
+        store_masked(a, Reg::Rdx, (fd as i32) * 16, dest, Xmm::Xmm0);
+        return;
+    }
+
+    // Special2 (`func >= 0x3C`).
+    let op2 = (func & 3) | ((fd as u8) << 2);
+    match op2 {
+        0x2F => {} // VNOP
+        0x2E => {
+            // VOPMULA: acc.xyz = fs.yzx * ft.zxy
+            a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
+            a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0xC9);
+            a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+            a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xD2);
+            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+            store_masked(a, Reg::Rcx, 0, 0x0E, Xmm::Xmm0);
+        }
+        0x10 | 0x14 | 0x1D | 0x30 | 0x31 => {
+            // Unary ops writing to `vf[ft]` (skip if ft == 0 or dest == 0).
+            if ft == 0 || dest == 0 {
+                return;
+            }
+            a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
+            match op2 {
+                0x10 => a.cvtdq2ps_xx(Xmm::Xmm0, Xmm::Xmm0),
+                0x14 => a.cvttps2dq_xx(Xmm::Xmm0, Xmm::Xmm0),
+                0x1D => {
+                    a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ABS_MASK);
+                    a.andps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x30 => {}                                        // VMOVE
+                0x31 => a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0x39), // VMR32
+                _ => unreachable!(),
+            }
+            store_masked(a, Reg::Rdx, (ft as i32) * 16, dest, Xmm::Xmm0);
+        }
+        _ => {
+            // Accumulator ops writing to `vu0.acc`.
+            if dest == 0 {
+                return;
+            }
+            a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
+            match op2 {
+                0x00..=0x03 => {
+                    load_rhs_bc(a, Reg::Rdx, ft, op2 & 3);
+                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x04..=0x07 => {
+                    load_rhs_bc(a, Reg::Rdx, ft, op2 & 3);
+                    a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x08..=0x0B => {
+                    load_rhs_bc(a, Reg::Rdx, ft, op2 & 3);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
+                }
+                0x0C..=0x0F => {
+                    load_rhs_bc(a, Reg::Rdx, ft, op2 & 3);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                    a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
+                    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
+                }
+                0x18..=0x1B => {
+                    load_rhs_bc(a, Reg::Rdx, ft, op2 & 3);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x1C => {
+                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x1E => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x20 => {
+                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x21 => {
+                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
+                }
+                0x22 => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x23 => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
+                }
+                0x24 => {
+                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                    a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x25 => {
+                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                    a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
+                    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
+                }
+                0x26 => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x27 => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                    a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
+                    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
+                }
+                0x28 => {
+                    a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x29 => {
+                    a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
+                }
+                0x2A => {
+                    a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x2C => {
+                    a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                    a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                0x2D => {
+                    a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                    a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
+                    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
+                }
+                _ => unreachable!(),
+            }
+            a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+            store_masked(a, Reg::Rcx, 0, dest, Xmm::Xmm0);
+        }
+    }
+}
+
 /// Zero-exit COP2 (VU0 macro mode) helper invoked directly from compiled EE blocks.
 ///
 /// Return codes:
@@ -2544,6 +2971,18 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     let rt_idx = Word(raw_word).rt();
     let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
 
+    let sync_vu0 = |ctx: &mut JitContext, bus: &mut B| {
+        if let Some((vf, acc, q, i_reg)) = bus.fast_vu0_ptrs_mut() {
+            ctx.vu0_vf_ptr = vf.as_mut_ptr();
+            ctx.vu0_acc_ptr = acc as *mut [u32; 4];
+            ctx.vu0_q_ptr = q as *mut u32;
+            ctx.vu0_i_ptr = i_reg as *mut u32;
+            ctx.vu0_idle = 1;
+        } else {
+            ctx.vu0_idle = 0;
+        }
+    };
+
     let mut cur_now = now;
     let mut outcome = bus.exec_cop2(raw_word, rt_val, cur_now);
     if matches!(outcome, Cop2Outcome::Stalled) && ctx.limit > cur_now {
@@ -2555,12 +2994,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
             if cur_now < ctx.limit {
                 outcome = bus.exec_cop2(raw_word, rt_val, cur_now);
             } else {
-                if let Some(vf) = bus.fast_vu0_vf_mut() {
-                    ctx.vu0_vf_ptr = vf.as_mut_ptr();
-                    ctx.vu0_idle = 1;
-                } else {
-                    ctx.vu0_idle = 0;
-                }
+                sync_vu0(ctx, bus);
                 return 2;
             }
         }
@@ -2593,12 +3027,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         | Cop2Outcome::Branch { .. }
         | Cop2Outcome::UnknownControlReg { .. } => 1,
     };
-    if let Some(vf) = bus.fast_vu0_vf_mut() {
-        ctx.vu0_vf_ptr = vf.as_mut_ptr();
-        ctx.vu0_idle = 1;
-    } else {
-        ctx.vu0_idle = 0;
-    }
+    sync_vu0(ctx, bus);
     status
 }
 
@@ -2656,6 +3085,20 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
     let opc = (opc_and_rt & 0xFF) as u8;
     let rt = ((opc_and_rt >> 8) & 0x1F) as usize;
+
+    // Ultra-fast path for side-effect-free 32-bit timer counter reads (e.g. T3_COUNT polling).
+    if matches!(opc, op::LW | op::LWU)
+        && let Some(v) = bus.fast_read32_io(phys, now)
+    {
+        if rt != 0 {
+            gprs[rt] = if opc == op::LW {
+                Reg128::from_u64(i64::from(v as i32) as u64)
+            } else {
+                Reg128::from_u64(u64::from(v))
+            };
+        }
+        return 0;
+    }
 
     let before = bus.jit_signal_state();
     let cost = match opc {

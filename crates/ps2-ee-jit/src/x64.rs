@@ -47,6 +47,8 @@ pub enum Xmm {
     Xmm1 = 1,
     Xmm2 = 2,
     Xmm3 = 3,
+    Xmm4 = 4,
+    Xmm5 = 5,
 }
 
 /// x86_64 condition codes (`0x0..=0xF`).
@@ -852,5 +854,103 @@ impl Asm {
         self.rex(true, 0, 0, dst.hi());
         self.emit(0xD3);
         self.modrm_reg(7, dst.lo());
+    }
+
+    // --- SSE2 Vector Floating-Point Ops (for inline VU0 COP2 macro mode) ---
+
+    pub fn movups_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x10);
+        self.modrm_mem(dst as u8, base, disp);
+    }
+
+    pub fn movups_mx(&mut self, base: Reg, disp: i32, src: Xmm) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x11);
+        self.modrm_mem(src as u8, base, disp);
+    }
+
+    pub fn movaps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x0F);
+        self.emit(0x28);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn movss_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.emit(0xF3);
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x10);
+        self.modrm_mem(dst as u8, base, disp);
+    }
+
+    pub fn addps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x0F);
+        self.emit(0x58);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn subps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x0F);
+        self.emit(0x5C);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn mulps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x0F);
+        self.emit(0x59);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn maxps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x0F);
+        self.emit(0x5F);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn minps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x0F);
+        self.emit(0x5D);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn andps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x0F);
+        self.emit(0x54);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn andnps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x0F);
+        self.emit(0x55);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn orps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x0F);
+        self.emit(0x56);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn shufps_xxi(&mut self, dst: Xmm, src: Xmm, imm8: u8) {
+        self.emit(0x0F);
+        self.emit(0xC6);
+        self.modrm_reg(dst as u8, src as u8);
+        self.emit(imm8);
+    }
+
+    pub fn cvtdq2ps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x0F);
+        self.emit(0x5B);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn cvttps2dq_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(0x5B);
+        self.modrm_reg(dst as u8, src as u8);
     }
 }

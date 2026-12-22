@@ -1325,6 +1325,65 @@ impl Vif {
             UnpackFormat::V3_32 => 3,
             UnpackFormat::V2_32 | UnpackFormat::V4_16 => 2,
             UnpackFormat::S32 | UnpackFormat::V2_16 | UnpackFormat::V4_8 => 1,
+            UnpackFormat::V3_16 => {
+                // Fast paired V3-16 unpack: 2 vectors = 12 bytes = 3 words = 6 cycles.
+                let avail_words = u64::from(self.cur_qw_rem) + u64::from(self.fifo_len) * 4;
+                let budget = to.saturating_sub(self.at);
+                let max_pairs = (avail_words / 3)
+                    .min(budget / 6)
+                    .min(u64::from(self.unpack.remaining_outputs) / 2);
+                if max_pairs == 0 {
+                    return false;
+                }
+                let unsigned = self.unpack.unsigned;
+                let wl = self.unpack.wl;
+                let skip = u16::from(self.unpack.cl - wl);
+                let mut addr = self.unpack.addr_qwords;
+                let mut cyc = self.unpack.cycle_idx;
+                let ext16 = |v: u16| -> u32 {
+                    if unsigned { u32::from(v) } else { i32::from(v as i16) as u32 }
+                };
+                for _ in 0..max_pairs {
+                    let w0 = self.pop_word().unwrap_or(0);
+                    let w1 = self.pop_word().unwrap_or(0);
+                    let w2 = self.pop_word().unwrap_or(0);
+                    let v0 = [ext16(w0 as u16), ext16((w0 >> 16) as u16), ext16(w1 as u16), 0];
+                    let v1 =
+                        [ext16((w1 >> 16) as u16), ext16(w2 as u16), ext16((w2 >> 16) as u16), 0];
+                    for val in [v0, v1] {
+                        let idx = if vu_pow2 {
+                            usize::from(addr) & vu_qw_mask
+                        } else {
+                            usize::from(addr) % vu_qw_len
+                        };
+                        let off = idx * 16;
+                        vu_data[off..off + 4].copy_from_slice(&val[0].to_le_bytes());
+                        vu_data[off + 4..off + 8].copy_from_slice(&val[1].to_le_bytes());
+                        vu_data[off + 8..off + 12].copy_from_slice(&val[2].to_le_bytes());
+                        vu_data[off + 12..off + 16].copy_from_slice(&val[3].to_le_bytes());
+                        let next_cyc = cyc.wrapping_add(1);
+                        if next_cyc >= wl {
+                            cyc = 0;
+                            addr = (addr + 1 + skip) & 0x03FF;
+                        } else {
+                            cyc = next_cyc;
+                            addr = (addr + 1) & 0x03FF;
+                        }
+                    }
+                }
+                let vecs = (max_pairs * 2) as u16;
+                self.unpack.addr_qwords = addr;
+                self.unpack.cycle_idx = cyc;
+                self.unpack.remaining_outputs -= vecs;
+                self.unpack.remaining_words =
+                    self.unpack.remaining_words.saturating_sub((max_pairs * 3) as u16);
+                self.num = u32::from(self.unpack.remaining_outputs);
+                self.at += max_pairs * 6;
+                if self.unpack.remaining_outputs == 0 {
+                    self.finish_command();
+                }
+                return true;
+            }
             _ => return false,
         };
 
@@ -1495,10 +1554,12 @@ fn write_vu_data_masked(
 impl Timed for Vif {
     fn next_event(&self) -> Cycle {
         if self.can_step() {
-            // Batch up to 512 cycles per scheduler wakeup while remaining exact
-            // when fewer words remain in the FIFO.
-            let burst = (u64::from(self.fifo_len) * 4).clamp(1, 512);
-            self.at.saturating_add(burst)
+            if !self.pending_irq_bit && (self.stat & stat::INT) == 0 {
+                self.at.saturating_add(512)
+            } else {
+                let burst = (u64::from(self.fifo_len) * 4).clamp(1, 512);
+                self.at.saturating_add(burst)
+            }
         } else {
             NEVER
         }
