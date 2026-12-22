@@ -1525,6 +1525,8 @@ pub fn build_dmacman_irx() -> Vec<u8> {
     let lbl_get_dicr = b.asm.new_label();
     let lbl_set_dicr2 = b.asm.new_label();
     let lbl_get_dicr2 = b.asm.new_label();
+    let lbl_request = b.asm.new_label();
+    let lbl_transfer = b.asm.new_label();
     let lbl_enable_ch = b.asm.new_label();
     let lbl_disable_ch = b.asm.new_label();
     let sub_chan_base = b.asm.new_label();
@@ -1547,6 +1549,8 @@ pub fn build_dmacman_irx() -> Vec<u8> {
         (0x15, lbl_get_dicr),
         (0x16, lbl_set_dicr2),
         (0x17, lbl_get_dicr2),
+        (0x1C, lbl_request),
+        (0x20, lbl_transfer),
         (0x22, lbl_enable_ch),
         (0x23, lbl_disable_ch),
     ]);
@@ -1646,6 +1650,39 @@ pub fn build_dmacman_irx() -> Vec<u8> {
         b.asm.jr(reg::RA);
         b.asm.nop();
     }
+
+    // 1Ch dmac_request($a0 = ch, $a1 = addr, $a2 = size, $a3 = count, sp+16 = dir):
+    // Configures MADR, BCR (`(count << 16) | (size & 0xFFFF)`), and slice-mode CHCR
+    // (`(dir & 1) | 0x0200`) without setting START yet; returns 1 on success.
+    b.asm.bind(lbl_request);
+    b.asm.mov(reg::T9, reg::RA);
+    b.asm.bal(sub_chan_base);
+    b.asm.nop();
+    b.asm.sw(reg::A1, reg::T0, 0x0); // MADR = addr
+    b.asm.andi(reg::T1, reg::A2, 0xFFFF);
+    b.asm.sll(reg::T2, reg::A3, 16);
+    b.asm.or(reg::T1, reg::T1, reg::T2);
+    b.asm.sw(reg::T1, reg::T0, 0x4); // BCR = (count << 16) | size
+    b.asm.lw(reg::T1, reg::SP, 16); // dir (0 = FromPeer, 1 = ToPeer)
+    b.asm.nop();
+    b.asm.andi(reg::T1, reg::T1, 1);
+    b.asm.ori(reg::T1, reg::T1, 0x0200); // slice mode 1
+    b.asm.sw(reg::T1, reg::T0, 0x8); // CHCR
+    b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.jr(reg::T9);
+    b.asm.nop();
+
+    // 20h dmac_transfer($a0 = ch): starts the configured DMA channel (`CHCR |= START`).
+    b.asm.bind(lbl_transfer);
+    b.asm.mov(reg::T9, reg::RA);
+    b.asm.bal(sub_chan_base);
+    b.asm.nop();
+    b.asm.lw(reg::T1, reg::T0, 0x8);
+    b.asm.lui(reg::T2, 0x0100); // bit 24 = START
+    b.asm.or(reg::T1, reg::T1, reg::T2);
+    b.asm.sw(reg::T1, reg::T0, 0x8);
+    b.asm.jr(reg::T9);
+    b.asm.nop();
 
     // 22h DmaEnableChan($a0) / 23h DmaDisableChan($a0).
     for (lbl, enable) in [(lbl_enable_ch, true), (lbl_disable_ch, false)] {
@@ -2703,7 +2740,7 @@ pub fn build_modload_irx() -> Vec<u8> {
         (0x09, lbl_load_buf_addr),
         (0x0A, lbl_load_buf),
     ]);
-    let exp_tbl = b.emit_export_table(EXPORT_NAME_MODLOAD, 0x0101, &exports);
+    let exp_tbl = b.emit_export_table(EXPORT_NAME_MODLOAD, 0x0108, &exports);
     let lc_stubs = b.emit_import_table(EXPORT_NAME_LOADCORE, 0x0101, &[0x04, 0x06]);
     let imp_flush_icache = lc_stubs[0];
     let imp_reg_lib = lc_stubs[1];

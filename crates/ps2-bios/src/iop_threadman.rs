@@ -29,7 +29,8 @@ use crate::irx::{
 use crate::mips::{Label, reg};
 
 // ---------------------------------------------------------------------------
-// Internal THREADMAN TCB layout (32 slots x 128 bytes at `STATE_TH_TCB_TABLE`).
+// Internal THREADMAN TCB layout (60 slots x 128 bytes at `STATE_TH_TCB_TABLE`, `tid 1..=59`).
+const MAX_THREADS: i16 = 60;
 // Slot 0 is unused; slot 1 is the boot/idle thread (priority 126).
 // ---------------------------------------------------------------------------
 
@@ -600,11 +601,11 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T4, reg::ZERO, -256);
     b.asm.and(reg::S1, reg::S1, reg::T4);
 
-    // Find a free TCB slot in `2..=31`.
+    // Find a free TCB slot in `2..=59`.
     b.asm.addiu(reg::S2, reg::ZERO, 2);
     let ct_scan = b.asm.here();
     let ct_slot_ok = b.asm.new_label();
-    b.asm.sltiu(reg::T4, reg::S2, 32);
+    b.asm.sltiu(reg::T4, reg::S2, MAX_THREADS);
     b.asm.beq(reg::T4, reg::ZERO, ct_err_mem);
     b.asm.nop();
     b.asm.sll(reg::S3, reg::S2, 7);
@@ -699,7 +700,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.beq(reg::A0, reg::ZERO, dt_err_illegal);
     b.asm.nop();
     // Out-of-range tid -> KE_UNKNOWN_THID (-407).
-    b.asm.sltiu(reg::T0, reg::A0, 32);
+    b.asm.sltiu(reg::T0, reg::A0, MAX_THREADS);
     b.asm.beq(reg::T0, reg::ZERO, dt_err_unknown);
     b.asm.nop();
     b.asm.sll(reg::S0, reg::A0, 7);
@@ -767,7 +768,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     let st_err_not_dorm = b.asm.new_label();
     b.asm.beq(reg::A0, reg::ZERO, st_err_illegal);
     b.asm.nop();
-    b.asm.sltiu(reg::T0, reg::A0, 32);
+    b.asm.sltiu(reg::T0, reg::A0, MAX_THREADS);
     b.asm.beq(reg::T0, reg::ZERO, st_err_unknown);
     b.asm.nop();
     b.asm.sll(reg::T1, reg::A0, 7);
@@ -910,7 +911,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.beq(reg::A0, reg::ZERO, tt_err_illegal);
     b.asm.nop();
     b.asm.lw(reg::T1, reg::ZERO, STATE_TH_CUR_TID);
-    b.asm.sltiu(reg::T0, reg::A0, 32); // fills load-delay slot of $t1
+    b.asm.sltiu(reg::T0, reg::A0, MAX_THREADS); // fills load-delay slot of $t1
     b.asm.beq(reg::A0, reg::T1, tt_err_illegal);
     b.asm.nop();
     b.asm.beq(reg::T0, reg::ZERO, tt_err_unknown);
@@ -979,7 +980,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.bind(cp_have_tid);
     b.asm.blez(reg::A0, cp_err_unknown);
     b.asm.nop();
-    b.asm.sltiu(reg::T0, reg::A0, 32);
+    b.asm.sltiu(reg::T0, reg::A0, MAX_THREADS);
     b.asm.beq(reg::T0, reg::ZERO, cp_err_unknown);
     b.asm.nop();
     b.asm.blez(reg::A1, cp_err_prio);
@@ -1048,7 +1049,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     let rot_scan = b.asm.here();
     let rot_next = b.asm.new_label();
     let rot_done_scan = b.asm.new_label();
-    b.asm.sltiu(reg::T4, reg::T0, 32);
+    b.asm.sltiu(reg::T4, reg::T0, MAX_THREADS);
     b.asm.beq(reg::T4, reg::ZERO, rot_done_scan);
     b.asm.nop();
     b.asm.sll(reg::T1, reg::T0, 7);
@@ -1112,7 +1113,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.beq(reg::A0, reg::ZERO, rw_err_illegal);
     b.asm.nop();
     b.asm.lw(reg::T0, reg::ZERO, STATE_TH_CUR_TID);
-    b.asm.sltiu(reg::T1, reg::A0, 32); // fills load-delay slot of $t0
+    b.asm.sltiu(reg::T1, reg::A0, MAX_THREADS); // fills load-delay slot of $t0
     b.asm.beq(reg::A0, reg::T0, rw_err_illegal);
     b.asm.nop();
     b.asm.beq(reg::T1, reg::ZERO, rw_err_unknown);
@@ -1198,7 +1199,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.bind(rt_have_tid);
     b.asm.blez(reg::A0, rt_fail);
     b.asm.nop();
-    b.asm.sltiu(reg::T0, reg::A0, 32);
+    b.asm.sltiu(reg::T0, reg::A0, MAX_THREADS);
     b.asm.beq(reg::T0, reg::ZERO, rt_fail);
     b.asm.nop();
     b.asm.sll(reg::T1, reg::A0, 7);
@@ -1290,7 +1291,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     let wk_err_dormant = b.asm.new_label();
     b.asm.beq(reg::A0, reg::ZERO, wk_err_illegal);
     b.asm.nop();
-    b.asm.sltiu(reg::T0, reg::A0, 32);
+    b.asm.sltiu(reg::T0, reg::A0, MAX_THREADS);
     b.asm.beq(reg::T0, reg::ZERO, wk_err_unknown);
     b.asm.nop();
     b.asm.sll(reg::T1, reg::A0, 7);
@@ -1361,7 +1362,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.bind(cw_have_tid);
     b.asm.blez(reg::A0, cw_fail);
     b.asm.nop();
-    b.asm.sltiu(reg::T0, reg::A0, 32);
+    b.asm.sltiu(reg::T0, reg::A0, MAX_THREADS);
     b.asm.beq(reg::T0, reg::ZERO, cw_fail);
     b.asm.nop();
     b.asm.sll(reg::T1, reg::A0, 7);
@@ -1996,7 +1997,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     let tk_dly_loop = b.asm.here();
     let tk_dly_next = b.asm.new_label();
     let tk_dly_done = b.asm.new_label();
-    b.asm.sltiu(reg::T0, reg::S0, 32);
+    b.asm.sltiu(reg::T0, reg::S0, MAX_THREADS);
     b.asm.beq(reg::T0, reg::ZERO, tk_dly_done);
     b.asm.nop();
     b.asm.sll(reg::T1, reg::S0, 7);
@@ -2058,7 +2059,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     let sch_scan = b.asm.here();
     let sch_next = b.asm.new_label();
     let sch_done = b.asm.new_label();
-    b.asm.sltiu(reg::T5, reg::T0, 32);
+    b.asm.sltiu(reg::T5, reg::T0, MAX_THREADS);
     b.asm.beq(reg::T5, reg::ZERO, sch_done);
     b.asm.nop();
     b.asm.sll(reg::T1, reg::T0, 7);
@@ -2393,7 +2394,7 @@ fn emit_thevent(b: &mut IrxBuilder, shared: &ThreadmanShared, evf: &EventLabels)
     let sef_scan = b.asm.here();
     let sef_next = b.asm.new_label();
     let sef_scan_end = b.asm.new_label();
-    b.asm.sltiu(reg::T3, reg::T0, 32);
+    b.asm.sltiu(reg::T3, reg::T0, MAX_THREADS);
     b.asm.beq(reg::T3, reg::ZERO, sef_scan_end);
     b.asm.nop();
     b.asm.sll(reg::T4, reg::T0, 7);
@@ -3936,7 +3937,7 @@ fn emit_threadman_sync_helpers(b: &mut IrxBuilder, shared: &ThreadmanShared) {
     b.asm.sw(reg::ZERO, reg::A0, TCB_WAIT_ID);
     b.asm.blez(reg::T1, uw_done);
     b.asm.nop();
-    b.asm.sltiu(reg::T2, reg::T1, 32);
+    b.asm.sltiu(reg::T2, reg::T1, MAX_THREADS);
     b.asm.beq(reg::T2, reg::ZERO, uw_done);
     b.asm.nop();
     b.asm.sll(reg::T2, reg::T1, 5);
@@ -3982,7 +3983,7 @@ fn emit_threadman_sync_helpers(b: &mut IrxBuilder, shared: &ThreadmanShared) {
     let wad_loop = b.asm.here();
     let wad_next = b.asm.new_label();
     let wad_done = b.asm.new_label();
-    b.asm.sltiu(reg::T1, reg::T0, 32);
+    b.asm.sltiu(reg::T1, reg::T0, MAX_THREADS);
     b.asm.beq(reg::T1, reg::ZERO, wad_done);
     b.asm.nop();
     b.asm.sll(reg::T2, reg::T0, 7);
@@ -4030,7 +4031,7 @@ fn emit_threadman_sync_helpers(b: &mut IrxBuilder, shared: &ThreadmanShared) {
     let pw_loop = b.asm.here();
     let pw_next = b.asm.new_label();
     let pw_done = b.asm.new_label();
-    b.asm.sltiu(reg::T4, reg::T0, 32);
+    b.asm.sltiu(reg::T4, reg::T0, MAX_THREADS);
     b.asm.beq(reg::T4, reg::ZERO, pw_done);
     b.asm.nop();
     b.asm.sll(reg::T1, reg::T0, 7);
@@ -4467,7 +4468,16 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.or(reg::T7, reg::T7, reg::T6);
     b.asm.li32(
         reg::T8,
-        (1 << 3) | (1 << 9) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 14) | (1 << 15) | (1 << 16),
+        (1 << 2)
+            | (1 << 3)
+            | (1 << 9)
+            | (1 << 17)
+            | (1 << 4)
+            | (1 << 5)
+            | (1 << 6)
+            | (1 << 14)
+            | (1 << 15)
+            | (1 << 16),
     );
     b.asm.and(reg::T7, reg::T7, reg::T8);
     b.asm.or(reg::T2, reg::T2, reg::T7);
@@ -4501,15 +4511,56 @@ pub fn build_vblank_irx() -> Vec<u8> {
 
     // Bit 9: SPU2 (`IopIrq::Spu2`): dispatch registered `INTRMANI` handler.
     b.asm.bind(poll_chk_spu2);
-    let poll_chk_tmrs = b.asm.new_label();
+    let poll_chk_sio2 = b.asm.new_label();
     b.asm.andi(reg::T3, reg::S0, 1 << 9);
-    b.asm.beq(reg::T3, reg::ZERO, poll_chk_tmrs);
+    b.asm.beq(reg::T3, reg::ZERO, poll_chk_sio2);
     b.asm.nop();
     b.asm.li32(reg::T0, IOP_I_STAT);
     b.asm.li32(reg::T1, !(1u32 << 9));
     b.asm.sw(reg::T1, reg::T0, 0);
     b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_TABLE + 9 * 8);
     b.asm.lw(reg::A0, reg::ZERO, STATE_INTR_TABLE + 9 * 8 + 4);
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, poll_chk_sio2);
+    b.asm.nop();
+    b.asm.addiu(reg::T5, reg::ZERO, 1);
+    b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+
+    // Bit 17: SIO2 (`IopIrq::Sio2`) and Bit 2: CDVD (`IopIrq::Cdvd`):
+    // dispatch registered `INTRMANI` handlers.
+    b.asm.bind(poll_chk_sio2);
+    let poll_chk_cdvd = b.asm.new_label();
+    b.asm.li32(reg::T1, 1u32 << 17);
+    b.asm.and(reg::T3, reg::S0, reg::T1);
+    b.asm.beq(reg::T3, reg::ZERO, poll_chk_cdvd);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_I_STAT);
+    b.asm.li32(reg::T1, !(1u32 << 17));
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_TABLE + 17 * 8);
+    b.asm.lw(reg::A0, reg::ZERO, STATE_INTR_TABLE + 17 * 8 + 4);
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, poll_chk_cdvd);
+    b.asm.nop();
+    b.asm.addiu(reg::T5, reg::ZERO, 1);
+    b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+
+    b.asm.bind(poll_chk_cdvd);
+    let poll_chk_tmrs = b.asm.new_label();
+    b.asm.andi(reg::T3, reg::S0, 1 << 2);
+    b.asm.beq(reg::T3, reg::ZERO, poll_chk_tmrs);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_I_STAT);
+    b.asm.li32(reg::T1, !(1u32 << 2));
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_TABLE + 2 * 8);
+    b.asm.lw(reg::A0, reg::ZERO, STATE_INTR_TABLE + 2 * 8 + 4);
     b.asm.nop();
     b.asm.beq(reg::T4, reg::ZERO, poll_chk_tmrs);
     b.asm.nop();

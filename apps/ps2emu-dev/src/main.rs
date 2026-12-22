@@ -999,6 +999,60 @@ fn format_regs(machine: &Machine) -> String {
         machine.sio2.pads[0].input.buttons,
         audio_peak,
     ));
+    let unres_cnt = machine.iop.read_ram32(0x0000_0C04);
+    let mut unres_names = Vec::new();
+    let mut imp_ptr = machine.iop.read_ram32(0x0000_0214);
+    let mut guard = 0usize;
+    while imp_ptr != 0 && (imp_ptr as usize) + 20 <= machine.iop.ram.len() && guard < 128 {
+        guard += 1;
+        let magic = machine.iop.read_ram32(imp_ptr);
+        if magic != 0x41E0_0000 {
+            break;
+        }
+        let ver = machine.iop.read_ram32(imp_ptr + 8) & 0xFFFF;
+        let name: String = (0..8u32)
+            .map(|i| machine.iop.ram[(imp_ptr + 12 + i) as usize])
+            .take_while(|&b| b != 0)
+            .map(|b| if (0x20..=0x7E).contains(&b) { b as char } else { '?' })
+            .collect();
+        // Walk 8-byte stub entries until terminator word == 0; record any stub
+        // still left as unpatched `jr $ra` (0x03E00008) along with its index.
+        let mut s_off = imp_ptr + 20;
+        let mut missing_idxs = Vec::new();
+        while (s_off as usize) + 8 <= machine.iop.ram.len() {
+            let w0 = machine.iop.read_ram32(s_off);
+            let w1 = machine.iop.read_ram32(s_off + 4);
+            if w0 == 0 && w1 == 0 {
+                break;
+            }
+            if w0 == 0x03E0_0008 && (w1 >> 16) == 0x2400 {
+                missing_idxs.push(format!("0x{:02x}", w1 & 0xFFFF));
+            }
+            s_off += 8;
+        }
+        if !missing_idxs.is_empty() {
+            unres_names.push(format!("{name}@0x{ver:04x}:[{}]", missing_idxs.join(",")));
+        }
+        imp_ptr = machine.iop.read_ram32(imp_ptr + 4);
+    }
+    let mut th_desc = Vec::new();
+    for tid in 1..60u32 {
+        let tcb = 0x3100 + tid * 128;
+        let status = machine.iop.read_ram32(tcb);
+        if status != 0 {
+            let prio = machine.iop.read_ram32(tcb + 0x1C);
+            let wait_type = machine.iop.read_ram32(tcb + 0x20);
+            let wait_id = machine.iop.read_ram32(tcb + 0x24);
+            let pc = machine.iop.read_ram32(tcb + 0x68);
+            th_desc
+                .push(format!("t{tid}(st={status},p={prio},w={wait_type}:{wait_id},pc=0x{pc:x})"));
+        }
+    }
+    out.push_str(&format!(
+        "iop_diag: unres={unres_cnt} {:?} threads=[{}]\n",
+        unres_names,
+        th_desc.join(" ")
+    ));
     if let Some(stats) = machine.ee_jit_stats() {
         out.push_str(&format!(
             "jit: blocks={} entries={} interp={} smc={} page_inv={} dma_inv={} flushes={} limit={} uncomp={} near={} slow={} last_slow=0x{:08x}:0x{:08x} cnone={} last_cnone=0x{:08x}:0x{:08x}\n",

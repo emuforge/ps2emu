@@ -183,8 +183,8 @@ pub const IOP_CDVD_SECTOR_BUF: u32 = 0x0000_2000;
 /// Dedicated IOP SIF1 receive buffer address published in `SMCOM` (`0x0000_3000`).
 pub const IOP_SIF1_RECV_ADDR: u32 = 0x0000_3000;
 
-/// `THREADMAN` TCB table (`0x4000..0x5000`): 32 slots x 128 bytes (`tid` `1..=31`).
-pub const STATE_TH_TCB_TABLE: i16 = 0x4000;
+/// `THREADMAN` TCB table (`0x3100..0x4F00`): 60 slots x 128 bytes (`tid` `1..=59`).
+pub const STATE_TH_TCB_TABLE: i16 = 0x3100;
 /// `THREADMAN` semaphore table (`0x5000..0x5400`): 32 slots x 32 bytes (`sid` `1..=31`).
 pub const STATE_TH_SEMA_TABLE: i16 = 0x5000;
 /// `THREADMAN` alarm table (`0x5400..0x5600`): 16 slots x 32 bytes.
@@ -206,8 +206,8 @@ pub const STATE_TH_VPL_TABLE: i16 = 0x6000;
 /// `THREADMAN` fixed-length memory pool table (`0x6400..0x6800`): 32 slots x 32 bytes
 /// (`fplid` `1..=31`, backing memory allocated via `SYSMEM 04h`/`05h`).
 pub const STATE_TH_FPL_TABLE: i16 = 0x6400;
-/// `THREADMAN` per-thread auxiliary wait-state table (`0x6800..0x6C00`): 32 slots x 32 bytes
-/// (`tid` `1..=31`) storing wait sequence, event flag pattern/mode/result pointer,
+/// `THREADMAN` per-thread auxiliary wait-state table (`0x6800..0x6F80`): 60 slots x 32 bytes
+/// (`tid` `1..=59`) storing wait sequence, event flag pattern/mode/result pointer,
 /// message box output pointer, and pool wait parameters.
 pub const STATE_TH_WAIT_AUX: i16 = 0x6800;
 

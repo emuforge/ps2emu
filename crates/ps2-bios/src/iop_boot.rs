@@ -16,8 +16,8 @@
 use crate::iop_state::{
     IOP_HEAP_END, IOP_HEAP_START, IOP_I_CTRL, IOP_I_MASK, IOP_RAM_SIZE, IOP_ROM_BASE,
     IOP_ROMDIR_ADDR, IOP_STACK_TOP, STATE_LC_BOOT_MODES, STATE_MODLOAD_NEXT_ID, STATE_ROMDIR_ADDR,
-    STATE_SCRATCH_NAME, STATE_SYSMEM_TOTAL, STATE_TH_CUR_TID, STATE_TTY_WRITE_POS,
-    SYSMEM_TABLE_ADDR, SYSMEM_TABLE_END, emit_elf32_relocate_subroutine,
+    STATE_SCRATCH_NAME, STATE_SYSMEM_TOTAL, STATE_TH_CUR_TID, STATE_TH_TCB_TABLE,
+    STATE_TTY_WRITE_POS, SYSMEM_TABLE_ADDR, SYSMEM_TABLE_END, emit_elf32_relocate_subroutine,
     emit_romdir_find_subroutine, emit_scan_and_link_imports_subroutine,
     emit_sysmem_first_fit_subroutine,
 };
@@ -375,7 +375,7 @@ pub fn build_iopboot() -> Vec<u8> {
     a.sw(reg::ZERO, reg::T0, -4);
 
     a.bind(zero_lo_done);
-    a.addiu(reg::T0, reg::ZERO, 0x4000);
+    a.addiu(reg::T0, reg::ZERO, STATE_TH_TCB_TABLE);
     a.addiu(reg::T1, reg::ZERO, SYSMEM_TABLE_END);
     let zero_hi = a.here();
     a.addiu(reg::T0, reg::T0, 4);
