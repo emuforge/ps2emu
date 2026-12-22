@@ -310,6 +310,55 @@ impl Superblock {
         page[385] = 0x52;
     }
 
+    /// Formats a standard 8 MB PS2 memory card image (superblock, indirect FAT,
+    /// FAT, and empty root directory), matching a factory-formatted Sony 8 MB card.
+    #[must_use]
+    pub fn format_8mb_image() -> Vec<u8> {
+        let mut image = vec![0xFFu8; CARD_BYTE_SIZE];
+        let write_page = |img: &mut [u8], page_idx: usize, data: &[u8; PAGE_DATA_SIZE as usize]| {
+            let base = page_idx * RAW_PAGE_SIZE;
+            img[base..base + PAGE_DATA_SIZE as usize].copy_from_slice(data);
+        };
+
+        // Page 0: Superblock.
+        let mut page = [0u8; PAGE_DATA_SIZE as usize];
+        Self::format_default(&mut page);
+        write_page(&mut image, 0, &page);
+
+        // Indirect FAT cluster 8 (pages 16 & 17).
+        for chunk in page.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        write_page(&mut image, 17, &page);
+        for (i, chunk) in page.as_chunks_mut::<4>().0.iter_mut().take(32).enumerate() {
+            chunk.copy_from_slice(&(9u32 + i as u32).to_le_bytes());
+        }
+        write_page(&mut image, 16, &page);
+
+        // FAT pages 18..82: all free (0x7FFF_FFFF) except entry 0 (root dir = EOF).
+        for chunk in page.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        }
+        for fat_page in 19..82 {
+            write_page(&mut image, fat_page, &page);
+        }
+        page[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        write_page(&mut image, 18, &page);
+
+        // Root directory cluster 41 (pages 82 = ".", 83 = "..").
+        page.fill(0);
+        page[0..2].copy_from_slice(&0x8427u16.to_le_bytes());
+        page[4..8].copy_from_slice(&2u32.to_le_bytes());
+        page[64] = b'.';
+        write_page(&mut image, 82, &page);
+
+        page[4..8].copy_from_slice(&0u32.to_le_bytes());
+        page[65] = b'.';
+        write_page(&mut image, 83, &page);
+
+        image
+    }
+
     /// Parses a 512-byte page as a PS2 memory card superblock.
     #[must_use]
     pub fn parse(page: &[u8; PAGE_DATA_SIZE as usize]) -> Option<Self> {

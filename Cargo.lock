@@ -1978,6 +1978,7 @@ dependencies = [
  "ps2-gif",
  "ps2-gs",
  "ps2-iop",
+ "ps2-iop-jit",
  "ps2-ipu",
  "ps2-sif",
  "ps2-sio2",
@@ -2039,6 +2040,15 @@ dependencies = [
  "forge-state",
  "ps2-sif",
  "ps2-types",
+]
+
+[[package]]
+name = "ps2-iop-jit"
+version = "0.1.0"
+dependencies = [
+ "forge-jit-memory",
+ "forge-r3000",
+ "ps2-iop",
 ]
 
 [[package]]
@@ -2142,6 +2152,7 @@ dependencies = [
  "ps2-core",
  "ps2-gs",
  "ps2-gs-vk",
+ "ps2-sio2",
  "ps2-types",
 ]
 

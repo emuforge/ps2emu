@@ -27,7 +27,7 @@ use ps2_core::identify::{
 use ps2_core::{CpuMode, Machine, PowerOn, VideoStandard};
 use ps2_gs::{GsDeinterlaceMode, GsRenderConfig, GsTextureFilter};
 use ps2_gs_vk::VulkanGsBackend;
-use ps2_sio2::memcard::{CARD_BYTE_SIZE, MemcardState};
+use ps2_sio2::memcard::{CARD_BYTE_SIZE, MemcardState, Superblock};
 use ps2_sio2::pad::{Pad, PadInput, buttons as pad_buttons};
 use ps2_types::clock::EE_HZ;
 
@@ -632,7 +632,7 @@ impl Ps2Console {
                     }
                     existing
                 }
-                None => vec![0xFFu8; CARD_BYTE_SIZE],
+                None => Superblock::format_8mb_image(),
             };
             card_snapshots[port] = Some(bytes);
         }

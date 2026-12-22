@@ -787,7 +787,12 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.sw(reg::ZERO, reg::S2, 4); // free = 0
     b.asm.sw(reg::ZERO, reg::S2, 8); // format = 0
     b.asm.bind(gi_no_out2);
-    b.asm.sw(reg::ZERO, reg::T1, P_SEEN);
+    b.asm.lw(reg::T2, reg::T1, P_SEEN);
+    b.asm.addiu(reg::T3, reg::ZERO, 1);
+    b.asm.sw(reg::T3, reg::T1, P_SEEN);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.bne(reg::T2, reg::ZERO, gi_ret);
+    b.asm.nop();
     b.asm.addiu(reg::V0, reg::ZERO, MC_RES_NO_FORMAT);
     b.asm.beq(reg::ZERO, reg::ZERO, gi_ret);
     b.asm.nop();
@@ -3368,6 +3373,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     let h_read = b.asm.new_label();
     let h_write = b.asm.new_label();
     let h_flush = b.asm.new_label();
+    let h_mkdir = b.asm.new_label();
     let h_chdir = b.asm.new_label();
     let h_getdir = b.asm.new_label();
     let h_setinfo = b.asm.new_label();
@@ -3399,6 +3405,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
         (0x74, h_write),
         (0x0A, h_flush),
         (0x7A, h_flush),
+        (0x0B, h_mkdir),
         (0x0C, h_chdir),
         (0x7B, h_chdir),
         (0x0D, h_getdir),
@@ -3413,6 +3420,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
         (0x80, h_unformat),
         (0x12, h_entspace),
         (0x81, h_entspace),
+        (0x13, h_rename),
         (0x82, h_rename),
         (0x15, h_slotmax),
     ];
@@ -3739,7 +3747,19 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
     b.asm.nop();
 
-    // fno = 0x0B / 0x7B: mcChDir (mcNameParam_t: port=+0, slot=+4, mcT=ee_curdir(+16), name=+20).
+    // fno = 0x0B: mcMkDir (mcNameParam_t: port=+0, slot=+4, name=+20; flags = 0x40).
+    b.asm.bind(h_mkdir);
+    b.asm.lw(reg::A0, reg::S0, 0);
+    b.asm.lw(reg::A1, reg::S0, 4);
+    b.asm.addiu(reg::A2, reg::S0, 20);
+    b.asm.addiu(reg::A3, reg::ZERO, 0x0040);
+    b.jal_reloc(imp_mc_open);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
+    b.asm.nop();
+
+    // fno = 0x0C / 0x7B: mcChDir (mcNameParam_t: port=+0, slot=+4, mcT=ee_curdir(+16), name=+20).
     b.asm.bind(h_chdir);
     b.asm.lw(reg::A0, reg::S0, 0);
     b.asm.lw(reg::A1, reg::S0, 4);
@@ -3764,7 +3784,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
     b.asm.nop();
 
-    // fno = 0x0C / 0x76: mcGetDir (mcNameParam_t: port=+0, slot=+4, flags=+8, maxent=+12, mcT=+16, name=+20).
+    // fno = 0x0D / 0x76: mcGetDir (mcNameParam_t: port=+0, slot=+4, flags=+8, maxent=+12, mcT=+16, name=+20).
     // Fills up to 64 entries (4096 B) into OFF_STAGE and DMAs `count * 64` bytes to EE `mcT`.
     b.asm.bind(h_getdir);
     b.asm.lw(reg::A0, reg::S0, 0);
@@ -3798,7 +3818,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
     b.asm.nop();
 
-    // fno = 0x0D / 0x7C: mcSetFileInfo (mcNameParam_t: port=+0, slot=+4, flags=+8, mcT=ee_info(+16), name=+20).
+    // fno = 0x0E / 0x7C: mcSetFileInfo (mcNameParam_t: port=+0, slot=+4, flags=+8, mcT=ee_info(+16), name=+20).
     b.asm.bind(h_setinfo);
     b.asm.lw(reg::S2, reg::S0, 0); // port
     b.asm.lw(reg::S3, reg::S0, 4); // slot
@@ -3827,7 +3847,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
     b.asm.nop();
 
-    // fno = 0x0E / 0x79: mcDelete (mcNameParam_t: port=+0, slot=+4, flags=+8, name=+20).
+    // fno = 0x0F / 0x79: mcDelete (mcNameParam_t: port=+0, slot=+4, flags=+8, name=+20).
     b.asm.bind(h_delete);
     b.asm.lw(reg::A0, reg::S0, 0);
     b.asm.lw(reg::A1, reg::S0, 4);
@@ -3840,7 +3860,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
     b.asm.nop();
 
-    // fno = 0x0F / 0x77: mcFormat (mcDescParam_t: port=+4, slot=+8).
+    // fno = 0x10 / 0x77: mcFormat (mcDescParam_t: port=+4, slot=+8).
     b.asm.bind(h_format);
     b.asm.lw(reg::A0, reg::S0, 4);
     b.asm.lw(reg::A1, reg::S0, 8);
@@ -3851,7 +3871,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
     b.asm.nop();
 
-    // fno = 0x10 / 0x80: mcUnformat (mcDescParam_t: port=+4, slot=+8).
+    // fno = 0x11 / 0x80: mcUnformat (mcDescParam_t: port=+4, slot=+8).
     b.asm.bind(h_unformat);
     b.asm.lw(reg::A0, reg::S0, 4);
     b.asm.lw(reg::A1, reg::S0, 8);
@@ -3862,7 +3882,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
     b.asm.nop();
 
-    // fno = 0x11 / 0x81: mcGetEntSpace (mcNameParam_t: port=+0, slot=+4, name=+20).
+    // fno = 0x12 / 0x81: mcGetEntSpace (mcNameParam_t: port=+0, slot=+4, name=+20).
     b.asm.bind(h_entspace);
     b.asm.lw(reg::A0, reg::S0, 0);
     b.asm.lw(reg::A1, reg::S0, 4);
@@ -3873,7 +3893,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
     b.asm.nop();
 
-    // fno = 0x12 / 0x82: mcRename (mcNameParam_t: port=+0, slot=+4, mcT=ee_newname(+16), name=+20).
+    // fno = 0x13 / 0x82: mcRename (mcNameParam_t: port=+0, slot=+4, mcT=ee_newname(+16), name=+20).
     b.asm.bind(h_rename);
     b.asm.lw(reg::S2, reg::S0, 0);
     b.asm.lw(reg::S3, reg::S0, 4);

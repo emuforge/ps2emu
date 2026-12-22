@@ -24,6 +24,7 @@ use ps2_core::{
 };
 use ps2_gs::{GsDeinterlaceMode, GsRenderConfig, GsTextureFilter};
 use ps2_gs_vk::VulkanGsBackend;
+use ps2_sio2::memcard::{MemcardState, Superblock};
 use ps2_types::Cycle;
 
 const DEFAULT_FRAMES: usize = 60;
@@ -79,6 +80,7 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
   --aniso N             Vulkan anisotropic filtering 1, 2, 4, 8, or 16 (default 1)
   --filter MODE         Vulkan texture filter: native, bilinear, or nearest
   --deinterlace MODE    Vulkan deinterlace mode: bob, blend, or weave
+  --memcard             attach an unformatted 8 MB PS2 memory card in port 1
 
 It ends with status 3 when the core refuses the ELF.
 ";
@@ -119,6 +121,7 @@ struct Options {
     cpu_mode: CpuMode,
     use_vulkan: bool,
     render_config: GsRenderConfig,
+    memcard: bool,
     #[cfg(feature = "firmware")]
     firmware: Option<String>,
     #[cfg(feature = "firmware")]
@@ -227,6 +230,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         cpu_mode: CpuMode::Jit,
         use_vulkan: false,
         render_config: GsRenderConfig::default(),
+        memcard: false,
         #[cfg(feature = "firmware")]
         firmware: None,
         #[cfg(feature = "firmware")]
@@ -352,6 +356,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     _ => return Err(format!("--deinterlace expects bob|blend|weave, got `{raw}`")),
                 };
             }
+            "--memcard" => opts.memcard = true,
             #[cfg(feature = "firmware")]
             "--firmware" => {
                 opts.firmware = Some(next_arg(rest, &mut i, "--firmware")?.to_owned());
@@ -909,10 +914,28 @@ fn format_regs(machine: &Machine) -> String {
         out.push('\n');
     }
     let audio_peak = machine.sound().iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+    let mc_ptr = machine.iop.read_ram32(0x0000_0CA8);
+    let mc_state = if (mc_ptr as usize) + 32 <= machine.iop.ram.len() && mc_ptr != 0 {
+        format!(
+            "mc_ptr=0x{:08x} det={} fmt={} seen={} free={} off={} end={} root={} cwd={}",
+            mc_ptr,
+            machine.iop.read_ram32(mc_ptr),
+            machine.iop.read_ram32(mc_ptr + 4),
+            machine.iop.read_ram32(mc_ptr + 8),
+            machine.iop.read_ram32(mc_ptr + 12),
+            machine.iop.read_ram32(mc_ptr + 16),
+            machine.iop.read_ram32(mc_ptr + 20),
+            machine.iop.read_ram32(mc_ptr + 24),
+            machine.iop.read_ram32(mc_ptr + 28),
+        )
+    } else {
+        format!("mc_ptr=0x{mc_ptr:08x}")
+    };
     out.push_str(&format!(
-        "hw: iop_pc=0x{:08x} smflg=0x{:08x} cdvd_status=0x{:02x} cdvd_ncmd=0x{:02x} cdvd_istat=0x{:02x} vu1_run={} pad0_btn=0x{:04x} audio_peak={}\n",
+        "hw: iop_pc=0x{:08x} smflg=0x{:08x} smcom=0x{:08x} {mc_state} cdvd_status=0x{:02x} cdvd_ncmd=0x{:02x} cdvd_istat=0x{:02x} vu1_run={} pad0_btn=0x{:04x} audio_peak={}\n",
         machine.iop.cpu.pc,
         machine.sif.smflg,
+        machine.sif.smcom,
         machine.cdvd.status,
         machine.cdvd.n_command,
         machine.cdvd.i_stat,
@@ -1124,6 +1147,10 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 if let Some(slice) = opts.slice_cycles {
                     machine.slice_cycles = slice;
                     machine.refresh_deadline();
+                }
+                if opts.memcard && opts.load_state.is_none() {
+                    machine.sio2.memcards[0] = MemcardState::standard_8mb();
+                    machine.sio2.memcard_data[0] = Superblock::format_8mb_image();
                 }
                 if opts.use_vulkan {
                     let vk = VulkanGsBackend::new(opts.render_config)?;
@@ -1477,6 +1504,7 @@ mod tests {
             dump_addr: Some(DumpRange { addr: 0x0020_0000, len: 4 }),
             kputchar: false,
             bios: false,
+            memcard: false,
             irx: false,
             trace_syscalls: false,
             trace_sif: false,

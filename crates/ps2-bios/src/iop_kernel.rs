@@ -3049,6 +3049,13 @@ pub fn build_sifman_irx() -> Vec<u8> {
     let sd_zero = b.asm.new_label();
     b.asm.blez(reg::A1, sd_zero);
     b.asm.nop();
+    // Mask IOP interrupts (COP0 Status IEc bit 0) while driving IOP DMA ch 9
+    // and STATE_SIF0_TAG_BUF so PADMAN's VBlank handler cannot interleave SIF0 DMAs.
+    b.asm.mfc0(reg::T9, 12);
+    b.asm.addiu(reg::T2, reg::ZERO, !1i16);
+    b.asm.and(reg::T2, reg::T9, reg::T2);
+    b.asm.mtc0(reg::T2, 12);
+    b.asm.nop();
     b.asm.mov(reg::T0, reg::A0); // descriptor ptr
     b.asm.mov(reg::T1, reg::A1); // remaining count
     b.asm.li32(reg::T8, IOP_DMA_SIF0);
@@ -3123,6 +3130,8 @@ pub fn build_sifman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.addiu(reg::T0, reg::V0, 1);
     b.asm.sw(reg::T0, reg::ZERO, STATE_SIF_DMA_ID);
+    b.asm.mtc0(reg::T9, 12);
+    b.asm.nop();
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -3724,6 +3733,8 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.nop();
 
     b.asm.bind(god_done);
+    b.asm.sw(reg::ZERO, reg::S0, 0);
+    b.asm.sw(reg::ZERO, reg::S0, 8);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.lw(reg::S0, reg::SP, 0);
     b.asm.lw(reg::RA, reg::SP, 4);
@@ -3826,6 +3837,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
 
     b.asm.lw(reg::S0, reg::ZERO, STATE_SIF_IOP_RECV); // pkt ptr (0x3000)
     b.asm.nop();
+    b.asm.lw(reg::T0, reg::S0, 0); // psize
     b.asm.lw(reg::S1, reg::S0, 8); // cid
     b.asm.nop();
 
@@ -3837,6 +3849,15 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     let try_other = b.asm.new_label();
     let try_user = b.asm.new_label();
     let disp_done = b.asm.new_label();
+
+    // Ignore non-command SIF1 DMAs (e.g., raw EE->IOP data transfers with IRQ/END
+    // targeting another IOP address) when SMCOM has no pending command, and clear
+    // the header immediately so this packet cannot be re-dispatched later.
+    b.asm.or(reg::T0, reg::T0, reg::S1);
+    b.asm.beq(reg::T0, reg::ZERO, disp_done);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::S0, 0);
+    b.asm.sw(reg::ZERO, reg::S0, 8);
 
     // 80000000h CHANGE_SADDR: `STATE_SIF_EE_RECV = pkt[+16]`.
     b.asm.li32(reg::T0, SIF_CMD_CHANGE_SADDR);

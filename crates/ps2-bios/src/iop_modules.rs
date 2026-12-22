@@ -197,7 +197,15 @@ pub fn build_sio2man_irx() -> Vec<u8> {
 
     // 19h Sio2StartTransfer($a0 = provisional Sio2Transfer*):
     // `{ port (+0), len (+4), in_buf (+8), out_buf (+12), recv1 (+16) }`.
+    // Masks IOP interrupts (COP0 Status IEc bit 0) for the duration of the
+    // non-reentrant SIO2 FIFO transfer so PADMAN's VBlank IRQ cannot preempt
+    // MCMAN mid-transfer, reset SIO2 FIFOs, or steal ISTAT.
     b.asm.bind(lbl_start_xfer);
+    b.asm.mfc0(reg::T7, 12);
+    b.asm.addiu(reg::T8, reg::ZERO, !1i16);
+    b.asm.and(reg::T8, reg::T7, reg::T8);
+    b.asm.mtc0(reg::T8, 12);
+    b.asm.nop();
     b.asm.li32(reg::T0, IOP_SIO2_BASE);
     b.asm.lw(reg::T1, reg::A0, 0); // port
     b.asm.lw(reg::T2, reg::A0, 4); // len
@@ -263,6 +271,8 @@ pub fn build_sio2man_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.bind(pop_done);
 
+    b.asm.mtc0(reg::T7, 12);
+    b.asm.nop();
     b.asm.addiu(reg::V0, reg::ZERO, 1);
     b.asm.jr(reg::RA);
     b.asm.nop();
