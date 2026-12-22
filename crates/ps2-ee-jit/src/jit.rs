@@ -79,6 +79,8 @@ struct JitContext {
     dispatch_ptr: *const DispatchEntry,
     exit_trampoline: *const u8,
     fpu_f_ptr: *mut u32,
+    cop1_helper: *const u8,
+    div_helper: *const u8,
     cycles: u64,
     limit: u64,
     hi: u64,
@@ -94,6 +96,7 @@ struct JitContext {
     stop_pc1: u32,
     sa: u32,
     fcr31: u32,
+    fpu_acc: u32,
     in_delay_slot: u8,
     fast_ram_flags: u8,
     cu1_enabled: u8,
@@ -108,6 +111,8 @@ const OFF_SCRATCHPAD_PTR: i32 = offset_of!(JitContext, scratchpad_ptr) as i32;
 const OFF_DISPATCH_PTR: i32 = offset_of!(JitContext, dispatch_ptr) as i32;
 const OFF_EXIT_TRAMPOLINE: i32 = offset_of!(JitContext, exit_trampoline) as i32;
 const OFF_FPU_F_PTR: i32 = offset_of!(JitContext, fpu_f_ptr) as i32;
+const OFF_COP1_HELPER: i32 = offset_of!(JitContext, cop1_helper) as i32;
+const OFF_DIV_HELPER: i32 = offset_of!(JitContext, div_helper) as i32;
 const OFF_CYCLES: i32 = offset_of!(JitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(JitContext, limit) as i32;
 const OFF_HI: i32 = offset_of!(JitContext, hi) as i32;
@@ -190,6 +195,8 @@ impl EeJit {
             dispatch_ptr: dispatch.as_ptr(),
             exit_trampoline,
             fpu_f_ptr: core::ptr::null_mut(),
+            cop1_helper: jit_cop1_helper as *const () as *const u8,
+            div_helper: jit_div_helper as *const () as *const u8,
             cycles: 0,
             limit: 0,
             hi: 0,
@@ -205,6 +212,7 @@ impl EeJit {
             stop_pc1: u32::MAX,
             sa: 0,
             fcr31: 0,
+            fpu_acc: 0,
             in_delay_slot: 0,
             fast_ram_flags: 0,
             cu1_enabled: 0,
@@ -492,6 +500,7 @@ impl EeJit {
                 ctx.stop_pc1 = stop_pc1;
                 ctx.sa = ee.sa;
                 ctx.fcr31 = ee.cop1.fcr31;
+                ctx.fpu_acc = ee.cop1.acc;
                 ctx.fast_ram_flags = fast_flags;
                 ctx.cu1_enabled = u8::from((ee.cop0.status & status::CU1) != 0);
             }
@@ -512,6 +521,8 @@ impl EeJit {
             ee.hi1 = self.ctx.hi1;
             ee.lo1 = self.ctx.lo1;
             ee.sa = self.ctx.sa;
+            ee.cop1.fcr31 = self.ctx.fcr31;
+            ee.cop1.acc = self.ctx.fpu_acc;
             ee.pc = self.ctx.pc;
             ee.next_pc = self.ctx.next_pc;
             ee.in_delay_slot = self.ctx.in_delay_slot != 0;
@@ -678,11 +689,8 @@ impl EeJit {
             // completely (zero code-cache allocation; invalidated on SMC/DMA).
             let slot = ((start_pc >> 2) & DISPATCH_MASK) as usize;
             let page_and_len = (phys_page as u32) | (1u32 << 16);
-            self.dispatch[slot] = DispatchEntry {
-                pc: start_pc,
-                page_and_len,
-                code: self.exit_interp_trampoline,
-            };
+            self.dispatch[slot] =
+                DispatchEntry { pc: start_pc, page_and_len, code: self.exit_interp_trampoline };
             let w = phys_page >> 6;
             let bit = 1u64 << (phys_page & 63);
             self.ctx.code_page_bitmap[w] |= bit;
@@ -1026,6 +1034,8 @@ fn can_inline_non_branch(w: Word) -> bool {
                 | special::DSRAV
                 | special::MULT
                 | special::MULTU
+                | special::DIV
+                | special::DIVU
                 | special::ADDU
                 | special::SUBU
                 | special::AND
@@ -1046,13 +1056,34 @@ fn can_inline_non_branch(w: Word) -> bool {
                 | special::MTSA
         ),
         op::MMI => {
-            // Inline hot MMI: MFHI1/MTHI1/MFLO1/MTLO1/MULT1/MULTU1, POR/PXOR/PAND/PNOR/PADDW.
-            matches!(w.funct(), 0x10 | 0x11 | 0x12 | 0x13 | 0x18 | 0x19)
-                || (w.funct() == 0x29 && matches!(w.sa(), 0x12 | 0x13)) // POR / PNOR
-                || (w.funct() == 0x09 && matches!(w.sa(), 0x12 | 0x13)) // PAND / PXOR
-                || (w.funct() == 0x08 && w.sa() == 0x00) // PADDW
+            // Inline hot MMI: MADD/MADDU/MADD1/MADDU1, MFHI1/MTHI1/MFLO1/MTLO1,
+            // MULT1/MULTU1/DIV1/DIVU1, POR/PNOR/PAND/PXOR, PADDW/PSUBW,
+            // PEXTLW/PEXTUW, PCPYLD/PCPYUD.
+            matches!(w.funct(), 0x00 | 0x01 | 0x10..=0x13 | 0x18..=0x1B | 0x20 | 0x21)
+                || (w.funct() == 0x29 && matches!(w.sa(), 0x0E | 0x12 | 0x13)) // PCPYUD / POR / PNOR
+                || (w.funct() == 0x09 && matches!(w.sa(), 0x0E | 0x12 | 0x13)) // PCPYLD / PAND / PXOR
+                || (w.funct() == 0x08 && matches!(w.sa(), 0x00 | 0x01 | 0x12)) // PADDW / PSUBW / PEXTLW
+                || (w.funct() == 0x28 && w.sa() == 0x12) // PEXTUW
         }
-        op::COP1 => matches!(w.rs(), 0x00 | 0x04), // MFC1 / MTC1
+        op::COP1 => match w.rs() {
+            0x00 | 0x02 | 0x04 | 0x06 => true, // MFC1 / CFC1 / MTC1 / CTC1
+            0x10 => matches!(
+                w.funct(),
+                0x00..=0x07
+                    | 0x16
+                    | 0x18..=0x1A
+                    | 0x1C..=0x1F
+                    | 0x24
+                    | 0x28
+                    | 0x29
+                    | 0x30
+                    | 0x32
+                    | 0x34
+                    | 0x36
+            ),
+            0x14 => w.funct() == 0x20, // CVT.S.W
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -1162,29 +1193,7 @@ fn emit_inline_insn(
         op::SPECIAL => emit_special(a, w, rs, rt, rd),
         op::MMI => emit_mmi(a, w, rs, rt, rd),
         op::COP1 => {
-            // MFC1 (rs=0x00) / MTC1 (rs=0x04), guarded by COP0.Status.CU1.
-            let slow = a.new_label();
-            slow_stubs.push(SlowStub {
-                label: slow,
-                pc: cur_pc,
-                next_pc,
-                next_pc_from_br_target: in_delay_slot,
-                in_delay_slot,
-                cycles_before,
-                is_smc: false,
-            });
-            a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
-            a.jcc(Cc::E, slow);
-            a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
-            if rs == 0x00 {
-                if rt != 0 {
-                    a.movsxd_rm(Reg::Rax, Reg::Rdx, (rd as i32) * 4);
-                    a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
-                }
-            } else {
-                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
-                a.mov_mr32(Reg::Rdx, (rd as i32) * 4, Reg::Rax);
-            }
+            emit_cop1(a, w, cur_pc, next_pc, in_delay_slot, cycles_before, slow_stubs);
         }
         op::PREF => {}
         _ => unreachable!("non-inlineable op passed to emit_inline_insn"),
@@ -1494,6 +1503,13 @@ fn emit_special(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize) {
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
             }
         }
+        special::DIV | special::DIVU => {
+            a.mov_rr64(Reg::Rdi, Reg::Rbp);
+            a.mov_rm32(Reg::Rsi, Reg::Rbx, gpr_lo(rs));
+            a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            a.mov_ri32(Reg::Rcx, u32::from(w.funct() == special::DIVU));
+            a.call_mem(Reg::Rbp, OFF_DIV_HELPER);
+        }
         special::MFSA => {
             if rd != 0 {
                 a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_SA);
@@ -1511,6 +1527,34 @@ fn emit_special(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize) {
 
 fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize) {
     match w.funct() {
+        0x00 | 0x01 | 0x20 | 0x21 => {
+            // MADD (0x00), MADDU (0x01), MADD1 (0x20), MADDU1 (0x21)
+            let is_unsigned = (w.funct() & 1) != 0;
+            let is_pipe1 = (w.funct() & 0x20) != 0;
+            let (off_lo, off_hi) = if is_pipe1 { (OFF_LO1, OFF_HI1) } else { (OFF_LO, OFF_HI) };
+            if is_unsigned {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            } else {
+                a.movsxd_rm(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.movsxd_rm(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            }
+            a.imul_rr64(Reg::Rax, Reg::Rdx);
+            // acc = ((hi as u32 as u64) << 32) | (lo as u32 as u64)
+            a.mov_rm32(Reg::Rcx, Reg::Rbp, off_hi);
+            a.shl_ri64(Reg::Rcx, 32);
+            a.mov_rm32(Reg::Rdx, Reg::Rbp, off_lo);
+            a.or_rr64(Reg::Rcx, Reg::Rdx);
+            a.add_rr64(Reg::Rax, Reg::Rcx);
+            a.mov_rr64(Reg::Rdx, Reg::Rax);
+            a.movsxd(Reg::Rax, Reg::Rax);
+            a.sar_ri64(Reg::Rdx, 32);
+            a.mov_mr64(Reg::Rbp, off_lo, Reg::Rax);
+            a.mov_mr64(Reg::Rbp, off_hi, Reg::Rdx);
+            if rd != 0 {
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+            }
+        }
         0x10 => {
             // MFHI1
             if rd != 0 {
@@ -1563,6 +1607,14 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize) {
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
             }
         }
+        0x1A | 0x1B => {
+            // DIV1 / DIVU1
+            a.mov_rr64(Reg::Rdi, Reg::Rbp);
+            a.mov_rm32(Reg::Rsi, Reg::Rbx, gpr_lo(rs));
+            a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            a.mov_ri32(Reg::Rcx, if w.funct() == 0x1A { 2 } else { 3 });
+            a.call_mem(Reg::Rbp, OFF_DIV_HELPER);
+        }
         0x08 if w.sa() == 0x00 => {
             // PADDW
             if rd != 0 {
@@ -1570,6 +1622,51 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize) {
                 a.movdqu_xm(Xmm::Xmm1, Reg::Rbx, gpr_lo(rt));
                 a.paddd_xx(Xmm::Xmm0, Xmm::Xmm1);
                 a.movdqu_mx(Reg::Rbx, gpr_lo(rd), Xmm::Xmm0);
+            }
+        }
+        0x08 if w.sa() == 0x01 => {
+            // PSUBW
+            if rd != 0 {
+                a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rs));
+                a.movdqu_xm(Xmm::Xmm1, Reg::Rbx, gpr_lo(rt));
+                a.psubd_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.movdqu_mx(Reg::Rbx, gpr_lo(rd), Xmm::Xmm0);
+            }
+        }
+        0x08 if w.sa() == 0x12 => {
+            // PEXTLW: [rt[0], rs[0], rt[1], rs[1]]
+            if rd != 0 {
+                a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rt));
+                a.movdqu_xm(Xmm::Xmm1, Reg::Rbx, gpr_lo(rs));
+                a.punpckldq_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.movdqu_mx(Reg::Rbx, gpr_lo(rd), Xmm::Xmm0);
+            }
+        }
+        0x28 if w.sa() == 0x12 => {
+            // PEXTUW: [rt[2], rs[2], rt[3], rs[3]]
+            if rd != 0 {
+                a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rt));
+                a.movdqu_xm(Xmm::Xmm1, Reg::Rbx, gpr_lo(rs));
+                a.punpckhdq_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.movdqu_mx(Reg::Rbx, gpr_lo(rd), Xmm::Xmm0);
+            }
+        }
+        0x09 if w.sa() == 0x0E => {
+            // PCPYLD: rd.lo = rt.lo, rd.hi = rs.lo
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rs));
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd) + 8, Reg::Rdx);
+            }
+        }
+        0x29 if w.sa() == 0x0E => {
+            // PCPYUD: rd.lo = rs.hi, rd.hi = rt.hi
+            if rd != 0 {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs) + 8);
+                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt) + 8);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rd) + 8, Reg::Rdx);
             }
         }
         0x09 if w.sa() == 0x12 => {
@@ -1618,10 +1715,299 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize) {
     }
 }
 
+/// Converts a PS2 float bit pattern in `reg` to its signed `i32` total-order
+/// comparison key (`-0.0 == +0.0`, denormals flushed to zero, no NaNs).
+fn emit_ps2_ordered_key(a: &mut Asm, reg: Reg) {
+    let lbl_norm = a.new_label();
+    let lbl_done = a.new_label();
+    a.test_ri32(reg, 0x7F80_0000);
+    a.jcc(Cc::Ne, lbl_norm);
+    a.xor_rr32(reg, reg);
+    a.jmp(lbl_done);
+    a.bind(lbl_norm);
+    a.test_rr32(reg, reg);
+    a.jcc(Cc::Ns, lbl_done);
+    a.and_ri32(reg, 0x7FFF_FFFF);
+    a.neg_r32(reg);
+    a.bind(lbl_done);
+}
+
+fn emit_cop1(
+    a: &mut Asm,
+    w: Word,
+    cur_pc: u32,
+    next_pc: u32,
+    in_delay_slot: bool,
+    cycles_before: i32,
+    slow_stubs: &mut Vec<SlowStub>,
+) {
+    let fmt = w.rs();
+    let ft = w.rt();
+    let fs = w.rd();
+    let fd = w.sa() as usize;
+
+    let slow = a.new_label();
+    slow_stubs.push(SlowStub {
+        label: slow,
+        pc: cur_pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: false,
+    });
+    a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
+    a.jcc(Cc::E, slow);
+
+    match fmt {
+        0x00 => {
+            // MFC1 rt, fs
+            if ft != 0 {
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+                a.movsxd_rm(Reg::Rax, Reg::Rdx, (fs as i32) * 4);
+                a.mov_mr64(Reg::Rbx, gpr_lo(ft), Reg::Rax);
+            }
+        }
+        0x02 => {
+            // CFC1 rt, fs
+            if ft != 0 {
+                if fs < 16 {
+                    a.mov_mi64_sext32(Reg::Rbx, gpr_lo(ft), ps2_ee::cop1::FCR0_RESET as i32);
+                } else {
+                    a.movsxd_rm(Reg::Rax, Reg::Rbp, OFF_FCR31);
+                    a.mov_mr64(Reg::Rbx, gpr_lo(ft), Reg::Rax);
+                }
+            }
+        }
+        0x04 => {
+            // MTC1 rt, fs
+            a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+            a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(ft));
+            a.mov_mr32(Reg::Rdx, (fs as i32) * 4, Reg::Rax);
+        }
+        0x06 => {
+            // CTC1 rt, fs
+            if fs >= 16 {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(ft));
+                a.and_ri32(Reg::Rax, ps2_ee::cop1::FCR31_WRITABLE_MASK);
+                a.or_ri32(Reg::Rax, ps2_ee::cop1::FCR31_RESET);
+                a.mov_mr32(Reg::Rbp, OFF_FCR31, Reg::Rax);
+            }
+        }
+        0x10 => match w.funct() {
+            0x05 => {
+                // ABS.S fd, fs
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+                a.mov_rm32(Reg::Rax, Reg::Rdx, (fs as i32) * 4);
+                a.and_ri32(Reg::Rax, 0x7FFF_FFFF);
+                a.mov_mr32(Reg::Rdx, (fd as i32) * 4, Reg::Rax);
+            }
+            0x06 => {
+                // MOV.S fd, fs
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+                a.mov_rm32(Reg::Rax, Reg::Rdx, (fs as i32) * 4);
+                a.mov_mr32(Reg::Rdx, (fd as i32) * 4, Reg::Rax);
+            }
+            0x07 => {
+                // NEG.S fd, fs
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+                a.mov_rm32(Reg::Rax, Reg::Rdx, (fs as i32) * 4);
+                a.xor_ri32(Reg::Rax, 0x8000_0000);
+                a.mov_mr32(Reg::Rdx, (fd as i32) * 4, Reg::Rax);
+            }
+            0x30 => {
+                // C.F.S
+                a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FCR31);
+                a.and_ri32(Reg::Rax, !ps2_ee::cop1::FCR31_COND);
+                a.mov_mr32(Reg::Rbp, OFF_FCR31, Reg::Rax);
+            }
+            0x32 | 0x34 | 0x36 => {
+                // C.EQ.S (0x32), C.LT.S (0x34), C.LE.S (0x36)
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+                a.mov_rm32(Reg::Rax, Reg::Rdx, (fs as i32) * 4);
+                a.mov_rm32(Reg::Rcx, Reg::Rdx, (ft as i32) * 4);
+                emit_ps2_ordered_key(a, Reg::Rax);
+                emit_ps2_ordered_key(a, Reg::Rcx);
+                a.cmp_rr32(Reg::Rax, Reg::Rcx);
+                let cc = match w.funct() {
+                    0x32 => Cc::E,
+                    0x34 => Cc::L,
+                    _ => Cc::Le,
+                };
+                a.setcc(cc, Reg::Rax);
+                a.movzx_rr8_32(Reg::Rax, Reg::Rax);
+                a.shl_ri32(Reg::Rax, 23);
+                a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_FCR31);
+                a.and_ri32(Reg::Rcx, !ps2_ee::cop1::FCR31_COND);
+                a.or_rr32(Reg::Rcx, Reg::Rax);
+                a.mov_mr32(Reg::Rbp, OFF_FCR31, Reg::Rcx);
+            }
+            _ => {
+                // Exact PS2 FPU.S arithmetic/conversion via zero-exit helper.
+                a.mov_rr64(Reg::Rdi, Reg::Rbp);
+                a.mov_ri32(Reg::Rsi, w.0);
+                a.call_mem(Reg::Rbp, OFF_COP1_HELPER);
+            }
+        },
+        0x14 => {
+            // CVT.S.W via zero-exit helper.
+            a.mov_rr64(Reg::Rdi, Reg::Rbp);
+            a.mov_ri32(Reg::Rsi, w.0);
+            a.call_mem(Reg::Rbp, OFF_COP1_HELPER);
+        }
+        _ => unreachable!("non-inlineable COP1 fmt"),
+    }
+}
+
+/// Bit-exact PS2 COP1 FPU helper invoked directly from compiled x86_64 blocks
+/// with zero JIT exits.
+unsafe extern "C" fn jit_cop1_helper(ctx_ptr: *mut JitContext, raw_word: u32) {
+    use ps2_ee::cop1;
+    // SAFETY: `ctx_ptr` points to uniquely borrowed `JitContext` for `run_slice`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`) for `run_slice`.
+    let fpr = unsafe { core::slice::from_raw_parts_mut(ctx.fpu_f_ptr, 32) };
+    let w = Word(raw_word);
+    let fmt = w.rs();
+    let ft = w.rt();
+    let fs = w.rd();
+    let fd = w.sa() as usize;
+
+    let set_fmac = |fcr31: &mut u32, ovf: bool, udf: bool| {
+        *fcr31 &= !cop1::FCR31_CAUSE_MASK;
+        if ovf {
+            *fcr31 |= cop1::FCR31_O | cop1::FCR31_SO;
+        } else if udf {
+            *fcr31 |= cop1::FCR31_U | cop1::FCR31_SU;
+        }
+    };
+    let set_fdiv = |fcr31: &mut u32, inv: bool, div0: bool| {
+        *fcr31 &= !cop1::FCR31_CAUSE_MASK;
+        if inv {
+            *fcr31 |= cop1::FCR31_I | cop1::FCR31_SI;
+        } else if div0 {
+            *fcr31 |= cop1::FCR31_D | cop1::FCR31_SD;
+        }
+    };
+
+    if fmt == 0x14 {
+        fpr[fd] = cop1::cvt_s_w(fpr[fs]);
+        return;
+    }
+
+    let a = fpr[fs];
+    let b = fpr[ft];
+    match w.funct() {
+        0x00 => {
+            let (res, ovf, udf) = cop1::add_with_flags(a, b);
+            fpr[fd] = res;
+            set_fmac(&mut ctx.fcr31, ovf, udf);
+        }
+        0x01 => {
+            let (res, ovf, udf) = cop1::sub_with_flags(a, b);
+            fpr[fd] = res;
+            set_fmac(&mut ctx.fcr31, ovf, udf);
+        }
+        0x02 => {
+            let (res, ovf, udf) = cop1::mul_with_flags(a, b);
+            fpr[fd] = res;
+            set_fmac(&mut ctx.fcr31, ovf, udf);
+        }
+        0x03 => {
+            let (res, inv, div0) = cop1::div_with_flags(a, b);
+            fpr[fd] = res;
+            set_fdiv(&mut ctx.fcr31, inv, div0);
+        }
+        0x04 => {
+            let (res, inv, div0) = cop1::sqrt_with_flags(b);
+            fpr[fd] = res;
+            set_fdiv(&mut ctx.fcr31, inv, div0);
+        }
+        0x16 => {
+            let (res, inv, div0) = cop1::rsqrt_with_flags(a, b);
+            fpr[fd] = res;
+            set_fdiv(&mut ctx.fcr31, inv, div0);
+        }
+        0x18 => {
+            let (res, ovf, udf) = cop1::add_with_flags(a, b);
+            ctx.fpu_acc = res;
+            set_fmac(&mut ctx.fcr31, ovf, udf);
+        }
+        0x19 => {
+            let (res, ovf, udf) = cop1::sub_with_flags(a, b);
+            ctx.fpu_acc = res;
+            set_fmac(&mut ctx.fcr31, ovf, udf);
+        }
+        0x1A => {
+            let (res, ovf, udf) = cop1::mul_with_flags(a, b);
+            ctx.fpu_acc = res;
+            set_fmac(&mut ctx.fcr31, ovf, udf);
+        }
+        0x1C => {
+            let (res, ovf, udf) = cop1::madd_with_flags(ctx.fpu_acc, a, b);
+            fpr[fd] = res;
+            set_fmac(&mut ctx.fcr31, ovf, udf);
+        }
+        0x1D => {
+            let (res, ovf, udf) = cop1::msub_with_flags(ctx.fpu_acc, a, b);
+            fpr[fd] = res;
+            set_fmac(&mut ctx.fcr31, ovf, udf);
+        }
+        0x1E => {
+            let (res, ovf, udf) = cop1::madd_with_flags(ctx.fpu_acc, a, b);
+            ctx.fpu_acc = res;
+            set_fmac(&mut ctx.fcr31, ovf, udf);
+        }
+        0x1F => {
+            let (res, ovf, udf) = cop1::msub_with_flags(ctx.fpu_acc, a, b);
+            ctx.fpu_acc = res;
+            set_fmac(&mut ctx.fcr31, ovf, udf);
+        }
+        0x24 => fpr[fd] = cop1::cvt_w_s(a),
+        0x28 => fpr[fd] = cop1::max(a, b),
+        0x29 => fpr[fd] = cop1::min(a, b),
+        _ => {}
+    }
+}
+
+/// Bit-exact 32-bit signed/unsigned division helper for `DIV`/`DIVU`/`DIV1`/`DIVU1`.
+unsafe extern "C" fn jit_div_helper(ctx_ptr: *mut JitContext, a: u32, b: u32, mode: u32) {
+    // SAFETY: `ctx_ptr` points to uniquely borrowed `JitContext` during `run_slice`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    let (lo, hi) = if (mode & 1) == 0 {
+        let sa = a as i32;
+        let sb = b as i32;
+        if sb == 0 {
+            (if sa < 0 { 1u64 } else { u64::MAX }, i64::from(sa) as u64)
+        } else if sa == i32::MIN && sb == -1 {
+            (i64::from(i32::MIN) as u64, 0)
+        } else {
+            (i64::from(sa / sb) as u64, i64::from(sa % sb) as u64)
+        }
+    } else if let Some(q) = a.checked_div(b) {
+        (i64::from(q as i32) as u64, i64::from((a % b) as i32) as u64)
+    } else {
+        (u64::MAX, i64::from(a as i32) as u64)
+    };
+    if (mode & 2) == 0 {
+        ctx.lo = lo;
+        ctx.hi = hi;
+    } else {
+        ctx.lo1 = lo;
+        ctx.hi1 = hi;
+    }
+}
+
 /// Emits fastmem address translation for `EAX = vaddr`, jumping to `lbl_ram`
 /// (`RAX = phys_off` in `0..32 MiB`), `lbl_spr` (`RAX = spr_off` in `0..16 KiB`),
 /// or `lbl_slow` on MMIO/ROM/non-linear TLB/alignment fault.
-fn emit_fast_addr_check(a: &mut Asm, align_mask: u32, lbl_ram: Label, lbl_spr: Label, lbl_slow: Label) {
+fn emit_fast_addr_check(
+    a: &mut Asm,
+    align_mask: u32,
+    lbl_ram: Label,
+    lbl_spr: Label,
+    lbl_slow: Label,
+) {
     if align_mask != 0 {
         a.test_ri32(Reg::Rax, align_mask);
         a.jcc(Cc::Ne, lbl_slow);
@@ -1992,23 +2378,19 @@ fn emit_branch_and_delay(
         }
         op::REGIMM => {
             let sub = br.rt();
-            let links = matches!(
-                sub,
-                regimm::BLTZAL | regimm::BGEZAL | regimm::BLTZALL | regimm::BGEZALL
-            );
+            let links =
+                matches!(sub, regimm::BLTZAL | regimm::BGEZAL | regimm::BLTZALL | regimm::BGEZALL);
             a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             if links {
                 a.mov_mi64_sext32(Reg::Rbx, gpr_lo(31), fallthrough as i32);
             }
             a.cmp_ri64(Reg::Rax, 0);
-            let taken_cc = if matches!(
-                sub,
-                regimm::BLTZ | regimm::BLTZL | regimm::BLTZAL | regimm::BLTZALL
-            ) {
-                Cc::L
-            } else {
-                Cc::Ge
-            };
+            let taken_cc =
+                if matches!(sub, regimm::BLTZ | regimm::BLTZL | regimm::BLTZAL | regimm::BLTZALL) {
+                    Cc::L
+                } else {
+                    Cc::Ge
+                };
             emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
         }
         op::COP1 => {
@@ -2229,8 +2611,66 @@ mod tests {
         assert_eq!(ee_jit.sa, ee_interp.sa, "SA mismatch");
         assert_eq!(ee_jit.cop0.timer.count, ee_interp.cop0.timer.count, "COP0.Count mismatch");
         assert_eq!(ee_jit.cop0.random, ee_interp.cop0.random, "COP0.Random mismatch");
+        assert_eq!(ee_jit.cop1, ee_interp.cop1, "COP1 mismatch");
         assert_eq!(bus_jit.ram, bus_interp.ram, "RAM mismatch");
         assert!(jit.stats().blocks_compiled > 0, "expected compiled blocks");
+    }
+
+    #[test]
+    fn jit_matches_interpreter_bit_for_bit_on_cop1_fpu_and_mmi() {
+        // Test COP1 (MTC1, CVT.S.W, ADD.S, MUL.S, MULA.S, MADD.S, NEG.S, ABS.S,
+        // C.LT.S, BC1T, CVT.W.S, MFC1, CFC1, CTC1) + DIV/DIVU/MADD/PCPYLD/PEXTLW/PSUBW.
+        let program = [
+            0x2401_0007, // addiu $1, $0, 7
+            0x2402_FFFD, // addiu $2, $0, -3
+            0x4481_0800, // mtc1  $1, $f1
+            0x4482_1000, // mtc1  $2, $f2
+            0x4680_0860, // cvt.s.w $f1, $f1   (7.0)
+            0x4680_10A0, // cvt.s.w $f2, $f2   (-3.0)
+            0x4602_08C0, // add.s $f3, $f1, $f2 (4.0)
+            0x4602_091A, // mula.s $f1, $f2     (acc = -21.0)
+            0x4603_091C, // madd.s $f4, $f1, $f3 (-21 + 28 = 7.0)
+            0x4600_2147, // neg.s $f5, $f4      (-7.0)
+            0x4600_2985, // abs.s $f6, $f5      (7.0)
+            0x4606_2834, // c.lt.s $f5, $f6     (true -> C=1)
+            0x4501_0002, // bc1t  +2            (taken)
+            0x2403_0001, // addiu $3, $0, 1     (delay slot)
+            0x2403_0099, // addiu $3, $0, 0x99  (skipped)
+            0x4600_31E4, // cvt.w.s $f7, $f6    (7)
+            0x4404_3800, // mfc1  $4, $f7
+            0x4445_F800, // cfc1  $5, $31
+            0x0022_001A, // div   $1, $2
+            0x7022_3000, // madd  $6, $1, $2
+            0x7022_3BA9, // pcpyud $7, $1, $2
+            0x7022_4389, // pcpyld $8, $1, $2
+            0x7022_4C88, // pextlw $9, $1, $2
+            0x7022_5048, // psubw  $10, $1, $2
+            0x1000_FFFF, // beq   $0, $0, -1
+            0x0000_0000, // nop
+        ];
+        // Enable CU1 (bit 29) in COP0.Status before running lockstep.
+        let mut bus_interp = TestBus::new();
+        let mut bus_jit = TestBus::new();
+        bus_interp.write_words(0x0010_0000, &program);
+        bus_jit.write_words(0x0010_0000, &program);
+        let mut ee_interp = Ee::new();
+        ee_interp.pc = 0x0010_0000;
+        ee_interp.next_pc = 0x0010_0004;
+        ee_interp.cop0.status |= status::CU1;
+        let mut ee_jit = ee_interp.clone();
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        let end_i = ee_interp.run_slice(201, u32::MAX, u32::MAX, &mut bus_interp, |_, _| 201);
+        let end_j = jit.run_slice(&mut ee_jit, 201, u32::MAX, u32::MAX, &mut bus_jit, |_, _| 201);
+        assert_eq!(end_j, end_i);
+        assert_eq!(ee_jit.gpr, ee_interp.gpr);
+        assert_eq!(ee_jit.hi, ee_interp.hi);
+        assert_eq!(ee_jit.lo, ee_interp.lo);
+        assert_eq!(ee_jit.cop1, ee_interp.cop1);
+        assert_eq!(
+            jit.stats().interp_steps,
+            0,
+            "all COP1/MMI ops should run in JIT without exiting"
+        );
     }
 
     #[test]

@@ -1116,7 +1116,7 @@ fn catch_up_vif_to(
         refresh_single_vif_signals(vif, vu, gif);
     }
     while vif.at < to {
-        if vif.next_event() >= to {
+        if !vif.can_step() {
             vif.catch_up(to);
             drain_vif_actions(vif, vu, gif, gs, to);
             break;

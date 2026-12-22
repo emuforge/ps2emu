@@ -89,7 +89,11 @@ impl Asm {
     /// Creates an empty reusable assembler buffer.
     #[must_use]
     pub fn new() -> Self {
-        Self { buf: Vec::with_capacity(4096), labels: Vec::with_capacity(64), fixups: Vec::with_capacity(64) }
+        Self {
+            buf: Vec::with_capacity(4096),
+            labels: Vec::with_capacity(64),
+            fixups: Vec::with_capacity(64),
+        }
     }
 
     /// Clears the buffer and label tables for the next block.
@@ -263,6 +267,12 @@ impl Asm {
         self.rex(false, 0, 0, r.hi());
         self.emit(0xFF);
         self.modrm_reg(2, r.lo());
+    }
+
+    pub fn call_mem(&mut self, base: Reg, disp: i32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0xFF);
+        self.modrm_mem(2, base, disp);
     }
 
     // --- Moves & immediates ---
@@ -511,6 +521,27 @@ impl Asm {
         self.modrm_reg(dst as u8, src as u8);
     }
 
+    pub fn psubd_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xFA);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn punpckldq_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x62);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn punpckhdq_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x6A);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
     // --- 64-bit & 32-bit ALU ---
 
     pub fn lea_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
@@ -573,6 +604,18 @@ impl Asm {
         self.modrm_reg(2, r.lo());
     }
 
+    pub fn neg_r32(&mut self, r: Reg) {
+        self.rex(false, 0, 0, r.hi());
+        self.emit(0xF7);
+        self.modrm_reg(3, r.lo());
+    }
+
+    pub fn or_rr32(&mut self, dst: Reg, src: Reg) {
+        self.rex(false, src.hi(), 0, dst.hi());
+        self.emit(0x09);
+        self.modrm_reg(src.lo(), dst.lo());
+    }
+
     pub fn alu_ri64(&mut self, op_ext: u8, dst: Reg, imm: i32) {
         self.rex(true, 0, 0, dst.hi());
         if let Ok(i8v) = i8::try_from(imm) {
@@ -613,6 +656,20 @@ impl Asm {
 
     pub fn and_ri32(&mut self, dst: Reg, imm: u32) {
         self.alu_ri32(4, dst, imm as i32);
+    }
+
+    pub fn or_ri32(&mut self, dst: Reg, imm: u32) {
+        self.alu_ri32(1, dst, imm as i32);
+    }
+
+    pub fn xor_ri32(&mut self, dst: Reg, imm: u32) {
+        self.alu_ri32(6, dst, imm as i32);
+    }
+
+    pub fn test_rr32(&mut self, a: Reg, b: Reg) {
+        self.rex(false, b.hi(), 0, a.hi());
+        self.emit(0x85);
+        self.modrm_reg(b.lo(), a.lo());
     }
 
     pub fn and_ri64(&mut self, dst: Reg, imm: i32) {

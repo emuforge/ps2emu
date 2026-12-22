@@ -303,19 +303,19 @@ const fn mul_unpacked(a: u32, b: u32) -> (bool, i32, u32) {
 
 /// Adds two PS2 single-precision floats and returns `(bits, overflow, underflow)`.
 #[must_use]
-pub(crate) const fn add_with_flags(a: u32, b: u32) -> (u32, bool, bool) {
+pub const fn add_with_flags(a: u32, b: u32) -> (u32, bool, bool) {
     add_unpacked(unpack(a), unpack(b))
 }
 
 /// Subtracts `b` from `a` and returns `(bits, overflow, underflow)`.
 #[must_use]
-pub(crate) const fn sub_with_flags(a: u32, b: u32) -> (u32, bool, bool) {
+pub const fn sub_with_flags(a: u32, b: u32) -> (u32, bool, bool) {
     add_with_flags(a, b ^ 0x8000_0000)
 }
 
 /// Multiplies two PS2 single-precision floats and returns `(bits, overflow, underflow)`.
 #[must_use]
-pub(crate) const fn mul_with_flags(a: u32, b: u32) -> (u32, bool, bool) {
+pub const fn mul_with_flags(a: u32, b: u32) -> (u32, bool, bool) {
     let (sign, exp, sig) = mul_unpacked(a, b);
     pack_with_flags(sign, exp, sig)
 }
@@ -324,7 +324,7 @@ pub(crate) const fn mul_with_flags(a: u32, b: u32) -> (u32, bool, bool) {
 /// returns `(bits, overflow, underflow)` (`ps2autotests` `97469ff`
 /// `cpu/ee_fpu/muldiv.elf`).
 #[must_use]
-pub(crate) const fn madd_with_flags(acc: u32, a: u32, b: u32) -> (u32, bool, bool) {
+pub const fn madd_with_flags(acc: u32, a: u32, b: u32) -> (u32, bool, bool) {
     add_unpacked(unpack(acc), mul_unpacked(a, b))
 }
 
@@ -332,7 +332,7 @@ pub(crate) const fn madd_with_flags(acc: u32, a: u32, b: u32) -> (u32, bool, boo
 /// returns `(bits, overflow, underflow)` (`ps2autotests` `97469ff`
 /// `cpu/ee_fpu/muldiv.elf`).
 #[must_use]
-pub(crate) const fn msub_with_flags(acc: u32, a: u32, b: u32) -> (u32, bool, bool) {
+pub const fn msub_with_flags(acc: u32, a: u32, b: u32) -> (u32, bool, bool) {
     let (sp, ep, mp) = mul_unpacked(a, b);
     add_unpacked(unpack(acc), (!sp, ep, mp))
 }
@@ -341,7 +341,7 @@ pub(crate) const fn msub_with_flags(acc: u32, a: u32, b: u32) -> (u32, bool, boo
 /// `(bits, invalid, div_zero)` (`ps2autotests` `97469ff`
 /// `cpu/ee_fpu/{fcr,muldiv}.elf`).
 #[must_use]
-pub(crate) const fn div_with_flags(a: u32, b: u32) -> (u32, bool, bool) {
+pub const fn div_with_flags(a: u32, b: u32) -> (u32, bool, bool) {
     let (sa, ea, ma) = unpack(a);
     let (sb, eb, mb) = unpack(b);
     let sign = sa ^ sb;
@@ -377,7 +377,7 @@ pub(crate) const fn div_with_flags(a: u32, b: u32) -> (u32, bool, bool) {
 /// `(bits, invalid, div_zero)`. Negative non-zero inputs set `invalid` and
 /// return `+sqrt(|a|)` (`ps2autotests` `97469ff` `cpu/ee_fpu/{fcr,sqrt}.elf`).
 #[must_use]
-pub(crate) const fn sqrt_with_flags(a: u32) -> (u32, bool, bool) {
+pub const fn sqrt_with_flags(a: u32) -> (u32, bool, bool) {
     let (sa, ea, ma) = unpack(a);
     if ma == 0 {
         return (0, false, false);
@@ -406,7 +406,7 @@ pub(crate) const fn sqrt_with_flags(a: u32) -> (u32, bool, bool) {
 /// multiplies `fs * inv` with truncation, preserving `sign(fs)` even when `ft`
 /// is negative or `-0.0`.
 #[must_use]
-pub(crate) const fn rsqrt_with_flags(fs: u32, ft: u32) -> (u32, bool, bool) {
+pub const fn rsqrt_with_flags(fs: u32, ft: u32) -> (u32, bool, bool) {
     let (sa, ea, ma) = unpack(fs);
     let (sb, _eb, mb) = unpack(ft);
     if mb == 0 {

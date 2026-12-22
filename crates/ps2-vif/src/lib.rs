@@ -443,7 +443,9 @@ impl Vif {
     }
 
     /// Returns whether the VIF can make progress on the next cycle.
-    fn can_step(&self) -> bool {
+    /// Returns `true` when the VIF can execute at least one cycle (non-empty FIFO and not stalled).
+    #[must_use]
+    pub fn can_step(&self) -> bool {
         if self.is_reverse_fdr() || (self.stat & stat::STALL_MASK) != 0 {
             return false;
         }
@@ -1142,7 +1144,14 @@ impl Vif {
 
 impl Timed for Vif {
     fn next_event(&self) -> Cycle {
-        if self.can_step() { self.at.saturating_add(1) } else { NEVER }
+        if self.can_step() {
+            // Batch up to 24 cycles per scheduler wakeup (matches `catch_up_vif_to`
+            // action-drain chunking) while remaining exact when fewer words remain.
+            let burst = (u64::from(self.fifo_len) * 2).clamp(1, 24);
+            self.at.saturating_add(burst)
+        } else {
+            NEVER
+        }
     }
 
     fn catch_up(&mut self, to: Cycle) {

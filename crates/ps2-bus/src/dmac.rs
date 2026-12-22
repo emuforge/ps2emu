@@ -636,6 +636,9 @@ pub fn next_event(dmac: &Dmac, channels: &[Channel; 10], at: Cycle) -> Cycle {
                 1
             }
         }
+        EeChannel::Vif1 | EeChannel::Gif if !state.tte_pending && state.qwc > 0 => {
+            u64::from(state.qwc).min(16)
+        }
         _ => 1,
     };
     Domain::BUS.ee_at(bus_now.saturating_add(bus_ticks))
@@ -1237,7 +1240,12 @@ fn read_ram_qword(ram: &[u8], addr: u32) -> Qword {
 }
 
 /// Writes a 16-byte aligned quadword to main RAM (wrapping within 32 MB).
-fn write_ram_qword(ram: &mut [u8], dirty_pages: &mut crate::DmaDirtyPages, addr: u32, value: Qword) {
+fn write_ram_qword(
+    ram: &mut [u8],
+    dirty_pages: &mut crate::DmaDirtyPages,
+    addr: u32,
+    value: Qword,
+) {
     if ram.len() < 16 {
         return;
     }
