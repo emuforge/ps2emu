@@ -1,0 +1,1397 @@
+//! Vulkan 1.1 hardware PlayStation 2 Graphics Synthesizer backend implementing
+//! [`ps2_gs::GsBackend`].
+//!
+//! Features:
+//! - Hardware graphics rasterizer at configurable `1x..=8x` internal resolution
+//!   over `R8G8B8A8_UNORM` color render targets and `D32_SFLOAT` reversed-Z depth
+//!   buffers, with dynamic scissor and hardware alpha blending.
+//! - Direct fragment-shader sampling from canonical swizzled 4 MiB VRAM across
+//!   all PS2 pixel storage modes (`PSMCT32/24/16/16S`, `PSMT8/4/8H/4HL/4HH`) with
+//!   CLUT cache, `CLAMP`, `TEXA`, `TFX` color functions, fog, and alpha test.
+//! - Hardware `dFdx`/`dFdy` anisotropic texture filtering (`1x..=16x`) and
+//!   selectable texture filtering (`Native`, `Bilinear`, `Nearest`).
+//! - Automatic bidirectional VRAM/RT sync for Render-to-Texture (RTT) and
+//!   `TRXDIR = 1` Local->Host readbacks.
+//! - GPU compute deinterlacing (`Bob`, `Blend`, `Weave`) and optional FXAA
+//!   anti-aliasing post-process.
+#![deny(unsafe_code)]
+
+mod shaders;
+mod vulkan;
+
+use core::any::Any;
+use std::collections::HashMap;
+
+use ash::vk;
+use ps2_gs::backend::{GsBackend, GsDeinterlaceMode, GsDrawPrim, GsRenderConfig, GsTextureFilter};
+use ps2_gs::crtc::DisplayCircuit;
+use ps2_gs::regs::{PrimType, TestConfig, Tex0Config, Vertex};
+use ps2_gs::texture::{ClampConfig, ClutCache};
+use ps2_gs::vram::{Psm, VRAM_LEN};
+
+use crate::vulkan::{
+    Buffer, BufferMem, ComputePipeline, GraphicsPipelines, Image2D, PipelineKey, VkContext,
+};
+pub use crate::vulkan::{DeviceInfo, DeviceKind, enumerate_devices};
+
+/// Default render target height in 1x GS pixels (covers NTSC 448 and PAL 512).
+const RT_HEIGHT_1X: u32 = 512;
+/// Initial vertex buffer capacity (65,536 vertices = 3 MiB).
+const INITIAL_VTX_CAP: usize = 65_536;
+/// Initial draw metadata buffer capacity (16,384 primitives = 512 KiB).
+const INITIAL_META_CAP: usize = 16_384;
+/// Initial CLUT snapshot pool capacity (256 slots x 512 words = 512 KiB).
+const INITIAL_CLUT_SLOTS: usize = 256;
+/// Stride of one packed vertex in bytes (`pos_z_fog(16) + rgba(16) + stq(12) + meta_idx(4)`).
+const VTX_BYTES: usize = 48;
+/// Stride of one packed `DrawMeta` in bytes (8 x `u32`).
+const META_BYTES: usize = 32;
+/// Words per CLUT snapshot slot (512 RGBA8888 entries).
+const CLUT_SLOT_WORDS: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RtKey {
+    fbp_pages: u32,
+    fbw_blocks: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ZbKey {
+    zbp_pages: u32,
+    fbw_blocks: u32,
+}
+
+struct ColorRt {
+    image: Image2D,
+    width_1x: u32,
+    height_1x: u32,
+    psm: Psm,
+    /// True when GPU draws modified this RT since last downsample to `vram_ssbo`.
+    dirty_in_vram: bool,
+    /// True when this RT has been rendered to by GPU (eligible for upscaled display).
+    has_gpu_draws: bool,
+}
+
+struct DepthRt {
+    image: Image2D,
+}
+
+#[derive(Clone, Copy)]
+struct DrawRun {
+    rt_key: RtKey,
+    zb_key: ZbKey,
+    fb_psm: Psm,
+    key: PipelineKey,
+    scissor_1x: [i32; 4],
+    blend_fix: f32,
+    first_vertex: u32,
+    vertex_count: u32,
+}
+
+/// Hardware Vulkan 1.1 Graphics Synthesizer backend.
+pub struct VulkanGsBackend {
+    ctx: VkContext,
+    config: GsRenderConfig,
+    gfx: GraphicsPipelines,
+    cp_vram_blit: ComputePipeline,
+    cp_deinterlace: ComputePipeline,
+    cp_fxaa: ComputePipeline,
+
+    // Persistent GPU storage buffers.
+    vram_buf: Buffer,
+    vram_stage: Buffer,
+    vram_readback: Buffer,
+    vtx_buf: Buffer,
+    meta_buf: Buffer,
+    clut_buf: Buffer,
+    out_buf_a: Buffer,
+    out_buf_b: Buffer,
+    out_readback: Buffer,
+    out_buf_pixels: usize,
+
+    // Reusable descriptor sets.
+    ds_gfx: vk::DescriptorSet,
+    ds_blit: vk::DescriptorSet,
+    ds_deint: vk::DescriptorSet,
+    ds_fxaa: vk::DescriptorSet,
+
+    // Cached upscaled render targets, depth targets, and framebuffers.
+    color_rts: HashMap<RtKey, ColorRt>,
+    depth_rts: HashMap<ZbKey, DepthRt>,
+    framebuffers: HashMap<(RtKey, ZbKey), vk::Framebuffer>,
+    dummy_rt: Image2D,
+
+    // CPU-side staging queues flushed before RTT, readback, or display present.
+    vtx_staging: Vec<u8>,
+    meta_staging: Vec<u8>,
+    clut_staging: Vec<u32>,
+    clut_hashes: Vec<u64>,
+    runs: Vec<DrawRun>,
+    /// 512-bit dirty page mask (each bit = one 8 KiB GS VRAM page to upload).
+    dirty_vram_pages: [u64; 8],
+    /// 512-bit mask of VRAM pages referenced by queued draws in `self.runs`.
+    sampled_vram_pages: [u64; 8],
+    cpu_vram_shadow: Vec<u8>,
+    active_scale: u32,
+    /// Total GPU flushes executed (useful for diagnostics/benchmarks).
+    pub flush_count: u64,
+    /// Total hardware vertices rasterized.
+    pub total_vertices: u64,
+}
+
+impl VulkanGsBackend {
+    /// Initializes a headless Vulkan 1.1 GS backend with `config`.
+    ///
+    /// # Errors
+    /// Returns an error if no Vulkan 1.1+ graphics+compute device is available
+    /// or resource creation fails.
+    pub fn new(config: GsRenderConfig) -> Result<Self, String> {
+        Self::new_on_device(None, config)
+    }
+
+    /// Initializes a headless Vulkan 1.1 GS backend on an optional specific device index.
+    ///
+    /// # Errors
+    /// Returns an error if Vulkan initialization or pipeline creation fails.
+    pub fn new_on_device(
+        preferred_device: Option<usize>,
+        mut config: GsRenderConfig,
+    ) -> Result<Self, String> {
+        config.render_scale = config.render_scale.clamp(1, 8);
+        config.anisotropy = config.anisotropy.clamp(1, 16);
+
+        let ctx = VkContext::new(preferred_device)?;
+        let gfx = ctx.create_graphics_pipelines(shaders::RASTER_VERT, shaders::RASTER_FRAG)?;
+        let cp_vram_blit = ctx.create_compute_pipeline(
+            shaders::VRAM_BLIT_COMP,
+            &[vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorType::STORAGE_IMAGE],
+            32,
+        )?;
+        let cp_deinterlace = ctx.create_compute_pipeline(
+            shaders::DEINTERLACE_COMP,
+            &[
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_IMAGE,
+                vk::DescriptorType::STORAGE_BUFFER,
+            ],
+            52,
+        )?;
+        let cp_fxaa = ctx.create_compute_pipeline(
+            shaders::FXAA_COMP,
+            &[vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorType::STORAGE_BUFFER],
+            16,
+        )?;
+
+        let vram_buf = ctx.create_buffer(
+            VRAM_LEN as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferMem::DeviceLocal,
+        )?;
+        let vram_stage = ctx.create_buffer(
+            VRAM_LEN as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferMem::HostUpload,
+        )?;
+        let vram_readback = ctx.create_buffer(
+            VRAM_LEN as u64,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            BufferMem::HostReadback,
+        )?;
+        let vtx_buf = ctx.create_buffer(
+            (INITIAL_VTX_CAP * VTX_BYTES) as u64,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+            BufferMem::HostUpload,
+        )?;
+        let meta_buf = ctx.create_buffer(
+            (INITIAL_META_CAP * META_BYTES) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            BufferMem::HostUpload,
+        )?;
+        let clut_buf = ctx.create_buffer(
+            (INITIAL_CLUT_SLOTS * CLUT_SLOT_WORDS * 4) as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            BufferMem::HostUpload,
+        )?;
+
+        let init_pixels = (640 * config.render_scale * 512 * config.render_scale) as usize;
+        let out_bytes = (init_pixels * 4) as u64;
+        let out_buf_a = ctx.create_buffer(
+            out_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferMem::DeviceLocal,
+        )?;
+        let out_buf_b = ctx.create_buffer(
+            out_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferMem::DeviceLocal,
+        )?;
+        let out_readback = ctx.create_buffer(
+            out_bytes,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            BufferMem::HostReadback,
+        )?;
+
+        let dummy_rt = ctx.create_image_2d(
+            16,
+            16,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+
+        let ds_gfx = ctx.alloc_descriptor_set(gfx.set_layout)?;
+        ctx.write_desc_ssbo(ds_gfx, 0, &vram_buf);
+        ctx.write_desc_ssbo(ds_gfx, 1, &clut_buf);
+        ctx.write_desc_ssbo(ds_gfx, 2, &meta_buf);
+
+        let ds_blit = ctx.alloc_descriptor_set(cp_vram_blit.set_layout)?;
+        ctx.write_desc_ssbo(ds_blit, 0, &vram_buf);
+        ctx.write_desc_storage_image(ds_blit, 1, &dummy_rt);
+
+        let ds_deint = ctx.alloc_descriptor_set(cp_deinterlace.set_layout)?;
+        ctx.write_desc_ssbo(ds_deint, 0, &vram_buf);
+        ctx.write_desc_storage_image(ds_deint, 1, &dummy_rt);
+        ctx.write_desc_ssbo(ds_deint, 2, &out_buf_a);
+
+        let ds_fxaa = ctx.alloc_descriptor_set(cp_fxaa.set_layout)?;
+        ctx.write_desc_ssbo(ds_fxaa, 0, &out_buf_a);
+        ctx.write_desc_ssbo(ds_fxaa, 1, &out_buf_b);
+
+        let mut backend = Self {
+            ctx,
+            config,
+            gfx,
+            cp_vram_blit,
+            cp_deinterlace,
+            cp_fxaa,
+            vram_buf,
+            vram_stage,
+            vram_readback,
+            vtx_buf,
+            meta_buf,
+            clut_buf,
+            out_buf_a,
+            out_buf_b,
+            out_readback,
+            out_buf_pixels: init_pixels,
+            ds_gfx,
+            ds_blit,
+            ds_deint,
+            ds_fxaa,
+            color_rts: HashMap::new(),
+            depth_rts: HashMap::new(),
+            framebuffers: HashMap::new(),
+            dummy_rt,
+            vtx_staging: Vec::with_capacity(INITIAL_VTX_CAP * VTX_BYTES),
+            meta_staging: Vec::with_capacity(INITIAL_META_CAP * META_BYTES),
+            clut_staging: Vec::with_capacity(32 * CLUT_SLOT_WORDS),
+            clut_hashes: Vec::with_capacity(32),
+            runs: Vec::with_capacity(1024),
+            dirty_vram_pages: [u64::MAX; 8],
+            sampled_vram_pages: [0; 8],
+            cpu_vram_shadow: vec![0u8; VRAM_LEN],
+            active_scale: config.render_scale,
+            flush_count: 0,
+            total_vertices: 0,
+        };
+        // Transition dummy_rt once to GENERAL layout.
+        backend.ctx.begin_cmd()?;
+        backend.ctx.cmd_clear_color_image(&mut backend.dummy_rt);
+        backend.ctx.cmd_transition_image(&mut backend.dummy_rt, vk::ImageLayout::GENERAL);
+        backend.ctx.submit_and_wait()?;
+        Ok(backend)
+    }
+
+    /// Returns the active Vulkan adapter name.
+    #[must_use]
+    pub fn device_name(&self) -> &str {
+        &self.ctx.device_name
+    }
+
+    /// Returns the active Vulkan adapter kind.
+    #[must_use]
+    pub fn device_kind(&self) -> DeviceKind {
+        self.ctx.device_kind
+    }
+
+    fn destroy_all_rts(&mut self) {
+        self.ctx.wait_idle();
+        for (_, fb) in self.framebuffers.drain() {
+            self.ctx.destroy_framebuffer(fb);
+        }
+        for (_, rt) in self.color_rts.drain() {
+            self.ctx.destroy_image_2d(rt.image);
+        }
+        for (_, zb) in self.depth_rts.drain() {
+            self.ctx.destroy_image_2d(zb.image);
+        }
+    }
+
+    fn ensure_out_buffers(&mut self, pixels: usize) -> Result<(), String> {
+        if pixels <= self.out_buf_pixels {
+            return Ok(());
+        }
+        self.ctx.wait_idle();
+        let bytes = (pixels * 4) as u64;
+        let new_a = self.ctx.create_buffer(
+            bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferMem::DeviceLocal,
+        )?;
+        let new_b = self.ctx.create_buffer(
+            bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferMem::DeviceLocal,
+        )?;
+        let new_rb = self.ctx.create_buffer(
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            BufferMem::HostReadback,
+        )?;
+        let old_a = std::mem::replace(&mut self.out_buf_a, new_a);
+        let old_b = std::mem::replace(&mut self.out_buf_b, new_b);
+        let old_rb = std::mem::replace(&mut self.out_readback, new_rb);
+        self.ctx.destroy_buffer(old_a);
+        self.ctx.destroy_buffer(old_b);
+        self.ctx.destroy_buffer(old_rb);
+        self.out_buf_pixels = pixels;
+        self.ctx.write_desc_ssbo(self.ds_deint, 2, &self.out_buf_a);
+        self.ctx.write_desc_ssbo(self.ds_fxaa, 0, &self.out_buf_a);
+        self.ctx.write_desc_ssbo(self.ds_fxaa, 1, &self.out_buf_b);
+        Ok(())
+    }
+
+    fn ensure_staging_gpu_buffers(&mut self) -> Result<(), String> {
+        if self.vtx_staging.len() as u64 > self.vtx_buf.size {
+            self.ctx.wait_idle();
+            let cap = (self.vtx_staging.len() as u64).next_power_of_two();
+            let nb = self.ctx.create_buffer(
+                cap,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                BufferMem::HostUpload,
+            )?;
+            let old = std::mem::replace(&mut self.vtx_buf, nb);
+            self.ctx.destroy_buffer(old);
+        }
+        if self.meta_staging.len() as u64 > self.meta_buf.size {
+            self.ctx.wait_idle();
+            let cap = (self.meta_staging.len() as u64).next_power_of_two();
+            let nb = self.ctx.create_buffer(
+                cap,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                BufferMem::HostUpload,
+            )?;
+            let old = std::mem::replace(&mut self.meta_buf, nb);
+            self.ctx.destroy_buffer(old);
+            self.ctx.write_desc_ssbo(self.ds_gfx, 2, &self.meta_buf);
+        }
+        let clut_bytes = (self.clut_staging.len() * 4) as u64;
+        if clut_bytes > self.clut_buf.size {
+            self.ctx.wait_idle();
+            let cap = clut_bytes.next_power_of_two();
+            let nb = self.ctx.create_buffer(
+                cap,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                BufferMem::HostUpload,
+            )?;
+            let old = std::mem::replace(&mut self.clut_buf, nb);
+            self.ctx.destroy_buffer(old);
+            self.ctx.write_desc_ssbo(self.ds_gfx, 1, &self.clut_buf);
+        }
+        Ok(())
+    }
+
+    fn ensure_rt_and_depth(
+        &mut self,
+        rt_key: RtKey,
+        zb_key: ZbKey,
+        fb_psm: Psm,
+    ) -> Result<vk::Framebuffer, String> {
+        let scale = self.active_scale;
+        let width_1x = (rt_key.fbw_blocks.max(1) * 64).min(1024);
+        let height_1x = RT_HEIGHT_1X;
+        let w_px = width_1x * scale;
+        let h_px = height_1x * scale;
+
+        if !self.color_rts.contains_key(&rt_key) {
+            let img = self.ctx.create_image_2d(
+                w_px,
+                h_px,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::STORAGE
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC,
+                vk::ImageAspectFlags::COLOR,
+            )?;
+            self.color_rts.insert(
+                rt_key,
+                ColorRt {
+                    image: img,
+                    width_1x,
+                    height_1x,
+                    psm: fb_psm,
+                    dirty_in_vram: false,
+                    has_gpu_draws: false,
+                },
+            );
+        }
+        if !self.depth_rts.contains_key(&zb_key) {
+            let img = self.ctx.create_image_2d(
+                w_px,
+                h_px,
+                vk::Format::D32_SFLOAT,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageAspectFlags::DEPTH,
+            )?;
+            self.depth_rts.insert(zb_key, DepthRt { image: img });
+        }
+
+        if let Some(&fb) = self.framebuffers.get(&(rt_key, zb_key)) {
+            return Ok(fb);
+        }
+        let color_view = self.color_rts[&rt_key].image.view;
+        let depth_view = self.depth_rts[&zb_key].image.view;
+        let fb = self.ctx.create_framebuffer(
+            self.gfx.render_pass,
+            color_view,
+            depth_view,
+            w_px,
+            h_px,
+        )?;
+        self.framebuffers.insert((rt_key, zb_key), fb);
+        Ok(fb)
+    }
+
+    fn alloc_clut_slot(&mut self, clut: &ClutCache) -> u32 {
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        for &w in &clut.entries {
+            h = (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        for &w in &clut.entries_hi {
+            h = (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        for (idx, &existing) in self.clut_hashes.iter().enumerate() {
+            if existing == h {
+                let base = idx * CLUT_SLOT_WORDS;
+                if self.clut_staging[base..base + 256] == clut.entries
+                    && self.clut_staging[base + 256..base + 512] == clut.entries_hi
+                {
+                    return idx as u32;
+                }
+            }
+        }
+        let slot = self.clut_hashes.len() as u32;
+        self.clut_hashes.push(h);
+        self.clut_staging.extend_from_slice(&clut.entries);
+        self.clut_staging.extend_from_slice(&clut.entries_hi);
+        slot
+    }
+
+    /// Checks whether a texture starting at `tbp0_blocks` overlaps any dirty GPU RT.
+    fn find_overlapping_dirty_rt(&self, tbp0_blocks: u32, current_rt: RtKey) -> Option<RtKey> {
+        let t_page = tbp0_blocks / 32;
+        for (&rk, rt) in &self.color_rts {
+            if rk == current_rt || !rt.dirty_in_vram {
+                continue;
+            }
+            let pages_w = rk.fbw_blocks.max(1);
+            let pages_h = match rt.psm {
+                Psm::Ct16 | Psm::Ct16S => rt.height_1x.div_ceil(64),
+                _ => rt.height_1x.div_ceil(32),
+            };
+            let rt_end = rk.fbp_pages.saturating_add(pages_w * pages_h);
+            if t_page >= rk.fbp_pages && t_page < rt_end {
+                return Some(rk);
+            }
+        }
+        None
+    }
+
+    fn sync_rt_to_vram_gpu(&mut self, rt_key: RtKey) -> Result<(), String> {
+        let Some(rt) = self.color_rts.get(&rt_key) else {
+            return Ok(());
+        };
+        if !rt.dirty_in_vram {
+            return Ok(());
+        }
+        let width_1x = rt.width_1x;
+        let height_1x = rt.height_1x;
+        let psm = rt.psm as u32;
+        let scale = self.active_scale;
+
+        self.ctx.write_desc_storage_image(self.ds_blit, 1, &rt.image);
+        self.ctx.begin_cmd()?;
+        if let Some(rt_mut) = self.color_rts.get_mut(&rt_key) {
+            self.ctx.cmd_transition_image(&mut rt_mut.image, vk::ImageLayout::GENERAL);
+        }
+        let push = pack_u32s(&[
+            1, // mode 1: RT -> 1x VRAM
+            rt_key.fbp_pages * 32,
+            rt_key.fbw_blocks.max(1),
+            psm,
+            width_1x,
+            height_1x,
+            scale,
+            0,
+        ]);
+        self.ctx.cmd_dispatch_compute(
+            &self.cp_vram_blit,
+            self.ds_blit,
+            &push,
+            width_1x.div_ceil(16),
+            height_1x.div_ceil(16),
+        );
+        self.ctx.cmd_full_barrier();
+        self.ctx.submit_and_wait()?;
+        if let Some(rt_mut) = self.color_rts.get_mut(&rt_key) {
+            rt_mut.dirty_in_vram = false;
+        }
+        Ok(())
+    }
+
+    fn flush_draws(&mut self) -> Result<(), String> {
+        let any_vram_dirty = self.dirty_vram_pages.iter().any(|&w| w != 0);
+        if self.runs.is_empty() && !any_vram_dirty {
+            return Ok(());
+        }
+        self.ensure_staging_gpu_buffers()?;
+
+        // Upload staged vertices, metadata, CLUTs, and only dirty 8 KiB VRAM page ranges.
+        if !self.vtx_staging.is_empty()
+            && let Some(dst) = self.vtx_buf.as_mut_slice()
+        {
+            dst[..self.vtx_staging.len()].copy_from_slice(&self.vtx_staging);
+        }
+        if !self.meta_staging.is_empty()
+            && let Some(dst) = self.meta_buf.as_mut_slice()
+        {
+            dst[..self.meta_staging.len()].copy_from_slice(&self.meta_staging);
+        }
+        if !self.clut_staging.is_empty()
+            && let Some(dst) = self.clut_buf.as_mut_slice()
+        {
+            for (i, &w) in self.clut_staging.iter().enumerate() {
+                dst[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        let mut copy_regions: Vec<vk::BufferCopy> = Vec::new();
+        if any_vram_dirty && let Some(dst) = self.vram_stage.as_mut_slice() {
+            let mut page = 0usize;
+            while page < 512 {
+                if (self.dirty_vram_pages[page >> 6] & (1u64 << (page & 63))) == 0 {
+                    page += 1;
+                    continue;
+                }
+                let start = page;
+                while page < 512 && (self.dirty_vram_pages[page >> 6] & (1u64 << (page & 63))) != 0
+                {
+                    page += 1;
+                }
+                let off = start * 8192;
+                let len = (page - start) * 8192;
+                dst[off..off + len].copy_from_slice(&self.cpu_vram_shadow[off..off + len]);
+                copy_regions.push(vk::BufferCopy {
+                    src_offset: off as u64,
+                    dst_offset: off as u64,
+                    size: len as u64,
+                });
+            }
+            self.dirty_vram_pages = [0; 8];
+        }
+
+        // Pre-create all needed RTs, framebuffers, and pipelines before recording.
+        let run_count = self.runs.len();
+        let mut run_fbs = Vec::with_capacity(run_count);
+        let mut run_pipes = Vec::with_capacity(run_count);
+        for i in 0..run_count {
+            let run = self.runs[i];
+            let fb = self.ensure_rt_and_depth(run.rt_key, run.zb_key, run.fb_psm)?;
+            let pipe = self.ctx.get_or_create_gfx_pipeline(&mut self.gfx, run.key)?;
+            run_fbs.push(fb);
+            run_pipes.push(pipe);
+        }
+
+        self.ctx.begin_cmd()?;
+
+        // Copy only dirty 8 KiB VRAM page ranges to GPU `vram_buf`.
+        if !copy_regions.is_empty() {
+            self.ctx.cmd_copy_buffer_regions(&self.vram_stage, &self.vram_buf, &copy_regions);
+            self.ctx.cmd_full_barrier();
+        }
+
+        // Initialize any freshly created UNDEFINED RTs / depth targets once.
+        for rt in self.color_rts.values_mut() {
+            if rt.image.layout == vk::ImageLayout::UNDEFINED {
+                self.ctx.cmd_clear_color_image(&mut rt.image);
+            }
+        }
+        for zb in self.depth_rts.values_mut() {
+            if zb.image.layout == vk::ImageLayout::UNDEFINED {
+                self.ctx.cmd_clear_depth_image(&mut zb.image);
+            }
+        }
+
+        // Group consecutive runs targeting the same (RT, ZB) into one render pass!
+        let scale = self.active_scale;
+        let mut idx = 0usize;
+        while idx < run_count {
+            let rt_key = self.runs[idx].rt_key;
+            let zb_key = self.runs[idx].zb_key;
+            let fb = run_fbs[idx];
+
+            let (w_1x, h_1x) = {
+                let rt = self.color_rts.get_mut(&rt_key).unwrap();
+                self.ctx
+                    .cmd_transition_image(&mut rt.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                rt.dirty_in_vram = true;
+                rt.has_gpu_draws = true;
+                rt.psm = self.runs[idx].fb_psm;
+                (rt.width_1x, rt.height_1x)
+            };
+            {
+                let zb = self.depth_rts.get_mut(&zb_key).unwrap();
+                self.ctx.cmd_transition_image(
+                    &mut zb.image,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                );
+            }
+
+            let mut push_vert = [0u8; 16];
+            push_vert[0..4].copy_from_slice(&(2.0f32 / w_1x as f32).to_le_bytes());
+            push_vert[4..8].copy_from_slice(&(2.0f32 / h_1x as f32).to_le_bytes());
+            push_vert[8..12].copy_from_slice(&scale.to_le_bytes());
+            self.ctx.cmd_begin_render_pass(
+                &self.gfx,
+                fb,
+                w_1x * scale,
+                h_1x * scale,
+                self.ds_gfx,
+                &self.vtx_buf,
+                &push_vert,
+            );
+
+            while idx < run_count
+                && self.runs[idx].rt_key == rt_key
+                && self.runs[idx].zb_key == zb_key
+            {
+                let run = self.runs[idx];
+                let sx0 = (run.scissor_1x[0].max(0) as u32 * scale).min(w_1x * scale);
+                let sy0 = (run.scissor_1x[1].max(0) as u32 * scale).min(h_1x * scale);
+                let sx1 = ((run.scissor_1x[2] + 1).max(0) as u32 * scale).min(w_1x * scale);
+                let sy1 = ((run.scissor_1x[3] + 1).max(0) as u32 * scale).min(h_1x * scale);
+                let scissor = vk::Rect2D {
+                    offset: vk::Offset2D { x: sx0 as i32, y: sy0 as i32 },
+                    extent: vk::Extent2D {
+                        width: sx1.saturating_sub(sx0),
+                        height: sy1.saturating_sub(sy0),
+                    },
+                };
+                if scissor.extent.width > 0 && scissor.extent.height > 0 {
+                    let c = run.blend_fix;
+                    self.ctx.cmd_draw_run(
+                        run_pipes[idx],
+                        scissor,
+                        [c, c, c, c],
+                        run.first_vertex,
+                        run.vertex_count,
+                    );
+                }
+                self.total_vertices += u64::from(run.vertex_count);
+                idx += 1;
+            }
+            self.ctx.cmd_end_render_pass();
+            self.ctx.cmd_full_barrier();
+        }
+
+        self.ctx.submit_and_wait()?;
+        self.vtx_staging.clear();
+        self.meta_staging.clear();
+        self.clut_staging.clear();
+        self.clut_hashes.clear();
+        self.runs.clear();
+        self.sampled_vram_pages = [0; 8];
+        self.flush_count += 1;
+        Ok(())
+    }
+}
+
+impl GsBackend for VulkanGsBackend {
+    fn set_config(&mut self, mut config: GsRenderConfig) {
+        config.render_scale = config.render_scale.clamp(1, 8);
+        config.anisotropy = config.anisotropy.clamp(1, 16);
+        let scale_changed = config.render_scale != self.active_scale;
+        self.config = config;
+        if scale_changed {
+            let _ = self.flush_draws();
+            self.destroy_all_rts();
+            self.active_scale = config.render_scale;
+            self.dirty_vram_pages = [u64::MAX; 8];
+        }
+    }
+
+    fn config(&self) -> GsRenderConfig {
+        self.config
+    }
+
+    fn on_vram_write(&mut self, vram: &[u8]) {
+        if vram.len() < VRAM_LEN {
+            return;
+        }
+        // Diff 512 x 8 KiB pages against shadow; only flush queued draws if
+        // the new upload overwrites a page already sampled by queued draws!
+        let mut changed = [0u64; 8];
+        let mut overlaps_queued = false;
+        for page in 0..512usize {
+            let off = page * 8192;
+            if vram[off..off + 8192] != self.cpu_vram_shadow[off..off + 8192] {
+                let bit = 1u64 << (page & 63);
+                changed[page >> 6] |= bit;
+                if (self.sampled_vram_pages[page >> 6] & bit) != 0 {
+                    overlaps_queued = true;
+                }
+            }
+        }
+        if overlaps_queued && !self.runs.is_empty() {
+            let _ = self.flush_draws();
+        }
+        for page in 0..512usize {
+            let bit = 1u64 << (page & 63);
+            if (changed[page >> 6] & bit) != 0 {
+                let off = page * 8192;
+                self.cpu_vram_shadow[off..off + 8192].copy_from_slice(&vram[off..off + 8192]);
+                self.dirty_vram_pages[page >> 6] |= bit;
+            }
+        }
+    }
+
+    fn on_draw(&mut self, prim: &GsDrawPrim, _vram: &[u8], clut: &ClutCache) -> bool {
+        let fb_psm = prim.ctx.frame_psm();
+        let fbp_pages = (prim.ctx.frame & 0x1FF) as u32;
+        let fbw_blocks = prim.ctx.frame_width_blocks().max(1);
+        let zbp_pages = (prim.ctx.zbuf & 0x1FF) as u32;
+        let zpsm = prim.ctx.zbuf_psm();
+        let rt_key = RtKey { fbp_pages, fbw_blocks };
+        let zb_key = ZbKey { zbp_pages, fbw_blocks };
+
+        // If this textured draw samples another RT that has dirty GPU draws,
+        // flush & downsample that RT into `vram_buf` (automatic RTT!).
+        let tex0 = Tex0Config::from_u64(prim.ctx.tex0);
+        if prim.attrs.textured {
+            if let Some(rtt_key) = self.find_overlapping_dirty_rt(tex0.tbp0, rt_key) {
+                let _ = self.flush_draws();
+                let _ = self.sync_rt_to_vram_gpu(rtt_key);
+            }
+            // Record sampled VRAM pages so a later overlapping CPU upload triggers a flush.
+            let start_page = ((tex0.tbp0 / 32) as usize) & 511;
+            let (pw, ph) = tex0.psm.page_dims();
+            let pages_w = tex0.width.div_ceil(pw.max(1)).max(1) as usize;
+            let pages_h = tex0.height.div_ceil(ph.max(1)).max(1) as usize;
+            let span = (pages_w * pages_h).min(64);
+            for d in 0..span {
+                let p = (start_page + d) & 511;
+                self.sampled_vram_pages[p >> 6] |= 1u64 << (p & 63);
+            }
+        }
+
+        let (sx0, sy0, sx1, sy1) = prim.ctx.scissor_rect();
+        if sx0 > sx1 || sy0 > sy1 {
+            return true;
+        }
+
+        let test = TestConfig::from_u64(prim.ctx.test);
+        // Handle Z-test and Z-write settings.
+        let (ztst, z_write_test) = if !test.zte { (1u8, false) } else { (test.ztst.min(3), true) };
+        let depth_write = z_write_test && !prim.ctx.zbuf_masked() && !(test.ate && test.afail == 1);
+
+        // Compute color write mask from `FRAME.FBMSK` and `TEST.AFAIL`.
+        let fb_mask = prim.ctx.frame_mask();
+        let mut color_mask = 0u8;
+        if (fb_mask & 0x0000_00FF) != 0x0000_00FF {
+            color_mask |= 1;
+        }
+        if (fb_mask & 0x0000_FF00) != 0x0000_FF00 {
+            color_mask |= 2;
+        }
+        if (fb_mask & 0x00FF_0000) != 0x00FF_0000 {
+            color_mask |= 4;
+        }
+        if (fb_mask & 0xFF00_0000) != 0xFF00_0000 {
+            color_mask |= 8;
+        }
+        if test.ate && test.afail == 2 && test.atst == 0 {
+            color_mask = 0; // ZB_ONLY on NEVER alpha test
+        }
+
+        // Decode PS2 ALPHA blending equation `((A - B) * C) >> 7 + D`.
+        let (alpha_a, alpha_b, alpha_c, alpha_d, alpha_fix) = prim.ctx.alpha_params();
+        let (blend_kind, alpha_scale_src, blend_fix) = if !prim.attrs.alpha_blend {
+            (0u8, false, 1.0f32)
+        } else {
+            let fix_f = (f32::from(alpha_fix) / 128.0).clamp(0.0, 1.0);
+            match (alpha_a, alpha_b, alpha_c, alpha_d) {
+                (0, 1, 0, 1) => (1, true, 1.0),
+                (0, 2, 0, 1) => (2, true, 1.0),
+                (2, 0, 0, 1) => (3, true, 1.0),
+                (0, 1, 2, 1) => (4, false, fix_f),
+                (0, 2, 2, 1) => (5, false, fix_f),
+                (0, 1, 1, 1) => (6, false, 1.0),
+                (0, 2, 2, 2) if alpha_fix >= 0x80 => (0, false, 1.0),
+                (_, _, 2, 1) => (4, false, fix_f),
+                (_, _, 1, 1) => (6, false, 1.0),
+                _ => (1, true, 1.0),
+            }
+        };
+
+        // Determine texture filtering mode (respecting `GsTextureFilter`).
+        let native_bilinear = ((prim.ctx.tex1 >> 5) & 1) != 0 || ((prim.ctx.tex1 >> 6) & 7) >= 1;
+        let bilinear = match self.config.texture_filter {
+            GsTextureFilter::Native => native_bilinear,
+            GsTextureFilter::Bilinear => true,
+            GsTextureFilter::Nearest => false,
+        };
+        let aniso = if bilinear && !prim.attrs.use_uv { self.config.anisotropy } else { 1 };
+
+        // Allocate CLUT snapshot slot if this draw uses an indexed texture.
+        let clut_slot = if prim.attrs.textured && tex0.psm.is_indexed() {
+            self.alloc_clut_slot(clut)
+        } else {
+            0
+        };
+        let is_16bit_clut = matches!(tex0.cpsm, Psm::Ct16 | Psm::Ct16S);
+        let csa_off = if tex0.csm2 {
+            0u32
+        } else {
+            let csa = if is_16bit_clut { u32::from(tex0.csa) } else { u32::from(tex0.csa & 0x0F) };
+            csa * 16
+        };
+
+        let clamp = ClampConfig::from_u64(prim.ctx.clamp);
+        let ta0 = (prim.texa & 0xFF) as u32;
+        let ta1 = ((prim.texa >> 32) & 0xFF) as u32;
+        let aem = ((prim.texa >> 15) & 1) as u32;
+
+        let meta_idx = (self.meta_staging.len() / META_BYTES) as u32;
+        let w0 = (tex0.tbp0 & 0x3FFF)
+            | ((tex0.tbw & 0x3F) << 14)
+            | (((tex0.psm as u32) & 0x3F) << 21)
+            | (u32::from(tex0.tcc_rgba) << 27)
+            | ((u32::from(tex0.tfx) & 3) << 28)
+            | (u32::from(prim.attrs.use_uv) << 30)
+            | (u32::from(prim.attrs.textured) << 31);
+        let w1 = (tex0.width & 0xFFFF) | ((tex0.height & 0xFFFF) << 16);
+        let w2 = u32::from(clamp.wms & 3)
+            | (u32::from(clamp.wmt & 3) << 2)
+            | ((clamp.minu & 0x3FF) << 4)
+            | ((clamp.maxu & 0x3FF) << 14)
+            | (u32::from(bilinear) << 24)
+            | ((aniso & 31) << 26)
+            | (((prim.ctx.fba & 1) as u32) << 31);
+        let w3 = (clamp.minv & 0x3FF)
+            | ((clamp.maxv & 0x3FF) << 10)
+            | ((csa_off & 0x1FF) << 20)
+            | (u32::from(is_16bit_clut) << 29)
+            | (((prim.colclamp & 1) as u32) << 30)
+            | (u32::from(prim.attrs.fog) << 31);
+        let ate_discard = test.ate && test.afail == 0;
+        let w4 = ta0
+            | (ta1 << 8)
+            | (aem << 16)
+            | (u32::from(ate_discard) << 17)
+            | (u32::from(test.atst & 7) << 18)
+            | (u32::from(test.afail & 3) << 21)
+            | (u32::from(test.aref) << 24);
+        let w5 = ((prim.fogcol as u32) & 0x00FF_FFFF)
+            | (u32::from(prim.attrs.alpha_blend) << 24)
+            | (u32::from(alpha_scale_src) << 25)
+            | (((prim.pabe & 1) as u32) << 26)
+            | (((prim.scanmsk & 3) as u32) << 27);
+        let w6 = clut_slot;
+        let w7 = u32::from(alpha_fix);
+        for w in [w0, w1, w2, w3, w4, w5, w6, w7] {
+            self.meta_staging.extend_from_slice(&w.to_le_bytes());
+        }
+
+        // Pack vertices (expanding Sprite, Line, Point to triangles).
+        let first_vertex = (self.vtx_staging.len() / VTX_BYTES) as u32;
+        let use_uv = prim.attrs.use_uv;
+        let gouraud = prim.attrs.gouraud;
+        let vs = &prim.vertices;
+
+        match prim.attrs.prim_type {
+            PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
+                if prim.vertex_count >= 3 =>
+            {
+                let flat_c = [vs[2].r, vs[2].g, vs[2].b, vs[2].a];
+                for v in &vs[..3] {
+                    let c = if gouraud { [v.r, v.g, v.b, v.a] } else { flat_c };
+                    push_hw_vertex(&mut self.vtx_staging, *v, c, zpsm, use_uv, meta_idx);
+                }
+            }
+            PrimType::Sprite if prim.vertex_count >= 2 => {
+                let v0 = vs[0];
+                let v1 = vs[1];
+                let x0 = ((v0.sx.min(v1.sx) + 15) >> 4) as f32;
+                let y0 = ((v0.sy.min(v1.sy) + 15) >> 4) as f32;
+                let x1 = ((v0.sx.max(v1.sx) + 15) >> 4) as f32;
+                let y1 = ((v0.sy.max(v1.sy) + 15) >> 4) as f32;
+                let z = normalize_z(v1.z, zpsm);
+                let fog = f32::from(v1.fog) * (1.0 / 255.0);
+                let rgba = [f32::from(v1.r), f32::from(v1.g), f32::from(v1.b), f32::from(v1.a)];
+                let (u0, vv0, u1, vv1, q) = if use_uv {
+                    (
+                        f32::from(v0.u) / 16.0,
+                        f32::from(v0.v) / 16.0,
+                        f32::from(v1.u) / 16.0,
+                        f32::from(v1.v) / 16.0,
+                        1.0f32,
+                    )
+                } else {
+                    let q1 = f32::from_bits(v1.q_bits);
+                    (
+                        f32::from_bits(v0.s_bits),
+                        f32::from_bits(v0.t_bits),
+                        f32::from_bits(v1.s_bits),
+                        f32::from_bits(v1.t_bits),
+                        if q1 == 0.0 { 1.0 } else { q1 },
+                    )
+                };
+                // Map UVs consistently if v0/v1 were swapped in X or Y.
+                let (lu, ru) = if v0.sx <= v1.sx { (u0, u1) } else { (u1, u0) };
+                let (tv, bv) = if v0.sy <= v1.sy { (vv0, vv1) } else { (vv1, vv0) };
+                let corners = [
+                    (x0, y0, lu, tv),
+                    (x1, y0, ru, tv),
+                    (x1, y1, ru, bv),
+                    (x0, y0, lu, tv),
+                    (x1, y1, ru, bv),
+                    (x0, y1, lu, bv),
+                ];
+                for (px, py, pu, pv) in corners {
+                    push_raw_vertex(
+                        &mut self.vtx_staging,
+                        [px, py, z, fog],
+                        rgba,
+                        [pu, pv, q],
+                        meta_idx,
+                    );
+                }
+            }
+            PrimType::Line | PrimType::LineStrip if prim.vertex_count >= 2 => {
+                let v0 = vs[0];
+                let v1 = vs[1];
+                let x0 = v0.sx as f32 / 16.0;
+                let y0 = v0.sy as f32 / 16.0;
+                let x1 = v1.sx as f32 / 16.0;
+                let y1 = v1.sy as f32 / 16.0;
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let len = (dx * dx + dy * dy).sqrt().max(1e-4);
+                let nx = -dy / len * 0.5;
+                let ny = dx / len * 0.5;
+                let c0 = if gouraud {
+                    [f32::from(v0.r), f32::from(v0.g), f32::from(v0.b), f32::from(v0.a)]
+                } else {
+                    [f32::from(v1.r), f32::from(v1.g), f32::from(v1.b), f32::from(v1.a)]
+                };
+                let c1 = [f32::from(v1.r), f32::from(v1.g), f32::from(v1.b), f32::from(v1.a)];
+                let z0 = normalize_z(v0.z, zpsm);
+                let z1 = normalize_z(v1.z, zpsm);
+                let f0 = f32::from(v0.fog) * (1.0 / 255.0);
+                let f1 = f32::from(v1.fog) * (1.0 / 255.0);
+                let stq0 = vertex_stq(v0, use_uv);
+                let stq1 = vertex_stq(v1, use_uv);
+                let quad = [
+                    ([x0 - nx, y0 - ny, z0, f0], c0, stq0),
+                    ([x0 + nx, y0 + ny, z0, f0], c0, stq0),
+                    ([x1 + nx, y1 + ny, z1, f1], c1, stq1),
+                    ([x0 - nx, y0 - ny, z0, f0], c0, stq0),
+                    ([x1 + nx, y1 + ny, z1, f1], c1, stq1),
+                    ([x1 - nx, y1 - ny, z1, f1], c1, stq1),
+                ];
+                for (pos, rgba, stq) in quad {
+                    push_raw_vertex(&mut self.vtx_staging, pos, rgba, stq, meta_idx);
+                }
+            }
+            PrimType::Point if prim.vertex_count >= 1 => {
+                let v0 = vs[0];
+                let x = (v0.sx >> 4) as f32;
+                let y = (v0.sy >> 4) as f32;
+                let z = normalize_z(v0.z, zpsm);
+                let fog = f32::from(v0.fog) * (1.0 / 255.0);
+                let rgba = [f32::from(v0.r), f32::from(v0.g), f32::from(v0.b), f32::from(v0.a)];
+                let stq = vertex_stq(v0, use_uv);
+                for (px, py) in [
+                    (x, y),
+                    (x + 1.0, y),
+                    (x + 1.0, y + 1.0),
+                    (x, y),
+                    (x + 1.0, y + 1.0),
+                    (x, y + 1.0),
+                ] {
+                    push_raw_vertex(&mut self.vtx_staging, [px, py, z, fog], rgba, stq, meta_idx);
+                }
+            }
+            _ => return true,
+        }
+
+        let added = (self.vtx_staging.len() / VTX_BYTES) as u32 - first_vertex;
+        if added == 0 {
+            return true;
+        }
+        let key = PipelineKey { blend_kind, ztst, depth_write, color_mask };
+        let scissor_1x = [sx0, sy0, sx1, sy1];
+
+        // Coalesce consecutive primitives sharing identical RT/ZB/pipeline/scissor/blend_fix!
+        if let Some(last) = self.runs.last_mut()
+            && last.rt_key == rt_key
+            && last.zb_key == zb_key
+            && last.key == key
+            && last.scissor_1x == scissor_1x
+            && (last.blend_fix - blend_fix).abs() < 1e-5
+            && last.first_vertex + last.vertex_count == first_vertex
+        {
+            last.vertex_count += added;
+        } else {
+            self.runs.push(DrawRun {
+                rt_key,
+                zb_key,
+                fb_psm,
+                key,
+                scissor_1x,
+                blend_fix,
+                first_vertex,
+                vertex_count: added,
+            });
+        }
+
+        // Flush proactively if CLUT pool gets large to keep memory bounded.
+        if self.clut_hashes.len() >= 250 || self.runs.len() >= 8192 {
+            let _ = self.flush_draws();
+        }
+        true
+    }
+
+    fn on_local_to_host_readback(
+        &mut self,
+        vram: &mut [u8],
+        sbp: u32,
+        _sbw: u32,
+        _spsm: Psm,
+        _sx: u32,
+        _sy: u32,
+        _w: u32,
+        _h: u32,
+    ) {
+        if vram.len() < VRAM_LEN {
+            return;
+        }
+        let _ = self.flush_draws();
+        let s_page = sbp / 32;
+        let matching_keys: Vec<RtKey> = self
+            .color_rts
+            .iter()
+            .filter_map(|(&rk, rt)| {
+                if !rt.dirty_in_vram {
+                    return None;
+                }
+                let pages_w = rk.fbw_blocks.max(1);
+                let pages_h = rt.height_1x.div_ceil(32);
+                let rt_end = rk.fbp_pages.saturating_add(pages_w * pages_h);
+                if s_page >= rk.fbp_pages && s_page < rt_end { Some(rk) } else { None }
+            })
+            .collect();
+        if matching_keys.is_empty() {
+            return;
+        }
+        for rk in matching_keys {
+            let _ = self.sync_rt_to_vram_gpu(rk);
+        }
+        // Copy updated `vram_buf` back to CPU `vram`.
+        if self.ctx.begin_cmd().is_ok() {
+            self.ctx.cmd_copy_buffer(&self.vram_buf, &self.vram_readback, VRAM_LEN as u64);
+            if self.ctx.submit_and_wait().is_ok()
+                && let Some(src) = self.vram_readback.as_slice()
+            {
+                vram[..VRAM_LEN].copy_from_slice(&src[..VRAM_LEN]);
+                self.cpu_vram_shadow[..VRAM_LEN].copy_from_slice(&src[..VRAM_LEN]);
+            }
+        }
+    }
+
+    fn on_load_state(&mut self, vram: &[u8], _clut: &ClutCache) {
+        self.vtx_staging.clear();
+        self.meta_staging.clear();
+        self.clut_staging.clear();
+        self.clut_hashes.clear();
+        self.runs.clear();
+        self.sampled_vram_pages = [0; 8];
+        self.destroy_all_rts();
+        if vram.len() >= VRAM_LEN {
+            self.cpu_vram_shadow[..VRAM_LEN].copy_from_slice(&vram[..VRAM_LEN]);
+        }
+        self.dirty_vram_pages = [u64::MAX; 8];
+    }
+
+    fn render_display(
+        &mut self,
+        _vram: &[u8],
+        circuit: DisplayCircuit,
+        interlaced_frame: bool,
+        odd_field: bool,
+        out_rgba: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
+        self.flush_draws().ok()?;
+
+        let scale = self.active_scale;
+        let out_w = (u32::from(circuit.width).max(64) * scale).min(8192);
+        let out_h = (u32::from(circuit.height).max(64) * scale).min(8192);
+        let pixels = (out_w as usize) * (out_h as usize);
+        self.ensure_out_buffers(pixels).ok()?;
+
+        let rt_key = RtKey {
+            fbp_pages: u32::from(circuit.fbp_pages),
+            fbw_blocks: u32::from(circuit.fbw_blocks).max(1),
+        };
+        let use_rt = self.color_rts.get(&rt_key).is_some_and(|rt| rt.has_gpu_draws);
+
+        // Bind either the matching upscaled RT or `dummy_rt` (for VRAM fallback).
+        if use_rt {
+            let rt = &self.color_rts[&rt_key];
+            self.ctx.write_desc_storage_image(self.ds_deint, 1, &rt.image);
+        } else {
+            self.ctx.write_desc_storage_image(self.ds_deint, 1, &self.dummy_rt);
+        }
+
+        let src_h_1x = if interlaced_frame {
+            (u32::from(circuit.height) / 2).max(64)
+        } else {
+            u32::from(circuit.height).max(64)
+        };
+        let deint_mode = match self.config.deinterlace {
+            GsDeinterlaceMode::Bob => 0u32,
+            GsDeinterlaceMode::Blend => 1u32,
+            GsDeinterlaceMode::Weave => 2u32,
+        };
+        let push_deint = pack_u32s(&[
+            out_w,
+            out_h,
+            u32::from(circuit.dbx) * scale,
+            u32::from(circuit.dby) * scale,
+            src_h_1x * scale,
+            scale,
+            u32::from(use_rt),
+            deint_mode,
+            u32::from(interlaced_frame),
+            u32::from(odd_field),
+            u32::from(circuit.fbp_pages) * 32,
+            u32::from(circuit.fbw_blocks).max(1),
+            circuit.psm as u32,
+        ]);
+
+        self.ctx.begin_cmd().ok()?;
+        if use_rt && let Some(rt) = self.color_rts.get_mut(&rt_key) {
+            self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
+        }
+        self.ctx.cmd_dispatch_compute(
+            &self.cp_deinterlace,
+            self.ds_deint,
+            &push_deint,
+            out_w.div_ceil(16),
+            out_h.div_ceil(16),
+        );
+        self.ctx.cmd_full_barrier();
+
+        let final_buf = if self.config.fxaa {
+            let push_fxaa = pack_u32s(&[out_w, out_h, out_w, out_w]);
+            self.ctx.cmd_dispatch_compute(
+                &self.cp_fxaa,
+                self.ds_fxaa,
+                &push_fxaa,
+                out_w.div_ceil(16),
+                out_h.div_ceil(16),
+            );
+            self.ctx.cmd_full_barrier();
+            &self.out_buf_b
+        } else {
+            &self.out_buf_a
+        };
+
+        let byte_len = pixels * 4;
+        self.ctx.cmd_copy_buffer(final_buf, &self.out_readback, byte_len as u64);
+        self.ctx.submit_and_wait().ok()?;
+
+        let src = self.out_readback.as_slice()?;
+        out_rgba.resize(byte_len, 0);
+        out_rgba.copy_from_slice(&src[..byte_len]);
+        Some((out_w, out_h))
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl Drop for VulkanGsBackend {
+    fn drop(&mut self) {
+        self.ctx.wait_idle();
+        self.destroy_all_rts();
+        self.ctx.destroy_image_2d_in_place(&mut self.dummy_rt);
+        self.ctx.destroy_buffer_in_place(&mut self.vram_buf);
+        self.ctx.destroy_buffer_in_place(&mut self.vram_stage);
+        self.ctx.destroy_buffer_in_place(&mut self.vram_readback);
+        self.ctx.destroy_buffer_in_place(&mut self.vtx_buf);
+        self.ctx.destroy_buffer_in_place(&mut self.meta_buf);
+        self.ctx.destroy_buffer_in_place(&mut self.clut_buf);
+        self.ctx.destroy_buffer_in_place(&mut self.out_buf_a);
+        self.ctx.destroy_buffer_in_place(&mut self.out_buf_b);
+        self.ctx.destroy_buffer_in_place(&mut self.out_readback);
+        self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_vram_blit);
+        self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_deinterlace);
+        self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_fxaa);
+        self.ctx.destroy_graphics_pipelines_in_place(&mut self.gfx);
+    }
+}
+
+#[inline]
+fn normalize_z(z: u32, zpsm: Psm) -> f32 {
+    match zpsm {
+        Psm::Z16 | Psm::Z16S => ((z & 0xFFFF) as f32) * (1.0 / 65_535.0),
+        Psm::Z24 => ((z & 0x00FF_FFFF) as f32) * (1.0 / 16_777_215.0),
+        _ => (f64::from(z) / 4_294_967_295.0) as f32,
+    }
+}
+
+#[inline]
+fn vertex_stq(v: Vertex, use_uv: bool) -> [f32; 3] {
+    if use_uv {
+        [f32::from(v.u) / 16.0, f32::from(v.v) / 16.0, 1.0]
+    } else {
+        let q = f32::from_bits(v.q_bits);
+        [f32::from_bits(v.s_bits), f32::from_bits(v.t_bits), if q == 0.0 { 1.0 } else { q }]
+    }
+}
+
+#[inline]
+fn push_hw_vertex(
+    out: &mut Vec<u8>,
+    v: Vertex,
+    rgba_u8: [u8; 4],
+    zpsm: Psm,
+    use_uv: bool,
+    meta_idx: u32,
+) {
+    let pos = [
+        v.sx as f32 / 16.0,
+        v.sy as f32 / 16.0,
+        normalize_z(v.z, zpsm),
+        f32::from(v.fog) * (1.0 / 255.0),
+    ];
+    let rgba = [
+        f32::from(rgba_u8[0]),
+        f32::from(rgba_u8[1]),
+        f32::from(rgba_u8[2]),
+        f32::from(rgba_u8[3]),
+    ];
+    let stq = vertex_stq(v, use_uv);
+    push_raw_vertex(out, pos, rgba, stq, meta_idx);
+}
+
+#[inline]
+fn push_raw_vertex(
+    out: &mut Vec<u8>,
+    pos_z_fog: [f32; 4],
+    rgba: [f32; 4],
+    stq: [f32; 3],
+    meta_idx: u32,
+) {
+    for f in pos_z_fog {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in rgba {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in stq {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    out.extend_from_slice(&meta_idx.to_le_bytes());
+}
+
+fn pack_u32s(words: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ps2_gs::Gs;
+    use ps2_gs::regs::reg;
+    use ps2_types::gif::GsInput;
+
+    #[test]
+    fn vulkan_renders_upscaled_triangle_sprite_depth_and_fxaa() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let cfg = GsRenderConfig {
+            render_scale: 2,
+            fxaa: true,
+            anisotropy: 16,
+            texture_filter: GsTextureFilter::Bilinear,
+            deinterlace: GsDeinterlaceMode::Bob,
+        };
+        let backend = VulkanGsBackend::new(cfg).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+
+        // Configure 640x448 progressive display at FBP=0, FBW=10, ZBP=0x8C.
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, 0x8Cu64, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (2u64 << 17), 0); // ZTE=1, GEQUAL
+
+        // Draw solid blue background sprite (Z=100).
+        gs.write_reg(reg::PRIM, 6, 0); // Sprite
+        gs.write_reg(reg::RGBAQ, 0x80E0_2010u64, 0); // R=0x10, G=0x20, B=0xE0
+        gs.write_reg(reg::XYZ2, 100u64 << 32, 0);
+        gs.write_reg(reg::XYZ2, ((640u64 * 16) | ((448u64 * 16) << 16)) | (100u64 << 32), 0);
+
+        // Draw closer red triangle in center (Z=50000).
+        gs.write_reg(reg::PRIM, 3, 0); // Triangle
+        gs.write_reg(reg::RGBAQ, 0x8010_20F0u64, 0); // R=0xF0, G=0x20, B=0x10
+        gs.write_reg(reg::XYZ2, ((320u64 * 16) | ((100u64 * 16) << 16)) | (50_000u64 << 32), 0);
+        gs.write_reg(reg::XYZ2, ((440u64 * 16) | ((340u64 * 16) << 16)) | (50_000u64 << 32), 0);
+        gs.write_reg(reg::XYZ2, ((200u64 * 16) | ((340u64 * 16) << 16)) | (50_000u64 << 32), 0);
+
+        let mut rgba = Vec::new();
+        let (w, h) = gs.readout_display_frame_scaled(&mut rgba);
+        assert_eq!((w, h), (1280, 896), "2x upscaled dimensions");
+        assert_eq!(rgba.len(), 1280 * 896 * 4);
+
+        // Corner pixel (20, 20) should be blue background.
+        let corner = (20 * 1280 + 20) * 4;
+        assert!(
+            rgba[corner + 2] > 200 && rgba[corner] < 40,
+            "corner pixel: {:?}",
+            &rgba[corner..corner + 4]
+        );
+
+        // Center pixel (640, 500) should be closer red triangle.
+        let center = (500 * 1280 + 640) * 4;
+        assert!(
+            rgba[center] > 210 && rgba[center + 2] < 40,
+            "center pixel: {:?}",
+            &rgba[center..center + 4]
+        );
+    }
+}

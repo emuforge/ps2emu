@@ -22,6 +22,8 @@ use ps2_core::{
     CpuMode, DEFAULT_SIDELOAD_SP, IopTtyRing, KPUTCHAR_CAP, Machine, MachineObserver, PowerOn,
     RunOptions, RunSummary, Settings, StepObserver, StopReason, VideoStandard,
 };
+use ps2_gs::{GsDeinterlaceMode, GsRenderConfig, GsTextureFilter};
+use ps2_gs_vk::VulkanGsBackend;
 use ps2_types::Cycle;
 
 const DEFAULT_FRAMES: usize = 60;
@@ -66,9 +68,15 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
                         (auto-enabled when the input file has a .irx extension)
   --trace-syscalls      `run`: log EE SYSCALL entries and SIF1 BIND/CALL packets to stderr
   --trace-sif           `run`: log SIF1 RESET/BIND/CALL packets to stderr (without syscall spam)
-  --dump-frame PATH     `run`: write the final displayed 1x frame as JPEG to PATH
+  --dump-frame PATH     `run`: write the final displayed frame as JPEG to PATH
   --load-state PATH     `run`: load a ps2emu savestate before running frames
   --cpu MODE            EE CPU backend: auto, jit (default), or interpreter
+  --gpu MODE            GS renderer: software (default) or vulkan
+  --scale N             Vulkan internal resolution multiplier 1..8 (default 1)
+  --fxaa                enable Vulkan FXAA anti-aliasing
+  --aniso N             Vulkan anisotropic filtering 1, 2, 4, 8, or 16 (default 1)
+  --filter MODE         Vulkan texture filter: native, bilinear, or nearest
+  --deinterlace MODE    Vulkan deinterlace mode: bob, blend, or weave
 
 It ends with status 3 when the core refuses the ELF.
 ";
@@ -105,6 +113,8 @@ struct Options {
     dump_frame: Option<String>,
     load_state: Option<String>,
     cpu_mode: CpuMode,
+    use_vulkan: bool,
+    render_config: GsRenderConfig,
     #[cfg(feature = "firmware")]
     firmware: Option<String>,
     #[cfg(feature = "firmware")]
@@ -209,6 +219,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         dump_frame: None,
         load_state: None,
         cpu_mode: CpuMode::Jit,
+        use_vulkan: false,
+        render_config: GsRenderConfig::default(),
         #[cfg(feature = "firmware")]
         firmware: None,
         #[cfg(feature = "firmware")]
@@ -280,6 +292,47 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     "auto" | "jit" => CpuMode::Jit,
                     "interpreter" | "interp" => CpuMode::Interpreter,
                     _ => return Err(format!("--cpu expects auto|jit|interpreter, got `{raw}`")),
+                };
+            }
+            "--gpu" => {
+                let raw = next_arg(rest, &mut i, "--gpu")?;
+                opts.use_vulkan = match raw {
+                    "vulkan" | "vk" => true,
+                    "software" | "sw" => false,
+                    _ => return Err(format!("--gpu expects software|vulkan, got `{raw}`")),
+                };
+            }
+            "--scale" => {
+                let raw = next_arg(rest, &mut i, "--scale")?;
+                let s: u32 = raw.parse().map_err(|_| format!("--scale {raw}?"))?;
+                opts.render_config.render_scale = s.clamp(1, 8);
+            }
+            "--fxaa" => opts.render_config.fxaa = true,
+            "--aniso" => {
+                let raw = next_arg(rest, &mut i, "--aniso")?;
+                let a: u32 = raw.parse().map_err(|_| format!("--aniso {raw}?"))?;
+                opts.render_config.anisotropy = a.clamp(1, 16);
+            }
+            "--filter" => {
+                let raw = next_arg(rest, &mut i, "--filter")?;
+                opts.render_config.texture_filter = match raw {
+                    "native" => GsTextureFilter::Native,
+                    "bilinear" => GsTextureFilter::Bilinear,
+                    "nearest" => GsTextureFilter::Nearest,
+                    _ => {
+                        return Err(format!(
+                            "--filter expects native|bilinear|nearest, got `{raw}`"
+                        ));
+                    }
+                };
+            }
+            "--deinterlace" => {
+                let raw = next_arg(rest, &mut i, "--deinterlace")?;
+                opts.render_config.deinterlace = match raw {
+                    "bob" => GsDeinterlaceMode::Bob,
+                    "blend" => GsDeinterlaceMode::Blend,
+                    "weave" => GsDeinterlaceMode::Weave,
+                    _ => return Err(format!("--deinterlace expects bob|blend|weave, got `{raw}`")),
                 };
             }
             #[cfg(feature = "firmware")]
@@ -991,6 +1044,10 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                         opts.cpu_mode,
                     )?
                 };
+                if opts.use_vulkan {
+                    let vk = VulkanGsBackend::new(opts.render_config)?;
+                    machine.gs.set_backend(Some(Box::new(vk)));
+                }
                 let mut kputchar_sink = opts.kputchar.then(Vec::new);
                 let run_opts = RunOptions {
                     max_frames: frames,
@@ -1010,11 +1067,11 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     machine.run_headless_with_options(run_opts)
                 };
                 if let Some(path) = opts.dump_frame.as_deref() {
-                    let mut rgba = vec![0u8; 1024 * 1024 * 4];
-                    let (w, h, len) = machine.gs.readout_display_frame(&mut rgba);
-                    if w > 0 && h > 0 && len > 0 {
+                    let mut rgba = Vec::new();
+                    let (w, h) = machine.gs.readout_display_frame_scaled(&mut rgba);
+                    if w > 0 && h > 0 && !rgba.is_empty() {
                         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-                        for px in rgba[..len].as_chunks::<4>().0 {
+                        for px in rgba.as_chunks::<4>().0 {
                             rgb.extend_from_slice(&px[..3]);
                         }
                         let mut jpeg = Vec::new();
@@ -1341,6 +1398,8 @@ mod tests {
             dump_frame: None,
             load_state: None,
             cpu_mode: CpuMode::Jit,
+            use_vulkan: false,
+            render_config: GsRenderConfig::default(),
         };
         assert!(dispatch(&ok_opts, &elf, None).is_ok());
 

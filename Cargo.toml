@@ -35,6 +35,7 @@ ps2-vu = { path = "crates/ps2-vu" }
 ps2-vif = { path = "crates/ps2-vif" }
 ps2-gif = { path = "crates/ps2-gif" }
 ps2-gs = { path = "crates/ps2-gs" }
+ps2-gs-vk = { path = "crates/ps2-gs-vk" }
 ps2-ipu = { path = "crates/ps2-ipu" }
 ps2-iop = { path = "crates/ps2-iop" }
 ps2-sif = { path = "crates/ps2-sif" }

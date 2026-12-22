@@ -25,6 +25,7 @@ forge-disc.workspace = true
 ps2-bios.workspace = true
 ps2-core.workspace = true
 ps2-gs.workspace = true
+ps2-gs-vk.workspace = true
 ps2-sio2.workspace = true
 ps2-spu2.workspace = true
 ps2-types.workspace = true

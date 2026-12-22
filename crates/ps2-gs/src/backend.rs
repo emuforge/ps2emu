@@ -1,0 +1,164 @@
+//! Hardware GS rendering backend abstraction (`GsBackend`).
+//!
+//! Keeps `ps2-gs` `#![forbid(unsafe_code)]` while allowing an external hardware
+//! rasterizer (such as `ps2-gs-vk`) to accelerate primitive rasterization,
+//! upscaling (`1x..=8x`), texture/anisotropic filtering, deinterlacing, and
+//! FXAA post-processing without altering savestate layout or core determinism.
+
+use core::any::Any;
+use core::fmt;
+
+use crate::crtc::DisplayCircuit;
+use crate::regs::{Context, DrawAttrs, Vertex};
+use crate::texture::ClutCache;
+use crate::vram::Psm;
+
+/// Texture filtering override for hardware GS rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GsTextureFilter {
+    /// Follow each primitive's `TEX1.MMAG`/`MMIN` setting (default).
+    #[default]
+    Native,
+    /// Force bilinear filtering on all textured primitives.
+    Bilinear,
+    /// Force nearest-neighbor sampling on all textured primitives.
+    Nearest,
+}
+
+/// Deinterlacing mode applied when `SMODE2.INT == 1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GsDeinterlaceMode {
+    /// Line-double the active field (`Bob` / `FRAME` line-doubling; crispest for 60 Hz motion).
+    #[default]
+    Bob,
+    /// Blend consecutive scanlines vertically to smooth interlace shimmer.
+    Blend,
+    /// Combine even and odd lines directly (`Weave`).
+    Weave,
+}
+
+/// Hardware GS rendering options (render scale, FXAA, anisotropy, filtering, deinterlacing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GsRenderConfig {
+    /// Internal resolution multiplier (`1`, `2`, `3`, `4`, `6`, or `8`; clamped to `1..=8`).
+    pub render_scale: u32,
+    /// Enable FXAA post-process anti-aliasing.
+    pub fxaa: bool,
+    /// Anisotropic texture filtering level (`1` = off, `2`, `4`, `8`, `16`).
+    pub anisotropy: u32,
+    /// Texture filtering mode (`Native`, `Bilinear`, `Nearest`).
+    pub texture_filter: GsTextureFilter,
+    /// Interlaced display deinterlacing mode (`Bob`, `Blend`, `Weave`).
+    pub deinterlace: GsDeinterlaceMode,
+}
+
+impl Default for GsRenderConfig {
+    fn default() -> Self {
+        Self {
+            render_scale: 1,
+            fxaa: false,
+            anisotropy: 1,
+            texture_filter: GsTextureFilter::Native,
+            deinterlace: GsDeinterlaceMode::Bob,
+        }
+    }
+}
+
+/// Complete immutable snapshot of one kicked GS primitive for a hardware backend.
+#[derive(Clone, Copy, Debug)]
+pub struct GsDrawPrim {
+    /// Decoded `PRIM`/`PRMODE` attributes.
+    pub attrs: DrawAttrs,
+    /// Active drawing context (`contexts[attrs.context]`).
+    pub ctx: Context,
+    /// `TEXA` register (`TA0` bits 0..=7, `AEM` bit 15, `TA1` bits 32..=39).
+    pub texa: u64,
+    /// `FOGCOL` register (`R` 0..=7, `G` 8..=15, `B` 16..=23).
+    pub fogcol: u64,
+    /// `COLCLAMP` register (bit 0).
+    pub colclamp: u64,
+    /// `PABE` register (bit 0).
+    pub pabe: u64,
+    /// `SCANMSK` register (bits 0..=1).
+    pub scanmsk: u64,
+    /// Completed primitive vertices (`1` for point, `2` for line/sprite, `3` for triangle).
+    pub vertices: [Vertex; 3],
+    /// Number of valid vertices in `vertices`.
+    pub vertex_count: u8,
+}
+
+/// Optional hardware renderer attached to [`crate::Gs`].
+pub trait GsBackend: Send + Any {
+    /// Updates runtime rendering options (scale, FXAA, anisotropy, filters, deinterlacing).
+    fn set_config(&mut self, config: GsRenderConfig);
+
+    /// Returns the currently active rendering options.
+    fn config(&self) -> GsRenderConfig;
+
+    /// Notifies the backend that CPU/DMA transfers modified canonical 4 MB VRAM.
+    fn on_vram_write(&mut self, vram: &[u8]);
+
+    /// Submits one completed primitive to the hardware renderer.
+    ///
+    /// Returns `true` when the backend accepted the draw and the 1x CPU software
+    /// rasterizer should be skipped.
+    fn on_draw(&mut self, prim: &GsDrawPrim, vram: &[u8], clut: &ClutCache) -> bool;
+
+    /// Synchronizes a rendered VRAM region back into 1x CPU `vram` before a
+    /// `TRXDIR = 1` (Local->Host) VRAM readback completes.
+    #[allow(clippy::too_many_arguments)]
+    fn on_local_to_host_readback(
+        &mut self,
+        vram: &mut [u8],
+        sbp: u32,
+        sbw: u32,
+        spsm: Psm,
+        sx: u32,
+        sy: u32,
+        w: u32,
+        h: u32,
+    );
+
+    /// Resets hardware render targets and uploads canonical VRAM after savestate load.
+    fn on_load_state(&mut self, vram: &[u8], clut: &ClutCache);
+
+    /// Flushes queued draws, applies deinterlacing and optional FXAA, and writes
+    /// an RGBA8888 frame into `out_rgba`. Returns `Some((width, height))` on
+    /// success or `None` to fall back to 1x software readout.
+    fn render_display(
+        &mut self,
+        vram: &[u8],
+        circuit: DisplayCircuit,
+        interlaced_frame: bool,
+        odd_field: bool,
+        out_rgba: &mut Vec<u8>,
+    ) -> Option<(u32, u32)>;
+
+    /// Downcast hook for platform-specific presentation (e.g. zero-copy sharing).
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+/// Non-serialized slot holding an optional [`GsBackend`] while preserving
+/// `Clone`, `Debug`, `Default`, `PartialEq`, and `Eq` on [`crate::Gs`].
+#[derive(Default)]
+pub(crate) struct BackendSlot(pub(crate) Option<Box<dyn GsBackend>>);
+
+impl Clone for BackendSlot {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl fmt::Debug for BackendSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() { "BackendSlot(Some(..))" } else { "BackendSlot(None)" })
+    }
+}
+
+impl PartialEq for BackendSlot {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for BackendSlot {}

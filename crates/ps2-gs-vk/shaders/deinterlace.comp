@@ -1,0 +1,125 @@
+#version 450
+
+// Display readout and deinterlacing compute shader.
+// Reads the active upscaled hardware RT image (or falls back to canonical swizzled
+// VRAM SSBO when the displayed framebuffer was only written via CPU DMA), applies
+// Bob / Blend / Weave deinterlacing for interlaced FRAME mode, and packs RGBA8888.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer VramBuf {
+    uint vram[];
+};
+
+layout(set = 0, binding = 1, rgba8) readonly uniform image2D rt_img;
+
+layout(set = 0, binding = 2, std430) writeonly buffer OutBuf {
+    uint out_rgba[];
+};
+
+layout(push_constant) uniform Push {
+    uint out_width;
+    uint out_height;
+    uint src_x_px;      // dbx * scale
+    uint src_y_px;      // dby * scale
+    uint src_height_px; // active field height in RT pixels
+    uint scale;
+    uint use_rt;        // 1 = sample rt_img, 0 = sample vram[]
+    uint deinterlace;   // 0 = Bob (double/stretch), 1 = Blend, 2 = Weave
+    uint interlaced;    // 1 = interlaced FRAME mode
+    uint odd_field;     // 0 or 1
+    uint fbp_blocks;    // fbp_pages * 32
+    uint fbw_blocks;    // fbw_blocks
+    uint psm;           // 0=CT32, 1=CT24, 2=CT16, 10=CT16S
+} pc;
+
+const uint BLOCK_32[32] = uint[32](
+     0u,  1u,  4u,  5u, 16u, 17u, 20u, 21u,
+     2u,  3u,  6u,  7u, 18u, 19u, 22u, 23u,
+     8u,  9u, 12u, 13u, 24u, 25u, 28u, 29u,
+    10u, 11u, 14u, 15u, 26u, 27u, 30u, 31u
+);
+const uint BLOCK_16[32] = uint[32](
+     0u,  2u,  8u, 10u, 1u,  3u,  9u, 11u,
+     4u,  6u, 12u, 14u, 5u,  7u, 13u, 15u,
+    16u, 18u, 24u, 26u, 17u, 19u, 25u, 27u,
+    20u, 22u, 28u, 30u, 21u, 23u, 29u, 31u
+);
+const uint BLOCK_16S[32] = uint[32](
+     0u,  2u, 16u, 18u, 1u,  3u, 17u, 19u,
+     8u, 10u, 24u, 26u, 9u, 11u, 25u, 27u,
+     4u,  6u, 20u, 22u, 5u,  7u, 21u, 23u,
+    12u, 14u, 28u, 30u, 13u, 15u, 29u, 31u
+);
+const uint COL_32[16] = uint[16](
+    0u, 1u, 4u, 5u, 8u, 9u, 12u, 13u,
+    2u, 3u, 6u, 7u, 10u, 11u, 14u, 15u
+);
+
+vec3 read_vram_rgb(uint x1, uint y1) {
+    uint bw = max(pc.fbw_blocks, 1u);
+    uint rgba;
+    if (pc.psm == 0x02u || pc.psm == 0x0Au) {
+        uint page = (y1 >> 6u) * bw + (x1 >> 6u);
+        uint bx = (x1 & 63u) >> 4u;
+        uint by = (y1 & 63u) >> 3u;
+        uint blk = (pc.psm == 0x02u) ? BLOCK_16[(by << 2u) | bx] : BLOCK_16S[(by << 2u) | bx];
+        uint lx = x1 & 15u;
+        uint ly = y1 & 7u;
+        uint wib = ((ly >> 1u) << 4u) | COL_32[((ly & 1u) << 3u) | (lx & 7u)];
+        uint word = ((pc.fbp_blocks << 6u) + (page << 11u) + (blk << 6u) + wib) & 0xFFFFFu;
+        uint c = (vram[word] >> ((lx >> 3u) << 4u)) & 0xFFFFu;
+        return vec3(float((c & 0x1Fu) << 3u), float(((c >> 5u) & 0x1Fu) << 3u), float(((c >> 10u) & 0x1Fu) << 3u)) * (1.0 / 255.0);
+    } else {
+        uint page = (y1 >> 5u) * bw + (x1 >> 6u);
+        uint bx = (x1 & 63u) >> 3u;
+        uint by = (y1 & 31u) >> 3u;
+        uint blk = BLOCK_32[(by << 3u) | bx];
+        uint lx = x1 & 7u;
+        uint ly = y1 & 7u;
+        uint wib = ((ly >> 1u) << 4u) | COL_32[((ly & 1u) << 3u) | lx];
+        uint word = ((pc.fbp_blocks << 6u) + (page << 11u) + (blk << 6u) + wib) & 0xFFFFFu;
+        rgba = vram[word];
+        return vec3(float(rgba & 255u), float((rgba >> 8u) & 255u), float((rgba >> 16u) & 255u)) * (1.0 / 255.0);
+    }
+}
+
+vec3 sample_src(uint sx, uint sy) {
+    ivec2 sz = imageSize(rt_img);
+    uint cx = min(sx, uint(max(sz.x - 1, 0)));
+    uint cy = min(sy, uint(max(sz.y - 1, 0)));
+    if (pc.use_rt != 0u) {
+        return imageLoad(rt_img, ivec2(cx, cy)).rgb;
+    } else {
+        return read_vram_rgb(sx / pc.scale, sy / pc.scale);
+    }
+}
+
+void main() {
+    uint ux = gl_GlobalInvocationID.x;
+    uint uy = gl_GlobalInvocationID.y;
+    if (ux >= pc.out_width || uy >= pc.out_height) return;
+
+    uint sx = pc.src_x_px + ux;
+    vec3 rgb;
+    if (pc.interlaced != 0u) {
+        // Interlaced FRAME mode: active field has height `src_height_px` (= out_height / 2).
+        float fy = (float(uy) + 0.5) * (float(pc.src_height_px) / float(pc.out_height)) - 0.5;
+        if (pc.deinterlace == 1u) {
+            // Blend: smooth vertical linear interpolation between adjacent field scanlines.
+            int y0 = clamp(int(floor(fy)), 0, int(pc.src_height_px) - 1);
+            int y1 = clamp(y0 + 1, 0, int(pc.src_height_px) - 1);
+            float t = clamp(fy - float(y0), 0.0, 1.0);
+            rgb = mix(sample_src(sx, pc.src_y_px + uint(y0)), sample_src(sx, pc.src_y_px + uint(y1)), t);
+        } else {
+            // Bob / Weave: map cleanly to the nearest upscaled field scanline.
+            uint sy = pc.src_y_px + min(uy >> 1u, pc.src_height_px - 1u);
+            rgb = sample_src(sx, sy);
+        }
+    } else {
+        rgb = sample_src(sx, pc.src_y_px + uy);
+    }
+
+    uvec3 c = uvec3(clamp(round(rgb * 255.0), vec3(0.0), vec3(255.0)));
+    out_rgba[uy * pc.out_width + ux] = c.r | (c.g << 8u) | (c.b << 16u) | 0xFF000000u;
+}

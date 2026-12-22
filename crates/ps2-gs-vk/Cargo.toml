@@ -1,0 +1,20 @@
+[package]
+name = "ps2-gs-vk"
+description = "Vulkan 1.1 hardware PlayStation 2 Graphics Synthesizer backend with 1x-8x upscaling, hardware depth, anisotropic filtering, deinterlacing, and FXAA."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ash = "0.38.0"
+ps2-gs = { path = "../ps2-gs" }
+
+[dev-dependencies]
+ps2-types = { workspace = true }

@@ -25,6 +25,8 @@ use ps2_core::identify::{
     MediaKind, TitleIdentity, identify_elf_bytes, identify_path, read_disc_file,
 };
 use ps2_core::{CpuMode, Machine, PowerOn, VideoStandard};
+use ps2_gs::{GsDeinterlaceMode, GsRenderConfig, GsTextureFilter};
+use ps2_gs_vk::VulkanGsBackend;
 use ps2_sio2::memcard::{CARD_BYTE_SIZE, MemcardState};
 use ps2_sio2::pad::{Pad, PadInput, buttons as pad_buttons};
 use ps2_types::clock::EE_HZ;
@@ -38,16 +40,28 @@ const ICON_PNG: &[u8] = include_bytes!("../../../packaging/linux/ps2emu.png");
 /// Embedded Linux Freedesktop `.desktop` entry.
 const DESKTOP_ENTRY: &str = include_str!("../../../packaging/linux/ps2emu.desktop");
 
+/// Setting index: graphics renderer (`Automatic`, `Vulkan`, `Software`).
+pub const SETTING_GPU: usize = 0;
+/// Setting index: internal render resolution (`1x`, `2x`, `3x`, `4x`, `6x`, `8x`).
+pub const SETTING_RENDER_SCALE: usize = 1;
+/// Setting index: FXAA post-process anti-aliasing (`Off`, `On`).
+pub const SETTING_FXAA: usize = 2;
+/// Setting index: anisotropic texture filtering (`Off`, `2x`, `4x`, `8x`, `16x`).
+pub const SETTING_ANISOTROPY: usize = 3;
+/// Setting index: texture filtering override (`Native`, `Bilinear`, `Nearest`).
+pub const SETTING_TEXTURE_FILTER: usize = 4;
+/// Setting index: interlaced deinterlacing mode (`Bob`, `Blend`, `Weave`).
+pub const SETTING_DEINTERLACE: usize = 5;
 /// Setting index: console region (`Auto`, `NTSC-U/C`, `NTSC-J`, `PAL`).
-pub const SETTING_REGION: usize = 0;
+pub const SETTING_REGION: usize = 6;
 /// Setting index: optical disc speed (`Console`, `Fast`).
-pub const SETTING_DISC_SPEED: usize = 1;
+pub const SETTING_DISC_SPEED: usize = 7;
 /// Setting index: CPU execution engine (`Automatic`, `JIT`, `Interpreter`).
-pub const SETTING_CPU: usize = 2;
+pub const SETTING_CPU: usize = 8;
 /// Setting index: port 1 8 MB memory card presence.
-pub const SETTING_PORT1_CARD: usize = 3;
+pub const SETTING_PORT1_CARD: usize = 9;
 /// Setting index: port 2 8 MB memory card presence.
-pub const SETTING_PORT2_CARD: usize = 4;
+pub const SETTING_PORT2_CARD: usize = 10;
 
 /// Maximum pre-allocated RGBA8888 display buffer size (1024 x 512 x 4 = 2 MiB).
 const MAX_FRAME_WIDTH: u16 = 1024;
@@ -95,7 +109,67 @@ pub static AXES: [Axis; 4] = [
 pub static ANALOG: [usize; 12] = [3, 2, 0, 1, 7, 5, 4, 6, 8, 9, 10, 11];
 
 /// Flat core settings list ordered most-used to least-used (Commandment 5).
-pub static SETTINGS: [Setting; 5] = [
+pub static SETTINGS: [Setting; 11] = [
+    Setting {
+        name: "gpu",
+        label: "Renderer",
+        values: Values::Choice(&["Automatic", "Vulkan", "Software"]),
+        default: 0,
+        at_reset: true,
+        on_controls: false,
+        excludes: "",
+        per_game: false,
+    },
+    Setting {
+        name: "render_scale",
+        label: "Internal resolution",
+        values: Values::Choice(&["1x", "2x", "3x", "4x", "6x", "8x"]),
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: true,
+    },
+    Setting {
+        name: "fxaa",
+        label: "FXAA anti-aliasing",
+        values: Values::Toggle,
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: true,
+    },
+    Setting {
+        name: "anisotropy",
+        label: "Anisotropic filtering",
+        values: Values::Choice(&["Off", "2x", "4x", "8x", "16x"]),
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: true,
+    },
+    Setting {
+        name: "texture_filter",
+        label: "Texture filtering",
+        values: Values::Choice(&["Native", "Bilinear", "Nearest"]),
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: true,
+    },
+    Setting {
+        name: "deinterlace",
+        label: "Deinterlacing",
+        values: Values::Choice(&["Bob", "Blend", "Weave"]),
+        default: 0,
+        at_reset: false,
+        on_controls: false,
+        excludes: "",
+        per_game: true,
+    },
     Setting {
         name: "region",
         label: "Region",
@@ -307,38 +381,50 @@ pub fn input_to_pad(input: &Input) -> PadInput {
     }
 }
 
-/// Reads a 1x RGBA8888 frame from `machine` into `out_rgba`, returning
-/// `(width, height, byte_len)`.
-///
-/// In interlaced `FRAME` mode (`SMODE2.INT == 1` and `SMODE2.FFMD == 1`), each
-/// field stores `DISPLAY.DH / 2` scanlines in VRAM (for example, 224 lines for
-/// a 448-line NTSC interlaced frame), so we read half the vertical lines and
-/// line-double them in-place to restore the full 4:3 frame height.
-fn readout_display(machine: &Machine, out_rgba: &mut [u8]) -> (u32, u32, usize) {
-    let mut circuit = machine.gs.display_circuit();
-    let smode2 = machine.gs.privileged[2];
-    let interlaced_frame = (smode2 & 0x3) == 0x3 && circuit.height > 256;
-    if interlaced_frame {
-        circuit.height = (circuit.height / 2).max(64);
+/// Reads an RGBA8888 frame from `machine` into `out_rgba` (using the attached
+/// Vulkan hardware backend when active, or 1x software readout otherwise),
+/// returning `(width, height, byte_len)`.
+fn readout_display(machine: &mut Machine, out_rgba: &mut Vec<u8>) -> (u32, u32, usize) {
+    let (w, h) = machine.gs.readout_display_frame_scaled(out_rgba);
+    let len = out_rgba.len();
+    (w, h, len)
+}
+
+fn decode_render_scale(choice: i32) -> u32 {
+    match choice {
+        1 => 2,
+        2 => 3,
+        3 => 4,
+        4 => 6,
+        5 => 8,
+        _ => 1,
     }
-    let written = machine.readout_picture(circuit, out_rgba);
-    let w = u32::from(circuit.width);
-    let h = u32::from(circuit.height);
-    if interlaced_frame && written > 0 && (h as usize) * 2 <= usize::from(MAX_FRAME_HEIGHT) {
-        let row_bytes = (w as usize) * 4;
-        let doubled = written * 2;
-        if doubled <= out_rgba.len() {
-            for y in (0..h as usize).rev() {
-                let src = y * row_bytes;
-                let dst0 = (y * 2) * row_bytes;
-                let dst1 = dst0 + row_bytes;
-                out_rgba.copy_within(src..src + row_bytes, dst1);
-                out_rgba.copy_within(src..src + row_bytes, dst0);
-            }
-            return (w, h * 2, doubled);
-        }
+}
+
+fn decode_anisotropy(choice: i32) -> u32 {
+    match choice {
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        4 => 16,
+        _ => 1,
     }
-    (w, h, written)
+}
+
+fn decode_texture_filter(choice: i32) -> GsTextureFilter {
+    match choice {
+        1 => GsTextureFilter::Bilinear,
+        2 => GsTextureFilter::Nearest,
+        _ => GsTextureFilter::Native,
+    }
+}
+
+fn decode_deinterlace(choice: i32) -> GsDeinterlaceMode {
+    match choice {
+        1 => GsDeinterlaceMode::Blend,
+        2 => GsDeinterlaceMode::Weave,
+        _ => GsDeinterlaceMode::Bob,
+    }
 }
 
 /// Boots either a disc executable through built-in `ps2-bios`
@@ -438,6 +524,8 @@ struct LiveInput {
     fast_disc: bool,
     rumble_enabled: bool,
     motors: [[f32; 2]; 2],
+    render_config: GsRenderConfig,
+    render_config_dirty: bool,
 }
 
 /// Double-buffered RGBA8888 presentation slot shared between worker and host.
@@ -502,6 +590,18 @@ impl Ps2Console {
         boot_elf: Option<Vec<u8>>,
         start: &Start,
     ) -> Result<Box<dyn Console>, String> {
+        let gpu_setting = start.get(SETTING_GPU).copied().unwrap_or(0);
+        let render_config = GsRenderConfig {
+            render_scale: decode_render_scale(
+                start.get(SETTING_RENDER_SCALE).copied().unwrap_or(0),
+            ),
+            fxaa: start.get(SETTING_FXAA).copied().unwrap_or(0) != 0,
+            anisotropy: decode_anisotropy(start.get(SETTING_ANISOTROPY).copied().unwrap_or(0)),
+            texture_filter: decode_texture_filter(
+                start.get(SETTING_TEXTURE_FILTER).copied().unwrap_or(0),
+            ),
+            deinterlace: decode_deinterlace(start.get(SETTING_DEINTERLACE).copied().unwrap_or(0)),
+        };
         let region_setting = start.get(SETTING_REGION).copied().unwrap_or(0);
         let fast_disc = start.get(SETTING_DISC_SPEED).copied().unwrap_or(0) != 0;
         let cpu_mode = match start.get(SETTING_CPU).copied().unwrap_or(0) {
@@ -540,6 +640,18 @@ impl Ps2Console {
         let video = resolve_video_standard(region_setting, &identity);
         let mut machine = Machine::new(PowerOn::default(), video.is_pal());
         machine.set_cpu_mode(cpu_mode);
+        match gpu_setting {
+            1 => {
+                let vk = VulkanGsBackend::new(render_config)?;
+                machine.gs.set_backend(Some(Box::new(vk)));
+            }
+            0 => {
+                if let Ok(vk) = VulkanGsBackend::new(render_config) {
+                    machine.gs.set_backend(Some(Box::new(vk)));
+                }
+            }
+            _ => {}
+        }
         machine.install_bios_rom(ps2_bios::build_rom());
         machine.sio2.pads[0] = Pad::dualshock2();
         machine.sio2.pads[1] = Pad::default();
@@ -581,6 +693,8 @@ impl Ps2Console {
                 fast_disc,
                 rumble_enabled: true,
                 motors: [[0.0, 0.0]; 2],
+                render_config,
+                render_config_dirty: false,
             }),
             frame: Mutex::new(SharedFrame {
                 rgba: vec![0u8; MAX_FRAME_BYTES],
@@ -684,13 +798,24 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
 
         let frame_start = Instant::now();
         let (width, height, byte_len, cards_touched) = {
-            let (inputs, plugged, rumble_enabled) = {
-                let live = shared.live.lock().unwrap_or_else(PoisonError::into_inner);
+            let (inputs, plugged, rumble_enabled, new_render_cfg) = {
+                let mut live = shared.live.lock().unwrap_or_else(PoisonError::into_inner);
                 let _ = live.fast_disc;
-                (live.inputs, live.plugged, live.rumble_enabled)
+                let cfg = if live.render_config_dirty {
+                    live.render_config_dirty = false;
+                    Some(live.render_config)
+                } else {
+                    None
+                };
+                (live.inputs, live.plugged, live.rumble_enabled, cfg)
             };
 
             let mut machine = shared.machine.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cfg) = new_render_cfg
+                && let Some(backend) = machine.gs.backend_mut()
+            {
+                backend.set_config(cfg);
+            }
             for ((pad, &is_plugged), input) in
                 machine.sio2.pads.iter_mut().zip(plugged.iter()).zip(inputs.iter())
             {
@@ -725,7 +850,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
                 live.motors = motors;
             }
 
-            let (w, h, len) = readout_display(&machine, &mut local_rgba);
+            let (w, h, len) = readout_display(&mut machine, &mut local_rgba);
 
             // Drain SPU2 stereo PCM into the attached SoundFeed (or discard if no device).
             let feed = shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -765,7 +890,10 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
 
         {
             let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-            if byte_len > 0 && byte_len <= frame.rgba.len() {
+            if byte_len > 0 {
+                if frame.rgba.len() < byte_len {
+                    frame.rgba.resize(byte_len, 0);
+                }
                 frame.rgba[..byte_len].copy_from_slice(&local_rgba[..byte_len]);
                 frame.width = width;
                 frame.height = height;
@@ -954,9 +1082,30 @@ impl Console for Ps2Console {
     }
 
     fn set(&mut self, setting: usize, value: i32) {
-        if setting == SETTING_DISC_SPEED {
-            let mut live = self.shared.live.lock().unwrap_or_else(PoisonError::into_inner);
-            live.fast_disc = value != 0;
+        let mut live = self.shared.live.lock().unwrap_or_else(PoisonError::into_inner);
+        match setting {
+            SETTING_DISC_SPEED => live.fast_disc = value != 0,
+            SETTING_RENDER_SCALE => {
+                live.render_config.render_scale = decode_render_scale(value);
+                live.render_config_dirty = true;
+            }
+            SETTING_FXAA => {
+                live.render_config.fxaa = value != 0;
+                live.render_config_dirty = true;
+            }
+            SETTING_ANISOTROPY => {
+                live.render_config.anisotropy = decode_anisotropy(value);
+                live.render_config_dirty = true;
+            }
+            SETTING_TEXTURE_FILTER => {
+                live.render_config.texture_filter = decode_texture_filter(value);
+                live.render_config_dirty = true;
+            }
+            SETTING_DEINTERLACE => {
+                live.render_config.deinterlace = decode_deinterlace(value);
+                live.render_config_dirty = true;
+            }
+            _ => {}
         }
     }
 
@@ -1098,12 +1247,18 @@ mod tests {
         assert_eq!(BUTTONS.len(), 16);
         assert_eq!(AXES.len(), 4);
         assert_eq!(ANALOG, [3, 2, 0, 1, 7, 5, 4, 6, 8, 9, 10, 11]);
-        assert_eq!(SETTINGS.len(), 5);
-        assert_eq!(SETTINGS[0].name, "region");
-        assert_eq!(SETTINGS[1].name, "disc_speed");
-        assert_eq!(SETTINGS[2].name, "cpu");
-        assert_eq!(SETTINGS[3].name, "port1_card");
-        assert_eq!(SETTINGS[4].name, "port2_card");
+        assert_eq!(SETTINGS.len(), 11);
+        assert_eq!(SETTINGS[0].name, "gpu");
+        assert_eq!(SETTINGS[1].name, "render_scale");
+        assert_eq!(SETTINGS[2].name, "fxaa");
+        assert_eq!(SETTINGS[3].name, "anisotropy");
+        assert_eq!(SETTINGS[4].name, "texture_filter");
+        assert_eq!(SETTINGS[5].name, "deinterlace");
+        assert_eq!(SETTINGS[6].name, "region");
+        assert_eq!(SETTINGS[7].name, "disc_speed");
+        assert_eq!(SETTINGS[8].name, "cpu");
+        assert_eq!(SETTINGS[9].name, "port1_card");
+        assert_eq!(SETTINGS[10].name, "port2_card");
         assert_eq!(MEMORY.len(), 5);
         assert_eq!(MEMORY[0].name, "ee_ram");
         assert_eq!(MEMORY[1].name, "scratchpad");
@@ -1277,7 +1432,7 @@ mod tests {
         machine.gs.set_privileged_reg(Privileged::Display1, display1);
 
         let mut rgba = vec![0u8; MAX_FRAME_BYTES];
-        let (w, h, len) = readout_display(&machine, &mut rgba);
+        let (w, h, len) = readout_display(&mut machine, &mut rgba);
         assert_eq!((w, h, len), (128, 128, 128 * 128 * 4));
         let hit = (12 * 128 + 15) * 4;
         assert_eq!(&rgba[hit..hit + 4], &[0x12, 0x34, 0x56, 0xFF]);
@@ -1300,7 +1455,7 @@ mod tests {
 
         write_fb_rgba32(&mut machine.gs.vram, 0x8C * 32, 10, Psm::Ct24, 10, 100, 0x0033_2211);
         let mut rgba = vec![0u8; MAX_FRAME_BYTES];
-        let (w, h, len) = readout_display(&machine, &mut rgba);
+        let (w, h, len) = readout_display(&mut machine, &mut rgba);
         assert_eq!((w, h, len), (640, 448, 640 * 448 * 4));
         for row in [200usize, 201] {
             let off = (row * 640 + 10) * 4;

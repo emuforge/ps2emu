@@ -399,8 +399,7 @@ impl DmaPeers for MachineDmaPeers<'_> {
                     let mut total = 0usize;
                     while total < data.len() {
                         pump_gs_to_vif1(&mut self.vifs.vif1, self.gif, self.gs, now);
-                        let moved =
-                            self.vifs.vif1.transfer_qwords(dir, &mut data[total..], now);
+                        let moved = self.vifs.vif1.transfer_qwords(dir, &mut data[total..], now);
                         if moved == 0 {
                             break;
                         }
@@ -2063,20 +2062,9 @@ impl Machine {
         self.vifs.vif1.reset();
         self.gif = ps2_gif::Gif::new();
 
-        let mut vram = std::mem::take(&mut self.gs.vram);
-        vram.fill(0);
-        if vram.len() != ps2_gs::VRAM_LEN {
-            vram.resize(ps2_gs::VRAM_LEN, 0);
-        }
         let gs_std =
             if self.bus.pal { ps2_gs::VideoStandard::Pal } else { ps2_gs::VideoStandard::Ntsc };
-        self.gs = ps2_gs::Gs {
-            vram,
-            prmodecont: 1,
-            colclamp: 1,
-            standard: gs_std,
-            ..ps2_gs::Gs::default()
-        };
+        self.gs.reset(gs_std);
 
         self.ipu = ps2_ipu::Ipu::default();
         self.sif = ps2_sif::Sif::default();

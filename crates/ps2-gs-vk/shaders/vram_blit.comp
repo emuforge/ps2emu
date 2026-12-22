@@ -1,0 +1,154 @@
+#version 450
+
+// Bidirectional sync between canonical swizzled 1x 4 MiB VRAM SSBO and an upscaled
+// hardware RGBA8 render target image:
+// - mode 0 (VRAM -> RT): refreshes an RT from CPU-uploaded VRAM pixels.
+// - mode 1 (RT -> VRAM): downsamples an upscaled RT back into 1x swizzled VRAM
+//   for Render-to-Texture (RTT) or Local->Host (`TRXDIR = 1`) readbacks.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer VramBuf {
+    uint vram[];
+};
+
+layout(set = 0, binding = 1, rgba8) uniform image2D rt_img;
+
+layout(push_constant) uniform Push {
+    uint mode;         // 0 = vram->rt, 1 = rt->vram
+    uint base_blocks;  // fbp_pages * 32
+    uint bw_blocks;    // fbw_blocks (width / 64)
+    uint psm;          // 0=CT32, 1=CT24, 2=CT16, 10=CT16S
+    uint width_1x;
+    uint height_1x;
+    uint scale;
+    uint _pad;
+} pc;
+
+const uint BLOCK_32[32] = uint[32](
+     0u,  1u,  4u,  5u, 16u, 17u, 20u, 21u,
+     2u,  3u,  6u,  7u, 18u, 19u, 22u, 23u,
+     8u,  9u, 12u, 13u, 24u, 25u, 28u, 29u,
+    10u, 11u, 14u, 15u, 26u, 27u, 30u, 31u
+);
+
+const uint BLOCK_16[32] = uint[32](
+     0u,  2u,  8u, 10u,
+     1u,  3u,  9u, 11u,
+     4u,  6u, 12u, 14u,
+     5u,  7u, 13u, 15u,
+    16u, 18u, 24u, 26u,
+    17u, 19u, 25u, 27u,
+    20u, 22u, 28u, 30u,
+    21u, 23u, 29u, 31u
+);
+
+const uint BLOCK_16S[32] = uint[32](
+     0u,  2u, 16u, 18u,
+     1u,  3u, 17u, 19u,
+     8u, 10u, 24u, 26u,
+     9u, 11u, 25u, 27u,
+     4u,  6u, 20u, 22u,
+     5u,  7u, 21u, 23u,
+    12u, 14u, 28u, 30u,
+    13u, 15u, 29u, 31u
+);
+
+const uint COL_32[16] = uint[16](
+    0u, 1u, 4u, 5u, 8u, 9u, 12u, 13u,
+    2u, 3u, 6u, 7u, 10u, 11u, 14u, 15u
+);
+
+uint ct32_word(uint x, uint y) {
+    uint bw = max(pc.bw_blocks, 1u);
+    uint page = (y >> 5u) * bw + (x >> 6u);
+    uint bx = (x & 63u) >> 3u;
+    uint by = (y & 31u) >> 3u;
+    uint blk = BLOCK_32[(by << 3u) | bx];
+    uint lx = x & 7u;
+    uint ly = y & 7u;
+    uint wib = ((ly >> 1u) << 4u) | COL_32[((ly & 1u) << 3u) | lx];
+    return ((pc.base_blocks << 6u) + (page << 11u) + (blk << 6u) + wib) & 0xFFFFFu;
+}
+
+uvec2 ct16_loc(uint x, uint y) {
+    uint bw = max(pc.bw_blocks, 1u);
+    uint page = (y >> 6u) * bw + (x >> 6u);
+    uint bx = (x & 63u) >> 4u;
+    uint by = (y & 63u) >> 3u;
+    uint blk = (pc.psm == 0x02u) ? BLOCK_16[(by << 2u) | bx] : BLOCK_16S[(by << 2u) | bx];
+    uint lx = x & 15u;
+    uint ly = y & 7u;
+    uint wib = ((ly >> 1u) << 4u) | COL_32[((ly & 1u) << 3u) | (lx & 7u)];
+    uint word = ((pc.base_blocks << 6u) + (page << 11u) + (blk << 6u) + wib) & 0xFFFFFu;
+    return uvec2(word, lx >> 3u);
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+
+    if (pc.mode == 0u) {
+        // VRAM -> RT (1 invocation per upscaled RT pixel)
+        uint out_w = pc.width_1x * pc.scale;
+        uint out_h = pc.height_1x * pc.scale;
+        if (gx >= out_w || gy >= out_h) return;
+        uint x1 = gx / pc.scale;
+        uint y1 = gy / pc.scale;
+        uint rgba;
+        if (pc.psm == 0x02u || pc.psm == 0x0Au) {
+            uvec2 loc = ct16_loc(x1, y1);
+            uint c = (vram[loc.x] >> (loc.y << 4u)) & 0xFFFFu;
+            uint r = (c & 0x1Fu) << 3u;
+            uint g = ((c >> 5u) & 0x1Fu) << 3u;
+            uint b = ((c >> 10u) & 0x1Fu) << 3u;
+            uint a = ((c & 0x8000u) != 0u) ? 0x80u : 0u;
+            rgba = r | (g << 8u) | (b << 16u) | (a << 24u);
+        } else {
+            rgba = vram[ct32_word(x1, y1)];
+            if (pc.psm == 0x01u) rgba = (rgba & 0x00FFFFFFu) | 0x80000000u;
+        }
+        vec4 col = vec4(
+            float(rgba & 255u),
+            float((rgba >> 8u) & 255u),
+            float((rgba >> 16u) & 255u),
+            float((rgba >> 24u) & 255u)
+        ) * (1.0 / 255.0);
+        imageStore(rt_img, ivec2(gx, gy), col);
+    } else {
+        // RT -> 1x VRAM (1 invocation per 1x pixel; box-averages scale*scale texels)
+        if (gx >= pc.width_1x || gy >= pc.height_1x) return;
+        vec4 acc = vec4(0.0);
+        for (uint dy = 0u; dy < pc.scale; ++dy) {
+            for (uint dx = 0u; dx < pc.scale; ++dx) {
+                acc += imageLoad(rt_img, ivec2(gx * pc.scale + dx, gy * pc.scale + dy));
+            }
+        }
+        acc *= 1.0 / float(pc.scale * pc.scale);
+        uvec4 c = uvec4(clamp(round(acc * 255.0), vec4(0.0), vec4(255.0)));
+        if (pc.psm == 0x00u) {
+            vram[ct32_word(gx, gy)] = c.r | (c.g << 8u) | (c.b << 16u) | (c.a << 24u);
+        } else if (pc.psm == 0x01u) {
+            uint w = ct32_word(gx, gy);
+            uint old = vram[w];
+            vram[w] = (old & 0xFF000000u) | c.r | (c.g << 8u) | (c.b << 16u);
+        } else if (pc.psm == 0x02u || pc.psm == 0x0Au) {
+            // 16-bit write uses only even/odd halfword atomic-free? Wait: two pixels share
+            // a 32-bit word (`lx` and `lx ^ 8`), so handle pairs when `(gx & 8u) == 0u`!
+            if ((gx & 8u) == 0u && (gx + 8u) < pc.width_1x) {
+                vec4 acc2 = vec4(0.0);
+                for (uint dy = 0u; dy < pc.scale; ++dy) {
+                    for (uint dx = 0u; dx < pc.scale; ++dx) {
+                        acc2 += imageLoad(rt_img, ivec2((gx + 8u) * pc.scale + dx, gy * pc.scale + dy));
+                    }
+                }
+                acc2 *= 1.0 / float(pc.scale * pc.scale);
+                uvec4 c2 = uvec4(clamp(round(acc2 * 255.0), vec4(0.0), vec4(255.0)));
+                uint lo = (c.r >> 3u) | ((c.g >> 3u) << 5u) | ((c.b >> 3u) << 10u) | (((c.a >= 128u) ? 1u : 0u) << 15u);
+                uint hi = (c2.r >> 3u) | ((c2.g >> 3u) << 5u) | ((c2.b >> 3u) << 10u) | (((c2.a >= 128u) ? 1u : 0u) << 15u);
+                uvec2 loc = ct16_loc(gx, gy);
+                vram[loc.x] = lo | (hi << 16u);
+            }
+        }
+    }
+}
