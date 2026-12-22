@@ -1777,3 +1777,111 @@ fn ps2_bios_mcserv_formats_creates_writes_reads_and_deletes_on_8mb_memcard() {
     assert_eq!(sb.alloc_offset, 41);
     assert_eq!(sb.alloc_end, 8135);
 }
+
+#[test]
+fn ee_sif_set_dma_queues_back_to_back_transfers_without_dropping() {
+    let entry = 0x0010_0000u32;
+    let out_base = 0x0020_0000u32;
+    let sdd1 = 0x0021_0000u32;
+    let sdd2 = 0x0021_0020u32;
+    let sdd3 = 0x0021_0040u32;
+    let src1 = 0x0022_0000u32; // 16 KB transfer so D6 stays active while sdd2/sdd3 queue
+    let src2 = 0x0023_0000u32;
+    let src3 = 0x0023_1000u32;
+    let iop_dst1 = 0x0018_0000u32;
+    let iop_dst2 = 0x0018_5000u32;
+    let iop_dst3 = 0x0018_6000u32;
+
+    let mut p = Assembler::new(entry);
+    // Queue three SIF1 transfers back-to-back without waiting between them.
+    p.li32(reg::A0, sdd1);
+    p.addiu(reg::A1, reg::ZERO, 1);
+    p.addiu(reg::V1, reg::ZERO, 0x77);
+    p.syscall();
+    p.mov(reg::S0, reg::V0);
+
+    p.li32(reg::A0, sdd2);
+    p.addiu(reg::A1, reg::ZERO, 1);
+    p.addiu(reg::V1, reg::ZERO, 0x77);
+    p.syscall();
+    p.mov(reg::S1, reg::V0);
+
+    p.li32(reg::A0, sdd3);
+    p.addiu(reg::A1, reg::ZERO, 1);
+    p.addiu(reg::V1, reg::ZERO, 0x77);
+    p.syscall();
+    p.mov(reg::S2, reg::V0);
+
+    // Record IDs and immediate SifDmaStat(id3) while queued.
+    p.li32(reg::T0, out_base);
+    p.sw(reg::S0, reg::T0, 0);
+    p.sw(reg::S1, reg::T0, 4);
+    p.sw(reg::S2, reg::T0, 8);
+    p.mov(reg::A0, reg::S2);
+    p.addiu(reg::V1, reg::ZERO, 0x76);
+    p.syscall();
+    p.sw(reg::V0, reg::T0, 12);
+
+    // Wait for id3 to complete via INT1 + SifDmaStat.
+    let wait_done = p.here();
+    p.mov(reg::A0, reg::S2);
+    p.addiu(reg::V1, reg::ZERO, 0x76);
+    p.syscall();
+    p.bgez(reg::V0, wait_done);
+    p.nop();
+
+    let exit_pc = p.current_addr();
+    p.nop();
+
+    let elf = wrap_ee_elf(entry, &p.finish());
+    let mut m = Machine::new(PowerOn::default(), false);
+    let _ = m.load_elf_with_bios(&elf, PowerOn::default(), 0x01FF_0000).expect("load ELF");
+
+    for i in 0..4096u32 {
+        let a = (src1 + i * 4) as usize;
+        m.bus.ram[a..a + 4].copy_from_slice(&(0x1100_0000 + i).to_le_bytes());
+    }
+    for i in 0..64u32 {
+        let a = (src2 + i * 4) as usize;
+        m.bus.ram[a..a + 4].copy_from_slice(&(0x2200_0000 + i).to_le_bytes());
+        let b = (src3 + i * 4) as usize;
+        m.bus.ram[b..b + 4].copy_from_slice(&(0x3300_0000 + i).to_le_bytes());
+    }
+    let write_sdd = |ram: &mut [u8], addr: u32, src: u32, dst: u32, size: u32| {
+        let a = addr as usize;
+        ram[a..a + 4].copy_from_slice(&src.to_le_bytes());
+        ram[a + 4..a + 8].copy_from_slice(&dst.to_le_bytes());
+        ram[a + 8..a + 12].copy_from_slice(&size.to_le_bytes());
+        ram[a + 12..a + 16].copy_from_slice(&0u32.to_le_bytes());
+    };
+    write_sdd(&mut m.bus.ram, sdd1, src1, iop_dst1, 16384);
+    write_sdd(&mut m.bus.ram, sdd2, src2, iop_dst2, 256);
+    write_sdd(&mut m.bus.ram, sdd3, src3, iop_dst3, 256);
+
+    let run = m.run_until_pc(exit_pc, 20, Some(50_000_000));
+    assert_eq!(run.stop, StopReason::ReachedPc, "SIF1 ring test stalled at 0x{:08X}", run.pc);
+    // Allow IOP DMA ch 10 to finish draining the tail words from the SIF1 FIFO.
+    m.run_frame();
+
+    let rd_ee = |addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes(m.bus.ram[a..a + 4].try_into().unwrap())
+    };
+    let rd_iop = |addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes(m.iop.ram[a..a + 4].try_into().unwrap())
+    };
+    let id1 = rd_ee(out_base) as i32;
+    let id2 = rd_ee(out_base + 4) as i32;
+    let id3 = rd_ee(out_base + 8) as i32;
+    let stat3_initial = rd_ee(out_base + 12) as i32;
+    assert!(id1 > 0 && id2 > id1 && id3 > id2, "non-zero increasing IDs: {id1}, {id2}, {id3}");
+    assert!(stat3_initial >= 0, "id3 should be queued/active immediately: {stat3_initial}");
+
+    assert_eq!(rd_iop(iop_dst1), 0x1100_0000);
+    assert_eq!(rd_iop(iop_dst1 + 16380), 0x1100_0FFF);
+    assert_eq!(rd_iop(iop_dst2), 0x2200_0000);
+    assert_eq!(rd_iop(iop_dst2 + 252), 0x2200_003F);
+    assert_eq!(rd_iop(iop_dst3), 0x3300_0000);
+    assert_eq!(rd_iop(iop_dst3 + 252), 0x3300_003F);
+}

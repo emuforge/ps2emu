@@ -13,7 +13,8 @@
 //! - `8001_1000h..8001_17FFh`: Kernel scalar variables, 32 software SIF register slots
 //!   (`8001_1100h..8001_117Fh`), and positive-syscall register save frame (`8001_1400h`)
 //! - `8001_1800h..8001_1FFFh`: Interrupt-context CPU register save frame
-//! - `8001_2000h..8001_2FFFh`: EE SIF1 source-chain descriptor buffer
+//! - `8001_2000h..8001_2FFFh`: Reserved (former single-slot SIF1 chain buffer)
+//! - `8004_0000h..8004_FFFFh`: 16-slot EE SIF1 source-chain ring buffer (16 x 4 KB)
 //! - `8001_4000h..8001_BFFFh`: Dedicated interrupt handler stack (`top = 8001_BFF0h`)
 //! - `8001_C000h..8001_FFFFh`: Positive-syscall EE kernel stack (`top = 8001_FFF0h`)
 //! - `8002_0000h..8002_7FFFh`: 256 Thread Control Blocks x 128 B (`tid=0` EENULL, `tid=1` main)
@@ -88,12 +89,22 @@ pub(crate) const DATA_NEXT_HANDLER_ID: i16 = 0x34;
 pub(crate) const DATA_IRQ_RESCHED: i16 = 0x38;
 pub(crate) const DATA_IRQ_DEPTH: i16 = 0x3C;
 pub(crate) const DATA_CONFIG_WORD: i16 = 0x40;
+/// Monotonic head index of the EE SIF1 DMA ring queue (`HEAD == TAIL` => empty).
+const DATA_SIF_HEAD: i16 = 0x44;
+/// Monotonic tail index of the EE SIF1 DMA ring queue.
+const DATA_SIF_TAIL: i16 = 0x48;
 
-/// Physical address of the 4 KB EE SIF1 source-chain descriptor buffer in EE
-/// kernel RAM (`0001_2000h`..`0001_2FFFh`), used by syscall `77h`.
-pub const EE_SIF_CHAIN_PHYS: u32 = 0x0001_2000;
-/// KSEG1 uncached virtual address of the EE SIF1 source-chain descriptor buffer
-/// so DMAC ch 6 always observes freshly written chain tags even with D-cache on.
+/// 16-entry table of transfer IDs for each EE SIF1 ring slot (`8001_1200h..8001_123Fh`).
+const EE_SIF_SLOT_IDS_ADDR: u32 = 0x8001_1200;
+/// Number of 4 KB chain slots in the EE SIF1 ring buffer (power of two).
+const EE_SIF_RING_SLOTS: u32 = 16;
+const EE_SIF_RING_MASK: u32 = EE_SIF_RING_SLOTS - 1;
+
+/// Physical base address of the 16-slot (64 KB) EE SIF1 source-chain ring
+/// buffer in EE kernel RAM (`0004_0000h..0004_FFFFh`), used by syscall `77h`.
+pub const EE_SIF_CHAIN_PHYS: u32 = 0x0004_0000;
+/// KSEG1 uncached virtual base of the EE SIF1 source-chain ring buffer so DMAC
+/// ch 6 always observes freshly written chain tags even with D-cache on.
 const EE_SIF_CHAIN_ADDR: u32 = 0xA000_0000 | EE_SIF_CHAIN_PHYS;
 
 /// EE kernel scratch base for `LoadExecPS2` (`06h`) and `rom0:OSDSYS`
@@ -368,6 +379,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let lbl_sys_74 = a.new_label();
     let lbl_sys_76 = a.new_label();
     let lbl_sys_77 = a.new_label();
+    let sub_sif1_pump = a.new_label();
     let lbl_sys_78 = a.new_label();
     let lbl_sys_79 = a.new_label();
     let lbl_sys_7a = a.new_label();
@@ -474,6 +486,8 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_SIF_DMA_ID);
     a.sw(reg::ZERO, reg::T0, DATA_SIF_LAST_ID);
+    a.sw(reg::ZERO, reg::T0, DATA_SIF_HEAD);
+    a.sw(reg::ZERO, reg::T0, DATA_SIF_TAIL);
     a.sw(reg::T1, reg::T0, DATA_CUR_TID); // main thread tid = 1
     a.sw(reg::ZERO, reg::T0, DATA_NEED_RESCHED);
     a.sw(reg::T1, reg::T0, DATA_NEXT_HANDLER_ID); // handler IDs start at 1
@@ -893,6 +907,9 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bne(reg::S1, reg::T0, int1_loop);
     a.nop();
     a.bind(int1_done);
+    // Advance any queued EE SIF1 DMA chains once DMAC ch 6 finishes.
+    a.bal(sub_sif1_pump);
+    a.nop();
 
     // Interrupt epilogue: leave interrupt depth, re-assert `EXL = 1`, check reschedule.
     a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
@@ -1217,20 +1234,85 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jr(reg::RA);
     a.nop();
 
+    // Internal helper: `sub_sif1_pump` (leaf-safe; clobbers only `$t0..$t4`).
+    // If the EE SIF1 ring queue is non-empty and DMAC ch 6 (`D6_CHCR.STR`) has
+    // finished the active head slot, retires `HEAD` and launches the next
+    // queued slot (if any) on channel 6.
+    a.bind(sub_sif1_pump);
+    let pump_ret = a.new_label();
+    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.lw(reg::T1, reg::T0, DATA_SIF_HEAD);
+    a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
+    a.beq(reg::T1, reg::T2, pump_ret);
+    a.nop();
+    a.li32(reg::T3, EE_D6_CHCR);
+    a.lw(reg::T4, reg::T3, 0);
+    a.andi(reg::T4, reg::T4, 0x0100);
+    a.bne(reg::T4, reg::ZERO, pump_ret);
+    a.nop();
+    // Active head slot finished -> advance HEAD.
+    a.addiu(reg::T1, reg::T1, 1);
+    a.sw(reg::T1, reg::T0, DATA_SIF_HEAD);
+    a.beq(reg::T1, reg::T2, pump_ret);
+    a.nop();
+    // Launch next queued slot `(HEAD & 15)` on EE DMAC ch 6 (SIF1).
+    a.li32(reg::T3, EE_D_CTRL);
+    a.lw(reg::T4, reg::T3, 0);
+    a.ori(reg::T4, reg::T4, 1);
+    a.sw(reg::T4, reg::T3, 0);
+    a.li32(reg::T3, EE_D_STAT);
+    a.addiu(reg::T4, reg::ZERO, 1 << 6);
+    a.sw(reg::T4, reg::T3, 0); // W1C clear stale CIS6 before relaunch
+    a.li32(reg::T3, EE_D6_QWC);
+    a.sw(reg::ZERO, reg::T3, 0);
+    a.andi(reg::T4, reg::T1, EE_SIF_RING_MASK as u16);
+    a.sll(reg::T4, reg::T4, 12);
+    a.li32(reg::T3, EE_SIF_CHAIN_PHYS);
+    a.or(reg::T4, reg::T4, reg::T3);
+    a.li32(reg::T3, EE_D6_TADR);
+    a.sw(reg::T4, reg::T3, 0);
+    a.li32(reg::T3, EE_D6_CHCR);
+    a.li32(reg::T4, 0x0105); // DIR=1, MOD=1 (chain), STR=1
+    a.sw(reg::T4, reg::T3, 0);
+    a.bind(pump_ret);
+    a.jr(reg::RA);
+    a.nop();
+
     // Syscall `76h` (Query SIF DMA transfer status: `> 0` queued, `0` active,
     // `< 0` done; `ps2tek`, "BIOS EE Syscalls" 76h).
     a.bind(lbl_sys_76);
+    a.mov(reg::T8, reg::RA);
+    a.bal(sub_sif1_pump);
+    a.nop();
+    a.mov(reg::RA, reg::T8);
     let sys76_done = a.new_label();
     a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
-    a.lw(reg::T1, reg::T0, DATA_SIF_LAST_ID);
-    a.bne(reg::A0, reg::T1, sys76_done);
+    a.lw(reg::T1, reg::T0, DATA_SIF_HEAD);
+    a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
+    a.beq(reg::T1, reg::T2, sys76_done);
     a.nop();
-    a.li32(reg::T0, EE_D6_CHCR);
-    a.lw(reg::T1, reg::T0, 0);
-    a.andi(reg::T1, reg::T1, 0x0100);
-    a.beq(reg::T1, reg::ZERO, sys76_done);
+    // Active transfer ID is `EE_SIF_SLOT_IDS_ADDR[HEAD & 15]`.
+    a.andi(reg::T3, reg::T1, EE_SIF_RING_MASK as u16);
+    a.sll(reg::T3, reg::T3, 2);
+    a.li32(reg::T4, EE_SIF_SLOT_IDS_ADDR);
+    a.addu(reg::T4, reg::T4, reg::T3);
+    a.lw(reg::T3, reg::T4, 0); // active_id
+    let sys76_not_active = a.new_label();
+    a.bne(reg::A0, reg::T3, sys76_not_active);
     a.nop();
     a.mov(reg::V0, reg::ZERO); // active
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(sys76_not_active);
+    // If `(trid - active_id) <= 0` or `(last_id - trid) < 0`, it is already done.
+    a.subu(reg::T4, reg::A0, reg::T3);
+    a.blez(reg::T4, sys76_done);
+    a.nop();
+    a.lw(reg::T5, reg::T0, DATA_SIF_LAST_ID);
+    a.subu(reg::T4, reg::T5, reg::A0);
+    a.bltz(reg::T4, sys76_done);
+    a.nop();
+    a.addiu(reg::V0, reg::ZERO, 1); // queued behind active transfer
     a.jr(reg::RA);
     a.nop();
     a.bind(sys76_done);
@@ -1240,31 +1322,50 @@ pub fn build_ee_kernel() -> EeKernelBuild {
 
     // Syscall `77h` (Queue SIF1 DMA transfer array `($a0 = sdd, $a1 = len)` and
     // return a non-zero transfer ID; `ps2tek`, "BIOS EE Syscalls" 77h, "SIF DMA").
+    // Uses a 16-slot ring buffer so new transfers queue cleanly without spinning
+    // with interrupts masked when an earlier SIF1 DMA is still draining.
     // Not known: `SifDmaTransfer.attr` flag meanings (`docs/hw/bios.md`).
     a.bind(lbl_sys_77);
     let sys77_zero = a.new_label();
     a.blez(reg::A1, sys77_zero);
     a.nop();
-    // Wait briefly if an earlier SIF1 transfer is still active before reusing
-    // the chain buffer; if still busy (e.g. IOP stalled waiting for EE to re-arm
-    // SIF0 in an interrupt handler), return 0 (standard `sceSifSetDma` busy
-    // status) so user mode retries with interrupts enabled instead of deadlocking.
+    // Reap any completed head slot first.
+    a.mov(reg::T8, reg::RA);
+    a.bal(sub_sif1_pump);
+    a.nop();
+    a.mov(reg::RA, reg::T8);
+
+    // Check if the 16-slot ring buffer has space (`TAIL - HEAD < 16`). If full,
+    // wait briefly for the active slot to finish; return 0 only if still full.
+    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.lw(reg::T1, reg::T0, DATA_SIF_HEAD);
+    a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
+    a.subu(reg::T3, reg::T2, reg::T1);
+    a.sltiu(reg::T4, reg::T3, EE_SIF_RING_SLOTS as i16);
+    let sys77_ready = a.new_label();
+    a.bne(reg::T4, reg::ZERO, sys77_ready);
+    a.nop();
     a.li32(reg::T0, EE_D6_CHCR);
-    a.lui(reg::T2, 1); // 65536 poll iterations
+    a.lui(reg::T2, 1); // 65536 poll iterations if all 16 slots are full
     let sys77_wait = a.here();
     a.lw(reg::T1, reg::T0, 0);
     a.andi(reg::T1, reg::T1, 0x0100);
-    let sys77_ready = a.new_label();
-    a.beq(reg::T1, reg::ZERO, sys77_ready);
+    let sys77_reap_full = a.new_label();
+    a.beq(reg::T1, reg::ZERO, sys77_reap_full);
     a.nop();
     a.addiu(reg::T2, reg::T2, -1);
     a.bne(reg::T2, reg::ZERO, sys77_wait);
     a.nop();
     a.beq(reg::ZERO, reg::ZERO, sys77_zero);
     a.nop();
+    a.bind(sys77_reap_full);
+    a.mov(reg::T8, reg::RA);
+    a.bal(sub_sif1_pump);
+    a.nop();
+    a.mov(reg::RA, reg::T8);
     a.bind(sys77_ready);
 
-    // Clamp `len` to 64 descriptors (64 * 48 = 3072 <= 4096 B chain buffer).
+    // Clamp `len` to 64 descriptors (64 * 48 = 3072 <= 4096 B slot).
     a.mov(reg::T1, reg::A1);
     a.sltiu(reg::T2, reg::T1, 65);
     let sys77_len_ok = a.new_label();
@@ -1279,8 +1380,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.li32(reg::T7, 0x00FF_FFFF);
     a.and(reg::T9, reg::T9, reg::T7);
 
+    // Compute KSEG1 chain write cursor for slot `(TAIL & 15)`.
+    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
+    a.andi(reg::T2, reg::T2, EE_SIF_RING_MASK as u16);
+    a.sll(reg::T2, reg::T2, 12);
+    a.li32(reg::T7, EE_SIF_CHAIN_ADDR);
+    a.or(reg::T2, reg::T2, reg::T7); // chain write cursor
     a.mov(reg::T0, reg::A0); // sdd pointer
-    a.li32(reg::T2, EE_SIF_CHAIN_ADDR); // chain write cursor
     let sys77_loop = a.here();
     a.lw(reg::T3, reg::T0, 0); // src
     a.lw(reg::T4, reg::T0, 4); // dest (IOP RAM)
@@ -1364,22 +1471,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bne(reg::T1, reg::ZERO, sys77_loop);
     a.nop();
 
-    // Ensure EE DMAC master enable (`D_CTRL.DMAE = 1`) and launch ch 6 (SIF1).
-    a.li32(reg::T0, EE_D_CTRL);
-    a.lw(reg::T1, reg::T0, 0);
-    a.ori(reg::T1, reg::T1, 1);
-    a.sw(reg::T1, reg::T0, 0);
-
-    a.li32(reg::T0, EE_D6_QWC);
-    a.sw(reg::ZERO, reg::T0, 0);
-    a.li32(reg::T0, EE_D6_TADR);
-    a.li32(reg::T1, EE_SIF_CHAIN_PHYS);
-    a.sw(reg::T1, reg::T0, 0);
-    a.li32(reg::T0, EE_D6_CHCR);
-    a.li32(reg::T1, 0x0105); // DIR=1, MOD=1 (chain), STR=1
-    a.sw(reg::T1, reg::T0, 0);
-
-    // Allocate and return a non-zero positive transfer ID.
+    // Allocate a non-zero positive transfer ID and record it in slot `TAIL & 15`.
     a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
     a.lw(reg::V0, reg::T0, DATA_SIF_DMA_ID);
     a.sw(reg::V0, reg::T0, DATA_SIF_LAST_ID);
@@ -1390,6 +1482,69 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.addiu(reg::T1, reg::ZERO, 1);
     a.bind(sys77_id_ok);
     a.sw(reg::T1, reg::T0, DATA_SIF_DMA_ID);
+
+    a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
+    a.andi(reg::T3, reg::T2, EE_SIF_RING_MASK as u16); // slot = TAIL & 15
+    a.sll(reg::T4, reg::T3, 2);
+    a.li32(reg::T5, EE_SIF_SLOT_IDS_ADDR);
+    a.addu(reg::T5, reg::T5, reg::T4);
+    a.sw(reg::V0, reg::T5, 0);
+
+    a.lw(reg::T4, reg::T0, DATA_SIF_HEAD);
+    a.addiu(reg::T5, reg::T2, 1);
+    a.sw(reg::T5, reg::T0, DATA_SIF_TAIL);
+
+    // If the queue was empty (`old TAIL == HEAD`), launch DMAC ch 6 immediately.
+    // Otherwise leave the active slot running and ensure `D_STAT` mask bit 22
+    // (`CIM6`) is enabled so `INT1` pumps the queued slot when ch 6 completes.
+    let sys77_queued = a.new_label();
+    a.bne(reg::T2, reg::T4, sys77_queued);
+    a.nop();
+
+    a.li32(reg::T0, EE_D_CTRL);
+    a.lw(reg::T1, reg::T0, 0);
+    a.ori(reg::T1, reg::T1, 1);
+    a.sw(reg::T1, reg::T0, 0);
+    a.li32(reg::T0, EE_D_STAT);
+    a.addiu(reg::T1, reg::ZERO, 1 << 6);
+    a.sw(reg::T1, reg::T0, 0); // W1C clear stale CIS6
+    a.li32(reg::T0, EE_D6_QWC);
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.sll(reg::T3, reg::T3, 12);
+    a.li32(reg::T1, EE_SIF_CHAIN_PHYS);
+    a.or(reg::T1, reg::T1, reg::T3);
+    a.li32(reg::T0, EE_D6_TADR);
+    a.sw(reg::T1, reg::T0, 0);
+    a.li32(reg::T0, EE_D6_CHCR);
+    a.li32(reg::T1, 0x0105); // DIR=1, MOD=1 (chain), STR=1
+    a.sw(reg::T1, reg::T0, 0);
+    a.jr(reg::RA);
+    a.nop();
+
+    a.bind(sys77_queued);
+    // Check if the active transfer finished while we built this chain.
+    a.mov(reg::T8, reg::RA);
+    a.bal(sub_sif1_pump);
+    a.nop();
+    a.mov(reg::RA, reg::T8);
+    // If more than one slot is still pending (`TAIL - HEAD > 1`), enable CIM6
+    // (`D_STAT` bit 22) if currently 0 so ch 6 completion wakes `sub_sif1_pump`.
+    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.lw(reg::T1, reg::T0, DATA_SIF_HEAD);
+    a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
+    a.subu(reg::T3, reg::T2, reg::T1);
+    a.sltiu(reg::T4, reg::T3, 2);
+    let sys77_ret = a.new_label();
+    a.bne(reg::T4, reg::ZERO, sys77_ret);
+    a.nop();
+    a.li32(reg::T0, EE_D_STAT);
+    a.lw(reg::T1, reg::T0, 0);
+    a.li32(reg::T2, 1 << 22);
+    a.and(reg::T3, reg::T1, reg::T2);
+    a.bne(reg::T3, reg::ZERO, sys77_ret);
+    a.nop();
+    a.sw(reg::T2, reg::T0, 0); // toggle CIM6 0 -> 1
+    a.bind(sys77_ret);
     a.jr(reg::RA);
     a.nop();
 
@@ -1563,7 +1718,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // Kernel SIF/CDVDFSV helpers, `LoadExecPS2` (`06h`), `ExecPS2` (`07h`),
     // and standalone `rom0:OSDSYS` disc/ELF launcher.
     // ------------------------------------------------------------------------
-    let sif_helpers = emit_kernel_sif_helpers(&mut a, lbl_sys_77, lbl_sys_78);
+    let sif_helpers = emit_kernel_sif_helpers(&mut a, lbl_sys_76, lbl_sys_77, lbl_sys_78);
     emit_sys_07_execps2(&mut a, lbl_sys_07, s3.reset_tables, lbl_launcher_wait);
     emit_sys_06_loadexecps2(
         &mut a,
@@ -1708,6 +1863,7 @@ struct KernelSifHelpers {
 /// remain coherent regardless of D-cache state.
 fn emit_kernel_sif_helpers(
     a: &mut Assembler,
+    lbl_sys_76: Label,
     lbl_sys_77: Label,
     lbl_sys_78: Label,
 ) -> KernelSifHelpers {
@@ -1744,13 +1900,15 @@ fn emit_kernel_sif_helpers(
     a.mov(reg::A1, reg::S1);
     a.jal(lbl_sys_77);
     a.nop();
+    a.mov(reg::S1, reg::V0); // transfer ID to wait on
 
-    // Wait for SIF1 channel 6 completion (`D6_CHCR.STR == 0`).
-    a.li32(reg::T0, EE_D6_CHCR);
+    // Wait for SIF1 transfer completion (`SifDmaStat(id) < 0`), pumping any
+    // previously queued chains even when interrupts are masked.
     let wait_sif1 = a.here();
-    a.lw(reg::T1, reg::T0, 0);
-    a.andi(reg::T1, reg::T1, 0x0100);
-    a.bne(reg::T1, reg::ZERO, wait_sif1);
+    a.mov(reg::A0, reg::S1);
+    a.jal(lbl_sys_76);
+    a.nop();
+    a.bgez(reg::V0, wait_sif1);
     a.nop();
 
     let tx_done = a.new_label();
@@ -1780,13 +1938,16 @@ fn emit_kernel_sif_helpers(
     a.addiu(reg::SP, reg::SP, -16);
     a.sw(reg::RA, reg::SP, 0);
 
-    // Wait for any in-flight SIF1 transfer, then enable DMAC master bit.
+    // Wait for any in-flight SIF1 transfer, then reset ring indices and enable DMAC master bit.
     a.li32(reg::T0, EE_D6_CHCR);
     let init_wait_d6 = a.here();
     a.lw(reg::T1, reg::T0, 0);
     a.andi(reg::T1, reg::T1, 0x0100);
     a.bne(reg::T1, reg::ZERO, init_wait_d6);
     a.nop();
+    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.sw(reg::ZERO, reg::T0, DATA_SIF_HEAD);
+    a.sw(reg::ZERO, reg::T0, DATA_SIF_TAIL);
     a.li32(reg::T0, EE_D_CTRL);
     a.lw(reg::T1, reg::T0, 0);
     a.ori(reg::T1, reg::T1, 1);
