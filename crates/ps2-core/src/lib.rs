@@ -534,6 +534,9 @@ impl DmaPeers for MachineDmaPeers<'_> {
                 Some(self.vifs.vif0.dreq(now))
             }
             EeChannel::Vif1 => {
+                if !self.vifs.vif1.is_reverse_fdr() && self.vifs.vif1.fifo_free_qwords() > 0 {
+                    return Some(true);
+                }
                 self.catch_up_vu1_to(now);
                 if self.vifs.vif1.at < now {
                     catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
@@ -571,11 +574,17 @@ impl DmaPeers for MachineDmaPeers<'_> {
                 Some(self.vifs.vif0.transfer_qwords(dir, data, now))
             }
             EeChannel::Vif1 => {
-                self.catch_up_vu1_to(now);
-                if self.vifs.vif1.at < now {
-                    catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
-                }
                 if dir == Direction::FromPeer {
+                    self.catch_up_vu1_to(now);
+                    if self.vifs.vif1.at < now {
+                        catch_up_vif_to(
+                            &mut self.vifs.vif1,
+                            &mut self.vus.vu1,
+                            self.gif,
+                            self.gs,
+                            now,
+                        );
+                    }
                     let mut total = 0usize;
                     while total < data.len() {
                         pump_gs_to_vif1(&mut self.vifs.vif1, self.gif, self.gs, now);
@@ -587,32 +596,37 @@ impl DmaPeers for MachineDmaPeers<'_> {
                     }
                     Some(total)
                 } else {
+                    if self.vifs.vif1.at < now {
+                        if !self.vifs.vif1.can_step() {
+                            self.catch_up_vu1_to(now);
+                        }
+                        catch_up_vif_to(
+                            &mut self.vifs.vif1,
+                            &mut self.vus.vu1,
+                            self.gif,
+                            self.gs,
+                            now,
+                        );
+                    }
                     let mut total = 0usize;
                     while total < data.len() {
-                        let q_now = now.saturating_add((total as u64) * 2);
-                        self.catch_up_vu1_to(q_now);
-                        if self.vifs.vif1.at < q_now {
-                            catch_up_vif_to(
-                                &mut self.vifs.vif1,
-                                &mut self.vus.vu1,
-                                self.gif,
-                                self.gs,
-                                q_now,
-                            );
-                        }
-                        let moved = self.vifs.vif1.transfer_qwords(dir, &mut data[total..], q_now);
+                        let moved = self.vifs.vif1.push_qwords_fast(&data[total..]);
                         total += moved;
                         if moved > 0 {
-                            // Immediately unpack/stream VIF1 into VU1/GIF when VIF1 can
-                            // progress so 16-qword DMAC batches never fill VIF1's 16-qword
-                            // FIFO and falsely stall DMAC on `waiting_dreq` between bursts.
                             let drain_to = now.saturating_add((total as u64) * 2);
-                            self.catch_up_vu1_to(drain_to);
                             refresh_single_vif_signals(
                                 &mut self.vifs.vif1,
                                 &self.vus.vu1,
                                 self.gif,
                             );
+                            if !self.vifs.vif1.can_step() {
+                                self.catch_up_vu1_to(drain_to);
+                                refresh_single_vif_signals(
+                                    &mut self.vifs.vif1,
+                                    &self.vus.vu1,
+                                    self.gif,
+                                );
+                            }
                             if self.vifs.vif1.can_step() {
                                 catch_up_vif_to(
                                     &mut self.vifs.vif1,
@@ -625,7 +639,7 @@ impl DmaPeers for MachineDmaPeers<'_> {
                         }
                         if total >= data.len()
                             || moved == 0
-                            || self.vifs.vif1.fifo_free_qwords() == 0
+                            || self.vifs.vif1.fifo_free_qwords() < 8
                         {
                             break;
                         }
@@ -735,21 +749,26 @@ impl DmaPeers for MachineDmaPeers<'_> {
                 return None;
             }
             refresh_single_vif_signals(&mut self.vifs.vif1, &self.vus.vu1, self.gif);
-            if self.vifs.vif1.fifo_free_qwords() > 0 {
-                return Some(cur);
-            }
             // Case 1: VIF1 itself can step (e.g. unpacking compressed V4-8 / V3-16
-            // vertices out of a full 16-qword FIFO). Advance VIF1 in small steps
-            // until at least one FIFO slot opens (or VIF1 hits a VU1/GIF stall).
+            // vertices out of a mostly-full FIFO). Drain in 64-cycle bursts until
+            // at least 12 FIFO slots are open (or VIF1 finishes / hits a VU1/GIF stall)
+            // so DMAC transfers full bursts and VIF1 stays on `bulk_unpack_direct`.
             if self.vifs.vif1.can_step() {
-                let step_to = cur.saturating_add(16).min(limit);
-                self.catch_up_vu1_to(step_to);
+                if self.vifs.vif1.fifo_free_qwords() >= 12 {
+                    return Some(cur);
+                }
+                let step_to = cur.saturating_add(64).min(limit);
                 catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, step_to);
                 cur = self.vifs.vif1.at.max(step_to).min(limit);
-                if self.vifs.vif1.fifo_free_qwords() > 0 {
+                if self.vifs.vif1.fifo_free_qwords() >= 12
+                    || (!self.vifs.vif1.can_step() && self.vifs.vif1.fifo_free_qwords() > 0)
+                {
                     return Some(cur);
                 }
                 continue;
+            }
+            if self.vifs.vif1.fifo_free_qwords() > 0 {
+                return Some(cur);
             }
             // Case 2: VIF1 is stalled on VU1 running (`MSCAL`/`MSCNT`/`FLUSH`).
             if self.vus.vu1.running && self.vus.vu1.at < limit {
@@ -3178,16 +3197,10 @@ impl Machine {
     /// Next slice or pipeline deadline for VU1 in micro mode, or [`NEVER`] when idle.
     #[must_use]
     pub fn vu1_next_event(&self) -> Cycle {
-        let slice = if self.vu1_micro_active {
-            let vif1_waiting = self.vus.vu1.running
-                && (self.bus.channels[EeChannel::Vif1 as usize].active()
-                    || self.vifs.vif1.fifo_free_qwords() < 16);
-            let step = if vif1_waiting { self.slice_cycles.min(512) } else { self.slice_cycles };
-            self.vus.vu1.at.saturating_add(step)
-        } else {
-            NEVER
-        };
-        slice.min(self.vus.vu1.next_event())
+        if !self.vu1_micro_active && self.vus.vu1.is_completely_idle() {
+            return NEVER;
+        }
+        self.vus.vu1.at.saturating_add(self.slice_cycles)
     }
 
     /// Synchronizes INT0, INT1, and `CPCOND0` from the bus into the EE's COP0.

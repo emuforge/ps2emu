@@ -100,6 +100,7 @@ enum FrameCmd {
     VramCopy { src_off: u64, dst_off: u64, size: u64 },
     DrawRuns { run_start: usize, run_end: usize },
     SyncRtToVram { rt_key: RtKey, height_1x: u32, psm: Psm },
+    UploadVramToRt { rt_key: RtKey },
     SyncVramToDepth { zb_key: ZbKey, zpsm: Psm, width_1x: u32, height_1x: u32 },
 }
 
@@ -798,82 +799,6 @@ impl VulkanGsBackend {
             run_pipes.push(pipe);
         }
 
-        // Upload any RTs that were overwritten by CPU VRAM writes before drawing on them.
-        // Leading VRAM copies are executed first so `vram_buf` holds fresh CPU pixels.
-        let mut rts_needing_upload: Vec<RtKey> = Vec::new();
-        for run in &self.runs {
-            if let Some(rt) = self.color_rts.get(&run.rt_key)
-                && rt.needs_vram_upload
-                && !rts_needing_upload.contains(&run.rt_key)
-            {
-                rts_needing_upload.push(run.rt_key);
-            }
-        }
-        let mut cmd_start_idx = 0usize;
-        if !rts_needing_upload.is_empty() {
-            let mut leading_copies: Vec<vk::BufferCopy> = Vec::new();
-            while cmd_start_idx < self.frame_cmds.len() {
-                if let FrameCmd::VramCopy { src_off, dst_off, size } =
-                    self.frame_cmds[cmd_start_idx]
-                {
-                    leading_copies.push(vk::BufferCopy {
-                        src_offset: src_off,
-                        dst_offset: dst_off,
-                        size,
-                    });
-                    cmd_start_idx += 1;
-                } else {
-                    break;
-                }
-            }
-            if !leading_copies.is_empty() {
-                self.ctx.begin_cmd()?;
-                self.ctx.cmd_copy_buffer_regions(&self.vram_stage, &self.vram_buf, &leading_copies);
-                self.ctx.cmd_full_barrier();
-                self.ctx.submit_and_wait()?;
-            }
-            for rk in rts_needing_upload {
-                let (w1, h1, psm_u, ds_blit) = {
-                    let rt = &self.color_rts[&rk];
-                    let eff_h = if rt.used_height_1x > 0 {
-                        rt.used_height_1x.min(rt.height_1x)
-                    } else {
-                        rt.height_1x
-                    };
-                    (rt.width_1x, eff_h, rt.psm as u32, rt.ds_blit)
-                };
-                self.ctx.begin_cmd()?;
-                if let Some(rt) = self.color_rts.get_mut(&rk) {
-                    if rt.image.layout == vk::ImageLayout::UNDEFINED {
-                        self.ctx.cmd_clear_color_image(&mut rt.image);
-                    }
-                    self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
-                }
-                let push = pack_u32s(&[
-                    0, // mode 0: 1x VRAM -> upscaled RT
-                    rk.fbp_pages * 32,
-                    rk.fbw_blocks.max(1),
-                    psm_u,
-                    w1,
-                    h1,
-                    self.active_scale,
-                    0,
-                ]);
-                self.ctx.cmd_dispatch_compute(
-                    &self.cp_vram_blit,
-                    ds_blit,
-                    &push,
-                    (w1 * self.active_scale).div_ceil(16),
-                    (h1 * self.active_scale).div_ceil(16),
-                );
-                self.ctx.cmd_full_barrier();
-                self.ctx.submit_and_wait()?;
-                if let Some(rt) = self.color_rts.get_mut(&rk) {
-                    rt.needs_vram_upload = false;
-                }
-            }
-        }
-
         self.ctx.begin_cmd()?;
 
         // Initialize any freshly created UNDEFINED RTs / depth targets once.
@@ -888,10 +813,10 @@ impl VulkanGsBackend {
             }
         }
 
-        // Execute interleaved VRAM copies, render passes, RTT downsamples, and
-        // color-to-depth syncs inside ONE single command buffer (zero mid-frame stalls).
+        // Execute interleaved VRAM copies, RT uploads, render passes, RTT downsamples,
+        // and color-to-depth syncs inside ONE single command buffer (zero mid-frame stalls).
         let mut copy_batch: Vec<vk::BufferCopy> = Vec::new();
-        let mut ci = cmd_start_idx;
+        let mut ci = 0usize;
         while ci < self.frame_cmds.len() {
             match self.frame_cmds[ci] {
                 FrameCmd::VramCopy { .. } => {
@@ -910,6 +835,38 @@ impl VulkanGsBackend {
                     }
                     self.ctx.cmd_copy_buffer_regions(&self.vram_stage, &self.vram_buf, &copy_batch);
                     self.ctx.cmd_full_barrier();
+                }
+                FrameCmd::UploadVramToRt { rt_key } => {
+                    if let Some(rt) = self.color_rts.get_mut(&rt_key) {
+                        let eff_h = if rt.used_height_1x > 0 {
+                            rt.used_height_1x.min(rt.height_1x)
+                        } else {
+                            rt.height_1x
+                        };
+                        let w1 = rt.width_1x;
+                        let psm_u = rt.psm as u32;
+                        let ds_blit = rt.ds_blit;
+                        self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
+                        let push = pack_u32s(&[
+                            0, // mode 0: 1x VRAM -> upscaled RT
+                            rt_key.fbp_pages * 32,
+                            rt_key.fbw_blocks.max(1),
+                            psm_u,
+                            w1,
+                            eff_h,
+                            self.active_scale,
+                            0,
+                        ]);
+                        self.ctx.cmd_dispatch_compute(
+                            &self.cp_vram_blit,
+                            ds_blit,
+                            &push,
+                            (w1 * self.active_scale).div_ceil(16),
+                            (eff_h * self.active_scale).div_ceil(16),
+                        );
+                        self.ctx.cmd_full_barrier();
+                    }
+                    ci += 1;
                 }
                 FrameCmd::SyncRtToVram { rt_key, height_1x, psm } => {
                     if let Some(rt) = self.color_rts.get_mut(&rt_key) {
@@ -1183,13 +1140,10 @@ impl GsBackend for VulkanGsBackend {
         if !any_changed {
             return;
         }
-        if overlaps_rt {
-            // CPU overwrote a render target drawn earlier in this frame: flush pending
-            // draws first so subsequent draws upload the fresh CPU pixels cleanly.
-            let _ = self.flush_draws();
-        } else if overlaps_queued {
-            // Defer into the same Vulkan command buffer instead of stalling on a fence:
-            // close the open draw batch so it sees the old VRAM bytes before updating shadow.
+        if overlaps_rt || overlaps_queued {
+            // Defer into the same Vulkan command buffer instead of stalling on a mid-frame
+            // fence: close the open draw batch so prior draws/RTs execute before the fresh
+            // CPU VRAM upload is applied.
             self.close_open_draw_runs();
         }
         for (word_idx, &chg_word) in changed.iter().enumerate() {
@@ -1208,6 +1162,7 @@ impl GsBackend for VulkanGsBackend {
         // CPU VRAM is now newer than any cached GPU RT whose active page range was
         // overwritten: clear `dirty_in_vram` and mark `needs_vram_upload` so future
         // GPU draws on that RT composite over the fresh CPU pixels.
+        let mut invalidated_rts: Vec<RtKey> = Vec::new();
         for (&rk, rt) in &mut self.color_rts {
             if !rt.dirty_in_vram && !rt.has_gpu_draws {
                 continue;
@@ -1225,12 +1180,16 @@ impl GsBackend for VulkanGsBackend {
             if hit_pages > 0 {
                 rt.dirty_in_vram = false;
                 rt.needs_vram_upload = true;
+                invalidated_rts.push(rk);
                 // If CPU overwrote most of a framebuffer (e.g. FMV/2D upload),
                 // let display readout fall back to CPU VRAM until GPU draws again.
                 if hit_pages * 2 >= total.max(1) {
                     rt.has_gpu_draws = false;
                 }
             }
+        }
+        for rk in invalidated_rts {
+            self.pending_dirty_rts.remove(&rk);
         }
         if self.vram_upload_staging.len() >= 16 * 1024 * 1024 {
             let _ = self.flush_draws();
@@ -1252,6 +1211,16 @@ impl GsBackend for VulkanGsBackend {
         let zpsm = prim.ctx.zbuf_psm();
         let rt_key = RtKey { fbp_pages, fbw_blocks };
         let zb_key = ZbKey { zbp_pages, fbw_blocks };
+
+        // If CPU VRAM writes overwrote this RT since its last GPU draw, schedule
+        // an inline VRAM -> RT blit inside the same command buffer before drawing.
+        if self.color_rts.get(&rt_key).is_some_and(|rt| rt.needs_vram_upload) {
+            self.close_open_draw_runs();
+            self.frame_cmds.push(FrameCmd::UploadVramToRt { rt_key });
+            if let Some(rt) = self.color_rts.get_mut(&rt_key) {
+                rt.needs_vram_upload = false;
+            }
+        }
 
         // If this textured draw samples another RT that has dirty GPU draws,
         // schedule a deferred downsample into `vram_buf` inside the same command buffer.

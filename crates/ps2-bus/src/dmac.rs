@@ -945,7 +945,12 @@ fn step_data(
         return 0;
     }
 
-    let mut batch = limit.min(BATCH_QWORDS as u64) as usize;
+    let max_batch: u64 = match ch {
+        EeChannel::Vif0 => 8,
+        EeChannel::Vif1 => 16,
+        _ => BATCH_QWORDS as u64,
+    };
+    let mut batch = limit.min(max_batch) as usize;
     let mut buf = [0u128; BATCH_QWORDS];
     let mfifo_wrap = channels[idx].mfifo_packet;
 
