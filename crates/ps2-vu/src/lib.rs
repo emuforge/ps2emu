@@ -1477,12 +1477,10 @@ impl Timed for Vu {
             if let Some(flag_due) = self.fmac.soonest_event() {
                 delta = delta.min(flag_due);
             }
-        }
-        if self.unit == Unit::Vu1 && self.xgkick.active && self.signals.gif_path1_ready {
-            // Let VU1 fill its 16-qword PATH1 staging buffer in one slice instead of
-            // waking the core scheduler every single cycle.
-            let room = PATH1_QUEUE_QWORDS.saturating_sub(usize::from(self.xgkick.out_len));
-            delta = delta.min((room as u64).max(1));
+            if self.unit == Unit::Vu1 && self.xgkick.active && self.signals.gif_path1_ready {
+                let room = PATH1_QUEUE_QWORDS.saturating_sub(usize::from(self.xgkick.out_len));
+                delta = delta.min((room as u64).max(1));
+            }
         }
         self.at.saturating_add(delta.max(1))
     }

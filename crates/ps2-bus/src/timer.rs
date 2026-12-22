@@ -87,6 +87,21 @@ pub const PAL_ACTIVE_LINES: Cycle = 286;
 /// Total scanlines per frame in PAL: 286 active + 26 blank (ps2tek, "EE Timers").
 pub const PAL_TOTAL_LINES: Cycle = 312;
 
+/// EE cycles per NTSC frame (`262 * 18740`).
+const NTSC_EE_PER_FRAME: Cycle = NTSC_TOTAL_LINES * NTSC_EE_PER_LINE;
+/// EE cycles per PAL frame (`312 * 18872`).
+const PAL_EE_PER_FRAME: Cycle = PAL_TOTAL_LINES * PAL_EE_PER_LINE;
+
+#[inline(always)]
+const fn div_line(c: Cycle, pal: bool) -> Cycle {
+    if pal { c / PAL_EE_PER_LINE } else { c / NTSC_EE_PER_LINE }
+}
+
+#[inline(always)]
+const fn div_frame(c: Cycle, pal: bool) -> Cycle {
+    if pal { c / PAL_EE_PER_FRAME } else { c / NTSC_EE_PER_FRAME }
+}
+
 /// Duration of HBLANK active pulse in EE cycles within a scanline.
 ///
 /// Not known: ps2tek gives total bus cycles per scanline (9370 NTSC, 9436 PAL)
@@ -239,17 +254,25 @@ impl Timer {
             (false, false) => return NEVER,
         };
 
-        let tick_period = self.tick_period_ee(pal);
-        let tick_cycle =
-            (at / tick_period).saturating_add(ticks_needed).saturating_mul(tick_period);
+        let clks = self.mode & MODE_CLKS_MASK;
+        let tick_cycle = match clks {
+            0 => ((at >> 1).saturating_add(ticks_needed)) << 1,
+            1 => ((at >> 5).saturating_add(ticks_needed)) << 5,
+            2 => ((at >> 9).saturating_add(ticks_needed)) << 9,
+            _ => {
+                let tick_period = Self::ee_per_line(pal);
+                div_line(at, pal).saturating_add(ticks_needed).saturating_mul(tick_period)
+            }
+        };
 
         if !gate_on {
             return tick_cycle;
         }
 
         let gate_mode = (self.mode >> MODE_GATM_SHIFT) & 0x3;
+        let vblank_gate = (self.mode & MODE_GATS) != 0;
         let (period, active_start) = self.gate_window(pal);
-        let base = (at / period) * period;
+        let base = if vblank_gate { div_frame(at, pal) } else { div_line(at, pal) } * period;
         let pos = at - base;
         if pos < active_start {
             let boundary = base.saturating_add(active_start);
@@ -273,16 +296,29 @@ impl Timer {
         }
 
         let gate_on = (self.mode & MODE_GATE) != 0;
+        let clks = self.mode & MODE_CLKS_MASK;
+        if !gate_on {
+            let ticks = match clks {
+                0 => (to >> 1) - (from >> 1),
+                1 => (to >> 5) - (from >> 5),
+                2 => (to >> 9) - (from >> 9),
+                _ => div_line(to, pal) - div_line(from, pal),
+            };
+            if ticks > 0 {
+                self.apply_ticks(ticks, irq, raised);
+            }
+            return;
+        }
+
         let gate_mode = (self.mode >> MODE_GATM_SHIFT) & 0x3;
-        let tick_period = self.tick_period_ee(pal);
+        let vblank_gate = (self.mode & MODE_GATS) != 0;
         let (gate_period, gate_active_start) = self.gate_window(pal);
 
         let mut cur = from;
         while cur < to {
-            let (seg_end, counting, edge) = if !gate_on {
-                (to, true, None)
-            } else {
-                let base = (cur / gate_period) * gate_period;
+            let (seg_end, counting, edge) = {
+                let base = if vblank_gate { div_frame(cur, pal) } else { div_line(cur, pal) }
+                    * gate_period;
                 let pos = cur - base;
                 if pos < gate_active_start {
                     let boundary = base.saturating_add(gate_active_start);
@@ -303,7 +339,12 @@ impl Timer {
             };
 
             if counting {
-                let ticks = (seg_end / tick_period) - (cur / tick_period);
+                let ticks = match clks {
+                    0 => (seg_end >> 1) - (cur >> 1),
+                    1 => (seg_end >> 5) - (cur >> 5),
+                    2 => (seg_end >> 9) - (cur >> 9),
+                    _ => div_line(seg_end, pal) - div_line(cur, pal),
+                };
                 if ticks > 0 {
                     self.apply_ticks(ticks, irq, raised);
                 }

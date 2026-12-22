@@ -93,6 +93,13 @@ pub trait EeBus: Device {
         None
     }
 
+    /// Fast O(1) check for whether any physical RAM page has been dirtied since
+    /// the last [`Self::take_dirty_ram_pages`] call.
+    #[inline(always)]
+    fn has_dirty_ram_pages(&self) -> bool {
+        false
+    }
+
     /// Copies and clears the 4 KiB physical RAM page dirty bitmap accumulated
     /// by DMA or bus writes since the last check. Returns `true` if any bit
     /// was set and written into `out`.

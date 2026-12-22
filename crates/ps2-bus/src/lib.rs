@@ -134,6 +134,13 @@ impl DmaDirtyPages {
         self.any = true;
     }
 
+    /// Returns whether any physical RAM page has been dirtied by DMA since the last take/clear.
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_any(&self) -> bool {
+        self.any
+    }
+
     /// Copies and clears all dirty page bits into `out`, returning `true` if any were set.
     #[inline]
     pub fn take_into(&mut self, out: &mut [u64; 128]) -> bool {

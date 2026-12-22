@@ -48,6 +48,20 @@ impl ClampConfig {
     }
 }
 
+/// Non-serialized generation counter bumped whenever the CLUT cache contents
+/// change, allowing hardware backends to skip per-primitive CLUT hashing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClutGen(pub u64);
+
+impl PartialEq for ClutGen {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ClutGen {}
+
 /// On-chip CLUT cache and `CBP0`/`CBP1` tracking registers (ps2tek, "GS
 /// Textures", `TEX0` bits 61..=63).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +74,8 @@ pub struct ClutCache {
     pub cbp1: u16,
     /// Cached RGBA8888 palette entries `256..512` (used by 16-bit CLUTs with `CSA >= 16`).
     pub entries_hi: [u32; CLUT_ENTRIES],
+    /// Non-serialized generation counter bumped whenever entries are reloaded.
+    pub generation: ClutGen,
 }
 
 impl Default for ClutCache {
@@ -69,13 +85,14 @@ impl Default for ClutCache {
             cbp0: u16::MAX,
             cbp1: u16::MAX,
             entries_hi: [0; CLUT_ENTRIES],
+            generation: ClutGen(1),
         }
     }
 }
 
 // Keep v1 layout (`entries`, `cbp0`, `cbp1`) in `state_struct!`; `entries_hi`
 // is serialized in `Gs::state_section` when `version >= 2`.
-state_struct!(ClutCache { entries, cbp0, cbp1 } skip { entries_hi });
+state_struct!(ClutCache { entries, cbp0, cbp1 } skip { entries_hi, generation });
 
 impl ClutCache {
     /// Reads a cached RGBA8888 palette entry (`0..512`).
@@ -95,6 +112,12 @@ impl ClutCache {
         } else {
             self.entries_hi[i - CLUT_ENTRIES] = rgba;
         }
+    }
+
+    /// Bumps the non-serialized CLUT generation counter.
+    #[inline]
+    pub fn bump_generation(&mut self) {
+        self.generation.0 = self.generation.0.wrapping_add(1).max(1);
     }
 
     /// Applies `TEX0`/`TEX2` CLUT cache load control (`CLD` bits 61..=63;
@@ -174,6 +197,7 @@ impl ClutCache {
                 self.set((base_offset + i) & entry_mask, rgba);
             }
         }
+        self.bump_generation();
     }
 }
 

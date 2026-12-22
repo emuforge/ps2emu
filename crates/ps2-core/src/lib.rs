@@ -113,7 +113,7 @@ pub const VERSION: u32 = 1;
 /// Not known: custom SIF ELFs, ps2autotests' VU tests and games will settle
 /// how short a slice must be (`docs/architecture.md`). 256 EE cycles (32 IOP
 /// cycles at 8:1) is the initial deterministic slice length.
-pub const DEFAULT_PROCESSOR_SLICE: Cycle = 256;
+pub const DEFAULT_PROCESSOR_SLICE: Cycle = 2048;
 
 /// Extra bus cost returned for regions routed by the core when the target part
 /// has not yet defined its own timing cost (not known; waits on timing tests).
@@ -1180,6 +1180,44 @@ fn catch_up_vif_to(
     }
 }
 
+/// Runs VU1 up to `now` (via `vu1_jit` if active), draining `XGKICK` PATH1
+/// quadwords straight into `gif`/`gs` whenever the 16-qword staging buffer
+/// fills so VU1 can stream full 3D mesh batches without 16-cycle machine wakeups.
+fn catch_up_vu1_streaming(
+    vu1: &mut ps2_vu::Vu,
+    mut vu1_jit: Option<&mut ps2_vu_jit::VuJit>,
+    gif: &mut ps2_gif::Gif,
+    gs: &mut ps2_gs::Gs,
+    now: Cycle,
+) {
+    while vu1.at < now {
+        let step_to = if vu1.xgkick.active && vu1.signals.gif_path1_ready {
+            let room = ps2_vu::pipeline::PATH1_QUEUE_QWORDS
+                .saturating_sub(usize::from(vu1.xgkick.out_len))
+                .max(1) as u64;
+            vu1.at.saturating_add(room).min(now)
+        } else {
+            now
+        };
+        let prev_at = vu1.at;
+        if let Some(jit) = vu1_jit.as_deref_mut() {
+            jit.catch_up(vu1, step_to);
+        } else {
+            vu1.catch_up(step_to);
+        }
+        drain_vu1_path1(vu1, gif, gs, now);
+        vu1.signals.gif_path1_ready = !gif.is_paused()
+            && !gif.dir_gs_to_ee
+            && matches!(gif.arbiter.active(), None | Some(GifPath::Path1));
+        if vu1.at <= prev_at || vu1.is_completely_idle() {
+            if vu1.is_completely_idle() {
+                vu1.at = now;
+            }
+            break;
+        }
+    }
+}
+
 /// Streams ready VU1 `XGKICK` quadwords into GIF PATH1 and onto the GS.
 fn drain_vu1_path1(vu1: &mut ps2_vu::Vu, gif: &mut ps2_gif::Gif, gs: &mut ps2_gs::Gs, now: Cycle) {
     if vu1.xgkick.out_len > 0
@@ -1325,6 +1363,8 @@ pub struct BusView<'a> {
     vu1_micro_active: &'a mut bool,
     signals_dirty: bool,
     peers: Option<&'a mut dyn DmaPeers>,
+    vu0_jit: Option<&'a mut ps2_vu_jit::VuJit>,
+    vu1_jit: Option<&'a mut ps2_vu_jit::VuJit>,
 }
 
 impl BusView<'_> {
@@ -1450,7 +1490,11 @@ impl BusView<'_> {
         if now > self.vus.vu0.at {
             let was_running = self.vus.vu0.running;
             sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
-            self.vus.vu0.catch_up(now);
+            if let Some(jit) = self.vu0_jit.as_deref_mut() {
+                jit.catch_up(&mut self.vus.vu0, now);
+            } else {
+                self.vus.vu0.catch_up(now);
+            }
             if was_running && !self.vus.vu0.running {
                 *self.vu0_micro_active = false;
             }
@@ -1467,11 +1511,16 @@ impl BusView<'_> {
         if now > self.vus.vu1.at {
             let was_running = self.vus.vu1.running;
             sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
-            self.vus.vu1.catch_up(now);
+            catch_up_vu1_streaming(
+                &mut self.vus.vu1,
+                self.vu1_jit.as_deref_mut(),
+                self.gif,
+                self.gs,
+                now,
+            );
             if was_running && !self.vus.vu1.running {
                 *self.vu1_micro_active = false;
             }
-            drain_vu1_path1(&mut self.vus.vu1, self.gif, self.gs, now);
             self.forward_ee_irqs(now);
             if *self.vu1_micro_active || self.vus.vu1.running {
                 self.deadline.earlier(self.vus.vu1.at.saturating_add(self.slice_cycles));
@@ -2014,6 +2063,11 @@ impl EeBus for BusView<'_> {
     #[inline]
     fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
         (!self.bus.any_dma_runnable()).then_some(self.bus.ram.as_mut_slice())
+    }
+
+    #[inline(always)]
+    fn has_dirty_ram_pages(&self) -> bool {
+        self.bus.dma_dirty_pages.has_any()
     }
 
     #[inline]
@@ -2700,13 +2754,9 @@ impl Machine {
         }
         if force_all || self.vu1_next_event() <= now {
             let was_running = self.vus.vu1.running;
-            if self.cpu_mode == CpuMode::Jit
-                && let Some(jit) = self.vu_jits.vu1.as_deref_mut()
-            {
-                jit.catch_up(&mut self.vus.vu1, now);
-            } else {
-                self.vus.vu1.catch_up(now);
-            }
+            let vu1_jit =
+                if self.cpu_mode == CpuMode::Jit { self.vu_jits.vu1.as_deref_mut() } else { None };
+            catch_up_vu1_streaming(&mut self.vus.vu1, vu1_jit, &mut self.gif, &mut self.gs, now);
             if was_running && !self.vus.vu1.running {
                 self.vu1_micro_active = false;
             }
@@ -2890,8 +2940,16 @@ impl Machine {
         peers: Option<&'a mut dyn DmaPeers>,
     ) -> Cycle {
         let jit = match self.cpu_mode {
-            CpuMode::Jit => self.ee_jit.get_or_init(),
+            CpuMode::Jit => {
+                self.vu_jits.ensure_init();
+                self.ee_jit.get_or_init()
+            }
             CpuMode::Interpreter => None,
+        };
+        let (vu0_jit, vu1_jit) = if self.cpu_mode == CpuMode::Jit {
+            (self.vu_jits.vu0.as_deref_mut(), self.vu_jits.vu1.as_deref_mut())
+        } else {
+            (None, None)
         };
         let mut view = BusView {
             bus: &mut self.bus,
@@ -2913,6 +2971,8 @@ impl Machine {
             vu1_micro_active: &mut self.vu1_micro_active,
             signals_dirty: true,
             peers,
+            vu0_jit,
+            vu1_jit,
         };
         if let Some(jit) = jit {
             jit.run_slice(&mut self.ee, target, stop_pc0, stop_pc1, &mut view, |cop0, v| {
@@ -3000,6 +3060,8 @@ impl Machine {
                 vu1_micro_active: &mut self.vu1_micro_active,
                 signals_dirty: true,
                 peers: None,
+                vu0_jit: None,
+                vu1_jit: None,
             },
         )
     }
@@ -3031,6 +3093,8 @@ impl Machine {
                 vu1_micro_active: &mut self.vu1_micro_active,
                 signals_dirty: true,
                 peers: Some(peers),
+                vu0_jit: None,
+                vu1_jit: None,
             },
         )
     }

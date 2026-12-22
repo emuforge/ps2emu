@@ -25,6 +25,12 @@ pub struct VuJitStats {
     pub flushes: u64,
     /// Cycles stepped via the exact interpreter fallback.
     pub interp_cycles: u64,
+    /// Last VU `tpc` that forced an interpreter fallback (diagnostic).
+    pub last_interp_tpc: u16,
+    /// Upper/lower instruction words at `last_interp_tpc`.
+    pub last_interp_upper: u32,
+    /// Lower instruction word at `last_interp_tpc`.
+    pub last_interp_lower: u32,
 }
 
 #[cfg(all(target_arch = "x86_64", unix))]

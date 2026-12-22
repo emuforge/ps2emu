@@ -584,7 +584,6 @@ impl Vif {
                 }
             }
         }
-        self.refresh_stat_flags();
         self.at += 1;
     }
 
@@ -1145,9 +1144,9 @@ impl Vif {
 impl Timed for Vif {
     fn next_event(&self) -> Cycle {
         if self.can_step() {
-            // Batch up to 24 cycles per scheduler wakeup (matches `catch_up_vif_to`
-            // action-drain chunking) while remaining exact when fewer words remain.
-            let burst = (u64::from(self.fifo_len) * 2).clamp(1, 24);
+            // Batch up to 64 cycles per scheduler wakeup while remaining exact
+            // when fewer words remain in the FIFO.
+            let burst = (u64::from(self.fifo_len) * 4).clamp(1, 64);
             self.at.saturating_add(burst)
         } else {
             NEVER
@@ -1160,12 +1159,12 @@ impl Timed for Vif {
         }
         while self.at < to {
             if !self.can_step() {
-                self.refresh_stat_flags();
                 self.at = to;
                 break;
             }
             self.step_one_cycle();
         }
+        self.refresh_stat_flags();
     }
 }
 

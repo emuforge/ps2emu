@@ -637,7 +637,7 @@ pub fn next_event(dmac: &Dmac, channels: &[Channel; 10], at: Cycle) -> Cycle {
             }
         }
         EeChannel::Vif1 | EeChannel::Gif if !state.tte_pending && state.qwc > 0 => {
-            u64::from(state.qwc).min(16)
+            u64::from(state.qwc).min(64)
         }
         _ => 1,
     };

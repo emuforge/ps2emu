@@ -265,6 +265,31 @@ impl VuJit {
                 break;
             }
 
+            // Fast-path XGKICK double-kick stall: tick xgkick directly without
+            // full VU instruction fetch/decode when no other pipelines are busy.
+            if self.unit == Unit::Vu1
+                && vu.xgkick.stall_after_second
+                && !vu.fmac.is_active()
+                && !vu.fdiv.busy
+                && !vu.efu.busy
+            {
+                if !vu.signals.gif_path1_ready
+                    || usize::from(vu.xgkick.out_len) >= ps2_vu::pipeline::PATH1_QUEUE_QWORDS
+                {
+                    // Stalled waiting for GIF PATH1 drain; advance clock in O(1)!
+                    vu.at = to;
+                    break;
+                }
+                while vu.at < to
+                    && vu.xgkick.stall_after_second
+                    && usize::from(vu.xgkick.out_len) < ps2_vu::pipeline::PATH1_QUEUE_QWORDS
+                {
+                    vu.xgkick.tick(&vu.data, true);
+                    vu.at += 1;
+                }
+                continue;
+            }
+
             // Use the exact interpreter for non-running pipelines, delay slots,
             // E-bit delay, EFU, XGKICK double-kick stall, or pending CLIP flag
             // commits left over from an earlier interpreter step.
@@ -287,6 +312,19 @@ impl VuJit {
                 ptr = self.compile_block(&vu.code, tpc as u16);
             }
             if ptr == self.exit_interp_trampoline {
+                self.stats.last_interp_tpc = tpc as u16;
+                self.stats.last_interp_lower = u32::from_le_bytes([
+                    vu.code[tpc],
+                    vu.code[tpc + 1],
+                    vu.code[tpc + 2],
+                    vu.code[tpc + 3],
+                ]);
+                self.stats.last_interp_upper = u32::from_le_bytes([
+                    vu.code[tpc + 4],
+                    vu.code[tpc + 5],
+                    vu.code[tpc + 6],
+                    vu.code[tpc + 7],
+                ]);
                 vu.step_one_cycle();
                 self.stats.interp_cycles += 1;
                 continue;
@@ -1375,9 +1413,11 @@ fn emit_lower(
             a.mov_mi32(Reg::Rbp, OFF_I_REG, word);
         }
         LowerOp::WaitQ => {
-            // If FDIV is still in flight at `r13 + cycle_idx`, exit cleanly to
-            // interpreter so stall cycles and limits stay exact.
+            // If FDIV is still in flight at `r13 + cycle_idx`, fast-forward `r13`
+            // directly to `fdiv_ready_at - cycle_idx` when within `r14`, committing
+            // `pending_q -> q` without exiting the JIT!
             let lbl_ok = a.new_label();
+            let lbl_commit = a.new_label();
             let lbl_stall = a.new_label();
             slow_exits.push((lbl_stall, cur_pc, cycle_idx));
             a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FDIV_READY_AT);
@@ -1386,9 +1426,19 @@ fn emit_lower(
             a.xor_rr32(Reg::Rax, Reg::Rax);
             a.cmp_rr64(Reg::Rcx, Reg::Rax);
             a.jcc(Cc::E, lbl_ok);
+            // If `r13 + cycle_idx >= rdx`, already ready -> commit without advancing.
             a.lea_mem(Reg::Rax, Reg::R13, cycle_idx);
             a.cmp_rr64(Reg::Rax, Reg::Rdx);
-            a.jcc(Cc::B, lbl_stall);
+            a.jcc(Cc::Ae, lbl_commit);
+            // Still in flight: if `rdx > r14`, drop to interpreter for exact slice limit.
+            a.cmp_rr64(Reg::Rdx, Reg::R14);
+            a.jcc(Cc::A, lbl_stall);
+            // Fast-forward `r13 = rdx - cycle_idx` so `r13 + cycle_idx == fdiv_ready_at`!
+            a.mov_rr64(Reg::R13, Reg::Rdx);
+            if cycle_idx != 0 {
+                a.sub_ri64(Reg::R13, cycle_idx);
+            }
+            a.bind(lbl_commit);
             a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_Q);
             a.mov_mr32(Reg::Rbp, OFF_Q, Reg::Rcx);
             a.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT, u32::MAX);
@@ -1751,6 +1801,7 @@ fn emit_fdiv_start_guard(
     slow_exits: &mut Vec<(Label, u16, i32)>,
 ) {
     let lbl_ok = a.new_label();
+    let lbl_commit = a.new_label();
     let lbl_stall = a.new_label();
     slow_exits.push((lbl_stall, cur_pc, cycle_idx));
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FDIV_READY_AT);
@@ -1761,7 +1812,14 @@ fn emit_fdiv_start_guard(
     a.jcc(Cc::E, lbl_ok);
     a.lea_mem(Reg::Rax, Reg::R13, cycle_idx);
     a.cmp_rr64(Reg::Rax, Reg::Rdx);
-    a.jcc(Cc::B, lbl_stall);
+    a.jcc(Cc::Ae, lbl_commit);
+    a.cmp_rr64(Reg::Rdx, Reg::R14);
+    a.jcc(Cc::A, lbl_stall);
+    a.mov_rr64(Reg::R13, Reg::Rdx);
+    if cycle_idx != 0 {
+        a.sub_ri64(Reg::R13, cycle_idx);
+    }
+    a.bind(lbl_commit);
     a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_Q);
     a.mov_mr32(Reg::Rbp, OFF_Q, Reg::Rcx);
     a.bind(lbl_ok);

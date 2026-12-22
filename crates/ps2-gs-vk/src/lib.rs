@@ -126,6 +126,8 @@ pub struct VulkanGsBackend {
     meta_staging: Vec<u8>,
     clut_staging: Vec<u32>,
     clut_hashes: Vec<u64>,
+    last_clut_gen: u64,
+    last_clut_slot: u32,
     runs: Vec<DrawRun>,
     /// 512-bit dirty page mask (each bit = one 8 KiB GS VRAM page to upload).
     dirty_vram_pages: [u64; 8],
@@ -288,6 +290,8 @@ impl VulkanGsBackend {
             meta_staging: Vec::with_capacity(INITIAL_META_CAP * META_BYTES),
             clut_staging: Vec::with_capacity(32 * CLUT_SLOT_WORDS),
             clut_hashes: Vec::with_capacity(32),
+            last_clut_gen: 0,
+            last_clut_slot: 0,
             runs: Vec::with_capacity(1024),
             dirty_vram_pages: [u64::MAX; 8],
             sampled_vram_pages: [0; 8],
@@ -466,6 +470,13 @@ impl VulkanGsBackend {
     }
 
     fn alloc_clut_slot(&mut self, clut: &ClutCache) -> u32 {
+        let clut_gen = clut.generation.0;
+        if clut_gen != 0
+            && clut_gen == self.last_clut_gen
+            && (self.last_clut_slot as usize) < self.clut_hashes.len()
+        {
+            return self.last_clut_slot;
+        }
         let mut h = 0xCBF2_9CE4_8422_2325u64;
         for &w in &clut.entries {
             h = (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01B3);
@@ -479,6 +490,8 @@ impl VulkanGsBackend {
                 if self.clut_staging[base..base + 256] == clut.entries
                     && self.clut_staging[base + 256..base + 512] == clut.entries_hi
                 {
+                    self.last_clut_gen = clut_gen;
+                    self.last_clut_slot = idx as u32;
                     return idx as u32;
                 }
             }
@@ -487,6 +500,8 @@ impl VulkanGsBackend {
         self.clut_hashes.push(h);
         self.clut_staging.extend_from_slice(&clut.entries);
         self.clut_staging.extend_from_slice(&clut.entries_hi);
+        self.last_clut_gen = clut_gen;
+        self.last_clut_slot = slot;
         slot
     }
 
@@ -711,6 +726,7 @@ impl VulkanGsBackend {
         self.meta_staging.clear();
         self.clut_staging.clear();
         self.clut_hashes.clear();
+        self.last_clut_gen = 0;
         self.runs.clear();
         self.sampled_vram_pages = [0; 8];
         self.flush_count += 1;
@@ -1126,6 +1142,7 @@ impl GsBackend for VulkanGsBackend {
         self.meta_staging.clear();
         self.clut_staging.clear();
         self.clut_hashes.clear();
+        self.last_clut_gen = 0;
         self.runs.clear();
         self.sampled_vram_pages = [0; 8];
         self.destroy_all_rts();

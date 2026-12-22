@@ -70,6 +70,8 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
   --trace-sif           `run`: log SIF1 RESET/BIND/CALL packets to stderr (without syscall spam)
   --dump-frame PATH     `run`: write the final displayed frame as JPEG to PATH
   --load-state PATH     `run`: load a ps2emu savestate before running frames
+  --save-state PATH     `run`: save a ps2emu savestate after running frames
+  --slice N             `run`: override processor slice length in EE cycles
   --cpu MODE            EE CPU backend: auto, jit (default), or interpreter
   --gpu MODE            GS renderer: software (default) or vulkan
   --scale N             Vulkan internal resolution multiplier 1..8 (default 1)
@@ -112,6 +114,8 @@ struct Options {
     trace_sif: bool,
     dump_frame: Option<String>,
     load_state: Option<String>,
+    save_state: Option<String>,
+    slice_cycles: Option<Cycle>,
     cpu_mode: CpuMode,
     use_vulkan: bool,
     render_config: GsRenderConfig,
@@ -218,6 +222,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         trace_sif: false,
         dump_frame: None,
         load_state: None,
+        save_state: None,
+        slice_cycles: None,
         cpu_mode: CpuMode::Jit,
         use_vulkan: false,
         render_config: GsRenderConfig::default(),
@@ -285,6 +291,17 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             "--load-state" => {
                 opts.load_state = Some(next_arg(rest, &mut i, "--load-state")?.to_owned());
+            }
+            "--save-state" => {
+                opts.save_state = Some(next_arg(rest, &mut i, "--save-state")?.to_owned());
+            }
+            "--slice" => {
+                let raw = next_arg(rest, &mut i, "--slice")?;
+                let slice: Cycle = raw.parse().map_err(|_| format!("--slice {raw}?"))?;
+                if slice == 0 {
+                    return Err("--slice must be at least 1".into());
+                }
+                opts.slice_cycles = Some(slice);
             }
             "--cpu" => {
                 let raw = next_arg(rest, &mut i, "--cpu")?;
@@ -924,8 +941,14 @@ fn format_regs(machine: &Machine) -> String {
     }
     if let Some(vstats) = machine.vu1_jit_stats() {
         out.push_str(&format!(
-            "vu1_jit: blocks={} entries={} flushes={} interp_cycles={}\n",
-            vstats.blocks_compiled, vstats.entries, vstats.flushes, vstats.interp_cycles,
+            "vu1_jit: blocks={} entries={} flushes={} interp_cycles={} last_interp=0x{:04x}:u=0x{:08x}:l=0x{:08x}\n",
+            vstats.blocks_compiled,
+            vstats.entries,
+            vstats.flushes,
+            vstats.interp_cycles,
+            vstats.last_interp_tpc,
+            vstats.last_interp_upper,
+            vstats.last_interp_lower,
         ));
     }
     let spu_ram_nz = machine.spu2.ram.iter().filter(|&&b| b != 0).count();
@@ -1073,6 +1096,10 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                         opts.cpu_mode,
                     )?
                 };
+                if let Some(slice) = opts.slice_cycles {
+                    machine.slice_cycles = slice;
+                    machine.refresh_deadline();
+                }
                 if opts.use_vulkan {
                     let vk = VulkanGsBackend::new(opts.render_config)?;
                     machine.gs.set_backend(Some(Box::new(vk)));
@@ -1095,6 +1122,11 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 } else {
                     machine.run_headless_with_options(run_opts)
                 };
+                let elapsed_s = (cpu_seconds(start) - before).max(0.0);
+                if let Some(path) = opts.save_state.as_deref() {
+                    let bytes = machine.save_state();
+                    std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?;
+                }
                 if let Some(path) = opts.dump_frame.as_deref() {
                     let mut rgba = Vec::new();
                     let (w, h) = machine.gs.readout_display_frame_scaled(&mut rgba);
@@ -1111,7 +1143,6 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                         std::fs::write(path, &jpeg).map_err(|e| format!("{path}: {e}"))?;
                     }
                 }
-                let elapsed_s = (cpu_seconds(start) - before).max(0.0);
                 let denom = summary.frames.max(1) as f64;
                 let us = elapsed_s * 1e6 / denom;
                 let ram = hash_bytes(1, machine.ram());
@@ -1426,6 +1457,8 @@ mod tests {
             trace_sif: false,
             dump_frame: None,
             load_state: None,
+            save_state: None,
+            slice_cycles: None,
             cpu_mode: CpuMode::Jit,
             use_vulkan: false,
             render_config: GsRenderConfig::default(),
