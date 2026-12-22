@@ -1176,6 +1176,12 @@ impl Vif {
                 continue;
             }
             if !on_action(action, mask, self.at) {
+                if matches!(action, VifAction::Path2Qword(_)) {
+                    self.signals.gif_path2_ready = false;
+                    if to > self.at {
+                        self.at = to;
+                    }
+                }
                 self.refresh_stat_flags();
                 return;
             }
@@ -1221,6 +1227,7 @@ impl Vif {
             if matches!(self.phase, CmdPhase::Direct | CmdPhase::DirectHl)
                 && self.actions_len == 0
                 && self.fifo_len > 0
+                && self.remaining_units > 0
                 && self.signals.gif_path2_ready
                 && (self.phase == CmdPhase::Direct || !self.signals.gif_path3_image_mode)
             {
@@ -1230,6 +1237,8 @@ impl Vif {
                     let head = usize::from(self.fifo_head) % VIF1_FIFO_QWORDS;
                     let qw = self.fifo[head];
                     if !on_action(VifAction::Path2Qword(qw), 0x0F, self.at) {
+                        self.signals.gif_path2_ready = false;
+                        self.at = to;
                         blocked = true;
                         break;
                     }
@@ -1280,6 +1289,10 @@ impl Vif {
                     continue;
                 }
                 if !on_action(action, mask, self.at) {
+                    if matches!(action, VifAction::Path2Qword(_)) {
+                        self.signals.gif_path2_ready = false;
+                        self.at = to;
+                    }
                     blocked = true;
                     break;
                 }
