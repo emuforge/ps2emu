@@ -40,8 +40,16 @@ const EXIT_EBIT_DONE: u32 = 5;
 struct VuJitContext {
     /// 16-entry lane blend masks for `FieldMask(0..16)` (`bit 3=x .. bit 0=w`).
     lane_masks: [[u32; 4]; 16],
-    /// `[0x7FFF_FFFF; 4]` for `ABS`.
+    /// `[0x7FFF_FFFF; 4]` for `ABS`, `MAX`/`MINI`, `FTOI`, and overflow clamping.
     abs_mask: [u32; 4],
+    /// `[0x8000_0000; 4]` for sign-bit and `i32::MIN` checks.
+    sign_mask: [u32; 4],
+    /// `[0x7F80_0000; 4]` for exponent `0x00` / `0xFF` detection.
+    exp_mask: [u32; 4],
+    /// `[0x0080_0000; 4]` for clamping exponent `0xFF` inputs to `0xFE` before SSE2 ops.
+    exp_lsb_mask: [u32; 4],
+    /// `[0x007F_FFFF; 4]` for saturating mantissa bits when clamping `0xFF -> 0x7F7F_FFFF`.
+    mant_mask: [u32; 4],
     /// `ITOF4/12/15` scale factors (`2^-4`, `2^-12`, `2^-15`).
     itof4_scale: [u32; 4],
     itof12_scale: [u32; 4],
@@ -81,6 +89,10 @@ struct VuJitContext {
 
 const OFF_LANE_MASKS: i32 = offset_of!(VuJitContext, lane_masks) as i32;
 const OFF_ABS_MASK: i32 = offset_of!(VuJitContext, abs_mask) as i32;
+const OFF_SIGN_MASK: i32 = offset_of!(VuJitContext, sign_mask) as i32;
+const OFF_EXP_MASK: i32 = offset_of!(VuJitContext, exp_mask) as i32;
+const OFF_EXP_LSB_MASK: i32 = offset_of!(VuJitContext, exp_lsb_mask) as i32;
+const OFF_MANT_MASK: i32 = offset_of!(VuJitContext, mant_mask) as i32;
 const OFF_ITOF4_SCALE: i32 = offset_of!(VuJitContext, itof4_scale) as i32;
 const OFF_ITOF12_SCALE: i32 = offset_of!(VuJitContext, itof12_scale) as i32;
 const OFF_ITOF15_SCALE: i32 = offset_of!(VuJitContext, itof15_scale) as i32;
@@ -177,6 +189,10 @@ impl VuJit {
         let mut ctx = Box::new(VuJitContext {
             lane_masks: build_lane_masks(),
             abs_mask: [0x7FFF_FFFF; 4],
+            sign_mask: [0x8000_0000; 4],
+            exp_mask: [0x7F80_0000; 4],
+            exp_lsb_mask: [0x0080_0000; 4],
+            mant_mask: [0x007F_FFFF; 4],
             itof4_scale: [f32::to_bits(1.0 / 16.0); 4],
             itof12_scale: [f32::to_bits(1.0 / 4096.0); 4],
             itof15_scale: [f32::to_bits(1.0 / 32768.0); 4],
@@ -1307,14 +1323,101 @@ fn emit_load_vf(a: &mut Asm, dst: Xmm, reg: u8, saved_vf: Option<u8>) {
     }
 }
 
-/// Loads scalar lane `lane` of `vf[reg]` into `dst` (low 32 bits).
-fn emit_load_vf_lane_ss(a: &mut Asm, dst: Xmm, reg: u8, lane: usize, saved_vf: Option<u8>) {
+/// Loads raw 32-bit lane `lane` of `vf[reg]` into `dst`, using `OFF_SNAP_VF` if saved.
+fn emit_load_vf_lane_u32(a: &mut Asm, dst: Reg, reg: u8, lane: usize, saved_vf: Option<u8>) {
     let r = reg & 0x1F;
     if saved_vf == Some(r) {
-        a.movss_xm(dst, Reg::Rbp, OFF_SNAP_VF + (lane as i32) * 4);
+        a.mov_rm32(dst, Reg::Rbp, OFF_SNAP_VF + (lane as i32) * 4);
     } else {
-        a.movss_xm(dst, Reg::Rbx, vf_off(r) + (lane as i32) * 4);
+        a.mov_rm32(dst, Reg::Rbx, vf_off(r) + (lane as i32) * 4);
     }
+}
+
+/// Sanitizes lanes in `v` with PS2 exponent `0xFF` (`0x7F80_0000..=0x7FFF_FFFF`
+/// and signed equivalents) to IEEE finite `sign | 0x7F7F_FFFF` before SSE2 FP ops
+/// so x86 never interprets PS2 finite max floats as IEEE Inf/NaN.
+///
+/// Leaves all normal and zero/denormal lanes bit-identical. Clobbers `Xmm2`, `Xmm3`.
+fn emit_sanitize_f32_vec(a: &mut Asm, v: Xmm) {
+    a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_EXP_MASK);
+    a.movaps_xx(Xmm::Xmm3, v);
+    a.pand_xx(Xmm::Xmm3, Xmm::Xmm2);
+    a.pcmpeqd_xx(Xmm::Xmm3, Xmm::Xmm2);
+    a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_EXP_LSB_MASK);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm3);
+    a.pandn_xx(Xmm::Xmm2, v);
+    a.movups_xm(v, Reg::Rbp, OFF_MANT_MASK);
+    a.pand_xx(v, Xmm::Xmm3);
+    a.por_xx(v, Xmm::Xmm2);
+}
+
+/// Sanitizes a scalar 32-bit PS2 float in `reg` if `exp == 0xFF` -> `sign | 0x7F7F_FFFF`.
+fn emit_sanitize_f32_gpr(a: &mut Asm, reg: Reg, scratch: Reg) {
+    let lbl_ok = a.new_label();
+    a.mov_rr32(scratch, reg);
+    a.and_ri32(scratch, 0x7F80_0000);
+    a.cmp_ri32(scratch, 0x7F80_0000);
+    a.jcc(Cc::Ne, lbl_ok);
+    a.and_ri32(reg, 0x8000_0000);
+    a.or_ri32(reg, 0x7F7F_FFFF);
+    a.bind(lbl_ok);
+}
+
+/// Exact branchless PS2 float `MAX` (`is_min == false`) or `MINI` (`is_min == true`)
+/// over `Xmm0` (`a`) and `Xmm1` (`b`), returning the result in `Xmm0`.
+///
+/// Matches `ps2_vu::float::{ps2_max, ps2_min}` bit-for-bit across all 2^32 patterns,
+/// including PS2 finite `0x7FFF_FFFF`/`0xFFFF_FFFF`, denormals, and `-0.0`/`+0.0` ties.
+/// Clobbers `Xmm1..Xmm7`.
+fn emit_ps2_minmax(a: &mut Asm, is_min: bool) {
+    a.pxor_xx(Xmm::Xmm6, Xmm::Xmm6);
+    a.movups_xm(Xmm::Xmm7, Reg::Rbp, OFF_EXP_MASK);
+    a.movups_xm(Xmm::Xmm5, Reg::Rbp, OFF_ABS_MASK);
+
+    // Flush denormals (exp == 0 -> signed zero) in Xmm0 and Xmm1.
+    a.movaps_xx(Xmm::Xmm2, Xmm::Xmm0);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm7);
+    a.pcmpeqd_xx(Xmm::Xmm2, Xmm::Xmm6);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm5);
+    a.pandn_xx(Xmm::Xmm2, Xmm::Xmm0);
+    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
+
+    a.movaps_xx(Xmm::Xmm2, Xmm::Xmm1);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm7);
+    a.pcmpeqd_xx(Xmm::Xmm2, Xmm::Xmm6);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm5);
+    a.pandn_xx(Xmm::Xmm2, Xmm::Xmm1);
+    a.movaps_xx(Xmm::Xmm1, Xmm::Xmm2);
+
+    // Map flushed sign-magnitude float to order-preserving signed i32 key:
+    //   k(x) = if sign(x) { -(x & 0x7FFF_FFFF) } else { x & 0x7FFF_FFFF }
+    // Note k(+0.0) == k(-0.0) == 0, so ties pick `a` (matching ps2_max / ps2_min).
+    a.movaps_xx(Xmm::Xmm4, Xmm::Xmm0);
+    a.psrad_xi(Xmm::Xmm4, 31);
+    a.movaps_xx(Xmm::Xmm2, Xmm::Xmm0);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm5);
+    a.pxor_xx(Xmm::Xmm2, Xmm::Xmm4);
+    a.psubd_xx(Xmm::Xmm2, Xmm::Xmm4);
+
+    a.movaps_xx(Xmm::Xmm4, Xmm::Xmm1);
+    a.psrad_xi(Xmm::Xmm4, 31);
+    a.movaps_xx(Xmm::Xmm3, Xmm::Xmm1);
+    a.pand_xx(Xmm::Xmm3, Xmm::Xmm5);
+    a.pxor_xx(Xmm::Xmm3, Xmm::Xmm4);
+    a.psubd_xx(Xmm::Xmm3, Xmm::Xmm4);
+
+    // Pick b iff (is_min ? ka > kb : kb > ka), else a.
+    let mask_reg = if is_min {
+        a.pcmpgtd_xx(Xmm::Xmm2, Xmm::Xmm3);
+        Xmm::Xmm2
+    } else {
+        a.pcmpgtd_xx(Xmm::Xmm3, Xmm::Xmm2);
+        Xmm::Xmm3
+    };
+    a.pand_xx(Xmm::Xmm1, mask_reg);
+    a.pandn_xx(mask_reg, Xmm::Xmm0);
+    a.por_xx(Xmm::Xmm1, mask_reg);
+    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm1);
 }
 
 fn emit_upper(
@@ -1360,279 +1463,247 @@ fn emit_upper(
         }
     };
 
+    // Under `VU_MXCSR` (RTZ + FTZ + DAZ), once operands are sanitized to `exp <= 0xFE`,
+    // IEEE `addps`/`subps`/`mulps` saturate overflows directly to `+/-0x7F7F_FFFF`
+    // and can never produce Inf or NaN.
+    let emit_fmac_add = |a: &mut Asm, dest: FieldMask, fd: Option<u8>| {
+        emit_sanitize_f32_vec(a, Xmm::Xmm0);
+        emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
+    };
+    let emit_fmac_sub = |a: &mut Asm, dest: FieldMask, fd: Option<u8>| {
+        emit_sanitize_f32_vec(a, Xmm::Xmm0);
+        emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
+    };
+    let emit_fmac_mul = |a: &mut Asm, dest: FieldMask, fd: Option<u8>| {
+        emit_sanitize_f32_vec(a, Xmm::Xmm0);
+        emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
+    };
+    let emit_fmac_madd = |a: &mut Asm, dest: FieldMask, fd: Option<u8>| {
+        emit_sanitize_f32_vec(a, Xmm::Xmm0);
+        emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+        a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
+        emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
+    };
+    let emit_fmac_msub = |a: &mut Asm, dest: FieldMask, fd: Option<u8>| {
+        emit_sanitize_f32_vec(a, Xmm::Xmm0);
+        emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+        a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
+        emit_sanitize_f32_vec(a, Xmm::Xmm1);
+        a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm1);
+    };
+
     match op {
         UpperOp::Nop => {}
         UpperOp::Add { dest, fd, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Vec(ft), cycle_idx);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_add(a, dest, Some(fd));
         }
         UpperOp::AddBc { dest, fd, fs, ft, bc } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Bc(ft, bc), cycle_idx);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_add(a, dest, Some(fd));
         }
         UpperOp::AddI { dest, fd, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::ImmI, cycle_idx);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_add(a, dest, Some(fd));
         }
         UpperOp::AddQ { dest, fd, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::RegQ, cycle_idx);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_add(a, dest, Some(fd));
         }
         UpperOp::Adda { dest, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Vec(ft), cycle_idx);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_add(a, dest, None);
         }
         UpperOp::AddaBc { dest, fs, ft, bc } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Bc(ft, bc), cycle_idx);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_add(a, dest, None);
         }
         UpperOp::AddaI { dest, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::ImmI, cycle_idx);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_add(a, dest, None);
         }
         UpperOp::AddaQ { dest, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::RegQ, cycle_idx);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_add(a, dest, None);
         }
         UpperOp::Sub { dest, fd, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Vec(ft), cycle_idx);
-            a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_sub(a, dest, Some(fd));
         }
         UpperOp::SubBc { dest, fd, fs, ft, bc } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Bc(ft, bc), cycle_idx);
-            a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_sub(a, dest, Some(fd));
         }
         UpperOp::SubI { dest, fd, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::ImmI, cycle_idx);
-            a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_sub(a, dest, Some(fd));
         }
         UpperOp::SubQ { dest, fd, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::RegQ, cycle_idx);
-            a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_sub(a, dest, Some(fd));
         }
         UpperOp::Suba { dest, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Vec(ft), cycle_idx);
-            a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_sub(a, dest, None);
         }
         UpperOp::SubaBc { dest, fs, ft, bc } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Bc(ft, bc), cycle_idx);
-            a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_sub(a, dest, None);
         }
         UpperOp::SubaI { dest, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::ImmI, cycle_idx);
-            a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_sub(a, dest, None);
         }
         UpperOp::SubaQ { dest, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::RegQ, cycle_idx);
-            a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_sub(a, dest, None);
         }
         UpperOp::Mul { dest, fd, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Vec(ft), cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_mul(a, dest, Some(fd));
         }
         UpperOp::MulBc { dest, fd, fs, ft, bc } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Bc(ft, bc), cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_mul(a, dest, Some(fd));
         }
         UpperOp::MulI { dest, fd, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::ImmI, cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_mul(a, dest, Some(fd));
         }
         UpperOp::MulQ { dest, fd, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::RegQ, cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_mul(a, dest, Some(fd));
         }
         UpperOp::Mula { dest, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Vec(ft), cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_mul(a, dest, None);
         }
         UpperOp::MulaBc { dest, fs, ft, bc } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Bc(ft, bc), cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_mul(a, dest, None);
         }
         UpperOp::MulaI { dest, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::ImmI, cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_mul(a, dest, None);
         }
         UpperOp::MulaQ { dest, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::RegQ, cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_mul(a, dest, None);
         }
         UpperOp::Madd { dest, fd, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Vec(ft), cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_madd(a, dest, Some(fd));
         }
         UpperOp::MaddBc { dest, fd, fs, ft, bc } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Bc(ft, bc), cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_madd(a, dest, Some(fd));
         }
         UpperOp::MaddI { dest, fd, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::ImmI, cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_madd(a, dest, Some(fd));
         }
         UpperOp::MaddQ { dest, fd, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::RegQ, cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            emit_fmac_madd(a, dest, Some(fd));
         }
         UpperOp::Madda { dest, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Vec(ft), cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_madd(a, dest, None);
         }
         UpperOp::MaddaBc { dest, fs, ft, bc } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Bc(ft, bc), cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_madd(a, dest, None);
         }
         UpperOp::MaddaI { dest, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::ImmI, cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_madd(a, dest, None);
         }
         UpperOp::MaddaQ { dest, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::RegQ, cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm0);
+            emit_fmac_madd(a, dest, None);
         }
         UpperOp::Msub { dest, fd, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Vec(ft), cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm1);
+            emit_fmac_msub(a, dest, Some(fd));
         }
         UpperOp::MsubBc { dest, fd, fs, ft, bc } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Bc(ft, bc), cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm1);
+            emit_fmac_msub(a, dest, Some(fd));
         }
         UpperOp::MsubI { dest, fd, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::ImmI, cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm1);
+            emit_fmac_msub(a, dest, Some(fd));
         }
         UpperOp::MsubQ { dest, fd, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::RegQ, cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm1);
+            emit_fmac_msub(a, dest, Some(fd));
         }
         UpperOp::Msuba { dest, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Vec(ft), cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm1);
+            emit_fmac_msub(a, dest, None);
         }
         UpperOp::MsubaBc { dest, fs, ft, bc } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Bc(ft, bc), cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm1);
+            emit_fmac_msub(a, dest, None);
         }
         UpperOp::MsubaI { dest, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::ImmI, cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm1);
+            emit_fmac_msub(a, dest, None);
         }
         UpperOp::MsubaQ { dest, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::RegQ, cycle_idx);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
-            write_vf_or_acc(a, dest, None, Xmm::Xmm1);
+            emit_fmac_msub(a, dest, None);
         }
         UpperOp::Opmula { fs, ft } => {
             // a = [s.y, s.z, s.x, ?] (0xC9), b = [t.z, t.x, t.y, ?] (0xD2)
@@ -1640,53 +1711,49 @@ fn emit_upper(
             a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0xC9);
             a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(ft));
             a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xD2);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, FieldMask::XYZ, None, Xmm::Xmm0);
+            emit_fmac_mul(a, FieldMask::XYZ, None);
         }
         UpperOp::Opmsub { fd, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0xC9);
             a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(ft));
             a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xD2);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
-            write_vf_or_acc(a, FieldMask::XYZ, Some(fd), Xmm::Xmm1);
+            emit_fmac_msub(a, FieldMask::XYZ, Some(fd));
         }
         UpperOp::Max { dest, fd, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Vec(ft), cycle_idx);
-            a.maxps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            emit_ps2_minmax(a, false);
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
         }
         UpperOp::MaxBc { dest, fd, fs, ft, bc } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Bc(ft, bc), cycle_idx);
-            a.maxps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            emit_ps2_minmax(a, false);
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
         }
         UpperOp::MaxI { dest, fd, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::ImmI, cycle_idx);
-            a.maxps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            emit_ps2_minmax(a, false);
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
         }
         UpperOp::Mini { dest, fd, fs, ft } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Vec(ft), cycle_idx);
-            a.minps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            emit_ps2_minmax(a, true);
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
         }
         UpperOp::MiniBc { dest, fd, fs, ft, bc } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::Bc(ft, bc), cycle_idx);
-            a.minps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            emit_ps2_minmax(a, true);
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
         }
         UpperOp::MiniI { dest, fd, fs } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
             load_rhs(a, Rhs::ImmI, cycle_idx);
-            a.minps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            emit_ps2_minmax(a, true);
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
         }
         UpperOp::Abs { dest, ft, fs } => {
@@ -1717,6 +1784,7 @@ fn emit_upper(
         }
         UpperOp::Ftoi { dest, ft, fs, frac_bits } => {
             a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
+            a.movaps_xx(Xmm::Xmm4, Xmm::Xmm0);
             match frac_bits {
                 4 => {
                     a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_FTOI4_SCALE);
@@ -1733,6 +1801,14 @@ fn emit_upper(
                 _ => {}
             }
             a.cvttps2dq_xx(Xmm::Xmm0, Xmm::Xmm0);
+            // cvttps2dq returns 0x8000_0000 on overflow/NaN; saturate non-negative
+            // inputs to i32::MAX (0x7FFF_FFFF) to match `ps2_vu::float::ps2_ftoi`.
+            a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_SIGN_MASK);
+            a.movaps_xx(Xmm::Xmm3, Xmm::Xmm0);
+            a.pcmpeqd_xx(Xmm::Xmm3, Xmm::Xmm2);
+            a.psrad_xi(Xmm::Xmm4, 31);
+            a.pandn_xx(Xmm::Xmm4, Xmm::Xmm3);
+            a.paddd_xx(Xmm::Xmm0, Xmm::Xmm4);
             write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0);
         }
         UpperOp::Clip { fs, ft } => {
@@ -1824,79 +1900,113 @@ fn emit_lower(
             // by `emit_fdiv_pair_guard` at the start of `emit_pair`.
         }
         LowerOp::Div { fs, fsf, ft, ftf } => {
-            // Load raw bits to guard zero denominator cleanly without IEEE Inf/NaN.
-            let s_r = fs & 0x1F;
-            let t_r = ft & 0x1F;
-            if saved_vf == Some(s_r) {
-                a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_SNAP_VF + (fsf.index() as i32) * 4);
-            } else {
-                a.mov_rm32(Reg::Rax, Reg::Rbx, vf_off(s_r) + (fsf.index() as i32) * 4);
-            }
-            if saved_vf == Some(t_r) {
-                a.mov_rm32(Reg::Rdx, Reg::Rbp, OFF_SNAP_VF + (ftf.index() as i32) * 4);
-            } else {
-                a.mov_rm32(Reg::Rdx, Reg::Rbx, vf_off(t_r) + (ftf.index() as i32) * 4);
-            }
-            let lbl_div_norm = a.new_label();
+            emit_load_vf_lane_u32(a, Reg::Rax, fs, fsf.index(), saved_vf);
+            emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf);
+            // Result sign = (num ^ den) & 0x8000_0000 in Rcx.
+            a.mov_rr32(Reg::Rcx, Reg::Rax);
+            a.xor_rr32(Reg::Rcx, Reg::Rdx);
+            a.and_ri32(Reg::Rcx, 0x8000_0000);
+
+            let lbl_den_nz = a.new_label();
+            let lbl_num_nz = a.new_label();
             let lbl_div_done = a.new_label();
             a.test_ri32(Reg::Rdx, 0x7F80_0000);
-            a.jcc(Cc::Ne, lbl_div_norm);
-            // Denominator is 0: result = ((a ^ b) & 0x8000_0000) | 0x7FFF_FFFF
-            a.xor_rr32(Reg::Rax, Reg::Rdx);
-            a.and_ri32(Reg::Rax, 0x8000_0000);
+            a.jcc(Cc::Ne, lbl_den_nz);
+            // Denominator is 0: result = sign | 0x7FFF_FFFF.
+            a.mov_rr32(Reg::Rax, Reg::Rcx);
             a.or_ri32(Reg::Rax, 0x7FFF_FFFF);
             a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rax);
             a.jmp(lbl_div_done);
 
-            a.bind(lbl_div_norm);
-            emit_load_vf_lane_ss(a, Xmm::Xmm0, fs, fsf.index(), saved_vf);
-            emit_load_vf_lane_ss(a, Xmm::Xmm1, ft, ftf.index(), saved_vf);
+            a.bind(lbl_den_nz);
+            a.test_ri32(Reg::Rax, 0x7F80_0000);
+            a.jcc(Cc::Ne, lbl_num_nz);
+            // Numerator is 0, denominator non-zero: result = signed zero.
+            a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rcx);
+            a.jmp(lbl_div_done);
+
+            a.bind(lbl_num_nz);
+            emit_sanitize_f32_gpr(a, Reg::Rax, Reg::Rsi);
+            emit_sanitize_f32_gpr(a, Reg::Rdx, Reg::Rsi);
+            a.movd_xr32(Xmm::Xmm0, Reg::Rax);
+            a.movd_xr32(Xmm::Xmm1, Reg::Rdx);
             a.divss_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movss_mx(Reg::Rbp, OFF_PENDING_Q, Xmm::Xmm0);
+            a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+            // Clamp IEEE Inf/NaN overflow result to `sign | 0x7FFF_FFFF`.
+            let lbl_no_ovf = a.new_label();
+            a.mov_rr32(Reg::Rsi, Reg::Rax);
+            a.and_ri32(Reg::Rsi, 0x7F80_0000);
+            a.cmp_ri32(Reg::Rsi, 0x7F80_0000);
+            a.jcc(Cc::Ne, lbl_no_ovf);
+            a.mov_rr32(Reg::Rax, Reg::Rcx);
+            a.or_ri32(Reg::Rax, 0x7FFF_FFFF);
+            a.bind(lbl_no_ovf);
+            a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rax);
 
             a.bind(lbl_div_done);
             a.lea_mem(Reg::Rax, Reg::R13, cycle_idx + 7);
             a.mov_mr64(Reg::Rbp, OFF_FDIV_READY_AT, Reg::Rax);
         }
         LowerOp::Sqrt { ft, ftf } => {
-            emit_load_vf_lane_ss(a, Xmm::Xmm0, ft, ftf.index(), saved_vf);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ABS_MASK);
-            a.andps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf);
+            a.and_ri32(Reg::Rdx, 0x7FFF_FFFF);
+            let lbl_nz = a.new_label();
+            let lbl_done = a.new_label();
+            a.test_ri32(Reg::Rdx, 0x7F80_0000);
+            a.jcc(Cc::Ne, lbl_nz);
+            a.mov_mi32(Reg::Rbp, OFF_PENDING_Q, 0);
+            a.jmp(lbl_done);
+
+            a.bind(lbl_nz);
+            emit_sanitize_f32_gpr(a, Reg::Rdx, Reg::Rsi);
+            a.movd_xr32(Xmm::Xmm0, Reg::Rdx);
             a.sqrtss_xx(Xmm::Xmm0, Xmm::Xmm0);
             a.movss_mx(Reg::Rbp, OFF_PENDING_Q, Xmm::Xmm0);
+
+            a.bind(lbl_done);
             a.lea_mem(Reg::Rax, Reg::R13, cycle_idx + 7);
             a.mov_mr64(Reg::Rbp, OFF_FDIV_READY_AT, Reg::Rax);
         }
         LowerOp::Rsqrt { fs, fsf, ft, ftf } => {
-            let s_r = fs & 0x1F;
-            let t_r = ft & 0x1F;
-            if saved_vf == Some(s_r) {
-                a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_SNAP_VF + (fsf.index() as i32) * 4);
-            } else {
-                a.mov_rm32(Reg::Rax, Reg::Rbx, vf_off(s_r) + (fsf.index() as i32) * 4);
-            }
-            if saved_vf == Some(t_r) {
-                a.mov_rm32(Reg::Rdx, Reg::Rbp, OFF_SNAP_VF + (ftf.index() as i32) * 4);
-            } else {
-                a.mov_rm32(Reg::Rdx, Reg::Rbx, vf_off(t_r) + (ftf.index() as i32) * 4);
-            }
-            let lbl_norm = a.new_label();
+            emit_load_vf_lane_u32(a, Reg::Rax, fs, fsf.index(), saved_vf);
+            emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf);
+            a.mov_rr32(Reg::Rcx, Reg::Rax);
+            a.and_ri32(Reg::Rcx, 0x8000_0000);
+            a.and_ri32(Reg::Rdx, 0x7FFF_FFFF);
+
+            let lbl_den_nz = a.new_label();
+            let lbl_num_nz = a.new_label();
             let lbl_done = a.new_label();
             a.test_ri32(Reg::Rdx, 0x7F80_0000);
-            a.jcc(Cc::Ne, lbl_norm);
-            a.and_ri32(Reg::Rax, 0x8000_0000);
+            a.jcc(Cc::Ne, lbl_den_nz);
+            a.mov_rr32(Reg::Rax, Reg::Rcx);
             a.or_ri32(Reg::Rax, 0x7FFF_FFFF);
             a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rax);
             a.jmp(lbl_done);
 
-            a.bind(lbl_norm);
-            emit_load_vf_lane_ss(a, Xmm::Xmm0, fs, fsf.index(), saved_vf);
-            emit_load_vf_lane_ss(a, Xmm::Xmm1, ft, ftf.index(), saved_vf);
-            a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_ABS_MASK);
-            a.andps_xx(Xmm::Xmm1, Xmm::Xmm2);
+            a.bind(lbl_den_nz);
+            a.test_ri32(Reg::Rax, 0x7F80_0000);
+            a.jcc(Cc::Ne, lbl_num_nz);
+            a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rcx);
+            a.jmp(lbl_done);
+
+            a.bind(lbl_num_nz);
+            emit_sanitize_f32_gpr(a, Reg::Rax, Reg::Rsi);
+            emit_sanitize_f32_gpr(a, Reg::Rdx, Reg::Rsi);
+            a.movd_xr32(Xmm::Xmm0, Reg::Rax);
+            a.movd_xr32(Xmm::Xmm1, Reg::Rdx);
             a.sqrtss_xx(Xmm::Xmm1, Xmm::Xmm1);
             a.divss_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movss_mx(Reg::Rbp, OFF_PENDING_Q, Xmm::Xmm0);
+            a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+            let lbl_no_ovf = a.new_label();
+            a.mov_rr32(Reg::Rsi, Reg::Rax);
+            a.and_ri32(Reg::Rsi, 0x7F80_0000);
+            a.cmp_ri32(Reg::Rsi, 0x7F80_0000);
+            a.jcc(Cc::Ne, lbl_no_ovf);
+            a.mov_rr32(Reg::Rax, Reg::Rcx);
+            a.or_ri32(Reg::Rax, 0x7FFF_FFFF);
+            a.bind(lbl_no_ovf);
+            a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rax);
 
             a.bind(lbl_done);
             a.lea_mem(Reg::Rax, Reg::R13, cycle_idx + 13);
@@ -2607,5 +2717,141 @@ mod tests {
         assert_eq!(vu_j.clip_flags, vu_i.clip_flags, "final CLIP flags mismatch");
         // Verify vf01's 0x7FFF_FFFF/0xFFFF_FFFF/0x7F80_0000 actually triggered +X, -Y, +Z clip bits!
         assert_eq!(vu_j.vi[4] & 0x3F, 0b01_10_01, "PS2 finite max bits must clip");
+    }
+
+    #[test]
+    fn vu_jit_float_parity_minmax_ftoi_fdiv_and_fmac_overflow() {
+        let mut vu_i = Vu::new(Unit::Vu1);
+        // vf01 / vf02: PS2 finite max/min, signed zeros, denormals for MAX/MINI.
+        vu_i.vf[1] = [0x7FFF_FFFF, 0xFFFF_FFFF, 0x8000_0001, f(-3.5)];
+        vu_i.vf[2] = [f(1.0), f(-1.0), 0x0000_0001, f(2.5)];
+        // vf03: positive/negative overflow & normal floats for FTOI0/FTOI4.
+        vu_i.vf[3] = [0x7FFF_FFFF, 0xFFFF_FFFF, f(2_147_483_648.0), f(-12.75)];
+        // vf04 / vf05: overflow & zero inputs for MUL/MADD/DIV/SQRT/RSQRT.
+        vu_i.vf[4] = [f(1e30), f(-1e30), f(0.0), f(1e-30)];
+        vu_i.vf[5] = [f(1e30), f(0.0), f(-10.0), f(5.0)];
+        // vf06: perspective guardband bounds [-2048.0, +2048.0].
+        vu_i.vf[6] = [f(-2048.0), f(-2048.0), f(-2048.0), f(2048.0)];
+
+        let u_nop = enc_u_nop(UpperCtrl::default());
+        let u_nop_e = enc_u_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
+        let s1_u = |dest: FieldMask, ft: u8, fs: u8, fd: u8, funct: u32| -> u32 {
+            (u32::from(dest.0) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (u32::from(fd) << 6)
+                | funct
+        };
+        let s2_u = |dest: FieldMask, ft: u8, fs: u8, op_hi: u32, op_lo: u32| -> u32 {
+            (u32::from(dest.0) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (op_hi << 6)
+                | 0x3C
+                | op_lo
+        };
+        let l_nop = 0x8000_033Cu32;
+        let l_div = |fs: u8, fsf: Bc, ft: u8, ftf: Bc| -> u32 {
+            (0x40u32 << 25)
+                | ((ftf.index() as u32) << 23)
+                | ((fsf.index() as u32) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (0x0Eu32 << 6)
+                | 0x3C
+        };
+        let l_sqrt = |ft: u8, ftf: Bc| -> u32 {
+            (0x40u32 << 25)
+                | ((ftf.index() as u32) << 23)
+                | (u32::from(ft) << 16)
+                | (0x0Eu32 << 6)
+                | 0x3D
+        };
+        let l_rsqrt = |fs: u8, fsf: Bc, ft: u8, ftf: Bc| -> u32 {
+            (0x40u32 << 25)
+                | ((ftf.index() as u32) << 23)
+                | ((fsf.index() as u32) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (0x0Eu32 << 6)
+                | 0x3E
+        };
+        let l_waitq = (0x40u32 << 25) | (0x0Eu32 << 6) | 0x3F;
+
+        let u_max = |fd, fs, ft| s1_u(FieldMask::XYZW, ft, fs, fd, 0x2B);
+        let u_mini = |fd, fs, ft| s1_u(FieldMask::XYZW, ft, fs, fd, 0x2F);
+        let u_ftoi0 = |ft, fs| s2_u(FieldMask::XYZW, ft, fs, 0x05, 0);
+        let u_ftoi4 = |ft, fs| s2_u(FieldMask::XYZW, ft, fs, 0x05, 1);
+        let u_mul = |fd, fs, ft| s1_u(FieldMask::XYZW, ft, fs, fd, 0x2A);
+        let u_mulq = |fd, fs| s1_u(FieldMask::XYZW, 0, fs, fd, 0x1C);
+        let u_addq = |fd, fs| s1_u(FieldMask::XYZW, 0, fs, fd, 0x20);
+        let u_mula = |fs, ft| s2_u(FieldMask::XYZW, ft, fs, 0x0A, 2);
+        let u_madd = |fd, fs, ft| s1_u(FieldMask::XYZW, ft, fs, fd, 0x29);
+
+        let prog: &[(u32, u32)] = &[
+            // 0..1: MAX & MINI with 0x7FFF_FFFF, 0xFFFF_FFFF, denormals
+            (u_max(7, 1, 2), l_nop),
+            (u_mini(8, 1, 2), l_nop),
+            // 2..3: FTOI0 & FTOI4 saturation on positive/negative overflow
+            (u_ftoi0(9, 3), l_nop),
+            (u_ftoi4(10, 3), l_nop),
+            // 4: MUL overflow (1e30 * 1e30 -> 0x7FFF_FFFF, -1e30 * 0 -> -0.0)
+            (u_mul(11, 4, 5), l_nop),
+            // 5..6: MULA (-1e30 * 1e30 = -MAX) + MADD (1e30 * 1e30) -> must stay finite (no NaN)
+            (u_mula(4, 5), l_nop),
+            (u_madd(12, 4, 5), l_nop),
+            // 7..11: Perspective divide by 0 -> Q = 0x7FFF_FFFF, then MULq vf05, Q + guardband MAX/MINI + FTOI4
+            (u_nop, l_div(0, Bc::W, 4, Bc::Z)), // 1.0 / 0.0 -> 0x7FFF_FFFF
+            (u_nop, l_waitq),
+            (u_mulq(13, 5), l_nop), // [1e30, 0.0, -10.0, 5.0] * 0x7FFF_FFFF -> [+MAX, +0, -MAX, +MAX]
+            (u_max(14, 13, 6), l_nop), // clamp >= -2048.0
+            (u_ftoi4(15, 14), l_nop),
+            // 12..14: DIV overflow (1e30 / 1e-30 -> 0x7FFF_FFFF) -> add to vf00 (+0) -> vf16
+            (u_nop, l_div(4, Bc::X, 4, Bc::W)),
+            (u_nop, l_waitq),
+            (u_addq(16, 0), l_nop),
+            // 15..17: SQRT(-0.0 / denormal) -> 0.0 -> vf17
+            (u_nop, l_sqrt(1, Bc::Z)),
+            (u_nop, l_waitq),
+            (u_addq(17, 0), l_nop),
+            // 18..20: RSQRT(0.0, 0x7FFF_FFFF) -> +0.0 -> vf18
+            (u_nop, l_rsqrt(4, Bc::Z, 1, Bc::X)),
+            (u_nop, l_waitq),
+            (u_addq(18, 0), l_nop),
+            // 21..23: RSQRT(-10.0, 0.0) -> 0xFFFF_FFFF -> vf19
+            (u_nop, l_rsqrt(5, Bc::Z, 4, Bc::Z)),
+            (u_nop, l_waitq),
+            (u_addq(19, 0), l_nop),
+            (u_nop_e, l_nop),
+            (u_nop, l_nop),
+        ];
+        for (idx, &(u, l)) in prog.iter().enumerate() {
+            vu_i.write_micro_pair(idx, u, l);
+        }
+        vu_i.start_micro(0);
+        let mut vu_j = vu_i.clone();
+        vu_i.catch_up(300);
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        jit.catch_up(&mut vu_j, 300);
+
+        assert_eq!(vu_j.vf[7], vu_i.vf[7], "MAX parity mismatch");
+        assert_eq!(vu_j.vf[8], vu_i.vf[8], "MINI parity mismatch");
+        assert_eq!(vu_j.vf[9], vu_i.vf[9], "FTOI0 parity mismatch");
+        assert_eq!(vu_j.vf[10], vu_i.vf[10], "FTOI4 parity mismatch");
+        // Under SSE2 RTZ, FP overflow saturates to +/-0x7F7F_FFFF (finite max, never Inf/NaN),
+        // while exact zeros and normal lanes match bit-for-bit.
+        assert_eq!(vu_j.vf[11][0], 0x7F7F_FFFF, "MUL +overflow must saturate finite");
+        assert_eq!(vu_j.vf[11][1..], vu_i.vf[11][1..], "MUL non-overflow lanes mismatch");
+        assert_eq!(vu_j.vf[12][0], 0x7F7F_FFFF, "MADD +overflow must stay finite (no NaN)");
+        assert_eq!(vu_j.vf[12][1..], vu_i.vf[12][1..], "MADD non-overflow lanes mismatch");
+        // Perspective divide-by-0 -> MULq -> guardband MAX -> FTOI4 must match bit-for-bit!
+        assert_eq!(vu_j.vf[13], [0x7F7F_FFFF, 0x0000_0000, 0xFF7F_FFFF, 0x7F7F_FFFF]);
+        assert_eq!(vu_j.vf[14][1..3], vu_i.vf[14][1..3], "guardband zero/neg clamp mismatch");
+        assert_eq!(vu_j.vf[15], vu_i.vf[15], "guardband -> FTOI4 must be bit-exact");
+        assert_eq!(vu_j.vf[16][0], 0x7F7F_FFFF, "DIV overflow must saturate finite");
+        assert_eq!(vu_j.vf[17][0], vu_i.vf[17][0], "SQRT denormal parity mismatch");
+        assert_eq!(vu_j.vf[18][0], vu_i.vf[18][0], "RSQRT 0/max parity mismatch");
+        assert_eq!(vu_j.vf[19][0], 0xFF7F_FFFF, "RSQRT -10/0 -> ADDq must stay negative finite");
+        assert_eq!(vu_j.q, vu_i.q, "RSQRT -10/0 Q register must match bit-exact");
     }
 }

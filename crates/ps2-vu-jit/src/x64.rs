@@ -594,6 +594,78 @@ impl Asm {
         self.modrm_reg(dst as u8, src.lo());
     }
 
+    pub fn movd_r32x(&mut self, dst: Reg, src: Xmm) {
+        self.emit(0x66);
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0x0F);
+        self.emit(0x7E);
+        self.modrm_reg(src as u8, dst.lo());
+    }
+
+    pub fn pand_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xDB);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn pandn_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xDF);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn por_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xEB);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn pxor_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xEF);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn pcmpeqd_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x76);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn pcmpgtd_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x66);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn psrad_xi(&mut self, dst: Xmm, imm8: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x72);
+        self.modrm_reg(4, dst as u8);
+        self.emit(imm8);
+    }
+
+    pub fn paddd_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xFE);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn psubd_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xFA);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
     pub fn addps_xx(&mut self, dst: Xmm, src: Xmm) {
         self.emit(0x0F);
         self.emit(0x58);
