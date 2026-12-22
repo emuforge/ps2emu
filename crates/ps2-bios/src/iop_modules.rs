@@ -2527,33 +2527,32 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
 /// `04h`..`21h` driving real `ps2-spu2` registers at `1F90_0000h` and IOP DMA
 /// channels 4 (Core 0) and 7 (Core 1).
 ///
-/// **Not known:** exact retail `entry` bitfield encoding for `sceSdSetParam` /
-/// `sceSdSetSwitch` / `sceSdSetAddr` / `sceSdSetCoreAttr`, plus `sceSdBatch`
-/// and `sceSdEffectAttr` struct layouts (`docs/hw/bios.md`).
-/// Provisional mapping:
-/// - `05h`/`06h` (`SetParam`/`GetParam`): `entry` is a halfword-aligned byte
-///   offset within `1F90_0000h..1F90_07FFh`.
-/// - `07h`/`08h` (`SetSwitch`/`GetSwitch`): `entry & 1` selects Core 0/1,
-///   `(entry >> 8)` selects `0 = KON`, `1 = KOFF`, `2 = ENDX`.
-/// - `09h`/`0Ah` (`SetAddr`/`GetAddr`): `entry & 1` selects Core 0/1,
-///   `(entry >> 8)` selects `0 = TSA`, `1 = IRQA` (halfword addresses).
-/// - `0Bh`/`0Ch` (`SetCoreAttr`/`GetCoreAttr`): `entry & 1` selects Core 0/1
-///   `ATTR` (`+0x19A`).
+/// - `05h`/`06h` (`SetParam`/`GetParam`): decodes `SD_VP_*` voice params
+///   (`0x0000..0x072F`: `VOLL`, `VOLR`, `PITCH`, `ADSR1`, `ADSR2`, `ENVX`,
+///   `VOLXL`, `VOLXR`), `SD_P_MMIX` (`0x0880`), and `SD_P_MVOLL..SD_P_MVOLXR`
+///   (`0x0980..0x1281`) for both Core 0 and Core 1.
+/// - `07h`/`08h` (`SetSwitch`/`GetSwitch`): decodes `SD_S_PMON` (`0x0D00`)
+///   through `SD_S_ENDX` (`0x1700`, including `SD_S_KON` `0x1500` and
+///   `SD_S_KOFF` `0x1600`), plus legacy test indices `0..2`.
+/// - `09h`/`0Ah` (`SetAddr`/`GetAddr`): decodes `SD_VA_SSA`/`LSAX`/`NAX`
+///   (`0x2040..0x226F`) and core addresses `SD_A_ESA`/`TSA`/`IRQA`
+///   (`0x1C00`/`0x1E00`/`0x1F00`), converting byte addresses to SPU2 halfwords.
+/// - `0Bh`/`0Ch` (`SetCoreAttr`/`GetCoreAttr`): updates `ATTR` bits for
+///   `SD_C_EFFECT_ENABLE` (1), `SD_C_IRQ_ENABLE` (2), `SD_C_MUTE_ENABLE` (3),
+///   and `SD_C_NOISE_CLK` (4) without clobbering core enable (`0x8000`).
 /// - `0Dh`/`0Eh` (`Note2Pitch`/`Pitch2Note`): 12-TET pitch conversion with
-///   base `0x1000` (provisional fine-tune handling).
+///   base `0x1000`.
 /// - `0Fh`/`10h` (`ProcBatch`/`ProcBatchEx`): clears `result[0..num]` if
-///   non-null and returns `0` (`sceSdBatch` layout not known).
+///   non-null and returns `0` (`sceSdBatch` layout not yet implemented).
 /// - `11h` (`VoiceTrans`) / `13h` (`VoiceTransStatus`): transfers `size` bytes
 ///   from IOP RAM `addr` to SPU2 byte address `spuaddr` via real IOP DMA ch 4
 ///   (Core 0) or ch 7 (Core 1).
-/// - `12h`/`14h`/`1Eh` (`BlockTrans`/`BlockTransStatus`/`StopTrans`): tracks
-///   per-channel block transfer active state in module `.data` and stops DMA
-///   ch 4/7 on `StopTrans` or `mode == 0`.
+/// - `12h`/`14h`/`1Eh` (`BlockTrans`/`BlockTransStatus`/`StopTrans`): drives
+///   double-buffered SPU2 AutoDMA (`ADMA_CTRL` + ch 4/7 loop re-arm on IRQ 3).
 /// - `15h`/`16h`/`1Ah`..`1Dh`: stores callback and interrupt handler pointers
 ///   and arguments in module `.data`, returning previous callbacks / stored
 ///   arguments cleanly.
-/// - `17h`..`19h`/`1Fh`..`21h`: effect configuration/clear stubs returning `0`
-///   (`sceSdEffectAttr` layout not known).
+/// - `17h`..`19h`/`1Fh`..`21h`: effect configuration/clear stubs returning `0`.
 #[must_use]
 pub fn build_libsd_irx() -> Vec<u8> {
     let mut b = IrxBuilder::new();
@@ -2672,17 +2671,33 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 04h sceSdInit(flag): enable SPU2 master volume, core ATTR, IOP DMA ch 4 & ch 7,
-    // and register IOP IRQ 3 (DMA) and IRQ 9 (SPU2) completion handlers.
+    // 04h sceSdInit(flag): enable SPU2 Core 0 & Core 1 master/AutoDMA volume,
+    // voice mix enables, core ATTR, IOP DMA ch 4 & ch 7, and register IOP
+    // IRQ 3 (DMA) and IRQ 9 (SPU2) completion handlers.
     b.asm.bind(lbl_init);
     b.asm.addiu(reg::SP, reg::SP, -16);
     b.asm.sw(reg::RA, reg::SP, 0);
     b.asm.li32(reg::T0, IOP_SPU2_BASE);
     b.asm.addiu(reg::T1, reg::ZERO, 0x3FFF);
-    b.asm.sh(reg::T1, reg::T0, 0x760); // MVOL_L
-    b.asm.sh(reg::T1, reg::T0, 0x762); // MVOL_R
-    b.asm.sh(reg::T1, reg::T0, 0x768); // AVOL_L (AutoDMA volume)
-    b.asm.sh(reg::T1, reg::T0, 0x76A); // AVOL_R
+    b.asm.sh(reg::T1, reg::T0, 0x760); // Core 0 MVOL_L
+    b.asm.sh(reg::T1, reg::T0, 0x762); // Core 0 MVOL_R
+    b.asm.sh(reg::T1, reg::T0, 0x768); // Core 0 AVOL_L (AutoDMA volume)
+    b.asm.sh(reg::T1, reg::T0, 0x76A); // Core 0 AVOL_R
+    b.asm.sh(reg::T1, reg::T0, 0x788); // Core 1 MVOL_L
+    b.asm.sh(reg::T1, reg::T0, 0x78A); // Core 1 MVOL_R
+    b.asm.sh(reg::T1, reg::T0, 0x790); // Core 1 AVOL_L
+    b.asm.sh(reg::T1, reg::T0, 0x792); // Core 1 AVOL_R
+    b.asm.addiu(reg::T1, reg::ZERO, -1); // 0xFFFF
+    b.asm.addiu(reg::T2, reg::ZERO, 0x00FF);
+    for core_off in [0i16, 0x400i16] {
+        b.asm.sh(reg::T1, reg::T0, core_off + 0x188); // VMIXL_LO
+        b.asm.sh(reg::T2, reg::T0, core_off + 0x18A); // VMIXL_HI
+        b.asm.sh(reg::T1, reg::T0, core_off + 0x190); // VMIXR_LO
+        b.asm.sh(reg::T2, reg::T0, core_off + 0x192); // VMIXR_HI
+    }
+    b.asm.addiu(reg::T1, reg::ZERO, 0x0FFC);
+    b.asm.sh(reg::T1, reg::T0, 0x198); // Core 0 MMIX
+    b.asm.sh(reg::T1, reg::T0, 0x598); // Core 1 MMIX
     b.asm.li32(reg::T1, 0xC000); // Core enable + unmute
     b.asm.sh(reg::T1, reg::T0, 0x19A); // Core 0 ATTR
     b.asm.sh(reg::T1, reg::T0, 0x59A); // Core 1 ATTR
@@ -2743,26 +2758,89 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 05h sceSdSetParam($a0 = offset, $a1 = val) / 06h sceSdGetParam($a0 = offset).
-    b.asm.bind(lbl_set_param);
-    b.asm.andi(reg::T0, reg::A0, 0x7FE);
-    b.asm.li32(reg::T1, IOP_SPU2_BASE);
-    b.asm.addu(reg::T1, reg::T1, reg::T0);
-    b.asm.sh(reg::A1, reg::T1, 0);
-    b.asm.jr(reg::RA);
-    b.asm.nop();
+    // 05h sceSdSetParam($a0 = entry, $a1 = val) / 06h sceSdGetParam($a0 = entry).
+    // Sony LIBSD entry encoding:
+    // - Voice params (`(entry & 0x80) == 0`, `id = entry >> 8` in `0..=7`):
+    //   `core = entry & 1`, `voice = (entry >> 1) & 0x1F` (`0..23`) ->
+    //   `SPU2_BASE + core*0x400 + voice*16 + id*2` (`VOLL..VOLXR`).
+    // - Core params (`(entry & 0x80) != 0` or `id >= 8`):
+    //   `0x08` (`SD_P_MMIX`) -> `core*0x400 + 0x198`,
+    //   `0x09..=0x12` (`SD_P_MVOLL..SD_P_MVOLXR`) -> `0x760 + core*0x28 + (id - 9)*2`.
+    for (lbl, is_write) in [(lbl_set_param, true), (lbl_get_param, false)] {
+        b.asm.bind(lbl);
+        b.asm.andi(reg::T0, reg::A0, 1); // core (0 or 1)
+        b.asm.srl(reg::T2, reg::A0, 8);
+        b.asm.andi(reg::T2, reg::T2, 0xFF); // id
+        b.asm.andi(reg::T3, reg::A0, 0x0080); // core-param bit
+        let sp_core = b.asm.new_label();
+        let sp_mmix = b.asm.new_label();
+        let sp_done = b.asm.new_label();
+        let sp_go = b.asm.new_label();
+        b.asm.bne(reg::T3, reg::ZERO, sp_core);
+        b.asm.nop();
+        b.asm.sltiu(reg::T4, reg::T2, 8);
+        b.asm.beq(reg::T4, reg::ZERO, sp_core);
+        b.asm.nop();
+        // Voice param (`SD_VP_*`, id 0..=7).
+        b.asm.srl(reg::T4, reg::A0, 1);
+        b.asm.andi(reg::T4, reg::T4, 0x1F); // voice 0..23
+        b.asm.sltiu(reg::T5, reg::T4, 24);
+        b.asm.beq(reg::T5, reg::ZERO, sp_done);
+        b.asm.nop();
+        b.asm.sll(reg::T1, reg::T0, 10); // core * 0x400
+        b.asm.sll(reg::T4, reg::T4, 4); // voice * 16
+        b.asm.addu(reg::T1, reg::T1, reg::T4);
+        b.asm.sll(reg::T2, reg::T2, 1); // id * 2
+        b.asm.addu(reg::T1, reg::T1, reg::T2);
+        b.asm.beq(reg::ZERO, reg::ZERO, sp_go);
+        b.asm.nop();
 
-    b.asm.bind(lbl_get_param);
-    b.asm.andi(reg::T0, reg::A0, 0x7FE);
-    b.asm.li32(reg::T1, IOP_SPU2_BASE);
-    b.asm.addu(reg::T1, reg::T1, reg::T0);
-    b.asm.lhu(reg::V0, reg::T1, 0);
-    b.asm.nop();
-    b.asm.jr(reg::RA);
-    b.asm.nop();
+        // Core param (`SD_P_*`).
+        b.asm.bind(sp_core);
+        b.asm.addiu(reg::T4, reg::ZERO, 8);
+        b.asm.beq(reg::T2, reg::T4, sp_mmix);
+        b.asm.nop();
+        b.asm.addiu(reg::T4, reg::T2, -9);
+        b.asm.sltiu(reg::T5, reg::T4, 10); // 0x09..=0x12 (MVOLL..MVOLXR)
+        b.asm.beq(reg::T5, reg::ZERO, sp_done);
+        b.asm.nop();
+        // 0x760 + core * 0x28 + (id - 9) * 2
+        b.asm.sll(reg::T5, reg::T0, 5); // core * 32
+        b.asm.sll(reg::T6, reg::T0, 3); // core * 8
+        b.asm.addu(reg::T1, reg::T5, reg::T6); // core * 0x28
+        b.asm.sll(reg::T4, reg::T4, 1); // (id - 9) * 2
+        b.asm.addu(reg::T1, reg::T1, reg::T4);
+        b.asm.addiu(reg::T1, reg::T1, 0x760);
+        b.asm.beq(reg::ZERO, reg::ZERO, sp_go);
+        b.asm.nop();
+
+        b.asm.bind(sp_mmix);
+        b.asm.sll(reg::T1, reg::T0, 10);
+        b.asm.addiu(reg::T1, reg::T1, 0x198);
+
+        b.asm.bind(sp_go);
+        b.asm.li32(reg::T3, IOP_SPU2_BASE);
+        b.asm.addu(reg::T1, reg::T3, reg::T1);
+        if is_write {
+            b.asm.sh(reg::A1, reg::T1, 0);
+        } else {
+            b.asm.lhu(reg::V0, reg::T1, 0);
+            b.asm.nop();
+            b.asm.jr(reg::RA);
+            b.asm.nop();
+        }
+        b.asm.bind(sp_done);
+        if !is_write {
+            b.asm.mov(reg::V0, reg::ZERO);
+        }
+        b.asm.jr(reg::RA);
+        b.asm.nop();
+    }
 
     // 07h sceSdSetSwitch($a0 = entry, $a1 = mask24) / 08h sceSdGetSwitch($a0 = entry).
-    // `entry & 1` = core; `(entry >> 8)`: 0 = KON (+0x1A0), 1 = KOFF (+0x1A4), 2 = ENDX (+0x340).
+    // Sony LIBSD `SD_S_*`: `0x0D` PMON (+0x180), `0x0E` NON (+0x184), `0x0F` VMIXL (+0x188),
+    // `0x10` VMIXEL (+0x18C), `0x11` VMIXR (+0x190), `0x12` VMIXER (+0x194),
+    // `0x15` KON (+0x1A0), `0x16` KOFF (+0x1A4), `0x17` ENDX (+0x340), plus legacy `0..2`.
     for (lbl, is_write) in [(lbl_set_switch, true), (lbl_get_switch, false)] {
         b.asm.bind(lbl);
         b.asm.andi(reg::T0, reg::A0, 1);
@@ -2770,24 +2848,36 @@ pub fn build_libsd_irx() -> Vec<u8> {
         b.asm.li32(reg::T1, IOP_SPU2_BASE);
         b.asm.addu(reg::T1, reg::T1, reg::T0);
         b.asm.srl(reg::T2, reg::A0, 8);
-        b.asm.andi(reg::T2, reg::T2, 3);
-        let sw_koff = b.asm.new_label();
-        let sw_endx = b.asm.new_label();
+        b.asm.andi(reg::T2, reg::T2, 0xFF);
         let sw_go = b.asm.new_label();
-        b.asm.bne(reg::T2, reg::ZERO, sw_koff);
+        let sw_done = b.asm.new_label();
+        let sw_cases: &[(i16, i16)] = &[
+            (0x0D, 0x180), // SD_S_PMON
+            (0x0E, 0x184), // SD_S_NON
+            (0x0F, 0x188), // SD_S_VMIXL
+            (0x10, 0x18C), // SD_S_VMIXEL
+            (0x11, 0x190), // SD_S_VMIXR
+            (0x12, 0x194), // SD_S_VMIXER
+            (0x15, 0x1A0), // SD_S_KON
+            (0x16, 0x1A4), // SD_S_KOFF
+            (0x17, 0x340), // SD_S_ENDX
+            (0x00, 0x1A0), // legacy test KON
+            (0x01, 0x1A4), // legacy test KOFF
+            (0x02, 0x340), // legacy test ENDX
+        ];
+        for &(id, off) in sw_cases {
+            let next = b.asm.new_label();
+            b.asm.addiu(reg::T3, reg::ZERO, id);
+            b.asm.bne(reg::T2, reg::T3, next);
+            b.asm.nop();
+            b.asm.addiu(reg::T1, reg::T1, off);
+            b.asm.beq(reg::ZERO, reg::ZERO, sw_go);
+            b.asm.nop();
+            b.asm.bind(next);
+        }
+        b.asm.beq(reg::ZERO, reg::ZERO, sw_done);
         b.asm.nop();
-        b.asm.addiu(reg::T1, reg::T1, 0x1A0);
-        b.asm.beq(reg::ZERO, reg::ZERO, sw_go);
-        b.asm.nop();
-        b.asm.bind(sw_koff);
-        b.asm.addiu(reg::T3, reg::ZERO, 1);
-        b.asm.bne(reg::T2, reg::T3, sw_endx);
-        b.asm.nop();
-        b.asm.addiu(reg::T1, reg::T1, 0x1A4);
-        b.asm.beq(reg::ZERO, reg::ZERO, sw_go);
-        b.asm.nop();
-        b.asm.bind(sw_endx);
-        b.asm.addiu(reg::T1, reg::T1, 0x340);
+
         b.asm.bind(sw_go);
         if is_write {
             b.asm.sh(reg::A1, reg::T1, 0);
@@ -2799,30 +2889,79 @@ pub fn build_libsd_irx() -> Vec<u8> {
             b.asm.nop();
             b.asm.sll(reg::T4, reg::T4, 16);
             b.asm.or(reg::V0, reg::T3, reg::T4);
+            b.asm.jr(reg::RA);
+            b.asm.nop();
+        }
+        b.asm.bind(sw_done);
+        if !is_write {
+            b.asm.mov(reg::V0, reg::ZERO);
         }
         b.asm.jr(reg::RA);
         b.asm.nop();
     }
 
     // 09h sceSdSetAddr($a0 = entry, $a1 = byte_addr) / 0Ah sceSdGetAddr($a0 = entry).
-    // `entry & 1` = core; `(entry >> 8) == 0` -> TSA (+0x1A8), `1` -> IRQA (+0x19C).
+    // Sony LIBSD:
+    // - Voice addresses (`(entry & 0x40) != 0`, `id = entry >> 8` in `0x20..=0x22`):
+    //   `SD_VA_SSA` (0x2040), `SD_VA_LSAX` (0x2140), `SD_VA_NAX` (0x2240) ->
+    //   `core*0x400 + 0x1C0 + voice*12 + (id - 0x20)*4`.
+    // - Core addresses: `0x1C` ESA (+0x2E0), `0x1E`/0 TSA (+0x1A8), `0x1F`/1 IRQA (+0x19C).
     for (lbl, is_write) in [(lbl_set_addr, true), (lbl_get_addr, false)] {
         b.asm.bind(lbl);
         b.asm.andi(reg::T0, reg::A0, 1);
-        b.asm.sll(reg::T0, reg::T0, 10);
+        b.asm.sll(reg::T0, reg::T0, 10); // core * 0x400
         b.asm.li32(reg::T1, IOP_SPU2_BASE);
         b.asm.addu(reg::T1, reg::T1, reg::T0);
         b.asm.srl(reg::T2, reg::A0, 8);
-        b.asm.andi(reg::T2, reg::T2, 1);
-        let addr_irqa = b.asm.new_label();
+        b.asm.andi(reg::T2, reg::T2, 0xFF);
         let addr_go = b.asm.new_label();
-        b.asm.bne(reg::T2, reg::ZERO, addr_irqa);
+        let addr_done = b.asm.new_label();
+        let addr_core = b.asm.new_label();
+        b.asm.andi(reg::T3, reg::A0, 0x0040);
+        b.asm.beq(reg::T3, reg::ZERO, addr_core);
         b.asm.nop();
-        b.asm.addiu(reg::T1, reg::T1, 0x1A8); // TSA_HI / TSA_LO
+        // Voice address (`SD_VA_SSA` 0x20, `SD_VA_LSAX` 0x21, `SD_VA_NAX` 0x22).
+        b.asm.addiu(reg::T4, reg::T2, -0x20);
+        b.asm.sltiu(reg::T5, reg::T4, 3);
+        b.asm.beq(reg::T5, reg::ZERO, addr_done);
+        b.asm.nop();
+        b.asm.srl(reg::T5, reg::A0, 1);
+        b.asm.andi(reg::T5, reg::T5, 0x1F); // voice 0..23
+        b.asm.sltiu(reg::T6, reg::T5, 24);
+        b.asm.beq(reg::T6, reg::ZERO, addr_done);
+        b.asm.nop();
+        // voice * 12 = (voice << 3) + (voice << 2)
+        b.asm.sll(reg::T6, reg::T5, 3);
+        b.asm.sll(reg::T7, reg::T5, 2);
+        b.asm.addu(reg::T5, reg::T6, reg::T7);
+        b.asm.sll(reg::T4, reg::T4, 2); // slot * 4
+        b.asm.addu(reg::T5, reg::T5, reg::T4);
+        b.asm.addiu(reg::T5, reg::T5, 0x1C0);
+        b.asm.addu(reg::T1, reg::T1, reg::T5);
         b.asm.beq(reg::ZERO, reg::ZERO, addr_go);
         b.asm.nop();
-        b.asm.bind(addr_irqa);
-        b.asm.addiu(reg::T1, reg::T1, 0x19C); // IRQA_HI / IRQA_LO
+
+        b.asm.bind(addr_core);
+        let addr_cases: &[(i16, i16)] = &[
+            (0x1E, 0x1A8), // SD_A_TSA
+            (0x1F, 0x19C), // SD_A_IRQA
+            (0x1C, 0x2E0), // SD_A_ESA
+            (0x00, 0x1A8), // legacy test TSA
+            (0x01, 0x19C), // legacy test IRQA
+        ];
+        for &(id, off) in addr_cases {
+            let next = b.asm.new_label();
+            b.asm.addiu(reg::T3, reg::ZERO, id);
+            b.asm.bne(reg::T2, reg::T3, next);
+            b.asm.nop();
+            b.asm.addiu(reg::T1, reg::T1, off);
+            b.asm.beq(reg::ZERO, reg::ZERO, addr_go);
+            b.asm.nop();
+            b.asm.bind(next);
+        }
+        b.asm.beq(reg::ZERO, reg::ZERO, addr_done);
+        b.asm.nop();
+
         b.asm.bind(addr_go);
         if is_write {
             // Convert byte address to SPU2 halfword address (`val >> 1`).
@@ -2837,18 +2976,84 @@ pub fn build_libsd_irx() -> Vec<u8> {
             b.asm.sll(reg::T4, reg::T4, 16);
             b.asm.or(reg::V0, reg::T3, reg::T4);
             b.asm.sll(reg::V0, reg::V0, 1); // halfword -> byte address
+            b.asm.jr(reg::RA);
+            b.asm.nop();
+        }
+        b.asm.bind(addr_done);
+        if !is_write {
+            b.asm.mov(reg::V0, reg::ZERO);
         }
         b.asm.jr(reg::RA);
         b.asm.nop();
     }
 
-    // 0Bh sceSdSetCoreAttr / 0Ch sceSdGetCoreAttr (`+0x19A`).
+    // 0Bh sceSdSetCoreAttr($a0 = entry, $a1 = val) / 0Ch sceSdGetCoreAttr($a0 = entry).
+    // Sony LIBSD `entry = (attr_id << 1) | core`:
+    // - 1 (`SD_C_EFFECT_ENABLE`): ATTR bit 7 (`0x0080`)
+    // - 2 (`SD_C_IRQ_ENABLE`):    ATTR bit 6 (`0x0040`)
+    // - 3 (`SD_C_MUTE_ENABLE`):   ATTR bit 14 (`0x4000`, 0 = unmuted/set, 1 = muted/clear)
+    // - 4 (`SD_C_NOISE_CLK`):     ATTR bits 8..13 (`0x3F00`)
     b.asm.bind(lbl_set_attr);
     b.asm.andi(reg::T0, reg::A0, 1);
     b.asm.sll(reg::T0, reg::T0, 10);
     b.asm.li32(reg::T1, IOP_SPU2_BASE + 0x19A);
     b.asm.addu(reg::T1, reg::T1, reg::T0);
-    b.asm.sh(reg::A1, reg::T1, 0);
+    b.asm.lhu(reg::T2, reg::T1, 0); // current ATTR
+    b.asm.srl(reg::T3, reg::A0, 1);
+    b.asm.andi(reg::T3, reg::T3, 7); // attr_id
+    let ca_chk2 = b.asm.new_label();
+    let ca_chk3 = b.asm.new_label();
+    let ca_chk4 = b.asm.new_label();
+    let ca_store = b.asm.new_label();
+    let ca_done = b.asm.new_label();
+    // 1: EFFECT_ENABLE (bit 7 = 0x0080)
+    b.asm.addiu(reg::T4, reg::ZERO, 1);
+    b.asm.bne(reg::T3, reg::T4, ca_chk2);
+    b.asm.nop();
+    b.asm.li32(reg::T5, !0x0080u32);
+    b.asm.and(reg::T2, reg::T2, reg::T5);
+    b.asm.beq(reg::A1, reg::ZERO, ca_store);
+    b.asm.nop();
+    b.asm.ori(reg::T2, reg::T2, 0x0080);
+    b.asm.beq(reg::ZERO, reg::ZERO, ca_store);
+    b.asm.nop();
+    // 2: IRQ_ENABLE (bit 6 = 0x0040)
+    b.asm.bind(ca_chk2);
+    b.asm.addiu(reg::T4, reg::ZERO, 2);
+    b.asm.bne(reg::T3, reg::T4, ca_chk3);
+    b.asm.nop();
+    b.asm.li32(reg::T5, !0x0040u32);
+    b.asm.and(reg::T2, reg::T2, reg::T5);
+    b.asm.beq(reg::A1, reg::ZERO, ca_store);
+    b.asm.nop();
+    b.asm.ori(reg::T2, reg::T2, 0x0040);
+    b.asm.beq(reg::ZERO, reg::ZERO, ca_store);
+    b.asm.nop();
+    // 3: MUTE_ENABLE (bit 14 = 0x4000; val == 0 -> unmuted/bit14=1, val != 0 -> muted/bit14=0)
+    b.asm.bind(ca_chk3);
+    b.asm.addiu(reg::T4, reg::ZERO, 3);
+    b.asm.bne(reg::T3, reg::T4, ca_chk4);
+    b.asm.nop();
+    b.asm.li32(reg::T5, !0x4000u32);
+    b.asm.and(reg::T2, reg::T2, reg::T5);
+    b.asm.bne(reg::A1, reg::ZERO, ca_store);
+    b.asm.nop();
+    b.asm.ori(reg::T2, reg::T2, 0x4000);
+    b.asm.beq(reg::ZERO, reg::ZERO, ca_store);
+    b.asm.nop();
+    // 4: NOISE_CLK (bits 8..13)
+    b.asm.bind(ca_chk4);
+    b.asm.addiu(reg::T4, reg::ZERO, 4);
+    b.asm.bne(reg::T3, reg::T4, ca_done);
+    b.asm.nop();
+    b.asm.li32(reg::T5, !0x3F00u32);
+    b.asm.and(reg::T2, reg::T2, reg::T5);
+    b.asm.andi(reg::T4, reg::A1, 0x3F);
+    b.asm.sll(reg::T4, reg::T4, 8);
+    b.asm.or(reg::T2, reg::T2, reg::T4);
+    b.asm.bind(ca_store);
+    b.asm.sh(reg::T2, reg::T1, 0);
+    b.asm.bind(ca_done);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -2857,8 +3062,49 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.sll(reg::T0, reg::T0, 10);
     b.asm.li32(reg::T1, IOP_SPU2_BASE + 0x19A);
     b.asm.addu(reg::T1, reg::T1, reg::T0);
-    b.asm.lhu(reg::V0, reg::T1, 0);
+    b.asm.lhu(reg::T2, reg::T1, 0);
+    b.asm.srl(reg::T3, reg::A0, 1);
+    b.asm.andi(reg::T3, reg::T3, 7);
+    let ga_chk2 = b.asm.new_label();
+    let ga_chk3 = b.asm.new_label();
+    let ga_chk4 = b.asm.new_label();
+    let ga_zero = b.asm.new_label();
+    let ga_ret = b.asm.new_label();
+    b.asm.addiu(reg::T4, reg::ZERO, 1);
+    b.asm.bne(reg::T3, reg::T4, ga_chk2);
     b.asm.nop();
+    b.asm.srl(reg::V0, reg::T2, 7);
+    b.asm.andi(reg::V0, reg::V0, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, ga_ret);
+    b.asm.nop();
+    b.asm.bind(ga_chk2);
+    b.asm.addiu(reg::T4, reg::ZERO, 2);
+    b.asm.bne(reg::T3, reg::T4, ga_chk3);
+    b.asm.nop();
+    b.asm.srl(reg::V0, reg::T2, 6);
+    b.asm.andi(reg::V0, reg::V0, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, ga_ret);
+    b.asm.nop();
+    b.asm.bind(ga_chk3);
+    b.asm.addiu(reg::T4, reg::ZERO, 3);
+    b.asm.bne(reg::T3, reg::T4, ga_chk4);
+    b.asm.nop();
+    b.asm.srl(reg::V0, reg::T2, 14);
+    b.asm.andi(reg::V0, reg::V0, 1);
+    b.asm.xori(reg::V0, reg::V0, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, ga_ret);
+    b.asm.nop();
+    b.asm.bind(ga_chk4);
+    b.asm.addiu(reg::T4, reg::ZERO, 4);
+    b.asm.bne(reg::T3, reg::T4, ga_zero);
+    b.asm.nop();
+    b.asm.srl(reg::V0, reg::T2, 8);
+    b.asm.andi(reg::V0, reg::V0, 0x3F);
+    b.asm.beq(reg::ZERO, reg::ZERO, ga_ret);
+    b.asm.nop();
+    b.asm.bind(ga_zero);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.bind(ga_ret);
     b.asm.jr(reg::RA);
     b.asm.nop();
 

@@ -913,7 +913,7 @@ fn format_regs(machine: &Machine) -> String {
         }
         out.push('\n');
     }
-    let audio_peak = machine.sound().iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+    let audio_peak = machine.spu2.sample_ring.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
     let mc_ptr = machine.iop.read_ram32(0x0000_0CA8);
     let mc_state = if (mc_ptr as usize) + 32 <= machine.iop.ram.len() && mc_ptr != 0 {
         format!(

@@ -781,11 +781,14 @@ impl Drop for Ps2Console {
 fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
     let mut local_rgba = vec![0u8; MAX_FRAME_BYTES];
     let mut pcm = [0i16; ps2_spu2::SAMPLE_RING_CAPACITY];
+    let mut next_deadline = Instant::now();
 
     loop {
         {
             let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut waited = false;
             while (!gate.running || gate.host_wants_machine) && !gate.shutdown {
+                waited = true;
                 gate = shared.cvar.wait(gate).unwrap_or_else(PoisonError::into_inner);
             }
             if gate.shutdown {
@@ -793,10 +796,12 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
                 shared.cvar.notify_all();
                 return;
             }
+            if waited {
+                next_deadline = Instant::now();
+            }
             gate.worker_in_frame = true;
         }
 
-        let frame_start = Instant::now();
         let (width, height, byte_len, cards_touched) = {
             let (inputs, plugged, rumble_enabled, new_render_cfg) = {
                 let mut live = shared.live.lock().unwrap_or_else(PoisonError::into_inner);
@@ -872,10 +877,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
         {
             let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
             if byte_len > 0 {
-                if frame.rgba.len() < byte_len {
-                    frame.rgba.resize(byte_len, 0);
-                }
-                frame.rgba[..byte_len].copy_from_slice(&local_rgba[..byte_len]);
+                std::mem::swap(&mut frame.rgba, &mut local_rgba);
                 frame.width = width;
                 frame.height = height;
                 frame.ready = true;
@@ -891,14 +893,17 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
         // Wake the host immediately once the frame is published.
         shared.waker.wake();
 
-        // Pace to real-time console frame rate, waking early on pause/save/shutdown.
-        let elapsed = frame_start.elapsed();
-        if elapsed < frame_duration {
-            let remaining = frame_duration - elapsed;
+        // Pace to exact console frame rate with a deadline accumulator (reset if > 2 frames behind),
+        // waking early on pause/save/shutdown.
+        let now = Instant::now();
+        next_deadline += frame_duration;
+        if let Some(remaining) = next_deadline.checked_duration_since(now) {
             let gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
             if gate.running && !gate.shutdown && !gate.host_wants_machine {
                 let _ = shared.cvar.wait_timeout(gate, remaining);
             }
+        } else if now.saturating_duration_since(next_deadline) > frame_duration * 2 {
+            next_deadline = now;
         }
     }
 }
