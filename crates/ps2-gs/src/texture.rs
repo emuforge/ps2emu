@@ -201,6 +201,13 @@ pub fn sample_texture(
     )
 }
 
+/// Fast branchless floor to `i32` (matches `f32::floor() as i32` for normal texture coords).
+#[inline(always)]
+fn fast_floor_i32(x: f32) -> i32 {
+    let i = x as i32;
+    i - i32::from((i as f32) > x)
+}
+
 /// Samples a texel using pre-decoded `Tex0Config`, `TEX1`, `ClampConfig`, and `TEXA`.
 #[inline]
 #[must_use]
@@ -218,16 +225,16 @@ pub(crate) fn sample_texture_decoded(
 ) -> [u8; 4] {
     let bilinear = select_bilinear(tex1, q);
     if !bilinear {
-        let tx = clamp_coord(u.floor() as i32, tex0.width, clamp.wms, clamp.minu, clamp.maxu);
-        let ty = clamp_coord(v.floor() as i32, tex0.height, clamp.wmt, clamp.minv, clamp.maxv);
+        let tx = clamp_coord(fast_floor_i32(u), tex0.width, clamp.wms, clamp.minu, clamp.maxu);
+        let ty = clamp_coord(fast_floor_i32(v), tex0.height, clamp.wmt, clamp.minv, clamp.maxv);
         return fetch_texel(vram, clut, tex0, texa, tx, ty);
     }
     // Bilinear filtering around texel center (u - 0.5, v - 0.5) using 4-bit
     // fractional weights.
     let uf = u - 0.5;
     let vf = v - 0.5;
-    let x0_i = uf.floor() as i32;
-    let y0_i = vf.floor() as i32;
+    let x0_i = fast_floor_i32(uf);
+    let y0_i = fast_floor_i32(vf);
     let fx = (((uf - x0_i as f32) * 16.0) as i32).clamp(0, 16) as u32;
     let fy = (((vf - y0_i as f32) * 16.0) as i32).clamp(0, 16) as u32;
     let ix0 = clamp_coord(x0_i, tex0.width, clamp.wms, clamp.minu, clamp.maxu);

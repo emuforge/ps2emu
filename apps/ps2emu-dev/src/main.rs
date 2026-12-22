@@ -67,6 +67,7 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
   --trace-syscalls      `run`: log EE SYSCALL entries and SIF1 BIND/CALL packets to stderr
   --trace-sif           `run`: log SIF1 RESET/BIND/CALL packets to stderr (without syscall spam)
   --dump-frame PATH     `run`: write the final displayed 1x frame as JPEG to PATH
+  --load-state PATH     `run`: load a ps2emu savestate before running frames
   --cpu MODE            EE CPU backend: auto, jit (default), or interpreter
 
 It ends with status 3 when the core refuses the ELF.
@@ -102,6 +103,7 @@ struct Options {
     trace_syscalls: bool,
     trace_sif: bool,
     dump_frame: Option<String>,
+    load_state: Option<String>,
     cpu_mode: CpuMode,
     #[cfg(feature = "firmware")]
     firmware: Option<String>,
@@ -205,6 +207,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         trace_syscalls: false,
         trace_sif: false,
         dump_frame: None,
+        load_state: None,
         cpu_mode: CpuMode::Jit,
         #[cfg(feature = "firmware")]
         firmware: None,
@@ -267,6 +270,9 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--trace-sif" => opts.trace_sif = true,
             "--dump-frame" => {
                 opts.dump_frame = Some(next_arg(rest, &mut i, "--dump-frame")?.to_owned());
+            }
+            "--load-state" => {
+                opts.load_state = Some(next_arg(rest, &mut i, "--load-state")?.to_owned());
             }
             "--cpu" => {
                 let raw = next_arg(rest, &mut i, "--cpu")?;
@@ -821,6 +827,18 @@ fn format_regs(machine: &Machine) -> String {
         }
         out.push('\n');
     }
+    let audio_peak = machine.sound().iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+    out.push_str(&format!(
+        "hw: iop_pc=0x{:08x} smflg=0x{:08x} cdvd_status=0x{:02x} cdvd_ncmd=0x{:02x} cdvd_istat=0x{:02x} vu1_run={} pad0_btn=0x{:04x} audio_peak={}\n",
+        machine.iop.cpu.pc,
+        machine.sif.smflg,
+        machine.cdvd.status,
+        machine.cdvd.n_command,
+        machine.cdvd.i_stat,
+        machine.vus.vu1.running,
+        machine.sio2.pads[0].input.buttons,
+        audio_peak,
+    ));
     if let Some(stats) = machine.ee_jit_stats() {
         out.push_str(&format!(
             "jit: blocks={} entries={} interp={} smc={} page_inv={} dma_inv={} flushes={} limit={} uncomp={} near={} slow={} cnone={} last_cnone=0x{:08x}:0x{:08x}\n",
@@ -933,7 +951,18 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
         "run" => {
             let is_irx = opts.is_irx_mode();
             for _ in 0..opts.times {
-                let (mut machine, exit_pc) = if is_irx {
+                let (mut machine, exit_pc) = if let Some(state_path) = opts.load_state.as_deref() {
+                    let state_bytes = std::fs::read(state_path)
+                        .map_err(|e| format!("{state_path}: {e}"))?;
+                    let mut m = Machine::with_settings(settings);
+                    m.set_headless(opts.headless);
+                    m.set_cpu_mode(opts.cpu_mode);
+                    if let Some(disc_p) = disc_path {
+                        m.attach_disc(Disc::open(disc_p)?);
+                    }
+                    m.load_all(&state_bytes)?;
+                    (m, None)
+                } else if is_irx {
                     let mut m = Machine::with_settings(settings);
                     m.set_headless(opts.headless);
                     m.set_cpu_mode(opts.cpu_mode);
@@ -1299,6 +1328,7 @@ mod tests {
             trace_syscalls: false,
             trace_sif: false,
             dump_frame: None,
+            load_state: None,
             cpu_mode: CpuMode::Jit,
         };
         assert!(dispatch(&ok_opts, &elf, None).is_ok());

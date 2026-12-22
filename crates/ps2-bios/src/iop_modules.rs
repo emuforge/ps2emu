@@ -16,13 +16,14 @@
 
 use crate::iop_kernel::sparse_exports;
 use crate::iop_state::{
-    IOP_CDVD_BASE, IOP_CDVD_SECTOR_BUF, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE,
-    IOP_DMA_LO_BASE, IOP_DMA_SIF0, IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_PAD_STATE_PTR,
+    IOP_CDVD_BASE, IOP_CDVD_SECTOR_BUF, IOP_DMA_DICR, IOP_DMA_DICR2, IOP_DMA_DMACEN,
+    IOP_DMA_DMACINTEN, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE, IOP_DMA_LO_BASE, IOP_DMA_SIF0,
+    IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_PAD_STATE_PTR,
 };
 use crate::irx::{
-    EXPORT_NAME_CDVDMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD, EXPORT_NAME_LOADCORE,
-    EXPORT_NAME_MCMAN, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN, EXPORT_NAME_SIO2MAN,
-    EXPORT_NAME_SYSMEM, EXPORT_NAME_VBLANK, IrxBuilder,
+    EXPORT_NAME_CDVDMAN, EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD,
+    EXPORT_NAME_LOADCORE, EXPORT_NAME_MCMAN, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN,
+    EXPORT_NAME_SIO2MAN, EXPORT_NAME_SYSMEM, EXPORT_NAME_VBLANK, IrxBuilder,
 };
 use crate::mips::reg;
 use crate::sif_rpc::{
@@ -2926,6 +2927,11 @@ pub fn build_libsd_irx() -> Vec<u8> {
     let exp_tbl = b.emit_export_table(EXPORT_NAME_LIBSD, 0x0105, &exports);
     let lc_stubs = b.emit_import_table(EXPORT_NAME_LOADCORE, 0x0101, &[0x06]);
     let imp_reg_lib = lc_stubs[0];
+    let im_stubs = b.emit_import_table(EXPORT_NAME_INTRMAN, 0x0101, &[0x04, 0x06]);
+    let imp_reg_intr = im_stubs[0];
+    let imp_en_intr = im_stubs[1];
+    let lbl_dma_irq = b.asm.new_label();
+    let lbl_spu2_irq = b.asm.new_label();
 
     // 12-TET semitone pitch table: round(4096 * 2^(k/12)) for k = 0..11.
     let lbl_pitch_table = b.asm.here();
@@ -2937,7 +2943,7 @@ pub fn build_libsd_irx() -> Vec<u8> {
         b.asm.emit(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
     }
 
-    // Module-private mutable callback/status words (11 x 4 bytes, zero-initialized):
+    // Module-private mutable callback/status words (19 x 4 bytes, zero-initialized):
     // +0..+8:   sd_trans_cb[2] (15h)
     // +8:       sd_irq_cb (16h)
     // +12..+20: sd_trans_intr_fn[2] (1Ah)
@@ -2945,8 +2951,12 @@ pub fn build_libsd_irx() -> Vec<u8> {
     // +28:      sd_spu2_intr_fn (1Bh)
     // +32:      sd_spu2_intr_arg (1Bh / 1Dh)
     // +36..+44: sd_block_active[2] (12h / 14h / 1Eh)
+    // +44..+52: sd_block_buf[2] (base IOP RAM address)
+    // +52..+60: sd_block_half_size[2] (half-buffer byte length)
+    // +60..+68: sd_block_mode[2] (mode flags; bit 4 = SD_TRANS_LOOP)
+    // +68..+76: sd_block_half_idx[2] (active half index: 0 or 1)
     let lbl_sd_data = b.asm.here();
-    for _ in 0..11 {
+    for _ in 0..19 {
         b.asm.emit(0);
     }
 
@@ -2967,16 +2977,21 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 04h sceSdInit(flag): enable SPU2 master volume, core ATTR, and IOP DMA ch 4 & ch 7.
+    // 04h sceSdInit(flag): enable SPU2 master volume, core ATTR, IOP DMA ch 4 & ch 7,
+    // and register IOP IRQ 3 (DMA) and IRQ 9 (SPU2) completion handlers.
     b.asm.bind(lbl_init);
+    b.asm.addiu(reg::SP, reg::SP, -16);
+    b.asm.sw(reg::RA, reg::SP, 0);
     b.asm.li32(reg::T0, IOP_SPU2_BASE);
     b.asm.addiu(reg::T1, reg::ZERO, 0x3FFF);
     b.asm.sh(reg::T1, reg::T0, 0x760); // MVOL_L
     b.asm.sh(reg::T1, reg::T0, 0x762); // MVOL_R
-    b.asm.li32(reg::T1, 0xC000); // Core enable + unmute (provisional)
+    b.asm.sh(reg::T1, reg::T0, 0x768); // AVOL_L (AutoDMA volume)
+    b.asm.sh(reg::T1, reg::T0, 0x76A); // AVOL_R
+    b.asm.li32(reg::T1, 0xC000); // Core enable + unmute
     b.asm.sh(reg::T1, reg::T0, 0x19A); // Core 0 ATTR
     b.asm.sh(reg::T1, reg::T0, 0x59A); // Core 1 ATTR
-    // Enable ch 4 (DPCR bit 19) and ch 7 (DPCR2 bit 3).
+    // Enable ch 4 (DPCR bit 19) and ch 7 (DPCR2 bit 3) + DMAC global & IRQ masks.
     b.asm.li32(reg::T0, IOP_DMA_DPCR);
     b.asm.lw(reg::T1, reg::T0, 0);
     b.asm.li32(reg::T2, 1 << 19);
@@ -2987,7 +3002,49 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.ori(reg::T1, reg::T1, 1 << 3);
     b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T0, IOP_DMA_DMACEN);
+    b.asm.addiu(reg::T1, reg::ZERO, 1);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T0, IOP_DMA_DMACINTEN);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    // DICR: enable master IRQ (bit 23) + ch 4 IRQ mask (bit 20), preserve low 24 bits.
+    b.asm.li32(reg::T0, IOP_DMA_DICR);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T2, 0x00FF_FFFF);
+    b.asm.and(reg::T1, reg::T1, reg::T2);
+    b.asm.li32(reg::T2, (1 << 23) | (1 << 20));
+    b.asm.or(reg::T1, reg::T1, reg::T2);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    // DICR2: enable ch 7 IRQ mask (bit 16), preserve low 24 bits.
+    b.asm.li32(reg::T0, IOP_DMA_DICR2);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T2, 0x00FF_FFFF);
+    b.asm.and(reg::T1, reg::T1, reg::T2);
+    b.asm.li32(reg::T2, 1 << 16);
+    b.asm.or(reg::T1, reg::T1, reg::T2);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    // Register & enable IRQ 3 (DMA) and IRQ 9 (SPU2).
+    b.asm.addiu(reg::A0, reg::ZERO, 3);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.la_reloc(reg::A2, lbl_dma_irq);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(imp_reg_intr);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::ZERO, 3);
+    b.jal_reloc(imp_en_intr);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::ZERO, 9);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.la_reloc(reg::A2, lbl_spu2_irq);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(imp_reg_intr);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::ZERO, 9);
+    b.jal_reloc(imp_en_intr);
+    b.asm.nop();
     b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.lw(reg::RA, reg::SP, 0);
+    b.asm.addiu(reg::SP, reg::SP, 16);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -3111,18 +3168,26 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.nop();
 
     // 11h sceSdVoiceTrans($a0 = chan, $a1 = mode, $a2 = iop_addr, $a3 = spu_byte_addr, SP+16 = size):
-    // Programs Core 0/1 TSA and starts real IOP DMA ch 4 (`1F80_10C0h`) or ch 7 (`1F80_1500h`).
+    // Programs Core 0/1 TSA, disables AutoDMA on this core, and starts real IOP
+    // DMA ch 4 (`1F80_10C0h`) or ch 7 (`1F80_1500h`). Uses 16-word (64 B) slice
+    // mode when size >= 64 so transfers up to 4 MiB never overflow 16-bit BCR.
     b.asm.bind(lbl_voice_trans);
     b.asm.lw(reg::T7, reg::SP, 16); // size in bytes
     b.asm.andi(reg::T0, reg::A0, 1); // core 0 or 1
     b.asm.sll(reg::T1, reg::T0, 10);
-    b.asm.li32(reg::T2, IOP_SPU2_BASE + 0x1A8);
+    b.asm.li32(reg::T2, IOP_SPU2_BASE);
     b.asm.addu(reg::T2, reg::T2, reg::T1);
+    // Clear AutoDMA on this core and mark block_active[core] = 0.
+    b.asm.sh(reg::ZERO, reg::T2, 0x1B0); // ADMA_CTRL = 0
+    b.la_reloc(reg::T3, lbl_sd_data);
+    b.asm.sll(reg::T4, reg::T0, 2);
+    b.asm.addu(reg::T3, reg::T3, reg::T4);
+    b.asm.sw(reg::ZERO, reg::T3, 36); // sd_block_active[chan] = 0
     // Write TSA = spu_byte_addr >> 1 (halfword address).
     b.asm.srl(reg::T3, reg::A3, 1);
     b.asm.srl(reg::T4, reg::T3, 16);
-    b.asm.sh(reg::T4, reg::T2, 0); // TSA_HI
-    b.asm.sh(reg::T3, reg::T2, 2); // TSA_LO
+    b.asm.sh(reg::T4, reg::T2, 0x1A8); // TSA_HI
+    b.asm.sh(reg::T3, reg::T2, 0x1AA); // TSA_LO
 
     // Select DMA channel base: Core 0 -> ch 4 (`1F80_10C0h`), Core 1 -> ch 7 (`1F80_1500h`).
     let vt_core1 = b.asm.new_label();
@@ -3139,13 +3204,29 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.li32(reg::T6, 0x001F_FFFF);
     b.asm.and(reg::T6, reg::A2, reg::T6);
     b.asm.sw(reg::T6, reg::T5, 0x0); // MADR
-    b.asm.srl(reg::T6, reg::T7, 2); // words = size / 4
-    b.asm.andi(reg::T6, reg::T6, 0xFFFF);
-    b.asm.sw(reg::T6, reg::T5, 0x4); // BCR (burst mode word count)
     // mode bit 0 == 0 -> write (FROM_RAM = 1), mode bit 0 == 1 -> read (FROM_RAM = 0).
     b.asm.andi(reg::T1, reg::A1, 1);
     b.asm.xori(reg::T1, reg::T1, 1);
-    b.asm.lui(reg::T2, 0x0100); // CHCR_START
+    let vt_small = b.asm.new_label();
+    let vt_go = b.asm.new_label();
+    b.asm.sltiu(reg::T3, reg::T7, 64);
+    b.asm.bne(reg::T3, reg::ZERO, vt_small);
+    b.asm.nop();
+    // Slice mode: BS = 16 words (64 bytes), BA = (size + 63) >> 6, CHCR sync=1 (0x0100_0200).
+    b.asm.addiu(reg::T6, reg::T7, 63);
+    b.asm.srl(reg::T6, reg::T6, 6);
+    b.asm.sll(reg::T6, reg::T6, 16);
+    b.asm.ori(reg::T6, reg::T6, 16);
+    b.asm.sw(reg::T6, reg::T5, 0x4); // BCR
+    b.asm.li32(reg::T2, 0x0100_0200);
+    b.asm.beq(reg::ZERO, reg::ZERO, vt_go);
+    b.asm.nop();
+    b.asm.bind(vt_small);
+    b.asm.srl(reg::T6, reg::T7, 2); // words = size / 4
+    b.asm.andi(reg::T6, reg::T6, 0xFFFF);
+    b.asm.sw(reg::T6, reg::T5, 0x4); // BCR (burst mode)
+    b.asm.lui(reg::T2, 0x0100); // CHCR_START (burst)
+    b.asm.bind(vt_go);
     b.asm.or(reg::T1, reg::T1, reg::T2);
     b.asm.sw(reg::T1, reg::T5, 0x8); // CHCR
     b.asm.mov(reg::V0, reg::T7);
@@ -3348,31 +3429,91 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.nop();
 
     // 12h int sceSdBlockTrans($a0 = chan, $a1 = mode, $a2 = addr, $a3 = size, ...)
-    // If mode == 0 or size == 0, delegates to StopTrans; else marks channel active and returns 0.
+    // Sony LIBSD mode bits 0..1: 0 = WRITE, 1 = READ, 2 = STOP, 3 = WRITE_FROM;
+    // bit 4 (`0x10`) = SD_TRANS_LOOP. Stops on `mode & 3 == 2` or `size == 0`;
+    // otherwise configures real SPU2 AutoDMA (`ADMA_CTRL`) and starts IOP DMA ch 4/7.
     b.asm.bind(lbl_block_trans);
-    b.asm.andi(reg::T0, reg::A1, 0xFFFF);
-    b.asm.beq(reg::T0, reg::ZERO, lbl_stop_trans);
+    b.asm.andi(reg::T0, reg::A1, 3);
+    b.asm.addiu(reg::T1, reg::ZERO, 2); // SD_TRANS_MODE_STOP
+    b.asm.beq(reg::T0, reg::T1, lbl_stop_trans);
     b.asm.nop();
     b.asm.beq(reg::A3, reg::ZERO, lbl_stop_trans);
     b.asm.nop();
+    b.asm.andi(reg::T0, reg::A0, 1); // chan = 0 or 1
     b.la_reloc(reg::T1, lbl_sd_data);
-    b.asm.andi(reg::T2, reg::A0, 1);
-    b.asm.sll(reg::T2, reg::T2, 2);
+    b.asm.sll(reg::T2, reg::T0, 2);
     b.asm.addu(reg::T1, reg::T1, reg::T2);
     b.asm.addiu(reg::T3, reg::ZERO, 1);
-    b.asm.sw(reg::T3, reg::T1, 36); // sd_block_active[chan & 1] = 1
+    b.asm.sw(reg::T3, reg::T1, 36); // sd_block_active[chan] = 1
+    b.asm.li32(reg::T4, 0x001F_FFFF);
+    b.asm.and(reg::T4, reg::A2, reg::T4);
+    b.asm.sw(reg::T4, reg::T1, 44); // sd_block_buf[chan] = addr & 0x1FFFFF
+    b.asm.srl(reg::T5, reg::A3, 1); // half_size = size / 2
+    b.asm.sw(reg::T5, reg::T1, 52); // sd_block_half_size[chan]
+    b.asm.sw(reg::A1, reg::T1, 60); // sd_block_mode[chan]
+    b.asm.sw(reg::ZERO, reg::T1, 68); // sd_block_half_idx[chan] = 0
+    // Enable SPU2 AutoDMA write on this core (`ADMA_CTRL = 1 << chan`).
+    b.asm.sll(reg::T6, reg::T0, 10);
+    b.asm.li32(reg::T7, IOP_SPU2_BASE + 0x1B0);
+    b.asm.addu(reg::T7, reg::T7, reg::T6);
+    b.asm.sllv(reg::T3, reg::T3, reg::T0); // 1 for Core 0, 2 for Core 1
+    b.asm.sh(reg::T3, reg::T7, 0);
+    // Select DMA channel base: Core 0 -> ch 4, Core 1 -> ch 7.
+    let bt_core1 = b.asm.new_label();
+    let bt_arm = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::ZERO, bt_core1);
+    b.asm.nop();
+    b.asm.li32(reg::T7, IOP_DMA_LO_BASE + 0x40);
+    b.asm.beq(reg::ZERO, reg::ZERO, bt_arm);
+    b.asm.nop();
+    b.asm.bind(bt_core1);
+    b.asm.li32(reg::T7, IOP_DMA_HI_BASE);
+    b.asm.bind(bt_arm);
+    b.asm.sw(reg::T4, reg::T7, 0x0); // MADR = half 0 start
+    b.asm.srl(reg::T6, reg::T5, 6); // blocks = half_size / 64
+    let bt_blocks_ok = b.asm.new_label();
+    b.asm.bne(reg::T6, reg::ZERO, bt_blocks_ok);
+    b.asm.nop();
+    b.asm.addiu(reg::T6, reg::ZERO, 1);
+    b.asm.bind(bt_blocks_ok);
+    b.asm.sll(reg::T6, reg::T6, 16);
+    b.asm.ori(reg::T6, reg::T6, 16); // BS = 16 words (64 bytes)
+    b.asm.sw(reg::T6, reg::T7, 0x4); // BCR
+    b.asm.li32(reg::T6, 0x0100_0201); // CHCR: start + slice sync + from RAM
+    b.asm.sw(reg::T6, reg::T7, 0x8); // CHCR
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 14h uint sceSdBlockTransStatus($a0 = chan, $a1 = flag)
+    // 14h uint sceSdBlockTransStatus($a0 = chan, $a1 = flag):
+    // Returns 0 when inactive, or `(half_idx << 24) | cur_madr` when active.
     b.asm.bind(lbl_block_stat);
+    b.asm.andi(reg::T0, reg::A0, 1);
     b.la_reloc(reg::T1, lbl_sd_data);
-    b.asm.andi(reg::T2, reg::A0, 1);
-    b.asm.sll(reg::T2, reg::T2, 2);
+    b.asm.sll(reg::T2, reg::T0, 2);
     b.asm.addu(reg::T1, reg::T1, reg::T2);
-    b.asm.lw(reg::V0, reg::T1, 36); // sd_block_active[chan & 1]
+    b.asm.lw(reg::T3, reg::T1, 36); // sd_block_active[chan]
+    b.asm.lw(reg::T4, reg::T1, 68); // sd_block_half_idx[chan]
+    let bs_ret = b.asm.new_label();
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.beq(reg::T3, reg::ZERO, bs_ret);
     b.asm.nop();
+    let bs_core1 = b.asm.new_label();
+    let bs_read = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::ZERO, bs_core1);
+    b.asm.nop();
+    b.asm.li32(reg::T5, IOP_DMA_LO_BASE + 0x40);
+    b.asm.beq(reg::ZERO, reg::ZERO, bs_read);
+    b.asm.nop();
+    b.asm.bind(bs_core1);
+    b.asm.li32(reg::T5, IOP_DMA_HI_BASE);
+    b.asm.bind(bs_read);
+    b.asm.lw(reg::T6, reg::T5, 0x0); // current MADR
+    b.asm.li32(reg::T7, 0x00FF_FFFF); // fills load-delay slot
+    b.asm.and(reg::T6, reg::T6, reg::T7);
+    b.asm.sll(reg::T4, reg::T4, 24);
+    b.asm.or(reg::V0, reg::T4, reg::T6);
+    b.asm.bind(bs_ret);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -3446,9 +3587,13 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 1Eh int sceSdStopTrans($a0 = chan): halts DMA ch 4/7 and clears block active flag.
+    // 1Eh int sceSdStopTrans($a0 = chan): halts DMA ch 4/7, clears ADMA_CTRL and block active flag.
     b.asm.bind(lbl_stop_trans);
     b.asm.andi(reg::T0, reg::A0, 1);
+    b.asm.sll(reg::T4, reg::T0, 10);
+    b.asm.li32(reg::T6, IOP_SPU2_BASE + 0x1B0);
+    b.asm.addu(reg::T6, reg::T6, reg::T4);
+    b.asm.sh(reg::ZERO, reg::T6, 0); // ADMA_CTRL = 0
     let st_core1 = b.asm.new_label();
     let st_clear = b.asm.new_label();
     b.asm.bne(reg::T0, reg::ZERO, st_core1);
@@ -3468,6 +3613,206 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.addu(reg::T3, reg::T3, reg::T0);
     b.asm.sw(reg::ZERO, reg::T3, 36);
     b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // IOP IRQ 3 (DMA) completion handler for SPU2 Core 0 (ch 4, DICR bit 28)
+    // and Core 1 (ch 7, DICR2 bit 24): re-arms AutoDMA loop buffers and invokes
+    // registered `sceSdSetTransIntrHandler` / `sceSdSetTransCallback` handlers.
+    b.asm.bind(lbl_dma_irq);
+    b.asm.addiu(reg::SP, reg::SP, -24);
+    b.asm.sw(reg::S0, reg::SP, 0);
+    b.asm.sw(reg::S1, reg::SP, 4);
+    b.asm.sw(reg::RA, reg::SP, 8);
+    b.la_reloc(reg::S0, lbl_sd_data);
+
+    // Check Core 0 (ch 4: DICR bit 28).
+    let dma_chk_c1 = b.asm.new_label();
+    b.asm.li32(reg::T0, IOP_DMA_DICR);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T2, 1 << 28); // fills load-delay slot
+    b.asm.and(reg::T3, reg::T1, reg::T2);
+    b.asm.beq(reg::T3, reg::ZERO, dma_chk_c1);
+    b.asm.nop();
+    // W1C bit 28 while preserving low 24 bits (masks & master enable).
+    b.asm.li32(reg::T3, 0x00FF_FFFF);
+    b.asm.and(reg::T1, reg::T1, reg::T3);
+    b.asm.or(reg::T1, reg::T1, reg::T2);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    // If Core 0 block transfer is active, re-arm loop or finish.
+    let c0_call_cb = b.asm.new_label();
+    let c0_stop_blk = b.asm.new_label();
+    b.asm.lw(reg::T4, reg::S0, 36); // sd_block_active[0]
+    b.asm.lw(reg::T5, reg::S0, 60); // sd_block_mode[0]
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, c0_call_cb);
+    b.asm.nop();
+    b.asm.andi(reg::T5, reg::T5, 0x10); // SD_TRANS_LOOP
+    b.asm.beq(reg::T5, reg::ZERO, c0_stop_blk);
+    b.asm.nop();
+    b.asm.lw(reg::T6, reg::S0, 68); // half_idx ^= 1
+    b.asm.lw(reg::T7, reg::S0, 44); // buf
+    b.asm.lw(reg::T8, reg::S0, 52); // half_size
+    b.asm.xori(reg::T6, reg::T6, 1);
+    b.asm.sw(reg::T6, reg::S0, 68);
+    let c0_h0 = b.asm.new_label();
+    b.asm.beq(reg::T6, reg::ZERO, c0_h0);
+    b.asm.nop();
+    b.asm.addu(reg::T7, reg::T7, reg::T8);
+    b.asm.bind(c0_h0);
+    b.asm.li32(reg::T0, IOP_DMA_LO_BASE + 0x40);
+    b.asm.sw(reg::T7, reg::T0, 0x0); // MADR
+    b.asm.srl(reg::T9, reg::T8, 6);
+    let c0_bok = b.asm.new_label();
+    b.asm.bne(reg::T9, reg::ZERO, c0_bok);
+    b.asm.nop();
+    b.asm.addiu(reg::T9, reg::ZERO, 1);
+    b.asm.bind(c0_bok);
+    b.asm.sll(reg::T9, reg::T9, 16);
+    b.asm.ori(reg::T9, reg::T9, 16);
+    b.asm.sw(reg::T9, reg::T0, 0x4); // BCR
+    b.asm.li32(reg::T9, 0x0100_0201);
+    b.asm.sw(reg::T9, reg::T0, 0x8); // CHCR
+    b.asm.beq(reg::ZERO, reg::ZERO, c0_call_cb);
+    b.asm.nop();
+    b.asm.bind(c0_stop_blk);
+    b.asm.sw(reg::ZERO, reg::S0, 36);
+    b.asm.li32(reg::T0, IOP_SPU2_BASE + 0x1B0);
+    b.asm.sh(reg::ZERO, reg::T0, 0);
+    // Invoke trans_intr_fn[0](0, arg) or trans_cb[0](0, 0).
+    b.asm.bind(c0_call_cb);
+    let c0_try_old = b.asm.new_label();
+    b.asm.lw(reg::T4, reg::S0, 12); // trans_intr_fn[0]
+    b.asm.lw(reg::A1, reg::S0, 20); // trans_intr_arg[0]
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, c0_try_old);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, dma_chk_c1);
+    b.asm.nop();
+    b.asm.bind(c0_try_old);
+    b.asm.lw(reg::T4, reg::S0, 0); // trans_cb[0]
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, dma_chk_c1);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.asm.mov(reg::A1, reg::ZERO);
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+
+    // Check Core 1 (ch 7: DICR2 bit 24).
+    b.asm.bind(dma_chk_c1);
+    let dma_irq_done = b.asm.new_label();
+    b.asm.li32(reg::T0, IOP_DMA_DICR2);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T2, 1 << 24); // fills load-delay slot
+    b.asm.and(reg::T3, reg::T1, reg::T2);
+    b.asm.beq(reg::T3, reg::ZERO, dma_irq_done);
+    b.asm.nop();
+    b.asm.li32(reg::T3, 0x00FF_FFFF);
+    b.asm.and(reg::T1, reg::T1, reg::T3);
+    b.asm.or(reg::T1, reg::T1, reg::T2);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    let c1_call_cb = b.asm.new_label();
+    let c1_stop_blk = b.asm.new_label();
+    b.asm.lw(reg::T4, reg::S0, 40); // sd_block_active[1]
+    b.asm.lw(reg::T5, reg::S0, 64); // sd_block_mode[1]
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, c1_call_cb);
+    b.asm.nop();
+    b.asm.andi(reg::T5, reg::T5, 0x10);
+    b.asm.beq(reg::T5, reg::ZERO, c1_stop_blk);
+    b.asm.nop();
+    b.asm.lw(reg::T6, reg::S0, 72); // half_idx[1] ^= 1
+    b.asm.lw(reg::T7, reg::S0, 48); // buf[1]
+    b.asm.lw(reg::T8, reg::S0, 56); // half_size[1]
+    b.asm.xori(reg::T6, reg::T6, 1);
+    b.asm.sw(reg::T6, reg::S0, 72);
+    let c1_h0 = b.asm.new_label();
+    b.asm.beq(reg::T6, reg::ZERO, c1_h0);
+    b.asm.nop();
+    b.asm.addu(reg::T7, reg::T7, reg::T8);
+    b.asm.bind(c1_h0);
+    b.asm.li32(reg::T0, IOP_DMA_HI_BASE);
+    b.asm.sw(reg::T7, reg::T0, 0x0); // MADR
+    b.asm.srl(reg::T9, reg::T8, 6);
+    let c1_bok = b.asm.new_label();
+    b.asm.bne(reg::T9, reg::ZERO, c1_bok);
+    b.asm.nop();
+    b.asm.addiu(reg::T9, reg::ZERO, 1);
+    b.asm.bind(c1_bok);
+    b.asm.sll(reg::T9, reg::T9, 16);
+    b.asm.ori(reg::T9, reg::T9, 16);
+    b.asm.sw(reg::T9, reg::T0, 0x4); // BCR
+    b.asm.li32(reg::T9, 0x0100_0201);
+    b.asm.sw(reg::T9, reg::T0, 0x8); // CHCR
+    b.asm.beq(reg::ZERO, reg::ZERO, c1_call_cb);
+    b.asm.nop();
+    b.asm.bind(c1_stop_blk);
+    b.asm.sw(reg::ZERO, reg::S0, 40);
+    b.asm.li32(reg::T0, IOP_SPU2_BASE + 0x5B0);
+    b.asm.sh(reg::ZERO, reg::T0, 0);
+    b.asm.bind(c1_call_cb);
+    let c1_try_old = b.asm.new_label();
+    b.asm.lw(reg::T4, reg::S0, 16); // trans_intr_fn[1]
+    b.asm.lw(reg::A1, reg::S0, 24); // trans_intr_arg[1]
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, c1_try_old);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::ZERO, 1);
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, dma_irq_done);
+    b.asm.nop();
+    b.asm.bind(c1_try_old);
+    b.asm.lw(reg::T4, reg::S0, 4); // trans_cb[1]
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, dma_irq_done);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::ZERO, 1);
+    b.asm.mov(reg::A1, reg::ZERO);
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+
+    b.asm.bind(dma_irq_done);
+    b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.lw(reg::S0, reg::SP, 0);
+    b.asm.lw(reg::S1, reg::SP, 4);
+    b.asm.lw(reg::RA, reg::SP, 8);
+    b.asm.addiu(reg::SP, reg::SP, 24);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // IOP IRQ 9 (SPU2 IRQA) handler.
+    b.asm.bind(lbl_spu2_irq);
+    b.asm.addiu(reg::SP, reg::SP, -16);
+    b.asm.sw(reg::RA, reg::SP, 0);
+    b.la_reloc(reg::T0, lbl_sd_data);
+    let spu_try_old = b.asm.new_label();
+    let spu_done = b.asm.new_label();
+    b.asm.lw(reg::T4, reg::T0, 28); // spu2_intr_fn
+    b.asm.lw(reg::A1, reg::T0, 32); // spu2_intr_arg
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, spu_try_old);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::ZERO, 1);
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, spu_done);
+    b.asm.nop();
+    b.asm.bind(spu_try_old);
+    b.asm.lw(reg::T4, reg::T0, 8); // sd_irq_cb
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, spu_done);
+    b.asm.nop();
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+    b.asm.bind(spu_done);
+    b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.lw(reg::RA, reg::SP, 0);
+    b.asm.addiu(reg::SP, reg::SP, 16);
     b.asm.jr(reg::RA);
     b.asm.nop();
 

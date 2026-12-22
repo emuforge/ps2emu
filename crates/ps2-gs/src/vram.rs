@@ -276,6 +276,44 @@ const BLOCK_16S: [[u8; 4]; 8] = [
 /// Hardware 8x2 32-bit word index table inside one 16-word (64-byte) column.
 const COL_32: [[u8; 8]; 2] = [[0, 1, 4, 5, 8, 9, 12, 13], [2, 3, 6, 7, 10, 11, 14, 15]];
 
+/// Fast VRAM 32-bit word address for `PSMCT32` / `PSMCT24` / `PSMT8H` / `PSMT4HL` / `PSMT4HH`.
+#[inline(always)]
+#[must_use]
+pub const fn pixel_word_ct32(base_blocks: u32, bw_blocks: u32, x: u32, y: u32) -> usize {
+    let bw_b = if bw_blocks == 0 { 1 } else { bw_blocks };
+    let page = (y >> 5) * bw_b + (x >> 6);
+    let bx = ((x & 63) >> 3) as usize;
+    let by = ((y & 31) >> 3) as usize;
+    let block = BLOCK_32[by][bx] as usize;
+    let lx = (x & 7) as usize;
+    let ly = (y & 7) as usize;
+    let word_in_block = ((ly >> 1) << 4) | (COL_32[ly & 1][lx] as usize);
+    ((base_blocks as usize * WORDS_PER_BLOCK)
+        + (page as usize * WORDS_PER_PAGE)
+        + (block * WORDS_PER_BLOCK)
+        + word_in_block)
+        & (VRAM_WORDS - 1)
+}
+
+/// Fast VRAM 32-bit word address for `PSMZ32` / `PSMZ24`.
+#[inline(always)]
+#[must_use]
+pub const fn pixel_word_z32(base_blocks: u32, bw_blocks: u32, x: u32, y: u32) -> usize {
+    let bw_b = if bw_blocks == 0 { 1 } else { bw_blocks };
+    let page = (y >> 5) * bw_b + (x >> 6);
+    let bx = ((x & 63) >> 3) as usize;
+    let by = ((y & 31) >> 3) as usize;
+    let block = (BLOCK_32[by][bx] ^ 24) as usize;
+    let lx = (x & 7) as usize;
+    let ly = (y & 7) as usize;
+    let word_in_block = ((ly >> 1) << 4) | (COL_32[ly & 1][lx] as usize);
+    ((base_blocks as usize * WORDS_PER_BLOCK)
+        + (page as usize * WORDS_PER_PAGE)
+        + (block * WORDS_PER_BLOCK)
+        + word_in_block)
+        & (VRAM_WORDS - 1)
+}
+
 /// Computes `(word_addr, sub_index)` in VRAM for pixel `(x, y)` in a buffer
 /// starting at `base_blocks` (in units of 64 words) with width `bw_blocks` (in
 /// units of 64 pixels), using the PlayStation 2 GS hardware page, block, and
@@ -396,7 +434,7 @@ pub const fn pixel_location(
 }
 
 /// Reads the raw pixel value (width according to `psm`) at `(x, y)`.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub fn read_pixel_raw(
     vram: &[u8],
@@ -423,7 +461,7 @@ pub fn read_pixel_raw(
 /// Writes a raw pixel value (width according to `psm`) at `(x, y)`, preserving
 /// unowned bits of shared 32-bit words (`PSMCT24`, `PSMZ24`, `PSMCT8H`,
 /// `PSMCT4HL`, `PSMCT4HH`).
-#[inline]
+#[inline(always)]
 pub fn write_pixel_raw(
     vram: &mut [u8],
     base_blocks: u32,

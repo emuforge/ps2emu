@@ -23,7 +23,8 @@
 use crate::regs::{Context, DrawAttrs, PrimType, TestConfig, Tex0Config, Vertex};
 use crate::texture::{ClampConfig, ClutCache, apply_color_function, sample_texture_decoded};
 use crate::vram::{
-    Psm, mask_z_for_psm, read_fb_rgba32, read_pixel_raw, write_fb_rgba32, write_pixel_raw,
+    Psm, VRAM_LEN, mask_z_for_psm, pixel_word_ct32, pixel_word_z32, read_fb_rgba32, read_pixel_raw,
+    write_fb_rgba32, write_pixel_raw, write_word,
 };
 
 /// Shared per-draw state passed into the rasterizer.
@@ -192,18 +193,92 @@ fn draw_sprite(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vertex
     let z = v1.z;
     let fog = v1.fog;
 
+    // Fast path for untextured solid fills/clears (no fog, no blend, no DATE,
+    // no scanline mask, unmasked 32-bit FB, unconditional Z test).
+    if !env.attrs.textured
+        && !env.attrs.fog
+        && !env.attrs.alpha_blend
+        && !state.test.date
+        && state.scanmsk < 2
+        && state.fb_mask == 0
+        && state.fpsm == Psm::Ct32
+        && (!state.test.zte || state.test.ztst == 1)
+        && env.vram.len() >= VRAM_LEN
+    {
+        let mut write_fb = true;
+        let mut write_zb = true;
+        let mut write_alpha = true;
+        if state.test.ate && !alpha_test_passes(rgba[3], state.test.atst, state.test.aref) {
+            match state.test.afail {
+                0 => return,
+                1 => write_zb = false,
+                2 => write_fb = false,
+                _ => {
+                    write_zb = false;
+                    write_alpha = false;
+                }
+            }
+        }
+        if write_alpha {
+            let out_a = if state.fba { rgba[3] | 0x80 } else { rgba[3] };
+            let final_rgba32 = u32::from(rgba[0])
+                | (u32::from(rgba[1]) << 8)
+                | (u32::from(rgba[2]) << 16)
+                | (u32::from(out_a) << 24);
+            let do_zb = write_zb && !state.zbuf_masked;
+            let masked_z = mask_z_for_psm(z, state.zpsm);
+            let fast_z32 = do_zb && state.zpsm == Psm::Z32;
+            let fbp = state.fbp;
+            let fbw = state.fbw;
+            let zbp = state.zbp;
+            let zpsm = state.zpsm;
+            for py in y_start as u32..y_end as u32 {
+                for px in x_start as u32..x_end as u32 {
+                    if write_fb {
+                        let w = pixel_word_ct32(fbp, fbw, px, py);
+                        write_word(env.vram, w, final_rgba32);
+                    }
+                    if fast_z32 {
+                        let zw = pixel_word_z32(zbp, fbw, px, py);
+                        write_word(env.vram, zw, masked_z);
+                    } else if do_zb {
+                        write_pixel_raw(env.vram, zbp, fbw, zpsm, px, py, masked_z);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    let inv_span_x = if span_x != 0.0 { 1.0 / span_x } else { 0.0 };
+    let inv_span_y = if span_y != 0.0 { 1.0 / span_y } else { 0.0 };
+    let du_dx = (u1 - u0) * inv_span_x;
+    let ds_dx = (s1 - s0) * inv_span_x;
+    let inv_q1_w = if q1 != 0.0 && q1.is_finite() { (tex0.width as f32) / q1 } else { 0.0 };
+    let inv_q1_h = if q1 != 0.0 && q1.is_finite() { (tex0.height as f32) / q1 } else { 0.0 };
+
     for py in y_start..y_end {
-        let ty = if span_y != 0.0 { ((py as f32 + 0.5) - origin_y) / span_y } else { 0.0 };
+        if (state.scanmsk == 2 && (py & 1) == 0) || (state.scanmsk == 3 && (py & 1) == 1) {
+            continue;
+        }
+        let ty = ((py as f32 + 0.5) - origin_y) * inv_span_y;
+        let tx0 = ((x_start as f32 + 0.5) - origin_x) * inv_span_x;
+        let mut cur_u = u0 + (u1 - u0) * tx0;
+        let cur_v = v_0 + (v_1 - v_0) * ty;
+        let mut cur_s = s0 + (s1 - s0) * tx0;
+        let cur_t = t0 + (t1 - t0) * ty;
+        let tv_stq = cur_t * inv_q1_h;
         for px in x_start..x_end {
-            let tx = if span_x != 0.0 { ((px as f32 + 0.5) - origin_x) / span_x } else { 0.0 };
             let (tu, tv, tq) = if !env.attrs.textured {
                 (0.0, 0.0, 1.0)
             } else if env.attrs.use_uv {
-                (u0 + (u1 - u0) * tx, v_0 + (v_1 - v_0) * ty, 1.0)
+                let res = (cur_u, cur_v, 1.0);
+                cur_u += du_dx;
+                res
             } else {
-                let s = s0 + (s1 - s0) * tx;
-                let t = t0 + (t1 - t0) * ty;
-                stq_to_uv(s, t, q1, tex0)
+                let res = (cur_s * inv_q1_w, tv_stq, q1);
+                cur_s += ds_dx;
+                res
             };
             let frag = Fragment { x: px, y: py, z, rgba, fog, u: tu, v: tv, q: tq };
             shade_pixel(env, state, frag);
@@ -324,54 +399,95 @@ fn draw_triangle(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vert
     let tc = f32::from_bits(c.t_bits);
     let qc = f32::from_bits(c.q_bits);
 
+    // Incremental 64-bit edge function steppers:
+    // edge(p, q, x, y) = (q.x - p.x)*(y - p.y) - (q.y - p.y)*(x - p.x)
+    // Per pixel step (+16 in x): -(q.y - p.y) * 16
+    // Per row step   (+16 in y): +(q.x - p.x) * 16
+    let de0_dx = -((c.sy - b.sy) as i64) << 4;
+    let de0_dy = ((c.sx - b.sx) as i64) << 4;
+    let de1_dx = -((a.sy - c.sy) as i64) << 4;
+    let de1_dy = ((a.sx - c.sx) as i64) << 4;
+    let de2_dx = -((b.sy - a.sy) as i64) << 4;
+    let de2_dy = ((b.sx - a.sx) as i64) << 4;
+
+    let start_cx = (min_x << 4) + 8;
+    let start_cy = (min_y << 4) + 8;
+    let mut e0_row = edge_fn(b.sx, b.sy, c.sx, c.sy, start_cx, start_cy);
+    let mut e1_row = edge_fn(c.sx, c.sy, a.sx, a.sy, start_cx, start_cy);
+    let mut e2_row = edge_fn(a.sx, a.sy, b.sx, b.sy, start_cx, start_cy);
+
+    let inv_area_f32 = inv_area_f64 as f32;
+    let tex_w = tex0.width as f32;
+    let tex_h = tex0.height as f32;
+
     for py in min_y..=max_y {
-        let cy = (py << 4) + 8;
-        for px in min_x..=max_x {
-            let cx = (px << 4) + 8;
-            let e0 = edge_fn(b.sx, b.sy, c.sx, c.sy, cx, cy);
-            let e1 = edge_fn(c.sx, c.sy, a.sx, a.sy, cx, cy);
-            let e2 = edge_fn(a.sx, a.sy, b.sx, b.sy, cx, cy);
-            if (e0 + bias0) < 0 || (e1 + bias1) < 0 || (e2 + bias2) < 0 {
-                continue;
-            }
-            let w0 = (e0 as f64) * inv_area_f64;
-            let w1 = (e1 as f64) * inv_area_f64;
-            let w2 = (e2 as f64) * inv_area_f64;
-            let w0f = w0 as f32;
-            let w1f = w1 as f32;
-            let w2f = w2 as f32;
-
-            let z_f = f64::from(a.z) * w0 + f64::from(b.z) * w1 + f64::from(c.z) * w2;
-            let z = z_f.round().clamp(0.0, f64::from(u32::MAX)) as u32;
-
-            let rgba = if env.attrs.gouraud {
-                [
-                    bary_u8(a.r, b.r, c.r, w0f, w1f, w2f),
-                    bary_u8(a.g, b.g, c.g, w0f, w1f, w2f),
-                    bary_u8(a.b, b.b, c.b, w0f, w1f, w2f),
-                    bary_u8(a.a, b.a, c.a, w0f, w1f, w2f),
-                ]
-            } else {
-                [provoking.r, provoking.g, provoking.b, provoking.a]
-            };
-
-            let fog = bary_u8(a.fog, b.fog, c.fog, w0f, w1f, w2f);
-
-            let (u, v, q) = if !env.attrs.textured {
-                (0.0, 0.0, 1.0)
-            } else if env.attrs.use_uv {
-                let u = (f32::from(a.u) * w0f + f32::from(b.u) * w1f + f32::from(c.u) * w2f) / 16.0;
-                let v = (f32::from(a.v) * w0f + f32::from(b.v) * w1f + f32::from(c.v) * w2f) / 16.0;
-                (u, v, 1.0)
-            } else {
-                let s = sa * w0f + sb * w1f + sc * w2f;
-                let t = ta * w0f + tb * w1f + tc * w2f;
-                let q = qa * w0f + qb * w1f + qc * w2f;
-                stq_to_uv(s, t, q, tex0)
-            };
-
-            shade_pixel(env, state, Fragment { x: px, y: py, z, rgba, fog, u, v, q });
+        if (state.scanmsk == 2 && (py & 1) == 0) || (state.scanmsk == 3 && (py & 1) == 1) {
+            e0_row += de0_dy;
+            e1_row += de1_dy;
+            e2_row += de2_dy;
+            continue;
         }
+        let mut e0 = e0_row;
+        let mut e1 = e1_row;
+        let mut e2 = e2_row;
+        for px in min_x..=max_x {
+            if (e0 + bias0) >= 0 && (e1 + bias1) >= 0 && (e2 + bias2) >= 0 {
+                let w0 = (e0 as f64) * inv_area_f64;
+                let w1 = (e1 as f64) * inv_area_f64;
+                let w2 = (e2 as f64) * inv_area_f64;
+                let w0f = (e0 as f32) * inv_area_f32;
+                let w1f = (e1 as f32) * inv_area_f32;
+                let w2f = (e2 as f32) * inv_area_f32;
+
+                let z_f = f64::from(a.z) * w0 + f64::from(b.z) * w1 + f64::from(c.z) * w2;
+                let z = (z_f + 0.5).clamp(0.0, f64::from(u32::MAX)) as u32;
+
+                let rgba = if env.attrs.gouraud {
+                    [
+                        bary_u8(a.r, b.r, c.r, w0f, w1f, w2f),
+                        bary_u8(a.g, b.g, c.g, w0f, w1f, w2f),
+                        bary_u8(a.b, b.b, c.b, w0f, w1f, w2f),
+                        bary_u8(a.a, b.a, c.a, w0f, w1f, w2f),
+                    ]
+                } else {
+                    [provoking.r, provoking.g, provoking.b, provoking.a]
+                };
+
+                let fog = if env.attrs.fog {
+                    bary_u8(a.fog, b.fog, c.fog, w0f, w1f, w2f)
+                } else {
+                    provoking.fog
+                };
+
+                let (u, v, q) = if !env.attrs.textured {
+                    (0.0, 0.0, 1.0)
+                } else if env.attrs.use_uv {
+                    let u = (f32::from(a.u) * w0f + f32::from(b.u) * w1f + f32::from(c.u) * w2f)
+                        * 0.0625;
+                    let v = (f32::from(a.v) * w0f + f32::from(b.v) * w1f + f32::from(c.v) * w2f)
+                        * 0.0625;
+                    (u, v, 1.0)
+                } else {
+                    let s = sa * w0f + sb * w1f + sc * w2f;
+                    let t = ta * w0f + tb * w1f + tc * w2f;
+                    let q = qa * w0f + qb * w1f + qc * w2f;
+                    if q == 0.0 || !q.is_finite() {
+                        (0.0, 0.0, q)
+                    } else {
+                        let inv_q = 1.0 / q;
+                        (s * inv_q * tex_w, t * inv_q * tex_h, q)
+                    }
+                };
+
+                shade_pixel(env, state, Fragment { x: px, y: py, z, rgba, fog, u, v, q });
+            }
+            e0 += de0_dx;
+            e1 += de1_dx;
+            e2 += de2_dx;
+        }
+        e0_row += de0_dy;
+        e1_row += de1_dy;
+        e2_row += de2_dy;
     }
 }
 
@@ -613,8 +729,8 @@ fn lerp_u32(a: u32, b: u32, t: f64) -> u32 {
     v.round().clamp(0.0, f64::from(u32::MAX)) as u32
 }
 
-#[inline]
+#[inline(always)]
 fn bary_u8(a: u8, b: u8, c: u8, w0: f32, w1: f32, w2: f32) -> u8 {
-    let v = f32::from(a) * w0 + f32::from(b) * w1 + f32::from(c) * w2;
-    v.round().clamp(0.0, 255.0) as u8
+    let v = f32::from(a) * w0 + f32::from(b) * w1 + f32::from(c) * w2 + 0.5;
+    v.clamp(0.0, 255.0) as u8
 }
