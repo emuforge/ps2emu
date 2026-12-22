@@ -44,10 +44,43 @@ const INITIAL_META_CAP: usize = 16_384;
 const INITIAL_CLUT_SLOTS: usize = 512;
 /// Stride of one packed vertex in bytes (`pos_z_fog(16) + rgba(16) + stq(12) + meta_idx(4)`).
 const VTX_BYTES: usize = 48;
+/// Stride of one packed vertex in `u32` words (`48 / 4 = 12`).
+const VTX_WORDS: usize = VTX_BYTES / 4;
 /// Stride of one packed `DrawMeta` in bytes (8 x `u32`).
 const META_BYTES: usize = 32;
+/// Stride of one packed `DrawMeta` in `u32` words (`32 / 4 = 8`).
+const META_WORDS: usize = META_BYTES / 4;
 /// Words per CLUT snapshot slot (512 RGBA8888 entries).
 const CLUT_SLOT_WORDS: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CachedDrawKey {
+    frame: u64,
+    zbuf: u64,
+    scissor: u64,
+    test: u64,
+    alpha: u64,
+    tex0: u64,
+    tex1: u64,
+    clamp: u64,
+    fba: u64,
+    texa: u64,
+    fogcol: u64,
+    colclamp: u64,
+    pabe: u64,
+    scanmsk: u64,
+    attrs: ps2_gs::regs::DrawAttrs,
+    clut_gen: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CachedDrawVal {
+    key: CachedDrawKey,
+    zpsm: Psm,
+    use_uv: bool,
+    gouraud: bool,
+    meta_idx: u32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct RtKey {
@@ -140,8 +173,8 @@ pub struct VulkanGsBackend {
     dummy_rt: Image2D,
 
     // CPU-side staging queues flushed before RTT, readback, or display present.
-    vtx_staging: Vec<u8>,
-    meta_staging: Vec<u8>,
+    vtx_staging: Vec<u32>,
+    meta_staging: Vec<u32>,
     clut_staging: Vec<u32>,
     clut_hashes: Vec<u64>,
     last_clut_gen: u64,
@@ -149,14 +182,19 @@ pub struct VulkanGsBackend {
     last_tex0_raw: Option<u64>,
     last_rt_mark: Option<(RtKey, Psm, i32)>,
     last_meta: Option<([u32; 8], u32)>,
+    last_draw_cache: Option<CachedDrawVal>,
     /// Render targets with queued draws not yet synced back to `vram_buf`: `(psm, max_height_1x)`.
     pending_dirty_rts: HashMap<RtKey, (Psm, u32)>,
+    /// 512-bit summary mask of VRAM pages covered by any dirty RT in
+    /// `pending_dirty_rts` or `color_rts` (for O(1) `find_overlapping_dirty_rt` rejection).
+    dirty_rt_pages: [u64; 8],
     runs: Vec<DrawRun>,
     frame_cmds: Vec<FrameCmd>,
     cmd_run_cursor: usize,
     vram_upload_staging: Vec<u8>,
     /// 512-bit dirty page mask (each bit = one 8 KiB GS VRAM page to upload).
     dirty_vram_pages: [u64; 8],
+    has_dirty_vram_pages: bool,
     /// 512-bit mask of VRAM pages referenced by queued draws in `self.runs`.
     sampled_vram_pages: [u64; 8],
     /// 512-bit mask of VRAM pages targeted as color RTs by queued draws in `self.runs`.
@@ -331,8 +369,8 @@ impl VulkanGsBackend {
             depth_rts: HashMap::new(),
             framebuffers: HashMap::new(),
             dummy_rt,
-            vtx_staging: Vec::with_capacity(INITIAL_VTX_CAP * VTX_BYTES),
-            meta_staging: Vec::with_capacity(INITIAL_META_CAP * META_BYTES),
+            vtx_staging: Vec::with_capacity(INITIAL_VTX_CAP * VTX_WORDS),
+            meta_staging: Vec::with_capacity(INITIAL_META_CAP * META_WORDS),
             clut_staging: Vec::with_capacity(32 * CLUT_SLOT_WORDS),
             clut_hashes: Vec::with_capacity(32),
             last_clut_gen: 0,
@@ -340,12 +378,15 @@ impl VulkanGsBackend {
             last_tex0_raw: None,
             last_rt_mark: None,
             last_meta: None,
+            last_draw_cache: None,
             pending_dirty_rts: HashMap::new(),
+            dirty_rt_pages: [0; 8],
             runs: Vec::with_capacity(1024),
             frame_cmds: Vec::with_capacity(64),
             cmd_run_cursor: 0,
             vram_upload_staging: Vec::with_capacity(VRAM_LEN),
             dirty_vram_pages: [u64::MAX; 8],
+            has_dirty_vram_pages: true,
             sampled_vram_pages: [0; 8],
             queued_rt_pages: [0; 8],
             gpu_overwritten_vram_pages: [0; 8],
@@ -447,9 +488,10 @@ impl VulkanGsBackend {
             let old = std::mem::replace(&mut self.vram_stage, nb);
             self.ctx.destroy_buffer(old);
         }
-        if self.vtx_staging.len() as u64 > self.vtx_buf.size {
+        let vtx_bytes = (self.vtx_staging.len() * 4) as u64;
+        if vtx_bytes > self.vtx_buf.size {
             self.ctx.wait_idle();
-            let cap = (self.vtx_staging.len() as u64).next_power_of_two();
+            let cap = vtx_bytes.next_power_of_two();
             let nb = self.ctx.create_buffer(
                 cap,
                 vk::BufferUsageFlags::VERTEX_BUFFER,
@@ -458,9 +500,10 @@ impl VulkanGsBackend {
             let old = std::mem::replace(&mut self.vtx_buf, nb);
             self.ctx.destroy_buffer(old);
         }
-        if self.meta_staging.len() as u64 > self.meta_buf.size {
+        let meta_bytes = (self.meta_staging.len() * 4) as u64;
+        if meta_bytes > self.meta_buf.size {
             self.ctx.wait_idle();
-            let cap = (self.meta_staging.len() as u64).next_power_of_two();
+            let cap = meta_bytes.next_power_of_two();
             let nb = self.ctx.create_buffer(
                 cap,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
@@ -602,16 +645,49 @@ impl VulkanGsBackend {
         pages_w * pages_h
     }
 
+    /// Rebuilds the 512-bit `dirty_rt_pages` mask from `pending_dirty_rts` and
+    /// `color_rts` (called only when an RT is synced or invalidated, ~1-3x/frame).
+    fn rebuild_dirty_rt_pages(&mut self) {
+        let mut mask = [0u64; 8];
+        for (&rk, &(psm, used_h)) in &self.pending_dirty_rts {
+            let eff_h = if used_h > 0 { used_h } else { RT_HEIGHT_1X };
+            let span = Self::rt_page_span(rk.fbw_blocks, psm, eff_h) as usize;
+            let start = rk.fbp_pages as usize;
+            let end = (start + span).min(512);
+            for p in start..end {
+                mask[p >> 6] |= 1u64 << (p & 63);
+            }
+        }
+        for (&rk, rt) in &self.color_rts {
+            if !rt.dirty_in_vram {
+                continue;
+            }
+            let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
+            let span = Self::rt_page_span(rk.fbw_blocks, rt.psm, eff_h) as usize;
+            let start = rk.fbp_pages as usize;
+            let end = (start + span).min(512);
+            for p in start..end {
+                mask[p >> 6] |= 1u64 << (p & 63);
+            }
+        }
+        self.dirty_rt_pages = mask;
+    }
+
     /// Checks whether a texture starting at `tbp0_blocks` overlaps any dirty GPU RT.
     /// Finds any dirty render target (either already rendered in `color_rts` or
     /// queued in `pending_dirty_rts`) whose VRAM page range overlaps `tbp0_blocks`
     /// (excluding `exclude_rt`), returning `(rt_key, psm, eff_height_1x)`.
+    #[inline]
     fn find_overlapping_dirty_rt(
         &self,
         tbp0_blocks: u32,
         exclude_rt: Option<RtKey>,
     ) -> Option<(RtKey, Psm, u32)> {
-        let t_page = tbp0_blocks / 32;
+        let t_page = (tbp0_blocks / 32) as usize;
+        if t_page >= 512 || (self.dirty_rt_pages[t_page >> 6] & (1u64 << (t_page & 63))) == 0 {
+            return None;
+        }
+        let t_page = t_page as u32;
         for (&rk, &(psm, used_h)) in &self.pending_dirty_rts {
             if Some(rk) == exclude_rt {
                 continue;
@@ -692,11 +768,13 @@ impl VulkanGsBackend {
         let rt_psm = self.color_rts.get(&rt_key).map_or(Psm::Ct32, |r| r.psm);
         self.mark_gpu_vram_overwritten(rt_key, rt_psm, height_1x);
         self.pending_dirty_rts.remove(&rt_key);
+        self.rebuild_dirty_rt_pages();
         Ok(())
     }
 
     /// Closes any open range of `self.runs[self.cmd_run_cursor..]` into `self.frame_cmds`.
     fn close_open_draw_runs(&mut self) {
+        self.last_draw_cache = None;
         if self.cmd_run_cursor < self.runs.len() {
             self.frame_cmds.push(FrameCmd::DrawRuns {
                 run_start: self.cmd_run_cursor,
@@ -712,7 +790,7 @@ impl VulkanGsBackend {
     /// `self.cpu_vram_shadow` into `self.vram_upload_staging` and appends
     /// corresponding `FrameCmd::VramCopy` entries in exact chronological order.
     fn commit_dirty_vram_copies(&mut self) {
-        if !self.dirty_vram_pages.iter().any(|&w| w != 0) {
+        if !self.has_dirty_vram_pages {
             return;
         }
         let mut page = 0usize;
@@ -737,6 +815,7 @@ impl VulkanGsBackend {
             });
         }
         self.dirty_vram_pages = [0; 8];
+        self.has_dirty_vram_pages = false;
     }
 
     /// Prepares staged buffers and records all pending VRAM uploads and draw passes
@@ -752,22 +831,14 @@ impl VulkanGsBackend {
         self.ensure_staging_gpu_buffers()?;
 
         // Upload staged vertices, metadata, CLUTs, and snapshotted VRAM upload bytes.
-        if !self.vtx_staging.is_empty()
-            && let Some(dst) = self.vtx_buf.as_mut_slice()
-        {
-            dst[..self.vtx_staging.len()].copy_from_slice(&self.vtx_staging);
+        if !self.vtx_staging.is_empty() {
+            self.vtx_buf.copy_from_u32_slice(&self.vtx_staging);
         }
-        if !self.meta_staging.is_empty()
-            && let Some(dst) = self.meta_buf.as_mut_slice()
-        {
-            dst[..self.meta_staging.len()].copy_from_slice(&self.meta_staging);
+        if !self.meta_staging.is_empty() {
+            self.meta_buf.copy_from_u32_slice(&self.meta_staging);
         }
-        if !self.clut_staging.is_empty()
-            && let Some(dst) = self.clut_buf.as_mut_slice()
-        {
-            for (i, &w) in self.clut_staging.iter().enumerate() {
-                dst[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-            }
+        if !self.clut_staging.is_empty() {
+            self.clut_buf.copy_from_u32_slice(&self.clut_staging);
         }
         if !self.vram_upload_staging.is_empty()
             && let Some(dst) = self.vram_stage.as_mut_slice()
@@ -1032,7 +1103,9 @@ impl VulkanGsBackend {
         self.last_tex0_raw = None;
         self.last_rt_mark = None;
         self.last_meta = None;
+        self.last_draw_cache = None;
         self.pending_dirty_rts.clear();
+        self.rebuild_dirty_rt_pages();
         self.runs.clear();
         self.frame_cmds.clear();
         self.cmd_run_cursor = 0;
@@ -1096,8 +1169,10 @@ impl GsBackend for VulkanGsBackend {
         if scale_changed {
             let _ = self.flush_draws();
             self.destroy_all_rts();
+            self.dirty_rt_pages = [0; 8];
             self.active_scale = config.render_scale;
             self.dirty_vram_pages = [u64::MAX; 8];
+            self.has_dirty_vram_pages = true;
         }
     }
 
@@ -1140,6 +1215,7 @@ impl GsBackend for VulkanGsBackend {
         if !any_changed {
             return;
         }
+        self.last_draw_cache = None;
         if overlaps_rt || overlaps_queued {
             // Defer into the same Vulkan command buffer instead of stalling on a mid-frame
             // fence: close the open draw batch so prior draws/RTs execute before the fresh
@@ -1159,6 +1235,7 @@ impl GsBackend for VulkanGsBackend {
                 self.gpu_overwritten_vram_pages[word_idx] &= !bit;
             }
         }
+        self.has_dirty_vram_pages = true;
         // CPU VRAM is now newer than any cached GPU RT whose active page range was
         // overwritten: clear `dirty_in_vram` and mark `needs_vram_upload` so future
         // GPU draws on that RT composite over the fresh CPU pixels.
@@ -1188,8 +1265,11 @@ impl GsBackend for VulkanGsBackend {
                 }
             }
         }
-        for rk in invalidated_rts {
-            self.pending_dirty_rts.remove(&rk);
+        if !invalidated_rts.is_empty() {
+            for rk in invalidated_rts {
+                self.pending_dirty_rts.remove(&rk);
+            }
+            self.rebuild_dirty_rt_pages();
         }
         if self.vram_upload_staging.len() >= 16 * 1024 * 1024 {
             let _ = self.flush_draws();
@@ -1197,10 +1277,58 @@ impl GsBackend for VulkanGsBackend {
     }
 
     fn on_draw(&mut self, prim: &GsDrawPrim, _vram: &[u8], clut: &ClutCache) -> bool {
+        // Ultra-fast path for consecutive single-pass triangles in a strip/fan with
+        // identical GS draw state (~95% of all 3D draws).
+        let draw_key = CachedDrawKey {
+            frame: prim.ctx.frame,
+            zbuf: prim.ctx.zbuf,
+            scissor: prim.ctx.scissor,
+            test: prim.ctx.test,
+            alpha: prim.ctx.alpha,
+            tex0: prim.ctx.tex0,
+            tex1: prim.ctx.tex1,
+            clamp: prim.ctx.clamp,
+            fba: prim.ctx.fba,
+            texa: prim.texa,
+            fogcol: prim.fogcol,
+            colclamp: prim.colclamp,
+            pabe: prim.pabe,
+            scanmsk: prim.scanmsk,
+            attrs: prim.attrs,
+            clut_gen: clut.generation.0,
+        };
+        if !self.has_dirty_vram_pages
+            && matches!(
+                prim.attrs.prim_type,
+                PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
+            )
+            && prim.vertex_count >= 3
+            && let Some(cached) = self.last_draw_cache
+            && cached.key == draw_key
+            && self.runs.len() > self.cmd_run_cursor
+            && let Some(last_run) = self.runs.last_mut()
+        {
+            let vs = &prim.vertices;
+            let flat_c = [vs[2].r, vs[2].g, vs[2].b, vs[2].a];
+            for v in &vs[..3] {
+                let c = if cached.gouraud { [v.r, v.g, v.b, v.a] } else { flat_c };
+                push_hw_vertex(
+                    &mut self.vtx_staging,
+                    *v,
+                    c,
+                    cached.zpsm,
+                    cached.use_uv,
+                    cached.meta_idx,
+                );
+            }
+            last_run.vertex_count += 3;
+            return true;
+        }
+
         // Snapshot any newly uploaded CPU VRAM pages into `frame_cmds` before
         // queuing draws that may sample them (closing any open prior draw batch
         // so strict chronological ordering is preserved inside one command buffer).
-        if self.dirty_vram_pages.iter().any(|&w| w != 0) {
+        if self.has_dirty_vram_pages {
             self.close_open_draw_runs();
             self.commit_dirty_vram_copies();
         }
@@ -1240,6 +1368,7 @@ impl GsBackend for VulkanGsBackend {
                 if let Some(rt) = self.color_rts.get_mut(&rtt_key) {
                     rt.dirty_in_vram = false;
                 }
+                self.rebuild_dirty_rt_pages();
             }
             // Record exact sampled VRAM pages so a later overlapping CPU upload triggers a flush.
             let tex_mask = ps2_gs::vram::rect_page_mask(
@@ -1286,6 +1415,7 @@ impl GsBackend for VulkanGsBackend {
             if let Some(rt) = self.color_rts.get_mut(&alias_rk) {
                 rt.dirty_in_vram = false;
             }
+            self.rebuild_dirty_rt_pages();
         }
 
         let (sx0, sy0, sx1, sy1) = prim.ctx.scissor_rect();
@@ -1300,7 +1430,9 @@ impl GsBackend for VulkanGsBackend {
             let rt_start = rt_key.fbp_pages as usize;
             let rt_end = (rt_start + rt_span).min(512);
             for p in rt_start..rt_end {
-                self.queued_rt_pages[p >> 6] |= 1u64 << (p & 63);
+                let bit = 1u64 << (p & 63);
+                self.queued_rt_pages[p >> 6] |= bit;
+                self.dirty_rt_pages[p >> 6] |= bit;
             }
             self.pending_dirty_rts
                 .entry(rt_key)
@@ -1410,18 +1542,14 @@ impl GsBackend for VulkanGsBackend {
         {
             prev_idx
         } else {
-            let idx = (self.meta_staging.len() / META_BYTES) as u32;
-            let mut m = [0u8; META_BYTES];
-            for (i, w) in meta_words.iter().enumerate() {
-                m[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-            }
-            self.meta_staging.extend_from_slice(&m);
+            let idx = (self.meta_staging.len() / META_WORDS) as u32;
+            self.meta_staging.extend_from_slice(&meta_words);
             self.last_meta = Some((meta_words, idx));
             idx
         };
 
         // Pack vertices (expanding Sprite, Line, Point to triangles).
-        let first_vertex = (self.vtx_staging.len() / VTX_BYTES) as u32;
+        let first_vertex = (self.vtx_staging.len() / VTX_WORDS) as u32;
         let use_uv = prim.attrs.use_uv;
         let gouraud = prim.attrs.gouraud;
         let vs = &prim.vertices;
@@ -1543,7 +1671,7 @@ impl GsBackend for VulkanGsBackend {
             _ => return true,
         }
 
-        let added = (self.vtx_staging.len() / VTX_BYTES) as u32 - first_vertex;
+        let added = (self.vtx_staging.len() / VTX_WORDS) as u32 - first_vertex;
         if added == 0 {
             return true;
         }
@@ -1554,7 +1682,8 @@ impl GsBackend for VulkanGsBackend {
         // Emit optional second pass for `ATE` with `AFAIL = 1/2/3` (inverted alpha test
         // on failing pixels with restricted write masks).
         if let Some((ate2, atst2, dw2, cm2)) = pass2 {
-            let meta_idx2 = (self.meta_staging.len() / META_BYTES) as u32;
+            self.last_draw_cache = None;
+            let meta_idx2 = (self.meta_staging.len() / META_WORDS) as u32;
             let w4_2 = ta0
                 | (ta1 << 8)
                 | (aem << 16)
@@ -1562,22 +1691,33 @@ impl GsBackend for VulkanGsBackend {
                 | (u32::from(atst2 & 7) << 18)
                 | (u32::from(test.afail & 3) << 21)
                 | (u32::from(test.aref) << 24);
-            for w in [w0, w1, w2, w3, w4_2, w5, w6, w7] {
-                self.meta_staging.extend_from_slice(&w.to_le_bytes());
-            }
-            let first_v2 = (self.vtx_staging.len() / VTX_BYTES) as u32;
-            let src_start = (first_vertex as usize) * VTX_BYTES;
-            let src_len = (added as usize) * VTX_BYTES;
+            self.meta_staging.extend_from_slice(&[w0, w1, w2, w3, w4_2, w5, w6, w7]);
+            let first_v2 = (self.vtx_staging.len() / VTX_WORDS) as u32;
+            let src_start = (first_vertex as usize) * VTX_WORDS;
+            let src_len = (added as usize) * VTX_WORDS;
             self.vtx_staging.reserve(src_len);
             for vi in 0..(added as usize) {
-                let off = src_start + vi * VTX_BYTES;
-                self.vtx_staging.extend_from_within(off..off + VTX_BYTES - 4);
-                self.vtx_staging.extend_from_slice(&meta_idx2.to_le_bytes());
+                let off = src_start + vi * VTX_WORDS;
+                self.vtx_staging.extend_from_within(off..off + VTX_WORDS - 1);
+                self.vtx_staging.push(meta_idx2);
             }
             let key2 = PipelineKey { blend_kind, ztst, depth_write: dw2, color_mask: cm2 };
             self.push_draw_run(
                 rt_key, zb_key, fb_psm, key2, scissor_1x, blend_fix, first_v2, added,
             );
+        } else if matches!(
+            prim.attrs.prim_type,
+            PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
+        ) {
+            self.last_draw_cache = Some(CachedDrawVal {
+                key: draw_key,
+                zpsm,
+                use_uv,
+                gouraud,
+                meta_idx,
+            });
+        } else {
+            self.last_draw_cache = None;
         }
 
         // Flush proactively if CLUT pool gets large to keep memory bounded.
@@ -1643,7 +1783,9 @@ impl GsBackend for VulkanGsBackend {
         self.last_tex0_raw = None;
         self.last_rt_mark = None;
         self.last_meta = None;
+        self.last_draw_cache = None;
         self.pending_dirty_rts.clear();
+        self.dirty_rt_pages = [0; 8];
         self.runs.clear();
         self.frame_cmds.clear();
         self.cmd_run_cursor = 0;
@@ -1657,6 +1799,7 @@ impl GsBackend for VulkanGsBackend {
             self.cpu_vram_shadow[..VRAM_LEN].copy_from_slice(&vram[..VRAM_LEN]);
         }
         self.dirty_vram_pages = [u64::MAX; 8];
+        self.has_dirty_vram_pages = true;
     }
 
     fn render_display(
@@ -1814,7 +1957,7 @@ fn vertex_stq(v: Vertex, use_uv: bool) -> [f32; 3] {
 
 #[inline]
 fn push_hw_vertex(
-    out: &mut Vec<u8>,
+    out: &mut Vec<u32>,
     v: Vertex,
     rgba_u8: [u8; 4],
     zpsm: Psm,
@@ -1822,8 +1965,8 @@ fn push_hw_vertex(
     meta_idx: u32,
 ) {
     let pos = [
-        v.sx as f32 / 16.0,
-        v.sy as f32 / 16.0,
+        v.sx as f32 * (1.0 / 16.0),
+        v.sy as f32 * (1.0 / 16.0),
         normalize_z(v.z, zpsm),
         f32::from(v.fog) * (1.0 / 255.0),
     ];
@@ -1839,26 +1982,26 @@ fn push_hw_vertex(
 
 #[inline]
 fn push_raw_vertex(
-    out: &mut Vec<u8>,
+    out: &mut Vec<u32>,
     pos_z_fog: [f32; 4],
     rgba: [f32; 4],
     stq: [f32; 3],
     meta_idx: u32,
 ) {
-    let mut buf = [0u8; VTX_BYTES];
-    buf[0..4].copy_from_slice(&pos_z_fog[0].to_le_bytes());
-    buf[4..8].copy_from_slice(&pos_z_fog[1].to_le_bytes());
-    buf[8..12].copy_from_slice(&pos_z_fog[2].to_le_bytes());
-    buf[12..16].copy_from_slice(&pos_z_fog[3].to_le_bytes());
-    buf[16..20].copy_from_slice(&rgba[0].to_le_bytes());
-    buf[20..24].copy_from_slice(&rgba[1].to_le_bytes());
-    buf[24..28].copy_from_slice(&rgba[2].to_le_bytes());
-    buf[28..32].copy_from_slice(&rgba[3].to_le_bytes());
-    buf[32..36].copy_from_slice(&stq[0].to_le_bytes());
-    buf[36..40].copy_from_slice(&stq[1].to_le_bytes());
-    buf[40..44].copy_from_slice(&stq[2].to_le_bytes());
-    buf[44..48].copy_from_slice(&meta_idx.to_le_bytes());
-    out.extend_from_slice(&buf);
+    out.extend_from_slice(&[
+        pos_z_fog[0].to_bits(),
+        pos_z_fog[1].to_bits(),
+        pos_z_fog[2].to_bits(),
+        pos_z_fog[3].to_bits(),
+        rgba[0].to_bits(),
+        rgba[1].to_bits(),
+        rgba[2].to_bits(),
+        rgba[3].to_bits(),
+        stq[0].to_bits(),
+        stq[1].to_bits(),
+        stq[2].to_bits(),
+        meta_idx,
+    ]);
 }
 
 fn pack_u32s(words: &[u32]) -> Vec<u8> {

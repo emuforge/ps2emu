@@ -1045,9 +1045,15 @@ fn emit_trampolines(
     code: &mut CodeMemory,
     asm: &mut Asm,
 ) -> Result<(EnterFn, *const u8, *const u8, *const u8), String> {
-    // 1. Exit trampoline: save R13 -> ctx.cycles, restore host MXCSR & callee-saved regs, ret.
+    // Pinned XMM registers live across all chained VU JIT blocks:
+    //   Xmm8  = ctx.exp_mask     ([0x7F80_0000; 4])
+    //   Xmm9  = ctx.exp_lsb_mask ([0x0080_0000; 4])
+    //   Xmm10 = ctx.mant_mask    ([0x007F_FFFF; 4])
+    //   Xmm11 = ctx.acc          (live VU accumulator)
+    // 1. Exit trampoline: save R13 -> ctx.cycles, Xmm11 -> ctx.acc, restore host MXCSR & callee-saved regs, ret.
     asm.clear();
     asm.mov_mr64(Reg::Rbp, OFF_CYCLES, Reg::R13);
+    asm.movups_mx(Reg::Rbp, OFF_ACC, Xmm::Xmm11);
     asm.ldmxcsr(Reg::Rsp, 0);
     asm.add_ri64(Reg::Rsp, 8);
     asm.pop(Reg::R15);
@@ -1095,6 +1101,10 @@ fn emit_trampolines(
     asm.mov_rm64(Reg::R13, Reg::Rbp, OFF_CYCLES);
     asm.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
     asm.mov_rm64(Reg::R15, Reg::Rbp, OFF_DATA_PTR);
+    asm.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_EXP_MASK);
+    asm.movups_xm(Xmm::Xmm9, Reg::Rbp, OFF_EXP_LSB_MASK);
+    asm.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_MANT_MASK);
+    asm.movups_xm(Xmm::Xmm11, Reg::Rbp, OFF_ACC);
     asm.jmp_reg(Reg::Rsi);
     code.align(16);
     let enter_ptr = code.push(asm.finish()).ok_or("failed to allocate vu enter trampoline")?;
@@ -1483,16 +1493,16 @@ fn emit_load_vf_lane_u32(a: &mut Asm, dst: Reg, reg: u8, lane: usize, saved_vf: 
 /// and signed equivalents) to IEEE finite `sign | 0x7F7F_FFFF` before SSE2 FP ops
 /// so x86 never interprets PS2 finite max floats as IEEE Inf/NaN.
 ///
+/// Uses pinned `Xmm8` (`exp_mask`), `Xmm9` (`exp_lsb_mask`), `Xmm10` (`mant_mask`).
 /// Leaves all normal and zero/denormal lanes bit-identical. Clobbers `Xmm2`, `Xmm3`.
 fn emit_sanitize_f32_vec(a: &mut Asm, v: Xmm) {
-    a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_EXP_MASK);
     a.movaps_xx(Xmm::Xmm3, v);
-    a.pand_xx(Xmm::Xmm3, Xmm::Xmm2);
-    a.pcmpeqd_xx(Xmm::Xmm3, Xmm::Xmm2);
-    a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_EXP_LSB_MASK);
+    a.pand_xx(Xmm::Xmm3, Xmm::Xmm8);
+    a.pcmpeqd_xx(Xmm::Xmm3, Xmm::Xmm8);
+    a.movaps_xx(Xmm::Xmm2, Xmm::Xmm9);
     a.pand_xx(Xmm::Xmm2, Xmm::Xmm3);
     a.pandn_xx(Xmm::Xmm2, v);
-    a.movups_xm(v, Reg::Rbp, OFF_MANT_MASK);
+    a.movaps_xx(v, Xmm::Xmm10);
     a.pand_xx(v, Xmm::Xmm3);
     a.por_xx(v, Xmm::Xmm2);
 }
@@ -1615,7 +1625,16 @@ fn emit_upper(
                 emit_masked_store_vec(a, Reg::Rbx, vf_off(r), dest, src);
             }
         } else {
-            emit_masked_store_vec(a, Reg::Rbp, OFF_ACC, dest, src);
+            let m = dest.0 & 0x0F;
+            if m == 0x0F {
+                a.movaps_xx(Xmm::Xmm11, src);
+            } else if m != 0 {
+                a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_LANE_MASKS + i32::from(m) * 16);
+                a.andps_xx(src, Xmm::Xmm2);
+                a.andnps_xx(Xmm::Xmm2, Xmm::Xmm11);
+                a.orps_xx(src, Xmm::Xmm2);
+                a.movaps_xx(Xmm::Xmm11, src);
+            }
         }
     };
 
@@ -1667,11 +1686,13 @@ fn emit_upper(
                 emit_sanitize_f32_vec(a, Xmm::Xmm1);
             }
             a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
-            if !san.acc_lanes_ok(dest.0) {
+            if san.acc_lanes_ok(dest.0) {
+                a.addps_xx(Xmm::Xmm0, Xmm::Xmm11);
+            } else {
+                a.movaps_xx(Xmm::Xmm1, Xmm::Xmm11);
                 emit_sanitize_f32_vec(a, Xmm::Xmm1);
+                a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
             }
-            a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
             write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
             if let Some(r) = fd { san.mark_vf(r, dest.0, true); } else { san.mark_acc(dest.0, true); }
         };
@@ -1684,7 +1705,7 @@ fn emit_upper(
                 emit_sanitize_f32_vec(a, Xmm::Xmm1);
             }
             a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ACC);
+            a.movaps_xx(Xmm::Xmm1, Xmm::Xmm11);
             if !san.acc_lanes_ok(dest.0) {
                 emit_sanitize_f32_vec(a, Xmm::Xmm1);
             }

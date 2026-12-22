@@ -36,7 +36,7 @@ impl Reg {
     }
 }
 
-/// x86_64 SSE2 128-bit XMM registers (`0..=7`).
+/// x86_64 SSE2 128-bit XMM registers (`0..=15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Xmm {
@@ -48,6 +48,26 @@ pub enum Xmm {
     Xmm5 = 5,
     Xmm6 = 6,
     Xmm7 = 7,
+    Xmm8 = 8,
+    Xmm9 = 9,
+    Xmm10 = 10,
+    Xmm11 = 11,
+    Xmm12 = 12,
+    Xmm13 = 13,
+    Xmm14 = 14,
+    Xmm15 = 15,
+}
+
+impl Xmm {
+    #[inline(always)]
+    const fn lo(self) -> u8 {
+        (self as u8) & 7
+    }
+
+    #[inline(always)]
+    const fn hi(self) -> u8 {
+        ((self as u8) >> 3) & 1
+    }
 }
 
 /// x86_64 condition codes.
@@ -520,7 +540,7 @@ impl Asm {
         self.modrm_reg(dst.lo(), src.lo());
     }
 
-    // --- SSE2 MXCSR & 128-bit Vector Ops (Xmm0..Xmm7) ---
+    // --- SSE2 MXCSR & 128-bit Vector Ops (Xmm0..Xmm15) ---
 
     pub fn stmxcsr(&mut self, base: Reg, disp: i32) {
         self.rex(false, 0, 0, base.hi());
@@ -537,234 +557,259 @@ impl Asm {
     }
 
     pub fn movups_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
-        self.rex(false, 0, 0, base.hi());
+        self.rex(false, dst.hi(), 0, base.hi());
         self.emit(0x0F);
         self.emit(0x10);
-        self.modrm_mem(dst as u8, base, disp);
+        self.modrm_mem(dst.lo(), base, disp);
     }
 
     pub fn movups_mx(&mut self, base: Reg, disp: i32, src: Xmm) {
-        self.rex(false, 0, 0, base.hi());
+        self.rex(false, src.hi(), 0, base.hi());
         self.emit(0x0F);
         self.emit(0x11);
-        self.modrm_mem(src as u8, base, disp);
+        self.modrm_mem(src.lo(), base, disp);
     }
 
     pub fn movups_xm_sib(&mut self, dst: Xmm, base: Reg, index: Reg, scale: u8, disp: i32) {
-        self.rex(false, 0, index.hi(), base.hi());
+        self.rex(false, dst.hi(), index.hi(), base.hi());
         self.emit(0x0F);
         self.emit(0x10);
-        self.modrm_sib(dst as u8, base, index, scale, disp);
+        self.modrm_sib(dst.lo(), base, index, scale, disp);
     }
 
     pub fn movups_mx_sib(&mut self, base: Reg, index: Reg, scale: u8, disp: i32, src: Xmm) {
-        self.rex(false, 0, index.hi(), base.hi());
+        self.rex(false, src.hi(), index.hi(), base.hi());
         self.emit(0x0F);
         self.emit(0x11);
-        self.modrm_sib(src as u8, base, index, scale, disp);
+        self.modrm_sib(src.lo(), base, index, scale, disp);
     }
 
     pub fn movaps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x28);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn movss_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
         self.emit(0xF3);
-        self.rex(false, 0, 0, base.hi());
+        self.rex(false, dst.hi(), 0, base.hi());
         self.emit(0x0F);
         self.emit(0x10);
-        self.modrm_mem(dst as u8, base, disp);
+        self.modrm_mem(dst.lo(), base, disp);
     }
 
     pub fn movss_mx(&mut self, base: Reg, disp: i32, src: Xmm) {
         self.emit(0xF3);
-        self.rex(false, 0, 0, base.hi());
+        self.rex(false, src.hi(), 0, base.hi());
         self.emit(0x0F);
         self.emit(0x11);
-        self.modrm_mem(src as u8, base, disp);
+        self.modrm_mem(src.lo(), base, disp);
     }
 
     pub fn movd_xr32(&mut self, dst: Xmm, src: Reg) {
         self.emit(0x66);
-        self.rex(false, 0, 0, src.hi());
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x6E);
-        self.modrm_reg(dst as u8, src.lo());
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn movd_r32x(&mut self, dst: Reg, src: Xmm) {
         self.emit(0x66);
-        self.rex(false, 0, 0, dst.hi());
+        self.rex(false, src.hi(), 0, dst.hi());
         self.emit(0x0F);
         self.emit(0x7E);
-        self.modrm_reg(src as u8, dst.lo());
+        self.modrm_reg(src.lo(), dst.lo());
     }
 
     pub fn pand_xx(&mut self, dst: Xmm, src: Xmm) {
         self.emit(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0xDB);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn pandn_xx(&mut self, dst: Xmm, src: Xmm) {
         self.emit(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0xDF);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn por_xx(&mut self, dst: Xmm, src: Xmm) {
         self.emit(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0xEB);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn pxor_xx(&mut self, dst: Xmm, src: Xmm) {
         self.emit(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0xEF);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn pcmpeqd_xx(&mut self, dst: Xmm, src: Xmm) {
         self.emit(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x76);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn pcmpgtd_xx(&mut self, dst: Xmm, src: Xmm) {
         self.emit(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x66);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn psrad_xi(&mut self, dst: Xmm, imm8: u8) {
         self.emit(0x66);
+        self.rex(false, 0, 0, dst.hi());
         self.emit(0x0F);
         self.emit(0x72);
-        self.modrm_reg(4, dst as u8);
+        self.modrm_reg(4, dst.lo());
         self.emit(imm8);
     }
 
     pub fn paddd_xx(&mut self, dst: Xmm, src: Xmm) {
         self.emit(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0xFE);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn psubd_xx(&mut self, dst: Xmm, src: Xmm) {
         self.emit(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0xFA);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn addps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x58);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn subps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x5C);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn mulps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x59);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn divss_xx(&mut self, dst: Xmm, src: Xmm) {
         self.emit(0xF3);
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x5E);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn sqrtss_xx(&mut self, dst: Xmm, src: Xmm) {
         self.emit(0xF3);
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x51);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn maxps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x5F);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn minps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x5D);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn andps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x54);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn andnps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x55);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn orps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x56);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn xorps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x57);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn shufps_xxi(&mut self, dst: Xmm, src: Xmm, imm8: u8) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0xC6);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
         self.emit(imm8);
     }
 
     pub fn cmpltps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0xC2);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
         self.emit(0x01); // LT
     }
 
     pub fn movmskps_rx(&mut self, dst: Reg, src: Xmm) {
-        self.rex(false, dst.hi(), 0, 0);
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x50);
-        self.modrm_reg(dst.lo(), src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn cvtdq2ps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x5B);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 
     pub fn cvttps2dq_xx(&mut self, dst: Xmm, src: Xmm) {
         self.emit(0xF3);
+        self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
         self.emit(0x5B);
-        self.modrm_reg(dst as u8, src as u8);
+        self.modrm_reg(dst.lo(), src.lo());
     }
 }

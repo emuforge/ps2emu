@@ -1866,9 +1866,11 @@ impl BusView<'_> {
         drain_vif_actions(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
         if self.vus.vu0.running {
             *self.vu0_micro_active = true;
+            self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
         }
         if self.vus.vu1.running {
             *self.vu1_micro_active = true;
+            self.deadline.earlier(self.vus.vu1.at.saturating_add(self.slice_cycles));
         }
         drain_vu1_path1(&mut self.vus.vu1, self.gif, self.gs, now);
         drain_gif_to_gs(self.gif, self.gs, now);
@@ -1877,8 +1879,6 @@ impl BusView<'_> {
         self.forward_iop_irqs();
         self.deadline.earlier(self.vifs.vif0.next_event());
         self.deadline.earlier(self.vifs.vif1.next_event());
-        self.deadline.earlier(self.vus.vu0.next_event());
-        self.deadline.earlier(self.vus.vu1.next_event());
         self.deadline.earlier(self.gs.next_event());
         self.deadline.earlier(self.ipu.next_event());
     }
@@ -1913,7 +1913,8 @@ impl BusView<'_> {
     fn catch_up_vu0_on_access(&mut self, now: Cycle) {
         if now > self.vus.vu0.at {
             let was_running = self.vus.vu0.running;
-            sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+            self.vus.vu0.signals.vif_itop = self.vifs.vif0.itop as u16;
+            self.vus.vu0.vu1_running = self.vus.vu1.running;
             if let Some(jit) = self.vu0_jit.as_deref_mut() {
                 jit.catch_up(&mut self.vus.vu0, now);
             } else {
@@ -1922,10 +1923,8 @@ impl BusView<'_> {
             if was_running && !self.vus.vu0.running {
                 *self.vu0_micro_active = false;
             }
-            self.forward_ee_irqs(now);
             if *self.vu0_micro_active || self.vus.vu0.running {
                 self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
-                self.deadline.earlier(self.vus.vu0.next_event());
             }
         }
     }
@@ -1948,7 +1947,6 @@ impl BusView<'_> {
             self.forward_ee_irqs(now);
             if *self.vu1_micro_active || self.vus.vu1.running {
                 self.deadline.earlier(self.vus.vu1.at.saturating_add(self.slice_cycles));
-                self.deadline.earlier(self.vus.vu1.next_event());
             }
         }
     }
@@ -2452,11 +2450,22 @@ impl EeBus for BusView<'_> {
     fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome {
         let rs = (word >> 21) & 0x1F;
         let is_ctrl = matches!(rs, 0x02 | 0x06); // CFC2 / CTC2
-        let vu0_idle = !self.vus.vu0.running && self.vus.vu0.is_completely_idle();
-        if !vu0_idle {
-            self.catch_up_vu0_on_access(now);
+        if !self.vus.vu0.running && !self.vus.vu0.fdiv.busy && !self.vus.vu0.efu.busy {
+            if now > self.vus.vu0.at {
+                if self.vus.vu0.fmac.is_active() {
+                    let steps = (now - self.vus.vu0.at).min(4);
+                    for _ in 0..steps {
+                        self.vus.vu0.fmac.tick(
+                            &mut self.vus.vu0.mac_flags,
+                            &mut self.vus.vu0.clip_flags,
+                            &mut self.vus.vu0.status_flags,
+                        );
+                    }
+                }
+                self.vus.vu0.at = now;
+            }
         } else {
-            self.vus.vu0.at = self.vus.vu0.at.max(now);
+            self.catch_up_vu0_on_access(now);
         }
         if is_ctrl {
             self.signals_dirty = true;
@@ -2479,14 +2488,12 @@ impl EeBus for BusView<'_> {
                 self.vus.vu1.start_micro(byte_addr);
                 *self.vu1_micro_active = true;
                 self.deadline.earlier(self.vus.vu1.at.saturating_add(self.slice_cycles));
-                self.deadline.earlier(self.vus.vu1.next_event());
             }
         }
         if self.vus.vu0.running {
             self.signals_dirty = true;
             *self.vu0_micro_active = true;
             self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
-            self.deadline.earlier(self.vus.vu0.next_event());
         }
         outcome
     }
@@ -3186,12 +3193,10 @@ impl Machine {
     /// Next slice or pipeline deadline for VU0 in micro mode, or [`NEVER`] when idle.
     #[must_use]
     pub fn vu0_next_event(&self) -> Cycle {
-        let slice = if self.vu0_micro_active {
-            self.vus.vu0.at.saturating_add(self.slice_cycles)
-        } else {
-            NEVER
-        };
-        slice.min(self.vus.vu0.next_event())
+        if !self.vu0_micro_active && self.vus.vu0.is_completely_idle() {
+            return NEVER;
+        }
+        self.vus.vu0.at.saturating_add(self.slice_cycles)
     }
 
     /// Next slice or pipeline deadline for VU1 in micro mode, or [`NEVER`] when idle.

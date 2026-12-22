@@ -129,6 +129,23 @@ impl Buffer {
         // SAFETY: `ptr` was mapped for `self.size` bytes and `&self` prevents aliasing writes.
         Some(unsafe { std::slice::from_raw_parts(ptr.as_ptr(), self.size as usize) })
     }
+
+    /// Copies a `u32` slice directly into a persistently mapped host buffer in
+    /// one contiguous `memcpy` (little-endian host).
+    pub fn copy_from_u32_slice(&mut self, src: &[u32]) {
+        let byte_len = std::mem::size_of_val(src);
+        if byte_len == 0 || byte_len as u64 > self.size {
+            return;
+        }
+        let Some(ptr) = self.mapped else {
+            return;
+        };
+        // SAFETY: `ptr` is mapped for `self.size >= byte_len` bytes, `&mut self`
+        // guarantees exclusive access, and `src` does not overlap the GPU buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), ptr.as_ptr(), byte_len);
+        }
+    }
 }
 
 /// Owned 2D Vulkan image (`R8G8B8A8_UNORM` or `D32_SFLOAT`) with layout tracking.
