@@ -40,10 +40,8 @@ const EXIT_EBIT_DONE: u32 = 5;
 struct VuJitContext {
     /// 16-entry lane blend masks for `FieldMask(0..16)` (`bit 3=x .. bit 0=w`).
     lane_masks: [[u32; 4]; 16],
-    /// `[0x7FFF_FFFF; 4]` for `ABS` and `CLIP`.
+    /// `[0x7FFF_FFFF; 4]` for `ABS`.
     abs_mask: [u32; 4],
-    /// `[0x8000_0000; 4]` for sign flips.
-    sign_mask: [u32; 4],
     /// `ITOF4/12/15` scale factors (`2^-4`, `2^-12`, `2^-15`).
     itof4_scale: [u32; 4],
     itof12_scale: [u32; 4],
@@ -64,6 +62,8 @@ struct VuJitContext {
     cycles: u64,
     limit: u64,
     fdiv_ready_at: u64,
+    clip_p_at: [u64; 4],
+    clip_p_bits: [u32; 4],
     q: u32,
     pending_q: u32,
     i_reg: u32,
@@ -81,7 +81,6 @@ struct VuJitContext {
 
 const OFF_LANE_MASKS: i32 = offset_of!(VuJitContext, lane_masks) as i32;
 const OFF_ABS_MASK: i32 = offset_of!(VuJitContext, abs_mask) as i32;
-const OFF_SIGN_MASK: i32 = offset_of!(VuJitContext, sign_mask) as i32;
 const OFF_ITOF4_SCALE: i32 = offset_of!(VuJitContext, itof4_scale) as i32;
 const OFF_ITOF12_SCALE: i32 = offset_of!(VuJitContext, itof12_scale) as i32;
 const OFF_ITOF15_SCALE: i32 = offset_of!(VuJitContext, itof15_scale) as i32;
@@ -98,6 +97,8 @@ const OFF_EXIT_TRAMPOLINE: i32 = offset_of!(VuJitContext, exit_trampoline) as i3
 const OFF_CYCLES: i32 = offset_of!(VuJitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(VuJitContext, limit) as i32;
 const OFF_FDIV_READY_AT: i32 = offset_of!(VuJitContext, fdiv_ready_at) as i32;
+const OFF_CLIP_P_AT: i32 = offset_of!(VuJitContext, clip_p_at) as i32;
+const OFF_CLIP_P_BITS: i32 = offset_of!(VuJitContext, clip_p_bits) as i32;
 const OFF_Q: i32 = offset_of!(VuJitContext, q) as i32;
 const OFF_PENDING_Q: i32 = offset_of!(VuJitContext, pending_q) as i32;
 const OFF_I_REG: i32 = offset_of!(VuJitContext, i_reg) as i32;
@@ -176,7 +177,6 @@ impl VuJit {
         let mut ctx = Box::new(VuJitContext {
             lane_masks: build_lane_masks(),
             abs_mask: [0x7FFF_FFFF; 4],
-            sign_mask: [0x8000_0000; 4],
             itof4_scale: [f32::to_bits(1.0 / 16.0); 4],
             itof12_scale: [f32::to_bits(1.0 / 4096.0); 4],
             itof15_scale: [f32::to_bits(1.0 / 32768.0); 4],
@@ -193,6 +193,8 @@ impl VuJit {
             cycles: 0,
             limit: 0,
             fdiv_ready_at: u64::MAX,
+            clip_p_at: [u64::MAX; 4],
+            clip_p_bits: [0; 4],
             q: 0,
             pending_q: 0,
             i_reg: 0,
@@ -457,6 +459,23 @@ impl VuJit {
                 u64::MAX
             };
 
+            // Transfer any pending 4-cycle FMAC CLIP updates into the JIT FIFO
+            // (sorted newest at slot 0, oldest at highest occupied slot).
+            let mut pending_clips = [(0u8, 0u8); 4];
+            let mut n_clips = 0usize;
+            for f in &mut vu.fmac.flags {
+                if f.cycles_left > 0 && f.update_clip {
+                    pending_clips[n_clips] = (f.cycles_left, f.clip_bits & 0x3F);
+                    n_clips += 1;
+                    f.update_clip = false;
+                    if !f.update_mac {
+                        f.cycles_left = 0;
+                    }
+                }
+            }
+            // Sort by cycles_left descending (largest = newest at index 0).
+            pending_clips[..n_clips].sort_by_key(|a| core::cmp::Reverse(a.0));
+
             {
                 let ctx = &mut *self.ctx;
                 ctx.vf_ptr = vu.vf.as_mut_ptr();
@@ -468,6 +487,12 @@ impl VuJit {
                 ctx.cycles = start_at;
                 ctx.limit = to;
                 ctx.fdiv_ready_at = fdiv_ready_at;
+                ctx.clip_p_at = [u64::MAX; 4];
+                ctx.clip_p_bits = [0; 4];
+                for (i, &(rem, bits)) in pending_clips.iter().take(n_clips).enumerate() {
+                    ctx.clip_p_at[i] = start_at.saturating_add(u64::from(rem));
+                    ctx.clip_p_bits[i] = u32::from(bits);
+                }
                 ctx.q = vu.q;
                 ctx.pending_q = vu.fdiv.pending_q;
                 ctx.i_reg = vu.i;
@@ -498,6 +523,24 @@ impl VuJit {
             vu.q = self.ctx.q;
             vu.i = self.ctx.i_reg;
             vu.clip_flags = self.ctx.clip_flags & 0x00FF_FFFF;
+            // Drain 4-cycle JIT CLIP FIFO (oldest slot 3 down to newest slot 0):
+            // commit entries due by `end_at` and return future entries to `vu.fmac`.
+            let mut future_clips = [(0u8, 0u8); 4];
+            let mut n_future_clips = 0usize;
+            for k in (0..4).rev() {
+                let at = self.ctx.clip_p_at[k];
+                if at == u64::MAX {
+                    continue;
+                }
+                let bits = (self.ctx.clip_p_bits[k] & 0x3F) as u8;
+                if at <= end_at {
+                    vu.clip_flags = ((vu.clip_flags << 6) | u32::from(bits)) & 0x00FF_FFFF;
+                } else {
+                    let rem = (at - end_at).min(4) as u8;
+                    future_clips[n_future_clips] = (rem, bits);
+                    n_future_clips += 1;
+                }
+            }
             vu.interlock_released = self.ctx.interlock_released != 0;
             vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
             vu.vi[0] = 0;
@@ -528,6 +571,16 @@ impl VuJit {
             } else if delta > 0 {
                 for _ in 0..delta {
                     vu.fmac.tick(&mut vu.mac_flags, &mut 0u32, &mut vu.status_flags);
+                }
+            }
+            // Restore still-in-flight JIT CLIP updates into `vu.fmac.flags` (after ticking).
+            for &(rem, bits) in future_clips.iter().take(n_future_clips) {
+                if let Some(slot) = vu.fmac.flags.iter_mut().find(|e| e.cycles_left == 0) {
+                    slot.cycles_left = rem;
+                    slot.update_mac = false;
+                    slot.mac = 0;
+                    slot.update_clip = true;
+                    slot.clip_bits = bits;
                 }
             }
 
@@ -1183,6 +1236,29 @@ fn emit_fdiv_check_commit(a: &mut Asm, cycle_idx: i32) {
     a.bind(lbl_done);
 }
 
+/// Commits any pending 4-cycle FMAC CLIP updates whose `ready_at <= r13 + cycle_idx`,
+/// from oldest (slot 3) to newest (slot 0). Clobbers `Rax`, `Rcx`, `Rdx`, `Rsi`.
+fn emit_commit_clip(a: &mut Asm, cycle_idx: i32) {
+    a.lea_mem(Reg::Rsi, Reg::R13, cycle_idx);
+    for k in (0..4).rev() {
+        let lbl_skip = a.new_label();
+        let off_at = OFF_CLIP_P_AT + k * 8;
+        let off_bits = OFF_CLIP_P_BITS + k * 4;
+        a.mov_rm64(Reg::Rdx, Reg::Rbp, off_at);
+        a.cmp_rr64(Reg::Rsi, Reg::Rdx);
+        a.jcc(Cc::B, lbl_skip);
+        a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_CLIP_FLAGS);
+        a.shl_ri32(Reg::Rax, 6);
+        a.mov_rm32(Reg::Rcx, Reg::Rbp, off_bits);
+        a.or_rr32(Reg::Rax, Reg::Rcx);
+        a.and_ri32(Reg::Rax, 0x00FF_FFFF);
+        a.mov_mr32(Reg::Rbp, OFF_CLIP_FLAGS, Reg::Rax);
+        a.mov_mi32(Reg::Rbp, off_at, u32::MAX);
+        a.mov_mi32(Reg::Rbp, off_at + 4, u32::MAX);
+        a.bind(lbl_skip);
+    }
+}
+
 /// Emits one upper + lower instruction pair preserving exact simultaneous read semantics.
 #[allow(clippy::too_many_arguments)]
 fn emit_pair(
@@ -1660,60 +1736,69 @@ fn emit_upper(
             write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0);
         }
         UpperOp::Clip { fs, ft } => {
-            // Compute 6-bit CLIP flags: bit0=+x, bit1=-x, bit2=+y, bit3=-y, bit4=+z, bit5=-z
-            // where +k is (v[k] > |w|) and -k is (v[k] < -|w|).
-            a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            a.movss_xm(Xmm::Xmm1, Reg::Rbx, vf_off(ft) + 12); // ft.w
-            a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_ABS_MASK);
-            a.andps_xx(Xmm::Xmm1, Xmm::Xmm2); // |w|
-            a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00); // [|w|, |w|, |w|, |w|]
-            // xmm2 = -|w|
-            a.movaps_xx(Xmm::Xmm2, Xmm::Xmm1);
-            a.movups_xm(Xmm::Xmm3, Reg::Rbp, OFF_SIGN_MASK);
-            a.xorps_xx(Xmm::Xmm2, Xmm::Xmm3);
-            // pos: |w| < v  => bit0=x, bit1=y, bit2=z
-            a.cmpltps_xx(Xmm::Xmm1, Xmm::Xmm0);
-            a.movmskps_rx(Reg::Rax, Xmm::Xmm1);
-            // neg: v < -|w| => bit0=x, bit1=y, bit2=z
-            a.cmpltps_xx(Xmm::Xmm0, Xmm::Xmm2);
-            a.movmskps_rx(Reg::Rdx, Xmm::Xmm0);
-            // Interleave 3-bit pos (bits 0,2,4) and 3-bit neg (bits 1,3,5) into ECX.
+            // Exact PS2 6-bit CLIP flags using sign-magnitude integer comparisons
+            // (matches PS2's non-IEEE `0x7FFF_FFFF`/`0xFFFF_FFFF` finite max floats
+            // and denormal-to-zero semantics with zero NaN miscompares):
+            //   +k: sign(v)==0 && |v| > |w|   (bits 0, 2, 4)
+            //   -k: sign(v)==1 && |v| > |w|   (bits 1, 3, 5)
+            // Load |w| into Rdx, flushing denormals (exp == 0) to 0.
+            a.mov_rm32(Reg::Rdx, Reg::Rbx, vf_off(ft) + 12);
+            a.and_ri32(Reg::Rdx, 0x7FFF_FFFF);
+            let lbl_w_ok = a.new_label();
+            a.test_ri32(Reg::Rdx, 0x7F80_0000);
+            a.jcc(Cc::Ne, lbl_w_ok);
+            a.xor_rr32(Reg::Rdx, Reg::Rdx);
+            a.bind(lbl_w_ok);
+
             a.xor_rr32(Reg::Rcx, Reg::Rcx);
-            // +x (eax bit 0 -> bit 0)
-            a.mov_rr32(Reg::Rsi, Reg::Rax);
-            a.and_ri32(Reg::Rsi, 1);
-            a.or_rr32(Reg::Rcx, Reg::Rsi);
-            // -x (edx bit 0 -> bit 1)
-            a.mov_rr32(Reg::Rsi, Reg::Rdx);
-            a.and_ri32(Reg::Rsi, 1);
-            a.shl_ri32(Reg::Rsi, 1);
-            a.or_rr32(Reg::Rcx, Reg::Rsi);
-            // +y (eax bit 1 -> bit 2)
-            a.mov_rr32(Reg::Rsi, Reg::Rax);
-            a.and_ri32(Reg::Rsi, 2);
-            a.shl_ri32(Reg::Rsi, 1);
-            a.or_rr32(Reg::Rcx, Reg::Rsi);
-            // -y (edx bit 1 -> bit 3)
-            a.mov_rr32(Reg::Rsi, Reg::Rdx);
-            a.and_ri32(Reg::Rsi, 2);
-            a.shl_ri32(Reg::Rsi, 2);
-            a.or_rr32(Reg::Rcx, Reg::Rsi);
-            // +z (eax bit 2 -> bit 4)
-            a.mov_rr32(Reg::Rsi, Reg::Rax);
-            a.and_ri32(Reg::Rsi, 4);
-            a.shl_ri32(Reg::Rsi, 2);
-            a.or_rr32(Reg::Rcx, Reg::Rsi);
-            // -z (edx bit 2 -> bit 5)
-            a.mov_rr32(Reg::Rsi, Reg::Rdx);
-            a.and_ri32(Reg::Rsi, 4);
-            a.shl_ri32(Reg::Rsi, 3);
-            a.or_rr32(Reg::Rcx, Reg::Rsi);
-            // clip_flags = ((clip_flags << 6) | ecx) & 0x00FF_FFFF
+            for lane in 0..3i32 {
+                let lbl_next = a.new_label();
+                let lbl_neg = a.new_label();
+                a.mov_rm32(Reg::Rax, Reg::Rbx, vf_off(fs) + lane * 4);
+                a.mov_rr32(Reg::Rsi, Reg::Rax);
+                a.and_ri32(Reg::Rsi, 0x7FFF_FFFF);
+                // Denormal/zero v (exp == 0) can never exceed |w| >= 0.
+                a.test_ri32(Reg::Rsi, 0x7F80_0000);
+                a.jcc(Cc::E, lbl_next);
+                // Both Rsi and Rdx are in 0..=0x7FFF_FFFF, so signed/unsigned order matches.
+                a.cmp_rr32(Reg::Rsi, Reg::Rdx);
+                a.jcc(Cc::Le, lbl_next);
+                a.test_ri32(Reg::Rax, 0x8000_0000);
+                a.jcc(Cc::Ne, lbl_neg);
+                a.or_ri32(Reg::Rcx, 1u32 << (lane * 2));
+                a.jmp(lbl_next);
+                a.bind(lbl_neg);
+                a.or_ri32(Reg::Rcx, 1u32 << (lane * 2 + 1));
+                a.bind(lbl_next);
+            }
+            // Schedule 6-bit CLIP result in the 4-cycle FMAC CLIP FIFO (newest at slot 0,
+            // oldest at slot 3). If slot 3 is occupied (4+ cycles old), commit it first.
+            let lbl_slot3_empty = a.new_label();
+            a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_CLIP_P_AT + 24);
+            a.lea_mem(Reg::Rsi, Reg::Rdx, 1); // u64::MAX + 1 == 0
+            a.xor_rr32(Reg::Rax, Reg::Rax);
+            a.cmp_rr64(Reg::Rsi, Reg::Rax);
+            a.jcc(Cc::E, lbl_slot3_empty);
             a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_CLIP_FLAGS);
             a.shl_ri32(Reg::Rax, 6);
-            a.or_rr32(Reg::Rax, Reg::Rcx);
+            a.mov_rm32(Reg::Rdx, Reg::Rbp, OFF_CLIP_P_BITS + 12);
+            a.or_rr32(Reg::Rax, Reg::Rdx);
             a.and_ri32(Reg::Rax, 0x00FF_FFFF);
             a.mov_mr32(Reg::Rbp, OFF_CLIP_FLAGS, Reg::Rax);
+            a.bind(lbl_slot3_empty);
+
+            // Shift slots 2->3, 1->2, 0->1.
+            for src in (0..3).rev() {
+                let dst = src + 1;
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_CLIP_P_AT + src * 8);
+                a.mov_mr64(Reg::Rbp, OFF_CLIP_P_AT + dst * 8, Reg::Rdx);
+                a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_CLIP_P_BITS + src * 4);
+                a.mov_mr32(Reg::Rbp, OFF_CLIP_P_BITS + dst * 4, Reg::Rax);
+            }
+            // Push new CLIP into slot 0 ready at `r13 + cycle_idx + 4`.
+            a.lea_mem(Reg::Rax, Reg::R13, cycle_idx + 4);
+            a.mov_mr64(Reg::Rbp, OFF_CLIP_P_AT, Reg::Rax);
+            a.mov_mr32(Reg::Rbp, OFF_CLIP_P_BITS, Reg::Rcx);
         }
     }
 }
@@ -2031,9 +2116,11 @@ fn emit_lower(
             }
         }
         LowerOp::Fcset { imm24 } => {
+            emit_commit_clip(a, cycle_idx);
             a.mov_mi32(Reg::Rbp, OFF_CLIP_FLAGS, imm24 & 0x00FF_FFFF);
         }
         LowerOp::Fcget { it } => {
+            emit_commit_clip(a, cycle_idx);
             if (it & 0x0F) != 0 {
                 a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_CLIP_FLAGS);
                 a.and_ri32(Reg::Rax, 0x0FFF);
@@ -2041,6 +2128,7 @@ fn emit_lower(
             }
         }
         LowerOp::Fcand { imm24 } => {
+            emit_commit_clip(a, cycle_idx);
             a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_CLIP_FLAGS);
             a.test_ri32(Reg::Rax, imm24 & 0x00FF_FFFF);
             a.setcc(Cc::Ne, Reg::Rax);
@@ -2048,6 +2136,7 @@ fn emit_lower(
             a.mov_mr16(Reg::R12, vi_off(1), Reg::Rax);
         }
         LowerOp::Fcor { imm24 } => {
+            emit_commit_clip(a, cycle_idx);
             a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_CLIP_FLAGS);
             a.or_ri32(Reg::Rax, imm24 & 0x00FF_FFFF);
             a.and_ri32(Reg::Rax, 0x00FF_FFFF);
@@ -2057,6 +2146,7 @@ fn emit_lower(
             a.mov_mr16(Reg::R12, vi_off(1), Reg::Rax);
         }
         LowerOp::Fceq { imm24 } => {
+            emit_commit_clip(a, cycle_idx);
             a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_CLIP_FLAGS);
             a.and_ri32(Reg::Rax, 0x00FF_FFFF);
             a.cmp_ri32(Reg::Rax, (imm24 & 0x00FF_FFFF) as i32);
@@ -2463,5 +2553,59 @@ mod tests {
         assert_eq!(vu_j.vi[1], vu_i.vi[1], "FCAND mismatch");
         assert_eq!(vu_j.vi[2], vu_i.vi[2], "FCGET mismatch");
         assert_eq!(vu_j.clip_flags, vu_i.clip_flags, "CLIP flags mismatch");
+    }
+
+    #[test]
+    fn vu_jit_clip_matches_interpreter_on_latency_and_max_float() {
+        let mut vu_i = Vu::new(Unit::Vu1);
+        // vf01: IEEE NaN bit patterns (PS2 finite max +max/-max) against finite w = 2.0.
+        vu_i.vf[1] = [0x7FFF_FFFF, 0xFFFF_FFFF, 0x7F80_0000, f(2.0)];
+        // vf02: denormals and negative zero against denormal w (flushed to +0.0).
+        vu_i.vf[2] = [0x0000_0001, 0x8000_0001, 0x8000_0000, 0x0000_0001];
+        // vf03: finite values against w = 0xFFFF_FFFF (-max, |w| = 0x7FFF_FFFF).
+        vu_i.vf[3] = [0x7FFF_FFFF, 0xFFFF_FFFF, f(1.0), 0xFFFF_FFFF];
+
+        let u_nop = enc_u_nop(UpperCtrl::default());
+        let u_nop_e = enc_u_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
+        let s2_u = |dest: FieldMask, ft: u8, fs: u8, op_hi: u32, op_lo: u32| -> u32 {
+            (u32::from(dest.0) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (op_hi << 6)
+                | 0x3C
+                | op_lo
+        };
+        let l_nop = 0x8000_033Cu32;
+        let u_clip = |fs: u8, ft: u8| s2_u(FieldMask::XYZ, ft, fs, 0x07, 3);
+        let l_fcset = |imm24: u32| (0x10u32 << 25) | (imm24 & 0x00FF_FFFF);
+        let l_fcget = |it: u8| (0x1Cu32 << 25) | (u32::from(it) << 16);
+
+        let prog: &[(u32, u32)] = &[
+            (u_nop, l_fcset(0x0000_0015)), // 0: seed known initial clip_flags
+            (u_clip(1, 1), l_nop),         // 1: CLIP vf01 (IEEE NaN/+Inf bit patterns)
+            (u_clip(2, 2), l_fcget(1)),    // 2: +1 cycle -> must still read 0x15
+            (u_clip(3, 3), l_fcget(2)),    // 3: +2 cycles -> must still read 0x15
+            (u_nop, l_fcget(3)),           // 4: +3 cycles -> must still read 0x15
+            (u_nop, l_fcget(4)),           // 5: +4 cycles -> vf01 committed
+            (u_nop, l_fcget(5)),           // 6: +5 cycles -> vf02 committed
+            (u_nop, l_fcget(6)),           // 7: +6 cycles -> vf03 committed
+            (u_nop_e, l_nop),
+            (u_nop, l_nop),
+        ];
+        for (idx, &(u, l)) in prog.iter().enumerate() {
+            vu_i.write_micro_pair(idx, u, l);
+        }
+        vu_i.start_micro(0);
+        let mut vu_j = vu_i.clone();
+        vu_i.catch_up(100);
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        jit.catch_up(&mut vu_j, 100);
+
+        for r in 1..=6usize {
+            assert_eq!(vu_j.vi[r], vu_i.vi[r], "vi{r:02} CLIP latency/bit mismatch");
+        }
+        assert_eq!(vu_j.clip_flags, vu_i.clip_flags, "final CLIP flags mismatch");
+        // Verify vf01's 0x7FFF_FFFF/0xFFFF_FFFF/0x7F80_0000 actually triggered +X, -Y, +Z clip bits!
+        assert_eq!(vu_j.vi[4] & 0x3F, 0b01_10_01, "PS2 finite max bits must clip");
     }
 }
