@@ -172,6 +172,8 @@ pub const STATE_CDVD_SEARCH_FN: i16 = 0x0CB4;
 pub const STATE_CDVD_READ_FN: i16 = 0x0CB8;
 /// `CDVDFSV` `SYSMEM`-allocated 32 KB (16-sector) read staging buffer (`0x0CBC`).
 pub const STATE_CDVD_READ_BUF: i16 = 0x0CBC;
+/// `CDVDFSV` yield helper (`DelayThread`) called by `CDVDMAN` during sector waits (`0x0CC0`).
+pub const STATE_CDVD_YIELD_FN: i16 = 0x0CC0;
 
 /// 4 KB read-only host-observable IOP `IOMAN` TTY ring buffer (`0x0000_1000..0x0000_1FFF`).
 pub const IOP_TTY_RING_ADDR: u32 = 0x0000_1000;

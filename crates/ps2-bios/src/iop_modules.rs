@@ -20,12 +20,13 @@ use crate::iop_state::{
     IOP_CDVD_BASE, IOP_CDVD_SECTOR_BUF, IOP_DMA_DICR, IOP_DMA_DICR2, IOP_DMA_DMACEN,
     IOP_DMA_DMACINTEN, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE, IOP_DMA_LO_BASE, IOP_DMA_SIF0,
     IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_CDVD_READ_BUF, STATE_CDVD_READ_FN, STATE_CDVD_SEARCH_FN,
-    STATE_CDVD_STREAM_LSN, STATE_PAD_STATE_PTR,
+    STATE_CDVD_STREAM_LSN, STATE_CDVD_YIELD_FN, STATE_INTR_DEPTH, STATE_PAD_STATE_PTR,
+    STATE_TH_CUR_TID,
 };
 use crate::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD,
     EXPORT_NAME_LOADCORE, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN, EXPORT_NAME_SIO2MAN,
-    EXPORT_NAME_SYSMEM, EXPORT_NAME_VBLANK, IrxBuilder,
+    EXPORT_NAME_SYSMEM, EXPORT_NAME_THBASE, EXPORT_NAME_VBLANK, IrxBuilder,
 };
 use crate::mips::reg;
 use crate::sif_rpc::{
@@ -986,13 +987,16 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     // (CD, 2048 B) or `08h` (DVD, 2064 B -> strips 12-byte DVD header + 4-byte
     // EDC) through IOP DMA ch 3 (`1F80_10B0h`) using `IOP_CDVD_SECTOR_BUF`.
     b.asm.bind(lbl_read);
-    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.addiu(reg::SP, reg::SP, -40);
     b.asm.sw(reg::S0, reg::SP, 0);
     b.asm.sw(reg::S1, reg::SP, 4);
     b.asm.sw(reg::S2, reg::SP, 8);
     b.asm.sw(reg::S3, reg::SP, 12);
     b.asm.sw(reg::S4, reg::SP, 16);
-    b.asm.sw(reg::RA, reg::SP, 20);
+    b.asm.sw(reg::S5, reg::SP, 20);
+    b.asm.sw(reg::S6, reg::SP, 24);
+    b.asm.sw(reg::S7, reg::SP, 28);
+    b.asm.sw(reg::RA, reg::SP, 32);
     b.asm.mov(reg::S0, reg::A0); // lbn
     b.asm.mov(reg::S1, reg::A1); // remaining sectors
     b.asm.mov(reg::S2, reg::A2); // dst buff
@@ -1005,8 +1009,8 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.sw(reg::T1, reg::T0, 0);
 
     // Choose CD (512 words, N-cmd 06h, hdr_off 0) vs DVD (516 words, N-cmd 08h, hdr_off 12).
-    b.asm.li32(reg::T0, IOP_CDVD_BASE);
-    b.asm.lbu(reg::T1, reg::T0, 0x0B); // DISC_TYPE
+    b.asm.li32(reg::S5, IOP_CDVD_BASE);
+    b.asm.lbu(reg::T1, reg::S5, 0x0B); // DISC_TYPE
     b.asm.addiu(reg::T2, reg::ZERO, 0x14); // PS2_DVD
     let is_cd = b.asm.new_label();
     let rd_start = b.asm.new_label();
@@ -1026,68 +1030,87 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     // Issue ONE multi-sector N-command (`lbn` 4 B LE, `sectors` 4 B LE, 0, 0, 0)
     // so the drive pays only a single seek for the whole contiguous transfer.
     b.asm.bind(rd_start);
-    b.asm.li32(reg::T0, IOP_CDVD_BASE);
     for shift in [0u8, 8, 16, 24] {
         if shift == 0 {
-            b.asm.sb(reg::S0, reg::T0, 0x01);
+            b.asm.sb(reg::S0, reg::S5, 0x01);
         } else {
             b.asm.srl(reg::T6, reg::S0, shift);
-            b.asm.sb(reg::T6, reg::T0, 0x01);
+            b.asm.sb(reg::T6, reg::S5, 0x01);
         }
     }
     for shift in [0u8, 8, 16, 24] {
         if shift == 0 {
-            b.asm.sb(reg::S1, reg::T0, 0x01);
+            b.asm.sb(reg::S1, reg::S5, 0x01);
         } else {
             b.asm.srl(reg::T6, reg::S1, shift);
-            b.asm.sb(reg::T6, reg::T0, 0x01);
+            b.asm.sb(reg::T6, reg::S5, 0x01);
         }
     }
     for _ in 0..3 {
-        b.asm.sb(reg::ZERO, reg::T0, 0x01);
+        b.asm.sb(reg::ZERO, reg::S5, 0x01);
     }
-    b.asm.sb(reg::S4, reg::T0, 0x00);
+    b.asm.sb(reg::S4, reg::S5, 0x00);
 
     // Abort cleanly if the drive immediately rejected the command (e.g. no disc).
-    b.asm.lbu(reg::T1, reg::T0, 0x01); // N_STATUS
+    b.asm.lbu(reg::T1, reg::S5, 0x01); // N_STATUS
     b.asm.nop();
     b.asm.andi(reg::T1, reg::T1, 0x01); // ERROR (bit 0)
     b.asm.bne(reg::T1, reg::ZERO, rd_done);
     b.asm.nop();
 
-    b.asm.li32(reg::T5, IOP_DMA_LO_BASE + 0x30);
+    b.asm.li32(reg::S6, IOP_DMA_LO_BASE + 0x30);
+    b.asm.lui(reg::S7, 0x0100); // CHCR START mask
     let rd_loop = b.asm.here();
     // Arm IOP DMA ch 3 (`IOP_DMA_LO_BASE + 0x30`) for 1 sector into `IOP_CDVD_SECTOR_BUF`.
     b.asm.li32(reg::T6, IOP_CDVD_SECTOR_BUF);
-    b.asm.sw(reg::T6, reg::T5, 0x0); // MADR
+    b.asm.sw(reg::T6, reg::S6, 0x0); // MADR
     b.asm.li32(reg::T6, 1 << 16);
     b.asm.or(reg::T6, reg::T6, reg::S3); // BCR = (1 << 16) | block_words
-    b.asm.sw(reg::T6, reg::T5, 0x4);
+    b.asm.sw(reg::T6, reg::S6, 0x4);
     b.asm.li32(reg::T6, 0x0100_0200); // slice mode 1, FromPeer, START=1
-    b.asm.sw(reg::T6, reg::T5, 0x8);
+    b.asm.sw(reg::T6, reg::S6, 0x8);
 
-    // Wait for DMA ch 3 START == 0 (aborting if CDVD clears BUSY while DMA is still armed).
-    b.asm.lui(reg::T3, 0x0100);
+    // Wait for DMA ch 3 START == 0, yielding via `STATE_CDVD_YIELD_FN` when
+    // running on a non-idle thread so VBlank, PADMAN, SPU2 AutoDMA audio
+    // drivers, and other SIF RPCs never stall during disc streaming.
     let rd_wait = b.asm.here();
     let rd_got_sector = b.asm.new_label();
-    b.asm.lw(reg::T2, reg::T5, 0x08); // D3_CHCR
+    let rd_check_done = b.asm.new_label();
+    b.asm.lw(reg::T2, reg::S6, 0x08); // D3_CHCR
     b.asm.nop();
-    b.asm.and(reg::T2, reg::T2, reg::T3);
+    b.asm.and(reg::T2, reg::T2, reg::S7);
     b.asm.beq(reg::T2, reg::ZERO, rd_got_sector);
     b.asm.nop();
-    b.asm.lbu(reg::T1, reg::T0, 0x01); // N_STATUS
+    b.asm.lbu(reg::T1, reg::S5, 0x01); // N_STATUS
     b.asm.nop();
     b.asm.andi(reg::T1, reg::T1, 0x80); // BUSY
-    b.asm.bne(reg::T1, reg::ZERO, rd_wait);
+    b.asm.beq(reg::T1, reg::ZERO, rd_check_done);
     b.asm.nop();
+    // Yield if on a worker thread (`cur_tid > 1`), not in IRQ, and yield hook installed.
+    b.asm.lw(reg::T8, reg::ZERO, STATE_TH_CUR_TID);
+    b.asm.lw(reg::T9, reg::ZERO, STATE_CDVD_YIELD_FN);
+    b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.sltiu(reg::T8, reg::T8, 2); // T8 = 1 if tid < 2
+    b.asm.bne(reg::T8, reg::ZERO, rd_wait);
+    b.asm.nop();
+    b.asm.bne(reg::T4, reg::ZERO, rd_wait);
+    b.asm.nop();
+    b.asm.beq(reg::T9, reg::ZERO, rd_wait);
+    b.asm.nop();
+    b.asm.jalr(reg::RA, reg::T9);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, rd_wait);
+    b.asm.nop();
+
+    b.asm.bind(rd_check_done);
     // Re-check D3_CHCR in case the final DMA word completed on the N_STATUS read cycle.
-    b.asm.lw(reg::T2, reg::T5, 0x08);
+    b.asm.lw(reg::T2, reg::S6, 0x08);
     b.asm.nop();
-    b.asm.and(reg::T2, reg::T2, reg::T3);
+    b.asm.and(reg::T2, reg::T2, reg::S7);
     b.asm.beq(reg::T2, reg::ZERO, rd_got_sector);
     b.asm.nop();
     // N-command finished early without draining DMA (error): stop DMA ch 3 and exit.
-    b.asm.sw(reg::ZERO, reg::T5, 0x08);
+    b.asm.sw(reg::ZERO, reg::S6, 0x08);
     b.asm.beq(reg::ZERO, reg::ZERO, rd_done);
     b.asm.nop();
 
@@ -1125,7 +1148,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
 
     // Ensure N_STATUS BUSY has cleared after the final sector drains.
     let rd_wait_end = b.asm.here();
-    b.asm.lbu(reg::T1, reg::T0, 0x01);
+    b.asm.lbu(reg::T1, reg::S5, 0x01);
     b.asm.nop();
     b.asm.andi(reg::T1, reg::T1, 0x80);
     b.asm.bne(reg::T1, reg::ZERO, rd_wait_end);
@@ -1138,8 +1161,11 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.lw(reg::S2, reg::SP, 8);
     b.asm.lw(reg::S3, reg::SP, 12);
     b.asm.lw(reg::S4, reg::SP, 16);
-    b.asm.lw(reg::RA, reg::SP, 20);
-    b.asm.addiu(reg::SP, reg::SP, 32);
+    b.asm.lw(reg::S5, reg::SP, 20);
+    b.asm.lw(reg::S6, reg::SP, 24);
+    b.asm.lw(reg::S7, reg::SP, 28);
+    b.asm.lw(reg::RA, reg::SP, 32);
+    b.asm.addiu(reg::SP, reg::SP, 40);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -2181,6 +2207,8 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
 pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let mut b = IrxBuilder::new();
     let lbl_start = b.asm.new_label();
+    let lbl_ncmd_thread = b.asm.new_label();
+    let lbl_cdvd_yield = b.asm.new_label();
     let lbl_rpc_init = b.asm.new_label();
     let lbl_rpc_scmd = b.asm.new_label();
     let lbl_rpc_ncmd = b.asm.new_label();
@@ -2189,8 +2217,15 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
 
     let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x04]);
     let imp_alloc = sm_stubs[0];
-    let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11]);
+    let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11, 0x13, 0x16]);
     let imp_reg_rpc = sc_stubs[0];
+    let imp_set_queue = sc_stubs[1];
+    let imp_rpc_loop = sc_stubs[2];
+    let th_stubs = b.emit_import_table(EXPORT_NAME_THBASE, 0x0101, &[0x04, 0x06, 0x14, 0x21]);
+    let imp_create_th = th_stubs[0];
+    let imp_start_th = th_stubs[1];
+    let imp_get_tid = th_stubs[2];
+    let imp_delay_th = th_stubs[3];
     let sif_stubs = b.emit_import_table(EXPORT_NAME_SIFMAN, 0x0101, &[0x07]);
     let imp_sif_set_dma = sif_stubs[0];
     let cd_stubs = b.emit_import_table(
@@ -2210,14 +2245,17 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let imp_cd_status = cd_stubs[9];
     let imp_cd_scmd = cd_stubs[10];
 
-    // 00h _start: allocate 3840 B (6 x 640 B slots: 128 B struct + 512 B RPC
-    // buffer each so 292-byte CdSearchFile packets fit cleanly) and register all 6 servers.
+    // 00h _start: register the 5 fast non-blocking servers inline, install the
+    // `STATE_CDVD_YIELD_FN` helper, allocate the 32 KB multi-sector read buffer,
+    // and spawn a priority-32 `THREADMAN` RPC server thread for `80000595h`
+    // (`CdNCmd`) so long disc reads never block VBlank, PADMAN, SPU2 audio
+    // drivers, or other SIF RPCs.
     b.asm.bind(lbl_start);
     b.asm.addiu(reg::SP, reg::SP, -40);
     b.asm.sw(reg::S0, reg::SP, 32);
     b.asm.sw(reg::RA, reg::SP, 36);
     b.asm.mov(reg::A0, reg::ZERO);
-    b.asm.addiu(reg::A1, reg::ZERO, 3840);
+    b.asm.addiu(reg::A1, reg::ZERO, 3200); // 5 x 640 B inline server slots
     b.asm.mov(reg::A2, reg::ZERO);
     b.jal_reloc(imp_alloc);
     b.asm.nop();
@@ -2229,7 +2267,6 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     for (idx, (sid, handler)) in [
         (SID_CDVDFSV_INIT, lbl_rpc_init),
         (SID_CDVDFSV_SCMD, lbl_rpc_scmd),
-        (SID_CDVDFSV_NCMD, lbl_rpc_ncmd),
         (SID_CDVDFSV_SEARCH, lbl_rpc_search),
         (SID_CDVDFSV_DISKREADY, lbl_rpc_ready),
         (SID_CDVDFSV_DISKREADY_V2, lbl_rpc_ready),
@@ -2257,11 +2294,88 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.sw(reg::V0, reg::ZERO, STATE_CDVD_READ_BUF);
 
+    // Install yield helper for `CDVDMAN` sector waits.
+    b.la_reloc(reg::T0, lbl_cdvd_yield);
+    b.asm.sw(reg::T0, reg::ZERO, STATE_CDVD_YIELD_FN);
+
+    // Spawn priority-32 `THREADMAN` thread (4 KB stack) for `SID_CDVDFSV_NCMD`.
+    b.asm.li32(reg::T0, 0x0200_0000); // TH_C
+    b.asm.sw(reg::T0, reg::SP, 0); // attr
+    b.asm.sw(reg::ZERO, reg::SP, 4); // option
+    b.la_reloc(reg::T0, lbl_ncmd_thread);
+    b.asm.sw(reg::T0, reg::SP, 8); // entry
+    b.asm.li32(reg::T0, 0x1000); // 4 KB stack
+    b.asm.sw(reg::T0, reg::SP, 12); // stacksize
+    b.asm.addiu(reg::T0, reg::ZERO, 32); // priority 32 (below audio/VBlank drivers)
+    b.asm.sw(reg::T0, reg::SP, 16); // priority
+    b.asm.mov(reg::A0, reg::SP);
+    b.jal_reloc(imp_create_th);
+    b.asm.nop();
+    b.asm.blez(reg::V0, done);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::V0);
+    b.asm.mov(reg::A1, reg::ZERO);
+    b.jal_reloc(imp_start_th);
+    b.asm.nop();
+
     b.asm.bind(done);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.lw(reg::S0, reg::SP, 32);
     b.asm.lw(reg::RA, reg::SP, 36);
     b.asm.addiu(reg::SP, reg::SP, 40);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // Yield helper called by `CDVDMAN` during DMA sector waits: sleep 10 us so
+    // `LOADCORE`'s idle loop services VBlank, SPU2 AutoDMA IRQs, PADMAN, and
+    // higher-priority audio/game threads without stalling.
+    b.asm.bind(lbl_cdvd_yield);
+    b.asm.addiu(reg::SP, reg::SP, -16);
+    b.asm.sw(reg::RA, reg::SP, 0);
+    b.asm.addiu(reg::A0, reg::ZERO, 10);
+    b.jal_reloc(imp_delay_th);
+    b.asm.nop();
+    b.asm.lw(reg::RA, reg::SP, 0);
+    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // Priority-32 RPC server thread for `SID_CDVDFSV_NCMD` (`80000595h`).
+    b.asm.bind(lbl_ncmd_thread);
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::S0, reg::SP, 0);
+    b.asm.sw(reg::RA, reg::SP, 4);
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.asm.addiu(reg::A1, reg::ZERO, 1024); // qd (+0), sd (+64), 512 B buff (+256)
+    b.asm.mov(reg::A2, reg::ZERO);
+    b.jal_reloc(imp_alloc);
+    b.asm.nop();
+    let ncmd_th_fail = b.asm.new_label();
+    b.asm.beq(reg::V0, reg::ZERO, ncmd_th_fail);
+    b.asm.nop();
+    b.asm.mov(reg::S0, reg::V0);
+    b.jal_reloc(imp_get_tid);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S0); // qd
+    b.asm.mov(reg::A1, reg::V0); // thread_id
+    b.jal_reloc(imp_set_queue);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::S0, 64); // sd
+    b.asm.li32(reg::A1, SID_CDVDFSV_NCMD);
+    b.la_reloc(reg::A2, lbl_rpc_ncmd);
+    b.asm.addiu(reg::A3, reg::S0, 256); // buff
+    b.asm.sw(reg::ZERO, reg::SP, 16); // cfunc
+    b.asm.sw(reg::ZERO, reg::SP, 20); // cbuf
+    b.asm.sw(reg::S0, reg::SP, 24); // qd
+    b.jal_reloc(imp_reg_rpc);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S0);
+    b.jal_reloc(imp_rpc_loop);
+    b.asm.nop();
+    b.asm.bind(ncmd_th_fail);
+    b.asm.lw(reg::S0, reg::SP, 0);
+    b.asm.lw(reg::RA, reg::SP, 4);
+    b.asm.addiu(reg::SP, reg::SP, 32);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
