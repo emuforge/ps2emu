@@ -82,11 +82,16 @@ struct JitContext {
     cop1_helper: *const u8,
     div_helper: *const u8,
     bus_ptr: *mut (),
+    cop0_ptr: *mut Cop0,
     cop2_helper: *const u8,
     lqc2_helper: *const u8,
     sqc2_helper: *const u8,
+    io_load_helper: *const u8,
+    io_store_helper: *const u8,
+    mfc0_helper: *const u8,
     tmp_qword: [u32; 4],
     cycles: u64,
+    synced_cycles: u64,
     limit: u64,
     hi: u64,
     lo: u64,
@@ -108,7 +113,9 @@ struct JitContext {
     cu1_enabled: u8,
     cu2_enabled: u8,
     exact_limit: u8,
-    _pad: [u8; 3],
+    cpcond0: u8,
+    cop0_usable: u8,
+    _pad: u8,
     /// 4 KiB physical RAM page bitmap marking pages that hold compiled blocks.
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
 }
@@ -124,6 +131,9 @@ const OFF_DIV_HELPER: i32 = offset_of!(JitContext, div_helper) as i32;
 const OFF_COP2_HELPER: i32 = offset_of!(JitContext, cop2_helper) as i32;
 const OFF_LQC2_HELPER: i32 = offset_of!(JitContext, lqc2_helper) as i32;
 const OFF_SQC2_HELPER: i32 = offset_of!(JitContext, sqc2_helper) as i32;
+const OFF_IO_LOAD_HELPER: i32 = offset_of!(JitContext, io_load_helper) as i32;
+const OFF_IO_STORE_HELPER: i32 = offset_of!(JitContext, io_store_helper) as i32;
+const OFF_MFC0_HELPER: i32 = offset_of!(JitContext, mfc0_helper) as i32;
 const OFF_TMP_QWORD: i32 = offset_of!(JitContext, tmp_qword) as i32;
 const OFF_CYCLES: i32 = offset_of!(JitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(JitContext, limit) as i32;
@@ -146,12 +156,16 @@ const OFF_FAST_RAM_FLAGS: i32 = offset_of!(JitContext, fast_ram_flags) as i32;
 const OFF_CU1_ENABLED: i32 = offset_of!(JitContext, cu1_enabled) as i32;
 const OFF_CU2_ENABLED: i32 = offset_of!(JitContext, cu2_enabled) as i32;
 const OFF_EXACT_LIMIT: i32 = offset_of!(JitContext, exact_limit) as i32;
+const OFF_CPCOND0: i32 = offset_of!(JitContext, cpcond0) as i32;
+const OFF_COP0_USABLE: i32 = offset_of!(JitContext, cop0_usable) as i32;
 const OFF_CODE_PAGE_BITMAP: i32 = offset_of!(JitContext, code_page_bitmap) as i32;
 
 const FAST_KUSEG_RAM: u8 = 0x01;
 const FAST_UNCACHED_RAM: u8 = 0x02;
 const FAST_KSEG_RAM: u8 = 0x04;
 const FAST_SCRATCHPAD: u8 = 0x08;
+const FAST_UCAB_RAM: u8 = 0x10;
+const FAST_IO_DIRECT: u8 = 0x20;
 
 /// Byte offset of `gpr[idx].lo` relative to `RBX`.
 #[inline(always)]
@@ -177,6 +191,8 @@ pub struct EeJit {
     cached_fast_flags: u8,
     has_uncached_blocks: bool,
     has_nonlinear_blocks: bool,
+    /// Two-word 128-bit summary mask where bit `w` is set iff `code_page_bitmap[w] != 0`.
+    code_page_summary: [u64; 2],
     stats: JitStats,
 }
 
@@ -215,11 +231,16 @@ impl EeJit {
             cop1_helper: jit_cop1_helper as *const () as *const u8,
             div_helper: jit_div_helper as *const () as *const u8,
             bus_ptr: core::ptr::null_mut(),
+            cop0_ptr: core::ptr::null_mut(),
             cop2_helper: core::ptr::null(),
             lqc2_helper: core::ptr::null(),
             sqc2_helper: core::ptr::null(),
+            io_load_helper: core::ptr::null(),
+            io_store_helper: core::ptr::null(),
+            mfc0_helper: jit_mfc0_helper as *const () as *const u8,
             tmp_qword: [0; 4],
             cycles: 0,
+            synced_cycles: 0,
             limit: 0,
             hi: 0,
             lo: 0,
@@ -241,7 +262,9 @@ impl EeJit {
             cu1_enabled: 0,
             cu2_enabled: 0,
             exact_limit: 0,
-            _pad: [0; 3],
+            cpcond0: 0,
+            cop0_usable: 0,
+            _pad: 0,
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
         });
         ctx.dispatch_ptr = dispatch.as_ptr();
@@ -259,6 +282,7 @@ impl EeJit {
             cached_fast_flags: 0,
             has_uncached_blocks: false,
             has_nonlinear_blocks: false,
+            code_page_summary: [0; 2],
             stats: JitStats::default(),
         })
     }
@@ -284,6 +308,7 @@ impl EeJit {
             slots.clear();
         }
         self.ctx.code_page_bitmap.fill(0);
+        self.code_page_summary = [0; 2];
         self.cached_tlb_ctx = u64::MAX;
         self.has_uncached_blocks = false;
         self.has_nonlinear_blocks = false;
@@ -325,6 +350,9 @@ impl EeJit {
             return;
         }
         self.ctx.code_page_bitmap[word] &= !bit;
+        if self.ctx.code_page_bitmap[word] == 0 {
+            self.code_page_summary[word >> 6] &= !(1u64 << (word & 63));
+        }
         for &slot in &self.page_slots[page] {
             let entry = &mut self.dispatch[slot as usize];
             if (entry.page_and_len & 0xFFFF) as usize == page {
@@ -335,17 +363,58 @@ impl EeJit {
         self.stats.page_invalidations += 1;
     }
 
+    /// Checks and clears DMA-dirtied physical RAM pages from `bus` in O(1) when
+    /// none overlap compiled code pages, invalidating only overlapping pages.
+    #[inline]
+    fn flush_dma_dirty_pages<B: EeBus>(&mut self, bus: &mut B) {
+        if !bus.has_dirty_ram_pages() {
+            return;
+        }
+        let summary = bus.dirty_ram_summary();
+        let overlap0 = summary[0] & self.code_page_summary[0];
+        let overlap1 = summary[1] & self.code_page_summary[1];
+        if (overlap0 | overlap1) == 0 {
+            bus.clear_dirty_ram_pages();
+            return;
+        }
+        let mut dirty = [0u64; CODE_BITMAP_WORDS];
+        if bus.take_dirty_ram_pages(&mut dirty) {
+            for (half, mut bits) in [overlap0, overlap1].into_iter().enumerate() {
+                let base = half * 64;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    let w = base + tz;
+                    let mut overlap = dirty[w] & self.ctx.code_page_bitmap[w];
+                    while overlap != 0 {
+                        let ptz = overlap.trailing_zeros() as usize;
+                        let page = (w << 6) | ptz;
+                        self.invalidate_page(page);
+                        self.stats.dma_invalidations += 1;
+                        overlap &= overlap - 1;
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+    }
+
     /// Invalidates any compiled blocks on 4 KiB pages marked dirty in `dirty`
     /// (called when EE DMA writes into 32 MiB EE Main RAM).
     pub fn invalidate_dirty_pages(&mut self, dirty: &[u64; CODE_BITMAP_WORDS]) {
-        for (w, &mask) in dirty.iter().enumerate() {
-            let mut overlap = mask & self.ctx.code_page_bitmap[w];
-            while overlap != 0 {
-                let tz = overlap.trailing_zeros() as usize;
-                let page = (w << 6) | tz;
-                self.invalidate_page(page);
-                self.stats.dma_invalidations += 1;
-                overlap &= overlap - 1;
+        for (half, mut bits) in self.code_page_summary.into_iter().enumerate() {
+            let base = half * 64;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let w = base + tz;
+                let mut overlap = dirty[w] & self.ctx.code_page_bitmap[w];
+                while overlap != 0 {
+                    let ptz = overlap.trailing_zeros() as usize;
+                    let page = (w << 6) | ptz;
+                    self.invalidate_page(page);
+                    self.stats.dma_invalidations += 1;
+                    overlap &= overlap - 1;
+                }
+                bits &= bits - 1;
             }
         }
     }
@@ -372,12 +441,7 @@ impl EeJit {
         self.sync_tlb_context(&ee.cop0);
 
         // Flush any pages dirtied by DMA or bus writes since the last JIT entry.
-        if bus.has_dirty_ram_pages() {
-            let mut dirty = [0u64; 128];
-            if bus.take_dirty_ram_pages(&mut dirty) {
-                self.invalidate_dirty_pages(&dirty);
-            }
-        }
+        self.flush_dma_dirty_pages(bus);
 
         // Fall back to exact interpreter when caches are enabled or no fast RAM slice exists.
         if ee.cop0.icache_enabled() || ee.cop0.dcache_enabled() || bus.fast_ram().is_none() {
@@ -393,12 +457,7 @@ impl EeJit {
             if ee.cop0.interrupt_pending() || ee.in_delay_slot || (ee.pc & 3) != 0 {
                 ee.step(bus);
                 self.stats.interp_steps += 1;
-                if bus.has_dirty_ram_pages() {
-                    let mut dirty = [0u64; 128];
-                    if bus.take_dirty_ram_pages(&mut dirty) {
-                        self.invalidate_dirty_pages(&dirty);
-                    }
-                }
+                self.flush_dma_dirty_pages(bus);
                 limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 continue;
             }
@@ -419,12 +478,7 @@ impl EeJit {
             if priv_fault || near_stop {
                 ee.step(bus);
                 self.stats.interp_steps += 1;
-                if bus.has_dirty_ram_pages() {
-                    let mut dirty = [0u64; 128];
-                    if bus.take_dirty_ram_pages(&mut dirty) {
-                        self.invalidate_dirty_pages(&dirty);
-                    }
-                }
+                self.flush_dma_dirty_pages(bus);
                 limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 continue;
             }
@@ -435,12 +489,7 @@ impl EeJit {
             if ee.at >= jit_limit {
                 ee.step(bus);
                 self.stats.interp_steps += 1;
-                if bus.has_dirty_ram_pages() {
-                    let mut dirty = [0u64; 128];
-                    if bus.take_dirty_ram_pages(&mut dirty) {
-                        self.invalidate_dirty_pages(&dirty);
-                    }
-                }
+                self.flush_dma_dirty_pages(bus);
                 limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 continue;
             }
@@ -457,12 +506,7 @@ impl EeJit {
                 if entry.code == self.exit_interp_trampoline {
                     ee.step(bus);
                     self.stats.interp_steps += 1;
-                    if bus.has_dirty_ram_pages() {
-                        let mut dirty = [0u64; 128];
-                        if bus.take_dirty_ram_pages(&mut dirty) {
-                            self.invalidate_dirty_pages(&dirty);
-                        }
-                    }
+                    self.flush_dma_dirty_pages(bus);
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                     continue;
                 }
@@ -474,12 +518,7 @@ impl EeJit {
                     while ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
                         ee.step(bus);
                         self.stats.interp_steps += 1;
-                        if bus.has_dirty_ram_pages() {
-                            let mut dirty = [0u64; 128];
-                            if bus.take_dirty_ram_pages(&mut dirty) {
-                                self.invalidate_dirty_pages(&dirty);
-                            }
-                        }
+                        self.flush_dma_dirty_pages(bus);
                         if target.min(next_limit_and_sync(&mut ee.cop0, bus)) < limit {
                             break;
                         }
@@ -493,12 +532,7 @@ impl EeJit {
                         self.stats.compile_none += 1;
                         ee.step(bus);
                         self.stats.interp_steps += 1;
-                        if bus.has_dirty_ram_pages() {
-                            let mut dirty = [0u64; 128];
-                            if bus.take_dirty_ram_pages(&mut dirty) {
-                                self.invalidate_dirty_pages(&dirty);
-                            }
-                        }
+                        self.flush_dma_dirty_pages(bus);
                         limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                         continue;
                     }
@@ -510,12 +544,7 @@ impl EeJit {
                 while ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
                     ee.step(bus);
                     self.stats.interp_steps += 1;
-                    if bus.has_dirty_ram_pages() {
-                        let mut dirty = [0u64; 128];
-                        if bus.take_dirty_ram_pages(&mut dirty) {
-                            self.invalidate_dirty_pages(&dirty);
-                        }
-                    }
+                    self.flush_dma_dirty_pages(bus);
                     if target.min(next_limit_and_sync(&mut ee.cop0, bus)) < limit {
                         break;
                     }
@@ -525,7 +554,13 @@ impl EeJit {
             }
 
             // Acquire raw RAM and scratchpad pointers for the synchronous JIT call.
-            let scratchpad_ptr = {
+            let scratchpad_ptr = if let Some(sp) = bus.fast_scratchpad_mut() {
+                if sp.len() >= SCRATCHPAD_LEN as usize {
+                    sp.as_mut_ptr()
+                } else {
+                    core::ptr::null_mut()
+                }
+            } else {
                 let sp = bus.scratchpad(ee.at);
                 if sp.len() >= SCRATCHPAD_LEN as usize {
                     sp.as_mut_ptr()
@@ -561,10 +596,14 @@ impl EeJit {
                 ctx.exit_trampoline = self.exit_trampoline;
                 ctx.fpu_f_ptr = ee.cop1.fpr.as_mut_ptr();
                 ctx.bus_ptr = (bus as *mut B).cast::<()>();
+                ctx.cop0_ptr = (&mut ee.cop0) as *mut Cop0;
                 ctx.cop2_helper = jit_cop2_helper::<B> as *const () as *const u8;
                 ctx.lqc2_helper = jit_lqc2_helper::<B> as *const () as *const u8;
                 ctx.sqc2_helper = jit_sqc2_helper::<B> as *const () as *const u8;
+                ctx.io_load_helper = jit_io_load_helper::<B> as *const () as *const u8;
+                ctx.io_store_helper = jit_io_store_helper::<B> as *const () as *const u8;
                 ctx.cycles = start_cycles;
+                ctx.synced_cycles = start_cycles;
                 ctx.limit = jit_limit;
                 ctx.hi = ee.hi;
                 ctx.lo = ee.lo;
@@ -584,6 +623,8 @@ impl EeJit {
                 ctx.cu1_enabled = u8::from((ee.cop0.status & status::CU1) != 0);
                 ctx.cu2_enabled = u8::from((ee.cop0.status & status::CU2) != 0);
                 ctx.exact_limit = u8::from(exact_limit);
+                ctx.cpcond0 = u8::from(ee.cop0.cpcond0);
+                ctx.cop0_usable = u8::from(is_kernel || (ee.cop0.status & status::CU0) != 0);
             }
 
             self.stats.entries += 1;
@@ -596,7 +637,7 @@ impl EeJit {
             }
 
             // Flush architectural state and exact COP0 Count/Random/Perf deltas back to `ee`.
-            let delta = self.ctx.cycles.saturating_sub(start_cycles);
+            let delta = self.ctx.cycles.saturating_sub(self.ctx.synced_cycles);
             ee.hi = self.ctx.hi;
             ee.lo = self.ctx.lo;
             ee.hi1 = self.ctx.hi1;
@@ -608,10 +649,12 @@ impl EeJit {
             ee.next_pc = self.ctx.next_pc;
             ee.in_delay_slot = self.ctx.in_delay_slot != 0;
             ee.gpr[0] = Reg128::ZERO;
+            ee.at = self.ctx.synced_cycles;
             if delta > 0 {
                 ee.cop0.tick_random_n(delta);
                 ee.tick_cycles(delta);
             }
+            self.flush_dma_dirty_pages(bus);
 
             match self.ctx.exit_reason {
                 EXIT_LIMIT => {
@@ -626,12 +669,7 @@ impl EeJit {
                     while ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
                         ee.step(bus);
                         self.stats.interp_steps += 1;
-                        if bus.has_dirty_ram_pages() {
-                            let mut dirty = [0u64; 128];
-                            if bus.take_dirty_ram_pages(&mut dirty) {
-                                self.invalidate_dirty_pages(&dirty);
-                            }
-                        }
+                        self.flush_dma_dirty_pages(bus);
                         if target.min(next_limit_and_sync(&mut ee.cop0, bus)) < limit {
                             break;
                         }
@@ -643,12 +681,7 @@ impl EeJit {
                     if ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
                         ee.step(bus);
                         self.stats.interp_steps += 1;
-                        if bus.has_dirty_ram_pages() {
-                            let mut dirty = [0u64; 128];
-                            if bus.take_dirty_ram_pages(&mut dirty) {
-                                self.invalidate_dirty_pages(&dirty);
-                            }
-                        }
+                        self.flush_dma_dirty_pages(bus);
                     }
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 }
@@ -658,12 +691,7 @@ impl EeJit {
                     self.invalidate_page(phys >> 12);
                     ee.step(bus);
                     self.stats.interp_steps += 1;
-                    if bus.has_dirty_ram_pages() {
-                        let mut dirty = [0u64; 128];
-                        if bus.take_dirty_ram_pages(&mut dirty) {
-                            self.invalidate_dirty_pages(&dirty);
-                        }
-                    }
+                    self.flush_dma_dirty_pages(bus);
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 }
                 _ => {
@@ -764,6 +792,54 @@ impl EeJit {
             return self.install_block(start_pc, phys_page, 2);
         }
 
+        // Special-case pure 2-instruction `bc0f -1; nop` / `bc0t -1; nop` DMA
+        // wait loops (`0x4100_FFFF` / `0x4101_FFFF` / likely variants): since
+        // `CPCOND0` cannot change without exiting the EE slice, O(1) fast-forward
+        // `r13` straight to `r14` when looping, or chain directly to `start_pc + 8`!
+        if max_words >= 2
+            && words[1] == 0
+            && (words[0] == 0x4100_FFFF
+                || words[0] == 0x4101_FFFF
+                || words[0] == 0x4102_FFFF
+                || words[0] == 0x4103_FFFF)
+        {
+            let is_bc0t = (words[0] & 0x0001_0000) != 0;
+            let is_likely = (words[0] & 0x0002_0000) != 0;
+            self.asm.clear();
+            let lbl_exit_loop = self.asm.new_label();
+            let lbl_near = self.asm.new_label();
+            self.asm.test_mi8(Reg::Rbp, OFF_CPCOND0, 1);
+            // Jump out of spin loop when condition is NOT satisfied.
+            self.asm.jcc(if is_bc0t { Cc::E } else { Cc::Ne }, lbl_exit_loop);
+            // Spinning: if r13 + 2 > r14, exit near-limit to let interpreter finish 1 cycle.
+            self.asm.lea_mem(Reg::Rax, Reg::R13, 2);
+            self.asm.cmp_rr64(Reg::Rax, Reg::R14);
+            self.asm.jcc(Cc::A, lbl_near);
+            self.asm.mov_rr64(Reg::Rax, Reg::R14);
+            self.asm.sub_rr64(Reg::Rax, Reg::R13);
+            self.asm.and_ri64(Reg::Rax, !1);
+            self.asm.add_rr64(Reg::R13, Reg::Rax);
+            self.asm.mov_mi32(Reg::Rbp, OFF_PC, start_pc);
+            self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, start_pc.wrapping_add(4));
+            self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+
+            self.asm.bind(lbl_exit_loop);
+            self.asm.add_ri64(Reg::R13, if is_likely { 1 } else { 2 });
+            self.asm.mov_ri32(Reg::Rdi, start_pc.wrapping_add(8));
+            emit_chain_dispatch(&mut self.asm);
+
+            self.asm.bind(lbl_near);
+            self.asm.mov_mi32(Reg::Rbp, OFF_PC, start_pc);
+            self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, start_pc.wrapping_add(4));
+            self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
+            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+
+            return self.install_block(start_pc, phys_page, 2);
+        }
+
         // First scan how many instructions this block will cover so we can emit
         // a single exact budget check at block entry (`r13 + max_insns > r14`).
         let mut block_len = 0usize;
@@ -800,6 +876,7 @@ impl EeJit {
             let w = phys_page >> 6;
             let bit = 1u64 << (phys_page & 63);
             self.ctx.code_page_bitmap[w] |= bit;
+            self.code_page_summary[w >> 6] |= 1u64 << (w & 63);
             self.page_slots[phys_page].push(slot as u32);
             return None;
         }
@@ -874,9 +951,25 @@ impl EeJit {
         self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
         self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
 
-        // Cold slow-path / SMC / uncompiled-delay-slot stubs.
+        // Cold slow-path / SMC / post-IO-exit stubs.
         for stub in slow_stubs {
             self.asm.bind(stub.label);
+            if stub.post_io_exit {
+                self.asm.add_ri64(Reg::R13, stub.cycles_before + 1);
+                if stub.in_delay_slot {
+                    self.asm.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
+                    self.asm.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rax);
+                    self.asm.add_ri32(Reg::Rax, 4);
+                    self.asm.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rax);
+                } else {
+                    self.asm.mov_mi32(Reg::Rbp, OFF_PC, stub.next_pc);
+                    self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, stub.next_pc.wrapping_add(4));
+                }
+                self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+                self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+                self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+                continue;
+            }
             if stub.cycles_before > 0 {
                 self.asm.add_ri64(Reg::R13, stub.cycles_before);
             }
@@ -915,6 +1008,7 @@ impl EeJit {
         let w = phys_page >> 6;
         let bit = 1u64 << (phys_page & 63);
         self.ctx.code_page_bitmap[w] |= bit;
+        self.code_page_summary[w >> 6] |= 1u64 << (w & 63);
         self.page_slots[phys_page].push(slot as u32);
         self.stats.blocks_compiled += 1;
         Some((ptr, block_len))
@@ -929,6 +1023,7 @@ struct SlowStub {
     in_delay_slot: bool,
     cycles_before: i32,
     is_smc: bool,
+    post_io_exit: bool,
 }
 
 /// Translates a fetch PC to a physical offset inside 32 MiB EE Main RAM.
@@ -1183,6 +1278,7 @@ fn can_inline_non_branch(w: Word) -> bool {
                 || (w.funct() == 0x08 && matches!(w.sa(), 0x00 | 0x01 | 0x12)) // PADDW / PSUBW / PEXTLW
                 || (w.funct() == 0x28 && w.sa() == 0x12) // PEXTUW
         }
+        op::COP0 => w.rs() == 0x00, // MFC0 / MFPS / MFPC
         op::COP1 => match w.rs() {
             0x00 | 0x02 | 0x04 | 0x06 => true, // MFC1 / CFC1 / MTC1 / CTC1
             0x10 => matches!(
@@ -1232,6 +1328,7 @@ fn emit_inline_insn(
                 in_delay_slot,
                 cycles_before,
                 is_smc: false,
+                post_io_exit: false,
             });
             a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             a.add_ri32(Reg::Rax, w.simm());
@@ -1251,6 +1348,7 @@ fn emit_inline_insn(
                 in_delay_slot,
                 cycles_before,
                 is_smc: false,
+                post_io_exit: false,
             });
             a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             a.add_ri64(Reg::Rax, w.simm());
@@ -1368,6 +1466,30 @@ fn emit_inline_insn(
             slow_stubs,
         ),
         op::MMI => emit_mmi(a, w, rs, rt, rd),
+        op::COP0 => {
+            // MFC0 / MFPS / MFPC (rs == 0x00).
+            let slow = a.new_label();
+            slow_stubs.push(SlowStub {
+                label: slow,
+                pc: cur_pc,
+                next_pc,
+                next_pc_from_br_target: in_delay_slot,
+                in_delay_slot,
+                cycles_before,
+                is_smc: false,
+                post_io_exit: false,
+            });
+            a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
+            a.jcc(Cc::E, slow);
+            a.mov_rr64(Reg::Rdi, Reg::Rbp);
+            a.mov_ri32(Reg::Rsi, w.0);
+            a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
+            a.call_mem(Reg::Rbp, OFF_MFC0_HELPER);
+            if rt != 0 {
+                a.movsxd(Reg::Rax, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+            }
+        }
         op::COP1 => {
             emit_cop1(a, w, cur_pc, next_pc, in_delay_slot, cycles_before, slow_stubs);
         }
@@ -1381,6 +1503,7 @@ fn emit_inline_insn(
                 in_delay_slot,
                 cycles_before,
                 is_smc: false,
+                post_io_exit: false,
             });
             a.test_mi8(Reg::Rbp, OFF_CU2_ENABLED, 1);
             a.jcc(Cc::E, slow);
@@ -1556,6 +1679,7 @@ fn emit_special(
                 in_delay_slot,
                 cycles_before,
                 is_smc: false,
+                post_io_exit: false,
             });
             a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
@@ -1576,6 +1700,7 @@ fn emit_special(
                 in_delay_slot,
                 cycles_before,
                 is_smc: false,
+                post_io_exit: false,
             });
             a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
@@ -1596,6 +1721,7 @@ fn emit_special(
                 in_delay_slot,
                 cycles_before,
                 is_smc: false,
+                post_io_exit: false,
             });
             a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
@@ -1615,6 +1741,7 @@ fn emit_special(
                 in_delay_slot,
                 cycles_before,
                 is_smc: false,
+                post_io_exit: false,
             });
             a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
@@ -2041,6 +2168,7 @@ fn emit_cop1(
         in_delay_slot,
         cycles_before,
         is_smc: false,
+        post_io_exit: false,
     });
     a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
     a.jcc(Cc::E, slow);
@@ -2343,14 +2471,174 @@ unsafe extern "C" fn jit_sqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
     ctx.tmp_qword = bus.sqc2(ft as u8, now);
 }
 
+/// Zero-exit `MFC0` / `MFPS` / `MFPC` helper with exact live `Count`/`Random`/`Perf` sync.
+unsafe extern "C" fn jit_mfc0_helper(ctx_ptr: *mut JitContext, raw_word: u32, now: u64) -> u32 {
+    // SAFETY: `ctx_ptr` and `ctx.cop0_ptr` are uniquely borrowed for `run_slice`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    // SAFETY: `ctx.cop0_ptr` points to `Ee::cop0` for the duration of `run_slice`.
+    let cop0 = unsafe { &mut *ctx.cop0_ptr };
+    let delta = now.saturating_sub(ctx.synced_cycles);
+    if delta > 0 {
+        cop0.tick_random_n(delta);
+        cop0.timer.catch_up(now);
+        cop0.tick_perf(delta as u32);
+        ctx.synced_cycles = now;
+    }
+    let w = Word(raw_word);
+    let rd = w.rd() as u8;
+    if rd == ps2_ee::cop0::reg::PERF { cop0.read_perf(w.funct()) } else { cop0.read_reg(rd) }
+}
+
+/// Zero-exit EE MMIO load helper for aligned physical EE I/O addresses
+/// (`0x1000_0000..0x1200_2000`). Writes the loaded value into `gpr[rt]` (or
+/// `fpu_f[rt]` / VU0 `vf[rt]`) and returns `1` only if `INT0`/`INT1`/`CPCOND0`
+/// or the machine deadline changed, otherwise `0` to stay inside compiled code.
+unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
+    ctx_ptr: *mut JitContext,
+    phys: u32,
+    opc_and_rt: u32,
+    now: u64,
+) -> u32 {
+    // SAFETY: `ctx_ptr` is uniquely borrowed for the synchronous duration of `EeJit::run_slice`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    // SAFETY: `ctx.bus_ptr` points to the `B` passed into `EeJit::run_slice`.
+    let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
+    let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
+    let opc = (opc_and_rt & 0xFF) as u8;
+    let rt = ((opc_and_rt >> 8) & 0x1F) as usize;
+
+    let before = bus.jit_signal_state();
+    let cost = match opc {
+        op::LB => {
+            let (v, c) = bus.read8(phys, now);
+            if rt != 0 {
+                gprs[rt] = Reg128::from_u64(i64::from(v as i8) as u64);
+            }
+            c
+        }
+        op::LBU => {
+            let (v, c) = bus.read8(phys, now);
+            if rt != 0 {
+                gprs[rt] = Reg128::from_u64(u64::from(v));
+            }
+            c
+        }
+        op::LH => {
+            let (v, c) = bus.read16(phys, now);
+            if rt != 0 {
+                gprs[rt] = Reg128::from_u64(i64::from(v as i16) as u64);
+            }
+            c
+        }
+        op::LHU => {
+            let (v, c) = bus.read16(phys, now);
+            if rt != 0 {
+                gprs[rt] = Reg128::from_u64(u64::from(v));
+            }
+            c
+        }
+        op::LW => {
+            let (v, c) = bus.read32(phys, now);
+            if rt != 0 {
+                gprs[rt] = Reg128::from_u64(i64::from(v as i32) as u64);
+            }
+            c
+        }
+        op::LWU => {
+            let (v, c) = bus.read32(phys, now);
+            if rt != 0 {
+                gprs[rt] = Reg128::from_u64(u64::from(v));
+            }
+            c
+        }
+        op::LD => {
+            let (v, c) = bus.read64(phys, now);
+            if rt != 0 {
+                gprs[rt] = Reg128::from_u64(v);
+            }
+            c
+        }
+        op::LQ => {
+            let (v, c) = bus.read128(phys, now);
+            if rt != 0 {
+                gprs[rt] = Reg128::from_u128(v);
+            }
+            c
+        }
+        op::LWC1 => {
+            let (v, c) = bus.read32(phys, now);
+            // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`).
+            let fpr = unsafe { core::slice::from_raw_parts_mut(ctx.fpu_f_ptr, 32) };
+            fpr[rt] = v;
+            c
+        }
+        op::LQC2 => {
+            let (v, c) = bus.read128(phys, now);
+            let words = [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32];
+            bus.lqc2(rt as u8, words, now);
+            c
+        }
+        _ => 0,
+    };
+    let after = bus.jit_signal_state();
+    u32::from(after != before || cost != 0 || bus.has_dirty_ram_pages())
+}
+
+/// Zero-exit EE MMIO store helper for aligned physical EE I/O addresses
+/// (`0x1000_0000..0x1200_2000`). Returns `1` only if `INT0`/`INT1`/`CPCOND0`,
+/// machine deadline, or DMA dirty RAM pages changed.
+unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
+    ctx_ptr: *mut JitContext,
+    phys: u32,
+    opc_and_rt: u32,
+    now: u64,
+) -> u32 {
+    // SAFETY: `ctx_ptr` is uniquely borrowed for the synchronous duration of `EeJit::run_slice`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    // SAFETY: `ctx.bus_ptr` points to the `B` passed into `EeJit::run_slice`.
+    let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
+    let gprs = unsafe { core::slice::from_raw_parts(ctx.gpr_ptr, 32) };
+    let opc = (opc_and_rt & 0xFF) as u8;
+    let rt = ((opc_and_rt >> 8) & 0x1F) as usize;
+
+    let before = bus.jit_signal_state();
+    let cost = match opc {
+        op::SB => bus.write8(phys, gprs[rt].lo_u64() as u8, now),
+        op::SH => bus.write16(phys, gprs[rt].lo_u64() as u16, now),
+        op::SW => bus.write32(phys, gprs[rt].lo_u64() as u32, now),
+        op::SD => bus.write64(phys, gprs[rt].lo_u64(), now),
+        op::SQ => bus.write128(phys, gprs[rt].as_u128(), now),
+        op::SWC1 => {
+            // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`).
+            let fpr = unsafe { core::slice::from_raw_parts(ctx.fpu_f_ptr, 32) };
+            bus.write32(phys, fpr[rt], now)
+        }
+        op::SQC2 => {
+            let words = bus.sqc2(rt as u8, now);
+            let val = u128::from(words[0])
+                | (u128::from(words[1]) << 32)
+                | (u128::from(words[2]) << 64)
+                | (u128::from(words[3]) << 96);
+            bus.write128(phys, val, now)
+        }
+        _ => 0,
+    };
+    let after = bus.jit_signal_state();
+    u32::from(after != before || cost != 0 || bus.has_dirty_ram_pages())
+}
+
 /// Emits fastmem address translation for `EAX = vaddr`, jumping to `lbl_ram`
 /// (`RAX = phys_off` in `0..32 MiB`), `lbl_spr` (`RAX = spr_off` in `0..16 KiB`),
-/// or `lbl_slow` on MMIO/ROM/non-linear TLB/alignment fault.
+/// `lbl_io` (`RAX = phys_io` in `0x1000_0000..0x1200_2000`), or `lbl_slow` on
+/// ROM/non-linear TLB/alignment fault.
 fn emit_fast_addr_check(
     a: &mut Asm,
     align_mask: u32,
     lbl_ram: Label,
     lbl_spr: Label,
+    lbl_io: Label,
     lbl_slow: Label,
 ) {
     if align_mask != 0 {
@@ -2366,8 +2654,9 @@ fn emit_fast_addr_check(
     a.jcc(Cc::Ne, lbl_ram);
     a.jmp(lbl_slow);
 
-    // Case 2: Uncached 0x2000_0000..0x2200_0000, Scratchpad 0x7000_0000..0x7000_4000,
-    // or KSEG0/KSEG1 0x8000_0000..0x8200_0000 / 0xA000_0000..0xA200_0000.
+    // Case 2: Scratchpad 0x7000_0000..0x7000_4000, Uncached 0x2000_0000..0x2200_0000,
+    // Uncached Accelerated 0x3000_0000..0x3200_0000, EE I/O 0x1000_0000..0x1200_2000,
+    // or KSEG0/KSEG1 RAM/IO.
     a.bind(chk_more);
     // Scratchpad check: (eax - 0x7000_0000) < 0x4000
     let chk_uncached = a.new_label();
@@ -2382,27 +2671,58 @@ fn emit_fast_addr_check(
 
     // Uncached 0x2000_0000..0x2200_0000
     a.bind(chk_uncached);
-    let chk_kseg = a.new_label();
+    let chk_ucab = a.new_label();
     a.mov_rr32(Reg::Rdx, Reg::Rax);
     a.add_ri32(Reg::Rdx, -(0x2000_0000u32 as i32));
     a.cmp_ri32(Reg::Rdx, RAM_LEN as i32);
-    a.jcc(Cc::Ae, chk_kseg);
+    a.jcc(Cc::Ae, chk_ucab);
     a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_UNCACHED_RAM);
     a.jcc(Cc::E, lbl_slow);
     a.mov_rr32(Reg::Rax, Reg::Rdx);
     a.jmp(lbl_ram);
 
-    // KSEG0/KSEG1: (eax & 0xC000_0000) == 0x8000_0000 && (eax & 0x1FFF_FFFF) < 0x0200_0000
+    // Uncached Accelerated 0x3000_0000..0x3200_0000
+    a.bind(chk_ucab);
+    let chk_io = a.new_label();
+    a.mov_rr32(Reg::Rdx, Reg::Rax);
+    a.add_ri32(Reg::Rdx, -(0x3000_0000u32 as i32));
+    a.cmp_ri32(Reg::Rdx, RAM_LEN as i32);
+    a.jcc(Cc::Ae, chk_io);
+    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_UCAB_RAM);
+    a.jcc(Cc::E, lbl_slow);
+    a.mov_rr32(Reg::Rax, Reg::Rdx);
+    a.jmp(lbl_ram);
+
+    // Identity-mapped EE I/O: 0x1000_0000..0x1200_2000
+    a.bind(chk_io);
+    let chk_kseg = a.new_label();
+    a.mov_rr32(Reg::Rdx, Reg::Rax);
+    a.add_ri32(Reg::Rdx, -(0x1000_0000u32 as i32));
+    a.cmp_ri32(Reg::Rdx, 0x0200_2000i32);
+    a.jcc(Cc::Ae, chk_kseg);
+    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_IO_DIRECT);
+    a.jcc(Cc::Ne, lbl_io);
+    a.jmp(lbl_slow);
+
+    // KSEG0/KSEG1: (eax & 0xC000_0000) == 0x8000_0000 -> phys = eax & 0x1FFF_FFFF
     a.bind(chk_kseg);
     a.mov_rr32(Reg::Rdx, Reg::Rax);
     a.and_ri32(Reg::Rdx, 0xC000_0000);
     a.cmp_ri32(Reg::Rdx, 0x8000_0000u32 as i32);
     a.jcc(Cc::Ne, lbl_slow);
-    a.and_ri32(Reg::Rax, 0x1FFF_FFFF);
-    a.cmp_ri32(Reg::Rax, RAM_LEN as i32);
-    a.jcc(Cc::Ae, lbl_slow);
     a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KSEG_RAM);
-    a.jcc(Cc::Ne, lbl_ram);
+    a.jcc(Cc::E, lbl_slow);
+    a.and_ri32(Reg::Rax, 0x1FFF_FFFF);
+    let chk_kseg_io = a.new_label();
+    a.cmp_ri32(Reg::Rax, RAM_LEN as i32);
+    a.jcc(Cc::Ae, chk_kseg_io);
+    a.jmp(lbl_ram);
+
+    a.bind(chk_kseg_io);
+    a.mov_rr32(Reg::Rdx, Reg::Rax);
+    a.add_ri32(Reg::Rdx, -(0x1000_0000u32 as i32));
+    a.cmp_ri32(Reg::Rdx, 0x0200_2000i32);
+    a.jcc(Cc::B, lbl_io);
     a.jmp(lbl_slow);
 }
 
@@ -2419,8 +2739,10 @@ fn emit_load(
     let rt = w.rt();
     let opc = w.op();
     let lbl_slow = a.new_label();
+    let lbl_io_exit = a.new_label();
     let lbl_ram = a.new_label();
     let lbl_spr = a.new_label();
+    let lbl_io = a.new_label();
     let lbl_done = a.new_label();
 
     slow_stubs.push(SlowStub {
@@ -2431,6 +2753,17 @@ fn emit_load(
         in_delay_slot,
         cycles_before,
         is_smc: false,
+        post_io_exit: false,
+    });
+    slow_stubs.push(SlowStub {
+        label: lbl_io_exit,
+        pc: cur_pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: false,
+        post_io_exit: true,
     });
 
     if opc == op::LWC1 {
@@ -2457,7 +2790,7 @@ fn emit_load(
         op::LD => 7,
         _ => 0,
     };
-    emit_fast_addr_check(a, align_mask, lbl_ram, lbl_spr, lbl_slow);
+    emit_fast_addr_check(a, align_mask, lbl_ram, lbl_spr, lbl_io, lbl_slow);
 
     let emit_read_from = |a: &mut Asm, base: Reg| match opc {
         op::LB => {
@@ -2531,6 +2864,16 @@ fn emit_load(
     a.bind(lbl_spr);
     a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_SCRATCHPAD_PTR);
     emit_read_from(a, Reg::Rsi);
+    a.jmp(lbl_done);
+
+    a.bind(lbl_io);
+    a.mov_rr64(Reg::Rdi, Reg::Rbp);
+    a.mov_rr32(Reg::Rsi, Reg::Rax);
+    a.mov_ri32(Reg::Rdx, u32::from(opc) | ((rt as u32) << 8));
+    a.lea_mem(Reg::Rcx, Reg::R13, cycles_before);
+    a.call_mem(Reg::Rbp, OFF_IO_LOAD_HELPER);
+    a.test_rr32(Reg::Rax, Reg::Rax);
+    a.jcc(Cc::Ne, lbl_io_exit);
 
     a.bind(lbl_done);
 }
@@ -2549,8 +2892,10 @@ fn emit_store(
     let opc = w.op();
     let lbl_slow = a.new_label();
     let lbl_smc = a.new_label();
+    let lbl_io_exit = a.new_label();
     let lbl_ram = a.new_label();
     let lbl_spr = a.new_label();
+    let lbl_io = a.new_label();
     let lbl_done = a.new_label();
 
     slow_stubs.push(SlowStub {
@@ -2561,6 +2906,7 @@ fn emit_store(
         in_delay_slot,
         cycles_before,
         is_smc: false,
+        post_io_exit: false,
     });
     slow_stubs.push(SlowStub {
         label: lbl_smc,
@@ -2570,6 +2916,17 @@ fn emit_store(
         in_delay_slot,
         cycles_before,
         is_smc: true,
+        post_io_exit: false,
+    });
+    slow_stubs.push(SlowStub {
+        label: lbl_io_exit,
+        pc: cur_pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: false,
+        post_io_exit: true,
     });
 
     if opc == op::SWC1 {
@@ -2596,7 +2953,7 @@ fn emit_store(
         op::SD => 7,
         _ => 0,
     };
-    emit_fast_addr_check(a, align_mask, lbl_ram, lbl_spr, lbl_slow);
+    emit_fast_addr_check(a, align_mask, lbl_ram, lbl_spr, lbl_io, lbl_slow);
 
     let emit_write_to = |a: &mut Asm, base: Reg| match opc {
         op::SB => {
@@ -2655,6 +3012,17 @@ fn emit_store(
     a.bind(lbl_spr);
     a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_SCRATCHPAD_PTR);
     emit_write_to(a, Reg::Rsi);
+    a.jmp(lbl_done);
+
+    // Physical EE I/O store via zero-exit helper.
+    a.bind(lbl_io);
+    a.mov_rr64(Reg::Rdi, Reg::Rbp);
+    a.mov_rr32(Reg::Rsi, Reg::Rax);
+    a.mov_ri32(Reg::Rdx, u32::from(opc) | ((rt as u32) << 8));
+    a.lea_mem(Reg::Rcx, Reg::R13, cycles_before);
+    a.call_mem(Reg::Rbp, OFF_IO_STORE_HELPER);
+    a.test_rr32(Reg::Rax, Reg::Rax);
+    a.jcc(Cc::Ne, lbl_io_exit);
 
     a.bind(lbl_done);
 }
@@ -2674,8 +3042,7 @@ fn emit_branch_and_delay(
     let rel_target = ds_pc.wrapping_add((br.simm() as u32) << 2);
     let jump_target = (ds_pc & 0xF000_0000) | (br.target() << 2);
 
-    // COP0 BC0* branches (e.g. BC0F/BC0T testing CPCOND0): hand off to interpreter
-    // cleanly at `br_pc` since `CPCOND0` depends on DMAC state.
+    // COP0 BC0* branches: check COP0 usable first.
     if br.op() == op::COP0 {
         let lbl_slow = a.new_label();
         slow_stubs.push(SlowStub {
@@ -2686,9 +3053,10 @@ fn emit_branch_and_delay(
             in_delay_slot: false,
             cycles_before: cycles_before_br,
             is_smc: false,
+            post_io_exit: false,
         });
-        a.jmp(lbl_slow);
-        return;
+        a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
+        a.jcc(Cc::E, lbl_slow);
     }
 
     // COP1 BC1* branches: check CU1 enabled first.
@@ -2702,6 +3070,7 @@ fn emit_branch_and_delay(
             in_delay_slot: false,
             cycles_before: cycles_before_br,
             is_smc: false,
+            post_io_exit: false,
         });
         a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
         a.jcc(Cc::E, lbl_slow);
@@ -2714,6 +3083,7 @@ fn emit_branch_and_delay(
                 br.rt(),
                 regimm::BLTZL | regimm::BGEZL | regimm::BLTZALL | regimm::BGEZALL
             ))
+        || (br.op() == op::COP0 && matches!(br.rt() & 0x1F, 2 | 3))
         || (br.op() == op::COP1 && matches!(br.rt() & 0x1F, 2 | 3));
 
     // Evaluate branch target into `ctx.br_target` BEFORE running the delay slot.
@@ -2765,6 +3135,12 @@ fn emit_branch_and_delay(
                 } else {
                     Cc::Ge
                 };
+            emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
+        }
+        op::COP0 => {
+            let sub = br.rt() & 0x1F;
+            a.test_mi8(Reg::Rbp, OFF_CPCOND0, 1);
+            let taken_cc = if (sub & 1) == 0 { Cc::E } else { Cc::Ne }; // BC0F/BC0FL vs BC0T/BC0TL
             emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
         }
         op::COP1 => {

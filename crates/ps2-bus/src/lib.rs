@@ -91,13 +91,13 @@ const ACCESS_COST: Cost = 0;
 pub struct DmaDirtyPages {
     /// One bit per 4 KB physical page in 32 MB EE Main RAM.
     pub pages: [u64; 128],
-    /// Fast summary flag indicating whether any bit in `pages` is set.
-    pub any: bool,
+    /// Two-word 128-bit summary mask where bit `w` is set iff `pages[w] != 0`.
+    pub summary: [u64; 2],
 }
 
 impl Default for DmaDirtyPages {
     fn default() -> Self {
-        Self { pages: [0u64; 128], any: false }
+        Self { pages: [0u64; 128], summary: [0; 2] }
     }
 }
 
@@ -115,8 +115,9 @@ impl DmaDirtyPages {
     #[inline(always)]
     pub fn mark_offset(&mut self, off: usize) {
         let page = (off >> 12) & 0x1FFF;
-        self.pages[page >> 6] |= 1u64 << (page & 63);
-        self.any = true;
+        let w = page >> 6;
+        self.pages[w] |= 1u64 << (page & 63);
+        self.summary[w >> 6] |= 1u64 << (w & 63);
     }
 
     /// Marks the 4 KB physical RAM page(s) overlapping `[off, off + len)` as dirty.
@@ -127,38 +128,56 @@ impl DmaDirtyPages {
         }
         let first = (off >> 12) & 0x1FFF;
         let last = (off.saturating_add(len - 1) >> 12) & 0x1FFF;
-        self.pages[first >> 6] |= 1u64 << (first & 63);
+        let w0 = first >> 6;
+        self.pages[w0] |= 1u64 << (first & 63);
+        self.summary[w0 >> 6] |= 1u64 << (w0 & 63);
         if last != first {
-            self.pages[last >> 6] |= 1u64 << (last & 63);
+            let w1 = last >> 6;
+            self.pages[w1] |= 1u64 << (last & 63);
+            self.summary[w1 >> 6] |= 1u64 << (w1 & 63);
         }
-        self.any = true;
     }
 
     /// Returns whether any physical RAM page has been dirtied by DMA since the last take/clear.
     #[inline(always)]
     #[must_use]
     pub const fn has_any(&self) -> bool {
-        self.any
+        (self.summary[0] | self.summary[1]) != 0
+    }
+
+    /// Returns the 128-bit word-level summary mask.
+    #[inline(always)]
+    #[must_use]
+    pub const fn summary(&self) -> [u64; 2] {
+        self.summary
     }
 
     /// Copies and clears all dirty page bits into `out`, returning `true` if any were set.
     #[inline]
     pub fn take_into(&mut self, out: &mut [u64; 128]) -> bool {
-        if !self.any {
+        if !self.has_any() {
             return false;
         }
         *out = self.pages;
-        self.pages.fill(0);
-        self.any = false;
+        self.clear();
         true
     }
 
-    /// Clears all dirty page bits.
+    /// Clears all dirty page bits, touching only non-zero words.
     #[inline]
     pub fn clear(&mut self) {
-        if self.any {
-            self.pages.fill(0);
-            self.any = false;
+        for half in 0..2 {
+            let mut bits = self.summary[half];
+            if bits == 0 {
+                continue;
+            }
+            self.summary[half] = 0;
+            let base = half * 64;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                self.pages[base + tz] = 0;
+                bits &= bits - 1;
+            }
         }
     }
 }
@@ -175,6 +194,33 @@ impl PartialEq for CachedBool {
 }
 
 impl Eq for CachedBool {}
+
+/// Non-serialized per-timer lazy advancement and next-event cache.
+#[derive(Clone, Copy, Debug)]
+struct CachedTimers {
+    at: [Cycle; 4],
+    next_ev: [Cycle; 4],
+    min_next: Cycle,
+}
+
+impl Default for CachedTimers {
+    fn default() -> Self {
+        Self {
+            at: [0; 4],
+            next_ev: [ps2_types::sched::NEVER; 4],
+            min_next: ps2_types::sched::NEVER,
+        }
+    }
+}
+
+impl PartialEq for CachedTimers {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedTimers {}
 
 /// The bus and what it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +263,12 @@ pub struct Bus {
     /// Cached result of `dmac.enabled() && dmac::has_runnable_channel(...)` so
     /// hot main RAM accesses and `next_event()` avoid scanning all 10 channels.
     dma_runnable_cached: CachedBool,
+    /// Cached flag: whether any currently runnable DMA channel writes to main RAM.
+    dma_ram_write_cached: CachedBool,
+    /// Cached flag: whether any currently runnable DMA channel touches scratchpad.
+    dma_spr_cached: CachedBool,
+    /// Non-serialized lazy per-timer clock and next-event cache.
+    timer_cache: CachedTimers,
     /// Non-serialized 4 KB page dirty bitmap updated on every DMAC write to EE RAM.
     pub dma_dirty_pages: DmaDirtyPages,
 }
@@ -242,6 +294,9 @@ impl Default for Bus {
             kputchar_buf: [0; KPUTCHAR_CAP],
             kputchar_len: 0,
             dma_runnable_cached: CachedBool(false),
+            dma_ram_write_cached: CachedBool(false),
+            dma_spr_cached: CachedBool(false),
+            timer_cache: CachedTimers::default(),
             dma_dirty_pages: DmaDirtyPages::default(),
         }
     }
@@ -264,7 +319,16 @@ state_struct!(
         rdram_init,
         rdram_devid,
     }
-    skip { rom, kputchar_buf, kputchar_len, dma_runnable_cached, dma_dirty_pages }
+    skip {
+        rom,
+        kputchar_buf,
+        kputchar_len,
+        dma_runnable_cached,
+        dma_ram_write_cached,
+        dma_spr_cached,
+        timer_cache,
+        dma_dirty_pages,
+    }
 );
 
 impl Bus {
@@ -302,6 +366,9 @@ impl Bus {
         self.kputchar_buf.fill(0);
         self.kputchar_len = 0;
         self.dma_runnable_cached = CachedBool(false);
+        self.dma_ram_write_cached = CachedBool(false);
+        self.dma_spr_cached = CachedBool(false);
+        self.reset_timer_cache_to_at();
     }
 
     /// Copies BIOS ROM bytes into a new read-only 4 MB `Arc<[u8]>` buffer
@@ -350,13 +417,57 @@ impl Bus {
     pub fn clear_kputchar(&mut self) {
         self.kputchar_buf.fill(0);
         self.kputchar_len = 0;
-        self.dma_runnable_cached = CachedBool(false);
+    }
+
+    /// Recomputes `timer_cache` assuming all 4 timers are synced to `self.at`.
+    fn reset_timer_cache_to_at(&mut self) {
+        let mut min_next = ps2_types::sched::NEVER;
+        for i in 0..4 {
+            self.timer_cache.at[i] = self.at;
+            let ev = self.timers[i].next_event(self.at, self.pal);
+            self.timer_cache.next_ev[i] = ev;
+            min_next = min_next.min(ev);
+        }
+        self.timer_cache.min_next = min_next;
+    }
+
+    /// Recomputes `timer_cache.next_ev[idx]` and `timer_cache.min_next`.
+    #[inline]
+    fn refresh_timer_next_event(&mut self, idx: usize) {
+        let ev = self.timers[idx].next_event(self.timer_cache.at[idx], self.pal);
+        self.timer_cache.next_ev[idx] = ev;
+        self.timer_cache.min_next = self.timer_cache.next_ev[0]
+            .min(self.timer_cache.next_ev[1])
+            .min(self.timer_cache.next_ev[2])
+            .min(self.timer_cache.next_ev[3]);
+    }
+
+    /// Lazily advances one EE timer `idx` to `to` if behind, updating its cached next event.
+    #[inline]
+    fn advance_timer(&mut self, idx: usize, to: Cycle) {
+        let from = self.timer_cache.at[idx];
+        if to > from {
+            self.timers[idx].advance(from, to, self.pal, timer::TIMER_IRQS[idx], &mut self.raised);
+            self.timer_cache.at[idx] = to;
+            self.refresh_timer_next_event(idx);
+        }
+    }
+
+    /// Synchronizes all four EE timers to `to` and absorbs any raised IRQs.
+    pub fn sync_all_timers(&mut self, to: Cycle) {
+        for i in 0..4 {
+            self.advance_timer(i, to);
+        }
+        intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
     }
 
     /// Saves or loads the bus's section, reading both v1 (defaulting Direct
     /// RDRAM chip state) and v2 layouts, and rejecting invalid RAM or
     /// scratchpad sizes on load so the core cannot panic on corrupted states.
     pub fn state_section(&mut self, io: &mut StateIo) {
+        if !io.loading() {
+            self.sync_all_timers(self.at);
+        }
         io.section(SECTION, VERSION, |io, version| {
             match version {
                 VERSION => io.io(self),
@@ -381,6 +492,7 @@ impl Bus {
             if io.loading() && io.failed().is_none() {
                 self.clear_kputchar();
                 self.refresh_dma_runnable_cache();
+                self.reset_timer_cache_to_at();
                 if self.ram.len() != RAM_LEN {
                     io.fail(format!("EBUS ram length {} is not {RAM_LEN}", self.ram.len()));
                 } else if self.scratchpad.len() != SCRATCHPAD_LEN {
@@ -417,12 +529,54 @@ impl Bus {
         self.dmac.enabled() && self.channels.iter().any(Channel::active)
     }
 
-    /// Recomputes the cached `dma_runnable_cached` flag from `dmac` and `channels`.
+    /// Recomputes the cached DMA runnability flags from `dmac` and `channels`.
     #[inline]
     pub fn refresh_dma_runnable_cache(&mut self) {
-        self.dma_runnable_cached = CachedBool(
-            self.dmac.enabled() && dmac::has_runnable_channel(&self.dmac, &self.channels),
-        );
+        if !self.dmac.enabled() {
+            self.dma_runnable_cached = CachedBool(false);
+            self.dma_ram_write_cached = CachedBool(false);
+            self.dma_spr_cached = CachedBool(false);
+            return;
+        }
+        let mut any = false;
+        let mut ram_write = false;
+        let mut spr = false;
+        for ch in EeChannel::ALL {
+            let state = &self.channels[ch as usize];
+            if state.active()
+                && self.dmac.channel_permitted(ch)
+                && !state.waiting_dreq
+                && !state.mfifo_stalled
+            {
+                any = true;
+                match ch {
+                    EeChannel::IpuFrom | EeChannel::Sif0 => ram_write = true,
+                    EeChannel::SprFrom => {
+                        ram_write = true;
+                        spr = true;
+                    }
+                    EeChannel::SprTo => {
+                        spr = true;
+                    }
+                    EeChannel::Vif1 | EeChannel::Sif2 => {
+                        if (state.chcr & 1) == 0 {
+                            ram_write = true;
+                        }
+                        if (state.madr & 0x8000_0000) != 0 {
+                            spr = true;
+                        }
+                    }
+                    _ => {
+                        if (state.madr & 0x8000_0000) != 0 {
+                            spr = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.dma_runnable_cached = CachedBool(any);
+        self.dma_ram_write_cached = CachedBool(ram_write);
+        self.dma_spr_cached = CachedBool(spr);
     }
 
     /// Whether the DMAC is enabled and at least one channel is currently
@@ -432,6 +586,20 @@ impl Bus {
     #[must_use]
     pub const fn any_dma_runnable(&self) -> bool {
         self.dma_runnable_cached.0
+    }
+
+    /// Whether any currently runnable DMAC channel writes into main RAM.
+    #[inline]
+    #[must_use]
+    pub const fn any_ram_writing_dma_runnable(&self) -> bool {
+        self.dma_ram_write_cached.0
+    }
+
+    /// Whether any currently runnable DMAC channel touches the 16 KB scratchpad.
+    #[inline]
+    #[must_use]
+    pub const fn any_spr_dma_runnable(&self) -> bool {
+        self.dma_spr_cached.0
     }
 
     /// Clears `waiting_dreq` on `ch` at `now` so the DMAC will re-query its
@@ -477,6 +645,8 @@ impl Bus {
     pub fn raise_irq_with_peers(&mut self, line: EeIrq, now: Cycle, peers: &mut dyn DmaPeers) {
         if line == EeIrq::Sbus {
             self.catch_up_with_peers(now, peers);
+            self.advance_timer(0, now);
+            self.advance_timer(1, now);
             self.timers[0].latch_hold();
             self.timers[1].latch_hold();
         }
@@ -501,21 +671,27 @@ impl Bus {
         let taken = intc::take_lines(&mut self.raised, lines);
         if (taken & (1 << (EeIrq::Sbus as u32))) != 0 {
             self.catch_up_with_peers(now, peers);
+            self.advance_timer(0, now);
+            self.advance_timer(1, now);
             self.timers[0].latch_hold();
             self.timers[1].latch_hold();
         }
         intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
     }
 
-    /// Catches up timers and DMAC to `to` using `peers` for external DMA channels.
+    /// Catches up due timers and runnable DMAC channels to `to` using `peers`.
     pub fn catch_up_with_peers(&mut self, to: Cycle, peers: &mut dyn DmaPeers) {
         let sbus_bit = 1u32 << (EeIrq::Sbus as u32);
         let sbus_pending = (self.raised & sbus_bit) != 0;
 
         if to > self.at {
             let from = self.at;
-            for (i, t) in self.timers.iter_mut().enumerate() {
-                t.advance(from, to, self.pal, timer::TIMER_IRQS[i], &mut self.raised);
+            if to >= self.timer_cache.min_next || sbus_pending {
+                for i in 0..4 {
+                    if to >= self.timer_cache.next_ev[i] || (sbus_pending && i < 2) {
+                        self.advance_timer(i, to);
+                    }
+                }
             }
             if sbus_pending {
                 self.timers[0].latch_hold();
@@ -536,6 +712,8 @@ impl Bus {
             }
             self.at = to;
         } else if sbus_pending {
+            self.advance_timer(0, self.at);
+            self.advance_timer(1, self.at);
             self.timers[0].latch_hold();
             self.timers[1].latch_hold();
         }
@@ -619,10 +797,15 @@ impl Bus {
         let shift = (offset & 3) * 8;
         let word = match block {
             IoBlock::Timers => {
-                self.catch_up_with_peers(now, peers);
                 let idx = (aligned / timer::TIMER_STRIDE) as usize;
                 let reg = aligned % timer::TIMER_STRIDE;
-                self.timers.get(idx).map_or(0, |t| t.read32(reg, idx < 2))
+                if idx < 4 {
+                    self.advance_timer(idx, now);
+                    intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
+                    self.timers[idx].read32(reg, idx < 2)
+                } else {
+                    0
+                }
             }
             IoBlock::DmacChannels => {
                 self.catch_up_with_peers(now, peers);
@@ -718,11 +901,12 @@ impl Bus {
 
         match block {
             IoBlock::Timers => {
-                self.catch_up_with_peers(now, peers);
                 let idx = (aligned / timer::TIMER_STRIDE) as usize;
                 let reg = aligned % timer::TIMER_STRIDE;
-                if let Some(t) = self.timers.get_mut(idx) {
+                if idx < 4 {
+                    self.advance_timer(idx, now);
                     let has_hold = idx < 2;
+                    let t = &mut self.timers[idx];
                     let merged = if width >= 4 {
                         low32
                     } else if reg == timer::MODE_OFFSET {
@@ -736,6 +920,8 @@ impl Bus {
                         (old & !lane_mask) | shifted
                     };
                     t.write32(reg, merged, has_hold);
+                    self.refresh_timer_next_event(idx);
+                    intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
                 }
             }
             IoBlock::DmacChannels => {
@@ -883,19 +1069,17 @@ impl Bus {
 impl Timed for Bus {
     #[inline]
     fn next_event(&self) -> Cycle {
-        let mut next = if self.dma_runnable_cached.0 {
+        let dma_next = if self.dma_runnable_cached.0 {
             dmac::next_event(&self.dmac, &self.channels, self.at)
         } else {
             ps2_types::sched::NEVER
         };
-        for t in &self.timers {
-            next = next.min(t.next_event(self.at, self.pal));
-        }
-        next
+        dma_next.min(self.timer_cache.min_next)
     }
 
     fn catch_up(&mut self, to: Cycle) {
         self.catch_up_with_peers(to, &mut NoPeers);
+        self.sync_all_timers(to);
     }
 }
 
@@ -959,5 +1143,30 @@ impl EeBus for Bus {
     #[inline]
     fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
         (!self.dma_runnable_cached.0).then_some(self.ram.as_mut_slice())
+    }
+
+    #[inline]
+    fn fast_scratchpad_mut(&mut self) -> Option<&mut [u8]> {
+        (!self.dma_spr_cached.0).then_some(self.scratchpad.as_mut_slice())
+    }
+
+    #[inline(always)]
+    fn has_dirty_ram_pages(&self) -> bool {
+        self.dma_dirty_pages.has_any()
+    }
+
+    #[inline(always)]
+    fn dirty_ram_summary(&self) -> [u64; 2] {
+        self.dma_dirty_pages.summary()
+    }
+
+    #[inline]
+    fn clear_dirty_ram_pages(&mut self) {
+        self.dma_dirty_pages.clear();
+    }
+
+    #[inline]
+    fn take_dirty_ram_pages(&mut self, out: &mut [u64; 128]) -> bool {
+        self.dma_dirty_pages.take_into(out)
     }
 }

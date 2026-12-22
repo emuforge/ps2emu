@@ -836,17 +836,22 @@ impl Cop0 {
     /// - bit 0 (`0x01`): `0000_0000h..0200_0000h` -> physical RAM `0..32 MB`
     /// - bit 1 (`0x02`): `2000_0000h..2200_0000h` -> physical RAM `0..32 MB`
     /// - bit 3 (`0x08`): `7000_0000h..7000_4000h` -> 16 KB Scratchpad
+    /// - bit 4 (`0x10`): `3000_0000h..3200_0000h` -> physical RAM `0..32 MB` (UCAB)
+    /// - bit 5 (`0x20`): `1000_0000h..1200_2000h` -> physical EE I/O 1:1
     #[must_use]
     pub fn fast_ram_flags(&self) -> u8 {
         let mut flags = 0u8;
         if (self.status & status::ERL) != 0 {
-            flags |= 0x01;
+            flags |= 0x01 | 0x20;
             return flags;
         }
-        // Check 0000_0000h..0200_0000h in 1 MB steps and ensure no smaller
+        // Check 0000_0000h..0200_0000h, 2000_0000h..2200_0000h, and
+        // 3000_0000h..3200_0000h in 1 MB steps and ensure no smaller
         // overlapping TLB entry overrides any page inside them.
         let mut kuseg_ok = true;
         let mut uncached_ok = true;
+        let mut ucab_ok = true;
+        let mut io_ok = true;
         for mb in 0..32u32 {
             let va_k = mb << 20;
             match self.translate_with_writable(va_k, AccessKind::Store) {
@@ -867,8 +872,27 @@ impl Cop0 {
                 }
             }
         }
-        // Ensure no valid TLB entry covers a sub-1 MB page inside 0..32 MB or
-        // 2000_0000h..2200_0000h with a different mapping.
+        for mb in 0..32u32 {
+            let va_a = 0x3000_0000 + (mb << 20);
+            match self.translate_with_writable(va_a, AccessKind::Store) {
+                Ok((Translation::Physical { phys, .. }, true)) if phys == (mb << 20) => {}
+                _ => {
+                    ucab_ok = false;
+                    break;
+                }
+            }
+        }
+        for va_io in [0x1000_0000u32, 0x1100_0000, 0x1200_0000, 0x1200_1000] {
+            match self.translate_with_writable(va_io, AccessKind::Store) {
+                Ok((Translation::Physical { phys, .. }, true)) if phys == va_io => {}
+                _ => {
+                    io_ok = false;
+                    break;
+                }
+            }
+        }
+        // Ensure no valid TLB entry covers a sub-1 MB page inside those windows
+        // with a different mapping.
         let asid = self.entry_hi & 0xFF;
         for entry in &self.tlb {
             let page_size = (u32::from(entry.mask) + 1) << 12;
@@ -884,9 +908,17 @@ impl Cop0 {
                 if (0x2000_0000..0x2200_0000).contains(&vpn2_base) {
                     uncached_ok = false;
                 }
+                if (0x3000_0000..0x3200_0000).contains(&vpn2_base) {
+                    ucab_ok = false;
+                }
+                if (0x1000_0000..0x1201_0000).contains(&vpn2_base) {
+                    io_ok = false;
+                }
             } else if span == 0 {
                 kuseg_ok = false;
                 uncached_ok = false;
+                ucab_ok = false;
+                io_ok = false;
             }
         }
         if kuseg_ok {
@@ -894,6 +926,12 @@ impl Cop0 {
         }
         if uncached_ok {
             flags |= 0x02;
+        }
+        if ucab_ok {
+            flags |= 0x10;
+        }
+        if io_ok {
+            flags |= 0x20;
         }
         let mut spr_ok = true;
         for page in 0..4u32 {

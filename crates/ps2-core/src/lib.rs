@@ -247,6 +247,27 @@ impl PartialEq for VuJitSlot {
 
 impl Eq for VuJitSlot {}
 
+/// Self-validating cache for `Machine::iop_next_event` (excluded from savestates).
+#[derive(Clone, Copy, Debug, Default)]
+struct CachedIopNext {
+    valid: bool,
+    iop_active: bool,
+    dreq_mask: u8,
+    iop_at: Cycle,
+    slice_cycles: Cycle,
+    raised: u32,
+    next_ev: Cycle,
+}
+
+impl PartialEq for CachedIopNext {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedIopNext {}
+
 /// The console: every hardware part, the master EE cycle, the one [`Deadline`]
 /// the EE loop compares with, and the slice rule for the other processors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -274,6 +295,8 @@ pub struct Machine {
     ee_jit: EeJitSlot,
     /// Lazily-initialized native VU0/VU1 SSE2 dynamic recompiler (excluded from savestates).
     vu_jits: VuJitSlot,
+    /// Self-validating cache for `iop_next_event()` (excluded from savestates).
+    iop_next_cache: CachedIopNext,
     /// The Emotion Engine's processor (R5900, COP0, COP1).
     pub ee: ps2_ee::Ee,
     /// The EE's bus: main RAM, scratchpad, DMAC, INTC, timers, BIOS ROM.
@@ -346,6 +369,7 @@ impl Default for Machine {
             cpu_mode: CpuMode::default(),
             ee_jit: EeJitSlot::default(),
             vu_jits: VuJitSlot::default(),
+            iop_next_cache: CachedIopNext::default(),
             ee: ps2_ee::Ee::default(),
             bus: ps2_bus::Bus::default(),
             vus: ps2_vu::Vus::default(),
@@ -372,6 +396,7 @@ state_struct!(
         cpu_mode,
         ee_jit,
         vu_jits,
+        iop_next_cache,
         ee,
         bus,
         vus,
@@ -2044,25 +2069,32 @@ impl EeBus for BusView<'_> {
     }
 
     fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle) {
-        self.signals_dirty = true;
-        self.catch_up_vu0_on_access(now);
+        if self.vus.vu0.running || !self.vus.vu0.is_completely_idle() {
+            self.catch_up_vu0_on_access(now);
+        }
         self.vus.vu0.lqc2(ft, value, now);
     }
 
     fn sqc2(&mut self, ft: u8, now: Cycle) -> [u32; 4] {
-        self.signals_dirty = true;
-        self.catch_up_vu0_on_access(now);
+        if self.vus.vu0.running || !self.vus.vu0.is_completely_idle() {
+            self.catch_up_vu0_on_access(now);
+        }
         self.vus.vu0.sqc2(ft, now)
     }
 
     #[inline]
     fn fast_ram(&self) -> Option<&[u8]> {
-        (!self.bus.any_dma_runnable()).then_some(self.bus.ram.as_slice())
+        (!self.bus.any_ram_writing_dma_runnable()).then_some(self.bus.ram.as_slice())
     }
 
     #[inline]
     fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
-        (!self.bus.any_dma_runnable()).then_some(self.bus.ram.as_mut_slice())
+        (!self.bus.any_ram_writing_dma_runnable()).then_some(self.bus.ram.as_mut_slice())
+    }
+
+    #[inline]
+    fn fast_scratchpad_mut(&mut self) -> Option<&mut [u8]> {
+        (!self.bus.any_spr_dma_runnable()).then_some(self.bus.scratchpad.as_mut_slice())
     }
 
     #[inline(always)]
@@ -2070,9 +2102,27 @@ impl EeBus for BusView<'_> {
         self.bus.dma_dirty_pages.has_any()
     }
 
+    #[inline(always)]
+    fn dirty_ram_summary(&self) -> [u64; 2] {
+        self.bus.dma_dirty_pages.summary()
+    }
+
+    #[inline]
+    fn clear_dirty_ram_pages(&mut self) {
+        self.bus.dma_dirty_pages.clear();
+    }
+
     #[inline]
     fn take_dirty_ram_pages(&mut self, out: &mut [u64; 128]) -> bool {
         self.bus.dma_dirty_pages.take_into(out)
+    }
+
+    #[inline(always)]
+    fn jit_signal_state(&self) -> (u8, Cycle) {
+        let bits = u8::from(self.bus.int0_asserted())
+            | (u8::from(self.bus.int1_asserted()) << 1)
+            | (u8::from(self.bus.cpcond0()) << 2);
+        (bits, self.deadline.at())
     }
 }
 
@@ -2107,6 +2157,7 @@ impl Machine {
             cpu_mode: CpuMode::default(),
             ee_jit: EeJitSlot::default(),
             vu_jits: VuJitSlot::default(),
+            iop_next_cache: CachedIopNext::default(),
             ee: ps2_ee::Ee::new(),
             bus,
             vus,
@@ -2571,6 +2622,7 @@ impl Machine {
             return Err(why.to_owned());
         }
         staged.frame_clock = FrameClock::at_cycle(staged.now, staged.video_standard());
+        staged.iop_next_cache = CachedIopNext::default();
         staged.refresh_deadline();
         staged.ee_jit = std::mem::take(&mut self.ee_jit);
         staged.ee_jit.invalidate_all();
@@ -2686,9 +2738,71 @@ impl Machine {
         let _ = self.frame_clock.take_iop_irqs();
     }
 
+    #[inline]
+    fn iop_dreq_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        if self.iop_channel_dreq(IopChannel::Cdvd) {
+            mask |= 1 << 0;
+        }
+        if self.iop_channel_dreq(IopChannel::Spu2Core0) {
+            mask |= 1 << 1;
+        }
+        if self.iop_channel_dreq(IopChannel::Spu2Core1) {
+            mask |= 1 << 2;
+        }
+        if self.iop_channel_dreq(IopChannel::Sif0) {
+            mask |= 1 << 3;
+        }
+        if self.iop_channel_dreq(IopChannel::Sif1) {
+            mask |= 1 << 4;
+        }
+        if self.iop_channel_dreq(IopChannel::Sio2In) {
+            mask |= 1 << 5;
+        }
+        if self.iop_channel_dreq(IopChannel::Sio2Out) {
+            mask |= 1 << 6;
+        }
+        if self.iop_channel_dreq(IopChannel::Sif2) {
+            mask |= 1 << 7;
+        }
+        mask
+    }
+
+    /// Cached version of [`Self::iop_next_event`] that avoids re-scanning all 6
+    /// IOP timers and 13 DMA channels on every EE/DMA/VIF/VU deadline refresh.
+    #[inline]
+    fn iop_next_event_cached(&mut self) -> Cycle {
+        if !self.iop_active {
+            return NEVER;
+        }
+        let dreq_mask = self.iop_dreq_mask();
+        let c = self.iop_next_cache;
+        if c.valid
+            && c.iop_active
+            && c.iop_at == self.iop.at
+            && c.slice_cycles == self.slice_cycles
+            && c.raised == self.iop.raised
+            && c.dreq_mask == dreq_mask
+        {
+            return c.next_ev;
+        }
+        let next_ev = self.iop_next_event();
+        self.iop_next_cache = CachedIopNext {
+            valid: true,
+            iop_active: true,
+            dreq_mask,
+            iop_at: self.iop.at,
+            slice_cycles: self.slice_cycles,
+            raised: self.iop.raised,
+            next_ev,
+        };
+        next_ev
+    }
+
     /// Recomputes [`Machine::deadline`] as the earliest next event across all
     /// timed parts and active sliced processors.
     pub fn refresh_deadline(&mut self) {
+        let iop_next = self.iop_next_event_cached();
         self.deadline.clear();
         self.deadline.earlier(self.frame_clock.next_event());
         self.deadline.earlier(self.bus.next_event());
@@ -2700,7 +2814,7 @@ impl Machine {
         self.deadline.earlier(self.gs.next_event());
         self.deadline.earlier(self.ipu.next_event());
         self.deadline.earlier(self.sif.next_event());
-        self.deadline.earlier(self.iop_next_event());
+        self.deadline.earlier(iop_next);
         self.deadline.earlier(self.spu2.next_event());
         self.deadline.earlier(self.cdvd.next_event());
         self.deadline.earlier(self.sio2.next_event());
@@ -2731,6 +2845,9 @@ impl Machine {
                     sif: &mut self.sif,
                 };
                 self.bus.catch_up_with_peers(now, &mut internal);
+            }
+            if force_all {
+                self.bus.sync_all_timers(now);
             }
         }
 
@@ -2829,7 +2946,7 @@ impl Machine {
             | self.sio2.take_irqs().take();
 
         // 10. IOP (sliced at 8:1 EE-to-IOP ratio, with SIF/CDVD/SPU2/SIO2/ROM attached)
-        if force_all || self.iop_next_event() <= now {
+        if force_all || self.iop_next_event_cached() <= now {
             let mut periph = MachineIopPeripherals {
                 rom: &self.bus.rom,
                 sif: &mut self.sif,
@@ -2840,6 +2957,7 @@ impl Machine {
                 on_read: on_iop_read,
             };
             self.iop.catch_up_with(now, &mut periph);
+            self.iop_next_cache.valid = false;
         }
 
         // Forward any IOP IRQs raised during IOP peripheral accesses.
