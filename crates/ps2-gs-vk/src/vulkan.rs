@@ -1026,6 +1026,53 @@ impl VkContext {
         }
     }
 
+    /// Frees a descriptor set back to `desc_pool`.
+    pub fn free_descriptor_set(&self, set: vk::DescriptorSet) {
+        if set == vk::DescriptorSet::null() {
+            return;
+        }
+        let sets = [set];
+        // SAFETY: `desc_pool` was created with `FREE_DESCRIPTOR_SET` and caller ensures GPU idle.
+        let _ = unsafe { self.device.free_descriptor_sets(self.desc_pool, &sets) };
+    }
+
+    /// Copies a tightly packed linear `D32_SFLOAT` buffer into a depth image.
+    pub fn cmd_copy_buffer_to_depth_image(
+        &self,
+        src: &Buffer,
+        dst: &mut Image2D,
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.cmd_transition_image(dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let region = [vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: width,
+            buffer_image_height: height,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: vk::Extent3D { width, height, depth: 1 },
+        }];
+        // SAFETY: `src` holds at least `width * height * 4` bytes and `dst` is in `TRANSFER_DST_OPTIMAL`.
+        unsafe {
+            self.device.cmd_copy_buffer_to_image(
+                self.cmd_buf,
+                src.handle,
+                dst.handle,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &region,
+            );
+        }
+    }
+
     /// Records a buffer-to-buffer copy of `size` bytes.
     pub fn cmd_copy_buffer(&self, src: &Buffer, dst: &Buffer, size: u64) {
         if size == 0 {

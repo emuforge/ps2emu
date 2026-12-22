@@ -80,26 +80,28 @@ const uint COL_32[16] = uint[16](
 
 uint read_vram_pixel(uint base_blocks, uint bw_blocks, uint psm, uint x, uint y) {
     uint bw_b = max(bw_blocks, 1u);
-    if (psm == 0x00u || psm == 0x01u || psm == 0x1Bu || psm == 0x24u || psm == 0x2Cu) {
+    if (psm == 0x00u || psm == 0x01u || psm == 0x1Bu || psm == 0x24u || psm == 0x2Cu || psm == 0x30u || psm == 0x31u) {
         uint page = (y >> 5u) * bw_b + (x >> 6u);
         uint bx = (x & 63u) >> 3u;
         uint by = (y & 31u) >> 3u;
         uint blk = BLOCK_32[(by << 3u) | bx];
+        if (psm == 0x30u || psm == 0x31u) blk ^= 24u;
         uint lx = x & 7u;
         uint ly = y & 7u;
         uint wib = ((ly >> 1u) << 4u) | COL_32[((ly & 1u) << 3u) | lx];
         uint word = ((base_blocks << 6u) + (page << 11u) + (blk << 6u) + wib) & 0xFFFFFu;
         uint val = vram[word];
-        if (psm == 0x00u) return val;
-        if (psm == 0x01u) return val & 0x00FFFFFFu;
+        if (psm == 0x00u || psm == 0x30u) return val;
+        if (psm == 0x01u || psm == 0x31u) return val & 0x00FFFFFFu;
         if (psm == 0x1Bu) return (val >> 24u) & 0xFFu;
         if (psm == 0x24u) return (val >> 24u) & 0x0Fu;
         return (val >> 28u) & 0x0Fu;
-    } else if (psm == 0x02u || psm == 0x0Au) {
+    } else if (psm == 0x02u || psm == 0x0Au || psm == 0x32u || psm == 0x3Au) {
         uint page = (y >> 6u) * bw_b + (x >> 6u);
         uint bx = (x & 63u) >> 4u;
         uint by = (y & 63u) >> 3u;
-        uint blk = (psm == 0x02u) ? BLOCK_16[(by << 2u) | bx] : BLOCK_16S[(by << 2u) | bx];
+        uint blk = (psm == 0x02u || psm == 0x32u) ? BLOCK_16[(by << 2u) | bx] : BLOCK_16S[(by << 2u) | bx];
+        if (psm == 0x32u || psm == 0x3Au) blk ^= 24u;
         uint lx = x & 15u;
         uint ly = y & 7u;
         uint wib = ((ly >> 1u) << 4u) | COL_32[((ly & 1u) << 3u) | (lx & 7u)];
@@ -149,9 +151,9 @@ uint clamp_coord(int c, uint size, uint mode, uint cmin, uint cmax) {
     } else if (mode == 1u) {
         return uint(clamp(c, 0, int(mask)));
     } else if (mode == 2u) {
-        return uint(clamp(c, int(cmin), int(cmax))) & mask;
+        return uint(max(clamp(c, int(cmin), int(cmax)), 0));
     } else {
-        return ((uint(c) & cmin) | cmax) & mask;
+        return (uint(c) & cmin) | cmax;
     }
 }
 
@@ -162,14 +164,14 @@ vec4 fetch_texel(DrawMeta m, uint x, uint y) {
     uint raw = read_vram_pixel(tbp0, tbw, tpsm, x, y);
 
     uint rgba;
-    if (tpsm == 0x00u) {
+    if (tpsm == 0x00u || tpsm == 0x30u) {
         rgba = raw;
-    } else if (tpsm == 0x01u) {
+    } else if (tpsm == 0x01u || tpsm == 0x31u) {
         uint ta0 = m.texa_atest & 0xFFu;
         bool aem = ((m.texa_atest >> 16u) & 1u) != 0u;
         uint a = (aem && raw == 0u) ? 0u : ta0;
         rgba = raw | (a << 24u);
-    } else if (tpsm == 0x02u || tpsm == 0x0Au) {
+    } else if (tpsm == 0x02u || tpsm == 0x0Au || tpsm == 0x32u || tpsm == 0x3Au) {
         uint r = (raw & 0x1Fu) << 3u;
         uint g = ((raw >> 5u) & 0x1Fu) << 3u;
         uint b = ((raw >> 10u) & 0x1Fu) << 3u;
