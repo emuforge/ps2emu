@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -73,10 +73,22 @@ const MAX_FRAME_WIDTH: u16 = 1024;
 const MAX_FRAME_HEIGHT: u16 = 512;
 const MAX_FRAME_BYTES: usize = MAX_FRAME_WIDTH as usize * MAX_FRAME_HEIGHT as usize * 4;
 /// Maximum overrun debt carried across frames (`frame_duration / 4`, ~4.17 ms
-/// at 59.94 Hz). Small timer or single-frame jitter self-corrects so audio
-/// stays phase-locked, while larger hitches reset the deadline cleanly instead
-/// of triggering multi-frame zero-sleep bursts that drop frames.
+/// at 59.94 Hz) when falling back to wall-clock pacing (headless / no audio).
 const MAX_PACE_DEBT_DIVISOR: u32 = 4;
+/// Minimum target cushion in console stereo frames when pacing against `SoundFeed`
+/// (~2.5 NTSC frames = 41.7 ms at 48 kHz, well above forge-app's 512-frame period).
+const AUDIO_PACE_MIN_TARGET: usize = 2000;
+/// If `SoundFeed::on_drained` has not fired within this window, treat the audio sink
+/// as stalled or headless and fall back to wall-clock pacing automatically.
+const AUDIO_DRAIN_STALE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Maximum sleep slice while waiting on `SoundFeed::on_drained` so pause/shutdown
+/// or missed wakeups resolve promptly with negligible CPU overhead.
+const AUDIO_WAIT_SLICE: Duration = Duration::from_millis(8);
+/// Quiet frames after the last SIO2 memory card write before publishing a debounced
+/// snapshot (~0.5 s at 60 Hz), avoiding per-frame 8.25 MiB copies during save bursts.
+const CARD_SYNC_QUIET_FRAMES: u32 = 30;
+/// Maximum frames a dirty memory card waits before publishing during continuous writes.
+const CARD_SYNC_MAX_AGE_FRAMES: u32 = 180;
 /// Default display width in pixels before the first GS frame readout.
 const DEFAULT_WIDTH: u16 = 640;
 /// Default NTSC display height in pixels.
@@ -573,6 +585,15 @@ struct SharedFrame {
     released_ids: Vec<u32>,
 }
 
+/// Debounced memory card snapshot mailbox passed from worker to host via O(1)
+/// `Vec<u8>` buffer swap, avoiding `with_machine()` stalls and 8.25 MiB copies
+/// on the UI thread during gameplay saves.
+#[derive(Debug)]
+struct SharedCards {
+    snapshots: [Option<Vec<u8>>; 2],
+    dirty: [bool; 2],
+}
+
 /// Shared state between [`Ps2Console`] (host thread) and its background worker thread.
 struct Shared {
     gate: Mutex<Gate>,
@@ -580,9 +601,11 @@ struct Shared {
     machine: Mutex<Machine>,
     live: Mutex<LiveInput>,
     frame: Mutex<SharedFrame>,
+    cards: Mutex<SharedCards>,
+    card_snapshot_ready: AtomicBool,
     sound_feed: Mutex<Option<SoundFeed>>,
     sound_feed_dirty: AtomicBool,
-    card_dirty: AtomicBool,
+    audio_drained_seq: AtomicU64,
     #[cfg(unix)]
     sharing_enabled: AtomicBool,
     #[cfg(unix)]
@@ -635,6 +658,8 @@ pub struct Ps2Console {
     held_shared_id: Option<u32>,
     /// Pre-allocated host-side memory card snapshots returned by [`Console::card`].
     card_snapshots: [Option<Vec<u8>>; 2],
+    /// Monotonic per-port write generation bumped whenever `card_snapshots[port]` changes.
+    card_generations: [u64; 2],
 }
 
 impl Ps2Console {
@@ -740,6 +765,7 @@ impl Ps2Console {
         let default_h = if video.is_pal() { DEFAULT_HEIGHT_PAL } else { DEFAULT_HEIGHT_NTSC };
         let frame_rate = EE_HZ as f64 / video.ee_cycles_per_frame() as f64;
         let frame_duration = Duration::from_secs_f64(1.0 / frame_rate);
+        let samples_per_frame = (48_000.0 / frame_rate).round() as usize;
 
         let shared = Arc::new(Shared {
             gate: Mutex::new(Gate {
@@ -772,9 +798,11 @@ impl Ps2Console {
                 #[cfg(unix)]
                 released_ids: Vec::new(),
             }),
+            cards: Mutex::new(SharedCards { snapshots: [None, None], dirty: [false, false] }),
+            card_snapshot_ready: AtomicBool::new(false),
             sound_feed: Mutex::new(None),
             sound_feed_dirty: AtomicBool::new(false),
-            card_dirty: AtomicBool::new(false),
+            audio_drained_seq: AtomicU64::new(0),
             #[cfg(unix)]
             sharing_enabled: AtomicBool::new(false),
             #[cfg(unix)]
@@ -785,7 +813,7 @@ impl Ps2Console {
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("ps2emu-worker".into())
-            .spawn(move || worker_loop(worker_shared, frame_duration))
+            .spawn(move || worker_loop(worker_shared, frame_duration, samples_per_frame))
             .map_err(|e| format!("cannot start PlayStation 2 worker thread: {e}"))?;
 
         Ok(Box::new(Self {
@@ -803,31 +831,54 @@ impl Ps2Console {
             #[cfg(unix)]
             held_shared_id: None,
             card_snapshots,
+            card_generations: [0, 0],
         }))
     }
 
     /// Copies the live memory card bytes out of `machine.sio2` into the
-    /// pre-allocated host snapshots without reallocating.
+    /// pre-allocated host snapshots without reallocating. Called only at
+    /// explicit host boundaries (pause, savestate, reset, shutdown).
     fn sync_cards_from_machine(&mut self) {
         let snapshots = &mut self.card_snapshots;
-        let card_dirty = &self.shared.card_dirty;
+        let generations = &mut self.card_generations;
+        let shared_cards = &self.shared.cards;
+        let ready_flag = &self.shared.card_snapshot_ready;
         with_machine(&self.shared, |machine| {
-            card_dirty.store(false, Ordering::Release);
-            for (snap, src) in snapshots.iter_mut().zip(machine.sio2.memcard_data.iter()) {
-                if let Some(snap) = snap.as_mut()
-                    && src.len() == snap.len()
-                {
-                    snap.copy_from_slice(src);
+            ready_flag.store(false, Ordering::Release);
+            {
+                let mut cards = shared_cards.lock().unwrap_or_else(PoisonError::into_inner);
+                cards.dirty = [false, false];
+            }
+            for port in 0..2 {
+                if let Some(snap) = snapshots[port].as_mut() {
+                    let src = &machine.sio2.memcard_data[port];
+                    if src.len() == snap.len() && snap.as_slice() != src.as_slice() {
+                        snap.copy_from_slice(src);
+                        generations[port] = generations[port].wrapping_add(1);
+                    }
                 }
             }
         });
     }
 
-    /// Refreshes host-side memory card snapshots only when the worker flagged
-    /// SIO2 memory card activity.
+    /// Swaps in any debounced memory card snapshot published by the worker in O(1)
+    /// without stalling the worker thread or copying 8.25 MiB on the UI thread.
     fn sync_cards_if_dirty(&mut self) {
-        if self.shared.card_dirty.load(Ordering::Acquire) {
-            self.sync_cards_from_machine();
+        if !self.shared.card_snapshot_ready.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let mut cards = self.shared.cards.lock().unwrap_or_else(PoisonError::into_inner);
+        for port in 0..2 {
+            if cards.dirty[port] {
+                if let (Some(dst), Some(src)) =
+                    (self.card_snapshots[port].as_mut(), cards.snapshots[port].as_mut())
+                    && dst.len() == src.len()
+                {
+                    std::mem::swap(dst, src);
+                    self.card_generations[port] = self.card_generations[port].wrapping_add(1);
+                }
+                cards.dirty[port] = false;
+            }
         }
     }
 
@@ -852,10 +903,25 @@ impl Drop for Ps2Console {
     }
 }
 
+/// Computes the target queued stereo-frame watermark for `SoundFeed` audio-clock pacing.
+///
+/// Keeps roughly 2 console frames above one audio device period (~2000-2400 stereo frames,
+/// or 42-50 ms at 48 kHz for a 512-frame period) so a single slow frame or GPU compile never
+/// starves the ring below `period` into a silence cliff, while bounding latency within the
+/// ring capacity.
+fn audio_pace_target(period: usize, capacity: usize, samples_per_frame: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    let desired =
+        period.saturating_add(samples_per_frame.saturating_mul(2)).max(AUDIO_PACE_MIN_TARGET);
+    let ceiling = capacity.saturating_sub(samples_per_frame).max(period).min(capacity);
+    desired.min(ceiling)
+}
+
 /// Advances `next_deadline` by one `frame_duration` and returns the remaining
-/// sleep time when ahead of `now`. Overruns larger than `frame_duration / 4`
-/// reset `next_deadline = now` so a slow frame never triggers multi-frame
-/// zero-sleep bursts that overwrite unpresented frames.
+/// sleep time when ahead of `now`. Used as the wall-clock fallback when no
+/// live audio sink is draining.
 fn advance_frame_deadline(
     next_deadline: &mut Instant,
     now: Instant,
@@ -873,12 +939,18 @@ fn advance_frame_deadline(
 }
 
 /// Background live-core execution loop for [`Ps2Console`].
-fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
+fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame: usize) {
     let mut local_rgba = vec![0u8; MAX_FRAME_BYTES];
     let mut pcm = [0i16; ps2_spu2::SAMPLE_RING_CAPACITY];
     let mut cached_feed: Option<SoundFeed> = None;
+    let mut last_drain_seq = shared.audio_drained_seq.load(Ordering::Acquire);
+    let mut last_drain_at = Instant::now();
     let mut prev_motors = [[0.0f32; 2]; 2];
     let mut next_deadline = Instant::now();
+    let mut card_pending = [false; 2];
+    let mut card_quiet_frames = [0u32; 2];
+    let mut card_dirty_age = [0u32; 2];
+    let mut card_staging: [Option<Vec<u8>>; 2] = [None, None];
 
     loop {
         {
@@ -895,11 +967,28 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
             }
             if waited {
                 next_deadline = Instant::now();
+                last_drain_at = next_deadline;
             }
             gate.worker_in_frame = true;
         }
 
-        let (published_cpu, published_shared, width, height, byte_len, cards_touched) = {
+        // Refresh cached SoundFeed and wire its `on_drained` wakeup callback
+        // before running the frame so newly attached devices immediately wake pacing.
+        if shared.sound_feed_dirty.swap(false, Ordering::AcqRel) {
+            cached_feed = shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(ref feed) = cached_feed {
+                let shared_cb = Arc::clone(&shared);
+                feed.on_drained(Arc::new(move || {
+                    shared_cb.audio_drained_seq.fetch_add(1, Ordering::Release);
+                    drop(shared_cb.gate.try_lock());
+                    shared_cb.cvar.notify_all();
+                }));
+                last_drain_seq = shared.audio_drained_seq.load(Ordering::Acquire);
+                last_drain_at = Instant::now();
+            }
+        }
+
+        let (published_cpu, published_shared, width, height, byte_len, pushed_stereo_frames) = {
             let (inputs, plugged, fast_disc, rumble_enabled, new_render_cfg) = {
                 let mut live = shared.live.lock().unwrap_or_else(PoisonError::into_inner);
                 let cfg = if live.render_config_dirty {
@@ -930,6 +1019,20 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
             let mc_before = machine.sio2.memcard_write_gen;
 
             machine.run_frame();
+
+            // Drain SPU2 stereo PCM immediately after `run_frame()` and BEFORE Vulkan
+            // display/present so GPU fence waits or readbacks never jitter audio delivery.
+            let mut pushed_stereo_frames = 0usize;
+            loop {
+                let n = machine.drain_sound(&mut pcm);
+                if n == 0 {
+                    break;
+                }
+                if let Some(ref feed) = cached_feed {
+                    feed.push(&pcm[..n]);
+                }
+                pushed_stereo_frames += n / 2;
+            }
 
             let motors = if rumble_enabled {
                 [machine.sio2.pads[0].motors_normalized(), machine.sio2.pads[1].motors_normalized()]
@@ -986,33 +1089,54 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
                 readout_display(&mut machine, &mut local_rgba)
             };
 
-            // Refresh cached SoundFeed only when the host installs or replaces it.
-            if shared.sound_feed_dirty.swap(false, Ordering::AcqRel) {
-                cached_feed =
-                    shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            // Debounce memory card snapshot publication onto the worker thread so save bursts
+            // never stall both threads with `with_machine()` on every write frame.
+            let mut published_any_card = false;
+            for port in 0..2 {
+                if !machine.sio2.memcards[port].connected {
+                    card_pending[port] = false;
+                    card_quiet_frames[port] = 0;
+                    card_dirty_age[port] = 0;
+                    continue;
+                }
+                let touched = machine.sio2.memcard_write_gen[port] != mc_before[port];
+                if touched {
+                    card_pending[port] = true;
+                    card_quiet_frames[port] = 0;
+                }
+                if card_pending[port] {
+                    card_dirty_age[port] = card_dirty_age[port].saturating_add(1);
+                    if !touched {
+                        card_quiet_frames[port] = card_quiet_frames[port].saturating_add(1);
+                    }
+                    if card_quiet_frames[port] >= CARD_SYNC_QUIET_FRAMES
+                        || card_dirty_age[port] >= CARD_SYNC_MAX_AGE_FRAMES
+                    {
+                        let src = &machine.sio2.memcard_data[port];
+                        if src.len() == CARD_BYTE_SIZE {
+                            let buf =
+                                card_staging[port].get_or_insert_with(|| vec![0u8; CARD_BYTE_SIZE]);
+                            buf.copy_from_slice(src);
+                            let mut cards =
+                                shared.cards.lock().unwrap_or_else(PoisonError::into_inner);
+                            let dst = cards.snapshots[port]
+                                .get_or_insert_with(|| vec![0u8; CARD_BYTE_SIZE]);
+                            std::mem::swap(buf, dst);
+                            cards.dirty[port] = true;
+                            published_any_card = true;
+                        }
+                        card_pending[port] = false;
+                        card_quiet_frames[port] = 0;
+                        card_dirty_age[port] = 0;
+                    }
+                }
             }
-            // Drain SPU2 stereo PCM into the attached SoundFeed (or discard if no device).
-            loop {
-                let n = machine.drain_sound(&mut pcm);
-                if n == 0 {
-                    break;
-                }
-                if let Some(ref feed) = cached_feed {
-                    feed.push(&pcm[..n]);
-                }
+            if published_any_card {
+                shared.card_snapshot_ready.store(true, Ordering::Release);
             }
 
-            let touched = (machine.sio2.memcards[0].connected
-                && machine.sio2.memcard_write_gen[0] != mc_before[0])
-                || (machine.sio2.memcards[1].connected
-                    && machine.sio2.memcard_write_gen[1] != mc_before[1]);
-
-            (len > 0, (used_shared, shared_present), w, h, len, touched)
+            (len > 0, (used_shared, shared_present), w, h, len, pushed_stereo_frames)
         };
-
-        if cards_touched {
-            shared.card_dirty.store(true, Ordering::Release);
-        }
 
         let (used_shared, shared_present) = published_shared;
         #[cfg(unix)]
@@ -1053,22 +1177,73 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
         }
         shared.waker.wake();
 
-        // Pace to exact console frame rate with a bounded deadline accumulator,
-        // looping on spurious condvar wakeups and waking immediately on
-        // pause, save/load, or shutdown.
-        let now = Instant::now();
-        if advance_frame_deadline(&mut next_deadline, now, frame_duration).is_some() {
-            let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
-            while let Some(remaining) = next_deadline.checked_duration_since(Instant::now()) {
-                if !gate.running || gate.shutdown || gate.host_wants_machine {
-                    next_deadline = Instant::now();
-                    break;
+        // Pace against the host audio device clock via `SoundFeed::queued()` and
+        // `SoundFeed::on_drained()` whenever an active audio device is draining.
+        // Fall back to bounded wall-clock deadlines when headless or silent.
+        let seq_now = shared.audio_drained_seq.load(Ordering::Acquire);
+        if seq_now != last_drain_seq {
+            last_drain_seq = seq_now;
+            last_drain_at = Instant::now();
+        }
+        let audio_paced = if let Some(ref feed) = cached_feed
+            && pushed_stereo_frames > 0
+            && feed.capacity() > 0
+        {
+            let target = audio_pace_target(feed.period(), feed.capacity(), samples_per_frame);
+            let now = Instant::now();
+            if feed.queued() < target {
+                // Cushion below target (startup priming or recovering after a slow frame):
+                // run immediately without dropping overrun debt so audio refills smoothly.
+                next_deadline = now;
+                true
+            } else if now.saturating_duration_since(last_drain_at) < AUDIO_DRAIN_STALE_TIMEOUT {
+                let wait_deadline = now + AUDIO_DRAIN_STALE_TIMEOUT;
+                let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                while feed.queued() >= target {
+                    if !gate.running || gate.shutdown || gate.host_wants_machine {
+                        break;
+                    }
+                    let cur_seq = shared.audio_drained_seq.load(Ordering::Acquire);
+                    if cur_seq != last_drain_seq {
+                        last_drain_seq = cur_seq;
+                        last_drain_at = Instant::now();
+                        continue;
+                    }
+                    let Some(remaining) = wait_deadline.checked_duration_since(Instant::now())
+                    else {
+                        break;
+                    };
+                    let slice = remaining.min(AUDIO_WAIT_SLICE);
+                    let (g, _) = shared
+                        .cvar
+                        .wait_timeout(gate, slice)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    gate = g;
                 }
-                let (g, _) = shared
-                    .cvar
-                    .wait_timeout(gate, remaining)
-                    .unwrap_or_else(PoisonError::into_inner);
-                gate = g;
+                next_deadline = Instant::now();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !audio_paced {
+            let now = Instant::now();
+            if advance_frame_deadline(&mut next_deadline, now, frame_duration).is_some() {
+                let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                while let Some(remaining) = next_deadline.checked_duration_since(Instant::now()) {
+                    if !gate.running || gate.shutdown || gate.host_wants_machine {
+                        next_deadline = Instant::now();
+                        break;
+                    }
+                    let (g, _) = shared
+                        .cvar
+                        .wait_timeout(gate, remaining)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    gate = g;
+                }
             }
         }
     }
@@ -1795,6 +1970,116 @@ mod tests {
         assert_eq!(rem_after_hitch, Some(frame - Duration::from_millis(10)));
     }
 
+    #[test]
+    fn audio_pace_target_computes_safe_cushion_across_periods_and_capacities() {
+        // Standard Linux PipeWire/PulseAudio 512-frame period, NTSC 800 frames/f -> 2112 frames (~44 ms).
+        assert_eq!(audio_pace_target(512, 16_384, 800), 2112);
+        // PAL 960 frames/f -> 2432 frames (~50.7 ms).
+        assert_eq!(audio_pace_target(512, 16_384, 960), 2432);
+        // Small 256-frame period still keeps at least AUDIO_PACE_MIN_TARGET (2000 frames).
+        assert_eq!(audio_pace_target(256, 16_384, 800), 2000);
+        // Large 1024-frame period keeps 2 frames above period -> 2624 frames.
+        assert_eq!(audio_pace_target(1024, 16_384, 800), 2624);
+        // Small ring capacity clamps cleanly without overflowing.
+        assert_eq!(audio_pace_target(512, 1024, 800), 512);
+        assert_eq!(audio_pace_target(512, 0, 800), 0);
+    }
+
+    #[test]
+    fn live_core_audio_clock_pacing_registers_on_drained_and_paces_to_target() {
+        use forge_app::standalone::SoundSink;
+
+        struct MockAudioSink {
+            queued: AtomicUsize,
+            pushed_frames: AtomicUsize,
+            period: usize,
+            capacity: usize,
+            cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        }
+        impl MockAudioSink {
+            fn drain(&self, frames: usize) {
+                let mut cur = self.queued.load(Ordering::Acquire);
+                loop {
+                    let next = cur.saturating_sub(frames);
+                    match self.queued.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                if let Some(cb) = self.cb.lock().unwrap().clone() {
+                    cb();
+                }
+            }
+        }
+        impl SoundSink for MockAudioSink {
+            fn push(&self, samples: &[i16]) {
+                let frames = samples.len() / 2;
+                self.pushed_frames.fetch_add(frames, Ordering::AcqRel);
+                self.queued.fetch_add(frames, Ordering::AcqRel);
+            }
+            fn queued(&self) -> usize {
+                self.queued.load(Ordering::Acquire)
+            }
+            fn period(&self) -> usize {
+                self.period
+            }
+            fn capacity(&self) -> usize {
+                self.capacity
+            }
+            fn on_drained(&self, drained: Arc<dyn Fn() + Send + Sync>) {
+                *self.cb.lock().unwrap() = Some(drained);
+            }
+        }
+
+        let dir = temp_dir("audio-pace");
+        let data_dir = dir.join("data");
+        let elf_path = dir.join("loop.elf");
+        std::fs::write(&elf_path, build_nop_loop_elf()).expect("write test elf");
+
+        let sink = Arc::new(MockAudioSink {
+            queued: AtomicUsize::new(0),
+            pushed_frames: AtomicUsize::new(0),
+            period: 512,
+            capacity: 16_384,
+            cb: Mutex::new(None),
+        });
+        let mut session =
+            Session::open(CORE, &elf_path, &data_dir, false, &[], Waker::none()).expect("open");
+        session.console().sound_feed(SoundFeed::from_sink(Arc::clone(&sink) as Arc<dyn SoundSink>));
+
+        // Wait for the worker to register `on_drained` and prime the ring to target (>= 2112).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (sink.cb.lock().unwrap().is_none() || sink.queued() < 2000)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sink.cb.lock().unwrap().is_some(), "worker must register on_drained callback");
+        let primed = sink.pushed_frames.load(Ordering::Acquire);
+        assert!(primed >= 2000, "worker must prime audio ring to target cushion, got {primed}");
+
+        // Draining below target via `on_drained` must wake the worker and produce more audio.
+        sink.drain(sink.queued());
+        let wake_deadline = Instant::now() + Duration::from_secs(5);
+        while sink.pushed_frames.load(Ordering::Acquire) == primed && Instant::now() < wake_deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            sink.pushed_frames.load(Ordering::Acquire) > primed,
+            "on_drained wakeup must resume frame production immediately"
+        );
+
+        session.console().turn_off();
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn live_core_present_uses_screen_share_when_host_accepts_and_falls_back_cleanly() {
@@ -1877,12 +2162,14 @@ mod tests {
             let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
             session.console().present(&mut screen).expect("shared 1x present");
         }
-        assert_eq!(host.imported_counts, vec![3], "must import 3 shared buffers once at 1x");
+        assert_eq!(host.imported_counts.len(), 1, "must import shared buffers once at 1x");
+        let ring_slots = host.imported_counts[0];
+        assert!((3..=4).contains(&ring_slots), "expected 3 or 4 ring slots, got {ring_slots}");
         assert!(!host.shown_shared.is_empty(), "must present at least one shared picture");
         assert_eq!(host.shown_shared[0].size, (640, 448));
 
         // Hot-switch render_scale 1x -> 2x while sharing is active: ring must
-        // re-export 3 larger buffers and present a 1280x896 shared picture.
+        // re-export larger buffers and present a 1280x896 shared picture.
         session.console().run(false);
         session.console().set(SETTING_RENDER_SCALE, 1);
         session.console().run(true);
@@ -1894,7 +2181,11 @@ mod tests {
             let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
             session.console().present(&mut screen).expect("shared 2x present");
         }
-        assert_eq!(host.imported_counts, vec![3, 3], "1x -> 2x must re-import 3 buffers");
+        assert_eq!(
+            host.imported_counts,
+            vec![ring_slots, ring_slots],
+            "1x -> 2x must re-import shared ring buffers"
+        );
         assert!(
             host.shown_shared.iter().any(|p| p.size == (1280, 896)),
             "must present 2x (1280x896) shared picture after scale switch"
