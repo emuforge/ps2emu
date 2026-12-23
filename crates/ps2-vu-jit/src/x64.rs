@@ -102,11 +102,11 @@ pub struct Asm {
     fixups: Vec<Fixup>,
     /// Whether this CPU has SSE4.1. Code gives the same results with and without it.
     pub sse41: bool,
-    /// Whether this CPU has AVX, likewise.
-    pub avx: bool,
+    /// Whether this CPU has AVX2, likewise.
+    pub avx2: bool,
 }
 
-/// AVX operations on four lanes, with an operand and a result of their own.
+/// AVX and AVX2 operations on four lanes, with an operand and a result of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum V {
     And,
@@ -123,6 +123,10 @@ pub enum V {
     SubI,
     MaxI,
     MinI,
+    /// `a - b`, or 0 below it, of unsigned words.
+    SubSatW,
+    /// Shifts each lane of `a` by its own count, 32 and more giving 0.
+    Shl,
     /// Sets `ZF` when `a & b` has no sign bit. `dst` is not used and has to be `Xmm0`.
     TestSigns,
 }
@@ -143,6 +147,8 @@ impl V {
             Self::SubI => (1, 1, 0xFA),
             Self::MaxI => (1, 2, 0x3D),
             Self::MinI => (1, 2, 0x39),
+            Self::SubSatW => (1, 1, 0xD9),
+            Self::Shl => (1, 2, 0x47),
             Self::TestSigns => (1, 2, 0x0E),
         }
     }
@@ -156,7 +162,7 @@ impl Asm {
             labels: Vec::with_capacity(64),
             fixups: Vec::with_capacity(64),
             sse41: std::arch::is_x86_feature_detected!("sse4.1"),
-            avx: std::arch::is_x86_feature_detected!("avx"),
+            avx2: std::arch::is_x86_feature_detected!("avx2"),
         }
     }
 
@@ -862,7 +868,7 @@ impl Asm {
         }
     }
 
-    /// Any lanes of `src`. Needs [`Self::avx`].
+    /// Any lanes of `src`. Needs [`Self::avx2`].
     pub fn vpermilps_xxi(&mut self, dst: Xmm, src: Xmm, imm8: u8) {
         self.vex((1, 3), dst.hi(), 0, src.hi());
         self.emit(0x04);
@@ -870,7 +876,7 @@ impl Asm {
         self.emit(imm8);
     }
 
-    /// `dst = x op y`. Needs [`Self::avx`].
+    /// `dst = x op y`. Needs [`Self::avx2`].
     pub fn v_xxx(&mut self, op: V, dst: Xmm, x: Xmm, y: Xmm) {
         let (pp, map, code) = op.code();
         let (reg, v) = if op == V::TestSigns { (x, 0) } else { (dst, x.hi() << 3 | x.lo()) };
@@ -879,7 +885,7 @@ impl Asm {
         self.modrm_reg(reg.lo(), y.lo());
     }
 
-    /// `dst = x op [base + disp]`. Needs [`Self::avx`].
+    /// `dst = x op [base + disp]`. Needs [`Self::avx2`].
     pub fn v_xxm(&mut self, op: V, dst: Xmm, x: Xmm, base: Reg, disp: i32) {
         let (pp, map, code) = op.code();
         let (reg, v) = if op == V::TestSigns { (x, 0) } else { (dst, x.hi() << 3 | x.lo()) };
