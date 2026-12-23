@@ -195,7 +195,6 @@ fn parse_hex_u32(text: &str) -> Result<u32, String> {
     u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex address `{text}`"))
 }
 
-/// Parses a decimal or `0x`-prefixed hex `usize`.
 /// `ADDR:VALUE`, both hexadecimal, for a word of EE main RAM.
 fn parse_word(text: &str) -> Result<(u32, u32), String> {
     let (addr, value) = text
@@ -213,6 +212,7 @@ fn word_is(ram: &[u8], (addr, value): (u32, u32)) -> bool {
     ram[at..at + 4] == value.to_le_bytes()
 }
 
+/// Parses a decimal or `0x`-prefixed hex `usize`.
 fn parse_usize(text: &str) -> Result<usize, String> {
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         usize::from_str_radix(hex, 16).map_err(|_| format!("invalid length `{text}`"))
