@@ -108,7 +108,7 @@ pub const DEFAULT_SIDELOAD_SP: u32 = elf::EE_RAM_LEN as u32;
 /// The savestate section's tag for what the core itself keeps.
 pub const SECTION: [u8; 4] = *b"PS2 ";
 /// The savestate section's version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Default slice length in EE cycles for the other processors (IOP, VU0 and
 /// VU1 in micro mode).
@@ -3786,8 +3786,11 @@ impl Machine {
 
     /// Saves or loads the core's own section (`PS2 `).
     pub fn state_section(&mut self, io: &mut StateIo) {
-        io.section(SECTION, VERSION, |io, _version| {
+        io.section(SECTION, VERSION, |io, version| {
             io.io(self);
+            if version >= 2 {
+                self.gfx.state(io);
+            }
             if io.loading() && io.failed().is_none() && self.slice_cycles == 0 {
                 io.fail("PS2 slice_cycles must be non-zero");
             }
@@ -3856,8 +3859,7 @@ impl Machine {
         staged.vu_jits = std::mem::take(&mut self.vu_jits);
         staged.vu_jits.invalidate_all();
         staged.iop_jit = std::mem::take(&mut self.iop_jit);
-        self.gfx.forget();
-        staged.gfx = std::mem::take(&mut self.gfx);
+        staged.gfx.adopt_worker(&mut self.gfx);
         staged.iop_jit.invalidate_all();
         staged.bus.dma_dirty_pages.clear();
         // Preserve any attached hardware GS backend (e.g. Vulkan) across state
@@ -5261,7 +5263,7 @@ mod tests {
     fn the_saved_layout_of_the_core_is_pinned() {
         let mut io = StateIo::probe();
         Machine::default().state_section(&mut io);
-        assert_eq!(io.shape(), "PS2 v1{8,8,1,1,1,}");
+        assert_eq!(io.shape(), "PS2 v2{8,8,1,1,1,seq(8,8,1,8,)blob,8,seq(8,8,1,8,)blob,8,seq(1,8,)8,8,8,8,8,}");
     }
 
     #[test]

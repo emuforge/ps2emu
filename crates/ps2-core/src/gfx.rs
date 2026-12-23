@@ -12,6 +12,7 @@ use std::fmt;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 
+use forge_state::StateIo;
 use ps2_types::Cycle;
 use ps2_types::dma::{Direction, DmaPeer, Qword};
 use ps2_types::gif::{GifPath, GsInput};
@@ -89,7 +90,7 @@ struct Item {
 }
 
 /// A DMA stream on its way to VIF1 or PATH3.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Queue {
     items: VecDeque<Item>,
     data: Vec<u8>,
@@ -707,7 +708,26 @@ pub(crate) struct Link {
 
 impl Clone for Link {
     fn clone(&self) -> Self {
-        Self { mode: self.mode, next: NEVER, ..Self::default() }
+        // The parts themselves are home, so only what waits is copied.
+        let pipe = self.pipe.as_deref().map(|p| {
+            Box::new(Pipe {
+                vif_in: p.vif_in.clone(),
+                gif_in: p.gif_in.clone(),
+                ..Pipe::default()
+            })
+        });
+        Self {
+            mode: self.mode,
+            next: NEVER,
+            pipe,
+            events: self.events.clone(),
+            vif_added: self.vif_added,
+            gif_added: self.gif_added,
+            vif_ended: self.vif_ended,
+            gif_ended: self.gif_ended,
+            last_csr_read: self.last_csr_read,
+            ..Self::default()
+        }
     }
 }
 
@@ -803,6 +823,12 @@ impl Link {
         self.pipe = Some(pipe);
     }
 
+    /// Goes on with the thread of the link that this one replaces.
+    pub(crate) fn adopt_worker(&mut self, old: &mut Self) {
+        self.worker = old.worker.take();
+        self.stats = old.stats;
+    }
+
     /// Drops everything that waits, for a reset or a loaded state.
     pub(crate) fn forget(&mut self) {
         *self = Self {
@@ -812,6 +838,59 @@ impl Link {
             next: NEVER,
             ..Self::default()
         };
+    }
+
+    /// Saves or loads what waits between two frames: the two DMA streams, and the
+    /// GS events that the EE has not seen.
+    pub(crate) fn state(&mut self, io: &mut StateIo) {
+        let mut pipe = self.pipe.take().unwrap_or_default();
+        for q in [&mut pipe.vif_in, &mut pipe.gif_in] {
+            let mut items: Vec<(u64, (u64, u8, u64))> = Vec::new();
+            for it in &q.items {
+                let (kind, value) = match it.kind {
+                    Kind::Data(n) => (0, u64::from(n)),
+                    Kind::Tag(upper) => (1, upper),
+                    Kind::End => (2, 0),
+                };
+                items.push((it.at, (it.after, kind, value)));
+            }
+            io.io(&mut items);
+            q.data.drain(..q.head);
+            q.head = 0;
+            io.blob(&mut q.data);
+            io.io(&mut q.taken);
+            q.items = items
+                .iter()
+                .map(|&(at, (after, kind, value))| Item {
+                    at,
+                    after,
+                    kind: match kind {
+                        0 => Kind::Data(value as u32),
+                        1 => Kind::Tag(value),
+                        _ => Kind::End,
+                    },
+                })
+                .collect();
+            let held: u64 = q
+                .items
+                .iter()
+                .map(|it| if let Kind::Data(n) = it.kind { u64::from(n) } else { 0 })
+                .sum();
+            if io.loading() && io.failed().is_none() && held * 16 != q.data.len() as u64 {
+                io.fail("a DMA stream's items and data do not match");
+            }
+        }
+        self.pipe = Some(pipe);
+        io.io(&mut self.events);
+        for n in [
+            &mut self.vif_added,
+            &mut self.gif_added,
+            &mut self.vif_ended,
+            &mut self.gif_ended,
+            &mut self.last_csr_read,
+        ] {
+            io.io(n);
+        }
     }
 
     fn outstanding(&self) -> bool {
@@ -1091,7 +1170,9 @@ impl Link {
     ) -> [u8; N] {
         let mut out = [0u8; N];
         self.settle(gs);
+        // In a readback the program waits for single quadwords in the FIFO.
         if self.dirty == 0
+            && !self.reverse
             && let Some((Region::Io, off)) = map::decode(phys)
         {
             let known = match map::decode_io(off) {
@@ -1123,4 +1204,52 @@ fn copy_display(from: &ps2_gs::Gs, to: &mut ps2_gs::Gs) {
     to.frame_count = from.frame_count;
     to.ee_irqs = from.ee_irqs;
     to.iop_irqs = from.iop_irqs;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_drops_only_what_has_arrived() {
+        let mut half = Half::default();
+        Link::push(&mut half, &[1; 32], 100, 0);
+        Link::push(&mut half, &[2; 16], 900, 0);
+        let mut q = Queue::default();
+        q.append(&mut half);
+        q.clear(500);
+        assert_eq!((q.items.len(), q.taken, q.data[q.head]), (1, 2, 2));
+    }
+
+    #[test]
+    fn a_second_signal_waits_until_the_first_is_cleared() {
+        let mut link = Link::new();
+        let mut gs = ps2_gs::Gs::default();
+        link.events.extend([(0x60, 0x1_0000_0001), (0x60, 0x2_0000_0002)]);
+        link.deliver(&mut gs);
+        assert_eq!(gs.privileged_reg(ps2_gs::Privileged::Siglblid), 1);
+        gs.set_privileged_reg(ps2_gs::Privileged::Csr, 0);
+        link.deliver(&mut gs);
+        assert_eq!(gs.privileged_reg(ps2_gs::Privileged::Siglblid), 3);
+    }
+
+    #[test]
+    fn streams_that_wait_survive_a_savestate() {
+        let mut link = Link::new();
+        let mut pipe = Pipe::default();
+        let mut half = Half::default();
+        Link::push(&mut half, &[7; 48], 5, 2);
+        half.items.push(Item { at: 9, after: 0, kind: Kind::Tag(3) });
+        pipe.vif_in.append(&mut half);
+        link.pipe = Some(Box::new(pipe));
+        link.vif_added = 4;
+        let mut io = StateIo::save_into(Vec::new());
+        link.state(&mut io);
+        let mut back = Link::new();
+        let mut io = StateIo::load(io.into_bytes());
+        back.state(&mut io);
+        assert_eq!(io.failed(), None);
+        let q = &back.pipe.as_ref().expect("a loaded pipe").vif_in;
+        assert_eq!((q.items.len(), q.data.len(), back.vif_added), (2, 48, 4));
+    }
 }
