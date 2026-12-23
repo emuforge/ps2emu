@@ -372,11 +372,109 @@ pub struct Machine {
     disc: Option<DiscSource>,
 }
 
+/// Number of sequential optical sectors cached per read-ahead refill (~75 KiB).
+const DISC_READAHEAD_SECTORS: usize = 32;
+/// Maximum byte stride per cached optical sector (`forge_disc::SECTOR` = 2352 B).
+const DISC_READAHEAD_STRIDE: usize = forge_disc::SECTOR;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ReadAheadKind {
+    #[default]
+    None,
+    DvdFrame,
+    CdUser2048,
+    CdRaw2352,
+}
+
+/// Sequential read-ahead wrapper around [`forge_disc::Disc`] so FMV and audio
+/// streaming avoid per-sector OS syscalls and CHD seeks (excluded from savestates).
+struct CachedDisc {
+    disc: forge_disc::Disc,
+    kind: ReadAheadKind,
+    base_lba: u32,
+    count: usize,
+    buf: Box<[u8]>,
+}
+
+impl CachedDisc {
+    fn new(disc: forge_disc::Disc) -> Self {
+        Self {
+            disc,
+            kind: ReadAheadKind::None,
+            base_lba: 0,
+            count: 0,
+            buf: vec![0u8; DISC_READAHEAD_SECTORS * DISC_READAHEAD_STRIDE].into_boxed_slice(),
+        }
+    }
+
+    fn read_one_slot(
+        disc: &mut forge_disc::Disc,
+        kind: ReadAheadKind,
+        lba: u32,
+        slot: &mut [u8],
+    ) -> bool {
+        match kind {
+            ReadAheadKind::DvdFrame => slot
+                .first_chunk_mut::<{ forge_disc::DVD_DATA_FRAME }>()
+                .is_some_and(|arr| disc.read_dvd_frame(lba, arr).is_ok()),
+            ReadAheadKind::CdUser2048 => slot
+                .first_chunk_mut::<{ forge_disc::DVD_SECTOR }>()
+                .is_some_and(|arr| disc.read_user_sector(lba, arr).is_ok()),
+            ReadAheadKind::CdRaw2352 => slot
+                .first_chunk_mut::<{ forge_disc::SECTOR }>()
+                .is_some_and(|arr| disc.read(lba, arr).is_ok()),
+            ReadAheadKind::None => false,
+        }
+    }
+
+    fn read_sector_into(&mut self, kind: ReadAheadKind, lba: u32, dst: &mut [u8]) -> bool {
+        let len = dst.len();
+        if self.kind == kind && lba >= self.base_lba {
+            let delta = (lba - self.base_lba) as usize;
+            if delta < self.count {
+                let off = delta * DISC_READAHEAD_STRIDE;
+                dst.copy_from_slice(&self.buf[off..off + len]);
+                return true;
+            }
+        }
+        if !Self::read_one_slot(&mut self.disc, kind, lba, &mut self.buf[..DISC_READAHEAD_STRIDE]) {
+            self.kind = ReadAheadKind::None;
+            self.count = 0;
+            return false;
+        }
+        let mut filled = 1usize;
+        let max_sectors = self.disc.sectors();
+        while filled < DISC_READAHEAD_SECTORS {
+            let Some(next_lba) = lba.checked_add(filled as u32) else {
+                break;
+            };
+            if max_sectors > 0 && next_lba >= max_sectors {
+                break;
+            }
+            let off = filled * DISC_READAHEAD_STRIDE;
+            if !Self::read_one_slot(
+                &mut self.disc,
+                kind,
+                next_lba,
+                &mut self.buf[off..off + DISC_READAHEAD_STRIDE],
+            ) {
+                break;
+            }
+            filled += 1;
+        }
+        self.kind = kind;
+        self.base_lba = lba;
+        self.count = filled;
+        dst.copy_from_slice(&self.buf[..len]);
+        true
+    }
+}
+
 /// Backing storage for an attached optical disc (kept outside savestates).
 #[derive(Clone)]
 enum DiscSource {
-    /// A disc image opened via `forge-disc` (ISO, BIN/CUE, CHD).
-    Forge(Arc<Mutex<forge_disc::Disc>>),
+    /// A disc image opened via `forge-disc` (ISO, BIN/CUE, CHD) with sequential read-ahead.
+    Forge(Arc<Mutex<CachedDisc>>),
     /// An in-memory read-only 2048-byte-sector ISO 9660 / UDF image.
     Memory(Arc<[u8]>),
 }
@@ -849,7 +947,38 @@ impl DmaPeers for MachineDmaPeers<'_> {
     }
 
     fn wait_for_dreq(&mut self, channel: EeChannel, now: Cycle, limit: Cycle) -> Option<Cycle> {
-        if channel != EeChannel::Vif1 || now >= limit {
+        if now >= limit {
+            return None;
+        }
+        if matches!(channel, EeChannel::IpuFrom | EeChannel::IpuTo) {
+            let want_from = channel == EeChannel::IpuFrom;
+            let mut cur = now;
+            if self.ipu.at < cur {
+                self.ipu.catch_up(cur);
+            }
+            while cur < limit {
+                if self.ipu.irq_lines != 0 {
+                    return None;
+                }
+                let ready = if want_from {
+                    !self.ipu.out_fifo.is_empty()
+                } else {
+                    !self.ipu.in_fifo.is_full()
+                };
+                if ready {
+                    return Some(cur);
+                }
+                let next = self.ipu.next_event();
+                if next > limit {
+                    return None;
+                }
+                let step_to = next.max(cur.saturating_add(1)).min(limit);
+                self.ipu.catch_up(step_to);
+                cur = self.ipu.at.max(step_to).min(limit);
+            }
+            return None;
+        }
+        if channel != EeChannel::Vif1 {
             return None;
         }
         if self.vifs.vif1.is_reverse_fdr() {
@@ -972,12 +1101,14 @@ fn fill_cdvd_sector(cdvd: &mut ps2_cdvd::Cdvd, disc: Option<&DiscSource>) {
     let lba = cdvd.fill_sector_lba;
     match source {
         DiscSource::Forge(handle) => {
-            let mut disc = handle.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut cached = handle.lock().unwrap_or_else(PoisonError::into_inner);
             match cdvd.read_kind {
                 ps2_cdvd::ReadKind::Dvd => {
-                    let mut frame = [0u8; forge_disc::DVD_DATA_FRAME];
-                    if disc.read_dvd_frame(lba, &mut frame).is_ok() {
-                        cdvd.sector_buf[..forge_disc::DVD_DATA_FRAME].copy_from_slice(&frame);
+                    if cached.read_sector_into(
+                        ReadAheadKind::DvdFrame,
+                        lba,
+                        &mut cdvd.sector_buf[..forge_disc::DVD_DATA_FRAME],
+                    ) {
                         cdvd.sector_pos = 0;
                         cdvd.sector_len = forge_disc::DVD_DATA_FRAME as u16;
                     }
@@ -986,16 +1117,18 @@ fn fill_cdvd_sector(cdvd: &mut ps2_cdvd::Cdvd, disc: Option<&DiscSource>) {
                     let block = usize::from(cdvd.block_size);
                     match block {
                         forge_disc::DVD_SECTOR => {
-                            let mut user = [0u8; forge_disc::DVD_SECTOR];
-                            if disc.read_user_sector(lba, &mut user).is_ok() {
-                                cdvd.sector_buf[..forge_disc::DVD_SECTOR].copy_from_slice(&user);
+                            if cached.read_sector_into(
+                                ReadAheadKind::CdUser2048,
+                                lba,
+                                &mut cdvd.sector_buf[..forge_disc::DVD_SECTOR],
+                            ) {
                                 cdvd.sector_pos = 0;
                                 cdvd.sector_len = forge_disc::DVD_SECTOR as u16;
                             }
                         }
                         2328 | 2340 => {
                             let mut raw = [0u8; forge_disc::SECTOR];
-                            if disc.read(lba, &mut raw).is_ok() {
+                            if cached.read_sector_into(ReadAheadKind::CdRaw2352, lba, &mut raw) {
                                 let start = if block == 2340 { 12 } else { 24 };
                                 cdvd.sector_buf[..block]
                                     .copy_from_slice(&raw[start..start + block]);
@@ -1018,11 +1151,12 @@ fn fill_cdvd_sector(cdvd: &mut ps2_cdvd::Cdvd, disc: Option<&DiscSource>) {
             };
             match cdvd.read_kind {
                 ps2_cdvd::ReadKind::Dvd => {
-                    let mut frame = [0u8; forge_disc::DVD_DATA_FRAME];
+                    let frame = &mut cdvd.sector_buf[..forge_disc::DVD_DATA_FRAME];
+                    frame[..12].fill(0);
                     let sector_id = 0x0003_0000u32.wrapping_add(lba);
                     frame[0..4].copy_from_slice(&sector_id.to_be_bytes());
                     frame[12..12 + forge_disc::DVD_SECTOR].copy_from_slice(user);
-                    cdvd.sector_buf[..forge_disc::DVD_DATA_FRAME].copy_from_slice(&frame);
+                    frame[12 + forge_disc::DVD_SECTOR..].fill(0);
                     cdvd.sector_pos = 0;
                     cdvd.sector_len = forge_disc::DVD_DATA_FRAME as u16;
                 }
@@ -1043,15 +1177,15 @@ fn fill_cdvd_sector(cdvd: &mut ps2_cdvd::Cdvd, disc: Option<&DiscSource>) {
 fn apply_disc_source_metadata(cdvd: &mut ps2_cdvd::Cdvd, source: &DiscSource) {
     match source {
         DiscSource::Forge(handle) => {
-            let mut disc = handle.lock().unwrap_or_else(PoisonError::into_inner);
-            let kind = disc.kind();
-            let sectors = disc.sectors();
+            let mut cached = handle.lock().unwrap_or_else(PoisonError::into_inner);
+            let kind = cached.disc.kind();
+            let sectors = cached.disc.sectors();
             let layer_break = kind.layer_break().unwrap_or(0);
             let is_dvd = kind.is_dvd();
             let disc_type_code = match kind {
                 forge_disc::DiscKind::DvdSingleLayer
                 | forge_disc::DiscKind::DvdDualLayer { .. } => {
-                    let _ = forge_disc::udf::has_udf(&mut disc);
+                    let _ = forge_disc::udf::has_udf(&mut cached.disc);
                     ps2_cdvd::disc_type::PS2_DVD
                 }
                 forge_disc::DiscKind::Cd => ps2_cdvd::disc_type::PS2_CD,
@@ -2616,13 +2750,12 @@ impl EeBus for BusView<'_> {
             if now > self.vus.vu0.at {
                 if self.vus.vu0.fmac.is_active() {
                     let steps = (now - self.vus.vu0.at).min(4);
-                    for _ in 0..steps {
-                        self.vus.vu0.fmac.tick(
-                            &mut self.vus.vu0.mac_flags,
-                            &mut self.vus.vu0.clip_flags,
-                            &mut self.vus.vu0.status_flags,
-                        );
-                    }
+                    self.vus.vu0.fmac.advance_by(
+                        steps,
+                        &mut self.vus.vu0.mac_flags,
+                        &mut self.vus.vu0.clip_flags,
+                        &mut self.vus.vu0.status_flags,
+                    );
                 }
                 self.vus.vu0.at = now;
             }
@@ -2890,7 +3023,7 @@ impl Machine {
 
     /// Attaches an optical disc image to the CDVD drive (kept outside savestates).
     pub fn attach_disc(&mut self, disc: forge_disc::Disc) {
-        let source = DiscSource::Forge(Arc::new(Mutex::new(disc)));
+        let source = DiscSource::Forge(Arc::new(Mutex::new(CachedDisc::new(disc))));
         apply_disc_source_metadata(&mut self.cdvd, &source);
         self.disc = Some(source);
     }
@@ -7855,5 +7988,45 @@ mod tests {
                 "mode={mode:?}: INTC 2 handler must also run on each VBlank (got {handler_count})"
             );
         }
+    }
+
+    #[test]
+    fn ipu_dma_wait_for_dreq_streams_csc_macroblock_in_single_slice() {
+        let mut m = Machine::new(PowerOn::default(), false);
+        // Enable DMAC and stage 24 quadwords (384 B raw YCbCr 4:2:0) at 0x1000.
+        m.bus.write32(0x1000_E000, ps2_bus::dmac::D_CTRL_DMAE, 0);
+        let neutral_ycbcr = 0x8080_8080_8080_8080_8080_8080_8080_8080u128.to_le_bytes();
+        for i in 0..24u32 {
+            let base = (0x1000 + i * 16) as usize;
+            m.bus.ram[base..base + 16].copy_from_slice(&neutral_ycbcr);
+        }
+        // Issue IPU CSC command (opcode 7, MBC=1, OFM=0 -> 64 qwords RGBA32 output).
+        let _ = m.ipu.write64(0x00, (7u64 << 28) | 1, 0);
+        // Arm IPU_FROM (ch 3, 64 qwords -> 0x2000) and IPU_TO (ch 4, 24 qwords <- 0x1000).
+        let ipu_from = EeChannel::IpuFrom.base();
+        let ipu_to = EeChannel::IpuTo.base();
+        m.bus.write32(ipu_from + ps2_bus::dmac::MADR_OFFSET, 0x2000, 0);
+        m.bus.write32(ipu_from + ps2_bus::dmac::QWC_OFFSET, 64, 0);
+        m.bus.write32(ipu_from + ps2_bus::dmac::CHCR_OFFSET, ps2_bus::dmac::CHCR_STR, 0);
+        m.bus.write32(ipu_to + ps2_bus::dmac::MADR_OFFSET, 0x1000, 0);
+        m.bus.write32(ipu_to + ps2_bus::dmac::QWC_OFFSET, 24, 0);
+        m.bus.write32(ipu_to + ps2_bus::dmac::CHCR_OFFSET, ps2_bus::dmac::CHCR_STR, 0);
+
+        // Single bus catch-up slice advances both channels via `wait_for_dreq` without stalling.
+        let mut peers = MachineDmaPeers {
+            vus: &mut m.vus,
+            vifs: &mut m.vifs,
+            gif: &mut m.gif,
+            gs: &mut m.gs,
+            ipu: &mut m.ipu,
+            sif: &mut m.sif,
+            vu1_jit: None,
+        };
+        m.bus.catch_up_with_peers(4096, &mut peers);
+        assert!(!m.bus.channels[EeChannel::IpuTo as usize].active());
+        assert!(!m.bus.channels[EeChannel::IpuFrom as usize].active());
+        // Neutral gray Y=128, Cb=128, Cr=128 produces non-zero RGBA32 output across all 64 qwords.
+        assert_ne!(&m.bus.ram[0x2000..0x2010], &[0u8; 16]);
+        assert_ne!(&m.bus.ram[0x23F0..0x2400], &[0u8; 16]);
     }
 }

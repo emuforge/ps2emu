@@ -2348,11 +2348,18 @@ impl Vif {
         }
 
         let write_fast = |vu_qws: &mut [[u8; 16]], addr: u16, val: [u32; 4]| {
+            let dst = &mut vu_qws[usize::from(addr) & vu_qw_mask];
+            if !masked {
+                dst[0..4].copy_from_slice(&val[0].to_le_bytes());
+                dst[4..8].copy_from_slice(&val[1].to_le_bytes());
+                dst[8..12].copy_from_slice(&val[2].to_le_bytes());
+                dst[12..16].copy_from_slice(&val[3].to_le_bytes());
+                return;
+            }
             let raw = u128::from(val[0])
                 | (u128::from(val[1]) << 32)
                 | (u128::from(val[2]) << 64)
                 | (u128::from(val[3]) << 96);
-            let dst = &mut vu_qws[usize::from(addr) & vu_qw_mask];
             let out = if wp_mask == 0 {
                 (raw & data_mask) | rep_val
             } else {
@@ -2382,6 +2389,26 @@ impl Vif {
                     rem -= 1;
                 }
                 match cur_qw_rem {
+                    0 if !masked && const_stride == 1 => {
+                        let mut left = rem as usize;
+                        while left > 0 {
+                            let head = usize::from(fifo_head) & (VIF1_FIFO_QWORDS - 1);
+                            let dst = usize::from(addr) & vu_qw_mask;
+                            let run = left.min(VIF1_FIFO_QWORDS - head).min(vu_qw_len - dst);
+                            for (d, s) in
+                                vu_qws[dst..dst + run].iter_mut().zip(&fifo[head..head + run])
+                            {
+                                d[0..4].copy_from_slice(&s[0].to_le_bytes());
+                                d[4..8].copy_from_slice(&s[1].to_le_bytes());
+                                d[8..12].copy_from_slice(&s[2].to_le_bytes());
+                                d[12..16].copy_from_slice(&s[3].to_le_bytes());
+                            }
+                            fifo_head = ((head + run) & (VIF1_FIFO_QWORDS - 1)) as u8;
+                            fifo_len -= run as u8;
+                            addr = (addr + run as u16) & 0x03FF;
+                            left -= run;
+                        }
+                    }
                     0 => {
                         for _ in 0..rem {
                             let head = usize::from(fifo_head) & (VIF1_FIFO_QWORDS - 1);
@@ -2436,7 +2463,30 @@ impl Vif {
                 if n == 0 {
                     return false;
                 }
-                for _ in 0..n {
+                let mut rem = n;
+                if cur_qw_rem == 0 {
+                    let quads = rem >> 2;
+                    for _ in 0..quads {
+                        let h0 = usize::from(fifo_head) & (VIF1_FIFO_QWORDS - 1);
+                        let h1 = (h0 + 1) & (VIF1_FIFO_QWORDS - 1);
+                        let h2 = (h0 + 2) & (VIF1_FIFO_QWORDS - 1);
+                        let q0 = fifo[h0];
+                        let q1 = fifo[h1];
+                        let q2 = fifo[h2];
+                        fifo_head = ((h0 + 3) & (VIF1_FIFO_QWORDS - 1)) as u8;
+                        fifo_len -= 3;
+                        write_fast(vu_qws, addr, [q0[0], q0[1], q0[2], 0]);
+                        step_addr(&mut addr, &mut cyc, wl, skip, const_stride);
+                        write_fast(vu_qws, addr, [q0[3], q1[0], q1[1], 0]);
+                        step_addr(&mut addr, &mut cyc, wl, skip, const_stride);
+                        write_fast(vu_qws, addr, [q1[2], q1[3], q2[0], 0]);
+                        step_addr(&mut addr, &mut cyc, wl, skip, const_stride);
+                        write_fast(vu_qws, addr, [q2[1], q2[2], q2[3], 0]);
+                        step_addr(&mut addr, &mut cyc, wl, skip, const_stride);
+                    }
+                    rem &= 3;
+                }
+                for _ in 0..rem {
                     let w0 = pop_word_local(
                         fifo,
                         &mut cur_qw,
@@ -2468,7 +2518,22 @@ impl Vif {
                 if n == 0 {
                     return false;
                 }
-                for _ in 0..n {
+                let mut rem = n;
+                if cur_qw_rem == 0 {
+                    let pairs = rem >> 1;
+                    for _ in 0..pairs {
+                        let head = usize::from(fifo_head) & (VIF1_FIFO_QWORDS - 1);
+                        let [w0, w1, w2, w3] = fifo[head];
+                        fifo_head = ((head + 1) & (VIF1_FIFO_QWORDS - 1)) as u8;
+                        fifo_len -= 1;
+                        write_fast(vu_qws, addr, [w0, w1, w0, w1]);
+                        step_addr(&mut addr, &mut cyc, wl, skip, const_stride);
+                        write_fast(vu_qws, addr, [w2, w3, w2, w3]);
+                        step_addr(&mut addr, &mut cyc, wl, skip, const_stride);
+                    }
+                    rem &= 1;
+                }
+                for _ in 0..rem {
                     let x = pop_word_local(
                         fifo,
                         &mut cur_qw,
@@ -2493,7 +2558,22 @@ impl Vif {
                 if n == 0 {
                     return false;
                 }
-                for _ in 0..n {
+                let mut rem = n;
+                if cur_qw_rem == 0 {
+                    let quads = rem >> 2;
+                    for _ in 0..quads {
+                        let head = usize::from(fifo_head) & (VIF1_FIFO_QWORDS - 1);
+                        let words = fifo[head];
+                        fifo_head = ((head + 1) & (VIF1_FIFO_QWORDS - 1)) as u8;
+                        fifo_len -= 1;
+                        for x in words {
+                            write_fast(vu_qws, addr, [x; 4]);
+                            step_addr(&mut addr, &mut cyc, wl, skip, const_stride);
+                        }
+                    }
+                    rem &= 3;
+                }
+                for _ in 0..rem {
                     let x = pop_word_local(
                         fifo,
                         &mut cur_qw,
@@ -2599,7 +2679,23 @@ impl Vif {
                 if n == 0 {
                     return false;
                 }
-                for _ in 0..n {
+                let mut rem = n;
+                if cur_qw_rem == 0 {
+                    let quads = rem >> 2;
+                    for _ in 0..quads {
+                        let head = usize::from(fifo_head) & (VIF1_FIFO_QWORDS - 1);
+                        let words = fifo[head];
+                        fifo_head = ((head + 1) & (VIF1_FIFO_QWORDS - 1)) as u8;
+                        fifo_len -= 1;
+                        for w0 in words {
+                            let (x, y) = (ext16(w0 as u16), ext16((w0 >> 16) as u16));
+                            write_fast(vu_qws, addr, [x, y, x, y]);
+                            step_addr(&mut addr, &mut cyc, wl, skip, const_stride);
+                        }
+                    }
+                    rem &= 3;
+                }
+                for _ in 0..rem {
                     let w0 = pop_word_local(
                         fifo,
                         &mut cur_qw,
@@ -2693,7 +2789,46 @@ impl Vif {
                 if max_pairs == 0 && !tail_one {
                     return false;
                 }
-                for _ in 0..max_pairs {
+                let mut rem_pairs = max_pairs;
+                if cur_qw_rem == 0 {
+                    let blocks = rem_pairs >> 2;
+                    for _ in 0..blocks {
+                        let h0 = usize::from(fifo_head) & (VIF1_FIFO_QWORDS - 1);
+                        let h1 = (h0 + 1) & (VIF1_FIFO_QWORDS - 1);
+                        let h2 = (h0 + 2) & (VIF1_FIFO_QWORDS - 1);
+                        let q0 = fifo[h0];
+                        let q1 = fifo[h1];
+                        let q2 = fifo[h2];
+                        fifo_head = ((h0 + 3) & (VIF1_FIFO_QWORDS - 1)) as u8;
+                        fifo_len -= 3;
+                        for (w0, w1, w2) in [
+                            (q0[0], q0[1], q0[2]),
+                            (q0[3], q1[0], q1[1]),
+                            (q1[2], q1[3], q2[0]),
+                            (q2[1], q2[2], q2[3]),
+                        ] {
+                            write_fast(
+                                vu_qws,
+                                addr,
+                                [ext16(w0 as u16), ext16((w0 >> 16) as u16), ext16(w1 as u16), 0],
+                            );
+                            step_addr(&mut addr, &mut cyc, wl, skip, const_stride);
+                            write_fast(
+                                vu_qws,
+                                addr,
+                                [
+                                    ext16((w1 >> 16) as u16),
+                                    ext16(w2 as u16),
+                                    ext16((w2 >> 16) as u16),
+                                    0,
+                                ],
+                            );
+                            step_addr(&mut addr, &mut cyc, wl, skip, const_stride);
+                        }
+                    }
+                    rem_pairs &= 3;
+                }
+                for _ in 0..rem_pairs {
                     let w0 = pop_word_local(
                         fifo,
                         &mut cur_qw,

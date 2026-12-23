@@ -720,7 +720,11 @@ fn next_event_for_channel(
                 1
             }
         }
-        EeChannel::Sif0 | EeChannel::Sif1 | EeChannel::Sif2 => {
+        EeChannel::IpuFrom
+        | EeChannel::IpuTo
+        | EeChannel::Sif0
+        | EeChannel::Sif1
+        | EeChannel::Sif2 => {
             let irq_watched = (dmac.stat & (1u32 << (16 + ch as u32))) != 0;
             let cpc_watched = (dmac.pcr & (1u32 << (ch as u32))) != 0;
             if (!irq_watched && !cpc_watched)
@@ -845,6 +849,11 @@ pub fn advance<P: DmaPeers + ?Sized>(
                         done = next_bus - bus_start;
                         remaining = bus_end - next_bus;
                         channels[idx].waiting_dreq = false;
+                        if cand == EeChannel::IpuFrom {
+                            channels[EeChannel::IpuTo as usize].waiting_dreq = false;
+                        } else if cand == EeChannel::IpuTo {
+                            channels[EeChannel::IpuFrom as usize].waiting_dreq = false;
+                        }
                         cached_ch = Some(cand);
                         woke_any = true;
                         break;

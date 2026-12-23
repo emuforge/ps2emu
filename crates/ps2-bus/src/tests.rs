@@ -1581,3 +1581,99 @@ fn spr_to_source_chain_tte_writes_full_tag_and_round_trips_through_spr_from_dest
     assert_eq!(bus.read128(0x3010, 64).0, p1);
     assert_eq!(bus.read128(0x3100, 64).0, p2);
 }
+
+#[test]
+fn ipu_channels_batch_next_event_and_wake_companion_channel_on_dreq() {
+    let mut bus = Bus::new(0, false);
+    bus.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
+
+    let ipu_from = EeChannel::IpuFrom.base();
+    let ipu_to = EeChannel::IpuTo.base();
+
+    // Unwatched normal IpuTo transfer with QWC=20 batches to 256 bus ticks (512 EE cycles).
+    bus.write32(ipu_to + dmac::MADR_OFFSET, 0x1000, 0);
+    bus.write32(ipu_to + dmac::QWC_OFFSET, 20, 0);
+    bus.write32(ipu_to + dmac::CHCR_OFFSET, dmac::CHCR_STR, 0);
+    assert_eq!(bus.next_event(), 512);
+
+    // Enabling D_STAT IRQ mask for IpuTo (bit 16+4 = 20) caps next_event to QWC=20 (40 EE cycles).
+    bus.write32(0x1000_E010, 1 << (16 + EeChannel::IpuTo as u32), 0);
+    assert_eq!(bus.next_event(), 40);
+
+    // Enabling D_STAT IRQ mask for IpuFrom (bit 16+3 = 19) with QWC=12 caps to 12 (24 EE cycles).
+    bus.write32(0x1000_E010, 1 << (16 + EeChannel::IpuFrom as u32), 0);
+    bus.write32(ipu_from + dmac::MADR_OFFSET, 0x2000, 0);
+    bus.write32(ipu_from + dmac::QWC_OFFSET, 12, 0);
+    bus.write32(ipu_from + dmac::CHCR_OFFSET, dmac::CHCR_STR, 0);
+    assert_eq!(bus.next_event(), 24);
+
+    // Paired IpuTo -> IpuFrom ping-pong inside one `catch_up_with_peers` burst:
+    // IpuFrom initially has empty output (stalls), IpuTo feeds 4 qwords and stalls at
+    // capacity, wait_for_dreq advances IPU to produce output and wakes both channels.
+    struct MockIpuPair {
+        in_q: Vec<u128>,
+        out_q: Vec<u128>,
+    }
+    impl DmaPeers for MockIpuPair {
+        fn dreq(&mut self, channel: EeChannel, _now: Cycle) -> Option<bool> {
+            match channel {
+                EeChannel::IpuFrom => Some(!self.out_q.is_empty()),
+                EeChannel::IpuTo => Some(self.in_q.len() < 4),
+                _ => None,
+            }
+        }
+        fn transfer_qwords(
+            &mut self,
+            channel: EeChannel,
+            dir: Direction,
+            data: &mut [u128],
+            _now: Cycle,
+        ) -> Option<usize> {
+            match (channel, dir) {
+                (EeChannel::IpuTo, Direction::ToPeer) => {
+                    let take = data.len().min(4 - self.in_q.len());
+                    self.in_q.extend_from_slice(&data[..take]);
+                    Some(take)
+                }
+                (EeChannel::IpuFrom, Direction::FromPeer) => {
+                    let take = data.len().min(self.out_q.len());
+                    for (dst, val) in data[..take].iter_mut().zip(self.out_q.drain(..take)) {
+                        *dst = val;
+                    }
+                    Some(take)
+                }
+                _ => None,
+            }
+        }
+        fn wait_for_dreq(&mut self, channel: EeChannel, now: Cycle, limit: Cycle) -> Option<Cycle> {
+            if !matches!(channel, EeChannel::IpuFrom | EeChannel::IpuTo) || now + 4 > limit {
+                return None;
+            }
+            if !self.in_q.is_empty() {
+                self.out_q.extend(self.in_q.drain(..).map(|q| q ^ 0x55));
+                return Some(now + 4);
+            }
+            None
+        }
+    }
+
+    let mut bus2 = Bus::new(0, false);
+    bus2.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
+    for i in 0..8u128 {
+        bus2.write128(0x1000 + (i as u32) * 16, 0x100 + i, 0);
+    }
+    bus2.write32(ipu_from + dmac::MADR_OFFSET, 0x2000, 0);
+    bus2.write32(ipu_from + dmac::QWC_OFFSET, 8, 0);
+    bus2.write32(ipu_from + dmac::CHCR_OFFSET, dmac::CHCR_STR, 0);
+    bus2.write32(ipu_to + dmac::MADR_OFFSET, 0x1000, 0);
+    bus2.write32(ipu_to + dmac::QWC_OFFSET, 8, 0);
+    bus2.write32(ipu_to + dmac::CHCR_OFFSET, dmac::CHCR_STR, 0);
+
+    let mut pair = MockIpuPair { in_q: Vec::new(), out_q: Vec::new() };
+    bus2.catch_up_with_peers(256, &mut pair);
+    assert!(!bus2.channels[EeChannel::IpuTo as usize].active());
+    assert!(!bus2.channels[EeChannel::IpuFrom as usize].active());
+    for i in 0..8u128 {
+        assert_eq!(bus2.read128(0x2000 + (i as u32) * 16, 256).0, (0x100 + i) ^ 0x55);
+    }
+}

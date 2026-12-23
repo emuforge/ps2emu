@@ -1798,3 +1798,120 @@ fn catch_up_direct_streaming_mpg_direct_and_chained_unpacks_match_stepped() {
     assert_eq!(sink.p2, ref_p2);
     assert_eq!(fast_vif.read32(REG_STAT, fnow).0, ref_vif.read32(REG_STAT, now).0);
 }
+
+#[test]
+fn bulk_unpack_direct_quadword_batched_v4_32_v3_32_v2_32_s32_v2_16_v3_16_match_stepped() {
+    // Exercise unmasked contiguous V4-32 (including VU1 16 KiB wraparound at 0x3FB..0x004)
+    // and quadword-batched V3-32, V2-32, S32, V2-16, and V3-16 (both signed and unsigned,
+    // aligned and with odd tail remainders).
+    let mut words: Vec<u32> = vec![
+        // STCYCL CL=1, WL=1
+        cmd(0x01, 0, 0x0101),
+        0,
+        0,
+        // Aligned V4-32 num=10 wrapping across VU1 1024-qw boundary (0x03FB..0x0004).
+        cmd(0x6C, 10, 0x03FB),
+    ];
+    for i in 0..40u32 {
+        words.push(0x1000_0000 + i * 0x0101);
+    }
+    // Re-align and run V3-32 num=9 (2 full 3-qw quads + 1 rem) at 0x0020.
+    words.extend_from_slice(&[0, 0, 0, cmd(0x68, 9, 0x0020)]);
+    for i in 0..27u32 {
+        words.push(0x2000_0000 + i * 17);
+    }
+    // Align to qword boundary, then V2-32 num=7 (3 pairs + 1 rem) at 0x0040.
+    while (words.len() % 4) != 3 {
+        words.push(0);
+    }
+    words.push(cmd(0x64, 7, 0x0040));
+    for i in 0..14u32 {
+        words.push(0x3000_0000 + i * 29);
+    }
+    // Align, then S32 num=9 (2 quads + 1 rem) at 0x0060.
+    while (words.len() % 4) != 3 {
+        words.push(0);
+    }
+    words.push(cmd(0x60, 9, 0x0060));
+    for i in 0..9u32 {
+        words.push(0x4000_0000 + i * 31);
+    }
+    // Align, then V2-16 signed num=11 (2 quads + 3 rem) at 0x0080.
+    while (words.len() % 4) != 3 {
+        words.push(0);
+    }
+    words.push(cmd(0x65, 11, 0x0080));
+    for i in 0..11u32 {
+        words.push(0x8000_7FFF ^ (i * 0x1111_0101));
+    }
+    // Align, then V3-16 unsigned num=19 (2 blocks of 8 + 1 pair + 1 tail) at 0x00A0.
+    while (words.len() % 4) != 3 {
+        words.push(0);
+    }
+    words.push(cmd(0x69, 19, 0x40A0));
+    for i in 0..29u32 {
+        words.push(0xF001_8002 ^ (i * 0x0305_070B));
+    }
+    while !words.len().is_multiple_of(4) {
+        words.push(0);
+    }
+
+    let mut qwords = Vec::with_capacity(words.len() / 4);
+    let mut raw_bytes = Vec::with_capacity(words.len() * 4);
+    for c in words.as_chunks::<4>().0 {
+        qwords.push(qword(c[0], c[1], c[2], c[3]));
+        for &w in c {
+            raw_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    let mut ref_vif = Vif::new(VifUnit::Vif1);
+    let mut ref_vu = vec![0xA5u8; 16 * 1024];
+    let mut ref_pos = 0usize;
+    let mut now = 0u64;
+    while ref_pos < qwords.len() || ref_vif.fifo_len > 0 || ref_vif.cur_qw_rem > 0 {
+        if ref_pos < qwords.len() {
+            ref_pos += ref_vif.transfer_qwords(Direction::ToPeer, &mut qwords[ref_pos..], now);
+        }
+        now += 40;
+        ref_vif.catch_up(now);
+        while let Some((act, mask)) = ref_vif.pop_action_with_mask() {
+            if let VifAction::WriteVuData { qword_addr, value } = act {
+                let off = (usize::from(qword_addr) & 0x03FF) * 16;
+                for (lane, &w) in value.iter().enumerate() {
+                    if ((mask >> lane) & 1) != 0 {
+                        ref_vu[off + lane * 4..off + lane * 4 + 4]
+                            .copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    struct NoopSink;
+    impl crate::VifDirectSink for NoopSink {
+        fn on_path2_words(&mut self, _qwords: &[[u32; 4]], _at: u64) -> usize {
+            0
+        }
+        fn on_action(&mut self, _action: VifAction, _mask: u8, _at: u64) -> bool {
+            true
+        }
+    }
+
+    let mut fast_vif = Vif::new(VifUnit::Vif1);
+    let mut fast_vu = vec![0xA5u8; 16 * 1024];
+    let mut fast_code = vec![0u8; 16 * 1024];
+    let mut fpos = 0usize;
+    let mut fnow = 0u64;
+    let mut sink = NoopSink;
+    while fpos < qwords.len() || fast_vif.fifo_len > 0 || fast_vif.cur_qw_rem > 0 {
+        if fpos < qwords.len() {
+            fpos += fast_vif.push_bytes_fast(&raw_bytes[fpos * 16..]);
+        }
+        fnow += 40;
+        fast_vif.catch_up_direct_streaming(fnow, &mut fast_vu, &mut fast_code, &mut sink);
+    }
+
+    assert_eq!(fast_vu, ref_vu);
+    assert_eq!(fast_vif.read32(REG_STAT, fnow).0, ref_vif.read32(REG_STAT, now).0);
+}
