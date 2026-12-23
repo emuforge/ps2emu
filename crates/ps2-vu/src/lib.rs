@@ -2098,7 +2098,7 @@ fn first_mask_lane(mask: FieldMask) -> usize {
 /// operations 16/16 exact); remaining 1-2 ULP deltas on 4 `ESIN` inputs and
 /// 5 reciprocal mantissas (`ERCPR`, `ERSQRT`, `ERLENG`) are documented in
 /// `docs/hw/vu.md`.
-fn eval_efu(op: EfuOp, fs: [u32; 4], fsf: Bc) -> u32 {
+pub fn eval_efu(op: EfuOp, fs: [u32; 4], fsf: Bc) -> u32 {
     let s = fs[fsf.index()];
     match op {
         EfuOp::Eatan => efu_atan_xy(ONE, s),

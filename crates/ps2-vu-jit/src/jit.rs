@@ -12,15 +12,20 @@ use forge_jit_memory::CodeMemory;
 use ps2_types::Cycle;
 use ps2_types::sched::Timed;
 use ps2_vu::float::{ONE, POS_ZERO};
-use ps2_vu::isa::{Bc, FieldMask, LowerOp, UpperCtrl, UpperOp, decode_lower, decode_upper};
+use ps2_vu::isa::{Bc, EfuOp, FieldMask, LowerOp, UpperCtrl, UpperOp, decode_lower, decode_upper};
 use ps2_vu::pipeline::update_status_from_mac;
-use ps2_vu::{Unit, Vu};
+use ps2_vu::{Unit, Vu, eval_efu};
 
 use crate::VuJitStats;
 use crate::x64::{Asm, Cc, Label, Reg, Xmm};
 
-/// Executable code cache capacity per VU (4 MiB virtual; demand-paged).
-const CODE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Executable code cache capacity per VU (8 MiB virtual; demand-paged so up to
+/// `MAX_CACHED_PROGRAMS` microprograms stay resident across `VIF MPG` swaps).
+const CODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum number of distinct content-hashed VU microprogram images cached
+/// concurrently before resetting the shared code cache.
+const MAX_CACHED_PROGRAMS: usize = 64;
 
 /// Maximum 64-bit VU instruction pairs compiled into one basic block.
 const MAX_BLOCK_PAIRS: usize = 64;
@@ -74,15 +79,20 @@ struct VuJitContext {
     dispatch_ptr: *const *const u8,
     short_dispatch_ptr: *const *const u8,
     exit_trampoline: *const u8,
+    efu_helper: *const u8,
     cycles: u64,
     limit: u64,
     fdiv_ready_at: u64,
+    efu_ready_at: u64,
+    saved_r8: u64,
     clip_p_at: [u64; 4],
     clip_p_bits: [u32; 4],
     mac_p_at: [u64; 4],
     mac_p_val: [u32; 4],
     q: u32,
     pending_q: u32,
+    p_reg: u32,
+    pending_p: u32,
     i_reg: u32,
     clip_flags: u32,
     mac_flags: u32,
@@ -120,15 +130,20 @@ const OFF_ACC_PTR: i32 = offset_of!(VuJitContext, acc_ptr) as i32;
 const OFF_DISPATCH_PTR: i32 = offset_of!(VuJitContext, dispatch_ptr) as i32;
 const OFF_SHORT_DISPATCH_PTR: i32 = offset_of!(VuJitContext, short_dispatch_ptr) as i32;
 const OFF_EXIT_TRAMPOLINE: i32 = offset_of!(VuJitContext, exit_trampoline) as i32;
+const OFF_EFU_HELPER: i32 = offset_of!(VuJitContext, efu_helper) as i32;
 const OFF_CYCLES: i32 = offset_of!(VuJitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(VuJitContext, limit) as i32;
 const OFF_FDIV_READY_AT: i32 = offset_of!(VuJitContext, fdiv_ready_at) as i32;
+const OFF_EFU_READY_AT: i32 = offset_of!(VuJitContext, efu_ready_at) as i32;
+const OFF_SAVED_R8: i32 = offset_of!(VuJitContext, saved_r8) as i32;
 const OFF_CLIP_P_AT: i32 = offset_of!(VuJitContext, clip_p_at) as i32;
 const OFF_CLIP_P_BITS: i32 = offset_of!(VuJitContext, clip_p_bits) as i32;
 const OFF_MAC_P_AT: i32 = offset_of!(VuJitContext, mac_p_at) as i32;
 const OFF_MAC_P_VAL: i32 = offset_of!(VuJitContext, mac_p_val) as i32;
 const OFF_Q: i32 = offset_of!(VuJitContext, q) as i32;
 const OFF_PENDING_Q: i32 = offset_of!(VuJitContext, pending_q) as i32;
+const OFF_P_REG: i32 = offset_of!(VuJitContext, p_reg) as i32;
+const OFF_PENDING_P: i32 = offset_of!(VuJitContext, pending_p) as i32;
 const OFF_I_REG: i32 = offset_of!(VuJitContext, i_reg) as i32;
 const OFF_CLIP_FLAGS: i32 = offset_of!(VuJitContext, clip_flags) as i32;
 const OFF_MAC_FLAGS: i32 = offset_of!(VuJitContext, mac_flags) as i32;
@@ -163,9 +178,90 @@ fn make_jmp_rel32(site: *const u8, target: *const u8) -> [u8; 5] {
     [0xE9, b[0], b[1], b[2], b[3]]
 }
 
+#[inline]
+const fn efu_op_tag(op: EfuOp) -> u32 {
+    match op {
+        EfuOp::Eatan => 0,
+        EfuOp::EatanXy => 1,
+        EfuOp::EatanXz => 2,
+        EfuOp::Eexp => 3,
+        EfuOp::Eleng => 4,
+        EfuOp::Ercpr => 5,
+        EfuOp::Erleng => 6,
+        EfuOp::Ersadd => 7,
+        EfuOp::Ersqrt => 8,
+        EfuOp::Esadd => 9,
+        EfuOp::Esin => 10,
+        EfuOp::Esqrt => 11,
+        EfuOp::Esum => 12,
+    }
+}
+
+/// Evaluates a VU1 EFU operation from compiled x86_64 code via `ps2_vu::eval_efu`
+/// (pure integer arithmetic; zero host MXCSR dependence).
+///
+/// # Safety
+/// `src_vf` must point to a valid aligned/readable `[u32; 4]` (either `&vu.vf[fs]`
+/// or `&ctx.snap_vf`), `op_tag` must be `0..=12`, and `fsf` must be `0..=3`.
+unsafe extern "C" fn jit_efu_helper(src_vf: *const [u32; 4], op_tag: u32, fsf: u32) -> u32 {
+    let op = match op_tag {
+        0 => EfuOp::Eatan,
+        1 => EfuOp::EatanXy,
+        2 => EfuOp::EatanXz,
+        3 => EfuOp::Eexp,
+        4 => EfuOp::Eleng,
+        5 => EfuOp::Ercpr,
+        6 => EfuOp::Erleng,
+        7 => EfuOp::Ersadd,
+        8 => EfuOp::Ersqrt,
+        9 => EfuOp::Esadd,
+        10 => EfuOp::Esin,
+        11 => EfuOp::Esqrt,
+        _ => EfuOp::Esum,
+    };
+    let bc = match fsf & 3 {
+        0 => Bc::X,
+        1 => Bc::Y,
+        2 => Bc::Z,
+        _ => Bc::W,
+    };
+    // SAFETY: Caller guarantees `src_vf` points to a valid `[u32; 4]` inside
+    // `Vu::vf` or `VuJitContext::snap_vf` for the synchronous duration of this call.
+    let fs = unsafe { *src_vf };
+    eval_efu(op, fs, bc)
+}
+
+/// Fast 64-bit content hash over 8-byte aligned VU microcode memory (4 KiB VU0 / 16 KiB VU1).
+#[inline]
+fn hash_vu_code(code: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for chunk in code.as_chunks::<8>().0 {
+        let w = u64::from_le_bytes(*chunk);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    h
+}
+
+/// One content-hashed compiled VU microprogram sharing the parent `CodeMemory`.
+struct CachedProgram {
+    hash: u64,
+    code_snapshot: Vec<u8>,
+    dispatch: Vec<*const u8>,
+    block_cycles: Vec<u8>,
+    short_dispatch: Vec<*const u8>,
+    incoming_links: Vec<Vec<VuLinkSite>>,
+    /// Whether this microprogram (or VU0 external `CFC2`) can read 4-cycle FMAC
+    /// `MAC` flags (`FMAND`, `FMEQ`, `FMOR`).
+    code_reads_mac: bool,
+    /// Whether this microprogram (or VU0 external `CFC2`) can read sticky FMAC
+    /// `Status` flags (`FSAND`, `FSEQ`, `FSOR`).
+    code_reads_status: bool,
+}
+
 /// Native x86_64/SSE2 dynamic recompiler for one PlayStation 2 Vector Unit.
 pub struct VuJit {
     unit: Unit,
+    slots: usize,
     code_mask: u16,
     data_qw_mask: u32,
     code: CodeMemory,
@@ -174,19 +270,11 @@ pub struct VuJit {
     exit_uncompiled_trampoline: *const u8,
     exit_interp_trampoline: *const u8,
     exit_near_limit_trampoline: *const u8,
-    dispatch: Vec<*const u8>,
-    block_cycles: Vec<u8>,
-    short_dispatch: Vec<*const u8>,
-    incoming_links: Vec<Vec<VuLinkSite>>,
+    programs: Vec<CachedProgram>,
+    active_prog: usize,
     ctx: Box<VuJitContext>,
     asm: Asm,
     cached_code_gen: u64,
-    /// Whether the loaded microprogram (or VU0 external `CFC2`) can read
-    /// 4-cycle FMAC `MAC` flags (`FMAND`, `FMEQ`, `FMOR`).
-    code_reads_mac: bool,
-    /// Whether the loaded microprogram (or VU0 external `CFC2`) can read
-    /// sticky FMAC `Status` flags (`FSAND`, `FSEQ`, `FSOR`).
-    code_reads_status: bool,
     stats: VuJitStats,
 }
 
@@ -498,13 +586,18 @@ fn compute_block_mac_modes(
 
     let mut last_fdiv_w: Option<usize> = None;
     for (k, &(_, _, _, lower)) in pairs.iter().enumerate() {
-        let is_fdiv_stall = matches!(
+        let is_pipe_stall = matches!(
             lower,
-            LowerOp::WaitQ | LowerOp::Div { .. } | LowerOp::Sqrt { .. } | LowerOp::Rsqrt { .. }
+            LowerOp::WaitQ
+                | LowerOp::Div { .. }
+                | LowerOp::Sqrt { .. }
+                | LowerOp::Rsqrt { .. }
+                | LowerOp::WaitP
+                | LowerOp::Efu { .. }
         );
-        if is_fdiv_stall {
+        if is_pipe_stall {
             last_fdiv_w = Some(k);
-            // Any early FDIV stall exit at pair `k` can exit the block at cycle `k`
+            // Any early FDIV/EFU stall exit at pair `k` can exit the block at cycle `k`
             // (and later resume at `k`), so keep in-flight MAC flags live whenever
             // either block exit OR a later pair in `k..count` reads MAC flags.
             if exit_reaches_mac || has_later_fm[k] {
@@ -573,11 +666,7 @@ impl VuJit {
             exit_near_limit_trampoline,
         ) = emit_trampolines(&mut code, &mut asm)?;
 
-        let dispatch = vec![exit_uncompiled_trampoline; slots];
-        let block_cycles = vec![0u8; slots];
-        let short_dispatch = vec![exit_near_limit_trampoline; slots];
-        let incoming_links = vec![Vec::new(); slots];
-        let mut ctx = Box::new(VuJitContext {
+        let ctx = Box::new(VuJitContext {
             lane_masks: build_lane_masks(),
             abs_mask: [0x7FFF_FFFF; 4],
             sign_mask: [0x8000_0000; 4],
@@ -597,18 +686,23 @@ impl VuJit {
             vi_ptr: core::ptr::null_mut(),
             data_ptr: core::ptr::null_mut(),
             acc_ptr: core::ptr::null_mut(),
-            dispatch_ptr: dispatch.as_ptr(),
-            short_dispatch_ptr: short_dispatch.as_ptr(),
+            dispatch_ptr: core::ptr::null(),
+            short_dispatch_ptr: core::ptr::null(),
             exit_trampoline,
+            efu_helper: jit_efu_helper as *const () as *const u8,
             cycles: 0,
             limit: 0,
             fdiv_ready_at: u64::MAX,
+            efu_ready_at: u64::MAX,
+            saved_r8: 0,
             clip_p_at: [u64::MAX; 4],
             clip_p_bits: [0; 4],
             mac_p_at: [u64::MAX; 4],
             mac_p_val: [0; 4],
             q: 0,
             pending_q: 0,
+            p_reg: 0,
+            pending_p: 0,
             i_reg: 0,
             clip_flags: 0,
             mac_flags: 0,
@@ -623,11 +717,10 @@ impl VuJit {
             branch_pending: 0,
             interlock_released: 0,
         });
-        ctx.dispatch_ptr = dispatch.as_ptr();
-        ctx.short_dispatch_ptr = short_dispatch.as_ptr();
 
         Ok(Self {
             unit,
+            slots,
             code_mask,
             data_qw_mask,
             code,
@@ -636,15 +729,11 @@ impl VuJit {
             exit_uncompiled_trampoline,
             exit_interp_trampoline,
             exit_near_limit_trampoline,
-            dispatch,
-            block_cycles,
-            short_dispatch,
-            incoming_links,
+            programs: Vec::with_capacity(MAX_CACHED_PROGRAMS),
+            active_prog: 0,
             ctx,
             asm,
             cached_code_gen: u64::MAX,
-            code_reads_mac: unit == Unit::Vu0,
-            code_reads_status: unit == Unit::Vu0,
             stats: VuJitStats::default(),
         })
     }
@@ -672,13 +761,61 @@ impl VuJit {
         self.exit_interp_trampoline = exit_interp_trampoline;
         self.exit_near_limit_trampoline = exit_near_limit_trampoline;
         self.ctx.exit_trampoline = exit_trampoline;
-        self.dispatch.fill(exit_uncompiled_trampoline);
-        self.block_cycles.fill(0);
-        self.short_dispatch.fill(exit_near_limit_trampoline);
-        for links in &mut self.incoming_links {
-            links.clear();
-        }
+        self.ctx.dispatch_ptr = core::ptr::null();
+        self.ctx.short_dispatch_ptr = core::ptr::null();
+        self.programs.clear();
+        self.active_prog = 0;
+        self.cached_code_gen = u64::MAX;
         self.stats.flushes += 1;
+    }
+
+    /// Selects an existing content-hashed `CachedProgram` matching `code`, or
+    /// creates a new cache entry (flushing only when all `MAX_CACHED_PROGRAMS`
+    /// slots or `CodeMemory` are full).
+    fn select_or_create_program(&mut self, code: &[u8]) {
+        let hash = hash_vu_code(code);
+        if !self.programs.is_empty() {
+            let cur = &self.programs[self.active_prog];
+            if cur.hash == hash && cur.code_snapshot.as_slice() == code {
+                self.ctx.dispatch_ptr = cur.dispatch.as_ptr();
+                self.ctx.short_dispatch_ptr = cur.short_dispatch.as_ptr();
+                return;
+            }
+            if let Some(idx) = self
+                .programs
+                .iter()
+                .position(|p| p.hash == hash && p.code_snapshot.as_slice() == code)
+            {
+                self.active_prog = idx;
+                let prog = &self.programs[idx];
+                self.ctx.dispatch_ptr = prog.dispatch.as_ptr();
+                self.ctx.short_dispatch_ptr = prog.short_dispatch.as_ptr();
+                return;
+            }
+        }
+        if self.programs.len() >= MAX_CACHED_PROGRAMS
+            || self.code.used() + 65_536 > self.code.capacity()
+        {
+            self.invalidate_all();
+        }
+        let (code_reads_mac, code_reads_status) =
+            if self.unit == Unit::Vu1 { scan_code_flag_reads(code) } else { (true, true) };
+        let prog = CachedProgram {
+            hash,
+            code_snapshot: code.to_vec(),
+            dispatch: vec![self.exit_uncompiled_trampoline; self.slots],
+            block_cycles: vec![0u8; self.slots],
+            short_dispatch: vec![self.exit_near_limit_trampoline; self.slots],
+            incoming_links: vec![Vec::new(); self.slots],
+            code_reads_mac,
+            code_reads_status,
+        };
+        let idx = self.programs.len();
+        self.programs.push(prog);
+        self.active_prog = idx;
+        let prog = &self.programs[idx];
+        self.ctx.dispatch_ptr = prog.dispatch.as_ptr();
+        self.ctx.short_dispatch_ptr = prog.short_dispatch.as_ptr();
     }
 
     /// Advances `vu` to `to` using native x86_64/SSE2 compiled blocks whenever
@@ -971,11 +1108,11 @@ impl VuJit {
             }
 
             // Use the exact interpreter for non-running pipelines, pending E-bit
-            // delay slots, branch delay slots, EFU, or XGKICK double-kick stall.
+            // delay slots, branch delay slots, or XGKICK double-kick stall.
             if !vu.running
                 || vu.e_delay
                 || vu.branch_pending
-                || (IS_VU1 && (vu.efu.busy || vu.xgkick.stall_after_second))
+                || (IS_VU1 && vu.xgkick.stall_after_second)
             {
                 vu.step_one_cycle();
                 if IS_VU1
@@ -989,19 +1126,9 @@ impl VuJit {
             }
 
             if !ctx_ptrs_ready {
-                if self.cached_code_gen != vu.code_gen.0 {
-                    if self.cached_code_gen != u64::MAX {
-                        self.invalidate_all();
-                    }
+                if self.cached_code_gen != vu.code_gen.0 || self.programs.is_empty() {
+                    self.select_or_create_program(&vu.code);
                     self.cached_code_gen = vu.code_gen.0;
-                    if IS_VU1 {
-                        let (rm, rs) = scan_code_flag_reads(&vu.code);
-                        self.code_reads_mac = rm;
-                        self.code_reads_status = rs;
-                    } else {
-                        self.code_reads_mac = true;
-                        self.code_reads_status = true;
-                    }
                 }
                 vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
                 vu.vi[0] = 0;
@@ -1016,7 +1143,7 @@ impl VuJit {
 
             let tpc = (vu.tpc & self.code_mask) as usize;
             let slot = tpc >> 3;
-            let mut ptr = self.dispatch[slot];
+            let mut ptr = self.programs[self.active_prog].dispatch[slot];
             if ptr == self.exit_uncompiled_trampoline {
                 ptr = self.compile_block(&vu.code, tpc as u16);
             }
@@ -1044,8 +1171,10 @@ impl VuJit {
                 self.stats.interp_cycles += 1;
                 continue;
             }
-            if vu.at.saturating_add(u64::from(self.block_cycles[slot])) > to {
-                let mut sptr = self.short_dispatch[slot];
+            if vu.at.saturating_add(u64::from(self.programs[self.active_prog].block_cycles[slot]))
+                > to
+            {
+                let mut sptr = self.programs[self.active_prog].short_dispatch[slot];
                 if sptr == self.exit_near_limit_trampoline {
                     sptr = self.compile_block_inner(&vu.code, tpc as u16, true);
                 }
@@ -1069,13 +1198,20 @@ impl VuJit {
             } else {
                 u64::MAX
             };
+            let efu_ready_at = if IS_VU1 && vu.efu.busy {
+                start_at.saturating_add(u64::from(vu.efu.cycles_left))
+            } else {
+                u64::MAX
+            };
 
-            let track_mac = self.code_reads_mac || self.code_reads_status;
-            let track_status = self.code_reads_status;
+            let track_mac = self.programs[self.active_prog].code_reads_mac
+                || self.programs[self.active_prog].code_reads_status;
+            let track_status = self.programs[self.active_prog].code_reads_status;
             {
                 let ctx = &mut *self.ctx;
                 ctx.cycles = start_at;
                 ctx.fdiv_ready_at = fdiv_ready_at;
+                ctx.efu_ready_at = efu_ready_at;
 
                 // Transfer any pending 4-cycle FMAC CLIP (and MAC when tracked)
                 // updates into the JIT FIFOs (newest at slot 0, oldest at highest
@@ -1128,6 +1264,10 @@ impl VuJit {
 
                 ctx.q = vu.q;
                 ctx.pending_q = vu.fdiv.pending_q;
+                if IS_VU1 {
+                    ctx.p_reg = vu.p;
+                    ctx.pending_p = vu.efu.pending_p;
+                }
                 ctx.i_reg = vu.i;
                 ctx.clip_flags = vu.clip_flags & 0x00FF_FFFF;
                 if track_mac {
@@ -1209,18 +1349,19 @@ impl VuJit {
                     if !vu.xgkick.stall_after_second {
                         let next_tpc = (self.ctx.tpc as u16) & self.code_mask;
                         let next_slot = usize::from(next_tpc >> 3);
-                        let mut next_ptr = self.dispatch[next_slot];
+                        let mut next_ptr = self.programs[self.active_prog].dispatch[next_slot];
                         if next_ptr == self.exit_uncompiled_trampoline {
                             next_ptr = self.compile_block(&vu.code, next_tpc);
                         }
                         if next_ptr != self.exit_interp_trampoline {
-                            let target_ptr = if end_at
-                                .saturating_add(u64::from(self.block_cycles[next_slot]))
-                                <= to
+                            let target_ptr = if end_at.saturating_add(u64::from(
+                                self.programs[self.active_prog].block_cycles[next_slot],
+                            )) <= to
                             {
                                 next_ptr
                             } else {
-                                let mut sptr = self.short_dispatch[next_slot];
+                                let mut sptr =
+                                    self.programs[self.active_prog].short_dispatch[next_slot];
                                 if sptr == self.exit_near_limit_trampoline {
                                     sptr = self.compile_block_inner(&vu.code, next_tpc, true);
                                 }
@@ -1262,6 +1403,23 @@ impl VuJit {
                     vu.fdiv.busy = true;
                     vu.fdiv.pending_q = self.ctx.pending_q;
                     vu.fdiv.cycles_left = (self.ctx.fdiv_ready_at - end_at).min(255) as u8;
+                }
+
+                // Sync VU1 EFU pipeline completion state back to `vu.efu`.
+                if IS_VU1 {
+                    vu.p = self.ctx.p_reg;
+                    if self.ctx.efu_ready_at == u64::MAX {
+                        vu.efu.busy = false;
+                        vu.efu.cycles_left = 0;
+                    } else if self.ctx.efu_ready_at <= end_at {
+                        vu.p = self.ctx.pending_p;
+                        vu.efu.busy = false;
+                        vu.efu.cycles_left = 0;
+                    } else {
+                        vu.efu.busy = true;
+                        vu.efu.pending_p = self.ctx.pending_p;
+                        vu.efu.cycles_left = (self.ctx.efu_ready_at - end_at).min(255) as u8;
+                    }
                 }
 
                 // Advance pending FMAC hazard/MAC-flag slots for elapsed JIT cycles.
@@ -1456,6 +1614,7 @@ impl VuJit {
     ) -> *const u8 {
         if self.code.used() + 32_768 > self.code.capacity() {
             self.invalidate_all();
+            self.select_or_create_program(code);
         }
 
         let mask = self.code_mask;
@@ -1489,7 +1648,7 @@ impl VuJit {
                 // Inline E-bit pair + its delay-slot pair natively when both are inlineable.
                 if count + 2 <= MAX_BLOCK_PAIRS
                     && !is_lower_branch(lower)
-                    && can_inline_lower(lower)
+                    && can_inline_lower(lower, is_vu1)
                 {
                     let ds_pc = pc.wrapping_add(8) & mask;
                     let ds_off = usize::from(ds_pc);
@@ -1512,7 +1671,7 @@ impl VuJit {
                         && !ds_ctrl.t
                         && can_inline_upper(ds_u)
                         && !is_lower_branch(ds_l)
-                        && can_inline_lower(ds_l)
+                        && can_inline_lower(ds_l, is_vu1)
                     {
                         pairs[count] = (pc, ctrl, upper, lower);
                         pairs[count + 1] = (ds_pc, ds_ctrl, ds_u, ds_l);
@@ -1559,7 +1718,7 @@ impl VuJit {
                 }
                 break;
             }
-            if !can_inline_lower(lower) {
+            if !can_inline_lower(lower, is_vu1) {
                 stopped_interp = true;
                 break;
             }
@@ -1570,11 +1729,12 @@ impl VuJit {
 
         let slot = usize::from(start_tpc >> 3);
         if count == 0 {
+            let prog = &mut self.programs[self.active_prog];
             if step_checked {
-                self.short_dispatch[slot] = self.exit_interp_trampoline;
+                prog.short_dispatch[slot] = self.exit_interp_trampoline;
             } else {
-                self.dispatch[slot] = self.exit_interp_trampoline;
-                self.block_cycles[slot] = 0;
+                prog.dispatch[slot] = self.exit_interp_trampoline;
+                prog.block_cycles[slot] = 0;
             }
             return self.exit_interp_trampoline;
         }
@@ -1605,19 +1765,21 @@ impl VuJit {
                 && !ds_ctrl.t
                 && can_inline_upper(ds_upper)
                 && !is_lower_branch(ds_lower)
-                && can_inline_lower(ds_lower);
+                && can_inline_lower(ds_lower, is_vu1);
             ds_ok && static_branch_target(br_lower, br_pc, mask) == Some(start_tpc)
         } else {
             false
         };
 
+        let prog_reads_mac = self.programs[self.active_prog].code_reads_mac;
+        let prog_reads_status = self.programs[self.active_prog].code_reads_status;
         let (reaches_mac, reaches_status) = block_can_reach_flag_read(
             code,
             start_tpc,
             mask,
             is_vu1,
-            self.code_reads_mac,
-            self.code_reads_status,
+            prog_reads_mac,
+            prog_reads_status,
         );
         // For VU1 blocks ending with E-bit, no successor executes in the same
         // microprogram so exit-live MAC flags are dead unless a flag reader exists
@@ -1639,8 +1801,8 @@ impl VuJit {
                     fallthrough_tpc,
                     mask,
                     is_vu1,
-                    self.code_reads_mac,
-                    self.code_reads_status,
+                    prog_reads_mac,
+                    prog_reads_status,
                 )
                 .0
             }
@@ -1654,7 +1816,7 @@ impl VuJit {
                 && !ds_ctrl.t
                 && can_inline_upper(ds_upper)
                 && !is_lower_branch(ds_lower)
-                && can_inline_lower(ds_lower)
+                && can_inline_lower(ds_lower, is_vu1)
         } else {
             false
         };
@@ -1878,7 +2040,7 @@ impl VuJit {
                 && !ds_ctrl.t
                 && can_inline_upper(ds_upper)
                 && !is_lower_branch(ds_lower)
-                && can_inline_lower(ds_lower);
+                && can_inline_lower(ds_lower, is_vu1);
 
             if ds_inlineable {
                 let fallthrough_tpc = ds_pc.wrapping_add(8) & mask;
@@ -2046,17 +2208,19 @@ impl VuJit {
         let bytes = self.asm.finish();
         let Some(ptr) = self.code.push(bytes) else {
             self.invalidate_all();
+            self.select_or_create_program(code);
             return self.exit_interp_trampoline;
         };
         self.stats.blocks_compiled += 1;
 
+        let prog = &mut self.programs[self.active_prog];
         if step_checked {
-            self.short_dispatch[slot] = ptr;
+            prog.short_dispatch[slot] = ptr;
             for pl in pending_links {
                 let site = ptr.wrapping_add(pl.site_off);
                 let tslot = usize::from(pl.target_tpc >> 3);
-                self.incoming_links[tslot].push(VuLinkSite { site });
-                let tptr = self.dispatch[tslot];
+                prog.incoming_links[tslot].push(VuLinkSite { site });
+                let tptr = prog.dispatch[tslot];
                 if tptr != self.exit_uncompiled_trampoline && tptr != self.exit_interp_trampoline {
                     let patch = make_jmp_rel32(site, tptr);
                     // SAFETY: Nothing executes in `self.code` during compilation,
@@ -2069,14 +2233,14 @@ impl VuJit {
             return ptr;
         }
 
-        self.dispatch[slot] = ptr;
-        self.block_cycles[slot] = effective_count as u8;
+        prog.dispatch[slot] = ptr;
+        prog.block_cycles[slot] = effective_count as u8;
 
         for pl in pending_links {
             let site = ptr.wrapping_add(pl.site_off);
             let tslot = usize::from(pl.target_tpc >> 3);
-            self.incoming_links[tslot].push(VuLinkSite { site });
-            let tptr = self.dispatch[tslot];
+            prog.incoming_links[tslot].push(VuLinkSite { site });
+            let tptr = prog.dispatch[tslot];
             if tptr != self.exit_uncompiled_trampoline && tptr != self.exit_interp_trampoline {
                 let patch = make_jmp_rel32(site, tptr);
                 // SAFETY: Nothing executes in `self.code` during `compile_block`,
@@ -2086,7 +2250,7 @@ impl VuJit {
                 }
             }
         }
-        for &ls in &self.incoming_links[slot] {
+        for &ls in &prog.incoming_links[slot] {
             let patch = make_jmp_rel32(ls.site, ptr);
             // SAFETY: Nothing executes in `self.code` during `compile_block`,
             // and `ls.site` is a valid 5-byte `jmp rel32` site in `self.code`.
@@ -2281,47 +2445,48 @@ const fn is_lower_branch(op: LowerOp) -> bool {
 }
 
 #[inline]
-const fn can_inline_lower(op: LowerOp) -> bool {
-    matches!(
-        op,
+const fn can_inline_lower(op: LowerOp, is_vu1: bool) -> bool {
+    match op {
         LowerOp::Nop
-            | LowerOp::Loi(_)
-            | LowerOp::Div { .. }
-            | LowerOp::Sqrt { .. }
-            | LowerOp::Rsqrt { .. }
-            | LowerOp::WaitQ
-            | LowerOp::Iadd { .. }
-            | LowerOp::Isub { .. }
-            | LowerOp::Iaddi { .. }
-            | LowerOp::Iaddiu { .. }
-            | LowerOp::Isubiu { .. }
-            | LowerOp::Iand { .. }
-            | LowerOp::Ior { .. }
-            | LowerOp::Move { .. }
-            | LowerOp::Mr32 { .. }
-            | LowerOp::Lqi { .. }
-            | LowerOp::Sqi { .. }
-            | LowerOp::Lqd { .. }
-            | LowerOp::Sqd { .. }
-            | LowerOp::Lq { .. }
-            | LowerOp::Sq { .. }
-            | LowerOp::Mtir { .. }
-            | LowerOp::Mfir { .. }
-            | LowerOp::Ilwr { .. }
-            | LowerOp::Iswr { .. }
-            | LowerOp::Ilw { .. }
-            | LowerOp::Isw { .. }
-            | LowerOp::Fcset { .. }
-            | LowerOp::Fcget { .. }
-            | LowerOp::Fcand { .. }
-            | LowerOp::Fcor { .. }
-            | LowerOp::Fceq { .. }
-            | LowerOp::Fmand { .. }
-            | LowerOp::Fmeq { .. }
-            | LowerOp::Fmor { .. }
-            | LowerOp::Xitop { .. }
-            | LowerOp::Xtop { .. }
-    )
+        | LowerOp::Loi(_)
+        | LowerOp::Div { .. }
+        | LowerOp::Sqrt { .. }
+        | LowerOp::Rsqrt { .. }
+        | LowerOp::WaitQ
+        | LowerOp::Iadd { .. }
+        | LowerOp::Isub { .. }
+        | LowerOp::Iaddi { .. }
+        | LowerOp::Iaddiu { .. }
+        | LowerOp::Isubiu { .. }
+        | LowerOp::Iand { .. }
+        | LowerOp::Ior { .. }
+        | LowerOp::Move { .. }
+        | LowerOp::Mr32 { .. }
+        | LowerOp::Lqi { .. }
+        | LowerOp::Sqi { .. }
+        | LowerOp::Lqd { .. }
+        | LowerOp::Sqd { .. }
+        | LowerOp::Lq { .. }
+        | LowerOp::Sq { .. }
+        | LowerOp::Mtir { .. }
+        | LowerOp::Mfir { .. }
+        | LowerOp::Ilwr { .. }
+        | LowerOp::Iswr { .. }
+        | LowerOp::Ilw { .. }
+        | LowerOp::Isw { .. }
+        | LowerOp::Fcset { .. }
+        | LowerOp::Fcget { .. }
+        | LowerOp::Fcand { .. }
+        | LowerOp::Fcor { .. }
+        | LowerOp::Fceq { .. }
+        | LowerOp::Fmand { .. }
+        | LowerOp::Fmeq { .. }
+        | LowerOp::Fmor { .. }
+        | LowerOp::Xitop { .. }
+        | LowerOp::Xtop { .. } => true,
+        LowerOp::Mfp { .. } | LowerOp::WaitP | LowerOp::Efu { .. } => is_vu1,
+        _ => false,
+    }
 }
 
 /// Returns the non-zero VF register written by `upper`, if any.
@@ -2374,6 +2539,7 @@ const fn lower_reads_vf(op: LowerOp, vf_reg: u8) -> bool {
             (fs & 0x1F) == vf_reg || (ft & 0x1F) == vf_reg
         }
         LowerOp::Sqrt { ft, .. } => (ft & 0x1F) == vf_reg,
+        LowerOp::Efu { fs, .. } => (fs & 0x1F) == vf_reg,
         _ => false,
     }
 }
@@ -2688,6 +2854,10 @@ fn select_pinned_fmac_vfs(
     pairs: &[(u16, UpperCtrl, UpperOp, LowerOp)],
     is_self_loop: bool,
 ) -> PinnedVfs {
+    // Blocks invoking `jit_efu_helper` clobber caller-saved XMM12..XMM15.
+    if pairs.iter().any(|p| matches!(p.3, LowerOp::Efu { .. })) {
+        return PinnedVfs::empty();
+    }
     let mut fmac_reads = [0u16; 32];
     let mut ineligible = [false; 32];
     ineligible[0] = true; // vf00 is already sanitized constant
@@ -2700,7 +2870,8 @@ fn select_pinned_fmac_vfs(
             LowerOp::Lq { ft, .. }
             | LowerOp::Lqi { ft, .. }
             | LowerOp::Lqd { ft, .. }
-            | LowerOp::Mfir { ft, .. } => {
+            | LowerOp::Mfir { ft, .. }
+            | LowerOp::Mfp { ft, .. } => {
                 ineligible[(ft & 0x1F) as usize] = true;
             }
             LowerOp::Move { ft, fs, .. } | LowerOp::Mr32 { ft, fs, .. } => {
@@ -2889,6 +3060,18 @@ fn emit_pair(
             stall_limit_exits,
             fdiv_near_limit_exits,
         );
+    } else if is_vu1 && matches!(lower, LowerOp::WaitP | LowerOp::Efu { .. }) {
+        emit_efu_pair_guard(
+            a,
+            cur_pc,
+            cycle_idx,
+            remaining_cycles,
+            step_checked,
+            delay_fallthrough,
+            matches!(lower, LowerOp::Efu { .. }),
+            stall_limit_exits,
+            fdiv_near_limit_exits,
+        );
     }
     let saved_vf = upper_dest_vf(upper).filter(|&u_fd| lower_reads_vf(lower, u_fd));
     let saved_vf_san = saved_vf.map_or(0, |r| san.vf[(r & 0x1F) as usize]);
@@ -2905,10 +3088,11 @@ fn emit_pair(
         saved_vf,
         data_qw_mask,
         is_vu1,
+        step_checked,
         commit_status,
         slow_exits,
     );
-    // Update `san` and `vfc` for lower ops that overwrite `vf[ft]` or `I`.
+    // Update `san` and `vfc` for lower ops that overwrite `vf[ft]`, `I`, or clobber XMMs.
     match lower {
         LowerOp::Loi(imm) => {
             san.i_ok = (imm & 0x7F80_0000) != 0x7F80_0000;
@@ -2916,9 +3100,13 @@ fn emit_pair(
         LowerOp::Lq { dest, ft, .. }
         | LowerOp::Lqi { dest, ft, .. }
         | LowerOp::Lqd { dest, ft, .. }
-        | LowerOp::Mfir { dest, ft, .. } => {
+        | LowerOp::Mfir { dest, ft, .. }
+        | LowerOp::Mfp { dest, ft } => {
             san.mark_vf(ft, dest.0, false);
             vfc.invalidate(ft);
+        }
+        LowerOp::Efu { .. } => {
+            vfc.clear_all();
         }
         LowerOp::Move { dest, ft, fs } => {
             let src_mask = if saved_vf == Some(fs & 0x1F) {
@@ -3822,6 +4010,7 @@ fn emit_lower(
     saved_vf: Option<u8>,
     data_qw_mask: u32,
     is_vu1: bool,
+    step_checked: bool,
     commit_status: bool,
     _slow_exits: &mut Vec<(Label, u16, i32)>,
 ) {
@@ -4253,8 +4442,121 @@ fn emit_lower(
                 a.mov_mr16(Reg::R12, vi_off(it), Reg::Rax);
             }
         }
+        LowerOp::WaitP => {
+            // EFU stall/fast-forward already handled by `emit_efu_pair_guard`.
+        }
+        LowerOp::Mfp { dest, ft } => {
+            emit_efu_check_commit(a, cycle_idx);
+            if (ft & 0x1F) != 0 {
+                a.movss_xm(Xmm::Xmm0, Reg::Rbp, OFF_P_REG);
+                a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0x00);
+                emit_masked_store_vec(a, Reg::Rbx, vf_off(ft), dest, Xmm::Xmm0);
+            }
+        }
+        LowerOp::Efu { op, fs, fsf } => {
+            // Save live `Xmm11` (`acc`) and optional step-checked `R8` before calling
+            // `jit_efu_helper(src_vf_ptr, op_tag, fsf)` (System V ABI; `Rsp % 16 == 0`).
+            a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
+            a.movups_mx(Reg::Rax, 0, Xmm::Xmm11);
+            if step_checked {
+                a.mov_mr64(Reg::Rbp, OFF_SAVED_R8, Reg::R8);
+            }
+            let r = fs & 0x1F;
+            if saved_vf == Some(r) {
+                a.lea_mem(Reg::Rdi, Reg::Rbp, OFF_SNAP_VF);
+            } else {
+                a.lea_mem(Reg::Rdi, Reg::Rbx, vf_off(r));
+            }
+            a.mov_ri32(Reg::Rsi, efu_op_tag(op));
+            a.mov_ri32(Reg::Rdx, fsf.index() as u32);
+            a.call_mem(Reg::Rbp, OFF_EFU_HELPER);
+            a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
+            // Restore pinned XMM constants, live `acc` (`Xmm11`), and optional `R8`.
+            a.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_EXP_MASK);
+            a.movups_xm(Xmm::Xmm9, Reg::Rbp, OFF_EXP_LSB_MASK);
+            a.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_MANT_MASK);
+            a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
+            a.movups_xm(Xmm::Xmm11, Reg::Rax, 0);
+            if step_checked {
+                a.mov_rm64(Reg::R8, Reg::Rbp, OFF_SAVED_R8);
+            }
+            a.lea_mem(Reg::Rcx, Reg::R13, cycle_idx + i32::from(op.latency()));
+            a.mov_mr64(Reg::Rbp, OFF_EFU_READY_AT, Reg::Rcx);
+        }
         _ => unreachable!("non-inlineable lower op"),
     }
+}
+
+/// Commits `pending_p -> p_reg` if `efu_ready_at <= r13 + cycle_idx`.
+fn emit_efu_check_commit(a: &mut Asm, cycle_idx: i32) {
+    let lbl_done = a.new_label();
+    a.lea_mem(Reg::Rax, Reg::R13, cycle_idx);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_EFU_READY_AT);
+    a.cmp_rr64(Reg::Rax, Reg::Rdx);
+    a.jcc(Cc::B, lbl_done);
+    a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_P);
+    a.mov_mr32(Reg::Rbp, OFF_P_REG, Reg::Rcx);
+    a.mov_mi32(Reg::Rbp, OFF_EFU_READY_AT, u32::MAX);
+    a.mov_mi32(Reg::Rbp, OFF_EFU_READY_AT + 4, u32::MAX);
+    a.bind(lbl_done);
+}
+
+/// Guards VU1 `WAITP` and `EFU` ops: stalls while `cycles_left > 1`
+/// (`r13 + cycle_idx < efu_ready_at - 1`), and when `is_efu == true` commits any
+/// completing writeback (`cycles_left <= 1`) into `ctx.p_reg` before starting
+/// the new EFU operation.
+#[allow(clippy::too_many_arguments)]
+fn emit_efu_pair_guard(
+    a: &mut Asm,
+    cur_pc: u16,
+    cycle_idx: i32,
+    remaining_cycles: i32,
+    step_checked: bool,
+    delay_fallthrough: Option<u16>,
+    is_efu: bool,
+    stall_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
+    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
+) {
+    let lbl_ok = a.new_label();
+    let lbl_ready = a.new_label();
+    let lbl_stall_limit = a.new_label();
+    stall_limit_exits.push((lbl_stall_limit, cur_pc, delay_fallthrough));
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_EFU_READY_AT);
+    // If efu_ready_at == u64::MAX (idle), rdx + 1 == 0.
+    a.lea_mem(Reg::Rcx, Reg::Rdx, 1);
+    a.xor_rr32(Reg::Rax, Reg::Rax);
+    a.cmp_rr64(Reg::Rcx, Reg::Rax);
+    a.jcc(Cc::E, lbl_ok);
+    // `rdx = stall_until = efu_ready_at - 1` (writeback stage does not stall).
+    a.sub_ri64(Reg::Rdx, 1);
+    // If `r13 + cycle_idx >= stall_until`, no stall needed.
+    a.lea_mem(Reg::Rax, Reg::R13, cycle_idx);
+    a.cmp_rr64(Reg::Rax, Reg::Rdx);
+    a.jcc(Cc::Ae, lbl_ready);
+    // Still stalling: if `stall_until >= r14`, fast-forward to `r14` and exit EXIT_LIMIT.
+    a.cmp_rr64(Reg::Rdx, Reg::R14);
+    a.jcc(Cc::Ae, lbl_stall_limit);
+    if !step_checked {
+        let lbl_efu_near = a.new_label();
+        fdiv_near_limit_exits.push((lbl_efu_near, cur_pc, delay_fallthrough));
+        a.lea_mem(Reg::Rax, Reg::Rdx, remaining_cycles);
+        a.cmp_rr64(Reg::Rax, Reg::R14);
+        a.jcc(Cc::A, lbl_efu_near);
+    } else {
+        a.mov_rr64(Reg::R8, Reg::R14);
+        a.sub_rr64(Reg::R8, Reg::Rdx);
+    }
+    // Fast-forward `r13 = stall_until - cycle_idx` so `r13 + cycle_idx == efu_ready_at - 1`.
+    a.mov_rr64(Reg::R13, Reg::Rdx);
+    if cycle_idx != 0 {
+        a.sub_ri64(Reg::R13, cycle_idx);
+    }
+    a.bind(lbl_ready);
+    if is_efu {
+        a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_P);
+        a.mov_mr32(Reg::Rbp, OFF_P_REG, Reg::Rcx);
+    }
+    a.bind(lbl_ok);
 }
 
 /// Guards starting a new FDIV op (`DIV`/`SQRT`/`RSQRT`): commits any completed
@@ -5176,7 +5478,7 @@ mod tests {
         jit.catch_up(&mut vu_j, 400);
         assert_eq!(vu_j.data[4 * 16..6 * 16], vu_i.data[4 * 16..6 * 16]);
         assert_eq!(vu_j.vf[12], vu_i.vf[12]);
-        assert_eq!(jit.stats().flushes, 1);
+        assert_eq!(jit.stats().flushes, 0);
     }
 
     #[test]
@@ -5510,5 +5812,117 @@ mod tests {
         }
         assert!(!vu_j.running);
         assert_eq!(vu_j.vf[3], [f(5.0), f(10.0), f(15.0), f(1.0)]);
+    }
+
+    #[test]
+    fn vu1_jit_multi_program_cache_avoids_flush_on_mpg_swap() {
+        // Simulates repeated `VIF1 MPG` shader swaps across 3 distinct VU1
+        // microprograms and verifies content-hashed caching hits with zero
+        // code-cache flushes or recompilation after warmup.
+        let u_nop = enc_u_nop(UpperCtrl::default());
+        let u_nop_e = enc_u_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
+        let l_nop = 0x8000_033Cu32;
+        let l_iaddiu = |it: u32, imm: u32| -> u32 { (0x08u32 << 25) | (it << 16) | (imm & 0x7FFF) };
+
+        let load_prog = |vu: &mut Vu, imm: u32| {
+            vu.write_micro_pair(0, u_nop, l_iaddiu(1, imm));
+            vu.write_micro_pair(1, u_nop_e, l_nop);
+            vu.write_micro_pair(2, u_nop, l_nop);
+            vu.start_micro(0);
+        };
+
+        let mut vu_i = Vu::new(Unit::Vu1);
+        let mut vu_j = Vu::new(Unit::Vu1);
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        let mut cursor = 0u64;
+        let mut blocks_after_warmup = 0u64;
+
+        for round in 0..8u32 {
+            for imm in [11u32, 29, 73] {
+                load_prog(&mut vu_i, imm);
+                load_prog(&mut vu_j, imm);
+                cursor += 16;
+                vu_i.catch_up(cursor);
+                jit.catch_up(&mut vu_j, cursor);
+                assert_eq!(vu_j.vi[1], imm as u16);
+                assert_eq!(vu_j.vi, vu_i.vi);
+                assert!(!vu_j.running);
+            }
+            if round == 0 {
+                blocks_after_warmup = jit.stats().blocks_compiled;
+            }
+        }
+        assert_eq!(jit.stats().flushes, 0);
+        assert_eq!(jit.stats().blocks_compiled, blocks_after_warmup);
+        assert_eq!(jit.stats().interp_cycles, 0);
+    }
+
+    #[test]
+    fn vu1_jit_efu_waitp_mfp_and_back_to_back_writeback_match_interpreter() {
+        // Tests VU1 EFU (`ESADD` latency 11, `ERLENG` latency 24), early `MFP`
+        // reading old `P`, `WAITP` stalling 1 cycle less than latency, back-to-back
+        // EFU on the writeback cycle (`commit_writeback`), and mid-stall slicing.
+        let mut vu_i = Vu::new(Unit::Vu1);
+        vu_i.vf[1] = [f(3.0), f(4.0), f(0.0), f(1.0)]; // ESADD = 25.0, ERLENG = 0.2
+        vu_i.vf[2] = [f(1.0), f(2.0), f(2.0), f(1.0)]; // ESADD = 9.0
+        vu_i.p = f(77.0);
+
+        let u_nop = enc_u_nop(UpperCtrl::default());
+        let u_nop_e = enc_u_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
+        let l_nop = 0x8000_033Cu32;
+        // Special2 lower encoding: op1=0x40 (bits 31..25), dest=bits 24..21,
+        // ft=bits 20..16, fs=bits 15..11, op_hi=bits 10..6, 0x3C | op_lo.
+        let l_s2 = |dest: u32, ft: u32, fs: u32, op2: u32| -> u32 {
+            (0x40u32 << 25)
+                | (dest << 21)
+                | (ft << 16)
+                | (fs << 11)
+                | (((op2 >> 2) & 0x1F) << 6)
+                | 0x3C
+                | (op2 & 3)
+        };
+        let l_esadd_vf1 = l_s2(0, 0, 1, 0x70); // ESADD P, vf1 (11 cycles)
+        let l_esadd_vf2 = l_s2(0, 0, 2, 0x70); // ESADD P, vf2 (11 cycles)
+        let l_erleng_vf1 = l_s2(0, 0, 1, 0x73); // ERLENG P, vf1 (24 cycles)
+        let l_waitp = l_s2(0, 0, 0, 0x7B); // WAITP
+        let l_mfp = |ft: u32| l_s2(0xF, ft, 0, 0x64); // MFP.xyzw vf[ft], P
+
+        let prog: &[(u32, u32)] = &[
+            (u_nop, l_esadd_vf1),  // [0] start ESADD(vf1)=25.0 (ready at cycle 11)
+            (u_nop, l_mfp(3)),     // [1] early MFP -> must read old P = 77.0
+            (u_nop, l_waitp),      // [2] WAITP stalls cycles 2..10, issues at cycle 10
+            (u_nop, l_mfp(4)),     // [3] MFP at cycle 11 -> must read 25.0
+            (u_nop, l_esadd_vf2),  // [4] start ESADD(vf2)=9.0 (ready at cycle 23)
+            (u_nop, l_erleng_vf1), // [5] back-to-back EFU stalls until writeback cycle 22,
+            //     commits 9.0 into P, then starts ERLENG(vf1)=0.2 (ready at 46)
+            (u_nop, l_mfp(5)), // [6] early MFP -> must see committed 9.0!
+            (u_nop, l_waitp),  // [7] WAITP stalls until cycle 45
+            (u_nop, l_mfp(6)), // [8] MFP at cycle 46 -> must see ERLENG(vf1)
+            (u_nop_e, l_nop),  // [9] NOP[E]
+            (u_nop, l_nop),    // [10] delay slot
+        ];
+        for (idx, &(u, l)) in prog.iter().enumerate() {
+            vu_i.write_micro_pair(idx, u, l);
+        }
+        vu_i.start_micro(0);
+
+        let mut vu_j = vu_i.clone();
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        for &target in &[5u64, 11, 18, 23, 35, 45, 60] {
+            vu_i.catch_up(target);
+            jit.catch_up(&mut vu_j, target);
+            assert!(vu_j.at <= target);
+            assert_eq!(vu_j.at, vu_i.at);
+            assert_eq!(vu_j.tpc, vu_i.tpc);
+            assert_eq!(vu_j.p, vu_i.p);
+            assert_eq!(vu_j.efu, vu_i.efu);
+            assert_eq!(vu_j.vf[3..=6], vu_i.vf[3..=6]);
+        }
+        assert!(!vu_j.running);
+        assert_eq!(vu_j.vf[3], [f(77.0); 4]);
+        assert_eq!(vu_j.vf[4], [f(25.0); 4]);
+        assert_eq!(vu_j.vf[5], [f(9.0); 4]);
+        assert_eq!(vu_j.vf[6], vu_i.vf[6]);
+        assert_eq!(jit.stats().interp_cycles, 0);
     }
 }

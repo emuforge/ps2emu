@@ -267,6 +267,12 @@ impl Asm {
         self.modrm_mem(4, base, disp);
     }
 
+    pub fn call_mem(&mut self, base: Reg, disp: i32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0xFF);
+        self.modrm_mem(2, base, disp);
+    }
+
     pub fn jmp_sib(&mut self, base: Reg, index: Reg, scale_log2: u8, disp: i32) {
         self.rex(false, 0, index.hi(), base.hi());
         self.emit(0xFF);
