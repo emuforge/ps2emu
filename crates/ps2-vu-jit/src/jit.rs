@@ -18,7 +18,7 @@ use ps2_vu::pipeline::{FmacWrite, update_status_from_mac};
 use ps2_vu::{FMAC_LATENCY, Unit, Vu, eval_efu, for_each_fmac_read, for_each_fmac_write};
 
 use crate::VuJitStats;
-use crate::x64::{Asm, Cc, Label, Reg, Xmm};
+use crate::x64::{Asm, Cc, Label, Reg, V, Xmm};
 
 /// Executable code cache capacity per VU (8 MiB virtual; demand-paged so up to
 /// `MAX_CACHED_PROGRAMS` microprograms stay resident across `VIF MPG` swaps).
@@ -60,6 +60,11 @@ struct VuJitContext {
     /// `[0x7F7F_FFFE; 4]`: a magnitude above it is not one that IEEE arithmetic can be
     /// trusted with (exponent 255, or a result that saturated).
     ieee_limit: [u32; 4],
+    /// 2, 3 and 64 as exponents.
+    exp_2: [u32; 4],
+    exp_3: [u32; 4],
+    exp_64: [u32; 4],
+    ieee_max: [u32; 4],
     /// Operands and results of `jit_float_helper`, and the registers its thunk keeps.
     float_x: [u32; 4],
     float_y: [u32; 4],
@@ -91,6 +96,8 @@ struct VuJitContext {
     efu_helper: *const u8,
     float_helper: *const u8,
     float_thunk: *const u8,
+    scaled_mul: *const u8,
+    scaled_add: *const u8,
     cycles: u64,
     limit: u64,
     fdiv_ready_at: u64,
@@ -135,6 +142,10 @@ const OFF_SIGN_MASK: i32 = offset_of!(VuJitContext, sign_mask) as i32;
 const OFF_EXP_MASK: i32 = offset_of!(VuJitContext, exp_mask) as i32;
 const OFF_EXP_LSB_MASK: i32 = offset_of!(VuJitContext, exp_lsb_mask) as i32;
 const OFF_IEEE_LIMIT: i32 = offset_of!(VuJitContext, ieee_limit) as i32;
+const OFF_EXP_2: i32 = offset_of!(VuJitContext, exp_2) as i32;
+const OFF_EXP_3: i32 = offset_of!(VuJitContext, exp_3) as i32;
+const OFF_EXP_64: i32 = offset_of!(VuJitContext, exp_64) as i32;
+const OFF_IEEE_MAX: i32 = offset_of!(VuJitContext, ieee_max) as i32;
 const OFF_ITOF4_SCALE: i32 = offset_of!(VuJitContext, itof4_scale) as i32;
 const OFF_ITOF12_SCALE: i32 = offset_of!(VuJitContext, itof12_scale) as i32;
 const OFF_ITOF15_SCALE: i32 = offset_of!(VuJitContext, itof15_scale) as i32;
@@ -157,6 +168,8 @@ const OFF_FLOAT_RESULT: i32 = offset_of!(VuJitContext, float_result) as i32;
 const OFF_FLOAT_SAVED: i32 = offset_of!(VuJitContext, float_saved) as i32;
 const OFF_FLOAT_HELPER: i32 = offset_of!(VuJitContext, float_helper) as i32;
 const OFF_FLOAT_THUNK: i32 = offset_of!(VuJitContext, float_thunk) as i32;
+const OFF_SCALED_MUL: i32 = offset_of!(VuJitContext, scaled_mul) as i32;
+const OFF_SCALED_ADD: i32 = offset_of!(VuJitContext, scaled_add) as i32;
 const OFF_RUST_MXCSR: i32 = offset_of!(VuJitContext, rust_mxcsr) as i32;
 const OFF_FLOAT_OVERFLOW: i32 = offset_of!(VuJitContext, float_overflow) as i32;
 const OFF_EFU_HELPER: i32 = offset_of!(VuJitContext, efu_helper) as i32;
@@ -1026,6 +1039,13 @@ impl VuJit {
         emit_float_thunk(&mut asm);
         code.align(16);
         let float_thunk = code.push(asm.finish()).ok_or("failed to allocate vu float thunk")?;
+        let mut scaled = |emit: fn(&mut Asm)| {
+            asm.clear();
+            emit(&mut asm);
+            code.align(16);
+            code.push(asm.finish()).ok_or("failed to allocate vu float thunk")
+        };
+        let (scaled_mul, scaled_add) = (scaled(emit_scaled_mul)?, scaled(emit_scaled_add)?);
         let (
             enter_fn,
             exit_trampoline,
@@ -1041,6 +1061,10 @@ impl VuJit {
             exp_mask: [0x7F80_0000; 4],
             exp_lsb_mask: [0x0080_0000; 4],
             ieee_limit: [0x7F7F_FFFE; 4],
+            exp_2: [2 << 23; 4],
+            exp_3: [3 << 23; 4],
+            exp_64: [64 << 23; 4],
+            ieee_max: [0x7F7F_FFFF; 4],
             float_x: [0; 4],
             float_y: [0; 4],
             float_acc: [0; 4],
@@ -1064,6 +1088,8 @@ impl VuJit {
             efu_helper: jit_efu_helper as *const () as *const u8,
             float_helper: jit_float_helper as *const () as *const u8,
             float_thunk,
+            scaled_mul,
+            scaled_add,
             cycles: 0,
             limit: 0,
             fdiv_ready_at: u64::MAX,
@@ -3794,6 +3820,129 @@ fn emit_ps2_addsub(a: &mut Asm, x: Xmm, y: Xmm, subtract: bool) {
     }
 }
 
+/// Leaves for `cold` when a lane of `v` that `dest` writes has its sign bit set.
+fn emit_leave_on_signs(a: &mut Asm, v: Xmm, dest: FieldMask, cold: Label) {
+    let m = dest.0 & 0x0F;
+    if m == 0x0F {
+        a.v_xxx(V::TestSigns, Xmm::Xmm0, v, v);
+    } else {
+        a.v_xxm(V::TestSigns, Xmm::Xmm0, v, Reg::Rbp, OFF_LANE_MASKS + i32::from(m) * 16);
+    }
+    a.jcc(Cc::Ne, cold);
+}
+
+/// [`emit_ieee_guard`] for a result without a sum, with AVX. Clobbers `Xmm3`.
+fn emit_ieee_guard_avx(a: &mut Asm, v: Xmm, dest: FieldMask, cold: Label) {
+    a.v_xxx(V::And, Xmm::Xmm3, v, Xmm::Xmm8);
+    a.v_xxx(V::CmpGtI, Xmm::Xmm3, Xmm::Xmm3, Xmm::Xmm9);
+    emit_leave_on_signs(a, Xmm::Xmm3, dest, cold);
+}
+
+/// Truncates `Xmm3` and `Xmm4`, the magnitudes of `x` and `y`, as [`emit_ps2_addsub`]
+/// says, `Xmm5` being `C`, and gives them their signs. Clobbers `k`.
+fn emit_align_avx(a: &mut Asm, x: Xmm, y: Xmm, k: Xmm) {
+    for (v, u) in [(x, Xmm::Xmm3), (y, Xmm::Xmm4)] {
+        a.v_xxx(V::CmpGtI, k, Xmm::Xmm5, u);
+        a.v_xxx(V::And, k, k, Xmm::Xmm5);
+        a.v_xxx(V::Add, u, u, k);
+        a.v_xxx(V::Sub, u, u, k);
+        a.v_xxx(V::AndNot, k, Xmm::Xmm8, v);
+        a.v_xxx(V::Or, u, u, k);
+    }
+}
+
+/// [`emit_ps2_addsub`] with AVX, into `Xmm0`. Leaves for `cold` when the larger operand of
+/// a lane that `dest` writes has exponent 254 or 255, before `x` and `y` are changed: with
+/// smaller ones the sum is an IEEE number. Clobbers `Xmm3` to `Xmm5` and `k`.
+fn emit_ps2_addsub_avx(
+    a: &mut Asm,
+    (x, y): (Xmm, Xmm),
+    k: Xmm,
+    subtract: bool,
+    dest: FieldMask,
+    cold: Label,
+) {
+    a.v_xxx(V::And, Xmm::Xmm3, x, Xmm::Xmm8);
+    a.v_xxx(V::And, Xmm::Xmm4, y, Xmm::Xmm8);
+    a.v_xxx(V::MaxI, Xmm::Xmm5, Xmm::Xmm3, Xmm::Xmm4);
+    a.v_xxm(V::AddI, Xmm::Xmm5, Xmm::Xmm5, Reg::Rbp, OFF_EXP_2);
+    emit_leave_on_signs(a, Xmm::Xmm5, dest, cold);
+    a.v_xxx(V::And, Xmm::Xmm5, Xmm::Xmm5, Xmm::Xmm10);
+    a.v_xxm(V::SubI, Xmm::Xmm5, Xmm::Xmm5, Reg::Rbp, OFF_EXP_3);
+    emit_align_avx(a, x, y, k);
+    a.v_xxx(if subtract { V::Sub } else { V::Add }, Xmm::Xmm0, Xmm::Xmm3, Xmm::Xmm4);
+}
+
+/// The end of [`emit_scaled_mul`] and [`emit_scaled_add`]. `Xmm2` has the magnitudes with
+/// their exponents scaled back, which carry into the sign bit above 255, and the sign bits
+/// of `Xmm0` are the signs.
+fn emit_scaled_end(a: &mut Asm) {
+    a.movaps_xx(Xmm::Xmm3, Xmm::Xmm2);
+    a.psrad_xi(Xmm::Xmm3, 31);
+    a.v_xxx(V::Or, Xmm::Xmm2, Xmm::Xmm2, Xmm::Xmm3);
+    a.v_xxx(V::And, Xmm::Xmm2, Xmm::Xmm2, Xmm::Xmm8);
+    a.v_xxx(V::AndNot, Xmm::Xmm0, Xmm::Xmm8, Xmm::Xmm0);
+    a.v_xxx(V::Or, Xmm::Xmm0, Xmm::Xmm0, Xmm::Xmm2);
+    // Overflow is a result with exponent 255.
+    a.v_xxm(V::AddI, Xmm::Xmm3, Xmm::Xmm2, Reg::Rbp, OFF_EXP_LSB_MASK);
+    a.shufps_xxi(Xmm::Xmm3, Xmm::Xmm3, 0x1B);
+    a.movmskps_rx(Reg::Rdi, Xmm::Xmm3);
+    a.shl_ri32(Reg::Rdi, 12);
+    a.ret();
+}
+
+/// Multiplies `Xmm0` and `Xmm1` as `ps2_vu::float::ps2_mul` does, into `Xmm0`, with the
+/// overflow bits of the MAC flags in `Rdi`. Where the IEEE product is no number or the
+/// largest, the larger operand is at least 2^64 and is taken 2^64 smaller. Clobbers `Xmm2`
+/// to `Xmm4`.
+fn emit_scaled_mul(a: &mut Asm) {
+    a.v_xxx(V::Mul, Xmm::Xmm2, Xmm::Xmm0, Xmm::Xmm1);
+    a.v_xxx(V::And, Xmm::Xmm2, Xmm::Xmm2, Xmm::Xmm8);
+    a.v_xxx(V::CmpGtI, Xmm::Xmm2, Xmm::Xmm2, Xmm::Xmm9);
+    a.v_xxm(V::And, Xmm::Xmm2, Xmm::Xmm2, Reg::Rbp, OFF_EXP_64);
+    a.v_xxx(V::And, Xmm::Xmm3, Xmm::Xmm0, Xmm::Xmm8);
+    a.v_xxx(V::And, Xmm::Xmm4, Xmm::Xmm1, Xmm::Xmm8);
+    a.v_xxx(V::Xor, Xmm::Xmm0, Xmm::Xmm0, Xmm::Xmm1);
+    a.v_xxx(V::MaxI, Xmm::Xmm1, Xmm::Xmm3, Xmm::Xmm4);
+    a.v_xxx(V::MinI, Xmm::Xmm3, Xmm::Xmm3, Xmm::Xmm4);
+    a.v_xxx(V::SubI, Xmm::Xmm1, Xmm::Xmm1, Xmm::Xmm2);
+    // With two exponents of 255 the product is too large in any case.
+    a.v_xxm(V::MinI, Xmm::Xmm3, Xmm::Xmm3, Reg::Rbp, OFF_IEEE_MAX);
+    a.v_xxx(V::Mul, Xmm::Xmm4, Xmm::Xmm1, Xmm::Xmm3);
+    a.v_xxm(V::CmpGtI, Xmm::Xmm3, Xmm::Xmm4, Reg::Rbp, OFF_LANE_MASKS);
+    a.v_xxx(V::And, Xmm::Xmm3, Xmm::Xmm3, Xmm::Xmm2);
+    a.v_xxx(V::AddI, Xmm::Xmm2, Xmm::Xmm4, Xmm::Xmm3);
+    emit_scaled_end(a);
+}
+
+/// Adds `Xmm0` and `Xmm1` as `ps2_vu::float::ps2_add` does, into `Xmm0`, with the overflow
+/// bits of the MAC flags in `Rdi`. Where an exponent is 254 or 255, both operands are taken
+/// 4 times smaller. What gets too small for that is dropped by the aligner. Clobbers `Xmm2`
+/// to `Xmm5` and `float_x`.
+fn emit_scaled_add(a: &mut Asm) {
+    a.v_xxx(V::And, Xmm::Xmm3, Xmm::Xmm0, Xmm::Xmm8);
+    a.v_xxx(V::And, Xmm::Xmm4, Xmm::Xmm1, Xmm::Xmm8);
+    a.v_xxx(V::MaxI, Xmm::Xmm5, Xmm::Xmm3, Xmm::Xmm4);
+    a.v_xxm(V::AddI, Xmm::Xmm2, Xmm::Xmm5, Reg::Rbp, OFF_EXP_2);
+    a.psrad_xi(Xmm::Xmm2, 31);
+    a.v_xxm(V::And, Xmm::Xmm2, Xmm::Xmm2, Reg::Rbp, OFF_EXP_2);
+    a.movups_mx(Reg::Rbp, OFF_FLOAT_X, Xmm::Xmm2);
+    for u in [Xmm::Xmm3, Xmm::Xmm4] {
+        a.v_xxx(V::SubI, u, u, Xmm::Xmm2);
+        a.v_xxm(V::MaxI, u, u, Reg::Rbp, OFF_LANE_MASKS);
+    }
+    a.v_xxx(V::SubI, Xmm::Xmm5, Xmm::Xmm5, Xmm::Xmm2);
+    a.v_xxx(V::And, Xmm::Xmm5, Xmm::Xmm5, Xmm::Xmm10);
+    a.v_xxm(V::SubI, Xmm::Xmm5, Xmm::Xmm5, Reg::Rbp, OFF_EXP_LSB_MASK);
+    emit_align_avx(a, Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2);
+    a.v_xxx(V::Add, Xmm::Xmm0, Xmm::Xmm3, Xmm::Xmm4);
+    a.v_xxx(V::And, Xmm::Xmm2, Xmm::Xmm0, Xmm::Xmm8);
+    a.v_xxm(V::CmpGtI, Xmm::Xmm3, Xmm::Xmm2, Reg::Rbp, OFF_LANE_MASKS);
+    a.v_xxm(V::And, Xmm::Xmm3, Xmm::Xmm3, Reg::Rbp, OFF_FLOAT_X);
+    a.v_xxx(V::AddI, Xmm::Xmm2, Xmm::Xmm2, Xmm::Xmm3);
+    emit_scaled_end(a);
+}
+
 /// What [`jit_float_helper`] computes. `Madd` and `Msub` take the accumulator too.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -3813,6 +3962,8 @@ enum FloatOp {
 enum FloatRegs {
     /// FMAC lanes. Without `x` that operand is in `float_x` already.
     Vec { x: Option<Xmm>, y: Xmm, result: Xmm },
+    /// FMAC lanes with AVX: operands in `Xmm0` and `Xmm1`, result in `Xmm0`.
+    Avx(FieldMask),
     /// `FDIV`: numerator in `Rax`, divisor in `Rdx`, result in `Rax`.
     Fdiv,
 }
@@ -3829,6 +3980,24 @@ struct ColdFloat {
 fn emit_cold_floats(a: &mut Asm, colds: Vec<ColdFloat>) {
     for c in colds {
         a.bind(c.entry);
+        if let FloatRegs::Avx(dest) = c.regs {
+            if matches!(c.op, FloatOp::Mul | FloatOp::Madd | FloatOp::Msub) {
+                a.call_mem(Reg::Rbp, OFF_SCALED_MUL);
+            }
+            if matches!(c.op, FloatOp::Madd | FloatOp::Msub) {
+                a.movaps_xx(Xmm::Xmm1, Xmm::Xmm0);
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm11);
+            }
+            if matches!(c.op, FloatOp::Sub | FloatOp::Msub) {
+                a.v_xxm(V::Xor, Xmm::Xmm1, Xmm::Xmm1, Reg::Rbp, OFF_SIGN_MASK);
+            }
+            if c.op != FloatOp::Mul {
+                a.call_mem(Reg::Rbp, OFF_SCALED_ADD);
+            }
+            a.and_ri32(Reg::Rdi, u32::from(dest.0 & 0x0F) << 12);
+            a.jmp(c.back);
+            continue;
+        }
         match c.regs {
             FloatRegs::Vec { x, y, result } => {
                 if let Some(x) = x {
@@ -3838,6 +4007,7 @@ fn emit_cold_floats(a: &mut Asm, colds: Vec<ColdFloat>) {
                 a.movups_mx(Reg::Rbp, OFF_FLOAT_RESULT, result);
                 a.mov_rr32(ABI_ARG2, Reg::Rax);
             }
+            FloatRegs::Avx(_) => unreachable!("computed above"),
             FloatRegs::Fdiv => {
                 a.mov_mr32(Reg::Rbp, OFF_FLOAT_X, Reg::Rax);
                 a.mov_mr32(Reg::Rbp, OFF_FLOAT_Y, Reg::Rdx);
@@ -3850,6 +4020,7 @@ fn emit_cold_floats(a: &mut Asm, colds: Vec<ColdFloat>) {
                 a.movups_xm(result, Reg::Rbp, OFF_FLOAT_RESULT);
                 a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_FLOAT_OVERFLOW);
             }
+            FloatRegs::Avx(_) => {}
             FloatRegs::Fdiv => a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FLOAT_RESULT),
         }
         a.jmp(c.back);
@@ -4130,12 +4301,53 @@ fn emit_upper(
         }
         write_vf_or_acc(a, dest, fd, Xmm::Xmm0, vfc);
     };
+    // `op` with AVX, `zero` being a sum with nothing to align.
+    let emit_fmac_avx = |a: &mut Asm,
+                         op: FloatOp,
+                         dest: FieldMask,
+                         fd: Option<u8>,
+                         zero: bool,
+                         vfc: &mut VuVfCache| {
+        if track {
+            a.xor_rr32(Reg::Rdi, Reg::Rdi);
+        }
+        let (entry, back) = (a.new_label(), a.new_label());
+        let subtract = matches!(op, FloatOp::Sub | FloatOp::Msub);
+        if op == FloatOp::Mul || zero {
+            let plain = match op {
+                FloatOp::Mul => V::Mul,
+                FloatOp::Sub => V::Sub,
+                _ => V::Add,
+            };
+            a.v_xxx(plain, Xmm::Xmm2, Xmm::Xmm0, Xmm::Xmm1);
+            emit_ieee_guard_avx(a, Xmm::Xmm2, dest, entry);
+            a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
+        } else if matches!(op, FloatOp::Madd | FloatOp::Msub) {
+            a.v_xxx(V::Mul, Xmm::Xmm2, Xmm::Xmm0, Xmm::Xmm1);
+            let xy = (Xmm::Xmm11, Xmm::Xmm2);
+            emit_ps2_addsub_avx(a, xy, Xmm::Xmm0, subtract, dest, entry);
+        } else {
+            let xy = (Xmm::Xmm0, Xmm::Xmm1);
+            emit_ps2_addsub_avx(a, xy, Xmm::Xmm2, subtract, dest, entry);
+        }
+        a.bind(back);
+        let regs = FloatRegs::Avx(dest);
+        colds.borrow_mut().push(ColdFloat { entry, back, op, regs });
+        if track {
+            emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
+        }
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0, vfc);
+    };
     let emit_fmac_addsub = |a: &mut Asm,
                             dest: FieldMask,
                             fd: Option<u8>,
                             zero: bool,
                             vfc: &mut VuVfCache,
                             subtract: bool| {
+        if a.avx {
+            let op = if subtract { FloatOp::Sub } else { FloatOp::Add };
+            return emit_fmac_avx(a, op, dest, fd, zero, vfc);
+        }
         if zero {
             // Nothing to align.
             a.movaps_xx(Xmm::Xmm3, Xmm::Xmm0);
@@ -4160,6 +4372,9 @@ fn emit_upper(
             emit_fmac_addsub(a, dest, fd, zero, vfc, true);
         };
     let emit_fmac_mul = |a: &mut Asm, dest: FieldMask, fd: Option<u8>, vfc: &mut VuVfCache| {
+        if a.avx {
+            return emit_fmac_avx(a, FloatOp::Mul, dest, fd, false, vfc);
+        }
         a.movaps_xx(Xmm::Xmm3, Xmm::Xmm0);
         a.mulps_xx(Xmm::Xmm3, Xmm::Xmm1);
         let regs = FloatRegs::Vec { x: Some(Xmm::Xmm0), y: Xmm::Xmm1, result: Xmm::Xmm3 };
@@ -4167,6 +4382,10 @@ fn emit_upper(
     };
     let emit_fmac_macc =
         |a: &mut Asm, dest: FieldMask, fd: Option<u8>, vfc: &mut VuVfCache, subtract: bool| {
+            if a.avx {
+                let op = if subtract { FloatOp::Msub } else { FloatOp::Madd };
+                return emit_fmac_avx(a, op, dest, fd, false, vfc);
+            }
             // No register is free to keep the first operand for the helper.
             a.movups_mx(Reg::Rbp, OFF_FLOAT_X, Xmm::Xmm0);
             a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
@@ -5747,6 +5966,7 @@ mod tests {
             let mut vu_j = vu_i.clone();
             vu_i.catch_up(400);
             let mut jit = VuJit::new(unit).expect("VuJit initializes");
+            jit.asm.avx &= round % 4 < 2;
             jit.catch_up(&mut vu_j, u64::from(next() % 40));
             jit.catch_up(&mut vu_j, 400);
             for r in 0..32 {

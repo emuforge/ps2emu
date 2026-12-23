@@ -102,6 +102,50 @@ pub struct Asm {
     fixups: Vec<Fixup>,
     /// Whether this CPU has SSE4.1. Code gives the same results with and without it.
     pub sse41: bool,
+    /// Whether this CPU has AVX, likewise.
+    pub avx: bool,
+}
+
+/// AVX operations on four lanes, with an operand and a result of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V {
+    And,
+    /// `!a & b`
+    AndNot,
+    Or,
+    Xor,
+    Add,
+    Mul,
+    Sub,
+    /// Signed integers.
+    CmpGtI,
+    AddI,
+    SubI,
+    MaxI,
+    MinI,
+    /// Sets `ZF` when `a & b` has no sign bit. `dst` is not used and has to be `Xmm0`.
+    TestSigns,
+}
+
+impl V {
+    /// Prefix, opcode map and opcode.
+    const fn code(self) -> (u8, u8, u8) {
+        match self {
+            Self::And => (0, 1, 0x54),
+            Self::AndNot => (0, 1, 0x55),
+            Self::Or => (0, 1, 0x56),
+            Self::Xor => (0, 1, 0x57),
+            Self::Add => (0, 1, 0x58),
+            Self::Mul => (0, 1, 0x59),
+            Self::Sub => (0, 1, 0x5C),
+            Self::CmpGtI => (1, 1, 0x66),
+            Self::AddI => (1, 1, 0xFE),
+            Self::SubI => (1, 1, 0xFA),
+            Self::MaxI => (1, 2, 0x3D),
+            Self::MinI => (1, 2, 0x39),
+            Self::TestSigns => (1, 2, 0x0E),
+        }
+    }
 }
 
 impl Asm {
@@ -112,6 +156,7 @@ impl Asm {
             labels: Vec::with_capacity(64),
             fixups: Vec::with_capacity(64),
             sse41: std::arch::is_x86_feature_detected!("sse4.1"),
+            avx: std::arch::is_x86_feature_detected!("avx"),
         }
     }
 
@@ -802,6 +847,37 @@ impl Asm {
         self.emit(0x0F);
         self.emit(0x57);
         self.modrm_reg(dst.lo(), src.lo());
+    }
+
+    /// The VEX prefix for 128 bits. `v` is the number of the first operand.
+    fn vex(&mut self, (pp, map): (u8, u8), r: u8, v: u8, b: u8) {
+        let last = (!v & 15) << 3 | pp;
+        if map == 1 && b == 0 {
+            self.emit(0xC5);
+            self.emit((r ^ 1) << 7 | last);
+        } else {
+            self.emit(0xC4);
+            self.emit((r ^ 1) << 7 | 1 << 6 | (b ^ 1) << 5 | map);
+            self.emit(last);
+        }
+    }
+
+    /// `dst = x op y`. Needs [`Self::avx`].
+    pub fn v_xxx(&mut self, op: V, dst: Xmm, x: Xmm, y: Xmm) {
+        let (pp, map, code) = op.code();
+        let (reg, v) = if op == V::TestSigns { (x, 0) } else { (dst, x.hi() << 3 | x.lo()) };
+        self.vex((pp, map), reg.hi(), v, y.hi());
+        self.emit(code);
+        self.modrm_reg(reg.lo(), y.lo());
+    }
+
+    /// `dst = x op [base + disp]`. Needs [`Self::avx`].
+    pub fn v_xxm(&mut self, op: V, dst: Xmm, x: Xmm, base: Reg, disp: i32) {
+        let (pp, map, code) = op.code();
+        let (reg, v) = if op == V::TestSigns { (x, 0) } else { (dst, x.hi() << 3 | x.lo()) };
+        self.vex((pp, map), reg.hi(), v, base.hi());
+        self.emit(code);
+        self.modrm_mem(reg.lo(), base, disp);
     }
 
     /// Takes the lanes of `src` whose bits are set in `lanes`. Needs [`Self::sse41`].
