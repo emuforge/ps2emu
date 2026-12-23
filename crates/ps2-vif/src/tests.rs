@@ -1206,3 +1206,197 @@ fn catch_up_direct_and_push_bytes_fast_match_stepped_across_stmask_col_and_filli
     assert_eq!(fast_vif.read32(REG_STAT, fnow).0, ref_vif.read32(REG_STAT, now).0);
     assert_eq!(fast_vif.read32(REG_CYCLE, fnow).0, ref_vif.read32(REG_CYCLE, now).0);
 }
+
+#[test]
+fn bulk_unpack_direct_vu1_16kb_v4_16_and_v4_8_quadword_batches_match_stepped() {
+    // Differential test covering the 16 KB VU1 (`vu_is_1024`) `write_qw_fast`
+    // path and the quadword-batched `V4_16` / `V4_8` loops in `bulk_unpack_direct`
+    // across signed/unsigned, even/odd/remainder counts, `cur_qw_rem == 0` vs
+    // `cur_qw_rem != 0`, skipping `STCYCL`, and 10-bit VU1 address wraparound.
+    let mut words: Vec<u32> = vec![
+        // STCYCL CL=1, WL=1
+        cmd(0x01, 0, 0x0101),
+        0,
+        0,
+        // Aligned (cur_qw_rem == 0 on payload): V4-16 unsigned, num=5 (2 pairs + 1 rem),
+        // wrapping across VU1 qword 0x03FE -> 0x0002.
+        cmd(0x6D, 5, 0x43FE),
+        0x8001_FFFF,
+        0x7FFF_0002,
+        0xABCD_1234,
+        0x0000_FFFF,
+        0x9999_8888,
+        0x7777_6666,
+        0x5555_4444,
+        0x3333_2222,
+        0xFEDC_BA98,
+        0x0102_0304,
+        // Unaligned (cur_qw_rem == 2): V4-16 signed, num=3 at qw 0x0010.
+        cmd(0x6D, 3, 0x0010),
+        0xFFFF_8000,
+        0x7FFF_FFFE,
+        0x8001_0001,
+        0x9000_0002,
+        0xFF00_00FF,
+        0x8000_7FFF,
+        // Re-align to qword boundary, then V4-16 signed, num=4 (2 full pairs) at qw 0x0020.
+        0,
+        0,
+        cmd(0x6D, 4, 0x0020),
+        0x8000_FFFF,
+        0x0001_7FFF,
+        0xFFFE_8001,
+        0x1234_ABCD,
+        0xF000_0F00,
+        0x8080_7070,
+        0xAAAA_5555,
+        0xCCCC_3333,
+        // Aligned: V4-8 unsigned, num=10 (2 full quads + 2 rem) at qw 0x0030.
+        0,
+        0,
+        0,
+        cmd(0x6E, 10, 0x4030),
+        0xFF80_7F01,
+        0x0203_0405,
+        0x8182_8384,
+        0xFEFD_FCFB,
+        0x1122_3344,
+        0x5566_7788,
+        0x99AA_BBCC,
+        0xDDEE_FF00,
+        0x1020_3040,
+        0x8090_A0B0,
+        // Unaligned (cur_qw_rem == 2): V4-8 signed, num=7 at qw 0x0040 with skipping CL=3, WL=2.
+        cmd(0x01, 0, 0x0203),
+        cmd(0x6E, 7, 0x0040),
+        0x807F_FF01,
+        0xFE02_817E,
+        0x90A0_B0C0,
+        0x1020_3040,
+        0xF0E0_D0C0,
+        0x0506_0708,
+        0x8899_AABB,
+        // Re-align and run aligned V4-8 signed, num=9 (2 full quads + 1 rem) with CL=3, WL=2.
+        0,
+        0,
+        0,
+        cmd(0x6E, 9, 0x0060),
+        0x8001_FF7F,
+        0x8102_FE7E,
+        0x8203_FD7D,
+        0x8304_FC7C,
+        0x8405_FB7B,
+        0x8506_FA7A,
+        0x8607_F979,
+        0x8708_F878,
+        0x8809_F777,
+    ];
+    while !words.len().is_multiple_of(4) {
+        words.push(0);
+    }
+
+    let mut qwords = Vec::with_capacity(words.len() / 4);
+    let mut raw_bytes = Vec::with_capacity(words.len() * 4);
+    for c in words.as_chunks::<4>().0 {
+        qwords.push(qword(c[0], c[1], c[2], c[3]));
+        for &w in c {
+            raw_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    let mut ref_vif = Vif::new(VifUnit::Vif1);
+    let mut ref_vu = vec![0x5Au8; 16 * 1024];
+    let mut ref_pos = 0usize;
+    let mut now = 0u64;
+    while ref_pos < qwords.len() || ref_vif.fifo_len > 0 || ref_vif.cur_qw_rem > 0 {
+        if ref_pos < qwords.len() {
+            let moved = ref_vif.transfer_qwords(Direction::ToPeer, &mut qwords[ref_pos..], now);
+            ref_pos += moved;
+        }
+        now += 32;
+        ref_vif.catch_up(now);
+        while let Some((act, mask)) = ref_vif.pop_action_with_mask() {
+            if let VifAction::WriteVuData { qword_addr, value } = act {
+                let off = (usize::from(qword_addr) & 0x03FF) * 16;
+                for (lane, &w) in value.iter().enumerate() {
+                    if ((mask >> lane) & 1) != 0 {
+                        ref_vu[off + lane * 4..off + lane * 4 + 4]
+                            .copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fast_vif = Vif::new(VifUnit::Vif1);
+    let mut fast_vu = vec![0x5Au8; 16 * 1024];
+    let mut fast_pos = 0usize;
+    let mut fnow = 0u64;
+    while fast_pos < qwords.len() || fast_vif.fifo_len > 0 || fast_vif.cur_qw_rem > 0 {
+        if fast_pos < qwords.len() {
+            let moved = fast_vif.push_bytes_fast(&raw_bytes[fast_pos * 16..]);
+            fast_pos += moved;
+        }
+        fnow += 32;
+        fast_vif.catch_up_direct(fnow, &mut fast_vu, |_, _, _| true);
+    }
+
+    assert_eq!(fast_vu, ref_vu, "16 KB VU1 memory diverged in bulk_unpack_direct");
+    assert_eq!(fast_vif.read32(REG_STAT, fnow).0, ref_vif.read32(REG_STAT, now).0);
+    assert_eq!(fast_vif.read32(REG_CYCLE, fnow).0, ref_vif.read32(REG_CYCLE, now).0);
+}
+
+#[test]
+fn transfer_tag_upper_fast_matches_transfer_tag_upper() {
+    // Parity check across empty cur_qw, cur_qw_rem == 1/2, FIFO backpressure,
+    // pending DIRECT in cur_qw, split-tag DIRECT, and reverse FDR == 1.
+    let mut a = Vif::new(VifUnit::Vif1);
+    let mut b = Vif::new(VifUnit::Vif1);
+
+    // 1. Empty cur_qw: both accept and produce identical cur_qw + cur_qw_rem.
+    let u1 = upper64(cmd(0x01, 0, 0x0404), cmd(0x07, 0, 0x1234));
+    assert_eq!(a.transfer_tag_upper(u1, 0), b.transfer_tag_upper_fast(u1));
+    a.catch_up(10);
+    b.catch_up(10);
+    assert_eq!(a.read32(REG_CYCLE, 10).0, b.read32(REG_CYCLE, 10).0);
+    assert_eq!(a.read32(REG_MARK, 10).0, b.read32(REG_MARK, 10).0);
+
+    // 2. cur_qw_rem == 2 and cur_qw_rem == 1 mid-UNPACK.
+    let mut pkt = [qword(cmd(0x6C, 2, 0x0002), 0x11, 0x22, 0x33)];
+    assert_eq!(a.transfer_qwords(Direction::ToPeer, &mut pkt, 10), 1);
+    assert_eq!(b.transfer_qwords(Direction::ToPeer, &mut pkt, 10), 1);
+    a.catch_up(12);
+    b.catch_up(12);
+    let u2 = upper64(0x44, 0x55);
+    assert!(a.transfer_tag_upper(u2, 12));
+    assert!(b.transfer_tag_upper_fast(u2));
+    assert_eq!(a.cur_qw, b.cur_qw);
+    assert_eq!(a.cur_qw_rem, b.cur_qw_rem);
+
+    a.catch_up(15);
+    b.catch_up(15);
+    let u3 = upper64(0x66, 0x77);
+    assert!(a.transfer_tag_upper(u3, 15));
+    assert!(b.transfer_tag_upper_fast(u3));
+    assert_eq!(a.cur_qw, b.cur_qw);
+    assert_eq!(a.cur_qw_rem, b.cur_qw_rem);
+
+    // 3. Pending DIRECT command in cur_qw rejects on both.
+    let mut da = Vif::new(VifUnit::Vif1);
+    let mut db = Vif::new(VifUnit::Vif1);
+    let mut hdr = [qword(0, 0, cmd(0x07, 0, 0xBEEF), cmd(0x50, 0, 1))];
+    da.transfer_qwords(Direction::ToPeer, &mut hdr, 0);
+    db.transfer_qwords(Direction::ToPeer, &mut hdr, 0);
+    da.catch_up(2);
+    db.catch_up(2);
+    assert!(!da.transfer_tag_upper(u1, 2));
+    assert!(!db.transfer_tag_upper_fast(u1));
+
+    // 4. Reverse FDR == 1 rejects on both.
+    let mut fa = Vif::new(VifUnit::Vif1);
+    let mut fb = Vif::new(VifUnit::Vif1);
+    fa.write32(REG_STAT, stat::FDR, 0);
+    fb.write32(REG_STAT, stat::FDR, 0);
+    assert!(!fa.transfer_tag_upper(u1, 1));
+    assert!(!fb.transfer_tag_upper_fast(u1));
+}

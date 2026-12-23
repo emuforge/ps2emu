@@ -525,6 +525,7 @@ fn pump_gs_to_vif1(
 }
 
 impl DmaPeers for MachineDmaPeers<'_> {
+    #[inline(always)]
     fn dreq(&mut self, channel: EeChannel, now: Cycle) -> Option<bool> {
         match channel {
             EeChannel::Vif0 => {
@@ -714,10 +715,6 @@ impl DmaPeers for MachineDmaPeers<'_> {
             if moved > 0 {
                 let drain_to = now.saturating_add((total as u64) * 2);
                 refresh_single_vif_signals(&mut self.vifs.vif1, &self.vus.vu1, self.gif);
-                if !self.vifs.vif1.can_step() {
-                    self.catch_up_vu1_to(drain_to);
-                    refresh_single_vif_signals(&mut self.vifs.vif1, &self.vus.vu1, self.gif);
-                }
                 if self.vifs.vif1.can_step() {
                     catch_up_vif_to_presynced(
                         &mut self.vifs.vif1,
@@ -726,6 +723,18 @@ impl DmaPeers for MachineDmaPeers<'_> {
                         self.gs,
                         drain_to,
                     );
+                } else {
+                    self.catch_up_vu1_to(drain_to);
+                    refresh_single_vif_signals(&mut self.vifs.vif1, &self.vus.vu1, self.gif);
+                    if self.vifs.vif1.can_step() {
+                        catch_up_vif_to_presynced(
+                            &mut self.vifs.vif1,
+                            &mut self.vus.vu1,
+                            self.gif,
+                            self.gs,
+                            drain_to,
+                        );
+                    }
                 }
             }
             if total >= total_qws || moved == 0 || self.vifs.vif1.fifo_free_qwords() < 8 {
@@ -741,14 +750,14 @@ impl DmaPeers for MachineDmaPeers<'_> {
                 if self.vifs.vif0.at < now {
                     catch_up_vif_to(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
                 }
-                Some(self.vifs.vif0.transfer_tag_upper(upper, now))
+                Some(self.vifs.vif0.transfer_tag_upper_fast(upper))
             }
             EeChannel::Vif1 => {
                 self.catch_up_vu1_to(now);
                 if self.vifs.vif1.at < now {
                     catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
                 }
-                Some(self.vifs.vif1.transfer_tag_upper(upper, now))
+                Some(self.vifs.vif1.transfer_tag_upper_fast(upper))
             }
             EeChannel::Gif => Some(self.gif.transfer_tag_upper(upper, now)),
             EeChannel::IpuFrom => Some(self.ipu.dma_from().transfer_tag_upper(upper, now)),
@@ -1429,6 +1438,7 @@ fn sync_vif_and_vu_signals(vus: &mut ps2_vu::Vus, vifs: &mut ps2_vif::Vifs, gif:
 }
 
 /// Refreshes one VIF's cross-unit signals against its paired VU and the GIF.
+#[inline(always)]
 fn refresh_single_vif_signals(vif: &mut ps2_vif::Vif, vu: &ps2_vu::Vu, gif: &ps2_gif::Gif) {
     vif.signals.vu_running = vu.running;
     if vif.unit == ps2_vif::VifUnit::Vif1 {
@@ -2507,6 +2517,7 @@ impl EeBus for BusView<'_> {
         }
     }
 
+    #[inline(always)]
     fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome {
         let rs = (word >> 21) & 0x1F;
         let is_ctrl = matches!(rs, 0x02 | 0x06); // CFC2 / CTC2
@@ -2535,15 +2546,19 @@ impl EeBus for BusView<'_> {
             sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
         }
         let outcome = self.vus.vu0.exec_cop2(word, rt_value, now);
-        if is_ctrl {
-            let fbrst = self.vus.vu0.take_vu1_fbrst();
-            if fbrst != 0 {
-                self.vus.vu1.apply_fbrst(fbrst);
-                if !self.vus.vu1.running {
-                    *self.vu1_micro_active = false;
+        if rs == 0x06 {
+            let rd = (word >> 11) & 0x1F;
+            if rd == 28 {
+                let fbrst = self.vus.vu0.take_vu1_fbrst();
+                if fbrst != 0 {
+                    self.vus.vu1.apply_fbrst(fbrst);
+                    if !self.vus.vu1.running {
+                        *self.vu1_micro_active = false;
+                    }
                 }
-            }
-            if let Some(byte_addr) = self.vus.vu0.take_vu1_start() {
+            } else if rd == 31
+                && let Some(byte_addr) = self.vus.vu0.take_vu1_start()
+            {
                 self.catch_up_vu1_on_access(now);
                 self.vus.vu1.start_micro(byte_addr);
                 *self.vu1_micro_active = true;

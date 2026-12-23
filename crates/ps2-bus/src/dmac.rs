@@ -763,6 +763,7 @@ pub fn advance<P: DmaPeers + ?Sized>(
                                     done = next_bus - bus_start;
                                     remaining = bus_end - next_bus;
                                     channels[cand as usize].waiting_dreq = false;
+                                    cached_ch = Some(cand);
                                     woke_any = true;
                                     break;
                                 }
@@ -796,6 +797,7 @@ pub fn advance<P: DmaPeers + ?Sized>(
                                 done = next_bus - bus_start;
                                 remaining = bus_end - next_bus;
                                 channels[cand as usize].waiting_dreq = false;
+                                cached_ch = Some(cand);
                                 woke_any = true;
                                 break;
                             }
@@ -808,7 +810,7 @@ pub fn advance<P: DmaPeers + ?Sized>(
                 }
             }
         };
-        let was_data_step = !channels[ch as usize].tte_pending && channels[ch as usize].qwc > 0;
+        let old_pcr = dmac.pcr;
         let bus_now = Domain::BUS.ee_at(bus_start + done + 1);
         let consumed = step_channel(
             dmac,
@@ -822,9 +824,10 @@ pub fn advance<P: DmaPeers + ?Sized>(
             bus_now,
             peers,
         );
-        // Only keep `cached_ch` when a plain data step ran on a non-SPR_FROM
-        // channel (which cannot alter `D_PCR` or wake an MFIFO drain).
-        cached_ch = if was_data_step && ch != EeChannel::SprFrom { Some(ch) } else { None };
+        // Keep `cached_ch` across data, TTE, and source-tag steps whenever
+        // `ch != SprFrom` (which cannot wake an MFIFO drain) and `D_PCR` did
+        // not change (so no higher-priority channel can have become runnable).
+        cached_ch = if ch != EeChannel::SprFrom && dmac.pcr == old_pcr { Some(ch) } else { None };
         done += consumed;
         remaining -= consumed;
     }
