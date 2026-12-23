@@ -496,13 +496,18 @@ tests passing on both devices:
 ### Cost of the FMAC's own sums in the VU recompiler
 
 An SSE2 sum keeps bits that the VU's aligner drops, and has no numbers with exponent `0xFF`
-([Floating-point format](hw/vu.md#floating-point-format)). The exact sums cost, over 300 frames from a
-savestate in play with `--gpu vulkan` on Linux `x86_64` (AMD Ryzen 9 5950X), against `e1898a5`:
+([Floating-point format](hw/vu.md#floating-point-format)). `emit_ps2_addsub_avx2` drops those bits with a mask
+from the distance of the two exponents, in 19 instructions with the test for large operands. Operands with
+exponent 254 or 255 go to `emit_scaled_add` and `emit_scaled_mul`, which compute with smaller exponents. Without
+AVX2 the recompiler truncates with two more sums and calls `ps2_vu::float`, which is slower.
 
-| Scene | User instructions | VU1 thread's share of them |
+User-mode cost of all threads for a field, 150 fields from a savestate in play, `--gpu vulkan`, Linux `x86_64`
+(AMD Ryzen 9 5950X), 5 alternating rounds, against `1ac8234`, which has plain SSE2 sums:
+
+| Scene | Instructions | Cycles |
 |---|---:|---:|
-| Soulcalibur II (`SLUS_206.43`) fight | `89.3G -> 100.2G` (`+12%`) | `44.7G -> 54.0G` (`+21%`) |
-| Tony Hawk's Pro Skater 3 | `67.7G -> 71.6G` (`+6%`) | `37.1G -> 41.9G` (`+13%`) |
+| Soulcalibur II (`SLUS_206.43`) fight | `191.1M -> 199.7M` | `72.2M -> 77.8M` |
+| Tony Hawk's Pro Skater 3 | `127.0M -> 130.4M` | `42.8M -> 45.1M` |
 
 ## Next performance milestones
 

@@ -5989,24 +5989,28 @@ mod tests {
             }
             let before = vu_i.clone();
             vu_i.start_micro(0);
-            let mut vu_j = vu_i.clone();
+            let started = vu_i.clone();
             vu_i.catch_up(400);
-            let mut jit = VuJit::new(unit).expect("VuJit initializes");
-            jit.asm.avx2 &= round % 4 < 2;
-            jit.catch_up(&mut vu_j, u64::from(next() % 40));
-            jit.catch_up(&mut vu_j, 400);
-            for r in 0..32 {
-                assert_eq!(
-                    vu_j.vf[r], vu_i.vf[r],
-                    "vf{r}, round {round}: {words:X?}, from {:X?}, q {:X?}",
-                    before.vf, before.q
-                );
-            }
-            assert_eq!(vu_j.acc, vu_i.acc, "round {round}: {words:X?}");
-            assert_eq!(vu_j.q, vu_i.q, "round {round}: {words:X?}");
-            if unit == Unit::Vu0 {
-                // The recompiler does not report underflow (bits 11..8).
-                assert_eq!(vu_j.mac_flags & 0xF0FF, vu_i.mac_flags & 0xF0FF, "round {round}");
+            let cut = u64::from(next() % 40);
+            for avx2 in [true, false] {
+                let mut vu_j = started.clone();
+                let mut jit = VuJit::new(unit).expect("VuJit initializes");
+                jit.asm.avx2 &= avx2;
+                jit.catch_up(&mut vu_j, cut);
+                jit.catch_up(&mut vu_j, 400);
+                for r in 0..32 {
+                    assert_eq!(
+                        vu_j.vf[r], vu_i.vf[r],
+                        "vf{r}, round {round}: {words:X?}, from {:X?}, q {:X?}",
+                        before.vf, before.q
+                    );
+                }
+                assert_eq!(vu_j.acc, vu_i.acc, "round {round}: {words:X?}");
+                assert_eq!(vu_j.q, vu_i.q, "round {round}: {words:X?}");
+                if unit == Unit::Vu0 {
+                    // The recompiler does not report underflow (bits 11..8).
+                    assert_eq!(vu_j.mac_flags & 0xF0FF, vu_i.mac_flags & 0xF0FF, "round {round}");
+                }
             }
         }
     }

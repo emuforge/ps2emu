@@ -49,8 +49,9 @@ The VUs use the PS2 single-precision float format (ps2tek, "EE COP1 Floating Poi
   borrow (`diff >= 25` shifts the smaller significand to zero), confirmed by `ps2autotests` (`97469ff`)
   `vu/games/triace.elf` (`0x4254_6666 + 0xB3E2_A618 == 0x4254_6666`) and `vu/lower/efu.elf`.
 - The recompiler (`ps2-vu-jit`, `x86_64`) gives the interpreter's numbers. It truncates the smaller operand at
-  the guard bit before a truncating SSE2 sum, and computes a lane again with `ps2_vu::float` when its operands
-  or result reach exponent `0xFF`. `RSQRT` always goes there, as its root is not rounded before the division.
+  the guard bit before a truncating sum. When operands or results reach exponent `0xFF`, it computes with
+  smaller exponents (AVX2) or with `ps2_vu::float` (without AVX2, `DIV` and `SQRT`). `RSQRT` always uses
+  `ps2_vu::float`, as its root is not rounded before the division.
   It does not report the `U` bits of the MAC flags. The `AArch64` backend still uses plain NEON sums and
   replaces exponent `0xFF` with `0x7F7F_FFFF`, so its last places and largest numbers differ.
 - VU1 EFU operations use sequential PS2 float arithmetic (`ESUM`, `ESADD`), Hastings (1955) polynomial
