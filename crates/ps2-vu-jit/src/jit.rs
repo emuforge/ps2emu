@@ -307,12 +307,24 @@ fn hash_vu_code(code: &[u8]) -> u64 {
 /// A register, its fields, and the cycles left until they are ready.
 type PendingWrite = (u8, u8, i32);
 
+/// What [`VuJit::run_to_end_with_release`] has to know of a block.
+#[derive(Clone, Copy)]
+struct ReleaseAtEnd {
+    /// All its pairs, which issue one a cycle.
+    cycles: u8,
+    /// Vector registers that the delay slot reads or writes, a bit for each.
+    delay_uses: u32,
+}
+
 /// One content-hashed compiled VU microprogram sharing the parent `CodeMemory`.
 struct CachedProgram {
     hash: u64,
     code_snapshot: Vec<u8>,
     dispatch: Vec<*const u8>,
     block_cycles: Vec<u8>,
+    /// VU0's blocks that end the program and have their first `M` bit in the pair with the `E`
+    /// bit, by address ([`VuJit::run_to_end_with_release`]).
+    release_at_end: std::collections::HashMap<u16, ReleaseAtEnd>,
     short_dispatch: Vec<*const u8>,
     incoming_links: Vec<Vec<VuLinkSite>>,
     /// For each address, a bit for each vector register that one of the next pairs reads
@@ -782,6 +794,24 @@ fn place_mac_flags(
 
 type Pair = (u16, UpperCtrl, UpperOp, LowerOp);
 
+/// See [`ReleaseAtEnd`]. `None` too when a pair may wait for FDIV.
+fn release_at_end(block: &[Pair]) -> Option<ReleaseAtEnd> {
+    let [before @ .., end, delay] = block else { return None };
+    let fdiv = |lower| {
+        matches!(
+            lower,
+            LowerOp::WaitQ | LowerOp::Div { .. } | LowerOp::Sqrt { .. } | LowerOp::Rsqrt { .. }
+        )
+    };
+    if !end.1.m || before.iter().any(|p| p.1.m) || block.iter().any(|p| fdiv(p.3)) {
+        return None;
+    }
+    let mut delay_uses = 0;
+    for_each_fmac_read(delay.2, delay.3, |reg, _| delay_uses |= 1 << (reg & 0x1F));
+    for_each_fmac_write(delay.2, delay.3, |reg, _| delay_uses |= 1 << (reg & 0x1F));
+    Some(ReleaseAtEnd { cycles: block.len() as u8, delay_uses })
+}
+
 /// The pairs of a block with their stalls for FMAC results, one slot for each cycle.
 struct Schedule {
     pairs: Vec<Pair>,
@@ -1239,6 +1269,7 @@ impl VuJit {
             code_snapshot: code.to_vec(),
             dispatch: vec![self.exit_uncompiled_trampoline; self.slots],
             block_cycles: vec![0u8; self.slots],
+            release_at_end: std::collections::HashMap::new(),
             short_dispatch: vec![self.exit_near_limit_trampoline; self.slots],
             incoming_links: vec![Vec::new(); self.slots],
             first_reads: Vec::new(),
@@ -1289,6 +1320,31 @@ impl VuJit {
             None::<fn(&[u8]) -> usize>,
             StopMode::Cop2Ready { wait_fdiv },
         );
+    }
+
+    /// Runs VU0 to its program's end when that is one block, and a waiting `QMTC2.I` to register
+    /// `vf` can go on after the pair with the `E` bit. Returns the cycle in which it can: the
+    /// delay slot still runs then, and is over before the EE's next instruction. It is done
+    /// first here, so it must not use the register. `None`, with nothing done, in other cases.
+    pub fn run_to_end_with_release(&mut self, vu: &mut Vu, vf: u8, limit: Cycle) -> Option<Cycle> {
+        if self.cached_code_gen != vu.code_gen.0 || vu.e_delay || vu.branch_pending || vu.fdiv.busy
+        {
+            return None;
+        }
+        let tpc = vu.tpc & self.code_mask;
+        let block = *self.programs.get(self.active_prog)?.release_at_end.get(&tpc)?;
+        let end = vu.at + u64::from(block.cycles);
+        if !vu.running
+            || vu.interlock_released
+            || end > limit
+            || block.delay_uses >> (vf & 0x1F) & 1 != 0
+            || entry_stall(vu, tpc) != 0
+        {
+            return None;
+        }
+        self.catch_up_until_cop2_ready_ex(vu, end, false);
+        debug_assert!(!vu.running && vu.at == end);
+        Some(end - 1)
     }
 
     /// Advances VU1 to `to`, streaming `XGKICK` PATH1 quadwords in contiguous
@@ -2291,6 +2347,9 @@ impl VuJit {
         // From here on `pairs` has a slot for each cycle: a stall is an empty pair at the
         // address of the pair that waits.
         let schedule = Schedule::new(&pairs[..count]);
+        let release_at_end = (!is_vu1 && ends_with_ebit && schedule.pairs.len() == count)
+            .then(|| release_at_end(&pairs[..count]))
+            .flatten();
         let body_len = if ends_with_branch || ends_with_ebit {
             schedule.at[count - 2]
         } else if ends_with_xgkick {
@@ -2840,6 +2899,9 @@ impl VuJit {
 
         prog.dispatch[slot] = ptr;
         prog.block_cycles[slot] = effective_count as u8;
+        if let Some(release) = release_at_end {
+            prog.release_at_end.insert(start_tpc, release);
+        }
 
         for pl in pending_links {
             let site = ptr.wrapping_add(pl.site_off);

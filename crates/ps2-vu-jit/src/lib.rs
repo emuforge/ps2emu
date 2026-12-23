@@ -78,6 +78,16 @@ impl VuJit {
         self.catch_up_until_cop2_ready_ex(vu, to, true);
     }
 
+    /// `None`: only x86-64 has this short way.
+    pub fn run_to_end_with_release(
+        &mut self,
+        _: &mut ps2_vu::Vu,
+        _: u8,
+        _: ps2_types::Cycle,
+    ) -> Option<ps2_types::Cycle> {
+        None
+    }
+
     /// Advances VU0 up to `to`, stopping as soon as VU0 finishes running
     /// micro-mode (and optionally FDIV if `wait_fdiv` is true).
     pub fn catch_up_until_cop2_ready_ex(
