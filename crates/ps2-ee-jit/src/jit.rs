@@ -11,6 +11,7 @@
 use core::mem::offset_of;
 use std::collections::HashMap;
 
+use crate::bases::{self, Group};
 use forge_jit_memory::CodeMemory;
 use ps2_ee::Ee;
 use ps2_ee::cache::Caches;
@@ -72,7 +73,9 @@ const EXIT_UNCOMPILED: u32 = 1;
 const EXIT_NEAR_LIMIT: u32 = 2;
 const EXIT_INTERP_STEP: u32 = 3;
 const EXIT_SMC: u32 = 4;
-const EXIT_REASONS: usize = 5;
+/// The test for a [`Group`] did not hold. `ctx.refused_pc` is the block.
+const EXIT_REFUSED: u32 = 5;
+const EXIT_REASONS: usize = 6;
 
 /// [`jit_system_helper`] results: go on at `ctx.pc`, return to Rust at `ctx.pc`
 /// because an interrupt is now pending, or leave the instruction to the
@@ -176,6 +179,7 @@ struct JitContext {
     next_pc: u32,
     exit_reason: u32,
     smc_phys: u32,
+    refused_pc: u32,
     stop_pc0: u32,
     stop_pc1: u32,
     sa: u32,
@@ -200,7 +204,8 @@ struct JitContext {
     /// Two-word 128-bit summary mask where bit `w` is set iff `code_page_bitmap[w] != 0`.
     code_page_summary: [u64; 2],
     /// One byte for each page, not 0 for the pages in `code_page_bitmap`: what a store tests.
-    code_pages: [u8; RAM_PAGES],
+    /// The last one stands for no page: a [`Group`] tests two at a time.
+    code_pages: [u8; RAM_PAGES + 1],
 }
 
 impl JitContext {
@@ -350,6 +355,7 @@ const OFF_BR_TARGET: i32 = offset_of!(JitContext, br_target) as i32;
 const OFF_PC: i32 = offset_of!(JitContext, pc) as i32;
 const OFF_NEXT_PC: i32 = offset_of!(JitContext, next_pc) as i32;
 const OFF_EXIT_REASON: i32 = offset_of!(JitContext, exit_reason) as i32;
+const OFF_REFUSED_PC: i32 = offset_of!(JitContext, refused_pc) as i32;
 const OFF_SMC_PHYS: i32 = offset_of!(JitContext, smc_phys) as i32;
 const OFF_STOP_PC0: i32 = offset_of!(JitContext, stop_pc0) as i32;
 const OFF_STOP_PC1: i32 = offset_of!(JitContext, stop_pc1) as i32;
@@ -981,6 +987,8 @@ pub struct EeJit {
     page_slots: Vec<Vec<u32>>,
     /// Direct `jmp rel32` caller sites keyed by target virtual PC for O(1) linking/unlinking.
     incoming_links: HashMap<u32, Vec<LinkSite>>,
+    /// Instructions of a block, as bits, whose [`Group`] was refused.
+    refused: HashMap<u32, u64>,
     ctx: Box<JitContext>,
     asm: Asm,
     cached_tlb_ctx: u64,
@@ -1093,6 +1101,7 @@ impl EeJit {
             next_pc: 0,
             exit_reason: EXIT_LIMIT,
             smc_phys: 0,
+            refused_pc: 0,
             stop_pc0: u32::MAX,
             stop_pc1: u32::MAX,
             sa: 0,
@@ -1113,7 +1122,7 @@ impl EeJit {
             _pad: [0; 6],
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
             code_page_summary: [0; 2],
-            code_pages: [0; RAM_PAGES],
+            code_pages: [0; RAM_PAGES + 1],
         });
         let no_chain_dispatch = if LEAVE_EVERY_BLOCK {
             vec![DispatchEntry::empty(exit_interp_trampoline); DISPATCH_LEN]
@@ -1136,6 +1145,7 @@ impl EeJit {
             code_word_bitmap,
             page_slots: vec![Vec::new(); RAM_PAGES],
             incoming_links: HashMap::new(),
+            refused: HashMap::new(),
             ctx,
             asm,
             cached_tlb_ctx: u64::MAX,
@@ -1176,6 +1186,7 @@ impl EeJit {
             slots.clear();
         }
         self.incoming_links.clear();
+        self.refused.clear();
         for (w, bits) in self.ctx.code_page_bitmap.iter().enumerate() {
             let mut b = *bits;
             while b != 0 {
@@ -1238,6 +1249,7 @@ impl EeJit {
             let entry = self.dispatch[slot as usize];
             if (entry.page_and_len & 0xFFFF) as usize == page {
                 self.dispatch[slot as usize] = DispatchEntry::empty(self.exit_interp_trampoline);
+                self.refused.remove(&entry.pc);
                 if entry.pc != u32::MAX && self.is_block(entry.code) {
                     self.unlink_pc(entry.pc);
                 }
@@ -1305,6 +1317,21 @@ impl EeJit {
         code.expect("a watched address")
     }
 
+    /// Forgets the block at `pc`, if there is one.
+    fn drop_block(&mut self, pc: u32) {
+        let slot = ((pc >> 2) & DISPATCH_MASK) as usize;
+        let entry = self.dispatch[slot];
+        if entry.pc != pc {
+            return;
+        }
+        let slots = &mut self.page_slots[(entry.page_and_len & 0xFFFF) as usize];
+        if let Some(n) = slots.iter().position(|&s| s as usize == slot) {
+            slots.swap_remove(n);
+        }
+        self.dispatch[slot] = DispatchEntry::empty(self.exit_interp_trampoline);
+        self.unlink_pc(pc);
+    }
+
     /// Forgets the blocks of a part of the code memory that is filled anew.
     fn drop_part(&mut self, old: &Dropped) {
         for pc in &old.targets {
@@ -1321,12 +1348,7 @@ impl EeJit {
             let is_watched = entry.code == self.watch_trampoline;
             let now = if is_watched { self.rounds.code(pc) } else { None }.unwrap_or(entry.code);
             if entry.pc == pc && now == code {
-                let slots = &mut self.page_slots[(entry.page_and_len & 0xFFFF) as usize];
-                if let Some(n) = slots.iter().position(|&s| s as usize == slot) {
-                    slots.swap_remove(n);
-                }
-                self.dispatch[slot] = DispatchEntry::empty(self.exit_interp_trampoline);
-                self.unlink_pc(pc);
+                self.drop_block(pc);
                 self.stats.blocks_dropped += 1;
             }
         }
@@ -1698,6 +1720,16 @@ impl EeJit {
                     }
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 }
+                EXIT_REFUSED => {
+                    let block = self.ctx.refused_pc;
+                    let at = ee.pc.wrapping_sub(block) >> 2;
+                    *self.refused.entry(block).or_default() |= 1 << (at & 63);
+                    // The block that goes on here begins with the same access.
+                    *self.refused.entry(ee.pc).or_default() |= 1;
+                    self.drop_block(block);
+                    self.drop_block(ee.pc);
+                    self.stats.groups_refused += 1;
+                }
                 EXIT_SMC => {
                     let phys = self.ctx.smc_phys as usize;
                     self.stats.smc_hits += 1;
@@ -1979,6 +2011,11 @@ impl EeJit {
             kuseg_ram: (self.cached_fast_flags & FAST_KUSEG_RAM) != 0,
             ..BlockGuards::default()
         };
+        if start_pc >= 0x8000_0000 || guards.kuseg_ram {
+            let refused = self.refused.get(&start_pc).copied().unwrap_or(0);
+            guards.groups = bases::groups(&words[..block_len]);
+            guards.groups.retain(|g| g.all & refused == 0);
+        }
 
         // Generalized O(1) fast-forward for pure-ALU countdown self-loops
         // (e.g. `pref; addiu $v0, +0x40; addiu $v1, -1; nop; nop; bgtz $v1, self; nop`).
@@ -2084,6 +2121,16 @@ impl EeJit {
         }
 
         // Cold slow-path / SMC / post-IO-exit / stall-to-limit stubs.
+        for stub in core::mem::take(&mut guards.refused) {
+            self.asm.bind(stub.label);
+            ra.emit_flush_mask(&mut self.asm, stub.dirty_mask);
+            if stub.cycles_before > 0 {
+                self.asm.add_ri64(Reg::R13, stub.cycles_before);
+            }
+            self.asm.mov_mi32(Reg::Rbp, OFF_REFUSED_PC, start_pc);
+            let pc = start_pc.wrapping_add(4 * stub.cycles_before as u32);
+            emit_exit_at(&mut self.asm, pc, EXIT_REFUSED);
+        }
         for stub in slow_stubs {
             self.asm.bind(stub.label);
             ra.emit_flush_mask(&mut self.asm, stub.dirty_mask);
@@ -2231,6 +2278,21 @@ struct BlockGuards {
     cop0_checked: bool,
     /// Whether user addresses below [`RAM_LEN`] are RAM. A change drops all blocks.
     kuseg_ram: bool,
+    groups: Vec<Group>,
+    refused: Vec<RefusedStub>,
+}
+
+impl BlockGuards {
+    fn group(&self, cycles_before: i32) -> Option<Group> {
+        self.groups.iter().find(|g| (g.all >> cycles_before) & 1 != 0).copied()
+    }
+}
+
+/// Where the test for a [`Group`] leaves the block, before the access at `cycles_before`.
+struct RefusedStub {
+    label: Label,
+    cycles_before: i32,
+    dirty_mask: u8,
 }
 
 struct SlowStub {
@@ -6753,6 +6815,112 @@ fn emit_ram_address(a: &mut Asm, cur_pc: u32, align_mask: u32, kuseg_ram: bool, 
     }
 }
 
+/// Emits what the access at `cycles_before` needs of its [`Group`], if it is in one: the tests
+/// at the first access and at the first store. Gives the index register and the displacement
+/// from the start of RAM. Changes EAX, ECX and EDX.
+fn emit_group_address(
+    a: &mut Asm,
+    w: Word,
+    cur_pc: u32,
+    in_delay_slot: bool,
+    cycles_before: i32,
+    ra: &mut EeRegAlloc,
+    guards: &mut BlockGuards,
+) -> Option<(Reg, i32)> {
+    let g = guards.group(cycles_before)?;
+    let at = cycles_before as u32;
+    let first = g.all.trailing_zeros() == at;
+    let first_store = g.stores.trailing_zeros() == at;
+    if in_delay_slot && (first || first_store) {
+        // The way out does not keep the branch.
+        return None;
+    }
+    let index = ra.ensure_loaded(a, g.base).unwrap_or_else(|| {
+        a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(g.base));
+        Reg::Rax
+    });
+    // Code in KSEG0 uses KSEG0, whose addresses become offsets by a wrap of 32 bits. A user
+    // address is an offset as it is, when the whole register is one.
+    let kernel = cur_pc >= 0x8000_0000;
+    let offset = |a: &mut Asm, dst: Reg, simm: i32| {
+        if kernel {
+            a.lea_mem32(dst, index, simm.wrapping_add(i32::MIN));
+        } else {
+            a.lea_mem(dst, index, simm);
+        }
+    };
+    if first || first_store {
+        let label = a.new_label();
+        let dirty_mask = ra.current_dirty_mask();
+        guards.refused.push(RefusedStub { label, cycles_before, dirty_mask });
+        if first {
+            // Rounded down, both ends are a multiple of the largest access when the base is.
+            let (low, high) = (g.low & !(g.align as i32), g.high & !(g.align as i32));
+            offset(a, Reg::Rdx, high);
+            if low != high {
+                offset(a, Reg::Rcx, low);
+                a.or_rr64(Reg::Rdx, Reg::Rcx);
+            }
+            a.test_ri64(Reg::Rdx, !(RAM_LEN as i32 - 1) | g.align as i32);
+            a.jcc(Cc::Ne, label);
+        }
+        if first_store {
+            offset(a, Reg::Rcx, g.store_low);
+            a.shr_ri32(Reg::Rcx, 12);
+            if g.store_low == g.store_high {
+                a.cmp_mi8_sib(Reg::Rbp, Reg::Rcx, 0, OFF_CODE_PAGES, 0);
+            } else {
+                // The stores span less than a page, so this one and the next hold them all.
+                a.cmp_mi16_sib(Reg::Rbp, Reg::Rcx, 0, OFF_CODE_PAGES, 0);
+            }
+            a.jcc(Cc::Ne, label);
+        }
+    }
+    if kernel || w.op() == op::SQC2 {
+        offset(a, Reg::Rax, w.simm());
+        return Some((Reg::Rax, 0));
+    }
+    Some((index, w.simm()))
+}
+
+/// Leaves the block when the FPU, or else VU0, is off.
+#[allow(clippy::too_many_arguments)]
+fn emit_cop_enabled(
+    a: &mut Asm,
+    fpu: bool,
+    pc: u32,
+    next_pc: u32,
+    in_delay_slot: bool,
+    cycles_before: i32,
+    ra: &EeRegAlloc,
+    guards: &mut BlockGuards,
+    slow_stubs: &mut Vec<SlowStub>,
+) {
+    let (checked, flag) = if fpu {
+        (&mut guards.cu1_checked, OFF_CU1_ENABLED)
+    } else {
+        (&mut guards.cu2_checked, OFF_CU2_ENABLED)
+    };
+    if core::mem::replace(checked, true) {
+        return;
+    }
+    let label = a.new_label();
+    a.test_mi8(Reg::Rbp, flag, 1);
+    a.jcc(Cc::E, label);
+    slow_stubs.push(SlowStub {
+        label,
+        pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: false,
+        post_io_exit: false,
+        stall_limit_exit: false,
+        dirty_mask: ra.current_dirty_mask(),
+    });
+}
+
 /// Emits the function that sorts an address in EAX that is neither in the scratchpad nor taken
 /// by [`emit_ram_address`]. It leaves the offset in EAX and flags for
 /// [`emit_cold_addr_dispatch`], and changes EDX.
@@ -6866,6 +7034,7 @@ fn emit_read_from_base(
     rt: usize,
     cycles_before: i32,
     base: Reg,
+    (index, disp): (Reg, i32),
     ra: &EeRegAlloc,
     dirty_mask: u8,
     reload_mask: u8,
@@ -6874,7 +7043,7 @@ fn emit_read_from_base(
         op::LB => {
             if rt != 0 {
                 let dst = ra.dest_reg_or(rt, Reg::Rcx);
-                a.movsx_rm8_64_sib(dst, base, Reg::Rax, 0, 0);
+                a.movsx_rm8_64_sib(dst, base, index, 0, disp);
                 if ra.reg_of(rt).is_none() {
                     a.mov_mr64(Reg::Rbx, gpr_lo(rt), dst);
                 }
@@ -6883,7 +7052,7 @@ fn emit_read_from_base(
         op::LBU => {
             if rt != 0 {
                 let dst = ra.dest_reg_or(rt, Reg::Rcx);
-                a.movzx_rm8_sib(dst, base, Reg::Rax, 0, 0);
+                a.movzx_rm8_sib(dst, base, index, 0, disp);
                 if ra.reg_of(rt).is_none() {
                     a.mov_mr64(Reg::Rbx, gpr_lo(rt), dst);
                 }
@@ -6892,7 +7061,7 @@ fn emit_read_from_base(
         op::LH => {
             if rt != 0 {
                 let dst = ra.dest_reg_or(rt, Reg::Rcx);
-                a.movsx_rm16_64_sib(dst, base, Reg::Rax, 0, 0);
+                a.movsx_rm16_64_sib(dst, base, index, 0, disp);
                 if ra.reg_of(rt).is_none() {
                     a.mov_mr64(Reg::Rbx, gpr_lo(rt), dst);
                 }
@@ -6901,7 +7070,7 @@ fn emit_read_from_base(
         op::LHU => {
             if rt != 0 {
                 let dst = ra.dest_reg_or(rt, Reg::Rcx);
-                a.movzx_rm16_sib(dst, base, Reg::Rax, 0, 0);
+                a.movzx_rm16_sib(dst, base, index, 0, disp);
                 if ra.reg_of(rt).is_none() {
                     a.mov_mr64(Reg::Rbx, gpr_lo(rt), dst);
                 }
@@ -6910,7 +7079,7 @@ fn emit_read_from_base(
         op::LW => {
             if rt != 0 {
                 let dst = ra.dest_reg_or(rt, Reg::Rcx);
-                a.movsxd_rm_sib(dst, base, Reg::Rax, 0, 0);
+                a.movsxd_rm_sib(dst, base, index, 0, disp);
                 if ra.reg_of(rt).is_none() {
                     a.mov_mr64(Reg::Rbx, gpr_lo(rt), dst);
                 }
@@ -6919,7 +7088,7 @@ fn emit_read_from_base(
         op::LWU => {
             if rt != 0 {
                 let dst = ra.dest_reg_or(rt, Reg::Rcx);
-                a.mov_rm32_sib(dst, base, Reg::Rax, 0, 0);
+                a.mov_rm32_sib(dst, base, index, 0, disp);
                 if ra.reg_of(rt).is_none() {
                     a.mov_mr64(Reg::Rbx, gpr_lo(rt), dst);
                 }
@@ -6928,7 +7097,7 @@ fn emit_read_from_base(
         op::LD => {
             if rt != 0 {
                 let dst = ra.dest_reg_or(rt, Reg::Rcx);
-                a.mov_rm64_sib(dst, base, Reg::Rax, 0, 0);
+                a.mov_rm64_sib(dst, base, index, 0, disp);
                 if ra.reg_of(rt).is_none() {
                     a.mov_mr64(Reg::Rbx, gpr_lo(rt), dst);
                 }
@@ -6936,7 +7105,7 @@ fn emit_read_from_base(
         }
         op::LQ => {
             if rt != 0 {
-                a.movdqu_xm_sib(Xmm::Xmm0, base, Reg::Rax, 0, 0);
+                a.movdqu_xm_sib(Xmm::Xmm0, base, index, 0, disp);
                 a.movdqu_mx(Reg::Rbx, gpr_lo(rt), Xmm::Xmm0);
             }
         }
@@ -7026,12 +7195,12 @@ fn emit_read_from_base(
             }
         }
         op::LWC1 => {
-            a.mov_rm32_sib(Reg::Rcx, base, Reg::Rax, 0, 0);
+            a.mov_rm32_sib(Reg::Rcx, base, index, 0, disp);
             a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
             a.mov_mr32(Reg::Rdx, (rt as i32) * 4, Reg::Rcx);
         }
         op::LQC2 => {
-            a.movdqu_xm_sib(Xmm::Xmm0, base, Reg::Rax, 0, 0);
+            a.movdqu_xm_sib(Xmm::Xmm0, base, index, 0, disp);
             let lbl_helper = a.new_label();
             let lbl_lqc2_done = a.new_label();
             a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, VU0_RUNS);
@@ -7063,6 +7232,7 @@ fn emit_write_to_base(
     rt: usize,
     cycles_before: i32,
     base: Reg,
+    (index, disp): (Reg, i32),
     ra: &EeRegAlloc,
     dirty_mask: u8,
     reload_mask: u8,
@@ -7070,55 +7240,55 @@ fn emit_write_to_base(
     match opc {
         op::SB => {
             if let Some(h) = ra.reg_of(rt) {
-                a.mov_mr8_sib(base, Reg::Rax, 0, 0, h);
+                a.mov_mr8_sib(base, index, 0, disp, h);
             } else {
                 if rt == 0 {
                     a.xor_rr32(Reg::Rcx, Reg::Rcx);
                 } else {
                     a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
                 }
-                a.mov_mr8_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
+                a.mov_mr8_sib(base, index, 0, disp, Reg::Rcx);
             }
         }
         op::SH => {
             if let Some(h) = ra.reg_of(rt) {
-                a.mov_mr16_sib(base, Reg::Rax, 0, 0, h);
+                a.mov_mr16_sib(base, index, 0, disp, h);
             } else {
                 if rt == 0 {
                     a.xor_rr32(Reg::Rcx, Reg::Rcx);
                 } else {
                     a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
                 }
-                a.mov_mr16_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
+                a.mov_mr16_sib(base, index, 0, disp, Reg::Rcx);
             }
         }
         op::SW => {
             if let Some(h) = ra.reg_of(rt) {
-                a.mov_mr32_sib(base, Reg::Rax, 0, 0, h);
+                a.mov_mr32_sib(base, index, 0, disp, h);
             } else {
                 if rt == 0 {
                     a.xor_rr32(Reg::Rcx, Reg::Rcx);
                 } else {
                     a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
                 }
-                a.mov_mr32_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
+                a.mov_mr32_sib(base, index, 0, disp, Reg::Rcx);
             }
         }
         op::SD => {
             if let Some(h) = ra.reg_of(rt) {
-                a.mov_mr64_sib(base, Reg::Rax, 0, 0, h);
+                a.mov_mr64_sib(base, index, 0, disp, h);
             } else {
                 if rt == 0 {
                     a.xor_rr32(Reg::Rcx, Reg::Rcx);
                 } else {
                     a.mov_rm64(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
                 }
-                a.mov_mr64_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
+                a.mov_mr64_sib(base, index, 0, disp, Reg::Rcx);
             }
         }
         op::SQ => {
             a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rt));
-            a.movdqu_mx_sib(base, Reg::Rax, 0, 0, Xmm::Xmm0);
+            a.movdqu_mx_sib(base, index, 0, disp, Xmm::Xmm0);
         }
         op::SWL => {
             // Little-endian SWL: shift = 24 - 8*(addr & 3); merged = (mem & keep) | (src >> shift)
@@ -7189,7 +7359,7 @@ fn emit_write_to_base(
         op::SWC1 => {
             a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
             a.mov_rm32(Reg::Rcx, Reg::Rdx, (rt as i32) * 4);
-            a.mov_mr32_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
+            a.mov_mr32_sib(base, index, 0, disp, Reg::Rcx);
         }
         op::SQC2 => {
             let lbl_helper = a.new_label();
@@ -7248,6 +7418,7 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
             stub.rt,
             stub.cycles_before,
             Reg::Rsi,
+            (Reg::Rax, 0),
             ra,
             stub.dirty_mask,
             stub.reload_mask,
@@ -7259,6 +7430,7 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
             stub.rt,
             stub.cycles_before,
             Reg::Rsi,
+            (Reg::Rax, 0),
             ra,
             stub.dirty_mask,
             stub.reload_mask,
@@ -7336,6 +7508,27 @@ fn emit_load(
     let rs = w.rs();
     let rt = w.rt();
     let opc = w.op();
+    if let Some(at) = emit_group_address(a, w, cur_pc, in_delay_slot, cycles_before, ra, guards) {
+        let (dirty, valid) = (ra.current_dirty_mask(), ra.valid_mask);
+        if opc == op::LWC1 || opc == op::LQC2 {
+            emit_cop_enabled(
+                a,
+                opc == op::LWC1,
+                cur_pc,
+                next_pc,
+                in_delay_slot,
+                cycles_before,
+                ra,
+                guards,
+                slow_stubs,
+            );
+        }
+        emit_read_from_base(a, opc, rt, cycles_before, Reg::R12, at, ra, dirty, valid);
+        if !matches!(opc, op::LQ | op::LWC1 | op::LQC2) && rt != 0 {
+            ra.mark_written(rt);
+        }
+        return;
+    }
     let lbl_slow = a.new_label();
     let lbl_io_exit = a.new_label();
     let lbl_cold = a.new_label();
@@ -7410,7 +7603,17 @@ fn emit_load(
 
     let valid_before = ra.valid_mask;
     a.bind(lbl_ram);
-    emit_read_from_base(a, opc, rt, cycles_before, Reg::R12, ra, dirty_before, valid_before);
+    emit_read_from_base(
+        a,
+        opc,
+        rt,
+        cycles_before,
+        Reg::R12,
+        (Reg::Rax, 0),
+        ra,
+        dirty_before,
+        valid_before,
+    );
     a.bind(lbl_done);
     if matches!(opc, op::LB | op::LBU | op::LH | op::LHU | op::LW | op::LWU | op::LD) && rt != 0 {
         ra.mark_written(rt);
@@ -7448,6 +7651,29 @@ fn emit_store(
     let rs = w.rs();
     let rt = w.rt();
     let opc = w.op();
+    if guards.group(cycles_before).is_some() {
+        if matches!(opc, op::SB | op::SH | op::SW | op::SD) {
+            let _ = ra.ensure_loaded(a, rt);
+        }
+        if opc == op::SWC1 || opc == op::SQC2 {
+            emit_cop_enabled(
+                a,
+                opc == op::SWC1,
+                cur_pc,
+                next_pc,
+                in_delay_slot,
+                cycles_before,
+                ra,
+                guards,
+                slow_stubs,
+            );
+        }
+    }
+    if let Some(at) = emit_group_address(a, w, cur_pc, in_delay_slot, cycles_before, ra, guards) {
+        let (dirty, valid) = (ra.current_dirty_mask(), ra.valid_mask);
+        emit_write_to_base(a, opc, rt, cycles_before, Reg::R12, at, ra, dirty, valid);
+        return;
+    }
     let lbl_slow = a.new_label();
     let lbl_smc = a.new_label();
     let lbl_smc_word_check = a.new_label();
@@ -7562,7 +7788,17 @@ fn emit_store(
     a.cmp_mi8_sib(Reg::Rbp, Reg::Rcx, 0, OFF_CODE_PAGES, 0);
     a.jcc(Cc::Ne, lbl_smc_word_check);
     a.bind(lbl_do_write);
-    emit_write_to_base(a, opc, rt, cycles_before, Reg::R12, ra, dirty_before, valid_before);
+    emit_write_to_base(
+        a,
+        opc,
+        rt,
+        cycles_before,
+        Reg::R12,
+        (Reg::Rax, 0),
+        ra,
+        dirty_before,
+        valid_before,
+    );
     a.bind(lbl_done);
 }
 

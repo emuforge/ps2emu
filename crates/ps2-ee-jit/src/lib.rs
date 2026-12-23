@@ -48,6 +48,8 @@ pub struct JitStats {
     pub exit_near_limit: u64,
     /// Exits due to slow-path instruction (MMIO/COP/unaligned/unimplemented).
     pub exit_interp_step: u64,
+    /// Blocks compiled again as accesses through one base register were not all to RAM.
+    pub groups_refused: u64,
     /// Times `compile_block` returned `None` (first insn uninlineable or non-RAM).
     pub compile_none: u64,
     /// Most recent PC and raw instruction word that returned `None` from `compile_block`.
@@ -67,6 +69,8 @@ pub struct JitStats {
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 mod scratchpad;
 
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
+mod bases;
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod jit;
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
