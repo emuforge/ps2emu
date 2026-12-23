@@ -304,6 +304,9 @@ fn hash_vu_code(code: &[u8]) -> u64 {
     h
 }
 
+/// A register, its fields, and the cycles left until they are ready.
+type PendingWrite = (u8, u8, i32);
+
 /// One content-hashed compiled VU microprogram sharing the parent `CodeMemory`.
 struct CachedProgram {
     hash: u64,
@@ -317,7 +320,7 @@ struct CachedProgram {
     first_reads: Vec<u32>,
     /// The stall at each address after the given writes, for [`emit_chain_dispatch`]. Compiled
     /// code has the address of the bytes.
-    jump_stalls: Vec<(Vec<(u8, u8, i32)>, Box<[u8]>)>,
+    jump_stalls: Vec<(Vec<PendingWrite>, Box<[u8]>)>,
     /// Whether this microprogram (or VU0 external `CFC2`) can read 4-cycle FMAC
     /// `MAC` flags (`FMAND`, `FMEQ`, `FMOR`).
     code_reads_mac: bool,
