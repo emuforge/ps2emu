@@ -436,24 +436,28 @@ pub(crate) fn efu_mul(a: u32, b: u32) -> u32 {
 
     let ma = i64::from((1u32 << 23) | (a & MANT_MASK));
     let mb = (1u32 << 23) | (b & MANT_MASK);
-    let b_ext = mb << 1;
-    let mut total = 0i64;
-    for i in 0..13u32 {
-        let shift = 2 * i;
-        let d: i64 = match (b_ext >> shift) & 7 {
+    // Exact radix-4 Booth sum across all 13 rows equals `ma * mb`. For every row
+    // `i >= 2` (`shift >= 4`), `(row & !7) + cin == (d * ma) << shift` identically,
+    // so only rows `i = 0` (`shift = 0`) and `i = 1` (`shift = 2`) drop bits `2..0`
+    // and omit the negative-digit carry-in.
+    let booth_digit = |bits: u32| -> i64 {
+        match bits {
             0 | 7 => 0,
             1 | 2 => 1,
             3 => 2,
             4 => -2,
             _ => -1,
-        };
-        let (row, cin) = if d >= 0 {
-            ((d * ma) << shift, 0)
-        } else {
-            ((d * ma - 1) << shift, if shift >= 3 { 1i64 << shift } else { 0 })
-        };
-        total += (row & !7) + cin;
-    }
+        }
+    };
+    let d0 = booth_digit((mb & 3) << 1);
+    let t0 = d0 * ma;
+    let r0 = if d0 >= 0 { t0 & !7 } else { (t0 - 1) & !7 };
+
+    let d1 = booth_digit((mb >> 1) & 7);
+    let t1 = (d1 * ma) << 2;
+    let r1 = if d1 >= 0 { t1 & !7 } else { ((d1 * ma - 1) << 2) & !7 };
+
+    let total = ma * i64::from(mb) + (r0 - t0) + (r1 - t1);
 
     let mut exp = ea + eb - 127;
     let sig = if total >= (1i64 << 47) {

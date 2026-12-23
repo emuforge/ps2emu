@@ -1014,21 +1014,33 @@ impl VuJit {
             }
 
             // Fast-path: VU0/VU1 is not running and has no E-bit delay, EFU, or
-            // XGKICK. Drain <= 4 cycles of FMAC tail alongside FDIV, then advance
-            // any remaining FDIV cycles in O(1) without calling `step_one_cycle`.
+            // XGKICK. Drain <= 4 cycles of FMAC tail alongside FDIV in O(1), then
+            // advance any remaining FDIV cycles in O(1) without calling `step_one_cycle`.
             if !vu.running && !vu.e_delay && (!IS_VU1 || (!vu.efu.busy && !vu.xgkick.active)) {
                 let stop_on_fdiv_done = matches!(stop_mode, StopMode::Cop2Ready { .. });
-                while vu.at < to && vu.fmac.is_active() {
-                    if stop_on_fdiv_done && !vu.fdiv.busy {
-                        break;
+                if !vu.fdiv.busy {
+                    if !stop_on_fdiv_done && vu.at < to {
+                        let taken = vu.fmac.advance_by(
+                            to - vu.at,
+                            &mut vu.mac_flags,
+                            &mut vu.clip_flags,
+                            &mut vu.status_flags,
+                        );
+                        vu.at += taken;
                     }
-                    vu.fmac.tick(&mut vu.mac_flags, &mut vu.clip_flags, &mut vu.status_flags);
-                    vu.fdiv.tick(&mut vu.q, &mut vu.status_flags);
-                    vu.at += 1;
-                }
-                if vu.at < to && vu.fdiv.busy {
-                    let taken = vu.fdiv.advance(to - vu.at, &mut vu.q, &mut vu.status_flags);
-                    vu.at += taken;
+                } else {
+                    while vu.at < to && vu.fmac.is_active() {
+                        if stop_on_fdiv_done && !vu.fdiv.busy {
+                            break;
+                        }
+                        vu.fmac.tick(&mut vu.mac_flags, &mut vu.clip_flags, &mut vu.status_flags);
+                        vu.fdiv.tick(&mut vu.q, &mut vu.status_flags);
+                        vu.at += 1;
+                    }
+                    if vu.at < to && vu.fdiv.busy {
+                        let taken = vu.fdiv.advance(to - vu.at, &mut vu.q, &mut vu.status_flags);
+                        vu.at += taken;
+                    }
                 }
                 if !vu.fmac.is_active()
                     && !vu.fdiv.busy
@@ -1343,13 +1355,15 @@ impl VuJit {
                 let mut xgkick_handled = false;
                 if IS_VU1 && reason == EXIT_XGKICK && end_at < to {
                     if delta > 0 && vu.fmac.is_active() {
-                        let steps = delta.min(4);
-                        for _ in 0..steps {
-                            if track_mac {
-                                vu.fmac.tick(&mut 0u16, &mut 0u32, &mut 0u16);
-                            } else {
-                                vu.fmac.tick(&mut vu.mac_flags, &mut 0u32, &mut vu.status_flags);
-                            }
+                        if track_mac {
+                            vu.fmac.advance_by(delta, &mut 0u16, &mut 0u32, &mut 0u16);
+                        } else {
+                            vu.fmac.advance_by(
+                                delta,
+                                &mut vu.mac_flags,
+                                &mut 0u32,
+                                &mut vu.status_flags,
+                            );
                         }
                     }
                     let pre_kick_cycles = delta.saturating_sub(1);
@@ -1471,13 +1485,15 @@ impl VuJit {
                         | vu.fmac.hazards[5].cycles_left)
                         != 0;
                     if any_haz || !fmac_flags_drained {
-                        let steps = delta.min(4);
-                        for _ in 0..steps {
-                            if track_mac {
-                                vu.fmac.tick(&mut 0u16, &mut 0u32, &mut 0u16);
-                            } else {
-                                vu.fmac.tick(&mut vu.mac_flags, &mut 0u32, &mut vu.status_flags);
-                            }
+                        if track_mac {
+                            vu.fmac.advance_by(delta, &mut 0u16, &mut 0u32, &mut 0u16);
+                        } else {
+                            vu.fmac.advance_by(
+                                delta,
+                                &mut vu.mac_flags,
+                                &mut 0u32,
+                                &mut vu.status_flags,
+                            );
                         }
                     }
                 }

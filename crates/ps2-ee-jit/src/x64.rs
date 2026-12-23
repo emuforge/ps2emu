@@ -635,6 +635,67 @@ impl Asm {
         self.modrm_reg(src.lo(), dst.lo());
     }
 
+    pub fn add_rm32(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(false, dst.hi(), 0, base.hi());
+        self.emit(0x03);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    pub fn sub_rm32(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(false, dst.hi(), 0, base.hi());
+        self.emit(0x2B);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    pub fn add_rm64(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x03);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    pub fn sub_rm64(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x2B);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    pub fn and_rm64(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x23);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    pub fn or_rm64(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x0B);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    pub fn xor_rm64(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x33);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    pub fn cmp_rm64(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x3B);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    pub fn cmp_mi64(&mut self, base: Reg, disp: i32, imm: i32) {
+        self.rex(true, 0, 0, base.hi());
+        if let Ok(i8v) = i8::try_from(imm) {
+            self.emit(0x83);
+            self.modrm_mem(7, base, disp);
+            self.emit(i8v as u8);
+        } else {
+            self.emit(0x81);
+            self.modrm_mem(7, base, disp);
+            self.emit32(imm as u32);
+        }
+    }
+
     pub fn alu_ri64(&mut self, op_ext: u8, dst: Reg, imm: i32) {
         self.rex(true, 0, 0, dst.hi());
         if let Ok(i8v) = i8::try_from(imm) {

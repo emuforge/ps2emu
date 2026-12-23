@@ -612,6 +612,19 @@ impl EeJit {
             return ee.run_slice(target, stop_pc0, stop_pc1, bus, next_limit_and_sync);
         }
 
+        // Hoist slice-invariant helper pointers and stop-PC guards outside the hot loop.
+        {
+            let ctx = &mut *self.ctx;
+            ctx.cop2_helper = jit_cop2_helper::<B> as *const () as *const u8;
+            ctx.lqc2_helper = jit_lqc2_helper::<B> as *const () as *const u8;
+            ctx.sqc2_helper = jit_sqc2_helper::<B> as *const () as *const u8;
+            ctx.io_load_helper = jit_io_load_helper::<B> as *const () as *const u8;
+            ctx.io_store_helper = jit_io_store_helper::<B> as *const () as *const u8;
+            ctx.stop_pc0 = stop_pc0;
+            ctx.stop_pc1 = stop_pc1;
+            ctx.no_stop_pc = u8::from(no_stop_pc);
+        }
+
         loop {
             if ee.at >= limit || ee.pc == stop_pc0 || ee.pc == stop_pc1 {
                 break;
@@ -785,8 +798,6 @@ impl EeJit {
                 ctx.gpr_ptr = ee.gpr.as_mut_ptr();
                 ctx.ram_ptr = ram_ptr;
                 ctx.scratchpad_ptr = scratchpad_ptr;
-                ctx.dispatch_ptr = self.dispatch.as_ptr();
-                ctx.exit_trampoline = self.exit_trampoline;
                 ctx.fpu_f_ptr = ee.cop1.fpr.as_mut_ptr();
                 ctx.bus_ptr = (bus as *mut B).cast::<()>();
                 ctx.cop0_ptr = (&mut ee.cop0) as *mut Cop0;
@@ -797,11 +808,6 @@ impl EeJit {
                 ctx.vu0_i_ptr = vu0_i_ptr;
                 ctx.vu0_mac_ptr = vu0_mac_ptr;
                 ctx.vu0_status_ptr = vu0_status_ptr;
-                ctx.cop2_helper = jit_cop2_helper::<B> as *const () as *const u8;
-                ctx.lqc2_helper = jit_lqc2_helper::<B> as *const () as *const u8;
-                ctx.sqc2_helper = jit_sqc2_helper::<B> as *const () as *const u8;
-                ctx.io_load_helper = jit_io_load_helper::<B> as *const () as *const u8;
-                ctx.io_store_helper = jit_io_store_helper::<B> as *const () as *const u8;
                 ctx.cycles = start_cycles;
                 ctx.synced_cycles = start_cycles;
                 ctx.limit = jit_limit;
@@ -815,8 +821,6 @@ impl EeJit {
                 ctx.in_delay_slot = 0;
                 ctx.exit_reason = EXIT_LIMIT;
                 ctx.smc_phys = 0;
-                ctx.stop_pc0 = stop_pc0;
-                ctx.stop_pc1 = stop_pc1;
                 ctx.sa = ee.sa;
                 ctx.fcr31 = ee.cop1.fcr31;
                 ctx.fpu_acc = ee.cop1.acc;
@@ -828,7 +832,6 @@ impl EeJit {
                 ctx.cop0_usable = u8::from(is_kernel || (ee.cop0.status & status::CU0) != 0);
                 ctx.ei_di_enabled = u8::from(ee.cop0.ei_di_enabled());
                 ctx.vu0_idle = vu0_idle;
-                ctx.no_stop_pc = u8::from(stop_pc0 == u32::MAX && stop_pc1 == u32::MAX);
             }
 
             self.stats.entries += 1;
@@ -2389,8 +2392,7 @@ fn emit_inline_insn(
         }
         op::SLTI => {
             if rt != 0 {
-                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-                a.cmp_ri64(Reg::Rax, w.simm());
+                a.cmp_mi64(Reg::Rbx, gpr_lo(rs), w.simm());
                 a.setcc(Cc::L, Reg::Rax);
                 a.movzx_rr8_32(Reg::Rax, Reg::Rax);
                 a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
@@ -2398,8 +2400,7 @@ fn emit_inline_insn(
         }
         op::SLTIU => {
             if rt != 0 {
-                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-                a.cmp_ri64(Reg::Rax, w.simm());
+                a.cmp_mi64(Reg::Rbx, gpr_lo(rs), w.simm());
                 a.setcc(Cc::B, Reg::Rax);
                 a.movzx_rr8_32(Reg::Rax, Reg::Rax);
                 a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
@@ -2856,8 +2857,7 @@ fn emit_special(
                 stall_limit_exit: false,
             });
             a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-            a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-            a.add_rr32(Reg::Rax, Reg::Rdx);
+            a.add_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
             a.jcc(Cc::O, slow);
             if rd != 0 {
                 a.movsxd(Reg::Rax, Reg::Rax);
@@ -2878,8 +2878,7 @@ fn emit_special(
                 stall_limit_exit: false,
             });
             a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-            a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-            a.sub_rr32(Reg::Rax, Reg::Rdx);
+            a.sub_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
             a.jcc(Cc::O, slow);
             if rd != 0 {
                 a.movsxd(Reg::Rax, Reg::Rax);
@@ -2900,8 +2899,7 @@ fn emit_special(
                 stall_limit_exit: false,
             });
             a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-            a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-            a.add_rr64(Reg::Rax, Reg::Rdx);
+            a.add_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
             a.jcc(Cc::O, slow);
             if rd != 0 {
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
@@ -2921,8 +2919,7 @@ fn emit_special(
                 stall_limit_exit: false,
             });
             a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-            a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-            a.sub_rr64(Reg::Rax, Reg::Rdx);
+            a.sub_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
             a.jcc(Cc::O, slow);
             if rd != 0 {
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
@@ -2930,47 +2927,62 @@ fn emit_special(
         }
         special::ADDU => {
             if rd != 0 {
-                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-                if rt != 0 {
-                    a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-                    a.add_rr32(Reg::Rax, Reg::Rdx);
+                if rs == 0 {
+                    a.movsxd_rm(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                } else if rt == 0 {
+                    a.movsxd_rm(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                } else {
+                    a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                    a.add_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                    a.movsxd(Reg::Rax, Reg::Rax);
                 }
-                a.movsxd(Reg::Rax, Reg::Rax);
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
             }
         }
         special::SUBU => {
             if rd != 0 {
-                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-                a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-                a.sub_rr32(Reg::Rax, Reg::Rdx);
+                if rs == 0 {
+                    a.xor_rr32(Reg::Rax, Reg::Rax);
+                } else {
+                    a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                }
+                if rt != 0 {
+                    a.sub_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                }
                 a.movsxd(Reg::Rax, Reg::Rax);
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
             }
         }
         special::DADDU => {
             if rd != 0 {
-                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-                if rt != 0 {
-                    a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-                    a.add_rr64(Reg::Rax, Reg::Rdx);
+                if rs == 0 {
+                    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                } else {
+                    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                    if rt != 0 {
+                        a.add_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                    }
                 }
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
             }
         }
         special::DSUBU => {
             if rd != 0 {
-                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-                a.sub_rr64(Reg::Rax, Reg::Rdx);
+                if rs == 0 {
+                    a.xor_rr32(Reg::Rax, Reg::Rax);
+                } else {
+                    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                }
+                if rt != 0 {
+                    a.sub_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                }
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
             }
         }
         special::AND => {
             if rd != 0 {
                 a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-                a.and_rr64(Reg::Rax, Reg::Rdx);
+                a.and_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
             }
         }
@@ -2982,8 +2994,7 @@ fn emit_special(
                     a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
                 } else {
                     a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-                    a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-                    a.or_rr64(Reg::Rax, Reg::Rdx);
+                    a.or_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
                 }
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
             }
@@ -2991,25 +3002,28 @@ fn emit_special(
         special::XOR => {
             if rd != 0 {
                 a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-                a.xor_rr64(Reg::Rax, Reg::Rdx);
+                a.xor_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
             }
         }
         special::NOR => {
             if rd != 0 {
                 a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-                a.or_rr64(Reg::Rax, Reg::Rdx);
+                if rt != 0 {
+                    a.or_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                }
                 a.not_r64(Reg::Rax);
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
             }
         }
         special::SLT => {
             if rd != 0 {
-                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-                a.cmp_rr64(Reg::Rax, Reg::Rdx);
+                if rt == 0 {
+                    a.cmp_mi64(Reg::Rbx, gpr_lo(rs), 0);
+                } else {
+                    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                    a.cmp_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                }
                 a.setcc(Cc::L, Reg::Rax);
                 a.movzx_rr8_32(Reg::Rax, Reg::Rax);
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
@@ -3017,10 +3031,14 @@ fn emit_special(
         }
         special::SLTU => {
             if rd != 0 {
-                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-                a.cmp_rr64(Reg::Rax, Reg::Rdx);
-                a.setcc(Cc::B, Reg::Rax);
+                if rs == 0 {
+                    a.cmp_mi64(Reg::Rbx, gpr_lo(rt), 0);
+                    a.setcc(Cc::Ne, Reg::Rax);
+                } else {
+                    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                    a.cmp_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                    a.setcc(Cc::B, Reg::Rax);
+                }
                 a.movzx_rr8_32(Reg::Rax, Reg::Rax);
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
             }
@@ -3028,8 +3046,7 @@ fn emit_special(
         special::MOVZ => {
             if rd != 0 {
                 let skip = a.new_label();
-                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-                a.test_rr64(Reg::Rdx, Reg::Rdx);
+                a.cmp_mi64(Reg::Rbx, gpr_lo(rt), 0);
                 a.jcc(Cc::Ne, skip);
                 a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
@@ -3039,8 +3056,7 @@ fn emit_special(
         special::MOVN => {
             if rd != 0 {
                 let skip = a.new_label();
-                a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-                a.test_rr64(Reg::Rdx, Reg::Rdx);
+                a.cmp_mi64(Reg::Rbx, gpr_lo(rt), 0);
                 a.jcc(Cc::E, skip);
                 a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
                 a.mov_mr64(Reg::Rbx, gpr_lo(rd), Reg::Rax);
@@ -5256,19 +5272,35 @@ fn emit_read_from_base(a: &mut Asm, opc: u8, rt: usize, cycles_before: i32, base
 fn emit_write_to_base(a: &mut Asm, opc: u8, rt: usize, cycles_before: i32, base: Reg) {
     match opc {
         op::SB => {
-            a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
+            if rt == 0 {
+                a.xor_rr32(Reg::Rcx, Reg::Rcx);
+            } else {
+                a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
+            }
             a.mov_mr8_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
         }
         op::SH => {
-            a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
+            if rt == 0 {
+                a.xor_rr32(Reg::Rcx, Reg::Rcx);
+            } else {
+                a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
+            }
             a.mov_mr16_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
         }
         op::SW => {
-            a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
+            if rt == 0 {
+                a.xor_rr32(Reg::Rcx, Reg::Rcx);
+            } else {
+                a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
+            }
             a.mov_mr32_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
         }
         op::SD => {
-            a.mov_rm64(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
+            if rt == 0 {
+                a.xor_rr32(Reg::Rcx, Reg::Rcx);
+            } else {
+                a.mov_rm64(Reg::Rcx, Reg::Rbx, gpr_lo(rt));
+            }
             a.mov_mr64_sib(base, Reg::Rax, 0, 0, Reg::Rcx);
         }
         op::SQ => {
@@ -5738,15 +5770,19 @@ fn emit_branch_and_delay(
             }
         }
         op::BEQ | op::BEQL | op::BNE | op::BNEL => {
-            a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-            a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
-            a.cmp_rr64(Reg::Rax, Reg::Rdx);
+            if rt == 0 {
+                a.cmp_mi64(Reg::Rbx, gpr_lo(rs), 0);
+            } else if rs == 0 {
+                a.cmp_mi64(Reg::Rbx, gpr_lo(rt), 0);
+            } else {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                a.cmp_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+            }
             let taken_cc = if matches!(br.op(), op::BEQ | op::BEQL) { Cc::E } else { Cc::Ne };
             emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
         }
         op::BLEZ | op::BLEZL | op::BGTZ | op::BGTZL => {
-            a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
-            a.cmp_ri64(Reg::Rax, 0);
+            a.cmp_mi64(Reg::Rbx, gpr_lo(rs), 0);
             let taken_cc = if matches!(br.op(), op::BLEZ | op::BLEZL) { Cc::Le } else { Cc::G };
             emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
         }
@@ -5754,11 +5790,13 @@ fn emit_branch_and_delay(
             let sub = br.rt();
             let links =
                 matches!(sub, regimm::BLTZAL | regimm::BGEZAL | regimm::BLTZALL | regimm::BGEZALL);
-            a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
             if links {
+                a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
                 a.mov_mi64_sext32(Reg::Rbx, gpr_lo(31), fallthrough as i32);
+                a.cmp_ri64(Reg::Rax, 0);
+            } else {
+                a.cmp_mi64(Reg::Rbx, gpr_lo(rs), 0);
             }
-            a.cmp_ri64(Reg::Rax, 0);
             let taken_cc =
                 if matches!(sub, regimm::BLTZ | regimm::BLTZL | regimm::BLTZAL | regimm::BLTZALL) {
                     Cc::L
@@ -6915,5 +6953,114 @@ mod tests {
         assert_eq!(hi64(8), 0xCAFE_BABE_0000_0008);
         assert_eq!(ee.gpr[9].lo_u64(), 0xFFFF_FFFF_C040_0000);
         assert_eq!(hi64(9), 0xCAFE_BABE_0000_0009);
+    }
+
+    #[test]
+    fn jit_mem_operand_alu_compare_zero_stores_and_linking_branches_match_interpreter() {
+        let r_ins = |rs: u32, rt: u32, rd: u32, func: u32| -> u32 {
+            (rs << 21) | (rt << 16) | (rd << 11) | func
+        };
+        let i_ins = |opc: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+            (opc << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
+        };
+        let regimm_ins = |rs: u32, sub: u32, imm: i16| -> u32 {
+            (0x01 << 26) | (rs << 21) | (sub << 16) | (imm as u16 as u32)
+        };
+
+        let mut bus_i = TestBus::new();
+        bus_i.ram[0x0020_0000..0x0020_0020].fill(0xAA);
+
+        let prog = [
+            // Base pointer $1 = 0x0020_0000
+            i_ins(0x0F, 0, 1, 0x0020),
+            // Seed registers with negative, zero, positive, and 64-bit values
+            i_ins(0x09, 0, 2, -5),  // $2 = -5
+            i_ins(0x09, 0, 3, 7),   // $3 = +7
+            i_ins(0x09, 0, 4, 0),   // $4 = 0
+            r_ins(0, 2, 5, 0x21),   // ADDU $5, $0, $2 (rs==0)
+            r_ins(3, 0, 6, 0x21),   // ADDU $6, $3, $0 (rt==0)
+            r_ins(2, 3, 7, 0x21),   // ADDU $7, $2, $3
+            r_ins(0, 3, 8, 0x23),   // SUBU $8, $0, $3 (rs==0)
+            r_ins(3, 2, 9, 0x23),   // SUBU $9, $3, $2
+            r_ins(0, 2, 10, 0x2D),  // DADDU $10, $0, $2
+            r_ins(2, 3, 11, 0x2D),  // DADDU $11, $2, $3
+            r_ins(0, 2, 12, 0x2F),  // DSUBU $12, $0, $2
+            r_ins(2, 3, 13, 0x2F),  // DSUBU $13, $2, $3
+            r_ins(2, 3, 14, 0x20),  // ADD $14, $2, $3
+            r_ins(3, 2, 15, 0x22),  // SUB $15, $3, $2
+            r_ins(2, 3, 16, 0x2C),  // DADD $16, $2, $3
+            r_ins(3, 2, 17, 0x2E),  // DSUB $17, $3, $2
+            r_ins(2, 3, 18, 0x24),  // AND $18, $2, $3
+            r_ins(2, 3, 19, 0x25),  // OR  $19, $2, $3
+            r_ins(2, 3, 20, 0x26),  // XOR $20, $2, $3
+            r_ins(2, 0, 21, 0x27),  // NOR $21, $2, $0 (rt==0)
+            r_ins(2, 3, 22, 0x27),  // NOR $22, $2, $3
+            r_ins(2, 0, 23, 0x2A),  // SLT $23, $2, $0 (rt==0, -5 < 0 -> 1)
+            r_ins(3, 2, 24, 0x2A),  // SLT $24, $3, $2 (7 < -5 -> 0)
+            r_ins(0, 3, 25, 0x2B),  // SLTU $25, $0, $3 (rs==0, 0 < 7 -> 1)
+            r_ins(0, 4, 26, 0x2B),  // SLTU $26, $0, $4 (rs==0, 0 < 0 -> 0)
+            r_ins(2, 3, 27, 0x2B),  // SLTU $27, $2, $3 (-5u < 7u -> 0)
+            i_ins(0x0A, 2, 28, -4), // SLTI  $28, $2, -4 (-5 < -4 -> 1)
+            i_ins(0x0B, 2, 29, -4), // SLTIU $29, $2, -4 (0xFFFF..FB < 0xFFFF..FC -> 1)
+            // MOVZ / MOVN
+            r_ins(3, 4, 28, 0x0A), // MOVZ $28, $3, $4 ($4 == 0 -> $28 = 7)
+            r_ins(2, 3, 29, 0x0B), // MOVN $29, $2, $3 ($3 != 0 -> $29 = -5)
+            r_ins(4, 3, 28, 0x0A), // MOVZ $28, $4, $3 ($3 != 0 -> unchanged)
+            r_ins(4, 4, 29, 0x0B), // MOVN $29, $4, $4 ($4 == 0 -> unchanged)
+            // Zero-register stores SB/SH/SW/SD over 0xAA bytes
+            i_ins(0x28, 1, 0, 0), // SB $0, 0($1)
+            i_ins(0x29, 1, 0, 2), // SH $0, 2($1)
+            i_ins(0x2B, 1, 0, 4), // SW $0, 4($1)
+            i_ins(0x3F, 1, 0, 8), // SD $0, 8($1)
+            // Branches vs $zero (`BEQ`/`BNE` rs==0 & rt==0, `BLEZ`/`BGTZ`/`BLTZ`/`BGEZ`)
+            i_ins(0x04, 4, 0, 2),   // BEQ $4, $0, +2 (taken -> skips next addiu)
+            0x0000_0000,            // nop
+            i_ins(0x09, 3, 3, 100), // skipped
+            i_ins(0x05, 0, 3, 2),   // BNE $0, $3, +2 (taken)
+            0x0000_0000,            // nop
+            i_ins(0x09, 3, 3, 100), // skipped
+            i_ins(0x06, 2, 0, 2),   // BLEZ $2, +2 (taken)
+            0x0000_0000,            // nop
+            i_ins(0x09, 3, 3, 100), // skipped
+            i_ins(0x07, 3, 0, 2),   // BGTZ $3, +2 (taken)
+            0x0000_0000,            // nop
+            i_ins(0x09, 3, 3, 100), // skipped
+            regimm_ins(2, 0x00, 2), // BLTZ $2, +2 (taken)
+            0x0000_0000,            // nop
+            i_ins(0x09, 3, 3, 100), // skipped
+            regimm_ins(3, 0x01, 2), // BGEZ $3, +2 (taken)
+            0x0000_0000,            // nop
+            i_ins(0x09, 3, 3, 100), // skipped
+            // BGEZAL with rs == $31: set $31 = -5 first; must test old $31 (<0 -> NOT taken)
+            // while still writing fallthrough into $31!
+            i_ins(0x09, 0, 31, -5),  // $31 = -5
+            regimm_ins(31, 0x11, 2), // BGEZAL $31, +2 (NOT taken, links $31 = fallthrough)
+            0x0000_0000,             // nop
+            i_ins(0x09, 3, 3, 1),    // MUST execute ($3 becomes 8)
+            0x1000_FFFF,             // beq $0, $0, -1
+            0x0000_0000,             // nop
+        ];
+        bus_i.write_words(0x0010_0000, &prog);
+        let mut bus_j = TestBus::new();
+        bus_j.ram[0x0020_0000..0x0020_0020].fill(0xAA);
+        bus_j.write_words(0x0010_0000, &prog);
+
+        let mut ee_i = Ee::new();
+        ee_i.pc = 0x0010_0000;
+        ee_i.next_pc = 0x0010_0004;
+        let mut ee_j = ee_i.clone();
+
+        while ee_i.at < 121 {
+            ee_i.step(&mut bus_i);
+        }
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        let _ = jit.run_slice(&mut ee_j, 121, u32::MAX, u32::MAX, &mut bus_j, |_, _| 121);
+
+        for r in 0..32usize {
+            assert_eq!(ee_j.gpr[r], ee_i.gpr[r], "GPR ${r} mismatch");
+        }
+        assert_eq!(ee_j.gpr[3].lo_u64(), 8, "BGEZAL $31 with negative $31 must not branch");
+        assert_eq!(&bus_j.ram[0x0020_0000..0x0020_0020], &bus_i.ram[0x0020_0000..0x0020_0020]);
+        assert_eq!(jit.stats().interp_steps, 0);
     }
 }

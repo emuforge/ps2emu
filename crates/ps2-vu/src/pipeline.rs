@@ -169,12 +169,92 @@ impl FmacPipe {
         }
     }
 
+    /// Advances the FMAC pipeline by up to `max_steps` cycles in O(1),
+    /// committing pending MAC/CLIP flags in exact ascending cycle order and
+    /// returning the number of active cycles actually advanced (`0..=4`).
+    #[inline]
+    pub fn advance_by(
+        &mut self,
+        max_steps: u64,
+        mac_flags: &mut u16,
+        clip_flags: &mut u32,
+        status_flags: &mut u16,
+    ) -> u64 {
+        if max_steps == 0 {
+            return 0;
+        }
+        let max_haz = self.hazards[0]
+            .cycles_left
+            .max(self.hazards[1].cycles_left)
+            .max(self.hazards[2].cycles_left)
+            .max(self.hazards[3].cycles_left)
+            .max(self.hazards[4].cycles_left)
+            .max(self.hazards[5].cycles_left);
+        let max_flag = self.flags[0]
+            .cycles_left
+            .max(self.flags[1].cycles_left)
+            .max(self.flags[2].cycles_left)
+            .max(self.flags[3].cycles_left);
+        let max_left = max_haz.max(max_flag);
+        if max_left == 0 {
+            return 0;
+        }
+        let taken = max_steps.min(u64::from(max_left)) as u8;
+        if max_haz > 0 {
+            for entry in &mut self.hazards {
+                if entry.cycles_left > 0 {
+                    if entry.cycles_left <= taken {
+                        entry.cycles_left = 0;
+                        entry.reg = 0;
+                        entry.mask = 0;
+                    } else {
+                        entry.cycles_left -= taken;
+                    }
+                }
+            }
+        }
+        if max_flag > 0 {
+            for step in 1..=taken {
+                for entry in &mut self.flags {
+                    if entry.cycles_left == step {
+                        if entry.update_mac {
+                            *mac_flags = entry.mac;
+                            update_status_from_mac(status_flags, entry.mac);
+                        }
+                        if entry.update_clip {
+                            *clip_flags =
+                                ((*clip_flags << 6) | u32::from(entry.clip_bits)) & 0xFF_FFFF;
+                        }
+                        *entry = FlagWrite::default();
+                    }
+                }
+            }
+            if max_flag > taken {
+                for entry in &mut self.flags {
+                    if entry.cycles_left > taken {
+                        entry.cycles_left -= taken;
+                    }
+                }
+            }
+        }
+        u64::from(taken)
+    }
+
     /// Returns whether any pending FMAC hazard or delayed flag write is active.
     #[inline(always)]
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.hazards.iter().any(|e| e.cycles_left > 0)
-            || self.flags.iter().any(|e| e.cycles_left > 0)
+        (self.hazards[0].cycles_left
+            | self.hazards[1].cycles_left
+            | self.hazards[2].cycles_left
+            | self.hazards[3].cycles_left
+            | self.hazards[4].cycles_left
+            | self.hazards[5].cycles_left
+            | self.flags[0].cycles_left
+            | self.flags[1].cycles_left
+            | self.flags[2].cycles_left
+            | self.flags[3].cycles_left)
+            != 0
     }
 
     /// Returns the soonest remaining cycle count for any pending flag commit.

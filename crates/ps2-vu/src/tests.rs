@@ -1368,3 +1368,135 @@ fn catch_up_until_vif_ready_stops_at_exact_completion_cycle() {
     assert!(!vu.running);
     assert_eq!(vu.at, 104);
 }
+
+#[test]
+fn efu_mul_closed_form_matches_13_row_radix4_booth_reference() {
+    fn efu_mul_ref(a: u32, b: u32) -> u32 {
+        let sa = (a >> 31) != 0;
+        let sb = (b >> 31) != 0;
+        let ea = ((a >> 23) & 0xFF) as i32;
+        let eb = ((b >> 23) & 0xFF) as i32;
+        let sign_bit = if sa ^ sb { 0x8000_0000 } else { 0 };
+        if ea == 0 || eb == 0 {
+            return sign_bit;
+        }
+        let ma = i64::from((1u32 << 23) | (a & 0x007F_FFFF));
+        let mb = (1u32 << 23) | (b & 0x007F_FFFF);
+        let b_ext = mb << 1;
+        let mut total = 0i64;
+        for i in 0..13u32 {
+            let shift = 2 * i;
+            let d: i64 = match (b_ext >> shift) & 7 {
+                0 | 7 => 0,
+                1 | 2 => 1,
+                3 => 2,
+                4 => -2,
+                _ => -1,
+            };
+            let (row, cin) = if d >= 0 {
+                ((d * ma) << shift, 0)
+            } else {
+                ((d * ma - 1) << shift, if shift >= 3 { 1i64 << shift } else { 0 })
+            };
+            total += (row & !7) + cin;
+        }
+        let mut exp = ea + eb - 127;
+        let sig = if total >= (1i64 << 47) {
+            exp += 1;
+            (total >> 24) as u32
+        } else {
+            (total >> 23) as u32
+        };
+        if exp <= 0 {
+            return sign_bit;
+        }
+        if exp > 255 {
+            return sign_bit | 0x7FFF_FFFF;
+        }
+        sign_bit | ((exp as u32) << 23) | (sig & 0x007F_FFFF)
+    }
+
+    // Exhaustive over all 16x16 low-4-bit mantissa patterns around key boundaries.
+    let bases = [0x3F80_0000u32, 0x3FFF_FFF0, 0xBF80_0000, 0x4000_0000, 0x7F7F_FFF0, 0x0080_0000];
+    for &ba in &bases {
+        for &bb in &bases {
+            for lo_a in 0..16u32 {
+                for lo_b in 0..16u32 {
+                    let a = ba | lo_a;
+                    let b = bb | lo_b;
+                    assert_eq!(crate::float::efu_mul(a, b), efu_mul_ref(a, b));
+                }
+            }
+        }
+    }
+    // 4,096 deterministic pseudo-random pairs spanning signs, exponents, denormals, exp=255.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u32 = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 32) as u32
+    };
+    for _ in 0..4096 {
+        let a = next_u32();
+        let b = next_u32();
+        assert_eq!(crate::float::efu_mul(a, b), efu_mul_ref(a, b));
+    }
+}
+
+#[test]
+fn fmac_pipe_advance_by_matches_single_cycle_tick_for_all_steps() {
+    use crate::pipeline::{FlagWrite, FmacPipe, FmacWrite};
+
+    let mut base = FmacPipe::default();
+    base.hazards[0] = FmacWrite { reg: 3, mask: 0xF, cycles_left: 4 };
+    base.hazards[1] = FmacWrite { reg: 7, mask: 0x3, cycles_left: 2 };
+    // Intentionally out-of-order cycles_left to verify ascending commit order.
+    base.flags[0] = FlagWrite {
+        cycles_left: 4,
+        update_mac: true,
+        mac: 0x0081,
+        update_clip: false,
+        clip_bits: 0,
+    };
+    base.flags[1] = FlagWrite {
+        cycles_left: 1,
+        update_mac: true,
+        mac: 0x0014,
+        update_clip: true,
+        clip_bits: 0x2A,
+    };
+    base.flags[2] =
+        FlagWrite { cycles_left: 3, update_mac: false, mac: 0, update_clip: true, clip_bits: 0x15 };
+    base.flags[3] = FlagWrite {
+        cycles_left: 2,
+        update_mac: true,
+        mac: 0x0042,
+        update_clip: false,
+        clip_bits: 0,
+    };
+
+    for steps in 0..=6u64 {
+        let mut p_tick = base;
+        let mut mac_t = 0u16;
+        let mut clip_t = 0x0000_003Fu32;
+        let mut st_t = 0x0010u16;
+        let mut active_ticks = 0u64;
+        for _ in 0..steps {
+            if p_tick.is_active() {
+                p_tick.tick(&mut mac_t, &mut clip_t, &mut st_t);
+                active_ticks += 1;
+            }
+        }
+
+        let mut p_adv = base;
+        let mut mac_a = 0u16;
+        let mut clip_a = 0x0000_003Fu32;
+        let mut st_a = 0x0010u16;
+        let taken = p_adv.advance_by(steps, &mut mac_a, &mut clip_a, &mut st_a);
+
+        assert_eq!(taken, active_ticks, "taken mismatch at steps={steps}");
+        assert_eq!(p_adv, p_tick, "pipe state mismatch at steps={steps}");
+        assert_eq!(mac_a, mac_t, "mac mismatch at steps={steps}");
+        assert_eq!(clip_a, clip_t, "clip mismatch at steps={steps}");
+        assert_eq!(st_a, st_t, "status mismatch at steps={steps}");
+    }
+}
