@@ -2747,6 +2747,19 @@ const fn bc_shuf(bc: Bc) -> u8 {
     i | (i << 2) | (i << 4) | (i << 6)
 }
 
+/// Puts the lanes of `old` that `written` (bit 3 = x) leaves out into `v`. Uses `Xmm2`.
+fn emit_keep_lanes(a: &mut Asm, v: Xmm, old: Xmm, written: u8) {
+    if a.sse41 {
+        // Lane x is bit 0 here.
+        a.blendps_xxi(v, old, !written.reverse_bits() >> 4);
+    } else {
+        a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_LANE_MASKS + i32::from(written) * 16);
+        a.andps_xx(v, Xmm::Xmm2);
+        a.andnps_xx(Xmm::Xmm2, old);
+        a.orps_xx(v, Xmm::Xmm2);
+    }
+}
+
 /// Emits masked write of `src_xmm` to `[base + disp]` using `Xmm2`/`Xmm3` as scratch.
 fn emit_masked_store_vec(a: &mut Asm, base: Reg, disp: i32, dest: FieldMask, src_xmm: Xmm) {
     let m = dest.0 & 0x0F;
@@ -2757,11 +2770,8 @@ fn emit_masked_store_vec(a: &mut Asm, base: Reg, disp: i32, dest: FieldMask, src
         a.movups_mx(base, disp, src_xmm);
         return;
     }
-    a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_LANE_MASKS + i32::from(m) * 16);
-    a.andps_xx(src_xmm, Xmm::Xmm2);
     a.movups_xm(Xmm::Xmm3, base, disp);
-    a.andnps_xx(Xmm::Xmm2, Xmm::Xmm3);
-    a.orps_xx(src_xmm, Xmm::Xmm2);
+    emit_keep_lanes(a, src_xmm, Xmm::Xmm3, m);
     a.movups_mx(base, disp, src_xmm);
 }
 
@@ -2782,11 +2792,8 @@ fn emit_masked_store_sib(
         a.movups_mx_sib(base, index, 0, disp, src_xmm);
         return;
     }
-    a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_LANE_MASKS + i32::from(m) * 16);
-    a.andps_xx(src_xmm, Xmm::Xmm2);
     a.movups_xm_sib(Xmm::Xmm3, base, index, 0, disp);
-    a.andnps_xx(Xmm::Xmm2, Xmm::Xmm3);
-    a.orps_xx(src_xmm, Xmm::Xmm2);
+    emit_keep_lanes(a, src_xmm, Xmm::Xmm3, m);
     a.movups_mx_sib(base, index, 0, disp, src_xmm);
 }
 
@@ -3590,10 +3597,7 @@ fn emit_upper(
             if m == 0x0F {
                 a.movaps_xx(Xmm::Xmm11, src);
             } else if m != 0 {
-                a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_LANE_MASKS + i32::from(m) * 16);
-                a.andps_xx(src, Xmm::Xmm2);
-                a.andnps_xx(Xmm::Xmm2, Xmm::Xmm11);
-                a.orps_xx(src, Xmm::Xmm2);
+                emit_keep_lanes(a, src, Xmm::Xmm11, m);
                 a.movaps_xx(Xmm::Xmm11, src);
             }
         }
@@ -5146,6 +5150,47 @@ mod tests {
         assert_eq!(vu_j.vi[1], vu_i.vi[1], "FCAND mismatch");
         assert_eq!(vu_j.vi[2], vu_i.vi[2], "FCGET mismatch");
         assert_eq!(vu_j.clip_flags, vu_i.clip_flags, "CLIP flags mismatch");
+    }
+
+    #[test]
+    fn every_write_mask_matches_the_interpreter_with_and_without_sse41() {
+        let mut start = Vu::new(Unit::Vu1);
+        start.vf[1] = [f(1.0), f(2.0), f(3.0), f(4.0)];
+        start.vf[2] = [f(0.5), f(-5.0), f(6.0), f(-7.0)];
+        let l_nop = 0x8000_033Cu32;
+        let mut pc = 0;
+        for mask in 0..16u32 {
+            let fd = 3 + mask;
+            // ADD.mask vf[fd], vf01, vf02, then ADDA.mask ACC, vf[fd], vf01, then
+            // MADD vf[fd + 1] to have the sum read, and SQ.mask vf02 to its own address.
+            let add = mask << 21 | 2 << 16 | 1 << 11 | fd << 6 | 0x28;
+            let adda = mask << 21 | 1 << 16 | fd << 11 | 0x0A << 6 | 0x3C;
+            let madd = 0xF << 21 | 1 << 16 | 2 << 11 | 20 << 6 | 0x29;
+            let sq = 1 << 25 | mask << 21 | 2 << 11 | mask;
+            for (upper, lower) in [(add, l_nop), (adda, sq), (madd, l_nop)] {
+                start.write_micro_pair(pc, upper, lower);
+                pc += 1;
+            }
+        }
+        start.write_micro_pair(pc, enc_u_nop(UpperCtrl { e: true, ..Default::default() }), l_nop);
+        start.write_micro_pair(pc + 1, enc_u_nop(UpperCtrl::default()), l_nop);
+        start.data.fill(0x5A);
+        for (i, r) in start.vf.iter_mut().enumerate().skip(3) {
+            *r = [f(i as f32); 4];
+        }
+        start.start_micro(0);
+        let mut reference = start.clone();
+        reference.catch_up(400);
+        assert!(!reference.running);
+        for sse41 in [false, std::arch::is_x86_feature_detected!("sse4.1")] {
+            let mut vu = start.clone();
+            let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+            jit.asm.sse41 = sse41;
+            jit.catch_up(&mut vu, 400);
+            assert!(jit.stats().blocks_compiled > 0 && !vu.running);
+            assert_eq!((vu.vf, vu.acc), (reference.vf, reference.acc), "SSE4.1: {sse41}");
+            assert!(vu.data == reference.data, "SSE4.1: {sse41}");
+        }
     }
 
     #[test]
