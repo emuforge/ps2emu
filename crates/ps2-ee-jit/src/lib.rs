@@ -13,6 +13,12 @@
 //! pure-Rust interpreter.
 #![deny(unsafe_code)]
 
+/// The loop with which our own BIOS copies a thread's frame to the thread's stack:
+/// `ld $12, 0($10)`, `sd $12, 0($8)`, 8 added to both addresses, `bne $10, $11` back, `nop`.
+/// The recompiler does its passes two at a time.
+pub const FRAME_COPY: [u32; 6] =
+    [0xDD4C_0000, 0xFD0C_0000, 0x254A_0008, 0x2508_0008, 0x154B_FFFB, 0];
+
 /// Diagnostic counters for EE JIT profiling and testing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JitStats {
