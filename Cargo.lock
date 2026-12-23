@@ -2103,6 +2103,7 @@ dependencies = [
  "forge-app",
  "forge-c",
  "forge-disc",
+ "log",
  "ps2-bios",
  "ps2-core",
  "ps2-gs",
