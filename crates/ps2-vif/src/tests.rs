@@ -13,8 +13,8 @@ use crate::regs::{
     REG_TOP, REG_TOPS, err, fbrst, stat,
 };
 use crate::{
-    CmdPhase, FULL_FIFO_CYCLES, FULL_FIFO_QWORDS, VIF0_FIFO_QWORDS, VIF1_FIFO_QWORDS, Vif,
-    VifAction, VifDirectSink, VifUnit, Vifs,
+    CmdPhase, VIF0_FIFO_QWORDS, VIF1_FIFO_QWORDS, Vif, VifAction, VifDirectSink, VifUnit, Vifs,
+    refill_cycles,
 };
 
 fn cmd(op: u8, num: u8, imm: u16) -> u32 {
@@ -1920,72 +1920,129 @@ fn bulk_unpack_direct_quadword_batched_v4_32_v3_32_v2_32_s32_v2_16_v3_16_match_s
     assert_eq!(fast_vif.read32(REG_STAT, fnow).0, ref_vif.read32(REG_STAT, now).0);
 }
 
-/// [`Vif::run_full_fifo`] against filling the FIFO and catching up, stretch by stretch.
-#[test]
-fn full_fifo_runs_match_filling_the_fifo_step_by_step() {
-    struct NoSink;
-    impl VifDirectSink for NoSink {
-        fn on_path2_words(&mut self, _: &[[u32; 4]], _: Cycle) -> usize {
-            unreachable!("only UNPACK runs")
-        }
-        fn on_action(&mut self, _: VifAction, _: u8, _: Cycle) -> bool {
-            unreachable!("only UNPACK runs")
-        }
-    }
-    let stream: Vec<u8> = (0..400u32 * 4)
-        .flat_map(|i| (i.wrapping_mul(0x9E37_79B9) ^ (i >> 3)).to_le_bytes())
-        .collect();
-    let mut compared = 0;
-    for fmt in [0x0u32, 0x4, 0x8, 0xC, 0xD, 0xE] {
-        for (cl, wl) in [(1, 1), (4, 4), (4, 1), (3, 2)] {
-            // NOPs move the data within its quadword, and STCYCL takes a word too.
-            for nops in 0..4 {
-                for unsigned in [0u32, 1 << 14] {
-                    let mut vif = Vif::new(VifUnit::Vif1);
-                    let unpack = ((0x60 | fmt) << 24) | unsigned | 1000;
-                    let mut head = vec![0u32; nops];
-                    head.extend([0x0100_0000 | (wl << 8) | cl, unpack]);
-                    let mut input: Vec<u8> = head.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    input.extend_from_slice(&stream);
-                    input.truncate(input.len() & !15);
-                    let mut data = vec![0xAAu8; 0x4000];
-                    let mut at = vif.push_bytes_fast(&input) * 16;
-                    // Lengths that leave V3-32 in the middle of a vector at first.
-                    vif.catch_up_direct_streaming(23, &mut data, &mut [], &mut NoSink);
-                    at += vif.push_bytes_fast(&input[at..]) * 16;
-                    let most = vif.full_fifo_runs();
-                    for runs in 1..=most {
-                        let (mut fast, mut fast_data) = (vif.clone(), data.clone());
-                        let more = (runs - 1) * FULL_FIFO_QWORDS * 16;
-                        fast.run_full_fifo(runs, &input[at..at + more], &mut fast_data);
-                        let (mut slow, mut slow_data, mut from) = (vif.clone(), data.clone(), at);
-                        for run in 0..runs {
-                            if run > 0 {
-                                from += slow.push_bytes_fast(&input[from..]) * 16;
-                            }
-                            let to = slow.at + FULL_FIFO_CYCLES;
-                            slow.catch_up_direct_streaming(
-                                to,
-                                &mut slow_data,
-                                &mut [],
-                                &mut NoSink,
-                            );
-                        }
-                        // Bytes past `buf_len` and the last word are leftovers.
-                        for v in [&mut fast, &mut slow] {
-                            let len = usize::from(v.unpack.buf_len);
-                            v.unpack.buf[len..].fill(0);
-                            v.unpack.word_bytes = [0; 4];
-                        }
-                        let what = format!("{fmt:X} cl {cl} wl {wl} nops {nops} runs {runs}");
-                        assert_eq!(from, at + more, "{what}");
-                        assert!(fast_data == slow_data, "{what}: VU memory");
-                        assert_eq!(fast, slow, "{what}");
-                        compared += 1;
-                    }
-                }
+/// Commands that [`Vif::run_stream`] takes, with their data, in an arbitrary order.
+fn stream_of_commands(next: &mut impl FnMut(u32) -> u32) -> Vec<u8> {
+    let mut words = Vec::new();
+    let (mut cl, mut wl) = (0, 0);
+    while words.len() < 1200 {
+        let immediate = next(1 << 16);
+        match next(20) {
+            0..=2 => words.push(0),
+            3 => words.push(0x0200_0000 | immediate),
+            4 => words.push(0x0300_0000 | immediate),
+            5 => words.push(0x0400_0000 | immediate),
+            6 => words.push(0x0500_0000 | (next(8) == 0) as u32),
+            7 => words.push(0x0700_0000 | immediate),
+            8 => words.extend([
+                0x2000_0000,
+                [0, 0xC0C0_C0C0, 0x1212_1212, 0x1B2D_4E93][next(4) as usize],
+            ]),
+            9 => words.extend([0x3000_0000, next(!0), next(!0), next(!0), next(!0)]),
+            10 => {
+                let c = next(!0);
+                words.extend([0x3100_0000, c, c, c, if next(2) == 0 { c } else { !c }]);
+            }
+            11..=13 => {
+                (cl, wl) =
+                    [(1, 1), (4, 4), (4, 1), (3, 2), (5, 1), (2, 3), (4, 0)][next(7) as usize];
+                words.push(0x0100_0000 | (u32::from(wl) << 8) | u32::from(cl));
+            }
+            _ => {
+                let nibble = [0u32, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15][next(13) as usize];
+                let most = if next(4) == 0 { 255 } else { 20 };
+                let count = 1 + next(most);
+                let masked = (next(4) == 0) as u32 * 0x10;
+                words.push((0x60 | masked | nibble) << 24 | count << 16 | immediate);
+                let fmt = crate::unpack::UnpackFormat::from_low_nibble(nibble as u8).unwrap();
+                let data =
+                    crate::unpack::UnpackState::start(fmt, false, false, 0, count as u16, cl, wl);
+                words.extend((0..data.remaining_words).map(|_| next(!0)));
             }
         }
     }
-    assert!(compared > 500, "{compared}");
+    words.truncate(1200);
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// A [`Vif`] without what no later command can see.
+fn without_leftovers(vif: &Vif) -> Vif {
+    let mut v = vif.clone();
+    let live = |i: usize| (i + 16 - usize::from(vif.fifo_head)) % 16 < usize::from(vif.fifo_len);
+    for (i, qw) in v.fifo.iter_mut().enumerate().filter(|(i, _)| !live(*i)) {
+        *qw = [i as u32; 4];
+    }
+    v.cur_qw[..4 - usize::from(vif.cur_qw_rem)].fill(0);
+    v.unpack.buf[usize::from(vif.unpack.buf_len)..].fill(0);
+    v.unpack.word_bytes[..4 - usize::from(vif.unpack.word_rem)].fill(0);
+    if v.phase != CmdPhase::Unpack {
+        v.unpack = Default::default();
+    }
+    v
+}
+
+#[test]
+fn a_stream_is_the_same_as_filling_the_fifo_step_by_step() {
+    struct NoSink;
+    impl VifDirectSink for NoSink {
+        fn on_path2_words(&mut self, _: &[[u32; 4]], _: Cycle) -> usize {
+            unreachable!("no DIRECT")
+        }
+        fn on_action(&mut self, _: VifAction, _: u8, _: Cycle) -> bool {
+            unreachable!("nothing but registers and memory")
+        }
+    }
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move |below: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 32) % u64::from(below)) as u32
+    };
+    let (mut cycles, mut refills, mut formats) = (0, 0, std::collections::BTreeSet::new());
+    for round in 0..600 {
+        let input = stream_of_commands(&mut next);
+        let mut vif = Vif::new(VifUnit::Vif1);
+        let mut data = vec![0xAAu8; 0x4000];
+        let mut at = 0;
+        while at < input.len() {
+            let room = vif.fifo_free_qwords();
+            at += vif.push_bytes_fast(&input[at..][..(input.len() - at).min(room * 16)]) * 16;
+            if vif.can_stream() {
+                let ready = if vif.fifo_len == 16 { next(60) as usize * 16 } else { 0 };
+                let more = &input[at..][..ready.min(input.len() - at)];
+                let limit = 1 + Cycle::from(next(400));
+                let (mut fast, mut fast_data) = (vif.clone(), data.clone());
+                let (took, refill) = fast.run_stream(
+                    more,
+                    limit,
+                    fast_data.as_chunks_mut::<16>().0.try_into().unwrap(),
+                );
+                assert!(fast.at <= vif.at + limit && fast.at <= refill, "round {round}");
+                let (mut slow, mut slow_data) = (vif.clone(), data.clone());
+                let mut fed = 0;
+                let mut step = slow.at + refill_cycles(slow.fifo_len);
+                while step < fast.at {
+                    slow.catch_up_direct_streaming(step, &mut slow_data, &mut [], &mut NoSink);
+                    fed += slow.push_bytes_fast(&more[fed..]) * 16;
+                    step += refill_cycles(slow.fifo_len);
+                    refills += 1;
+                }
+                slow.catch_up_direct_streaming(fast.at, &mut slow_data, &mut [], &mut NoSink);
+                assert_eq!((took * 16, refill), (fed, step), "round {round}");
+                assert!(fast_data == slow_data, "round {round}: VU memory");
+                assert_eq!(without_leftovers(&fast), without_leftovers(&slow), "round {round}");
+                cycles += fast.at - vif.at;
+                if fast.at > vif.at {
+                    formats.insert((fast.unpack.fmt_nibble, fast.unpack.masked));
+                }
+                (vif, data) = (fast, fast_data);
+                at += took * 16;
+            }
+            // Past what a stream leaves alone, and to any place within a quadword.
+            let to = vif.at + 1 + Cycle::from(next(24));
+            vif.catch_up_direct_streaming(to, &mut data, &mut [], &mut NoSink);
+        }
+    }
+    assert!(cycles > 200_000 && refills > 5_000, "{cycles} cycles, {refills} refills");
+    assert_eq!(formats.len(), 26);
 }

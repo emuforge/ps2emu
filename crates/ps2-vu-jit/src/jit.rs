@@ -13,8 +13,8 @@ use ps2_types::Cycle;
 use ps2_types::sched::Timed;
 use ps2_vu::float::{ONE, POS_ZERO};
 use ps2_vu::isa::{Bc, EfuOp, FieldMask, LowerOp, UpperCtrl, UpperOp, decode_lower, decode_upper};
-use ps2_vu::pipeline::update_status_from_mac;
-use ps2_vu::{Unit, Vu, eval_efu};
+use ps2_vu::pipeline::{FmacWrite, update_status_from_mac};
+use ps2_vu::{FMAC_LATENCY, Unit, Vu, eval_efu, for_each_fmac_read, for_each_fmac_write};
 
 use crate::VuJitStats;
 use crate::x64::{Asm, Cc, Label, Reg, Xmm};
@@ -29,6 +29,8 @@ const MAX_CACHED_PROGRAMS: usize = 64;
 
 /// Maximum 64-bit VU instruction pairs compiled into one basic block.
 const MAX_BLOCK_PAIRS: usize = 64;
+/// The longest block in cycles: its pairs, and its stalls for FMAC results.
+const MAX_BLOCK_CYCLES: usize = 192;
 
 /// Host MXCSR for PS2 VU arithmetic: FTZ (bit 15) | RTZ (bits 14..13 = 3) |
 /// all exceptions masked (bits 12..7 = 0x3F) | DAZ (bit 6).
@@ -66,7 +68,6 @@ struct VuJitContext {
     ftoi15_scale: [u32; 4],
     /// 16-entry LUT reversing SSE `movmskps` bit order (`[w,z,y,x]`) to VU
     /// `FieldMask`/MAC order (`[x,y,z,w]`).
-    mac_rev_lut: [u16; 16],
     /// 256-entry LUT mapping low byte of `mac_flags` (`Z`/`S`) to `Status`
     /// current + sticky bits (`cur | (cur << 6)`).
     mac_to_status_lut: [u16; 256],
@@ -104,6 +105,12 @@ struct VuJitContext {
     vif_itop: u16,
     vif_top: u16,
     xgkick_addr: u16,
+    /// Vector registers written shortly before an exit ([`pack_write`]), 0 for none, and
+    /// the time from which their cycles count.
+    exit_writes: [u32; 3],
+    exit_writes_at: u64,
+    /// `R13` before the last pair that may have waited for FDIV or the EFU.
+    before_wait: u64,
     branch_pending: u8,
     interlock_released: u8,
 }
@@ -120,7 +127,6 @@ const OFF_ITOF15_SCALE: i32 = offset_of!(VuJitContext, itof15_scale) as i32;
 const OFF_FTOI4_SCALE: i32 = offset_of!(VuJitContext, ftoi4_scale) as i32;
 const OFF_FTOI12_SCALE: i32 = offset_of!(VuJitContext, ftoi12_scale) as i32;
 const OFF_FTOI15_SCALE: i32 = offset_of!(VuJitContext, ftoi15_scale) as i32;
-const OFF_MAC_REV_LUT: i32 = offset_of!(VuJitContext, mac_rev_lut) as i32;
 const OFF_MAC_TO_STATUS_LUT: i32 = offset_of!(VuJitContext, mac_to_status_lut) as i32;
 const OFF_SNAP_VF: i32 = offset_of!(VuJitContext, snap_vf) as i32;
 const OFF_VF_PTR: i32 = offset_of!(VuJitContext, vf_ptr) as i32;
@@ -155,6 +161,9 @@ const OFF_VU_MXCSR: i32 = offset_of!(VuJitContext, vu_mxcsr) as i32;
 const OFF_VIF_ITOP: i32 = offset_of!(VuJitContext, vif_itop) as i32;
 const OFF_VIF_TOP: i32 = offset_of!(VuJitContext, vif_top) as i32;
 const OFF_XGKICK_ADDR: i32 = offset_of!(VuJitContext, xgkick_addr) as i32;
+const OFF_EXIT_WRITES: i32 = offset_of!(VuJitContext, exit_writes) as i32;
+const OFF_EXIT_WRITES_AT: i32 = offset_of!(VuJitContext, exit_writes_at) as i32;
+const OFF_BEFORE_WAIT: i32 = offset_of!(VuJitContext, before_wait) as i32;
 const OFF_BRANCH_PENDING: i32 = offset_of!(VuJitContext, branch_pending) as i32;
 const OFF_INTERLOCK_RELEASED: i32 = offset_of!(VuJitContext, interlock_released) as i32;
 
@@ -321,14 +330,6 @@ fn build_lane_masks() -> [[u32; 4]; 16] {
     masks
 }
 
-fn build_mac_rev_lut() -> [u16; 16] {
-    let mut lut = [0u16; 16];
-    for (m, slot) in lut.iter_mut().enumerate() {
-        *slot = (((m & 1) << 3) | ((m & 2) << 1) | ((m & 4) >> 1) | ((m & 8) >> 3)) as u16;
-    }
-    lut
-}
-
 fn build_mac_to_status_lut() -> [u16; 256] {
     let mut lut = [0u16; 256];
     for (mac, slot) in lut.iter_mut().enumerate() {
@@ -340,11 +341,24 @@ fn build_mac_to_status_lut() -> [u16; 256] {
     lut
 }
 
+/// What is known about the queue of MAC flags when an FMAC's flags are ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacQueue {
+    Empty,
+    /// All entries are due, and the newest is entry 0.
+    Due,
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MacTrackMode {
     None,
     MacOnly,
     MacAndStatus,
+    /// Nothing looks at the flags before they are due: straight into `mac_flags`.
+    Now(MacQueue),
+    /// Into this entry of the queue, where the FMACs that follow leave it.
+    Entry(u8, MacQueue),
 }
 
 /// Scans VU microcode once per `code_gen` to determine whether any instruction
@@ -558,9 +572,9 @@ fn compute_block_mac_modes(
     reaches_mac: bool,
     reaches_status: bool,
     exit_reaches_mac: bool,
-    ends_with_ebit: bool,
-) -> [MacTrackMode; MAX_BLOCK_PAIRS] {
-    let mut modes = [MacTrackMode::None; MAX_BLOCK_PAIRS];
+    ebit_at: Option<usize>,
+) -> [MacTrackMode; MAX_BLOCK_CYCLES] {
+    let mut modes = [MacTrackMode::None; MAX_BLOCK_CYCLES];
     if !reaches_mac && !reaches_status {
         return modes;
     }
@@ -573,7 +587,7 @@ fn compute_block_mac_modes(
     }
 
     // Exact dead-MAC-flag elision (only `MAC` is live; sticky `Status` is dead):
-    let mark_exit_live = |n: usize, modes: &mut [MacTrackMode; MAX_BLOCK_PAIRS]| {
+    let mark_exit_live = |n: usize, modes: &mut [MacTrackMode; MAX_BLOCK_CYCLES]| {
         // Latest FMAC at `j <= n - 4` becomes `ctx.mac_flags` by exit `n`.
         if n >= 4 {
             for j in (0..=n - 4).rev() {
@@ -591,7 +605,7 @@ fn compute_block_mac_modes(
         }
     };
 
-    let mut has_later_fm = [false; MAX_BLOCK_PAIRS];
+    let mut has_later_fm = [false; MAX_BLOCK_CYCLES];
     let mut seen_fm = false;
     for k in (0..count).rev() {
         if matches!(pairs[k].3, LowerOp::Fmand { .. } | LowerOp::Fmeq { .. } | LowerOp::Fmor { .. })
@@ -646,14 +660,287 @@ fn compute_block_mac_modes(
         }
     }
 
-    if ends_with_ebit && count >= 2 && (exit_reaches_mac || has_later_fm[count - 2]) {
-        // E-bit can exit early at `count - 2` if near limit.
-        mark_exit_live(count - 2, &mut modes);
+    if let Some(at) = ebit_at
+        && (exit_reaches_mac || has_later_fm[at])
+    {
+        // The E-bit pair can exit early near the limit.
+        mark_exit_live(at, &mut modes);
     }
     if exit_reaches_mac {
         mark_exit_live(count, &mut modes);
     }
     modes
+}
+
+/// Gives the FMACs of a block that is not step checked their places in the queue, so that
+/// nothing has to be shifted at run time. One slot of `pairs` is one cycle or, at a wait for
+/// FDIV or the EFU, more.
+fn place_mac_flags(
+    pairs: &[(u16, UpperCtrl, UpperOp, LowerOp)],
+    ebit_at: Option<usize>,
+    modes: &mut [MacTrackMode; MAX_BLOCK_CYCLES],
+) {
+    // Slots in which the queue is read, or in which the block can end early.
+    let looks = |from: usize, to: usize| {
+        (from..=to).any(|k| {
+            Some(k) == ebit_at
+                || matches!(
+                    pairs[k].3,
+                    LowerOp::Fmand { .. }
+                        | LowerOp::Fmeq { .. }
+                        | LowerOp::Fmor { .. }
+                        | LowerOp::WaitQ
+                        | LowerOp::WaitP
+                        | LowerOp::Div { .. }
+                        | LowerOp::Sqrt { .. }
+                        | LowerOp::Rsqrt { .. }
+                        | LowerOp::Efu { .. }
+                )
+        })
+    };
+    let tracked: Vec<usize> =
+        (0..pairs.len()).filter(|&k| modes[k] == MacTrackMode::MacOnly).collect();
+    // The slot from which on every entry is due. Those of earlier blocks are due in 3 cycles.
+    let mut due = 3;
+    let mut empty = false;
+    let mut i = 0;
+    while let Some(&at) = tracked.get(i) {
+        let queue = match (empty, at >= due) {
+            (true, _) => MacQueue::Empty,
+            (_, true) => MacQueue::Due,
+            _ => MacQueue::Unknown,
+        };
+        if at + 4 <= pairs.len() && !looks(at, at + 3) {
+            modes[at] = MacTrackMode::Now(queue);
+            empty = true;
+            i += 1;
+            continue;
+        }
+        if queue == MacQueue::Unknown {
+            i += 1;
+            due = at + 4;
+            continue;
+        }
+        let group = tracked[i..].iter().take(4).take_while(|&&k| k == at || !looks(at, k));
+        let group: Vec<usize> = group.copied().collect();
+        for (n, &k) in group.iter().enumerate() {
+            let queue = if n == 0 { queue } else { MacQueue::Empty };
+            modes[k] = MacTrackMode::Entry((group.len() - 1 - n) as u8, queue);
+        }
+        due = group[group.len() - 1] + 4;
+        empty = false;
+        i += group.len();
+    }
+}
+
+type Pair = (u16, UpperCtrl, UpperOp, LowerOp);
+
+/// The pairs of a block with their stalls for FMAC results, one slot for each cycle.
+struct Schedule {
+    pairs: Vec<Pair>,
+    /// The slot of each pair of the program.
+    at: Vec<usize>,
+    /// What the block wrote: register, fields, slot.
+    writes: Vec<(u8, u8, usize)>,
+    /// `(slot, cycles)`: a stall starts in this slot, and so many of its cycles are over
+    /// already if the pair in slot `wait` had to wait that long for FDIV or the EFU.
+    undo: Vec<(usize, i32)>,
+    /// Slots of pairs before which `R13` has to be kept for `undo`.
+    waits: Vec<usize>,
+    /// Waits for an FDIV of this block, which are no slots: the slot, and the cycles.
+    waited: Vec<(usize, usize)>,
+}
+
+impl Schedule {
+    fn new(block: &[Pair]) -> Self {
+        let mut s = Self {
+            pairs: Vec::with_capacity(MAX_BLOCK_CYCLES),
+            at: Vec::with_capacity(block.len()),
+            writes: Vec::new(),
+            undo: Vec::new(),
+            waits: Vec::new(),
+            waited: Vec::new(),
+        };
+        let mut wait = None;
+        let mut q_ready = 0;
+        for (i, &(pc, ctrl, upper, lower)) in block.iter().enumerate() {
+            let now = s.pairs.len();
+            // Results from before the last wait, and from after it.
+            let (mut early, mut late) = (now, now);
+            for_each_fmac_read(upper, lower, |reg, mask| {
+                for &(_, _, at) in s.writes.iter().filter(|w| w.0 == reg && w.1 & mask != 0) {
+                    let ready = at + FMAC_LATENCY;
+                    if wait.is_some_and(|w| at < w) {
+                        early = early.max(ready);
+                    } else {
+                        late = late.max(ready);
+                    }
+                }
+            });
+            let mut stall = early.max(late) - now;
+            if now + stall + block.len() - i > MAX_BLOCK_CYCLES {
+                stall = 0;
+            } else if early > late
+                && let Some(w) = wait
+            {
+                s.undo.push((now, (early - late) as i32));
+                s.waits.push(w);
+            }
+            s.pairs.extend(std::iter::repeat_n(
+                (pc, UpperCtrl::default(), UpperOp::Nop, LowerOp::Nop),
+                stall,
+            ));
+            let at = now + stall;
+            s.at.push(at);
+            s.pairs.push((pc, ctrl, upper, lower));
+            for_each_fmac_write(upper, lower, |reg, mask| {
+                if reg & 0x1F != 0 {
+                    s.writes.push((reg, mask, at));
+                }
+            });
+            if matches!(
+                lower,
+                LowerOp::WaitQ
+                    | LowerOp::WaitP
+                    | LowerOp::Div { .. }
+                    | LowerOp::Sqrt { .. }
+                    | LowerOp::Rsqrt { .. }
+                    | LowerOp::Efu { .. }
+            ) {
+                wait = Some(at);
+                if !matches!(lower, LowerOp::WaitP | LowerOp::Efu { .. }) {
+                    if q_ready > at {
+                        s.waited.push((at, q_ready - at));
+                    }
+                    q_ready = match lower {
+                        LowerOp::WaitQ => 0,
+                        LowerOp::Rsqrt { .. } => at + 13,
+                        _ => at + 7,
+                    };
+                }
+            }
+        }
+        s
+    }
+
+    /// Emitted before slot `slot`. A stall counts from the write, so a wait for FDIV or the
+    /// EFU in between is part of it, and `R13` goes back by what the stall has too many.
+    fn emit_wait(&self, a: &mut Asm, slot: usize, step_checked: bool) {
+        if let Some(&(_, cycles)) = self.undo.iter().find(|u| u.0 == slot) {
+            let lbl_ok = a.new_label();
+            a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_BEFORE_WAIT);
+            a.mov_rr64(Reg::Rax, Reg::Rcx);
+            a.add_ri64(Reg::Rcx, cycles);
+            a.cmp_rr64(Reg::R13, Reg::Rcx);
+            a.jcc(Cc::B, lbl_ok);
+            a.lea_mem(Reg::Rax, Reg::R13, -cycles);
+            a.bind(lbl_ok);
+            if step_checked {
+                a.add_rr64(Reg::R8, Reg::R13);
+                a.sub_rr64(Reg::R8, Reg::Rax);
+            }
+            a.mov_rr64(Reg::R13, Reg::Rax);
+        }
+        if self.waits.contains(&slot) {
+            a.mov_mr64(Reg::Rbp, OFF_BEFORE_WAIT, Reg::R13);
+        }
+    }
+
+    /// The writes that a pair in slot `slot` may have to wait for: register, fields and the
+    /// slots left. What a wait for FDIV or the EFU has covered is left out.
+    fn writes_before(&self, slot: usize) -> Vec<(u8, u8, i32)> {
+        let writes = self.writes.iter().filter(|w| w.2 < slot && w.2 + FMAC_LATENCY > slot);
+        writes
+            .filter_map(|&(reg, mask, at)| {
+                let waited = self.waited.iter().filter(|w| w.0 > at && w.0 < slot);
+                let over = slot - at + waited.map(|w| w.1).sum::<usize>();
+                (over < FMAC_LATENCY).then(|| (reg, mask, (FMAC_LATENCY - over) as i32))
+            })
+            .collect()
+    }
+
+    /// Cycles that the program at `tpc` has to wait for the results of this block.
+    fn stall_before(&self, code: &[u8], tpc: u16) -> i32 {
+        stall_for_writes(code, tpc, &self.writes_before(self.pairs.len()))
+    }
+
+    /// Emitted where compiled code stops before slot `slot`, `R13 + done` being the time of
+    /// that slot: `VuJit` hands the writes on to [`Vu::fmac`].
+    fn emit_exit_writes(&self, a: &mut Asm, slot: usize, done: i32) -> bool {
+        let mut words = [0u32; 3];
+        let writes = self.writes_before(slot);
+        for (i, &(reg, mask, left)) in writes.iter().rev().take(6).enumerate() {
+            words[i / 2] |= pack_write(reg, mask, left) << (16 * (i % 2));
+        }
+        if words[0] == 0 {
+            return false;
+        }
+        for (i, &word) in words.iter().enumerate() {
+            a.mov_mi32(Reg::Rbp, OFF_EXIT_WRITES + 4 * i as i32, word);
+        }
+        a.lea_mem(Reg::Rax, Reg::R13, done);
+        a.mov_mr64(Reg::Rbp, OFF_EXIT_WRITES_AT, Reg::Rax);
+        true
+    }
+}
+
+/// `mask` and the cycles left (1 to 3) of a write in 16 bits, with the register.
+fn pack_write(reg: u8, mask: u8, left: i32) -> u32 {
+    u32::from(reg & 0x1F) | u32::from(mask & 0xF) << 5 | (left as u32 & 7) << 9
+}
+
+/// Whether one of the next pairs at `tpc` reads a register that is not ready when they issue
+/// one a cycle. `left` gives the cycles left for a register and its fields.
+fn waits_for(code: &[u8], tpc: u16, left: impl Fn(u8, u8) -> i32) -> bool {
+    (0..FMAC_LATENCY - 1).any(|i| {
+        let off = (usize::from(tpc) + i * 8) % code.len();
+        let word = |o: usize| u32::from_le_bytes([code[o], code[o + 1], code[o + 2], code[o + 3]]);
+        let (ctrl, upper) = decode_upper(word(off + 4));
+        let lower = if ctrl.i { LowerOp::Nop } else { decode_lower(word(off)) };
+        let mut waits = false;
+        for_each_fmac_read(upper.unwrap_or(UpperOp::Nop), lower, |reg, mask| {
+            waits |= left(reg, mask) > i as i32;
+        });
+        waits
+    })
+}
+
+/// Cycles that the next pairs at `tpc` take longer because of `writes` (register, fields,
+/// cycles left).
+fn stall_for_writes(code: &[u8], tpc: u16, writes: &[(u8, u8, i32)]) -> i32 {
+    if writes.is_empty() {
+        return 0;
+    }
+    // The pairs' own writes delay the same pairs with and without `writes`.
+    let mut own: [Vec<(u8, u8, i32)>; 2] = [writes.to_vec(), Vec::new()];
+    let mut now = [0i32; 2];
+    let mut last = false;
+    for i in 0..FMAC_LATENCY - 1 {
+        let off = (usize::from(tpc) + i * 8) % code.len();
+        let word = |o: usize| u32::from_le_bytes([code[o], code[o + 1], code[o + 2], code[o + 3]]);
+        let (ctrl, upper) = decode_upper(word(off + 4));
+        let upper = upper.unwrap_or(UpperOp::Nop);
+        let lower = if ctrl.i { LowerOp::Nop } else { decode_lower(word(off)) };
+        for (now, own) in now.iter_mut().zip(&mut own) {
+            let mut at = *now;
+            for_each_fmac_read(upper, lower, |reg, mask| {
+                for w in own.iter().filter(|w| w.0 == reg && w.1 & mask != 0) {
+                    at = at.max(w.2);
+                }
+            });
+            for_each_fmac_write(upper, lower, |reg, mask| {
+                if reg != 0 {
+                    own.push((reg, mask, at + FMAC_LATENCY as i32));
+                }
+            });
+            *now = at + 1;
+        }
+        if last {
+            break;
+        }
+        last = ctrl.e || is_lower_branch(lower);
+    }
+    now[0] - now[1]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -663,7 +950,45 @@ enum StopMode {
     VifReady { wait_path1: bool },
 }
 
+/// Cycles that the pairs at `tpc` have to wait for what `vu` wrote before.
+fn entry_stall(vu: &Vu, tpc: u16) -> u64 {
+    let hazards = &vu.fmac.hazards;
+    if hazards.iter().fold(0, |any, h| any | h.cycles_left) == 0 {
+        return 0;
+    }
+    if !waits_for(&vu.code, tpc, |reg, mask| i32::from(vu.fmac.hazard_stall(reg, mask))) {
+        return 0;
+    }
+    let writes: Vec<_> = hazards
+        .iter()
+        .filter(|h| h.cycles_left > 0)
+        .map(|h| (h.reg, h.mask, i32::from(h.cycles_left)))
+        .collect();
+    stall_for_writes(&vu.code, tpc, &writes) as u64
+}
+
 impl VuJit {
+    /// Hands the writes of [`Schedule::emit_exit_writes`] on to `vu`, whose time is `now`.
+    fn take_exit_writes(&mut self, vu: &mut Vu, now: Cycle) {
+        if self.ctx.exit_writes[0] == 0 {
+            return;
+        }
+        let words = std::mem::take(&mut self.ctx.exit_writes);
+        let elapsed = now.saturating_sub(self.ctx.exit_writes_at);
+        for half in words.iter().flat_map(|w| [w & 0xFFFF, w >> 16]) {
+            let left = u64::from(half >> 9).saturating_sub(elapsed) as u8;
+            if left > 0
+                && let Some(slot) = vu.fmac.hazards.iter_mut().find(|h| h.cycles_left == 0)
+            {
+                *slot = FmacWrite {
+                    reg: (half & 0x1F) as u8,
+                    mask: (half >> 5 & 0xF) as u8,
+                    cycles_left: left,
+                };
+            }
+        }
+    }
+
     /// Allocates W^X code memory via `forge-jit-memory` and emits entry/exit
     /// trampolines for the given vector unit (`Unit::Vu0` or `Unit::Vu1`).
     pub fn new(unit: Unit) -> Result<Self, String> {
@@ -696,7 +1021,6 @@ impl VuJit {
             ftoi4_scale: [f32::to_bits(16.0); 4],
             ftoi12_scale: [f32::to_bits(4096.0); 4],
             ftoi15_scale: [f32::to_bits(32768.0); 4],
-            mac_rev_lut: build_mac_rev_lut(),
             mac_to_status_lut: build_mac_to_status_lut(),
             snap_vf: [0; 4],
             vf_ptr: core::ptr::null_mut(),
@@ -731,6 +1055,9 @@ impl VuJit {
             vif_itop: 0,
             vif_top: 0,
             xgkick_addr: 0,
+            exit_writes: [0; 3],
+            exit_writes_at: 0,
+            before_wait: 0,
             branch_pending: 0,
             interlock_released: 0,
         });
@@ -1208,9 +1535,19 @@ impl VuJit {
                 self.stats.interp_cycles += 1;
                 continue;
             }
-            if vu.at.saturating_add(u64::from(self.programs[self.active_prog].block_cycles[slot]))
-                > to
-            {
+            let stall = entry_stall(vu, tpc as u16);
+            if vu.at + stall >= to {
+                vu.step_one_cycle();
+                if IS_VU1
+                    && vu.xgkick.out_len > 0
+                    && let Some(sink) = path1_sink.as_mut()
+                {
+                    let _ = vu.xgkick.stream_direct_bytes(&vu.data, 0, &mut *sink);
+                }
+                self.stats.interp_cycles += 1;
+                continue;
+            }
+            if vu.at + stall + u64::from(self.programs[self.active_prog].block_cycles[slot]) > to {
                 let mut sptr = self.programs[self.active_prog].short_dispatch[slot];
                 if sptr == self.exit_near_limit_trampoline {
                     sptr = self.compile_block_inner(&vu.code, tpc as u16, true);
@@ -1246,7 +1583,7 @@ impl VuJit {
             let fmac_flags_drained;
             {
                 let ctx = &mut *self.ctx;
-                ctx.cycles = start_at;
+                ctx.cycles = start_at + stall;
                 ctx.fdiv_ready_at = fdiv_ready_at;
                 if IS_VU1 {
                     ctx.efu_ready_at = efu_ready_at;
@@ -1412,7 +1749,9 @@ impl VuJit {
                             vu.xgkick.tick(&vu.data, vu.signals.gif_path1_ready);
                         }
                     }
-                    if !vu.xgkick.stall_after_second {
+                    self.take_exit_writes(vu, end_at);
+                    let stall = entry_stall(vu, self.ctx.tpc as u16 & self.code_mask);
+                    if !vu.xgkick.stall_after_second && end_at + stall < to {
                         let next_tpc = (self.ctx.tpc as u16) & self.code_mask;
                         let next_slot = usize::from(next_tpc >> 3);
                         let mut next_ptr = self.programs[self.active_prog].dispatch[next_slot];
@@ -1420,7 +1759,8 @@ impl VuJit {
                             next_ptr = self.compile_block(&vu.code, next_tpc);
                         }
                         if next_ptr != self.exit_interp_trampoline {
-                            let target_ptr = if end_at.saturating_add(u64::from(
+                            let resume_at = end_at + stall;
+                            let target_ptr = if resume_at.saturating_add(u64::from(
                                 self.programs[self.active_prog].block_cycles[next_slot],
                             )) <= to
                             {
@@ -1436,7 +1776,7 @@ impl VuJit {
                             if target_ptr != self.exit_interp_trampoline {
                                 ptr = target_ptr;
                                 start_at = end_at;
-                                self.ctx.cycles = end_at;
+                                self.ctx.cycles = resume_at;
                                 self.ctx.tpc = u32::from(next_tpc);
                                 self.ctx.exit_reason = EXIT_LIMIT;
                                 continue;
@@ -1512,6 +1852,8 @@ impl VuJit {
                         }
                     }
                 }
+
+                self.take_exit_writes(vu, end_at);
 
                 // Drain 4-cycle JIT MAC/Status FIFO when tracked (oldest slot 3 down to 0).
                 let mut next_flag_slot = 0usize;
@@ -1853,26 +2195,32 @@ impl VuJit {
 
         self.asm.clear();
         let mut slow_exits: Vec<(Label, u16, i32)> = Vec::new();
-        let mut stall_limit_exits: Vec<(Label, u16, Option<u16>)> = Vec::new();
+        let mut stall_limit_exits: Vec<(Label, u16, usize, Option<u16>)> = Vec::new();
         // `(label, pc_at, delay_fallthrough, commit_fdiv)`
-        let mut fdiv_near_limit_exits: Vec<(Label, u16, Option<u16>, bool)> = Vec::new();
-        let mut mid_limit_exits: Vec<(Label, u16, i32, Option<u16>)> = Vec::new();
+        let mut fdiv_near_limit_exits: Vec<(Label, u16, usize, Option<u16>, bool)> = Vec::new();
+        let mut mid_limit_exits: Vec<(Label, u16, usize, Option<u16>)> = Vec::new();
         let mut pending_links: Vec<VuPendingLink> = Vec::new();
 
+        // From here on `pairs` has a slot for each cycle: a stall is an empty pair at the
+        // address of the pair that waits.
+        let schedule = Schedule::new(&pairs[..count]);
         let body_len = if ends_with_branch || ends_with_ebit {
-            count - 2
+            schedule.at[count - 2]
         } else if ends_with_xgkick {
-            count - 1
+            schedule.at[count - 1]
         } else {
-            count
+            schedule.pairs.len()
         };
+        let pairs = &schedule.pairs[..];
+        let count = pairs.len();
+        let last_pc = pairs[count - 1].0;
 
         // Detect direct self-loops (conditional/unconditional branch back to `start_tpc`
         // with inlineable non-E-bit delay slot) so loop back-edges jump directly without
         // an indirect dispatch lookup and keep loop-invariant VF rows pinned in Xmm12..Xmm15.
         let is_self_loop = if !step_checked && ends_with_branch {
             let (br_pc, _, _, br_lower) = pairs[body_len];
-            let (_, ds_ctrl, ds_upper, ds_lower) = pairs[body_len + 1];
+            let (_, ds_ctrl, ds_upper, ds_lower) = pairs[count - 1];
             let ds_ok = !ds_ctrl.e
                 && !ds_ctrl.d
                 && !ds_ctrl.t
@@ -1908,7 +2256,7 @@ impl VuJit {
             if body_has_fm {
                 true
             } else {
-                let fallthrough_tpc = pairs[body_len + 1].0.wrapping_add(8) & mask;
+                let fallthrough_tpc = last_pc.wrapping_add(8) & mask;
                 block_can_reach_flag_read(
                     code,
                     fallthrough_tpc,
@@ -1923,7 +2271,7 @@ impl VuJit {
             true
         };
         let branch_ds_inlineable = if ends_with_branch {
-            let (_, ds_ctrl, ds_upper, ds_lower) = pairs[body_len + 1];
+            let (_, ds_ctrl, ds_upper, ds_lower) = pairs[count - 1];
             !ds_ctrl.e
                 && !ds_ctrl.d
                 && !ds_ctrl.t
@@ -1934,9 +2282,10 @@ impl VuJit {
             false
         };
         let effective_count =
-            if ends_with_branch && !branch_ds_inlineable { count - 1 } else { count };
-        let mac_modes = if step_checked && reaches_mac && exit_reaches_mac && !reaches_status {
-            let mut m = [MacTrackMode::None; MAX_BLOCK_PAIRS];
+            if ends_with_branch && !branch_ds_inlineable { body_len + 1 } else { count };
+        let any_mac = (step_checked && exit_reaches_mac) || !schedule.undo.is_empty();
+        let mut mac_modes = if any_mac && reaches_mac && !reaches_status {
+            let mut m = [MacTrackMode::None; MAX_BLOCK_CYCLES];
             for (k, mode) in m.iter_mut().enumerate().take(effective_count) {
                 if is_fmac_upper(pairs[k].2) {
                     *mode = MacTrackMode::MacOnly;
@@ -1949,10 +2298,14 @@ impl VuJit {
                 reaches_mac,
                 reaches_status,
                 exit_reaches_mac,
-                ends_with_ebit,
+                ends_with_ebit.then_some(body_len),
             )
         };
         let commit_status = reaches_status;
+        if !step_checked && !any_mac && !reaches_status {
+            let ebit_at = ends_with_ebit.then_some(body_len);
+            place_mac_flags(&pairs[..effective_count], ebit_at, &mut mac_modes);
+        }
 
         let pinned = select_pinned_fmac_vfs(&pairs[..count], is_self_loop);
         let mut san = SanTrack::new();
@@ -1983,6 +2336,7 @@ impl VuJit {
         }
 
         for (idx, &(cur_pc, ctrl, upper, lower)) in pairs.iter().enumerate().take(body_len) {
+            schedule.emit_wait(&mut self.asm, idx, step_checked);
             emit_pair(
                 &mut self.asm,
                 upper,
@@ -2014,8 +2368,8 @@ impl VuJit {
                     || stopped_interp)
             {
                 let lbl_mid = self.asm.new_label();
-                let next_pc = cur_pc.wrapping_add(8) & mask;
-                mid_limit_exits.push((lbl_mid, next_pc, (idx + 1) as i32, None));
+                let next_pc = pairs.get(idx + 1).map_or(cur_pc.wrapping_add(8) & mask, |p| p.0);
+                mid_limit_exits.push((lbl_mid, next_pc, idx + 1, None));
                 self.asm.sub_ri64(Reg::R8, 1);
                 self.asm.jcc(Cc::E, lbl_mid);
             }
@@ -2024,25 +2378,28 @@ impl VuJit {
         if ends_with_ebit {
             let e_idx = body_len;
             let (e_pc, e_ctrl, e_upper, e_lower) = pairs[e_idx];
-            let (ds_pc, ds_ctrl, ds_upper, ds_lower) = pairs[e_idx + 1];
-            // Only complete E-bit + delay slot together if >= 2 cycles remain before `limit`.
+            let ds_idx = count - 1;
+            let (ds_pc, ds_ctrl, ds_upper, ds_lower) = pairs[ds_idx];
+            // Only complete E-bit + delay slot together if their cycles remain before `limit`.
             // If exactly 0 cycles remain (`R13 + e_idx >= R14`), exit cleanly with `EXIT_LIMIT`
             // so the next call executes the E-bit + delay slot natively in JIT (zero interp!).
             let lbl_ebit_ok = self.asm.new_label();
             let lbl_need_interp = self.asm.new_label();
             slow_exits.push((lbl_need_interp, e_pc, e_idx as i32));
-            self.asm.lea_mem(Reg::Rax, Reg::R13, (e_idx + 2) as i32);
+            self.asm.lea_mem(Reg::Rax, Reg::R13, count as i32);
             self.asm.cmp_rr64(Reg::Rax, Reg::R14);
             self.asm.jcc(Cc::Be, lbl_ebit_ok);
             // If R13 + e_idx >= R14, exit cleanly at limit without forcing interpreter step.
             self.asm.lea_mem(Reg::Rax, Reg::R13, e_idx as i32);
             self.asm.cmp_rr64(Reg::Rax, Reg::R14);
             self.asm.jcc(Cc::B, lbl_need_interp);
-            self.asm.mov_rr64(Reg::R13, Reg::Rax);
+            schedule.emit_exit_writes(&mut self.asm, e_idx, e_idx as i32);
+            self.asm.add_ri64(Reg::R13, e_idx as i32);
             self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(e_pc));
             self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
             self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
             self.asm.bind(lbl_ebit_ok);
+            schedule.emit_wait(&mut self.asm, e_idx, false);
 
             emit_pair(
                 &mut self.asm,
@@ -2067,18 +2424,19 @@ impl VuJit {
             if !is_vu1 && e_ctrl.m {
                 self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
             }
+            schedule.emit_wait(&mut self.asm, e_idx + 1, false);
             emit_pair(
                 &mut self.asm,
                 ds_upper,
                 ds_lower,
                 ds_pc,
-                (e_idx + 1) as i32,
-                (effective_count - (e_idx + 1)) as i32,
+                ds_idx as i32,
+                (effective_count - ds_idx) as i32,
                 false,
                 None,
                 self.data_qw_mask,
                 is_vu1,
-                mac_modes[e_idx + 1],
+                mac_modes[ds_idx],
                 commit_status,
                 &pinned,
                 &mut san,
@@ -2120,6 +2478,9 @@ impl VuJit {
             }
             self.asm.mov_mr16(Reg::Rbp, OFF_XGKICK_ADDR, Reg::Rax);
             let next_pc = x_pc.wrapping_add(8) & mask;
+            if schedule.stall_before(code, next_pc) > 0 {
+                schedule.emit_exit_writes(&mut self.asm, count, count as i32);
+            }
             self.asm.add_ri64(Reg::R13, count as i32);
             self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(next_pc));
             self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_XGKICK);
@@ -2127,7 +2488,8 @@ impl VuJit {
         } else if ends_with_branch {
             let br_idx = body_len;
             let (br_pc, br_ctrl, br_upper, br_lower) = pairs[br_idx];
-            let (ds_pc, ds_ctrl, ds_upper, ds_lower) = pairs[br_idx + 1];
+            let ds_idx = count - 1;
+            let (ds_pc, ds_ctrl, ds_upper, ds_lower) = pairs[ds_idx];
 
             // Execute the branch pair's upper op first (upper never modifies vi[]).
             emit_upper(
@@ -2159,27 +2521,25 @@ impl VuJit {
                 let fallthrough_tpc = ds_pc.wrapping_add(8) & mask;
                 if step_checked {
                     let lbl_br_lim = self.asm.new_label();
-                    mid_limit_exits.push((
-                        lbl_br_lim,
-                        ds_pc,
-                        (br_idx + 1) as i32,
-                        Some(fallthrough_tpc),
-                    ));
-                    self.asm.sub_ri64(Reg::R8, 1);
-                    self.asm.jcc(Cc::E, lbl_br_lim);
+                    mid_limit_exits.push((lbl_br_lim, ds_pc, br_idx + 1, Some(fallthrough_tpc)));
+                    schedule.emit_wait(&mut self.asm, br_idx + 1, true);
+                    self.asm.sub_ri64(Reg::R8, (ds_idx - br_idx) as i32);
+                    self.asm.jcc(Cc::Be, lbl_br_lim);
+                } else {
+                    schedule.emit_wait(&mut self.asm, br_idx + 1, false);
                 }
                 emit_pair(
                     &mut self.asm,
                     ds_upper,
                     ds_lower,
                     ds_pc,
-                    (br_idx + 1) as i32,
-                    (effective_count - (br_idx + 1)) as i32,
+                    ds_idx as i32,
+                    (effective_count - ds_idx) as i32,
                     step_checked,
                     Some(fallthrough_tpc),
                     self.data_qw_mask,
                     is_vu1,
-                    mac_modes[br_idx + 1],
+                    mac_modes[ds_idx],
                     commit_status,
                     &pinned,
                     &mut san,
@@ -2196,32 +2556,55 @@ impl VuJit {
                 if matches!(br_lower, LowerOp::Branch { .. } | LowerOp::BranchAndLink { .. })
                     && let Some(target_tpc) = static_taken
                 {
-                    emit_chain_dispatch_const(&mut self.asm, target_tpc, &mut pending_links);
+                    emit_chain_dispatch_const(
+                        &mut self.asm,
+                        target_tpc,
+                        schedule.stall_before(code, target_tpc),
+                        &schedule,
+                        &mut pending_links,
+                    );
                 } else {
                     self.asm.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
                     if is_self_loop {
                         let lbl_loop_exit = self.asm.new_label();
                         self.asm.cmp_ri32(Reg::Rdi, i32::from(start_tpc));
                         self.asm.jcc(Cc::Ne, lbl_loop_exit);
-                        self.asm.lea_mem(Reg::Rax, Reg::R13, effective_count as i32);
+                        let stall = schedule.stall_before(code, start_tpc);
+                        let lbl_no_room = self.asm.new_label();
+                        self.asm.lea_mem(Reg::Rax, Reg::R13, effective_count as i32 + stall);
                         self.asm.cmp_rr64(Reg::Rax, Reg::R14);
-                        self.asm.jcc(Cc::Be, lbl_loop_head);
-                        self.asm.cmp_rr64(Reg::R13, Reg::R14);
-                        self.asm.jcc(Cc::B, lbl_near_limit);
+                        if stall == 0 {
+                            self.asm.jcc(Cc::Be, lbl_loop_head);
+                        } else {
+                            self.asm.jcc(Cc::A, lbl_no_room);
+                            self.asm.add_ri64(Reg::R13, stall);
+                            self.asm.jmp(lbl_loop_head);
+                        }
+                        self.asm.bind(lbl_no_room);
                         self.asm.mov_mr32(Reg::Rbp, OFF_TPC, Reg::Rdi);
-                        self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+                        if stall == 0 {
+                            self.asm.cmp_rr64(Reg::R13, Reg::R14);
+                            self.asm.jcc(Cc::B, lbl_near_limit);
+                            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+                        } else {
+                            schedule.emit_exit_writes(&mut self.asm, count, 0);
+                            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
+                        }
                         self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
                         self.asm.bind(lbl_loop_exit);
                         emit_chain_dispatch_const(
                             &mut self.asm,
                             fallthrough_tpc,
+                            schedule.stall_before(code, fallthrough_tpc),
+                            &schedule,
                             &mut pending_links,
                         );
                     } else if let Some(taken_tpc) = static_taken {
                         emit_chain_dispatch_pair(
                             &mut self.asm,
-                            taken_tpc,
-                            fallthrough_tpc,
+                            [taken_tpc, fallthrough_tpc]
+                                .map(|tpc| (tpc, schedule.stall_before(code, tpc))),
+                            &schedule,
                             &mut pending_links,
                         );
                     } else {
@@ -2230,6 +2613,7 @@ impl VuJit {
                 }
             } else {
                 // Hand delay slot to interpreter with branch_pending = 1.
+                schedule.emit_exit_writes(&mut self.asm, br_idx + 1, (br_idx + 1) as i32);
                 self.asm.add_ri64(Reg::R13, (br_idx + 1) as i32);
                 self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(ds_pc));
                 self.asm.mov_mi8(Reg::Rbp, OFF_BRANCH_PENDING, 1);
@@ -2237,15 +2621,17 @@ impl VuJit {
                 self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
             }
         } else if stopped_interp {
-            let next_pc = start_tpc.wrapping_add((count * 8) as u16) & mask;
+            let next_pc = last_pc.wrapping_add(8) & mask;
+            schedule.emit_exit_writes(&mut self.asm, count, count as i32);
             self.asm.add_ri64(Reg::R13, count as i32);
             self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(next_pc));
             self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_INTERP);
             self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
         } else {
-            let next_pc = start_tpc.wrapping_add((count * 8) as u16) & mask;
+            let next_pc = last_pc.wrapping_add(8) & mask;
             self.asm.add_ri64(Reg::R13, count as i32);
-            emit_chain_dispatch_const(&mut self.asm, next_pc, &mut pending_links);
+            let stall = schedule.stall_before(code, next_pc);
+            emit_chain_dispatch_const(&mut self.asm, next_pc, stall, &schedule, &mut pending_links);
         }
 
         // Cold near-limit jump into `short_dispatch[slot]` (regular blocks only):
@@ -2260,9 +2646,17 @@ impl VuJit {
         }
 
         // Cold mid-block exact-limit exits (step-checked tail blocks only).
-        for (lbl, pc_at, cycles_done, delay_fallthrough) in mid_limit_exits {
+        for (lbl, pc_at, slot, delay_fallthrough) in mid_limit_exits {
             self.asm.bind(lbl);
-            self.asm.add_ri64(Reg::R13, cycles_done);
+            let writes = schedule.writes_before(slot);
+            let left = |reg, mask| {
+                let same = writes.iter().filter(|w| w.0 == reg && w.1 & mask != 0);
+                same.map(|w| w.2).max().unwrap_or(0)
+            };
+            if waits_for(code, pc_at, left) {
+                schedule.emit_exit_writes(&mut self.asm, slot, slot as i32);
+            }
+            self.asm.mov_rr64(Reg::R13, Reg::R14);
             self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(pc_at));
             if let Some(fallthrough) = delay_fallthrough {
                 self.asm.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
@@ -2277,6 +2671,7 @@ impl VuJit {
         // Cold slow exits.
         for (lbl, pc_at, cycles_done) in slow_exits {
             self.asm.bind(lbl);
+            schedule.emit_exit_writes(&mut self.asm, cycles_done as usize, cycles_done);
             if cycles_done > 0 {
                 self.asm.add_ri64(Reg::R13, cycles_done);
             }
@@ -2287,8 +2682,9 @@ impl VuJit {
 
         // Cold FDIV-stall-to-limit exits (fast-forward straight to `r14` without
         // dropping to `Vu::step_one_cycle`).
-        for (lbl, pc_at, delay_fallthrough) in stall_limit_exits {
+        for (lbl, pc_at, slot, delay_fallthrough) in stall_limit_exits {
             self.asm.bind(lbl);
+            schedule.emit_exit_writes(&mut self.asm, slot, slot as i32);
             self.asm.mov_rr64(Reg::R13, Reg::R14);
             self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(pc_at));
             if let Some(fallthrough) = delay_fallthrough {
@@ -2304,8 +2700,9 @@ impl VuJit {
         // Cold FDIV/EFU-stall near-limit exits: fast-forward `R13` to `RDX < R14`.
         // When not in a branch delay slot, jump directly into `short_dispatch[pc_at >> 3]`
         // (committing completed FDIV `Q` first) to avoid a Rust trampoline round-trip!
-        for (lbl, pc_at, delay_fallthrough, commit_fdiv) in fdiv_near_limit_exits {
+        for (lbl, pc_at, slot, delay_fallthrough, commit_fdiv) in fdiv_near_limit_exits {
             self.asm.bind(lbl);
+            let writes = schedule.emit_exit_writes(&mut self.asm, slot, slot as i32);
             self.asm.mov_rr64(Reg::R13, Reg::Rdx);
             if let Some(fallthrough) = delay_fallthrough {
                 self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(pc_at));
@@ -2313,6 +2710,10 @@ impl VuJit {
                 self.asm.cmp_ri32(Reg::Rax, i32::from(fallthrough));
                 self.asm.setcc(Cc::Ne, Reg::Rax);
                 self.asm.mov_mr8(Reg::Rbp, OFF_BRANCH_PENDING, Reg::Rax);
+                self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
+                self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+            } else if writes {
+                self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(pc_at));
                 self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
                 self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
             } else {
@@ -2535,7 +2936,16 @@ fn emit_trampolines(
 }
 
 /// Direct O(1) constant-target `jmp rel32` block chaining for `target_tpc` (8-byte aligned).
-fn emit_chain_dispatch_const(a: &mut Asm, target_tpc: u16, pending_links: &mut Vec<VuPendingLink>) {
+fn emit_chain_dispatch_const(
+    a: &mut Asm,
+    target_tpc: u16,
+    stall: i32,
+    schedule: &Schedule,
+    pending_links: &mut Vec<VuPendingLink>,
+) {
+    if stall > 0 {
+        a.add_ri64(Reg::R13, stall);
+    }
     let lbl_limit = a.new_label();
     let lbl_fallback = a.new_label();
     a.cmp_rr64(Reg::R13, Reg::R14);
@@ -2550,6 +2960,10 @@ fn emit_chain_dispatch_const(a: &mut Asm, target_tpc: u16, pending_links: &mut V
     a.jmp_mem(Reg::Rax, i32::from(target_tpc));
 
     a.bind(lbl_limit);
+    if stall > 0 {
+        schedule.emit_exit_writes(a, schedule.pairs.len(), -stall);
+        a.mov_rr64(Reg::R13, Reg::R14);
+    }
     a.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(target_tpc));
     a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
     a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
@@ -2559,34 +2973,41 @@ fn emit_chain_dispatch_const(a: &mut Asm, target_tpc: u16, pending_links: &mut V
 /// already holds either `taken_tpc` or `fallthrough_tpc`).
 fn emit_chain_dispatch_pair(
     a: &mut Asm,
-    taken_tpc: u16,
-    fallthrough_tpc: u16,
+    [taken, fallthrough]: [(u16, i32); 2],
+    schedule: &Schedule,
     pending_links: &mut Vec<VuPendingLink>,
 ) {
     let lbl_limit = a.new_label();
     let lbl_taken = a.new_label();
-    let lbl_fallback_fall = a.new_label();
-    let lbl_fallback_taken = a.new_label();
     a.cmp_rr64(Reg::R13, Reg::R14);
     a.jcc(Cc::Ae, lbl_limit);
-    a.cmp_ri32(Reg::Rdi, i32::from(taken_tpc));
+    a.cmp_ri32(Reg::Rdi, i32::from(taken.0));
     a.jcc(Cc::E, lbl_taken);
-    let fall_site = a.jmp_patchable(lbl_fallback_fall);
-    pending_links.push(VuPendingLink { site_off: fall_site, target_tpc: fallthrough_tpc });
-
-    a.bind(lbl_taken);
-    let taken_site = a.jmp_patchable(lbl_fallback_taken);
-    pending_links.push(VuPendingLink { site_off: taken_site, target_tpc: taken_tpc });
-
-    a.bind(lbl_fallback_fall);
-    a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_DISPATCH_PTR);
-    a.jmp_mem(Reg::Rax, i32::from(fallthrough_tpc));
-
-    a.bind(lbl_fallback_taken);
-    a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_DISPATCH_PTR);
-    a.jmp_mem(Reg::Rax, i32::from(taken_tpc));
+    let mut fallbacks = [(a.new_label(), fallthrough.0), (a.new_label(), taken.0)];
+    for (i, (target_tpc, stall)) in [fallthrough, taken].into_iter().enumerate() {
+        if i == 1 {
+            a.bind(lbl_taken);
+        }
+        if stall > 0 {
+            a.lea_mem(Reg::Rax, Reg::R13, stall);
+            a.cmp_rr64(Reg::Rax, Reg::R14);
+            a.jcc(Cc::Ae, lbl_limit);
+            a.mov_rr64(Reg::R13, Reg::Rax);
+        }
+        let site_off = a.jmp_patchable(fallbacks[i].0);
+        pending_links.push(VuPendingLink { site_off, target_tpc });
+    }
+    for (label, target_tpc) in &mut fallbacks {
+        a.bind(*label);
+        a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_DISPATCH_PTR);
+        a.jmp_mem(Reg::Rax, i32::from(*target_tpc));
+    }
 
     a.bind(lbl_limit);
+    if taken.1 > 0 || fallthrough.1 > 0 {
+        schedule.emit_exit_writes(a, schedule.pairs.len(), 0);
+        a.mov_rr64(Reg::R13, Reg::R14);
+    }
     a.mov_mr32(Reg::Rbp, OFF_TPC, Reg::Rdi);
     a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
     a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
@@ -2747,6 +3168,19 @@ const fn bc_shuf(bc: Bc) -> u8 {
     i | (i << 2) | (i << 4) | (i << 6)
 }
 
+/// Puts the lanes of `old` that `written` (bit 3 = x) leaves out into `v`. Uses `Xmm2`.
+fn emit_keep_lanes(a: &mut Asm, v: Xmm, old: Xmm, written: u8) {
+    if a.sse41 {
+        // Lane x is bit 0 here.
+        a.blendps_xxi(v, old, !written.reverse_bits() >> 4);
+    } else {
+        a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_LANE_MASKS + i32::from(written) * 16);
+        a.andps_xx(v, Xmm::Xmm2);
+        a.andnps_xx(Xmm::Xmm2, old);
+        a.orps_xx(v, Xmm::Xmm2);
+    }
+}
+
 /// Emits masked write of `src_xmm` to `[base + disp]` using `Xmm2`/`Xmm3` as scratch.
 fn emit_masked_store_vec(a: &mut Asm, base: Reg, disp: i32, dest: FieldMask, src_xmm: Xmm) {
     let m = dest.0 & 0x0F;
@@ -2757,11 +3191,8 @@ fn emit_masked_store_vec(a: &mut Asm, base: Reg, disp: i32, dest: FieldMask, src
         a.movups_mx(base, disp, src_xmm);
         return;
     }
-    a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_LANE_MASKS + i32::from(m) * 16);
-    a.andps_xx(src_xmm, Xmm::Xmm2);
     a.movups_xm(Xmm::Xmm3, base, disp);
-    a.andnps_xx(Xmm::Xmm2, Xmm::Xmm3);
-    a.orps_xx(src_xmm, Xmm::Xmm2);
+    emit_keep_lanes(a, src_xmm, Xmm::Xmm3, m);
     a.movups_mx(base, disp, src_xmm);
 }
 
@@ -2782,11 +3213,8 @@ fn emit_masked_store_sib(
         a.movups_mx_sib(base, index, 0, disp, src_xmm);
         return;
     }
-    a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_LANE_MASKS + i32::from(m) * 16);
-    a.andps_xx(src_xmm, Xmm::Xmm2);
     a.movups_xm_sib(Xmm::Xmm3, base, index, 0, disp);
-    a.andnps_xx(Xmm::Xmm2, Xmm::Xmm3);
-    a.orps_xx(src_xmm, Xmm::Xmm2);
+    emit_keep_lanes(a, src_xmm, Xmm::Xmm3, m);
     a.movups_mx_sib(base, index, 0, disp, src_xmm);
 }
 
@@ -2881,27 +3309,51 @@ fn emit_commit_mac(a: &mut Asm, cycle_idx: i32, update_status: bool) {
 /// from the 4-lane SSE2 FMAC result in `val` and schedules it into the 4-cycle
 /// FIFO (`mac_p_at` / `mac_p_val`) at `R13 + cycle_idx + 4`.
 /// Preserves `val` (`Xmm0`/`Xmm1`), `Xmm5..Xmm7`, `Xmm11..Xmm15`.
-fn emit_schedule_mac(a: &mut Asm, val: Xmm, dest: u8, cycle_idx: i32, update_status: bool) {
+fn emit_schedule_mac(a: &mut Asm, val: Xmm, dest: u8, cycle_idx: i32, mode: MacTrackMode) {
+    let update_status = mode == MacTrackMode::MacAndStatus;
     let d = u32::from(dest & 0x0F);
     if d == 0 {
         a.xor_rr32(Reg::Rcx, Reg::Rcx);
     } else {
-        // Z (bits 3..0): exp == 0 in active lanes (FTZ/DAZ flushes denormals to 0).
+        // x is the highest bit of each four.
         a.movaps_xx(Xmm::Xmm2, val);
-        a.movups_xm(Xmm::Xmm3, Reg::Rbp, OFF_EXP_MASK);
-        a.andps_xx(Xmm::Xmm2, Xmm::Xmm3);
+        a.shufps_xxi(Xmm::Xmm2, Xmm::Xmm2, 0x1B);
+        a.movmskps_rx(Reg::Rcx, Xmm::Xmm2);
+        a.shl_ri32(Reg::Rcx, 4);
+        // `VU_MXCSR` has DAZ, so a denormal equals zero.
         a.pxor_xx(Xmm::Xmm3, Xmm::Xmm3);
-        a.pcmpeqd_xx(Xmm::Xmm3, Xmm::Xmm2);
-        a.movmskps_rx(Reg::Rcx, Xmm::Xmm3);
-        a.movzx_rm16_sib(Reg::Rcx, Reg::Rbp, Reg::Rcx, 1, OFF_MAC_REV_LUT);
-        a.and_ri32(Reg::Rcx, d);
-
-        // S (bits 7..4): sign bit 31 == 1 in active lanes.
-        a.movmskps_rx(Reg::Rax, val);
-        a.movzx_rm16_sib(Reg::Rax, Reg::Rbp, Reg::Rax, 1, OFF_MAC_REV_LUT);
-        a.and_ri32(Reg::Rax, d);
-        a.shl_ri32(Reg::Rax, 4);
+        a.cmpeqps_xx(Xmm::Xmm3, Xmm::Xmm2);
+        a.movmskps_rx(Reg::Rax, Xmm::Xmm3);
         a.or_rr32(Reg::Rcx, Reg::Rax);
+        if d != 0x0F {
+            a.and_ri32(Reg::Rcx, d << 4 | d);
+        }
+    }
+
+    if let MacTrackMode::Now(queue) | MacTrackMode::Entry(_, queue) = mode {
+        if queue == MacQueue::Due && matches!(mode, MacTrackMode::Entry(..)) {
+            // Entry 0 is the newest one.
+            let lbl_none = a.new_label();
+            a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_MAC_P_AT);
+            a.add_ri64(Reg::Rax, 1);
+            a.jcc(Cc::E, lbl_none);
+            a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_MAC_P_VAL);
+            a.mov_mr32(Reg::Rbp, OFF_MAC_FLAGS, Reg::Rax);
+            a.bind(lbl_none);
+        }
+        if queue != MacQueue::Empty {
+            a.pcmpeqd_xx(Xmm::Xmm2, Xmm::Xmm2);
+            a.movups_mx(Reg::Rbp, OFF_MAC_P_AT, Xmm::Xmm2);
+            a.movups_mx(Reg::Rbp, OFF_MAC_P_AT + 16, Xmm::Xmm2);
+        }
+        if let MacTrackMode::Entry(entry, _) = mode {
+            a.lea_mem(Reg::Rax, Reg::R13, cycle_idx + 4);
+            a.mov_mr64(Reg::Rbp, OFF_MAC_P_AT + i32::from(entry) * 8, Reg::Rax);
+            a.mov_mr32(Reg::Rbp, OFF_MAC_P_VAL + i32::from(entry) * 4, Reg::Rcx);
+        } else {
+            a.mov_mr32(Reg::Rbp, OFF_MAC_FLAGS, Reg::Rcx);
+        }
+        return;
     }
 
     // If slot 3 is occupied (guaranteed >= 4 cycles old), commit it first.
@@ -3225,8 +3677,8 @@ fn emit_pair(
     san: &mut SanTrack,
     vfc: &mut VuVfCache,
     slow_exits: &mut Vec<(Label, u16, i32)>,
-    stall_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
-    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>, bool)>,
+    stall_limit_exits: &mut Vec<(Label, u16, usize, Option<u16>)>,
+    fdiv_near_limit_exits: &mut Vec<(Label, u16, usize, Option<u16>, bool)>,
 ) {
     // Hardware checks FDIV structural/WAITQ stall BEFORE issuing either the upper
     // or lower instruction of the pair. Running this guard before `emit_upper`
@@ -3375,7 +3827,31 @@ fn emit_sanitize_f32_gpr(a: &mut Asm, reg: Reg, scratch: Reg) {
 /// Matches `ps2_vu::float::{ps2_max, ps2_min}` bit-for-bit across all 2^32 patterns,
 /// including PS2 finite `0x7FFF_FFFF`/`0xFFFF_FFFF`, denormals, and `-0.0`/`+0.0` ties.
 /// Clobbers `Xmm1..Xmm7`.
+///
+/// `VU_MXCSR` has DAZ, so `maxps` and `minps` take denormals as signed zeros, and of two
+/// equal operands they give the second one. Only the numbers that are NaNs to them need
+/// the integer path.
 fn emit_ps2_minmax(a: &mut Asm, is_min: bool) {
+    let (fast, done) = (a.new_label(), a.new_label());
+    a.movaps_xx(Xmm::Xmm2, Xmm::Xmm0);
+    a.cmpunordps_xx(Xmm::Xmm2, Xmm::Xmm1);
+    a.movmskps_rx(Reg::Rax, Xmm::Xmm2);
+    a.test_rr32(Reg::Rax, Reg::Rax);
+    a.jcc(Cc::E, fast);
+    emit_ps2_minmax_integer(a, is_min);
+    a.jmp(done);
+    a.bind(fast);
+    if is_min {
+        a.minps_xx(Xmm::Xmm1, Xmm::Xmm0);
+    } else {
+        a.maxps_xx(Xmm::Xmm1, Xmm::Xmm0);
+    }
+    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm1);
+    a.bind(done);
+}
+
+/// [`emit_ps2_minmax`] for every number, with integer comparisons.
+fn emit_ps2_minmax_integer(a: &mut Asm, is_min: bool) {
     a.pxor_xx(Xmm::Xmm6, Xmm::Xmm6);
     a.movups_xm(Xmm::Xmm7, Reg::Rbp, OFF_EXP_MASK);
     a.movups_xm(Xmm::Xmm5, Reg::Rbp, OFF_ABS_MASK);
@@ -3590,10 +4066,7 @@ fn emit_upper(
             if m == 0x0F {
                 a.movaps_xx(Xmm::Xmm11, src);
             } else if m != 0 {
-                a.movups_xm(Xmm::Xmm2, Reg::Rbp, OFF_LANE_MASKS + i32::from(m) * 16);
-                a.andps_xx(src, Xmm::Xmm2);
-                a.andnps_xx(Xmm::Xmm2, Xmm::Xmm11);
-                a.orps_xx(src, Xmm::Xmm2);
+                emit_keep_lanes(a, src, Xmm::Xmm11, m);
                 a.movaps_xx(Xmm::Xmm11, src);
             }
         }
@@ -3617,13 +4090,7 @@ fn emit_upper(
         }
         a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                Xmm::Xmm0,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, Xmm::Xmm0, true, vfc);
         if let Some(r) = fd {
@@ -3647,13 +4114,7 @@ fn emit_upper(
         }
         a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                Xmm::Xmm0,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, Xmm::Xmm0, true, vfc);
         if let Some(r) = fd {
@@ -3677,13 +4138,7 @@ fn emit_upper(
         }
         a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                Xmm::Xmm0,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, Xmm::Xmm0, true, vfc);
         if let Some(r) = fd {
@@ -3714,13 +4169,7 @@ fn emit_upper(
             a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
         }
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                Xmm::Xmm0,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, Xmm::Xmm0, true, vfc);
         if let Some(r) = fd {
@@ -3749,13 +4198,7 @@ fn emit_upper(
         }
         a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                Xmm::Xmm1,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, Xmm::Xmm1, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, Xmm::Xmm1, true, vfc);
         if let Some(r) = fd {
@@ -4701,13 +5144,13 @@ fn emit_efu_pair_guard(
     step_checked: bool,
     delay_fallthrough: Option<u16>,
     is_efu: bool,
-    stall_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
-    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>, bool)>,
+    stall_limit_exits: &mut Vec<(Label, u16, usize, Option<u16>)>,
+    fdiv_near_limit_exits: &mut Vec<(Label, u16, usize, Option<u16>, bool)>,
 ) {
     let lbl_ok = a.new_label();
     let lbl_ready = a.new_label();
     let lbl_stall_limit = a.new_label();
-    stall_limit_exits.push((lbl_stall_limit, cur_pc, delay_fallthrough));
+    stall_limit_exits.push((lbl_stall_limit, cur_pc, cycle_idx as usize, delay_fallthrough));
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_EFU_READY_AT);
     // If efu_ready_at == u64::MAX (idle), rdx + 1 == 0.
     a.lea_mem(Reg::Rcx, Reg::Rdx, 1);
@@ -4725,7 +5168,13 @@ fn emit_efu_pair_guard(
     a.jcc(Cc::Ae, lbl_stall_limit);
     if !step_checked {
         let lbl_efu_near = a.new_label();
-        fdiv_near_limit_exits.push((lbl_efu_near, cur_pc, delay_fallthrough, false));
+        fdiv_near_limit_exits.push((
+            lbl_efu_near,
+            cur_pc,
+            cycle_idx as usize,
+            delay_fallthrough,
+            false,
+        ));
         a.lea_mem(Reg::Rax, Reg::Rdx, remaining_cycles);
         a.cmp_rr64(Reg::Rax, Reg::R14);
         a.jcc(Cc::A, lbl_efu_near);
@@ -4757,13 +5206,13 @@ fn emit_fdiv_pair_guard(
     step_checked: bool,
     delay_fallthrough: Option<u16>,
     clear_ready_at: bool,
-    stall_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
-    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>, bool)>,
+    stall_limit_exits: &mut Vec<(Label, u16, usize, Option<u16>)>,
+    fdiv_near_limit_exits: &mut Vec<(Label, u16, usize, Option<u16>, bool)>,
 ) {
     let lbl_ok = a.new_label();
     let lbl_commit = a.new_label();
     let lbl_stall_limit = a.new_label();
-    stall_limit_exits.push((lbl_stall_limit, cur_pc, delay_fallthrough));
+    stall_limit_exits.push((lbl_stall_limit, cur_pc, cycle_idx as usize, delay_fallthrough));
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FDIV_READY_AT);
     // If fdiv_ready_at == u64::MAX (idle), rdx + 1 == 0 (64-bit).
     a.lea_mem(Reg::Rcx, Reg::Rdx, 1);
@@ -4782,7 +5231,13 @@ fn emit_fdiv_pair_guard(
         // before `r14`, jump straight into `short_dispatch[cur_pc >> 3]` with
         // `R13 = rdx` so the rest of this block never overshoots `r14`.
         let lbl_fdiv_near = a.new_label();
-        fdiv_near_limit_exits.push((lbl_fdiv_near, cur_pc, delay_fallthrough, true));
+        fdiv_near_limit_exits.push((
+            lbl_fdiv_near,
+            cur_pc,
+            cycle_idx as usize,
+            delay_fallthrough,
+            true,
+        ));
         a.lea_mem(Reg::Rax, Reg::Rdx, remaining_cycles);
         a.cmp_rr64(Reg::Rax, Reg::R14);
         a.jcc(Cc::A, lbl_fdiv_near);
@@ -5149,6 +5604,47 @@ mod tests {
     }
 
     #[test]
+    fn every_write_mask_matches_the_interpreter_with_and_without_sse41() {
+        let mut start = Vu::new(Unit::Vu1);
+        start.vf[1] = [f(1.0), f(2.0), f(3.0), f(4.0)];
+        start.vf[2] = [f(0.5), f(-5.0), f(6.0), f(-7.0)];
+        let l_nop = 0x8000_033Cu32;
+        let mut pc = 0;
+        for mask in 0..16u32 {
+            let fd = 3 + mask;
+            // ADD.mask vf[fd], vf01, vf02, then ADDA.mask ACC, vf[fd], vf01, then
+            // MADD vf[fd + 1] to have the sum read, and SQ.mask vf02 to its own address.
+            let add = mask << 21 | 2 << 16 | 1 << 11 | fd << 6 | 0x28;
+            let adda = mask << 21 | 1 << 16 | fd << 11 | 0x0A << 6 | 0x3C;
+            let madd = 0xF << 21 | 1 << 16 | 2 << 11 | 20 << 6 | 0x29;
+            let sq = 1 << 25 | mask << 21 | 2 << 11 | mask;
+            for (upper, lower) in [(add, l_nop), (adda, sq), (madd, l_nop)] {
+                start.write_micro_pair(pc, upper, lower);
+                pc += 1;
+            }
+        }
+        start.write_micro_pair(pc, enc_u_nop(UpperCtrl { e: true, ..Default::default() }), l_nop);
+        start.write_micro_pair(pc + 1, enc_u_nop(UpperCtrl::default()), l_nop);
+        start.data.fill(0x5A);
+        for (i, r) in start.vf.iter_mut().enumerate().skip(3) {
+            *r = [f(i as f32); 4];
+        }
+        start.start_micro(0);
+        let mut reference = start.clone();
+        reference.catch_up(400);
+        assert!(!reference.running);
+        for sse41 in [false, std::arch::is_x86_feature_detected!("sse4.1")] {
+            let mut vu = start.clone();
+            let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+            jit.asm.sse41 = sse41;
+            jit.catch_up(&mut vu, 400);
+            assert!(jit.stats().blocks_compiled > 0 && !vu.running);
+            assert_eq!((vu.vf, vu.acc), (reference.vf, reference.acc), "SSE4.1: {sse41}");
+            assert!(vu.data == reference.data, "SSE4.1: {sse41}");
+        }
+    }
+
+    #[test]
     fn vu_jit_clip_matches_interpreter_on_latency_and_max_float() {
         let mut vu_i = Vu::new(Unit::Vu1);
         // vf01: IEEE NaN bit patterns (PS2 finite max +max/-max) against finite w = 2.0.
@@ -5200,6 +5696,40 @@ mod tests {
         assert_eq!(vu_j.clip_flags, vu_i.clip_flags, "final CLIP flags mismatch");
         // Verify vf01's 0x7FFF_FFFF/0xFFFF_FFFF/0x7F80_0000 actually triggered +X, -Y, +Z clip bits!
         assert_eq!(vu_j.vi[4] & 0x3F, 0b01_10_01, "PS2 finite max bits must clip");
+    }
+
+    #[test]
+    fn max_and_mini_match_the_interpreter_for_all_kinds_of_numbers() {
+        let mut kinds = vec![0u32, 1, 0x007F_FFFF, 0x0080_0000, 0x3F80_0000, 0x3F80_0001];
+        kinds.extend([0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FC0_0000, 0x7FFF_FFFF]);
+        kinds.extend(kinds.clone().iter().map(|k| k | 0x8000_0000));
+        // One lane at a time has the pair, so that each kind meets each path.
+        let mut vu = Vu::new(Unit::Vu1);
+        let word = |funct: u32, fd: u32| 0xF << 21 | 2 << 16 | 1 << 11 | fd << 6 | funct;
+        let nop = enc_u_nop(UpperCtrl::default());
+        let end = enc_u_nop(UpperCtrl { e: true, ..Default::default() });
+        for (i, upper) in [word(0x2B, 3), word(0x2F, 4), end, nop].into_iter().enumerate() {
+            vu.write_micro_pair(i, upper, 0x8000_033C);
+        }
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        for &x in &kinds {
+            for &y in &kinds {
+                for others in [f(1.5), 0x7FFF_FFFE] {
+                    vu.vf[1] = [others, x, f(-2.0), y];
+                    vu.vf[2] = [f(1.0), y, others, x];
+                    vu.start_micro(0);
+                    let to = vu.at + 40;
+                    jit.catch_up(&mut vu, to);
+                    assert!(!vu.running);
+                    for i in 0..4 {
+                        let (a, b) = (vu.vf[1][i], vu.vf[2][i]);
+                        let want = (ps2_vu::float::ps2_max(a, b), ps2_vu::float::ps2_min(a, b));
+                        assert_eq!((vu.vf[3][i], vu.vf[4][i]), want, "{a:08x} {b:08x}");
+                    }
+                }
+            }
+        }
+        assert!(jit.stats().blocks_compiled > 0);
     }
 
     #[test]
@@ -6174,5 +6704,160 @@ mod tests {
         assert_eq!(vu_j.vi[3], vu_i.vi[3]);
         assert_eq!(vu_j.vi[4], vu_i.vi[4]);
         assert_eq!(jit.stats().interp_cycles, 0);
+    }
+
+    /// Random programs with a hazard in most pairs do what the interpreter does, and take its
+    /// time: always as one block without FDIV, and else within 4 cycles.
+    #[test]
+    fn mac_flags_of_random_programs_match_the_interpreter() {
+        let mut seed = 0x1234_5679u32;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) % n
+        };
+        let mut read = 0;
+        for case in 0..3000u32 {
+            let mut vu_i = Vu::new(Unit::Vu1);
+            vu_i.vf[1] = [f(-2.0), f(0.0), f(3.0), 0x8000_0001];
+            vu_i.vf[2] = [f(1.0), f(-0.0), f(-3.0), f(4.0)];
+            vu_i.vf[3] = [f(2.0), f(-4.0), f(3.0), f(-4.0)];
+            vu_i.vf[4] = [0x0000_0001, f(5.0), f(-1.0), f(0.0)];
+            vu_i.vi[1] = 3;
+            vu_i.vi[2] = 0xFF;
+            let nop = enc_u_nop(UpperCtrl::default());
+            let count = 6 + rnd(26) as usize;
+            for idx in 0..count {
+                // The sources are never written, so that no pair waits for an FMAC.
+                let (d, ft, fs) = (1 + rnd(15), 1 + rnd(4), 1 + rnd(4));
+                let s1 = d << 21 | ft << 16 | fs << 11 | (10 + rnd(5)) << 6;
+                let mut u = match rnd(5) {
+                    0 => s1 | 0x28, // ADD
+                    1 => s1 | 0x2C, // SUB
+                    2 => s1 | 0x2A, // MUL
+                    _ => nop,
+                };
+                let to = 5 + rnd(10);
+                let l = match rnd(if case % 3 == 0 { 12 } else { 9 }) {
+                    0 => 0x1A << 25 | to << 16 | 2 << 11,              // FMAND
+                    1 => 0x1B << 25 | to << 16 | to << 11,             // FMOR
+                    2 if idx + 4 < count => 0x20 << 25 | (1 + rnd(2)), // B
+                    9 => 0x40 << 25 | 3 << 16 | 1 << 11 | 0x3BC,       // DIV
+                    10 => 0x40 << 25 | 0x3BF,                          // WAITQ
+                    _ => 0x8000_033C,
+                };
+                if idx + 1 == count {
+                    u |= 1 << 30;
+                }
+                vu_i.write_micro_pair(idx, u, l);
+            }
+            if case % 2 != 0 {
+                // IADDI vi1, vi1, -1; two pairs on, IBNE vi1, vi0, and a delay slot.
+                let at = 2 + rnd(count as u32 - 5) as usize;
+                let back = -(at as i32 + 1);
+                let l_dec = 0x40u32 << 25 | 1 << 16 | 1 << 11 | 0x1F << 6 | 0x32;
+                vu_i.write_micro_pair(at - 2, nop, l_dec);
+                vu_i.write_micro_pair(at - 1, nop, 0x8000_033C);
+                vu_i.write_micro_pair(at, nop, 0x29 << 25 | 1 << 11 | back as u32 & 0x7FF);
+                vu_i.write_micro_pair(at + 1, nop, 0x8000_033C);
+            }
+            vu_i.start_micro(0);
+            let start = vu_i.clone();
+            vu_i.catch_up(2000);
+            for slice in [2000, 1 + u64::from(rnd(23))] {
+                let mut vu_j = start.clone();
+                let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+                let mut to = 0;
+                while to < 2000 {
+                    to += slice;
+                    jit.catch_up(&mut vu_j, to.min(2000));
+                }
+                assert_eq!(vu_j.running, vu_i.running, "case {case}, slice {slice}");
+                assert_eq!((vu_j.vf, vu_j.vi), (vu_i.vf, vu_i.vi), "case {case}, slice {slice}");
+            }
+            read += usize::from(vu_i.vi[5..15].iter().any(|&v| v != 0));
+        }
+        assert!(read > 1500, "only {read} programs read a flag");
+    }
+
+    #[test]
+    fn stalls_for_fmac_results_match_the_interpreter() {
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) % n
+        };
+        let mut inexact = 0;
+        for case in 0..2000u32 {
+            let mut vu_i = Vu::new(Unit::Vu1);
+            vu_i.vf[1..8].fill([f(1.5), f(2.0), f(3.0), f(0.5)]);
+            vu_i.vi[1] = 3;
+            let count = 6 + rnd(18) as usize;
+            for idx in 0..count {
+                let vf = |x: u32| x + 1;
+                let (d, ft, fs, fd) = (1 + rnd(15), vf(rnd(5)), vf(rnd(5)), vf(rnd(5)));
+                let s1 = d << 21 | ft << 16 | fs << 11 | fd << 6;
+                let nop = enc_u_nop(UpperCtrl::default());
+                let mut u = match rnd(6) {
+                    0 => s1 | 0x28,                               // ADD
+                    1 => s1 | 0x2C,                               // SUB
+                    2 => s1 | 0x2B,                               // MAX
+                    3 => 0xE << 21 | ft << 16 | fs << 11 | 0x1FF, // CLIP
+                    _ => nop,
+                };
+                let l = match rnd(9) {
+                    0 => 0x40 << 25 | d << 21 | ft << 16 | fs << 11 | 0x33C, // MOVE
+                    1 => 0x40 << 25 | d << 21 | ft << 16 | fs << 11 | 0x33D, // MR32
+                    2 if case % 2 == 0 => 0x40 << 25 | ft << 16 | fs << 11 | 0x3BC, // DIV
+                    3 if case % 2 == 0 => 0x40 << 25 | 0x3BF,                // WAITQ
+                    4 => d << 21 | ft << 16 | 7,                             // LQ
+                    5 => 0x01 << 25 | d << 21 | fs << 11 | 9,                // SQ
+                    _ => 0x8000_033C,
+                };
+                if idx + 1 == count {
+                    u |= 1 << 30;
+                }
+                vu_i.write_micro_pair(idx, u, l);
+            }
+            // A loop: IADDI vi1, vi1, -1; two pairs on, IBNE vi1, vi0.
+            let l_dec = 0x40u32 << 25 | 1 << 16 | 1 << 11 | 0x1F << 6 | 0x32;
+            let looped = case % 3 != 0;
+            if looped {
+                let at = 2 + rnd(count as u32 - 5) as usize;
+                let back = -(1 + at as i32 + 1);
+                let nop = enc_u_nop(UpperCtrl::default());
+                vu_i.write_micro_pair(at - 2, nop, l_dec);
+                vu_i.write_micro_pair(at, nop, 0x29 << 25 | 1 << 11 | (back + 1) as u32 & 0x7FF);
+            }
+            vu_i.start_micro(0);
+            let start = vu_i.clone();
+            while vu_i.running {
+                vu_i.step_one_cycle();
+            }
+            for slice in [400, 1 + u64::from(rnd(23))] {
+                let mut vu_j = start.clone();
+                let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+                let mut to = 0;
+                while vu_j.running && to < 4000 {
+                    to += slice;
+                    jit.catch_up_until_cop2_ready_ex(&mut vu_j, to, false);
+                }
+                assert_eq!((vu_j.vf, vu_j.vi), (vu_i.vf, vu_i.vi), "case {case}");
+                assert_eq!(vu_j.data, vu_i.data, "case {case}");
+                let off = vu_j.at.abs_diff(vu_i.at);
+                assert!(off <= 4, "case {case}, slice {slice}: {} not {}", vu_j.at, vu_i.at);
+                if off != 0 {
+                    inexact += 1;
+                    let one_block = !looped && slice == 400;
+                    assert!(!one_block || case % 2 == 0, "case {case} has no DIV or WAITQ");
+                }
+            }
+        }
+        // A stall across blocks comes before the next three pairs, not between them, and one
+        // after two waits for FDIV counts from the last.
+        assert!(inexact <= 130, "{inexact} of 4000 runs take another time");
     }
 }

@@ -70,6 +70,11 @@ carry `I` (load lower word into `I`), `E` (end microprogram after one delay slot
 | EFU (VU1 only) | `ESADD` 11; `ERCPR`/`ESQRT`/`ESUM` 12; `ELENG`/`ERSADD`/`ERSQRT` 18; `ERLENG` 24; `ESIN` 29; `EEXP` 44; `EATAN*` 54; writeback is not hazard-checked (stall is 1 cycle shorter than FDIV); `WAITP` stalls | ps2tek, "EFU Pipeline" |
 | `XGKICK` (VU1 only) | Streams GIF packets to PATH1 concurrently; a second `XGKICK` in flight causes the instruction after the second `XGKICK` to stall until the first PATH1 transfer finishes | ps2tek, "XGKICK Pipeline", "GIFtags" |
 
+On x86-64 the recompiler works out the FMAC stalls when it compiles a block: a stalled cycle is an empty
+slot of the block. Results still on their way at the end of a block delay the next one as a whole, by what
+its first three pairs need, so a program in several blocks can end up to a few cycles off. After `JR` and
+`JALR` with a target from a register, and in AArch64's recompiler, there are no such stalls.
+
 ### How VU0, VU1, VIF and GIF talk
 
 - The EE accesses VU0/VU1 code and data memories as bus devices (`VuCodeBus`, `VuDataBus`), catching the

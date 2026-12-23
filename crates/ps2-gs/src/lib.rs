@@ -35,7 +35,7 @@ pub use vram::VRAM_LEN;
 use forge_state::{StateIo, state_struct};
 use ps2_types::Cycle;
 use ps2_types::bus::{Cost, Device};
-use ps2_types::gif::GsInput;
+use ps2_types::gif::{GsInput, VertexLayout, VertexTexture};
 use ps2_types::irq::{EeIrq, IopIrq, Lines};
 use ps2_types::sched::Timed;
 use raster::{DrawEnv, draw_primitive};
@@ -328,6 +328,31 @@ fn prim_exceeds_guard_band(prim_type: PrimType, vertices: &[Vertex; 3], count: u
     (max_x - min_x) >= MAX_PRIM_SPAN_12_4 || (max_y - min_y) >= MAX_PRIM_SPAN_12_4
 }
 
+/// What the vertices of a strip have in common, found without a branch for each.
+struct Common {
+    /// Has a bit above the lowest 15 if a vertex is so far out that a triangle could be too
+    /// large to draw.
+    far: u32,
+    max_y: i32,
+    /// Negative if an alpha is outside `alphas`.
+    alpha: i32,
+    alphas: (i32, i32),
+}
+
+impl Common {
+    fn new((min, max): (u8, u8)) -> Self {
+        Self { far: 0, max_y: i32::MIN, alpha: 0, alphas: (i32::from(min), i32::from(max)) }
+    }
+
+    #[inline(always)]
+    fn add(&mut self, x: i32, y: i32, a: u32) {
+        const HALF: i32 = MAX_PRIM_SPAN_12_4 / 2;
+        self.far |= (x + HALF) as u32 | (y + HALF) as u32;
+        self.max_y = self.max_y.max(y);
+        self.alpha |= (a as i32 - self.alphas.0) | (self.alphas.1 - a as i32);
+    }
+}
+
 impl Gs {
     /// Creates a new GS with its 4 MB VRAM allocated once at power-on.
     ///
@@ -448,7 +473,7 @@ impl Gs {
             self.vram_cpu_dirty = false;
             self.backend.dirty_pages = [0; 8];
             self.backend.transfer_marked = false;
-            if let Some(backend) = self.backend.backend.as_deref_mut() {
+            if let Some(backend) = self.backend.get() {
                 backend.on_load_state(&self.vram, &self.clut);
             }
         }
@@ -459,8 +484,7 @@ impl Gs {
     #[must_use]
     pub fn complete_vram(&mut self) -> Vec<u8> {
         self.flush_dirty_vram_to_backend();
-        let complete =
-            self.backend.backend.as_deref_mut().and_then(|b| b.snapshot_vram(&self.vram));
+        let complete = self.backend.get().and_then(|b| b.snapshot_vram(&self.vram));
         complete.unwrap_or_else(|| self.vram.clone())
     }
 
@@ -468,7 +492,7 @@ impl Gs {
     /// memory that was there, or `None` when that is complete already.
     fn swap_in_complete_vram(&mut self) -> Option<Vec<u8>> {
         self.flush_dirty_vram_to_backend();
-        let complete = self.backend.backend.as_deref_mut()?.snapshot_vram(&self.vram)?;
+        let complete = self.backend.get()?.snapshot_vram(&self.vram)?;
         Some(std::mem::replace(&mut self.vram, complete))
     }
 
@@ -490,7 +514,7 @@ impl Gs {
             cached_attrs: DrawAttrs::decode(0, 0, 1),
             ..Self::default()
         };
-        if let Some(b) = backend.backend.as_deref_mut() {
+        if let Some(b) = backend.get() {
             b.on_load_state(&self.vram, &self.clut);
         }
         backend.dirty_pages = [0; 8];
@@ -507,7 +531,7 @@ impl Gs {
             b.on_load_state(&self.vram, &self.clut);
         }
         self.vram_cpu_dirty = false;
-        self.backend = backend::BackendSlot { backend, ..backend::BackendSlot::default() };
+        self.backend = backend::BackendSlot::new(backend);
     }
 
     /// Detaches and returns any attached hardware rendering backend without
@@ -515,18 +539,18 @@ impl Gs {
     pub fn take_backend(&mut self) -> Option<Box<dyn GsBackend>> {
         self.backend.dirty_pages = [0; 8];
         self.backend.transfer_marked = false;
-        self.backend.backend.take()
+        self.backend.take()
     }
 
     /// Returns a mutable reference to the attached hardware backend, if any.
     pub fn backend_mut(&mut self) -> Option<&mut dyn GsBackend> {
-        self.backend.backend.as_deref_mut()
+        self.backend.get()
     }
 
     /// Returns `true` when a hardware rendering backend is attached.
     #[must_use]
     pub fn has_backend(&self) -> bool {
-        self.backend.backend.is_some()
+        self.backend.is_some()
     }
 
     #[inline]
@@ -548,7 +572,7 @@ impl Gs {
         for (dst, src) in self.backend.clut_dirty_pages.iter_mut().zip(mask) {
             *dst |= src;
         }
-        if self.backend.backend.is_some() {
+        if self.backend.is_some() {
             for (dst, src) in self.backend.dirty_pages.iter_mut().zip(mask) {
                 *dst |= src;
             }
@@ -562,7 +586,7 @@ impl Gs {
             return;
         }
         let dirty_pages = self.backend.dirty_pages;
-        if let Some(b) = self.backend.backend.as_deref_mut() {
+        if let Some(b) = self.backend.get() {
             b.on_vram_write(&self.vram, dirty_pages);
         }
         self.backend.dirty_pages = [0; 8];
@@ -757,14 +781,19 @@ impl Gs {
     /// Vertex Attributes").
     #[inline]
     fn vertex_kick(&mut self, value: u64, has_fog_24z: bool, drawing_kick: bool) {
-        let attrs = self.cached_attrs;
-        let (ofx, ofy) = self.contexts[attrs.context].xyoffset();
+        self.kick(self.vertex(value, has_fog_24z), drawing_kick);
+    }
+
+    /// The vertex that a kick with `value` makes of the registers.
+    #[inline]
+    fn vertex(&self, value: u64, has_fog_24z: bool) -> Vertex {
+        let (ofx, ofy) = self.contexts[self.cached_attrs.context].xyoffset();
         let raw_x = (value & 0xFFFF) as i32;
         let raw_y = ((value >> 16) & 0xFFFF) as i32;
         let z =
             if has_fog_24z { ((value >> 32) & 0x00FF_FFFF) as u32 } else { (value >> 32) as u32 };
 
-        let vtx = Vertex {
+        Vertex {
             sx: raw_x - ofx,
             sy: raw_y - ofy,
             z,
@@ -778,7 +807,185 @@ impl Gs {
             q_bits: (self.rgbaq >> 32) as u32,
             u: (self.uv & 0x3FFF) as u16,
             v: ((self.uv >> 16) & 0x3FFF) as u16,
+        }
+    }
+
+    /// Writes a vertex's texture coordinates, color and fog to the registers, and returns its
+    /// position and whether it draws.
+    #[inline]
+    fn write_vertex_registers(
+        &mut self,
+        layout: VertexLayout,
+        vertex: &[u8],
+        q: &mut u32,
+    ) -> (u64, bool) {
+        let regs = layout.registers(vertex, q);
+        if let Some(st) = regs.st {
+            self.st = st & 0xFFFF_FF00_FFFF_FF00;
+        }
+        self.uv = regs.uv.unwrap_or(self.uv);
+        self.rgbaq = regs.rgbaq;
+        if layout.fog {
+            self.fog = (regs.xyz >> 56) as u8;
+        }
+        (regs.xyz, regs.draws)
+    }
+
+    /// Whether the next triangles of a strip are drawn like the ones in the open lane.
+    fn strip_lane_is_open(&self) -> bool {
+        !self.vram_cpu_dirty
+            && self.vtx_count <= 2
+            && self.backend.lane.as_deref().is_some_and(|lane| {
+                lane.gouraud
+                    && lane.state_gen == self.backend.draw_state_gen
+                    && lane.clut_gen == self.clut.generation.0
+            })
+    }
+
+    /// Adds at least three vertices of a triangle strip to the open lane, and leaves the
+    /// registers and the vertex queue as kicking them one by one does. Does nothing and
+    /// returns `false` when one of them may not be drawn with the lane's triangles.
+    fn add_strip(&mut self, layout: VertexLayout, vertices: &[u8], q: u32) -> bool {
+        use VertexTexture::{None, Stq, Uv};
+        match (layout.qwords, layout.texture, layout.fog) {
+            (3, Stq, true) => self.add_strip_of::<48>(layout, vertices, q),
+            (3, Stq, false) => self.add_strip_of::<48>(layout, vertices, q),
+            (3, Uv, _) => self.add_strip_of::<48>(layout, vertices, q),
+            (5, Stq, _) => self.add_strip_of::<80>(layout, vertices, q),
+            (2, None, _) => self.add_strip_of::<32>(layout, vertices, q),
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn add_strip_of<const BYTES: usize>(
+        &mut self,
+        layout: VertexLayout,
+        vertices: &[u8],
+        q: u32,
+    ) -> bool {
+        let vertices = vertices.as_chunks::<BYTES>().0;
+        let [.., before_last, last] = vertices else { return false };
+        let (offset_x, offset_y) = self.contexts[self.cached_attrs.context].xyoffset();
+        let queued = usize::from(self.vtx_count);
+        let Some(lane) = self.backend.lane.as_deref_mut() else { return false };
+        let format = lane.format;
+        let old_len = lane.vertices.len();
+
+        // What the vertices do not bring comes from the registers.
+        let fog = u32::from(self.fog) << 24;
+        let uv = (self.uv & 0x3FFF) as u32 | (((self.uv >> 16) & 0x3FFF) as u32) << 16;
+        let (s, t) = (self.st as u32, (self.st >> 32) as u32);
+
+        let mut queue_at = [0u32; 2];
+        let mut common = Common::new(lane.alphas);
+        for k in 0..queued {
+            queue_at[k] = lane.place(&self.vtx_queue[k], self.backend.vertex_ids[k]);
+            let v = &self.vtx_queue[k];
+            common.add(v.sx, v.sy, u32::from(v.a));
+        }
+        let first = (lane.vertices.len() / backend::HW_VERTEX_WORDS) as u32;
+        let start = lane.vertices.len();
+        lane.vertices.resize(start + vertices.len() * backend::HW_VERTEX_WORDS, 0);
+        let out = lane.vertices[start..].as_chunks_mut::<{ backend::HW_VERTEX_WORDS }>().0;
+        let mut skipped = 0usize;
+        for (vertex, out) in vertices.iter().zip(out) {
+            let qwords = vertex.as_chunks::<16>().0;
+            let read = |at: usize| {
+                let q = qwords[at].as_chunks::<4>().0;
+                [0, 1, 2, 3].map(|i| u32::from_le_bytes(q[i]))
+            };
+            let [x, y, z, w] = read(layout.qwords - 1);
+            let (z, fog) =
+                if layout.fog { ((z >> 4) & 0xFF_FFFF, (w << 20) & 0xFF00_0000) } else { (z, fog) };
+            let [r, g, b, a] = read(layout.rgba_at).map(|c| c & 0xFF);
+            let rgba = r | (g << 8) | (b << 16) | (a << 24);
+            let (s, t, q, uv) = match layout.texture {
+                VertexTexture::Stq => {
+                    let [s, t, q, _] = read(layout.texture_at);
+                    (s & 0xFFFF_FF00, t & 0xFFFF_FF00, q, uv)
+                }
+                VertexTexture::Uv => {
+                    let [u, v, ..] = read(layout.texture_at);
+                    (s, t, q, (u & 0x3FFF) | ((v & 0x3FFF) << 16))
+                }
+                VertexTexture::None => (s, t, q, uv),
+            };
+            let (sx, sy) = ((x & 0xFFFF) as i32 - offset_x, (y & 0xFFFF) as i32 - offset_y);
+            common.add(sx, sy, a);
+            skipped += usize::from(w & 0x8000 != 0);
+            *out = [
+                (sx as u32 & 0x00FF_FFFF) | fog,
+                sy as u32,
+                z,
+                rgba,
+                if format.use_uv { uv } else { s },
+                t,
+                q,
+                format.word,
+            ];
+        }
+        if common.alpha < 0 {
+            lane.vertices.truncate(old_len);
+            return false;
+        }
+
+        // The first vertices only draw with those in the queue.
+        let count = vertices.len();
+        let draws = |i: usize| {
+            let w = vertices[i].as_chunks::<16>().0[layout.qwords - 1];
+            u16::from_le_bytes([w[12], w[13]]) & 0x8000 == 0
         };
+        let new = |i: usize| first + i as u32;
+        let ends = [
+            (queued == 2).then_some([queue_at[0], queue_at[1], new(0)]),
+            match queued {
+                2 => Some([queue_at[1], new(0), new(1)]),
+                1 => Some([queue_at[0], new(0), new(1)]),
+                _ => Option::None,
+            },
+        ];
+        let idle = (0..2 - queued).filter(|&i| !draws(i)).count();
+        if common.far < MAX_PRIM_SPAN_12_4 as u32 && skipped == idle {
+            for triangle in ends.into_iter().flatten() {
+                lane.indices.extend_from_slice(&triangle);
+            }
+            let start = lane.indices.len();
+            lane.indices.resize(start + 3 * (count - 2), 0);
+            for (i, out) in lane.indices[start..].as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let at = first + i as u32;
+                *out = [at, at + 1, at + 2];
+            }
+            lane.max_sy = lane.max_sy.max(common.max_y);
+        } else {
+            let later = (2..count).map(|i| Some([new(i - 2), new(i - 1), new(i)]));
+            for (i, triangle) in ends.into_iter().chain(later).enumerate() {
+                if let Some(triangle) = triangle
+                    && draws(i)
+                {
+                    lane.add_if_drawable(triangle);
+                }
+            }
+        }
+        let id = self.backend.next_vertex_id;
+        self.backend.next_vertex_id = id + 2;
+        self.backend.vertex_ids = [id, id + 1, id + 1];
+        lane.last = ([u64::MAX, id, id + 1], [0, new(count - 2), new(count - 1)]);
+
+        let mut q = q;
+        let xyz = self.write_vertex_registers(layout, before_last, &mut q).0;
+        self.vtx_queue[0] = self.vertex(xyz, layout.fog);
+        let xyz = self.write_vertex_registers(layout, last, &mut q).0;
+        self.vtx_queue[1] = self.vertex(xyz, layout.fog);
+        self.vtx_queue[2] = self.vtx_queue[1];
+        self.vtx_count = 2;
+        true
+    }
+
+    /// Queues a vertex and draws the primitive that it completes.
+    #[inline]
+    fn kick(&mut self, vtx: Vertex, drawing_kick: bool) {
+        let attrs = self.cached_attrs;
 
         let id = self.backend.next_vertex_id;
         self.backend.next_vertex_id = id + 1;
@@ -911,9 +1118,9 @@ impl Gs {
         out_rgba: &mut Vec<u8>,
         pipelined: bool,
     ) -> (u32, u32) {
-        if self.backend.backend.is_some() {
+        if self.backend.is_some() {
             let (circuit, interlaced_frame, odd_field) = self.prepare_display_backend();
-            if let Some(b) = self.backend.backend.as_deref_mut() {
+            if let Some(b) = self.backend.get() {
                 let res = if pipelined {
                     b.render_display_pipelined(
                         &self.vram,
@@ -946,22 +1153,24 @@ impl Gs {
         }
         if !self.vram_cpu_dirty
             && count == 3
-            && let Some(backend) = self.backend.backend.as_deref_mut()
-            && backend.on_draw_tri_fast(
-                self.backend.draw_state_gen,
-                self.clut.generation.0,
-                &self.vtx_queue,
-                &self.backend.vertex_ids,
-            )
+            && let Some(lane) = self.backend.lane.as_deref_mut()
         {
-            return;
+            let (state_gen, clut_gen) = (self.backend.draw_state_gen, self.clut.generation.0);
+            let (vertices, ids) = (&self.vtx_queue, &self.backend.vertex_ids);
+            if lane.push_next_of_strip(state_gen, clut_gen, vertices, ids) {
+                return;
+            }
+            if lane.takes(state_gen, clut_gen, vertices) {
+                lane.push(vertices, ids);
+                return;
+            }
         }
         self.kick_draw_slow(attrs, count);
     }
 
     #[inline(never)]
     fn kick_draw_slow(&mut self, attrs: DrawAttrs, count: u8) {
-        if self.backend.backend.is_some() {
+        if self.backend.is_some() {
             let state_gen = self.backend.draw_state_gen;
             self.flush_dirty_vram_to_backend();
             let prim = GsDrawPrim {
@@ -977,9 +1186,10 @@ impl Gs {
                 vertex_ids: self.backend.vertex_ids,
                 state_gen,
             };
-            if let Some(backend) = self.backend.backend.as_deref_mut()
+            if let Some(backend) = self.backend.get()
                 && backend.on_draw(&prim, &self.vram, &self.clut)
             {
+                self.backend.lane = if count == 3 { backend.open_triangles() } else { None };
                 return;
             }
         }
@@ -1072,25 +1282,26 @@ impl Gs {
 }
 
 impl GsInput for Gs {
-    #[inline]
-    fn kick_packed_vertex(
-        &mut self,
-        st: u64,
-        rgbaq: u64,
-        xyz_val: u64,
-        has_fog_24z: bool,
-        drawing_kick: bool,
-        now: Cycle,
-    ) {
+    fn kick_vertices(&mut self, layout: VertexLayout, vertices: &[u8], mut q: u32, now: Cycle) {
         if now > self.at {
             self.catch_up(now);
         }
-        self.st = st & 0xFFFF_FF00_FFFF_FF00;
-        self.rgbaq = rgbaq;
-        if has_fog_24z {
-            self.fog = ((xyz_val >> 56) & 0xFF) as u8;
+        let stride = layout.qwords * 16;
+        let mut rest = vertices;
+        let mut as_strip = self.cached_attrs.prim_type == PrimType::TriangleStrip;
+        while rest.len() >= stride {
+            if as_strip && rest.len() >= 3 * stride && self.strip_lane_is_open() {
+                if self.add_strip(layout, rest, q) {
+                    return;
+                }
+                as_strip = false;
+            }
+            let (vertex, after) = rest.split_at(stride);
+            let draws = self.write_vertex_registers(layout, vertex, &mut q);
+            let vtx = self.vertex(draws.0, layout.fog);
+            self.kick(vtx, draws.1);
+            rest = after;
         }
-        self.vertex_kick(xyz_val, has_fog_24z, drawing_kick);
     }
 
     fn write_reg(&mut self, addr: u8, value: u64, now: Cycle) {
@@ -1320,7 +1531,7 @@ impl GsInput for Gs {
             }
             reg::TRXDIR => {
                 let dir = (value & 0x3) as u8;
-                if dir == 1 && self.backend.backend.is_some() {
+                if dir == 1 && self.backend.is_some() {
                     self.flush_dirty_vram_to_backend();
                     let sbp = (self.transfer.bitbltbuf & 0x3FFF) as u32;
                     let sbw = (((self.transfer.bitbltbuf >> 16) & 0x3F) as u32).max(1);
@@ -1329,7 +1540,7 @@ impl GsInput for Gs {
                     let sy = ((self.transfer.trxpos >> 16) & 0x7FF) as u32;
                     let w = (self.transfer.trxreg & 0xFFF) as u32;
                     let h = ((self.transfer.trxreg >> 32) & 0xFFF) as u32;
-                    if let Some(backend) = self.backend.backend.as_deref_mut() {
+                    if let Some(backend) = self.backend.get() {
                         backend.on_local_to_host_readback(
                             &mut self.vram,
                             sbp,
@@ -1551,6 +1762,10 @@ impl Device for Gs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{
+        GsBackend, GsDrawPrim, GsRenderConfig, HwVertex, TriangleLane, VertexFormat,
+    };
+    use crate::crtc::DisplayCircuit;
     use crate::vram::{Psm, read_fb_rgba32, read_pixel_raw, write_pixel_raw};
     use ps2_types::sched::lazy_matches_stepped;
 
@@ -1599,6 +1814,181 @@ mod tests {
         // Depth test enabled, ALWAYS pass (bit 16=1, bits 17..=18=1).
         gs.write_reg(reg::TEST_1, (1 << 16) | (1 << 17), 0);
         gs
+    }
+
+    /// Records what [`Gs`] draws: each triangle's three vertices as the GPU gets them.
+    #[derive(Default)]
+    struct Recorder {
+        lane: TriangleLane,
+        triangles: Vec<[HwVertex; 3]>,
+        max_sy: i32,
+        lent: usize,
+    }
+
+    impl GsBackend for Recorder {
+        fn set_config(&mut self, _: GsRenderConfig) {}
+        fn config(&self) -> GsRenderConfig {
+            GsRenderConfig::default()
+        }
+        fn on_vram_write(&mut self, _: &[u8], _: [u64; 8]) {}
+        fn on_draw(&mut self, prim: &GsDrawPrim, _: &[u8], clut: &ClutCache) -> bool {
+            // Alpha above 80h may not join the others, as in some blend equations.
+            let high = prim.vertices.iter().any(|v| v.a > 0x80);
+            self.lane = TriangleLane {
+                max_sy: self.max_sy,
+                state_gen: prim.state_gen,
+                clut_gen: clut.generation.0,
+                format: VertexFormat {
+                    word: prim.ctx.scissor as u32 & 0xFF,
+                    use_uv: prim.attrs.use_uv,
+                },
+                gouraud: prim.attrs.gouraud,
+                alphas: if high { (0, 255) } else { (0, 0x80) },
+                last: ([u64::MAX; 3], [0; 3]),
+                ..TriangleLane::default()
+            };
+            self.lane.push(&prim.vertices, &prim.vertex_ids);
+            true
+        }
+        fn open_triangles(&mut self) -> Option<Box<TriangleLane>> {
+            Some(Box::new(std::mem::take(&mut self.lane)))
+        }
+        fn close_triangles(&mut self, lane: &mut TriangleLane) {
+            let vertices = lane.vertices.as_chunks::<{ backend::HW_VERTEX_WORDS }>().0;
+            for triangle in lane.indices.as_chunks::<3>().0 {
+                let triangle = triangle.map(|at| vertices[at as usize]);
+                let alphas = lane.alphas.0..=lane.alphas.1;
+                assert!(triangle.iter().all(|v| alphas.contains(&((v[3] >> 24) as u8))));
+                self.triangles.push(triangle);
+            }
+            self.max_sy = lane.max_sy;
+            self.lent += 1;
+        }
+        fn on_local_to_host_readback(
+            &mut self,
+            _: &mut [u8],
+            _: u32,
+            _: u32,
+            _: vram::Psm,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+        ) {
+        }
+        fn snapshot_vram(&mut self, _: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+        fn on_load_state(&mut self, _: &[u8], _: &ClutCache) {}
+        fn render_display(
+            &mut self,
+            _: &[u8],
+            _: DisplayCircuit,
+            _: bool,
+            _: bool,
+            _: &mut Vec<u8>,
+        ) -> Option<(u32, u32)> {
+            None
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The same register writes without [`GsInput::kick_vertices`] of [`Gs`].
+    struct OneByOne<'a>(&'a mut Gs);
+
+    impl GsInput for OneByOne<'_> {
+        fn write_reg(&mut self, reg: u8, value: u64, now: Cycle) {
+            self.0.write_reg(reg, value, now);
+        }
+        fn write_image(&mut self, _: u64, _: Cycle) {}
+        fn read_image(&mut self, _: Cycle) -> Option<u64> {
+            None
+        }
+    }
+
+    #[test]
+    fn many_vertices_at_once_draw_what_they_draw_one_by_one() {
+        let mut random = 1u64;
+        let mut below = |limit: u32| {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((random >> 33) % u64::from(limit)) as u32
+        };
+        const LISTS: [(u8, u64); 8] = [
+            (3, 0x412),
+            (3, 0x512),
+            (3, 0x413),
+            (3, 0x513),
+            (5, 0x41F2F),
+            (5, 0x51F2F),
+            (2, 0x41),
+            (2, 0x51),
+        ];
+        let (mut drawn, mut lent) = (0, 0);
+        for round in 0..300 {
+            let mut gs = [Gs::new(), Gs::new()];
+            for gs in &mut gs {
+                gs.set_backend(Some(Box::<Recorder>::default()));
+                gs.write_reg(reg::XYOFFSET_1, (1000 << 4) | (900 << 36), 0);
+            }
+            let wide = below(3) == 0;
+            let adc = below(3) * 4;
+            for tag in 0..8 {
+                // Strips mostly, any other primitive at times, smooth or flat, with ST or UV.
+                let kind = if below(4) == 0 { below(7) } else { 4 };
+                let prim = kind | (u32::from(below(8) != 0) << 3) | (1 << 4) | (below(2) << 8);
+                let writes = [
+                    (below(2) == 0).then_some((reg::PRIM, u64::from(prim))),
+                    (below(3) == 0).then_some((reg::SCISSOR_1, u64::from(below(4)))),
+                    (below(4) == 0).then_some((reg::FOG, u64::from(below(256)) << 56)),
+                    (below(4) == 0).then_some((reg::UV, u64::from(below(1 << 30)))),
+                    (below(4) == 0).then_some((reg::ST, u64::from(below(1 << 30)) << 5)),
+                ];
+                let (nregs, regs) = LISTS[below(8) as usize];
+                let layout = VertexLayout::of(nregs, regs).unwrap();
+                let alpha_limit = if below(3) == 0 { 256 } else { 0x81 };
+                let mut data = Vec::new();
+                for _ in 0..below(30) {
+                    for part in 0..layout.qwords {
+                        // Bits that mean nothing are set too.
+                        let mut words = [0; 4].map(|_| below(1 << 31));
+                        if part == layout.rgba_at {
+                            words[3] = (words[3] & !0xFF) | below(alpha_limit);
+                        }
+                        if part == layout.qwords - 1 {
+                            let range = if wide { 0x1_0000 } else { 0x2000 };
+                            let base = if wide { 0 } else { 0x3000 };
+                            words[0] = (words[0] & !0xFFFF) | (base + below(range));
+                            words[1] = (words[1] & !0xFFFF) | (base + below(range));
+                            words[3] &= !0x8000;
+                            if adc != 0 && below(adc) == 0 {
+                                words[3] |= 0x8000;
+                            }
+                        }
+                        data.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+                    }
+                }
+                for (reg, value) in writes.into_iter().flatten() {
+                    gs.iter_mut().for_each(|gs| gs.write_reg(reg, value, 0));
+                }
+                let q = below(1 << 31);
+                gs[0].kick_vertices(layout, &data, q, 0);
+                OneByOne(&mut gs[1]).kick_vertices(layout, &data, q, 0);
+                assert!(gs[0] == gs[1], "round {round}, tag {tag}: registers or vertex queue");
+            }
+            let [a, b] = gs.each_mut().map(|gs| {
+                let recorder = gs.backend_mut().unwrap().as_any_mut();
+                std::mem::take(recorder.downcast_mut::<Recorder>().unwrap())
+            });
+            assert!(a.triangles == b.triangles, "round {round}: triangles");
+            assert_eq!(a.max_sy, b.max_sy, "round {round}");
+            drawn += a.triangles.len();
+            lent += a.lent;
+        }
+        assert!(drawn > 5_000 && lent > 500, "{drawn} {lent}");
     }
 
     #[test]

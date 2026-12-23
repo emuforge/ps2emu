@@ -608,120 +608,9 @@ impl Vu {
 
     fn has_fmac_hazard(&self, upper: UpperOp, lower: LowerOp) -> bool {
         let mut stall = false;
-        let mut check = |reg: u8, mask: u8| {
-            if self.fmac.hazard_stall(reg, mask) > 0 {
-                stall = true;
-            }
-        };
-        match upper {
-            UpperOp::Add { dest, fs, ft, .. }
-            | UpperOp::Sub { dest, fs, ft, .. }
-            | UpperOp::Mul { dest, fs, ft, .. }
-            | UpperOp::Madd { dest, fs, ft, .. }
-            | UpperOp::Msub { dest, fs, ft, .. }
-            | UpperOp::Max { dest, fs, ft, .. }
-            | UpperOp::Mini { dest, fs, ft, .. }
-            | UpperOp::Adda { dest, fs, ft }
-            | UpperOp::Suba { dest, fs, ft }
-            | UpperOp::Mula { dest, fs, ft }
-            | UpperOp::Madda { dest, fs, ft }
-            | UpperOp::Msuba { dest, fs, ft } => {
-                check(fs, dest.0);
-                check(ft, dest.0);
-            }
-            UpperOp::AddBc { dest, fs, ft, bc, .. }
-            | UpperOp::SubBc { dest, fs, ft, bc, .. }
-            | UpperOp::MulBc { dest, fs, ft, bc, .. }
-            | UpperOp::MaddBc { dest, fs, ft, bc, .. }
-            | UpperOp::MsubBc { dest, fs, ft, bc, .. }
-            | UpperOp::MaxBc { dest, fs, ft, bc, .. }
-            | UpperOp::MiniBc { dest, fs, ft, bc, .. }
-            | UpperOp::AddaBc { dest, fs, ft, bc }
-            | UpperOp::SubaBc { dest, fs, ft, bc }
-            | UpperOp::MulaBc { dest, fs, ft, bc }
-            | UpperOp::MaddaBc { dest, fs, ft, bc }
-            | UpperOp::MsubaBc { dest, fs, ft, bc } => {
-                check(fs, dest.0);
-                check(ft, 1 << (3 - bc.index()));
-            }
-            UpperOp::AddI { dest, fs, .. }
-            | UpperOp::AddQ { dest, fs, .. }
-            | UpperOp::SubI { dest, fs, .. }
-            | UpperOp::SubQ { dest, fs, .. }
-            | UpperOp::MulI { dest, fs, .. }
-            | UpperOp::MulQ { dest, fs, .. }
-            | UpperOp::MaddI { dest, fs, .. }
-            | UpperOp::MaddQ { dest, fs, .. }
-            | UpperOp::MsubI { dest, fs, .. }
-            | UpperOp::MsubQ { dest, fs, .. }
-            | UpperOp::MaxI { dest, fs, .. }
-            | UpperOp::MiniI { dest, fs, .. }
-            | UpperOp::AddaI { dest, fs }
-            | UpperOp::AddaQ { dest, fs }
-            | UpperOp::SubaI { dest, fs }
-            | UpperOp::SubaQ { dest, fs }
-            | UpperOp::MulaI { dest, fs }
-            | UpperOp::MulaQ { dest, fs }
-            | UpperOp::MaddaI { dest, fs }
-            | UpperOp::MaddaQ { dest, fs }
-            | UpperOp::MsubaI { dest, fs }
-            | UpperOp::MsubaQ { dest, fs }
-            | UpperOp::Abs { dest, fs, .. }
-            | UpperOp::Itof { dest, fs, .. }
-            | UpperOp::Ftoi { dest, fs, .. } => {
-                check(fs, dest.0);
-            }
-            UpperOp::Opmula { fs, ft } | UpperOp::Opmsub { fs, ft, .. } => {
-                check(fs, FieldMask::XYZ.0);
-                check(ft, FieldMask::XYZ.0);
-            }
-            UpperOp::Clip { fs, ft } => {
-                check(fs, FieldMask::XYZ.0);
-                check(ft, FieldMask::W.0);
-            }
-            UpperOp::Nop => {}
-        }
-
-        match lower {
-            LowerOp::Move { dest, fs, .. }
-            | LowerOp::Sqi { dest, fs, .. }
-            | LowerOp::Sqd { dest, fs, .. }
-            | LowerOp::Sq { dest, fs, .. } => check(fs, dest.0),
-            LowerOp::Mr32 { dest, fs, .. } => {
-                // MR32 reads lane `(i + 1) % 4` for each enabled dest lane `i`.
-                let mut src_mask = 0u8;
-                for lane in 0..4 {
-                    if dest.lane(lane) {
-                        let src = (lane + 1) & 3;
-                        src_mask |= 1 << (3 - src);
-                    }
-                }
-                check(fs, src_mask);
-            }
-            LowerOp::Mtir { fs, fsf, .. }
-            | LowerOp::Rinit { fs, fsf }
-            | LowerOp::Rxor { fs, fsf } => check(fs, 1 << (3 - fsf.index())),
-            LowerOp::Div { fs, fsf, ft, ftf } | LowerOp::Rsqrt { fs, fsf, ft, ftf } => {
-                check(fs, 1 << (3 - fsf.index()));
-                check(ft, 1 << (3 - ftf.index()));
-            }
-            LowerOp::Sqrt { ft, ftf } => check(ft, 1 << (3 - ftf.index())),
-            LowerOp::Efu { op, fs, fsf } => match op {
-                EfuOp::Eatan
-                | EfuOp::Eexp
-                | EfuOp::Ercpr
-                | EfuOp::Ersqrt
-                | EfuOp::Esin
-                | EfuOp::Esqrt => check(fs, 1 << (3 - fsf.index())),
-                EfuOp::EatanXy => check(fs, FieldMask::X.0 | FieldMask::Y.0),
-                EfuOp::EatanXz => check(fs, FieldMask::X.0 | FieldMask::Z.0),
-                EfuOp::Eleng | EfuOp::Erleng | EfuOp::Ersadd | EfuOp::Esadd => {
-                    check(fs, FieldMask::XYZ.0)
-                }
-                EfuOp::Esum => check(fs, FieldMask::XYZW.0),
-            },
-            _ => {}
-        }
+        for_each_fmac_read(upper, lower, |reg, mask| {
+            stall |= self.fmac.hazard_stall(reg, mask) > 0
+        });
         stall
     }
 
@@ -1482,6 +1371,173 @@ impl Vu {
             }
             _ => {}
         }
+    }
+}
+
+/// Calls `check` with each vector register, and its fields as a [`FieldMask`], that the
+/// pair waits for when an earlier pair wrote it ([`FMAC_LATENCY`]).
+pub fn for_each_fmac_read(upper: UpperOp, lower: LowerOp, mut check: impl FnMut(u8, u8)) {
+    match upper {
+        UpperOp::Add { dest, fs, ft, .. }
+        | UpperOp::Sub { dest, fs, ft, .. }
+        | UpperOp::Mul { dest, fs, ft, .. }
+        | UpperOp::Madd { dest, fs, ft, .. }
+        | UpperOp::Msub { dest, fs, ft, .. }
+        | UpperOp::Max { dest, fs, ft, .. }
+        | UpperOp::Mini { dest, fs, ft, .. }
+        | UpperOp::Adda { dest, fs, ft }
+        | UpperOp::Suba { dest, fs, ft }
+        | UpperOp::Mula { dest, fs, ft }
+        | UpperOp::Madda { dest, fs, ft }
+        | UpperOp::Msuba { dest, fs, ft } => {
+            check(fs, dest.0);
+            check(ft, dest.0);
+        }
+        UpperOp::AddBc { dest, fs, ft, bc, .. }
+        | UpperOp::SubBc { dest, fs, ft, bc, .. }
+        | UpperOp::MulBc { dest, fs, ft, bc, .. }
+        | UpperOp::MaddBc { dest, fs, ft, bc, .. }
+        | UpperOp::MsubBc { dest, fs, ft, bc, .. }
+        | UpperOp::MaxBc { dest, fs, ft, bc, .. }
+        | UpperOp::MiniBc { dest, fs, ft, bc, .. }
+        | UpperOp::AddaBc { dest, fs, ft, bc }
+        | UpperOp::SubaBc { dest, fs, ft, bc }
+        | UpperOp::MulaBc { dest, fs, ft, bc }
+        | UpperOp::MaddaBc { dest, fs, ft, bc }
+        | UpperOp::MsubaBc { dest, fs, ft, bc } => {
+            check(fs, dest.0);
+            check(ft, 1 << (3 - bc.index()));
+        }
+        UpperOp::AddI { dest, fs, .. }
+        | UpperOp::AddQ { dest, fs, .. }
+        | UpperOp::SubI { dest, fs, .. }
+        | UpperOp::SubQ { dest, fs, .. }
+        | UpperOp::MulI { dest, fs, .. }
+        | UpperOp::MulQ { dest, fs, .. }
+        | UpperOp::MaddI { dest, fs, .. }
+        | UpperOp::MaddQ { dest, fs, .. }
+        | UpperOp::MsubI { dest, fs, .. }
+        | UpperOp::MsubQ { dest, fs, .. }
+        | UpperOp::MaxI { dest, fs, .. }
+        | UpperOp::MiniI { dest, fs, .. }
+        | UpperOp::AddaI { dest, fs }
+        | UpperOp::AddaQ { dest, fs }
+        | UpperOp::SubaI { dest, fs }
+        | UpperOp::SubaQ { dest, fs }
+        | UpperOp::MulaI { dest, fs }
+        | UpperOp::MulaQ { dest, fs }
+        | UpperOp::MaddaI { dest, fs }
+        | UpperOp::MaddaQ { dest, fs }
+        | UpperOp::MsubaI { dest, fs }
+        | UpperOp::MsubaQ { dest, fs }
+        | UpperOp::Abs { dest, fs, .. }
+        | UpperOp::Itof { dest, fs, .. }
+        | UpperOp::Ftoi { dest, fs, .. } => {
+            check(fs, dest.0);
+        }
+        UpperOp::Opmula { fs, ft } | UpperOp::Opmsub { fs, ft, .. } => {
+            check(fs, FieldMask::XYZ.0);
+            check(ft, FieldMask::XYZ.0);
+        }
+        UpperOp::Clip { fs, ft } => {
+            check(fs, FieldMask::XYZ.0);
+            check(ft, FieldMask::W.0);
+        }
+        UpperOp::Nop => {}
+    }
+
+    match lower {
+        LowerOp::Move { dest, fs, .. }
+        | LowerOp::Sqi { dest, fs, .. }
+        | LowerOp::Sqd { dest, fs, .. }
+        | LowerOp::Sq { dest, fs, .. } => check(fs, dest.0),
+        LowerOp::Mr32 { dest, fs, .. } => {
+            // MR32 reads lane `(i + 1) % 4` for each enabled dest lane `i`.
+            let mut src_mask = 0u8;
+            for lane in 0..4 {
+                if dest.lane(lane) {
+                    let src = (lane + 1) & 3;
+                    src_mask |= 1 << (3 - src);
+                }
+            }
+            check(fs, src_mask);
+        }
+        LowerOp::Mtir { fs, fsf, .. } | LowerOp::Rinit { fs, fsf } | LowerOp::Rxor { fs, fsf } => {
+            check(fs, 1 << (3 - fsf.index()))
+        }
+        LowerOp::Div { fs, fsf, ft, ftf } | LowerOp::Rsqrt { fs, fsf, ft, ftf } => {
+            check(fs, 1 << (3 - fsf.index()));
+            check(ft, 1 << (3 - ftf.index()));
+        }
+        LowerOp::Sqrt { ft, ftf } => check(ft, 1 << (3 - ftf.index())),
+        LowerOp::Efu { op, fs, fsf } => match op {
+            EfuOp::Eatan
+            | EfuOp::Eexp
+            | EfuOp::Ercpr
+            | EfuOp::Ersqrt
+            | EfuOp::Esin
+            | EfuOp::Esqrt => check(fs, 1 << (3 - fsf.index())),
+            EfuOp::EatanXy => check(fs, FieldMask::X.0 | FieldMask::Y.0),
+            EfuOp::EatanXz => check(fs, FieldMask::X.0 | FieldMask::Z.0),
+            EfuOp::Eleng | EfuOp::Erleng | EfuOp::Ersadd | EfuOp::Esadd => {
+                check(fs, FieldMask::XYZ.0)
+            }
+            EfuOp::Esum => check(fs, FieldMask::XYZW.0),
+        },
+        _ => {}
+    }
+}
+
+/// So many cycles after a pair wrote a vector register the first pair that reads it issues.
+pub const FMAC_LATENCY: usize = 4;
+
+/// Calls `write` with each vector register, and its fields as a [`FieldMask`], for which
+/// later pairs may have to wait after this one.
+pub fn for_each_fmac_write(upper: UpperOp, lower: LowerOp, mut write: impl FnMut(u8, u8)) {
+    match upper {
+        UpperOp::Add { dest, fd, .. }
+        | UpperOp::AddBc { dest, fd, .. }
+        | UpperOp::AddI { dest, fd, .. }
+        | UpperOp::AddQ { dest, fd, .. }
+        | UpperOp::Sub { dest, fd, .. }
+        | UpperOp::SubBc { dest, fd, .. }
+        | UpperOp::SubI { dest, fd, .. }
+        | UpperOp::SubQ { dest, fd, .. }
+        | UpperOp::Mul { dest, fd, .. }
+        | UpperOp::MulBc { dest, fd, .. }
+        | UpperOp::MulI { dest, fd, .. }
+        | UpperOp::MulQ { dest, fd, .. }
+        | UpperOp::Madd { dest, fd, .. }
+        | UpperOp::MaddBc { dest, fd, .. }
+        | UpperOp::MaddI { dest, fd, .. }
+        | UpperOp::MaddQ { dest, fd, .. }
+        | UpperOp::Msub { dest, fd, .. }
+        | UpperOp::MsubBc { dest, fd, .. }
+        | UpperOp::MsubI { dest, fd, .. }
+        | UpperOp::MsubQ { dest, fd, .. }
+        | UpperOp::Max { dest, fd, .. }
+        | UpperOp::MaxBc { dest, fd, .. }
+        | UpperOp::MaxI { dest, fd, .. }
+        | UpperOp::Mini { dest, fd, .. }
+        | UpperOp::MiniBc { dest, fd, .. }
+        | UpperOp::MiniI { dest, fd, .. } => write(fd, dest.0),
+        UpperOp::Opmsub { fd, .. } => write(fd, FieldMask::XYZ.0),
+        UpperOp::Abs { dest, ft, .. }
+        | UpperOp::Itof { dest, ft, .. }
+        | UpperOp::Ftoi { dest, ft, .. } => write(ft, dest.0),
+        _ => {}
+    }
+    match lower {
+        LowerOp::Move { dest, ft, .. }
+        | LowerOp::Mr32 { dest, ft, .. }
+        | LowerOp::Lq { dest, ft, .. }
+        | LowerOp::Lqi { dest, ft, .. }
+        | LowerOp::Lqd { dest, ft, .. }
+        | LowerOp::Mfir { dest, ft, .. }
+        | LowerOp::Rnext { dest, ft }
+        | LowerOp::Rget { dest, ft }
+        | LowerOp::Mfp { dest, ft } => write(ft, dest.0),
+        _ => {}
     }
 }
 

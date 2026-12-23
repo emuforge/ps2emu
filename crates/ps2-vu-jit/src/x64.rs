@@ -100,6 +100,8 @@ pub struct Asm {
     buf: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
+    /// Whether this CPU has SSE4.1. Code gives the same results with and without it.
+    pub sse41: bool,
 }
 
 impl Asm {
@@ -109,6 +111,7 @@ impl Asm {
             buf: Vec::with_capacity(4096),
             labels: Vec::with_capacity(64),
             fixups: Vec::with_capacity(64),
+            sse41: std::arch::is_x86_feature_detected!("sse4.1"),
         }
     }
 
@@ -801,6 +804,17 @@ impl Asm {
         self.modrm_reg(dst.lo(), src.lo());
     }
 
+    /// Takes the lanes of `src` whose bits are set in `lanes`. Needs [`Self::sse41`].
+    pub fn blendps_xxi(&mut self, dst: Xmm, src: Xmm, lanes: u8) {
+        self.emit(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0x3A);
+        self.emit(0x0C);
+        self.modrm_reg(dst.lo(), src.lo());
+        self.emit(lanes);
+    }
+
     pub fn shufps_xxi(&mut self, dst: Xmm, src: Xmm, imm8: u8) {
         self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
@@ -815,6 +829,23 @@ impl Asm {
         self.emit(0xC2);
         self.modrm_reg(dst.lo(), src.lo());
         self.emit(0x01); // LT
+    }
+
+    /// Sets the lanes in which the operands are equal.
+    pub fn cmpeqps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xC2);
+        self.modrm_reg(dst.lo(), src.lo());
+        self.emit(0x00);
+    }
+    /// Sets the lanes in which either operand is a NaN.
+    pub fn cmpunordps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xC2);
+        self.modrm_reg(dst.lo(), src.lo());
+        self.emit(0x03);
     }
 
     pub fn movmskps_rx(&mut self, dst: Reg, src: Xmm) {

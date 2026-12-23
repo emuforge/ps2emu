@@ -35,7 +35,6 @@ KNOWN = {
     "compiled": {
         "vu/games/triace.elf": (1, "last place of an FMAC sum, which the recompiler rounds as IEEE does"),
         "vu/lower/efu.elf": (10, EFU),
-        "vu/lower/fdivdelay.elf": (24, "the VU recompiler has no stall for an FMAC result that is not ready"),
     },
     "interpreted": {
         "vu/lower/efu.elf": (10, EFU),

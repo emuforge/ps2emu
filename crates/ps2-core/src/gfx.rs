@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use forge_state::StateIo;
 use ps2_types::Cycle;
 use ps2_types::dma::{Direction, DmaPeer, Qword};
-use ps2_types::gif::{GifPath, GsInput};
+use ps2_types::gif::{GifPath, GsInput, VertexLayout};
 use ps2_types::map::{self, IoBlock, Region};
 use ps2_types::sched::{NEVER, Timed};
 
@@ -244,16 +244,8 @@ impl GsInput for Tap {
     }
 
     #[inline]
-    fn kick_packed_vertex(
-        &mut self,
-        st: u64,
-        rgbaq: u64,
-        xyz_val: u64,
-        has_fog_24z: bool,
-        drawing_kick: bool,
-        now: Cycle,
-    ) {
-        self.gs.kick_packed_vertex(st, rgbaq, xyz_val, has_fog_24z, drawing_kick, now);
+    fn kick_vertices(&mut self, layout: VertexLayout, vertices: &[u8], q: u32, now: Cycle) {
+        self.gs.kick_vertices(layout, vertices, q, now);
     }
 
     #[inline]
@@ -391,57 +383,65 @@ impl Pipe {
         any
     }
 
-    /// Runs an `UNPACK` that keeps the FIFO full over several of [`Self::run_to`]'s
-    /// steps at once, and returns the time it has reached. It stops where one of the
-    /// steps would do more than refill the FIFO.
-    fn long_unpack(&mut self, cur: Cycle, to: Cycle, runs: usize) -> Cycle {
-        const STEP: Cycle = ps2_vif::FULL_FIFO_CYCLES;
-        const FILL: usize = ps2_vif::FULL_FIFO_QWORDS;
-        let mut runs = runs.min(((to - cur) / STEP) as usize);
-        if self.vu_busy() {
-            // The step that reaches this time also runs VU1.
-            let due = (self.vu.at + VU_SLICE).saturating_sub(cur).div_ceil(STEP).max(1);
-            runs = runs.min(due as usize);
+    /// Runs VIF1 commands straight from the DMA data over one or more of
+    /// [`Self::run_to`]'s steps, and returns the end of the last one. The steps after
+    /// the first are those that could only refill the FIFO.
+    fn stream(&mut self, cur: Cycle, to: Cycle) -> Cycle {
+        let one = (cur + ps2_vif::refill_cycles(self.vif.fifo_len)).min(to);
+        if self.vif.at != cur || !self.vif.can_stream() {
+            return one;
         }
-        if runs < 2 || self.vif.at != cur || self.vu.data.len() != 0x4000 {
-            return cur;
-        }
-        // The steps fill the FIFO at `cur + STEP`, `cur + 2 * STEP` and so on, with `FILL`
-        // quadwords each. What they use has to have arrived, and must not end there, as
-        // a tag or the end of the transfer could follow.
-        let mut have = 0;
-        for it in &self.vif_in.items {
-            let Kind::Data(n) = it.kind else { break };
-            if it.at > cur + (have / FILL as u64 + 1) * STEP
-                || (self.gif_in.taken < it.after && !self.gif.arbiter.path3_masked)
-            {
-                break;
-            }
-            have += u64::from(n);
-            if have > (runs * FILL) as u64 {
-                break;
-            }
-        }
-        have = have.min(self.vif_in.bytes().len() as u64 / 16);
-        runs = runs.min(have.saturating_sub(1) as usize / FILL + 1);
-        if runs < 2 {
-            return cur;
-        }
-        let fills = runs as u64 - 1;
-        // PATH3 has to stay as it is.
-        if self.gif.fifo_len > 0 && !self.gif.dir_gs_to_ee {
-            return cur;
+        let Ok(memory) = self.vu.data.as_chunks_mut::<16>().0.try_into() else {
+            return one;
+        };
+
+        // The time from which a step could do something else.
+        let mut until = if self.gif.fifo_len == 0 { to } else { one };
+        if self.vu.running || self.vu.xgkick.active || self.vu.xgkick.out_len > 0 {
+            until = until.min(self.vu.at + VU_SLICE);
         }
         if let Some(it) = self.gif_in.items.front() {
-            let held = self.vif_in.taken + fills * (FILL as u64) < it.after
-                && self.gif.arbiter.active() != Some(GifPath::Path3);
-            if it.at <= cur + fills * STEP && !held {
-                return cur;
+            // VIF1 takes a quadword in four cycles at most.
+            let free = cur + it.after.saturating_sub(self.vif_in.taken) * 4;
+            let mid_packet = self.gif.arbiter.active() == Some(GifPath::Path3);
+            until = until.min(if mid_packet { it.at } else { it.at.max(free) });
+        }
+
+        // What the refills can take has to have arrived by then.
+        let mut have = 0;
+        let whole = self.vif_in.bytes().len() as u64 / 16;
+        let full = usize::from(self.vif.fifo_len) == ps2_vif::VIF1_FIFO_QWORDS;
+        for it in &self.vif_in.items {
+            match it.kind {
+                // It waits until the FIFO is empty.
+                Kind::Tag(_) => break,
+                _ if !full => {
+                    until = until.min(it.at);
+                    break;
+                }
+                Kind::Data(n) if have < whole => {
+                    if self.gif_in.taken < it.after && !self.gif.arbiter.path3_masked {
+                        break;
+                    }
+                    if it.at > cur + (have / 8 + 1) * 32 {
+                        until = until.min(it.at);
+                        break;
+                    }
+                    have += u64::from(n);
+                    if cur + have * 4 > until + 64 {
+                        break;
+                    }
+                }
+                // The refill that takes the last of `have` goes on with this item.
+                Kind::Data(_) | Kind::End => {
+                    until = until.min(cur + (have.saturating_sub(1) / 8 + 1) * 32);
+                    break;
+                }
             }
         }
-        let more = &self.vif_in.bytes()[..fills as usize * FILL * 16];
-        self.vif.run_full_fifo(runs, more, &mut self.vu.data);
-        let mut left = fills as usize * FILL;
+        let until = until.max(one);
+        let more = &self.vif_in.bytes()[..have as usize * 16];
+        let (mut left, step) = self.vif.run_stream(more, until - cur, memory);
         while left > 0
             && let Some(&Item { kind: Kind::Data(n), .. }) = self.vif_in.items.front()
         {
@@ -449,7 +449,7 @@ impl Pipe {
             self.vif_in.take(n);
             left -= n;
         }
-        cur + runs as u64 * STEP
+        step.min(to)
     }
 
     /// The next time after `cur` at which something arrives, or `to`.
@@ -475,24 +475,16 @@ impl Pipe {
             force = false;
             refresh_single_vif_signals(&mut self.vif, &self.vu, &self.gif);
             if self.vif.can_step() {
-                let runs = self.vif.full_fifo_runs();
-                let reached = if runs > 1 { self.long_unpack(cur, to, runs) } else { cur };
-                if reached > cur {
-                    cur = reached;
-                    if self.vu.at + VU_SLICE <= cur {
-                        self.vu_to(cur);
-                    }
-                    continue;
+                let step = self.stream(cur, to);
+                if self.vif.at < step {
+                    catch_up_vif_to_presynced(
+                        &mut self.vif,
+                        &mut self.vu,
+                        &mut self.gif,
+                        &mut self.gs,
+                        step,
+                    );
                 }
-                // The FIFO is refilled at one quadword per bus cycle.
-                let step = (cur + (u64::from(self.vif.fifo_len) * 2).clamp(8, 32)).min(to);
-                catch_up_vif_to_presynced(
-                    &mut self.vif,
-                    &mut self.vu,
-                    &mut self.gif,
-                    &mut self.gs,
-                    step,
-                );
                 cur = step;
                 if self.vu.at + VU_SLICE <= cur {
                     self.vu_to(cur);
@@ -1406,50 +1398,88 @@ mod tests {
         assert_eq!(q.bytes(), [[7; 32], [8; 32]].concat());
     }
 
-    /// A quadword in the FIFO of a paused GIF keeps [`Pipe::long_unpack`] from running
-    /// and changes nothing for VIF1.
+    /// VIF1 commands, some of them sent as DMA tags, and PATH3 data in between, each
+    /// at its own time.
+    fn a_mixed_batch(mut next: impl FnMut(u64) -> u64) -> [Half; 2] {
+        let [mut vif, mut gif] = [Half::default(), Half::default()];
+        let (mut at, mut vif_sent, mut gif_sent) = (0, 0, 0);
+        for _ in 0..60 {
+            at += [0, 9, 40, 700][next(4) as usize];
+            let after = if next(6) == 0 { gif_sent } else { 0 };
+            // STCYCL and an UNPACK in the tag, or both in the data behind two NOPs.
+            let cl = 1 + next(4) as u32;
+            let (nibble, words) = [(0xC, 4), (0x8, 3), (0x4, 2), (0xE, 1)][next(4) as usize];
+            let count = 4 * (1 + next(60) as u32);
+            // The highest address used is 1019: a larger memory would not wrap around.
+            let address = next(60) as u32;
+            let commands = [0x0100_0100 | cl, (0x60 | nibble) << 24 | count << 16 | address];
+            let mut data: Vec<u8> =
+                (0..count * words).flat_map(|_| (next(1 << 32) as u32).to_le_bytes()).collect();
+            if next(2) == 0 {
+                let tag = u64::from(commands[0]) | u64::from(commands[1]) << 32;
+                vif.items.push(Item { at, after, kind: Kind::Tag(tag) });
+                vif_sent += 1;
+            } else {
+                let head = [0, 0, commands[0], commands[1]].map(u32::to_le_bytes);
+                data.splice(0..0, head.into_iter().flatten());
+            }
+            vif_sent += data.len() as u64 / 16;
+            for part in data.chunks(16 * (1 + next(70) as usize)) {
+                Link::push(&mut vif, part, at, after);
+                at += next(3) * part.len() as u64 / 16;
+            }
+            if next(8) == 0 {
+                vif.items.push(Item { at, after: 0, kind: Kind::End });
+            }
+            if next(4) == 0 {
+                // An empty GIF tag with EOP, a packet of its own.
+                let after = if next(2) == 0 { vif_sent } else { 0 };
+                Link::push(&mut gif, &(1u128 << 15).to_le_bytes(), at + next(300), after);
+                gif_sent += 1;
+            }
+        }
+        [vif, gif]
+    }
+
     #[test]
-    fn a_long_unpack_is_the_same_as_its_steps() {
-        let run = |single_steps: bool| {
-            let mut pipe = Pipe::default();
-            pipe.vif.unit = ps2_vif::VifUnit::Vif1;
-            pipe.vu = ps2_vu::Vu::new(ps2_vu::Unit::Vu1);
-            assert_eq!(pipe.vu.data.len(), 0x4000);
-            if single_steps {
-                pipe.write::<4>(0x1000_3000, &widen(8u32.to_le_bytes()), 0);
-                assert!(pipe.gif.is_paused() && pipe.gif.push_path3_fifo(0));
+    fn a_stream_is_the_same_as_its_steps() {
+        for seed in 1..200u64 {
+            let run = |single_steps: bool| {
+                let mut pipe = Pipe::default();
+                pipe.vif.unit = ps2_vif::VifUnit::Vif1;
+                pipe.vu = ps2_vu::Vu::new(ps2_vu::Unit::Vu1);
+                assert_eq!(pipe.vu.data.len(), 0x4000);
+                if single_steps {
+                    // No stream runs into a memory of another size.
+                    pipe.vu.data.resize(0x8000, 0);
+                }
+                let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let mut next = move |below: u64| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (s >> 20) % below
+                };
+                let mut seen = Vec::new();
+                let [mut vif, mut gif] = a_mixed_batch(&mut next);
+                pipe.vif_in.append(&mut vif);
+                pipe.gif_in.append(&mut gif);
+                for to in (0..=80).map(|i| i * 1000) {
+                    pipe.run_to(to);
+                    let [v, g] = [&pipe.vif_in, &pipe.gif_in].map(|q| (q.taken, q.items.len()));
+                    let words =
+                        usize::from(pipe.vif.fifo_len) * 4 + usize::from(pipe.vif.cur_qw_rem);
+                    let vif = (pipe.vif.at, pipe.vif.phase, pipe.vif.num, pipe.vif.code, words);
+                    seen.push((v, g, vif, pipe.vu.data[..0x4000].to_vec()));
+                }
+                seen
+            };
+            let steps = run(true);
+            for (i, (long, step)) in run(false).iter().zip(&steps).enumerate() {
+                assert_eq!((long.0, long.1, long.2), (step.0, step.1, step.2), "{seed}: {i}");
+                assert!(long.3 == step.3, "{seed}: {i}: VU memory");
             }
-            let mut half = Half::default();
-            // STCYCL 1, 1, then V4-32 to address 0 with 256 vectors, and once more.
-            for (block, late) in [(0u32, 0), (1, 700)] {
-                let mut data: Vec<u8> = [0u32, 0, 0x0100_0101, 0x6C00_0000]
-                    .iter()
-                    .chain(&(0..1024).map(|i| i * 7 + block).collect::<Vec<u32>>())
-                    .flat_map(|w| w.to_le_bytes())
-                    .collect();
-                let rest = data.split_off(100 * 16);
-                Link::push(&mut half, &data, 10 + late, 0);
-                // The rest arrives when the FIFO has long run dry.
-                Link::push(&mut half, &rest, 900 + late, 0);
-                half.items.push(Item { at: 1500 + late, after: 0, kind: Kind::End });
-                pipe.vif_in.append(&mut half);
-            }
-            let mut seen = Vec::new();
-            for to in (0..=4096).step_by(512).skip(1) {
-                pipe.run_to(to);
-                let left = (pipe.vif_in.taken, pipe.vif_in.items.len());
-                let mut vif = pipe.vif.clone();
-                vif.signals = ps2_vif::VifSignals::default();
-                seen.push((left, vif, pipe.vu.data.clone()));
-            }
-            seen
-        };
-        let steps = run(true);
-        assert!(steps[7].1.phase == ps2_vif::CmdPhase::Idle && steps[7].0.1 == 0);
-        for (i, (long, step)) in run(false).iter().zip(&steps).enumerate() {
-            assert_eq!(long.0, step.0, "batch {i}");
-            assert_eq!(long.1, step.1, "batch {i}");
-            assert!(long.2 == step.2, "batch {i}: VU memory");
+            assert_eq!(steps[80].0.1, 0, "{seed}");
         }
     }
 }
