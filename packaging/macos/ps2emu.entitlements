@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- What ps2emu.app asks of the system when signed with the hardened runtime:
+     the dynamic recompilers write and execute host code (MAP_JIT via
+     forge-jit-memory in ps2-ee-jit, ps2-vu-jit, and ps2-iop-jit). The ad-hoc
+     signature of a pre-release has no hardened runtime and needs none of this;
+     a notarized release would. -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+</dict>
+</plist>
