@@ -5862,7 +5862,7 @@ mod tests {
         p.subu(reg::T0, reg::SP, reg::S1);
         p.sw(reg::T0, reg::S0, 0x08);
 
-        // 3. Syscall 3Ch (stack=-1, size=0x10000 -> 0x0200_0000), 3Dh (heap=-1 -> 0x01FF_0000), 3Eh
+        // 3. Syscall 3Ch (stack=-1, size=0x10000 -> 0x01FF_ED60), 3Dh (heap=-1 -> 0x01FE_F000), 3Eh
         p.addiu(reg::A1, reg::ZERO, -1);
         p.li32(reg::A2, 0x0001_0000);
         p.addiu(reg::V1, reg::ZERO, 0x3C);
@@ -5982,9 +5982,9 @@ mod tests {
         assert_eq!(rd(&mut m, 0x00), 0x0200_0000); // 7Fh
         assert_eq!(rd(&mut m, 0x04), 0x0200_0000); // -7Fh
         assert_eq!(rd(&mut m, 0x08), 0); // $sp unchanged
-        assert_eq!(rd(&mut m, 0x0C), 0x0200_0000); // 3Ch
-        assert_eq!(rd(&mut m, 0x10), 0x01FF_0000); // 3Dh
-        assert_eq!(rd(&mut m, 0x14), 0x01FF_0000); // 3Eh
+        assert_eq!(rd(&mut m, 0x0C), 0x01FF_ED60); // 3Ch (RDRAM_END - 0x1000 - 0x2A0)
+        assert_eq!(rd(&mut m, 0x10), 0x01FE_F000); // 3Dh (RDRAM_END - 0x1000 - 0x10000)
+        assert_eq!(rd(&mut m, 0x14), 0x01FE_F000); // 3Eh
         assert_eq!(rd(&mut m, 0x18), 1); // 14h first enable
         assert_eq!(rd(&mut m, 0x1C), 0); // 14h already enabled
         assert_eq!(rd(&mut m, 0x20), 1); // 15h disable

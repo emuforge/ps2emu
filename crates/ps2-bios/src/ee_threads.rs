@@ -2364,21 +2364,26 @@ pub fn emit_stage3_handlers(
     a.nop();
 
     // Syscall `3Ch` (`SetupThread($a0=gp, $a1=stack, $a2=stack_size, $a3=args, $t0=root)`).
-    // Updates both `DATA_MAIN_STACK_BASE` and current thread's TCB fields.
+    // Observed at the boundary across all 5 retail games (`SC2`, `THPS3`, `MGS2`,
+    // `GTA III`, `RE4`): when `stack == -1`, reserves the top 4 KB of 32 MB RAM
+    // (`stack_top = RDRAM_END - 0x1000`, `stack_base = stack_top - stack_size`);
+    // otherwise `stack_base = stack`, `stack_top = stack + stack_size`. Always
+    // returns `stack_top - 0x2A0` (reserving the 672-byte initial stack/arg frame).
     a.bind(lbls.sys_3c);
     let stack_explicit = a.new_label();
     let stack_store = a.new_label();
     a.addiu(reg::T1, reg::ZERO, -1);
     a.bne(reg::A1, reg::T1, stack_explicit);
     a.nop();
-    a.li32(reg::V0, EE_MAIN_RAM_SIZE);
-    a.subu(reg::T2, reg::V0, reg::A2); // stack_base = RDRAM_END - stack_size
+    a.li32(reg::V0, EE_MAIN_RAM_SIZE - 0x1000);
+    a.subu(reg::T2, reg::V0, reg::A2); // stack_base = (RDRAM_END - 0x1000) - stack_size
     a.beq(reg::ZERO, reg::ZERO, stack_store);
     a.nop();
     a.bind(stack_explicit);
     a.mov(reg::T2, reg::A1);
     a.addu(reg::V0, reg::A1, reg::A2);
     a.bind(stack_store);
+    a.addiu(reg::V0, reg::V0, -0x02A0); // reserve 0x2A0-byte initial frame
     a.li32(reg::T1, EE_KERNEL_DATA_ADDR);
     a.sw(reg::T2, reg::T1, DATA_MAIN_STACK_BASE);
     a.lw(reg::T3, reg::T1, DATA_CUR_TID);

@@ -1174,13 +1174,16 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.bne(reg::S1, reg::ZERO, rd_loop);
     b.asm.nop();
 
-    // Ensure N_STATUS BUSY has cleared after the final sector drains.
+    // Ensure N_STATUS BUSY has cleared after the final sector drains, then
+    // acknowledge CDVD `I_STAT` (`DATA_READY | CMD_COMPLETE`, W1C `0x03`).
     let rd_wait_end = b.asm.here();
     b.asm.lbu(reg::T1, reg::S5, 0x01);
     b.asm.nop();
     b.asm.andi(reg::T1, reg::T1, 0x80);
     b.asm.bne(reg::T1, reg::ZERO, rd_wait_end);
     b.asm.nop();
+    b.asm.addiu(reg::T1, reg::ZERO, 0x03);
+    b.asm.sb(reg::T1, reg::S5, 0x04);
 
     b.asm.bind(rd_done);
     b.asm.addiu(reg::V0, reg::ZERO, 1);
@@ -2192,6 +2195,8 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, wn_loop);
     b.asm.nop();
     b.asm.bind(wn_done);
+    b.asm.addiu(reg::T1, reg::ZERO, 0x03);
+    b.asm.sb(reg::T1, reg::T0, 0x04); // ack CDVD I_STAT (DATA_READY | CMD_COMPLETE)
     b.asm.mov(reg::A0, reg::S0);
     b.jal_reloc(lbl_fire_cb);
     b.asm.nop();

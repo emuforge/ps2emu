@@ -396,6 +396,7 @@ fn launch_user_elf_in_firmware(
     use ps2_bios::mips::{Assembler, reg};
 
     const TRAMP_ADDR: u32 = 0x01FE_0000;
+    const ARGV_ADDR: u32 = 0x01FE_0080;
     const PATH_ADDR: u32 = 0x01FE_0100;
 
     let image = validate_user_elf(elf_bytes)?;
@@ -448,14 +449,31 @@ fn launch_user_elf_in_firmware(
         }
     }
 
-    // 2. Load the validated user ELF into EE user RAM and invoke `SYSCALL 07h` (`ExecPS2`).
+    // 2. Load the validated user ELF into EE user RAM and invoke `SYSCALL 07h` (`ExecPS2`),
+    // passing `argc = 1, argv = [boot_path, NULL]` when booting a disc image so games
+    // that inspect `argv[0]` (e.g. `cdrom0:\SLUS_...;1`) never dereference NULL.
     let loaded =
         elf::load_into_ram(elf_bytes, &mut machine.bus.ram).map_err(|e| format!("refused: {e}"))?;
+    let mut argc_val = 0u32;
+    let mut argv_val = 0u32;
+    if let Some(path) = boot_path {
+        let mut path_bytes = path.as_bytes().to_vec();
+        path_bytes.push(0);
+        let p_off = PATH_ADDR as usize;
+        let a_off = ARGV_ADDR as usize;
+        if p_off + path_bytes.len() <= machine.bus.ram.len() && a_off + 8 <= machine.bus.ram.len() {
+            machine.bus.ram[p_off..p_off + path_bytes.len()].copy_from_slice(&path_bytes);
+            machine.bus.ram[a_off..a_off + 4].copy_from_slice(&PATH_ADDR.to_le_bytes());
+            machine.bus.ram[a_off + 4..a_off + 8].copy_from_slice(&0u32.to_le_bytes());
+            argc_val = 1;
+            argv_val = ARGV_ADDR;
+        }
+    }
     let mut t = Assembler::new(TRAMP_ADDR);
     t.li32(reg::A0, loaded.entry);
     t.mov(reg::A1, reg::ZERO);
-    t.mov(reg::A2, reg::ZERO);
-    t.mov(reg::A3, reg::ZERO);
+    t.li32(reg::A2, argc_val);
+    t.li32(reg::A3, argv_val);
     t.addiu(reg::V1, reg::ZERO, 0x07);
     t.syscall();
     t.nop();
@@ -1249,9 +1267,10 @@ fn configure_boundary_machine(
         machine.sio2.memcards[0] = MemcardState::standard_8mb();
         machine.sio2.memcard_data[0] = Superblock::format_8mb_image();
     }
-    if has_presses {
-        machine.sio2.pads[0] = Pad::dualshock2();
-    }
+    // Always connect a DualShock 2 in port 0 so both firmware and built-in BIOS
+    // observe an attached controller regardless of whether `--press` is passed.
+    let _ = has_presses;
+    machine.sio2.pads[0] = Pad::dualshock2();
     if use_vulkan {
         let vk = VulkanGsBackend::new(render_config)?;
         machine.gs.set_backend(Some(Box::new(vk)));
@@ -1838,10 +1857,16 @@ pub fn run_boundary_diff(request: BoundaryRequest<'_>) -> Result<String, String>
     if let Some(path) = request.load_fw_state {
         let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         fw_machine.load_all(&bytes)?;
-        // Re-attach the requested disc after loading a reusable pre-launch boot
-        // state so one saved boot state works across multiple game titles.
+        // Re-attach the requested disc, controller, and optional memory card
+        // after loading a reusable pre-launch boot state (since `load_all`
+        // restores the saved `Sio2` pad/memcard slots).
         if let Some(p) = request.disc_path {
             fw_machine.attach_disc(Disc::open(p)?);
+        }
+        fw_machine.sio2.pads[0] = Pad::dualshock2();
+        if request.memcard {
+            fw_machine.sio2.memcards[0] = MemcardState::standard_8mb();
+            fw_machine.sio2.memcard_data[0] = Superblock::format_8mb_image();
         }
         fw_log.boot_milestones.push("loaded pre-launch firmware boot state".into());
     } else {
