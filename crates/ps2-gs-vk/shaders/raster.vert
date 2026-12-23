@@ -9,7 +9,7 @@
 // `STQ` (`s = u*q, t = v*q, q = 1/w`) interpolates linearly in screen space and divides
 // by `q` in the fragment shader, matching PS2 GS perspective-correct texturing exactly.
 
-// Eight words a vertex (`HwVertex` in lib.rs).
+// Eight words a vertex (`HwVertex` in ps2-gs).
 layout(set = 0, binding = 4, std430) readonly buffer VertexBuf {
     uvec4 half_vertex[];
 } vb;

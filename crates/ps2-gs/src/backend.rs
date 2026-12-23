@@ -92,6 +92,150 @@ pub struct GsDrawPrim {
     pub state_gen: u64,
 }
 
+/// One vertex as the GPU decodes it: X (12.4, 24 bits) and fog, Y (12.4), Z, RGBA,
+/// S or 10.4 U and V, T, Q, and [`VertexFormat::word`].
+pub type HwVertex = [u32; HW_VERTEX_WORDS];
+/// Words of one [`HwVertex`].
+pub const HW_VERTEX_WORDS: usize = 8;
+
+/// What is the same in every vertex of a draw.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VertexFormat {
+    /// The last word of each vertex.
+    pub word: u32,
+    /// The texture coordinates are U and V.
+    pub use_uv: bool,
+}
+
+impl VertexFormat {
+    /// The vertex as the GPU decodes it, with the color of `color`.
+    #[inline(always)]
+    #[must_use]
+    pub fn pack(self, v: &Vertex, color: &Vertex) -> HwVertex {
+        [
+            (v.sx as u32 & 0x00FF_FFFF) | (u32::from(v.fog) << 24),
+            v.sy as u32,
+            v.z,
+            u32::from_le_bytes([color.r, color.g, color.b, color.a]),
+            if self.use_uv { u32::from(v.u) | (u32::from(v.v) << 16) } else { v.s_bits },
+            v.t_bits,
+            v.q_bits,
+            self.word,
+        ]
+    }
+}
+
+/// Triangles that are drawn alike, in lists that a [`GsBackend`] lends.
+#[derive(Debug, Default)]
+pub struct TriangleLane {
+    /// Words of the vertices, [`HW_VERTEX_WORDS`] each.
+    pub vertices: Vec<u32>,
+    /// Three for each triangle: which vertices it has.
+    pub indices: Vec<u32>,
+    /// The largest Y (12.4) of the triangles added.
+    pub max_sy: i32,
+    /// [`GsDrawPrim::state_gen`] that the triangles are drawn with.
+    pub state_gen: u64,
+    /// Generation of the CLUT that the triangles are drawn with.
+    pub clut_gen: u64,
+    /// The format of the vertices.
+    pub format: VertexFormat,
+    /// Each vertex keeps its color. Otherwise the last one's counts.
+    pub gouraud: bool,
+    /// The lowest and highest alpha that can be drawn with the others.
+    pub alphas: (u8, u8),
+    /// The last triangle's [`GsDrawPrim::vertex_ids`], and where its vertices are.
+    pub last: ([u64; 3], [u32; 3]),
+}
+
+impl TriangleLane {
+    /// Whether a triangle with these vertices can be drawn with the others.
+    #[inline(always)]
+    #[must_use]
+    pub fn takes(&self, state_gen: u64, clut_gen: u64, vs: &[Vertex; 3]) -> bool {
+        let fits = |v: &Vertex| v.a >= self.alphas.0 && v.a <= self.alphas.1;
+        self.state_gen == state_gen
+            && self.clut_gen == clut_gen
+            && fits(&vs[2])
+            && (!self.gouraud || (fits(&vs[0]) && fits(&vs[1])))
+    }
+
+    /// Where a vertex is, which is added unless the last triangle has it.
+    pub(crate) fn place(&mut self, v: &Vertex, id: u64) -> u32 {
+        if let Some(k) = self.last.0.iter().position(|last| *last == id) {
+            return self.last.1[k];
+        }
+        let at = (self.vertices.len() / HW_VERTEX_WORDS) as u32;
+        self.vertices.extend_from_slice(&self.format.pack(v, v));
+        at
+    }
+
+    /// Adds a triangle of vertices that are there already, unless it is too large to draw.
+    pub(crate) fn add_if_drawable(&mut self, triangle: [u32; 3]) {
+        let xy = triangle.map(|at| {
+            let at = at as usize * HW_VERTEX_WORDS;
+            (((self.vertices[at] << 8) as i32) >> 8, self.vertices[at + 1] as i32)
+        });
+        let span = |of: fn(&(i32, i32)) -> i32| {
+            let [a, b, c] = xy.each_ref().map(of);
+            a.max(b).max(c) - a.min(b).min(c)
+        };
+        if span(|v| v.0) < crate::MAX_PRIM_SPAN_12_4 && span(|v| v.1) < crate::MAX_PRIM_SPAN_12_4 {
+            self.indices.extend_from_slice(&triangle);
+            self.max_sy = self.max_sy.max(xy[0].1).max(xy[1].1).max(xy[2].1);
+        }
+    }
+
+    /// Adds the triangle `vs` if it is the next one of a strip whose last triangle is the
+    /// last one here, and is drawn like it. Then only its last vertex is new.
+    #[inline(always)]
+    pub fn push_next_of_strip(
+        &mut self,
+        state_gen: u64,
+        clut_gen: u64,
+        vs: &[Vertex; 3],
+        ids: &[u64; 3],
+    ) -> bool {
+        let new = &vs[2];
+        let (last_ids, last_at) = self.last;
+        if last_ids[1] != ids[0]
+            || last_ids[2] != ids[1]
+            || !self.gouraud
+            || self.state_gen != state_gen
+            || self.clut_gen != clut_gen
+            || new.a < self.alphas.0
+            || new.a > self.alphas.1
+        {
+            return false;
+        }
+        let at = [last_at[1], last_at[2], (self.vertices.len() / HW_VERTEX_WORDS) as u32];
+        self.vertices.extend_from_slice(&self.format.pack(new, new));
+        self.indices.extend_from_slice(&at);
+        self.last = (*ids, at);
+        self.max_sy = self.max_sy.max(new.sy);
+        true
+    }
+
+    /// Adds a triangle. The vertices that the one before it has too are not added again.
+    #[inline(always)]
+    pub fn push(&mut self, vs: &[Vertex; 3], ids: &[u64; 3]) {
+        let mut at = [0u32; 3];
+        for i in 0..3 {
+            // With flat shading a vertex has the color of its triangle.
+            let shared = self.last.0.iter().position(|id| *id == ids[i] && self.gouraud);
+            at[i] =
+                shared.map_or((self.vertices.len() / HW_VERTEX_WORDS) as u32, |k| self.last.1[k]);
+            if shared.is_none() {
+                let color = if self.gouraud { &vs[i] } else { &vs[2] };
+                self.vertices.extend_from_slice(&self.format.pack(&vs[i], color));
+            }
+        }
+        self.indices.extend_from_slice(&at);
+        self.last = (*ids, at);
+        self.max_sy = self.max_sy.max(vs[0].sy).max(vs[1].sy).max(vs[2].sy);
+    }
+}
+
 /// Optional hardware renderer attached to [`crate::Gs`].
 pub trait GsBackend: Send + Any {
     /// Updates runtime rendering options (scale, FXAA, anisotropy, filters, deinterlacing).
@@ -105,25 +249,21 @@ pub trait GsBackend: Send + Any {
     /// last notification (`[u64::MAX; 8]` means check all pages).
     fn on_vram_write(&mut self, vram: &[u8], dirty_pages: [u64; 8]);
 
-    /// Fast path for consecutive 3-vertex triangles whose draw state and CLUT
-    /// generation match the backend's cached draw run, avoiding full
-    /// [`GsDrawPrim`] construction. `vertex_ids` are [`GsDrawPrim::vertex_ids`].
-    /// Returns `true` if handled.
-    fn on_draw_tri_fast(
-        &mut self,
-        _state_gen: u64,
-        _clut_gen: u64,
-        _vertices: &[Vertex; 3],
-        _vertex_ids: &[u64; 3],
-    ) -> bool {
-        false
-    }
-
     /// Submits one completed primitive to the hardware renderer.
     ///
     /// Returns `true` when the backend accepted the draw and the 1x CPU software
     /// rasterizer should be skipped.
     fn on_draw(&mut self, prim: &GsDrawPrim, vram: &[u8], clut: &ClutCache) -> bool;
+
+    /// Lends the lists that the triangle of the [`Self::on_draw`] just before went to, for
+    /// more triangles that are drawn like it. [`crate::Gs`] gives them back with
+    /// [`Self::close_triangles`] before it calls anything else here.
+    fn open_triangles(&mut self) -> Option<Box<TriangleLane>> {
+        None
+    }
+
+    /// Takes back what [`Self::open_triangles`] lent.
+    fn close_triangles(&mut self, _lane: &mut TriangleLane) {}
 
     /// Synchronizes a rendered VRAM region back into 1x CPU `vram` before a
     /// `TRXDIR = 1` (Local->Host) VRAM readback completes.
@@ -189,7 +329,10 @@ pub trait GsBackend: Send + Any {
 /// while preserving `Clone`, `Debug`, `Default`, `PartialEq`, and `Eq` on
 /// [`crate::Gs`].
 pub(crate) struct BackendSlot {
-    pub(crate) backend: Option<Box<dyn GsBackend>>,
+    /// Private, so that [`Self::get`] closes `lane` before each call.
+    backend: Option<Box<dyn GsBackend>>,
+    /// Lent by `backend` while triangles are drawn alike.
+    pub(crate) lane: Option<Box<TriangleLane>>,
     pub(crate) dirty_pages: [u64; 8],
     pub(crate) transfer_marked: bool,
     pub(crate) draw_state_gen: u64,
@@ -200,10 +343,35 @@ pub(crate) struct BackendSlot {
     pub(crate) next_vertex_id: u64,
 }
 
+impl BackendSlot {
+    pub(crate) fn new(backend: Option<Box<dyn GsBackend>>) -> Self {
+        Self { backend, ..Self::default() }
+    }
+
+    pub(crate) fn is_some(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    /// The renderer, with every triangle so far.
+    pub(crate) fn get(&mut self) -> Option<&mut dyn GsBackend> {
+        let backend = self.backend.as_deref_mut()?;
+        if let Some(mut lane) = self.lane.take() {
+            backend.close_triangles(&mut lane);
+        }
+        Some(backend)
+    }
+
+    pub(crate) fn take(&mut self) -> Option<Box<dyn GsBackend>> {
+        self.get()?;
+        self.backend.take()
+    }
+}
+
 impl Default for BackendSlot {
     fn default() -> Self {
         Self {
             backend: None,
+            lane: None,
             dirty_pages: [0; 8],
             transfer_marked: false,
             draw_state_gen: 1,

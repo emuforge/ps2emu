@@ -29,7 +29,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::{JoinHandle, ThreadId};
 
-use ps2_gs::backend::{GsBackend, GsDrawPrim, GsRenderConfig, GsTextureFilter};
+use ps2_gs::backend::{
+    GsBackend, GsDrawPrim, GsRenderConfig, GsTextureFilter, HwVertex, TriangleLane, VertexFormat,
+};
 use ps2_gs::crtc::DisplayCircuit;
 use ps2_gs::regs::{PrimType, TestConfig, Tex0Config, Vertex};
 use ps2_gs::texture::{ClampConfig, ClutCache};
@@ -51,13 +53,10 @@ pub(crate) const INITIAL_IDX_CAP: usize = 3 * 65_536;
 pub(crate) const INITIAL_META_CAP: usize = 16_384;
 /// Initial CLUT snapshot pool capacity (512 slots x 512 words = 1 MiB).
 pub(crate) const INITIAL_CLUT_SLOTS: usize = 512;
-/// One vertex as `raster.vert` reads it: X (12.4, 24 bits) and fog, Y (12.4), Z, RGBA,
-/// S or 10.4 U and V, T, Q, and the index of its `DrawMeta` with the `VTX_` bits.
-pub(crate) type HwVertex = [u32; VTX_WORDS];
-/// Words of one [`HwVertex`].
-pub(crate) const VTX_WORDS: usize = 8;
+pub(crate) use ps2_gs::backend::HW_VERTEX_WORDS as VTX_WORDS;
 /// Bytes of one [`HwVertex`].
 pub(crate) const VTX_BYTES: usize = VTX_WORDS * 4;
+// Bits of a vertex's last word, which `raster.vert` reads; the rest is its `DrawMeta`.
 /// The texture coordinates are U and V.
 const VTX_UV_FIXED: u32 = 1 << 27;
 /// X, Y, Z and fog are floats, and so is RGBA, which is in the next [`HwVertex`].
@@ -71,20 +70,6 @@ pub(crate) const META_BYTES: usize = 32;
 pub(crate) const META_WORDS: usize = META_BYTES / 4;
 /// Words per CLUT snapshot slot (512 RGBA8888 entries).
 pub(crate) const CLUT_SLOT_WORDS: usize = 512;
-
-#[derive(Clone, Copy)]
-struct CachedDrawVal {
-    state_gen: u64,
-    clut_gen: u64,
-    zpsm: Psm,
-    use_uv: bool,
-    gouraud: bool,
-    alpha_rule: AlphaRule,
-    meta_idx: u32,
-    /// The last triangle's vertices: their ids and where they are in `vtx_staging`.
-    vertex_ids: [u64; 3],
-    vertex_at: [u32; 3],
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RtKey {
@@ -216,7 +201,8 @@ pub struct VulkanGsBackend {
     last_rt_mark: Option<(RtKey, Psm, i32)>,
     last_zb_mark: Option<(ZbKey, Psm, bool)>,
     last_meta: Option<([u32; 8], u32)>,
-    last_draw_cache: Option<CachedDrawVal>,
+    /// For more triangles like the last one, without its lists ([`GsBackend::open_triangles`]).
+    next_lane: Option<Box<TriangleLane>>,
     /// Render targets with queued draws not yet synced back to `vram_buf`: `(psm, max_height_1x)`.
     pending_dirty_rts: HashMap<RtKey, (Psm, u32)>,
     /// 512-bit summary mask of VRAM pages covered by any dirty RT in
@@ -303,7 +289,7 @@ impl VulkanGsBackend {
             last_rt_mark: None,
             last_zb_mark: None,
             last_meta: None,
-            last_draw_cache: None,
+            next_lane: None,
             pending_dirty_rts: HashMap::new(),
             dirty_rt_pages: [0; 8],
             cmd_run_cursor: 0,
@@ -593,7 +579,7 @@ impl VulkanGsBackend {
 
     /// Closes any open range of `self.batch.runs[self.cmd_run_cursor..]` into `self.batch.frame_cmds`.
     fn close_open_draw_runs(&mut self) {
-        self.last_draw_cache = None;
+        self.next_lane = None;
         if self.cmd_run_cursor < self.batch.runs.len() {
             self.batch.frame_cmds.push(FrameCmd::DrawRuns {
                 run_start: self.cmd_run_cursor,
@@ -705,7 +691,7 @@ impl VulkanGsBackend {
         self.last_rt_mark = None;
         self.last_zb_mark = None;
         self.last_meta = None;
-        self.last_draw_cache = None;
+        self.next_lane = None;
         self.pending_dirty_rts.clear();
         self.rebuild_dirty_rt_pages();
         self.cmd_run_cursor = 0;
@@ -1115,7 +1101,7 @@ impl GsBackend for VulkanGsBackend {
         if !any_changed {
             return;
         }
-        self.last_draw_cache = None;
+        self.next_lane = None;
         self.last_tex0_state = None;
         if overlaps_rt || overlaps_queued {
             self.close_open_draw_runs();
@@ -1197,56 +1183,26 @@ impl GsBackend for VulkanGsBackend {
         }
     }
 
-    #[inline]
-    fn on_draw_tri_fast(
-        &mut self,
-        state_gen: u64,
-        clut_gen: u64,
-        vertices: &[Vertex; 3],
-        vertex_ids: &[u64; 3],
-    ) -> bool {
-        if !self.has_dirty_vram_pages
-            && let Some(cached) = &mut self.last_draw_cache
-            && cached.state_gen == state_gen
-            && cached.clut_gen == clut_gen
-            && cached.alpha_rule.allows(if cached.gouraud {
-                vertices.each_ref().map(|v| v.a)
-            } else {
-                [vertices[2].a; 3]
-            })
-            && self.batch.runs.len() > self.cmd_run_cursor
-        {
-            let at = self.batch.push_triangle(vertices, vertex_ids, cached);
-            cached.vertex_ids = *vertex_ids;
-            cached.vertex_at = at;
-            let bottom = vertices[0].sy.max(vertices[1].sy).max(vertices[2].sy);
-            self.open_max_sy = self.open_max_sy.max(bottom);
-            if let Some(last_run) = self.batch.runs.last_mut() {
-                last_run.index_count += 3;
-            }
-            self.batch.vertex_count += 3;
-            return true;
+    fn open_triangles(&mut self) -> Option<Box<TriangleLane>> {
+        let mut lane = self.next_lane.take()?;
+        lane.vertices = std::mem::take(&mut self.batch.vtx_staging);
+        lane.indices = std::mem::take(&mut self.batch.idx_staging);
+        Some(lane)
+    }
+
+    fn close_triangles(&mut self, lane: &mut TriangleLane) {
+        // The run of the triangle that opened the lane is still the last one.
+        if let Some(run) = self.batch.runs.last_mut() {
+            let added = lane.indices.len() as u32 - (run.first_index + run.index_count);
+            run.index_count += added;
+            self.batch.vertex_count += u64::from(added);
         }
-        false
+        self.open_max_sy = self.open_max_sy.max(lane.max_sy);
+        self.batch.vtx_staging = std::mem::take(&mut lane.vertices);
+        self.batch.idx_staging = std::mem::take(&mut lane.indices);
     }
 
     fn on_draw(&mut self, prim: &GsDrawPrim, _vram: &[u8], clut: &ClutCache) -> bool {
-        if !self.has_dirty_vram_pages
-            && matches!(
-                prim.attrs.prim_type,
-                PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
-            )
-            && prim.vertex_count >= 3
-            && self.on_draw_tri_fast(
-                prim.state_gen,
-                clut.generation.0,
-                &prim.vertices,
-                &prim.vertex_ids,
-            )
-        {
-            return true;
-        }
-
         // Snapshot any newly uploaded CPU VRAM pages into `frame_cmds` before
         // queuing draws that may sample them (closing any open prior draw batch
         // so strict chronological ordering is preserved inside one command buffer).
@@ -1570,25 +1526,27 @@ impl GsBackend for VulkanGsBackend {
         let gouraud = prim.attrs.gouraud;
         let vs = &prim.vertices;
 
-        let mut draw_cache = None;
+        let format = vertex_format(zpsm, use_uv, meta_idx);
+        let mut next_lane = None;
         match prim.attrs.prim_type {
             PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
                 if prim.vertex_count >= 3 =>
             {
-                let mut cache = CachedDrawVal {
+                let mut lane = Box::new(TriangleLane {
+                    vertices: std::mem::take(&mut self.batch.vtx_staging),
+                    indices: std::mem::take(&mut self.batch.idx_staging),
+                    max_sy: i32::MIN,
                     state_gen: prim.state_gen,
                     clut_gen: clut.generation.0,
-                    zpsm,
-                    use_uv,
+                    format,
                     gouraud,
-                    alpha_rule,
-                    meta_idx,
-                    vertex_ids: [u64::MAX; 3],
-                    vertex_at: [0; 3],
-                };
-                cache.vertex_at = self.batch.push_triangle(vs, &prim.vertex_ids, &cache);
-                cache.vertex_ids = prim.vertex_ids;
-                draw_cache = Some(cache);
+                    alphas: alpha_rule.range(),
+                    last: ([u64::MAX; 3], [0; 3]),
+                });
+                lane.push(vs, &prim.vertex_ids);
+                self.batch.vtx_staging = std::mem::take(&mut lane.vertices);
+                self.batch.idx_staging = std::mem::take(&mut lane.indices);
+                next_lane = Some(lane);
             }
             PrimType::Sprite if prim.vertex_count >= 2 => {
                 let v0 = vs[0];
@@ -1625,7 +1583,7 @@ impl GsBackend for VulkanGsBackend {
                         |(x, y, s, t)| {
                             let (s_bits, t_bits) = (s.to_bits(), t.to_bits());
                             let v = Vertex { sx: x * 16, sy: y * 16, s_bits, t_bits, ..base };
-                            pack_hw_vertex(&v, rgba_of(&v), zpsm, false, meta_idx)
+                            vertex_format(zpsm, false, meta_idx).pack(&v, &v)
                         },
                     );
                 self.batch.push_quad(&corners);
@@ -1675,16 +1633,8 @@ impl GsBackend for VulkanGsBackend {
             PrimType::Point if prim.vertex_count >= 1 => {
                 let v0 = vs[0];
                 let (x, y) = (v0.sx & !15, v0.sy & !15);
-                let corners =
-                    [(x, y), (x + 16, y), (x + 16, y + 16), (x, y + 16)].map(|(sx, sy)| {
-                        pack_hw_vertex(
-                            &Vertex { sx, sy, ..v0 },
-                            rgba_of(&v0),
-                            zpsm,
-                            use_uv,
-                            meta_idx,
-                        )
-                    });
+                let corners = [(x, y), (x + 16, y), (x + 16, y + 16), (x, y + 16)]
+                    .map(|(sx, sy)| format.pack(&Vertex { sx, sy, ..v0 }, &v0));
                 self.batch.push_quad(&corners);
             }
             _ => return true,
@@ -1727,7 +1677,7 @@ impl GsBackend for VulkanGsBackend {
             added,
         );
 
-        self.last_draw_cache = draw_cache;
+        self.next_lane = next_lane;
 
         // Flush proactively asynchronously if CLUT pool or run list grows large.
         if self.clut_hashes.len() >= 1024 || self.batch.runs.len() >= 8192 {
@@ -1810,7 +1760,7 @@ impl GsBackend for VulkanGsBackend {
         self.last_rt_mark = None;
         self.last_zb_mark = None;
         self.last_meta = None;
-        self.last_draw_cache = None;
+        self.next_lane = None;
         self.rt_meta.clear();
         self.zb_meta.clear();
         self.open_targets = None;
@@ -1942,33 +1892,14 @@ fn vertex_stq(v: Vertex, use_uv: bool) -> [f32; 3] {
     }
 }
 
-fn rgba_of(v: &Vertex) -> [u8; 4] {
-    [v.r, v.g, v.b, v.a]
-}
-
-/// The vertex as `raster.vert` reads it.
-#[inline(always)]
-fn pack_hw_vertex(v: &Vertex, rgba: [u8; 4], zpsm: Psm, use_uv: bool, meta_idx: u32) -> HwVertex {
+/// The format of vertices with this Z and these texture coordinates.
+fn vertex_format(zpsm: Psm, use_uv: bool, meta_idx: u32) -> VertexFormat {
     let z_format = match zpsm {
         Psm::Z16 | Psm::Z16S => VTX_Z16,
         Psm::Z24 => VTX_Z24,
         _ => 0,
     };
-    let (s, uv_fixed) = if use_uv {
-        (u32::from(v.u) | (u32::from(v.v) << 16), VTX_UV_FIXED)
-    } else {
-        (v.s_bits, 0)
-    };
-    [
-        (v.sx as u32 & 0x00FF_FFFF) | (u32::from(v.fog) << 24),
-        v.sy as u32,
-        v.z,
-        u32::from_le_bytes(rgba),
-        s,
-        v.t_bits,
-        v.q_bits,
-        meta_idx | z_format | uv_fixed,
-    ]
+    VertexFormat { word: meta_idx | z_format | if use_uv { VTX_UV_FIXED } else { 0 }, use_uv }
 }
 
 impl FrameBatch {
@@ -1976,42 +1907,6 @@ impl FrameBatch {
     fn push_vertex(&mut self, words: &HwVertex) -> u32 {
         let at = (self.vtx_staging.len() / VTX_WORDS) as u32;
         self.vtx_staging.extend_from_slice(words);
-        at
-    }
-
-    /// Adds a triangle and returns where its vertices are. Those that the triangle before
-    /// it (`last`) has too are not added again.
-    #[inline(always)]
-    fn push_triangle(
-        &mut self,
-        vs: &[Vertex; 3],
-        ids: &[u64; 3],
-        last: &CachedDrawVal,
-    ) -> [u32; 3] {
-        let mut at = [0u32; 3];
-        for i in 0..3 {
-            // With flat shading a vertex has the color of its triangle.
-            let shared = if last.gouraud {
-                last.vertex_ids.iter().position(|id| *id == ids[i])
-            } else {
-                None
-            };
-            at[i] = match shared {
-                Some(k) => last.vertex_at[k],
-                None => {
-                    let color = if last.gouraud { &vs[i] } else { &vs[2] };
-                    let words = pack_hw_vertex(
-                        &vs[i],
-                        rgba_of(color),
-                        last.zpsm,
-                        last.use_uv,
-                        last.meta_idx,
-                    );
-                    self.push_vertex(&words)
-                }
-            };
-        }
-        self.idx_staging.extend_from_slice(&at);
         at
     }
 
@@ -2083,11 +1978,12 @@ enum AlphaRule {
 }
 
 impl AlphaRule {
-    fn allows(self, alphas: [u8; 3]) -> bool {
+    /// The lowest and highest alpha it allows.
+    fn range(self) -> (u8, u8) {
         match self {
-            Self::Any => true,
-            Self::UpTo80 => alphas.iter().all(|&a| a <= 0x80),
-            Self::Is(alpha) => alphas == [alpha; 3],
+            Self::Any => (0, 255),
+            Self::UpTo80 => (0, 0x80),
+            Self::Is(alpha) => (alpha, alpha),
         }
     }
 }
@@ -2533,7 +2429,7 @@ mod tests {
         backend.batch.vram_stage.clear();
         backend.batch.frame_cmds.clear();
 
-        // Verify `on_draw_tri_fast` hits on identical state_gen/clut_gen and misses when
+        // Verify that a lane is used on identical state_gen/clut_gen and misses when
         // state_gen, clut_gen, or dirty VRAM flags change.
         let mut gs = Gs::new();
         gs.set_backend(Some(Box::new(backend)));
@@ -2544,7 +2440,7 @@ mod tests {
         gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0);
         gs.write_reg(reg::PRIM, 3, 0); // Triangle
         gs.write_reg(reg::RGBAQ, 0x8000_00FF, 0);
-        // Triangle 1 populates `last_draw_cache`; Triangle 2 takes `on_draw_tri_fast`.
+        // Triangle 1 opens a lane, and triangle 2 goes to it.
         for _ in 0..2 {
             gs.write_reg(reg::XYZ2, (10u64 * 16) | ((10u64 * 16) << 16) | (100u64 << 32), 0);
             gs.write_reg(reg::XYZ2, (40u64 * 16) | ((10u64 * 16) << 16) | (100u64 << 32), 0);
