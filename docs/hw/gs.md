@@ -132,7 +132,10 @@ Known differences of the Vulkan renderer at 1x:
 | destination alpha test (`DATE`) | not done: every pixel passes |
 | `FBMASK` of part of a channel | the channel is written whole |
 | `COLCLAMP = 0` | clamps |
-| blending between Cs and Cd | rounds to the nearest value instead of down, and `As` or `FIX` above `80h` counts as `80h`. Many thin layers add up |
+| blending between Cs and Cd | rounds to the nearest value instead of down, and many thin layers add up |
+| `As` above `80h` | counts as `80h` where Cd is multiplied by it, unless a blend between Cs and Cd has one alpha for the whole primitive |
+| `(Cd - Cs) * C + Cd`, `(Cs - Cd) * FIX`, `(Cd - Cs) * FIX` and a few with `Ad` | another equation is used; `Cd * Ad + Cd` leaves Cd as it is |
+| `FBA` | where Cd is multiplied by `As`, bit 7 counts in the blend too |
 | blending with `Ad` | adds or subtracts `Cs * Ad` in two halves, up to 2 off; any other equation uses `Ad / 255` |
 | `PABE` | right only where the equation is a blend between Cs and Cd by `As` |
 | 16-bit targets | keep 8 bits per channel until they are written to memory |
