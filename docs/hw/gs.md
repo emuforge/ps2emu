@@ -175,4 +175,8 @@ Known differences of the Vulkan renderer at 1x:
 - **Which pixels triangles and lines cover:** triangles use a watertight top-left edge rule at pixel centers, without
   culling. Sprites are sampled at integer positions, so it may be that triangles are too. Lines take one pixel for
   each step along the longer axis, both ends included. No test in ps2autotests covers drawing.
+- **Which value of an `FBMASK` bit protects, and how the 32 bits meet a 16-bit target:** ps2tek gives the field and no more.
+  The software renderer keeps the old bit where the mask is 1, before the conversion to 16 bits. This has no source.
+- **The order of `DATE` against the alpha and depth tests:** the software renderer tests alpha, destination alpha,
+  then depth. This has no source.
 - **The rounding of interpolated color, fog, Z and texture coordinates.**
