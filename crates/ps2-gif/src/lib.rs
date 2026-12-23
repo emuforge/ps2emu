@@ -949,6 +949,14 @@ impl Gif {
         pulled
     }
 
+    /// The quadwords in the PATH3 FIFO, the oldest first.
+    pub fn path3_fifo(&self) -> impl Iterator<Item = Qword> {
+        (0..usize::from(self.fifo_len)).map(|i| {
+            let at = (usize::from(self.fifo_head) + i) % PATH3_FIFO_QWORDS;
+            u128::from(self.fifo_lo[at]) | (u128::from(self.fifo_hi[at]) << 64)
+        })
+    }
+
     /// Direct PATH3 DMA `ToPeer` fast-path that streams GIFtags and `IMAGE` /
     /// `PACKED` / `REGLIST` quadword bursts straight into `gs` without bouncing
     /// through the 16-qword PATH3 FIFO when PATH3 owns the bus and the FIFO is empty.

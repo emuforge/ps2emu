@@ -1641,6 +1641,23 @@ impl GsInput for Gs {
     }
 }
 
+impl Gs {
+    /// Appends the next quadwords of a transfer to the EE to `out`, up to `max` in it, and
+    /// leaves the transfer as it is. Returns whether these are all that are left.
+    pub fn peek_image(&self, out: &mut Vec<u128>, max: usize) -> bool {
+        if (self.privileged_reg(Privileged::Busdir) & 1) == 0 {
+            return true;
+        }
+        let mut transfer = self.transfer;
+        while out.len() < max {
+            let Some(lo) = transfer::read_hwreg(&self.vram, &mut transfer) else { return true };
+            let hi = transfer::read_hwreg(&self.vram, &mut transfer).unwrap_or(0);
+            out.push(u128::from(lo) | (u128::from(hi) << 64));
+        }
+        false
+    }
+}
+
 impl Timed for Gs {
     /// Returns the exact EE cycle of the next vertical blank start or end
     /// transition (ps2tek, "EE Timers"). Never late.

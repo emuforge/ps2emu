@@ -38,6 +38,8 @@ const FAR_LAG: usize = 64;
 const HOLD: usize = 3;
 /// Quadwords that may wait in front of VIF1, and of PATH3, before the DMAC stalls.
 const CREDIT: u64 = 65536;
+/// How many quadwords of a transfer to the EE one answer brings.
+const AHEAD: usize = 4096;
 /// Two reads of `CSR` within so many cycles wait for something in it.
 const POLL: Cycle = 4096;
 /// The longest run of quadwords merged into one item.
@@ -174,9 +176,34 @@ struct Half {
 
 #[derive(Clone, Copy, Debug)]
 enum Op {
-    Write { phys: u32, bytes: [u8; 16], len: u8 },
+    Write {
+        phys: u32,
+        bytes: [u8; 16],
+        len: u8,
+    },
     Fbrst(u8),
     Start(u16),
+    /// The EE took this from [`Ahead`]: `before` quadwords, and `last` in its last step.
+    Taken {
+        before: usize,
+        last: usize,
+    },
+}
+
+/// The next quadwords on their way from the GS to the EE. Only something that is sent can
+/// change them, so the EE's end hands them out itself and tells the worker what it took.
+#[derive(Debug, Default)]
+struct Ahead {
+    data: Vec<Qword>,
+    at: usize,
+    /// Whether nothing comes after them.
+    all: bool,
+}
+
+impl Ahead {
+    fn has(&self, n: usize) -> bool {
+        self.all || self.data.len() - self.at >= n
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -213,6 +240,7 @@ struct Reply {
     busy: bool,
     value: [u8; 16],
     qwords: Vec<Qword>,
+    ahead: Option<Ahead>,
     home: Option<Box<Pipe>>,
 }
 
@@ -593,7 +621,55 @@ impl Pipe {
         }
     }
 
+    fn pump_back(&mut self, now: Cycle) {
+        pump_gs_to_vif1(&mut self.vif, &mut self.gif, &mut self.gs, now);
+    }
+
+    /// Takes up to `n` quadwords of a transfer to the EE out of VIF1's FIFO.
+    fn take_back(&mut self, n: usize, now: Cycle, mut each: impl FnMut(&[Qword])) {
+        let mut left = n;
+        while left > 0 {
+            self.pump_back(now);
+            let mut part = [0; ps2_vif::VIF1_FIFO_QWORDS];
+            let most = left.min(part.len());
+            let moved = self.vif.transfer_qwords(Direction::FromPeer, &mut part[..most], now);
+            if moved == 0 {
+                break;
+            }
+            each(&part[..moved]);
+            left -= moved;
+        }
+    }
+
+    /// What comes next from the GS, unless something here can still change it.
+    fn look_ahead(&self) -> Option<Ahead> {
+        let still = self.vif.is_reverse_fdr()
+            && self.vif.actions_len == 0
+            && !self.vu_busy()
+            && self.vif_in.items.is_empty()
+            && self.gif_in.items.is_empty();
+        if !still {
+            return None;
+        }
+        let words = |i| self.vif.fifo[(usize::from(self.vif.fifo_head) + i) % self.vif.fifo.len()];
+        let mut data: Vec<Qword> = (0..usize::from(self.vif.fifo_len))
+            .map(|i| words(i).iter().rev().fold(0, |q, &w| q << 32 | Qword::from(w)))
+            .collect();
+        let mut all = true;
+        if self.gif.dir_gs_to_ee && !self.gif.is_paused() {
+            data.extend(self.gif.path3_fifo());
+            all = self.gs.gs.peek_image(&mut data, AHEAD);
+        }
+        Some(Ahead { data, at: 0, all })
+    }
+
     fn apply(&mut self, op: Op, now: Cycle) {
+        if let Op::Taken { before, last } = op {
+            self.take_back(before, now, |_| ());
+            self.pump_back(now);
+            self.take_back(last, now, |_| ());
+            return;
+        }
         refresh_single_vif_signals(&mut self.vif, &self.vu, &self.gif);
         match op {
             Op::Write { phys, bytes, len } => match len {
@@ -605,6 +681,7 @@ impl Pipe {
             },
             Op::Fbrst(bits) => self.vu.apply_fbrst(bits),
             Op::Start(addr) => self.vu.start_micro(addr),
+            Op::Taken { .. } => {}
         }
         refresh_single_vif_signals(&mut self.vif, &self.vu, &self.gif);
     }
@@ -635,23 +712,12 @@ impl Pipe {
             }
             Some(Ask::VuRunning) => {}
             Some(Ask::ReverseReady) => {
-                pump_gs_to_vif1(&mut self.vif, &mut self.gif, &mut self.gs, to);
+                self.pump_back(to);
                 r.value[0] = u8::from(self.vif.dreq(to));
+                r.ahead = self.look_ahead();
             }
             Some(Ask::Reverse(n)) => {
-                let mut out = vec![0u128; n];
-                let mut total = 0;
-                while total < n {
-                    pump_gs_to_vif1(&mut self.vif, &mut self.gif, &mut self.gs, to);
-                    let moved =
-                        self.vif.transfer_qwords(Direction::FromPeer, &mut out[total..], to);
-                    if moved == 0 {
-                        break;
-                    }
-                    total += moved;
-                }
-                out.truncate(total);
-                r.qwords = out;
+                self.take_back(n, to, |part| r.qwords.extend_from_slice(part));
             }
             None => {}
         }
@@ -783,6 +849,9 @@ pub(crate) struct Link {
     /// Batches until the answers include the last register write.
     dirty: usize,
     reverse: bool,
+    ahead: Option<Ahead>,
+    /// Whether the next [`Op::Taken`] may be one with the last.
+    same_taken: bool,
     vif_irqs: u32,
     vu_irqs: u32,
     /// SIGNAL, FINISH and LABEL writes that the EE has not seen yet.
@@ -844,6 +913,7 @@ impl Link {
         let mut pipe = self.pipe.take().unwrap_or_default();
         self.vif_stat = u32::from_le_bytes(device_read_bytes::<4, _>(vif, 0, now).0);
         self.reverse = vif.is_reverse_fdr();
+        self.ahead = None;
         self.gif_stat = gif.stat_value();
         self.vu_running = vu.running;
         let stand_in = ps2_vu::Vu { unit: ps2_vu::Unit::Vu1, at: now, ..Default::default() };
@@ -987,7 +1057,12 @@ impl Link {
         self.in_flight > 0
             || !self.batch.vif.items.is_empty()
             || !self.batch.gif.items.is_empty()
-            || !self.batch.ops.is_empty()
+            || !self.only_taken()
+    }
+
+    /// Whether the batch has no register writes. What the EE took is not work to wait for.
+    fn only_taken(&self) -> bool {
+        self.batch.ops.iter().all(|(_, op)| matches!(op, Op::Taken { .. }))
     }
 
     fn mark(&mut self, now: Cycle) {
@@ -1068,10 +1143,7 @@ impl Link {
         gs: &mut ps2_gs::Gs,
     ) {
         let lag = if watched { LAG } else { FAR_LAG };
-        if self.batch.vif.items.is_empty()
-            && self.batch.gif.items.is_empty()
-            && self.batch.ops.is_empty()
-        {
+        if self.batch.vif.items.is_empty() && self.batch.gif.items.is_empty() && self.only_taken() {
             self.quiet += 1;
         } else {
             self.quiet = 0;
@@ -1154,9 +1226,35 @@ impl Link {
 
     pub(crate) fn vif_dreq(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) -> bool {
         if self.reverse {
-            return self.join(now, Some(Ask::ReverseReady), gs).value[0] != 0;
+            if self.ahead.as_ref().is_none_or(|a| !a.has(1)) {
+                return self.ask_ahead(now, gs);
+            }
+            self.took(0, now);
+            return self.ahead.as_ref().is_some_and(|a| a.at < a.data.len());
         }
         self.vif_room() > 0
+    }
+
+    /// Asks whether VIF1 has data for the EE, and for what comes next.
+    fn ask_ahead(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) -> bool {
+        let r = self.join(now, Some(Ask::ReverseReady), gs);
+        self.ahead = r.ahead;
+        r.value[0] != 0
+    }
+
+    /// Tells the worker of a step that [`Self::ahead`] answered. It learns of it before it
+    /// has to do anything else.
+    fn took(&mut self, n: usize, now: Cycle) {
+        if self.same_taken
+            && let Some((at, Op::Taken { before, last })) = self.batch.ops.last_mut()
+        {
+            *at = now;
+            *before += *last;
+            *last = n;
+            return;
+        }
+        self.batch.ops.push((now, Op::Taken { before: 0, last: n }));
+        self.same_taken = true;
     }
 
     pub(crate) fn gif_dreq(&self) -> bool {
@@ -1181,6 +1279,7 @@ impl Link {
     pub(crate) fn vif_data(&mut self, bytes: &[u8], now: Cycle) -> usize {
         let n = if self.reverse { 0 } else { (bytes.len() / 16).min(self.vif_room()) };
         if n > 0 {
+            self.ahead = None;
             Self::push(&mut self.batch.vif, &bytes[..n * 16], now, self.gif_ended);
             self.vif_added += n as u64;
             self.mark(now);
@@ -1192,6 +1291,7 @@ impl Link {
     pub(crate) fn gif_data(&mut self, bytes: &[u8], now: Cycle) -> usize {
         let n = (bytes.len() / 16).min(self.gif_room());
         if n > 0 {
+            self.ahead = None;
             Self::push(&mut self.batch.gif, &bytes[..n * 16], now, self.vif_ended);
             self.gif_added += n as u64;
             self.mark(now);
@@ -1211,23 +1311,37 @@ impl Link {
 
     pub(crate) fn vif_end(&mut self, now: Cycle) {
         self.vif_ended = self.vif_added;
+        self.same_taken = false;
         self.batch.vif.items.push(Item { at: now, after: 0, kind: Kind::End });
         self.mark(now);
     }
 
     pub(crate) fn gif_end(&mut self, now: Cycle) {
         self.gif_ended = self.gif_added;
+        self.same_taken = false;
         self.batch.gif.items.push(Item { at: now, after: 0, kind: Kind::End });
         self.mark(now);
     }
 
     pub(crate) fn reverse(&mut self, data: &mut [Qword], now: Cycle, gs: &mut ps2_gs::Gs) -> usize {
+        if self.ahead.as_ref().is_some_and(|a| !a.has(data.len())) {
+            self.ask_ahead(now, gs);
+        }
+        if let Some(a) = self.ahead.as_mut().filter(|a| a.has(data.len())) {
+            let n = data.len().min(a.data.len() - a.at);
+            data[..n].copy_from_slice(&a.data[a.at..a.at + n]);
+            a.at += n;
+            self.took(n, now);
+            return n;
+        }
+        self.ahead = None;
         let r = self.join(now, Some(Ask::Reverse(data.len())), gs);
         data[..r.qwords.len()].copy_from_slice(&r.qwords);
         r.qwords.len()
     }
 
     fn op(&mut self, op: Op, now: Cycle) {
+        self.ahead = None;
         self.batch.ops.push((now, op));
         self.dirty = self.in_flight + 1;
         self.mark(now);
@@ -1242,6 +1356,7 @@ impl Link {
     }
 
     pub(crate) fn write<const N: usize>(&mut self, phys: u32, bytes: [u8; N], now: Cycle) {
+        self.ahead = None;
         if let Some((Region::Io, off)) = map::decode(phys) {
             match map::decode_io(off) {
                 Some((IoBlock::Vif1Fifo, _)) => {
@@ -1326,6 +1441,12 @@ impl Link {
     ) -> [u8; N] {
         if let Some(v) = self.poll::<N>(phys, now, gs) {
             return v;
+        }
+        // A read of a FIFO takes from it.
+        if let Some((Region::Io, off)) = map::decode(phys)
+            && !matches!(map::decode_io(off), Some((IoBlock::Vif1 | IoBlock::Gif, _)))
+        {
+            self.ahead = None;
         }
         let mut out = [0u8; N];
         let r = self.join(now, Some(Ask::Read { phys, len: N as u8 }), gs);
@@ -1480,6 +1601,160 @@ mod tests {
                 assert!(long.3 == step.3, "{seed}: {i}: VU memory");
             }
             assert_eq!(steps[80].0.1, 0, "{seed}");
+        }
+    }
+
+    const BUSDIR: u32 = 0x1200_1040;
+    const VIF1_STAT: u32 = 0x1000_3C00;
+    const VIF1_FBRST: u32 = 0x1000_3C10;
+    const GIF_CTRL: u32 = 0x1000_3000;
+
+    /// A machine's link in the middle of a transfer from the GS to the EE.
+    fn a_readback(format: u64, width: u64, height: u64) -> (Link, ps2_gs::Gs) {
+        let mut link = Link { mode: GfxMode::Inline, ..Link::new() };
+        let mut pipe = Pipe::default();
+        pipe.vif = ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1);
+        pipe.vu = ps2_vu::Vu::new(ps2_vu::Unit::Vu1);
+        let mut seed = 1u32;
+        for byte in pipe.gs.gs.vram.iter_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (seed >> 24) as u8;
+        }
+        link.pipe = Some(Box::new(pipe));
+        link.away = true;
+        link.write(BUSDIR, 1u32.to_le_bytes(), 10);
+        link.write(VIF1_STAT, VIF_FDR.to_le_bytes(), 10);
+        let mut gs = ps2_gs::Gs::default();
+        let _ = link.join(10, None, &mut gs);
+        start_readback(&mut link, format, width, height);
+        (link, gs)
+    }
+
+    fn start_readback(link: &mut Link, format: u64, width: u64, height: u64) {
+        let gs = &mut link.pipe.as_mut().expect("inline").gs.gs;
+        gs.write_reg(0x50, 10 << 16 | format << 24, 0);
+        gs.write_reg(0x51, 3 | 5 << 16, 0);
+        gs.write_reg(0x52, width | height << 32, 0);
+        gs.write_reg(0x53, 1, 0);
+    }
+
+    #[test]
+    fn a_long_readback_asks_the_worker_now_and_then() {
+        let (mut link, mut gs) = a_readback(0, 256, 256);
+        let before = link.stats.joins;
+        let (mut now, mut got) = (100, 0);
+        while link.vif_dreq(now, &mut gs) {
+            got += link.reverse(&mut [0; 8], now, &mut gs);
+            now += 16;
+        }
+        assert_eq!(got, 256 * 256 / 4);
+        assert!(link.stats.joins - before < 10, "{}", link.stats.joins - before);
+    }
+
+    /// One link hands out what came with an answer, and the other one asks each time.
+    #[test]
+    fn a_readback_cut_anywhere_is_the_same_as_one_asked_for_in_steps() {
+        for seed in 1..400u64 {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next = move |below: u64| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 20) % below
+            };
+            // PSMCT32, PSMCT24, PSMCT16 and PSMT8, some with an odd number of doublewords.
+            let area = |next: &mut dyn FnMut(u64) -> u64| {
+                let format = [0, 1, 2, 0x13][next(4) as usize];
+                (format, 8 * (1 + next(30)), 1 + next(150))
+            };
+            let (format, width, height) = area(&mut next);
+            let mut links = [0, 1].map(|_| a_readback(format, width, height));
+            let mut now = 100;
+            for step in 0..400 {
+                now += next(40);
+                let what = if next(6) == 0 { next(9) } else { 100 };
+                let most = if next(8) == 0 { 300 } else { 16 };
+                let n = 1 + next(most) as usize;
+                let restart = area(&mut next);
+                let seen = [0, 1].map(|i| {
+                    let (link, gs) = &mut links[i];
+                    let one = |link: &mut Link| {
+                        if i == 1 {
+                            link.ahead = None;
+                        }
+                    };
+                    let mut out = vec![0; n];
+                    let mut value = [0; 16];
+                    match what {
+                        // The FIFO count, and a quadword taken by the EE itself.
+                        0 => value = widen(link.read::<4>(VIF1_STAT, now, gs)),
+                        1 => value = link.read::<16>(0x1000_5000, now, gs),
+                        2 => {
+                            link.write(VIF1_FBRST, 1u32.to_le_bytes(), now);
+                            link.write(VIF1_STAT, VIF_FDR.to_le_bytes(), now);
+                        }
+                        3 => link.write(BUSDIR, ((n & 1) as u32).to_le_bytes(), now),
+                        4 => link.write(GIF_CTRL, ((n as u32 & 1) << 3).to_le_bytes(), now),
+                        5 => link.vif_end(now),
+                        // DREQ without a step after it.
+                        6 => {
+                            one(link);
+                            value[0] = u8::from(link.vif_dreq(now, gs));
+                        }
+                        // The end of a frame, and a savestate that is loaded again.
+                        7 => {
+                            let mut vu = ps2_vu::Vu::default();
+                            let mut vif = ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1);
+                            let mut gif = ps2_gif::Gif::default();
+                            link.home(now, &mut vu, &mut vif, &mut gif, gs, &mut None);
+                            value[0] = vif.fifo_len;
+                            let mut back = Link { mode: GfxMode::Inline, ..Link::new() };
+                            let mut io = StateIo::save_into(Vec::new());
+                            link.state(&mut io);
+                            back.state(&mut StateIo::load(io.into_bytes()));
+                            back.leave(now, &mut vu, &mut vif, &mut gif, gs, &mut None);
+                            *link = back;
+                        }
+                        // Another transfer through PATH3.
+                        8 => {
+                            let (format, width, height) = restart;
+                            link.write(BUSDIR, 0u32.to_le_bytes(), now);
+                            let packet = [
+                                4 | 1 << 15 | 1 << 60 | 0xE << 64,
+                                u128::from(10 << 16 | format << 24) | 0x50 << 64,
+                                0x51 << 64,
+                                u128::from(width | height << 32) | 0x52 << 64,
+                                1 | 0x53 << 64,
+                            ];
+                            for qw in packet {
+                                link.gif_data(&qw.to_le_bytes(), now);
+                            }
+                            link.gif_end(now);
+                            link.write(BUSDIR, 1u32.to_le_bytes(), now + 200);
+                        }
+                        _ => {
+                            one(link);
+                            value[0] = u8::from(link.vif_dreq(now, gs));
+                            if value[0] != 0 {
+                                one(link);
+                                let got = link.reverse(&mut out, now, gs);
+                                out.truncate(got);
+                            }
+                        }
+                    }
+                    (value, out)
+                });
+                assert_eq!(seen[0], seen[1], "{seed}: step {step}, {what}");
+                if what == 8 {
+                    now += 200;
+                }
+            }
+            let ends = links.map(|(mut link, mut gs)| {
+                let _ = link.join(now + 1, None, &mut gs);
+                let pipe = link.pipe.expect("inline");
+                (pipe.vif, pipe.gif, pipe.gs.gs.transfer)
+            });
+            assert_eq!(ends[0], ends[1], "{seed}");
         }
     }
 }
