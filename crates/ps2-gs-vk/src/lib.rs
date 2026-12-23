@@ -1446,7 +1446,7 @@ impl GsBackend for VulkanGsBackend {
         let (blend_kind, alpha_scale_src, blend_fix) = if !prim.attrs.alpha_blend {
             (0u8, false, 1.0f32)
         } else if let Some(blend) = shaded {
-            (blend.kind, blend.kind == 32, blend.constant)
+            (blend.kind, matches!(blend.kind, 32 | 34), blend.constant)
         } else {
             decode_ps2_alpha_blend(alpha_a, alpha_b, alpha_c, alpha_d, alpha_fix)
         };
@@ -1966,6 +1966,8 @@ enum SourceForm {
     MinusScaled = 4,
     /// `C`
     Factor = 5,
+    /// `Cs * C`, rounded down, with `C` up to `80h`
+    ScaledUpTo80 = 6,
 }
 
 /// A blend equation of which the shader works out the source part.
@@ -1999,7 +2001,7 @@ impl AlphaRule {
 /// with `Cs` the shader can work out. `known_c` is `C` if it is the same for the
 /// whole primitive.
 fn shaded_blend(a: u8, b: u8, c: u8, d: u8, known_c: Option<u8>) -> Option<ShadedBlend> {
-    use SourceForm::{Color, Factor, MinusScaled, PlusScaled, Scaled, ScaledUp};
+    use SourceForm::{Color, Factor, MinusScaled, PlusScaled, Scaled, ScaledUp, ScaledUpTo80};
     let blend = |kind, source| Some(ShadedBlend { kind, source, constant: 1.0 });
     if c == 1 {
         return match (a, b, d) {
@@ -2029,10 +2031,18 @@ fn shaded_blend(a: u8, b: u8, c: u8, d: u8, known_c: Option<u8>) -> Option<Shade
         (0, 1, 0) => minus_cd(PlusScaled),  // Cs + Cs*C - Cd*C
         (2, 1, 0) => minus_cd(Color),       // Cs - Cd*C
         // Cs*C - Cd*(C - 1), as a factor cannot be negative
-        (0, 1, 1) => known_c.filter(|&c| c > 0x80).map(|c| ShadedBlend {
+        (0, 1, 1) if known_c.is_some_and(|c| c > 0x80) => known_c.map(|c| ShadedBlend {
             kind: 33,
             source: Scaled,
             constant: f32::from(c - 0x80) / 128.0,
+        }),
+        // Cs*C + Cd*(1 - C). The target rounds to nearest, and adding Cs*C rounded
+        // down makes that right on average, where the GS rounds the sum down.
+        (0, 1, 1) if c == 0 => blend(34, ScaledUpTo80),
+        (0, 1, 1) => known_c.map(|c| ShadedBlend {
+            kind: 35,
+            source: ScaledUpTo80,
+            constant: f32::from(c) / 128.0,
         }),
         _ => None,
     }
@@ -2502,7 +2512,7 @@ mod tests {
     fn no_state_builds_a_pipeline_in_play_and_every_level_draws_the_same() {
         use DynamicStateLevel::{Baseline, DepthDynamic, FullDynamic};
         let mut pictures = Vec::new();
-        for (level, built) in [(FullDynamic, 1), (DepthDynamic, 511), (Baseline, 3067)] {
+        for (level, built) in [(FullDynamic, 1), (DepthDynamic, 541), (Baseline, 3247)] {
             let Ok(backend) =
                 VulkanGsBackend::with_dynamic_state(None, level, GsRenderConfig::default())
             else {
@@ -3626,6 +3636,46 @@ mod tests {
             }
             let worst = largest_difference(&mut software, &mut vulkan);
             assert!(worst <= allowed, "ALPHA {alpha:#x}, As {source_alpha:#x}: {worst}");
+        }
+    }
+
+    #[test]
+    fn a_blend_of_cs_and_cd_is_not_brighter_on_average() {
+        for fixed in [false, true] {
+            let Some((mut software, mut vulkan)) = software_and_vulkan() else {
+                return;
+            };
+            for gs in [&mut software, &mut vulkan] {
+                draw_background_and_texture(gs);
+                // The texture itself is the background: every pixel has a color of its own.
+                let decal = (300 * 32) | (1 << 14) | (6 << 26) | (6 << 30) | (1 << 35);
+                gs.write_reg(reg::TEX0_1, decal, 0);
+                gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8), 0);
+                gs.write_reg(reg::UV, 0, 0);
+                gs.write_reg(reg::XYZ2, 1 << 32, 0);
+                gs.write_reg(reg::UV, (64 * 16) | ((64 * 16) << 16), 0);
+                gs.write_reg(reg::XYZ2, (64 * 16) | ((64 * 16) << 16) | (1 << 32), 0);
+                for y in 0..64u64 {
+                    let c = y * 2 + 1;
+                    let equation = if fixed { 0x64 | (c << 32) } else { 0x44 };
+                    gs.write_reg(reg::ALPHA_1, equation, 0);
+                    gs.write_reg(reg::RGBAQ, (0x00FF_B47F - y * 0x0001_0101) | (c << 24), 0);
+                    let row = [([0, y, 64, y + 1], BLEND, 2)];
+                    draw_flat_sprites(gs, Psm::Ct32, Psm::Z24, &row);
+                }
+            }
+            assert!(largest_difference(&mut software, &mut vulkan) <= 1);
+            let vram = vulkan.complete_vram();
+            let sum = |v: &[u8]| -> i32 {
+                (0..64)
+                    .flat_map(|y| (0..64).map(move |x| (x, y)))
+                    .map(|(x, y)| ps2_gs::vram::read_pixel_raw(v, 0, 10, Psm::Ct32, x, y))
+                    .map(|p| p.to_le_bytes()[..3].iter().map(|&c| i32::from(c)).sum::<i32>())
+                    .sum()
+            };
+            // Of 12,288 components. The GPU's own blend adds 1 to half of them.
+            let brighter = sum(&vram) - sum(&software.vram);
+            assert!(brighter.abs() < 1000, "FIX {fixed}: {brighter}");
         }
     }
 

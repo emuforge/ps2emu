@@ -131,7 +131,7 @@ are drawn alike, `Gs::add_strip` writes them to the renderer's lists in one loop
 alpha that has to be blended differently, goes through the vertex queue one vertex at a time.
 
 One shader draws every GS state, and reads the state from a buffer. Every pipeline that a draw can ask for is built at
-the start: one where depth and blend state are dynamic, 511 where only depth is, and 3,067 where neither is. On an Arc
+the start: one where depth and blend state are dynamic, 541 where only depth is, and 3,247 where neither is. On an Arc
 A750 without a pipeline cache that takes under a second. **Not checked on a phone:** a driver that compiles the shader
 again for each blend state could take long at the first start.
 
@@ -146,7 +146,7 @@ Known differences of the Vulkan renderer at 1x:
 | destination alpha test (`DATE`) | not done: every pixel passes |
 | `FBMASK` of part of a channel | the channel is written whole |
 | `COLCLAMP = 0` | clamps |
-| blending between Cs and Cd | rounds to the nearest value instead of down, and many thin layers add up |
+| blending between Cs and Cd | `Cs * C` is rounded down and the sum to the nearest value: off by 1 in about a quarter of cases, up as often as down |
 | `Cs * C` above 255, less `Cd * (C - 1)` | `Cs * C` is held at 255 before the rest is taken off, up to 43 off in the test |
 | `As` above `80h` | counts as `80h` where Cd is multiplied by it, unless a blend between Cs and Cd has one alpha for the whole primitive |
 | `(Cd - Cs) * C + Cd`, `(Cs - Cd) * FIX`, `(Cd - Cs) * FIX` and a few with `Ad` | another equation is used; `Cd * Ad + Cd` leaves Cd as it is |
