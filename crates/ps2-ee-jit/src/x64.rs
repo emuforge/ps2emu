@@ -49,6 +49,8 @@ pub enum Xmm {
     Xmm3 = 3,
     Xmm4 = 4,
     Xmm5 = 5,
+    Xmm6 = 6,
+    Xmm7 = 7,
 }
 
 /// x86_64 condition codes (`0x0..=0xF`).
@@ -897,6 +899,82 @@ impl Asm {
         self.emit(0x0F);
         self.emit(0x10);
         self.modrm_mem(dst as u8, base, disp);
+    }
+
+    pub fn movss_mx(&mut self, base: Reg, disp: i32, src: Xmm) {
+        self.emit(0xF3);
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x11);
+        self.modrm_mem(src as u8, base, disp);
+    }
+
+    pub fn movd_xr(&mut self, dst: Xmm, src: Reg) {
+        self.emit(0x66);
+        self.rex(false, 0, 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0x6E);
+        self.modrm_reg(dst as u8, src.lo());
+    }
+
+    pub fn movd_rx(&mut self, dst: Reg, src: Xmm) {
+        self.emit(0x66);
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0x0F);
+        self.emit(0x7E);
+        self.modrm_reg(src as u8, dst.lo());
+    }
+
+    pub fn addss_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(0x58);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn subss_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(0x5C);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn mulss_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(0x59);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn cvtsi2ss_xr(&mut self, dst: Xmm, src: Reg) {
+        self.emit(0xF3);
+        self.rex(false, 0, 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0x2A);
+        self.modrm_reg(dst as u8, src.lo());
+    }
+
+    pub fn cvttss2si_rx(&mut self, dst: Reg, src: Xmm) {
+        self.emit(0xF3);
+        self.rex(false, dst.hi(), 0, 0);
+        self.emit(0x0F);
+        self.emit(0x2C);
+        self.modrm_reg(dst.lo(), src as u8);
+    }
+
+    pub fn pandn_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0xDF);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn psrad_xi(&mut self, dst: Xmm, imm8: u8) {
+        self.emit(0x66);
+        self.emit(0x0F);
+        self.emit(0x72);
+        self.modrm_reg(4, dst as u8);
+        self.emit(imm8);
     }
 
     pub fn addps_xx(&mut self, dst: Xmm, src: Xmm) {

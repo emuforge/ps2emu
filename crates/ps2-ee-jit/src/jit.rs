@@ -105,7 +105,11 @@ struct JitContext {
     abs_mask: [u32; 4],
     exp_mask: [u32; 4],
     ovf_guard_max: [u32; 4],
+    itof4_scale: [u32; 4],
+    itof12_scale: [u32; 4],
+    itof15_scale: [u32; 4],
     mac_rev_lut: [u8; 16],
+    mac_to_status_lut: [u16; 256],
     tmp_qword: [u32; 4],
     cycles: u64,
     synced_cycles: u64,
@@ -174,7 +178,11 @@ const OFF_LANE_MASKS: i32 = offset_of!(JitContext, lane_masks) as i32;
 const OFF_ABS_MASK: i32 = offset_of!(JitContext, abs_mask) as i32;
 const OFF_EXP_MASK: i32 = offset_of!(JitContext, exp_mask) as i32;
 const OFF_OVF_GUARD_MAX: i32 = offset_of!(JitContext, ovf_guard_max) as i32;
+const OFF_ITOF4_SCALE: i32 = offset_of!(JitContext, itof4_scale) as i32;
+const OFF_ITOF12_SCALE: i32 = offset_of!(JitContext, itof12_scale) as i32;
+const OFF_ITOF15_SCALE: i32 = offset_of!(JitContext, itof15_scale) as i32;
 const OFF_MAC_REV_LUT: i32 = offset_of!(JitContext, mac_rev_lut) as i32;
+const OFF_MAC_TO_STATUS_LUT: i32 = offset_of!(JitContext, mac_to_status_lut) as i32;
 const OFF_TMP_QWORD: i32 = offset_of!(JitContext, tmp_qword) as i32;
 const OFF_CYCLES: i32 = offset_of!(JitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(JitContext, limit) as i32;
@@ -192,6 +200,7 @@ const OFF_STOP_PC0: i32 = offset_of!(JitContext, stop_pc0) as i32;
 const OFF_STOP_PC1: i32 = offset_of!(JitContext, stop_pc1) as i32;
 const OFF_SA: i32 = offset_of!(JitContext, sa) as i32;
 const OFF_FCR31: i32 = offset_of!(JitContext, fcr31) as i32;
+const OFF_FPU_ACC: i32 = offset_of!(JitContext, fpu_acc) as i32;
 const OFF_VU_MXCSR: i32 = offset_of!(JitContext, vu_mxcsr) as i32;
 const OFF_TMP_ADDR: i32 = offset_of!(JitContext, tmp_addr) as i32;
 const OFF_IN_DELAY_SLOT: i32 = offset_of!(JitContext, in_delay_slot) as i32;
@@ -299,7 +308,11 @@ impl EeJit {
             abs_mask: [0x7FFF_FFFF; 4],
             exp_mask: [0x7F80_0000; 4],
             ovf_guard_max: [0x7F7F_FFFE; 4],
+            itof4_scale: [f32::to_bits(1.0 / 16.0); 4],
+            itof12_scale: [f32::to_bits(1.0 / 4096.0); 4],
+            itof15_scale: [f32::to_bits(1.0 / 32768.0); 4],
             mac_rev_lut: [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15],
+            mac_to_status_lut: build_mac_to_status_lut(),
             tmp_qword: [0; 4],
             cycles: 0,
             synced_cycles: 0,
@@ -3068,6 +3081,265 @@ fn emit_cop1(
                 a.xor_ri32(Reg::Rax, 0x8000_0000);
                 a.mov_mr32(Reg::Rdx, (fd as i32) * 4, Reg::Rax);
             }
+            0x00 | 0x01 | 0x18 | 0x19 => {
+                // ADD.S / SUB.S / ADDA.S / SUBA.S via guarded SSE2 scalar float
+                // (MXCSR is already RTZ + FTZ + DAZ); bails to exact `jit_cop1_helper`
+                // on exp==255, |ea-eb|>=64, overflow, or potential underflow.
+                let is_sub = matches!(w.funct(), 0x01 | 0x19);
+                let to_acc = matches!(w.funct(), 0x18 | 0x19);
+                let lbl_helper = a.new_label();
+                let lbl_done = a.new_label();
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+                a.mov_rm32(Reg::Rax, Reg::Rdx, (fs as i32) * 4);
+                a.mov_rm32(Reg::Rcx, Reg::Rdx, (ft as i32) * 4);
+                a.movd_xr(Xmm::Xmm0, Reg::Rax);
+                a.movd_xr(Xmm::Xmm1, Reg::Rcx);
+                // Extract biased exponents `ea` (R8) and `eb` (R9).
+                a.shr_ri32(Reg::Rax, 23);
+                a.and_ri32(Reg::Rax, 0xFF);
+                a.mov_rr32(Reg::R8, Reg::Rax);
+                a.cmp_ri32(Reg::R8, 0xFF);
+                a.jcc(Cc::E, lbl_helper);
+                a.shr_ri32(Reg::Rcx, 23);
+                a.and_ri32(Reg::Rcx, 0xFF);
+                a.mov_rr32(Reg::R9, Reg::Rcx);
+                a.cmp_ri32(Reg::R9, 0xFF);
+                a.jcc(Cc::E, lbl_helper);
+                // If both non-zero, require |ea - eb| < 64 (PS2 finite alignment shifter).
+                let lbl_exp_ok = a.new_label();
+                a.test_rr32(Reg::R8, Reg::R8);
+                a.jcc(Cc::E, lbl_exp_ok);
+                a.test_rr32(Reg::R9, Reg::R9);
+                a.jcc(Cc::E, lbl_exp_ok);
+                a.sub_rr32(Reg::Rax, Reg::R9);
+                a.add_ri32(Reg::Rax, 63);
+                a.cmp_ri32(Reg::Rax, 127);
+                a.jcc(Cc::Ae, lbl_helper);
+                a.bind(lbl_exp_ok);
+                if is_sub {
+                    a.subss_xx(Xmm::Xmm0, Xmm::Xmm1);
+                } else {
+                    a.addss_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+                a.movd_rx(Reg::Rsi, Xmm::Xmm0);
+                a.mov_rr32(Reg::Rax, Reg::Rsi);
+                a.and_ri32(Reg::Rax, 0x7FFF_FFFF);
+                a.cmp_ri32(Reg::Rax, 0x7F7F_FFFF);
+                a.jcc(Cc::Ae, lbl_helper);
+                // Guard potential underflow when result exponent is 0 and both inputs < 25.
+                let lbl_res_ok = a.new_label();
+                a.test_ri32(Reg::Rax, 0x7F80_0000);
+                a.jcc(Cc::Ne, lbl_res_ok);
+                a.mov_rr32(Reg::Rcx, Reg::R8);
+                a.or_rr32(Reg::Rcx, Reg::R9);
+                a.jcc(Cc::E, lbl_res_ok);
+                a.cmp_ri32(Reg::R8, 25);
+                a.jcc(Cc::Ae, lbl_res_ok);
+                a.cmp_ri32(Reg::R9, 25);
+                a.jcc(Cc::B, lbl_helper);
+                a.bind(lbl_res_ok);
+                if to_acc {
+                    a.mov_mr32(Reg::Rbp, OFF_FPU_ACC, Reg::Rsi);
+                } else {
+                    a.mov_mr32(Reg::Rdx, (fd as i32) * 4, Reg::Rsi);
+                }
+                a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FCR31);
+                a.and_ri32(Reg::Rax, !ps2_ee::cop1::FCR31_CAUSE_MASK);
+                a.mov_mr32(Reg::Rbp, OFF_FCR31, Reg::Rax);
+                a.jmp(lbl_done);
+                a.bind(lbl_helper);
+                a.mov_rr64(Reg::Rdi, Reg::Rbp);
+                a.mov_ri32(Reg::Rsi, w.0);
+                a.call_mem(Reg::Rbp, OFF_COP1_HELPER);
+                a.bind(lbl_done);
+            }
+            0x02 | 0x1A => {
+                // MUL.S / MULA.S via guarded SSE2 scalar float.
+                let to_acc = w.funct() == 0x1A;
+                let lbl_helper = a.new_label();
+                let lbl_done = a.new_label();
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+                a.mov_rm32(Reg::Rax, Reg::Rdx, (fs as i32) * 4);
+                a.mov_rm32(Reg::Rcx, Reg::Rdx, (ft as i32) * 4);
+                a.movd_xr(Xmm::Xmm0, Reg::Rax);
+                a.movd_xr(Xmm::Xmm1, Reg::Rcx);
+                // Guard PS2 Booth bit-0 carry omission: can only affect result
+                // when `(b & 2) != 0 && (a & 0x3F_FFFF) == 0`.
+                let lbl_booth_ok = a.new_label();
+                a.test_ri32(Reg::Rcx, 2);
+                a.jcc(Cc::E, lbl_booth_ok);
+                a.test_ri32(Reg::Rax, 0x003F_FFFF);
+                a.jcc(Cc::E, lbl_helper);
+                a.bind(lbl_booth_ok);
+                a.shr_ri32(Reg::Rax, 23);
+                a.and_ri32(Reg::Rax, 0xFF);
+                a.cmp_ri32(Reg::Rax, 0xFF);
+                a.jcc(Cc::E, lbl_helper);
+                a.shr_ri32(Reg::Rcx, 23);
+                a.and_ri32(Reg::Rcx, 0xFF);
+                a.cmp_ri32(Reg::Rcx, 0xFF);
+                a.jcc(Cc::E, lbl_helper);
+                a.mulss_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.movd_rx(Reg::Rsi, Xmm::Xmm0);
+                a.mov_rr32(Reg::R8, Reg::Rsi);
+                a.and_ri32(Reg::R8, 0x7FFF_FFFF);
+                a.cmp_ri32(Reg::R8, 0x7F7F_FFFF);
+                a.jcc(Cc::Ae, lbl_helper);
+                let lbl_res_ok = a.new_label();
+                a.test_ri32(Reg::R8, 0x7F80_0000);
+                a.jcc(Cc::Ne, lbl_res_ok);
+                a.test_rr32(Reg::Rax, Reg::Rax);
+                a.jcc(Cc::E, lbl_res_ok);
+                a.test_rr32(Reg::Rcx, Reg::Rcx);
+                a.jcc(Cc::Ne, lbl_helper);
+                a.bind(lbl_res_ok);
+                if to_acc {
+                    a.mov_mr32(Reg::Rbp, OFF_FPU_ACC, Reg::Rsi);
+                } else {
+                    a.mov_mr32(Reg::Rdx, (fd as i32) * 4, Reg::Rsi);
+                }
+                a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FCR31);
+                a.and_ri32(Reg::Rax, !ps2_ee::cop1::FCR31_CAUSE_MASK);
+                a.mov_mr32(Reg::Rbp, OFF_FCR31, Reg::Rax);
+                a.jmp(lbl_done);
+                a.bind(lbl_helper);
+                a.mov_rr64(Reg::Rdi, Reg::Rbp);
+                a.mov_ri32(Reg::Rsi, w.0);
+                a.call_mem(Reg::Rbp, OFF_COP1_HELPER);
+                a.bind(lbl_done);
+            }
+            0x1C..=0x1F => {
+                // MADD.S / MSUB.S / MADDA.S / MSUBA.S via guarded SSE2 scalar float.
+                let is_sub = matches!(w.funct(), 0x1D | 0x1F);
+                let to_acc = matches!(w.funct(), 0x1E | 0x1F);
+                let lbl_helper = a.new_label();
+                let lbl_done = a.new_label();
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+                a.mov_rm32(Reg::Rax, Reg::Rdx, (fs as i32) * 4);
+                a.mov_rm32(Reg::Rcx, Reg::Rdx, (ft as i32) * 4);
+                a.movd_xr(Xmm::Xmm0, Reg::Rax);
+                a.movd_xr(Xmm::Xmm1, Reg::Rcx);
+                let lbl_booth_ok = a.new_label();
+                a.test_ri32(Reg::Rcx, 2);
+                a.jcc(Cc::E, lbl_booth_ok);
+                a.test_ri32(Reg::Rax, 0x003F_FFFF);
+                a.jcc(Cc::E, lbl_helper);
+                a.bind(lbl_booth_ok);
+                a.shr_ri32(Reg::Rax, 23);
+                a.and_ri32(Reg::Rax, 0xFF);
+                a.cmp_ri32(Reg::Rax, 0xFF);
+                a.jcc(Cc::E, lbl_helper);
+                a.shr_ri32(Reg::Rcx, 23);
+                a.and_ri32(Reg::Rcx, 0xFF);
+                a.cmp_ri32(Reg::Rcx, 0xFF);
+                a.jcc(Cc::E, lbl_helper);
+                a.mulss_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.movd_rx(Reg::Rsi, Xmm::Xmm0);
+                // Bail if intermediate product overflowed or underflowed (PS2 keeps unclamped exp).
+                a.mov_rr32(Reg::R9, Reg::Rsi);
+                a.and_ri32(Reg::R9, 0x7FFF_FFFF);
+                a.cmp_ri32(Reg::R9, 0x7F7F_FFFF);
+                a.jcc(Cc::Ae, lbl_helper);
+                a.shr_ri32(Reg::R9, 23); // R9 = e_prod
+                let lbl_prod_ok = a.new_label();
+                a.test_rr32(Reg::R9, Reg::R9);
+                a.jcc(Cc::Ne, lbl_prod_ok);
+                a.test_rr32(Reg::Rax, Reg::Rax);
+                a.jcc(Cc::E, lbl_prod_ok);
+                a.test_rr32(Reg::Rcx, Reg::Rcx);
+                a.jcc(Cc::Ne, lbl_helper);
+                a.bind(lbl_prod_ok);
+                // Load accumulator `acc`, guard `e_acc != 0xFF` and `|e_acc - e_prod| < 64`.
+                a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FPU_ACC);
+                a.movd_xr(Xmm::Xmm2, Reg::Rax);
+                a.shr_ri32(Reg::Rax, 23);
+                a.and_ri32(Reg::Rax, 0xFF);
+                a.mov_rr32(Reg::R8, Reg::Rax); // R8 = e_acc
+                a.cmp_ri32(Reg::R8, 0xFF);
+                a.jcc(Cc::E, lbl_helper);
+                let lbl_exp_ok = a.new_label();
+                a.test_rr32(Reg::R8, Reg::R8);
+                a.jcc(Cc::E, lbl_exp_ok);
+                a.test_rr32(Reg::R9, Reg::R9);
+                a.jcc(Cc::E, lbl_exp_ok);
+                a.sub_rr32(Reg::Rax, Reg::R9);
+                a.add_ri32(Reg::Rax, 63);
+                a.cmp_ri32(Reg::Rax, 127);
+                a.jcc(Cc::Ae, lbl_helper);
+                a.bind(lbl_exp_ok);
+                if is_sub {
+                    a.subss_xx(Xmm::Xmm2, Xmm::Xmm0);
+                } else {
+                    a.addss_xx(Xmm::Xmm2, Xmm::Xmm0);
+                }
+                a.movd_rx(Reg::Rsi, Xmm::Xmm2);
+                a.mov_rr32(Reg::Rax, Reg::Rsi);
+                a.and_ri32(Reg::Rax, 0x7FFF_FFFF);
+                a.cmp_ri32(Reg::Rax, 0x7F7F_FFFF);
+                a.jcc(Cc::Ae, lbl_helper);
+                let lbl_res_ok = a.new_label();
+                a.test_ri32(Reg::Rax, 0x7F80_0000);
+                a.jcc(Cc::Ne, lbl_res_ok);
+                a.mov_rr32(Reg::Rcx, Reg::R8);
+                a.or_rr32(Reg::Rcx, Reg::R9);
+                a.jcc(Cc::E, lbl_res_ok);
+                a.cmp_ri32(Reg::R8, 25);
+                a.jcc(Cc::Ae, lbl_res_ok);
+                a.cmp_ri32(Reg::R9, 25);
+                a.jcc(Cc::B, lbl_helper);
+                a.bind(lbl_res_ok);
+                if to_acc {
+                    a.mov_mr32(Reg::Rbp, OFF_FPU_ACC, Reg::Rsi);
+                } else {
+                    a.mov_mr32(Reg::Rdx, (fd as i32) * 4, Reg::Rsi);
+                }
+                a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FCR31);
+                a.and_ri32(Reg::Rax, !ps2_ee::cop1::FCR31_CAUSE_MASK);
+                a.mov_mr32(Reg::Rbp, OFF_FCR31, Reg::Rax);
+                a.jmp(lbl_done);
+                a.bind(lbl_helper);
+                a.mov_rr64(Reg::Rdi, Reg::Rbp);
+                a.mov_ri32(Reg::Rsi, w.0);
+                a.call_mem(Reg::Rbp, OFF_COP1_HELPER);
+                a.bind(lbl_done);
+            }
+            0x24 => {
+                // CVT.W.S fd, fs: truncate toward zero, clamping |x| >= 2^31.
+                let lbl_clamp = a.new_label();
+                let lbl_done = a.new_label();
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+                a.mov_rm32(Reg::Rax, Reg::Rdx, (fs as i32) * 4);
+                a.mov_rr32(Reg::Rcx, Reg::Rax);
+                a.and_ri32(Reg::Rcx, 0x7FFF_FFFF);
+                a.cmp_ri32(Reg::Rcx, 0x4F00_0000);
+                a.jcc(Cc::Ae, lbl_clamp);
+                a.movd_xr(Xmm::Xmm0, Reg::Rax);
+                a.cvttss2si_rx(Reg::Rax, Xmm::Xmm0);
+                a.jmp(lbl_done);
+                a.bind(lbl_clamp);
+                // Sign bit set -> i32::MIN (0x8000_0000), else i32::MAX (0x7FFF_FFFF).
+                a.mov_ri32(Reg::Rcx, 0x7FFF_FFFF);
+                a.mov_ri32(Reg::Rsi, 0x8000_0000);
+                a.test_rr32(Reg::Rax, Reg::Rax);
+                a.cmovcc32(Cc::S, Reg::Rcx, Reg::Rsi);
+                a.mov_rr32(Reg::Rax, Reg::Rcx);
+                a.bind(lbl_done);
+                a.mov_mr32(Reg::Rdx, (fd as i32) * 4, Reg::Rax);
+            }
+            0x28 | 0x29 => {
+                // MAX.S (0x28) / MIN.S (0x29): exact sign-magnitude total order (-0.0 < +0.0).
+                let is_min = w.funct() == 0x29;
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+                a.mov_rm32(Reg::R8, Reg::Rdx, (fs as i32) * 4);
+                a.mov_rm32(Reg::R9, Reg::Rdx, (ft as i32) * 4);
+                a.mov_rr32(Reg::Rax, Reg::R8);
+                emit_ps2_minmax_key(a, Reg::Rax, Reg::Rsi);
+                a.mov_rr32(Reg::Rcx, Reg::R9);
+                emit_ps2_minmax_key(a, Reg::Rcx, Reg::Rsi);
+                a.cmp_rr32(Reg::Rax, Reg::Rcx);
+                a.cmovcc32(if is_min { Cc::G } else { Cc::L }, Reg::R8, Reg::R9);
+                a.mov_mr32(Reg::Rdx, (fd as i32) * 4, Reg::R8);
+            }
             0x30 => {
                 // C.F.S
                 a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FCR31);
@@ -3103,10 +3375,11 @@ fn emit_cop1(
             }
         },
         0x14 => {
-            // CVT.S.W fd, fs
-            a.mov_rr64(Reg::Rdi, Reg::Rbp);
-            a.mov_ri32(Reg::Rsi, w.0);
-            a.call_mem(Reg::Rbp, OFF_COP1_HELPER);
+            // CVT.S.W fd, fs: exact RTZ signed i32 -> f32 (MXCSR is already RTZ).
+            a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
+            a.mov_rm32(Reg::Rax, Reg::Rdx, (fs as i32) * 4);
+            a.cvtsi2ss_xr(Xmm::Xmm0, Reg::Rax);
+            a.movss_mx(Reg::Rdx, (fd as i32) * 4, Xmm::Xmm0);
         }
         _ => unreachable!("non-inlineable COP1 fmt"),
     }
@@ -3261,6 +3534,32 @@ fn build_vu_lane_masks() -> [[u32; 4]; 16] {
     masks
 }
 
+fn build_mac_to_status_lut() -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    for (mac, slot) in lut.iter_mut().enumerate() {
+        let z = u16::from((mac & 0x0F) != 0);
+        let s = u16::from((mac & 0xF0) != 0);
+        let cur = z | (s << 1);
+        *slot = cur | (cur << 6);
+    }
+    lut
+}
+
+/// Converts a PS2 float bit pattern in `reg` to its signed `i32` total-order
+/// key for `MAX.S`/`MIN.S` (`-0.0 < +0.0`, denormals flushed to signed zero).
+fn emit_ps2_minmax_key(a: &mut Asm, reg: Reg, tmp: Reg) {
+    let lbl_norm = a.new_label();
+    a.test_ri32(reg, 0x7F80_0000);
+    a.jcc(Cc::Ne, lbl_norm);
+    a.and_ri32(reg, 0x8000_0000);
+    a.bind(lbl_norm);
+    // If negative (bit 31 == 1): `-(mag) - 1 == reg ^ 0x7FFF_FFFF`.
+    a.mov_rr32(tmp, reg);
+    a.sar_ri32(tmp, 31);
+    a.and_ri32(tmp, 0x7FFF_FFFF);
+    a.xor_rr32(reg, tmp);
+}
+
 #[inline]
 fn can_inline_cop2_sse2(word: u32) -> bool {
     let fmt = ((word >> 21) & 0x1F) as u8;
@@ -3269,14 +3568,17 @@ fn can_inline_cop2_sse2(word: u32) -> bool {
         0x10..=0x1F => {
             let func = (word & 0x3F) as u8;
             match func {
-                // FMAC ops (`VADD*`, `VSUB*`, `VMUL*`, `VMADD*`, `VMSUB*`, `VOPMSUB`);
-                // `VMAX`/`VMIN` stay on `jit_cop2_helper` for exact PS2 sign-magnitude order.
-                0x00..=0x0F | 0x18..=0x1C | 0x1E | 0x20..=0x2A | 0x2C..=0x2E => true,
+                // FMAC ops (`VADD*`, `VSUB*`, `VMUL*`, `VMADD*`, `VMSUB*`, `VOPMSUB`)
+                // and exact PS2 sign-magnitude `VMAX*`/`VMIN*`.
+                0x00..=0x2F => true,
                 0x3C..=0x3F => {
                     let op2 = (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2);
-                    // Accumulator FMAC ops + flag-free `VABS`/`VNOP`/`VMOVE`/`VMR32`;
-                    // `VITOF*`/`VFTOI*` stay on exact `jit_cop2_helper`.
-                    matches!(op2, 0x00..=0x0F | 0x18..=0x1E | 0x20..=0x2A | 0x2C..=0x31)
+                    // Accumulator FMAC ops + flag-free `VITOF*`/`VABS`/`VNOP`/`VMOVE`/`VMR32`/`VWAITQ`;
+                    // `VFTOI*` stays on exact `jit_cop2_helper`.
+                    matches!(
+                        op2,
+                        0x00..=0x13 | 0x18..=0x1E | 0x20..=0x2A | 0x2C..=0x31 | 0x3B
+                    )
                 }
                 _ => false,
             }
@@ -3334,31 +3636,66 @@ fn emit_vu0_guard_and_flags(a: &mut Asm, val: Xmm, dest: u8, lbl_helper: Label) 
     a.movzx_rm8_sib(Reg::Rcx, Reg::Rbp, Reg::Rcx, 0, OFF_MAC_REV_LUT);
     a.and_ri32(Reg::Rcx, d);
 
-    // 4. Current status (`Z=bit0, S=bit1`; `O=0` guaranteed by guard above) in `Rsi`.
-    a.cmp_ri32(Reg::Rax, 0);
-    a.setcc(Cc::Ne, Reg::Rsi);
-    a.movzx_rr8_32(Reg::Rsi, Reg::Rsi);
-    a.cmp_ri32(Reg::Rcx, 0);
-    a.setcc(Cc::Ne, Reg::Rdi);
-    a.movzx_rr8_32(Reg::Rdi, Reg::Rdi);
-    a.shl_ri32(Reg::Rdi, 1);
-    a.or_rr32(Reg::Rsi, Reg::Rdi);
-
-    // 5. Store `mac_flags = Z | (S << 4)`.
+    // 4. Store `mac_flags = Z | (S << 4)` and look up `(cur | (cur << 6))`
+    //    from `mac_to_status_lut[mac]` in one load.
     a.shl_ri32(Reg::Rcx, 4);
     a.or_rr32(Reg::Rax, Reg::Rcx);
     a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_MAC_PTR);
     a.mov_mr16(Reg::Rcx, 0, Reg::Rax);
-
-    // 6. Update `status_flags` (preserve I/D and sticky bits, OR current into sticky).
-    a.mov_rr32(Reg::Rax, Reg::Rsi);
-    a.shl_ri32(Reg::Rax, 6);
-    a.or_rr32(Reg::Rsi, Reg::Rax);
+    a.movzx_rm16_sib(Reg::Rsi, Reg::Rbp, Reg::Rax, 1, OFF_MAC_TO_STATUS_LUT);
     a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_STATUS_PTR);
     a.movzx_rm16(Reg::Rax, Reg::Rcx, 0);
     a.and_ri32(Reg::Rax, !0x000F);
     a.or_rr32(Reg::Rax, Reg::Rsi);
     a.mov_mr16(Reg::Rcx, 0, Reg::Rax);
+}
+
+/// Exact PS2 sign-magnitude vector `VMAX`/`VMIN` on `Xmm0` and `Xmm1` -> `Xmm0`
+/// (flushes denormals to signed zero; ties pick `Xmm0`). Clobbers `Xmm1..Xmm7`.
+fn emit_cop2_ps2_minmax(a: &mut Asm, is_min: bool) {
+    a.pxor_xx(Xmm::Xmm6, Xmm::Xmm6);
+    a.movups_xm(Xmm::Xmm7, Reg::Rbp, OFF_EXP_MASK);
+    a.movups_xm(Xmm::Xmm5, Reg::Rbp, OFF_ABS_MASK);
+
+    a.movaps_xx(Xmm::Xmm2, Xmm::Xmm0);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm7);
+    a.pcmpeqd_xx(Xmm::Xmm2, Xmm::Xmm6);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm5);
+    a.pandn_xx(Xmm::Xmm2, Xmm::Xmm0);
+    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
+
+    a.movaps_xx(Xmm::Xmm2, Xmm::Xmm1);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm7);
+    a.pcmpeqd_xx(Xmm::Xmm2, Xmm::Xmm6);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm5);
+    a.pandn_xx(Xmm::Xmm2, Xmm::Xmm1);
+    a.movaps_xx(Xmm::Xmm1, Xmm::Xmm2);
+
+    a.movaps_xx(Xmm::Xmm4, Xmm::Xmm0);
+    a.psrad_xi(Xmm::Xmm4, 31);
+    a.movaps_xx(Xmm::Xmm2, Xmm::Xmm0);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm5);
+    a.pxor_xx(Xmm::Xmm2, Xmm::Xmm4);
+    a.psubd_xx(Xmm::Xmm2, Xmm::Xmm4);
+
+    a.movaps_xx(Xmm::Xmm4, Xmm::Xmm1);
+    a.psrad_xi(Xmm::Xmm4, 31);
+    a.movaps_xx(Xmm::Xmm3, Xmm::Xmm1);
+    a.pand_xx(Xmm::Xmm3, Xmm::Xmm5);
+    a.pxor_xx(Xmm::Xmm3, Xmm::Xmm4);
+    a.psubd_xx(Xmm::Xmm3, Xmm::Xmm4);
+
+    let mask_reg = if is_min {
+        a.pcmpgtd_xx(Xmm::Xmm2, Xmm::Xmm3);
+        Xmm::Xmm2
+    } else {
+        a.pcmpgtd_xx(Xmm::Xmm3, Xmm::Xmm2);
+        Xmm::Xmm3
+    };
+    a.pand_xx(Xmm::Xmm1, mask_reg);
+    a.pandn_xx(mask_reg, Xmm::Xmm0);
+    a.por_xx(Xmm::Xmm1, mask_reg);
+    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm1);
 }
 
 /// Emits native x86_64/SSE2 for an inlineable VU0 COP2 macro-mode instruction
@@ -3439,6 +3776,42 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label) {
             if fd != 0 {
                 store_masked(a, Reg::Rdx, (fd as i32) * 16, 0x0E, Xmm::Xmm2);
             }
+            return;
+        }
+        if matches!(func, 0x10..=0x17 | 0x1D | 0x1F | 0x2B | 0x2F) {
+            if fd == 0 || dest == 0 {
+                return;
+            }
+            a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
+            let is_min = match func {
+                0x10..=0x13 => {
+                    load_rhs_bc(a, Reg::Rdx, ft, func & 3);
+                    false
+                }
+                0x14..=0x17 => {
+                    load_rhs_bc(a, Reg::Rdx, ft, func & 3);
+                    true
+                }
+                0x1D => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    false
+                }
+                0x1F => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    true
+                }
+                0x2B => {
+                    a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                    false
+                }
+                0x2F => {
+                    a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
+                    true
+                }
+                _ => unreachable!(),
+            };
+            emit_cop2_ps2_minmax(a, is_min);
+            store_masked(a, Reg::Rdx, (fd as i32) * 16, dest, Xmm::Xmm0);
             return;
         }
         if dest == 0 {
@@ -3567,7 +3940,7 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label) {
     // Special2 (`func >= 0x3C`).
     let op2 = (func & 3) | ((fd as u8) << 2);
     match op2 {
-        0x2F => {} // VNOP
+        0x2F | 0x3B => {} // VNOP / VWAITQ (idle VU0 guarantees !running && !fdiv.busy)
         0x2E => {
             // VOPMULA: acc.xyz = fs.yzx * ft.zxy
             a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
@@ -3578,6 +3951,24 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label) {
             emit_vu0_guard_and_flags(a, Xmm::Xmm0, 0x0E, lbl_helper);
             a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
             store_masked(a, Reg::Rcx, 0, 0x0E, Xmm::Xmm0);
+        }
+        0x10..=0x13 => {
+            if ft == 0 || dest == 0 {
+                return;
+            }
+            a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
+            a.cvtdq2ps_xx(Xmm::Xmm0, Xmm::Xmm0);
+            let scale_off = match op2 {
+                0x11 => Some(OFF_ITOF4_SCALE),
+                0x12 => Some(OFF_ITOF12_SCALE),
+                0x13 => Some(OFF_ITOF15_SCALE),
+                _ => None,
+            };
+            if let Some(off) = scale_off {
+                a.movups_xm(Xmm::Xmm1, Reg::Rbp, off);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            store_masked(a, Reg::Rdx, (ft as i32) * 16, dest, Xmm::Xmm0);
         }
         0x1D | 0x30 | 0x31 => {
             if ft == 0 || dest == 0 {
@@ -5252,5 +5643,290 @@ mod tests {
         let _ = jit2.run_slice(&mut ee_j2, 20, u32::MAX, u32::MAX, &mut bus_jit, |_, _| 20);
         assert_eq!(ee_j2.gpr, ee_i2.gpr);
         assert_eq!(ee_j2.pc, ee_i2.pc);
+    }
+
+    #[test]
+    fn jit_inline_sse2_cop1_matches_interpreter_bit_for_bit_on_edge_cases() {
+        // Test every inlined COP1 op (`ADD.S`, `SUB.S`, `MUL.S`, `ADDA.S`, `SUBA.S`,
+        // `MULA.S`, `MADD.S`, `MSUB.S`, `MADDA.S`, `MSUBA.S`, `CVT.W.S`, `CVT.S.W`,
+        // `MAX.S`, `MIN.S`) across normal, zero, denormal, exp=255, Booth carry,
+        // large exponent diff (>= 64), overflow, underflow, and cancellation cases.
+        let cop1_s = |ft: u32, fs: u32, fd: u32, funct: u32| -> u32 {
+            (0x11 << 26) | (0x10 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | funct
+        };
+        let cvt_s_w = |fs: u32, fd: u32| -> u32 {
+            (0x11 << 26) | (0x14 << 21) | (fs << 11) | (fd << 6) | 0x20
+        };
+
+        let samples: &[u32] = &[
+            0x0000_0000, // +0.0
+            0x8000_0000, // -0.0
+            0x0000_0001, // +denormal
+            0x8040_0000, // -denormal
+            0x3F80_0000, // +1.0
+            0xBF80_0000, // -1.0
+            0x3FFF_FFFF, // Booth bit-0 carry test (mb & 2 != 0)
+            0x4000_0000, // +2.0 (ma & 0x3F_FFFF == 0)
+            0x3F00_0000, // +0.5
+            0x4049_0FDB, // ~pi
+            0xC2C8_0000, // -100.0
+            0x1F80_0000, // 2^-64 (|ea-eb| >= 64 vs 1.0)
+            0x0C00_0000, // exp = 24 (near underflow threshold)
+            0x0B80_0000, // exp = 23
+            0x0080_0001, // smallest normal
+            0x7F7F_FFFE, // below RTZ overflow guard
+            0x7F7F_FFFF, // RTZ max finite
+            0x7F80_0000, // PS2 finite exp=255
+            0x7FFF_FFFF, // PS2 max positive
+            0xFFFF_FFFF, // PS2 max negative
+            0x4EFF_FFFF, // just below 2^31
+            0x4F00_0000, // +2^31 (CVT.W.S clamp -> i32::MAX)
+            0xCF00_0000, // -2^31 (CVT.W.S clamp -> i32::MIN)
+        ];
+
+        // Program runs one op on f1, f2 (and acc = f3) into f4, plus CVT.W.S/CVT.S.W.
+        let ops: &[u32] = &[
+            cop1_s(2, 1, 4, 0x00),  // ADD.S f4, f1, f2
+            cop1_s(2, 1, 5, 0x01),  // SUB.S f5, f1, f2
+            cop1_s(2, 1, 6, 0x02),  // MUL.S f6, f1, f2
+            cop1_s(2, 1, 0, 0x18),  // ADDA.S f1, f2
+            cop1_s(2, 1, 7, 0x1C),  // MADD.S f7, f1, f2
+            cop1_s(2, 1, 0, 0x19),  // SUBA.S f1, f2
+            cop1_s(2, 1, 8, 0x1D),  // MSUB.S f8, f1, f2
+            cop1_s(2, 1, 0, 0x1A),  // MULA.S f1, f2
+            cop1_s(2, 1, 0, 0x1E),  // MADDA.S f1, f2
+            cop1_s(2, 1, 0, 0x1F),  // MSUBA.S f1, f2
+            cop1_s(0, 1, 9, 0x24),  // CVT.W.S f9, f1
+            cvt_s_w(9, 10),         // CVT.S.W f10, f9
+            cop1_s(2, 1, 11, 0x28), // MAX.S f11, f1, f2
+            cop1_s(2, 1, 12, 0x29), // MIN.S f12, f1, f2
+            0x1000_FFFF,            // beq $0, $0, -1
+            0x0000_0000,            // nop
+        ];
+
+        let mut bus_i = TestBus::new();
+        let mut bus_j = TestBus::new();
+        bus_i.write_words(0x0010_0000, ops);
+        bus_j.write_words(0x0010_0000, ops);
+        let mut jit = EeJit::new().expect("EeJit initializes");
+
+        for &a in samples {
+            for &b in samples {
+                let mut ee_i = Ee::new();
+                ee_i.pc = 0x0010_0000;
+                ee_i.next_pc = 0x0010_0004;
+                ee_i.cop1.fpr[1] = a;
+                ee_i.cop1.fpr[2] = b;
+                ee_i.cop1.acc = a ^ 0x0080_0000;
+                let mut ee_j = ee_i.clone();
+
+                let _ = ee_i.run_slice(40, u32::MAX, u32::MAX, &mut bus_i, |_, _| 40);
+                let _ = jit.run_slice(&mut ee_j, 40, u32::MAX, u32::MAX, &mut bus_j, |_, _| 40);
+
+                assert_eq!(
+                    ee_j.cop1.fpr, ee_i.cop1.fpr,
+                    "COP1 FPR mismatch for a=0x{a:08x}, b=0x{b:08x}"
+                );
+                assert_eq!(
+                    ee_j.cop1.acc, ee_i.cop1.acc,
+                    "COP1 ACC mismatch for a=0x{a:08x}, b=0x{b:08x}"
+                );
+                assert_eq!(
+                    ee_j.cop1.fcr31, ee_i.cop1.fcr31,
+                    "COP1 FCR31 mismatch for a=0x{a:08x}, b=0x{b:08x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jit_inline_sse2_cop2_vmax_vmin_vitof_vwaitq_and_mac_status_lut() {
+        struct Vu0MockBus {
+            ram: Vec<u8>,
+            scratchpad: Vec<u8>,
+            vf: [[u32; 4]; 32],
+            acc: [u32; 4],
+            q: u32,
+            i_reg: u32,
+            mac: u16,
+            status: u16,
+            helper_calls: usize,
+        }
+
+        impl Vu0MockBus {
+            fn new() -> Self {
+                let mut vf = [[0u32; 4]; 32];
+                vf[0] = [0, 0, 0, 0x3F80_0000];
+                Self {
+                    ram: vec![0u8; RAM_LEN],
+                    scratchpad: vec![0u8; SCRATCHPAD_LEN as usize],
+                    vf,
+                    acc: [0; 4],
+                    q: 0x3F80_0000,
+                    i_reg: 0xBF80_0000, // -1.0
+                    mac: 0,
+                    status: 0,
+                    helper_calls: 0,
+                }
+            }
+
+            fn write_words(&mut self, addr: u32, words: &[u32]) {
+                let mut off = (addr as usize) & (RAM_LEN - 1);
+                for &w in words {
+                    self.ram[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                    off += 4;
+                }
+            }
+        }
+
+        impl Device for Vu0MockBus {
+            fn read8(&mut self, offset: u32, _now: Cycle) -> (u8, Cost) {
+                (self.ram.get(offset as usize).copied().unwrap_or(0), 0)
+            }
+            fn read16(&mut self, offset: u32, _now: Cycle) -> (u16, Cost) {
+                let b = self.ram.get(offset as usize..offset as usize + 2).unwrap_or(&[0; 2]);
+                (u16::from_le_bytes([b[0], b[1]]), 0)
+            }
+            fn read32(&mut self, offset: u32, _now: Cycle) -> (u32, Cost) {
+                let b = self.ram.get(offset as usize..offset as usize + 4).unwrap_or(&[0; 4]);
+                (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), 0)
+            }
+            fn read64(&mut self, offset: u32, _now: Cycle) -> (u64, Cost) {
+                let b = self.ram.get(offset as usize..offset as usize + 8).unwrap_or(&[0; 8]);
+                (u64::from_le_bytes(b.try_into().unwrap()), 0)
+            }
+            fn read128(&mut self, offset: u32, _now: Cycle) -> (u128, Cost) {
+                let b = self.ram.get(offset as usize..offset as usize + 16).unwrap_or(&[0; 16]);
+                (u128::from_le_bytes(b.try_into().unwrap()), 0)
+            }
+            fn write8(&mut self, offset: u32, value: u8, _now: Cycle) -> Cost {
+                if let Some(s) = self.ram.get_mut(offset as usize) {
+                    *s = value;
+                }
+                0
+            }
+            fn write16(&mut self, offset: u32, value: u16, _now: Cycle) -> Cost {
+                if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 2) {
+                    s.copy_from_slice(&value.to_le_bytes());
+                }
+                0
+            }
+            fn write32(&mut self, offset: u32, value: u32, _now: Cycle) -> Cost {
+                if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 4) {
+                    s.copy_from_slice(&value.to_le_bytes());
+                }
+                0
+            }
+            fn write64(&mut self, offset: u32, value: u64, _now: Cycle) -> Cost {
+                if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 8) {
+                    s.copy_from_slice(&value.to_le_bytes());
+                }
+                0
+            }
+            fn write128(&mut self, offset: u32, value: u128, _now: Cycle) -> Cost {
+                if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 16) {
+                    s.copy_from_slice(&value.to_le_bytes());
+                }
+                0
+            }
+        }
+
+        impl EeBus for Vu0MockBus {
+            fn scratchpad(&mut self, _now: Cycle) -> &mut [u8] {
+                &mut self.scratchpad
+            }
+            fn exec_cop2(&mut self, _word: u32, _rt: [u32; 4], _now: Cycle) -> Cop2Outcome {
+                self.helper_calls += 1;
+                Cop2Outcome::Completed
+            }
+            fn lqc2(&mut self, _ft: u8, _value: [u32; 4], _now: Cycle) {}
+            fn sqc2(&mut self, _ft: u8, _now: Cycle) -> [u32; 4] {
+                [0; 4]
+            }
+            fn fast_ram(&self) -> Option<&[u8]> {
+                Some(&self.ram)
+            }
+            fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
+                Some(&mut self.ram)
+            }
+            fn fast_vu0_ptrs_mut(
+                &mut self,
+            ) -> Option<(&mut [[u32; 4]; 32], &mut [u32; 4], &mut u32, &mut u32, &mut u16, &mut u16)>
+            {
+                Some((
+                    &mut self.vf,
+                    &mut self.acc,
+                    &mut self.q,
+                    &mut self.i_reg,
+                    &mut self.mac,
+                    &mut self.status,
+                ))
+            }
+        }
+
+        let cop2_s1 = |dest: u32, ft: u32, fs: u32, fd: u32, func: u32| -> u32 {
+            (0x12 << 26) | (1 << 25) | (dest << 21) | (ft << 16) | (fs << 11) | (fd << 6) | func
+        };
+        let cop2_s2 = |dest: u32, ft: u32, fs: u32, op2: u32| -> u32 {
+            (0x12 << 26)
+                | (1 << 25)
+                | (dest << 21)
+                | (ft << 16)
+                | (fs << 11)
+                | ((op2 >> 2) << 6)
+                | 0x3C
+                | (op2 & 3)
+        };
+
+        let mut bus = Vu0MockBus::new();
+        // vf1: [-0.0, +denormal, -5.0, 0x7FFF_FFFF (PS2 exp=255)]
+        bus.vf[1] = [0x8000_0000, 0x0000_0007, f32::to_bits(-5.0), 0x7FFF_FFFF];
+        // vf2: [+0.0, -denormal, +2.0, 0xFFFF_FFFF (PS2 -max)]
+        bus.vf[2] = [0x0000_0000, 0x8000_0009, f32::to_bits(2.0), 0xFFFF_FFFF];
+        // vf3: signed integer test lanes for VITOF0/4/12/15 (including i32::MIN & i32::MAX)
+        bus.vf[3] = [0, 16, (-4096i32) as u32, i32::MAX as u32];
+        // vf4 & vf5 for VADD MAC/status LUT test: produces [0.0, -1.0, +3.0, -0.0]
+        bus.vf[4] = [f32::to_bits(1.0), f32::to_bits(-3.0), f32::to_bits(1.0), 0x8000_0000];
+        bus.vf[5] = [f32::to_bits(-1.0), f32::to_bits(2.0), f32::to_bits(2.0), 0x8000_0000];
+
+        let program = [
+            cop2_s1(0x0F, 2, 1, 6, 0x2B),  // VMAX.xyzw vf6, vf1, vf2
+            cop2_s1(0x0F, 2, 1, 7, 0x2F),  // VMINI.xyzw vf7, vf1, vf2
+            cop2_s2(0x0F, 8, 3, 0x10),     // VITOF0.xyzw vf8, vf3
+            cop2_s2(0x0F, 9, 3, 0x11),     // VITOF4.xyzw vf9, vf3
+            cop2_s2(0x0F, 10, 3, 0x12),    // VITOF12.xyzw vf10, vf3
+            cop2_s2(0x0F, 11, 3, 0x13),    // VITOF15.xyzw vf11, vf3
+            cop2_s2(0x00, 0, 0, 0x3B),     // VWAITQ (idle VU0 no-op)
+            cop2_s1(0x0F, 5, 4, 12, 0x28), // VADD.xyzw vf12, vf4, vf5 (sets MAC/status)
+            0x1000_FFFF,                   // beq $0, $0, -1
+            0x0000_0000,                   // nop
+        ];
+        bus.write_words(0x0010_0000, &program);
+
+        let mut ee = Ee::new();
+        ee.pc = 0x0010_0000;
+        ee.next_pc = 0x0010_0004;
+        // Enable CU2 so COP2 executes natively.
+        ee.cop0.status |= status::CU2;
+
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        let _ = jit.run_slice(&mut ee, 30, u32::MAX, u32::MAX, &mut bus, |_, _| 30);
+
+        assert_eq!(bus.helper_calls, 0, "all inlined COP2 ops must bypass jit_cop2_helper");
+        // VMAX / VMINI match `ps2_max` / `ps2_min`: denormals flush to signed
+        // zero, and -0.0 vs +0.0 ties pick the first operand (`fs`).
+        assert_eq!(bus.vf[6], [0x8000_0000, 0x0000_0000, f32::to_bits(2.0), 0x7FFF_FFFF]);
+        assert_eq!(bus.vf[7], [0x8000_0000, 0x0000_0000, f32::to_bits(-5.0), 0xFFFF_FFFF]);
+        // VITOF0/4/12/15 exact RTZ conversions:
+        // i32::MAX = 0x7FFF_FFFF -> RTZ f32 = 2^31 - 128 = 0x4EFF_FFFF
+        assert_eq!(bus.vf[8], [0, f32::to_bits(16.0), f32::to_bits(-4096.0), 0x4EFF_FFFF]);
+        assert_eq!(bus.vf[9], [0, f32::to_bits(1.0), f32::to_bits(-256.0), 0x4CFF_FFFF]);
+        assert_eq!(bus.vf[10], [0, f32::to_bits(1.0 / 256.0), f32::to_bits(-1.0), 0x48FF_FFFF]);
+        assert_eq!(bus.vf[11], [0, f32::to_bits(1.0 / 2048.0), f32::to_bits(-0.125), 0x477F_FFFF]);
+        // VADD: [0.0, -1.0, 3.0, -0.0] -> Z lanes x,w (bits 3,0 = 0x9), S lanes y,w (bits 6,4 = 0x50)
+        assert_eq!(bus.vf[12], [0x0000_0000, f32::to_bits(-1.0), f32::to_bits(3.0), 0x8000_0000]);
+        assert_eq!(bus.mac, 0x0059);
+        // Z=1, S=1 -> cur=0x3, sticky=0x3<<6=0xC0 -> status=0x00C3
+        assert_eq!(bus.status, 0x00C3);
     }
 }

@@ -1221,6 +1221,7 @@ pub enum Cop2Instr {
 
 /// Decodes an EE 32-bit COP2 instruction word (`opcode == 0x12`) using ps2tek's
 /// `COP2`, `BC2`, `COP2 Special1`, and `COP2 Special2` tables.
+#[inline(always)]
 #[must_use]
 pub fn decode_cop2(word: u32) -> Cop2Instr {
     let opcode = (word >> 26) & 0x3F;
@@ -1381,6 +1382,7 @@ fn decode_micro_special2(word: u32) -> LowerOp {
 ///   standard COP2 `rt`/`rd`/`sa` positions).
 /// - `func = bits 5..0`; for Special2 (`func >= 0x3C`), `opcode = flo | (fhi << 2)`
 ///   where `flo = bits 1..0` and `fhi = bits 10..6` (ps2tek, "COP2 Special2").
+#[inline(always)]
 fn decode_special1(word: u32) -> Cop2Instr {
     let dest = FieldMask::new(((word >> 21) & 0x0F) as u8);
     let ft = ((word >> 16) & 0x1F) as u8;
@@ -1448,6 +1450,7 @@ fn decode_special1(word: u32) -> Cop2Instr {
 }
 
 /// Decodes COP2 Special2 (`opcode = flo | (fhi << 2)` per ps2tek, "COP2 Special2").
+#[inline(always)]
 fn decode_special2(word: u32, dest: FieldMask, ft: u8, fs: u8) -> Cop2Instr {
     let flo = (word & 0x03) as u8;
     let fhi = ((word >> 6) & 0x1F) as u8;

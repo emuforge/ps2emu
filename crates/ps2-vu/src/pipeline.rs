@@ -170,6 +170,7 @@ impl FmacPipe {
     }
 
     /// Returns whether any pending FMAC hazard or delayed flag write is active.
+    #[inline(always)]
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.hazards.iter().any(|e| e.cycles_left > 0)
@@ -244,6 +245,28 @@ impl FdivPipe {
             *status_flags = (*status_flags & !0x0030) | i_bit | d_bit | ((i_bit | d_bit) << 6);
             self.busy = false;
         }
+    }
+
+    /// Advances the FDIV pipeline by up to `max_steps` cycles in O(1),
+    /// returning the number of cycles consumed (at most `cycles_left.max(1)`).
+    #[inline]
+    pub fn advance(&mut self, max_steps: u64, q: &mut u32, status_flags: &mut u16) -> u64 {
+        if !self.busy || max_steps == 0 {
+            return 0;
+        }
+        let need = u64::from(self.cycles_left).max(1);
+        let taken = max_steps.min(need);
+        if taken >= need {
+            self.cycles_left = 0;
+            *q = self.pending_q;
+            let i_bit = u16::from(self.pending_invalid) << 4;
+            let d_bit = u16::from(self.pending_div_zero) << 5;
+            *status_flags = (*status_flags & !0x0030) | i_bit | d_bit | ((i_bit | d_bit) << 6);
+            self.busy = false;
+        } else {
+            self.cycles_left -= taken as u8;
+        }
+        taken
     }
 }
 

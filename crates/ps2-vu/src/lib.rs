@@ -1517,6 +1517,26 @@ impl Timed for Vu {
                 self.at = to;
                 break;
             }
+            if !self.running && !self.e_delay && !self.efu.busy && !self.xgkick.active {
+                while self.at < to && self.fmac.is_active() {
+                    self.fmac.tick(
+                        &mut self.mac_flags,
+                        &mut self.clip_flags,
+                        &mut self.status_flags,
+                    );
+                    self.fdiv.tick(&mut self.q, &mut self.status_flags);
+                    self.at += 1;
+                }
+                if self.at < to && self.fdiv.busy {
+                    let taken =
+                        self.fdiv.advance(to - self.at, &mut self.q, &mut self.status_flags);
+                    self.at += taken;
+                }
+                if !self.fmac.is_active() && !self.fdiv.busy {
+                    self.at = to;
+                }
+                break;
+            }
             self.step_one_cycle();
         }
     }
@@ -1549,6 +1569,68 @@ impl Cop2 for Vu {
             self.at = self.at.max(now);
         } else {
             self.catch_up(now);
+        }
+        // Fast-path direct dispatch for the hottest COP2 control/transfer/launch
+        // opcodes without materializing the full `Cop2Instr` enum.
+        if (word >> 26) == 0x12 {
+            let fmt = ((word >> 21) & 0x1F) as u8;
+            let rt = ((word >> 16) & 0x1F) as u8;
+            let rd = ((word >> 11) & 0x1F) as u8;
+            let interlock = (word & 1) != 0;
+            match fmt {
+                0x01 => {
+                    if interlock && self.running {
+                        return Cop2Outcome::Stalled;
+                    }
+                    return Cop2Outcome::WriteGpr { rt, value: self.read_vf(rd) };
+                }
+                0x02 => {
+                    if interlock && self.running {
+                        return Cop2Outcome::Stalled;
+                    }
+                    return Cop2Outcome::WriteGpr32 { rt, value: self.read_cop2_ctrl(rd) };
+                }
+                0x05 => {
+                    if interlock && self.running && !self.interlock_released {
+                        return Cop2Outcome::Stalled;
+                    }
+                    if interlock {
+                        self.interlock_released = false;
+                    }
+                    self.write_vf(rd, FieldMask::XYZW, rt_value);
+                    return Cop2Outcome::Completed;
+                }
+                0x06 => {
+                    if interlock && self.running && !self.interlock_released {
+                        return Cop2Outcome::Stalled;
+                    }
+                    if interlock {
+                        self.interlock_released = false;
+                    }
+                    self.write_cop2_ctrl(rd, rt_value[0]);
+                    return Cop2Outcome::Completed;
+                }
+                0x10..=0x1F => {
+                    let func = (word & 0x3F) as u8;
+                    if func == 0x38 {
+                        if self.running {
+                            return Cop2Outcome::Stalled;
+                        }
+                        let byte_addr = (((word >> 6) & 0x7FFF) as u16).wrapping_mul(8);
+                        self.start_micro(byte_addr);
+                        return Cop2Outcome::Completed;
+                    }
+                    if func == 0x39 {
+                        if self.running {
+                            return Cop2Outcome::Stalled;
+                        }
+                        let byte_addr = self.cmsar0.wrapping_mul(8);
+                        self.start_micro(byte_addr);
+                        return Cop2Outcome::Completed;
+                    }
+                }
+                _ => {}
+            }
         }
         match decode_cop2(word) {
             Cop2Instr::Qmfc2 { rt, rd, interlock } => {

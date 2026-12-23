@@ -205,24 +205,9 @@ pub const fn flush_denormal(bits: u32) -> u32 {
 }
 
 /// Exact integer square root `floor(sqrt(n))` for `u64`.
+#[inline]
 const fn isqrt_u64(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut bit = 1u64 << ((63 - n.leading_zeros()) & !1);
-    let mut rem = n;
-    let mut res = 0u64;
-    while bit != 0 {
-        let sum = res + bit;
-        if rem >= sum {
-            rem -= sum;
-            res = (res >> 1) + bit;
-        } else {
-            res >>= 1;
-        }
-        bit >>= 2;
-    }
-    res
+    n.isqrt()
 }
 
 /// Adds two unpacked PS2 floats (allowing unclamped intermediate exponents for
