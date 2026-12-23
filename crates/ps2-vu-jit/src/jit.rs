@@ -302,14 +302,35 @@ fn hash_vu_code(code: &[u8]) -> u64 {
     h
 }
 
+/// A register, its fields, and the cycles left until they are ready.
+type PendingWrite = (u8, u8, i32);
+
+/// What [`VuJit::run_to_end_with_release`] has to know of a block.
+#[derive(Clone, Copy)]
+struct ReleaseAtEnd {
+    /// All its pairs, which issue one a cycle.
+    cycles: u8,
+    /// Vector registers that the delay slot reads or writes, a bit for each.
+    delay_uses: u32,
+}
+
 /// One content-hashed compiled VU microprogram sharing the parent `CodeMemory`.
 struct CachedProgram {
     hash: u64,
     code_snapshot: Vec<u8>,
     dispatch: Vec<*const u8>,
     block_cycles: Vec<u8>,
+    /// VU0's blocks that end the program and have their first `M` bit in the pair with the `E`
+    /// bit, by address ([`VuJit::run_to_end_with_release`]).
+    release_at_end: std::collections::HashMap<u16, ReleaseAtEnd>,
     short_dispatch: Vec<*const u8>,
     incoming_links: Vec<Vec<VuLinkSite>>,
+    /// For each address, a bit for each vector register that one of the next pairs reads
+    /// ([`first_reads`]). Empty until a block ends in `JR` or `JALR`.
+    first_reads: Vec<u32>,
+    /// The stall at each address after the given writes, for [`emit_chain_dispatch`]. Compiled
+    /// code has the address of the bytes.
+    jump_stalls: Vec<(Vec<PendingWrite>, Box<[u8]>)>,
     /// Whether this microprogram (or VU0 external `CFC2`) can read 4-cycle FMAC
     /// `MAC` flags (`FMAND`, `FMEQ`, `FMOR`).
     code_reads_mac: bool,
@@ -771,6 +792,24 @@ fn place_mac_flags(
 
 type Pair = (u16, UpperCtrl, UpperOp, LowerOp);
 
+/// See [`ReleaseAtEnd`]. `None` too when a pair may wait for FDIV.
+fn release_at_end(block: &[Pair]) -> Option<ReleaseAtEnd> {
+    let [before @ .., end, delay] = block else { return None };
+    let fdiv = |lower| {
+        matches!(
+            lower,
+            LowerOp::WaitQ | LowerOp::Div { .. } | LowerOp::Sqrt { .. } | LowerOp::Rsqrt { .. }
+        )
+    };
+    if !end.1.m || before.iter().any(|p| p.1.m) || block.iter().any(|p| fdiv(p.3)) {
+        return None;
+    }
+    let mut delay_uses = 0;
+    for_each_fmac_read(delay.2, delay.3, |reg, _| delay_uses |= 1 << (reg & 0x1F));
+    for_each_fmac_write(delay.2, delay.3, |reg, _| delay_uses |= 1 << (reg & 0x1F));
+    Some(ReleaseAtEnd { cycles: block.len() as u8, delay_uses })
+}
+
 /// The pairs of a block with their stalls for FMAC results, one slot for each cycle.
 struct Schedule {
     pairs: Vec<Pair>,
@@ -925,20 +964,37 @@ fn pack_write(reg: u8, mask: u8, left: i32) -> u32 {
     u32::from(reg & 0x1F) | u32::from(mask & 0xF) << 5 | (left as u32 & 7) << 9
 }
 
-/// Whether one of the next pairs at `tpc` reads a register that is not ready when they issue
-/// one a cycle. `left` gives the cycles left for a register and its fields.
-fn waits_for(code: &[u8], tpc: u16, left: impl Fn(u8, u8) -> i32) -> bool {
-    (0..FMAC_LATENCY - 1).any(|i| {
-        let off = (usize::from(tpc) + i * 8) % code.len();
-        let word = |o: usize| u32::from_le_bytes([code[o], code[o + 1], code[o + 2], code[o + 3]]);
-        let (ctrl, upper) = decode_upper(word(off + 4));
-        let lower = if ctrl.i { LowerOp::Nop } else { decode_lower(word(off)) };
-        let mut waits = false;
-        for_each_fmac_read(upper.unwrap_or(UpperOp::Nop), lower, |reg, mask| {
-            waits |= left(reg, mask) > i as i32;
-        });
-        waits
-    })
+/// Whether the pair at `tpc`, which issues in `i` cycles, reads a register that is not ready
+/// then, and its lower operation. `left` gives the cycles left for a register and its fields.
+fn waits_at(code: &[u8], tpc: u16, i: i32, left: impl Fn(u8, u8) -> i32) -> (bool, LowerOp) {
+    let off = usize::from(tpc) % code.len();
+    let word = |o: usize| u32::from_le_bytes([code[o], code[o + 1], code[o + 2], code[o + 3]]);
+    let (ctrl, upper) = decode_upper(word(off + 4));
+    let lower = if ctrl.i { LowerOp::Nop } else { decode_lower(word(off)) };
+    let mut waits = false;
+    for_each_fmac_read(upper.unwrap_or(UpperOp::Nop), lower, |reg, mask| {
+        waits |= left(reg, mask) > i;
+    });
+    (waits, lower)
+}
+
+/// Whether one of the next pairs reads a register that is not ready when they issue one a
+/// cycle: from `tpc` on, which is the pair after a branch if `after_branch`.
+fn waits_for(code: &[u8], tpc: u16, after_branch: bool, left: impl Fn(u8, u8) -> i32) -> bool {
+    let mask = (code.len() - 1) as u16;
+    let waits = |tpc, i| waits_at(code, tpc, i, &left);
+    let target_waits = |br, pc, i: i32| {
+        static_branch_target(br, pc, mask).is_none_or(|target| {
+            (i..FMAC_LATENCY as i32 - 1)
+                .any(|n| waits(target.wrapping_add((n - i) as u16 * 8), n).0)
+        })
+    };
+    let (first, lower) = waits(tpc, 0);
+    let before = tpc.wrapping_sub(8) & mask;
+    first
+        || (1..FMAC_LATENCY as i32 - 1).any(|i| waits(tpc.wrapping_add(i as u16 * 8), i).0)
+        || is_lower_branch(lower) && target_waits(lower, tpc, 2)
+        || after_branch && target_waits(waits(before, 0).1, before, 1)
 }
 
 /// Cycles that the next pairs at `tpc` take longer because of `writes` (register, fields,
@@ -992,7 +1048,7 @@ fn entry_stall(vu: &Vu, tpc: u16) -> u64 {
     if hazards.iter().fold(0, |any, h| any | h.cycles_left) == 0 {
         return 0;
     }
-    if !waits_for(&vu.code, tpc, |reg, mask| i32::from(vu.fmac.hazard_stall(reg, mask))) {
+    if !waits_for(&vu.code, tpc, false, |reg, mask| i32::from(vu.fmac.hazard_stall(reg, mask))) {
         return 0;
     }
     let writes: Vec<_> = hazards
@@ -1210,8 +1266,11 @@ impl VuJit {
             code_snapshot: code.to_vec(),
             dispatch: vec![self.exit_uncompiled_trampoline; self.slots],
             block_cycles: vec![0u8; self.slots],
+            release_at_end: std::collections::HashMap::new(),
             short_dispatch: vec![self.exit_near_limit_trampoline; self.slots],
             incoming_links: vec![Vec::new(); self.slots],
+            first_reads: Vec::new(),
+            jump_stalls: Vec::new(),
             code_reads_mac,
             code_reads_status,
         };
@@ -1258,6 +1317,31 @@ impl VuJit {
             None::<fn(&[u8]) -> usize>,
             StopMode::Cop2Ready { wait_fdiv },
         );
+    }
+
+    /// Runs VU0 to its program's end when that is one block, and a waiting `QMTC2.I` to register
+    /// `vf` can go on after the pair with the `E` bit. Returns the cycle in which it can: the
+    /// delay slot still runs then, and is over before the EE's next instruction. It is done
+    /// first here, so it must not use the register. `None`, with nothing done, in other cases.
+    pub fn run_to_end_with_release(&mut self, vu: &mut Vu, vf: u8, limit: Cycle) -> Option<Cycle> {
+        if self.cached_code_gen != vu.code_gen.0 || vu.e_delay || vu.branch_pending || vu.fdiv.busy
+        {
+            return None;
+        }
+        let tpc = vu.tpc & self.code_mask;
+        let block = *self.programs.get(self.active_prog)?.release_at_end.get(&tpc)?;
+        let end = vu.at + u64::from(block.cycles);
+        if !vu.running
+            || vu.interlock_released
+            || end > limit
+            || block.delay_uses >> (vf & 0x1F) & 1 != 0
+            || entry_stall(vu, tpc) != 0
+        {
+            return None;
+        }
+        self.catch_up_until_cop2_ready_ex(vu, end, false);
+        debug_assert!(!vu.running && vu.at == end);
+        Some(end - 1)
     }
 
     /// Advances VU1 to `to`, streaming `XGKICK` PATH1 quadwords in contiguous
@@ -2260,6 +2344,9 @@ impl VuJit {
         // From here on `pairs` has a slot for each cycle: a stall is an empty pair at the
         // address of the pair that waits.
         let schedule = Schedule::new(&pairs[..count]);
+        let release_at_end = (!is_vu1 && ends_with_ebit && schedule.pairs.len() == count)
+            .then(|| release_at_end(&pairs[..count]))
+            .flatten();
         let body_len = if ends_with_branch || ends_with_ebit {
             schedule.at[count - 2]
         } else if ends_with_xgkick {
@@ -2653,7 +2740,9 @@ impl VuJit {
                             &mut pending_links,
                         );
                     } else {
-                        emit_chain_dispatch(&mut self.asm);
+                        let prog = &mut self.programs[self.active_prog];
+                        let stalls = prog.stalls_at_targets(code, &schedule);
+                        emit_chain_dispatch(&mut self.asm, &schedule, stalls);
                     }
                 }
             } else {
@@ -2698,7 +2787,7 @@ impl VuJit {
                 let same = writes.iter().filter(|w| w.0 == reg && w.1 & mask != 0);
                 same.map(|w| w.2).max().unwrap_or(0)
             };
-            if waits_for(code, pc_at, left) {
+            if waits_for(code, pc_at, delay_fallthrough.is_some(), left) {
                 schedule.emit_exit_writes(&mut self.asm, slot, slot as i32);
             }
             self.asm.mov_rr64(Reg::R13, Reg::R14);
@@ -2807,6 +2896,9 @@ impl VuJit {
 
         prog.dispatch[slot] = ptr;
         prog.block_cycles[slot] = effective_count as u8;
+        if let Some(release) = release_at_end {
+            prog.release_at_end.insert(start_tpc, release);
+        }
 
         for pl in pending_links {
             let site = ptr.wrapping_add(pl.site_off);
@@ -3059,19 +3151,84 @@ fn emit_chain_dispatch_pair(
     a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
 }
 
-/// Direct O(1) block-to-block dispatch for `EDI = next_tpc` (8-byte aligned!).
-fn emit_chain_dispatch(a: &mut Asm) {
+/// Direct O(1) block-to-block dispatch for `EDI = next_tpc` (8-byte aligned!). `stalls` has the
+/// cycles that the program waits at each address, when it can wait at all.
+fn emit_chain_dispatch(a: &mut Asm, schedule: &Schedule, stalls: Option<*const u8>) {
     let lbl_limit = a.new_label();
     a.cmp_rr64(Reg::R13, Reg::R14);
     a.jcc(Cc::Ae, lbl_limit);
+    if let Some(stalls) = stalls {
+        a.mov_ri64(Reg::Rcx, stalls as u64);
+        a.mov_rr32(Reg::Rax, Reg::Rdi);
+        a.shr_ri32(Reg::Rax, 3);
+        a.movzx_rm8_sib(Reg::Rax, Reg::Rcx, Reg::Rax, 0, 0);
+        a.add_rr64(Reg::Rax, Reg::R13);
+        a.cmp_rr64(Reg::Rax, Reg::R14);
+        a.jcc(Cc::Ae, lbl_limit);
+        a.mov_rr64(Reg::R13, Reg::Rax);
+    }
     a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_DISPATCH_PTR);
     // `EDI` is already `slot * 8`, which is the exact byte offset into `[*const u8]`.
     a.jmp_sib(Reg::Rax, Reg::Rdi, 0, 0);
 
     a.bind(lbl_limit);
+    if stalls.is_some() {
+        schedule.emit_exit_writes(a, schedule.pairs.len(), 0);
+        a.mov_rr64(Reg::R13, Reg::R14);
+    }
     a.mov_mr32(Reg::Rbp, OFF_TPC, Reg::Rdi);
     a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
     a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+}
+
+impl CachedProgram {
+    /// The stall at each address of `code` after the block of `schedule`, or `None` when the
+    /// program waits nowhere.
+    fn stalls_at_targets(&mut self, code: &[u8], schedule: &Schedule) -> Option<*const u8> {
+        let writes = schedule.writes_before(schedule.pairs.len());
+        if writes.is_empty() {
+            return None;
+        }
+        let known = self.jump_stalls.iter().position(|(w, _)| *w == writes);
+        let index = known.unwrap_or_else(|| {
+            if self.first_reads.is_empty() {
+                self.first_reads = first_reads(code);
+            }
+            let written = writes.iter().fold(0u32, |set, w| set | 1 << (w.0 & 0x1F));
+            let reads = self.first_reads.iter().enumerate();
+            let stalls = reads.map(|(slot, &reads)| match reads & written {
+                0 => 0,
+                _ => stall_for_writes(code, (slot * 8) as u16, &writes) as u8,
+            });
+            let stalls = stalls.collect();
+            self.jump_stalls.push((writes, stalls));
+            self.jump_stalls.len() - 1
+        });
+        let stalls = &self.jump_stalls[index].1;
+        stalls.iter().any(|&s| s != 0).then_some(stalls.as_ptr())
+    }
+}
+
+/// For each pair of `code`, a bit for each vector register that it or one of the next two reads.
+fn first_reads(code: &[u8]) -> Vec<u32> {
+    let own: Vec<u32> = code
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| {
+            let (ctrl, upper) = decode_upper(u32::from_le_bytes([c[4], c[5], c[6], c[7]]));
+            let lower = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let lower = if ctrl.i { LowerOp::Nop } else { decode_lower(lower) };
+            let mut set = 0;
+            for_each_fmac_read(upper.unwrap_or(UpperOp::Nop), lower, |reg, mask| {
+                set |= u32::from(mask != 0) << (reg & 0x1F);
+            });
+            set
+        })
+        .collect();
+    (0..own.len())
+        .map(|i| (0..FMAC_LATENCY - 1).fold(0, |set, n| set | own[(i + n) % own.len()]))
+        .collect()
 }
 
 #[inline]
@@ -3083,19 +3240,7 @@ const fn can_inline_upper(op: UpperOp) -> bool {
 
 #[inline]
 const fn is_lower_branch(op: LowerOp) -> bool {
-    matches!(
-        op,
-        LowerOp::Branch { .. }
-            | LowerOp::BranchAndLink { .. }
-            | LowerOp::Ibeq { .. }
-            | LowerOp::Ibne { .. }
-            | LowerOp::Ibltz { .. }
-            | LowerOp::Ibgtz { .. }
-            | LowerOp::Iblez { .. }
-            | LowerOp::Ibgez { .. }
-            | LowerOp::Jr { .. }
-            | LowerOp::Jalr { .. }
-    )
+    op.is_branch()
 }
 
 #[inline]
@@ -7225,8 +7370,9 @@ mod tests {
             seed ^= seed << 5;
             (seed >> 8) % n
         };
-        let mut inexact = 0;
-        for case in 0..2000u32 {
+        // Off, by: jumps, looped, sliced, with DIV and WAITQ.
+        let (mut inexact, mut classes) = (0, [0; 12]);
+        for case in 0..3000u32 {
             let mut vu_i = Vu::new(Unit::Vu1);
             vu_i.vf[1..8].fill([f(1.5), f(2.0), f(3.0), f(0.5)]);
             vu_i.vi[1] = 3;
@@ -7259,13 +7405,21 @@ mod tests {
             }
             // A loop: IADDI vi1, vi1, -1; two pairs on, IBNE vi1, vi0.
             let l_dec = 0x40u32 << 25 | 1 << 16 | 1 << 11 | 0x1F << 6 | 0x32;
-            let looped = case % 3 != 0;
+            let looped = case % 3 != 0 && case < 2000;
             if looped {
                 let at = 2 + rnd(count as u32 - 5) as usize;
                 let back = -(1 + at as i32 + 1);
                 let nop = enc_u_nop(UpperCtrl::default());
                 vu_i.write_micro_pair(at - 2, nop, l_dec);
                 vu_i.write_micro_pair(at, nop, 0x29 << 25 | 1 << 11 | (back + 1) as u32 & 0x7FF);
+            }
+            // A jump over some pairs: JR vi2, or JALR vi3, vi2.
+            let jumps = case >= 2000;
+            if jumps {
+                let at = rnd(count as u32 - 4);
+                let l = [0x24 << 25, 0x25 << 25 | 3 << 16][rnd(2) as usize] | 2 << 11;
+                vu_i.vi[2] = (at + 2 + rnd(count as u32 - at - 2)) as u16;
+                vu_i.write_micro_pair(at as usize, enc_u_nop(UpperCtrl::default()), l);
             }
             vu_i.start_micro(0);
             let start = vu_i.clone();
@@ -7286,13 +7440,24 @@ mod tests {
                 assert!(off <= 4, "case {case}, slice {slice}: {} not {}", vu_j.at, vu_i.at);
                 if off != 0 {
                     inexact += 1;
-                    let one_block = !looped && slice == 400;
+                    classes[usize::from(jumps) * 8
+                        + usize::from(looped) * 4
+                        + usize::from(slice != 400) * 2
+                        + usize::from(case % 2 == 0)] += 1;
+                    let one_block = !looped && !jumps && slice == 400;
                     assert!(!one_block || case % 2 == 0, "case {case} has no DIV or WAITQ");
                 }
             }
         }
-        // A stall across blocks comes before the next three pairs, not between them, and one
-        // after two waits for FDIV counts from the last.
-        assert!(inexact <= 130, "{inexact} of 4000 runs take another time");
+        // The runs that take another time than the interpreter's:
+        // - 9 whole runs without FDIV, loops and jumps. Where a block ends, the stall comes before
+        //   the next three pairs and not between them, so a later pair counts from a write that
+        //   came at another time. They are exact when the interpreter runs the pairs that wait.
+        // - 36 runs in slices without FDIV. The same happens where a slice ends, but some of them
+        //   stay off with the interpreter there; what else they lose is not known.
+        // - 90 runs with FDIV, not traced one by one. The length of a wait for FDIV that began in
+        //   an earlier block is not known when a block is compiled.
+        // JR and JALR are in 30 of them, and in 581 if such a jump does not look at its target.
+        assert!(inexact <= 135, "{inexact} of 6000 runs take another time: {classes:?}");
     }
 }

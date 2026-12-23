@@ -27,14 +27,16 @@ use crate::JitStats;
 use crate::a64::{
     Asm, Cond, Label, Reg, Shift, VReg, VecSize, encode_b_rel26, encode_logical_imm32,
 };
+use crate::code_parts::{CodeParts, Dropped};
 use crate::last_store::LastStore;
 use crate::scratchpad::{self, IoOrScratchpad};
 
 /// Size of EE Main RAM in bytes (32 MiB).
 const RAM_LEN: usize = 32 * 1024 * 1024;
 
-/// Executable code cache capacity (32 MiB virtual; fits cleanly inside ±128 MiB `B rel26`).
-const CODE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// The code memory: [`CODE_PARTS`] parts of so many bytes. It takes real memory as it is used.
+const CODE_PART_BYTES: usize = 1024 * 1024;
+const CODE_PARTS: usize = 64;
 
 /// Maximum R5900 instructions compiled into a single basic block.
 const MAX_BLOCK_INSNS: usize = 64;
@@ -805,7 +807,7 @@ struct BlockGuards {
 
 /// Native AArch64 dynamic recompiler for the PlayStation 2 Emotion Engine.
 pub struct EeJit {
-    code: CodeMemory,
+    code: CodeParts,
     enter_fn: EnterFn,
     exit_trampoline: *const u8,
     exit_interp_trampoline: *const u8,
@@ -832,7 +834,7 @@ unsafe impl Send for EeJit {}
 impl core::fmt::Debug for EeJit {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EeJit")
-            .field("code_used", &self.code.used())
+            .field("code_used", &self.code.memory.used())
             .field("stats", &self.stats)
             .finish()
     }
@@ -842,11 +844,17 @@ impl EeJit {
     /// Allocates W^X executable code memory via `forge-jit-memory` and emits
     /// the AAPCS64 entry/exit trampolines.
     pub fn new() -> Result<Self, String> {
-        let mut code = CodeMemory::new(CODE_CACHE_BYTES)
+        Self::with_code_parts(CODE_PARTS, CODE_PART_BYTES)
+    }
+
+    /// The same, with `count` parts of `part_len` bytes for compiled code.
+    pub(crate) fn with_code_parts(count: usize, part_len: usize) -> Result<Self, String> {
+        let mut code = CodeParts::new(count, part_len)
             .map_err(|e| format!("forge-jit-memory allocation failed: {e}"))?;
         let mut asm = Asm::new();
         let (enter_fn, exit_trampoline, exit_interp_trampoline) =
-            emit_trampolines(&mut code, &mut asm)?;
+            emit_trampolines(&mut code.memory, &mut asm)?;
+        code.begin();
 
         let dispatch = vec![DispatchEntry::empty(exit_interp_trampoline); DISPATCH_LEN];
         let code_word_bitmap = vec![0u64; CODE_WORD_BITMAP_WORDS];
@@ -962,9 +970,11 @@ impl EeJit {
 
     /// Discards all compiled blocks and resets the code cache.
     pub fn invalidate_all(&mut self) {
-        self.code.reset();
+        self.code.memory.reset();
         let (enter_fn, exit_trampoline, exit_interp_trampoline) =
-            emit_trampolines(&mut self.code, &mut self.asm).expect("trampolines fit in code cache");
+            emit_trampolines(&mut self.code.memory, &mut self.asm)
+                .expect("trampolines fit in code cache");
+        self.code.begin();
         self.enter_fn = enter_fn;
         self.exit_trampoline = exit_trampoline;
         self.exit_interp_trampoline = exit_interp_trampoline;
@@ -1040,6 +1050,33 @@ impl EeJit {
         self.stats.page_invalidations += 1;
     }
 
+    /// Forgets the blocks of a part of the code memory that is filled anew.
+    fn drop_part(&mut self, old: &Dropped) {
+        for pc in &old.targets {
+            if let Some(sites) = self.incoming_links.get_mut(pc) {
+                sites.retain(|s| !old.contains(s.site));
+                if sites.is_empty() {
+                    self.incoming_links.remove(pc);
+                }
+            }
+        }
+        for &(pc, code) in &old.blocks {
+            let slot = ((pc >> 2) & DISPATCH_MASK) as usize;
+            let entry = self.dispatch[slot];
+            let now = entry.code;
+            if entry.pc == pc && now == code {
+                let slots = &mut self.page_slots[(entry.page_and_len & 0xFFFF) as usize];
+                if let Some(n) = slots.iter().position(|&s| s as usize == slot) {
+                    slots.swap_remove(n);
+                }
+                self.dispatch[slot] = DispatchEntry::empty(self.exit_interp_trampoline);
+                self.unlink_pc(pc);
+                self.stats.blocks_dropped += 1;
+            }
+        }
+        self.stats.parts_dropped += 1;
+    }
+
     fn unlink_pc(&mut self, pc: u32) {
         if let Some(sites) = self.incoming_links.get(&pc) {
             for &ls in sites {
@@ -1048,7 +1085,7 @@ impl EeJit {
                     // SAFETY: `EeJit` is not executing compiled code during invalidation,
                     // and `ls.site`/`ls.fallback` are valid 4-byte aligned pointers in `self.code`.
                     unsafe {
-                        let _ = self.code.patch(ls.site, &word.to_le_bytes());
+                        let _ = self.code.memory.patch(ls.site, &word.to_le_bytes());
                     }
                 }
             }
@@ -1460,10 +1497,8 @@ impl EeJit {
             self.has_nonlinear_blocks = true;
         }
 
-        if self.code.used() + 32_768 > self.code.capacity() {
-            self.invalidate_all();
-            self.cached_tlb_ctx = ee.cop0.fast_tlb_key();
-            self.cached_fast_flags = ee.cop0.fast_ram_flags();
+        if let Some(old) = self.code.make_room() {
+            self.drop_part(&old);
         }
 
         let page_end_off = ((phys_start as usize) & !0x0FFF) + 0x1000;
@@ -1720,7 +1755,6 @@ impl EeJit {
         pending_links: &[PendingLink],
     ) -> Option<(*const u8, u16)> {
         let bytes = self.asm.finish();
-        self.code.align(16);
         let code_ptr = self.code.push(bytes)?;
 
         // Resolve outgoing direct links to already-compiled targets and record link sites.
@@ -1737,7 +1771,7 @@ impl EeJit {
                 if let Some(word) = encode_b_rel26(rel) {
                     // SAFETY: Not executing compiled code; `site` is in `self.code`.
                     unsafe {
-                        let _ = self.code.patch(site, &word.to_le_bytes());
+                        let _ = self.code.memory.patch(site, &word.to_le_bytes());
                     }
                 }
             }
@@ -1751,7 +1785,7 @@ impl EeJit {
                 if let Some(word) = encode_b_rel26(rel) {
                     // SAFETY: Not executing compiled code; `ls.site` is in `self.code`.
                     unsafe {
-                        let _ = self.code.patch(ls.site, &word.to_le_bytes());
+                        let _ = self.code.memory.patch(ls.site, &word.to_le_bytes());
                     }
                 }
             }
@@ -1769,6 +1803,7 @@ impl EeJit {
         };
         self.mark_code_page(phys_page, phys_start, block_len, slot);
         self.stats.blocks_compiled += 1;
+        self.code.note(start_pc, code_ptr, pending_links.iter().map(|pl| pl.target_pc));
         Some((code_ptr, block_len))
     }
 }

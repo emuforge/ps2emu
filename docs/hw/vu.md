@@ -78,11 +78,14 @@ carry `I` (load lower word into `I`), `E` (end microprogram after one delay slot
 
 On x86-64 the recompiler works out the FMAC stalls when it compiles a block: a stalled cycle is an empty
 slot of the block. Results still on their way at the end of a block delay the next one as a whole, by what
-its first three pairs need, so a program in several blocks can end up to a few cycles off. After `JR` and
-`JALR` with a target from a register, and in AArch64's recompiler, there are no such stalls.
+its first three pairs need, so a program in several blocks can end up to a few cycles off. A block
+that ends in `JR` or `JALR` with such results has a table of the delay for each target. AArch64's recompiler has no such stalls.
 
 ### How VU0, VU1, VIF and GIF talk
 
+- `QMTC2.I` and `CTC2.I` wait while VU0 runs, until its program comes to a pair with the `M` bit or ends. One
+  bit ends the wait of one instruction (ps2tek, "Upper Instructions"). A bit that comes before the instruction
+  lets it pass at once; that is not in ps2tek, and is our reading.
 - The EE accesses VU0/VU1 code and data memories as bus devices (`VuCodeBus`, `VuDataBus`), catching the
   unit up to the access cycle first.
 - VU0 acts as EE COP2 in macro mode (`ps2_types::cop2::Cop2` implemented by `Vu`): decodes `QMFC2`,

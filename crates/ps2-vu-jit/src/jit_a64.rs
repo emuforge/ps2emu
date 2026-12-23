@@ -817,6 +817,16 @@ impl VuJit {
         );
     }
 
+    /// `None`: only x86-64 has this short way.
+    pub fn run_to_end_with_release(
+        &mut self,
+        _: &mut ps2_vu::Vu,
+        _: u8,
+        _: ps2_types::Cycle,
+    ) -> Option<ps2_types::Cycle> {
+        None
+    }
+
     /// Advances VU0 up to `to`, stopping when VU0 micro-mode (and optionally FDIV) finishes.
     pub fn catch_up_until_cop2_ready_ex(&mut self, vu: &mut Vu, to: Cycle, wait_fdiv: bool) {
         self.catch_up_inner::<false, _>(
@@ -2451,19 +2461,7 @@ const fn can_inline_upper(op: UpperOp) -> bool {
 
 #[inline]
 const fn is_lower_branch(op: LowerOp) -> bool {
-    matches!(
-        op,
-        LowerOp::Branch { .. }
-            | LowerOp::BranchAndLink { .. }
-            | LowerOp::Ibeq { .. }
-            | LowerOp::Ibne { .. }
-            | LowerOp::Ibltz { .. }
-            | LowerOp::Ibgtz { .. }
-            | LowerOp::Iblez { .. }
-            | LowerOp::Ibgez { .. }
-            | LowerOp::Jr { .. }
-            | LowerOp::Jalr { .. }
-    )
+    op.is_branch()
 }
 
 #[inline]

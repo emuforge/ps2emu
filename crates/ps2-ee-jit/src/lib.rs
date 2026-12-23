@@ -22,6 +22,10 @@ pub struct JitStats {
     pub page_invalidations: u64,
     /// Total full cache flushes (reset, savestate load, TLB change, or heap full).
     pub full_flushes: u64,
+    /// Parts of the code memory that were filled anew.
+    pub parts_dropped: u64,
+    /// Blocks that were still in use in these parts.
+    pub blocks_dropped: u64,
     /// Total interpreter fallback steps taken.
     pub interp_steps: u64,
     /// Total compiled block entries from Rust.
@@ -71,6 +75,8 @@ mod a64;
 #[cfg(all(target_arch = "aarch64", any(unix, windows)))]
 mod jit_a64;
 
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+mod code_parts;
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 mod last_store;
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]

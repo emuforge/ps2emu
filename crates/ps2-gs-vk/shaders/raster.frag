@@ -485,8 +485,10 @@ void main() {
             col.rgb += floor(scaled);
         } else if (form == 4u) {
             col.rgb -= ceil(scaled);
-        } else {
+        } else if (form == 5u) {
             col.rgb = vec3(c * (255.0 / 128.0));
+        } else {
+            col.rgb = floor(col.rgb * min(c, 128.0) * (1.0 / 128.0));
         }
     }
 

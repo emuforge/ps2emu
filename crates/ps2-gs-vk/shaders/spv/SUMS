@@ -3,10 +3,10 @@ shaderc 2025.2-1;spirv-tools 2025.1~rc1-1;glslang 15.1.0+1.4.309.0-1;;Target: SP
 986262935 3170 fxaa.comp
 2383694545 9399 vram_blit.comp
 1786062599 2693 raster.vert
-2025416891 18781 raster.frag
+669025426 18884 raster.frag
 1543370125 790 build.sh
 2618384162 64492 spv/deinterlace.spv
 3584293435 12340 spv/fxaa.spv
-3491372504 156240 spv/raster_frag.spv
+1461622578 156580 spv/raster_frag.spv
 2723039528 3764 spv/raster_vert.spv
 667118501 22140 spv/vram_blit.spv

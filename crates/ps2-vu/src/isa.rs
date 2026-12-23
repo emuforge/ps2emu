@@ -1103,6 +1103,27 @@ pub enum LowerOp {
     Unknown(u32),
 }
 
+impl LowerOp {
+    /// Whether this can change the program's flow.
+    #[inline]
+    #[must_use]
+    pub const fn is_branch(self) -> bool {
+        matches!(
+            self,
+            Self::Branch { .. }
+                | Self::BranchAndLink { .. }
+                | Self::Ibeq { .. }
+                | Self::Ibne { .. }
+                | Self::Ibltz { .. }
+                | Self::Ibgtz { .. }
+                | Self::Iblez { .. }
+                | Self::Ibgez { .. }
+                | Self::Jr { .. }
+                | Self::Jalr { .. }
+        )
+    }
+}
+
 /// Elementary Function Unit (EFU) operations exclusive to VU1, with exact cycle
 /// latencies from ps2tek (`1c91660`), "VU Pipelining" ("EFU Pipeline").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
