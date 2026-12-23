@@ -3235,6 +3235,7 @@ fn emit_keep_lanes(a: &mut Asm, v: Xmm, old: Xmm, written: u8) {
 }
 
 /// Emits masked write of `src_xmm` to `[base + disp]` using `Xmm2`/`Xmm3` as scratch.
+/// `src_xmm` has all of the register then, unless `dest` is empty.
 fn emit_masked_store_vec(a: &mut Asm, base: Reg, disp: i32, dest: FieldMask, src_xmm: Xmm) {
     let m = dest.0 & 0x0F;
     if m == 0 {
@@ -4103,7 +4104,7 @@ unsafe extern "C" fn jit_float_helper(ctx: *mut VuJitContext, op: u32, lanes: u3
 ///
 /// Matches `ps2_vu::float::{ps2_max, ps2_min}` bit-for-bit across all 2^32 patterns,
 /// including PS2 finite `0x7FFF_FFFF`/`0xFFFF_FFFF`, denormals, and `-0.0`/`+0.0` ties.
-/// Clobbers `Xmm1..Xmm7`.
+/// Clobbers `Xmm1..Xmm5`.
 ///
 /// `VU_MXCSR` has DAZ, so `maxps` and `minps` take denormals as signed zeros, and of two
 /// equal operands they give the second one. Only the numbers that are NaNs to them need
@@ -4115,7 +4116,12 @@ fn emit_ps2_minmax(a: &mut Asm, is_min: bool) {
     a.movmskps_rx(Reg::Rax, Xmm::Xmm2);
     a.test_rr32(Reg::Rax, Reg::Rax);
     a.jcc(Cc::E, fast);
+    // `VuVfCache` keeps registers there.
+    a.movups_mx(Reg::Rbp, OFF_FLOAT_SAVED, Xmm::Xmm6);
+    a.movups_mx(Reg::Rbp, OFF_FLOAT_SAVED + 16, Xmm::Xmm7);
     emit_ps2_minmax_integer(a, is_min);
+    a.movups_xm(Xmm::Xmm6, Reg::Rbp, OFF_FLOAT_SAVED);
+    a.movups_xm(Xmm::Xmm7, Reg::Rbp, OFF_FLOAT_SAVED + 16);
     a.jmp(done);
     a.bind(fast);
     if is_min {
@@ -4229,8 +4235,18 @@ fn emit_upper(
                     a.movups_xm(Xmm::Xmm7, Reg::Rbx, vf_off(r));
                     vfc.bc_reg = r;
                 }
-                load_vf(a, Xmm::Xmm1, r, vfc);
-                a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
+                let cached = pinned.get(r).or(match r {
+                    0 => None,
+                    _ if vfc.exact_reg == r => Some(Xmm::Xmm6),
+                    _ if vfc.bc_reg == r => Some(Xmm::Xmm7),
+                    _ => None,
+                });
+                if let Some(xmm) = cached.filter(|_| a.avx) {
+                    a.vpermilps_xxi(Xmm::Xmm1, xmm, bc_shuf(bc));
+                } else {
+                    load_vf(a, Xmm::Xmm1, r, vfc);
+                    a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
+                }
                 r == 0 && bc.index() < 3
             }
             Rhs::ImmI => {
@@ -4253,14 +4269,12 @@ fn emit_upper(
                 let r = reg & 0x1F;
                 if r != 0 {
                     emit_masked_store_vec(a, Reg::Rbx, vf_off(r), dest, src);
-                    if (dest.0 & 0x0F) == 0x0F {
+                    if dest.0 & 0x0F != 0 {
                         a.movaps_xx(Xmm::Xmm6, src);
                         vfc.exact_reg = r;
                         if vfc.bc_reg == r {
                             vfc.bc_reg = 0;
                         }
-                    } else {
-                        vfc.invalidate(r);
                     }
                 }
             } else {
@@ -4626,7 +4640,6 @@ fn emit_upper(
             }
             load_rhs(a, Rhs::Vec(ft), dest, vfc);
             emit_ps2_minmax(a, false);
-            vfc.clear_all();
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::MaxBc { dest, fd, fs, ft, bc } => {
@@ -4637,7 +4650,6 @@ fn emit_upper(
             }
             load_rhs(a, Rhs::Bc(ft, bc), dest, vfc);
             emit_ps2_minmax(a, false);
-            vfc.clear_all();
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::MaxI { dest, fd, fs } => {
@@ -4648,7 +4660,6 @@ fn emit_upper(
             }
             load_rhs(a, Rhs::ImmI, dest, vfc);
             emit_ps2_minmax(a, false);
-            vfc.clear_all();
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::Mini { dest, fd, fs, ft } => {
@@ -4659,7 +4670,6 @@ fn emit_upper(
             }
             load_rhs(a, Rhs::Vec(ft), dest, vfc);
             emit_ps2_minmax(a, true);
-            vfc.clear_all();
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::MiniBc { dest, fd, fs, ft, bc } => {
@@ -4670,7 +4680,6 @@ fn emit_upper(
             }
             load_rhs(a, Rhs::Bc(ft, bc), dest, vfc);
             emit_ps2_minmax(a, true);
-            vfc.clear_all();
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::MiniI { dest, fd, fs } => {
@@ -4681,7 +4690,6 @@ fn emit_upper(
             }
             load_rhs(a, Rhs::ImmI, dest, vfc);
             emit_ps2_minmax(a, true);
-            vfc.clear_all();
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::Abs { dest, ft, fs } => {

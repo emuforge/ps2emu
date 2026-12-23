@@ -862,6 +862,14 @@ impl Asm {
         }
     }
 
+    /// Any lanes of `src`. Needs [`Self::avx`].
+    pub fn vpermilps_xxi(&mut self, dst: Xmm, src: Xmm, imm8: u8) {
+        self.vex((1, 3), dst.hi(), 0, src.hi());
+        self.emit(0x04);
+        self.modrm_reg(dst.lo(), src.lo());
+        self.emit(imm8);
+    }
+
     /// `dst = x op y`. Needs [`Self::avx`].
     pub fn v_xxx(&mut self, op: V, dst: Xmm, x: Xmm, y: Xmm) {
         let (pp, map, code) = op.code();
