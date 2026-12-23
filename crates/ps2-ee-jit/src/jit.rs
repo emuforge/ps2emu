@@ -14,7 +14,10 @@ use std::collections::HashMap;
 use forge_jit_memory::CodeMemory;
 use ps2_ee::Ee;
 use ps2_ee::cache::Caches;
-use ps2_ee::cop0::{AccessKind, Cop0, Cop0Timer, Privilege, Translation, reg as cop0_reg, status};
+use ps2_ee::cop0::{
+    AccessKind, Cop0, Cop0Timer, ExcCode, Level1Kind, Privilege, Translation, pccr,
+    reg as cop0_reg, status,
+};
 use ps2_ee::decode::{Word, decode_mmi, op, regimm, special};
 use ps2_ee::mmi::MmiRegs;
 use ps2_ee::reg::Reg128;
@@ -57,6 +60,16 @@ const EXIT_UNCOMPILED: u32 = 1;
 const EXIT_NEAR_LIMIT: u32 = 2;
 const EXIT_INTERP_STEP: u32 = 3;
 const EXIT_SMC: u32 = 4;
+
+/// [`jit_system_helper`] results: go on at `ctx.pc`, return to Rust at `ctx.pc`
+/// because an interrupt is now pending, or leave the instruction to the
+/// interpreter with nothing changed.
+const SYSTEM_GO_ON: u32 = 0;
+const SYSTEM_INTERRUPT: u32 = 1;
+const SYSTEM_INTERPRET: u32 = 2;
+
+/// `funct` of `ERET` in the COP0 `CO` group.
+const COP0_ERET: u8 = 0x18;
 
 /// Tagged direct-mapped block dispatch entry (`16` bytes, indexed by `(pc >> 2) & DISPATCH_MASK`).
 #[repr(C)]
@@ -105,6 +118,7 @@ struct JitContext {
     mfc0_helper: *const u8,
     mmi_helper: *const u8,
     cache_helper: *const u8,
+    system_helper: *const u8,
     lane_masks: [[u32; 4]; 16],
     abs_mask: [u32; 4],
     exp_mask: [u32; 4],
@@ -125,6 +139,8 @@ struct JitContext {
     cycles: u64,
     synced_cycles: u64,
     limit: u64,
+    /// Earliest of the caller's `target` and the COP0 timer event; `limit` never passes it.
+    hard_cap: u64,
     stall_delta: u64,
     poll_last_cycle: u64,
     poll_phys: u32,
@@ -160,6 +176,76 @@ struct JitContext {
     _pad: [u8; 6],
     /// 4 KiB physical RAM page bitmap marking pages that hold compiled blocks.
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
+    /// Two-word 128-bit summary mask where bit `w` is set iff `code_page_bitmap[w] != 0`.
+    code_page_summary: [u64; 2],
+}
+
+impl JitContext {
+    /// Sets the flags that compiled code tests in place of `Status`.
+    fn set_status_flags(&mut self, cop0: &Cop0) {
+        let is_kernel = cop0.privilege() == Privilege::Kernel;
+        if is_kernel {
+            self.fast_ram_flags |= FAST_KSEG_RAM;
+        } else {
+            self.fast_ram_flags &= !FAST_KSEG_RAM;
+        }
+        self.cu1_enabled = u8::from((cop0.status & status::CU1) != 0);
+        self.cu2_enabled = u8::from((cop0.status & status::CU2) != 0);
+        self.cop0_usable = u8::from(is_kernel || (cop0.status & status::CU0) != 0);
+        self.ei_di_enabled = u8::from(cop0.ei_di_enabled());
+    }
+
+    /// Moves `limit` when an access at `now` moved the machine's deadline, or ends
+    /// the run at the end of the block when it changed `INT0`, `INT1` or `CPCOND0`.
+    /// `before` is [`EeBus::jit_signal_state`] from before the access. The caller
+    /// has to load the pinned limit register again.
+    fn follow_machine<B: EeBus>(&mut self, bus: &B, before: (u8, Cycle), now: Cycle) {
+        let after = bus.jit_signal_state();
+        if after == before {
+            return;
+        }
+        if after.0 != before.0 {
+            self.limit = now;
+            return;
+        }
+        self.limit = self.hard_cap.min(after.1);
+        self.exact_limit = u8::from(
+            self.no_stop_pc == 0
+                || self.limit.saturating_add(MAX_BLOCK_INSNS as u64) > self.hard_cap,
+        );
+    }
+
+    /// Brings `Random`, `Count` and the performance counters up to `now`.
+    fn sync_cop0(&mut self, cop0: &mut Cop0, now: Cycle) {
+        let delta = now.saturating_sub(self.synced_cycles);
+        if delta > 0 {
+            cop0.tick_random_n(delta);
+            cop0.timer.catch_up(now);
+            cop0.tick_perf(delta as u32);
+            self.synced_cycles = now;
+        }
+    }
+
+    /// Points compiled code at VU0's registers, or marks VU0 busy.
+    fn set_vu0_pointers<B: EeBus>(&mut self, bus: &mut B) {
+        if let Some((vf, acc, q, i_reg, mac, status)) = bus.fast_vu0_ptrs_mut() {
+            self.vu0_vf_ptr = vf.as_mut_ptr();
+            self.vu0_acc_ptr = acc;
+            self.vu0_q_ptr = q;
+            self.vu0_i_ptr = i_reg;
+            self.vu0_mac_ptr = mac;
+            self.vu0_status_ptr = status;
+            self.vu0_idle = 1;
+        } else {
+            self.vu0_vf_ptr = core::ptr::null_mut();
+            self.vu0_acc_ptr = core::ptr::null_mut();
+            self.vu0_q_ptr = core::ptr::null_mut();
+            self.vu0_i_ptr = core::ptr::null_mut();
+            self.vu0_mac_ptr = core::ptr::null_mut();
+            self.vu0_status_ptr = core::ptr::null_mut();
+            self.vu0_idle = 0;
+        }
+    }
 }
 
 const OFF_GPR_PTR: i32 = offset_of!(JitContext, gpr_ptr) as i32;
@@ -185,6 +271,7 @@ const OFF_IO_STORE_HELPER: i32 = offset_of!(JitContext, io_store_helper) as i32;
 const OFF_MFC0_HELPER: i32 = offset_of!(JitContext, mfc0_helper) as i32;
 const OFF_MMI_HELPER: i32 = offset_of!(JitContext, mmi_helper) as i32;
 const OFF_CACHE_HELPER: i32 = offset_of!(JitContext, cache_helper) as i32;
+const OFF_SYSTEM_HELPER: i32 = offset_of!(JitContext, system_helper) as i32;
 const OFF_LANE_MASKS: i32 = offset_of!(JitContext, lane_masks) as i32;
 const OFF_ABS_MASK: i32 = offset_of!(JitContext, abs_mask) as i32;
 const OFF_EXP_MASK: i32 = offset_of!(JitContext, exp_mask) as i32;
@@ -848,8 +935,6 @@ pub struct EeJit {
     has_nonlinear_blocks: bool,
     /// Whether compiled blocks omit `stop_pc0`/`stop_pc1` debugger guard checks.
     compiled_no_stop_pc: bool,
-    /// Two-word 128-bit summary mask where bit `w` is set iff `code_page_bitmap[w] != 0`.
-    code_page_summary: [u64; 2],
     stats: JitStats,
 }
 
@@ -905,6 +990,7 @@ impl EeJit {
             mfc0_helper: jit_mfc0_helper as *const () as *const u8,
             mmi_helper: jit_mmi_helper as *const () as *const u8,
             cache_helper: jit_cache_helper as *const () as *const u8,
+            system_helper: jit_system_helper as *const () as *const u8,
             lane_masks: build_vu_lane_masks(),
             abs_mask: [0x7FFF_FFFF; 4],
             exp_mask: [0x7F80_0000; 4],
@@ -925,6 +1011,7 @@ impl EeJit {
             cycles: 0,
             synced_cycles: 0,
             limit: 0,
+            hard_cap: 0,
             stall_delta: 0,
             poll_last_cycle: 0,
             poll_phys: 0,
@@ -959,6 +1046,7 @@ impl EeJit {
             no_stop_pc: 1,
             _pad: [0; 6],
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
+            code_page_summary: [0; 2],
         });
         ctx.dispatch_ptr = dispatch.as_ptr();
         ctx.code_word_bitmap_ptr = code_word_bitmap.as_ptr();
@@ -979,7 +1067,6 @@ impl EeJit {
             has_uncached_blocks: false,
             has_nonlinear_blocks: false,
             compiled_no_stop_pc: true,
-            code_page_summary: [0; 2],
             stats: JitStats::default(),
         })
     }
@@ -1014,7 +1101,7 @@ impl EeJit {
             }
         }
         self.ctx.code_page_bitmap.fill(0);
-        self.code_page_summary = [0; 2];
+        self.ctx.code_page_summary = [0; 2];
         self.cached_tlb_ctx = u64::MAX;
         self.has_uncached_blocks = false;
         self.has_nonlinear_blocks = false;
@@ -1057,7 +1144,7 @@ impl EeJit {
         }
         self.ctx.code_page_bitmap[word] &= !bit;
         if self.ctx.code_page_bitmap[word] == 0 {
-            self.code_page_summary[word >> 6] &= !(1u64 << (word & 63));
+            self.ctx.code_page_summary[word >> 6] &= !(1u64 << (word & 63));
         }
         self.code_word_bitmap[page * 16..page * 16 + 16].fill(0);
         let mut slots = core::mem::take(&mut self.page_slots[page]);
@@ -1099,8 +1186,8 @@ impl EeJit {
             return;
         }
         let summary = bus.dirty_ram_summary();
-        let overlap0 = summary[0] & self.code_page_summary[0];
-        let overlap1 = summary[1] & self.code_page_summary[1];
+        let overlap0 = summary[0] & self.ctx.code_page_summary[0];
+        let overlap1 = summary[1] & self.ctx.code_page_summary[1];
         if (overlap0 | overlap1) == 0 {
             bus.clear_dirty_ram_pages();
             return;
@@ -1129,7 +1216,7 @@ impl EeJit {
     /// Invalidates any compiled blocks on 4 KiB pages marked dirty in `dirty`
     /// (called when EE DMA writes into 32 MiB EE Main RAM).
     pub fn invalidate_dirty_pages(&mut self, dirty: &[u64; CODE_BITMAP_WORDS]) {
-        for (half, mut bits) in self.code_page_summary.into_iter().enumerate() {
+        for (half, mut bits) in self.ctx.code_page_summary.into_iter().enumerate() {
             let base = half * 64;
             while bits != 0 {
                 let tz = bits.trailing_zeros() as usize;
@@ -1316,35 +1403,7 @@ impl EeJit {
                     core::ptr::null_mut()
                 }
             };
-            let (
-                vu0_vf_ptr,
-                vu0_acc_ptr,
-                vu0_q_ptr,
-                vu0_i_ptr,
-                vu0_mac_ptr,
-                vu0_status_ptr,
-                vu0_idle,
-            ) = if let Some((vf, acc, q, i_reg, mac, status)) = bus.fast_vu0_ptrs_mut() {
-                (
-                    vf.as_mut_ptr(),
-                    acc as *mut [u32; 4],
-                    q as *mut u32,
-                    i_reg as *mut u32,
-                    mac as *mut u16,
-                    status as *mut u16,
-                    1u8,
-                )
-            } else {
-                (
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    0u8,
-                )
-            };
+            self.ctx.set_vu0_pointers(bus);
             let ram_ptr = {
                 let Some(ram) = bus.fast_ram_mut() else {
                     return ee.run_slice(target, stop_pc0, stop_pc1, bus, next_limit_and_sync);
@@ -1357,9 +1416,6 @@ impl EeJit {
 
             let start_cycles = ee.at;
             let mut fast_flags = self.cached_fast_flags;
-            if is_kernel {
-                fast_flags |= FAST_KSEG_RAM;
-            }
             if scratchpad_ptr.is_null() {
                 fast_flags &= !FAST_SCRATCHPAD;
             }
@@ -1373,15 +1429,10 @@ impl EeJit {
                 ctx.bus_ptr = (bus as *mut B).cast::<()>();
                 ctx.cop0_ptr = (&mut ee.cop0) as *mut Cop0;
                 ctx.caches_ptr = (&mut ee.caches) as *mut Caches;
-                ctx.vu0_vf_ptr = vu0_vf_ptr;
-                ctx.vu0_acc_ptr = vu0_acc_ptr;
-                ctx.vu0_q_ptr = vu0_q_ptr;
-                ctx.vu0_i_ptr = vu0_i_ptr;
-                ctx.vu0_mac_ptr = vu0_mac_ptr;
-                ctx.vu0_status_ptr = vu0_status_ptr;
                 ctx.cycles = start_cycles;
                 ctx.synced_cycles = start_cycles;
                 ctx.limit = jit_limit;
+                ctx.hard_cap = hard_cap;
                 ctx.stall_delta = 0;
                 ctx.hi = ee.hi;
                 ctx.lo = ee.lo;
@@ -1396,13 +1447,9 @@ impl EeJit {
                 ctx.fcr31 = ee.cop1.fcr31;
                 ctx.fpu_acc = ee.cop1.acc;
                 ctx.fast_ram_flags = fast_flags;
-                ctx.cu1_enabled = u8::from((ee.cop0.status & status::CU1) != 0);
-                ctx.cu2_enabled = u8::from((ee.cop0.status & status::CU2) != 0);
+                ctx.set_status_flags(&ee.cop0);
                 ctx.exact_limit = u8::from(exact_limit);
                 ctx.cpcond0 = u8::from(ee.cop0.cpcond0);
-                ctx.cop0_usable = u8::from(is_kernel || (ee.cop0.status & status::CU0) != 0);
-                ctx.ei_di_enabled = u8::from(ee.cop0.ei_di_enabled());
-                ctx.vu0_idle = vu0_idle;
             }
 
             self.stats.entries += 1;
@@ -1433,11 +1480,13 @@ impl EeJit {
                 ee.tick_cycles(delta);
             }
             self.flush_dma_dirty_pages(bus);
+            // Compiled code may have moved the limit ([`JitContext::follow_machine`]).
+            let jit_limit = self.ctx.limit;
+            limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
 
             match self.ctx.exit_reason {
                 EXIT_LIMIT => {
                     self.stats.exit_limit += 1;
-                    limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 }
                 EXIT_UNCOMPILED => {
                     self.stats.exit_uncompiled += 1;
@@ -1646,6 +1695,27 @@ impl EeJit {
             );
         }
 
+        if is_system_op(Word(words[0])) {
+            let mut pending_links: Vec<PendingLink> = Vec::new();
+            self.asm.clear();
+            emit_system_block(
+                &mut self.asm,
+                Word(words[0]),
+                start_pc,
+                self.compiled_no_stop_pc,
+                &mut pending_links,
+            );
+            return self.install_block(
+                start_pc,
+                phys_start,
+                phys_page,
+                1,
+                phys_start,
+                1,
+                &pending_links,
+            );
+        }
+
         // First scan how many instructions this block will cover so we can emit
         // a single exact budget check at block entry (`r13 + max_insns > r14`).
         let mut block_len = 0usize;
@@ -1661,6 +1731,10 @@ impl EeJit {
                 } else {
                     stopped_uninlineable = true;
                 }
+                break;
+            }
+            if is_system_op(w) {
+                // A system instruction is a block of its own, and this one chains into it.
                 break;
             }
             if !can_inline_non_branch(w) {
@@ -1689,7 +1763,7 @@ impl EeJit {
             let w = phys_page >> 6;
             let bit = 1u64 << (phys_page & 63);
             self.ctx.code_page_bitmap[w] |= bit;
-            self.code_page_summary[w >> 6] |= 1u64 << (w & 63);
+            self.ctx.code_page_summary[w >> 6] |= 1u64 << (w & 63);
             let w_idx = (phys_start >> 2) as usize;
             self.code_word_bitmap[w_idx >> 6] |= 1u64 << (w_idx & 63);
             self.page_slots[phys_page].push(slot as u32);
@@ -1969,7 +2043,7 @@ impl EeJit {
         let w = phys_page >> 6;
         let bit = 1u64 << (phys_page & 63);
         self.ctx.code_page_bitmap[w] |= bit;
-        self.code_page_summary[w >> 6] |= 1u64 << (w & 63);
+        self.ctx.code_page_summary[w >> 6] |= 1u64 << (w & 63);
         let first_word = (mark_phys_start >> 2) as usize;
         for w_idx in first_word..first_word.saturating_add(mark_words) {
             if (w_idx >> 6) < CODE_WORD_BITMAP_WORDS {
@@ -2980,6 +3054,89 @@ fn can_inline_non_branch(w: Word) -> bool {
     }
 }
 
+/// Whether `w` is compiled as a one-instruction block by [`emit_system_block`]:
+/// `SYSCALL`, `ERET`, `MTC0 EPC` and `MTC0 Status`. Every other COP0 write and
+/// the TLB instructions step through the interpreter.
+#[inline]
+fn is_system_op(w: Word) -> bool {
+    match w.op() {
+        op::SPECIAL => w.funct() == special::SYSCALL,
+        op::COP0 => match w.rs() {
+            0x04 => matches!(w.rd() as u8, cop0_reg::EPC | cop0_reg::STATUS),
+            0x10 => w.funct() == COP0_ERET,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Emits a block that holds one system instruction ([`is_system_op`]).
+///
+/// It takes one cycle and block entry already requires `cycles < limit`, so no
+/// budget check is needed. [`jit_system_helper`] changes COP0 and says whether
+/// compiled code may go on.
+fn emit_system_block(
+    a: &mut Asm,
+    w: Word,
+    pc: u32,
+    no_stop_pc: bool,
+    pending_links: &mut Vec<PendingLink>,
+) {
+    let next_pc = pc.wrapping_add(4);
+    let lbl_slow = a.new_label();
+    let is_mtc0 = w.op() == op::COP0 && w.rs() == 0x04;
+
+    if w.op() == op::COP0 {
+        a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
+        a.jcc(Cc::E, lbl_slow);
+    }
+    if is_mtc0 {
+        if w.rt() == 0 {
+            a.mov_ri32(ABI_ARG2, 0);
+        } else {
+            a.mov_rm32(ABI_ARG2, Reg::Rbx, gpr_lo(w.rt()));
+        }
+    }
+
+    if is_mtc0 && w.rd() as u8 == cop0_reg::EPC {
+        a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_COP0_PTR);
+        a.mov_mr32(Reg::Rax, OFF_COP0_EPC, ABI_ARG2);
+        a.add_ri64(Reg::R13, 1);
+        emit_chain_dispatch_const(a, next_pc, no_stop_pc, pending_links);
+    } else {
+        a.mov_mi32(Reg::Rbp, OFF_PC, pc);
+        a.mov_rr64(ABI_ARG0, Reg::Rbp);
+        a.mov_ri32(ABI_ARG1, w.0);
+        a.mov_rr64(ABI_ARG3, Reg::R13);
+        a.call_mem(Reg::Rbp, OFF_SYSTEM_HELPER);
+        let lbl_go = a.new_label();
+        a.cmp_ri32(Reg::Rax, SYSTEM_INTERPRET as i32);
+        a.jcc(Cc::E, lbl_slow);
+        a.add_ri64(Reg::R13, 1);
+        a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_PC);
+        a.cmp_ri32(Reg::Rax, SYSTEM_GO_ON as i32);
+        a.jcc(Cc::E, lbl_go);
+        a.add_ri32(Reg::Rdi, 4);
+        a.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
+        a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+        a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+        a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+        a.bind(lbl_go);
+        if is_mtc0 {
+            emit_chain_dispatch_const(a, next_pc, no_stop_pc, pending_links);
+        } else {
+            emit_chain_dispatch(a, no_stop_pc);
+        }
+    }
+
+    a.bind(lbl_slow);
+    a.mov_mi32(Reg::Rbp, OFF_PC, pc);
+    a.mov_mi32(Reg::Rbp, OFF_NEXT_PC, next_pc);
+    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_INTERP_STEP);
+    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+}
+
 /// Emits one inlineable non-branch R5900 instruction.
 #[allow(clippy::too_many_arguments)]
 fn emit_inline_insn(
@@ -3480,6 +3637,7 @@ fn emit_inline_insn(
                 a.jcc(Cc::E, stall_limit);
                 a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
                 a.add_rr64(Reg::R13, Reg::Rdx);
+                a.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
                 ra.emit_reload_mask(a, valid_after);
                 a.bind(lbl_cop2_done);
             } else {
@@ -3494,6 +3652,7 @@ fn emit_inline_insn(
                 a.jcc(Cc::E, stall_limit);
                 a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
                 a.add_rr64(Reg::R13, Reg::Rdx);
+                a.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
             }
         }
         op::PREF => {}
@@ -5819,30 +5978,17 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
 
+    let before = bus.jit_signal_state();
     ctx.stall_delta = 0;
     let rt_idx = Word(raw_word).rt();
     let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
-
-    let sync_vu0 = |ctx: &mut JitContext, bus: &mut B| {
-        if let Some((vf, acc, q, i_reg, mac, status)) = bus.fast_vu0_ptrs_mut() {
-            ctx.vu0_vf_ptr = vf.as_mut_ptr();
-            ctx.vu0_acc_ptr = acc as *mut [u32; 4];
-            ctx.vu0_q_ptr = q as *mut u32;
-            ctx.vu0_i_ptr = i_reg as *mut u32;
-            ctx.vu0_mac_ptr = mac as *mut u16;
-            ctx.vu0_status_ptr = status as *mut u16;
-            ctx.vu0_idle = 1;
-        } else {
-            ctx.vu0_idle = 0;
-        }
-    };
 
     let (outcome, cur_now) = bus.exec_cop2_with_limit(raw_word, rt_val, now, ctx.limit);
     let adv = cur_now.saturating_sub(now);
     if adv > 0 {
         ctx.stall_delta = adv;
         if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= ctx.limit {
-            sync_vu0(ctx, bus);
+            ctx.set_vu0_pointers(bus);
             return 2;
         }
     }
@@ -5874,7 +6020,8 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         | Cop2Outcome::Branch { .. }
         | Cop2Outcome::UnknownControlReg { .. } => 1,
     };
-    sync_vu0(ctx, bus);
+    ctx.set_vu0_pointers(bus);
+    ctx.follow_machine(bus, before, cur_now);
     status
 }
 
@@ -5884,7 +6031,9 @@ unsafe extern "C" fn jit_lqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
     let ctx = unsafe { &mut *ctx_ptr };
     // SAFETY: `ctx.bus_ptr` points to `B` for `run_slice`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    let before = bus.jit_signal_state();
     bus.lqc2(ft as u8, ctx.tmp_qword, now);
+    ctx.follow_machine(bus, before, now);
 }
 
 /// Zero-exit `SQC2` helper fetching a 128-bit quadword from VU0 into `ctx.tmp_qword`.
@@ -5893,7 +6042,9 @@ unsafe extern "C" fn jit_sqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
     let ctx = unsafe { &mut *ctx_ptr };
     // SAFETY: `ctx.bus_ptr` points to `B` for `run_slice`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    let before = bus.jit_signal_state();
     ctx.tmp_qword = bus.sqc2(ft as u8, now);
+    ctx.follow_machine(bus, before, now);
 }
 
 /// Zero-exit `MFC0` / `MFPS` / `MFPC` helper with exact live `Count`/`Random`/`Perf` sync.
@@ -5902,16 +6053,45 @@ unsafe extern "C" fn jit_mfc0_helper(ctx_ptr: *mut JitContext, raw_word: u32, no
     let ctx = unsafe { &mut *ctx_ptr };
     // SAFETY: `ctx.cop0_ptr` points to `Ee::cop0` for the duration of `run_slice`.
     let cop0 = unsafe { &mut *ctx.cop0_ptr };
-    let delta = now.saturating_sub(ctx.synced_cycles);
-    if delta > 0 {
-        cop0.tick_random_n(delta);
-        cop0.timer.catch_up(now);
-        cop0.tick_perf(delta as u32);
-        ctx.synced_cycles = now;
-    }
+    ctx.sync_cop0(cop0, now);
     let w = Word(raw_word);
     let rd = w.rd() as u8;
     if rd == ps2_ee::cop0::reg::PERF { cop0.read_perf(w.funct()) } else { cop0.read_reg(rd) }
+}
+
+/// Executes `SYSCALL`, `ERET` or `MTC0 Status` (`value` is the new `Status`) at
+/// `ctx.pc`, sets `ctx.pc` to the next instruction and refreshes the flags in
+/// `ctx` that follow from `Status`. Returns a `SYSTEM_*` result.
+unsafe extern "C" fn jit_system_helper(
+    ctx_ptr: *mut JitContext,
+    raw_word: u32,
+    value: u32,
+    now: u64,
+) -> u32 {
+    // SAFETY: `ctx_ptr` is uniquely borrowed for the synchronous duration of `EeJit::run_slice`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    // SAFETY: `ctx.cop0_ptr` points to `Ee::cop0` for the duration of `run_slice`.
+    let cop0 = unsafe { &mut *ctx.cop0_ptr };
+    let w = Word(raw_word);
+    let is_mtc0 = w.op() == op::COP0 && w.rs() == 0x04;
+    // `ERL` changes the address map.
+    if (cop0.status & status::ERL) != 0 || (is_mtc0 && (value & status::ERL) != 0) {
+        return SYSTEM_INTERPRET;
+    }
+    // Running performance counters count by processor mode, up to here in the old one.
+    if (cop0.perf & pccr::CTE) != 0 {
+        ctx.sync_cop0(cop0, now);
+    }
+    ctx.pc = if is_mtc0 {
+        cop0.write_reg(cop0_reg::STATUS, value);
+        ctx.pc.wrapping_add(4)
+    } else if w.op() == op::COP0 {
+        cop0.eret()
+    } else {
+        cop0.take_level1(ctx.pc, false, ExcCode::Syscall, Level1Kind::General, None)
+    };
+    ctx.set_status_flags(cop0);
+    if cop0.interrupt_pending() { SYSTEM_INTERRUPT } else { SYSTEM_GO_ON }
 }
 
 /// Zero-exit helper executing any decoded R5900 `MMI` instruction that is not
@@ -6540,6 +6720,7 @@ fn emit_read_from_base(
             a.mov_ri32(ABI_ARG1, rt as u32);
             a.lea_mem(ABI_ARG2, Reg::R13, cycles_before);
             a.call_mem(Reg::Rbp, OFF_LQC2_HELPER);
+            a.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
             ra.emit_reload_mask(a, reload_mask & CALLER_SAVED_SLOT_MASK);
             a.bind(lbl_lqc2_done);
         }
@@ -6697,6 +6878,7 @@ fn emit_write_to_base(
             a.mov_ri32(ABI_ARG1, rt as u32);
             a.lea_mem(ABI_ARG2, Reg::R13, cycles_before);
             a.call_mem(Reg::Rbp, OFF_SQC2_HELPER);
+            a.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
             ra.emit_reload_mask(a, reload_mask & CALLER_SAVED_SLOT_MASK);
             a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_TMP_ADDR);
             a.movdqu_xm(Xmm::Xmm0, Reg::Rbp, OFF_TMP_QWORD);
@@ -7915,6 +8097,9 @@ mod tests {
         mac: u16,
         status: u16,
         helper_calls: usize,
+        /// The machine's deadline, and the one that the next COP2 instruction sets.
+        deadline: Cycle,
+        cop2_deadline: Option<Cycle>,
     }
 
     impl Vu0MockBus {
@@ -7931,6 +8116,8 @@ mod tests {
                 mac: 0,
                 status: 0,
                 helper_calls: 0,
+                deadline: Cycle::MAX,
+                cop2_deadline: None,
             }
         }
 
@@ -8001,6 +8188,9 @@ mod tests {
         }
         fn exec_cop2(&mut self, _word: u32, _rt: [u32; 4], _now: Cycle) -> Cop2Outcome {
             self.helper_calls += 1;
+            if let Some(deadline) = self.cop2_deadline.take() {
+                self.deadline = deadline;
+            }
             Cop2Outcome::Completed
         }
         fn lqc2(&mut self, _ft: u8, _value: [u32; 4], _now: Cycle) {}
@@ -8012,6 +8202,9 @@ mod tests {
         }
         fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
             Some(&mut self.ram)
+        }
+        fn jit_signal_state(&self) -> (u8, Cycle) {
+            (0, self.deadline)
         }
         fn fast_vu0_ptrs_mut(
             &mut self,
@@ -8915,5 +9108,166 @@ mod tests {
         assert_eq!(ee2_j.gpr[4].lo_u64(), ee2_i.gpr[4].lo_u64());
         assert!(jit2.stats().smc_hits >= 1);
         assert!(jit2.stats().page_invalidations >= 1);
+    }
+
+    const MFC0: u32 = 0x4000_0000;
+    const MTC0: u32 = 0x4080_0000;
+
+    /// An `MFC0` or `MTC0` word for GPR `rt` and COP0 register `rd`.
+    fn cop0_move(form: u32, rt: u32, rd: u8) -> u32 {
+        form | (rt << 16) | (u32::from(rd) << 11)
+    }
+
+    /// Kernel code with a system call handler that returns behind the `SYSCALL`, and
+    /// a loop at `0x1000` that makes system calls and turns interrupts off and on.
+    fn system_call_program(bus: &mut TestBus) {
+        const NOP: u32 = 0;
+        bus.write_words(
+            0x180,
+            &[
+                cop0_move(MFC0, 26, cop0_reg::EPC),
+                0x275A_0004, // addiu $k0, $k0, 4
+                cop0_move(MTC0, 26, cop0_reg::EPC),
+                0x2442_0001, // addiu $v0, $v0, 1
+                0x4200_0018, // eret
+                NOP,
+            ],
+        );
+        // Interrupt vector: count it, mask interrupts in the returned-to Status.
+        bus.write_words(
+            0x200,
+            &[
+                0x24A5_0001,                          // addiu $a1, $a1, 1
+                cop0_move(MTC0, 9, cop0_reg::STATUS), // EXL = 1, IM = 0
+                0x4200_0018,                          // eret
+                NOP,
+            ],
+        );
+        bus.write_words(
+            0x1000,
+            &[
+                0x0000_000C, // syscall
+                0x2463_0003, // addiu $v1, $v1, 3
+                cop0_move(MTC0, 8, cop0_reg::STATUS),
+                0x0000_000C, // syscall
+                cop0_move(MFC0, 10, cop0_reg::STATUS),
+                cop0_move(MTC0, 11, cop0_reg::STATUS),
+                0x0062_2021, // addu $a0, $v1, $v0
+                0x1000_FFF8, // b 0x1000
+                NOP,
+            ],
+        );
+    }
+
+    fn assert_same_processor(j: &Ee, i: &Ee, what: &str) {
+        assert_eq!((j.at, j.pc, j.next_pc), (i.at, i.pc, i.next_pc), "position: {what}");
+        assert_eq!(j.gpr, i.gpr, "GPRs: {what}");
+        assert_eq!(j.cop0, i.cop0, "COP0: {what}");
+    }
+
+    #[test]
+    fn jit_system_instructions_match_interpreter_at_every_stop() {
+        use ps2_ee::cop0::pccr;
+        let user = status::KSU_MASK & 0x10;
+        let on = status::IE | status::EIE;
+        // Status inside the loop, Status at its end, PCCR.
+        let cases = [
+            (on, on, 0),
+            (status::CU0 | status::CU1 | user, status::CU0, 0),
+            // Counting by mode: event 1 in kernel, exception and user mode.
+            (status::CU0 | user, on, pccr::CTE | 0x0000_003E),
+            // `MFC0` in user mode without `CU0` faults into the handler.
+            (user, on, 0),
+            // `ERL` is left to the interpreter.
+            (status::ERL, 0, 0),
+        ];
+        for (n, (inside, end, perf)) in cases.into_iter().enumerate() {
+            let mut start = Ee::new();
+            start.cop0.status = on;
+            start.cop0.perf = perf;
+            start.pc = 0x8000_1000;
+            start.next_pc = 0x8000_1004;
+            start.gpr[8] = Reg128::from_u64(u64::from(inside));
+            start.gpr[11] = Reg128::from_u64(u64::from(end));
+            for cycles in (1..80).chain([1000, 1013]) {
+                let (mut bus_i, mut bus_j) = (TestBus::new(), TestBus::new());
+                system_call_program(&mut bus_i);
+                system_call_program(&mut bus_j);
+                let (mut i, mut j) = (start.clone(), start.clone());
+                let mut jit = EeJit::new().expect("EeJit initializes");
+                i.run_slice(cycles, u32::MAX, u32::MAX, &mut bus_i, |_, _| cycles);
+                jit.run_slice(&mut j, cycles, u32::MAX, u32::MAX, &mut bus_j, |_, _| cycles);
+                assert_same_processor(&j, &i, &format!("case {n}, {cycles} cycles"));
+            }
+        }
+    }
+
+    #[test]
+    fn jit_runs_system_calls_without_the_interpreter() {
+        let mut bus = TestBus::new();
+        system_call_program(&mut bus);
+        let mut ee = Ee::new();
+        ee.cop0.status = 0;
+        ee.pc = 0x8000_1000;
+        ee.next_pc = 0x8000_1004;
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        jit.run_slice(&mut ee, 100_000, u32::MAX, u32::MAX, &mut bus, |_, _| 100_000);
+        assert!(ee.gpr[2].lo_u64() > 5_000, "system calls ran");
+        let stats = jit.stats();
+        assert_eq!(stats.exit_interp_step, 0);
+        assert!(stats.interp_steps < 64, "only the end of the slice: {}", stats.interp_steps);
+    }
+
+    #[test]
+    fn jit_takes_an_interrupt_where_a_status_write_or_eret_enables_it() {
+        let on = status::IE | status::EIE | 0x0000_0400;
+        for (start_status, inside) in [
+            (0, on),               // MTC0 Status enables it
+            (on | status::EXL, 0), // ERET enables it
+        ] {
+            for cycles in 1..60 {
+                let (mut bus_i, mut bus_j) = (TestBus::new(), TestBus::new());
+                let mut i = Ee::new();
+                system_call_program(&mut bus_i);
+                system_call_program(&mut bus_j);
+                i.cop0.status = start_status;
+                i.cop0.epc = 0x8000_1004;
+                i.cop0.set_int0(true);
+                i.gpr[8] = Reg128::from_u64(u64::from(inside));
+                i.gpr[9] = Reg128::from_u64(u64::from(status::EXL));
+                let pc = if start_status == 0 { 0x8000_1000 } else { 0x8000_0190 };
+                i.pc = pc;
+                i.next_pc = pc + 4;
+                let mut j = i.clone();
+                let mut jit = EeJit::new().expect("EeJit initializes");
+                i.run_slice(cycles, u32::MAX, u32::MAX, &mut bus_i, |_, _| cycles);
+                jit.run_slice(&mut j, cycles, u32::MAX, u32::MAX, &mut bus_j, |_, _| cycles);
+                assert_same_processor(&j, &i, &format!("inside {inside:x}, {cycles} cycles"));
+                assert!(cycles < 40 || i.gpr[5].lo_u64() >= 1, "the interrupt was taken");
+            }
+        }
+    }
+
+    #[test]
+    fn jit_stops_at_a_deadline_that_a_cop2_instruction_moved() {
+        let mut bus = Vu0MockBus::new();
+        // VCALLMS 0, then a loop that never leaves compiled code by itself.
+        bus.write_words(0x1000, &[0x4A00_0038, 0x2442_0001, 0x1000_FFFE, 0]);
+        let mut ee = Ee::new();
+        ee.cop0.status = status::CU2;
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        // The first run compiles both blocks, so the second stays in them.
+        for (start, deadline) in [(0, 500), (1_000, 1_500)] {
+            bus.deadline = Cycle::MAX;
+            bus.cop2_deadline = Some(deadline);
+            ee.at = start;
+            ee.cop0.timer.at = start;
+            ee.pc = 0x8000_1000;
+            ee.next_pc = 0x8000_1004;
+            jit.run_slice(&mut ee, 100_000, u32::MAX, u32::MAX, &mut bus, |_, bus| bus.deadline);
+            let latest = deadline + MAX_BLOCK_INSNS as u64;
+            assert!((deadline..latest).contains(&ee.at), "stopped at {}", ee.at);
+        }
+        assert_eq!(bus.helper_calls, 2);
     }
 }
