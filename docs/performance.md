@@ -316,9 +316,108 @@ vulkan`, `cargo build --release -p ps2emu-dev`) comparing clean `51e7e6f` agains
   swapchain presentation pacing across displays, audio backend latency, software rasterizer speed,
   or performance on other CPUs, GPUs, or operating systems.
 
+### Whole-app MTGS, JIT, IPU/SPU2, bus/scheduler, and pacing rounds (`2854f83` through `caeebeb`)
+
+Ten verified architectural optimization commits (alongside `SIO2` v2 8 KB FIFO / strided DMA
+updates in `23743e2`) moved Vulkan rendering off the EE thread, eliminated mid-game pipeline
+compilation stalls, added EE write-back GPR allocation and inline SSE2 MMI ops, cut IPU/SPU2
+overhead, and removed remaining scheduler and IOP idle-loop bottlenecks:
+
+22. **Voice-outer chunked SPU2 mixer and const-table IPU MPEG decoder (`2854f83`, `3444503`;
+    `ps2-spu2`, `ps2-ipu`):**
+    - Switched `ps2-spu2` from sample-outer to voice-outer 64-sample chunked mixing
+      (`step_samples`, `mix_core_voices_chunk`, `mix_core_adma_chunk`) with a silent-voice fast
+      path and bulk ring transfers, verified bit-exact against scalar stepping.
+    - Added zero-allocation `const` prefix LUTs for all 10 IPU VLC tables and 2-level DCT B.14/B.15
+      LUTs, `u64::swap_bytes` left-aligned bitstream peeking, direct quadword CSC/PACK transfers,
+      auto-vectorized 2x2 chroma-shared CSC, and a DC-only IDCT shortcut (cutting `ps2_ipu`
+      self-time by 4.75x and FMV frame times by 12.3% to 13.4% with bit-identical output).
+23. **3-tier Vulkan dynamic state, persistent `VkPipelineCache`, direct-to-ring `Screen::share`,
+    and dedicated MTGS worker thread (`dac20bc`, `caeebeb`; `ps2-gs`, `ps2-gs-vk`):**
+    - Added 3-tier dynamic state selection (`Baseline`, `DepthDynamic` via `EDS1`, and
+      `FullDynamic` via `EDS1` + `EDS3` collapsing graphics state permutations to 1 universal
+      pipeline compiled at startup with zero mid-game compiles), disk-persisted `VkPipelineCache`
+      with startup prewarm, ReBAR `>= 512 MiB` staging preference, a 4-slot `SharedRing` with
+      direct-to-ring compute output (`deinterlace.comp` / `fxaa.comp`), targeted barriers,
+      stack-allocated `[RtKey; 16]` VRAM-write invalidation, and 8-byte SWAR bob averaging in
+      `ps2-gs`.
+    - Moved all Vulkan recording, VRAM uploads, `vkQueueSubmit`, fence waits, compute
+      deinterlacing/FXAA, and Unix `Screen::share` export/present onto a dedicated `"ps2-gs-vk"`
+      MTGS OS worker thread (`crates/ps2-gs-vk/src/worker.rs`) with a recycled `FrameBatch` ring
+      and 1-frame async pipelining. On isolated `dac20bc` A/B steady-state 2x Vulkan benchmarks,
+      MTGS cut frame times by 1.18x to 1.32x with `MAD = 0.000000` and near-zero CPU penalty for
+      scaling from `1x` to `2x`.
+24. **IPU DMAC batching, 32-sector `CachedDisc`, vectorized VIF unpacks, and cached DMAC / fused
+    scheduler (`9316c05`, `37e461f`; `ps2-bus`, `ps2-vif`, `ps2-core`):**
+    - Added IPU DMAC 256-tick `next_event` batching with paired `IpuFrom`/`IpuTo` `wait_for_dreq`
+      wakes, 32-sector sequential `CachedDisc` read-ahead with zero-copy `fill_cdvd_sector`,
+      O(1) `FmacPipe::advance_by` in `BusView::exec_cop2`, and unmasked contiguous `V4_32` plus
+      quadword-batched `V3_32`/`V2_32`/`S32`/`V2_16`/`V3_16` loops in `Vif::bulk_unpack_direct`
+      (cutting 400-frame Grand Theft Auto III intro FMV time by 32.2%, `30.05 -> 20.39 ms/frame`,
+      bit-exact).
+    - Added a cached `dma_active_mask` on `Bus` (`dmac::advance_with_mask`), a linear `ToPeer`
+      `step_data` fast path with out-of-line `step_data_slow`, zero-redundancy VIF `step_tte`,
+      fused `Machine::catch_up_inner` deadline refreshes with conditional `sync_vif_and_vu_signals`,
+      deferred `StartVu`/`ContinueVu` in `CoreVifSink`, and decoupled `DEFAULT_IOP_SLICE = 8_192`
+      while keeping VU0/VU1 lockstep at `4_096` (cutting Soulcalibur II battle by 12.8% on
+      isolated A/B, bit-exact).
+25. **EE write-back GPR allocator, inline `MFC0`/`DIV`/45 SSE2 MMI ops, IOP 2-level SMC + inline
+    COP0, and zero-COP0 `LOADCORE` `idle_poll` (`5191759`, `7c12bd9`, `fd21083`; `ps2-iop-jit`,
+    `ps2-bios`, `ps2-ee-jit`):**
+    - Added a 2-level SMC bitmap (64-byte line + 4-byte word) with exact `BlockSpan` invalidation,
+      word-verified DMA dirty-page filtering (`code_word_snapshot`), and inline COP0
+      `MFC0`/`MTC0 SR`/`RFE` in `ps2-iop-jit` (cutting 600-frame intro IOP block compiles from
+      `1.13M` to `1,574` and flushes from `66` to `0`, and reducing IOP interpreter steps by 95.8%
+      to 99.7%; 2-level SMC verified bit-exact against `c3a6cc7`, while inline COP0 intentionally
+      removes interpreter refill timing penalties deterministically).
+    - Replaced COP0 `MTC0` toggling in `ps2-bios` `LOADCORE` `idle_poll` with a zero-COP0 pollable
+      loop and cached the earliest `THREADMAN` timer expiration (3.7x to 4.6x fewer IOP entries on
+      idle-heavy scenes).
+    - Added a write-back intra-block and self-loop GPR allocator (`EeRegAlloc`), inline `MFC0`
+      (21 registers including `Status`/`Count`/`Cause`), inline 32-bit `DIV`/`DIVU`/`DIV1`/`DIVU1`,
+      45 inline baseline SSE2 128-bit MMI instructions, and a 2-level exact-word SMC bitmap in
+      `ps2-ee-jit` (cutting frame time by up to 16.4% and retired instructions by up to 19.2%,
+      `-13.05B`, and eliminating false EE SMC invalidations, bit-exact).
+26. **SPU2-before-present, `SoundFeed` audio-clock pacing, and debounced `SharedCards` (`c3a6cc7`;
+    `apps/ps2emu`):**
+    - Drained SPU2 audio immediately after `run_frame()` before Vulkan presentation, paced the
+      standalone worker loop on `SoundFeed::queued()` / `on_drained()` with wall-clock fallback,
+      and moved `SharedCards` persistence onto a debounced off-UI-thread mailbox so card writes
+      never stall frame pacing.
+
+### Measured combined whole-app Vulkan results (`caeebeb`)
+
+Measured on `2026-12-23` on Linux `x86_64` (AMD Ryzen 9 5950X, Intel Arc A750 Vulkan, `--gpu
+vulkan`, `cargo build --release -p ps2emu-dev`) comparing the pre-wave `d91ffd7` baseline against
+`caeebeb`. Steady-state frame times measure delta wall time `(T(N2) - T(N1)) / (N2 - N1)` without
+`--diag-last` readback so startup and savestate load overhead do not skew async MTGS pacing:
+
+| Scene (`--gpu vulkan`) | `d91ffd7` 1x avg | `caeebeb` 1x steady (total) | `caeebeb` 2x steady (total) | Speedup vs baseline |
+|---|---:|---:|---:|---:|
+| Soulcalibur II (`SLUS_206.43`, battle `60..180f`) | `16.42 ms` (`60.9 fps`) | `12.71 ms` (`78.7 fps`, total `13.32 ms`) | **`12.74 ms` (`78.5 fps`, total `13.33 ms`)** | **1.29x** (1x); **1.55x** vs pre-MTGS 2x (`19.77 ms`) |
+| Metal Gear Solid 2 (deck `30..90f`) | `24.30 ms` (`41.2 fps`) | `21.19 ms` (`47.2 fps`, total `22.60 ms`) | **`21.96 ms` (`45.5 fps`, total `22.81 ms`)** | **1.15x** (1x); **1.25x** vs pre-MTGS 2x (`27.53 ms`) |
+| Grand Theft Auto III (`SLUS_200.62`, 3D `30..90f`) | `14.94 ms` (`66.9 fps`) | `11.95 ms` (`83.7 fps`, total `12.47 ms`) | **`11.83 ms` (`84.5 fps`, total `12.58 ms`)** | **1.25x** (1x); **1.35x** vs pre-MTGS 2x (`16.02 ms`) |
+| Resident Evil 4 (village `60..180f`) | `12.98 ms` (`77.0 fps`) | `12.12 ms` (`82.5 fps`, total `12.66 ms`) | **`11.55 ms` (`86.6 fps`, total `12.66 ms`)** | **1.07x** (1x); **1.52x** vs pre-MTGS 2x (`17.51 ms`) |
+| Tony Hawk's Pro Skater 3 (skate `60..180f`) | `13.73 ms` (`72.8 fps`, 120f) | `12.14 ms` (`82.4 fps`, 120f total) / `15.08 ms` (`66.3 fps`, `60..180f`) | not measured | **1.13x** (120f 1x) |
+| Grand Theft Auto III (`SLUS_200.62`, intro FMV, cold boot `100..400f`) | `30.05 ms` (`33.3 fps`, 400f) | **`11.13 ms` (`89.8 fps`, 400f total `12.54 ms`)** | not applicable | **2.40x** (400f total); **2.70x** steady |
+
+- **Equivalence verification:** Every pure optimization commit (`2854f83`, `3444503`, `dac20bc`,
+  `9316c05`, `37e461f`, `fd21083`, `caeebeb`) was verified bit-exact (matching EE RAM hashes and
+  `MAD = 0.000000` Vulkan pixels) against its immediate parent before landing. Expected EE RAM
+  hash changes across the full `d91ffd7..caeebeb` span come from `23743e2` (`SIO2` v2 memory card
+  reply timing and 8 KB FIFOs), `5191759` (whose 2-level SMC bitmap matched `c3a6cc7` bit-exact
+  while inline COP0 intentionally shifted IOP sub-frame `icache` timing deterministically with
+  matching visual frames), and `7c12bd9` (zero-COP0 `LOADCORE` `idle_poll` and `THREADMAN` wakeup
+  timing).
+- **What these numbers do not show:** These measurements cover short savestate and cold-boot FMV
+  captures on one Linux desktop CPU/GPU using headless `--gpu vulkan`. They do not measure
+  full-game playthroughs, display swapchain latency across window managers, audio driver latency,
+  software rasterizer speed, or performance on other CPUs, GPUs, or operating systems.
+
 ## Next performance milestones
 
-- Further EE/VU hot-block register allocation, COP2 bridge overhead reduction, and Vulkan
-  draw-submission / VRAM-upload optimization for heavy multi-pass 3D scenes at `2x` to `4x` scale.
+- Further EE/VU register allocation across branches, inline EE `SYSCALL`/`ERET` fast paths for
+  tight kernel wait loops, and further draw-submission / VRAM-upload optimization for heavy
+  multi-pass 3D scenes above `2x` scale.
 - Optional SIMD or scanline batching in `ps2-gs` for full-screen sprite fills and PCRTC display
   readout while preserving exact 1x software rasterizer output.
