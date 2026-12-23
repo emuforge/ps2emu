@@ -98,6 +98,28 @@ catches up, so no clock can drift. Time is counted in EE cycles everywhere, on t
 - How the DMAC shares the bus with the EE (`D_CTRL`'s cycle stealing and release cycle) is **not known** beyond
   the registers ps2tek names; a timing test program would settle it.
 
+### The graphics thread
+
+While `Machine::run_frame`, `run_ee_until` or the fast headless loop runs with the recompilers, VIF1, VU1, the
+GIF and the GS front end are away from the machine, on a worker thread (`ps2-core`'s `gfx` module). The DMAC
+stays with the EE. The two sides share no memory.
+
+- **What goes over.** The DMAC's bursts for VIF1 and PATH3 are copied out of memory when they are read, and
+  each burst and register write carries its simulated time. A batch goes out every 8,192 cycles while there is work.
+- **What comes back.** The answer to a batch is taken 4 batches later, or 64 when neither VIF1 nor SIGNAL or
+  FINISH can interrupt the EE. The EE waits there if the worker is behind. So an event reaches the EE late by a
+  simulated time that does not depend on the host.
+- **DMA end** comes when the data has left memory, with up to 65,536 quadwords waiting in front of each of VIF1
+  and PATH3. A burst names how much of the other stream has to be taken before it, which keeps their order.
+- **SIGNAL.** A second one waits until the EE has cleared the first in `CSR`.
+- **Joins,** where the EE waits for the worker to reach its own time: VU1 memory, VIF1 and GIF registers other
+  than the two status registers, readback, a status poll (at most every 2,048 cycles), and the end of a frame. After
+  that everything is back in the `Machine`.
+- **Checks.** `GfxMode::Inline` does the same on one thread and has to give the same state. `GfxMode::Lockstep`
+  runs these parts with the DMAC, as the interpreter always does.
+
+The delays and the queue lengths are ours, not the console's.
+
 ## How they talk
 
 | Between | Where they meet |
@@ -129,7 +151,7 @@ each crate pins the section's layout (`the_saved_layout_of_..._is_pinned`).
 
 | Order | Tag | Version | Crate | What is in it now |
 |---|---|---|---|---|
-| 1 | `PS2 ` | 1 | `ps2-core` | the time, slice length, and which sliced processors (IOP, VU0/VU1 micro) are active |
+| 1 | `PS2 ` | 2 | `ps2-core` | the time, slice length, which sliced processors (IOP, VU0/VU1 micro) are active, and the DMA streams and GS events that wait between the EE and the graphics thread (version 1 states remain readable) |
 | 2 | `EE  ` | 1 | `ps2-ee` | its time, PC, delay-slot state, 32 128-bit GPRs, `HI`/`LO`/`HI1`/`LO1`/`SA`, COP0 registers, 48-entry TLB and timer, COP1 registers and FPU state, and visible I-Cache and D-Cache state |
 | 3 | `EBUS` | 3 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, `int0_assert_at`, raised lines, the DMAC and its ten channels (including in-flight chain/MFIFO/interleave state), the four timers, the PAL/NTSC timing flag, and the `MCH_RICM`/`MCH_DRD` Direct RDRAM chip state (version 1 and 2 states remain readable with defaults) |
 | 4 | `VU  ` | 1 | `ps2-vu` | VU0 and VU1 memories, `vf`/`vi`/`ACC`/`Q`/`P`/`I`/`R`/`TPC`/`CMSAR0`, flags, FMAC/FDIV/EFU/XGKICK pipelines, signals, IRQs and slice length |

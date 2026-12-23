@@ -1,0 +1,1281 @@
+//! VIF1, VU1, the GIF and the GS front end as one part with its own simulated
+//! clock, which a worker thread runs while the EE goes on.
+//!
+//! The EE thread sends [`Batch`]es: what the DMAC read from memory, and register
+//! writes, each with its simulated time. [`Pipe`] works through them up to the
+//! batch's end and answers with a [`Reply`]. The EE takes the answer to a batch
+//! a fixed number of epochs later, so nothing it sees depends on how the host
+//! schedules the two threads (`docs/architecture.md`).
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::thread::JoinHandle;
+
+use forge_state::StateIo;
+use ps2_types::Cycle;
+use ps2_types::dma::{Direction, DmaPeer, Qword};
+use ps2_types::gif::{GifPath, GsInput};
+use ps2_types::map::{self, IoBlock, Region};
+use ps2_types::sched::{NEVER, Timed};
+
+use super::{
+    catch_up_vif_to, catch_up_vif_to_presynced, catch_up_vu1_streaming,
+    catch_up_vu1_streaming_until_vif_ready, device_read_bytes, device_write_bytes, drain_gif_to_gs,
+    pump_gs_to_vif1, refresh_single_vif_signals,
+};
+
+/// EE cycles between two batches while there is work.
+const EPOCH: Cycle = 8192;
+/// How many batches the worker may be behind what the EE asks about, or can be
+/// interrupted by.
+const LAG: usize = 4;
+/// How many it may be behind while the EE neither asks nor can be interrupted.
+const FAR_LAG: usize = 64;
+/// Quadwords that may wait in front of VIF1, and of PATH3, before the DMAC stalls.
+const CREDIT: u64 = 65536;
+/// Two reads of `CSR` within so many cycles wait for something in it.
+const POLL: Cycle = 4096;
+/// The longest run of quadwords merged into one item.
+const MERGE: u32 = 64;
+/// How far VU1 may be behind VIF1 while neither waits for the other.
+const VU_SLICE: Cycle = 256;
+/// A status poll joins when the last join is this old: the EE only waits then, so
+/// letting it run ahead gains nothing and makes the wait longer.
+const POLL_JOIN: Cycle = 2048;
+/// Polls of a channel before the thread goes to sleep on it.
+const SPINS: u32 = 4000;
+
+const VIF_STAT_BUSY: u32 = 0x0100_0007;
+const GIF_STAT_BUSY: u32 = 0x0100_0C00;
+const VIF_FDR: u32 = 1 << 23;
+
+/// How VIF1, VU1 and the GIF are run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GfxMode {
+    /// On a worker thread.
+    #[default]
+    Threaded,
+    /// The same work at the same simulated times on the caller's thread. A
+    /// developer check: every result equals [`GfxMode::Threaded`]'s.
+    Inline,
+    /// In lockstep with the DMAC. A developer check.
+    Lockstep,
+}
+
+/// Counts since power-on, for measurements.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GfxStats {
+    /// Batches sent.
+    pub batches: u64,
+    /// Times the EE had to have the worker's state at its own time.
+    pub joins: u64,
+    /// Times an answer was not there yet when the EE needed it.
+    pub waits: u64,
+    /// Status polls answered without a join.
+    pub polls: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Data(u32),
+    Tag(u64),
+    End,
+}
+
+/// One piece of a DMA stream.
+#[derive(Clone, Copy, Debug)]
+struct Item {
+    at: Cycle,
+    /// How much of the other queue has to be taken first.
+    after: u64,
+    kind: Kind,
+}
+
+/// A DMA stream on its way to VIF1 or PATH3.
+#[derive(Clone, Debug, Default)]
+struct Queue {
+    items: VecDeque<Item>,
+    data: Vec<u8>,
+    head: usize,
+    taken: u64,
+}
+
+impl Queue {
+    fn append(&mut self, half: &mut Half) {
+        if self.head == self.data.len() {
+            self.data.clear();
+            self.head = 0;
+        } else if self.head > 1 << 20 {
+            self.data.drain(..self.head);
+            self.head = 0;
+        }
+        self.items.extend(half.items.drain(..));
+        self.data.append(&mut half.data);
+    }
+
+    /// Counts `n` quadwords of the first item as taken.
+    fn take(&mut self, n: usize) {
+        self.head += n * 16;
+        self.taken += n as u64;
+        if let Some(Item { kind: Kind::Data(left), .. }) = self.items.front_mut() {
+            *left -= n as u32;
+            if *left == 0 {
+                self.items.pop_front();
+            }
+        }
+    }
+
+    /// Drops what has arrived by `now`. A batch can hold later items already.
+    fn clear(&mut self, now: Cycle) {
+        while let Some(&it) = self.items.front()
+            && it.at <= now
+        {
+            self.items.pop_front();
+            match it.kind {
+                Kind::Data(n) => {
+                    self.taken += u64::from(n);
+                    self.head += n as usize * 16;
+                }
+                Kind::Tag(_) => self.taken += 1,
+                Kind::End => {}
+            }
+        }
+    }
+}
+
+/// One stream's part of a batch.
+#[derive(Debug, Default)]
+struct Half {
+    items: Vec<Item>,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Write { phys: u32, bytes: [u8; 16], len: u8 },
+    Fbrst(u8),
+    Start(u16),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Ask {
+    Read { phys: u32, len: u8 },
+    VuRunning,
+    ReverseReady,
+    Reverse(usize),
+}
+
+#[derive(Debug, Default)]
+struct Batch {
+    vif: Half,
+    gif: Half,
+    ops: Vec<(Cycle, Op)>,
+    to: Cycle,
+    ask: Option<Ask>,
+    home: bool,
+}
+
+/// What the EE learns from one batch.
+#[derive(Debug, Default)]
+struct Reply {
+    spare: Batch,
+    vif_taken: u64,
+    gif_taken: u64,
+    vif_stat: u32,
+    gif_stat: u32,
+    /// Writes to SIGNAL, FINISH and LABEL, in order.
+    events: Vec<(u8, u64)>,
+    vif_irqs: u32,
+    vu_irqs: u32,
+    vu_running: bool,
+    busy: bool,
+    value: [u8; 16],
+    qwords: Vec<Qword>,
+    home: Option<Box<Pipe>>,
+}
+
+/// The GS, with a list of the writes that the EE can see.
+#[derive(Debug, Default)]
+struct Tap {
+    gs: ps2_gs::Gs,
+    events: Vec<(u8, u64)>,
+}
+
+impl GsInput for Tap {
+    #[inline]
+    fn write_reg(&mut self, reg: u8, value: u64, now: Cycle) {
+        // SIGNAL, FINISH and LABEL.
+        if matches!(reg, 0x60..=0x62) {
+            self.events.push((reg, value));
+        }
+        self.gs.write_reg(reg, value, now);
+    }
+
+    #[inline]
+    fn write_image(&mut self, value: u64, now: Cycle) {
+        self.gs.write_image(value, now);
+    }
+
+    #[inline]
+    fn write_image_qwords(&mut self, qwords: &[u128], now: Cycle) {
+        self.gs.write_image_qwords(qwords, now);
+    }
+
+    #[inline]
+    fn kick_packed_vertex(
+        &mut self,
+        st: u64,
+        rgbaq: u64,
+        xyz_val: u64,
+        has_fog_24z: bool,
+        drawing_kick: bool,
+        now: Cycle,
+    ) {
+        self.gs.kick_packed_vertex(st, rgbaq, xyz_val, has_fog_24z, drawing_kick, now);
+    }
+
+    #[inline]
+    fn read_image(&mut self, now: Cycle) -> Option<u64> {
+        self.gs.read_image(now)
+    }
+}
+
+/// The parts that run together, and the DMA streams in front of them.
+#[derive(Debug, Default)]
+pub(crate) struct Pipe {
+    vu: ps2_vu::Vu,
+    vif: ps2_vif::Vif,
+    gif: ps2_gif::Gif,
+    gs: Tap,
+    jit: Option<Box<ps2_vu_jit::VuJit>>,
+    vif_in: Queue,
+    gif_in: Queue,
+    at: Cycle,
+}
+
+impl Pipe {
+    fn vu_busy(&self) -> bool {
+        self.vu.running || self.vu.xgkick.active || self.vu.xgkick.out_len > 0
+    }
+
+    fn sync_vu_signals(&mut self) {
+        self.vu.signals = ps2_vu::VuSignals {
+            gif_path1_ready: !self.gif.is_paused()
+                && !self.gif.dir_gs_to_ee
+                && matches!(self.gif.arbiter.active(), None | Some(GifPath::Path1)),
+            vif_itop: self.vif.itop as u16,
+            vif_top: self.vif.top as u16,
+        };
+    }
+
+    fn vu_to(&mut self, to: Cycle) {
+        if self.vu_busy() && self.vu.at < to {
+            self.sync_vu_signals();
+            catch_up_vu1_streaming(
+                &mut self.vu,
+                self.jit.as_deref_mut(),
+                &mut self.gif,
+                &mut self.gs,
+                to,
+            );
+        }
+    }
+
+    /// Gives PATH3 what has arrived by `cur`. Returns whether it took any.
+    fn feed_gif(&mut self, cur: Cycle) -> bool {
+        let mut any = false;
+        if self.gif.fifo_len > 0 && !self.gif.dir_gs_to_ee {
+            any = self.gif.drain_path3(&mut self.gs, cur) > 0;
+        }
+        while let Some(&it) = self.gif_in.items.front() {
+            let mid_packet = self.gif.arbiter.active() == Some(GifPath::Path3);
+            if it.at > cur || (self.vif_in.taken < it.after && !mid_packet) {
+                break;
+            }
+            match it.kind {
+                Kind::Tag(_) => {
+                    self.gif_in.items.pop_front();
+                    self.gif_in.taken += 1;
+                }
+                Kind::End => {
+                    self.gif.end(cur);
+                    self.gif_in.items.pop_front();
+                }
+                Kind::Data(n) => {
+                    let from = self.gif_in.head;
+                    let bytes = &self.gif_in.data[from..from + n as usize * 16];
+                    let mut took = self.gif.transfer_bytes_path3_direct(bytes, &mut self.gs, cur);
+                    if took == 0 && !self.gif.dir_gs_to_ee {
+                        for qw in bytes.as_chunks::<16>().0 {
+                            if !self.gif.push_path3_fifo(u128::from_le_bytes(*qw)) {
+                                break;
+                            }
+                            took += 1;
+                        }
+                        if took > 0 {
+                            drain_gif_to_gs(&mut self.gif, &mut self.gs, cur);
+                        }
+                    }
+                    if took == 0 {
+                        break;
+                    }
+                    self.gif_in.take(took);
+                }
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// Fills VIF1's FIFO with what has arrived by `cur`. Returns whether it took any.
+    fn feed_vif(&mut self, cur: Cycle, force: bool) -> bool {
+        let mut any = false;
+        while let Some(&it) = self.vif_in.items.front() {
+            if it.at > cur {
+                break;
+            }
+            if self.gif_in.taken < it.after && !self.gif.arbiter.path3_masked && !force {
+                break;
+            }
+            match it.kind {
+                Kind::End => {
+                    self.vif.end(cur);
+                    self.vif_in.items.pop_front();
+                }
+                Kind::Tag(upper) => {
+                    if !self.vif.can_accept_tag_upper() || !self.vif.transfer_tag_upper_fast(upper)
+                    {
+                        break;
+                    }
+                    self.vif_in.items.pop_front();
+                    self.vif_in.taken += 1;
+                }
+                Kind::Data(n) => {
+                    if self.vif.is_reverse_fdr() {
+                        break;
+                    }
+                    let from = self.vif_in.head;
+                    let took =
+                        self.vif.push_bytes_fast(&self.vif_in.data[from..from + n as usize * 16]);
+                    if took == 0 {
+                        break;
+                    }
+                    self.vif_in.take(took);
+                    any = true;
+                    if took < n as usize {
+                        break;
+                    }
+                }
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// The next time after `cur` at which something arrives, or `to`.
+    fn next_arrival(&self, cur: Cycle, to: Cycle) -> Cycle {
+        let mut next = to;
+        for q in [&self.vif_in, &self.gif_in] {
+            if let Some(it) = q.items.front()
+                && it.at > cur
+            {
+                next = next.min(it.at);
+            }
+        }
+        next
+    }
+
+    /// Runs everything to `to`. All that arrives before `to` has to be queued.
+    fn run_to(&mut self, to: Cycle) {
+        let mut cur = self.at;
+        let mut force = false;
+        while cur < to {
+            let mut fed = self.feed_gif(cur);
+            fed |= self.feed_vif(cur, force);
+            force = false;
+            refresh_single_vif_signals(&mut self.vif, &self.vu, &self.gif);
+            if self.vif.can_step() {
+                // The FIFO is refilled at one quadword per bus cycle.
+                let step = (cur + (u64::from(self.vif.fifo_len) * 2).clamp(8, 32)).min(to);
+                catch_up_vif_to_presynced(
+                    &mut self.vif,
+                    &mut self.vu,
+                    &mut self.gif,
+                    &mut self.gs,
+                    step,
+                );
+                cur = step;
+                if self.vu.at + VU_SLICE <= cur {
+                    self.vu_to(cur);
+                }
+                continue;
+            }
+            if self.vu_busy() {
+                let limit = self.next_arrival(cur, to);
+                let was_running = self.vu.running;
+                if self.vu.at < limit {
+                    self.sync_vu_signals();
+                    catch_up_vu1_streaming_until_vif_ready(
+                        &mut self.vu,
+                        self.jit.as_deref_mut(),
+                        &mut self.gif,
+                        &mut self.gs,
+                        limit,
+                        !was_running,
+                    );
+                }
+                let changed = was_running != self.vu.running || !self.vu_busy();
+                let reached = self.vu.at.clamp(cur, limit);
+                cur = if reached == cur && !changed && !fed { limit } else { reached };
+                catch_up_vif_to(&mut self.vif, &mut self.vu, &mut self.gif, &mut self.gs, cur);
+                continue;
+            }
+            if fed {
+                continue;
+            }
+            // Nothing runs: only an item held back for the other queue, or the
+            // next arrival, can change that.
+            if self.vif_in.items.front().is_some_and(|i| i.at <= cur && i.after > self.gif_in.taken)
+                && self.feed_vif(cur, true)
+            {
+                continue;
+            }
+            cur = self.next_arrival(cur, to);
+        }
+        self.vu_to(to);
+        catch_up_vif_to(&mut self.vif, &mut self.vu, &mut self.gif, &mut self.gs, to);
+        self.gif.catch_up(to);
+        self.at = self.at.max(to);
+    }
+
+    fn read<const N: usize>(&mut self, region: Region, offset: u32, now: Cycle) -> [u8; N] {
+        match region {
+            Region::Vu1Code => device_read_bytes::<N, _>(&mut self.vu.code_bus(), offset, now).0,
+            Region::Vu1Data => device_read_bytes::<N, _>(&mut self.vu.data_bus(), offset, now).0,
+            _ => match map::decode_io(offset) {
+                Some((IoBlock::Vif1, off)) => {
+                    pump_gs_to_vif1(&mut self.vif, &mut self.gif, &mut self.gs, now);
+                    device_read_bytes::<N, _>(&mut self.vif, off, now).0
+                }
+                Some((IoBlock::Vif1Fifo, off)) => {
+                    pump_gs_to_vif1(&mut self.vif, &mut self.gif, &mut self.gs, now);
+                    device_read_bytes::<N, _>(&mut self.vif.fifo_device(), off, now).0
+                }
+                Some((IoBlock::Gif, off)) => device_read_bytes::<N, _>(&mut self.gif, off, now).0,
+                Some((IoBlock::GifFifo, _)) => {
+                    let mut qw = [0u128; 1];
+                    if self.gif.dir_gs_to_ee {
+                        let _ = self.gif.pump_gs_to_ee(&mut self.gs, now);
+                        let _ = self.gif.transfer_qwords(Direction::FromPeer, &mut qw, now);
+                    }
+                    let mut out = [0u8; N];
+                    out.copy_from_slice(&qw[0].to_le_bytes()[..N]);
+                    out
+                }
+                _ => [0; N],
+            },
+        }
+    }
+
+    fn write<const N: usize>(&mut self, phys: u32, bytes: &[u8; 16], now: Cycle) {
+        let mut v = [0u8; N];
+        v.copy_from_slice(&bytes[..N]);
+        let Some((region, offset)) = map::decode(phys) else { return };
+        match region {
+            Region::Vu1Code => {
+                let _ = device_write_bytes::<N, _>(&mut self.vu.code_bus(), offset, v, now);
+            }
+            Region::Vu1Data => {
+                let _ = device_write_bytes::<N, _>(&mut self.vu.data_bus(), offset, v, now);
+            }
+            Region::GsPrivileged => {
+                let _ = device_write_bytes::<N, _>(&mut self.gs.gs, offset, v, now);
+                let to_ee = (self.gs.gs.privileged_reg(ps2_gs::Privileged::Busdir) & 1) != 0;
+                self.gif.set_direction_gs_to_ee(to_ee);
+            }
+            _ => match map::decode_io(offset) {
+                Some((IoBlock::Vif1, off)) => {
+                    // FBRST.RST also drops what waits for the FIFO.
+                    if off == 0x10 && (v[0] & 1) != 0 {
+                        self.vif_in.clear(now);
+                    }
+                    let _ = device_write_bytes::<N, _>(&mut self.vif, off, v, now);
+                }
+                Some((IoBlock::Gif, off)) => {
+                    if off == 0 && (v[0] & 1) != 0 {
+                        self.gif_in.clear(now);
+                    }
+                    let _ = device_write_bytes::<N, _>(&mut self.gif, off, v, now);
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn apply(&mut self, op: Op, now: Cycle) {
+        refresh_single_vif_signals(&mut self.vif, &self.vu, &self.gif);
+        match op {
+            Op::Write { phys, bytes, len } => match len {
+                1 => self.write::<1>(phys, &bytes, now),
+                2 => self.write::<2>(phys, &bytes, now),
+                4 => self.write::<4>(phys, &bytes, now),
+                8 => self.write::<8>(phys, &bytes, now),
+                _ => self.write::<16>(phys, &bytes, now),
+            },
+            Op::Fbrst(bits) => self.vu.apply_fbrst(bits),
+            Op::Start(addr) => self.vu.start_micro(addr),
+        }
+        refresh_single_vif_signals(&mut self.vif, &self.vu, &self.gif);
+    }
+
+    /// Works through one batch.
+    fn run(&mut self, mut batch: Batch) -> Reply {
+        let mut r = Reply::default();
+        batch.home = false;
+        self.vif_in.append(&mut batch.vif);
+        self.gif_in.append(&mut batch.gif);
+        for (at, op) in batch.ops.drain(..) {
+            self.run_to(at);
+            self.apply(op, at);
+        }
+        let to = batch.to;
+        self.run_to(to);
+        match batch.ask.take() {
+            Some(Ask::Read { phys, len }) => {
+                if let Some((region, off)) = map::decode(phys) {
+                    r.value = match len {
+                        1 => widen(self.read::<1>(region, off, to)),
+                        2 => widen(self.read::<2>(region, off, to)),
+                        4 => widen(self.read::<4>(region, off, to)),
+                        8 => widen(self.read::<8>(region, off, to)),
+                        _ => self.read::<16>(region, off, to),
+                    };
+                }
+            }
+            Some(Ask::VuRunning) => {}
+            Some(Ask::ReverseReady) => {
+                pump_gs_to_vif1(&mut self.vif, &mut self.gif, &mut self.gs, to);
+                r.value[0] = u8::from(self.vif.dreq(to));
+            }
+            Some(Ask::Reverse(n)) => {
+                let mut out = vec![0u128; n];
+                let mut total = 0;
+                while total < n {
+                    pump_gs_to_vif1(&mut self.vif, &mut self.gif, &mut self.gs, to);
+                    let moved =
+                        self.vif.transfer_qwords(Direction::FromPeer, &mut out[total..], to);
+                    if moved == 0 {
+                        break;
+                    }
+                    total += moved;
+                }
+                out.truncate(total);
+                r.qwords = out;
+            }
+            None => {}
+        }
+        r.events = std::mem::take(&mut self.gs.events);
+        r.vif_irqs = self.vif.take_irq_lines().take();
+        r.vu_irqs = self.vu.take_irq_lines().take();
+        r.vif_taken = self.vif_in.taken;
+        r.gif_taken = self.gif_in.taken;
+        r.vu_running = self.vu.running;
+        r.busy = self.vu_busy()
+            || self.vif.can_step()
+            || !self.vif_in.items.is_empty()
+            || !self.gif_in.items.is_empty();
+        r.vif_stat = u32::from_le_bytes(device_read_bytes::<4, _>(&mut self.vif, 0, to).0);
+        r.gif_stat = self.gif.stat_value();
+        if !self.vif_in.items.is_empty() {
+            r.vif_stat |= VIF_STAT_BUSY & !7;
+        }
+        if !self.gif_in.items.is_empty() {
+            r.gif_stat |= GIF_STAT_BUSY & !0xC00;
+        }
+        r.spare = batch;
+        r
+    }
+}
+
+fn widen<const N: usize>(b: [u8; N]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..N].copy_from_slice(&b);
+    out
+}
+
+enum Msg {
+    Adopt(Box<Pipe>),
+    Run(Batch),
+}
+
+struct Worker {
+    tx: Option<Sender<Msg>>,
+    rx: Receiver<Reply>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Receives with a short spin first, as the other side is mostly about to send.
+fn receive<T>(rx: &Receiver<T>, waited: &mut u64) -> Option<T> {
+    match rx.try_recv() {
+        Ok(v) => return Some(v),
+        Err(TryRecvError::Disconnected) => return None,
+        Err(TryRecvError::Empty) => *waited += 1,
+    }
+    for _ in 0..SPINS {
+        std::hint::spin_loop();
+        match rx.try_recv() {
+            Ok(v) => return Some(v),
+            Err(TryRecvError::Disconnected) => return None,
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+    rx.recv().ok()
+}
+
+impl Worker {
+    fn new() -> Option<Self> {
+        let (tx, work) = channel::<Msg>();
+        let (done, rx) = channel::<Reply>();
+        let thread = std::thread::Builder::new()
+            .name("ps2-vu1-gif".into())
+            .spawn(move || {
+                let mut pipe: Option<Box<Pipe>> = None;
+                let mut waited = 0;
+                while let Some(msg) = receive(&work, &mut waited) {
+                    match msg {
+                        Msg::Adopt(p) => pipe = Some(p),
+                        Msg::Run(batch) => {
+                            let home = batch.home;
+                            let Some(p) = pipe.as_deref_mut() else { break };
+                            let mut reply = p.run(batch);
+                            if home {
+                                reply.home = pipe.take();
+                            }
+                            if done.send(reply).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { tx: Some(tx), rx, thread: Some(thread) })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The EE's end: what it has sent, and what it knows so far.
+#[derive(Default)]
+pub(crate) struct Link {
+    pub(crate) mode: GfxMode,
+    /// Whether the parts are away, so that the machine's own fields are stand-ins.
+    pub(crate) away: bool,
+    pub(crate) stats: GfxStats,
+    worker: Option<Worker>,
+    /// The parts, while they are home or in [`GfxMode::Inline`].
+    pipe: Option<Box<Pipe>>,
+    answers: VecDeque<Reply>,
+    batch: Batch,
+    spare: Vec<Batch>,
+    in_flight: usize,
+    /// Batches in a row that had nothing in them.
+    quiet: usize,
+    last_csr_read: Cycle,
+    last_join: Cycle,
+    /// When the next batch goes out.
+    pub(crate) next: Cycle,
+    vif_added: u64,
+    gif_added: u64,
+    vif_ended: u64,
+    gif_ended: u64,
+    vif_taken: u64,
+    gif_taken: u64,
+    vif_stat: u32,
+    gif_stat: u32,
+    vu_running: bool,
+    busy: bool,
+    /// Batches until the answers include the last register write.
+    dirty: usize,
+    reverse: bool,
+    vif_irqs: u32,
+    vu_irqs: u32,
+    /// SIGNAL, FINISH and LABEL writes that the EE has not seen yet.
+    events: VecDeque<(u8, u64)>,
+}
+
+impl Clone for Link {
+    fn clone(&self) -> Self {
+        // The parts themselves are home, so only what waits is copied.
+        let pipe = self.pipe.as_deref().map(|p| {
+            Box::new(Pipe { vif_in: p.vif_in.clone(), gif_in: p.gif_in.clone(), ..Pipe::default() })
+        });
+        Self {
+            mode: self.mode,
+            next: NEVER,
+            pipe,
+            events: self.events.clone(),
+            vif_added: self.vif_added,
+            gif_added: self.gif_added,
+            vif_ended: self.vif_ended,
+            gif_ended: self.gif_ended,
+            last_csr_read: self.last_csr_read,
+            last_join: self.last_join,
+            ..Self::default()
+        }
+    }
+}
+
+impl fmt::Debug for Link {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Link({:?})", self.mode)
+    }
+}
+
+impl PartialEq for Link {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Link {}
+
+impl Link {
+    /// Nothing sent, and nothing due.
+    pub(crate) fn new() -> Self {
+        Self { next: NEVER, ..Self::default() }
+    }
+
+    /// Takes the parts out of the machine and leaves stand-ins.
+    pub(crate) fn leave(
+        &mut self,
+        now: Cycle,
+        vu: &mut ps2_vu::Vu,
+        vif: &mut ps2_vif::Vif,
+        gif: &mut ps2_gif::Gif,
+        gs: &mut ps2_gs::Gs,
+        jit: &mut Option<Box<ps2_vu_jit::VuJit>>,
+    ) {
+        let mut pipe = self.pipe.take().unwrap_or_default();
+        self.vif_stat = u32::from_le_bytes(device_read_bytes::<4, _>(vif, 0, now).0);
+        self.reverse = vif.is_reverse_fdr();
+        self.gif_stat = gif.stat_value();
+        self.vu_running = vu.running;
+        let stand_in = ps2_vu::Vu { unit: ps2_vu::Unit::Vu1, at: now, ..Default::default() };
+        pipe.vu = std::mem::replace(vu, stand_in);
+        pipe.vif = std::mem::replace(vif, ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1));
+        vif.at = now;
+        pipe.gif = std::mem::take(gif);
+        gif.at = now;
+        pipe.jit = jit.take();
+        let away = std::mem::take(gs);
+        copy_display(&away, gs);
+        pipe.gs.gs = away;
+        pipe.at = now;
+        self.busy = pipe.vu_busy()
+            || pipe.vif.can_step()
+            || !pipe.vif_in.items.is_empty()
+            || !pipe.gif_in.items.is_empty();
+        self.vif_taken = pipe.vif_in.taken;
+        self.gif_taken = pipe.gif_in.taken;
+        self.next = if self.busy { now + EPOCH } else { NEVER };
+        self.away = true;
+        if self.mode == GfxMode::Threaded && self.worker.is_none() {
+            self.worker = Worker::new();
+        }
+        match self.worker.as_ref().and_then(|w| w.tx.as_ref()) {
+            Some(tx) if self.mode == GfxMode::Threaded => {
+                let _ = tx.send(Msg::Adopt(pipe));
+            }
+            _ => self.pipe = Some(pipe),
+        }
+    }
+
+    /// Runs everything to `now` and puts the parts back.
+    pub(crate) fn home(
+        &mut self,
+        now: Cycle,
+        vu: &mut ps2_vu::Vu,
+        vif: &mut ps2_vif::Vif,
+        gif: &mut ps2_gif::Gif,
+        gs: &mut ps2_gs::Gs,
+        jit: &mut Option<Box<ps2_vu_jit::VuJit>>,
+    ) {
+        self.batch.home = true;
+        let mut reply = self.join(now, None, gs);
+        let mut pipe = reply.home.take().or_else(|| self.pipe.take()).expect("the worker is alive");
+        self.away = false;
+        self.next = NEVER;
+        copy_display(gs, &mut pipe.gs.gs);
+        *gs = std::mem::take(&mut pipe.gs.gs);
+        *vu = std::mem::take(&mut pipe.vu);
+        let raised = vif.raised_irqs;
+        *vif = std::mem::take(&mut pipe.vif);
+        vif.raised_irqs |= raised | std::mem::take(&mut self.vif_irqs);
+        vu.raised_irqs |= std::mem::take(&mut self.vu_irqs);
+        *gif = std::mem::take(&mut pipe.gif);
+        *jit = pipe.jit.take();
+        self.pipe = Some(pipe);
+    }
+
+    /// Goes on with the thread of the link that this one replaces.
+    pub(crate) fn adopt_worker(&mut self, old: &mut Self) {
+        self.worker = old.worker.take();
+        self.stats = old.stats;
+    }
+
+    /// Drops everything that waits, for a reset or a loaded state.
+    pub(crate) fn forget(&mut self) {
+        *self = Self {
+            mode: self.mode,
+            stats: self.stats,
+            worker: self.worker.take(),
+            next: NEVER,
+            ..Self::default()
+        };
+    }
+
+    /// Saves or loads what waits between two frames: the two DMA streams, and the
+    /// GS events that the EE has not seen.
+    pub(crate) fn state(&mut self, io: &mut StateIo) {
+        let mut pipe = self.pipe.take().unwrap_or_default();
+        for q in [&mut pipe.vif_in, &mut pipe.gif_in] {
+            let mut items: Vec<(u64, (u64, u8, u64))> = Vec::new();
+            for it in &q.items {
+                let (kind, value) = match it.kind {
+                    Kind::Data(n) => (0, u64::from(n)),
+                    Kind::Tag(upper) => (1, upper),
+                    Kind::End => (2, 0),
+                };
+                items.push((it.at, (it.after, kind, value)));
+            }
+            io.io(&mut items);
+            q.data.drain(..q.head);
+            q.head = 0;
+            io.blob(&mut q.data);
+            io.io(&mut q.taken);
+            q.items = items
+                .iter()
+                .map(|&(at, (after, kind, value))| Item {
+                    at,
+                    after,
+                    kind: match kind {
+                        0 => Kind::Data(value as u32),
+                        1 => Kind::Tag(value),
+                        _ => Kind::End,
+                    },
+                })
+                .collect();
+            let held: u64 = q
+                .items
+                .iter()
+                .map(|it| if let Kind::Data(n) = it.kind { u64::from(n) } else { 0 })
+                .sum();
+            if io.loading() && io.failed().is_none() && held * 16 != q.data.len() as u64 {
+                io.fail("a DMA stream's items and data do not match");
+            }
+        }
+        self.pipe = Some(pipe);
+        io.io(&mut self.events);
+        for n in [
+            &mut self.vif_added,
+            &mut self.gif_added,
+            &mut self.vif_ended,
+            &mut self.gif_ended,
+            &mut self.last_csr_read,
+            &mut self.last_join,
+        ] {
+            io.io(n);
+        }
+    }
+
+    fn outstanding(&self) -> bool {
+        self.in_flight > 0
+            || !self.batch.vif.items.is_empty()
+            || !self.batch.gif.items.is_empty()
+            || !self.batch.ops.is_empty()
+    }
+
+    fn mark(&mut self, now: Cycle) {
+        if self.next == NEVER {
+            self.next = now + EPOCH;
+        }
+    }
+
+    fn submit(&mut self, to: Cycle, ask: Option<Ask>) {
+        let mut batch = std::mem::replace(&mut self.batch, self.spare.pop().unwrap_or_default());
+        batch.to = to;
+        batch.ask = ask;
+        self.stats.batches += 1;
+        self.in_flight += 1;
+        if self.mode == GfxMode::Threaded
+            && let Some(tx) = self.worker.as_ref().and_then(|w| w.tx.as_ref())
+        {
+            let _ = tx.send(Msg::Run(batch));
+        } else if let Some(pipe) = self.pipe.as_deref_mut() {
+            self.answers.push_back(pipe.run(batch));
+        }
+    }
+
+    fn receive(&mut self, gs: &mut ps2_gs::Gs) -> Reply {
+        let mut r = if self.mode == GfxMode::Threaded
+            && let Some(w) = &self.worker
+        {
+            receive(&w.rx, &mut self.stats.waits).expect("the worker is alive")
+        } else {
+            self.answers.pop_front().expect("one answer for each batch")
+        };
+        self.in_flight -= 1;
+        self.dirty = self.dirty.saturating_sub(1);
+        self.vif_taken = r.vif_taken;
+        self.gif_taken = r.gif_taken;
+        self.vif_stat = r.vif_stat;
+        self.gif_stat = r.gif_stat;
+        self.vu_running = r.vu_running;
+        self.busy = r.busy;
+        self.vif_irqs |= r.vif_irqs;
+        self.vu_irqs |= r.vu_irqs;
+        self.events.extend(r.events.drain(..));
+        self.deliver(gs);
+        self.spare.push(std::mem::take(&mut r.spare));
+        r
+    }
+
+    /// Gives the stand-in GS the events that have come, which raises the
+    /// interrupt by its own IMR. A second SIGNAL waits until the EE has cleared
+    /// the first in CSR.
+    pub(crate) fn deliver(&mut self, gs: &mut ps2_gs::Gs) {
+        while let Some(&(reg, value)) = self.events.front() {
+            let csr = gs.privileged_reg(ps2_gs::Privileged::Csr);
+            if reg == 0x60 && (csr & ps2_gs::CSR_SIGNAL) != 0 {
+                break;
+            }
+            self.events.pop_front();
+            gs.write_reg(reg, value, gs.at);
+        }
+    }
+
+    /// Sends what has gathered, and takes the answers that are due at `now`.
+    /// `watched` says whether VIF1 or the GS can interrupt the EE.
+    pub(crate) fn tick(
+        &mut self,
+        now: Cycle,
+        watched: bool,
+        vif: &mut ps2_vif::Vif,
+        vu: &mut ps2_vu::Vu,
+        gs: &mut ps2_gs::Gs,
+    ) {
+        let lag = if watched { LAG } else { FAR_LAG };
+        if self.batch.vif.items.is_empty()
+            && self.batch.gif.items.is_empty()
+            && self.batch.ops.is_empty()
+        {
+            self.quiet += 1;
+        } else {
+            self.quiet = 0;
+        }
+        self.submit(now, None);
+        while self.in_flight > lag {
+            let _ = self.receive(gs);
+        }
+        self.next = now + EPOCH;
+        // The answers to all that had work in them are here, and nothing goes on.
+        if self.quiet > lag && !self.busy {
+            while self.in_flight > 0 {
+                let _ = self.receive(gs);
+            }
+            self.next = NEVER;
+        }
+        self.raise(vif, vu);
+    }
+
+    /// Settles when the EE polls `CSR`. One read, as for the field, does not.
+    pub(crate) fn csr_read(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) {
+        if now.saturating_sub(self.last_csr_read) < POLL {
+            self.settle(gs);
+        }
+        self.last_csr_read = now;
+    }
+
+    /// Takes all answers but the newest [`LAG`], for an access that looks at them.
+    fn settle(&mut self, gs: &mut ps2_gs::Gs) {
+        while self.in_flight > LAG {
+            let _ = self.receive(gs);
+        }
+    }
+
+    /// Hands interrupt lines to the stand-ins, where the core collects them.
+    pub(crate) fn raise(&mut self, vif: &mut ps2_vif::Vif, vu: &mut ps2_vu::Vu) {
+        vif.raised_irqs |= std::mem::take(&mut self.vif_irqs);
+        vu.raised_irqs |= std::mem::take(&mut self.vu_irqs);
+    }
+
+    /// Has the worker reach `now` and waits for it.
+    fn join(&mut self, now: Cycle, ask: Option<Ask>, gs: &mut ps2_gs::Gs) -> Reply {
+        self.stats.joins += 1;
+        self.last_join = now;
+        self.submit(now, ask);
+        while self.in_flight > 1 {
+            let _ = self.receive(gs);
+        }
+        let r = self.receive(gs);
+        self.next = if self.busy { now + EPOCH } else { NEVER };
+        r
+    }
+
+    fn vif_room(&self) -> usize {
+        CREDIT.saturating_sub(self.vif_added - self.vif_taken) as usize
+    }
+
+    fn gif_room(&self) -> usize {
+        CREDIT.saturating_sub(self.gif_added - self.gif_taken) as usize
+    }
+
+    pub(crate) fn vif_dreq(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) -> bool {
+        if self.reverse {
+            return self.join(now, Some(Ask::ReverseReady), gs).value[0] != 0;
+        }
+        self.vif_room() > 0
+    }
+
+    pub(crate) fn gif_dreq(&self) -> bool {
+        self.gif_room() > 0
+    }
+
+    fn push(half: &mut Half, bytes: &[u8], at: Cycle, after: u64) {
+        let n = (bytes.len() / 16) as u32;
+        half.data.extend_from_slice(bytes);
+        if let Some(Item { at: from, after: a, kind: Kind::Data(have) }) = half.items.last_mut()
+            && *a == after
+            && *have + n <= MERGE
+            && *from + u64::from(*have) * 2 + 16 >= at
+        {
+            *have += n;
+            return;
+        }
+        half.items.push(Item { at, after, kind: Kind::Data(n) });
+    }
+
+    /// Takes what fits of `bytes` for VIF1, and returns how many quadwords.
+    pub(crate) fn vif_data(&mut self, bytes: &[u8], now: Cycle) -> usize {
+        let n = if self.reverse { 0 } else { (bytes.len() / 16).min(self.vif_room()) };
+        if n > 0 {
+            Self::push(&mut self.batch.vif, &bytes[..n * 16], now, self.gif_ended);
+            self.vif_added += n as u64;
+            self.mark(now);
+        }
+        n
+    }
+
+    /// Takes what fits of `bytes` for PATH3, and returns how many quadwords.
+    pub(crate) fn gif_data(&mut self, bytes: &[u8], now: Cycle) -> usize {
+        let n = (bytes.len() / 16).min(self.gif_room());
+        if n > 0 {
+            Self::push(&mut self.batch.gif, &bytes[..n * 16], now, self.vif_ended);
+            self.gif_added += n as u64;
+            self.mark(now);
+        }
+        n
+    }
+
+    pub(crate) fn vif_tag(&mut self, upper: u64, now: Cycle) -> bool {
+        if self.reverse || self.vif_room() == 0 {
+            return false;
+        }
+        self.batch.vif.items.push(Item { at: now, after: self.gif_ended, kind: Kind::Tag(upper) });
+        self.vif_added += 1;
+        self.mark(now);
+        true
+    }
+
+    pub(crate) fn vif_end(&mut self, now: Cycle) {
+        self.vif_ended = self.vif_added;
+        self.batch.vif.items.push(Item { at: now, after: 0, kind: Kind::End });
+        self.mark(now);
+    }
+
+    pub(crate) fn gif_end(&mut self, now: Cycle) {
+        self.gif_ended = self.gif_added;
+        self.batch.gif.items.push(Item { at: now, after: 0, kind: Kind::End });
+        self.mark(now);
+    }
+
+    pub(crate) fn reverse(&mut self, data: &mut [Qword], now: Cycle, gs: &mut ps2_gs::Gs) -> usize {
+        let r = self.join(now, Some(Ask::Reverse(data.len())), gs);
+        data[..r.qwords.len()].copy_from_slice(&r.qwords);
+        r.qwords.len()
+    }
+
+    fn op(&mut self, op: Op, now: Cycle) {
+        self.batch.ops.push((now, op));
+        self.dirty = self.in_flight + 1;
+        self.mark(now);
+    }
+
+    pub(crate) fn fbrst(&mut self, bits: u8, now: Cycle) {
+        self.op(Op::Fbrst(bits), now);
+    }
+
+    pub(crate) fn start_vu(&mut self, addr: u16, now: Cycle) {
+        self.op(Op::Start(addr), now);
+    }
+
+    pub(crate) fn write<const N: usize>(&mut self, phys: u32, bytes: [u8; N], now: Cycle) {
+        if let Some((Region::Io, off)) = map::decode(phys) {
+            match map::decode_io(off) {
+                Some((IoBlock::Vif1Fifo, _)) => {
+                    Self::push(&mut self.batch.vif, &widen(bytes), now, self.gif_ended);
+                    self.vif_added += 1;
+                    self.mark(now);
+                    return;
+                }
+                Some((IoBlock::GifFifo, _)) => {
+                    Self::push(&mut self.batch.gif, &widen(bytes), now, self.vif_ended);
+                    self.gif_added += 1;
+                    self.mark(now);
+                    return;
+                }
+                Some((IoBlock::Vif1, 0)) => {
+                    let v = u32::from_le_bytes([bytes[0], 0, *bytes.get(2).unwrap_or(&0), 0]);
+                    self.reverse = (v & VIF_FDR) != 0;
+                }
+                _ => {}
+            }
+        }
+        let dirty = self.dirty;
+        self.op(Op::Write { phys, bytes: widen(bytes), len: N as u8 }, now);
+        if matches!(map::decode(phys), Some((Region::GsPrivileged, _))) {
+            self.dirty = dirty;
+        }
+    }
+
+    /// Whether VU1 runs, as `VPU_STAT` shows it.
+    pub(crate) fn vu_running(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) -> bool {
+        if self.dirty > 0 {
+            return self.join(now, Some(Ask::VuRunning), gs).vu_running;
+        }
+        self.refresh(now, gs);
+        self.vu_running || self.outstanding()
+    }
+
+    /// Brings the status up to date for a poll, but not at every one.
+    fn refresh(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) {
+        self.stats.polls += 1;
+        if (self.busy || self.outstanding()) && now >= self.last_join + POLL_JOIN {
+            let _ = self.join(now, None, gs);
+        }
+    }
+
+    /// Reads `VIF1_STAT` or `GIF_STAT` as of the last answer.
+    pub(crate) fn poll<const N: usize>(
+        &mut self,
+        phys: u32,
+        now: Cycle,
+        gs: &mut ps2_gs::Gs,
+    ) -> Option<[u8; N]> {
+        // In a readback the program waits for single quadwords in the FIFO.
+        if self.dirty > 0 || self.reverse {
+            return None;
+        }
+        let Some((Region::Io, off)) = map::decode(phys) else { return None };
+        let block = match map::decode_io(off) {
+            Some((IoBlock::Vif1, 0)) => IoBlock::Vif1,
+            Some((IoBlock::Gif, 0x20)) => IoBlock::Gif,
+            _ => return None,
+        };
+        self.refresh(now, gs);
+        let (stat, busy) = if block == IoBlock::Vif1 {
+            (self.vif_stat, VIF_STAT_BUSY)
+        } else {
+            (self.gif_stat, GIF_STAT_BUSY)
+        };
+        let v = if self.outstanding() { stat | busy } else { stat };
+        let mut out = [0u8; N];
+        out.copy_from_slice(&u128::from(v).to_le_bytes()[..N]);
+        Some(out)
+    }
+
+    pub(crate) fn read<const N: usize>(
+        &mut self,
+        phys: u32,
+        now: Cycle,
+        gs: &mut ps2_gs::Gs,
+    ) -> [u8; N] {
+        if let Some(v) = self.poll::<N>(phys, now, gs) {
+            return v;
+        }
+        let mut out = [0u8; N];
+        let r = self.join(now, Some(Ask::Read { phys, len: N as u8 }), gs);
+        out.copy_from_slice(&r.value[..N]);
+        out
+    }
+}
+
+/// Copies what the EE reads and what the display needs, but not the drawing state.
+fn copy_display(from: &ps2_gs::Gs, to: &mut ps2_gs::Gs) {
+    to.at = from.at;
+    to.privileged = from.privileged;
+    to.standard = from.standard;
+    to.frame_cycle = from.frame_cycle;
+    to.in_vblank = from.in_vblank;
+    to.odd_field = from.odd_field;
+    to.frame_count = from.frame_count;
+    to.ee_irqs = from.ee_irqs;
+    to.iop_irqs = from.iop_irqs;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_drops_only_what_has_arrived() {
+        let mut half = Half::default();
+        Link::push(&mut half, &[1; 32], 100, 0);
+        Link::push(&mut half, &[2; 16], 900, 0);
+        let mut q = Queue::default();
+        q.append(&mut half);
+        q.clear(500);
+        assert_eq!((q.items.len(), q.taken, q.data[q.head]), (1, 2, 2));
+    }
+
+    #[test]
+    fn a_second_signal_waits_until_the_first_is_cleared() {
+        let mut link = Link::new();
+        let mut gs = ps2_gs::Gs::default();
+        link.events.extend([(0x60, 0x1_0000_0001), (0x60, 0x2_0000_0002)]);
+        link.deliver(&mut gs);
+        assert_eq!(gs.privileged_reg(ps2_gs::Privileged::Siglblid), 1);
+        gs.set_privileged_reg(ps2_gs::Privileged::Csr, 0);
+        link.deliver(&mut gs);
+        assert_eq!(gs.privileged_reg(ps2_gs::Privileged::Siglblid), 3);
+    }
+
+    #[test]
+    fn streams_that_wait_survive_a_savestate() {
+        let mut link = Link::new();
+        let mut pipe = Pipe::default();
+        let mut half = Half::default();
+        Link::push(&mut half, &[7; 48], 5, 2);
+        half.items.push(Item { at: 9, after: 0, kind: Kind::Tag(3) });
+        pipe.vif_in.append(&mut half);
+        link.pipe = Some(Box::new(pipe));
+        link.vif_added = 4;
+        let mut io = StateIo::save_into(Vec::new());
+        link.state(&mut io);
+        let mut back = Link::new();
+        let mut io = StateIo::load(io.into_bytes());
+        back.state(&mut io);
+        assert_eq!(io.failed(), None);
+        let q = &back.pipe.as_ref().expect("a loaded pipe").vif_in;
+        assert_eq!((q.items.len(), q.data.len(), back.vif_added), (2, 48, 4));
+    }
+}

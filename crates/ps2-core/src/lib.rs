@@ -16,6 +16,7 @@
 
 pub mod elf;
 pub mod frame;
+mod gfx;
 pub mod identify;
 
 #[cfg(test)]
@@ -32,14 +33,15 @@ use ps2_types::Cycle;
 use ps2_types::bus::{Cost, Device, EeBus};
 use ps2_types::cop2::{Cop2, Cop2Outcome};
 use ps2_types::dma::{Direction, DmaPeer, EeChannel, IopChannel, IopDmaPeer, Qword};
-use ps2_types::gif::GifPath;
-use ps2_types::irq::Lines;
+use ps2_types::gif::{GifPath, GsInput};
+use ps2_types::irq::{EeIrq, Lines};
 use ps2_types::map::{self, IoBlock, Region};
 pub use ps2_types::sched::Deadline;
 use ps2_types::sched::{NEVER, Timed};
 
 pub use elf::{ElfError, LoadedElf};
 pub use frame::{FrameClock, RunSummary, Settings, StopReason, VideoStandard};
+pub use gfx::{GfxMode, GfxStats};
 pub use ps2_bus::KPUTCHAR_CAP;
 pub use ps2_ee::StepObserver;
 pub use ps2_ee::cop0::status as ee_status;
@@ -106,7 +108,7 @@ pub const DEFAULT_SIDELOAD_SP: u32 = elf::EE_RAM_LEN as u32;
 /// The savestate section's tag for what the core itself keeps.
 pub const SECTION: [u8; 4] = *b"PS2 ";
 /// The savestate section's version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Default slice length in EE cycles for the other processors (IOP, VU0 and
 /// VU1 in micro mode).
@@ -131,6 +133,9 @@ const fn effective_iop_slice(slice_cycles: Cycle) -> Cycle {
 /// Extra bus cost returned for regions routed by the core when the target part
 /// has not yet defined its own timing cost (not known; waits on timing tests).
 const CORE_ACCESS_COST: Cost = 0;
+
+/// `IMR`'s masks of SIGNAL and FINISH.
+const GS_EVENT_MASKS: u64 = ps2_gs::IMR_SIGMSK | ps2_gs::IMR_FINISHMSK;
 
 /// Every section of a savestate, in the order in which they are saved and
 /// caught up at a deadline (`docs/architecture.md`, `docs/savestates.md`).
@@ -356,6 +361,8 @@ pub struct Machine {
     iop_jit: IopJitSlot,
     /// Self-validating cache for `iop_next_event()` (excluded from savestates).
     iop_next_cache: CachedIopNext,
+    /// Where VIF1, VU1, the GIF and the GS front end run (excluded from savestates).
+    gfx: gfx::Link,
     /// The Emotion Engine's processor (R5900, COP0, COP1).
     pub ee: ps2_ee::Ee,
     /// The EE's bus: main RAM, scratchpad, DMAC, INTC, timers, BIOS ROM.
@@ -528,6 +535,7 @@ impl Default for Machine {
             vu_jits: VuJitSlot::default(),
             iop_jit: IopJitSlot::default(),
             iop_next_cache: CachedIopNext::default(),
+            gfx: gfx::Link::new(),
             ee: ps2_ee::Ee::default(),
             bus: ps2_bus::Bus::default(),
             vus: ps2_vu::Vus::default(),
@@ -556,6 +564,7 @@ state_struct!(
         vu_jits,
         iop_jit,
         iop_next_cache,
+        gfx,
         ee,
         bus,
         vus,
@@ -583,6 +592,8 @@ struct MachineDmaPeers<'a> {
     sif: &'a mut ps2_sif::Sif,
     vu0_jit: Option<&'a mut ps2_vu_jit::VuJit>,
     vu1_jit: Option<&'a mut ps2_vu_jit::VuJit>,
+    /// Set while VIF1, VU1, the GIF and the GS run elsewhere.
+    link: Option<&'a mut gfx::Link>,
 }
 
 impl MachineDmaPeers<'_> {
@@ -648,10 +659,10 @@ impl MachineDmaPeers<'_> {
 
 /// Pumps GS->GIF local-to-host VRAM readback quadwords into VIF1's FIFO when
 /// `VIF1_STAT.FDR == 1` and `GS_BUSDIR == 1` (ps2tek, "GS Transfers").
-fn pump_gs_to_vif1(
+fn pump_gs_to_vif1<G: GsInput>(
     vif1: &mut ps2_vif::Vif,
     gif: &mut ps2_gif::Gif,
-    gs: &mut ps2_gs::Gs,
+    gs: &mut G,
     now: Cycle,
 ) {
     if vif1.is_reverse_fdr() && gif.dir_gs_to_ee {
@@ -670,6 +681,13 @@ fn pump_gs_to_vif1(
 impl DmaPeers for MachineDmaPeers<'_> {
     #[inline(always)]
     fn dreq(&mut self, channel: EeChannel, now: Cycle) -> Option<bool> {
+        if let Some(link) = self.link.as_deref_mut() {
+            match channel {
+                EeChannel::Vif1 => return Some(link.vif_dreq(now, self.gs)),
+                EeChannel::Gif => return Some(link.gif_dreq()),
+                _ => {}
+            }
+        }
         match channel {
             EeChannel::Vif0 => {
                 if self.vifs.vif0.fifo_free_qwords() > 0 {
@@ -714,6 +732,31 @@ impl DmaPeers for MachineDmaPeers<'_> {
         data: &mut [Qword],
         now: Cycle,
     ) -> Option<usize> {
+        if let Some(link) = self.link.as_deref_mut()
+            && matches!(channel, EeChannel::Vif1 | EeChannel::Gif)
+        {
+            if dir == Direction::FromPeer {
+                return Some(if channel == EeChannel::Vif1 {
+                    link.reverse(data, now, self.gs)
+                } else {
+                    0
+                });
+            }
+            let mut total = 0;
+            for qw in data.iter() {
+                let bytes = qw.to_le_bytes();
+                let took = if channel == EeChannel::Vif1 {
+                    link.vif_data(&bytes, now)
+                } else {
+                    link.gif_data(&bytes, now)
+                };
+                if took == 0 {
+                    break;
+                }
+                total += 1;
+            }
+            return Some(total);
+        }
         match channel {
             EeChannel::Vif0 => {
                 if self.vifs.vif0.at < now {
@@ -845,6 +888,13 @@ impl DmaPeers for MachineDmaPeers<'_> {
         bytes: &[u8],
         now: Cycle,
     ) -> Option<usize> {
+        if let Some(link) = self.link.as_deref_mut() {
+            match channel {
+                EeChannel::Vif1 => return Some(link.vif_data(bytes, now)),
+                EeChannel::Gif => return Some(link.gif_data(bytes, now)),
+                _ => {}
+            }
+        }
         match channel {
             EeChannel::Vif0 => {
                 if self.vifs.vif0.fifo_free_qwords() == 0 {
@@ -1011,6 +1061,9 @@ impl DmaPeers for MachineDmaPeers<'_> {
     }
 
     fn tte_ready(&mut self, channel: EeChannel, now: Cycle) -> Option<bool> {
+        if self.link.is_some() && channel == EeChannel::Vif1 {
+            return self.dreq(channel, now);
+        }
         match channel {
             EeChannel::Vif0 => {
                 if self.vifs.vif0.can_accept_tag_upper() {
@@ -1037,6 +1090,11 @@ impl DmaPeers for MachineDmaPeers<'_> {
     }
 
     fn transfer_tag_upper(&mut self, channel: EeChannel, upper: u64, now: Cycle) -> Option<bool> {
+        if let Some(link) = self.link.as_deref_mut()
+            && channel == EeChannel::Vif1
+        {
+            return Some(link.vif_tag(upper, now));
+        }
         match channel {
             EeChannel::Vif0 => {
                 self.catch_up_vu0_to(now);
@@ -1069,6 +1127,13 @@ impl DmaPeers for MachineDmaPeers<'_> {
     }
 
     fn end(&mut self, channel: EeChannel, now: Cycle) {
+        if let Some(link) = self.link.as_deref_mut() {
+            match channel {
+                EeChannel::Vif1 => return link.vif_end(now),
+                EeChannel::Gif => return link.gif_end(now),
+                _ => {}
+            }
+        }
         match channel {
             EeChannel::Vif0 => self.vifs.vif0.end(now),
             EeChannel::Vif1 => self.vifs.vif1.end(now),
@@ -1154,7 +1219,7 @@ impl DmaPeers for MachineDmaPeers<'_> {
             }
             return None;
         }
-        if channel != EeChannel::Vif1 {
+        if channel != EeChannel::Vif1 || self.link.is_some() {
             return None;
         }
         if self.vifs.vif1.is_reverse_fdr() {
@@ -1825,11 +1890,11 @@ fn refresh_single_vif_signals(vif: &mut ps2_vif::Vif, vu: &ps2_vu::Vu, gif: &ps2
 }
 
 /// Applies pending VIF actions to the paired VU and (for VIF1) to the GIF/GS.
-fn drain_vif_actions(
+fn drain_vif_actions<G: GsInput>(
     vif: &mut ps2_vif::Vif,
     vu: &mut ps2_vu::Vu,
     gif: &mut ps2_gif::Gif,
-    gs: &mut ps2_gs::Gs,
+    gs: &mut G,
     now: Cycle,
 ) {
     while let Some(peeked) = vif.peek_action() {
@@ -1896,11 +1961,11 @@ fn drain_vif_actions(
 /// Catches up a VIF directly to `to`, bypassing the 32-entry action queue for
 /// bulk unmasked `UNPACK` and `DIRECT` PATH2 transfers.
 #[inline]
-fn catch_up_vif_to(
+fn catch_up_vif_to<G: GsInput>(
     vif: &mut ps2_vif::Vif,
     vu: &mut ps2_vu::Vu,
     gif: &mut ps2_gif::Gif,
-    gs: &mut ps2_gs::Gs,
+    gs: &mut G,
     to: Cycle,
 ) {
     refresh_single_vif_signals(vif, vu, gif);
@@ -1909,11 +1974,11 @@ fn catch_up_vif_to(
 
 /// Same as [`catch_up_vif_to`] when the caller has already called
 /// [`refresh_single_vif_signals`].
-fn catch_up_vif_to_presynced(
+fn catch_up_vif_to_presynced<G: GsInput>(
     vif: &mut ps2_vif::Vif,
     vu: &mut ps2_vu::Vu,
     gif: &mut ps2_gif::Gif,
-    gs: &mut ps2_gs::Gs,
+    gs: &mut G,
     to: Cycle,
 ) {
     #[derive(Clone, Copy)]
@@ -1921,14 +1986,14 @@ fn catch_up_vif_to_presynced(
         Start { byte_addr: u16, at: Cycle },
         Continue { at: Cycle },
     }
-    struct CoreVifSink<'a> {
+    struct CoreVifSink<'a, G> {
         gif: &'a mut ps2_gif::Gif,
-        gs: &'a mut ps2_gs::Gs,
+        gs: &'a mut G,
         touched_gif: bool,
         pending_vu: Option<PendingVuCmd>,
         stop_for_vu_cmd: bool,
     }
-    impl ps2_vif::VifDirectSink for CoreVifSink<'_> {
+    impl<G: GsInput> ps2_vif::VifDirectSink for CoreVifSink<'_, G> {
         #[inline]
         fn on_path2_words(&mut self, qwords: &[[u32; 4]], at: Cycle) -> usize {
             if self.gif.is_paused() || self.gif.dir_gs_to_ee {
@@ -2047,11 +2112,11 @@ fn catch_up_vif_to_presynced(
 /// Runs VU1 up to `now` (via `vu1_jit` if active), streaming `XGKICK` PATH1
 /// quadwords straight into `gif`/`gs` in a single JIT call without 16-cycle
 /// staging buffer chunking.
-fn catch_up_vu1_streaming(
+fn catch_up_vu1_streaming<G: GsInput>(
     vu1: &mut ps2_vu::Vu,
     vu1_jit: Option<&mut ps2_vu_jit::VuJit>,
     gif: &mut ps2_gif::Gif,
-    gs: &mut ps2_gs::Gs,
+    gs: &mut G,
     now: Cycle,
 ) {
     if let Some(jit) = vu1_jit {
@@ -2091,11 +2156,11 @@ fn catch_up_vu1_streaming(
 /// cycle VU1 becomes ready for a stalled VIF1 (`!running` and, when
 /// `wait_path1` is set, also `!xgkick.active && xgkick.out_len == 0`) without
 /// fast-forwarding `vu1.at` past that completion cycle.
-fn catch_up_vu1_streaming_until_vif_ready(
+fn catch_up_vu1_streaming_until_vif_ready<G: GsInput>(
     vu1: &mut ps2_vu::Vu,
     vu1_jit: Option<&mut ps2_vu_jit::VuJit>,
     gif: &mut ps2_gif::Gif,
-    gs: &mut ps2_gs::Gs,
+    gs: &mut G,
     limit: Cycle,
     wait_path1: bool,
 ) {
@@ -2135,7 +2200,12 @@ fn catch_up_vu1_streaming_until_vif_ready(
 }
 
 /// Streams ready VU1 `XGKICK` quadwords into GIF PATH1 and onto the GS.
-fn drain_vu1_path1(vu1: &mut ps2_vu::Vu, gif: &mut ps2_gif::Gif, gs: &mut ps2_gs::Gs, now: Cycle) {
+fn drain_vu1_path1<G: GsInput>(
+    vu1: &mut ps2_vu::Vu,
+    gif: &mut ps2_gif::Gif,
+    gs: &mut G,
+    now: Cycle,
+) {
     if vu1.xgkick.out_len > 0
         && !gif.dir_gs_to_ee
         && !matches!(gif.arbiter.active(), None | Some(GifPath::Path1))
@@ -2154,7 +2224,7 @@ fn drain_vu1_path1(vu1: &mut ps2_vu::Vu, gif: &mut ps2_gif::Gif, gs: &mut ps2_gs
 }
 
 /// Drains GIF PATH3 FIFO into the GS and pumps GS->EE readback when active.
-fn drain_gif_to_gs(gif: &mut ps2_gif::Gif, gs: &mut ps2_gs::Gs, now: Cycle) {
+fn drain_gif_to_gs<G: GsInput>(gif: &mut ps2_gif::Gif, gs: &mut G, now: Cycle) {
     let _ = gif.drain_path3(gs, now);
     let _ = gif.pump_gs_to_ee(gs, now);
 }
@@ -2281,6 +2351,8 @@ pub struct BusView<'a> {
     peers: Option<&'a mut dyn DmaPeers>,
     vu0_jit: Option<&'a mut ps2_vu_jit::VuJit>,
     vu1_jit: Option<&'a mut ps2_vu_jit::VuJit>,
+    /// Set while VIF1, VU1, the GIF and the GS run elsewhere.
+    link: Option<&'a mut gfx::Link>,
     iop_jit: Option<&'a mut ps2_iop_jit::IopJit>,
 }
 
@@ -2344,6 +2416,7 @@ impl BusView<'_> {
                     sif: self.sif,
                     vu0_jit: self.vu0_jit.as_deref_mut(),
                     vu1_jit: self.vu1_jit.as_deref_mut(),
+                    link: self.link.as_deref_mut(),
                 };
                 self.bus.absorb_lines_with_peers(&mut lines, now, &mut internal);
             }
@@ -2382,6 +2455,54 @@ impl BusView<'_> {
         self.deadline.earlier(self.vifs.vif1.next_event());
         self.deadline.earlier(self.gs.next_event());
         self.deadline.earlier(self.ipu.next_event());
+        if let Some(link) = self.link.as_deref() {
+            self.deadline.earlier(link.next);
+        }
+    }
+
+    /// Whether `phys` belongs to the parts that `link` runs elsewhere.
+    fn is_away(&self, region: Region, offset: u32) -> bool {
+        self.link.is_some()
+            && match region {
+                Region::Vu1Code | Region::Vu1Data => true,
+                Region::Io => matches!(
+                    map::decode_io(offset),
+                    Some((IoBlock::Vif1 | IoBlock::Vif1Fifo | IoBlock::Gif | IoBlock::GifFifo, _))
+                ),
+                _ => false,
+            }
+    }
+
+    /// Reads from a part that runs elsewhere.
+    #[cold]
+    fn read_away<const N: usize>(&mut self, phys: u32, now: Cycle) -> [u8; N] {
+        // A loop that waits for the graphics thread polls often, and mostly no
+        // DMA runs meanwhile that the answer could depend on.
+        if !self.bus.any_dma_runnable()
+            && let Some(link) = self.link.as_deref_mut()
+            && let Some(v) = link.poll::<N>(phys, now, self.gs)
+        {
+            link.raise(&mut self.vifs.vif1, &mut self.vus.vu1);
+            return v;
+        }
+        self.catch_up_bus_if_dma_runnable(now);
+        let mut out = [0u8; N];
+        if let Some(link) = self.link.as_deref_mut() {
+            out = link.read::<N>(phys, now, self.gs);
+            link.raise(&mut self.vifs.vif1, &mut self.vus.vu1);
+        }
+        self.pump_graphics_pipeline(now);
+        out
+    }
+
+    /// Writes to a part that runs elsewhere.
+    #[cold]
+    fn write_away<const N: usize>(&mut self, phys: u32, bytes: [u8; N], now: Cycle) {
+        self.catch_up_bus_if_dma_runnable(now);
+        if let Some(link) = self.link.as_deref_mut() {
+            link.write::<N>(phys, bytes, now);
+        }
+        self.pump_graphics_pipeline(now);
     }
 
     /// Catches up the IOP (with all IOP peripherals attached) to `now` on
@@ -2478,6 +2599,7 @@ impl BusView<'_> {
                     sif: self.sif,
                     vu0_jit: self.vu0_jit.as_deref_mut(),
                     vu1_jit: self.vu1_jit.as_deref_mut(),
+                    link: self.link.as_deref_mut(),
                 };
                 self.bus.catch_up_with_peers(now, &mut internal);
             }
@@ -2491,6 +2613,16 @@ impl BusView<'_> {
         };
         if !matches!(region, Region::Rom) {
             self.signals_dirty = true;
+        }
+        if self.is_away(region, offset) {
+            return (self.read_away::<N>(phys, now), CORE_ACCESS_COST);
+        }
+        if region == Region::GsPrivileged
+            && offset == ps2_gs::Privileged::Csr.offset()
+            && let Some(link) = self.link.as_deref_mut()
+        {
+            link.csr_read(now, self.gs);
+            link.raise(&mut self.vifs.vif1, &mut self.vus.vu1);
         }
         match region {
             Region::Ram => {
@@ -2506,6 +2638,7 @@ impl BusView<'_> {
                         sif: self.sif,
                         vu0_jit: self.vu0_jit.as_deref_mut(),
                         vu1_jit: self.vu1_jit.as_deref_mut(),
+                        link: self.link.as_deref_mut(),
                     };
                     self.bus.read_ram_with_peers::<N>(offset, now, &mut internal)
                 }
@@ -2536,6 +2669,7 @@ impl BusView<'_> {
                                 sif: self.sif,
                                 vu0_jit: self.vu0_jit.as_deref_mut(),
                                 vu1_jit: self.vu1_jit.as_deref_mut(),
+                                link: self.link.as_deref_mut(),
                             };
                             self.bus
                                 .read_local_io(block, block_off, N as u8, now, &mut internal)
@@ -2701,6 +2835,10 @@ impl BusView<'_> {
         if !matches!(region, Region::Rom) {
             self.signals_dirty = true;
         }
+        if self.is_away(region, offset) {
+            self.write_away::<N>(phys, bytes, now);
+            return CORE_ACCESS_COST;
+        }
         match region {
             Region::Ram => {
                 if let Some(peers) = self.peers.as_deref_mut() {
@@ -2715,6 +2853,7 @@ impl BusView<'_> {
                         sif: self.sif,
                         vu0_jit: self.vu0_jit.as_deref_mut(),
                         vu1_jit: self.vu1_jit.as_deref_mut(),
+                        link: self.link.as_deref_mut(),
                     };
                     self.bus.write_ram_with_peers::<N>(offset, bytes, now, &mut internal)
                 }
@@ -2747,6 +2886,7 @@ impl BusView<'_> {
                                 sif: self.sif,
                                 vu0_jit: self.vu0_jit.as_deref_mut(),
                                 vu1_jit: self.vu1_jit.as_deref_mut(),
+                                link: self.link.as_deref_mut(),
                             };
                             self.bus
                                 .write_local_io(block, block_off, N as u8, val, now, &mut internal)
@@ -2874,7 +3014,13 @@ impl BusView<'_> {
                 drain_gif_to_gs(self.gif, self.gs, now);
                 let cost = device_write_bytes::<N, _>(self.gs, offset, bytes, now);
                 let gs_to_ee = (self.gs.privileged_reg(ps2_gs::Privileged::Busdir) & 1) != 0;
-                self.gif.set_direction_gs_to_ee(gs_to_ee);
+                if let Some(link) = self.link.as_deref_mut() {
+                    link.write::<N>(phys, bytes, now);
+                    link.deliver(self.gs);
+                    self.deadline.earlier(link.next);
+                } else {
+                    self.gif.set_direction_gs_to_ee(gs_to_ee);
+                }
                 self.forward_ee_irqs(now);
                 self.forward_iop_irqs();
                 self.deadline.earlier(self.gs.next_event());
@@ -2962,6 +3108,7 @@ impl EeBus for BusView<'_> {
                 sif: self.sif,
                 vu0_jit: self.vu0_jit.as_deref_mut(),
                 vu1_jit: self.vu1_jit.as_deref_mut(),
+                link: self.link.as_deref_mut(),
             };
             self.bus.scratchpad_with_peers(now, &mut internal)
         }
@@ -2993,13 +3140,25 @@ impl EeBus for BusView<'_> {
                 self.signals_dirty = true;
             }
             self.vus.vu0.vu1_running = self.vus.vu1.running;
+            if rs == 0x02
+                && (word >> 11) & 0x1F == 29
+                && let Some(link) = self.link.as_deref_mut()
+            {
+                self.vus.vu0.vu1_running = link.vu_running(now, self.gs);
+                self.deadline.earlier(link.next);
+            }
         }
         let outcome = self.vus.vu0.exec_cop2(word, rt_value, now);
         if rs == 0x06 {
             let rd = (word >> 11) & 0x1F;
             if rd == 28 {
                 let fbrst = self.vus.vu0.take_vu1_fbrst();
-                if fbrst != 0 {
+                if fbrst != 0
+                    && let Some(link) = self.link.as_deref_mut()
+                {
+                    link.fbrst(fbrst, now);
+                    self.deadline.earlier(link.next);
+                } else if fbrst != 0 {
                     self.vus.vu1.apply_fbrst(fbrst);
                     if !self.vus.vu1.running {
                         *self.vu1_micro_active = false;
@@ -3008,6 +3167,11 @@ impl EeBus for BusView<'_> {
             } else if rd == 31
                 && let Some(byte_addr) = self.vus.vu0.take_vu1_start()
             {
+                if let Some(link) = self.link.as_deref_mut() {
+                    link.start_vu(byte_addr, now);
+                    self.deadline.earlier(link.next);
+                    return outcome;
+                }
                 self.catch_up_vu1_on_access(now);
                 self.vus.vu1.start_micro(byte_addr);
                 *self.vu1_micro_active = true;
@@ -3228,6 +3392,7 @@ impl Machine {
             vu_jits: VuJitSlot::default(),
             iop_jit: IopJitSlot::default(),
             iop_next_cache: CachedIopNext::default(),
+            gfx: gfx::Link::new(),
             ee: ps2_ee::Ee::new(),
             bus,
             vus,
@@ -3287,6 +3452,7 @@ impl Machine {
         self.ee_jit.invalidate_all();
         self.vu_jits.invalidate_all();
         self.iop_jit.invalidate_all();
+        self.gfx.forget();
         reset_vu_in_place(&mut self.vus.vu0, ps2_vu::Unit::Vu0, self.slice_cycles);
         reset_vu_in_place(&mut self.vus.vu1, ps2_vu::Unit::Vu1, self.slice_cycles);
         self.vifs.vif0.reset();
@@ -3631,8 +3797,11 @@ impl Machine {
 
     /// Saves or loads the core's own section (`PS2 `).
     pub fn state_section(&mut self, io: &mut StateIo) {
-        io.section(SECTION, VERSION, |io, _version| {
+        io.section(SECTION, VERSION, |io, version| {
             io.io(self);
+            if version >= 2 {
+                self.gfx.state(io);
+            }
             if io.loading() && io.failed().is_none() && self.slice_cycles == 0 {
                 io.fail("PS2 slice_cycles must be non-zero");
             }
@@ -3701,6 +3870,7 @@ impl Machine {
         staged.vu_jits = std::mem::take(&mut self.vu_jits);
         staged.vu_jits.invalidate_all();
         staged.iop_jit = std::mem::take(&mut self.iop_jit);
+        staged.gfx.adopt_worker(&mut self.gfx);
         staged.iop_jit.invalidate_all();
         staged.bus.dma_dirty_pages.clear();
         // Preserve any attached hardware GS backend (e.g. Vulkan) across state
@@ -3947,6 +4117,7 @@ impl Machine {
         self.deadline.earlier(self.spu2.next_event());
         self.deadline.earlier(self.cdvd.next_event());
         self.deadline.earlier(self.sio2.next_event());
+        self.deadline.earlier(self.gfx.next);
     }
 
     /// Internal catch-up helper shared by due-only, observed, and catch-up-all paths.
@@ -3961,6 +4132,14 @@ impl Machine {
         if force_all || fc_ev <= now {
             self.catch_up_frame_clock(now);
             fc_ev = self.frame_clock.next_event();
+        }
+
+        if self.gfx.next <= now {
+            let gs_unmasked =
+                !self.gs.privileged_reg(ps2_gs::Privileged::Imr) & GS_EVENT_MASKS != 0;
+            let watched = (gs_unmasked && self.bus.intc_mask & (1 << EeIrq::Gs as u32) != 0)
+                || self.bus.intc_mask & (1 << EeIrq::Vif1 as u32) != 0;
+            self.gfx.tick(now, watched, &mut self.vifs.vif1, &mut self.vus.vu1, &mut self.gs);
         }
 
         // 3. EBUS: timers, DMAC, INTC
@@ -3991,6 +4170,7 @@ impl Machine {
                     } else {
                         None
                     },
+                    link: self.gfx.away.then_some(&mut self.gfx),
                 };
                 self.bus.catch_up_with_peers(now, &mut internal);
             }
@@ -4218,6 +4398,7 @@ impl Machine {
                     } else {
                         None
                     },
+                    link: self.gfx.away.then_some(&mut self.gfx),
                 };
                 if ee_lines.0 != 0 {
                     self.bus.absorb_lines_with_peers(&mut ee_lines, now, &mut internal);
@@ -4267,6 +4448,53 @@ impl Machine {
         self.deadline.earlier(spu2_ev);
         self.deadline.earlier(cdvd_ev);
         self.deadline.earlier(sio2_ev);
+        self.deadline.earlier(self.gfx.next);
+    }
+
+    /// Lets VIF1, VU1, the GIF and the GS front end run on their own.
+    fn gfx_leave(&mut self) {
+        if self.gfx.away || self.gfx.mode == GfxMode::Lockstep || self.cpu_mode != CpuMode::Jit {
+            return;
+        }
+        self.vu_jits.ensure_init();
+        self.gfx.leave(
+            self.now,
+            &mut self.vus.vu1,
+            &mut self.vifs.vif1,
+            &mut self.gif,
+            &mut self.gs,
+            &mut self.vu_jits.vu1,
+        );
+        self.vu1_micro_active = false;
+    }
+
+    /// Brings them to `self.now` and back into the machine.
+    fn gfx_home(&mut self) {
+        if !self.gfx.away {
+            return;
+        }
+        self.gfx.home(
+            self.now,
+            &mut self.vus.vu1,
+            &mut self.vifs.vif1,
+            &mut self.gif,
+            &mut self.gs,
+            &mut self.vu_jits.vu1,
+        );
+        self.vu1_micro_active = self.vus.vu1.running;
+        sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+        self.refresh_deadline();
+    }
+
+    /// Selects how VIF1, VU1 and the GIF are run, for developer checks.
+    pub fn set_gfx_mode(&mut self, mode: GfxMode) {
+        self.gfx.mode = mode;
+    }
+
+    /// Counts of the work handed to the graphics thread.
+    #[must_use]
+    pub const fn gfx_stats(&self) -> GfxStats {
+        self.gfx.stats
     }
 
     /// Installs an already-allocated read-only 4 MB BIOS ROM image into the
@@ -4355,6 +4583,7 @@ impl Machine {
         } else {
             (None, None, None)
         };
+        let link = self.gfx.away.then_some(&mut self.gfx);
         let mut view = BusView {
             bus: &mut self.bus,
             vus: &mut self.vus,
@@ -4377,6 +4606,7 @@ impl Machine {
             peers,
             vu0_jit,
             vu1_jit,
+            link,
             iop_jit,
         };
         if let Some(jit) = jit {
@@ -4467,6 +4697,7 @@ impl Machine {
                 peers: None,
                 vu0_jit: None,
                 vu1_jit: None,
+                link: None,
                 iop_jit: None,
             },
         )
@@ -4501,6 +4732,7 @@ impl Machine {
                 peers: Some(peers),
                 vu0_jit: None,
                 vu1_jit: None,
+                link: None,
                 iop_jit: None,
             },
         )
@@ -4584,6 +4816,7 @@ impl Machine {
     /// Runs the R5900 Emotion Engine interpreter until `self.now >= target`
     /// using the machine's own hardware DMA peers.
     pub fn run_ee_until(&mut self, target: Cycle) -> Cycle {
+        self.gfx_leave();
         self.ee.at = self.now;
         self.sync_ee_signals();
         self.refresh_deadline();
@@ -4598,6 +4831,7 @@ impl Machine {
                 self.catch_up_due();
             }
         }
+        self.gfx_home();
         self.now
     }
 
@@ -4688,6 +4922,19 @@ impl Machine {
     }
 
     fn run_headless_inner<'a>(
+        &mut self,
+        opts: RunOptions<'_>,
+        external_peers: Option<&mut (dyn DmaPeers + 'a)>,
+    ) -> RunSummary {
+        if external_peers.is_none() && opts.kputchar_sink.is_none() {
+            self.gfx_leave();
+        }
+        let summary = self.run_headless_loop(opts, external_peers);
+        self.gfx_home();
+        summary
+    }
+
+    fn run_headless_loop<'a>(
         &mut self,
         mut opts: RunOptions<'_>,
         mut external_peers: Option<&mut (dyn DmaPeers + 'a)>,
@@ -4815,6 +5062,11 @@ impl Machine {
             }
             if self.now >= frame_end {
                 frames_done += 1;
+                // Every frame ends whole, however many are run in one call.
+                if self.gfx.away {
+                    self.gfx_home();
+                    self.gfx_leave();
+                }
             }
             drain_run_sinks(self, &mut opts.kputchar_sink, opts.iop_tty_ring, &mut tty_read_pos);
             if let Some(cap) = cycle_cap
@@ -5022,7 +5274,10 @@ mod tests {
     fn the_saved_layout_of_the_core_is_pinned() {
         let mut io = StateIo::probe();
         Machine::default().state_section(&mut io);
-        assert_eq!(io.shape(), "PS2 v1{8,8,1,1,1,}");
+        assert_eq!(
+            io.shape(),
+            "PS2 v2{8,8,1,1,1,seq(8,8,1,8,)blob,8,seq(8,8,1,8,)blob,8,seq(1,8,)8,8,8,8,8,8,}"
+        );
     }
 
     #[test]
@@ -8364,6 +8619,7 @@ mod tests {
             sif: &mut m.sif,
             vu0_jit: None,
             vu1_jit: None,
+            link: None,
         };
         m.bus.catch_up_with_peers(4096, &mut peers);
         assert!(!m.bus.channels[EeChannel::IpuTo as usize].active());
