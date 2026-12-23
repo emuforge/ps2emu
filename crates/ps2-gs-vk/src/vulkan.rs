@@ -2217,7 +2217,7 @@ const fn ztst_to_compare_op(ztst: u8) -> vk::CompareOp {
     }
 }
 
-/// Maps `PipelineKey::blend_kind` (`1..=30`) to `(src_color, dst_color, color_op)`
+/// Maps `PipelineKey::blend_kind` (`1..=33`) to `(src_color, dst_color, color_op)`
 /// covering all standard PS2 `((A - B) * C) >> 7 + D` blend equations.
 #[inline]
 const fn blend_factors(blend_kind: u8) -> (vk::BlendFactor, vk::BlendFactor, vk::BlendOp) {
@@ -2292,6 +2292,12 @@ const fn blend_factors(blend_kind: u8) -> (vk::BlendFactor, vk::BlendFactor, vk:
         29 => (vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendOp::ADD),
         // 30: Cd - Cs, with Cs multiplied by As or FIX in the shader
         30 => (vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendOp::REVERSE_SUBTRACT),
+        // 31: Cd + Cd*C, with C as the source color
+        31 => (vk::BlendFactor::DST_COLOR, vk::BlendFactor::ONE, vk::BlendOp::ADD),
+        // 32: Cs - Cd*As, with Cs from the shader
+        32 => (vk::BlendFactor::ONE, vk::BlendFactor::SRC_ALPHA, vk::BlendOp::SUBTRACT),
+        // 33: Cs - Cd*constant, with Cs from the shader
+        33 => (vk::BlendFactor::ONE, vk::BlendFactor::CONSTANT_ALPHA, vk::BlendOp::SUBTRACT),
         // Fallback: standard src-alpha lerp
         _ => (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
     }
@@ -2301,7 +2307,7 @@ const fn blend_factors(blend_kind: u8) -> (vk::BlendFactor, vk::BlendFactor, vk:
 /// the blend constant `128 / 255` turns it into the alpha to store.
 #[inline]
 const fn src_alpha_factor(blend_kind: u8) -> vk::BlendFactor {
-    if matches!(blend_kind, 1..=3 | 11 | 12 | 14 | 16 | 18 | 20 | 21) {
+    if matches!(blend_kind, 1..=3 | 11 | 12 | 14 | 16 | 18 | 20 | 21 | 32) {
         vk::BlendFactor::CONSTANT_ALPHA
     } else {
         vk::BlendFactor::ONE

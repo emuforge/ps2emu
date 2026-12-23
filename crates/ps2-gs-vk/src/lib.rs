@@ -67,6 +67,7 @@ struct CachedDrawVal {
     zpsm: Psm,
     use_uv: bool,
     gouraud: bool,
+    alpha_rule: AlphaRule,
     meta_idx: u32,
 }
 
@@ -1187,6 +1188,11 @@ impl GsBackend for VulkanGsBackend {
             && let Some(cached) = self.last_draw_cache
             && cached.state_gen == state_gen
             && cached.clut_gen == clut_gen
+            && cached.alpha_rule.allows(if cached.gouraud {
+                vertices.each_ref().map(|v| v.a)
+            } else {
+                [vertices[2].a; 3]
+            })
             && self.batch.runs.len() > self.cmd_run_cursor
             && let Some(last_run) = self.batch.runs.last_mut()
         {
@@ -1422,15 +1428,34 @@ impl GsBackend for VulkanGsBackend {
 
         // Decode PS2 ALPHA blending equation `((A - B) * C) >> 7 + D`.
         let (alpha_a, alpha_b, alpha_c, alpha_d, alpha_fix) = prim.ctx.alpha_params();
-        let premultiply = if prim.attrs.alpha_blend && prim.pabe & 1 == 0 {
-            premultiplied_blend(alpha_a, alpha_b, alpha_c, alpha_d)
+        // The alpha of the whole primitive, where no texture changes it.
+        let vertices = &prim.vertices[..usize::from(prim.vertex_count).clamp(1, 3)];
+        let last_a = vertices[vertices.len() - 1].a;
+        let vertex_alpha = !prim.attrs.textured || !tex0.tcc_rgba;
+        let one_alpha = !prim.attrs.gouraud || vertices.iter().all(|v| v.a == last_a);
+        let known_c = match alpha_c {
+            2 => Some(alpha_fix),
+            0 if vertex_alpha && one_alpha => Some(last_a),
+            _ => None,
+        };
+        let shaded = if prim.attrs.alpha_blend && prim.pabe & 1 == 0 {
+            shaded_blend(alpha_a, alpha_b, alpha_c, alpha_d, known_c)
         } else {
             None
         };
+        let source_form = shaded.map_or(SourceForm::Color, |blend| blend.source);
+        // The next triangle can only join this one's run if its alpha blends alike.
+        let alpha_rule = if (alpha_a, alpha_b, alpha_c, alpha_d) != (0, 1, 0, 1) || !vertex_alpha {
+            AlphaRule::Any
+        } else if one_alpha && last_a > 0x80 {
+            AlphaRule::Is(last_a)
+        } else {
+            AlphaRule::UpTo80
+        };
         let (blend_kind, alpha_scale_src, blend_fix) = if !prim.attrs.alpha_blend {
             (0u8, false, 1.0f32)
-        } else if let Some(kind) = premultiply {
-            (kind, false, 1.0)
+        } else if let Some(blend) = shaded {
+            (blend.kind, blend.kind == 32, blend.constant)
         } else {
             decode_ps2_alpha_blend(alpha_a, alpha_b, alpha_c, alpha_d, alpha_fix)
         };
@@ -1500,11 +1525,11 @@ impl GsBackend for VulkanGsBackend {
             | (u32::from(alpha_scale_src) << 25)
             | (((prim.pabe & 1) as u32) << 26)
             | (((prim.scanmsk & 3) as u32) << 27)
-            | (u32::from(premultiply.is_some()) << 29)
-            | (u32::from(premultiply == Some(30)) << 30)
             | (u32::from(alpha_c == 2) << 31);
         let w6 = clut_slot;
-        let w7 = u32::from(alpha_fix) | (u32::from(sampled_rt.is_some()) << 8);
+        let w7 = u32::from(alpha_fix)
+            | (u32::from(sampled_rt.is_some()) << 8)
+            | ((source_form as u32) << 9);
         let meta_words = [w0, w1, w2, w3, w4, w5, w6, w7];
         let meta_idx = if let Some((prev_words, prev_idx)) = self.last_meta
             && prev_words == meta_words
@@ -1705,6 +1730,7 @@ impl GsBackend for VulkanGsBackend {
                 zpsm,
                 use_uv,
                 gouraud,
+                alpha_rule,
                 meta_idx,
             });
         } else {
@@ -1998,14 +2024,90 @@ pub(crate) fn pack_u32s<const B: usize>(words: &[u32]) -> [u8; B] {
     out
 }
 
-/// The blend kind of an equation that only needs `Cs * C >> 7`, with `C` = `As`
-/// or `FIX`, which the shader works out for the whole range of `C` and with the
-/// rounding of the documented formula (ps2tek, "GS Alpha Blending").
-const fn premultiplied_blend(a: u8, b: u8, c: u8, d: u8) -> Option<u8> {
-    match (a, b, c, d) {
-        (0, 2, 0 | 2, 1) => Some(29), // Cd + Cs*C
-        (2, 0, 0 | 2, 1) => Some(30), // Cd - Cs*C
-        (0, 2, 0 | 2, 2) => Some(0),  // Cs*C
+/// What `raster.frag` gives the blend stage as the source color, with `C` from 0
+/// to 255 / 128.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum SourceForm {
+    /// `Cs`
+    Color = 0,
+    /// `Cs * C`, rounded down
+    Scaled = 1,
+    /// `Cs * C`, rounded up, to be subtracted
+    ScaledUp = 2,
+    /// `Cs + Cs * C`
+    PlusScaled = 3,
+    /// `Cs - Cs * C`
+    MinusScaled = 4,
+    /// `C`
+    Factor = 5,
+}
+
+/// A blend equation of which the shader works out the source part.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShadedBlend {
+    kind: u8,
+    source: SourceForm,
+    constant: f32,
+}
+
+/// The vertex alphas that a run's blend state is right for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlphaRule {
+    Any,
+    UpTo80,
+    Is(u8),
+}
+
+impl AlphaRule {
+    fn allows(self, alphas: [u8; 3]) -> bool {
+        match self {
+            Self::Any => true,
+            Self::UpTo80 => alphas.iter().all(|&a| a <= 0x80),
+            Self::Is(alpha) => alphas == [alpha; 3],
+        }
+    }
+}
+
+/// The equations `((A - B) * C >> 7) + D` (ps2tek, "GS Alpha Blending") whose part
+/// with `Cs` the shader can work out. `known_c` is `C` if it is the same for the
+/// whole primitive.
+fn shaded_blend(a: u8, b: u8, c: u8, d: u8, known_c: Option<u8>) -> Option<ShadedBlend> {
+    use SourceForm::{Color, Factor, MinusScaled, PlusScaled, Scaled, ScaledUp};
+    let blend = |kind, source| Some(ShadedBlend { kind, source, constant: 1.0 });
+    if c == 1 {
+        return match (a, b, d) {
+            // Cd + Cd*Ad has no factor. Without Cs in it, Cd alone is closest.
+            (1, 2, 1) => blend(7, Color),
+            // Never above 0
+            (2, 0 | 1, 2) => blend(8, Color),
+            _ => None,
+        };
+    }
+    // Cd*C is subtracted, with C as the constant or as the shader's alpha.
+    let minus_cd = |source| match known_c {
+        Some(c) if c <= 0x80 => {
+            Some(ShadedBlend { kind: 33, source, constant: f32::from(c) / 128.0 })
+        }
+        _ if c == 0 => blend(32, source),
+        _ => blend(33, source),
+    };
+    match (a, b, d) {
+        (0, 2, 1) => blend(29, Scaled),     // Cd + Cs*C
+        (2, 0, 1) => blend(30, ScaledUp),   // Cd - Cs*C
+        (0, 2, 2) => blend(0, Scaled),      // Cs*C
+        (0, 2, 0) => blend(0, PlusScaled),  // Cs + Cs*C
+        (2, 0, 0) => blend(0, MinusScaled), // Cs - Cs*C
+        (2, 0 | 1, 2) => blend(8, Color),   // never above 0
+        (1, 2, 1) => blend(31, Factor),     // Cd + Cd*C
+        (0, 1, 0) => minus_cd(PlusScaled),  // Cs + Cs*C - Cd*C
+        (2, 1, 0) => minus_cd(Color),       // Cs - Cd*C
+        // Cs*C - Cd*(C - 1), as a factor cannot be negative
+        (0, 1, 1) => known_c.filter(|&c| c > 0x80).map(|c| ShadedBlend {
+            kind: 33,
+            source: Scaled,
+            constant: f32::from(c - 0x80) / 128.0,
+        }),
         _ => None,
     }
 }
@@ -3441,6 +3543,20 @@ mod tests {
             (add(1), 0x80, 2),
             (subtract(1), 0x80, 2),
             (0x44, 0x40, 1),
+            // (Cs - Cd) * C + Cd with C above 80h
+            (0x44, 0x96, 1),
+            (0x64 | (0x96 << 32), 0x80, 1),
+            // Cd * C + Cd, which has no Cs
+            (0x49, 0x77, 1),
+            (0x69 | (0x35 << 32), 0x80, 1),
+            // Cs +- Cs * C
+            (0x08, 0x35, 0),
+            (0x02, 0x35, 0),
+            // Cs - Cd * C and (Cs - Cd) * C + Cs
+            (0x06, 0x35, 1),
+            (0x04, 0x35, 1),
+            // Never above 0
+            (0x82, 0x35, 0),
         ] {
             let Some((mut software, mut vulkan)) = software_and_vulkan() else {
                 return;
@@ -3491,5 +3607,26 @@ mod tests {
             let worst = largest_difference(&mut software, &mut vulkan);
             assert!(worst <= allowed, "TEX1 {tex1:#x}, PRIM {prim:#x}, UV {uv0}: {worst}");
         }
+    }
+
+    #[test]
+    fn triangles_with_different_alpha_blend_for_themselves() {
+        let Some((mut software, mut vulkan)) = software_and_vulkan() else {
+            return;
+        };
+        for gs in [&mut software, &mut vulkan] {
+            draw_background_and_texture(gs);
+            gs.write_reg(reg::ALPHA_1, 0x44, 0);
+            // Flat triangles, one after another, with alpha below and above 80h.
+            gs.write_reg(reg::PRIM, 3 | BLEND, 0);
+            for (row, alpha) in [0x40u64, 0x96, 0xC8, 0x20].into_iter().enumerate() {
+                gs.write_reg(reg::RGBAQ, 0x0031_527B | (alpha << 24), 0);
+                let y = row as u64 * 16 * 16;
+                for (x, y) in [(0, y), (64 * 16, y), (0, y + 16 * 16)] {
+                    gs.write_reg(reg::XYZ2, x | (y << 16) | (2 << 32), 0);
+                }
+            }
+        }
+        assert!(largest_difference(&mut software, &mut vulkan) <= 1);
     }
 }
