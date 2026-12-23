@@ -82,9 +82,20 @@ using `run`, `verify`, `core` and `reload`.
 ### External test suites (`$PS2_TESTS`)
 
 Pinned external test suites (`SingleStepTests/r3000`, `ps2autotests`, and custom freestanding ELFs)
-live outside the repository under `$PS2_TESTS` ([`ATTRIBUTION.md`](../ATTRIBUTION.md)). Run a
-`ps2autotests` EE ELF or IOP IRX through `ps2-bios` and compare stderr stdout output against its
-`.expected` file with:
+live outside the repository under `$PS2_TESTS` ([`ATTRIBUTION.md`](../ATTRIBUTION.md)).
+`tools/autotests.py` runs all 78 `ps2autotests` programs side by side through `ps2-bios` and
+compares what each prints with its `.expected` file, in a few seconds. The programs are in the
+suite's repository, so nothing has to be built:
+
+```text
+git clone https://github.com/unknownbrackets/ps2autotests "$PS2_TESTS/ps2autotests"
+git -C "$PS2_TESTS/ps2autotests" checkout 97469ffbed8631277b94e28d01dabd702aa97ef3
+tools/autotests.py [BIN] [--only cpu/ee] [-j 7]
+```
+
+It fails when a result is not the known one, better or worse. Output counts up to the first
+`-- TEST END`, where the suite's own recorder stopped reading the console: `cpu/iop/lsudelay.irx`
+prints more after it, and what a console prints there is not known. One program by hand:
 
 ```text
 ps2emu-dev run "$PS2_TESTS/ps2autotests/tests/cpu/ee/alu.elf" --bios --headless --kputchar --max-cycles 100000000
