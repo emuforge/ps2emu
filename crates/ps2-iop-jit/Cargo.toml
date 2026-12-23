@@ -13,6 +13,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-forge-jit-memory.workspace = true
 forge-r3000.workspace = true
 ps2-iop.workspace = true
+
+[target.'cfg(all(target_arch = "x86_64", any(unix, windows)))'.dependencies]
+forge-jit-memory.workspace = true

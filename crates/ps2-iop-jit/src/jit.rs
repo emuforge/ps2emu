@@ -145,7 +145,11 @@ const OFF_COP0_EPC: i32 = offset_of!(Cop0, epc) as i32;
 const OFF_COP0_PRID: i32 = offset_of!(Cop0, prid) as i32;
 
 /// Entry trampoline signature: `fn(ctx: *mut IopJitContext, block_ptr: *const u8)`.
-type EnterFn = unsafe extern "C" fn(*mut IopJitContext, *const u8);
+///
+/// Uses explicit `extern "sysv64"` on both Unix and Windows x86_64 so Rust/LLVM
+/// automatically preserves Win64 callee-saved registers (`RSI`, `RDI`, `XMM6..XMM15`)
+/// across JIT entry and bridges Win64 shadow space inside Rust helper callbacks.
+type EnterFn = unsafe extern "sysv64" fn(*mut IopJitContext, *const u8);
 
 /// Cold stub for faulting/non-inlineable/early-exit paths inside a compiled block.
 struct ColdStub {
@@ -993,7 +997,8 @@ const fn can_inline_non_branch(w: u32) -> bool {
     }
 }
 
-/// Emits shared System V AMD64 entry, exit, and `exit_interp` trampolines.
+/// Emits shared `extern "sysv64"` entry, exit, and `exit_interp` trampolines
+/// (portable across both Unix and Windows x86_64).
 fn emit_trampolines(
     code: &mut CodeMemory,
     asm: &mut Asm,
@@ -2059,7 +2064,7 @@ unsafe fn dma_dirty_hits_compiled_words(
 /// Returns `0` to stay inside the compiled block, `1` if an IRQ became ready,
 /// `2` if DMA triggered by `bus.set_cycle` modified a compiled code word, or
 /// `3` for KSEG2 internal CPU registers (re-executed in interpreter).
-unsafe extern "C" fn jit_iop_read_helper<B: IopJitBus>(
+unsafe extern "sysv64" fn jit_iop_read_helper<B: IopJitBus>(
     ctx_ptr: *mut IopJitContext,
     vaddr: u32,
     kind: u32,
@@ -2171,7 +2176,7 @@ const fn is_pollable_iop_status_reg(phys: u32) -> bool {
 ///
 /// Returns `0` to stay inside the compiled block, `1` if an IRQ became ready,
 /// or `2` if the write (or DMA triggered by `bus.set_cycle`) hit a compiled code page.
-unsafe extern "C" fn jit_iop_write_helper<B: IopJitBus>(
+unsafe extern "sysv64" fn jit_iop_write_helper<B: IopJitBus>(
     ctx_ptr: *mut IopJitContext,
     vaddr: u32,
     val: u32,
@@ -2237,7 +2242,7 @@ unsafe extern "C" fn jit_iop_write_helper<B: IopJitBus>(
 }
 
 /// Bit-exact R3000A `DIV`/`DIVU` helper invoked with zero JIT exits.
-unsafe extern "C" fn jit_iop_div_helper(
+unsafe extern "sysv64" fn jit_iop_div_helper(
     ctx_ptr: *mut IopJitContext,
     a: u32,
     b: u32,

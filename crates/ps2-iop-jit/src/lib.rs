@@ -7,13 +7,13 @@
 //! COP0 `MFC0`/`MTC0 SR`/`RFE`, zero-exit MMIO helpers, and direct block-to-block
 //! dispatch chaining.
 //!
-//! On non-x86_64/non-Unix targets, [`IopJit`] transparently falls back to
-//! [`forge_r3000::Cpu::run_until`].
+//! On non-x86_64 or non-Unix/Windows targets, [`IopJit`] transparently falls back
+//! to [`forge_r3000::Cpu::run_until`].
 #![deny(unsafe_code)]
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod jit;
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod x64;
 
 /// Diagnostic counters collected by [`IopJit`].
@@ -33,17 +33,17 @@ pub struct IopJitStats {
     pub flushes: u64,
 }
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 pub use jit::IopJit;
 
-/// Fallback stub on non-x86_64/non-Unix targets that delegates to `Cpu::run_until`.
-#[cfg(not(all(target_arch = "x86_64", unix)))]
+/// Fallback stub on non-x86_64 or non-Unix/Windows targets that delegates to `Cpu::run_until`.
+#[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
 #[derive(Debug, Default)]
 pub struct IopJit {
     stats: IopJitStats,
 }
 
-#[cfg(not(all(target_arch = "x86_64", unix)))]
+#[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
 impl IopJit {
     /// Creates a fallback IOP JIT wrapper.
     pub fn new() -> Result<Self, String> {
@@ -60,7 +60,7 @@ impl IopJit {
     pub fn invalidate_all(&mut self) {}
 }
 
-#[cfg(not(all(target_arch = "x86_64", unix)))]
+#[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
 impl ps2_iop::IopCpuRunner for IopJit {
     fn run_until<B: ps2_iop::IopJitBus>(
         &mut self,
