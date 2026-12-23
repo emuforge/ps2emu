@@ -39,7 +39,7 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 | Disc images: ISO (DVD), BIN with CUE (CD), and CHD, through `forge-disc` | done (including ISO 9660 and UDF filesystem readers) |
 | ELF programs, started without a disc | done |
 | Each region (NTSC-J, NTSC-U/C, PAL), and 50 Hz and 60 Hz output | done |
-| The Emotion Engine (R5900 with its FPU), VU0 and VU1, the VIFs, the GIF, the DMAC, the IPU, timers and interrupts | done for EE, bus/DMAC/INTC/timers, GIF, VU0/VU1, and VIF0/VIF1; IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decode planned |
+| The Emotion Engine (R5900 with its FPU), VU0 and VU1, the VIFs, the GIF, the DMAC, the IPU, timers and interrupts | done (including IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding) |
 | The Graphics Synthesizer and its CRT controller (interlaced and progressive output) | done (exact 1x software renderer; intra-page swizzle planned) |
 | The I/O processor, its DMA, timers and interrupts, and the SIF between the two processors | done |
 | The SPU2 (two sound cores) | planned (register map, 2 MB RAM, normal DMA and AutoDMA done; per-voice ADPCM/ADSR/reverb planned) |

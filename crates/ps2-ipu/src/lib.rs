@@ -10,9 +10,13 @@
 //!
 //! Register layouts, FIFO semantics, the `IPU_CMD`/`IPU_TOP` quirks, and all
 //! command opcodes/options come from ps2tek ("I/O Maps", "IPU I/O Registers",
-//! "IPU Commands"). MPEG-1/MPEG-2 VLC/IDCT decode tables for `IDEC`/`BDEC`/`VDEC`
-//! await ITU-T Rec. H.262 addition to `ATTRIBUTION.md` (`docs/hw/ipu.md`).
+//! "IPU Commands"). MPEG-1/MPEG-2 VLC tables, scan matrices, dequantization,
+//! and 8x8 IDCT for `IDEC`/`BDEC`/`VDEC` follow ITU-T Rec. H.262
+//! (ISO/IEC 13818-2) (`docs/hw/ipu.md`).
 #![forbid(unsafe_code)]
+
+mod idct;
+mod tables;
 
 use forge_state::{StateIo, state_enum, state_struct};
 use ps2_types::Cycle;
@@ -22,10 +26,18 @@ use ps2_types::dma::{Direction, DmaPeer, Qword};
 use ps2_types::irq::{EeIrq, Lines};
 use ps2_types::sched::{NEVER, Timed};
 
+use crate::tables::{
+    DEFAULT_IQ_INTRA, DEFAULT_IQ_NON_INTRA, DctToken, QSCALE_NONLINEAR, SCAN_ALTERNATE,
+    SCAN_ZIGZAG, VLC_CBP, VLC_DC_SIZE_CHROMA, VLC_DC_SIZE_LUMA, VLC_DMVECTOR, VLC_MBAI,
+    VLC_MBTYPE_B, VLC_MBTYPE_D, VLC_MBTYPE_I, VLC_MBTYPE_P, VLC_MOTION_CODE, VlcMatch, ZIGZAG_INV,
+    decode_dct_b14, decode_dct_b15, match_vlc,
+};
+
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"IPU ";
-/// The savestate section's version.
-pub const VERSION: u32 = 1;
+/// The savestate section's version (`v2` adds MPEG DC predictors and streaming BDEC/IDEC state;
+/// `v1` savestates load cleanly with defaulted MPEG state).
+pub const VERSION: u32 = 2;
 
 /// Depth of the input and output FIFOs in 128-bit quadwords (`IFC`/`OFC` are 4-bit counts up to 8).
 pub const FIFO_QWORDS: usize = 8;
@@ -80,11 +92,11 @@ pub enum ActiveCmd {
     /// Idle (no command running).
     #[default]
     Idle,
-    /// `01h IDEC`: Slice Decode (MPEG decode tables pending ITU-T H.262).
+    /// `01h IDEC`: Intra Slice Decode (MPEG-1/2 intra macroblocks -> CSC until start code).
     Idec,
-    /// `02h BDEC`: Macroblock Decode (MPEG decode tables pending ITU-T H.262).
+    /// `02h BDEC`: Macroblock Decode (MPEG-1/2 intra/non-intra -> 768 B `i16` Y/Cb/Cr).
     Bdec,
-    /// `03h VDEC`: VLC Decode (MPEG VLC tables pending ITU-T H.262).
+    /// `03h VDEC`: VLC Decode (`MBAI`, `MBType`, `MotionCode`, or `DMVector`).
     Vdec,
     /// `04h FDEC`: Fixed-length Decode.
     Fdec,
@@ -231,8 +243,32 @@ pub struct Ipu {
     pub th1: u16,
     /// Fixed staging buffer for one macroblock of input data (`CSC`: 384 B; `PACK`: 1,024 B).
     pub mb_in: [u8; 1024],
-    /// Fixed staging buffer for one macroblock of output data (`CSC`: 512/1,024 B; `PACK`: 128/512 B).
+    /// Fixed staging buffer for one macroblock of output data (`CSC`: 512/1,024 B; `PACK`: 128/512 B; `BDEC`: 768 B).
     pub mb_out: [u8; 1024],
+    /// Intra DC predictors for `[Y, Cb, Cr]` (reset on `RST`, `DCR`, non-intra `BDEC`, or `IDEC` start/skip).
+    pub dc_pred: [i16; 3],
+    /// Streaming sub-phase for `BDEC` / `IDEC`:
+    /// `0` = Start/SkipFB, `1` = ReadCbp, `2` = BlockStart, `3` = BlockDc, `4` = BlockAc,
+    /// `5` = FlushOut, `6` = IdecNextMb, `7` = IdecMbType, `8` = IdecDtQsc.
+    pub bdec_phase: u8,
+    /// Current 6-bit Coded Block Pattern (`CBP`) for `BDEC` / `IDEC`.
+    pub bdec_cbp: u8,
+    /// Current block index (`0..6`: `Y0, Y1, Y2, Y3, Cb, Cr`).
+    pub bdec_block_idx: u8,
+    /// Next scan coefficient index (`0..64`) inside the current 8×8 block.
+    pub bdec_coeff_idx: u8,
+    /// Active quantizer scale code (`0..31`; updated per-MB in `IDEC` when quant bit is set).
+    pub bdec_qsc: u8,
+    /// Active DCT type (`false` = frame, `true` = field; updated per-MB in `IDEC` when `DTD=1`).
+    pub bdec_dt: bool,
+    /// Whether the current macroblock is intra-coded (`MBI = 1`).
+    pub bdec_mbi: bool,
+    /// Whether the current `IDEC` macroblock carries a 5-bit `quantiser_scale_code`.
+    pub idec_has_quant: bool,
+    /// Whether the active command is waiting for more input bits from `IPU_TO` DMA.
+    pub waiting_for_input: bool,
+    /// Current 8×8 block DCT coefficients (row-major `[row * 8 + col]`) during `BDEC` / `IDEC`.
+    pub bdec_coeffs: [i16; 64],
 }
 
 impl Default for Ipu {
@@ -257,13 +293,24 @@ impl Default for Ipu {
             mb_out_len: 0,
             event_at: NEVER,
             irq_lines: 0,
-            iq_intra: [0; 64],
-            iq_non_intra: [0; 64],
+            iq_intra: DEFAULT_IQ_INTRA,
+            iq_non_intra: DEFAULT_IQ_NON_INTRA,
             vq_clut: [0; 16],
             th0: 0,
             th1: 0,
             mb_in: [0; 1024],
             mb_out: [0; 1024],
+            dc_pred: [128; 3],
+            bdec_phase: 0,
+            bdec_cbp: 0,
+            bdec_block_idx: 0,
+            bdec_coeff_idx: 0,
+            bdec_qsc: 0,
+            bdec_dt: false,
+            bdec_mbi: false,
+            idec_has_quant: false,
+            waiting_for_input: false,
+            bdec_coeffs: [0; 64],
         }
     }
 }
@@ -295,13 +342,66 @@ state_struct!(Ipu {
     th1,
     mb_in,
     mb_out,
+    dc_pred,
+    bdec_phase,
+    bdec_cbp,
+    bdec_block_idx,
+    bdec_coeff_idx,
+    bdec_qsc,
+    bdec_dt,
+    bdec_mbi,
+    idec_has_quant,
+    waiting_for_input,
+    bdec_coeffs,
 });
 
 impl Ipu {
-    /// Saves or loads the IPU's section.
+    /// Saves or loads the IPU's section (`v2` current; `v1` loads with default MPEG decode state).
     pub fn state_section(&mut self, io: &mut StateIo) {
-        io.section(SECTION, VERSION, |io, _version| io.io(self));
-        if io.loading() {
+        io.section(SECTION, VERSION, |io, version| match version {
+            VERSION => io.io(self),
+            1 => {
+                io.io(&mut self.at);
+                io.io(&mut self.cmd_result);
+                io.io(&mut self.ctrl);
+                io.io(&mut self.bp);
+                io.io(&mut self.fp);
+                io.io(&mut self.internal_lo);
+                io.io(&mut self.internal_hi);
+                io.io(&mut self.in_fifo);
+                io.io(&mut self.out_fifo);
+                io.io(&mut self.has_run_cmd);
+                io.io(&mut self.active_cmd);
+                io.io(&mut self.active_opt);
+                io.io(&mut self.skip_bits_left);
+                io.io(&mut self.progress_bytes);
+                io.io(&mut self.mb_remaining);
+                io.io(&mut self.mb_out_pos);
+                io.io(&mut self.mb_out_len);
+                io.io(&mut self.event_at);
+                io.io(&mut self.irq_lines);
+                io.io(&mut self.iq_intra);
+                io.io(&mut self.iq_non_intra);
+                io.io(&mut self.vq_clut);
+                io.io(&mut self.th0);
+                io.io(&mut self.th1);
+                io.io(&mut self.mb_in);
+                io.io(&mut self.mb_out);
+                self.dc_pred = [128; 3];
+                self.bdec_phase = 0;
+                self.bdec_cbp = 0;
+                self.bdec_block_idx = 0;
+                self.bdec_coeff_idx = 0;
+                self.bdec_qsc = 0;
+                self.bdec_dt = false;
+                self.bdec_mbi = false;
+                self.idec_has_quant = false;
+                self.waiting_for_input = false;
+                self.bdec_coeffs = [0; 64];
+            }
+            _ => io.fail(format!("unsupported IPU section version {version}")),
+        });
+        if io.loading() && io.failed().is_none() {
             self.normalize_after_load();
         }
     }
@@ -333,6 +433,11 @@ impl Ipu {
         } else {
             NEVER
         };
+        self.bdec_phase = self.bdec_phase.min(8);
+        self.bdec_cbp &= 0x3F;
+        self.bdec_block_idx = self.bdec_block_idx.min(6);
+        self.bdec_coeff_idx = self.bdec_coeff_idx.min(64);
+        self.bdec_qsc &= 0x1F;
         self.refill_internal();
     }
 
@@ -393,6 +498,17 @@ impl Ipu {
         self.mb_out_pos = 0;
         self.mb_out_len = 0;
         self.event_at = NEVER;
+        self.dc_pred = [128; 3];
+        self.bdec_phase = 0;
+        self.bdec_cbp = 0;
+        self.bdec_block_idx = 0;
+        self.bdec_coeff_idx = 0;
+        self.bdec_qsc = 0;
+        self.bdec_dt = false;
+        self.bdec_mbi = false;
+        self.idec_has_quant = false;
+        self.waiting_for_input = false;
+        self.bdec_coeffs = [0; 64];
         if was_busy {
             self.raise_irq();
         }
@@ -431,27 +547,53 @@ impl Ipu {
         }
     }
 
+    /// Peeks up to 32 available bits left-aligned in the returned `u32` (unused low bits are `0`),
+    /// returning `(bits, avail.min(32))`.
+    #[inline]
+    #[must_use]
+    pub fn peek_bits_left_aligned(&self) -> (u32, u32) {
+        let avail = self.available_bits().min(32);
+        if avail == 0 {
+            return (0, 0);
+        }
+        let base_bit = usize::from(self.bp);
+        let start_byte = base_bit / 8;
+        let bit_off = (base_bit & 7) as u32;
+        let need_bytes = ((bit_off as usize) + (avail as usize)).div_ceil(8);
+        let q0 = self.quadword_at(0).unwrap_or(0).to_le_bytes();
+        let q1 = if start_byte + need_bytes > 16 {
+            self.quadword_at(1).unwrap_or(0).to_le_bytes()
+        } else {
+            [0u8; 16]
+        };
+        let mut acc = 0u64;
+        for i in 0..5usize {
+            let b = if i < need_bytes {
+                let idx = start_byte + i;
+                if idx < 16 { q0[idx] } else { q1[idx - 16] }
+            } else {
+                0
+            };
+            acc = (acc << 8) | u64::from(b);
+        }
+        let shifted = (acc << (24 + bit_off)) >> 32;
+        let mask = if avail == 32 { u32::MAX } else { !0u32 << (32 - avail) };
+        ((shifted as u32) & mask, avail)
+    }
+
     /// Peeks `count` bits (`1..=32`, MSB-first within little-endian quadword bytes) without
     /// advancing `bp`. Returns `None` if fewer than `count` bits are available.
+    #[inline]
     #[must_use]
     pub fn peek_bits(&self, count: u8) -> Option<u32> {
-        if count == 0 || count > 32 || self.available_bits() < u32::from(count) {
+        if count == 0 || count > 32 {
             return None;
         }
-        let mut out = 0u32;
-        let base_bit = usize::from(self.bp);
-        for i in 0..usize::from(count) {
-            let abs_bit = base_bit + i;
-            let q_idx = abs_bit / 128;
-            let bit_in_q = abs_bit % 128;
-            let byte_in_q = bit_in_q / 8;
-            let bit_in_byte = 7 - (bit_in_q % 8);
-            let q = self.quadword_at(q_idx)?;
-            let bytes = q.to_le_bytes();
-            let bit = (bytes[byte_in_q] >> bit_in_byte) & 1;
-            out = (out << 1) | u32::from(bit);
+        let (bits, avail) = self.peek_bits_left_aligned();
+        if avail < u32::from(count) {
+            return None;
         }
-        Some(out)
+        Some(bits >> (32 - u32::from(count)))
     }
 
     /// Advances the bitstream pointer by `count` bits, consuming quadwords as `bp` crosses 128.
@@ -483,11 +625,13 @@ impl Ipu {
     }
 
     /// Computes `IPU_TOP` (`10002030h`, ps2tek "IPU I/O Registers"): next 32 bits of the
-    /// bitstream, with bit 63 set when fewer than 32 bits are available.
+    /// bitstream, with bit 63 (`BUSY`) set when a command is executing or fewer than 32
+    /// bits are available.
     #[must_use]
     pub fn read_top(&self) -> u64 {
         match self.peek_bits(32) {
-            Some(bits) => u64::from(bits),
+            Some(bits) if !self.is_busy() => u64::from(bits),
+            Some(bits) => u64::from(bits) | (1u64 << 63),
             None => 1u64 << 63,
         }
     }
@@ -530,6 +674,7 @@ impl Ipu {
             return false;
         }
         self.refill_internal();
+        self.waiting_for_input = false;
         self.schedule_if_runnable();
         true
     }
@@ -553,6 +698,8 @@ impl Ipu {
         self.progress_bytes = 0;
         self.mb_out_pos = 0;
         self.mb_out_len = 0;
+        self.waiting_for_input = false;
+        self.bdec_phase = 0;
 
         match code {
             // 00h BCLR - Clear Input FIFO, set BP = opt[0..=7].
@@ -568,12 +715,19 @@ impl Ipu {
             // 01h IDEC - Slice Decode.
             0x01 => {
                 self.skip_bits_left = (opt & 0x3F) as u8;
+                self.bdec_qsc = ((opt >> 16) & 0x1F) as u8;
+                self.bdec_dt = false;
+                self.bdec_mbi = true;
+                self.idec_has_quant = false;
                 self.active_cmd = ActiveCmd::Idec;
                 self.schedule_if_runnable();
             }
             // 02h BDEC - Macroblock Decode.
             0x02 => {
                 self.skip_bits_left = (opt & 0x3F) as u8;
+                self.bdec_qsc = ((opt >> 16) & 0x1F) as u8;
+                self.bdec_dt = ((opt >> 25) & 1) != 0;
+                self.bdec_mbi = ((opt >> 27) & 1) != 0;
                 self.active_cmd = ActiveCmd::Bdec;
                 self.schedule_if_runnable();
             }
@@ -643,8 +797,16 @@ impl Ipu {
         match self.active_cmd {
             ActiveCmd::Idle => false,
             ActiveCmd::Fdec => self.available_bits() >= u32::from(self.skip_bits_left) + 32,
-            ActiveCmd::Idec | ActiveCmd::Bdec | ActiveCmd::Vdec => {
-                self.available_bits() >= u32::from(self.skip_bits_left)
+            ActiveCmd::Vdec => {
+                !self.waiting_for_input && self.available_bits() > u32::from(self.skip_bits_left)
+            }
+            ActiveCmd::Idec | ActiveCmd::Bdec => {
+                if self.mb_out_pos < self.mb_out_len {
+                    !self.out_fifo.is_full()
+                } else {
+                    !self.waiting_for_input
+                        && self.available_bits() >= u32::from(self.skip_bits_left)
+                }
             }
             ActiveCmd::SetIq => {
                 if self.skip_bits_left > 0 {
@@ -695,19 +857,14 @@ impl Ipu {
                     self.active_cmd = ActiveCmd::Idle;
                 }
             }
-            ActiveCmd::Idec | ActiveCmd::Bdec | ActiveCmd::Vdec => {
-                if self.skip_bits_left > 0 {
-                    let skip = u32::from(self.skip_bits_left);
-                    if !self.advance_bits(skip) {
-                        return;
-                    }
-                    self.skip_bits_left = 0;
-                }
-                // MPEG-1/MPEG-2 VLC tables, scan orders, dequantization, and IDCT await
-                // ITU-T H.262 (ISO/IEC 13818-2) approval in `ATTRIBUTION.md` (`docs/hw/ipu.md`).
-                // Signal Error Code Detected (`ECD`) and finish cleanly without stalling.
-                self.ctrl |= ctrl_bits::ECD;
-                self.active_cmd = ActiveCmd::Idle;
+            ActiveCmd::Vdec => {
+                self.step_vdec();
+            }
+            ActiveCmd::Bdec => {
+                self.step_bdec_or_idec(false);
+            }
+            ActiveCmd::Idec => {
+                self.step_bdec_or_idec(true);
             }
             ActiveCmd::SetIq => {
                 if self.skip_bits_left > 0 {
@@ -754,6 +911,476 @@ impl Ipu {
             }
         }
         self.schedule_if_runnable();
+    }
+
+    /// Executes `03h VDEC`: skips `FB` bits, decodes one VLC symbol from `TBL` (`0=MBAI`,
+    /// `1=MBType`, `2=MotionCode`, `3=DMVector`), advances `BP` by the decoded codeword length,
+    /// and stores `(bit_len << 16) | (val as u16)` in `IPU_CMD[31:0]`.
+    fn step_vdec(&mut self) {
+        if self.skip_bits_left > 0 {
+            let skip = u32::from(self.skip_bits_left);
+            if !self.advance_bits(skip) {
+                self.waiting_for_input = true;
+                return;
+            }
+            self.skip_bits_left = 0;
+        }
+        let tbl = (self.active_opt >> 26) & 3;
+        let table = match tbl {
+            0 => VLC_MBAI,
+            1 => match (self.ctrl >> 24) & 7 {
+                1 => VLC_MBTYPE_I,
+                2 => VLC_MBTYPE_P,
+                3 => VLC_MBTYPE_B,
+                4 => VLC_MBTYPE_D,
+                _ => {
+                    self.ctrl |= ctrl_bits::ECD;
+                    self.active_cmd = ActiveCmd::Idle;
+                    return;
+                }
+            },
+            2 => VLC_MOTION_CODE,
+            _ => VLC_DMVECTOR,
+        };
+        let (bits, avail) = self.peek_bits_left_aligned();
+        match match_vlc(bits, avail, table) {
+            VlcMatch::Hit(val, len) => {
+                self.advance_bits(u32::from(len));
+                self.cmd_result = (u32::from(len) << 16) | u32::from(val as u16);
+                self.active_cmd = ActiveCmd::Idle;
+            }
+            VlcMatch::NeedMoreBits => {
+                self.waiting_for_input = true;
+            }
+            VlcMatch::Error => {
+                self.ctrl |= ctrl_bits::ECD;
+                self.active_cmd = ActiveCmd::Idle;
+            }
+        }
+    }
+
+    #[inline]
+    fn reset_dc_predictors(&mut self) {
+        let idp = ((self.ctrl >> 16) & 3).min(3);
+        let reset_val = (128i32 << idp) as i16;
+        self.dc_pred = [reset_val; 3];
+    }
+
+    #[inline]
+    fn set_ctrl_cbp(&mut self, cbp: u8) {
+        self.ctrl = (self.ctrl & !(0x3F << 8)) | (u32::from(cbp & 0x3F) << 8);
+    }
+
+    /// Streams `02h BDEC` (single macroblock -> 768 bytes of `i16` Y/Cb/Cr) or
+    /// `01h IDEC` (intra slice -> RGB32/RGB16 via CSC until start code `SCD`).
+    fn step_bdec_or_idec(&mut self, is_idec: bool) {
+        const PHASE_START: u8 = 0;
+        const PHASE_READ_CBP: u8 = 1;
+        const PHASE_BLOCK_START: u8 = 2;
+        const PHASE_BLOCK_DC: u8 = 3;
+        const PHASE_BLOCK_AC: u8 = 4;
+        const PHASE_FLUSH_OUT: u8 = 5;
+        const PHASE_IDEC_NEXT_MB: u8 = 6;
+        const PHASE_IDEC_MBTYPE: u8 = 7;
+        const PHASE_IDEC_DT_QSC: u8 = 8;
+
+        loop {
+            match self.bdec_phase {
+                PHASE_START => {
+                    if self.skip_bits_left > 0 {
+                        let skip = u32::from(self.skip_bits_left);
+                        if !self.advance_bits(skip) {
+                            self.waiting_for_input = true;
+                            return;
+                        }
+                        self.skip_bits_left = 0;
+                    }
+                    if is_idec {
+                        self.reset_dc_predictors();
+                        self.bdec_phase = PHASE_IDEC_NEXT_MB;
+                    } else {
+                        let dcr = ((self.active_opt >> 26) & 1) != 0;
+                        if dcr || !self.bdec_mbi {
+                            self.reset_dc_predictors();
+                        }
+                        self.mb_out[..768].fill(0);
+                        self.bdec_block_idx = 0;
+                        self.bdec_coeffs = [0; 64];
+                        if self.bdec_mbi {
+                            self.bdec_cbp = 0x3F;
+                            self.set_ctrl_cbp(0x3F);
+                            self.bdec_phase = PHASE_BLOCK_START;
+                        } else {
+                            self.bdec_phase = PHASE_READ_CBP;
+                        }
+                    }
+                }
+                PHASE_IDEC_NEXT_MB => {
+                    let (bits, avail) = self.peek_bits_left_aligned();
+                    if avail < 23 {
+                        self.waiting_for_input = true;
+                        return;
+                    }
+                    if (bits >> 9) == 0 {
+                        // Start code prefix (23 zero bits): terminate slice and set SCD.
+                        self.ctrl |= ctrl_bits::SCD;
+                        self.active_cmd = ActiveCmd::Idle;
+                        return;
+                    }
+                    match match_vlc(bits, avail, VLC_MBAI) {
+                        VlcMatch::Hit(val, len) => {
+                            self.advance_bits(u32::from(len));
+                            if val == 34 {
+                                // MPEG-1 macroblock stuffing: ignore and continue.
+                            } else if val == 35 {
+                                // Macroblock escape (+33): resets DC predictors.
+                                self.reset_dc_predictors();
+                            } else {
+                                if val > 1 {
+                                    self.reset_dc_predictors();
+                                }
+                                self.bdec_phase = PHASE_IDEC_MBTYPE;
+                            }
+                        }
+                        VlcMatch::NeedMoreBits => {
+                            self.waiting_for_input = true;
+                            return;
+                        }
+                        VlcMatch::Error => {
+                            self.ctrl |= ctrl_bits::ECD;
+                            self.active_cmd = ActiveCmd::Idle;
+                            return;
+                        }
+                    }
+                }
+                PHASE_IDEC_MBTYPE => {
+                    let (bits, avail) = self.peek_bits_left_aligned();
+                    match match_vlc(bits, avail, VLC_MBTYPE_I) {
+                        VlcMatch::Hit(val, len) => {
+                            self.advance_bits(u32::from(len));
+                            self.idec_has_quant = (val & 0x10) != 0;
+                            self.bdec_phase = PHASE_IDEC_DT_QSC;
+                        }
+                        VlcMatch::NeedMoreBits => {
+                            self.waiting_for_input = true;
+                            return;
+                        }
+                        VlcMatch::Error => {
+                            self.ctrl |= ctrl_bits::ECD;
+                            self.active_cmd = ActiveCmd::Idle;
+                            return;
+                        }
+                    }
+                }
+                PHASE_IDEC_DT_QSC => {
+                    let dtd = ((self.active_opt >> 24) & 1) != 0;
+                    let need = u32::from(dtd) + if self.idec_has_quant { 5 } else { 0 };
+                    if self.available_bits() < need {
+                        self.waiting_for_input = true;
+                        return;
+                    }
+                    if dtd {
+                        let dt_bit = self.peek_bits(1).unwrap_or(0);
+                        self.advance_bits(1);
+                        self.bdec_dt = dt_bit != 0;
+                    } else {
+                        self.bdec_dt = false;
+                    }
+                    if self.idec_has_quant {
+                        let qsc = self.peek_bits(5).unwrap_or(0) as u8;
+                        self.advance_bits(5);
+                        self.bdec_qsc = qsc;
+                    }
+                    self.mb_in[..384].fill(0);
+                    self.bdec_mbi = true;
+                    self.bdec_cbp = 0x3F;
+                    self.set_ctrl_cbp(0x3F);
+                    self.bdec_block_idx = 0;
+                    self.bdec_coeffs = [0; 64];
+                    self.bdec_phase = PHASE_BLOCK_START;
+                }
+                PHASE_READ_CBP => {
+                    let (bits, avail) = self.peek_bits_left_aligned();
+                    match match_vlc(bits, avail, VLC_CBP) {
+                        VlcMatch::Hit(val, len) => {
+                            self.advance_bits(u32::from(len));
+                            self.bdec_cbp = (val as u8) & 0x3F;
+                            self.set_ctrl_cbp(self.bdec_cbp);
+                            self.bdec_phase = PHASE_BLOCK_START;
+                        }
+                        VlcMatch::NeedMoreBits => {
+                            self.waiting_for_input = true;
+                            return;
+                        }
+                        VlcMatch::Error => {
+                            self.ctrl |= ctrl_bits::ECD;
+                            self.active_cmd = ActiveCmd::Idle;
+                            return;
+                        }
+                    }
+                }
+                PHASE_BLOCK_START => {
+                    while self.bdec_block_idx < 6
+                        && ((self.bdec_cbp >> (5 - self.bdec_block_idx)) & 1) == 0
+                    {
+                        self.bdec_block_idx += 1;
+                    }
+                    if self.bdec_block_idx >= 6 {
+                        if is_idec {
+                            let ofm = ((self.active_opt >> 27) & 1) != 0;
+                            let sgn = ((self.active_opt >> 25) & 1) != 0;
+                            self.convert_csc_inner(ofm, sgn);
+                        } else {
+                            self.mb_out_pos = 0;
+                            self.mb_out_len = 768;
+                        }
+                        self.bdec_phase = PHASE_FLUSH_OUT;
+                        continue;
+                    }
+                    self.bdec_coeffs = [0; 64];
+                    if self.bdec_mbi {
+                        self.bdec_coeff_idx = 1;
+                        self.bdec_phase = PHASE_BLOCK_DC;
+                    } else {
+                        self.bdec_coeff_idx = 0;
+                        self.bdec_phase = PHASE_BLOCK_AC;
+                    }
+                }
+                PHASE_BLOCK_DC => {
+                    let cc = if self.bdec_block_idx < 4 {
+                        0usize
+                    } else {
+                        usize::from(self.bdec_block_idx - 3)
+                    };
+                    let table = if cc == 0 { VLC_DC_SIZE_LUMA } else { VLC_DC_SIZE_CHROMA };
+                    let (bits, avail) = self.peek_bits_left_aligned();
+                    match match_vlc(bits, avail, table) {
+                        VlcMatch::Hit(size, len) => {
+                            let size_u = size as u32;
+                            let total = u32::from(len) + size_u;
+                            if self.available_bits() < total {
+                                self.waiting_for_input = true;
+                                return;
+                            }
+                            self.advance_bits(u32::from(len));
+                            let diff = if size_u == 0 {
+                                0i32
+                            } else {
+                                let raw = self.peek_bits(size as u8).unwrap_or(0);
+                                self.advance_bits(size_u);
+                                if (raw & (1u32 << (size_u - 1))) != 0 {
+                                    raw as i32
+                                } else {
+                                    (raw as i32) - ((1i32 << size_u) - 1)
+                                }
+                            };
+                            let dc_val = i32::from(self.dc_pred[cc]) + diff;
+                            self.dc_pred[cc] = dc_val as i16;
+                            let idp = ((self.ctrl >> 16) & 3).min(3);
+                            let dc_mult = 8i32 >> idp;
+                            self.bdec_coeffs[0] = (dc_val * dc_mult).clamp(-2048, 2047) as i16;
+                            self.bdec_coeff_idx = 1;
+                            self.bdec_phase = PHASE_BLOCK_AC;
+                        }
+                        VlcMatch::NeedMoreBits => {
+                            self.waiting_for_input = true;
+                            return;
+                        }
+                        VlcMatch::Error => {
+                            self.ctrl |= ctrl_bits::ECD;
+                            self.active_cmd = ActiveCmd::Idle;
+                            return;
+                        }
+                    }
+                }
+                PHASE_BLOCK_AC => {
+                    let mp1 = ((self.ctrl >> 23) & 1) != 0;
+                    let ivf = ((self.ctrl >> 21) & 1) != 0;
+                    let alt_scan = ((self.ctrl >> 20) & 1) != 0;
+                    let qst = ((self.ctrl >> 22) & 1) != 0;
+                    let scan = if alt_scan && !mp1 { &SCAN_ALTERNATE } else { &SCAN_ZIGZAG };
+                    let q_scale = if qst && !mp1 {
+                        QSCALE_NONLINEAR[usize::from(self.bdec_qsc & 0x1F)]
+                    } else {
+                        i32::from(self.bdec_qsc & 0x1F) * 2
+                    };
+                    let use_b15 = self.bdec_mbi && ivf && !mp1;
+
+                    let (bits, avail) = self.peek_bits_left_aligned();
+                    let first_non_intra = !self.bdec_mbi && self.bdec_coeff_idx == 0;
+                    let matched = if use_b15 {
+                        decode_dct_b15(bits, avail)
+                    } else {
+                        decode_dct_b14(bits, avail, first_non_intra)
+                    };
+                    let (run, level) = match matched {
+                        VlcMatch::NeedMoreBits => {
+                            self.waiting_for_input = true;
+                            return;
+                        }
+                        VlcMatch::Error => {
+                            self.ctrl |= ctrl_bits::ECD;
+                            self.active_cmd = ActiveCmd::Idle;
+                            return;
+                        }
+                        VlcMatch::Hit(DctToken::Eob, len) => {
+                            self.advance_bits(u32::from(len));
+                            self.finalize_bdec_block(is_idec, mp1);
+                            self.bdec_block_idx += 1;
+                            self.bdec_phase = PHASE_BLOCK_START;
+                            continue;
+                        }
+                        VlcMatch::Hit(DctToken::RunLevel(run, lvl), len) => {
+                            self.advance_bits(u32::from(len));
+                            (run, i32::from(lvl))
+                        }
+                        VlcMatch::Hit(DctToken::Escape, len) => {
+                            if !mp1 {
+                                let need = u32::from(len) + 18;
+                                if self.available_bits() < need {
+                                    self.waiting_for_input = true;
+                                    return;
+                                }
+                                self.advance_bits(u32::from(len));
+                                let run = self.peek_bits(6).unwrap_or(0) as u8;
+                                self.advance_bits(6);
+                                let raw12 = self.peek_bits(12).unwrap_or(0);
+                                self.advance_bits(12);
+                                let lvl = ((raw12 << 20) as i32) >> 20;
+                                (run, lvl)
+                            } else {
+                                let base_need = u32::from(len) + 14;
+                                if self.available_bits() < base_need {
+                                    self.waiting_for_input = true;
+                                    return;
+                                }
+                                let peek14 = self.peek_bits(len + 14).unwrap_or(0);
+                                let raw8 = (peek14 & 0xFF) as u8;
+                                let extra = if raw8 == 0x00 || raw8 == 0x80 { 8 } else { 0 };
+                                if self.available_bits() < base_need + extra {
+                                    self.waiting_for_input = true;
+                                    return;
+                                }
+                                self.advance_bits(u32::from(len));
+                                let run = self.peek_bits(6).unwrap_or(0) as u8;
+                                self.advance_bits(6);
+                                let raw8 = self.peek_bits(8).unwrap_or(0) as u8;
+                                self.advance_bits(8);
+                                let lvl = if raw8 == 0x00 {
+                                    let ext = self.peek_bits(8).unwrap_or(0) as i32;
+                                    self.advance_bits(8);
+                                    ext
+                                } else if raw8 == 0x80 {
+                                    let ext = self.peek_bits(8).unwrap_or(0) as i32;
+                                    self.advance_bits(8);
+                                    ext - 256
+                                } else {
+                                    i32::from(raw8 as i8)
+                                };
+                                (run, lvl)
+                            }
+                        }
+                    };
+
+                    let k = usize::from(self.bdec_coeff_idx) + usize::from(run);
+                    if k >= 64 {
+                        self.ctrl |= ctrl_bits::ECD;
+                        self.active_cmd = ActiveCmd::Idle;
+                        return;
+                    }
+                    let raster = usize::from(scan[k]);
+                    let w_idx = usize::from(ZIGZAG_INV[raster]);
+                    let w = i32::from(if self.bdec_mbi {
+                        self.iq_intra[w_idx]
+                    } else {
+                        self.iq_non_intra[w_idx]
+                    });
+                    let mut val = if self.bdec_mbi {
+                        (2 * level * w * q_scale) / 32
+                    } else {
+                        ((2 * level + level.signum()) * w * q_scale) / 32
+                    };
+                    if mp1 && val != 0 && (val & 1) == 0 {
+                        val -= val.signum();
+                    }
+                    self.bdec_coeffs[raster] = val.clamp(-2048, 2047) as i16;
+                    self.bdec_coeff_idx = (k + 1) as u8;
+                }
+                PHASE_FLUSH_OUT => {
+                    while self.mb_out_pos < self.mb_out_len && !self.out_fifo.is_full() {
+                        let p = usize::from(self.mb_out_pos);
+                        let mut raw = [0u8; 16];
+                        raw.copy_from_slice(&self.mb_out[p..p + 16]);
+                        self.out_fifo.push(u128::from_le_bytes(raw));
+                        self.mb_out_pos += 16;
+                    }
+                    if self.mb_out_pos < self.mb_out_len {
+                        return;
+                    }
+                    self.mb_out_pos = 0;
+                    self.mb_out_len = 0;
+                    if is_idec {
+                        self.bdec_phase = PHASE_IDEC_NEXT_MB;
+                    } else {
+                        self.active_cmd = ActiveCmd::Idle;
+                        return;
+                    }
+                }
+                _ => {
+                    self.active_cmd = ActiveCmd::Idle;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Applies MPEG-2 mismatch control, runs 8×8 IDCT on `bdec_coeffs`, and stores the
+    /// clamped block samples into `mb_out` (`BDEC`, 768 B `i16`) or `mb_in` (`IDEC`, 384 B `u8`).
+    fn finalize_bdec_block(&mut self, is_idec: bool, mp1: bool) {
+        if !mp1 {
+            let sum: i32 = self.bdec_coeffs.iter().map(|&c| i32::from(c)).sum();
+            if (sum & 1) == 0 {
+                self.bdec_coeffs[63] ^= 1;
+            }
+        }
+        idct::idct_8x8(&mut self.bdec_coeffs);
+
+        let blk = self.bdec_block_idx;
+        let dt = self.bdec_dt;
+        let intra = self.bdec_mbi;
+        if is_idec {
+            for r in 0..8usize {
+                for c in 0..8usize {
+                    let s = self.bdec_coeffs[r * 8 + c].clamp(0, 255) as u8;
+                    let dst = match blk {
+                        0 => (if dt { r * 2 } else { r }) * 16 + c,
+                        1 => (if dt { r * 2 } else { r }) * 16 + 8 + c,
+                        2 => (if dt { r * 2 + 1 } else { 8 + r }) * 16 + c,
+                        3 => (if dt { r * 2 + 1 } else { 8 + r }) * 16 + 8 + c,
+                        4 => 256 + r * 8 + c,
+                        _ => 320 + r * 8 + c,
+                    };
+                    self.mb_in[dst] = s;
+                }
+            }
+        } else {
+            let (lo, hi) = if intra { (0i16, 255i16) } else { (-256i16, 255i16) };
+            for r in 0..8usize {
+                for c in 0..8usize {
+                    let s = self.bdec_coeffs[r * 8 + c].clamp(lo, hi);
+                    let dst_idx = match blk {
+                        0 => (if dt { r * 2 } else { r }) * 16 + c,
+                        1 => (if dt { r * 2 } else { r }) * 16 + 8 + c,
+                        2 => (if dt { r * 2 + 1 } else { 8 + r }) * 16 + c,
+                        3 => (if dt { r * 2 + 1 } else { 8 + r }) * 16 + 8 + c,
+                        4 => 256 + r * 8 + c,
+                        _ => 320 + r * 8 + c,
+                    };
+                    let off = dst_idx * 2;
+                    self.mb_out[off..off + 2].copy_from_slice(&s.to_le_bytes());
+                }
+            }
+        }
     }
 
     /// Streams input bytes into `mb_in`, runs `CSC` (384 B in) or `PACK` (1,024 B in), and
@@ -827,6 +1454,10 @@ impl Ipu {
     /// fixed-point rounding and `DTE` dither matrix are not known from ps2tek and need
     /// ps2autotests verification).
     fn convert_csc(&mut self, ofm_rgb16: bool) {
+        self.convert_csc_inner(ofm_rgb16, false);
+    }
+
+    fn convert_csc_inner(&mut self, ofm_rgb16: bool, sgn: bool) {
         self.mb_out_pos = 0;
         self.mb_out_len = if ofm_rgb16 { 512 } else { 1024 };
         for py in 0..16usize {
@@ -837,10 +1468,15 @@ impl Ipu {
                 let cr = i32::from(self.mb_in[320 + chroma_idx]) - 128;
                 // ITU-R BT.601 integer approximation (scaled by 256).
                 let c = (y - 16).max(0) * 298;
-                let r = ((c + 409 * cr + 128) >> 8).clamp(0, 255) as u8;
-                let g = ((c - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8;
-                let b = ((c + 516 * cb + 128) >> 8).clamp(0, 255) as u8;
+                let mut r = ((c + 409 * cr + 128) >> 8).clamp(0, 255) as u8;
+                let mut g = ((c - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8;
+                let mut b = ((c + 516 * cb + 128) >> 8).clamp(0, 255) as u8;
                 let lum = u16::from(r).max(u16::from(g)).max(u16::from(b));
+                if sgn {
+                    r = r.wrapping_sub(128);
+                    g = g.wrapping_sub(128);
+                    b = b.wrapping_sub(128);
+                }
                 let idx = py * 16 + px;
                 if ofm_rgb16 {
                     let a_bit = if lum < self.th0 { 0u16 } else { 0x8000u16 };
@@ -1163,12 +1799,13 @@ mod tests {
         Ipu::default().state_section(&mut io);
         let fifo_shape = format!("{}1,1,", "8,".repeat(FIFO_QWORDS * 2));
         let expected = format!(
-            "IPU v1{{8,4,4,1,1,{int}{f}{f}1,1,4,1,2,2,2,2,8,4,{iq}{iq}{vq}2,2,{mb}{mb}}}",
+            "IPU v2{{8,4,4,1,1,{int}{f}{f}1,1,4,1,2,2,2,2,8,4,{iq}{iq}{vq}2,2,{mb}{mb}2,2,2,1,1,1,1,1,1,1,1,1,{coeffs}}}",
             int = "8,".repeat(INTERNAL_QWORDS * 2),
             f = fifo_shape,
             iq = "1,".repeat(64),
             vq = "2,".repeat(16),
             mb = "1,".repeat(1024),
+            coeffs = "2,".repeat(64),
         );
         assert_eq!(io.shape(), expected);
     }
@@ -1492,6 +2129,7 @@ mod tests {
             th1: 0x00AA,
             mb_in: [0x11; 1024],
             mb_out: [0x22; 1024],
+            ..Ipu::default()
         };
         let mut load = StateIo::load(bytes.clone());
         loaded.state_section(&mut load);
@@ -1517,5 +2155,472 @@ mod tests {
             let mut q = [0u128; 2];
             let _ = target.dma_from().transfer_qwords(Direction::FromPeer, &mut q, t + 32);
         }
+    }
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        used: u8,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self { bytes: Vec::new(), cur: 0, used: 0 }
+        }
+
+        fn push_bits(&mut self, value: u32, count: u8) {
+            for i in (0..count).rev() {
+                let bit = ((value >> i) & 1) as u8;
+                self.cur = (self.cur << 1) | bit;
+                self.used += 1;
+                if self.used == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.used = 0;
+                }
+            }
+        }
+
+        fn push_dc_diff(&mut self, is_chroma: bool, diff: i32) {
+            let size = if diff == 0 {
+                0usize
+            } else {
+                (32 - diff.unsigned_abs().leading_zeros()) as usize
+            };
+            let table = if is_chroma { VLC_DC_SIZE_CHROMA } else { VLC_DC_SIZE_LUMA };
+            let entry = table.iter().find(|e| e.val as usize == size).expect("valid DC size");
+            self.push_bits(u32::from(entry.code), entry.len);
+            if size > 0 {
+                let bits =
+                    if diff > 0 { diff as u32 } else { (diff + ((1i32 << size) - 1)) as u32 };
+                self.push_bits(bits, size as u8);
+            }
+        }
+
+        fn into_qwords(mut self) -> Vec<Qword> {
+            if self.used > 0 {
+                self.bytes.push(self.cur << (8 - self.used));
+                self.cur = 0;
+                self.used = 0;
+            }
+            while !self.bytes.len().is_multiple_of(16) {
+                self.bytes.push(0);
+            }
+            bytes_to_qwords(&self.bytes)
+        }
+    }
+
+    fn run_vdec(ipu: &mut Ipu, tbl: u32, fb: u32, now: &mut Cycle) -> u32 {
+        let cmd = 0x3000_0000 | ((tbl & 3) << 26) | (fb & 0x3F);
+        ipu.write32(reg::CMD, cmd, *now);
+        let _ = run_dma_stream(ipu, &[], 0, now);
+        ipu.read64(reg::CMD, *now).0 as u32
+    }
+
+    #[test]
+    fn ipu_top_sets_busy_bit_while_command_is_executing_and_clears_when_idle() {
+        let mut ipu = Ipu::default();
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&[0x00, 0x00, 0x01, 0xB3, 0xAA, 0xBB, 0xCC, 0xDD]);
+        let mut q = [u128::from_le_bytes(bytes)];
+        assert_eq!(ipu.dma_to().transfer_qwords(Direction::ToPeer, &mut q, 0), 1);
+
+        // Idle with >= 32 bits available: BUSY (bit 63) is clear.
+        assert_eq!(ipu.read64(reg::TOP, 0).0, 0x0000_01B3);
+
+        // Issue FDEC (FB=32): before scheduled completion, BUSY (bit 63) is set in IPU_TOP.
+        ipu.write32(reg::CMD, 0x4000_0020, 0);
+        assert!(ipu.is_busy());
+        assert_eq!(ipu.read64(reg::TOP, 0).0 >> 63, 1);
+
+        // Once FDEC completes and >= 32 bits remain, BUSY clears and TOP shows next 32 bits.
+        let done = ipu.next_event();
+        assert_eq!(ipu.read64(reg::TOP, done).0, 0xAABB_CCDD);
+    }
+
+    #[test]
+    fn vdec_decodes_all_four_tables_advances_bp_and_encodes_len_and_signed_value() {
+        let mut bw = BitWriter::new();
+        // 3 garbage bits to skip via FB=3.
+        bw.push_bits(0b101, 3);
+        // TBL=0 MBAI: 1 (`1`), 33 (`00000011000`), stuffing 34 (`00000001111`), escape 35 (`00000001000`).
+        bw.push_bits(0b1, 1);
+        bw.push_bits(0b00000011000, 11);
+        bw.push_bits(0b00000001111, 11);
+        bw.push_bits(0b00000001000, 11);
+        // TBL=1 MBType: I quant+intra (`01`), P quant+fwd+pattern (`00010`), B fwd+bwd+pattern (`11`), D (`1`).
+        bw.push_bits(0b01, 2);
+        bw.push_bits(0b00010, 5);
+        bw.push_bits(0b11, 2);
+        bw.push_bits(0b1, 1);
+        // TBL=2 MotionCode: 0 (`1`), +1 (`010`), -1 (`011`), -12 (`00000100001`, 11 bits),
+        // +16 (`00000011000`, 11 bits), -16 (`00000011001`, 11 bits).
+        bw.push_bits(0b1, 1);
+        bw.push_bits(0b010, 3);
+        bw.push_bits(0b011, 3);
+        bw.push_bits(0b00000100001, 11);
+        bw.push_bits(0b00000011000, 11);
+        bw.push_bits(0b00000011001, 11);
+        // TBL=3 DMVector: 0 (`0`), +1 (`10`), -1 (`11`).
+        bw.push_bits(0b0, 1);
+        bw.push_bits(0b10, 2);
+        bw.push_bits(0b11, 2);
+        // Invalid MBAI pattern (11 zero bits) to trigger ECD.
+        bw.push_bits(0, 11);
+
+        let qwords = bw.into_qwords();
+        let mut ipu = Ipu::default();
+        let mut now = 0;
+        let mut q0 = [qwords[0]];
+        assert_eq!(ipu.dma_to().transfer_qwords(Direction::ToPeer, &mut q0, now), 1);
+
+        // TBL=0 MBAI with FB=3.
+        assert_eq!(run_vdec(&mut ipu, 0, 3, &mut now), (1 << 16) | 1);
+        assert_eq!(ipu.read32(reg::BP, now).0 & 0x7F, 4);
+        assert_eq!(run_vdec(&mut ipu, 0, 0, &mut now), (11 << 16) | 33);
+        assert_eq!(run_vdec(&mut ipu, 0, 0, &mut now), (11 << 16) | 34);
+        assert_eq!(run_vdec(&mut ipu, 0, 0, &mut now), (11 << 16) | 35);
+
+        // TBL=1 MBType across PCT=1, 2, 3, 4.
+        ipu.write32(reg::CTRL, 1 << 24, now);
+        assert_eq!(run_vdec(&mut ipu, 1, 0, &mut now), (2 << 16) | 0x11);
+        ipu.write32(reg::CTRL, 2 << 24, now);
+        assert_eq!(run_vdec(&mut ipu, 1, 0, &mut now), (5 << 16) | 0x1A);
+        ipu.write32(reg::CTRL, 3 << 24, now);
+        assert_eq!(run_vdec(&mut ipu, 1, 0, &mut now), (2 << 16) | 0x0E);
+        ipu.write32(reg::CTRL, 4 << 24, now);
+        assert_eq!(run_vdec(&mut ipu, 1, 0, &mut now), (1 << 16) | 0x01);
+
+        // TBL=2 MotionCode (including 0 -> 0x0001_0000 and 11-bit +-11..=+-16).
+        assert_eq!(run_vdec(&mut ipu, 2, 0, &mut now), 1 << 16);
+        assert_eq!(run_vdec(&mut ipu, 2, 0, &mut now), (3 << 16) | 0x0001);
+        assert_eq!(run_vdec(&mut ipu, 2, 0, &mut now), (3 << 16) | (-1i16 as u16 as u32));
+        assert_eq!(run_vdec(&mut ipu, 2, 0, &mut now), (11 << 16) | (-12i16 as u16 as u32));
+        assert_eq!(run_vdec(&mut ipu, 2, 0, &mut now), (11 << 16) | 16);
+        assert_eq!(run_vdec(&mut ipu, 2, 0, &mut now), (11 << 16) | (-16i16 as u16 as u32));
+
+        // TBL=3 DMVector.
+        assert_eq!(run_vdec(&mut ipu, 3, 0, &mut now), 1 << 16);
+        assert_eq!(run_vdec(&mut ipu, 3, 0, &mut now), (2 << 16) | 0x0001);
+        assert_eq!(run_vdec(&mut ipu, 3, 0, &mut now), (2 << 16) | (-1i16 as u16 as u32));
+        assert_eq!(ipu.read32(reg::CTRL, now).0 & ctrl_bits::ECD, 0);
+
+        // Invalid MBAI triggers ECD.
+        let _ = run_vdec(&mut ipu, 0, 0, &mut now);
+        assert_ne!(ipu.read32(reg::CTRL, now).0 & ctrl_bits::ECD, 0);
+
+        // Invalid PCT=0 on TBL=1 triggers ECD.
+        ipu.write32(reg::CTRL, 0, now);
+        let _ = run_vdec(&mut ipu, 1, 0, &mut now);
+        assert_ne!(ipu.read32(reg::CTRL, now).0 & ctrl_bits::ECD, 0);
+    }
+
+    #[test]
+    fn bdec_intra_handles_dcr_idp_ivf_qst_as_dt_escape_and_mpeg1() {
+        let decode_i16_mb =
+            |ipu: &mut Ipu, cmd: u32, qwords: &[Qword], now: &mut Cycle| -> [i16; 384] {
+                ipu.write32(reg::CMD, cmd, *now);
+                let out_q = run_dma_stream(ipu, qwords, 48, now);
+                assert!(!ipu.is_busy());
+                assert_eq!(ipu.read32(reg::CTRL, *now).0 & ctrl_bits::ECD, 0);
+                assert_eq!(out_q.len(), 48);
+                let bytes = qwords_to_bytes(&out_q);
+                let mut samples = [0i16; 384];
+                for (dst, &chunk) in samples.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                    *dst = i16::from_le_bytes(chunk);
+                }
+                samples
+            };
+
+        // 1) Intra MB0 (DCR=1, IDP=0, IVF=0): Y0..Y3=+20, Cb=-10, Cr=+15, EOB (`10`) each.
+        //    Intra MB1 (DCR=0): Y0..Y3=+10 (accumulates to 128+20+10=158), Cb=0 (stays 118), Cr=0 (stays 143).
+        let mut bw = BitWriter::new();
+        for &(is_c, diff) in
+            &[(false, 20), (false, 0), (false, 0), (false, 0), (true, -10), (true, 15)]
+        {
+            bw.push_dc_diff(is_c, diff);
+            bw.push_bits(0b10, 2); // B.14 EOB
+        }
+        for &(is_c, diff) in
+            &[(false, 10), (false, 0), (false, 0), (false, 0), (true, 0), (true, 0)]
+        {
+            bw.push_dc_diff(is_c, diff);
+            bw.push_bits(0b10, 2); // B.14 EOB
+        }
+        let qwords = bw.into_qwords();
+        let mut ipu = Ipu::default();
+        let mut now = 0;
+        // MBI=1 (bit 27), DCR=1 (bit 26), QSC=4 (bits 16..=20).
+        let mb0 = decode_i16_mb(&mut ipu, 0x2C04_0000, &qwords, &mut now);
+        assert!(mb0[..256].iter().all(|&s| s == 148));
+        assert!(mb0[256..320].iter().all(|&s| s == 118));
+        assert!(mb0[320..384].iter().all(|&s| s == 143));
+        assert_eq!((ipu.read32(reg::CTRL, now).0 >> 8) & 0x3F, 0x3F);
+
+        // Second MB without DCR resets nothing; DC predictor carries over.
+        let mb1 = decode_i16_mb(&mut ipu, 0x2804_0000, &[], &mut now);
+        assert!(mb1[..256].iter().all(|&s| s == 158));
+        assert!(mb1[256..320].iter().all(|&s| s == 118));
+        assert!(mb1[320..384].iter().all(|&s| s == 143));
+
+        // 2) IVF=1 (Table B.15), QST=1 (nonlinear), AS=1 (alternate scan), IDP=2 (10-bit DC),
+        //    DT=1 (field DCT): Y0=200 (even rows), Y1=200 (even rows), Y2=50 (odd rows), Y3=50 (odd rows),
+        //    plus MPEG-2 escape AC token on Y0 (`000001`, run=0, level=+2).
+        let mut bw2 = BitWriter::new();
+        // IDP=2 resets dc_pred to 512 (which * dc_mult(2) = 1024 -> 128).
+        // Y0: dc=800 (+288 diff -> 800*2=1600 -> 200), then escape (run=0, level=+2), then B.15 EOB (`0110`).
+        bw2.push_dc_diff(false, 288);
+        bw2.push_bits(0b000001, 6);
+        bw2.push_bits(0, 6);
+        bw2.push_bits(2, 12);
+        bw2.push_bits(0b0110, 4);
+        // Y1: diff=0 (stays 800 -> 200), B.15 EOB.
+        bw2.push_dc_diff(false, 0);
+        bw2.push_bits(0b0110, 4);
+        // Y2: dc=200 (-600 diff -> 200*2=400 -> 50), B.15 EOB.
+        bw2.push_dc_diff(false, -600);
+        bw2.push_bits(0b0110, 4);
+        // Y3: diff=0 (stays 200 -> 50), B.15 EOB.
+        bw2.push_dc_diff(false, 0);
+        bw2.push_bits(0b0110, 4);
+        // Cb, Cr: diff=0, B.15 EOB.
+        bw2.push_dc_diff(true, 0);
+        bw2.push_bits(0b0110, 4);
+        bw2.push_dc_diff(true, 0);
+        bw2.push_bits(0b0110, 4);
+
+        let mut ipu2 = Ipu::default();
+        let mut now2 = 0;
+        // IDP=2 (bits 16..=17), AS=1 (bit 20), IVF=1 (bit 21), QST=1 (bit 22).
+        ipu2.write32(reg::CTRL, (2 << 16) | (1 << 20) | (1 << 21) | (1 << 22), now2);
+        // MBI=1, DCR=1, DT=1 (bit 25), QSC=10 (nonlinear -> 12).
+        let field_mb = decode_i16_mb(&mut ipu2, 0x2E0A_0000, &bw2.into_qwords(), &mut now2);
+        // DT=1 puts Y1 (200) on even rows cols 8..16 and Y3 (50) on odd rows cols 8..16.
+        for r in 0..8usize {
+            assert_eq!(field_mb[(r * 2) * 16 + 8], 200);
+            assert_eq!(field_mb[(r * 2 + 1) * 16 + 8], 50);
+        }
+        // Y0 had AC energy on scan[1] = raster 8 (vertical frequency under AS=1), so top vs bottom differ.
+        assert!(field_mb[0] > field_mb[14 * 16]);
+
+        // 3) MPEG-1 (`MP1=1`): uses Table B.14, linear QSC, 8-bit/16-bit escape (`0x00`/`0x80`),
+        //    and oddification without MPEG-2 mismatch control.
+        let mut bw3 = BitWriter::new();
+        // Y0: DC=128 (diff=0), MPEG-1 16-bit positive escape (000001, run=0, 0x00, 0x02 => level=+2), B.14 EOB.
+        bw3.push_dc_diff(false, 0);
+        bw3.push_bits(0b000001, 6);
+        bw3.push_bits(0, 6);
+        bw3.push_bits(0x00, 8);
+        bw3.push_bits(0x02, 8);
+        bw3.push_bits(0b10, 2);
+        for &is_c in &[false, false, false, true, true] {
+            bw3.push_dc_diff(is_c, 0);
+            bw3.push_bits(0b10, 2);
+        }
+        let mut ipu3 = Ipu::default();
+        let mut now3 = 0;
+        ipu3.write32(reg::CTRL, 1 << 23, now3); // MP1=1
+        let mp1_mb = decode_i16_mb(&mut ipu3, 0x2C08_0000, &bw3.into_qwords(), &mut now3);
+        // Horizontal AC coefficient at scan[1]=raster 1 makes left brighter than right in Y0.
+        assert!(mp1_mb[0] > mp1_mb[7]);
+        assert!(mp1_mb[256..320].iter().all(|&s| s == 128));
+    }
+
+    #[test]
+    fn bdec_non_intra_decodes_cbp_first_coeff_1s_signed_residuals_and_resets_dc() {
+        let mut bw = BitWriter::new();
+        // CBP = 33 (`0b100001`, Y0 and Cr only): VLC `0010100` (7 bits).
+        bw.push_bits(0b0010100, 7);
+        // Y0 (first non-intra coeff): `11` -> (run=0, level=-1), then EOB `10`.
+        bw.push_bits(0b11, 2);
+        bw.push_bits(0b10, 2);
+        // Cr (first non-intra coeff): `10` -> (run=0, level=+1), then EOB `10`.
+        bw.push_bits(0b10, 2);
+        bw.push_bits(0b10, 2);
+
+        let mut ipu = Ipu { dc_pred: [200, 210, 220], ..Default::default() };
+        let mut now = 0;
+        // MBI=0, DCR=0, DT=0, QSC=8 (linear -> q_scale=16).
+        ipu.write32(reg::CMD, 0x2008_0000, now);
+        let out_q = run_dma_stream(&mut ipu, &bw.into_qwords(), 48, &mut now);
+        assert!(!ipu.is_busy());
+        assert_eq!(ipu.read32(reg::CTRL, now).0 & ctrl_bits::ECD, 0);
+        assert_eq!((ipu.read32(reg::CTRL, now).0 >> 8) & 0x3F, 33);
+        assert_eq!(ipu.dc_pred, [128; 3]);
+
+        let bytes = qwords_to_bytes(&out_q);
+        let mut samples = [0i16; 384];
+        for (dst, &chunk) in samples.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            *dst = i16::from_le_bytes(chunk);
+        }
+        // Y0 DC = ((2*-1 - 1) * 16 * 16) / 32 = -24 -> IDCT = -3 across 8x8 Y0.
+        for r in 0..8usize {
+            for c in 0..8usize {
+                assert_eq!(samples[r * 16 + c], -3);
+                // Uncoded Y1, Y2, Y3 are all 0.
+                assert_eq!(samples[r * 16 + 8 + c], 0);
+                assert_eq!(samples[(8 + r) * 16 + c], 0);
+                assert_eq!(samples[(8 + r) * 16 + 8 + c], 0);
+                // Uncoded Cb is 0; coded Cr DC = +24 -> IDCT = +3.
+                assert_eq!(samples[256 + r * 8 + c], 0);
+                assert_eq!(samples[320 + r * 8 + c], 3);
+            }
+        }
+    }
+
+    #[test]
+    fn idec_decodes_intra_slice_with_quant_dtd_ofm_sgn_and_stops_at_start_code() {
+        let build_slice = || -> Vec<Qword> {
+            let mut bw = BitWriter::new();
+            // MB 0: MBAI=1 (`1`), MBTYPE_I quant+intra (`01`), DT=0 (`0`), QSC=6 (`00110`).
+            // Neutral white: Y=235 (+107), Cb=128 (0), Cr=128 (0).
+            bw.push_bits(0b1, 1);
+            bw.push_bits(0b01, 2);
+            bw.push_bits(0, 1);
+            bw.push_bits(6, 5);
+            for &(is_c, diff) in
+                &[(false, 107), (false, 0), (false, 0), (false, 0), (true, 0), (true, 0)]
+            {
+                bw.push_dc_diff(is_c, diff);
+                bw.push_bits(0b10, 2);
+            }
+            // MB 1: MBAI=1 (`1`), MBTYPE_I intra (`1`), DT=1 (`1`).
+            // Neutral black: Y=16 (-219 from 235), Cb=128 (0), Cr=128 (0).
+            bw.push_bits(0b1, 1);
+            bw.push_bits(0b1, 1);
+            bw.push_bits(1, 1);
+            for &(is_c, diff) in
+                &[(false, -219), (false, 0), (false, 0), (false, 0), (true, 0), (true, 0)]
+            {
+                bw.push_dc_diff(is_c, diff);
+                bw.push_bits(0b10, 2);
+            }
+            // Next slice start code (00 00 01 02): 23 zero bits + 1 + 0x02.
+            bw.push_bits(0x0000_0102, 32);
+            bw.into_qwords()
+        };
+
+        // 1) RGB32 (`OFM=0`), `SGN=0`, `DTD=1` (bit 24), initial `QSC=2`.
+        let mut ipu = Ipu::default();
+        let mut now = 0;
+        ipu.write32(reg::CMD, 0x1102_0000, now);
+        let out_q = run_dma_stream(&mut ipu, &build_slice(), 128, &mut now);
+        assert!(!ipu.is_busy());
+        assert_eq!(ipu.read32(reg::CTRL, now).0 & ctrl_bits::ECD, 0);
+        assert_ne!(ipu.read32(reg::CTRL, now).0 & ctrl_bits::SCD, 0);
+        assert_eq!(ipu.bdec_qsc, 6);
+        assert!(ipu.bdec_dt);
+        // Start code was not consumed.
+        assert_eq!(ipu.read64(reg::TOP, now).0, 0x0000_0102);
+
+        let rgb32 = qwords_to_bytes(&out_q);
+        assert_eq!(rgb32.len(), 2048);
+        assert_eq!(&rgb32[0..4], &[255, 255, 255, 0x80]);
+        assert_eq!(&rgb32[1024..1028], &[0, 0, 0, 0x80]);
+
+        // 2) RGB16 (`OFM=1`, bit 27) + `SGN=1` (bit 25) + `DTD=1` (bit 24).
+        let mut ipu2 = Ipu::default();
+        let mut now2 = 0;
+        ipu2.write32(reg::CMD, 0x1B02_0000, now2);
+        let out16_q = run_dma_stream(&mut ipu2, &build_slice(), 64, &mut now2);
+        assert!(!ipu2.is_busy());
+        assert_ne!(ipu2.read32(reg::CTRL, now2).0 & ctrl_bits::SCD, 0);
+        let rgb16 = qwords_to_bytes(&out16_q);
+        assert_eq!(rgb16.len(), 1024);
+        // MB0 (255 -> wrapping_sub(128) = 127 -> 5-bit 15 each -> 0x3DEF | alpha 0x8000 = 0xBDEF).
+        assert_eq!(u16::from_le_bytes([rgb16[0], rgb16[1]]), 0xBDEF);
+        // MB1 (0 -> wrapping_sub(128) = 128 -> 5-bit 16 each -> 0x4210 | alpha 0x8000 = 0xC210).
+        assert_eq!(u16::from_le_bytes([rgb16[512], rgb16[513]]), 0xC210);
+    }
+
+    #[test]
+    fn v1_savestate_loads_cleanly_into_v2_with_defaulted_mpeg_state() {
+        let mut src = Ipu {
+            at: 12_345,
+            cmd_result: 0x1234_5678,
+            ctrl: (0x0130_0000 & ctrl_bits::WRITABLE_MASK) | ctrl_bits::SCD,
+            bp: 19,
+            fp: 1,
+            internal_lo: [0xAABB_CCDD_EEFF_0011, 0],
+            internal_hi: [0x1122_3344_5566_7788, 0],
+            has_run_cmd: true,
+            active_cmd: ActiveCmd::Fdec,
+            active_opt: 0x0000_0008,
+            skip_bits_left: 8,
+            event_at: 12_400,
+            th0: 0x15,
+            th1: 0x90,
+            ..Default::default()
+        };
+        src.iq_intra[0] = 42;
+        src.vq_clut[3] = 0x7C00;
+
+        let mut save = StateIo::save();
+        save.section(SECTION, 1, |io, _v| {
+            io.io(&mut src.at);
+            io.io(&mut src.cmd_result);
+            io.io(&mut src.ctrl);
+            io.io(&mut src.bp);
+            io.io(&mut src.fp);
+            io.io(&mut src.internal_lo);
+            io.io(&mut src.internal_hi);
+            io.io(&mut src.in_fifo);
+            io.io(&mut src.out_fifo);
+            io.io(&mut src.has_run_cmd);
+            io.io(&mut src.active_cmd);
+            io.io(&mut src.active_opt);
+            io.io(&mut src.skip_bits_left);
+            io.io(&mut src.progress_bytes);
+            io.io(&mut src.mb_remaining);
+            io.io(&mut src.mb_out_pos);
+            io.io(&mut src.mb_out_len);
+            io.io(&mut src.event_at);
+            io.io(&mut src.irq_lines);
+            io.io(&mut src.iq_intra);
+            io.io(&mut src.iq_non_intra);
+            io.io(&mut src.vq_clut);
+            io.io(&mut src.th0);
+            io.io(&mut src.th1);
+            io.io(&mut src.mb_in);
+            io.io(&mut src.mb_out);
+        });
+        assert_eq!(save.failed(), None);
+
+        let mut dst = Ipu {
+            dc_pred: [999, -50, 42],
+            bdec_phase: 4,
+            bdec_cbp: 0x2A,
+            bdec_block_idx: 3,
+            bdec_coeff_idx: 17,
+            bdec_qsc: 12,
+            bdec_dt: true,
+            bdec_mbi: true,
+            idec_has_quant: true,
+            waiting_for_input: true,
+            bdec_coeffs: [7; 64],
+            ..Default::default()
+        };
+        let mut load = StateIo::load(save.into_bytes());
+        dst.state_section(&mut load);
+        assert_eq!(load.failed(), None);
+        assert_eq!(dst.at, 12_345);
+        assert_eq!(dst.cmd_result, 0x1234_5678);
+        assert_eq!(dst.bp, 19);
+        assert_eq!(dst.fp, 1);
+        assert_eq!(dst.iq_intra[0], 42);
+        assert_eq!(dst.vq_clut[3], 0x7C00);
+        assert_eq!((dst.th0, dst.th1), (0x15, 0x90));
+        // All v2 MPEG fields are reset to clean defaults.
+        assert_eq!(dst.dc_pred, [128; 3]);
+        assert_eq!(dst.bdec_phase, 0);
+        assert_eq!(dst.bdec_cbp, 0);
+        assert_eq!(dst.bdec_block_idx, 0);
+        assert_eq!(dst.bdec_coeff_idx, 0);
+        assert_eq!(dst.bdec_qsc, 0);
+        assert!(!dst.bdec_dt);
+        assert!(!dst.bdec_mbi);
+        assert!(!dst.idec_has_quant);
+        assert!(!dst.waiting_for_input);
+        assert_eq!(dst.bdec_coeffs, [0; 64]);
     }
 }

@@ -131,7 +131,7 @@ each crate pins the section's layout (`the_saved_layout_of_..._is_pinned`).
 | 5 | `VIF ` | 1 | `ps2-vif` | VIF0 and VIF1 registers, FIFOs, command/UNPACK state, PATH3 mask, signals, IRQs and action queues |
 | 6 | `GIF ` | 1 | `ps2-gif` | its time, registers, arbiter, PATH3 mask/DMA flags, GIFtag parser state, internal `Q` and 16-quadword PATH3 FIFO |
 | 7 | `GS  ` | 1 | `ps2-gs` | its time, 4 MB VRAM, 19 privileged registers, video timing, IRQs, general/context/transfer registers, CLUT cache and vertex queue |
-| 8 | `IPU ` | 1 | `ps2-ipu` | its time, control/BP registers, internal and input/output FIFOs, active command state, `IQ`/`VQ` tables, thresholds and macroblock buffers |
+| 8 | `IPU ` | 2 | `ps2-ipu` | its time, control/BP registers, internal and input/output FIFOs, active command state, `IQ`/`VQ` tables, thresholds, macroblock buffers, and MPEG DC predictors / streaming `BDEC`/`IDEC` state (version 1 states remain readable with default MPEG state) |
 | 9 | `SIF ` | 1 | `ps2-sif` | its time, six mailbox/control registers and three fixed-capacity word FIFOs (`sif0`, `sif1`, `sif2`) |
 | 10 | `IOP ` | 1 | `ps2-iop` | its EE/IOP cycles, PS1/PAL flags, `forge-r3000` CPU core, 2 MB RAM, INTC, 13 DMA channels/control registers and six timers |
 | 11 | `SPU2` | 1 | `ps2-spu2` | its time, 2 MB sound memory, both cores' registers/AutoDMA state, global volumes, sample counter, IRQs and sample ring buffer |
