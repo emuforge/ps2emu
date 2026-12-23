@@ -380,6 +380,26 @@ state_struct!(Vif {
     actions_len,
 });
 
+/// Quadwords that VIF1 reads from a full FIFO before it is filled again.
+pub const FULL_FIFO_QWORDS: usize = 8;
+/// EE cycles that this takes, at one word a cycle.
+pub const FULL_FIFO_CYCLES: Cycle = FULL_FIFO_QWORDS as Cycle * 4;
+/// The most that [`Vif::run_full_fifo`] runs at once when it has to rearrange words.
+const MIXED_RUNS: usize = 8;
+/// The most that the current quadword and a full FIFO hold.
+const FIRST_BYTES: usize = 12 + VIF1_FIFO_QWORDS * 16;
+
+/// Words of one vector in the `UNPACK` formats whose vectors are whole words, else 0.
+const fn words_per_vector(fmt_nibble: u8) -> usize {
+    match fmt_nibble {
+        0xC => 4,
+        0x8 => 3,
+        0x4 | 0xD => 2,
+        0x0 | 0xE => 1,
+        _ => 0,
+    }
+}
+
 /// Sink receiving non-VU-memory side effects from [`Vif::catch_up_direct_streaming`].
 pub trait VifDirectSink {
     /// Processes a contiguous slice of `DIRECT`/`DIRECTHL` PATH2 quadwords,
@@ -2220,6 +2240,170 @@ impl Vif {
             }
         }
         code_written
+    }
+
+    /// How many times in a row [`Self::run_full_fifo`] can run, or 0 when it cannot.
+    ///
+    /// It needs an unmasked `UNPACK` in `MODE` 0 that goes on longer than that, a full
+    /// FIFO, and a format whose vectors are whole words, so that it reads a word in
+    /// each cycle.
+    #[inline]
+    #[must_use]
+    pub fn full_fifo_runs(&self) -> usize {
+        let u = &self.unpack;
+        if self.phase != CmdPhase::Unpack || usize::from(self.fifo_len) != VIF1_FIFO_QWORDS {
+            return 0;
+        }
+        let words = words_per_vector(u.fmt_nibble);
+        if words == 0
+            || u.masked
+            || (self.mode & 3) != 0
+            || u.wl == 0
+            || u.wl > u.cl
+            || self.cur_qw_rem > 3
+            || u.word_rem != 0
+            || self.actions_len != 0
+            || (self.stat & stat::STALL_MASK) != 0
+            || self.is_reverse_fdr()
+        {
+            return 0;
+        }
+        let whole = usize::from(u.remaining_outputs).saturating_sub(1) * words;
+        let runs = whole.saturating_sub(usize::from(u.buf_len / 4)) / (FULL_FIFO_QWORDS * 4);
+        if self.copies_quadwords() { runs } else { runs.min(MIXED_RUNS) }
+    }
+
+    /// Whether the `UNPACK` copies quadwords to one address after the other.
+    #[inline]
+    const fn copies_quadwords(&self) -> bool {
+        self.unpack.fmt_nibble == 0xC
+            && self.unpack.wl == self.unpack.cl
+            && self.unpack.buf_len == 0
+    }
+
+    /// Runs `runs` stretches of [`FULL_FIFO_CYCLES`], each of which reads
+    /// [`FULL_FIFO_QWORDS`] and has the FIFO filled up before the next one. `more` is
+    /// what fills it: as many quadwords for each stretch after the first.
+    ///
+    /// The result is that of [`Self::push_bytes_fast`] and
+    /// [`Self::catch_up_direct_streaming`] in turn, when [`Self::full_fifo_runs`]
+    /// allows as many runs and `vu_data` holds 16 KB.
+    pub fn run_full_fifo(&mut self, runs: usize, more: &[u8], vu_data: &mut [u8]) {
+        debug_assert!(runs > 0 && runs <= self.full_fifo_runs());
+        debug_assert_eq!(more.len(), (runs - 1) * FULL_FIFO_QWORDS * 16);
+        let qwords = runs * FULL_FIFO_QWORDS;
+        let head = usize::from(self.fifo_head);
+        let rem = usize::from(self.cur_qw_rem);
+
+        // What is read first: the rest of the current quadword, then the FIFO.
+        let mut src = [0u8; FIRST_BYTES + (MIXED_RUNS - 1) * FULL_FIFO_QWORDS * 16];
+        let mut first = 0;
+        let fifo = (0..VIF1_FIFO_QWORDS).map(|i| &self.fifo[(head + i) % VIF1_FIFO_QWORDS]);
+        for w in self.cur_qw[4 - rem..].iter().chain(fifo.flatten()) {
+            src[first..first + 4].copy_from_slice(&w.to_le_bytes());
+            first += 4;
+        }
+
+        let (vu_qws, _) = vu_data.as_chunks_mut::<16>();
+        if self.copies_quadwords() {
+            let u = &mut self.unpack;
+            let mut at = usize::from(u.addr_qwords) * 16;
+            let from_first = first.min(qwords * 16);
+            let flat = vu_qws.as_flattened_mut();
+            for mut part in [&src[..from_first], &more[..qwords * 16 - from_first]] {
+                while !part.is_empty() {
+                    let n = part.len().min(flat.len() - at);
+                    flat[at..at + n].copy_from_slice(&part[..n]);
+                    at = (at + n) % flat.len();
+                    part = &part[n..];
+                }
+            }
+            u.addr_qwords = ((usize::from(u.addr_qwords) + qwords) & 0x03FF) as u16;
+            u.cycle_idx = ((usize::from(u.cycle_idx) + qwords) % usize::from(u.wl)) as u8;
+            u.remaining_outputs -= qwords as u16;
+            u.remaining_words = u.remaining_words.saturating_sub(qwords as u16 * 4);
+        } else {
+            src[first..first + more.len()].copy_from_slice(more);
+            self.unpack_words(src[..qwords * 16].as_chunks::<4>().0, vu_qws);
+        }
+        self.num = u32::from(self.unpack.remaining_outputs);
+
+        // The FIFO as the last fill left it, less what was read since.
+        let more = more.as_chunks::<16>().0;
+        let old = more.len().saturating_sub(VIF1_FIFO_QWORDS);
+        for (i, qw) in more.iter().enumerate().skip(old) {
+            self.fifo[(head + i) % VIF1_FIFO_QWORDS] = qword_to_words(u128::from_le_bytes(*qw));
+        }
+        self.fifo_head = ((head + qwords) % VIF1_FIFO_QWORDS) as u8;
+        self.fifo_len = (VIF1_FIFO_QWORDS - FULL_FIFO_QWORDS) as u8;
+        if rem > 0 {
+            self.cur_qw = self.fifo[(head + qwords - 1) % VIF1_FIFO_QWORDS];
+        }
+        self.at += runs as u64 * FULL_FIFO_CYCLES;
+    }
+
+    /// Unpacks `src` in a format of [`words_per_vector`], without a mask and in `MODE`
+    /// 0. A vector may have begun before it and may go on after it.
+    fn unpack_words(&mut self, src: &[[u8; 4]], vu_qws: &mut [[u8; 16]]) {
+        fn put(u: &mut UnpackState, vu_qws: &mut [[u8; 16]], v: [u32; 4]) {
+            let len = vu_qws.len();
+            vu_qws[usize::from(u.addr_qwords) % len] = words_to_qword(v).to_le_bytes();
+            u.cycle_idx += 1;
+            u.addr_qwords += 1;
+            if u.cycle_idx >= u.wl {
+                u.cycle_idx = 0;
+                u.addr_qwords += u16::from(u.cl - u.wl);
+            }
+            u.addr_qwords &= 0x03FF;
+        }
+        #[inline(always)]
+        fn all<const N: usize>(
+            u: &mut UnpackState,
+            vu_qws: &mut [[u8; 16]],
+            src: &[[u8; 4]],
+            vector: impl Fn([u32; N]) -> [u32; 4],
+        ) {
+            for words in src.as_chunks::<N>().0 {
+                put(u, vu_qws, vector(words.map(u32::from_le_bytes)));
+            }
+        }
+
+        let words = words_per_vector(self.unpack.fmt_nibble);
+        let begun = usize::from(self.unpack.buf_len / 4);
+        let lead = if begun > 0 { words - begun } else { 0 };
+        let vectors = (src.len() - lead) / words;
+        let (before, rest) = src.split_at(lead);
+        let (whole, after) = rest.split_at(vectors * words);
+        self.step_words(before, vu_qws);
+        let u = &mut self.unpack;
+        let unsigned = u.unsigned;
+        let half = |v: u32| if unsigned { v & 0xFFFF } else { v as u16 as i16 as u32 };
+        let byte = |v: u32| if unsigned { v & 0xFF } else { v as u8 as i8 as u32 };
+        match u.fmt_nibble {
+            0x0 => all(u, vu_qws, whole, |[x]| [x; 4]),
+            0x4 => all(u, vu_qws, whole, |[x, y]| [x, y, x, y]),
+            0x8 => all(u, vu_qws, whole, |[x, y, z]| [x, y, z, 0]),
+            0xC => all(u, vu_qws, whole, |v: [u32; 4]| v),
+            0xD => {
+                all(u, vu_qws, whole, |[a, b]| [half(a), half(a >> 16), half(b), half(b >> 16)]);
+            }
+            _ => all(u, vu_qws, whole, |[a]| [byte(a), byte(a >> 8), byte(a >> 16), byte(a >> 24)]),
+        }
+        u.remaining_outputs -= vectors as u16;
+        u.remaining_words = u.remaining_words.saturating_sub(whole.len() as u16);
+        self.step_words(after, vu_qws);
+    }
+
+    /// Unpacks a few words one after the other.
+    fn step_words(&mut self, words: &[[u8; 4]], vu_qws: &mut [[u8; 16]]) {
+        for &w in words {
+            let word = Some(u32::from_le_bytes(w));
+            let step = self.unpack.step(|| word, 0, self.mask, &mut self.row, self.col);
+            if let UnpackStep::Emit { qword_addr, value, .. } = step {
+                let len = vu_qws.len();
+                vu_qws[usize::from(qword_addr) % len] = words_to_qword(value).to_le_bytes();
+            }
+        }
     }
 
     /// Fast inner loop for contiguous/skipping `UNPACK` formats (any `MODE`

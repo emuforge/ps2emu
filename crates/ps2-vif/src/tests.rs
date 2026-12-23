@@ -1,6 +1,7 @@
 //! Unit tests for `ps2-vif`, each citing its ps2tek (`1c91660`) section.
 
 use forge_state::StateIo;
+use ps2_types::Cycle;
 use ps2_types::bus::Device;
 use ps2_types::dma::{Direction, DmaPeer};
 use ps2_types::irq::EeIrq;
@@ -11,7 +12,10 @@ use crate::regs::{
     REG_MARK, REG_MASK, REG_MODE, REG_NUM, REG_OFST, REG_R0, REG_R1, REG_R2, REG_R3, REG_STAT,
     REG_TOP, REG_TOPS, err, fbrst, stat,
 };
-use crate::{CmdPhase, VIF0_FIFO_QWORDS, VIF1_FIFO_QWORDS, Vif, VifAction, VifUnit, Vifs};
+use crate::{
+    CmdPhase, FULL_FIFO_CYCLES, FULL_FIFO_QWORDS, VIF0_FIFO_QWORDS, VIF1_FIFO_QWORDS, Vif,
+    VifAction, VifDirectSink, VifUnit, Vifs,
+};
 
 fn cmd(op: u8, num: u8, imm: u16) -> u32 {
     (u32::from(op) << 24) | (u32::from(num) << 16) | u32::from(imm)
@@ -1914,4 +1918,74 @@ fn bulk_unpack_direct_quadword_batched_v4_32_v3_32_v2_32_s32_v2_16_v3_16_match_s
 
     assert_eq!(fast_vu, ref_vu);
     assert_eq!(fast_vif.read32(REG_STAT, fnow).0, ref_vif.read32(REG_STAT, now).0);
+}
+
+/// [`Vif::run_full_fifo`] against filling the FIFO and catching up, stretch by stretch.
+#[test]
+fn full_fifo_runs_match_filling_the_fifo_step_by_step() {
+    struct NoSink;
+    impl VifDirectSink for NoSink {
+        fn on_path2_words(&mut self, _: &[[u32; 4]], _: Cycle) -> usize {
+            unreachable!("only UNPACK runs")
+        }
+        fn on_action(&mut self, _: VifAction, _: u8, _: Cycle) -> bool {
+            unreachable!("only UNPACK runs")
+        }
+    }
+    let stream: Vec<u8> = (0..400u32 * 4)
+        .flat_map(|i| (i.wrapping_mul(0x9E37_79B9) ^ (i >> 3)).to_le_bytes())
+        .collect();
+    let mut compared = 0;
+    for fmt in [0x0u32, 0x4, 0x8, 0xC, 0xD, 0xE] {
+        for (cl, wl) in [(1, 1), (4, 4), (4, 1), (3, 2)] {
+            // NOPs move the data within its quadword, and STCYCL takes a word too.
+            for nops in 0..4 {
+                for unsigned in [0u32, 1 << 14] {
+                    let mut vif = Vif::new(VifUnit::Vif1);
+                    let unpack = ((0x60 | fmt) << 24) | unsigned | 1000;
+                    let mut head = vec![0u32; nops];
+                    head.extend([0x0100_0000 | (wl << 8) | cl, unpack]);
+                    let mut input: Vec<u8> = head.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    input.extend_from_slice(&stream);
+                    input.truncate(input.len() & !15);
+                    let mut data = vec![0xAAu8; 0x4000];
+                    let mut at = vif.push_bytes_fast(&input) * 16;
+                    // Lengths that leave V3-32 in the middle of a vector at first.
+                    vif.catch_up_direct_streaming(23, &mut data, &mut [], &mut NoSink);
+                    at += vif.push_bytes_fast(&input[at..]) * 16;
+                    let most = vif.full_fifo_runs();
+                    for runs in 1..=most {
+                        let (mut fast, mut fast_data) = (vif.clone(), data.clone());
+                        let more = (runs - 1) * FULL_FIFO_QWORDS * 16;
+                        fast.run_full_fifo(runs, &input[at..at + more], &mut fast_data);
+                        let (mut slow, mut slow_data, mut from) = (vif.clone(), data.clone(), at);
+                        for run in 0..runs {
+                            if run > 0 {
+                                from += slow.push_bytes_fast(&input[from..]) * 16;
+                            }
+                            let to = slow.at + FULL_FIFO_CYCLES;
+                            slow.catch_up_direct_streaming(
+                                to,
+                                &mut slow_data,
+                                &mut [],
+                                &mut NoSink,
+                            );
+                        }
+                        // Bytes past `buf_len` and the last word are leftovers.
+                        for v in [&mut fast, &mut slow] {
+                            let len = usize::from(v.unpack.buf_len);
+                            v.unpack.buf[len..].fill(0);
+                            v.unpack.word_bytes = [0; 4];
+                        }
+                        let what = format!("{fmt:X} cl {cl} wl {wl} nops {nops} runs {runs}");
+                        assert_eq!(from, at + more, "{what}");
+                        assert!(fast_data == slow_data, "{what}: VU memory");
+                        assert_eq!(fast, slow, "{what}");
+                        compared += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 500, "{compared}");
 }
