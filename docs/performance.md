@@ -163,11 +163,10 @@ Additional verified optimization rounds targeting real-time 60 fps 3D gameplay (
       `[[u8; 16]; 1024]` fast path for 16 KB VU1 memory, added quadword-batched `V4_16` (2x) and
       `V4_8` (4x) loops, early-exited `catch_up_direct` on empty UNPACK FIFO, and added
       `Vif::transfer_tag_upper_fast` for pre-synced callers.
-    - Preserved `cached_ch` in `dmac::advance` across data, TTE, and source-tag steps whenever
-      `ch != EeChannel::SprFrom` and `D_PCR` did not change (and on `wait_for_dreq` wakeup), and
+    - `dmac::advance` stays on one channel across data, TTE, and source-tag steps until its turn on
+      the bus is over (without an end when no other channel can run), and
       narrowed VU1 `FBRST`/`start` checks in `BusView::exec_cop2` to `CTC2` registers 28 and 31.
-    - Preserves identical output because DMAC priority cannot change without `D_PCR` or MFIFO
-      wakeup, and all 16 KB VU1 unpack paths and `transfer_tag_upper_fast` are verified against
+    - Preserves identical output because all 16 KB VU1 unpack paths and `transfer_tag_upper_fast` are verified against
       stepped `catch_up` / `transfer_tag_upper` in `ps2-vif` unit tests.
 15. **2-way static branch chaining, hoisted block guards, fast code bitmap, and inline `VFTOI`
     (`ae601e9`; `ps2-ee-jit`, `ps2-vu-jit`, `ps2-vu`):**
