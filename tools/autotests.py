@@ -33,7 +33,6 @@ EFU = "last places of the EFU's results"
 # For each mode, the programs that differ: how many lines, and why.
 KNOWN = {
     "compiled": {
-        "vu/games/triace.elf": (1, "last place of an FMAC sum, which the recompiler rounds as IEEE does"),
         "vu/lower/efu.elf": (10, EFU),
     },
     "interpreted": {
