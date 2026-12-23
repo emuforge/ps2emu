@@ -32,6 +32,10 @@ const EPOCH: Cycle = 8192;
 const LAG: usize = 4;
 /// How many it may be behind while the EE neither asks nor can be interrupted.
 const FAR_LAG: usize = 64;
+/// How many batches the EE keeps back while the worker sleeps, so that one wake-up
+/// serves them all. Only the host's time depends on it. It is less than [`LAG`], so
+/// that the worker has begun before the EE needs the first answer.
+const HOLD: usize = 3;
 /// Quadwords that may wait in front of VIF1, and of PATH3, before the DMAC stalls.
 const CREDIT: u64 = 65536;
 /// Two reads of `CSR` within so many cycles wait for something in it.
@@ -94,27 +98,43 @@ struct Item {
 #[derive(Clone, Debug, Default)]
 struct Queue {
     items: VecDeque<Item>,
-    data: Vec<u8>,
+    /// The data of the batches they came in. An item is never in two of them.
+    blocks: VecDeque<Vec<u8>>,
+    /// How much of the first block is taken. There is always some left.
     head: usize,
     taken: u64,
+    /// Empty blocks for later batches.
+    free: Vec<Vec<u8>>,
 }
 
 impl Queue {
     fn append(&mut self, half: &mut Half) {
-        if self.head == self.data.len() {
-            self.data.clear();
-            self.head = 0;
-        } else if self.head > 1 << 20 {
-            self.data.drain(..self.head);
-            self.head = 0;
-        }
         self.items.extend(half.items.drain(..));
-        self.data.append(&mut half.data);
+        if !half.data.is_empty() {
+            let empty = self.free.pop().unwrap_or_default();
+            self.blocks.push_back(std::mem::replace(&mut half.data, empty));
+        }
+    }
+
+    /// What is left of the first block.
+    fn bytes(&self) -> &[u8] {
+        self.blocks.front().map_or(&[], |b| &b[self.head..])
+    }
+
+    fn skip(&mut self, bytes: usize) {
+        self.head += bytes;
+        if self.blocks.front().is_some_and(|b| b.len() == self.head) {
+            self.head = 0;
+            if let Some(mut b) = self.blocks.pop_front() {
+                b.clear();
+                self.free.push(b);
+            }
+        }
     }
 
     /// Counts `n` quadwords of the first item as taken.
     fn take(&mut self, n: usize) {
-        self.head += n * 16;
+        self.skip(n * 16);
         self.taken += n as u64;
         if let Some(Item { kind: Kind::Data(left), .. }) = self.items.front_mut() {
             *left -= n as u32;
@@ -133,7 +153,7 @@ impl Queue {
             match it.kind {
                 Kind::Data(n) => {
                     self.taken += u64::from(n);
-                    self.head += n as usize * 16;
+                    self.skip(n as usize * 16);
                 }
                 Kind::Tag(_) => self.taken += 1,
                 Kind::End => {}
@@ -301,8 +321,7 @@ impl Pipe {
                     self.gif_in.items.pop_front();
                 }
                 Kind::Data(n) => {
-                    let from = self.gif_in.head;
-                    let bytes = &self.gif_in.data[from..from + n as usize * 16];
+                    let bytes = &self.gif_in.bytes()[..n as usize * 16];
                     let mut took = self.gif.transfer_bytes_path3_direct(bytes, &mut self.gs, cur);
                     if took == 0 && !self.gif.dir_gs_to_ee {
                         for qw in bytes.as_chunks::<16>().0 {
@@ -353,9 +372,7 @@ impl Pipe {
                     if self.vif.is_reverse_fdr() {
                         break;
                     }
-                    let from = self.vif_in.head;
-                    let took =
-                        self.vif.push_bytes_fast(&self.vif_in.data[from..from + n as usize * 16]);
+                    let took = self.vif.push_bytes_fast(&self.vif_in.bytes()[..n as usize * 16]);
                     if took == 0 {
                         break;
                     }
@@ -369,6 +386,67 @@ impl Pipe {
             any = true;
         }
         any
+    }
+
+    /// Runs an `UNPACK` that keeps the FIFO full over several of [`Self::run_to`]'s
+    /// steps at once, and returns the time it has reached. It stops where one of the
+    /// steps would do more than refill the FIFO.
+    fn long_unpack(&mut self, cur: Cycle, to: Cycle, runs: usize) -> Cycle {
+        const STEP: Cycle = ps2_vif::FULL_FIFO_CYCLES;
+        const FILL: usize = ps2_vif::FULL_FIFO_QWORDS;
+        let mut runs = runs.min(((to - cur) / STEP) as usize);
+        if self.vu_busy() {
+            // The step that reaches this time also runs VU1.
+            let due = (self.vu.at + VU_SLICE).saturating_sub(cur).div_ceil(STEP).max(1);
+            runs = runs.min(due as usize);
+        }
+        if runs < 2 || self.vif.at != cur || self.vu.data.len() != 0x4000 {
+            return cur;
+        }
+        // The steps fill the FIFO at `cur + STEP`, `cur + 2 * STEP` and so on, with `FILL`
+        // quadwords each. What they use has to have arrived, and must not end there, as
+        // a tag or the end of the transfer could follow.
+        let mut have = 0;
+        for it in &self.vif_in.items {
+            let Kind::Data(n) = it.kind else { break };
+            if it.at > cur + (have / FILL as u64 + 1) * STEP
+                || (self.gif_in.taken < it.after && !self.gif.arbiter.path3_masked)
+            {
+                break;
+            }
+            have += u64::from(n);
+            if have > (runs * FILL) as u64 {
+                break;
+            }
+        }
+        have = have.min(self.vif_in.bytes().len() as u64 / 16);
+        runs = runs.min(have.saturating_sub(1) as usize / FILL + 1);
+        if runs < 2 {
+            return cur;
+        }
+        let fills = runs as u64 - 1;
+        // PATH3 has to stay as it is.
+        if self.gif.fifo_len > 0 && !self.gif.dir_gs_to_ee {
+            return cur;
+        }
+        if let Some(it) = self.gif_in.items.front() {
+            let held = self.vif_in.taken + fills * (FILL as u64) < it.after
+                && self.gif.arbiter.active() != Some(GifPath::Path3);
+            if it.at <= cur + fills * STEP && !held {
+                return cur;
+            }
+        }
+        let more = &self.vif_in.bytes()[..fills as usize * FILL * 16];
+        self.vif.run_full_fifo(runs, more, &mut self.vu.data);
+        let mut left = fills as usize * FILL;
+        while left > 0
+            && let Some(&Item { kind: Kind::Data(n), .. }) = self.vif_in.items.front()
+        {
+            let n = left.min(n as usize);
+            self.vif_in.take(n);
+            left -= n;
+        }
+        cur + runs as u64 * STEP
     }
 
     /// The next time after `cur` at which something arrives, or `to`.
@@ -394,6 +472,15 @@ impl Pipe {
             force = false;
             refresh_single_vif_signals(&mut self.vif, &self.vu, &self.gif);
             if self.vif.can_step() {
+                let runs = self.vif.full_fifo_runs();
+                let reached = if runs > 1 { self.long_unpack(cur, to, runs) } else { cur };
+                if reached > cur {
+                    cur = reached;
+                    if self.vu.at + VU_SLICE <= cur {
+                        self.vu_to(cur);
+                    }
+                    continue;
+                }
                 // The FIFO is refilled at one quadword per bus cycle.
                 let step = (cur + (u64::from(self.vif.fifo_len) * 2).clamp(8, 32)).min(to);
                 catch_up_vif_to_presynced(
@@ -678,6 +765,8 @@ pub(crate) struct Link {
     batch: Batch,
     spare: Vec<Batch>,
     in_flight: usize,
+    /// The newest of them, which the worker has not been given yet.
+    held: Vec<Batch>,
     /// Batches in a row that had nothing in them.
     quiet: usize,
     last_csr_read: Cycle,
@@ -849,9 +938,11 @@ impl Link {
                 items.push((it.at, (it.after, kind, value)));
             }
             io.io(&mut items);
-            q.data.drain(..q.head);
-            q.head = 0;
-            io.blob(&mut q.data);
+            let mut data = q.bytes().to_vec();
+            for block in q.blocks.iter().skip(1) {
+                data.extend_from_slice(block);
+            }
+            io.blob(&mut data);
             io.io(&mut q.taken);
             q.items = items
                 .iter()
@@ -870,8 +961,13 @@ impl Link {
                 .iter()
                 .map(|it| if let Kind::Data(n) = it.kind { u64::from(n) } else { 0 })
                 .sum();
-            if io.loading() && io.failed().is_none() && held * 16 != q.data.len() as u64 {
+            if io.loading() && io.failed().is_none() && held * 16 != data.len() as u64 {
                 io.fail("a DMA stream's items and data do not match");
+            }
+            q.head = 0;
+            q.blocks.clear();
+            if !data.is_empty() {
+                q.blocks.push_back(data);
             }
         }
         self.pipe = Some(pipe);
@@ -907,22 +1003,30 @@ impl Link {
         batch.ask = ask;
         self.stats.batches += 1;
         self.in_flight += 1;
-        if self.mode == GfxMode::Threaded
-            && let Some(tx) = self.worker.as_ref().and_then(|w| w.tx.as_ref())
-        {
-            let _ = tx.send(Msg::Run(batch));
+        if self.mode == GfxMode::Threaded && self.worker.is_some() {
+            self.held.push(batch);
         } else if let Some(pipe) = self.pipe.as_deref_mut() {
             self.answers.push_back(pipe.run(batch));
         }
     }
 
+    /// Gives the worker what is held.
+    fn hand_over(&mut self) {
+        if let Some(tx) = self.worker.as_ref().and_then(|w| w.tx.as_ref()) {
+            for batch in self.held.drain(..) {
+                let _ = tx.send(Msg::Run(batch));
+            }
+        }
+    }
+
     fn receive(&mut self, gs: &mut ps2_gs::Gs) -> Reply {
-        let mut r = if self.mode == GfxMode::Threaded
-            && let Some(w) = &self.worker
-        {
-            receive(&w.rx, &mut self.stats.waits).expect("the worker is alive")
-        } else {
-            self.answers.pop_front().expect("one answer for each batch")
+        if self.answers.is_empty() && self.held.len() == self.in_flight {
+            self.hand_over();
+        }
+        let mut r = match (self.answers.pop_front(), &self.worker) {
+            (Some(r), _) => r,
+            (None, Some(w)) => receive(&w.rx, &mut self.stats.waits).expect("the worker is alive"),
+            (None, None) => unreachable!("one answer for each batch"),
         };
         self.in_flight -= 1;
         self.dirty = self.dirty.saturating_sub(1);
@@ -974,6 +1078,14 @@ impl Link {
             self.quiet = 0;
         }
         self.submit(now, None);
+        if let Some(w) = &self.worker {
+            self.answers.extend(w.rx.try_iter());
+        }
+        // A batch costs the least when it does not have to wake the worker.
+        let asleep = self.answers.len() + self.held.len() == self.in_flight;
+        if !asleep || self.held.len() >= HOLD {
+            self.hand_over();
+        }
         while self.in_flight > lag {
             let _ = self.receive(gs);
         }
@@ -1014,6 +1126,7 @@ impl Link {
         self.stats.joins += 1;
         self.last_join = now;
         self.submit(now, ask);
+        self.hand_over();
         while self.in_flight > 1 {
             let _ = self.receive(gs);
         }
@@ -1235,7 +1348,7 @@ mod tests {
         let mut q = Queue::default();
         q.append(&mut half);
         q.clear(500);
-        assert_eq!((q.items.len(), q.taken, q.data[q.head]), (1, 2, 2));
+        assert_eq!((q.items.len(), q.taken, q.bytes()), (1, 2, &[2; 16][..]));
     }
 
     #[test]
@@ -1258,6 +1371,9 @@ mod tests {
         Link::push(&mut half, &[7; 48], 5, 2);
         half.items.push(Item { at: 9, after: 0, kind: Kind::Tag(3) });
         pipe.vif_in.append(&mut half);
+        pipe.vif_in.take(1);
+        Link::push(&mut half, &[8; 32], 12, 2);
+        pipe.vif_in.append(&mut half);
         link.pipe = Some(Box::new(pipe));
         link.vif_added = 4;
         let mut io = StateIo::save_into(Vec::new());
@@ -1267,6 +1383,54 @@ mod tests {
         back.state(&mut io);
         assert_eq!(io.failed(), None);
         let q = &back.pipe.as_ref().expect("a loaded pipe").vif_in;
-        assert_eq!((q.items.len(), q.data.len(), back.vif_added), (2, 48, 4));
+        assert_eq!((q.items.len(), q.taken, back.vif_added), (3, 1, 4));
+        assert_eq!(q.bytes(), [[7; 32], [8; 32]].concat());
+    }
+
+    /// A quadword in the FIFO of a paused GIF keeps [`Pipe::long_unpack`] from running
+    /// and changes nothing for VIF1.
+    #[test]
+    fn a_long_unpack_is_the_same_as_its_steps() {
+        let run = |single_steps: bool| {
+            let mut pipe = Pipe::default();
+            pipe.vif.unit = ps2_vif::VifUnit::Vif1;
+            pipe.vu = ps2_vu::Vu::new(ps2_vu::Unit::Vu1);
+            assert_eq!(pipe.vu.data.len(), 0x4000);
+            if single_steps {
+                pipe.write::<4>(0x1000_3000, &widen(8u32.to_le_bytes()), 0);
+                assert!(pipe.gif.is_paused() && pipe.gif.push_path3_fifo(0));
+            }
+            let mut half = Half::default();
+            // STCYCL 1, 1, then V4-32 to address 0 with 256 vectors, and once more.
+            for (block, late) in [(0u32, 0), (1, 700)] {
+                let mut data: Vec<u8> = [0u32, 0, 0x0100_0101, 0x6C00_0000]
+                    .iter()
+                    .chain(&(0..1024).map(|i| i * 7 + block).collect::<Vec<u32>>())
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect();
+                let rest = data.split_off(100 * 16);
+                Link::push(&mut half, &data, 10 + late, 0);
+                // The rest arrives when the FIFO has long run dry.
+                Link::push(&mut half, &rest, 900 + late, 0);
+                half.items.push(Item { at: 1500 + late, after: 0, kind: Kind::End });
+                pipe.vif_in.append(&mut half);
+            }
+            let mut seen = Vec::new();
+            for to in (0..=4096).step_by(512).skip(1) {
+                pipe.run_to(to);
+                let left = (pipe.vif_in.taken, pipe.vif_in.items.len());
+                let mut vif = pipe.vif.clone();
+                vif.signals = ps2_vif::VifSignals::default();
+                seen.push((left, vif, pipe.vu.data.clone()));
+            }
+            seen
+        };
+        let steps = run(true);
+        assert!(steps[7].1.phase == ps2_vif::CmdPhase::Idle && steps[7].0.1 == 0);
+        for (i, (long, step)) in run(false).iter().zip(&steps).enumerate() {
+            assert_eq!(long.0, step.0, "batch {i}");
+            assert_eq!(long.1, step.1, "batch {i}");
+            assert!(long.2 == step.2, "batch {i}: VU memory");
+        }
     }
 }
