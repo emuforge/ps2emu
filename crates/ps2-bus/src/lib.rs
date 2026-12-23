@@ -47,6 +47,7 @@ use std::sync::Arc;
 use forge_state::{StateIo, state_struct};
 use ps2_types::Cycle;
 use ps2_types::bus::{Cost, Device, EeBus};
+use ps2_types::clock::Domain;
 use ps2_types::dma::EeChannel;
 use ps2_types::irq::{EeIrq, Lines};
 use ps2_types::map::{self, IoBlock, Region};
@@ -83,6 +84,10 @@ pub const KPUTCHAR_CAP: usize = 4096;
 /// cycles for an uncached main RAM access. Exact uncached RAM and I/O access
 /// wait costs await timing tests (`ps2-ee` models cache-miss fills separately).
 const ACCESS_COST: Cost = 0;
+
+/// The mask of channels that can run when only `SPR_FROM` or `SPR_TO` can.
+const SPR_FROM_ONLY: u16 = 1 << EeChannel::SprFrom as u16;
+const SPR_TO_ONLY: u16 = 1 << EeChannel::SprTo as u16;
 
 /// Non-serialized 4 KB page dirty bitmap for EE DMA writes into 32 MB main RAM
 /// (8,192 pages = 128 x `u64` words), used by `ps2-ee-jit` for O(1) DMA SMC
@@ -936,6 +941,32 @@ impl Bus {
         self.update_int0_edge(was_raw, self.at);
     }
 
+    /// Whether an access at `now` to the scratchpad's quadword at `offset` does the same
+    /// whether the bus is caught up first or later.
+    ///
+    /// It does while one scratchpad channel is the only one that can run and its block
+    /// goes on past `now`. All that happens until then is a copy of one quadword per bus
+    /// cycle from `SADR` on, so only that stretch of the scratchpad is in use.
+    #[inline]
+    #[must_use]
+    pub fn scratchpad_dma_can_wait(&self, offset: u32, now: Cycle) -> bool {
+        let ch = match self.dma_runnable_mask.0 {
+            SPR_FROM_ONLY if self.dmac.mfifo_drain().is_none() => EeChannel::SprFrom,
+            SPR_TO_ONLY => EeChannel::SprTo,
+            _ => return false,
+        };
+        let state = &self.channels[ch as usize];
+        let quadwords = Domain::BUS.own_at(now).saturating_sub(Domain::BUS.own_at(self.at));
+        let ahead = (offset >> 4).wrapping_sub(state.sadr >> 4) & (map::SCRATCHPAD_LEN / 16 - 1);
+        let int0_rises = self.int0_assert_at > self.at && self.int0_assert_at <= now;
+        u64::from(state.qwc) > quadwords
+            && u64::from(ahead) >= quadwords
+            && !state.tte_pending
+            && now < self.timer_cache.min_next
+            && self.raised == 0
+            && !int0_rises
+    }
+
     /// Returns the scratchpad slice after catching up any runnable DMA to `now`.
     pub fn scratchpad_with_peers<P: DmaPeers + ?Sized>(
         &mut self,
@@ -1370,6 +1401,14 @@ impl Device for Bus {
 impl EeBus for Bus {
     fn scratchpad(&mut self, now: Cycle) -> &mut [u8] {
         self.scratchpad_with_peers(now, &mut NoPeers)
+    }
+
+    #[inline]
+    fn scratchpad_at(&mut self, offset: u32, now: Cycle) -> &mut [u8] {
+        if self.scratchpad_dma_can_wait(offset, now) {
+            return &mut self.scratchpad;
+        }
+        self.scratchpad(now)
     }
 
     #[inline]

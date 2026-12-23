@@ -3114,6 +3114,14 @@ impl EeBus for BusView<'_> {
         }
     }
 
+    #[inline]
+    fn scratchpad_at(&mut self, offset: u32, now: Cycle) -> &mut [u8] {
+        if self.bus.scratchpad_dma_can_wait(offset, now) {
+            return &mut self.bus.scratchpad;
+        }
+        self.scratchpad(now)
+    }
+
     #[inline(always)]
     fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome {
         let rs = (word >> 21) & 0x1F;

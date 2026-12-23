@@ -1,8 +1,8 @@
 //! Scratchpad accesses while DMA uses the scratchpad.
 //!
 //! Compiled code reads and writes the scratchpad directly only while no DMA channel
-//! that uses it can run. Otherwise each access brings DMA up to its own cycle first,
-//! as in the interpreter, so what it sees does not depend on where blocks end.
+//! that uses it can run. Otherwise each access goes through the bus with its own cycle,
+//! so what it sees does not depend on where blocks end.
 
 use ps2_types::Cycle;
 use ps2_types::bus::EeBus;
@@ -16,17 +16,17 @@ pub(crate) fn direct_ptr<B: EeBus>(bus: &mut B) -> *mut u8 {
     }
 }
 
-/// Reads `N` bytes at `offset`, aligned to `N`, after bringing DMA up to `now`.
+/// Reads `N` bytes at `offset`, aligned to `N`, at `now`.
 pub(crate) fn read<const N: usize, B: EeBus>(bus: &mut B, offset: u32, now: Cycle) -> [u8; N] {
     let at = offset as usize & !(N - 1);
     let mut out = [0u8; N];
-    if let Some(bytes) = bus.scratchpad(now).get(at..at + N) {
+    if let Some(bytes) = bus.scratchpad_at(offset, now).get(at..at + N) {
         out.copy_from_slice(bytes);
     }
     out
 }
 
-/// Writes `bytes` at `offset`, aligned to `N`, after bringing DMA up to `now`.
+/// Writes `bytes` at `offset`, aligned to `N`, at `now`.
 pub(crate) fn write<const N: usize, B: EeBus>(
     bus: &mut B,
     offset: u32,
@@ -34,7 +34,7 @@ pub(crate) fn write<const N: usize, B: EeBus>(
     now: Cycle,
 ) {
     let at = offset as usize & !(N - 1);
-    if let Some(slot) = bus.scratchpad(now).get_mut(at..at + N) {
+    if let Some(slot) = bus.scratchpad_at(offset, now).get_mut(at..at + N) {
         slot.copy_from_slice(&bytes);
     }
 }

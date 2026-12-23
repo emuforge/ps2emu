@@ -68,6 +68,14 @@ pub trait EeBus: Device {
     /// done up to `now`.
     fn scratchpad(&mut self, now: Cycle) -> &mut [u8];
 
+    /// The scratchpad's bytes for an access at `now` within the quadword that holds
+    /// `offset`. DMA that cannot change what the access does may be left behind `now`,
+    /// so the other quadwords can be old.
+    #[inline]
+    fn scratchpad_at(&mut self, _offset: u32, now: Cycle) -> &mut [u8] {
+        self.scratchpad(now)
+    }
+
     /// Executes one EE COP2 instruction (`opcode == 0x12`) against VU0 in
     /// macro mode. Standalone bus implementations without VU0 default to a
     /// no-op completion.
