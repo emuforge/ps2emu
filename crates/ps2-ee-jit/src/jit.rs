@@ -282,6 +282,25 @@ const fn cop0_direct_field_offset(rd: u8) -> Option<i32> {
     }
 }
 
+/// Host C ABI integer argument registers (`System V` on Unix, `Win64` on Windows).
+#[cfg(unix)]
+const ABI_ARG0: Reg = Reg::Rdi;
+#[cfg(unix)]
+const ABI_ARG1: Reg = Reg::Rsi;
+#[cfg(unix)]
+const ABI_ARG2: Reg = Reg::Rdx;
+#[cfg(unix)]
+const ABI_ARG3: Reg = Reg::Rcx;
+
+#[cfg(windows)]
+const ABI_ARG0: Reg = Reg::Rcx;
+#[cfg(windows)]
+const ABI_ARG1: Reg = Reg::Rdx;
+#[cfg(windows)]
+const ABI_ARG2: Reg = Reg::R8;
+#[cfg(windows)]
+const ABI_ARG3: Reg = Reg::R9;
+
 /// Number of allocatable caller-saved host GPR slots for intra-block and
 /// self-loop write-back MIPS GPR register allocation (`R10`, `R11`, `R8`, `R9`).
 /// `R14` (`limit`) and `R15` (`dispatch_ptr`) stay dedicated across blocks so
@@ -294,12 +313,13 @@ const CALLER_SAVED_SLOT_MASK: u8 = 0b0000_1111;
 
 /// Write-back intra-block and self-loop MIPS GPR register allocator.
 ///
-/// Maps up to 6 hot 64-bit MIPS GPRs (`gpr[r].lo`) into host x86_64 registers
-/// `[R14, R15, R10, R11, R8, R9]`. Dirty registers are written back lazily only
-/// at block exits, off-path stubs, and helper calls; self-loops keep pinned
-/// registers resident across loop back-edges with zero per-iteration GPR memory
-/// traffic. Registers touched by 128-bit or partial-merge operations in the
-/// block are excluded so upper 64-bit `hi` halves stay 100% bit-exact.
+/// Maps up to 4 hot 64-bit MIPS GPRs (`gpr[r].lo`) into caller-saved host
+/// x86_64 registers `[R10, R11, R8, R9]` (`[R10, R11]` when a block uses `R8`/`R9`
+/// as scratch). Dirty registers are written back lazily only at block exits,
+/// off-path stubs, and helper calls; self-loops keep pinned registers resident
+/// across loop back-edges with zero per-iteration GPR memory traffic. Registers
+/// touched by 128-bit or partial-merge operations in the block are excluded so
+/// upper 64-bit `hi` halves stay 100% bit-exact.
 #[derive(Clone, Copy)]
 struct EeRegAlloc {
     num_slots: usize,
@@ -2524,8 +2544,8 @@ fn translate_fetch_ram(cop0: &Cop0, pc: u32) -> Option<u32> {
     (phys < RAM_LEN as u32).then_some(phys)
 }
 
-/// Emits the shared System V AMD64 entry, exit, and `exit_interp` trampolines
-/// into `code`.
+/// Emits the shared host-ABI (`System V` on Unix, `Win64` on Windows) entry,
+/// exit, and `exit_interp` trampolines into `code`.
 fn emit_trampolines(
     code: &mut CodeMemory,
     asm: &mut Asm,
@@ -2533,14 +2553,36 @@ fn emit_trampolines(
     // 1. Exit trampoline: save R13 -> ctx.cycles, restore host MXCSR & callee-saved regs, ret.
     asm.clear();
     asm.mov_mr64(Reg::Rbp, OFF_CYCLES, Reg::R13);
-    asm.ldmxcsr(Reg::Rsp, 0);
-    asm.add_ri64(Reg::Rsp, 8);
-    asm.pop(Reg::R15);
-    asm.pop(Reg::R14);
-    asm.pop(Reg::R13);
-    asm.pop(Reg::R12);
-    asm.pop(Reg::Rbp);
-    asm.pop(Reg::Rbx);
+    #[cfg(unix)]
+    {
+        asm.ldmxcsr(Reg::Rsp, 0);
+        asm.add_ri64(Reg::Rsp, 8);
+        asm.pop(Reg::R15);
+        asm.pop(Reg::R14);
+        asm.pop(Reg::R13);
+        asm.pop(Reg::R12);
+        asm.pop(Reg::Rbp);
+        asm.pop(Reg::Rbx);
+    }
+    #[cfg(windows)]
+    {
+        // Stack frame (72 B, RSP 16B-aligned after 8 pushes + return addr):
+        //   [rsp +  0..32]: 32-byte Win64 shadow space for C helper calls
+        //   [rsp + 32..64]: saved Win64 callee-saved XMM6, XMM7
+        //   [rsp + 64..72]: saved host MXCSR
+        asm.movups_xm(Xmm::Xmm6, Reg::Rsp, 32);
+        asm.movups_xm(Xmm::Xmm7, Reg::Rsp, 48);
+        asm.ldmxcsr(Reg::Rsp, 64);
+        asm.add_ri64(Reg::Rsp, 72);
+        asm.pop(Reg::R15);
+        asm.pop(Reg::R14);
+        asm.pop(Reg::R13);
+        asm.pop(Reg::R12);
+        asm.pop(Reg::Rsi);
+        asm.pop(Reg::Rdi);
+        asm.pop(Reg::Rbp);
+        asm.pop(Reg::Rbx);
+    }
     asm.ret();
     code.align(16);
     let exit_ptr = code.push(asm.finish()).ok_or("failed to allocate exit trampoline")?;
@@ -2557,28 +2599,44 @@ fn emit_trampolines(
     let exit_interp_ptr =
         code.push(asm.finish()).ok_or("failed to allocate exit_interp trampoline")?;
 
-    // 3. Entry trampoline: RDI = ctx, RSI = block_ptr.
+    // 3. Entry trampoline: ABI_ARG0 = ctx, ABI_ARG1 = block_ptr.
     asm.clear();
     asm.push(Reg::Rbx);
     asm.push(Reg::Rbp);
+    #[cfg(windows)]
+    {
+        asm.push(Reg::Rdi);
+        asm.push(Reg::Rsi);
+    }
     asm.push(Reg::R12);
     asm.push(Reg::R13);
     asm.push(Reg::R14);
     asm.push(Reg::R15);
-    asm.sub_ri64(Reg::Rsp, 8);
-    asm.mov_rr64(Reg::Rbp, Reg::Rdi);
-    asm.stmxcsr(Reg::Rsp, 0);
+    #[cfg(unix)]
+    {
+        asm.sub_ri64(Reg::Rsp, 8);
+        asm.mov_rr64(Reg::Rbp, ABI_ARG0);
+        asm.stmxcsr(Reg::Rsp, 0);
+    }
+    #[cfg(windows)]
+    {
+        asm.sub_ri64(Reg::Rsp, 72);
+        asm.movups_mx(Reg::Rsp, 32, Xmm::Xmm6);
+        asm.movups_mx(Reg::Rsp, 48, Xmm::Xmm7);
+        asm.stmxcsr(Reg::Rsp, 64);
+        asm.mov_rr64(Reg::Rbp, ABI_ARG0);
+    }
     asm.ldmxcsr(Reg::Rbp, OFF_VU_MXCSR);
     asm.mov_rm64(Reg::Rbx, Reg::Rbp, OFF_GPR_PTR);
     asm.mov_rm64(Reg::R12, Reg::Rbp, OFF_RAM_PTR);
     asm.mov_rm64(Reg::R13, Reg::Rbp, OFF_CYCLES);
     asm.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
     asm.mov_rm64(Reg::R15, Reg::Rbp, OFF_DISPATCH_PTR);
-    asm.jmp_reg(Reg::Rsi);
+    asm.jmp_reg(ABI_ARG1);
     code.align(16);
     let enter_ptr = code.push(asm.finish()).ok_or("failed to allocate enter trampoline")?;
 
-    // SAFETY: `enter_ptr` points to the System V AMD64 entry trampoline just emitted
+    // SAFETY: `enter_ptr` points to the host-ABI entry trampoline just emitted
     // into W^X executable memory inside `code`.
     let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
     Ok((enter_fn, exit_ptr, exit_interp_ptr))
@@ -3259,9 +3317,9 @@ fn emit_inline_insn(
                 if matches!(cop_rd, cop0_reg::RANDOM | cop0_reg::PERF) {
                     // `Random` and `Perf` sync COP0 state via helper; helper does not touch `ee.gpr`.
                     ra.flush_and_invalidate_caller_saved(a);
-                    a.mov_rr64(Reg::Rdi, Reg::Rbp);
-                    a.mov_ri32(Reg::Rsi, w.0);
-                    a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
+                    a.mov_rr64(ABI_ARG0, Reg::Rbp);
+                    a.mov_ri32(ABI_ARG1, w.0);
+                    a.lea_mem(ABI_ARG2, Reg::R13, cycles_before);
                     a.call_mem(Reg::Rbp, OFF_MFC0_HELPER);
                     if rt != 0 {
                         let dst = ra.dest_reg_or(rt, Reg::Rax);
@@ -3335,8 +3393,8 @@ fn emit_inline_insn(
                     stall_limit_exit: false,
                     dirty_mask: 0,
                 });
-                a.mov_rr64(Reg::Rdi, Reg::Rbp);
-                a.mov_ri32(Reg::Rsi, w.0);
+                a.mov_rr64(ABI_ARG0, Reg::Rbp);
+                a.mov_ri32(ABI_ARG1, w.0);
                 a.call_mem(Reg::Rbp, OFF_CACHE_HELPER);
                 a.test_rr32(Reg::Rax, Reg::Rax);
                 a.jcc(Cc::Ne, slow);
@@ -3412,9 +3470,9 @@ fn emit_inline_insn(
 
                 a.bind(lbl_helper);
                 ra.emit_flush_mask(a, dirty_before);
-                a.mov_rr64(Reg::Rdi, Reg::Rbp);
-                a.mov_ri32(Reg::Rsi, w.0);
-                a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
+                a.mov_rr64(ABI_ARG0, Reg::Rbp);
+                a.mov_ri32(ABI_ARG1, w.0);
+                a.lea_mem(ABI_ARG2, Reg::R13, cycles_before);
                 a.call_mem(Reg::Rbp, OFF_COP2_HELPER);
                 a.cmp_ri32(Reg::Rax, 1);
                 a.jcc(Cc::E, slow_helper);
@@ -3426,9 +3484,9 @@ fn emit_inline_insn(
                 a.bind(lbl_cop2_done);
             } else {
                 ra.flush_and_invalidate_all(a);
-                a.mov_rr64(Reg::Rdi, Reg::Rbp);
-                a.mov_ri32(Reg::Rsi, w.0);
-                a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
+                a.mov_rr64(ABI_ARG0, Reg::Rbp);
+                a.mov_ri32(ABI_ARG1, w.0);
+                a.lea_mem(ABI_ARG2, Reg::R13, cycles_before);
                 a.call_mem(Reg::Rbp, OFF_COP2_HELPER);
                 a.cmp_ri32(Reg::Rax, 1);
                 a.jcc(Cc::E, slow_helper);
@@ -4469,8 +4527,8 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize, ra: &mut EeRe
         _ => {
             // Zero-exit helper for all remaining decoded R5900 MMI instructions.
             ra.flush_and_invalidate_all(a);
-            a.mov_rr64(Reg::Rdi, Reg::Rbp);
-            a.mov_ri32(Reg::Rsi, w.0);
+            a.mov_rr64(ABI_ARG0, Reg::Rbp);
+            a.mov_ri32(ABI_ARG1, w.0);
             a.call_mem(Reg::Rbp, OFF_MMI_HELPER);
         }
     }
@@ -4699,8 +4757,8 @@ fn emit_cop1(
                 let cs_dirty = ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK;
                 let cs_valid = ra.valid_mask & CALLER_SAVED_SLOT_MASK;
                 ra.emit_flush_mask(a, cs_dirty);
-                a.mov_rr64(Reg::Rdi, Reg::Rbp);
-                a.mov_ri32(Reg::Rsi, w.0);
+                a.mov_rr64(ABI_ARG0, Reg::Rbp);
+                a.mov_ri32(ABI_ARG1, w.0);
                 a.call_mem(Reg::Rbp, OFF_COP1_HELPER);
                 ra.emit_reload_mask(a, cs_valid);
                 a.bind(lbl_done);
@@ -4758,8 +4816,8 @@ fn emit_cop1(
                 let cs_dirty = ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK;
                 let cs_valid = ra.valid_mask & CALLER_SAVED_SLOT_MASK;
                 ra.emit_flush_mask(a, cs_dirty);
-                a.mov_rr64(Reg::Rdi, Reg::Rbp);
-                a.mov_ri32(Reg::Rsi, w.0);
+                a.mov_rr64(ABI_ARG0, Reg::Rbp);
+                a.mov_ri32(ABI_ARG1, w.0);
                 a.call_mem(Reg::Rbp, OFF_COP1_HELPER);
                 ra.emit_reload_mask(a, cs_valid);
                 a.bind(lbl_done);
@@ -4857,8 +4915,8 @@ fn emit_cop1(
                 let cs_dirty = ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK;
                 let cs_valid = ra.valid_mask & CALLER_SAVED_SLOT_MASK;
                 ra.emit_flush_mask(a, cs_dirty);
-                a.mov_rr64(Reg::Rdi, Reg::Rbp);
-                a.mov_ri32(Reg::Rsi, w.0);
+                a.mov_rr64(ABI_ARG0, Reg::Rbp);
+                a.mov_ri32(ABI_ARG1, w.0);
                 a.call_mem(Reg::Rbp, OFF_COP1_HELPER);
                 ra.emit_reload_mask(a, cs_valid);
                 a.bind(lbl_done);
@@ -4930,8 +4988,8 @@ fn emit_cop1(
             _ => {
                 // Exact PS2 FPU.S arithmetic/conversion via zero-exit helper.
                 ra.flush_and_invalidate_caller_saved(a);
-                a.mov_rr64(Reg::Rdi, Reg::Rbp);
-                a.mov_ri32(Reg::Rsi, w.0);
+                a.mov_rr64(ABI_ARG0, Reg::Rbp);
+                a.mov_ri32(ABI_ARG1, w.0);
                 a.call_mem(Reg::Rbp, OFF_COP1_HELPER);
             }
         },
@@ -6478,9 +6536,9 @@ fn emit_read_from_base(
             a.bind(lbl_helper);
             ra.emit_flush_mask(a, dirty_mask & CALLER_SAVED_SLOT_MASK);
             a.movdqu_mx(Reg::Rbp, OFF_TMP_QWORD, Xmm::Xmm0);
-            a.mov_rr64(Reg::Rdi, Reg::Rbp);
-            a.mov_ri32(Reg::Rsi, rt as u32);
-            a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
+            a.mov_rr64(ABI_ARG0, Reg::Rbp);
+            a.mov_ri32(ABI_ARG1, rt as u32);
+            a.lea_mem(ABI_ARG2, Reg::R13, cycles_before);
             a.call_mem(Reg::Rbp, OFF_LQC2_HELPER);
             ra.emit_reload_mask(a, reload_mask & CALLER_SAVED_SLOT_MASK);
             a.bind(lbl_lqc2_done);
@@ -6635,9 +6693,9 @@ fn emit_write_to_base(
             a.bind(lbl_helper);
             ra.emit_flush_mask(a, dirty_mask & CALLER_SAVED_SLOT_MASK);
             a.mov_mr32(Reg::Rbp, OFF_TMP_ADDR, Reg::Rax);
-            a.mov_rr64(Reg::Rdi, Reg::Rbp);
-            a.mov_ri32(Reg::Rsi, rt as u32);
-            a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
+            a.mov_rr64(ABI_ARG0, Reg::Rbp);
+            a.mov_ri32(ABI_ARG1, rt as u32);
+            a.lea_mem(ABI_ARG2, Reg::R13, cycles_before);
             a.call_mem(Reg::Rbp, OFF_SQC2_HELPER);
             ra.emit_reload_mask(a, reload_mask & CALLER_SAVED_SLOT_MASK);
             a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_TMP_ADDR);
@@ -6694,10 +6752,10 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
     if !is_unaligned {
         a.bind(lbl_io);
         ra.emit_flush_mask(a, stub.dirty_mask);
-        a.mov_rr64(Reg::Rdi, Reg::Rbp);
-        a.mov_rr32(Reg::Rsi, Reg::Rax);
-        a.mov_ri32(Reg::Rdx, u32::from(stub.opc) | ((stub.rt as u32) << 8));
-        a.lea_mem(Reg::Rcx, Reg::R13, stub.cycles_before);
+        a.mov_rr64(ABI_ARG0, Reg::Rbp);
+        a.mov_rr32(ABI_ARG1, Reg::Rax);
+        a.mov_ri32(ABI_ARG2, u32::from(stub.opc) | ((stub.rt as u32) << 8));
+        a.lea_mem(ABI_ARG3, Reg::R13, stub.cycles_before);
         a.call_mem(Reg::Rbp, if stub.is_store { OFF_IO_STORE_HELPER } else { OFF_IO_LOAD_HELPER });
         if stub.is_store {
             a.test_rr32(Reg::Rax, Reg::Rax);

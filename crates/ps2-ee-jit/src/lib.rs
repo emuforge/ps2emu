@@ -8,7 +8,7 @@
 //! run natively while preserving bit-identical `COP0.Count`, `COP0.Random`,
 //! `COP0.Perf`, and exception semantics against the [`ps2_ee::Ee`] interpreter.
 //!
-//! On unsupported hosts (such as WebAssembly or non-x86_64/non-Unix targets),
+//! On unsupported hosts (such as WebAssembly or non-x86_64 targets),
 //! [`EeJit::new`] returns `Err(...)` so callers fall back cleanly to the
 //! pure-Rust interpreter.
 #![deny(unsafe_code)]
@@ -50,15 +50,15 @@ pub struct JitStats {
     pub last_slow_word: u32,
 }
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod jit;
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod x64;
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 pub use jit::EeJit;
 
-#[cfg(not(all(target_arch = "x86_64", unix)))]
+#[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
 mod stub {
     use ps2_ee::Ee;
     use ps2_ee::cop0::Cop0;
@@ -67,7 +67,7 @@ mod stub {
 
     use crate::JitStats;
 
-    /// Fallback stub on hosts without native x86_64 Unix JIT support.
+    /// Fallback stub on hosts without native x86_64 JIT support.
     #[derive(Debug)]
     pub struct EeJit;
 
@@ -75,7 +75,7 @@ mod stub {
         /// Always returns `Err` on unsupported targets so callers fall back to
         /// the pure-Rust interpreter.
         pub fn new() -> Result<Self, String> {
-            Err("EE native JIT is only available on x86_64 Unix hosts".into())
+            Err("EE native JIT is only available on x86_64 Unix/Windows hosts".into())
         }
 
         /// Discards compiled blocks (no-op on unsupported hosts).
@@ -122,11 +122,11 @@ mod stub {
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", unix)))]
+#[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
 pub use stub::EeJit;
 
 /// Returns `true` when this host target supports the native R5900 EE JIT.
 #[must_use]
 pub const fn is_supported() -> bool {
-    cfg!(all(target_arch = "x86_64", unix))
+    cfg!(all(target_arch = "x86_64", any(unix, windows)))
 }

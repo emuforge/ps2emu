@@ -9,9 +9,9 @@
 //! falls back to [`ps2_vu::Vu::catch_up`].
 #![deny(unsafe_code)]
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod jit;
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod x64;
 
 /// Diagnostic counters collected by [`VuJit`].
@@ -33,17 +33,17 @@ pub struct VuJitStats {
     pub last_interp_lower: u32,
 }
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 pub use jit::VuJit;
 
-/// Fallback stub on non-x86_64/non-Unix targets that delegates to `Vu::catch_up`.
-#[cfg(not(all(target_arch = "x86_64", unix)))]
+/// Fallback stub on non-x86_64 targets that delegates to [`ps2_vu::Vu`].
+#[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
 #[derive(Debug, Default)]
 pub struct VuJit {
     stats: VuJitStats,
 }
 
-#[cfg(not(all(target_arch = "x86_64", unix)))]
+#[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
 impl VuJit {
     /// Creates a fallback VU JIT wrapper for the given unit.
     pub fn new(_unit: ps2_vu::Unit) -> Result<Self, String> {
@@ -65,14 +65,174 @@ impl VuJit {
         vu.catch_up(to);
     }
 
+    /// Advances VU0 up to `to`, stopping as soon as VU0 finishes running
+    /// micro-mode and FDIV (`!vu.running && !vu.fdiv.busy`).
+    pub fn catch_up_until_cop2_ready(&mut self, vu: &mut ps2_vu::Vu, to: ps2_types::Cycle) {
+        self.catch_up_until_cop2_ready_ex(vu, to, true);
+    }
+
+    /// Advances VU0 up to `to`, stopping as soon as VU0 finishes running
+    /// micro-mode (and optionally FDIV if `wait_fdiv` is true).
+    pub fn catch_up_until_cop2_ready_ex(
+        &mut self,
+        vu: &mut ps2_vu::Vu,
+        to: ps2_types::Cycle,
+        wait_fdiv: bool,
+    ) {
+        while vu.at < to {
+            if !vu.running && (!wait_fdiv || !vu.fdiv.busy) {
+                break;
+            }
+            if vu.is_completely_idle() {
+                vu.at = to;
+                break;
+            }
+            vu.step_one_cycle();
+            self.stats.interp_cycles += 1;
+        }
+    }
+
+    /// Advances VU1 to `to`, streaming `XGKICK` PATH1 quadwords in contiguous
+    /// 16-byte-aligned slices directly into `on_path1_bytes`.
+    pub fn catch_up_with_path1_bytes_sink(
+        &mut self,
+        vu: &mut ps2_vu::Vu,
+        to: ps2_types::Cycle,
+        mut on_path1_bytes: impl FnMut(&[u8]) -> usize,
+    ) {
+        let is_vu1 = vu.unit == ps2_vu::Unit::Vu1;
+        while vu.at < to {
+            if vu.is_completely_idle() {
+                vu.at = to;
+                break;
+            }
+            if is_vu1
+                && !vu.running
+                && !vu.e_delay
+                && !vu.fdiv.busy
+                && !vu.efu.busy
+                && !vu.fmac.is_active()
+            {
+                if vu.xgkick.active {
+                    let budget = to.saturating_sub(vu.at);
+                    let spent =
+                        vu.xgkick.stream_direct_bytes(&vu.data, budget, &mut on_path1_bytes);
+                    vu.at += spent;
+                    if vu.xgkick.active && vu.at < to {
+                        vu.signals.gif_path1_ready = false;
+                        vu.at = to;
+                    }
+                    continue;
+                }
+                vu.at = to;
+                break;
+            }
+            vu.step_one_cycle();
+            if is_vu1 && vu.xgkick.out_len > 0 {
+                let _ = vu.xgkick.stream_direct_bytes(&vu.data, 0, &mut on_path1_bytes);
+            }
+            self.stats.interp_cycles += 1;
+        }
+    }
+
+    /// Advances VU1 up to `to` with direct slice PATH1 streaming, stopping at
+    /// the exact cycle VIF1 can resume without fast-forwarding `vu.at` to `to`.
+    pub fn catch_up_with_path1_bytes_sink_until_vif_ready(
+        &mut self,
+        vu: &mut ps2_vu::Vu,
+        to: ps2_types::Cycle,
+        wait_path1: bool,
+        mut on_path1_bytes: impl FnMut(&[u8]) -> usize,
+    ) {
+        let is_vu1 = vu.unit == ps2_vu::Unit::Vu1;
+        while vu.at < to {
+            if !vu.running && (!wait_path1 || (!vu.xgkick.active && vu.xgkick.out_len == 0)) {
+                break;
+            }
+            if vu.is_completely_idle() {
+                break;
+            }
+            if is_vu1
+                && !vu.running
+                && !vu.e_delay
+                && !vu.fdiv.busy
+                && !vu.efu.busy
+                && !vu.fmac.is_active()
+            {
+                if vu.xgkick.active {
+                    let budget = to.saturating_sub(vu.at);
+                    let spent =
+                        vu.xgkick.stream_direct_bytes(&vu.data, budget, &mut on_path1_bytes);
+                    vu.at += spent;
+                    if vu.xgkick.active && vu.at < to {
+                        vu.signals.gif_path1_ready = false;
+                        vu.at = to;
+                    }
+                    continue;
+                }
+                break;
+            }
+            vu.step_one_cycle();
+            if is_vu1 && vu.xgkick.out_len > 0 {
+                let _ = vu.xgkick.stream_direct_bytes(&vu.data, 0, &mut on_path1_bytes);
+            }
+            self.stats.interp_cycles += 1;
+        }
+    }
+
+    /// Advances VU1 to `to`, streaming `XGKICK` PATH1 quadwords into `on_path1_qw`.
+    pub fn catch_up_with_path1_sink(
+        &mut self,
+        vu: &mut ps2_vu::Vu,
+        to: ps2_types::Cycle,
+        mut on_path1_qw: impl FnMut([u32; 4]) -> bool,
+    ) {
+        self.catch_up_with_path1_bytes_sink(vu, to, |bytes: &[u8]| {
+            let mut n = 0usize;
+            for chunk in bytes.as_chunks::<16>().0 {
+                let qw = [
+                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                    u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                    u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+                    u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
+                ];
+                if !on_path1_qw(qw) {
+                    break;
+                }
+                n += 1;
+            }
+            n
+        });
+    }
+
     /// Fallback PATH1 streaming catch-up until VIF ready.
     pub fn catch_up_with_path1_sink_until_vif_ready(
         &mut self,
         vu: &mut ps2_vu::Vu,
         to: ps2_types::Cycle,
         wait_path1: bool,
-        _on_path1_qw: impl FnMut([u32; 4]) -> bool,
+        mut on_path1_qw: impl FnMut([u32; 4]) -> bool,
     ) {
-        vu.catch_up_until_vif_ready(to, wait_path1);
+        self.catch_up_with_path1_bytes_sink_until_vif_ready(
+            vu,
+            to,
+            wait_path1,
+            |bytes: &[u8]| {
+                let mut n = 0usize;
+                for chunk in bytes.as_chunks::<16>().0 {
+                    let qw = [
+                        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                        u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                        u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+                        u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
+                    ];
+                    if !on_path1_qw(qw) {
+                        break;
+                    }
+                    n += 1;
+                }
+                n
+            },
+        );
     }
 }

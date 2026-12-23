@@ -158,6 +158,21 @@ const OFF_XGKICK_ADDR: i32 = offset_of!(VuJitContext, xgkick_addr) as i32;
 const OFF_BRANCH_PENDING: i32 = offset_of!(VuJitContext, branch_pending) as i32;
 const OFF_INTERLOCK_RELEASED: i32 = offset_of!(VuJitContext, interlock_released) as i32;
 
+/// Host C ABI integer argument registers (`System V` on Unix, `Win64` on Windows).
+#[cfg(unix)]
+const ABI_ARG0: Reg = Reg::Rdi;
+#[cfg(unix)]
+const ABI_ARG1: Reg = Reg::Rsi;
+#[cfg(unix)]
+const ABI_ARG2: Reg = Reg::Rdx;
+
+#[cfg(windows)]
+const ABI_ARG0: Reg = Reg::Rcx;
+#[cfg(windows)]
+const ABI_ARG1: Reg = Reg::Rdx;
+#[cfg(windows)]
+const ABI_ARG2: Reg = Reg::R8;
+
 type EnterFn = unsafe extern "C" fn(*mut VuJitContext, *const u8);
 
 #[derive(Clone, Copy)]
@@ -2385,14 +2400,49 @@ fn emit_trampolines(
     asm.mov_mr64(Reg::Rbp, OFF_CYCLES, Reg::R13);
     asm.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
     asm.movups_mx(Reg::Rax, 0, Xmm::Xmm11);
-    asm.ldmxcsr(Reg::Rsp, 0);
-    asm.add_ri64(Reg::Rsp, 8);
-    asm.pop(Reg::R15);
-    asm.pop(Reg::R14);
-    asm.pop(Reg::R13);
-    asm.pop(Reg::R12);
-    asm.pop(Reg::Rbp);
-    asm.pop(Reg::Rbx);
+    #[cfg(unix)]
+    {
+        asm.ldmxcsr(Reg::Rsp, 0);
+        asm.add_ri64(Reg::Rsp, 8);
+        asm.pop(Reg::R15);
+        asm.pop(Reg::R14);
+        asm.pop(Reg::R13);
+        asm.pop(Reg::R12);
+        asm.pop(Reg::Rbp);
+        asm.pop(Reg::Rbx);
+    }
+    #[cfg(windows)]
+    {
+        // Stack frame (200 B, RSP 16B-aligned after 8 pushes + return addr):
+        //   [rsp +   0.. 32]: 32-byte Win64 shadow space for C helper calls
+        //   [rsp +  32..192]: saved Win64 callee-saved XMM6..XMM15
+        //   [rsp + 192..200]: saved host MXCSR
+        const WIN_CALLEE_XMMS: [Xmm; 10] = [
+            Xmm::Xmm6,
+            Xmm::Xmm7,
+            Xmm::Xmm8,
+            Xmm::Xmm9,
+            Xmm::Xmm10,
+            Xmm::Xmm11,
+            Xmm::Xmm12,
+            Xmm::Xmm13,
+            Xmm::Xmm14,
+            Xmm::Xmm15,
+        ];
+        for (i, &xmm) in WIN_CALLEE_XMMS.iter().enumerate() {
+            asm.movups_xm(xmm, Reg::Rsp, 32 + (i as i32) * 16);
+        }
+        asm.ldmxcsr(Reg::Rsp, 192);
+        asm.add_ri64(Reg::Rsp, 200);
+        asm.pop(Reg::R15);
+        asm.pop(Reg::R14);
+        asm.pop(Reg::R13);
+        asm.pop(Reg::R12);
+        asm.pop(Reg::Rsi);
+        asm.pop(Reg::Rdi);
+        asm.pop(Reg::Rbp);
+        asm.pop(Reg::Rbx);
+    }
     asm.ret();
     code.align(16);
     let exit_ptr = code.push(asm.finish()).ok_or("failed to allocate vu exit trampoline")?;
@@ -2423,18 +2473,46 @@ fn emit_trampolines(
     let near_limit_ptr =
         code.push(asm.finish()).ok_or("failed to allocate vu near-limit trampoline")?;
 
-    // 5. Entry trampoline: RDI = ctx, RSI = block_ptr.
-    // Pushes 6 callee-saved regs + 8-byte stack slot (aligned 16B) for saved host MXCSR.
+    // 5. Entry trampoline: ABI_ARG0 = ctx, ABI_ARG1 = block_ptr.
     asm.clear();
     asm.push(Reg::Rbx);
     asm.push(Reg::Rbp);
+    #[cfg(windows)]
+    {
+        asm.push(Reg::Rdi);
+        asm.push(Reg::Rsi);
+    }
     asm.push(Reg::R12);
     asm.push(Reg::R13);
     asm.push(Reg::R14);
     asm.push(Reg::R15);
-    asm.sub_ri64(Reg::Rsp, 8);
-    asm.stmxcsr(Reg::Rsp, 0);
-    asm.mov_rr64(Reg::Rbp, Reg::Rdi);
+    #[cfg(unix)]
+    {
+        asm.sub_ri64(Reg::Rsp, 8);
+        asm.stmxcsr(Reg::Rsp, 0);
+        asm.mov_rr64(Reg::Rbp, ABI_ARG0);
+    }
+    #[cfg(windows)]
+    {
+        asm.sub_ri64(Reg::Rsp, 200);
+        const WIN_CALLEE_XMMS: [Xmm; 10] = [
+            Xmm::Xmm6,
+            Xmm::Xmm7,
+            Xmm::Xmm8,
+            Xmm::Xmm9,
+            Xmm::Xmm10,
+            Xmm::Xmm11,
+            Xmm::Xmm12,
+            Xmm::Xmm13,
+            Xmm::Xmm14,
+            Xmm::Xmm15,
+        ];
+        for (i, &xmm) in WIN_CALLEE_XMMS.iter().enumerate() {
+            asm.movups_mx(Reg::Rsp, 32 + (i as i32) * 16, xmm);
+        }
+        asm.stmxcsr(Reg::Rsp, 192);
+        asm.mov_rr64(Reg::Rbp, ABI_ARG0);
+    }
     asm.ldmxcsr(Reg::Rbp, OFF_VU_MXCSR);
     asm.mov_rm64(Reg::Rbx, Reg::Rbp, OFF_VF_PTR);
     asm.mov_rm64(Reg::R12, Reg::Rbp, OFF_VI_PTR);
@@ -2446,12 +2524,12 @@ fn emit_trampolines(
     asm.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_MANT_MASK);
     asm.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
     asm.movups_xm(Xmm::Xmm11, Reg::Rax, 0);
-    asm.jmp_reg(Reg::Rsi);
+    asm.jmp_reg(ABI_ARG1);
     code.align(16);
     let enter_ptr = code.push(asm.finish()).ok_or("failed to allocate vu enter trampoline")?;
 
-    // SAFETY: `enter_ptr` points to the System V AMD64 entry trampoline just
-    // emitted into W^X executable memory in `code`.
+    // SAFETY: `enter_ptr` points to the host-ABI entry trampoline just emitted
+    // into W^X executable memory in `code`.
     let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
     Ok((enter_fn, exit_ptr, uncompiled_ptr, interp_ptr, near_limit_ptr))
 }
@@ -4564,7 +4642,7 @@ fn emit_lower(
         }
         LowerOp::Efu { op, fs, fsf } => {
             // Save live `Xmm11` (`acc`) and optional step-checked `R8` before calling
-            // `jit_efu_helper(src_vf_ptr, op_tag, fsf)` (System V ABI; `Rsp % 16 == 0`).
+            // `jit_efu_helper(src_vf_ptr, op_tag, fsf)` (`Rsp % 16 == 0`).
             a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
             a.movups_mx(Reg::Rax, 0, Xmm::Xmm11);
             if step_checked {
@@ -4572,12 +4650,12 @@ fn emit_lower(
             }
             let r = fs & 0x1F;
             if saved_vf == Some(r) {
-                a.lea_mem(Reg::Rdi, Reg::Rbp, OFF_SNAP_VF);
+                a.lea_mem(ABI_ARG0, Reg::Rbp, OFF_SNAP_VF);
             } else {
-                a.lea_mem(Reg::Rdi, Reg::Rbx, vf_off(r));
+                a.lea_mem(ABI_ARG0, Reg::Rbx, vf_off(r));
             }
-            a.mov_ri32(Reg::Rsi, efu_op_tag(op));
-            a.mov_ri32(Reg::Rdx, fsf.index() as u32);
+            a.mov_ri32(ABI_ARG1, efu_op_tag(op));
+            a.mov_ri32(ABI_ARG2, fsf.index() as u32);
             a.call_mem(Reg::Rbp, OFF_EFU_HELPER);
             a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
             // Restore pinned XMM constants, live `acc` (`Xmm11`), and optional `R8`.
