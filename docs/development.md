@@ -68,6 +68,11 @@ ps2emu-dev info GAME.elf
   (streaming `KPUTCHAR` `1000F180h` plus, under `--bios` or `.irx`, read-only IOP `IOMAN` TTY ring
   output beyond any fixed cap), and `--trace-syscalls` (bounded EE `SYSCALL` and SIF1 `BIND`/`CALL`
   trace) write to stderr so the last stdout line stays parseable JSON.
+- `--dump-frame PATH` writes a picture: `.ppm` keeps every pixel, for comparing two builds, and `.jpg`
+  is smaller, for looking at. Use the same options for both builds: deinterlacing depends on the
+  picture that was read out before, so reading the same field again gives another one.
+- `verify`, `core` and `reload` draw in software from power-on, and refuse options such as `--gpu` and
+  `--load-state`.
 - `verify` writes 32 bytes per frame (four little-endian 64-bit hashes: memory, picture, sound,
   state) to `--out`.
 - `core` writes 8 bytes per frame (little-endian 64-bit hash of program-visible memory and state) to
