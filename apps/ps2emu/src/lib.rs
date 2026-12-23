@@ -2294,12 +2294,12 @@ mod tests {
         let mut mem = Vec::new();
         let mut scratch = Vec::new();
 
-        // The app has asked for a picture before it had a window.
-        let (mut before, mut scratch) = (Vec::new(), Vec::new());
-        session
-            .console()
-            .present(&mut Screen::in_memory(&mut before, &mut scratch))
-            .expect("present without a window");
+        // The app asks for a picture before it has a window.
+        {
+            let (mut memory, mut scratch) = (Vec::new(), Vec::new());
+            let mut screen = Screen::in_memory(&mut memory, &mut scratch);
+            session.console().present(&mut screen).expect("present without a window");
+        }
 
         // The first present with a window that can share enables it.
         {
