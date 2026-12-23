@@ -39,7 +39,7 @@ use crate::vulkan::{
     Buffer, BufferMem, ComputePipeline, GraphicsPipelines, Image2D, PipelineKey, RenderPassState,
     VkContext,
 };
-pub use crate::vulkan::{DeviceInfo, DeviceKind, enumerate_devices};
+pub use crate::vulkan::{DeviceInfo, DeviceKind, DynamicStateLevel, enumerate_devices};
 
 /// Default render target height in 1x GS pixels (covers NTSC 448 and PAL 512).
 const RT_HEIGHT_1X: u32 = 512;
@@ -145,6 +145,7 @@ struct FrameSlot {
     out_readback: Buffer,
     ds_gfx: vk::DescriptorSet,
     ds_deint: vk::DescriptorSet,
+    ds_fxaa: vk::DescriptorSet,
     in_flight: bool,
     pending_dims: (u32, u32),
     pending_bytes: usize,
@@ -178,7 +179,6 @@ pub struct VulkanGsBackend {
 
     // Shared compute descriptor sets.
     ds_blit: vk::DescriptorSet,
-    ds_fxaa: vk::DescriptorSet,
 
     // Cached upscaled render targets, depth targets, and framebuffers.
     color_rts: HashMap<RtKey, ColorRt>,
@@ -257,7 +257,8 @@ impl VulkanGsBackend {
         config.anisotropy = config.anisotropy.clamp(1, 16);
 
         let ctx = VkContext::new(preferred_device)?;
-        let gfx = ctx.create_graphics_pipelines(shaders::RASTER_VERT, shaders::RASTER_FRAG)?;
+        let mut gfx = ctx.create_graphics_pipelines(shaders::RASTER_VERT, shaders::RASTER_FRAG)?;
+        ctx.prewarm_gfx_pipelines(&mut gfx)?;
         let cp_vram_blit = ctx.create_compute_pipeline(
             shaders::VRAM_BLIT_COMP,
             &[
@@ -376,6 +377,10 @@ impl VulkanGsBackend {
             ctx.write_desc_ssbo(ds_deint, 3, &field_hist[2]);
             ctx.write_desc_ssbo(ds_deint, 4, &field_hist[1]);
             ctx.write_desc_ssbo(ds_deint, 5, &field_hist[0]);
+
+            let ds_fxaa = ctx.alloc_descriptor_set(cp_fxaa.set_layout)?;
+            ctx.write_desc_ssbo(ds_fxaa, 0, &out_buf_a);
+            ctx.write_desc_ssbo(ds_fxaa, 1, &out_buf_b);
             Ok(FrameSlot {
                 vram_stage,
                 vtx_buf,
@@ -384,6 +389,7 @@ impl VulkanGsBackend {
                 out_readback,
                 ds_gfx,
                 ds_deint,
+                ds_fxaa,
                 in_flight: false,
                 pending_dims: (0, 0),
                 pending_bytes: 0,
@@ -395,10 +401,6 @@ impl VulkanGsBackend {
         ctx.write_desc_ssbo(ds_blit, 0, &vram_buf);
         ctx.write_desc_storage_image(ds_blit, 1, &dummy_rt);
         ctx.write_desc_ssbo(ds_blit, 2, &out_buf_b);
-
-        let ds_fxaa = ctx.alloc_descriptor_set(cp_fxaa.set_layout)?;
-        ctx.write_desc_ssbo(ds_fxaa, 0, &out_buf_a);
-        ctx.write_desc_ssbo(ds_fxaa, 1, &out_buf_b);
 
         let mut backend = Self {
             ctx,
@@ -420,7 +422,6 @@ impl VulkanGsBackend {
             slots,
             cur_slot: 0,
             ds_blit,
-            ds_fxaa,
             color_rts: HashMap::new(),
             depth_rts: HashMap::new(),
             framebuffers: HashMap::new(),
@@ -476,6 +477,18 @@ impl VulkanGsBackend {
     #[must_use]
     pub fn device_kind(&self) -> DeviceKind {
         self.ctx.device_kind
+    }
+
+    /// Returns the active extended dynamic state capability level.
+    #[must_use]
+    pub fn dynamic_state_level(&self) -> DynamicStateLevel {
+        self.ctx.dynamic_state
+    }
+
+    /// Returns the number of compiled graphics pipelines cached in this session.
+    #[must_use]
+    pub fn compiled_gfx_pipelines(&self) -> usize {
+        self.gfx.compiled_count()
     }
 
     /// Returns the Vulkan physical device UUID (`VkPhysicalDeviceIDProperties`).
@@ -613,13 +626,13 @@ impl VulkanGsBackend {
             self.ctx.write_desc_ssbo(slot.ds_deint, 3, &self.field_hist[2]);
             self.ctx.write_desc_ssbo(slot.ds_deint, 4, &self.field_hist[1]);
             self.ctx.write_desc_ssbo(slot.ds_deint, 5, &self.field_hist[0]);
+            self.ctx.write_desc_ssbo(slot.ds_fxaa, 0, &self.out_buf_a);
+            self.ctx.write_desc_ssbo(slot.ds_fxaa, 1, &self.out_buf_b);
         }
         self.ctx.write_desc_ssbo(self.ds_blit, 2, &self.out_buf_b);
         for rt in self.color_rts.values() {
             self.ctx.write_desc_ssbo(rt.ds_blit, 2, &self.out_buf_b);
         }
-        self.ctx.write_desc_ssbo(self.ds_fxaa, 0, &self.out_buf_a);
-        self.ctx.write_desc_ssbo(self.ds_fxaa, 1, &self.out_buf_b);
         Ok(())
     }
 
@@ -1219,7 +1232,7 @@ impl VulkanGsBackend {
                         &self.vram_buf,
                         &self.copy_batch_scratch,
                     );
-                    self.ctx.cmd_full_barrier();
+                    self.ctx.cmd_transfer_to_shader_barrier();
                 }
                 FrameCmd::UploadVramToRt { rt_key } => {
                     if let Some(rt) = self.color_rts.get_mut(&rt_key) {
@@ -1249,7 +1262,7 @@ impl VulkanGsBackend {
                             (w1 * self.active_scale).div_ceil(16),
                             (eff_h * self.active_scale).div_ceil(16),
                         );
-                        self.ctx.cmd_full_barrier();
+                        self.ctx.cmd_compute_barrier();
                     }
                     ci += 1;
                 }
@@ -1276,7 +1289,7 @@ impl VulkanGsBackend {
                             w1.div_ceil(16),
                             h1.div_ceil(16),
                         );
-                        self.ctx.cmd_full_barrier();
+                        self.ctx.cmd_compute_barrier();
                         rt.dirty_in_vram = false;
                     }
                     ci += 1;
@@ -1302,7 +1315,7 @@ impl VulkanGsBackend {
                             w_px.div_ceil(16),
                             h_px.div_ceil(16),
                         );
-                        self.ctx.cmd_full_barrier();
+                        self.ctx.cmd_compute_barrier();
                         self.ctx.cmd_copy_buffer_to_depth_image(
                             &self.out_buf_b,
                             &mut zb.image,
@@ -1411,17 +1424,19 @@ impl VulkanGsBackend {
                                     &self.gfx,
                                     &mut rp_state,
                                     pipe1,
+                                    run.key,
                                     scissor,
                                     run.blend_fix,
                                     0,
                                     run.first_vertex,
                                     run.vertex_count,
                                 );
-                                if let Some(pipe2) = pipe2 {
+                                if let (Some(pipe2), Some(key2)) = (pipe2, run.pass2_key) {
                                     self.ctx.cmd_draw_run_cached(
                                         &self.gfx,
                                         &mut rp_state,
                                         pipe2,
+                                        key2,
                                         scissor,
                                         run.blend_fix,
                                         1,
@@ -1434,7 +1449,7 @@ impl VulkanGsBackend {
                             idx += 1;
                         }
                         self.ctx.cmd_end_render_pass();
-                        self.ctx.cmd_full_barrier();
+                        self.ctx.cmd_gfx_to_read_barrier();
                     }
                     ci += 1;
                 }
@@ -1473,7 +1488,10 @@ impl VulkanGsBackend {
 
     /// Records pending draws, deinterlace compute pass, and optional FXAA pass
     /// onto command buffer slot `s`, returning the final device-local RGBA8888
-    /// output buffer handle (`out_buf_a` or `out_buf_b`).
+    /// output buffer handle. When `direct_external` is `Some((handle, size, needs_acquire))`,
+    /// the final compute pass writes directly into the exported external-memory
+    /// ring buffer (zero intermediate full-frame GPU copy).
+    #[allow(clippy::too_many_arguments)]
     fn record_display_passes(
         &mut self,
         s: usize,
@@ -1482,6 +1500,7 @@ impl VulkanGsBackend {
         odd_field: bool,
         out_w: u32,
         out_h: u32,
+        direct_external: Option<(vk::Buffer, u64, bool)>,
     ) -> Result<vk::Buffer, String> {
         let scale = self.active_scale;
         let cmd_open = self.prepare_and_record_draws(s)?;
@@ -1494,11 +1513,20 @@ impl VulkanGsBackend {
 
         // Bind either the matching upscaled RT or `dummy_rt` (for VRAM fallback).
         let ds_deint = self.slots[s].ds_deint;
+        let ds_fxaa = self.slots[s].ds_fxaa;
         if use_rt {
             let rt = &self.color_rts[&rt_key];
             self.ctx.write_desc_storage_image(ds_deint, 1, &rt.image);
         } else {
             self.ctx.write_desc_storage_image(ds_deint, 1, &self.dummy_rt);
+        }
+
+        let deint_direct_ext = if !self.config.fxaa { direct_external } else { None };
+        let fxaa_direct_ext = if self.config.fxaa { direct_external } else { None };
+        if let Some((ext_handle, ext_size, _)) = deint_direct_ext {
+            self.ctx.write_desc_ssbo_raw(ds_deint, 2, ext_handle, ext_size);
+        } else {
+            self.ctx.write_desc_ssbo(ds_deint, 2, &self.out_buf_a);
         }
 
         let cur_hist = self.field_hist_idx;
@@ -1553,6 +1581,10 @@ impl VulkanGsBackend {
         if use_rt && let Some(rt) = self.color_rts.get_mut(&rt_key) {
             self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
         }
+        #[cfg(unix)]
+        if let Some((ext_handle, ext_size, true)) = deint_direct_ext {
+            self.ctx.cmd_acquire_from_external_compute(ext_handle, ext_size);
+        }
         self.ctx.cmd_dispatch_compute(
             &self.cp_deinterlace,
             ds_deint,
@@ -1560,7 +1592,14 @@ impl VulkanGsBackend {
             out_w.div_ceil(16),
             out_h.div_ceil(16),
         );
-        self.ctx.cmd_full_barrier();
+        #[cfg(unix)]
+        if let Some((ext_handle, ext_size, _)) = deint_direct_ext {
+            self.ctx.cmd_release_to_external_compute(ext_handle, ext_size);
+        } else {
+            self.ctx.cmd_compute_barrier();
+        }
+        #[cfg(not(unix))]
+        self.ctx.cmd_compute_barrier();
 
         if interlaced_frame {
             self.prev_deint_fields =
@@ -1574,27 +1613,45 @@ impl VulkanGsBackend {
         }
 
         if self.config.fxaa {
+            if let Some((ext_handle, ext_size, _)) = fxaa_direct_ext {
+                self.ctx.write_desc_ssbo_raw(ds_fxaa, 1, ext_handle, ext_size);
+            } else {
+                self.ctx.write_desc_ssbo(ds_fxaa, 1, &self.out_buf_b);
+            }
+            #[cfg(unix)]
+            if let Some((ext_handle, ext_size, true)) = fxaa_direct_ext {
+                self.ctx.cmd_acquire_from_external_compute(ext_handle, ext_size);
+            }
             let push_fxaa = pack_u32s::<16>(&[out_w, out_h, out_w, out_w]);
             self.ctx.cmd_dispatch_compute(
                 &self.cp_fxaa,
-                self.ds_fxaa,
+                ds_fxaa,
                 &push_fxaa,
                 out_w.div_ceil(16),
                 out_h.div_ceil(16),
             );
-            self.ctx.cmd_full_barrier();
+            #[cfg(unix)]
+            if let Some((ext_handle, ext_size, _)) = fxaa_direct_ext {
+                self.ctx.cmd_release_to_external_compute(ext_handle, ext_size);
+                return Ok(ext_handle);
+            }
+            self.ctx.cmd_compute_barrier();
             Ok(self.out_buf_b.handle)
+        } else if let Some((ext_handle, _, _)) = deint_direct_ext {
+            Ok(ext_handle)
         } else {
             Ok(self.out_buf_a.handle)
         }
     }
 
-    /// Renders the active display frame into an exported external-memory GPU
+    /// Renders the active display frame directly into an exported external-memory GPU
     /// buffer (`VK_KHR_external_memory_fd`) for zero-copy `Screen::share`
-    /// presentation without blocking the CPU or performing PCIe readback.
+    /// presentation without blocking the CPU, without PCIe readback, and without
+    /// an intermediate full-frame GPU copy.
     ///
-    /// Returns `Ok(None)` when all 3 ring buffers are still held/queued by the
-    /// host (flushing pending draws so staging does not grow).
+    /// Returns `Ok(None)` when all ring buffers are still held/queued by the
+    /// host (submitting pending draws asynchronously so staging does not grow
+    /// and the worker thread never stalls on `wait_all_in_flight`).
     ///
     /// # Errors
     /// Returns an error if external-memory sharing is unavailable, buffer
@@ -1621,22 +1678,31 @@ impl VulkanGsBackend {
         let Some((ring_id, ring_handle, ring_size, wait_sem, signal_sem, needs_acquire)) =
             self.shared_ring.acquire_free_slot()
         else {
-            // Host has not drained any of the 3 ring buffers yet: flush pending
-            // draws without touching any busy shared buffer.
-            self.flush_draws()?;
+            // Host has not drained any ring buffer yet: flush pending draws
+            // asynchronously on the current slot without a synchronous GPU stall.
+            let s = self.cur_slot;
+            self.wait_slot_if_in_flight(s)?;
+            if self.prepare_and_record_draws(s)? {
+                self.ctx.submit_async()?;
+                self.slots[s].in_flight = true;
+                self.slots[s].pending_dims = (0, 0);
+                self.slots[s].pending_bytes = 0;
+                self.cur_slot = 1 - s;
+            }
             return Ok(None);
         };
 
         let s = self.cur_slot;
         self.wait_slot_if_in_flight(s)?;
-        let final_buf =
-            self.record_display_passes(s, circuit, interlaced_frame, odd_field, out_w, out_h)?;
-
-        if needs_acquire {
-            self.ctx.cmd_acquire_from_external(ring_handle, ring_size);
-        }
-        self.ctx.cmd_copy_buffer_raw(final_buf, ring_handle, byte_len);
-        self.ctx.cmd_release_to_external(ring_handle, ring_size);
+        let _ = self.record_display_passes(
+            s,
+            circuit,
+            interlaced_frame,
+            odd_field,
+            out_w,
+            out_h,
+            Some((ring_handle, ring_size, needs_acquire)),
+        )?;
         self.ctx.submit_async_semaphores(wait_sem, Some(signal_sem))?;
 
         self.slots[s].in_flight = true;
@@ -1672,7 +1738,7 @@ impl VulkanGsBackend {
         self.wait_slot_if_in_flight(s).ok()?;
 
         let final_buf = self
-            .record_display_passes(s, circuit, interlaced_frame, odd_field, out_w, out_h)
+            .record_display_passes(s, circuit, interlaced_frame, odd_field, out_w, out_h, None)
             .ok()?;
 
         self.ctx.cmd_copy_buffer_raw(final_buf, self.slots[s].out_readback.handle, byte_len as u64);
@@ -1844,7 +1910,17 @@ impl GsBackend for VulkanGsBackend {
         // CPU VRAM is now newer than any cached GPU RT whose active page range was
         // overwritten: clear `dirty_in_vram` and mark `needs_vram_upload` so future
         // GPU draws on that RT composite over the fresh CPU pixels.
-        let mut invalidated_rts: Vec<RtKey> = Vec::new();
+        let mut invalidated_stack = [RtKey { fbp_pages: 0, fbw_blocks: 0 }; 16];
+        let mut invalidated_len = 0usize;
+        let mut invalidated_overflow: Option<Vec<RtKey>> = None;
+        let mut record_inv = |rk: RtKey| {
+            if invalidated_len < invalidated_stack.len() {
+                invalidated_stack[invalidated_len] = rk;
+                invalidated_len += 1;
+            } else {
+                invalidated_overflow.get_or_insert_with(Vec::new).push(rk);
+            }
+        };
         for (&rk, rt) in &mut self.color_rts {
             if !rt.dirty_in_vram && !rt.has_gpu_draws {
                 continue;
@@ -1862,7 +1938,7 @@ impl GsBackend for VulkanGsBackend {
             if hit_pages > 0 {
                 rt.dirty_in_vram = false;
                 rt.needs_vram_upload = true;
-                invalidated_rts.push(rk);
+                record_inv(rk);
                 // If CPU overwrote most of a framebuffer (e.g. FMV/2D upload),
                 // let display readout fall back to CPU VRAM until GPU draws again.
                 if hit_pages * 2 >= total.max(1) {
@@ -1877,14 +1953,19 @@ impl GsBackend for VulkanGsBackend {
             let end = (start + total).min(512);
             for page in start..end {
                 if (changed[page >> 6] & (1u64 << (page & 63))) != 0 {
-                    invalidated_rts.push(rk);
+                    record_inv(rk);
                     break;
                 }
             }
         }
-        if !invalidated_rts.is_empty() {
-            for rk in invalidated_rts {
+        if invalidated_len > 0 {
+            for &rk in &invalidated_stack[..invalidated_len] {
                 self.pending_dirty_rts.remove(&rk);
+            }
+            if let Some(extra) = invalidated_overflow {
+                for rk in extra {
+                    self.pending_dirty_rts.remove(&rk);
+                }
             }
             self.last_rt_mark = None;
             self.rebuild_dirty_rt_pages();
@@ -3292,12 +3373,12 @@ mod tests {
             .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
             .expect("VulkanGsBackend");
 
-        // Frame 0 exports 3 dedicated buffers and renders into slot 0.
+        // Frame 0 exports 4 dedicated buffers and renders into slot 0.
         let p0 = vk
             .render_display_shared(circuit, interlaced, odd)
             .expect("shared frame 0")
             .expect("slot 0 available");
-        assert_eq!(p0.new_buffers.len(), 3);
+        assert_eq!(p0.new_buffers.len(), 4);
         let ids_1x: Vec<u32> = p0.new_buffers.iter().map(|b| b.id).collect();
         assert_eq!(p0.frame.id, ids_1x[0]);
         assert_eq!(p0.frame.size, (640, 448));
@@ -3308,25 +3389,20 @@ mod tests {
             assert!(b.allocation >= b.size);
         }
 
-        // Frames 1 and 2 use slots 1 and 2 with no reallocation.
-        let p1 = vk
-            .render_display_shared(circuit, interlaced, odd)
-            .expect("shared frame 1")
-            .expect("slot 1 available");
-        assert!(p1.new_buffers.is_empty());
-        assert_eq!(p1.frame.id, ids_1x[1]);
+        // Frames 1, 2, and 3 use slots 1, 2, and 3 with no reallocation.
+        for expected_id in &ids_1x[1..] {
+            let p = vk
+                .render_display_shared(circuit, interlaced, odd)
+                .expect("shared frame")
+                .expect("free slot available");
+            assert!(p.new_buffers.is_empty());
+            assert_eq!(p.frame.id, *expected_id);
+        }
 
-        let p2 = vk
-            .render_display_shared(circuit, interlaced, odd)
-            .expect("shared frame 2")
-            .expect("slot 2 available");
-        assert!(p2.new_buffers.is_empty());
-        assert_eq!(p2.frame.id, ids_1x[2]);
-
-        // All 3 slots are now held/queued by host: 4th call must return Ok(None)
+        // All 4 slots are now held/queued by host: 5th call must return Ok(None)
         // instead of overwriting a busy slot or waiting on an unsignaled semaphore.
-        let p3 = vk.render_display_shared(circuit, interlaced, odd).expect("backpressure ok");
-        assert!(p3.is_none(), "expected backpressure None when all 3 slots are busy");
+        let p4 = vk.render_display_shared(circuit, interlaced, odd).expect("backpressure ok");
+        assert!(p4.is_none(), "expected backpressure None when all 4 slots are busy");
 
         // Stale release IDs are ignored safely.
         vk.mark_shared_released(99_999);
@@ -3344,7 +3420,7 @@ mod tests {
             .render_display_shared(circuit, interlaced, odd)
             .expect("shared 2x frame")
             .expect("fresh 2x slot 0 available");
-        assert_eq!(p_2x.new_buffers.len(), 3);
+        assert_eq!(p_2x.new_buffers.len(), 4);
         assert_eq!(p_2x.frame.size, (1280, 896));
         assert_eq!(p_2x.frame.stride, 1280 * 4);
         assert!(!ids_1x.contains(&p_2x.frame.id));
@@ -3621,5 +3697,99 @@ mod tests {
             p_green[1] > 200 && p_green[2] < 20,
             "pass2 must render FB_ONLY failing pixels: {p_green:?}"
         );
+    }
+
+    #[test]
+    fn vulkan_dynamic_state_covers_blend_color_mask_and_depth_without_midgame_compiles() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let backend =
+            VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        let dyn_level = backend.dynamic_state_level();
+        let initial_pipes = backend.compiled_gfx_pipelines();
+        assert!(initial_pipes >= 1, "startup prewarm must compile at least one graphics pipeline");
+        if dyn_level == DynamicStateLevel::FullDynamic {
+            assert_eq!(initial_pipes, 1, "FullDynamic must compile exactly 1 universal pipeline");
+        }
+
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, 0x8Cu64, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        let xyz = |x: u64, y: u64, z: u64| ((x * 16) | ((y * 16) << 16)) | (z << 32);
+
+        // 1. Opaque clear to dark red (R=80, G=0, B=0) at Z=1000.
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0); // ZTE=1, ALWAYS
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x8000_0050, 0);
+        gs.write_reg(reg::XYZ2, xyz(0, 0, 1000), 0);
+        gs.write_reg(reg::XYZ2, xyz(640, 448, 1000), 0);
+
+        // 2. Additive blend (A=Cs(0), B=0(2), C=As(0), D=Cd(1)) green (0, 120, 0) at A=128
+        //    over [0..200, 0..200] with Z=2000 (GEQUAL) -> R=80, G=120, B=0.
+        gs.write_reg(reg::ALPHA_1, (2u64 << 2) | (1u64 << 6), 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (2u64 << 17), 0); // GEQUAL
+        gs.write_reg(reg::PRIM, 6 | (1 << 6), 0); // Sprite + ABE
+        gs.write_reg(reg::RGBAQ, 0x8000_7800, 0);
+        gs.write_reg(reg::XYZ2, xyz(0, 0, 2000), 0);
+        gs.write_reg(reg::XYZ2, xyz(200, 200, 2000), 0);
+
+        // 3. Color write mask: mask out R and G (FBMSK = 0x0000_FFFF), write B=200 only
+        //    over [220..400, 0..200] -> R stays 80, G stays 0, B becomes 200!
+        gs.write_reg(reg::FRAME_1, (10u64 << 16) | (0x0000_FFFFu64 << 32), 0);
+        gs.write_reg(reg::PRIM, 6, 0); // opaque
+        gs.write_reg(reg::RGBAQ, 0x80C8_FFFF, 0);
+        gs.write_reg(reg::XYZ2, xyz(220, 0, 2000), 0);
+        gs.write_reg(reg::XYZ2, xyz(400, 200, 2000), 0);
+
+        // 4. Depth test GREATER (ZTST=3) at Z=1500 over [0..100, 0..100] (where Z=2000):
+        //    must be rejected so pixel stays (80, 120, 0), NOT overwritten by white.
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (3u64 << 17), 0); // GREATER
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x80FF_FFFF, 0);
+        gs.write_reg(reg::XYZ2, xyz(0, 0, 1500), 0);
+        gs.write_reg(reg::XYZ2, xyz(100, 100, 1500), 0);
+
+        let mut rgba = Vec::new();
+        let (w, h) = gs.readout_display_frame_scaled(&mut rgba);
+        assert_eq!((w, h), (640, 448));
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 640 + x) * 4;
+            [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+        };
+        let p_add = px(50, 50);
+        assert!(
+            (p_add[0] as i32 - 80).abs() <= 2
+                && (p_add[1] as i32 - 120).abs() <= 2
+                && p_add[2] <= 2,
+            "additive blend + depth reject must yield ~(80,120,0), got {p_add:?}"
+        );
+        let p_mask = px(300, 50);
+        assert!(
+            (p_mask[0] as i32 - 80).abs() <= 2
+                && p_mask[1] <= 2
+                && (p_mask[2] as i32 - 200).abs() <= 2,
+            "FBMSK color write mask must yield ~(80,0,200), got {p_mask:?}"
+        );
+
+        let final_pipes = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend")
+            .compiled_gfx_pipelines();
+        if dyn_level == DynamicStateLevel::FullDynamic {
+            assert_eq!(
+                final_pipes, 1,
+                "FullDynamic must execute all blend/mask/depth permutations with 0 mid-game compiles"
+            );
+        }
     }
 }

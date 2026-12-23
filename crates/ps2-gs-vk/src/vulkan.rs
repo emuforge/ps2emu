@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
 
@@ -170,6 +172,18 @@ pub struct Image2D {
     pub layout: vk::ImageLayout,
 }
 
+/// Level of extended Vulkan dynamic graphics state supported by the active device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicStateLevel {
+    /// Vulkan 1.1 baseline: viewport, scissor, and blend constants are dynamic.
+    Baseline,
+    /// `VK_EXT_extended_dynamic_state`: depth write enable and compare op are also dynamic.
+    DepthDynamic,
+    /// `VK_EXT_extended_dynamic_state` + `VK_EXT_extended_dynamic_state3`: depth state and
+    /// color blend enable/equation/write-mask are all dynamic (1 universal pipeline total).
+    FullDynamic,
+}
+
 /// Hardware graphics pipeline permutation key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PipelineKey {
@@ -182,6 +196,12 @@ pub struct PipelineKey {
     pub depth_write: bool,
     /// 4-bit RGBA color write mask (`R=1, G=2, B=4, A=8`).
     pub color_mask: u8,
+}
+
+impl PipelineKey {
+    /// Single universal pipeline key used when `DynamicStateLevel::FullDynamic` is active.
+    pub const UNIVERSAL: Self =
+        Self { blend_kind: 0, ztst: 1, depth_write: false, color_mask: 0xF };
 }
 
 /// Compute pipeline + descriptor set layout + pipeline layout.
@@ -199,6 +219,11 @@ pub struct RenderPassState {
     pub scissor: Option<vk::Rect2D>,
     pub blend_fix_bits: Option<u32>,
     pub invert_ate: u32,
+    pub ztst: Option<u8>,
+    pub depth_write: Option<bool>,
+    pub blend_enable: Option<bool>,
+    pub blend_eq_kind: Option<u8>,
+    pub color_mask: Option<u8>,
 }
 
 /// Graphics pipeline cache sharing one render pass (`LOAD` color + `LOAD` depth)
@@ -212,8 +237,17 @@ pub struct GraphicsPipelines {
     cache: HashMap<PipelineKey, vk::Pipeline>,
 }
 
+impl GraphicsPipelines {
+    /// Number of compiled graphics pipelines currently cached on this device.
+    #[must_use]
+    pub fn compiled_count(&self) -> usize {
+        self.cache.len()
+    }
+}
+
 /// Core Vulkan 1.1 headless device context with 2 command/fence slots for
-/// 1-frame pipelined async submission.
+/// 1-frame pipelined async submission, disk-persisted `VkPipelineCache`, and
+/// optional `VK_EXT_extended_dynamic_state` / `VK_EXT_extended_dynamic_state3`.
 pub struct VkContext {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -226,11 +260,16 @@ pub struct VkContext {
     pub cmd_buf: vk::CommandBuffer,
     pub fence: vk::Fence,
     pub desc_pool: vk::DescriptorPool,
+    pipeline_cache: vk::PipelineCache,
+    pipeline_cache_dirty: AtomicBool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     pub device_name: String,
     pub device_kind: DeviceKind,
     pub device_uuid: [u8; 16],
     pub driver_uuid: [u8; 16],
+    pub dynamic_state: DynamicStateLevel,
+    eds1: Option<ash::ext::extended_dynamic_state::Device>,
+    eds3: Option<ash::ext::extended_dynamic_state3::Device>,
     #[cfg(unix)]
     ext_mem_fd: Option<ash::khr::external_memory_fd::Device>,
     #[cfg(unix)]
@@ -301,19 +340,48 @@ impl VkContext {
         let driver_uuid = id_props.driver_uuid;
 
         let mut enabled_exts: Vec<*const std::ffi::c_char> = Vec::new();
+        let mut enable_eds1 = false;
+        let mut enable_eds3 = false;
         #[cfg(unix)]
         let mut can_share_fd = false;
-        #[cfg(unix)]
-        {
-            // SAFETY: `pd` is a valid physical device owned by `instance`.
-            if let Ok(avail) = unsafe { instance.enumerate_device_extension_properties(pd) } {
-                let has_ext = |needle: &CStr| {
-                    avail.iter().any(|p| {
-                        // SAFETY: `extension_name` is a NUL-terminated fixed-size C string.
-                        let ext = unsafe { CStr::from_ptr(p.extension_name.as_ptr()) };
-                        ext == needle
-                    })
-                };
+
+        // SAFETY: `pd` is a valid physical device owned by `instance`.
+        if let Ok(avail) = unsafe { instance.enumerate_device_extension_properties(pd) } {
+            let has_ext = |needle: &CStr| {
+                avail.iter().any(|p| {
+                    // SAFETY: `extension_name` is a NUL-terminated fixed-size C string.
+                    let ext = unsafe { CStr::from_ptr(p.extension_name.as_ptr()) };
+                    ext == needle
+                })
+            };
+
+            if has_ext(ash::ext::extended_dynamic_state::NAME) {
+                let mut eds1_q = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
+                let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut eds1_q);
+                // SAFETY: `pd` is a valid Vulkan 1.1+ physical device owned by `instance`.
+                unsafe { instance.get_physical_device_features2(pd, &mut feats2) };
+                if eds1_q.extended_dynamic_state == vk::TRUE {
+                    enable_eds1 = true;
+                    enabled_exts.push(ash::ext::extended_dynamic_state::NAME.as_ptr());
+                }
+            }
+
+            if enable_eds1 && has_ext(ash::ext::extended_dynamic_state3::NAME) {
+                let mut eds3_q = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+                let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut eds3_q);
+                // SAFETY: `pd` is a valid Vulkan 1.1+ physical device owned by `instance`.
+                unsafe { instance.get_physical_device_features2(pd, &mut feats2) };
+                if eds3_q.extended_dynamic_state3_color_blend_enable == vk::TRUE
+                    && eds3_q.extended_dynamic_state3_color_blend_equation == vk::TRUE
+                    && eds3_q.extended_dynamic_state3_color_write_mask == vk::TRUE
+                {
+                    enable_eds3 = true;
+                    enabled_exts.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
+                }
+            }
+
+            #[cfg(unix)]
+            {
                 let has_mem_fd = has_ext(ash::khr::external_memory_fd::NAME);
                 let has_sem_fd = has_ext(ash::khr::external_semaphore_fd::NAME);
                 if has_mem_fd && has_sem_fd {
@@ -366,16 +434,51 @@ impl VkContext {
         let queue_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(qfam)
             .queue_priorities(&priorities)];
-        let dev_info = vk::DeviceCreateInfo::default()
+        let mut eds1_feat = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default()
+            .extended_dynamic_state(true);
+        let mut eds3_feat = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
+            .extended_dynamic_state3_color_blend_enable(true)
+            .extended_dynamic_state3_color_blend_equation(true)
+            .extended_dynamic_state3_color_write_mask(true);
+        let mut dev_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&enabled_exts);
-        // SAFETY: `pd` and `dev_info` are valid for device creation.
+        if enable_eds1 {
+            dev_info = dev_info.push_next(&mut eds1_feat);
+        }
+        if enable_eds3 {
+            dev_info = dev_info.push_next(&mut eds3_feat);
+        }
+        // SAFETY: `pd`, `dev_info`, and chained feature structs stay live for device creation.
         let device = unsafe { instance.create_device(pd, &dev_info, None) }
             .map_err(|e| format!("vkCreateDevice failed: {e}"))?;
         // SAFETY: `qfam` index 0 was requested in `dev_info`.
         let queue = unsafe { device.get_device_queue(qfam, 0) };
         // SAFETY: `pd` is valid.
         let mem_props = unsafe { instance.get_physical_device_memory_properties(pd) };
+
+        let dynamic_state = if enable_eds3 {
+            DynamicStateLevel::FullDynamic
+        } else if enable_eds1 {
+            DynamicStateLevel::DepthDynamic
+        } else {
+            DynamicStateLevel::Baseline
+        };
+        let eds1 =
+            enable_eds1.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
+        let eds3 =
+            enable_eds3.then(|| ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
+
+        let initial_cache = load_pipeline_cache_bytes();
+        let pc_info = vk::PipelineCacheCreateInfo::default().initial_data(&initial_cache);
+        // SAFETY: `device` is valid and `initial_cache` stays live for the call.
+        let pipeline_cache = unsafe { device.create_pipeline_cache(&pc_info, None) }
+            .or_else(|_| {
+                let empty = vk::PipelineCacheCreateInfo::default();
+                // SAFETY: `device` is valid.
+                unsafe { device.create_pipeline_cache(&empty, None) }
+            })
+            .unwrap_or(vk::PipelineCache::null());
 
         #[cfg(unix)]
         let (ext_mem_fd, ext_sem_fd) = if can_share_fd {
@@ -437,11 +540,16 @@ impl VkContext {
             cmd_buf: cmd_bufs[0],
             fence: fences[0],
             desc_pool,
+            pipeline_cache,
+            pipeline_cache_dirty: AtomicBool::new(false),
             mem_props,
             device_name,
             device_kind,
             device_uuid,
             driver_uuid,
+            dynamic_state,
+            eds1,
+            eds3,
             #[cfg(unix)]
             ext_mem_fd,
             #[cfg(unix)]
@@ -468,11 +576,15 @@ impl VkContext {
         type_bits: u32,
         required: vk::MemoryPropertyFlags,
         preferred: vk::MemoryPropertyFlags,
+        min_preferred_heap_bytes: u64,
     ) -> Result<u32, String> {
         let count = self.mem_props.memory_type_count as usize;
         for (i, ty) in self.mem_props.memory_types.iter().enumerate().take(count) {
             if (type_bits & (1u32 << i)) != 0 && ty.property_flags.contains(required | preferred) {
-                return Ok(i as u32);
+                let heap_size = self.mem_props.memory_heaps[ty.heap_index as usize].size;
+                if heap_size >= min_preferred_heap_bytes {
+                    return Ok(i as u32);
+                }
             }
         }
         for (i, ty) in self.mem_props.memory_types.iter().enumerate().take(count) {
@@ -500,22 +612,31 @@ impl VkContext {
             .map_err(|e| format!("vkCreateBuffer failed: {e}"))?;
         // SAFETY: `handle` is a valid buffer on `self.device`.
         let reqs = unsafe { self.device.get_buffer_memory_requirements(handle) };
-        let (required, preferred, map_host) = match mem {
-            BufferMem::DeviceLocal => {
-                (vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty(), false)
-            }
+        let (required, preferred, min_pref_heap, map_host) = match mem {
+            BufferMem::DeviceLocal => (
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                vk::MemoryPropertyFlags::empty(),
+                0u64,
+                false,
+            ),
+            // Prefer ReBAR (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`) when the
+            // GPU exposes a large (>= 512 MiB) host-visible VRAM heap so uploads bypass
+            // PCIe reads, while avoiding small 256 MiB non-ReBAR BAR apertures.
             BufferMem::HostUpload => (
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                vk::MemoryPropertyFlags::empty(),
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                512 * 1024 * 1024,
                 true,
             ),
             BufferMem::HostReadback => (
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                 vk::MemoryPropertyFlags::HOST_CACHED,
+                0u64,
                 true,
             ),
         };
-        let mem_idx = self.find_memory_type(reqs.memory_type_bits, required, preferred)?;
+        let mem_idx =
+            self.find_memory_type(reqs.memory_type_bits, required, preferred, min_pref_heap)?;
         let alloc =
             vk::MemoryAllocateInfo::default().allocation_size(reqs.size).memory_type_index(mem_idx);
         // SAFETY: `mem_idx` came from `self.mem_props` matching `reqs`.
@@ -573,6 +694,7 @@ impl VkContext {
             req.memory_type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             vk::MemoryPropertyFlags::empty(),
+            0,
         ) {
             Ok(idx) => idx,
             Err(e) => {
@@ -737,6 +859,7 @@ impl VkContext {
             reqs.memory_type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             vk::MemoryPropertyFlags::empty(),
+            0,
         )?;
         let alloc =
             vk::MemoryAllocateInfo::default().allocation_size(reqs.size).memory_type_index(mem_idx);
@@ -859,11 +982,11 @@ impl VkContext {
             .module(module)
             .name(entry);
         let cp_info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-        // SAFETY: `module` and `layout` are valid; `entry` is `"main"`.
-        let pipeline = unsafe {
-            self.device.create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None)
-        }
-        .map_err(|(_, e)| format!("vkCreateComputePipelines failed: {e}"))?[0];
+        // SAFETY: `module`, `layout`, and `pipeline_cache` are valid; `entry` is `"main"`.
+        let pipeline =
+            unsafe { self.device.create_compute_pipelines(self.pipeline_cache, &[cp_info], None) }
+                .map_err(|(_, e)| format!("vkCreateComputePipelines failed: {e}"))?[0];
+        self.pipeline_cache_dirty.store(true, Ordering::Relaxed);
 
         // SAFETY: Shader module is no longer needed after pipeline creation.
         unsafe { self.device.destroy_shader_module(module, None) };
@@ -995,16 +1118,71 @@ impl VkContext {
         })
     }
 
+    /// Canonicalizes `key` by zeroing fields driven via Vulkan extended dynamic state.
+    #[inline]
+    pub fn canonical_pipeline_key(&self, key: PipelineKey) -> PipelineKey {
+        match self.dynamic_state {
+            DynamicStateLevel::FullDynamic => PipelineKey::UNIVERSAL,
+            DynamicStateLevel::DepthDynamic => PipelineKey { ztst: 1, depth_write: false, ..key },
+            DynamicStateLevel::Baseline => key,
+        }
+    }
+
+    /// Pre-compiles the universal pipeline (under `FullDynamic`) or the most common
+    /// PS2 GS pipeline permutations in one batched `vkCreateGraphicsPipelines` call
+    /// backed by `self.pipeline_cache` so fights never hitch on shader compilation.
+    pub fn prewarm_gfx_pipelines(&self, gfx: &mut GraphicsPipelines) -> Result<(), String> {
+        let keys: Vec<PipelineKey> = match self.dynamic_state {
+            DynamicStateLevel::FullDynamic => vec![PipelineKey::UNIVERSAL],
+            DynamicStateLevel::DepthDynamic => {
+                let mut v = Vec::new();
+                for blend_kind in [0u8, 1, 2, 3, 4, 5, 6] {
+                    for color_mask in [0x0Fu8, 0x07, 0x00] {
+                        v.push(PipelineKey { blend_kind, ztst: 1, depth_write: false, color_mask });
+                    }
+                }
+                v
+            }
+            DynamicStateLevel::Baseline => {
+                let mut v = Vec::new();
+                for blend_kind in [0u8, 1, 2, 3, 4] {
+                    for (ztst, depth_write) in [(1u8, false), (1, true), (2, true), (2, false)] {
+                        v.push(PipelineKey { blend_kind, ztst, depth_write, color_mask: 0x0F });
+                    }
+                }
+                v
+            }
+        };
+        let missing: Vec<PipelineKey> = keys
+            .into_iter()
+            .map(|k| self.canonical_pipeline_key(k))
+            .filter(|k| !gfx.cache.contains_key(k))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.create_gfx_pipelines_batch(gfx, &missing)
+    }
+
     /// Returns (creating lazily if needed) the graphics pipeline for `key`.
     pub fn get_or_create_gfx_pipeline(
         &self,
         gfx: &mut GraphicsPipelines,
         key: PipelineKey,
     ) -> Result<vk::Pipeline, String> {
-        if let Some(&pipe) = gfx.cache.get(&key) {
+        let canon = self.canonical_pipeline_key(key);
+        if let Some(&pipe) = gfx.cache.get(&canon) {
             return Ok(pipe);
         }
+        self.create_gfx_pipelines_batch(gfx, &[canon])?;
+        Ok(gfx.cache[&canon])
+    }
 
+    fn create_gfx_pipelines_batch(
+        &self,
+        gfx: &mut GraphicsPipelines,
+        keys: &[PipelineKey],
+    ) -> Result<(), String> {
         let entry = c"main";
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
@@ -1064,48 +1242,69 @@ impl VkContext {
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
 
-        let compare_op = match key.ztst {
-            0 => vk::CompareOp::NEVER,
-            1 => vk::CompareOp::ALWAYS,
-            2 => vk::CompareOp::GREATER_OR_EQUAL,
-            _ => vk::CompareOp::GREATER,
-        };
-        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(true)
-            .depth_write_enable(key.depth_write)
-            .depth_compare_op(compare_op);
-
-        let write_mask = vk::ColorComponentFlags::from_raw(u32::from(key.color_mask & 0x0F));
-        let blend_att = build_blend_attachment(key.blend_kind, write_mask);
-        let blend_atts = [blend_att];
-        let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_atts);
-        let dyn_states = [
+        let mut dyn_states = vec![
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
             vk::DynamicState::BLEND_CONSTANTS,
         ];
+        if self.eds1.is_some() {
+            dyn_states.push(vk::DynamicState::DEPTH_WRITE_ENABLE);
+            dyn_states.push(vk::DynamicState::DEPTH_COMPARE_OP);
+        }
+        if self.eds3.is_some() {
+            dyn_states.push(vk::DynamicState::COLOR_BLEND_ENABLE_EXT);
+            dyn_states.push(vk::DynamicState::COLOR_BLEND_EQUATION_EXT);
+            dyn_states.push(vk::DynamicState::COLOR_WRITE_MASK_EXT);
+        }
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
 
-        let gp_info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&input_assembly)
-            .viewport_state(&viewport_state)
-            .rasterization_state(&rasterizer)
-            .multisample_state(&multisample)
-            .depth_stencil_state(&depth_stencil)
-            .color_blend_state(&color_blend)
-            .dynamic_state(&dynamic)
-            .layout(gfx.layout)
-            .render_pass(gfx.render_pass)
-            .subpass(0);
-        // SAFETY: All pipeline create info structs reference live objects on `self.device`.
-        let pipe = unsafe {
-            self.device.create_graphics_pipelines(vk::PipelineCache::null(), &[gp_info], None)
+        let depth_stencils: Vec<vk::PipelineDepthStencilStateCreateInfo<'_>> = keys
+            .iter()
+            .map(|k| {
+                vk::PipelineDepthStencilStateCreateInfo::default()
+                    .depth_test_enable(true)
+                    .depth_write_enable(k.depth_write)
+                    .depth_compare_op(ztst_to_compare_op(k.ztst))
+            })
+            .collect();
+        let blend_atts: Vec<[vk::PipelineColorBlendAttachmentState; 1]> = keys
+            .iter()
+            .map(|k| {
+                let write_mask = vk::ColorComponentFlags::from_raw(u32::from(k.color_mask & 0x0F));
+                [build_blend_attachment(k.blend_kind, write_mask)]
+            })
+            .collect();
+        let color_blends: Vec<vk::PipelineColorBlendStateCreateInfo<'_>> = blend_atts
+            .iter()
+            .map(|att| vk::PipelineColorBlendStateCreateInfo::default().attachments(att))
+            .collect();
+        let gp_infos: Vec<vk::GraphicsPipelineCreateInfo<'_>> = (0..keys.len())
+            .map(|i| {
+                vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&stages)
+                    .vertex_input_state(&vertex_input)
+                    .input_assembly_state(&input_assembly)
+                    .viewport_state(&viewport_state)
+                    .rasterization_state(&rasterizer)
+                    .multisample_state(&multisample)
+                    .depth_stencil_state(&depth_stencils[i])
+                    .color_blend_state(&color_blends[i])
+                    .dynamic_state(&dynamic)
+                    .layout(gfx.layout)
+                    .render_pass(gfx.render_pass)
+                    .subpass(0)
+            })
+            .collect();
+
+        // SAFETY: All pipeline create info structs and backing slices stay live for this call.
+        let pipes =
+            unsafe { self.device.create_graphics_pipelines(self.pipeline_cache, &gp_infos, None) }
+                .map_err(|(_, e)| format!("vkCreateGraphicsPipelines failed: {e}"))?;
+        self.pipeline_cache_dirty.store(true, Ordering::Relaxed);
+        for (&k, pipe) in keys.iter().zip(pipes) {
+            gfx.cache.insert(k, pipe);
         }
-        .map_err(|(_, e)| format!("vkCreateGraphicsPipelines failed: {e}"))?[0];
-        gfx.cache.insert(key, pipe);
-        Ok(pipe)
+        Ok(())
     }
 
     /// Destroys all cached graphics pipelines, shader modules, render pass, and layouts in place.
@@ -1143,13 +1342,24 @@ impl VkContext {
 
     /// Updates a storage buffer binding on a descriptor set.
     pub fn write_desc_ssbo(&self, set: vk::DescriptorSet, binding: u32, buf: &Buffer) {
-        let info = [vk::DescriptorBufferInfo { buffer: buf.handle, offset: 0, range: buf.size }];
+        self.write_desc_ssbo_raw(set, binding, buf.handle, buf.size);
+    }
+
+    /// Updates a storage buffer binding on a descriptor set using a raw Vulkan buffer handle.
+    pub fn write_desc_ssbo_raw(
+        &self,
+        set: vk::DescriptorSet,
+        binding: u32,
+        buffer: vk::Buffer,
+        size: u64,
+    ) {
+        let info = [vk::DescriptorBufferInfo { buffer, offset: 0, range: size }];
         let write = vk::WriteDescriptorSet::default()
             .dst_set(set)
             .dst_binding(binding)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&info);
-        // SAFETY: `set` and `buf.handle` are valid.
+        // SAFETY: `set` and `buffer` are valid and cover `size` bytes.
         unsafe { self.device.update_descriptor_sets(&[write], &[]) };
     }
 
@@ -1215,7 +1425,7 @@ impl VkContext {
     }
 
     /// Ends recording and submits `self.cmd_buf` with optional external wait
-    /// (at `TRANSFER`) and signal binary semaphores, without blocking CPU.
+    /// (at `COMPUTE_SHADER | TRANSFER`) and signal binary semaphores, without blocking CPU.
     pub fn submit_async_semaphores(
         &self,
         wait_sem: Option<vk::Semaphore>,
@@ -1231,7 +1441,8 @@ impl VkContext {
                 .map_err(|e| format!("vkResetFences failed: {e}"))?;
             let bufs = [self.cmd_buf];
             let wait_arr = wait_sem.map(|s| [s]);
-            let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+            let wait_stages =
+                [vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER];
             let signal_arr = signal_sem.map(|s| [s]);
             let mut submit_info = vk::SubmitInfo::default().command_buffers(&bufs);
             if let Some(ref ws) = wait_arr {
@@ -1254,6 +1465,96 @@ impl VkContext {
             self.device
                 .wait_for_fences(&[self.fence], true, u64::MAX)
                 .map_err(|e| format!("vkWaitForFences failed: {e}"))
+        }
+    }
+
+    /// Records a targeted barrier synchronizing transfer writes for subsequent
+    /// fragment/compute shader reads and transfer operations.
+    pub fn cmd_transfer_to_shader_barrier(&self) {
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            )];
+        // SAFETY: `self.cmd_buf` is in recording state outside a render pass.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
+        }
+    }
+
+    /// Records a targeted barrier synchronizing compute shader writes for
+    /// subsequent compute/fragment/transfer/attachment stages.
+    pub fn cmd_compute_barrier(&self) {
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            )];
+        // SAFETY: `self.cmd_buf` is in recording state outside a render pass.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
+        }
+    }
+
+    /// Records a targeted barrier synchronizing color/depth render-pass writes
+    /// for subsequent fragment/compute/render-pass reads.
+    pub fn cmd_gfx_to_read_barrier(&self) {
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            )];
+        // SAFETY: `self.cmd_buf` is in recording state outside a render pass.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
         }
     }
 
@@ -1449,12 +1750,12 @@ impl VkContext {
     }
 
     /// Acquires ownership of a shared external buffer from `VK_QUEUE_FAMILY_EXTERNAL`
-    /// before writing into it via transfer commands.
+    /// before writing into it via compute shader (`SHADER_WRITE`).
     #[cfg(unix)]
-    pub fn cmd_acquire_from_external(&self, handle: vk::Buffer, size: u64) {
+    pub fn cmd_acquire_from_external_compute(&self, handle: vk::Buffer, size: u64) {
         let barrier = [vk::BufferMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::empty())
-            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
             .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
             .dst_queue_family_index(self.queue_family)
             .buffer(handle)
@@ -1465,7 +1766,7 @@ impl VkContext {
             self.device.cmd_pipeline_barrier(
                 self.cmd_buf,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
                 &[],
                 &barrier,
@@ -1475,11 +1776,11 @@ impl VkContext {
     }
 
     /// Releases ownership of a shared external buffer to `VK_QUEUE_FAMILY_EXTERNAL`
-    /// after transfer writes complete.
+    /// after compute shader writes complete.
     #[cfg(unix)]
-    pub fn cmd_release_to_external(&self, handle: vk::Buffer, size: u64) {
+    pub fn cmd_release_to_external_compute(&self, handle: vk::Buffer, size: u64) {
         let barrier = [vk::BufferMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(vk::AccessFlags::empty())
             .src_queue_family_index(self.queue_family)
             .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
@@ -1490,7 +1791,7 @@ impl VkContext {
         unsafe {
             self.device.cmd_pipeline_barrier(
                 self.cmd_buf,
-                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -1597,25 +1898,63 @@ impl VkContext {
     }
 
     /// Issues one graphics draw run inside an active render pass, skipping
-    /// redundant pipeline, scissor, blend-constant, and `invert_ate` push-constant
-    /// binds when unchanged since the previous draw in the same render pass.
+    /// redundant pipeline, dynamic depth/blend/mask, scissor, blend-constant,
+    /// and `invert_ate` push-constant binds when unchanged since the previous draw.
     #[allow(clippy::too_many_arguments)]
     pub fn cmd_draw_run_cached(
         &self,
         gfx: &GraphicsPipelines,
         state: &mut RenderPassState,
         pipe: vk::Pipeline,
+        key: PipelineKey,
         scissor: vk::Rect2D,
         blend_fix: f32,
         invert_ate: u32,
         first_vertex: u32,
         vertex_count: u32,
     ) {
-        // SAFETY: Active render pass is compatible with `pipe` and vertex buffer covers range.
+        // SAFETY: Active render pass is compatible with `pipe`, enabled dynamic states
+        // match `self.eds1`/`self.eds3`, and vertex buffer covers range.
         unsafe {
             if state.pipe != pipe {
                 self.device.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::GRAPHICS, pipe);
                 state.pipe = pipe;
+            }
+            if let Some(eds1) = &self.eds1 {
+                if state.depth_write != Some(key.depth_write) {
+                    eds1.cmd_set_depth_write_enable(self.cmd_buf, key.depth_write);
+                    state.depth_write = Some(key.depth_write);
+                }
+                if state.ztst != Some(key.ztst) {
+                    eds1.cmd_set_depth_compare_op(self.cmd_buf, ztst_to_compare_op(key.ztst));
+                    state.ztst = Some(key.ztst);
+                }
+            }
+            if let Some(eds3) = &self.eds3 {
+                let blend_on = key.blend_kind != 0;
+                if state.blend_enable != Some(blend_on) {
+                    eds3.cmd_set_color_blend_enable(self.cmd_buf, 0, &[vk::Bool32::from(blend_on)]);
+                    state.blend_enable = Some(blend_on);
+                }
+                let want_eq =
+                    if blend_on { key.blend_kind } else { state.blend_eq_kind.unwrap_or(1) };
+                if state.blend_eq_kind != Some(want_eq) {
+                    eds3.cmd_set_color_blend_equation(
+                        self.cmd_buf,
+                        0,
+                        &[build_blend_equation_ext(want_eq)],
+                    );
+                    state.blend_eq_kind = Some(want_eq);
+                }
+                let mask = key.color_mask & 0x0F;
+                if state.color_mask != Some(mask) {
+                    eds3.cmd_set_color_write_mask(
+                        self.cmd_buf,
+                        0,
+                        &[vk::ColorComponentFlags::from_raw(u32::from(mask))],
+                    );
+                    state.color_mask = Some(mask);
+                }
             }
             if state.scissor != Some(scissor) {
                 self.device.cmd_set_scissor(self.cmd_buf, 0, &[scissor]);
@@ -1654,6 +1993,15 @@ impl Drop for VkContext {
         // `VulkanGsBackend::drop` before `VkContext` is dropped.
         unsafe {
             let _ = self.device.device_wait_idle();
+            if self.pipeline_cache != vk::PipelineCache::null() {
+                if self.pipeline_cache_dirty.load(Ordering::Relaxed)
+                    && let Ok(bytes) = self.device.get_pipeline_cache_data(self.pipeline_cache)
+                    && !bytes.is_empty()
+                {
+                    save_pipeline_cache_bytes(&bytes);
+                }
+                self.device.destroy_pipeline_cache(self.pipeline_cache, None);
+            }
             self.device.destroy_descriptor_pool(self.desc_pool, None);
             for f in self.fences {
                 self.device.destroy_fence(f, None);
@@ -1665,18 +2013,75 @@ impl Drop for VkContext {
     }
 }
 
-/// Maps `PipelineKey::blend_kind` to a Vulkan color blend attachment state.
-/// Covers all standard PS2 `((A - B) * C) >> 7 + D` blend equations.
-fn build_blend_attachment(
-    blend_kind: u8,
-    write_mask: vk::ColorComponentFlags,
-) -> vk::PipelineColorBlendAttachmentState {
-    if blend_kind == 0 {
-        return vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(false)
-            .color_write_mask(write_mask);
+/// Maximum on-disk Vulkan pipeline cache size accepted when loading (64 MiB).
+const MAX_PIPELINE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn pipeline_cache_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("ps2emu").join("vk-pipeline-cache-v1.bin"));
     }
-    let (src_c, dst_c, op_c) = match blend_kind {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return Some(
+            PathBuf::from(home).join(".cache").join("ps2emu").join("vk-pipeline-cache-v1.bin"),
+        );
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        return Some(PathBuf::from(local).join("ps2emu").join("vk-pipeline-cache-v1.bin"));
+    }
+    None
+}
+
+fn load_pipeline_cache_bytes() -> Vec<u8> {
+    let Some(path) = pipeline_cache_path() else {
+        return Vec::new();
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Vec::new();
+    };
+    if meta.len() == 0 || meta.len() > MAX_PIPELINE_CACHE_BYTES {
+        return Vec::new();
+    }
+    std::fs::read(&path).unwrap_or_default()
+}
+
+fn save_pipeline_cache_bytes(bytes: &[u8]) {
+    let Some(path) = pipeline_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[inline]
+const fn ztst_to_compare_op(ztst: u8) -> vk::CompareOp {
+    match ztst {
+        0 => vk::CompareOp::NEVER,
+        1 => vk::CompareOp::ALWAYS,
+        2 => vk::CompareOp::GREATER_OR_EQUAL,
+        _ => vk::CompareOp::GREATER,
+    }
+}
+
+/// Maps `PipelineKey::blend_kind` (`1..=28`) to `(src_color, dst_color, color_op)`
+/// covering all standard PS2 `((A - B) * C) >> 7 + D` blend equations.
+#[inline]
+const fn blend_factors(blend_kind: u8) -> (vk::BlendFactor, vk::BlendFactor, vk::BlendOp) {
+    match blend_kind {
         // 1: Cs*As + Cd*(1-As)
         1 => (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
         // 2: Cs*As + Cd
@@ -1745,7 +2150,20 @@ fn build_blend_attachment(
         ),
         // Fallback: standard src-alpha lerp
         _ => (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
-    };
+    }
+}
+
+/// Maps `PipelineKey::blend_kind` to a static Vulkan color blend attachment state.
+fn build_blend_attachment(
+    blend_kind: u8,
+    write_mask: vk::ColorComponentFlags,
+) -> vk::PipelineColorBlendAttachmentState {
+    if blend_kind == 0 {
+        return vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(write_mask);
+    }
+    let (src_c, dst_c, op_c) = blend_factors(blend_kind);
     vk::PipelineColorBlendAttachmentState::default()
         .blend_enable(true)
         .src_color_blend_factor(src_c)
@@ -1755,4 +2173,18 @@ fn build_blend_attachment(
         .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
         .alpha_blend_op(vk::BlendOp::ADD)
         .color_write_mask(write_mask)
+}
+
+/// Maps `PipelineKey::blend_kind` to a dynamic `VK_EXT_extended_dynamic_state3`
+/// color blend equation matching [`build_blend_attachment`].
+#[inline]
+fn build_blend_equation_ext(blend_kind: u8) -> vk::ColorBlendEquationEXT {
+    let (src_c, dst_c, op_c) = blend_factors(blend_kind);
+    vk::ColorBlendEquationEXT::default()
+        .src_color_blend_factor(src_c)
+        .dst_color_blend_factor(dst_c)
+        .color_blend_op(op_c)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+        .alpha_blend_op(vk::BlendOp::ADD)
 }

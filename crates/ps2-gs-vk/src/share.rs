@@ -7,9 +7,9 @@ use ash::vk;
 
 use crate::vulkan::{Buffer, VkContext};
 
-/// Number of buffers in the ring: one displayed by OpenGL, one queued for the
-/// host thread, and one free for the worker thread's next Vulkan submission.
-const RING_SLOTS: usize = 3;
+/// Number of buffers in the ring: one displayed by OpenGL, up to two queued
+/// for the host thread across VSync jitter, and one free for the next Vulkan frame.
+const RING_SLOTS: usize = 4;
 
 /// Exported buffer and binary semaphores handed once to the front end
 /// (`forge_app::screen::SharedBuffer`).

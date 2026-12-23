@@ -690,11 +690,34 @@ impl Gs {
                         above_row * row_bytes
                     };
                     let d_off = dst_row * row_bytes;
-                    for i in 0..row_bytes {
-                        let avg =
-                            (u16::from(out_rgba[a_off + i]) + u16::from(out_rgba[b_off + i]) + 1)
+                    if a_off == b_off {
+                        out_rgba.copy_within(a_off..a_off + row_bytes, d_off);
+                    } else if a_off + row_bytes == d_off && d_off + row_bytes == b_off {
+                        // Exact bit-for-bit SWAR rounding average `(a + b + 1) >> 1`
+                        // across 8 bytes at a time over disjoint row slices.
+                        let (row_a, rest) =
+                            out_rgba[a_off..b_off + row_bytes].split_at_mut(row_bytes);
+                        let (row_d, row_b) = rest.split_at_mut(row_bytes);
+                        let mut i = 0usize;
+                        while i + 8 <= row_bytes {
+                            let a = u64::from_ne_bytes(row_a[i..i + 8].try_into().unwrap());
+                            let b = u64::from_ne_bytes(row_b[i..i + 8].try_into().unwrap());
+                            let avg = (a | b) - (((a ^ b) & 0xFEFE_FEFE_FEFE_FEFE) >> 1);
+                            row_d[i..i + 8].copy_from_slice(&avg.to_ne_bytes());
+                            i += 8;
+                        }
+                        while i < row_bytes {
+                            row_d[i] = ((u16::from(row_a[i]) + u16::from(row_b[i]) + 1) >> 1) as u8;
+                            i += 1;
+                        }
+                    } else {
+                        for i in 0..row_bytes {
+                            let avg = (u16::from(out_rgba[a_off + i])
+                                + u16::from(out_rgba[b_off + i])
+                                + 1)
                                 >> 1;
-                        out_rgba[d_off + i] = avg as u8;
+                            out_rgba[d_off + i] = avg as u8;
+                        }
                     }
                 }
                 return (w, h * 2, doubled);
