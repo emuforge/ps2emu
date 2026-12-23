@@ -25,11 +25,11 @@ struct DrawMeta {
     // Word 4: ta0 (0..7), ta1 (8..15), aem (16), ate (17), atst (18..20), afail (21..22), aref (24..31)
     uint texa_atest;
     // Word 5: fogcol RGB (0..23), alpha_blend (24), alpha_scale_src (25), pabe (26), scanmsk (27..28),
-    // premultiply (29), premultiply rounds up (30), premultiply by FIX (31)
+    // reserved (29..30), C is FIX (31)
     uint fog_blend;
     // Word 6: clut_slot index (0..N)
     uint clut_slot;
-    // Word 7: alpha_fix (0..7) | use_rt_tex (bit 8) | reserved
+    // Word 7: alpha_fix (0..7) | use_rt_tex (bit 8) | source form (bits 9..11) | reserved
     uint extra;
 };
 
@@ -447,6 +447,9 @@ void main() {
         }
     }
 
+    // Blending uses the alpha from before FBA, which only changes what is stored.
+    float source_a = col.a;
+
     // FBA bit sets bit 7 of output alpha.
     bool fba = (m.clamp_u_info & 0x80000000u) != 0u;
     if (fba) {
@@ -466,13 +469,25 @@ void main() {
         }
     }
 
-    // `Cs * C >> 7` with C = As or FIX, for equations that add it to Cd, take it
-    // from Cd or store it. Subtracting rounds up, as `(0 - Cs) * C` is negative
-    // when it is shifted. The target's 8 bits clamp as `COLCLAMP` does.
-    if ((m.fog_blend & 0x20000000u) != 0u) {
-        float c = ((m.fog_blend & 0x80000000u) != 0u) ? float(m.extra & 0xFFu) : col.a;
+    // What a blend equation adds to Cd, or takes from it, where that is more than
+    // a blend factor can do (`SourceForm` in lib.rs). `C` is As or FIX, from 0 to
+    // 255 / 128. A product that is subtracted rounds up, as it is negative when
+    // the GS shifts it. The target's 8 bits clamp as `COLCLAMP` does.
+    uint form = (m.extra >> 9u) & 7u;
+    if (form != 0u) {
+        float c = ((m.fog_blend & 0x80000000u) != 0u) ? float(m.extra & 0xFFu) : source_a;
         vec3 scaled = col.rgb * c * (1.0 / 128.0);
-        col.rgb = ((m.fog_blend & 0x40000000u) != 0u) ? ceil(scaled) : floor(scaled);
+        if (form == 1u) {
+            col.rgb = floor(scaled);
+        } else if (form == 2u) {
+            col.rgb = ceil(scaled);
+        } else if (form == 3u) {
+            col.rgb += floor(scaled);
+        } else if (form == 4u) {
+            col.rgb -= ceil(scaled);
+        } else {
+            col.rgb = vec3(c * (255.0 / 128.0));
+        }
     }
 
     out_color = vec4(clamp(col.rgb * (1.0 / 255.0), vec3(0.0), vec3(1.0)), out_a);
