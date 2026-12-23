@@ -272,6 +272,8 @@ pub struct VuJit {
     exit_near_limit_trampoline: *const u8,
     programs: Vec<CachedProgram>,
     active_prog: usize,
+    active_reads_mac: bool,
+    active_reads_status: bool,
     ctx: Box<VuJitContext>,
     asm: Asm,
     cached_code_gen: u64,
@@ -731,6 +733,8 @@ impl VuJit {
             exit_near_limit_trampoline,
             programs: Vec::with_capacity(MAX_CACHED_PROGRAMS),
             active_prog: 0,
+            active_reads_mac: unit == Unit::Vu0,
+            active_reads_status: unit == Unit::Vu0,
             ctx,
             asm,
             cached_code_gen: u64::MAX,
@@ -765,6 +769,8 @@ impl VuJit {
         self.ctx.short_dispatch_ptr = core::ptr::null();
         self.programs.clear();
         self.active_prog = 0;
+        self.active_reads_mac = self.unit == Unit::Vu0;
+        self.active_reads_status = self.unit == Unit::Vu0;
         self.cached_code_gen = u64::MAX;
         self.stats.flushes += 1;
     }
@@ -788,6 +794,8 @@ impl VuJit {
             {
                 self.active_prog = idx;
                 let prog = &self.programs[idx];
+                self.active_reads_mac = prog.code_reads_mac;
+                self.active_reads_status = prog.code_reads_status;
                 self.ctx.dispatch_ptr = prog.dispatch.as_ptr();
                 self.ctx.short_dispatch_ptr = prog.short_dispatch.as_ptr();
                 return;
@@ -814,6 +822,8 @@ impl VuJit {
         self.programs.push(prog);
         self.active_prog = idx;
         let prog = &self.programs[idx];
+        self.active_reads_mac = prog.code_reads_mac;
+        self.active_reads_status = prog.code_reads_status;
         self.ctx.dispatch_ptr = prog.dispatch.as_ptr();
         self.ctx.short_dispatch_ptr = prog.short_dispatch.as_ptr();
     }
@@ -1204,23 +1214,31 @@ impl VuJit {
                 u64::MAX
             };
 
-            let track_mac = self.programs[self.active_prog].code_reads_mac
-                || self.programs[self.active_prog].code_reads_status;
-            let track_status = self.programs[self.active_prog].code_reads_status;
+            let track_mac = self.active_reads_mac || self.active_reads_status;
+            let track_status = self.active_reads_status;
+            let fmac_flags_drained;
             {
                 let ctx = &mut *self.ctx;
                 ctx.cycles = start_at;
                 ctx.fdiv_ready_at = fdiv_ready_at;
-                ctx.efu_ready_at = efu_ready_at;
+                if IS_VU1 {
+                    ctx.efu_ready_at = efu_ready_at;
+                }
 
                 // Transfer any pending 4-cycle FMAC CLIP (and MAC when tracked)
                 // updates into the JIT FIFOs (newest at slot 0, oldest at highest
-                // occupied slot).
-                if vu.fmac.is_active() {
+                // occupied slot). Fast 4-byte OR check skips `hazards` entirely.
+                let any_flags = (vu.fmac.flags[0].cycles_left
+                    | vu.fmac.flags[1].cycles_left
+                    | vu.fmac.flags[2].cycles_left
+                    | vu.fmac.flags[3].cycles_left)
+                    != 0;
+                if any_flags {
                     let mut pending_clips = [(0u8, 0u8); 4];
                     let mut n_clips = 0usize;
                     let mut pending_macs = [(0u8, 0u16); 4];
                     let mut n_macs = 0usize;
+                    let mut any_left = false;
                     for f in &mut vu.fmac.flags {
                         if f.cycles_left > 0 {
                             if f.update_clip {
@@ -1235,12 +1253,22 @@ impl VuJit {
                             }
                             if !f.update_mac && !f.update_clip {
                                 f.cycles_left = 0;
+                            } else {
+                                any_left = true;
                             }
                         }
                     }
+                    fmac_flags_drained = !any_left;
                     if n_clips > 0 {
-                        if n_clips > 1 {
-                            pending_clips[..n_clips].sort_by_key(|a| core::cmp::Reverse(a.0));
+                        // Tiny inline descending insertion sort (at most 4 items).
+                        for i in 1..n_clips {
+                            let cur = pending_clips[i];
+                            let mut j = i;
+                            while j > 0 && pending_clips[j - 1].0 < cur.0 {
+                                pending_clips[j] = pending_clips[j - 1];
+                                j -= 1;
+                            }
+                            pending_clips[j] = cur;
                         }
                         ctx.clip_p_at = [u64::MAX; 4];
                         ctx.clip_p_bits = [0; 4];
@@ -1250,8 +1278,14 @@ impl VuJit {
                         }
                     }
                     if n_macs > 0 {
-                        if n_macs > 1 {
-                            pending_macs[..n_macs].sort_by_key(|a| core::cmp::Reverse(a.0));
+                        for i in 1..n_macs {
+                            let cur = pending_macs[i];
+                            let mut j = i;
+                            while j > 0 && pending_macs[j - 1].0 < cur.0 {
+                                pending_macs[j] = pending_macs[j - 1];
+                                j -= 1;
+                            }
+                            pending_macs[j] = cur;
                         }
                         ctx.mac_p_at = [u64::MAX; 4];
                         ctx.mac_p_val = [0; 4];
@@ -1260,6 +1294,8 @@ impl VuJit {
                             ctx.mac_p_val[i] = u32::from(val);
                         }
                     }
+                } else {
+                    fmac_flags_drained = true;
                 }
 
                 ctx.q = vu.q;
@@ -1267,6 +1303,9 @@ impl VuJit {
                 if IS_VU1 {
                     ctx.p_reg = vu.p;
                     ctx.pending_p = vu.efu.pending_p;
+                    ctx.vif_top = vu.signals.vif_top;
+                } else {
+                    ctx.interlock_released = u8::from(vu.interlock_released);
                 }
                 ctx.i_reg = vu.i;
                 ctx.clip_flags = vu.clip_flags & 0x00FF_FFFF;
@@ -1280,9 +1319,7 @@ impl VuJit {
                 ctx.br_target = 0;
                 ctx.exit_reason = EXIT_LIMIT;
                 ctx.vif_itop = vu.signals.vif_itop;
-                ctx.vif_top = vu.signals.vif_top;
                 ctx.branch_pending = 0;
-                ctx.interlock_released = u8::from(vu.interlock_released);
             }
 
             let mut start_at = start_at;
@@ -1385,7 +1422,9 @@ impl VuJit {
                 vu.q = self.ctx.q;
                 vu.i = self.ctx.i_reg;
                 vu.clip_flags = self.ctx.clip_flags & 0x00FF_FFFF;
-                vu.interlock_released = self.ctx.interlock_released != 0;
+                if !IS_VU1 {
+                    vu.interlock_released = self.ctx.interlock_released != 0;
+                }
                 if self.ctx.branch_pending != 0 {
                     vu.branch_pending = true;
                     vu.branch_target = (self.ctx.br_target as u16) & self.code_mask;
@@ -1422,19 +1461,29 @@ impl VuJit {
                     }
                 }
 
-                // Advance pending FMAC hazard/MAC-flag slots for elapsed JIT cycles.
-                if !xgkick_handled && delta > 0 && vu.fmac.is_active() {
-                    let steps = delta.min(4);
-                    for _ in 0..steps {
-                        if track_mac {
-                            vu.fmac.tick(&mut 0u16, &mut 0u32, &mut 0u16);
-                        } else {
-                            vu.fmac.tick(&mut vu.mac_flags, &mut 0u32, &mut vu.status_flags);
+                // Advance any remaining FMAC hazard or untracked MAC-flag slots.
+                if !xgkick_handled && delta > 0 {
+                    let any_haz = (vu.fmac.hazards[0].cycles_left
+                        | vu.fmac.hazards[1].cycles_left
+                        | vu.fmac.hazards[2].cycles_left
+                        | vu.fmac.hazards[3].cycles_left
+                        | vu.fmac.hazards[4].cycles_left
+                        | vu.fmac.hazards[5].cycles_left)
+                        != 0;
+                    if any_haz || !fmac_flags_drained {
+                        let steps = delta.min(4);
+                        for _ in 0..steps {
+                            if track_mac {
+                                vu.fmac.tick(&mut 0u16, &mut 0u32, &mut 0u16);
+                            } else {
+                                vu.fmac.tick(&mut vu.mac_flags, &mut 0u32, &mut vu.status_flags);
+                            }
                         }
                     }
                 }
 
                 // Drain 4-cycle JIT MAC/Status FIFO when tracked (oldest slot 3 down to 0).
+                let mut next_flag_slot = 0usize;
                 if track_mac {
                     vu.mac_flags = self.ctx.mac_flags as u16;
                     if track_status {
@@ -1454,19 +1503,29 @@ impl VuJit {
                                 }
                             } else {
                                 let rem = (at - end_at).min(4) as u8;
-                                let idx = vu
-                                    .fmac
-                                    .flags
-                                    .iter()
-                                    .position(|e| e.cycles_left == rem && !e.update_mac)
-                                    .or_else(|| {
-                                        vu.fmac.flags.iter().position(|e| e.cycles_left == 0)
-                                    });
-                                if let Some(idx) = idx {
-                                    let slot = &mut vu.fmac.flags[idx];
+                                if fmac_flags_drained && next_flag_slot < 4 {
+                                    let slot = &mut vu.fmac.flags[next_flag_slot];
                                     slot.cycles_left = rem;
                                     slot.update_mac = true;
                                     slot.mac = val;
+                                    slot.update_clip = false;
+                                    slot.clip_bits = 0;
+                                    next_flag_slot += 1;
+                                } else {
+                                    let idx = vu
+                                        .fmac
+                                        .flags
+                                        .iter()
+                                        .position(|e| e.cycles_left == rem && !e.update_mac)
+                                        .or_else(|| {
+                                            vu.fmac.flags.iter().position(|e| e.cycles_left == 0)
+                                        });
+                                    if let Some(idx) = idx {
+                                        let slot = &mut vu.fmac.flags[idx];
+                                        slot.cycles_left = rem;
+                                        slot.update_mac = true;
+                                        slot.mac = val;
+                                    }
                                 }
                             }
                         }
@@ -1486,14 +1545,36 @@ impl VuJit {
                         let bits = (self.ctx.clip_p_bits[k] & 0x3F) as u8;
                         if at <= end_at {
                             vu.clip_flags = ((vu.clip_flags << 6) | u32::from(bits)) & 0x00FF_FFFF;
-                        } else if let Some(slot) =
-                            vu.fmac.flags.iter_mut().find(|e| e.cycles_left == 0)
-                        {
-                            slot.cycles_left = (at - end_at).min(4) as u8;
-                            slot.update_mac = false;
-                            slot.mac = 0;
-                            slot.update_clip = true;
-                            slot.clip_bits = bits;
+                        } else {
+                            let rem = (at - end_at).min(4) as u8;
+                            if fmac_flags_drained {
+                                if let Some(slot) = vu.fmac.flags[..next_flag_slot]
+                                    .iter_mut()
+                                    .find(|e| e.cycles_left == rem && !e.update_clip)
+                                {
+                                    slot.update_clip = true;
+                                    slot.clip_bits = bits;
+                                } else if next_flag_slot < 4 {
+                                    let slot = &mut vu.fmac.flags[next_flag_slot];
+                                    slot.cycles_left = rem;
+                                    slot.update_mac = false;
+                                    slot.mac = 0;
+                                    slot.update_clip = true;
+                                    slot.clip_bits = bits;
+                                    next_flag_slot += 1;
+                                }
+                            } else if let Some(idx) = vu
+                                .fmac
+                                .flags
+                                .iter()
+                                .position(|e| e.cycles_left == rem && !e.update_clip)
+                                .or_else(|| vu.fmac.flags.iter().position(|e| e.cycles_left == 0))
+                            {
+                                let slot = &mut vu.fmac.flags[idx];
+                                slot.cycles_left = rem;
+                                slot.update_clip = true;
+                                slot.clip_bits = bits;
+                            }
                         }
                     }
                     // Keep `clip_p_at` clean (`[u64::MAX; 4]`) so normal entries without
@@ -1742,7 +1823,8 @@ impl VuJit {
         self.asm.clear();
         let mut slow_exits: Vec<(Label, u16, i32)> = Vec::new();
         let mut stall_limit_exits: Vec<(Label, u16, Option<u16>)> = Vec::new();
-        let mut fdiv_near_limit_exits: Vec<(Label, u16, Option<u16>)> = Vec::new();
+        // `(label, pc_at, delay_fallthrough, commit_fdiv)`
+        let mut fdiv_near_limit_exits: Vec<(Label, u16, Option<u16>, bool)> = Vec::new();
         let mut mid_limit_exits: Vec<(Label, u16, i32, Option<u16>)> = Vec::new();
         let mut pending_links: Vec<VuPendingLink> = Vec::new();
 
@@ -2188,20 +2270,31 @@ impl VuJit {
             self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
         }
 
-        // Cold FDIV-stall near-limit exits: fast-forward `R13` to `fdiv_ready_at`
-        // (`RDX < R14`) and let the outer loop dispatch a step-checked tail block.
-        for (lbl, pc_at, delay_fallthrough) in fdiv_near_limit_exits {
+        // Cold FDIV/EFU-stall near-limit exits: fast-forward `R13` to `RDX < R14`.
+        // When not in a branch delay slot, jump directly into `short_dispatch[pc_at >> 3]`
+        // (committing completed FDIV `Q` first) to avoid a Rust trampoline round-trip!
+        for (lbl, pc_at, delay_fallthrough, commit_fdiv) in fdiv_near_limit_exits {
             self.asm.bind(lbl);
             self.asm.mov_rr64(Reg::R13, Reg::Rdx);
-            self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(pc_at));
             if let Some(fallthrough) = delay_fallthrough {
+                self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(pc_at));
                 self.asm.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
                 self.asm.cmp_ri32(Reg::Rax, i32::from(fallthrough));
                 self.asm.setcc(Cc::Ne, Reg::Rax);
                 self.asm.mov_mr8(Reg::Rbp, OFF_BRANCH_PENDING, Reg::Rax);
+                self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
+                self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+            } else {
+                if commit_fdiv {
+                    self.asm.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_Q);
+                    self.asm.mov_mr32(Reg::Rbp, OFF_Q, Reg::Rcx);
+                    self.asm.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT, u32::MAX);
+                    self.asm.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT + 4, u32::MAX);
+                }
+                self.asm.mov_rm64(Reg::Rax, Reg::Rbp, OFF_SHORT_DISPATCH_PTR);
+                self.asm.mov_ri32(Reg::Rdi, u32::from(pc_at));
+                self.asm.jmp_mem(Reg::Rax, i32::from(pc_at));
             }
-            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
-            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
         }
 
         self.code.align(16);
@@ -3039,7 +3132,7 @@ fn emit_pair(
     vfc: &mut VuVfCache,
     slow_exits: &mut Vec<(Label, u16, i32)>,
     stall_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
-    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
+    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>, bool)>,
 ) {
     // Hardware checks FDIV structural/WAITQ stall BEFORE issuing either the upper
     // or lower instruction of the pair. Running this guard before `emit_upper`
@@ -4515,7 +4608,7 @@ fn emit_efu_pair_guard(
     delay_fallthrough: Option<u16>,
     is_efu: bool,
     stall_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
-    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
+    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>, bool)>,
 ) {
     let lbl_ok = a.new_label();
     let lbl_ready = a.new_label();
@@ -4538,7 +4631,7 @@ fn emit_efu_pair_guard(
     a.jcc(Cc::Ae, lbl_stall_limit);
     if !step_checked {
         let lbl_efu_near = a.new_label();
-        fdiv_near_limit_exits.push((lbl_efu_near, cur_pc, delay_fallthrough));
+        fdiv_near_limit_exits.push((lbl_efu_near, cur_pc, delay_fallthrough, false));
         a.lea_mem(Reg::Rax, Reg::Rdx, remaining_cycles);
         a.cmp_rr64(Reg::Rax, Reg::R14);
         a.jcc(Cc::A, lbl_efu_near);
@@ -4571,7 +4664,7 @@ fn emit_fdiv_pair_guard(
     delay_fallthrough: Option<u16>,
     clear_ready_at: bool,
     stall_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
-    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
+    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>, bool)>,
 ) {
     let lbl_ok = a.new_label();
     let lbl_commit = a.new_label();
@@ -4592,10 +4685,10 @@ fn emit_fdiv_pair_guard(
     a.jcc(Cc::Ae, lbl_stall_limit);
     if !step_checked {
         // If fast-forwarding to `rdx` would leave fewer than `remaining_cycles`
-        // before `r14`, exit at `cur_pc` with `R13 = rdx` (`EXIT_NEAR_LIMIT`)
-        // so the rest of this block never overshoots `r14`.
+        // before `r14`, jump straight into `short_dispatch[cur_pc >> 3]` with
+        // `R13 = rdx` so the rest of this block never overshoots `r14`.
         let lbl_fdiv_near = a.new_label();
-        fdiv_near_limit_exits.push((lbl_fdiv_near, cur_pc, delay_fallthrough));
+        fdiv_near_limit_exits.push((lbl_fdiv_near, cur_pc, delay_fallthrough, true));
         a.lea_mem(Reg::Rax, Reg::Rdx, remaining_cycles);
         a.cmp_rr64(Reg::Rax, Reg::R14);
         a.jcc(Cc::A, lbl_fdiv_near);
@@ -5923,6 +6016,69 @@ mod tests {
         assert_eq!(vu_j.vf[4], [f(25.0); 4]);
         assert_eq!(vu_j.vf[5], [f(9.0); 4]);
         assert_eq!(vu_j.vf[6], vu_i.vf[6]);
+        assert_eq!(jit.stats().interp_cycles, 0);
+    }
+
+    #[test]
+    fn vu1_jit_writeback_preserves_interleaved_mac_and_clip_slots() {
+        // Exercises exiting a VU1 JIT slice with all 4 `vu.fmac.flags` slots occupied
+        // by interleaved MAC and CLIP updates (`rem = 1, 2, 3, 4`), then resuming across
+        // a mid-drain slice boundary so neither MAC nor CLIP updates are ever dropped.
+        let mut vu_i = Vu::new(Unit::Vu1);
+        vu_i.vf[1] = [f(-2.0), f(0.0), f(3.0), f(1.0)]; // CLIP vs w=1 -> -x and +z out-of-bounds
+        vu_i.vf[2] = [f(0.0), f(-5.0), f(0.0), f(1.0)]; // CLIP vs w=1 -> -y out-of-bounds
+        vu_i.vf[3] = [f(1.0), f(-1.0), f(0.0), f(2.0)];
+        vu_i.vi[2] = 0xFFFF;
+
+        let u_nop = enc_u_nop(UpperCtrl::default());
+        let u_nop_e = enc_u_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
+        let u_add = |dest: u32, ft: u32, fs: u32, fd: u32| -> u32 {
+            (dest << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 0x28
+        };
+        // CLIPw.xyz vf[fs], vf[ft]w (upper Special2: dest=0xE, op_hi=7, op_lo=3 -> 0x3F).
+        let u_clip = |fs: u32, ft: u32| -> u32 {
+            (0xEu32 << 21) | (ft << 16) | (fs << 11) | (7u32 << 6) | 0x3F
+        };
+        let l_nop = 0x8000_033Cu32;
+        // FMAND vi[it], vi[is]: op1=0x1A -> forces `code_reads_mac = true`.
+        let l_fmand = |it: u32, is: u32| -> u32 { (0x1Au32 << 25) | (it << 16) | (is << 11) };
+        // FCGET vi[it]: op1=0x1C -> reads low 12 bits of CLIP.
+        let l_fcget = |it: u32| -> u32 { (0x1Cu32 << 25) | (it << 16) };
+
+        let prog: &[(u32, u32)] = &[
+            // Cycles 0..3: interleaved MAC + CLIP filling all 4 4-cycle slots at t=4.
+            (u_add(0xF, 3, 1, 4), l_nop), // [0] t=0: MAC due at 4 (rem=1)
+            (u_clip(1, 1), l_nop),        // [1] t=1: CLIP due at 5 (rem=2)
+            (u_add(0xF, 3, 2, 5), l_nop), // [2] t=2: MAC due at 6 (rem=3)
+            (u_clip(2, 2), l_nop),        // [3] t=3: CLIP due at 7 (rem=4)
+            // After slicing right at t=4 and t=6, read MAC & CLIP as each lands.
+            (u_nop, l_fmand(5, 2)), // [4] vi5 reads [0]'s MAC (keeping [0] live!)
+            (u_nop, l_fcget(6)),    // [5] vi6 reads [1]'s CLIP
+            (u_nop, l_fmand(3, 2)), // [6] vi3 reads [2]'s MAC (keeping [2] live!)
+            (u_nop, l_fcget(4)),    // [7] vi4 reads [3]'s CLIP
+            (u_nop_e, l_nop),       // [8]
+            (u_nop, l_nop),         // [9]
+        ];
+        for (idx, &(u, l)) in prog.iter().enumerate() {
+            vu_i.write_micro_pair(idx, u, l);
+        }
+        vu_i.start_micro(0);
+
+        let mut vu_j = vu_i.clone();
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        for &target in &[4u64, 6, 8, 16] {
+            vu_i.catch_up(target);
+            jit.catch_up(&mut vu_j, target);
+            assert_eq!(vu_j.at, vu_i.at);
+            assert_eq!(vu_j.mac_flags, vu_i.mac_flags);
+            assert_eq!(vu_j.clip_flags, vu_i.clip_flags);
+            assert_eq!(vu_j.vi, vu_i.vi);
+        }
+        assert!(!vu_j.running);
+        assert_ne!(vu_j.clip_flags, 0);
+        assert_ne!(vu_j.mac_flags, 0);
+        assert_eq!(vu_j.vi[3], vu_i.vi[3]);
+        assert_eq!(vu_j.vi[4], vu_i.vi[4]);
         assert_eq!(jit.stats().interp_cycles, 0);
     }
 }

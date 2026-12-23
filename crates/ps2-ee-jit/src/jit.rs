@@ -1397,6 +1397,10 @@ fn is_inline_mem_op(w: Word) -> bool {
             | op::LWU
             | op::LD
             | op::LQ
+            | op::LWL
+            | op::LWR
+            | op::LDL
+            | op::LDR
             | op::LWC1
             | op::LQC2
             | op::SB
@@ -1404,6 +1408,10 @@ fn is_inline_mem_op(w: Word) -> bool {
             | op::SW
             | op::SD
             | op::SQ
+            | op::SWL
+            | op::SWR
+            | op::SDL
+            | op::SDR
             | op::SWC1
             | op::SQC2
     )
@@ -2195,11 +2203,19 @@ fn can_inline_non_branch(w: Word) -> bool {
         | op::LWU
         | op::LD
         | op::LQ
+        | op::LWL
+        | op::LWR
+        | op::LDL
+        | op::LDR
         | op::SB
         | op::SH
         | op::SW
         | op::SD
         | op::SQ
+        | op::SWL
+        | op::SWR
+        | op::SDL
+        | op::SDR
         | op::LWC1
         | op::SWC1
         | op::LQC2
@@ -2431,6 +2447,10 @@ fn emit_inline_insn(
         | op::LWU
         | op::LD
         | op::LQ
+        | op::LWL
+        | op::LWR
+        | op::LDL
+        | op::LDR
         | op::LWC1
         | op::LQC2 => {
             emit_load(
@@ -2445,7 +2465,17 @@ fn emit_inline_insn(
                 cold_mem_stubs,
             );
         }
-        op::SB | op::SH | op::SW | op::SD | op::SQ | op::SWC1 | op::SQC2 => {
+        op::SB
+        | op::SH
+        | op::SW
+        | op::SD
+        | op::SQ
+        | op::SWL
+        | op::SWR
+        | op::SDL
+        | op::SDR
+        | op::SWC1
+        | op::SQC2 => {
             emit_store(
                 a,
                 w,
@@ -3869,8 +3899,13 @@ fn emit_ps2_minmax_key(a: &mut Asm, reg: Reg, tmp: Reg) {
 #[inline]
 fn can_inline_cop2_sse2(word: u32) -> bool {
     let fmt = ((word >> 21) & 0x1F) as u8;
+    let rd = ((word >> 11) & 0x1F) as u8;
     match fmt {
         0x01 | 0x05 => true, // QMFC2 / QMTC2
+        // CFC2 for VU0 Status (16), MAC (17), I (21), Q (22) when VU0 is idle.
+        0x02 => matches!(rd, 16 | 17 | 21 | 22),
+        // Non-interlocked CTC2 for VU0 Status (16), I (21), Q (22) when VU0 is idle.
+        0x06 => (word & 1) == 0 && matches!(rd, 16 | 21 | 22),
         0x10..=0x1F => {
             let func = (word & 0x3F) as u8;
             match func {
@@ -4019,6 +4054,63 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label) {
             a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
             a.movdqu_xm(Xmm::Xmm0, Reg::Rdx, (rd as i32) * 16);
             a.movdqu_mx(Reg::Rbx, gpr_lo(rt), Xmm::Xmm0);
+        }
+        return;
+    }
+    if fmt == 0x02 {
+        // CFC2 rt, rd (rd in {16=Status, 17=MAC, 21=I, 22=Q}) when VU0 is idle.
+        if rt != 0 {
+            match rd {
+                16 => {
+                    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_STATUS_PTR);
+                    a.movzx_rm16(Reg::Rax, Reg::Rdx, 0);
+                    a.and_ri32(Reg::Rax, 0x0FFF);
+                    a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+                }
+                17 => {
+                    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_MAC_PTR);
+                    a.movzx_rm16(Reg::Rax, Reg::Rdx, 0);
+                    a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+                }
+                21 => {
+                    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_I_PTR);
+                    a.movsxd_rm(Reg::Rax, Reg::Rdx, 0);
+                    a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+                }
+                22 => {
+                    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_Q_PTR);
+                    a.movsxd_rm(Reg::Rax, Reg::Rdx, 0);
+                    a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rax);
+                }
+                _ => unreachable!("non-inlineable CFC2 rd"),
+            }
+        }
+        return;
+    }
+    if fmt == 0x06 {
+        // Non-interlocked CTC2 rt, rd (rd in {16=Status, 21=I, 22=Q}) when VU0 is idle.
+        match rd {
+            16 => {
+                // Sticky bits 11..6 (0x0FC0) are writable; current flags 5..0 are read-only.
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.and_ri32(Reg::Rax, 0x0FC0);
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_STATUS_PTR);
+                a.movzx_rm16(Reg::Rcx, Reg::Rdx, 0);
+                a.and_ri32(Reg::Rcx, 0x003F);
+                a.or_rr32(Reg::Rcx, Reg::Rax);
+                a.mov_mr16(Reg::Rdx, 0, Reg::Rcx);
+            }
+            21 => {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_I_PTR);
+                a.mov_mr32(Reg::Rdx, 0, Reg::Rax);
+            }
+            22 => {
+                a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rt));
+                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_Q_PTR);
+                a.mov_mr32(Reg::Rdx, 0, Reg::Rax);
+            }
+            _ => unreachable!("non-inlineable CTC2 rd"),
         }
         return;
     }
@@ -4506,7 +4598,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         Cop2Outcome::WriteGpr32 { rt, value } => {
             let idx = usize::from(rt) & 0x1F;
             if idx != 0 {
-                gprs[idx] = Reg128::from_u64(i64::from(value) as u64);
+                gprs[idx].set_lo_i32(value);
             }
             0
         }
@@ -5048,6 +5140,91 @@ fn emit_read_from_base(a: &mut Asm, opc: u8, rt: usize, cycles_before: i32, base
                 a.movdqu_mx(Reg::Rbx, gpr_lo(rt), Xmm::Xmm0);
             }
         }
+        op::LWL => {
+            if rt != 0 {
+                // Little-endian LWL: shift = 24 - 8*(addr & 3); merged = (mem << shift) | (old & mask)
+                a.mov_rr32(Reg::Rcx, Reg::Rax);
+                a.and_ri32(Reg::Rcx, 3);
+                a.xor_ri32(Reg::Rcx, 3);
+                a.shl_ri32(Reg::Rcx, 3);
+                a.and_ri32(Reg::Rax, !3);
+                a.mov_rm32_sib(Reg::Rdx, base, Reg::Rax, 0, 0);
+                a.shl_cl32(Reg::Rdx);
+                a.mov_ri32(Reg::R8, u32::MAX);
+                a.shl_cl32(Reg::R8);
+                a.not_r64(Reg::R8);
+                a.mov_rm32(Reg::R9, Reg::Rbx, gpr_lo(rt));
+                a.and_rr64(Reg::R9, Reg::R8);
+                a.or_rr32(Reg::Rdx, Reg::R9);
+                a.movsxd(Reg::Rdx, Reg::Rdx);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rdx);
+            }
+        }
+        op::LWR => {
+            if rt != 0 {
+                // Little-endian LWR: byte == 0 sign-extends all 32 bits; byte 1..=3 merges
+                // into low 32 bits and preserves upper 32 bits of GPR[rt].
+                let lbl_partial = a.new_label();
+                let lbl_lwr_done = a.new_label();
+                a.mov_rr32(Reg::Rcx, Reg::Rax);
+                a.and_ri32(Reg::Rcx, 3);
+                a.and_ri32(Reg::Rax, !3);
+                a.mov_rm32_sib(Reg::Rdx, base, Reg::Rax, 0, 0);
+                a.test_rr32(Reg::Rcx, Reg::Rcx);
+                a.jcc(Cc::Ne, lbl_partial);
+                a.movsxd(Reg::Rdx, Reg::Rdx);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rdx);
+                a.jmp(lbl_lwr_done);
+                a.bind(lbl_partial);
+                a.shl_ri32(Reg::Rcx, 3);
+                a.shr_cl32(Reg::Rdx);
+                a.mov_ri32(Reg::R8, u32::MAX);
+                a.shr_cl32(Reg::R8);
+                a.not_r64(Reg::R8);
+                a.mov_rm32(Reg::R9, Reg::Rbx, gpr_lo(rt));
+                a.and_rr64(Reg::R9, Reg::R8);
+                a.or_rr32(Reg::Rdx, Reg::R9);
+                a.mov_mr32(Reg::Rbx, gpr_lo(rt), Reg::Rdx);
+                a.bind(lbl_lwr_done);
+            }
+        }
+        op::LDL => {
+            if rt != 0 {
+                // Little-endian LDL: shift = 56 - 8*(addr & 7); merged = (mem << shift) | (old & mask)
+                a.mov_rr32(Reg::Rcx, Reg::Rax);
+                a.and_ri32(Reg::Rcx, 7);
+                a.xor_ri32(Reg::Rcx, 7);
+                a.shl_ri32(Reg::Rcx, 3);
+                a.and_ri32(Reg::Rax, !7);
+                a.mov_rm64_sib(Reg::Rdx, base, Reg::Rax, 0, 0);
+                a.shl_cl64(Reg::Rdx);
+                a.mov_ri64(Reg::R8, u64::MAX);
+                a.shl_cl64(Reg::R8);
+                a.not_r64(Reg::R8);
+                a.mov_rm64(Reg::R9, Reg::Rbx, gpr_lo(rt));
+                a.and_rr64(Reg::R9, Reg::R8);
+                a.or_rr64(Reg::Rdx, Reg::R9);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rdx);
+            }
+        }
+        op::LDR => {
+            if rt != 0 {
+                // Little-endian LDR: shift = 8*(addr & 7); merged = (old & keep) | (mem >> shift)
+                a.mov_rr32(Reg::Rcx, Reg::Rax);
+                a.and_ri32(Reg::Rcx, 7);
+                a.shl_ri32(Reg::Rcx, 3);
+                a.and_ri32(Reg::Rax, !7);
+                a.mov_rm64_sib(Reg::Rdx, base, Reg::Rax, 0, 0);
+                a.shr_cl64(Reg::Rdx);
+                a.mov_ri64(Reg::R8, u64::MAX);
+                a.shr_cl64(Reg::R8);
+                a.not_r64(Reg::R8);
+                a.mov_rm64(Reg::R9, Reg::Rbx, gpr_lo(rt));
+                a.and_rr64(Reg::R9, Reg::R8);
+                a.or_rr64(Reg::Rdx, Reg::R9);
+                a.mov_mr64(Reg::Rbx, gpr_lo(rt), Reg::Rdx);
+            }
+        }
         op::LWC1 => {
             a.mov_rm32_sib(Reg::Rcx, base, Reg::Rax, 0, 0);
             a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
@@ -5098,6 +5275,72 @@ fn emit_write_to_base(a: &mut Asm, opc: u8, rt: usize, cycles_before: i32, base:
             a.movdqu_xm(Xmm::Xmm0, Reg::Rbx, gpr_lo(rt));
             a.movdqu_mx_sib(base, Reg::Rax, 0, 0, Xmm::Xmm0);
         }
+        op::SWL => {
+            // Little-endian SWL: shift = 24 - 8*(addr & 3); merged = (mem & keep) | (src >> shift)
+            a.mov_rr32(Reg::Rcx, Reg::Rax);
+            a.and_ri32(Reg::Rcx, 3);
+            a.xor_ri32(Reg::Rcx, 3);
+            a.shl_ri32(Reg::Rcx, 3);
+            a.and_ri32(Reg::Rax, !3);
+            a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            a.shr_cl32(Reg::Rdx);
+            a.mov_ri32(Reg::R8, u32::MAX);
+            a.shr_cl32(Reg::R8);
+            a.not_r64(Reg::R8);
+            a.mov_rm32_sib(Reg::R9, base, Reg::Rax, 0, 0);
+            a.and_rr64(Reg::R9, Reg::R8);
+            a.or_rr32(Reg::R9, Reg::Rdx);
+            a.mov_mr32_sib(base, Reg::Rax, 0, 0, Reg::R9);
+        }
+        op::SWR => {
+            // Little-endian SWR: shift = 8*(addr & 3); merged = (mem & keep) | (src << shift)
+            a.mov_rr32(Reg::Rcx, Reg::Rax);
+            a.and_ri32(Reg::Rcx, 3);
+            a.shl_ri32(Reg::Rcx, 3);
+            a.and_ri32(Reg::Rax, !3);
+            a.mov_rm32(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            a.shl_cl32(Reg::Rdx);
+            a.mov_ri32(Reg::R8, u32::MAX);
+            a.shl_cl32(Reg::R8);
+            a.not_r64(Reg::R8);
+            a.mov_rm32_sib(Reg::R9, base, Reg::Rax, 0, 0);
+            a.and_rr64(Reg::R9, Reg::R8);
+            a.or_rr32(Reg::R9, Reg::Rdx);
+            a.mov_mr32_sib(base, Reg::Rax, 0, 0, Reg::R9);
+        }
+        op::SDL => {
+            // Little-endian SDL: shift = 56 - 8*(addr & 7); merged = (mem & keep) | (src >> shift)
+            a.mov_rr32(Reg::Rcx, Reg::Rax);
+            a.and_ri32(Reg::Rcx, 7);
+            a.xor_ri32(Reg::Rcx, 7);
+            a.shl_ri32(Reg::Rcx, 3);
+            a.and_ri32(Reg::Rax, !7);
+            a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            a.shr_cl64(Reg::Rdx);
+            a.mov_ri64(Reg::R8, u64::MAX);
+            a.shr_cl64(Reg::R8);
+            a.not_r64(Reg::R8);
+            a.mov_rm64_sib(Reg::R9, base, Reg::Rax, 0, 0);
+            a.and_rr64(Reg::R9, Reg::R8);
+            a.or_rr64(Reg::R9, Reg::Rdx);
+            a.mov_mr64_sib(base, Reg::Rax, 0, 0, Reg::R9);
+        }
+        op::SDR => {
+            // Little-endian SDR: shift = 8*(addr & 7); merged = (mem & keep) | (src << shift)
+            a.mov_rr32(Reg::Rcx, Reg::Rax);
+            a.and_ri32(Reg::Rcx, 7);
+            a.shl_ri32(Reg::Rcx, 3);
+            a.and_ri32(Reg::Rax, !7);
+            a.mov_rm64(Reg::Rdx, Reg::Rbx, gpr_lo(rt));
+            a.shl_cl64(Reg::Rdx);
+            a.mov_ri64(Reg::R8, u64::MAX);
+            a.shl_cl64(Reg::R8);
+            a.not_r64(Reg::R8);
+            a.mov_rm64_sib(Reg::R9, base, Reg::Rax, 0, 0);
+            a.and_rr64(Reg::R9, Reg::R8);
+            a.or_rr64(Reg::R9, Reg::Rdx);
+            a.mov_mr64_sib(base, Reg::Rax, 0, 0, Reg::R9);
+        }
         op::SWC1 => {
             a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FPU_F_PTR);
             a.mov_rm32(Reg::Rcx, Reg::Rdx, (rt as i32) * 4);
@@ -5133,7 +5376,11 @@ fn emit_write_to_base(a: &mut Asm, opc: u8, rt: usize, cycles_before: i32, base:
 
 fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub) {
     let lbl_spr = a.new_label();
-    let lbl_io = a.new_label();
+    let is_unaligned = matches!(
+        stub.opc,
+        op::LWL | op::LWR | op::LDL | op::LDR | op::SWL | op::SWR | op::SDL | op::SDR
+    );
+    let lbl_io = if is_unaligned { stub.lbl_slow } else { a.new_label() };
     a.bind(stub.label);
     emit_cold_addr_dispatch(a, stub.lbl_ram, lbl_spr, lbl_io, stub.lbl_slow);
 
@@ -5145,6 +5392,10 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub) {
         emit_read_from_base(a, stub.opc, stub.rt, stub.cycles_before, Reg::Rsi);
     }
     a.jmp(stub.lbl_done);
+
+    if is_unaligned {
+        return;
+    }
 
     a.bind(lbl_io);
     a.mov_rr64(Reg::Rdi, Reg::Rbp);
@@ -6528,5 +6779,141 @@ mod tests {
         );
         assert_eq!(ee_j.gpr[4].lo_u64(), ee_i.gpr[4].lo_u64());
         assert_eq!(ee_j.pc, ee_i.pc);
+    }
+
+    #[test]
+    fn jit_inline_unaligned_loads_and_stores_match_interpreter_all_alignments() {
+        let mut bus_i = TestBus::new();
+        // Seed RAM buffer at 0x0020_0000 and Scratchpad at 0x7000_0000 with known bytes.
+        for i in 0..64u32 {
+            let b = (i.wrapping_mul(0x37).wrapping_add(0x11)) as u8;
+            bus_i.ram[0x0020_0000 + i as usize] = b;
+            bus_i.scratchpad[i as usize] = b ^ 0xA5;
+        }
+        let i_ins = |opc: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+            (opc << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
+        };
+        let mut prog: Vec<u32> = Vec::new();
+        // $1 = 0x0020_0000 (KUSEG RAM), $2 = 0x8020_0000 (KSEG0 RAM cold path)
+        prog.push(i_ins(0x0F, 0, 1, 0x0020)); // lui $1, 0x0020
+        prog.push(i_ins(0x0F, 0, 2, 0x8020u16 as i16)); // lui $2, 0x8020
+        // Test all 4 alignments for LWL/LWR on KUSEG RAM
+        for off in 0..4i16 {
+            let dst_l = 3 + off as u32;
+            let dst_r = 7 + off as u32;
+            prog.push(i_ins(0x22, 1, dst_l, off)); // LWL $dst_l, off($1)
+            prog.push(i_ins(0x26, 1, dst_r, off)); // LWR $dst_r, off($1)
+        }
+        // Store unaligned 32-bit values into KUSEG RAM[0x20..0x30] and KSEG0 RAM[0x40..0x50]
+        for off in 0..4i16 {
+            prog.push(i_ins(0x2A, 1, 3 + off as u32, 0x20 + off)); // SWL KUSEG
+            prog.push(i_ins(0x2E, 1, 7 + off as u32, 0x28 + off)); // SWR KUSEG
+            prog.push(i_ins(0x2A, 2, 3 + off as u32, 0x40 + off)); // SWL KSEG0
+            prog.push(i_ins(0x2E, 2, 7 + off as u32, 0x48 + off)); // SWR KSEG0
+        }
+        // Test all 8 alignments for LDL/LDR/SDL/SDR on KUSEG and KSEG0 RAM
+        for off in 0..8i16 {
+            let reg = 11 + off as u32;
+            prog.push(i_ins(0x1A, 1, reg, off)); // LDL
+            prog.push(i_ins(0x1B, 2, reg + 8, off)); // LDR (KSEG0)
+            prog.push(i_ins(0x2C, 1, reg, 0x30 + off)); // SDL KUSEG
+            prog.push(i_ins(0x2D, 2, reg + 8, 0x50 + off)); // SDR KSEG0
+        }
+        // Self-loop sentinel
+        prog.push(0x1000_FFFF); // beq $0, $0, -1
+        prog.push(0x0000_0000); // nop
+
+        bus_i.write_words(0x0010_0000, &prog);
+        let mut bus_j = TestBus::new();
+        bus_j.ram[0x0020_0000..0x0020_0060].copy_from_slice(&bus_i.ram[0x0020_0000..0x0020_0060]);
+        bus_j.write_words(0x0010_0000, &prog);
+
+        let mut ee_i = Ee::new();
+        ee_i.pc = 0x0010_0000;
+        ee_i.next_pc = 0x0010_0004;
+        for (r, reg) in ee_i.gpr.iter_mut().enumerate().take(27).skip(3) {
+            let v = 0xDEAD_BEEF_0123_4567u64 ^ ((r as u64) << 40) ^ ((r as u64) * 0x0101_0101);
+            *reg = Reg128::from_u64(v);
+        }
+        let mut ee_j = ee_i.clone();
+
+        while ee_i.at < 200 {
+            ee_i.step(&mut bus_i);
+        }
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        let _ = jit.run_slice(&mut ee_j, 200, u32::MAX, u32::MAX, &mut bus_j, |_, _| 200);
+
+        for r in 0..32usize {
+            assert_eq!(ee_j.gpr[r], ee_i.gpr[r], "GPR ${r} mismatch on unaligned load/store");
+        }
+        assert_eq!(&bus_j.ram[0x0020_0000..0x0020_0060], &bus_i.ram[0x0020_0000..0x0020_0060]);
+        assert_eq!(jit.stats().interp_steps, 0);
+    }
+
+    #[test]
+    fn jit_inline_cop2_cfc2_and_ctc2_preserve_upper_gpr_and_flags() {
+        let cfc2 =
+            |rt: u32, rd: u32| -> u32 { (0x12 << 26) | (0x02 << 21) | (rt << 16) | (rd << 11) };
+        let ctc2 = |rt: u32, rd: u32, interlock: bool| -> u32 {
+            (0x12 << 26) | (0x06 << 21) | (rt << 16) | (rd << 11) | u32::from(interlock)
+        };
+
+        let mut bus = Vu0MockBus::new();
+        bus.status = 0xF3A5; // bits 15..12 must be masked off on CFC2; bits 5..0 = 0x25 read-only
+        bus.mac = 0x9A5F;
+        bus.i_reg = 0xBF80_0000; // -1.0f (bit 31 set -> must sign-extend to 64 bits)
+        bus.q = 0x3F00_0000; // +0.5f
+
+        let program = [
+            cfc2(1, 16),        // $1 = status & 0x0FFF (0x03A5)
+            cfc2(2, 17),        // $2 = mac (0x9A5F, zero-extended)
+            cfc2(3, 21),        // $3 = sign_ext64(I) (0xFFFF_FFFF_BF80_0000)
+            cfc2(4, 22),        // $4 = sign_ext64(Q) (0x0000_0000_3F00_0000)
+            cfc2(0, 16),        // $zero ignored
+            ctc2(5, 16, false), // status = (status & 0x003F) | ($5 & 0x0FC0)
+            ctc2(6, 21, false), // I = $6
+            ctc2(7, 22, false), // Q = $7
+            cfc2(8, 16),        // read back updated status
+            cfc2(9, 22),        // read back updated negative Q
+            ctc2(5, 16, true),  // interlocked CTC2.i -> must fall back to jit_cop2_helper
+            0x1000_FFFF,        // beq $0, $0, -1
+            0x0000_0000,        // nop
+        ];
+        bus.write_words(0x0010_0000, &program);
+
+        let mut ee = Ee::new();
+        ee.pc = 0x0010_0000;
+        ee.next_pc = 0x0010_0004;
+        ee.cop0.status |= status::CU2;
+        for (r, reg) in ee.gpr.iter_mut().enumerate().take(10).skip(1) {
+            *reg = Reg128::from_u128((0xCAFE_BABE_0000_0000u128 | r as u128) << 64);
+        }
+        ee.gpr[5] = Reg128::from_u64(0xFFFF_F555); // sticky bits 11..6 -> 0x0540; low bits ignored
+        ee.gpr[6] = Reg128::from_u64(0x4120_0000); // +10.0f
+        ee.gpr[7] = Reg128::from_u64(0xC040_0000); // -3.0f
+
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        let _ = jit.run_slice(&mut ee, 41, u32::MAX, u32::MAX, &mut bus, |_, _| 41);
+
+        assert_eq!(bus.helper_calls, 1, "only interlocked CTC2.i should call jit_cop2_helper");
+        assert_eq!(jit.stats().interp_steps, 0);
+        let hi64 = |r: usize| (ee.gpr[r].as_u128() >> 64) as u64;
+        assert_eq!(ee.gpr[0], Reg128::ZERO);
+        assert_eq!(ee.gpr[1].lo_u64(), 0x03A5);
+        assert_eq!(hi64(1), 0xCAFE_BABE_0000_0001);
+        assert_eq!(ee.gpr[2].lo_u64(), 0x9A5F);
+        assert_eq!(hi64(2), 0xCAFE_BABE_0000_0002);
+        assert_eq!(ee.gpr[3].lo_u64(), 0xFFFF_FFFF_BF80_0000);
+        assert_eq!(hi64(3), 0xCAFE_BABE_0000_0003);
+        assert_eq!(ee.gpr[4].lo_u64(), 0x3F00_0000);
+        assert_eq!(hi64(4), 0xCAFE_BABE_0000_0004);
+        // status low 6 bits (0x25) preserved, sticky bits 11..6 updated to 0x0540 -> 0x0565
+        assert_eq!(bus.status, 0x0565);
+        assert_eq!(bus.i_reg, 0x4120_0000);
+        assert_eq!(bus.q, 0xC040_0000);
+        assert_eq!(ee.gpr[8].lo_u64(), 0x0565);
+        assert_eq!(hi64(8), 0xCAFE_BABE_0000_0008);
+        assert_eq!(ee.gpr[9].lo_u64(), 0xFFFF_FFFF_C040_0000);
+        assert_eq!(hi64(9), 0xCAFE_BABE_0000_0009);
     }
 }
