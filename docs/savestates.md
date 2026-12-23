@@ -12,7 +12,7 @@ section is a four-letter tag, a version and a length, and then the crate's plain
 
 | Order | Tag | Version | Crate | Contents |
 |---|---|---|---|---|
-| 1 | `PS2 ` | 1 | `ps2-core` | the EE cycle that the machine has reached, the processor slice length, and active flags for the IOP and VU0/VU1 micro mode |
+| 1 | `PS2 ` | 2 | `ps2-core` | the EE cycle that the machine has reached, the processor slice length, active flags for the IOP and VU0/VU1 micro mode, and the DMA streams and GS events that wait between the EE and the graphics thread (version 1 states remain readable) |
 | 2 | `EE  ` | 1 | `ps2-ee` | its time, PC, delay-slot state, 32 128-bit GPRs, `HI`/`LO`/`HI1`/`LO1`/`SA`, COP0 registers, 48-entry TLB and timer, COP1 registers and FPU state, and visible I-Cache and D-Cache state |
 | 3 | `EBUS` | 3 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, `int0_assert_at`, the raised lines, the DMAC's registers, its ten channels' registers and in-flight transfer state, the four timers' registers, the PAL/NTSC flag, and the `MCH_RICM`/`MCH_DRD` Direct RDRAM chip state (version `1` and `2` states remain readable with defaults) |
 | 4 | `VU  ` | 1 | `ps2-vu` | VU0's and VU1's unit ID, time, code and data memory, `vf00..vf31`, `vi00..vi15`, `ACC`, `Q`, `P`, `I`, `R`, `TPC`, `CMSAR0`, `CMSAR1`, MAC/CLIP/Status flags, execution/delay-slot/interlock flags, VU1 status/reset latch, FMAC/FDIV/EFU/XGKICK pipelines, external signals, raised IRQs and slice length |

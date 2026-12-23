@@ -40,8 +40,8 @@ pub use ps2_types::sched::Deadline;
 use ps2_types::sched::{NEVER, Timed};
 
 pub use elf::{ElfError, LoadedElf};
-pub use gfx::{GfxMode, GfxStats};
 pub use frame::{FrameClock, RunSummary, Settings, StopReason, VideoStandard};
+pub use gfx::{GfxMode, GfxStats};
 pub use ps2_bus::KPUTCHAR_CAP;
 pub use ps2_ee::StepObserver;
 pub use ps2_ee::cop0::status as ee_status;
@@ -2200,7 +2200,12 @@ fn catch_up_vu1_streaming_until_vif_ready<G: GsInput>(
 }
 
 /// Streams ready VU1 `XGKICK` quadwords into GIF PATH1 and onto the GS.
-fn drain_vu1_path1<G: GsInput>(vu1: &mut ps2_vu::Vu, gif: &mut ps2_gif::Gif, gs: &mut G, now: Cycle) {
+fn drain_vu1_path1<G: GsInput>(
+    vu1: &mut ps2_vu::Vu,
+    gif: &mut ps2_gif::Gif,
+    gs: &mut G,
+    now: Cycle,
+) {
     if vu1.xgkick.out_len > 0
         && !gif.dir_gs_to_ee
         && !matches!(gif.arbiter.active(), None | Some(GifPath::Path1))
@@ -2462,10 +2467,7 @@ impl BusView<'_> {
                 Region::Vu1Code | Region::Vu1Data => true,
                 Region::Io => matches!(
                     map::decode_io(offset),
-                    Some((
-                        IoBlock::Vif1 | IoBlock::Vif1Fifo | IoBlock::Gif | IoBlock::GifFifo,
-                        _
-                    ))
+                    Some((IoBlock::Vif1 | IoBlock::Vif1Fifo | IoBlock::Gif | IoBlock::GifFifo, _))
                 ),
                 _ => false,
             }
@@ -2478,7 +2480,7 @@ impl BusView<'_> {
         // DMA runs meanwhile that the answer could depend on.
         if !self.bus.any_dma_runnable()
             && let Some(link) = self.link.as_deref_mut()
-            && let Some(v) = link.poll::<N>(phys, self.gs)
+            && let Some(v) = link.poll::<N>(phys, now, self.gs)
         {
             link.raise(&mut self.vifs.vif1, &mut self.vus.vu1);
             return v;
@@ -5272,7 +5274,10 @@ mod tests {
     fn the_saved_layout_of_the_core_is_pinned() {
         let mut io = StateIo::probe();
         Machine::default().state_section(&mut io);
-        assert_eq!(io.shape(), "PS2 v2{8,8,1,1,1,seq(8,8,1,8,)blob,8,seq(8,8,1,8,)blob,8,seq(1,8,)8,8,8,8,8,}");
+        assert_eq!(
+            io.shape(),
+            "PS2 v2{8,8,1,1,1,seq(8,8,1,8,)blob,8,seq(8,8,1,8,)blob,8,seq(1,8,)8,8,8,8,8,8,}"
+        );
     }
 
     #[test]

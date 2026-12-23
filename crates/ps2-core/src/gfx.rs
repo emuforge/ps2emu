@@ -21,8 +21,8 @@ use ps2_types::sched::{NEVER, Timed};
 
 use super::{
     catch_up_vif_to, catch_up_vif_to_presynced, catch_up_vu1_streaming,
-    catch_up_vu1_streaming_until_vif_ready, device_read_bytes, device_write_bytes,
-    drain_gif_to_gs, pump_gs_to_vif1, refresh_single_vif_signals,
+    catch_up_vu1_streaming_until_vif_ready, device_read_bytes, device_write_bytes, drain_gif_to_gs,
+    pump_gs_to_vif1, refresh_single_vif_signals,
 };
 
 /// EE cycles between two batches while there is work.
@@ -40,6 +40,9 @@ const POLL: Cycle = 4096;
 const MERGE: u32 = 64;
 /// How far VU1 may be behind VIF1 while neither waits for the other.
 const VU_SLICE: Cycle = 256;
+/// A status poll joins when the last join is this old: the EE only waits then, so
+/// letting it run ahead gains nothing and makes the wait longer.
+const POLL_JOIN: Cycle = 2048;
 /// Polls of a channel before the thread goes to sleep on it.
 const SPINS: u32 = 4000;
 
@@ -125,7 +128,10 @@ impl Queue {
 
     /// Drops what has arrived by `now`. A batch can hold later items already.
     fn clear(&mut self, now: Cycle) {
-        while let Some(it) = self.items.pop_front_if(|it| it.at <= now) {
+        while let Some(&it) = self.items.front()
+            && it.at <= now
+        {
+            self.items.pop_front();
             match it.kind {
                 Kind::Data(n) => {
                     self.taken += u64::from(n);
@@ -579,8 +585,7 @@ impl Pipe {
             || self.vif.can_step()
             || !self.vif_in.items.is_empty()
             || !self.gif_in.items.is_empty();
-        let read = |b: [u8; 4]| u32::from_le_bytes(b);
-        r.vif_stat = read(device_read_bytes::<4, _>(&mut self.vif, 0, to).0);
+        r.vif_stat = u32::from_le_bytes(device_read_bytes::<4, _>(&mut self.vif, 0, to).0);
         r.gif_stat = self.gif.stat_value();
         if !self.vif_in.items.is_empty() {
             r.vif_stat |= VIF_STAT_BUSY & !7;
@@ -685,6 +690,7 @@ pub(crate) struct Link {
     /// Batches in a row that had nothing in them.
     quiet: usize,
     last_csr_read: Cycle,
+    last_join: Cycle,
     /// When the next batch goes out.
     pub(crate) next: Cycle,
     vif_added: u64,
@@ -710,11 +716,7 @@ impl Clone for Link {
     fn clone(&self) -> Self {
         // The parts themselves are home, so only what waits is copied.
         let pipe = self.pipe.as_deref().map(|p| {
-            Box::new(Pipe {
-                vif_in: p.vif_in.clone(),
-                gif_in: p.gif_in.clone(),
-                ..Pipe::default()
-            })
+            Box::new(Pipe { vif_in: p.vif_in.clone(), gif_in: p.gif_in.clone(), ..Pipe::default() })
         });
         Self {
             mode: self.mode,
@@ -726,6 +728,7 @@ impl Clone for Link {
             vif_ended: self.vif_ended,
             gif_ended: self.gif_ended,
             last_csr_read: self.last_csr_read,
+            last_join: self.last_join,
             ..Self::default()
         }
     }
@@ -888,6 +891,7 @@ impl Link {
             &mut self.vif_ended,
             &mut self.gif_ended,
             &mut self.last_csr_read,
+            &mut self.last_join,
         ] {
             io.io(n);
         }
@@ -1017,6 +1021,7 @@ impl Link {
     /// Has the worker reach `now` and waits for it.
     fn join(&mut self, now: Cycle, ask: Option<Ask>, gs: &mut ps2_gs::Gs) -> Reply {
         self.stats.joins += 1;
+        self.last_join = now;
         self.submit(now, ask);
         while self.in_flight > 1 {
             let _ = self.receive(gs);
@@ -1157,16 +1162,23 @@ impl Link {
         if self.dirty > 0 {
             return self.join(now, Some(Ask::VuRunning), gs).vu_running;
         }
-        self.settle(gs);
-        self.stats.polls += 1;
+        self.refresh(now, gs);
         self.vu_running || self.outstanding()
     }
 
-    /// Reads `VIF1_STAT` or `GIF_STAT` without a join, when the last answer says
-    /// enough.
+    /// Brings the status up to date for a poll, but not at every one.
+    fn refresh(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) {
+        self.stats.polls += 1;
+        if (self.busy || self.outstanding()) && now >= self.last_join + POLL_JOIN {
+            let _ = self.join(now, None, gs);
+        }
+    }
+
+    /// Reads `VIF1_STAT` or `GIF_STAT` as of the last answer.
     pub(crate) fn poll<const N: usize>(
         &mut self,
         phys: u32,
+        now: Cycle,
         gs: &mut ps2_gs::Gs,
     ) -> Option<[u8; N]> {
         // In a readback the program waits for single quadwords in the FIFO.
@@ -1179,13 +1191,12 @@ impl Link {
             Some((IoBlock::Gif, 0x20)) => IoBlock::Gif,
             _ => return None,
         };
-        self.settle(gs);
+        self.refresh(now, gs);
         let (stat, busy) = if block == IoBlock::Vif1 {
             (self.vif_stat, VIF_STAT_BUSY)
         } else {
             (self.gif_stat, GIF_STAT_BUSY)
         };
-        self.stats.polls += 1;
         let v = if self.outstanding() { stat | busy } else { stat };
         let mut out = [0u8; N];
         out.copy_from_slice(&u128::from(v).to_le_bytes()[..N]);
@@ -1198,7 +1209,7 @@ impl Link {
         now: Cycle,
         gs: &mut ps2_gs::Gs,
     ) -> [u8; N] {
-        if let Some(v) = self.poll::<N>(phys, gs) {
+        if let Some(v) = self.poll::<N>(phys, now, gs) {
             return v;
         }
         let mut out = [0u8; N];
