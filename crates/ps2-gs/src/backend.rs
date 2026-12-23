@@ -136,6 +136,14 @@ pub trait GsBackend: Send + Any {
         h: u32,
     );
 
+    /// Returns the 4 MB local memory as the console would have it now: `vram`
+    /// with everything on it that only the GPU holds, color and Z. `None` means
+    /// that `vram` is already complete.
+    ///
+    /// Changes nothing that a later draw, transfer or picture depends on, so
+    /// that a game goes on after a save as it does without one.
+    fn snapshot_vram(&mut self, vram: &[u8]) -> Option<Vec<u8>>;
+
     /// Resets hardware render targets and uploads canonical VRAM after savestate load.
     fn on_load_state(&mut self, vram: &[u8], clut: &ClutCache);
 

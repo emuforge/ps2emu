@@ -24,7 +24,8 @@ use crate::vulkan::{
 };
 use crate::{
     CLUT_SLOT_WORDS, DrawRun, FrameCmd, INITIAL_CLUT_SLOTS, INITIAL_META_CAP, INITIAL_VTX_CAP,
-    META_BYTES, META_WORDS, RT_HEIGHT_1X, RtKey, VTX_BYTES, VTX_WORDS, ZbKey, pack_u32s,
+    META_BYTES, META_WORDS, RT_HEIGHT_1X, RtKey, SyncTarget, VTX_BYTES, VTX_WORDS, ZbKey,
+    pack_u32s,
 };
 
 /// Maximum retained `vram_stage` capacity when recycling a `FrameBatch` (4 MiB).
@@ -110,6 +111,12 @@ pub(crate) enum GsCmd {
     },
     /// Synchronous GS->EE `TRXDIR = 1` VRAM readback for matching dirty RTs.
     LocalToHostReadback { batch: FrameBatch, sbp: u32, reply: mpsc::SyncSender<Option<Vec<u8>>> },
+    /// Synchronous copy of VRAM with `targets` written to it, for a savestate.
+    SnapshotVram {
+        batch: FrameBatch,
+        targets: Vec<SyncTarget>,
+        reply: mpsc::SyncSender<Option<Vec<u8>>>,
+    },
     /// Reset all RTs and state on savestate load.
     LoadState {
         #[cfg(unix)]
@@ -189,8 +196,12 @@ struct GpuWorker {
 
     vram_buf: Buffer,
     vram_readback: Buffer,
+    /// Keeps `vram_buf` while [`Self::snapshot_vram`] writes targets to it.
+    vram_keep: Buffer,
     out_buf_a: Buffer,
     out_buf_b: Buffer,
+    /// Linear Z between a depth image and `vram_blit.comp`.
+    depth_stage: Buffer,
     field_hist: [Buffer; 3],
     field_hist_idx: usize,
     out_buf_pixels: usize,
@@ -216,6 +227,11 @@ struct GpuWorker {
     shared_ring: SharedRing,
     compiled_gfx_count: Arc<AtomicUsize>,
     recycle_tx: mpsc::Sender<FrameBatch>,
+}
+
+/// Width of a render target in 1x pixels.
+fn target_width_1x(fbw_blocks: u32) -> u32 {
+    (fbw_blocks.max(1) * 64).min(1024)
 }
 
 /// Spawns the dedicated `"ps2-gs-vk"` worker thread and waits for Vulkan
@@ -316,6 +332,11 @@ impl GpuWorker {
             vk::BufferUsageFlags::TRANSFER_DST,
             BufferMem::HostReadback,
         )?;
+        let vram_keep = ctx.create_buffer(
+            VRAM_LEN as u64,
+            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferMem::DeviceLocal,
+        )?;
 
         let init_pixels = (640 * config.render_scale * 512 * config.render_scale) as usize;
         let out_bytes = (init_pixels * 4) as u64;
@@ -327,6 +348,13 @@ impl GpuWorker {
         let out_buf_b = ctx.create_buffer(
             out_bytes,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferMem::DeviceLocal,
+        )?;
+        let depth_stage = ctx.create_buffer(
+            out_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST,
             BufferMem::DeviceLocal,
         )?;
         let field_bytes = (init_pixels.div_ceil(2).max(1) * 4) as u64;
@@ -416,7 +444,7 @@ impl GpuWorker {
         let ds_blit = ctx.alloc_descriptor_set(cp_vram_blit.set_layout)?;
         ctx.write_desc_ssbo(ds_blit, 0, &vram_buf);
         ctx.write_desc_storage_image(ds_blit, 1, &dummy_rt);
-        ctx.write_desc_ssbo(ds_blit, 2, &out_buf_b);
+        ctx.write_desc_ssbo(ds_blit, 2, &depth_stage);
 
         let info = WorkerInitInfo {
             device_name: ctx.device_name.clone(),
@@ -437,8 +465,10 @@ impl GpuWorker {
             cp_fxaa,
             vram_buf,
             vram_readback,
+            vram_keep,
             out_buf_a,
             out_buf_b,
+            depth_stage,
             field_hist,
             field_hist_idx: 0,
             out_buf_pixels: init_pixels,
@@ -529,6 +559,11 @@ impl GpuWorker {
                     let data = self.handle_local_to_host_readback(&batch, sbp);
                     self.recycle(batch);
                     let _ = reply.send(data);
+                }
+                GsCmd::SnapshotVram { batch, targets, reply } => {
+                    let data = self.snapshot_vram(&batch, &targets);
+                    self.recycle(batch);
+                    let _ = reply.send(data.ok());
                 }
                 GsCmd::LoadState {
                     #[cfg(unix)]
@@ -715,9 +750,28 @@ impl GpuWorker {
             self.ctx.write_desc_ssbo(slot.ds_fxaa, 0, &self.out_buf_a);
             self.ctx.write_desc_ssbo(slot.ds_fxaa, 1, &self.out_buf_b);
         }
-        self.ctx.write_desc_ssbo(self.ds_blit, 2, &self.out_buf_b);
+        Ok(())
+    }
+
+    /// Makes `depth_stage` large enough for `pixels` Z values.
+    fn ensure_depth_stage(&mut self, pixels: usize) -> Result<(), String> {
+        let bytes = (pixels * 4) as u64;
+        if bytes <= self.depth_stage.size {
+            return Ok(());
+        }
+        self.wait_all_in_flight();
+        let larger = self.ctx.create_buffer(
+            bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST,
+            BufferMem::DeviceLocal,
+        )?;
+        let old = std::mem::replace(&mut self.depth_stage, larger);
+        self.ctx.destroy_buffer(old);
+        self.ctx.write_desc_ssbo(self.ds_blit, 2, &self.depth_stage);
         for rt in self.color_rts.values() {
-            self.ctx.write_desc_ssbo(rt.ds_blit, 2, &self.out_buf_b);
+            self.ctx.write_desc_ssbo(rt.ds_blit, 2, &self.depth_stage);
         }
         Ok(())
     }
@@ -794,7 +848,7 @@ impl GpuWorker {
         fb_psm: Psm,
     ) -> Result<vk::Framebuffer, String> {
         let scale = self.active_scale;
-        let width_1x = (rt_key.fbw_blocks.max(1) * 64).min(1024);
+        let width_1x = target_width_1x(rt_key.fbw_blocks);
         let height_1x = RT_HEIGHT_1X;
         let w_px = width_1x * scale;
         let h_px = height_1x * scale;
@@ -813,7 +867,7 @@ impl GpuWorker {
             let ds_blit = self.ctx.alloc_descriptor_set(self.cp_vram_blit.set_layout)?;
             self.ctx.write_desc_ssbo(ds_blit, 0, &self.vram_buf);
             self.ctx.write_desc_storage_image(ds_blit, 1, &img);
-            self.ctx.write_desc_ssbo(ds_blit, 2, &self.out_buf_b);
+            self.ctx.write_desc_ssbo(ds_blit, 2, &self.depth_stage);
             let ds_gfx0 = self.ctx.alloc_descriptor_set(self.gfx.set_layout)?;
             self.ctx.write_desc_ssbo(ds_gfx0, 0, &self.vram_buf);
             self.ctx.write_desc_ssbo(ds_gfx0, 1, &self.slots[0].clut_buf);
@@ -844,7 +898,9 @@ impl GpuWorker {
                 w_px,
                 h_px,
                 vk::Format::D32_SFLOAT,
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC,
                 vk::ImageAspectFlags::DEPTH,
             )?;
             self.depth_rts.insert(zb_key, DepthRt { image: img });
@@ -896,13 +952,18 @@ impl GpuWorker {
         let scale = self.active_scale;
         let mut max_depth_pixels = 0usize;
         for &cmd in &batch.frame_cmds {
-            if let FrameCmd::SyncVramToDepth { width_1x, height_1x, .. } = cmd {
-                let px = (width_1x * scale) as usize * (height_1x * scale) as usize;
-                max_depth_pixels = max_depth_pixels.max(px);
-            }
+            let (width_1x, height_1x) = match cmd {
+                FrameCmd::SyncVramToDepth { width_1x, height_1x, .. } => (width_1x, height_1x),
+                FrameCmd::SyncDepthToVram { zb_key, height_1x, .. } => {
+                    (target_width_1x(zb_key.fbw_blocks), height_1x)
+                }
+                _ => continue,
+            };
+            let px = (width_1x * scale) as usize * (height_1x * scale) as usize;
+            max_depth_pixels = max_depth_pixels.max(px);
         }
         if max_depth_pixels > 0 {
-            self.ensure_out_buffers(max_depth_pixels)?;
+            self.ensure_depth_stage(max_depth_pixels)?;
         }
 
         let prev_pipes = self.gfx.compiled_count();
@@ -974,64 +1035,19 @@ impl GpuWorker {
                     );
                     self.ctx.cmd_transfer_to_shader_barrier();
                 }
-                FrameCmd::UploadVramToRt { rt_key } => {
-                    if let Some(rt) = self.color_rts.get_mut(&rt_key) {
-                        let eff_h = if rt.used_height_1x > 0 {
-                            rt.used_height_1x.min(rt.height_1x)
-                        } else {
-                            rt.height_1x
-                        };
-                        let w1 = rt.width_1x;
-                        let psm_u = rt.psm as u32;
-                        let ds_blit = rt.ds_blit;
-                        self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
-                        let push = pack_u32s::<32>(&[
-                            0,
-                            rt_key.fbp_pages * 32,
-                            rt_key.fbw_blocks.max(1),
-                            psm_u,
-                            w1,
-                            eff_h,
-                            self.active_scale,
-                            0,
-                        ]);
-                        self.ctx.cmd_dispatch_compute(
-                            &self.cp_vram_blit,
-                            ds_blit,
-                            &push,
-                            (w1 * self.active_scale).div_ceil(16),
-                            (eff_h * self.active_scale).div_ceil(16),
-                        );
-                        self.ctx.cmd_compute_barrier();
-                    }
+                FrameCmd::UploadVramToRt { rt_key, psm, height_1x } => {
+                    self.record_color_blit(0, rt_key, psm, height_1x);
                     ci += 1;
                 }
                 FrameCmd::SyncRtToVram { rt_key, height_1x, psm } => {
+                    self.record_color_blit(1, rt_key, psm, height_1x);
                     if let Some(rt) = self.color_rts.get_mut(&rt_key) {
-                        let w1 = rt.width_1x;
-                        let h1 = height_1x.clamp(1, rt.height_1x);
-                        let ds_blit = rt.ds_blit;
-                        self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
-                        let push = pack_u32s::<32>(&[
-                            1,
-                            rt_key.fbp_pages * 32,
-                            rt_key.fbw_blocks.max(1),
-                            psm as u32,
-                            w1,
-                            h1,
-                            scale,
-                            0,
-                        ]);
-                        self.ctx.cmd_dispatch_compute(
-                            &self.cp_vram_blit,
-                            ds_blit,
-                            &push,
-                            w1.div_ceil(16),
-                            h1.div_ceil(16),
-                        );
-                        self.ctx.cmd_compute_barrier();
                         rt.dirty_in_vram = false;
                     }
+                    ci += 1;
+                }
+                FrameCmd::SyncDepthToVram { zb_key, height_1x, psm } => {
+                    self.record_depth_to_vram(zb_key, psm, height_1x);
                     ci += 1;
                 }
                 FrameCmd::SyncVramToDepth { zb_key, zpsm, width_1x, height_1x } => {
@@ -1057,7 +1073,7 @@ impl GpuWorker {
                         );
                         self.ctx.cmd_compute_barrier();
                         self.ctx.cmd_copy_buffer_to_depth_image(
-                            &self.out_buf_b,
+                            &self.depth_stage,
                             &mut zb.image,
                             w_px,
                             h_px,
@@ -1193,6 +1209,116 @@ impl GpuWorker {
             }
         }
         Ok(true)
+    }
+
+    /// Records a copy between a color target and VRAM: `mode` 0 fills the target,
+    /// 1 writes it to VRAM (`vram_blit.comp`).
+    fn record_color_blit(&mut self, mode: u32, rt_key: RtKey, psm: Psm, height_1x: u32) {
+        let Some(rt) = self.color_rts.get_mut(&rt_key) else {
+            return;
+        };
+        let width_1x = rt.width_1x;
+        let height_1x = height_1x.clamp(1, rt.height_1x);
+        let ds_blit = rt.ds_blit;
+        self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
+        let push = pack_u32s::<32>(&[
+            mode,
+            rt_key.fbp_pages * 32,
+            rt_key.fbw_blocks.max(1),
+            psm as u32,
+            width_1x,
+            height_1x,
+            self.active_scale,
+            0,
+        ]);
+        let per_px = if mode == 0 { self.active_scale } else { 1 };
+        self.ctx.cmd_dispatch_compute(
+            &self.cp_vram_blit,
+            ds_blit,
+            &push,
+            (width_1x * per_px).div_ceil(16),
+            (height_1x * per_px).div_ceil(16),
+        );
+        self.ctx.cmd_compute_barrier();
+    }
+
+    /// Records a write of a depth target to VRAM through `depth_stage`, which
+    /// the caller has made large enough.
+    fn record_depth_to_vram(&mut self, zb_key: ZbKey, psm: Psm, height_1x: u32) {
+        let scale = self.active_scale;
+        let width_1x = target_width_1x(zb_key.fbw_blocks);
+        let height_1x = height_1x.clamp(1, RT_HEIGHT_1X);
+        let Some(zb) = self.depth_rts.get_mut(&zb_key) else {
+            return;
+        };
+        self.ctx.cmd_full_barrier();
+        self.ctx.cmd_copy_depth_image_to_buffer(
+            &mut zb.image,
+            &self.depth_stage,
+            width_1x * scale,
+            height_1x * scale,
+        );
+        self.ctx.cmd_full_barrier();
+        let push = pack_u32s::<32>(&[
+            3,
+            zb_key.zbp_pages * 32,
+            zb_key.fbw_blocks.max(1),
+            psm as u32,
+            width_1x,
+            height_1x,
+            scale,
+            0,
+        ]);
+        self.ctx.cmd_dispatch_compute(
+            &self.cp_vram_blit,
+            self.ds_blit,
+            &push,
+            width_1x.div_ceil(16),
+            height_1x.div_ceil(16),
+        );
+        self.ctx.cmd_full_barrier();
+    }
+
+    /// Returns VRAM with `targets` written to it, and leaves the GPU's own VRAM
+    /// and the targets as they were.
+    fn snapshot_vram(
+        &mut self,
+        batch: &FrameBatch,
+        targets: &[SyncTarget],
+    ) -> Result<Vec<u8>, String> {
+        self.flush_draws_sync(batch)?;
+        let scale = self.active_scale as usize;
+        let depth_pixels = targets.iter().filter_map(|t| match *t {
+            SyncTarget::Depth { key, height_1x, .. } => {
+                Some(target_width_1x(key.fbw_blocks) as usize * height_1x as usize * scale * scale)
+            }
+            SyncTarget::Color { .. } => None,
+        });
+        self.ensure_depth_stage(depth_pixels.max().unwrap_or(0))?;
+
+        self.ctx.select_slot(self.cur_slot);
+        self.ctx.begin_cmd()?;
+        self.ctx.cmd_full_barrier();
+        self.ctx.cmd_copy_buffer(&self.vram_buf, &self.vram_keep, VRAM_LEN as u64);
+        self.ctx.cmd_full_barrier();
+        for &target in targets {
+            match target {
+                SyncTarget::Color { key, height_1x, psm } => {
+                    self.record_color_blit(1, key, psm, height_1x);
+                }
+                SyncTarget::Depth { key, height_1x, psm } => {
+                    self.record_depth_to_vram(key, psm, height_1x);
+                }
+            }
+        }
+        self.ctx.cmd_full_barrier();
+        self.ctx.cmd_copy_buffer(&self.vram_buf, &self.vram_readback, VRAM_LEN as u64);
+        self.ctx.cmd_full_barrier();
+        self.ctx.cmd_copy_buffer(&self.vram_keep, &self.vram_buf, VRAM_LEN as u64);
+        self.ctx.cmd_full_barrier();
+        self.ctx.submit_and_wait()?;
+        let bytes = self.vram_readback.as_slice().ok_or("VRAM readback is not mapped")?;
+        Ok(bytes[..VRAM_LEN].to_vec())
     }
 
     fn flush_draws_sync(&mut self, batch: &FrameBatch) -> Result<(), String> {
@@ -1557,6 +1683,8 @@ impl Drop for GpuWorker {
         }
         self.ctx.destroy_buffer_in_place(&mut self.out_buf_a);
         self.ctx.destroy_buffer_in_place(&mut self.out_buf_b);
+        self.ctx.destroy_buffer_in_place(&mut self.depth_stage);
+        self.ctx.destroy_buffer_in_place(&mut self.vram_keep);
         for b in &mut self.field_hist {
             self.ctx.destroy_buffer_in_place(b);
         }

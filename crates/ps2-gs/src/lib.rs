@@ -413,7 +413,12 @@ impl Gs {
     }
 
     /// Saves or loads the GS's section (preserving v1 load compatibility).
+    ///
+    /// The local memory in it is complete with any renderer: what an attached
+    /// [`GsBackend`] drew is read back for the save, and `self.vram` is left as
+    /// it is.
     pub fn state_section(&mut self, io: &mut StateIo) {
+        let live_vram = if io.loading() { None } else { self.swap_in_complete_vram() };
         io.section(SECTION, VERSION, |io, version| {
             io.io(self);
             if version >= 2 {
@@ -422,6 +427,9 @@ impl Gs {
                 self.clut.entries_hi = [0; texture::CLUT_ENTRIES];
             }
         });
+        if let Some(vram) = live_vram {
+            self.vram = vram;
+        }
         if io.loading() {
             let timing = self.standard.timing();
             self.frame_cycle %= timing.frame_cycles();
@@ -444,6 +452,24 @@ impl Gs {
                 backend.on_load_state(&self.vram, &self.clut);
             }
         }
+    }
+
+    /// The 4 MB local memory as the console would have it now, whichever
+    /// renderer is attached.
+    #[must_use]
+    pub fn complete_vram(&mut self) -> Vec<u8> {
+        self.flush_dirty_vram_to_backend();
+        let complete =
+            self.backend.backend.as_deref_mut().and_then(|b| b.snapshot_vram(&self.vram));
+        complete.unwrap_or_else(|| self.vram.clone())
+    }
+
+    /// Puts the backend's complete local memory in `self.vram` and returns the
+    /// memory that was there, or `None` when that is complete already.
+    fn swap_in_complete_vram(&mut self) -> Option<Vec<u8>> {
+        self.flush_dirty_vram_to_backend();
+        let complete = self.backend.backend.as_deref_mut()?.snapshot_vram(&self.vram)?;
+        Some(std::mem::replace(&mut self.vram, complete))
     }
 
     /// Resets GS state to power-on defaults for `standard`, reusing the 4 MB

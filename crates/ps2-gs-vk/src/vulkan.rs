@@ -1821,6 +1821,44 @@ impl VkContext {
         }
     }
 
+    /// Copies the first `width` x `height` pixels of a depth image into a tightly
+    /// packed linear `D32_SFLOAT` buffer.
+    pub fn cmd_copy_depth_image_to_buffer(
+        &self,
+        src: &mut Image2D,
+        dst: &Buffer,
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.cmd_transition_image(src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        let region = [vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: width,
+            buffer_image_height: height,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: vk::Extent3D { width, height, depth: 1 },
+        }];
+        // SAFETY: `dst` holds at least `width * height * 4` bytes and `src` is in `TRANSFER_SRC_OPTIMAL`.
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(
+                self.cmd_buf,
+                src.handle,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst.handle,
+                &region,
+            );
+        }
+    }
+
     /// Records a buffer-to-buffer copy of `size` bytes.
     pub fn cmd_copy_buffer(&self, src: &Buffer, dst: &Buffer, size: u64) {
         self.cmd_copy_buffer_raw(src.handle, dst.handle, size);
@@ -2255,6 +2293,17 @@ const fn blend_factors(blend_kind: u8) -> (vk::BlendFactor, vk::BlendFactor, vk:
     }
 }
 
+/// The factor for source alpha: with `C = As` the shader gives `As / 128`, and
+/// the blend constant `128 / 255` turns it into the alpha to store.
+#[inline]
+const fn src_alpha_factor(blend_kind: u8) -> vk::BlendFactor {
+    if matches!(blend_kind, 1..=3 | 11 | 12 | 14 | 16 | 18 | 20 | 21) {
+        vk::BlendFactor::CONSTANT_ALPHA
+    } else {
+        vk::BlendFactor::ONE
+    }
+}
+
 /// Maps `PipelineKey::blend_kind` to a static Vulkan color blend attachment state.
 fn build_blend_attachment(
     blend_kind: u8,
@@ -2271,7 +2320,7 @@ fn build_blend_attachment(
         .src_color_blend_factor(src_c)
         .dst_color_blend_factor(dst_c)
         .color_blend_op(op_c)
-        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .src_alpha_blend_factor(src_alpha_factor(blend_kind))
         .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
         .alpha_blend_op(vk::BlendOp::ADD)
         .color_write_mask(write_mask)
@@ -2286,7 +2335,7 @@ fn build_blend_equation_ext(blend_kind: u8) -> vk::ColorBlendEquationEXT {
         .src_color_blend_factor(src_c)
         .dst_color_blend_factor(dst_c)
         .color_blend_op(op_c)
-        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .src_alpha_blend_factor(src_alpha_factor(blend_kind))
         .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
         .alpha_blend_op(vk::BlendOp::ADD)
 }

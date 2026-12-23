@@ -7,6 +7,8 @@
 //   for Render-to-Texture (RTT) or Local->Host (`TRXDIR = 1`) readbacks.
 // - mode 2 (VRAM -> Depth): unpacks a swizzled VRAM Z-buffer (or color-aliased
 //   shadow depth buffer such as CT16S -> Z16S) into linear D32_SFLOAT staging.
+// - mode 3 (Depth -> VRAM): packs that linear staging back into a swizzled VRAM
+//   Z-buffer. Z is scaled by powers of two, so 16-bit and 24-bit values are exact.
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -16,12 +18,12 @@ layout(set = 0, binding = 0, std430) buffer VramBuf {
 
 layout(set = 0, binding = 1, rgba8) uniform image2D rt_img;
 
-layout(set = 0, binding = 2, std430) writeonly buffer DepthBuf {
+layout(set = 0, binding = 2, std430) buffer DepthBuf {
     uint depth_out[];
 };
 
 layout(push_constant) uniform Push {
-    uint mode;         // 0 = vram->rt, 1 = rt->vram, 2 = vram->depth_out
+    uint mode;         // 0 = vram->rt, 1 = rt->vram, 2 = vram->depth_out, 3 = depth_out->vram
     uint base_blocks;  // fbp_pages * 32 or zbp_pages * 32
     uint bw_blocks;    // fbw_blocks (width / 64)
     uint psm;          // 0=CT32, 1=CT24, 2=CT16, 10=CT16S, 0x30=Z32, 0x31=Z24, 0x32=Z16, 0x3A=Z16S
@@ -115,6 +117,16 @@ uvec2 z16_loc(uint x, uint y) {
     return uvec2(word, lx >> 3u);
 }
 
+uint pack_z(float d) {
+    if (pc.psm == 0x32u || pc.psm == 0x3Au) return uint(clamp(d * 65536.0, 0.0, 65535.0));
+    if (pc.psm == 0x31u) return uint(clamp(d * 16777216.0, 0.0, 16777215.0));
+    return (d >= 1.0) ? 0xFFFFFFFFu : uint(d * 4294967296.0);
+}
+
+float depth_at(uint x, uint y) {
+    return uintBitsToFloat(depth_out[y * pc.scale * pc.width_1x * pc.scale + x * pc.scale]);
+}
+
 void main() {
     uint gx = gl_GlobalInvocationID.x;
     uint gy = gl_GlobalInvocationID.y;
@@ -130,22 +142,38 @@ void main() {
         if (pc.psm == 0x32u || pc.psm == 0x3Au) {
             uvec2 loc = z16_loc(x1, y1);
             uint raw = (vram[loc.x] >> (loc.y << 4u)) & 0xFFFFu;
-            d = float(raw) * (1.0 / 65535.0);
+            d = float(raw) * (1.0 / 65536.0);
         } else if (pc.psm == 0x31u) {
             uint raw = vram[z32_word(x1, y1)] & 0x00FFFFFFu;
-            d = float(raw) * (1.0 / 16777215.0);
+            d = float(raw) * (1.0 / 16777216.0);
         } else if (pc.psm == 0x30u) {
             uint raw = vram[z32_word(x1, y1)];
-            d = float(raw) * (1.0 / 4294967295.0);
+            d = float(raw) * (1.0 / 4294967296.0);
         } else if (pc.psm == 0x02u || pc.psm == 0x0Au) {
             uvec2 loc = ct16_loc(x1, y1);
             uint raw = (vram[loc.x] >> (loc.y << 4u)) & 0xFFFFu;
-            d = float(raw) * (1.0 / 65535.0);
+            d = float(raw) * (1.0 / 65536.0);
         } else {
             uint raw = vram[ct32_word(x1, y1)] & 0x00FFFFFFu;
-            d = float(raw) * (1.0 / 16777215.0);
+            d = float(raw) * (1.0 / 16777216.0);
         }
         depth_out[gy * out_w + gx] = floatBitsToUint(d);
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // Linear D32_SFLOAT staging -> VRAM (first subpixel of each 1x pixel).
+        if (gx >= pc.width_1x || gy >= pc.height_1x) return;
+        uint z = pack_z(depth_at(gx, gy));
+        if (pc.psm == 0x32u || pc.psm == 0x3Au) {
+            // Pixels `x` and `x + 8` share one word, so one invocation writes both.
+            if ((gx & 8u) == 0u) {
+                vram[z16_loc(gx, gy).x] = z | (pack_z(depth_at(gx + 8u, gy)) << 16u);
+            }
+        } else {
+            uint w = z32_word(gx, gy);
+            vram[w] = (pc.psm == 0x31u) ? ((vram[w] & 0xFF000000u) | z) : z;
+        }
         return;
     }
 
@@ -194,8 +222,7 @@ void main() {
             uint old = vram[w];
             vram[w] = (old & 0xFF000000u) | c.r | (c.g << 8u) | (c.b << 16u);
         } else if (pc.psm == 0x02u || pc.psm == 0x0Au) {
-            // 16-bit write uses only even/odd halfword atomic-free? Wait: two pixels share
-            // a 32-bit word (`lx` and `lx ^ 8`), so handle pairs when `(gx & 8u) == 0u`!
+            // Pixels `x` and `x + 8` share one word, so one invocation writes both.
             if ((gx & 8u) == 0u && (gx + 8u) < pc.width_1x) {
                 vec4 acc2 = vec4(0.0);
                 for (uint dy = 0u; dy < pc.scale; ++dy) {
