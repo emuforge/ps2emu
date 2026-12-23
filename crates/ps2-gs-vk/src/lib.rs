@@ -36,7 +36,8 @@ use crate::share::SharedRing;
 #[cfg(unix)]
 pub use crate::share::{SharedBufferExport, SharedFrame, SharedPresent};
 use crate::vulkan::{
-    Buffer, BufferMem, ComputePipeline, GraphicsPipelines, Image2D, PipelineKey, VkContext,
+    Buffer, BufferMem, ComputePipeline, GraphicsPipelines, Image2D, PipelineKey, RenderPassState,
+    VkContext,
 };
 pub use crate::vulkan::{DeviceInfo, DeviceKind, enumerate_devices};
 
@@ -115,6 +116,10 @@ struct DrawRun {
     sampled_rt: Option<RtKey>,
     fb_psm: Psm,
     key: PipelineKey,
+    /// Optional second-pass pipeline for `ATE` with `AFAIL = 1/2/3`, replaying
+    /// the exact same `[first_vertex..first_vertex + vertex_count]` slice with
+    /// `pc.invert_ate = 1` so 2-pass triangle strips coalesce into one run.
+    pass2_key: Option<PipelineKey>,
     scissor_1x: [i32; 4],
     blend_fix: f32,
     first_vertex: u32,
@@ -205,7 +210,7 @@ pub struct VulkanGsBackend {
     /// Reusable per-frame scratch buffers to avoid heap allocations in `prepare_and_record_draws`.
     copy_batch_scratch: Vec<vk::BufferCopy>,
     run_fbs_scratch: Vec<vk::Framebuffer>,
-    run_pipes_scratch: Vec<vk::Pipeline>,
+    run_pipes_scratch: Vec<(vk::Pipeline, Option<vk::Pipeline>)>,
     /// 512-bit summary mask of 8 KiB GS VRAM pages with at least one dirty 256-byte block.
     dirty_vram_pages: [u64; 8],
     /// Per-page 32-bit mask of dirty 256-byte GS blocks (`512 * 32 * 256 = 4 MiB`).
@@ -1163,8 +1168,12 @@ impl VulkanGsBackend {
             let run = self.runs[i];
             let fb = self.ensure_rt_and_depth(run.rt_key, run.zb_key, run.fb_psm)?;
             let pipe = self.ctx.get_or_create_gfx_pipeline(&mut self.gfx, run.key)?;
+            let pipe2 = match run.pass2_key {
+                Some(k2) => Some(self.ctx.get_or_create_gfx_pipeline(&mut self.gfx, k2)?),
+                None => None,
+            };
             self.run_fbs_scratch.push(fb);
-            self.run_pipes_scratch.push(pipe);
+            self.run_pipes_scratch.push((pipe, pipe2));
         }
 
         self.ctx.select_slot(s);
@@ -1375,6 +1384,7 @@ impl VulkanGsBackend {
                             &self.slots[s].vtx_buf,
                             &push_vert,
                         );
+                        let mut rp_state = RenderPassState::default();
 
                         while idx < run_end
                             && self.runs[idx].rt_key == rt_key
@@ -1396,14 +1406,29 @@ impl VulkanGsBackend {
                                 },
                             };
                             if scissor.extent.width > 0 && scissor.extent.height > 0 {
-                                let c = run.blend_fix;
-                                self.ctx.cmd_draw_run(
-                                    self.run_pipes_scratch[idx],
+                                let (pipe1, pipe2) = self.run_pipes_scratch[idx];
+                                self.ctx.cmd_draw_run_cached(
+                                    &self.gfx,
+                                    &mut rp_state,
+                                    pipe1,
                                     scissor,
-                                    [c, c, c, c],
+                                    run.blend_fix,
+                                    0,
                                     run.first_vertex,
                                     run.vertex_count,
                                 );
+                                if let Some(pipe2) = pipe2 {
+                                    self.ctx.cmd_draw_run_cached(
+                                        &self.gfx,
+                                        &mut rp_state,
+                                        pipe2,
+                                        scissor,
+                                        run.blend_fix,
+                                        1,
+                                        run.first_vertex,
+                                        run.vertex_count,
+                                    );
+                                }
                             }
                             self.total_vertices += u64::from(run.vertex_count);
                             idx += 1;
@@ -1697,6 +1722,7 @@ impl VulkanGsBackend {
         sampled_rt: Option<RtKey>,
         fb_psm: Psm,
         key: PipelineKey,
+        pass2_key: Option<PipelineKey>,
         scissor_1x: [i32; 4],
         blend_fix: f32,
         first_vertex: u32,
@@ -1708,6 +1734,7 @@ impl VulkanGsBackend {
             && last.zb_key == zb_key
             && last.sampled_rt == sampled_rt
             && last.key == key
+            && last.pass2_key == pass2_key
             && last.scissor_1x == scissor_1x
             && (last.blend_fix - blend_fix).abs() < 1e-5
             && last.first_vertex + last.vertex_count == first_vertex
@@ -1720,6 +1747,7 @@ impl VulkanGsBackend {
                 sampled_rt,
                 fb_psm,
                 key,
+                pass2_key,
                 scissor_1x,
                 blend_fix,
                 first_vertex,
@@ -2274,45 +2302,26 @@ impl GsBackend for VulkanGsBackend {
         }
         let scissor_1x = [sx0, sy0, sx1, sy1];
         let key = PipelineKey { blend_kind, ztst, depth_write, color_mask };
+        let pass2_key = pass2.map(|(_, _, dw2, cm2)| PipelineKey {
+            blend_kind,
+            ztst,
+            depth_write: dw2,
+            color_mask: cm2,
+        });
         self.push_draw_run(
             rt_key,
             zb_key,
             sampled_rt,
             fb_psm,
             key,
+            pass2_key,
             scissor_1x,
             blend_fix,
             first_vertex,
             added,
         );
 
-        // Emit optional second pass for `ATE` with `AFAIL = 1/2/3` (inverted alpha test
-        // on failing pixels with restricted write masks).
-        if let Some((ate2, atst2, dw2, cm2)) = pass2 {
-            self.last_draw_cache = None;
-            let meta_idx2 = (self.meta_staging.len() / META_WORDS) as u32;
-            let w4_2 = ta0
-                | (ta1 << 8)
-                | (aem << 16)
-                | (u32::from(ate2) << 17)
-                | (u32::from(atst2 & 7) << 18)
-                | (u32::from(test.afail & 3) << 21)
-                | (u32::from(test.aref) << 24);
-            self.meta_staging.extend_from_slice(&[w0, w1, w2, w3, w4_2, w5, w6, w7]);
-            let first_v2 = (self.vtx_staging.len() / VTX_WORDS) as u32;
-            let src_start = (first_vertex as usize) * VTX_WORDS;
-            let src_len = (added as usize) * VTX_WORDS;
-            self.vtx_staging.reserve(src_len);
-            for vi in 0..(added as usize) {
-                let off = src_start + vi * VTX_WORDS;
-                self.vtx_staging.extend_from_within(off..off + VTX_WORDS - 1);
-                self.vtx_staging.push(meta_idx2);
-            }
-            let key2 = PipelineKey { blend_kind, ztst, depth_write: dw2, color_mask: cm2 };
-            self.push_draw_run(
-                rt_key, zb_key, sampled_rt, fb_psm, key2, scissor_1x, blend_fix, first_v2, added,
-            );
-        } else if matches!(
+        if matches!(
             prim.attrs.prim_type,
             PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
         ) {
@@ -3521,6 +3530,96 @@ mod tests {
             rgba[p_green + 1] > 200 && rgba[p_green] < 20,
             "pass 2 self-sample after untextured draw must re-sync green, got {:?}",
             &rgba[p_green..p_green + 4]
+        );
+    }
+
+    #[test]
+    fn vulkan_two_pass_ate_coalesces_strip_and_preserves_fb_only_depth_masking() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let backend =
+            VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, 0x8Cu64, 0); // Z32
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+
+        // Clear color black and Z to 0.
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0); // ZTE=1, ALWAYS
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x8000_0000, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (640u64 * 16) | ((448u64 * 16) << 16), 0);
+        let mut tmp = Vec::new();
+        gs.readout_display_frame_scaled(&mut tmp);
+
+        // Enable ATE=1, ATST=5 (GEQUAL), AREF=64, AFAIL=1 (FB_ONLY), ZTE=1, ZTST=2 (GEQUAL).
+        let test_fb_only =
+            1u64 | (5u64 << 1) | (64u64 << 4) | (1u64 << 12) | (1u64 << 16) | (2u64 << 17);
+        gs.write_reg(reg::TEST_1, test_fb_only, 0);
+        gs.write_reg(reg::PRIM, 3, 0); // Triangle (flat)
+
+        let xyz = |x: u64, y: u64, z: u64| ((x * 16) | ((y * 16) << 16)) | (z << 32);
+        // Tri 1 (left [20..120]): passing alpha=128 >= 64, red, Z=3000 -> writes color AND Z=3000.
+        gs.write_reg(reg::RGBAQ, 0x8000_00F0, 0);
+        gs.write_reg(reg::XYZ2, xyz(20, 20, 3000), 0);
+        gs.write_reg(reg::XYZ2, xyz(120, 20, 3000), 0);
+        gs.write_reg(reg::XYZ2, xyz(20, 120, 3000), 0);
+        // Tri 2 (right [200..360]): failing alpha=32 < 64, green, Z=3000 -> writes color ONLY (Z stays 0).
+        gs.write_reg(reg::RGBAQ, 0x2000_E000, 0);
+        gs.write_reg(reg::XYZ2, xyz(200, 20, 3000), 0);
+        gs.write_reg(reg::XYZ2, xyz(360, 20, 3000), 0);
+        gs.write_reg(reg::XYZ2, xyz(200, 180, 3000), 0);
+
+        {
+            let vk = gs
+                .backend_mut()
+                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                .expect("VulkanGsBackend");
+            assert_eq!(vk.runs.len(), 1, "2-pass ATE triangles must coalesce into 1 DrawRun");
+            assert_eq!(vk.runs[0].vertex_count, 6, "2-pass ATE must not duplicate vertices");
+            assert!(vk.runs[0].pass2_key.is_some(), "run must carry deferred pass2 pipeline");
+            assert_eq!(vk.meta_staging.len(), META_WORDS, "2-pass ATE must not duplicate DrawMeta");
+        }
+
+        // Now draw an opaque blue probe at Z=1500 covering [0..260, 0..100]:
+        // - Over Tri 1 (x=40, y=40): Z=3000 > 1500 -> blocked, stays red.
+        // - Over Tri 2 inside probe (x=220, y=40): Tri 2 failed ATE (FB_ONLY) so Z stayed 0 -> blue wins!
+        // - Over Tri 2 outside probe (x=220, y=120): proves pass2 actually drew green!
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (2u64 << 17), 0); // ATE=0, ZTE=1, GEQUAL
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x80E0_0000, 0); // blue
+        gs.write_reg(reg::XYZ2, xyz(0, 0, 1500), 0);
+        gs.write_reg(reg::XYZ2, xyz(260, 100, 1500), 0);
+
+        let mut rgba = Vec::new();
+        let (w, h) = gs.readout_display_frame_scaled(&mut rgba);
+        assert_eq!((w, h), (640, 448));
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 640 + x) * 4;
+            [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+        };
+        let p_red = px(40, 40);
+        assert!(
+            p_red[0] > 210 && p_red[2] < 20,
+            "passing pixel must write Z and block blue: {p_red:?}"
+        );
+        let p_blue = px(220, 40);
+        assert!(
+            p_blue[2] > 200 && p_blue[1] < 20,
+            "FB_ONLY failing pixel must not write Z: {p_blue:?}"
+        );
+        let p_green = px(220, 120);
+        assert!(
+            p_green[1] > 200 && p_green[2] < 20,
+            "pass2 must render FB_ONLY failing pixels: {p_green:?}"
         );
     }
 }

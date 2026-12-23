@@ -191,6 +191,16 @@ pub struct ComputePipeline {
     pub pipeline: vk::Pipeline,
 }
 
+/// Tracks dynamic graphics state already bound inside an active render pass so
+/// consecutive draw runs skip redundant Vulkan bind/state commands.
+#[derive(Clone, Copy, Default)]
+pub struct RenderPassState {
+    pub pipe: vk::Pipeline,
+    pub scissor: Option<vk::Rect2D>,
+    pub blend_fix_bits: Option<u32>,
+    pub invert_ate: u32,
+}
+
 /// Graphics pipeline cache sharing one render pass (`LOAD` color + `LOAD` depth)
 /// and one descriptor set layout (`vram`, `clut`, `meta` SSBOs).
 pub struct GraphicsPipelines {
@@ -1586,20 +1596,47 @@ impl VkContext {
         }
     }
 
-    /// Issues one graphics draw run inside an active render pass.
-    pub fn cmd_draw_run(
+    /// Issues one graphics draw run inside an active render pass, skipping
+    /// redundant pipeline, scissor, blend-constant, and `invert_ate` push-constant
+    /// binds when unchanged since the previous draw in the same render pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmd_draw_run_cached(
         &self,
+        gfx: &GraphicsPipelines,
+        state: &mut RenderPassState,
         pipe: vk::Pipeline,
         scissor: vk::Rect2D,
-        blend_const: [f32; 4],
+        blend_fix: f32,
+        invert_ate: u32,
         first_vertex: u32,
         vertex_count: u32,
     ) {
         // SAFETY: Active render pass is compatible with `pipe` and vertex buffer covers range.
         unsafe {
-            self.device.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::GRAPHICS, pipe);
-            self.device.cmd_set_scissor(self.cmd_buf, 0, &[scissor]);
-            self.device.cmd_set_blend_constants(self.cmd_buf, &blend_const);
+            if state.pipe != pipe {
+                self.device.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::GRAPHICS, pipe);
+                state.pipe = pipe;
+            }
+            if state.scissor != Some(scissor) {
+                self.device.cmd_set_scissor(self.cmd_buf, 0, &[scissor]);
+                state.scissor = Some(scissor);
+            }
+            let fix_bits = blend_fix.to_bits();
+            if state.blend_fix_bits != Some(fix_bits) {
+                let c = [blend_fix, blend_fix, blend_fix, blend_fix];
+                self.device.cmd_set_blend_constants(self.cmd_buf, &c);
+                state.blend_fix_bits = Some(fix_bits);
+            }
+            if state.invert_ate != invert_ate {
+                self.device.cmd_push_constants(
+                    self.cmd_buf,
+                    gfx.layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    12,
+                    &invert_ate.to_le_bytes(),
+                );
+                state.invert_ate = invert_ate;
+            }
             self.device.cmd_draw(self.cmd_buf, vertex_count, 1, first_vertex, 0);
         }
     }

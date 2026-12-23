@@ -35,7 +35,7 @@ struct DrawMeta {
 layout(push_constant) uniform Push {
     vec2 inv_rt_size; // (2.0 / rt_w_1x, 2.0 / rt_h_1x)
     uint render_scale;
-    uint _pad;
+    uint invert_ate;  // 0 = normal ATE pass, 1 = inverted ATE second pass (AFAIL = 1/2/3)
 } pc;
 
 layout(set = 0, binding = 0, std430) readonly buffer VramBuf {
@@ -424,12 +424,17 @@ void main() {
         col.rgb = mix(fog_rgb, col.rgb, clamp(v_fog, 0.0, 1.0));
     }
 
-    // Alpha test (`ATE`).
+    // Alpha test (`ATE`). When `pc.invert_ate != 0`, invert the pass predicate so a
+    // batched second pass (`AFAIL = 1/2/3`) reuses the same vertex and metadata slice.
     bool ate = ((m.texa_atest >> 17u) & 1u) != 0u;
     if (ate) {
         uint atst = (m.texa_atest >> 18u) & 7u;
         float aref = float((m.texa_atest >> 24u) & 255u);
-        if (!alpha_test_pass(col.a, atst, aref)) {
+        bool passed = alpha_test_pass(col.a, atst, aref);
+        if (pc.invert_ate != 0u) {
+            passed = !passed;
+        }
+        if (!passed) {
             discard;
         }
     }
