@@ -481,6 +481,18 @@ tests passing on both devices:
   devices using headless `--gpu vulkan`. They do not measure full-game playthroughs, thermal
   throttling over extended sessions, or display/audio driver latency.
 
+30. **`VIF1` streams, `MAX`/`MINI` and MAC flags in compiled VU1 code (`91b75da`, `58db5f0`, `eddbab1`,
+    `d8dfd7c`):**
+    - `Vif::run_stream` runs `VIF1` commands from the data of a batch, with one loop for each `UNPACK`
+      format. Masked VF writes use `blendps` where the host has SSE4.1.
+    - `MAX` and `MINI` are `maxps` and `minps`, and integer comparisons only for NaN patterns.
+    - Outside step-checked blocks, `place_mac_flags` decides at compile time which entry of the queue the
+      MAC flags of an FMAC take.
+    - User-mode cycles of all threads for a field, 150 fields, alternating rounds: the first two commits
+      take 0.98 (0.92 to 1.04) of the time in a Soulcalibur II fight and 0.89 (0.78 to 0.92) in Tony Hawk's
+      Pro Skater 3, and the last two 0.98 (0.97 to 1.00) and 0.96 (0.95 to 0.97). RAM is the same after
+      each run. The app, AArch64 and other games were not timed.
+
 ## Next performance milestones
 
 - Further EE/VU register allocation across branches, inline EE `SYSCALL`/`ERET` fast paths for
