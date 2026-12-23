@@ -7,6 +7,8 @@
 #![cfg_attr(not(all(target_os = "android", feature = "activity")), forbid(unsafe_code))]
 #![deny(unsafe_code)]
 
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use forge_app::desktop;
 use forge_app::screen::Screen;
+#[cfg(unix)]
+use forge_app::screen::{SharedBuffer, SharedPicture};
 use forge_app::standalone::{
     Axis, Button, Console, Core, Emulator, Input, Memory, Opens, PLAYERS, Pace, Setting, SoundFeed,
     Start, Values, Waker,
@@ -544,18 +548,29 @@ struct LiveInput {
     render_config_dirty: bool,
 }
 
-/// Triple-buffered RGBA8888 mailbox slot shared between worker and host.
+/// Triple-buffered RGBA8888 mailbox plus Unix external-memory GPU sharing
+/// handoff shared between the worker thread and host UI thread.
 ///
-/// The worker writes into its private `local_rgba`, swaps with `frame.rgba`
-/// under `Shared::frame`, and the host swaps `frame.rgba` with its private
-/// `present_rgba` under the same lock before copying into `Screen::pixels`
-/// outside the lock.
+/// For CPU readback, the worker writes into its private `local_rgba`, swaps
+/// with `frame.rgba` under `Shared::frame`, and the host swaps `frame.rgba`
+/// with its private `present_rgba` under the same lock before copying into
+/// `Screen::pixels` outside the lock.
+///
+/// For zero-copy Unix `Screen::share` / `Screen::shared`, the worker queues
+/// exported `new_buffers` and `pending_shared` descriptors in FIFO order, and
+/// the host reports buffer IDs released by OpenGL back via `released_ids`.
 #[derive(Debug)]
 struct SharedFrame {
     rgba: Vec<u8>,
     width: u32,
     height: u32,
     ready: bool,
+    #[cfg(unix)]
+    new_buffers: Vec<ps2_gs_vk::SharedBufferExport>,
+    #[cfg(unix)]
+    pending_shared: VecDeque<ps2_gs_vk::SharedFrame>,
+    #[cfg(unix)]
+    released_ids: Vec<u32>,
 }
 
 /// Shared state between [`Ps2Console`] (host thread) and its background worker thread.
@@ -568,6 +583,10 @@ struct Shared {
     sound_feed: Mutex<Option<SoundFeed>>,
     sound_feed_dirty: AtomicBool,
     card_dirty: AtomicBool,
+    #[cfg(unix)]
+    sharing_enabled: AtomicBool,
+    #[cfg(unix)]
+    sharing_disable_req: AtomicBool,
     waker: Waker,
 }
 
@@ -604,6 +623,16 @@ pub struct Ps2Console {
     /// Host-owned RGBA8888 staging buffer swapped with `SharedFrame::rgba`
     /// under lock so copying into `Screen::pixels` never blocks the worker.
     present_rgba: Vec<u8>,
+    /// Vulkan `(device_uuid, driver_uuid)` when external-memory FD sharing is
+    /// supported on the active GPU backend.
+    #[cfg(unix)]
+    vk_sharing_ids: Option<([u8; 16], [u8; 16])>,
+    /// True once `present()` has checked `screen.sharing()` against the active GPU.
+    #[cfg(unix)]
+    sharing_probed: bool,
+    /// Shared buffer ID currently held by OpenGL (`gl_state.holding`).
+    #[cfg(unix)]
+    held_shared_id: Option<u32>,
     /// Pre-allocated host-side memory card snapshots returned by [`Console::card`].
     card_snapshots: [Option<Vec<u8>>; 2],
 }
@@ -665,13 +694,23 @@ impl Ps2Console {
         let video = resolve_video_standard(region_setting, &identity);
         let mut machine = Machine::new(PowerOn::default(), video.is_pal());
         machine.set_cpu_mode(cpu_mode);
+        #[cfg(unix)]
+        let mut vk_sharing_ids: Option<([u8; 16], [u8; 16])> = None;
         match gpu_setting {
             1 => {
                 let vk = VulkanGsBackend::new(render_config)?;
+                #[cfg(unix)]
+                if vk.supports_sharing() {
+                    vk_sharing_ids = Some((vk.device_uuid(), vk.driver_uuid()));
+                }
                 machine.gs.set_backend(Some(Box::new(vk)));
             }
             0 => {
                 if let Ok(vk) = VulkanGsBackend::new(render_config) {
+                    #[cfg(unix)]
+                    if vk.supports_sharing() {
+                        vk_sharing_ids = Some((vk.device_uuid(), vk.driver_uuid()));
+                    }
                     machine.gs.set_backend(Some(Box::new(vk)));
                 }
             }
@@ -726,10 +765,20 @@ impl Ps2Console {
                 width: u32::from(DEFAULT_WIDTH),
                 height: u32::from(default_h),
                 ready: false,
+                #[cfg(unix)]
+                new_buffers: Vec::new(),
+                #[cfg(unix)]
+                pending_shared: VecDeque::new(),
+                #[cfg(unix)]
+                released_ids: Vec::new(),
             }),
             sound_feed: Mutex::new(None),
             sound_feed_dirty: AtomicBool::new(false),
             card_dirty: AtomicBool::new(false),
+            #[cfg(unix)]
+            sharing_enabled: AtomicBool::new(false),
+            #[cfg(unix)]
+            sharing_disable_req: AtomicBool::new(false),
             waker: start.waker(),
         });
 
@@ -747,6 +796,12 @@ impl Ps2Console {
             worker: Some(worker),
             last_size: (u32::from(DEFAULT_WIDTH), u32::from(default_h)),
             present_rgba: vec![0u8; MAX_FRAME_BYTES],
+            #[cfg(unix)]
+            vk_sharing_ids,
+            #[cfg(unix)]
+            sharing_probed: false,
+            #[cfg(unix)]
+            held_shared_id: None,
             card_snapshots,
         }))
     }
@@ -844,7 +899,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
             gate.worker_in_frame = true;
         }
 
-        let (width, height, byte_len, cards_touched) = {
+        let (published_cpu, published_shared, width, height, byte_len, cards_touched) = {
             let (inputs, plugged, fast_disc, rumble_enabled, new_render_cfg) = {
                 let mut live = shared.live.lock().unwrap_or_else(PoisonError::into_inner);
                 let cfg = if live.render_config_dirty {
@@ -887,7 +942,49 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
                 live.motors = motors;
             }
 
-            let (w, h, len) = readout_display(&mut machine, &mut local_rgba);
+            let mut used_shared = false;
+            let mut shared_present: Option<ps2_gs_vk::SharedPresent> = None;
+            #[cfg(unix)]
+            {
+                if shared.sharing_disable_req.swap(false, Ordering::AcqRel)
+                    && let Some(backend) = machine.gs.backend_mut()
+                    && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGsBackend>()
+                {
+                    vk.disable_sharing();
+                }
+                if shared.sharing_enabled.load(Ordering::Acquire) {
+                    let released = {
+                        let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                        std::mem::take(&mut frame.released_ids)
+                    };
+                    let (circuit, interlaced, odd) = machine.gs.prepare_display_backend();
+                    if let Some(backend) = machine.gs.backend_mut()
+                        && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGsBackend>()
+                    {
+                        for id in released {
+                            vk.mark_shared_released(id);
+                        }
+                        match vk.render_display_shared(circuit, interlaced, odd) {
+                            Ok(present) => {
+                                used_shared = true;
+                                shared_present = present;
+                            }
+                            Err(_) => {
+                                shared.sharing_enabled.store(false, Ordering::Release);
+                                vk.disable_sharing();
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let shared_present: Option<()> = None;
+
+            let (w, h, len) = if used_shared {
+                (0, 0, 0)
+            } else {
+                readout_display(&mut machine, &mut local_rgba)
+            };
 
             // Refresh cached SoundFeed only when the host installs or replaces it.
             if shared.sound_feed_dirty.swap(false, Ordering::AcqRel) {
@@ -910,14 +1007,28 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
                 || (machine.sio2.memcards[1].connected
                     && machine.sio2.memcard_write_gen[1] != mc_before[1]);
 
-            (w, h, len, touched)
+            (len > 0, (used_shared, shared_present), w, h, len, touched)
         };
 
         if cards_touched {
             shared.card_dirty.store(true, Ordering::Release);
         }
 
-        if byte_len > 0 {
+        let (used_shared, shared_present) = published_shared;
+        #[cfg(unix)]
+        if let Some(present) = shared_present {
+            let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            if !present.new_buffers.is_empty() {
+                frame.new_buffers = present.new_buffers;
+                frame.pending_shared.clear();
+                frame.released_ids.clear();
+            }
+            frame.pending_shared.push_back(present.frame);
+        }
+        #[cfg(not(unix))]
+        let _ = shared_present;
+
+        if published_cpu {
             let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::swap(&mut frame.rgba, &mut local_rgba);
             frame.width = width;
@@ -933,10 +1044,10 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
             }
         }
 
-        // Wake the host only when a rendered frame was actually published
-        // (pipelined Vulkan returns `byte_len == 0` on the initial priming
-        // frame, which immediately proceeds to frame 1 without sleeping).
-        if byte_len == 0 {
+        // Wake the host when a frame was published. On the initial CPU-readback
+        // Vulkan priming frame (`!used_shared && byte_len == 0`), skip sleeping
+        // and immediately proceed to frame 1.
+        if !used_shared && byte_len == 0 {
             next_deadline = Instant::now();
             continue;
         }
@@ -1082,7 +1193,39 @@ impl Console for Ps2Console {
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
-        let shown = {
+        #[cfg(unix)]
+        if !self.sharing_probed {
+            self.sharing_probed = true;
+            if let Some((dev_uuid, drv_uuid)) = self.vk_sharing_ids
+                && let Some(sharing) = screen.sharing()
+                && sharing.accepts(dev_uuid, drv_uuid)
+            {
+                self.shared.sharing_enabled.store(true, Ordering::Release);
+            }
+        } else if screen.sharing().is_none() && self.shared.sharing_enabled.load(Ordering::Acquire)
+        {
+            self.shared.sharing_enabled.store(false, Ordering::Release);
+            self.shared.sharing_disable_req.store(true, Ordering::Release);
+            self.held_shared_id = None;
+        }
+
+        #[cfg(unix)]
+        let (new_bufs, shared_q, shown_cpu) = {
+            let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            let new_bufs = std::mem::take(&mut frame.new_buffers);
+            let shared_q = std::mem::take(&mut frame.pending_shared);
+            let shown_cpu = if !frame.ready {
+                None
+            } else {
+                let size = (frame.width, frame.height);
+                std::mem::swap(&mut frame.rgba, &mut self.present_rgba);
+                frame.ready = false;
+                Some(size)
+            };
+            (new_bufs, shared_q, shown_cpu)
+        };
+        #[cfg(not(unix))]
+        let shown_cpu = {
             let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
             if !frame.ready {
                 None
@@ -1093,12 +1236,80 @@ impl Console for Ps2Console {
                 Some(size)
             }
         };
-        if let Some((w, h)) = shown {
+
+        #[cfg(unix)]
+        if !new_bufs.is_empty() || !shared_q.is_empty() {
+            if screen.sharing().is_none() {
+                self.shared.sharing_enabled.store(false, Ordering::Release);
+                self.shared.sharing_disable_req.store(true, Ordering::Release);
+                self.held_shared_id = None;
+            } else {
+                let mut ok = true;
+                if !new_bufs.is_empty() {
+                    let exported: Vec<SharedBuffer> = new_bufs
+                        .into_iter()
+                        .map(|b| SharedBuffer {
+                            id: b.id,
+                            memory: b.memory,
+                            allocation: b.allocation,
+                            size: b.size,
+                            dedicated: b.dedicated,
+                            ready: b.ready,
+                            released: b.released,
+                        })
+                        .collect();
+                    self.held_shared_id = None;
+                    if screen.share(exported).is_err() {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    let mut newly_released = Vec::new();
+                    for pic in shared_q {
+                        let shared_pic = SharedPicture {
+                            id: pic.id,
+                            size: pic.size,
+                            offset: pic.offset,
+                            stride: pic.stride,
+                        };
+                        if screen.shared(shared_pic).is_ok() {
+                            if let Some(old_id) = self.held_shared_id.replace(pic.id)
+                                && old_id != pic.id
+                            {
+                                newly_released.push(old_id);
+                            }
+                            self.last_size = pic.size;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !newly_released.is_empty() {
+                        let mut frame =
+                            self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                        frame.released_ids.extend(newly_released);
+                    }
+                }
+                if !ok {
+                    self.shared.sharing_enabled.store(false, Ordering::Release);
+                    self.shared.sharing_disable_req.store(true, Ordering::Release);
+                    self.held_shared_id = None;
+                }
+            }
+        }
+
+        if let Some((w, h)) = shown_cpu {
             let needed = w as usize * h as usize * 4;
             if self.present_rgba.len() >= needed {
                 let dst = screen.pixels(w, h);
                 if dst.len() == needed {
                     dst.copy_from_slice(&self.present_rgba[..needed]);
+                }
+                #[cfg(unix)]
+                if let Some(old_id) = self.held_shared_id.take() {
+                    let mut frame =
+                        self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                    frame.released_ids.push(old_id);
                 }
             }
             self.last_size = (w, h);
@@ -1582,5 +1793,143 @@ mod tests {
         let next_now = hitch_now + Duration::from_millis(10);
         let rem_after_hitch = advance_frame_deadline(&mut deadline, next_now, frame);
         assert_eq!(rem_after_hitch, Some(frame - Duration::from_millis(10)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_core_present_uses_screen_share_when_host_accepts_and_falls_back_cleanly() {
+        use forge_app::screen::{ScreenHost, Sharing};
+
+        let Ok(vk_probe) = VulkanGsBackend::new(GsRenderConfig::default()) else {
+            return;
+        };
+        if !vk_probe.supports_sharing() {
+            return;
+        }
+        let dev_uuid = vk_probe.device_uuid();
+        let drv_uuid = vk_probe.driver_uuid();
+        drop(vk_probe);
+
+        struct MockHost {
+            sharing: Option<Sharing>,
+            imported_counts: Vec<usize>,
+            shown_shared: Vec<SharedPicture>,
+            fail_shared: bool,
+            pixels: Vec<u8>,
+            pixel_calls: usize,
+        }
+        impl ScreenHost for MockHost {
+            fn map_pixels(&mut self, width: u32, height: u32) -> &mut [u8] {
+                self.pixel_calls += 1;
+                self.pixels.resize(width as usize * height as usize * 4, 0);
+                &mut self.pixels
+            }
+            fn sharing(&self) -> Option<Sharing> {
+                self.sharing.clone()
+            }
+            fn share(&mut self, buffers: Vec<SharedBuffer>) -> Result<(), String> {
+                self.imported_counts.push(buffers.len());
+                Ok(())
+            }
+            fn shared(&mut self, picture: SharedPicture) -> Result<(), String> {
+                if self.fail_shared {
+                    return Err("simulated share failure".into());
+                }
+                self.shown_shared.push(picture);
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("screen-share");
+        let data_dir = dir.join("data");
+        let elf_path = dir.join("loop.elf");
+        std::fs::write(&elf_path, build_nop_loop_elf()).expect("write test elf");
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let waker = Waker::from_fn(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        });
+        let mut session =
+            Session::open(CORE, &elf_path, &data_dir, false, &[], waker).expect("open session");
+
+        let mut host = MockHost {
+            sharing: Some(Sharing { devices: vec![dev_uuid], driver: drv_uuid }),
+            imported_counts: Vec::new(),
+            shown_shared: Vec::new(),
+            fail_shared: false,
+            pixels: Vec::new(),
+            pixel_calls: 0,
+        };
+        let mut mem = Vec::new();
+        let mut scratch = Vec::new();
+
+        // First present probes `screen.sharing()` and enables zero-copy sharing.
+        {
+            let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
+            session.console().present(&mut screen).expect("probe present");
+        }
+
+        // Wait up to 10s for the worker to publish a 1x shared frame and present it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while host.shown_shared.is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+            let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
+            session.console().present(&mut screen).expect("shared 1x present");
+        }
+        assert_eq!(host.imported_counts, vec![3], "must import 3 shared buffers once at 1x");
+        assert!(!host.shown_shared.is_empty(), "must present at least one shared picture");
+        assert_eq!(host.shown_shared[0].size, (640, 448));
+
+        // Hot-switch render_scale 1x -> 2x while sharing is active: ring must
+        // re-export 3 larger buffers and present a 1280x896 shared picture.
+        session.console().run(false);
+        session.console().set(SETTING_RENDER_SCALE, 1);
+        session.console().run(true);
+        let scale_deadline = Instant::now() + Duration::from_secs(10);
+        while !host.shown_shared.iter().any(|p| p.size == (1280, 896))
+            && Instant::now() < scale_deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+            let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
+            session.console().present(&mut screen).expect("shared 2x present");
+        }
+        assert_eq!(host.imported_counts, vec![3, 3], "1x -> 2x must re-import 3 buffers");
+        assert!(
+            host.shown_shared.iter().any(|p| p.size == (1280, 896)),
+            "must present 2x (1280x896) shared picture after scale switch"
+        );
+
+        // Pause, reset (which produces an immediate CPU frame), and verify
+        // fallback to Screen::pixels when the host stops offering sharing.
+        session.console().run(false);
+        assert!(session.console().reset());
+        host.sharing = None;
+        let pixels_before = host.pixel_calls;
+        {
+            let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
+            session.console().present(&mut screen).expect("post-reset fallback present");
+        }
+        assert!(
+            host.pixel_calls > pixels_before,
+            "reset + non-sharing host must present via Screen::pixels cleanly"
+        );
+
+        session.console().run(true);
+        let pixels_after_reset = host.pixel_calls;
+        let fallback_deadline = Instant::now() + Duration::from_secs(10);
+        while host.pixel_calls == pixels_after_reset && Instant::now() < fallback_deadline {
+            thread::sleep(Duration::from_millis(5));
+            let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
+            session.console().present(&mut screen).expect("fallback present");
+        }
+        assert!(
+            host.pixel_calls > pixels_after_reset,
+            "worker must continue presenting via Screen::pixels after sharing fallback"
+        );
+
+        session.console().turn_off();
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

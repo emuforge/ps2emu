@@ -106,7 +106,20 @@ pub struct Buffer {
     pub handle: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub size: u64,
+    pub allocation_size: u64,
+    pub dedicated: bool,
     mapped: Option<NonNull<u8>>,
+}
+
+/// Exported opaque-FD handles for a shared external-memory buffer and its
+/// `ready` / `released` binary semaphores on Unix.
+#[cfg(unix)]
+pub struct ExportedHandles {
+    pub memory_fd: std::os::fd::OwnedFd,
+    pub ready_sem: vk::Semaphore,
+    pub ready_fd: std::os::fd::OwnedFd,
+    pub released_sem: vk::Semaphore,
+    pub released_fd: std::os::fd::OwnedFd,
 }
 
 // SAFETY: `Buffer` owns its Vulkan handle, memory, and mapped pointer exclusively
@@ -196,6 +209,7 @@ pub struct VkContext {
     instance: ash::Instance,
     pub device: ash::Device,
     pub queue: vk::Queue,
+    pub queue_family: u32,
     pub cmd_pool: vk::CommandPool,
     pub cmd_bufs: [vk::CommandBuffer; 2],
     pub fences: [vk::Fence; 2],
@@ -205,6 +219,12 @@ pub struct VkContext {
     mem_props: vk::PhysicalDeviceMemoryProperties,
     pub device_name: String,
     pub device_kind: DeviceKind,
+    pub device_uuid: [u8; 16],
+    pub driver_uuid: [u8; 16],
+    #[cfg(unix)]
+    ext_mem_fd: Option<ash::khr::external_memory_fd::Device>,
+    #[cfg(unix)]
+    ext_sem_fd: Option<ash::khr::external_semaphore_fd::Device>,
 }
 
 // SAFETY: `VkContext` is owned exclusively by `VulkanGsBackend` (`&mut self` access).
@@ -263,11 +283,82 @@ impl VkContext {
             return Err("no Vulkan 1.1 graphics+compute device available".into());
         };
 
+        let mut id_props = vk::PhysicalDeviceIDProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id_props);
+        // SAFETY: `pd` is a valid Vulkan 1.1+ physical device owned by `instance`.
+        unsafe { instance.get_physical_device_properties2(pd, &mut props2) };
+        let device_uuid = id_props.device_uuid;
+        let driver_uuid = id_props.driver_uuid;
+
+        let mut enabled_exts: Vec<*const std::ffi::c_char> = Vec::new();
+        #[cfg(unix)]
+        let mut can_share_fd = false;
+        #[cfg(unix)]
+        {
+            // SAFETY: `pd` is a valid physical device owned by `instance`.
+            if let Ok(avail) = unsafe { instance.enumerate_device_extension_properties(pd) } {
+                let has_ext = |needle: &CStr| {
+                    avail.iter().any(|p| {
+                        // SAFETY: `extension_name` is a NUL-terminated fixed-size C string.
+                        let ext = unsafe { CStr::from_ptr(p.extension_name.as_ptr()) };
+                        ext == needle
+                    })
+                };
+                let has_mem_fd = has_ext(ash::khr::external_memory_fd::NAME);
+                let has_sem_fd = has_ext(ash::khr::external_semaphore_fd::NAME);
+                if has_mem_fd && has_sem_fd {
+                    let ext_buf_info = vk::PhysicalDeviceExternalBufferInfo::default()
+                        .usage(
+                            vk::BufferUsageFlags::STORAGE_BUFFER
+                                | vk::BufferUsageFlags::TRANSFER_DST
+                                | vk::BufferUsageFlags::TRANSFER_SRC,
+                        )
+                        .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+                    let mut ext_buf_props = vk::ExternalBufferProperties::default();
+                    // SAFETY: `pd` is valid (Vulkan 1.1 core).
+                    unsafe {
+                        instance.get_physical_device_external_buffer_properties(
+                            pd,
+                            &ext_buf_info,
+                            &mut ext_buf_props,
+                        );
+                    }
+                    let buf_exportable = ext_buf_props
+                        .external_memory_properties
+                        .external_memory_features
+                        .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE);
+
+                    let ext_sem_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+                        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+                    let mut ext_sem_props = vk::ExternalSemaphoreProperties::default();
+                    // SAFETY: `pd` is valid (Vulkan 1.1 core).
+                    unsafe {
+                        instance.get_physical_device_external_semaphore_properties(
+                            pd,
+                            &ext_sem_info,
+                            &mut ext_sem_props,
+                        );
+                    }
+                    let sem_exportable = ext_sem_props
+                        .external_semaphore_features
+                        .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE);
+
+                    if buf_exportable && sem_exportable {
+                        enabled_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+                        enabled_exts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
+                        can_share_fd = true;
+                    }
+                }
+            }
+        }
+
         let priorities = [1.0f32];
         let queue_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(qfam)
             .queue_priorities(&priorities)];
-        let dev_info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_infos);
+        let dev_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_infos)
+            .enabled_extension_names(&enabled_exts);
         // SAFETY: `pd` and `dev_info` are valid for device creation.
         let device = unsafe { instance.create_device(pd, &dev_info, None) }
             .map_err(|e| format!("vkCreateDevice failed: {e}"))?;
@@ -275,6 +366,16 @@ impl VkContext {
         let queue = unsafe { device.get_device_queue(qfam, 0) };
         // SAFETY: `pd` is valid.
         let mem_props = unsafe { instance.get_physical_device_memory_properties(pd) };
+
+        #[cfg(unix)]
+        let (ext_mem_fd, ext_sem_fd) = if can_share_fd {
+            (
+                Some(ash::khr::external_memory_fd::Device::new(&instance, &device)),
+                Some(ash::khr::external_semaphore_fd::Device::new(&instance, &device)),
+            )
+        } else {
+            (None, None)
+        };
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(qfam)
@@ -319,6 +420,7 @@ impl VkContext {
             instance,
             device,
             queue,
+            queue_family: qfam,
             cmd_pool,
             cmd_bufs,
             fences,
@@ -328,7 +430,27 @@ impl VkContext {
             mem_props,
             device_name,
             device_kind,
+            device_uuid,
+            driver_uuid,
+            #[cfg(unix)]
+            ext_mem_fd,
+            #[cfg(unix)]
+            ext_sem_fd,
         })
+    }
+
+    /// Returns `true` when opaque-FD external memory and semaphore export are
+    /// enabled for zero-copy Vulkan-to-OpenGL sharing.
+    #[must_use]
+    pub fn supports_external_fd(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.ext_mem_fd.is_some() && self.ext_sem_fd.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     fn find_memory_type(
@@ -401,7 +523,157 @@ impl VkContext {
         } else {
             None
         };
-        Ok(Buffer { handle, memory, size, mapped })
+        Ok(Buffer { handle, memory, size, allocation_size: reqs.size, dedicated: false, mapped })
+    }
+
+    /// Creates a dedicated device-local buffer exported as an opaque FD along
+    /// with exported `ready` and `released` binary semaphores for `Screen::share`.
+    #[cfg(unix)]
+    pub fn create_exportable_buffer(&self, size: u64) -> Result<(Buffer, ExportedHandles), String> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let ext_mem = self
+            .ext_mem_fd
+            .as_ref()
+            .ok_or_else(|| "VK_KHR_external_memory_fd not enabled".to_string())?;
+        let ext_sem = self
+            .ext_sem_fd
+            .as_ref()
+            .ok_or_else(|| "VK_KHR_external_semaphore_fd not enabled".to_string())?;
+
+        let size = size.max(256);
+        let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::TRANSFER_SRC,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .push_next(&mut ext_buf);
+        // SAFETY: `self.device` is valid and `ext_buf` outlives the call.
+        let handle = unsafe { self.device.create_buffer(&buf_info, None) }
+            .map_err(|e| format!("vkCreateBuffer(external) failed: {e}"))?;
+        // SAFETY: `handle` belongs to `self.device`.
+        let req = unsafe { self.device.get_buffer_memory_requirements(handle) };
+
+        let mem_idx = match self.find_memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        ) {
+            Ok(idx) => idx,
+            Err(e) => {
+                // SAFETY: Clean up `handle` on memory type failure.
+                unsafe { self.device.destroy_buffer(handle, None) };
+                return Err(e);
+            }
+        };
+        let mut export_alloc = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(handle);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_idx)
+            .push_next(&mut export_alloc)
+            .push_next(&mut dedicated_info);
+        // SAFETY: `alloc_info` and chained structs stay live for this call.
+        let memory = unsafe { self.device.allocate_memory(&alloc_info, None) }.map_err(|e| {
+            // SAFETY: Clean up `handle` on allocation failure.
+            unsafe { self.device.destroy_buffer(handle, None) };
+            format!("vkAllocateMemory(external) failed: {e}")
+        })?;
+        // SAFETY: `memory` satisfies `req` and is unbound.
+        if let Err(e) = unsafe { self.device.bind_buffer_memory(handle, memory, 0) } {
+            // SAFETY: Clean up buffer and memory on bind failure.
+            unsafe {
+                self.device.destroy_buffer(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(format!("vkBindBufferMemory(external) failed: {e}"));
+        }
+
+        let fd_info = vk::MemoryGetFdInfoKHR::default()
+            .memory(memory)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        // SAFETY: `memory` was allocated with `OPAQUE_FD` export support.
+        let raw_mem_fd = unsafe { ext_mem.get_memory_fd(&fd_info) }.map_err(|e| {
+            // SAFETY: Clean up buffer and memory on fd export failure.
+            unsafe {
+                self.device.destroy_buffer(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            format!("vkGetMemoryFdKHR failed: {e}")
+        })?;
+        // SAFETY: Vulkan transferred ownership of `raw_mem_fd` to this process.
+        let memory_fd = unsafe { OwnedFd::from_raw_fd(raw_mem_fd) };
+
+        let make_sem = || -> Result<(vk::Semaphore, OwnedFd), String> {
+            let mut export_sem = vk::ExportSemaphoreCreateInfo::default()
+                .handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+            let sem_info = vk::SemaphoreCreateInfo::default().push_next(&mut export_sem);
+            // SAFETY: `self.device` is valid and `export_sem` outlives the call.
+            let sem = unsafe { self.device.create_semaphore(&sem_info, None) }
+                .map_err(|e| format!("vkCreateSemaphore(external) failed: {e}"))?;
+            let get_fd = vk::SemaphoreGetFdInfoKHR::default()
+                .semaphore(sem)
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+            // SAFETY: `sem` was created with `OPAQUE_FD` export support.
+            let raw_fd = unsafe { ext_sem.get_semaphore_fd(&get_fd) }.map_err(|e| {
+                // SAFETY: Clean up semaphore on fd export failure.
+                unsafe { self.device.destroy_semaphore(sem, None) };
+                format!("vkGetSemaphoreFdKHR failed: {e}")
+            })?;
+            // SAFETY: Vulkan transferred ownership of `raw_fd` to this process.
+            Ok((sem, unsafe { OwnedFd::from_raw_fd(raw_fd) }))
+        };
+
+        let (ready_sem, ready_fd) = match make_sem() {
+            Ok(pair) => pair,
+            Err(e) => {
+                // SAFETY: Clean up buffer and memory on semaphore failure.
+                unsafe {
+                    self.device.destroy_buffer(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(e);
+            }
+        };
+        let (released_sem, released_fd) = match make_sem() {
+            Ok(pair) => pair,
+            Err(e) => {
+                // SAFETY: Clean up buffer, memory, and `ready_sem` on failure.
+                unsafe {
+                    self.device.destroy_semaphore(ready_sem, None);
+                    self.device.destroy_buffer(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(e);
+            }
+        };
+
+        let buffer = Buffer {
+            handle,
+            memory,
+            size,
+            allocation_size: req.size,
+            dedicated: true,
+            mapped: None,
+        };
+        let handles = ExportedHandles { memory_fd, ready_sem, ready_fd, released_sem, released_fd };
+        Ok((buffer, handles))
+    }
+
+    /// Destroys a Vulkan semaphore after GPU work referencing it has completed.
+    #[cfg(unix)]
+    pub fn destroy_semaphore(&self, sem: vk::Semaphore) {
+        if sem == vk::Semaphore::null() {
+            return;
+        }
+        // SAFETY: Caller guarantees no pending queue operations reference `sem`.
+        unsafe { self.device.destroy_semaphore(sem, None) };
     }
 
     /// Destroys a buffer and frees its backing memory.
@@ -929,7 +1201,17 @@ impl VkContext {
 
     /// Ends recording and submits `self.cmd_buf` with `self.fence` without waiting.
     pub fn submit_async(&self) -> Result<(), String> {
-        // SAFETY: `self.cmd_buf` is in recording state and `self.fence` is valid.
+        self.submit_async_semaphores(None, None)
+    }
+
+    /// Ends recording and submits `self.cmd_buf` with optional external wait
+    /// (at `TRANSFER`) and signal binary semaphores, without blocking CPU.
+    pub fn submit_async_semaphores(
+        &self,
+        wait_sem: Option<vk::Semaphore>,
+        signal_sem: Option<vk::Semaphore>,
+    ) -> Result<(), String> {
+        // SAFETY: `self.cmd_buf` is in recording state and `self.fence`/semaphores are valid.
         unsafe {
             self.device
                 .end_command_buffer(self.cmd_buf)
@@ -938,9 +1220,18 @@ impl VkContext {
                 .reset_fences(&[self.fence])
                 .map_err(|e| format!("vkResetFences failed: {e}"))?;
             let bufs = [self.cmd_buf];
-            let submit = [vk::SubmitInfo::default().command_buffers(&bufs)];
+            let wait_arr = wait_sem.map(|s| [s]);
+            let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+            let signal_arr = signal_sem.map(|s| [s]);
+            let mut submit_info = vk::SubmitInfo::default().command_buffers(&bufs);
+            if let Some(ref ws) = wait_arr {
+                submit_info = submit_info.wait_semaphores(ws).wait_dst_stage_mask(&wait_stages);
+            }
+            if let Some(ref ss) = signal_arr {
+                submit_info = submit_info.signal_semaphores(ss);
+            }
             self.device
-                .queue_submit(self.queue, &submit, self.fence)
+                .queue_submit(self.queue, &[submit_info], self.fence)
                 .map_err(|e| format!("vkQueueSubmit failed: {e}"))
         }
     }
@@ -1134,12 +1425,69 @@ impl VkContext {
 
     /// Records a buffer-to-buffer copy of `size` bytes.
     pub fn cmd_copy_buffer(&self, src: &Buffer, dst: &Buffer, size: u64) {
+        self.cmd_copy_buffer_raw(src.handle, dst.handle, size);
+    }
+
+    /// Records a buffer-to-buffer copy of `size` bytes between raw handles.
+    pub fn cmd_copy_buffer_raw(&self, src: vk::Buffer, dst: vk::Buffer, size: u64) {
         if size == 0 {
             return;
         }
         let region = [vk::BufferCopy { src_offset: 0, dst_offset: 0, size }];
-        // SAFETY: `src` and `dst` are valid and `size <= min(src.size, dst.size)`.
-        unsafe { self.device.cmd_copy_buffer(self.cmd_buf, src.handle, dst.handle, &region) };
+        // SAFETY: `src` and `dst` are valid and caller ensures `size` fits in both.
+        unsafe { self.device.cmd_copy_buffer(self.cmd_buf, src, dst, &region) };
+    }
+
+    /// Acquires ownership of a shared external buffer from `VK_QUEUE_FAMILY_EXTERNAL`
+    /// before writing into it via transfer commands.
+    #[cfg(unix)]
+    pub fn cmd_acquire_from_external(&self, handle: vk::Buffer, size: u64) {
+        let barrier = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+            .dst_queue_family_index(self.queue_family)
+            .buffer(handle)
+            .offset(0)
+            .size(size)];
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and `handle` was released to external.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &barrier,
+                &[],
+            );
+        }
+    }
+
+    /// Releases ownership of a shared external buffer to `VK_QUEUE_FAMILY_EXTERNAL`
+    /// after transfer writes complete.
+    #[cfg(unix)]
+    pub fn cmd_release_to_external(&self, handle: vk::Buffer, size: u64) {
+        let barrier = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::empty())
+            .src_queue_family_index(self.queue_family)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+            .buffer(handle)
+            .offset(0)
+            .size(size)];
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and `handle` is external memory.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &barrier,
+                &[],
+            );
+        }
     }
 
     /// Records one or more buffer-to-buffer copy regions.

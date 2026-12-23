@@ -1,0 +1,197 @@
+//! Zero-copy Vulkan-to-OpenGL external-memory buffer ring for `forge-app`'s
+//! `Screen::share` / `Screen::shared` presentation path on Unix.
+
+use std::os::fd::OwnedFd;
+
+use ash::vk;
+
+use crate::vulkan::{Buffer, VkContext};
+
+/// Number of buffers in the ring: one displayed by OpenGL, one queued for the
+/// host thread, and one free for the worker thread's next Vulkan submission.
+const RING_SLOTS: usize = 3;
+
+/// Exported buffer and binary semaphores handed once to the front end
+/// (`forge_app::screen::SharedBuffer`).
+#[derive(Debug)]
+pub struct SharedBufferExport {
+    /// Unique buffer id referenced by [`SharedFrame::id`].
+    pub id: u32,
+    /// Dedicated device memory exported as an opaque FD (`VK_KHR_external_memory_fd`).
+    pub memory: OwnedFd,
+    /// Allocation size in bytes (`glImportMemoryFdEXT`).
+    pub allocation: u64,
+    /// Buffer size in bytes (`glBufferStorageMemEXT`).
+    pub size: u64,
+    /// Dedicated allocation flag (`GL_DEDICATED_MEMORY_OBJECT_EXT`).
+    pub dedicated: bool,
+    /// Signaled by Vulkan when the frame in this buffer is ready to display.
+    pub ready: OwnedFd,
+    /// Signaled by OpenGL when it is done displaying this buffer.
+    pub released: OwnedFd,
+}
+
+/// Picture coordinates inside a previously exported [`SharedBufferExport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedFrame {
+    /// Buffer id matching [`SharedBufferExport::id`].
+    pub id: u32,
+    /// Output width and height in pixels.
+    pub size: (u32, u32),
+    /// Byte offset of the first row inside the buffer (always 0).
+    pub offset: u64,
+    /// Row stride in bytes (`width * 4`).
+    pub stride: u32,
+}
+
+/// Output of one zero-copy Vulkan presentation step.
+#[derive(Debug)]
+pub struct SharedPresent {
+    /// Non-empty when buffers were freshly created or grown: the front end
+    /// must import these via `Screen::share` before calling `Screen::shared`.
+    pub new_buffers: Vec<SharedBufferExport>,
+    /// The frame just rendered into one of the shared buffers.
+    pub frame: SharedFrame,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotState {
+    /// Never presented to OpenGL yet; safe to write without waiting on `released_sem`.
+    FreeFresh,
+    /// Previously presented and released by OpenGL (`released_sem` signaled).
+    FreeReleased,
+    /// Ready semaphore signaled by Vulkan; owned by host/OpenGL until released.
+    InUseByHost,
+}
+
+struct SharedSlot {
+    id: u32,
+    buffer: Buffer,
+    ready_sem: vk::Semaphore,
+    released_sem: vk::Semaphore,
+    state: SlotState,
+}
+
+/// Three-slot exportable GPU buffer ring with explicit host-release tracking
+/// so a `Pace::Own` worker thread never overwrites an unpresented slot or
+/// deadlocks on an unsignaled `released` semaphore.
+pub(crate) struct SharedRing {
+    slots: Vec<SharedSlot>,
+    capacity_bytes: u64,
+    next_id: u32,
+    cursor: usize,
+}
+
+impl SharedRing {
+    pub(crate) fn new() -> Self {
+        Self { slots: Vec::new(), capacity_bytes: 0, next_id: 1, cursor: 0 }
+    }
+
+    pub(crate) fn destroy_all(&mut self, vk: &VkContext) {
+        if self.slots.is_empty() {
+            return;
+        }
+        vk.wait_idle();
+        for slot in self.slots.drain(..) {
+            vk.destroy_semaphore(slot.ready_sem);
+            vk.destroy_semaphore(slot.released_sem);
+            vk.destroy_buffer(slot.buffer);
+        }
+        self.capacity_bytes = 0;
+        self.cursor = 0;
+    }
+
+    pub(crate) fn needs_realloc(&self, needed_bytes: u64) -> bool {
+        let aligned = needed_bytes.next_multiple_of(4096);
+        self.slots.is_empty() || self.capacity_bytes < aligned
+    }
+
+    /// Ensures the ring holds 3 exportable buffers of at least `needed_bytes`,
+    /// returning newly created exports whenever the ring was created or grown.
+    pub(crate) fn ensure_capacity(
+        &mut self,
+        vk: &VkContext,
+        needed_bytes: u64,
+    ) -> Result<Vec<SharedBufferExport>, String> {
+        let aligned = needed_bytes.next_multiple_of(4096);
+        if !self.slots.is_empty() && self.capacity_bytes >= aligned {
+            return Ok(Vec::new());
+        }
+        self.destroy_all(vk);
+
+        let mut exports = Vec::with_capacity(RING_SLOTS);
+        for _ in 0..RING_SLOTS {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            let (buffer, handles) = match vk.create_exportable_buffer(aligned) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.destroy_all(vk);
+                    return Err(e);
+                }
+            };
+            exports.push(SharedBufferExport {
+                id,
+                memory: handles.memory_fd,
+                allocation: buffer.allocation_size,
+                size: buffer.size,
+                dedicated: buffer.dedicated,
+                ready: handles.ready_fd,
+                released: handles.released_fd,
+            });
+            self.slots.push(SharedSlot {
+                id,
+                buffer,
+                ready_sem: handles.ready_sem,
+                released_sem: handles.released_sem,
+                state: SlotState::FreeFresh,
+            });
+        }
+        self.capacity_bytes = aligned;
+        self.cursor = 0;
+        Ok(exports)
+    }
+
+    /// Marks buffer `id` as released by OpenGL (`released_sem` signaled) so the
+    /// worker can acquire and reuse it on a future frame. Ignores stale IDs.
+    pub(crate) fn mark_released(&mut self, id: u32) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id)
+            && slot.state == SlotState::InUseByHost
+        {
+            slot.state = SlotState::FreeReleased;
+        }
+    }
+
+    /// Acquires the next free ring slot for Vulkan rendering, or returns `None`
+    /// if all 3 slots are currently held/queued by the host.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn acquire_free_slot(
+        &mut self,
+    ) -> Option<(u32, vk::Buffer, u64, Option<vk::Semaphore>, vk::Semaphore, bool)> {
+        let n = self.slots.len();
+        if n == 0 {
+            return None;
+        }
+        for offset in 0..n {
+            let idx = (self.cursor + offset) % n;
+            let slot = &mut self.slots[idx];
+            let needs_acquire = match slot.state {
+                SlotState::FreeFresh => false,
+                SlotState::FreeReleased => true,
+                SlotState::InUseByHost => continue,
+            };
+            slot.state = SlotState::InUseByHost;
+            self.cursor = (idx + 1) % n;
+            let wait_sem = if needs_acquire { Some(slot.released_sem) } else { None };
+            return Some((
+                slot.id,
+                slot.buffer.handle,
+                slot.buffer.size,
+                wait_sem,
+                slot.ready_sem,
+                needs_acquire,
+            ));
+        }
+        None
+    }
+}

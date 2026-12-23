@@ -17,6 +17,8 @@
 #![deny(unsafe_code)]
 
 mod shaders;
+#[cfg(unix)]
+mod share;
 mod vulkan;
 
 use core::any::Any;
@@ -29,6 +31,10 @@ use ps2_gs::regs::{PrimType, TestConfig, Tex0Config, Vertex};
 use ps2_gs::texture::{ClampConfig, ClutCache};
 use ps2_gs::vram::{Psm, VRAM_LEN};
 
+#[cfg(unix)]
+use crate::share::SharedRing;
+#[cfg(unix)]
+pub use crate::share::{SharedBufferExport, SharedFrame, SharedPresent};
 use crate::vulkan::{
     Buffer, BufferMem, ComputePipeline, GraphicsPipelines, Image2D, PipelineKey, VkContext,
 };
@@ -214,6 +220,8 @@ pub struct VulkanGsBackend {
     gpu_overwritten_vram_pages: [u64; 8],
     cpu_vram_shadow: Vec<u8>,
     active_scale: u32,
+    #[cfg(unix)]
+    shared_ring: SharedRing,
     /// Total GPU flushes executed (useful for diagnostics/benchmarks).
     pub flush_count: u64,
     /// Total hardware vertices rasterized.
@@ -439,6 +447,8 @@ impl VulkanGsBackend {
             gpu_overwritten_vram_pages: [0; 8],
             cpu_vram_shadow: vec![0u8; VRAM_LEN],
             active_scale: config.render_scale,
+            #[cfg(unix)]
+            shared_ring: SharedRing::new(),
             flush_count: 0,
             total_vertices: 0,
             total_vram_upload_bytes: 0,
@@ -461,6 +471,38 @@ impl VulkanGsBackend {
     #[must_use]
     pub fn device_kind(&self) -> DeviceKind {
         self.ctx.device_kind
+    }
+
+    /// Returns the Vulkan physical device UUID (`VkPhysicalDeviceIDProperties`).
+    #[must_use]
+    pub fn device_uuid(&self) -> [u8; 16] {
+        self.ctx.device_uuid
+    }
+
+    /// Returns the Vulkan driver UUID (`VkPhysicalDeviceIDProperties`).
+    #[must_use]
+    pub fn driver_uuid(&self) -> [u8; 16] {
+        self.ctx.driver_uuid
+    }
+
+    /// Returns `true` when opaque-FD external memory and semaphore sharing is
+    /// supported on this Vulkan device.
+    #[must_use]
+    pub fn supports_sharing(&self) -> bool {
+        self.ctx.supports_external_fd()
+    }
+
+    /// Marks shared buffer `id` as released by OpenGL so it may be reused.
+    #[cfg(unix)]
+    pub fn mark_shared_released(&mut self, id: u32) {
+        self.shared_ring.mark_released(id);
+    }
+
+    /// Tears down the external-memory shared buffer ring and waits for GPU idle.
+    #[cfg(unix)]
+    pub fn disable_sharing(&mut self) {
+        self.wait_all_in_flight();
+        self.shared_ring.destroy_all(&self.ctx);
     }
 
     /// Waits for a specific frame slot if it is still executing on the GPU.
@@ -1387,29 +1429,20 @@ impl VulkanGsBackend {
         Ok(())
     }
 
-    fn render_display_impl(
+    /// Records pending draws, deinterlace compute pass, and optional FXAA pass
+    /// onto command buffer slot `s`, returning the final device-local RGBA8888
+    /// output buffer handle (`out_buf_a` or `out_buf_b`).
+    fn record_display_passes(
         &mut self,
+        s: usize,
         circuit: DisplayCircuit,
         interlaced_frame: bool,
         odd_field: bool,
-        out_rgba: &mut Vec<u8>,
-        pipelined: bool,
-    ) -> Option<(u32, u32)> {
+        out_w: u32,
+        out_h: u32,
+    ) -> Result<vk::Buffer, String> {
         let scale = self.active_scale;
-        let out_w = (u32::from(circuit.width).max(64) * scale).min(8192);
-        let out_h = (u32::from(circuit.height).max(64) * scale).min(8192);
-        let pixels = (out_w as usize) * (out_h as usize);
-        self.ensure_out_buffers(pixels).ok()?;
-
-        if !pipelined {
-            self.wait_all_in_flight();
-        }
-        let s = self.cur_slot;
-        self.wait_slot_if_in_flight(s).ok()?;
-
-        // Record any pending draws + deinterlace + FXAA + readback into ONE
-        // command buffer submission on slot `s`.
-        let cmd_open = self.prepare_and_record_draws(s).ok()?;
+        let cmd_open = self.prepare_and_record_draws(s)?;
 
         let rt_key = RtKey {
             fbp_pages: u32::from(circuit.fbp_pages),
@@ -1470,7 +1503,7 @@ impl VulkanGsBackend {
 
         if !cmd_open {
             self.ctx.select_slot(s);
-            self.ctx.begin_cmd().ok()?;
+            self.ctx.begin_cmd()?;
             if self.slots[1 - s].in_flight {
                 self.ctx.cmd_full_barrier();
             }
@@ -1487,7 +1520,6 @@ impl VulkanGsBackend {
         );
         self.ctx.cmd_full_barrier();
 
-        let byte_len = pixels * 4;
         if interlaced_frame {
             self.prev_deint_fields =
                 if alternating_interlaced { (self.prev_deint_fields + 1).min(2) } else { 1 };
@@ -1499,7 +1531,7 @@ impl VulkanGsBackend {
             self.prev_deint_fields = 0;
         }
 
-        let final_buf = if self.config.fxaa {
+        if self.config.fxaa {
             let push_fxaa = pack_u32s::<16>(&[out_w, out_h, out_w, out_w]);
             self.ctx.cmd_dispatch_compute(
                 &self.cp_fxaa,
@@ -1509,12 +1541,99 @@ impl VulkanGsBackend {
                 out_h.div_ceil(16),
             );
             self.ctx.cmd_full_barrier();
-            &self.out_buf_b
+            Ok(self.out_buf_b.handle)
         } else {
-            &self.out_buf_a
+            Ok(self.out_buf_a.handle)
+        }
+    }
+
+    /// Renders the active display frame into an exported external-memory GPU
+    /// buffer (`VK_KHR_external_memory_fd`) for zero-copy `Screen::share`
+    /// presentation without blocking the CPU or performing PCIe readback.
+    ///
+    /// Returns `Ok(None)` when all 3 ring buffers are still held/queued by the
+    /// host (flushing pending draws so staging does not grow).
+    ///
+    /// # Errors
+    /// Returns an error if external-memory sharing is unavailable, buffer
+    /// export fails, or Vulkan submission fails.
+    #[cfg(unix)]
+    pub fn render_display_shared(
+        &mut self,
+        circuit: DisplayCircuit,
+        interlaced_frame: bool,
+        odd_field: bool,
+    ) -> Result<Option<SharedPresent>, String> {
+        let scale = self.active_scale;
+        let out_w = (u32::from(circuit.width).max(64) * scale).min(8192);
+        let out_h = (u32::from(circuit.height).max(64) * scale).min(8192);
+        let pixels = (out_w as usize) * (out_h as usize);
+        let byte_len = (pixels * 4) as u64;
+        self.ensure_out_buffers(pixels)?;
+
+        if self.shared_ring.needs_realloc(byte_len) {
+            self.wait_all_in_flight();
+        }
+        let new_buffers = self.shared_ring.ensure_capacity(&self.ctx, byte_len)?;
+
+        let Some((ring_id, ring_handle, ring_size, wait_sem, signal_sem, needs_acquire)) =
+            self.shared_ring.acquire_free_slot()
+        else {
+            // Host has not drained any of the 3 ring buffers yet: flush pending
+            // draws without touching any busy shared buffer.
+            self.flush_draws()?;
+            return Ok(None);
         };
 
-        self.ctx.cmd_copy_buffer(final_buf, &self.slots[s].out_readback, byte_len as u64);
+        let s = self.cur_slot;
+        self.wait_slot_if_in_flight(s)?;
+        let final_buf =
+            self.record_display_passes(s, circuit, interlaced_frame, odd_field, out_w, out_h)?;
+
+        if needs_acquire {
+            self.ctx.cmd_acquire_from_external(ring_handle, ring_size);
+        }
+        self.ctx.cmd_copy_buffer_raw(final_buf, ring_handle, byte_len);
+        self.ctx.cmd_release_to_external(ring_handle, ring_size);
+        self.ctx.submit_async_semaphores(wait_sem, Some(signal_sem))?;
+
+        self.slots[s].in_flight = true;
+        self.slots[s].pending_dims = (0, 0);
+        self.slots[s].pending_bytes = 0;
+        self.cur_slot = 1 - s;
+
+        Ok(Some(SharedPresent {
+            new_buffers,
+            frame: SharedFrame { id: ring_id, size: (out_w, out_h), offset: 0, stride: out_w * 4 },
+        }))
+    }
+
+    fn render_display_impl(
+        &mut self,
+        circuit: DisplayCircuit,
+        interlaced_frame: bool,
+        odd_field: bool,
+        out_rgba: &mut Vec<u8>,
+        pipelined: bool,
+    ) -> Option<(u32, u32)> {
+        let scale = self.active_scale;
+        let out_w = (u32::from(circuit.width).max(64) * scale).min(8192);
+        let out_h = (u32::from(circuit.height).max(64) * scale).min(8192);
+        let pixels = (out_w as usize) * (out_h as usize);
+        let byte_len = pixels * 4;
+        self.ensure_out_buffers(pixels).ok()?;
+
+        if !pipelined {
+            self.wait_all_in_flight();
+        }
+        let s = self.cur_slot;
+        self.wait_slot_if_in_flight(s).ok()?;
+
+        let final_buf = self
+            .record_display_passes(s, circuit, interlaced_frame, odd_field, out_w, out_h)
+            .ok()?;
+
+        self.ctx.cmd_copy_buffer_raw(final_buf, self.slots[s].out_readback.handle, byte_len as u64);
 
         if !pipelined {
             self.ctx.submit_and_wait().ok()?;
@@ -1536,10 +1655,15 @@ impl VulkanGsBackend {
             self.slots[prev].in_flight = false;
             let prev_bytes = self.slots[prev].pending_bytes;
             let prev_dims = self.slots[prev].pending_dims;
-            let src = self.slots[prev].out_readback.as_slice()?;
-            out_rgba.resize(prev_bytes, 0);
-            out_rgba.copy_from_slice(&src[..prev_bytes]);
-            Some(prev_dims)
+            if prev_bytes > 0 {
+                let src = self.slots[prev].out_readback.as_slice()?;
+                out_rgba.resize(prev_bytes, 0);
+                out_rgba.copy_from_slice(&src[..prev_bytes]);
+                Some(prev_dims)
+            } else {
+                out_rgba.clear();
+                Some((0, 0))
+            }
         } else {
             // Priming frame: Frame 0 is now executing asynchronously on the GPU
             // while CPU begins Frame 1.
@@ -2300,6 +2424,8 @@ impl Drop for VulkanGsBackend {
     fn drop(&mut self) {
         self.wait_all_in_flight();
         self.ctx.wait_idle();
+        #[cfg(unix)]
+        self.shared_ring.destroy_all(&self.ctx);
         self.destroy_all_rts();
         self.ctx.destroy_image_2d_in_place(&mut self.dummy_rt);
         self.ctx.destroy_buffer_in_place(&mut self.vram_buf);
@@ -3102,5 +3228,98 @@ mod tests {
             ghost_px <= 2,
             "1-field transient object must not ghost onto next black field, got {ghost_px}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vulkan_shared_ring_exports_buffers_enforces_backpressure_and_grows_on_scale_change() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let cfg = GsRenderConfig {
+            render_scale: 1,
+            fxaa: false,
+            anisotropy: 1,
+            texture_filter: GsTextureFilter::Native,
+            deinterlace: GsDeinterlaceMode::Bob,
+        };
+        let backend = VulkanGsBackend::new(cfg).expect("init VulkanGsBackend");
+        if !backend.supports_sharing() {
+            return;
+        }
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, (1u64 << 32) | 0x8C, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+
+        let (circuit, interlaced, odd) = gs.prepare_display_backend();
+        let vk = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend");
+
+        // Frame 0 exports 3 dedicated buffers and renders into slot 0.
+        let p0 = vk
+            .render_display_shared(circuit, interlaced, odd)
+            .expect("shared frame 0")
+            .expect("slot 0 available");
+        assert_eq!(p0.new_buffers.len(), 3);
+        let ids_1x: Vec<u32> = p0.new_buffers.iter().map(|b| b.id).collect();
+        assert_eq!(p0.frame.id, ids_1x[0]);
+        assert_eq!(p0.frame.size, (640, 448));
+        assert_eq!(p0.frame.stride, 640 * 4);
+        for b in &p0.new_buffers {
+            assert!(b.dedicated);
+            assert!(b.size >= 640 * 448 * 4);
+            assert!(b.allocation >= b.size);
+        }
+
+        // Frames 1 and 2 use slots 1 and 2 with no reallocation.
+        let p1 = vk
+            .render_display_shared(circuit, interlaced, odd)
+            .expect("shared frame 1")
+            .expect("slot 1 available");
+        assert!(p1.new_buffers.is_empty());
+        assert_eq!(p1.frame.id, ids_1x[1]);
+
+        let p2 = vk
+            .render_display_shared(circuit, interlaced, odd)
+            .expect("shared frame 2")
+            .expect("slot 2 available");
+        assert!(p2.new_buffers.is_empty());
+        assert_eq!(p2.frame.id, ids_1x[2]);
+
+        // All 3 slots are now held/queued by host: 4th call must return Ok(None)
+        // instead of overwriting a busy slot or waiting on an unsignaled semaphore.
+        let p3 = vk.render_display_shared(circuit, interlaced, odd).expect("backpressure ok");
+        assert!(p3.is_none(), "expected backpressure None when all 3 slots are busy");
+
+        // Stale release IDs are ignored safely.
+        vk.mark_shared_released(99_999);
+        assert!(
+            vk.render_display_shared(circuit, interlaced, odd)
+                .expect("still backpressured")
+                .is_none()
+        );
+
+        // Scaling up 1x -> 2x reallocates the ring with fresh IDs and 4x larger buffers.
+        let mut cfg_2x = cfg;
+        cfg_2x.render_scale = 2;
+        vk.set_config(cfg_2x);
+        let p_2x = vk
+            .render_display_shared(circuit, interlaced, odd)
+            .expect("shared 2x frame")
+            .expect("fresh 2x slot 0 available");
+        assert_eq!(p_2x.new_buffers.len(), 3);
+        assert_eq!(p_2x.frame.size, (1280, 896));
+        assert_eq!(p_2x.frame.stride, 1280 * 4);
+        assert!(!ids_1x.contains(&p_2x.frame.id));
+        assert!(p_2x.new_buffers[0].size >= 1280 * 896 * 4);
+
+        vk.disable_sharing();
     }
 }

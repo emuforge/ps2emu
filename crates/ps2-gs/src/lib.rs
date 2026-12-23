@@ -835,17 +835,24 @@ impl Gs {
         self.readout_display_frame_scaled_inner(out_rgba, true)
     }
 
+    /// Flushes any pending CPU VRAM writes to the active hardware backend and
+    /// returns `(circuit, interlaced_frame, odd_field)` for display presentation.
+    pub fn prepare_display_backend(&mut self) -> (DisplayCircuit, bool, bool) {
+        let circuit = self.display_circuit();
+        let smode2 = self.privileged[Privileged::Smode2 as usize];
+        let interlaced_frame = (smode2 & 0x3) == 0x3 && circuit.height > 256;
+        let odd_field = self.odd_field;
+        self.flush_dirty_vram_to_backend();
+        (circuit, interlaced_frame, odd_field)
+    }
+
     fn readout_display_frame_scaled_inner(
         &mut self,
         out_rgba: &mut Vec<u8>,
         pipelined: bool,
     ) -> (u32, u32) {
         if self.backend.backend.is_some() {
-            let circuit = self.display_circuit();
-            let smode2 = self.privileged[Privileged::Smode2 as usize];
-            let interlaced_frame = (smode2 & 0x3) == 0x3 && circuit.height > 256;
-            let odd_field = self.odd_field;
-            self.flush_dirty_vram_to_backend();
+            let (circuit, interlaced_frame, odd_field) = self.prepare_display_backend();
             if let Some(b) = self.backend.backend.as_deref_mut() {
                 let res = if pipelined {
                     b.render_display_pipelined(
