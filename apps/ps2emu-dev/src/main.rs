@@ -1577,6 +1577,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                         if let Some(s) = machine.iop_jit_stats() {
                             eprintln!("[jit iop] {s:?}");
                         }
+                        eprintln!("[gfx] {:?}", machine.gfx_stats());
                     }
                     if let Some(wav_path) = opts.dump_audio.as_deref() {
                         let data_bytes = (wav_samples.len() * 2) as u32;
