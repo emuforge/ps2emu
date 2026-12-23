@@ -256,8 +256,8 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.nop();
 
     // -----------------------------------------------------------------------
-    // 05h McDetectCard($a0 = port, $a1 = slot): probe `[0x81, 0x11, 0x00]`.
-    // Returns 0 when connected on slot 0 (RECV1 == 0x1100 && out[1] == 0x2B), else -1.
+    // 05h McDetectCard($a0 = port, $a1 = slot): probe `[0x81, 0x11, 0x00, 0x00]`.
+    // Returns 0 when connected on slot 0 (RECV1 == 0x1100 && out[2] == 0x2B), else -1.
     // -----------------------------------------------------------------------
     b.asm.bind(lbl_detect);
     b.asm.addiu(reg::SP, reg::SP, -16);
@@ -276,13 +276,14 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T1, reg::ZERO, 0x11);
     b.asm.sb(reg::T1, reg::S0, OFF_SIO_IN + 1);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 2);
-    b.asm.addiu(reg::A1, reg::ZERO, 3);
+    b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 3);
+    b.asm.addiu(reg::A1, reg::ZERO, 4);
     b.jal_reloc(sub_sio_xfer);
     b.asm.nop();
     b.asm.li32(reg::T0, 0x0000_1100);
     b.asm.bne(reg::V0, reg::T0, det_fail);
     b.asm.nop();
-    b.asm.lbu(reg::T1, reg::S0, OFF_SIO_OUT + 1);
+    b.asm.lbu(reg::T1, reg::S0, OFF_SIO_OUT + 2);
     b.asm.addiu(reg::T2, reg::ZERO, 0x2B);
     b.asm.bne(reg::T1, reg::T2, det_fail);
     b.asm.nop();
@@ -347,22 +348,24 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.sb(reg::T1, reg::S0, OFF_SIO_IN + 5);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 6);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 7);
+    b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 8);
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.addiu(reg::A1, reg::ZERO, 8);
+    b.asm.addiu(reg::A1, reg::ZERO, 9);
     b.jal_reloc(sub_sio_xfer);
     b.asm.nop();
     let eb_fail = b.asm.new_label();
     b.asm.li32(reg::T0, 0x0000_1100);
     b.asm.bne(reg::V0, reg::T0, eb_fail);
     b.asm.nop();
-    // 82h Erase Block (3 bytes).
+    // 82h Erase Block (4 bytes).
     b.asm.addiu(reg::T1, reg::ZERO, 0x81);
     b.asm.sb(reg::T1, reg::S0, OFF_SIO_IN);
     b.asm.addiu(reg::T1, reg::ZERO, 0x82);
     b.asm.sb(reg::T1, reg::S0, OFF_SIO_IN + 1);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 2);
+    b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 3);
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.addiu(reg::A1, reg::ZERO, 3);
+    b.asm.addiu(reg::A1, reg::ZERO, 4);
     b.jal_reloc(sub_sio_xfer);
     b.asm.nop();
     b.asm.mov(reg::V0, reg::ZERO);
@@ -394,7 +397,7 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.andi(reg::S1, reg::A0, 1); // port
     b.asm.mov(reg::S2, reg::A3); // dst cursor
 
-    // 23h Start Read (8 bytes).
+    // 23h Start Read (9 bytes).
     b.asm.addiu(reg::T0, reg::ZERO, 0x81);
     b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN);
     b.asm.addiu(reg::T0, reg::ZERO, 0x23);
@@ -408,8 +411,9 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 5);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 6);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 7);
+    b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 8);
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.addiu(reg::A1, reg::ZERO, 8);
+    b.asm.addiu(reg::A1, reg::ZERO, 9);
     b.jal_reloc(sub_sio_xfer);
     b.asm.nop();
     let rp_fail = b.asm.new_label();
@@ -417,7 +421,7 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.bne(reg::V0, reg::T0, rp_fail);
     b.asm.nop();
 
-    // 4 x 128-byte 43h Read Data.
+    // 4 x 128-byte 43h Read Data (134 bytes each; payload begins at OFF_SIO_OUT + 4).
     b.asm.addiu(reg::S3, reg::ZERO, 4);
     let rp_loop = b.asm.here();
     b.asm.addiu(reg::T0, reg::ZERO, 0x81);
@@ -427,10 +431,10 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T0, reg::ZERO, 128);
     b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 2);
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.addiu(reg::A1, reg::ZERO, 133);
+    b.asm.addiu(reg::A1, reg::ZERO, 134);
     b.jal_reloc(sub_sio_xfer);
     b.asm.nop();
-    b.asm.addiu(reg::T0, reg::S0, OFF_SIO_OUT + 3);
+    b.asm.addiu(reg::T0, reg::S0, OFF_SIO_OUT + 4);
     b.asm.addiu(reg::T1, reg::ZERO, 128);
     let rp_cp = b.asm.here();
     b.asm.lbu(reg::T2, reg::T0, 0);
@@ -444,13 +448,14 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.bne(reg::S3, reg::ZERO, rp_loop);
     b.asm.nop();
 
-    // 81h End.
+    // 81h End (4 bytes).
     b.asm.addiu(reg::T0, reg::ZERO, 0x81);
     b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN);
     b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 1);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 2);
+    b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 3);
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.addiu(reg::A1, reg::ZERO, 3);
+    b.asm.addiu(reg::A1, reg::ZERO, 4);
     b.jal_reloc(sub_sio_xfer);
     b.asm.nop();
     b.asm.mov(reg::V0, reg::ZERO);
@@ -484,7 +489,7 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.andi(reg::S1, reg::A0, 1); // port
     b.asm.mov(reg::S2, reg::A3); // src cursor
 
-    // 22h Start Write (8 bytes).
+    // 22h Start Write (9 bytes).
     b.asm.addiu(reg::T0, reg::ZERO, 0x81);
     b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN);
     b.asm.addiu(reg::T0, reg::ZERO, 0x22);
@@ -498,8 +503,9 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 5);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 6);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 7);
+    b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 8);
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.addiu(reg::A1, reg::ZERO, 8);
+    b.asm.addiu(reg::A1, reg::ZERO, 9);
     b.jal_reloc(sub_sio_xfer);
     b.asm.nop();
     let wp_fail = b.asm.new_label();
@@ -507,7 +513,7 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.bne(reg::V0, reg::T0, wp_fail);
     b.asm.nop();
 
-    // 4 x 128-byte 42h Write Data.
+    // 4 x 128-byte 42h Write Data (134 bytes each).
     b.asm.addiu(reg::S3, reg::ZERO, 4);
     let wp_loop = b.asm.here();
     b.asm.addiu(reg::T0, reg::ZERO, 0x81);
@@ -530,21 +536,23 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.sb(reg::T3, reg::S0, OFF_SIO_IN + 131);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 132);
+    b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 133);
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.addiu(reg::A1, reg::ZERO, 133);
+    b.asm.addiu(reg::A1, reg::ZERO, 134);
     b.jal_reloc(sub_sio_xfer);
     b.asm.nop();
     b.asm.addiu(reg::S3, reg::S3, -1);
     b.asm.bne(reg::S3, reg::ZERO, wp_loop);
     b.asm.nop();
 
-    // 81h End.
+    // 81h End (4 bytes).
     b.asm.addiu(reg::T0, reg::ZERO, 0x81);
     b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN);
     b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 1);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 2);
+    b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 3);
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.addiu(reg::A1, reg::ZERO, 3);
+    b.asm.addiu(reg::A1, reg::ZERO, 4);
     b.jal_reloc(sub_sio_xfer);
     b.asm.nop();
     b.asm.mov(reg::V0, reg::ZERO);

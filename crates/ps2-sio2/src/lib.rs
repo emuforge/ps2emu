@@ -27,8 +27,9 @@ use ps2_types::sched::{NEVER, Timed};
 
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"SIO2";
-/// The savestate section's version.
-pub const VERSION: u32 = 1;
+/// The savestate section's version (`v2` expands FIFOs to 8,192 B and adds `dma_in_active`;
+/// `v1` states remain readable).
+pub const VERSION: u32 = 2;
 
 /// The first of SIO2's registers (`SEND3`), as the I/O processor sees them
 /// (ps2tek, "I/O Maps", "SIO2 Registers").
@@ -37,8 +38,12 @@ pub const BASE: u32 = 0x1F80_8200;
 /// Number of physical controller/memory-card ports on the console.
 pub const PORTS: usize = 2;
 
-/// Fixed byte capacity of `FIFOIN` and `FIFOOUT` (zero runtime heap allocation).
-pub const FIFO_CAPACITY: usize = 2048;
+/// Fixed byte capacity of `FIFOIN` and `FIFOOUT` (16 `SEND3` descriptors x up to 512 B
+/// per DMA block, zero runtime heap allocation).
+pub const FIFO_CAPACITY: usize = 8192;
+
+/// Legacy `SIO2` v1 FIFO byte capacity preserved for savestate migration.
+const V1_FIFO_CAPACITY: usize = 2048;
 
 /// `RECV1` value indicating a connected peripheral (ps2tek, "SIO2 Registers").
 pub const RECV1_CONNECTED: u32 = 0x0000_1100;
@@ -116,6 +121,9 @@ pub struct Sio2 {
     pub transfer_busy: bool,
     /// EE cycle at which the in-flight transfer completes (`NEVER` when idle).
     pub transfer_done_at: Cycle,
+    /// Whether `SIO2in` DMA (channel 11) has started pushing words for the current
+    /// batch and has not yet called `end()`.
+    pub dma_in_active: bool,
     /// Staged `RECV1` value committed when `transfer_done_at` is reached.
     pub pending_recv1: u32,
     /// Physical port controllers (ports 0 and 1).
@@ -148,6 +156,7 @@ impl Default for Sio2 {
             fifo_out_len: 0,
             transfer_busy: false,
             transfer_done_at: NEVER,
+            dma_in_active: false,
             pending_recv1: RECV1_DISCONNECTED,
             pads: [Pad::default(), Pad::default()],
             memcards: [MemcardState::default(), MemcardState::default()],
@@ -173,6 +182,7 @@ state_struct!(Sio2 {
     fifo_out_len,
     transfer_busy,
     transfer_done_at,
+    dma_in_active,
     pending_recv1,
     pads,
     memcards,
@@ -191,9 +201,40 @@ impl Sio2 {
         sio2
     }
 
-    /// Saves or loads SIO2's section (leaving external memory card flash bytes untouched).
+    /// Saves or loads SIO2's section (`v2` current; `v1` loads legacy 2,048-byte FIFOs with
+    /// `dma_in_active = false`, leaving external memory card flash bytes untouched).
     pub fn state_section(&mut self, io: &mut StateIo) {
-        io.section(SECTION, VERSION, |io, _version| io.io(self));
+        io.section(SECTION, VERSION, |io, version| match version {
+            VERSION => io.io(self),
+            1 => {
+                io.io(&mut self.at);
+                io.io(&mut self.send3);
+                io.io(&mut self.send12);
+                io.io(&mut self.ctrl);
+                io.io(&mut self.recv);
+                io.io(&mut self.istat);
+                io.io(&mut self.irq_lines);
+                let mut v1_in = [0u8; V1_FIFO_CAPACITY];
+                io.io(&mut v1_in);
+                self.fifo_in.fill(0);
+                self.fifo_in[..V1_FIFO_CAPACITY].copy_from_slice(&v1_in);
+                io.io(&mut self.fifo_in_len);
+                let mut v1_out = [0u8; V1_FIFO_CAPACITY];
+                io.io(&mut v1_out);
+                self.fifo_out.fill(0);
+                self.fifo_out[..V1_FIFO_CAPACITY].copy_from_slice(&v1_out);
+                io.io(&mut self.fifo_out_pos);
+                io.io(&mut self.fifo_out_len);
+                io.io(&mut self.transfer_busy);
+                io.io(&mut self.transfer_done_at);
+                self.dma_in_active = false;
+                io.io(&mut self.pending_recv1);
+                io.io(&mut self.pads);
+                io.io(&mut self.memcards);
+                io.io(&mut self.multitaps);
+            }
+            _ => io.fail("unsupported SIO2 section version"),
+        });
         if io.loading() {
             self.normalize_after_load();
         }
@@ -256,28 +297,35 @@ impl Sio2 {
         self.fifo_in_len = 0;
         self.fifo_out_pos = 0;
         self.fifo_out_len = 0;
+        self.dma_in_active = false;
     }
 
-    /// Computes the total input byte count declared by the active `SEND3` descriptors.
-    fn expected_send3_in_bytes(&self) -> usize {
+    /// Returns `(descriptor_count, total_declared_bytes, max_descriptor_bytes)` across
+    /// active `SEND3` entries.
+    fn send3_stats(&self) -> (usize, usize, usize) {
+        let mut count = 0usize;
         let mut total = 0usize;
+        let mut max_len = 0usize;
         for desc in self.send3 {
             let cmd_len = ((desc >> 18) & 0x1FF) as usize;
             if cmd_len == 0 {
                 break;
             }
+            count += 1;
             total += cmd_len;
+            max_len = max_len.max(cmd_len);
         }
-        total
+        (count, total, max_len)
     }
 
-    /// Starts a transfer requested by `CTRL.0`: executes immediately if `fifo_in`
-    /// already holds all bytes declared by `SEND3` (PIO or pre-completed DMA),
-    /// otherwise stays armed (`transfer_busy = true, transfer_done_at = NEVER`)
-    /// until `SIO2in` DMA (channel 11) finishes delivering the input frame.
+    /// Starts a transfer requested by `CTRL.0`: executes immediately once `SIO2in` DMA
+    /// is not mid-flight and `fifo_in` holds at least the declared `SEND3` bytes;
+    /// otherwise stays armed (`transfer_busy = true, transfer_done_at = NEVER`) until
+    /// `SIO2in` DMA (channel 11) finishes delivering its blocks via `end()`.
     fn start_transfer(&mut self) {
-        let expected = self.expected_send3_in_bytes();
-        if expected > 0 && usize::from(self.fifo_in_len) < expected {
+        let (_, expected, _) = self.send3_stats();
+        let have = usize::from(self.fifo_in_len);
+        if self.dma_in_active || (expected > 0 && have < expected) {
             self.fifo_out_pos = 0;
             self.fifo_out_len = 0;
             self.transfer_busy = true;
@@ -292,21 +340,36 @@ impl Sio2 {
     fn execute_send3(&mut self) {
         self.fifo_out_pos = 0;
         self.fifo_out_len = 0;
+        let (desc_count, expected, max_cmd_len) = self.send3_stats();
+        let have = usize::from(self.fifo_in_len);
+        // Retail `SIO2MAN` DMA transfers pack one fixed-size block per `SEND3` descriptor
+        // (e.g. 256 bytes in `XMCMAN`, 144 bytes in older `MCMAN`), whereas PIO packs
+        // descriptors contiguously.
+        let dma_stride = if desc_count > 0 && have > expected && have.is_multiple_of(desc_count) {
+            let stride = have / desc_count;
+            (stride >= max_cmd_len).then_some(stride)
+        } else {
+            None
+        };
         let mut in_pos = 0usize;
         let mut out_pos = 0usize;
         let mut any_connected = false;
         let mut total_bytes = 0usize;
 
-        for desc in self.send3 {
+        for (desc_idx, &desc) in self.send3.iter().take(desc_count).enumerate() {
             // ps2tek "SIO2 Registers": real command length (counting peripheral byte) is a 9-bit
             // field at bits 18..=26 (matching bits 8..=16; ps2tek has a typo writing "18-24",
-            // which would truncate 133-byte memory card 42h/43h frames).
+            // which would truncate 134-byte and 256-byte memory card 42h/43h frames).
             let cmd_len = ((desc >> 18) & 0x1FF) as usize;
             if cmd_len == 0 {
                 break;
             }
+            if let Some(stride) = dma_stride {
+                in_pos = desc_idx.saturating_mul(stride);
+                out_pos = in_pos;
+            }
             let port = (desc & 0x03) as usize;
-            let avail = usize::from(self.fifo_in_len).saturating_sub(in_pos);
+            let avail = have.saturating_sub(in_pos);
             let slice_len = cmd_len.min(avail);
             if slice_len == 0 {
                 break;
@@ -352,7 +415,15 @@ impl Sio2 {
             }
             let write_len = clamped.min(FIFO_CAPACITY.saturating_sub(out_pos));
             self.fifo_out[out_pos..out_pos + write_len].copy_from_slice(&reply_buf[..write_len]);
-            out_pos += write_len;
+            if let Some(stride) = dma_stride {
+                let pad_end = (out_pos + stride).min(FIFO_CAPACITY);
+                if out_pos + write_len < pad_end {
+                    self.fifo_out[out_pos + write_len..pad_end].fill(0);
+                }
+                out_pos = pad_end;
+            } else {
+                out_pos += write_len;
+            }
         }
 
         self.fifo_in_len = 0;
@@ -573,11 +644,15 @@ impl IopDmaPeer for Sio2InDma<'_> {
             }
             moved += 1;
         }
+        if moved > 0 {
+            self.sio2.dma_in_active = true;
+        }
         moved
     }
 
     fn end(&mut self, now: Cycle) {
         self.sio2.catch_up(now);
+        self.sio2.dma_in_active = false;
         if self.sio2.transfer_busy && self.sio2.transfer_done_at == NEVER {
             self.sio2.execute_send3();
         }
@@ -658,7 +733,7 @@ mod tests {
         // Multitap: connected(1), pad_slot(1), memcard_slot(1)
         let mt_shape = "1,1,1,";
         let expected = format!(
-            "SIO2v1{{8,{s3}{s12}4,4,4,4,4,4,{fi}2,{fo}2,2,1,8,4,{p}{p}{m}{m}{t}{t}}}",
+            "SIO2v2{{8,{s3}{s12}4,4,4,4,4,4,{fi}2,{fo}2,2,1,8,1,4,{p}{p}{m}{m}{t}{t}}}",
             s3 = "4,".repeat(16),
             s12 = "4,".repeat(8),
             fi = "1,".repeat(FIFO_CAPACITY),
@@ -789,56 +864,63 @@ mod tests {
         sio2.memcard_data[0] = vec![0x00; 32 * memcard::RAW_PAGE_SIZE];
         let mut now = 0;
 
-        // 11h Probe: default terminator 0x55.
-        let probe = run_command(&mut sio2, 0, &[0x81, 0x11, 0x00], &mut now);
-        assert_eq!(probe, [0xFF, 0x2B, 0x55]);
+        // 11h Probe: default terminator 0x55 (4 B frame).
+        let probe = run_command(&mut sio2, 0, &[0x81, 0x11, 0x00, 0x00], &mut now);
+        assert_eq!(probe, [0xFF, 0xFF, 0x2B, 0x55]);
         assert_eq!(sio2.read32(reg::RECV1, now).0 & 0xF000, 0x1000);
 
-        // 26h Get Specs: exact Sony 8 MB vector from ps2tek (checksum = 0x52).
-        let mut get_specs = [0u8; 12];
+        // 26h Get Specs: exact Sony 8 MB vector (13 B frame, checksum = 0x52).
+        let mut get_specs = [0u8; 13];
         get_specs[0] = 0x81;
         get_specs[1] = 0x26;
         let specs = run_command(&mut sio2, 0, &get_specs, &mut now);
-        assert_eq!(specs, [0xFF, 0x2B, 0x00, 0x02, 0x10, 0x00, 0x00, 0x40, 0x00, 0x00, 0x52, 0x55]);
-
-        // 27h Set Terminator to 0x66, then 28h Get Terminator.
         assert_eq!(
-            run_command(&mut sio2, 0, &[0x81, 0x27, 0x66, 0x00], &mut now),
-            [0xFF, 0x00, 0x2B, 0x55]
-        );
-        assert_eq!(
-            run_command(&mut sio2, 0, &[0x81, 0x28, 0x00, 0x00], &mut now),
-            [0xFF, 0x2B, 0x66, 0x55]
+            specs,
+            [0xFF, 0xFF, 0x2B, 0x00, 0x02, 0x10, 0x00, 0x00, 0x40, 0x00, 0x00, 0x52, 0x55]
         );
 
-        // 21h Start Erase page 0 + 82h Erase Block -> fills 16 * 528 bytes with 0xFF.
+        // 27h Set Terminator to 0x66 (5 B), then 28h Get Terminator (5 B).
         assert_eq!(
-            run_command(&mut sio2, 0, &[0x81, 0x21, 0, 0, 0, 0, 0, 0], &mut now)[6..8],
+            run_command(&mut sio2, 0, &[0x81, 0x27, 0x66, 0x00, 0x00], &mut now),
+            [0xFF, 0xFF, 0xFF, 0x2B, 0x55]
+        );
+        assert_eq!(
+            run_command(&mut sio2, 0, &[0x81, 0x28, 0x00, 0x00, 0x00], &mut now),
+            [0xFF, 0xFF, 0x2B, 0x66, 0x55]
+        );
+
+        // 21h Start Erase page 0 (9 B) + 82h Erase Block (4 B) -> fills 16 * 528 bytes with 0xFF.
+        assert_eq!(
+            run_command(&mut sio2, 0, &[0x81, 0x21, 0, 0, 0, 0, 0, 0, 0], &mut now)[7..9],
             [0x2B, 0x66]
         );
-        assert_eq!(run_command(&mut sio2, 0, &[0x81, 0x82, 0x00], &mut now), [0xFF, 0x2B, 0x66]);
+        assert_eq!(
+            run_command(&mut sio2, 0, &[0x81, 0x82, 0x00, 0x00], &mut now),
+            [0xFF, 0xFF, 0x2B, 0x66]
+        );
         assert!(sio2.memcard_data[0][..16 * memcard::RAW_PAGE_SIZE].iter().all(|&b| b == 0xFF));
 
-        // 22h Start Write + 42h Write Data (4 bytes) + 81h End, then 23h + 43h Read Data + XOR.
-        let _ = run_command(&mut sio2, 0, &[0x81, 0x22, 1, 0, 0, 0, 0, 0], &mut now);
-        let mut wr = [0u8; 133];
+        // 22h Start Write + 42h Write Data (4 bytes, 10 B frame) + 81h End, then 23h + 43h Read Data + XOR.
+        let _ = run_command(&mut sio2, 0, &[0x81, 0x22, 1, 0, 0, 0, 1, 0, 0], &mut now);
+        let mut wr = [0u8; 10];
         wr[0] = 0x81;
         wr[1] = 0x42;
         wr[2] = 4;
         wr[3..7].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
         let wr_r = run_command(&mut sio2, 0, &wr, &mut now);
-        assert_eq!((wr_r[1], wr_r[2], wr_r[132]), (0x2B, 0x66, 0x66));
-        let _ = run_command(&mut sio2, 0, &[0x81, 0x81, 0x00], &mut now);
+        assert_eq!((wr_r[2], wr_r[3], wr_r[8], wr_r[9]), (0x2B, 0x66, 0x2B, 0x66));
+        let _ = run_command(&mut sio2, 0, &[0x81, 0x81, 0x00, 0x00], &mut now);
 
-        let _ = run_command(&mut sio2, 0, &[0x81, 0x23, 1, 0, 0, 0, 0, 0], &mut now);
-        let mut rd = [0u8; 133];
+        let _ = run_command(&mut sio2, 0, &[0x81, 0x23, 1, 0, 0, 0, 1, 0, 0], &mut now);
+        let mut rd = [0u8; 10];
         rd[0] = 0x81;
         rd[1] = 0x43;
         rd[2] = 4;
         let rd_r = run_command(&mut sio2, 0, &rd, &mut now);
-        assert_eq!(&rd_r[3..7], &[0x12, 0x34, 0x56, 0x78]);
-        assert_eq!(rd_r[131], 0x12 ^ 0x34 ^ 0x56 ^ 0x78);
-        assert_eq!(rd_r[132], 0x66);
+        assert_eq!((rd_r[2], rd_r[3]), (0x2B, 0x66));
+        assert_eq!(&rd_r[4..8], &[0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(rd_r[8], 0x12 ^ 0x34 ^ 0x56 ^ 0x78);
+        assert_eq!(rd_r[9], 0x66);
 
         // Superblock round-trip.
         let mut page = [0u8; memcard::PAGE_DATA_SIZE as usize];
@@ -1007,6 +1089,7 @@ mod tests {
             fifo_out_len: 12,
             transfer_busy: false,
             transfer_done_at: NEVER,
+            dma_in_active: false,
             pending_recv1: RECV1_DISCONNECTED,
             ..Default::default()
         };
@@ -1121,8 +1204,7 @@ mod tests {
         // (and slot 1 via port 3). Probe 81h 11h on port 2 must succeed!
         let mc_probe = run_command(&mut sio2, 2, &[0x81, 0x11, 0x00, 0x00], &mut now);
         assert_eq!(sio2.read32(reg::RECV1, now).0, RECV1_CONNECTED);
-        assert_eq!(mc_probe[1], 0x2B);
-        assert_eq!(mc_probe[2], 0x55);
+        assert_eq!(mc_probe, [0xFF, 0xFF, 0x2B, 0x55]);
 
         // Slot 1 (port 3) has no card attached -> RECV1 disconnected.
         let _ = run_command(&mut sio2, 3, &[0x81, 0x11, 0x00, 0x00], &mut now);
@@ -1157,9 +1239,141 @@ mod tests {
         assert_eq!(ps1_reply, vec![0xFF, 0xFF, 0xFF]);
         assert_eq!(sio2.read32(reg::RECV1, now).0, RECV1_DISCONNECTED);
 
-        // PS2 probe `81 11 00` on the same slot still replies `FF 2B 55` with connected ACK.
-        let ps2_reply = run_command(&mut sio2, 2, &[0x81, 0x11, 0x00], &mut now);
-        assert_eq!(ps2_reply, vec![0xFF, memcard::REPLY_ACK, memcard::DEFAULT_TERMINATOR]);
+        // PS2 probe `81 11 00 00` on the same slot still replies `FF FF 2B 55` with connected ACK.
+        let ps2_reply = run_command(&mut sio2, 2, &[0x81, 0x11, 0x00, 0x00], &mut now);
+        assert_eq!(ps2_reply, vec![0xFF, 0xFF, memcard::REPLY_ACK, memcard::DEFAULT_TERMINATOR]);
         assert_eq!(sio2.read32(reg::RECV1, now).0, RECV1_CONNECTED);
+    }
+
+    #[test]
+    fn strided_dma_multidescriptor_memcard_read_and_pre_ctrl_144b_dma_complete() {
+        let mut sio2 = Sio2::with_default_devices();
+        sio2.memcard_data[0] = memcard::Superblock::format_8mb_image();
+        let mut now = 0;
+
+        // 1. Older retail MCMAN (e.g. IOPRP23) finishes a 144-byte SIO2in DMA before CTRL.0.
+        sio2.write32(reg::CTRL, 0x3BC, now);
+        sio2.write32(0, (4 << 18) | (4 << 8) | 2, now);
+        sio2.write32(4, 0, now);
+        let mut dma144 = [0u32; 36];
+        dma144[0] = u32::from_le_bytes([0x81, 0x11, 0x00, 0x00]);
+        assert_eq!(sio2.dma_in().transfer_words(Direction::ToPeer, &mut dma144, now), 36);
+        sio2.dma_in().end(now);
+        sio2.write32(reg::CTRL, 0x01, now);
+        assert_ne!(sio2.next_event(), NEVER);
+        now = sio2.next_event();
+        sio2.catch_up(now);
+        assert_eq!(sio2.read32(reg::RECV1, now).0, RECV1_CONNECTED);
+        let mut out144 = [0u32; 36];
+        assert_eq!(sio2.dma_out().transfer_words(Direction::FromPeer, &mut out144, now), 36);
+        sio2.dma_out().end(now);
+        assert_eq!(out144[0].to_le_bytes(), [0xFF, 0xFF, 0x2B, 0x55]);
+
+        // 2. Retail XMCMAN multi-page read: 11 descriptors at 256-byte DMA stride (2,816 B > 2,048 B)
+        //    with CTRL.0 arriving mid-DMA before `Sio2InDma::end()`.
+        //    0x23 (9 B) + 8 x 0x43 (250 B -> 256 B frame) + 0x43 (112 B -> 118 B frame) + 0x81 (4 B)
+        //    reads 4 full raw pages (4 * 528 = 2,112 B) starting at page 0 (Superblock).
+        sio2.write32(reg::CTRL, 0x3BC, now);
+        sio2.write32(0, (9 << 18) | (7 << 8) | 2, now);
+        for d in 1..=8u32 {
+            sio2.write32(d * 4, (256 << 18) | (3 << 8) | 2, now);
+        }
+        sio2.write32(9 * 4, (118 << 18) | (3 << 8) | 2, now);
+        sio2.write32(10 * 4, (4 << 18) | (2 << 8) | 2, now);
+        sio2.write32(11 * 4, 0, now);
+
+        let mut dma_in = vec![0u32; 11 * 64]; // 2,816 B = 704 words
+        dma_in[0] = u32::from_le_bytes([0x81, 0x23, 0x00, 0x00]);
+        for d in 1..=8 {
+            dma_in[d * 64] = u32::from_le_bytes([0x81, 0x43, 0xFA, 0x00]);
+        }
+        dma_in[9 * 64] = u32::from_le_bytes([0x81, 0x43, 0x70, 0x00]);
+        dma_in[10 * 64] = u32::from_le_bytes([0x81, 0x81, 0x00, 0x00]);
+
+        // Deliver first 75 words (300 B), then assert CTRL.0 mid-DMA: must wait for end().
+        assert_eq!(sio2.dma_in().transfer_words(Direction::ToPeer, &mut dma_in[..75], now), 75);
+        sio2.write32(reg::CTRL, 0x01, now);
+        assert!(sio2.transfer_busy);
+        assert_eq!(sio2.next_event(), NEVER);
+
+        // Deliver remaining 629 words and call end(): executes all 11 descriptors.
+        assert_eq!(sio2.dma_in().transfer_words(Direction::ToPeer, &mut dma_in[75..], now), 629);
+        sio2.dma_in().end(now);
+        assert_ne!(sio2.next_event(), NEVER);
+        now = sio2.next_event();
+        sio2.catch_up(now);
+        assert_eq!(sio2.read32(reg::RECV1, now).0, RECV1_CONNECTED);
+
+        let mut dma_out = vec![0u32; 11 * 64];
+        assert_eq!(sio2.dma_out().transfer_words(Direction::FromPeer, &mut dma_out, now), 704);
+        sio2.dma_out().end(now);
+        let out_bytes: Vec<u8> = dma_out.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // Descriptor 0 (0x23) ACK at [7..9].
+        assert_eq!(&out_bytes[7..9], &[0x2B, 0x55]);
+        // Descriptor 1 (first 250-byte 0x43 chunk) begins with "Sony PS2 Memory Card Format ".
+        assert_eq!(&out_bytes[256 + 2..256 + 4], &[0x2B, 0x55]);
+        assert_eq!(&out_bytes[256 + 4..256 + 32], memcard::SUPERBLOCK_MAGIC);
+        // Descriptor 10 (0x81 End) ACK at [10*256 + 2..10*256 + 4].
+        assert_eq!(&out_bytes[10 * 256 + 2..10 * 256 + 4], &[0x2B, 0x55]);
+    }
+
+    #[test]
+    fn savestate_v1_loads_into_v2_with_legacy_fifo_bytes_preserved() {
+        let mut v1_save = StateIo::save();
+        v1_save.section(SECTION, 1, |io, _| {
+            let mut at: Cycle = 42_000;
+            let mut send3 = [0u32; 16];
+            send3[0] = 0x0010_0472;
+            let mut send12 = [0u32; 8];
+            let mut ctrl: u32 = 0x3BC;
+            let mut recv = [RECV1_CONNECTED, RECV2_DEFAULT, 0];
+            let mut istat: u32 = 1;
+            let mut irq_lines: u32 = 0;
+            let mut fifo_in = [0u8; V1_FIFO_CAPACITY];
+            fifo_in[0..4].copy_from_slice(&[0x81, 0x11, 0x00, 0x00]);
+            let mut fifo_in_len: u16 = 4;
+            let mut fifo_out = [0u8; V1_FIFO_CAPACITY];
+            fifo_out[0..4].copy_from_slice(&[0xFF, 0xFF, 0x2B, 0x55]);
+            let mut fifo_out_pos: u16 = 1;
+            let mut fifo_out_len: u16 = 4;
+            let mut transfer_busy = false;
+            let mut transfer_done_at: Cycle = NEVER;
+            let mut pending_recv1: u32 = RECV1_CONNECTED;
+            let mut pads = [Pad::dualshock2(), Pad::default()];
+            let mut memcards = [MemcardState::standard_8mb(), MemcardState::default()];
+            let mut multitaps = [Multitap::default(), Multitap::default()];
+            io.io(&mut at);
+            io.io(&mut send3);
+            io.io(&mut send12);
+            io.io(&mut ctrl);
+            io.io(&mut recv);
+            io.io(&mut istat);
+            io.io(&mut irq_lines);
+            io.io(&mut fifo_in);
+            io.io(&mut fifo_in_len);
+            io.io(&mut fifo_out);
+            io.io(&mut fifo_out_pos);
+            io.io(&mut fifo_out_len);
+            io.io(&mut transfer_busy);
+            io.io(&mut transfer_done_at);
+            io.io(&mut pending_recv1);
+            io.io(&mut pads);
+            io.io(&mut memcards);
+            io.io(&mut multitaps);
+        });
+        assert_eq!(v1_save.failed(), None);
+
+        let mut loaded = Sio2::default();
+        let mut load = StateIo::load(v1_save.into_bytes());
+        loaded.state_section(&mut load);
+        assert_eq!(load.failed(), None);
+        assert_eq!(loaded.at, 42_000);
+        assert_eq!(loaded.send3[0], 0x0010_0472);
+        assert_eq!(&loaded.fifo_in[0..4], &[0x81, 0x11, 0x00, 0x00]);
+        assert_eq!(&loaded.fifo_out[0..4], &[0xFF, 0xFF, 0x2B, 0x55]);
+        assert_eq!((loaded.fifo_in_len, loaded.fifo_out_pos, loaded.fifo_out_len), (4, 1, 4));
+        assert!(!loaded.dma_in_active);
+        assert!(loaded.pads[0].connected);
+        assert!(loaded.memcards[0].connected);
     }
 }

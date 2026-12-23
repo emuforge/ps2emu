@@ -6,13 +6,17 @@ The serial interface to the controllers, memory cards and the multitap, on the I
 ## Implemented
 
 - **Registers (`1F808200h`–`1F808280h`, `Device`):** `SEND3` (`1F808200h`, 16 words: port bits 0–1, real length
-  bits 18–26; note ps2tek has a bit-width typo writing `18-24`, while 133-byte memory card `42h`/`43h` frames require
-  the 9-bit `18-26` width matching bits `8-16`), `SEND1`/`SEND2` (`1F808240h`, 8 words), `FIFOIN` (`1F808260h`),
-  `FIFOOUT` (`1F808264h`), `CTRL` (`1F808268h`: bit 0 start, bits 2–3 reset), `RECV1` (`1F80826Ch`: `1100h` connected,
-  `1D100h` disconnected), `RECV2` (`1F808270h`: `0Fh`), `RECV3` (`1F808274h`), and `ISTAT` (`1F808280h`, W1C).
+  bits 18–26; note ps2tek has a bit-width typo writing `18-24`, while 134-byte and 256-byte memory card `42h`/`43h`
+  frames require the 9-bit `18-26` width matching bits `8-16`), `SEND1`/`SEND2` (`1F808240h`, 8 words), `FIFOIN`
+  (`1F808260h`), `FIFOOUT` (`1F808264h`), `CTRL` (`1F808268h`: bit 0 start, bits 2–3 reset), `RECV1` (`1F80826Ch`:
+  `1100h` connected, `1D100h` disconnected), `RECV2` (`1F808270h`: `0Fh`), `RECV3` (`1F808274h`), and `ISTAT`
+  (`1F808280h`, W1C).
 - **DMA & IRQs:** `Sio2InDma` (IOP DMA channel 11) feeds `FIFOIN`, `Sio2OutDma` (IOP DMA channel 12) drains
-  `FIFOOUT` through `IopDmaPeer` with fixed 2,048-byte FIFOs (no runtime heap allocation), raising `IopIrq::Sio2`
-  on transfer completion.
+  `FIFOOUT` through `IopDmaPeer` with fixed 8,192-byte FIFOs (holding up to 16 `SEND3` descriptors at up to 512 B
+  per DMA block, zero runtime heap allocation), raising `IopIrq::Sio2` on transfer completion. `execute_send3`
+  supports both contiguous PIO packing and per-descriptor fixed-stride `SIO2in`/`SIO2out` DMA blocks (such as
+  256-byte blocks in retail `XMCMAN` and 144-byte blocks in older `MCMAN`), while `start_transfer` defers execution
+  while `SIO2in` DMA is mid-flight until `Sio2InDma::end()`.
 - **DualShock / DualShock 2 controllers (`pad.rs`, peripheral `01h`):** digital (`41h`), analog (`73h`), DualShock 2
   analog+pressure (`79h`), and config mode (`F3h`); commands `41h` (Query Masked Mode), `42h` (Read Data), `43h`
   (Enter/Exit Config Mode), `44h` (Set Mode and Lock: `cmd[3] != 0` selects analog, `0` selects digital), `45h`
@@ -25,18 +29,21 @@ The serial interface to the controllers, memory cards and the multitap, on the I
     joystick, x-axis") and lists Y before X (`ry, rx, ly, lx`), whereas `pad.rs` emits `rx, ry, lx, ly`. The exact
     X/Y axis order needs verification against a pad test or hardware.
 - **PS2 8 MB flash memory cards (`memcard.rs`, peripheral `81h`):** addressed by retail `SIO2MAN`/`XMCMAN` on `SEND3`
-  ports `2` and `3` (mapped via `port & 1` to physical slots `0` and `1`, alongside ports `0` and `1`); `11h` Probe,
-  `12h` Flush, `21h`/`22h`/`23h` Start Erase/Write/Read, `26h` Get Specs (512-byte page + 16-byte ECC spare, 16
-  pages/erase block, 16,384 pages, XOR checksum `52h`), `27h`/`28h` Set/Get Terminator (reset `55h`), `42h` Write
-  Data, `43h` Read Data (with XOR checksum; note ps2tek's table body has a typo `Command: 42` under `43h`), `81h`
-  Read/Write End, `82h` Erase Block (`FFh` fill), `BFh`/`F0h`/`F3h`/`F7h` detection/auth responses, plus superblock
-  formatting/parsing. Unknown or non-PS2 commands (such as PS1 card probe `81h 52h 00h`) leave the bus high (`FFh`)
-  and return no ACK (`RECV1 = 1D100h`). Backing flash bytes are excluded from savestates so loading a savestate never
-  loses saves.
+  ports `2` and `3` (mapped via `port & 1` to physical slots `0` and `1`, alongside ports `0` and `1`). Replies clock
+  `FFh` during both byte 0 (`81h`) and byte 1 (opcode), placing `2Bh` ACK / payload starting at byte 2 (or after
+  command arguments): `11h` Probe / `12h` Flush / `81h` End / `82h` Erase Block (4 B, `[FF, FF, 2B, term]`),
+  `21h`/`22h`/`23h` Start Erase/Write/Read (9 B, `2B, term` at bytes 7..9), `26h` Get Specs (13 B: 512-byte page +
+  16-byte ECC spare, 16 pages/erase block, 16,384 pages, XOR checksum `52h`), `27h` Set Terminator (5 B, `[FF, FF, FF, 2B, old]`),
+  `28h` Get Terminator (5 B, `[FF, FF, 2B, term, 55]`), `42h` Write Data and `43h` Read Data (`size + 6` B,
+  supporting both 128-byte single-page and 250-byte `FAh` multi-page chunks with XOR checksum; note ps2tek's table
+  body has a typo `Command: 42` under `43h`), `BFh`/`F0h`/`F3h`/`F7h` detection/auth responses (5 B, `2B, term` at
+  bytes 3..5), plus superblock formatting/parsing. Unknown or non-PS2 commands (such as PS1 card probe `81h 52h 00h`)
+  leave the bus high (`FFh`) and return no ACK (`RECV1 = 1D100h`). Backing flash bytes are excluded from savestates
+  so loading a savestate never loses saves.
 - **Multitap (`multitap.rs`, peripheral `21h`):** slot-selection state scaffold; command bytes await a documented
   source (below).
 - **Timing & savestates:** implements `Timed` (`next_event` / `catch_up`, tested with `lazy_matches_stepped`) and
-  savestate section `SIO2` v1 with pinned layout test.
+  savestate section `SIO2` v2 with pinned layout test (backward-compatible loader for `SIO2` v1).
 
 ## Sources
 

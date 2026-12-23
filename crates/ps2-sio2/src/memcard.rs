@@ -97,78 +97,83 @@ impl MemcardState {
             return 0;
         }
         let len = cmd.len();
-        out[..len].fill(0x00);
-        out[0] = 0xFF;
+        out[..len].fill(0xFF);
         let opcode = cmd[1];
         let term = self.terminator;
 
+        // Every PS2 SIO2 memory card transaction clocks out `0xFF` during both byte 0
+        // (peripheral address `0x81`) and byte 1 (command opcode), so the card's first
+        // response byte (`0x2B` ACK or payload) begins at byte index 2 (or after
+        // command parameters).
         match opcode {
-            // 11h Probe / 12h Unk12 (flush) / 81h Read/Write End: Reply = 2B + Terminator.
+            // 11h Probe / 12h Flush / 81h Read/Write End:
+            // Command: [81, op, 00, 00] (4 B) -> Reply: [FF, FF, 2B, term]
             0x11 | 0x12 | 0x81 => {
-                if len >= 3 {
-                    out[1] = REPLY_ACK;
-                    out[2] = term;
+                if len >= 4 {
+                    out[2] = REPLY_ACK;
+                    out[3] = term;
                 }
             }
             // 21h Start Erase / 22h Start Write / 23h Start Read:
-            // Command: [81, op, addr0..addr3, XX, XX] (8 bytes)
-            // Reply:   [FF, 5 XX bytes, 2B, Terminator]
+            // Command: [81, op, addr0..addr3, xor, 00, 00] (9 B)
+            // Reply:   [FF, FF, FF, FF, FF, FF, FF, 2B, term]
             0x21..=0x23 => {
                 if len >= 6 {
                     self.active_page = u32::from_le_bytes([cmd[2], cmd[3], cmd[4], cmd[5]]);
                     self.byte_offset = 0;
                 }
-                if len >= 8 {
-                    out[6] = REPLY_ACK;
-                    out[7] = term;
+                if len >= 9 {
+                    out[7] = REPLY_ACK;
+                    out[8] = term;
                 }
             }
             // 26h Get Specs:
-            // Reply: [FF, 2B, page_size(2 LE), erase_block(2 LE), total_pages(4 LE), xor, term]
+            // Command: [81, 26, 00*11] (13 B)
+            // Reply:   [FF, FF, 2B, page_size(2 LE), erase_block(2 LE), total_pages(4 LE), xor, term]
             0x26 => {
-                if len >= 12 {
+                if len >= 13 {
                     let ps = self.page_size.to_le_bytes();
                     let eb = self.erase_block_pages.to_le_bytes();
                     let tp = self.total_pages.to_le_bytes();
                     let xor = ps[0] ^ ps[1] ^ eb[0] ^ eb[1] ^ tp[0] ^ tp[1] ^ tp[2] ^ tp[3];
-                    out[1] = REPLY_ACK;
-                    out[2] = ps[0];
-                    out[3] = ps[1];
-                    out[4] = eb[0];
-                    out[5] = eb[1];
-                    out[6] = tp[0];
-                    out[7] = tp[1];
-                    out[8] = tp[2];
-                    out[9] = tp[3];
-                    out[10] = xor;
-                    out[11] = term;
+                    out[2] = REPLY_ACK;
+                    out[3] = ps[0];
+                    out[4] = ps[1];
+                    out[5] = eb[0];
+                    out[6] = eb[1];
+                    out[7] = tp[0];
+                    out[8] = tp[1];
+                    out[9] = tp[2];
+                    out[10] = tp[3];
+                    out[11] = xor;
+                    out[12] = term;
                 }
             }
             // 27h Set Terminator:
-            // Command: [81, 27, new_term, XX] -> Reply: [FF, XX, 2B, old_term]
+            // Command: [81, 27, new_term, 00, 00] (5 B) -> Reply: [FF, FF, FF, 2B, old_term]
             0x27 => {
-                if len >= 4 {
+                if len >= 5 {
                     let old = self.terminator;
                     self.terminator = cmd[2];
-                    out[2] = REPLY_ACK;
-                    out[3] = old;
+                    out[3] = REPLY_ACK;
+                    out[4] = old;
                 }
             }
             // 28h Get Terminator:
-            // Command: [81, 28, XX, XX] -> Reply: [FF, 2B, term, 55]
+            // Command: [81, 28, 00, 00, 00] (5 B) -> Reply: [FF, FF, 2B, term, 55]
             0x28 => {
-                if len >= 4 {
-                    out[1] = REPLY_ACK;
-                    out[2] = term;
-                    out[3] = DEFAULT_TERMINATOR;
+                if len >= 5 {
+                    out[2] = REPLY_ACK;
+                    out[3] = term;
+                    out[4] = DEFAULT_TERMINATOR;
                 }
             }
             // 42h Write Data:
-            // Command: [81, 42, size, 128 data bytes, XX, XX] (133 bytes)
-            // Reply:   [FF, 2B, term, 129 XX bytes, term]
+            // Command: [81, 42, size, data[0..size], xor, 00, 00] (size + 6 B)
+            // Reply:   [FF, FF, 2B, term, ..., 2B, term]
             0x42 => {
-                if len >= 4 {
-                    let count = usize::from(cmd[2]).min(128).min(len.saturating_sub(3));
+                if len >= 6 {
+                    let count = usize::from(cmd[2]).min(len.saturating_sub(6));
                     let raw_page = self.raw_page_size();
                     let base = (self.active_page as usize)
                         .saturating_mul(raw_page)
@@ -181,42 +186,41 @@ impl MemcardState {
                         }
                     }
                     self.byte_offset = self.byte_offset.saturating_add(count as u16);
-                    out[1] = REPLY_ACK;
-                    out[2] = term;
-                    if len >= 5 {
-                        out[len - 1] = term;
-                    }
+                    out[2] = REPLY_ACK;
+                    out[3] = term;
+                    out[len - 2] = REPLY_ACK;
+                    out[len - 1] = term;
                 }
             }
             // 43h Read Data (note: ps2tek's table body has a typo "Command: 42" under 43h):
-            // Command: [81, 43, size, 130 XX bytes] (133 bytes)
-            // Reply:   [FF, 2B, term, 128 data bytes, xor_checksum, term]
+            // Command: [81, 43, size, 00*(size+3)] (size + 6 B; retail XMCMAN issues up to
+            //          250-byte / 0xFA chunks in 256-byte frames for multi-page reads)
+            // Reply:   [FF, FF, 2B, term, data[0..size], xor, term]
             0x43 => {
-                if len >= 5 {
-                    let count = usize::from(cmd[2]).min(128).min(len.saturating_sub(5));
+                if len >= 6 {
+                    let count = usize::from(cmd[2]).min(len.saturating_sub(6));
                     let raw_page = self.raw_page_size();
                     let base = (self.active_page as usize)
                         .saturating_mul(raw_page)
                         .saturating_add(usize::from(self.byte_offset));
-                    out[1] = REPLY_ACK;
-                    out[2] = term;
+                    out[2] = REPLY_ACK;
+                    out[3] = term;
                     let mut xor = 0u8;
                     for i in 0..count {
                         let b = base
                             .checked_add(i)
                             .and_then(|idx| storage.get(idx).copied())
                             .unwrap_or(0xFF);
-                        out[3 + i] = b;
+                        out[4 + i] = b;
                         xor ^= b;
                     }
                     self.byte_offset = self.byte_offset.saturating_add(count as u16);
-                    // Checksum immediately follows the 128-byte data slot (or at len - 2).
-                    let csum_idx = (3 + 128).min(len - 2);
-                    out[csum_idx] = xor;
+                    out[4 + count] = xor;
                     out[len - 1] = term;
                 }
             }
             // 82h Erase Block: fills `(page_size + 16) * erase_block_pages` bytes with 0xFF.
+            // Command: [81, 82, 00, 00] (4 B) -> Reply: [FF, FF, 2B, term]
             0x82 => {
                 let raw_page = self.raw_page_size();
                 let block_pages = u32::from(self.erase_block_pages).max(1);
@@ -227,22 +231,23 @@ impl MemcardState {
                 if start < end {
                     storage[start..end].fill(0xFF);
                 }
-                if len >= 3 {
-                    out[1] = REPLY_ACK;
-                    out[2] = term;
-                }
-            }
-            // BFh UnkBF / F3h AuthF3 / F7h AuthF7: Reply = [FF, XX, 2B, Terminator].
-            0xBF | 0xF3 | 0xF7 => {
                 if len >= 4 {
                     out[2] = REPLY_ACK;
                     out[3] = term;
                 }
             }
+            // BFh UnkBF / F3h AuthF3 / F7h AuthF7:
+            // Command: [81, op, xx, 00, 00] (5 B) -> Reply: [FF, FF, FF, 2B, term]
+            0xBF | 0xF3 | 0xF7 => {
+                if len >= 5 {
+                    out[3] = REPLY_ACK;
+                    out[4] = term;
+                }
+            }
             // F0h AuthXorF0: ps2tek notes exact SECRMAN XOR algorithm as TODO ("not known").
             0xF0 => {
-                if len >= 4 {
-                    out[2] = REPLY_ACK;
+                if len >= 5 {
+                    out[3] = REPLY_ACK;
                     out[len - 1] = term;
                 }
             }
