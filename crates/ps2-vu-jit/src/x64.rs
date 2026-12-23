@@ -409,6 +409,12 @@ impl Asm {
         self.modrm_reg(src.lo(), dst.lo());
     }
 
+    pub fn sub_rr64(&mut self, dst: Reg, src: Reg) {
+        self.rex(true, src.hi(), 0, dst.hi());
+        self.emit(0x29);
+        self.modrm_reg(src.lo(), dst.lo());
+    }
+
     pub fn add_rr32(&mut self, dst: Reg, src: Reg) {
         self.rex(false, src.hi(), 0, dst.hi());
         self.emit(0x01);

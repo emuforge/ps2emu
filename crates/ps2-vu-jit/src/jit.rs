@@ -72,6 +72,7 @@ struct VuJitContext {
     data_ptr: *mut u8,
     acc_ptr: *mut [u32; 4],
     dispatch_ptr: *const *const u8,
+    short_dispatch_ptr: *const *const u8,
     exit_trampoline: *const u8,
     cycles: u64,
     limit: u64,
@@ -117,6 +118,7 @@ const OFF_VI_PTR: i32 = offset_of!(VuJitContext, vi_ptr) as i32;
 const OFF_DATA_PTR: i32 = offset_of!(VuJitContext, data_ptr) as i32;
 const OFF_ACC_PTR: i32 = offset_of!(VuJitContext, acc_ptr) as i32;
 const OFF_DISPATCH_PTR: i32 = offset_of!(VuJitContext, dispatch_ptr) as i32;
+const OFF_SHORT_DISPATCH_PTR: i32 = offset_of!(VuJitContext, short_dispatch_ptr) as i32;
 const OFF_EXIT_TRAMPOLINE: i32 = offset_of!(VuJitContext, exit_trampoline) as i32;
 const OFF_CYCLES: i32 = offset_of!(VuJitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(VuJitContext, limit) as i32;
@@ -171,7 +173,10 @@ pub struct VuJit {
     exit_trampoline: *const u8,
     exit_uncompiled_trampoline: *const u8,
     exit_interp_trampoline: *const u8,
+    exit_near_limit_trampoline: *const u8,
     dispatch: Vec<*const u8>,
+    block_cycles: Vec<u8>,
+    short_dispatch: Vec<*const u8>,
     incoming_links: Vec<Vec<VuLinkSite>>,
     ctx: Box<VuJitContext>,
     asm: Asm,
@@ -560,10 +565,17 @@ impl VuJit {
         let mut code = CodeMemory::new(CODE_CACHE_BYTES)
             .map_err(|e| format!("forge-jit-memory allocation failed: {e}"))?;
         let mut asm = Asm::new();
-        let (enter_fn, exit_trampoline, exit_uncompiled_trampoline, exit_interp_trampoline) =
-            emit_trampolines(&mut code, &mut asm)?;
+        let (
+            enter_fn,
+            exit_trampoline,
+            exit_uncompiled_trampoline,
+            exit_interp_trampoline,
+            exit_near_limit_trampoline,
+        ) = emit_trampolines(&mut code, &mut asm)?;
 
         let dispatch = vec![exit_uncompiled_trampoline; slots];
+        let block_cycles = vec![0u8; slots];
+        let short_dispatch = vec![exit_near_limit_trampoline; slots];
         let incoming_links = vec![Vec::new(); slots];
         let mut ctx = Box::new(VuJitContext {
             lane_masks: build_lane_masks(),
@@ -586,6 +598,7 @@ impl VuJit {
             data_ptr: core::ptr::null_mut(),
             acc_ptr: core::ptr::null_mut(),
             dispatch_ptr: dispatch.as_ptr(),
+            short_dispatch_ptr: short_dispatch.as_ptr(),
             exit_trampoline,
             cycles: 0,
             limit: 0,
@@ -611,6 +624,7 @@ impl VuJit {
             interlock_released: 0,
         });
         ctx.dispatch_ptr = dispatch.as_ptr();
+        ctx.short_dispatch_ptr = short_dispatch.as_ptr();
 
         Ok(Self {
             unit,
@@ -621,7 +635,10 @@ impl VuJit {
             exit_trampoline,
             exit_uncompiled_trampoline,
             exit_interp_trampoline,
+            exit_near_limit_trampoline,
             dispatch,
+            block_cycles,
+            short_dispatch,
             incoming_links,
             ctx,
             asm,
@@ -641,15 +658,23 @@ impl VuJit {
     /// Invalidates all compiled microprogram blocks and resets the code cache.
     pub fn invalidate_all(&mut self) {
         self.code.reset();
-        let (enter_fn, exit_trampoline, exit_uncompiled_trampoline, exit_interp_trampoline) =
-            emit_trampolines(&mut self.code, &mut self.asm)
-                .expect("vu-jit trampolines fit in code cache");
+        let (
+            enter_fn,
+            exit_trampoline,
+            exit_uncompiled_trampoline,
+            exit_interp_trampoline,
+            exit_near_limit_trampoline,
+        ) = emit_trampolines(&mut self.code, &mut self.asm)
+            .expect("vu-jit trampolines fit in code cache");
         self.enter_fn = enter_fn;
         self.exit_trampoline = exit_trampoline;
         self.exit_uncompiled_trampoline = exit_uncompiled_trampoline;
         self.exit_interp_trampoline = exit_interp_trampoline;
+        self.exit_near_limit_trampoline = exit_near_limit_trampoline;
         self.ctx.exit_trampoline = exit_trampoline;
         self.dispatch.fill(exit_uncompiled_trampoline);
+        self.block_cycles.fill(0);
+        self.short_dispatch.fill(exit_near_limit_trampoline);
         for links in &mut self.incoming_links {
             links.clear();
         }
@@ -1019,6 +1044,24 @@ impl VuJit {
                 self.stats.interp_cycles += 1;
                 continue;
             }
+            if vu.at.saturating_add(u64::from(self.block_cycles[slot])) > to {
+                let mut sptr = self.short_dispatch[slot];
+                if sptr == self.exit_near_limit_trampoline {
+                    sptr = self.compile_block_inner(&vu.code, tpc as u16, true);
+                }
+                if sptr == self.exit_interp_trampoline {
+                    vu.step_one_cycle();
+                    if IS_VU1
+                        && vu.xgkick.out_len > 0
+                        && let Some(sink) = path1_sink.as_mut()
+                    {
+                        let _ = vu.xgkick.stream_direct_bytes(&vu.data, 0, &mut *sink);
+                    }
+                    self.stats.interp_cycles += 1;
+                    continue;
+                }
+                ptr = sptr;
+            }
 
             let start_at = vu.at;
             let fdiv_ready_at = if vu.fdiv.busy {
@@ -1171,12 +1214,26 @@ impl VuJit {
                             next_ptr = self.compile_block(&vu.code, next_tpc);
                         }
                         if next_ptr != self.exit_interp_trampoline {
-                            ptr = next_ptr;
-                            start_at = end_at;
-                            self.ctx.cycles = end_at;
-                            self.ctx.tpc = u32::from(next_tpc);
-                            self.ctx.exit_reason = EXIT_LIMIT;
-                            continue;
+                            let target_ptr = if end_at
+                                .saturating_add(u64::from(self.block_cycles[next_slot]))
+                                <= to
+                            {
+                                next_ptr
+                            } else {
+                                let mut sptr = self.short_dispatch[next_slot];
+                                if sptr == self.exit_near_limit_trampoline {
+                                    sptr = self.compile_block_inner(&vu.code, next_tpc, true);
+                                }
+                                sptr
+                            };
+                            if target_ptr != self.exit_interp_trampoline {
+                                ptr = target_ptr;
+                                start_at = end_at;
+                                self.ctx.cycles = end_at;
+                                self.ctx.tpc = u32::from(next_tpc);
+                                self.ctx.exit_reason = EXIT_LIMIT;
+                                continue;
+                            }
                         }
                     }
                     xgkick_handled = true;
@@ -1349,7 +1406,12 @@ impl VuJit {
                             return;
                         }
                     }
-                    EXIT_INTERP | EXIT_NEAR_LIMIT => {
+                    EXIT_NEAR_LIMIT => {
+                        // Fewer than `block_cycles[slot]` cycles remain before `to`;
+                        // the outer loop immediately dispatches the step-checked
+                        // `short_dispatch[slot]` block natively with zero interp steps.
+                    }
+                    EXIT_INTERP => {
                         if vu.at < to {
                             let itpc = (vu.tpc & self.code_mask) as usize;
                             self.stats.last_interp_tpc = itpc as u16;
@@ -1383,6 +1445,15 @@ impl VuJit {
     }
 
     fn compile_block(&mut self, code: &[u8], start_tpc: u16) -> *const u8 {
+        self.compile_block_inner(code, start_tpc, false)
+    }
+
+    fn compile_block_inner(
+        &mut self,
+        code: &[u8],
+        start_tpc: u16,
+        step_checked: bool,
+    ) -> *const u8 {
         if self.code.used() + 32_768 > self.code.capacity() {
             self.invalidate_all();
         }
@@ -1499,13 +1570,20 @@ impl VuJit {
 
         let slot = usize::from(start_tpc >> 3);
         if count == 0 {
-            self.dispatch[slot] = self.exit_interp_trampoline;
+            if step_checked {
+                self.short_dispatch[slot] = self.exit_interp_trampoline;
+            } else {
+                self.dispatch[slot] = self.exit_interp_trampoline;
+                self.block_cycles[slot] = 0;
+            }
             return self.exit_interp_trampoline;
         }
 
         self.asm.clear();
         let mut slow_exits: Vec<(Label, u16, i32)> = Vec::new();
-        let mut stall_limit_exits: Vec<(Label, u16)> = Vec::new();
+        let mut stall_limit_exits: Vec<(Label, u16, Option<u16>)> = Vec::new();
+        let mut fdiv_near_limit_exits: Vec<(Label, u16, Option<u16>)> = Vec::new();
+        let mut mid_limit_exits: Vec<(Label, u16, i32, Option<u16>)> = Vec::new();
         let mut pending_links: Vec<VuPendingLink> = Vec::new();
 
         let body_len = if ends_with_branch || ends_with_ebit {
@@ -1519,7 +1597,7 @@ impl VuJit {
         // Detect direct self-loops (conditional/unconditional branch back to `start_tpc`
         // with inlineable non-E-bit delay slot) so loop back-edges jump directly without
         // an indirect dispatch lookup and keep loop-invariant VF rows pinned in Xmm12..Xmm15.
-        let is_self_loop = if ends_with_branch {
+        let is_self_loop = if !step_checked && ends_with_branch {
             let (br_pc, _, _, br_lower) = pairs[body_len];
             let (_, ds_ctrl, ds_upper, ds_lower) = pairs[body_len + 1];
             let ds_ok = !ds_ctrl.e
@@ -1582,18 +1660,43 @@ impl VuJit {
         };
         let effective_count =
             if ends_with_branch && !branch_ds_inlineable { count - 1 } else { count };
-        let mac_modes = compute_block_mac_modes(
-            &pairs[..effective_count],
-            reaches_mac,
-            reaches_status,
-            exit_reaches_mac,
-            ends_with_ebit,
-        );
+        let mac_modes = if step_checked && reaches_mac && exit_reaches_mac && !reaches_status {
+            let mut m = [MacTrackMode::None; MAX_BLOCK_PAIRS];
+            for (k, mode) in m.iter_mut().enumerate().take(effective_count) {
+                if is_fmac_upper(pairs[k].2) {
+                    *mode = MacTrackMode::MacOnly;
+                }
+            }
+            m
+        } else {
+            compute_block_mac_modes(
+                &pairs[..effective_count],
+                reaches_mac,
+                reaches_status,
+                exit_reaches_mac,
+                ends_with_ebit,
+            )
+        };
         let commit_status = reaches_status;
 
         let pinned = select_pinned_fmac_vfs(&pairs[..count], is_self_loop);
         let mut san = SanTrack::new();
         let mut vfc = VuVfCache::new();
+        let lbl_near_limit = self.asm.new_label();
+        if !step_checked {
+            // Guard against overshooting `limit` (`R14`): if fewer than
+            // `effective_count` cycles remain (`R13 + effective_count > R14`),
+            // exit with `EXIT_NEAR_LIMIT` before loading pinned VFs so `vu.at`
+            // never exceeds the caller's `to` boundary.
+            self.asm.lea_mem(Reg::Rax, Reg::R13, effective_count as i32);
+            self.asm.cmp_rr64(Reg::Rax, Reg::R14);
+            self.asm.jcc(Cc::A, lbl_near_limit);
+        } else {
+            // Track exact remaining cycle budget (`R8 = R14 - R13 >= 1`) so
+            // partial-slice tails finish natively at `vu.at == to`.
+            self.asm.mov_rr64(Reg::R8, Reg::R14);
+            self.asm.sub_rr64(Reg::R8, Reg::R13);
+        }
         for &(reg, xmm) in pinned.entries() {
             self.asm.movups_xm(xmm, Reg::Rbx, vf_off(reg));
             emit_sanitize_f32_vec(&mut self.asm, xmm);
@@ -1611,6 +1714,9 @@ impl VuJit {
                 lower,
                 cur_pc,
                 idx as i32,
+                (effective_count - idx) as i32,
+                step_checked,
+                None,
                 self.data_qw_mask,
                 is_vu1,
                 mac_modes[idx],
@@ -1620,9 +1726,23 @@ impl VuJit {
                 &mut vfc,
                 &mut slow_exits,
                 &mut stall_limit_exits,
+                &mut fdiv_near_limit_exits,
             );
             if !is_vu1 && ctrl.m {
                 self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
+            }
+            if step_checked
+                && (idx + 1 < body_len
+                    || ends_with_ebit
+                    || ends_with_xgkick
+                    || ends_with_branch
+                    || stopped_interp)
+            {
+                let lbl_mid = self.asm.new_label();
+                let next_pc = cur_pc.wrapping_add(8) & mask;
+                mid_limit_exits.push((lbl_mid, next_pc, (idx + 1) as i32, None));
+                self.asm.sub_ri64(Reg::R8, 1);
+                self.asm.jcc(Cc::E, lbl_mid);
             }
         }
 
@@ -1655,6 +1775,9 @@ impl VuJit {
                 e_lower,
                 e_pc,
                 e_idx as i32,
+                (effective_count - e_idx) as i32,
+                false,
+                None,
                 self.data_qw_mask,
                 is_vu1,
                 mac_modes[e_idx],
@@ -1664,6 +1787,7 @@ impl VuJit {
                 &mut vfc,
                 &mut slow_exits,
                 &mut stall_limit_exits,
+                &mut fdiv_near_limit_exits,
             );
             if !is_vu1 && e_ctrl.m {
                 self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
@@ -1674,6 +1798,9 @@ impl VuJit {
                 ds_lower,
                 ds_pc,
                 (e_idx + 1) as i32,
+                (effective_count - (e_idx + 1)) as i32,
+                false,
+                None,
                 self.data_qw_mask,
                 is_vu1,
                 mac_modes[e_idx + 1],
@@ -1683,6 +1810,7 @@ impl VuJit {
                 &mut vfc,
                 &mut slow_exits,
                 &mut stall_limit_exits,
+                &mut fdiv_near_limit_exits,
             );
             if !is_vu1 && ds_ctrl.m {
                 self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
@@ -1753,12 +1881,27 @@ impl VuJit {
                 && can_inline_lower(ds_lower);
 
             if ds_inlineable {
+                let fallthrough_tpc = ds_pc.wrapping_add(8) & mask;
+                if step_checked {
+                    let lbl_br_lim = self.asm.new_label();
+                    mid_limit_exits.push((
+                        lbl_br_lim,
+                        ds_pc,
+                        (br_idx + 1) as i32,
+                        Some(fallthrough_tpc),
+                    ));
+                    self.asm.sub_ri64(Reg::R8, 1);
+                    self.asm.jcc(Cc::E, lbl_br_lim);
+                }
                 emit_pair(
                     &mut self.asm,
                     ds_upper,
                     ds_lower,
                     ds_pc,
                     (br_idx + 1) as i32,
+                    (effective_count - (br_idx + 1)) as i32,
+                    step_checked,
+                    Some(fallthrough_tpc),
                     self.data_qw_mask,
                     is_vu1,
                     mac_modes[br_idx + 1],
@@ -1768,12 +1911,12 @@ impl VuJit {
                     &mut vfc,
                     &mut slow_exits,
                     &mut stall_limit_exits,
+                    &mut fdiv_near_limit_exits,
                 );
                 if !is_vu1 && ds_ctrl.m {
                     self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
                 }
                 self.asm.add_ri64(Reg::R13, count as i32);
-                let fallthrough_tpc = ds_pc.wrapping_add(8) & mask;
                 let static_taken = static_branch_target(br_lower, br_pc, mask);
                 if matches!(br_lower, LowerOp::Branch { .. } | LowerOp::BranchAndLink { .. })
                     && let Some(target_tpc) = static_taken
@@ -1785,8 +1928,11 @@ impl VuJit {
                         let lbl_loop_exit = self.asm.new_label();
                         self.asm.cmp_ri32(Reg::Rdi, i32::from(start_tpc));
                         self.asm.jcc(Cc::Ne, lbl_loop_exit);
+                        self.asm.lea_mem(Reg::Rax, Reg::R13, effective_count as i32);
+                        self.asm.cmp_rr64(Reg::Rax, Reg::R14);
+                        self.asm.jcc(Cc::Be, lbl_loop_head);
                         self.asm.cmp_rr64(Reg::R13, Reg::R14);
-                        self.asm.jcc(Cc::B, lbl_loop_head);
+                        self.asm.jcc(Cc::B, lbl_near_limit);
                         self.asm.mov_mr32(Reg::Rbp, OFF_TPC, Reg::Rdi);
                         self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
                         self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
@@ -1827,6 +1973,32 @@ impl VuJit {
             emit_chain_dispatch_const(&mut self.asm, next_pc, &mut pending_links);
         }
 
+        // Cold near-limit jump into `short_dispatch[slot]` (regular blocks only):
+        // once compiled, chained partial-slice tails execute natively with zero
+        // trampoline exit; if uncompiled, `exit_near_limit_trampoline` triggers
+        // lazy compilation of `short_dispatch[slot]`.
+        if !step_checked {
+            self.asm.bind(lbl_near_limit);
+            self.asm.mov_rm64(Reg::Rax, Reg::Rbp, OFF_SHORT_DISPATCH_PTR);
+            self.asm.mov_ri32(Reg::Rdi, u32::from(start_tpc));
+            self.asm.jmp_mem(Reg::Rax, i32::from(start_tpc));
+        }
+
+        // Cold mid-block exact-limit exits (step-checked tail blocks only).
+        for (lbl, pc_at, cycles_done, delay_fallthrough) in mid_limit_exits {
+            self.asm.bind(lbl);
+            self.asm.add_ri64(Reg::R13, cycles_done);
+            self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(pc_at));
+            if let Some(fallthrough) = delay_fallthrough {
+                self.asm.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
+                self.asm.cmp_ri32(Reg::Rax, i32::from(fallthrough));
+                self.asm.setcc(Cc::Ne, Reg::Rax);
+                self.asm.mov_mr8(Reg::Rbp, OFF_BRANCH_PENDING, Reg::Rax);
+            }
+            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+        }
+
         // Cold slow exits.
         for (lbl, pc_at, cycles_done) in slow_exits {
             self.asm.bind(lbl);
@@ -1840,11 +2012,33 @@ impl VuJit {
 
         // Cold FDIV-stall-to-limit exits (fast-forward straight to `r14` without
         // dropping to `Vu::step_one_cycle`).
-        for (lbl, pc_at) in stall_limit_exits {
+        for (lbl, pc_at, delay_fallthrough) in stall_limit_exits {
             self.asm.bind(lbl);
             self.asm.mov_rr64(Reg::R13, Reg::R14);
             self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(pc_at));
+            if let Some(fallthrough) = delay_fallthrough {
+                self.asm.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
+                self.asm.cmp_ri32(Reg::Rax, i32::from(fallthrough));
+                self.asm.setcc(Cc::Ne, Reg::Rax);
+                self.asm.mov_mr8(Reg::Rbp, OFF_BRANCH_PENDING, Reg::Rax);
+            }
             self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+        }
+
+        // Cold FDIV-stall near-limit exits: fast-forward `R13` to `fdiv_ready_at`
+        // (`RDX < R14`) and let the outer loop dispatch a step-checked tail block.
+        for (lbl, pc_at, delay_fallthrough) in fdiv_near_limit_exits {
+            self.asm.bind(lbl);
+            self.asm.mov_rr64(Reg::R13, Reg::Rdx);
+            self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(pc_at));
+            if let Some(fallthrough) = delay_fallthrough {
+                self.asm.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
+                self.asm.cmp_ri32(Reg::Rax, i32::from(fallthrough));
+                self.asm.setcc(Cc::Ne, Reg::Rax);
+                self.asm.mov_mr8(Reg::Rbp, OFF_BRANCH_PENDING, Reg::Rax);
+            }
+            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
             self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
         }
 
@@ -1854,8 +2048,29 @@ impl VuJit {
             self.invalidate_all();
             return self.exit_interp_trampoline;
         };
-        self.dispatch[slot] = ptr;
         self.stats.blocks_compiled += 1;
+
+        if step_checked {
+            self.short_dispatch[slot] = ptr;
+            for pl in pending_links {
+                let site = ptr.wrapping_add(pl.site_off);
+                let tslot = usize::from(pl.target_tpc >> 3);
+                self.incoming_links[tslot].push(VuLinkSite { site });
+                let tptr = self.dispatch[tslot];
+                if tptr != self.exit_uncompiled_trampoline && tptr != self.exit_interp_trampoline {
+                    let patch = make_jmp_rel32(site, tptr);
+                    // SAFETY: Nothing executes in `self.code` during compilation,
+                    // and `site` points to the 5-byte `0xE9 rel32` just pushed.
+                    unsafe {
+                        let _ = self.code.patch(site, &patch);
+                    }
+                }
+            }
+            return ptr;
+        }
+
+        self.dispatch[slot] = ptr;
+        self.block_cycles[slot] = effective_count as u8;
 
         for pl in pending_links {
             let site = ptr.wrapping_add(pl.site_off);
@@ -1886,7 +2101,7 @@ impl VuJit {
 fn emit_trampolines(
     code: &mut CodeMemory,
     asm: &mut Asm,
-) -> Result<(EnterFn, *const u8, *const u8, *const u8), String> {
+) -> Result<(EnterFn, *const u8, *const u8, *const u8, *const u8), String> {
     // Pinned XMM registers live across all chained VU JIT blocks:
     //   Xmm8  = ctx.exp_mask     ([0x7F80_0000; 4])
     //   Xmm9  = ctx.exp_lsb_mask ([0x0080_0000; 4])
@@ -1926,7 +2141,16 @@ fn emit_trampolines(
     code.align(16);
     let interp_ptr = code.push(asm.finish()).ok_or("failed to allocate vu interp trampoline")?;
 
-    // 4. Entry trampoline: RDI = ctx, RSI = block_ptr.
+    // 4. Uncompiled step-checked tail trampoline (EDI = next_tpc).
+    asm.clear();
+    asm.mov_mr32(Reg::Rbp, OFF_TPC, Reg::Rdi);
+    asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
+    asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+    code.align(16);
+    let near_limit_ptr =
+        code.push(asm.finish()).ok_or("failed to allocate vu near-limit trampoline")?;
+
+    // 5. Entry trampoline: RDI = ctx, RSI = block_ptr.
     // Pushes 6 callee-saved regs + 8-byte stack slot (aligned 16B) for saved host MXCSR.
     asm.clear();
     asm.push(Reg::Rbx);
@@ -1956,7 +2180,7 @@ fn emit_trampolines(
     // SAFETY: `enter_ptr` points to the System V AMD64 entry trampoline just
     // emitted into W^X executable memory in `code`.
     let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
-    Ok((enter_fn, exit_ptr, uncompiled_ptr, interp_ptr))
+    Ok((enter_fn, exit_ptr, uncompiled_ptr, interp_ptr, near_limit_ptr))
 }
 
 /// Direct O(1) constant-target `jmp rel32` block chaining for `target_tpc` (8-byte aligned).
@@ -2632,6 +2856,9 @@ fn emit_pair(
     lower: LowerOp,
     cur_pc: u16,
     cycle_idx: i32,
+    remaining_cycles: i32,
+    step_checked: bool,
+    delay_fallthrough: Option<u16>,
     data_qw_mask: u32,
     is_vu1: bool,
     mac_mode: MacTrackMode,
@@ -2640,7 +2867,8 @@ fn emit_pair(
     san: &mut SanTrack,
     vfc: &mut VuVfCache,
     slow_exits: &mut Vec<(Label, u16, i32)>,
-    stall_limit_exits: &mut Vec<(Label, u16)>,
+    stall_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
+    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
 ) {
     // Hardware checks FDIV structural/WAITQ stall BEFORE issuing either the upper
     // or lower instruction of the pair. Running this guard before `emit_upper`
@@ -2654,8 +2882,12 @@ fn emit_pair(
             a,
             cur_pc,
             cycle_idx,
+            remaining_cycles,
+            step_checked,
+            delay_fallthrough,
             matches!(lower, LowerOp::WaitQ),
             stall_limit_exits,
+            fdiv_near_limit_exits,
         );
     }
     let saved_vf = upper_dest_vf(upper).filter(|&u_fd| lower_reads_vf(lower, u_fd));
@@ -4027,17 +4259,22 @@ fn emit_lower(
 
 /// Guards starting a new FDIV op (`DIV`/`SQRT`/`RSQRT`): commits any completed
 /// FDIV or exits to interpreter if a previous FDIV is still in flight.
+#[allow(clippy::too_many_arguments)]
 fn emit_fdiv_pair_guard(
     a: &mut Asm,
     cur_pc: u16,
     cycle_idx: i32,
+    remaining_cycles: i32,
+    step_checked: bool,
+    delay_fallthrough: Option<u16>,
     clear_ready_at: bool,
-    stall_limit_exits: &mut Vec<(Label, u16)>,
+    stall_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
+    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
 ) {
     let lbl_ok = a.new_label();
     let lbl_commit = a.new_label();
     let lbl_stall_limit = a.new_label();
-    stall_limit_exits.push((lbl_stall_limit, cur_pc));
+    stall_limit_exits.push((lbl_stall_limit, cur_pc, delay_fallthrough));
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FDIV_READY_AT);
     // If fdiv_ready_at == u64::MAX (idle), rdx + 1 == 0 (64-bit).
     a.lea_mem(Reg::Rcx, Reg::Rdx, 1);
@@ -4051,6 +4288,20 @@ fn emit_fdiv_pair_guard(
     // Still in flight: if `rdx >= r14`, fast-forward to `r14` and exit with EXIT_LIMIT.
     a.cmp_rr64(Reg::Rdx, Reg::R14);
     a.jcc(Cc::Ae, lbl_stall_limit);
+    if !step_checked {
+        // If fast-forwarding to `rdx` would leave fewer than `remaining_cycles`
+        // before `r14`, exit at `cur_pc` with `R13 = rdx` (`EXIT_NEAR_LIMIT`)
+        // so the rest of this block never overshoots `r14`.
+        let lbl_fdiv_near = a.new_label();
+        fdiv_near_limit_exits.push((lbl_fdiv_near, cur_pc, delay_fallthrough));
+        a.lea_mem(Reg::Rax, Reg::Rdx, remaining_cycles);
+        a.cmp_rr64(Reg::Rax, Reg::R14);
+        a.jcc(Cc::A, lbl_fdiv_near);
+    } else {
+        // Refresh step-checked budget `R8 = R14 - rdx` (`>= 1` since `rdx < r14`).
+        a.mov_rr64(Reg::R8, Reg::R14);
+        a.sub_rr64(Reg::R8, Reg::Rdx);
+    }
     // Fast-forward `r13 = rdx - cycle_idx` so `r13 + cycle_idx == fdiv_ready_at`.
     a.mov_rr64(Reg::R13, Reg::Rdx);
     if cycle_idx != 0 {
@@ -5120,5 +5371,144 @@ mod tests {
         assert_eq!(vu_j2.vi[5], 0x0040);
         assert_eq!(vu_j2.vi, vu_i2.vi);
         assert_eq!(jit2.stats().interp_cycles, 0);
+    }
+
+    #[test]
+    fn vu_jit_never_overshoots_cycle_limit_and_matches_interpreter_step_by_step() {
+        // Exercises regular blocks chaining into `short_dispatch` step-checked tail
+        // blocks across prime-sized slices (3, 5, 7 cycles), verifying `vu.at <= to`
+        // strictly at every boundary with zero interpreter fallback and bit-exact
+        // VF/VI/ACC/MAC parity.
+        let mut vu_i = Vu::new(Unit::Vu1);
+        vu_i.vf[1] = [f(1.5), f(-2.0), f(3.0), f(4.0)];
+        vu_i.vf[2] = [f(0.5), f(1.0), f(-1.5), f(2.0)];
+        vu_i.vi[1] = 6; // loop iterations
+        vu_i.vi[2] = 0x00FF;
+
+        let u_nop = enc_u_nop(UpperCtrl::default());
+        let u_nop_e = enc_u_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
+        let l_nop = 0x8000_033Cu32;
+        let s1_u = |dest: FieldMask, ft: u8, fs: u8, fd: u8, funct: u32| -> u32 {
+            (u32::from(dest.0) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (u32::from(fd) << 6)
+                | funct
+        };
+        // IADDI vi1, vi1, -1 (it=1, is=1, imm5=-1)
+        let l_dec_vi1 = (0x40u32 << 25) | (1u32 << 16) | (1u32 << 11) | (0x1Fu32 << 6) | 0x32;
+        // IBNE vi1, vi0, -6 (jumps from pair 5 back to pair 0)
+        let l_ibne_m6 = (0x29u32 << 25) | (1u32 << 11) | ((-6i16 as u16) as u32 & 0x07FF);
+        // FMAND vi5, vi2
+        let l_fmand_5_2 = (0x1Au32 << 25) | (5u32 << 16) | (2u32 << 11);
+
+        let prog: &[(u32, u32)] = &[
+            (s1_u(FieldMask::XYZW, 2, 1, 3, 0x28), l_nop), // [0] ADD vf3, vf1, vf2
+            (s1_u(FieldMask::XYZW, 1, 2, 4, 0x2C), l_nop), // [1] SUB vf4, vf2, vf1
+            (s1_u(FieldMask::XYZW, 2, 1, 5, 0x28), l_nop), // [2] ADD vf5, vf1, vf2
+            (u_nop, l_nop),                                // [3] NOP
+            (u_nop, l_dec_vi1),                            // [4] IADDI vi1, vi1, -1
+            (u_nop, l_ibne_m6),                            // [5] IBNE vi1, vi0, -> [0]
+            (u_nop, l_fmand_5_2),                          // [6] delay slot: FMAND vi5, vi2
+            (u_nop_e, l_nop),                              // [7] NOP[E]
+            (u_nop, l_nop),                                // [8] delay slot
+        ];
+        for (idx, &(u, l)) in prog.iter().enumerate() {
+            vu_i.write_micro_pair(idx, u, l);
+        }
+        vu_i.start_micro(0);
+
+        let mut vu_j = vu_i.clone();
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        let slices = [3u64, 5, 7, 3, 4, 1, 2, 5, 7, 11, 20];
+        let mut cursor = 0u64;
+        for &step in &slices {
+            cursor += step;
+            vu_i.catch_up(cursor);
+            jit.catch_up(&mut vu_j, cursor);
+            assert!(
+                vu_j.at <= cursor,
+                "VU JIT overshot limit: vu.at={} > cursor={cursor}",
+                vu_j.at
+            );
+            assert_eq!(vu_j.at, vu_i.at);
+            assert_eq!(vu_j.tpc, vu_i.tpc);
+            assert_eq!(vu_j.running, vu_i.running);
+            assert_eq!(vu_j.branch_pending, vu_i.branch_pending);
+            if vu_j.branch_pending {
+                assert_eq!(vu_j.branch_target, vu_i.branch_target);
+            }
+            assert_eq!(vu_j.vi, vu_i.vi);
+            assert_eq!(vu_j.vf, vu_i.vf);
+            assert_eq!(vu_j.mac_flags, vu_i.mac_flags);
+        }
+        assert!(!vu_j.running);
+        assert_eq!(jit.stats().interp_cycles, 0);
+    }
+
+    #[test]
+    fn vu_jit_fdiv_stall_near_limit_and_in_delay_slot_never_overshoots() {
+        // Tests FDIV `WAITQ` both mid-block and inside a branch delay slot when
+        // `fdiv_ready_at < to < fdiv_ready_at + remaining_cycles`, asserting strict
+        // `vu.at <= to` and bit-exact parity across every slice.
+        let mut vu_i = Vu::new(Unit::Vu1);
+        vu_i.vf[1] = [f(10.0), f(20.0), f(30.0), f(2.0)];
+        vu_i.vf[2] = [f(1.0), f(1.0), f(1.0), f(4.0)];
+        vu_i.vi[1] = 2;
+
+        let u_nop = enc_u_nop(UpperCtrl::default());
+        let u_nop_e = enc_u_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
+        let l_nop = 0x8000_033Cu32;
+        // DIV Q, vf01w (2.0), vf02w (4.0) => Q = 0.5, 7 cycles.
+        let l_div = (0x40u32 << 25)
+            | (3u32 << 23)
+            | (3u32 << 21)
+            | (2u32 << 16)
+            | (1u32 << 11)
+            | (0x0Eu32 << 6)
+            | 0x3C;
+        let l_waitq = (0x40u32 << 25) | (0x0Eu32 << 6) | 0x3F;
+        // IADDI vi1, vi1, -1 (it=1, is=1, imm5=-1)
+        let l_dec_vi1 = (0x40u32 << 25) | (1u32 << 16) | (1u32 << 11) | (0x1Fu32 << 6) | 0x32;
+        // IBNE vi1, vi0, -4 (jumps from pair 3 back to pair 0)
+        let l_ibne_m4 = (0x29u32 << 25) | (1u32 << 11) | ((-4i16 as u16) as u32 & 0x07FF);
+        // MULq.xyzw vf3, vf1, Q (funct 0x1C)
+        let u_mulq = (u32::from(FieldMask::XYZW.0) << 21) | (1u32 << 11) | (3u32 << 6) | 0x1C;
+
+        let prog: &[(u32, u32)] = &[
+            (u_nop, l_div),     // [0] DIV Q, vf1w, vf2w (ready at cycle +7)
+            (u_nop, l_nop),     // [1]
+            (u_nop, l_dec_vi1), // [2] vi1 -= 1
+            (u_nop, l_ibne_m4), // [3] IBNE vi1, vi0, -> [0]
+            (u_mulq, l_waitq),  // [4] delay slot: WAITQ + MULq vf3, vf1, Q!
+            (u_nop_e, l_nop),   // [5] NOP[E]
+            (u_nop, l_nop),     // [6] delay slot
+        ];
+        for (idx, &(u, l)) in prog.iter().enumerate() {
+            vu_i.write_micro_pair(idx, u, l);
+        }
+        vu_i.start_micro(0);
+
+        let mut vu_j = vu_i.clone();
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        // Stop right inside delay-slot WAITQ stall (at cycle 6), then just past
+        // fdiv_ready_at (at cycle 8), then run to completion.
+        for &target in &[6u64, 8, 12, 16, 40] {
+            vu_i.catch_up(target);
+            jit.catch_up(&mut vu_j, target);
+            assert!(
+                vu_j.at <= target,
+                "VU JIT overshot limit: vu.at={} > target={target}",
+                vu_j.at
+            );
+            assert_eq!(vu_j.at, vu_i.at);
+            assert_eq!(vu_j.tpc, vu_i.tpc);
+            assert_eq!(vu_j.q, vu_i.q);
+            assert_eq!(vu_j.vf[3], vu_i.vf[3]);
+            assert_eq!(vu_j.vi, vu_i.vi);
+            assert_eq!(vu_j.branch_pending, vu_i.branch_pending);
+        }
+        assert!(!vu_j.running);
+        assert_eq!(vu_j.vf[3], [f(5.0), f(10.0), f(15.0), f(1.0)]);
     }
 }
