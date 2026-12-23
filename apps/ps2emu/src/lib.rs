@@ -81,9 +81,6 @@ const AUDIO_PACE_MIN_TARGET: usize = 2000;
 /// If `SoundFeed::on_drained` has not fired within this window, treat the audio sink
 /// as stalled or headless and fall back to wall-clock pacing automatically.
 const AUDIO_DRAIN_STALE_TIMEOUT: Duration = Duration::from_millis(250);
-/// Maximum sleep slice while waiting on `SoundFeed::on_drained` so pause/shutdown
-/// or missed wakeups resolve promptly with negligible CPU overhead.
-const AUDIO_WAIT_SLICE: Duration = Duration::from_millis(8);
 /// Quiet frames after the last SIO2 memory card write before publishing a debounced
 /// snapshot (~0.5 s at 60 Hz), avoiding per-frame 8.25 MiB copies during save bursts.
 const CARD_SYNC_QUIET_FRAMES: u32 = 30;
@@ -605,7 +602,7 @@ struct Shared {
     card_snapshot_ready: AtomicBool,
     sound_feed: Mutex<Option<SoundFeed>>,
     sound_feed_dirty: AtomicBool,
-    audio_drained_seq: AtomicU64,
+    audio_drained_at: AtomicU64,
     #[cfg(unix)]
     sharing_enabled: AtomicBool,
     #[cfg(unix)]
@@ -802,7 +799,7 @@ impl Ps2Console {
             card_snapshot_ready: AtomicBool::new(false),
             sound_feed: Mutex::new(None),
             sound_feed_dirty: AtomicBool::new(false),
-            audio_drained_seq: AtomicU64::new(0),
+            audio_drained_at: AtomicU64::new(0),
             #[cfg(unix)]
             sharing_enabled: AtomicBool::new(false),
             #[cfg(unix)]
@@ -919,6 +916,78 @@ fn audio_pace_target(period: usize, capacity: usize, samples_per_frame: usize) -
     desired.min(ceiling)
 }
 
+/// When frames start while a sound device plays: on an even clock that follows the device.
+///
+/// A device takes sound in periods, often of 10.7 ms. Frames that wait for a period start on
+/// that grid, some early and some late. So the wall clock times the frames, and the fill of
+/// the sound buffer only makes a frame up to [`Self::MOST`] longer or shorter, which keeps
+/// both in step.
+struct FrameClock {
+    next: Instant,
+    /// Stereo frames over the target, smoothed.
+    over: f64,
+    /// The buffer ran low, and frames follow each other until it is back at the target.
+    filling: bool,
+    /// How long after its start a frame's picture is shown.
+    show_after: Duration,
+}
+
+impl FrameClock {
+    /// The largest change of a frame's length, as a share of it.
+    const MOST: f64 = 0.005;
+    /// How much of a new reading goes in the smoothed one.
+    const SMOOTH: f64 = 0.05;
+
+    const fn new(now: Instant) -> Self {
+        Self { next: now, over: 0.0, filling: true, show_after: Duration::ZERO }
+    }
+
+    /// How long after its start to show the picture of a frame that took `work`.
+    ///
+    /// Frames take a different time each, and pictures that are shown as soon as they are ready
+    /// come unevenly. So they are shown as late as the slowest of the last frames was ready,
+    /// which goes down by a hundredth with each frame.
+    fn show_after(&mut self, work: Duration, frame: Duration) -> Duration {
+        if self.filling {
+            return work;
+        }
+        self.show_after = self.show_after.mul_f64(0.99).max(work).min(frame.mul_f64(0.9));
+        self.show_after
+    }
+
+    /// When the next frame starts, after one has ended at `now`. `queued` stereo frames wait,
+    /// the last period was taken `since_drain` ago, and `period` is its length.
+    fn after_frame(
+        &mut self,
+        now: Instant,
+        frame: Duration,
+        queued: usize,
+        since_drain: Duration,
+        [period, target, samples_per_frame]: [usize; 3],
+    ) -> Instant {
+        // What the device has played of its last period is gone from the buffer already, so
+        // the fill between two periods is worked out from the time.
+        let a_second = samples_per_frame as f64 / frame.as_secs_f64();
+        let played = (since_drain.as_secs_f64() * a_second).min(period as f64);
+        let over = queued as f64 - played + period as f64 / 2.0 - target as f64;
+        self.filling =
+            if self.filling { over < 0.0 } else { over < -(samples_per_frame as f64 * 1.25) };
+        if self.filling {
+            self.over = 0.0;
+            self.next = now;
+            return now;
+        }
+        self.over += (over - self.over) * Self::SMOOTH;
+        let change = (self.over / target.max(1) as f64 * 0.05).clamp(-Self::MOST, Self::MOST);
+        self.next += frame.mul_f64(1.0 + change);
+        // A frame that took too long is made up for by the next ones, but not by many.
+        if now.saturating_duration_since(self.next) > frame {
+            self.next = now;
+        }
+        self.next
+    }
+}
+
 /// Advances `next_deadline` by one `frame_duration` and returns the remaining
 /// sleep time when ahead of `now`. Used as the wall-clock fallback when no
 /// live audio sink is draining.
@@ -938,15 +1007,26 @@ fn advance_frame_deadline(
     }
 }
 
+/// Sleeps until `at`, or until the app pauses the game, wants the machine or shuts down.
+fn wait_until(shared: &Shared, at: Instant) {
+    let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+    while let Some(remaining) = at.checked_duration_since(Instant::now()) {
+        if !gate.running || gate.shutdown || gate.host_wants_machine {
+            return;
+        }
+        gate = shared.cvar.wait_timeout(gate, remaining).unwrap_or_else(PoisonError::into_inner).0;
+    }
+}
+
 /// Background live-core execution loop for [`Ps2Console`].
 fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame: usize) {
     let mut local_rgba = vec![0u8; MAX_FRAME_BYTES];
     let mut pcm = [0i16; ps2_spu2::SAMPLE_RING_CAPACITY];
     let mut cached_feed: Option<SoundFeed> = None;
-    let mut last_drain_seq = shared.audio_drained_seq.load(Ordering::Acquire);
-    let mut last_drain_at = Instant::now();
+    let started = Instant::now();
     let mut prev_motors = [[0.0f32; 2]; 2];
     let mut next_deadline = Instant::now();
+    let mut clock = FrameClock::new(next_deadline);
     let mut card_pending = [false; 2];
     let mut card_quiet_frames = [0u32; 2];
     let mut card_dirty_age = [0u32; 2];
@@ -967,10 +1047,13 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             }
             if waited {
                 next_deadline = Instant::now();
-                last_drain_at = next_deadline;
+                let at = started.elapsed().as_micros() as u64;
+                shared.audio_drained_at.store(at, Ordering::Release);
+                clock = FrameClock::new(next_deadline);
             }
             gate.worker_in_frame = true;
         }
+        let frame_began = Instant::now();
 
         // Refresh cached SoundFeed and wire its `on_drained` wakeup callback
         // before running the frame so newly attached devices immediately wake pacing.
@@ -978,13 +1061,12 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             cached_feed = shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).clone();
             if let Some(ref feed) = cached_feed {
                 let shared_cb = Arc::clone(&shared);
-                feed.on_drained(Arc::new(move || {
-                    shared_cb.audio_drained_seq.fetch_add(1, Ordering::Release);
-                    drop(shared_cb.gate.try_lock());
-                    shared_cb.cvar.notify_all();
-                }));
-                last_drain_seq = shared.audio_drained_seq.load(Ordering::Acquire);
-                last_drain_at = Instant::now();
+                let drained_at = move || {
+                    let at = started.elapsed().as_micros() as u64;
+                    shared_cb.audio_drained_at.store(at, Ordering::Release);
+                };
+                drained_at();
+                feed.on_drained(Arc::new(drained_at));
             }
         }
 
@@ -1076,7 +1158,8 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                                 used_shared = true;
                                 shared_present = present;
                             }
-                            Err(_) => {
+                            Err(e) => {
+                                log::warn!("pictures are copied from now on: {e}");
                                 shared.sharing_enabled.store(false, Ordering::Release);
                                 vk.disable_sharing();
                             }
@@ -1179,55 +1262,32 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             next_deadline = Instant::now();
             continue;
         }
+        if cached_feed.is_some() {
+            let show = frame_began + clock.show_after(frame_began.elapsed(), frame_duration);
+            wait_until(&shared, show);
+        }
         shared.waker.wake();
 
-        // Pace against the host audio device clock via `SoundFeed::queued()` and
-        // `SoundFeed::on_drained()` whenever an active audio device is draining.
-        // Fall back to bounded wall-clock deadlines when headless or silent.
-        let seq_now = shared.audio_drained_seq.load(Ordering::Acquire);
-        if seq_now != last_drain_seq {
-            last_drain_seq = seq_now;
-            last_drain_at = Instant::now();
-        }
+        // While a sound device takes sound, `FrameClock` says when the next frame starts.
+        // Without one, the wall clock does alone.
         let audio_paced = if let Some(ref feed) = cached_feed
             && pushed_stereo_frames > 0
             && feed.capacity() > 0
         {
             let target = audio_pace_target(feed.period(), feed.capacity(), samples_per_frame);
             let now = Instant::now();
-            if feed.queued() < target {
-                // Cushion below target (startup priming or recovering after a slow frame):
-                // run immediately without dropping overrun debt so audio refills smoothly.
-                next_deadline = now;
-                true
-            } else if now.saturating_duration_since(last_drain_at) < AUDIO_DRAIN_STALE_TIMEOUT {
-                let wait_deadline = now + AUDIO_DRAIN_STALE_TIMEOUT;
-                let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
-                while feed.queued() >= target {
-                    if !gate.running || gate.shutdown || gate.host_wants_machine {
-                        break;
-                    }
-                    let cur_seq = shared.audio_drained_seq.load(Ordering::Acquire);
-                    if cur_seq != last_drain_seq {
-                        last_drain_seq = cur_seq;
-                        last_drain_at = Instant::now();
-                        continue;
-                    }
-                    let Some(remaining) = wait_deadline.checked_duration_since(Instant::now())
-                    else {
-                        break;
-                    };
-                    let slice = remaining.min(AUDIO_WAIT_SLICE);
-                    let (g, _) = shared
-                        .cvar
-                        .wait_timeout(gate, slice)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    gate = g;
-                }
+            let drained_at = shared.audio_drained_at.load(Ordering::Acquire);
+            let since_drain =
+                now.saturating_duration_since(started + Duration::from_micros(drained_at));
+            if feed.queued() >= target && since_drain >= AUDIO_DRAIN_STALE_TIMEOUT {
+                false
+            } else {
+                let sizes = [feed.period(), target, samples_per_frame];
+                let start =
+                    clock.after_frame(now, frame_duration, feed.queued(), since_drain, sizes);
+                wait_until(&shared, start);
                 next_deadline = Instant::now();
                 true
-            } else {
-                false
             }
         } else {
             false
@@ -1373,19 +1433,25 @@ impl Console for Ps2Console {
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         #[cfg(unix)]
-        if !self.sharing_probed {
-            self.sharing_probed = true;
-            if let Some((dev_uuid, drv_uuid)) = self.vk_sharing_ids
-                && let Some(sharing) = screen.sharing()
-                && sharing.accepts(dev_uuid, drv_uuid)
-            {
-                self.shared.sharing_enabled.store(true, Ordering::Release);
+        match screen.sharing() {
+            // The app also asks for a picture before its window can share one.
+            None if self.shared.sharing_enabled.load(Ordering::Acquire) => {
+                self.sharing_probed = false;
+                self.shared.sharing_enabled.store(false, Ordering::Release);
+                self.shared.sharing_disable_req.store(true, Ordering::Release);
+                self.held_shared_id = None;
             }
-        } else if screen.sharing().is_none() && self.shared.sharing_enabled.load(Ordering::Acquire)
-        {
-            self.shared.sharing_enabled.store(false, Ordering::Release);
-            self.shared.sharing_disable_req.store(true, Ordering::Release);
-            self.held_shared_id = None;
+            Some(app) if !self.sharing_probed => {
+                self.sharing_probed = true;
+                let gs = self.vk_sharing_ids;
+                if gs.is_some_and(|(device, driver)| app.accepts(device, driver)) {
+                    log::info!("pictures stay on the GPU");
+                    self.shared.sharing_enabled.store(true, Ordering::Release);
+                } else {
+                    log::info!("pictures are copied: the GS has {gs:02x?}, the app {app:02x?}");
+                }
+            }
+            _ => {}
         }
 
         #[cfg(unix)]
@@ -1423,7 +1489,7 @@ impl Console for Ps2Console {
                 self.shared.sharing_disable_req.store(true, Ordering::Release);
                 self.held_shared_id = None;
             } else {
-                let mut ok = true;
+                let mut ok = Ok(());
                 if !new_bufs.is_empty() {
                     let exported: Vec<SharedBuffer> = new_bufs
                         .into_iter()
@@ -1438,11 +1504,9 @@ impl Console for Ps2Console {
                         })
                         .collect();
                     self.held_shared_id = None;
-                    if screen.share(exported).is_err() {
-                        ok = false;
-                    }
+                    ok = screen.share(exported);
                 }
-                if ok {
+                if ok.is_ok() {
                     let mut newly_released = Vec::new();
                     for pic in shared_q {
                         let shared_pic = SharedPicture {
@@ -1451,7 +1515,8 @@ impl Console for Ps2Console {
                             offset: pic.offset,
                             stride: pic.stride,
                         };
-                        if screen.shared(shared_pic).is_ok() {
+                        ok = screen.shared(shared_pic);
+                        if ok.is_ok() {
                             if let Some(old_id) = self.held_shared_id.replace(pic.id)
                                 && old_id != pic.id
                             {
@@ -1459,7 +1524,6 @@ impl Console for Ps2Console {
                             }
                             self.last_size = pic.size;
                         } else {
-                            ok = false;
                             break;
                         }
                     }
@@ -1469,7 +1533,8 @@ impl Console for Ps2Console {
                         frame.released_ids.extend(newly_released);
                     }
                 }
-                if !ok {
+                if let Err(e) = ok {
+                    log::warn!("pictures are copied from now on: {e}");
                     self.shared.sharing_enabled.store(false, Ordering::Release);
                     self.shared.sharing_disable_req.store(true, Ordering::Release);
                     self.held_shared_id = None;
@@ -1994,6 +2059,77 @@ mod tests {
         assert_eq!(audio_pace_target(512, 0, 800), 0);
     }
 
+    /// Runs [`FrameClock`] against a device whose clock is off by `error`, with frames that take
+    /// 6 to 13 ms and one of `slow` ms. Returns the lengths of the frames after the first 300,
+    /// in ms, and how often the device found too little sound after them.
+    fn frames_on_the_clock(period: usize, error: f64, slow: u64) -> (Vec<f64>, u32) {
+        const SAMPLES: usize = 801;
+        let frame = Duration::from_secs_f64(1.0 / 59.94);
+        let target = audio_pace_target(period, 8192, SAMPLES);
+        let device = Duration::from_secs_f64(period as f64 / 48_000.0 * (1.0 + error));
+        let start = Instant::now();
+        let mut clock = FrameClock::new(start);
+        let (mut now, mut drained, mut queued) = (start, start, 0usize);
+        let (mut lengths, mut silent) = (Vec::new(), 0);
+        for n in 0..6000u64 {
+            let began = now;
+            let work = if n == 3000 { slow } else { 6 + n * 7 % 8 };
+            now += Duration::from_millis(work);
+            let mut take = |until: Instant, queued: &mut usize| {
+                while drained + device <= until {
+                    drained += device;
+                    silent += u32::from(*queued < period && n > 300);
+                    *queued = queued.saturating_sub(period);
+                }
+                until - drained
+            };
+            let since = take(now, &mut queued);
+            queued += SAMPLES;
+            let next = clock.after_frame(now, frame, queued, since, [period, target, SAMPLES]);
+            if next > now {
+                now = next;
+                take(now, &mut queued);
+            }
+            if n > 300 {
+                lengths.push((now - began).as_secs_f64() * 1000.0);
+            }
+        }
+        (lengths, silent)
+    }
+
+    #[test]
+    fn frames_start_evenly_whatever_the_sound_device_takes_at_once() {
+        for period in [256, 512, 1024] {
+            for error in [-0.002, 0.0, 0.002] {
+                let (lengths, silent) = frames_on_the_clock(period, error, 10);
+                assert_eq!(silent, 0, "period {period}, error {error}");
+                for ms in lengths {
+                    assert!((ms - 16.683).abs() < 0.2, "{ms} ms, period {period}, error {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pictures_are_shown_as_late_as_the_slow_frames_need() {
+        let frame = Duration::from_micros(16_683);
+        let ms = Duration::from_millis;
+        let mut clock = FrameClock::new(Instant::now());
+        assert_eq!(clock.show_after(ms(9), frame), ms(9), "at once while the buffer fills");
+        clock.filling = false;
+        assert_eq!(clock.show_after(ms(12), frame), ms(12));
+        let next = clock.show_after(ms(8), frame);
+        assert!(next > ms(11) && next < ms(12));
+        assert!(clock.show_after(ms(40), frame) < frame);
+    }
+
+    #[test]
+    fn one_slow_frame_does_not_leave_the_clock_uneven() {
+        let (lengths, _) = frames_on_the_clock(512, 0.0, 45);
+        let off = lengths.iter().filter(|ms| (*ms - 16.683).abs() > 0.2).count();
+        assert!(off <= 8, "{off} frames were off");
+    }
+
     #[test]
     fn live_core_audio_clock_pacing_registers_on_drained_and_paces_to_target() {
         use forge_app::standalone::SoundSink;
@@ -2158,7 +2294,14 @@ mod tests {
         let mut mem = Vec::new();
         let mut scratch = Vec::new();
 
-        // First present probes `screen.sharing()` and enables zero-copy sharing.
+        // The app asks for a picture before it has a window.
+        {
+            let (mut memory, mut scratch) = (Vec::new(), Vec::new());
+            let mut screen = Screen::in_memory(&mut memory, &mut scratch);
+            session.console().present(&mut screen).expect("present without a window");
+        }
+
+        // The first present with a window that can share enables it.
         {
             let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
             session.console().present(&mut screen).expect("probe present");

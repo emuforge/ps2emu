@@ -31,6 +31,7 @@ use ps2_types::sched::Timed;
 
 use crate::JitStats;
 use crate::last_store::LastStore;
+use crate::rounds::{Arrival, Rounds};
 use crate::scratchpad::{self, IoOrScratchpad};
 use crate::x64::{Asm, Cc, Label, Reg, Xmm};
 
@@ -39,6 +40,9 @@ const CODE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum R5900 instructions compiled into a single basic block.
 const MAX_BLOCK_INSNS: usize = 64;
+
+/// Slices of at least this many cycles are looked at for waits.
+const WAIT_SLICE: Cycle = 256;
 
 /// Byte distance ahead of `stop_pc0`/`stop_pc1` within which execution drops
 /// out to single-stepping so mid-block or delay-slot stop PCs are never skipped.
@@ -956,6 +960,8 @@ pub struct EeJit {
     enter_fn: EnterFn,
     exit_trampoline: *const u8,
     exit_interp_trampoline: *const u8,
+    watch_trampoline: *const u8,
+    rounds: Rounds,
     dispatch: Vec<DispatchEntry>,
     /// The empty table that compiled code looks in with [`LEAVE_EVERY_BLOCK`].
     _no_chain_dispatch: Vec<DispatchEntry>,
@@ -998,8 +1004,12 @@ impl EeJit {
         let mut code = CodeMemory::new(CODE_CACHE_BYTES)
             .map_err(|e| format!("forge-jit-memory allocation failed: {e}"))?;
         let mut asm = Asm::new();
-        let (enter_fn, exit_trampoline, exit_interp_trampoline) =
-            emit_trampolines(&mut code, &mut asm)?;
+        let Trampolines {
+            enter: enter_fn,
+            exit: exit_trampoline,
+            exit_interp: exit_interp_trampoline,
+            watched: watch_trampoline,
+        } = emit_trampolines(&mut code, &mut asm)?;
 
         let dispatch = vec![DispatchEntry::empty(exit_interp_trampoline); DISPATCH_LEN];
         let code_word_bitmap = vec![0u64; CODE_WORD_BITMAP_WORDS];
@@ -1104,6 +1114,8 @@ impl EeJit {
             enter_fn,
             exit_trampoline,
             exit_interp_trampoline,
+            watch_trampoline,
+            rounds: Rounds::new(),
             dispatch,
             _no_chain_dispatch: no_chain_dispatch,
             code_word_bitmap,
@@ -1123,15 +1135,23 @@ impl EeJit {
     /// Returns diagnostic statistics accumulated by this JIT instance.
     #[must_use]
     pub const fn stats(&self) -> JitStats {
-        self.stats
+        let mut stats = self.stats;
+        stats.rounds_proven = self.rounds.proven;
+        stats.round_cycles = self.rounds.skipped;
+        stats
     }
 
     /// Discards all compiled blocks and resets the code cache (preserving the
     /// entry/exit trampolines).
     pub fn invalidate_all(&mut self) {
         self.code.reset();
-        let (enter_fn, exit_trampoline, exit_interp_trampoline) =
-            emit_trampolines(&mut self.code, &mut self.asm).expect("trampolines fit in code cache");
+        let Trampolines {
+            enter: enter_fn,
+            exit: exit_trampoline,
+            exit_interp: exit_interp_trampoline,
+            watched: watch_trampoline,
+        } = emit_trampolines(&mut self.code, &mut self.asm).expect("trampolines fit in code cache");
+        self.watch_trampoline = watch_trampoline;
         self.enter_fn = enter_fn;
         self.exit_trampoline = exit_trampoline;
         self.exit_interp_trampoline = exit_interp_trampoline;
@@ -1203,7 +1223,7 @@ impl EeJit {
             let entry = self.dispatch[slot as usize];
             if (entry.page_and_len & 0xFFFF) as usize == page {
                 self.dispatch[slot as usize] = DispatchEntry::empty(self.exit_interp_trampoline);
-                if entry.pc != u32::MAX && entry.code != self.exit_interp_trampoline {
+                if entry.pc != u32::MAX && self.is_block(entry.code) {
                     self.unlink_pc(entry.pc);
                 }
             }
@@ -1211,6 +1231,63 @@ impl EeJit {
         slots.clear();
         self.page_slots[page] = slots;
         self.stats.page_invalidations += 1;
+    }
+
+    /// Whether waits are skipped.
+    #[cfg(test)]
+    pub fn set_skip_rounds(&mut self, on: bool) {
+        self.rounds.enabled = on;
+    }
+
+    /// Links all direct `jmp rel32` caller sites targeting `pc` to its block.
+    fn link_pc(&mut self, pc: u32, ptr: *const u8) {
+        if let Some(sites) = self.incoming_links.get(&pc) {
+            for &ls in sites {
+                let patch = make_jmp_rel32(ls.site, ptr);
+                // SAFETY: Nothing executes inside `self.code` here, and `ls.site` is a valid
+                // 5-byte `jmp rel32` site in `self.code`.
+                unsafe {
+                    let _ = self.code.patch(ls.site, &patch);
+                }
+            }
+        }
+    }
+
+    /// Makes compiled code leave at `pc`, where the program waits.
+    fn watch(&mut self, pc: u32) {
+        let slot = ((pc >> 2) & DISPATCH_MASK) as usize;
+        let entry = self.dispatch[slot];
+        if entry.pc == pc && self.is_block(entry.code) {
+            self.rounds.set_code(pc, entry.code);
+            self.dispatch[slot].code = self.watch_trampoline;
+            self.unlink_pc(pc);
+        }
+    }
+
+    /// Skips the rounds of a wait at a watched address, and gives the block to go on with.
+    fn arrive<B: EeBus>(
+        &mut self,
+        ee: &mut Ee,
+        bus: &mut B,
+        slot: usize,
+        limit: Cycle,
+    ) -> *const u8 {
+        let code = self.rounds.code(ee.pc);
+        let ram = bus.fast_ram_mut().unwrap_or_default();
+        let words = &self.code_word_bitmap;
+        let is_code = |quad: u32| (words[quad as usize >> 4] >> ((quad & 15) * 4)) & 15 != 0;
+        match self.rounds.arrived(ee, ram, limit, is_code) {
+            Arrival::Skip(0) => {}
+            Arrival::Skip(cycles) => {
+                ee.cop0.tick_random_n(cycles);
+                ee.tick_cycles(cycles);
+            }
+            Arrival::Leave(code) => {
+                self.dispatch[slot].code = code;
+                self.link_pc(ee.pc, code);
+            }
+        }
+        code.expect("a watched address")
     }
 
     /// Unlinks all direct `jmp rel32` caller sites targeting `pc` back to
@@ -1288,6 +1365,7 @@ impl EeJit {
     /// Interprets one instruction and drops the compiled code that it wrote to. The bus
     /// does not mark pages for the stores of the interpreter.
     fn interpret_one<B: EeBus>(&mut self, ee: &mut Ee, bus: &mut B) {
+        self.rounds.interrupted();
         let mut store = LastStore::default();
         ee.step_observed(bus, &mut store);
         self.stats.interp_steps += 1;
@@ -1315,6 +1393,9 @@ impl EeJit {
         if ee.at >= limit {
             return ee.at;
         }
+
+        let started = ee.at;
+        self.rounds.interrupted();
 
         // Refresh fastmem TLB flags only when TLB/ASID/ERL changes, keeping compiled
         // blocks whenever their virtual->physical fetch windows remain 1:1 linear.
@@ -1402,7 +1483,17 @@ impl EeJit {
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                     continue;
                 }
-                (entry.code, u64::from(entry.page_and_len >> 16))
+                let code = if entry.code == self.watch_trampoline {
+                    let limit = if no_stop_pc { jit_limit } else { ee.at };
+                    let code = self.arrive(ee, bus, slot, limit);
+                    if ee.at >= jit_limit {
+                        continue;
+                    }
+                    code
+                } else {
+                    entry.code
+                };
+                (code, u64::from(entry.page_and_len >> 16))
             } else {
                 // Avoid compiling throwaway mid-block suffix blocks right at an
                 // exact cycle boundary when only a few cycles remain.
@@ -1513,6 +1604,13 @@ impl EeJit {
                 ee.cop0.tick_random_n(delta);
                 ee.tick_cycles(delta);
             }
+            if self.ctx.exit_reason == EXIT_UNCOMPILED && self.rounds.code(ee.pc).is_some() {
+                if self.ctx.limit != jit_limit {
+                    limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                }
+                self.stats.exit_uncompiled += 1;
+                continue;
+            }
             self.flush_dma_dirty_pages(bus);
             // Compiled code may have moved the limit ([`JitContext::follow_machine`]).
             let jit_limit = self.ctx.limit;
@@ -1568,6 +1666,13 @@ impl EeJit {
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 }
             }
+        }
+        if ee.at - started >= WAIT_SLICE
+            && self.rounds.looks()
+            && let Some(ram) = bus.fast_ram()
+            && let Some(pc) = self.rounds.stopped(ee, ram)
+        {
+            self.watch(pc);
         }
         ee.at
     }
@@ -1779,10 +1884,7 @@ impl EeJit {
             // completely (zero code-cache allocation; invalidated on SMC/DMA).
             let slot = ((start_pc >> 2) & DISPATCH_MASK) as usize;
             let evicted = self.dispatch[slot];
-            if evicted.pc != u32::MAX
-                && !evicted.code.is_null()
-                && evicted.code != self.exit_interp_trampoline
-            {
+            if evicted.pc != u32::MAX && self.is_block(evicted.code) {
                 self.unlink_pc(evicted.pc);
             }
             let page_and_len = (phys_page as u32) | (1u32 << 16);
@@ -2026,6 +2128,11 @@ impl EeJit {
         )
     }
 
+    /// Whether the code of a dispatch entry is a block that others may jump to.
+    fn is_block(&self, code: *const u8) -> bool {
+        !code.is_null() && code != self.exit_interp_trampoline && code != self.watch_trampoline
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn install_block(
         &mut self,
@@ -2042,11 +2149,7 @@ impl EeJit {
         let ptr = self.code.push(bytes)?;
         let slot = ((start_pc >> 2) & DISPATCH_MASK) as usize;
         let evicted = self.dispatch[slot];
-        if evicted.pc != u32::MAX
-            && evicted.pc != start_pc
-            && !evicted.code.is_null()
-            && evicted.code != self.exit_interp_trampoline
-        {
+        if evicted.pc != u32::MAX && evicted.pc != start_pc && self.is_block(evicted.code) {
             self.unlink_pc(evicted.pc);
         }
         let page_and_len = (phys_page as u32) | (u32::from(block_len) << 16);
@@ -2074,10 +2177,7 @@ impl EeJit {
             self.incoming_links.entry(pl.target_pc).or_default().push(LinkSite { site, fallback });
             let tslot = ((pl.target_pc >> 2) & DISPATCH_MASK) as usize;
             let tentry = self.dispatch[tslot];
-            if tentry.pc == pl.target_pc
-                && !tentry.code.is_null()
-                && tentry.code != self.exit_interp_trampoline
-            {
+            if tentry.pc == pl.target_pc && self.is_block(tentry.code) {
                 let patch = make_jmp_rel32(site, tentry.code);
                 // SAFETY: Nothing executes inside `self.code` during `install_block`,
                 // and `site` points to the 5-byte `0xE9 rel32` just pushed into `self.code`.
@@ -2087,16 +2187,11 @@ impl EeJit {
             }
         }
 
-        // Patch any existing callers waiting on `start_pc` to jump directly to `ptr`.
-        if let Some(sites) = self.incoming_links.get(&start_pc) {
-            for &ls in sites {
-                let patch = make_jmp_rel32(ls.site, ptr);
-                // SAFETY: Nothing executes inside `self.code` during `install_block`,
-                // and `ls.site` is a valid 5-byte `jmp rel32` site in `self.code`.
-                unsafe {
-                    let _ = self.code.patch(ls.site, &patch);
-                }
-            }
+        if self.rounds.set_code(start_pc, ptr) {
+            self.dispatch[slot].code = self.watch_trampoline;
+            self.unlink_pc(start_pc);
+        } else {
+            self.link_pc(start_pc, ptr);
         }
 
         Some((ptr, block_len))
@@ -2601,12 +2696,17 @@ fn translate_fetch_ram(cop0: &Cop0, pc: u32) -> Option<u32> {
     (phys < RAM_LEN as u32).then_some(phys)
 }
 
+/// The code between Rust and the blocks.
+struct Trampolines {
+    enter: EnterFn,
+    exit: *const u8,
+    exit_interp: *const u8,
+    watched: *const u8,
+}
+
 /// Emits the shared host-ABI (`System V` on Unix, `Win64` on Windows) entry,
 /// exit, and `exit_interp` trampolines into `code`.
-fn emit_trampolines(
-    code: &mut CodeMemory,
-    asm: &mut Asm,
-) -> Result<(EnterFn, *const u8, *const u8), String> {
+fn emit_trampolines(code: &mut CodeMemory, asm: &mut Asm) -> Result<Trampolines, String> {
     // 1. Exit trampoline: save R13 -> ctx.cycles, restore host MXCSR & callee-saved regs, ret.
     asm.clear();
     asm.mov_mr64(Reg::Rbp, OFF_CYCLES, Reg::R13);
@@ -2656,7 +2756,18 @@ fn emit_trampolines(
     let exit_interp_ptr =
         code.push(asm.finish()).ok_or("failed to allocate exit_interp trampoline")?;
 
-    // 3. Entry trampoline: ABI_ARG0 = ctx, ABI_ARG1 = block_ptr.
+    // 3. The same for an address that `Rounds` watches.
+    asm.clear();
+    asm.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
+    asm.add_ri32(Reg::Rdi, 4);
+    asm.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
+    asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+    asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_UNCOMPILED);
+    asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+    code.align(16);
+    let watched = code.push(asm.finish()).ok_or("failed to allocate watch trampoline")?;
+
+    // 4. Entry trampoline: ABI_ARG0 = ctx, ABI_ARG1 = block_ptr.
     asm.clear();
     asm.push(Reg::Rbx);
     asm.push(Reg::Rbp);
@@ -2696,7 +2807,7 @@ fn emit_trampolines(
     // SAFETY: `enter_ptr` points to the host-ABI entry trampoline just emitted
     // into W^X executable memory inside `code`.
     let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
-    Ok((enter_fn, exit_ptr, exit_interp_ptr))
+    Ok(Trampolines { enter: enter_fn, exit: exit_ptr, exit_interp: exit_interp_ptr, watched })
 }
 
 /// Emits direct block-to-block `jmp rel32` chaining for a compile-time constant
