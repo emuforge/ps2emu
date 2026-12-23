@@ -64,8 +64,7 @@ struct VuJitContext {
     exp_2: [u32; 4],
     exp_64: [u32; 4],
     ieee_max: [u32; 4],
-    lanes_1: [u32; 4],
-    lanes_24: [u32; 4],
+    exp_24: [u32; 4],
     /// Operands and results of `jit_float_helper`, and the registers its thunk keeps.
     float_x: [u32; 4],
     float_y: [u32; 4],
@@ -146,8 +145,7 @@ const OFF_IEEE_LIMIT: i32 = offset_of!(VuJitContext, ieee_limit) as i32;
 const OFF_EXP_2: i32 = offset_of!(VuJitContext, exp_2) as i32;
 const OFF_EXP_64: i32 = offset_of!(VuJitContext, exp_64) as i32;
 const OFF_IEEE_MAX: i32 = offset_of!(VuJitContext, ieee_max) as i32;
-const OFF_LANES_1: i32 = offset_of!(VuJitContext, lanes_1) as i32;
-const OFF_LANES_24: i32 = offset_of!(VuJitContext, lanes_24) as i32;
+const OFF_EXP_24: i32 = offset_of!(VuJitContext, exp_24) as i32;
 const OFF_ITOF4_SCALE: i32 = offset_of!(VuJitContext, itof4_scale) as i32;
 const OFF_ITOF12_SCALE: i32 = offset_of!(VuJitContext, itof12_scale) as i32;
 const OFF_ITOF15_SCALE: i32 = offset_of!(VuJitContext, itof15_scale) as i32;
@@ -1057,8 +1055,7 @@ impl VuJit {
             exp_2: [2 << 23; 4],
             exp_64: [64 << 23; 4],
             ieee_max: [0x7F7F_FFFF; 4],
-            lanes_1: [1; 4],
-            lanes_24: [24; 4],
+            exp_24: [24 << 23; 4],
             float_x: [0; 4],
             float_y: [0; 4],
             float_acc: [0; 4],
@@ -2843,7 +2840,7 @@ fn emit_trampolines(
 ) -> Result<(EnterFn, *const u8, *const u8, *const u8, *const u8), String> {
     // Pinned XMM registers live across all chained VU JIT blocks:
     //   Xmm8  = ctx.abs_mask     ([0x7FFF_FFFF; 4])
-    //   Xmm9  = ctx.ieee_limit   ([0x7F7F_FFFE; 4])
+    //   Xmm9  = ctx.exp_24       ([24 << 23; 4]) with AVX2, else ctx.ieee_limit ([0x7F7F_FFFE; 4])
     //   Xmm10 = ctx.exp_mask     ([0x7F80_0000; 4])
     //   Xmm11 = ctx.acc          (live VU accumulator)
     // 1. Exit trampoline: save R13 -> ctx.cycles, Xmm11 -> *ctx.acc_ptr, restore host MXCSR & callee-saved regs, ret.
@@ -2971,8 +2968,7 @@ fn emit_trampolines(
     asm.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
     asm.mov_rm64(Reg::R15, Reg::Rbp, OFF_DATA_PTR);
     asm.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_ABS_MASK);
-    asm.movups_xm(Xmm::Xmm9, Reg::Rbp, OFF_IEEE_LIMIT);
-    asm.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_EXP_MASK);
+    emit_load_exp_constants(asm);
     asm.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
     asm.movups_xm(Xmm::Xmm11, Reg::Rax, 0);
     asm.jmp_reg(ABI_ARG1);
@@ -3897,7 +3893,7 @@ fn emit_leave_on_signs(a: &mut Asm, v: Xmm, dest: FieldMask, cold: Label) {
 /// [`emit_ieee_guard`] for a result without a sum, with AVX2. Clobbers `Xmm3`.
 fn emit_ieee_guard_avx(a: &mut Asm, v: Xmm, dest: FieldMask, cold: Label) {
     a.v_xxx(V::And, Xmm::Xmm3, v, Xmm::Xmm8);
-    a.v_xxx(V::CmpGtI, Xmm::Xmm3, Xmm::Xmm3, Xmm::Xmm9);
+    a.v_xxm(V::CmpGtI, Xmm::Xmm3, Xmm::Xmm3, Reg::Rbp, OFF_IEEE_LIMIT);
     emit_leave_on_signs(a, Xmm::Xmm3, dest, cold);
 }
 
@@ -3929,26 +3925,29 @@ fn emit_ps2_addsub_avx2(
     cold: Label,
 ) {
     let (ex, ey, m) = (Xmm::Xmm3, Xmm::Xmm4, Xmm::Xmm5);
-    a.v_xxx(V::And, ex, x, Xmm::Xmm8);
-    a.v_xxx(V::And, ey, y, Xmm::Xmm8);
+    a.v_xxx(V::And, ex, x, Xmm::Xmm10);
+    a.v_xxx(V::And, ey, y, Xmm::Xmm10);
     a.v_xxx(V::MaxI, m, ex, ey);
     a.v_xxm(V::AddI, m, m, Reg::Rbp, OFF_EXP_2);
     emit_leave_on_signs(a, m, dest, cold);
-    a.psrad_xi(ex, 23);
-    a.psrad_xi(ey, 23);
-    let (nx, ny, m) = (k, Xmm::Xmm3, Xmm::Xmm4);
-    a.v_xxx(V::SubSatW, nx, ey, ex);
-    a.v_xxx(V::SubSatW, ny, ex, ey);
-    a.v_xxm(V::SubSatW, nx, nx, Reg::Rbp, OFF_LANES_1);
-    a.v_xxm(V::SubSatW, ny, ny, Reg::Rbp, OFF_LANES_1);
-    a.movups_xm(Xmm::Xmm5, Reg::Rbp, OFF_LANES_24);
-    a.v_xxx(V::CmpGtI, m, Xmm::Xmm5, nx);
-    a.v_xxx(V::Shl, m, m, nx);
-    a.v_xxx(V::And, nx, m, x);
-    a.v_xxx(V::CmpGtI, m, Xmm::Xmm5, ny);
-    a.v_xxx(V::Shl, m, m, ny);
-    a.v_xxx(V::And, ny, m, y);
-    a.v_xxx(if subtract { V::Sub } else { V::Add }, to, nx, ny);
+    let d = Xmm::Xmm3;
+    a.v_xxx(V::SubI, d, ex, ey);
+    let (mut y, small, large) = (y, Xmm::Xmm4, k);
+    if subtract {
+        a.v_xxm(V::Xor, Xmm::Xmm5, y, Reg::Rbp, OFF_SIGN_MASK);
+        y = Xmm::Xmm5;
+    }
+    a.vblendvps_xxxx(small, y, x, d);
+    a.vblendvps_xxxx(large, x, y, d);
+    // How many bits go, in the place of the exponent.
+    a.vpabsd_xx(d, d);
+    a.v_xxm(V::SubSatW, d, d, Reg::Rbp, OFF_EXP_LSB_MASK);
+    let keep = Xmm::Xmm5;
+    a.v_xxx(V::CmpGtI, keep, Xmm::Xmm9, d);
+    a.psrad_xi(d, 23);
+    a.v_xxx(V::Shl, keep, keep, d);
+    a.v_xxx(V::And, small, small, keep);
+    a.v_xxx(V::Add, to, large, small);
 }
 
 /// The end of [`emit_scaled_mul`] and [`emit_scaled_add`]. `Xmm2` has the magnitudes with
@@ -3976,7 +3975,7 @@ fn emit_scaled_end(a: &mut Asm) {
 fn emit_scaled_mul(a: &mut Asm) {
     a.v_xxx(V::Mul, Xmm::Xmm2, Xmm::Xmm0, Xmm::Xmm1);
     a.v_xxx(V::And, Xmm::Xmm2, Xmm::Xmm2, Xmm::Xmm8);
-    a.v_xxx(V::CmpGtI, Xmm::Xmm2, Xmm::Xmm2, Xmm::Xmm9);
+    a.v_xxm(V::CmpGtI, Xmm::Xmm2, Xmm::Xmm2, Reg::Rbp, OFF_IEEE_LIMIT);
     a.v_xxm(V::And, Xmm::Xmm2, Xmm::Xmm2, Reg::Rbp, OFF_EXP_64);
     a.v_xxx(V::And, Xmm::Xmm3, Xmm::Xmm0, Xmm::Xmm8);
     a.v_xxx(V::And, Xmm::Xmm4, Xmm::Xmm1, Xmm::Xmm8);
@@ -4130,6 +4129,12 @@ fn push_float_routines(
     Ok(at)
 }
 
+/// Loads `Xmm9` and `Xmm10`, which compiled code never writes.
+fn emit_load_exp_constants(a: &mut Asm) {
+    a.movups_xm(Xmm::Xmm9, Reg::Rbp, if a.avx2 { OFF_EXP_24 } else { OFF_IEEE_LIMIT });
+    a.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_EXP_MASK);
+}
+
 /// Emits the thunk through which compiled blocks call [`jit_float_helper`]: it keeps every
 /// register that is live inside a block.
 fn emit_float_thunk(a: &mut Asm) {
@@ -4150,8 +4155,7 @@ fn emit_float_thunk(a: &mut Asm) {
         a.movups_xm(xmm, Reg::Rbp, OFF_FLOAT_SAVED + i as i32 * 16);
     }
     a.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_ABS_MASK);
-    a.movups_xm(Xmm::Xmm9, Reg::Rbp, OFF_IEEE_LIMIT);
-    a.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_EXP_MASK);
+    emit_load_exp_constants(a);
     a.mov_rm64(Reg::R8, Reg::Rbp, OFF_SAVED_R8);
     a.add_ri64(Reg::Rsp, 40);
     a.ret();
@@ -5416,8 +5420,7 @@ fn emit_lower(
             a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
             // Restore pinned XMM constants, live `acc` (`Xmm11`), and optional `R8`.
             a.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_ABS_MASK);
-            a.movups_xm(Xmm::Xmm9, Reg::Rbp, OFF_IEEE_LIMIT);
-            a.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_EXP_MASK);
+            emit_load_exp_constants(a);
             a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
             a.movups_xm(Xmm::Xmm11, Reg::Rax, 0);
             if step_checked {
@@ -6076,6 +6079,8 @@ mod tests {
                 let mut vu_j = started.clone();
                 let mut jit = VuJit::new(unit).expect("VuJit initializes");
                 jit.asm.avx2 &= avx2;
+                // The trampolines load constants by it.
+                jit.invalidate_all();
                 jit.catch_up(&mut vu_j, cut);
                 // A savestate or a full cache throws the code away between two blocks.
                 if round % 4 < 2 {

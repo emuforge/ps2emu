@@ -876,6 +876,22 @@ impl Asm {
         self.emit(imm8);
     }
 
+    /// The lanes of `y` where `mask` has its sign bit, and else those of `x`. Needs
+    /// [`Self::avx2`].
+    pub fn vblendvps_xxxx(&mut self, dst: Xmm, x: Xmm, y: Xmm, mask: Xmm) {
+        self.vex((1, 3), dst.hi(), x.hi() << 3 | x.lo(), y.hi());
+        self.emit(0x4A);
+        self.modrm_reg(dst.lo(), y.lo());
+        self.emit((mask.hi() << 3 | mask.lo()) << 4);
+    }
+
+    /// The absolute value of signed lanes. Needs [`Self::avx2`].
+    pub fn vpabsd_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.vex((1, 2), dst.hi(), 0, src.hi());
+        self.emit(0x1E);
+        self.modrm_reg(dst.lo(), src.lo());
+    }
+
     /// All lanes from one in memory. Needs [`Self::avx2`].
     pub fn vbroadcastss_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
         self.vex((1, 2), dst.hi(), 0, base.hi());
