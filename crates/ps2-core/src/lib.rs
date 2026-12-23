@@ -116,6 +116,18 @@ pub const VERSION: u32 = 1;
 /// cycles at 8:1) is the initial deterministic slice length.
 pub const DEFAULT_PROCESSOR_SLICE: Cycle = 4096;
 
+/// Default EE-cycle slice between unsolicited IOP catch-ups (`1,024` IOP cycles
+/// at 8:1, matching `ps2-iop`'s `DEFAULT_SLICE_EE_CYCLES`, ~600 slices/frame
+/// instead of ~1,199). Hardware IRQs, IOP DMA DREQ, IOP timers, and any EE SIF
+/// access still wake the IOP at the exact cycle. Explicit
+/// [`Machine::set_slice_cycles`] overrides remain honored verbatim.
+const DEFAULT_IOP_SLICE: Cycle = 8_192;
+
+#[inline]
+const fn effective_iop_slice(slice_cycles: Cycle) -> Cycle {
+    if slice_cycles == DEFAULT_PROCESSOR_SLICE { DEFAULT_IOP_SLICE } else { slice_cycles }
+}
+
 /// Extra bus cost returned for regions routed by the core when the target part
 /// has not yet defined its own timing cost (not known; waits on timing tests).
 const CORE_ACCESS_COST: Cost = 0;
@@ -1740,77 +1752,118 @@ fn catch_up_vif_to_presynced(
     gs: &mut ps2_gs::Gs,
     to: Cycle,
 ) {
+    #[derive(Clone, Copy)]
+    enum PendingVuCmd {
+        Start { byte_addr: u16, at: Cycle },
+        Continue { at: Cycle },
+    }
+    struct CoreVifSink<'a> {
+        gif: &'a mut ps2_gif::Gif,
+        gs: &'a mut ps2_gs::Gs,
+        touched_gif: bool,
+        pending_vu: Option<PendingVuCmd>,
+        stop_for_vu_cmd: bool,
+    }
+    impl ps2_vif::VifDirectSink for CoreVifSink<'_> {
+        #[inline]
+        fn on_path2_words(&mut self, qwords: &[[u32; 4]], at: Cycle) -> usize {
+            if self.gif.is_paused() || self.gif.dir_gs_to_ee {
+                return 0;
+            }
+            if !matches!(self.gif.arbiter.active(), None | Some(GifPath::Path2)) {
+                self.gif.request_path(GifPath::Path2);
+                return 0;
+            }
+            let accepted = self.gif.feed_path2_words(qwords, self.gs, at);
+            if accepted > 0 {
+                self.touched_gif = true;
+            }
+            accepted
+        }
+
+        #[inline]
+        fn on_action(&mut self, action: ps2_vif::VifAction, _mask: u8, at: Cycle) -> bool {
+            match action {
+                ps2_vif::VifAction::Path2Qword(words) => {
+                    if self.gif.is_paused() || self.gif.dir_gs_to_ee {
+                        return false;
+                    }
+                    if !matches!(self.gif.arbiter.active(), None | Some(GifPath::Path2)) {
+                        self.gif.request_path(GifPath::Path2);
+                        return false;
+                    }
+                    let _ = self.gif.feed_qword_fast(
+                        GifPath::Path2,
+                        words_to_qword(words),
+                        self.gs,
+                        at,
+                    );
+                    self.touched_gif = true;
+                    true
+                }
+                ps2_vif::VifAction::WriteVuCode { .. } | ps2_vif::VifAction::WriteVuData { .. } => {
+                    true
+                }
+                ps2_vif::VifAction::StartVu { byte_addr } => {
+                    if self.pending_vu.is_none() {
+                        self.pending_vu = Some(PendingVuCmd::Start { byte_addr, at });
+                        true
+                    } else {
+                        self.stop_for_vu_cmd = true;
+                        false
+                    }
+                }
+                ps2_vif::VifAction::ContinueVu => {
+                    if self.pending_vu.is_none() {
+                        self.pending_vu = Some(PendingVuCmd::Continue { at });
+                        true
+                    } else {
+                        self.stop_for_vu_cmd = true;
+                        false
+                    }
+                }
+                ps2_vif::VifAction::SetPath3Mask(masked) => {
+                    self.gif.set_vif_path3_mask(masked);
+                    self.touched_gif = true;
+                    true
+                }
+            }
+        }
+    }
+
     let mut need_refresh = false;
     loop {
         if need_refresh {
             refresh_single_vif_signals(vif, vu, gif);
         }
-        struct CoreVifSink<'a> {
-            gif: &'a mut ps2_gif::Gif,
-            gs: &'a mut ps2_gs::Gs,
-            touched_gif: bool,
-            stop_for_vu_cmd: bool,
-        }
-        impl ps2_vif::VifDirectSink for CoreVifSink<'_> {
-            #[inline]
-            fn on_path2_words(&mut self, qwords: &[[u32; 4]], at: Cycle) -> usize {
-                if self.gif.is_paused() || self.gif.dir_gs_to_ee {
-                    return 0;
-                }
-                if !matches!(self.gif.arbiter.active(), None | Some(GifPath::Path2)) {
-                    self.gif.request_path(GifPath::Path2);
-                    return 0;
-                }
-                let accepted = self.gif.feed_path2_words(qwords, self.gs, at);
-                if accepted > 0 {
-                    self.touched_gif = true;
-                }
-                accepted
-            }
-
-            #[inline]
-            fn on_action(&mut self, action: ps2_vif::VifAction, _mask: u8, at: Cycle) -> bool {
-                match action {
-                    ps2_vif::VifAction::Path2Qword(words) => {
-                        if self.gif.is_paused() || self.gif.dir_gs_to_ee {
-                            return false;
-                        }
-                        if !matches!(self.gif.arbiter.active(), None | Some(GifPath::Path2)) {
-                            self.gif.request_path(GifPath::Path2);
-                            return false;
-                        }
-                        let _ = self.gif.feed_qword_fast(
-                            GifPath::Path2,
-                            words_to_qword(words),
-                            self.gs,
-                            at,
-                        );
-                        self.touched_gif = true;
-                        true
-                    }
-                    ps2_vif::VifAction::WriteVuCode { .. }
-                    | ps2_vif::VifAction::WriteVuData { .. } => true,
-                    ps2_vif::VifAction::StartVu { .. } | ps2_vif::VifAction::ContinueVu => {
-                        self.stop_for_vu_cmd = true;
-                        false
-                    }
-                    ps2_vif::VifAction::SetPath3Mask(masked) => {
-                        self.gif.set_vif_path3_mask(masked);
-                        self.touched_gif = true;
-                        true
-                    }
-                }
-            }
-        }
-        let mut sink = CoreVifSink { gif, gs, touched_gif: false, stop_for_vu_cmd: false };
+        let mut sink =
+            CoreVifSink { gif, gs, touched_gif: false, pending_vu: None, stop_for_vu_cmd: false };
         let code_written = vif.catch_up_direct_streaming(to, &mut vu.data, &mut vu.code, &mut sink);
         let touched_gif = sink.touched_gif;
+        let pending_vu = sink.pending_vu;
         let stop_for_vu_cmd = sink.stop_for_vu_cmd;
         if touched_gif {
             gif.finish_burst();
         }
         if code_written {
             vu.bump_code_gen();
+        }
+        if let Some(cmd) = pending_vu {
+            match cmd {
+                PendingVuCmd::Start { byte_addr, at } => {
+                    vu.catch_up(at);
+                    vu.signals.vif_itop = vif.itop as u16;
+                    vu.signals.vif_top = vif.top as u16;
+                    vu.start_micro(byte_addr);
+                }
+                PendingVuCmd::Continue { at } => {
+                    vu.catch_up(at);
+                    vu.signals.vif_itop = vif.itop as u16;
+                    vu.signals.vif_top = vif.top as u16;
+                    vu.continue_micro();
+                }
+            }
+            vif.signals.vu_running = vu.running;
         }
         if stop_for_vu_cmd {
             drain_vif_actions(vif, vu, gif, gs, vif.at);
@@ -2187,7 +2240,8 @@ impl BusView<'_> {
             }
             self.forward_iop_irqs();
             if self.iop_active {
-                self.deadline.earlier(self.iop.at.saturating_add(self.slice_cycles));
+                self.deadline
+                    .earlier(self.iop.at.saturating_add(effective_iop_slice(self.slice_cycles)));
             }
         }
     }
@@ -3543,7 +3597,7 @@ impl Machine {
         if self.iop_active {
             self.iop
                 .at
-                .saturating_add(self.slice_cycles)
+                .saturating_add(effective_iop_slice(self.slice_cycles))
                 .min(self.iop.next_event_with_dreq(|ch| self.iop_channel_dreq(ch)))
         } else {
             NEVER
@@ -3711,8 +3765,10 @@ impl Machine {
         mut external_peers: Option<&mut (dyn DmaPeers + 'a)>,
         on_iop_read: Option<&mut (dyn FnMut(u32, u8) + 'b)>,
     ) {
-        if force_all || self.frame_clock.next_event() <= now {
+        let mut fc_ev = self.frame_clock.next_event();
+        if force_all || fc_ev <= now {
             self.catch_up_frame_clock(now);
+            fc_ev = self.frame_clock.next_event();
         }
 
         // 3. EBUS: timers, DMAC, INTC
@@ -3720,7 +3776,8 @@ impl Machine {
             self.vu_jits.ensure_init();
         }
         let mut bus_ran = false;
-        if force_all || self.bus.next_event() <= now {
+        let bus_ev_before = self.bus.next_event();
+        if force_all || bus_ev_before <= now {
             bus_ran = true;
             if let Some(peers) = external_peers.as_deref_mut() {
                 self.bus.catch_up_with_peers(now, peers);
@@ -3749,8 +3806,10 @@ impl Machine {
         }
 
         // 4. VU: VU0 and VU1 (sliced when running in micro mode)
-        let vu0_due = force_all || self.vu0_next_event() <= now;
-        let vu1_due = force_all || self.vu1_next_event() <= now;
+        let vu0_ev_before = self.vu0_next_event();
+        let vu1_ev_before = self.vu1_next_event();
+        let vu0_due = force_all || vu0_ev_before <= now;
+        let vu1_due = force_all || vu1_ev_before <= now;
         if vu0_due || vu1_due {
             sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
         }
@@ -3776,15 +3835,18 @@ impl Machine {
                 self.vu1_micro_active = false;
             }
         }
+        let mut gfx_pipe_touched = bus_ran || vu0_due || vu1_due;
         if self.vus.vu1.xgkick.out_len > 0 {
             drain_vu1_path1(&mut self.vus.vu1, &mut self.gif, &mut self.gs, now);
             sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
-        } else if bus_ran || vu0_due || vu1_due {
+            gfx_pipe_touched = true;
+        } else if gfx_pipe_touched {
             sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
         }
 
         // 5. VIF: VIF0 and VIF1 (`catch_up_vif_to` refreshes each VIF's signals)
-        if force_all || self.vifs.vif0.actions_len > 0 || self.vifs.vif0.next_event() <= now {
+        let mut vif0_ev = self.vifs.vif0.next_event();
+        if force_all || self.vifs.vif0.actions_len > 0 || vif0_ev <= now {
             catch_up_vif_to(
                 &mut self.vifs.vif0,
                 &mut self.vus.vu0,
@@ -3795,8 +3857,11 @@ impl Machine {
             if self.vus.vu0.running {
                 self.vu0_micro_active = true;
             }
+            vif0_ev = self.vifs.vif0.next_event();
+            gfx_pipe_touched = true;
         }
-        if force_all || self.vifs.vif1.actions_len > 0 || self.vifs.vif1.next_event() <= now {
+        let mut vif1_ev = self.vifs.vif1.next_event();
+        if force_all || self.vifs.vif1.actions_len > 0 || vif1_ev <= now {
             catch_up_vif_to(
                 &mut self.vifs.vif1,
                 &mut self.vus.vu1,
@@ -3807,50 +3872,80 @@ impl Machine {
             if self.vus.vu1.running {
                 self.vu1_micro_active = true;
             }
+            vif1_ev = self.vifs.vif1.next_event();
+            gfx_pipe_touched = true;
         }
 
         // 6. GIF
-        if force_all || self.gif.next_event() <= now {
+        let mut gif_ev = self.gif.next_event();
+        if force_all || gif_ev <= now {
             self.gif.catch_up(now);
+            gif_ev = self.gif.next_event();
+            gfx_pipe_touched = true;
         }
         if self.gif.fifo_len > 0 || self.gif.dir_gs_to_ee {
             drain_gif_to_gs(&mut self.gif, &mut self.gs, now);
+            gif_ev = self.gif.next_event();
+            gfx_pipe_touched = true;
         }
 
         // 7. GS (CRT timing and VBlank IRQs)
-        if force_all || self.gs.next_event() <= now {
+        let mut gs_ev = self.gs.next_event();
+        let mut gs_ran = false;
+        if force_all || gs_ev <= now {
             self.gs.catch_up(now);
+            gs_ev = self.gs.next_event();
+            gs_ran = true;
         }
 
         // 8. IPU
-        if force_all || self.ipu.next_event() <= now {
+        let mut ipu_ev = self.ipu.next_event();
+        if force_all || ipu_ev <= now {
             self.ipu.catch_up(now);
+            ipu_ev = self.ipu.next_event();
         }
 
         // 9. SIF
-        if force_all || self.sif.next_event() <= now {
+        let mut sif_ev = self.sif.next_event();
+        if force_all || sif_ev <= now {
             self.sif.catch_up(now);
+            sif_ev = self.sif.next_event();
         }
 
         // 11..=13. SPU2, CDVD, SIO2 (catch up before IOP so IOP sees due IRQs)
-        if force_all || self.spu2.next_event() <= now {
+        let mut spu2_ev = self.spu2.next_event();
+        let mut iop_periph_ran = gs_ran;
+        if force_all || spu2_ev <= now {
             self.spu2.catch_up(now);
+            spu2_ev = self.spu2.next_event();
+            iop_periph_ran = true;
         }
-        if force_all || self.cdvd.next_event() <= now {
+        let mut cdvd_ev = self.cdvd.next_event();
+        if force_all || cdvd_ev <= now {
             self.cdvd.catch_up(now);
             fill_cdvd_sector(&mut self.cdvd, self.disc.as_ref());
+            cdvd_ev = self.cdvd.next_event();
+            iop_periph_ran = true;
         }
-        if force_all || self.sio2.next_event() <= now {
+        let mut sio2_ev = self.sio2.next_event();
+        if force_all || sio2_ev <= now {
             self.sio2.catch_up(now);
+            sio2_ev = self.sio2.next_event();
+            iop_periph_ran = true;
         }
 
-        self.iop.raised |= self.gs.take_iop_irqs()
-            | self.spu2.take_irqs().take()
-            | self.cdvd.take_irqs().take()
-            | self.sio2.take_irqs().take();
+        if iop_periph_ran {
+            self.iop.raised |= self.gs.take_iop_irqs()
+                | self.spu2.take_irqs().take()
+                | self.cdvd.take_irqs().take()
+                | self.sio2.take_irqs().take();
+        }
 
         // 10. IOP (sliced at 8:1 EE-to-IOP ratio, with SIF/CDVD/SPU2/SIO2/ROM attached)
-        if force_all || self.iop_next_event_cached() <= now {
+        let mut iop_ev = self.iop_next_event_cached();
+        let mut iop_ran = false;
+        if force_all || iop_ev <= now {
+            iop_ran = true;
             let mut periph = MachineIopPeripherals {
                 rom: &self.bus.rom,
                 sif: &mut self.sif,
@@ -3870,12 +3965,17 @@ impl Machine {
                 self.iop.catch_up_with(now, &mut periph);
             }
             self.iop_next_cache.valid = false;
+            // Forward any IOP IRQs raised during IOP peripheral accesses and
+            // refresh IOP-side peripheral deadlines.
+            self.iop.raised |= self.spu2.take_irqs().take()
+                | self.cdvd.take_irqs().take()
+                | self.sio2.take_irqs().take();
+            sif_ev = self.sif.next_event();
+            spu2_ev = self.spu2.next_event();
+            cdvd_ev = self.cdvd.next_event();
+            sio2_ev = self.sio2.next_event();
+            iop_ev = self.iop_next_event_cached();
         }
-
-        // Forward any IOP IRQs raised during IOP peripheral accesses.
-        self.iop.raised |= self.spu2.take_irqs().take()
-            | self.cdvd.take_irqs().take()
-            | self.sio2.take_irqs().take();
 
         // Forward all EE interrupt lines raised by GS/VU/VIF/IPU into EE INTC,
         // and wake any EE DMA channel whose peer just became ready.
@@ -3888,6 +3988,7 @@ impl Machine {
                 | self.ipu.take_irqs().take(),
         );
         let any_waiting = self.bus.any_dma_waiting();
+        let bus_touched = bus_ran || ee_lines.0 != 0 || any_waiting;
         if ee_lines.0 != 0 || any_waiting {
             if let Some(peers) = external_peers {
                 if ee_lines.0 != 0 {
@@ -3917,14 +4018,47 @@ impl Machine {
                     self.bus.poll_dma_peers(now, &mut internal);
                 }
             }
+            gfx_pipe_touched = true;
+            // `poll_dma_peers` may have caught up VIF/VU/GIF/IPU/SIF.
+            vif0_ev = self.vifs.vif0.next_event();
+            vif1_ev = self.vifs.vif1.next_event();
+            gif_ev = self.gif.next_event();
+            ipu_ev = self.ipu.next_event();
+            sif_ev = self.sif.next_event();
         }
 
         if self.gif.fifo_len > 0 || self.gif.dir_gs_to_ee {
             drain_gif_to_gs(&mut self.gif, &mut self.gs, now);
+            gif_ev = self.gif.next_event();
+            gfx_pipe_touched = true;
         }
-        sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+        if gfx_pipe_touched {
+            sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+        }
         self.sync_ee_signals();
-        self.refresh_deadline();
+
+        // Fused deadline refresh reusing already-computed event timestamps.
+        let bus_ev = if bus_touched { self.bus.next_event() } else { bus_ev_before };
+        let vu0_ev = if gfx_pipe_touched { self.vu0_next_event() } else { vu0_ev_before };
+        let vu1_ev = if gfx_pipe_touched { self.vu1_next_event() } else { vu1_ev_before };
+        if !iop_ran && (bus_touched || iop_periph_ran) {
+            iop_ev = self.iop_next_event_cached();
+        }
+        self.deadline.clear();
+        self.deadline.earlier(fc_ev);
+        self.deadline.earlier(bus_ev);
+        self.deadline.earlier(vu0_ev);
+        self.deadline.earlier(vu1_ev);
+        self.deadline.earlier(vif0_ev);
+        self.deadline.earlier(vif1_ev);
+        self.deadline.earlier(gif_ev);
+        self.deadline.earlier(gs_ev);
+        self.deadline.earlier(ipu_ev);
+        self.deadline.earlier(sif_ev);
+        self.deadline.earlier(iop_ev);
+        self.deadline.earlier(spu2_ev);
+        self.deadline.earlier(cdvd_ev);
+        self.deadline.earlier(sio2_ev);
     }
 
     /// Installs an already-allocated read-only 4 MB BIOS ROM image into the
@@ -8028,5 +8162,19 @@ mod tests {
         // Neutral gray Y=128, Cb=128, Cr=128 produces non-zero RGBA32 output across all 64 qwords.
         assert_ne!(&m.bus.ram[0x2000..0x2010], &[0u8; 16]);
         assert_ne!(&m.bus.ram[0x23F0..0x2400], &[0u8; 16]);
+    }
+
+    #[test]
+    fn default_iop_slice_is_decoupled_from_vu_slice_and_honors_explicit_overrides() {
+        let mut m = Machine::new(PowerOn::default(), false);
+        assert_eq!(m.slice_cycles, DEFAULT_PROCESSOR_SLICE);
+        assert_eq!(m.iop_next_event(), DEFAULT_IOP_SLICE);
+        // VU1 stays at tight `DEFAULT_PROCESSOR_SLICE` (4096) when active.
+        m.vu1_micro_active = true;
+        assert_eq!(m.vu1_next_event(), DEFAULT_PROCESSOR_SLICE);
+        // Explicit `set_slice_cycles` overrides both IOP and VU slices.
+        m.set_slice_cycles(512);
+        assert_eq!(m.iop_next_event(), 512);
+        assert_eq!(m.vu1_next_event(), 512);
     }
 }

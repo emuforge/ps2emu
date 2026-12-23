@@ -802,6 +802,22 @@ pub fn advance<P: DmaPeers + ?Sized>(
             active_mask |= 1 << (idx as u16);
         }
     }
+    advance_with_mask(dmac, channels, active_mask, ram, scratchpad, dirty_pages, from, to, peers)
+}
+
+/// Same as [`advance`] using the caller's pre-tracked `active_mask` (`CHCR.STR == 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn advance_with_mask<P: DmaPeers + ?Sized>(
+    dmac: &mut Dmac,
+    channels: &mut [Channel; 10],
+    mut active_mask: u16,
+    ram: &mut [u8],
+    scratchpad: &mut [u8],
+    dirty_pages: &mut crate::DmaDirtyPages,
+    from: Cycle,
+    to: Cycle,
+    peers: &mut P,
+) -> u16 {
     if to <= from || !dmac.enabled() || active_mask == 0 {
         return active_mask;
     }
@@ -980,13 +996,16 @@ fn step_tte<P: DmaPeers + ?Sized>(
     if ch == EeChannel::SprTo {
         write_spr_qword(scratchpad, channels[idx].sadr, u128::from(upper));
         channels[idx].sadr = channels[idx].sadr.wrapping_add(16) & SADR_MASK;
-    } else {
-        if peers.dreq(ch, now) != Some(true)
-            || peers.transfer_tag_upper(ch, upper, now) != Some(true)
-        {
+    } else if matches!(ch, EeChannel::Vif0 | EeChannel::Vif1) {
+        if peers.transfer_tag_upper(ch, upper, now) != Some(true) {
             channels[idx].waiting_dreq = true;
             return 0;
         }
+    } else if peers.dreq(ch, now) != Some(true)
+        || peers.transfer_tag_upper(ch, upper, now) != Some(true)
+    {
+        channels[idx].waiting_dreq = true;
+        return 0;
     }
 
     channels[idx].tte_pending = false;
@@ -1015,10 +1034,90 @@ fn step_data<P: DmaPeers + ?Sized>(
     peers: &mut P,
 ) -> u64 {
     let idx = ch as usize;
+    let limit = remaining.min(u64::from(channels[idx].qwc));
+
+    // Fast path for the overwhelmingly common external linear RAM `ToPeer`
+    // transfer (non-SPR, non-MFIFO, non-interleave): skip SQWC/RBSR/RBOR
+    // decoding and keep the hot `dmac::advance_with_mask` body compact in L1i.
+    if !is_interleave
+        && dir == Direction::ToPeer
+        && !matches!(ch, EeChannel::SprFrom | EeChannel::SprTo)
+        && !channels[idx].mfifo_packet
+    {
+        let max_batch: u64 = if ch == EeChannel::Vif0 { 8 } else { BATCH_QWORDS as u64 };
+        let batch = limit.min(max_batch) as usize;
+        let addr = channels[idx].madr;
+        let byte_len = batch * 16;
+        if batch > 0
+            && (addr & ADDR_SPR_BIT) == 0
+            && (addr as usize).checked_add(byte_len).is_some_and(|end| end <= ram.len())
+        {
+            let base = (addr as usize) & !0xF;
+            if let Some(m) = peers.transfer_bytes_to_peer(ch, &ram[base..base + byte_len], now) {
+                let moved = m.min(batch);
+                if moved == 0 {
+                    channels[idx].waiting_dreq = true;
+                    return 0;
+                }
+                let step_bytes = (moved as u32).wrapping_mul(16);
+                let st = &mut channels[idx];
+                st.madr = advance_addr(dmac, st.madr, step_bytes, false);
+                if st.tag_cnt {
+                    st.tadr = advance_addr(dmac, st.tadr, step_bytes, false);
+                }
+                st.qwc -= moved as u32;
+                if moved < batch {
+                    st.waiting_dreq = true;
+                }
+                if st.qwc == 0 && (!is_chain || st.tag_end) {
+                    let end_now = Domain::BUS.ee_at(bus_base + moved as u64);
+                    finish_channel(dmac, channels, ch, end_now, peers);
+                }
+                return moved as u64;
+            }
+        }
+    }
+
+    step_data_slow(
+        dmac,
+        channels,
+        ram,
+        scratchpad,
+        dirty_pages,
+        ch,
+        dir,
+        is_chain,
+        is_interleave,
+        limit,
+        bus_base,
+        now,
+        peers,
+    )
+}
+
+/// General `step_data` path for `FromPeer`, `SPR`, `MFIFO`, interleaved, or
+/// peers without raw-byte streaming. Kept out-of-line from `step_data` so the
+/// hot linear `ToPeer` path stays compact in L1i.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn step_data_slow<P: DmaPeers + ?Sized>(
+    dmac: &mut Dmac,
+    channels: &mut [Channel; 10],
+    ram: &mut [u8],
+    scratchpad: &mut [u8],
+    dirty_pages: &mut crate::DmaDirtyPages,
+    ch: EeChannel,
+    dir: Direction,
+    is_chain: bool,
+    is_interleave: bool,
+    mut limit: u64,
+    bus_base: u64,
+    now: Cycle,
+    peers: &mut P,
+) -> u64 {
+    let idx = ch as usize;
     let tqwc = ((dmac.sqwc >> 16) & 0xFF) as u8;
     let sqwc = dmac.sqwc & 0xFF;
-
-    let mut limit = remaining.min(u64::from(channels[idx].qwc));
     if is_interleave && tqwc > 0 {
         let burst_left = u64::from(tqwc.saturating_sub(channels[idx].interleave_transferred));
         limit = limit.min(burst_left.max(1));

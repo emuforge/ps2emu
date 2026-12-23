@@ -281,6 +281,8 @@ pub struct Bus {
     dma_runnable_cached: CachedBool,
     /// Cached bitmask of currently runnable DMA channels (bits `0..=9`).
     dma_runnable_mask: CachedU16,
+    /// Cached bitmask of channels currently active (`CHCR.STR == 1`).
+    dma_active_mask: CachedU16,
     /// Cached bitmask of active external DMA channels waiting on DREQ (`0..=7`).
     dma_waiting_mask: CachedU16,
     /// Cached flag: whether any currently runnable DMA channel writes to main RAM.
@@ -316,6 +318,7 @@ impl Default for Bus {
             kputchar_len: 0,
             dma_runnable_cached: CachedBool(false),
             dma_runnable_mask: CachedU16(0),
+            dma_active_mask: CachedU16(0),
             dma_waiting_mask: CachedU16(0),
             dma_ram_write_cached: CachedBool(false),
             dma_spr_cached: CachedBool(false),
@@ -349,6 +352,7 @@ state_struct!(
         kputchar_len,
         dma_runnable_cached,
         dma_runnable_mask,
+        dma_active_mask,
         dma_waiting_mask,
         dma_ram_write_cached,
         dma_spr_cached,
@@ -394,6 +398,7 @@ impl Bus {
         self.kputchar_len = 0;
         self.dma_runnable_cached = CachedBool(false);
         self.dma_runnable_mask = CachedU16(0);
+        self.dma_active_mask = CachedU16(0);
         self.dma_waiting_mask = CachedU16(0);
         self.dma_ram_write_cached = CachedBool(false);
         self.dma_spr_cached = CachedBool(false);
@@ -666,6 +671,7 @@ impl Bus {
     /// set in `active_mask`.
     #[inline]
     fn refresh_dma_runnable_cache_for_mask(&mut self, active_mask: u16) {
+        self.dma_active_mask = CachedU16(active_mask);
         if active_mask == 0 {
             self.dma_runnable_cached = CachedBool(false);
             self.dma_runnable_mask = CachedU16(0);
@@ -891,9 +897,10 @@ impl Bus {
                 self.timers[1].latch_hold();
             }
             if self.dma_runnable_cached.0 {
-                let remaining_active = dmac::advance(
+                let remaining_active = dmac::advance_with_mask(
                     &mut self.dmac,
                     &mut self.channels,
+                    self.dma_active_mask.0,
                     &mut self.ram,
                     &mut self.scratchpad,
                     &mut self.dma_dirty_pages,
