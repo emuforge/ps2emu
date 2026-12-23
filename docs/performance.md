@@ -130,9 +130,103 @@ Additional verified optimization rounds targeting real-time 60 fps 3D gameplay (
       `CDVDMAN` + `SIFMAN` transfer. Cut 250-frame Soulcalibur II cold boot average from
       `8.41 ms/frame` to `2.83 ms/frame` and kept Character Select disc-streaming frames under
       `1.35 ms/frame` CPU time.
+12. **Zero-copy DMAC/VIF1 streaming, monomorphized bus peers, and fast GIF PATH1 (`c9f5e85`;
+    `ps2-bus`, `ps2-vif`, `ps2-gif`, `ps2-core`):**
+    - Replaced `&mut dyn DmaPeers` dynamic dispatch with generic `P: DmaPeers + ?Sized`
+      monomorphization across `dmac::advance` and its helpers, and added `transfer_bytes_to_peer`
+      + `Vif::push_bytes_fast` to stream RAM/SPR slices directly into the VIF FIFO without
+      intermediate `Qword` copies.
+    - Added inline zero-action VIF command decoding (`NOP`, `STCYCL`, `OFFSET`, `BASE`, `ITOP`,
+      `STMOD`, `STMASK`, `STROW`, `STCOL`, and `UNPACK` headers), uniform-`STMASK` `bulk_unpack_direct`
+      fast paths, `catch_up_vif_to_presynced`, and specialized `GIF` PATH1 `PACKED` (`STQ`/`RGBAQ`/`XYZ2`/`XYZF2`)
+      and `A+D` loops.
+    - Preserves identical output because every inline command, uniform-mask guard (requiring
+      identical mask/COL across cycles), and PATH1 loop matches the scalar stepped paths
+      byte-for-byte (verified by differential unit tests in `ps2-vif`, `ps2-bus`, and `ps2-gif`).
+13. **O(1) VU FDIV drain, VU1 self-loop/VF pinning, and inline SSE2 COP1/COP2 (`309c797`;
+    `ps2-vu`, `ps2-vu-jit`, `ps2-ee`, `ps2-ee-jit`):**
+    - Added O(1) idle `FdivPipe` drain in `Vu::catch_up` and `VuJit::catch_up_inner` (cutting
+      VU0 JIT interpreter fallback cycles by 99.98%, from `6,161,931` to `1,024`), monomorphized
+      `catch_up_inner<const IS_VU1: bool, F>`, added VU1 self-loop back-edge chaining and
+      read-only FMAC VF pinning (`Xmm12..Xmm15`), and fixed a pre-existing EFLAGS clobber on
+      conditional branches targeting `tpc = 0`.
+    - Inlined scalar SSE2 COP1 arithmetic (`ADD.S`, `SUB.S`, `MUL.S`, `ADDA.S`, `SUBA.S`,
+      `MULA.S`, `MADD.S`, `MSUB.S`, `MADDA.S`, `MSUBA.S`, `CVT.W.S`, `CVT.S.W`, `MAX.S`, `MIN.S`)
+      with exact PS2 IEEE-deviation guards (exponent 255, large exponent delta, 2-adic Booth
+      carry, RTZ overflow, cancellation underflow) falling back to `jit_cop1_helper`, plus
+      `mac_to_status_lut` and inline COP2 `VMAX*`/`VMIN*`/`VITOF*`/`VWAITQ`.
+    - Preserves identical output because every guard falls back to the exact bit-level helper on
+      edge cases (verified across 7,406 COP1 edge-case checks and VU0/VU1 differential JIT tests).
+14. **Quadword-batched VU1 unpack, DMAC channel caching, and fast VIF tag/COP2 path (`f245ac5`;
+    `ps2-vif`, `ps2-bus`, `ps2-core`):**
+    - Switched `Vif::bulk_unpack_direct` to `as_chunks_mut::<16>()` with a bounds-check-free
+      `[[u8; 16]; 1024]` fast path for 16 KB VU1 memory, added quadword-batched `V4_16` (2x) and
+      `V4_8` (4x) loops, early-exited `catch_up_direct` on empty UNPACK FIFO, and added
+      `Vif::transfer_tag_upper_fast` for pre-synced callers.
+    - Preserved `cached_ch` in `dmac::advance` across data, TTE, and source-tag steps whenever
+      `ch != EeChannel::SprFrom` and `D_PCR` did not change (and on `wait_for_dreq` wakeup), and
+      narrowed VU1 `FBRST`/`start` checks in `BusView::exec_cop2` to `CTC2` registers 28 and 31.
+    - Preserves identical output because DMAC priority cannot change without `D_PCR` or MFIFO
+      wakeup, and all 16 KB VU1 unpack paths and `transfer_tag_upper_fast` are verified against
+      stepped `catch_up` / `transfer_tag_upper` in `ps2-vif` unit tests.
+15. **2-way static branch chaining, hoisted block guards, fast code bitmap, and inline `VFTOI`
+    (`ae601e9`; `ps2-ee-jit`, `ps2-vu-jit`, `ps2-vu`):**
+    - Added 2-way static direct branch chaining (`emit_chain_dispatch_pair`) in both EE and VU
+      JITs so taken and fallthrough paths use dedicated monomorphic jump slots, omitted debugger
+      stop-PC checks when inactive (`compiled_no_stop_pc`), hoisted per-block invariant
+      `CU1`/`CU2`/`COP0`/`KUSEG` guards, replaced memory-operand `bt` with register `bt` on the
+      32 MB RAM code-page bitmap, and inlined SSE2 `VFTOI0/4/12/15` with exact overflow guards.
+    - Preserves identical output because block-invariant guards only hoist across instructions
+      that cannot alter `COP0.Status` or TLB state, `compiled_no_stop_pc` flushes the code cache
+      on toggle, and `VFTOI` falls back to `jit_cop2_helper` on overflow or `exp == 0xFF`.
+16. **State-gen triangle fast path, CSM1 CLUT cache, column-chunk HWREG, and direct VRAM staging
+    (`57baf65`; `ps2-gs`, `ps2-gs-vk`):**
+    - Added `draw_state_gen` and `GsBackend::on_draw_tri_fast` in `ps2-gs` and `ps2-gs-vk` so
+      steady-state triangles validate draw state with two `u64` comparisons and push a single
+      36-`u32` triangle slice.
+    - Added compile-time CSM1 CLUT swizzle tables with per-page `clut_dirty_pages` skip caching,
+      rewrote `write_hwreg_qwords` around 64-byte GS column chunks (`Ct32`/`Ct16`/`Ct8`/`Ct4`),
+      and eliminated the intermediate CPU staging copy in `VulkanGsBackend::stage_vram_copy_run`
+      (writing dirty VRAM spans directly into the per-slot staging buffer with reusable scratch
+      vectors and 4-way unrolled 64-bit CLUT hashing).
+    - Preserves identical output because every draw-state register write bumps `draw_state_gen`,
+      every VRAM write invalidates affected CLUT pages, and differential unit tests plus
+      frame-by-frame Vulkan pixel comparisons confirm `max_diff = 0, nonzero_pixels = 0`.
+
+### Measured in-game 3D battle results (Vulkan)
+
+Measured on `2026-12-22` on Linux `x86_64` (AMD Ryzen 9 5950X, Intel Arc A750 Vulkan) using a
+180-frame in-game 3D battle savestate of Soulcalibur II (`SLUS_206.43`, 640x448 interlaced, up to
+93,330 vertices and 2,164 KB VRAM upload per frame) with:
+
+```sh
+perf stat -e cycles:u,instructions:u,cache-misses:u,branch-misses:u \
+  ./target/release/ps2emu-dev run <disc.iso> --bios --gpu vulkan \
+  --load-state <battle.state> --frames 180 --diag-last 6
+```
+
+| Commit / round | Avg ms/frame (fps) | Heavy `f=174` (`93K` verts) | Retired instructions | CPU cycles (IPC) | Branch misses | EE RAM hash |
+|---|---:|---:|---:|---:|---:|---|
+| `11dc211` (pre-Round 12 baseline) | `18.50 ms` (`54.1`) | `20.62 ms` (`rd=4.4 ms`) | `49.38B` | `17.52B` (`2.82`) | `63.90M` | `41edacbaddb9ee91` |
+| `c9f5e85` (+Round 12: VIF/DMAC/GIF) | `18.01 ms` (`55.5`) | `19.9 ms` | `46.58B` (`-5.7%`) | `17.00B` (`2.74`) | `60.84M` | `41edacbaddb9ee91` |
+| `f245ac5` (+Rounds 13 & 14: JIT R1 + VIF/DMAC R2) | `16.62 ms` (`60.2`) | `18.40 ms` (`rd=4.18 ms`) | `42.50B` (`-13.9%`) | `15.81B` (`2.69`) | `57.92M` | `41edacbaddb9ee91` |
+| `57baf65` (+Rounds 15 & 16: JIT R2 + GS/Vulkan) | **`14.94 ms` (`66.9`)** | **`16.62 ms` (`rd=4.02 ms`)** | **`39.00B` (`-21.0%`)** | **`14.21B` (`2.74`)** | **`52.78M` (`-17.4%`)** | **`41edacbaddb9ee91`** |
+
+- Without `--diag-last 6` framebuffer readback, `57baf65` averages **`14.79 ms/frame` (`67.6 fps`)**
+  over the 180-frame battle capture, with all six trailing diagnostic frames (`f=174..179`,
+  `34K..93K` vertices) completing under the `16.67 ms` 60 fps budget (`6.62 ms` to `16.62 ms`).
+- **Equivalence verification:** Every commit from `11dc211` through `57baf65` produces the exact
+  same final EE RAM hash (`41edacbaddb9ee91`), cycle count (`883,778,400`), EE PC (`0x00124424`),
+  vertex/upload counts, and pixel-identical Vulkan output (`max = 0, nz = 0` on `f=174..179`),
+  with unchanged savestate section layouts and passing crate unit/differential test suites.
+- **What these numbers do not show:** This table covers one 180-frame in-game 3D battle scene on
+  one Linux desktop CPU/GPU (`--gpu vulkan` headless runner). It does not measure full-game
+  playthroughs, window/swapchain presentation pacing, audio backend latency, software rasterizer
+  speed, or performance on other CPUs, GPUs, or operating systems.
 
 ## Next performance milestones
 
-- Further EE COP2/COP1 and VU1 register allocation improvements for heavier 3D titles.
+- Further EE COP2 bridge (`BusView::exec_cop2` / `jit_cop2_helper`) and VU1 register allocation
+  improvements for heavier 3D titles.
 - Optional SIMD or scanline batching in `ps2-gs` for full-screen sprite fills and PCRTC display
   readout while preserving exact 1x software rasterizer output.
