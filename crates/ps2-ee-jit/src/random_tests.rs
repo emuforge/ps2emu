@@ -16,7 +16,7 @@ const RAM_LEN: usize = 32 << 20;
 const CODE: u32 = 0x0010_0000;
 const DATA: u32 = 0x0020_0000;
 const PROGRAM_LEN: usize = 96;
-/// Registers that hold addresses, which other instructions leave alone.
+/// Registers that hold addresses. Programs only move them by small steps.
 const BASES: [u32; 6] = [16, 17, 18, 19, 20, 21];
 
 pub struct Bus {
@@ -308,6 +308,15 @@ fn program(r: &mut Rng, base: u32) -> Vec<u32> {
             words.push(branch(r, words.len(), base));
         }
         words.push(plain(r));
+        if r.below(16) == 0 {
+            let at = r.pick(&BASES);
+            words.push(i_type(
+                op::ADDIU,
+                at,
+                at,
+                r.pick(&[4, 16, 64, -16i32 as u32, -64i32 as u32]),
+            ));
+        }
     }
     words.truncate(PROGRAM_LEN - 2);
     words.push((u32::from(op::J) << 26) | ((base & 0x0FFF_FFFF) >> 2));
@@ -362,7 +371,9 @@ fn random_programs_match_the_interpreter() {
     let skip = [0x401A_7000, 0x275A_0004, 0x409A_7000, 0x4200_0018, 0];
     let (mut bus_i, mut bus_j) = (Bus::new(), Bus::new());
     let first = setting("PS2_EE_RANDOM_SEED", 1);
-    for seed in first..first + setting("PS2_EE_RANDOM_PROGRAMS", 400) {
+    let programs = setting("PS2_EE_RANDOM_PROGRAMS", 400);
+    let (mut compiled, mut refused) = (0, 0);
+    for seed in first..first + programs {
         let r = &mut Rng(seed);
         let mode = r.below(4);
         let kernel_code = mode == 1 || r.below(2) == 0;
@@ -378,6 +389,7 @@ fn random_programs_match_the_interpreter() {
             bus.ram[DATA as usize..DATA as usize + 0x1000].copy_from_slice(&data);
             bus.ram[CODE as usize + 0x200..CODE as usize + 0x1000].copy_from_slice(&data[0x200..]);
             bus.scratchpad[..0x1000].copy_from_slice(&data);
+            bus.ram[RAM_LEN - 0x1000..].copy_from_slice(&data);
         }
 
         let mut i = Ee::new();
@@ -417,6 +429,15 @@ fn random_programs_match_the_interpreter() {
         for (n, at) in BASES.into_iter().zip(bases) {
             i.gpr[n as usize] = Reg128::from_u64(at as i32 as i64 as u64);
         }
+        // The first and last bytes of RAM, an odd word, and a register that is no address as
+        // a whole.
+        if r.below(3) == 0 {
+            let end = RAM_LEN as u64 - 0x40;
+            let odd = u64::from(DATA + 0x404);
+            let kseg0 = 0xFFFF_FFFF_8000_0000;
+            let edges = [0x40, end, odd, kseg0 | 0x40, kseg0 | end, kseg0 | odd, 1 << 32 | odd];
+            i.gpr[r.pick(&BASES) as usize] = Reg128::from_u64(r.pick(&edges));
+        }
         i.gpr[31] = Reg128::from_u64(base as i32 as i64 as u64);
         i.pc = base;
         i.next_pc = base + 4;
@@ -431,11 +452,15 @@ fn random_programs_match_the_interpreter() {
             jit.run_slice(&mut j, stop, u32::MAX, u32::MAX, &mut bus_j, |_, _| stop);
             let what = format!("seed {seed}, mode {mode}, cycle {stop}");
             compare(&j, &i, &what);
-            for at in [CODE as usize, DATA as usize] {
+            for at in [0, CODE as usize, DATA as usize, RAM_LEN - 0x1000] {
                 assert!(bus_j.ram[at..at + 0x1000] == bus_i.ram[at..at + 0x1000], "RAM: {what}");
             }
             assert!(bus_j.scratchpad == bus_i.scratchpad, "scratchpad: {what}");
         }
-        assert!(jit.stats().entries > 0, "nothing was compiled: seed {seed}");
+        compiled += u64::from(jit.stats().entries > 0);
+        refused += jit.stats().groups_refused;
     }
+    // A program can fault at once and never come back.
+    assert!(compiled * 10 >= programs * 9, "{compiled} of {programs} programs were compiled");
+    assert!(programs < 100 || refused > 0, "no group was refused");
 }
