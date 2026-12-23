@@ -26,10 +26,15 @@ use super::{
 
 /// EE cycles between two batches while there is work.
 const EPOCH: Cycle = 8192;
-/// How many batches the worker may be behind.
+/// How many batches the worker may be behind what the EE asks about, or can be
+/// interrupted by.
 const LAG: usize = 4;
+/// How many it may be behind while the EE neither asks nor can be interrupted.
+const FAR_LAG: usize = 64;
 /// Quadwords that may wait in front of VIF1, and of PATH3, before the DMAC stalls.
-const CREDIT: u64 = 4096;
+const CREDIT: u64 = 65536;
+/// Two reads of `CSR` within so many cycles wait for something in it.
+const POLL: Cycle = 4096;
 /// The longest run of quadwords merged into one item.
 const MERGE: u32 = 64;
 /// How far VU1 may be behind VIF1 while neither waits for the other.
@@ -676,6 +681,9 @@ pub(crate) struct Link {
     batch: Batch,
     spare: Vec<Batch>,
     in_flight: usize,
+    /// Batches in a row that had nothing in them.
+    quiet: usize,
+    last_csr_read: Cycle,
     /// When the next batch goes out.
     pub(crate) next: Cycle,
     vif_added: u64,
@@ -872,26 +880,53 @@ impl Link {
         }
     }
 
-    /// Sends what has gathered, and takes the answer that is due at `now`.
+    /// Sends what has gathered, and takes the answers that are due at `now`.
+    /// `watched` says whether VIF1 or the GS can interrupt the EE.
     pub(crate) fn tick(
         &mut self,
         now: Cycle,
+        watched: bool,
         vif: &mut ps2_vif::Vif,
         vu: &mut ps2_vu::Vu,
         gs: &mut ps2_gs::Gs,
     ) {
-        let has_work = self.busy
-            || !self.batch.vif.items.is_empty()
-            || !self.batch.gif.items.is_empty()
-            || !self.batch.ops.is_empty();
-        if has_work {
-            self.submit(now, None);
+        let lag = if watched { LAG } else { FAR_LAG };
+        if self.batch.vif.items.is_empty()
+            && self.batch.gif.items.is_empty()
+            && self.batch.ops.is_empty()
+        {
+            self.quiet += 1;
+        } else {
+            self.quiet = 0;
         }
-        if self.in_flight > LAG || (!has_work && self.in_flight > 0) {
+        self.submit(now, None);
+        while self.in_flight > lag {
             let _ = self.receive(gs);
         }
-        self.next = if self.busy || self.outstanding() { now + EPOCH } else { NEVER };
+        self.next = now + EPOCH;
+        // The answers to all that had work in them are here, and nothing goes on.
+        if self.quiet > lag && !self.busy {
+            while self.in_flight > 0 {
+                let _ = self.receive(gs);
+            }
+            self.next = NEVER;
+        }
         self.raise(vif, vu);
+    }
+
+    /// Settles when the EE polls `CSR`. One read, as for the field, does not.
+    pub(crate) fn csr_read(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) {
+        if now.saturating_sub(self.last_csr_read) < POLL {
+            self.settle(gs);
+        }
+        self.last_csr_read = now;
+    }
+
+    /// Takes all answers but the newest [`LAG`], for an access that looks at them.
+    fn settle(&mut self, gs: &mut ps2_gs::Gs) {
+        while self.in_flight > LAG {
+            let _ = self.receive(gs);
+        }
     }
 
     /// Hands interrupt lines to the stand-ins, where the core collects them.
@@ -1043,6 +1078,7 @@ impl Link {
         if self.dirty > 0 {
             return self.join(now, Some(Ask::VuRunning), gs).vu_running;
         }
+        self.settle(gs);
         self.stats.polls += 1;
         self.vu_running || self.outstanding()
     }
@@ -1054,6 +1090,7 @@ impl Link {
         gs: &mut ps2_gs::Gs,
     ) -> [u8; N] {
         let mut out = [0u8; N];
+        self.settle(gs);
         if self.dirty == 0
             && let Some((Region::Io, off)) = map::decode(phys)
         {

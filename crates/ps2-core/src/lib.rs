@@ -34,7 +34,7 @@ use ps2_types::bus::{Cost, Device, EeBus};
 use ps2_types::cop2::{Cop2, Cop2Outcome};
 use ps2_types::dma::{Direction, DmaPeer, EeChannel, IopChannel, IopDmaPeer, Qword};
 use ps2_types::gif::{GifPath, GsInput};
-use ps2_types::irq::Lines;
+use ps2_types::irq::{EeIrq, Lines};
 use ps2_types::map::{self, IoBlock, Region};
 pub use ps2_types::sched::Deadline;
 use ps2_types::sched::{NEVER, Timed};
@@ -133,6 +133,9 @@ const fn effective_iop_slice(slice_cycles: Cycle) -> Cycle {
 /// Extra bus cost returned for regions routed by the core when the target part
 /// has not yet defined its own timing cost (not known; waits on timing tests).
 const CORE_ACCESS_COST: Cost = 0;
+
+/// `IMR`'s masks of SIGNAL and FINISH.
+const GS_EVENT_MASKS: u64 = ps2_gs::IMR_SIGMSK | ps2_gs::IMR_FINISHMSK;
 
 /// Every section of a savestate, in the order in which they are saved and
 /// caught up at a deadline (`docs/architecture.md`, `docs/savestates.md`).
@@ -2603,6 +2606,13 @@ impl BusView<'_> {
         if self.is_away(region, offset) {
             return (self.read_away::<N>(phys, now), CORE_ACCESS_COST);
         }
+        if region == Region::GsPrivileged
+            && offset == ps2_gs::Privileged::Csr.offset()
+            && let Some(link) = self.link.as_deref_mut()
+        {
+            link.csr_read(now, self.gs);
+            link.raise(&mut self.vifs.vif1, &mut self.vus.vu1);
+        }
         match region {
             Region::Ram => {
                 if let Some(peers) = self.peers.as_deref_mut() {
@@ -4112,7 +4122,11 @@ impl Machine {
         }
 
         if self.gfx.next <= now {
-            self.gfx.tick(now, &mut self.vifs.vif1, &mut self.vus.vu1, &mut self.gs);
+            let gs_unmasked =
+                !self.gs.privileged_reg(ps2_gs::Privileged::Imr) & GS_EVENT_MASKS != 0;
+            let watched = (gs_unmasked && self.bus.intc_mask & (1 << EeIrq::Gs as u32) != 0)
+                || self.bus.intc_mask & (1 << EeIrq::Vif1 as u32) != 0;
+            self.gfx.tick(now, watched, &mut self.vifs.vif1, &mut self.vus.vu1, &mut self.gs);
         }
 
         // 3. EBUS: timers, DMAC, INTC
