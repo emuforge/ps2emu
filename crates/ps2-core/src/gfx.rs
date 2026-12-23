@@ -1612,9 +1612,11 @@ mod tests {
     /// A machine's link in the middle of a transfer from the GS to the EE.
     fn a_readback(format: u64, width: u64, height: u64) -> (Link, ps2_gs::Gs) {
         let mut link = Link { mode: GfxMode::Inline, ..Link::new() };
-        let mut pipe = Pipe::default();
-        pipe.vif = ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1);
-        pipe.vu = ps2_vu::Vu::new(ps2_vu::Unit::Vu1);
+        let mut pipe = Pipe {
+            vif: ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1),
+            vu: ps2_vu::Vu::new(ps2_vu::Unit::Vu1),
+            ..Pipe::default()
+        };
         let mut seed = 1u32;
         for byte in pipe.gs.gs.vram.iter_mut() {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

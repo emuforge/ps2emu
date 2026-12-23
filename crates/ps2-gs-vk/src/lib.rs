@@ -2786,7 +2786,8 @@ mod tests {
             gs.backend_mut().unwrap().as_any_mut().downcast_mut().unwrap()
         }
         // What happens between two fields, and in how many the host gets a picture.
-        let between: [(&str, fn(&mut Gs)); 4] = [
+        type Event = (&'static str, fn(&mut Gs));
+        let between: [Event; 4] = [
             ("a readback of VRAM", |gs| {
                 draw_flat_sprites(gs, Psm::Ct32, Psm::Z24, &[([0, 0, 8, 8], 0, 1)]);
                 gs.write_reg(reg::BITBLTBUF, 10 << 16, 0);
