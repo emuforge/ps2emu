@@ -6074,10 +6074,18 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
 
-    // Only `CFC2` and `CTC2` reach other parts than VU0.
-    let control = matches!((raw_word >> 21) & 0x1F, 0x02 | 0x06);
     let before = bus.jit_signal_state();
     ctx.stall_delta = 0;
+    // VCALLMS
+    if raw_word >> 25 == 0x25 && raw_word & 0x3F == 0x38 {
+        let addr = (((raw_word >> 6) & 0x7FFF) as u16).wrapping_mul(8);
+        if bus.vu0_call(addr, now) {
+            ctx.follow_vu0(bus, before.1);
+            return 0;
+        }
+    }
+    // Only `CFC2` and `CTC2` reach other parts than VU0.
+    let control = matches!((raw_word >> 21) & 0x1F, 0x02 | 0x06);
     let rt_idx = Word(raw_word).rt();
     let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
 

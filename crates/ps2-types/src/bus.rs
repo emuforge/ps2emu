@@ -238,6 +238,13 @@ pub trait EeBus: Device {
         VU0_RUNS
     }
 
+    /// Executes `VCALLMS` at byte address `addr` when nothing has to end first, and
+    /// otherwise does nothing and returns `false`.
+    #[inline]
+    fn vu0_call(&mut self, _addr: u16, _now: Cycle) -> bool {
+        false
+    }
+
     /// Snapshot of `(irq_and_cpcond0_bits, deadline_cycle)` used by zero-exit
     /// JIT MMIO helpers to detect whether an I/O access changed `INT0`, `INT1`,
     /// `CPCOND0`, or tightened the machine deadline.
