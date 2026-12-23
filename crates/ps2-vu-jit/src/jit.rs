@@ -3382,7 +3382,31 @@ fn emit_sanitize_f32_gpr(a: &mut Asm, reg: Reg, scratch: Reg) {
 /// Matches `ps2_vu::float::{ps2_max, ps2_min}` bit-for-bit across all 2^32 patterns,
 /// including PS2 finite `0x7FFF_FFFF`/`0xFFFF_FFFF`, denormals, and `-0.0`/`+0.0` ties.
 /// Clobbers `Xmm1..Xmm7`.
+///
+/// `VU_MXCSR` has DAZ, so `maxps` and `minps` take denormals as signed zeros, and of two
+/// equal operands they give the second one. Only the numbers that are NaNs to them need
+/// the integer path.
 fn emit_ps2_minmax(a: &mut Asm, is_min: bool) {
+    let (fast, done) = (a.new_label(), a.new_label());
+    a.movaps_xx(Xmm::Xmm2, Xmm::Xmm0);
+    a.cmpunordps_xx(Xmm::Xmm2, Xmm::Xmm1);
+    a.movmskps_rx(Reg::Rax, Xmm::Xmm2);
+    a.test_rr32(Reg::Rax, Reg::Rax);
+    a.jcc(Cc::E, fast);
+    emit_ps2_minmax_integer(a, is_min);
+    a.jmp(done);
+    a.bind(fast);
+    if is_min {
+        a.minps_xx(Xmm::Xmm1, Xmm::Xmm0);
+    } else {
+        a.maxps_xx(Xmm::Xmm1, Xmm::Xmm0);
+    }
+    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm1);
+    a.bind(done);
+}
+
+/// [`emit_ps2_minmax`] for every number, with integer comparisons.
+fn emit_ps2_minmax_integer(a: &mut Asm, is_min: bool) {
     a.pxor_xx(Xmm::Xmm6, Xmm::Xmm6);
     a.movups_xm(Xmm::Xmm7, Reg::Rbp, OFF_EXP_MASK);
     a.movups_xm(Xmm::Xmm5, Reg::Rbp, OFF_ABS_MASK);
@@ -5245,6 +5269,40 @@ mod tests {
         assert_eq!(vu_j.clip_flags, vu_i.clip_flags, "final CLIP flags mismatch");
         // Verify vf01's 0x7FFF_FFFF/0xFFFF_FFFF/0x7F80_0000 actually triggered +X, -Y, +Z clip bits!
         assert_eq!(vu_j.vi[4] & 0x3F, 0b01_10_01, "PS2 finite max bits must clip");
+    }
+
+    #[test]
+    fn max_and_mini_match_the_interpreter_for_all_kinds_of_numbers() {
+        let mut kinds = vec![0u32, 1, 0x007F_FFFF, 0x0080_0000, 0x3F80_0000, 0x3F80_0001];
+        kinds.extend([0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FC0_0000, 0x7FFF_FFFF]);
+        kinds.extend(kinds.clone().iter().map(|k| k | 0x8000_0000));
+        // One lane at a time has the pair, so that each kind meets each path.
+        let mut vu = Vu::new(Unit::Vu1);
+        let word = |funct: u32, fd: u32| 0xF << 21 | 2 << 16 | 1 << 11 | fd << 6 | funct;
+        let nop = enc_u_nop(UpperCtrl::default());
+        let end = enc_u_nop(UpperCtrl { e: true, ..Default::default() });
+        for (i, upper) in [word(0x2B, 3), word(0x2F, 4), end, nop].into_iter().enumerate() {
+            vu.write_micro_pair(i, upper, 0x8000_033C);
+        }
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        for &x in &kinds {
+            for &y in &kinds {
+                for others in [f(1.5), 0x7FFF_FFFE] {
+                    vu.vf[1] = [others, x, f(-2.0), y];
+                    vu.vf[2] = [f(1.0), y, others, x];
+                    vu.start_micro(0);
+                    let to = vu.at + 40;
+                    jit.catch_up(&mut vu, to);
+                    assert!(!vu.running);
+                    for i in 0..4 {
+                        let (a, b) = (vu.vf[1][i], vu.vf[2][i]);
+                        let want = (ps2_vu::float::ps2_max(a, b), ps2_vu::float::ps2_min(a, b));
+                        assert_eq!((vu.vf[3][i], vu.vf[4][i]), want, "{a:08x} {b:08x}");
+                    }
+                }
+            }
+        }
+        assert!(jit.stats().blocks_compiled > 0);
     }
 
     #[test]
