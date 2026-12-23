@@ -1632,6 +1632,77 @@ impl Cop2 for Vu {
                         self.start_micro(byte_addr);
                         return Cop2Outcome::Completed;
                     }
+                    if func >= 0x3C {
+                        let op2 = (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2);
+                        match op2 {
+                            0x1F => {
+                                // VCLIP: immediate CLIP flags update (zero snap_acc/decode_cop2)
+                                if self.running {
+                                    return Cop2Outcome::Stalled;
+                                }
+                                let bits = clip_flags(self.vf_val(rd), self.vf_val(rt)[3]) as u8;
+                                self.clip_flags =
+                                    ((self.clip_flags << 6) | u32::from(bits)) & 0xFF_FFFF;
+                                return Cop2Outcome::Completed;
+                            }
+                            0x38 => {
+                                // VDIV
+                                if self.running || self.fdiv.busy {
+                                    return Cop2Outcome::Stalled;
+                                }
+                                let fsf = ((word >> 21) & 3) as usize;
+                                let ftf = ((word >> 23) & 3) as usize;
+                                let (res, fl) = ps2_div(self.vf_val(rd)[fsf], self.vf_val(rt)[ftf]);
+                                self.fdiv.start(
+                                    FdivPipe::DIV_SQRT_LATENCY,
+                                    res,
+                                    fl.invalid,
+                                    fl.div_zero,
+                                );
+                                return Cop2Outcome::Completed;
+                            }
+                            0x39 => {
+                                // VSQRT
+                                if self.running || self.fdiv.busy {
+                                    return Cop2Outcome::Stalled;
+                                }
+                                let ftf = ((word >> 23) & 3) as usize;
+                                let (res, fl) = ps2_sqrt(self.vf_val(rt)[ftf]);
+                                self.fdiv.start(
+                                    FdivPipe::DIV_SQRT_LATENCY,
+                                    res,
+                                    fl.invalid,
+                                    fl.div_zero,
+                                );
+                                return Cop2Outcome::Completed;
+                            }
+                            0x3A => {
+                                // VRSQRT
+                                if self.running || self.fdiv.busy {
+                                    return Cop2Outcome::Stalled;
+                                }
+                                let fsf = ((word >> 21) & 3) as usize;
+                                let ftf = ((word >> 23) & 3) as usize;
+                                let (res, fl) =
+                                    ps2_rsqrt(self.vf_val(rd)[fsf], self.vf_val(rt)[ftf]);
+                                self.fdiv.start(
+                                    FdivPipe::RSQRT_LATENCY,
+                                    res,
+                                    fl.invalid,
+                                    fl.div_zero,
+                                );
+                                return Cop2Outcome::Completed;
+                            }
+                            0x3B => {
+                                // VWAITQ
+                                if self.running || self.fdiv.busy {
+                                    return Cop2Outcome::Stalled;
+                                }
+                                return Cop2Outcome::Completed;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 _ => {}
             }

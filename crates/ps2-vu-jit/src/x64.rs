@@ -130,6 +130,12 @@ impl Asm {
         self.labels[label.0] = Some(self.buf.len());
     }
 
+    #[inline]
+    #[must_use]
+    pub fn label_offset(&self, label: Label) -> usize {
+        self.labels[label.0].expect("vu-jit x64 label must be bound before querying offset")
+    }
+
     pub fn finish(&mut self) -> &[u8] {
         for f in &self.fixups {
             let target = self.labels[f.label.0].expect("unbound vu-jit x64 label");
@@ -231,6 +237,14 @@ impl Asm {
         let offset = self.buf.len();
         self.emit32(0);
         self.fixups.push(Fixup { offset, label });
+    }
+
+    /// Emits a 5-byte `jmp rel32` initially targeting `fallback` and returns the
+    /// byte offset of the `0xE9` opcode for later direct block-link patching.
+    pub fn jmp_patchable(&mut self, fallback: Label) -> usize {
+        let site = self.buf.len();
+        self.jmp(fallback);
+        site
     }
 
     pub fn jcc(&mut self, cc: Cc, label: Label) {

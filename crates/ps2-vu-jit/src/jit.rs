@@ -58,13 +58,12 @@ struct VuJitContext {
     ftoi4_scale: [u32; 4],
     ftoi12_scale: [u32; 4],
     ftoi15_scale: [u32; 4],
-    /// VU accumulator `ACC` (`{x, y, z, w}`).
-    acc: [u32; 4],
     /// Pre-upper snapshot of a single VF register when lower reads upper's dest VF.
     snap_vf: [u32; 4],
     vf_ptr: *mut [u32; 4],
     vi_ptr: *mut u16,
     data_ptr: *mut u8,
+    acc_ptr: *mut [u32; 4],
     dispatch_ptr: *const *const u8,
     exit_trampoline: *const u8,
     cycles: u64,
@@ -99,11 +98,11 @@ const OFF_ITOF15_SCALE: i32 = offset_of!(VuJitContext, itof15_scale) as i32;
 const OFF_FTOI4_SCALE: i32 = offset_of!(VuJitContext, ftoi4_scale) as i32;
 const OFF_FTOI12_SCALE: i32 = offset_of!(VuJitContext, ftoi12_scale) as i32;
 const OFF_FTOI15_SCALE: i32 = offset_of!(VuJitContext, ftoi15_scale) as i32;
-const OFF_ACC: i32 = offset_of!(VuJitContext, acc) as i32;
 const OFF_SNAP_VF: i32 = offset_of!(VuJitContext, snap_vf) as i32;
 const OFF_VF_PTR: i32 = offset_of!(VuJitContext, vf_ptr) as i32;
 const OFF_VI_PTR: i32 = offset_of!(VuJitContext, vi_ptr) as i32;
 const OFF_DATA_PTR: i32 = offset_of!(VuJitContext, data_ptr) as i32;
+const OFF_ACC_PTR: i32 = offset_of!(VuJitContext, acc_ptr) as i32;
 const OFF_DISPATCH_PTR: i32 = offset_of!(VuJitContext, dispatch_ptr) as i32;
 const OFF_EXIT_TRAMPOLINE: i32 = offset_of!(VuJitContext, exit_trampoline) as i32;
 const OFF_CYCLES: i32 = offset_of!(VuJitContext, cycles) as i32;
@@ -127,6 +126,24 @@ const OFF_INTERLOCK_RELEASED: i32 = offset_of!(VuJitContext, interlock_released)
 
 type EnterFn = unsafe extern "C" fn(*mut VuJitContext, *const u8);
 
+#[derive(Clone, Copy)]
+struct VuLinkSite {
+    site: *const u8,
+}
+
+#[derive(Clone, Copy)]
+struct VuPendingLink {
+    site_off: usize,
+    target_tpc: u16,
+}
+
+#[inline]
+fn make_jmp_rel32(site: *const u8, target: *const u8) -> [u8; 5] {
+    let rel = (target as isize).wrapping_sub((site as isize).wrapping_add(5)) as i32;
+    let b = rel.to_le_bytes();
+    [0xE9, b[0], b[1], b[2], b[3]]
+}
+
 /// Native x86_64/SSE2 dynamic recompiler for one PlayStation 2 Vector Unit.
 pub struct VuJit {
     unit: Unit,
@@ -138,6 +155,7 @@ pub struct VuJit {
     exit_uncompiled_trampoline: *const u8,
     exit_interp_trampoline: *const u8,
     dispatch: Vec<*const u8>,
+    incoming_links: Vec<Vec<VuLinkSite>>,
     ctx: Box<VuJitContext>,
     asm: Asm,
     cached_code_gen: u64,
@@ -193,6 +211,7 @@ impl VuJit {
             emit_trampolines(&mut code, &mut asm)?;
 
         let dispatch = vec![exit_uncompiled_trampoline; slots];
+        let incoming_links = vec![Vec::new(); slots];
         let mut ctx = Box::new(VuJitContext {
             lane_masks: build_lane_masks(),
             abs_mask: [0x7FFF_FFFF; 4],
@@ -206,11 +225,11 @@ impl VuJit {
             ftoi4_scale: [f32::to_bits(16.0); 4],
             ftoi12_scale: [f32::to_bits(4096.0); 4],
             ftoi15_scale: [f32::to_bits(32768.0); 4],
-            acc: [0; 4],
             snap_vf: [0; 4],
             vf_ptr: core::ptr::null_mut(),
             vi_ptr: core::ptr::null_mut(),
             data_ptr: core::ptr::null_mut(),
+            acc_ptr: core::ptr::null_mut(),
             dispatch_ptr: dispatch.as_ptr(),
             exit_trampoline,
             cycles: 0,
@@ -244,6 +263,7 @@ impl VuJit {
             exit_uncompiled_trampoline,
             exit_interp_trampoline,
             dispatch,
+            incoming_links,
             ctx,
             asm,
             cached_code_gen: u64::MAX,
@@ -269,6 +289,9 @@ impl VuJit {
         self.exit_interp_trampoline = exit_interp_trampoline;
         self.ctx.exit_trampoline = exit_trampoline;
         self.dispatch.fill(exit_uncompiled_trampoline);
+        for links in &mut self.incoming_links {
+            links.clear();
+        }
         self.stats.flushes += 1;
     }
 
@@ -430,24 +453,10 @@ impl VuJit {
             }
             return;
         }
-        if self.cached_code_gen != vu.code_gen.0 {
-            if self.cached_code_gen != u64::MAX {
-                self.invalidate_all();
-            }
-            self.cached_code_gen = vu.code_gen.0;
-        }
-
-        // Ensure vf00 and vi00 invariants and hoist slice-invariant pointers/limit
-        // once before entering the execution loop.
-        vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
-        vu.vi[0] = 0;
-        {
-            let ctx = &mut *self.ctx;
-            ctx.vf_ptr = vu.vf.as_mut_ptr();
-            ctx.vi_ptr = vu.vi.as_mut_ptr();
-            ctx.data_ptr = vu.data.as_mut_ptr();
-            ctx.limit = to;
-        }
+        // Defer `vf[0]/vi[0]` invariant enforcement, `code_gen` check, and
+        // `JitContext` pointer setup until the first JIT entry so idle or
+        // non-running catch-ups avoid touching `self.ctx` entirely.
+        let mut ctx_ptrs_ready = false;
 
         while vu.at < to {
             match stop_mode {
@@ -593,6 +602,24 @@ impl VuJit {
                 continue;
             }
 
+            if !ctx_ptrs_ready {
+                if self.cached_code_gen != vu.code_gen.0 {
+                    if self.cached_code_gen != u64::MAX {
+                        self.invalidate_all();
+                    }
+                    self.cached_code_gen = vu.code_gen.0;
+                }
+                vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
+                vu.vi[0] = 0;
+                let ctx = &mut *self.ctx;
+                ctx.vf_ptr = vu.vf.as_mut_ptr();
+                ctx.vi_ptr = vu.vi.as_mut_ptr();
+                ctx.data_ptr = vu.data.as_mut_ptr();
+                ctx.acc_ptr = &raw mut vu.acc;
+                ctx.limit = to;
+                ctx_ptrs_ready = true;
+            }
+
             let tpc = (vu.tpc & self.code_mask) as usize;
             let slot = tpc >> 3;
             let mut ptr = self.dispatch[slot];
@@ -633,7 +660,6 @@ impl VuJit {
 
             {
                 let ctx = &mut *self.ctx;
-                ctx.acc = vu.acc;
                 ctx.cycles = start_at;
                 ctx.fdiv_ready_at = fdiv_ready_at;
 
@@ -678,159 +704,233 @@ impl VuJit {
                 ctx.interlock_released = u8::from(vu.interlock_released);
             }
 
-            self.stats.entries += 1;
-            let ctx_ptr: *mut VuJitContext = &mut *self.ctx;
-            // SAFETY: `enter_fn` and `ptr` are valid x86_64/SSE2 machine code in
-            // `self.code`, and all pointers inside `ctx_ptr` remain uniquely
-            // borrowed and valid until `enter_fn` returns synchronously.
-            unsafe {
-                (self.enter_fn)(ctx_ptr, ptr);
-            }
-
-            let end_at = self.ctx.cycles;
-            let delta = end_at.saturating_sub(start_at);
-            vu.at = end_at;
-            vu.tpc = (self.ctx.tpc as u16) & self.code_mask;
-            vu.acc = self.ctx.acc;
-            vu.q = self.ctx.q;
-            vu.i = self.ctx.i_reg;
-            vu.clip_flags = self.ctx.clip_flags & 0x00FF_FFFF;
-            vu.interlock_released = self.ctx.interlock_released != 0;
-            vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
-            vu.vi[0] = 0;
-            if self.ctx.branch_pending != 0 {
-                vu.branch_pending = true;
-                vu.branch_target = (self.ctx.br_target as u16) & self.code_mask;
-            }
-
-            // Sync FDIV pipeline completion state back to `vu.fdiv`.
-            if self.ctx.fdiv_ready_at == u64::MAX {
-                vu.fdiv.busy = false;
-                vu.fdiv.cycles_left = 0;
-            } else if self.ctx.fdiv_ready_at <= end_at {
-                vu.q = self.ctx.pending_q;
-                vu.fdiv.busy = false;
-                vu.fdiv.cycles_left = 0;
-            } else {
-                vu.fdiv.busy = true;
-                vu.fdiv.pending_q = self.ctx.pending_q;
-                vu.fdiv.cycles_left = (self.ctx.fdiv_ready_at - end_at).min(255) as u8;
-            }
-
-            // Advance pending FMAC hazard/MAC-flag slots for elapsed JIT cycles.
-            if delta > 0 && vu.fmac.is_active() {
-                let steps = delta.min(4);
-                for _ in 0..steps {
-                    vu.fmac.tick(&mut vu.mac_flags, &mut 0u32, &mut vu.status_flags);
+            let mut start_at = start_at;
+            loop {
+                self.stats.entries += 1;
+                let ctx_ptr: *mut VuJitContext = &mut *self.ctx;
+                // SAFETY: `enter_fn` and `ptr` are valid x86_64/SSE2 machine code in
+                // `self.code`, and all pointers inside `ctx_ptr` remain uniquely
+                // borrowed and valid until `enter_fn` returns synchronously.
+                unsafe {
+                    (self.enter_fn)(ctx_ptr, ptr);
                 }
-            }
 
-            // Drain 4-cycle JIT CLIP FIFO (oldest slot 3 down to newest slot 0):
-            // commit entries due by `end_at` and return future entries to `vu.fmac`.
-            if self.ctx.clip_p_at[0] != u64::MAX {
-                for k in (0..4).rev() {
-                    let at = self.ctx.clip_p_at[k];
-                    if at == u64::MAX {
-                        continue;
-                    }
-                    let bits = (self.ctx.clip_p_bits[k] & 0x3F) as u8;
-                    if at <= end_at {
-                        vu.clip_flags = ((vu.clip_flags << 6) | u32::from(bits)) & 0x00FF_FFFF;
-                    } else if let Some(slot) = vu.fmac.flags.iter_mut().find(|e| e.cycles_left == 0)
-                    {
-                        slot.cycles_left = (at - end_at).min(4) as u8;
-                        slot.update_mac = false;
-                        slot.mac = 0;
-                        slot.update_clip = true;
-                        slot.clip_bits = bits;
-                    }
-                }
-                // Keep `clip_p_at` clean (`[u64::MAX; 4]`) so normal entries without
-                // pending CLIP flags skip clearing it.
-                self.ctx.clip_p_at = [u64::MAX; 4];
-                self.ctx.clip_p_bits = [0; 4];
-            }
+                let end_at = self.ctx.cycles;
+                let delta = end_at.saturating_sub(start_at);
+                let reason = self.ctx.exit_reason;
 
-            // Advance active VU1 XGKICK streaming for the elapsed cycles.
-            // On EXIT_XGKICK, `delta - 1` cycles elapsed before `kick()` and
-            // 1 cycle elapses on the `XGKICK` cycle itself after `kick()`.
-            if IS_VU1 && vu.xgkick.active {
-                let is_xgkick_exit = self.ctx.exit_reason == EXIT_XGKICK;
-                let pre_kick_cycles = if is_xgkick_exit { delta.saturating_sub(1) } else { delta };
-                if pre_kick_cycles > 0 {
-                    if let Some(sink) = path1_sink.as_mut() {
-                        let spent =
-                            vu.xgkick.stream_direct_bytes(&vu.data, pre_kick_cycles, &mut *sink);
-                        if spent < pre_kick_cycles && vu.xgkick.active {
-                            vu.signals.gif_path1_ready = false;
+                // Fast-path VU1 `EXIT_XGKICK` re-entry: stream elapsed + kick cycle
+                // and jump straight back into compiled code without tearing down/reloading
+                // `ctx` state (`q`, `i`, `clip_flags`, `fdiv`, `vif_itop`, `vif_top`).
+                let mut xgkick_handled = false;
+                if IS_VU1 && reason == EXIT_XGKICK && end_at < to {
+                    if delta > 0 && vu.fmac.is_active() {
+                        let steps = delta.min(4);
+                        for _ in 0..steps {
+                            vu.fmac.tick(&mut vu.mac_flags, &mut 0u32, &mut vu.status_flags);
                         }
-                    } else {
-                        for _ in 0..pre_kick_cycles {
-                            if !vu.xgkick.active {
-                                break;
+                    }
+                    let pre_kick_cycles = delta.saturating_sub(1);
+                    if vu.xgkick.active && pre_kick_cycles > 0 {
+                        if let Some(sink) = path1_sink.as_mut() {
+                            let spent = vu.xgkick.stream_direct_bytes(
+                                &vu.data,
+                                pre_kick_cycles,
+                                &mut *sink,
+                            );
+                            if spent < pre_kick_cycles && vu.xgkick.active {
+                                vu.signals.gif_path1_ready = false;
                             }
+                        } else {
+                            for _ in 0..pre_kick_cycles {
+                                if !vu.xgkick.active {
+                                    break;
+                                }
+                                vu.xgkick.tick(&vu.data, vu.signals.gif_path1_ready);
+                            }
+                        }
+                    }
+                    vu.xgkick.kick(self.ctx.xgkick_addr);
+                    if vu.xgkick.active {
+                        if let Some(sink) = path1_sink.as_mut() {
+                            let spent = vu.xgkick.stream_direct_bytes(&vu.data, 1, &mut *sink);
+                            if spent == 0 && vu.xgkick.active {
+                                vu.signals.gif_path1_ready = false;
+                            }
+                        } else {
                             vu.xgkick.tick(&vu.data, vu.signals.gif_path1_ready);
                         }
                     }
+                    if !vu.xgkick.stall_after_second {
+                        let next_tpc = (self.ctx.tpc as u16) & self.code_mask;
+                        let next_slot = usize::from(next_tpc >> 3);
+                        let mut next_ptr = self.dispatch[next_slot];
+                        if next_ptr == self.exit_uncompiled_trampoline {
+                            next_ptr = self.compile_block(&vu.code, next_tpc);
+                        }
+                        if next_ptr != self.exit_interp_trampoline {
+                            ptr = next_ptr;
+                            start_at = end_at;
+                            self.ctx.cycles = end_at;
+                            self.ctx.tpc = u32::from(next_tpc);
+                            self.ctx.exit_reason = EXIT_LIMIT;
+                            continue;
+                        }
+                    }
+                    xgkick_handled = true;
                 }
-            }
 
-            match self.ctx.exit_reason {
-                EXIT_LIMIT => break,
-                EXIT_UNCOMPILED => {
-                    // Loop immediately compiles the target PC and re-enters JIT.
+                vu.at = end_at;
+                vu.tpc = (self.ctx.tpc as u16) & self.code_mask;
+                vu.q = self.ctx.q;
+                vu.i = self.ctx.i_reg;
+                vu.clip_flags = self.ctx.clip_flags & 0x00FF_FFFF;
+                vu.interlock_released = self.ctx.interlock_released != 0;
+                if self.ctx.branch_pending != 0 {
+                    vu.branch_pending = true;
+                    vu.branch_target = (self.ctx.br_target as u16) & self.code_mask;
                 }
-                EXIT_XGKICK => {
-                    if IS_VU1 {
-                        vu.xgkick.kick(self.ctx.xgkick_addr);
-                        if vu.xgkick.active {
-                            if let Some(sink) = path1_sink.as_mut() {
-                                let spent = vu.xgkick.stream_direct_bytes(&vu.data, 1, &mut *sink);
-                                if spent == 0 && vu.xgkick.active {
-                                    vu.signals.gif_path1_ready = false;
+
+                // Sync FDIV pipeline completion state back to `vu.fdiv`.
+                if self.ctx.fdiv_ready_at == u64::MAX {
+                    vu.fdiv.busy = false;
+                    vu.fdiv.cycles_left = 0;
+                } else if self.ctx.fdiv_ready_at <= end_at {
+                    vu.q = self.ctx.pending_q;
+                    vu.fdiv.busy = false;
+                    vu.fdiv.cycles_left = 0;
+                } else {
+                    vu.fdiv.busy = true;
+                    vu.fdiv.pending_q = self.ctx.pending_q;
+                    vu.fdiv.cycles_left = (self.ctx.fdiv_ready_at - end_at).min(255) as u8;
+                }
+
+                // Advance pending FMAC hazard/MAC-flag slots for elapsed JIT cycles.
+                if !xgkick_handled && delta > 0 && vu.fmac.is_active() {
+                    let steps = delta.min(4);
+                    for _ in 0..steps {
+                        vu.fmac.tick(&mut vu.mac_flags, &mut 0u32, &mut vu.status_flags);
+                    }
+                }
+
+                // Drain 4-cycle JIT CLIP FIFO (oldest slot 3 down to newest slot 0):
+                // commit entries due by `end_at` and return future entries to `vu.fmac`.
+                if self.ctx.clip_p_at[0] != u64::MAX {
+                    for k in (0..4).rev() {
+                        let at = self.ctx.clip_p_at[k];
+                        if at == u64::MAX {
+                            continue;
+                        }
+                        let bits = (self.ctx.clip_p_bits[k] & 0x3F) as u8;
+                        if at <= end_at {
+                            vu.clip_flags = ((vu.clip_flags << 6) | u32::from(bits)) & 0x00FF_FFFF;
+                        } else if let Some(slot) =
+                            vu.fmac.flags.iter_mut().find(|e| e.cycles_left == 0)
+                        {
+                            slot.cycles_left = (at - end_at).min(4) as u8;
+                            slot.update_mac = false;
+                            slot.mac = 0;
+                            slot.update_clip = true;
+                            slot.clip_bits = bits;
+                        }
+                    }
+                    // Keep `clip_p_at` clean (`[u64::MAX; 4]`) so normal entries without
+                    // pending CLIP flags skip clearing it.
+                    self.ctx.clip_p_at = [u64::MAX; 4];
+                    self.ctx.clip_p_bits = [0; 4];
+                }
+
+                if xgkick_handled {
+                    break;
+                }
+
+                // Advance active VU1 XGKICK streaming for the elapsed cycles.
+                // On EXIT_XGKICK, `delta - 1` cycles elapsed before `kick()` and
+                // 1 cycle elapses on the `XGKICK` cycle itself after `kick()`.
+                if IS_VU1 && vu.xgkick.active {
+                    let is_xgkick_exit = reason == EXIT_XGKICK;
+                    let pre_kick_cycles =
+                        if is_xgkick_exit { delta.saturating_sub(1) } else { delta };
+                    if pre_kick_cycles > 0 {
+                        if let Some(sink) = path1_sink.as_mut() {
+                            let spent = vu.xgkick.stream_direct_bytes(
+                                &vu.data,
+                                pre_kick_cycles,
+                                &mut *sink,
+                            );
+                            if spent < pre_kick_cycles && vu.xgkick.active {
+                                vu.signals.gif_path1_ready = false;
+                            }
+                        } else {
+                            for _ in 0..pre_kick_cycles {
+                                if !vu.xgkick.active {
+                                    break;
                                 }
-                            } else {
                                 vu.xgkick.tick(&vu.data, vu.signals.gif_path1_ready);
                             }
                         }
                     }
                 }
-                EXIT_EBIT_DONE => {
-                    vu.running = false;
-                    vu.e_delay = false;
-                    if let StopMode::Cop2Ready { wait_fdiv } = stop_mode
-                        && (!wait_fdiv || !vu.fdiv.busy)
-                    {
-                        break;
+
+                match reason {
+                    EXIT_LIMIT => return,
+                    EXIT_UNCOMPILED => {
+                        // Outer loop immediately compiles the target PC and re-enters JIT.
                     }
-                }
-                EXIT_INTERP | EXIT_NEAR_LIMIT => {
-                    if vu.at < to {
-                        let itpc = (vu.tpc & self.code_mask) as usize;
-                        self.stats.last_interp_tpc = itpc as u16;
-                        self.stats.last_interp_lower = u32::from_le_bytes([
-                            vu.code[itpc],
-                            vu.code[itpc + 1],
-                            vu.code[itpc + 2],
-                            vu.code[itpc + 3],
-                        ]);
-                        self.stats.last_interp_upper = u32::from_le_bytes([
-                            vu.code[itpc + 4],
-                            vu.code[itpc + 5],
-                            vu.code[itpc + 6],
-                            vu.code[itpc + 7],
-                        ]);
-                        vu.step_one_cycle();
-                        if IS_VU1
-                            && vu.xgkick.out_len > 0
-                            && let Some(sink) = path1_sink.as_mut()
-                        {
-                            let _ = vu.xgkick.stream_direct_bytes(&vu.data, 0, &mut *sink);
+                    EXIT_XGKICK => {
+                        if IS_VU1 {
+                            vu.xgkick.kick(self.ctx.xgkick_addr);
+                            if vu.xgkick.active {
+                                if let Some(sink) = path1_sink.as_mut() {
+                                    let spent =
+                                        vu.xgkick.stream_direct_bytes(&vu.data, 1, &mut *sink);
+                                    if spent == 0 && vu.xgkick.active {
+                                        vu.signals.gif_path1_ready = false;
+                                    }
+                                } else {
+                                    vu.xgkick.tick(&vu.data, vu.signals.gif_path1_ready);
+                                }
+                            }
                         }
-                        self.stats.interp_cycles += 1;
                     }
+                    EXIT_EBIT_DONE => {
+                        vu.running = false;
+                        vu.e_delay = false;
+                        if let StopMode::Cop2Ready { wait_fdiv } = stop_mode
+                            && (!wait_fdiv || !vu.fdiv.busy)
+                        {
+                            return;
+                        }
+                    }
+                    EXIT_INTERP | EXIT_NEAR_LIMIT => {
+                        if vu.at < to {
+                            let itpc = (vu.tpc & self.code_mask) as usize;
+                            self.stats.last_interp_tpc = itpc as u16;
+                            self.stats.last_interp_lower = u32::from_le_bytes([
+                                vu.code[itpc],
+                                vu.code[itpc + 1],
+                                vu.code[itpc + 2],
+                                vu.code[itpc + 3],
+                            ]);
+                            self.stats.last_interp_upper = u32::from_le_bytes([
+                                vu.code[itpc + 4],
+                                vu.code[itpc + 5],
+                                vu.code[itpc + 6],
+                                vu.code[itpc + 7],
+                            ]);
+                            vu.step_one_cycle();
+                            if IS_VU1
+                                && vu.xgkick.out_len > 0
+                                && let Some(sink) = path1_sink.as_mut()
+                            {
+                                let _ = vu.xgkick.stream_direct_bytes(&vu.data, 0, &mut *sink);
+                            }
+                            self.stats.interp_cycles += 1;
+                        }
+                    }
+                    _ => return,
                 }
-                _ => break,
+                break;
             }
         }
     }
@@ -959,6 +1059,7 @@ impl VuJit {
         self.asm.clear();
         let mut slow_exits: Vec<(Label, u16, i32)> = Vec::new();
         let mut stall_limit_exits: Vec<(Label, u16)> = Vec::new();
+        let mut pending_links: Vec<VuPendingLink> = Vec::new();
 
         let body_len = if ends_with_branch || ends_with_ebit {
             count - 2
@@ -987,6 +1088,7 @@ impl VuJit {
 
         let pinned = select_pinned_fmac_vfs(&pairs[..count], is_self_loop);
         let mut san = SanTrack::new();
+        let mut vfc = VuVfCache::new();
         for &(reg, xmm) in pinned.entries() {
             self.asm.movups_xm(xmm, Reg::Rbx, vf_off(reg));
             emit_sanitize_f32_vec(&mut self.asm, xmm);
@@ -1008,6 +1110,7 @@ impl VuJit {
                 is_vu1,
                 &pinned,
                 &mut san,
+                &mut vfc,
                 &mut slow_exits,
                 &mut stall_limit_exits,
             );
@@ -1049,6 +1152,7 @@ impl VuJit {
                 is_vu1,
                 &pinned,
                 &mut san,
+                &mut vfc,
                 &mut slow_exits,
                 &mut stall_limit_exits,
             );
@@ -1065,6 +1169,7 @@ impl VuJit {
                 is_vu1,
                 &pinned,
                 &mut san,
+                &mut vfc,
                 &mut slow_exits,
                 &mut stall_limit_exits,
             );
@@ -1087,6 +1192,7 @@ impl VuJit {
                 None,
                 &pinned,
                 &mut san,
+                &mut vfc,
                 &mut slow_exits,
                 x_pc,
             );
@@ -1116,6 +1222,7 @@ impl VuJit {
                 None,
                 &pinned,
                 &mut san,
+                &mut vfc,
                 &mut slow_exits,
                 br_pc,
             );
@@ -1143,6 +1250,7 @@ impl VuJit {
                     is_vu1,
                     &pinned,
                     &mut san,
+                    &mut vfc,
                     &mut slow_exits,
                     &mut stall_limit_exits,
                 );
@@ -1155,7 +1263,7 @@ impl VuJit {
                 if matches!(br_lower, LowerOp::Branch { .. } | LowerOp::BranchAndLink { .. })
                     && let Some(target_tpc) = static_taken
                 {
-                    emit_chain_dispatch_const(&mut self.asm, target_tpc);
+                    emit_chain_dispatch_const(&mut self.asm, target_tpc, &mut pending_links);
                 } else {
                     self.asm.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
                     if is_self_loop {
@@ -1168,9 +1276,18 @@ impl VuJit {
                         self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
                         self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
                         self.asm.bind(lbl_loop_exit);
-                        emit_chain_dispatch_const(&mut self.asm, fallthrough_tpc);
+                        emit_chain_dispatch_const(
+                            &mut self.asm,
+                            fallthrough_tpc,
+                            &mut pending_links,
+                        );
                     } else if let Some(taken_tpc) = static_taken {
-                        emit_chain_dispatch_pair(&mut self.asm, taken_tpc, fallthrough_tpc);
+                        emit_chain_dispatch_pair(
+                            &mut self.asm,
+                            taken_tpc,
+                            fallthrough_tpc,
+                            &mut pending_links,
+                        );
                     } else {
                         emit_chain_dispatch(&mut self.asm);
                     }
@@ -1192,7 +1309,7 @@ impl VuJit {
         } else {
             let next_pc = start_tpc.wrapping_add((count * 8) as u16) & mask;
             self.asm.add_ri64(Reg::R13, count as i32);
-            emit_chain_dispatch_const(&mut self.asm, next_pc);
+            emit_chain_dispatch_const(&mut self.asm, next_pc, &mut pending_links);
         }
 
         // Cold slow exits.
@@ -1224,6 +1341,29 @@ impl VuJit {
         };
         self.dispatch[slot] = ptr;
         self.stats.blocks_compiled += 1;
+
+        for pl in pending_links {
+            let site = ptr.wrapping_add(pl.site_off);
+            let tslot = usize::from(pl.target_tpc >> 3);
+            self.incoming_links[tslot].push(VuLinkSite { site });
+            let tptr = self.dispatch[tslot];
+            if tptr != self.exit_uncompiled_trampoline && tptr != self.exit_interp_trampoline {
+                let patch = make_jmp_rel32(site, tptr);
+                // SAFETY: Nothing executes in `self.code` during `compile_block`,
+                // and `site` points to the 5-byte `0xE9 rel32` just pushed.
+                unsafe {
+                    let _ = self.code.patch(site, &patch);
+                }
+            }
+        }
+        for &ls in &self.incoming_links[slot] {
+            let patch = make_jmp_rel32(ls.site, ptr);
+            // SAFETY: Nothing executes in `self.code` during `compile_block`,
+            // and `ls.site` is a valid 5-byte `jmp rel32` site in `self.code`.
+            unsafe {
+                let _ = self.code.patch(ls.site, &patch);
+            }
+        }
         ptr
     }
 }
@@ -1237,10 +1377,11 @@ fn emit_trampolines(
     //   Xmm9  = ctx.exp_lsb_mask ([0x0080_0000; 4])
     //   Xmm10 = ctx.mant_mask    ([0x007F_FFFF; 4])
     //   Xmm11 = ctx.acc          (live VU accumulator)
-    // 1. Exit trampoline: save R13 -> ctx.cycles, Xmm11 -> ctx.acc, restore host MXCSR & callee-saved regs, ret.
+    // 1. Exit trampoline: save R13 -> ctx.cycles, Xmm11 -> *ctx.acc_ptr, restore host MXCSR & callee-saved regs, ret.
     asm.clear();
     asm.mov_mr64(Reg::Rbp, OFF_CYCLES, Reg::R13);
-    asm.movups_mx(Reg::Rbp, OFF_ACC, Xmm::Xmm11);
+    asm.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
+    asm.movups_mx(Reg::Rax, 0, Xmm::Xmm11);
     asm.ldmxcsr(Reg::Rsp, 0);
     asm.add_ri64(Reg::Rsp, 8);
     asm.pop(Reg::R15);
@@ -1291,7 +1432,8 @@ fn emit_trampolines(
     asm.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_EXP_MASK);
     asm.movups_xm(Xmm::Xmm9, Reg::Rbp, OFF_EXP_LSB_MASK);
     asm.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_MANT_MASK);
-    asm.movups_xm(Xmm::Xmm11, Reg::Rbp, OFF_ACC);
+    asm.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
+    asm.movups_xm(Xmm::Xmm11, Reg::Rax, 0);
     asm.jmp_reg(Reg::Rsi);
     code.align(16);
     let enter_ptr = code.push(asm.finish()).ok_or("failed to allocate vu enter trampoline")?;
@@ -1302,11 +1444,16 @@ fn emit_trampolines(
     Ok((enter_fn, exit_ptr, uncompiled_ptr, interp_ptr))
 }
 
-/// Direct O(1) constant-target block chaining for `target_tpc` (8-byte aligned).
-fn emit_chain_dispatch_const(a: &mut Asm, target_tpc: u16) {
+/// Direct O(1) constant-target `jmp rel32` block chaining for `target_tpc` (8-byte aligned).
+fn emit_chain_dispatch_const(a: &mut Asm, target_tpc: u16, pending_links: &mut Vec<VuPendingLink>) {
     let lbl_limit = a.new_label();
+    let lbl_fallback = a.new_label();
     a.cmp_rr64(Reg::R13, Reg::R14);
     a.jcc(Cc::Ae, lbl_limit);
+    let site_off = a.jmp_patchable(lbl_fallback);
+    pending_links.push(VuPendingLink { site_off, target_tpc });
+
+    a.bind(lbl_fallback);
     a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_DISPATCH_PTR);
     // `exit_uncompiled_trampoline` / `exit_interp_trampoline` expect `EDI = target_tpc`.
     a.mov_ri32(Reg::Rdi, u32::from(target_tpc));
@@ -1318,20 +1465,35 @@ fn emit_chain_dispatch_const(a: &mut Asm, target_tpc: u16) {
     a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
 }
 
-/// 2-way static direct chaining for a VU conditional branch (`EDI` already holds
-/// either `taken_tpc` or `fallthrough_tpc`). Each target gets its own constant
-/// `jmp [rax + tpc]` so the CPU BTB sees a single static target per jump site.
-fn emit_chain_dispatch_pair(a: &mut Asm, taken_tpc: u16, fallthrough_tpc: u16) {
+/// 2-way static direct `jmp rel32` chaining for a VU conditional branch (`EDI`
+/// already holds either `taken_tpc` or `fallthrough_tpc`).
+fn emit_chain_dispatch_pair(
+    a: &mut Asm,
+    taken_tpc: u16,
+    fallthrough_tpc: u16,
+    pending_links: &mut Vec<VuPendingLink>,
+) {
     let lbl_limit = a.new_label();
     let lbl_taken = a.new_label();
+    let lbl_fallback_fall = a.new_label();
+    let lbl_fallback_taken = a.new_label();
     a.cmp_rr64(Reg::R13, Reg::R14);
     a.jcc(Cc::Ae, lbl_limit);
-    a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_DISPATCH_PTR);
     a.cmp_ri32(Reg::Rdi, i32::from(taken_tpc));
     a.jcc(Cc::E, lbl_taken);
-    a.jmp_mem(Reg::Rax, i32::from(fallthrough_tpc));
+    let fall_site = a.jmp_patchable(lbl_fallback_fall);
+    pending_links.push(VuPendingLink { site_off: fall_site, target_tpc: fallthrough_tpc });
 
     a.bind(lbl_taken);
+    let taken_site = a.jmp_patchable(lbl_fallback_taken);
+    pending_links.push(VuPendingLink { site_off: taken_site, target_tpc: taken_tpc });
+
+    a.bind(lbl_fallback_fall);
+    a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_DISPATCH_PTR);
+    a.jmp_mem(Reg::Rax, i32::from(fallthrough_tpc));
+
+    a.bind(lbl_fallback_taken);
+    a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_DISPATCH_PTR);
     a.jmp_mem(Reg::Rax, i32::from(taken_tpc));
 
     a.bind(lbl_limit);
@@ -1805,6 +1967,42 @@ fn select_pinned_fmac_vfs(
     out
 }
 
+/// Intra-block 2-register write-through VF cache in `Xmm6`/`Xmm7`:
+/// - `exact_reg` (`Xmm6`): exact raw + sanitized copy of a recently written full-mask
+///   FMAC/ITOF destination `vf[reg]` (eliminates store-to-load stalls on back-to-back ops).
+/// - `san_reg` (`Xmm7`): sanitized copy of a recently broadcast-read unsanitized `vf[reg]`
+///   (eliminates 3 of 4 loads + 27 sanitize instructions in `MULAx`/`MADDAy`/`MADDAz`/`MADDw`).
+struct VuVfCache {
+    exact_reg: u8,
+    san_reg: u8,
+}
+
+impl VuVfCache {
+    const fn new() -> Self {
+        Self { exact_reg: 0, san_reg: 0 }
+    }
+
+    #[inline]
+    fn clear_all(&mut self) {
+        self.exact_reg = 0;
+        self.san_reg = 0;
+    }
+
+    #[inline]
+    fn invalidate(&mut self, reg: u8) {
+        let r = reg & 0x1F;
+        if r == 0 {
+            return;
+        }
+        if self.exact_reg == r {
+            self.exact_reg = 0;
+        }
+        if self.san_reg == r {
+            self.san_reg = 0;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_pair(
     a: &mut Asm,
@@ -1816,6 +2014,7 @@ fn emit_pair(
     is_vu1: bool,
     pinned: &PinnedVfs,
     san: &mut SanTrack,
+    vfc: &mut VuVfCache,
     slow_exits: &mut Vec<(Label, u16, i32)>,
     stall_limit_exits: &mut Vec<(Label, u16)>,
 ) {
@@ -1838,12 +2037,12 @@ fn emit_pair(
     let saved_vf = upper_dest_vf(upper).filter(|&u_fd| lower_reads_vf(lower, u_fd));
     let saved_vf_san = saved_vf.map_or(0, |r| san.vf[(r & 0x1F) as usize]);
     if let Some(u_fd) = saved_vf {
-        a.movups_xm(Xmm::Xmm6, Reg::Rbx, vf_off(u_fd));
-        a.movups_mx(Reg::Rbp, OFF_SNAP_VF, Xmm::Xmm6);
+        a.movups_xm(Xmm::Xmm5, Reg::Rbx, vf_off(u_fd));
+        a.movups_mx(Reg::Rbp, OFF_SNAP_VF, Xmm::Xmm5);
     }
-    emit_upper(a, upper, cycle_idx, saved_vf, pinned, san, slow_exits, cur_pc);
+    emit_upper(a, upper, cycle_idx, saved_vf, pinned, san, vfc, slow_exits, cur_pc);
     emit_lower(a, lower, cur_pc, cycle_idx, saved_vf, data_qw_mask, is_vu1, slow_exits);
-    // Update `san` for lower ops that overwrite `vf[ft]` or `I`.
+    // Update `san` and `vfc` for lower ops that overwrite `vf[ft]` or `I`.
     match lower {
         LowerOp::Loi(imm) => {
             san.i_ok = (imm & 0x7F80_0000) != 0x7F80_0000;
@@ -1853,6 +2052,7 @@ fn emit_pair(
         | LowerOp::Lqd { dest, ft, .. }
         | LowerOp::Mfir { dest, ft, .. } => {
             san.mark_vf(ft, dest.0, false);
+            vfc.invalidate(ft);
         }
         LowerOp::Move { dest, ft, fs } => {
             let src_mask = if saved_vf == Some(fs & 0x1F) {
@@ -1862,6 +2062,7 @@ fn emit_pair(
             };
             let ok = (src_mask & dest.0) == dest.0;
             san.mark_vf(ft, dest.0, ok);
+            vfc.invalidate(ft);
         }
         LowerOp::Mr32 { dest, ft, fs } => {
             let src_mask = if saved_vf == Some(fs & 0x1F) {
@@ -1871,6 +2072,7 @@ fn emit_pair(
             };
             // MR32 rotates lanes (y, z, w, x) -> only mark ok if all 4 source lanes are ok.
             san.mark_vf(ft, dest.0, src_mask == 0x0F);
+            vfc.invalidate(ft);
         }
         _ => {}
     }
@@ -1991,6 +2193,7 @@ fn emit_upper(
     _saved_vf: Option<u8>,
     pinned: &PinnedVfs,
     san: &mut SanTrack,
+    vfc: &mut VuVfCache,
     _slow_exits: &mut Vec<(Label, u16, i32)>,
     _cur_pc: u16,
 ) {
@@ -2002,52 +2205,143 @@ fn emit_upper(
         ImmI,
         RegQ,
     }
-    let load_fmac_lhs = |a: &mut Asm, fs: u8| {
-        if let Some(xmm) = pinned.get(fs) {
-            a.movaps_xx(Xmm::Xmm0, xmm);
-        } else {
-            a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
+    let load_fmac_lhs =
+        |a: &mut Asm, fs: u8, san: &SanTrack, vfc: &VuVfCache, dest: FieldMask| -> bool {
+            let r = fs & 0x1F;
+            if let Some(xmm) = pinned.get(r) {
+                a.movaps_xx(Xmm::Xmm0, xmm);
+                true
+            } else if r != 0 && vfc.exact_reg == r {
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
+                true
+            } else if r != 0 && vfc.san_reg == r {
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm7);
+                true
+            } else {
+                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(r));
+                san.vf_lanes_ok(r, dest.0)
+            }
+        };
+    let load_rhs_fmac = |a: &mut Asm,
+                         rhs: Rhs,
+                         dest: FieldMask,
+                         san: &SanTrack,
+                         vfc: &mut VuVfCache,
+                         cycle_idx: i32|
+     -> bool {
+        match rhs {
+            Rhs::Vec(ft) => {
+                let r = ft & 0x1F;
+                if let Some(xmm) = pinned.get(r) {
+                    a.movaps_xx(Xmm::Xmm1, xmm);
+                    true
+                } else if r != 0 && vfc.exact_reg == r {
+                    a.movaps_xx(Xmm::Xmm1, Xmm::Xmm6);
+                    true
+                } else if r != 0 && vfc.san_reg == r {
+                    a.movaps_xx(Xmm::Xmm1, Xmm::Xmm7);
+                    true
+                } else {
+                    a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(r));
+                    san.vf_lanes_ok(r, dest.0)
+                }
+            }
+            Rhs::Bc(ft, bc) => {
+                let r = ft & 0x1F;
+                if let Some(xmm) = pinned.get(r) {
+                    a.movaps_xx(Xmm::Xmm1, xmm);
+                    a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
+                    true
+                } else if r != 0 && vfc.exact_reg == r {
+                    a.movaps_xx(Xmm::Xmm1, Xmm::Xmm6);
+                    a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
+                    true
+                } else if r != 0 && vfc.san_reg == r {
+                    a.movaps_xx(Xmm::Xmm1, Xmm::Xmm7);
+                    a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
+                    true
+                } else if r != 0 && !san.vf_bc_ok(r, bc) {
+                    // Load and sanitize all 4 lanes ONCE into Xmm7 so subsequent
+                    // `.y`/`.z`/`.w` broadcasts of this vertex skip load + sanitize!
+                    a.movups_xm(Xmm::Xmm7, Reg::Rbx, vf_off(r));
+                    emit_sanitize_f32_vec(a, Xmm::Xmm7);
+                    vfc.san_reg = r;
+                    a.movaps_xx(Xmm::Xmm1, Xmm::Xmm7);
+                    a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
+                    true
+                } else {
+                    a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(r));
+                    a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
+                    san.vf_bc_ok(r, bc)
+                }
+            }
+            Rhs::ImmI => {
+                a.movss_xm(Xmm::Xmm1, Reg::Rbp, OFF_I_REG);
+                a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00);
+                san.i_ok
+            }
+            Rhs::RegQ => {
+                emit_fdiv_check_commit(a, cycle_idx);
+                a.movss_xm(Xmm::Xmm1, Reg::Rbp, OFF_Q);
+                a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00);
+                false // PS2 FDIV/RSQRT overflow produces 0x7FFF_FFFF / 0xFFFF_FFFF (exp == 0xFF)
+            }
         }
     };
-    let load_rhs =
-        |a: &mut Asm, rhs: Rhs, dest: FieldMask, san: &SanTrack, cycle_idx: i32| -> bool {
+    // Raw RHS loader for non-FMAC ops (`MAX`/`MINI`) that must see unsanitized `exp == 0xFF`.
+    let load_rhs_raw =
+        |a: &mut Asm, rhs: Rhs, dest: FieldMask, san: &SanTrack, vfc: &VuVfCache| -> bool {
             match rhs {
                 Rhs::Vec(ft) => {
-                    if let Some(xmm) = pinned.get(ft) {
-                        a.movaps_xx(Xmm::Xmm1, xmm);
+                    let r = ft & 0x1F;
+                    if r != 0 && vfc.exact_reg == r {
+                        a.movaps_xx(Xmm::Xmm1, Xmm::Xmm6);
+                        true
                     } else {
-                        a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(ft));
+                        a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(r));
+                        san.vf_lanes_ok(r, dest.0)
                     }
-                    san.vf_lanes_ok(ft, dest.0)
                 }
                 Rhs::Bc(ft, bc) => {
-                    if let Some(xmm) = pinned.get(ft) {
-                        a.movaps_xx(Xmm::Xmm1, xmm);
+                    let r = ft & 0x1F;
+                    if r != 0 && vfc.exact_reg == r {
+                        a.movaps_xx(Xmm::Xmm1, Xmm::Xmm6);
+                        a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
+                        true
                     } else {
-                        a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(ft));
+                        a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(r));
+                        a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
+                        san.vf_bc_ok(r, bc)
                     }
-                    a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
-                    san.vf_bc_ok(ft, bc)
                 }
                 Rhs::ImmI => {
                     a.movss_xm(Xmm::Xmm1, Reg::Rbp, OFF_I_REG);
                     a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00);
                     san.i_ok
                 }
-                Rhs::RegQ => {
-                    emit_fdiv_check_commit(a, cycle_idx);
-                    a.movss_xm(Xmm::Xmm1, Reg::Rbp, OFF_Q);
-                    a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00);
-                    false // PS2 FDIV/RSQRT overflow produces 0x7FFF_FFFF / 0xFFFF_FFFF (exp == 0xFF)
-                }
+                Rhs::RegQ => unreachable!(),
             }
         };
 
-    let write_vf_or_acc = |a: &mut Asm, dest: FieldMask, fd: Option<u8>, src: Xmm| {
+    let write_vf_or_acc = |a: &mut Asm,
+                           dest: FieldMask,
+                           fd: Option<u8>,
+                           src: Xmm,
+                           cache_san: bool,
+                           vfc: &mut VuVfCache| {
         if let Some(reg) = fd {
             let r = reg & 0x1F;
             if r != 0 {
                 emit_masked_store_vec(a, Reg::Rbx, vf_off(r), dest, src);
+                if cache_san && (dest.0 & 0x0F) == 0x0F {
+                    a.movaps_xx(Xmm::Xmm6, src);
+                    vfc.exact_reg = r;
+                    if vfc.san_reg == r {
+                        vfc.san_reg = 0;
+                    }
+                } else {
+                    vfc.invalidate(r);
+                }
             }
         } else {
             let m = dest.0 & 0x0F;
@@ -2071,7 +2365,8 @@ fn emit_upper(
                          fd: Option<u8>,
                          lhs_ok: bool,
                          rhs_ok: bool,
-                         san: &mut SanTrack| {
+                         san: &mut SanTrack,
+                         vfc: &mut VuVfCache| {
         if !lhs_ok {
             emit_sanitize_f32_vec(a, Xmm::Xmm0);
         }
@@ -2079,7 +2374,7 @@ fn emit_upper(
             emit_sanitize_f32_vec(a, Xmm::Xmm1);
         }
         a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-        write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0, true, vfc);
         if let Some(r) = fd {
             san.mark_vf(r, dest.0, true);
         } else {
@@ -2091,7 +2386,8 @@ fn emit_upper(
                          fd: Option<u8>,
                          lhs_ok: bool,
                          rhs_ok: bool,
-                         san: &mut SanTrack| {
+                         san: &mut SanTrack,
+                         vfc: &mut VuVfCache| {
         if !lhs_ok {
             emit_sanitize_f32_vec(a, Xmm::Xmm0);
         }
@@ -2099,7 +2395,7 @@ fn emit_upper(
             emit_sanitize_f32_vec(a, Xmm::Xmm1);
         }
         a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-        write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0, true, vfc);
         if let Some(r) = fd {
             san.mark_vf(r, dest.0, true);
         } else {
@@ -2111,7 +2407,8 @@ fn emit_upper(
                          fd: Option<u8>,
                          lhs_ok: bool,
                          rhs_ok: bool,
-                         san: &mut SanTrack| {
+                         san: &mut SanTrack,
+                         vfc: &mut VuVfCache| {
         if !lhs_ok {
             emit_sanitize_f32_vec(a, Xmm::Xmm0);
         }
@@ -2119,7 +2416,7 @@ fn emit_upper(
             emit_sanitize_f32_vec(a, Xmm::Xmm1);
         }
         a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-        write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0, true, vfc);
         if let Some(r) = fd {
             san.mark_vf(r, dest.0, true);
         } else {
@@ -2131,7 +2428,8 @@ fn emit_upper(
                           fd: Option<u8>,
                           lhs_ok: bool,
                           rhs_ok: bool,
-                          san: &mut SanTrack| {
+                          san: &mut SanTrack,
+                          vfc: &mut VuVfCache| {
         if !lhs_ok {
             emit_sanitize_f32_vec(a, Xmm::Xmm0);
         }
@@ -2146,7 +2444,7 @@ fn emit_upper(
             emit_sanitize_f32_vec(a, Xmm::Xmm1);
             a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
         }
-        write_vf_or_acc(a, dest, fd, Xmm::Xmm0);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm0, true, vfc);
         if let Some(r) = fd {
             san.mark_vf(r, dest.0, true);
         } else {
@@ -2158,7 +2456,8 @@ fn emit_upper(
                           fd: Option<u8>,
                           lhs_ok: bool,
                           rhs_ok: bool,
-                          san: &mut SanTrack| {
+                          san: &mut SanTrack,
+                          vfc: &mut VuVfCache| {
         if !lhs_ok {
             emit_sanitize_f32_vec(a, Xmm::Xmm0);
         }
@@ -2171,7 +2470,7 @@ fn emit_upper(
             emit_sanitize_f32_vec(a, Xmm::Xmm1);
         }
         a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
-        write_vf_or_acc(a, dest, fd, Xmm::Xmm1);
+        write_vf_or_acc(a, dest, fd, Xmm::Xmm1, true, vfc);
         if let Some(r) = fd {
             san.mark_vf(r, dest.0, true);
         } else {
@@ -2182,289 +2481,301 @@ fn emit_upper(
     match op {
         UpperOp::Nop => {}
         UpperOp::Add { dest, fd, fs, ft } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Vec(ft), dest, san, cycle_idx);
-            emit_fmac_add(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Vec(ft), dest, san, vfc, cycle_idx);
+            emit_fmac_add(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::AddBc { dest, fd, fs, ft, bc } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Bc(ft, bc), dest, san, cycle_idx);
-            emit_fmac_add(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Bc(ft, bc), dest, san, vfc, cycle_idx);
+            emit_fmac_add(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::AddI { dest, fd, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::ImmI, dest, san, cycle_idx);
-            emit_fmac_add(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::ImmI, dest, san, vfc, cycle_idx);
+            emit_fmac_add(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::AddQ { dest, fd, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::RegQ, dest, san, cycle_idx);
-            emit_fmac_add(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::RegQ, dest, san, vfc, cycle_idx);
+            emit_fmac_add(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Adda { dest, fs, ft } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Vec(ft), dest, san, cycle_idx);
-            emit_fmac_add(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Vec(ft), dest, san, vfc, cycle_idx);
+            emit_fmac_add(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::AddaBc { dest, fs, ft, bc } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Bc(ft, bc), dest, san, cycle_idx);
-            emit_fmac_add(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Bc(ft, bc), dest, san, vfc, cycle_idx);
+            emit_fmac_add(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::AddaI { dest, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::ImmI, dest, san, cycle_idx);
-            emit_fmac_add(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::ImmI, dest, san, vfc, cycle_idx);
+            emit_fmac_add(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::AddaQ { dest, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::RegQ, dest, san, cycle_idx);
-            emit_fmac_add(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::RegQ, dest, san, vfc, cycle_idx);
+            emit_fmac_add(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Sub { dest, fd, fs, ft } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Vec(ft), dest, san, cycle_idx);
-            emit_fmac_sub(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Vec(ft), dest, san, vfc, cycle_idx);
+            emit_fmac_sub(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::SubBc { dest, fd, fs, ft, bc } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Bc(ft, bc), dest, san, cycle_idx);
-            emit_fmac_sub(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Bc(ft, bc), dest, san, vfc, cycle_idx);
+            emit_fmac_sub(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::SubI { dest, fd, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::ImmI, dest, san, cycle_idx);
-            emit_fmac_sub(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::ImmI, dest, san, vfc, cycle_idx);
+            emit_fmac_sub(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::SubQ { dest, fd, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::RegQ, dest, san, cycle_idx);
-            emit_fmac_sub(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::RegQ, dest, san, vfc, cycle_idx);
+            emit_fmac_sub(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Suba { dest, fs, ft } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Vec(ft), dest, san, cycle_idx);
-            emit_fmac_sub(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Vec(ft), dest, san, vfc, cycle_idx);
+            emit_fmac_sub(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::SubaBc { dest, fs, ft, bc } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Bc(ft, bc), dest, san, cycle_idx);
-            emit_fmac_sub(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Bc(ft, bc), dest, san, vfc, cycle_idx);
+            emit_fmac_sub(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::SubaI { dest, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::ImmI, dest, san, cycle_idx);
-            emit_fmac_sub(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::ImmI, dest, san, vfc, cycle_idx);
+            emit_fmac_sub(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::SubaQ { dest, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::RegQ, dest, san, cycle_idx);
-            emit_fmac_sub(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::RegQ, dest, san, vfc, cycle_idx);
+            emit_fmac_sub(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Mul { dest, fd, fs, ft } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Vec(ft), dest, san, cycle_idx);
-            emit_fmac_mul(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Vec(ft), dest, san, vfc, cycle_idx);
+            emit_fmac_mul(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MulBc { dest, fd, fs, ft, bc } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Bc(ft, bc), dest, san, cycle_idx);
-            emit_fmac_mul(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Bc(ft, bc), dest, san, vfc, cycle_idx);
+            emit_fmac_mul(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MulI { dest, fd, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::ImmI, dest, san, cycle_idx);
-            emit_fmac_mul(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::ImmI, dest, san, vfc, cycle_idx);
+            emit_fmac_mul(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MulQ { dest, fd, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::RegQ, dest, san, cycle_idx);
-            emit_fmac_mul(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::RegQ, dest, san, vfc, cycle_idx);
+            emit_fmac_mul(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Mula { dest, fs, ft } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Vec(ft), dest, san, cycle_idx);
-            emit_fmac_mul(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Vec(ft), dest, san, vfc, cycle_idx);
+            emit_fmac_mul(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MulaBc { dest, fs, ft, bc } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Bc(ft, bc), dest, san, cycle_idx);
-            emit_fmac_mul(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Bc(ft, bc), dest, san, vfc, cycle_idx);
+            emit_fmac_mul(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MulaI { dest, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::ImmI, dest, san, cycle_idx);
-            emit_fmac_mul(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::ImmI, dest, san, vfc, cycle_idx);
+            emit_fmac_mul(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MulaQ { dest, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::RegQ, dest, san, cycle_idx);
-            emit_fmac_mul(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::RegQ, dest, san, vfc, cycle_idx);
+            emit_fmac_mul(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Madd { dest, fd, fs, ft } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Vec(ft), dest, san, cycle_idx);
-            emit_fmac_madd(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Vec(ft), dest, san, vfc, cycle_idx);
+            emit_fmac_madd(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MaddBc { dest, fd, fs, ft, bc } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Bc(ft, bc), dest, san, cycle_idx);
-            emit_fmac_madd(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Bc(ft, bc), dest, san, vfc, cycle_idx);
+            emit_fmac_madd(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MaddI { dest, fd, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::ImmI, dest, san, cycle_idx);
-            emit_fmac_madd(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::ImmI, dest, san, vfc, cycle_idx);
+            emit_fmac_madd(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MaddQ { dest, fd, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::RegQ, dest, san, cycle_idx);
-            emit_fmac_madd(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::RegQ, dest, san, vfc, cycle_idx);
+            emit_fmac_madd(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Madda { dest, fs, ft } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Vec(ft), dest, san, cycle_idx);
-            emit_fmac_madd(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Vec(ft), dest, san, vfc, cycle_idx);
+            emit_fmac_madd(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MaddaBc { dest, fs, ft, bc } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Bc(ft, bc), dest, san, cycle_idx);
-            emit_fmac_madd(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Bc(ft, bc), dest, san, vfc, cycle_idx);
+            emit_fmac_madd(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MaddaI { dest, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::ImmI, dest, san, cycle_idx);
-            emit_fmac_madd(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::ImmI, dest, san, vfc, cycle_idx);
+            emit_fmac_madd(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MaddaQ { dest, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::RegQ, dest, san, cycle_idx);
-            emit_fmac_madd(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::RegQ, dest, san, vfc, cycle_idx);
+            emit_fmac_madd(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Msub { dest, fd, fs, ft } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Vec(ft), dest, san, cycle_idx);
-            emit_fmac_msub(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Vec(ft), dest, san, vfc, cycle_idx);
+            emit_fmac_msub(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MsubBc { dest, fd, fs, ft, bc } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Bc(ft, bc), dest, san, cycle_idx);
-            emit_fmac_msub(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Bc(ft, bc), dest, san, vfc, cycle_idx);
+            emit_fmac_msub(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MsubI { dest, fd, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::ImmI, dest, san, cycle_idx);
-            emit_fmac_msub(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::ImmI, dest, san, vfc, cycle_idx);
+            emit_fmac_msub(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MsubQ { dest, fd, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::RegQ, dest, san, cycle_idx);
-            emit_fmac_msub(a, dest, Some(fd), san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::RegQ, dest, san, vfc, cycle_idx);
+            emit_fmac_msub(a, dest, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Msuba { dest, fs, ft } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Vec(ft), dest, san, cycle_idx);
-            emit_fmac_msub(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Vec(ft), dest, san, vfc, cycle_idx);
+            emit_fmac_msub(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MsubaBc { dest, fs, ft, bc } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::Bc(ft, bc), dest, san, cycle_idx);
-            emit_fmac_msub(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::Bc(ft, bc), dest, san, vfc, cycle_idx);
+            emit_fmac_msub(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MsubaI { dest, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::ImmI, dest, san, cycle_idx);
-            emit_fmac_msub(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::ImmI, dest, san, vfc, cycle_idx);
+            emit_fmac_msub(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::MsubaQ { dest, fs } => {
-            load_fmac_lhs(a, fs);
-            let rhs_ok = load_rhs(a, Rhs::RegQ, dest, san, cycle_idx);
-            emit_fmac_msub(a, dest, None, san.vf_lanes_ok(fs, dest.0), rhs_ok, san);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, dest);
+            let rhs_ok = load_rhs_fmac(a, Rhs::RegQ, dest, san, vfc, cycle_idx);
+            emit_fmac_msub(a, dest, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Opmula { fs, ft } => {
             // a = [s.y, s.z, s.x, ?] (0xC9), b = [t.z, t.x, t.y, ?] (0xD2)
-            load_fmac_lhs(a, fs);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, FieldMask::XYZ);
             a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0xC9);
-            if let Some(xmm) = pinned.get(ft) {
-                a.movaps_xx(Xmm::Xmm1, xmm);
-            } else {
-                a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(ft));
-            }
+            let rhs_ok = load_rhs_fmac(a, Rhs::Vec(ft), FieldMask::XYZ, san, vfc, cycle_idx);
             a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xD2);
-            emit_fmac_mul(
-                a,
-                FieldMask::XYZ,
-                None,
-                san.vf_lanes_ok(fs, FieldMask::XYZ.0),
-                san.vf_lanes_ok(ft, FieldMask::XYZ.0),
-                san,
-            );
+            emit_fmac_mul(a, FieldMask::XYZ, None, lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Opmsub { fd, fs, ft } => {
-            load_fmac_lhs(a, fs);
+            let lhs_ok = load_fmac_lhs(a, fs, san, vfc, FieldMask::XYZ);
             a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0xC9);
-            if let Some(xmm) = pinned.get(ft) {
-                a.movaps_xx(Xmm::Xmm1, xmm);
-            } else {
-                a.movups_xm(Xmm::Xmm1, Reg::Rbx, vf_off(ft));
-            }
+            let rhs_ok = load_rhs_fmac(a, Rhs::Vec(ft), FieldMask::XYZ, san, vfc, cycle_idx);
             a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xD2);
-            emit_fmac_msub(
-                a,
-                FieldMask::XYZ,
-                Some(fd),
-                san.vf_lanes_ok(fs, FieldMask::XYZ.0),
-                san.vf_lanes_ok(ft, FieldMask::XYZ.0),
-                san,
-            );
+            emit_fmac_msub(a, FieldMask::XYZ, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Max { dest, fd, fs, ft } => {
-            a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            let rhs_ok = load_rhs(a, Rhs::Vec(ft), dest, san, cycle_idx);
+            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
+            } else {
+                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
+            }
+            let rhs_ok = load_rhs_raw(a, Rhs::Vec(ft), dest, san, vfc);
             emit_ps2_minmax(a, false);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            vfc.clear_all();
+            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, false, vfc);
             san.mark_vf(fd, dest.0, san.vf_lanes_ok(fs, dest.0) && rhs_ok);
         }
         UpperOp::MaxBc { dest, fd, fs, ft, bc } => {
-            a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            let rhs_ok = load_rhs(a, Rhs::Bc(ft, bc), dest, san, cycle_idx);
+            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
+            } else {
+                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
+            }
+            let rhs_ok = load_rhs_raw(a, Rhs::Bc(ft, bc), dest, san, vfc);
             emit_ps2_minmax(a, false);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            vfc.clear_all();
+            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, false, vfc);
             san.mark_vf(fd, dest.0, san.vf_lanes_ok(fs, dest.0) && rhs_ok);
         }
         UpperOp::MaxI { dest, fd, fs } => {
-            a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            let rhs_ok = load_rhs(a, Rhs::ImmI, dest, san, cycle_idx);
+            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
+            } else {
+                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
+            }
+            let rhs_ok = load_rhs_raw(a, Rhs::ImmI, dest, san, vfc);
             emit_ps2_minmax(a, false);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            vfc.clear_all();
+            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, false, vfc);
             san.mark_vf(fd, dest.0, san.vf_lanes_ok(fs, dest.0) && rhs_ok);
         }
         UpperOp::Mini { dest, fd, fs, ft } => {
-            a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            let rhs_ok = load_rhs(a, Rhs::Vec(ft), dest, san, cycle_idx);
+            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
+            } else {
+                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
+            }
+            let rhs_ok = load_rhs_raw(a, Rhs::Vec(ft), dest, san, vfc);
             emit_ps2_minmax(a, true);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            vfc.clear_all();
+            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, false, vfc);
             san.mark_vf(fd, dest.0, san.vf_lanes_ok(fs, dest.0) && rhs_ok);
         }
         UpperOp::MiniBc { dest, fd, fs, ft, bc } => {
-            a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            let rhs_ok = load_rhs(a, Rhs::Bc(ft, bc), dest, san, cycle_idx);
+            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
+            } else {
+                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
+            }
+            let rhs_ok = load_rhs_raw(a, Rhs::Bc(ft, bc), dest, san, vfc);
             emit_ps2_minmax(a, true);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            vfc.clear_all();
+            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, false, vfc);
             san.mark_vf(fd, dest.0, san.vf_lanes_ok(fs, dest.0) && rhs_ok);
         }
         UpperOp::MiniI { dest, fd, fs } => {
-            a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            let rhs_ok = load_rhs(a, Rhs::ImmI, dest, san, cycle_idx);
+            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
+            } else {
+                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
+            }
+            let rhs_ok = load_rhs_raw(a, Rhs::ImmI, dest, san, vfc);
             emit_ps2_minmax(a, true);
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0);
+            vfc.clear_all();
+            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, false, vfc);
             san.mark_vf(fd, dest.0, san.vf_lanes_ok(fs, dest.0) && rhs_ok);
         }
         UpperOp::Abs { dest, ft, fs } => {
-            a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
+            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
+            } else {
+                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
+            }
             a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ABS_MASK);
             a.andps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0);
+            write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0, false, vfc);
             san.mark_vf(ft, dest.0, san.vf_lanes_ok(fs, dest.0));
         }
         UpperOp::Itof { dest, ft, fs, frac_bits } => {
@@ -2485,12 +2796,16 @@ fn emit_upper(
                 }
                 _ => {}
             }
-            write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0);
+            write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0, true, vfc);
             san.mark_vf(ft, dest.0, true);
         }
         UpperOp::Ftoi { dest, ft, fs, frac_bits } => {
             san.mark_vf(ft, dest.0, false);
-            a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
+            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
+                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
+            } else {
+                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
+            }
             a.movaps_xx(Xmm::Xmm4, Xmm::Xmm0);
             match frac_bits {
                 4 => {
@@ -2516,7 +2831,7 @@ fn emit_upper(
             a.psrad_xi(Xmm::Xmm4, 31);
             a.pandn_xx(Xmm::Xmm4, Xmm::Xmm3);
             a.paddd_xx(Xmm::Xmm0, Xmm::Xmm4);
-            write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0);
+            write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0, false, vfc);
         }
         UpperOp::Clip { fs, ft } => {
             // Exact PS2 6-bit CLIP flags using sign-magnitude integer comparisons
@@ -3779,5 +4094,116 @@ mod tests {
         assert_eq!(vu_j.vi[1..4], vu_i.vi[1..4]);
         assert!(!vu_j.running && !vu_i.running);
         assert_eq!(jit.stats().interp_cycles, 0);
+    }
+
+    #[test]
+    fn vu1_jit_direct_link_and_vf_cache_invalidation_matches_interpreter() {
+        // Exercises direct `jmp rel32` linking across multiple VU1 blocks (`B` +
+        // `IBNE`), intra-block `VuVfCache` exact (`Xmm6`) and broadcast (`Xmm7`)
+        // caching, lower-op invalidation (`MR32`/`LQ`), upper `MAX` invalidation,
+        // and `code_gen` flush (`invalidate_all`).
+        let mut vu_i = Vu::new(Unit::Vu1);
+        vu_i.vf[1] = [f(2.0), f(-1.0), f(0.5), f(1.0)];
+        vu_i.vf[2] = [f(1.0), f(3.0), f(-2.0), f(0.25)];
+        vu_i.vf[3] = [f(-0.5), f(0.25), f(4.0), f(1.0)];
+        vu_i.vi[1] = 0;
+        vu_i.vi[2] = 4;
+        vu_i.vi[3] = 3;
+        for k in 0..4usize {
+            let v = [f((k as f32) + 0.5), f(-2.0 + (k as f32)), f(1.5), f(1.0)];
+            for (lane, bits) in v.iter().enumerate() {
+                let off = k * 16 + lane * 4;
+                vu_i.data[off..off + 4].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+
+        let u_nop = enc_u_nop(UpperCtrl::default());
+        let u_nop_e = enc_u_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
+        let l_nop = 0x8000_033Cu32;
+        let s1_u = |dest: FieldMask, ft: u8, fs: u8, fd: u8, funct: u32| -> u32 {
+            (u32::from(dest.0) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (u32::from(fd) << 6)
+                | funct
+        };
+        let s2_u = |dest: FieldMask, ft: u8, fs: u8, op2: u32| -> u32 {
+            (u32::from(dest.0) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | ((op2 >> 2) << 6)
+                | 0x3C
+                | (op2 & 3)
+        };
+        let l_lqi_10_1 = (0x40u32 << 25)
+            | (u32::from(FieldMask::XYZW.0) << 21)
+            | (10u32 << 16)
+            | (1u32 << 11)
+            | (0x0Du32 << 6)
+            | 0x3C;
+        let l_sqi_12_2 = (0x40u32 << 25)
+            | (u32::from(FieldMask::XYZW.0) << 21)
+            | (2u32 << 16)
+            | (12u32 << 11)
+            | (0x0Du32 << 6)
+            | 0x3D;
+        // MR32.xyzw vf11, vf11 (lower special2 op2=0x31)
+        let l_mr32_11 = (0x40u32 << 25)
+            | (u32::from(FieldMask::XYZW.0) << 21)
+            | (11u32 << 16)
+            | (11u32 << 11)
+            | (0x0Cu32 << 6)
+            | 0x3D;
+        // B +2 (from pc=5 -> pc_after=6 -> target=8)
+        let l_b_to_8 = (0x20u32 << 25) | 2u32;
+        let l_sub_vi3_1 = (0x09u32 << 25) | (3u32 << 16) | (3u32 << 11) | 1u32;
+        // IBNE vi03, vi00, -10 (from pc=9 -> pc_after=10 -> target=0)
+        let l_ibne_to_0 = (0x29u32 << 25) | (3u32 << 11) | ((-10i16 as u16) & 0x07FF) as u32;
+
+        let prog: &[(u32, u32)] = &[
+            (u_nop, l_lqi_10_1),                                   // [0] LQI vf10, (vi01++)
+            (s2_u(FieldMask::XYZW, 10, 1, 0x18), l_nop),           // [1] MULAx ACC, vf01, vf10x
+            (s2_u(FieldMask::XYZW, 10, 2, 0x09), l_nop),           // [2] MADDAy ACC, vf02, vf10y
+            (s1_u(FieldMask::XYZW, 10, 3, 11, 0x0A), l_nop), // [3] MADDz vf11, vf03, vf10z (populates Xmm6=vf11)
+            (s1_u(FieldMask::XYZW, 1, 11, 12, 0x28), l_mr32_11), // [4] ADD vf12, vf11, vf01 | MR32 vf11, vf11 (invalidates Xmm6)
+            (s1_u(FieldMask::XYZW, 11, 12, 12, 0x2B), l_b_to_8), // [5] MAX vf12, vf12, vf11 | B 8 (direct link to block @ 8)
+            (u_nop, l_nop),                                      // [6] delay slot
+            (u_nop, l_nop),                                      // [7] skipped
+            (s1_u(FieldMask::XYZW, 1, 12, 12, 0x28), l_sub_vi3_1), // [8] ADD vf12, vf12, vf01 | ISUBIU vi03, 1
+            (u_nop, l_ibne_to_0), // [9] IBNE vi03, vi00, 0 (direct link back to block @ 0)
+            (u_nop, l_sqi_12_2),  // [10] delay slot: SQI vf12, (vi02++)
+            (u_nop_e, l_nop),     // [11] NOP[E]
+            (u_nop, l_nop),       // [12] delay slot
+        ];
+        for (idx, &(u, l)) in prog.iter().enumerate() {
+            vu_i.write_micro_pair(idx, u, l);
+        }
+        vu_i.start_micro(0);
+        let mut vu_j = vu_i.clone();
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        vu_i.catch_up(200);
+        jit.catch_up(&mut vu_j, 200);
+        assert_eq!(vu_j.data[4 * 16..7 * 16], vu_i.data[4 * 16..7 * 16]);
+        assert_eq!(vu_j.vf[11], vu_i.vf[11]);
+        assert_eq!(vu_j.vf[12], vu_i.vf[12]);
+        assert_eq!(jit.stats().interp_cycles, 0);
+
+        // Mutate microprogram (bumps `code_gen`) and verify `invalidate_all()` clears
+        // all direct `jmp rel32` links cleanly and matches the interpreter again.
+        vu_i.vi[1] = 0;
+        vu_i.vi[2] = 4;
+        vu_i.vi[3] = 2;
+        vu_j.vi[1] = 0;
+        vu_j.vi[2] = 4;
+        vu_j.vi[3] = 2;
+        vu_i.write_micro_pair(8, s1_u(FieldMask::XYZW, 2, 12, 12, 0x2C), l_sub_vi3_1); // SUB vf12, vf12, vf02
+        vu_j.write_micro_pair(8, s1_u(FieldMask::XYZW, 2, 12, 12, 0x2C), l_sub_vi3_1);
+        vu_i.start_micro(0);
+        vu_j.start_micro(0);
+        vu_i.catch_up(400);
+        jit.catch_up(&mut vu_j, 400);
+        assert_eq!(vu_j.data[4 * 16..6 * 16], vu_i.data[4 * 16..6 * 16]);
+        assert_eq!(vu_j.vf[12], vu_i.vf[12]);
+        assert_eq!(jit.stats().flushes, 1);
     }
 }

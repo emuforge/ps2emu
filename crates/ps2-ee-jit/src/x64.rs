@@ -128,6 +128,13 @@ impl Asm {
         self.labels[label.0] = Some(self.buf.len());
     }
 
+    /// Returns the bound byte offset of `label` within the finished block buffer.
+    #[inline]
+    #[must_use]
+    pub fn label_offset(&self, label: Label) -> usize {
+        self.labels[label.0].expect("x64 label must be bound before querying offset")
+    }
+
     /// Resolves all label fixups and returns the assembled machine code slice.
     pub fn finish(&mut self) -> &[u8] {
         for f in &self.fixups {
@@ -239,6 +246,14 @@ impl Asm {
         let offset = self.buf.len();
         self.emit32(0);
         self.fixups.push(Fixup { offset, label });
+    }
+
+    /// Emits a 5-byte `jmp rel32` initially targeting `fallback` and returns the
+    /// byte offset of the `0xE9` opcode for later direct block-link patching.
+    pub fn jmp_patchable(&mut self, fallback: Label) -> usize {
+        let site = self.buf.len();
+        self.jmp(fallback);
+        site
     }
 
     pub fn jcc(&mut self, cc: Cc, label: Label) {

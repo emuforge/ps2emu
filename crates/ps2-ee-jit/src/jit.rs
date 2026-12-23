@@ -9,6 +9,7 @@
 #![allow(unsafe_code)]
 
 use core::mem::offset_of;
+use std::collections::HashMap;
 
 use forge_jit_memory::CodeMemory;
 use ps2_ee::Ee;
@@ -247,6 +248,28 @@ const fn gpr_lo(idx: usize) -> i32 {
 /// Entry trampoline function type (`RDI = ctx`, `RSI = block_code`).
 type EnterFn = unsafe extern "C" fn(*mut JitContext, *const u8);
 
+/// One patchable 5-byte `jmp rel32` site inside an emitted EE JIT block.
+#[derive(Clone, Copy)]
+struct LinkSite {
+    site: *const u8,
+    fallback: *const u8,
+}
+
+/// Pending direct-link record accumulated while assembling one block.
+#[derive(Clone, Copy)]
+struct PendingLink {
+    site_off: usize,
+    fallback_label: Label,
+    target_pc: u32,
+}
+
+#[inline]
+fn make_jmp_rel32(site: *const u8, target: *const u8) -> [u8; 5] {
+    let rel = (target as isize).wrapping_sub((site as isize).wrapping_add(5)) as i32;
+    let b = rel.to_le_bytes();
+    [0xE9, b[0], b[1], b[2], b[3]]
+}
+
 /// Native x86_64 dynamic recompiler for the PlayStation 2 Emotion Engine.
 pub struct EeJit {
     code: CodeMemory,
@@ -256,6 +279,8 @@ pub struct EeJit {
     dispatch: Vec<DispatchEntry>,
     /// Per-4KiB-page list of occupied `dispatch` slot indices for O(page) SMC invalidation.
     page_slots: Vec<Vec<u32>>,
+    /// Direct `jmp rel32` caller sites keyed by target virtual PC for O(1) linking/unlinking.
+    incoming_links: HashMap<u32, Vec<LinkSite>>,
     ctx: Box<JitContext>,
     asm: Asm,
     cached_tlb_ctx: u64,
@@ -384,6 +409,7 @@ impl EeJit {
             exit_interp_trampoline,
             dispatch,
             page_slots: vec![Vec::new(); RAM_PAGES],
+            incoming_links: HashMap::new(),
             ctx,
             asm,
             cached_tlb_ctx: u64::MAX,
@@ -416,6 +442,7 @@ impl EeJit {
         for slots in &mut self.page_slots {
             slots.clear();
         }
+        self.incoming_links.clear();
         self.ctx.code_page_bitmap.fill(0);
         self.code_page_summary = [0; 2];
         self.cached_tlb_ctx = u64::MAX;
@@ -462,14 +489,35 @@ impl EeJit {
         if self.ctx.code_page_bitmap[word] == 0 {
             self.code_page_summary[word >> 6] &= !(1u64 << (word & 63));
         }
-        for &slot in &self.page_slots[page] {
-            let entry = &mut self.dispatch[slot as usize];
+        let mut slots = core::mem::take(&mut self.page_slots[page]);
+        for &slot in &slots {
+            let entry = self.dispatch[slot as usize];
             if (entry.page_and_len & 0xFFFF) as usize == page {
-                *entry = DispatchEntry::default();
+                self.dispatch[slot as usize] = DispatchEntry::default();
+                if entry.pc != u32::MAX && entry.code != self.exit_interp_trampoline {
+                    self.unlink_pc(entry.pc);
+                }
             }
         }
-        self.page_slots[page].clear();
+        slots.clear();
+        self.page_slots[page] = slots;
         self.stats.page_invalidations += 1;
+    }
+
+    /// Unlinks all direct `jmp rel32` caller sites targeting `pc` back to
+    /// their `lbl_uncompiled` fallback.
+    fn unlink_pc(&mut self, pc: u32) {
+        if let Some(sites) = self.incoming_links.get(&pc) {
+            for &ls in sites {
+                let bytes = make_jmp_rel32(ls.site, ls.fallback);
+                // SAFETY: `EeJit` is not executing compiled code during
+                // invalidation or block installation, and `ls.site`/`ls.fallback`
+                // are valid offsets inside append-only `self.code`.
+                unsafe {
+                    let _ = self.code.patch(ls.site, &bytes);
+                }
+            }
+        }
     }
 
     /// Checks and clears DMA-dirtied physical RAM pages from `bus` in O(1) when
@@ -960,7 +1008,7 @@ impl EeJit {
             self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
             self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
 
-            return self.install_block(start_pc, phys_page, 2);
+            return self.install_block(start_pc, phys_page, 2, &[]);
         }
 
         // Special-case pure 2-instruction `bc0f -1; nop` / `bc0t -1; nop` DMA
@@ -977,6 +1025,7 @@ impl EeJit {
             let is_bc0t = (words[0] & 0x0001_0000) != 0;
             let is_likely = (words[0] & 0x0002_0000) != 0;
             self.asm.clear();
+            let mut pending_links: Vec<PendingLink> = Vec::new();
             let lbl_exit_loop = self.asm.new_label();
             let lbl_near = self.asm.new_label();
             self.asm.test_mi8(Reg::Rbp, OFF_CPCOND0, 1);
@@ -1002,6 +1051,7 @@ impl EeJit {
                 &mut self.asm,
                 start_pc.wrapping_add(8),
                 self.compiled_no_stop_pc,
+                &mut pending_links,
             );
 
             self.asm.bind(lbl_near);
@@ -1011,7 +1061,7 @@ impl EeJit {
             self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
             self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
 
-            return self.install_block(start_pc, phys_page, 2);
+            return self.install_block(start_pc, phys_page, 2, &pending_links);
         }
 
         // First scan how many instructions this block will cover so we can emit
@@ -1044,6 +1094,13 @@ impl EeJit {
             // `exit_interp_trampoline` so subsequent hits skip `compile_block`
             // completely (zero code-cache allocation; invalidated on SMC/DMA).
             let slot = ((start_pc >> 2) & DISPATCH_MASK) as usize;
+            let evicted = self.dispatch[slot];
+            if evicted.pc != u32::MAX
+                && !evicted.code.is_null()
+                && evicted.code != self.exit_interp_trampoline
+            {
+                self.unlink_pc(evicted.pc);
+            }
             let page_and_len = (phys_page as u32) | (1u32 << 16);
             self.dispatch[slot] =
                 DispatchEntry { pc: start_pc, page_and_len, code: self.exit_interp_trampoline };
@@ -1058,6 +1115,7 @@ impl EeJit {
         self.asm.clear();
         let mut slow_stubs: Vec<SlowStub> = Vec::new();
         let mut cold_mem_stubs: Vec<ColdMemStub> = Vec::new();
+        let mut pending_links: Vec<PendingLink> = Vec::new();
         let lbl_near = self.asm.new_label();
         let lbl_loop_top = self.asm.new_label();
 
@@ -1113,6 +1171,7 @@ impl EeJit {
                 start_pc.wrapping_add((block_len * 4) as u32),
                 lbl_loop_top,
                 self.compiled_no_stop_pc,
+                &mut pending_links,
             );
         }
 
@@ -1158,6 +1217,7 @@ impl EeJit {
                 &mut guards,
                 &mut slow_stubs,
                 &mut cold_mem_stubs,
+                &mut pending_links,
             );
         } else if stopped_uninlineable {
             let next_pc = start_pc.wrapping_add((block_len * 4) as u32);
@@ -1170,7 +1230,12 @@ impl EeJit {
         } else {
             let next_pc = start_pc.wrapping_add((block_len * 4) as u32);
             self.asm.add_ri64(Reg::R13, block_len as i32);
-            emit_chain_dispatch_const(&mut self.asm, next_pc, self.compiled_no_stop_pc);
+            emit_chain_dispatch_const(
+                &mut self.asm,
+                next_pc,
+                self.compiled_no_stop_pc,
+                &mut pending_links,
+            );
         }
 
         // Near-limit exit stub.
@@ -1244,7 +1309,7 @@ impl EeJit {
             self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
         }
 
-        self.install_block(start_pc, phys_page, block_len as u16)
+        self.install_block(start_pc, phys_page, block_len as u16, &pending_links)
     }
 
     fn install_block(
@@ -1252,11 +1317,20 @@ impl EeJit {
         start_pc: u32,
         phys_page: usize,
         block_len: u16,
+        pending_links: &[PendingLink],
     ) -> Option<(*const u8, u16)> {
         self.code.align(16);
         let bytes = self.asm.finish();
         let ptr = self.code.push(bytes)?;
         let slot = ((start_pc >> 2) & DISPATCH_MASK) as usize;
+        let evicted = self.dispatch[slot];
+        if evicted.pc != u32::MAX
+            && evicted.pc != start_pc
+            && !evicted.code.is_null()
+            && evicted.code != self.exit_interp_trampoline
+        {
+            self.unlink_pc(evicted.pc);
+        }
         let page_and_len = (phys_page as u32) | (u32::from(block_len) << 16);
         self.dispatch[slot] = DispatchEntry { pc: start_pc, page_and_len, code: ptr };
         let w = phys_page >> 6;
@@ -1265,6 +1339,40 @@ impl EeJit {
         self.code_page_summary[w >> 6] |= 1u64 << (w & 63);
         self.page_slots[phys_page].push(slot as u32);
         self.stats.blocks_compiled += 1;
+
+        // Register outgoing static `jmp rel32` sites from this block and patch any
+        // whose target is already compiled.
+        for &pl in pending_links {
+            let site = ptr.wrapping_add(pl.site_off);
+            let fallback = ptr.wrapping_add(self.asm.label_offset(pl.fallback_label));
+            self.incoming_links.entry(pl.target_pc).or_default().push(LinkSite { site, fallback });
+            let tslot = ((pl.target_pc >> 2) & DISPATCH_MASK) as usize;
+            let tentry = self.dispatch[tslot];
+            if tentry.pc == pl.target_pc
+                && !tentry.code.is_null()
+                && tentry.code != self.exit_interp_trampoline
+            {
+                let patch = make_jmp_rel32(site, tentry.code);
+                // SAFETY: Nothing executes inside `self.code` during `install_block`,
+                // and `site` points to the 5-byte `0xE9 rel32` just pushed into `self.code`.
+                unsafe {
+                    let _ = self.code.patch(site, &patch);
+                }
+            }
+        }
+
+        // Patch any existing callers waiting on `start_pc` to jump directly to `ptr`.
+        if let Some(sites) = self.incoming_links.get(&start_pc) {
+            for &ls in sites {
+                let patch = make_jmp_rel32(ls.site, ptr);
+                // SAFETY: Nothing executes inside `self.code` during `install_block`,
+                // and `ls.site` is a valid 5-byte `jmp rel32` site in `self.code`.
+                unsafe {
+                    let _ = self.code.patch(ls.site, &patch);
+                }
+            }
+        }
+
         Some((ptr, block_len))
     }
 }
@@ -1678,6 +1786,7 @@ fn analyze_countdown_loop(body: &[u32], br: Word, start_pc: u32) -> Option<Count
 /// Emits an O(1) fast-forward preamble for a validated [`CountdownLoop`],
 /// advancing either the entire loop (`c0 * block_len <= r14 - r13`) or the
 /// maximum whole number of iterations that fits inside `r14 - r13`.
+#[allow(clippy::too_many_arguments)]
 fn emit_countdown_fast_forward(
     a: &mut Asm,
     info: &CountdownLoop,
@@ -1686,6 +1795,7 @@ fn emit_countdown_fast_forward(
     fallthrough: u32,
     lbl_loop_top: Label,
     no_stop_pc: bool,
+    pending_links: &mut Vec<PendingLink>,
 ) {
     let lbl_partial = a.new_label();
     let lbl_apply_updates = a.new_label();
@@ -1756,10 +1866,10 @@ fn emit_countdown_fast_forward(
     a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(info.ctr));
     a.test_rr64(Reg::Rax, Reg::Rax);
     a.jcc(Cc::Ne, lbl_exit_partial);
-    emit_chain_dispatch_const(a, fallthrough, no_stop_pc);
+    emit_chain_dispatch_const(a, fallthrough, no_stop_pc, pending_links);
 
     a.bind(lbl_exit_partial);
-    emit_chain_dispatch_const(a, start_pc, no_stop_pc);
+    emit_chain_dispatch_const(a, start_pc, no_stop_pc, pending_links);
 }
 
 /// Translates a fetch PC to a physical offset inside 32 MiB EE Main RAM.
@@ -1843,9 +1953,14 @@ fn emit_trampolines(
     Ok((enter_fn, exit_ptr, exit_interp_ptr))
 }
 
-/// Emits direct block-to-block dispatch chaining for a compile-time constant
-/// `target_pc` (avoiding runtime slot shifts/masks and KSEG privilege checks).
-fn emit_chain_dispatch_const(a: &mut Asm, target_pc: u32, no_stop_pc: bool) {
+/// Emits direct block-to-block `jmp rel32` chaining for a compile-time constant
+/// `target_pc` (zero 16 MiB dispatch table read, zero tag check, zero indirect jump).
+fn emit_chain_dispatch_const(
+    a: &mut Asm,
+    target_pc: u32,
+    no_stop_pc: bool,
+    pending_links: &mut Vec<PendingLink>,
+) {
     let lbl_limit = a.new_label();
     let lbl_uncompiled = a.new_label();
 
@@ -1872,12 +1987,8 @@ fn emit_chain_dispatch_const(a: &mut Asm, target_pc: u32, no_stop_pc: bool) {
     a.cmp_rr64(Reg::R13, Reg::R14);
     a.jcc(Cc::Ae, lbl_limit);
 
-    let slot_off = (((target_pc >> 2) & DISPATCH_MASK) << 4) as i32;
-    a.cmp_mi32(Reg::R15, slot_off, target_pc);
-    a.jcc(Cc::Ne, lbl_uncompiled);
-    // `exit_interp_ptr` (stored in dispatch slots for non-inlineable PCs) expects EDI = target_pc.
-    a.mov_ri32(Reg::Rdi, target_pc);
-    a.jmp_mem(Reg::R15, slot_off + 8);
+    let site_off = a.jmp_patchable(lbl_uncompiled);
+    pending_links.push(PendingLink { site_off, fallback_label: lbl_uncompiled, target_pc });
 
     a.bind(lbl_limit);
     a.mov_mi32(Reg::Rbp, OFF_PC, target_pc);
@@ -1894,11 +2005,16 @@ fn emit_chain_dispatch_const(a: &mut Asm, target_pc: u32, no_stop_pc: bool) {
     a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
 }
 
-/// Emits 2-way static direct chaining for a conditional branch with `EDI` holding
-/// either `taken_pc` or `fallthrough_pc`. Each target gets its own constant-offset
-/// `jmp [r15 + slot_off + 8]` so the CPU's indirect branch predictor sees a 100%
-/// monomorphic target at each jump site while avoiding runtime slot shifts/masks.
-fn emit_chain_dispatch_pair(a: &mut Asm, taken_pc: u32, fallthrough_pc: u32, no_stop_pc: bool) {
+/// Emits 2-way direct `jmp rel32` chaining for a conditional branch with `EDI`
+/// holding either `taken_pc` or `fallthrough_pc` (zero dispatch table read,
+/// zero tag compare, zero indirect jump on either arm).
+fn emit_chain_dispatch_pair(
+    a: &mut Asm,
+    taken_pc: u32,
+    fallthrough_pc: u32,
+    no_stop_pc: bool,
+    pending_links: &mut Vec<PendingLink>,
+) {
     let lbl_limit = a.new_label();
     let lbl_uncompiled = a.new_label();
     let lbl_taken = a.new_label();
@@ -1930,20 +2046,23 @@ fn emit_chain_dispatch_pair(a: &mut Asm, taken_pc: u32, fallthrough_pc: u32, no_
     a.cmp_rr64(Reg::R13, Reg::R14);
     a.jcc(Cc::Ae, lbl_limit);
 
-    let taken_off = (((taken_pc >> 2) & DISPATCH_MASK) << 4) as i32;
-    let fall_off = (((fallthrough_pc >> 2) & DISPATCH_MASK) << 4) as i32;
-
     a.cmp_ri32(Reg::Rdi, taken_pc as i32);
     a.jcc(Cc::E, lbl_taken);
 
-    a.cmp_mi32(Reg::R15, fall_off, fallthrough_pc);
-    a.jcc(Cc::Ne, lbl_uncompiled);
-    a.jmp_mem(Reg::R15, fall_off + 8);
+    let fall_site = a.jmp_patchable(lbl_uncompiled);
+    pending_links.push(PendingLink {
+        site_off: fall_site,
+        fallback_label: lbl_uncompiled,
+        target_pc: fallthrough_pc,
+    });
 
     a.bind(lbl_taken);
-    a.cmp_mi32(Reg::R15, taken_off, taken_pc);
-    a.jcc(Cc::Ne, lbl_uncompiled);
-    a.jmp_mem(Reg::R15, taken_off + 8);
+    let taken_site = a.jmp_patchable(lbl_uncompiled);
+    pending_links.push(PendingLink {
+        site_off: taken_site,
+        fallback_label: lbl_uncompiled,
+        target_pc: taken_pc,
+    });
 
     a.bind(lbl_limit);
     a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
@@ -5280,6 +5399,7 @@ fn emit_branch_and_delay(
     guards: &mut BlockGuards,
     slow_stubs: &mut Vec<SlowStub>,
     cold_mem_stubs: &mut Vec<ColdMemStub>,
+    pending_links: &mut Vec<PendingLink>,
 ) {
     let fallthrough = br_pc.wrapping_add(8);
     let rel_target = ds_pc.wrapping_add((br.simm() as u32) << 2);
@@ -5423,10 +5543,10 @@ fn emit_branch_and_delay(
     };
     let is_cond_pair = const_target.is_none() && br.op() != op::SPECIAL;
     let can_self_loop = is_cond_pair && rel_target == start_pc;
-    let emit_fast_tail = |a: &mut Asm| {
+    let mut emit_fast_tail = |a: &mut Asm| {
         a.add_ri64(Reg::R13, cycles_before_br + 2);
         if let Some(target_pc) = const_target {
-            emit_chain_dispatch_const(a, target_pc, no_stop_pc);
+            emit_chain_dispatch_const(a, target_pc, no_stop_pc, pending_links);
             return;
         }
         a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
@@ -5479,11 +5599,11 @@ fn emit_branch_and_delay(
                 a.cmp_rr64(Reg::Rax, Reg::R14);
                 a.jcc(Cc::Be, lbl_loop_top);
             }
-            emit_chain_dispatch_const(a, start_pc, no_stop_pc);
+            emit_chain_dispatch_const(a, start_pc, no_stop_pc, pending_links);
             a.bind(lbl_not_self);
-            emit_chain_dispatch_const(a, fallthrough, no_stop_pc);
+            emit_chain_dispatch_const(a, fallthrough, no_stop_pc, pending_links);
         } else if is_cond_pair {
-            emit_chain_dispatch_pair(a, rel_target, fallthrough, no_stop_pc);
+            emit_chain_dispatch_pair(a, rel_target, fallthrough, no_stop_pc, pending_links);
         } else {
             emit_chain_dispatch(a, no_stop_pc);
         }
@@ -5524,7 +5644,7 @@ fn emit_branch_and_delay(
         // Likely branch NOT taken: delay slot is nullified (`+1` cycle, jump to `fallthrough`).
         a.bind(lbl_not_taken_likely);
         a.add_ri64(Reg::R13, cycles_before_br + 1);
-        emit_chain_dispatch_const(a, fallthrough, no_stop_pc);
+        emit_chain_dispatch_const(a, fallthrough, no_stop_pc, pending_links);
     }
 }
 
@@ -6017,131 +6137,131 @@ mod tests {
         }
     }
 
+    struct Vu0MockBus {
+        ram: Vec<u8>,
+        scratchpad: Vec<u8>,
+        vf: [[u32; 4]; 32],
+        acc: [u32; 4],
+        q: u32,
+        i_reg: u32,
+        mac: u16,
+        status: u16,
+        helper_calls: usize,
+    }
+
+    impl Vu0MockBus {
+        fn new() -> Self {
+            let mut vf = [[0u32; 4]; 32];
+            vf[0] = [0, 0, 0, 0x3F80_0000];
+            Self {
+                ram: vec![0u8; RAM_LEN],
+                scratchpad: vec![0u8; SCRATCHPAD_LEN as usize],
+                vf,
+                acc: [0; 4],
+                q: 0x3F80_0000,
+                i_reg: 0xBF80_0000, // -1.0
+                mac: 0,
+                status: 0,
+                helper_calls: 0,
+            }
+        }
+
+        fn write_words(&mut self, addr: u32, words: &[u32]) {
+            let mut off = (addr as usize) & (RAM_LEN - 1);
+            for &w in words {
+                self.ram[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                off += 4;
+            }
+        }
+    }
+
+    impl Device for Vu0MockBus {
+        fn read8(&mut self, offset: u32, _now: Cycle) -> (u8, Cost) {
+            (self.ram.get(offset as usize).copied().unwrap_or(0), 0)
+        }
+        fn read16(&mut self, offset: u32, _now: Cycle) -> (u16, Cost) {
+            let b = self.ram.get(offset as usize..offset as usize + 2).unwrap_or(&[0; 2]);
+            (u16::from_le_bytes([b[0], b[1]]), 0)
+        }
+        fn read32(&mut self, offset: u32, _now: Cycle) -> (u32, Cost) {
+            let b = self.ram.get(offset as usize..offset as usize + 4).unwrap_or(&[0; 4]);
+            (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), 0)
+        }
+        fn read64(&mut self, offset: u32, _now: Cycle) -> (u64, Cost) {
+            let b = self.ram.get(offset as usize..offset as usize + 8).unwrap_or(&[0; 8]);
+            (u64::from_le_bytes(b.try_into().unwrap()), 0)
+        }
+        fn read128(&mut self, offset: u32, _now: Cycle) -> (u128, Cost) {
+            let b = self.ram.get(offset as usize..offset as usize + 16).unwrap_or(&[0; 16]);
+            (u128::from_le_bytes(b.try_into().unwrap()), 0)
+        }
+        fn write8(&mut self, offset: u32, value: u8, _now: Cycle) -> Cost {
+            if let Some(s) = self.ram.get_mut(offset as usize) {
+                *s = value;
+            }
+            0
+        }
+        fn write16(&mut self, offset: u32, value: u16, _now: Cycle) -> Cost {
+            if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 2) {
+                s.copy_from_slice(&value.to_le_bytes());
+            }
+            0
+        }
+        fn write32(&mut self, offset: u32, value: u32, _now: Cycle) -> Cost {
+            if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 4) {
+                s.copy_from_slice(&value.to_le_bytes());
+            }
+            0
+        }
+        fn write64(&mut self, offset: u32, value: u64, _now: Cycle) -> Cost {
+            if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 8) {
+                s.copy_from_slice(&value.to_le_bytes());
+            }
+            0
+        }
+        fn write128(&mut self, offset: u32, value: u128, _now: Cycle) -> Cost {
+            if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 16) {
+                s.copy_from_slice(&value.to_le_bytes());
+            }
+            0
+        }
+    }
+
+    impl EeBus for Vu0MockBus {
+        fn scratchpad(&mut self, _now: Cycle) -> &mut [u8] {
+            &mut self.scratchpad
+        }
+        fn exec_cop2(&mut self, _word: u32, _rt: [u32; 4], _now: Cycle) -> Cop2Outcome {
+            self.helper_calls += 1;
+            Cop2Outcome::Completed
+        }
+        fn lqc2(&mut self, _ft: u8, _value: [u32; 4], _now: Cycle) {}
+        fn sqc2(&mut self, _ft: u8, _now: Cycle) -> [u32; 4] {
+            [0; 4]
+        }
+        fn fast_ram(&self) -> Option<&[u8]> {
+            Some(&self.ram)
+        }
+        fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
+            Some(&mut self.ram)
+        }
+        fn fast_vu0_ptrs_mut(
+            &mut self,
+        ) -> Option<(&mut [[u32; 4]; 32], &mut [u32; 4], &mut u32, &mut u32, &mut u16, &mut u16)>
+        {
+            Some((
+                &mut self.vf,
+                &mut self.acc,
+                &mut self.q,
+                &mut self.i_reg,
+                &mut self.mac,
+                &mut self.status,
+            ))
+        }
+    }
+
     #[test]
     fn jit_inline_sse2_cop2_vmax_vmin_vitof_vwaitq_and_mac_status_lut() {
-        struct Vu0MockBus {
-            ram: Vec<u8>,
-            scratchpad: Vec<u8>,
-            vf: [[u32; 4]; 32],
-            acc: [u32; 4],
-            q: u32,
-            i_reg: u32,
-            mac: u16,
-            status: u16,
-            helper_calls: usize,
-        }
-
-        impl Vu0MockBus {
-            fn new() -> Self {
-                let mut vf = [[0u32; 4]; 32];
-                vf[0] = [0, 0, 0, 0x3F80_0000];
-                Self {
-                    ram: vec![0u8; RAM_LEN],
-                    scratchpad: vec![0u8; SCRATCHPAD_LEN as usize],
-                    vf,
-                    acc: [0; 4],
-                    q: 0x3F80_0000,
-                    i_reg: 0xBF80_0000, // -1.0
-                    mac: 0,
-                    status: 0,
-                    helper_calls: 0,
-                }
-            }
-
-            fn write_words(&mut self, addr: u32, words: &[u32]) {
-                let mut off = (addr as usize) & (RAM_LEN - 1);
-                for &w in words {
-                    self.ram[off..off + 4].copy_from_slice(&w.to_le_bytes());
-                    off += 4;
-                }
-            }
-        }
-
-        impl Device for Vu0MockBus {
-            fn read8(&mut self, offset: u32, _now: Cycle) -> (u8, Cost) {
-                (self.ram.get(offset as usize).copied().unwrap_or(0), 0)
-            }
-            fn read16(&mut self, offset: u32, _now: Cycle) -> (u16, Cost) {
-                let b = self.ram.get(offset as usize..offset as usize + 2).unwrap_or(&[0; 2]);
-                (u16::from_le_bytes([b[0], b[1]]), 0)
-            }
-            fn read32(&mut self, offset: u32, _now: Cycle) -> (u32, Cost) {
-                let b = self.ram.get(offset as usize..offset as usize + 4).unwrap_or(&[0; 4]);
-                (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), 0)
-            }
-            fn read64(&mut self, offset: u32, _now: Cycle) -> (u64, Cost) {
-                let b = self.ram.get(offset as usize..offset as usize + 8).unwrap_or(&[0; 8]);
-                (u64::from_le_bytes(b.try_into().unwrap()), 0)
-            }
-            fn read128(&mut self, offset: u32, _now: Cycle) -> (u128, Cost) {
-                let b = self.ram.get(offset as usize..offset as usize + 16).unwrap_or(&[0; 16]);
-                (u128::from_le_bytes(b.try_into().unwrap()), 0)
-            }
-            fn write8(&mut self, offset: u32, value: u8, _now: Cycle) -> Cost {
-                if let Some(s) = self.ram.get_mut(offset as usize) {
-                    *s = value;
-                }
-                0
-            }
-            fn write16(&mut self, offset: u32, value: u16, _now: Cycle) -> Cost {
-                if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 2) {
-                    s.copy_from_slice(&value.to_le_bytes());
-                }
-                0
-            }
-            fn write32(&mut self, offset: u32, value: u32, _now: Cycle) -> Cost {
-                if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 4) {
-                    s.copy_from_slice(&value.to_le_bytes());
-                }
-                0
-            }
-            fn write64(&mut self, offset: u32, value: u64, _now: Cycle) -> Cost {
-                if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 8) {
-                    s.copy_from_slice(&value.to_le_bytes());
-                }
-                0
-            }
-            fn write128(&mut self, offset: u32, value: u128, _now: Cycle) -> Cost {
-                if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 16) {
-                    s.copy_from_slice(&value.to_le_bytes());
-                }
-                0
-            }
-        }
-
-        impl EeBus for Vu0MockBus {
-            fn scratchpad(&mut self, _now: Cycle) -> &mut [u8] {
-                &mut self.scratchpad
-            }
-            fn exec_cop2(&mut self, _word: u32, _rt: [u32; 4], _now: Cycle) -> Cop2Outcome {
-                self.helper_calls += 1;
-                Cop2Outcome::Completed
-            }
-            fn lqc2(&mut self, _ft: u8, _value: [u32; 4], _now: Cycle) {}
-            fn sqc2(&mut self, _ft: u8, _now: Cycle) -> [u32; 4] {
-                [0; 4]
-            }
-            fn fast_ram(&self) -> Option<&[u8]> {
-                Some(&self.ram)
-            }
-            fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
-                Some(&mut self.ram)
-            }
-            fn fast_vu0_ptrs_mut(
-                &mut self,
-            ) -> Option<(&mut [[u32; 4]; 32], &mut [u32; 4], &mut u32, &mut u32, &mut u16, &mut u16)>
-            {
-                Some((
-                    &mut self.vf,
-                    &mut self.acc,
-                    &mut self.q,
-                    &mut self.i_reg,
-                    &mut self.mac,
-                    &mut self.status,
-                ))
-            }
-        }
-
         let cop2_s1 = |dest: u32, ft: u32, fs: u32, fd: u32, func: u32| -> u32 {
             (0x12 << 26) | (1 << 25) | (dest << 21) | (ft << 16) | (fs << 11) | (fd << 6) | func
         };
@@ -6265,5 +6385,148 @@ mod tests {
         let _ = jit.run_slice(&mut ee, 200, u32::MAX, u32::MAX, &mut bus, |_, _| 200);
         assert!(jit.compiled_no_stop_pc);
         assert_eq!(ee.gpr[4].lo_u64(), 33);
+    }
+
+    #[test]
+    fn jit_direct_link_smc_unlink_and_relink() {
+        // Block A (page 0x100 @ 0x0010_0000) calls Block B (page 0x101 @ 0x0010_1000)
+        // via direct `jmp rel32`. After two iterations establish bidirectional links,
+        // Block A overwrites Block B's `addiu $4, $4, 3` with `addiu $4, $4, 100`
+        // via `sw`, forcing `invalidate_page(0x101)` to unlink Block A's `jmp rel32`
+        // back to `lbl_uncompiled` and re-link to the newly compiled Block B.
+        let mut bus_i = TestBus::new();
+        let block_a = [
+            0x2401_0002, // 00: addiu $1, $0, 2 (loop count before SMC)
+            0x3C02_0010, // 04: lui   $2, 0x0010
+            0x3442_1000, // 08: ori   $2, $2, 0x1000 (addr of Block B)
+            0x3C03_2484, // 0C: lui   $3, 0x2484
+            0x3463_0064, // 10: ori   $3, $3, 0x0064 (`addiu $4, $4, 100`)
+            // loop1 (0x0010_0014):
+            0x0C04_0400, // 14: jal   0x0010_1000 (Block B)
+            0x0000_0000, // 18: nop
+            0x2421_FFFF, // 1C: addiu $1, $1, -1
+            0x1420_FFFC, // 20: bne   $1, $0, loop1 (-4 -> 0x14)
+            0x0000_0000, // 24: nop
+            // Self-modify Block B on page 0x101 and call it again!
+            0xAC43_0000, // 28: sw    $3, 0($2)
+            0x0C04_0400, // 2C: jal   0x0010_1000 (must hit unlinked fallback -> recompile!)
+            0x0000_0000, // 30: nop
+            0x1000_FFFF, // 34: beq   $0, $0, -1
+            0x0000_0000, // 38: nop
+        ];
+        let block_b = [
+            0x2484_0003, // 00: addiu $4, $4, 3
+            0x03E0_0008, // 04: jr    $ra
+            0x0000_0000, // 08: nop
+        ];
+        bus_i.write_words(0x0010_0000, &block_a);
+        bus_i.write_words(0x0010_1000, &block_b);
+        let mut bus_j = TestBus::new();
+        bus_j.write_words(0x0010_0000, &block_a);
+        bus_j.write_words(0x0010_1000, &block_b);
+
+        let mut ee_i = Ee::new();
+        ee_i.pc = 0x0010_0000;
+        ee_i.next_pc = 0x0010_0004;
+        let mut ee_j = ee_i.clone();
+
+        while ee_i.at < 80 {
+            ee_i.step(&mut bus_i);
+        }
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        let _ = jit.run_slice(&mut ee_j, 80, u32::MAX, u32::MAX, &mut bus_j, |_, _| 80);
+
+        assert_eq!(ee_j.gpr[4].lo_u64(), 106, "expected 3 + 3 + 100 after SMC unlink/relink");
+        assert_eq!(ee_j.gpr[4].lo_u64(), ee_i.gpr[4].lo_u64());
+        assert_eq!(ee_j.pc, ee_i.pc);
+        assert!(jit.stats().page_invalidations >= 1);
+    }
+
+    #[test]
+    fn jit_direct_link_slot_collision_eviction_and_smc_unlink() {
+        // Exercises 4 MiB dispatch-slot collision eviction in BOTH `install_block`
+        // (`B2` at +4 MiB) and the `block_len == 0` `exit_interp_trampoline` path
+        // (`B3` at +8 MiB), followed by SMC on the evicted block `B1` while its
+        // dispatch slot is occupied by the colliding block.
+        let mut bus_i = TestBus::new();
+        let block_a = [
+            0x2401_0000, // 00: addiu $1, $0, 0 (iter = 0)
+            0x3C02_0010, // 04: lui   $2, 0x0010
+            0x3442_1000, // 08: ori   $2, $2, 0x1000 (&B1)
+            // loop (0x0010_000C):
+            0x0C04_0400, // 0C: jal   0x0010_1000 (B1) -- reused direct-link site!
+            0x0000_0000, // 10: nop
+            0x1420_0009, // 14: bne   $1, $0, check_iter1 (0x18 + 9*4 = 0x3C)
+            0x0000_0000, // 18: nop
+            // iter 0: evict B1 via compiled B2 (+4 MiB), then SMC B1 -> +100
+            0x0C14_0400, // 1C: jal   0x0050_1000 (B2, same slot as B1)
+            0x0000_0000, // 20: nop
+            0x3C03_2484, // 24: lui   $3, 0x2484
+            0x3463_0064, // 28: ori   $3, $3, 0x0064 (`addiu $4, $4, 100`)
+            0xAC43_0000, // 2C: sw    $3, 0($2) (SMC B1 while slot holds B2!)
+            0x2421_0001, // 30: addiu $1, $1, 1 (iter = 1)
+            0x1000_FFF5, // 34: beq   $0, $0, loop (0x38 - 11*4 = 0x0C)
+            0x0000_0000, // 38: nop
+            // check_iter1 (0x0010_003C):
+            0x2405_0001, // 3C: addiu $5, $0, 1
+            0x1425_0009, // 40: bne   $1, $5, done (0x44 + 9*4 = 0x68)
+            0x0000_0000, // 44: nop
+            // iter 1: evict B1 via non-inlineable B3 (+8 MiB, `block_len == 0`), then SMC B1 -> +1000
+            0x0C24_0400, // 48: jal   0x0090_1000 (B3, same slot as B1, starts with `tlbr`)
+            0x0000_0000, // 4C: nop
+            0x3C03_2484, // 50: lui   $3, 0x2484
+            0x3463_03E8, // 54: ori   $3, $3, 0x03E8 (`addiu $4, $4, 1000`)
+            0xAC43_0000, // 58: sw    $3, 0($2) (SMC B1 while slot holds B3!)
+            0x2421_0001, // 5C: addiu $1, $1, 1 (iter = 2)
+            0x1000_FFEA, // 60: beq   $0, $0, loop (0x64 - 22*4 = 0x0C)
+            0x0000_0000, // 64: nop
+            // done (0x0010_0068):
+            0x1000_FFFF, // 68: beq   $0, $0, -1
+            0x0000_0000, // 6C: nop
+        ];
+        let block_b1 = [
+            0x2484_0003, // addiu $4, $4, 3
+            0x03E0_0008, // jr    $ra
+            0x0000_0000, // nop
+        ];
+        let block_b2 = [
+            0x2484_000A, // addiu $4, $4, 10
+            0x03E0_0008, // jr    $ra
+            0x0000_0000, // nop
+        ];
+        let block_b3 = [
+            0x4200_0001, // tlbr (non-inlineable -> caches exit_interp_trampoline in same slot!)
+            0x2484_0014, // addiu $4, $4, 20
+            0x03E0_0008, // jr    $ra
+            0x0000_0000, // nop
+        ];
+        bus_i.write_words(0x0010_0000, &block_a);
+        bus_i.write_words(0x0010_1000, &block_b1);
+        bus_i.write_words(0x0050_1000, &block_b2);
+        bus_i.write_words(0x0090_1000, &block_b3);
+        let mut bus_j = TestBus::new();
+        bus_j.write_words(0x0010_0000, &block_a);
+        bus_j.write_words(0x0010_1000, &block_b1);
+        bus_j.write_words(0x0050_1000, &block_b2);
+        bus_j.write_words(0x0090_1000, &block_b3);
+
+        let mut ee_i = Ee::new();
+        ee_i.pc = 0x0010_0000;
+        ee_i.next_pc = 0x0010_0004;
+        let mut ee_j = ee_i.clone();
+
+        while ee_i.at < 120 {
+            ee_i.step(&mut bus_i);
+        }
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        let _ = jit.run_slice(&mut ee_j, 120, u32::MAX, u32::MAX, &mut bus_j, |_, _| 120);
+
+        assert_eq!(
+            ee_j.gpr[4].lo_u64(),
+            1133,
+            "expected 3 + 10 + 100 + 20 + 1000 after colliding-slot evictions and SMC"
+        );
+        assert_eq!(ee_j.gpr[4].lo_u64(), ee_i.gpr[4].lo_u64());
+        assert_eq!(ee_j.pc, ee_i.pc);
     }
 }
