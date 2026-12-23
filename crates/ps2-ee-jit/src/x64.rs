@@ -1064,6 +1064,14 @@ impl Asm {
         self.emit(imm);
     }
 
+    /// `cmp byte [base + index << scale + disp], imm8`.
+    pub fn cmp_mi8_sib(&mut self, base: Reg, index: Reg, scale: u8, disp: i32, imm: u8) {
+        self.rex(false, 0, index.hi(), base.hi());
+        self.emit(0x80);
+        self.modrm_sib(7, base, index, scale, disp);
+        self.emit(imm);
+    }
+
     /// `bt [base + disp], bit_reg` (sets CF to bit `bit_reg` in bitmap at `[base + disp]`).
     pub fn bt_mr64(&mut self, base: Reg, disp: i32, bit_reg: Reg) {
         self.rex(true, bit_reg.hi(), 0, base.hi());

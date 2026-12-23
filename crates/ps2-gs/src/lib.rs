@@ -780,9 +780,11 @@ impl Gs {
             v: ((self.uv >> 16) & 0x3FFF) as u16,
         };
 
+        let id = self.backend.next_vertex_id;
+        self.backend.next_vertex_id = id + 1;
         match attrs.prim_type {
             PrimType::Point => {
-                self.vtx_queue[0] = vtx;
+                self.queue_vertex(0, vtx, id);
                 if drawing_kick {
                     self.kick_draw(attrs, 1);
                 }
@@ -790,10 +792,10 @@ impl Gs {
             }
             PrimType::Line | PrimType::Sprite => {
                 if self.vtx_count == 0 {
-                    self.vtx_queue[0] = vtx;
+                    self.queue_vertex(0, vtx, id);
                     self.vtx_count = 1;
                 } else {
-                    self.vtx_queue[1] = vtx;
+                    self.queue_vertex(1, vtx, id);
                     if drawing_kick {
                         self.kick_draw(attrs, 2);
                     }
@@ -802,28 +804,28 @@ impl Gs {
             }
             PrimType::LineStrip => {
                 if self.vtx_count == 0 {
-                    self.vtx_queue[0] = vtx;
+                    self.queue_vertex(0, vtx, id);
                     self.vtx_count = 1;
                 } else {
-                    self.vtx_queue[1] = vtx;
+                    self.queue_vertex(1, vtx, id);
                     if drawing_kick {
                         self.kick_draw(attrs, 2);
                     }
-                    self.vtx_queue[0] = vtx;
+                    self.queue_vertex(0, vtx, id);
                     self.vtx_count = 1;
                 }
             }
             PrimType::Triangle => match self.vtx_count {
                 0 => {
-                    self.vtx_queue[0] = vtx;
+                    self.queue_vertex(0, vtx, id);
                     self.vtx_count = 1;
                 }
                 1 => {
-                    self.vtx_queue[1] = vtx;
+                    self.queue_vertex(1, vtx, id);
                     self.vtx_count = 2;
                 }
                 _ => {
-                    self.vtx_queue[2] = vtx;
+                    self.queue_vertex(2, vtx, id);
                     if drawing_kick {
                         self.kick_draw(attrs, 3);
                     }
@@ -832,43 +834,50 @@ impl Gs {
             },
             PrimType::TriangleStrip => match self.vtx_count {
                 0 => {
-                    self.vtx_queue[0] = vtx;
+                    self.queue_vertex(0, vtx, id);
                     self.vtx_count = 1;
                 }
                 1 => {
-                    self.vtx_queue[1] = vtx;
+                    self.queue_vertex(1, vtx, id);
                     self.vtx_count = 2;
                 }
                 _ => {
-                    self.vtx_queue[2] = vtx;
+                    self.queue_vertex(2, vtx, id);
                     if drawing_kick {
                         self.kick_draw(attrs, 3);
                     }
                     self.vtx_queue[0] = self.vtx_queue[1];
-                    self.vtx_queue[1] = vtx;
+                    self.backend.vertex_ids[0] = self.backend.vertex_ids[1];
+                    self.queue_vertex(1, vtx, id);
                     self.vtx_count = 2;
                 }
             },
             PrimType::TriangleFan => match self.vtx_count {
                 0 => {
-                    self.vtx_queue[0] = vtx;
+                    self.queue_vertex(0, vtx, id);
                     self.vtx_count = 1;
                 }
                 1 => {
-                    self.vtx_queue[1] = vtx;
+                    self.queue_vertex(1, vtx, id);
                     self.vtx_count = 2;
                 }
                 _ => {
-                    self.vtx_queue[2] = vtx;
+                    self.queue_vertex(2, vtx, id);
                     if drawing_kick {
                         self.kick_draw(attrs, 3);
                     }
-                    self.vtx_queue[1] = vtx;
+                    self.queue_vertex(1, vtx, id);
                     self.vtx_count = 2;
                 }
             },
             PrimType::Reserved => {}
         }
+    }
+
+    #[inline(always)]
+    fn queue_vertex(&mut self, at: usize, vtx: Vertex, id: u64) {
+        self.vtx_queue[at] = vtx;
+        self.backend.vertex_ids[at] = id;
     }
 
     /// Reads the active display frame into `out_rgba`, using the attached
@@ -942,6 +951,7 @@ impl Gs {
                 self.backend.draw_state_gen,
                 self.clut.generation.0,
                 &self.vtx_queue,
+                &self.backend.vertex_ids,
             )
         {
             return;
@@ -964,6 +974,7 @@ impl Gs {
                 scanmsk: self.scanmsk,
                 vertices: self.vtx_queue,
                 vertex_count: count,
+                vertex_ids: self.backend.vertex_ids,
                 state_gen,
             };
             if let Some(backend) = self.backend.backend.as_deref_mut()

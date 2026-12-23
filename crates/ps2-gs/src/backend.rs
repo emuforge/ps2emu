@@ -85,6 +85,8 @@ pub struct GsDrawPrim {
     pub vertices: [Vertex; 3],
     /// Number of valid vertices in `vertices`.
     pub vertex_count: u8,
+    /// A number for each vertex, the same as long as it is the same kicked vertex.
+    pub vertex_ids: [u64; 3],
     /// Non-serialized draw-state generation counter bumped whenever any draw
     /// context or pipeline register changes.
     pub state_gen: u64,
@@ -105,12 +107,14 @@ pub trait GsBackend: Send + Any {
 
     /// Fast path for consecutive 3-vertex triangles whose draw state and CLUT
     /// generation match the backend's cached draw run, avoiding full
-    /// [`GsDrawPrim`] construction. Returns `true` if handled.
+    /// [`GsDrawPrim`] construction. `vertex_ids` are [`GsDrawPrim::vertex_ids`].
+    /// Returns `true` if handled.
     fn on_draw_tri_fast(
         &mut self,
         _state_gen: u64,
         _clut_gen: u64,
         _vertices: &[Vertex; 3],
+        _vertex_ids: &[u64; 3],
     ) -> bool {
         false
     }
@@ -191,6 +195,9 @@ pub(crate) struct BackendSlot {
     pub(crate) draw_state_gen: u64,
     pub(crate) clut_dirty_pages: [u64; 8],
     pub(crate) last_clut_reload: Option<(u32, u8, u8, bool, u64)>,
+    /// [`GsDrawPrim::vertex_ids`] of the vertex queue.
+    pub(crate) vertex_ids: [u64; 3],
+    pub(crate) next_vertex_id: u64,
 }
 
 impl Default for BackendSlot {
@@ -202,6 +209,9 @@ impl Default for BackendSlot {
             draw_state_gen: 1,
             clut_dirty_pages: [u64::MAX; 8],
             last_clut_reload: None,
+            // Ids from 0 to 2 are for the vertices of a loaded state.
+            vertex_ids: [0, 1, 2],
+            next_vertex_id: 3,
         }
     }
 }

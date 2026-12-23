@@ -79,6 +79,8 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
   --save-state PATH     `run`: save a ps2emu savestate after running frames
   --slice N             `run`: override processor slice length in EE cycles
   --cpu MODE            EE CPU backend: auto, jit (default), or interpreter
+  --gfx MODE            `run`: how the recompilers' VIF1, VU1 and GIF run: threaded (default),
+                        inline (same times, no thread) or lockstep (with the DMAC)
   --gpu MODE            GS renderer: software (default) or vulkan
   --scale N             Vulkan internal resolution multiplier 1..8 (default 1)
   --fxaa                enable Vulkan FXAA anti-aliasing
@@ -144,6 +146,7 @@ struct Options {
     memcard: bool,
     presses: Vec<PadPress>,
     diag_last: usize,
+    gfx: ps2_core::GfxMode,
     #[cfg(feature = "firmware")]
     firmware: Option<String>,
     #[cfg(feature = "firmware")]
@@ -314,6 +317,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         memcard: false,
         presses: Vec::new(),
         diag_last: 0,
+        gfx: ps2_core::GfxMode::Threaded,
         #[cfg(feature = "firmware")]
         firmware: None,
         #[cfg(feature = "firmware")]
@@ -464,6 +468,14 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--press" => {
                 let raw = next_arg(rest, &mut i, "--press")?;
                 opts.presses.push(parse_press(raw)?);
+            }
+            "--gfx" => {
+                opts.gfx = match next_arg(rest, &mut i, "--gfx")? {
+                    "threaded" => ps2_core::GfxMode::Threaded,
+                    "inline" => ps2_core::GfxMode::Inline,
+                    "lockstep" => ps2_core::GfxMode::Lockstep,
+                    raw => return Err(format!("--gfx {raw}?")),
+                };
             }
             "--diag-last" => {
                 let raw = next_arg(rest, &mut i, "--diag-last")?;
@@ -1387,6 +1399,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     kputchar_sink: kputchar_sink.as_mut(),
                     iop_tty_ring: (opts.bios || is_irx).then_some(IopTtyRing::BIOS_DEFAULT),
                 };
+                machine.set_gfx_mode(opts.gfx);
                 let start = Instant::now();
                 let before = cpu_seconds(start);
                 let summary = if opts.trace_syscalls || opts.trace_sif {
@@ -1564,6 +1577,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                         if let Some(s) = machine.iop_jit_stats() {
                             eprintln!("[jit iop] {s:?}");
                         }
+                        eprintln!("[gfx] {:?}", machine.gfx_stats());
                     }
                     if let Some(wav_path) = opts.dump_audio.as_deref() {
                         let data_bytes = (wav_samples.len() * 2) as u32;
@@ -1951,6 +1965,7 @@ mod tests {
             render_config: GsRenderConfig::default(),
             presses: Vec::new(),
             diag_last: 0,
+            gfx: ps2_core::GfxMode::Threaded,
         };
         assert!(dispatch(&ok_opts, &elf, None).is_ok());
 

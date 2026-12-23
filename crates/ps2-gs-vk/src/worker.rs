@@ -23,9 +23,9 @@ use crate::vulkan::{
     RenderPassState, VkContext,
 };
 use crate::{
-    CLUT_SLOT_WORDS, DrawRun, FrameCmd, INITIAL_CLUT_SLOTS, INITIAL_META_CAP, INITIAL_VTX_CAP,
-    META_BYTES, META_WORDS, RT_HEIGHT_1X, RtKey, SyncTarget, VTX_BYTES, VTX_WORDS, ZbKey,
-    pack_u32s,
+    CLUT_SLOT_WORDS, DrawRun, FrameCmd, INITIAL_CLUT_SLOTS, INITIAL_IDX_CAP, INITIAL_META_CAP,
+    INITIAL_VTX_CAP, META_BYTES, META_WORDS, RT_HEIGHT_1X, RtKey, SyncTarget, VTX_BYTES, VTX_WORDS,
+    ZbKey, pack_u32s,
 };
 
 /// Maximum retained `vram_stage` capacity when recycling a `FrameBatch` (4 MiB).
@@ -35,6 +35,7 @@ const MAX_RECYCLED_VRAM_STAGE_CAP: usize = VRAM_LEN;
 /// to the dedicated GS worker thread and recycled to avoid per-frame allocations.
 pub(crate) struct FrameBatch {
     pub(crate) vtx_staging: Vec<u32>,
+    pub(crate) idx_staging: Vec<u32>,
     pub(crate) meta_staging: Vec<u32>,
     pub(crate) clut_staging: Vec<u32>,
     pub(crate) vram_stage: Vec<u8>,
@@ -47,6 +48,7 @@ impl FrameBatch {
     pub(crate) fn new() -> Self {
         Self {
             vtx_staging: Vec::with_capacity(INITIAL_VTX_CAP * VTX_WORDS),
+            idx_staging: Vec::with_capacity(INITIAL_IDX_CAP),
             meta_staging: Vec::with_capacity(INITIAL_META_CAP * META_WORDS),
             clut_staging: Vec::with_capacity(32 * CLUT_SLOT_WORDS),
             vram_stage: Vec::with_capacity(256 * 1024),
@@ -58,6 +60,7 @@ impl FrameBatch {
 
     pub(crate) fn clear_for_recycle(&mut self) {
         self.vtx_staging.clear();
+        self.idx_staging.clear();
         self.meta_staging.clear();
         self.clut_staging.clear();
         self.vram_stage.clear();
@@ -177,6 +180,7 @@ struct DepthRt {
 struct FrameSlot {
     vram_stage: Buffer,
     vtx_buf: Buffer,
+    idx_buf: Buffer,
     meta_buf: Buffer,
     clut_buf: Buffer,
     out_readback: Buffer,
@@ -392,7 +396,12 @@ impl GpuWorker {
             )?;
             let vtx_buf = ctx.create_buffer(
                 (INITIAL_VTX_CAP * VTX_BYTES) as u64,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                BufferMem::HostUpload,
+            )?;
+            let idx_buf = ctx.create_buffer(
+                (INITIAL_IDX_CAP * 4) as u64,
+                vk::BufferUsageFlags::INDEX_BUFFER,
                 BufferMem::HostUpload,
             )?;
             let meta_buf = ctx.create_buffer(
@@ -415,6 +424,7 @@ impl GpuWorker {
             ctx.write_desc_ssbo(ds_gfx, 1, &clut_buf);
             ctx.write_desc_ssbo(ds_gfx, 2, &meta_buf);
             ctx.write_desc_storage_image(ds_gfx, 3, &dummy_rt);
+            ctx.write_desc_ssbo(ds_gfx, 4, &vtx_buf);
 
             let ds_deint = ctx.alloc_descriptor_set(cp_deinterlace.set_layout)?;
             ctx.write_desc_ssbo(ds_deint, 0, &vram_buf);
@@ -430,6 +440,7 @@ impl GpuWorker {
             Ok(FrameSlot {
                 vram_stage,
                 vtx_buf,
+                idx_buf,
                 meta_buf,
                 clut_buf,
                 out_readback,
@@ -800,10 +811,26 @@ impl GpuWorker {
             let cap = vtx_bytes.next_power_of_two();
             let nb = self.ctx.create_buffer(
                 cap,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
                 BufferMem::HostUpload,
             )?;
             let old = std::mem::replace(&mut self.slots[s].vtx_buf, nb);
+            self.ctx.destroy_buffer(old);
+            self.ctx.write_desc_ssbo(self.slots[s].ds_gfx, 4, &self.slots[s].vtx_buf);
+            for rt in self.color_rts.values() {
+                self.ctx.write_desc_ssbo(rt.ds_gfx[s], 4, &self.slots[s].vtx_buf);
+            }
+        }
+        let idx_bytes = (batch.idx_staging.len() * 4) as u64;
+        if idx_bytes > self.slots[s].idx_buf.size {
+            self.wait_slot_if_in_flight(s)?;
+            let cap = idx_bytes.next_power_of_two();
+            let nb = self.ctx.create_buffer(
+                cap,
+                vk::BufferUsageFlags::INDEX_BUFFER,
+                BufferMem::HostUpload,
+            )?;
+            let old = std::mem::replace(&mut self.slots[s].idx_buf, nb);
             self.ctx.destroy_buffer(old);
         }
         let meta_bytes = (batch.meta_staging.len() * 4) as u64;
@@ -873,11 +900,13 @@ impl GpuWorker {
             self.ctx.write_desc_ssbo(ds_gfx0, 1, &self.slots[0].clut_buf);
             self.ctx.write_desc_ssbo(ds_gfx0, 2, &self.slots[0].meta_buf);
             self.ctx.write_desc_storage_image(ds_gfx0, 3, &img);
+            self.ctx.write_desc_ssbo(ds_gfx0, 4, &self.slots[0].vtx_buf);
             let ds_gfx1 = self.ctx.alloc_descriptor_set(self.gfx.set_layout)?;
             self.ctx.write_desc_ssbo(ds_gfx1, 0, &self.vram_buf);
             self.ctx.write_desc_ssbo(ds_gfx1, 1, &self.slots[1].clut_buf);
             self.ctx.write_desc_ssbo(ds_gfx1, 2, &self.slots[1].meta_buf);
             self.ctx.write_desc_storage_image(ds_gfx1, 3, &img);
+            self.ctx.write_desc_ssbo(ds_gfx1, 4, &self.slots[1].vtx_buf);
             self.color_rts.insert(
                 rt_key,
                 ColorRt {
@@ -941,6 +970,9 @@ impl GpuWorker {
         }
         if !batch.vtx_staging.is_empty() {
             self.slots[s].vtx_buf.copy_from_u32_slice(&batch.vtx_staging);
+        }
+        if !batch.idx_staging.is_empty() {
+            self.slots[s].idx_buf.copy_from_u32_slice(&batch.idx_staging);
         }
         if !batch.meta_staging.is_empty() {
             self.slots[s].meta_buf.copy_from_u32_slice(&batch.meta_staging);
@@ -1148,7 +1180,7 @@ impl GpuWorker {
                             w_1x * scale,
                             h_1x * scale,
                             ds_gfx,
-                            &self.slots[s].vtx_buf,
+                            &self.slots[s].idx_buf,
                             &push_vert,
                         );
                         let mut rp_state = RenderPassState::default();
@@ -1182,8 +1214,8 @@ impl GpuWorker {
                                     scissor,
                                     run.blend_fix,
                                     0,
-                                    run.first_vertex,
-                                    run.vertex_count,
+                                    run.first_index,
+                                    run.index_count,
                                 );
                                 if let (Some(pipe2), Some(key2)) = (pipe2, run.pass2_key) {
                                     self.ctx.cmd_draw_run_cached(
@@ -1194,8 +1226,8 @@ impl GpuWorker {
                                         scissor,
                                         run.blend_fix,
                                         u32::from(run.pass2_inverts_ate),
-                                        run.first_vertex,
-                                        run.vertex_count,
+                                        run.first_index,
+                                        run.index_count,
                                     );
                                 }
                             }
@@ -1677,6 +1709,7 @@ impl Drop for GpuWorker {
         for slot in &mut self.slots {
             self.ctx.destroy_buffer_in_place(&mut slot.vram_stage);
             self.ctx.destroy_buffer_in_place(&mut slot.vtx_buf);
+            self.ctx.destroy_buffer_in_place(&mut slot.idx_buf);
             self.ctx.destroy_buffer_in_place(&mut slot.meta_buf);
             self.ctx.destroy_buffer_in_place(&mut slot.clut_buf);
             self.ctx.destroy_buffer_in_place(&mut slot.out_readback);

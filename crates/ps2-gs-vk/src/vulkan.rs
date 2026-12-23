@@ -587,7 +587,7 @@ impl VkContext {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 768,
+                descriptor_count: 1024,
             },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 256 },
         ];
@@ -1155,6 +1155,11 @@ impl VkContext {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
         ];
         let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         // SAFETY: `self.device` is valid.
@@ -1276,41 +1281,8 @@ impl VkContext {
                 .name(entry),
         ];
 
-        // Vertex stride = 48 bytes: pos_z_fog(16), rgba(16), stq(12), meta_idx(4).
-        let vtx_bindings = [vk::VertexInputBindingDescription {
-            binding: 0,
-            stride: 48,
-            input_rate: vk::VertexInputRate::VERTEX,
-        }];
-        let vtx_attrs = [
-            vk::VertexInputAttributeDescription {
-                location: 0,
-                binding: 0,
-                format: vk::Format::R32G32B32A32_SFLOAT,
-                offset: 0,
-            },
-            vk::VertexInputAttributeDescription {
-                location: 1,
-                binding: 0,
-                format: vk::Format::R32G32B32A32_SFLOAT,
-                offset: 16,
-            },
-            vk::VertexInputAttributeDescription {
-                location: 2,
-                binding: 0,
-                format: vk::Format::R32G32B32_SFLOAT,
-                offset: 32,
-            },
-            vk::VertexInputAttributeDescription {
-                location: 3,
-                binding: 0,
-                format: vk::Format::R32_UINT,
-                offset: 44,
-            },
-        ];
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&vtx_bindings)
-            .vertex_attribute_descriptions(&vtx_attrs);
+        // `raster.vert` reads its vertices from a storage buffer.
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let viewport_state =
@@ -1981,7 +1953,7 @@ impl VkContext {
         width: u32,
         height: u32,
         set: vk::DescriptorSet,
-        vtx_buf: &Buffer,
+        idx_buf: &Buffer,
         push_vert: &[u8; 16],
     ) {
         let info = vk::RenderPassBeginInfo::default()
@@ -2018,7 +1990,12 @@ impl VkContext {
                 0,
                 push_vert,
             );
-            self.device.cmd_bind_vertex_buffers(self.cmd_buf, 0, &[vtx_buf.handle], &[0]);
+            self.device.cmd_bind_index_buffer(
+                self.cmd_buf,
+                idx_buf.handle,
+                0,
+                vk::IndexType::UINT32,
+            );
         }
     }
 
@@ -2035,11 +2012,11 @@ impl VkContext {
         scissor: vk::Rect2D,
         blend_fix: f32,
         invert_ate: u32,
-        first_vertex: u32,
-        vertex_count: u32,
+        first_index: u32,
+        index_count: u32,
     ) {
         // SAFETY: Active render pass is compatible with `pipe`, enabled dynamic states
-        // match `self.eds1`/`self.eds3`, and vertex buffer covers range.
+        // match `self.eds1`/`self.eds3`, and the index buffer covers the range.
         unsafe {
             if state.pipe != pipe {
                 self.device.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::GRAPHICS, pipe);
@@ -2101,7 +2078,7 @@ impl VkContext {
                 );
                 state.invert_ate = invert_ate;
             }
-            self.device.cmd_draw(self.cmd_buf, vertex_count, 1, first_vertex, 0);
+            self.device.cmd_draw_indexed(self.cmd_buf, index_count, 1, first_index, 0, 0);
         }
     }
 
