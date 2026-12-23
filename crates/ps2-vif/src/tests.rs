@@ -1072,3 +1072,137 @@ fn reverse_fdr_catch_up_and_fifo_reads_preserve_all_qwords() {
     assert_eq!(stalled.fifo_len, 1);
     assert_eq!(stalled.cur_qw_rem, 0);
 }
+
+#[test]
+fn catch_up_direct_and_push_bytes_fast_match_stepped_across_stmask_col_and_filling_writes() {
+    // Differential test: verify `push_bytes_fast` + `catch_up_direct` inline
+    // commands, uniform STMASK (with ROW/COL/write-protect), non-uniform COL
+    // across cycles, and `WL > CL` filling writes match exact `catch_up`
+    // byte-for-byte in VU memory and savestate.
+    let words: Vec<u32> = vec![
+        // STCYCL CL=1, WL=1; STROW; STCOL (distinct per cycle); STMASK (XYZ=DATA, W=ROW)
+        cmd(0x01, 0, 0x0101),
+        cmd(0x30, 0, 0),
+        0x1111_0000,
+        0x2222_0000,
+        0x3333_0000,
+        0x3F80_0000,
+        cmd(0x31, 0, 0),
+        0xC000_0000,
+        0xC111_1111,
+        0xC222_2222,
+        0xC333_3333,
+        cmd(0x20, 0, 0),
+        0x4040_4040, // lanes 0..2=DATA(0), lane 3=ROW(1) for all 4 cycles
+        // Masked V3-32 UNPACK (2 vectors at qw 0)
+        cmd(0x78, 2, 0x0000),
+        10,
+        20,
+        30,
+        40,
+        50,
+        60,
+        // STMASK with lane 3=COL(2) and WL=4, CL=4 (distinct col[0..3] must not collapse!)
+        cmd(0x01, 0, 0x0404),
+        cmd(0x20, 0, 0),
+        0x8080_8080, // lanes 0..2=DATA(0), lane 3=COL(2)
+        cmd(0x78, 4, 0x0004),
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        // STMASK with W write-protect (code 3) on V4-8 unsigned at qw 8
+        cmd(0x01, 0, 0x0101),
+        cmd(0x20, 0, 0),
+        0xC0C0_C0C0, // lanes 0..2=DATA, lane 3=write-protect
+        cmd(0x7E, 2, 0x4008),
+        0xFF03_0201,
+        0xEE06_0504,
+        // Filling write: WL=4, CL=2 (2 data vectors + 2 ROW fill vectors) at qw 12
+        cmd(0x01, 0, 0x0402),
+        cmd(0x6E, 6, 0x400C),
+        0x0403_0201,
+        0x0807_0605,
+        0x0C0B_0A09,
+        0x100F_0E0D,
+        // Pad to multiple of 4 words
+        0,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(words.len() % 4, 0);
+
+    let mut qwords = Vec::with_capacity(words.len() / 4);
+    let mut raw_bytes = Vec::with_capacity(words.len() * 4);
+    for c in words.as_chunks::<4>().0 {
+        qwords.push(qword(c[0], c[1], c[2], c[3]));
+        for &w in c {
+            raw_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    // Reference: step-by-step via `transfer_qwords` + `catch_up` + `pop_action_with_mask`.
+    let mut ref_vif = Vif::new(VifUnit::Vif1);
+    let mut ref_vu = vec![0xAAu8; 4096];
+    let mut ref_pos = 0usize;
+    let mut now = 0u64;
+    while ref_pos < qwords.len() || ref_vif.fifo_len > 0 || ref_vif.cur_qw_rem > 0 {
+        if ref_pos < qwords.len() {
+            let moved = ref_vif.transfer_qwords(Direction::ToPeer, &mut qwords[ref_pos..], now);
+            ref_pos += moved;
+        }
+        now += 16;
+        ref_vif.catch_up(now);
+        while let Some((act, mask)) = ref_vif.pop_action_with_mask() {
+            if let VifAction::WriteVuData { qword_addr, value } = act {
+                let off = (usize::from(qword_addr) & 0xFF) * 16;
+                for (lane, &w) in value.iter().enumerate() {
+                    if ((mask >> lane) & 1) != 0 {
+                        ref_vu[off + lane * 4..off + lane * 4 + 4]
+                            .copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    // Fast path: `push_bytes_fast` + `catch_up_direct`.
+    let mut fast_vif = Vif::new(VifUnit::Vif1);
+    let mut fast_vu = vec![0xAAu8; 4096];
+    let mut fast_pos = 0usize;
+    let mut fnow = 0u64;
+    while fast_pos < qwords.len() || fast_vif.fifo_len > 0 || fast_vif.cur_qw_rem > 0 {
+        if fast_pos < qwords.len() {
+            let moved = fast_vif.push_bytes_fast(&raw_bytes[fast_pos * 16..]);
+            fast_pos += moved;
+        }
+        fnow += 16;
+        fast_vif.catch_up_direct(fnow, &mut fast_vu, |_, _, _| true);
+    }
+
+    assert_eq!(fast_vu, ref_vu, "VU memory diverged between catch_up_direct and stepped catch_up");
+    // Verify distinct COL words landed at qw 4..7 lane 3.
+    for i in 0..4usize {
+        let off = (4 + i) * 16 + 12;
+        let got = u32::from_le_bytes(fast_vu[off..off + 4].try_into().unwrap());
+        assert_eq!(got, [0xC000_0000, 0xC111_1111, 0xC222_2222, 0xC333_3333][i]);
+    }
+    // Verify W write-protect preserved 0xAAAA_AAAA at qw 8..9 lane 3.
+    for i in 8..10usize {
+        let off = i * 16 + 12;
+        let got = u32::from_le_bytes(fast_vu[off..off + 4].try_into().unwrap());
+        assert_eq!(got, 0xAAAA_AAAA);
+    }
+    // Verify savestate matches (including refreshed STAT).
+    assert_eq!(fast_vif.read32(REG_STAT, fnow).0, ref_vif.read32(REG_STAT, now).0);
+    assert_eq!(fast_vif.read32(REG_CYCLE, fnow).0, ref_vif.read32(REG_CYCLE, now).0);
+}

@@ -628,7 +628,7 @@ impl DmaPeers for MachineDmaPeers<'_> {
                                 );
                             }
                             if self.vifs.vif1.can_step() {
-                                catch_up_vif_to(
+                                catch_up_vif_to_presynced(
                                     &mut self.vifs.vif1,
                                     &mut self.vus.vu1,
                                     self.gif,
@@ -689,6 +689,50 @@ impl DmaPeers for MachineDmaPeers<'_> {
             }
             EeChannel::SprFrom | EeChannel::SprTo => None,
         }
+    }
+
+    fn transfer_bytes_to_peer(
+        &mut self,
+        channel: EeChannel,
+        bytes: &[u8],
+        now: Cycle,
+    ) -> Option<usize> {
+        if channel != EeChannel::Vif1 {
+            return None;
+        }
+        let total_qws = bytes.len() >> 4;
+        if self.vifs.vif1.at < now {
+            if !self.vifs.vif1.can_step() {
+                self.catch_up_vu1_to(now);
+            }
+            catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
+        }
+        let mut total = 0usize;
+        while total < total_qws {
+            let moved = self.vifs.vif1.push_bytes_fast(&bytes[total << 4..]);
+            total += moved;
+            if moved > 0 {
+                let drain_to = now.saturating_add((total as u64) * 2);
+                refresh_single_vif_signals(&mut self.vifs.vif1, &self.vus.vu1, self.gif);
+                if !self.vifs.vif1.can_step() {
+                    self.catch_up_vu1_to(drain_to);
+                    refresh_single_vif_signals(&mut self.vifs.vif1, &self.vus.vu1, self.gif);
+                }
+                if self.vifs.vif1.can_step() {
+                    catch_up_vif_to_presynced(
+                        &mut self.vifs.vif1,
+                        &mut self.vus.vu1,
+                        self.gif,
+                        self.gs,
+                        drain_to,
+                    );
+                }
+            }
+            if total >= total_qws || moved == 0 || self.vifs.vif1.fifo_free_qwords() < 8 {
+                break;
+            }
+        }
+        Some(total)
     }
 
     fn transfer_tag_upper(&mut self, channel: EeChannel, upper: u64, now: Cycle) -> Option<bool> {
@@ -758,7 +802,13 @@ impl DmaPeers for MachineDmaPeers<'_> {
                     return Some(cur);
                 }
                 let step_to = cur.saturating_add(64).min(limit);
-                catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, step_to);
+                catch_up_vif_to_presynced(
+                    &mut self.vifs.vif1,
+                    &mut self.vus.vu1,
+                    self.gif,
+                    self.gs,
+                    step_to,
+                );
                 cur = self.vifs.vif1.at.max(step_to).min(limit);
                 if self.vifs.vif1.fifo_free_qwords() >= 12
                     || (!self.vifs.vif1.can_step() && self.vifs.vif1.fifo_free_qwords() > 0)
@@ -1466,6 +1516,7 @@ fn drain_vif_actions(
 
 /// Catches up a VIF directly to `to`, bypassing the 32-entry action queue for
 /// bulk unmasked `UNPACK` and `DIRECT` PATH2 transfers.
+#[inline]
 fn catch_up_vif_to(
     vif: &mut ps2_vif::Vif,
     vu: &mut ps2_vu::Vu,
@@ -1473,9 +1524,26 @@ fn catch_up_vif_to(
     gs: &mut ps2_gs::Gs,
     to: Cycle,
 ) {
+    refresh_single_vif_signals(vif, vu, gif);
+    catch_up_vif_to_presynced(vif, vu, gif, gs, to);
+}
+
+/// Same as [`catch_up_vif_to`] when the caller has already called
+/// [`refresh_single_vif_signals`].
+fn catch_up_vif_to_presynced(
+    vif: &mut ps2_vif::Vif,
+    vu: &mut ps2_vu::Vu,
+    gif: &mut ps2_gif::Gif,
+    gs: &mut ps2_gs::Gs,
+    to: Cycle,
+) {
+    let mut need_refresh = false;
     loop {
-        refresh_single_vif_signals(vif, vu, gif);
+        if need_refresh {
+            refresh_single_vif_signals(vif, vu, gif);
+        }
         let mut code_written = false;
+        let mut touched_gif = false;
         let mut stop_for_vu_cmd = false;
         {
             let vu_data = &mut vu.data;
@@ -1490,6 +1558,7 @@ fn catch_up_vif_to(
                         return false;
                     }
                     let _ = gif.feed_qword_fast(GifPath::Path2, words_to_qword(words), gs, at);
+                    touched_gif = true;
                     true
                 }
                 ps2_vif::VifAction::WriteVuCode { byte_addr, word } => {
@@ -1508,23 +1577,30 @@ fn catch_up_vif_to(
                 }
                 ps2_vif::VifAction::SetPath3Mask(masked) => {
                     gif.set_vif_path3_mask(masked);
+                    touched_gif = true;
                     true
                 }
             });
         }
-        gif.finish_burst();
+        if touched_gif {
+            gif.finish_burst();
+        }
         if code_written {
             vu.bump_code_gen();
         }
         if stop_for_vu_cmd {
             drain_vif_actions(vif, vu, gif, gs, vif.at);
             if vif.at < to {
+                need_refresh = true;
                 continue;
             }
+            return;
+        }
+        if touched_gif {
+            refresh_single_vif_signals(vif, vu, gif);
         }
         break;
     }
-    refresh_single_vif_signals(vif, vu, gif);
 }
 
 /// Runs VU1 up to `now` (via `vu1_jit` if active), streaming `XGKICK` PATH1

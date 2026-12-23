@@ -1136,6 +1136,32 @@ impl Vif {
         take
     }
 
+    /// Pushes as many 16-byte little-endian quadwords as fit directly from a
+    /// contiguous byte slice into the VIF FIFO without intermediate `u128`
+    /// conversion (caller has already caught up via `catch_up_direct`).
+    #[inline]
+    pub fn push_bytes_fast(&mut self, bytes: &[u8]) -> usize {
+        let cap = self.unit.fifo_capacity();
+        let avail = cap.saturating_sub(usize::from(self.fifo_len));
+        let take = avail.min(bytes.len() >> 4);
+        if take == 0 {
+            return 0;
+        }
+        let mask = VIF1_FIFO_QWORDS - 1;
+        let mut tail = (usize::from(self.fifo_head) + usize::from(self.fifo_len)) & mask;
+        for chunk in bytes[..take << 4].as_chunks::<16>().0 {
+            self.fifo[tail] = [
+                u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+                u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
+            ];
+            tail = (tail + 1) & mask;
+        }
+        self.fifo_len += take as u8;
+        take
+    }
+
     /// Pushes one GS->GIF reverse-readback quadword into VIF1's FIFO when `FDR == 1`.
     pub fn push_reverse_qword(&mut self, qw: Qword) -> bool {
         if !self.is_reverse_fdr() {
@@ -1204,7 +1230,6 @@ impl Vif {
                         self.at = to;
                     }
                 }
-                self.refresh_stat_flags();
                 return;
             }
             self.actions_head = ((head + 1) % ACTION_QUEUE_LEN) as u8;
@@ -1212,13 +1237,11 @@ impl Vif {
         }
 
         if to <= self.at {
-            self.refresh_stat_flags();
             return;
         }
 
         if self.is_reverse_fdr() || (self.stat & stat::STALL_MASK) != 0 {
             self.at = to;
-            self.refresh_stat_flags();
             return;
         }
 
@@ -1228,13 +1251,14 @@ impl Vif {
                 break;
             }
             // Fast bulk path 1: UNPACK (any MODE 0..=3, unmasked or STMASK-masked)
-            // with clean word/buffer alignment and non-filling STCYCL (wl > 0 && wl <= cl).
+            // with clean word/buffer alignment during non-fill data cycles
+            // (`wl > 0 && wl <= cl`, or `wl > cl && cycle_idx < cl`).
             if self.phase == CmdPhase::Unpack
                 && self.actions_len == 0
                 && self.unpack.buf_len == 0
                 && self.unpack.word_rem == 0
                 && self.unpack.wl > 0
-                && self.unpack.wl <= self.unpack.cl
+                && !self.unpack.is_fill_cycle()
                 && vu_qw_len > 0
             {
                 let advanced = self.bulk_unpack_direct(to, vu_data, vu_qw_len, vu_qw_mask, vu_pow2);
@@ -1350,31 +1374,204 @@ impl Vif {
                 continue;
             }
 
-            // Fast bulk path 3: skip consecutive non-IRQ NOP words while Idle.
+            // Fast bulk path 3: consume consecutive non-IRQ zero-action VIF
+            // commands (`NOP`, `STCYCL`, `OFFSET`, `BASE`, `ITOP`, `STMOD`,
+            // `STMASK`, `STROW`, `STCOL`, and `UNPACK` headers) inline without
+            // bouncing through `step_one_cycle` and the action-queue check.
             if self.phase == CmdPhase::Idle
                 && !self.stall_next_on_int
                 && !self.stop_after_cmd
                 && self.has_word()
             {
-                let mut skipped = false;
+                let is_vif1 = self.unit == VifUnit::Vif1;
+                let mut progressed = false;
                 while self.at < to {
                     self.ensure_cur_qw();
                     if self.cur_qw_rem == 0 {
                         break;
                     }
                     let word = self.cur_qw[usize::from(4 - self.cur_qw_rem)];
-                    // NOP has cmd bits 30..24 == 0 and IRQ bit 31 == 0.
-                    if (word >> 24) != 0 {
+                    let cmd_byte = (word >> 24) as u8;
+                    // Bail to `step_one_cycle` if IRQ bit 31 is set.
+                    if (cmd_byte & 0x80) != 0 {
                         break;
                     }
-                    self.cur_qw_rem -= 1;
-                    self.code = word;
-                    self.at += 1;
-                    skipped = true;
+                    let imm = (word & 0xFFFF) as u16;
+                    match cmd_byte {
+                        0x00 => {
+                            // NOP
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.at += 1;
+                            progressed = true;
+                        }
+                        0x01 => {
+                            // STCYCL
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.cycle = u32::from(imm);
+                            self.at += 1;
+                            progressed = true;
+                        }
+                        0x02 if is_vif1 => {
+                            // OFFSET
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.ofst = u32::from(imm & 0x03FF);
+                            self.stat &= !stat::DBF;
+                            self.tops = self.base;
+                            self.at += 1;
+                            progressed = true;
+                        }
+                        0x03 if is_vif1 => {
+                            // BASE
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.base = u32::from(imm & 0x03FF);
+                            self.at += 1;
+                            progressed = true;
+                        }
+                        0x04 => {
+                            // ITOP
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.itops = u32::from(imm & 0x03FF);
+                            self.at += 1;
+                            progressed = true;
+                        }
+                        0x05 => {
+                            // STMOD
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.mode = u32::from(imm & 0x03);
+                            self.at += 1;
+                            progressed = true;
+                        }
+                        0x20 => {
+                            // STMASK (1 immediate payload word)
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.phase = CmdPhase::StMask;
+                            self.at += 1;
+                            progressed = true;
+                            if self.at < to
+                                && let Some(mw) = self.pop_word()
+                            {
+                                self.mask = mw;
+                                self.phase = CmdPhase::Idle;
+                                self.at += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        0x30 => {
+                            // STROW (4 immediate payload words)
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.sub_index = 0;
+                            self.phase = CmdPhase::StRow;
+                            self.at += 1;
+                            progressed = true;
+                            while self.at < to && self.sub_index < 4 {
+                                let Some(rw) = self.pop_word() else {
+                                    break;
+                                };
+                                self.row[usize::from(self.sub_index)] = rw;
+                                self.sub_index += 1;
+                                self.at += 1;
+                            }
+                            if self.sub_index >= 4 {
+                                self.sub_index = 0;
+                                self.phase = CmdPhase::Idle;
+                                continue;
+                            }
+                            break;
+                        }
+                        0x31 => {
+                            // STCOL (4 immediate payload words)
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.sub_index = 0;
+                            self.phase = CmdPhase::StCol;
+                            self.at += 1;
+                            progressed = true;
+                            while self.at < to && self.sub_index < 4 {
+                                let Some(cw) = self.pop_word() else {
+                                    break;
+                                };
+                                self.col[usize::from(self.sub_index)] = cw;
+                                self.sub_index += 1;
+                                self.at += 1;
+                            }
+                            if self.sub_index >= 4 {
+                                self.sub_index = 0;
+                                self.phase = CmdPhase::Idle;
+                                continue;
+                            }
+                            break;
+                        }
+                        0x60..=0x7F => {
+                            let Some(fmt) = UnpackFormat::from_low_nibble(cmd_byte) else {
+                                break;
+                            };
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            let num = (word >> 16) & 0xFF;
+                            let masked = (cmd_byte & 0x10) != 0;
+                            let unsigned = (imm & 0x4000) != 0;
+                            let mut addr = imm & 0x03FF;
+                            if is_vif1 && (imm & 0x8000) != 0 {
+                                addr = (addr + (self.tops as u16)) & 0x03FF;
+                            }
+                            let cl = (self.cycle & 0xFF) as u8;
+                            let wl = ((self.cycle >> 8) & 0xFF) as u8;
+                            let count = if num == 0 { 256u16 } else { num as u16 };
+                            self.num = u32::from(count);
+                            self.unpack =
+                                UnpackState::start(fmt, masked, unsigned, addr, count, cl, wl);
+                            self.phase = CmdPhase::Unpack;
+                            self.at += 1;
+                            progressed = true;
+                            break;
+                        }
+                        _ => break,
+                    }
                 }
-                if skipped {
+                if progressed {
                     continue;
                 }
+            }
+
+            // Fast bulk path 3b: finish multi-word STROW/STCOL payloads inline.
+            if matches!(self.phase, CmdPhase::StRow | CmdPhase::StCol) && self.has_word() {
+                let is_row = self.phase == CmdPhase::StRow;
+                while self.at < to && self.sub_index < 4 {
+                    let Some(w) = self.pop_word() else {
+                        break;
+                    };
+                    if is_row {
+                        self.row[usize::from(self.sub_index & 3)] = w;
+                    } else {
+                        self.col[usize::from(self.sub_index & 3)] = w;
+                    }
+                    self.sub_index += 1;
+                    self.at += 1;
+                }
+                if self.sub_index >= 4 {
+                    self.sub_index = 0;
+                    self.finish_command();
+                }
+                continue;
             }
 
             if !self.can_step() {
@@ -1419,7 +1616,6 @@ impl Vif {
                 break;
             }
         }
-        self.refresh_stat_flags();
     }
 
     /// Fast inner loop for contiguous/skipping `UNPACK` formats (any `MODE`
@@ -1444,9 +1640,81 @@ impl Vif {
         let col = self.col;
         let unsigned = self.unpack.unsigned;
         let wl = self.unpack.wl;
-        let skip = u16::from(self.unpack.cl - wl);
+        let cl = self.unpack.cl;
+        let filling_write = wl > cl;
+        let skip = if filling_write { 0 } else { u16::from(cl - wl) };
         let mut addr = self.unpack.addr_qwords;
         let mut cyc = self.unpack.cycle_idx;
+        let max_outputs = if filling_write {
+            u64::from(self.unpack.remaining_outputs).min(u64::from(cl.saturating_sub(cyc)))
+        } else {
+            u64::from(self.unpack.remaining_outputs)
+        };
+        if max_outputs == 0 {
+            return false;
+        }
+
+        // Hoist FIFO/word cursors into locals for the duration of this bulk run.
+        let fifo = &self.fifo;
+        let mut cur_qw = self.cur_qw;
+        let mut cur_qw_rem = self.cur_qw_rem;
+        let mut fifo_head = self.fifo_head;
+        let mut fifo_len = self.fifo_len;
+
+        #[inline(always)]
+        fn pop_word_local(
+            fifo: &[[u32; 4]; VIF1_FIFO_QWORDS],
+            cur_qw: &mut [u32; 4],
+            cur_qw_rem: &mut u8,
+            fifo_head: &mut u8,
+            fifo_len: &mut u8,
+        ) -> u32 {
+            if *cur_qw_rem == 0 {
+                if *fifo_len == 0 {
+                    return 0;
+                }
+                let head = usize::from(*fifo_head) & (VIF1_FIFO_QWORDS - 1);
+                *cur_qw = fifo[head];
+                *fifo_head = ((head + 1) & (VIF1_FIFO_QWORDS - 1)) as u8;
+                *fifo_len -= 1;
+                *cur_qw_rem = 3;
+                return cur_qw[0];
+            }
+            let idx = usize::from(4 - *cur_qw_rem);
+            *cur_qw_rem -= 1;
+            cur_qw[idx]
+        }
+
+        #[inline(always)]
+        fn write_qw_fast(vu_data: &mut [u8], vu_mask: usize, addr: u16, val: [u32; 4]) {
+            let off = (usize::from(addr) & vu_mask) << 4;
+            let qw = u128::from(val[0])
+                | (u128::from(val[1]) << 32)
+                | (u128::from(val[2]) << 64)
+                | (u128::from(val[3]) << 96);
+            vu_data[off..off + 16].copy_from_slice(&qw.to_le_bytes());
+        }
+
+        #[inline(always)]
+        fn step_addr(addr: &mut u16, cyc: &mut u8, wl: u8, skip: u16) {
+            if skip == 0 {
+                *addr = (*addr + 1) & 0x03FF;
+            } else {
+                let next_cyc = cyc.wrapping_add(1);
+                if next_cyc >= wl {
+                    *cyc = 0;
+                    *addr = (*addr + 1 + skip) & 0x03FF;
+                } else {
+                    *cyc = next_cyc;
+                    *addr = (*addr + 1) & 0x03FF;
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn finish_cyc(cyc: u8, vecs: u64, wl: u8, skip: u16) -> u8 {
+            if skip == 0 { ((u64::from(cyc) + vecs) % u64::from(wl)) as u8 } else { cyc }
+        }
 
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
@@ -1469,12 +1737,13 @@ impl Vif {
             } else {
                 usize::from(addr) % vu_qw_len
             };
-            let off = idx * 16;
+            let off = idx << 4;
             if !masked && mode == 0 {
-                vu_data[off..off + 4].copy_from_slice(&val[0].to_le_bytes());
-                vu_data[off + 4..off + 8].copy_from_slice(&val[1].to_le_bytes());
-                vu_data[off + 8..off + 12].copy_from_slice(&val[2].to_le_bytes());
-                vu_data[off + 12..off + 16].copy_from_slice(&val[3].to_le_bytes());
+                let qw = u128::from(val[0])
+                    | (u128::from(val[1]) << 32)
+                    | (u128::from(val[2]) << 64)
+                    | (u128::from(val[3]) << 96);
+                vu_data[off..off + 16].copy_from_slice(&qw.to_le_bytes());
                 return;
             }
             let c = usize::from(cyc.min(3));
@@ -1499,10 +1768,11 @@ impl Vif {
                         val
                     }
                 };
-                vu_data[off..off + 4].copy_from_slice(&out[0].to_le_bytes());
-                vu_data[off + 4..off + 8].copy_from_slice(&out[1].to_le_bytes());
-                vu_data[off + 8..off + 12].copy_from_slice(&out[2].to_le_bytes());
-                vu_data[off + 12..off + 16].copy_from_slice(&out[3].to_le_bytes());
+                let qw = u128::from(out[0])
+                    | (u128::from(out[1]) << 32)
+                    | (u128::from(out[2]) << 64)
+                    | (u128::from(out[3]) << 96);
+                vu_data[off..off + 16].copy_from_slice(&qw.to_le_bytes());
                 return;
             }
             for lane in 0..4usize {
@@ -1530,7 +1800,7 @@ impl Vif {
             }
         }
 
-        let avail_words = u64::from(self.cur_qw_rem) + u64::from(self.fifo_len) * 4;
+        let avail_words = u64::from(cur_qw_rem) + u64::from(fifo_len) * 4;
         let budget = to.saturating_sub(self.at);
 
         let words_per_vec: u64 = match fmt {
@@ -1540,9 +1810,7 @@ impl Vif {
             UnpackFormat::S32 | UnpackFormat::V2_16 | UnpackFormat::V4_8 => 1,
             UnpackFormat::V3_16 => {
                 // Paired V3-16 unpack: 2 vectors = 12 bytes = 3 words = 4 cycles.
-                let max_pairs = (avail_words / 3)
-                    .min(budget / 4)
-                    .min(u64::from(self.unpack.remaining_outputs) / 2);
+                let max_pairs = (avail_words / 3).min(budget / 4).min(max_outputs / 2);
                 if max_pairs == 0 {
                     return false;
                 }
@@ -1551,9 +1819,27 @@ impl Vif {
                 };
                 if !masked && mode == 0 && vu_pow2 {
                     for _ in 0..max_pairs {
-                        let w0 = self.pop_word().unwrap_or(0);
-                        let w1 = self.pop_word().unwrap_or(0);
-                        let w2 = self.pop_word().unwrap_or(0);
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let w1 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let w2 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         let v0 = [ext16(w0 as u16), ext16((w0 >> 16) as u16), ext16(w1 as u16), 0];
                         let v1 = [
                             ext16((w1 >> 16) as u16),
@@ -1561,28 +1847,35 @@ impl Vif {
                             ext16((w2 >> 16) as u16),
                             0,
                         ];
-                        for val in [v0, v1] {
-                            let off = (usize::from(addr) & vu_qw_mask) * 16;
-                            let dst = &mut vu_data[off..off + 16];
-                            dst[0..4].copy_from_slice(&val[0].to_le_bytes());
-                            dst[4..8].copy_from_slice(&val[1].to_le_bytes());
-                            dst[8..12].copy_from_slice(&val[2].to_le_bytes());
-                            dst[12..16].copy_from_slice(&val[3].to_le_bytes());
-                            let next_cyc = cyc.wrapping_add(1);
-                            if next_cyc >= wl {
-                                cyc = 0;
-                                addr = (addr + 1 + skip) & 0x03FF;
-                            } else {
-                                cyc = next_cyc;
-                                addr = (addr + 1) & 0x03FF;
-                            }
-                        }
+                        write_qw_fast(vu_data, vu_qw_mask, addr, v0);
+                        step_addr(&mut addr, &mut cyc, wl, skip);
+                        write_qw_fast(vu_data, vu_qw_mask, addr, v1);
+                        step_addr(&mut addr, &mut cyc, wl, skip);
                     }
+                    cyc = finish_cyc(cyc, max_pairs * 2, wl, skip);
                 } else {
                     for _ in 0..max_pairs {
-                        let w0 = self.pop_word().unwrap_or(0);
-                        let w1 = self.pop_word().unwrap_or(0);
-                        let w2 = self.pop_word().unwrap_or(0);
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let w1 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let w2 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         let v0 = [ext16(w0 as u16), ext16((w0 >> 16) as u16), ext16(w1 as u16), 0];
                         let v1 = [
                             ext16((w1 >> 16) as u16),
@@ -1607,6 +1900,10 @@ impl Vif {
                     }
                 }
                 let vecs = (max_pairs * 2) as u16;
+                self.cur_qw = cur_qw;
+                self.cur_qw_rem = cur_qw_rem;
+                self.fifo_head = fifo_head;
+                self.fifo_len = fifo_len;
                 self.row = row;
                 self.unpack.addr_qwords = addr;
                 self.unpack.cycle_idx = cyc;
@@ -1622,9 +1919,7 @@ impl Vif {
             }
             UnpackFormat::V3_8 => {
                 // Quad V3-8 unpack: 4 vectors = 12 bytes = 3 words = 6 cycles.
-                let max_quads = (avail_words / 3)
-                    .min(budget / 6)
-                    .min(u64::from(self.unpack.remaining_outputs) / 4);
+                let max_quads = (avail_words / 3).min(budget / 6).min(max_outputs / 4);
                 if max_quads == 0 {
                     return false;
                 }
@@ -1633,9 +1928,30 @@ impl Vif {
                 };
                 if !masked && mode == 0 && vu_pow2 {
                     for _ in 0..max_quads {
-                        let b0 = self.pop_word().unwrap_or(0).to_le_bytes();
-                        let b1 = self.pop_word().unwrap_or(0).to_le_bytes();
-                        let b2 = self.pop_word().unwrap_or(0).to_le_bytes();
+                        let b0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        )
+                        .to_le_bytes();
+                        let b1 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        )
+                        .to_le_bytes();
+                        let b2 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        )
+                        .to_le_bytes();
                         let vecs = [
                             [ext8(b0[0]), ext8(b0[1]), ext8(b0[2]), 0],
                             [ext8(b0[3]), ext8(b1[0]), ext8(b1[1]), 0],
@@ -1643,27 +1959,37 @@ impl Vif {
                             [ext8(b2[1]), ext8(b2[2]), ext8(b2[3]), 0],
                         ];
                         for val in vecs {
-                            let off = (usize::from(addr) & vu_qw_mask) * 16;
-                            let dst = &mut vu_data[off..off + 16];
-                            dst[0..4].copy_from_slice(&val[0].to_le_bytes());
-                            dst[4..8].copy_from_slice(&val[1].to_le_bytes());
-                            dst[8..12].copy_from_slice(&val[2].to_le_bytes());
-                            dst[12..16].copy_from_slice(&val[3].to_le_bytes());
-                            let next_cyc = cyc.wrapping_add(1);
-                            if next_cyc >= wl {
-                                cyc = 0;
-                                addr = (addr + 1 + skip) & 0x03FF;
-                            } else {
-                                cyc = next_cyc;
-                                addr = (addr + 1) & 0x03FF;
-                            }
+                            write_qw_fast(vu_data, vu_qw_mask, addr, val);
+                            step_addr(&mut addr, &mut cyc, wl, skip);
                         }
                     }
+                    cyc = finish_cyc(cyc, max_quads * 4, wl, skip);
                 } else {
                     for _ in 0..max_quads {
-                        let b0 = self.pop_word().unwrap_or(0).to_le_bytes();
-                        let b1 = self.pop_word().unwrap_or(0).to_le_bytes();
-                        let b2 = self.pop_word().unwrap_or(0).to_le_bytes();
+                        let b0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        )
+                        .to_le_bytes();
+                        let b1 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        )
+                        .to_le_bytes();
+                        let b2 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        )
+                        .to_le_bytes();
                         let vecs = [
                             [ext8(b0[0]), ext8(b0[1]), ext8(b0[2]), 0],
                             [ext8(b0[3]), ext8(b1[0]), ext8(b1[1]), 0],
@@ -1687,6 +2013,10 @@ impl Vif {
                     }
                 }
                 let vecs = (max_quads * 4) as u16;
+                self.cur_qw = cur_qw;
+                self.cur_qw_rem = cur_qw_rem;
+                self.fifo_head = fifo_head;
+                self.fifo_len = fifo_len;
                 self.row = row;
                 self.unpack.addr_qwords = addr;
                 self.unpack.cycle_idx = cyc;
@@ -1702,8 +2032,7 @@ impl Vif {
             }
             UnpackFormat::S16 | UnpackFormat::V2_8 | UnpackFormat::V4_5 => {
                 // 2 vectors per 32-bit word = 2 cycles per word.
-                let max_words =
-                    avail_words.min(budget / 2).min(u64::from(self.unpack.remaining_outputs) / 2);
+                let max_words = avail_words.min(budget / 2).min(max_outputs / 2);
                 if max_words == 0 {
                     return false;
                 }
@@ -1714,7 +2043,13 @@ impl Vif {
                     if unsigned { u32::from(b) } else { i32::from(b as i8) as u32 }
                 };
                 for _ in 0..max_words {
-                    let w = self.pop_word().unwrap_or(0);
+                    let w = pop_word_local(
+                        fifo,
+                        &mut cur_qw,
+                        &mut cur_qw_rem,
+                        &mut fifo_head,
+                        &mut fifo_len,
+                    );
                     let pair = match fmt {
                         UnpackFormat::S16 => {
                             let a = ext16(w as u16);
@@ -1764,6 +2099,10 @@ impl Vif {
                     }
                 }
                 let vecs = (max_words * 2) as u16;
+                self.cur_qw = cur_qw;
+                self.cur_qw_rem = cur_qw_rem;
+                self.fifo_head = fifo_head;
+                self.fifo_len = fifo_len;
                 self.row = row;
                 self.unpack.addr_qwords = addr;
                 self.unpack.cycle_idx = cyc;
@@ -1779,8 +2118,7 @@ impl Vif {
             }
             UnpackFormat::S8 => {
                 // 4 vectors per 32-bit word = 4 cycles per word.
-                let max_words =
-                    avail_words.min(budget / 4).min(u64::from(self.unpack.remaining_outputs) / 4);
+                let max_words = avail_words.min(budget / 4).min(max_outputs / 4);
                 if max_words == 0 {
                     return false;
                 }
@@ -1788,7 +2126,14 @@ impl Vif {
                     if unsigned { u32::from(b) } else { i32::from(b as i8) as u32 }
                 };
                 for _ in 0..max_words {
-                    let b = self.pop_word().unwrap_or(0).to_le_bytes();
+                    let b = pop_word_local(
+                        fifo,
+                        &mut cur_qw,
+                        &mut cur_qw_rem,
+                        &mut fifo_head,
+                        &mut fifo_len,
+                    )
+                    .to_le_bytes();
                     for byte in b {
                         let v = ext8(byte);
                         write_qw_maybe_masked(
@@ -1806,6 +2151,10 @@ impl Vif {
                     }
                 }
                 let vecs = (max_words * 4) as u16;
+                self.cur_qw = cur_qw;
+                self.cur_qw_rem = cur_qw_rem;
+                self.fifo_head = fifo_head;
+                self.fifo_len = fifo_len;
                 self.row = row;
                 self.unpack.addr_qwords = addr;
                 self.unpack.cycle_idx = cyc;
@@ -1821,44 +2170,34 @@ impl Vif {
             }
         };
 
-        let max_vecs = (avail_words / words_per_vec)
-            .min(budget / words_per_vec)
-            .min(u64::from(self.unpack.remaining_outputs));
+        let max_vecs = (avail_words / words_per_vec).min(budget / words_per_vec).min(max_outputs);
         if max_vecs == 0 {
             return false;
         }
 
+        // Check for uniform `STMASK` with `MODE == 0` and power-of-two VU memory:
+        // valid when `wl == 1`, or when all 4 cycle bytes of `mask` match and
+        // either no lane selects `COL` (code 2) or all 4 `col` words are equal.
+        let m0 = mask as u8;
+        let uses_col =
+            (m0 & 3) == 2 || ((m0 >> 2) & 3) == 2 || ((m0 >> 4) & 3) == 2 || ((m0 >> 6) & 3) == 2;
+        let uniform_col = !uses_col || (col[0] == col[1] && col[0] == col[2] && col[0] == col[3]);
+        let uniform_mask = masked
+            && mode == 0
+            && vu_pow2
+            && (wl == 1 || (mask == u32::from_le_bytes([m0, m0, m0, m0]) && uniform_col));
+
         // Fast specialized loops when unmasked, MODE == 0, and power-of-two VU memory
-        // (hoists format dispatch, sign-extension branch, mask check, and modulo out of
-        // the per-vertex inner loop).
+        // (hoists format dispatch, sign-extension branch, mask check, FIFO cursor
+        // updates, and modulo out of the per-vertex inner loop).
         if !masked && mode == 0 && vu_pow2 {
-            #[inline(always)]
-            fn write_qw_fast(vu_data: &mut [u8], mask: usize, addr: u16, val: [u32; 4]) {
-                let off = (usize::from(addr) & mask) * 16;
-                let dst = &mut vu_data[off..off + 16];
-                dst[0..4].copy_from_slice(&val[0].to_le_bytes());
-                dst[4..8].copy_from_slice(&val[1].to_le_bytes());
-                dst[8..12].copy_from_slice(&val[2].to_le_bytes());
-                dst[12..16].copy_from_slice(&val[3].to_le_bytes());
-            }
-            #[inline(always)]
-            fn step_addr(addr: &mut u16, cyc: &mut u8, wl: u8, skip: u16) {
-                let next_cyc = cyc.wrapping_add(1);
-                if next_cyc >= wl {
-                    *cyc = 0;
-                    *addr = (*addr + 1 + skip) & 0x03FF;
-                } else {
-                    *cyc = next_cyc;
-                    *addr = (*addr + 1) & 0x03FF;
-                }
-            }
             match fmt {
-                UnpackFormat::V4_32 if self.cur_qw_rem == 0 => {
+                UnpackFormat::V4_32 if cur_qw_rem == 0 => {
                     for _ in 0..max_vecs {
-                        let head = usize::from(self.fifo_head) & (VIF1_FIFO_QWORDS - 1);
-                        let qw = self.fifo[head];
-                        self.fifo_head = ((head + 1) & (VIF1_FIFO_QWORDS - 1)) as u8;
-                        self.fifo_len -= 1;
+                        let head = usize::from(fifo_head) & (VIF1_FIFO_QWORDS - 1);
+                        let qw = fifo[head];
+                        fifo_head = ((head + 1) & (VIF1_FIFO_QWORDS - 1)) as u8;
+                        fifo_len -= 1;
                         write_qw_fast(vu_data, vu_qw_mask, addr, qw);
                         step_addr(&mut addr, &mut cyc, wl, skip);
                     }
@@ -1866,10 +2205,34 @@ impl Vif {
                 UnpackFormat::V4_32 => {
                     for _ in 0..max_vecs {
                         let qw = [
-                            self.pop_word().unwrap_or(0),
-                            self.pop_word().unwrap_or(0),
-                            self.pop_word().unwrap_or(0),
-                            self.pop_word().unwrap_or(0),
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
                         ];
                         write_qw_fast(vu_data, vu_qw_mask, addr, qw);
                         step_addr(&mut addr, &mut cyc, wl, skip);
@@ -1878,9 +2241,27 @@ impl Vif {
                 UnpackFormat::V3_32 => {
                     for _ in 0..max_vecs {
                         let qw = [
-                            self.pop_word().unwrap_or(0),
-                            self.pop_word().unwrap_or(0),
-                            self.pop_word().unwrap_or(0),
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
                             0,
                         ];
                         write_qw_fast(vu_data, vu_qw_mask, addr, qw);
@@ -1889,23 +2270,53 @@ impl Vif {
                 }
                 UnpackFormat::V2_32 => {
                     for _ in 0..max_vecs {
-                        let x = self.pop_word().unwrap_or(0);
-                        let y = self.pop_word().unwrap_or(0);
+                        let x = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let y = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         write_qw_fast(vu_data, vu_qw_mask, addr, [x, y, x, y]);
                         step_addr(&mut addr, &mut cyc, wl, skip);
                     }
                 }
                 UnpackFormat::S32 => {
                     for _ in 0..max_vecs {
-                        let x = self.pop_word().unwrap_or(0);
+                        let x = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         write_qw_fast(vu_data, vu_qw_mask, addr, [x; 4]);
                         step_addr(&mut addr, &mut cyc, wl, skip);
                     }
                 }
                 UnpackFormat::V4_16 if unsigned => {
                     for _ in 0..max_vecs {
-                        let w0 = self.pop_word().unwrap_or(0);
-                        let w1 = self.pop_word().unwrap_or(0);
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let w1 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         write_qw_fast(
                             vu_data,
                             vu_qw_mask,
@@ -1917,8 +2328,20 @@ impl Vif {
                 }
                 UnpackFormat::V4_16 => {
                     for _ in 0..max_vecs {
-                        let w0 = self.pop_word().unwrap_or(0);
-                        let w1 = self.pop_word().unwrap_or(0);
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let w1 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         write_qw_fast(
                             vu_data,
                             vu_qw_mask,
@@ -1935,7 +2358,13 @@ impl Vif {
                 }
                 UnpackFormat::V2_16 if unsigned => {
                     for _ in 0..max_vecs {
-                        let w0 = self.pop_word().unwrap_or(0);
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         let (x, y) = (w0 & 0xFFFF, w0 >> 16);
                         write_qw_fast(vu_data, vu_qw_mask, addr, [x, y, x, y]);
                         step_addr(&mut addr, &mut cyc, wl, skip);
@@ -1943,7 +2372,13 @@ impl Vif {
                 }
                 UnpackFormat::V2_16 => {
                     for _ in 0..max_vecs {
-                        let w0 = self.pop_word().unwrap_or(0);
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         let (x, y) =
                             (i32::from(w0 as i16) as u32, i32::from((w0 >> 16) as i16) as u32);
                         write_qw_fast(vu_data, vu_qw_mask, addr, [x, y, x, y]);
@@ -1952,7 +2387,13 @@ impl Vif {
                 }
                 UnpackFormat::V4_8 if unsigned => {
                     for _ in 0..max_vecs {
-                        let w0 = self.pop_word().unwrap_or(0);
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         write_qw_fast(
                             vu_data,
                             vu_qw_mask,
@@ -1964,7 +2405,13 @@ impl Vif {
                 }
                 UnpackFormat::V4_8 => {
                     for _ in 0..max_vecs {
-                        let w0 = self.pop_word().unwrap_or(0);
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         write_qw_fast(
                             vu_data,
                             vu_qw_mask,
@@ -1981,43 +2428,396 @@ impl Vif {
                 }
                 _ => unreachable!(),
             }
+            cyc = finish_cyc(cyc, max_vecs, wl, skip);
+        } else if uniform_mask {
+            let eff_m = m0;
+            let col_v = col[0];
+            let l0 = eff_m & 3;
+            let l1 = (eff_m >> 2) & 3;
+            let l2 = (eff_m >> 4) & 3;
+            let l3 = (eff_m >> 6) & 3;
+            let no_wp = l0 != 3 && l1 != 3 && l2 != 3 && l3 != 3;
+            let xyz_only_wp = l0 == 0 && l1 == 0 && l2 == 0 && l3 == 3;
+            let rep = [
+                if l0 == 1 { row[0] } else { col_v },
+                if l1 == 1 { row[1] } else { col_v },
+                if l2 == 1 { row[2] } else { col_v },
+                if l3 == 1 { row[3] } else { col_v },
+            ];
+            let write_uniform = |vu_data: &mut [u8], addr: u16, val: [u32; 4]| {
+                let off = (usize::from(addr) & vu_qw_mask) << 4;
+                if no_wp {
+                    let out = [
+                        if l0 == 0 { val[0] } else { rep[0] },
+                        if l1 == 0 { val[1] } else { rep[1] },
+                        if l2 == 0 { val[2] } else { rep[2] },
+                        if l3 == 0 { val[3] } else { rep[3] },
+                    ];
+                    let qw = u128::from(out[0])
+                        | (u128::from(out[1]) << 32)
+                        | (u128::from(out[2]) << 64)
+                        | (u128::from(out[3]) << 96);
+                    vu_data[off..off + 16].copy_from_slice(&qw.to_le_bytes());
+                } else if xyz_only_wp {
+                    vu_data[off..off + 4].copy_from_slice(&val[0].to_le_bytes());
+                    vu_data[off + 4..off + 8].copy_from_slice(&val[1].to_le_bytes());
+                    vu_data[off + 8..off + 12].copy_from_slice(&val[2].to_le_bytes());
+                } else {
+                    let codes = [l0, l1, l2, l3];
+                    for lane in 0..4usize {
+                        let code = codes[lane];
+                        if code == 3 {
+                            continue;
+                        }
+                        let w = if code == 0 { val[lane] } else { rep[lane] };
+                        let loff = off + lane * 4;
+                        vu_data[loff..loff + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+            };
+            match fmt {
+                UnpackFormat::V4_32 if cur_qw_rem == 0 => {
+                    for _ in 0..max_vecs {
+                        let head = usize::from(fifo_head) & (VIF1_FIFO_QWORDS - 1);
+                        let qw = fifo[head];
+                        fifo_head = ((head + 1) & (VIF1_FIFO_QWORDS - 1)) as u8;
+                        fifo_len -= 1;
+                        write_uniform(vu_data, addr, qw);
+                        step_addr(&mut addr, &mut cyc, wl, skip);
+                    }
+                }
+                UnpackFormat::V4_32 => {
+                    for _ in 0..max_vecs {
+                        let qw = [
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
+                        ];
+                        write_uniform(vu_data, addr, qw);
+                        step_addr(&mut addr, &mut cyc, wl, skip);
+                    }
+                }
+                UnpackFormat::V3_32 => {
+                    for _ in 0..max_vecs {
+                        let qw = [
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
+                            pop_word_local(
+                                fifo,
+                                &mut cur_qw,
+                                &mut cur_qw_rem,
+                                &mut fifo_head,
+                                &mut fifo_len,
+                            ),
+                            0,
+                        ];
+                        write_uniform(vu_data, addr, qw);
+                        step_addr(&mut addr, &mut cyc, wl, skip);
+                    }
+                }
+                UnpackFormat::V2_32 => {
+                    for _ in 0..max_vecs {
+                        let x = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let y = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        write_uniform(vu_data, addr, [x, y, x, y]);
+                        step_addr(&mut addr, &mut cyc, wl, skip);
+                    }
+                }
+                UnpackFormat::S32 => {
+                    for _ in 0..max_vecs {
+                        let x = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        write_uniform(vu_data, addr, [x; 4]);
+                        step_addr(&mut addr, &mut cyc, wl, skip);
+                    }
+                }
+                UnpackFormat::V4_16 if unsigned => {
+                    for _ in 0..max_vecs {
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let w1 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        write_uniform(
+                            vu_data,
+                            addr,
+                            [w0 & 0xFFFF, w0 >> 16, w1 & 0xFFFF, w1 >> 16],
+                        );
+                        step_addr(&mut addr, &mut cyc, wl, skip);
+                    }
+                }
+                UnpackFormat::V4_16 => {
+                    for _ in 0..max_vecs {
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let w1 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        write_uniform(
+                            vu_data,
+                            addr,
+                            [
+                                i32::from(w0 as i16) as u32,
+                                i32::from((w0 >> 16) as i16) as u32,
+                                i32::from(w1 as i16) as u32,
+                                i32::from((w1 >> 16) as i16) as u32,
+                            ],
+                        );
+                        step_addr(&mut addr, &mut cyc, wl, skip);
+                    }
+                }
+                UnpackFormat::V2_16 if unsigned => {
+                    for _ in 0..max_vecs {
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let (x, y) = (w0 & 0xFFFF, w0 >> 16);
+                        write_uniform(vu_data, addr, [x, y, x, y]);
+                        step_addr(&mut addr, &mut cyc, wl, skip);
+                    }
+                }
+                UnpackFormat::V2_16 => {
+                    for _ in 0..max_vecs {
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let (x, y) =
+                            (i32::from(w0 as i16) as u32, i32::from((w0 >> 16) as i16) as u32);
+                        write_uniform(vu_data, addr, [x, y, x, y]);
+                        step_addr(&mut addr, &mut cyc, wl, skip);
+                    }
+                }
+                UnpackFormat::V4_8 if unsigned => {
+                    for _ in 0..max_vecs {
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        write_uniform(
+                            vu_data,
+                            addr,
+                            [w0 & 0xFF, (w0 >> 8) & 0xFF, (w0 >> 16) & 0xFF, w0 >> 24],
+                        );
+                        step_addr(&mut addr, &mut cyc, wl, skip);
+                    }
+                }
+                UnpackFormat::V4_8 => {
+                    for _ in 0..max_vecs {
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        write_uniform(
+                            vu_data,
+                            addr,
+                            [
+                                i32::from(w0 as i8) as u32,
+                                i32::from((w0 >> 8) as i8) as u32,
+                                i32::from((w0 >> 16) as i8) as u32,
+                                i32::from((w0 >> 24) as i8) as u32,
+                            ],
+                        );
+                        step_addr(&mut addr, &mut cyc, wl, skip);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            cyc = finish_cyc(cyc, max_vecs, wl, skip);
         } else {
             for _ in 0..max_vecs {
                 let val = match fmt {
                     UnpackFormat::V4_32 => {
-                        if self.cur_qw_rem == 0 {
-                            let head = usize::from(self.fifo_head) % VIF1_FIFO_QWORDS;
-                            let qw = self.fifo[head];
-                            self.fifo_head = ((head + 1) % VIF1_FIFO_QWORDS) as u8;
-                            self.fifo_len -= 1;
+                        if cur_qw_rem == 0 {
+                            let head = usize::from(fifo_head) & (VIF1_FIFO_QWORDS - 1);
+                            let qw = fifo[head];
+                            fifo_head = ((head + 1) & (VIF1_FIFO_QWORDS - 1)) as u8;
+                            fifo_len -= 1;
                             qw
                         } else {
                             [
-                                self.pop_word().unwrap_or(0),
-                                self.pop_word().unwrap_or(0),
-                                self.pop_word().unwrap_or(0),
-                                self.pop_word().unwrap_or(0),
+                                pop_word_local(
+                                    fifo,
+                                    &mut cur_qw,
+                                    &mut cur_qw_rem,
+                                    &mut fifo_head,
+                                    &mut fifo_len,
+                                ),
+                                pop_word_local(
+                                    fifo,
+                                    &mut cur_qw,
+                                    &mut cur_qw_rem,
+                                    &mut fifo_head,
+                                    &mut fifo_len,
+                                ),
+                                pop_word_local(
+                                    fifo,
+                                    &mut cur_qw,
+                                    &mut cur_qw_rem,
+                                    &mut fifo_head,
+                                    &mut fifo_len,
+                                ),
+                                pop_word_local(
+                                    fifo,
+                                    &mut cur_qw,
+                                    &mut cur_qw_rem,
+                                    &mut fifo_head,
+                                    &mut fifo_len,
+                                ),
                             ]
                         }
                     }
                     UnpackFormat::V3_32 => [
-                        self.pop_word().unwrap_or(0),
-                        self.pop_word().unwrap_or(0),
-                        self.pop_word().unwrap_or(0),
+                        pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        ),
+                        pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        ),
+                        pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        ),
                         0,
                     ],
                     UnpackFormat::V2_32 => {
-                        let x = self.pop_word().unwrap_or(0);
-                        let y = self.pop_word().unwrap_or(0);
+                        let x = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let y = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         [x, y, x, y]
                     }
                     UnpackFormat::S32 => {
-                        let x = self.pop_word().unwrap_or(0);
+                        let x = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         [x; 4]
                     }
                     UnpackFormat::V4_16 => {
-                        let w0 = self.pop_word().unwrap_or(0);
-                        let w1 = self.pop_word().unwrap_or(0);
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
+                        let w1 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         if unsigned {
                             [w0 & 0xFFFF, w0 >> 16, w1 & 0xFFFF, w1 >> 16]
                         } else {
@@ -2030,7 +2830,13 @@ impl Vif {
                         }
                     }
                     UnpackFormat::V2_16 => {
-                        let w0 = self.pop_word().unwrap_or(0);
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         let (x, y) = if unsigned {
                             (w0 & 0xFFFF, w0 >> 16)
                         } else {
@@ -2039,7 +2845,13 @@ impl Vif {
                         [x, y, x, y]
                     }
                     UnpackFormat::V4_8 => {
-                        let w0 = self.pop_word().unwrap_or(0);
+                        let w0 = pop_word_local(
+                            fifo,
+                            &mut cur_qw,
+                            &mut cur_qw_rem,
+                            &mut fifo_head,
+                            &mut fifo_len,
+                        );
                         if unsigned {
                             [w0 & 0xFF, (w0 >> 8) & 0xFF, (w0 >> 16) & 0xFF, w0 >> 24]
                         } else {
@@ -2068,6 +2880,10 @@ impl Vif {
                 }
             }
         }
+        self.cur_qw = cur_qw;
+        self.cur_qw_rem = cur_qw_rem;
+        self.fifo_head = fifo_head;
+        self.fifo_len = fifo_len;
 
         let words_used = (max_vecs * words_per_vec) as u16;
         self.row = row;
@@ -2143,31 +2959,204 @@ impl Timed for Vif {
                 self.at = to;
                 break;
             }
-            // Fast bulk path 3: skip consecutive non-IRQ NOP words while Idle.
+            // Fast bulk path 3: consume consecutive non-IRQ zero-action VIF
+            // commands (`NOP`, `STCYCL`, `OFFSET`, `BASE`, `ITOP`, `STMOD`,
+            // `STMASK`, `STROW`, `STCOL`, and `UNPACK` headers) inline without
+            // bouncing through `step_one_cycle` and the action-queue check.
             if self.phase == CmdPhase::Idle
                 && !self.stall_next_on_int
                 && !self.stop_after_cmd
                 && self.has_word()
             {
-                let mut skipped = false;
+                let is_vif1 = self.unit == VifUnit::Vif1;
+                let mut progressed = false;
                 while self.at < to {
                     self.ensure_cur_qw();
                     if self.cur_qw_rem == 0 {
                         break;
                     }
                     let word = self.cur_qw[usize::from(4 - self.cur_qw_rem)];
-                    // NOP has cmd bits 30..24 == 0 and IRQ bit 31 == 0.
-                    if (word >> 24) != 0 {
+                    let cmd_byte = (word >> 24) as u8;
+                    // Bail to `step_one_cycle` if IRQ bit 31 is set.
+                    if (cmd_byte & 0x80) != 0 {
                         break;
                     }
-                    self.cur_qw_rem -= 1;
-                    self.code = word;
-                    self.at += 1;
-                    skipped = true;
+                    let imm = (word & 0xFFFF) as u16;
+                    match cmd_byte {
+                        0x00 => {
+                            // NOP
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.at += 1;
+                            progressed = true;
+                        }
+                        0x01 => {
+                            // STCYCL
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.cycle = u32::from(imm);
+                            self.at += 1;
+                            progressed = true;
+                        }
+                        0x02 if is_vif1 => {
+                            // OFFSET
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.ofst = u32::from(imm & 0x03FF);
+                            self.stat &= !stat::DBF;
+                            self.tops = self.base;
+                            self.at += 1;
+                            progressed = true;
+                        }
+                        0x03 if is_vif1 => {
+                            // BASE
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.base = u32::from(imm & 0x03FF);
+                            self.at += 1;
+                            progressed = true;
+                        }
+                        0x04 => {
+                            // ITOP
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.itops = u32::from(imm & 0x03FF);
+                            self.at += 1;
+                            progressed = true;
+                        }
+                        0x05 => {
+                            // STMOD
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.mode = u32::from(imm & 0x03);
+                            self.at += 1;
+                            progressed = true;
+                        }
+                        0x20 => {
+                            // STMASK (1 immediate payload word)
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.phase = CmdPhase::StMask;
+                            self.at += 1;
+                            progressed = true;
+                            if self.at < to
+                                && let Some(mw) = self.pop_word()
+                            {
+                                self.mask = mw;
+                                self.phase = CmdPhase::Idle;
+                                self.at += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        0x30 => {
+                            // STROW (4 immediate payload words)
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.sub_index = 0;
+                            self.phase = CmdPhase::StRow;
+                            self.at += 1;
+                            progressed = true;
+                            while self.at < to && self.sub_index < 4 {
+                                let Some(rw) = self.pop_word() else {
+                                    break;
+                                };
+                                self.row[usize::from(self.sub_index)] = rw;
+                                self.sub_index += 1;
+                                self.at += 1;
+                            }
+                            if self.sub_index >= 4 {
+                                self.sub_index = 0;
+                                self.phase = CmdPhase::Idle;
+                                continue;
+                            }
+                            break;
+                        }
+                        0x31 => {
+                            // STCOL (4 immediate payload words)
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            self.sub_index = 0;
+                            self.phase = CmdPhase::StCol;
+                            self.at += 1;
+                            progressed = true;
+                            while self.at < to && self.sub_index < 4 {
+                                let Some(cw) = self.pop_word() else {
+                                    break;
+                                };
+                                self.col[usize::from(self.sub_index)] = cw;
+                                self.sub_index += 1;
+                                self.at += 1;
+                            }
+                            if self.sub_index >= 4 {
+                                self.sub_index = 0;
+                                self.phase = CmdPhase::Idle;
+                                continue;
+                            }
+                            break;
+                        }
+                        0x60..=0x7F => {
+                            let Some(fmt) = UnpackFormat::from_low_nibble(cmd_byte) else {
+                                break;
+                            };
+                            self.cur_qw_rem -= 1;
+                            self.code = word;
+                            self.pending_irq_bit = false;
+                            let num = (word >> 16) & 0xFF;
+                            let masked = (cmd_byte & 0x10) != 0;
+                            let unsigned = (imm & 0x4000) != 0;
+                            let mut addr = imm & 0x03FF;
+                            if is_vif1 && (imm & 0x8000) != 0 {
+                                addr = (addr + (self.tops as u16)) & 0x03FF;
+                            }
+                            let cl = (self.cycle & 0xFF) as u8;
+                            let wl = ((self.cycle >> 8) & 0xFF) as u8;
+                            let count = if num == 0 { 256u16 } else { num as u16 };
+                            self.num = u32::from(count);
+                            self.unpack =
+                                UnpackState::start(fmt, masked, unsigned, addr, count, cl, wl);
+                            self.phase = CmdPhase::Unpack;
+                            self.at += 1;
+                            progressed = true;
+                            break;
+                        }
+                        _ => break,
+                    }
                 }
-                if skipped {
+                if progressed {
                     continue;
                 }
+            }
+
+            // Fast bulk path 3b: finish multi-word STROW/STCOL payloads inline.
+            if matches!(self.phase, CmdPhase::StRow | CmdPhase::StCol) && self.has_word() {
+                let is_row = self.phase == CmdPhase::StRow;
+                while self.at < to && self.sub_index < 4 {
+                    let Some(w) = self.pop_word() else {
+                        break;
+                    };
+                    if is_row {
+                        self.row[usize::from(self.sub_index & 3)] = w;
+                    } else {
+                        self.col[usize::from(self.sub_index & 3)] = w;
+                    }
+                    self.sub_index += 1;
+                    self.at += 1;
+                }
+                if self.sub_index >= 4 {
+                    self.sub_index = 0;
+                    self.finish_command();
+                }
+                continue;
             }
 
             if !self.can_step() {
@@ -2425,6 +3414,10 @@ impl Vifs {
 
     /// Saves or loads the VIFs' section.
     pub fn state_section(&mut self, io: &mut StateIo) {
+        if !io.loading() {
+            self.vif0.refresh_stat_flags();
+            self.vif1.refresh_stat_flags();
+        }
         io.section(SECTION, VERSION, |io, _version| io.io(self));
         if io.loading() {
             self.vif0.normalize_after_load();

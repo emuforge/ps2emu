@@ -410,83 +410,157 @@ impl Gif {
             }
             // Ultra-fast inner loop for the universal VU1 3D vertex layout:
             // PACKED 3-reg `STQ (2), RGBA (1), XYZF2 (4)` (`0x412`) or `XYZ2 (5)` (`0x512`).
-            if self.in_tag_data
-                && self.tag_flg == 0
-                && self.tag_nregs == 3
-                && self.tag_reg_idx == 0
-                && matches!(self.tag_regs & 0xFFF, 0x412 | 0x512)
-            {
-                let has_fog_24z = (self.tag_regs & 0xF00) == 0x400;
-                let avail_verts = (total_qw - consumed) / 3;
-                let verts = avail_verts.min(usize::from(self.tag_nloop_rem));
-                if verts > 0 {
-                    for _ in 0..verts {
-                        let off = consumed << 4;
-                        let st_lo = u64::from_le_bytes([
-                            bytes[off],
-                            bytes[off + 1],
-                            bytes[off + 2],
-                            bytes[off + 3],
-                            bytes[off + 4],
-                            bytes[off + 5],
-                            bytes[off + 6],
-                            bytes[off + 7],
-                        ]);
-                        let q_bits = u32::from_le_bytes([
-                            bytes[off + 8],
-                            bytes[off + 9],
-                            bytes[off + 10],
-                            bytes[off + 11],
-                        ]);
-                        self.internal_q = q_bits;
+            if self.in_tag_data && self.tag_flg == 0 && self.tag_reg_idx == 0 {
+                if self.tag_nregs == 3 && matches!(self.tag_regs & 0xFFF, 0x412 | 0x512) {
+                    let has_fog_24z = (self.tag_regs & 0xF00) == 0x400;
+                    let avail_verts = (total_qw - consumed) / 3;
+                    let verts = avail_verts.min(usize::from(self.tag_nloop_rem));
+                    if verts > 0 {
+                        let start = consumed << 4;
+                        let end = start + verts * 48;
+                        let mut last_q = self.internal_q;
+                        for chunk in bytes[start..end].as_chunks::<48>().0 {
+                            let st_lo = u64::from_le_bytes([
+                                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5],
+                                chunk[6], chunk[7],
+                            ]);
+                            let q_bits =
+                                u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                            last_q = q_bits;
 
-                        let r = u64::from(bytes[off + 16]);
-                        let g = u64::from(bytes[off + 20]);
-                        let b = u64::from(bytes[off + 24]);
-                        let a = u64::from(bytes[off + 28]);
-                        let rgbaq =
-                            r | (g << 8) | (b << 16) | (a << 24) | (u64::from(q_bits) << 32);
+                            let rgbaq = u64::from(chunk[16])
+                                | (u64::from(chunk[20]) << 8)
+                                | (u64::from(chunk[24]) << 16)
+                                | (u64::from(chunk[28]) << 24)
+                                | (u64::from(q_bits) << 32);
 
-                        let xyz_lo = u64::from_le_bytes([
-                            bytes[off + 32],
-                            bytes[off + 33],
-                            bytes[off + 34],
-                            bytes[off + 35],
-                            bytes[off + 36],
-                            bytes[off + 37],
-                            bytes[off + 38],
-                            bytes[off + 39],
-                        ]);
-                        let xyz_hi = u64::from_le_bytes([
-                            bytes[off + 40],
-                            bytes[off + 41],
-                            bytes[off + 42],
-                            bytes[off + 43],
-                            bytes[off + 44],
-                            bytes[off + 45],
-                            bytes[off + 46],
-                            bytes[off + 47],
-                        ]);
-                        let x = xyz_lo & 0xFFFF;
-                        let y = (xyz_lo >> 32) & 0xFFFF;
-                        let adc = ((xyz_hi >> 47) & 1) != 0;
-                        let xyz_val = if has_fog_24z {
-                            let z = (xyz_hi >> 4) & 0xFF_FFFF;
-                            let f = (xyz_hi >> 36) & 0xFF;
-                            x | (y << 16) | (z << 32) | (f << 56)
-                        } else {
-                            let z = xyz_hi & 0xFFFF_FFFF;
-                            x | (y << 16) | (z << 32)
-                        };
-                        gs.kick_packed_vertex(st_lo, rgbaq, xyz_val, has_fog_24z, !adc, now);
-                        consumed += 3;
+                            let xyz_lo = u64::from_le_bytes([
+                                chunk[32], chunk[33], chunk[34], chunk[35], chunk[36], chunk[37],
+                                chunk[38], chunk[39],
+                            ]);
+                            let xyz_hi = u64::from_le_bytes([
+                                chunk[40], chunk[41], chunk[42], chunk[43], chunk[44], chunk[45],
+                                chunk[46], chunk[47],
+                            ]);
+                            let x = xyz_lo & 0xFFFF;
+                            let y = (xyz_lo >> 32) & 0xFFFF;
+                            let adc = ((xyz_hi >> 47) & 1) != 0;
+                            let xyz_val = if has_fog_24z {
+                                let z = (xyz_hi >> 4) & 0xFF_FFFF;
+                                let f = (xyz_hi >> 36) & 0xFF;
+                                x | (y << 16) | (z << 32) | (f << 56)
+                            } else {
+                                let z = xyz_hi & 0xFFFF_FFFF;
+                                x | (y << 16) | (z << 32)
+                            };
+                            gs.kick_packed_vertex(st_lo, rgbaq, xyz_val, has_fog_24z, !adc, now);
+                        }
+                        self.internal_q = last_q;
+                        consumed += verts * 3;
+                        self.tag_nloop_rem -= verts as u16;
+                        if self.tag_nloop_rem == 0 {
+                            self.finish_tag();
+                        }
+                        continue;
                     }
-                    self.tag_nloop_rem -= verts as u16;
-                    if self.tag_nloop_rem == 0 {
-                        self.finish_tag();
+                } else if self.tag_nregs == 2 && matches!(self.tag_regs & 0xFF, 0x41 | 0x51) {
+                    let has_fog_24z = (self.tag_regs & 0xF0) == 0x40;
+                    let avail_verts = (total_qw - consumed) >> 1;
+                    let verts = avail_verts.min(usize::from(self.tag_nloop_rem));
+                    if verts > 0 {
+                        let start = consumed << 4;
+                        let end = start + verts * 32;
+                        let q_hi = u64::from(self.internal_q) << 32;
+                        for chunk in bytes[start..end].as_chunks::<32>().0 {
+                            let rgbaq = u64::from(chunk[0])
+                                | (u64::from(chunk[4]) << 8)
+                                | (u64::from(chunk[8]) << 16)
+                                | (u64::from(chunk[12]) << 24)
+                                | q_hi;
+                            gs.write_reg(gs_reg::RGBAQ, rgbaq, now);
+
+                            let xyz_lo = u64::from_le_bytes([
+                                chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21],
+                                chunk[22], chunk[23],
+                            ]);
+                            let xyz_hi = u64::from_le_bytes([
+                                chunk[24], chunk[25], chunk[26], chunk[27], chunk[28], chunk[29],
+                                chunk[30], chunk[31],
+                            ]);
+                            let x = xyz_lo & 0xFFFF;
+                            let y = (xyz_lo >> 32) & 0xFFFF;
+                            let adc = ((xyz_hi >> 47) & 1) != 0;
+                            if has_fog_24z {
+                                let z = (xyz_hi >> 4) & 0xFF_FFFF;
+                                let f = (xyz_hi >> 36) & 0xFF;
+                                let target = if adc { gs_reg::XYZF3 } else { gs_reg::XYZF2 };
+                                gs.write_reg(target, x | (y << 16) | (z << 32) | (f << 56), now);
+                            } else {
+                                let z = xyz_hi & 0xFFFF_FFFF;
+                                let target = if adc { gs_reg::XYZ3 } else { gs_reg::XYZ2 };
+                                gs.write_reg(target, x | (y << 16) | (z << 32), now);
+                            }
+                        }
+                        consumed += verts << 1;
+                        self.tag_nloop_rem -= verts as u16;
+                        if self.tag_nloop_rem == 0 {
+                            self.finish_tag();
+                        }
+                        continue;
                     }
-                    continue;
+                } else if self.tag_nregs == 1 && (self.tag_regs & 0xF) == u64::from(packed_reg::AD)
+                {
+                    let n = (total_qw - consumed).min(usize::from(self.tag_nloop_rem));
+                    if n > 0 {
+                        let start = consumed << 4;
+                        let end = start + (n << 4);
+                        for chunk in bytes[start..end].as_chunks::<16>().0 {
+                            let lo = u64::from_le_bytes([
+                                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5],
+                                chunk[6], chunk[7],
+                            ]);
+                            let addr = chunk[8];
+                            if addr == gs_reg::HWREG {
+                                gs.write_image(lo, now);
+                            } else {
+                                gs.write_reg(addr, lo, now);
+                            }
+                        }
+                        consumed += n;
+                        self.tag_nloop_rem -= n as u16;
+                        if self.tag_nloop_rem == 0 {
+                            self.finish_tag();
+                        }
+                        continue;
+                    }
                 }
+            }
+            if !self.in_tag_data {
+                let off = consumed << 4;
+                let lo = u64::from_le_bytes([
+                    bytes[off],
+                    bytes[off + 1],
+                    bytes[off + 2],
+                    bytes[off + 3],
+                    bytes[off + 4],
+                    bytes[off + 5],
+                    bytes[off + 6],
+                    bytes[off + 7],
+                ]);
+                let hi = u64::from_le_bytes([
+                    bytes[off + 8],
+                    bytes[off + 9],
+                    bytes[off + 10],
+                    bytes[off + 11],
+                    bytes[off + 12],
+                    bytes[off + 13],
+                    bytes[off + 14],
+                    bytes[off + 15],
+                ]);
+                let qw = u128::from(lo) | (u128::from(hi) << 64);
+                self.begin_tag(qw, gs, now);
+                consumed += 1;
+                continue;
             }
             let off = consumed << 4;
             let lo = u64::from_le_bytes([
@@ -1665,5 +1739,62 @@ mod tests {
         // After EOP and empty FIFO, PATH3 must be neither active nor queued (so VIF1 FLUSHA never stalls).
         assert_eq!(gif.arbiter.active(), None);
         assert!(!gif.arbiter.is_queued(GifPath::Path3));
+    }
+
+    #[test]
+    fn feed_path1_bytes_fast_paths_match_process_qword_for_stq_rgba_and_ad() {
+        // Multi-tag PATH1 stream exercising A+D (0xE with HWREG), 2-reg RGBA+XYZF2
+        // (0x41), and 3-reg STQ+RGBA+XYZ2 (0x512).
+        let tag_ad = make_tag(2, false, false, 0, 0, 1, 0xE);
+        let ad0 = u128::from(0x0011_2233_4455_6677u64) | (u128::from(0x06u64) << 64);
+        let ad1 = u128::from(0xDEAD_BEEF_CAFE_BABEu64) | (u128::from(gs_reg::HWREG) << 64);
+
+        let tag_2reg = make_tag(2, false, true, 0x04, 0, 2, 0x41);
+        let rgba0 = u128::from(0x10u64)
+            | (u128::from(0x20u64) << 32)
+            | (u128::from(0x30u64) << 64)
+            | (u128::from(0x80u64) << 96);
+        let xyzf0 = u128::from(0x0100u64)
+            | (u128::from(0x0200u64) << 32)
+            | (u128::from(0x0012_3456u64) << 68)
+            | (u128::from(0x7Fu64) << 100);
+        let xyzf1 = xyzf0 | (1u128 << 111); // ADC = 1 -> XYZF3
+
+        let tag_3reg = make_tag(2, true, true, 0x1C, 0, 3, 0x512);
+        let stq0 = u128::from(0x3F00_0000u64)
+            | (u128::from(0x3E80_0000u64) << 32)
+            | (u128::from(0x3F80_0000u64) << 64);
+        let stq1 = u128::from(0x3F40_0000u64)
+            | (u128::from(0x3EC0_0000u64) << 32)
+            | (u128::from(0x4000_0000u64) << 64);
+        let xyz0 = u128::from(0x0300u64)
+            | (u128::from(0x0400u64) << 32)
+            | (u128::from(0x00AB_CDEFu64) << 64);
+
+        let qwords = [
+            tag_ad, ad0, ad1, tag_2reg, rgba0, xyzf0, rgba0, xyzf1, tag_3reg, stq0, rgba0, xyz0,
+            stq1, rgba0, xyz0,
+        ];
+        let mut bytes = Vec::with_capacity(qwords.len() * 16);
+        for &q in &qwords {
+            bytes.extend_from_slice(&q.to_le_bytes());
+        }
+
+        let mut ref_gif = Gif::new();
+        let mut ref_gs = MockGs::default();
+        for &q in &qwords {
+            assert!(ref_gif.feed_qword(GifPath::Path1, q, &mut ref_gs, 42));
+        }
+
+        let mut fast_gif = Gif::new();
+        let mut fast_gs = MockGs::default();
+        let consumed = fast_gif.feed_path1_bytes(&bytes, &mut fast_gs, 42);
+        fast_gif.finish_burst();
+
+        assert_eq!(consumed, qwords.len());
+        assert_eq!(fast_gs.regs, ref_gs.regs);
+        assert_eq!(fast_gs.images, ref_gs.images);
+        assert_eq!(fast_gif.internal_q, ref_gif.internal_q);
+        assert_eq!(fast_gif.stat_value(), ref_gif.stat_value());
     }
 }

@@ -164,6 +164,19 @@ pub trait DmaPeers {
         self.peer(channel).map(|p| p.transfer_qwords(dir, data, now))
     }
 
+    /// Optional zero-copy `ToPeer` fast path delivering a 16-byte-aligned
+    /// contiguous little-endian byte slice directly from guest RAM or scratchpad
+    /// without staging through a temporary `[Qword]` buffer. Returns `Some(qwords)`
+    /// consumed if handled directly, or `None` to fall back to `transfer_qwords`.
+    fn transfer_bytes_to_peer(
+        &mut self,
+        _channel: EeChannel,
+        _bytes: &[u8],
+        _now: Cycle,
+    ) -> Option<usize> {
+        None
+    }
+
     /// Delivers the upper 64 bits of a source-chain DMAtag when `CHCR.TTE` is
     /// set, or returns `None` if no peer is attached.
     fn transfer_tag_upper(&mut self, channel: EeChannel, upper: u64, now: Cycle) -> Option<bool> {
@@ -582,7 +595,11 @@ pub const fn wake_channel(channels: &mut [Channel; 10], ch: EeChannel) {
 /// Returns a bitmask of active external channels currently waiting on their
 /// peer whose `dreq(now)` is now asserted, without clearing `waiting_dreq`.
 #[must_use]
-pub fn ready_waiting_mask(channels: &[Channel; 10], now: Cycle, peers: &mut dyn DmaPeers) -> u16 {
+pub fn ready_waiting_mask<P: DmaPeers + ?Sized>(
+    channels: &[Channel; 10],
+    now: Cycle,
+    peers: &mut P,
+) -> u16 {
     let mut mask = 0u16;
     for ch in EeChannel::ALL {
         if matches!(ch, EeChannel::SprFrom | EeChannel::SprTo) {
@@ -696,7 +713,7 @@ fn first_runnable_channel(dmac: &Dmac, channels: &[Channel; 10]) -> Option<EeCha
 /// Advances the DMAC from `from` to `to`, transferring at 1 quadword per bus
 /// cycle (`Domain::BUS`, 2 EE cycles; ps2tek, "DMA Controller (DMAC)").
 #[allow(clippy::too_many_arguments)]
-pub fn advance(
+pub fn advance<P: DmaPeers + ?Sized>(
     dmac: &mut Dmac,
     channels: &mut [Channel; 10],
     ram: &mut [u8],
@@ -704,7 +721,7 @@ pub fn advance(
     dirty_pages: &mut crate::DmaDirtyPages,
     from: Cycle,
     to: Cycle,
-    peers: &mut dyn DmaPeers,
+    peers: &mut P,
 ) {
     if to <= from || !dmac.enabled() {
         return;
@@ -714,39 +731,84 @@ pub fn advance(
     let mut remaining = bus_end.saturating_sub(bus_start);
     let mut done = 0u64;
     let mut last_wake_bus: Option<u64> = None;
+    let mut cached_ch: Option<EeChannel> = None;
 
     while remaining > 0 {
         if !dmac.enabled() {
             break;
         }
-        let Some(ch) = first_runnable_channel(dmac, channels) else {
-            let cur_bus = bus_start + done;
-            let ee_now = Domain::BUS.ee_at(cur_bus);
-            let mut woke_any = false;
-            for ch in EeChannel::ALL {
-                let state = &channels[ch as usize];
-                if state.active()
-                    && dmac.channel_permitted(ch)
-                    && state.waiting_dreq
-                    && !state.mfifo_stalled
-                    && let Some(ready_at) = peers.wait_for_dreq(ch, ee_now, to)
-                {
-                    let next_bus = Domain::BUS.own_at(ready_at).clamp(cur_bus, bus_end);
-                    if next_bus > cur_bus || last_wake_bus != Some(cur_bus) {
-                        last_wake_bus = Some(next_bus);
-                        done = next_bus - bus_start;
-                        remaining = bus_end - next_bus;
-                        channels[ch as usize].waiting_dreq = false;
-                        woke_any = true;
+        let ch = if let Some(c) = cached_ch {
+            let st = &channels[c as usize];
+            if st.active() && dmac.channel_permitted(c) && !st.waiting_dreq && !st.mfifo_stalled {
+                c
+            } else {
+                cached_ch = None;
+                match first_runnable_channel(dmac, channels) {
+                    Some(found) => found,
+                    None => {
+                        let cur_bus = bus_start + done;
+                        let ee_now = Domain::BUS.ee_at(cur_bus);
+                        let mut woke_any = false;
+                        for cand in EeChannel::ALL {
+                            let state = &channels[cand as usize];
+                            if state.active()
+                                && dmac.channel_permitted(cand)
+                                && state.waiting_dreq
+                                && !state.mfifo_stalled
+                                && let Some(ready_at) = peers.wait_for_dreq(cand, ee_now, to)
+                            {
+                                let next_bus = Domain::BUS.own_at(ready_at).clamp(cur_bus, bus_end);
+                                if next_bus > cur_bus || last_wake_bus != Some(cur_bus) {
+                                    last_wake_bus = Some(next_bus);
+                                    done = next_bus - bus_start;
+                                    remaining = bus_end - next_bus;
+                                    channels[cand as usize].waiting_dreq = false;
+                                    woke_any = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if woke_any {
+                            continue;
+                        }
                         break;
                     }
                 }
             }
-            if woke_any {
-                continue;
+        } else {
+            match first_runnable_channel(dmac, channels) {
+                Some(found) => found,
+                None => {
+                    let cur_bus = bus_start + done;
+                    let ee_now = Domain::BUS.ee_at(cur_bus);
+                    let mut woke_any = false;
+                    for cand in EeChannel::ALL {
+                        let state = &channels[cand as usize];
+                        if state.active()
+                            && dmac.channel_permitted(cand)
+                            && state.waiting_dreq
+                            && !state.mfifo_stalled
+                            && let Some(ready_at) = peers.wait_for_dreq(cand, ee_now, to)
+                        {
+                            let next_bus = Domain::BUS.own_at(ready_at).clamp(cur_bus, bus_end);
+                            if next_bus > cur_bus || last_wake_bus != Some(cur_bus) {
+                                last_wake_bus = Some(next_bus);
+                                done = next_bus - bus_start;
+                                remaining = bus_end - next_bus;
+                                channels[cand as usize].waiting_dreq = false;
+                                woke_any = true;
+                                break;
+                            }
+                        }
+                    }
+                    if woke_any {
+                        continue;
+                    }
+                    break;
+                }
             }
-            break;
         };
+        let was_data_step = !channels[ch as usize].tte_pending && channels[ch as usize].qwc > 0;
         let bus_now = Domain::BUS.ee_at(bus_start + done + 1);
         let consumed = step_channel(
             dmac,
@@ -760,6 +822,9 @@ pub fn advance(
             bus_now,
             peers,
         );
+        // Only keep `cached_ch` when a plain data step ran on a non-SPR_FROM
+        // channel (which cannot alter `D_PCR` or wake an MFIFO drain).
+        cached_ch = if was_data_step && ch != EeChannel::SprFrom { Some(ch) } else { None };
         done += consumed;
         remaining -= consumed;
     }
@@ -767,7 +832,7 @@ pub fn advance(
 
 /// Runs one step or batch on `ch`, returning how many bus cycles were consumed.
 #[allow(clippy::too_many_arguments)]
-fn step_channel(
+fn step_channel<P: DmaPeers + ?Sized>(
     dmac: &mut Dmac,
     channels: &mut [Channel; 10],
     ram: &mut [u8],
@@ -777,7 +842,7 @@ fn step_channel(
     remaining: u64,
     bus_base: u64,
     now: Cycle,
-    peers: &mut dyn DmaPeers,
+    peers: &mut P,
 ) -> u64 {
     let idx = ch as usize;
     let is_chain = channels[idx].mode() == 1;
@@ -826,13 +891,13 @@ fn step_channel(
 /// [`ps2_types::dma::DmaPeer::transfer_tag_upper`]. `CHCR.TTE` behavior on
 /// `SPR_TO` is not known from ps2tek; it currently writes the zero-extended
 /// 64 bits to scratchpad as one quadword.
-fn step_tte(
+fn step_tte<P: DmaPeers + ?Sized>(
     dmac: &mut Dmac,
     channels: &mut [Channel; 10],
     scratchpad: &mut [u8],
     ch: EeChannel,
     now: Cycle,
-    peers: &mut dyn DmaPeers,
+    peers: &mut P,
 ) -> u64 {
     let idx = ch as usize;
     let upper = channels[idx].tte_data;
@@ -859,7 +924,7 @@ fn step_tte(
 
 /// Transfers data quadwords for `ch` (up to `remaining` bus cycles).
 #[allow(clippy::too_many_arguments)]
-fn step_data(
+fn step_data<P: DmaPeers + ?Sized>(
     dmac: &mut Dmac,
     channels: &mut [Channel; 10],
     ram: &mut [u8],
@@ -872,7 +937,7 @@ fn step_data(
     remaining: u64,
     bus_base: u64,
     now: Cycle,
-    peers: &mut dyn DmaPeers,
+    peers: &mut P,
 ) -> u64 {
     let idx = ch as usize;
     let tqwc = ((dmac.sqwc >> 16) & 0xFF) as u8;
@@ -980,36 +1045,104 @@ fn step_data(
         batch = batch.min(avail);
     }
 
-    let mut run_transfer = |buf_slice: &mut [u128]| -> usize {
-        if dir == Direction::ToPeer {
-            let addr = channels[idx].madr;
-            let byte_len = batch * 16;
-            if !mfifo_wrap
-                && (addr & ADDR_SPR_BIT) == 0
-                && (addr as usize).checked_add(byte_len).is_some_and(|end| end <= ram.len())
+    // Zero-copy linear `ToPeer` fast path: pass contiguous RAM/scratchpad bytes
+    // directly to peers that accept raw bytes (such as VIF1), avoiding stack
+    // buffer zeroing and redundant copying of unconsumed tail quadwords.
+    let direct_moved = if dir == Direction::ToPeer && batch > 0 {
+        let addr = channels[idx].madr;
+        let byte_len = batch * 16;
+        if !mfifo_wrap
+            && (addr & ADDR_SPR_BIT) == 0
+            && (addr as usize).checked_add(byte_len).is_some_and(|end| end <= ram.len())
+        {
+            let base = (addr as usize) & !0xF;
+            peers.transfer_bytes_to_peer(ch, &ram[base..base + byte_len], now).map(|m| m.min(batch))
+        } else if mfifo_pow2 && (addr & ADDR_SPR_BIT) == 0 {
+            let ring_base = (dmac.rbor & RING_MASK) as usize;
+            let ring_size = (rbsr_mask + 16) as usize;
+            let off = (addr & rbsr_mask) as usize;
+            let first_qws = ((ring_size - off) >> 4).min(batch);
+            if first_qws == batch
+                && ring_base.checked_add(ring_size).is_some_and(|end| end <= ram.len())
             {
-                let base = (addr as usize) & !0xF;
-                let src = &ram[base..base + byte_len];
-                let (chunks, _) = src.as_chunks::<16>();
-                for (slot, chunk) in buf_slice.iter_mut().zip(chunks) {
-                    *slot = u128::from_le_bytes(*chunk);
-                }
-            } else if mfifo_pow2 && (addr & ADDR_SPR_BIT) == 0 {
-                let ring_base = (dmac.rbor & RING_MASK) as usize;
-                let ring_size = (rbsr_mask + 16) as usize;
-                if ring_base.checked_add(ring_size).is_some_and(|end| end <= ram.len()) {
-                    let off = (addr & rbsr_mask) as usize;
-                    let first_qws = ((ring_size - off) >> 4).min(batch);
-                    let first_bytes = first_qws * 16;
-                    let (c0, _) =
-                        ram[ring_base + off..ring_base + off + first_bytes].as_chunks::<16>();
+                let start = ring_base + off;
+                peers
+                    .transfer_bytes_to_peer(ch, &ram[start..start + byte_len], now)
+                    .map(|m| m.min(batch))
+            } else {
+                None
+            }
+        } else if (addr & ADDR_SPR_BIT) != 0 && scratchpad.len() >= 16384 {
+            let off = (addr & SADR_MASK) as usize;
+            let first_qws = ((16384 - off) >> 4).min(batch);
+            if first_qws == batch {
+                peers
+                    .transfer_bytes_to_peer(ch, &scratchpad[off..off + byte_len], now)
+                    .map(|m| m.min(batch))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let moved = if let Some(m) = direct_moved {
+        m
+    } else {
+        let mut run_transfer = |buf_slice: &mut [u128]| -> usize {
+            if dir == Direction::ToPeer {
+                let addr = channels[idx].madr;
+                let byte_len = batch * 16;
+                if !mfifo_wrap
+                    && (addr & ADDR_SPR_BIT) == 0
+                    && (addr as usize).checked_add(byte_len).is_some_and(|end| end <= ram.len())
+                {
+                    let base = (addr as usize) & !0xF;
+                    let src = &ram[base..base + byte_len];
+                    let (chunks, _) = src.as_chunks::<16>();
+                    for (slot, chunk) in buf_slice.iter_mut().zip(chunks) {
+                        *slot = u128::from_le_bytes(*chunk);
+                    }
+                } else if mfifo_pow2 && (addr & ADDR_SPR_BIT) == 0 {
+                    let ring_base = (dmac.rbor & RING_MASK) as usize;
+                    let ring_size = (rbsr_mask + 16) as usize;
+                    if ring_base.checked_add(ring_size).is_some_and(|end| end <= ram.len()) {
+                        let off = (addr & rbsr_mask) as usize;
+                        let first_qws = ((ring_size - off) >> 4).min(batch);
+                        let first_bytes = first_qws * 16;
+                        let (c0, _) =
+                            ram[ring_base + off..ring_base + off + first_bytes].as_chunks::<16>();
+                        for (slot, chunk) in buf_slice[..first_qws].iter_mut().zip(c0) {
+                            *slot = u128::from_le_bytes(*chunk);
+                        }
+                        let rem_qws = batch - first_qws;
+                        if rem_qws > 0 {
+                            let rem_bytes = rem_qws * 16;
+                            let (c1, _) = ram[ring_base..ring_base + rem_bytes].as_chunks::<16>();
+                            for (slot, chunk) in buf_slice[first_qws..].iter_mut().zip(c1) {
+                                *slot = u128::from_le_bytes(*chunk);
+                            }
+                        }
+                    } else {
+                        let mut cur = addr;
+                        for slot in buf_slice.iter_mut() {
+                            *slot = read_dma_qword(ram, scratchpad, cur);
+                            cur = advance_addr(dmac, cur, 16, mfifo_wrap);
+                        }
+                    }
+                } else if (addr & ADDR_SPR_BIT) != 0 && scratchpad.len() >= 16384 {
+                    let off = (addr & SADR_MASK) as usize;
+                    let first_qws = ((16384 - off) >> 4).min(batch);
+                    let (c0, _) = scratchpad[off..off + first_qws * 16].as_chunks::<16>();
                     for (slot, chunk) in buf_slice[..first_qws].iter_mut().zip(c0) {
                         *slot = u128::from_le_bytes(*chunk);
                     }
                     let rem_qws = batch - first_qws;
                     if rem_qws > 0 {
-                        let rem_bytes = rem_qws * 16;
-                        let (c1, _) = ram[ring_base..ring_base + rem_bytes].as_chunks::<16>();
+                        let (c1, _) = scratchpad[..rem_qws * 16].as_chunks::<16>();
                         for (slot, chunk) in buf_slice[first_qws..].iter_mut().zip(c1) {
                             *slot = u128::from_le_bytes(*chunk);
                         }
@@ -1021,49 +1154,29 @@ fn step_data(
                         cur = advance_addr(dmac, cur, 16, mfifo_wrap);
                     }
                 }
-            } else if (addr & ADDR_SPR_BIT) != 0 && scratchpad.len() >= 16384 {
-                let off = (addr & SADR_MASK) as usize;
-                let first_qws = ((16384 - off) >> 4).min(batch);
-                let (c0, _) = scratchpad[off..off + first_qws * 16].as_chunks::<16>();
-                for (slot, chunk) in buf_slice[..first_qws].iter_mut().zip(c0) {
-                    *slot = u128::from_le_bytes(*chunk);
-                }
-                let rem_qws = batch - first_qws;
-                if rem_qws > 0 {
-                    let (c1, _) = scratchpad[..rem_qws * 16].as_chunks::<16>();
-                    for (slot, chunk) in buf_slice[first_qws..].iter_mut().zip(c1) {
-                        *slot = u128::from_le_bytes(*chunk);
-                    }
-                }
-            } else {
-                let mut cur = addr;
-                for slot in buf_slice.iter_mut() {
-                    *slot = read_dma_qword(ram, scratchpad, cur);
-                    cur = advance_addr(dmac, cur, 16, mfifo_wrap);
+            }
+
+            let moved = peers.transfer_qwords(ch, dir, buf_slice, now).unwrap_or(0).min(batch);
+            if moved > 0 && dir == Direction::FromPeer {
+                let mut addr = channels[idx].madr;
+                for &q in &buf_slice[..moved] {
+                    write_dma_qword(ram, scratchpad, dirty_pages, addr, q);
+                    addr = advance_addr(dmac, addr, 16, mfifo_wrap);
                 }
             }
-        }
+            moved
+        };
 
-        let moved = peers.transfer_qwords(ch, dir, buf_slice, now).unwrap_or(0).min(batch);
-        if moved > 0 && dir == Direction::FromPeer {
-            let mut addr = channels[idx].madr;
-            for &q in &buf_slice[..moved] {
-                write_dma_qword(ram, scratchpad, dirty_pages, addr, q);
-                addr = advance_addr(dmac, addr, 16, mfifo_wrap);
-            }
+        if batch <= 16 {
+            let mut small_buf = [0u128; 16];
+            run_transfer(&mut small_buf[..batch])
+        } else if batch <= 64 {
+            let mut med_buf = [0u128; 64];
+            run_transfer(&mut med_buf[..batch])
+        } else {
+            let mut large_buf = [0u128; BATCH_QWORDS];
+            run_transfer(&mut large_buf[..batch])
         }
-        moved
-    };
-
-    let moved = if batch <= 16 {
-        let mut small_buf = [0u128; 16];
-        run_transfer(&mut small_buf[..batch])
-    } else if batch <= 64 {
-        let mut med_buf = [0u128; 64];
-        run_transfer(&mut med_buf[..batch])
-    } else {
-        let mut large_buf = [0u128; BATCH_QWORDS];
-        run_transfer(&mut large_buf[..batch])
     };
     if moved == 0 {
         channels[idx].waiting_dreq = true;
@@ -1111,14 +1224,14 @@ fn step_data(
 
 /// Fetches and decodes one source-chain DMAtag from `TADR` (ps2tek, "DMAC Chain
 /// Mode" and "DMAC MFIFO").
-fn step_source_tag(
+fn step_source_tag<P: DmaPeers + ?Sized>(
     dmac: &mut Dmac,
     channels: &mut [Channel; 10],
     ram: &[u8],
     scratchpad: &[u8],
     ch: EeChannel,
     now: Cycle,
-    peers: &mut dyn DmaPeers,
+    peers: &mut P,
 ) -> u64 {
     let idx = ch as usize;
     let is_mfifo_drain = dmac.mfifo_drain() == Some(ch);
@@ -1263,13 +1376,13 @@ fn step_source_tag(
 
 /// Fetches and decodes one destination-chain DMAtag from the peer (or scratchpad
 /// for `SPR_FROM`; ps2tek, "DMAC Chain Mode").
-fn step_dest_tag(
+fn step_dest_tag<P: DmaPeers + ?Sized>(
     dmac: &mut Dmac,
     channels: &mut [Channel; 10],
     scratchpad: &[u8],
     ch: EeChannel,
     now: Cycle,
-    peers: &mut dyn DmaPeers,
+    peers: &mut P,
 ) -> u64 {
     let idx = ch as usize;
     let tag = if ch == EeChannel::SprFrom {
@@ -1325,12 +1438,12 @@ const fn apply_pce(dmac: &mut Dmac, pce: u8) {
 
 /// Finishes `ch`, clears `STR`, notifies external peer (`DmaPeer::end`), and
 /// raises the channel's bit in `D_STAT` (ps2tek, "DMAC Interrupts").
-fn finish_channel(
+fn finish_channel<P: DmaPeers + ?Sized>(
     dmac: &mut Dmac,
     channels: &mut [Channel; 10],
     ch: EeChannel,
     now: Cycle,
-    peers: &mut dyn DmaPeers,
+    peers: &mut P,
 ) {
     channels[ch as usize].clear_transfer_state();
     dmac.stat |= 1 << (ch as u32);

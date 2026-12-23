@@ -1365,3 +1365,78 @@ fn dmac_wait_for_dreq_resumes_stalled_channel_within_same_slice() {
     assert_eq!(peer.end_count, 1);
     assert!(!bus.channels[EeChannel::Vif1 as usize].active());
 }
+
+#[test]
+fn dmac_transfer_bytes_to_peer_matches_qword_path_on_ram_and_spr() {
+    struct BytesPeer {
+        use_bytes: bool,
+        cap_per_call: usize,
+        received: Vec<u128>,
+    }
+
+    impl DmaPeers for BytesPeer {
+        fn dreq(&mut self, channel: EeChannel, _now: Cycle) -> Option<bool> {
+            (channel == EeChannel::Vif1).then_some(true)
+        }
+
+        fn transfer_qwords(
+            &mut self,
+            channel: EeChannel,
+            dir: Direction,
+            data: &mut [Qword],
+            _now: Cycle,
+        ) -> Option<usize> {
+            if channel != EeChannel::Vif1 || dir != Direction::ToPeer {
+                return Some(0);
+            }
+            let take = data.len().min(self.cap_per_call);
+            self.received.extend_from_slice(&data[..take]);
+            Some(take)
+        }
+
+        fn transfer_bytes_to_peer(
+            &mut self,
+            channel: EeChannel,
+            bytes: &[u8],
+            _now: Cycle,
+        ) -> Option<usize> {
+            if !self.use_bytes || channel != EeChannel::Vif1 {
+                return None;
+            }
+            let take = (bytes.len() >> 4).min(self.cap_per_call);
+            for chunk in bytes[..take << 4].as_chunks::<16>().0 {
+                self.received.push(u128::from_le_bytes(*chunk));
+            }
+            Some(take)
+        }
+    }
+
+    let run = |use_bytes: bool, use_spr: bool| -> (Vec<u128>, u32, u32) {
+        let mut bus = Bus::new(0, false);
+        bus.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
+        let base_addr = if use_spr { 0x8000_0040 } else { 0x0000_0200 };
+        for i in 0..10u32 {
+            let val = u128::from(0x1000 + i) | (u128::from(0xABCD_0000 + i) << 64);
+            if use_spr {
+                let off = (0x40 + i * 16) as usize;
+                bus.scratchpad[off..off + 16].copy_from_slice(&val.to_le_bytes());
+            } else {
+                bus.write128(base_addr + i * 16, val, 0);
+            }
+        }
+        let vif1 = EeChannel::Vif1.base();
+        bus.write32(vif1 + dmac::MADR_OFFSET, base_addr, 0);
+        bus.write32(vif1 + dmac::QWC_OFFSET, 10, 0);
+        bus.write32(vif1 + dmac::CHCR_OFFSET, dmac::CHCR_DIR | dmac::CHCR_STR, 0);
+        let mut peer = BytesPeer { use_bytes, cap_per_call: 3, received: Vec::new() };
+        for step in 1..=6u64 {
+            bus.poll_dma_peers(step * 20, &mut peer);
+            bus.catch_up_with_peers(step * 20, &mut peer);
+        }
+        let ch = bus.channels[EeChannel::Vif1 as usize];
+        (peer.received, ch.madr, ch.qwc)
+    };
+
+    assert_eq!(run(true, false), run(false, false));
+    assert_eq!(run(true, true), run(false, true));
+}

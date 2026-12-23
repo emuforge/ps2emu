@@ -659,7 +659,12 @@ impl Bus {
     /// Clears `waiting_dreq` on `ch` at `now` so the DMAC will re-query its
     /// peer, catching up to `now` first so idle time before the wakeup is
     /// never credited to the waking channel.
-    pub fn wake_dma_channel(&mut self, ch: EeChannel, now: Cycle, peers: &mut dyn DmaPeers) {
+    pub fn wake_dma_channel<P: DmaPeers + ?Sized>(
+        &mut self,
+        ch: EeChannel,
+        now: Cycle,
+        peers: &mut P,
+    ) {
         let state = &self.channels[ch as usize];
         if state.active() && state.waiting_dreq && now > self.at {
             self.catch_up_with_peers(now, peers);
@@ -673,7 +678,7 @@ impl Bus {
     /// before the wakeup is never retroactively granted as DMA bandwidth.
     ///
     /// Returns `true` if any channel was woken.
-    pub fn poll_dma_peers(&mut self, now: Cycle, peers: &mut dyn DmaPeers) -> bool {
+    pub fn poll_dma_peers<P: DmaPeers + ?Sized>(&mut self, now: Cycle, peers: &mut P) -> bool {
         let ready = dmac::ready_waiting_mask(&self.channels, now, peers);
         if ready == 0 {
             return false;
@@ -696,7 +701,12 @@ impl Bus {
 
     /// Raises one EE interrupt line at `now`, catching up with `peers` before
     /// latching `T0_HOLD` and `T1_HOLD` when `line` is [`EeIrq::Sbus`].
-    pub fn raise_irq_with_peers(&mut self, line: EeIrq, now: Cycle, peers: &mut dyn DmaPeers) {
+    pub fn raise_irq_with_peers<P: DmaPeers + ?Sized>(
+        &mut self,
+        line: EeIrq,
+        now: Cycle,
+        peers: &mut P,
+    ) {
         if line == EeIrq::Sbus {
             self.catch_up_with_peers(now, peers);
             self.advance_timer(0, now);
@@ -716,11 +726,11 @@ impl Bus {
 
     /// Takes all raised EE lines from `lines` at `now`, catching up with `peers`
     /// before latching `T0_HOLD` and `T1_HOLD` if [`EeIrq::Sbus`] was raised.
-    pub fn absorb_lines_with_peers(
+    pub fn absorb_lines_with_peers<P: DmaPeers + ?Sized>(
         &mut self,
         lines: &mut Lines,
         now: Cycle,
-        peers: &mut dyn DmaPeers,
+        peers: &mut P,
     ) {
         let taken = intc::take_lines(&mut self.raised, lines);
         if (taken & (1 << (EeIrq::Sbus as u32))) != 0 {
@@ -734,7 +744,7 @@ impl Bus {
     }
 
     /// Catches up due timers and runnable DMAC channels to `to` using `peers`.
-    pub fn catch_up_with_peers(&mut self, to: Cycle, peers: &mut dyn DmaPeers) {
+    pub fn catch_up_with_peers<P: DmaPeers + ?Sized>(&mut self, to: Cycle, peers: &mut P) {
         let sbus_bit = 1u32 << (EeIrq::Sbus as u32);
         let sbus_pending = (self.raised & sbus_bit) != 0;
 
@@ -776,7 +786,11 @@ impl Bus {
     }
 
     /// Returns the scratchpad slice after catching up any runnable DMA to `now`.
-    pub fn scratchpad_with_peers(&mut self, now: Cycle, peers: &mut dyn DmaPeers) -> &mut [u8] {
+    pub fn scratchpad_with_peers<P: DmaPeers + ?Sized>(
+        &mut self,
+        now: Cycle,
+        peers: &mut P,
+    ) -> &mut [u8] {
         if self.any_dma_runnable() && now > self.at {
             self.catch_up_with_peers(now, peers);
         }
@@ -790,7 +804,7 @@ impl Bus {
         &mut self,
         offset: u32,
         now: Cycle,
-        peers: &mut dyn DmaPeers,
+        peers: &mut (impl DmaPeers + ?Sized),
     ) -> ([u8; N], Cost) {
         if self.any_dma_runnable() && now > self.at {
             self.catch_up_with_peers(now, peers);
@@ -810,7 +824,7 @@ impl Bus {
         offset: u32,
         bytes: [u8; N],
         now: Cycle,
-        peers: &mut dyn DmaPeers,
+        peers: &mut (impl DmaPeers + ?Sized),
     ) -> Cost {
         if self.any_dma_runnable() && now > self.at {
             self.catch_up_with_peers(now, peers);
@@ -839,13 +853,13 @@ impl Bus {
     ///
     /// Returns `None` for I/O blocks owned by sibling crates (`Ipu`, `Gif`,
     /// `Vif0`, `Vif1`, `GifFifo`, `IpuFifo`, `Sif`).
-    pub fn read_local_io(
+    pub fn read_local_io<P: DmaPeers + ?Sized>(
         &mut self,
         block: IoBlock,
         offset: u32,
         width: u8,
         now: Cycle,
-        peers: &mut dyn DmaPeers,
+        peers: &mut P,
     ) -> Option<(u128, Cost)> {
         let aligned = offset & !3;
         let shift = (offset & 3) * 8;
@@ -934,14 +948,14 @@ impl Bus {
     /// Returns `None` for I/O blocks owned by sibling crates. Sub-word writes
     /// preserve untouched bytes on read/write registers while keeping untouched
     /// write-1-to-clear and write-1-to-toggle bits zero so they have no effect.
-    pub fn write_local_io(
+    pub fn write_local_io<P: DmaPeers + ?Sized>(
         &mut self,
         block: IoBlock,
         offset: u32,
         width: u8,
         value: u128,
         now: Cycle,
-        peers: &mut dyn DmaPeers,
+        peers: &mut P,
     ) -> Option<Cost> {
         let aligned = offset & !3;
         let shift = (offset & 3) * 8;
