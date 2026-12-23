@@ -2913,4 +2913,89 @@ mod tests {
             "Local->Host readback must sync MTGS GPU render target to CPU VRAM, got ({r:#x}, {g:#x}, {b:#x})"
         );
     }
+
+    #[test]
+    fn vulkan_midframe_vram_overwrite_preserves_earlier_draw_textures() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let backend =
+            VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+
+        // Configure 640x448 progressive display at FBP=0, FBW=10, CT32.
+        gs.set_privileged_reg(ps2_gs::Privileged::Smode2, 0x0);
+        gs.set_privileged_reg(ps2_gs::Privileged::Pmode, 0x2);
+        gs.set_privileged_reg(ps2_gs::Privileged::Dispfb2, 10u64 << 9);
+        gs.set_privileged_reg(
+            ps2_gs::Privileged::Display2,
+            (3u64 << 23) | (2559u64 << 32) | (447u64 << 44),
+        );
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, (1u64 << 32) | 0x8C, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, 0, 0);
+
+        // Reuse the same VRAM texture region (TBP0 = 0x2000 = page 256, TBW=1, 64x64 CT32)
+        // twice within ONE command buffer: upload red -> draw left half -> overwrite with
+        // blue -> draw right half. TBDR GPUs (Mali/MoltenVK) require a FRAGMENT_SHADER ->
+        // TRANSFER WAR barrier so the second VramCopy cannot clobber the first draw's reads.
+        let tbp0 = 256u32 * 32;
+        let tex0 = u64::from(tbp0) | (1u64 << 14) | (6u64 << 26) | (6u64 << 30) | (1u64 << 35);
+        gs.write_reg(reg::TEX0_1, tex0, 0);
+        gs.write_reg(reg::TEX1_1, 0, 0);
+        gs.write_reg(reg::CLAMP_1, 1 | (1 << 2), 0);
+        gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8), 0); // Textured UV Sprite
+        gs.write_reg(reg::RGBAQ, 0x8080_8080, 0);
+
+        let upload_solid = |gs: &mut Gs, rgba: u32| {
+            // BITBLTBUF: DBP=tbp0, DBW=1, DPSM=CT32
+            gs.write_reg(reg::BITBLTBUF, (u64::from(tbp0) << 32) | (1u64 << 48), 0);
+            gs.write_reg(reg::TRXPOS, 0, 0);
+            gs.write_reg(reg::TRXREG, 64u64 | (64u64 << 32), 0);
+            gs.write_reg(reg::TRXDIR, 0, 0);
+            let qw = u128::from(rgba)
+                | (u128::from(rgba) << 32)
+                | (u128::from(rgba) << 64)
+                | (u128::from(rgba) << 96);
+            let qwords = vec![qw; 64 * 64 / 4];
+            gs.write_image_qwords(&qwords, 0);
+        };
+
+        // 1. Upload bright red into TBP0 and draw left half [0..320).
+        upload_solid(&mut gs, 0x8010_20F0);
+        gs.write_reg(reg::UV, 0, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::UV, (64u64 * 16) | ((64u64 * 16) << 16), 0);
+        gs.write_reg(reg::XYZ2, (320u64 * 16) | ((448u64 * 16) << 16), 0);
+
+        // 2. Immediately overwrite TBP0 with bright blue in the same batch and draw right half.
+        upload_solid(&mut gs, 0x80F0_2010);
+        gs.write_reg(reg::UV, 0, 0);
+        gs.write_reg(reg::XYZ2, 320u64 * 16, 0);
+        gs.write_reg(reg::UV, (64u64 * 16) | ((64u64 * 16) << 16), 0);
+        gs.write_reg(reg::XYZ2, (640u64 * 16) | ((448u64 * 16) << 16), 0);
+
+        let mut rgba = Vec::new();
+        let (w, h) = gs.readout_display_frame_scaled(&mut rgba);
+        assert_eq!((w, h), (640, 448));
+
+        let left = (224 * 640 + 160) * 4;
+        let right = (224 * 640 + 480) * 4;
+        assert!(
+            rgba[left] > 210 && rgba[left + 2] < 40,
+            "left half must stay red (earlier draw must not read overwritten VRAM): {:?}",
+            &rgba[left..left + 4]
+        );
+        assert!(
+            rgba[right + 2] > 210 && rgba[right] < 40,
+            "right half must read freshly uploaded blue texture: {:?}",
+            &rgba[right..right + 4]
+        );
+    }
 }

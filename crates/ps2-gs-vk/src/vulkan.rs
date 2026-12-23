@@ -1576,8 +1576,8 @@ impl VkContext {
         }
     }
 
-    /// Records a targeted barrier synchronizing compute shader writes for
-    /// subsequent compute/fragment/transfer/attachment stages.
+    /// Records a targeted barrier synchronizing compute shader writes and reads
+    /// for subsequent compute/fragment/transfer/attachment stages.
     pub fn cmd_compute_barrier(&self) {
         let barrier = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -1585,6 +1585,7 @@ impl VkContext {
                 vk::AccessFlags::SHADER_READ
                     | vk::AccessFlags::SHADER_WRITE
                     | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE
                     | vk::AccessFlags::COLOR_ATTACHMENT_READ
                     | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
             )];
@@ -1605,8 +1606,9 @@ impl VkContext {
         }
     }
 
-    /// Records a targeted barrier synchronizing color/depth render-pass writes
-    /// for subsequent fragment/compute/render-pass reads.
+    /// Records a targeted barrier synchronizing graphics render-pass writes
+    /// (color/depth) and fragment-shader VRAM reads (WAR) for subsequent
+    /// fragment/compute/transfer/render-pass stages.
     pub fn cmd_gfx_to_read_barrier(&self) {
         let barrier = [vk::MemoryBarrier::default()
             .src_access_mask(
@@ -1616,6 +1618,8 @@ impl VkContext {
             .dst_access_mask(
                 vk::AccessFlags::SHADER_READ
                     | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE
                     | vk::AccessFlags::COLOR_ATTACHMENT_READ
                     | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
@@ -1625,10 +1629,12 @@ impl VkContext {
         unsafe {
             self.device.cmd_pipeline_barrier(
                 self.cmd_buf,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                     | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
                 vk::PipelineStageFlags::FRAGMENT_SHADER
                     | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER
                     | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                     | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
                 vk::DependencyFlags::empty(),
