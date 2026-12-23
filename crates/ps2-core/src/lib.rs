@@ -4926,7 +4926,7 @@ impl Machine {
         opts: RunOptions<'_>,
         external_peers: Option<&mut (dyn DmaPeers + 'a)>,
     ) -> RunSummary {
-        if external_peers.is_none() && opts.kputchar_sink.is_none() {
+        if external_peers.is_none() {
             self.gfx_leave();
         }
         let summary = self.run_headless_loop(opts, external_peers);
@@ -4966,23 +4966,37 @@ impl Machine {
 
         let stop_pc0 = opts.target_pc.unwrap_or(u32::MAX);
         let stop_pc1 = opts.exit_pc.unwrap_or(u32::MAX);
-        let fast_slice = opts.kputchar_sink.is_none();
+        let streaming = opts.kputchar_sink.is_some();
+        // Without recompilers the output is streamed from single instructions.
+        let fast_slice = !streaming || self.cpu_mode == CpuMode::Jit;
 
         while frames_done < opts.max_frames {
             let frame_end = self.now.saturating_add(cpf);
             let segment_end = cycle_cap.map_or(frame_end, |cap| frame_end.min(cap));
             if fast_slice {
                 while self.now < segment_end {
-                    let reached = if let Some(peers) = external_peers.as_deref_mut() {
-                        self.run_ee_slice(segment_end, stop_pc0, stop_pc1, Some(peers))
+                    // Too short for the EE to fill the KPUTCHAR buffer: a store takes a cycle.
+                    let slice_end = if streaming {
+                        segment_end.min(self.now.saturating_add(KPUTCHAR_CAP as Cycle))
                     } else {
-                        self.run_ee_slice(segment_end, stop_pc0, stop_pc1, None)
+                        segment_end
+                    };
+                    let reached = if let Some(peers) = external_peers.as_deref_mut() {
+                        self.run_ee_slice(slice_end, stop_pc0, stop_pc1, Some(peers))
+                    } else {
+                        self.run_ee_slice(slice_end, stop_pc0, stop_pc1, None)
                     };
                     self.now = reached;
                     self.ee.at = self.now;
                     if self.deadline.reached(self.now) {
                         self.catch_up_inner(self.now, false, external_peers.as_deref_mut(), None);
                     }
+                    drain_run_sinks(
+                        self,
+                        &mut opts.kputchar_sink,
+                        opts.iop_tty_ring,
+                        &mut tty_read_pos,
+                    );
                     if opts.target_pc == Some(self.ee.pc) {
                         return RunSummary {
                             stop: StopReason::ReachedPc,
