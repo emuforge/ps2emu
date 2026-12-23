@@ -1038,16 +1038,7 @@ impl VuJit {
         let mut code = CodeMemory::new(CODE_CACHE_BYTES)
             .map_err(|e| format!("forge-jit-memory allocation failed: {e}"))?;
         let mut asm = Asm::new();
-        emit_float_thunk(&mut asm);
-        code.align(16);
-        let float_thunk = code.push(asm.finish()).ok_or("failed to allocate vu float thunk")?;
-        let mut scaled = |emit: fn(&mut Asm)| {
-            asm.clear();
-            emit(&mut asm);
-            code.align(16);
-            code.push(asm.finish()).ok_or("failed to allocate vu float thunk")
-        };
-        let (scaled_mul, scaled_add) = (scaled(emit_scaled_mul)?, scaled(emit_scaled_add)?);
+        let [float_thunk, scaled_mul, scaled_add] = push_float_routines(&mut code, &mut asm)?;
         let (
             enter_fn,
             exit_trampoline,
@@ -1165,6 +1156,9 @@ impl VuJit {
             exit_near_limit_trampoline,
         ) = emit_trampolines(&mut self.code, &mut self.asm)
             .expect("vu-jit trampolines fit in code cache");
+        [self.ctx.float_thunk, self.ctx.scaled_mul, self.ctx.scaled_add] =
+            push_float_routines(&mut self.code, &mut self.asm)
+                .expect("vu-jit routines fit in code cache");
         self.enter_fn = enter_fn;
         self.exit_trampoline = exit_trampoline;
         self.exit_uncompiled_trampoline = exit_uncompiled_trampoline;
@@ -4046,6 +4040,22 @@ fn emit_cold_floats(a: &mut Asm, colds: Vec<ColdFloat>) {
     }
 }
 
+/// Puts the routines that compiled code calls through the context in the code cache, and returns
+/// [`emit_float_thunk`]'s, [`emit_scaled_mul`]'s and [`emit_scaled_add`]'s addresses.
+fn push_float_routines(
+    code: &mut CodeMemory,
+    asm: &mut Asm,
+) -> Result<[*const u8; 3], &'static str> {
+    let mut at = [core::ptr::null(); 3];
+    for (at, emit) in at.iter_mut().zip([emit_float_thunk, emit_scaled_mul, emit_scaled_add]) {
+        asm.clear();
+        emit(asm);
+        code.align(16);
+        *at = code.push(asm.finish()).ok_or("failed to allocate a vu float routine")?;
+    }
+    Ok(at)
+}
+
 /// Emits the thunk through which compiled blocks call [`jit_float_helper`]: it keeps every
 /// register that is live inside a block.
 fn emit_float_thunk(a: &mut Asm) {
@@ -5997,6 +6007,10 @@ mod tests {
                 let mut jit = VuJit::new(unit).expect("VuJit initializes");
                 jit.asm.avx2 &= avx2;
                 jit.catch_up(&mut vu_j, cut);
+                // A savestate or a full cache throws the code away between two blocks.
+                if round % 4 < 2 {
+                    jit.invalidate_all();
+                }
                 jit.catch_up(&mut vu_j, 400);
                 for r in 0..32 {
                     assert_eq!(
