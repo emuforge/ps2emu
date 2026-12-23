@@ -247,6 +247,19 @@ impl VulkanGsBackend {
     /// Returns an error if Vulkan initialization or pipeline creation fails.
     pub fn new_on_device(
         preferred_device: Option<usize>,
+        config: GsRenderConfig,
+    ) -> Result<Self, String> {
+        Self::with_dynamic_state(preferred_device, DynamicStateLevel::FullDynamic, config)
+    }
+
+    /// [`Self::new_on_device`] as on a driver that has no more dynamic state than
+    /// `most_dynamic`, to test what such drivers get.
+    ///
+    /// # Errors
+    /// Returns an error if Vulkan initialization or pipeline creation fails.
+    pub fn with_dynamic_state(
+        preferred_device: Option<usize>,
+        most_dynamic: DynamicStateLevel,
         mut config: GsRenderConfig,
     ) -> Result<Self, String> {
         config.render_scale = config.render_scale.clamp(1, 8);
@@ -254,7 +267,7 @@ impl VulkanGsBackend {
 
         let compiled_gfx_count = Arc::new(AtomicUsize::new(0));
         let SpawnedWorker { cmd_tx, recycle_rx, handle: worker_handle, info } =
-            spawn_worker(preferred_device, config, Arc::clone(&compiled_gfx_count))?;
+            spawn_worker(preferred_device, most_dynamic, config, Arc::clone(&compiled_gfx_count))?;
 
         Ok(Self {
             cmd_tx,
@@ -2489,6 +2502,56 @@ mod tests {
     /// The Z of each corner, which [`queued`] makes the number of the vertex.
     fn corners((vertices, triangles): &(Vec<HwVertex>, Vec<[u32; 3]>)) -> Vec<[u32; 3]> {
         triangles.iter().map(|t| t.map(|at| vertices[at as usize][2])).collect()
+    }
+
+    #[test]
+    fn no_state_builds_a_pipeline_in_play_and_every_level_draws_the_same() {
+        use DynamicStateLevel::{Baseline, DepthDynamic, FullDynamic};
+        let mut pictures = Vec::new();
+        for (level, built) in [(FullDynamic, 1), (DepthDynamic, 511), (Baseline, 3067)] {
+            let Ok(backend) =
+                VulkanGsBackend::with_dynamic_state(None, level, GsRenderConfig::default())
+            else {
+                return;
+            };
+            if backend.dynamic_state_level() != level {
+                continue;
+            }
+            assert_eq!(backend.compiled_gfx_pipelines(), built);
+            let mut gs = Gs::new();
+            gs.set_backend(Some(Box::new(backend)));
+            gs.write_reg(reg::ZBUF_1, 0x8C, 0);
+            gs.write_reg(reg::SCISSOR_1, (639 << 16) | (447 << 48), 0);
+            // Every blend equation with masks, depth and alpha tests that change with it.
+            for i in 0..81u64 * 16 {
+                let (abcd, k) = (i % 81, i / 81);
+                let alpha =
+                    (abcd % 3) | (abcd / 3 % 3) << 2 | (abcd / 9 % 3) << 4 | (abcd / 27) << 6;
+                gs.write_reg(reg::ALPHA_1, alpha | ((i * 37 % 256) << 32), 0);
+                let mask = [0xFF, 0xFF00, 0xFF_0000, 0xFF00_0000u64];
+                let mask: u64 = (0..4).filter(|bit| k >> bit & 1 != 0).map(|bit| mask[bit]).sum();
+                gs.write_reg(reg::FRAME_1, (10 << 16) | (mask << 32), 0);
+                let (ztst, afail) = (i / 3 % 4, i / 5 % 4);
+                let test = 1 | (5 << 1) | (0x60 << 4) | (afail << 12) | (1 << 16) | (ztst << 17);
+                gs.write_reg(reg::TEST_1, test, 0);
+                gs.write_reg(reg::ZBUF_1, 0x8C | ((i / 7 % 2) << 32), 0);
+                gs.write_reg(reg::PRIM, 6 | (1 << 6), 0);
+                gs.write_reg(reg::RGBAQ, (i * 0x0123_4567) & 0xFFFF_FFFF, 0);
+                let (x, y) = (i * 13 % 600, i * 29 % 400);
+                gs.write_reg(reg::XYZ2, (x << 4) | (y << 20), 0);
+                gs.write_reg(reg::XYZ2, ((x + 40) << 4) | ((y + 40) << 20) | ((i % 9) << 40), 0);
+            }
+            let mut rgba = Vec::new();
+            gs.readout_display_frame_scaled(&mut rgba);
+            let backend = gs.backend_mut().unwrap().as_any_mut();
+            let backend = backend.downcast_mut::<VulkanGsBackend>().unwrap();
+            assert_eq!(backend.compiled_gfx_pipelines(), built, "{level:?} built one in play");
+            pictures.push((level, rgba));
+        }
+        for (level, picture) in &pictures {
+            assert!(picture.iter().any(|&c| c != 0 && c != 255));
+            assert!(*picture == pictures[0].1, "{level:?}");
+        }
     }
 
     #[test]

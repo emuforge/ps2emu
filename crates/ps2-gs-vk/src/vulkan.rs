@@ -237,7 +237,7 @@ pub struct Image2D {
 }
 
 /// Level of extended Vulkan dynamic graphics state supported by the active device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DynamicStateLevel {
     /// Vulkan 1.1 baseline: viewport, scissor, and blend constants are dynamic.
     Baseline,
@@ -247,6 +247,9 @@ pub enum DynamicStateLevel {
     /// color blend enable/equation/write-mask are all dynamic (1 universal pipeline total).
     FullDynamic,
 }
+
+/// [`PipelineKey::blend_kind`] is below this.
+const BLEND_KINDS: u8 = 34;
 
 /// Hardware graphics pipeline permutation key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -345,8 +348,12 @@ pub struct VkContext {
 unsafe impl Send for VkContext {}
 
 impl VkContext {
-    /// Creates a Vulkan 1.1+ context preferring discrete > integrated > other > CPU.
-    pub fn new(preferred_index: Option<usize>) -> Result<Self, String> {
+    /// Creates a Vulkan 1.1+ context preferring discrete > integrated > other > CPU. It uses
+    /// no more dynamic state than `most_dynamic`.
+    pub fn new(
+        preferred_index: Option<usize>,
+        most_dynamic: DynamicStateLevel,
+    ) -> Result<Self, String> {
         let entry = load_entry()?;
         let instance = create_instance(&entry)?;
         // SAFETY: `instance` is valid.
@@ -426,7 +433,9 @@ impl VkContext {
                 }
             }
 
-            if has_ext(ash::ext::extended_dynamic_state::NAME) {
+            if most_dynamic >= DynamicStateLevel::DepthDynamic
+                && has_ext(ash::ext::extended_dynamic_state::NAME)
+            {
                 let mut eds1_q = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
                 let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut eds1_q);
                 // SAFETY: `pd` is a valid Vulkan 1.1+ physical device owned by `instance`.
@@ -437,7 +446,10 @@ impl VkContext {
                 }
             }
 
-            if enable_eds1 && has_ext(ash::ext::extended_dynamic_state3::NAME) {
+            if most_dynamic == DynamicStateLevel::FullDynamic
+                && enable_eds1
+                && has_ext(ash::ext::extended_dynamic_state3::NAME)
+            {
                 let mut eds3_q = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
                 let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut eds3_q);
                 // SAFETY: `pd` is a valid Vulkan 1.1+ physical device owned by `instance`.
@@ -1204,46 +1216,46 @@ impl VkContext {
         })
     }
 
-    /// Canonicalizes `key` by zeroing fields driven via Vulkan extended dynamic state.
+    /// The key of the pipeline that draws with `key`: without what is dynamic, and without
+    /// what makes no difference.
     #[inline]
     pub fn canonical_pipeline_key(&self, key: PipelineKey) -> PipelineKey {
-        match self.dynamic_state {
-            DynamicStateLevel::FullDynamic => PipelineKey::UNIVERSAL,
+        let key = match self.dynamic_state {
+            DynamicStateLevel::FullDynamic => return PipelineKey::UNIVERSAL,
             DynamicStateLevel::DepthDynamic => PipelineKey { ztst: 1, depth_write: false, ..key },
             DynamicStateLevel::Baseline => key,
+        };
+        if key.ztst == 0 {
+            // Nothing passes.
+            PipelineKey { ztst: 0, ..PipelineKey::UNIVERSAL }
+        } else if key.color_mask == 0 {
+            PipelineKey { blend_kind: 0, ..key }
+        } else {
+            key
         }
     }
 
-    /// Pre-compiles the universal pipeline (under `FullDynamic`) or the most common
-    /// PS2 GS pipeline permutations in one batched `vkCreateGraphicsPipelines` call
-    /// backed by `self.pipeline_cache` so fights never hitch on shader compilation.
+    /// Builds every pipeline that a draw can ask for, so that none is built in play: one with
+    /// all state dynamic, 511 with only the depth state dynamic, and 3,067 with neither.
+    /// `self.pipeline_cache` keeps them for the next start.
     pub fn prewarm_gfx_pipelines(&self, gfx: &mut GraphicsPipelines) -> Result<(), String> {
-        let keys: Vec<PipelineKey> = match self.dynamic_state {
-            DynamicStateLevel::FullDynamic => vec![PipelineKey::UNIVERSAL],
-            DynamicStateLevel::DepthDynamic => {
-                let mut v = Vec::new();
-                for blend_kind in [0u8, 1, 4, 6, 29, 30] {
-                    for color_mask in [0x0Fu8, 0x07, 0x00] {
-                        v.push(PipelineKey { blend_kind, ztst: 1, depth_write: false, color_mask });
+        let mut keys: Vec<PipelineKey> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for blend_kind in 0..BLEND_KINDS {
+            for color_mask in 0..16 {
+                for ztst in 0..4 {
+                    for depth_write in [false, true] {
+                        let key = PipelineKey { blend_kind, ztst, depth_write, color_mask };
+                        let key = self.canonical_pipeline_key(key);
+                        if seen.insert(key) {
+                            keys.push(key);
+                        }
                     }
                 }
-                v
             }
-            DynamicStateLevel::Baseline => {
-                let mut v = Vec::new();
-                for blend_kind in [0u8, 1, 4, 29, 30] {
-                    for (ztst, depth_write) in [(1u8, false), (1, true), (2, true), (2, false)] {
-                        v.push(PipelineKey { blend_kind, ztst, depth_write, color_mask: 0x0F });
-                    }
-                }
-                v
-            }
-        };
-        let missing: Vec<PipelineKey> = keys
-            .into_iter()
-            .map(|k| self.canonical_pipeline_key(k))
-            .filter(|k| !gfx.cache.contains_key(k))
-            .collect();
+        }
+        let missing: Vec<PipelineKey> =
+            keys.into_iter().filter(|k| !gfx.cache.contains_key(k)).collect();
         if missing.is_empty() {
             return Ok(());
         }

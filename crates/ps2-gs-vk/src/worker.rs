@@ -242,6 +242,7 @@ fn target_width_1x(fbw_blocks: u32) -> u32 {
 /// initialization to succeed or fail.
 pub(crate) fn spawn_worker(
     preferred_device: Option<usize>,
+    most_dynamic: DynamicStateLevel,
     config: GsRenderConfig,
     compiled_gfx_count: Arc<AtomicUsize>,
 ) -> Result<SpawnedWorker, String> {
@@ -256,17 +257,22 @@ pub(crate) fn spawn_worker(
     let handle = thread::Builder::new()
         .name("ps2-gs-vk".into())
         .spawn(move || {
-            let mut worker =
-                match GpuWorker::new(preferred_device, config, compiled_gfx_count, recycle_tx) {
-                    Ok((w, info)) => {
-                        let _ = init_tx.send(Ok(info));
-                        w
-                    }
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e));
-                        return;
-                    }
-                };
+            let mut worker = match GpuWorker::new(
+                preferred_device,
+                most_dynamic,
+                config,
+                compiled_gfx_count,
+                recycle_tx,
+            ) {
+                Ok((w, info)) => {
+                    let _ = init_tx.send(Ok(info));
+                    w
+                }
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            };
             worker.run_loop(cmd_rx);
         })
         .map_err(|e| format!("failed to spawn ps2-gs-vk worker thread: {e}"))?;
@@ -287,11 +293,12 @@ pub(crate) fn spawn_worker(
 impl GpuWorker {
     fn new(
         preferred_device: Option<usize>,
+        most_dynamic: DynamicStateLevel,
         config: GsRenderConfig,
         compiled_gfx_count: Arc<AtomicUsize>,
         recycle_tx: mpsc::Sender<FrameBatch>,
     ) -> Result<(Self, WorkerInitInfo), String> {
-        let ctx = VkContext::new(preferred_device)?;
+        let ctx = VkContext::new(preferred_device, most_dynamic)?;
         let mut gfx = ctx
             .create_graphics_pipelines(crate::shaders::RASTER_VERT, crate::shaders::RASTER_FRAG)?;
         ctx.prewarm_gfx_pipelines(&mut gfx)?;
