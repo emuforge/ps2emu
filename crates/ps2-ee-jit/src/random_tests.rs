@@ -421,7 +421,8 @@ fn random_programs_match_the_interpreter() {
         i.pc = base;
         i.next_pc = base + 4;
         let mut j = i.clone();
-        let mut jit = EeJit::new().expect("EeJit initializes");
+        // Little room, so that the code memory is filled more than once.
+        let mut jit = EeJit::with_code_parts(2, 64 * 1024).expect("EeJit initializes");
 
         let mut stop = 0;
         while stop < 4000 {
