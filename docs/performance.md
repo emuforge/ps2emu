@@ -481,6 +481,17 @@ tests passing on both devices:
   devices using headless `--gpu vulkan`. They do not measure full-game playthroughs, thermal
   throttling over extended sessions, or display/audio driver latency.
 
+### Cost of the FMAC's own sums in the VU recompiler
+
+An SSE2 sum keeps bits that the VU's aligner drops, and has no numbers with exponent `0xFF`
+([Floating-point format](hw/vu.md#floating-point-format)). The exact sums cost, over 300 frames from a
+savestate in play with `--gpu vulkan` on Linux `x86_64` (AMD Ryzen 9 5950X), against `e1898a5`:
+
+| Scene | User instructions | VU1 thread's share of them |
+|---|---:|---:|
+| Soulcalibur II (`SLUS_206.43`) fight | `89.3G -> 100.2G` (`+12%`) | `44.7G -> 54.0G` (`+21%`) |
+| Tony Hawk's Pro Skater 3 | `67.7G -> 71.6G` (`+6%`) | `37.1G -> 41.9G` (`+13%`) |
+
 ## Next performance milestones
 
 - Further EE/VU register allocation across branches, inline EE `SYSCALL`/`ERET` fast paths for
