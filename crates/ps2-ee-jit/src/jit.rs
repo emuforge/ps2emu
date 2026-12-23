@@ -1668,6 +1668,7 @@ impl EeJit {
             }
         }
         if ee.at - started >= WAIT_SLICE
+            && self.rounds.looks()
             && let Some(ram) = bus.fast_ram()
             && let Some(pc) = self.rounds.stopped(ee, ram)
         {
