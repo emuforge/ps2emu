@@ -121,11 +121,7 @@ pub(crate) enum GsCmd {
         reply: mpsc::SyncSender<Option<Vec<u8>>>,
     },
     /// Reset all RTs and state on savestate load.
-    LoadState {
-        #[cfg(unix)]
-        reset_shared: bool,
-        reply: mpsc::SyncSender<()>,
-    },
+    LoadState { reply: mpsc::SyncSender<()> },
     /// Synchronous display render + CPU RGBA8888 readback.
     RenderDisplaySync {
         batch: FrameBatch,
@@ -583,16 +579,8 @@ impl GpuWorker {
                     self.recycle(batch);
                     let _ = reply.send(data.ok());
                 }
-                GsCmd::LoadState {
-                    #[cfg(unix)]
-                    reset_shared,
-                    reply,
-                } => {
+                GsCmd::LoadState { reply } => {
                     self.wait_all_in_flight();
-                    #[cfg(unix)]
-                    if reset_shared {
-                        self.shared_ring.destroy_all(&self.ctx);
-                    }
                     self.prev_deint_dims = None;
                     self.prev_deint_fields = 0;
                     self.destroy_all_rts();
