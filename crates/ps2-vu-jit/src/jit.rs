@@ -3711,7 +3711,10 @@ fn emit_write_vf(a: &mut Asm, r: u8, dest: FieldMask, src: Xmm, vfc: &mut VuVfCa
         return;
     }
     emit_masked_store_vec(a, Reg::Rbx, vf_off(r), dest, src);
-    a.movaps_xx(vfc.take(r), src);
+    let xmm = vfc.take(r);
+    if xmm != src {
+        a.movaps_xx(xmm, src);
+    }
 }
 
 /// Loads the lanes `dest` of `vf[r]` from VU memory at `Rax`.
@@ -3911,7 +3914,7 @@ fn emit_align_avx(a: &mut Asm, x: Xmm, y: Xmm, k: Xmm) {
     }
 }
 
-/// [`emit_ps2_addsub`] with AVX2, into `Xmm0`. Leaves for `cold` when the larger operand of
+/// [`emit_ps2_addsub`] with AVX2, into `to`, which may be `x` or `y`. Leaves for `cold` when the larger operand of
 /// a lane that `dest` writes has exponent 254 or 255, before `x` and `y` are changed: with
 /// smaller ones the sum is an IEEE number. Clobbers `Xmm3` to `Xmm5` and `k`.
 ///
@@ -3920,7 +3923,7 @@ fn emit_align_avx(a: &mut Asm, x: Xmm, y: Xmm, k: Xmm) {
 fn emit_ps2_addsub_avx2(
     a: &mut Asm,
     (x, y): (Xmm, Xmm),
-    k: Xmm,
+    (k, to): (Xmm, Xmm),
     subtract: bool,
     dest: FieldMask,
     cold: Label,
@@ -3945,7 +3948,7 @@ fn emit_ps2_addsub_avx2(
     a.v_xxx(V::CmpGtI, m, Xmm::Xmm5, ny);
     a.v_xxx(V::Shl, m, m, ny);
     a.v_xxx(V::And, ny, m, y);
-    a.v_xxx(if subtract { V::Sub } else { V::Add }, Xmm::Xmm0, nx, ny);
+    a.v_xxx(if subtract { V::Sub } else { V::Add }, to, nx, ny);
 }
 
 /// The end of [`emit_scaled_mul`] and [`emit_scaled_add`]. `Xmm2` has the magnitudes with
@@ -4037,8 +4040,8 @@ enum FloatOp {
 enum FloatRegs {
     /// FMAC lanes. Without `x` that operand is in `float_x` already.
     Vec { x: Option<Xmm>, y: Xmm, result: Xmm },
-    /// FMAC lanes with AVX2: the lanes, the operands' registers, and the result in `Xmm0`.
-    Avx(FieldMask, Xmm, Xmm),
+    /// FMAC lanes with AVX2: the lanes, the operands' registers, and the result's.
+    Avx(FieldMask, Xmm, Xmm, Xmm),
     /// `FDIV`: numerator in `Rax`, divisor in `Rdx`, result in `Rax`.
     Fdiv,
 }
@@ -4055,7 +4058,7 @@ struct ColdFloat {
 fn emit_cold_floats(a: &mut Asm, colds: Vec<ColdFloat>) {
     for c in colds {
         a.bind(c.entry);
-        if let FloatRegs::Avx(dest, x, y) = c.regs {
+        if let FloatRegs::Avx(dest, x, y, result) = c.regs {
             if x != Xmm::Xmm0 {
                 a.movaps_xx(Xmm::Xmm0, x);
             }
@@ -4074,6 +4077,9 @@ fn emit_cold_floats(a: &mut Asm, colds: Vec<ColdFloat>) {
             }
             if c.op != FloatOp::Mul {
                 a.call_mem(Reg::Rbp, OFF_SCALED_ADD);
+            }
+            if result != Xmm::Xmm0 {
+                a.movaps_xx(result, Xmm::Xmm0);
             }
             a.and_ri32(Reg::Rdi, u32::from(dest.0 & 0x0F) << 12);
             a.jmp(c.back);
@@ -4370,7 +4376,9 @@ fn emit_upper(
             } else {
                 let m = dest.0 & 0x0F;
                 if m == 0x0F {
-                    a.movaps_xx(Xmm::Xmm11, src);
+                    if src != Xmm::Xmm11 {
+                        a.movaps_xx(Xmm::Xmm11, src);
+                    }
                 } else if m != 0 {
                     if a.avx2 {
                         let keep = !m.reverse_bits() >> 4;
@@ -4423,29 +4431,41 @@ fn emit_upper(
         let (entry, back) = (a.new_label(), a.new_label());
         let subtract = matches!(op, FloatOp::Sub | FloatOp::Msub);
         let (x, y) = operands.get();
+        // Where a result that replaces the whole register goes at once.
+        let whole = match fd.map(|r| r & 0x1F) {
+            _ if dest.0 & 0x0F != 0x0F => None,
+            None => Some(Xmm::Xmm11),
+            Some(0) => None,
+            Some(r) => Some(vfc.take(r)),
+        };
+        let result;
         if op == FloatOp::Mul || zero {
             let plain = match op {
                 FloatOp::Mul => V::Mul,
                 FloatOp::Sub => V::Sub,
                 _ => V::Add,
             };
-            a.v_xxx(plain, Xmm::Xmm2, x, y);
-            emit_ieee_guard_avx(a, Xmm::Xmm2, dest, entry);
-            a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
-        } else if matches!(op, FloatOp::Madd | FloatOp::Msub) {
-            a.v_xxx(V::Mul, Xmm::Xmm2, x, y);
-            let xy = (Xmm::Xmm11, Xmm::Xmm2);
-            emit_ps2_addsub_avx2(a, xy, Xmm::Xmm0, subtract, dest, entry);
+            // The cold path needs the operands.
+            result = whole.filter(|&to| to != x && to != y).unwrap_or(Xmm::Xmm2);
+            a.v_xxx(plain, result, x, y);
+            emit_ieee_guard_avx(a, result, dest, entry);
         } else {
-            emit_ps2_addsub_avx2(a, (x, y), Xmm::Xmm2, subtract, dest, entry);
+            result = whole.unwrap_or(Xmm::Xmm0);
+            if matches!(op, FloatOp::Madd | FloatOp::Msub) {
+                a.v_xxx(V::Mul, Xmm::Xmm2, x, y);
+                let (xy, to) = ((Xmm::Xmm11, Xmm::Xmm2), (Xmm::Xmm0, result));
+                emit_ps2_addsub_avx2(a, xy, to, subtract, dest, entry);
+            } else {
+                emit_ps2_addsub_avx2(a, (x, y), (Xmm::Xmm2, result), subtract, dest, entry);
+            }
         }
         a.bind(back);
-        let regs = FloatRegs::Avx(dest, x, y);
+        let regs = FloatRegs::Avx(dest, x, y, result);
         colds.borrow_mut().push(ColdFloat { entry, back, op, regs });
+        write_vf_or_acc(a, dest, fd, result, vfc);
         if track {
-            emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
+            emit_schedule_mac(a, whole.unwrap_or(result), dest.0, cycle_idx, mac_mode);
         }
-        write_vf_or_acc(a, dest, fd, Xmm::Xmm0, vfc);
     };
     let emit_fmac_addsub = |a: &mut Asm,
                             dest: FieldMask,
