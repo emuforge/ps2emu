@@ -21,9 +21,9 @@ blank timing.
   Writing internal `FINISH` (`61h`) sets `CSR[FINISH]` (bit 1, write-1-to-clear) and raises `EeIrq::Gs` when
   unmasked in `IMR[FINISHMSK]` (bit 9). Writing internal `LABEL` (`62h`) performs the same masked update on
   `SIGLBLID[63:32]` without modifying `SIGLBLID[31:0]` or raising `CSR[SIGNAL]` (`ps2autotests` `97469ff`,
-  `gs/label.elf`). `CSR` also latches `VSINT` (bit 3, W1C) at vertical blank start, exposes `FIELD` (bit 13,
-  toggled at vertical blank end), reports `FIFO` empty (`01b` in bits 15:14, since `ps2-gs` drains GIF writes
-  synchronously) and GS `REV`/`ID` (`1Bh`/`55h` in bits 31:16), and handles write-only `RESET` (bit 9).
+  `gs/label.elf`). `CSR` also latches `VSINT` (bit 3, W1C) and toggles `FIELD` (bit 13) at vertical blank
+  start, reports `FIFO` empty (`01b` in bits 15:14, since `ps2-gs` drains GIF writes synchronously) and GS
+  `REV`/`ID` (`1Bh`/`55h` in bits 31:16), and handles write-only `RESET` (bit 9).
 - **PCRTC display readout (`PMODE`, `DISPFB1/2`, `DISPLAY1/2`):** `Gs::display_circuit` resolves the active
   1x `DisplayCircuit` via `pcrtc_display_circuit`, matching `FRAME` page/block/PSM units (ps2tek, "GS Frame
   and Z Buffers") and game boundary writes:
@@ -42,8 +42,8 @@ blank timing.
 - **The video timing** is the display controller's: in NTSC a frame has 262 lines, 240 out of vertical blank
   and 22 in it; in PAL 312, 286 and 26; a line is 9,370 bus cycles (18,740 EE cycles) in NTSC and 9,436 bus
   cycles (18,872 EE cycles) in PAL (ps2tek, "EE Timers"). Vertical blank start raises `EeIrq::VblankStart`
-  and `IopIrq::VblankStart`; vertical blank end raises `EeIrq::VblankEnd` and `IopIrq::VblankEnd`, increments
-  the frame counter, and toggles the interlaced field parity.
+  and `IopIrq::VblankStart`, latches `CSR[VSINT]`, and toggles the interlaced field parity (`CSR[FIELD]`);
+  vertical blank end raises `EeIrq::VblankEnd` and `IopIrq::VblankEnd` and increments the frame counter.
 
 **An example: drawing a textured sprite and reading out the frame.** The GIF writes `BITBLTBUF`, `TRXPOS`,
 `TRXREG`, and `TRXDIR = 0`, then streams texture bytes through `IMAGE` (`HWREG`) into VRAM. It then writes

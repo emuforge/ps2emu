@@ -17,8 +17,16 @@ layout(set = 0, binding = 2, std430) writeonly buffer OutBuf {
     uint out_rgba[];
 };
 
-layout(set = 0, binding = 3, std430) readonly buffer PrevBuf {
-    uint prev_rgba[];
+layout(set = 0, binding = 3, std430) readonly buffer PrevOppBuf {
+    uint prev_opp[];
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer PrevSameBuf {
+    uint prev_same[];
+};
+
+layout(set = 0, binding = 5, std430) writeonly buffer CurFieldBuf {
+    uint cur_field[];
 };
 
 layout(push_constant) uniform Push {
@@ -35,7 +43,7 @@ layout(push_constant) uniform Push {
     uint fbp_blocks;    // fbp_pages * 32
     uint fbw_blocks;    // fbw_blocks
     uint psm;           // 0=CT32, 1=CT24, 2=CT16, 10=CT16S
-    uint has_prev;      // 1 = prev_rgba contains prior interlaced frame at same size
+    uint has_prev;      // bit 0 = prev_opp valid, bit 1 = prev_same valid
 } pc;
 
 const uint BLOCK_32[32] = uint[32](
@@ -108,6 +116,11 @@ vec3 unpack_rgb(uint rgba) {
     ) * (1.0 / 255.0);
 }
 
+uint pack_rgba(vec3 rgb) {
+    uvec3 c = uvec3(clamp(round(rgb * 255.0), vec3(0.0), vec3(255.0)));
+    return c.r | (c.g << 8u) | (c.b << 16u) | 0xFF000000u;
+}
+
 vec3 sample_field_line(uint sx, uint field_line_1x, uint sub_y, uint scale) {
     uint sy = pc.src_y_px + min(field_line_1x * scale + sub_y, pc.src_height_px - 1u);
     return sample_src(sx, sy);
@@ -122,18 +135,22 @@ void main() {
     vec3 rgb;
     if (pc.interlaced != 0u) {
         // Interlaced FRAME mode: active field has height `src_height_px` (= out_height / 2).
-        // Because the game samples CSR.FIELD before VBlank end and flips XYOFFSET by 0.5px
-        // for the upcoming field, `odd_field == 0` carries even display scanlines (2k) and
-        // `odd_field == 1` carries odd display scanlines (2k + 1).
+        // CSR.FIELD toggles at VBlank start, so at display readout `odd_field == 0` carries
+        // even display scanlines (2k) and `odd_field == 1` carries odd display scanlines (2k + 1).
         uint scale = max(pc.scale, 1u);
         uint src_h_1x = max(pc.src_height_px / scale, 1u);
         uint line_1x = uy / scale;
         uint sub_y = uy - line_1x * scale;
         uint field_parity = pc.odd_field & 1u;
-        uint k = min(line_1x >> 1u, src_h_1x - 1u);
+        uint k_raw = line_1x >> 1u;
+        uint k = min(k_raw, src_h_1x - 1u);
+        uint field_idx = (k * scale + sub_y) * pc.out_width + ux;
 
         if ((line_1x & 1u) == field_parity) {
             vec3 curr = sample_field_line(sx, k, sub_y, scale);
+            if (k_raw < src_h_1x) {
+                cur_field[field_idx] = pack_rgba(curr);
+            }
             if (pc.deinterlace == 1u) {
                 // Blend: 0.25 / 0.5 / 0.25 anti-flicker vertical filter.
                 uint k_prev = (k > 0u) ? (k - 1u) : 0u;
@@ -151,25 +168,22 @@ void main() {
             vec3 curr_below = sample_field_line(sx, k_below, sub_y, scale);
             vec3 bob = 0.5 * (curr_above + curr_below);
 
-            if (pc.deinterlace == 1u || pc.has_prev == 0u) {
+            if (pc.deinterlace == 1u || (pc.has_prev & 1u) == 0u) {
                 rgb = bob;
             } else if (pc.deinterlace == 2u) {
-                rgb = unpack_rgb(prev_rgba[uy * pc.out_width + ux]);
+                rgb = unpack_rgb(prev_opp[field_idx]);
+            } else if ((pc.has_prev & 2u) == 0u) {
+                rgb = bob;
             } else {
-                // Motion-adaptive Bob/Weave: weave static 2D menus/text cleanly with zero
-                // vertical jitter and fall back smoothly to field-compensated Bob on motion.
-                vec3 prev_mid = unpack_rgb(prev_rgba[uy * pc.out_width + ux]);
-                float motion = 0.0;
-                if (uy >= scale) {
-                    vec3 prev_above = unpack_rgb(prev_rgba[(uy - scale) * pc.out_width + ux]);
-                    vec3 d = abs(curr_above - prev_above);
-                    motion = max(motion, d.r + d.g + d.b);
-                }
-                if (uy + scale < pc.out_height) {
-                    vec3 prev_below = unpack_rgb(prev_rgba[(uy + scale) * pc.out_width + ux]);
-                    vec3 d = abs(curr_below - prev_below);
-                    motion = max(motion, d.r + d.g + d.b);
-                }
+                // Same-parity temporal motion-adaptive Bob/Weave: compare the current raw field
+                // against the previous raw field of the same parity (`prev_same`) so static
+                // high-contrast horizontal edges weave cleanly with zero feedback oscillation.
+                vec3 prev_mid = unpack_rgb(prev_opp[field_idx]);
+                vec3 prev_above = unpack_rgb(prev_same[(k_above * scale + sub_y) * pc.out_width + ux]);
+                vec3 prev_below = unpack_rgb(prev_same[(k_below * scale + sub_y) * pc.out_width + ux]);
+                vec3 da = abs(curr_above - prev_above);
+                vec3 db = abs(curr_below - prev_below);
+                float motion = max(da.r + da.g + da.b, db.r + db.g + db.b);
                 float t = smoothstep(0.03, 0.16, motion);
                 rgb = mix(prev_mid, bob, t);
             }
@@ -178,6 +192,5 @@ void main() {
         rgb = sample_src(sx, pc.src_y_px + uy);
     }
 
-    uvec3 c = uvec3(clamp(round(rgb * 255.0), vec3(0.0), vec3(255.0)));
-    out_rgba[uy * pc.out_width + ux] = c.r | (c.g << 8u) | (c.b << 16u) | 0xFF000000u;
+    out_rgba[uy * pc.out_width + ux] = pack_rgba(rgb);
 }

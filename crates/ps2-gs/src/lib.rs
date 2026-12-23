@@ -187,7 +187,7 @@ pub struct Gs {
     pub frame_cycle: u64,
     /// Whether the display controller is currently in vertical blank.
     pub in_vblank: bool,
-    /// Interlaced field parity toggled at each vertical blank end.
+    /// Interlaced field parity toggled at each vertical blank start.
     pub odd_field: bool,
     /// Total completed video frames since power-on.
     pub frame_count: u64,
@@ -1157,11 +1157,11 @@ impl Timed for Gs {
             remaining -= step;
             if self.frame_cycle == vb_start {
                 self.in_vblank = true;
+                self.odd_field = !self.odd_field;
                 self.raise_vblank_start();
             } else if self.frame_cycle >= frame_len {
                 self.frame_cycle = 0;
                 self.in_vblank = false;
-                self.odd_field = !self.odd_field;
                 self.frame_count += 1;
                 self.raise_vblank_end();
             }
@@ -1860,13 +1860,13 @@ mod tests {
         assert_ne!(gs.read64(Privileged::Csr.offset(), 11).0 & CSR_FINISH, 0);
         assert_eq!(gs.take_ee_irqs(), 0);
 
-        // VBlank start sets VSINT; VBlank end toggles FIELD.
+        // VBlank start sets VSINT and toggles FIELD; VBlank end keeps FIELD
+        // stable for the upcoming active display scan.
         let timing = VideoTiming::NTSC;
         gs.catch_up(timing.vblank_start_cycle());
-        assert_ne!(
-            gs.read64(Privileged::Csr.offset(), timing.vblank_start_cycle()).0 & CSR_VSINT,
-            0
-        );
+        let csr_vb_start = gs.read64(Privileged::Csr.offset(), timing.vblank_start_cycle()).0;
+        assert_ne!(csr_vb_start & CSR_VSINT, 0);
+        assert_ne!(csr_vb_start & CSR_FIELD, 0);
         gs.write64(Privileged::Csr.offset(), CSR_VSINT, timing.vblank_start_cycle());
         assert_eq!(
             gs.read64(Privileged::Csr.offset(), timing.vblank_start_cycle()).0 & CSR_VSINT,
@@ -1882,6 +1882,30 @@ mod tests {
         assert_eq!(after_reset & CSR_W1C_MASK, 0);
         assert_eq!(after_reset & CSR_RESET, 0);
         assert_eq!(after_reset & 0xC000, CSR_FIFO_EMPTY);
+    }
+
+    #[test]
+    fn csr_field_toggles_at_vblank_start_and_stays_stable_across_vblank_end() {
+        let mut gs = Gs::new();
+        let timing = VideoTiming::NTSC;
+        let vb0 = timing.vblank_start_cycle();
+        let f1 = timing.frame_cycles();
+        let vb1 = f1 + vb0;
+
+        // Active scan of frame 0: even field (0).
+        assert_eq!(gs.read64(Privileged::Csr.offset(), vb0 - 1).0 & CSR_FIELD, 0);
+
+        // At VBlank start, FIELD toggles immediately to odd (1) so code finishing
+        // during VBlank observes the same upcoming field as code in active scan.
+        assert_ne!(gs.read64(Privileged::Csr.offset(), vb0).0 & CSR_FIELD, 0);
+        assert_ne!(gs.read64(Privileged::Csr.offset(), vb0 + 10_000).0 & CSR_FIELD, 0);
+
+        // VBlank end does not toggle FIELD again; active scan of frame 1 stays odd (1).
+        assert_ne!(gs.read64(Privileged::Csr.offset(), f1).0 & CSR_FIELD, 0);
+        assert_ne!(gs.read64(Privileged::Csr.offset(), vb1 - 1).0 & CSR_FIELD, 0);
+
+        // Next VBlank start toggles FIELD back to even (0).
+        assert_eq!(gs.read64(Privileged::Csr.offset(), vb1).0 & CSR_FIELD, 0);
     }
 
     fn pack_dispfb(fbp_pages: u64, fbw_blocks: u64, psm: Psm, dbx: u64, dby: u64) -> u64 {

@@ -166,9 +166,13 @@ pub struct VulkanGsBackend {
     vram_readback: Buffer,
     out_buf_a: Buffer,
     out_buf_b: Buffer,
-    prev_out_buf: Buffer,
+    /// Three half-height raw interlaced field buffers rotated `(prev_same, prev_opp, cur_out)`.
+    field_hist: [Buffer; 3],
+    field_hist_idx: usize,
     out_buf_pixels: usize,
     prev_deint_dims: Option<(u32, u32)>,
+    prev_deint_fields: u8,
+    prev_deint_odd: bool,
 
     // Double-buffered per-frame host-visible upload/readback slots.
     slots: [FrameSlot; 2],
@@ -265,6 +269,8 @@ impl VulkanGsBackend {
                 vk::DescriptorType::STORAGE_IMAGE,
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_BUFFER,
             ],
             56,
         )?;
@@ -299,11 +305,24 @@ impl VulkanGsBackend {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             BufferMem::DeviceLocal,
         )?;
-        let prev_out_buf = ctx.create_buffer(
-            out_bytes,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-            BufferMem::DeviceLocal,
-        )?;
+        let field_bytes = (init_pixels.div_ceil(2).max(1) * 4) as u64;
+        let field_hist = [
+            ctx.create_buffer(
+                field_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                BufferMem::DeviceLocal,
+            )?,
+            ctx.create_buffer(
+                field_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                BufferMem::DeviceLocal,
+            )?,
+            ctx.create_buffer(
+                field_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                BufferMem::DeviceLocal,
+            )?,
+        ];
 
         let dummy_rt = ctx.create_image_2d(
             16,
@@ -348,7 +367,9 @@ impl VulkanGsBackend {
             ctx.write_desc_ssbo(ds_deint, 0, &vram_buf);
             ctx.write_desc_storage_image(ds_deint, 1, &dummy_rt);
             ctx.write_desc_ssbo(ds_deint, 2, &out_buf_a);
-            ctx.write_desc_ssbo(ds_deint, 3, &prev_out_buf);
+            ctx.write_desc_ssbo(ds_deint, 3, &field_hist[2]);
+            ctx.write_desc_ssbo(ds_deint, 4, &field_hist[1]);
+            ctx.write_desc_ssbo(ds_deint, 5, &field_hist[0]);
             Ok(FrameSlot {
                 vram_stage,
                 vtx_buf,
@@ -384,9 +405,12 @@ impl VulkanGsBackend {
             vram_readback,
             out_buf_a,
             out_buf_b,
-            prev_out_buf,
+            field_hist,
+            field_hist_idx: 0,
             out_buf_pixels: init_pixels,
             prev_deint_dims: None,
+            prev_deint_fields: 0,
+            prev_deint_odd: false,
             slots,
             cur_slot: 0,
             ds_blit,
@@ -495,11 +519,24 @@ impl VulkanGsBackend {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             BufferMem::DeviceLocal,
         )?;
-        let new_prev = self.ctx.create_buffer(
-            bytes,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-            BufferMem::DeviceLocal,
-        )?;
+        let field_bytes = (pixels.div_ceil(2).max(1) * 4) as u64;
+        let new_hist = [
+            self.ctx.create_buffer(
+                field_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                BufferMem::DeviceLocal,
+            )?,
+            self.ctx.create_buffer(
+                field_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                BufferMem::DeviceLocal,
+            )?,
+            self.ctx.create_buffer(
+                field_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                BufferMem::DeviceLocal,
+            )?,
+        ];
         let new_rb0 = self.ctx.create_buffer(
             bytes,
             vk::BufferUsageFlags::TRANSFER_DST,
@@ -512,19 +549,25 @@ impl VulkanGsBackend {
         )?;
         let old_a = std::mem::replace(&mut self.out_buf_a, new_a);
         let old_b = std::mem::replace(&mut self.out_buf_b, new_b);
-        let old_prev = std::mem::replace(&mut self.prev_out_buf, new_prev);
+        let old_hist = std::mem::replace(&mut self.field_hist, new_hist);
         let old_rb0 = std::mem::replace(&mut self.slots[0].out_readback, new_rb0);
         let old_rb1 = std::mem::replace(&mut self.slots[1].out_readback, new_rb1);
         self.ctx.destroy_buffer(old_a);
         self.ctx.destroy_buffer(old_b);
-        self.ctx.destroy_buffer(old_prev);
+        for b in old_hist {
+            self.ctx.destroy_buffer(b);
+        }
         self.ctx.destroy_buffer(old_rb0);
         self.ctx.destroy_buffer(old_rb1);
         self.out_buf_pixels = pixels;
         self.prev_deint_dims = None;
+        self.prev_deint_fields = 0;
+        self.field_hist_idx = 0;
         for slot in &self.slots {
             self.ctx.write_desc_ssbo(slot.ds_deint, 2, &self.out_buf_a);
-            self.ctx.write_desc_ssbo(slot.ds_deint, 3, &self.prev_out_buf);
+            self.ctx.write_desc_ssbo(slot.ds_deint, 3, &self.field_hist[2]);
+            self.ctx.write_desc_ssbo(slot.ds_deint, 4, &self.field_hist[1]);
+            self.ctx.write_desc_ssbo(slot.ds_deint, 5, &self.field_hist[0]);
         }
         self.ctx.write_desc_ssbo(self.ds_blit, 2, &self.out_buf_b);
         for rt in self.color_rts.values() {
@@ -1316,8 +1359,15 @@ impl VulkanGsBackend {
             self.ctx.write_desc_storage_image(ds_deint, 1, &self.dummy_rt);
         }
 
+        let cur_hist = self.field_hist_idx;
+        let prev_opp_hist = (cur_hist + 2) % 3;
+        let prev_same_hist = (cur_hist + 1) % 3;
+        self.ctx.write_desc_ssbo(ds_deint, 3, &self.field_hist[prev_opp_hist]);
+        self.ctx.write_desc_ssbo(ds_deint, 4, &self.field_hist[prev_same_hist]);
+        self.ctx.write_desc_ssbo(ds_deint, 5, &self.field_hist[cur_hist]);
+
         let src_h_1x = if interlaced_frame {
-            (u32::from(circuit.height) / 2).max(64)
+            (out_h / (2 * scale)).max(1)
         } else {
             u32::from(circuit.height).max(64)
         };
@@ -1326,7 +1376,14 @@ impl VulkanGsBackend {
             GsDeinterlaceMode::Blend => 1u32,
             GsDeinterlaceMode::Weave => 2u32,
         };
-        let has_prev = interlaced_frame && self.prev_deint_dims == Some((out_w, out_h));
+        let alternating_interlaced = interlaced_frame
+            && self.prev_deint_dims == Some((out_w, out_h))
+            && self.prev_deint_odd != odd_field;
+        let has_prev_mask = if alternating_interlaced {
+            u32::from(self.prev_deint_fields >= 1) | (u32::from(self.prev_deint_fields >= 2) << 1)
+        } else {
+            0u32
+        };
         let push_deint = pack_u32s(&[
             out_w,
             out_h,
@@ -1341,7 +1398,7 @@ impl VulkanGsBackend {
             u32::from(circuit.fbp_pages) * 32,
             u32::from(circuit.fbw_blocks).max(1),
             circuit.psm as u32,
-            u32::from(has_prev),
+            has_prev_mask,
         ]);
 
         if !cmd_open {
@@ -1365,10 +1422,14 @@ impl VulkanGsBackend {
 
         let byte_len = pixels * 4;
         if interlaced_frame {
-            self.ctx.cmd_copy_buffer(&self.out_buf_a, &self.prev_out_buf, byte_len as u64);
+            self.prev_deint_fields =
+                if alternating_interlaced { (self.prev_deint_fields + 1).min(2) } else { 1 };
             self.prev_deint_dims = Some((out_w, out_h));
+            self.prev_deint_odd = odd_field;
+            self.field_hist_idx = (cur_hist + 1) % 3;
         } else {
             self.prev_deint_dims = None;
+            self.prev_deint_fields = 0;
         }
 
         let final_buf = if self.config.fxaa {
@@ -2093,6 +2154,7 @@ impl GsBackend for VulkanGsBackend {
         self.queued_rt_pages = [0; 8];
         self.gpu_overwritten_vram_pages = [0; 8];
         self.prev_deint_dims = None;
+        self.prev_deint_fields = 0;
         self.destroy_all_rts();
         if vram.len() >= VRAM_LEN {
             self.cpu_vram_shadow[..VRAM_LEN].copy_from_slice(&vram[..VRAM_LEN]);
@@ -2146,7 +2208,9 @@ impl Drop for VulkanGsBackend {
         }
         self.ctx.destroy_buffer_in_place(&mut self.out_buf_a);
         self.ctx.destroy_buffer_in_place(&mut self.out_buf_b);
-        self.ctx.destroy_buffer_in_place(&mut self.prev_out_buf);
+        for b in &mut self.field_hist {
+            self.ctx.destroy_buffer_in_place(b);
+        }
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_vram_blit);
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_deinterlace);
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_fxaa);
@@ -2518,6 +2582,90 @@ mod tests {
             rgba[px + 2] > 180 && rgba[px] < 30 && rgba[px + 1] < 30,
             "expected blue: {:?}",
             &rgba[px..px + 4]
+        );
+    }
+
+    #[test]
+    fn vulkan_adaptive_deinterlace_weaves_static_horizontal_line_without_oscillation() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let backend =
+            VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        // Interlaced FRAME mode (SMODE2 INT=1, FFMD=1), 640x448 display (224-line fields).
+        gs.set_privileged_reg(ps2_gs::Privileged::Smode2, 0x3);
+        gs.set_privileged_reg(ps2_gs::Privileged::Pmode, 0x2);
+        gs.set_privileged_reg(ps2_gs::Privileged::Dispfb2, 10u64 << 9);
+        gs.set_privileged_reg(
+            ps2_gs::Privileged::Display2,
+            (3u64 << 23) | (2559u64 << 32) | (447u64 << 44),
+        );
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, 0x8Cu64, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (223u64 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0);
+
+        let draw_rect = |gs: &mut Gs, y0: u64, y1: u64, rgba: u64| {
+            gs.write_reg(reg::PRIM, 6, 0);
+            gs.write_reg(reg::RGBAQ, rgba, 0);
+            gs.write_reg(reg::XYZ2, ((y0 * 16) << 16) | (100u64 << 32), 0);
+            gs.write_reg(reg::XYZ2, ((640u64 * 16) | ((y1 * 16) << 16)) | (100u64 << 32), 0);
+        };
+
+        // Static scene: a 1px white horizontal line at display row 200 (even field row 100);
+        // odd field is pure black. Without raw same-parity field history, adaptive Bob/Weave
+        // gets stuck in a feedback loop and oscillates row 200 between 255 and ~0/128.
+        let render_static_field = |gs: &mut Gs, odd: bool, out: &mut Vec<u8>| {
+            gs.odd_field = odd;
+            draw_rect(gs, 0, 224, 0x8000_0000);
+            if !odd {
+                draw_rect(gs, 100, 101, 0x80FF_FFFF);
+            }
+            let dims = gs.readout_display_frame_scaled(out);
+            assert_eq!(dims, (640, 448));
+        };
+
+        let mut f0 = Vec::new();
+        let mut f1 = Vec::new();
+        let mut f2 = Vec::new();
+        let mut f3 = Vec::new();
+        let mut f4 = Vec::new();
+        render_static_field(&mut gs, false, &mut f0);
+        render_static_field(&mut gs, true, &mut f1);
+        render_static_field(&mut gs, false, &mut f2);
+        render_static_field(&mut gs, true, &mut f3);
+        render_static_field(&mut gs, false, &mut f4);
+
+        // Once both raw fields are populated (f2 onward), consecutive even/odd frames must be
+        // bit-identical on the sharp static horizontal line (zero bob blur or oscillation).
+        let px_at = |buf: &[u8], y: usize| -> u8 { buf[(y * 640 + 320) * 4] };
+        assert_eq!(px_at(&f2, 199), 0);
+        assert_eq!(px_at(&f2, 200), 255);
+        assert_eq!(px_at(&f2, 201), 0);
+        assert_eq!(px_at(&f3, 199), 0);
+        assert_eq!(px_at(&f3, 200), 255);
+        assert_eq!(px_at(&f3, 201), 0);
+        assert_eq!(f2, f3);
+        assert_eq!(f3, f4);
+
+        // When motion occurs in the odd field (rows 99..101 turn white), same-parity motion
+        // detection must switch row 200 from stale even weave to Bob instead of combing.
+        let mut f5_motion = Vec::new();
+        gs.odd_field = true;
+        draw_rect(&mut gs, 0, 224, 0x8000_0000);
+        draw_rect(&mut gs, 99, 101, 0x8080_8080);
+        let dims = gs.readout_display_frame_scaled(&mut f5_motion);
+        assert_eq!(dims, (640, 448));
+        assert!(
+            (px_at(&f5_motion, 200) as i32 - 128).abs() <= 2,
+            "moving region should bob to ~128, got {}",
+            px_at(&f5_motion, 200)
         );
     }
 }
