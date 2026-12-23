@@ -43,8 +43,6 @@ const VU_SLICE: Cycle = 256;
 /// A status poll joins when the last join is this old: the EE only waits then, so
 /// letting it run ahead gains nothing and makes the wait longer.
 const POLL_JOIN: Cycle = 2048;
-/// Polls of a channel before the thread goes to sleep on it.
-const SPINS: u32 = 4000;
 
 const VIF_STAT_BUSY: u32 = 0x0100_0007;
 const GIF_STAT_BUSY: u32 = 0x0100_0C00;
@@ -615,20 +613,13 @@ struct Worker {
     thread: Option<JoinHandle<()>>,
 }
 
-/// Receives with a short spin first, as the other side is mostly about to send.
+/// Receives, and counts the times that nothing was there yet. The thread sleeps then:
+/// polling longer than the channel itself does costs CPU time and makes no frame shorter.
 fn receive<T>(rx: &Receiver<T>, waited: &mut u64) -> Option<T> {
     match rx.try_recv() {
         Ok(v) => return Some(v),
         Err(TryRecvError::Disconnected) => return None,
         Err(TryRecvError::Empty) => *waited += 1,
-    }
-    for _ in 0..SPINS {
-        std::hint::spin_loop();
-        match rx.try_recv() {
-            Ok(v) => return Some(v),
-            Err(TryRecvError::Disconnected) => return None,
-            Err(TryRecvError::Empty) => {}
-        }
     }
     rx.recv().ok()
 }
