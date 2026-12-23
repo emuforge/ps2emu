@@ -95,6 +95,8 @@ catches up, so no clock can drift. Time is counted in EE cycles everywhere, on t
 - The **GIF** holds up a path while another one runs: PATH1 before PATH2 before PATH3, and a running path is
   never taken over. A masked PATH3 waits with its data in its FIFO.
 - **VIF1's `DIRECTHL`** waits while PATH3 is in image mode (ps2tek, "VIF Commands").
+- Channels that can run at the same time take turns on the bus, of 8 bus cycles each. The turn follows from the bus
+  time alone, so it does not depend on how time is cut into calls (`dmac.rs`, `TURN`).
 - How the DMAC shares the bus with the EE (`D_CTRL`'s cycle stealing and release cycle) is **not known** beyond
   the registers ps2tek names; a timing test program would settle it.
 

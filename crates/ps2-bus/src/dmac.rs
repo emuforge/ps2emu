@@ -12,8 +12,8 @@
 //!
 //! Not known (timing tests and ps2autotests `dma/` will settle these):
 //! - Cycle stealing (`D_CTRL.RELE` / `RCYC`) and bus arbitration priority
-//!   between simultaneously active channels; this implementation serves the
-//!   lowest-numbered ready channel at 1 quadword per bus cycle.
+//!   between simultaneously active channels; here the channels that can run take
+//!   turns of [`TURN`] bus cycles, at 1 quadword per bus cycle.
 //! - Stall control (`D_CTRL.STS` / `STD`, `D_STADR`, `refs`, `cnts`): ps2tek
 //!   names the fields without a protocol description or `D_STADR` layout.
 //! - Whether starting normal or interleave mode with `QWC == 0` ends
@@ -137,6 +137,14 @@ const SADR_MASK: u32 = 0x0000_3FF0;
 
 /// Stack buffer size for batched peer transfers (no heap allocation).
 const BATCH_QWORDS: usize = 256;
+
+/// Bus cycles (quadwords) that one channel has the bus for while another one can run too.
+///
+/// No source gives the hardware's order or its length of a turn. What is known is that
+/// a channel cannot hold the bus for a whole list: the peripherals behind the channels
+/// have short FIFOs and take data at their own pace. Turns keep a scratchpad transfer
+/// going beside a long VIF1 list even when the VIF1 peer accepts data without a pause.
+const TURN: u64 = 8;
 
 /// Provides the [`DmaPeer`] for each external EE DMA channel (`Vif0`..=`Sif2`).
 ///
@@ -659,7 +667,7 @@ pub fn wake_channel_mask(channels: &mut [Channel; 10], mask: u16) -> bool {
 /// `D_PCR`, and not stalled on `dreq` or MFIFO empty).
 #[must_use]
 pub fn has_runnable_channel(dmac: &Dmac, channels: &[Channel; 10]) -> bool {
-    first_runnable_channel(dmac, channels).is_some()
+    EeChannel::ALL.iter().any(|&ch| can_run(dmac, channels, ch))
 }
 
 /// Earliest EE cycle after `at` at which the DMAC could make a visible change
@@ -670,10 +678,13 @@ pub fn next_event(dmac: &Dmac, channels: &[Channel; 10], at: Cycle) -> Cycle {
     if !dmac.enabled() {
         return NEVER;
     }
-    let Some(ch) = first_runnable_channel(dmac, channels) else {
-        return NEVER;
-    };
-    next_event_for_channel(dmac, channels, ch, at)
+    let mut mask = 0u16;
+    for ch in EeChannel::ALL {
+        if can_run(dmac, channels, ch) {
+            mask |= 1 << (ch as u16);
+        }
+    }
+    next_event_with_mask(dmac, channels, mask, at)
 }
 
 /// Fast-path [`next_event`] using a precomputed bitmask of runnable channels
@@ -690,8 +701,14 @@ pub fn next_event_with_mask(
     if mask == 0 || !dmac.enabled() {
         return NEVER;
     }
-    let ch = EeChannel::ALL[mask.trailing_zeros() as usize];
-    next_event_for_channel(dmac, channels, ch, at)
+    let mut next = NEVER;
+    let mut m = mask;
+    while m != 0 {
+        let ch = EeChannel::ALL[m.trailing_zeros() as usize];
+        m &= m - 1;
+        next = next.min(next_event_for_channel(dmac, channels, ch, at));
+    }
+    next
 }
 
 #[inline]
@@ -751,41 +768,43 @@ fn next_event_for_channel(
     Domain::BUS.ee_at(bus_now.saturating_add(bus_ticks))
 }
 
-/// Finds the lowest-numbered active channel permitted by `D_PCR` and not
-/// currently stalled on `dreq` or MFIFO empty.
-#[must_use]
-fn first_runnable_channel(dmac: &Dmac, channels: &[Channel; 10]) -> Option<EeChannel> {
-    for ch in EeChannel::ALL {
-        let state = &channels[ch as usize];
-        if state.active()
-            && dmac.channel_permitted(ch)
-            && !state.waiting_dreq
-            && !state.mfifo_stalled
-        {
-            return Some(ch);
-        }
-    }
-    None
+/// Whether `ch` is active, permitted by `D_PCR` and not waiting for its peer or the MFIFO.
+#[inline]
+const fn can_run(dmac: &Dmac, channels: &[Channel; 10], ch: EeChannel) -> bool {
+    let state = &channels[ch as usize];
+    state.active() && dmac.channel_permitted(ch) && !state.waiting_dreq && !state.mfifo_stalled
 }
 
+/// The channel whose turn it is at bus cycle `bus`, and whether another one can run too.
+///
+/// Turns follow the bus clock, in the order of the channels' numbers, so they do not
+/// depend on how a stretch of time is cut into calls and need no state of their own.
 #[inline]
-#[must_use]
-fn first_runnable_in_mask(
+fn channel_on_turn(
     active_mask: u16,
     dmac: &Dmac,
     channels: &[Channel; 10],
-) -> Option<EeChannel> {
+    bus: u64,
+) -> Option<(EeChannel, bool)> {
+    let mut runnable = 0u16;
     let mut m = active_mask;
     while m != 0 {
         let idx = m.trailing_zeros() as usize;
         m &= m - 1;
-        let ch = EeChannel::ALL[idx];
-        let state = &channels[idx];
-        if dmac.channel_permitted(ch) && !state.waiting_dreq && !state.mfifo_stalled {
-            return Some(ch);
+        if can_run(dmac, channels, EeChannel::ALL[idx]) {
+            runnable |= 1 << idx;
         }
     }
-    None
+    if runnable == 0 {
+        return None;
+    }
+    let count = runnable.count_ones();
+    if count > 1 {
+        for _ in 0..(bus / TURN) % u64::from(count) {
+            runnable &= runnable - 1;
+        }
+    }
+    Some((EeChannel::ALL[runnable.trailing_zeros() as usize], count > 1))
 }
 
 /// Advances the DMAC from `from` to `to`, transferring at 1 quadword per bus
@@ -836,24 +855,13 @@ pub fn advance_with_mask<P: DmaPeers + ?Sized>(
     let mut remaining = bus_end.saturating_sub(bus_start);
     let mut done = 0u64;
     let mut last_wake_bus: Option<u64> = None;
-    let mut cached_ch: Option<EeChannel> = None;
 
     while remaining > 0 && active_mask != 0 {
         if !dmac.enabled() {
             break;
         }
-        let ch = if let Some(c) = cached_ch {
-            let st = &channels[c as usize];
-            if st.active() && dmac.channel_permitted(c) && !st.waiting_dreq && !st.mfifo_stalled {
-                Some(c)
-            } else {
-                cached_ch = None;
-                first_runnable_in_mask(active_mask, dmac, channels)
-            }
-        } else {
-            first_runnable_in_mask(active_mask, dmac, channels)
-        };
-        let Some(ch) = ch else {
+        let on_turn = channel_on_turn(active_mask, dmac, channels, bus_start + done);
+        let Some((ch, shared)) = on_turn else {
             let cur_bus = bus_start + done;
             let ee_now = Domain::BUS.ee_at(cur_bus);
             let mut woke_any = false;
@@ -879,7 +887,6 @@ pub fn advance_with_mask<P: DmaPeers + ?Sized>(
                         } else if cand == EeChannel::IpuTo {
                             channels[EeChannel::IpuFrom as usize].waiting_dreq = false;
                         }
-                        cached_ch = Some(cand);
                         woke_any = true;
                         break;
                     }
@@ -891,9 +898,11 @@ pub fn advance_with_mask<P: DmaPeers + ?Sized>(
             break;
         };
 
-        // Keep serving `ch` across tag -> TTE -> data transitions as long as
-        // it stays runnable, `D_PCR` does not change, and `ch != SprFrom`
-        // (which could wake a higher-priority MFIFO drain channel).
+        // Keep serving `ch` across tag, TTE and data until its turn is over (it has no
+        // end when no other channel can run). `D_PCR` may change on the way, and
+        // `SprFrom` can wake the MFIFO drain channel.
+        let mut turn =
+            if shared { remaining.min(TURN - (bus_start + done) % TURN) } else { remaining };
         loop {
             let old_pcr = dmac.pcr;
             let bus_now = Domain::BUS.ee_at(bus_start + done + 1);
@@ -904,25 +913,26 @@ pub fn advance_with_mask<P: DmaPeers + ?Sized>(
                 scratchpad,
                 dirty_pages,
                 ch,
-                remaining,
+                turn,
                 bus_start + done,
                 bus_now,
                 peers,
             );
             done += consumed;
             remaining -= consumed;
+            turn -= consumed;
             let st = &channels[ch as usize];
             if !st.active() {
                 active_mask &= !(1 << (ch as u16));
-                cached_ch = None;
                 break;
             }
-            if ch == EeChannel::SprFrom || dmac.pcr != old_pcr {
-                cached_ch = None;
-                break;
-            }
-            if st.waiting_dreq || st.mfifo_stalled || remaining == 0 || !dmac.enabled() {
-                cached_ch = Some(ch);
+            if ch == EeChannel::SprFrom
+                || dmac.pcr != old_pcr
+                || st.waiting_dreq
+                || st.mfifo_stalled
+                || turn == 0
+                || !dmac.enabled()
+            {
                 break;
             }
         }

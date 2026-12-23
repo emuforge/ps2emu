@@ -1056,6 +1056,65 @@ fn dmac_spr_channels_lazy_matches_stepped_in_normal_and_interleave_modes() {
     assert!(lazy_matches_stepped(&bus, 0, 64));
 }
 
+/// A bus on which VIF1 sends `vif1_qwc` quadwords to a peer that never pauses, and
+/// `SPR_FROM` moves `spr_qwc` quadwords from the scratchpad to RAM at `0x300`.
+fn vif1_list_beside_spr_from(vif1_qwc: u32, spr_qwc: u32) -> BusWithPeer {
+    let mut bus = Bus::new(0, false);
+    bus.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
+    for i in 0..spr_qwc {
+        let at = i as usize * 16;
+        bus.scratchpad(0)[at..at + 16].copy_from_slice(&(0x7700 + u128::from(i)).to_le_bytes());
+    }
+    let vif1 = EeChannel::Vif1.base();
+    bus.write32(vif1 + dmac::MADR_OFFSET, 0x1_0000, 0);
+    bus.write32(vif1 + dmac::QWC_OFFSET, vif1_qwc, 0);
+    bus.write32(vif1 + dmac::CHCR_OFFSET, dmac::CHCR_DIR | dmac::CHCR_STR, 0);
+    let spr_from = EeChannel::SprFrom.base();
+    bus.write32(spr_from + dmac::MADR_OFFSET, 0x300, 0);
+    bus.write32(spr_from + dmac::SADR_OFFSET, 0, 0);
+    bus.write32(spr_from + dmac::QWC_OFFSET, spr_qwc, 0);
+    bus.write32(spr_from + dmac::CHCR_OFFSET, dmac::CHCR_STR, 0);
+    BusWithPeer { bus, peer: MockPeer::sink(EeChannel::Vif1) }
+}
+
+#[test]
+fn a_long_vif1_list_does_not_hold_up_a_scratchpad_transfer() {
+    let mut both = vif1_list_beside_spr_from(4096, 16);
+    // Twice the 16 bus cycles that it takes alone, and one turn of VIF1 more.
+    both.catch_up(2 * (2 * 16 + 8 + 2));
+    assert!(!both.bus.channels[EeChannel::SprFrom as usize].active());
+    assert_eq!(both.bus.read128(0x300 + 15 * 16, 0).0, 0x770F);
+    assert!(both.bus.channels[EeChannel::Vif1 as usize].active());
+    // VIF1 has the bus to itself again, and no cycle is lost.
+    both.catch_up(2 * (4096 + 16 + 2));
+    assert!(!both.bus.channels[EeChannel::Vif1 as usize].active());
+    assert_eq!(both.peer.tx_log.len(), 4096);
+}
+
+#[test]
+fn sharing_the_bus_does_not_depend_on_how_time_is_cut() {
+    for (vif1_qwc, spr_qwc) in [(100, 20), (5, 33)] {
+        let run = |step: Cycle| {
+            let mut both = vif1_list_beside_spr_from(vif1_qwc, spr_qwc);
+            let mut now = 0;
+            while now < 400 {
+                // A step of 0 stands for the bus's own next event.
+                let next = if step == 0 { both.next_event() } else { now + step };
+                now = next.clamp(now + 1, 400);
+                both.catch_up(now);
+            }
+            // How the quadwords were grouped into calls is free to differ.
+            both.peer.tx_cycles.clear();
+            both
+        };
+        let stepped = run(1);
+        assert!(!stepped.bus.channels.iter().any(dmac::Channel::active));
+        for step in [0, 2, 7, 18, 64, 400] {
+            assert!(run(step) == stepped, "steps of {step}");
+        }
+    }
+}
+
 #[test]
 fn dmac_external_channels_lazy_matches_stepped_in_normal_source_chain_and_dest_chain() {
     // 1. Source chain with call/ret/refe and TTE on GIF channel.
