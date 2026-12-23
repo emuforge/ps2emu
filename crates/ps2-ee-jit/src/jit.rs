@@ -185,6 +185,8 @@ struct JitContext {
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
     /// Two-word 128-bit summary mask where bit `w` is set iff `code_page_bitmap[w] != 0`.
     code_page_summary: [u64; 2],
+    /// One byte for each page, not 0 for the pages in `code_page_bitmap`: what a store tests.
+    code_pages: [u8; RAM_PAGES],
 }
 
 impl JitContext {
@@ -336,7 +338,7 @@ const OFF_COP0_USABLE: i32 = offset_of!(JitContext, cop0_usable) as i32;
 const OFF_EI_DI_ENABLED: i32 = offset_of!(JitContext, ei_di_enabled) as i32;
 const OFF_VU0_IDLE: i32 = offset_of!(JitContext, vu0_idle) as i32;
 const OFF_NO_STOP_PC: i32 = offset_of!(JitContext, no_stop_pc) as i32;
-const OFF_CODE_PAGE_BITMAP: i32 = offset_of!(JitContext, code_page_bitmap) as i32;
+const OFF_CODE_PAGES: i32 = offset_of!(JitContext, code_pages) as i32;
 const OFF_COP0_INDEX: i32 = offset_of!(Cop0, index) as i32;
 const OFF_COP0_ENTRY_LO0: i32 = offset_of!(Cop0, entry_lo0) as i32;
 const OFF_COP0_ENTRY_LO1: i32 = offset_of!(Cop0, entry_lo1) as i32;
@@ -1067,6 +1069,7 @@ impl EeJit {
             _pad: [0; 6],
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
             code_page_summary: [0; 2],
+            code_pages: [0; RAM_PAGES],
         });
         let no_chain_dispatch = if LEAVE_EVERY_BLOCK {
             vec![DispatchEntry::empty(exit_interp_trampoline); DISPATCH_LEN]
@@ -1129,6 +1132,7 @@ impl EeJit {
         }
         self.ctx.code_page_bitmap.fill(0);
         self.ctx.code_page_summary = [0; 2];
+        self.ctx.code_pages.fill(0);
         self.cached_tlb_ctx = u64::MAX;
         self.has_uncached_blocks = false;
         self.has_nonlinear_blocks = false;
@@ -1146,12 +1150,12 @@ impl EeJit {
         }
         let new_flags = cop0.fast_ram_flags();
         if self.cached_tlb_ctx != u64::MAX {
-            let kuseg_lost =
-                (self.cached_fast_flags & FAST_KUSEG_RAM) != 0 && (new_flags & FAST_KUSEG_RAM) == 0;
+            // Blocks have it built in whether user addresses are RAM.
+            let kuseg_changed = ((self.cached_fast_flags ^ new_flags) & FAST_KUSEG_RAM) != 0;
             let uncached_lost = self.has_uncached_blocks
                 && (self.cached_fast_flags & FAST_UNCACHED_RAM) != 0
                 && (new_flags & FAST_UNCACHED_RAM) == 0;
-            if self.has_nonlinear_blocks || kuseg_lost || uncached_lost {
+            if self.has_nonlinear_blocks || kuseg_changed || uncached_lost {
                 self.invalidate_all();
             }
         }
@@ -1170,6 +1174,7 @@ impl EeJit {
             return;
         }
         self.ctx.code_page_bitmap[word] &= !bit;
+        self.ctx.code_pages[page] = 0;
         if self.ctx.code_page_bitmap[word] == 0 {
             self.ctx.code_page_summary[word >> 6] &= !(1u64 << (word & 63));
         }
@@ -1767,6 +1772,7 @@ impl EeJit {
             let w = phys_page >> 6;
             let bit = 1u64 << (phys_page & 63);
             self.ctx.code_page_bitmap[w] |= bit;
+            self.ctx.code_pages[phys_page] = 1;
             self.ctx.code_page_summary[w >> 6] |= 1u64 << (w & 63);
             let w_idx = (phys_start >> 2) as usize;
             self.code_word_bitmap[w_idx >> 6] |= 1u64 << (w_idx & 63);
@@ -1816,28 +1822,10 @@ impl EeJit {
 
         // Per-block invariant guard tracker: avoids repeating block-invariant
         // `CU1`/`CU2`/`COP0` and KUSEG `FAST_KUSEG_RAM` checks within one block.
-        let mut guards = BlockGuards::default();
-        if start_pc < RAM_LEN as u32 && (self.cached_fast_flags & FAST_KUSEG_RAM) != 0 {
-            let mem_ops = words[..block_len].iter().filter(|&&w| is_inline_mem_op(Word(w))).count();
-            if mem_ops >= 2 {
-                let lbl_kuseg_slow = self.asm.new_label();
-                slow_stubs.push(SlowStub {
-                    label: lbl_kuseg_slow,
-                    pc: start_pc,
-                    next_pc: start_pc.wrapping_add(4),
-                    next_pc_from_br_target: false,
-                    in_delay_slot: false,
-                    cycles_before: 0,
-                    is_smc: false,
-                    post_io_exit: false,
-                    stall_limit_exit: false,
-                    dirty_mask: 0,
-                });
-                self.asm.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KUSEG_RAM);
-                self.asm.jcc(Cc::E, lbl_kuseg_slow);
-                guards.kuseg_ram_checked = true;
-            }
-        }
+        let mut guards = BlockGuards {
+            kuseg_ram: (self.cached_fast_flags & FAST_KUSEG_RAM) != 0,
+            ..BlockGuards::default()
+        };
 
         // Generalized O(1) fast-forward for pure-ALU countdown self-loops
         // (e.g. `pref; addiu $v0, +0x40; addiu $v1, -1; nop; nop; bgtz $v1, self; nop`).
@@ -2047,6 +2035,7 @@ impl EeJit {
         let w = phys_page >> 6;
         let bit = 1u64 << (phys_page & 63);
         self.ctx.code_page_bitmap[w] |= bit;
+        self.ctx.code_pages[phys_page] = 1;
         self.ctx.code_page_summary[w >> 6] |= 1u64 << (w & 63);
         let first_word = (mark_phys_start >> 2) as usize;
         for w_idx in first_word..first_word.saturating_add(mark_words) {
@@ -2100,39 +2089,8 @@ struct BlockGuards {
     cu1_checked: bool,
     cu2_checked: bool,
     cop0_checked: bool,
-    kuseg_ram_checked: bool,
-}
-
-#[inline]
-fn is_inline_mem_op(w: Word) -> bool {
-    matches!(
-        w.op(),
-        op::LB
-            | op::LBU
-            | op::LH
-            | op::LHU
-            | op::LW
-            | op::LWU
-            | op::LD
-            | op::LQ
-            | op::LWL
-            | op::LWR
-            | op::LDL
-            | op::LDR
-            | op::LWC1
-            | op::LQC2
-            | op::SB
-            | op::SH
-            | op::SW
-            | op::SD
-            | op::SQ
-            | op::SWL
-            | op::SWR
-            | op::SDL
-            | op::SDR
-            | op::SWC1
-            | op::SQC2
-    )
+    /// Whether user addresses below [`RAM_LEN`] are RAM. A change drops all blocks.
+    kuseg_ram: bool,
 }
 
 struct SlowStub {
@@ -2149,6 +2107,7 @@ struct SlowStub {
 }
 
 struct ColdMemStub {
+    align_mask: u32,
     label: Label,
     lbl_ram: Label,
     lbl_done: Label,
@@ -6480,8 +6439,30 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     u32::from(after != before || cost != 0 || ctx.dma_wrote_ram(bus, phys))
 }
 
+/// Goes to `lbl_cold` unless the address in `EAX` is aligned and in main RAM, with one
+/// test, and leaves the physical address in `EAX`. Kernel code (`cur_pc` in `kseg0`, which
+/// only runs in kernel mode) reaches RAM through `kseg0` as well as through user addresses.
+fn emit_ram_address(a: &mut Asm, cur_pc: u32, align_mask: u32, kuseg_ram: bool, lbl_cold: Label) {
+    const OUTSIDE: u32 = !(RAM_LEN as u32 - 1);
+    const KSEG0: u32 = 0x8000_0000;
+    if cur_pc >= KSEG0 {
+        if !kuseg_ram {
+            a.test_rr32(Reg::Rax, Reg::Rax);
+            a.jcc(Cc::Ns, lbl_cold);
+        }
+        a.test_ri32(Reg::Rax, (OUTSIDE & !KSEG0) | align_mask);
+        a.jcc(Cc::Ne, lbl_cold);
+        a.and_ri32(Reg::Rax, RAM_LEN as u32 - 1);
+    } else if kuseg_ram {
+        a.test_ri32(Reg::Rax, OUTSIDE | align_mask);
+        a.jcc(Cc::Ne, lbl_cold);
+    } else {
+        a.jmp(lbl_cold);
+    }
+}
+
 /// Emits cold-path address translation for `EAX = vaddr` (already verified aligned
-/// and `>= RAM_LEN`), jumping to `lbl_ram` (`RAX = phys_off` in `0..32 MiB`),
+/// and not in the part of RAM that [`emit_ram_address`] takes), jumping to `lbl_ram` (`RAX = phys_off` in `0..32 MiB`),
 /// `lbl_spr` (`RAX = spr_off` in `0..16 KiB`), `lbl_io` (`RAX = phys_io` in
 /// `0x1000_0000..0x1200_2000`), or `lbl_slow`.
 fn emit_cold_addr_dispatch(
@@ -6930,6 +6911,10 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
     );
     let lbl_io = if is_unaligned { stub.lbl_slow } else { a.new_label() };
     a.bind(stub.label);
+    if stub.align_mask != 0 {
+        a.test_ri32(Reg::Rax, stub.align_mask);
+        a.jcc(Cc::Ne, stub.lbl_slow);
+    }
     emit_cold_addr_dispatch(a, stub.lbl_ram, lbl_spr, lbl_io, stub.lbl_slow);
 
     // The pointer is null while DMA uses the scratchpad.
@@ -7102,16 +7087,7 @@ fn emit_load(
         op::LD => 7,
         _ => 0,
     };
-    if align_mask != 0 {
-        a.test_ri32(Reg::Rax, align_mask);
-        a.jcc(Cc::Ne, lbl_slow);
-    }
-    a.cmp_ri32(Reg::Rax, RAM_LEN as i32);
-    a.jcc(Cc::Ae, lbl_cold);
-    if !guards.kuseg_ram_checked {
-        a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KUSEG_RAM);
-        a.jcc(Cc::E, lbl_slow);
-    }
+    emit_ram_address(a, cur_pc, align_mask, guards.kuseg_ram, lbl_cold);
 
     let valid_before = ra.valid_mask;
     a.bind(lbl_ram);
@@ -7121,6 +7097,7 @@ fn emit_load(
         ra.mark_written(rt);
     }
     cold_mem_stubs.push(ColdMemStub {
+        align_mask,
         label: lbl_cold,
         lbl_ram,
         lbl_done,
@@ -7204,7 +7181,15 @@ fn emit_store(
         stall_limit_exit: false,
         dirty_mask: 0,
     });
+    let align_mask = match opc {
+        op::SB | op::SQ | op::SQC2 => 0,
+        op::SH => 1,
+        op::SW | op::SWC1 => 3,
+        op::SD => 7,
+        _ => 0,
+    };
     cold_mem_stubs.push(ColdMemStub {
+        align_mask,
         label: lbl_cold,
         lbl_ram,
         lbl_done,
@@ -7248,35 +7233,15 @@ fn emit_store(
         a.and_ri32(Reg::Rax, !0xF);
     }
 
-    let align_mask = match opc {
-        op::SB | op::SQ | op::SQC2 => 0,
-        op::SH => 1,
-        op::SW | op::SWC1 => 3,
-        op::SD => 7,
-        _ => 0,
-    };
-    if align_mask != 0 {
-        a.test_ri32(Reg::Rax, align_mask);
-        a.jcc(Cc::Ne, lbl_slow);
-    }
-    a.cmp_ri32(Reg::Rax, RAM_LEN as i32);
-    a.jcc(Cc::Ae, lbl_cold);
-    if !guards.kuseg_ram_checked {
-        a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KUSEG_RAM);
-        a.jcc(Cc::E, lbl_slow);
-    }
+    emit_ram_address(a, cur_pc, align_mask, guards.kuseg_ram, lbl_cold);
 
-    // Main RAM store: check L1 4 KiB page bitmap via 1-uop load + register `bt`
-    // (avoiding microcoded `bt [mem], reg`), branching to cold L2 exact-word check
-    // only when storing into a 4 KiB page containing compiled code.
+    // A page without compiled code needs no more than this; the words of one with code
+    // are looked up in the cold part.
     a.bind(lbl_ram);
     a.mov_rr32(Reg::Rcx, Reg::Rax);
     a.shr_ri32(Reg::Rcx, 12);
-    a.mov_rr32(Reg::Rdx, Reg::Rcx);
-    a.shr_ri32(Reg::Rdx, 6);
-    a.mov_rm64_sib(Reg::Rdx, Reg::Rbp, Reg::Rdx, 3, OFF_CODE_PAGE_BITMAP);
-    a.bt_rr64(Reg::Rdx, Reg::Rcx);
-    a.jcc(Cc::B, lbl_smc_word_check);
+    a.cmp_mi8_sib(Reg::Rbp, Reg::Rcx, 0, OFF_CODE_PAGES, 0);
+    a.jcc(Cc::Ne, lbl_smc_word_check);
     a.bind(lbl_do_write);
     emit_write_to_base(a, opc, rt, cycles_before, Reg::R12, ra, dirty_before, valid_before);
     a.bind(lbl_done);
