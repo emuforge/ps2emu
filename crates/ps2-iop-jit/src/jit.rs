@@ -11,6 +11,7 @@
 use core::mem::offset_of;
 
 use forge_jit_memory::CodeMemory;
+use forge_r3000::cop0::{SR_IEC, SR_ISC, SR_KUC};
 use forge_r3000::{Cop0, Cpu, virt_to_phys};
 use ps2_iop::{IopCpuRunner, IopJitBus, RAM_LEN};
 
@@ -31,6 +32,14 @@ const DISPATCH_MASK: u32 = (DISPATCH_LEN as u32) - 1;
 /// Number of 4 KiB pages in 2 MiB IOP Main RAM (`512` pages = `8` x `u64`).
 const RAM_PAGES: usize = RAM_LEN / 4096;
 const CODE_BITMAP_WORDS: usize = RAM_PAGES / 64;
+/// Number of 4-byte instruction words in 2 MiB IOP Main RAM (`524_288` words).
+const RAM_WORDS: usize = RAM_LEN / 4;
+/// Number of `u64` entries in the Level-2 4-byte word SMC bitmap (`8_192` = 64 KiB).
+const WORD_BITMAP_WORDS: usize = RAM_WORDS / 64;
+/// Number of 4-byte words per 4 KiB page (`1024` words = `16` x `u64` bitmap words).
+const WORDS_PER_PAGE: usize = 1024;
+/// Writable bits mask for R3000A COP0 `SR` (`cop0r12`).
+const SR_WRITE_MASK: u32 = 0xF27F_FF3F;
 
 /// Exit reasons written to [`IopJitContext::exit_reason`] before returning to Rust.
 const EXIT_LIMIT: u32 = 0;
@@ -69,6 +78,8 @@ struct IopJitContext {
     write_helper: *const u8,
     div_helper: *const u8,
     code_line_bitmap_ptr: *const u64,
+    code_word_bitmap_ptr: *const u64,
+    code_word_snapshot_ptr: *const u32,
     cycles: u64,
     limit: u64,
     target_cycle: u64,
@@ -99,10 +110,12 @@ const OFF_REGS_PTR: i32 = offset_of!(IopJitContext, regs_ptr) as i32;
 const OFF_RAM_PTR: i32 = offset_of!(IopJitContext, ram_ptr) as i32;
 const OFF_DISPATCH_PTR: i32 = offset_of!(IopJitContext, dispatch_ptr) as i32;
 const OFF_EXIT_TRAMPOLINE: i32 = offset_of!(IopJitContext, exit_trampoline) as i32;
+const OFF_COP0_PTR: i32 = offset_of!(IopJitContext, cop0_ptr) as i32;
 const OFF_READ_HELPER: i32 = offset_of!(IopJitContext, read_helper) as i32;
 const OFF_WRITE_HELPER: i32 = offset_of!(IopJitContext, write_helper) as i32;
 const OFF_DIV_HELPER: i32 = offset_of!(IopJitContext, div_helper) as i32;
 const OFF_CODE_LINE_BITMAP_PTR: i32 = offset_of!(IopJitContext, code_line_bitmap_ptr) as i32;
+const OFF_CODE_WORD_BITMAP_PTR: i32 = offset_of!(IopJitContext, code_word_bitmap_ptr) as i32;
 const OFF_CYCLES: i32 = offset_of!(IopJitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(IopJitContext, limit) as i32;
 const OFF_MULT_READY: i32 = offset_of!(IopJitContext, mult_div_ready_cycle) as i32;
@@ -118,6 +131,18 @@ const OFF_TMP_VAL: i32 = offset_of!(IopJitContext, tmp_val) as i32;
 const OFF_IN_DELAY_SLOT: i32 = offset_of!(IopJitContext, in_delay_slot) as i32;
 const OFF_BRANCH_TAKEN: i32 = offset_of!(IopJitContext, branch_taken) as i32;
 const OFF_LOAD_DELAY_REG: i32 = offset_of!(IopJitContext, load_delay_reg) as i32;
+
+const OFF_COP0_BPC: i32 = offset_of!(Cop0, bpc) as i32;
+const OFF_COP0_BDA: i32 = offset_of!(Cop0, bda) as i32;
+const OFF_COP0_TAR: i32 = offset_of!(Cop0, tar) as i32;
+const OFF_COP0_DCIC: i32 = offset_of!(Cop0, dcic) as i32;
+const OFF_COP0_BADVADDR: i32 = offset_of!(Cop0, bad_vaddr) as i32;
+const OFF_COP0_BDAM: i32 = offset_of!(Cop0, bdam) as i32;
+const OFF_COP0_BPCM: i32 = offset_of!(Cop0, bpcm) as i32;
+const OFF_COP0_SR: i32 = offset_of!(Cop0, sr) as i32;
+const OFF_COP0_CAUSE: i32 = offset_of!(Cop0, cause) as i32;
+const OFF_COP0_EPC: i32 = offset_of!(Cop0, epc) as i32;
+const OFF_COP0_PRID: i32 = offset_of!(Cop0, prid) as i32;
 
 /// Entry trampoline signature: `fn(ctx: *mut IopJitContext, block_ptr: *const u8)`.
 type EnterFn = unsafe extern "C" fn(*mut IopJitContext, *const u8);
@@ -152,13 +177,31 @@ struct IoStub {
     after_pc: u32,
 }
 
-/// Cold stub for direct RAM stores that hit a page containing compiled code.
+/// Cold stub for direct RAM stores that hit a 64-byte line containing compiled code.
 struct SmcStub {
     label: Label,
+    resume: Label,
     after_pc: u32,
     cycles_delta: i32,
     in_delay_slot: bool,
     prev_load_reg: u8,
+}
+
+/// Cold stub for completed `MTC0 SR` / `RFE` instructions whose new status requires
+/// exiting JIT (`KUc` user mode, `IsC` cache isolation, or an immediately ready IRQ).
+struct Cop0ExitStub {
+    label: Label,
+    after_pc: u32,
+    cycles_delta: i32,
+    in_delay_slot: bool,
+}
+
+/// Exact 4-byte word span (`[start_off, end_off)` in `0..=1024`) of one compiled slot on a page.
+#[derive(Clone, Copy, Debug)]
+struct BlockSpan {
+    slot: u32,
+    start_off: u16,
+    end_off: u16,
 }
 
 /// Native x86_64 dynamic recompiler for the PlayStation 2 IOP (MIPS R3000A).
@@ -168,12 +211,16 @@ pub struct IopJit {
     exit_trampoline: *const u8,
     exit_interp_trampoline: *const u8,
     dispatch: Vec<DispatchEntry>,
-    /// Per-4-KiB-page list of `(dispatch_slot_idx, 64_byte_line_mask_in_page)`.
-    page_slots: Vec<Vec<(u32, u64)>>,
+    /// Per-4-KiB-page list of compiled dispatch slots and their exact 4-byte word spans.
+    page_slots: Vec<Vec<BlockSpan>>,
     /// 4 KiB page summary bitmap (for O(1) DMA dirty-page intersection).
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
-    /// 64-byte line bitmap (`code_line_bitmap[page]` has 64 bits for the 64 lines of `page`).
+    /// Level-1 64-byte line bitmap (`code_line_bitmap[page]` has 64 bits for the 64 lines of `page`).
     code_line_bitmap: Box<[u64; RAM_PAGES]>,
+    /// Level-2 4-byte word bitmap (`WORD_BITMAP_WORDS` = 64 KiB across 2 MiB IOP RAM).
+    code_word_bitmap: Vec<u64>,
+    /// Snapshot of compiled instruction words for every bit set in `code_word_bitmap`.
+    code_word_snapshot: Vec<u32>,
     asm: Asm,
     stats: IopJitStats,
 }
@@ -205,6 +252,8 @@ impl IopJit {
             page_slots: vec![Vec::new(); RAM_PAGES],
             code_page_bitmap: [0; CODE_BITMAP_WORDS],
             code_line_bitmap: Box::new([0; RAM_PAGES]),
+            code_word_bitmap: vec![0; WORD_BITMAP_WORDS],
+            code_word_snapshot: vec![0; RAM_WORDS],
             asm,
             stats: IopJitStats::default(),
         })
@@ -224,6 +273,7 @@ impl IopJit {
         }
         self.code_page_bitmap = [0; CODE_BITMAP_WORDS];
         self.code_line_bitmap.fill(0);
+        self.code_word_bitmap.fill(0);
         self.code.reset();
         if let Ok((enter_fn, exit_trampoline, exit_interp_trampoline)) =
             emit_trampolines(&mut self.code, &mut self.asm)
@@ -235,65 +285,191 @@ impl IopJit {
         self.stats.flushes += 1;
     }
 
-    /// Invalidates compiled blocks whose 4 KiB page overlaps `dirty_pages`.
-    fn invalidate_dirty_pages(&mut self, dirty_pages: [u64; CODE_BITMAP_WORDS]) -> bool {
+    /// Registers a compiled (or cached-interp) dispatch slot and updates the 2-level
+    /// SMC bitmaps and instruction-word snapshot for `[start_off, end_off)` on `page`.
+    #[allow(clippy::too_many_arguments)]
+    fn register_block_span(
+        &mut self,
+        ram: &[u8],
+        page: usize,
+        slot_idx: usize,
+        start_pc: u32,
+        start_off: u16,
+        end_off: u16,
+        code_ptr: *const u8,
+    ) {
+        let mut replaced = false;
+        if self.dispatch[slot_idx].page == page as u32 {
+            let slot_u32 = slot_idx as u32;
+            self.page_slots[page].retain(|s| s.slot != slot_u32);
+            replaced = true;
+        }
+        self.dispatch[slot_idx] = DispatchEntry { pc: start_pc, page: page as u32, code: code_ptr };
+        self.page_slots[page].push(BlockSpan { slot: slot_idx as u32, start_off, end_off });
+
+        let page_word_base = page * WORDS_PER_PAGE;
+        for off in usize::from(start_off)..usize::from(end_off) {
+            let w = page_word_base + off;
+            self.code_word_snapshot[w] = read_ram_u32(ram, (w as u32) << 2);
+            self.code_word_bitmap[w >> 6] |= 1u64 << (w & 63);
+        }
+        let start_line = usize::from(start_off) >> 4;
+        let end_line = usize::from(end_off - 1) >> 4;
+        let line_count = end_line - start_line + 1;
+        let line_mask =
+            if line_count == 64 { u64::MAX } else { ((1u64 << line_count) - 1) << start_line };
+        self.code_line_bitmap[page] |= line_mask;
+        self.code_page_bitmap[page >> 6] |= 1u64 << (page & 63);
+        if replaced {
+            self.rebuild_page_bitmaps(page);
+        }
+    }
+
+    /// Rebuilds the L2 word bitmap, L1 64-byte line bitmap, and page summary bit for `page`
+    /// from its surviving compiled [`BlockSpan`] entries so no stale SMC bits remain.
+    fn rebuild_page_bitmaps(&mut self, page: usize) {
+        let wb_base = page * 16;
+        self.code_word_bitmap[wb_base..wb_base + 16].fill(0);
+        let mut line_mask = 0u64;
+        for span in &self.page_slots[page] {
+            let mut w = usize::from(span.start_off);
+            let end = usize::from(span.end_off);
+            while w < end {
+                let chunk = w >> 6;
+                let bit = w & 63;
+                let count = (64 - bit).min(end - w);
+                let bits = if count == 64 { u64::MAX } else { ((1u64 << count) - 1) << bit };
+                self.code_word_bitmap[wb_base + chunk] |= bits;
+                w += count;
+            }
+            let start_line = usize::from(span.start_off) >> 4;
+            let end_line = usize::from(span.end_off - 1) >> 4;
+            let line_count = end_line - start_line + 1;
+            let lines =
+                if line_count == 64 { u64::MAX } else { ((1u64 << line_count) - 1) << start_line };
+            line_mask |= lines;
+        }
+        self.code_line_bitmap[page] = line_mask;
+        if line_mask == 0 {
+            self.code_page_bitmap[page >> 6] &= !(1u64 << (page & 63));
+        } else {
+            self.code_page_bitmap[page >> 6] |= 1u64 << (page & 63);
+        }
+    }
+
+    /// Invalidates compiled blocks on dirty 4 KiB pages whose actual compiled
+    /// instruction words changed in `ram` (ignoring DMA/EE data writes that merely
+    /// share a 4 KiB page or 64-byte cache line with IOP code).
+    fn invalidate_dirty_pages(
+        &mut self,
+        dirty_pages: [u64; CODE_BITMAP_WORDS],
+        ram: &[u8],
+    ) -> bool {
         let mut invalidated_any = false;
         for (word_idx, &dirty_word) in dirty_pages.iter().enumerate() {
             let mut overlap = dirty_word & self.code_page_bitmap[word_idx];
-            if overlap == 0 {
-                continue;
-            }
-            self.code_page_bitmap[word_idx] &= !overlap;
             while overlap != 0 {
                 let bit = overlap.trailing_zeros() as usize;
                 overlap &= overlap - 1;
                 let page = (word_idx << 6) | bit;
-                self.invalidate_page_slots(page);
-                invalidated_any = true;
+                if self.invalidate_changed_words_in_page(page, ram) {
+                    invalidated_any = true;
+                }
             }
         }
         invalidated_any
     }
 
-    /// Invalidates all dispatch entries overlapping the 64-byte line containing `phys`.
-    fn invalidate_line(&mut self, phys: u32) -> bool {
-        let p = (phys as usize) & (RAM_LEN - 1);
-        let page = p >> 12;
-        let line_bit = 1u64 << ((p >> 6) & 63);
-        if (self.code_line_bitmap[page] & line_bit) == 0 {
+    /// Verifies compiled instruction words on `page` against `ram` and invalidates
+    /// only blocks whose span covers a modified word.
+    fn invalidate_changed_words_in_page(&mut self, page: usize, ram: &[u8]) -> bool {
+        let wb_base = page * 16;
+        let page_word_base = page * WORDS_PER_PAGE;
+        let mut changed_mask = [0u64; 16];
+        let mut any_changed = false;
+
+        for (chunk, changed_chunk) in changed_mask.iter_mut().enumerate() {
+            let mut bits = self.code_word_bitmap[wb_base + chunk];
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let off = (chunk << 6) | b;
+                let w = page_word_base + off;
+                if read_ram_u32(ram, (w as u32) << 2) != self.code_word_snapshot[w] {
+                    *changed_chunk |= 1u64 << b;
+                    any_changed = true;
+                }
+            }
+        }
+
+        if !any_changed {
             return false;
         }
-        let mut remaining_mask = 0u64;
-        self.page_slots[page].retain(|&(slot, mask)| {
-            if (mask & line_bit) != 0 {
-                let idx = slot as usize;
+
+        let mut removed = false;
+        self.page_slots[page].retain(|span| {
+            let mut hit = false;
+            let mut w = usize::from(span.start_off);
+            let end = usize::from(span.end_off);
+            while w < end {
+                let chunk = w >> 6;
+                let bit = w & 63;
+                let count = (64 - bit).min(end - w);
+                let bits = if count == 64 { u64::MAX } else { ((1u64 << count) - 1) << bit };
+                if (changed_mask[chunk] & bits) != 0 {
+                    hit = true;
+                    break;
+                }
+                w += count;
+            }
+            if hit {
+                let idx = span.slot as usize;
                 if self.dispatch[idx].page == page as u32 {
                     self.dispatch[idx] = DispatchEntry::default();
                 }
+                removed = true;
                 false
             } else {
-                remaining_mask |= mask;
                 true
             }
         });
-        self.code_line_bitmap[page] = remaining_mask;
-        if remaining_mask == 0 {
-            self.code_page_bitmap[page >> 6] &= !(1u64 << (page & 63));
+
+        if removed {
+            self.rebuild_page_bitmaps(page);
+            self.stats.page_invalidations += 1;
         }
-        self.stats.page_invalidations += 1;
-        true
+        removed
     }
 
-    fn invalidate_page_slots(&mut self, page: usize) {
-        for &(slot, _) in &self.page_slots[page] {
-            let idx = slot as usize;
-            if self.dispatch[idx].page == page as u32 {
-                self.dispatch[idx] = DispatchEntry::default();
-            }
+    /// Invalidates all dispatch entries whose compiled instruction span overlaps
+    /// the 4-byte word at physical address `phys`.
+    fn invalidate_word(&mut self, phys: u32) -> bool {
+        let word = ((phys as usize) & (RAM_LEN - 1)) >> 2;
+        let w_idx = word >> 6;
+        let w_bit = 1u64 << (word & 63);
+        if (self.code_word_bitmap[w_idx] & w_bit) == 0 {
+            return false;
         }
-        self.page_slots[page].clear();
-        self.code_line_bitmap[page] = 0;
-        self.stats.page_invalidations += 1;
+        let page = word >> 10;
+        let off = (word & (WORDS_PER_PAGE - 1)) as u16;
+        let mut removed = false;
+        self.page_slots[page].retain(|span| {
+            if off >= span.start_off && off < span.end_off {
+                let idx = span.slot as usize;
+                if self.dispatch[idx].page == page as u32 {
+                    self.dispatch[idx] = DispatchEntry::default();
+                }
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if removed {
+            self.rebuild_page_bitmaps(page);
+            self.stats.page_invalidations += 1;
+        }
+        removed
     }
 
     /// Compiles (or looks up) the basic block starting at `start_pc`.
@@ -315,18 +491,19 @@ impl IopJit {
 
         let page = (phys_pc as usize) >> 12;
         let page_end = (phys_pc & !0xFFF) + 4096;
+        let start_off = (((phys_pc as usize) & 0xFFF) >> 2) as u16;
 
         let first_word = read_ram_u32(ram, phys_pc);
         if !can_inline_non_branch(first_word) && !is_branch_or_jump(first_word) {
-            let line_mask = 1u64 << (((phys_pc as usize) >> 6) & 63);
-            self.dispatch[slot_idx] = DispatchEntry {
-                pc: start_pc,
-                page: page as u32,
-                code: self.exit_interp_trampoline,
-            };
-            self.code_page_bitmap[page >> 6] |= 1u64 << (page & 63);
-            self.code_line_bitmap[page] |= line_mask;
-            self.page_slots[page].push((slot_idx as u32, line_mask));
+            self.register_block_span(
+                ram,
+                page,
+                slot_idx,
+                start_pc,
+                start_off,
+                start_off + 1,
+                self.exit_interp_trampoline,
+            );
             return self.exit_interp_trampoline;
         }
 
@@ -335,6 +512,7 @@ impl IopJit {
         self.asm.bind(lbl_loop_top);
 
         let mut cold_stubs: Vec<ColdStub> = Vec::new();
+        let mut cop0_exit_stubs: Vec<Cop0ExitStub> = Vec::new();
         let mut io_stubs: Vec<IoStub> = Vec::new();
         let mut smc_stubs: Vec<SmcStub> = Vec::new();
 
@@ -353,15 +531,15 @@ impl IopJit {
                 let ds_phys = cur_phys + 4;
                 if ds_phys >= page_end {
                     if insn_count == 0 {
-                        let line_mask = 1u64 << (((phys_pc as usize) >> 6) & 63);
-                        self.dispatch[slot_idx] = DispatchEntry {
-                            pc: start_pc,
-                            page: page as u32,
-                            code: self.exit_interp_trampoline,
-                        };
-                        self.code_page_bitmap[page >> 6] |= 1u64 << (page & 63);
-                        self.code_line_bitmap[page] |= line_mask;
-                        self.page_slots[page].push((slot_idx as u32, line_mask));
+                        self.register_block_span(
+                            ram,
+                            page,
+                            slot_idx,
+                            start_pc,
+                            start_off,
+                            start_off + 1,
+                            self.exit_interp_trampoline,
+                        );
                         return self.exit_interp_trampoline;
                     }
                     // Stop cleanly before the page-straddling branch.
@@ -392,6 +570,7 @@ impl IopJit {
                     pending_load,
                     lbl_loop_top,
                     &mut cold_stubs,
+                    &mut cop0_exit_stubs,
                     &mut io_stubs,
                     &mut smc_stubs,
                 );
@@ -439,6 +618,7 @@ impl IopJit {
                 false,
                 pending_load,
                 &mut cold_stubs,
+                &mut cop0_exit_stubs,
                 &mut io_stubs,
                 &mut smc_stubs,
             );
@@ -466,7 +646,7 @@ impl IopJit {
         }
 
         // Emit out-of-line cold stubs.
-        emit_cold_stubs(&mut self.asm, &cold_stubs, &io_stubs, &smc_stubs);
+        emit_cold_stubs(&mut self.asm, &cold_stubs, &cop0_exit_stubs, &io_stubs, &smc_stubs);
 
         let bytes = self.asm.finish();
         self.code.align(16);
@@ -475,16 +655,9 @@ impl IopJit {
             return self.exit_interp_trampoline;
         };
 
-        let start_line = ((phys_pc as usize) >> 6) & 63;
-        let end_line = (((cur_phys.saturating_sub(1).max(phys_pc)) as usize) >> 6) & 63;
-        let mut line_mask = 0u64;
-        for l in start_line..=end_line {
-            line_mask |= 1u64 << l;
-        }
-        self.dispatch[slot_idx] = DispatchEntry { pc: start_pc, page: page as u32, code: code_ptr };
-        self.code_page_bitmap[page >> 6] |= 1u64 << (page & 63);
-        self.code_line_bitmap[page] |= line_mask;
-        self.page_slots[page].push((slot_idx as u32, line_mask));
+        let end_off = (((cur_phys as usize) - (page << 12)) >> 2) as u16;
+        debug_assert!(start_off < end_off && usize::from(end_off) <= WORDS_PER_PAGE);
+        self.register_block_span(ram, page, slot_idx, start_pc, start_off, end_off, code_ptr);
         self.stats.blocks_compiled += 1;
         code_ptr
     }
@@ -494,7 +667,7 @@ impl IopCpuRunner for IopJit {
     fn run_until<B: IopJitBus>(&mut self, cpu: &mut Cpu, bus: &mut B, target_cycle: u64) {
         // Sync externally modified IOP RAM pages (DMA, EE writes, reset, savestate load).
         let dirty = bus.take_dirty_ram_pages();
-        if dirty != [0; CODE_BITMAP_WORDS] && self.invalidate_dirty_pages(dirty) {
+        if dirty != [0; CODE_BITMAP_WORDS] && self.invalidate_dirty_pages(dirty, bus.ram_mut()) {
             cpu.icache.reset();
         }
 
@@ -522,7 +695,9 @@ impl IopCpuRunner for IopJit {
                 cpu.step(bus);
                 self.stats.interp_steps += 1;
                 let dirty = bus.take_dirty_ram_pages();
-                if dirty != [0; CODE_BITMAP_WORDS] && self.invalidate_dirty_pages(dirty) {
+                if dirty != [0; CODE_BITMAP_WORDS]
+                    && self.invalidate_dirty_pages(dirty, bus.ram_mut())
+                {
                     cpu.icache.reset();
                 }
                 limit = target_cycle.min(bus.next_event());
@@ -537,7 +712,9 @@ impl IopCpuRunner for IopJit {
                 cpu.step(bus);
                 self.stats.interp_steps += 1;
                 let dirty = bus.take_dirty_ram_pages();
-                if dirty != [0; CODE_BITMAP_WORDS] && self.invalidate_dirty_pages(dirty) {
+                if dirty != [0; CODE_BITMAP_WORDS]
+                    && self.invalidate_dirty_pages(dirty, bus.ram_mut())
+                {
                     cpu.icache.reset();
                 }
                 limit = target_cycle.min(bus.next_event());
@@ -556,6 +733,8 @@ impl IopCpuRunner for IopJit {
                 write_helper: jit_iop_write_helper::<B> as *const () as *const u8,
                 div_helper: jit_iop_div_helper as *const () as *const u8,
                 code_line_bitmap_ptr: self.code_line_bitmap.as_ptr(),
+                code_word_bitmap_ptr: self.code_word_bitmap.as_ptr(),
+                code_word_snapshot_ptr: self.code_word_snapshot.as_ptr(),
                 cycles: cpu.cycles,
                 limit,
                 target_cycle,
@@ -608,7 +787,7 @@ impl IopCpuRunner for IopJit {
 
             // Sync any DMA dirty pages recorded inside MMIO helpers.
             if ctx.dma_dirty_pages != [0; CODE_BITMAP_WORDS]
-                && self.invalidate_dirty_pages(ctx.dma_dirty_pages)
+                && self.invalidate_dirty_pages(ctx.dma_dirty_pages, bus.ram_mut())
             {
                 cpu.icache.reset();
             }
@@ -623,7 +802,7 @@ impl IopCpuRunner for IopJit {
                 }
                 EXIT_SMC if ctx.smc_phys != u32::MAX => {
                     self.stats.smc_hits += 1;
-                    if self.invalidate_line(ctx.smc_phys) {
+                    if self.invalidate_word(ctx.smc_phys) {
                         cpu.icache.reset();
                     }
                 }
@@ -631,7 +810,8 @@ impl IopCpuRunner for IopJit {
             }
 
             let dirty = bus.take_dirty_ram_pages();
-            if dirty != [0; CODE_BITMAP_WORDS] && self.invalidate_dirty_pages(dirty) {
+            if dirty != [0; CODE_BITMAP_WORDS] && self.invalidate_dirty_pages(dirty, bus.ram_mut())
+            {
                 cpu.icache.reset();
             }
             limit = target_cycle.min(bus.next_event());
@@ -721,6 +901,28 @@ const fn is_mfhi_mflo(w: u32) -> bool {
     op_field(w) == 0x00 && matches!(funct_field(w), 0x10 | 0x12)
 }
 
+/// Returns `Some(Some(field_off))` for implemented readable COP0 registers,
+/// `Some(None)` for upper registers `16..=31` (read as 0), or `None` for
+/// unimplemented registers (`0, 1, 2, 4, 10`) that trap with Reserved Instruction.
+#[inline]
+const fn cop0_read_offset(rd: usize) -> Option<Option<i32>> {
+    match rd {
+        3 => Some(Some(OFF_COP0_BPC)),
+        5 => Some(Some(OFF_COP0_BDA)),
+        6 => Some(Some(OFF_COP0_TAR)),
+        7 => Some(Some(OFF_COP0_DCIC)),
+        8 => Some(Some(OFF_COP0_BADVADDR)),
+        9 => Some(Some(OFF_COP0_BDAM)),
+        11 => Some(Some(OFF_COP0_BPCM)),
+        12 => Some(Some(OFF_COP0_SR)),
+        13 => Some(Some(OFF_COP0_CAUSE)),
+        14 => Some(Some(OFF_COP0_EPC)),
+        15 => Some(Some(OFF_COP0_PRID)),
+        16..=31 => Some(None),
+        _ => None,
+    }
+}
+
 #[inline]
 const fn can_inline_non_branch(w: u32) -> bool {
     match op_field(w) {
@@ -752,6 +954,13 @@ const fn can_inline_non_branch(w: u32) -> bool {
         ),
         // ADDI, ADDIU, SLTI, SLTIU, ANDI, ORI, XORI, LUI
         0x08..=0x0F => true,
+        // COP0: MFC0 (valid readable rd), MTC0 SR (rd == 12), and RFE.
+        0x10 => match rs_field(w) {
+            0x00 => cop0_read_offset(rd_field(w)).is_some(),
+            0x04 => rd_field(w) == 12,
+            0x10..=0x1F => (w & 0x3F) == 0x10,
+            _ => false,
+        },
         // LB, LH, LW, LBU, LHU
         0x20 | 0x21 | 0x23 | 0x24 | 0x25 => true,
         // SB, SH, SW
@@ -919,6 +1128,7 @@ fn emit_inline_insn(
     in_delay_slot: bool,
     pending_load: Option<u8>,
     cold_stubs: &mut Vec<ColdStub>,
+    cop0_exit_stubs: &mut Vec<Cop0ExitStub>,
     io_stubs: &mut Vec<IoStub>,
     smc_stubs: &mut Vec<SmcStub>,
 ) -> Option<u8> {
@@ -1188,6 +1398,67 @@ fn emit_inline_insn(
             commit_pending_load(a, pending_load, rt);
             None
         }
+        0x10 => match rs {
+            0x00 => {
+                // MFC0 rt, rd (1-instruction load-delay slot in kernel mode).
+                let field_off = cop0_read_offset(rd).expect("checked readable COP0 reg");
+                if rt != 0 {
+                    if let Some(off) = field_off {
+                        a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_COP0_PTR);
+                        a.mov_rm32(Reg::Rax, Reg::Rcx, off);
+                    } else {
+                        a.xor_rr32(Reg::Rax, Reg::Rax);
+                    }
+                }
+                commit_pending_load(a, pending_load, rt);
+                if rt != 0 {
+                    a.mov_mr32(Reg::Rbp, OFF_LOAD_DELAY_VAL, Reg::Rax);
+                    Some(rt as u8)
+                } else {
+                    None
+                }
+            }
+            0x04 => {
+                // MTC0 rt, $12 (SR): mask with SR_WRITE_MASK, store to cop0.sr, and exit
+                // cleanly only if KUc, IsC, or an already-pending interrupt becomes ready.
+                debug_assert_eq!(rd, 12);
+                load_gpr(a, Reg::Rax, rt);
+                a.and_ri32(Reg::Rax, SR_WRITE_MASK);
+                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_COP0_PTR);
+                a.mov_mr32(Reg::Rcx, OFF_COP0_SR, Reg::Rax);
+                commit_pending_load(a, pending_load, 0);
+                emit_cop0_sr_exit_check(
+                    a,
+                    after_pc,
+                    cycles_delta + insn_cost,
+                    in_delay_slot,
+                    cop0_exit_stubs,
+                );
+                None
+            }
+            0x10..=0x1F => {
+                // RFE: shift SR[5:2] right by 2 into SR[3:0], keeping upper bits unchanged.
+                debug_assert_eq!(w & 0x3F, 0x10);
+                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_COP0_PTR);
+                a.mov_rm32(Reg::Rax, Reg::Rcx, OFF_COP0_SR);
+                a.mov_rr32(Reg::Rdx, Reg::Rax);
+                a.and_ri32(Reg::Rax, !0x0F);
+                a.shr_ri32(Reg::Rdx, 2);
+                a.and_ri32(Reg::Rdx, 0x0F);
+                a.or_rr32(Reg::Rax, Reg::Rdx);
+                a.mov_mr32(Reg::Rcx, OFF_COP0_SR, Reg::Rax);
+                commit_pending_load(a, pending_load, 0);
+                emit_cop0_sr_exit_check(
+                    a,
+                    after_pc,
+                    cycles_delta + insn_cost,
+                    in_delay_slot,
+                    cop0_exit_stubs,
+                );
+                None
+            }
+            _ => unreachable!("non-inlineable COP0 op"),
+        },
         0x20 | 0x21 | 0x23 | 0x24 | 0x25 => {
             // LB(20), LH(21), LW(23), LBU(24), LHU(25)
             let (kind, align_mask) = match op {
@@ -1314,6 +1585,7 @@ fn emit_inline_insn(
 
             smc_stubs.push(SmcStub {
                 label: lbl_smc,
+                resume: lbl_resume,
                 after_pc,
                 cycles_delta: cycles_delta + insn_cost,
                 in_delay_slot,
@@ -1339,6 +1611,29 @@ fn emit_inline_insn(
     }
 }
 
+/// Emits the post-`MTC0 SR` / `RFE` status check (expects `EAX = new_sr`, `RCX = cop0_ptr`).
+/// Exits JIT cleanly if `KUc` or `IsC` became set, or if `cop0.interrupt_ready()` is now true.
+fn emit_cop0_sr_exit_check(
+    a: &mut Asm,
+    after_pc: u32,
+    cycles_delta: i32,
+    in_delay_slot: bool,
+    cop0_exit_stubs: &mut Vec<Cop0ExitStub>,
+) {
+    let lbl_exit = a.new_label();
+    let lbl_continue = a.new_label();
+    a.test_ri32(Reg::Rax, SR_KUC | SR_ISC);
+    a.jcc(Cc::Ne, lbl_exit);
+    a.test_ri32(Reg::Rax, SR_IEC);
+    a.jcc(Cc::E, lbl_continue);
+    a.mov_rm32(Reg::Rdx, Reg::Rcx, OFF_COP0_CAUSE);
+    a.and_rr32(Reg::Rax, Reg::Rdx);
+    a.test_ri32(Reg::Rax, 0xFF00);
+    a.jcc(Cc::Ne, lbl_exit);
+    a.bind(lbl_continue);
+    cop0_exit_stubs.push(Cop0ExitStub { label: lbl_exit, after_pc, cycles_delta, in_delay_slot });
+}
+
 /// Emits a branch/jump instruction plus its delay slot (and tail dispatch).
 #[allow(clippy::too_many_arguments)]
 fn emit_branch_and_delay(
@@ -1353,6 +1648,7 @@ fn emit_branch_and_delay(
     pending_load: Option<u8>,
     lbl_loop_top: Label,
     cold_stubs: &mut Vec<ColdStub>,
+    cop0_exit_stubs: &mut Vec<Cop0ExitStub>,
     io_stubs: &mut Vec<IoStub>,
     smc_stubs: &mut Vec<SmcStub>,
 ) {
@@ -1446,6 +1742,7 @@ fn emit_branch_and_delay(
             true,
             None,
             cold_stubs,
+            cop0_exit_stubs,
             io_stubs,
             smc_stubs,
         );
@@ -1522,21 +1819,14 @@ fn emit_branch_tail(
 fn emit_cold_stubs(
     a: &mut Asm,
     cold_stubs: &[ColdStub],
+    cop0_exit_stubs: &[Cop0ExitStub],
     io_stubs: &[IoStub],
     smc_stubs: &[SmcStub],
 ) {
     for stub in cold_stubs {
         a.bind(stub.label);
         if stub.cycles_delta != 0 {
-            let lbl_ff_poll = a.new_label();
-            let lbl_after_cyc = a.new_label();
-            a.cmp_ri32(Reg::Rax, 4);
-            a.jcc(Cc::E, lbl_ff_poll);
             a.add_ri64(Reg::R13, stub.cycles_delta);
-            a.jmp(lbl_after_cyc);
-            a.bind(lbl_ff_poll);
-            a.mov_rr64(Reg::R13, Reg::R14);
-            a.bind(lbl_after_cyc);
         }
         a.mov_mi32(Reg::Rbp, OFF_PC, stub.pc);
         if stub.use_br_target {
@@ -1554,24 +1844,43 @@ fn emit_cold_stubs(
         a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
     }
 
-    for stub in smc_stubs {
-        // Direct RAM store wrote to a compiled code page; store already happened,
-        // so commit any pending load from the previous instruction and exit cleanly.
+    for stub in cop0_exit_stubs {
         a.bind(stub.label);
+        a.add_ri64(Reg::R13, stub.cycles_delta);
+        if stub.in_delay_slot {
+            a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
+            a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rax);
+            a.add_ri32(Reg::Rax, 4);
+            a.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rax);
+        } else {
+            a.mov_mi32(Reg::Rbp, OFF_PC, stub.after_pc);
+            a.mov_mi32(Reg::Rbp, OFF_NEXT_PC, stub.after_pc.wrapping_add(4));
+        }
+        a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+        a.mov_mi8(Reg::Rbp, OFF_BRANCH_TAKEN, 0);
+        a.mov_mi8(Reg::Rbp, OFF_LOAD_DELAY_REG, 0);
+        a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+        a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+    }
+
+    for stub in smc_stubs {
+        a.bind(stub.label);
+        // Level-2 exact 4-byte word check: if the stored word is data sharing a
+        // 64-byte line with compiled code, resume immediately with zero exit or invalidation.
+        a.mov_rr32(Reg::Rcx, Reg::Rax);
+        a.shr_ri32(Reg::Rcx, 2);
+        a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_CODE_WORD_BITMAP_PTR);
+        a.bt_mr64(Reg::Rdx, 0, Reg::Rcx);
+        a.jcc(Cc::Ae, stub.resume);
+
+        // Actual compiled code word overwritten; store already happened, so commit
+        // any pending load from the previous instruction and exit for word invalidation.
         a.mov_mr32(Reg::Rbp, OFF_SMC_PHYS, Reg::Rax);
         if stub.prev_load_reg != 0 {
             a.mov_rm32(Reg::Rdx, Reg::Rbp, OFF_LOAD_DELAY_VAL);
             a.mov_mr32(Reg::Rbx, gpr_off(usize::from(stub.prev_load_reg)), Reg::Rdx);
         }
-        let lbl_ff_poll = a.new_label();
-        let lbl_after_cyc = a.new_label();
-        a.cmp_ri32(Reg::Rax, 4);
-        a.jcc(Cc::E, lbl_ff_poll);
         a.add_ri64(Reg::R13, stub.cycles_delta);
-        a.jmp(lbl_after_cyc);
-        a.bind(lbl_ff_poll);
-        a.mov_rr64(Reg::R13, Reg::R14);
-        a.bind(lbl_after_cyc);
         if stub.in_delay_slot {
             a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
             a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rax);
@@ -1683,10 +1992,48 @@ fn emit_cold_stubs(
     }
 }
 
+/// Returns `true` if any compiled code word on a dirty 4 KiB page actually changed in RAM.
+#[inline]
+unsafe fn dma_dirty_hits_compiled_words(
+    ctx: &IopJitContext,
+    dirty: [u64; CODE_BITMAP_WORDS],
+) -> bool {
+    for (word_idx, &dirty_word) in dirty.iter().enumerate() {
+        let mut overlap = dirty_word & ctx.code_page_bitmap[word_idx];
+        while overlap != 0 {
+            let bit = overlap.trailing_zeros() as usize;
+            overlap &= overlap - 1;
+            let page = (word_idx << 6) | bit;
+            let wb_base = page * 16;
+            let page_word_base = page * WORDS_PER_PAGE;
+            for chunk in 0..16 {
+                // SAFETY: `code_word_bitmap_ptr` has `WORD_BITMAP_WORDS` (`512 * 16`) entries.
+                let mut bits = unsafe { *ctx.code_word_bitmap_ptr.add(wb_base + chunk) };
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let w = page_word_base + ((chunk << 6) | b);
+                    // SAFETY: `ram_ptr` points to 2 MiB IOP RAM and `w < RAM_WORDS`.
+                    let cur = unsafe {
+                        let p = ctx.ram_ptr.add(w << 2);
+                        u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
+                    };
+                    // SAFETY: `code_word_snapshot_ptr` has `RAM_WORDS` entries.
+                    let snap = unsafe { *ctx.code_word_snapshot_ptr.add(w) };
+                    if cur != snap {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Zero-exit IOP read helper for KSEG1 RAM, BIOS ROM, and MMIO.
 ///
 /// Returns `0` to stay inside the compiled block, `1` if an IRQ became ready,
-/// `2` if DMA triggered by `bus.set_cycle` wrote to a compiled code page, or
+/// `2` if DMA triggered by `bus.set_cycle` modified a compiled code word, or
 /// `3` for KSEG2 internal CPU registers (re-executed in interpreter).
 unsafe extern "C" fn jit_iop_read_helper<B: IopJitBus>(
     ctx_ptr: *mut IopJitContext,
@@ -1718,14 +2065,11 @@ unsafe extern "C" fn jit_iop_read_helper<B: IopJitBus>(
         ctx.limit = ctx.target_cycle.min(bus.next_event());
         let dirty = bus.take_dirty_ram_pages();
         if dirty != [0; CODE_BITMAP_WORDS] {
-            let mut hit_code = false;
-            for i in 0..CODE_BITMAP_WORDS {
-                ctx.dma_dirty_pages[i] |= dirty[i];
-                if (dirty[i] & ctx.code_page_bitmap[i]) != 0 {
-                    hit_code = true;
+            // SAFETY: `ctx` bitmap/RAM/snapshot pointers are valid for the duration of `run_until`.
+            if unsafe { dma_dirty_hits_compiled_words(ctx, dirty) } {
+                for (dst, src) in ctx.dma_dirty_pages.iter_mut().zip(dirty) {
+                    *dst |= src;
                 }
-            }
-            if hit_code {
                 ctx.smc_phys = u32::MAX;
                 return 2;
             }
@@ -1836,22 +2180,24 @@ unsafe extern "C" fn jit_iop_write_helper<B: IopJitBus>(
         // SAFETY: `ctx.code_line_bitmap_ptr` points to `IopJit::code_line_bitmap` (`[u64; 512]`).
         let line_word = unsafe { *ctx.code_line_bitmap_ptr.add(page) };
         if (line_word & line_bit) != 0 {
-            ctx.smc_phys = phys;
-            return 2;
+            let w = p >> 2;
+            // SAFETY: `ctx.code_word_bitmap_ptr` points to `IopJit::code_word_bitmap` (`WORD_BITMAP_WORDS`).
+            let word_bits = unsafe { *ctx.code_word_bitmap_ptr.add(w >> 6) };
+            if (word_bits & (1u64 << (w & 63))) != 0 {
+                ctx.smc_phys = phys;
+                return 2;
+            }
         }
     }
     if is_mmio {
         ctx.limit = ctx.target_cycle.min(bus.next_event());
         let dirty = bus.take_dirty_ram_pages();
         if dirty != [0; CODE_BITMAP_WORDS] {
-            let mut hit_code = false;
-            for i in 0..CODE_BITMAP_WORDS {
-                ctx.dma_dirty_pages[i] |= dirty[i];
-                if (dirty[i] & ctx.code_page_bitmap[i]) != 0 {
-                    hit_code = true;
+            // SAFETY: `ctx` bitmap/RAM/snapshot pointers are valid for the duration of `run_until`.
+            if unsafe { dma_dirty_hits_compiled_words(ctx, dirty) } {
+                for (dst, src) in ctx.dma_dirty_pages.iter_mut().zip(dirty) {
+                    *dst |= src;
                 }
-            }
-            if hit_code {
                 ctx.smc_phys = u32::MAX;
                 return 2;
             }
@@ -2101,5 +2447,339 @@ mod tests {
 
         assert_eq!(cpu.regs[2], 42, "SMC must recompile overwritten block");
         assert!(jit.stats().smc_hits >= 1);
+    }
+
+    #[test]
+    fn same_page_and_same_64b_line_data_writes_cause_zero_smc_invalidations() {
+        // Code occupies 0x1000..0x102C (11 words, lines 0..=1 of page 1).
+        // Data sits at 0x1030..0x103C (SAME 64-byte line 0 as 0x1000..0x102C!)
+        // and 0x1800 (SAME 4 KiB page 1).
+        let prog: &[u32] = &[
+            0x2401_0020, // 0x1000: addiu $1, $0, 32 (loop counter)
+            0x3C03_A000, // 0x1004: lui   $3, 0xA000 (KSEG1 base)
+            // loop (0x1008):
+            0xAC01_1030, // 0x1008: sw    $1, 0x1030($0)  (same 64B line, KUSEG)
+            0xA401_1034, // 0x100C: sh    $1, 0x1034($0)  (same 64B line, half)
+            0xA001_1036, // 0x1010: sb    $1, 0x1036($0)  (same 64B line, byte)
+            0xAC61_1038, // 0x1014: sw    $1, 0x1038($3)  (same 64B line, KSEG1 helper)
+            0xAC01_1800, // 0x1018: sw    $1, 0x1800($0)  (same 4 KiB page)
+            0x2421_FFFF, // 0x101C: addiu $1, $1, -1
+            0x1420_FFF9, // 0x1020: bne   $1, $0, -7 (back to 0x1008)
+            0x0000_0000, // 0x1024: nop
+            // done (0x1028): spin
+            0x1000_FFFF, // 0x1028: beq   $0, $0, -1
+            0x0000_0000, // 0x102C: nop
+        ];
+
+        let mut bus_interp = TestBus::new();
+        let mut bus_jit = TestBus::new();
+        for (i, &w) in prog.iter().enumerate() {
+            let addr = 0x1000 + (i as u32) * 4;
+            bus_interp.write_word(addr, w);
+            bus_jit.write_word(addr, w);
+        }
+
+        let mut cpu_interp = Cpu::new();
+        let mut cpu_jit = Cpu::new();
+        cpu_interp.set_pc(0x1000);
+        cpu_jit.set_pc(0x1000);
+
+        let mut jit = IopJit::new().expect("IopJit::new");
+        cpu_interp.run_until(&mut bus_interp, 2000);
+        jit.run_until(&mut cpu_jit, &mut bus_jit, 2000);
+
+        assert_eq!(cpu_jit.regs, cpu_interp.regs);
+        assert_eq!(bus_jit.ram[0x1030..0x103C], bus_interp.ram[0x1030..0x103C]);
+        assert_eq!(bus_jit.ram[0x1800..0x1804], bus_interp.ram[0x1800..0x1804]);
+        assert_eq!(
+            jit.stats().smc_hits,
+            0,
+            "data writes sharing a 64B line or 4 KiB page with code must not trap SMC"
+        );
+        assert_eq!(
+            jit.stats().page_invalidations,
+            0,
+            "data writes sharing a 64B line or 4 KiB page with code must not invalidate blocks"
+        );
+    }
+
+    #[test]
+    fn dma_dirty_page_ignores_same_page_data_and_invalidates_only_modified_block() {
+        let mut bus = TestBus::new();
+        // Block A at 0x1000: addiu $2, $0, 1; j 0x1100; nop
+        bus.write_word(0x1000, 0x2402_0001);
+        bus.write_word(0x1004, 0x0800_0440); // j 0x1100
+        bus.write_word(0x1008, 0x0000_0000);
+        // Block B on SAME 4 KiB page at 0x1100: addiu $3, $3, 1; beq $0, $0, -1; nop
+        bus.write_word(0x1100, 0x2463_0001);
+        bus.write_word(0x1104, 0x1000_FFFF);
+        bus.write_word(0x1108, 0x0000_0000);
+
+        let mut cpu = Cpu::new();
+        cpu.set_pc(0x1000);
+        let mut jit = IopJit::new().expect("IopJit::new");
+        jit.run_until(&mut cpu, &mut bus, 30);
+        assert_eq!(cpu.regs[2], 1);
+        assert_eq!(cpu.regs[3], 1);
+        // Block A at 0x1000, Block B at 0x1100, and the self-spin at 0x1104.
+        let blocks_after_initial = jit.stats().blocks_compiled;
+        assert_eq!(blocks_after_initial, 3);
+
+        // Simulate DMA writing data to 0x1010 (same 64B line as Block A!) and 0x1800 (same page 1).
+        bus.write_word(0x1010, 0xCAFE_BABE);
+        bus.write_word(0x1800, 0xDEAD_BEEF);
+        bus.dirty[0] |= 1u64 << 1; // page 1 dirty
+
+        cpu.set_pc(0x1000);
+        jit.run_until(&mut cpu, &mut bus, 60);
+        assert_eq!(cpu.regs[2], 1);
+        assert_eq!(cpu.regs[3], 2);
+        assert_eq!(
+            jit.stats().page_invalidations,
+            0,
+            "DMA data writes on a code page must cause zero invalidations"
+        );
+        assert_eq!(
+            jit.stats().blocks_compiled,
+            blocks_after_initial,
+            "untouched blocks must not be recompiled"
+        );
+
+        // Now simulate DMA modifying Block A's first word at 0x1000; Block B at 0x1100 stays intact.
+        bus.write_word(0x1000, 0x2402_0077); // addiu $2, $0, 0x77
+        bus.dirty[0] |= 1u64 << 1;
+
+        cpu.set_pc(0x1000);
+        jit.run_until(&mut cpu, &mut bus, 90);
+        assert_eq!(cpu.regs[2], 0x77, "modified Block A must be invalidated and recompiled");
+        assert_eq!(cpu.regs[3], 3);
+        assert_eq!(jit.stats().page_invalidations, 1);
+        assert_eq!(
+            jit.stats().blocks_compiled,
+            blocks_after_initial + 1,
+            "only modified Block A should recompile, keeping untouched Block B compiled"
+        );
+    }
+
+    #[test]
+    fn cop0_mfc0_mtc0_sr_and_rfe_match_r3000_interpreter_in_lockstep() {
+        // Test:
+        // 1. MFC0 load-delay hazard + load-delay cancellation + upper-reg zero read
+        // 2. LOADCORE-style ori+mtc0 / andi+mtc0 SR toggle loop with ZERO interp_steps
+        // 3. MTC0 masking unwritable SR bits
+        // 4. MTC0 enabling IEc in a JR $ra delay slot while IRQ is pending -> exact IRQ trap
+        // 5. RFE in JR $k0 delay slot inside RAM exception vector 0x8000_0080
+        let prog: &[u32] = &[
+            // 0x1000: MFC0 load-delay hazard on SR ($12)
+            0x2402_0055, // addiu $2, $0, 0x55 (old $2)
+            0x4002_6000, // mfc0  $2, $12 (SR)
+            0x0040_1821, // addu  $3, $2, $0 (MUST see old $2 = 0x55)
+            0x0040_2021, // addu  $4, $2, $0 (MUST see new $2 = SR)
+            // MFC0 load-delay cancel + PRId ($15) + upper reg ($20 -> 0)
+            0x2405_0011, // addiu $5, $0, 0x11
+            0xAC05_2000, // sw    $5, 0x2000($0)
+            0x8C06_2000, // lw    $6, 0x2000($0)
+            0x4006_7800, // mfc0  $6, $15 (PRId, cancels LW $6)
+            0x4007_A000, // mfc0  $7, $20 (reads 0)
+            0x0000_0000, // nop
+            // LOADCORE-style SR IEc toggle loop (8 iterations, no IRQ pending)
+            0x2408_0008, // addiu $8, $0, 8
+            // loop (0x102C):
+            0x4009_6000, // mfc0  $9, $12
+            0x0000_0000, // nop
+            0x352A_0001, // ori   $10, $9, 1 (set IEc)
+            0x408A_6000, // mtc0  $10, $12
+            0x314A_FFFE, // andi  $10, $10, 0xFFFE (clear IEc)
+            0x408A_6000, // mtc0  $10, $12
+            0x2508_FFFF, // addiu $8, $8, -1
+            0x1500_FFF8, // bne   $8, $0, -8 (back to 0x102C)
+            0x0000_0000, // nop
+            // Masking unwritable SR bits (BEV=0, IM2=1, IEc=0; bits outside SR_WRITE_MASK cleared)
+            0x3C0B_0FFF, // lui   $11, 0x0FFF (sets bit 27..16, incl unwritable bits 27..24, clear IsC=bit16 below)
+            0x356B_04C0, // ori   $11, $11, 0x04C0 (IM2 + unwritable bits 7..6)
+            0x3C0C_FFFE, // lui   $12, 0xFFFE (clear IsC=bit16)
+            0x358C_FFFF, // ori   $12, $12, 0xFFFF
+            0x016C_5824, // and   $11, $11, $12
+            0x408B_6000, // mtc0  $11, $12
+            0x400D_6000, // mfc0  $13, $12
+            0x0000_0000, // nop
+            // Done phase 1: spin at 0x1070
+            0x1000_FFFF, // beq   $0, $0, -1
+            0x0000_0000, // nop
+        ];
+
+        let mut bus_interp = TestBus::new();
+        let mut bus_jit = TestBus::new();
+        for (i, &w) in prog.iter().enumerate() {
+            let addr = 0x1000 + (i as u32) * 4;
+            bus_interp.write_word(addr, w);
+            bus_jit.write_word(addr, w);
+        }
+
+        let mut cpu_interp = Cpu::new();
+        let mut cpu_jit = Cpu::new();
+        cpu_interp.set_pc(0x8000_1000);
+        cpu_jit.set_pc(0x8000_1000);
+        // Clear BEV so later IRQ uses RAM vector 0x8000_0080.
+        cpu_interp.cop0.sr = 0x0000_0400; // IM2 set, IEc=0, BEV=0
+        cpu_jit.cop0.sr = 0x0000_0400;
+
+        let mut jit = IopJit::new().expect("IopJit::new");
+        cpu_interp.run_until(&mut bus_interp, 400);
+        jit.run_until(&mut cpu_jit, &mut bus_jit, 400);
+
+        assert_eq!(cpu_jit.regs, cpu_interp.regs, "COP0 phase 1 GPR mismatch");
+        assert_eq!(cpu_jit.cop0.sr, cpu_interp.cop0.sr, "COP0 phase 1 SR mismatch");
+        assert_eq!(cpu_jit.regs[3], 0x55, "MFC0 load-delay hazard must see old $2");
+        assert_eq!(cpu_jit.regs[4], 0x0400, "instruction after MFC0 delay must see SR");
+        assert_eq!(cpu_jit.regs[6], cpu_interp.cop0.prid, "MFC0 must cancel prior LW to same reg");
+        assert_eq!(cpu_jit.regs[7], 0, "MFC0 upper reg 20 must read 0");
+        assert_eq!(
+            jit.stats().interp_steps,
+            0,
+            "MFC0/MTC0 SR toggles with no IRQ/KUc/IsC must execute 100% inline"
+        );
+
+        // Phase 2: CpuResumeIntr pattern (`jr $ra; mtc0 $a0, $12`) with pending IRQ + `jr $k0; rfe`
+        // Exception handler at 0x8000_0080:
+        //   0x0080: addiu $20, $20, 1    (count interrupts)
+        //   0x0084: mfc0  $26, $14       ($k0 = EPC)
+        //   0x0088: sw    $0, 0x1070($21) (not needed, clear IRQ via IM2 mask or leave IEp=0)
+        //   0x0088: addiu $26, $26, 4    (skip target insn? no, clear IM2 so RFE won't re-enter)
+        // Let's keep it exact: handler increments $20, reads EPC into $26, clears IM2 in SR via
+        // mfc0+andi+mtc0, then `jr $26; rfe`!
+        let handler: &[u32] = &[
+            0x2694_0001, // 0x0080: addiu $20, $20, 1
+            0x401A_7000, // 0x0084: mfc0  $26, $14 (EPC)
+            0x401B_6000, // 0x0088: mfc0  $27, $12 (SR)
+            0x0000_0000, // 0x008C: nop
+            0x337B_FBFF, // 0x0090: andi  $27, $27, 0xFBFF (clear IM2 so RFE returns cleanly)
+            0x409B_6000, // 0x0094: mtc0  $27, $12
+            0x0340_0008, // 0x0098: jr    $26
+            0x4200_0010, // 0x009C: rfe   (in JR delay slot!)
+        ];
+        // Resume-intr test at 0x2000:
+        //   0x2000: lui   $31, 0x8000
+        //   0x2004: ori   $31, $31, 0x2020  ($ra = 0x8000_2020)
+        //   0x2008: addiu $4, $0, 0x0401    (IM2 | IEc)
+        //   0x200C: jr    $31
+        //   0x2010: mtc0  $4, $12           (enables IEc in delay slot -> IRQ fires at 0x8000_2020!)
+        //   0x2020: addiu $21, $0, 0x99     (executed after handler returns via RFE!)
+        //   0x2024: beq   $0, $0, -1
+        //   0x2028: nop
+        let resume_prog: &[u32] = &[
+            0x3C1F_8000, // 0x2000: lui   $31, 0x8000
+            0x37FF_2020, // 0x2004: ori   $31, $31, 0x2020
+            0x2404_0401, // 0x2008: addiu $4, $0, 0x0401
+            0x03E0_0008, // 0x200C: jr    $31
+            0x4084_6000, // 0x2010: mtc0  $4, $12
+        ];
+        for (i, &w) in handler.iter().enumerate() {
+            let addr = 0x0080 + (i as u32) * 4;
+            bus_interp.write_word(addr, w);
+            bus_jit.write_word(addr, w);
+        }
+        for (i, &w) in resume_prog.iter().enumerate() {
+            let addr = 0x2000 + (i as u32) * 4;
+            bus_interp.write_word(addr, w);
+            bus_jit.write_word(addr, w);
+        }
+        bus_interp.write_word(0x2020, 0x2415_0099);
+        bus_interp.write_word(0x2024, 0x1000_FFFF);
+        bus_interp.write_word(0x2028, 0x0000_0000);
+        bus_jit.write_word(0x2020, 0x2415_0099);
+        bus_jit.write_word(0x2024, 0x1000_FFFF);
+        bus_jit.write_word(0x2028, 0x0000_0000);
+
+        bus_interp.irq = true;
+        bus_jit.irq = true;
+        cpu_interp.cop0.sr = 0x0000_0400; // IM2, IEc=0, BEV=0
+        cpu_jit.cop0.sr = 0x0000_0400;
+        cpu_interp.set_pc(0x8000_2000);
+        cpu_jit.set_pc(0x8000_2000);
+        // Reset cycle counters to compare exact cycles too.
+        cpu_interp.cycles = 0;
+        cpu_jit.cycles = 0;
+
+        cpu_interp.run_until(&mut bus_interp, 200);
+        jit.run_until(&mut cpu_jit, &mut bus_jit, 200);
+
+        assert_eq!(cpu_jit.regs, cpu_interp.regs, "IRQ/RFE phase 2 GPR mismatch");
+        assert_eq!(cpu_jit.cop0.sr, cpu_interp.cop0.sr, "IRQ/RFE phase 2 SR mismatch");
+        assert_eq!(cpu_jit.cop0.epc, 0x8000_2020, "IRQ EPC must be exact JR target after MTC0");
+        assert_eq!(cpu_jit.cop0.epc, cpu_interp.cop0.epc);
+        assert_eq!(cpu_jit.regs[20], 1, "handler must fire exactly once");
+        assert_eq!(cpu_jit.regs[21], 0x99, "execution must resume at EPC after RFE");
+    }
+
+    #[test]
+    fn mtc0_setting_isc_or_kuc_exits_jit_cleanly_to_interpreter() {
+        // Test SR.IsC=1 (isolated cache write does not hit RAM!) and SR.KUc=1 (user-mode trap).
+        let prog: &[u32] = &[
+            0x3C02_0001, // 0x1000: lui   $2, 0x0001 (SR_ISC)
+            0x4082_6000, // 0x1004: mtc0  $2, $12    (isolate cache -> MUST exit JIT!)
+            0x2403_00AA, // 0x1008: addiu $3, $0, 0xAA
+            0xAC03_2000, // 0x100C: sw    $3, 0x2000($0) (isolated write: RAM must stay 0!)
+            0x4080_6000, // 0x1010: mtc0  $0, $12    (clear SR_ISC)
+            0x2404_00BB, // 0x1014: addiu $4, $0, 0xBB
+            0xAC04_2004, // 0x1018: sw    $4, 0x2004($0) (normal write: RAM gets 0xBB!)
+            0x1000_FFFF, // 0x101C: beq   $0, $0, -1
+            0x0000_0000, // 0x1020: nop
+        ];
+
+        let mut bus_interp = TestBus::new();
+        let mut bus_jit = TestBus::new();
+        for (i, &w) in prog.iter().enumerate() {
+            let addr = 0x1000 + (i as u32) * 4;
+            bus_interp.write_word(addr, w);
+            bus_jit.write_word(addr, w);
+        }
+
+        let mut cpu_interp = Cpu::new();
+        let mut cpu_jit = Cpu::new();
+        cpu_interp.set_pc(0x8000_1000);
+        cpu_jit.set_pc(0x8000_1000);
+
+        let mut jit = IopJit::new().expect("IopJit::new");
+        cpu_interp.run_until(&mut bus_interp, 200);
+        jit.run_until(&mut cpu_jit, &mut bus_jit, 200);
+
+        assert_eq!(cpu_jit.regs, cpu_interp.regs);
+        assert_eq!(cpu_jit.cop0.sr, cpu_interp.cop0.sr);
+        assert_eq!(bus_jit.read32(0x2000), 0, "store while SR.IsC == 1 must not write to Main RAM");
+        assert_eq!(bus_jit.read32(0x2000), bus_interp.read32(0x2000));
+        assert_eq!(bus_jit.read32(0x2004), 0xBB);
+
+        // Also verify SR.KUc == 1 exits JIT cleanly so user-mode fetch of 0x8000_xxxx traps AdEL.
+        let mut bus_u_interp = TestBus::new();
+        let mut bus_u_jit = TestBus::new();
+        // 0x8000_0080 exception handler: spin
+        for bus in [&mut bus_u_interp, &mut bus_u_jit] {
+            bus.write_word(0x0080, 0x1000_FFFF);
+            bus.write_word(0x0084, 0x0000_0000);
+            // 0x8000_1000: addiu $2, $0, 2 (SR_KUC); mtc0 $2, $12; nop (must AdEL at 0x8000_1008!)
+            bus.write_word(0x1000, 0x2402_0002);
+            bus.write_word(0x1004, 0x4082_6000);
+            bus.write_word(0x1008, 0x0000_0000);
+        }
+        let mut cpu_u_interp = Cpu::new();
+        let mut cpu_u_jit = Cpu::new();
+        cpu_u_interp.cop0.sr = 0; // BEV=0
+        cpu_u_jit.cop0.sr = 0;
+        cpu_u_interp.set_pc(0x8000_1000);
+        cpu_u_jit.set_pc(0x8000_1000);
+
+        let mut jit_u = IopJit::new().expect("IopJit::new");
+        cpu_u_interp.run_until(&mut bus_u_interp, 40);
+        jit_u.run_until(&mut cpu_u_jit, &mut bus_u_jit, 40);
+
+        assert_eq!(
+            cpu_u_jit.cop0.epc, 0x8000_1008,
+            "user-mode fetch at 0x8000_1008 must trap AdEL"
+        );
+        assert_eq!(cpu_u_jit.cop0.epc, cpu_u_interp.cop0.epc);
+        assert_eq!(cpu_u_jit.cop0.bad_vaddr, cpu_u_interp.cop0.bad_vaddr);
+        assert_eq!(cpu_u_jit.cop0.cause, cpu_u_interp.cop0.cause);
+        assert_eq!(cpu_u_jit.cop0.sr, cpu_u_interp.cop0.sr);
     }
 }

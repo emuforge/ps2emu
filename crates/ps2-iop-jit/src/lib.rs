@@ -2,9 +2,10 @@
 //! (MIPS R3000A).
 //!
 //! Compiles MIPS I basic blocks in 2 MiB IOP RAM directly into native x86_64
-//! machine code with exact MIPS I load-delay semantics, 4 KiB page-granular
-//! self-modifying code and DMA invalidation, zero-exit MMIO helpers, and direct
-//! block-to-block dispatch chaining.
+//! machine code with exact MIPS I load-delay semantics, 2-level (64-byte line +
+//! 4-byte word) self-modifying code and word-verified DMA invalidation, inline
+//! COP0 `MFC0`/`MTC0 SR`/`RFE`, zero-exit MMIO helpers, and direct block-to-block
+//! dispatch chaining.
 //!
 //! On non-x86_64/non-Unix targets, [`IopJit`] transparently falls back to
 //! [`forge_r3000::Cpu::run_until`].
