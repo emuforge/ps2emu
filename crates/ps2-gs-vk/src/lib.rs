@@ -899,6 +899,30 @@ impl VulkanGsBackend {
         None
     }
 
+    /// Returns a dirty GPU color RT directly aliased to `zb_key` (same base page,
+    /// same block stride, and matching 16-bit or 32-bit element width), used for
+    /// hardware color-rendered depth/stencil effects such as `Ct16S -> Z16S`.
+    #[inline]
+    fn find_color_aliased_depth_rt(&self, zb_key: ZbKey, zpsm: Psm) -> Option<(RtKey, Psm, u32)> {
+        let rk = RtKey { fbp_pages: zb_key.zbp_pages, fbw_blocks: zb_key.fbw_blocks };
+        let z_is_16 = matches!(zpsm, Psm::Z16 | Psm::Z16S);
+        let psm_matches = |c_psm: Psm| matches!(c_psm, Psm::Ct16 | Psm::Ct16S) == z_is_16;
+        if let Some(&(psm, used_h)) = self.pending_dirty_rts.get(&rk)
+            && psm_matches(psm)
+        {
+            let eff_h = if used_h > 0 { used_h } else { RT_HEIGHT_1X };
+            return Some((rk, psm, eff_h));
+        }
+        if let Some(rt) = self.color_rts.get(&rk)
+            && rt.dirty_in_vram
+            && psm_matches(rt.psm)
+        {
+            let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
+            return Some((rk, rt.psm, eff_h));
+        }
+        None
+    }
+
     /// Returns a compatible active GPU color RT that `tex0` can sample directly
     /// at full `render_scale`x resolution instead of downsampling to 1x VRAM.
     #[inline]
@@ -1969,7 +1993,7 @@ impl GsBackend for VulkanGsBackend {
         if test.zte
             && ztst != 1
             && let Some((alias_rk, alias_psm, alias_h)) =
-                self.find_overlapping_dirty_rt(zbp_pages * 32, None)
+                self.find_color_aliased_depth_rt(zb_key, zpsm)
         {
             self.close_open_draw_runs();
             self.frame_cmds.push(FrameCmd::SyncRtToVram {
@@ -3321,5 +3345,80 @@ mod tests {
         assert!(p_2x.new_buffers[0].size >= 1280 * 896 * 4);
 
         vk.disable_sharing();
+    }
+
+    #[test]
+    fn vulkan_depth_alias_ignores_overscissored_adjacent_color_rt_and_syncs_exact_alias() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let backend =
+            VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+
+        // Case 1: Color RT at FBP=0x8C (140, Ct32, FBW=10) with scissor sy1=511 (160 pages ->
+        // 140..300) adjacent to ZBP=0x118 (280, Z16S, FBW=10). Drawing with Z-test enabled
+        // must NOT falsely alias FBP=0x8C to ZBP=0x118 or schedule SyncVramToDepth.
+        gs.write_reg(reg::FRAME_1, 0x8Cu64 | (10u64 << 16), 0);
+        gs.write_reg(reg::ZBUF_1, 0x118u64 | (0xAu64 << 24), 0); // ZBP=0x118, Z16S
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (511u64 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (2u64 << 17), 0); // ZTE=1, GEQUAL
+        gs.write_reg(reg::PRIM, 6, 0); // Sprite
+        gs.write_reg(reg::RGBAQ, 0x8020_4080, 0);
+        gs.write_reg(reg::XYZ2, 500u64 << 32, 0);
+        gs.write_reg(reg::XYZ2, (640u64 * 16) | ((448u64 * 16) << 16) | (500u64 << 32), 0);
+        // Second draw with ZTE=1, GEQUAL after FBP=0x8C is pending-dirty with h=512.
+        gs.write_reg(reg::XYZ2, 600u64 << 32, 0);
+        gs.write_reg(reg::XYZ2, (100u64 * 16) | ((100u64 * 16) << 16) | (600u64 << 32), 0);
+        {
+            let vk = gs
+                .backend_mut()
+                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                .expect("VulkanGsBackend");
+            assert!(
+                !vk.frame_cmds.iter().any(|c| matches!(c, FrameCmd::SyncVramToDepth { .. })),
+                "adjacent overscissored Ct32 color RT must not falsely alias Z16S Z-buffer"
+            );
+        }
+
+        // Case 2: Exact same-page, same-stride, bit-width-compatible color-aliased depth RT
+        // (FBP=0x1AE Ct16S -> ZBP=0x1AE Z16S) MUST schedule SyncRtToVram + SyncVramToDepth.
+        gs.write_reg(reg::FRAME_1, 0x1AEu64 | (10u64 << 16) | ((Psm::Ct16S as u64) << 24), 0);
+        gs.write_reg(reg::ZBUF_1, (1u64 << 32) | 0x118u64 | (0xAu64 << 24), 0); // ZMSK=1
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+        gs.write_reg(reg::TEST_1, 0, 0);
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x80FF_FFFF, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (640u64 * 16) | ((448u64 * 16) << 16), 0);
+
+        // Now draw to FBP=0x0 with ZBP=0x1AE (Z16S) and ZTE=1, GEQUAL.
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, 0x1AEu64 | (0xAu64 << 24), 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (2u64 << 17), 0);
+        gs.write_reg(reg::XYZ2, 0xFFFEu64 << 32, 0);
+        gs.write_reg(reg::XYZ2, (640u64 * 16) | ((448u64 * 16) << 16) | (0xFFFEu64 << 32), 0);
+        {
+            let vk = gs
+                .backend_mut()
+                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                .expect("VulkanGsBackend");
+            assert!(
+                vk.frame_cmds.iter().any(|c| matches!(
+                    c,
+                    FrameCmd::SyncVramToDepth {
+                        zb_key: ZbKey { zbp_pages: 0x1AE, fbw_blocks: 10 },
+                        zpsm: Psm::Z16S,
+                        ..
+                    }
+                )),
+                "exact same-page Ct16S -> Z16S alias must schedule SyncVramToDepth"
+            );
+        }
     }
 }
