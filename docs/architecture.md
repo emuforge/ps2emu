@@ -118,9 +118,12 @@ stays with the EE. The two sides share no memory.
 - **Joins,** where the EE waits for the worker to reach its own time: VU1 memory, VIF1 and GIF registers other
   than the two status registers, readback, a status poll (at most every 2,048 cycles), and the end of a frame. After
   that everything is back in the `Machine`.
-- **Long `UNPACK`s.** The worker takes the time in steps in which VIF1 reads half of its FIFO. An `UNPACK` without a
-  mask runs over several of them at once (`Vif::run_full_fifo`), up to where a step could do more than refill the FIFO:
-  data that has not arrived, a tag, PATH3 or VU1's turn. The state after it is that of the single steps.
+- **VIF1 reads the data where it lies.** The worker takes the time in steps in which VIF1 reads half of its FIFO.
+  Commands that only change VIF1's registers and VU memory run over several steps at once, straight from the batch's
+  data (`Pipe::stream`, `Vif::run_stream`). A stretch ends where a step could do more than refill the FIFO: a tag or
+  other data arrives, PATH3 can go on, VU1's slice is due, or the command does something else. `UNPACK` has one loop for
+  each format, sign and way of writing. `MODE` 1 to 3, filling writes and masks that differ between cycles take
+  `Vif::catch_up_direct_streaming`, which steps through the FIFO.
 - **Checks.** `GfxMode::Inline` does the same on one thread and has to give the same state. `GfxMode::Lockstep`
   runs these parts with the DMAC, as the interpreter always does.
 
