@@ -804,6 +804,106 @@ fn a_scratchpad_access_catches_up_only_dma_that_uses_the_scratchpad() {
     assert_eq!(bus.at, 16);
 }
 
+/// A linear congruential generator: the same numbers in every run.
+struct Numbers(u64);
+
+impl Numbers {
+    fn below(&mut self, limit: u32) -> u32 {
+        self.0 =
+            self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) % u64::from(limit)) as u32
+    }
+}
+
+#[test]
+fn scratchpad_dma_that_waits_does_the_same_as_dma_that_is_caught_up() {
+    let mut waited = 0;
+    for seed in 0..400 {
+        let mut n = Numbers(seed);
+        let mut buses = [Bus::new(0, false), Bus::new(0, false)];
+        // Three chains of source tags with data behind them: `cnt`, `cnt`, `end`.
+        let mut tag_at = 0x8000;
+        for id in [1u32, 1, 7] {
+            let qwc = n.below(24);
+            for bus in &mut buses {
+                bus.write32(tag_at, (id << 28) | qwc, 0);
+            }
+            tag_at += 16 + qwc * 16;
+        }
+        let ram_seed = n.below(255);
+        for bus in &mut buses {
+            for at in (0x8000..0xC000).filter(|at| at % 16 >= 4) {
+                bus.ram[at] = (at as u32 * 31 + ram_seed) as u8;
+            }
+            for (at, byte) in bus.scratchpad.iter_mut().enumerate() {
+                *byte = (at as u32 * 7 + ram_seed) as u8;
+            }
+        }
+        let timer_irq = n.below(3) == 0;
+        let compare = 100 + n.below(200);
+        let registers = [
+            (EeChannel::SprFrom, 0x10_0000 + n.below(64) * 16),
+            (EeChannel::SprTo, 0x8000 + n.below(64) * 16),
+        ];
+        let which = 1 + n.below(3);
+        let mode = [0u32, 1, 2][n.below(3) as usize];
+        let (sadr, qwc) = (n.below(1024) * 16, 1 + n.below(120));
+        for bus in &mut buses {
+            bus.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
+            bus.write32(0x1000_E000 + dmac::D_SQWC_OFFSET, (3 << 16) | 2, 0); //: 3 quadwords, then 2 left out
+            bus.write32(0x1000_E010, 0x0300_0000, 0); // D_STAT: both channels raise INT1
+            if timer_irq {
+                bus.write32(0x1000_F010, 1 << 9, 0);
+                bus.write32(0x1000_0020, compare, 0);
+                bus.write32(0x1000_0010, 0x180, 0);
+            }
+            for (i, (ch, madr)) in registers.into_iter().enumerate() {
+                if which & (1 << i) == 0 {
+                    continue;
+                }
+                let chain = mode == 1 && ch == EeChannel::SprTo;
+                let base = ch.base();
+                bus.write32(base + dmac::MADR_OFFSET, madr, 0);
+                bus.write32(base + dmac::SADR_OFFSET, sadr, 0);
+                bus.write32(base + dmac::TADR_OFFSET, 0x8000, 0);
+                bus.write32(base + dmac::QWC_OFFSET, if chain { 0 } else { qwc }, 0);
+                let mode = if chain { 1 } else { mode & 2 };
+                bus.write32(base + dmac::CHCR_OFFSET, (mode << 2) | dmac::CHCR_STR, 0);
+            }
+        }
+        let mut now = 0;
+        for _ in 0..60 {
+            now += u64::from(1 + n.below(9));
+            // Near the copy more often than not.
+            let reach = if n.below(4) == 0 { 1024 } else { 130 };
+            let offset = (sadr + n.below(reach) * 16) % 0x4000;
+            let at = offset as usize;
+            let value = (n.below(3) == 0).then(|| n.below(256) as u8);
+            let mut seen = [(0, false, false); 2];
+            for (i, (bus, seen)) in buses.iter_mut().zip(&mut seen).enumerate() {
+                let waits = i == 1 && bus.any_spr_dma_runnable() && {
+                    let waits = bus.scratchpad_dma_can_wait(offset, now);
+                    waited += u32::from(waits);
+                    waits
+                };
+                let bytes = if waits { bus.scratchpad_as_is() } else { bus.scratchpad(now) };
+                let old = bytes[at];
+                if let Some(value) = value {
+                    bytes[at] = value;
+                }
+                *seen = (old, bus.int0_asserted(), bus.int1_asserted());
+            }
+            assert_eq!(seen[0], seen[1], "seed {seed}, {offset:#x} at {now}");
+        }
+        for bus in &mut buses {
+            bus.catch_up(now + 2_000);
+        }
+        assert!(buses[0] == buses[1], "seed {seed}");
+    }
+    // Most accesses while DMA runs do not have to catch it up.
+    assert!(waited > 5_000, "{waited}");
+}
+
 #[test]
 fn spr_channels_clear_madr_bit_31_on_write_and_advance_in_normal_mode() {
     // Source: `ps2autotests` (`97469ff`) `tests/dma/spr/normal.elf`.

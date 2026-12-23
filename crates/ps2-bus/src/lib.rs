@@ -1404,11 +1404,13 @@ impl EeBus for Bus {
     }
 
     #[inline]
-    fn scratchpad_at(&mut self, offset: u32, now: Cycle) -> &mut [u8] {
-        if self.scratchpad_dma_can_wait(offset, now) {
-            return &mut self.scratchpad;
-        }
-        self.scratchpad(now)
+    fn scratchpad_dma_can_wait(&self, offset: u32, now: Cycle) -> bool {
+        Self::scratchpad_dma_can_wait(self, offset, now)
+    }
+
+    #[inline]
+    fn scratchpad_as_is(&mut self) -> &mut [u8] {
+        &mut self.scratchpad
     }
 
     #[inline]

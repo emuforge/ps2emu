@@ -16,49 +16,47 @@ pub(crate) fn direct_ptr<B: EeBus>(bus: &mut B) -> *mut u8 {
     }
 }
 
-/// Reads `N` bytes at `offset`, aligned to `N`, at `now`.
-pub(crate) fn read<const N: usize, B: EeBus>(bus: &mut B, offset: u32, now: Cycle) -> [u8; N] {
-    let at = offset as usize & !(N - 1);
-    let mut out = [0u8; N];
-    if let Some(bytes) = bus.scratchpad_at(offset, now).get(at..at + N) {
-        out.copy_from_slice(bytes);
-    }
-    out
-}
-
-/// Writes `bytes` at `offset`, aligned to `N`, at `now`.
-pub(crate) fn write<const N: usize, B: EeBus>(
-    bus: &mut B,
-    offset: u32,
-    bytes: [u8; N],
-    now: Cycle,
-) {
-    let at = offset as usize & !(N - 1);
-    if let Some(slot) = bus.scratchpad_at(offset, now).get_mut(at..at + N) {
-        slot.copy_from_slice(&bytes);
-    }
-}
-
 /// The bus as the I/O helpers see it: an address below the scratchpad's length is an
 /// offset in the scratchpad, anything else is a physical address.
-pub(crate) struct IoOrScratchpad<'a, B>(pub(crate) &'a mut B);
+pub(crate) struct IoOrScratchpad<'a, B> {
+    pub(crate) bus: &'a mut B,
+    /// The access is one to the scratchpad that DMA can wait for.
+    pub(crate) as_is: bool,
+}
+
+impl<'a, B: EeBus> IoOrScratchpad<'a, B> {
+    pub(crate) fn new(bus: &'a mut B, addr: u32, now: Cycle) -> Self {
+        let as_is = addr < SCRATCHPAD_LEN && bus.scratchpad_dma_can_wait(addr, now);
+        Self { bus, as_is }
+    }
+
+    /// The `N` bytes that hold `offset` in the scratchpad, for an access at `now`.
+    #[inline]
+    fn bytes<const N: usize>(&mut self, offset: u32, now: Cycle) -> Option<&mut [u8; N]> {
+        let whole = if self.as_is { self.bus.scratchpad_as_is() } else { self.bus.scratchpad(now) };
+        let at = offset as usize & !(N - 1);
+        whole.get_mut(at..at + N)?.try_into().ok()
+    }
+}
 
 macro_rules! access {
     ($read:ident, $write:ident, $ty:ty) => {
         pub(crate) fn $read(&mut self, addr: u32, now: Cycle) -> ($ty, ps2_types::bus::Cost) {
             if addr < SCRATCHPAD_LEN {
-                (<$ty>::from_le_bytes(read(self.0, addr, now)), 0)
+                (self.bytes(addr, now).map_or(0, |bytes| <$ty>::from_le_bytes(*bytes)), 0)
             } else {
-                self.0.$read(addr, now)
+                self.bus.$read(addr, now)
             }
         }
 
         pub(crate) fn $write(&mut self, addr: u32, value: $ty, now: Cycle) -> ps2_types::bus::Cost {
             if addr < SCRATCHPAD_LEN {
-                write(self.0, addr, value.to_le_bytes(), now);
+                if let Some(bytes) = self.bytes(addr, now) {
+                    *bytes = value.to_le_bytes();
+                }
                 0
             } else {
-                self.0.$write(addr, value, now)
+                self.bus.$write(addr, value, now)
             }
         }
     };
