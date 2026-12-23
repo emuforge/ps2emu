@@ -139,6 +139,8 @@ pub(crate) struct DrawRun {
     /// the exact same `[first_vertex..first_vertex + vertex_count]` slice with
     /// `pc.invert_ate = 1` so 2-pass triangle strips coalesce into one run.
     pub(crate) pass2_key: Option<PipelineKey>,
+    /// The second pass draws the pixels that failed the first one's alpha test.
+    pub(crate) pass2_inverts_ate: bool,
     pub(crate) scissor_1x: [i32; 4],
     pub(crate) blend_fix: f32,
     pub(crate) first_vertex: u32,
@@ -956,6 +958,7 @@ impl VulkanGsBackend {
         fb_psm: Psm,
         key: PipelineKey,
         pass2_key: Option<PipelineKey>,
+        pass2_inverts_ate: bool,
         scissor_1x: [i32; 4],
         blend_fix: f32,
         first_vertex: u32,
@@ -969,6 +972,7 @@ impl VulkanGsBackend {
             && last.sampled_rt == sampled_rt
             && last.key == key
             && last.pass2_key == pass2_key
+            && last.pass2_inverts_ate == pass2_inverts_ate
             && last.scissor_1x == scissor_1x
             && (last.blend_fix - blend_fix).abs() < 1e-5
             && last.first_vertex + last.vertex_count == first_vertex
@@ -982,6 +986,7 @@ impl VulkanGsBackend {
                 fb_psm,
                 key,
                 pass2_key,
+                pass2_inverts_ate,
                 scissor_1x,
                 blend_fix,
                 first_vertex,
@@ -1417,8 +1422,15 @@ impl GsBackend for VulkanGsBackend {
 
         // Decode PS2 ALPHA blending equation `((A - B) * C) >> 7 + D`.
         let (alpha_a, alpha_b, alpha_c, alpha_d, alpha_fix) = prim.ctx.alpha_params();
+        let premultiply = if prim.attrs.alpha_blend && prim.pabe & 1 == 0 {
+            premultiplied_blend(alpha_a, alpha_b, alpha_c, alpha_d)
+        } else {
+            None
+        };
         let (blend_kind, alpha_scale_src, blend_fix) = if !prim.attrs.alpha_blend {
             (0u8, false, 1.0f32)
+        } else if let Some(kind) = premultiply {
+            (kind, false, 1.0)
         } else {
             decode_ps2_alpha_blend(alpha_a, alpha_b, alpha_c, alpha_d, alpha_fix)
         };
@@ -1487,7 +1499,10 @@ impl GsBackend for VulkanGsBackend {
             | (u32::from(prim.attrs.alpha_blend) << 24)
             | (u32::from(alpha_scale_src) << 25)
             | (((prim.pabe & 1) as u32) << 26)
-            | (((prim.scanmsk & 3) as u32) << 27);
+            | (((prim.scanmsk & 3) as u32) << 27)
+            | (u32::from(premultiply.is_some()) << 29)
+            | (u32::from(premultiply == Some(30)) << 30)
+            | (u32::from(alpha_c == 2) << 31);
         let w6 = clut_slot;
         let w7 = u32::from(alpha_fix) | (u32::from(sampled_rt.is_some()) << 8);
         let meta_words = [w0, w1, w2, w3, w4, w5, w6, w7];
@@ -1538,10 +1553,9 @@ impl GsBackend for VulkanGsBackend {
                 let z = normalize_z(v1.z, zpsm);
                 let fog = f32::from(v1.fog) * (1.0 / 255.0);
                 let rgba = [f32::from(v1.r), f32::from(v1.g), f32::from(v1.b), f32::from(v1.a)];
-                let (lu, ru, tv, bv, q) = if use_uv {
-                    let (lu, ru) = align_sprite_uv_axis(rx0_16, rx1_16, x0, x1, u0_16, u1_16);
-                    let (tv, bv) = align_sprite_uv_axis(ry0_16, ry1_16, y0, y1, v0_16, v1_16);
-                    (lu, ru, tv, bv, 1.0f32)
+                let (l, r, t, b, q) = if use_uv {
+                    let uv = |c: u16| f32::from(c) * (1.0 / 16.0);
+                    (uv(u0_16), uv(u1_16), uv(v0_16), uv(v1_16), 1.0f32)
                 } else {
                     let q1 = f32::from_bits(v1.q_bits);
                     (
@@ -1552,6 +1566,8 @@ impl GsBackend for VulkanGsBackend {
                         if q1 == 0.0 { 1.0 } else { q1 },
                     )
                 };
+                let (lu, ru) = sprite_tex_axis(rx0_16, rx1_16, x0, x1, l, r);
+                let (tv, bv) = sprite_tex_axis(ry0_16, ry1_16, y0, y1, t, b);
                 let corners = [
                     (x0, y0, lu, tv),
                     (x1, y0, ru, tv),
@@ -1573,27 +1589,35 @@ impl GsBackend for VulkanGsBackend {
             PrimType::Line | PrimType::LineStrip if prim.vertex_count >= 2 => {
                 let v0 = vs[0];
                 let v1 = vs[1];
-                let x0 = v0.sx as f32 / 16.0;
-                let y0 = v0.sy as f32 / 16.0;
-                let x1 = v1.sx as f32 / 16.0;
-                let y1 = v1.sy as f32 / 16.0;
-                let dx = x1 - x0;
-                let dy = y1 - y0;
-                let len = (dx * dx + dy * dy).sqrt().max(1e-4);
-                let nx = -dy / len * 0.5;
-                let ny = dx / len * 0.5;
+                // One pixel for each step along the longer axis, both ends
+                // included, as the software rasterizer draws a line.
+                let (x0, y0) = ((v0.sx >> 4) as f32 + 0.5, (v0.sy >> 4) as f32 + 0.5);
+                let (x1, y1) = ((v1.sx >> 4) as f32 + 0.5, (v1.sy >> 4) as f32 + 0.5);
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let steps = dx.abs().max(dy.abs());
+                let (nx, ny) = if dx.abs() >= dy.abs() { (0.0, 0.5) } else { (0.5, 0.0) };
+                // Half a step beyond each end, relative to the whole line.
+                let over = if steps > 0.0 { 0.5 / steps } else { 0.0 };
+                let (ex, ey) = if steps > 0.0 { (dx * over, dy * over) } else { (0.5, 0.0) };
+                let ends = |a: f32, b: f32| (a - (b - a) * over, b + (b - a) * over);
                 let c0 = if gouraud {
                     [f32::from(v0.r), f32::from(v0.g), f32::from(v0.b), f32::from(v0.a)]
                 } else {
                     [f32::from(v1.r), f32::from(v1.g), f32::from(v1.b), f32::from(v1.a)]
                 };
                 let c1 = [f32::from(v1.r), f32::from(v1.g), f32::from(v1.b), f32::from(v1.a)];
-                let z0 = normalize_z(v0.z, zpsm);
-                let z1 = normalize_z(v1.z, zpsm);
-                let f0 = f32::from(v0.fog) * (1.0 / 255.0);
-                let f1 = f32::from(v1.fog) * (1.0 / 255.0);
-                let stq0 = vertex_stq(v0, use_uv);
-                let stq1 = vertex_stq(v1, use_uv);
+                let (z0, z1) = ends(normalize_z(v0.z, zpsm), normalize_z(v1.z, zpsm));
+                let (f0, f1) =
+                    ends(f32::from(v0.fog) * (1.0 / 255.0), f32::from(v1.fog) * (1.0 / 255.0));
+                let (mut c0, mut c1) = (c0, c1);
+                for (a, b) in c0.iter_mut().zip(&mut c1) {
+                    (*a, *b) = ends(*a, *b);
+                }
+                let (mut stq0, mut stq1) = (vertex_stq(v0, use_uv), vertex_stq(v1, use_uv));
+                for (a, b) in stq0.iter_mut().zip(&mut stq1) {
+                    (*a, *b) = ends(*a, *b);
+                }
+                let (x0, y0, x1, y1) = (x0 - ex, y0 - ey, x1 + ex, y1 + ey);
                 let quad = [
                     ([x0 - nx, y0 - ny, z0, f0], c0, stq0),
                     ([x0 + nx, y0 + ny, z0, f0], c0, stq0),
@@ -1639,13 +1663,24 @@ impl GsBackend for VulkanGsBackend {
             return true;
         }
         let scissor_1x = [sx0, sy0, sx1, sy1];
-        let key = PipelineKey { blend_kind, ztst, depth_write, color_mask };
+        // The target's alpha counts as `Ad / 255` in a blend factor, and the GS
+        // multiplies by `Ad / 128`: adding or subtracting `Cs * Ad` twice makes
+        // up for it. Only the second pass writes Z and alpha, which the first reads.
+        let doubled = matches!(blend_kind, 10 | 22) && pass2.is_none();
+        let whole_key = PipelineKey { blend_kind, ztst, depth_write, color_mask };
+        let key = whole_key;
+        let key = if doubled {
+            PipelineKey { depth_write: false, color_mask: color_mask & 7, ..key }
+        } else {
+            key
+        };
         let pass2_key = pass2.map(|(_, _, dw2, cm2)| PipelineKey {
             blend_kind,
             ztst,
             depth_write: dw2,
             color_mask: cm2,
         });
+        let pass2_key = if doubled { Some(whole_key) } else { pass2_key };
         self.push_draw_run(
             rt_key,
             zb_key,
@@ -1653,6 +1688,7 @@ impl GsBackend for VulkanGsBackend {
             fb_psm,
             key,
             pass2_key,
+            !doubled,
             scissor_1x,
             blend_fix,
             first_vertex,
@@ -1850,38 +1886,21 @@ const fn rt_sample_psm_compatible(rt_psm: Psm, tex_psm: Psm) -> bool {
     )
 }
 
-/// Maps a PS2 `SPRITE` `UV` axis from ordered raw 12.4 endpoints `(r0_16, r1_16)`
-/// and 10.4 texel endpoints `(uv0_16, uv1_16)` onto the rounded pixel span
-/// `[p0, p1)` for Vulkan rasterization.
+/// The texture coordinates at the edges `p0` and `p1` of a sprite's pixels along
+/// one axis, from those at its corners `r0_16` and `r1_16` (12.4).
 ///
-/// On PS2 GS hardware, pixel centers sit at integer coordinates (`px.0`) while
-/// texel centers sit at `tx + 0.5`. When a sprite uses fractional XY endpoints
-/// or `.5` texel-center UVs (e.g. `xy = 64.0..127.5`, `uv = 64.5..128.0`),
-/// shifting by `-0.5 * slope` aligns Vulkan's `px + 0.5` pixel centers (and all
-/// `scale x scale` upscaled subpixels inside `[px, px + 1)`) onto the exact
-/// intended texels without crossing swizzle or tile boundaries.
+/// The GS takes a pixel's texture coordinate at the pixel's integer position
+/// (`docs/hw/gs.md`, "Where a pixel is sampled"), and Vulkan half a pixel
+/// further, so the coordinates move by half a pixel's step.
 #[inline]
-fn align_sprite_uv_axis(
-    r0_16: i32,
-    r1_16: i32,
-    p0: f32,
-    p1: f32,
-    uv0_16: u16,
-    uv1_16: u16,
-) -> (f32, f32) {
-    let u0 = f32::from(uv0_16) * (1.0 / 16.0);
-    let u1 = f32::from(uv1_16) * (1.0 / 16.0);
-    let raw_span = (r1_16 - r0_16) as f32 * (1.0 / 16.0);
-    if raw_span <= 0.0 {
-        return (u0, u1);
+fn sprite_tex_axis(r0_16: i32, r1_16: i32, p0: f32, p1: f32, t0: f32, t1: f32) -> (f32, f32) {
+    let span = (r1_16 - r0_16) as f32 * (1.0 / 16.0);
+    if span <= 0.0 {
+        return (t0, t1);
     }
-    if (r0_16 & 0xF) != 0 || (r1_16 & 0xF) != 0 || (uv0_16 & 0xF) == 8 {
-        let r0 = r0_16 as f32 * (1.0 / 16.0);
-        let slope = (u1 - u0) / raw_span;
-        (u0 + (p0 - r0 - 0.5) * slope, u0 + (p1 - r0 - 0.5) * slope)
-    } else {
-        (u0, u1)
-    }
+    let r0 = r0_16 as f32 * (1.0 / 16.0);
+    let slope = (t1 - t0) / span;
+    (t0 + (p0 - r0 - 0.5) * slope, t0 + (p1 - r0 - 0.5) * slope)
 }
 
 /// Scales Z to `0.0..=1.0` by a power of two, which `f32` holds exactly for
@@ -1977,6 +1996,18 @@ pub(crate) fn pack_u32s<const B: usize>(words: &[u32]) -> [u8; B] {
         }
     }
     out
+}
+
+/// The blend kind of an equation that only needs `Cs * C >> 7`, with `C` = `As`
+/// or `FIX`, which the shader works out for the whole range of `C` and with the
+/// rounding of the documented formula (ps2tek, "GS Alpha Blending").
+const fn premultiplied_blend(a: u8, b: u8, c: u8, d: u8) -> Option<u8> {
+    match (a, b, c, d) {
+        (0, 2, 0 | 2, 1) => Some(29), // Cd + Cs*C
+        (2, 0, 0 | 2, 1) => Some(30), // Cd - Cs*C
+        (0, 2, 0 | 2, 2) => Some(0),  // Cs*C
+        _ => None,
+    }
 }
 
 /// Decodes a PS2 `ALPHA` blend equation `((A - B) * C) >> 7 + D` into
@@ -2411,21 +2442,21 @@ mod tests {
     }
 
     #[test]
-    fn align_sprite_uv_axis_maps_half_pixel_ps2_tiles_without_boundary_bleed() {
-        // Shadow-buffer 64px tile copy: xy = 64.0..127.5, uv = 64.5..128.0 -> exact [64.0, 128.0).
-        let (u0, u1) =
-            align_sprite_uv_axis(64 * 16, 127 * 16 + 8, 64.0, 128.0, 64 * 16 + 8, 128 * 16);
-        assert!((u0 - 64.0).abs() < 1e-5, "u0={u0}");
-        assert!((u1 - 128.0).abs() < 1e-5, "u1={u1}");
-
-        // 2:1 vertical field-resolve strip: xy = 7.5..15.5, uv = 16.0..32.0 -> exact [16.0, 32.0).
-        let (v0, v1) = align_sprite_uv_axis(7 * 16 + 8, 15 * 16 + 8, 8.0, 16.0, 16 * 16, 32 * 16);
-        assert!((v0 - 16.0).abs() < 1e-5, "v0={v0}");
-        assert!((v1 - 32.0).abs() < 1e-5, "v1={v1}");
-
-        // Plain integer-aligned UV sprite stays unchanged.
-        let (p0, p1) = align_sprite_uv_axis(0, 64 * 16, 0.0, 64.0, 0, 64 * 16);
-        assert_eq!((p0, p1), (0.0, 64.0));
+    fn sprite_texture_coordinates_are_taken_at_integer_pixels() {
+        // Vulkan samples pixel `x` at `x + 0.5`.
+        let at =
+            |(l, r): (f32, f32), p0: f32, p1: f32, x: f32| l + (r - l) * (x + 0.5 - p0) / (p1 - p0);
+        // XY 64.0..127.5 with UV 64.5..128.0 puts texel centers on pixels.
+        let uv = sprite_tex_axis(64 * 16, 127 * 16 + 8, 64.0, 128.0, 64.5, 128.0);
+        for x in [64.0, 65.0, 100.0, 127.0] {
+            assert!((at(uv, 64.0, 128.0, x) - (x + 0.5)).abs() < 1e-3);
+        }
+        // XY 7.5..15.5 with V 16..32 puts both lines of a pair on one pixel.
+        let uv = sprite_tex_axis(7 * 16 + 8, 15 * 16 + 8, 8.0, 16.0, 16.0, 32.0);
+        assert!((uv.0 - 16.0).abs() < 1e-5 && (uv.1 - 32.0).abs() < 1e-5);
+        // A sprite that starts between two pixels keeps its slope.
+        let uv = sprite_tex_axis(10 * 16 + 4, 20 * 16 + 4, 11.0, 21.0, 0.0, 20.0);
+        assert!((at(uv, 11.0, 21.0, 11.0) - 1.5).abs() < 1e-3);
     }
 
     #[test]
@@ -3357,5 +3388,108 @@ mod tests {
         }
         assert!(saving.complete_vram() == plain.complete_vram());
         assert!(saving.vram == plain.vram);
+    }
+
+    /// Fills a 64x64 `PSMCT32` texture at page 300 with a pattern of its own in
+    /// each texel, and draws a background with an alpha that changes per column.
+    fn draw_background_and_texture(gs: &mut Gs) {
+        let tbp = 300u64 * 32;
+        gs.write_reg(reg::BITBLTBUF, (tbp << 32) | (1 << 48), 0);
+        gs.write_reg(reg::TRXPOS, 0, 0);
+        gs.write_reg(reg::TRXREG, 64 | (64 << 32), 0);
+        gs.write_reg(reg::TRXDIR, 0, 0);
+        for i in 0..64 * 64 / 2u64 {
+            let texel = |n: u64| (n * 0x9E37_79B1) & 0xFFFF_FFFF;
+            gs.write_reg(reg::HWREG, texel(i * 2) | (texel(i * 2 + 1) << 32), 0);
+        }
+        gs.write_reg(reg::TEX0_1, tbp | (1 << 14) | (6 << 26) | (6 << 30) | (1 << 34), 0);
+        for column in 0..8u64 {
+            gs.write_reg(reg::RGBAQ, 0x0040_2010 + column * 0x1008_0C10, 0);
+            draw_flat_sprites(gs, Psm::Ct32, Psm::Z24, &[([column * 8, 0, 64, 64], 0, 1)]);
+        }
+    }
+
+    /// The largest difference of a channel in the first 64x64 pixels of the frame.
+    fn largest_difference(software: &mut Gs, vulkan: &mut Gs) -> i32 {
+        let vram = vulkan.complete_vram();
+        let mut worst = 0;
+        for (x, y) in (0..64).flat_map(|y| (0..64).map(move |x| (x, y))) {
+            let read = |v: &[u8]| ps2_gs::vram::read_pixel_raw(v, 0, 10, Psm::Ct32, x, y);
+            let (a, b) = (read(&software.vram).to_le_bytes(), read(&vram).to_le_bytes());
+            for c in 0..4 {
+                worst = worst.max((i32::from(a[c]) - i32::from(b[c])).abs());
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn blending_with_vulkan_follows_the_documented_formula() {
+        // `ALPHA`, source alpha and the difference allowed. An equation that adds or
+        // subtracts `Cs * C` is exact with `C` = `As` or `FIX`. The others take the
+        // GPU's own rounding, twice with `C` = `Ad`.
+        let add = |c: u64| (2 << 2) | (c << 4) | (1 << 6);
+        let subtract = |c: u64| 2 | (c << 4) | (1 << 6);
+        let store = |c: u64| (2 << 2) | (c << 4) | (2 << 6);
+        for (alpha, source_alpha, allowed) in [
+            (add(0), 0x35, 0),
+            (add(0), 0xC0, 0),
+            (add(2) | (0xB0 << 32), 0x80, 0),
+            (subtract(0), 0x35, 0),
+            (subtract(2) | (0x90 << 32), 0x80, 0),
+            (store(0), 0xF0, 0),
+            (add(1), 0x80, 2),
+            (subtract(1), 0x80, 2),
+            (0x44, 0x40, 1),
+        ] {
+            let Some((mut software, mut vulkan)) = software_and_vulkan() else {
+                return;
+            };
+            for gs in [&mut software, &mut vulkan] {
+                draw_background_and_texture(gs);
+                gs.write_reg(reg::ALPHA_1, alpha, 0);
+                gs.write_reg(reg::RGBAQ, 0x0031_527B | (source_alpha << 24), 0);
+                draw_flat_sprites(gs, Psm::Ct32, Psm::Z24, &[([0, 0, 64, 64], BLEND, 2)]);
+            }
+            let worst = largest_difference(&mut software, &mut vulkan);
+            assert!(worst <= allowed, "ALPHA {alpha:#x}, As {source_alpha:#x}: {worst}");
+        }
+    }
+
+    #[test]
+    fn textures_fog_and_lines_are_the_same_with_either_renderer() {
+        const TEXTURED_UV: u64 = (1 << 4) | (1 << 8);
+        const FOG: u64 = 1 << 5;
+        // `TEX1`, extra `PRIM` bits, UV of both corners (10.4) and the difference allowed.
+        for (tex1, prim, uv0, uv1, allowed) in [
+            (0, TEXTURED_UV, 0, 64 * 16, 0),
+            (0, TEXTURED_UV, 8, 64 * 16 + 8, 0),
+            (0, TEXTURED_UV | FOG, 8, 64 * 16 + 8, 0),
+            (0x60, TEXTURED_UV, 8, 64 * 16 + 8, 0),
+            (0x60, TEXTURED_UV, 0, 64 * 16, 1),
+        ] {
+            let Some((mut software, mut vulkan)) = software_and_vulkan() else {
+                return;
+            };
+            for gs in [&mut software, &mut vulkan] {
+                draw_background_and_texture(gs);
+                gs.write_reg(reg::TEX1_1, tex1, 0);
+                gs.write_reg(reg::FOGCOL, 0x0060_90C0, 0);
+                gs.write_reg(reg::FOG, 0x5B << 56, 0);
+                gs.write_reg(reg::RGBAQ, 0x4060_7F91, 0);
+                gs.write_reg(reg::PRIM, 6 | prim, 0);
+                gs.write_reg(reg::UV, uv0 | (uv0 << 16), 0);
+                gs.write_reg(reg::XYZ2, 2 << 32, 0);
+                gs.write_reg(reg::UV, uv1 | (uv1 << 16), 0);
+                gs.write_reg(reg::XYZ2, (64 * 16) | ((64 * 16) << 16) | (2 << 32), 0);
+                // A horizontal and a vertical line.
+                gs.write_reg(reg::PRIM, 1, 0);
+                for (x, y) in [(3, 5), (40, 5), (50, 9), (50, 33)] {
+                    gs.write_reg(reg::XYZ2, (x * 16) | ((y * 16) << 16) | (3 << 32), 0);
+                }
+            }
+            let worst = largest_difference(&mut software, &mut vulkan);
+            assert!(worst <= allowed, "TEX1 {tex1:#x}, PRIM {prim:#x}, UV {uv0}: {worst}");
+        }
     }
 }

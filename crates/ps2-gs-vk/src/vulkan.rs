@@ -1217,7 +1217,7 @@ impl VkContext {
             DynamicStateLevel::FullDynamic => vec![PipelineKey::UNIVERSAL],
             DynamicStateLevel::DepthDynamic => {
                 let mut v = Vec::new();
-                for blend_kind in [0u8, 1, 2, 3, 4, 5, 6] {
+                for blend_kind in [0u8, 1, 4, 6, 29, 30] {
                     for color_mask in [0x0Fu8, 0x07, 0x00] {
                         v.push(PipelineKey { blend_kind, ztst: 1, depth_write: false, color_mask });
                     }
@@ -1226,7 +1226,7 @@ impl VkContext {
             }
             DynamicStateLevel::Baseline => {
                 let mut v = Vec::new();
-                for blend_kind in [0u8, 1, 2, 3, 4] {
+                for blend_kind in [0u8, 1, 4, 29, 30] {
                     for (ztst, depth_write) in [(1u8, false), (1, true), (2, true), (2, false)] {
                         v.push(PipelineKey { blend_kind, ztst, depth_write, color_mask: 0x0F });
                     }
@@ -2217,7 +2217,7 @@ const fn ztst_to_compare_op(ztst: u8) -> vk::CompareOp {
     }
 }
 
-/// Maps `PipelineKey::blend_kind` (`1..=28`) to `(src_color, dst_color, color_op)`
+/// Maps `PipelineKey::blend_kind` (`1..=30`) to `(src_color, dst_color, color_op)`
 /// covering all standard PS2 `((A - B) * C) >> 7 + D` blend equations.
 #[inline]
 const fn blend_factors(blend_kind: u8) -> (vk::BlendFactor, vk::BlendFactor, vk::BlendOp) {
@@ -2288,6 +2288,10 @@ const fn blend_factors(blend_kind: u8) -> (vk::BlendFactor, vk::BlendFactor, vk:
             vk::BlendFactor::CONSTANT_ALPHA,
             vk::BlendOp::ADD,
         ),
+        // 29: Cs + Cd, with Cs multiplied by As or FIX in the shader
+        29 => (vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendOp::ADD),
+        // 30: Cd - Cs, with Cs multiplied by As or FIX in the shader
+        30 => (vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendOp::REVERSE_SUBTRACT),
         // Fallback: standard src-alpha lerp
         _ => (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
     }

@@ -261,8 +261,8 @@ fn draw_sprite(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vertex
         if (state.scanmsk == 2 && (py & 1) == 0) || (state.scanmsk == 3 && (py & 1) == 1) {
             continue;
         }
-        let ty = ((py as f32 + 0.5) - origin_y) * inv_span_y;
-        let tx0 = ((x_start as f32 + 0.5) - origin_x) * inv_span_x;
+        let ty = (py as f32 - origin_y) * inv_span_y;
+        let tx0 = (x_start as f32 - origin_x) * inv_span_x;
         let mut cur_u = u0 + (u1 - u0) * tx0;
         let cur_v = v_0 + (v_1 - v_0) * ty;
         let mut cur_s = s0 + (s1 - s0) * tx0;

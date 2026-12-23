@@ -1193,7 +1193,7 @@ impl GpuWorker {
                                         key2,
                                         scissor,
                                         run.blend_fix,
-                                        1,
+                                        u32::from(run.pass2_inverts_ate),
                                         run.first_vertex,
                                         run.vertex_count,
                                     );
