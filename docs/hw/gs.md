@@ -121,6 +121,10 @@ With Vulkan, color and Z that were drawn are on the GPU until something needs th
 in the same place and a transfer to the EE write them back. A savestate reads a complete copy, and nothing that is
 drawn later depends on it.
 
+Vertices go to the GPU as the vertex queue has them, 32 bytes each: X and Y in 12.4, Z, 8-bit colors and fog, and
+S, T and Q or U and V. `raster.vert` turns them into floats. Triangles name their vertices by index, so a strip adds one
+vertex and three indices for each triangle. With flat shading each triangle has its own three, and lines are floats.
+
 **Comparing the renderers:** `cargo run --release -p ps2-gs-vk --example compare_renderers -- run STATE DISC FRAMES`
 compares the frame buffer on display after each frame. `save` checks that saving changes nothing, and `load` that each
 renderer loads the other's states.
