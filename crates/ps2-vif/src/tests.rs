@@ -1674,3 +1674,127 @@ fn catch_up_direct_inline_cmds_unaligned_and_odd_tail_unpacks_match_stepped() {
     assert_eq!(fast_vif.read32(REG_CYCLE, fnow).0, ref_vif.read32(REG_CYCLE, now).0);
     assert_eq!(fast_vif.read32(REG_STAT, fnow).0, ref_vif.read32(REG_STAT, now).0);
 }
+
+#[test]
+fn catch_up_direct_streaming_mpg_direct_and_chained_unpacks_match_stepped() {
+    // Differential test exercising:
+    // 1. Aligned + unaligned MPG microcode uploads written straight into `vu_code`
+    // 2. Contiguous DIRECT PATH2 slices delivered via `on_path2_words`
+    // 3. Back-to-back Idle -> UNPACK -> Idle chaining without outer re-entry
+    let mut words: Vec<u32> = Vec::new();
+    // STCYCL CL=1 WL=1
+    words.push(cmd(0x01, 0, 0x0101));
+    // First small UNPACK V4-32 (2 qwords at addr 0)
+    words.push(cmd(0x6C, 2, 0x0000));
+    for i in 0..8u32 {
+        words.push(0x1000_0000 + i);
+    }
+    // Second chained UNPACK V4-32 (1 qword at addr 4) right after first
+    words.push(cmd(0x6C, 1, 0x0004));
+    for i in 0..4u32 {
+        words.push(0x2000_0000 + i);
+    }
+    // MPG: 5 instructions (10 words) starting at byte addr 0x3FF0 (wraps 16 KiB VU1 code!)
+    words.push(cmd(0x4A, 5, 0x07FE));
+    for i in 0..10u32 {
+        words.push(0xCAFE_0000 + i);
+    }
+    // Pad to qword boundary, then DIRECT 3 qwords to PATH2
+    while !words.len().is_multiple_of(4) {
+        words.push(0);
+    }
+    if let Some(last) = words.last_mut() {
+        *last = cmd(0x50, 0, 3);
+    }
+    for i in 0..12u32 {
+        words.push(0xBEEF_0000 + i);
+    }
+    while !words.len().is_multiple_of(4) {
+        words.push(0);
+    }
+
+    let qwords: Vec<u128> =
+        words.as_chunks::<4>().0.iter().map(|w| qword(w[0], w[1], w[2], w[3])).collect();
+    let mut raw_bytes = Vec::with_capacity(qwords.len() * 16);
+    for &q in &qwords {
+        raw_bytes.extend_from_slice(&q.to_le_bytes());
+    }
+
+    // Reference: cycle-stepped `Timed::catch_up`.
+    let mut ref_vif = Vif::new(VifUnit::Vif1);
+    let mut ref_vu_data = vec![0u8; 16 * 1024];
+    let mut ref_vu_code = vec![0u8; 16 * 1024];
+    let mut ref_p2: Vec<[u32; 4]> = Vec::new();
+    let mut now = 0u64;
+    let mut pos = 0usize;
+    for _ in 0..200 {
+        if pos < qwords.len() {
+            let mut tmp = qwords[pos..].to_vec();
+            pos += ref_vif.transfer_qwords(Direction::ToPeer, &mut tmp, now);
+        }
+        now += 7;
+        ref_vif.catch_up(now);
+        while let Some((act, mask)) = ref_vif.pop_action_with_mask() {
+            match act {
+                VifAction::WriteVuData { qword_addr, value } => {
+                    let off = (usize::from(qword_addr) & 0x3FF) * 16;
+                    for (lane, &w) in value.iter().enumerate() {
+                        if (mask & (1 << lane)) != 0 {
+                            ref_vu_data[off + lane * 4..off + lane * 4 + 4]
+                                .copy_from_slice(&w.to_le_bytes());
+                        }
+                    }
+                }
+                VifAction::WriteVuCode { byte_addr, word } => {
+                    let off = (usize::from(byte_addr) & !3) % ref_vu_code.len();
+                    ref_vu_code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                VifAction::Path2Qword(qw) => ref_p2.push(qw),
+                _ => {}
+            }
+        }
+    }
+
+    struct TestSink {
+        p2: Vec<[u32; 4]>,
+    }
+    impl crate::VifDirectSink for TestSink {
+        fn on_path2_words(&mut self, qwords: &[[u32; 4]], _at: u64) -> usize {
+            self.p2.extend_from_slice(qwords);
+            qwords.len()
+        }
+        fn on_action(&mut self, action: VifAction, _mask: u8, _at: u64) -> bool {
+            if let VifAction::Path2Qword(qw) = action {
+                self.p2.push(qw);
+            }
+            true
+        }
+    }
+
+    // Fast path: `catch_up_direct_streaming`.
+    let mut fast_vif = Vif::new(VifUnit::Vif1);
+    let mut fast_vu_data = vec![0u8; 16 * 1024];
+    let mut fast_vu_code = vec![0u8; 16 * 1024];
+    let mut sink = TestSink { p2: Vec::new() };
+    let mut saw_code_written = false;
+    let mut fnow = 0u64;
+    let mut fpos = 0usize;
+    for _ in 0..200 {
+        if fpos < qwords.len() {
+            fpos += fast_vif.push_bytes_fast(&raw_bytes[fpos * 16..]);
+        }
+        fnow += 7;
+        saw_code_written |= fast_vif.catch_up_direct_streaming(
+            fnow,
+            &mut fast_vu_data,
+            &mut fast_vu_code,
+            &mut sink,
+        );
+    }
+
+    assert!(saw_code_written);
+    assert_eq!(fast_vu_data, ref_vu_data);
+    assert_eq!(fast_vu_code, ref_vu_code);
+    assert_eq!(sink.p2, ref_p2);
+    assert_eq!(fast_vif.read32(REG_STAT, fnow).0, ref_vif.read32(REG_STAT, now).0);
+}

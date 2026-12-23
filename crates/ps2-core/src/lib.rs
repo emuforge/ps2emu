@@ -1611,46 +1611,67 @@ fn catch_up_vif_to_presynced(
         if need_refresh {
             refresh_single_vif_signals(vif, vu, gif);
         }
-        let mut code_written = false;
-        let mut touched_gif = false;
-        let mut stop_for_vu_cmd = false;
-        {
-            let vu_data = &mut vu.data;
-            let vu_code = &mut vu.code;
-            vif.catch_up_direct(to, vu_data, |action, _mask, at| match action {
-                ps2_vif::VifAction::Path2Qword(words) => {
-                    if gif.is_paused() || gif.dir_gs_to_ee {
-                        return false;
-                    }
-                    if !matches!(gif.arbiter.active(), None | Some(GifPath::Path2)) {
-                        gif.request_path(GifPath::Path2);
-                        return false;
-                    }
-                    let _ = gif.feed_qword_fast(GifPath::Path2, words_to_qword(words), gs, at);
-                    touched_gif = true;
-                    true
-                }
-                ps2_vif::VifAction::WriteVuCode { byte_addr, word } => {
-                    let len = vu_code.len();
-                    if len >= 4 {
-                        let off = (usize::from(byte_addr) & !3) % len;
-                        vu_code[off..off + 4].copy_from_slice(&word.to_le_bytes());
-                        code_written = true;
-                    }
-                    true
-                }
-                ps2_vif::VifAction::WriteVuData { .. } => true,
-                ps2_vif::VifAction::StartVu { .. } | ps2_vif::VifAction::ContinueVu => {
-                    stop_for_vu_cmd = true;
-                    false
-                }
-                ps2_vif::VifAction::SetPath3Mask(masked) => {
-                    gif.set_vif_path3_mask(masked);
-                    touched_gif = true;
-                    true
-                }
-            });
+        struct CoreVifSink<'a> {
+            gif: &'a mut ps2_gif::Gif,
+            gs: &'a mut ps2_gs::Gs,
+            touched_gif: bool,
+            stop_for_vu_cmd: bool,
         }
+        impl ps2_vif::VifDirectSink for CoreVifSink<'_> {
+            #[inline]
+            fn on_path2_words(&mut self, qwords: &[[u32; 4]], at: Cycle) -> usize {
+                if self.gif.is_paused() || self.gif.dir_gs_to_ee {
+                    return 0;
+                }
+                if !matches!(self.gif.arbiter.active(), None | Some(GifPath::Path2)) {
+                    self.gif.request_path(GifPath::Path2);
+                    return 0;
+                }
+                let accepted = self.gif.feed_path2_words(qwords, self.gs, at);
+                if accepted > 0 {
+                    self.touched_gif = true;
+                }
+                accepted
+            }
+
+            #[inline]
+            fn on_action(&mut self, action: ps2_vif::VifAction, _mask: u8, at: Cycle) -> bool {
+                match action {
+                    ps2_vif::VifAction::Path2Qword(words) => {
+                        if self.gif.is_paused() || self.gif.dir_gs_to_ee {
+                            return false;
+                        }
+                        if !matches!(self.gif.arbiter.active(), None | Some(GifPath::Path2)) {
+                            self.gif.request_path(GifPath::Path2);
+                            return false;
+                        }
+                        let _ = self.gif.feed_qword_fast(
+                            GifPath::Path2,
+                            words_to_qword(words),
+                            self.gs,
+                            at,
+                        );
+                        self.touched_gif = true;
+                        true
+                    }
+                    ps2_vif::VifAction::WriteVuCode { .. }
+                    | ps2_vif::VifAction::WriteVuData { .. } => true,
+                    ps2_vif::VifAction::StartVu { .. } | ps2_vif::VifAction::ContinueVu => {
+                        self.stop_for_vu_cmd = true;
+                        false
+                    }
+                    ps2_vif::VifAction::SetPath3Mask(masked) => {
+                        self.gif.set_vif_path3_mask(masked);
+                        self.touched_gif = true;
+                        true
+                    }
+                }
+            }
+        }
+        let mut sink = CoreVifSink { gif, gs, touched_gif: false, stop_for_vu_cmd: false };
+        let code_written = vif.catch_up_direct_streaming(to, &mut vu.data, &mut vu.code, &mut sink);
+        let touched_gif = sink.touched_gif;
+        let stop_for_vu_cmd = sink.stop_for_vu_cmd;
         if touched_gif {
             gif.finish_burst();
         }

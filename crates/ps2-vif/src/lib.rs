@@ -380,6 +380,17 @@ state_struct!(Vif {
     actions_len,
 });
 
+/// Sink receiving non-VU-memory side effects from [`Vif::catch_up_direct_streaming`].
+pub trait VifDirectSink {
+    /// Processes a contiguous slice of `DIRECT`/`DIRECTHL` PATH2 quadwords,
+    /// returning how many quadwords were accepted.
+    fn on_path2_words(&mut self, qwords: &[[u32; 4]], at: Cycle) -> usize;
+
+    /// Handles a single non-bulk [`VifAction`], returning `false` to leave it
+    /// queued and pause streaming.
+    fn on_action(&mut self, action: VifAction, mask: u8, at: Cycle) -> bool;
+}
+
 impl Vif {
     /// Creates a powered-on VIF (`VifUnit::Vif0` or `VifUnit::Vif1`).
     #[must_use]
@@ -1269,11 +1280,51 @@ impl Vif {
         &mut self,
         to: Cycle,
         vu_data: &mut [u8],
-        mut on_action: impl FnMut(VifAction, u8, Cycle) -> bool,
+        on_action: impl FnMut(VifAction, u8, Cycle) -> bool,
     ) {
+        struct FnSink<F>(F);
+        impl<F: FnMut(VifAction, u8, Cycle) -> bool> VifDirectSink for FnSink<F> {
+            #[inline]
+            fn on_path2_words(&mut self, qwords: &[[u32; 4]], at: Cycle) -> usize {
+                let mut accepted = 0usize;
+                for (i, &qw) in qwords.iter().enumerate() {
+                    if !(self.0)(VifAction::Path2Qword(qw), 0x0F, at + i as u64) {
+                        break;
+                    }
+                    accepted += 1;
+                }
+                accepted
+            }
+
+            #[inline]
+            fn on_action(&mut self, action: VifAction, mask: u8, at: Cycle) -> bool {
+                (self.0)(action, mask, at)
+            }
+        }
+        let mut sink = FnSink(on_action);
+        let _ = self.catch_up_direct_streaming(to, vu_data, &mut [], &mut sink);
+    }
+
+    /// High-throughput variant of [`Self::catch_up_direct`] that writes `MPG`
+    /// microcode directly into `vu_code` (when `vu_code.len() >= 4`), streams
+    /// contiguous `DIRECT`/`DIRECTHL` FIFO slices via [`VifDirectSink::on_path2_words`],
+    /// and chains `Idle -> Unpack` inline without re-entering the outer loop.
+    ///
+    /// Returns `true` if any word was written directly to `vu_code`.
+    pub fn catch_up_direct_streaming<S: VifDirectSink>(
+        &mut self,
+        to: Cycle,
+        vu_data: &mut [u8],
+        vu_code: &mut [u8],
+        sink: &mut S,
+    ) -> bool {
         let vu_qw_len = vu_data.len() / 16;
         let vu_qw_mask = vu_qw_len.saturating_sub(1);
         let vu_pow2 = vu_qw_len.is_power_of_two() && vu_qw_len > 0;
+        let code_len = vu_code.len();
+        let code_mask = code_len.saturating_sub(1);
+        let code_pow2 = code_len.is_power_of_two() && code_len >= 4;
+        let mut code_written = false;
 
         // Drain any previously queued actions first.
         while self.actions_len > 0 {
@@ -1295,26 +1346,40 @@ impl Vif {
                 }
                 continue;
             }
-            if !on_action(action, mask, self.at) {
+            if let VifAction::WriteVuCode { byte_addr, word } = action
+                && code_len >= 4
+            {
+                self.actions_head = ((head + 1) % ACTION_QUEUE_LEN) as u8;
+                self.actions_len -= 1;
+                let off = if code_pow2 {
+                    usize::from(byte_addr) & !3 & code_mask
+                } else {
+                    (usize::from(byte_addr) & !3) % code_len
+                };
+                vu_code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                code_written = true;
+                continue;
+            }
+            if !sink.on_action(action, mask, self.at) {
                 if matches!(action, VifAction::Path2Qword(_)) {
                     self.signals.gif_path2_ready = false;
                     if to > self.at {
                         self.at = to;
                     }
                 }
-                return;
+                return code_written;
             }
             self.actions_head = ((head + 1) % ACTION_QUEUE_LEN) as u8;
             self.actions_len -= 1;
         }
 
         if to <= self.at {
-            return;
+            return code_written;
         }
 
         if self.is_reverse_fdr() || (self.stat & stat::STALL_MASK) != 0 {
             self.at = to;
-            return;
+            return code_written;
         }
 
         while self.at < to {
@@ -1474,7 +1539,8 @@ impl Vif {
                 continue;
             }
 
-            // Fast bulk path 2: DIRECT / DIRECTHL PATH2 quadwords straight to GIF.
+            // Fast bulk path 2: DIRECT / DIRECTHL PATH2 quadwords straight to GIF
+            // in contiguous FIFO slices without per-qword action dispatch.
             if matches!(self.phase, CmdPhase::Direct | CmdPhase::DirectHl)
                 && self.actions_len == 0
                 && self.fifo_len > 0
@@ -1486,19 +1552,28 @@ impl Vif {
                 let mut blocked = false;
                 while self.at < to && self.fifo_len > 0 && self.remaining_units > 0 {
                     let head = usize::from(self.fifo_head) % VIF1_FIFO_QWORDS;
-                    let qw = self.fifo[head];
-                    if !on_action(VifAction::Path2Qword(qw), 0x0F, self.at) {
+                    let contig = usize::from(self.fifo_len).min(VIF1_FIFO_QWORDS - head);
+                    let max_take = (to - self.at).min(u64::from(self.remaining_units)) as usize;
+                    let take = contig.min(max_take);
+                    let accepted = sink.on_path2_words(&self.fifo[head..head + take], self.at);
+                    if accepted == 0 {
                         self.signals.gif_path2_ready = false;
                         self.at = to;
                         blocked = true;
                         break;
                     }
-                    self.fifo_head = ((head + 1) % VIF1_FIFO_QWORDS) as u8;
-                    self.fifo_len -= 1;
-                    self.remaining_units -= 1;
-                    self.at += 1;
+                    self.fifo_head = ((head + accepted) % VIF1_FIFO_QWORDS) as u8;
+                    self.fifo_len -= accepted as u8;
+                    self.remaining_units -= accepted as u32;
+                    self.at += accepted as u64;
                     if self.remaining_units == 0 {
                         self.finish_command();
+                        break;
+                    }
+                    if accepted < take {
+                        self.signals.gif_path2_ready = false;
+                        self.at = to;
+                        blocked = true;
                         break;
                     }
                 }
@@ -1512,14 +1587,75 @@ impl Vif {
                 continue;
             }
 
-            // Fast bulk path 2b: MPG VU code upload words straight to `on_action`
-            // without bouncing through the 32-entry action queue.
+            // Fast bulk path 2b: MPG VU code upload words straight into `vu_code`
+            // (in full 4-word quadword chunks when aligned) without bouncing through
+            // `on_action` or the 32-entry action queue.
             if self.phase == CmdPhase::MpgData
                 && self.actions_len == 0
                 && !self.pending_irq_bit
                 && !self.stop_after_cmd
                 && self.has_word()
             {
+                if code_len >= 4 {
+                    while self.at < to && self.remaining_units > 0 {
+                        if self.cur_qw_rem == 0
+                            && self.fifo_len > 0
+                            && self.remaining_units >= 4
+                            && to - self.at >= 4
+                        {
+                            let head = usize::from(self.fifo_head) % VIF1_FIFO_QWORDS;
+                            let qw = self.fifo[head];
+                            self.fifo_head = ((head + 1) % VIF1_FIFO_QWORDS) as u8;
+                            self.fifo_len -= 1;
+                            let addr = self.pending_addr;
+                            let off0 = if code_pow2 {
+                                usize::from(addr) & !3 & code_mask
+                            } else {
+                                (usize::from(addr) & !3) % code_len
+                            };
+                            if off0 + 16 <= code_len {
+                                vu_code[off0..off0 + 4].copy_from_slice(&qw[0].to_le_bytes());
+                                vu_code[off0 + 4..off0 + 8].copy_from_slice(&qw[1].to_le_bytes());
+                                vu_code[off0 + 8..off0 + 12].copy_from_slice(&qw[2].to_le_bytes());
+                                vu_code[off0 + 12..off0 + 16].copy_from_slice(&qw[3].to_le_bytes());
+                            } else {
+                                for (i, &w) in qw.iter().enumerate() {
+                                    let a = addr.wrapping_add((i * 4) as u16);
+                                    let off = if code_pow2 {
+                                        usize::from(a) & !3 & code_mask
+                                    } else {
+                                        (usize::from(a) & !3) % code_len
+                                    };
+                                    vu_code[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                                }
+                            }
+                            self.pending_addr = addr.wrapping_add(16);
+                            self.remaining_units -= 4;
+                            self.at += 4;
+                            code_written = true;
+                            continue;
+                        }
+                        let Some(word) = self.pop_word() else {
+                            break;
+                        };
+                        let addr = self.pending_addr;
+                        let off = if code_pow2 {
+                            usize::from(addr) & !3 & code_mask
+                        } else {
+                            (usize::from(addr) & !3) % code_len
+                        };
+                        vu_code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                        self.pending_addr = addr.wrapping_add(4);
+                        self.remaining_units -= 1;
+                        self.at += 1;
+                        code_written = true;
+                    }
+                    self.num = self.remaining_units.div_ceil(2);
+                    if self.remaining_units == 0 {
+                        self.phase = CmdPhase::Idle;
+                    }
+                    continue;
+                }
                 let mut blocked = false;
                 while self.at < to && self.remaining_units > 0 {
                     let Some(word) = self.pop_word() else {
@@ -1531,7 +1667,7 @@ impl Vif {
                     self.num = self.remaining_units.div_ceil(2);
                     self.at += 1;
                     let act = VifAction::WriteVuCode { byte_addr: addr, word };
-                    if !on_action(act, 0x0F, self.at) {
+                    if !sink.on_action(act, 0x0F, self.at) {
                         self.push_action(act);
                         blocked = true;
                         break;
@@ -1635,9 +1771,9 @@ impl Vif {
                             self.at += 1;
                             progressed = true;
                             let act = VifAction::SetPath3Mask(masked);
-                            if !on_action(act, 0x0F, self.at) {
+                            if !sink.on_action(act, 0x0F, self.at) {
                                 self.push_action(act);
-                                return;
+                                return code_written;
                             }
                         }
                         0x07 => {
@@ -1709,9 +1845,9 @@ impl Vif {
                             self.latch_itop_and_top_on_vu_start();
                             self.signals.vu_running = true;
                             let act = VifAction::StartVu { byte_addr: addr };
-                            if !on_action(act, 0x0F, self.at) {
+                            if !sink.on_action(act, 0x0F, self.at) {
                                 self.push_action(act);
-                                return;
+                                return code_written;
                             }
                         }
                         0x15 if is_vif1 => {
@@ -1733,9 +1869,9 @@ impl Vif {
                             self.latch_itop_and_top_on_vu_start();
                             self.signals.vu_running = true;
                             let act = VifAction::StartVu { byte_addr: addr };
-                            if !on_action(act, 0x0F, self.at) {
+                            if !sink.on_action(act, 0x0F, self.at) {
                                 self.push_action(act);
-                                return;
+                                return code_written;
                             }
                         }
                         0x17 => {
@@ -1751,9 +1887,9 @@ impl Vif {
                             }
                             self.latch_itop_and_top_on_vu_start();
                             self.signals.vu_running = true;
-                            if !on_action(VifAction::ContinueVu, 0x0F, self.at) {
+                            if !sink.on_action(VifAction::ContinueVu, 0x0F, self.at) {
                                 self.push_action(VifAction::ContinueVu);
-                                return;
+                                return code_written;
                             }
                         }
                         0x20 => {
@@ -1880,6 +2016,19 @@ impl Vif {
                             self.phase = CmdPhase::Unpack;
                             self.at += 1;
                             progressed = true;
+                            if self.mode == 0
+                                && self.at < to
+                                && self.has_word()
+                                && !self.unpack.is_fill_cycle()
+                                && vu_qw_len > 0
+                                && self
+                                    .bulk_unpack_direct(to, vu_data, vu_qw_len, vu_qw_mask, vu_pow2)
+                                && self.phase == CmdPhase::Idle
+                                && !self.is_reverse_fdr()
+                                && (self.stat & stat::STALL_MASK) == 0
+                            {
+                                continue;
+                            }
                             break;
                         }
                         _ => break,
@@ -1947,9 +2096,9 @@ impl Vif {
                         self.phase = CmdPhase::Idle;
                         self.at += 1;
                         let act = VifAction::StartVu { byte_addr: addr };
-                        if !on_action(act, 0x0F, self.at) {
+                        if !sink.on_action(act, 0x0F, self.at) {
                             self.push_action(act);
-                            return;
+                            return code_written;
                         }
                         continue;
                     }
@@ -1964,9 +2113,9 @@ impl Vif {
                         self.phase = CmdPhase::Idle;
                         self.at += 1;
                         let act = VifAction::StartVu { byte_addr: addr };
-                        if !on_action(act, 0x0F, self.at) {
+                        if !sink.on_action(act, 0x0F, self.at) {
                             self.push_action(act);
-                            return;
+                            return code_written;
                         }
                         continue;
                     }
@@ -1975,9 +2124,9 @@ impl Vif {
                         self.signals.vu_running = true;
                         self.phase = CmdPhase::Idle;
                         self.at += 1;
-                        if !on_action(VifAction::ContinueVu, 0x0F, self.at) {
+                        if !sink.on_action(VifAction::ContinueVu, 0x0F, self.at) {
                             self.push_action(VifAction::ContinueVu);
-                            return;
+                            return code_written;
                         }
                         continue;
                     }
@@ -2017,7 +2166,21 @@ impl Vif {
                     }
                     continue;
                 }
-                if !on_action(action, mask, self.at) {
+                if let VifAction::WriteVuCode { byte_addr, word } = action
+                    && code_len >= 4
+                {
+                    self.actions_head = ((head + 1) % ACTION_QUEUE_LEN) as u8;
+                    self.actions_len -= 1;
+                    let off = if code_pow2 {
+                        usize::from(byte_addr) & !3 & code_mask
+                    } else {
+                        (usize::from(byte_addr) & !3) % code_len
+                    };
+                    vu_code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                    code_written = true;
+                    continue;
+                }
+                if !sink.on_action(action, mask, self.at) {
                     if matches!(action, VifAction::Path2Qword(_)) {
                         self.signals.gif_path2_ready = false;
                         self.at = to;
@@ -2032,6 +2195,7 @@ impl Vif {
                 break;
             }
         }
+        code_written
     }
 
     /// Fast inner loop for contiguous/skipping `UNPACK` formats (any `MODE`

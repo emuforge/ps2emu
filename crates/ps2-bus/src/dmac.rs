@@ -777,6 +777,10 @@ fn first_runnable_in_mask(
 
 /// Advances the DMAC from `from` to `to`, transferring at 1 quadword per bus
 /// cycle (`Domain::BUS`, 2 EE cycles; ps2tek, "DMA Controller (DMAC)").
+///
+/// Returns the bitmask of channels that remain active (`CHCR.STR == 1`) after
+/// advancing, so callers can refresh runnability caches without rescanning
+/// inactive channels.
 #[allow(clippy::too_many_arguments)]
 pub fn advance<P: DmaPeers + ?Sized>(
     dmac: &mut Dmac,
@@ -787,18 +791,15 @@ pub fn advance<P: DmaPeers + ?Sized>(
     from: Cycle,
     to: Cycle,
     peers: &mut P,
-) {
-    if to <= from || !dmac.enabled() {
-        return;
-    }
+) -> u16 {
     let mut active_mask = 0u16;
     for (idx, st) in channels.iter().enumerate() {
         if st.active() {
             active_mask |= 1 << (idx as u16);
         }
     }
-    if active_mask == 0 {
-        return;
+    if to <= from || !dmac.enabled() || active_mask == 0 {
+        return active_mask;
     }
 
     let bus_start = Domain::BUS.own_at(from);
@@ -892,6 +893,7 @@ pub fn advance<P: DmaPeers + ?Sized>(
             }
         }
     }
+    active_mask
 }
 
 /// Runs one step or batch on `ch`, returning how many bus cycles were consumed.
@@ -1071,7 +1073,6 @@ fn step_data<P: DmaPeers + ?Sized>(
     // External channels 0..=7 talk to their peer through DmaPeer only.
     let max_batch: u64 = match ch {
         EeChannel::Vif0 => 8,
-        EeChannel::Vif1 => 64,
         _ => BATCH_QWORDS as u64,
     };
     let mut batch = limit.min(max_batch) as usize;

@@ -653,10 +653,34 @@ impl Bus {
     /// Recomputes the cached DMA runnability flags from `dmac` and `channels`.
     #[inline]
     pub fn refresh_dma_runnable_cache(&mut self) {
+        let mut active_mask = 0u16;
+        for (idx, state) in self.channels.iter().enumerate() {
+            if state.active() {
+                active_mask |= 1 << (idx as u16);
+            }
+        }
+        self.refresh_dma_runnable_cache_for_mask(active_mask);
+    }
+
+    /// Recomputes the cached DMA runnability flags inspecting only channels
+    /// set in `active_mask`.
+    #[inline]
+    fn refresh_dma_runnable_cache_for_mask(&mut self, active_mask: u16) {
+        if active_mask == 0 {
+            self.dma_runnable_cached = CachedBool(false);
+            self.dma_runnable_mask = CachedU16(0);
+            self.dma_waiting_mask = CachedU16(0);
+            self.dma_ram_write_cached = CachedBool(false);
+            self.dma_spr_cached = CachedBool(false);
+            return;
+        }
         let mut waiting_mask = 0u16;
         if !self.dmac.enabled() {
-            for (idx, state) in self.channels.iter().enumerate().take(8) {
-                if state.active() && state.waiting_dreq {
+            let mut m = active_mask & 0x00FF;
+            while m != 0 {
+                let idx = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if self.channels[idx].waiting_dreq {
                     waiting_mask |= 1 << (idx as u16);
                 }
             }
@@ -675,10 +699,11 @@ impl Bus {
         let mut runnable_mask = 0u16;
         let mut ram_write = false;
         let mut spr = false;
-        for (idx, state) in self.channels.iter().enumerate() {
-            if !state.active() {
-                continue;
-            }
+        let mut m = active_mask;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let state = &self.channels[idx];
             let bit = 1u16 << (idx as u16);
             if state.waiting_dreq {
                 if idx < 8 {
@@ -866,7 +891,7 @@ impl Bus {
                 self.timers[1].latch_hold();
             }
             if self.dma_runnable_cached.0 {
-                dmac::advance(
+                let remaining_active = dmac::advance(
                     &mut self.dmac,
                     &mut self.channels,
                     &mut self.ram,
@@ -876,7 +901,7 @@ impl Bus {
                     to,
                     peers,
                 );
-                self.refresh_dma_runnable_cache();
+                self.refresh_dma_runnable_cache_for_mask(remaining_active);
             }
             self.at = to;
         } else if sbus_pending {
