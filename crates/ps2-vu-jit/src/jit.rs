@@ -3129,19 +3129,7 @@ const fn can_inline_upper(op: UpperOp) -> bool {
 
 #[inline]
 const fn is_lower_branch(op: LowerOp) -> bool {
-    matches!(
-        op,
-        LowerOp::Branch { .. }
-            | LowerOp::BranchAndLink { .. }
-            | LowerOp::Ibeq { .. }
-            | LowerOp::Ibne { .. }
-            | LowerOp::Ibltz { .. }
-            | LowerOp::Ibgtz { .. }
-            | LowerOp::Iblez { .. }
-            | LowerOp::Ibgez { .. }
-            | LowerOp::Jr { .. }
-            | LowerOp::Jalr { .. }
-    )
+    op.is_branch()
 }
 
 #[inline]

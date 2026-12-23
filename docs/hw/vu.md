@@ -77,6 +77,9 @@ that ends in `JR` or `JALR` with such results has a table of the delay for each 
 
 ### How VU0, VU1, VIF and GIF talk
 
+- `QMTC2.I` and `CTC2.I` wait while VU0 runs, until its program comes to a pair with the `M` bit or ends. One
+  bit ends the wait of one instruction (ps2tek, "Upper Instructions"). A bit that comes before the instruction
+  lets it pass at once; that is not in ps2tek, and is our reading.
 - The EE accesses VU0/VU1 code and data memories as bus devices (`VuCodeBus`, `VuDataBus`), catching the
   unit up to the access cycle first.
 - VU0 acts as EE COP2 in macro mode (`ps2_types::cop2::Cop2` implemented by `Vu`): decodes `QMFC2`,
