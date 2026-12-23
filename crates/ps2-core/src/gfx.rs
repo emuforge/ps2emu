@@ -1162,31 +1162,46 @@ impl Link {
         self.vu_running || self.outstanding()
     }
 
+    /// Reads `VIF1_STAT` or `GIF_STAT` without a join, when the last answer says
+    /// enough.
+    pub(crate) fn poll<const N: usize>(
+        &mut self,
+        phys: u32,
+        gs: &mut ps2_gs::Gs,
+    ) -> Option<[u8; N]> {
+        // In a readback the program waits for single quadwords in the FIFO.
+        if self.dirty > 0 || self.reverse {
+            return None;
+        }
+        let Some((Region::Io, off)) = map::decode(phys) else { return None };
+        let block = match map::decode_io(off) {
+            Some((IoBlock::Vif1, 0)) => IoBlock::Vif1,
+            Some((IoBlock::Gif, 0x20)) => IoBlock::Gif,
+            _ => return None,
+        };
+        self.settle(gs);
+        let (stat, busy) = if block == IoBlock::Vif1 {
+            (self.vif_stat, VIF_STAT_BUSY)
+        } else {
+            (self.gif_stat, GIF_STAT_BUSY)
+        };
+        self.stats.polls += 1;
+        let v = if self.outstanding() { stat | busy } else { stat };
+        let mut out = [0u8; N];
+        out.copy_from_slice(&u128::from(v).to_le_bytes()[..N]);
+        Some(out)
+    }
+
     pub(crate) fn read<const N: usize>(
         &mut self,
         phys: u32,
         now: Cycle,
         gs: &mut ps2_gs::Gs,
     ) -> [u8; N] {
-        let mut out = [0u8; N];
-        self.settle(gs);
-        // In a readback the program waits for single quadwords in the FIFO.
-        if self.dirty == 0
-            && !self.reverse
-            && let Some((Region::Io, off)) = map::decode(phys)
-        {
-            let known = match map::decode_io(off) {
-                Some((IoBlock::Vif1, 0)) => Some((self.vif_stat, VIF_STAT_BUSY)),
-                Some((IoBlock::Gif, 0x20)) => Some((self.gif_stat, GIF_STAT_BUSY)),
-                _ => None,
-            };
-            if let Some((stat, busy)) = known {
-                self.stats.polls += 1;
-                let v = if self.outstanding() { stat | busy } else { stat };
-                out.copy_from_slice(&u128::from(v).to_le_bytes()[..N]);
-                return out;
-            }
+        if let Some(v) = self.poll::<N>(phys, gs) {
+            return v;
         }
+        let mut out = [0u8; N];
         let r = self.join(now, Some(Ask::Read { phys, len: N as u8 }), gs);
         out.copy_from_slice(&r.value[..N]);
         out

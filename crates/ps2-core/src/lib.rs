@@ -2474,6 +2474,15 @@ impl BusView<'_> {
     /// Reads from a part that runs elsewhere.
     #[cold]
     fn read_away<const N: usize>(&mut self, phys: u32, now: Cycle) -> [u8; N] {
+        // A loop that waits for the graphics thread polls often, and mostly no
+        // DMA runs meanwhile that the answer could depend on.
+        if !self.bus.any_dma_runnable()
+            && let Some(link) = self.link.as_deref_mut()
+            && let Some(v) = link.poll::<N>(phys, self.gs)
+        {
+            link.raise(&mut self.vifs.vif1, &mut self.vus.vu1);
+            return v;
+        }
         self.catch_up_bus_if_dma_runnable(now);
         let mut out = [0u8; N];
         if let Some(link) = self.link.as_deref_mut() {
