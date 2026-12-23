@@ -78,8 +78,8 @@ carry `I` (load lower word into `I`), `E` (end microprogram after one delay slot
 
 On x86-64 the recompiler works out the FMAC stalls when it compiles a block: a stalled cycle is an empty
 slot of the block. Results still on their way at the end of a block delay the next one as a whole, by what
-its first three pairs need, so a program in several blocks can end up to a few cycles off. After `JR` and
-`JALR` with a target from a register, and in AArch64's recompiler, there are no such stalls.
+its first three pairs need, so a program in several blocks can end up to a few cycles off. A block
+that ends in `JR` or `JALR` with such results has a table of the delay for each target. AArch64's recompiler has no such stalls.
 
 ### How VU0, VU1, VIF and GIF talk
 

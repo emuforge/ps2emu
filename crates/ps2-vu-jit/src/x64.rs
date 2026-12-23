@@ -357,6 +357,13 @@ impl Asm {
         self.emit32(imm);
     }
 
+    pub fn mov_ri64(&mut self, dst: Reg, imm: u64) {
+        self.rex(true, 0, 0, dst.hi());
+        self.emit(0xB8 | dst.lo());
+        self.emit32(imm as u32);
+        self.emit32((imm >> 32) as u32);
+    }
+
     pub fn mov_rm64(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.rex(true, dst.hi(), 0, base.hi());
         self.emit(0x8B);
@@ -388,6 +395,13 @@ impl Asm {
         self.emit(0x0F);
         self.emit(0xB6);
         self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    pub fn movzx_rm8_sib(&mut self, dst: Reg, base: Reg, index: Reg, scale: u8, disp: i32) {
+        self.rex(false, dst.hi(), index.hi(), base.hi());
+        self.emit(0x0F);
+        self.emit(0xB6);
+        self.modrm_sib(dst.lo(), base, index, scale, disp);
     }
 
     pub fn movzx_rm16_sib(&mut self, dst: Reg, base: Reg, index: Reg, scale: u8, disp: i32) {
@@ -582,6 +596,13 @@ impl Asm {
         self.emit(0xF7);
         self.modrm_reg(0, a.lo());
         self.emit32(imm);
+    }
+
+    pub fn shr_ri32(&mut self, dst: Reg, imm: u8) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xC1);
+        self.modrm_reg(5, dst.lo());
+        self.emit(imm);
     }
 
     pub fn shl_ri32(&mut self, dst: Reg, imm: u8) {
