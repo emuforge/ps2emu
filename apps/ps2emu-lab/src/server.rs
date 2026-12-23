@@ -1,15 +1,21 @@
 //! Interactive Unix-socket session server (`serve`) and client (`ask`) built on
 //! `forge_lab::command::parse` and `forge_lab::route::Recorder`.
 
+#[cfg(any(unix, test))]
 use std::path::PathBuf;
 
+#[cfg(any(unix, test))]
 use forge_lab::command::{self, Command, LONGEST_MS};
+#[cfg(any(unix, test))]
 use forge_lab::picture::Screen;
+#[cfg(any(unix, test))]
 use forge_lab::route::Recorder;
 
+#[cfg(any(unix, test))]
 use crate::session::{JPEG_QUALITY, Ps2Session, ms_to_frames, pad_input_for_buttons};
 
 /// Result of dispatching one parsed command line.
+#[cfg(any(unix, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DispatchOutcome {
     /// Session remains alive and waits for more commands.
@@ -20,17 +26,20 @@ pub(crate) enum DispatchOutcome {
 
 /// Belt-and-suspenders check ensuring state/screen names never escape the
 /// session folder.
+#[cfg(any(unix, test))]
 fn is_safe_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 32 && name.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// Interactive paused session driven by `forge_lab::command::Command`.
+#[cfg(any(unix, test))]
 pub(crate) struct InteractiveSession {
     session: Ps2Session,
     out: PathBuf,
     recorder: Recorder,
 }
 
+#[cfg(any(unix, test))]
 impl InteractiveSession {
     /// Initializes the session output and `states/` folders, loading `memcard0.ps2`
     /// if present so memory card saves persist across sessions.

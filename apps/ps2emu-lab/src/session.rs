@@ -11,7 +11,9 @@
 use std::path::Path;
 
 use forge_disc::Disc;
-use forge_lab::picture::{Control, Print};
+#[cfg(any(unix, test))]
+use forge_lab::picture::Control;
+use forge_lab::picture::Print;
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use ps2_core::elf;
 use ps2_core::{DEFAULT_SIDELOAD_SP, Machine, PowerOn, Settings, VideoStandard};
@@ -72,6 +74,7 @@ pub(crate) fn pad_input_for_buttons(names: &[String]) -> Result<PadInput, String
 
 /// Converts milliseconds into a whole frame count at `rate` Hz (minimum 1 when
 /// `ms > 0`).
+#[cfg(any(unix, test))]
 pub(crate) fn ms_to_frames(ms: u64, rate: f64) -> u32 {
     if ms == 0 {
         return 0;
@@ -144,11 +147,13 @@ pub(crate) fn encode_jpeg_rgba(
 pub(crate) struct Ps2Session {
     machine: Machine,
     /// Canonical identity of the loaded title.
+    #[cfg(any(unix, test))]
     pub identity: TitleIdentity,
     rgba_buf: Vec<u8>,
     audio_buf: Vec<i16>,
     width: usize,
     height: usize,
+    #[cfg(any(unix, test))]
     frames: u64,
     audio_peak: u16,
     last_audio_hash: u64,
@@ -213,11 +218,13 @@ impl Ps2Session {
         let height = usize::from(circuit.height);
         Ok(Self {
             machine,
+            #[cfg(any(unix, test))]
             identity,
             rgba_buf: vec![0u8; width * height * 4],
             audio_buf: vec![0i16; AUDIO_SCRATCH_SAMPLES],
             width,
             height,
+            #[cfg(any(unix, test))]
             frames: 0,
             audio_peak: 0,
             last_audio_hash: 1,
@@ -225,6 +232,7 @@ impl Ps2Session {
     }
 
     /// Loads an existing 8 MB memory card image into port 0 if `bytes` has valid size.
+    #[cfg(any(unix, test))]
     pub(crate) fn load_memcard0(&mut self, bytes: Vec<u8>) {
         if bytes.len() == CARD_BYTE_SIZE {
             self.machine.sio2.memcards[0] = MemcardState::standard_8mb();
@@ -233,6 +241,7 @@ impl Ps2Session {
     }
 
     /// Returns the raw 8 MB port 0 memory card flash bytes.
+    #[cfg(any(unix, test))]
     pub(crate) fn memcard0_bytes(&self) -> &[u8] {
         &self.machine.sio2.memcard_data[0]
     }
@@ -254,6 +263,7 @@ impl Ps2Session {
     }
 
     /// Total frames stepped in this session.
+    #[cfg(any(unix, test))]
     #[must_use]
     pub(crate) const fn frames(&self) -> u64 {
         self.frames
@@ -282,7 +292,10 @@ impl Ps2Session {
     /// Runs one video frame and drains SPU2 audio samples.
     pub(crate) fn step_frame(&mut self) {
         self.machine.run_frame();
-        self.frames += 1;
+        #[cfg(any(unix, test))]
+        {
+            self.frames += 1;
+        }
         let mut h = 1u64;
         loop {
             let n = self.machine.drain_sound(&mut self.audio_buf);
@@ -346,6 +359,7 @@ impl Ps2Session {
         [ram, spr, pic, audio, state]
     }
 
+    #[cfg(any(unix, test))]
     fn run_prove_branch(
         &mut self,
         saved: &[u8],
@@ -366,6 +380,7 @@ impl Ps2Session {
 
     /// Measures whether controller input changes the picture from the current
     /// state using [`Control::measure`], then restores the original state.
+    #[cfg(any(unix, test))]
     pub(crate) fn prove(&mut self, ms: u64) -> Result<Option<Control>, String> {
         let frames = ms_to_frames(ms, self.rate()).max(1);
         let saved = self.save_state();
