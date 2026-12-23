@@ -414,7 +414,7 @@ vulkan`, `cargo build --release -p ps2emu-dev`) comparing the pre-wave `d91ffd7`
   full-game playthroughs, display swapchain latency across window managers, audio driver latency,
   software rasterizer speed, or performance on other CPUs, GPUs, or operating systems.
 
-### VIF0/TTE DMAC wakeup churn elimination and multi-platform JIT wave (`7c3c235` through `76eccbe`)
+### VIF0/TTE DMAC wakeup churn elimination, multi-platform JITs, and AArch64 NEON COP2 (`7c3c235` through `331cfe5`)
 
 27. **Eliminate `VIF0`/`VIF1` `CHCR.TTE` 2-cycle DMAC wakeup churn and stream `VIF0` bytes
     (`d113b46`; `ps2-vif`, `ps2-bus`, `ps2-core`):**
@@ -437,23 +437,55 @@ vulkan`, `cargo build --release -p ps2emu-dev`) comparing the pre-wave `d91ffd7`
       - Grand Theft Auto III (3D `60f`, 2x): `16.11 ms` -> **`14.98 ms` (`66.8 fps`)** (`-4.6%`
         CPU cycles); intro FMV (`100..400f`) bit-exact (`ebfb5a94699ee1a6`).
 28. **Native Windows `x86_64` and `AArch64` (+ 128-bit NEON) JIT backends across all three CPUs
-    (`ab64191`, `b8af679`, `336c016`, `aef71f7`, `f354cbd`, `76eccbe`; `ps2-ee-jit`, `ps2-vu-jit`,
-    `ps2-iop-jit`):**
+    (`ab64191`, `b8af679`, `336c016`, `aef71f7`, `f354cbd`, `76eccbe`, `dba4216`; `ps2-ee-jit`,
+    `ps2-vu-jit`, `ps2-iop-jit`):**
     - Enabled native Win64 ABI trampolines and helper calls across `ps2-ee-jit`, `ps2-vu-jit`, and
       `ps2-iop-jit` (42 / 42 JIT tests PASS in both debug and release on Windows 11 MSVC).
     - Added pure-Rust ARMv8-A (+ 128-bit NEON) encoders (`#![forbid(unsafe_code)]`, encodings
       cross-verified bit-for-bit against `clang -target aarch64-linux-gnu`) and full native AArch64
       JIT backends for IOP (`aef71f7`, 9 / 9 PASS on Pixel 8 Pro), VU0/VU1 (`f354cbd`, 16 pinned
       read-only VFs in `V16..=V31`, hardware `FPCR` `DN|FZ|RTZ`, 20 / 20 PASS on Pixel 8 Pro), and
-      EE (`76eccbe`, 4 callee-saved write-back GPR slots `X25..=X28`, native 128-bit NEON MMI,
-      direct `b rel26` chaining, 15 / 15 PASS on Pixel 8 Pro), supporting Linux `aarch64`, Android
-      `arm64-v8a`, macOS Apple Silicon (`MAP_JIT`), iOS, and Windows ARM64.
+      EE (`76eccbe` + `dba4216`, 4 callee-saved write-back GPR slots `X25..=X28`, native 128-bit
+      NEON MMI, direct `b rel26` chaining, exact cycle-budget guards and byte-unit `MTSAB`/`MTSAH`
+      `SA` parity), supporting Linux `aarch64`, Android `arm64-v8a`, macOS Apple Silicon
+      (`MAP_JIT`), iOS, and Windows ARM64.
+29. **AArch64 128-bit NEON EE `COP2` macro-mode inlining and `EXIT_UNCOMPILED` churn fix
+    (`331cfe5`; `ps2-ee-jit`):**
+    - Real-device profiling of `215fbb9` on both Apple M2 (`sample`: `40.6%` of active CPU samples)
+      and Pixel 8 Pro (`simpleperf`: `31.27%` of all `cpu-cycles:u`) pinpointed un-inlined EE
+      `COP2` macro-mode (`jit_cop2_helper` -> `Vu::exec_cop2`) as the dominant AArch64 bottleneck,
+      followed by `30%` `EXIT_UNCOMPILED` churn (`159,309` exits across `SYSCALL` and `VWAITQ`).
+    - Ran compiled AArch64 EE blocks under hardware `VU_FPCR = 0x03C0_0000` (`DN | FZ | RTZ`,
+      restoring host `FPCR` on exit and across bus/VU helper calls), inlined hot EE `COP2`
+      macro-mode vector ops (`QMFC2`/`QMTC2`/`CFC2`/`CTC2`, `VADD*`/`VSUB*`/`VMUL*`/`VMADD*`/`VMSUB*`
+      `vf` and `ACC`, `VOPMULA`/`VOPMSUB`, exact PS2 sign-magnitude `VMAX*`/`VMIN*`,
+      `VITOF*`/`VFTOI*`, `VABS`/`VMOVE`/`VMR32`, `VNOP`/`VWAITQ`) into 128-bit NEON (`V0..=V7`
+      only), and eliminated redundant `EXIT_UNCOMPILED` bounces (`159,309 -> 12,761`, **`-92.0%`**).
+
+### Measured native AArch64 + NEON Vulkan results (`331cfe5`)
+
+Measured on `2026-12-23` on real ARM64 hardware using headless `ps2emu-dev` (`--cpu jit --gpu
+vulkan`, no `--diag-last` GPU readback) on Soulcalibur II (`SLUS_206.43`, battle savestate), with
+exact cross-device cycle and EE RAM hash parity between Apple M2 and Pixel 8 Pro (`f120`:
+`589,185,600` cycles, `ram = 687d22f40e85b526`) and native `19/19 ps2-ee-jit` + `55/55 ps2-core`
+tests passing on both devices:
+
+| Device / GPU (`--gpu vulkan`) | Pre-NEON-COP2 steady (`215fbb9`/`dba4216`) | `331cfe5` 1x steady | `331cfe5` 2x steady | Speedup vs pre-COP2 |
+|---|---:|---:|---:|---:|
+| Apple M2 MacBook Air (macOS arm64 `MAP_JIT`, MoltenVK, `60..180f`) | `13.92 ms` (1x) / `14.36 ms` (2x, `69.6 fps`) | **`10.18 ms` (`98.2 fps`)** | **`10.73 ms` (`93.2 fps`)** | **1.37x** (1x); **1.34x** (2x, `-25.3%`) |
+| Google Pixel 8 Pro (Android 17 `arm64-v8a`, Tensor G3 + Mali-G715, `60..120f`) | `21.76 ms` (1x) / `22.29 ms` (2x, `44.9 fps`) | **`16.48 ms` (`60.7 fps`)** | **`16.57 ms` (`60.4 fps`)** | **1.32x** (1x); **1.35x** (2x, `-25.7%`) |
+
+- **Pixel 8 Pro `simpleperf` hardware counters (120f, 2x Vulkan):** retired instructions dropped
+  `21.81B -> 15.33B` (**`-29.7%`**, `-6.48B` instructions), CPU cycles dropped `6.51B -> 5.08B`
+  (**`-22.1%`**), and EE `COP2` software overhead dropped `31.27% -> 4.58%` (`-85%`).
+- **What these numbers do not show:** These measurements cover one battle savestate on two ARM64
+  devices using headless `--gpu vulkan`. They do not measure full-game playthroughs, thermal
+  throttling over extended sessions, or display/audio driver latency.
 
 ## Next performance milestones
 
 - Further EE/VU register allocation across branches, inline EE `SYSCALL`/`ERET` fast paths for
   tight kernel wait loops, and further draw-submission / VRAM-upload optimization for heavy
   multi-pass 3D scenes above `2x` scale.
-- Native AArch64 (`arm64`) steady-state benchmark measurements on Apple Silicon and Android devices.
 - Optional SIMD or scanline batching in `ps2-gs` for full-screen sprite fills and PCRTC display
   readout while preserving exact 1x software rasterizer output.
