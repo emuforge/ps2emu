@@ -428,10 +428,6 @@ fn random_programs_match_the_interpreter() {
             stop += 1 + u64::from(if r.below(3) == 0 { r.below(12) } else { r.below(700) });
             i.run_slice(stop, u32::MAX, u32::MAX, &mut bus_i, |_, _| stop);
             jit.run_slice(&mut j, stop, u32::MAX, u32::MAX, &mut bus_j, |_, _| stop);
-            // The interpreter's `run_slice` takes this address for a stop.
-            if i.pc == u32::MAX {
-                break;
-            }
             let what = format!("seed {seed}, mode {mode}, cycle {stop}");
             compare(&j, &i, &what);
             for at in [CODE as usize, DATA as usize] {
