@@ -596,6 +596,220 @@ const DCT_B15: &[DctEntry] = &[
     d(0b0000000000011111, 16, 27, 1),
 ];
 
+/// One entry in a compile-time prefix-indexed VLC lookup table.
+#[derive(Clone, Copy)]
+struct VlcLutEntry {
+    val: i16,
+    /// Bit length (`1..=16`), or `0` for invalid codeword (`Error`).
+    len: u8,
+}
+
+const fn build_vlc_lut<const N: usize, const BITS: u32>(table: &[VlcEntry]) -> [VlcLutEntry; N] {
+    let mut lut = [VlcLutEntry { val: 0, len: 0 }; N];
+    let mut i = 0;
+    while i < table.len() {
+        let e = table[i];
+        let shift = BITS - (e.len as u32);
+        let base = (e.code as usize) << shift;
+        let count = 1usize << shift;
+        let mut j = 0;
+        while j < count {
+            lut[base + j] = VlcLutEntry { val: e.val, len: e.len };
+            j += 1;
+        }
+        i += 1;
+    }
+    lut
+}
+
+#[inline]
+fn lookup_vlc<const N: usize, const BITS: u32>(
+    bits: u32,
+    avail: u32,
+    lut: &[VlcLutEntry; N],
+    table: &[VlcEntry],
+) -> VlcMatch<i16> {
+    if avail >= BITS {
+        let e = lut[(bits >> (32 - BITS)) as usize];
+        if e.len != 0 {
+            return VlcMatch::Hit(e.val, e.len);
+        }
+        return VlcMatch::Error;
+    }
+    match_vlc(bits, avail, table)
+}
+
+const LUT_MBAI: [VlcLutEntry; 2048] = build_vlc_lut::<2048, 11>(VLC_MBAI);
+const LUT_MBTYPE_I: [VlcLutEntry; 4] = build_vlc_lut::<4, 2>(VLC_MBTYPE_I);
+const LUT_MBTYPE_P: [VlcLutEntry; 64] = build_vlc_lut::<64, 6>(VLC_MBTYPE_P);
+const LUT_MBTYPE_B: [VlcLutEntry; 64] = build_vlc_lut::<64, 6>(VLC_MBTYPE_B);
+const LUT_MBTYPE_D: [VlcLutEntry; 2] = build_vlc_lut::<2, 1>(VLC_MBTYPE_D);
+const LUT_MOTION_CODE: [VlcLutEntry; 2048] = build_vlc_lut::<2048, 11>(VLC_MOTION_CODE);
+const LUT_DMVECTOR: [VlcLutEntry; 4] = build_vlc_lut::<4, 2>(VLC_DMVECTOR);
+const LUT_CBP: [VlcLutEntry; 512] = build_vlc_lut::<512, 9>(VLC_CBP);
+const LUT_DC_SIZE_LUMA: [VlcLutEntry; 512] = build_vlc_lut::<512, 9>(VLC_DC_SIZE_LUMA);
+const LUT_DC_SIZE_CHROMA: [VlcLutEntry; 1024] = build_vlc_lut::<1024, 10>(VLC_DC_SIZE_CHROMA);
+
+/// O(1) prefix-table decoder for `VLC_MBAI` (ITU-T Rec. H.262 Table B.1).
+#[inline]
+pub fn decode_mbai(bits: u32, avail: u32) -> VlcMatch<i16> {
+    lookup_vlc::<2048, 11>(bits, avail, &LUT_MBAI, VLC_MBAI)
+}
+
+/// O(1) prefix-table decoder for I-picture `VLC_MBTYPE_I` (Table B.2).
+#[inline]
+pub fn decode_mbtype_i(bits: u32, avail: u32) -> VlcMatch<i16> {
+    lookup_vlc::<4, 2>(bits, avail, &LUT_MBTYPE_I, VLC_MBTYPE_I)
+}
+
+/// O(1) prefix-table decoder for P-picture `VLC_MBTYPE_P` (Table B.3).
+#[inline]
+pub fn decode_mbtype_p(bits: u32, avail: u32) -> VlcMatch<i16> {
+    lookup_vlc::<64, 6>(bits, avail, &LUT_MBTYPE_P, VLC_MBTYPE_P)
+}
+
+/// O(1) prefix-table decoder for B-picture `VLC_MBTYPE_B` (Table B.4).
+#[inline]
+pub fn decode_mbtype_b(bits: u32, avail: u32) -> VlcMatch<i16> {
+    lookup_vlc::<64, 6>(bits, avail, &LUT_MBTYPE_B, VLC_MBTYPE_B)
+}
+
+/// O(1) prefix-table decoder for D-picture `VLC_MBTYPE_D`.
+#[inline]
+pub fn decode_mbtype_d(bits: u32, avail: u32) -> VlcMatch<i16> {
+    lookup_vlc::<2, 1>(bits, avail, &LUT_MBTYPE_D, VLC_MBTYPE_D)
+}
+
+/// O(1) prefix-table decoder for `VLC_MOTION_CODE` (Table B.10).
+#[inline]
+pub fn decode_motion_code(bits: u32, avail: u32) -> VlcMatch<i16> {
+    lookup_vlc::<2048, 11>(bits, avail, &LUT_MOTION_CODE, VLC_MOTION_CODE)
+}
+
+/// O(1) prefix-table decoder for `VLC_DMVECTOR` (Table B.11).
+#[inline]
+pub fn decode_dmvector(bits: u32, avail: u32) -> VlcMatch<i16> {
+    lookup_vlc::<4, 2>(bits, avail, &LUT_DMVECTOR, VLC_DMVECTOR)
+}
+
+/// O(1) prefix-table decoder for `VLC_CBP` (Table B.9).
+#[inline]
+pub fn decode_cbp(bits: u32, avail: u32) -> VlcMatch<i16> {
+    lookup_vlc::<512, 9>(bits, avail, &LUT_CBP, VLC_CBP)
+}
+
+/// O(1) prefix-table decoder for `VLC_DC_SIZE_LUMA` (Table B.12).
+#[inline]
+pub fn decode_dc_size_luma(bits: u32, avail: u32) -> VlcMatch<i16> {
+    lookup_vlc::<512, 9>(bits, avail, &LUT_DC_SIZE_LUMA, VLC_DC_SIZE_LUMA)
+}
+
+/// O(1) prefix-table decoder for `VLC_DC_SIZE_CHROMA` (Table B.13).
+#[inline]
+pub fn decode_dc_size_chroma(bits: u32, avail: u32) -> VlcMatch<i16> {
+    lookup_vlc::<1024, 10>(bits, avail, &LUT_DC_SIZE_CHROMA, VLC_DC_SIZE_CHROMA)
+}
+
+/// One entry in a two-level compile-time DCT prefix lookup table.
+///
+/// Every codeword in H.262 Tables B.14 and B.15 with `len >= 9` starts with 6 leading zeros
+/// (`0b000000`), so a 256-entry L1 table (top 8 bits) plus a 1024-entry L2 table (bits `6..16`
+/// after the 6 leading zeros) resolves every valid and invalid codeword in O(1).
+#[derive(Clone, Copy)]
+struct DctLutEntry {
+    /// `0` = invalid (`Error`), `1..=16` = codeword bit length (excluding trailing sign bit
+    /// for `RunLevel`), `0xFF` = defer to L2 (`0b000000` prefix).
+    len: u8,
+    run: u8,
+    level: u8,
+}
+
+const DCT_LUT_DEFER_L2: u8 = 0xFF;
+
+struct DctLut {
+    l1: [DctLutEntry; 256],
+    l2: [DctLutEntry; 1024],
+}
+
+const fn build_dct_lut(table: &[DctEntry]) -> DctLut {
+    let empty = DctLutEntry { len: 0, run: 0, level: 0 };
+    let mut l1 = [empty; 256];
+    let mut l2 = [empty; 1024];
+
+    // Slots 0..4 (top 8 bits = 0b000000xx) defer to L2 unless a shorter code (like ESC 000001)
+    // occupies a different prefix (000001xx -> slots 4..8, NOT 0..4).
+    let mut s = 0;
+    while s < 4 {
+        l1[s] = DctLutEntry { len: DCT_LUT_DEFER_L2, run: 0, level: 0 };
+        s += 1;
+    }
+
+    let mut i = 0;
+    while i < table.len() {
+        let e = table[i];
+        let entry = DctLutEntry { len: e.len, run: e.run, level: e.level };
+        if e.len <= 8 {
+            let shift = 8 - (e.len as u32);
+            let base = (e.code as usize) << shift;
+            let count = 1usize << shift;
+            let mut j = 0;
+            while j < count {
+                l1[base + j] = entry;
+                j += 1;
+            }
+        } else {
+            // All H.262 B.14 / B.15 codes with len in 9..=16 have 6 leading zero bits.
+            let rem_len = (e.len - 6) as u32;
+            let shift = 10 - rem_len;
+            let base = (e.code as usize) << shift;
+            let count = 1usize << shift;
+            let mut j = 0;
+            while j < count {
+                l2[base + j] = entry;
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+
+    DctLut { l1, l2 }
+}
+
+const DCT_LUT_B14: DctLut = build_dct_lut(DCT_B14);
+const DCT_LUT_B15: DctLut = build_dct_lut(DCT_B15);
+
+#[inline]
+fn decode_dct_entry(bits: u32, e: DctLutEntry) -> VlcMatch<DctToken> {
+    if e.len == 0 {
+        return VlcMatch::Error;
+    }
+    match e.run {
+        EOB_RUN => VlcMatch::Hit(DctToken::Eob, e.len),
+        ESC_RUN => VlcMatch::Hit(DctToken::Escape, e.len),
+        run => {
+            let total_len = e.len + 1;
+            let sign = (bits >> (32 - u32::from(total_len))) & 1;
+            let lvl = if sign != 0 { -i16::from(e.level) } else { i16::from(e.level) };
+            VlcMatch::Hit(DctToken::RunLevel(run, lvl), total_len)
+        }
+    }
+}
+
+#[inline]
+fn match_dct_fast(bits: u32, avail: u32, lut: &DctLut, table: &[DctEntry]) -> VlcMatch<DctToken> {
+    if avail >= 9 {
+        let e = lut.l1[(bits >> 24) as usize];
+        if e.len != DCT_LUT_DEFER_L2 {
+            return decode_dct_entry(bits, e);
+        }
+        if avail >= 17 {
+            let e2 = lut.l2[((bits >> 16) & 0x3FF) as usize];
+            return decode_dct_entry(bits, e2);
+        }
+    }
+    match_dct_table(bits, avail, table)
+}
+
 fn match_dct_table(bits: u32, avail: u32, table: &[DctEntry]) -> VlcMatch<DctToken> {
     let mut could_match = false;
     for &e in table {
@@ -629,6 +843,7 @@ fn match_dct_table(bits: u32, avail: u32, table: &[DctEntry]) -> VlcMatch<DctTok
 }
 
 /// Decodes one DCT token from ITU-T Rec. H.262 Table B.14 (MPEG-1, non-intra, or `IVF=0`).
+#[inline]
 pub fn decode_dct_b14(bits: u32, avail: u32, first_non_intra: bool) -> VlcMatch<DctToken> {
     if first_non_intra {
         // First coefficient of a non-intra block: `1s` (2 bits) = (run=0, level=±1), no EOB.
@@ -644,12 +859,13 @@ pub fn decode_dct_b14(bits: u32, avail: u32, first_non_intra: bool) -> VlcMatch<
             return VlcMatch::Hit(DctToken::RunLevel(0, lvl), 2);
         }
     }
-    match_dct_table(bits, avail, DCT_B14)
+    match_dct_fast(bits, avail, &DCT_LUT_B14, DCT_B14)
 }
 
 /// Decodes one DCT token from ITU-T Rec. H.262 Table B.15 (MPEG-2 intra, `IVF=1`).
+#[inline]
 pub fn decode_dct_b15(bits: u32, avail: u32) -> VlcMatch<DctToken> {
-    match_dct_table(bits, avail, DCT_B15)
+    match_dct_fast(bits, avail, &DCT_LUT_B15, DCT_B15)
 }
 
 #[cfg(test)]
@@ -729,6 +945,105 @@ mod tests {
                 s[x as usize] = true;
             }
             assert!(s.iter().all(|&b| b));
+        }
+    }
+
+    #[test]
+    fn vlc_luts_match_linear_reference_exhaustively() {
+        type VlcDecodeFn = fn(u32, u32) -> VlcMatch<i16>;
+        let cases: &[(&str, VlcDecodeFn, &[VlcEntry], u32)] = &[
+            ("MBAI", decode_mbai, VLC_MBAI, 11),
+            ("MBTYPE_I", decode_mbtype_i, VLC_MBTYPE_I, 2),
+            ("MBTYPE_P", decode_mbtype_p, VLC_MBTYPE_P, 6),
+            ("MBTYPE_B", decode_mbtype_b, VLC_MBTYPE_B, 6),
+            ("MBTYPE_D", decode_mbtype_d, VLC_MBTYPE_D, 1),
+            ("MOTION_CODE", decode_motion_code, VLC_MOTION_CODE, 11),
+            ("DMVECTOR", decode_dmvector, VLC_DMVECTOR, 2),
+            ("CBP", decode_cbp, VLC_CBP, 9),
+            ("DC_SIZE_LUMA", decode_dc_size_luma, VLC_DC_SIZE_LUMA, 9),
+            ("DC_SIZE_CHROMA", decode_dc_size_chroma, VLC_DC_SIZE_CHROMA, 10),
+        ];
+        for &(name, fast_fn, table, max_bits) in cases {
+            let patterns = 1u32 << max_bits;
+            for pat in 0..patterns {
+                let bits = pat << (32 - max_bits);
+                assert_eq!(
+                    fast_fn(bits, max_bits),
+                    match_vlc(bits, max_bits, table),
+                    "{name}: full-width mismatch for pat={pat:#x}"
+                );
+                assert_eq!(
+                    fast_fn(bits, 32),
+                    match_vlc(bits, 32, table),
+                    "{name}: 32-bit avail mismatch for pat={pat:#x}"
+                );
+            }
+            // Spot-check every partial avail width 0..max_bits across every codeword prefix.
+            for &e in table {
+                let full_bits = u32::from(e.code) << (32 - u32::from(e.len));
+                for avail in 0..=max_bits {
+                    let mask = if avail == 0 { 0 } else { !0u32 << (32 - avail) };
+                    let masked = full_bits & mask;
+                    assert_eq!(
+                        fast_fn(masked, avail),
+                        match_vlc(masked, avail, table),
+                        "{name}: partial avail={avail} mismatch for entry {e:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dct_luts_match_linear_reference_exhaustively() {
+        // Exhaustively verify all 2^17 = 131,072 17-bit patterns for B.14 and B.15.
+        for pat in 0u32..(1u32 << 17) {
+            let bits = pat << 15;
+            assert_eq!(
+                decode_dct_b14(bits, 17, false),
+                match_dct_table(bits, 17, DCT_B14),
+                "B14 avail=17 mismatch for pat={pat:#x}"
+            );
+            assert_eq!(
+                decode_dct_b15(bits, 17),
+                match_dct_table(bits, 17, DCT_B15),
+                "B15 avail=17 mismatch for pat={pat:#x}"
+            );
+            assert_eq!(
+                decode_dct_b14(bits, 32, false),
+                match_dct_table(bits, 32, DCT_B14),
+                "B14 avail=32 mismatch for pat={pat:#x}"
+            );
+            assert_eq!(
+                decode_dct_b15(bits, 32),
+                match_dct_table(bits, 32, DCT_B15),
+                "B15 avail=32 mismatch for pat={pat:#x}"
+            );
+        }
+        // Verify partial avail widths 0..=17 for every entry (both signs) in B.14 and B.15.
+        for &(is_b15, table) in &[(false, DCT_B14), (true, DCT_B15)] {
+            for &e in table {
+                for sign in [0u32, 1u32] {
+                    let mut bits = u32::from(e.code) << (32 - u32::from(e.len));
+                    if e.run != EOB_RUN && e.run != ESC_RUN {
+                        bits |= sign << (31 - u32::from(e.len));
+                    }
+                    for avail in 0..=17u32 {
+                        let mask = if avail == 0 { 0 } else { !0u32 << (32 - avail) };
+                        let masked = bits & mask;
+                        let got = if is_b15 {
+                            decode_dct_b15(masked, avail)
+                        } else {
+                            decode_dct_b14(masked, avail, false)
+                        };
+                        let expected = match_dct_table(masked, avail, table);
+                        assert_eq!(
+                            got, expected,
+                            "DCT partial mismatch is_b15={is_b15} avail={avail} e={e:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

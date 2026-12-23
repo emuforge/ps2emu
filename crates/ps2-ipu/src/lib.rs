@@ -28,10 +28,12 @@ use ps2_types::sched::{NEVER, Timed};
 
 use crate::tables::{
     DEFAULT_IQ_INTRA, DEFAULT_IQ_NON_INTRA, DctToken, QSCALE_NONLINEAR, SCAN_ALTERNATE,
-    SCAN_ZIGZAG, VLC_CBP, VLC_DC_SIZE_CHROMA, VLC_DC_SIZE_LUMA, VLC_DMVECTOR, VLC_MBAI,
-    VLC_MBTYPE_B, VLC_MBTYPE_D, VLC_MBTYPE_I, VLC_MBTYPE_P, VLC_MOTION_CODE, VlcMatch, ZIGZAG_INV,
-    decode_dct_b14, decode_dct_b15, match_vlc,
+    SCAN_ZIGZAG, VlcMatch, ZIGZAG_INV, decode_cbp, decode_dc_size_chroma, decode_dc_size_luma,
+    decode_dct_b14, decode_dct_b15, decode_dmvector, decode_mbai, decode_mbtype_b, decode_mbtype_d,
+    decode_mbtype_i, decode_mbtype_p, decode_motion_code,
 };
+#[cfg(test)]
+use crate::tables::{VLC_DC_SIZE_CHROMA, VLC_DC_SIZE_LUMA};
 
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"IPU ";
@@ -153,37 +155,59 @@ impl QwordFifo {
     }
 
     /// Pushes one quadword; returns `false` if full.
+    #[inline]
     pub fn push(&mut self, q: Qword) -> bool {
+        self.push_pair(q as u64, (q >> 64) as u64)
+    }
+
+    /// Pushes one quadword given as `(lo, hi)` 64-bit halves; returns `false` if full.
+    #[inline]
+    fn push_pair(&mut self, lo: u64, hi: u64) -> bool {
         if self.is_full() {
             return false;
         }
-        let tail = (usize::from(self.head) + usize::from(self.len)) % FIFO_QWORDS;
-        self.lo[tail] = q as u64;
-        self.hi[tail] = (q >> 64) as u64;
+        let tail = (usize::from(self.head) + usize::from(self.len)) & (FIFO_QWORDS - 1);
+        self.lo[tail] = lo;
+        self.hi[tail] = hi;
         self.len += 1;
         true
     }
 
     /// Pops the oldest quadword; returns `None` if empty.
+    #[inline]
     pub fn pop(&mut self) -> Option<Qword> {
+        let (lo, hi) = self.pop_pair()?;
+        Some(u128::from(lo) | (u128::from(hi) << 64))
+    }
+
+    /// Pops the oldest quadword as `(lo, hi)` 64-bit halves; returns `None` if empty.
+    #[inline]
+    fn pop_pair(&mut self) -> Option<(u64, u64)> {
         if self.is_empty() {
             return None;
         }
         let idx = usize::from(self.head);
-        let q = u128::from(self.lo[idx]) | (u128::from(self.hi[idx]) << 64);
-        self.head = ((idx + 1) % FIFO_QWORDS) as u8;
+        let pair = (self.lo[idx], self.hi[idx]);
+        self.head = ((idx + 1) & (FIFO_QWORDS - 1)) as u8;
         self.len -= 1;
-        Some(q)
+        Some(pair)
+    }
+
+    /// Peeks the `i`-th quadword as `(lo, hi)` without removing it.
+    #[inline]
+    fn peek_pair(&self, i: usize) -> Option<(u64, u64)> {
+        if i >= usize::from(self.len) {
+            return None;
+        }
+        let idx = (usize::from(self.head) + i) & (FIFO_QWORDS - 1);
+        Some((self.lo[idx], self.hi[idx]))
     }
 
     /// Peeks the `i`-th quadword from the front without removing it.
     #[must_use]
     pub fn peek(&self, i: usize) -> Option<Qword> {
-        if i >= usize::from(self.len) {
-            return None;
-        }
-        let idx = (usize::from(self.head) + i) % FIFO_QWORDS;
-        Some(u128::from(self.lo[idx]) | (u128::from(self.hi[idx]) << 64))
+        let (lo, hi) = self.peek_pair(i)?;
+        Some(u128::from(lo) | (u128::from(hi) << 64))
     }
 }
 
@@ -515,36 +539,25 @@ impl Ipu {
     }
 
     /// Moves quadwords from `in_fifo` into the 2-quadword internal buffer while space permits.
+    #[inline]
     fn refill_internal(&mut self) {
         while usize::from(self.fp) < INTERNAL_QWORDS {
-            let Some(q) = self.in_fifo.pop() else {
+            let Some((lo, hi)) = self.in_fifo.pop_pair() else {
                 break;
             };
             let idx = usize::from(self.fp);
-            self.internal_lo[idx] = q as u64;
-            self.internal_hi[idx] = (q >> 64) as u64;
+            self.internal_lo[idx] = lo;
+            self.internal_hi[idx] = hi;
             self.fp += 1;
         }
     }
 
     /// Total unread bits available across `internal` and `in_fifo`.
+    #[inline]
     #[must_use]
     pub fn available_bits(&self) -> u32 {
         let total = (u32::from(self.fp) + u32::from(self.in_fifo.len)) * 128;
         total.saturating_sub(u32::from(self.bp))
-    }
-
-    /// Fetches the `q_index`-th quadword starting from the front of the internal buffer.
-    fn quadword_at(&self, q_index: usize) -> Option<Qword> {
-        let fp = usize::from(self.fp);
-        if q_index < fp {
-            Some(
-                u128::from(self.internal_lo[q_index])
-                    | (u128::from(self.internal_hi[q_index]) << 64),
-            )
-        } else {
-            self.in_fifo.peek(q_index - fp)
-        }
     }
 
     /// Peeks up to 32 available bits left-aligned in the returned `u32` (unused low bits are `0`),
@@ -556,29 +569,30 @@ impl Ipu {
         if avail == 0 {
             return (0, 0);
         }
-        let base_bit = usize::from(self.bp);
-        let start_byte = base_bit / 8;
-        let bit_off = (base_bit & 7) as u32;
-        let need_bytes = ((bit_off as usize) + (avail as usize)).div_ceil(8);
-        let q0 = self.quadword_at(0).unwrap_or(0).to_le_bytes();
-        let q1 = if start_byte + need_bytes > 16 {
-            self.quadword_at(1).unwrap_or(0).to_le_bytes()
+        let base = u32::from(self.bp);
+        let (q0_lo, q0_hi, q1_lo) = if self.fp >= 2 {
+            (self.internal_lo[0], self.internal_hi[0], self.internal_lo[1])
+        } else if self.fp == 1 {
+            let next_lo = self.in_fifo.peek_pair(0).map_or(0, |(lo, _)| lo);
+            (self.internal_lo[0], self.internal_hi[0], next_lo)
         } else {
-            [0u8; 16]
+            let (lo0, hi0) = self.in_fifo.peek_pair(0).unwrap_or((0, 0));
+            let lo1 = self.in_fifo.peek_pair(1).map_or(0, |(lo, _)| lo);
+            (lo0, hi0, lo1)
         };
-        let mut acc = 0u64;
-        for i in 0..5usize {
-            let b = if i < need_bytes {
-                let idx = start_byte + i;
-                if idx < 16 { q0[idx] } else { q1[idx - 16] }
-            } else {
-                0
-            };
-            acc = (acc << 8) | u64::from(b);
+        let bits64 = if base < 64 {
+            let w0 = q0_lo.swap_bytes();
+            if base == 0 { w0 } else { (w0 << base) | (q0_hi.swap_bytes() >> (64 - base)) }
+        } else {
+            let sh = base - 64;
+            let w0 = q0_hi.swap_bytes();
+            if sh == 0 { w0 } else { (w0 << sh) | (q1_lo.swap_bytes() >> (64 - sh)) }
+        };
+        let mut bits = (bits64 >> 32) as u32;
+        if avail < 32 {
+            bits &= !0u32 << (32 - avail);
         }
-        let shifted = (acc << (24 + bit_off)) >> 32;
-        let mask = if avail == 32 { u32::MAX } else { !0u32 << (32 - avail) };
-        ((shifted as u32) & mask, avail)
+        (bits, avail)
     }
 
     /// Peeks `count` bits (`1..=32`, MSB-first within little-endian quadword bytes) without
@@ -597,31 +611,112 @@ impl Ipu {
     }
 
     /// Advances the bitstream pointer by `count` bits, consuming quadwords as `bp` crosses 128.
+    #[inline]
     fn advance_bits(&mut self, count: u32) -> bool {
-        self.refill_internal();
         if self.available_bits() < count {
             return false;
         }
+        if usize::from(self.fp) < INTERNAL_QWORDS && !self.in_fifo.is_empty() {
+            self.refill_internal();
+        }
         let mut new_bp = u32::from(self.bp) + count;
+        if new_bp < 128 {
+            self.bp = new_bp as u8;
+            return true;
+        }
         while new_bp >= 128 && self.fp > 0 {
             new_bp -= 128;
             self.internal_lo[0] = self.internal_lo[1];
             self.internal_hi[0] = self.internal_hi[1];
-            self.internal_lo[1] = 0;
-            self.internal_hi[1] = 0;
-            self.fp -= 1;
-            self.refill_internal();
+            if let Some((lo, hi)) = self.in_fifo.pop_pair() {
+                self.internal_lo[1] = lo;
+                self.internal_hi[1] = hi;
+                // `fp` remains 2 when it was 2; if it was 1 (impossible with non-empty fifo),
+                // shift down and keep consistent.
+                if self.fp < 2 {
+                    self.internal_lo[0] = lo;
+                    self.internal_hi[0] = hi;
+                    self.internal_lo[1] = 0;
+                    self.internal_hi[1] = 0;
+                }
+            } else {
+                self.internal_lo[1] = 0;
+                self.internal_hi[1] = 0;
+                self.fp -= 1;
+            }
         }
         self.bp = (new_bp & 0x7F) as u8;
-        self.refill_internal();
+        if usize::from(self.fp) < INTERNAL_QWORDS && !self.in_fifo.is_empty() {
+            self.refill_internal();
+        }
         true
     }
 
+    /// Consumes one quadword directly into `dst` when `bp == 0`, or via 4x32-bit reads otherwise.
+    #[inline]
+    fn pop_bitstream_qword_bytes(&mut self, dst: &mut [u8; 16]) {
+        if self.bp == 0 {
+            if self.fp == 0 {
+                self.refill_internal();
+            }
+            dst[0..8].copy_from_slice(&self.internal_lo[0].to_le_bytes());
+            dst[8..16].copy_from_slice(&self.internal_hi[0].to_le_bytes());
+            self.internal_lo[0] = self.internal_lo[1];
+            self.internal_hi[0] = self.internal_hi[1];
+            if let Some((lo, hi)) = self.in_fifo.pop_pair() {
+                if self.fp >= 2 {
+                    self.internal_lo[1] = lo;
+                    self.internal_hi[1] = hi;
+                } else {
+                    self.internal_lo[0] = lo;
+                    self.internal_hi[0] = hi;
+                    self.internal_lo[1] = 0;
+                    self.internal_hi[1] = 0;
+                }
+            } else {
+                self.internal_lo[1] = 0;
+                self.internal_hi[1] = 0;
+                self.fp = self.fp.saturating_sub(1);
+            }
+        } else {
+            for chunk in dst.as_chunks_mut::<4>().0 {
+                let w = self.peek_bits(32).unwrap_or(0);
+                self.advance_bits(32);
+                chunk.copy_from_slice(&w.to_be_bytes());
+            }
+        }
+    }
+
     /// Reads 1 aligned/unaligned byte (8 bits) from the bitstream if available.
+    #[inline]
     fn read_bitstream_byte(&mut self) -> Option<u8> {
         let v = self.peek_bits(8)?;
         self.advance_bits(8);
         Some(v as u8)
+    }
+
+    /// Flushes as many quadwords as fit from `mb_out[mb_out_pos..mb_out_len]` into `out_fifo`.
+    #[inline]
+    fn flush_mb_out_to_fifo(&mut self) {
+        let avail_qw = usize::from(self.mb_out_len.saturating_sub(self.mb_out_pos)) >> 4;
+        let free_qw = FIFO_QWORDS.saturating_sub(self.out_fifo.len());
+        let count = avail_qw.min(free_qw);
+        if count == 0 {
+            return;
+        }
+        let pos = usize::from(self.mb_out_pos);
+        let byte_len = count << 4;
+        let (chunks, _) = self.mb_out[pos..pos + byte_len].as_chunks::<16>();
+        let mut tail =
+            (usize::from(self.out_fifo.head) + usize::from(self.out_fifo.len)) & (FIFO_QWORDS - 1);
+        for chunk in chunks {
+            let (halves, _) = chunk.as_chunks::<8>();
+            self.out_fifo.lo[tail] = u64::from_le_bytes(halves[0]);
+            self.out_fifo.hi[tail] = u64::from_le_bytes(halves[1]);
+            tail = (tail + 1) & (FIFO_QWORDS - 1);
+        }
+        self.out_fifo.len += count as u8;
+        self.mb_out_pos += byte_len as u16;
     }
 
     /// Computes `IPU_TOP` (`10002030h`, ps2tek "IPU I/O Registers"): next 32 bits of the
@@ -927,24 +1022,24 @@ impl Ipu {
             self.skip_bits_left = 0;
         }
         let tbl = (self.active_opt >> 26) & 3;
-        let table = match tbl {
-            0 => VLC_MBAI,
+        let (bits, avail) = self.peek_bits_left_aligned();
+        let matched = match tbl {
+            0 => decode_mbai(bits, avail),
             1 => match (self.ctrl >> 24) & 7 {
-                1 => VLC_MBTYPE_I,
-                2 => VLC_MBTYPE_P,
-                3 => VLC_MBTYPE_B,
-                4 => VLC_MBTYPE_D,
+                1 => decode_mbtype_i(bits, avail),
+                2 => decode_mbtype_p(bits, avail),
+                3 => decode_mbtype_b(bits, avail),
+                4 => decode_mbtype_d(bits, avail),
                 _ => {
                     self.ctrl |= ctrl_bits::ECD;
                     self.active_cmd = ActiveCmd::Idle;
                     return;
                 }
             },
-            2 => VLC_MOTION_CODE,
-            _ => VLC_DMVECTOR,
+            2 => decode_motion_code(bits, avail),
+            _ => decode_dmvector(bits, avail),
         };
-        let (bits, avail) = self.peek_bits_left_aligned();
-        match match_vlc(bits, avail, table) {
+        match matched {
             VlcMatch::Hit(val, len) => {
                 self.advance_bits(u32::from(len));
                 self.cmd_result = (u32::from(len) << 16) | u32::from(val as u16);
@@ -1028,7 +1123,7 @@ impl Ipu {
                         self.active_cmd = ActiveCmd::Idle;
                         return;
                     }
-                    match match_vlc(bits, avail, VLC_MBAI) {
+                    match decode_mbai(bits, avail) {
                         VlcMatch::Hit(val, len) => {
                             self.advance_bits(u32::from(len));
                             if val == 34 {
@@ -1056,7 +1151,7 @@ impl Ipu {
                 }
                 PHASE_IDEC_MBTYPE => {
                     let (bits, avail) = self.peek_bits_left_aligned();
-                    match match_vlc(bits, avail, VLC_MBTYPE_I) {
+                    match decode_mbtype_i(bits, avail) {
                         VlcMatch::Hit(val, len) => {
                             self.advance_bits(u32::from(len));
                             self.idec_has_quant = (val & 0x10) != 0;
@@ -1102,7 +1197,7 @@ impl Ipu {
                 }
                 PHASE_READ_CBP => {
                     let (bits, avail) = self.peek_bits_left_aligned();
-                    match match_vlc(bits, avail, VLC_CBP) {
+                    match decode_cbp(bits, avail) {
                         VlcMatch::Hit(val, len) => {
                             self.advance_bits(u32::from(len));
                             self.bdec_cbp = (val as u8) & 0x3F;
@@ -1153,9 +1248,13 @@ impl Ipu {
                     } else {
                         usize::from(self.bdec_block_idx - 3)
                     };
-                    let table = if cc == 0 { VLC_DC_SIZE_LUMA } else { VLC_DC_SIZE_CHROMA };
                     let (bits, avail) = self.peek_bits_left_aligned();
-                    match match_vlc(bits, avail, table) {
+                    let matched = if cc == 0 {
+                        decode_dc_size_luma(bits, avail)
+                    } else {
+                        decode_dc_size_chroma(bits, avail)
+                    };
+                    match matched {
                         VlcMatch::Hit(size, len) => {
                             let size_u = size as u32;
                             let total = u32::from(len) + size_u;
@@ -1163,10 +1262,19 @@ impl Ipu {
                                 self.waiting_for_input = true;
                                 return;
                             }
-                            self.advance_bits(u32::from(len));
                             let diff = if size_u == 0 {
+                                self.advance_bits(u32::from(len));
                                 0i32
+                            } else if total <= avail {
+                                let raw = (bits << u32::from(len)) >> (32 - size_u);
+                                self.advance_bits(total);
+                                if (raw & (1u32 << (size_u - 1))) != 0 {
+                                    raw as i32
+                                } else {
+                                    (raw as i32) - ((1i32 << size_u) - 1)
+                                }
                             } else {
+                                self.advance_bits(u32::from(len));
                                 let raw = self.peek_bits(size as u8).unwrap_or(0);
                                 self.advance_bits(size_u);
                                 if (raw & (1u32 << (size_u - 1))) != 0 {
@@ -1205,116 +1313,121 @@ impl Ipu {
                     } else {
                         i32::from(self.bdec_qsc & 0x1F) * 2
                     };
-                    let use_b15 = self.bdec_mbi && ivf && !mp1;
+                    let mbi = self.bdec_mbi;
+                    let use_b15 = mbi && ivf && !mp1;
 
-                    let (bits, avail) = self.peek_bits_left_aligned();
-                    let first_non_intra = !self.bdec_mbi && self.bdec_coeff_idx == 0;
-                    let matched = if use_b15 {
-                        decode_dct_b15(bits, avail)
-                    } else {
-                        decode_dct_b14(bits, avail, first_non_intra)
-                    };
-                    let (run, level) = match matched {
-                        VlcMatch::NeedMoreBits => {
-                            self.waiting_for_input = true;
-                            return;
-                        }
-                        VlcMatch::Error => {
+                    loop {
+                        let (bits, avail) = self.peek_bits_left_aligned();
+                        let matched = if use_b15 {
+                            decode_dct_b15(bits, avail)
+                        } else {
+                            decode_dct_b14(bits, avail, !mbi && self.bdec_coeff_idx == 0)
+                        };
+                        let (run, level) = match matched {
+                            VlcMatch::NeedMoreBits => {
+                                self.waiting_for_input = true;
+                                return;
+                            }
+                            VlcMatch::Error => {
+                                self.ctrl |= ctrl_bits::ECD;
+                                self.active_cmd = ActiveCmd::Idle;
+                                return;
+                            }
+                            VlcMatch::Hit(DctToken::Eob, len) => {
+                                self.advance_bits(u32::from(len));
+                                self.finalize_bdec_block(is_idec, mp1);
+                                self.bdec_block_idx += 1;
+                                self.bdec_phase = PHASE_BLOCK_START;
+                                break;
+                            }
+                            VlcMatch::Hit(DctToken::RunLevel(run, lvl), len) => {
+                                self.advance_bits(u32::from(len));
+                                (run, i32::from(lvl))
+                            }
+                            VlcMatch::Hit(DctToken::Escape, len) => {
+                                if !mp1 {
+                                    let need = u32::from(len) + 18;
+                                    if self.available_bits() < need {
+                                        self.waiting_for_input = true;
+                                        return;
+                                    }
+                                    if need <= avail {
+                                        let payload = (bits << u32::from(len)) >> 14;
+                                        self.advance_bits(need);
+                                        let run = (payload >> 12) as u8;
+                                        let raw12 = payload & 0xFFF;
+                                        let lvl = ((raw12 << 20) as i32) >> 20;
+                                        (run, lvl)
+                                    } else {
+                                        self.advance_bits(u32::from(len));
+                                        let run = self.peek_bits(6).unwrap_or(0) as u8;
+                                        self.advance_bits(6);
+                                        let raw12 = self.peek_bits(12).unwrap_or(0);
+                                        self.advance_bits(12);
+                                        let lvl = ((raw12 << 20) as i32) >> 20;
+                                        (run, lvl)
+                                    }
+                                } else {
+                                    let base_need = u32::from(len) + 14;
+                                    if self.available_bits() < base_need {
+                                        self.waiting_for_input = true;
+                                        return;
+                                    }
+                                    let peek14 = self.peek_bits(len + 14).unwrap_or(0);
+                                    let raw8 = (peek14 & 0xFF) as u8;
+                                    let extra = if raw8 == 0x00 || raw8 == 0x80 { 8 } else { 0 };
+                                    if self.available_bits() < base_need + extra {
+                                        self.waiting_for_input = true;
+                                        return;
+                                    }
+                                    self.advance_bits(u32::from(len));
+                                    let run = self.peek_bits(6).unwrap_or(0) as u8;
+                                    self.advance_bits(6);
+                                    let raw8 = self.peek_bits(8).unwrap_or(0) as u8;
+                                    self.advance_bits(8);
+                                    let lvl = if raw8 == 0x00 {
+                                        let ext = self.peek_bits(8).unwrap_or(0) as i32;
+                                        self.advance_bits(8);
+                                        ext
+                                    } else if raw8 == 0x80 {
+                                        let ext = self.peek_bits(8).unwrap_or(0) as i32;
+                                        self.advance_bits(8);
+                                        ext - 256
+                                    } else {
+                                        i32::from(raw8 as i8)
+                                    };
+                                    (run, lvl)
+                                }
+                            }
+                        };
+
+                        let k = usize::from(self.bdec_coeff_idx) + usize::from(run);
+                        if k >= 64 {
                             self.ctrl |= ctrl_bits::ECD;
                             self.active_cmd = ActiveCmd::Idle;
                             return;
                         }
-                        VlcMatch::Hit(DctToken::Eob, len) => {
-                            self.advance_bits(u32::from(len));
-                            self.finalize_bdec_block(is_idec, mp1);
-                            self.bdec_block_idx += 1;
-                            self.bdec_phase = PHASE_BLOCK_START;
-                            continue;
+                        let raster = usize::from(scan[k]);
+                        let w_idx = usize::from(ZIGZAG_INV[raster]);
+                        let w = i32::from(if mbi {
+                            self.iq_intra[w_idx]
+                        } else {
+                            self.iq_non_intra[w_idx]
+                        });
+                        let mut val = if mbi {
+                            (2 * level * w * q_scale) / 32
+                        } else {
+                            ((2 * level + level.signum()) * w * q_scale) / 32
+                        };
+                        if mp1 && val != 0 && (val & 1) == 0 {
+                            val -= val.signum();
                         }
-                        VlcMatch::Hit(DctToken::RunLevel(run, lvl), len) => {
-                            self.advance_bits(u32::from(len));
-                            (run, i32::from(lvl))
-                        }
-                        VlcMatch::Hit(DctToken::Escape, len) => {
-                            if !mp1 {
-                                let need = u32::from(len) + 18;
-                                if self.available_bits() < need {
-                                    self.waiting_for_input = true;
-                                    return;
-                                }
-                                self.advance_bits(u32::from(len));
-                                let run = self.peek_bits(6).unwrap_or(0) as u8;
-                                self.advance_bits(6);
-                                let raw12 = self.peek_bits(12).unwrap_or(0);
-                                self.advance_bits(12);
-                                let lvl = ((raw12 << 20) as i32) >> 20;
-                                (run, lvl)
-                            } else {
-                                let base_need = u32::from(len) + 14;
-                                if self.available_bits() < base_need {
-                                    self.waiting_for_input = true;
-                                    return;
-                                }
-                                let peek14 = self.peek_bits(len + 14).unwrap_or(0);
-                                let raw8 = (peek14 & 0xFF) as u8;
-                                let extra = if raw8 == 0x00 || raw8 == 0x80 { 8 } else { 0 };
-                                if self.available_bits() < base_need + extra {
-                                    self.waiting_for_input = true;
-                                    return;
-                                }
-                                self.advance_bits(u32::from(len));
-                                let run = self.peek_bits(6).unwrap_or(0) as u8;
-                                self.advance_bits(6);
-                                let raw8 = self.peek_bits(8).unwrap_or(0) as u8;
-                                self.advance_bits(8);
-                                let lvl = if raw8 == 0x00 {
-                                    let ext = self.peek_bits(8).unwrap_or(0) as i32;
-                                    self.advance_bits(8);
-                                    ext
-                                } else if raw8 == 0x80 {
-                                    let ext = self.peek_bits(8).unwrap_or(0) as i32;
-                                    self.advance_bits(8);
-                                    ext - 256
-                                } else {
-                                    i32::from(raw8 as i8)
-                                };
-                                (run, lvl)
-                            }
-                        }
-                    };
-
-                    let k = usize::from(self.bdec_coeff_idx) + usize::from(run);
-                    if k >= 64 {
-                        self.ctrl |= ctrl_bits::ECD;
-                        self.active_cmd = ActiveCmd::Idle;
-                        return;
+                        self.bdec_coeffs[raster] = val.clamp(-2048, 2047) as i16;
+                        self.bdec_coeff_idx = (k + 1) as u8;
                     }
-                    let raster = usize::from(scan[k]);
-                    let w_idx = usize::from(ZIGZAG_INV[raster]);
-                    let w = i32::from(if self.bdec_mbi {
-                        self.iq_intra[w_idx]
-                    } else {
-                        self.iq_non_intra[w_idx]
-                    });
-                    let mut val = if self.bdec_mbi {
-                        (2 * level * w * q_scale) / 32
-                    } else {
-                        ((2 * level + level.signum()) * w * q_scale) / 32
-                    };
-                    if mp1 && val != 0 && (val & 1) == 0 {
-                        val -= val.signum();
-                    }
-                    self.bdec_coeffs[raster] = val.clamp(-2048, 2047) as i16;
-                    self.bdec_coeff_idx = (k + 1) as u8;
                 }
                 PHASE_FLUSH_OUT => {
-                    while self.mb_out_pos < self.mb_out_len && !self.out_fifo.is_full() {
-                        let p = usize::from(self.mb_out_pos);
-                        let mut raw = [0u8; 16];
-                        raw.copy_from_slice(&self.mb_out[p..p + 16]);
-                        self.out_fifo.push(u128::from_le_bytes(raw));
-                        self.mb_out_pos += 16;
-                    }
+                    self.flush_mb_out_to_fifo();
                     if self.mb_out_pos < self.mb_out_len {
                         return;
                     }
@@ -1338,47 +1451,73 @@ impl Ipu {
     /// Applies MPEG-2 mismatch control, runs 8×8 IDCT on `bdec_coeffs`, and stores the
     /// clamped block samples into `mb_out` (`BDEC`, 768 B `i16`) or `mb_in` (`IDEC`, 384 B `u8`).
     fn finalize_bdec_block(&mut self, is_idec: bool, mp1: bool) {
-        if !mp1 {
-            let sum: i32 = self.bdec_coeffs.iter().map(|&c| i32::from(c)).sum();
-            if (sum & 1) == 0 {
-                self.bdec_coeffs[63] ^= 1;
-            }
+        let mut sum = i32::from(self.bdec_coeffs[0]);
+        let mut ac_or = 0i16;
+        for &c in &self.bdec_coeffs[1..] {
+            sum += i32::from(c);
+            ac_or |= c;
         }
-        idct::idct_8x8(&mut self.bdec_coeffs);
+        if !mp1 && (sum & 1) == 0 {
+            self.bdec_coeffs[63] ^= 1;
+            ac_or |= self.bdec_coeffs[63];
+        }
 
         let blk = self.bdec_block_idx;
         let dt = self.bdec_dt;
-        let intra = self.bdec_mbi;
+        let (row_base, row_stride): (usize, usize) = match blk {
+            0 => (0, if dt { 32 } else { 16 }),
+            1 => (8, if dt { 32 } else { 16 }),
+            2 => (if dt { 16 } else { 128 }, if dt { 32 } else { 16 }),
+            3 => (if dt { 24 } else { 136 }, if dt { 32 } else { 16 }),
+            4 => (256, 8),
+            _ => (320, 8),
+        };
+
+        if ac_or == 0 {
+            // Pure DC-only block: exact match to `idct_8x8` (`((dc << 3) + 32) >> 6 == (dc + 4) >> 3`).
+            let dc = ((i32::from(self.bdec_coeffs[0]) + 4) >> 3) as i16;
+            self.bdec_coeffs.fill(dc);
+            if is_idec {
+                let s = dc.clamp(0, 255) as u8;
+                for r in 0..8usize {
+                    let dst = row_base + r * row_stride;
+                    self.mb_in[dst..dst + 8].fill(s);
+                }
+            } else {
+                let (lo, hi) = if self.bdec_mbi { (0i16, 255i16) } else { (-256i16, 255i16) };
+                let bytes = dc.clamp(lo, hi).to_le_bytes();
+                let mut row16 = [0u8; 16];
+                for chunk in row16.as_chunks_mut::<2>().0 {
+                    chunk.copy_from_slice(&bytes);
+                }
+                for r in 0..8usize {
+                    let off = (row_base + r * row_stride) * 2;
+                    self.mb_out[off..off + 16].copy_from_slice(&row16);
+                }
+            }
+            return;
+        }
+
+        idct::idct_8x8(&mut self.bdec_coeffs);
+
         if is_idec {
             for r in 0..8usize {
+                let src = &self.bdec_coeffs[r * 8..r * 8 + 8];
+                let dst = &mut self.mb_in[row_base + r * row_stride..row_base + r * row_stride + 8];
                 for c in 0..8usize {
-                    let s = self.bdec_coeffs[r * 8 + c].clamp(0, 255) as u8;
-                    let dst = match blk {
-                        0 => (if dt { r * 2 } else { r }) * 16 + c,
-                        1 => (if dt { r * 2 } else { r }) * 16 + 8 + c,
-                        2 => (if dt { r * 2 + 1 } else { 8 + r }) * 16 + c,
-                        3 => (if dt { r * 2 + 1 } else { 8 + r }) * 16 + 8 + c,
-                        4 => 256 + r * 8 + c,
-                        _ => 320 + r * 8 + c,
-                    };
-                    self.mb_in[dst] = s;
+                    dst[c] = src[c].clamp(0, 255) as u8;
                 }
             }
         } else {
-            let (lo, hi) = if intra { (0i16, 255i16) } else { (-256i16, 255i16) };
+            let (lo, hi) = if self.bdec_mbi { (0i16, 255i16) } else { (-256i16, 255i16) };
             for r in 0..8usize {
+                let src = &self.bdec_coeffs[r * 8..r * 8 + 8];
+                let off = (row_base + r * row_stride) * 2;
+                let dst = &mut self.mb_out[off..off + 16];
                 for c in 0..8usize {
-                    let s = self.bdec_coeffs[r * 8 + c].clamp(lo, hi);
-                    let dst_idx = match blk {
-                        0 => (if dt { r * 2 } else { r }) * 16 + c,
-                        1 => (if dt { r * 2 } else { r }) * 16 + 8 + c,
-                        2 => (if dt { r * 2 + 1 } else { 8 + r }) * 16 + c,
-                        3 => (if dt { r * 2 + 1 } else { 8 + r }) * 16 + 8 + c,
-                        4 => 256 + r * 8 + c,
-                        _ => 320 + r * 8 + c,
-                    };
-                    let off = dst_idx * 2;
-                    self.mb_out[off..off + 2].copy_from_slice(&s.to_le_bytes());
+                    let s = src[c].clamp(lo, hi).to_le_bytes();
+                    dst[c * 2] = s[0];
+                    dst[c * 2 + 1] = s[1];
                 }
             }
         }
@@ -1388,12 +1527,8 @@ impl Ipu {
     /// flushes 16-byte quadwords from `mb_out` into `out_fifo` without heap allocation.
     fn step_macroblock_converter(&mut self, in_size: usize, is_pack: bool) {
         // First flush any pending converted output quadwords.
-        while self.mb_out_pos < self.mb_out_len && !self.out_fifo.is_full() {
-            let p = usize::from(self.mb_out_pos);
-            let mut raw = [0u8; 16];
-            raw.copy_from_slice(&self.mb_out[p..p + 16]);
-            self.out_fifo.push(u128::from_le_bytes(raw));
-            self.mb_out_pos += 16;
+        if self.mb_out_pos < self.mb_out_len {
+            self.flush_mb_out_to_fifo();
         }
         if self.mb_out_pos < self.mb_out_len {
             return;
@@ -1412,9 +1547,7 @@ impl Ipu {
         while usize::from(self.progress_bytes) < in_size && self.available_bits() >= 128 {
             let dst = usize::from(self.progress_bytes);
             let mut q = [0u8; 16];
-            for byte in &mut q {
-                *byte = self.read_bitstream_byte().unwrap_or(0);
-            }
+            self.pop_bitstream_qword_bytes(&mut q);
             self.mb_in[dst..dst + 16].copy_from_slice(&q);
             self.progress_bytes += 16;
         }
@@ -1431,13 +1564,7 @@ impl Ipu {
         }
 
         // Push as many converted quadwords as immediately fit in `out_fifo`.
-        while self.mb_out_pos < self.mb_out_len && !self.out_fifo.is_full() {
-            let p = usize::from(self.mb_out_pos);
-            let mut raw = [0u8; 16];
-            raw.copy_from_slice(&self.mb_out[p..p + 16]);
-            self.out_fifo.push(u128::from_le_bytes(raw));
-            self.mb_out_pos += 16;
-        }
+        self.flush_mb_out_to_fifo();
         if self.mb_out_pos >= self.mb_out_len && self.mb_out_len > 0 {
             self.mb_out_pos = 0;
             self.mb_out_len = 0;
@@ -1461,37 +1588,137 @@ impl Ipu {
     fn convert_csc_inner(&mut self, ofm_rgb16: bool, sgn: bool) {
         self.mb_out_pos = 0;
         self.mb_out_len = if ofm_rgb16 { 512 } else { 1024 };
-        for py in 0..16usize {
-            for px in 0..16usize {
-                let y = i32::from(self.mb_in[py * 16 + px]);
-                let chroma_idx = (py / 2) * 8 + (px / 2);
-                let cb = i32::from(self.mb_in[256 + chroma_idx]) - 128;
-                let cr = i32::from(self.mb_in[320 + chroma_idx]) - 128;
-                // ITU-R BT.601 integer approximation (scaled by 256).
-                let c = (y - 16).max(0) * 298;
-                let mut r = ((c + 409 * cr + 128) >> 8).clamp(0, 255) as u8;
-                let mut g = ((c - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8;
-                let mut b = ((c + 516 * cb + 128) >> 8).clamp(0, 255) as u8;
-                let lum = u16::from(r).max(u16::from(g)).max(u16::from(b));
-                if sgn {
-                    r = r.wrapping_sub(128);
-                    g = g.wrapping_sub(128);
-                    b = b.wrapping_sub(128);
+        let th0 = self.th0;
+        let th1 = self.th1;
+        let y_plane = &self.mb_in[0..256];
+        let cb_plane = &self.mb_in[256..320];
+        let cr_plane = &self.mb_in[320..384];
+        let mb_out = &mut self.mb_out;
+
+        if !ofm_rgb16 && !sgn {
+            let out_pixels = mb_out[..1024].as_chunks_mut::<4>().0;
+            if th0 == 0 && th1 == 0 {
+                for cy in 0..8usize {
+                    let mut r_chr = [0i32; 16];
+                    let mut g_chr = [0i32; 16];
+                    let mut b_chr = [0i32; 16];
+                    let cb_row = &cb_plane[cy * 8..cy * 8 + 8];
+                    let cr_row = &cr_plane[cy * 8..cy * 8 + 8];
+                    for cx in 0..8usize {
+                        let cb = i32::from(cb_row[cx]) - 128;
+                        let cr = i32::from(cr_row[cx]) - 128;
+                        let rc = 409 * cr + 128;
+                        let gc = -100 * cb - 208 * cr + 128;
+                        let bc = 516 * cb + 128;
+                        r_chr[cx * 2] = rc;
+                        r_chr[cx * 2 + 1] = rc;
+                        g_chr[cx * 2] = gc;
+                        g_chr[cx * 2 + 1] = gc;
+                        b_chr[cx * 2] = bc;
+                        b_chr[cx * 2 + 1] = bc;
+                    }
+                    for row in 0..2usize {
+                        let ry = cy * 2 + row;
+                        let y_row = &y_plane[ry * 16..ry * 16 + 16];
+                        let dst_row = &mut out_pixels[ry * 16..ry * 16 + 16];
+                        for px in 0..16usize {
+                            let c = (i32::from(y_row[px]) - 16).max(0) * 298;
+                            let r = ((c + r_chr[px]) >> 8).clamp(0, 255) as u8;
+                            let g = ((c + g_chr[px]) >> 8).clamp(0, 255) as u8;
+                            let b = ((c + b_chr[px]) >> 8).clamp(0, 255) as u8;
+                            dst_row[px] = [r, g, b, 0x80];
+                        }
+                    }
                 }
-                let idx = py * 16 + px;
-                if ofm_rgb16 {
-                    let a_bit = if lum < self.th0 { 0u16 } else { 0x8000u16 };
-                    let p16 = rgb888_to_rgb555(r, g, b) | a_bit;
-                    self.mb_out[idx * 2..idx * 2 + 2].copy_from_slice(&p16.to_le_bytes());
-                } else {
-                    let alpha = if lum < self.th0 {
-                        0x00u8
-                    } else if lum < self.th1 {
-                        0x40u8
+            } else {
+                for cy in 0..8usize {
+                    let mut r_chr = [0i32; 16];
+                    let mut g_chr = [0i32; 16];
+                    let mut b_chr = [0i32; 16];
+                    let cb_row = &cb_plane[cy * 8..cy * 8 + 8];
+                    let cr_row = &cr_plane[cy * 8..cy * 8 + 8];
+                    for cx in 0..8usize {
+                        let cb = i32::from(cb_row[cx]) - 128;
+                        let cr = i32::from(cr_row[cx]) - 128;
+                        let rc = 409 * cr + 128;
+                        let gc = -100 * cb - 208 * cr + 128;
+                        let bc = 516 * cb + 128;
+                        r_chr[cx * 2] = rc;
+                        r_chr[cx * 2 + 1] = rc;
+                        g_chr[cx * 2] = gc;
+                        g_chr[cx * 2 + 1] = gc;
+                        b_chr[cx * 2] = bc;
+                        b_chr[cx * 2 + 1] = bc;
+                    }
+                    for row in 0..2usize {
+                        let ry = cy * 2 + row;
+                        let y_row = &y_plane[ry * 16..ry * 16 + 16];
+                        let dst_row = &mut out_pixels[ry * 16..ry * 16 + 16];
+                        for px in 0..16usize {
+                            let c = (i32::from(y_row[px]) - 16).max(0) * 298;
+                            let r = ((c + r_chr[px]) >> 8).clamp(0, 255) as u8;
+                            let g = ((c + g_chr[px]) >> 8).clamp(0, 255) as u8;
+                            let b = ((c + b_chr[px]) >> 8).clamp(0, 255) as u8;
+                            let lum = u16::from(r.max(g).max(b));
+                            let alpha = if lum < th0 {
+                                0x00u8
+                            } else if lum < th1 {
+                                0x40u8
+                            } else {
+                                0x80u8
+                            };
+                            dst_row[px] = [r, g, b, alpha];
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        for cy in 0..8usize {
+            let y_row0 = cy * 32;
+            let y_row1 = y_row0 + 16;
+            let chr_row = cy * 8;
+            for cx in 0..8usize {
+                let cb = i32::from(cb_plane[chr_row + cx]) - 128;
+                let cr = i32::from(cr_plane[chr_row + cx]) - 128;
+                let r_chr = 409 * cr + 128;
+                let g_chr = -100 * cb - 208 * cr + 128;
+                let b_chr = 516 * cb + 128;
+                let x = cx * 2;
+                let idxs = [y_row0 + x, y_row0 + x + 1, y_row1 + x, y_row1 + x + 1];
+                for idx in idxs {
+                    let c = (i32::from(y_plane[idx]) - 16).max(0) * 298;
+                    let mut r = ((c + r_chr) >> 8).clamp(0, 255) as u8;
+                    let mut g = ((c + g_chr) >> 8).clamp(0, 255) as u8;
+                    let mut b = ((c + b_chr) >> 8).clamp(0, 255) as u8;
+                    let lum = u16::from(r.max(g).max(b));
+                    if sgn {
+                        r = r.wrapping_sub(128);
+                        g = g.wrapping_sub(128);
+                        b = b.wrapping_sub(128);
+                    }
+                    if ofm_rgb16 {
+                        let a_bit = if lum < th0 { 0u16 } else { 0x8000u16 };
+                        let p16 = rgb888_to_rgb555(r, g, b) | a_bit;
+                        let off = idx * 2;
+                        let bytes = p16.to_le_bytes();
+                        mb_out[off] = bytes[0];
+                        mb_out[off + 1] = bytes[1];
                     } else {
-                        0x80u8
-                    };
-                    self.mb_out[idx * 4..idx * 4 + 4].copy_from_slice(&[r, g, b, alpha]);
+                        let alpha = if lum < th0 {
+                            0x00u8
+                        } else if lum < th1 {
+                            0x40u8
+                        } else {
+                            0x80u8
+                        };
+                        let off = idx * 4;
+                        mb_out[off] = r;
+                        mb_out[off + 1] = g;
+                        mb_out[off + 2] = b;
+                        mb_out[off + 3] = alpha;
+                    }
                 }
             }
         }
@@ -1744,11 +1971,14 @@ impl DmaPeer for IpuFromDma<'_> {
         }
         let mut moved = 0usize;
         for slot in data.iter_mut() {
-            let Some(q) = self.ipu.pop_out_qword() else {
+            let Some(q) = self.ipu.out_fifo.pop() else {
                 break;
             };
             *slot = q;
             moved += 1;
+        }
+        if moved > 0 {
+            self.ipu.schedule_if_runnable();
         }
         moved
     }
@@ -1776,10 +2006,26 @@ impl DmaPeer for IpuToDma<'_> {
         }
         let mut moved = 0usize;
         for &q in data.iter() {
-            if !self.ipu.push_in_qword(q) {
+            let lo = q as u64;
+            let hi = (q >> 64) as u64;
+            if usize::from(self.ipu.fp) < INTERNAL_QWORDS && self.ipu.in_fifo.is_empty() {
+                let idx = usize::from(self.ipu.fp);
+                self.ipu.internal_lo[idx] = lo;
+                self.ipu.internal_hi[idx] = hi;
+                self.ipu.fp += 1;
+                moved += 1;
+            } else if self.ipu.in_fifo.push_pair(lo, hi) {
+                moved += 1;
+            } else {
                 break;
             }
-            moved += 1;
+        }
+        if moved > 0 {
+            if usize::from(self.ipu.fp) < INTERNAL_QWORDS && !self.ipu.in_fifo.is_empty() {
+                self.ipu.refill_internal();
+            }
+            self.ipu.waiting_for_input = false;
+            self.ipu.schedule_if_runnable();
         }
         moved
     }
@@ -2649,5 +2895,148 @@ mod tests {
         assert!(ipu.advance_bits(7));
         assert_eq!(ipu.available_bits(), 0);
         assert_eq!(ipu.read64(reg::TOP, 0).0, 1u64 << 63);
+    }
+
+    #[test]
+    fn peek_bits_left_aligned_matches_byte_reference_all_positions() {
+        let ref_peek = |ipu: &Ipu| -> (u32, u32) {
+            let avail = ipu.available_bits().min(32);
+            if avail == 0 {
+                return (0, 0);
+            }
+            let q_at = |q_index: usize| -> Option<Qword> {
+                let fp = usize::from(ipu.fp);
+                if q_index < fp {
+                    Some(
+                        u128::from(ipu.internal_lo[q_index])
+                            | (u128::from(ipu.internal_hi[q_index]) << 64),
+                    )
+                } else {
+                    ipu.in_fifo.peek(q_index - fp)
+                }
+            };
+            let base_bit = usize::from(ipu.bp);
+            let start_byte = base_bit / 8;
+            let bit_off = (base_bit & 7) as u32;
+            let need_bytes = ((bit_off as usize) + (avail as usize)).div_ceil(8);
+            let q0 = q_at(0).unwrap_or(0).to_le_bytes();
+            let q1 = if start_byte + need_bytes > 16 {
+                q_at(1).unwrap_or(0).to_le_bytes()
+            } else {
+                [0u8; 16]
+            };
+            let mut acc = 0u64;
+            for i in 0..5usize {
+                let b = if i < need_bytes {
+                    let idx = start_byte + i;
+                    if idx < 16 { q0[idx] } else { q1[idx - 16] }
+                } else {
+                    0
+                };
+                acc = (acc << 8) | u64::from(b);
+            }
+            let shifted = (acc << (24 + bit_off)) >> 32;
+            let mask = if avail == 32 { u32::MAX } else { !0u32 << (32 - avail) };
+            ((shifted as u32) & mask, avail)
+        };
+
+        let q0: u128 = 0xFEDC_BA98_7654_3210_0123_4567_89AB_CDEF;
+        let q1: u128 = 0xA55A_5AA5_1357_9BDF_2468_ACE0_DEAD_BEEF;
+        for fp in 0..=2u8 {
+            for fifo_len in 0..=2usize {
+                for bp in 0..128u8 {
+                    let mut ipu = Ipu { bp, fp, ..Default::default() };
+                    if fp >= 1 {
+                        ipu.internal_lo[0] = q0 as u64;
+                        ipu.internal_hi[0] = (q0 >> 64) as u64;
+                    }
+                    if fp >= 2 {
+                        ipu.internal_lo[1] = q1 as u64;
+                        ipu.internal_hi[1] = (q1 >> 64) as u64;
+                    }
+                    for i in 0..fifo_len {
+                        ipu.in_fifo.push(if i == 0 { q1 } else { q0 });
+                    }
+                    assert_eq!(
+                        ipu.peek_bits_left_aligned(),
+                        ref_peek(&ipu),
+                        "mismatch at fp={fp} fifo_len={fifo_len} bp={bp}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn convert_csc_inner_matches_scalar_reference_all_modes() {
+        let mut ipu = Ipu::default();
+        let mut state = 0xCAFE_BABE_1234_5678u64;
+        for b in &mut ipu.mb_in[..384] {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (state >> 56) as u8;
+        }
+        for &(th0, th1) in &[(0u16, 0u16), (0x20, 0xC0), (0x80, 0xFF)] {
+            ipu.th0 = th0;
+            ipu.th1 = th1;
+            for ofm_rgb16 in [false, true] {
+                for sgn in [false, true] {
+                    ipu.mb_out.fill(0xCC);
+                    ipu.convert_csc_inner(ofm_rgb16, sgn);
+                    let mut expected = [0xCCu8; 1024];
+                    for py in 0..16usize {
+                        for px in 0..16usize {
+                            let y = i32::from(ipu.mb_in[py * 16 + px]);
+                            let chroma_idx = (py / 2) * 8 + (px / 2);
+                            let cb = i32::from(ipu.mb_in[256 + chroma_idx]) - 128;
+                            let cr = i32::from(ipu.mb_in[320 + chroma_idx]) - 128;
+                            let c = (y - 16).max(0) * 298;
+                            let mut r = ((c + 409 * cr + 128) >> 8).clamp(0, 255) as u8;
+                            let mut g = ((c - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8;
+                            let mut b = ((c + 516 * cb + 128) >> 8).clamp(0, 255) as u8;
+                            let lum = u16::from(r).max(u16::from(g)).max(u16::from(b));
+                            if sgn {
+                                r = r.wrapping_sub(128);
+                                g = g.wrapping_sub(128);
+                                b = b.wrapping_sub(128);
+                            }
+                            let idx = py * 16 + px;
+                            if ofm_rgb16 {
+                                let a_bit = if lum < th0 { 0u16 } else { 0x8000u16 };
+                                let p16 = rgb888_to_rgb555(r, g, b) | a_bit;
+                                expected[idx * 2..idx * 2 + 2].copy_from_slice(&p16.to_le_bytes());
+                            } else {
+                                let alpha = if lum < th0 {
+                                    0x00u8
+                                } else if lum < th1 {
+                                    0x40u8
+                                } else {
+                                    0x80u8
+                                };
+                                expected[idx * 4..idx * 4 + 4].copy_from_slice(&[r, g, b, alpha]);
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        ipu.mb_out, expected,
+                        "CSC mismatch th0={th0} th1={th1} ofm_rgb16={ofm_rgb16} sgn={sgn}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dc_only_shortcut_matches_full_idct_for_every_dc_value() {
+        for dc in -2048i16..=2047i16 {
+            let mut full = [0i16; 64];
+            full[0] = dc;
+            idct::idct_8x8(&mut full);
+            let fast = ((i32::from(dc) + 4) >> 3) as i16;
+            assert!(
+                full.iter().all(|&v| v == fast),
+                "DC-only shortcut mismatch for dc={dc}: full[0]={} fast={fast}",
+                full[0]
+            );
+        }
     }
 }
