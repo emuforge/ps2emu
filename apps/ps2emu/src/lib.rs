@@ -1045,7 +1045,11 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                 live.motors = motors;
             }
 
+            #[cfg(unix)]
             let mut used_shared = false;
+            #[cfg(not(unix))]
+            let used_shared = false;
+            #[cfg(unix)]
             let mut shared_present: Option<ps2_gs_vk::SharedPresent> = None;
             #[cfg(unix)]
             {
