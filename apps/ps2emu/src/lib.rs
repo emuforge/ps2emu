@@ -1158,7 +1158,8 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                                 used_shared = true;
                                 shared_present = present;
                             }
-                            Err(_) => {
+                            Err(e) => {
+                                log::warn!("pictures are copied from now on: {e}");
                                 shared.sharing_enabled.store(false, Ordering::Release);
                                 vk.disable_sharing();
                             }
@@ -1432,19 +1433,25 @@ impl Console for Ps2Console {
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         #[cfg(unix)]
-        if !self.sharing_probed {
-            self.sharing_probed = true;
-            if let Some((dev_uuid, drv_uuid)) = self.vk_sharing_ids
-                && let Some(sharing) = screen.sharing()
-                && sharing.accepts(dev_uuid, drv_uuid)
-            {
-                self.shared.sharing_enabled.store(true, Ordering::Release);
+        match screen.sharing() {
+            // The app also asks for a picture before its window can share one.
+            None if self.shared.sharing_enabled.load(Ordering::Acquire) => {
+                self.sharing_probed = false;
+                self.shared.sharing_enabled.store(false, Ordering::Release);
+                self.shared.sharing_disable_req.store(true, Ordering::Release);
+                self.held_shared_id = None;
             }
-        } else if screen.sharing().is_none() && self.shared.sharing_enabled.load(Ordering::Acquire)
-        {
-            self.shared.sharing_enabled.store(false, Ordering::Release);
-            self.shared.sharing_disable_req.store(true, Ordering::Release);
-            self.held_shared_id = None;
+            Some(app) if !self.sharing_probed => {
+                self.sharing_probed = true;
+                let gs = self.vk_sharing_ids;
+                if gs.is_some_and(|(device, driver)| app.accepts(device, driver)) {
+                    log::info!("pictures stay on the GPU");
+                    self.shared.sharing_enabled.store(true, Ordering::Release);
+                } else {
+                    log::info!("pictures are copied: the GS has {gs:02x?}, the app {app:02x?}");
+                }
+            }
+            _ => {}
         }
 
         #[cfg(unix)]
@@ -1482,7 +1489,7 @@ impl Console for Ps2Console {
                 self.shared.sharing_disable_req.store(true, Ordering::Release);
                 self.held_shared_id = None;
             } else {
-                let mut ok = true;
+                let mut ok = Ok(());
                 if !new_bufs.is_empty() {
                     let exported: Vec<SharedBuffer> = new_bufs
                         .into_iter()
@@ -1497,11 +1504,9 @@ impl Console for Ps2Console {
                         })
                         .collect();
                     self.held_shared_id = None;
-                    if screen.share(exported).is_err() {
-                        ok = false;
-                    }
+                    ok = screen.share(exported);
                 }
-                if ok {
+                if ok.is_ok() {
                     let mut newly_released = Vec::new();
                     for pic in shared_q {
                         let shared_pic = SharedPicture {
@@ -1510,7 +1515,8 @@ impl Console for Ps2Console {
                             offset: pic.offset,
                             stride: pic.stride,
                         };
-                        if screen.shared(shared_pic).is_ok() {
+                        ok = screen.shared(shared_pic);
+                        if ok.is_ok() {
                             if let Some(old_id) = self.held_shared_id.replace(pic.id)
                                 && old_id != pic.id
                             {
@@ -1518,7 +1524,6 @@ impl Console for Ps2Console {
                             }
                             self.last_size = pic.size;
                         } else {
-                            ok = false;
                             break;
                         }
                     }
@@ -1528,7 +1533,8 @@ impl Console for Ps2Console {
                         frame.released_ids.extend(newly_released);
                     }
                 }
-                if !ok {
+                if let Err(e) = ok {
+                    log::warn!("pictures are copied from now on: {e}");
                     self.shared.sharing_enabled.store(false, Ordering::Release);
                     self.shared.sharing_disable_req.store(true, Ordering::Release);
                     self.held_shared_id = None;
@@ -2288,7 +2294,14 @@ mod tests {
         let mut mem = Vec::new();
         let mut scratch = Vec::new();
 
-        // First present probes `screen.sharing()` and enables zero-copy sharing.
+        // The app has asked for a picture before it had a window.
+        let (mut before, mut scratch) = (Vec::new(), Vec::new());
+        session
+            .console()
+            .present(&mut Screen::in_memory(&mut before, &mut scratch))
+            .expect("present without a window");
+
+        // The first present with a window that can share enables it.
         {
             let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
             session.console().present(&mut screen).expect("probe present");
