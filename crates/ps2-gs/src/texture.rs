@@ -7,8 +7,76 @@
 //! follow ps2tek ("GS Textures") and public PS2 GS register specifications.
 
 use crate::regs::{Context, Tex0Config};
-use crate::vram::{Psm, read_pixel_raw, rgb24_to_rgba32_texa, rgba5551_to_rgba32_texa};
+use crate::vram::{
+    Psm, VRAM_LEN, VRAM_WORDS, block_32, col_32, read_pixel_raw, rgb24_to_rgba32_texa,
+    rgba5551_to_rgba32_texa,
+};
 use forge_state::state_struct;
+
+/// Precomputed word offsets (within the 4-block CSM1 CT32 CLUT region) for all
+/// 256 swizzled CSM1 palette entries (entries 8..15 <-> 16..23 swapped per 32).
+const CSM1_256_CT32_WORDS: [u16; 256] = {
+    let mut t = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let sw = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
+        let x = sw & 0x0F;
+        let y = sw >> 4;
+        let blk = block_32(y >> 3, x >> 3);
+        let ly = y & 7;
+        let wib = ((ly >> 1) << 4) | col_32(ly & 1, x & 7);
+        t[i] = (blk * 64 + wib) as u16;
+        i += 1;
+    }
+    t
+};
+
+/// Precomputed halfword offsets (`(word << 1) | sub`, within the 2-block CSM1
+/// CT16/CT16S CLUT region) for all 256 swizzled CSM1 palette entries.
+const CSM1_256_CT16_HALVES: [u16; 256] = {
+    let mut t = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let sw = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
+        let x = sw & 0x0F;
+        let y = sw >> 4;
+        // For x < 16 and y < 16, both BLOCK_16[by][0] and BLOCK_16S[by][0] equal `by` (0 or 1).
+        let blk = y >> 3;
+        let ly = y & 7;
+        let wib = ((ly >> 1) << 4) | col_32(ly & 1, x & 7);
+        let word = blk * 64 + wib;
+        let sub = x >> 3;
+        t[i] = ((word << 1) | sub) as u16;
+        i += 1;
+    }
+    t
+};
+
+/// Precomputed word offsets (within block 0) for 16-entry CSM1 CT32 CLUTs (8x2).
+const CSM1_16_CT32_WORDS: [u8; 16] = {
+    let mut t = [0u8; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        let x = i & 7;
+        let y = i >> 3;
+        t[i] = col_32(y, x) as u8;
+        i += 1;
+    }
+    t
+};
+
+/// Precomputed halfword offsets (within block 0) for 16-entry CSM1 CT16/CT16S CLUTs (8x2).
+const CSM1_16_CT16_HALVES: [u8; 16] = {
+    let mut t = [0u8; 16];
+    let mut i = 0usize;
+    while i < 16 {
+        let x = i & 7;
+        let y = i >> 3;
+        t[i] = (col_32(y, x) << 1) as u8;
+        i += 1;
+    }
+    t
+};
 
 /// Number of 32-bit entries in the lower half of the GS CLUT cache (256 entries
 /// for 32-bit palettes; 512 entries total across `entries` and `entries_hi` for
@@ -166,7 +234,87 @@ impl ClutCache {
             csa * 16
         };
 
-        if tex0.csm2 {
+        let mut changed = false;
+        if !tex0.csm2 && vram.len() >= VRAM_LEN {
+            const WORD_MASK: usize = VRAM_WORDS - 1;
+            const HALF_MASK: usize = VRAM_WORDS * 2 - 1;
+            let base_words = (tex0.cbp as usize) << 6;
+            if is_16bit {
+                let halves = vram[..VRAM_LEN].as_chunks::<2>().0;
+                let base_halves = base_words << 1;
+                if count == 256 {
+                    for (i, &hoff) in CSM1_256_CT16_HALVES.iter().enumerate() {
+                        let raw = u16::from_le_bytes(
+                            halves[(base_halves + usize::from(hoff)) & HALF_MASK],
+                        );
+                        let rgba = rgba5551_to_rgba32_texa(raw, texa);
+                        let idx = (base_offset + i) & entry_mask;
+                        let slot = if idx < CLUT_ENTRIES {
+                            &mut self.entries[idx]
+                        } else {
+                            &mut self.entries_hi[idx - CLUT_ENTRIES]
+                        };
+                        if *slot != rgba {
+                            *slot = rgba;
+                            changed = true;
+                        }
+                    }
+                } else {
+                    for (i, &hoff) in CSM1_16_CT16_HALVES.iter().enumerate() {
+                        let raw = u16::from_le_bytes(
+                            halves[(base_halves + usize::from(hoff)) & HALF_MASK],
+                        );
+                        let rgba = rgba5551_to_rgba32_texa(raw, texa);
+                        let idx = (base_offset + i) & entry_mask;
+                        let slot = if idx < CLUT_ENTRIES {
+                            &mut self.entries[idx]
+                        } else {
+                            &mut self.entries_hi[idx - CLUT_ENTRIES]
+                        };
+                        if *slot != rgba {
+                            *slot = rgba;
+                            changed = true;
+                        }
+                    }
+                }
+            } else {
+                let words = vram[..VRAM_LEN].as_chunks::<4>().0;
+                let mask24 = if matches!(tex0.cpsm, Psm::Ct24) { 0x00FF_FFFFu32 } else { u32::MAX };
+                if count == 256 && base_offset == 0 {
+                    for (i, &woff) in CSM1_256_CT32_WORDS.iter().enumerate() {
+                        let rgba =
+                            u32::from_le_bytes(words[(base_words + usize::from(woff)) & WORD_MASK])
+                                & mask24;
+                        if self.entries[i] != rgba {
+                            self.entries[i] = rgba;
+                            changed = true;
+                        }
+                    }
+                } else if count == 256 {
+                    for (i, &woff) in CSM1_256_CT32_WORDS.iter().enumerate() {
+                        let rgba =
+                            u32::from_le_bytes(words[(base_words + usize::from(woff)) & WORD_MASK])
+                                & mask24;
+                        let idx = (base_offset + i) & 0xFF;
+                        if self.entries[idx] != rgba {
+                            self.entries[idx] = rgba;
+                            changed = true;
+                        }
+                    }
+                } else {
+                    for (i, &woff) in CSM1_16_CT32_WORDS.iter().enumerate() {
+                        let rgba =
+                            u32::from_le_bytes(words[(base_words + usize::from(woff)) & WORD_MASK])
+                                & mask24;
+                        let idx = (base_offset + i) & 0xFF;
+                        if self.entries[idx] != rgba {
+                            self.entries[idx] = rgba;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        } else if tex0.csm2 {
             // CSM2: linear 1-row strip at (COU * 16, COV) with buffer width CBW.
             let cbw = (texclut & 0x3F) as u32;
             let cou = (((texclut >> 6) & 0x3F) as u32) * 16;
@@ -174,30 +322,41 @@ impl ClutCache {
             for i in 0..count {
                 let raw = read_pixel_raw(vram, tex0.cbp, cbw, tex0.cpsm, cou + (i as u32), cov);
                 let rgba = if is_16bit { rgba5551_to_rgba32_texa(raw as u16, texa) } else { raw };
-                self.set(i & entry_mask, rgba);
+                let idx = i & entry_mask;
+                if self.get(idx) != rgba {
+                    self.set(idx, rgba);
+                    changed = true;
+                }
             }
         } else if count == 256 {
-            // CSM1 256-entry CLUT: 16x16 block with 8-entry pairs swapped in
-            // each 32-entry group (entries 8..15 <-> 16..23).
             for i in 0..256usize {
                 let swizzled = (i & 0xE7) | ((i & 0x08) << 1) | ((i & 0x10) >> 1);
                 let x = (swizzled & 0x0F) as u32;
                 let y = (swizzled >> 4) as u32;
                 let raw = read_pixel_raw(vram, tex0.cbp, 1, tex0.cpsm, x, y);
                 let rgba = if is_16bit { rgba5551_to_rgba32_texa(raw as u16, texa) } else { raw };
-                self.set((base_offset + i) & entry_mask, rgba);
+                let idx = (base_offset + i) & entry_mask;
+                if self.get(idx) != rgba {
+                    self.set(idx, rgba);
+                    changed = true;
+                }
             }
         } else {
-            // CSM1 16-entry CLUT: 8x2 tile at (0..7, 0..1).
             for i in 0..16usize {
                 let x = (i & 7) as u32;
                 let y = (i >> 3) as u32;
                 let raw = read_pixel_raw(vram, tex0.cbp, 1, tex0.cpsm, x, y);
                 let rgba = if is_16bit { rgba5551_to_rgba32_texa(raw as u16, texa) } else { raw };
-                self.set((base_offset + i) & entry_mask, rgba);
+                let idx = (base_offset + i) & entry_mask;
+                if self.get(idx) != rgba {
+                    self.set(idx, rgba);
+                    changed = true;
+                }
             }
         }
-        self.bump_generation();
+        if changed {
+            self.bump_generation();
+        }
     }
 }
 

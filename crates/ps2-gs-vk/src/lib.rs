@@ -53,29 +53,10 @@ const META_WORDS: usize = META_BYTES / 4;
 /// Words per CLUT snapshot slot (512 RGBA8888 entries).
 const CLUT_SLOT_WORDS: usize = 512;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct CachedDrawKey {
-    frame: u64,
-    zbuf: u64,
-    scissor: u64,
-    test: u64,
-    alpha: u64,
-    tex0: u64,
-    tex1: u64,
-    clamp: u64,
-    fba: u64,
-    texa: u64,
-    fogcol: u64,
-    colclamp: u64,
-    pabe: u64,
-    scanmsk: u64,
-    attrs: ps2_gs::regs::DrawAttrs,
-    clut_gen: u64,
-}
-
 #[derive(Clone, Copy)]
 struct CachedDrawVal {
-    key: CachedDrawKey,
+    state_gen: u64,
+    clut_gen: u64,
     zpsm: Psm,
     use_uv: bool,
     gouraud: bool,
@@ -207,7 +188,12 @@ pub struct VulkanGsBackend {
     runs: Vec<DrawRun>,
     frame_cmds: Vec<FrameCmd>,
     cmd_run_cursor: usize,
-    vram_upload_staging: Vec<u8>,
+    /// Bytes currently staged directly inside `slots[cur_slot].vram_stage`.
+    vram_stage_len: usize,
+    /// Reusable per-frame scratch buffers to avoid heap allocations in `prepare_and_record_draws`.
+    copy_batch_scratch: Vec<vk::BufferCopy>,
+    run_fbs_scratch: Vec<vk::Framebuffer>,
+    run_pipes_scratch: Vec<vk::Pipeline>,
     /// 512-bit summary mask of 8 KiB GS VRAM pages with at least one dirty 256-byte block.
     dirty_vram_pages: [u64; 8],
     /// Per-page 32-bit mask of dirty 256-byte GS blocks (`512 * 32 * 256 = 4 MiB`).
@@ -434,7 +420,10 @@ impl VulkanGsBackend {
             runs: Vec::with_capacity(1024),
             frame_cmds: Vec::with_capacity(64),
             cmd_run_cursor: 0,
-            vram_upload_staging: Vec::with_capacity(VRAM_LEN),
+            vram_stage_len: 0,
+            copy_batch_scratch: Vec::with_capacity(128),
+            run_fbs_scratch: Vec::with_capacity(256),
+            run_pipes_scratch: Vec::with_capacity(256),
             dirty_vram_pages: [u64::MAX; 8],
             dirty_vram_blocks: [u32::MAX; 512],
             has_dirty_vram_pages: true,
@@ -578,19 +567,31 @@ impl VulkanGsBackend {
         Ok(())
     }
 
+    fn ensure_vram_stage_cap(&mut self, slot: usize, needed: usize) -> Result<(), String> {
+        let s = slot & 1;
+        if (needed as u64) <= self.slots[s].vram_stage.size {
+            return Ok(());
+        }
+        self.wait_slot_if_in_flight(s)?;
+        let cap = (needed as u64).next_power_of_two();
+        let mut nb = self.ctx.create_buffer(
+            cap,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferMem::HostUpload,
+        )?;
+        let keep = self.vram_stage_len;
+        if keep > 0
+            && let (Some(src), Some(dst)) = (self.slots[s].vram_stage.as_slice(), nb.as_mut_slice())
+        {
+            dst[..keep].copy_from_slice(&src[..keep]);
+        }
+        let old = std::mem::replace(&mut self.slots[s].vram_stage, nb);
+        self.ctx.destroy_buffer(old);
+        Ok(())
+    }
+
     fn ensure_staging_gpu_buffers(&mut self, slot: usize) -> Result<(), String> {
         let s = slot & 1;
-        if self.vram_upload_staging.len() as u64 > self.slots[s].vram_stage.size {
-            self.wait_slot_if_in_flight(s)?;
-            let cap = (self.vram_upload_staging.len() as u64).next_power_of_two();
-            let nb = self.ctx.create_buffer(
-                cap,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-                BufferMem::HostUpload,
-            )?;
-            let old = std::mem::replace(&mut self.slots[s].vram_stage, nb);
-            self.ctx.destroy_buffer(old);
-        }
         let vtx_bytes = (self.vtx_staging.len() * 4) as u64;
         if vtx_bytes > self.slots[s].vtx_buf.size {
             self.wait_slot_if_in_flight(s)?;
@@ -709,13 +710,27 @@ impl VulkanGsBackend {
         {
             return self.last_clut_slot;
         }
-        let mut h = 0xCBF2_9CE4_8422_2325u64;
-        for &w in &clut.entries {
-            h = (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01B3);
+        // 4-way unrolled 64-bit lane FNV-1a hash across all 512 CLUT words
+        // (breaks the 512-step serial multiply dependency chain by 8x).
+        const PRIME: u64 = 0x0000_0100_0000_01B3;
+        let mut h0 = 0xCBF2_9CE4_8422_2325u64;
+        let mut h1 = 0x8422_2325_CBF2_9CE4u64;
+        let mut h2 = 0x9E37_79B9_7F4A_7C15u64;
+        let mut h3 = 0xBF58_476D_1CE4_E5B9u64;
+        for slice in [&clut.entries, &clut.entries_hi] {
+            for chunk in slice.as_chunks::<8>().0 {
+                let a = u64::from(chunk[0]) | (u64::from(chunk[1]) << 32);
+                let b = u64::from(chunk[2]) | (u64::from(chunk[3]) << 32);
+                let c = u64::from(chunk[4]) | (u64::from(chunk[5]) << 32);
+                let d = u64::from(chunk[6]) | (u64::from(chunk[7]) << 32);
+                h0 = (h0 ^ a).wrapping_mul(PRIME);
+                h1 = (h1 ^ b).wrapping_mul(PRIME);
+                h2 = (h2 ^ c).wrapping_mul(PRIME);
+                h3 = (h3 ^ d).wrapping_mul(PRIME);
+            }
         }
-        for &w in &clut.entries_hi {
-            h = (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01B3);
-        }
+        let h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME))
+            ^ ((h2 ^ h3.rotate_left(31)).wrapping_mul(PRIME));
         for (idx, &existing) in self.clut_hashes.iter().enumerate() {
             if existing == h {
                 let base = idx * CLUT_SLOT_WORDS;
@@ -848,7 +863,7 @@ impl VulkanGsBackend {
         if let Some(rt_mut) = self.color_rts.get_mut(&rt_key) {
             self.ctx.cmd_transition_image(&mut rt_mut.image, vk::ImageLayout::GENERAL);
         }
-        let push = pack_u32s(&[
+        let push = pack_u32s::<32>(&[
             1, // mode 1: RT -> 1x VRAM
             rt_key.fbp_pages * 32,
             rt_key.fbw_blocks.max(1),
@@ -891,41 +906,49 @@ impl VulkanGsBackend {
         }
     }
 
+    /// Copies one contiguous dirty block run `[start_blk..end_blk)` directly
+    /// into `slots[cur_slot].vram_stage` and appends a `FrameCmd::VramCopy`.
+    fn stage_vram_copy_run(&mut self, start_blk: usize, end_blk: usize) {
+        let s = self.cur_slot;
+        let dst_off = start_blk * 256;
+        let len = (end_blk - start_blk) * 256;
+        if self.slots[s].in_flight {
+            let _ = self.wait_slot_if_in_flight(s);
+        }
+        let src_off = self.vram_stage_len;
+        let needed = src_off + len;
+        if (needed as u64) > self.slots[s].vram_stage.size
+            && self.ensure_vram_stage_cap(s, needed).is_err()
+        {
+            return;
+        }
+        if let Some(dst) = self.slots[s].vram_stage.as_mut_slice() {
+            dst[src_off..needed].copy_from_slice(&self.cpu_vram_shadow[dst_off..dst_off + len]);
+            self.vram_stage_len = needed;
+            self.total_vram_upload_bytes += len as u64;
+            self.frame_cmds.push(FrameCmd::VramCopy {
+                src_off: src_off as u64,
+                dst_off: dst_off as u64,
+                size: len as u64,
+            });
+        }
+    }
+
     /// Snapshots all currently set 256-byte blocks in `self.dirty_vram_blocks`
-    /// from `self.cpu_vram_shadow` into `self.vram_upload_staging` and appends
-    /// coalesced `FrameCmd::VramCopy` entries in exact chronological order.
+    /// from `self.cpu_vram_shadow` directly into `slots[cur_slot].vram_stage`
+    /// and appends coalesced `FrameCmd::VramCopy` entries in chronological order.
     fn commit_dirty_vram_copies(&mut self) {
         if !self.has_dirty_vram_pages {
             return;
         }
         let mut run_start: Option<usize> = None;
         let mut run_end: usize = 0;
-        let flush_run = |start_blk: usize,
-                         end_blk: usize,
-                         staging: &mut Vec<u8>,
-                         cmds: &mut Vec<FrameCmd>,
-                         total_bytes: &mut u64,
-                         shadow: &[u8]| {
-            let dst_off = start_blk * 256;
-            let len = (end_blk - start_blk) * 256;
-            let src_off = staging.len() as u64;
-            staging.extend_from_slice(&shadow[dst_off..dst_off + len]);
-            *total_bytes += len as u64;
-            cmds.push(FrameCmd::VramCopy { src_off, dst_off: dst_off as u64, size: len as u64 });
-        };
 
         for word_idx in 0..8usize {
             let mut w = self.dirty_vram_pages[word_idx];
             if w == 0 {
                 if let Some(rs) = run_start.take() {
-                    flush_run(
-                        rs,
-                        run_end,
-                        &mut self.vram_upload_staging,
-                        &mut self.frame_cmds,
-                        &mut self.total_vram_upload_bytes,
-                        &self.cpu_vram_shadow,
-                    );
+                    self.stage_vram_copy_run(rs, run_end);
                 }
                 continue;
             }
@@ -945,14 +968,7 @@ impl VulkanGsBackend {
                         run_end = page_blk_base + 32;
                     } else {
                         if let Some(rs) = run_start.take() {
-                            flush_run(
-                                rs,
-                                run_end,
-                                &mut self.vram_upload_staging,
-                                &mut self.frame_cmds,
-                                &mut self.total_vram_upload_bytes,
-                                &self.cpu_vram_shadow,
-                            );
+                            self.stage_vram_copy_run(rs, run_end);
                         }
                         run_start = Some(page_blk_base);
                         run_end = page_blk_base + 32;
@@ -974,14 +990,7 @@ impl VulkanGsBackend {
                         run_end = span_end;
                     } else {
                         if let Some(rs) = run_start.take() {
-                            flush_run(
-                                rs,
-                                run_end,
-                                &mut self.vram_upload_staging,
-                                &mut self.frame_cmds,
-                                &mut self.total_vram_upload_bytes,
-                                &self.cpu_vram_shadow,
-                            );
+                            self.stage_vram_copy_run(rs, run_end);
                         }
                         run_start = Some(span_start);
                         run_end = span_end;
@@ -990,14 +999,7 @@ impl VulkanGsBackend {
             }
         }
         if let Some(rs) = run_start {
-            flush_run(
-                rs,
-                run_end,
-                &mut self.vram_upload_staging,
-                &mut self.frame_cmds,
-                &mut self.total_vram_upload_bytes,
-                &self.cpu_vram_shadow,
-            );
+            self.stage_vram_copy_run(rs, run_end);
         }
         self.has_dirty_vram_pages = false;
     }
@@ -1016,7 +1018,8 @@ impl VulkanGsBackend {
         self.wait_slot_if_in_flight(s)?;
         self.ensure_staging_gpu_buffers(s)?;
 
-        // Upload staged vertices, metadata, CLUTs, and snapshotted VRAM upload bytes.
+        // Upload staged vertices, metadata, and CLUTs (`vram_stage` is written
+        // directly by `commit_dirty_vram_copies` with zero intermediate copy).
         if !self.vtx_staging.is_empty() {
             self.slots[s].vtx_buf.copy_from_u32_slice(&self.vtx_staging);
         }
@@ -1025,11 +1028,6 @@ impl VulkanGsBackend {
         }
         if !self.clut_staging.is_empty() {
             self.slots[s].clut_buf.copy_from_u32_slice(&self.clut_staging);
-        }
-        if !self.vram_upload_staging.is_empty()
-            && let Some(dst) = self.slots[s].vram_stage.as_mut_slice()
-        {
-            dst[..self.vram_upload_staging.len()].copy_from_slice(&self.vram_upload_staging);
         }
 
         // Pre-create all needed RTs, framebuffers, pipelines, and depth staging capacity.
@@ -1046,14 +1044,14 @@ impl VulkanGsBackend {
         }
 
         let run_count = self.runs.len();
-        let mut run_fbs = Vec::with_capacity(run_count);
-        let mut run_pipes = Vec::with_capacity(run_count);
+        self.run_fbs_scratch.clear();
+        self.run_pipes_scratch.clear();
         for i in 0..run_count {
             let run = self.runs[i];
             let fb = self.ensure_rt_and_depth(run.rt_key, run.zb_key, run.fb_psm)?;
             let pipe = self.ctx.get_or_create_gfx_pipeline(&mut self.gfx, run.key)?;
-            run_fbs.push(fb);
-            run_pipes.push(pipe);
+            self.run_fbs_scratch.push(fb);
+            self.run_pipes_scratch.push(pipe);
         }
 
         self.ctx.select_slot(s);
@@ -1077,15 +1075,14 @@ impl VulkanGsBackend {
 
         // Execute interleaved VRAM copies, RT uploads, render passes, RTT downsamples,
         // and color-to-depth syncs inside ONE single command buffer (zero mid-frame stalls).
-        let mut copy_batch: Vec<vk::BufferCopy> = Vec::new();
         let mut ci = 0usize;
         while ci < self.frame_cmds.len() {
             match self.frame_cmds[ci] {
                 FrameCmd::VramCopy { .. } => {
-                    copy_batch.clear();
+                    self.copy_batch_scratch.clear();
                     while ci < self.frame_cmds.len() {
                         if let FrameCmd::VramCopy { src_off, dst_off, size } = self.frame_cmds[ci] {
-                            copy_batch.push(vk::BufferCopy {
+                            self.copy_batch_scratch.push(vk::BufferCopy {
                                 src_offset: src_off,
                                 dst_offset: dst_off,
                                 size,
@@ -1098,7 +1095,7 @@ impl VulkanGsBackend {
                     self.ctx.cmd_copy_buffer_regions(
                         &self.slots[s].vram_stage,
                         &self.vram_buf,
-                        &copy_batch,
+                        &self.copy_batch_scratch,
                     );
                     self.ctx.cmd_full_barrier();
                 }
@@ -1113,7 +1110,7 @@ impl VulkanGsBackend {
                         let psm_u = rt.psm as u32;
                         let ds_blit = rt.ds_blit;
                         self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
-                        let push = pack_u32s(&[
+                        let push = pack_u32s::<32>(&[
                             0, // mode 0: 1x VRAM -> upscaled RT
                             rt_key.fbp_pages * 32,
                             rt_key.fbw_blocks.max(1),
@@ -1140,7 +1137,7 @@ impl VulkanGsBackend {
                         let h1 = height_1x.clamp(1, rt.height_1x);
                         let ds_blit = rt.ds_blit;
                         self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
-                        let push = pack_u32s(&[
+                        let push = pack_u32s::<32>(&[
                             1, // mode 1: RT -> 1x VRAM
                             rt_key.fbp_pages * 32,
                             rt_key.fbw_blocks.max(1),
@@ -1166,7 +1163,7 @@ impl VulkanGsBackend {
                     if let Some(zb) = self.depth_rts.get_mut(&zb_key) {
                         let w_px = width_1x * scale;
                         let h_px = height_1x.min(RT_HEIGHT_1X) * scale;
-                        let push = pack_u32s(&[
+                        let push = pack_u32s::<32>(&[
                             2, // mode 2: 1x VRAM -> linear D32_SFLOAT staging (`out_buf_b`)
                             zb_key.zbp_pages * 32,
                             zb_key.fbw_blocks.max(1),
@@ -1199,7 +1196,7 @@ impl VulkanGsBackend {
                     while idx < run_end {
                         let rt_key = self.runs[idx].rt_key;
                         let zb_key = self.runs[idx].zb_key;
-                        let fb = run_fbs[idx];
+                        let fb = self.run_fbs_scratch[idx];
 
                         let mut batch_max_y = 0u32;
                         {
@@ -1272,7 +1269,7 @@ impl VulkanGsBackend {
                             if scissor.extent.width > 0 && scissor.extent.height > 0 {
                                 let c = run.blend_fix;
                                 self.ctx.cmd_draw_run(
-                                    run_pipes[idx],
+                                    self.run_pipes_scratch[idx],
                                     scissor,
                                     [c, c, c, c],
                                     run.first_vertex,
@@ -1304,7 +1301,7 @@ impl VulkanGsBackend {
         self.runs.clear();
         self.frame_cmds.clear();
         self.cmd_run_cursor = 0;
-        self.vram_upload_staging.clear();
+        self.vram_stage_len = 0;
         self.sampled_vram_pages = [0; 8];
         self.queued_rt_pages = [0; 8];
         self.flush_count += 1;
@@ -1384,7 +1381,7 @@ impl VulkanGsBackend {
         } else {
             0u32
         };
-        let push_deint = pack_u32s(&[
+        let push_deint = pack_u32s::<56>(&[
             out_w,
             out_h,
             u32::from(circuit.dbx) * scale,
@@ -1433,7 +1430,7 @@ impl VulkanGsBackend {
         }
 
         let final_buf = if self.config.fxaa {
-            let push_fxaa = pack_u32s(&[out_w, out_h, out_w, out_w]);
+            let push_fxaa = pack_u32s::<16>(&[out_w, out_h, out_w, out_w]);
             self.ctx.cmd_dispatch_compute(
                 &self.cp_fxaa,
                 self.ds_fxaa,
@@ -1565,11 +1562,13 @@ impl GsBackend for VulkanGsBackend {
                     self.cpu_vram_shadow[off..off + 8192].copy_from_slice(&vram[off..off + 8192]);
                     bmask = u32::MAX;
                     self.gpu_overwritten_vram_pages[word_idx] &= !bit;
-                } else if vram[off..off + 8192] != self.cpu_vram_shadow[off..off + 8192] {
+                } else {
                     for b in 0..32usize {
                         let bo = off + b * 256;
-                        if vram[bo..bo + 256] != self.cpu_vram_shadow[bo..bo + 256] {
-                            self.cpu_vram_shadow[bo..bo + 256].copy_from_slice(&vram[bo..bo + 256]);
+                        let src = &vram[bo..bo + 256];
+                        let dst = &mut self.cpu_vram_shadow[bo..bo + 256];
+                        if src != &*dst {
+                            dst.copy_from_slice(src);
                             bmask |= 1u32 << b;
                         }
                     }
@@ -1634,57 +1633,43 @@ impl GsBackend for VulkanGsBackend {
             }
             self.rebuild_dirty_rt_pages();
         }
-        if self.vram_upload_staging.len() >= 16 * 1024 * 1024 {
+        if self.vram_stage_len >= 16 * 1024 * 1024 {
             let _ = self.flush_draws();
         }
     }
 
+    #[inline]
+    fn on_draw_tri_fast(&mut self, state_gen: u64, clut_gen: u64, vertices: &[Vertex; 3]) -> bool {
+        if !self.has_dirty_vram_pages
+            && let Some(cached) = self.last_draw_cache
+            && cached.state_gen == state_gen
+            && cached.clut_gen == clut_gen
+            && self.runs.len() > self.cmd_run_cursor
+            && let Some(last_run) = self.runs.last_mut()
+        {
+            let flat_c = [vertices[2].r, vertices[2].g, vertices[2].b, vertices[2].a];
+            let mut tri = [0u32; 3 * VTX_WORDS];
+            for (idx, v) in vertices.iter().enumerate() {
+                let c = if cached.gouraud { [v.r, v.g, v.b, v.a] } else { flat_c };
+                let w = pack_hw_vertex(*v, c, cached.zpsm, cached.use_uv, cached.meta_idx);
+                tri[idx * VTX_WORDS..(idx + 1) * VTX_WORDS].copy_from_slice(&w);
+            }
+            self.vtx_staging.extend_from_slice(&tri);
+            last_run.vertex_count += 3;
+            return true;
+        }
+        false
+    }
+
     fn on_draw(&mut self, prim: &GsDrawPrim, _vram: &[u8], clut: &ClutCache) -> bool {
-        // Ultra-fast path for consecutive single-pass triangles in a strip/fan with
-        // identical GS draw state (~95% of all 3D draws).
-        let draw_key = CachedDrawKey {
-            frame: prim.ctx.frame,
-            zbuf: prim.ctx.zbuf,
-            scissor: prim.ctx.scissor,
-            test: prim.ctx.test,
-            alpha: prim.ctx.alpha,
-            tex0: prim.ctx.tex0,
-            tex1: prim.ctx.tex1,
-            clamp: prim.ctx.clamp,
-            fba: prim.ctx.fba,
-            texa: prim.texa,
-            fogcol: prim.fogcol,
-            colclamp: prim.colclamp,
-            pabe: prim.pabe,
-            scanmsk: prim.scanmsk,
-            attrs: prim.attrs,
-            clut_gen: clut.generation.0,
-        };
         if !self.has_dirty_vram_pages
             && matches!(
                 prim.attrs.prim_type,
                 PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
             )
             && prim.vertex_count >= 3
-            && let Some(cached) = self.last_draw_cache
-            && cached.key == draw_key
-            && self.runs.len() > self.cmd_run_cursor
-            && let Some(last_run) = self.runs.last_mut()
+            && self.on_draw_tri_fast(prim.state_gen, clut.generation.0, &prim.vertices)
         {
-            let vs = &prim.vertices;
-            let flat_c = [vs[2].r, vs[2].g, vs[2].b, vs[2].a];
-            for v in &vs[..3] {
-                let c = if cached.gouraud { [v.r, v.g, v.b, v.a] } else { flat_c };
-                push_hw_vertex(
-                    &mut self.vtx_staging,
-                    *v,
-                    c,
-                    cached.zpsm,
-                    cached.use_uv,
-                    cached.meta_idx,
-                );
-            }
-            last_run.vertex_count += 3;
             return true;
         }
 
@@ -2072,8 +2057,14 @@ impl GsBackend for VulkanGsBackend {
             prim.attrs.prim_type,
             PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
         ) {
-            self.last_draw_cache =
-                Some(CachedDrawVal { key: draw_key, zpsm, use_uv, gouraud, meta_idx });
+            self.last_draw_cache = Some(CachedDrawVal {
+                state_gen: prim.state_gen,
+                clut_gen: clut.generation.0,
+                zpsm,
+                use_uv,
+                gouraud,
+                meta_idx,
+            });
         } else {
             self.last_draw_cache = None;
         }
@@ -2149,7 +2140,7 @@ impl GsBackend for VulkanGsBackend {
         self.runs.clear();
         self.frame_cmds.clear();
         self.cmd_run_cursor = 0;
-        self.vram_upload_staging.clear();
+        self.vram_stage_len = 0;
         self.sampled_vram_pages = [0; 8];
         self.queued_rt_pages = [0; 8];
         self.gpu_overwritten_vram_pages = [0; 8];
@@ -2237,6 +2228,31 @@ fn vertex_stq(v: Vertex, use_uv: bool) -> [f32; 3] {
     }
 }
 
+#[inline(always)]
+fn pack_hw_vertex(
+    v: Vertex,
+    rgba_u8: [u8; 4],
+    zpsm: Psm,
+    use_uv: bool,
+    meta_idx: u32,
+) -> [u32; VTX_WORDS] {
+    let stq = vertex_stq(v, use_uv);
+    [
+        (v.sx as f32 * (1.0 / 16.0)).to_bits(),
+        (v.sy as f32 * (1.0 / 16.0)).to_bits(),
+        normalize_z(v.z, zpsm).to_bits(),
+        (f32::from(v.fog) * (1.0 / 255.0)).to_bits(),
+        f32::from(rgba_u8[0]).to_bits(),
+        f32::from(rgba_u8[1]).to_bits(),
+        f32::from(rgba_u8[2]).to_bits(),
+        f32::from(rgba_u8[3]).to_bits(),
+        stq[0].to_bits(),
+        stq[1].to_bits(),
+        stq[2].to_bits(),
+        meta_idx,
+    ]
+}
+
 #[inline]
 fn push_hw_vertex(
     out: &mut Vec<u32>,
@@ -2246,20 +2262,8 @@ fn push_hw_vertex(
     use_uv: bool,
     meta_idx: u32,
 ) {
-    let pos = [
-        v.sx as f32 * (1.0 / 16.0),
-        v.sy as f32 * (1.0 / 16.0),
-        normalize_z(v.z, zpsm),
-        f32::from(v.fog) * (1.0 / 255.0),
-    ];
-    let rgba = [
-        f32::from(rgba_u8[0]),
-        f32::from(rgba_u8[1]),
-        f32::from(rgba_u8[2]),
-        f32::from(rgba_u8[3]),
-    ];
-    let stq = vertex_stq(v, use_uv);
-    push_raw_vertex(out, pos, rgba, stq, meta_idx);
+    let w = pack_hw_vertex(v, rgba_u8, zpsm, use_uv, meta_idx);
+    out.extend_from_slice(&w);
 }
 
 #[inline]
@@ -2286,10 +2290,14 @@ fn push_raw_vertex(
     ]);
 }
 
-fn pack_u32s(words: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(words.len() * 4);
-    for &w in words {
-        out.extend_from_slice(&w.to_le_bytes());
+#[inline]
+fn pack_u32s<const B: usize>(words: &[u32]) -> [u8; B] {
+    let mut out = [0u8; B];
+    for (i, &w) in words.iter().enumerate() {
+        let off = i * 4;
+        if off + 4 <= B {
+            out[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
     }
     out
 }
@@ -2667,5 +2675,64 @@ mod tests {
             "moving region should bob to ~128, got {}",
             px_at(&f5_motion, 200)
         );
+    }
+
+    #[test]
+    fn vulkan_fast_tri_state_gen_invalidation_and_direct_vram_stage_growth() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let mut backend =
+            VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        // Verify direct `vram_stage` multi-upload + capacity growth preserves earlier staged bytes.
+        let orig_cap = backend.slots[0].vram_stage.size as usize;
+        backend.cpu_vram_shadow[0..256].fill(0xA5);
+        backend.cpu_vram_shadow[256..512].fill(0x5A);
+        backend.stage_vram_copy_run(0, 1);
+        assert_eq!(backend.vram_stage_len, 256);
+        // Force growth beyond current buffer size and verify prior 256 bytes survive intact.
+        backend.ensure_vram_stage_cap(0, orig_cap + 4096).expect("grow vram_stage");
+        backend.stage_vram_copy_run(1, 2);
+        assert_eq!(backend.vram_stage_len, 512);
+        let staged = backend.slots[0].vram_stage.as_slice().expect("mapped vram_stage");
+        assert!(staged[0..256].iter().all(|&b| b == 0xA5));
+        assert!(staged[256..512].iter().all(|&b| b == 0x5A));
+        backend.vram_stage_len = 0;
+        backend.frame_cmds.clear();
+
+        // Verify `on_draw_tri_fast` hits on identical state_gen/clut_gen and misses when
+        // state_gen, clut_gen, or dirty VRAM flags change.
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, 0x8Cu64, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (223u64 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0);
+        gs.write_reg(reg::PRIM, 3, 0); // Triangle
+        gs.write_reg(reg::RGBAQ, 0x8000_00FF, 0);
+        // Triangle 1 populates `last_draw_cache`; Triangle 2 takes `on_draw_tri_fast`.
+        for _ in 0..2 {
+            gs.write_reg(reg::XYZ2, (10u64 * 16) | ((10u64 * 16) << 16) | (100u64 << 32), 0);
+            gs.write_reg(reg::XYZ2, (40u64 * 16) | ((10u64 * 16) << 16) | (100u64 << 32), 0);
+            gs.write_reg(reg::XYZ2, (10u64 * 16) | ((40u64 * 16) << 16) | (100u64 << 32), 0);
+        }
+        // Changing `SCISSOR_1` bumps `state_gen`, forcing `on_draw` and a second DrawRun.
+        gs.write_reg(reg::SCISSOR_1, (319u64 << 16) | (223u64 << 48), 0);
+        gs.write_reg(reg::XYZ2, (10u64 * 16) | ((10u64 * 16) << 16) | (100u64 << 32), 0);
+        gs.write_reg(reg::XYZ2, (40u64 * 16) | ((10u64 * 16) << 16) | (100u64 << 32), 0);
+        gs.write_reg(reg::XYZ2, (10u64 * 16) | ((40u64 * 16) << 16) | (100u64 << 32), 0);
+
+        let vk = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend");
+        assert_eq!(vk.runs.len(), 2, "SCISSOR change must break fast-tri coalescing");
+        assert_eq!(vk.runs[0].vertex_count, 6);
+        assert_eq!(vk.runs[1].vertex_count, 3);
+        assert_eq!(vk.runs[1].scissor_1x, [0, 0, 319, 223]);
     }
 }

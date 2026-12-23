@@ -85,6 +85,9 @@ pub struct GsDrawPrim {
     pub vertices: [Vertex; 3],
     /// Number of valid vertices in `vertices`.
     pub vertex_count: u8,
+    /// Non-serialized draw-state generation counter bumped whenever any draw
+    /// context or pipeline register changes.
+    pub state_gen: u64,
 }
 
 /// Optional hardware renderer attached to [`crate::Gs`].
@@ -99,6 +102,18 @@ pub trait GsBackend: Send + Any {
     /// `dirty_pages` is a 512-bit mask of 8 KiB GS VRAM pages touched since the
     /// last notification (`[u64::MAX; 8]` means check all pages).
     fn on_vram_write(&mut self, vram: &[u8], dirty_pages: [u64; 8]);
+
+    /// Fast path for consecutive 3-vertex triangles whose draw state and CLUT
+    /// generation match the backend's cached draw run, avoiding full
+    /// [`GsDrawPrim`] construction. Returns `true` if handled.
+    fn on_draw_tri_fast(
+        &mut self,
+        _state_gen: u64,
+        _clut_gen: u64,
+        _vertices: &[Vertex; 3],
+    ) -> bool {
+        false
+    }
 
     /// Submits one completed primitive to the hardware renderer.
     ///
@@ -157,14 +172,30 @@ pub trait GsBackend: Send + Any {
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
-/// Non-serialized slot holding an optional [`GsBackend`] and its dirty VRAM
-/// page bitmask while preserving `Clone`, `Debug`, `Default`, `PartialEq`, and
-/// `Eq` on [`crate::Gs`].
-#[derive(Default)]
+/// Non-serialized host-cache slot holding an optional [`GsBackend`], its dirty
+/// VRAM page bitmask, draw-state generation counter, and CSM1 CLUT skip cache
+/// while preserving `Clone`, `Debug`, `Default`, `PartialEq`, and `Eq` on
+/// [`crate::Gs`].
 pub(crate) struct BackendSlot {
     pub(crate) backend: Option<Box<dyn GsBackend>>,
     pub(crate) dirty_pages: [u64; 8],
     pub(crate) transfer_marked: bool,
+    pub(crate) draw_state_gen: u64,
+    pub(crate) clut_dirty_pages: [u64; 8],
+    pub(crate) last_clut_reload: Option<(u32, u8, u8, bool, u64)>,
+}
+
+impl Default for BackendSlot {
+    fn default() -> Self {
+        Self {
+            backend: None,
+            dirty_pages: [0; 8],
+            transfer_marked: false,
+            draw_state_gen: 1,
+            clut_dirty_pages: [u64::MAX; 8],
+            last_clut_reload: None,
+        }
+    }
 }
 
 impl Clone for BackendSlot {

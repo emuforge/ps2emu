@@ -245,7 +245,8 @@ pub struct Gs {
     pub vtx_queue: [Vertex; 3],
     /// Number of valid vertices currently in `vtx_queue` (`0..=2`).
     pub vtx_count: u8,
-    /// Optional hardware rendering backend (not part of savestates).
+    /// Optional hardware rendering backend and non-serialized host caches
+    /// (not part of savestates).
     backend: backend::BackendSlot,
     /// Tracks pending Host->Local VRAM writes so the backend syncs lazily.
     vram_cpu_dirty: bool,
@@ -311,6 +312,72 @@ impl Gs {
         }
     }
 
+    #[inline(always)]
+    fn bump_draw_state_gen(&mut self) {
+        self.backend.draw_state_gen = self.backend.draw_state_gen.wrapping_add(1).max(1);
+    }
+
+    #[inline]
+    fn reload_clut_for_tex0(&mut self, tex0_raw: u64) {
+        let tex0 = Tex0Config::from_u64(tex0_raw);
+        if tex0.cld == 0 || tex0.cld > 5 {
+            return;
+        }
+        let count = tex0.psm.clut_entries();
+        if count == 0 {
+            return;
+        }
+        // Apply CBP0/CBP1 tracking for CLD=2..=5 before checking skip eligibility.
+        let cbp16 = tex0.cbp as u16;
+        let should_reload = match tex0.cld {
+            1 => true,
+            2 => {
+                self.clut.cbp0 = cbp16;
+                true
+            }
+            3 => {
+                self.clut.cbp1 = cbp16;
+                true
+            }
+            4 if cbp16 != self.clut.cbp0 => {
+                self.clut.cbp0 = cbp16;
+                true
+            }
+            5 if cbp16 != self.clut.cbp1 => {
+                self.clut.cbp1 = cbp16;
+                true
+            }
+            _ => false,
+        };
+        if !should_reload {
+            return;
+        }
+        if !tex0.csm2 {
+            let is_16bit = matches!(tex0.cpsm, vram::Psm::Ct16 | vram::Psm::Ct16S);
+            let texa_key = if is_16bit { self.texa } else { 0 };
+            let key = (tex0.cbp, tex0.cpsm as u8, tex0.csa, count == 256, texa_key);
+            let span_blocks = if count == 256 { if is_16bit { 2u32 } else { 4u32 } } else { 1u32 };
+            let p0 = ((tex0.cbp >> 5) & 511) as usize;
+            let p1 = (((tex0.cbp + span_blocks - 1) >> 5) & 511) as usize;
+            let dirty0 = (self.backend.clut_dirty_pages[p0 >> 6] & (1u64 << (p0 & 63))) != 0;
+            let dirty1 = (self.backend.clut_dirty_pages[p1 >> 6] & (1u64 << (p1 & 63))) != 0;
+            if !dirty0 && !dirty1 && self.backend.last_clut_reload == Some(key) {
+                return;
+            }
+            let mut reload_cfg = tex0;
+            reload_cfg.cld = 1;
+            self.clut.maybe_reload(&self.vram, reload_cfg, self.texclut, self.texa);
+            self.backend.clut_dirty_pages[p0 >> 6] &= !(1u64 << (p0 & 63));
+            self.backend.clut_dirty_pages[p1 >> 6] &= !(1u64 << (p1 & 63));
+            self.backend.last_clut_reload = Some(key);
+        } else {
+            let mut reload_cfg = tex0;
+            reload_cfg.cld = 1;
+            self.clut.maybe_reload(&self.vram, reload_cfg, self.texclut, self.texa);
+            self.backend.last_clut_reload = None;
+        }
+    }
+
     /// Saves or loads the GS's section (preserving v1 load compatibility).
     pub fn state_section(&mut self, io: &mut StateIo) {
         io.section(SECTION, VERSION, |io, version| {
@@ -333,6 +400,9 @@ impl Gs {
             self.prmodecont &= 1;
             self.colclamp &= 1;
             self.cached_attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
+            self.backend.draw_state_gen = 1;
+            self.backend.clut_dirty_pages = [u64::MAX; 8];
+            self.backend.last_clut_reload = None;
             self.vram_cpu_dirty = false;
             self.backend.dirty_pages = [0; 8];
             self.backend.transfer_marked = false;
@@ -365,6 +435,9 @@ impl Gs {
         }
         backend.dirty_pages = [0; 8];
         backend.transfer_marked = false;
+        backend.draw_state_gen = 1;
+        backend.clut_dirty_pages = [u64::MAX; 8];
+        backend.last_clut_reload = None;
         self.backend = backend;
     }
 
@@ -374,8 +447,7 @@ impl Gs {
             b.on_load_state(&self.vram, &self.clut);
         }
         self.vram_cpu_dirty = false;
-        self.backend =
-            backend::BackendSlot { backend, dirty_pages: [0; 8], transfer_marked: false };
+        self.backend = backend::BackendSlot { backend, ..backend::BackendSlot::default() };
     }
 
     /// Detaches and returns any attached hardware rendering backend without
@@ -399,7 +471,7 @@ impl Gs {
 
     #[inline]
     fn mark_current_transfer_dirty(&mut self) {
-        if self.backend.backend.is_none() || self.backend.transfer_marked {
+        if self.backend.transfer_marked {
             return;
         }
         let (w, h) = self.transfer.size();
@@ -413,8 +485,13 @@ impl Gs {
             w,
             h,
         );
-        for (dst, src) in self.backend.dirty_pages.iter_mut().zip(mask) {
+        for (dst, src) in self.backend.clut_dirty_pages.iter_mut().zip(mask) {
             *dst |= src;
+        }
+        if self.backend.backend.is_some() {
+            for (dst, src) in self.backend.dirty_pages.iter_mut().zip(mask) {
+                *dst |= src;
+            }
         }
         self.backend.transfer_marked = true;
     }
@@ -624,8 +701,7 @@ impl Gs {
             PrimType::Point => {
                 self.vtx_queue[0] = vtx;
                 if drawing_kick {
-                    let ctx = self.contexts[attrs.context];
-                    self.kick_draw(attrs, ctx, 1);
+                    self.kick_draw(attrs, 1);
                 }
                 self.vtx_count = 0;
             }
@@ -636,8 +712,7 @@ impl Gs {
                 } else {
                     self.vtx_queue[1] = vtx;
                     if drawing_kick {
-                        let ctx = self.contexts[attrs.context];
-                        self.kick_draw(attrs, ctx, 2);
+                        self.kick_draw(attrs, 2);
                     }
                     self.vtx_count = 0;
                 }
@@ -649,8 +724,7 @@ impl Gs {
                 } else {
                     self.vtx_queue[1] = vtx;
                     if drawing_kick {
-                        let ctx = self.contexts[attrs.context];
-                        self.kick_draw(attrs, ctx, 2);
+                        self.kick_draw(attrs, 2);
                     }
                     self.vtx_queue[0] = vtx;
                     self.vtx_count = 1;
@@ -668,8 +742,7 @@ impl Gs {
                 _ => {
                     self.vtx_queue[2] = vtx;
                     if drawing_kick {
-                        let ctx = self.contexts[attrs.context];
-                        self.kick_draw(attrs, ctx, 3);
+                        self.kick_draw(attrs, 3);
                     }
                     self.vtx_count = 0;
                 }
@@ -686,8 +759,7 @@ impl Gs {
                 _ => {
                     self.vtx_queue[2] = vtx;
                     if drawing_kick {
-                        let ctx = self.contexts[attrs.context];
-                        self.kick_draw(attrs, ctx, 3);
+                        self.kick_draw(attrs, 3);
                     }
                     self.vtx_queue[0] = self.vtx_queue[1];
                     self.vtx_queue[1] = vtx;
@@ -706,8 +778,7 @@ impl Gs {
                 _ => {
                     self.vtx_queue[2] = vtx;
                     if drawing_kick {
-                        let ctx = self.contexts[attrs.context];
-                        self.kick_draw(attrs, ctx, 3);
+                        self.kick_draw(attrs, 3);
                     }
                     self.vtx_queue[1] = vtx;
                     self.vtx_count = 2;
@@ -769,20 +840,38 @@ impl Gs {
         (w, h)
     }
 
-    fn kick_draw(&mut self, attrs: DrawAttrs, ctx: Context, count: u8) {
-        let vertices = self.vtx_queue;
+    #[inline(always)]
+    fn kick_draw(&mut self, attrs: DrawAttrs, count: u8) {
+        if !self.vram_cpu_dirty
+            && count == 3
+            && let Some(backend) = self.backend.backend.as_deref_mut()
+            && backend.on_draw_tri_fast(
+                self.backend.draw_state_gen,
+                self.clut.generation.0,
+                &self.vtx_queue,
+            )
+        {
+            return;
+        }
+        self.kick_draw_slow(attrs, count);
+    }
+
+    #[inline(never)]
+    fn kick_draw_slow(&mut self, attrs: DrawAttrs, count: u8) {
         if self.backend.backend.is_some() {
+            let state_gen = self.backend.draw_state_gen;
             self.flush_dirty_vram_to_backend();
             let prim = GsDrawPrim {
                 attrs,
-                ctx,
+                ctx: self.contexts[attrs.context],
                 texa: self.texa,
                 fogcol: self.fogcol,
                 colclamp: self.colclamp,
                 pabe: self.pabe,
                 scanmsk: self.scanmsk,
-                vertices,
+                vertices: self.vtx_queue,
                 vertex_count: count,
+                state_gen,
             };
             if let Some(backend) = self.backend.backend.as_deref_mut()
                 && backend.on_draw(&prim, &self.vram, &self.clut)
@@ -790,10 +879,11 @@ impl Gs {
                 return;
             }
         }
+        let vertices = self.vtx_queue;
         let mut env = DrawEnv {
             vram: &mut self.vram,
             clut: &self.clut,
-            ctx,
+            ctx: self.contexts[attrs.context],
             attrs,
             texa: self.texa,
             fogcol: self.fogcol,
@@ -802,6 +892,8 @@ impl Gs {
             scanmsk: self.scanmsk,
         };
         draw_primitive(&mut env, &vertices, count);
+        self.backend.clut_dirty_pages = [u64::MAX; 8];
+        self.backend.last_clut_reload = None;
     }
 
     fn raise_vblank_start(&mut self) {
@@ -903,9 +995,12 @@ impl GsInput for Gs {
         }
         match addr {
             reg::PRIM => {
-                self.prim = value;
                 self.vtx_count = 0;
-                self.cached_attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
+                if self.prim != value {
+                    self.prim = value;
+                    self.cached_attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
+                    self.bump_draw_state_gen();
+                }
             }
             reg::RGBAQ => self.rgbaq = value,
             reg::ST => {
@@ -925,81 +1020,188 @@ impl GsInput for Gs {
             }
             reg::XYZ3 => self.vertex_kick(value, false, false),
             reg::TEX0_1 => {
-                self.contexts[0].tex0 = value;
-                self.clut.maybe_reload(
-                    &self.vram,
-                    Tex0Config::from_u64(value),
-                    self.texclut,
-                    self.texa,
-                );
+                if self.contexts[0].tex0 != value {
+                    self.contexts[0].tex0 = value;
+                    self.bump_draw_state_gen();
+                }
+                self.reload_clut_for_tex0(value);
             }
             reg::TEX0_2 => {
-                self.contexts[1].tex0 = value;
-                self.clut.maybe_reload(
-                    &self.vram,
-                    Tex0Config::from_u64(value),
-                    self.texclut,
-                    self.texa,
-                );
+                if self.contexts[1].tex0 != value {
+                    self.contexts[1].tex0 = value;
+                    self.bump_draw_state_gen();
+                }
+                self.reload_clut_for_tex0(value);
             }
-            reg::CLAMP_1 => self.contexts[0].clamp = value,
-            reg::CLAMP_2 => self.contexts[1].clamp = value,
+            reg::CLAMP_1 => {
+                if self.contexts[0].clamp != value {
+                    self.contexts[0].clamp = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::CLAMP_2 => {
+                if self.contexts[1].clamp != value {
+                    self.contexts[1].clamp = value;
+                    self.bump_draw_state_gen();
+                }
+            }
             reg::FOG => self.fog = ((value >> 56) & 0xFF) as u8,
-            reg::TEX1_1 => self.contexts[0].tex1 = value,
-            reg::TEX1_2 => self.contexts[1].tex1 = value,
+            reg::TEX1_1 => {
+                if self.contexts[0].tex1 != value {
+                    self.contexts[0].tex1 = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::TEX1_2 => {
+                if self.contexts[1].tex1 != value {
+                    self.contexts[1].tex1 = value;
+                    self.bump_draw_state_gen();
+                }
+            }
             reg::TEX2_1 => {
+                let prev = self.contexts[0].tex0;
                 self.contexts[0].apply_tex2(value);
-                self.clut.maybe_reload(
-                    &self.vram,
-                    Tex0Config::from_u64(self.contexts[0].tex0),
-                    self.texclut,
-                    self.texa,
-                );
+                if self.contexts[0].tex0 != prev {
+                    self.bump_draw_state_gen();
+                }
+                self.reload_clut_for_tex0(self.contexts[0].tex0);
             }
             reg::TEX2_2 => {
+                let prev = self.contexts[1].tex0;
                 self.contexts[1].apply_tex2(value);
-                self.clut.maybe_reload(
-                    &self.vram,
-                    Tex0Config::from_u64(self.contexts[1].tex0),
-                    self.texclut,
-                    self.texa,
-                );
+                if self.contexts[1].tex0 != prev {
+                    self.bump_draw_state_gen();
+                }
+                self.reload_clut_for_tex0(self.contexts[1].tex0);
             }
             reg::XYOFFSET_1 => self.contexts[0].xyoffset = value,
             reg::XYOFFSET_2 => self.contexts[1].xyoffset = value,
             reg::PRMODECONT => {
-                self.prmodecont = value & 1;
-                self.cached_attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
+                let v = value & 1;
+                if self.prmodecont != v {
+                    self.prmodecont = v;
+                    self.cached_attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
+                    self.bump_draw_state_gen();
+                }
             }
             reg::PRMODE => {
-                self.prmode = value;
-                self.cached_attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
+                if self.prmode != value {
+                    self.prmode = value;
+                    self.cached_attrs = DrawAttrs::decode(self.prim, self.prmode, self.prmodecont);
+                    self.bump_draw_state_gen();
+                }
             }
             reg::TEXCLUT => self.texclut = value,
-            reg::SCANMSK => self.scanmsk = value,
+            reg::SCANMSK => {
+                if self.scanmsk != value {
+                    self.scanmsk = value;
+                    self.bump_draw_state_gen();
+                }
+            }
             reg::MIPTBP1_1 => self.contexts[0].miptbp1 = value,
             reg::MIPTBP1_2 => self.contexts[1].miptbp1 = value,
             reg::MIPTBP2_1 => self.contexts[0].miptbp2 = value,
             reg::MIPTBP2_2 => self.contexts[1].miptbp2 = value,
-            reg::TEXA => self.texa = value,
-            reg::FOGCOL => self.fogcol = value,
+            reg::TEXA => {
+                if self.texa != value {
+                    self.texa = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::FOGCOL => {
+                if self.fogcol != value {
+                    self.fogcol = value;
+                    self.bump_draw_state_gen();
+                }
+            }
             reg::TEXFLUSH => {}
-            reg::SCISSOR_1 => self.contexts[0].scissor = value,
-            reg::SCISSOR_2 => self.contexts[1].scissor = value,
-            reg::ALPHA_1 => self.contexts[0].alpha = value,
-            reg::ALPHA_2 => self.contexts[1].alpha = value,
+            reg::SCISSOR_1 => {
+                if self.contexts[0].scissor != value {
+                    self.contexts[0].scissor = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::SCISSOR_2 => {
+                if self.contexts[1].scissor != value {
+                    self.contexts[1].scissor = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::ALPHA_1 => {
+                if self.contexts[0].alpha != value {
+                    self.contexts[0].alpha = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::ALPHA_2 => {
+                if self.contexts[1].alpha != value {
+                    self.contexts[1].alpha = value;
+                    self.bump_draw_state_gen();
+                }
+            }
             reg::DIMX => self.dimx = value,
             reg::DTHE => self.dthe = value,
-            reg::COLCLAMP => self.colclamp = value & 1,
-            reg::TEST_1 => self.contexts[0].test = value,
-            reg::TEST_2 => self.contexts[1].test = value,
-            reg::PABE => self.pabe = value,
-            reg::FBA_1 => self.contexts[0].fba = value,
-            reg::FBA_2 => self.contexts[1].fba = value,
-            reg::FRAME_1 => self.contexts[0].frame = value,
-            reg::FRAME_2 => self.contexts[1].frame = value,
-            reg::ZBUF_1 => self.contexts[0].zbuf = value,
-            reg::ZBUF_2 => self.contexts[1].zbuf = value,
+            reg::COLCLAMP => {
+                let v = value & 1;
+                if self.colclamp != v {
+                    self.colclamp = v;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::TEST_1 => {
+                if self.contexts[0].test != value {
+                    self.contexts[0].test = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::TEST_2 => {
+                if self.contexts[1].test != value {
+                    self.contexts[1].test = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::PABE => {
+                if self.pabe != value {
+                    self.pabe = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::FBA_1 => {
+                if self.contexts[0].fba != value {
+                    self.contexts[0].fba = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::FBA_2 => {
+                if self.contexts[1].fba != value {
+                    self.contexts[1].fba = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::FRAME_1 => {
+                if self.contexts[0].frame != value {
+                    self.contexts[0].frame = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::FRAME_2 => {
+                if self.contexts[1].frame != value {
+                    self.contexts[1].frame = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::ZBUF_1 => {
+                if self.contexts[0].zbuf != value {
+                    self.contexts[0].zbuf = value;
+                    self.bump_draw_state_gen();
+                }
+            }
+            reg::ZBUF_2 => {
+                if self.contexts[1].zbuf != value {
+                    self.contexts[1].zbuf = value;
+                    self.bump_draw_state_gen();
+                }
+            }
             reg::BITBLTBUF => {
                 self.transfer.bitbltbuf = value;
                 self.backend.transfer_marked = false;
@@ -1034,6 +1236,8 @@ impl GsInput for Gs {
                             w,
                             h,
                         );
+                        self.backend.clut_dirty_pages = [u64::MAX; 8];
+                        self.backend.last_clut_reload = None;
                     }
                 }
                 self.backend.transfer_marked = false;
@@ -1137,12 +1341,19 @@ impl Timed for Gs {
         self.at.saturating_add(delta)
     }
 
+    #[inline]
     fn catch_up(&mut self, to: Cycle) {
         if to <= self.at {
             return;
         }
         let timing = self.standard.timing();
         let vb_start = timing.vblank_start_cycle();
+        let next_fc = self.frame_cycle + (to - self.at);
+        if next_fc < vb_start {
+            self.frame_cycle = next_fc;
+            self.at = to;
+            return;
+        }
         let frame_len = timing.frame_cycles();
         let mut remaining = to - self.at;
         while remaining > 0 {
@@ -2203,5 +2414,127 @@ mod tests {
         assert_eq!(gs.take_ee_irqs(), 0, "masked FINISH must not raise EeIrq::Gs");
         gs.write64(Privileged::Imr.offset(), 0, 40);
         assert_eq!(gs.take_ee_irqs(), 1 << (EeIrq::Gs as u32));
+    }
+
+    #[test]
+    fn csm1_fast_clut_reload_matches_read_pixel_raw_and_skips_when_clean() {
+        let mut gs = Gs::new();
+        // Populate VRAM pages with distinct deterministic words across CT32 and CT16/CT16S.
+        let cbp_blocks = 128u32; // page 4
+        for i in 0..256u32 {
+            let x = (i & 7) | ((i & 16) >> 1);
+            let y = ((i & 8) >> 3) | ((i & 0xE0) >> 4);
+            let v32 = 0x8000_0000 | (i << 16) | ((i ^ 0x5A) << 8) | (i.wrapping_mul(3) & 0xFF);
+            write_pixel_raw(&mut gs.vram, cbp_blocks, 1, Psm::Ct32, x, y, v32);
+        }
+        // CSM1 256-entry CT32 load (CLD=1).
+        let tex0_ct32 = (1u64 << 14)
+            | ((Psm::Ct8 as u64) << 20)
+            | (4u64 << 26)
+            | (4u64 << 30)
+            | (u64::from(cbp_blocks) << 37)
+            | ((Psm::Ct32 as u64) << 51)
+            | (1u64 << 61);
+        gs.write_reg(reg::TEX0_1, tex0_ct32, 0);
+        for i in 0..256u32 {
+            let x = (i & 7) | ((i & 16) >> 1);
+            let y = ((i & 8) >> 3) | ((i & 0xE0) >> 4);
+            let want = vram::read_pixel_raw(&gs.vram, cbp_blocks, 1, Psm::Ct32, x, y);
+            assert_eq!(gs.clut.get(i as usize), want, "CT32 CSM1 entry {i}");
+        }
+        let gen_after_load = gs.clut.generation.0;
+        // Redundant TEX0 write with clean VRAM must skip reload and not bump generation.
+        gs.write_reg(reg::TEX0_1, tex0_ct32, 1);
+        assert_eq!(gs.clut.generation.0, gen_after_load);
+
+        // Host-to-local VRAM write touching the CLUT page invalidates the skip cache.
+        gs.write_reg(
+            reg::BITBLTBUF,
+            (u64::from(cbp_blocks) << 32) | (1u64 << 48) | ((Psm::Ct32 as u64) << 56),
+            2,
+        );
+        gs.write_reg(reg::TRXPOS, 0, 2);
+        gs.write_reg(reg::TRXREG, 2 | (1u64 << 32), 2);
+        gs.write_reg(reg::TRXDIR, 0, 2);
+        gs.write_reg(reg::HWREG, 0x8012_3456_80FE_DCBA, 2);
+        gs.write_reg(reg::TEX0_1, tex0_ct32, 3);
+        assert_eq!(gs.clut.get(0), 0x80FE_DCBA);
+        assert_eq!(gs.clut.get(1), 0x8012_3456);
+        assert!(gs.clut.generation.0 > gen_after_load);
+
+        // CSM1 16-entry CT16 and CT16S with non-zero CSA offset (csa=19 -> entries_hi).
+        let cbp16 = 256u32; // page 8
+        for cpsm in [Psm::Ct16, Psm::Ct16S] {
+            for i in 0..16u32 {
+                let x = i & 7;
+                let y = i >> 3;
+                let raw16 = (0x8000 | (i * 0x0421)) & 0xFFFF;
+                write_pixel_raw(&mut gs.vram, cbp16, 1, cpsm, x, y, raw16);
+            }
+            let csa = 19u64;
+            let tex0_16 = (1u64 << 14)
+                | ((Psm::Ct4 as u64) << 20)
+                | (4u64 << 26)
+                | (4u64 << 30)
+                | (u64::from(cbp16) << 37)
+                | ((cpsm as u64) << 51)
+                | (csa << 56)
+                | (1u64 << 61);
+            gs.write_reg(reg::TEX0_1, tex0_16, 4);
+            for i in 0..16u32 {
+                let x = i & 7;
+                let y = i >> 3;
+                let want = vram::rgba5551_to_rgba32(vram::read_pixel_raw(
+                    &gs.vram, cbp16, 1, cpsm, x, y,
+                ) as u16);
+                let dst = ((csa as usize) * 16 + i as usize) & 0x1FF;
+                let got =
+                    if dst < 256 { gs.clut.entries[dst] } else { gs.clut.entries_hi[dst - 256] };
+                assert_eq!(got, want, "{cpsm:?} 16-entry CSM1 idx {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn write_hwreg_qwords_column_chunk_paths_match_scalar_hwreg_exact() {
+        let qwords: Vec<u128> = (0..128u128)
+            .map(|i| {
+                let lo = 0x0102_0304_0506_0708u64.wrapping_mul(i as u64 + 1);
+                let hi = 0x1122_3344_5566_7788u64.wrapping_mul(i as u64 + 17);
+                u128::from(lo) | (u128::from(hi) << 64)
+            })
+            .collect();
+        let cases = [
+            (Psm::Ct32, 32u32, 8u32, 0u32, 0u32),
+            (Psm::Ct32, 20u32, 6u32, 2u32, 3u32),
+            (Psm::Z32, 16u32, 4u32, 0u32, 1u32),
+            (Psm::Ct16, 32u32, 8u32, 0u32, 0u32),
+            (Psm::Ct16S, 24u32, 6u32, 8u32, 5u32),
+            (Psm::Ct8, 64u32, 8u32, 0u32, 0u32),
+            (Psm::Ct4, 64u32, 8u32, 0u32, 0u32),
+        ];
+        for (psm, w, h, dx, dy) in cases {
+            let mut gs_fast = Gs::new();
+            let mut gs_ref = Gs::new();
+            for gs in [&mut gs_fast, &mut gs_ref] {
+                let bitblt = (64u64 << 32) | (2u64 << 48) | ((psm as u64) << 56);
+                let trxpos = (u64::from(dx) << 32) | (u64::from(dy) << 48);
+                let trxreg = u64::from(w) | (u64::from(h) << 32);
+                gs.write_reg(reg::BITBLTBUF, bitblt, 0);
+                gs.write_reg(reg::TRXPOS, trxpos, 0);
+                gs.write_reg(reg::TRXREG, trxreg, 0);
+                gs.write_reg(reg::TRXDIR, 0, 0);
+            }
+            gs_fast.write_image_qwords(&qwords, 1);
+            for &qw in &qwords {
+                gs_ref.write_image(qw as u64, 1);
+                gs_ref.write_image((qw >> 64) as u64, 1);
+            }
+            assert_eq!(
+                gs_fast.vram, gs_ref.vram,
+                "VRAM mismatch for {psm:?} {w}x{h} at ({dx},{dy})"
+            );
+            assert_eq!(gs_fast.transfer, gs_ref.transfer, "TransferState mismatch for {psm:?}");
+        }
     }
 }

@@ -48,8 +48,10 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
     let dpsm = tr.dpsm();
     let (dsax, dsay) = tr.dst_pos();
     let bw_b = if dbw == 0 { 1 } else { dbw };
-    let base_words = (dbp as usize) * 64;
-    const WORD_MASK: usize = crate::vram::VRAM_WORDS - 1;
+    // Every GS column is 16 words (64 bytes), and all block/page bases align to
+    // multiples of 4 columns (1 block = 4 columns, 1 page = 128 columns).
+    let base_cols = (dbp as usize) * 4;
+    const COL_MASK: usize = (crate::vram::VRAM_LEN / 64) - 1;
 
     match dpsm {
         Psm::Ct32 | Psm::Z32 => {
@@ -66,63 +68,93 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                     let page_y = ((y >> 5) * bw_b) as usize;
                     let by = ((y & 31) >> 3) as usize;
                     let ly = (y & 7) as usize;
-                    let col_off = (ly >> 1) << 4;
+                    let col = ly >> 1;
                     let col_row = ly & 1;
-                    let blk_row: [usize; 8] = core::array::from_fn(|bx| {
-                        (crate::vram::block_32(by, bx) ^ z_xor) * 64 + col_off
+                    let blk_col: [usize; 8] = core::array::from_fn(|bx| {
+                        (crate::vram::block_32(by, bx) ^ z_xor) * 4 + col
                     });
-                    let col_pairs: [usize; 4] = [
-                        crate::vram::col_32(col_row, 0),
-                        crate::vram::col_32(col_row, 2),
-                        crate::vram::col_32(col_row, 4),
-                        crate::vram::col_32(col_row, 6),
-                    ];
+                    let vram_cols = vram_arr.as_chunks_mut::<64>().0;
                     let mut cur_x0 = x0;
-                    if (cur_x0 & 3) == 0 {
-                        // Fast 4-pixel aligned path: both pixel pairs lie inside the
-                        // exact same 8x8 block (one page+block lookup per quadword).
-                        for &qw in &qwords[i..i + n] {
-                            let lo = qw as u64;
-                            let hi = (qw >> 64) as u64;
-                            let p = page_y + (cur_x0 >> 6) as usize;
-                            let b = blk_row[((cur_x0 & 63) >> 3) as usize];
-                            let base = base_words + p * 2048 + b;
-                            let c_idx = ((cur_x0 & 7) >> 1) as usize;
-                            let o0 = ((base + col_pairs[c_idx]) & WORD_MASK) * 4;
-                            let o1 = ((base + col_pairs[c_idx + 1]) & WORD_MASK) * 4;
-                            vram_arr[o0..o0 + 8].copy_from_slice(&lo.to_le_bytes());
-                            vram_arr[o1..o1 + 8].copy_from_slice(&hi.to_le_bytes());
-                            cur_x0 = (cur_x0 + 4) & 0x7FF;
+                    let mut q_idx = i;
+                    let q_end = i + n;
+                    if (cur_x0 & 7) == 0 {
+                        // 8-pixel (2-quadword) block-aligned fast path: one column
+                        // lookup per 32 bytes and zero per-pixel bounds checks.
+                        if col_row == 0 {
+                            while q_idx + 2 <= q_end {
+                                let qw0 = qwords[q_idx];
+                                let qw1 = qwords[q_idx + 1];
+                                let p = page_y + (cur_x0 >> 6) as usize;
+                                let c = &mut vram_cols[(base_cols
+                                    + p * 128
+                                    + blk_col[((cur_x0 & 63) >> 3) as usize])
+                                    & COL_MASK];
+                                let qs = c.as_chunks_mut::<8>().0;
+                                qs[0] = (qw0 as u64).to_le_bytes();
+                                qs[2] = ((qw0 >> 64) as u64).to_le_bytes();
+                                qs[4] = (qw1 as u64).to_le_bytes();
+                                qs[6] = ((qw1 >> 64) as u64).to_le_bytes();
+                                cur_x0 = (cur_x0 + 8) & 0x7FF;
+                                q_idx += 2;
+                            }
+                        } else {
+                            while q_idx + 2 <= q_end {
+                                let qw0 = qwords[q_idx];
+                                let qw1 = qwords[q_idx + 1];
+                                let p = page_y + (cur_x0 >> 6) as usize;
+                                let c = &mut vram_cols[(base_cols
+                                    + p * 128
+                                    + blk_col[((cur_x0 & 63) >> 3) as usize])
+                                    & COL_MASK];
+                                let qs = c.as_chunks_mut::<8>().0;
+                                qs[1] = (qw0 as u64).to_le_bytes();
+                                qs[3] = ((qw0 >> 64) as u64).to_le_bytes();
+                                qs[5] = (qw1 as u64).to_le_bytes();
+                                qs[7] = ((qw1 >> 64) as u64).to_le_bytes();
+                                cur_x0 = (cur_x0 + 8) & 0x7FF;
+                                q_idx += 2;
+                            }
                         }
-                        tx += (n as u32) * 4;
+                    }
+                    if (cur_x0 & 3) == 0 {
+                        while q_idx < q_end {
+                            let qw = qwords[q_idx];
+                            let p = page_y + (cur_x0 >> 6) as usize;
+                            let c = &mut vram_cols[(base_cols
+                                + p * 128
+                                + blk_col[((cur_x0 & 63) >> 3) as usize])
+                                & COL_MASK];
+                            let qs = c.as_chunks_mut::<8>().0;
+                            let q0 = ((cur_x0 & 7) as usize) | col_row;
+                            qs[q0] = (qw as u64).to_le_bytes();
+                            qs[q0 + 2] = ((qw >> 64) as u64).to_le_bytes();
+                            cur_x0 = (cur_x0 + 4) & 0x7FF;
+                            q_idx += 1;
+                        }
                     } else {
-                        for &qw in &qwords[i..i + n] {
-                            let lo = qw as u64;
-                            let hi = (qw >> 64) as u64;
+                        while q_idx < q_end {
+                            let qw = qwords[q_idx];
                             let cur_x2 = (cur_x0 + 2) & 0x7FF;
                             let p0 = page_y + (cur_x0 >> 6) as usize;
-                            let b0 = blk_row[((cur_x0 & 63) >> 3) as usize];
-                            let o0 = ((base_words
-                                + p0 * 2048
-                                + b0
-                                + col_pairs[((cur_x0 & 7) >> 1) as usize])
-                                & WORD_MASK)
-                                * 4;
-                            vram_arr[o0..o0 + 8].copy_from_slice(&lo.to_le_bytes());
+                            let c0 = &mut vram_cols[(base_cols
+                                + p0 * 128
+                                + blk_col[((cur_x0 & 63) >> 3) as usize])
+                                & COL_MASK];
+                            c0.as_chunks_mut::<8>().0[((cur_x0 & 7) as usize) | col_row] =
+                                (qw as u64).to_le_bytes();
                             let p1 = page_y + (cur_x2 >> 6) as usize;
-                            let b1 = blk_row[((cur_x2 & 63) >> 3) as usize];
-                            let o1 = ((base_words
-                                + p1 * 2048
-                                + b1
-                                + col_pairs[((cur_x2 & 7) >> 1) as usize])
-                                & WORD_MASK)
-                                * 4;
-                            vram_arr[o1..o1 + 8].copy_from_slice(&hi.to_le_bytes());
+                            let c1 = &mut vram_cols[(base_cols
+                                + p1 * 128
+                                + blk_col[((cur_x2 & 63) >> 3) as usize])
+                                & COL_MASK];
+                            c1.as_chunks_mut::<8>().0[((cur_x2 & 7) as usize) | col_row] =
+                                ((qw >> 64) as u64).to_le_bytes();
                             cur_x0 = (cur_x0 + 4) & 0x7FF;
+                            q_idx += 1;
                         }
-                        tx += (n as u32) * 4;
                     }
-                    i += n;
+                    tx += (n as u32) * 4;
+                    i = q_end;
                     if tx >= w {
                         tr.tx = 0;
                         let next_y = ty + 1;
@@ -156,28 +188,31 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                     let page_y = ((y >> 6) * bw_b) as usize;
                     let by = ((y & 63) >> 3) as usize;
                     let ly = (y & 7) as usize;
-                    let col_off = (ly >> 1) << 4;
+                    let col = ly >> 1;
                     let col_row = ly & 1;
-                    let blk_row: [usize; 4] = core::array::from_fn(|bx| {
+                    let blk_col: [usize; 4] = core::array::from_fn(|bx| {
                         let b = if is_s {
                             crate::vram::block_16s(by, bx)
                         } else {
                             crate::vram::block_16(by, bx)
                         };
-                        (b ^ z_xor) * 64 + col_off
+                        (b ^ z_xor) * 4 + col
                     });
                     let cols: [usize; 8] =
-                        core::array::from_fn(|k| crate::vram::col_32(col_row, k));
+                        core::array::from_fn(|k| crate::vram::col_32(col_row, k) << 1);
+                    let vram_cols = vram_arr.as_chunks_mut::<64>().0;
                     let mut x = x0;
                     for &qw in &qwords[i..i + n] {
                         let page = page_y + (x >> 6) as usize;
-                        let base = base_words + page * 2048 + blk_row[((x & 63) >> 4) as usize];
-                        let sub = (((x & 15) >> 3) as usize) * 2;
+                        let c = &mut vram_cols[(base_cols
+                            + page * 128
+                            + blk_col[((x & 63) >> 4) as usize])
+                            & COL_MASK];
+                        let hs = c.as_chunks_mut::<2>().0;
+                        let sub = ((x & 15) >> 3) as usize;
                         let bytes = qw.to_le_bytes();
-                        for (lane, &col_word) in cols.iter().enumerate() {
-                            let off = ((base + col_word) & WORD_MASK) * 4 + sub;
-                            vram_arr[off] = bytes[lane * 2];
-                            vram_arr[off + 1] = bytes[lane * 2 + 1];
+                        for (lane, &col_half) in cols.iter().enumerate() {
+                            hs[(col_half | sub) & 31] = [bytes[lane * 2], bytes[lane * 2 + 1]];
                         }
                         x = (x + 8) & 0x7FF;
                     }
@@ -228,26 +263,47 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                     let cy = ly & 3;
                     let xor = ((col ^ (cy >> 1)) & 1) << 2;
                     let sub0 = cy >> 1;
-                    let sub1 = 2 | sub0;
-                    let col_off = col << 4;
                     let row_idx = cy & 1;
-                    let blk_row: [usize; 8] =
-                        core::array::from_fn(|bx| crate::vram::block_32(by, bx) * 64 + col_off);
+                    let blk_col: [usize; 8] =
+                        core::array::from_fn(|bx| crate::vram::block_32(by, bx) * 4 + col);
                     let cols: [usize; 8] =
                         core::array::from_fn(|lane| crate::vram::col_32(row_idx, lane ^ xor));
+                    let vram_cols = vram_arr.as_chunks_mut::<64>().0;
                     let mut x = x0;
-                    for &qw in &qwords[i..i + n] {
-                        let page = page_y + (x >> 7) as usize;
-                        let base_col =
-                            base_words + page * 2048 + blk_row[((x & 127) >> 4) as usize];
-                        let b0 = (qw as u64).to_le_bytes();
-                        let b1 = ((qw >> 64) as u64).to_le_bytes();
-                        for (lane, &col_word) in cols.iter().enumerate() {
-                            let off = ((base_col + col_word) & WORD_MASK) * 4;
-                            vram_arr[off + sub0] = b0[lane];
-                            vram_arr[off + sub1] = b1[lane];
+                    if sub0 == 0 {
+                        for &qw in &qwords[i..i + n] {
+                            let page = page_y + (x >> 7) as usize;
+                            let c = &mut vram_cols[(base_cols
+                                + page * 128
+                                + blk_col[((x & 127) >> 4) as usize])
+                                & COL_MASK];
+                            let ws = c.as_chunks_mut::<4>().0;
+                            let b0 = (qw as u64).to_le_bytes();
+                            let b1 = ((qw >> 64) as u64).to_le_bytes();
+                            for (lane, &cw) in cols.iter().enumerate() {
+                                let w = &mut ws[cw & 15];
+                                w[0] = b0[lane];
+                                w[2] = b1[lane];
+                            }
+                            x = (x + 16) & 0x7FF;
                         }
-                        x = (x + 16) & 0x7FF;
+                    } else {
+                        for &qw in &qwords[i..i + n] {
+                            let page = page_y + (x >> 7) as usize;
+                            let c = &mut vram_cols[(base_cols
+                                + page * 128
+                                + blk_col[((x & 127) >> 4) as usize])
+                                & COL_MASK];
+                            let ws = c.as_chunks_mut::<4>().0;
+                            let b0 = (qw as u64).to_le_bytes();
+                            let b1 = ((qw >> 64) as u64).to_le_bytes();
+                            for (lane, &cw) in cols.iter().enumerate() {
+                                let w = &mut ws[cw & 15];
+                                w[1] = b0[lane];
+                                w[3] = b1[lane];
+                            }
+                            x = (x + 16) & 0x7FF;
+                        }
                     }
                     tx += (n as u32) * 16;
                     i += n;
@@ -295,41 +351,38 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                     let col = ly >> 2;
                     let cy = ly & 3;
                     let xor = ((col ^ (cy >> 1)) & 1) << 2;
-                    let col_off = col << 4;
                     let row_idx = cy & 1;
                     let hi_nib = (cy >> 1) != 0;
-                    let blk_row: [usize; 4] =
-                        core::array::from_fn(|bx| crate::vram::block_16(by, bx) * 64 + col_off);
+                    let blk_col: [usize; 4] =
+                        core::array::from_fn(|bx| crate::vram::block_16(by, bx) * 4 + col);
                     let cols: [usize; 8] =
                         core::array::from_fn(|lane| crate::vram::col_32(row_idx, lane ^ xor));
+                    let vram_cols = vram_arr.as_chunks_mut::<64>().0;
                     let mut x = x0;
+                    let (keep_mask, nib_shift) =
+                        if hi_nib { (0x0F0F_0F0Fu32, 4u32) } else { (0xF0F0_F0F0u32, 0u32) };
                     for &qw in &qwords[i..i + n] {
                         let page = page_y + (x >> 7) as usize;
-                        let base_col =
-                            base_words + page * 2048 + blk_row[((x & 127) >> 5) as usize];
+                        let c = &mut vram_cols[(base_cols
+                            + page * 128
+                            + blk_col[((x & 127) >> 5) as usize])
+                            & COL_MASK];
+                        let ws = c.as_chunks_mut::<4>().0;
                         let lo = qw as u64;
                         let hi = (qw >> 64) as u64;
                         let w0 = lo as u32;
                         let w1 = (lo >> 32) as u32;
                         let w2 = hi as u32;
                         let w3 = (hi >> 32) as u32;
-                        let (keep_mask, nib_shift) =
-                            if hi_nib { (0x0F0F_0F0Fu32, 4u32) } else { (0xF0F0_F0F0u32, 0u32) };
-                        for (lane, &col_word) in cols.iter().enumerate() {
-                            let off = ((base_col + col_word) & WORD_MASK) * 4;
+                        for (lane, &cw) in cols.iter().enumerate() {
+                            let slot = &mut ws[cw & 15];
                             let sh = lane * 4;
                             let packed = ((w0 >> sh) & 0x0F)
                                 | (((w1 >> sh) & 0x0F) << 8)
                                 | (((w2 >> sh) & 0x0F) << 16)
                                 | (((w3 >> sh) & 0x0F) << 24);
-                            let old = u32::from_le_bytes([
-                                vram_arr[off],
-                                vram_arr[off + 1],
-                                vram_arr[off + 2],
-                                vram_arr[off + 3],
-                            ]);
-                            let updated = (old & keep_mask) | (packed << nib_shift);
-                            vram_arr[off..off + 4].copy_from_slice(&updated.to_le_bytes());
+                            let old = u32::from_le_bytes(*slot);
+                            *slot = ((old & keep_mask) | (packed << nib_shift)).to_le_bytes();
                         }
                         x = (x + 32) & 0x7FF;
                     }
