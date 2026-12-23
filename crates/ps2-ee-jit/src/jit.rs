@@ -108,6 +108,13 @@ struct JitContext {
     itof4_scale: [u32; 4],
     itof12_scale: [u32; 4],
     itof15_scale: [u32; 4],
+    ftoi4_scale: [u32; 4],
+    ftoi12_scale: [u32; 4],
+    ftoi15_scale: [u32; 4],
+    ftoi0_limit: [u32; 4],
+    ftoi4_limit: [u32; 4],
+    ftoi12_limit: [u32; 4],
+    ftoi15_limit: [u32; 4],
     mac_rev_lut: [u8; 16],
     mac_to_status_lut: [u16; 256],
     tmp_qword: [u32; 4],
@@ -181,6 +188,13 @@ const OFF_OVF_GUARD_MAX: i32 = offset_of!(JitContext, ovf_guard_max) as i32;
 const OFF_ITOF4_SCALE: i32 = offset_of!(JitContext, itof4_scale) as i32;
 const OFF_ITOF12_SCALE: i32 = offset_of!(JitContext, itof12_scale) as i32;
 const OFF_ITOF15_SCALE: i32 = offset_of!(JitContext, itof15_scale) as i32;
+const OFF_FTOI4_SCALE: i32 = offset_of!(JitContext, ftoi4_scale) as i32;
+const OFF_FTOI12_SCALE: i32 = offset_of!(JitContext, ftoi12_scale) as i32;
+const OFF_FTOI15_SCALE: i32 = offset_of!(JitContext, ftoi15_scale) as i32;
+const OFF_FTOI0_LIMIT: i32 = offset_of!(JitContext, ftoi0_limit) as i32;
+const OFF_FTOI4_LIMIT: i32 = offset_of!(JitContext, ftoi4_limit) as i32;
+const OFF_FTOI12_LIMIT: i32 = offset_of!(JitContext, ftoi12_limit) as i32;
+const OFF_FTOI15_LIMIT: i32 = offset_of!(JitContext, ftoi15_limit) as i32;
 const OFF_MAC_REV_LUT: i32 = offset_of!(JitContext, mac_rev_lut) as i32;
 const OFF_MAC_TO_STATUS_LUT: i32 = offset_of!(JitContext, mac_to_status_lut) as i32;
 const OFF_TMP_QWORD: i32 = offset_of!(JitContext, tmp_qword) as i32;
@@ -248,6 +262,8 @@ pub struct EeJit {
     cached_fast_flags: u8,
     has_uncached_blocks: bool,
     has_nonlinear_blocks: bool,
+    /// Whether compiled blocks omit `stop_pc0`/`stop_pc1` debugger guard checks.
+    compiled_no_stop_pc: bool,
     /// Two-word 128-bit summary mask where bit `w` is set iff `code_page_bitmap[w] != 0`.
     code_page_summary: [u64; 2],
     stats: JitStats,
@@ -311,6 +327,13 @@ impl EeJit {
             itof4_scale: [f32::to_bits(1.0 / 16.0); 4],
             itof12_scale: [f32::to_bits(1.0 / 4096.0); 4],
             itof15_scale: [f32::to_bits(1.0 / 32768.0); 4],
+            ftoi4_scale: [f32::to_bits(16.0); 4],
+            ftoi12_scale: [f32::to_bits(4096.0); 4],
+            ftoi15_scale: [f32::to_bits(32768.0); 4],
+            ftoi0_limit: [0x4EFF_FFFF; 4],
+            ftoi4_limit: [0x4CFF_FFFF; 4],
+            ftoi12_limit: [0x48FF_FFFF; 4],
+            ftoi15_limit: [0x477F_FFFF; 4],
             mac_rev_lut: [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15],
             mac_to_status_lut: build_mac_to_status_lut(),
             tmp_qword: [0; 4],
@@ -367,6 +390,7 @@ impl EeJit {
             cached_fast_flags: 0,
             has_uncached_blocks: false,
             has_nonlinear_blocks: false,
+            compiled_no_stop_pc: true,
             code_page_summary: [0; 2],
             stats: JitStats::default(),
         })
@@ -524,6 +548,13 @@ impl EeJit {
         // Refresh fastmem TLB flags only when TLB/ASID/ERL changes, keeping compiled
         // blocks whenever their virtual->physical fetch windows remain 1:1 linear.
         self.sync_tlb_context(&ee.cop0);
+
+        // Toggle debugger stop-PC guard codegen only when entering/leaving `--until-pc` mode.
+        let no_stop_pc = stop_pc0 == u32::MAX && stop_pc1 == u32::MAX;
+        if no_stop_pc != self.compiled_no_stop_pc {
+            self.invalidate_all();
+            self.compiled_no_stop_pc = no_stop_pc;
+        }
 
         // Flush any pages dirtied by DMA or bus writes since the last JIT entry.
         self.flush_dma_dirty_pages(bus);
@@ -967,7 +998,11 @@ impl EeJit {
 
             self.asm.bind(lbl_exit_loop);
             self.asm.add_ri64(Reg::R13, if is_likely { 1 } else { 2 });
-            emit_chain_dispatch_const(&mut self.asm, start_pc.wrapping_add(8));
+            emit_chain_dispatch_const(
+                &mut self.asm,
+                start_pc.wrapping_add(8),
+                self.compiled_no_stop_pc,
+            );
 
             self.asm.bind(lbl_near);
             self.asm.mov_mi32(Reg::Rbp, OFF_PC, start_pc);
@@ -1038,6 +1073,30 @@ impl EeJit {
 
         let body_len = if ends_with_branch { block_len - 2 } else { block_len };
 
+        // Per-block invariant guard tracker: avoids repeating block-invariant
+        // `CU1`/`CU2`/`COP0` and KUSEG `FAST_KUSEG_RAM` checks within one block.
+        let mut guards = BlockGuards::default();
+        if start_pc < RAM_LEN as u32 && (self.cached_fast_flags & FAST_KUSEG_RAM) != 0 {
+            let mem_ops = words[..block_len].iter().filter(|&&w| is_inline_mem_op(Word(w))).count();
+            if mem_ops >= 2 {
+                let lbl_kuseg_slow = self.asm.new_label();
+                slow_stubs.push(SlowStub {
+                    label: lbl_kuseg_slow,
+                    pc: start_pc,
+                    next_pc: start_pc.wrapping_add(4),
+                    next_pc_from_br_target: false,
+                    in_delay_slot: false,
+                    cycles_before: 0,
+                    is_smc: false,
+                    post_io_exit: false,
+                    stall_limit_exit: false,
+                });
+                self.asm.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KUSEG_RAM);
+                self.asm.jcc(Cc::E, lbl_kuseg_slow);
+                guards.kuseg_ram_checked = true;
+            }
+        }
+
         // Generalized O(1) fast-forward for pure-ALU countdown self-loops
         // (e.g. `pref; addiu $v0, +0x40; addiu $v1, -1; nop; nop; bgtz $v1, self; nop`).
         if ends_with_branch
@@ -1053,6 +1112,7 @@ impl EeJit {
                 start_pc,
                 start_pc.wrapping_add((block_len * 4) as u32),
                 lbl_loop_top,
+                self.compiled_no_stop_pc,
             );
         }
 
@@ -1069,6 +1129,7 @@ impl EeJit {
                     cur_pc.wrapping_add(4),
                     false,
                     i as i32,
+                    &mut guards,
                     &mut slow_stubs,
                     &mut cold_mem_stubs,
                 );
@@ -1093,6 +1154,8 @@ impl EeJit {
                 start_pc,
                 lbl_loop_top,
                 poll_loop_cycles,
+                self.compiled_no_stop_pc,
+                &mut guards,
                 &mut slow_stubs,
                 &mut cold_mem_stubs,
             );
@@ -1107,7 +1170,7 @@ impl EeJit {
         } else {
             let next_pc = start_pc.wrapping_add((block_len * 4) as u32);
             self.asm.add_ri64(Reg::R13, block_len as i32);
-            emit_chain_dispatch_const(&mut self.asm, next_pc);
+            emit_chain_dispatch_const(&mut self.asm, next_pc, self.compiled_no_stop_pc);
         }
 
         // Near-limit exit stub.
@@ -1204,6 +1267,38 @@ impl EeJit {
         self.stats.blocks_compiled += 1;
         Some((ptr, block_len))
     }
+}
+
+#[derive(Default)]
+struct BlockGuards {
+    cu1_checked: bool,
+    cu2_checked: bool,
+    cop0_checked: bool,
+    kuseg_ram_checked: bool,
+}
+
+#[inline]
+fn is_inline_mem_op(w: Word) -> bool {
+    matches!(
+        w.op(),
+        op::LB
+            | op::LBU
+            | op::LH
+            | op::LHU
+            | op::LW
+            | op::LWU
+            | op::LD
+            | op::LQ
+            | op::LWC1
+            | op::LQC2
+            | op::SB
+            | op::SH
+            | op::SW
+            | op::SD
+            | op::SQ
+            | op::SWC1
+            | op::SQC2
+    )
 }
 
 struct SlowStub {
@@ -1590,13 +1685,16 @@ fn emit_countdown_fast_forward(
     start_pc: u32,
     fallthrough: u32,
     lbl_loop_top: Label,
+    no_stop_pc: bool,
 ) {
     let lbl_partial = a.new_label();
     let lbl_apply_updates = a.new_label();
     let lbl_exit_partial = a.new_label();
 
-    a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
-    a.jcc(Cc::E, lbl_loop_top);
+    if !no_stop_pc {
+        a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+        a.jcc(Cc::E, lbl_loop_top);
+    }
     a.cmp_rr64(Reg::R14, Reg::R13);
     a.jcc(Cc::Be, lbl_loop_top);
     a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(info.ctr));
@@ -1658,10 +1756,10 @@ fn emit_countdown_fast_forward(
     a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(info.ctr));
     a.test_rr64(Reg::Rax, Reg::Rax);
     a.jcc(Cc::Ne, lbl_exit_partial);
-    emit_chain_dispatch_const(a, fallthrough);
+    emit_chain_dispatch_const(a, fallthrough, no_stop_pc);
 
     a.bind(lbl_exit_partial);
-    emit_chain_dispatch_const(a, start_pc);
+    emit_chain_dispatch_const(a, start_pc, no_stop_pc);
 }
 
 /// Translates a fetch PC to a physical offset inside 32 MiB EE Main RAM.
@@ -1747,22 +1845,24 @@ fn emit_trampolines(
 
 /// Emits direct block-to-block dispatch chaining for a compile-time constant
 /// `target_pc` (avoiding runtime slot shifts/masks and KSEG privilege checks).
-fn emit_chain_dispatch_const(a: &mut Asm, target_pc: u32) {
+fn emit_chain_dispatch_const(a: &mut Asm, target_pc: u32, no_stop_pc: bool) {
     let lbl_limit = a.new_label();
     let lbl_uncompiled = a.new_label();
-    let lbl_skip_stop = a.new_label();
 
-    a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
-    a.jcc(Cc::Ne, lbl_skip_stop);
-    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC0);
-    a.add_ri32(Reg::Rax, -(target_pc as i32));
-    a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
-    a.jcc(Cc::B, lbl_limit);
-    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC1);
-    a.add_ri32(Reg::Rax, -(target_pc as i32));
-    a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
-    a.jcc(Cc::B, lbl_limit);
-    a.bind(lbl_skip_stop);
+    if !no_stop_pc {
+        let lbl_skip_stop = a.new_label();
+        a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+        a.jcc(Cc::Ne, lbl_skip_stop);
+        a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC0);
+        a.add_ri32(Reg::Rax, -(target_pc as i32));
+        a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
+        a.jcc(Cc::B, lbl_limit);
+        a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC1);
+        a.add_ri32(Reg::Rax, -(target_pc as i32));
+        a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
+        a.jcc(Cc::B, lbl_limit);
+        a.bind(lbl_skip_stop);
+    }
 
     if (target_pc as i32) < 0 {
         a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KSEG_RAM);
@@ -1794,24 +1894,94 @@ fn emit_chain_dispatch_const(a: &mut Asm, target_pc: u32) {
     a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
 }
 
-/// Emits direct block-to-block dispatch chaining for `EDI = next_pc`.
-fn emit_chain_dispatch(a: &mut Asm) {
+/// Emits 2-way static direct chaining for a conditional branch with `EDI` holding
+/// either `taken_pc` or `fallthrough_pc`. Each target gets its own constant-offset
+/// `jmp [r15 + slot_off + 8]` so the CPU's indirect branch predictor sees a 100%
+/// monomorphic target at each jump site while avoiding runtime slot shifts/masks.
+fn emit_chain_dispatch_pair(a: &mut Asm, taken_pc: u32, fallthrough_pc: u32, no_stop_pc: bool) {
     let lbl_limit = a.new_label();
     let lbl_uncompiled = a.new_label();
-    let lbl_skip_stop = a.new_label();
+    let lbl_taken = a.new_label();
+
+    if !no_stop_pc {
+        let lbl_skip_stop = a.new_label();
+        a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+        a.jcc(Cc::Ne, lbl_skip_stop);
+        a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC0);
+        a.sub_rr32(Reg::Rax, Reg::Rdi);
+        a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
+        a.jcc(Cc::B, lbl_limit);
+        a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC1);
+        a.sub_rr32(Reg::Rax, Reg::Rdi);
+        a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
+        a.jcc(Cc::B, lbl_limit);
+        a.bind(lbl_skip_stop);
+    }
+
+    if (taken_pc as i32) < 0 || (fallthrough_pc as i32) < 0 {
+        let lbl_priv_ok = a.new_label();
+        a.cmp_ri32(Reg::Rdi, 0);
+        a.jcc(Cc::Ge, lbl_priv_ok);
+        a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KSEG_RAM);
+        a.jcc(Cc::E, lbl_limit);
+        a.bind(lbl_priv_ok);
+    }
+
+    a.cmp_rr64(Reg::R13, Reg::R14);
+    a.jcc(Cc::Ae, lbl_limit);
+
+    let taken_off = (((taken_pc >> 2) & DISPATCH_MASK) << 4) as i32;
+    let fall_off = (((fallthrough_pc >> 2) & DISPATCH_MASK) << 4) as i32;
+
+    a.cmp_ri32(Reg::Rdi, taken_pc as i32);
+    a.jcc(Cc::E, lbl_taken);
+
+    a.cmp_mi32(Reg::R15, fall_off, fallthrough_pc);
+    a.jcc(Cc::Ne, lbl_uncompiled);
+    a.jmp_mem(Reg::R15, fall_off + 8);
+
+    a.bind(lbl_taken);
+    a.cmp_mi32(Reg::R15, taken_off, taken_pc);
+    a.jcc(Cc::Ne, lbl_uncompiled);
+    a.jmp_mem(Reg::R15, taken_off + 8);
+
+    a.bind(lbl_limit);
+    a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
+    a.add_ri32(Reg::Rdi, 4);
+    a.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
+    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+
+    a.bind(lbl_uncompiled);
+    a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
+    a.add_ri32(Reg::Rdi, 4);
+    a.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
+    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_UNCOMPILED);
+    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+}
+
+/// Emits direct block-to-block dispatch chaining for `EDI = next_pc` (dynamic `JR`/`JALR`).
+fn emit_chain_dispatch(a: &mut Asm, no_stop_pc: bool) {
+    let lbl_limit = a.new_label();
+    let lbl_uncompiled = a.new_label();
 
     // Fast skip when no debugger stop PCs are active (almost always true).
-    a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
-    a.jcc(Cc::Ne, lbl_skip_stop);
-    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC0);
-    a.sub_rr32(Reg::Rax, Reg::Rdi);
-    a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
-    a.jcc(Cc::B, lbl_limit);
-    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC1);
-    a.sub_rr32(Reg::Rax, Reg::Rdi);
-    a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
-    a.jcc(Cc::B, lbl_limit);
-    a.bind(lbl_skip_stop);
+    if !no_stop_pc {
+        let lbl_skip_stop = a.new_label();
+        a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+        a.jcc(Cc::Ne, lbl_skip_stop);
+        a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC0);
+        a.sub_rr32(Reg::Rax, Reg::Rdi);
+        a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
+        a.jcc(Cc::B, lbl_limit);
+        a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STOP_PC1);
+        a.sub_rr32(Reg::Rax, Reg::Rdi);
+        a.cmp_ri32(Reg::Rax, STOP_PC_GUARD as i32);
+        a.jcc(Cc::B, lbl_limit);
+        a.bind(lbl_skip_stop);
+    }
 
     // Reject chaining to kernel-segment PCs when not in kernel mode.
     let lbl_priv_ok = a.new_label();
@@ -2003,6 +2173,7 @@ fn emit_inline_insn(
     next_pc: u32,
     in_delay_slot: bool,
     cycles_before: i32,
+    guards: &mut BlockGuards,
     slow_stubs: &mut Vec<SlowStub>,
     cold_mem_stubs: &mut Vec<ColdMemStub>,
 ) {
@@ -2150,6 +2321,7 @@ fn emit_inline_insn(
                 next_pc,
                 in_delay_slot,
                 cycles_before,
+                guards,
                 slow_stubs,
                 cold_mem_stubs,
             );
@@ -2162,6 +2334,7 @@ fn emit_inline_insn(
                 next_pc,
                 in_delay_slot,
                 cycles_before,
+                guards,
                 slow_stubs,
                 cold_mem_stubs,
             );
@@ -2241,20 +2414,23 @@ fn emit_inline_insn(
                 a.bind(lbl_done);
             } else {
                 // MFC0 / MFPS / MFPC (rs == 0x00).
-                let slow = a.new_label();
-                slow_stubs.push(SlowStub {
-                    label: slow,
-                    pc: cur_pc,
-                    next_pc,
-                    next_pc_from_br_target: in_delay_slot,
-                    in_delay_slot,
-                    cycles_before,
-                    is_smc: false,
-                    post_io_exit: false,
-                    stall_limit_exit: false,
-                });
-                a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
-                a.jcc(Cc::E, slow);
+                if !guards.cop0_checked {
+                    let slow = a.new_label();
+                    slow_stubs.push(SlowStub {
+                        label: slow,
+                        pc: cur_pc,
+                        next_pc,
+                        next_pc_from_br_target: in_delay_slot,
+                        in_delay_slot,
+                        cycles_before,
+                        is_smc: false,
+                        post_io_exit: false,
+                        stall_limit_exit: false,
+                    });
+                    a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
+                    a.jcc(Cc::E, slow);
+                    guards.cop0_checked = true;
+                }
                 a.mov_rr64(Reg::Rdi, Reg::Rbp);
                 a.mov_ri32(Reg::Rsi, w.0);
                 a.lea_mem(Reg::Rdx, Reg::R13, cycles_before);
@@ -2278,8 +2454,11 @@ fn emit_inline_insn(
                 post_io_exit: false,
                 stall_limit_exit: false,
             });
-            a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
-            a.jcc(Cc::E, slow);
+            if !guards.cop0_checked {
+                a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
+                a.jcc(Cc::E, slow);
+                guards.cop0_checked = true;
+            }
             // BTAC sub-ops (`0x02 | 0x06 | 0x0A | 0x0C`) are no-ops when COP0 is usable;
             // all other non-IFL sub-ops run through zero-exit `jit_cache_helper`.
             if !matches!(w.rt() as u8, 0x02 | 0x06 | 0x0A | 0x0C) {
@@ -2291,7 +2470,7 @@ fn emit_inline_insn(
             }
         }
         op::COP1 => {
-            emit_cop1(a, w, cur_pc, next_pc, in_delay_slot, cycles_before, slow_stubs);
+            emit_cop1(a, w, cur_pc, next_pc, in_delay_slot, cycles_before, guards, slow_stubs);
         }
         op::COP2 => {
             let slow = a.new_label();
@@ -2318,8 +2497,11 @@ fn emit_inline_insn(
                 post_io_exit: false,
                 stall_limit_exit: true,
             });
-            a.test_mi8(Reg::Rbp, OFF_CU2_ENABLED, 1);
-            a.jcc(Cc::E, slow);
+            if !guards.cu2_checked {
+                a.test_mi8(Reg::Rbp, OFF_CU2_ENABLED, 1);
+                a.jcc(Cc::E, slow);
+                guards.cu2_checked = true;
+            }
 
             // Fast inline SSE2 path for QMFC2/QMTC2 and hot VU0 macro vector ops
             // when VU0 is completely idle (zero extern "C" call overhead).
@@ -2996,6 +3178,7 @@ fn emit_ps2_ordered_key(a: &mut Asm, reg: Reg) {
     a.bind(lbl_done);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_cop1(
     a: &mut Asm,
     w: Word,
@@ -3003,6 +3186,7 @@ fn emit_cop1(
     next_pc: u32,
     in_delay_slot: bool,
     cycles_before: i32,
+    guards: &mut BlockGuards,
     slow_stubs: &mut Vec<SlowStub>,
 ) {
     let fmt = w.rs();
@@ -3010,20 +3194,23 @@ fn emit_cop1(
     let fs = w.rd();
     let fd = w.sa() as usize;
 
-    let slow = a.new_label();
-    slow_stubs.push(SlowStub {
-        label: slow,
-        pc: cur_pc,
-        next_pc,
-        next_pc_from_br_target: in_delay_slot,
-        in_delay_slot,
-        cycles_before,
-        is_smc: false,
-        post_io_exit: false,
-        stall_limit_exit: false,
-    });
-    a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
-    a.jcc(Cc::E, slow);
+    if !guards.cu1_checked {
+        let slow = a.new_label();
+        slow_stubs.push(SlowStub {
+            label: slow,
+            pc: cur_pc,
+            next_pc,
+            next_pc_from_br_target: in_delay_slot,
+            in_delay_slot,
+            cycles_before,
+            is_smc: false,
+            post_io_exit: false,
+            stall_limit_exit: false,
+        });
+        a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
+        a.jcc(Cc::E, slow);
+        guards.cu1_checked = true;
+    }
 
     match fmt {
         0x00 => {
@@ -3573,11 +3760,10 @@ fn can_inline_cop2_sse2(word: u32) -> bool {
                 0x00..=0x2F => true,
                 0x3C..=0x3F => {
                     let op2 = (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2);
-                    // Accumulator FMAC ops + flag-free `VITOF*`/`VABS`/`VNOP`/`VMOVE`/`VMR32`/`VWAITQ`;
-                    // `VFTOI*` stays on exact `jit_cop2_helper`.
+                    // Accumulator FMAC ops + flag-free `VITOF*`/`VFTOI*`/`VABS`/`VNOP`/`VMOVE`/`VMR32`/`VWAITQ`.
                     matches!(
                         op2,
-                        0x00..=0x13 | 0x18..=0x1E | 0x20..=0x2A | 0x2C..=0x31 | 0x3B
+                        0x00..=0x1E | 0x20..=0x2A | 0x2C..=0x31 | 0x3B
                     )
                 }
                 _ => false,
@@ -3968,6 +4154,37 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label) {
                 a.movups_xm(Xmm::Xmm1, Reg::Rbp, off);
                 a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
             }
+            store_masked(a, Reg::Rdx, (ft as i32) * 16, dest, Xmm::Xmm0);
+        }
+        0x14..=0x17 => {
+            if ft == 0 || dest == 0 {
+                return;
+            }
+            // Guard `|fs| < 2^(31 - frac_bits)` across active lanes before writing
+            // `vf[ft]`; out-of-range or `exp == 0xFF` bails to exact `jit_cop2_helper`.
+            let dest_sse = u32::from(
+                ((dest & 8) >> 3) | ((dest & 4) >> 1) | ((dest & 2) << 1) | ((dest & 1) << 3),
+            );
+            let (scale_off, limit_off) = match op2 {
+                0x14 => (None, OFF_FTOI0_LIMIT),
+                0x15 => (Some(OFF_FTOI4_SCALE), OFF_FTOI4_LIMIT),
+                0x16 => (Some(OFF_FTOI12_SCALE), OFF_FTOI12_LIMIT),
+                _ => (Some(OFF_FTOI15_SCALE), OFF_FTOI15_LIMIT),
+            };
+            a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
+            a.movaps_xx(Xmm::Xmm2, Xmm::Xmm0);
+            a.movups_xm(Xmm::Xmm3, Reg::Rbp, OFF_ABS_MASK);
+            a.andps_xx(Xmm::Xmm2, Xmm::Xmm3);
+            a.movups_xm(Xmm::Xmm3, Reg::Rbp, limit_off);
+            a.pcmpgtd_xx(Xmm::Xmm2, Xmm::Xmm3);
+            a.movmskps_rx(Reg::Rax, Xmm::Xmm2);
+            a.test_ri32(Reg::Rax, dest_sse);
+            a.jcc(Cc::Ne, lbl_helper);
+            if let Some(off) = scale_off {
+                a.movups_xm(Xmm::Xmm1, Reg::Rbp, off);
+                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            a.cvttps2dq_xx(Xmm::Xmm0, Xmm::Xmm0);
             store_masked(a, Reg::Rdx, (ft as i32) * 16, dest, Xmm::Xmm0);
         }
         0x1D | 0x30 | 0x31 => {
@@ -4838,6 +5055,7 @@ fn emit_load(
     next_pc: u32,
     in_delay_slot: bool,
     cycles_before: i32,
+    guards: &mut BlockGuards,
     slow_stubs: &mut Vec<SlowStub>,
     cold_mem_stubs: &mut Vec<ColdMemStub>,
 ) {
@@ -4884,12 +5102,14 @@ fn emit_load(
         is_store: false,
     });
 
-    if opc == op::LWC1 {
+    if opc == op::LWC1 && !guards.cu1_checked {
         a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
         a.jcc(Cc::E, lbl_slow);
-    } else if opc == op::LQC2 {
+        guards.cu1_checked = true;
+    } else if opc == op::LQC2 && !guards.cu2_checked {
         a.test_mi8(Reg::Rbp, OFF_CU2_ENABLED, 1);
         a.jcc(Cc::E, lbl_slow);
+        guards.cu2_checked = true;
     }
 
     a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
@@ -4914,8 +5134,10 @@ fn emit_load(
     }
     a.cmp_ri32(Reg::Rax, RAM_LEN as i32);
     a.jcc(Cc::Ae, lbl_cold);
-    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KUSEG_RAM);
-    a.jcc(Cc::E, lbl_slow);
+    if !guards.kuseg_ram_checked {
+        a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KUSEG_RAM);
+        a.jcc(Cc::E, lbl_slow);
+    }
 
     a.bind(lbl_ram);
     emit_read_from_base(a, opc, rt, cycles_before, Reg::R12);
@@ -4930,6 +5152,7 @@ fn emit_store(
     next_pc: u32,
     in_delay_slot: bool,
     cycles_before: i32,
+    guards: &mut BlockGuards,
     slow_stubs: &mut Vec<SlowStub>,
     cold_mem_stubs: &mut Vec<ColdMemStub>,
 ) {
@@ -4988,12 +5211,14 @@ fn emit_store(
         is_store: true,
     });
 
-    if opc == op::SWC1 {
+    if opc == op::SWC1 && !guards.cu1_checked {
         a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
         a.jcc(Cc::E, lbl_slow);
-    } else if opc == op::SQC2 {
+        guards.cu1_checked = true;
+    } else if opc == op::SQC2 && !guards.cu2_checked {
         a.test_mi8(Reg::Rbp, OFF_CU2_ENABLED, 1);
         a.jcc(Cc::E, lbl_slow);
+        guards.cu2_checked = true;
     }
 
     a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(rs));
@@ -5018,14 +5243,20 @@ fn emit_store(
     }
     a.cmp_ri32(Reg::Rax, RAM_LEN as i32);
     a.jcc(Cc::Ae, lbl_cold);
-    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KUSEG_RAM);
-    a.jcc(Cc::E, lbl_slow);
+    if !guards.kuseg_ram_checked {
+        a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_KUSEG_RAM);
+        a.jcc(Cc::E, lbl_slow);
+    }
 
-    // Main RAM store: check 4 KiB SMC code page bitmap first (`bt`).
+    // Main RAM store: check 4 KiB SMC code page bitmap via 1-uop load + register `bt`
+    // (avoiding microcoded `bt [mem], reg`).
     a.bind(lbl_ram);
     a.mov_rr32(Reg::Rcx, Reg::Rax);
     a.shr_ri32(Reg::Rcx, 12);
-    a.bt_mr64(Reg::Rbp, OFF_CODE_PAGE_BITMAP, Reg::Rcx);
+    a.mov_rr32(Reg::Rdx, Reg::Rcx);
+    a.shr_ri32(Reg::Rdx, 6);
+    a.mov_rm64_sib(Reg::Rdx, Reg::Rbp, Reg::Rdx, 3, OFF_CODE_PAGE_BITMAP);
+    a.bt_rr64(Reg::Rdx, Reg::Rcx);
     a.jcc(Cc::B, lbl_smc);
     emit_write_to_base(a, opc, rt, cycles_before, Reg::R12);
     a.bind(lbl_done);
@@ -5045,6 +5276,8 @@ fn emit_branch_and_delay(
     start_pc: u32,
     lbl_loop_top: Label,
     poll_loop_cycles: Option<u32>,
+    no_stop_pc: bool,
+    guards: &mut BlockGuards,
     slow_stubs: &mut Vec<SlowStub>,
     cold_mem_stubs: &mut Vec<ColdMemStub>,
 ) {
@@ -5053,7 +5286,7 @@ fn emit_branch_and_delay(
     let jump_target = (ds_pc & 0xF000_0000) | (br.target() << 2);
 
     // COP0 BC0* branches: check COP0 usable first.
-    if br.op() == op::COP0 {
+    if br.op() == op::COP0 && !guards.cop0_checked {
         let lbl_slow = a.new_label();
         slow_stubs.push(SlowStub {
             label: lbl_slow,
@@ -5068,10 +5301,11 @@ fn emit_branch_and_delay(
         });
         a.test_mi8(Reg::Rbp, OFF_COP0_USABLE, 1);
         a.jcc(Cc::E, lbl_slow);
+        guards.cop0_checked = true;
     }
 
     // COP1 BC1* branches: check CU1 enabled first.
-    if br.op() == op::COP1 {
+    if br.op() == op::COP1 && !guards.cu1_checked {
         let lbl_slow = a.new_label();
         slow_stubs.push(SlowStub {
             label: lbl_slow,
@@ -5086,6 +5320,7 @@ fn emit_branch_and_delay(
         });
         a.test_mi8(Reg::Rbp, OFF_CU1_ENABLED, 1);
         a.jcc(Cc::E, lbl_slow);
+        guards.cu1_checked = true;
     }
 
     // Determine whether this is a likely branch (nullifies delay slot when not taken).
@@ -5102,14 +5337,20 @@ fn emit_branch_and_delay(
     let lbl_not_taken_likely = a.new_label();
     let rs = br.rs();
     let rt = br.rt();
+    let is_uncond_beq = matches!(br.op(), op::BEQ | op::BEQL) && rs == rt;
+    let is_never_bne = br.op() == op::BNE && rs == rt;
 
     match br.op() {
         op::J => {
-            a.mov_mi32(Reg::Rbp, OFF_BR_TARGET, jump_target);
+            if ds.0 != 0 {
+                a.mov_mi32(Reg::Rbp, OFF_BR_TARGET, jump_target);
+            }
         }
         op::JAL => {
             a.mov_mi64_sext32(Reg::Rbx, gpr_lo(31), fallthrough as i32);
-            a.mov_mi32(Reg::Rbp, OFF_BR_TARGET, jump_target);
+            if ds.0 != 0 {
+                a.mov_mi32(Reg::Rbp, OFF_BR_TARGET, jump_target);
+            }
         }
         op::SPECIAL => {
             // JR / JALR
@@ -5117,6 +5358,12 @@ fn emit_branch_and_delay(
             a.mov_mr32(Reg::Rbp, OFF_BR_TARGET, Reg::Rax);
             if br.funct() == special::JALR && br.rd() != 0 {
                 a.mov_mi64_sext32(Reg::Rbx, gpr_lo(br.rd()), fallthrough as i32);
+            }
+        }
+        op::BEQ | op::BEQL | op::BNE | op::BNEL if is_uncond_beq || is_never_bne => {
+            if ds.0 != 0 {
+                let t = if is_uncond_beq { rel_target } else { fallthrough };
+                a.mov_mi32(Reg::Rbp, OFF_BR_TARGET, t);
             }
         }
         op::BEQ | op::BEQL | op::BNE | op::BNEL => {
@@ -5165,15 +5412,21 @@ fn emit_branch_and_delay(
         _ => unreachable!(),
     }
 
-    let const_target = match br.op() {
-        op::J | op::JAL => Some(jump_target),
-        _ => None,
+    let const_target = if matches!(br.op(), op::J | op::JAL) {
+        Some(jump_target)
+    } else if is_uncond_beq || is_likely {
+        Some(rel_target)
+    } else if is_never_bne {
+        Some(fallthrough)
+    } else {
+        None
     };
-    let can_self_loop = !is_likely && rel_target == start_pc;
+    let is_cond_pair = const_target.is_none() && br.op() != op::SPECIAL;
+    let can_self_loop = is_cond_pair && rel_target == start_pc;
     let emit_fast_tail = |a: &mut Asm| {
         a.add_ri64(Reg::R13, cycles_before_br + 2);
         if let Some(target_pc) = const_target {
-            emit_chain_dispatch_const(a, target_pc);
+            emit_chain_dispatch_const(a, target_pc, no_stop_pc);
             return;
         }
         a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
@@ -5185,8 +5438,10 @@ fn emit_branch_and_delay(
             let lbl_no_poll_ff = a.new_label();
             a.cmp_ri32(Reg::Rdi, rel_target as i32);
             a.jcc(Cc::Ne, lbl_no_poll_ff);
-            a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
-            a.jcc(Cc::E, lbl_no_poll_ff);
+            if !no_stop_pc {
+                a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+                a.jcc(Cc::E, lbl_no_poll_ff);
+            }
             a.test_mi8(Reg::Rbp, OFF_EXACT_LIMIT, 1);
             a.jcc(Cc::Ne, lbl_no_poll_ff);
             a.cmp_rr64(Reg::R13, Reg::R14);
@@ -5208,17 +5463,30 @@ fn emit_branch_and_delay(
             a.bind(lbl_no_poll_ff);
         }
         if can_self_loop {
-            let lbl_chain = a.new_label();
+            let lbl_not_self = a.new_label();
             a.cmp_ri32(Reg::Rdi, start_pc as i32);
-            a.jcc(Cc::Ne, lbl_chain);
-            a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
-            a.jcc(Cc::E, lbl_chain);
-            a.lea_mem(Reg::Rax, Reg::R13, cycles_before_br + 2);
-            a.cmp_rr64(Reg::Rax, Reg::R14);
-            a.jcc(Cc::Be, lbl_loop_top);
-            a.bind(lbl_chain);
+            a.jcc(Cc::Ne, lbl_not_self);
+            if !no_stop_pc {
+                let lbl_stop_chain = a.new_label();
+                a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+                a.jcc(Cc::E, lbl_stop_chain);
+                a.lea_mem(Reg::Rax, Reg::R13, cycles_before_br + 2);
+                a.cmp_rr64(Reg::Rax, Reg::R14);
+                a.jcc(Cc::Be, lbl_loop_top);
+                a.bind(lbl_stop_chain);
+            } else {
+                a.lea_mem(Reg::Rax, Reg::R13, cycles_before_br + 2);
+                a.cmp_rr64(Reg::Rax, Reg::R14);
+                a.jcc(Cc::Be, lbl_loop_top);
+            }
+            emit_chain_dispatch_const(a, start_pc, no_stop_pc);
+            a.bind(lbl_not_self);
+            emit_chain_dispatch_const(a, fallthrough, no_stop_pc);
+        } else if is_cond_pair {
+            emit_chain_dispatch_pair(a, rel_target, fallthrough, no_stop_pc);
+        } else {
+            emit_chain_dispatch(a, no_stop_pc);
         }
-        emit_chain_dispatch(a);
     };
 
     // Execute delay slot instruction if inlineable (and not itself a branch).
@@ -5228,7 +5496,17 @@ fn emit_branch_and_delay(
         // If the delay slot faults/MMIOs/SMCs, the cold stub reads `ctx.br_target`
         // into `ctx.next_pc`, sets `ctx.in_delay_slot = 1`, and advances cycles by
         // `cycles_before_br + 1` (the branch itself already executed!).
-        emit_inline_insn(a, ds, ds_pc, 0, true, cycles_before_br + 1, slow_stubs, cold_mem_stubs);
+        emit_inline_insn(
+            a,
+            ds,
+            ds_pc,
+            0,
+            true,
+            cycles_before_br + 1,
+            guards,
+            slow_stubs,
+            cold_mem_stubs,
+        );
         emit_fast_tail(a);
     } else {
         // Non-inlineable delay slot (e.g. COP0/COP2/SYSCALL/branch-in-delay-slot):
@@ -5246,7 +5524,7 @@ fn emit_branch_and_delay(
         // Likely branch NOT taken: delay slot is nullified (`+1` cycle, jump to `fallthrough`).
         a.bind(lbl_not_taken_likely);
         a.add_ri64(Reg::R13, cycles_before_br + 1);
-        emit_chain_dispatch_const(a, fallthrough);
+        emit_chain_dispatch_const(a, fallthrough, no_stop_pc);
     }
 }
 
@@ -5888,6 +6166,10 @@ mod tests {
         // vf4 & vf5 for VADD MAC/status LUT test: produces [0.0, -1.0, +3.0, -0.0]
         bus.vf[4] = [f32::to_bits(1.0), f32::to_bits(-3.0), f32::to_bits(1.0), 0x8000_0000];
         bus.vf[5] = [f32::to_bits(-1.0), f32::to_bits(2.0), f32::to_bits(2.0), 0x8000_0000];
+        // vf13: in-range floats for VFTOI0/4/12/15 (including denormal & negative)
+        bus.vf[13] = [0x0000_0005, f32::to_bits(1.5), f32::to_bits(-2.25), f32::to_bits(0.5)];
+        // vf14: out-of-range float for VFTOI4 (2^27 -> must bail to helper)
+        bus.vf[14] = [f32::to_bits(1.0), 0x4D00_0000, f32::to_bits(0.0), f32::to_bits(0.0)];
 
         let program = [
             cop2_s1(0x0F, 2, 1, 6, 0x2B),  // VMAX.xyzw vf6, vf1, vf2
@@ -5896,8 +6178,13 @@ mod tests {
             cop2_s2(0x0F, 9, 3, 0x11),     // VITOF4.xyzw vf9, vf3
             cop2_s2(0x0F, 10, 3, 0x12),    // VITOF12.xyzw vf10, vf3
             cop2_s2(0x0F, 11, 3, 0x13),    // VITOF15.xyzw vf11, vf3
+            cop2_s2(0x0F, 15, 13, 0x14),   // VFTOI0.xyzw vf15, vf13
+            cop2_s2(0x0F, 16, 13, 0x15),   // VFTOI4.xyzw vf16, vf13
+            cop2_s2(0x0F, 17, 13, 0x16),   // VFTOI12.xyzw vf17, vf13
+            cop2_s2(0x0F, 18, 13, 0x17),   // VFTOI15.xyzw vf18, vf13
             cop2_s2(0x00, 0, 0, 0x3B),     // VWAITQ (idle VU0 no-op)
             cop2_s1(0x0F, 5, 4, 12, 0x28), // VADD.xyzw vf12, vf4, vf5 (sets MAC/status)
+            cop2_s2(0x0F, 19, 14, 0x15),   // VFTOI4.xyzw vf19, vf14 (overflow -> bails to helper)
             0x1000_FFFF,                   // beq $0, $0, -1
             0x0000_0000,                   // nop
         ];
@@ -5910,9 +6197,9 @@ mod tests {
         ee.cop0.status |= status::CU2;
 
         let mut jit = EeJit::new().expect("EeJit initializes");
-        let _ = jit.run_slice(&mut ee, 30, u32::MAX, u32::MAX, &mut bus, |_, _| 30);
+        let _ = jit.run_slice(&mut ee, 40, u32::MAX, u32::MAX, &mut bus, |_, _| 40);
 
-        assert_eq!(bus.helper_calls, 0, "all inlined COP2 ops must bypass jit_cop2_helper");
+        assert_eq!(bus.helper_calls, 1, "only overflowing VFTOI4 should invoke jit_cop2_helper");
         // VMAX / VMINI match `ps2_max` / `ps2_min`: denormals flush to signed
         // zero, and -0.0 vs +0.0 ties pick the first operand (`fs`).
         assert_eq!(bus.vf[6], [0x8000_0000, 0x0000_0000, f32::to_bits(2.0), 0x7FFF_FFFF]);
@@ -5923,10 +6210,60 @@ mod tests {
         assert_eq!(bus.vf[9], [0, f32::to_bits(1.0), f32::to_bits(-256.0), 0x4CFF_FFFF]);
         assert_eq!(bus.vf[10], [0, f32::to_bits(1.0 / 256.0), f32::to_bits(-1.0), 0x48FF_FFFF]);
         assert_eq!(bus.vf[11], [0, f32::to_bits(1.0 / 2048.0), f32::to_bits(-0.125), 0x477F_FFFF]);
+        // VFTOI0/4/12/15 exact RTZ conversions (denormal -> 0):
+        assert_eq!(bus.vf[15], [0, 1, (-2i32) as u32, 0]);
+        assert_eq!(bus.vf[16], [0, 24, (-36i32) as u32, 8]);
+        assert_eq!(bus.vf[17], [0, 6144, (-9216i32) as u32, 2048]);
+        assert_eq!(bus.vf[18], [0, 49152, (-73728i32) as u32, 16384]);
         // VADD: [0.0, -1.0, 3.0, -0.0] -> Z lanes x,w (bits 3,0 = 0x9), S lanes y,w (bits 6,4 = 0x50)
         assert_eq!(bus.vf[12], [0x0000_0000, f32::to_bits(-1.0), f32::to_bits(3.0), 0x8000_0000]);
         assert_eq!(bus.mac, 0x0059);
         // Z=1, S=1 -> cur=0x3, sticky=0x3<<6=0xC0 -> status=0x00C3
         assert_eq!(bus.status, 0x00C3);
+    }
+
+    #[test]
+    fn jit_two_way_branch_chaining_uncond_beq_and_stop_pc_toggle() {
+        // Exercises 2-way static conditional branch chaining (`bne`), unconditional
+        // `beq $0, $0`, multi-load/store KUSEG guard hoisting, register-bt SMC check,
+        // and toggling `stop_pc0` between `u32::MAX` and an active target PC.
+        let program = [
+            0x2401_0006, // 00: addiu $1, $0, 6
+            0x3C02_0020, // 04: lui   $2, 0x0020
+            // loop (0x0010_0008):
+            0x3023_0001, // 08: andi  $3, $1, 1
+            0x1460_0004, // 0C: bne   $3, $0, odd (+4 -> 0x20)
+            0x0000_0000, // 10: nop
+            0x2484_000A, // 14: addiu $4, $4, 10 (even path)
+            0x1000_0002, // 18: beq   $0, $0, join (+2 -> 0x24)
+            0xAC44_0000, // 1C: sw    $4, 0($2) (delay slot)
+            // odd (0x0010_0020):
+            0x2484_0001, // 20: addiu $4, $4, 1
+            // join (0x0010_0024):
+            0x8C45_0000, // 24: lw    $5, 0($2)
+            0xAC45_0004, // 28: sw    $5, 4($2)
+            0x2421_FFFF, // 2C: addiu $1, $1, -1
+            0x1420_FFF5, // 30: bne   $1, $0, loop (-11 -> 0x08)
+            0x0000_0000, // 34: nop
+            0x1000_FFFF, // 38: beq   $0, $0, -1
+            0x0000_0000, // 3C: nop
+        ];
+        run_lockstep(&program, 0x0010_0000, 200);
+
+        // Now verify toggling `stop_pc0` from `u32::MAX` -> active PC -> `u32::MAX`.
+        let mut bus = TestBus::new();
+        bus.write_words(0x0010_0000, &program);
+        let mut ee = Ee::new();
+        ee.pc = 0x0010_0000;
+        ee.next_pc = 0x0010_0004;
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        let _ = jit.run_slice(&mut ee, 5, u32::MAX, u32::MAX, &mut bus, |_, _| 5);
+        assert!(jit.compiled_no_stop_pc);
+        let _ = jit.run_slice(&mut ee, 200, 0x0010_0024, u32::MAX, &mut bus, |_, _| 200);
+        assert!(!jit.compiled_no_stop_pc);
+        assert_eq!(ee.pc, 0x0010_0024, "must stop accurately at stop_pc0 after toggle");
+        let _ = jit.run_slice(&mut ee, 200, u32::MAX, u32::MAX, &mut bus, |_, _| 200);
+        assert!(jit.compiled_no_stop_pc);
+        assert_eq!(ee.gpr[4].lo_u64(), 33);
     }
 }

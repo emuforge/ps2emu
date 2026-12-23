@@ -1423,6 +1423,7 @@ impl Vu {
         self.bump_code_gen();
     }
 
+    #[inline]
     fn read_cop2_ctrl(&self, rd: u8) -> i32 {
         // Control register map and read masks verified against `ps2autotests`
         // (`97469ff`) `cpu/vu0_macro/transfer.elf` and `integer.elf`, with flag
@@ -1448,6 +1449,7 @@ impl Vu {
         }
     }
 
+    #[inline]
     fn write_cop2_ctrl(&mut self, rd: u8, val: u32) {
         // Control register write masks verified against `ps2autotests`
         // (`97469ff`) `cpu/vu0_macro/transfer.elf`.
@@ -1565,10 +1567,12 @@ impl Vu {
 
 impl Cop2 for Vu {
     fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome {
-        if !self.running && !self.fdiv.busy && !self.efu.busy {
-            self.at = self.at.max(now);
-        } else {
-            self.catch_up(now);
+        if now > self.at {
+            if !self.running && !self.fdiv.busy && !self.efu.busy {
+                self.at = now;
+            } else {
+                self.catch_up(now);
+            }
         }
         // Fast-path direct dispatch for the hottest COP2 control/transfer/launch
         // opcodes without materializing the full `Cop2Instr` enum.

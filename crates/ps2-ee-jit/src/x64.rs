@@ -749,6 +749,14 @@ impl Asm {
         self.modrm_mem(bit_reg.lo(), base, disp);
     }
 
+    /// `bt word_reg, bit_reg` (sets CF to bit `bit_reg & 63` in `word_reg`).
+    pub fn bt_rr64(&mut self, word_reg: Reg, bit_reg: Reg) {
+        self.rex(true, bit_reg.hi(), 0, word_reg.hi());
+        self.emit(0x0F);
+        self.emit(0xA3);
+        self.modrm_reg(bit_reg.lo(), word_reg.lo());
+    }
+
     pub fn setcc(&mut self, cc: Cc, dst: Reg) {
         if dst as u8 >= 4 {
             self.rex_always(false, 0, 0, dst.hi());

@@ -437,9 +437,17 @@ impl VuJit {
             self.cached_code_gen = vu.code_gen.0;
         }
 
-        // Ensure vf00 and vi00 invariants once before entering the execution loop.
+        // Ensure vf00 and vi00 invariants and hoist slice-invariant pointers/limit
+        // once before entering the execution loop.
         vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
         vu.vi[0] = 0;
+        {
+            let ctx = &mut *self.ctx;
+            ctx.vf_ptr = vu.vf.as_mut_ptr();
+            ctx.vi_ptr = vu.vi.as_mut_ptr();
+            ctx.data_ptr = vu.data.as_mut_ptr();
+            ctx.limit = to;
+        }
 
         while vu.at < to {
             match stop_mode {
@@ -625,12 +633,8 @@ impl VuJit {
 
             {
                 let ctx = &mut *self.ctx;
-                ctx.vf_ptr = vu.vf.as_mut_ptr();
-                ctx.vi_ptr = vu.vi.as_mut_ptr();
-                ctx.data_ptr = vu.data.as_mut_ptr();
                 ctx.acc = vu.acc;
                 ctx.cycles = start_at;
-                ctx.limit = to;
                 ctx.fdiv_ready_at = fdiv_ready_at;
 
                 // Transfer any pending 4-cycle FMAC CLIP updates into the JIT FIFO
@@ -1146,19 +1150,31 @@ impl VuJit {
                     self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
                 }
                 self.asm.add_ri64(Reg::R13, count as i32);
-                self.asm.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
-                if is_self_loop {
-                    let lbl_loop_exit = self.asm.new_label();
-                    self.asm.cmp_ri32(Reg::Rdi, i32::from(start_tpc));
-                    self.asm.jcc(Cc::Ne, lbl_loop_exit);
-                    self.asm.cmp_rr64(Reg::R13, Reg::R14);
-                    self.asm.jcc(Cc::B, lbl_loop_head);
-                    self.asm.mov_mr32(Reg::Rbp, OFF_TPC, Reg::Rdi);
-                    self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
-                    self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
-                    self.asm.bind(lbl_loop_exit);
+                let fallthrough_tpc = ds_pc.wrapping_add(8) & mask;
+                let static_taken = static_branch_target(br_lower, br_pc, mask);
+                if matches!(br_lower, LowerOp::Branch { .. } | LowerOp::BranchAndLink { .. })
+                    && let Some(target_tpc) = static_taken
+                {
+                    emit_chain_dispatch_const(&mut self.asm, target_tpc);
+                } else {
+                    self.asm.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
+                    if is_self_loop {
+                        let lbl_loop_exit = self.asm.new_label();
+                        self.asm.cmp_ri32(Reg::Rdi, i32::from(start_tpc));
+                        self.asm.jcc(Cc::Ne, lbl_loop_exit);
+                        self.asm.cmp_rr64(Reg::R13, Reg::R14);
+                        self.asm.jcc(Cc::B, lbl_loop_head);
+                        self.asm.mov_mr32(Reg::Rbp, OFF_TPC, Reg::Rdi);
+                        self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+                        self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+                        self.asm.bind(lbl_loop_exit);
+                        emit_chain_dispatch_const(&mut self.asm, fallthrough_tpc);
+                    } else if let Some(taken_tpc) = static_taken {
+                        emit_chain_dispatch_pair(&mut self.asm, taken_tpc, fallthrough_tpc);
+                    } else {
+                        emit_chain_dispatch(&mut self.asm);
+                    }
                 }
-                emit_chain_dispatch(&mut self.asm);
             } else {
                 // Hand delay slot to interpreter with branch_pending = 1.
                 self.asm.add_ri64(Reg::R13, (br_idx + 1) as i32);
@@ -1176,8 +1192,7 @@ impl VuJit {
         } else {
             let next_pc = start_tpc.wrapping_add((count * 8) as u16) & mask;
             self.asm.add_ri64(Reg::R13, count as i32);
-            self.asm.mov_ri32(Reg::Rdi, u32::from(next_pc));
-            emit_chain_dispatch(&mut self.asm);
+            emit_chain_dispatch_const(&mut self.asm, next_pc);
         }
 
         // Cold slow exits.
@@ -1285,6 +1300,44 @@ fn emit_trampolines(
     // emitted into W^X executable memory in `code`.
     let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
     Ok((enter_fn, exit_ptr, uncompiled_ptr, interp_ptr))
+}
+
+/// Direct O(1) constant-target block chaining for `target_tpc` (8-byte aligned).
+fn emit_chain_dispatch_const(a: &mut Asm, target_tpc: u16) {
+    let lbl_limit = a.new_label();
+    a.cmp_rr64(Reg::R13, Reg::R14);
+    a.jcc(Cc::Ae, lbl_limit);
+    a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_DISPATCH_PTR);
+    // `exit_uncompiled_trampoline` / `exit_interp_trampoline` expect `EDI = target_tpc`.
+    a.mov_ri32(Reg::Rdi, u32::from(target_tpc));
+    a.jmp_mem(Reg::Rax, i32::from(target_tpc));
+
+    a.bind(lbl_limit);
+    a.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(target_tpc));
+    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+}
+
+/// 2-way static direct chaining for a VU conditional branch (`EDI` already holds
+/// either `taken_tpc` or `fallthrough_tpc`). Each target gets its own constant
+/// `jmp [rax + tpc]` so the CPU BTB sees a single static target per jump site.
+fn emit_chain_dispatch_pair(a: &mut Asm, taken_tpc: u16, fallthrough_tpc: u16) {
+    let lbl_limit = a.new_label();
+    let lbl_taken = a.new_label();
+    a.cmp_rr64(Reg::R13, Reg::R14);
+    a.jcc(Cc::Ae, lbl_limit);
+    a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_DISPATCH_PTR);
+    a.cmp_ri32(Reg::Rdi, i32::from(taken_tpc));
+    a.jcc(Cc::E, lbl_taken);
+    a.jmp_mem(Reg::Rax, i32::from(fallthrough_tpc));
+
+    a.bind(lbl_taken);
+    a.jmp_mem(Reg::Rax, i32::from(taken_tpc));
+
+    a.bind(lbl_limit);
+    a.mov_mr32(Reg::Rbp, OFF_TPC, Reg::Rdi);
+    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
+    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
 }
 
 /// Direct O(1) block-to-block dispatch for `EDI = next_tpc` (8-byte aligned!).
