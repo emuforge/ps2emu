@@ -13,7 +13,8 @@
 //!   (ps2tek notes the GS has no native culling).
 //! - Sprites cover `[ceil(min/16)..ceil(max/16))` along X and Y so adjacent
 //!   integer-aligned sprites (such as 64x32 clear tiles) leave no gaps or
-//!   overlaps.
+//!   overlaps, and take texture coordinates at integer pixels, as games' sprites
+//!   need (`docs/hw/gs.md`, "Where a pixel is sampled").
 //! - Lines use major-axis integer DDA between `(sx >> 4, sy >> 4)` endpoints.
 //! - Flat-shaded triangles and lines hold the provoking (last) vertex's RGBA
 //!   while interpolating Z and fog per pixel; sprites use the provoking

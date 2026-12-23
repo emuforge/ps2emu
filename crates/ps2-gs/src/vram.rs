@@ -1,10 +1,10 @@
 //! GS local memory (4 MB VRAM) and pixel storage formats (`PSM`).
 //!
 //! Format codes, base-pointer units (`words / 2048` for pages, `words / 64`
-//! for blocks), 8 KB page dimensions, and hardware page/block/column swizzle
-//! mappings follow ps2tek ("Memory Map", "GS Frame and Z Buffers", "GS
-//! Transfers", "GS Textures", "GS Special Effects") and public PS2 GS memory
-//! architecture specifications.
+//! for blocks) and 8 KB page dimensions follow ps2tek ("Memory Map", "GS Frame
+//! and Z Buffers", "GS Transfers", "GS Textures"). It has no tables for the order
+//! of pixels in a page, and the source of the ones here is not recorded
+//! (`docs/hw/gs.md`, "The order of pixels in memory").
 
 /// Size of the GS's local memory in bytes: 4 MB (ps2tek, "Memory Map").
 pub const VRAM_LEN: usize = 4 << 20;
