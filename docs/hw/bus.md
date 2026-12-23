@@ -112,8 +112,10 @@ serial opcodes rest on the public Rambus Direct RDRAM 128-Mbit datasheet and own
   (ends on the next bus cycle here), and whether out-of-range RAM DMA addresses wrap or raise `BUSERR` (wrap
   within 32 MB here).
 - `CHCR.TTE` transfers the upper 64 bits (bits 64..127) of a source-chain DMAtag before `QWC` via
-  `DmaPeer::transfer_tag_upper` on external channels (such as VIF0 and VIF1). `CHCR.TTE` behavior on `SPR_TO`
-  is not known from ps2tek; it currently writes the zero-extended 64 bits to scratchpad as one quadword.
+  `DmaPeer::transfer_tag_upper` on external channels (such as VIF0 and VIF1). On `SPR_TO` (ch 9), `CHCR.TTE`
+  writes the full 128-bit DMAtag (bits 0..127, preserving `QWC`, `ID`, `IRQ`, and `ADDR` alongside bits
+  64..127) into scratchpad at `SADR`, matching games that patch copied `toSPR` tags into `fromSPR`
+  destination-chain lists.
 - How long HBLANK stays active within a scanline (ps2tek gives scanline length only; 1 bus cycle at the end of
   each scanline is used as a placeholder), whether `EQUF`/`OVFF` latch when `CMPE`/`OVFE` are 0, whether timer
   prescalers reset on `COUNT`/`MODE` writes, and whether `Tn_HOLD` is writable by the EE. Custom timer ELFs

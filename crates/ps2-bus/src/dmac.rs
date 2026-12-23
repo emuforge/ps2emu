@@ -23,9 +23,11 @@
 //!   wrap within 32 MB main RAM here.
 //! - `CHCR.TTE` transfers bits 64..127 (64 bits) of a source-chain DMAtag
 //!   before `QWC` via [`DmaPeer::transfer_tag_upper`] on external channels
-//!   (such as VIF0 and VIF1). `CHCR.TTE` behavior on `SPR_TO` is not known
-//!   from ps2tek; it currently writes the zero-extended 64 bits to scratchpad
-//!   as one quadword.
+//!   (such as VIF0 and VIF1). On `SPR_TO`, `CHCR.TTE = 1` writes the full
+//!   128-bit DMAtag (`bits 0..=127`, preserving `QWC`, `ID`, `IRQ`, and `ADDR`
+//!   alongside the upper 64 bits) to scratchpad at `SADR`, allowing the game to
+//!   patch copied source-chain tags in scratchpad and scatter them back via
+//!   `SPR_FROM` destination-chain mode.
 
 use forge_state::state_struct;
 use ps2_types::Cycle;
@@ -950,9 +952,9 @@ fn step_channel<P: DmaPeers + ?Sized>(
 /// ps2tek, "DMAC Chain Mode").
 ///
 /// External channels deliver those 64 bits through
-/// [`ps2_types::dma::DmaPeer::transfer_tag_upper`]. `CHCR.TTE` behavior on
-/// `SPR_TO` is not known from ps2tek; it currently writes the zero-extended
-/// 64 bits to scratchpad as one quadword.
+/// [`ps2_types::dma::DmaPeer::transfer_tag_upper`]. `SPR_TO` writes the full
+/// 128-bit DMAtag directly in [`step_source_tag`] (this `SprTo` branch is kept
+/// only for backward compatibility with older in-flight savestates).
 fn step_tte<P: DmaPeers + ?Sized>(
     dmac: &mut Dmac,
     channels: &mut [Channel; 10],
@@ -1294,7 +1296,7 @@ fn step_source_tag<P: DmaPeers + ?Sized>(
     dmac: &mut Dmac,
     channels: &mut [Channel; 10],
     ram: &[u8],
-    scratchpad: &[u8],
+    scratchpad: &mut [u8],
     ch: EeChannel,
     now: Cycle,
     peers: &mut P,
@@ -1431,8 +1433,20 @@ fn step_source_tag<P: DmaPeers + ?Sized>(
     }
 
     if (channels[idx].chcr & CHCR_TTE) != 0 {
-        channels[idx].tte_pending = true;
-        channels[idx].tte_data = (tag >> 64) as u64;
+        if ch == EeChannel::SprTo {
+            // `toSPR` with `CHCR.TTE = 1` transfers the full 128-bit DMAtag
+            // into scratchpad at `SADR` (preserving `QWC`/`ID`/`IRQ`/`ADDR` in
+            // bits 0..=63 alongside bits 64..=127) so software can patch the
+            // tags in scratchpad and scatter them back via `fromSPR` chain mode.
+            write_spr_qword(scratchpad, channels[idx].sadr, tag);
+            channels[idx].sadr = channels[idx].sadr.wrapping_add(16) & SADR_MASK;
+            if channels[idx].qwc == 0 && channels[idx].tag_end {
+                finish_channel(dmac, channels, ch, now, peers);
+            }
+        } else {
+            channels[idx].tte_pending = true;
+            channels[idx].tte_data = (tag >> 64) as u64;
+        }
     } else if channels[idx].qwc == 0 && channels[idx].tag_end {
         finish_channel(dmac, channels, ch, now, peers);
     }

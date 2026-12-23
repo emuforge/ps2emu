@@ -1515,3 +1515,69 @@ fn dmac_transfer_bytes_to_peer_matches_qword_path_on_ram_and_spr() {
     assert_eq!(run(true, false), run(false, false));
     assert_eq!(run(true, true), run(false, true));
 }
+
+#[test]
+fn spr_to_source_chain_tte_writes_full_tag_and_round_trips_through_spr_from_dest_chain() {
+    let mut bus = Bus::new(0, false);
+    bus.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
+
+    // Source payloads in main RAM at 0x2000 (2 qwords) and 0x2100 (1 qword).
+    let p0 = 0x1111_2222_3333_4444_5555_6666_7777_8888u128;
+    let p1 = 0x9999_AAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0001u128;
+    let p2 = 0xCAFE_BABE_DEAD_BEEF_0123_4567_89AB_CDEFu128;
+    bus.write128(0x2000, p0, 0);
+    bus.write128(0x2010, p1, 0);
+    bus.write128(0x2100, p2, 0);
+
+    // Source-chain list at 0x1000: two `ref` tags + `end` tag (QWC=0), with upper 64 bits set.
+    let tag0 = make_tag(2, 0, 3, false, 0x2000, 0xAAAA_BBBB_CCCC_DDDD);
+    let tag1 = make_tag(1, 0, 3, false, 0x2100, 0x1234_5678_9ABC_DEF0);
+    let tag2 = make_tag(0, 0, 7, false, 0, 0xFEDC_BA98_7654_3210);
+    bus.write128(0x1000, tag0, 0);
+    bus.write128(0x1010, tag1, 0);
+    bus.write128(0x1020, tag2, 0);
+
+    // Launch `toSPR` (ch 9) in source-chain mode with `CHCR.TTE = 1`.
+    let spr_to = EeChannel::SprTo.base();
+    bus.write32(spr_to + dmac::TADR_OFFSET, 0x1000, 0);
+    bus.write32(spr_to + dmac::SADR_OFFSET, 0x0000, 0);
+    bus.write32(spr_to + dmac::QWC_OFFSET, 0, 0);
+    bus.write32(
+        spr_to + dmac::CHCR_OFFSET,
+        (1 << dmac::CHCR_MOD_SHIFT) | dmac::CHCR_TTE | dmac::CHCR_STR,
+        0,
+    );
+
+    assert!(lazy_matches_stepped(&bus, 0, 32));
+    bus.catch_up(32);
+    assert!(!bus.channels[EeChannel::SprTo as usize].active());
+    assert_eq!(bus.channels[EeChannel::SprTo as usize].sadr, 0x0060);
+
+    // Every DMAtag in scratchpad must preserve all 128 bits (QWC, ID, ADDR, and upper 64 bits).
+    let read_spr = |b: &Bus, off: usize| -> u128 {
+        u128::from_le_bytes(b.scratchpad[off..off + 16].try_into().unwrap())
+    };
+    assert_eq!(read_spr(&bus, 0x00), tag0);
+    assert_eq!(read_spr(&bus, 0x10), p0);
+    assert_eq!(read_spr(&bus, 0x20), p1);
+    assert_eq!(read_spr(&bus, 0x30), tag1);
+    assert_eq!(read_spr(&bus, 0x40), p2);
+    assert_eq!(read_spr(&bus, 0x50), tag2);
+
+    // Patch the copied `ref` tags in scratchpad into `fromSPR` dest-chain `cnts` tags
+    // targeting new main RAM addresses (0x3000 and 0x3100), leaving `end` tag at 0x50 intact.
+    bus.scratchpad[0x03] = 0x10;
+    bus.scratchpad[0x04..0x08].copy_from_slice(&0x3000u32.to_le_bytes());
+    bus.scratchpad[0x33] = 0x10;
+    bus.scratchpad[0x34..0x38].copy_from_slice(&0x3100u32.to_le_bytes());
+
+    let spr_from = EeChannel::SprFrom.base();
+    bus.write32(spr_from + dmac::SADR_OFFSET, 0x0000, 32);
+    bus.write32(spr_from + dmac::QWC_OFFSET, 0, 32);
+    bus.write32(spr_from + dmac::CHCR_OFFSET, (1 << dmac::CHCR_MOD_SHIFT) | dmac::CHCR_STR, 32);
+    bus.catch_up(64);
+    assert!(!bus.channels[EeChannel::SprFrom as usize].active());
+    assert_eq!(bus.read128(0x3000, 64).0, p0);
+    assert_eq!(bus.read128(0x3010, 64).0, p1);
+    assert_eq!(bus.read128(0x3100, 64).0, p2);
+}
