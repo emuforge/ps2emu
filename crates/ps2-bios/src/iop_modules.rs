@@ -2616,7 +2616,8 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
 
     // 80000595h CdNCmd RPC: dispatches `fno = 0x01` (`sceCdRead` -> CDVDMAN
     // 06h -> SIFMAN 07h DMA to EE RAM), `0x05` (`sceCdSeek`), `0x06` (`Standby`),
-    // `0x07` (`Stop`), `0x09` (`sceCdStream`), and other N-commands.
+    // `0x07` (`Stop`), `0x09` (`sceCdStream`), `0x0D` (`sceCdReadIOPm` ->
+    // CDVDMAN 06h directly into IOP RAM), and other N-commands.
     b.asm.bind(lbl_rpc_ncmd);
     b.asm.addiu(reg::SP, reg::SP, -48);
     b.asm.sw(reg::S0, reg::SP, 16);
@@ -2630,6 +2631,7 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let ncmd_try_06 = b.asm.new_label();
     let ncmd_try_07 = b.asm.new_label();
     let ncmd_try_09 = b.asm.new_label();
+    let ncmd_try_0d = b.asm.new_label();
     let ncmd_ok1 = b.asm.new_label();
     let ncmd_ret = b.asm.new_label();
 
@@ -2736,7 +2738,7 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     // - `cmd = 3` / `7` / `8` (`StStop` / `StPause` / `StResume`): returns `1`.
     b.asm.bind(ncmd_try_09);
     b.asm.addiu(reg::T0, reg::ZERO, 0x09);
-    b.asm.bne(reg::A0, reg::T0, ncmd_ok1);
+    b.asm.bne(reg::A0, reg::T0, ncmd_try_0d);
     b.asm.nop();
     b.asm.lw(reg::T0, reg::S0, 12); // stream subcommand
     b.asm.nop();
@@ -2844,6 +2846,22 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.addiu(reg::T1, reg::ZERO, 16);
     b.asm.sw(reg::T1, reg::S0, 0);
     b.asm.beq(reg::ZERO, reg::ZERO, ncmd_ret);
+    b.asm.nop();
+
+    // fno = 0x0D: sceCdReadIOPm `{ lbn (+0), sectors (+4), iop_buf (+8), rmode (+12) }`.
+    // Reads `sectors` 2048-byte user sectors directly into IOP RAM at `iop_buf`
+    // via `CDVDMAN 06h` (`sceCdRead`), returning `1` in `buf[0]`.
+    b.asm.bind(ncmd_try_0d);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x0D);
+    b.asm.bne(reg::A0, reg::T0, ncmd_ok1);
+    b.asm.nop();
+    b.asm.lw(reg::A0, reg::S0, 0); // lbn
+    b.asm.lw(reg::A1, reg::S0, 4); // sectors
+    b.asm.lw(reg::A2, reg::S0, 8); // iop_buf
+    b.asm.addiu(reg::A3, reg::S0, 12); // rmode ptr
+    b.asm.beq(reg::A2, reg::ZERO, ncmd_ok1);
+    b.asm.nop();
+    b.jal_reloc(imp_cd_read);
     b.asm.nop();
 
     b.asm.bind(ncmd_ok1);

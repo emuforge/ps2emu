@@ -223,12 +223,34 @@ fn emit_iec_disable(a: &mut Assembler) {
     a.nop();
 }
 
+/// Increments `STATE_INTR_DEPTH` without clobbering outer interrupt nesting.
+/// Clobbers only `$t5`.
+fn emit_intr_depth_inc(a: &mut Assembler) {
+    a.lw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+    a.nop();
+    a.addiu(reg::T5, reg::T5, 1);
+    a.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+}
+
+/// Decrements `STATE_INTR_DEPTH` without clobbering outer interrupt nesting.
+/// Clobbers only `$t5`.
+fn emit_intr_depth_dec(a: &mut Assembler) {
+    a.lw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+    a.nop();
+    a.addiu(reg::T5, reg::T5, -1);
+    a.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+}
+
 /// Jumps to `target_reg`, atomically re-enabling `COP0.STATUS.IEc` via `rfe`
-/// when `IM2` (bit 10) is enabled (full IOP boot), or plain `jr target_reg; nop`
-/// when `IM2 == 0` (standalone `IopTestVm`). Requires `IEc == 0` on entry so
-/// `$k0`/`$k1` are exclusively owned.
+/// when `IM2` (bit 10) is enabled and `STATE_INTR_DEPTH == 0`, or plain
+/// `jr target_reg; nop` inside interrupt context or standalone `IopTestVm`.
+/// Requires `IEc == 0` on entry so `$k0`/`$k1` are exclusively owned.
 fn emit_jr_maybe_rfe(a: &mut Assembler, target_reg: u8) {
     let no_rfe = a.new_label();
+    a.lw(reg::K1, reg::ZERO, STATE_INTR_DEPTH);
+    a.nop();
+    a.bne(reg::K1, reg::ZERO, no_rfe);
+    a.nop();
     a.mfc0(reg::K0, cop0::STATUS);
     a.nop();
     a.andi(reg::K1, reg::K0, 0x0400);
@@ -2096,11 +2118,10 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.sw(reg::ZERO, reg::S0, ALARM_ACTIVE); // disarm before invoking
     b.asm.beq(reg::T4, reg::ZERO, tk_alm_next);
     b.asm.nop();
-    b.asm.addiu(reg::T5, reg::ZERO, 1);
-    b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_inc(&mut b.asm);
     b.asm.jalr(reg::RA, reg::T4);
     b.asm.nop();
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_dec(&mut b.asm);
     // Re-arm if callback returned non-zero delta ticks in `$v0`.
     b.asm.beq(reg::V0, reg::ZERO, tk_alm_next);
     b.asm.nop();
@@ -2191,6 +2212,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.nop();
 
     b.asm.bind(lbl_resched_from_irq);
+    emit_iec_disable(&mut b.asm);
     b.asm.addiu(reg::V1, reg::ZERO, 1); // from_irq = 1
 
     b.asm.bind(sch_common);
@@ -2482,9 +2504,11 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.bne(reg::T0, reg::ZERO, irq_drain_loop);
     b.asm.nop();
 
-    // 3. Restore prior `STATE_INTR_DEPTH`. Preemptively reschedule only when
-    //    we interrupted normal thread context (`old_depth == 0`).
+    // 3. Mask `IEc` before restoring `STATE_INTR_DEPTH` so a callback that
+    //    manually re-enabled interrupts can never trigger a nested IRQ across
+    //    `STATE_INTR_DEPTH -> 0` or `lbl_resched_from_irq`'s `$sp`/`CUR_TID` swap.
     b.asm.bind(irq_drained);
+    emit_iec_disable(&mut b.asm);
     b.asm.lw(reg::S0, reg::SP, 144);
     b.asm.nop();
     b.asm.sw(reg::S0, reg::ZERO, STATE_INTR_DEPTH);
@@ -2515,6 +2539,10 @@ pub fn build_threadman_irx() -> Vec<u8> {
 
     b.asm.bind(lbl_ret_reenable_iec);
     let ret_no_iec = b.asm.new_label();
+    b.asm.lw(reg::T8, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.nop();
+    b.asm.bne(reg::T8, reg::ZERO, ret_no_iec);
+    b.asm.nop();
     b.asm.mfc0(reg::T9, cop0::STATUS);
     b.asm.nop();
     b.asm.andi(reg::T8, reg::T9, 0x0400);
@@ -4907,11 +4935,10 @@ pub fn build_vblank_irx() -> Vec<u8> {
         b.asm.li32(reg::T5, 1u32 << (24 + ch));
         b.asm.or(reg::T1, reg::T1, reg::T5);
         b.asm.sw(reg::T1, reg::T0, 0);
-        b.asm.addiu(reg::T5, reg::ZERO, 1);
-        b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+        emit_intr_depth_inc(&mut b.asm);
         b.asm.jalr(reg::RA, reg::T4);
         b.asm.nop();
-        b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+        emit_intr_depth_dec(&mut b.asm);
         b.asm.bind(next_ch);
     }
 
@@ -4940,11 +4967,10 @@ pub fn build_vblank_irx() -> Vec<u8> {
         b.asm.li32(reg::T5, 1u32 << (24 + bit));
         b.asm.or(reg::T1, reg::T1, reg::T5);
         b.asm.sw(reg::T1, reg::T0, 0);
-        b.asm.addiu(reg::T5, reg::ZERO, 1);
-        b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+        emit_intr_depth_inc(&mut b.asm);
         b.asm.jalr(reg::RA, reg::T4);
         b.asm.nop();
-        b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+        emit_intr_depth_dec(&mut b.asm);
         b.asm.bind(next_ch);
     }
 
@@ -4953,11 +4979,10 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.beq(reg::T4, reg::ZERO, poll_chk_spu2);
     b.asm.nop();
-    b.asm.addiu(reg::T5, reg::ZERO, 1);
-    b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_inc(&mut b.asm);
     b.asm.jalr(reg::RA, reg::T4);
     b.asm.nop();
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_dec(&mut b.asm);
 
     // Bit 9: SPU2 (`IopIrq::Spu2`): dispatch registered `INTRMANI` handler.
     b.asm.bind(poll_chk_spu2);
@@ -4973,11 +4998,10 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.beq(reg::T4, reg::ZERO, poll_chk_sio2);
     b.asm.nop();
-    b.asm.addiu(reg::T5, reg::ZERO, 1);
-    b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_inc(&mut b.asm);
     b.asm.jalr(reg::RA, reg::T4);
     b.asm.nop();
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_dec(&mut b.asm);
 
     // Bit 17: SIO2 (`IopIrq::Sio2`) and Bit 2: CDVD (`IopIrq::Cdvd`):
     // dispatch registered `INTRMANI` handlers.
@@ -4995,11 +5019,10 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.beq(reg::T4, reg::ZERO, poll_chk_cdvd);
     b.asm.nop();
-    b.asm.addiu(reg::T5, reg::ZERO, 1);
-    b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_inc(&mut b.asm);
     b.asm.jalr(reg::RA, reg::T4);
     b.asm.nop();
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_dec(&mut b.asm);
 
     b.asm.bind(poll_chk_cdvd);
     let poll_chk_tmrs = b.asm.new_label();
@@ -5014,11 +5037,10 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.beq(reg::T4, reg::ZERO, poll_chk_tmrs);
     b.asm.nop();
-    b.asm.addiu(reg::T5, reg::ZERO, 1);
-    b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_inc(&mut b.asm);
     b.asm.jalr(reg::RA, reg::T4);
     b.asm.nop();
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_dec(&mut b.asm);
 
     // Bits 4, 5, 6, 14, 15, 16: IOP hardware timers 0..5 (`TIMEMANI` / `INTRMANI`).
     b.asm.bind(poll_chk_tmrs);
@@ -5064,11 +5086,10 @@ pub fn build_vblank_irx() -> Vec<u8> {
         b.asm.nop();
         b.asm.bind(fire_cmp);
         b.asm.addiu(reg::S2, reg::ZERO, 1);
-        b.asm.addiu(reg::T5, reg::ZERO, 1);
-        b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+        emit_intr_depth_inc(&mut b.asm);
         b.asm.jalr(reg::RA, reg::T4);
         b.asm.nop();
-        b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+        emit_intr_depth_dec(&mut b.asm);
         b.asm.bind(try_ovf);
         b.asm.lw(reg::T4, reg::ZERO, h_off + 8); // ovf_fn
         b.asm.lw(reg::A0, reg::ZERO, h_off + 12); // ovf_arg
@@ -5084,11 +5105,10 @@ pub fn build_vblank_irx() -> Vec<u8> {
         b.asm.nop();
         b.asm.bind(fire_ovf);
         b.asm.addiu(reg::S2, reg::ZERO, 1);
-        b.asm.addiu(reg::T5, reg::ZERO, 1);
-        b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+        emit_intr_depth_inc(&mut b.asm);
         b.asm.jalr(reg::RA, reg::T4);
         b.asm.nop();
-        b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+        emit_intr_depth_dec(&mut b.asm);
         b.asm.bind(try_intr);
         b.asm.bne(reg::S2, reg::ZERO, next_tmr);
         b.asm.nop();
@@ -5097,11 +5117,10 @@ pub fn build_vblank_irx() -> Vec<u8> {
         b.asm.nop();
         b.asm.beq(reg::T4, reg::ZERO, next_tmr);
         b.asm.nop();
-        b.asm.addiu(reg::T5, reg::ZERO, 1);
-        b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+        emit_intr_depth_inc(&mut b.asm);
         b.asm.jalr(reg::RA, reg::T4);
         b.asm.nop();
-        b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+        emit_intr_depth_dec(&mut b.asm);
         b.asm.bind(next_tmr);
     }
 
@@ -5186,11 +5205,10 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.beq(reg::T4, reg::ZERO, de_no_raw);
     b.asm.nop();
-    b.asm.addiu(reg::T5, reg::ZERO, 1);
-    b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_inc(&mut b.asm);
     b.asm.jalr(reg::RA, reg::T4);
     b.asm.nop();
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_dec(&mut b.asm);
     b.asm.bind(de_no_raw);
 
     // 2. Priority-ordered dispatch over 16 `STATE_VBLANK_HANDLERS` slots.
@@ -5241,11 +5259,10 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.addiu(reg::T3, reg::T3, STATE_VBLANK_HANDLERS);
     b.asm.lw(reg::T4, reg::T3, VB_HANDLER);
     b.asm.lw(reg::A0, reg::T3, VB_ARG);
-    b.asm.addiu(reg::T5, reg::ZERO, 1);
-    b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_inc(&mut b.asm);
     b.asm.jalr(reg::RA, reg::T4);
     b.asm.nop();
-    b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+    emit_intr_depth_dec(&mut b.asm);
     b.asm.beq(reg::ZERO, reg::ZERO, de_prio_outer);
     b.asm.nop();
 
@@ -7493,5 +7510,269 @@ mod tests {
         vm.call(vm.tick_fn, &[0, 0, 0, 0]);
         assert_eq!(vm.r32(STATE_TH_SYSTIME_LO as u32), 0x0000_0200 + 36_864_000);
         assert_eq!(vm.r32(STATE_TH_SYSTIME_HI as u32), 1);
+    }
+
+    #[test]
+    fn threadman_irq_handler_keeps_iec_masked_and_intr_depth_nonzero_across_resched() {
+        let mut vm = IopTestVm::new();
+        let irq_entry = vm.r32(STATE_EXCEP_TABLE as u32);
+        assert_ne!(irq_entry, 0);
+
+        // Register a DMA ch 4 (SPU1) IRQ handler via `STATE_DMA_INTR_TABLE` that:
+        // 1. Invokes a non-`i` THREADMAN service (`WakeupThread` on an invalid tid,
+        //    which exits via `lbl_ret_if_t8_reenable_iec` -> `lbl_ret_reenable_iec`),
+        // 2. Records `(STATE_INTR_DEPTH, COP0.SR & 1)` after that call, and
+        // 3. Signals `iWakeupThread(tid_b)` to trigger preemption in `lbl_resched_from_irq`.
+        let fn_sleep = vm.export_fn("thbase", 0x18);
+        let fn_wake = vm.export_fn("thbase", 0x19);
+        let fn_iwake = vm.export_fn("thbase", 0x1A);
+
+        let flag_addr = SCRATCH_BASE + 0x200;
+        let obs_depth_addr = SCRATCH_BASE + 0x204;
+        let obs_iec_addr = SCRATCH_BASE + 0x208;
+        let out_b_addr = SCRATCH_BASE + 0x20C;
+        vm.w32(flag_addr, 1);
+        vm.w32(obs_depth_addr, 0);
+        vm.w32(obs_iec_addr, 0xFFFF);
+        vm.w32(out_b_addr, 0);
+
+        // Thread B (prio 29): SleepThread(), then write `0xBEEF_CAFE` and clear flag.
+        let mut th_b = Assembler::new(0x001D_B000);
+        th_b.addiu(reg::SP, reg::SP, -24);
+        th_b.sw(reg::RA, reg::SP, 16);
+        th_b.li32(reg::T9, fn_sleep);
+        th_b.jalr(reg::RA, reg::T9);
+        th_b.nop();
+        th_b.li32(reg::T0, out_b_addr);
+        th_b.li32(reg::T1, 0xBEEF_CAFE);
+        th_b.sw(reg::T1, reg::T0, 0);
+        th_b.li32(reg::T0, flag_addr);
+        th_b.sw(reg::ZERO, reg::T0, 0);
+        th_b.lw(reg::RA, reg::SP, 16);
+        th_b.addiu(reg::SP, reg::SP, 24);
+        th_b.jr(reg::RA);
+        th_b.nop();
+        let th_b_addr = vm.install_code(0x001D_B000, &th_b.finish());
+
+        // Thread A (prio 30): spin until flag == 0.
+        let mut th_a = Assembler::new(0x001D_B100);
+        th_a.li32(reg::T0, flag_addr);
+        let spin_pc = th_a.current_addr();
+        let spin_lbl = th_a.here();
+        th_a.lw(reg::T1, reg::T0, 0);
+        th_a.nop();
+        th_a.bne(reg::T1, reg::ZERO, spin_lbl);
+        th_a.nop();
+        th_a.jr(reg::RA);
+        th_a.nop();
+        let th_a_addr = vm.install_code(0x001D_B100, &th_a.finish());
+
+        let tp = SCRATCH_BASE + 0x300;
+        vm.w32(tp, 0x0200_0000);
+        vm.w32(tp + 4, 0);
+        vm.w32(tp + 8, th_b_addr);
+        vm.w32(tp + 12, 0x800);
+        vm.w32(tp + 16, 29);
+        let tid_b = vm.call_export("thbase", 0x04, &[tp, 0, 0, 0]);
+        assert!(tid_b >= 2);
+        assert_eq!(vm.call_export("thbase", 0x06, &[tid_b as u32, 0, 0, 0]), 0);
+
+        // Callback registered on `STATE_INTR_TABLE[14]`: calls `WakeupThread(-1)`
+        // (which hits `lbl_ret_reenable_iec`), observes `STATE_INTR_DEPTH` & `IEc`,
+        // manually forces `IEc = 1` (simulating a rogue callback) before returning,
+        // and wakes `tid_b` so `lbl_resched_from_irq` must mask `IEc` again!
+        let mut isr = Assembler::new(0x001D_B200);
+        isr.addiu(reg::SP, reg::SP, -24);
+        isr.sw(reg::RA, reg::SP, 16);
+        isr.addiu(reg::A0, reg::ZERO, -1);
+        isr.li32(reg::T9, fn_wake);
+        isr.jalr(reg::RA, reg::T9);
+        isr.nop();
+        isr.lw(reg::T0, reg::ZERO, STATE_INTR_DEPTH);
+        isr.mfc0(reg::T1, cop0::STATUS);
+        isr.li32(reg::T2, obs_depth_addr);
+        isr.sw(reg::T0, reg::T2, 0);
+        isr.andi(reg::T1, reg::T1, 1);
+        isr.li32(reg::T2, obs_iec_addr);
+        isr.sw(reg::T1, reg::T2, 0);
+        isr.li32(reg::A0, tid_b as u32);
+        isr.li32(reg::T9, fn_iwake);
+        isr.jalr(reg::RA, reg::T9);
+        isr.nop();
+        // Force IEc = 1 on return to prove `lbl_irq_handler` re-masks IEc before
+        // dropping `STATE_INTR_DEPTH` to 0 and entering `lbl_resched_from_irq`.
+        isr.mfc0(reg::T1, cop0::STATUS);
+        isr.nop();
+        isr.ori(reg::T1, reg::T1, 1);
+        isr.mtc0(reg::T1, cop0::STATUS);
+        isr.nop();
+        isr.lw(reg::RA, reg::SP, 16);
+        isr.addiu(reg::SP, reg::SP, 24);
+        isr.jr(reg::RA);
+        isr.nop();
+        let isr_addr = vm.install_code(0x001D_B200, &isr.finish());
+        vm.w32(STATE_INTR_TABLE as u32 + 14 * 8, isr_addr);
+        vm.w32(STATE_INTR_TABLE as u32 + 14 * 8 + 4, 0);
+
+        vm.w32(tp + 8, th_a_addr);
+        vm.w32(tp + 16, 30);
+        let tid_a = vm.call_export("thbase", 0x04, &[tp, 0, 0, 0]);
+        assert!(tid_a >= 2);
+        vm.cop0_sr = 0x0401;
+        vm.regs[reg::A0 as usize] = tid_a as u32;
+        vm.regs[reg::A1 as usize] = 0;
+        vm.regs[reg::RA as usize] = HALT_RA;
+        let fn_start = vm.export_fn("thbase", 0x06);
+        vm.pc = fn_start;
+        vm.next_pc = fn_start + 4;
+        vm.load_delay = None;
+
+        for _ in 0..5_000 {
+            vm.step();
+            if vm.pc == spin_pc {
+                break;
+            }
+        }
+        assert_eq!(vm.pc, spin_pc);
+
+        // Deliver IRQ 14 and watch every instruction after `STATE_INTR_DEPTH` drops
+        // to 0 until `Thread B` starts executing: `IEc` must NEVER be 1 during the switch.
+        wr32(&mut vm.ram, (IOP_I_STAT & 0x001F_FFFF) as usize, 1u32 << 14);
+        vm.w32(IOP_I_MASK, 1u32 << 14);
+        vm.cop0_epc = vm.pc;
+        vm.cop0_sr = 0x0404;
+        vm.pc = irq_entry;
+        vm.next_pc = irq_entry + 4;
+        vm.load_delay = None;
+
+        let mut saw_tid_b_switch = false;
+        let mut iec_during_resched = false;
+        for _ in 0..20_000 {
+            if vm.pc == HALT_RA {
+                break;
+            }
+            if !saw_tid_b_switch
+                && vm.r32(STATE_TH_CUR_TID as u32) == tid_b as u32
+                && vm.pc < 0x001D_0000
+            {
+                saw_tid_b_switch = true;
+                if (vm.cop0_sr & 1) != 0 {
+                    iec_during_resched = true;
+                }
+            }
+            vm.step();
+        }
+        assert_eq!(vm.pc, HALT_RA);
+        assert!(saw_tid_b_switch);
+        assert!(!iec_during_resched, "IEc must remain 0 during lbl_resched_from_irq switch");
+        assert!(vm.r32(obs_depth_addr) >= 1, "STATE_INTR_DEPTH must stay >= 1 inside ISR");
+        assert_eq!(
+            vm.r32(obs_iec_addr),
+            0,
+            "lbl_ret_reenable_iec must not re-enable IEc while STATE_INTR_DEPTH > 0"
+        );
+        assert_eq!(vm.r32(out_b_addr), 0xBEEF_CAFE);
+        assert_eq!(vm.r32(STATE_INTR_DEPTH as u32), 0);
+    }
+
+    #[test]
+    fn cdvdfsv_ncmd_0d_sce_cd_read_iopm_forwards_to_cdvdman_read_into_iop_ram() {
+        let mut vm = IopTestVm::new();
+        let cdvdfsv_base = 0x0003_0000u32;
+        let rel = relocate_irx_elf(&crate::iop_modules::build_cdvdfsv_irx(), cdvdfsv_base)
+            .expect("CDVDFSV relocates");
+        vm.ram[cdvdfsv_base as usize..cdvdfsv_base as usize + rel.image.len()]
+            .copy_from_slice(&rel.image);
+
+        let rec_addr = SCRATCH_BASE + 0x500;
+        let ncmd_fn_slot = SCRATCH_BASE + 0x520;
+        vm.w32(ncmd_fn_slot, 0);
+
+        // Stub `sysmem 04h` (`AllocSysMemory`): bump-alloc from `SCRATCH_BASE + 0x800`.
+        let bump_ptr = SCRATCH_BASE + 0x524;
+        vm.w32(bump_ptr, SCRATCH_BASE + 0x800);
+        let mut s_alloc = Assembler::new(0x001D_C000);
+        s_alloc.li32(reg::T0, bump_ptr);
+        s_alloc.lw(reg::V0, reg::T0, 0);
+        s_alloc.nop();
+        s_alloc.addu(reg::T1, reg::V0, reg::A1);
+        s_alloc.addiu(reg::T1, reg::T1, 15);
+        s_alloc.li32(reg::T2, !15u32);
+        s_alloc.and(reg::T1, reg::T1, reg::T2);
+        s_alloc.sw(reg::T1, reg::T0, 0);
+        s_alloc.jr(reg::RA);
+        s_alloc.nop();
+        let s_alloc_addr = vm.install_code(0x001D_C000, &s_alloc.finish());
+
+        // Stub `sifcmd 11h` (`sceSifRegisterRpc`): record `func` ($a2) when `sid` ($a1) == 0x8000_0595.
+        let mut s_reg = Assembler::new(0x001D_C080);
+        let reg_skip = s_reg.new_label();
+        s_reg.li32(reg::T0, 0x8000_0595);
+        s_reg.bne(reg::A1, reg::T0, reg_skip);
+        s_reg.nop();
+        s_reg.li32(reg::T1, ncmd_fn_slot);
+        s_reg.sw(reg::A2, reg::T1, 0);
+        s_reg.bind(reg_skip);
+        s_reg.jr(reg::RA);
+        s_reg.nop();
+        let s_reg_addr = vm.install_code(0x001D_C080, &s_reg.finish());
+
+        // Stub `cdvdman 06h` (`sceCdRead`): record `(lbn, sectors, iop_buf)` and write marker into `iop_buf`.
+        let mut s_read = Assembler::new(0x001D_C100);
+        s_read.li32(reg::T0, rec_addr);
+        s_read.sw(reg::A0, reg::T0, 0);
+        s_read.sw(reg::A1, reg::T0, 4);
+        s_read.sw(reg::A2, reg::T0, 8);
+        s_read.li32(reg::T1, 0x5448_5053); // "THPS"
+        s_read.sw(reg::T1, reg::A2, 0);
+        s_read.addiu(reg::V0, reg::ZERO, 1);
+        s_read.jr(reg::RA);
+        s_read.nop();
+        let s_read_addr = vm.install_code(0x001D_C100, &s_read.finish());
+
+        // Stub no-op returning 0 for other imports.
+        let mut s_nop = Assembler::new(0x001D_C180);
+        s_nop.mov(reg::V0, reg::ZERO);
+        s_nop.jr(reg::RA);
+        s_nop.nop();
+        let s_nop_addr = vm.install_code(0x001D_C180, &s_nop.finish());
+
+        for imp in find_magic(&rel.image, cdvdfsv_base, IMPORT_MAGIC) {
+            let name = export_name(&vm.ram, imp);
+            let mut cur = imp + 20;
+            while vm.r32(cur) != 0 {
+                let idx = vm.r32(cur + 4) & 0xFFFF;
+                let target = match (name.as_str(), idx) {
+                    ("sysmem", 0x04) => s_alloc_addr,
+                    ("sifcmd", 0x11) => s_reg_addr,
+                    ("cdvdman", 0x06) => s_read_addr,
+                    ("thbase", i) => vm.export_fn("thbase", i as usize),
+                    _ => s_nop_addr,
+                };
+                vm.w32(cur, 0x0800_0000 | ((target >> 2) & 0x03FF_FFFF));
+                vm.w32(cur + 4, 0);
+                cur += 8;
+            }
+        }
+
+        let _ = vm.call(rel.entry_addr, &[0, 0, 0, 0]);
+        let ncmd_fn = vm.r32(ncmd_fn_slot);
+        assert_ne!(ncmd_fn, 0, "CDVDFSV must register SID 0x8000_0595");
+
+        // Invoke `fno = 0x0D` (`sceCdReadIOPm`): `{ lbn=1234, sectors=192, iop_buf=dst }`.
+        let rpc_buf = SCRATCH_BASE + 0x600;
+        let iop_dst = SCRATCH_BASE + 0x700;
+        vm.w32(rpc_buf, 1234);
+        vm.w32(rpc_buf + 4, 192);
+        vm.w32(rpc_buf + 8, iop_dst);
+        vm.w32(rpc_buf + 12, 0);
+        vm.w32(iop_dst, 0);
+        let ret_ptr = vm.call(ncmd_fn, &[0x0D, rpc_buf, 16, 0]) as u32;
+        assert_eq!(ret_ptr, rpc_buf);
+        assert_eq!(vm.r32(rpc_buf), 1, "sceCdReadIOPm must return 1");
+        assert_eq!(vm.r32(rec_addr), 1234, "lbn forwarded to CDVDMAN 06h");
+        assert_eq!(vm.r32(rec_addr + 4), 192, "sectors forwarded to CDVDMAN 06h");
+        assert_eq!(vm.r32(rec_addr + 8), iop_dst, "iop_buf forwarded directly to CDVDMAN 06h");
+        assert_eq!(vm.r32(iop_dst), 0x5448_5053, "data landed directly in IOP RAM");
     }
 }

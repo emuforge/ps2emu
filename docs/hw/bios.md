@@ -190,7 +190,7 @@ The EE and IOP communicate through three stacked layers over [the SIF](sif.md) (
 | `LOADFILE` | `80000006h` | RPC functions `00h` load IOP module, `01h` load EE ELF, `02h`/`03h` set/get IOP address, `04h`/`05h` encrypted module/ELF (payload structs **not known**; newer disc modules differ) |
 | `FILEIO` | `80000001h` and `80000003h` | Two RPC servers: File I/O (`80000001h`, settled by runtime `ps2autotests` binding and `fno=3` `write` calls, matching `ps2tek` "SIF RPC System Servers" and resolving the swap in "BIOS IOP FILEIO") and provisional IOP heap allocation (`80000003h`) |
 | `CDVDMAN` | `"cdrom"` driver | Exports `04h` to `3Dh` (`3Eh` to `73h` in newer disc modules): disc init, read, seek, search file, sync, status, TOC, clock, N/S commands, streaming, over [the CD and DVD drive](cdvd.md) |
-| `CDVDFSV` | `80000592h`, `80000593h`, `80000595h`, `80000597h`, `8000059Ah` | Five RPC servers exposing `CDVDMAN` init, S-commands, N-commands, file search, and disk ready (payload structs **not known**; newer disc modules differ) |
+| `CDVDFSV` | `80000592h`, `80000593h`, `80000595h`, `80000597h`, `8000059Ah` | Five RPC servers exposing `CDVDMAN` init, S-commands, N-commands (`01h` `sceCdRead` to EE RAM, `05h` seek, `06h` standby, `07h` stop, `09h` stream, `0Dh` `sceCdReadIOPm` direct to IOP RAM), file search, and disk ready (newer disc modules extend additional subcommands) |
 | `SECRMAN` | none | Exports `04h` to `0Dh`: memory-card and disc MagicGate authentication interface (exact protocol **not known**; no keys or protection bypasses are included) |
 
 ### On-demand `rom0:` modules
