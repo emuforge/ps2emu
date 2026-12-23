@@ -600,14 +600,27 @@ pub fn ready_waiting_mask<P: DmaPeers + ?Sized>(
     now: Cycle,
     peers: &mut P,
 ) -> u16 {
+    ready_waiting_mask_hint(channels, 0x00FF, now, peers)
+}
+
+/// Same as [`ready_waiting_mask`], restricting polling to channels whose bits
+/// are set in `waiting_hint` (bits `0..=7`).
+#[must_use]
+pub fn ready_waiting_mask_hint<P: DmaPeers + ?Sized>(
+    channels: &[Channel; 10],
+    waiting_hint: u16,
+    now: Cycle,
+    peers: &mut P,
+) -> u16 {
+    let mut cand = waiting_hint & 0x00FF;
     let mut mask = 0u16;
-    for ch in EeChannel::ALL {
-        if matches!(ch, EeChannel::SprFrom | EeChannel::SprTo) {
-            continue;
-        }
-        let state = &channels[ch as usize];
+    while cand != 0 {
+        let idx = cand.trailing_zeros() as usize;
+        cand &= cand - 1;
+        let ch = EeChannel::ALL[idx];
+        let state = &channels[idx];
         if state.active() && state.waiting_dreq && peers.dreq(ch, now) == Some(true) {
-            mask |= 1 << (ch as u16);
+            mask |= 1 << (idx as u16);
         }
     }
     mask
@@ -616,14 +629,15 @@ pub fn ready_waiting_mask<P: DmaPeers + ?Sized>(
 /// Clears `waiting_dreq` on every active channel whose bit is set in `mask`,
 /// returning `true` if at least one channel was woken.
 pub fn wake_channel_mask(channels: &mut [Channel; 10], mask: u16) -> bool {
+    let mut bits = mask & 0x03FF;
     let mut woke = false;
-    for ch in EeChannel::ALL {
-        if (mask & (1 << (ch as u16))) != 0 {
-            let state = &mut channels[ch as usize];
-            if state.active() && state.waiting_dreq {
-                state.waiting_dreq = false;
-                woke = true;
-            }
+    while bits != 0 {
+        let idx = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let state = &mut channels[idx];
+        if state.active() && state.waiting_dreq {
+            state.waiting_dreq = false;
+            woke = true;
         }
     }
     woke
@@ -647,6 +661,35 @@ pub fn next_event(dmac: &Dmac, channels: &[Channel; 10], at: Cycle) -> Cycle {
     let Some(ch) = first_runnable_channel(dmac, channels) else {
         return NEVER;
     };
+    next_event_for_channel(dmac, channels, ch, at)
+}
+
+/// Fast-path [`next_event`] using a precomputed bitmask of runnable channels
+/// (`bits 0..=9`), avoiding a 10-channel scan when the caller caches it.
+#[inline]
+#[must_use]
+pub fn next_event_with_mask(
+    dmac: &Dmac,
+    channels: &[Channel; 10],
+    runnable_mask: u16,
+    at: Cycle,
+) -> Cycle {
+    let mask = runnable_mask & 0x03FF;
+    if mask == 0 || !dmac.enabled() {
+        return NEVER;
+    }
+    let ch = EeChannel::ALL[mask.trailing_zeros() as usize];
+    next_event_for_channel(dmac, channels, ch, at)
+}
+
+#[inline]
+#[must_use]
+fn next_event_for_channel(
+    dmac: &Dmac,
+    channels: &[Channel; 10],
+    ch: EeChannel,
+    at: Cycle,
+) -> Cycle {
     let state = &channels[ch as usize];
     let bus_now = Domain::BUS.own_at(at);
     let bus_ticks = match ch {
@@ -710,6 +753,26 @@ fn first_runnable_channel(dmac: &Dmac, channels: &[Channel; 10]) -> Option<EeCha
     None
 }
 
+#[inline]
+#[must_use]
+fn first_runnable_in_mask(
+    active_mask: u16,
+    dmac: &Dmac,
+    channels: &[Channel; 10],
+) -> Option<EeChannel> {
+    let mut m = active_mask;
+    while m != 0 {
+        let idx = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let ch = EeChannel::ALL[idx];
+        let state = &channels[idx];
+        if dmac.channel_permitted(ch) && !state.waiting_dreq && !state.mfifo_stalled {
+            return Some(ch);
+        }
+    }
+    None
+}
+
 /// Advances the DMAC from `from` to `to`, transferring at 1 quadword per bus
 /// cycle (`Domain::BUS`, 2 EE cycles; ps2tek, "DMA Controller (DMAC)").
 #[allow(clippy::too_many_arguments)]
@@ -726,6 +789,16 @@ pub fn advance<P: DmaPeers + ?Sized>(
     if to <= from || !dmac.enabled() {
         return;
     }
+    let mut active_mask = 0u16;
+    for (idx, st) in channels.iter().enumerate() {
+        if st.active() {
+            active_mask |= 1 << (idx as u16);
+        }
+    }
+    if active_mask == 0 {
+        return;
+    }
+
     let bus_start = Domain::BUS.own_at(from);
     let bus_end = Domain::BUS.own_at(to);
     let mut remaining = bus_end.saturating_sub(bus_start);
@@ -733,103 +806,89 @@ pub fn advance<P: DmaPeers + ?Sized>(
     let mut last_wake_bus: Option<u64> = None;
     let mut cached_ch: Option<EeChannel> = None;
 
-    while remaining > 0 {
+    while remaining > 0 && active_mask != 0 {
         if !dmac.enabled() {
             break;
         }
         let ch = if let Some(c) = cached_ch {
             let st = &channels[c as usize];
             if st.active() && dmac.channel_permitted(c) && !st.waiting_dreq && !st.mfifo_stalled {
-                c
+                Some(c)
             } else {
                 cached_ch = None;
-                match first_runnable_channel(dmac, channels) {
-                    Some(found) => found,
-                    None => {
-                        let cur_bus = bus_start + done;
-                        let ee_now = Domain::BUS.ee_at(cur_bus);
-                        let mut woke_any = false;
-                        for cand in EeChannel::ALL {
-                            let state = &channels[cand as usize];
-                            if state.active()
-                                && dmac.channel_permitted(cand)
-                                && state.waiting_dreq
-                                && !state.mfifo_stalled
-                                && let Some(ready_at) = peers.wait_for_dreq(cand, ee_now, to)
-                            {
-                                let next_bus = Domain::BUS.own_at(ready_at).clamp(cur_bus, bus_end);
-                                if next_bus > cur_bus || last_wake_bus != Some(cur_bus) {
-                                    last_wake_bus = Some(next_bus);
-                                    done = next_bus - bus_start;
-                                    remaining = bus_end - next_bus;
-                                    channels[cand as usize].waiting_dreq = false;
-                                    cached_ch = Some(cand);
-                                    woke_any = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if woke_any {
-                            continue;
-                        }
+                first_runnable_in_mask(active_mask, dmac, channels)
+            }
+        } else {
+            first_runnable_in_mask(active_mask, dmac, channels)
+        };
+        let Some(ch) = ch else {
+            let cur_bus = bus_start + done;
+            let ee_now = Domain::BUS.ee_at(cur_bus);
+            let mut woke_any = false;
+            let mut m = active_mask;
+            while m != 0 {
+                let idx = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let cand = EeChannel::ALL[idx];
+                let state = &channels[idx];
+                if dmac.channel_permitted(cand)
+                    && state.waiting_dreq
+                    && !state.mfifo_stalled
+                    && let Some(ready_at) = peers.wait_for_dreq(cand, ee_now, to)
+                {
+                    let next_bus = Domain::BUS.own_at(ready_at).clamp(cur_bus, bus_end);
+                    if next_bus > cur_bus || last_wake_bus != Some(cur_bus) {
+                        last_wake_bus = Some(next_bus);
+                        done = next_bus - bus_start;
+                        remaining = bus_end - next_bus;
+                        channels[idx].waiting_dreq = false;
+                        cached_ch = Some(cand);
+                        woke_any = true;
                         break;
                     }
                 }
             }
-        } else {
-            match first_runnable_channel(dmac, channels) {
-                Some(found) => found,
-                None => {
-                    let cur_bus = bus_start + done;
-                    let ee_now = Domain::BUS.ee_at(cur_bus);
-                    let mut woke_any = false;
-                    for cand in EeChannel::ALL {
-                        let state = &channels[cand as usize];
-                        if state.active()
-                            && dmac.channel_permitted(cand)
-                            && state.waiting_dreq
-                            && !state.mfifo_stalled
-                            && let Some(ready_at) = peers.wait_for_dreq(cand, ee_now, to)
-                        {
-                            let next_bus = Domain::BUS.own_at(ready_at).clamp(cur_bus, bus_end);
-                            if next_bus > cur_bus || last_wake_bus != Some(cur_bus) {
-                                last_wake_bus = Some(next_bus);
-                                done = next_bus - bus_start;
-                                remaining = bus_end - next_bus;
-                                channels[cand as usize].waiting_dreq = false;
-                                cached_ch = Some(cand);
-                                woke_any = true;
-                                break;
-                            }
-                        }
-                    }
-                    if woke_any {
-                        continue;
-                    }
-                    break;
-                }
+            if woke_any {
+                continue;
             }
+            break;
         };
-        let old_pcr = dmac.pcr;
-        let bus_now = Domain::BUS.ee_at(bus_start + done + 1);
-        let consumed = step_channel(
-            dmac,
-            channels,
-            ram,
-            scratchpad,
-            dirty_pages,
-            ch,
-            remaining,
-            bus_start + done,
-            bus_now,
-            peers,
-        );
-        // Keep `cached_ch` across data, TTE, and source-tag steps whenever
-        // `ch != SprFrom` (which cannot wake an MFIFO drain) and `D_PCR` did
-        // not change (so no higher-priority channel can have become runnable).
-        cached_ch = if ch != EeChannel::SprFrom && dmac.pcr == old_pcr { Some(ch) } else { None };
-        done += consumed;
-        remaining -= consumed;
+
+        // Keep serving `ch` across tag -> TTE -> data transitions as long as
+        // it stays runnable, `D_PCR` does not change, and `ch != SprFrom`
+        // (which could wake a higher-priority MFIFO drain channel).
+        loop {
+            let old_pcr = dmac.pcr;
+            let bus_now = Domain::BUS.ee_at(bus_start + done + 1);
+            let consumed = step_channel(
+                dmac,
+                channels,
+                ram,
+                scratchpad,
+                dirty_pages,
+                ch,
+                remaining,
+                bus_start + done,
+                bus_now,
+                peers,
+            );
+            done += consumed;
+            remaining -= consumed;
+            let st = &channels[ch as usize];
+            if !st.active() {
+                active_mask &= !(1 << (ch as u16));
+                cached_ch = None;
+                break;
+            }
+            if ch == EeChannel::SprFrom || dmac.pcr != old_pcr {
+                cached_ch = None;
+                break;
+            }
+            if st.waiting_dreq || st.mfifo_stalled || remaining == 0 || !dmac.enabled() {
+                cached_ch = Some(ch);
+                break;
+            }
+        }
     }
 }
 
@@ -1008,11 +1067,6 @@ fn step_data<P: DmaPeers + ?Sized>(
     }
 
     // External channels 0..=7 talk to their peer through DmaPeer only.
-    if peers.dreq(ch, now) != Some(true) {
-        channels[idx].waiting_dreq = true;
-        return 0;
-    }
-
     let max_batch: u64 = match ch {
         EeChannel::Vif0 => 8,
         EeChannel::Vif1 => 64,
@@ -1027,6 +1081,10 @@ fn step_data<P: DmaPeers + ?Sized>(
         && ((dmac.rbor & RING_MASK) & rbsr_mask) == 0;
 
     if mfifo_wrap {
+        if peers.dreq(ch, now) != Some(true) {
+            channels[idx].waiting_dreq = true;
+            return 0;
+        }
         let spr_madr = dmac.wrap_mfifo(channels[EeChannel::SprFrom as usize].madr);
         let cur = dmac.wrap_mfifo(channels[idx].madr);
         if cur == spr_madr {
@@ -1049,8 +1107,9 @@ fn step_data<P: DmaPeers + ?Sized>(
     }
 
     // Zero-copy linear `ToPeer` fast path: pass contiguous RAM/scratchpad bytes
-    // directly to peers that accept raw bytes (such as VIF1), avoiding stack
-    // buffer zeroing and redundant copying of unconsumed tail quadwords.
+    // directly to peers that accept raw bytes (such as VIF1 and GIF), avoiding
+    // a redundant `dreq` poll, stack buffer zeroing, and copying of unconsumed
+    // tail quadwords. Peers returning `Some(0)` indicate DREQ not ready.
     let direct_moved = if dir == Direction::ToPeer && batch > 0 {
         let addr = channels[idx].madr;
         let byte_len = batch * 16;
@@ -1095,6 +1154,10 @@ fn step_data<P: DmaPeers + ?Sized>(
     let moved = if let Some(m) = direct_moved {
         m
     } else {
+        if !mfifo_wrap && peers.dreq(ch, now) != Some(true) {
+            channels[idx].waiting_dreq = true;
+            return 0;
+        }
         let mut run_transfer = |buf_slice: &mut [u128]| -> usize {
             if dir == Direction::ToPeer {
                 let addr = channels[idx].madr;
@@ -1469,6 +1532,7 @@ const fn advance_addr(dmac: &Dmac, addr: u32, bytes: u32, mfifo_wrap: bool) -> u
 }
 
 /// Reads a 128-bit little-endian quadword from RAM or scratchpad per bit 31.
+#[inline(always)]
 #[must_use]
 fn read_dma_qword(ram: &[u8], scratchpad: &[u8], addr: u32) -> Qword {
     if (addr & ADDR_SPR_BIT) != 0 {
@@ -1494,49 +1558,69 @@ fn write_dma_qword(
 }
 
 /// Reads a 16-byte aligned quadword from main RAM (wrapping within 32 MB).
+#[inline]
 #[must_use]
 fn read_ram_qword(ram: &[u8], addr: u32) -> Qword {
-    if ram.len() < 16 {
-        return 0;
-    }
-    let off = ((addr as usize) & !0xF) % (ram.len() & !0xF);
+    let off = if ram.len() == RAM_LEN {
+        (addr as usize) & (RAM_LEN - 16)
+    } else {
+        if ram.len() < 16 {
+            return 0;
+        }
+        ((addr as usize) & !0xF) % (ram.len() & !0xF)
+    };
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&ram[off..off + 16]);
     Qword::from_le_bytes(bytes)
 }
 
 /// Writes a 16-byte aligned quadword to main RAM (wrapping within 32 MB).
+#[inline]
 fn write_ram_qword(
     ram: &mut [u8],
     dirty_pages: &mut crate::DmaDirtyPages,
     addr: u32,
     value: Qword,
 ) {
-    if ram.len() < 16 {
-        return;
-    }
-    let off = ((addr as usize) & !0xF) % (ram.len() & !0xF);
+    let off = if ram.len() == RAM_LEN {
+        (addr as usize) & (RAM_LEN - 16)
+    } else {
+        if ram.len() < 16 {
+            return;
+        }
+        ((addr as usize) & !0xF) % (ram.len() & !0xF)
+    };
     ram[off..off + 16].copy_from_slice(&value.to_le_bytes());
     dirty_pages.mark_offset(off);
 }
 
 /// Reads a 16-byte aligned quadword from scratchpad RAM (wrapping within 16 KB).
+#[inline]
 #[must_use]
 fn read_spr_qword(scratchpad: &[u8], addr: u32) -> Qword {
-    if scratchpad.len() < 16 {
-        return 0;
-    }
-    let off = ((addr as usize) & (SPR_LEN - 1) & !0xF) % (scratchpad.len() & !0xF);
+    let off = if scratchpad.len() == SPR_LEN {
+        (addr as usize) & (SPR_LEN - 16)
+    } else {
+        if scratchpad.len() < 16 {
+            return 0;
+        }
+        ((addr as usize) & (SPR_LEN - 1) & !0xF) % (scratchpad.len() & !0xF)
+    };
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&scratchpad[off..off + 16]);
     Qword::from_le_bytes(bytes)
 }
 
 /// Writes a 16-byte aligned quadword to scratchpad RAM (wrapping within 16 KB).
+#[inline]
 fn write_spr_qword(scratchpad: &mut [u8], addr: u32, value: Qword) {
-    if scratchpad.len() < 16 {
-        return;
-    }
-    let off = ((addr as usize) & (SPR_LEN - 1) & !0xF) % (scratchpad.len() & !0xF);
+    let off = if scratchpad.len() == SPR_LEN {
+        (addr as usize) & (SPR_LEN - 16)
+    } else {
+        if scratchpad.len() < 16 {
+            return;
+        }
+        ((addr as usize) & (SPR_LEN - 1) & !0xF) % (scratchpad.len() & !0xF)
+    };
     scratchpad[off..off + 16].copy_from_slice(&value.to_le_bytes());
 }

@@ -445,17 +445,22 @@ impl UnpackState {
         }
 
         let vec_bytes = fmt.bytes_per_vector();
-        while self.word_rem > 0 && usize::from(self.buf_len) < vec_bytes {
-            let b = self.word_bytes[usize::from(4 - self.word_rem)];
-            self.word_rem -= 1;
-            if usize::from(self.buf_len) >= self.buf.len() {
-                self.buf_len = 0;
-            }
-            self.buf[usize::from(self.buf_len)] = b;
-            self.buf_len += 1;
+        let mut buf_len = usize::from(self.buf_len);
+        if buf_len >= self.buf.len() {
+            buf_len = 0;
+        }
+        let need = vec_bytes.saturating_sub(buf_len);
+        let take = usize::from(self.word_rem).min(need);
+        if take > 0 {
+            let src_start = usize::from(4 - self.word_rem);
+            self.buf[buf_len..buf_len + take]
+                .copy_from_slice(&self.word_bytes[src_start..src_start + take]);
+            self.word_rem -= take as u8;
+            buf_len += take;
+            self.buf_len = buf_len as u8;
         }
 
-        if usize::from(self.buf_len) >= vec_bytes {
+        if buf_len >= vec_bytes {
             let data = unpack_vector(fmt, &self.buf[..vec_bytes], self.unsigned);
             let addr = self.addr_qwords;
             let (value, lane_mask) =

@@ -195,6 +195,19 @@ impl PartialEq for CachedBool {
 
 impl Eq for CachedBool {}
 
+/// Non-serialized cached 16-bit bitmask ignored by structural equality checks.
+#[derive(Clone, Copy, Debug, Default)]
+struct CachedU16(u16);
+
+impl PartialEq for CachedU16 {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedU16 {}
+
 /// Non-serialized per-timer lazy advancement and next-event cache.
 #[derive(Clone, Copy, Debug)]
 struct CachedTimers {
@@ -266,6 +279,10 @@ pub struct Bus {
     /// Cached result of `dmac.enabled() && dmac::has_runnable_channel(...)` so
     /// hot main RAM accesses and `next_event()` avoid scanning all 10 channels.
     dma_runnable_cached: CachedBool,
+    /// Cached bitmask of currently runnable DMA channels (bits `0..=9`).
+    dma_runnable_mask: CachedU16,
+    /// Cached bitmask of active external DMA channels waiting on DREQ (`0..=7`).
+    dma_waiting_mask: CachedU16,
     /// Cached flag: whether any currently runnable DMA channel writes to main RAM.
     dma_ram_write_cached: CachedBool,
     /// Cached flag: whether any currently runnable DMA channel touches scratchpad.
@@ -298,6 +315,8 @@ impl Default for Bus {
             kputchar_buf: [0; KPUTCHAR_CAP],
             kputchar_len: 0,
             dma_runnable_cached: CachedBool(false),
+            dma_runnable_mask: CachedU16(0),
+            dma_waiting_mask: CachedU16(0),
             dma_ram_write_cached: CachedBool(false),
             dma_spr_cached: CachedBool(false),
             timer_cache: CachedTimers::default(),
@@ -329,6 +348,8 @@ state_struct!(
         kputchar_buf,
         kputchar_len,
         dma_runnable_cached,
+        dma_runnable_mask,
+        dma_waiting_mask,
         dma_ram_write_cached,
         dma_spr_cached,
         timer_cache,
@@ -372,6 +393,8 @@ impl Bus {
         self.kputchar_buf.fill(0);
         self.kputchar_len = 0;
         self.dma_runnable_cached = CachedBool(false);
+        self.dma_runnable_mask = CachedU16(0);
+        self.dma_waiting_mask = CachedU16(0);
         self.dma_ram_write_cached = CachedBool(false);
         self.dma_spr_cached = CachedBool(false);
         self.reset_timer_cache_to_at();
@@ -630,33 +653,51 @@ impl Bus {
     /// Recomputes the cached DMA runnability flags from `dmac` and `channels`.
     #[inline]
     pub fn refresh_dma_runnable_cache(&mut self) {
+        let mut waiting_mask = 0u16;
         if !self.dmac.enabled() {
+            for (idx, state) in self.channels.iter().enumerate().take(8) {
+                if state.active() && state.waiting_dreq {
+                    waiting_mask |= 1 << (idx as u16);
+                }
+            }
             self.dma_runnable_cached = CachedBool(false);
+            self.dma_runnable_mask = CachedU16(0);
+            self.dma_waiting_mask = CachedU16(waiting_mask);
             self.dma_ram_write_cached = CachedBool(false);
             self.dma_spr_cached = CachedBool(false);
             return;
         }
-        let mut any = false;
+        let pcr_mask = if (self.dmac.pcr & dmac::D_PCR_PCE) != 0 {
+            ((self.dmac.pcr >> 16) as u16) & 0x03FF
+        } else {
+            0x03FF
+        };
+        let mut runnable_mask = 0u16;
         let mut ram_write = false;
         let mut spr = false;
-        for ch in EeChannel::ALL {
-            let state = &self.channels[ch as usize];
-            if state.active()
-                && self.dmac.channel_permitted(ch)
-                && !state.waiting_dreq
-                && !state.mfifo_stalled
-            {
-                any = true;
-                match ch {
-                    EeChannel::IpuFrom | EeChannel::Sif0 => ram_write = true,
-                    EeChannel::SprFrom => {
+        for (idx, state) in self.channels.iter().enumerate() {
+            if !state.active() {
+                continue;
+            }
+            let bit = 1u16 << (idx as u16);
+            if state.waiting_dreq {
+                if idx < 8 {
+                    waiting_mask |= bit;
+                }
+                continue;
+            }
+            if (pcr_mask & bit) != 0 && !state.mfifo_stalled {
+                runnable_mask |= bit;
+                match idx {
+                    3 | 5 => ram_write = true,
+                    8 => {
                         ram_write = true;
                         spr = true;
                     }
-                    EeChannel::SprTo => {
+                    9 => {
                         spr = true;
                     }
-                    EeChannel::Vif1 | EeChannel::Sif2 => {
+                    1 | 7 => {
                         if (state.chcr & 1) == 0 {
                             ram_write = true;
                         }
@@ -672,9 +713,18 @@ impl Bus {
                 }
             }
         }
-        self.dma_runnable_cached = CachedBool(any);
+        self.dma_runnable_cached = CachedBool(runnable_mask != 0);
+        self.dma_runnable_mask = CachedU16(runnable_mask);
+        self.dma_waiting_mask = CachedU16(waiting_mask);
         self.dma_ram_write_cached = CachedBool(ram_write);
         self.dma_spr_cached = CachedBool(spr);
+    }
+
+    /// Whether any active external DMA channel is currently waiting on DREQ.
+    #[inline]
+    #[must_use]
+    pub const fn any_dma_waiting(&self) -> bool {
+        self.dma_waiting_mask.0 != 0
     }
 
     /// Whether the DMAC is enabled and at least one channel is currently
@@ -722,8 +772,13 @@ impl Bus {
     /// before the wakeup is never retroactively granted as DMA bandwidth.
     ///
     /// Returns `true` if any channel was woken.
+    #[inline]
     pub fn poll_dma_peers<P: DmaPeers + ?Sized>(&mut self, now: Cycle, peers: &mut P) -> bool {
-        let ready = dmac::ready_waiting_mask(&self.channels, now, peers);
+        let hint = self.dma_waiting_mask.0;
+        if hint == 0 {
+            return false;
+        }
+        let ready = dmac::ready_waiting_mask_hint(&self.channels, hint, now, peers);
         if ready == 0 {
             return false;
         }
@@ -1194,7 +1249,12 @@ impl Timed for Bus {
     #[inline]
     fn next_event(&self) -> Cycle {
         let dma_next = if self.dma_runnable_cached.0 {
-            dmac::next_event(&self.dmac, &self.channels, self.at)
+            dmac::next_event_with_mask(
+                &self.dmac,
+                &self.channels,
+                self.dma_runnable_mask.0,
+                self.at,
+            )
         } else {
             ps2_types::sched::NEVER
         };

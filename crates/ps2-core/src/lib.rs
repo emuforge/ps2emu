@@ -296,6 +296,7 @@ impl Eq for VuJitSlot {}
 struct CachedIopNext {
     valid: bool,
     iop_active: bool,
+    active_dma_mask: u8,
     dreq_mask: u8,
     iop_at: Cycle,
     slice_cycles: Cycle,
@@ -698,50 +699,108 @@ impl DmaPeers for MachineDmaPeers<'_> {
         bytes: &[u8],
         now: Cycle,
     ) -> Option<usize> {
-        if channel != EeChannel::Vif1 {
-            return None;
-        }
-        let total_qws = bytes.len() >> 4;
-        if self.vifs.vif1.at < now {
-            if !self.vifs.vif1.can_step() {
-                self.catch_up_vu1_to(now);
-            }
-            catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
-        }
-        let mut total = 0usize;
-        while total < total_qws {
-            let moved = self.vifs.vif1.push_bytes_fast(&bytes[total << 4..]);
-            total += moved;
-            if moved > 0 {
-                let drain_to = now.saturating_add((total as u64) * 2);
-                refresh_single_vif_signals(&mut self.vifs.vif1, &self.vus.vu1, self.gif);
-                if self.vifs.vif1.can_step() {
-                    catch_up_vif_to_presynced(
-                        &mut self.vifs.vif1,
-                        &mut self.vus.vu1,
-                        self.gif,
-                        self.gs,
-                        drain_to,
-                    );
-                } else {
-                    self.catch_up_vu1_to(drain_to);
-                    refresh_single_vif_signals(&mut self.vifs.vif1, &self.vus.vu1, self.gif);
-                    if self.vifs.vif1.can_step() {
-                        catch_up_vif_to_presynced(
+        match channel {
+            EeChannel::Vif1 => {
+                if self.vifs.vif1.is_reverse_fdr() {
+                    return Some(0);
+                }
+                if self.vifs.vif1.fifo_free_qwords() == 0 {
+                    self.catch_up_vu1_to(now);
+                    if self.vifs.vif1.at < now {
+                        catch_up_vif_to(
                             &mut self.vifs.vif1,
                             &mut self.vus.vu1,
                             self.gif,
                             self.gs,
-                            drain_to,
+                            now,
                         );
                     }
+                    if self.vifs.vif1.fifo_free_qwords() == 0 {
+                        return Some(0);
+                    }
+                } else if self.vifs.vif1.at < now {
+                    if !self.vifs.vif1.can_step() {
+                        self.catch_up_vu1_to(now);
+                    }
+                    catch_up_vif_to(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
                 }
+                let total_qws = bytes.len() >> 4;
+                let mut total = 0usize;
+                while total < total_qws {
+                    let moved = self.vifs.vif1.push_bytes_fast(&bytes[total << 4..]);
+                    total += moved;
+                    if moved > 0 {
+                        let drain_to = now.saturating_add((total as u64) * 2);
+                        refresh_single_vif_signals(&mut self.vifs.vif1, &self.vus.vu1, self.gif);
+                        if self.vifs.vif1.can_step() {
+                            catch_up_vif_to_presynced(
+                                &mut self.vifs.vif1,
+                                &mut self.vus.vu1,
+                                self.gif,
+                                self.gs,
+                                drain_to,
+                            );
+                        } else {
+                            self.catch_up_vu1_to(drain_to);
+                            refresh_single_vif_signals(
+                                &mut self.vifs.vif1,
+                                &self.vus.vu1,
+                                self.gif,
+                            );
+                            if self.vifs.vif1.can_step() {
+                                catch_up_vif_to_presynced(
+                                    &mut self.vifs.vif1,
+                                    &mut self.vus.vu1,
+                                    self.gif,
+                                    self.gs,
+                                    drain_to,
+                                );
+                            }
+                        }
+                    }
+                    if total >= total_qws || moved == 0 || self.vifs.vif1.fifo_free_qwords() < 8 {
+                        break;
+                    }
+                }
+                Some(total)
             }
-            if total >= total_qws || moved == 0 || self.vifs.vif1.fifo_free_qwords() < 8 {
-                break;
+            EeChannel::Gif => {
+                if self.gif.fifo_len != 0 || self.gif.is_paused() || self.gif.dir_gs_to_ee {
+                    return None;
+                }
+                let total_qws = bytes.len() >> 4;
+                let mut total = 0usize;
+                while total < total_qws {
+                    let q_now = now.saturating_add((total as u64) * 2);
+                    let direct =
+                        self.gif.transfer_bytes_path3_direct(&bytes[total << 4..], self.gs, q_now);
+                    if direct > 0 {
+                        total += direct;
+                        continue;
+                    }
+                    let mut pushed = 0usize;
+                    while total + pushed < total_qws {
+                        let off = (total + pushed) << 4;
+                        let qw =
+                            u128::from_le_bytes(bytes[off..off + 16].try_into().unwrap_or([0; 16]));
+                        if !self.gif.push_path3_fifo(qw) {
+                            break;
+                        }
+                        pushed += 1;
+                    }
+                    total += pushed;
+                    if pushed > 0 {
+                        let drain_to = now.saturating_add((total as u64) * 2);
+                        drain_gif_to_gs(self.gif, self.gs, drain_to);
+                    }
+                    if total >= total_qws || pushed == 0 {
+                        break;
+                    }
+                }
+                if total > 0 { Some(total) } else { None }
             }
+            _ => None,
         }
-        Some(total)
     }
 
     fn transfer_tag_upper(&mut self, channel: EeChannel, upper: u64, now: Cycle) -> Option<bool> {
@@ -1991,6 +2050,7 @@ impl BusView<'_> {
             }
             if was_running && !self.vus.vu0.running {
                 *self.vu0_micro_active = false;
+                self.vifs.vif0.signals.vu_running = false;
             }
             if *self.vu0_micro_active || self.vus.vu0.running {
                 self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
@@ -2002,7 +2062,13 @@ impl BusView<'_> {
     fn catch_up_vu1_on_access(&mut self, now: Cycle) {
         if now > self.vus.vu1.at {
             let was_running = self.vus.vu1.running;
-            sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+            self.vus.vu1.signals = ps2_vu::VuSignals {
+                gif_path1_ready: !self.gif.is_paused()
+                    && !self.gif.dir_gs_to_ee
+                    && matches!(self.gif.arbiter.active(), None | Some(GifPath::Path1)),
+                vif_itop: self.vifs.vif1.itop as u16,
+                vif_top: self.vifs.vif1.top as u16,
+            };
             catch_up_vu1_streaming(
                 &mut self.vus.vu1,
                 self.vu1_jit.as_deref_mut(),
@@ -2013,6 +2079,7 @@ impl BusView<'_> {
             if was_running && !self.vus.vu1.running {
                 *self.vu1_micro_active = false;
             }
+            refresh_single_vif_signals(&mut self.vifs.vif1, &self.vus.vu1, self.gif);
             self.forward_ee_irqs(now);
             if *self.vu1_micro_active || self.vus.vu1.running {
                 self.deadline.earlier(self.vus.vu1.at.saturating_add(self.slice_cycles));
@@ -2542,11 +2609,11 @@ impl EeBus for BusView<'_> {
             self.catch_up_vu0_on_access(now);
         }
         if is_ctrl {
-            self.signals_dirty = true;
             if self.vus.vu1.running {
                 self.catch_up_vu1_on_access(now);
+                self.signals_dirty = true;
             }
-            sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+            self.vus.vu0.vu1_running = self.vus.vu1.running;
         }
         let outcome = self.vus.vu0.exec_cop2(word, rt_value, now);
         if rs == 0x06 {
@@ -2636,6 +2703,7 @@ impl EeBus for BusView<'_> {
         (outcome, cur_now)
     }
 
+    #[cold]
     fn cop2_stall_advance(&mut self, now: Cycle, limit: Cycle) -> Cycle {
         if limit <= now {
             return now;
@@ -3366,57 +3434,91 @@ impl Machine {
     }
 
     #[inline]
-    fn iop_dreq_mask(&self) -> u8 {
+    fn iop_active_ext_dma_mask(&self) -> u8 {
+        const EXT: [(IopChannel, u8); 8] = [
+            (IopChannel::Cdvd, 1 << 0),
+            (IopChannel::Spu2Core0, 1 << 1),
+            (IopChannel::Spu2Core1, 1 << 2),
+            (IopChannel::Sif0, 1 << 3),
+            (IopChannel::Sif1, 1 << 4),
+            (IopChannel::Sio2In, 1 << 5),
+            (IopChannel::Sio2Out, 1 << 6),
+            (IopChannel::Sif2, 1 << 7),
+        ];
+        let mut active = 0u8;
+        for (ch, bit) in EXT {
+            if (self.iop.channels[ch as usize].chcr & 0x0100_0000) != 0 {
+                active |= bit;
+            }
+        }
+        active
+    }
+
+    #[inline]
+    fn iop_dreq_mask_for(&self, active_mask: u8) -> u8 {
+        if active_mask == 0 {
+            return 0;
+        }
         let mut mask = 0u8;
-        if self.iop_channel_dreq(IopChannel::Cdvd) {
+        if (active_mask & (1 << 0)) != 0 && self.iop_channel_dreq(IopChannel::Cdvd) {
             mask |= 1 << 0;
         }
-        if self.iop_channel_dreq(IopChannel::Spu2Core0) {
+        if (active_mask & (1 << 1)) != 0 && self.iop_channel_dreq(IopChannel::Spu2Core0) {
             mask |= 1 << 1;
         }
-        if self.iop_channel_dreq(IopChannel::Spu2Core1) {
+        if (active_mask & (1 << 2)) != 0 && self.iop_channel_dreq(IopChannel::Spu2Core1) {
             mask |= 1 << 2;
         }
-        if self.iop_channel_dreq(IopChannel::Sif0) {
+        if (active_mask & (1 << 3)) != 0 && self.iop_channel_dreq(IopChannel::Sif0) {
             mask |= 1 << 3;
         }
-        if self.iop_channel_dreq(IopChannel::Sif1) {
+        if (active_mask & (1 << 4)) != 0 && self.iop_channel_dreq(IopChannel::Sif1) {
             mask |= 1 << 4;
         }
-        if self.iop_channel_dreq(IopChannel::Sio2In) {
+        if (active_mask & (1 << 5)) != 0 && self.iop_channel_dreq(IopChannel::Sio2In) {
             mask |= 1 << 5;
         }
-        if self.iop_channel_dreq(IopChannel::Sio2Out) {
+        if (active_mask & (1 << 6)) != 0 && self.iop_channel_dreq(IopChannel::Sio2Out) {
             mask |= 1 << 6;
         }
-        if self.iop_channel_dreq(IopChannel::Sif2) {
+        if (active_mask & (1 << 7)) != 0 && self.iop_channel_dreq(IopChannel::Sif2) {
             mask |= 1 << 7;
         }
         mask
     }
 
     /// Cached version of [`Self::iop_next_event`] that avoids re-scanning all 6
-    /// IOP timers and 13 DMA channels on every EE/DMA/VIF/VU deadline refresh.
+    /// IOP timers, 13 DMA channels, and inactive peripheral DREQ lines on every
+    /// EE/DMA/VIF/VU deadline refresh.
     #[inline]
     fn iop_next_event_cached(&mut self) -> Cycle {
         if !self.iop_active {
             return NEVER;
         }
-        let dreq_mask = self.iop_dreq_mask();
         let c = self.iop_next_cache;
         if c.valid
             && c.iop_active
             && c.iop_at == self.iop.at
             && c.slice_cycles == self.slice_cycles
             && c.raised == self.iop.raised
-            && c.dreq_mask == dreq_mask
         {
-            return c.next_ev;
+            let dreq_mask =
+                if c.active_dma_mask == 0 { 0 } else { self.iop_dreq_mask_for(c.active_dma_mask) };
+            if c.dreq_mask == dreq_mask {
+                return c.next_ev;
+            }
+            let next_ev = self.iop_next_event();
+            self.iop_next_cache.dreq_mask = dreq_mask;
+            self.iop_next_cache.next_ev = next_ev;
+            return next_ev;
         }
+        let active_dma_mask = self.iop_active_ext_dma_mask();
+        let dreq_mask = self.iop_dreq_mask_for(active_dma_mask);
         let next_ev = self.iop_next_event();
         self.iop_next_cache = CachedIopNext {
             valid: true,
             iop_active: true,
+            active_dma_mask,
             dreq_mask,
             iop_at: self.iop.at,
             slice_cycles: self.slice_cycles,
@@ -3463,7 +3565,9 @@ impl Machine {
         if self.cpu_mode == CpuMode::Jit {
             self.vu_jits.ensure_init();
         }
+        let mut bus_ran = false;
         if force_all || self.bus.next_event() <= now {
+            bus_ran = true;
             if let Some(peers) = external_peers.as_deref_mut() {
                 self.bus.catch_up_with_peers(now, peers);
             } else {
@@ -3491,8 +3595,12 @@ impl Machine {
         }
 
         // 4. VU: VU0 and VU1 (sliced when running in micro mode)
-        sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
-        if force_all || self.vu0_next_event() <= now {
+        let vu0_due = force_all || self.vu0_next_event() <= now;
+        let vu1_due = force_all || self.vu1_next_event() <= now;
+        if vu0_due || vu1_due {
+            sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+        }
+        if vu0_due {
             let was_running = self.vus.vu0.running;
             if self.cpu_mode == CpuMode::Jit
                 && let Some(jit) = self.vu_jits.vu0.as_deref_mut()
@@ -3505,7 +3613,7 @@ impl Machine {
                 self.vu0_micro_active = false;
             }
         }
-        if force_all || self.vu1_next_event() <= now {
+        if vu1_due {
             let was_running = self.vus.vu1.running;
             let vu1_jit =
                 if self.cpu_mode == CpuMode::Jit { self.vu_jits.vu1.as_deref_mut() } else { None };
@@ -3514,10 +3622,14 @@ impl Machine {
                 self.vu1_micro_active = false;
             }
         }
-        drain_vu1_path1(&mut self.vus.vu1, &mut self.gif, &mut self.gs, now);
+        if self.vus.vu1.xgkick.out_len > 0 {
+            drain_vu1_path1(&mut self.vus.vu1, &mut self.gif, &mut self.gs, now);
+            sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+        } else if bus_ran || vu0_due || vu1_due {
+            sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+        }
 
-        // 5. VIF: VIF0 and VIF1
-        sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+        // 5. VIF: VIF0 and VIF1 (`catch_up_vif_to` refreshes each VIF's signals)
         if force_all || self.vifs.vif0.actions_len > 0 || self.vifs.vif0.next_event() <= now {
             catch_up_vif_to(
                 &mut self.vifs.vif0,
@@ -3547,7 +3659,9 @@ impl Machine {
         if force_all || self.gif.next_event() <= now {
             self.gif.catch_up(now);
         }
-        drain_gif_to_gs(&mut self.gif, &mut self.gs, now);
+        if self.gif.fifo_len > 0 || self.gif.dir_gs_to_ee {
+            drain_gif_to_gs(&mut self.gif, &mut self.gs, now);
+        }
 
         // 7. GS (CRT timing and VBlank IRQs)
         if force_all || self.gs.next_event() <= now {
@@ -3619,32 +3733,41 @@ impl Machine {
                 | self.gs.take_ee_irqs()
                 | self.ipu.take_irqs().take(),
         );
-        if let Some(peers) = external_peers {
-            if ee_lines.0 != 0 {
-                self.bus.absorb_lines_with_peers(&mut ee_lines, now, peers);
+        let any_waiting = self.bus.any_dma_waiting();
+        if ee_lines.0 != 0 || any_waiting {
+            if let Some(peers) = external_peers {
+                if ee_lines.0 != 0 {
+                    self.bus.absorb_lines_with_peers(&mut ee_lines, now, peers);
+                }
+                if any_waiting {
+                    self.bus.poll_dma_peers(now, peers);
+                }
+            } else {
+                let mut internal = MachineDmaPeers {
+                    vus: &mut self.vus,
+                    vifs: &mut self.vifs,
+                    gif: &mut self.gif,
+                    gs: &mut self.gs,
+                    ipu: &mut self.ipu,
+                    sif: &mut self.sif,
+                    vu1_jit: if self.cpu_mode == CpuMode::Jit {
+                        self.vu_jits.vu1.as_deref_mut()
+                    } else {
+                        None
+                    },
+                };
+                if ee_lines.0 != 0 {
+                    self.bus.absorb_lines_with_peers(&mut ee_lines, now, &mut internal);
+                }
+                if any_waiting {
+                    self.bus.poll_dma_peers(now, &mut internal);
+                }
             }
-            self.bus.poll_dma_peers(now, peers);
-        } else {
-            let mut internal = MachineDmaPeers {
-                vus: &mut self.vus,
-                vifs: &mut self.vifs,
-                gif: &mut self.gif,
-                gs: &mut self.gs,
-                ipu: &mut self.ipu,
-                sif: &mut self.sif,
-                vu1_jit: if self.cpu_mode == CpuMode::Jit {
-                    self.vu_jits.vu1.as_deref_mut()
-                } else {
-                    None
-                },
-            };
-            if ee_lines.0 != 0 {
-                self.bus.absorb_lines_with_peers(&mut ee_lines, now, &mut internal);
-            }
-            self.bus.poll_dma_peers(now, &mut internal);
         }
 
-        drain_gif_to_gs(&mut self.gif, &mut self.gs, now);
+        if self.gif.fifo_len > 0 || self.gif.dir_gs_to_ee {
+            drain_gif_to_gs(&mut self.gif, &mut self.gs, now);
+        }
         sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
         self.sync_ee_signals();
         self.refresh_deadline();

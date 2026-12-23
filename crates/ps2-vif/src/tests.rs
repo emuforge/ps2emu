@@ -1400,3 +1400,277 @@ fn transfer_tag_upper_fast_matches_transfer_tag_upper() {
     assert!(!fa.transfer_tag_upper(u1, 1));
     assert!(!fb.transfer_tag_upper_fast(u1));
 }
+
+#[test]
+fn catch_up_direct_inline_cmds_unaligned_and_odd_tail_unpacks_match_stepped() {
+    // Differential test exercising:
+    // - inline MSKPATH3, MARK, FLUSHE, FLUSH, FLUSHA, MPG, MSCAL, MSCNT, DIRECT
+    // - unaligned cur_qw_rem (1, 2, 3) V4-32, V2-32, S-32, V4-16, V2-16, V4-8
+    // - odd/remainder tails for V3-16 (3 vecs), V3-8 (5, 6, 7 vecs), S-16/V2-8/V4-5 (3 vecs), S-8 (5 vecs)
+    // - WL=1, CL=3 const-stride and branchless uniform STMASK (DATA + ROW + COL + WP)
+    let mut words: Vec<u32> = vec![
+        cmd(0x06, 0, 0x8000), // MSKPATH3(true)
+        cmd(0x07, 0, 0x4242), // MARK
+        cmd(0x10, 0, 0),      // FLUSHE (vu idle)
+        cmd(0x11, 0, 0),      // FLUSH (idle)
+        cmd(0x13, 0, 0),      // FLUSHA (idle)
+        // MPG 2 instructions (4 words) at byte addr 0x10
+        cmd(0x4A, 2, 0x0002),
+        0x1111_1111,
+        0x2222_2222,
+        0x3333_3333,
+        0x4444_4444,
+        // Setup STROW/STCOL/STMASK (lane0=DATA, lane1=ROW, lane2=COL, lane3=WP)
+        cmd(0x30, 0, 0),
+        0xAAAA_0001,
+        0xAAAA_0002,
+        0xAAAA_0003,
+        0xAAAA_0004,
+        cmd(0x31, 0, 0),
+        0xCCCC_1234,
+        0xCCCC_1234,
+        0xCCCC_1234,
+        0xCCCC_1234,
+        cmd(0x20, 0, 0),
+        0xE4E4_E4E4, // 0b11_10_01_00 repeated -> l0=0(DATA), l1=1(ROW), l2=2(COL), l3=3(WP)
+        // STCYCL CL=3, WL=1 (const_stride = 3)
+        cmd(0x01, 0, 0x0103),
+        // Unaligned V4-32 unmasked (header at word 1 of qword -> cur_qw_rem == 2!)
+        cmd(0x6C, 3, 0x0010),
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        // Masked V4-32 with uniform STMASK at odd alignment
+        cmd(0x7C, 2, 0x0020),
+        0x10,
+        0x20,
+        0x30,
+        0x40,
+        0x50,
+        0x60,
+        0x70,
+        0x80,
+        // Unaligned V4-16 signed + unsigned, unmasked + masked
+        cmd(0x6D, 5, 0x0030),
+        0xFFFE_0001,
+        0x0004_FFFD,
+        0x0005_0006,
+        0x0007_0008,
+        0x8001_7FFF,
+        0x000A_000B,
+        0x000C_000D,
+        0x000E_000F,
+        0x0010_0011,
+        0x0012_0013,
+        cmd(0x7D, 3, 0x4050),
+        0x0102_0304,
+        0x0506_0708,
+        0x090A_0B0C,
+        0x0D0E_0F10,
+        0x1112_1314,
+        0x1516_1718,
+        // Unaligned V4-8 signed + masked
+        cmd(0x7E, 7, 0x0070),
+        0xFE_01_80_7F,
+        0x02_03_04_05,
+        0xF0_F1_F2_F3,
+        0x11_22_33_44,
+        0x55_66_77_88,
+        0x99_AA_BB_CC,
+        0xDD_EE_FF_00,
+        // Odd V3-16 (3 vecs = 5 words) unmasked and masked
+        cmd(0x69, 3, 0x00A0),
+        0x0002_FFFF,
+        0x0004_0003,
+        0x0006_0005,
+        0x0008_0007,
+        0x0000_0009,
+        cmd(0x79, 3, 0x40B0),
+        0x0011_0010,
+        0x0013_0012,
+        0x0015_0014,
+        0x0017_0016,
+        0x0000_0018,
+        // V3-8 with remainders 5, 6, 7 (non-filling)
+        cmd(0x6A, 5, 0x00C0),
+        0x04_03_02_01,
+        0x08_07_06_05,
+        0x0C_0B_0A_09,
+        0x00_0F_0E_0D,
+        cmd(0x7A, 6, 0x40E0),
+        0x14_13_12_11,
+        0x18_17_16_15,
+        0x1C_1B_1A_19,
+        0x20_1F_1E_1D,
+        0x00_00_22_21,
+        cmd(0x6A, 7, 0x0100),
+        0x34_33_32_31,
+        0x38_37_36_35,
+        0x3C_3B_3A_39,
+        0x40_3F_3E_3D,
+        0x44_43_42_41,
+        0x00_00_00_45,
+        // Odd S-16 (3 vecs = 2 words), V2-8 (3 vecs), V4-5 (3 vecs), S-8 (5 vecs)
+        cmd(0x61, 3, 0x0130),
+        0x0002_FFFE,
+        0x0000_0003,
+        cmd(0x76, 3, 0x4140),
+        0x04_03_02_01,
+        0x00_00_06_05,
+        cmd(0x6F, 3, 0x0150),
+        0x83E0_001F,
+        0x0000_7C00,
+        cmd(0x72, 5, 0x0160),
+        0xFC_02_FE_01,
+        0x00_00_00_7F,
+        // Unaligned V2-32 + S-32 + V2-16
+        cmd(0x64, 3, 0x0180),
+        0x101,
+        0x102,
+        0x103,
+        0x104,
+        0x105,
+        0x106,
+        cmd(0x60, 5, 0x0190),
+        0x201,
+        0x202,
+        0x203,
+        0x204,
+        0x205,
+        cmd(0x65, 5, 0x41A8),
+        0x0002_0001,
+        0x0004_0003,
+        0x0006_0005,
+        0x0008_0007,
+        0x000A_0009,
+        // MSCAL + MSCNT + MSKPATH3(false)
+        cmd(0x14, 0, 0x0004),
+        cmd(0x17, 0, 0),
+        cmd(0x06, 0, 0x0000),
+    ];
+    while !words.len().is_multiple_of(4) {
+        words.push(0);
+    }
+    // Append a 2-qword DIRECT packet aligned to a qword boundary.
+    words.extend_from_slice(&[
+        0,
+        0,
+        0,
+        cmd(0x50, 0, 2),
+        0xDEAD_0001,
+        0xDEAD_0002,
+        0xDEAD_0003,
+        0xDEAD_0004,
+        0xBEEF_0001,
+        0xBEEF_0002,
+        0xBEEF_0003,
+        0xBEEF_0004,
+    ]);
+
+    let mut qwords = Vec::with_capacity(words.len() / 4);
+    let mut raw_bytes = Vec::with_capacity(words.len() * 4);
+    for c in words.as_chunks::<4>().0 {
+        qwords.push(qword(c[0], c[1], c[2], c[3]));
+        for &w in c {
+            raw_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    // Reference stepped run.
+    let mut ref_vif = Vif::new(VifUnit::Vif1);
+    let mut ref_vu = vec![0x5Au8; 16 * 1024];
+    let mut ref_actions: Vec<(VifAction, u64)> = Vec::new();
+    let mut ref_pos = 0usize;
+    let mut now = 0u64;
+    while ref_pos < qwords.len()
+        || ref_vif.fifo_len > 0
+        || ref_vif.cur_qw_rem > 0
+        || ref_vif.phase != CmdPhase::Idle
+    {
+        if ref_pos < qwords.len() {
+            let moved = ref_vif.transfer_qwords(Direction::ToPeer, &mut qwords[ref_pos..], now);
+            ref_pos += moved;
+        }
+        // Step 1 cycle at a time so VU completion after MSCAL/MSCNT is deterministic.
+        now += 1;
+        ref_vif.catch_up(now);
+        while let Some((act, mask)) = ref_vif.pop_action_with_mask() {
+            match act {
+                VifAction::WriteVuData { qword_addr, value } => {
+                    let off = (usize::from(qword_addr) & 0x03FF) * 16;
+                    for (lane, &w) in value.iter().enumerate() {
+                        if ((mask >> lane) & 1) != 0 {
+                            ref_vu[off + lane * 4..off + lane * 4 + 4]
+                                .copy_from_slice(&w.to_le_bytes());
+                        }
+                    }
+                }
+                VifAction::StartVu { .. } | VifAction::ContinueVu => {
+                    ref_actions.push((act, now));
+                    // Simulate VU completing immediately so subsequent MSCNT unblocks.
+                    ref_vif.signals.vu_running = false;
+                }
+                other => ref_actions.push((other, now)),
+            }
+        }
+    }
+
+    // Fast path with varied chunk sizes (forcing partial-budget / WaitMscnt paths too).
+    let mut fast_vif = Vif::new(VifUnit::Vif1);
+    let mut fast_vu = vec![0x5Au8; 16 * 1024];
+    let mut fast_actions: Vec<(VifAction, u64)> = Vec::new();
+    let mut fast_pos = 0usize;
+    let mut fnow = 0u64;
+    let step_pattern = [17u64, 3, 29, 7, 11, 23];
+    let mut step_idx = 0usize;
+    while fast_pos < qwords.len()
+        || fast_vif.fifo_len > 0
+        || fast_vif.cur_qw_rem > 0
+        || fast_vif.phase != CmdPhase::Idle
+    {
+        if fast_pos < qwords.len() {
+            let moved = fast_vif.push_bytes_fast(&raw_bytes[fast_pos * 16..]);
+            fast_pos += moved;
+        }
+        fnow += step_pattern[step_idx % step_pattern.len()];
+        step_idx += 1;
+        let mut saw_vu_cmd = false;
+        fast_vif.catch_up_direct(fnow, &mut fast_vu, |act, _mask, at| match act {
+            VifAction::StartVu { .. } | VifAction::ContinueVu => {
+                saw_vu_cmd = true;
+                false
+            }
+            other => {
+                fast_actions.push((other, at));
+                true
+            }
+        });
+        if saw_vu_cmd {
+            while let Some((act, _)) = fast_vif.pop_action_with_mask() {
+                fast_actions.push((act, fast_vif.at));
+                if matches!(act, VifAction::StartVu { .. } | VifAction::ContinueVu) {
+                    fast_vif.signals.vu_running = false;
+                }
+            }
+        }
+    }
+
+    assert_eq!(fast_vu, ref_vu, "VU1 memory diverged between catch_up_direct and stepped");
+    assert_eq!(
+        fast_actions.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+        ref_actions.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+        "non-data VIF actions diverged"
+    );
+    assert_eq!(fast_vif.read32(REG_MARK, fnow).0, ref_vif.read32(REG_MARK, now).0);
+    assert_eq!(fast_vif.read32(REG_CYCLE, fnow).0, ref_vif.read32(REG_CYCLE, now).0);
+    assert_eq!(fast_vif.read32(REG_STAT, fnow).0, ref_vif.read32(REG_STAT, now).0);
+}
