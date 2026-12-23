@@ -682,6 +682,15 @@ impl IopCpuRunner for IopJit {
             return;
         }
 
+        // Preserve MMIO poll-fast-forward detector state across `EXIT_UNCOMPILED` so
+        // warm vs cold JIT caches (e.g. after savestate reload `invalidate_all`)
+        // produce bit-identical architectural state.
+        let mut poll_phys = [0u32; 4];
+        let mut poll_val = [0u32; 4];
+        let mut poll_len = 0u32;
+        let mut poll_streak = 0u32;
+        let mut poll_last_cycle = 0u64;
+
         while cpu.cycles < limit {
             cpu.cop0.set_irq_pending(bus.irq_pending());
             let slow_mode = cpu.cop0.interrupt_ready()
@@ -692,6 +701,8 @@ impl IopCpuRunner for IopJit {
                 || translate_fetch_ram(cpu.pc).is_none();
 
             if slow_mode {
+                poll_len = 0;
+                poll_streak = 0;
                 cpu.step(bus);
                 self.stats.interp_steps += 1;
                 let dirty = bus.take_dirty_ram_pages();
@@ -709,6 +720,8 @@ impl IopCpuRunner for IopJit {
                 self.get_or_compile(ram, cpu.pc)
             };
             if block_ptr == self.exit_interp_trampoline {
+                poll_len = 0;
+                poll_streak = 0;
                 cpu.step(bus);
                 self.stats.interp_steps += 1;
                 let dirty = bus.take_dirty_ram_pages();
@@ -752,11 +765,11 @@ impl IopCpuRunner for IopJit {
                 branch_taken: 0,
                 load_delay_reg: 0,
                 _pad: 0,
-                poll_phys: [0; 4],
-                poll_val: [0; 4],
-                poll_len: 0,
-                poll_streak: 0,
-                poll_last_cycle: 0,
+                poll_phys,
+                poll_val,
+                poll_len,
+                poll_streak,
+                poll_last_cycle,
                 code_page_bitmap: self.code_page_bitmap,
                 dma_dirty_pages: [0; CODE_BITMAP_WORDS],
             };
@@ -790,6 +803,17 @@ impl IopCpuRunner for IopJit {
                 && self.invalidate_dirty_pages(ctx.dma_dirty_pages, bus.ram_mut())
             {
                 cpu.icache.reset();
+            }
+
+            if ctx.exit_reason == EXIT_UNCOMPILED {
+                poll_phys = ctx.poll_phys;
+                poll_val = ctx.poll_val;
+                poll_len = ctx.poll_len;
+                poll_streak = ctx.poll_streak;
+                poll_last_cycle = ctx.poll_last_cycle;
+            } else {
+                poll_len = 0;
+                poll_streak = 0;
             }
 
             match ctx.exit_reason {
@@ -2781,5 +2805,70 @@ mod tests {
         assert_eq!(cpu_u_jit.cop0.bad_vaddr, cpu_u_interp.cop0.bad_vaddr);
         assert_eq!(cpu_u_jit.cop0.cause, cpu_u_interp.cop0.cause);
         assert_eq!(cpu_u_jit.cop0.sr, cpu_u_interp.cop0.sr);
+    }
+
+    #[test]
+    fn warm_and_cold_cache_produce_identical_state_on_multi_block_poll_loop() {
+        // Multi-block MMIO status poll loop (models LOADCORE idle_poll -> check_vblank
+        // -> check_dicr -> loop) polling two pollable IOP status registers (`0x1F80_1070`
+        // and `0x1F80_10F4`) while incrementing `$4` each iteration.
+        // Warm cache chains all 3 blocks without exiting; cold cache (after savestate
+        // reload `invalidate_all`) exits with `EXIT_UNCOMPILED` at each new block.
+        // Both must produce bit-identical `pc`, `next_pc`, `cycles`, and `regs`.
+        let mut bus_warm = TestBus::new();
+        let mut bus_cold = TestBus::new();
+        for bus in [&mut bus_warm, &mut bus_cold] {
+            // Block 0 at 0x1000: setup + jump to 0x1020
+            bus.write_word(0x1000, 0x3C01_BF80); // lui   $1, 0xBF80
+            bus.write_word(0x1004, 0x0800_0408); // j     0x1020
+            bus.write_word(0x1008, 0x0000_0000); // nop
+            // Block 1 at 0x1020: poll I_STAT (0x1F80_1070), increment $4, jump to 0x1040
+            bus.write_word(0x1020, 0x8C22_1070); // lw    $2, 0x1070($1)
+            bus.write_word(0x1024, 0x2484_0001); // addiu $4, $4, 1
+            bus.write_word(0x1028, 0x0800_0410); // j     0x1040
+            bus.write_word(0x102C, 0x0000_0000); // nop
+            // Block 2 at 0x1040: poll DICR (0x1F80_10F4), jump back to 0x1020
+            bus.write_word(0x1040, 0x8C23_10F4); // lw    $3, 0x10F4($1)
+            bus.write_word(0x1044, 0x0800_0408); // j     0x1020
+            bus.write_word(0x1048, 0x0000_0000); // nop
+        }
+
+        // Pre-warm `jit_warm` by running an initial slice, then snapshot exact CPU state.
+        let mut jit_warm = IopJit::new().expect("IopJit::new");
+        let mut cpu_warm = Cpu::new();
+        cpu_warm.set_pc(0x8000_1000);
+        jit_warm.run_until(&mut cpu_warm, &mut bus_warm, 500);
+        assert!(jit_warm.stats().blocks_compiled >= 3);
+
+        // Clone post-warmup CPU state into a freshly invalidated (cold-cache) JIT,
+        // mirroring `Machine::load_all` -> `iop_jit.invalidate_all()`.
+        let mut jit_cold = IopJit::new().expect("IopJit::new");
+        jit_cold.invalidate_all();
+        let mut cpu_cold = cpu_warm.clone();
+
+        // Run the next slice on both warm and cold caches; poll fast-forward must trigger
+        // at the exact same iteration, PC, and cycle count.
+        let target = cpu_warm.cycles + 1000;
+        jit_warm.run_until(&mut cpu_warm, &mut bus_warm, target);
+        jit_cold.run_until(&mut cpu_cold, &mut bus_cold, target);
+
+        assert_eq!(cpu_cold.pc, cpu_warm.pc, "PC diverged between warm and cold JIT cache");
+        assert_eq!(
+            cpu_cold.next_pc, cpu_warm.next_pc,
+            "next_pc diverged between warm and cold JIT cache"
+        );
+        assert_eq!(
+            cpu_cold.cycles, cpu_warm.cycles,
+            "cycles diverged between warm and cold JIT cache"
+        );
+        assert_eq!(cpu_cold.regs, cpu_warm.regs, "GPRs diverged between warm and cold JIT cache");
+        assert_eq!(
+            cpu_cold.load_delay, cpu_warm.load_delay,
+            "load_delay diverged between warm and cold JIT cache"
+        );
+        assert!(
+            cpu_warm.regs[4] < 20,
+            "multi-block poll loop should have triggered poll fast-forward"
+        );
     }
 }
