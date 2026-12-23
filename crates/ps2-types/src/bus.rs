@@ -29,6 +29,36 @@ pub type Cost = u32;
 pub type Vu0FastPtrs<'a> =
     (&'a mut [[u32; 4]; 32], &'a mut [u32; 4], &'a mut u32, &'a mut u32, &'a mut u16, &'a mut u16);
 
+/// VU0's registers, for compiled EE code. What it may do with them follows from
+/// [`EeBus::vu0_busy`].
+pub struct Vu0Regs<'a> {
+    /// `vf00` to `vf31`.
+    pub vf: &'a mut [[u32; 4]; 32],
+    /// `vi00` to `vi15`.
+    pub vi: &'a mut [u16; 16],
+    /// The accumulator.
+    pub acc: &'a mut [u32; 4],
+    /// `Q`.
+    pub q: &'a mut u32,
+    /// `I`.
+    pub i: &'a mut u32,
+    /// The MAC flags.
+    pub mac: &'a mut u16,
+    /// The status flags.
+    pub status: &'a mut u16,
+    /// The clip flags.
+    pub clip: &'a mut u32,
+}
+
+/// In [`EeBus::vu0_busy`]: a microprogram runs.
+pub const VU0_RUNS: u8 = 1;
+/// In [`EeBus::vu0_busy`]: a division runs, which will set `Q` and the status flags `I`,
+/// `D`, `IS` and `DS`.
+pub const VU0_DIVIDES: u8 = 2;
+/// In [`EeBus::vu0_busy`]: MAC, status or clip flags of a microprogram that has ended are
+/// on their way.
+pub const VU0_FLAGS_DUE: u8 = 4;
+
 /// A part that answers reads and writes at offsets in its region.
 ///
 /// An access is aligned to its size: the EE raises an address error for one
@@ -193,6 +223,19 @@ pub trait EeBus: Device {
     #[inline]
     fn fast_vu0_ptrs_mut(&mut self) -> Option<Vu0FastPtrs<'_>> {
         None
+    }
+
+    /// VU0's registers. They stay where they are while the bus exists.
+    #[inline]
+    fn vu0_regs_mut(&mut self) -> Option<Vu0Regs<'_>> {
+        None
+    }
+
+    /// What VU0 still does, of [`VU0_RUNS`], [`VU0_DIVIDES`] and [`VU0_FLAGS_DUE`], at the
+    /// cycle that it was last brought up to.
+    #[inline]
+    fn vu0_busy(&self) -> u8 {
+        VU0_RUNS
     }
 
     /// Snapshot of `(irq_and_cpcond0_bits, deadline_cycle)` used by zero-exit

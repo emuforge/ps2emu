@@ -22,7 +22,7 @@ use ps2_ee::decode::{Word, decode_mmi, op, regimm, special};
 use ps2_ee::mmi::MmiRegs;
 use ps2_ee::reg::Reg128;
 use ps2_types::Cycle;
-use ps2_types::bus::EeBus;
+use ps2_types::bus::{EeBus, VU0_DIVIDES, VU0_FLAGS_DUE, VU0_RUNS};
 use ps2_types::map::SCRATCHPAD_LEN;
 
 /// Size of EE Main RAM in bytes (32 MiB).
@@ -110,11 +110,13 @@ struct JitContext {
     cop0_ptr: *mut Cop0,
     caches_ptr: *mut Caches,
     vu0_vf_ptr: *mut [u32; 4],
+    vu0_vi_ptr: *mut u16,
     vu0_acc_ptr: *mut [u32; 4],
     vu0_q_ptr: *mut u32,
     vu0_i_ptr: *mut u32,
     vu0_mac_ptr: *mut u16,
     vu0_status_ptr: *mut u16,
+    vu0_clip_ptr: *mut u32,
     cop2_helper: *const u8,
     lqc2_helper: *const u8,
     sqc2_helper: *const u8,
@@ -176,7 +178,8 @@ struct JitContext {
     cpcond0: u8,
     cop0_usable: u8,
     ei_di_enabled: u8,
-    vu0_idle: u8,
+    /// [`EeBus::vu0_busy`].
+    vu0_busy: u8,
     no_stop_pc: u8,
     _pad: [u8; 6],
     /// 4 KiB physical RAM page bitmap marking pages that hold compiled blocks.
@@ -213,7 +216,12 @@ impl JitContext {
             self.limit = now;
             return;
         }
-        self.limit = self.hard_cap.min(after.1);
+        self.follow_deadline(after.1);
+    }
+
+    /// Moves `limit` to the machine's new deadline.
+    fn follow_deadline(&mut self, deadline: Cycle) {
+        self.limit = self.hard_cap.min(deadline);
         self.exact_limit = u8::from(
             self.no_stop_pc == 0
                 || self.limit.saturating_add(MAX_BLOCK_INSNS as u64) > self.hard_cap,
@@ -242,24 +250,31 @@ impl JitContext {
         }
     }
 
-    /// Points compiled code at VU0's registers, or marks VU0 busy.
+    /// Notes VU0's state after an access that reached VU0 only, and moves `limit` when it
+    /// moved the machine's deadline from `before`. Interrupt lines and the scratchpad's
+    /// DMA are not VU0's to change.
+    fn follow_vu0<B: EeBus>(&mut self, bus: &B, before: Cycle) {
+        self.vu0_busy = bus.vu0_busy();
+        let deadline = bus.jit_signal_state().1;
+        if deadline != before {
+            self.follow_deadline(deadline);
+        }
+    }
+
+    /// Points compiled code at VU0's registers.
     fn set_vu0_pointers<B: EeBus>(&mut self, bus: &mut B) {
-        if let Some((vf, acc, q, i_reg, mac, status)) = bus.fast_vu0_ptrs_mut() {
-            self.vu0_vf_ptr = vf.as_mut_ptr();
-            self.vu0_acc_ptr = acc;
-            self.vu0_q_ptr = q;
-            self.vu0_i_ptr = i_reg;
-            self.vu0_mac_ptr = mac;
-            self.vu0_status_ptr = status;
-            self.vu0_idle = 1;
+        if let Some(r) = bus.vu0_regs_mut() {
+            self.vu0_vf_ptr = r.vf.as_mut_ptr();
+            self.vu0_vi_ptr = r.vi.as_mut_ptr();
+            self.vu0_acc_ptr = r.acc;
+            self.vu0_q_ptr = r.q;
+            self.vu0_i_ptr = r.i;
+            self.vu0_mac_ptr = r.mac;
+            self.vu0_status_ptr = r.status;
+            self.vu0_clip_ptr = r.clip;
+            self.vu0_busy = bus.vu0_busy();
         } else {
-            self.vu0_vf_ptr = core::ptr::null_mut();
-            self.vu0_acc_ptr = core::ptr::null_mut();
-            self.vu0_q_ptr = core::ptr::null_mut();
-            self.vu0_i_ptr = core::ptr::null_mut();
-            self.vu0_mac_ptr = core::ptr::null_mut();
-            self.vu0_status_ptr = core::ptr::null_mut();
-            self.vu0_idle = 0;
+            self.vu0_busy = VU0_RUNS;
         }
     }
 }
@@ -274,6 +289,8 @@ const OFF_FPU_F_PTR: i32 = offset_of!(JitContext, fpu_f_ptr) as i32;
 const OFF_COP1_HELPER: i32 = offset_of!(JitContext, cop1_helper) as i32;
 const OFF_COP0_PTR: i32 = offset_of!(JitContext, cop0_ptr) as i32;
 const OFF_VU0_VF_PTR: i32 = offset_of!(JitContext, vu0_vf_ptr) as i32;
+const OFF_VU0_VI_PTR: i32 = offset_of!(JitContext, vu0_vi_ptr) as i32;
+const OFF_VU0_CLIP_PTR: i32 = offset_of!(JitContext, vu0_clip_ptr) as i32;
 const OFF_VU0_ACC_PTR: i32 = offset_of!(JitContext, vu0_acc_ptr) as i32;
 const OFF_VU0_Q_PTR: i32 = offset_of!(JitContext, vu0_q_ptr) as i32;
 const OFF_VU0_I_PTR: i32 = offset_of!(JitContext, vu0_i_ptr) as i32;
@@ -332,7 +349,7 @@ const OFF_EXACT_LIMIT: i32 = offset_of!(JitContext, exact_limit) as i32;
 const OFF_CPCOND0: i32 = offset_of!(JitContext, cpcond0) as i32;
 const OFF_COP0_USABLE: i32 = offset_of!(JitContext, cop0_usable) as i32;
 const OFF_EI_DI_ENABLED: i32 = offset_of!(JitContext, ei_di_enabled) as i32;
-const OFF_VU0_IDLE: i32 = offset_of!(JitContext, vu0_idle) as i32;
+const OFF_VU0_BUSY: i32 = offset_of!(JitContext, vu0_busy) as i32;
 const OFF_NO_STOP_PC: i32 = offset_of!(JitContext, no_stop_pc) as i32;
 const OFF_CODE_PAGE_BITMAP: i32 = offset_of!(JitContext, code_page_bitmap) as i32;
 const OFF_COP0_INDEX: i32 = offset_of!(Cop0, index) as i32;
@@ -995,11 +1012,13 @@ impl EeJit {
             cop0_ptr: core::ptr::null_mut(),
             caches_ptr: core::ptr::null_mut(),
             vu0_vf_ptr: core::ptr::null_mut(),
+            vu0_vi_ptr: core::ptr::null_mut(),
             vu0_acc_ptr: core::ptr::null_mut(),
             vu0_q_ptr: core::ptr::null_mut(),
             vu0_i_ptr: core::ptr::null_mut(),
             vu0_mac_ptr: core::ptr::null_mut(),
             vu0_status_ptr: core::ptr::null_mut(),
+            vu0_clip_ptr: core::ptr::null_mut(),
             cop2_helper: core::ptr::null(),
             lqc2_helper: core::ptr::null(),
             sqc2_helper: core::ptr::null(),
@@ -1060,7 +1079,7 @@ impl EeJit {
             cpcond0: 0,
             cop0_usable: 0,
             ei_di_enabled: 0,
-            vu0_idle: 0,
+            vu0_busy: VU0_RUNS,
             no_stop_pc: 1,
             _pad: [0; 6],
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
@@ -3618,8 +3637,8 @@ fn emit_inline_insn(
             });
 
             // Fast inline SSE2 path for QMFC2/QMTC2/CFC2/CTC2 and hot VU0 macro
-            // vector ops when VU0 is completely idle (zero extern "C" call overhead).
-            if can_inline_cop2_sse2(w.0) {
+            // ops while VU0 does nothing that touches them (zero extern "C" call overhead).
+            if let Some(unless) = cop2_inline_unless(w.0) {
                 let fmt = ((w.0 >> 21) & 0x1F) as u8;
                 if fmt == 0x06 {
                     // Ensure `CTC2` source is loaded before splitting hot/cold paths.
@@ -3628,8 +3647,8 @@ fn emit_inline_insn(
                 let dirty_before = ra.current_dirty_mask();
                 let lbl_helper = a.new_label();
                 let lbl_cop2_done = a.new_label();
-                a.test_mi8(Reg::Rbp, OFF_VU0_IDLE, 1);
-                a.jcc(Cc::E, lbl_helper);
+                a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, unless);
+                a.jcc(Cc::Ne, lbl_helper);
                 emit_cop2_sse2(a, w.0, lbl_helper, ra);
                 let valid_after = ra.valid_mask;
                 a.jmp(lbl_cop2_done);
@@ -5319,34 +5338,51 @@ fn emit_ps2_minmax_key(a: &mut Asm, reg: Reg, tmp: Reg) {
     a.xor_rr32(reg, tmp);
 }
 
-#[inline]
-fn can_inline_cop2_sse2(word: u32) -> bool {
+/// The bits of [`EeBus::vu0_busy`] with which a COP2 instruction needs the helper. Without
+/// them compiled code executes it itself. `None` for the instructions that always need it.
+///
+/// The FMAC instructions differ between the two: the helper's sums are exact and it sets
+/// the U flags, SSE2's sums can be off in the last place. So where each of them runs is
+/// part of the results: compiled code has them unless VU0 divides.
+fn cop2_inline_unless(word: u32) -> Option<u8> {
+    const MOVES: u8 = VU0_RUNS;
+    const FMAC: u8 = VU0_RUNS | VU0_DIVIDES;
     let fmt = ((word >> 21) & 0x1F) as u8;
     let rd = ((word >> 11) & 0x1F) as u8;
     match fmt {
-        0x01 | 0x05 => true, // QMFC2 / QMTC2
-        // CFC2 for VU0 Status (16), MAC (17), I (21), Q (22) when VU0 is idle.
-        0x02 => matches!(rd, 16 | 17 | 21 | 22),
-        // Non-interlocked CTC2 for VU0 Status (16), I (21), Q (22) when VU0 is idle.
-        0x06 => (word & 1) == 0 && matches!(rd, 16 | 21 | 22),
+        0x01 | 0x05 => Some(MOVES), // QMFC2 / QMTC2
+        // CFC2 of the integer registers and I, of MAC and CLIP, of Status, of Q.
+        0x02 => match rd {
+            0..=15 | 21 => Some(MOVES),
+            17 | 18 => Some(VU0_RUNS | VU0_FLAGS_DUE),
+            16 => Some(VU0_RUNS | VU0_FLAGS_DUE | VU0_DIVIDES),
+            22 => Some(VU0_RUNS | VU0_DIVIDES),
+            _ => None,
+        },
+        // Non-interlocked CTC2 of I, Status and Q.
+        0x06 if (word & 1) == 0 => match rd {
+            21 => Some(MOVES),
+            16 => Some(VU0_RUNS | VU0_FLAGS_DUE | VU0_DIVIDES),
+            22 => Some(VU0_RUNS | VU0_DIVIDES),
+            _ => None,
+        },
         0x10..=0x1F => {
             let func = (word & 0x3F) as u8;
             match func {
-                // FMAC ops (`VADD*`, `VSUB*`, `VMUL*`, `VMADD*`, `VMSUB*`, `VOPMSUB`)
-                // and exact PS2 sign-magnitude `VMAX*`/`VMIN*`.
-                0x00..=0x2F => true,
-                0x3C..=0x3F => {
-                    let op2 = (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2);
-                    // Accumulator FMAC ops + flag-free `VITOF*`/`VFTOI*`/`VABS`/`VNOP`/`VMOVE`/`VMR32`/`VWAITQ`.
-                    matches!(
-                        op2,
-                        0x00..=0x1E | 0x20..=0x2A | 0x2C..=0x31 | 0x3B
-                    )
-                }
-                _ => false,
+                0x10..=0x17 | 0x1D | 0x1F | 0x2B | 0x2F => Some(MOVES), // VMAX*, VMINI*
+                0x00..=0x2F => Some(FMAC),
+                0x3C..=0x3F => match (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2) {
+                    // VITOF*, VFTOI*, VABS, VNOP, VMOVE, VMR32
+                    0x10..=0x17 | 0x1D | 0x2F..=0x31 => Some(MOVES),
+                    0x1F => Some(VU0_RUNS | VU0_FLAGS_DUE), // VCLIP
+                    0x3B => Some(VU0_RUNS | VU0_DIVIDES),   // VWAITQ
+                    0x00..=0x2A | 0x2C..=0x2E => Some(FMAC),
+                    _ => None,
+                },
+                _ => None,
             }
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -5464,7 +5500,7 @@ fn emit_cop2_ps2_minmax(a: &mut Asm, is_min: bool) {
 /// Emits native x86_64/SSE2 for an inlineable VU0 COP2 macro-mode instruction
 /// directly against `ctx.vu0_vf_ptr`, `ctx.vu0_acc_ptr`, `ctx.vu0_q_ptr`,
 /// `ctx.vu0_i_ptr`, `ctx.vu0_mac_ptr`, and `ctx.vu0_status_ptr` (called only
-/// when `ctx.vu0_idle != 0`). Any FMAC lane producing `exp == 0xFF` jumps to
+/// when `ctx.vu0_busy` has none of the bits that [`cop2_inline_unless`] names). Any FMAC lane producing `exp == 0xFF` jumps to
 /// `lbl_helper` before writing state.
 fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc) {
     let fmt = ((word >> 21) & 0x1F) as u8;
@@ -5481,10 +5517,19 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
         return;
     }
     if fmt == 0x02 {
-        // CFC2 rt, rd (rd in {16=Status, 17=MAC, 21=I, 22=Q}) when VU0 is idle.
         if rt != 0 {
             let dst = ra.dest_reg_or(rt, Reg::Rax);
             match rd {
+                0 => a.xor_rr32(dst, dst),
+                1..=15 => {
+                    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VI_PTR);
+                    a.movzx_rm16(dst, Reg::Rdx, rd as i32 * 2);
+                }
+                18 => {
+                    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_CLIP_PTR);
+                    a.mov_rm32(dst, Reg::Rdx, 0);
+                    a.and_ri32(dst, 0x00FF_FFFF);
+                }
                 16 => {
                     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_STATUS_PTR);
                     a.movzx_rm16(dst, Reg::Rdx, 0);
@@ -5509,7 +5554,7 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
         return;
     }
     if fmt == 0x06 {
-        // Non-interlocked CTC2 rt, rd (rd in {16=Status, 21=I, 22=Q}) when VU0 is idle.
+        // Non-interlocked CTC2 rt, rd (rd in {16=Status, 21=I, 22=Q})
         match rd {
             16 => {
                 // Sticky bits 11..6 (0x0FC0) are writable; current flags 5..0 are read-only.
@@ -5587,6 +5632,10 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
 
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
 
+    if func >= 0x3C && ((word & 3) | (((word >> 6) & 0x1F) << 2)) == 0x1F {
+        emit_cop2_clip(a, fs, ft);
+        return;
+    }
     if func < 0x3C {
         if func == 0x2E {
             // VOPMSUB: fd.xyz = acc.xyz - fs.yzx * ft.zxy
@@ -5967,6 +6016,44 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
     }
 }
 
+/// Emits `VCLIP`: compares `|x|`, `|y|` and `|z|` of `fs` with `|w|` of `ft` as integers,
+/// which orders PS2 numbers of every exponent. Exponent 0 is zero. `Rdx` points to `vf`.
+fn emit_cop2_clip(a: &mut Asm, fs: usize, ft: usize) {
+    let (v, w, over, mask, zero) = (Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3, Xmm::Xmm4);
+    a.movups_xm(v, Reg::Rdx, (fs as i32) * 16);
+    a.movups_xm(w, Reg::Rdx, (ft as i32) * 16);
+    a.shufps_xxi(w, w, 0xFF);
+    a.movups_xm(mask, Reg::Rbp, OFF_ABS_MASK);
+    a.movaps_xx(over, v);
+    a.andps_xx(over, mask);
+    a.andps_xx(w, mask);
+    a.pcmpgtd_xx(over, w);
+    a.movups_xm(mask, Reg::Rbp, OFF_EXP_MASK);
+    a.andps_xx(mask, v);
+    a.pxor_xx(zero, zero);
+    a.pcmpeqd_xx(zero, mask);
+    a.andnps_xx(zero, over);
+    // `zero` has the lanes that are over. Split them by sign, and pair them up.
+    a.psrad_xi(v, 31);
+    a.movaps_xx(w, v);
+    a.andnps_xx(w, zero);
+    a.andps_xx(v, zero);
+    a.movaps_xx(over, w);
+    a.punpckldq_xx(w, v);
+    a.punpckhdq_xx(over, v);
+    a.movmskps_rx(Reg::Rax, w);
+    a.movmskps_rx(Reg::Rcx, over);
+    a.and_ri32(Reg::Rcx, 3);
+    a.shl_ri32(Reg::Rcx, 4);
+    a.or_rr32(Reg::Rax, Reg::Rcx);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_CLIP_PTR);
+    a.mov_rm32(Reg::Rcx, Reg::Rdx, 0);
+    a.shl_ri32(Reg::Rcx, 6);
+    a.or_rr32(Reg::Rax, Reg::Rcx);
+    a.and_ri32(Reg::Rax, 0x00FF_FFFF);
+    a.mov_mr32(Reg::Rdx, 0, Reg::Rax);
+}
+
 /// Zero-exit COP2 (VU0 macro mode) helper invoked directly from compiled EE blocks.
 ///
 /// Return codes:
@@ -5987,6 +6074,8 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
 
+    // Only `CFC2` and `CTC2` reach other parts than VU0.
+    let control = matches!((raw_word >> 21) & 0x1F, 0x02 | 0x06);
     let before = bus.jit_signal_state();
     ctx.stall_delta = 0;
     let rt_idx = Word(raw_word).rt();
@@ -5997,8 +6086,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     if adv > 0 {
         ctx.stall_delta = adv;
         if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= ctx.limit {
-            ctx.set_vu0_pointers(bus);
-            ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
+            ctx.vu0_busy = bus.vu0_busy();
             return 2;
         }
     }
@@ -6030,9 +6118,13 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         | Cop2Outcome::Branch { .. }
         | Cop2Outcome::UnknownControlReg { .. } => 1,
     };
-    ctx.set_vu0_pointers(bus);
-    ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
-    ctx.follow_machine(bus, before, cur_now);
+    if control {
+        ctx.vu0_busy = bus.vu0_busy();
+        ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
+        ctx.follow_machine(bus, before, cur_now);
+    } else {
+        ctx.follow_vu0(bus, before.1);
+    }
     status
 }
 
@@ -6042,10 +6134,9 @@ unsafe extern "C" fn jit_lqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
     let ctx = unsafe { &mut *ctx_ptr };
     // SAFETY: `ctx.bus_ptr` points to `B` for `run_slice`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
-    let before = bus.jit_signal_state();
+    let before = bus.jit_signal_state().1;
     bus.lqc2(ft as u8, ctx.tmp_qword, now);
-    ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
-    ctx.follow_machine(bus, before, now);
+    ctx.follow_vu0(bus, before);
 }
 
 /// Zero-exit `SQC2` helper fetching a 128-bit quadword from VU0 into `ctx.tmp_qword`.
@@ -6054,13 +6145,9 @@ unsafe extern "C" fn jit_sqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
     let ctx = unsafe { &mut *ctx_ptr };
     // SAFETY: `ctx.bus_ptr` points to `B` for `run_slice`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
-    let before = bus.jit_signal_state();
+    let before = bus.jit_signal_state().1;
     ctx.tmp_qword = bus.sqc2(ft as u8, now);
-    ctx.follow_machine(bus, before, now);
-    // The store that follows uses the pointer, so a change waits for the next entry.
-    if ctx.scratchpad_ptr != scratchpad::direct_ptr(bus) {
-        ctx.limit = now;
-    }
+    ctx.follow_vu0(bus, before);
 }
 
 /// Zero-exit `MFC0` / `MFPS` / `MFPC` helper with exact live `Count`/`Random`/`Perf` sync.
@@ -6738,8 +6825,8 @@ fn emit_read_from_base(
             a.movdqu_xm_sib(Xmm::Xmm0, base, Reg::Rax, 0, 0);
             let lbl_helper = a.new_label();
             let lbl_lqc2_done = a.new_label();
-            a.test_mi8(Reg::Rbp, OFF_VU0_IDLE, 1);
-            a.jcc(Cc::E, lbl_helper);
+            a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, VU0_RUNS);
+            a.jcc(Cc::Ne, lbl_helper);
             if rt != 0 {
                 a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
                 a.movdqu_mx(Reg::Rdx, (rt as i32) * 16, Xmm::Xmm0);
@@ -6898,8 +6985,8 @@ fn emit_write_to_base(
         op::SQC2 => {
             let lbl_helper = a.new_label();
             let lbl_sqc2_write = a.new_label();
-            a.test_mi8(Reg::Rbp, OFF_VU0_IDLE, 1);
-            a.jcc(Cc::E, lbl_helper);
+            a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, VU0_RUNS);
+            a.jcc(Cc::Ne, lbl_helper);
             a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
             a.movdqu_xm(Xmm::Xmm0, Reg::Rdx, (rt as i32) * 16);
             a.jmp(lbl_sqc2_write);
@@ -7676,7 +7763,7 @@ const fn invert_cc(cc: Cc) -> Cc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ps2_types::bus::{Cost, Device};
+    use ps2_types::bus::{Cost, Device, Vu0Regs};
     use ps2_types::cop2::Cop2Outcome;
 
     struct TestBus {
@@ -8131,6 +8218,9 @@ mod tests {
         i_reg: u32,
         mac: u16,
         status: u16,
+        vi: [u16; 16],
+        clip: u32,
+        busy: u8,
         helper_calls: usize,
         /// The machine's deadline, and the one that the next COP2 instruction sets.
         deadline: Cycle,
@@ -8156,6 +8246,9 @@ mod tests {
                 i_reg: 0xBF80_0000, // -1.0
                 mac: 0,
                 status: 0,
+                vi: [0; 16],
+                clip: 0,
+                busy: 0,
                 helper_calls: 0,
                 deadline: Cycle::MAX,
                 cop2_deadline: None,
@@ -8264,18 +8357,20 @@ mod tests {
         fn jit_signal_state(&self) -> (u8, Cycle) {
             (0, self.deadline)
         }
-        fn fast_vu0_ptrs_mut(
-            &mut self,
-        ) -> Option<(&mut [[u32; 4]; 32], &mut [u32; 4], &mut u32, &mut u32, &mut u16, &mut u16)>
-        {
-            Some((
-                &mut self.vf,
-                &mut self.acc,
-                &mut self.q,
-                &mut self.i_reg,
-                &mut self.mac,
-                &mut self.status,
-            ))
+        fn vu0_regs_mut(&mut self) -> Option<Vu0Regs<'_>> {
+            Some(Vu0Regs {
+                vf: &mut self.vf,
+                vi: &mut self.vi,
+                acc: &mut self.acc,
+                q: &mut self.q,
+                i: &mut self.i_reg,
+                mac: &mut self.mac,
+                status: &mut self.status,
+                clip: &mut self.clip,
+            })
+        }
+        fn vu0_busy(&self) -> u8 {
+            self.busy
         }
     }
 
@@ -9304,6 +9399,103 @@ mod tests {
                 assert!(cycles < 40 || i.gpr[5].lo_u64() >= 1, "the interrupt was taken");
             }
         }
+    }
+
+    #[test]
+    fn cop2_runs_in_compiled_code_as_far_as_vu0_allows() {
+        let cop2 = |fields: u32| (0x12 << 26) | fields;
+        let program = [
+            // Only a microprogram can change what these use: CFC2 of vi0 and vi12, VMAXi.
+            cop2(0x02 << 21 | 1 << 16),
+            cop2(0x02 << 21 | 2 << 16 | 12 << 11 | 1),
+            cop2(1 << 25 | 0xF << 21 | 1 << 11 | 6 << 6 | 0x1D),
+            // Flags: CFC2 of CLIP and MAC, VCLIP.
+            cop2(0x02 << 21 | 3 << 16 | 18 << 11),
+            cop2(0x02 << 21 | 4 << 16 | 17 << 11),
+            cop2(1 << 25 | 0xE << 21 | 2 << 16 | 1 << 11 | 7 << 6 | 0x3F),
+            // Q: CFC2 of it, VWAITQ.
+            cop2(0x02 << 21 | 6 << 16 | 22 << 11),
+            cop2(1 << 25 | 0x0E << 6 | 0x3F),
+            // Both: CFC2 and CTC2 of Status. The FMAC: VMUL, VMULq, VADDAq, VSUB.
+            cop2(0x02 << 21 | 5 << 16 | 16 << 11),
+            cop2(0x06 << 21 | 6 << 16 | 16 << 11),
+            cop2(1 << 25 | 0xF << 21 | 2 << 16 | 1 << 11 | 5 << 6 | 0x2A),
+            cop2(1 << 25 | 0xF << 21 | 1 << 11 | 7 << 6 | 0x1C),
+            cop2(1 << 25 | 0xF << 21 | 1 << 11 | 8 << 6 | 0x3C),
+            cop2(1 << 25 | 0xF << 21 | 2 << 16 | 1 << 11 | 5 << 6 | 0x2C),
+            0x1000_FFFF,
+            0,
+        ];
+        for (busy, helper_calls) in [
+            (0, 0),
+            (VU0_DIVIDES, 8),
+            (VU0_FLAGS_DUE, 5),
+            (VU0_DIVIDES | VU0_FLAGS_DUE, 11),
+            (VU0_RUNS, 14),
+        ] {
+            let mut bus = Vu0MockBus::new();
+            bus.busy = busy;
+            bus.vi[12] = 0xFEDC;
+            bus.clip = 0xFF12_3456;
+            bus.mac = 0x8421;
+            bus.write_words(0x1000, &program);
+            let mut ee = Ee::new();
+            ee.cop0.status = status::CU2;
+            ee.pc = 0x8000_1000;
+            ee.next_pc = 0x8000_1004;
+            for r in &mut ee.gpr[1..5] {
+                *r = Reg128::from_u128(u128::MAX);
+            }
+            let mut jit = EeJit::new().expect("EeJit initializes");
+            jit.run_slice(&mut ee, 60, u32::MAX, u32::MAX, &mut bus, |_, _| 60);
+            assert_eq!(bus.helper_calls, helper_calls, "busy {busy}");
+            if busy == 0 {
+                let got: Vec<u64> = (1..5).map(|i| ee.gpr[i].lo_u64()).collect();
+                assert_eq!(got, [0, 0xFEDC, 0x0012_3456, 0x8421]);
+                assert_eq!(ee.gpr[2].as_u128() >> 64, u128::from(u64::MAX));
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_vclip_is_the_interpreters() {
+        let values = [
+            0,
+            0x8000_0000,
+            1,
+            0x807F_FFFF,
+            0x0080_0000,
+            0x3F80_0000,
+            0xBF80_0000,
+            0x3F80_0001,
+            0xBF80_0001,
+            0x7F7F_FFFF,
+            0x7F80_0000,
+            0xFF80_0000,
+            0x7FFF_FFFF,
+            0xFFFF_FFFF,
+        ];
+        let mut bus = Vu0MockBus::new();
+        // VCLIPw.xyz vf1, vf2, and a loop.
+        let clip = 0x12 << 26 | 1 << 25 | 0xE << 21 | 2 << 16 | 1 << 11 | 7 << 6 | 0x3F;
+        bus.write_words(0x1000, &[clip, 0x1000_FFFF, 0]);
+        let mut ee = Ee::new();
+        ee.cop0.status = status::CU2;
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        let mut expected = 0;
+        for (i, &x) in values.iter().enumerate() {
+            for (j, &w) in values.iter().enumerate() {
+                bus.vf[1] = [x, values[(i + j) % 14], values[(i + 5 * j + 3) % 14], !0];
+                bus.vf[2] = [!0, !0, !0, w];
+                (ee.pc, ee.next_pc) = (0x8000_1000, 0x8000_1004);
+                ee.in_delay_slot = false;
+                let end = ee.at + 400;
+                jit.run_slice(&mut ee, end, u32::MAX, u32::MAX, &mut bus, |_, _| end);
+                expected = (expected << 6 | ps2_vu::float::clip_flags(bus.vf[1], w)) & 0xFF_FFFF;
+                assert_eq!(bus.clip, expected, "{:08X?} against {w:08X}", bus.vf[1]);
+            }
+        }
+        assert_eq!(bus.helper_calls, 0);
     }
 
     #[test]

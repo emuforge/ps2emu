@@ -3318,6 +3318,31 @@ impl EeBus for BusView<'_> {
         }
     }
 
+    #[inline]
+    fn vu0_regs_mut(&mut self) -> Option<ps2_types::bus::Vu0Regs<'_>> {
+        let vu0 = &mut self.vus.vu0;
+        Some(ps2_types::bus::Vu0Regs {
+            vf: &mut vu0.vf,
+            vi: &mut vu0.vi,
+            acc: &mut vu0.acc,
+            q: &mut vu0.q,
+            i: &mut vu0.i,
+            mac: &mut vu0.mac_flags,
+            status: &mut vu0.status_flags,
+            clip: &mut vu0.clip_flags,
+        })
+    }
+
+    #[inline]
+    fn vu0_busy(&self) -> u8 {
+        use ps2_types::bus::{VU0_DIVIDES, VU0_FLAGS_DUE, VU0_RUNS};
+        let vu0 = &self.vus.vu0;
+        if vu0.running || vu0.efu.busy {
+            return VU0_RUNS;
+        }
+        (u8::from(vu0.fdiv.busy) * VU0_DIVIDES) | (u8::from(vu0.fmac.is_active()) * VU0_FLAGS_DUE)
+    }
+
     fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle) {
         if self.vus.vu0.running || self.vus.vu0.fdiv.busy || self.vus.vu0.efu.busy {
             self.catch_up_vu0_on_access(now);
