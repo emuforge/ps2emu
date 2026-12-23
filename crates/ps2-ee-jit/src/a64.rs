@@ -3077,6 +3077,24 @@ impl Asm {
     pub fn fcvt_d_s(&mut self, vd: VReg, vn: VReg) {
         self.emit_fp_1src(0, 0x05, vd, vn);
     }
+
+    /// `ADDV Sd, Vn.4S` (horizontal unsigned sum across 4x32-bit lanes into `Sd`).
+    #[inline]
+    pub fn v_addv_4s(&mut self, vd: VReg, vn: VReg) {
+        self.emit32(0x4EB1_B800 | (vn.enc() << 5) | vd.enc());
+    }
+
+    /// `MRS Xt, FPCR` (read floating-point control register).
+    #[inline]
+    pub fn mrs_fpcr(&mut self, rd: Reg) {
+        self.emit32(0xD53B_4400 | rd.enc());
+    }
+
+    /// `MSR FPCR, Xt` (write floating-point control register).
+    #[inline]
+    pub fn msr_fpcr(&mut self, rn: Reg) {
+        self.emit32(0xD51B_4400 | rn.enc());
+    }
 }
 
 #[cfg(test)]
@@ -3637,5 +3655,23 @@ mod tests {
         a.clear();
         a.mov_imm32(Reg::X1, 0x1234_5678); // MOVZ + MOVK = 2 insns
         assert_eq!(a.len(), 8);
+    }
+
+    #[test]
+    fn encodes_fpcr_and_neon_addv_4s() {
+        let mut a = Asm::new();
+        a.mrs_fpcr(Reg::X0);
+        a.msr_fpcr(Reg::X1);
+        a.v_addv_4s(VReg::V2, VReg::V3);
+        a.v_addv_4s(VReg::V0, VReg::V7);
+        assert_eq!(
+            words(&mut a),
+            [
+                0xD53B_4400, // mrs x0, fpcr
+                0xD51B_4401, // msr fpcr, x1
+                0x4EB1_B862, // addv s2, v3.4s
+                0x4EB1_B8E0, // addv s0, v7.4s
+            ]
+        );
     }
 }

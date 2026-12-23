@@ -112,8 +112,29 @@ impl Default for DispatchEntry {
 }
 
 /// Shared control state pinned in `X19` while running compiled AArch64 code.
-#[repr(C)]
+#[repr(C, align(16))]
 struct JitContext {
+    /// Precomputed 4-lane bitmasks indexed by VU0 `dest` (`0..=15`; bit 3=x..bit 0=w).
+    lane_masks: [[u32; 4]; 16],
+    /// Bitwise `0x7FFF_FFFF` x 4 (clear sign bit / `VABS`).
+    abs_mask: [u32; 4],
+    /// Bitwise `0x7F80_0000` x 4 (IEEE/PS2 exponent mask).
+    exp_mask: [u32; 4],
+    /// Maximum safe `|result|` (`0x7F7F_FFFE`, `< FLT_MAX`) for inline NEON FMAC.
+    ovf_guard_max: [u32; 4],
+    /// PS2 MAC lane weights `[8, 4, 2, 1]` (x=bit3, y=bit2, z=bit1, w=bit0) for `ADDV.4S`.
+    mac_bit_weights: [u32; 4],
+    itof4_scale: [u32; 4],
+    itof12_scale: [u32; 4],
+    itof15_scale: [u32; 4],
+    ftoi4_scale: [u32; 4],
+    ftoi12_scale: [u32; 4],
+    ftoi15_scale: [u32; 4],
+    ftoi0_limit: [u32; 4],
+    ftoi4_limit: [u32; 4],
+    ftoi12_limit: [u32; 4],
+    ftoi15_limit: [u32; 4],
+    tmp_qword: [u32; 4],
     gpr_ptr: *mut Reg128,
     ram_ptr: *mut u8,
     scratchpad_ptr: *mut u8,
@@ -126,6 +147,11 @@ struct JitContext {
     cop0_ptr: *mut Cop0,
     caches_ptr: *mut Caches,
     vu0_vf_ptr: *mut [u32; 4],
+    vu0_acc_ptr: *mut [u32; 4],
+    vu0_q_ptr: *mut u32,
+    vu0_i_ptr: *mut u32,
+    vu0_mac_ptr: *mut u16,
+    vu0_status_ptr: *mut u16,
     cop2_helper: *const u8,
     lqc2_helper: *const u8,
     sqc2_helper: *const u8,
@@ -134,7 +160,6 @@ struct JitContext {
     mfc0_helper: *const u8,
     mmi_helper: *const u8,
     cache_helper: *const u8,
-    tmp_qword: [u32; 4],
     cycles: u64,
     synced_cycles: u64,
     limit: u64,
@@ -170,10 +195,27 @@ struct JitContext {
     vu0_idle: u8,
     no_stop_pc: u8,
     _pad: [u8; 6],
+    /// Precomputed `(cur_status | (cur_status << 6))` indexed by `mac_flags` (`0..256`).
+    mac_to_status_lut: [u16; 256],
     /// 4 KiB physical RAM page bitmap marking pages that hold compiled blocks.
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
 }
 
+const OFF_LANE_MASKS: u32 = offset_of!(JitContext, lane_masks) as u32;
+const OFF_ABS_MASK: u32 = offset_of!(JitContext, abs_mask) as u32;
+const OFF_EXP_MASK: u32 = offset_of!(JitContext, exp_mask) as u32;
+const OFF_OVF_GUARD_MAX: u32 = offset_of!(JitContext, ovf_guard_max) as u32;
+const OFF_MAC_BIT_WEIGHTS: u32 = offset_of!(JitContext, mac_bit_weights) as u32;
+const OFF_ITOF4_SCALE: u32 = offset_of!(JitContext, itof4_scale) as u32;
+const OFF_ITOF12_SCALE: u32 = offset_of!(JitContext, itof12_scale) as u32;
+const OFF_ITOF15_SCALE: u32 = offset_of!(JitContext, itof15_scale) as u32;
+const OFF_FTOI4_SCALE: u32 = offset_of!(JitContext, ftoi4_scale) as u32;
+const OFF_FTOI12_SCALE: u32 = offset_of!(JitContext, ftoi12_scale) as u32;
+const OFF_FTOI15_SCALE: u32 = offset_of!(JitContext, ftoi15_scale) as u32;
+const OFF_FTOI0_LIMIT: u32 = offset_of!(JitContext, ftoi0_limit) as u32;
+const OFF_FTOI4_LIMIT: u32 = offset_of!(JitContext, ftoi4_limit) as u32;
+const OFF_FTOI12_LIMIT: u32 = offset_of!(JitContext, ftoi12_limit) as u32;
+const OFF_FTOI15_LIMIT: u32 = offset_of!(JitContext, ftoi15_limit) as u32;
 const OFF_GPR_PTR: u32 = offset_of!(JitContext, gpr_ptr) as u32;
 const OFF_RAM_PTR: u32 = offset_of!(JitContext, ram_ptr) as u32;
 const OFF_SCRATCHPAD_PTR: u32 = offset_of!(JitContext, scratchpad_ptr) as u32;
@@ -184,6 +226,11 @@ const OFF_FPU_F_PTR: u32 = offset_of!(JitContext, fpu_f_ptr) as u32;
 const OFF_COP1_HELPER: u32 = offset_of!(JitContext, cop1_helper) as u32;
 const OFF_COP0_PTR: u32 = offset_of!(JitContext, cop0_ptr) as u32;
 const OFF_VU0_VF_PTR: u32 = offset_of!(JitContext, vu0_vf_ptr) as u32;
+const OFF_VU0_ACC_PTR: u32 = offset_of!(JitContext, vu0_acc_ptr) as u32;
+const OFF_VU0_Q_PTR: u32 = offset_of!(JitContext, vu0_q_ptr) as u32;
+const OFF_VU0_I_PTR: u32 = offset_of!(JitContext, vu0_i_ptr) as u32;
+const OFF_VU0_MAC_PTR: u32 = offset_of!(JitContext, vu0_mac_ptr) as u32;
+const OFF_VU0_STATUS_PTR: u32 = offset_of!(JitContext, vu0_status_ptr) as u32;
 const OFF_COP2_HELPER: u32 = offset_of!(JitContext, cop2_helper) as u32;
 const OFF_LQC2_HELPER: u32 = offset_of!(JitContext, lqc2_helper) as u32;
 const OFF_SQC2_HELPER: u32 = offset_of!(JitContext, sqc2_helper) as u32;
@@ -220,6 +267,7 @@ const OFF_EI_DI_ENABLED: u32 = offset_of!(JitContext, ei_di_enabled) as u32;
 const OFF_VU0_IDLE: u32 = offset_of!(JitContext, vu0_idle) as u32;
 const OFF_EXACT_LIMIT: u32 = offset_of!(JitContext, exact_limit) as u32;
 const OFF_NO_STOP_PC: u32 = offset_of!(JitContext, no_stop_pc) as u32;
+const OFF_MAC_TO_STATUS_LUT: u32 = offset_of!(JitContext, mac_to_status_lut) as u32;
 const OFF_CODE_PAGE_BITMAP: u16 = offset_of!(JitContext, code_page_bitmap) as u16;
 
 const OFF_COP0_INDEX: u32 = offset_of!(Cop0, index) as u32;
@@ -460,7 +508,9 @@ impl EeRegAlloc {
                     _ => {}
                 },
                 op::COP2 => {
-                    has_gpr_helper = true;
+                    if !can_inline_cop2_neon(w.0) {
+                        has_gpr_helper = true;
+                    }
                     match w.rs() {
                         0x01 | 0x05 => excluded[rt] = true,
                         0x02 => writes[rt] += 1,
@@ -795,6 +845,22 @@ impl EeJit {
         let dispatch = vec![DispatchEntry::default(); DISPATCH_LEN];
         let code_word_bitmap = vec![0u64; CODE_WORD_BITMAP_WORDS];
         let mut ctx = Box::new(JitContext {
+            lane_masks: build_vu_lane_masks(),
+            abs_mask: [0x7FFF_FFFF; 4],
+            exp_mask: [0x7F80_0000; 4],
+            ovf_guard_max: [0x7F7F_FFFE; 4],
+            mac_bit_weights: [8, 4, 2, 1],
+            itof4_scale: [f32::to_bits(1.0 / 16.0); 4],
+            itof12_scale: [f32::to_bits(1.0 / 4096.0); 4],
+            itof15_scale: [f32::to_bits(1.0 / 32768.0); 4],
+            ftoi4_scale: [f32::to_bits(16.0); 4],
+            ftoi12_scale: [f32::to_bits(4096.0); 4],
+            ftoi15_scale: [f32::to_bits(32768.0); 4],
+            ftoi0_limit: [0x4EFF_FFFF; 4],
+            ftoi4_limit: [0x4CFF_FFFF; 4],
+            ftoi12_limit: [0x48FF_FFFF; 4],
+            ftoi15_limit: [0x477F_FFFF; 4],
+            tmp_qword: [0; 4],
             gpr_ptr: core::ptr::null_mut(),
             ram_ptr: core::ptr::null_mut(),
             scratchpad_ptr: core::ptr::null_mut(),
@@ -807,6 +873,11 @@ impl EeJit {
             cop0_ptr: core::ptr::null_mut(),
             caches_ptr: core::ptr::null_mut(),
             vu0_vf_ptr: core::ptr::null_mut(),
+            vu0_acc_ptr: core::ptr::null_mut(),
+            vu0_q_ptr: core::ptr::null_mut(),
+            vu0_i_ptr: core::ptr::null_mut(),
+            vu0_mac_ptr: core::ptr::null_mut(),
+            vu0_status_ptr: core::ptr::null_mut(),
             cop2_helper: core::ptr::null(),
             lqc2_helper: core::ptr::null(),
             sqc2_helper: core::ptr::null(),
@@ -815,7 +886,6 @@ impl EeJit {
             mfc0_helper: jit_mfc0_helper as *const () as *const u8,
             mmi_helper: jit_mmi_helper as *const () as *const u8,
             cache_helper: jit_cache_helper as *const () as *const u8,
-            tmp_qword: [0; 4],
             cycles: 0,
             synced_cycles: 0,
             limit: 0,
@@ -851,6 +921,7 @@ impl EeJit {
             vu0_idle: 0,
             no_stop_pc: 1,
             _pad: [0; 6],
+            mac_to_status_lut: build_mac_to_status_lut(),
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
         });
         ctx.dispatch_ptr = dispatch.as_ptr();
@@ -1186,11 +1257,34 @@ impl EeJit {
                     core::ptr::null_mut()
                 }
             };
-            let (vu0_vf_ptr, vu0_idle) = if let Some((vf, _, _, _, _, _)) = bus.fast_vu0_ptrs_mut()
-            {
-                (vf.as_mut_ptr(), 1u8)
+            let (
+                vu0_vf_ptr,
+                vu0_acc_ptr,
+                vu0_q_ptr,
+                vu0_i_ptr,
+                vu0_mac_ptr,
+                vu0_status_ptr,
+                vu0_idle,
+            ) = if let Some((vf, acc, q, i, mac, status)) = bus.fast_vu0_ptrs_mut() {
+                (
+                    vf.as_mut_ptr(),
+                    acc as *mut [u32; 4],
+                    q as *mut u32,
+                    i as *mut u32,
+                    mac as *mut u16,
+                    status as *mut u16,
+                    1u8,
+                )
             } else {
-                (core::ptr::null_mut(), 0u8)
+                (
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    0u8,
+                )
             };
             let ram_ptr = {
                 let Some(ram) = bus.fast_ram_mut() else {
@@ -1221,6 +1315,11 @@ impl EeJit {
                 ctx.cop0_ptr = (&mut ee.cop0) as *mut Cop0;
                 ctx.caches_ptr = (&mut ee.caches) as *mut Caches;
                 ctx.vu0_vf_ptr = vu0_vf_ptr;
+                ctx.vu0_acc_ptr = vu0_acc_ptr;
+                ctx.vu0_q_ptr = vu0_q_ptr;
+                ctx.vu0_i_ptr = vu0_i_ptr;
+                ctx.vu0_mac_ptr = vu0_mac_ptr;
+                ctx.vu0_status_ptr = vu0_status_ptr;
                 ctx.cycles = start_cycles;
                 ctx.synced_cycles = start_cycles;
                 ctx.limit = jit_limit;
@@ -1281,7 +1380,19 @@ impl EeJit {
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 }
                 EXIT_UNCOMPILED => {
-                    self.stats.exit_uncompiled += 1;
+                    let slot = ((ee.pc >> 2) & DISPATCH_MASK) as usize;
+                    let entry = self.dispatch[slot];
+                    if entry.pc == ee.pc && entry.code == self.exit_interp_trampoline {
+                        self.stats.exit_interp_step += 1;
+                        if ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
+                            ee.step(bus);
+                            self.stats.interp_steps += 1;
+                            self.flush_dma_dirty_pages(bus);
+                        }
+                        limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                    } else {
+                        self.stats.exit_uncompiled += 1;
+                    }
                 }
                 EXIT_NEAR_LIMIT => {
                     self.stats.exit_near_limit += 1;
@@ -1451,6 +1562,7 @@ impl EeJit {
         // Scan up to the first branch/jump (+ delay slot) or non-inlineable instruction.
         let mut count = 0usize;
         let mut ends_with_branch = false;
+        let mut stopped_at_non_inline = false;
         while count < max_words {
             let w = Word(words[count]);
             if is_branch_or_jump(w) {
@@ -1461,6 +1573,7 @@ impl EeJit {
                 break;
             }
             if !can_inline_non_branch(w) {
+                stopped_at_non_inline = true;
                 break;
             }
             count += 1;
@@ -1568,12 +1681,17 @@ impl EeJit {
         } else {
             ra.emit_flush_mask(&mut self.asm, ra.current_dirty_mask());
             self.asm.add_imm64(REG_CYC, REG_CYC, block_len as u16);
-            emit_chain_dispatch_const(
-                &mut self.asm,
-                start_pc.wrapping_add(block_len * 4),
-                no_stop_pc,
-                &mut pending_links,
-            );
+            let fallthrough_pc = start_pc.wrapping_add(block_len * 4);
+            if stopped_at_non_inline {
+                emit_exit_const(&mut self.asm, fallthrough_pc, EXIT_INTERP_STEP);
+            } else {
+                emit_chain_dispatch_const(
+                    &mut self.asm,
+                    fallthrough_pc,
+                    no_stop_pc,
+                    &mut pending_links,
+                );
+            }
         }
 
         // Emit cold memory translation stubs.
@@ -1694,19 +1812,25 @@ fn translate_fetch_ram(cop0: &Cop0, pc: u32) -> Option<u32> {
     (phys < RAM_LEN as u32).then_some(phys)
 }
 
+/// Hardware AArch64 `FPCR` for PS2 VU0 macro-mode NEON math:
+/// `DN` (bit 25) | `FZ` (bit 24, flush input and output denormals) | `RTZ` (bits 23..22 = 11).
+const VU_FPCR_HI16: u16 = 0x03C0;
+
 fn emit_trampolines(
     code: &mut CodeMemory,
     asm: &mut Asm,
 ) -> Result<(EnterFn, *const u8, *const u8), String> {
-    // 1. Exit trampoline: save X22 -> ctx.cycles, restore X19..X30, ret.
+    // 1. Exit trampoline: save X22 -> ctx.cycles, restore host FPCR & X19..X30, ret.
     asm.clear();
     asm.str64_imm(REG_CYC, REG_CTX, OFF_CYCLES);
+    asm.ldr64_imm(SCR0, Reg::SP, 96);
+    asm.msr_fpcr(SCR0);
     asm.ldp64_imm(Reg::X19, Reg::X20, Reg::SP, 16);
     asm.ldp64_imm(Reg::X21, Reg::X22, Reg::SP, 32);
     asm.ldp64_imm(Reg::X23, Reg::X24, Reg::SP, 48);
     asm.ldp64_imm(Reg::X25, Reg::X26, Reg::SP, 64);
     asm.ldp64_imm(Reg::X27, Reg::X28, Reg::SP, 80);
-    asm.ldp64_post(Reg::FP, Reg::LR, Reg::SP, 96);
+    asm.ldp64_post(Reg::FP, Reg::LR, Reg::SP, 112);
     asm.ret();
     code.align(16);
     let exit_ptr = code.push(asm.finish()).ok_or("failed to allocate exit trampoline")?;
@@ -1725,15 +1849,20 @@ fn emit_trampolines(
     let exit_interp_ptr =
         code.push(asm.finish()).ok_or("failed to allocate exit_interp trampoline")?;
 
-    // 3. Entry trampoline: X0 = ctx, X1 = block_ptr.
+    // 3. Entry trampoline: X0 = ctx, X1 = block_ptr (112B 16B-aligned AAPCS64 frame;
+    //    [SP, #96] stores saved host FPCR while compiled blocks run under VU_FPCR).
     asm.clear();
-    asm.stp64_pre(Reg::FP, Reg::LR, Reg::SP, -96);
+    asm.stp64_pre(Reg::FP, Reg::LR, Reg::SP, -112);
     asm.mov_sp(Reg::FP, Reg::SP);
     asm.stp64_imm(Reg::X19, Reg::X20, Reg::SP, 16);
     asm.stp64_imm(Reg::X21, Reg::X22, Reg::SP, 32);
     asm.stp64_imm(Reg::X23, Reg::X24, Reg::SP, 48);
     asm.stp64_imm(Reg::X25, Reg::X26, Reg::SP, 64);
     asm.stp64_imm(Reg::X27, Reg::X28, Reg::SP, 80);
+    asm.mrs_fpcr(SCR4);
+    asm.str64_imm(SCR4, Reg::SP, 96);
+    asm.movz64(SCR4, VU_FPCR_HI16, 16);
+    asm.msr_fpcr(SCR4);
     asm.mov_reg64(REG_CTX, Reg::X0);
     asm.ldr64_imm(REG_GPR, REG_CTX, OFF_GPR_PTR);
     asm.ldr64_imm(REG_RAM, REG_CTX, OFF_RAM_PTR);
@@ -1747,6 +1876,19 @@ fn emit_trampolines(
     // SAFETY: `enter_ptr` points to the AAPCS64 entry trampoline in W^X executable memory.
     let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
     Ok((enter_fn, exit_ptr, exit_interp_ptr))
+}
+
+/// Calls a cold Rust helper (`ctx[helper_off]`) with host `FPCR` restored across
+/// the `BLR`, then switches back to `VU_FPCR`. Preserves `X0` (return value) and
+/// all callee-saved registers (`X19..=X28`).
+#[inline]
+fn emit_blr_with_host_fpcr(a: &mut Asm, helper_off: u32) {
+    a.ldr64_imm(Reg::X17, Reg::SP, 96);
+    a.msr_fpcr(Reg::X17);
+    a.ldr64_imm(SCR_TMP, REG_CTX, helper_off);
+    a.blr(SCR_TMP);
+    a.movz64(Reg::X17, VU_FPCR_HI16, 16);
+    a.msr_fpcr(Reg::X17);
 }
 
 #[inline]
@@ -2538,7 +2680,6 @@ fn emit_inline_insn(
                 a.cbz32(SCR0, slow_guard);
                 guards.cu2_checked = true;
             }
-            ra.flush_and_invalidate_all(a);
             let slow_helper = a.new_label();
             let stall_limit = a.new_label();
             slow_stubs.push(SlowStub {
@@ -2565,21 +2706,58 @@ fn emit_inline_insn(
                 stall_limit_exit: true,
                 dirty_mask: 0,
             });
-            a.mov_reg64(Reg::X0, REG_CTX);
-            a.mov_imm32(Reg::X1, w.0);
-            if cycles_before > 0 {
-                a.add_imm64(Reg::X2, REG_CYC, cycles_before as u16);
+
+            // Fast inline 128-bit NEON path for QMFC2/QMTC2/CFC2/CTC2 and hot VU0
+            // macro-mode vector ops when VU0 is completely idle (zero C-call overhead).
+            if can_inline_cop2_neon(w.0) {
+                let fmt = ((w.0 >> 21) & 0x1F) as u8;
+                if fmt == 0x06 {
+                    // Ensure `CTC2` source is loaded before splitting hot/cold paths.
+                    let _ = ra.ensure_loaded(a, rt);
+                }
+                let dirty_before = ra.current_dirty_mask();
+                let lbl_helper = a.new_label();
+                let lbl_cop2_done = a.new_label();
+                a.ldrb_imm(SCR0, REG_CTX, OFF_VU0_IDLE);
+                a.cbz32(SCR0, lbl_helper);
+                emit_cop2_neon(a, w.0, lbl_helper, ra);
+                let valid_after = ra.valid_mask;
+                a.b(lbl_cop2_done);
+
+                a.bind(lbl_helper);
+                ra.emit_flush_mask(a, dirty_before);
+                a.mov_reg64(Reg::X0, REG_CTX);
+                a.mov_imm32(Reg::X1, w.0);
+                if cycles_before > 0 {
+                    a.add_imm64(Reg::X2, REG_CYC, cycles_before as u16);
+                } else {
+                    a.mov_reg64(Reg::X2, REG_CYC);
+                }
+                emit_blr_with_host_fpcr(a, OFF_COP2_HELPER);
+                a.cmp_imm32(Reg::X0, 1);
+                a.b_cond(Cond::Eq, slow_helper);
+                a.b_cond(Cond::Hi, stall_limit);
+                a.ldr64_imm(SCR1, REG_CTX, OFF_STALL_DELTA);
+                a.add_reg64(REG_CYC, REG_CYC, SCR1);
+                ra.emit_reload_mask(a, valid_after);
+                a.bind(lbl_cop2_done);
             } else {
-                a.mov_reg64(Reg::X2, REG_CYC);
+                ra.flush_and_invalidate_all(a);
+                a.mov_reg64(Reg::X0, REG_CTX);
+                a.mov_imm32(Reg::X1, w.0);
+                if cycles_before > 0 {
+                    a.add_imm64(Reg::X2, REG_CYC, cycles_before as u16);
+                } else {
+                    a.mov_reg64(Reg::X2, REG_CYC);
+                }
+                emit_blr_with_host_fpcr(a, OFF_COP2_HELPER);
+                a.cmp_imm32(Reg::X0, 1);
+                a.b_cond(Cond::Eq, slow_helper);
+                a.b_cond(Cond::Hi, stall_limit);
+                // Status 0: fold any VU0 interlock stall delta into REG_CYC.
+                a.ldr64_imm(SCR1, REG_CTX, OFF_STALL_DELTA);
+                a.add_reg64(REG_CYC, REG_CYC, SCR1);
             }
-            a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP2_HELPER);
-            a.blr(SCR_TMP);
-            a.cmp_imm32(Reg::X0, 1);
-            a.b_cond(Cond::Eq, slow_helper);
-            a.b_cond(Cond::Hi, stall_limit);
-            // Status 0: fold any VU0 interlock stall delta into REG_CYC.
-            a.ldr64_imm(SCR1, REG_CTX, OFF_STALL_DELTA);
-            a.add_reg64(REG_CYC, REG_CYC, SCR1);
         }
         op::LB
         | op::LBU
@@ -3478,6 +3656,681 @@ fn emit_cop1(
 }
 
 // =============================================================================
+// Inline 128-bit NEON VU0 COP2 Macro-Mode Emission
+// =============================================================================
+
+fn build_vu_lane_masks() -> [[u32; 4]; 16] {
+    let mut masks = [[0u32; 4]; 16];
+    for (m, slot) in masks.iter_mut().enumerate() {
+        for (lane, word) in slot.iter_mut().enumerate() {
+            *word = if ((m >> (3 - lane)) & 1) != 0 { u32::MAX } else { 0 };
+        }
+    }
+    masks
+}
+
+fn build_mac_to_status_lut() -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    for (mac, slot) in lut.iter_mut().enumerate() {
+        let z = u16::from((mac & 0x0F) != 0);
+        let s = u16::from((mac & 0xF0) != 0);
+        let cur = z | (s << 1);
+        *slot = cur | (cur << 6);
+    }
+    lut
+}
+
+#[inline]
+fn can_inline_cop2_neon(word: u32) -> bool {
+    let fmt = ((word >> 21) & 0x1F) as u8;
+    let rd = ((word >> 11) & 0x1F) as u8;
+    match fmt {
+        0x01 | 0x05 => true, // QMFC2 / QMTC2
+        // CFC2 for VU0 Status (16), MAC (17), I (21), Q (22) when VU0 is idle.
+        0x02 => matches!(rd, 16 | 17 | 21 | 22),
+        // Non-interlocked CTC2 for VU0 Status (16), I (21), Q (22) when VU0 is idle.
+        0x06 => (word & 1) == 0 && matches!(rd, 16 | 21 | 22),
+        0x10..=0x1F => {
+            let func = (word & 0x3F) as u8;
+            match func {
+                // FMAC ops (`VADD*`, `VSUB*`, `VMUL*`, `VMADD*`, `VMSUB*`, `VOPMSUB`)
+                // and exact PS2 sign-magnitude `VMAX*`/`VMIN*`.
+                0x00..=0x2F => true,
+                0x3C..=0x3F => {
+                    let op2 = (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2);
+                    // Accumulator FMAC ops + flag-free `VITOF*`/`VFTOI*`/`VABS`/`VNOP`/`VMOVE`/`VMR32`/`VWAITQ`.
+                    matches!(op2, 0x00..=0x1E | 0x20..=0x2A | 0x2C..=0x31 | 0x3B)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn emit_tst_mask32(a: &mut Asm, reg: Reg, mask: u32, tmp: Reg) {
+    if !a.try_tst_imm32(reg, mask) {
+        a.movz32(tmp, mask as u16, 0);
+        a.tst_reg32(reg, tmp);
+    }
+}
+
+#[inline]
+fn emit_and_mask32(a: &mut Asm, reg: Reg, mask: u32, tmp: Reg) {
+    if !a.try_and_imm32(reg, reg, mask) {
+        a.movz32(tmp, mask as u16, 0);
+        a.and_reg32(reg, reg, tmp);
+    }
+}
+
+/// Guards a 128-bit NEON FMAC result `val` against IEEE overflow/Inf/NaN or PS2
+/// finite `exp == 0xFF` (`|val| > 0x7F7F_FFFE`) in any active lane of `dest`
+/// (jumping to `lbl_helper` BEFORE writing `vf`/`acc`), then updates
+/// `vu0.mac_flags` (`Z`, `S`, `O=0`) and `vu0.status_flags`.
+/// Preserves `val` and `SCR5` (`vu0_vf_ptr`); uses caller-saved `V3..=V6` only.
+fn emit_vu0_guard_and_flags(a: &mut Asm, val: VReg, dest: u8, lbl_helper: Label) {
+    let d = u32::from(dest & 0x0F);
+    if d == 0 {
+        a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_MAC_PTR);
+        a.strh_imm(Reg::Xzr, SCR2, 0);
+        a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_STATUS_PTR);
+        a.ldrh_imm(SCR0, SCR2, 0);
+        let _ = a.try_and_imm32(SCR0, SCR0, !0x000Fu32);
+        a.strh_imm(SCR0, SCR2, 0);
+        return;
+    }
+
+    // 1. Guard: if ANY active lane has `|val| > 0x7F7F_FFFE` (NEON RTZ overflow
+    //    clamp, Inf, NaN, or PS2 finite `exp == 0xFF`), bail to exact `jit_cop2_helper`.
+    a.ldr_q_imm(VReg::V6, REG_CTX, OFF_ABS_MASK);
+    a.v_and(VReg::V3, val, VReg::V6);
+    a.ldr_q_imm(VReg::V4, REG_CTX, OFF_OVF_GUARD_MAX);
+    a.v_cmgt(VecSize::S4, VReg::V5, VReg::V3, VReg::V4);
+    a.ldr_q_imm(VReg::V4, REG_CTX, OFF_MAC_BIT_WEIGHTS);
+    a.v_and(VReg::V5, VReg::V5, VReg::V4);
+    a.v_addv_4s(VReg::V5, VReg::V5);
+    a.fmov_s_to_w(SCR0, VReg::V5);
+    if d == 0x0F {
+        a.cbnz32(SCR0, lbl_helper);
+    } else {
+        emit_tst_mask32(a, SCR0, d, SCR1);
+        a.b_cond(Cond::Ne, lbl_helper);
+    }
+
+    // 2. Zero (`Z`, bits 3..0 in PS2 x..w order): exp == 0 (exact PS2 zero + FTZ).
+    a.ldr_q_imm(VReg::V6, REG_CTX, OFF_EXP_MASK);
+    a.v_and(VReg::V3, VReg::V3, VReg::V6);
+    a.v_movi_zero(VReg::V5);
+    a.v_cmeq(VecSize::S4, VReg::V5, VReg::V3, VReg::V5);
+    a.v_and(VReg::V5, VReg::V5, VReg::V4);
+    a.v_addv_4s(VReg::V5, VReg::V5);
+    a.fmov_s_to_w(SCR0, VReg::V5);
+    if d != 0x0F {
+        emit_and_mask32(a, SCR0, d, SCR2);
+    }
+
+    // 3. Sign (`S`, bits 7..4 in PS2 x..w order): bit 31 set.
+    a.v_sshr_imm(VecSize::S4, VReg::V5, val, 31);
+    a.v_and(VReg::V5, VReg::V5, VReg::V4);
+    a.v_addv_4s(VReg::V5, VReg::V5);
+    a.fmov_s_to_w(SCR1, VReg::V5);
+    if d != 0x0F {
+        emit_and_mask32(a, SCR1, d, SCR2);
+    }
+
+    // 4. Store `mac_flags = Z | (S << 4)` and update `status_flags` via LUT.
+    a.lsl_imm32(SCR1, SCR1, 4);
+    a.orr_reg32(SCR0, SCR0, SCR1);
+    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_MAC_PTR);
+    a.strh_imm(SCR0, SCR2, 0);
+    a.add_shifted64(SCR2, REG_CTX, SCR0, Shift::Lsl, 1);
+    a.ldrh_imm(SCR2, SCR2, OFF_MAC_TO_STATUS_LUT);
+    a.ldr64_imm(SCR1, REG_CTX, OFF_VU0_STATUS_PTR);
+    a.ldrh_imm(SCR0, SCR1, 0);
+    let _ = a.try_and_imm32(SCR0, SCR0, !0x000Fu32);
+    a.orr_reg32(SCR0, SCR0, SCR2);
+    a.strh_imm(SCR0, SCR1, 0);
+}
+
+/// Exact PS2 sign-magnitude vector `VMAX`/`VMIN` on `V0` and `V1` -> `V0`
+/// (flushes denormals to signed zero; ties pick `V0`). Uses `V0..=V7` only.
+fn emit_cop2_ps2_minmax(a: &mut Asm, is_min: bool) {
+    a.v_movi_zero(VReg::V6);
+    a.ldr_q_imm(VReg::V7, REG_CTX, OFF_EXP_MASK);
+    a.ldr_q_imm(VReg::V5, REG_CTX, OFF_ABS_MASK);
+
+    // Flush input denormals in V0 to signed zero (preserve bit 31).
+    a.v_and(VReg::V2, VReg::V0, VReg::V7);
+    a.v_cmeq(VecSize::S4, VReg::V2, VReg::V2, VReg::V6);
+    a.v_and(VReg::V2, VReg::V2, VReg::V5);
+    a.v_bic(VReg::V0, VReg::V0, VReg::V2);
+
+    // Flush input denormals in V1 to signed zero (preserve bit 31).
+    a.v_and(VReg::V2, VReg::V1, VReg::V7);
+    a.v_cmeq(VecSize::S4, VReg::V2, VReg::V2, VReg::V6);
+    a.v_and(VReg::V2, VReg::V2, VReg::V5);
+    a.v_bic(VReg::V1, VReg::V1, VReg::V2);
+
+    // Sign-magnitude -> signed 2's-complement ordering keys (`-0 == +0 == 0`).
+    a.v_sshr_imm(VecSize::S4, VReg::V4, VReg::V0, 31);
+    a.v_and(VReg::V2, VReg::V0, VReg::V5);
+    a.v_eor(VReg::V2, VReg::V2, VReg::V4);
+    a.v_sub(VecSize::S4, VReg::V2, VReg::V2, VReg::V4);
+
+    a.v_sshr_imm(VecSize::S4, VReg::V4, VReg::V1, 31);
+    a.v_and(VReg::V3, VReg::V1, VReg::V5);
+    a.v_eor(VReg::V3, VReg::V3, VReg::V4);
+    a.v_sub(VecSize::S4, VReg::V3, VReg::V3, VReg::V4);
+
+    // Ties pick V0 (`fs`): select V1 only on strict inequality.
+    if is_min {
+        a.v_cmgt(VecSize::S4, VReg::V2, VReg::V2, VReg::V3);
+        a.v_bsl(VReg::V2, VReg::V1, VReg::V0);
+        a.v_mov(VReg::V0, VReg::V2);
+    } else {
+        a.v_cmgt(VecSize::S4, VReg::V3, VReg::V3, VReg::V2);
+        a.v_bsl(VReg::V3, VReg::V1, VReg::V0);
+        a.v_mov(VReg::V0, VReg::V3);
+    }
+}
+
+/// Emits native AArch64 + 128-bit NEON for an inlineable VU0 COP2 macro-mode
+/// instruction directly against `ctx.vu0_*_ptr` (called only when `vu0_idle != 0`).
+/// Uses caller-saved `V0..=V7` only; never touches `V8..=V15` or `X18`.
+fn emit_cop2_neon(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc) {
+    let fmt = ((word >> 21) & 0x1F) as u8;
+    let rt = ((word >> 16) & 0x1F) as usize;
+    let rd = ((word >> 11) & 0x1F) as usize;
+
+    if fmt == 0x01 {
+        // QMFC2 rt, rd: gpr[rt] = vu0.vf[rd]
+        if rt != 0 {
+            a.ldr64_imm(SCR5, REG_CTX, OFF_VU0_VF_PTR);
+            a.ldr_q_imm(VReg::V0, SCR5, (rd as u32) * 16);
+            a.str_q_imm(VReg::V0, REG_GPR, gpr_lo(rt));
+        }
+        return;
+    }
+    if fmt == 0x02 {
+        // CFC2 rt, rd (rd in {16=Status, 17=MAC, 21=I, 22=Q}) when VU0 is idle.
+        if rt != 0 {
+            let dst = ra.dest_reg_or(rt, SCR0);
+            match rd {
+                16 => {
+                    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_STATUS_PTR);
+                    a.ldrh_imm(dst, SCR2, 0);
+                    let _ = a.try_and_imm32(dst, dst, 0x0FFF);
+                }
+                17 => {
+                    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_MAC_PTR);
+                    a.ldrh_imm(dst, SCR2, 0);
+                }
+                21 => {
+                    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_I_PTR);
+                    a.ldrsw_imm(dst, SCR2, 0);
+                }
+                22 => {
+                    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_Q_PTR);
+                    a.ldrsw_imm(dst, SCR2, 0);
+                }
+                _ => unreachable!("non-inlineable CFC2 rd"),
+            }
+            ra.commit_dest(a, rt, dst);
+        }
+        return;
+    }
+    if fmt == 0x06 {
+        // Non-interlocked CTC2 rt, rd (rd in {16=Status, 21=I, 22=Q}) when VU0 is idle.
+        match rd {
+            16 => {
+                // Sticky bits 11..6 (0x0FC0) are writable; current flags 5..0 are read-only.
+                ra.load_into_r32(a, SCR0, rt);
+                let _ = a.try_and_imm32(SCR0, SCR0, 0x0FC0);
+                a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_STATUS_PTR);
+                a.ldrh_imm(SCR1, SCR2, 0);
+                let _ = a.try_and_imm32(SCR1, SCR1, 0x003F);
+                a.orr_reg32(SCR1, SCR1, SCR0);
+                a.strh_imm(SCR1, SCR2, 0);
+            }
+            21 => {
+                let v = ra.load_src64(a, rt, SCR0);
+                a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_I_PTR);
+                a.str32_imm(v, SCR2, 0);
+            }
+            22 => {
+                let v = ra.load_src64(a, rt, SCR0);
+                a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_Q_PTR);
+                a.str32_imm(v, SCR2, 0);
+            }
+            _ => unreachable!("non-inlineable CTC2 rd"),
+        }
+        return;
+    }
+    if fmt == 0x05 {
+        // QMTC2 rt, rd: vu0.vf[rd] = gpr[rt]
+        if rd != 0 {
+            a.ldr_q_imm(VReg::V0, REG_GPR, gpr_lo(rt));
+            a.ldr64_imm(SCR5, REG_CTX, OFF_VU0_VF_PTR);
+            a.str_q_imm(VReg::V0, SCR5, (rd as u32) * 16);
+        }
+        return;
+    }
+
+    let dest = ((word >> 21) & 0x0F) as u8;
+    let ft = rt;
+    let fs = rd;
+    let fd = ((word >> 6) & 0x1F) as usize;
+    let func = (word & 0x3F) as u8;
+
+    let store_masked = |a: &mut Asm, base: Reg, disp: u32, mask: u8, val: VReg| {
+        if mask == 0 {
+            return;
+        }
+        if mask == 0x0F {
+            a.str_q_imm(val, base, disp);
+        } else {
+            a.ldr_q_imm(VReg::V4, REG_CTX, OFF_LANE_MASKS + u32::from(mask) * 16);
+            a.ldr_q_imm(VReg::V5, base, disp);
+            a.v_bsl(VReg::V4, val, VReg::V5);
+            a.str_q_imm(VReg::V4, base, disp);
+        }
+    };
+    let load_rhs_bc = |a: &mut Asm, base: Reg, reg_idx: usize, bc: u8| {
+        a.ldr_q_imm(VReg::V1, base, (reg_idx as u32) * 16);
+        a.v_dup_elem(VecSize::S4, VReg::V1, VReg::V1, bc & 3);
+    };
+    let load_rhs_scalar = |a: &mut Asm, ptr_off: u32| {
+        a.ldr64_imm(SCR2, REG_CTX, ptr_off);
+        a.ldr_s_imm(VReg::V1, SCR2, 0);
+        a.v_dup_elem(VecSize::S4, VReg::V1, VReg::V1, 0);
+    };
+
+    a.ldr64_imm(SCR5, REG_CTX, OFF_VU0_VF_PTR);
+
+    if func < 0x3C {
+        if func == 0x2E {
+            // VOPMSUB: fd.xyz = acc.xyz - fs.yzx * ft.zxy
+            a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
+            a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+            a.v_ext(VReg::V2, VReg::V0, VReg::V0, 4);
+            a.v_ins_elem(VecSize::S4, VReg::V2, 2, VReg::V0, 0);
+            a.v_ext(VReg::V3, VReg::V1, VReg::V1, 8);
+            a.v_ins_elem(VecSize::S4, VReg::V3, 1, VReg::V1, 0);
+            a.v_ins_elem(VecSize::S4, VReg::V3, 2, VReg::V1, 1);
+            a.v_fmul_4s(VReg::V0, VReg::V2, VReg::V3);
+            a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+            a.ldr_q_imm(VReg::V1, SCR2, 0);
+            a.v_fsub_4s(VReg::V0, VReg::V1, VReg::V0);
+            emit_vu0_guard_and_flags(a, VReg::V0, 0x0E, lbl_helper);
+            if fd != 0 {
+                store_masked(a, SCR5, (fd as u32) * 16, 0x0E, VReg::V0);
+            }
+            return;
+        }
+        if matches!(func, 0x10..=0x17 | 0x1D | 0x1F | 0x2B | 0x2F) {
+            if fd == 0 || dest == 0 {
+                return;
+            }
+            a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
+            let is_min = match func {
+                0x10..=0x13 => {
+                    load_rhs_bc(a, SCR5, ft, func & 3);
+                    false
+                }
+                0x14..=0x17 => {
+                    load_rhs_bc(a, SCR5, ft, func & 3);
+                    true
+                }
+                0x1D => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    false
+                }
+                0x1F => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    true
+                }
+                0x2B => {
+                    a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                    false
+                }
+                0x2F => {
+                    a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                    true
+                }
+                _ => unreachable!(),
+            };
+            emit_cop2_ps2_minmax(a, is_min);
+            store_masked(a, SCR5, (fd as u32) * 16, dest, VReg::V0);
+            return;
+        }
+        if dest == 0 {
+            emit_vu0_guard_and_flags(a, VReg::V0, 0, lbl_helper);
+            return;
+        }
+        a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
+        match func {
+            0x00..=0x03 => {
+                load_rhs_bc(a, SCR5, ft, func & 3);
+                a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            0x04..=0x07 => {
+                load_rhs_bc(a, SCR5, ft, func & 3);
+                a.v_fsub_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            0x08..=0x0B => {
+                // Unfused FMUL elem + FADD (matches PS2 intermediate RTZ rounding).
+                a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                a.v_fmul_elem_4s(VReg::V0, VReg::V0, VReg::V1, func & 3);
+                a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                a.ldr_q_imm(VReg::V2, SCR2, 0);
+                a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V2);
+            }
+            0x0C..=0x0F => {
+                a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                a.v_fmul_elem_4s(VReg::V0, VReg::V0, VReg::V1, func & 3);
+                a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                a.ldr_q_imm(VReg::V2, SCR2, 0);
+                a.v_fsub_4s(VReg::V0, VReg::V2, VReg::V0);
+            }
+            0x18..=0x1B => {
+                a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                a.v_fmul_elem_4s(VReg::V0, VReg::V0, VReg::V1, func & 3);
+            }
+            0x1C => {
+                load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            0x1E => {
+                load_rhs_scalar(a, OFF_VU0_I_PTR);
+                a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            0x20 => {
+                load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            0x21 => {
+                load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                a.ldr_q_imm(VReg::V2, SCR2, 0);
+                a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V2);
+            }
+            0x22 => {
+                load_rhs_scalar(a, OFF_VU0_I_PTR);
+                a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            0x23 => {
+                load_rhs_scalar(a, OFF_VU0_I_PTR);
+                a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                a.ldr_q_imm(VReg::V2, SCR2, 0);
+                a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V2);
+            }
+            0x24 => {
+                load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                a.v_fsub_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            0x25 => {
+                load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                a.ldr_q_imm(VReg::V2, SCR2, 0);
+                a.v_fsub_4s(VReg::V0, VReg::V2, VReg::V0);
+            }
+            0x26 => {
+                load_rhs_scalar(a, OFF_VU0_I_PTR);
+                a.v_fsub_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            0x27 => {
+                load_rhs_scalar(a, OFF_VU0_I_PTR);
+                a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                a.ldr_q_imm(VReg::V2, SCR2, 0);
+                a.v_fsub_4s(VReg::V0, VReg::V2, VReg::V0);
+            }
+            0x28 => {
+                a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            0x29 => {
+                a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                a.ldr_q_imm(VReg::V2, SCR2, 0);
+                a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V2);
+            }
+            0x2A => {
+                a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            0x2C => {
+                a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                a.v_fsub_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            0x2D => {
+                a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                a.ldr_q_imm(VReg::V2, SCR2, 0);
+                a.v_fsub_4s(VReg::V0, VReg::V2, VReg::V0);
+            }
+            _ => unreachable!(),
+        }
+        emit_vu0_guard_and_flags(a, VReg::V0, dest, lbl_helper);
+        if fd != 0 {
+            store_masked(a, SCR5, (fd as u32) * 16, dest, VReg::V0);
+        }
+        return;
+    }
+
+    // Special2 (`func >= 0x3C`).
+    let op2 = (func & 3) | ((fd as u8) << 2);
+    match op2 {
+        0x2F | 0x3B => {} // VNOP / VWAITQ (idle VU0 guarantees !running && !fdiv.busy)
+        0x2E => {
+            // VOPMULA: acc.xyz = fs.yzx * ft.zxy
+            a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
+            a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+            a.v_ext(VReg::V2, VReg::V0, VReg::V0, 4);
+            a.v_ins_elem(VecSize::S4, VReg::V2, 2, VReg::V0, 0);
+            a.v_ext(VReg::V3, VReg::V1, VReg::V1, 8);
+            a.v_ins_elem(VecSize::S4, VReg::V3, 1, VReg::V1, 0);
+            a.v_ins_elem(VecSize::S4, VReg::V3, 2, VReg::V1, 1);
+            a.v_fmul_4s(VReg::V0, VReg::V2, VReg::V3);
+            emit_vu0_guard_and_flags(a, VReg::V0, 0x0E, lbl_helper);
+            a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+            store_masked(a, SCR2, 0, 0x0E, VReg::V0);
+        }
+        0x10..=0x13 => {
+            if ft == 0 || dest == 0 {
+                return;
+            }
+            a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
+            a.v_scvtf_4s(VReg::V0, VReg::V0);
+            let scale_off = match op2 {
+                0x11 => Some(OFF_ITOF4_SCALE),
+                0x12 => Some(OFF_ITOF12_SCALE),
+                0x13 => Some(OFF_ITOF15_SCALE),
+                _ => None,
+            };
+            if let Some(off) = scale_off {
+                a.ldr_q_imm(VReg::V1, REG_CTX, off);
+                a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            store_masked(a, SCR5, (ft as u32) * 16, dest, VReg::V0);
+        }
+        0x14..=0x17 => {
+            if ft == 0 || dest == 0 {
+                return;
+            }
+            let (scale_off, limit_off) = match op2 {
+                0x14 => (None, OFF_FTOI0_LIMIT),
+                0x15 => (Some(OFF_FTOI4_SCALE), OFF_FTOI4_LIMIT),
+                0x16 => (Some(OFF_FTOI12_SCALE), OFF_FTOI12_LIMIT),
+                _ => (Some(OFF_FTOI15_SCALE), OFF_FTOI15_LIMIT),
+            };
+            a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
+            a.ldr_q_imm(VReg::V3, REG_CTX, OFF_ABS_MASK);
+            a.v_and(VReg::V2, VReg::V0, VReg::V3);
+            a.ldr_q_imm(VReg::V3, REG_CTX, limit_off);
+            a.v_cmgt(VecSize::S4, VReg::V2, VReg::V2, VReg::V3);
+            a.ldr_q_imm(VReg::V3, REG_CTX, OFF_MAC_BIT_WEIGHTS);
+            a.v_and(VReg::V2, VReg::V2, VReg::V3);
+            a.v_addv_4s(VReg::V2, VReg::V2);
+            a.fmov_s_to_w(SCR0, VReg::V2);
+            let d = u32::from(dest & 0x0F);
+            if d == 0x0F {
+                a.cbnz32(SCR0, lbl_helper);
+            } else {
+                emit_tst_mask32(a, SCR0, d, SCR1);
+                a.b_cond(Cond::Ne, lbl_helper);
+            }
+            if let Some(off) = scale_off {
+                a.ldr_q_imm(VReg::V1, REG_CTX, off);
+                a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            a.v_fcvtzs_4s(VReg::V0, VReg::V0);
+            store_masked(a, SCR5, (ft as u32) * 16, dest, VReg::V0);
+        }
+        0x1D | 0x30 | 0x31 => {
+            if ft == 0 || dest == 0 {
+                return;
+            }
+            a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
+            match op2 {
+                0x1D => {
+                    // VABS: pure bitwise sign-bit clear (preserves denormals).
+                    a.ldr_q_imm(VReg::V1, REG_CTX, OFF_ABS_MASK);
+                    a.v_and(VReg::V0, VReg::V0, VReg::V1);
+                }
+                0x30 => {}                                        // VMOVE
+                0x31 => a.v_ext(VReg::V0, VReg::V0, VReg::V0, 4), // VMR32 ([y, z, w, x])
+                _ => unreachable!(),
+            }
+            store_masked(a, SCR5, (ft as u32) * 16, dest, VReg::V0);
+        }
+        _ => {
+            if dest == 0 {
+                emit_vu0_guard_and_flags(a, VReg::V0, 0, lbl_helper);
+                return;
+            }
+            a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
+            match op2 {
+                0x00..=0x03 => {
+                    load_rhs_bc(a, SCR5, ft, op2 & 3);
+                    a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V1);
+                }
+                0x04..=0x07 => {
+                    load_rhs_bc(a, SCR5, ft, op2 & 3);
+                    a.v_fsub_4s(VReg::V0, VReg::V0, VReg::V1);
+                }
+                0x08..=0x0B => {
+                    a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                    a.v_fmul_elem_4s(VReg::V0, VReg::V0, VReg::V1, op2 & 3);
+                    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                    a.ldr_q_imm(VReg::V2, SCR2, 0);
+                    a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V2);
+                }
+                0x0C..=0x0F => {
+                    a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                    a.v_fmul_elem_4s(VReg::V0, VReg::V0, VReg::V1, op2 & 3);
+                    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                    a.ldr_q_imm(VReg::V2, SCR2, 0);
+                    a.v_fsub_4s(VReg::V0, VReg::V2, VReg::V0);
+                }
+                0x18..=0x1B => {
+                    a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                    a.v_fmul_elem_4s(VReg::V0, VReg::V0, VReg::V1, op2 & 3);
+                }
+                0x1C => {
+                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                    a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                }
+                0x1E => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                }
+                0x20 => {
+                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                    a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V1);
+                }
+                0x21 => {
+                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                    a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                    a.ldr_q_imm(VReg::V2, SCR2, 0);
+                    a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V2);
+                }
+                0x22 => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V1);
+                }
+                0x23 => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                    a.ldr_q_imm(VReg::V2, SCR2, 0);
+                    a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V2);
+                }
+                0x24 => {
+                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                    a.v_fsub_4s(VReg::V0, VReg::V0, VReg::V1);
+                }
+                0x25 => {
+                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
+                    a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                    a.ldr_q_imm(VReg::V2, SCR2, 0);
+                    a.v_fsub_4s(VReg::V0, VReg::V2, VReg::V0);
+                }
+                0x26 => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    a.v_fsub_4s(VReg::V0, VReg::V0, VReg::V1);
+                }
+                0x27 => {
+                    load_rhs_scalar(a, OFF_VU0_I_PTR);
+                    a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                    a.ldr_q_imm(VReg::V2, SCR2, 0);
+                    a.v_fsub_4s(VReg::V0, VReg::V2, VReg::V0);
+                }
+                0x28 => {
+                    a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                    a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V1);
+                }
+                0x29 => {
+                    a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                    a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                    a.ldr_q_imm(VReg::V2, SCR2, 0);
+                    a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V2);
+                }
+                0x2A => {
+                    a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                    a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                }
+                0x2C => {
+                    a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                    a.v_fsub_4s(VReg::V0, VReg::V0, VReg::V1);
+                }
+                0x2D => {
+                    a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
+                    a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
+                    a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+                    a.ldr_q_imm(VReg::V2, SCR2, 0);
+                    a.v_fsub_4s(VReg::V0, VReg::V2, VReg::V0);
+                }
+                _ => unreachable!(),
+            }
+            emit_vu0_guard_and_flags(a, VReg::V0, dest, lbl_helper);
+            a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
+            store_masked(a, SCR2, 0, dest, VReg::V0);
+        }
+    }
+}
+
+// =============================================================================
 // Fastmem Loads, Stores, 2-Level SMC & Cold Address Dispatch
 // =============================================================================
 
@@ -3744,8 +4597,7 @@ fn emit_read_from_base(
             } else {
                 a.mov_reg64(Reg::X2, REG_CYC);
             }
-            a.ldr64_imm(SCR_TMP, REG_CTX, OFF_LQC2_HELPER);
-            a.blr(SCR_TMP);
+            emit_blr_with_host_fpcr(a, OFF_LQC2_HELPER);
             a.bind(lbl_done);
         }
         _ => unreachable!(),
@@ -3885,8 +4737,7 @@ fn emit_write_to_base(
             } else {
                 a.mov_reg64(Reg::X2, REG_CYC);
             }
-            a.ldr64_imm(SCR_TMP, REG_CTX, OFF_SQC2_HELPER);
-            a.blr(SCR_TMP);
+            emit_blr_with_host_fpcr(a, OFF_SQC2_HELPER);
             a.ldr32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
             a.ldr_q_imm(VReg::V0, REG_CTX, OFF_TMP_QWORD);
             a.bind(lbl_write);
@@ -4198,12 +5049,10 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
         } else {
             a.mov_reg64(Reg::X3, REG_CYC);
         }
-        a.ldr64_imm(
-            SCR_TMP,
-            REG_CTX,
+        emit_blr_with_host_fpcr(
+            a,
             if stub.is_store { OFF_IO_STORE_HELPER } else { OFF_IO_LOAD_HELPER },
         );
-        a.blr(SCR_TMP);
         let lbl_io_ok = a.new_label();
         a.cbz32(Reg::X0, lbl_io_ok);
         let lbl_io_stall = a.new_label();
@@ -4807,8 +5656,13 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
 
     let sync_vu0 = |ctx: &mut JitContext, bus: &mut B| {
-        if let Some((vf, _, _, _, _, _)) = bus.fast_vu0_ptrs_mut() {
+        if let Some((vf, acc, q, i, mac, status)) = bus.fast_vu0_ptrs_mut() {
             ctx.vu0_vf_ptr = vf.as_mut_ptr();
+            ctx.vu0_acc_ptr = acc as *mut [u32; 4];
+            ctx.vu0_q_ptr = q as *mut u32;
+            ctx.vu0_i_ptr = i as *mut u32;
+            ctx.vu0_mac_ptr = mac as *mut u16;
+            ctx.vu0_status_ptr = status as *mut u16;
             ctx.vu0_idle = 1;
         } else {
             ctx.vu0_idle = 0;
@@ -5725,5 +6579,229 @@ mod tests {
         for lim in [41u64, 42, 43, 44, 75, 260] {
             run_lockstep(&program, 0x0010_0000, lim);
         }
+    }
+
+    struct Vu0TestBus {
+        ram: Vec<u8>,
+        scratchpad: Vec<u8>,
+        vf: [[u32; 4]; 32],
+        acc: [u32; 4],
+        q: u32,
+        i: u32,
+        mac: u16,
+        status: u16,
+        helper_calls: usize,
+    }
+
+    impl Vu0TestBus {
+        fn new() -> Self {
+            let mut vf = [[0u32; 4]; 32];
+            vf[0] = [0, 0, 0, f32::to_bits(1.0)];
+            Self {
+                ram: vec![0u8; RAM_LEN],
+                scratchpad: vec![0u8; SCRATCHPAD_LEN as usize],
+                vf,
+                acc: [0; 4],
+                q: f32::to_bits(1.0),
+                i: 0,
+                mac: 0,
+                status: 0,
+                helper_calls: 0,
+            }
+        }
+
+        fn write_words(&mut self, addr: u32, words: &[u32]) {
+            let mut off = (addr as usize) & (RAM_LEN - 1);
+            for &w in words {
+                self.ram[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                off += 4;
+            }
+        }
+    }
+
+    impl Device for Vu0TestBus {
+        fn read8(&mut self, _: u32, _: Cycle) -> (u8, Cost) {
+            (0, 0)
+        }
+        fn read16(&mut self, _: u32, _: Cycle) -> (u16, Cost) {
+            (0, 0)
+        }
+        fn read32(&mut self, _: u32, _: Cycle) -> (u32, Cost) {
+            (0, 0)
+        }
+        fn read64(&mut self, _: u32, _: Cycle) -> (u64, Cost) {
+            (0, 0)
+        }
+        fn read128(&mut self, _: u32, _: Cycle) -> (u128, Cost) {
+            (0, 0)
+        }
+        fn write8(&mut self, _: u32, _: u8, _: Cycle) -> Cost {
+            0
+        }
+        fn write16(&mut self, _: u32, _: u16, _: Cycle) -> Cost {
+            0
+        }
+        fn write32(&mut self, _: u32, _: u32, _: Cycle) -> Cost {
+            0
+        }
+        fn write64(&mut self, _: u32, _: u64, _: Cycle) -> Cost {
+            0
+        }
+        fn write128(&mut self, _: u32, _: u128, _: Cycle) -> Cost {
+            0
+        }
+    }
+
+    impl EeBus for Vu0TestBus {
+        fn scratchpad(&mut self, _: Cycle) -> &mut [u8] {
+            &mut self.scratchpad
+        }
+        fn exec_cop2(&mut self, _word: u32, _rt: [u32; 4], _now: Cycle) -> Cop2Outcome {
+            self.helper_calls += 1;
+            Cop2Outcome::Completed
+        }
+        fn lqc2(&mut self, ft: u8, value: [u32; 4], _: Cycle) {
+            if ft != 0 {
+                self.vf[usize::from(ft) & 31] = value;
+            }
+        }
+        fn sqc2(&mut self, ft: u8, _: Cycle) -> [u32; 4] {
+            self.vf[usize::from(ft) & 31]
+        }
+        fn fast_ram(&self) -> Option<&[u8]> {
+            Some(&self.ram)
+        }
+        fn fast_ram_mut(&mut self) -> Option<&mut [u8]> {
+            Some(&mut self.ram)
+        }
+        fn fast_vu0_ptrs_mut(&mut self) -> Option<ps2_types::bus::Vu0FastPtrs<'_>> {
+            Some((
+                &mut self.vf,
+                &mut self.acc,
+                &mut self.q,
+                &mut self.i,
+                &mut self.mac,
+                &mut self.status,
+            ))
+        }
+    }
+
+    const fn cop2_s1(dest: u32, ft: u32, fs: u32, fd: u32, func: u32) -> u32 {
+        (0x12 << 26) | ((0x10 | (dest & 0xF)) << 21) | (ft << 16) | (fs << 11) | (fd << 6) | func
+    }
+
+    const fn cop2_s2(dest: u32, ft: u32, fs: u32, op2: u32) -> u32 {
+        let fd = (op2 >> 2) & 0x1F;
+        let func = 0x3C | (op2 & 3);
+        (0x12 << 26) | ((0x10 | (dest & 0xF)) << 21) | (ft << 16) | (fs << 11) | (fd << 6) | func
+    }
+
+    #[test]
+    fn a64_jit_inline_neon_cop2_vmax_vmin_vitof_ftoi_vwaitq_and_mac_status_lut() {
+        let mut bus = Vu0TestBus::new();
+        // vf1 / vf2: denormal, -0 vs +0 tie (must pick fs!), signed comparison, PS2 exp=0xFF.
+        bus.vf[1] = [0x8000_0001, 0x0000_0001, f32::to_bits(-5.0), 0x7FFF_FFFF];
+        bus.vf[2] = [0x0000_0000, 0x8000_0000, f32::to_bits(2.0), 0xFFFF_FFFF];
+        bus.vf[3] = [0, 16, (-4096i32) as u32, i32::MAX as u32];
+        bus.vf[4] = [f32::to_bits(1.0), f32::to_bits(-2.0), f32::to_bits(1.5), 0x8000_0000];
+        bus.vf[5] = [f32::to_bits(-1.0), f32::to_bits(1.0), f32::to_bits(1.5), 0x8000_0000];
+        bus.vf[13] = [0x0000_0001, f32::to_bits(1.5), f32::to_bits(-2.25), f32::to_bits(0.5)];
+        bus.vf[14] = [f32::to_bits(1.0), 0x4D00_0000, f32::to_bits(0.0), f32::to_bits(0.0)];
+
+        let program = [
+            cop2_s1(0x0F, 2, 1, 6, 0x2B),  // VMAX.xyzw vf6, vf1, vf2
+            cop2_s1(0x0F, 2, 1, 7, 0x2F),  // VMINI.xyzw vf7, vf1, vf2
+            cop2_s2(0x0F, 8, 3, 0x10),     // VITOF0.xyzw vf8, vf3
+            cop2_s2(0x0F, 9, 3, 0x11),     // VITOF4.xyzw vf9, vf3
+            cop2_s2(0x0F, 10, 3, 0x12),    // VITOF12.xyzw vf10, vf3
+            cop2_s2(0x0F, 11, 3, 0x13),    // VITOF15.xyzw vf11, vf3
+            cop2_s2(0x0F, 15, 13, 0x14),   // VFTOI0.xyzw vf15, vf13
+            cop2_s2(0x0F, 16, 13, 0x15),   // VFTOI4.xyzw vf16, vf13
+            cop2_s2(0x0F, 17, 13, 0x16),   // VFTOI12.xyzw vf17, vf13
+            cop2_s2(0x0F, 18, 13, 0x17),   // VFTOI15.xyzw vf18, vf13
+            cop2_s2(0x00, 0, 0, 0x3B),     // VWAITQ (idle VU0 no-op)
+            cop2_s1(0x0F, 5, 4, 12, 0x28), // VADD.xyzw vf12, vf4, vf5 (sets MAC/status)
+            cop2_s2(0x0F, 19, 14, 0x15),   // VFTOI4.xyzw vf19, vf14 (overflow -> bails to helper)
+            0x1000_FFFF,                   // beq $0, $0, -1
+            0,                             // nop
+        ];
+        bus.write_words(0x0010_0000, &program);
+
+        let mut ee = Ee::new();
+        ee.pc = 0x0010_0000;
+        ee.next_pc = 0x0010_0004;
+        ee.cop0.status |= status::CU2;
+
+        let mut jit = EeJit::new().expect("AArch64 EeJit initializes");
+        let _ = jit.run_slice(&mut ee, 40, u32::MAX, u32::MAX, &mut bus, |_, _| 40);
+
+        assert_eq!(bus.helper_calls, 1, "only overflowing VFTOI4 should invoke jit_cop2_helper");
+        assert_eq!(bus.vf[6], [0x8000_0000, 0x0000_0000, f32::to_bits(2.0), 0x7FFF_FFFF]);
+        assert_eq!(bus.vf[7], [0x8000_0000, 0x0000_0000, f32::to_bits(-5.0), 0xFFFF_FFFF]);
+        assert_eq!(bus.vf[8], [0, f32::to_bits(16.0), f32::to_bits(-4096.0), 0x4EFF_FFFF]);
+        assert_eq!(bus.vf[9], [0, f32::to_bits(1.0), f32::to_bits(-256.0), 0x4CFF_FFFF]);
+        assert_eq!(bus.vf[10], [0, f32::to_bits(1.0 / 256.0), f32::to_bits(-1.0), 0x48FF_FFFF]);
+        assert_eq!(bus.vf[11], [0, f32::to_bits(1.0 / 2048.0), f32::to_bits(-0.125), 0x477F_FFFF]);
+        assert_eq!(bus.vf[15], [0, 1, (-2i32) as u32, 0]);
+        assert_eq!(bus.vf[16], [0, 24, (-36i32) as u32, 8]);
+        assert_eq!(bus.vf[17], [0, 6144, (-9216i32) as u32, 2048]);
+        assert_eq!(bus.vf[18], [0, 49152, (-73728i32) as u32, 16384]);
+        assert_eq!(bus.vf[12], [0x0000_0000, f32::to_bits(-1.0), f32::to_bits(3.0), 0x8000_0000]);
+        assert_eq!(bus.mac, 0x0059);
+        assert_eq!(bus.status, 0x00C3);
+    }
+
+    #[test]
+    fn a64_jit_inline_neon_cop2_fmac_opmula_opmsub_vmr32_qmfc2_cfc2_ctc2() {
+        let mut bus = Vu0TestBus::new();
+        // Cross product: (1, 2, 3) x (4, 5, 6) = (-3, 6, -3) via VOPMULA + VOPMSUB!
+        bus.vf[1] = [f32::to_bits(1.0), f32::to_bits(2.0), f32::to_bits(3.0), f32::to_bits(4.0)];
+        bus.vf[2] = [f32::to_bits(4.0), f32::to_bits(5.0), f32::to_bits(6.0), f32::to_bits(7.0)];
+        bus.vf[3] =
+            [f32::to_bits(10.0), f32::to_bits(20.0), f32::to_bits(30.0), f32::to_bits(40.0)];
+        bus.status = 0x0003; // cur Z|S read-only
+
+        let program = [
+            cop2_s2(0x0E, 2, 1, 0x2E),       // VOPMULA.xyz ACC, vf1, vf2
+            cop2_s1(0x0E, 1, 2, 4, 0x2E),    // VOPMSUB.xyz vf4, vf2, vf1 -> (-3, 6, -3, 0)
+            cop2_s2(0x0F, 5, 1, 0x31),       // VMR32.xyzw vf5, vf1 -> (2, 3, 4, 1)
+            cop2_s2(0x05, 6, 4, 0x1D),       // VABS.yw vf6, vf4 (non-contiguous mask 0x05!)
+            cop2_s2(0x0F, 2, 1, 0x18),       // VMULA.xyzw ACC, vf1, vf2x -> (4, 8, 12, 16)
+            cop2_s1(0x0A, 1, 3, 7, 0x09),    // VMADDy.xz vf7, vf3, vf1y (non-contiguous mask 0x0A!)
+            r_ins(0x12, 0x01, 8, 4, 0, 0),   // QMFC2 $8, vf4
+            r_ins(0x12, 0x05, 8, 9, 0, 0),   // QMTC2 $8, vf9
+            i_ins(0x0D, 0, 10, 0x0FFF),      // ori   $10, $0, 0x0FFF
+            r_ins(0x12, 0x06, 10, 16, 0, 0), // CTC2  $10, Status (writes sticky 0x0FC0 only)
+            r_ins(0x12, 0x02, 11, 16, 0, 0), // CFC2  $11, Status
+            r_ins(0x12, 0x02, 12, 17, 0, 0), // CFC2  $12, MAC
+            0x1000_FFFF,                     // beq $0, $0, -1
+            0,                               // nop
+        ];
+        bus.write_words(0x0010_0000, &program);
+
+        let mut ee = Ee::new();
+        ee.pc = 0x0010_0000;
+        ee.next_pc = 0x0010_0004;
+        ee.cop0.status |= status::CU2;
+        ee.gpr[11].hi = 0xDEAD_BEEF_CAFE_BABE;
+
+        let mut jit = EeJit::new().expect("AArch64 EeJit initializes");
+        let _ = jit.run_slice(&mut ee, 50, u32::MAX, u32::MAX, &mut bus, |_, _| 50);
+
+        assert_eq!(bus.helper_calls, 0, "all COP2 ops must run purely inline in NEON");
+        assert_eq!(bus.vf[4], [f32::to_bits(-3.0), f32::to_bits(6.0), f32::to_bits(-3.0), 0]);
+        assert_eq!(bus.vf[9], bus.vf[4]);
+        assert_eq!(
+            bus.vf[5],
+            [f32::to_bits(2.0), f32::to_bits(3.0), f32::to_bits(4.0), f32::to_bits(1.0)]
+        );
+        // VABS.yw (dest = 0x05 = y, w): vf6.y = |6.0| = 6.0, vf6.w = |0.0| = 0.0, x/z untouched (0)
+        assert_eq!(bus.vf[6], [0, f32::to_bits(6.0), 0, 0]);
+        // VMADDy.xz (dest = 0x0A = x, z): ACC=(4,8,12,16), vf3*2=(20,40,60,80) -> x=24, z=72, y/w=0
+        assert_eq!(bus.vf[7], [f32::to_bits(24.0), 0, f32::to_bits(72.0), 0]);
+        // CFC2 Status must preserve upper 64 bits of $11 and keep read-only low 6 bits (0 after VMADDy)
+        assert_eq!(ee.gpr[11].hi, 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(ee.gpr[11].lo, 0x0FC0);
+        assert_eq!(ee.gpr[12].lo, 0);
     }
 }
