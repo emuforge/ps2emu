@@ -79,6 +79,22 @@ ps2emu-dev info GAME.elf
 Two builds can be compared with `forge`'s `tools/builds.py` (`compare`, `reload`, `times`, `sweep`)
 using `run`, `verify`, `core` and `reload`.
 
+### Faults in motion
+
+A fault that lasts a single field does not show in stills. `tools/motion.py` runs a build from a savestate
+with buttons pressed, looks at every field, and lists those where part of the picture jumps and does not
+follow from the fields around it, with a sheet of pictures for each:
+
+```text
+tools/motion.py BIN DISC STATE --press 60:left:20 --press 90:square:4 [--frames 260] [--out DIR]
+tools/motion.py --self-test
+```
+
+It takes about half a minute for 260 fields, and needs numpy and Pillow. Use it after a change of timing,
+from a state in play. Hits, flashes and things that pass close to the camera are flagged too, so look at the
+sheets. It does not see a fault of three fields or more, or a thing that jumps and stays there. The sheets
+are pictures of a game and stay outside the repository.
+
 ### External test suites (`$PS2_TESTS`)
 
 Pinned external test suites (`SingleStepTests/r3000`, `ps2autotests`, and custom freestanding ELFs)
