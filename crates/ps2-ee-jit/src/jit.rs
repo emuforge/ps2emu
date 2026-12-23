@@ -30,6 +30,7 @@ const RAM_LEN: usize = 32 * 1024 * 1024;
 use ps2_types::sched::Timed;
 
 use crate::JitStats;
+use crate::scratchpad::{self, IoOrScratchpad};
 use crate::x64::{Asm, Cc, Label, Reg, Xmm};
 
 /// Executable code cache capacity (32 MiB virtual; OS demand-pages only touched pages).
@@ -46,6 +47,10 @@ const STOP_PC_GUARD: u32 = ((MAX_BLOCK_INSNS as u32) + 4) * 4;
 /// virtual, demand-paged; covers 4 MiB of contiguous EE code with zero hash collisions).
 const DISPATCH_LEN: usize = 1 << 20;
 const DISPATCH_MASK: u32 = (DISPATCH_LEN as u32) - 1;
+
+/// Test switch (`leave-every-block` feature): no block chains into another, and none
+/// loops in itself, so every block returns to Rust. The results have to be the same.
+const LEAVE_EVERY_BLOCK: bool = cfg!(feature = "leave-every-block");
 
 /// Number of 4 KiB pages in 32 MiB EE Main RAM (`8,192` pages = `128` x `u64`).
 const RAM_PAGES: usize = RAM_LEN / 4096;
@@ -213,6 +218,17 @@ impl JitContext {
             self.no_stop_pc == 0
                 || self.limit.saturating_add(MAX_BLOCK_INSNS as u64) > self.hard_cap,
         );
+    }
+
+    /// Whether an access at `addr` leaves compiled code because DMA wrote RAM. After an
+    /// access to the scratchpad only a 256 KiB region that also has compiled code counts.
+    fn dma_wrote_ram<B: EeBus>(&self, bus: &B, addr: u32) -> bool {
+        if !bus.has_dirty_ram_pages() {
+            return false;
+        }
+        let dirty = bus.dirty_ram_summary();
+        let code = self.code_page_summary;
+        addr >= SCRATCHPAD_LEN || ((dirty[0] & code[0]) | (dirty[1] & code[1])) != 0
     }
 
     /// Brings `Random`, `Count` and the performance counters up to `now`.
@@ -920,6 +936,8 @@ pub struct EeJit {
     exit_trampoline: *const u8,
     exit_interp_trampoline: *const u8,
     dispatch: Vec<DispatchEntry>,
+    /// The empty table that compiled code looks in with [`LEAVE_EVERY_BLOCK`].
+    _no_chain_dispatch: Vec<DispatchEntry>,
     /// L2 4-byte-word compiled-code bitmap (`16` x `u64` per 4 KiB page) so data
     /// writes sharing a 4 KiB page with code trigger zero false SMC invalidations.
     code_word_bitmap: Vec<u64>,
@@ -1048,7 +1066,13 @@ impl EeJit {
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
             code_page_summary: [0; 2],
         });
-        ctx.dispatch_ptr = dispatch.as_ptr();
+        let no_chain_dispatch = if LEAVE_EVERY_BLOCK {
+            vec![DispatchEntry::default(); DISPATCH_LEN]
+        } else {
+            Vec::new()
+        };
+        ctx.dispatch_ptr =
+            if LEAVE_EVERY_BLOCK { no_chain_dispatch.as_ptr() } else { dispatch.as_ptr() };
         ctx.code_word_bitmap_ptr = code_word_bitmap.as_ptr();
 
         Ok(Self {
@@ -1057,6 +1081,7 @@ impl EeJit {
             exit_trampoline,
             exit_interp_trampoline,
             dispatch,
+            _no_chain_dispatch: no_chain_dispatch,
             code_word_bitmap,
             page_slots: vec![Vec::new(); RAM_PAGES],
             incoming_links: HashMap::new(),
@@ -1389,20 +1414,7 @@ impl EeJit {
             }
 
             // Acquire raw RAM and scratchpad pointers for the synchronous JIT call.
-            let scratchpad_ptr = if let Some(sp) = bus.fast_scratchpad_mut() {
-                if sp.len() >= SCRATCHPAD_LEN as usize {
-                    sp.as_mut_ptr()
-                } else {
-                    core::ptr::null_mut()
-                }
-            } else {
-                let sp = bus.scratchpad(ee.at);
-                if sp.len() >= SCRATCHPAD_LEN as usize {
-                    sp.as_mut_ptr()
-                } else {
-                    core::ptr::null_mut()
-                }
-            };
+            let scratchpad_ptr = scratchpad::direct_ptr(bus);
             self.ctx.set_vu0_pointers(bus);
             let ram_ptr = {
                 let Some(ram) = bus.fast_ram_mut() else {
@@ -1415,10 +1427,6 @@ impl EeJit {
             };
 
             let start_cycles = ee.at;
-            let mut fast_flags = self.cached_fast_flags;
-            if scratchpad_ptr.is_null() {
-                fast_flags &= !FAST_SCRATCHPAD;
-            }
 
             {
                 let ctx = &mut *self.ctx;
@@ -1446,7 +1454,7 @@ impl EeJit {
                 ctx.sa = ee.sa;
                 ctx.fcr31 = ee.cop1.fcr31;
                 ctx.fpu_acc = ee.cop1.acc;
-                ctx.fast_ram_flags = fast_flags;
+                ctx.fast_ram_flags = self.cached_fast_flags;
                 ctx.set_status_flags(&ee.cop0);
                 ctx.exact_limit = u8::from(exact_limit);
                 ctx.cpcond0 = u8::from(ee.cop0.cpcond0);
@@ -1803,7 +1811,7 @@ impl EeJit {
                 && !is_uncond_beq
                 && !is_never_bne;
             let ds_ok = ds.0 == 0 || (!is_branch_or_jump(ds) && can_inline_non_branch(ds));
-            is_cond && rel_target == start_pc && ds_ok
+            is_cond && rel_target == start_pc && ds_ok && !LEAVE_EVERY_BLOCK
         } else {
             false
         };
@@ -2055,6 +2063,7 @@ impl EeJit {
 
         // Register outgoing static `jmp rel32` sites from this block and patch any
         // whose target is already compiled.
+        let pending_links = if LEAVE_EVERY_BLOCK { &[] } else { pending_links };
         for &pl in pending_links {
             let site = ptr.wrapping_add(pl.site_off);
             let fallback = ptr.wrapping_add(self.asm.label_offset(pl.fallback_label));
@@ -5989,6 +5998,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         ctx.stall_delta = adv;
         if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= ctx.limit {
             ctx.set_vu0_pointers(bus);
+            ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
             return 2;
         }
     }
@@ -6021,6 +6031,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         | Cop2Outcome::UnknownControlReg { .. } => 1,
     };
     ctx.set_vu0_pointers(bus);
+    ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     ctx.follow_machine(bus, before, cur_now);
     status
 }
@@ -6033,6 +6044,7 @@ unsafe extern "C" fn jit_lqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
     let before = bus.jit_signal_state();
     bus.lqc2(ft as u8, ctx.tmp_qword, now);
+    ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     ctx.follow_machine(bus, before, now);
 }
 
@@ -6045,6 +6057,10 @@ unsafe extern "C" fn jit_sqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
     let before = bus.jit_signal_state();
     ctx.tmp_qword = bus.sqc2(ft as u8, now);
     ctx.follow_machine(bus, before, now);
+    // The store that follows uses the pointer, so a change waits for the next entry.
+    if ctx.scratchpad_ptr != scratchpad::direct_ptr(bus) {
+        ctx.limit = now;
+    }
 }
 
 /// Zero-exit `MFC0` / `MFPS` / `MFPC` helper with exact live `Count`/`Random`/`Perf` sync.
@@ -6256,6 +6272,7 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
     // Ultra-fast path for side-effect-free 32-bit timer counter reads (e.g. T3_COUNT polling),
     // with exact O(1) idle-poll fast-forward bounded by both `next_tick` and `ctx.limit`.
     if matches!(opc, op::LW | op::LWU)
+        && phys >= SCRATCHPAD_LEN
         && let Some((v, next_tick)) = bus.fast_read32_io(phys, now)
     {
         if rt != 0 {
@@ -6292,38 +6309,39 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         return 0;
     }
     let before = bus.jit_signal_state();
+    let mut mem = IoOrScratchpad(bus);
     let mut loaded_u32: Option<u32> = None;
     let cost = match opc {
         op::LB => {
-            let (v, c) = bus.read8(phys, now);
+            let (v, c) = mem.read8(phys, now);
             if rt != 0 {
                 gprs[rt] = Reg128::from_u64(i64::from(v as i8) as u64);
             }
             c
         }
         op::LBU => {
-            let (v, c) = bus.read8(phys, now);
+            let (v, c) = mem.read8(phys, now);
             if rt != 0 {
                 gprs[rt] = Reg128::from_u64(u64::from(v));
             }
             c
         }
         op::LH => {
-            let (v, c) = bus.read16(phys, now);
+            let (v, c) = mem.read16(phys, now);
             if rt != 0 {
                 gprs[rt] = Reg128::from_u64(i64::from(v as i16) as u64);
             }
             c
         }
         op::LHU => {
-            let (v, c) = bus.read16(phys, now);
+            let (v, c) = mem.read16(phys, now);
             if rt != 0 {
                 gprs[rt] = Reg128::from_u64(u64::from(v));
             }
             c
         }
         op::LW => {
-            let (v, c) = bus.read32(phys, now);
+            let (v, c) = mem.read32(phys, now);
             loaded_u32 = Some(v);
             if rt != 0 {
                 gprs[rt] = Reg128::from_u64(i64::from(v as i32) as u64);
@@ -6331,7 +6349,7 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
             c
         }
         op::LWU => {
-            let (v, c) = bus.read32(phys, now);
+            let (v, c) = mem.read32(phys, now);
             loaded_u32 = Some(v);
             if rt != 0 {
                 gprs[rt] = Reg128::from_u64(u64::from(v));
@@ -6339,36 +6357,37 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
             c
         }
         op::LD => {
-            let (v, c) = bus.read64(phys, now);
+            let (v, c) = mem.read64(phys, now);
             if rt != 0 {
                 gprs[rt] = Reg128::from_u64(v);
             }
             c
         }
         op::LQ => {
-            let (v, c) = bus.read128(phys, now);
+            let (v, c) = mem.read128(phys, now);
             if rt != 0 {
                 gprs[rt] = Reg128::from_u128(v);
             }
             c
         }
         op::LWC1 => {
-            let (v, c) = bus.read32(phys, now);
+            let (v, c) = mem.read32(phys, now);
             // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`).
             let fpr = unsafe { core::slice::from_raw_parts_mut(ctx.fpu_f_ptr, 32) };
             fpr[rt] = v;
             c
         }
         op::LQC2 => {
-            let (v, c) = bus.read128(phys, now);
+            let (v, c) = mem.read128(phys, now);
             let words = [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32];
-            bus.lqc2(rt as u8, words, now);
+            mem.0.lqc2(rt as u8, words, now);
             c
         }
         _ => 0,
     };
+    ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
-    if after != before || bus.has_dirty_ram_pages() {
+    if after != before || ctx.dma_wrote_ram(bus, phys) {
         ctx.poll_streak = 0;
         return 1;
     }
@@ -6427,29 +6446,31 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     ctx.poll_streak = 0;
 
     let before = bus.jit_signal_state();
+    let mut mem = IoOrScratchpad(bus);
     let cost = match opc {
-        op::SB => bus.write8(phys, gprs[rt].lo_u64() as u8, now),
-        op::SH => bus.write16(phys, gprs[rt].lo_u64() as u16, now),
-        op::SW => bus.write32(phys, gprs[rt].lo_u64() as u32, now),
-        op::SD => bus.write64(phys, gprs[rt].lo_u64(), now),
-        op::SQ => bus.write128(phys, gprs[rt].as_u128(), now),
+        op::SB => mem.write8(phys, gprs[rt].lo_u64() as u8, now),
+        op::SH => mem.write16(phys, gprs[rt].lo_u64() as u16, now),
+        op::SW => mem.write32(phys, gprs[rt].lo_u64() as u32, now),
+        op::SD => mem.write64(phys, gprs[rt].lo_u64(), now),
+        op::SQ => mem.write128(phys, gprs[rt].as_u128(), now),
         op::SWC1 => {
             // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`).
             let fpr = unsafe { core::slice::from_raw_parts(ctx.fpu_f_ptr, 32) };
-            bus.write32(phys, fpr[rt], now)
+            mem.write32(phys, fpr[rt], now)
         }
         op::SQC2 => {
-            let words = bus.sqc2(rt as u8, now);
+            let words = mem.0.sqc2(rt as u8, now);
             let val = u128::from(words[0])
                 | (u128::from(words[1]) << 32)
                 | (u128::from(words[2]) << 64)
                 | (u128::from(words[3]) << 96);
-            bus.write128(phys, val, now)
+            mem.write128(phys, val, now)
         }
         _ => 0,
     };
+    ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
-    u32::from(after != before || cost != 0 || bus.has_dirty_ram_pages())
+    u32::from(after != before || cost != 0 || ctx.dma_wrote_ram(bus, phys))
 }
 
 /// Emits cold-path address translation for `EAX = vaddr` (already verified aligned
@@ -6904,8 +6925,11 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
     a.bind(stub.label);
     emit_cold_addr_dispatch(a, stub.lbl_ram, lbl_spr, lbl_io, stub.lbl_slow);
 
+    // The pointer is null while DMA uses the scratchpad.
     a.bind(lbl_spr);
     a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_SCRATCHPAD_PTR);
+    a.test_rr64(Reg::Rsi, Reg::Rsi);
+    a.jcc(Cc::E, lbl_io);
     if stub.is_store {
         emit_write_to_base(
             a,
@@ -8100,6 +8124,10 @@ mod tests {
         /// The machine's deadline, and the one that the next COP2 instruction sets.
         deadline: Cycle,
         cop2_deadline: Option<Cycle>,
+        /// DMA uses the scratchpad from the first write to `D9_CHCR`. It leaves the cycle
+        /// that it was brought up to in the first word.
+        spr_dma: bool,
+        spr_caught_up_at: Vec<Cycle>,
     }
 
     impl Vu0MockBus {
@@ -8118,6 +8146,8 @@ mod tests {
                 helper_calls: 0,
                 deadline: Cycle::MAX,
                 cop2_deadline: None,
+                spr_dma: false,
+                spr_caught_up_at: Vec::new(),
             }
         }
 
@@ -8163,6 +8193,7 @@ mod tests {
             0
         }
         fn write32(&mut self, offset: u32, value: u32, _now: Cycle) -> Cost {
+            self.spr_dma |= offset == 0x1000_D400;
             if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 4) {
                 s.copy_from_slice(&value.to_le_bytes());
             }
@@ -8183,8 +8214,15 @@ mod tests {
     }
 
     impl EeBus for Vu0MockBus {
-        fn scratchpad(&mut self, _now: Cycle) -> &mut [u8] {
+        fn scratchpad(&mut self, now: Cycle) -> &mut [u8] {
+            if self.spr_dma {
+                self.spr_caught_up_at.push(now);
+                self.scratchpad[..4].copy_from_slice(&(now as u32).to_le_bytes());
+            }
             &mut self.scratchpad
+        }
+        fn fast_scratchpad_mut(&mut self) -> Option<&mut [u8]> {
+            (!self.spr_dma).then_some(self.scratchpad.as_mut_slice())
         }
         fn exec_cop2(&mut self, _word: u32, _rt: [u32; 4], _now: Cycle) -> Cop2Outcome {
             self.helper_calls += 1;
@@ -9269,5 +9307,50 @@ mod tests {
             assert!((deadline..latest).contains(&ee.at), "stopped at {}", ee.at);
         }
         assert_eq!(bus.helper_calls, 2);
+    }
+
+    #[test]
+    fn scratchpad_dma_is_caught_up_at_the_accesses_and_nowhere_else() {
+        let run = |compiled: bool| {
+            let mut bus = Vu0MockBus::new();
+            bus.write_words(
+                0x1000,
+                &[
+                    0x3C01_7000, // lui   $1, 0x7000
+                    0x3C02_B000, // lui   $2, 0xB000
+                    0x3442_D400, // ori   $2, $2, 0xD400
+                    0x2405_0010, // addiu $5, $0, 16
+                    0x8C26_0000, // lw    $6, 0($1)
+                    0xAC40_0000, // sw    $0, 0($2)     starts the DMA
+                    0x8C23_0000, // lw    $3, 0($1)     loop:
+                    0x00C3_3021, // addu  $6, $6, $3
+                    0xAC26_0010, // sw    $6, 16($1)
+                    0x2484_0001, // addiu $4, $4, 1
+                    0x1485_FFFB, // bne   $4, $5, loop
+                    0x7827_0010, // lq    $7, 16($1)
+                    0x1000_FFFF, // beq   $0, $0, -1
+                    0x0000_0000, // nop
+                ],
+            );
+            let mut ee = Ee::new();
+            ee.cop0.status = 0;
+            ee.cop0.entry_hi = 0x7000_0000;
+            ee.cop0.entry_lo0 = 0x8000_0006; // S, D, V
+            ee.cop0.entry_lo1 = 0x0000_0006;
+            ee.cop0.tlbwi();
+            ee.pc = 0x8000_1000;
+            ee.next_pc = 0x8000_1004;
+            if compiled {
+                let mut jit = EeJit::new().expect("EeJit initializes");
+                jit.run_slice(&mut ee, 1_000, u32::MAX, u32::MAX, &mut bus, |_, _| 1_000);
+                assert!(jit.stats().interp_steps < 20, "{:?}", jit.stats());
+            } else {
+                ee.run_slice(1_000, u32::MAX, u32::MAX, &mut bus, |_, _| 1_000);
+            }
+            (bus.spr_caught_up_at, bus.scratchpad, ee.gpr)
+        };
+        let interpreter = run(false);
+        assert_eq!(interpreter.0.len(), 3 * 16);
+        assert!(run(true) == interpreter);
     }
 }

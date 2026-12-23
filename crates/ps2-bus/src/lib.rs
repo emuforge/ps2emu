@@ -928,7 +928,7 @@ impl Bus {
         now: Cycle,
         peers: &mut P,
     ) -> &mut [u8] {
-        if self.any_dma_runnable() && now > self.at {
+        if self.any_spr_dma_runnable() && now > self.at {
             self.catch_up_with_peers(now, peers);
         }
         &mut self.scratchpad

@@ -102,6 +102,16 @@ ps2emu-dev run "$PS2_TESTS/ps2autotests/tests/cpu/ee/alu.elf" --bios --headless 
 ps2emu-dev run "$PS2_TESTS/ps2autotests/tests/cpu/iop/alu.irx" --bios --headless --kputchar --max-cycles 200000000
 ```
 
+### A recompiler that leaves after every block
+
+With the feature `leave-every-block` of `ps2-ee-jit` (x86-64), every compiled EE block returns to Rust instead
+of running on into the next one. The machine must not notice: a run has to end with the same `ram` hash as the
+same run of the standard build. It is a test switch, for a build that is compared and then deleted.
+
+```sh
+cargo build --release -p ps2emu-dev -p ps2-ee-jit --features ps2-ee-jit/leave-every-block
+```
+
 ### The same moment in another emulator
 
 Another emulator is run as a closed box, and two options of `run` find the moment that it shows:

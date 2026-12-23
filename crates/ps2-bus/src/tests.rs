@@ -767,6 +767,25 @@ fn spr_to_and_spr_from_move_quadwords_in_normal_and_interleave_modes() {
 }
 
 #[test]
+fn a_scratchpad_access_catches_up_only_dma_that_uses_the_scratchpad() {
+    let mut bus = Bus::new(0, false);
+    bus.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
+    let gif = EeChannel::Gif.base();
+    bus.write32(gif + dmac::MADR_OFFSET, 0x100, 0);
+    bus.write32(gif + dmac::QWC_OFFSET, 64, 0);
+    bus.write32(gif + dmac::CHCR_OFFSET, dmac::CHCR_DIR | dmac::CHCR_STR, 0);
+    bus.scratchpad(8);
+    assert_eq!(bus.at, 0);
+
+    let spr_to = EeChannel::SprTo.base();
+    bus.write32(spr_to + dmac::MADR_OFFSET, 0x100, 8);
+    bus.write32(spr_to + dmac::QWC_OFFSET, 64, 8);
+    bus.write32(spr_to + dmac::CHCR_OFFSET, dmac::CHCR_STR, 8);
+    bus.scratchpad(16);
+    assert_eq!(bus.at, 16);
+}
+
+#[test]
 fn spr_channels_clear_madr_bit_31_on_write_and_advance_in_normal_mode() {
     // Source: `ps2autotests` (`97469ff`) `tests/dma/spr/normal.elf`.
     let mut bus = Bus::new(0, false);

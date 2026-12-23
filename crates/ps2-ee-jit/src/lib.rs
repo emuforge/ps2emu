@@ -50,6 +50,9 @@ pub struct JitStats {
     pub last_slow_word: u32,
 }
 
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+mod scratchpad;
+
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod jit;
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
