@@ -43,16 +43,28 @@ use crate::worker::{FrameBatch, GsCmd, ReadbackReply, SpawnedWorker, spawn_worke
 
 /// Default render target height in 1x GS pixels (covers NTSC 448 and PAL 512).
 pub(crate) const RT_HEIGHT_1X: u32 = 512;
-/// Initial vertex buffer capacity (65,536 vertices = 3 MiB).
+/// Initial vertex buffer capacity (65,536 vertices = 2 MiB).
 pub(crate) const INITIAL_VTX_CAP: usize = 65_536;
+/// Initial index buffer capacity (65,536 triangles = 768 KiB).
+pub(crate) const INITIAL_IDX_CAP: usize = 3 * 65_536;
 /// Initial draw metadata buffer capacity (16,384 primitives = 512 KiB).
 pub(crate) const INITIAL_META_CAP: usize = 16_384;
 /// Initial CLUT snapshot pool capacity (512 slots x 512 words = 1 MiB).
 pub(crate) const INITIAL_CLUT_SLOTS: usize = 512;
-/// Stride of one packed vertex in bytes (`pos_z_fog(16) + rgba(16) + stq(12) + meta_idx(4)`).
-pub(crate) const VTX_BYTES: usize = 48;
-/// Stride of one packed vertex in `u32` words (`48 / 4 = 12`).
-pub(crate) const VTX_WORDS: usize = VTX_BYTES / 4;
+/// One vertex as `raster.vert` reads it: X (12.4, 24 bits) and fog, Y (12.4), Z, RGBA,
+/// S or 10.4 U and V, T, Q, and the index of its `DrawMeta` with the `VTX_` bits.
+pub(crate) type HwVertex = [u32; VTX_WORDS];
+/// Words of one [`HwVertex`].
+pub(crate) const VTX_WORDS: usize = 8;
+/// Bytes of one [`HwVertex`].
+pub(crate) const VTX_BYTES: usize = VTX_WORDS * 4;
+/// The texture coordinates are U and V.
+const VTX_UV_FIXED: u32 = 1 << 27;
+/// X, Y, Z and fog are floats, and so is RGBA, which is in the next [`HwVertex`].
+const VTX_WIDE: u32 = 1 << 28;
+/// Z has 24 bits, or 16.
+const VTX_Z24: u32 = 1 << 29;
+const VTX_Z16: u32 = 2 << 29;
 /// Stride of one packed `DrawMeta` in bytes (8 x `u32`).
 pub(crate) const META_BYTES: usize = 32;
 /// Stride of one packed `DrawMeta` in `u32` words (`32 / 4 = 8`).
@@ -69,6 +81,9 @@ struct CachedDrawVal {
     gouraud: bool,
     alpha_rule: AlphaRule,
     meta_idx: u32,
+    /// The last triangle's vertices: their ids and where they are in `vtx_staging`.
+    vertex_ids: [u64; 3],
+    vertex_at: [u32; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -137,15 +152,15 @@ pub(crate) struct DrawRun {
     pub(crate) fb_psm: Psm,
     pub(crate) key: PipelineKey,
     /// Optional second-pass pipeline for `ATE` with `AFAIL = 1/2/3`, replaying
-    /// the exact same `[first_vertex..first_vertex + vertex_count]` slice with
+    /// the exact same `[first_index..first_index + index_count]` slice with
     /// `pc.invert_ate = 1` so 2-pass triangle strips coalesce into one run.
     pub(crate) pass2_key: Option<PipelineKey>,
     /// The second pass draws the pixels that failed the first one's alpha test.
     pub(crate) pass2_inverts_ate: bool,
     pub(crate) scissor_1x: [i32; 4],
     pub(crate) blend_fix: f32,
-    pub(crate) first_vertex: u32,
-    pub(crate) vertex_count: u32,
+    pub(crate) first_index: u32,
+    pub(crate) index_count: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -962,10 +977,10 @@ impl VulkanGsBackend {
         pass2_inverts_ate: bool,
         scissor_1x: [i32; 4],
         blend_fix: f32,
-        first_vertex: u32,
-        vertex_count: u32,
+        first_index: u32,
+        index_count: u32,
     ) {
-        self.batch.vertex_count += u64::from(vertex_count);
+        self.batch.vertex_count += u64::from(index_count);
         if self.batch.runs.len() > self.cmd_run_cursor
             && let Some(last) = self.batch.runs.last_mut()
             && last.rt_key == rt_key
@@ -976,9 +991,9 @@ impl VulkanGsBackend {
             && last.pass2_inverts_ate == pass2_inverts_ate
             && last.scissor_1x == scissor_1x
             && (last.blend_fix - blend_fix).abs() < 1e-5
-            && last.first_vertex + last.vertex_count == first_vertex
+            && last.first_index + last.index_count == first_index
         {
-            last.vertex_count += vertex_count;
+            last.index_count += index_count;
         } else {
             self.batch.runs.push(DrawRun {
                 rt_key,
@@ -990,8 +1005,8 @@ impl VulkanGsBackend {
                 pass2_inverts_ate,
                 scissor_1x,
                 blend_fix,
-                first_vertex,
-                vertex_count,
+                first_index,
+                index_count,
             });
         }
     }
@@ -1183,9 +1198,15 @@ impl GsBackend for VulkanGsBackend {
     }
 
     #[inline]
-    fn on_draw_tri_fast(&mut self, state_gen: u64, clut_gen: u64, vertices: &[Vertex; 3]) -> bool {
+    fn on_draw_tri_fast(
+        &mut self,
+        state_gen: u64,
+        clut_gen: u64,
+        vertices: &[Vertex; 3],
+        vertex_ids: &[u64; 3],
+    ) -> bool {
         if !self.has_dirty_vram_pages
-            && let Some(cached) = self.last_draw_cache
+            && let Some(cached) = &mut self.last_draw_cache
             && cached.state_gen == state_gen
             && cached.clut_gen == clut_gen
             && cached.alpha_rule.allows(if cached.gouraud {
@@ -1194,19 +1215,15 @@ impl GsBackend for VulkanGsBackend {
                 [vertices[2].a; 3]
             })
             && self.batch.runs.len() > self.cmd_run_cursor
-            && let Some(last_run) = self.batch.runs.last_mut()
         {
-            let flat_c = [vertices[2].r, vertices[2].g, vertices[2].b, vertices[2].a];
-            let mut tri = [0u32; 3 * VTX_WORDS];
-            for (idx, v) in vertices.iter().enumerate() {
-                let c = if cached.gouraud { [v.r, v.g, v.b, v.a] } else { flat_c };
-                let w = pack_hw_vertex(*v, c, cached.zpsm, cached.use_uv, cached.meta_idx);
-                tri[idx * VTX_WORDS..(idx + 1) * VTX_WORDS].copy_from_slice(&w);
-            }
+            let at = self.batch.push_triangle(vertices, vertex_ids, cached);
+            cached.vertex_ids = *vertex_ids;
+            cached.vertex_at = at;
             let bottom = vertices[0].sy.max(vertices[1].sy).max(vertices[2].sy);
             self.open_max_sy = self.open_max_sy.max(bottom);
-            self.batch.vtx_staging.extend_from_slice(&tri);
-            last_run.vertex_count += 3;
+            if let Some(last_run) = self.batch.runs.last_mut() {
+                last_run.index_count += 3;
+            }
             self.batch.vertex_count += 3;
             return true;
         }
@@ -1220,7 +1237,12 @@ impl GsBackend for VulkanGsBackend {
                 PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
             )
             && prim.vertex_count >= 3
-            && self.on_draw_tri_fast(prim.state_gen, clut.generation.0, &prim.vertices)
+            && self.on_draw_tri_fast(
+                prim.state_gen,
+                clut.generation.0,
+                &prim.vertices,
+                &prim.vertex_ids,
+            )
         {
             return true;
         }
@@ -1543,20 +1565,30 @@ impl GsBackend for VulkanGsBackend {
         };
 
         // Pack vertices (expanding Sprite, Line, Point to triangles).
-        let first_vertex = (self.batch.vtx_staging.len() / VTX_WORDS) as u32;
+        let first_index = self.batch.idx_staging.len() as u32;
         let use_uv = prim.attrs.use_uv;
         let gouraud = prim.attrs.gouraud;
         let vs = &prim.vertices;
 
+        let mut draw_cache = None;
         match prim.attrs.prim_type {
             PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
                 if prim.vertex_count >= 3 =>
             {
-                let flat_c = [vs[2].r, vs[2].g, vs[2].b, vs[2].a];
-                for v in &vs[..3] {
-                    let c = if gouraud { [v.r, v.g, v.b, v.a] } else { flat_c };
-                    push_hw_vertex(&mut self.batch.vtx_staging, *v, c, zpsm, use_uv, meta_idx);
-                }
+                let mut cache = CachedDrawVal {
+                    state_gen: prim.state_gen,
+                    clut_gen: clut.generation.0,
+                    zpsm,
+                    use_uv,
+                    gouraud,
+                    alpha_rule,
+                    meta_idx,
+                    vertex_ids: [u64::MAX; 3],
+                    vertex_at: [0; 3],
+                };
+                cache.vertex_at = self.batch.push_triangle(vs, &prim.vertex_ids, &cache);
+                cache.vertex_ids = prim.vertex_ids;
+                draw_cache = Some(cache);
             }
             PrimType::Sprite if prim.vertex_count >= 2 => {
                 let v0 = vs[0];
@@ -1571,13 +1603,7 @@ impl GsBackend for VulkanGsBackend {
                 } else {
                     (v1.sy, v0.sy, v1.v, v0.v, v1.t_bits, v0.t_bits)
                 };
-                let x0 = ((rx0_16 + 15) >> 4) as f32;
-                let y0 = ((ry0_16 + 15) >> 4) as f32;
-                let x1 = ((rx1_16 + 15) >> 4) as f32;
-                let y1 = ((ry1_16 + 15) >> 4) as f32;
-                let z = normalize_z(v1.z, zpsm);
-                let fog = f32::from(v1.fog) * (1.0 / 255.0);
-                let rgba = [f32::from(v1.r), f32::from(v1.g), f32::from(v1.b), f32::from(v1.a)];
+                let [x0, y0, x1, y1] = [rx0_16, ry0_16, rx1_16, ry1_16].map(|c| (c + 15) >> 4);
                 let (l, r, t, b, q) = if use_uv {
                     let uv = |c: u16| f32::from(c) * (1.0 / 16.0);
                     (uv(u0_16), uv(u1_16), uv(v0_16), uv(v1_16), 1.0f32)
@@ -1591,25 +1617,18 @@ impl GsBackend for VulkanGsBackend {
                         if q1 == 0.0 { 1.0 } else { q1 },
                     )
                 };
-                let (lu, ru) = sprite_tex_axis(rx0_16, rx1_16, x0, x1, l, r);
-                let (tv, bv) = sprite_tex_axis(ry0_16, ry1_16, y0, y1, t, b);
-                let corners = [
-                    (x0, y0, lu, tv),
-                    (x1, y0, ru, tv),
-                    (x1, y1, ru, bv),
-                    (x0, y0, lu, tv),
-                    (x1, y1, ru, bv),
-                    (x0, y1, lu, bv),
-                ];
-                for (px, py, pu, pv) in corners {
-                    push_raw_vertex(
-                        &mut self.batch.vtx_staging,
-                        [px, py, z, fog],
-                        rgba,
-                        [pu, pv, q],
-                        meta_idx,
+                let (lu, ru) = sprite_tex_axis(rx0_16, rx1_16, x0 as f32, x1 as f32, l, r);
+                let (tv, bv) = sprite_tex_axis(ry0_16, ry1_16, y0 as f32, y1 as f32, t, b);
+                let base = Vertex { q_bits: q.to_bits(), ..v1 };
+                let corners =
+                    [(x0, y0, lu, tv), (x1, y0, ru, tv), (x1, y1, ru, bv), (x0, y1, lu, bv)].map(
+                        |(x, y, s, t)| {
+                            let (s_bits, t_bits) = (s.to_bits(), t.to_bits());
+                            let v = Vertex { sx: x * 16, sy: y * 16, s_bits, t_bits, ..base };
+                            pack_hw_vertex(&v, rgba_of(&v), zpsm, false, meta_idx)
+                        },
                     );
-                }
+                self.batch.push_quad(&corners);
             }
             PrimType::Line | PrimType::LineStrip if prim.vertex_count >= 2 => {
                 let v0 = vs[0];
@@ -1643,47 +1662,35 @@ impl GsBackend for VulkanGsBackend {
                     (*a, *b) = ends(*a, *b);
                 }
                 let (x0, y0, x1, y1) = (x0 - ex, y0 - ey, x1 + ex, y1 + ey);
-                let quad = [
-                    ([x0 - nx, y0 - ny, z0, f0], c0, stq0),
-                    ([x0 + nx, y0 + ny, z0, f0], c0, stq0),
-                    ([x1 + nx, y1 + ny, z1, f1], c1, stq1),
-                    ([x0 - nx, y0 - ny, z0, f0], c0, stq0),
-                    ([x1 + nx, y1 + ny, z1, f1], c1, stq1),
-                    ([x1 - nx, y1 - ny, z1, f1], c1, stq1),
-                ];
-                for (pos, rgba, stq) in quad {
-                    push_raw_vertex(&mut self.batch.vtx_staging, pos, rgba, stq, meta_idx);
-                }
+                self.batch.push_wide_quad(
+                    &[
+                        ([x0 - nx, y0 - ny, z0, f0], c0, stq0),
+                        ([x0 + nx, y0 + ny, z0, f0], c0, stq0),
+                        ([x1 + nx, y1 + ny, z1, f1], c1, stq1),
+                        ([x1 - nx, y1 - ny, z1, f1], c1, stq1),
+                    ],
+                    meta_idx,
+                );
             }
             PrimType::Point if prim.vertex_count >= 1 => {
                 let v0 = vs[0];
-                let x = (v0.sx >> 4) as f32;
-                let y = (v0.sy >> 4) as f32;
-                let z = normalize_z(v0.z, zpsm);
-                let fog = f32::from(v0.fog) * (1.0 / 255.0);
-                let rgba = [f32::from(v0.r), f32::from(v0.g), f32::from(v0.b), f32::from(v0.a)];
-                let stq = vertex_stq(v0, use_uv);
-                for (px, py) in [
-                    (x, y),
-                    (x + 1.0, y),
-                    (x + 1.0, y + 1.0),
-                    (x, y),
-                    (x + 1.0, y + 1.0),
-                    (x, y + 1.0),
-                ] {
-                    push_raw_vertex(
-                        &mut self.batch.vtx_staging,
-                        [px, py, z, fog],
-                        rgba,
-                        stq,
-                        meta_idx,
-                    );
-                }
+                let (x, y) = (v0.sx & !15, v0.sy & !15);
+                let corners =
+                    [(x, y), (x + 16, y), (x + 16, y + 16), (x, y + 16)].map(|(sx, sy)| {
+                        pack_hw_vertex(
+                            &Vertex { sx, sy, ..v0 },
+                            rgba_of(&v0),
+                            zpsm,
+                            use_uv,
+                            meta_idx,
+                        )
+                    });
+                self.batch.push_quad(&corners);
             }
             _ => return true,
         }
 
-        let added = (self.batch.vtx_staging.len() / VTX_WORDS) as u32 - first_vertex;
+        let added = self.batch.idx_staging.len() as u32 - first_index;
         if added == 0 {
             return true;
         }
@@ -1716,26 +1723,11 @@ impl GsBackend for VulkanGsBackend {
             !doubled,
             scissor_1x,
             blend_fix,
-            first_vertex,
+            first_index,
             added,
         );
 
-        if matches!(
-            prim.attrs.prim_type,
-            PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
-        ) {
-            self.last_draw_cache = Some(CachedDrawVal {
-                state_gen: prim.state_gen,
-                clut_gen: clut.generation.0,
-                zpsm,
-                use_uv,
-                gouraud,
-                alpha_rule,
-                meta_idx,
-            });
-        } else {
-            self.last_draw_cache = None;
-        }
+        self.last_draw_cache = draw_cache;
 
         // Flush proactively asynchronously if CLUT pool or run list grows large.
         if self.clut_hashes.len() >= 1024 || self.batch.runs.len() >= 8192 {
@@ -1950,66 +1942,97 @@ fn vertex_stq(v: Vertex, use_uv: bool) -> [f32; 3] {
     }
 }
 
+fn rgba_of(v: &Vertex) -> [u8; 4] {
+    [v.r, v.g, v.b, v.a]
+}
+
+/// The vertex as `raster.vert` reads it.
 #[inline(always)]
-fn pack_hw_vertex(
-    v: Vertex,
-    rgba_u8: [u8; 4],
-    zpsm: Psm,
-    use_uv: bool,
-    meta_idx: u32,
-) -> [u32; VTX_WORDS] {
-    let stq = vertex_stq(v, use_uv);
+fn pack_hw_vertex(v: &Vertex, rgba: [u8; 4], zpsm: Psm, use_uv: bool, meta_idx: u32) -> HwVertex {
+    let z_format = match zpsm {
+        Psm::Z16 | Psm::Z16S => VTX_Z16,
+        Psm::Z24 => VTX_Z24,
+        _ => 0,
+    };
+    let (s, uv_fixed) = if use_uv {
+        (u32::from(v.u) | (u32::from(v.v) << 16), VTX_UV_FIXED)
+    } else {
+        (v.s_bits, 0)
+    };
     [
-        (v.sx as f32 * (1.0 / 16.0)).to_bits(),
-        (v.sy as f32 * (1.0 / 16.0)).to_bits(),
-        normalize_z(v.z, zpsm).to_bits(),
-        (f32::from(v.fog) * (1.0 / 255.0)).to_bits(),
-        f32::from(rgba_u8[0]).to_bits(),
-        f32::from(rgba_u8[1]).to_bits(),
-        f32::from(rgba_u8[2]).to_bits(),
-        f32::from(rgba_u8[3]).to_bits(),
-        stq[0].to_bits(),
-        stq[1].to_bits(),
-        stq[2].to_bits(),
-        meta_idx,
+        (v.sx as u32 & 0x00FF_FFFF) | (u32::from(v.fog) << 24),
+        v.sy as u32,
+        v.z,
+        u32::from_le_bytes(rgba),
+        s,
+        v.t_bits,
+        v.q_bits,
+        meta_idx | z_format | uv_fixed,
     ]
 }
 
-#[inline]
-fn push_hw_vertex(
-    out: &mut Vec<u32>,
-    v: Vertex,
-    rgba_u8: [u8; 4],
-    zpsm: Psm,
-    use_uv: bool,
-    meta_idx: u32,
-) {
-    let w = pack_hw_vertex(v, rgba_u8, zpsm, use_uv, meta_idx);
-    out.extend_from_slice(&w);
-}
+impl FrameBatch {
+    #[inline(always)]
+    fn push_vertex(&mut self, words: &HwVertex) -> u32 {
+        let at = (self.vtx_staging.len() / VTX_WORDS) as u32;
+        self.vtx_staging.extend_from_slice(words);
+        at
+    }
 
-#[inline]
-fn push_raw_vertex(
-    out: &mut Vec<u32>,
-    pos_z_fog: [f32; 4],
-    rgba: [f32; 4],
-    stq: [f32; 3],
-    meta_idx: u32,
-) {
-    out.extend_from_slice(&[
-        pos_z_fog[0].to_bits(),
-        pos_z_fog[1].to_bits(),
-        pos_z_fog[2].to_bits(),
-        pos_z_fog[3].to_bits(),
-        rgba[0].to_bits(),
-        rgba[1].to_bits(),
-        rgba[2].to_bits(),
-        rgba[3].to_bits(),
-        stq[0].to_bits(),
-        stq[1].to_bits(),
-        stq[2].to_bits(),
-        meta_idx,
-    ]);
+    /// Adds a triangle and returns where its vertices are. Those that the triangle before
+    /// it (`last`) has too are not added again.
+    #[inline(always)]
+    fn push_triangle(
+        &mut self,
+        vs: &[Vertex; 3],
+        ids: &[u64; 3],
+        last: &CachedDrawVal,
+    ) -> [u32; 3] {
+        let mut at = [0u32; 3];
+        for i in 0..3 {
+            // With flat shading a vertex has the color of its triangle.
+            let shared = if last.gouraud {
+                last.vertex_ids.iter().position(|id| *id == ids[i])
+            } else {
+                None
+            };
+            at[i] = match shared {
+                Some(k) => last.vertex_at[k],
+                None => {
+                    let color = if last.gouraud { &vs[i] } else { &vs[2] };
+                    let words = pack_hw_vertex(
+                        &vs[i],
+                        rgba_of(color),
+                        last.zpsm,
+                        last.use_uv,
+                        last.meta_idx,
+                    );
+                    self.push_vertex(&words)
+                }
+            };
+        }
+        self.idx_staging.extend_from_slice(&at);
+        at
+    }
+
+    /// Adds two triangles, `0 1 2` and `0 2 3`.
+    fn push_quad(&mut self, corners: &[HwVertex; 4]) {
+        let at = corners.each_ref().map(|corner| self.push_vertex(corner));
+        self.idx_staging.extend_from_slice(&[at[0], at[1], at[2], at[0], at[2], at[3]]);
+    }
+
+    /// [`Self::push_quad`] with position, Z and fog, color and texture coordinates as floats.
+    fn push_wide_quad(&mut self, corners: &[([f32; 4], [f32; 4], [f32; 3]); 4], meta_idx: u32) {
+        let at = corners.each_ref().map(|(pos, rgba, stq)| {
+            let [x, y, z, fog] = pos.map(f32::to_bits);
+            let [s, t, q] = stq.map(f32::to_bits);
+            let at = self.push_vertex(&[x, y, z, fog, s, t, q, meta_idx | VTX_WIDE]);
+            let [r, g, b, a] = rgba.map(f32::to_bits);
+            self.push_vertex(&[r, g, b, a, 0, 0, 0, 0]);
+            at
+        });
+        self.idx_staging.extend_from_slice(&[at[0], at[1], at[2], at[0], at[2], at[3]]);
+    }
 }
 
 #[inline]
@@ -2538,8 +2561,8 @@ mod tests {
             .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
             .expect("VulkanGsBackend");
         assert_eq!(vk.batch.runs.len(), 2, "SCISSOR change must break fast-tri coalescing");
-        assert_eq!(vk.batch.runs[0].vertex_count, 6);
-        assert_eq!(vk.batch.runs[1].vertex_count, 3);
+        assert_eq!(vk.batch.runs[0].index_count, 6);
+        assert_eq!(vk.batch.runs[1].index_count, 3);
         assert_eq!(vk.batch.runs[1].scissor_1x, [0, 0, 319, 223]);
     }
 
@@ -3105,7 +3128,7 @@ mod tests {
                 .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
                 .expect("VulkanGsBackend");
             assert_eq!(vk.batch.runs.len(), 1, "2-pass ATE triangles must coalesce into 1 DrawRun");
-            assert_eq!(vk.batch.runs[0].vertex_count, 6, "2-pass ATE must not duplicate vertices");
+            assert_eq!(vk.batch.runs[0].index_count, 6, "2-pass ATE must not duplicate vertices");
             assert!(vk.batch.runs[0].pass2_key.is_some(), "run must carry deferred pass2 pipeline");
             assert_eq!(
                 vk.batch.meta_staging.len(),
