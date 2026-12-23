@@ -55,7 +55,7 @@ use ps2_types::sched::Timed;
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"EBUS";
 /// The savestate section's version.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// Size of the scratchpad in bytes: 16 KB (ps2tek, "Memory Map").
 pub const SCRATCHPAD_LEN: usize = map::SCRATCHPAD_LEN as usize;
@@ -563,16 +563,24 @@ impl Bus {
         self.update_int0_edge(was_raw, to);
     }
 
-    /// Saves or loads the bus's section, reading v1, v2, and v3 layouts, and
+    /// Saves or loads the bus's section, reading the v1 to v4 layouts, and
     /// rejecting invalid RAM or scratchpad sizes on load so the core cannot
     /// panic on corrupted states.
     pub fn state_section(&mut self, io: &mut StateIo) {
         if !io.loading() {
             self.sync_all_timers(self.at);
         }
+        let mut timer_at = self.timer_cache.at;
         io.section(SECTION, VERSION, |io, version| {
             match version {
-                VERSION => io.io(self),
+                VERSION => {
+                    io.io(self);
+                    // A timer that was read can be ahead of the bus.
+                    for at in &mut timer_at {
+                        io.io(at);
+                    }
+                }
+                3 => io.io(self),
                 2 => {
                     io.io(&mut self.at);
                     io.io(&mut self.ram);
@@ -613,6 +621,12 @@ impl Bus {
                 self.clear_kputchar();
                 self.refresh_dma_runnable_cache();
                 self.reset_timer_cache_to_at();
+                if version == VERSION {
+                    self.timer_cache.at = timer_at;
+                    for i in 0..4 {
+                        self.refresh_timer_next_event(i);
+                    }
+                }
                 if self.ram.len() != RAM_LEN {
                     io.fail(format!("EBUS ram length {} is not {RAM_LEN}", self.ram.len()));
                 } else if self.scratchpad.len() != SCRATCHPAD_LEN {

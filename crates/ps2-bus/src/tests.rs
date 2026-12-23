@@ -128,7 +128,7 @@ fn the_saved_layout_of_the_bus_is_pinned() {
     Bus::default().state_section(&mut io);
     let channel_shape = "4,4,4,4,4,4,4,1,1,1,8,1,1,1,1,";
     let expected = format!(
-        "EBUSv3{{8,seq(1,)seq(1,){}8,{}{}{}1,4,4,2,2,2,2,}}",
+        "EBUSv4{{8,seq(1,)seq(1,){}8,{}{}{}1,4,4,2,2,2,2,8,8,8,8,}}",
         "4,".repeat(3),
         "4,".repeat(8),
         channel_shape.repeat(10),
@@ -369,7 +369,7 @@ fn kputchar_drains_and_streams_more_than_cap_without_changing_savestate_layout()
     Bus::default().state_section(&mut io);
     let channel_shape = "4,4,4,4,4,4,4,1,1,1,8,1,1,1,1,";
     let expected_shape = format!(
-        "EBUSv3{{8,seq(1,)seq(1,){}8,{}{}{}1,4,4,2,2,2,2,}}",
+        "EBUSv4{{8,seq(1,)seq(1,){}8,{}{}{}1,4,4,2,2,2,2,8,8,8,8,}}",
         "4,".repeat(3),
         "4,".repeat(8),
         channel_shape.repeat(10),
@@ -764,6 +764,25 @@ fn spr_to_and_spr_from_move_quadwords_in_normal_and_interleave_modes() {
     assert_eq!(bus.read128(0x220, 16).0, 0); // skipped by SQWC=1
     assert_eq!(bus.read128(0x230, 16).0, 0x1002);
     assert_eq!(bus.read128(0x240, 16).0, 0x1003);
+}
+
+#[test]
+fn a_timer_that_was_read_ahead_of_the_bus_counts_the_same_after_a_load() {
+    let mut original = Bus::new(0, false);
+    original.write32(0x1000_1810, timer::MODE_CUE, 0);
+    assert_eq!(original.fast_read_timer_count(3, 1_000).map(|(count, _)| count), Some(500));
+    assert!(original.at < 1_000);
+
+    let mut save = StateIo::save();
+    original.state_section(&mut save);
+    let mut loaded = Bus::default();
+    let mut load = StateIo::load(save.into_bytes());
+    loaded.state_section(&mut load);
+    assert_eq!(load.failed(), None);
+
+    for bus in [&mut original, &mut loaded] {
+        assert_eq!(bus.fast_read_timer_count(3, 1_100).map(|(count, _)| count), Some(550));
+    }
 }
 
 #[test]
