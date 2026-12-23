@@ -801,14 +801,36 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, pb_loop);
     b.asm.nop();
 
+    // Enable IOP hardware interrupts (`I_CTRL = 1`, `COP0.STATUS = IM2 | IEc`)
+    // once all boot-resident IRXs and post-boot callbacks have completed.
+    b.asm.bind(idle_loop);
+    b.asm.li32(reg::T0, IOP_I_CTRL);
+    b.asm.addiu(reg::T1, reg::ZERO, 1);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.ori(reg::T1, reg::ZERO, 0x0401);
+    b.asm.mtc0(reg::T1, cop0::STATUS);
+    b.asm.nop();
+
     // IOP idle/service loop:
     // 1. Poll SIF1 DMA completion/IQE flag (`DICR2` bit 27) and dispatch to
     //    `SIFCMD` via `STATE_SIF_DMA_CB_FN`, then re-arm IOP DMA ch 10 (SIF1).
     // 2. Poll VBlank (`STATE_VBLANK_POLL_FN`) for start/end handlers & waiters.
     // 3. Tick `THREADMAN` clock/alarms/delays & reschedule (`STATE_TH_TICK_FN`).
+    // Hardware IRQs (`IEc`) stay enabled at the top of the loop while idle and
+    // are masked across the cooperative service calls so `STATE_VBLANK_POLL_FN`
+    // and `STATE_TH_TICK_FN` are never re-entered mid-execution.
+    let idle_poll = b.asm.here();
     let check_vblank = b.asm.new_label();
     let check_th_tick = b.asm.new_label();
-    b.asm.bind(idle_loop);
+    b.asm.mfc0(reg::T0, cop0::STATUS);
+    b.asm.nop();
+    b.asm.ori(reg::T0, reg::T0, 1);
+    b.asm.mtc0(reg::T0, cop0::STATUS);
+    b.asm.nop();
+    b.asm.nop();
+    b.asm.andi(reg::T0, reg::T0, 0xFFFE);
+    b.asm.mtc0(reg::T0, cop0::STATUS);
+    b.asm.nop();
     b.asm.li32(reg::T0, IOP_DMA_DICR2);
     b.asm.lw(reg::T1, reg::T0, 0);
     b.asm.li32(reg::T2, 1 << 27);
@@ -846,7 +868,7 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.li32(reg::T0, IOP_DMA_SIF1);
     b.asm.li32(reg::T1, 0x0100_0700);
     b.asm.sw(reg::T1, reg::T0, 8);
-    b.asm.beq(reg::ZERO, reg::ZERO, idle_loop);
+    b.asm.beq(reg::ZERO, reg::ZERO, idle_poll);
     b.asm.nop();
 
     b.asm.bind(check_vblank);
@@ -860,11 +882,11 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.bind(check_th_tick);
     b.asm.lw(reg::T0, reg::ZERO, STATE_TH_TICK_FN);
     b.asm.nop();
-    b.asm.beq(reg::T0, reg::ZERO, idle_loop);
+    b.asm.beq(reg::T0, reg::ZERO, idle_poll);
     b.asm.nop();
     b.asm.jalr(reg::RA, reg::T0);
     b.asm.nop();
-    b.asm.beq(reg::ZERO, reg::ZERO, idle_loop);
+    b.asm.beq(reg::ZERO, reg::ZERO, idle_poll);
     b.asm.nop();
 
     // 04h FlushIcache(): flush R3000A L1 I-cache via BIU `FFFE_0130h` if enabled.
@@ -2981,7 +3003,9 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.bind(rb_copy_done);
     b.asm.sw(reg::A1, reg::ZERO, STATE_REBOOT_MODE);
 
-    // Mask IOP interrupts (`I_CTRL = 0`, `I_MASK = 0`) and reset `STATE_SIF_EE_RECV`.
+    // Mask IOP interrupts (`COP0.SR = 0`, `I_CTRL = 0`, `I_MASK = 0`) and reset `STATE_SIF_EE_RECV`.
+    b.asm.mtc0(reg::ZERO, cop0::STATUS);
+    b.asm.nop();
     b.asm.li32(reg::T0, IOP_I_CTRL);
     b.asm.sw(reg::ZERO, reg::T0, 0);
     b.asm.li32(reg::T0, IOP_I_MASK);
@@ -3965,7 +3989,11 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.bind(lbl_send_cmd);
     b.asm.addiu(reg::SP, reg::SP, -32);
     b.asm.sw(reg::RA, reg::SP, 16);
-    b.asm.lw(reg::T4, reg::SP, 48); // caller sp+16 = dest_extra
+    b.asm.sw(reg::S0, reg::SP, 20);
+    b.asm.mfc0(reg::S0, cop0::STATUS);
+    b.asm.lw(reg::T4, reg::SP, 48); // caller sp+16 = dest_extra (fills mfc0 delay slot)
+    b.asm.andi(reg::T0, reg::S0, 0xFFFE);
+    b.asm.mtc0(reg::T0, cop0::STATUS);
     b.asm.lw(reg::T5, reg::SP, 52); // caller sp+20 = size_extra
     b.asm.sw(reg::A0, reg::A1, 8); // pkt->cid = cid (fills load-delay slot)
     b.asm.lw(reg::T1, reg::ZERO, STATE_SIF_EE_RECV);
@@ -4017,6 +4045,8 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.addiu(reg::A0, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    b.asm.mtc0(reg::S0, cop0::STATUS);
+    b.asm.lw(reg::S0, reg::SP, 20);
     b.asm.lw(reg::RA, reg::SP, 16);
     b.asm.addiu(reg::SP, reg::SP, 32);
     b.asm.jr(reg::RA);
@@ -4060,18 +4090,24 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     let gnr_empty = b.asm.new_label();
     b.asm.beq(reg::A0, reg::ZERO, gnr_empty);
     b.asm.nop();
+    b.asm.mfc0(reg::T8, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T9, reg::T8, 0xFFFE);
+    b.asm.mtc0(reg::T9, cop0::STATUS);
+    b.asm.nop();
     b.asm.lw(reg::V0, reg::A0, 12); // qd->start
     b.asm.nop();
-    b.asm.beq(reg::V0, reg::ZERO, gnr_empty);
+    let gnr_ret = b.asm.new_label();
+    b.asm.beq(reg::V0, reg::ZERO, gnr_ret);
     b.asm.nop();
     b.asm.lw(reg::T0, reg::V0, 0x38); // next = sd->link
     b.asm.sw(reg::ZERO, reg::V0, 0x38); // sd->link = NULL (fills load-delay slot of $t0)
     b.asm.sw(reg::T0, reg::A0, 12); // qd->start = next
-    let gnr_ret = b.asm.new_label();
     b.asm.bne(reg::T0, reg::ZERO, gnr_ret);
     b.asm.nop();
     b.asm.sw(reg::ZERO, reg::A0, 16); // qd->end = NULL when empty
     b.asm.bind(gnr_ret);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
     b.asm.jr(reg::RA);
     b.asm.nop();
     b.asm.bind(gnr_empty);
@@ -4086,13 +4122,14 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.beq(reg::A0, reg::ZERO, er_null);
     b.asm.nop();
     // Reserve `0($sp)..15($sp)` as MIPS O32 caller argument save area so game
-    // IRX RPC handlers (`sd->func`) spilling `$a0..$a3` never clobber `$s0..$s3`.
-    b.asm.addiu(reg::SP, reg::SP, -40);
+    // IRX RPC handlers (`sd->func`) spilling `$a0..$a3` never clobber `$s0..$s4`.
+    b.asm.addiu(reg::SP, reg::SP, -48);
     b.asm.sw(reg::S0, reg::SP, 16);
     b.asm.sw(reg::S1, reg::SP, 20);
     b.asm.sw(reg::S2, reg::SP, 24);
     b.asm.sw(reg::S3, reg::SP, 28);
-    b.asm.sw(reg::RA, reg::SP, 32);
+    b.asm.sw(reg::S4, reg::SP, 32);
+    b.asm.sw(reg::RA, reg::SP, 36);
     b.asm.mov(reg::S0, reg::A0); // sd
 
     b.asm.lw(reg::T0, reg::S0, 0x04); // sd->func
@@ -4107,6 +4144,14 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.bind(er_no_fn);
     b.asm.mov(reg::S3, reg::V0); // reply buffer ptr
+
+    // Mask `IEc` while using shared `STATE_SIFCMD_TX_BUF` / `STATE_SIFCMD_DMA_LIST`
+    // so a preempting higher-priority RPC server cannot corrupt our outgoing `REND`.
+    b.asm.mfc0(reg::S4, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T0, reg::S4, 0xFFFE);
+    b.asm.mtc0(reg::T0, cop0::STATUS);
+    b.asm.nop();
 
     // Build 48-byte REND packet at `STATE_SIFCMD_TX_BUF` from `sd`.
     b.asm.addiu(reg::T3, reg::ZERO, STATE_SIFCMD_TX_BUF);
@@ -4176,12 +4221,14 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.nop();
 
     b.asm.bind(er_done);
+    b.asm.mtc0(reg::S4, cop0::STATUS);
     b.asm.lw(reg::S0, reg::SP, 16);
     b.asm.lw(reg::S1, reg::SP, 20);
     b.asm.lw(reg::S2, reg::SP, 24);
     b.asm.lw(reg::S3, reg::SP, 28);
-    b.asm.lw(reg::RA, reg::SP, 32);
-    b.asm.addiu(reg::SP, reg::SP, 40);
+    b.asm.lw(reg::S4, reg::SP, 32);
+    b.asm.lw(reg::RA, reg::SP, 36);
+    b.asm.addiu(reg::SP, reg::SP, 48);
     b.asm.bind(er_null);
     b.asm.jr(reg::RA);
     b.asm.nop();
@@ -4215,9 +4262,9 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     // `8000000Ch` (`OTHER_DATA`) over SIF0, then waits for EE's SIF1 reply
     // (`[data, REND]` in one batch or `[data]` then `[REND]` in two batches;
     // `ps2tek`, "BIOS IOP SIFCMD" 17h, "SIF RPC Commands" 8000000Ch).
-    // Stack frame (112 B): `SP+0..15` O32 arg home, `SP+16..39` saved
-    // `$s0..$s4, $ra`, `SP+40..87` local 48-byte `SifRpcOtherDataPkt`,
-    // `SP+88..103` local 16-byte `SifDmaTransfer` (thread-safe against
+    // Stack frame (112 B): `SP+0..15` O32 arg home, `SP+16..43` saved
+    // `$s0..$s5, $ra`, `SP+48..95` local 48-byte `SifRpcOtherDataPkt`,
+    // `SP+96..111` local 16-byte `SifDmaTransfer` (thread-safe against
     // concurrent RPC servers writing `STATE_SIFCMD_TX_BUF`).
     b.asm.bind(lbl_get_other_data);
     b.asm.addiu(reg::SP, reg::SP, -112);
@@ -4226,11 +4273,19 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::S2, reg::SP, 24);
     b.asm.sw(reg::S3, reg::SP, 28);
     b.asm.sw(reg::S4, reg::SP, 32);
-    b.asm.sw(reg::RA, reg::SP, 36);
+    b.asm.sw(reg::S5, reg::SP, 36);
+    b.asm.sw(reg::RA, reg::SP, 40);
     b.asm.mov(reg::S1, reg::A0); // rd
     b.asm.mov(reg::S2, reg::A1); // src (EE RAM)
     b.asm.mov(reg::S3, reg::A2); // dest (IOP RAM)
     b.asm.mov(reg::S4, reg::A3); // size
+    // Mask `IEc` while polling `SMCOM`/`DICR2.27` so another worker thread
+    // cannot preempt mid-transfer and interleave `sceSifGetOtherData` replies.
+    b.asm.mfc0(reg::S5, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T0, reg::S5, 0xFFFE);
+    b.asm.mtc0(reg::T0, cop0::STATUS);
+    b.asm.nop();
 
     // Load SMCOM receive buffer pointer (`STATE_SIF_IOP_RECV`, 0x0000_3000) and
     // drain any already-pending SIF1 packet sitting in `SMCOM` / `DICR2.27`
@@ -4292,8 +4347,8 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.li32(reg::T1, 0x0100_0700);
     b.asm.sw(reg::T1, reg::T0, 8);
 
-    // Build 48-byte `SifRpcOtherDataPkt` on the local stack (`SP+40`).
-    b.asm.addiu(reg::T3, reg::SP, 40);
+    // Build 48-byte `SifRpcOtherDataPkt` on the local stack (`SP+48`).
+    b.asm.addiu(reg::T3, reg::SP, 48);
     b.asm.addiu(reg::T4, reg::ZERO, 48);
     b.asm.sw(reg::T4, reg::T3, 0); // psize = 48, dsize = 0
     b.asm.sw(reg::ZERO, reg::T3, 4); // dest = 0
@@ -4310,10 +4365,10 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::ZERO, reg::T3, 44); // 0
 
     // Transmit 48-byte `OTHER_DATA` packet to EE (`sub_ee_recv`) via SIF0 DMA
-    // using the local `SifDmaTransfer` descriptor at `SP+88`.
+    // using the local `SifDmaTransfer` descriptor at `SP+96`.
     b.asm.bal(sub_ee_recv);
     b.asm.nop();
-    b.asm.addiu(reg::A0, reg::SP, 88);
+    b.asm.addiu(reg::A0, reg::SP, 96);
     b.asm.sw(reg::T3, reg::A0, 0);
     b.asm.sw(reg::T9, reg::A0, 4);
     b.asm.addiu(reg::T4, reg::ZERO, 48);
@@ -4391,13 +4446,15 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.li32(reg::T0, IOP_DMA_SIF1);
     b.asm.li32(reg::T1, 0x0100_0700);
     b.asm.sw(reg::T1, reg::T0, 8);
+    b.asm.mtc0(reg::S5, cop0::STATUS);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.lw(reg::S0, reg::SP, 16);
     b.asm.lw(reg::S1, reg::SP, 20);
     b.asm.lw(reg::S2, reg::SP, 24);
     b.asm.lw(reg::S3, reg::SP, 28);
     b.asm.lw(reg::S4, reg::SP, 32);
-    b.asm.lw(reg::RA, reg::SP, 36);
+    b.asm.lw(reg::S5, reg::SP, 36);
+    b.asm.lw(reg::RA, reg::SP, 40);
     b.asm.addiu(reg::SP, reg::SP, 112);
     b.asm.jr(reg::RA);
     b.asm.nop();

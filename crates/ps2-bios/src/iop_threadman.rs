@@ -14,8 +14,8 @@
 
 use crate::iop_kernel::sparse_exports;
 use crate::iop_state::{
-    IOP_DMA_DICR, IOP_DMA_DICR2, IOP_I_MASK, IOP_I_STAT, STATE_DMA_INTR_TABLE, STATE_INTR_DEPTH,
-    STATE_INTR_TABLE, STATE_TH_ALARM_TABLE, STATE_TH_CUR_TID, STATE_TH_EF_TABLE,
+    IOP_DMA_DICR, IOP_DMA_DICR2, IOP_I_MASK, IOP_I_STAT, STATE_DMA_INTR_TABLE, STATE_EXCEP_TABLE,
+    STATE_INTR_DEPTH, STATE_INTR_TABLE, STATE_TH_ALARM_TABLE, STATE_TH_CUR_TID, STATE_TH_EF_TABLE,
     STATE_TH_FPL_TABLE, STATE_TH_MBX_TABLE, STATE_TH_READY_SEQ, STATE_TH_SEMA_TABLE,
     STATE_TH_SYS_STATUS, STATE_TH_SYSTIME_HI, STATE_TH_SYSTIME_LO, STATE_TH_TCB_TABLE,
     STATE_TH_TICK_FN, STATE_TH_VPL_TABLE, STATE_TH_WAIT_AUX, STATE_TIMR_HANDLERS,
@@ -27,7 +27,7 @@ use crate::irx::{
     EXPORT_NAME_THFPOOL, EXPORT_NAME_THMSGBX, EXPORT_NAME_THSEMAP, EXPORT_NAME_THVPOOL,
     EXPORT_NAME_VBLANK, IrxBuilder,
 };
-use crate::mips::{Label, reg};
+use crate::mips::{Assembler, Label, cop0, reg};
 
 // ---------------------------------------------------------------------------
 // Internal THREADMAN TCB layout (60 slots x 128 bytes at `STATE_TH_TCB_TABLE`, `tid 1..=59`).
@@ -212,10 +212,43 @@ const VBW_END_FLAG: i16 = 0x04;
 /// `HI`/`LO`).
 const TICKS_PER_USEC_SEC: u32 = 37_000_000;
 
+/// Masks R3000A `COP0.STATUS.IEc` (bit 0) so `THREADMAN` wait/signal table
+/// mutations cannot race with hardware IOP interrupts. Clobbers only `$t9`.
+fn emit_iec_disable(a: &mut Assembler) {
+    a.mfc0(reg::T9, cop0::STATUS);
+    a.nop();
+    a.andi(reg::T9, reg::T9, 0xFFFE);
+    a.mtc0(reg::T9, cop0::STATUS);
+    a.nop();
+}
+
+/// Jumps to `target_reg`, atomically re-enabling `COP0.STATUS.IEc` via `rfe`
+/// when `IM2` (bit 10) is enabled (full IOP boot), or plain `jr target_reg; nop`
+/// when `IM2 == 0` (standalone `IopTestVm`). Requires `IEc == 0` on entry so
+/// `$k0`/`$k1` are exclusively owned.
+fn emit_jr_maybe_rfe(a: &mut Assembler, target_reg: u8) {
+    let no_rfe = a.new_label();
+    a.mfc0(reg::K0, cop0::STATUS);
+    a.nop();
+    a.andi(reg::K1, reg::K0, 0x0400);
+    a.beq(reg::K1, reg::ZERO, no_rfe);
+    a.nop();
+    a.ori(reg::K0, reg::ZERO, 0x0404);
+    a.mtc0(reg::K0, cop0::STATUS);
+    a.nop();
+    a.jr(target_reg);
+    a.rfe();
+    a.bind(no_rfe);
+    a.jr(target_reg);
+    a.nop();
+}
+
 /// Shared internal labels passed to the `thevent`/`thmsgbx`/`thvpool`/`thfpool`
 /// emitters inside `THREADMAN`.
 struct ThreadmanShared {
     lbl_resched: Label,
+    lbl_ret_reenable_iec: Label,
+    lbl_ret_if_t8_reenable_iec: Label,
     sub_next_seq: Label,
     sub_unwait_thread: Label,
     sub_wake_all_deleted: Label,
@@ -368,6 +401,11 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // Internal scheduler & sync helpers.
     let lbl_tick = b.asm.new_label();
     let lbl_resched = b.asm.new_label();
+    let lbl_resched_from_irq = b.asm.new_label();
+    let lbl_irq_handler = b.asm.new_label();
+    let lbl_irq_return = b.asm.new_label();
+    let lbl_ret_reenable_iec = b.asm.new_label();
+    let lbl_ret_if_t8_reenable_iec = b.asm.new_label();
     let sub_next_seq = b.asm.new_label();
     let sub_unwait_thread = b.asm.new_label();
     let sub_wake_all_deleted = b.asm.new_label();
@@ -492,6 +530,8 @@ pub fn build_threadman_irx() -> Vec<u8> {
 
     let shared = ThreadmanShared {
         lbl_resched,
+        lbl_ret_reenable_iec,
+        lbl_ret_if_t8_reenable_iec,
         sub_next_seq,
         sub_unwait_thread,
         sub_wake_all_deleted,
@@ -530,6 +570,10 @@ pub fn build_threadman_irx() -> Vec<u8> {
 
     b.la_reloc(reg::T0, lbl_tick);
     b.asm.sw(reg::T0, reg::ZERO, STATE_TH_TICK_FN);
+    // Register hardware Interrupt (ExcCode 0) preemptive dispatcher in
+    // `EXCEPMAN`'s `STATE_EXCEP_TABLE[0]`.
+    b.la_reloc(reg::T0, lbl_irq_handler);
+    b.asm.sw(reg::T0, reg::ZERO, STATE_EXCEP_TABLE);
 
     for exp in [exp_thbase, exp_thsemap, exp_thevent, exp_thmsgbx, exp_thvpool, exp_thfpool] {
         b.la_reloc(reg::A0, exp);
@@ -768,6 +812,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T8, reg::ZERO, 1); // is_args = 1
 
     b.asm.bind(sub_start_common);
+    emit_iec_disable(&mut b.asm);
     let st_err_illegal = b.asm.new_label();
     let st_err_unknown = b.asm.new_label();
     let st_err_not_dorm = b.asm.new_label();
@@ -850,21 +895,22 @@ pub fn build_threadman_irx() -> Vec<u8> {
 
     b.asm.bind(st_err_illegal);
     b.asm.addiu(reg::V0, reg::ZERO, KE_ILLEGAL_THID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_reenable_iec);
     b.asm.nop();
     b.asm.bind(st_err_unknown);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_THID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_reenable_iec);
     b.asm.nop();
     b.asm.bind(st_err_not_dorm);
     b.asm.addiu(reg::V0, reg::ZERO, KE_NOT_DORMANT);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_reenable_iec);
     b.asm.nop();
 
     // ------------------------------------------------------------------------
     // `thbase 08h` ExitThread(): marks current thread DORMANT and reschedules.
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_exit_th);
+    emit_iec_disable(&mut b.asm);
     b.asm.lw(reg::T0, reg::ZERO, STATE_TH_CUR_TID);
     b.asm.nop();
     b.asm.sll(reg::T1, reg::T0, 7);
@@ -882,6 +928,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // `thbase 09h` ExitDeleteThread(): frees own stack, clears slot, reschedules.
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_exit_del_th);
+    emit_iec_disable(&mut b.asm);
     b.asm.lw(reg::T0, reg::ZERO, STATE_TH_CUR_TID);
     b.asm.addiu(reg::T1, reg::ZERO, 1); // fills load-delay slot of $t0
     let edt_keep = b.asm.new_label();
@@ -967,6 +1014,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // ------------------------------------------------------------------------
     let chg_prio_body = b.asm.new_label();
     b.asm.bind(lbl_chg_prio);
+    emit_iec_disable(&mut b.asm);
     b.asm.addiu(reg::T8, reg::ZERO, 1); // do_resched = 1
     b.asm.beq(reg::ZERO, reg::ZERO, chg_prio_body);
     b.asm.nop();
@@ -1014,15 +1062,15 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.bind(cp_err_unknown);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_THID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
     b.asm.bind(cp_err_prio);
     b.asm.addiu(reg::V0, reg::ZERO, KE_ILLEGAL_PRIORITY);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
     b.asm.bind(cp_err_dormant);
     b.asm.addiu(reg::V0, reg::ZERO, KE_DORMANT);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
 
     // ------------------------------------------------------------------------
@@ -1030,6 +1078,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // ------------------------------------------------------------------------
     let rot_body = b.asm.new_label();
     b.asm.bind(lbl_rot_q);
+    emit_iec_disable(&mut b.asm);
     b.asm.addiu(reg::T8, reg::ZERO, 1);
     b.asm.beq(reg::ZERO, reg::ZERO, rot_body);
     b.asm.nop();
@@ -1104,6 +1153,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // ------------------------------------------------------------------------
     let rw_body = b.asm.new_label();
     b.asm.bind(lbl_rel_wait);
+    emit_iec_disable(&mut b.asm);
     b.asm.addiu(reg::T8, reg::ZERO, 1);
     b.asm.beq(reg::ZERO, reg::ZERO, rw_body);
     b.asm.nop();
@@ -1151,15 +1201,15 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.bind(rw_err_illegal);
     b.asm.addiu(reg::V0, reg::ZERO, KE_ILLEGAL_THID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
     b.asm.bind(rw_err_unknown);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_THID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
     b.asm.bind(rw_err_not_wait);
     b.asm.addiu(reg::V0, reg::ZERO, KE_NOT_WAIT);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
 
     // ------------------------------------------------------------------------
@@ -1254,6 +1304,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // `thbase 18h` SleepThread() -> 0
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_sleep_th);
+    emit_iec_disable(&mut b.asm);
     b.asm.lw(reg::T0, reg::ZERO, STATE_TH_CUR_TID);
     b.asm.nop();
     b.asm.sll(reg::T1, reg::T0, 7);
@@ -1266,7 +1317,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T2, reg::T2, -1);
     b.asm.sw(reg::T2, reg::T1, TCB_WAKEUP_CNT);
     b.asm.mov(reg::V0, reg::ZERO);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_reenable_iec);
     b.asm.nop();
 
     b.asm.bind(slp_block);
@@ -1284,6 +1335,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // ------------------------------------------------------------------------
     let wk_body = b.asm.new_label();
     b.asm.bind(lbl_wake_th);
+    emit_iec_disable(&mut b.asm);
     b.asm.addiu(reg::T8, reg::ZERO, 1); // resched = 1
     b.asm.beq(reg::ZERO, reg::ZERO, wk_body);
     b.asm.nop();
@@ -1338,26 +1390,31 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T5, reg::T5, 1);
     b.asm.sw(reg::T5, reg::T1, TCB_WAKEUP_CNT);
     b.asm.mov(reg::V0, reg::ZERO);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
 
     b.asm.bind(wk_err_illegal);
     b.asm.addiu(reg::V0, reg::ZERO, KE_ILLEGAL_THID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
     b.asm.bind(wk_err_unknown);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_THID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
     b.asm.bind(wk_err_dormant);
     b.asm.addiu(reg::V0, reg::ZERO, KE_DORMANT);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
 
     // ------------------------------------------------------------------------
     // `thbase 1Bh`/`1Ch` CancelWakeupThread / iCancelWakeupThread($a0 = tid)
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_cancel_wake);
+    b.asm.mfc0(reg::T8, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T9, reg::T8, 0xFFFE);
+    b.asm.mtc0(reg::T9, cop0::STATUS);
+    b.asm.nop();
     let cw_fail = b.asm.new_label();
     let cw_have_tid = b.asm.new_label();
     b.asm.bne(reg::A0, reg::ZERO, cw_have_tid);
@@ -1378,10 +1435,12 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.beq(reg::T2, reg::ZERO, cw_fail);
     b.asm.nop();
     b.asm.sw(reg::ZERO, reg::T1, TCB_WAKEUP_CNT);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
     b.asm.jr(reg::RA);
     b.asm.nop();
     b.asm.bind(cw_fail);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_THID);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -1390,6 +1449,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // Treats `$a0` as unsigned (so `DelayThread(~0)` waits indefinitely).
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_delay_th);
+    emit_iec_disable(&mut b.asm);
     b.asm.mov(reg::T9, reg::RA);
     b.asm.bal(sub_usec_to_ticks); // ($v0 = lo, $v1 = hi)
     b.asm.nop();
@@ -1427,6 +1487,11 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // Advances monotonic system time by 64 ticks so busy-wait loops observe progress.
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_get_systime);
+    b.asm.mfc0(reg::T8, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T9, reg::T8, 0xFFFE);
+    b.asm.mtc0(reg::T9, cop0::STATUS);
+    b.asm.nop();
     b.asm.lw(reg::T0, reg::ZERO, STATE_TH_SYSTIME_LO);
     b.asm.lw(reg::T1, reg::ZERO, STATE_TH_SYSTIME_HI);
     b.asm.nop();
@@ -1442,6 +1507,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.sw(reg::T1, reg::A0, 4);
     b.asm.bind(gst_null);
     b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -1449,6 +1515,11 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // `thbase 23h`/`24h` SetAlarm / iSetAlarm($a0 = clock, $a1 = cb, $a2 = arg)
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_set_alarm);
+    b.asm.mfc0(reg::T8, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T9, reg::T8, 0xFFFE);
+    b.asm.mtc0(reg::T9, cop0::STATUS);
+    b.asm.nop();
     let sa_fail = b.asm.new_label();
     b.asm.beq(reg::A0, reg::ZERO, sa_fail);
     b.asm.nop();
@@ -1485,10 +1556,12 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.sw(reg::A1, reg::T0, ALARM_CB);
     b.asm.sw(reg::A2, reg::T0, ALARM_ARG);
     b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
     b.asm.jr(reg::RA);
     b.asm.nop();
     b.asm.bind(sa_fail);
     b.asm.addiu(reg::V0, reg::ZERO, -1);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -1496,6 +1569,11 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // `thbase 25h`/`26h` CancelAlarm / iCancelAlarm($a0 = cb, $a1 = arg)
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_cancel_alarm);
+    b.asm.mfc0(reg::T8, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T9, reg::T8, 0xFFFE);
+    b.asm.mtc0(reg::T9, cop0::STATUS);
+    b.asm.nop();
     let ca_fail = b.asm.new_label();
     b.asm.addiu(reg::T0, reg::ZERO, STATE_TH_ALARM_TABLE);
     b.asm.addiu(reg::T1, reg::ZERO, STATE_TH_ALARM_TABLE + 512);
@@ -1515,6 +1593,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.sw(reg::ZERO, reg::T0, ALARM_ACTIVE);
     b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
     b.asm.jr(reg::RA);
     b.asm.nop();
     b.asm.bind(ca_next);
@@ -1523,6 +1602,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.bind(ca_fail);
     b.asm.addiu(reg::V0, reg::ZERO, -1);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -1718,6 +1798,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // ------------------------------------------------------------------------
     let sig_body = b.asm.new_label();
     b.asm.bind(lbl_signal_sema);
+    emit_iec_disable(&mut b.asm);
     b.asm.addiu(reg::T8, reg::ZERO, 1); // resched = 1
     b.asm.beq(reg::ZERO, reg::ZERO, sig_body);
     b.asm.nop();
@@ -1787,22 +1868,23 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T0, reg::T0, 1);
     b.asm.sw(reg::T0, reg::A3, SEMA_CUR);
     b.asm.mov(reg::V0, reg::ZERO);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
 
     b.asm.bind(sig_err_unknown);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_SEMID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
     b.asm.bind(sig_err_ovf);
     b.asm.addiu(reg::V0, reg::ZERO, KE_SEMA_OVF);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
 
     // ------------------------------------------------------------------------
     // `thsemap 08h` WaitSema($a0 = sid) -> 0 | err
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_wait_sema);
+    emit_iec_disable(&mut b.asm);
     let ws_fail = b.asm.new_label();
     b.asm.blez(reg::A0, ws_fail);
     b.asm.nop();
@@ -1822,7 +1904,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T3, reg::T3, -1);
     b.asm.sw(reg::T3, reg::T1, SEMA_CUR);
     b.asm.mov(reg::V0, reg::ZERO);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_reenable_iec);
     b.asm.nop();
 
     b.asm.bind(ws_block);
@@ -1851,13 +1933,14 @@ pub fn build_threadman_irx() -> Vec<u8> {
 
     b.asm.bind(ws_fail);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_SEMID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_reenable_iec);
     b.asm.nop();
 
     // ------------------------------------------------------------------------
     // `thsemap 09h` PollSema($a0 = sid) -> 0 | KE_UNKNOWN_SEMID | KE_SEMA_ZERO
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_poll_sema);
+    emit_iec_disable(&mut b.asm);
     let ps_err_unknown = b.asm.new_label();
     let ps_err_zero = b.asm.new_label();
     b.asm.blez(reg::A0, ps_err_unknown);
@@ -1877,15 +1960,15 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T3, reg::T3, -1);
     b.asm.sw(reg::T3, reg::T1, SEMA_CUR);
     b.asm.mov(reg::V0, reg::ZERO);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_reenable_iec);
     b.asm.nop();
     b.asm.bind(ps_err_unknown);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_SEMID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_reenable_iec);
     b.asm.nop();
     b.asm.bind(ps_err_zero);
     b.asm.addiu(reg::V0, reg::ZERO, KE_SEMA_ZERO);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_ret_reenable_iec);
     b.asm.nop();
 
     // ------------------------------------------------------------------------
@@ -1945,6 +2028,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // 4. Restores its own prologue frame and tail-jumps to `lbl_resched`!
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_tick);
+    emit_iec_disable(&mut b.asm);
     // Reserve `0($sp)..15($sp)` as the MIPS O32 callee argument home area so
     // alarm callbacks spilling `$a0..$a3` never clobber `$s0..$s3`/`$ra`.
     b.asm.addiu(reg::SP, reg::SP, -40);
@@ -2072,16 +2156,32 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // fallthrough directly into `lbl_resched`!
 
     // ------------------------------------------------------------------------
-    // Cooperative strict-priority scheduler and R3000A context switcher.
-    // Precondition: `$s0..$s7`, `$gp`, `$sp`, `$fp`, `$ra`, and `$v0` hold the
-    // exact live registers (and desired return value) of the calling thread!
-    // Uses ONLY `$t0..$t9`, `$v1` before the switch point.
+    // Strict-priority scheduler and R3000A context switcher, shared by
+    // cooperative thread calls (`lbl_resched`, `$v1 = 0`) and preemptive
+    // hardware IRQ dispatch (`lbl_resched_from_irq`, `$v1 = 1`).
+    // Precondition for `lbl_resched`: `$s0..$s7`, `$gp`, `$sp`, `$fp`, `$ra`,
+    // and `$v0` hold the exact live registers (and return value) of the calling
+    // thread. Uses ONLY `$t0..$t9`, `$v1`, `$k0`, `$k1` before the switch point.
+    // `TCB_IS_FRESH` encoding:
+    // - `0`: cooperatively suspended (context in `TCB_CTX_*`)
+    // - `1`: newly started thread (enter `TCB_ENTRY($a0, $a1)`)
+    // - `2`: preempted by hardware IRQ (160-byte full frame at `TCB_CTX_SP`)
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_resched);
+    emit_iec_disable(&mut b.asm);
+    b.asm.mov(reg::V1, reg::ZERO); // from_irq = 0
+    let sch_common = b.asm.new_label();
+    b.asm.beq(reg::ZERO, reg::ZERO, sch_common);
+    b.asm.nop();
+
+    b.asm.bind(lbl_resched_from_irq);
+    b.asm.addiu(reg::V1, reg::ZERO, 1); // from_irq = 1
+
+    b.asm.bind(sch_common);
     b.asm.mov(reg::T2, reg::ZERO); // best_tid
     b.asm.addiu(reg::T3, reg::ZERO, 0x7FFF); // best_prio
     b.asm.addiu(reg::T4, reg::ZERO, -1); // best_seq
-    b.asm.addiu(reg::T0, reg::ZERO, 1); // tid = 1..=31
+    b.asm.addiu(reg::T0, reg::ZERO, 1); // tid = 1..=59
     let sch_scan = b.asm.here();
     let sch_next = b.asm.new_label();
     let sch_done = b.asm.new_label();
@@ -2135,8 +2235,9 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T6, reg::T6, STATE_TH_TCB_TABLE);
     b.asm.addiu(reg::T7, reg::ZERO, THS_RUN);
     b.asm.sw(reg::T7, reg::T6, TCB_STATUS);
-    b.asm.jr(reg::RA);
+    b.asm.bne(reg::V1, reg::ZERO, lbl_irq_return);
     b.asm.nop();
+    emit_jr_maybe_rfe(&mut b.asm, reg::RA);
 
     // Context switch: `old_tid = $t5`, `new_tid = $t2`.
     b.asm.bind(sch_switch);
@@ -2151,7 +2252,10 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.sw(reg::T8, reg::T6, TCB_STATUS);
     b.asm.bind(sch_old_not_run);
     let sch_skip_save = b.asm.new_label();
+    let sch_save_irq = b.asm.new_label();
     b.asm.beq(reg::T7, reg::ZERO, sch_skip_save); // skip if deleted by ExitDeleteThread
+    b.asm.nop();
+    b.asm.bne(reg::V1, reg::ZERO, sch_save_irq);
     b.asm.nop();
     b.asm.sw(reg::S0, reg::T6, TCB_CTX_S0);
     b.asm.sw(reg::S1, reg::T6, TCB_CTX_S1);
@@ -2168,6 +2272,15 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.sw(reg::RA, reg::T6, TCB_CTX_PC);
     b.asm.sw(reg::V0, reg::T6, TCB_CTX_V0);
     b.asm.sw(reg::ZERO, reg::T6, TCB_IS_FRESH);
+    b.asm.beq(reg::ZERO, reg::ZERO, sch_skip_save);
+    b.asm.nop();
+
+    // Outgoing thread was preempted by a hardware IRQ: its full 160-byte frame
+    // already resides at `$sp`; record `$sp` and mark `TCB_IS_FRESH = 2`.
+    b.asm.bind(sch_save_irq);
+    b.asm.sw(reg::SP, reg::T6, TCB_CTX_SP);
+    b.asm.addiu(reg::T8, reg::ZERO, 2);
+    b.asm.sw(reg::T8, reg::T6, TCB_IS_FRESH);
 
     b.asm.bind(sch_skip_save);
     b.asm.sw(reg::T2, reg::ZERO, STATE_TH_CUR_TID);
@@ -2178,10 +2291,14 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.lw(reg::T8, reg::T7, TCB_IS_FRESH);
     b.asm.nop();
     let sch_fresh = b.asm.new_label();
+    let sch_resume_irq = b.asm.new_label();
+    b.asm.addiu(reg::T9, reg::ZERO, 2);
+    b.asm.beq(reg::T8, reg::T9, sch_resume_irq);
+    b.asm.nop();
     b.asm.bne(reg::T8, reg::ZERO, sch_fresh);
     b.asm.nop();
 
-    // Resume switched-out thread.
+    // Resume cooperatively switched-out thread (`TCB_IS_FRESH == 0`).
     b.asm.lw(reg::S0, reg::T7, TCB_CTX_S0);
     b.asm.lw(reg::S1, reg::T7, TCB_CTX_S1);
     b.asm.lw(reg::S2, reg::T7, TCB_CTX_S2);
@@ -2197,10 +2314,9 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.lw(reg::V0, reg::T7, TCB_CTX_V0);
     b.asm.lw(reg::T9, reg::T7, TCB_CTX_PC);
     b.asm.nop(); // load-delay slot for $t9
-    b.asm.jr(reg::T9);
-    b.asm.nop();
+    emit_jr_maybe_rfe(&mut b.asm, reg::T9);
 
-    // Start newly started thread: enter `entry($a0, $a1)` with `$ra = lbl_exit_th`.
+    // Start newly started thread (`TCB_IS_FRESH == 1`): enter `entry($a0, $a1)`.
     b.asm.bind(sch_fresh);
     b.asm.sw(reg::ZERO, reg::T7, TCB_IS_FRESH);
     b.asm.mov(reg::S0, reg::ZERO);
@@ -2218,7 +2334,181 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.lw(reg::A1, reg::T7, TCB_CTX_A1);
     b.asm.lw(reg::T9, reg::T7, TCB_ENTRY);
     b.la_reloc(reg::RA, lbl_exit_th); // fills load-delay slot of $t9
-    b.asm.jr(reg::T9);
+    emit_jr_maybe_rfe(&mut b.asm, reg::T9);
+
+    // Resume IRQ-preempted thread (`TCB_IS_FRESH == 2`): restore its `$sp`
+    // pointing to the 160-byte IRQ frame, arm `COP0.SR = 0x0404` when `IM2` is
+    // active, and exit through `lbl_irq_return` (`jr $k0; rfe`).
+    b.asm.bind(sch_resume_irq);
+    b.asm.sw(reg::ZERO, reg::T7, TCB_IS_FRESH);
+    b.asm.lw(reg::SP, reg::T7, TCB_CTX_SP);
+    b.asm.mfc0(reg::K0, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::K1, reg::K0, 0x0400);
+    let sch_irq_no_sr = b.asm.new_label();
+    b.asm.beq(reg::K1, reg::ZERO, sch_irq_no_sr);
+    b.asm.nop();
+    b.asm.ori(reg::K0, reg::ZERO, 0x0404);
+    b.asm.mtc0(reg::K0, cop0::STATUS);
+    b.asm.nop();
+    b.asm.bind(sch_irq_no_sr);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_irq_return);
+    b.asm.nop();
+
+    // ------------------------------------------------------------------------
+    // Preemptive R3000A hardware Interrupt (ExcCode 0) handler registered at
+    // `STATE_EXCEP_TABLE[0]`. Saves all 28 live GPRs + LO/HI/EPC + prior
+    // `STATE_INTR_DEPTH` in a 160-byte frame on the interrupted thread's `$sp`,
+    // services `STATE_VBLANK_POLL_FN` plus any remaining unmasked `I_STAT` bits
+    // (`0..25`), and preemptively reschedules when `old_depth == 0`.
+    // ------------------------------------------------------------------------
+    // Exact 28 saved user/kernel GPRs (excluding `$zero`, `$k0`, `$k1`, `$sp`):
+    // `SP+0..15` O32 arg home, `SP+16..127` 28 GPRs, `SP+132` LO, `SP+136` HI,
+    // `SP+140` EPC, `SP+144` saved `STATE_INTR_DEPTH`.
+    const IRQ_SAVED_GPRS: [(u8, i16); 28] = [
+        (reg::AT, 16),
+        (reg::V0, 20),
+        (reg::V1, 24),
+        (reg::A0, 28),
+        (reg::A1, 32),
+        (reg::A2, 36),
+        (reg::A3, 40),
+        (reg::T0, 44),
+        (reg::T1, 48),
+        (reg::T2, 52),
+        (reg::T3, 56),
+        (reg::T4, 60),
+        (reg::T5, 64),
+        (reg::T6, 68),
+        (reg::T7, 72),
+        (reg::S0, 76),
+        (reg::S1, 80),
+        (reg::S2, 84),
+        (reg::S3, 88),
+        (reg::S4, 92),
+        (reg::S5, 96),
+        (reg::S6, 100),
+        (reg::S7, 104),
+        (reg::T8, 108),
+        (reg::T9, 112),
+        (reg::GP, 116),
+        (reg::FP, 120),
+        (reg::RA, 124),
+    ];
+
+    b.asm.bind(lbl_irq_handler);
+    b.asm.addiu(reg::SP, reg::SP, -160);
+    for &(r, off) in &IRQ_SAVED_GPRS {
+        b.asm.sw(r, reg::SP, off);
+    }
+    b.asm.mflo(reg::T0);
+    b.asm.mfhi(reg::T1);
+    b.asm.mfc0(reg::T2, cop0::EPC);
+    b.asm.sw(reg::T0, reg::SP, 132);
+    b.asm.sw(reg::T1, reg::SP, 136);
+    b.asm.sw(reg::T2, reg::SP, 140);
+
+    // Save and increment `STATE_INTR_DEPTH`.
+    b.asm.lw(reg::S0, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.nop();
+    b.asm.sw(reg::S0, reg::SP, 144);
+    b.asm.addiu(reg::T0, reg::S0, 1);
+    b.asm.sw(reg::T0, reg::ZERO, STATE_INTR_DEPTH);
+
+    // 1. Run `STATE_VBLANK_POLL_FN` (handles VBlank 0/11, per-channel DMA ch
+    //    0..6 & ch 7..9/11..12, SPU2 9, SIO2 17, CDVD 2, and Timers 0..5).
+    let irq_after_vblank = b.asm.new_label();
+    b.asm.lw(reg::T0, reg::ZERO, STATE_VBLANK_POLL_FN);
+    b.asm.nop();
+    b.asm.beq(reg::T0, reg::ZERO, irq_after_vblank);
+    b.asm.nop();
+    b.asm.jalr(reg::RA, reg::T0);
+    b.asm.nop();
+    b.asm.bind(irq_after_vblank);
+
+    // 2. Drain any remaining unmasked `I_STAT & I_MASK` bits (`0..25`) so an
+    //    unhandled unmasked IRQ line can never re-enter in an infinite loop.
+    let irq_drained = b.asm.new_label();
+    b.asm.li32(reg::T0, IOP_I_STAT);
+    b.asm.lw(reg::S1, reg::T0, 0);
+    b.asm.li32(reg::T1, IOP_I_MASK);
+    b.asm.lw(reg::T2, reg::T1, 0);
+    b.asm.nop();
+    b.asm.and(reg::S1, reg::S1, reg::T2);
+    b.asm.beq(reg::S1, reg::ZERO, irq_drained);
+    b.asm.nop();
+    b.asm.mov(reg::S2, reg::ZERO); // irq = 0..25
+    let irq_drain_loop = b.asm.here();
+    let irq_drain_next = b.asm.new_label();
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sllv(reg::T0, reg::T0, reg::S2);
+    b.asm.and(reg::T1, reg::S1, reg::T0);
+    b.asm.beq(reg::T1, reg::ZERO, irq_drain_next);
+    b.asm.nop();
+    // Acknowledge `I_STAT` bit `$s2` (write-0-to-clear).
+    b.asm.li32(reg::T2, IOP_I_STAT);
+    b.asm.nor(reg::T3, reg::T0, reg::ZERO);
+    b.asm.sw(reg::T3, reg::T2, 0);
+    // Invoke registered `STATE_INTR_TABLE[$s2]` handler if non-null.
+    b.asm.sll(reg::T2, reg::S2, 3);
+    b.asm.lw(reg::T4, reg::T2, STATE_INTR_TABLE);
+    b.asm.lw(reg::A0, reg::T2, STATE_INTR_TABLE + 4);
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, irq_drain_next);
+    b.asm.nop();
+    b.asm.addiu(reg::T5, reg::S0, 1);
+    b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+    b.asm.bind(irq_drain_next);
+    b.asm.addiu(reg::S2, reg::S2, 1);
+    b.asm.sltiu(reg::T0, reg::S2, 26);
+    b.asm.bne(reg::T0, reg::ZERO, irq_drain_loop);
+    b.asm.nop();
+
+    // 3. Restore prior `STATE_INTR_DEPTH`. Preemptively reschedule only when
+    //    we interrupted normal thread context (`old_depth == 0`).
+    b.asm.bind(irq_drained);
+    b.asm.lw(reg::S0, reg::SP, 144);
+    b.asm.nop();
+    b.asm.sw(reg::S0, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.beq(reg::S0, reg::ZERO, lbl_resched_from_irq);
+    b.asm.nop();
+
+    // Restore full 160-byte IRQ frame and atomically return via `jr $k0; rfe`.
+    b.asm.bind(lbl_irq_return);
+    b.asm.lw(reg::T0, reg::SP, 132); // LO
+    b.asm.lw(reg::T1, reg::SP, 136); // HI
+    b.asm.nop();
+    b.asm.mtlo(reg::T0);
+    b.asm.mthi(reg::T1);
+    for &(r, off) in &IRQ_SAVED_GPRS {
+        b.asm.lw(r, reg::SP, off);
+    }
+    b.asm.lw(reg::K0, reg::SP, 140); // EPC
+    b.asm.addiu(reg::SP, reg::SP, 160); // fills load-delay slot of $k0 & $ra
+    b.asm.jr(reg::K0);
+    b.asm.rfe();
+
+    // Shared return tails that re-enable `COP0.STATUS.IEc` when `IM2` is set.
+    b.asm.bind(lbl_ret_if_t8_reenable_iec);
+    b.asm.bne(reg::T8, reg::ZERO, lbl_ret_reenable_iec);
+    b.asm.nop();
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.asm.bind(lbl_ret_reenable_iec);
+    let ret_no_iec = b.asm.new_label();
+    b.asm.mfc0(reg::T9, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T8, reg::T9, 0x0400);
+    b.asm.beq(reg::T8, reg::ZERO, ret_no_iec);
+    b.asm.nop();
+    b.asm.ori(reg::T9, reg::T9, 1);
+    b.asm.mtc0(reg::T9, cop0::STATUS);
+    b.asm.nop();
+    b.asm.bind(ret_no_iec);
+    b.asm.jr(reg::RA);
     b.asm.nop();
 
     // ------------------------------------------------------------------------
@@ -2373,6 +2663,7 @@ fn emit_thevent(b: &mut IrxBuilder, shared: &ThreadmanShared, evf: &EventLabels)
     // 06h/07h SetEventFlag / iSetEventFlag($a0 = efid, $a1 = bits) -> 0 | KE_UNKNOWN_EVFID.
     let sef_body = b.asm.new_label();
     b.asm.bind(evf.set);
+    emit_iec_disable(&mut b.asm);
     b.asm.addiu(reg::T8, reg::ZERO, 1);
     b.asm.beq(reg::ZERO, reg::ZERO, sef_body);
     b.asm.nop();
@@ -2513,6 +2804,7 @@ fn emit_thevent(b: &mut IrxBuilder, shared: &ThreadmanShared, evf: &EventLabels)
     b.asm.nop();
 
     b.asm.bind(sef_done);
+    b.asm.mov(reg::T8, reg::S2); // preserve do_resched for non-resched return
     b.asm.and(reg::T7, reg::S2, reg::S3); // do_resched && woke_any
     b.asm.lw(reg::S0, reg::SP, 0);
     b.asm.lw(reg::S1, reg::SP, 4);
@@ -2523,16 +2815,21 @@ fn emit_thevent(b: &mut IrxBuilder, shared: &ThreadmanShared, evf: &EventLabels)
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.bne(reg::T7, reg::ZERO, shared.lbl_resched);
     b.asm.nop();
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
 
     b.asm.bind(sef_fail);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_EVFID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
 
     // 08h/09h ClearEventFlag / iClearEventFlag($a0 = efid, $a1 = bits) -> 0 | KE_UNKNOWN_EVFID.
     b.asm.bind(evf.clear);
+    b.asm.mfc0(reg::T8, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T9, reg::T8, 0xFFFE);
+    b.asm.mtc0(reg::T9, cop0::STATUS);
+    b.asm.nop();
     let clref_fail = b.asm.new_label();
     b.asm.blez(reg::A0, clref_fail);
     b.asm.nop();
@@ -2549,20 +2846,24 @@ fn emit_thevent(b: &mut IrxBuilder, shared: &ThreadmanShared, evf: &EventLabels)
     b.asm.and(reg::T3, reg::T3, reg::A1);
     b.asm.sw(reg::T3, reg::T1, EF_CUR_BITS);
     b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
     b.asm.jr(reg::RA);
     b.asm.nop();
     b.asm.bind(clref_fail);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_EVFID);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
     // 0Ah/0Bh WaitEventFlag / PollEventFlag($a0 = efid, $a1 = pattern, $a2 = mode, $a3 = resbits).
     let wef_body = b.asm.new_label();
     b.asm.bind(evf.wait);
+    emit_iec_disable(&mut b.asm);
     b.asm.addiu(reg::T8, reg::ZERO, 1); // blocking = 1
     b.asm.beq(reg::ZERO, reg::ZERO, wef_body);
     b.asm.nop();
     b.asm.bind(evf.poll);
+    emit_iec_disable(&mut b.asm);
     b.asm.mov(reg::T8, reg::ZERO); // blocking = 0
 
     b.asm.bind(wef_body);
@@ -2625,7 +2926,7 @@ fn emit_thevent(b: &mut IrxBuilder, shared: &ThreadmanShared, evf: &EventLabels)
     b.asm.sw(reg::ZERO, reg::T1, EF_CUR_BITS);
     b.asm.bind(wef_no_clr);
     b.asm.mov(reg::V0, reg::ZERO);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
 
     b.asm.bind(wef_nomatch);
@@ -2659,19 +2960,19 @@ fn emit_thevent(b: &mut IrxBuilder, shared: &ThreadmanShared, evf: &EventLabels)
 
     b.asm.bind(wef_err_unknown);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_EVFID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
     b.asm.bind(wef_err_ilpat);
     b.asm.addiu(reg::V0, reg::ZERO, KE_EVF_ILPAT);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
     b.asm.bind(wef_err_multi);
     b.asm.addiu(reg::V0, reg::ZERO, KE_EVF_MULTI);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
     b.asm.bind(wef_err_cond);
     b.asm.addiu(reg::V0, reg::ZERO, KE_EVF_COND);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
 
     // 0Dh/0Eh ReferEventFlagStatus / iReferEventFlagStatus($a0 = efid, $a1 = info).
@@ -2797,6 +3098,7 @@ fn emit_thmsgbx(b: &mut IrxBuilder, shared: &ThreadmanShared, mbx: &MbxLabels) {
     // Circular singly-linked `iop_message_t { next (+0), u8 priority (+4) }`.
     let sm_body = b.asm.new_label();
     b.asm.bind(mbx.send);
+    emit_iec_disable(&mut b.asm);
     b.asm.addiu(reg::T8, reg::ZERO, 1);
     b.asm.beq(reg::ZERO, reg::ZERO, sm_body);
     b.asm.nop();
@@ -2958,27 +3260,30 @@ fn emit_thmsgbx(b: &mut IrxBuilder, shared: &ThreadmanShared, mbx: &MbxLabels) {
     b.asm.sw(reg::T0, reg::S0, MBX_MSG_CNT);
 
     b.asm.bind(sm_enq_done);
+    b.asm.mov(reg::T8, reg::S2);
     b.asm.lw(reg::S0, reg::SP, 0);
     b.asm.lw(reg::S1, reg::SP, 4);
     b.asm.lw(reg::S2, reg::SP, 8);
     b.asm.lw(reg::RA, reg::SP, 12);
     b.asm.addiu(reg::SP, reg::SP, 16);
     b.asm.mov(reg::V0, reg::ZERO);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
 
     b.asm.bind(sm_fail);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_MBXID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_if_t8_reenable_iec);
     b.asm.nop();
 
     // 08h/09h ReceiveMbx / PollMbx($a0 = void **msg_out, $a1 = mbxid) -> 0 | err.
     let rm_body = b.asm.new_label();
     b.asm.bind(mbx.receive);
+    emit_iec_disable(&mut b.asm);
     b.asm.addiu(reg::T8, reg::ZERO, 1); // blocking = 1
     b.asm.beq(reg::ZERO, reg::ZERO, rm_body);
     b.asm.nop();
     b.asm.bind(mbx.poll);
+    emit_iec_disable(&mut b.asm);
     b.asm.mov(reg::T8, reg::ZERO); // blocking = 0
 
     b.asm.bind(rm_body);
@@ -3017,13 +3322,13 @@ fn emit_thmsgbx(b: &mut IrxBuilder, shared: &ThreadmanShared, mbx: &MbxLabels) {
     b.asm.sw(reg::T6, reg::T1, MBX_HEAD);
     b.asm.sw(reg::T6, reg::T5, 0); // tail->next = new_head
     b.asm.mov(reg::V0, reg::ZERO);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
     b.asm.bind(rm_last);
     b.asm.sw(reg::ZERO, reg::T1, MBX_HEAD);
     b.asm.sw(reg::ZERO, reg::T1, MBX_TAIL);
     b.asm.mov(reg::V0, reg::ZERO);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
 
     b.asm.bind(rm_empty);
@@ -3056,11 +3361,11 @@ fn emit_thmsgbx(b: &mut IrxBuilder, shared: &ThreadmanShared, mbx: &MbxLabels) {
 
     b.asm.bind(rm_err_unknown);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_MBXID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
     b.asm.bind(rm_err_nomsg);
     b.asm.addiu(reg::V0, reg::ZERO, KE_MBOX_NOMSG);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
 
     // 0Bh/0Ch ReferMbxStatus / iReferMbxStatus($a0 = mbxid, $a1 = info).
@@ -4514,6 +4819,8 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.addiu(reg::SP, reg::SP, -32);
     b.asm.sw(reg::S0, reg::SP, 16);
     b.asm.sw(reg::RA, reg::SP, 20);
+    b.asm.sw(reg::S1, reg::SP, 24);
+    b.asm.sw(reg::S2, reg::SP, 28);
     b.asm.mov(reg::S0, reg::T2); // latched IRQ bits
 
     // Bit 3: IOP DMA (`IopIrq::Dma`): dispatch per-channel `STATE_DMA_INTR_TABLE`
@@ -4677,6 +4984,7 @@ pub fn build_vblank_irx() -> Vec<u8> {
     .enumerate()
     {
         let next_tmr = b.asm.new_label();
+        let try_ovf = b.asm.new_label();
         let try_intr = b.asm.new_label();
         b.asm.li32(reg::T1, 1u32 << irq_bit);
         b.asm.and(reg::T3, reg::S0, reg::T1);
@@ -4687,22 +4995,53 @@ pub fn build_vblank_irx() -> Vec<u8> {
         b.asm.li32(reg::T1, !(1u32 << irq_bit));
         b.asm.sw(reg::T1, reg::T0, 0);
         b.asm.li32(reg::T0, tmr_base);
-        b.asm.lw(reg::T2, reg::T0, 4); // clears hardware CMP/OVF flags
-        // Prefer TIMEMANI compare handler, then overflow handler, then INTRMANI handler.
+        b.asm.lw(reg::S1, reg::T0, 4); // clears hardware CMP (bit 11) / OVF (bit 12)
+        b.asm.mov(reg::S2, reg::ZERO); // handled_by_timr = 0
+        // Dispatch TIMEMANI compare handler (`+0/+4`) and/or overflow handler (`+8/+12`).
         let h_off = STATE_TIMR_HANDLERS + (ti as i16) * 16;
         b.asm.lw(reg::T4, reg::ZERO, h_off); // cmp_fn
         b.asm.lw(reg::A0, reg::ZERO, h_off + 4); // cmp_arg
+        b.asm.lw(reg::T6, reg::ZERO, h_off + 8); // ovf_fn
         b.asm.nop();
-        b.asm.beq(reg::T4, reg::ZERO, try_intr);
+        b.asm.beq(reg::T4, reg::ZERO, try_ovf);
         b.asm.nop();
+        // If both cmp_fn and ovf_fn are set, check CMP flag (bit 11); otherwise fire cmp_fn.
+        let fire_cmp = b.asm.new_label();
+        b.asm.beq(reg::T6, reg::ZERO, fire_cmp);
+        b.asm.nop();
+        b.asm.andi(reg::T7, reg::S1, 0x0800);
+        b.asm.beq(reg::T7, reg::ZERO, try_ovf);
+        b.asm.nop();
+        b.asm.bind(fire_cmp);
+        b.asm.addiu(reg::S2, reg::ZERO, 1);
         b.asm.addiu(reg::T5, reg::ZERO, 1);
         b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
         b.asm.jalr(reg::RA, reg::T4);
         b.asm.nop();
         b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
-        b.asm.beq(reg::ZERO, reg::ZERO, next_tmr);
+        b.asm.bind(try_ovf);
+        b.asm.lw(reg::T4, reg::ZERO, h_off + 8); // ovf_fn
+        b.asm.lw(reg::A0, reg::ZERO, h_off + 12); // ovf_arg
+        b.asm.lw(reg::T6, reg::ZERO, h_off); // cmp_fn
         b.asm.nop();
+        b.asm.beq(reg::T4, reg::ZERO, try_intr);
+        b.asm.nop();
+        let fire_ovf = b.asm.new_label();
+        b.asm.beq(reg::T6, reg::ZERO, fire_ovf);
+        b.asm.nop();
+        b.asm.andi(reg::T7, reg::S1, 0x1000);
+        b.asm.beq(reg::T7, reg::ZERO, try_intr);
+        b.asm.nop();
+        b.asm.bind(fire_ovf);
+        b.asm.addiu(reg::S2, reg::ZERO, 1);
+        b.asm.addiu(reg::T5, reg::ZERO, 1);
+        b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+        b.asm.jalr(reg::RA, reg::T4);
+        b.asm.nop();
+        b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
         b.asm.bind(try_intr);
+        b.asm.bne(reg::S2, reg::ZERO, next_tmr);
+        b.asm.nop();
         b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_TABLE + (irq_bit as i16) * 8);
         b.asm.lw(reg::A0, reg::ZERO, STATE_INTR_TABLE + (irq_bit as i16) * 8 + 4);
         b.asm.nop();
@@ -4757,6 +5096,8 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.bind(poll_done);
     b.asm.lw(reg::S0, reg::SP, 16);
     b.asm.lw(reg::RA, reg::SP, 20);
+    b.asm.lw(reg::S1, reg::SP, 24);
+    b.asm.lw(reg::S2, reg::SP, 28);
     b.asm.addiu(reg::SP, reg::SP, 32);
     b.asm.bind(poll_fast_ret);
     b.asm.jr(reg::RA);
@@ -4935,6 +5276,10 @@ mod tests {
     struct IopTestVm {
         ram: Vec<u8>,
         regs: [u32; 32],
+        hi: u32,
+        lo: u32,
+        cop0_sr: u32,
+        cop0_epc: u32,
         pc: u32,
         next_pc: u32,
         load_delay: Option<(usize, u32)>,
@@ -4985,6 +5330,10 @@ mod tests {
             let mut vm = Self {
                 ram,
                 regs: [0u32; 32],
+                hi: 0,
+                lo: 0,
+                cop0_sr: 0,
+                cop0_epc: 0,
                 pc: 0,
                 next_pc: 0,
                 load_delay: None,
@@ -5033,6 +5382,13 @@ mod tests {
                 let next_flags = (cur & 0x3F00_0000) & !(val & 0x3F00_0000);
                 let next = (val & 0x003F_1FFF) | next_flags;
                 wr32(&mut self.ram, off, next);
+                return;
+            }
+            // Model IOP INTC `I_STAT` (`0x1F80_1070`) write-0-to-clear semantics.
+            if addr == IOP_I_STAT {
+                let off = (addr & 0x001F_FFFF) as usize;
+                let cur = rd32(&self.ram, off);
+                wr32(&mut self.ram, off, cur & val);
                 return;
             }
             wr32(&mut self.ram, (addr & 0x001F_FFFF) as usize, val);
@@ -5165,6 +5521,20 @@ mod tests {
                         write_reg = Some((rd, pc.wrapping_add(8)));
                         next_next_pc = target;
                     }
+                    0x10 => {
+                        write_reg = Some((rd, self.hi));
+                    }
+                    0x11 => {
+                        check_read(rs);
+                        self.hi = self.regs[rs];
+                    }
+                    0x12 => {
+                        write_reg = Some((rd, self.lo));
+                    }
+                    0x13 => {
+                        check_read(rs);
+                        self.lo = self.regs[rs];
+                    }
                     0x21 => {
                         check_read(rs);
                         check_read(rt);
@@ -5283,6 +5653,29 @@ mod tests {
                 0x0F => {
                     write_reg = Some((rt, imm << 16));
                 }
+                0x10 => match rs {
+                    0x00 => {
+                        let val = match rd {
+                            12 => self.cop0_sr,
+                            14 => self.cop0_epc,
+                            _ => 0,
+                        };
+                        next_load = Some((rt, val));
+                    }
+                    0x04 => {
+                        check_read(rt);
+                        match rd {
+                            12 => self.cop0_sr = self.regs[rt],
+                            14 => self.cop0_epc = self.regs[rt],
+                            _ => {}
+                        }
+                    }
+                    0x10 if funct == 0x10 => {
+                        let sr = self.cop0_sr;
+                        self.cop0_sr = (sr & !0x000F) | ((sr & 0x003C) >> 2);
+                    }
+                    _ => panic!("unsupported COP0 insn={insn:#010x} at pc={pc:#010x}"),
+                },
                 0x20 => {
                     check_read(rs);
                     let addr = self.regs[rs].wrapping_add(simm) & 0x001F_FFFF;
@@ -6815,5 +7208,168 @@ mod tests {
         // `rd->rpcd.paddr` cleared and IOP DMA ch 10 re-armed.
         assert_eq!(vm.r32(rd), 0);
         assert_eq!(vm.r32(IOP_DMA_SIF1 + 8), 0x0100_0700);
+    }
+
+    #[test]
+    fn threadman_hardware_irq_preempts_busy_spin_thread_and_preserves_full_context() {
+        let mut vm = IopTestVm::new();
+        let irq_entry = vm.r32(STATE_EXCEP_TABLE as u32);
+        assert_ne!(irq_entry, 0, "THREADMAN _start must register STATE_EXCEP_TABLE[0]");
+
+        // Create semaphore `sid` (init=0, max=1).
+        let sparam = SCRATCH_BASE + 0x100;
+        vm.w32(sparam, 0);
+        vm.w32(sparam + 4, 0);
+        vm.w32(sparam + 8, 0);
+        vm.w32(sparam + 12, 1);
+        let sid = vm.call_export("thsemap", 0x04, &[sparam, 0, 0, 0]);
+        assert!(sid >= 1, "CreateSema failed: {sid}");
+
+        let flag_addr = SCRATCH_BASE + 0x200;
+        let out_addr = SCRATCH_BASE + 0x204;
+        vm.w32(flag_addr, 0x5000);
+        vm.w32(out_addr, 0);
+
+        let fn_wait_sema = vm.export_fn("thsemap", 0x08);
+        let fn_isig_sema = vm.export_fn("thsemap", 0x07);
+
+        // High-priority worker thread B (prio 29): waits on `sid`, clears `*flag = 0`,
+        // clobbers caller-saved registers + HI/LO to prove context isolation, and exits.
+        let mut th_b = Assembler::new(0x001D_A000);
+        th_b.addiu(reg::SP, reg::SP, -24);
+        th_b.sw(reg::RA, reg::SP, 16);
+        th_b.addiu(reg::A0, reg::ZERO, sid as i16);
+        th_b.li32(reg::T9, fn_wait_sema);
+        th_b.jalr(reg::RA, reg::T9);
+        th_b.nop();
+        th_b.li32(reg::T0, flag_addr);
+        th_b.sw(reg::ZERO, reg::T0, 0);
+        th_b.li32(reg::T0, 0xBAD0_0001);
+        th_b.li32(reg::T1, 0xBAD0_0002);
+        th_b.mthi(reg::T0);
+        th_b.mtlo(reg::T1);
+        th_b.lw(reg::RA, reg::SP, 16);
+        th_b.addiu(reg::SP, reg::SP, 24);
+        th_b.jr(reg::RA);
+        th_b.nop();
+        let th_b_addr = vm.install_code(0x001D_A000, &th_b.finish());
+
+        // Lower-priority spinning thread A (prio 30): loads sentinel values into
+        // `$t0`, `$t1`, `$s0`, `HI`, `LO`, spins on `while (*flag != 0) {}`, then
+        // verifies every sentinel survived preemption and writes `0x1337_C0DE`.
+        let mut th_a = Assembler::new(0x001D_A100);
+        th_a.li32(reg::T0, 0x1122_3344);
+        th_a.li32(reg::T1, 0x5566_7788);
+        th_a.li32(reg::S0, 0x99AA_BBCC);
+        th_a.mthi(reg::T0);
+        th_a.mtlo(reg::T1);
+        th_a.li32(reg::S1, flag_addr);
+        let spin_loop_pc = th_a.current_addr();
+        let spin_loop = th_a.here();
+        th_a.lw(reg::T2, reg::S1, 0);
+        th_a.nop();
+        th_a.bne(reg::T2, reg::ZERO, spin_loop);
+        th_a.nop();
+        // Verify registers + HI/LO preserved across IRQ preemption.
+        let fail = th_a.new_label();
+        th_a.li32(reg::T3, 0x1122_3344);
+        th_a.bne(reg::T0, reg::T3, fail);
+        th_a.nop();
+        th_a.mfhi(reg::T4);
+        th_a.bne(reg::T4, reg::T3, fail);
+        th_a.nop();
+        th_a.li32(reg::T3, 0x5566_7788);
+        th_a.bne(reg::T1, reg::T3, fail);
+        th_a.nop();
+        th_a.mflo(reg::T4);
+        th_a.bne(reg::T4, reg::T3, fail);
+        th_a.nop();
+        th_a.li32(reg::T3, 0x99AA_BBCC);
+        th_a.bne(reg::S0, reg::T3, fail);
+        th_a.nop();
+        th_a.li32(reg::T5, out_addr);
+        th_a.li32(reg::T6, 0x1337_C0DE);
+        th_a.sw(reg::T6, reg::T5, 0);
+        th_a.bind(fail);
+        th_a.jr(reg::RA);
+        th_a.nop();
+        let th_a_addr = vm.install_code(0x001D_A100, &th_a.finish());
+
+        // IRQ 14 handler (`STATE_INTR_TABLE[14]`): calls `iSignalSema(sid)`.
+        let mut isr = Assembler::new(0x001D_A200);
+        isr.addiu(reg::SP, reg::SP, -24);
+        isr.sw(reg::RA, reg::SP, 16);
+        isr.li32(reg::T9, fn_isig_sema);
+        isr.jalr(reg::RA, reg::T9);
+        isr.nop();
+        isr.lw(reg::RA, reg::SP, 16);
+        isr.addiu(reg::SP, reg::SP, 24);
+        isr.jr(reg::RA);
+        isr.nop();
+        let isr_addr = vm.install_code(0x001D_A200, &isr.finish());
+        vm.w32(STATE_INTR_TABLE as u32 + 14 * 8, isr_addr);
+        vm.w32(STATE_INTR_TABLE as u32 + 14 * 8 + 4, sid as u32);
+
+        // Create and start Thread B (prio 29) -> blocks on `WaitSema(sid)`.
+        let tp = SCRATCH_BASE + 0x300;
+        vm.w32(tp, 0x0200_0000);
+        vm.w32(tp + 4, 0);
+        vm.w32(tp + 8, th_b_addr);
+        vm.w32(tp + 12, 0x800);
+        vm.w32(tp + 16, 29);
+        let tid_b = vm.call_export("thbase", 0x04, &[tp, 0, 0, 0]);
+        assert!(tid_b >= 2);
+        assert_eq!(vm.call_export("thbase", 0x06, &[tid_b as u32, 0, 0, 0]), 0);
+
+        // Create Thread A (prio 30), enable `COP0.SR = 0x0401`, and start it.
+        vm.w32(tp + 8, th_a_addr);
+        vm.w32(tp + 16, 30);
+        let tid_a = vm.call_export("thbase", 0x04, &[tp, 0, 0, 0]);
+        assert!(tid_a >= 2);
+        vm.cop0_sr = 0x0401;
+        vm.regs[reg::A0 as usize] = tid_a as u32;
+        vm.regs[reg::A1 as usize] = 0;
+        vm.regs[reg::RA as usize] = HALT_RA;
+        let fn_start = vm.export_fn("thbase", 0x06);
+        vm.pc = fn_start;
+        vm.next_pc = fn_start + 4;
+        vm.load_delay = None;
+
+        // Run until Thread A is actively spinning inside `spin_loop` with `SR == 0x0401`.
+        for _ in 0..5_000 {
+            vm.step();
+            if vm.pc == spin_loop_pc {
+                break;
+            }
+        }
+        assert_eq!(vm.pc, spin_loop_pc, "Thread A must reach busy-wait loop");
+        assert_eq!(vm.cop0_sr, 0x0401, "Thread A must run with IM2 | IEc enabled");
+        assert_eq!(vm.r32(STATE_TH_CUR_TID as u32), tid_a as u32);
+
+        // Deliver hardware R3000A Interrupt (ExcCode 0) for unmasked IRQ 14!
+        wr32(&mut vm.ram, (IOP_I_STAT & 0x001F_FFFF) as usize, 1u32 << 14);
+        vm.w32(IOP_I_MASK, 1u32 << 14);
+        vm.cop0_epc = vm.pc;
+        vm.cop0_sr = 0x0404; // hardware shifts IEc -> IEp, clears IEc
+        vm.pc = irq_entry;
+        vm.next_pc = irq_entry + 4;
+        vm.load_delay = None;
+
+        // Run until both Thread B and Thread A finish and return to Thread 1 (`HALT_RA`).
+        for _ in 0..20_000 {
+            if vm.pc == HALT_RA {
+                break;
+            }
+            vm.step();
+        }
+        assert_eq!(vm.pc, HALT_RA, "Thread A and B must complete and return to Thread 1");
+        assert_eq!(vm.r32(flag_addr), 0, "preempting Thread B must clear flag");
+        assert_eq!(
+            vm.r32(out_addr),
+            0x1337_C0DE,
+            "Thread A must exit spin loop with all GPRs and HI/LO preserved"
+        );
+        assert_eq!(vm.cop0_sr, 0x0401, "COP0.SR must return to IM2 | IEc after preemption");
+        assert_eq!(vm.r32(IOP_I_STAT), 0, "I_STAT bit 14 must be cleared");
     }
 }
