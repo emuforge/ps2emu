@@ -74,6 +74,7 @@ display controller reads out the 1x RGBA8888 picture from VRAM via `DisplayCircu
   scissor, alpha test (`ATST`/`AFAIL`), destination alpha test (`DATE`/`DATM` per format), depth test
   (`ZTE`/`ZTST`), alpha blending `(((A - B) * C) >> 7) + D` with `COLCLAMP`, and `FBMASK` applied before
   format conversion (ps2tek, "GS Textures", "GS Fog", "GS Alpha Blending", "GS Tests and Pixel Control").
+  The order of the tests, and of the clamp after the blend, is in two patents, US 7,084,927 B2 and US 6,891,544 B2.
 - **Where a pixel is sampled:** a sprite covers the pixels whose integer position is in `[min, max)` along each
   axis, and takes its texture coordinates at that position. No document says so; games' sprites do. Soulcalibur II
   copies its picture in strips such as X 64.0 to 127.5 with U 64.5 to 128.0. Only samples at integer positions leave
@@ -146,6 +147,7 @@ Known differences of the Vulkan renderer at 1x:
 | `FBMASK` of part of a channel | the channel is written whole |
 | `COLCLAMP = 0` | clamps |
 | blending between Cs and Cd | rounds to the nearest value instead of down, and many thin layers add up |
+| `Cs * C` above 255, less `Cd * (C - 1)` | `Cs * C` is held at 255 before the rest is taken off, up to 43 off in the test |
 | `As` above `80h` | counts as `80h` where Cd is multiplied by it, unless a blend between Cs and Cd has one alpha for the whole primitive |
 | `(Cd - Cs) * C + Cd`, `(Cs - Cd) * FIX`, `(Cd - Cs) * FIX` and a few with `Ad` | another equation is used; `Cd * Ad + Cd` leaves Cd as it is |
 | `FBA` | where Cd is multiplied by `As`, bit 7 counts in the blend too |
@@ -172,7 +174,12 @@ Known differences of the Vulkan renderer at 1x:
   (`EXTBUF`/`EXTDATA`/`EXTWRITE`) await a public specification or hardware test programs.
 - **Pixel order and undocumented registers:** the sources of [the block tables](#the-order-of-pixels-in-memory) and of
   [the bit layouts](#registers-without-a-documented-bit-layout) that the code uses, and how `DIMX` and `DTHE` dither.
+  Known of dithering: it is for 16-bit targets and happens after the blend, where the pixel is formatted (US 6,891,544 B2).
+  That patent names it before the color clamp. Not known: the bits of both registers, sign and size of an entry, and
+  which entry a pixel takes.
 - **Which pixels triangles and lines cover:** triangles use a watertight top-left edge rule at pixel centers, without
   culling. Sprites are sampled at integer positions, so it may be that triangles are too. Lines take one pixel for
   each step along the longer axis, both ends included. No test in ps2autotests covers drawing.
+- **Which value of an `FBMASK` bit protects, and how the 32 bits meet a 16-bit target:** ps2tek gives the field and no more.
+  The software renderer keeps the old bit where the mask is 1, before the conversion to 16 bits. This has no source.
 - **The rounding of interpolated color, fog, Z and texture coordinates.**

@@ -2048,3 +2048,90 @@ fn a_stream_is_the_same_as_filling_the_fifo_step_by_step() {
     assert!(cycles > 200_000 && refills > 5_000, "{cycles} cycles, {refills} refills");
     assert_eq!(formats.len(), 26);
 }
+
+struct TakesAll;
+
+impl VifDirectSink for TakesAll {
+    fn on_path2_words(&mut self, qwords: &[[u32; 4]], _: Cycle) -> usize {
+        qwords.len()
+    }
+    fn on_action(&mut self, _: VifAction, _: u8, _: Cycle) -> bool {
+        true
+    }
+}
+
+#[test]
+fn an_unpack_with_nothing_left_does_not_hold_the_stream() {
+    let mut vif = Vif::new(VifUnit::Vif1);
+    let mut memory = [[0; 16]; 1024];
+    vif.phase = CmdPhase::Unpack;
+    vif.unpack.wl = 1;
+    vif.unpack.cl = 1;
+    vif.push_bytes_fast(&[0; 32]);
+    assert!(vif.can_stream());
+    vif.run_stream(&[], 100, &mut memory);
+    vif.catch_up_direct_streaming(vif.at + 1, memory.as_flattened_mut(), &mut [], &mut TakesAll);
+    assert_eq!(vif.phase, CmdPhase::Idle);
+}
+
+#[test]
+fn any_words_in_any_cuts_come_to_an_end() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move |below: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 32) % u64::from(below)) as u32
+    };
+    let (mut streamed, mut stalls) = (0, 0);
+    for round in 0..2000 {
+        // From commands that fit together to words that mean nothing.
+        let mut input = stream_of_commands(&mut next);
+        let one_in = [2, 8, 40, 400][round % 4];
+        for word in input.as_chunks_mut::<4>().0 {
+            if next(one_in) == 0 {
+                *word = next(!0).to_le_bytes();
+            }
+        }
+        let mut vif = Vif::new(VifUnit::Vif1);
+        if round % 8 >= 4 {
+            // Commands that do not exist are passed over.
+            vif.write32(REG_ERR, err::ME1, 0);
+        }
+        let mut data = vec![0u8; 0x4000];
+        let mut code = vec![0u8; 0x4000];
+        let (mut fed, mut turns) = (0, 0);
+        while fed < input.len() || vif.fifo_len > 0 {
+            turns += 1;
+            assert!(
+                turns < 100_000,
+                "round {round} does not end: {:?} {:08X}",
+                vif.phase,
+                vif.code
+            );
+            // What it waits for comes at some time.
+            vif.signals.vu_running &= next(3) == 0;
+            vif.signals.gif_path2_ready = next(3) != 0;
+            if vif.stat & stat::STALL_MASK != 0 {
+                stalls += 1;
+                vif.write32(REG_FBRST, fbrst::STC, vif.at);
+            }
+            let room = vif.fifo_free_qwords() * 16;
+            fed += vif.push_bytes_fast(&input[fed..][..(input.len() - fed).min(room)]) * 16;
+            let from = vif.at;
+            if vif.can_stream() {
+                let ready = if vif.fifo_len == 16 { next(60) as usize * 16 } else { 0 };
+                let more = &input[fed..][..ready.min(input.len() - fed)];
+                let limit = 1 + Cycle::from(next(400));
+                let memory = data.as_chunks_mut::<16>().0.try_into().unwrap();
+                let (took, _) = vif.run_stream(more, limit, memory);
+                assert!((from..=from + limit).contains(&vif.at), "round {round}");
+                streamed += vif.at - from;
+                fed += took * 16;
+            }
+            let to = vif.at + 1 + Cycle::from(next(24));
+            vif.catch_up_direct_streaming(to, &mut data, &mut code, &mut TakesAll);
+        }
+    }
+    assert!(streamed > 100_000 && stalls > 1_000, "{streamed} cycles, {stalls} stalls");
+}
