@@ -183,6 +183,16 @@ pub const STATE_CDVD_CALLBACK_FN: i16 = 0x0CCC;
 /// Last observed 32-bit IOP hardware Timer 5 counter value (`0xBF80_14A0`)
 /// used by `THREADMAN` to advance `STATE_TH_SYSTIME_LO/HI` at exact 36.864 MHz (`0x0CD0`).
 pub const STATE_TH_SYSTIME_HW_LAST: i16 = 0x0CD0;
+/// Non-zero while any `THREADMAN` alarm or `DelayThread` timer may be pending (`0x0CD4`).
+/// Self-cleared by `STATE_TH_TICK_FN` when a full scan observes zero active timers,
+/// letting `LOADCORE`'s idle loop stay purely in pollable MMIO reads while idle.
+pub const STATE_TH_HAS_TIMERS: i16 = 0x0CD4;
+/// Low 32 bits of the earliest pending `THREADMAN` alarm or `DelayThread` expiration
+/// timestamp (`0x0CD8`, `0` with `HI == 0` means uncomputed).
+pub const STATE_TH_NEXT_EXP_LO: i16 = 0x0CD8;
+/// High 32 bits of the earliest pending `THREADMAN` alarm or `DelayThread` expiration
+/// timestamp (`0x0CDC`).
+pub const STATE_TH_NEXT_EXP_HI: i16 = 0x0CDC;
 /// `INTRMANI` per-channel IOP DMA IRQ handler table: 13 entries x 8 bytes
 /// `{ fn, arg }` for DMA channels `0..=12` (`irq 32..=38` -> ch `0..=6` in
 /// `DICR`, `irq 40..=45` -> ch `7..=12` in `DICR2`; `0x0E00..0x0E68`).

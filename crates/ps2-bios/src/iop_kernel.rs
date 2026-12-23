@@ -34,9 +34,9 @@ use crate::iop_state::{
     STATE_SIF_EE_RECV, STATE_SIF_INIT_DONE, STATE_SIF_IOP_RECV, STATE_SIF_RPC_HEAD,
     STATE_SIF_RPC_QUEUE_HEAD, STATE_SIF_SREG_BASE, STATE_SIF_USR_CMDS, STATE_SIF0_TAG_BUF,
     STATE_SIF1_USER_CB_ARG, STATE_SIF1_USER_CB_FN, STATE_SIFCMD_DMA_LIST, STATE_SIFCMD_TX_BUF,
-    STATE_SYSMEM_KPRINTF_CTX, STATE_SYSMEM_KPRINTF_FN, STATE_SYSMEM_TOTAL, STATE_TH_TICK_FN,
-    STATE_TIMR_ALLOC_MASK, STATE_TIMR_HANDLERS, STATE_TTY_WRITE_POS, STATE_VBLANK_POLL_FN,
-    SYSMEM_TABLE_ADDR, SYSMEM_TABLE_END, emit_elf32_relocate_subroutine,
+    STATE_SYSMEM_KPRINTF_CTX, STATE_SYSMEM_KPRINTF_FN, STATE_SYSMEM_TOTAL, STATE_TH_HAS_TIMERS,
+    STATE_TH_TICK_FN, STATE_TIMR_ALLOC_MASK, STATE_TIMR_HANDLERS, STATE_TTY_WRITE_POS,
+    STATE_VBLANK_POLL_FN, SYSMEM_TABLE_ADDR, SYSMEM_TABLE_END, emit_elf32_relocate_subroutine,
     emit_patch_import_table_subroutine, emit_romdir_find_subroutine,
     emit_scan_and_link_imports_subroutine, emit_sysmem_first_fit_subroutine,
 };
@@ -802,7 +802,9 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.nop();
 
     // Enable IOP hardware interrupts (`I_CTRL = 1`, `COP0.STATUS = IM2 | IEc`)
-    // once all boot-resident IRXs and post-boot callbacks have completed.
+    // once all boot-resident IRXs and post-boot callbacks have completed, then
+    // run one initial full `THREADMAN` tick (`$a0 = 0`) to dispatch any thread
+    // started during boot.
     b.asm.bind(idle_loop);
     b.asm.li32(reg::T0, IOP_I_CTRL);
     b.asm.addiu(reg::T1, reg::ZERO, 1);
@@ -810,32 +812,44 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.ori(reg::T1, reg::ZERO, 0x0401);
     b.asm.mtc0(reg::T1, cop0::STATUS);
     b.asm.nop();
+    let idle_poll = b.asm.new_label();
+    b.asm.lw(reg::T0, reg::ZERO, STATE_TH_TICK_FN);
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.asm.beq(reg::T0, reg::ZERO, idle_poll);
+    b.asm.nop();
+    b.asm.jalr(reg::RA, reg::T0);
+    b.asm.nop();
 
     // IOP idle/service loop:
-    // 1. Poll SIF1 DMA completion/IQE flag (`DICR2` bit 27) and dispatch to
-    //    `SIFCMD` via `STATE_SIF_DMA_CB_FN`, then re-arm IOP DMA ch 10 (SIF1).
-    // 2. Poll VBlank (`STATE_VBLANK_POLL_FN`) for start/end handlers & waiters.
-    // 3. Tick `THREADMAN` clock/alarms/delays & reschedule (`STATE_TH_TICK_FN`).
-    // Hardware IRQs (`IEc`) stay enabled at the top of the loop while idle and
-    // are masked across the cooperative service calls so `STATE_VBLANK_POLL_FN`
-    // and `STATE_TH_TICK_FN` are never re-entered mid-execution.
-    let idle_poll = b.asm.here();
+    // Hardware IRQs (`IEc = 1`) remain enabled throughout the tight poll path so
+    // unmasked IRQs vector preemptively without any `MFC0`/`MTC0` COP0 exits or
+    // RAM writes per spin. Only the 3 pollable status registers (`DICR2`,
+    // `I_STAT`, `DICR`) and `STATE_TH_HAS_TIMERS` are inspected while idle,
+    // allowing `ps2-iop-jit` to fast-forward idle slices cleanly.
+    // `IEc` is masked only on the slow paths (SIF1 DMA completion, masked VBlank
+    // / missed-edge DMA dispatch, or expired `THREADMAN` timers) and restored
+    // on return via `STATE_TH_TICK_FN` (`emit_jr_maybe_rfe`) or explicit `mtc0`.
+    b.asm.bind(idle_poll);
     let check_vblank = b.asm.new_label();
+    let check_dicr = b.asm.new_label();
     let check_th_tick = b.asm.new_label();
-    b.asm.mfc0(reg::T0, cop0::STATUS);
-    b.asm.nop();
-    b.asm.ori(reg::T0, reg::T0, 1);
-    b.asm.mtc0(reg::T0, cop0::STATUS);
-    b.asm.nop();
-    b.asm.nop();
-    b.asm.andi(reg::T0, reg::T0, 0xFFFE);
-    b.asm.mtc0(reg::T0, cop0::STATUS);
-    b.asm.nop();
+    let handle_vblank = b.asm.new_label();
+    let idle_full_tick = b.asm.new_label();
+    let idle_reenable_iec = b.asm.new_label();
+
+    // 1. Poll SIF1 DMA completion/IQE flag (`DICR2` bit 27).
     b.asm.li32(reg::T0, IOP_DMA_DICR2);
     b.asm.lw(reg::T1, reg::T0, 0);
     b.asm.li32(reg::T2, 1 << 27);
     b.asm.and(reg::T3, reg::T1, reg::T2);
     b.asm.beq(reg::T3, reg::ZERO, check_vblank);
+    b.asm.nop();
+
+    // Slow path: mask `IEc` while acknowledging SIF1 DMA and running callback.
+    b.asm.mfc0(reg::T4, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T4, reg::T4, 0xFFFE);
+    b.asm.mtc0(reg::T4, cop0::STATUS);
     b.asm.nop();
     // Acknowledge DICR2 bit 27 while preserving writable IQE + mask bits (`0x003F_1FFF`).
     b.asm.li32(reg::T3, 0x003F_1FFF);
@@ -868,20 +882,75 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.li32(reg::T0, IOP_DMA_SIF1);
     b.asm.li32(reg::T1, 0x0100_0700);
     b.asm.sw(reg::T1, reg::T0, 8);
-    b.asm.beq(reg::ZERO, reg::ZERO, idle_poll);
+    b.asm.beq(reg::ZERO, reg::ZERO, idle_full_tick);
     b.asm.nop();
 
+    // 2. Fast poll for masked VBlank (`I_STAT` bits 0/11) or missed-edge DMA
+    //    (`DICR.31` while `I_MASK.3` is set). Reading `I_MASK` is skipped unless
+    //    `DICR.31` is asserted so the idle loop touches only pollable regs.
     b.asm.bind(check_vblank);
+    b.asm.li32(reg::T0, IOP_I_STAT);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T2, IOP_DMA_DICR);
+    b.asm.andi(reg::T1, reg::T1, (1 << 0) | (1 << 11)); // fills $t1 load-delay
+    b.asm.bne(reg::T1, reg::ZERO, handle_vblank);
+    b.asm.nop();
+    b.asm.bind(check_dicr);
+    b.asm.lw(reg::T3, reg::T2, 0);
+    b.asm.nop();
+    b.asm.bgez(reg::T3, check_th_tick);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_I_MASK);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.andi(reg::T1, reg::T1, 1 << 3);
+    b.asm.beq(reg::T1, reg::ZERO, check_th_tick);
+    b.asm.nop();
+
+    b.asm.bind(handle_vblank);
+    b.asm.mfc0(reg::T4, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T4, reg::T4, 0xFFFE);
+    b.asm.mtc0(reg::T4, cop0::STATUS);
+    b.asm.nop();
     b.asm.lw(reg::T0, reg::ZERO, STATE_VBLANK_POLL_FN);
     b.asm.nop();
-    b.asm.beq(reg::T0, reg::ZERO, check_th_tick);
+    b.asm.beq(reg::T0, reg::ZERO, idle_full_tick);
     b.asm.nop();
     b.asm.jalr(reg::RA, reg::T0);
     b.asm.nop();
 
-    b.asm.bind(check_th_tick);
+    // Shared slow-path exit (`IEc == 0`): run full `STATE_TH_TICK_FN($a0 = 0)`
+    // so any woken thread is scheduled and `IEc` is re-enabled via `rfe`.
+    b.asm.bind(idle_full_tick);
     b.asm.lw(reg::T0, reg::ZERO, STATE_TH_TICK_FN);
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.asm.beq(reg::T0, reg::ZERO, idle_reenable_iec);
     b.asm.nop();
+    b.asm.jalr(reg::RA, reg::T0);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, idle_poll);
+    b.asm.nop();
+
+    b.asm.bind(idle_reenable_iec);
+    b.asm.mfc0(reg::T4, cop0::STATUS);
+    b.asm.nop();
+    b.asm.ori(reg::T4, reg::T4, 1);
+    b.asm.mtc0(reg::T4, cop0::STATUS);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, idle_poll);
+    b.asm.nop();
+
+    // 3. Fast timer check: skip `STATE_TH_TICK_FN` completely when zero alarms
+    //    or `DelayThread` waiters are active; otherwise invoke with `$a0 = 1`
+    //    so `lbl_tick` takes its zero-COP0 early return while `now < next_exp`.
+    b.asm.bind(check_th_tick);
+    b.asm.lw(reg::T1, reg::ZERO, STATE_TH_HAS_TIMERS);
+    b.asm.nop();
+    b.asm.beq(reg::T1, reg::ZERO, idle_poll);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::ZERO, STATE_TH_TICK_FN);
+    b.asm.addiu(reg::A0, reg::ZERO, 1);
     b.asm.beq(reg::T0, reg::ZERO, idle_poll);
     b.asm.nop();
     b.asm.jalr(reg::RA, reg::T0);

@@ -17,11 +17,12 @@ use crate::iop_state::{
     IOP_DMA_DICR, IOP_DMA_DICR2, IOP_I_MASK, IOP_I_STAT, IOP_TMR5_COUNT, IOP_TMR5_MODE,
     STATE_DMA_INTR_TABLE, STATE_EXCEP_TABLE, STATE_INTR_DEPTH, STATE_INTR_TABLE,
     STATE_TH_ALARM_TABLE, STATE_TH_CUR_TID, STATE_TH_EF_TABLE, STATE_TH_FPL_TABLE,
-    STATE_TH_MBX_TABLE, STATE_TH_READY_SEQ, STATE_TH_SEMA_TABLE, STATE_TH_SYS_STATUS,
-    STATE_TH_SYSTIME_HI, STATE_TH_SYSTIME_HW_LAST, STATE_TH_SYSTIME_LO, STATE_TH_TCB_TABLE,
-    STATE_TH_TICK_FN, STATE_TH_VPL_TABLE, STATE_TH_WAIT_AUX, STATE_TIMR_ALLOC_MASK,
-    STATE_TIMR_HANDLERS, STATE_VBLANK_END_CNT, STATE_VBLANK_HANDLERS, STATE_VBLANK_POLL_FN,
-    STATE_VBLANK_START_CNT, STATE_VBLANK_STATE, STATE_VBLANK_WAITERS,
+    STATE_TH_HAS_TIMERS, STATE_TH_MBX_TABLE, STATE_TH_NEXT_EXP_HI, STATE_TH_NEXT_EXP_LO,
+    STATE_TH_READY_SEQ, STATE_TH_SEMA_TABLE, STATE_TH_SYS_STATUS, STATE_TH_SYSTIME_HI,
+    STATE_TH_SYSTIME_HW_LAST, STATE_TH_SYSTIME_LO, STATE_TH_TCB_TABLE, STATE_TH_TICK_FN,
+    STATE_TH_VPL_TABLE, STATE_TH_WAIT_AUX, STATE_TIMR_ALLOC_MASK, STATE_TIMR_HANDLERS,
+    STATE_VBLANK_END_CNT, STATE_VBLANK_HANDLERS, STATE_VBLANK_POLL_FN, STATE_VBLANK_START_CNT,
+    STATE_VBLANK_STATE, STATE_VBLANK_WAITERS,
 };
 use crate::irx::{
     EXPORT_NAME_LOADCORE, EXPORT_NAME_SYSMEM, EXPORT_NAME_THBASE, EXPORT_NAME_THEVENT,
@@ -1514,6 +1515,10 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T0, reg::ZERO, WAIT_DELAY);
     b.asm.sw(reg::T0, reg::T4, TCB_WAIT_TYPE);
     b.asm.sw(reg::ZERO, reg::T4, TCB_WAIT_ID);
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::ZERO, STATE_TH_HAS_TIMERS);
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_TH_NEXT_EXP_LO);
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_TH_NEXT_EXP_HI);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.beq(reg::ZERO, reg::ZERO, lbl_resched);
     b.asm.nop();
@@ -1590,6 +1595,9 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.sw(reg::T3, reg::T6, ALARM_TARGET_HI);
     b.asm.sw(reg::A1, reg::T6, ALARM_CB);
     b.asm.sw(reg::A2, reg::T6, ALARM_ARG);
+    b.asm.sw(reg::T2, reg::ZERO, STATE_TH_HAS_TIMERS);
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_TH_NEXT_EXP_LO);
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_TH_NEXT_EXP_HI);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.mtc0(reg::T8, cop0::STATUS);
     b.asm.jr(reg::RA);
@@ -2062,23 +2070,74 @@ pub fn build_threadman_irx() -> Vec<u8> {
     emit_threadman_sync_helpers(&mut b, &shared);
 
     // ------------------------------------------------------------------------
-    // `STATE_TH_TICK_FN`: called periodically from `LOADCORE`'s idle loop.
-    // 1. Advances monotonic system time by 128 ticks.
-    // 2. Fires any expired alarms (with `STATE_INTR_DEPTH = 1`), re-arming if
-    //    the callback returns a non-zero tick delta.
-    // 3. Wakes any expired `DelayThread` threads (`wait_type == WAIT_DELAY`).
-    // 4. Restores its own prologue frame and tail-jumps to `lbl_resched`!
+    // `STATE_TH_TICK_FN($a0 = idle_fast_poll)`: called from `LOADCORE`'s idle
+    // loop (`$a0 = 1` on tight poll, `$a0 = 0` on slow-path / direct test calls).
+    // When `$a0 != 0`, first performs a lock-free, zero-COP0, zero-RAM-write
+    // check against the cached earliest timer expiration (`STATE_TH_NEXT_EXP_*`)
+    // and returns immediately while `now < next_exp`.
+    // Full path (`$a0 == 0` or expiration reached):
+    // 1. Syncs monotonic system time to Timer 5 (or +128 ticks in IopTestVm).
+    // 2. Fires any expired alarms (with `STATE_INTR_DEPTH += 1`), re-arming if
+    //    the callback returns a non-zero tick delta, and tracks earliest future
+    //    expiration in `($s4 = has_any, $s5 = min_lo, $s6 = min_hi)`.
+    // 3. Wakes any expired `DelayThread` threads (`wait_type == WAIT_DELAY`),
+    //    updating `($s4, $s5, $s6)` for any still-waiting threads.
+    // 4. Publishes `STATE_TH_HAS_TIMERS` and `STATE_TH_NEXT_EXP_LO/HI`, restores
+    //    its prologue frame, and tail-jumps to `lbl_resched`!
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_tick);
+    let tk_full = b.asm.new_label();
+    let tk_fast_ret = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, tk_full);
+    b.asm.nop();
+    b.asm.lw(reg::T6, reg::ZERO, STATE_TH_NEXT_EXP_LO);
+    b.asm.lw(reg::T7, reg::ZERO, STATE_TH_NEXT_EXP_HI);
+    b.asm.nop();
+    b.asm.or(reg::T0, reg::T6, reg::T7);
+    b.asm.beq(reg::T0, reg::ZERO, tk_full);
+    b.asm.nop();
+    // Lock-free seqlock snapshot of `STATE_TH_SYSTIME_*` + live Timer 5 count.
+    b.asm.lw(reg::T2, reg::ZERO, STATE_TH_SYSTIME_LO);
+    b.asm.lw(reg::T3, reg::ZERO, STATE_TH_SYSTIME_HI);
+    b.asm.lw(reg::T5, reg::ZERO, STATE_TH_SYSTIME_HW_LAST);
+    b.asm.li32(reg::T1, IOP_TMR5_COUNT);
+    b.asm.lw(reg::T4, reg::T1, 0); // hw_now
+    b.asm.lw(reg::T8, reg::ZERO, STATE_TH_SYSTIME_LO); // re-read for seqlock
+    b.asm.or(reg::T0, reg::T4, reg::T5); // hw_now | hw_last (fills $t8 load-delay)
+    b.asm.bne(reg::T8, reg::T2, tk_full);
+    b.asm.nop();
+    b.asm.beq(reg::T0, reg::ZERO, tk_full); // IopTestVm fallback
+    b.asm.nop();
+    b.asm.subu(reg::T0, reg::T4, reg::T5); // delta = hw_now.wrapping_sub(hw_last)
+    b.asm.addu(reg::T1, reg::T2, reg::T0); // now_lo
+    b.asm.sltu(reg::T4, reg::T1, reg::T2); // carry
+    b.asm.addu(reg::T3, reg::T3, reg::T4); // now_hi
+    // Return early iff `(now_hi < exp_hi) || (now_hi == exp_hi && now_lo < exp_lo)`.
+    b.asm.sltu(reg::T0, reg::T3, reg::T7);
+    b.asm.bne(reg::T0, reg::ZERO, tk_fast_ret);
+    b.asm.nop();
+    b.asm.bne(reg::T3, reg::T7, tk_full);
+    b.asm.nop();
+    b.asm.sltu(reg::T0, reg::T1, reg::T6);
+    b.asm.beq(reg::T0, reg::ZERO, tk_full);
+    b.asm.nop();
+    b.asm.bind(tk_fast_ret);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.asm.bind(tk_full);
     emit_iec_disable(&mut b.asm);
     // Reserve `0($sp)..15($sp)` as the MIPS O32 callee argument home area so
-    // alarm callbacks spilling `$a0..$a3` never clobber `$s0..$s3`/`$ra`.
-    b.asm.addiu(reg::SP, reg::SP, -40);
+    // alarm callbacks spilling `$a0..$a3` never clobber `$s0..$s6`/`$ra`.
+    b.asm.addiu(reg::SP, reg::SP, -56);
     b.asm.sw(reg::S0, reg::SP, 16);
     b.asm.sw(reg::S1, reg::SP, 20);
     b.asm.sw(reg::S2, reg::SP, 24);
     b.asm.sw(reg::S3, reg::SP, 28);
-    b.asm.sw(reg::RA, reg::SP, 32);
+    b.asm.sw(reg::S4, reg::SP, 32);
+    b.asm.sw(reg::S5, reg::SP, 36);
+    b.asm.sw(reg::S6, reg::SP, 40);
+    b.asm.sw(reg::RA, reg::SP, 44);
 
     // 1. Sync `STATE_TH_SYSTIME_LO/HI` to live 36.864 MHz Timer 5 (fallback +128 in IopTestVm).
     b.asm.addiu(reg::T0, reg::ZERO, 128);
@@ -2086,6 +2145,9 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.mov(reg::S2, reg::T2);
     b.asm.mov(reg::S3, reg::T3);
+    b.asm.mov(reg::S4, reg::ZERO); // has_any_timer = 0
+    b.asm.addiu(reg::S5, reg::ZERO, -1); // min_lo = 0xFFFF_FFFF
+    b.asm.addiu(reg::S6, reg::ZERO, -1); // min_hi = 0xFFFF_FFFF
 
     // 2. Fire expired alarms (`STATE_TH_ALARM_TABLE`, 16 x 32 B).
     b.asm.addiu(reg::S0, reg::ZERO, STATE_TH_ALARM_TABLE);
@@ -2093,6 +2155,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     let tk_alm_loop = b.asm.here();
     let tk_alm_next = b.asm.new_label();
     let tk_alm_done = b.asm.new_label();
+    let tk_alm_track = b.asm.new_label();
     b.asm.beq(reg::S0, reg::S1, tk_alm_done);
     b.asm.nop();
     b.asm.lw(reg::T0, reg::S0, ALARM_ACTIVE);
@@ -2106,10 +2169,10 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.sltu(reg::T3, reg::T2, reg::S3); // target_hi < now_hi?
     b.asm.bne(reg::T3, reg::ZERO, tk_alm_fire);
     b.asm.nop();
-    b.asm.bne(reg::T2, reg::S3, tk_alm_next);
+    b.asm.bne(reg::T2, reg::S3, tk_alm_track);
     b.asm.nop();
     b.asm.sltu(reg::T3, reg::S2, reg::T1); // now_lo < target_lo?
-    b.asm.bne(reg::T3, reg::ZERO, tk_alm_next);
+    b.asm.bne(reg::T3, reg::ZERO, tk_alm_track);
     b.asm.nop();
 
     b.asm.bind(tk_alm_fire);
@@ -2122,16 +2185,37 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.jalr(reg::RA, reg::T4);
     b.asm.nop();
     emit_intr_depth_dec(&mut b.asm);
+    // Force one full rescan on the next tick in case the callback registered a
+    // new alarm into an earlier slot that this loop already passed.
+    b.asm.addiu(reg::S4, reg::ZERO, 1);
+    b.asm.mov(reg::S5, reg::ZERO);
+    b.asm.mov(reg::S6, reg::ZERO);
     // Re-arm if callback returned non-zero delta ticks in `$v0`.
     b.asm.beq(reg::V0, reg::ZERO, tk_alm_next);
     b.asm.nop();
-    b.asm.addu(reg::T6, reg::S2, reg::V0);
-    b.asm.sltu(reg::T7, reg::T6, reg::S2);
-    b.asm.addu(reg::T7, reg::S3, reg::T7);
+    b.asm.addu(reg::T1, reg::S2, reg::V0);
+    b.asm.sltu(reg::T2, reg::T1, reg::S2);
+    b.asm.addu(reg::T2, reg::S3, reg::T2);
     b.asm.addiu(reg::T5, reg::ZERO, 1);
     b.asm.sw(reg::T5, reg::S0, ALARM_ACTIVE);
-    b.asm.sw(reg::T6, reg::S0, ALARM_TARGET_LO);
-    b.asm.sw(reg::T7, reg::S0, ALARM_TARGET_HI);
+    b.asm.sw(reg::T1, reg::S0, ALARM_TARGET_LO);
+    b.asm.sw(reg::T2, reg::S0, ALARM_TARGET_HI);
+
+    // Track active alarm target `($t2:$t1)` into `($s4, $s6:$s5)`.
+    b.asm.bind(tk_alm_track);
+    b.asm.addiu(reg::S4, reg::ZERO, 1);
+    let tk_alm_upd_min = b.asm.new_label();
+    b.asm.sltu(reg::T3, reg::T2, reg::S6); // target_hi < min_hi?
+    b.asm.bne(reg::T3, reg::ZERO, tk_alm_upd_min);
+    b.asm.nop();
+    b.asm.bne(reg::T2, reg::S6, tk_alm_next);
+    b.asm.nop();
+    b.asm.sltu(reg::T3, reg::T1, reg::S5); // target_lo < min_lo?
+    b.asm.beq(reg::T3, reg::ZERO, tk_alm_next);
+    b.asm.nop();
+    b.asm.bind(tk_alm_upd_min);
+    b.asm.mov(reg::S5, reg::T1);
+    b.asm.mov(reg::S6, reg::T2);
 
     b.asm.bind(tk_alm_next);
     b.asm.addiu(reg::S0, reg::S0, 32);
@@ -2139,11 +2223,12 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.bind(tk_alm_done);
 
-    // 3. Wake expired `DelayThread` threads (`tid` 1..=31).
+    // 3. Wake expired `DelayThread` threads (`tid` 1..=59) and track remaining.
     b.asm.addiu(reg::S0, reg::ZERO, 1);
     let tk_dly_loop = b.asm.here();
     let tk_dly_next = b.asm.new_label();
     let tk_dly_done = b.asm.new_label();
+    let tk_dly_track = b.asm.new_label();
     b.asm.sltiu(reg::T0, reg::S0, MAX_THREADS);
     b.asm.beq(reg::T0, reg::ZERO, tk_dly_done);
     b.asm.nop();
@@ -2164,10 +2249,10 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.sltu(reg::T7, reg::T6, reg::S3); // delay_hi < now_hi?
     b.asm.bne(reg::T7, reg::ZERO, tk_dly_wake);
     b.asm.nop();
-    b.asm.bne(reg::T6, reg::S3, tk_dly_next);
+    b.asm.bne(reg::T6, reg::S3, tk_dly_track);
     b.asm.nop();
     b.asm.sltu(reg::T7, reg::S2, reg::T5); // now_lo < delay_lo?
-    b.asm.bne(reg::T7, reg::ZERO, tk_dly_next);
+    b.asm.bne(reg::T7, reg::ZERO, tk_dly_track);
     b.asm.nop();
     b.asm.bind(tk_dly_wake);
     b.asm.addiu(reg::T4, reg::ZERO, THS_READY);
@@ -2176,19 +2261,54 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.bal(sub_next_seq);
     b.asm.nop();
     b.asm.sw(reg::V1, reg::T1, TCB_READY_SEQ);
+    b.asm.beq(reg::ZERO, reg::ZERO, tk_dly_next);
+    b.asm.nop();
+
+    // Track still-waiting `DelayThread` target `($t6:$t5)` into `($s4, $s6:$s5)`.
+    b.asm.bind(tk_dly_track);
+    b.asm.addiu(reg::S4, reg::ZERO, 1);
+    let tk_dly_upd_min = b.asm.new_label();
+    b.asm.sltu(reg::T7, reg::T6, reg::S6); // delay_hi < min_hi?
+    b.asm.bne(reg::T7, reg::ZERO, tk_dly_upd_min);
+    b.asm.nop();
+    b.asm.bne(reg::T6, reg::S6, tk_dly_next);
+    b.asm.nop();
+    b.asm.sltu(reg::T7, reg::T5, reg::S5); // delay_lo < min_lo?
+    b.asm.beq(reg::T7, reg::ZERO, tk_dly_next);
+    b.asm.nop();
+    b.asm.bind(tk_dly_upd_min);
+    b.asm.mov(reg::S5, reg::T5);
+    b.asm.mov(reg::S6, reg::T6);
+
     b.asm.bind(tk_dly_next);
     b.asm.addiu(reg::S0, reg::S0, 1);
     b.asm.beq(reg::ZERO, reg::ZERO, tk_dly_loop);
     b.asm.nop();
 
-    // 4. Restore prologue frame cleanly before tail-jumping to `lbl_resched`.
+    // 4. Publish cached next-expiration state and restore prologue before `lbl_resched`.
     b.asm.bind(tk_dly_done);
+    let tk_no_timers = b.asm.new_label();
+    let tk_pub_done = b.asm.new_label();
+    b.asm.sw(reg::S4, reg::ZERO, STATE_TH_HAS_TIMERS);
+    b.asm.beq(reg::S4, reg::ZERO, tk_no_timers);
+    b.asm.nop();
+    b.asm.sw(reg::S5, reg::ZERO, STATE_TH_NEXT_EXP_LO);
+    b.asm.sw(reg::S6, reg::ZERO, STATE_TH_NEXT_EXP_HI);
+    b.asm.beq(reg::ZERO, reg::ZERO, tk_pub_done);
+    b.asm.nop();
+    b.asm.bind(tk_no_timers);
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_TH_NEXT_EXP_LO);
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_TH_NEXT_EXP_HI);
+    b.asm.bind(tk_pub_done);
     b.asm.lw(reg::S0, reg::SP, 16);
     b.asm.lw(reg::S1, reg::SP, 20);
     b.asm.lw(reg::S2, reg::SP, 24);
     b.asm.lw(reg::S3, reg::SP, 28);
-    b.asm.lw(reg::RA, reg::SP, 32);
-    b.asm.addiu(reg::SP, reg::SP, 40);
+    b.asm.lw(reg::S4, reg::SP, 32);
+    b.asm.lw(reg::S5, reg::SP, 36);
+    b.asm.lw(reg::S6, reg::SP, 40);
+    b.asm.lw(reg::RA, reg::SP, 44);
+    b.asm.addiu(reg::SP, reg::SP, 56);
     b.asm.mov(reg::V0, reg::ZERO);
     // fallthrough directly into `lbl_resched`!
 
@@ -7774,5 +7894,61 @@ mod tests {
         assert_eq!(vm.r32(rec_addr + 4), 192, "sectors forwarded to CDVDMAN 06h");
         assert_eq!(vm.r32(rec_addr + 8), iop_dst, "iop_buf forwarded directly to CDVDMAN 06h");
         assert_eq!(vm.r32(iop_dst), 0x5448_5053, "data landed directly in IOP RAM");
+    }
+
+    #[test]
+    fn threadman_idle_fast_tick_skips_cop0_until_next_expiration_and_clears_when_empty() {
+        let mut vm = IopTestVm::new();
+        vm.cop0_sr = 0x0401;
+        vm.tmr5_count = 1_000;
+
+        // Initial full tick syncs systime and observes zero active timers.
+        vm.call(vm.tick_fn, &[0, 0, 0, 0]);
+        assert_eq!(vm.r32(STATE_TH_HAS_TIMERS as u32), 0);
+        assert_eq!(vm.r32(STATE_TH_NEXT_EXP_LO as u32), 0);
+        assert_eq!(vm.r32(STATE_TH_NEXT_EXP_HI as u32), 0);
+
+        // Register a one-shot alarm 500 ticks in the future that writes a marker.
+        let marker = SCRATCH_BASE + 0x500;
+        vm.w32(marker, 0);
+        let mut cb = Assembler::new(0x001D_D000);
+        cb.addiu(reg::T0, reg::ZERO, 0x1234);
+        cb.sw(reg::T0, reg::A0, 0);
+        cb.mov(reg::V0, reg::ZERO); // one-shot
+        cb.jr(reg::RA);
+        cb.nop();
+        let cb_addr = vm.install_code(0x001D_D000, &cb.finish());
+
+        let clk = SCRATCH_BASE + 0x510;
+        vm.w32(clk, 500);
+        vm.w32(clk + 4, 0);
+        assert_eq!(vm.call_export("thbase", 0x23, &[clk, cb_addr, marker, 0]), 0);
+        assert_eq!(vm.r32(STATE_TH_HAS_TIMERS as u32), 1);
+        assert_eq!(vm.r32(STATE_TH_NEXT_EXP_LO as u32), 0);
+
+        // First fast idle tick computes and caches exact `next_exp = 1500`.
+        vm.call(vm.tick_fn, &[1, 0, 0, 0]);
+        assert_eq!(vm.r32(STATE_TH_HAS_TIMERS as u32), 1);
+        assert_eq!(vm.r32(STATE_TH_NEXT_EXP_LO as u32), 1_500);
+        assert_eq!(vm.r32(marker), 0);
+
+        // Advance Timer 5 to 1499 (< 1500): fast idle tick (`$a0 = 1`) must return
+        // early without mutating `STATE_TH_SYSTIME_LO` or touching COP0.STATUS.
+        vm.tmr5_count = 1_499;
+        let saved_systime = vm.r32(STATE_TH_SYSTIME_LO as u32);
+        vm.cop0_sr = 0x0401;
+        vm.call(vm.tick_fn, &[1, 0, 0, 0]);
+        assert_eq!(vm.r32(STATE_TH_SYSTIME_LO as u32), saved_systime);
+        assert_eq!(vm.cop0_sr, 0x0401);
+        assert_eq!(vm.r32(marker), 0);
+
+        // Advance Timer 5 to 1500 (== next_exp): alarm fires, and the subsequent
+        // rescan tick clears `STATE_TH_HAS_TIMERS` back to 0.
+        vm.tmr5_count = 1_500;
+        vm.call(vm.tick_fn, &[1, 0, 0, 0]);
+        assert_eq!(vm.r32(marker), 0x1234);
+        vm.call(vm.tick_fn, &[1, 0, 0, 0]);
+        assert_eq!(vm.r32(STATE_TH_HAS_TIMERS as u32), 0);
+        assert_eq!(vm.r32(STATE_TH_NEXT_EXP_LO as u32), 0);
     }
 }
