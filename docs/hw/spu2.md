@@ -5,11 +5,12 @@ The sound processor: two cores of 24 voices each, Core 1 `400h` after Core 0 fro
 
 ## Implemented
 
-- **Registers (`1F900000h`–`1F90076Bh`, `Device`):** per-core voice register arrays (`+0x000..0x180`), `KON`
-  (`+0x190`), `KOFF` (`+0x194`), `ATTR` (`+0x19A`), `IRQA` H/L (`+0x19C`), `TSA` H/L (`+0x1A8`), internal
-  transfer FIFO `DATA` (`+0x1AC`), `SPU_ADMA_CTRL` (`+0x1B0`), per-voice start/loop/next H/L addresses
-  (`+0x1C0..0x2E0`), `ENDX` (`+0x340`), `STATX` (`+0x344`), repeated for Core 1 at `+0x400`, plus global
-  volume registers `MVOL_L/R`, `EVOL_L/R`, `AVOL_L/R` (`1F900760h`–`1F90076Ah`).
+- **Registers (`1F900000h`-`1F90079Bh`, `Device`):** per-core voice register arrays (`+0x000..0x180`), `VMIXL`/`VMIXEL`/
+  `VMIXR`/`VMIXER` (`+0x188..0x196`), `MMIX` (`+0x198`), `ATTR` (`+0x19A`), `IRQA` H/L (`+0x19C`), `KON` (`+0x1A0`),
+  `KOFF` (`+0x1A4`), `TSA` H/L (`+0x1A8`), internal transfer FIFO `DATA` (`+0x1AC`), `SPU_ADMA_CTRL` (`+0x1B0`),
+  per-voice start/loop/next H/L addresses (`+0x1C0..0x2E0`), `ENDX` (`+0x340`), `STATX` (`+0x344`), repeated for Core 1
+  at `+0x400`, plus Core 0 and Core 1 master/effect/external/AutoDMA volume registers (`MVOL`, `EVOL`, `AVOL`, `BVOL`,
+  `MVOLX` at `1F900760h`-`1F900772h` and `1F900788h`-`1F90079Ah`).
 - **2 MB sound memory, normal DMA, `STATX`, & `IRQA`:** manual FIFO (`DATA`) and normal IOP DMA channels 4 and 7
   (`CoreDma`, `IopDmaPeer`) read/write 16-bit halfwords at `TSA` modulo `0x10_0000` halfwords, raising
   `IopIrq::Spu2` when `IRQA` matches an accessed halfword address. `STATX` (`+0x344`) mirrors `ATTR` bits `0..=5`,
@@ -20,8 +21,13 @@ The sound processor: two cores of 24 voices each, Core 1 `400h` after Core 0 fro
   with normal DMA on the same core, mixed at 48 kHz (`SAMPLE_DOMAIN`, 6,144 EE cycles/sample) or 44.1 kHz
   (`SAMPLE_DOMAIN_PS1`, 327,680 / 49 EE cycles/sample) into a fixed-size stereo output ring buffer with zero
   runtime allocation.
+- **48-voice BRR ADPCM, ADSR, volume sweeps, & hardware mixing:** 24 voices per core with Sony BRR ADPCM decoding,
+  4.12 fixed-point pitch interpolation, ADSR envelopes, per-voice and master linear/exponential volume sweeps
+  (`VOLXL`/`VOLXR`/`MVOLXL`/`MVOLXR`), `VMIXL`/`VMIXR` and `MMIX` dry routing (`SINL`/`SINR`, `MINL`/`MINR`,
+  `MSNDL`/`MSNDR`), `BVOL` AutoDMA scaling, Core 0-to-Core 1 `C1_AVOL` routing, and `ATTR` enable/unmute (`bits 15..14`)
+  output gating (voices and AutoDMA continue advancing while muted).
 - **Timing & savestates:** implements `Timed` (`next_event` / `catch_up`, tested with `lazy_matches_stepped`) and
-  savestate section `SPU2` v1 with pinned layout test.
+  savestate section `SPU2` v3 (with `v1` and `v2` load compatibility and pinned layout test).
 
 ## Sources
 

@@ -24,9 +24,9 @@ use ps2_types::sched::{NEVER, Timed};
 
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"SPU2";
-/// The savestate section's version (`v2` adds per-voice ADPCM/ADSR state and
-/// `VMIXL`/`VMIXR`/`MMIX`/Core 1 master volume; `v1` loads with defaults).
-pub const VERSION: u32 = 2;
+/// The savestate section's version (`v3` adds `BVOL_L/R`, `C1_BVOL_L/R`, and
+/// current master volume readback `MVOLX_L/R`/`C1_MVOLX_L/R`; `v1` and `v2` load with defaults).
+pub const VERSION: u32 = 3;
 
 /// Base physical address on the I/O processor's bus (ps2tek, "I/O Maps").
 pub const BASE: u32 = 0x1F90_0000;
@@ -98,6 +98,46 @@ pub mod adma_ctrl {
     pub const CORE1_WRITE: u16 = 1 << 1;
     /// Bit 2: Start ADMA read on this core (ps2tek: unknown how ADMA reads work).
     pub const READ: u16 = 1 << 2;
+}
+
+/// Bit masks for `ATTR` (`+0x19A`) audio enable and mute controls.
+pub mod attr {
+    /// Bit 15: SPU2 core enable (`1` = enabled).
+    pub const SPU_ENABLE: u16 = 1 << 15;
+    /// Bit 14: SPU2 core unmute (`1` = unmuted, `0` = muted while voices and DMA still advance).
+    pub const UNMUTE: u16 = 1 << 14;
+    /// Both `SPU_ENABLE` and `UNMUTE` must be set for a core to emit audible output.
+    pub const ENABLE_UNMUTE: u16 = SPU_ENABLE | UNMUTE;
+}
+
+/// Bit masks for core master mix control `MMIX` (`+0x198`).
+pub mod mmix {
+    /// Bit 11: Voice dry left to core output left.
+    pub const SINL: u16 = 1 << 11;
+    /// Bit 10: Voice dry right to core output right.
+    pub const SINR: u16 = 1 << 10;
+    /// Bit 9: Voice wet left to effect input left.
+    pub const SINEL: u16 = 1 << 9;
+    /// Bit 8: Voice wet right to effect input right.
+    pub const SINER: u16 = 1 << 8;
+    /// Bit 7: AutoDMA (`MEMIN`) dry left to core output left.
+    pub const MINL: u16 = 1 << 7;
+    /// Bit 6: AutoDMA (`MEMIN`) dry right to core output right.
+    pub const MINR: u16 = 1 << 6;
+    /// Bit 5: AutoDMA (`MEMIN`) wet left to effect input left.
+    pub const MINEL: u16 = 1 << 5;
+    /// Bit 4: AutoDMA (`MEMIN`) wet right to effect input right.
+    pub const MINER: u16 = 1 << 4;
+    /// Bit 3: External / Core 0-to-Core 1 dry left to core output left.
+    pub const MSNDL: u16 = 1 << 3;
+    /// Bit 2: External / Core 0-to-Core 1 dry right to core output right.
+    pub const MSNDR: u16 = 1 << 2;
+    /// Bit 1: External / Core 0-to-Core 1 wet left to effect input left.
+    pub const MSNDEL: u16 = 1 << 1;
+    /// Bit 0: External / Core 0-to-Core 1 wet right to effect input right.
+    pub const MSNDER: u16 = 1;
+    /// Default reset mask enabling all dry paths (`SINL|SINR|MINL|MINR|MSNDL|MSNDR`).
+    pub const DEFAULT_DRY: u16 = 0x0FFC;
 }
 
 /// Bit masks for `ATTR` (`+0x19A`) and `STATX` (`+0x344`).
@@ -182,10 +222,18 @@ pub mod reg {
     pub const EVOL_L: u32 = 0x764;
     /// `0x766`: Core 0 Effect Volume Right.
     pub const EVOL_R: u32 = 0x766;
-    /// `0x768`: Core 0 External / AutoDMA Input Volume Left.
+    /// `0x768`: Core 0 External Input Volume Left.
     pub const AVOL_L: u32 = 0x768;
-    /// `0x76A`: Core 0 External / AutoDMA Input Volume Right.
+    /// `0x76A`: Core 0 External Input Volume Right.
     pub const AVOL_R: u32 = 0x76A;
+    /// `0x76C`: Core 0 AutoDMA (`MEMIN`) Input Volume Left (`BVOL`).
+    pub const BVOL_L: u32 = 0x76C;
+    /// `0x76E`: Core 0 AutoDMA (`MEMIN`) Input Volume Right (`BVOL`).
+    pub const BVOL_R: u32 = 0x76E;
+    /// `0x770`: Core 0 Current Master Volume Left (`MVOLXL`).
+    pub const MVOLX_L: u32 = 0x770;
+    /// `0x772`: Core 0 Current Master Volume Right (`MVOLXR`).
+    pub const MVOLX_R: u32 = 0x772;
     /// `0x788`: Core 1 Master Volume Left.
     pub const C1_MVOL_L: u32 = 0x788;
     /// `0x78A`: Core 1 Master Volume Right.
@@ -194,10 +242,18 @@ pub mod reg {
     pub const C1_EVOL_L: u32 = 0x78C;
     /// `0x78E`: Core 1 Effect Volume Right.
     pub const C1_EVOL_R: u32 = 0x78E;
-    /// `0x790`: Core 1 AutoDMA Input Volume Left.
+    /// `0x790`: Core 1 External (Core 0 output) Input Volume Left (`AVOL`).
     pub const C1_AVOL_L: u32 = 0x790;
-    /// `0x792`: Core 1 AutoDMA Input Volume Right.
+    /// `0x792`: Core 1 External (Core 0 output) Input Volume Right (`AVOL`).
     pub const C1_AVOL_R: u32 = 0x792;
+    /// `0x794`: Core 1 AutoDMA (`MEMIN`) Input Volume Left (`BVOL`).
+    pub const C1_BVOL_L: u32 = 0x794;
+    /// `0x796`: Core 1 AutoDMA (`MEMIN`) Input Volume Right (`BVOL`).
+    pub const C1_BVOL_R: u32 = 0x796;
+    /// `0x798`: Core 1 Current Master Volume Left (`MVOLXL`).
+    pub const C1_MVOLX_L: u32 = 0x798;
+    /// `0x79A`: Core 1 Current Master Volume Right (`MVOLXR`).
+    pub const C1_MVOLX_R: u32 = 0x79A;
 }
 
 /// Capacity of the fixed stereo output ring buffer in `i16` samples (2,048 stereo frames).
@@ -368,20 +424,73 @@ impl VoiceState {
     }
 }
 
-/// Converts a 16-bit SPU2 volume register (`VOLL`/`VOLR`/`MVOL`) to a signed
-/// 15-bit fixed-point scale in `-32768..=32766`.
+/// Converts a direct (non-sweep, bit 15 == 0) 15-bit SPU2 volume register
+/// (`VOLL`/`VOLR`/`MVOL`) into its 16-bit signed current-level representation.
 #[inline]
-const fn volume_scale(reg: u16) -> i32 {
+const fn direct_volx(reg: u16) -> u16 {
+    reg << 1
+}
+
+/// Steps one 15-bit SPU2 volume register (`VOLL`/`VOLR`/`MVOL`) by one sample
+/// tick, updating its current volume (`VOLX`/`MVOLX`) and returning the signed
+/// 16-bit scale in `-32768..=32767`.
+#[inline]
+fn step_volume_sweep(reg: u16, cur_volx: &mut u16, sample_tick: u64) -> i32 {
     if (reg & 0x8000) == 0 {
-        ((reg << 1) as i16) as i32
-    } else {
-        // Sweep mode: approximate as nominal full volume until sweep envelopes are modeled.
-        0x3FFF
+        let v = direct_volx(reg);
+        *cur_volx = v;
+        return i32::from(v as i16);
     }
+
+    let exponential = (reg & 0x4000) != 0;
+    let decreasing = (reg & 0x2000) != 0;
+    let negative_phase = (reg & 0x1000) != 0;
+    let rate = u32::from(reg & 0x007F);
+    let shift = rate >> 2;
+
+    let mut cur = i32::from(*cur_volx as i16);
+    let base_step = if decreasing { -(8 - (rate & 3) as i32) } else { 7 - (rate & 3) as i32 };
+    let mut step = if shift <= 11 { base_step << (11 - shift) } else { base_step };
+    let mut period = if shift > 11 { 1u64 << (shift - 11).min(20) } else { 1u64 };
+
+    if exponential {
+        if decreasing {
+            step = (step * cur.abs()) >> 15;
+            if step == 0 {
+                step = -1;
+            }
+        } else if cur.abs() >= 0x6000 {
+            if shift < 10 {
+                step >>= 2;
+                if step == 0 {
+                    step = 1;
+                }
+            } else {
+                period = period.saturating_mul(4);
+            }
+        }
+    }
+
+    if (sample_tick & (period - 1)) == 0 {
+        if decreasing {
+            if cur > 0 {
+                cur = (cur + step).max(0);
+            } else if cur < 0 {
+                cur = (cur - step).min(0);
+            }
+        } else if negative_phase {
+            cur = (cur - step).max(i32::from(i16::MIN));
+        } else {
+            cur = (cur + step).min(i32::from(i16::MAX));
+        }
+        *cur_volx = (cur as i16) as u16;
+    }
+
+    cur
 }
 
 /// State of one SPU2 core (Core 0 or Core 1).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Core {
     /// Raw 16-byte register block for each of the 24 voices (`+0x000..0x180`).
     /// Exact bitfield meanings are not documented in ps2tek (`docs/hw/spu2.md`).
@@ -431,6 +540,36 @@ pub struct Core {
     pub active_voices: u32,
     /// Per-voice BRR ADPCM decoder and ADSR envelope runtime state.
     pub voices: [VoiceState; VOICES_PER_CORE],
+}
+
+impl Default for Core {
+    fn default() -> Self {
+        Self {
+            voice_regs: [[0; 8]; VOICES_PER_CORE],
+            voice_addrs: [[0; 3]; VOICES_PER_CORE],
+            kon: 0,
+            koff: 0,
+            attr: attr::ENABLE_UNMUTE,
+            irqa: 0,
+            tsa: 0,
+            adma_ctrl: 0,
+            endx: 0,
+            statx: 0,
+            adma_read_buf: 0,
+            adma_read_pos: 0,
+            adma_write_buf: 0,
+            adma_write_pos: 0,
+            adma_buf_ready: [false; 2],
+            adma_buf_samples: [0; 2],
+            vmixl: 0x00FF_FFFF,
+            vmixel: 0,
+            vmixr: 0x00FF_FFFF,
+            vmixer: 0,
+            mmix: mmix::DEFAULT_DRY,
+            active_voices: 0,
+            voices: [VoiceState::default(); VOICES_PER_CORE],
+        }
+    }
 }
 
 state_struct!(Core {
@@ -494,10 +633,18 @@ pub struct Spu2 {
     pub evol_l: u16,
     /// Global effect volume right (`1F900766h`).
     pub evol_r: u16,
-    /// Core 1 external input volume left (`1F900768h`).
+    /// Core 0 external input volume left (`1F900768h`).
     pub avol_l: u16,
     /// Core 0 external input volume right (`1F90076Ah`).
     pub avol_r: u16,
+    /// Core 0 AutoDMA (`MEMIN`) input volume left (`1F90076Ch`).
+    pub bvol_l: u16,
+    /// Core 0 AutoDMA (`MEMIN`) input volume right (`1F90076Eh`).
+    pub bvol_r: u16,
+    /// Core 0 current master volume left (`1F900770h`).
+    pub mvolx_l: u16,
+    /// Core 0 current master volume right (`1F900772h`).
+    pub mvolx_r: u16,
     /// Core 1 master volume left (`1F900788h`).
     pub c1_mvol_l: u16,
     /// Core 1 master volume right (`1F90078Ah`).
@@ -506,10 +653,18 @@ pub struct Spu2 {
     pub c1_evol_l: u16,
     /// Core 1 effect volume right (`1F90078Eh`).
     pub c1_evol_r: u16,
-    /// Core 1 AutoDMA input volume left (`1F900790h`).
+    /// Core 1 external (Core 0 output) input volume left (`1F900790h`).
     pub c1_avol_l: u16,
-    /// Core 1 AutoDMA input volume right (`1F900792h`).
+    /// Core 1 external (Core 0 output) input volume right (`1F900792h`).
     pub c1_avol_r: u16,
+    /// Core 1 AutoDMA (`MEMIN`) input volume left (`1F900794h`).
+    pub c1_bvol_l: u16,
+    /// Core 1 AutoDMA (`MEMIN`) input volume right (`1F900796h`).
+    pub c1_bvol_r: u16,
+    /// Core 1 current master volume left (`1F900798h`).
+    pub c1_mvolx_l: u16,
+    /// Core 1 current master volume right (`1F90079Ah`).
+    pub c1_mvolx_r: u16,
     /// Whether SPU2 runs at PlayStation mode's 44.1 kHz (`true`) or PS2's 48 kHz (`false`).
     /// Note: ps2tek does not document which register bit switches this mode.
     pub ps1_mode: bool,
@@ -535,14 +690,22 @@ impl Default for Spu2 {
             mvol_r: 0x3FFF,
             evol_l: 0,
             evol_r: 0,
-            avol_l: 0,
-            avol_r: 0,
+            avol_l: 0x7FFF,
+            avol_r: 0x7FFF,
+            bvol_l: 0x7FFF,
+            bvol_r: 0x7FFF,
+            mvolx_l: direct_volx(0x3FFF),
+            mvolx_r: direct_volx(0x3FFF),
             c1_mvol_l: 0x3FFF,
             c1_mvol_r: 0x3FFF,
             c1_evol_l: 0,
             c1_evol_r: 0,
-            c1_avol_l: 0,
-            c1_avol_r: 0,
+            c1_avol_l: 0x7FFF,
+            c1_avol_r: 0x7FFF,
+            c1_bvol_l: 0x7FFF,
+            c1_bvol_r: 0x7FFF,
+            c1_mvolx_l: direct_volx(0x3FFF),
+            c1_mvolx_r: direct_volx(0x3FFF),
             ps1_mode: false,
             samples_done: 0,
             irq_lines: 0,
@@ -563,12 +726,20 @@ state_struct!(Spu2 {
     evol_r,
     avol_l,
     avol_r,
+    bvol_l,
+    bvol_r,
+    mvolx_l,
+    mvolx_r,
     c1_mvol_l,
     c1_mvol_r,
     c1_evol_l,
     c1_evol_r,
     c1_avol_l,
     c1_avol_r,
+    c1_bvol_l,
+    c1_bvol_r,
+    c1_mvolx_l,
+    c1_mvolx_r,
     ps1_mode,
     samples_done,
     irq_lines,
@@ -584,10 +755,67 @@ impl Spu2 {
         Self { ram: vec![0; RAM_LEN], ..Self::default() }
     }
 
-    /// Saves or loads SPU2's section (`v2` current; `v1` loads with default voice state).
+    /// Saves or loads SPU2's section (`v3` current; `v1` and `v2` load with defaults).
     pub fn state_section(&mut self, io: &mut StateIo) {
         io.section(SECTION, VERSION, |io, version| match version {
             VERSION => io.io(self),
+            2 => {
+                io.io(&mut self.at);
+                io.io(&mut self.ram);
+                io.io(&mut self.cores);
+                io.io(&mut self.mvol_l);
+                io.io(&mut self.mvol_r);
+                io.io(&mut self.evol_l);
+                io.io(&mut self.evol_r);
+                io.io(&mut self.avol_l);
+                io.io(&mut self.avol_r);
+                io.io(&mut self.c1_mvol_l);
+                io.io(&mut self.c1_mvol_r);
+                io.io(&mut self.c1_evol_l);
+                io.io(&mut self.c1_evol_r);
+                io.io(&mut self.c1_avol_l);
+                io.io(&mut self.c1_avol_r);
+                self.bvol_l = 0x7FFF;
+                self.bvol_r = 0x7FFF;
+                self.c1_bvol_l = 0x7FFF;
+                self.c1_bvol_r = 0x7FFF;
+                self.mvolx_l = if (self.mvol_l & 0x8000) == 0 {
+                    direct_volx(self.mvol_l)
+                } else {
+                    direct_volx(0x3FFF)
+                };
+                self.mvolx_r = if (self.mvol_r & 0x8000) == 0 {
+                    direct_volx(self.mvol_r)
+                } else {
+                    direct_volx(0x3FFF)
+                };
+                self.c1_mvolx_l = if (self.c1_mvol_l & 0x8000) == 0 {
+                    direct_volx(self.c1_mvol_l)
+                } else {
+                    direct_volx(0x3FFF)
+                };
+                self.c1_mvolx_r = if (self.c1_mvol_r & 0x8000) == 0 {
+                    direct_volx(self.c1_mvol_r)
+                } else {
+                    direct_volx(0x3FFF)
+                };
+                for c in &mut self.cores {
+                    for regs in &mut c.voice_regs {
+                        if (regs[0] & 0x8000) == 0 {
+                            regs[6] = direct_volx(regs[0]);
+                        }
+                        if (regs[1] & 0x8000) == 0 {
+                            regs[7] = direct_volx(regs[1]);
+                        }
+                    }
+                }
+                io.io(&mut self.ps1_mode);
+                io.io(&mut self.samples_done);
+                io.io(&mut self.irq_lines);
+                io.io(&mut self.sample_ring);
+                io.io(&mut self.sample_head);
+                io.io(&mut self.sample_len);
+            }
             1 => {
                 io.io(&mut self.at);
                 io.io(&mut self.ram);
@@ -612,7 +840,7 @@ impl Spu2 {
                     c.vmixel = 0;
                     c.vmixr = 0x00FF_FFFF;
                     c.vmixer = 0;
-                    c.mmix = 0x0FFC;
+                    c.mmix = mmix::DEFAULT_DRY;
                     c.active_voices = 0;
                     c.voices = [VoiceState::default(); VOICES_PER_CORE];
                 }
@@ -622,12 +850,20 @@ impl Spu2 {
                 io.io(&mut self.evol_r);
                 io.io(&mut self.avol_l);
                 io.io(&mut self.avol_r);
+                self.bvol_l = 0x7FFF;
+                self.bvol_r = 0x7FFF;
+                self.mvolx_l = direct_volx(self.mvol_l & 0x7FFF);
+                self.mvolx_r = direct_volx(self.mvol_r & 0x7FFF);
                 self.c1_mvol_l = self.mvol_l;
                 self.c1_mvol_r = self.mvol_r;
                 self.c1_evol_l = 0;
                 self.c1_evol_r = 0;
-                self.c1_avol_l = 0;
-                self.c1_avol_r = 0;
+                self.c1_avol_l = 0x7FFF;
+                self.c1_avol_r = 0x7FFF;
+                self.c1_bvol_l = 0x7FFF;
+                self.c1_bvol_r = 0x7FFF;
+                self.c1_mvolx_l = self.mvolx_l;
+                self.c1_mvolx_r = self.mvolx_r;
                 io.io(&mut self.ps1_mode);
                 io.io(&mut self.samples_done);
                 io.io(&mut self.irq_lines);
@@ -845,20 +1081,31 @@ impl Spu2 {
         }
     }
 
-    /// Advances SPU2 by one stereo sample period, mixing all 48 BRR ADPCM voices
-    /// and active AutoDMA streams.
+    /// Advances SPU2 by one stereo sample period, mixing all 48 BRR ADPCM voices,
+    /// active AutoDMA streams, and Core 0 -> Core 1 routing with full hardware
+    /// `VMIXL`/`VMIXR`/`MMIX`/`ATTR`/`AVOL`/`BVOL`/`MVOL` volume and mute controls.
     fn step_sample(&mut self) {
-        let mut mix_l = 0i32;
-        let mut mix_r = 0i32;
+        let sample_tick = self.samples_done;
+        let c0_mvl = step_volume_sweep(self.mvol_l, &mut self.mvolx_l, sample_tick);
+        let c0_mvr = step_volume_sweep(self.mvol_r, &mut self.mvolx_r, sample_tick);
+        let c1_mvl = step_volume_sweep(self.c1_mvol_l, &mut self.c1_mvolx_l, sample_tick);
+        let c1_mvr = step_volume_sweep(self.c1_mvol_r, &mut self.c1_mvolx_r, sample_tick);
 
-        // 1. Hardware ADPCM voices (24 voices per core).
+        let mut core0_out = (0i32, 0i32);
+        let mut final_out = (0i32, 0i32);
+
         for core_idx in 0..CORES {
-            let mut active = self.cores[core_idx].active_voices;
-            if active == 0 {
-                continue;
-            }
             let mut core_l = 0i32;
             let mut core_r = 0i32;
+            let (vmixl, vmixr, mmix_reg, core_attr) = {
+                let c = &self.cores[core_idx];
+                (c.vmixl, c.vmixr, c.mmix, c.attr)
+            };
+            let mix_voice_l = (mmix_reg & mmix::SINL) != 0;
+            let mix_voice_r = (mmix_reg & mmix::SINR) != 0;
+
+            // 1. Hardware ADPCM voices (24 voices per core).
+            let mut active = self.cores[core_idx].active_voices;
             while active != 0 {
                 let v = active.trailing_zeros() as usize;
                 active &= active - 1;
@@ -881,18 +1128,20 @@ impl Spu2 {
                     (interp, u32::from(regs[2].min(0x3FFF)), regs[3], regs[4], regs[0], regs[1])
                 };
 
-                // Step ADSR envelope & apply voice volume.
-                let (env, stopped) = {
+                // Step ADSR envelope and per-voice volume sweeps.
+                let (env, vl_scale, vr_scale, stopped) = {
                     let core = &mut self.cores[core_idx];
                     let vs = &mut core.voices[v];
                     vs.step_adsr(adsr1, adsr2);
                     let e = vs.env;
                     core.voice_regs[v][5] = e as u16;
+                    let vl = step_volume_sweep(vol_l_reg, &mut core.voice_regs[v][6], sample_tick);
+                    let vr = step_volume_sweep(vol_r_reg, &mut core.voice_regs[v][7], sample_tick);
                     if vs.phase == AdsrPhase::Off {
                         core.active_voices &= !(1u32 << v);
-                        (0, true)
+                        (0, 0, 0, true)
                     } else {
-                        (e, false)
+                        (e, vl, vr, false)
                     }
                 };
                 if stopped {
@@ -900,10 +1149,13 @@ impl Spu2 {
                 }
 
                 let env_sample = (raw_sample * env) >> 15;
-                let vl = (env_sample * volume_scale(vol_l_reg)) >> 15;
-                let vr = (env_sample * volume_scale(vol_r_reg)) >> 15;
-                core_l += vl;
-                core_r += vr;
+                let vbit = 1u32 << v;
+                if mix_voice_l && (vmixl & vbit) != 0 {
+                    core_l += (env_sample * vl_scale) >> 15;
+                }
+                if mix_voice_r && (vmixr & vbit) != 0 {
+                    core_r += (env_sample * vr_scale) >> 15;
+                }
 
                 // Advance 4.12 pitch counter across 28-sample BRR blocks.
                 let mut next_pc = self.cores[core_idx].voices[v].pitch_counter + pitch_step;
@@ -912,7 +1164,7 @@ impl Spu2 {
                     let flags = self.cores[core_idx].voices[v].block_flags;
                     if (flags & 0x01) != 0 {
                         let core = &mut self.cores[core_idx];
-                        core.endx |= 1u32 << v;
+                        core.endx |= vbit;
                         if (flags & 0x02) != 0 {
                             // LOOP_REPEAT: jump to loop start address (`LSA`).
                             let lsa = core.voice_addrs[v][1] & (RAM_HALFWORDS - 1);
@@ -922,7 +1174,7 @@ impl Spu2 {
                             core.voices[v].phase = AdsrPhase::Off;
                             core.voices[v].env = 0;
                             core.voice_regs[v][5] = 0;
-                            core.active_voices &= !(1u32 << v);
+                            core.active_voices &= !vbit;
                             break;
                         }
                     }
@@ -934,48 +1186,70 @@ impl Spu2 {
                 self.cores[core_idx].voices[v].pitch_counter = next_pc;
             }
 
-            // Apply per-core master volume (`0x3FFF` = unity).
-            let (mvl, mvr) = if core_idx == 0 {
-                (volume_scale(self.mvol_l), volume_scale(self.mvol_r))
+            // 2. AutoDMA (`MEMIN`) stereo PCM stream for this core (scaled by `BVOL`, gated by `MMIX`).
+            if self.cores[core_idx].adma_write_active(core_idx) {
+                let buf = usize::from(self.cores[core_idx].adma_read_buf & 1);
+                if self.cores[core_idx].adma_buf_ready[buf] {
+                    let pos = self.cores[core_idx].adma_read_pos;
+                    let limit = self.cores[core_idx].adma_buf_samples[buf];
+                    let (l_base, r_base) = memin::bases(core_idx, buf);
+                    if pos < limit {
+                        let l_sample = i32::from(self.read_ram16(l_base + u32::from(pos)) as i16);
+                        let r_sample = i32::from(self.read_ram16(r_base + u32::from(pos)) as i16);
+                        let (bvl, bvr) = if core_idx == 0 {
+                            (i32::from(self.bvol_l as i16), i32::from(self.bvol_r as i16))
+                        } else {
+                            (i32::from(self.c1_bvol_l as i16), i32::from(self.c1_bvol_r as i16))
+                        };
+                        if (mmix_reg & mmix::MINL) != 0 {
+                            core_l += (l_sample * bvl) >> 15;
+                        }
+                        if (mmix_reg & mmix::MINR) != 0 {
+                            core_r += (r_sample * bvr) >> 15;
+                        }
+                    }
+                    let next_pos = pos + 1;
+                    if usize::from(next_pos) >= ADMA_BLOCK_SAMPLES {
+                        let core = &mut self.cores[core_idx];
+                        core.adma_read_pos = 0;
+                        core.adma_buf_ready[buf] = false;
+                        core.adma_buf_samples[buf] = 0;
+                        core.adma_read_buf = (buf as u8) ^ 1;
+                    } else {
+                        self.cores[core_idx].adma_read_pos = next_pos;
+                    }
+                }
+            }
+
+            // 3. External input: Core 0 output feeds into Core 1 (scaled by `C1_AVOL`, gated by `MMIX`).
+            if core_idx == 1 {
+                if (mmix_reg & mmix::MSNDL) != 0 {
+                    core_l += (core0_out.0 * i32::from(self.c1_avol_l as i16)) >> 15;
+                }
+                if (mmix_reg & mmix::MSNDR) != 0 {
+                    core_r += (core0_out.1 * i32::from(self.c1_avol_r as i16)) >> 15;
+                }
+            }
+
+            // 4. Apply per-core master volume (`MVOL`) and `ATTR` enable/unmute gate.
+            let (out_l, out_r) = if (core_attr & attr::ENABLE_UNMUTE) == attr::ENABLE_UNMUTE {
+                let (mvl, mvr) = if core_idx == 0 { (c0_mvl, c0_mvr) } else { (c1_mvl, c1_mvr) };
+                let cl = core_l.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+                let cr = core_r.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+                ((cl * mvl) >> 15, (cr * mvr) >> 15)
             } else {
-                (volume_scale(self.c1_mvol_l), volume_scale(self.c1_mvol_r))
+                (0, 0)
             };
-            mix_l += (core_l * mvl) >> 15;
-            mix_r += (core_r * mvr) >> 15;
-        }
 
-        // 2. AutoDMA (`MEMIN`) stereo PCM streams.
-        for core_idx in 0..CORES {
-            if !self.cores[core_idx].adma_write_active(core_idx) {
-                continue;
-            }
-            let buf = usize::from(self.cores[core_idx].adma_read_buf & 1);
-            if !self.cores[core_idx].adma_buf_ready[buf] {
-                continue;
-            }
-            let pos = self.cores[core_idx].adma_read_pos;
-            let limit = self.cores[core_idx].adma_buf_samples[buf];
-            let (l_base, r_base) = memin::bases(core_idx, buf);
-            if pos < limit {
-                let l_sample = self.read_ram16(l_base + u32::from(pos)) as i16;
-                let r_sample = self.read_ram16(r_base + u32::from(pos)) as i16;
-                mix_l += i32::from(l_sample);
-                mix_r += i32::from(r_sample);
-            }
-            let next_pos = pos + 1;
-            if usize::from(next_pos) >= ADMA_BLOCK_SAMPLES {
-                let core = &mut self.cores[core_idx];
-                core.adma_read_pos = 0;
-                core.adma_buf_ready[buf] = false;
-                core.adma_buf_samples[buf] = 0;
-                core.adma_read_buf = (buf as u8) ^ 1;
+            if core_idx == 0 {
+                core0_out = (out_l, out_r);
             } else {
-                self.cores[core_idx].adma_read_pos = next_pos;
+                final_out = (out_l, out_r);
             }
         }
 
-        let left = mix_l.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        let right = mix_r.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let left = final_out.0.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let right = final_out.1.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
         self.push_stereo_sample(left, right);
         self.samples_done += 1;
     }
@@ -989,12 +1263,20 @@ impl Spu2 {
             reg::EVOL_R => return self.evol_r,
             reg::AVOL_L => return self.avol_l,
             reg::AVOL_R => return self.avol_r,
+            reg::BVOL_L => return self.bvol_l,
+            reg::BVOL_R => return self.bvol_r,
+            reg::MVOLX_L => return self.mvolx_l,
+            reg::MVOLX_R => return self.mvolx_r,
             reg::C1_MVOL_L => return self.c1_mvol_l,
             reg::C1_MVOL_R => return self.c1_mvol_r,
             reg::C1_EVOL_L => return self.c1_evol_l,
             reg::C1_EVOL_R => return self.c1_evol_r,
             reg::C1_AVOL_L => return self.c1_avol_l,
             reg::C1_AVOL_R => return self.c1_avol_r,
+            reg::C1_BVOL_L => return self.c1_bvol_l,
+            reg::C1_BVOL_R => return self.c1_bvol_r,
+            reg::C1_MVOLX_L => return self.c1_mvolx_l,
+            reg::C1_MVOLX_R => return self.c1_mvolx_r,
             _ => {}
         }
         let core_idx = (offset / CORE_STRIDE) as usize;
@@ -1054,10 +1336,16 @@ impl Spu2 {
         match offset {
             reg::MVOL_L => {
                 self.mvol_l = value;
+                if (value & 0x8000) == 0 {
+                    self.mvolx_l = direct_volx(value);
+                }
                 return;
             }
             reg::MVOL_R => {
                 self.mvol_r = value;
+                if (value & 0x8000) == 0 {
+                    self.mvolx_r = direct_volx(value);
+                }
                 return;
             }
             reg::EVOL_L => {
@@ -1076,12 +1364,34 @@ impl Spu2 {
                 self.avol_r = value;
                 return;
             }
+            reg::BVOL_L => {
+                self.bvol_l = value;
+                return;
+            }
+            reg::BVOL_R => {
+                self.bvol_r = value;
+                return;
+            }
+            reg::MVOLX_L => {
+                self.mvolx_l = value;
+                return;
+            }
+            reg::MVOLX_R => {
+                self.mvolx_r = value;
+                return;
+            }
             reg::C1_MVOL_L => {
                 self.c1_mvol_l = value;
+                if (value & 0x8000) == 0 {
+                    self.c1_mvolx_l = direct_volx(value);
+                }
                 return;
             }
             reg::C1_MVOL_R => {
                 self.c1_mvol_r = value;
+                if (value & 0x8000) == 0 {
+                    self.c1_mvolx_r = direct_volx(value);
+                }
                 return;
             }
             reg::C1_EVOL_L => {
@@ -1100,6 +1410,22 @@ impl Spu2 {
                 self.c1_avol_r = value;
                 return;
             }
+            reg::C1_BVOL_L => {
+                self.c1_bvol_l = value;
+                return;
+            }
+            reg::C1_BVOL_R => {
+                self.c1_bvol_r = value;
+                return;
+            }
+            reg::C1_MVOLX_L => {
+                self.c1_mvolx_l = value;
+                return;
+            }
+            reg::C1_MVOLX_R => {
+                self.c1_mvolx_r = value;
+                return;
+            }
             _ => {}
         }
         let core_idx = (offset / CORE_STRIDE) as usize;
@@ -1111,6 +1437,10 @@ impl Spu2 {
             let voice = (local / 16) as usize;
             let reg_idx = ((local % 16) / 2) as usize;
             self.cores[core_idx].voice_regs[voice][reg_idx] = value;
+            if reg_idx < 2 && (value & 0x8000) == 0 {
+                // Direct volume mode immediately updates current volume readback (`VOLXL`/`VOLXR`).
+                self.cores[core_idx].voice_regs[voice][6 + reg_idx] = direct_volx(value);
+            }
             return;
         }
         if (reg::VOICE_ADDRS_START..reg::VOICE_ADDRS_END).contains(&local) {
@@ -1523,7 +1853,7 @@ mod tests {
             vs = voice_shape.repeat(VOICES_PER_CORE),
         );
         let expected = format!(
-            "SPU2v2{{8,seq(1,){c}{c}2,2,2,2,2,2,2,2,2,2,2,2,1,8,4,{ring}2,2,}}",
+            "SPU2v3{{8,seq(1,){c}{c}2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,1,8,4,{ring}2,2,}}",
             c = core_shape,
             ring = "2,".repeat(SAMPLE_RING_CAPACITY),
         );
@@ -1666,9 +1996,182 @@ mod tests {
 
         let mut drained = [0i16; 512];
         assert_eq!(spu2.drain_samples(&mut drained), 512);
+        // Core 0 AutoDMA flows through BVOL (0x7FFF), Core 0 MVOL (0x3FFF),
+        // Core 1 AVOL (0x7FFF), and Core 1 MVOL (0x3FFF) -> ~unity gain.
         for frame in drained.as_chunks::<2>().0 {
-            assert_eq!(*frame, [1000, -1000]);
+            assert!((995..=1000).contains(&frame[0]), "expected ~1000 left, got {}", frame[0]);
+            assert!((-1000..=-995).contains(&frame[1]), "expected ~-1000 right, got {}", frame[1]);
         }
+    }
+
+    #[test]
+    fn mixer_gates_and_volumes_control_adpcm_autodma_and_core0_routing() {
+        let mut spu2 = Spu2::new();
+        // Constant positive BRR block at halfword 0x1000 (byte 0x2000).
+        let base = 0x2000usize;
+        spu2.ram[base] = 0x00;
+        spu2.ram[base + 1] = 0x03;
+        spu2.ram[base + 2..base + 16].fill(0x44);
+
+        // Configure Core 1 Voice 0.
+        spu2.write16(CORE_STRIDE, 0x3FFF, 0); // VOLL
+        spu2.write16(CORE_STRIDE + 2, 0x3FFF, 0); // VOLR
+        spu2.write16(CORE_STRIDE + 4, 0x1000, 0); // PITCH
+        spu2.write16(CORE_STRIDE + 6, 0x000F, 0); // ADSR1
+        spu2.write16(CORE_STRIDE + 8, 0x1FC0, 0); // ADSR2
+        spu2.write16(CORE_STRIDE + reg::VOICE_ADDRS_START + 2, 0x1000, 0);
+        spu2.write16(CORE_STRIDE + reg::VOICE_ADDRS_START + 6, 0x1000, 0);
+        spu2.write16(CORE_STRIDE + reg::KON_LO, 0x0001, 0);
+
+        // Disable left dry mix via VMIXL -> left silent, right audible.
+        spu2.write16(CORE_STRIDE + reg::VMIXL_LO, 0x0000, 0);
+        let mut t = SAMPLE_DOMAIN.ee_at(16);
+        spu2.catch_up(t);
+        let mut out = [0i16; 32];
+        assert_eq!(spu2.drain_samples(&mut out), 32);
+        assert!(out.as_chunks::<2>().0.iter().all(|f| f[0] == 0));
+        assert!(out.as_chunks::<2>().0.iter().any(|f| f[1] > 1000));
+
+        // Mute Core 1 via ATTR (clear bit 14) -> both channels silent while voice stays active.
+        spu2.write16(CORE_STRIDE + reg::VMIXL_LO, 0xFFFF, t);
+        spu2.write16(CORE_STRIDE + reg::ATTR, attr::SPU_ENABLE, t);
+        t += SAMPLE_DOMAIN.ee_at(16);
+        spu2.catch_up(t);
+        assert_eq!(spu2.drain_samples(&mut out), 32);
+        assert!(out.iter().all(|&s| s == 0));
+        assert_eq!(spu2.cores[1].active_voices, 1);
+
+        // Unmute Core 1, silence voice, enable Core 1 AutoDMA and verify BVOL/MMIX gating.
+        spu2.write16(CORE_STRIDE + reg::ATTR, attr::ENABLE_UNMUTE, t);
+        spu2.write16(CORE_STRIDE + reg::VMIXL_LO, 0x0000, t);
+        spu2.write16(CORE_STRIDE + reg::VMIXR_LO, 0x0000, t);
+        spu2.write16(CORE_STRIDE + reg::ADMA_CTRL, adma_ctrl::CORE1_WRITE, t);
+        let mut block = [0u32; ADMA_BLOCK_SAMPLES];
+        let l_pair = (4000i16 as u16 as u32) | ((4000i16 as u16 as u32) << 16);
+        let r_pair = (-4000i16 as u16 as u32) | ((-4000i16 as u16 as u32) << 16);
+        block[..128].fill(l_pair);
+        block[128..].fill(r_pair);
+        assert_eq!(spu2.core_dma(1).transfer_words(Direction::ToPeer, &mut block, t), 256);
+
+        // BVOL = 0 silences AutoDMA even though MEMIN samples are non-zero.
+        spu2.write16(reg::C1_BVOL_L, 0x0000, t);
+        spu2.write16(reg::C1_BVOL_R, 0x0000, t);
+        t += SAMPLE_DOMAIN.ee_at(8);
+        spu2.catch_up(t);
+        let mut out16 = [0i16; 16];
+        assert_eq!(spu2.drain_samples(&mut out16), 16);
+        assert!(out16.iter().all(|&s| s == 0));
+
+        // BVOL = 0x4000 (half scale) + MMIX MINR cleared -> left ~2000, right 0.
+        spu2.write16(reg::C1_BVOL_L, 0x4000, t);
+        spu2.write16(reg::C1_BVOL_R, 0x7FFF, t);
+        spu2.write16(CORE_STRIDE + reg::MMIX, mmix::DEFAULT_DRY & !mmix::MINR, t);
+        t += SAMPLE_DOMAIN.ee_at(8);
+        spu2.catch_up(t);
+        assert_eq!(spu2.drain_samples(&mut out16), 16);
+        for frame in out16.as_chunks::<2>().0 {
+            assert!((1990..=2005).contains(&frame[0]), "expected ~2000 left, got {}", frame[0]);
+            assert_eq!(frame[1], 0);
+        }
+
+        // Core 0 -> Core 1 external routing: mute Core 1 ADMA, drive Core 0 ADMA,
+        // verify C1_AVOL and C1 MMIX MSNDL/MSNDR gate Core 0 output.
+        spu2.write16(reg::C1_BVOL_L, 0x0000, t);
+        spu2.write16(reg::C1_BVOL_R, 0x0000, t);
+        spu2.write16(reg::ADMA_CTRL, adma_ctrl::CORE0_WRITE, t);
+        assert_eq!(spu2.core_dma(0).transfer_words(Direction::ToPeer, &mut block, t), 256);
+        spu2.write16(CORE_STRIDE + reg::MMIX, mmix::MSNDL, t);
+        spu2.write16(reg::C1_AVOL_L, 0x4000, t); // half scale left
+        spu2.write16(reg::C1_AVOL_R, 0x7FFF, t);
+        t += SAMPLE_DOMAIN.ee_at(8);
+        spu2.catch_up(t);
+        assert_eq!(spu2.drain_samples(&mut out16), 16);
+        for frame in out16.as_chunks::<2>().0 {
+            assert!(
+                (1985..=2005).contains(&frame[0]),
+                "expected ~2000 Core0->Core1 left, got {}",
+                frame[0]
+            );
+            assert_eq!(frame[1], 0, "MSNDR cleared must mute Core0->Core1 right");
+        }
+    }
+
+    #[test]
+    fn savestate_v2_migrates_cleanly_into_v3_with_bvol_and_volx_defaults() {
+        let mut src = Spu2::new();
+        src.at = 12_288;
+        src.mvol_l = 0x2000;
+        src.mvol_r = 0x3FFF;
+        src.c1_mvol_l = 0x3FFF;
+        src.c1_mvol_r = 0x1000;
+        src.c1_avol_l = 0x7FFF;
+        src.c1_avol_r = 0x3FFF;
+        src.cores[1].voice_regs[0][0] = 0x2800; // direct VOLL
+        src.cores[1].voice_regs[0][1] = 0x1800; // direct VOLR
+        src.cores[1].voice_regs[0][6] = 0; // v2 did not sync VOLXL
+        src.cores[1].voice_regs[0][7] = 0; // v2 did not sync VOLXR
+
+        // Serialize exact v2 layout.
+        let mut save = StateIo::save();
+        save.section(SECTION, 2, |io, _| {
+            io.io(&mut src.at);
+            io.io(&mut src.ram);
+            io.io(&mut src.cores);
+            io.io(&mut src.mvol_l);
+            io.io(&mut src.mvol_r);
+            io.io(&mut src.evol_l);
+            io.io(&mut src.evol_r);
+            io.io(&mut src.avol_l);
+            io.io(&mut src.avol_r);
+            io.io(&mut src.c1_mvol_l);
+            io.io(&mut src.c1_mvol_r);
+            io.io(&mut src.c1_evol_l);
+            io.io(&mut src.c1_evol_r);
+            io.io(&mut src.c1_avol_l);
+            io.io(&mut src.c1_avol_r);
+            io.io(&mut src.ps1_mode);
+            io.io(&mut src.samples_done);
+            io.io(&mut src.irq_lines);
+            io.io(&mut src.sample_ring);
+            io.io(&mut src.sample_head);
+            io.io(&mut src.sample_len);
+        });
+        assert_eq!(save.failed(), None);
+
+        let mut loaded = Spu2::new();
+        let mut load = StateIo::load(save.into_bytes());
+        loaded.state_section(&mut load);
+        assert_eq!(load.failed(), None);
+        assert_eq!(loaded.bvol_l, 0x7FFF);
+        assert_eq!(loaded.bvol_r, 0x7FFF);
+        assert_eq!(loaded.c1_bvol_l, 0x7FFF);
+        assert_eq!(loaded.c1_bvol_r, 0x7FFF);
+        assert_eq!(loaded.mvolx_l, direct_volx(0x2000));
+        assert_eq!(loaded.c1_mvolx_r, direct_volx(0x1000));
+        assert_eq!(loaded.cores[1].voice_regs[0][6], direct_volx(0x2800));
+        assert_eq!(loaded.cores[1].voice_regs[0][7], direct_volx(0x1800));
+    }
+
+    #[test]
+    fn volume_sweep_ramps_smoothly_instead_of_jumping_to_full_volume() {
+        let mut spu2 = Spu2::new();
+        // Start Core 1 MVOL_L at 0, then enable slow linear increasing sweep (bit 15 = 1, rate = 0x40).
+        spu2.write16(reg::C1_MVOL_L, 0x0000, 0);
+        assert_eq!(spu2.read16(reg::C1_MVOLX_L, 0).0, 0);
+        spu2.write16(reg::C1_MVOL_L, 0x8020, 0);
+
+        // After 16 samples, volume must have ramped gradually above 0 and stay well below full scale.
+        let t1 = SAMPLE_DOMAIN.ee_at(16);
+        spu2.catch_up(t1);
+        let mid = spu2.read16(reg::C1_MVOLX_L, t1).0 as i16;
+        assert!(mid > 0 && mid < 0x4000, "expected gradual ramp up, got {mid}");
+
+        // Switch to decreasing linear sweep (bit 15 | bit 13, fast rate = 0x10) -> ramps back to 0.
+        spu2.write16(reg::C1_MVOL_L, 0xA010, t1);
+        let t2 = t1 + SAMPLE_DOMAIN.ee_at(256);
+        spu2.catch_up(t2);
+        let end = spu2.read16(reg::C1_MVOLX_L, t2).0 as i16;
+        assert_eq!(end, 0, "decreasing sweep should settle at 0");
     }
 
     #[test]
@@ -1711,6 +2214,14 @@ mod tests {
         original.evol_r = 0x0DEF;
         original.avol_l = 0x3210;
         original.avol_r = 0x210F;
+        original.bvol_l = 0x5432;
+        original.bvol_r = 0x6543;
+        original.mvolx_l = 0x48D0;
+        original.mvolx_r = 0x26AE;
+        original.c1_bvol_l = 0x7654;
+        original.c1_bvol_r = 0x4321;
+        original.c1_mvolx_l = 0x3332;
+        original.c1_mvolx_r = 0x1110;
         original.ps1_mode = true;
         original.samples_done = 1_234;
 

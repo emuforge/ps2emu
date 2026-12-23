@@ -246,11 +246,12 @@ impl MemcardState {
                     out[len - 1] = term;
                 }
             }
+            // Unknown or non-PS2 commands (e.g. PS1 memory card probe `81 52 00`):
+            // leave reply pulled high (`0xFF`) and return `0` so SIO2 reports no ACK
+            // (`RECV1 = 0x1D100`) instead of falsely acknowledging with `2B`.
             _ => {
-                if len >= 3 {
-                    out[1] = REPLY_ACK;
-                    out[2] = term;
-                }
+                out[..len].fill(0xFF);
+                return 0;
             }
         }
         len

@@ -1145,4 +1145,21 @@ mod tests {
         let poll_digital = run_command(&mut sio2, 0, &[0x01, 0x42, 0, 0, 0], &mut now);
         assert_eq!(poll_digital[1], 0x41);
     }
+
+    #[test]
+    fn memcard_ignores_ps1_probe_and_unknown_opcodes_with_no_ack() {
+        let mut sio2 = Sio2::default();
+        sio2.memcards[0] = MemcardState::standard_8mb();
+        let mut now = 0;
+
+        // PS1 memory card probe `81 52 00` must not be ACKed by a PS2 memory card.
+        let ps1_reply = run_command(&mut sio2, 2, &[0x81, 0x52, 0x00], &mut now);
+        assert_eq!(ps1_reply, vec![0xFF, 0xFF, 0xFF]);
+        assert_eq!(sio2.read32(reg::RECV1, now).0, RECV1_DISCONNECTED);
+
+        // PS2 probe `81 11 00` on the same slot still replies `FF 2B 55` with connected ACK.
+        let ps2_reply = run_command(&mut sio2, 2, &[0x81, 0x11, 0x00], &mut now);
+        assert_eq!(ps2_reply, vec![0xFF, memcard::REPLY_ACK, memcard::DEFAULT_TERMINATOR]);
+        assert_eq!(sio2.read32(reg::RECV1, now).0, RECV1_CONNECTED);
+    }
 }

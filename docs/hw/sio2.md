@@ -16,9 +16,11 @@ The serial interface to the controllers, memory cards and the multitap, on the I
 - **DualShock / DualShock 2 controllers (`pad.rs`, peripheral `01h`):** digital (`41h`), analog (`73h`), DualShock 2
   analog+pressure (`79h`), and config mode (`F3h`); commands `41h` (Query Masked Mode), `42h` (Read Data), `43h`
   (Enter/Exit Config Mode), `44h` (Set Mode and Lock: `cmd[3] != 0` selects analog, `0` selects digital), `45h`
-  (Query Model and Mode), `46h` (Query Act), `47h` (Query Comb), `4Ch` (Query Mode), `4Dh` (Vibration Toggle), and
-  `4Fh` (Set Button Mask). In mode `79h`, digitally pressed buttons with a zero explicit analog pressure byte report
-  full pressure (`FFh`), preserving any non-zero explicit analog pressure verbatim.
+  (Query Model and Mode), `46h` (Query Act), `47h` (Query Comb), `4Ch` (Query Mode), `4Dh` (Vibration Toggle: small
+  motor `00h` activates only when bit 0 is set, e.g. `01h` on DualShock 2 or `FFh` on DualShock 1, while even values
+  such as `02h` keep it off; large motor `01h` uses full `00h`..`FFh` strength), and `4Fh` (Set Button Mask). In mode
+  `79h`, digitally pressed buttons with a zero explicit analog pressure byte report full pressure (`FFh`), preserving
+  any non-zero explicit analog pressure verbatim.
   - Note on ps2tek stick axis order: "SIO2 Standard Controllers" both duplicates the fourth label ("Analog right
     joystick, x-axis") and lists Y before X (`ry, rx, ly, lx`), whereas `pad.rs` emits `rx, ry, lx, ly`. The exact
     X/Y axis order needs verification against a pad test or hardware.
@@ -28,7 +30,9 @@ The serial interface to the controllers, memory cards and the multitap, on the I
   pages/erase block, 16,384 pages, XOR checksum `52h`), `27h`/`28h` Set/Get Terminator (reset `55h`), `42h` Write
   Data, `43h` Read Data (with XOR checksum; note ps2tek's table body has a typo `Command: 42` under `43h`), `81h`
   Read/Write End, `82h` Erase Block (`FFh` fill), `BFh`/`F0h`/`F3h`/`F7h` detection/auth responses, plus superblock
-  formatting/parsing. Backing flash bytes are excluded from savestates so loading a savestate never loses saves.
+  formatting/parsing. Unknown or non-PS2 commands (such as PS1 card probe `81h 52h 00h`) leave the bus high (`FFh`)
+  and return no ACK (`RECV1 = 1D100h`). Backing flash bytes are excluded from savestates so loading a savestate never
+  loses saves.
 - **Multitap (`multitap.rs`, peripheral `21h`):** slot-selection state scaffold; command bytes await a documented
   source (below).
 - **Timing & savestates:** implements `Timed` (`next_event` / `catch_up`, tested with `lazy_matches_stepped`) and

@@ -342,8 +342,10 @@ impl Pad {
                 break;
             };
             match mapping {
-                // Motor 0: small / high-frequency motor (on/off).
-                0x00 => self.motors[0] = if value != 0 { 0xFF } else { 0x00 },
+                // Motor 0: small / high-frequency motor (on/off; activates when bit 0 is set,
+                // e.g. 0x01 on DualShock 2 and 0xFF on DualShock 1, while even non-zero bytes
+                // such as 0x02 keep it off).
+                0x00 => self.motors[0] = if (value & 0x01) != 0 { 0xFF } else { 0x00 },
                 // Motor 1: large / low-frequency motor (0x00..=0xFF).
                 0x01 => self.motors[1] = value,
                 _ => {}
@@ -453,6 +455,33 @@ mod tests {
         let _ = send(&mut pad, &[0x01, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(pad.motors, [0, 0]);
         assert_eq!(pad.motors_normalized(), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn rumble_small_motor_only_activates_when_bit0_is_set() {
+        let mut pad = Pad::dualshock2();
+        let _ = send(&mut pad, &[0x01, 0x43, 0x00, 0x01, 0x00]);
+        let _ = send(&mut pad, &[0x01, 0x4D, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let _ = send(&mut pad, &[0x01, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+        // Even non-zero values (such as 0x02 sent by retail PADMAN during idle/FMV frames)
+        // must keep the small motor off while large motor responds normally.
+        for even_val in [0x00u8, 0x02, 0x04, 0xFE] {
+            let _ = send(&mut pad, &[0x01, 0x42, 0x00, even_val, 0x40, 0x00, 0x00, 0x00, 0x00]);
+            assert_eq!(
+                pad.motors,
+                [0x00, 0x40],
+                "even byte {even_val:#x} must keep small motor off"
+            );
+            assert_eq!(pad.motors_normalized()[1], 0.0);
+        }
+
+        // Odd values (0x01 on DualShock 2, 0xFF on DualShock 1) turn the small motor on.
+        for odd_val in [0x01u8, 0x03, 0xFF] {
+            let _ = send(&mut pad, &[0x01, 0x42, 0x00, odd_val, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            assert_eq!(pad.motors, [0xFF, 0x00], "odd byte {odd_val:#x} must turn small motor on");
+            assert_eq!(pad.motors_normalized()[1], 1.0);
+        }
     }
 
     #[test]
