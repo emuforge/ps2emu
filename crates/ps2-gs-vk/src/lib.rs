@@ -2566,6 +2566,57 @@ mod tests {
         assert_eq!(vk.batch.runs[1].scissor_1x, [0, 0, 319, 223]);
     }
 
+    /// The vertices and triangles queued for a primitive of type `prim` whose vertices are
+    /// kicked at `(10 * i, 10 * (i % 2))`, without drawing where `skipped` says so.
+    fn queued(prim: u64, count: u64, skipped: &[u64]) -> Option<(Vec<HwVertex>, Vec<[u32; 3]>)> {
+        let backend = VulkanGsBackend::new(GsRenderConfig::default()).ok()?;
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, 0x8Cu64, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (223u64 << 48), 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0);
+        gs.write_reg(reg::PRIM, prim, 0);
+        for i in 0..count {
+            gs.write_reg(reg::RGBAQ, 0x8000_0000 + i, 0);
+            let kick = if skipped.contains(&i) { reg::XYZ3 } else { reg::XYZ2 };
+            gs.write_reg(kick, (160 * i) | ((160 * (i % 2)) << 16) | (i << 32), 0);
+        }
+        let backend = gs.backend_mut()?.as_any_mut().downcast_mut::<VulkanGsBackend>()?;
+        let batch = &backend.batch;
+        Some((
+            batch.vtx_staging.as_chunks::<VTX_WORDS>().0.to_vec(),
+            batch.idx_staging.as_chunks::<3>().0.to_vec(),
+        ))
+    }
+
+    /// The Z of each corner, which [`queued`] makes the number of the vertex.
+    fn corners((vertices, triangles): &(Vec<HwVertex>, Vec<[u32; 3]>)) -> Vec<[u32; 3]> {
+        triangles.iter().map(|t| t.map(|at| vertices[at as usize][2])).collect()
+    }
+
+    #[test]
+    fn strips_and_fans_have_each_vertex_once() {
+        const GOURAUD: u64 = 1 << 3;
+        let Some(strip) = queued(4 | GOURAUD, 6, &[]) else { return };
+        assert_eq!(strip.0.len(), 6);
+        assert_eq!(corners(&strip), [[0, 1, 2], [1, 2, 3], [2, 3, 4], [3, 4, 5]]);
+
+        let fan = queued(5 | GOURAUD, 5, &[]).unwrap();
+        assert_eq!(fan.0.len(), 5);
+        assert_eq!(corners(&fan), [[0, 1, 2], [0, 2, 3], [0, 3, 4]]);
+
+        // A vertex of XYZ3 draws nothing, but the triangles after it have it.
+        let gap = queued(4 | GOURAUD, 7, &[3, 4]).unwrap();
+        assert_eq!(corners(&gap), [[0, 1, 2], [3, 4, 5], [4, 5, 6]]);
+        assert_eq!(gap.0.len(), 7);
+
+        // With flat shading a triangle's corners have the color of its last vertex.
+        let flat = queued(4, 4, &[]).unwrap();
+        assert_eq!(corners(&flat), [[0, 1, 2], [1, 2, 3]]);
+        assert_eq!(flat.0.iter().map(|v| v[3] & 0xFF).collect::<Vec<_>>(), [2, 2, 2, 3, 3, 3]);
+    }
+
     #[test]
     fn sprite_texture_coordinates_are_taken_at_integer_pixels() {
         // Vulkan samples pixel `x` at `x + 0.5`.
