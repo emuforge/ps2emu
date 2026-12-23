@@ -179,6 +179,12 @@ pub trait DmaPeers {
         None
     }
 
+    /// Polls whether the peer on `channel` can accept a pending `CHCR.TTE`
+    /// source-chain upper-64-bit tag transfer at `now`. Defaults to `dreq`.
+    fn tte_ready(&mut self, channel: EeChannel, now: Cycle) -> Option<bool> {
+        self.dreq(channel, now)
+    }
+
     /// Delivers the upper 64 bits of a source-chain DMAtag when `CHCR.TTE` is
     /// set, or returns `None` if no peer is attached.
     fn transfer_tag_upper(&mut self, channel: EeChannel, upper: u64, now: Cycle) -> Option<bool> {
@@ -621,8 +627,12 @@ pub fn ready_waiting_mask_hint<P: DmaPeers + ?Sized>(
         cand &= cand - 1;
         let ch = EeChannel::ALL[idx];
         let state = &channels[idx];
-        if state.active() && state.waiting_dreq && peers.dreq(ch, now) == Some(true) {
-            mask |= 1 << (idx as u16);
+        if state.active() && state.waiting_dreq {
+            let ready =
+                if state.tte_pending { peers.tte_ready(ch, now) } else { peers.dreq(ch, now) };
+            if ready == Some(true) {
+                mask |= 1 << (idx as u16);
+            }
         }
     }
     mask
@@ -707,15 +717,15 @@ fn next_event_for_channel(
                 1
             }
         }
-        EeChannel::Vif1 | EeChannel::Gif => {
+        EeChannel::Vif0 | EeChannel::Vif1 | EeChannel::Gif => {
             let irq_watched = (dmac.stat & (1u32 << (16 + ch as u32))) != 0;
             let cpc_watched = (dmac.pcr & (1u32 << (ch as u32))) != 0;
             if (!irq_watched && !cpc_watched)
                 || (state.mode() == 1 && !state.tag_end && (state.chcr & CHCR_TIE) == 0)
             {
                 512
-            } else if !state.tte_pending && state.qwc > 0 {
-                u64::from(state.qwc).min(512)
+            } else if state.qwc > 0 || state.tte_pending {
+                (u64::from(state.qwc) + u64::from(state.tte_pending)).min(512)
             } else {
                 1
             }
@@ -737,7 +747,6 @@ fn next_event_for_channel(
                 1
             }
         }
-        _ => 1,
     };
     Domain::BUS.ee_at(bus_now.saturating_add(bus_ticks))
 }
@@ -1044,7 +1053,7 @@ fn step_data<P: DmaPeers + ?Sized>(
         && !matches!(ch, EeChannel::SprFrom | EeChannel::SprTo)
         && !channels[idx].mfifo_packet
     {
-        let max_batch: u64 = if ch == EeChannel::Vif0 { 8 } else { BATCH_QWORDS as u64 };
+        let max_batch: u64 = BATCH_QWORDS as u64;
         let batch = limit.min(max_batch) as usize;
         let addr = channels[idx].madr;
         let byte_len = batch * 16;

@@ -1147,11 +1147,12 @@ fn waking_stalled_peer_does_not_grant_retroactive_dma_bandwidth() {
     assert_eq!(bus.next_event(), NEVER);
 
     // At t = 256, peer asserts dreq and poll_dma_peers wakes the channel.
+    // Unwatched VIF0 batches next_event to 512 bus cycles (256 + 1024 = 1280).
     peer.dreq_ready = true;
     assert!(bus.poll_dma_peers(256, &mut peer));
     assert_eq!(bus.at, 256);
     assert!(peer.tx_log.is_empty());
-    assert_eq!(bus.next_event(), 258);
+    assert_eq!(bus.next_event(), 1280);
 
     // Reaching t = 258 transfers only the first quadword (1 bus cycle),
     // not all 4 retroactively across [2, 256).
@@ -1172,7 +1173,7 @@ fn waking_stalled_peer_does_not_grant_retroactive_dma_bandwidth() {
     let mut peer2 = MockPeer::sink(EeChannel::Vif0);
     bus2.wake_dma_channel(EeChannel::Vif0, 256, &mut peer2);
     assert_eq!(bus2.at, 256);
-    assert_eq!(bus2.next_event(), 258);
+    assert_eq!(bus2.next_event(), 1280);
     bus2.catch_up_with_peers(258, &mut peer2);
     assert_eq!(peer2.tx_log, vec![0xC1]);
     assert_eq!(peer2.tx_cycles, vec![258]);
@@ -1676,4 +1677,62 @@ fn ipu_channels_batch_next_event_and_wake_companion_channel_on_dreq() {
     for i in 0..8u128 {
         assert_eq!(bus2.read128(0x2000 + (i as u32) * 16, 256).0, (0x100 + i) ^ 0x55);
     }
+}
+
+#[test]
+fn tte_ready_prevents_false_poll_wakeup_until_peer_accepts_tte() {
+    struct TteGatedPeer {
+        dreq_ok: bool,
+        tte_ok: bool,
+        upper_log: Vec<u64>,
+    }
+    impl dmac::DmaPeers for TteGatedPeer {
+        fn dreq(&mut self, ch: EeChannel, _now: Cycle) -> Option<bool> {
+            (ch == EeChannel::Vif0).then_some(self.dreq_ok)
+        }
+        fn tte_ready(&mut self, ch: EeChannel, _now: Cycle) -> Option<bool> {
+            (ch == EeChannel::Vif0).then_some(self.tte_ok)
+        }
+        fn transfer_tag_upper(&mut self, ch: EeChannel, upper: u64, _now: Cycle) -> Option<bool> {
+            if ch != EeChannel::Vif0 {
+                return None;
+            }
+            if !self.tte_ok {
+                return Some(false);
+            }
+            self.upper_log.push(upper);
+            Some(true)
+        }
+    }
+
+    let mut bus = Bus::new(0, false);
+    bus.write32(0x1000_E000, dmac::D_CTRL_DMAE, 0);
+    // Source-chain `end` tag (ID = 7, QWC = 0) with upper 64 bits = 0x1122_3344_5566_7788.
+    let tag: u128 = (7u128 << 28) | (0x1122_3344_5566_7788u128 << 64);
+    bus.write128(0x100, tag, 0);
+    let vif0 = EeChannel::Vif0.base();
+    bus.write32(vif0 + dmac::TADR_OFFSET, 0x100, 0);
+    bus.write32(vif0 + dmac::QWC_OFFSET, 0, 0);
+    bus.write32(
+        vif0 + dmac::CHCR_OFFSET,
+        dmac::CHCR_STR | (1 << dmac::CHCR_MOD_SHIFT) | dmac::CHCR_TTE,
+        0,
+    );
+
+    // Data DREQ is asserted, but peer cannot accept TTE yet.
+    let mut peer = TteGatedPeer { dreq_ok: true, tte_ok: false, upper_log: Vec::new() };
+    bus.catch_up_with_peers(4, &mut peer);
+    assert!(bus.channels[EeChannel::Vif0 as usize].tte_pending);
+    assert!(bus.channels[EeChannel::Vif0 as usize].waiting_dreq);
+    assert!(!bus.poll_dma_peers(6, &mut peer));
+    assert!(bus.channels[EeChannel::Vif0 as usize].waiting_dreq);
+    assert!(peer.upper_log.is_empty());
+
+    // Once peer reports `tte_ready == true`, poll wakes the channel and TTE finishes.
+    peer.tte_ok = true;
+    assert!(bus.poll_dma_peers(10, &mut peer));
+    assert!(!bus.channels[EeChannel::Vif0 as usize].waiting_dreq);
+    bus.catch_up_with_peers(14, &mut peer);
+    assert!(!bus.channels[EeChannel::Vif0 as usize].active());
+    assert_eq!(peer.upper_log, vec![0x1122_3344_5566_7788]);
 }

@@ -1207,6 +1207,30 @@ impl Vif {
         take
     }
 
+    /// Whether [`Self::transfer_tag_upper_fast`] would currently accept the
+    /// upper 64 bits of a source-chain DMAtag (`CHCR.TTE = 1`) without
+    /// backpressuring the DMAC.
+    #[inline]
+    #[must_use]
+    pub fn can_accept_tag_upper(&self) -> bool {
+        if self.unit == VifUnit::Vif1 && (self.stat & stat::FDR) != 0 {
+            return false;
+        }
+        if matches!(self.phase, CmdPhase::Direct | CmdPhase::DirectHl) {
+            return self.fifo_len == 0;
+        }
+        if self.fifo_len > 0 || self.cur_qw_rem > 2 {
+            return false;
+        }
+        if self.cur_qw_rem != 0
+            && self.unit == VifUnit::Vif1
+            && self.cur_qw_has_pending_direct_cmd()
+        {
+            return false;
+        }
+        true
+    }
+
     /// Delivers the upper 64 bits of a source-chain DMAtag (`CHCR.TTE = 1`)
     /// when the caller has already caught the VIF up via `catch_up_direct`,
     /// avoiding redundant single-cycle `catch_up` and `STAT` flag refreshes.
