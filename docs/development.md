@@ -99,17 +99,19 @@ are pictures of a game and stay outside the repository.
 
 Pinned external test suites (`SingleStepTests/r3000`, `ps2autotests`, and custom freestanding ELFs)
 live outside the repository under `$PS2_TESTS` ([`ATTRIBUTION.md`](../ATTRIBUTION.md)).
-`tools/autotests.py` runs all 78 `ps2autotests` programs side by side through `ps2-bios` and
-compares what each prints with its `.expected` file, in a few seconds. The programs are in the
-suite's repository, so nothing has to be built:
+`tools/autotests.py` runs all 78 `ps2autotests` programs through `ps2-bios` and compares what each
+prints with its `.expected` file, in a few seconds. Each runs twice: compiled, as games run, with the
+graphics thread, and interpreted. The two are counted apart. The programs are in the suite's repository,
+so nothing has to be built:
 
 ```text
 git clone https://github.com/unknownbrackets/ps2autotests "$PS2_TESTS/ps2autotests"
 git -C "$PS2_TESTS/ps2autotests" checkout 97469ffbed8631277b94e28d01dabd702aa97ef3
-tools/autotests.py [BIN] [--only cpu/ee] [-j 7]
+tools/autotests.py [BIN] [--only cpu/ee] [--cpu compiled|interpreted] [-j 7]
 ```
 
-It fails when a result is not the known one, better or worse. Output counts up to the first
+It fails when a result is not the known one, better or worse; `KNOWN` in the script names each program that
+differs, for each way, and why. Output counts up to the first
 `-- TEST END`, where the suite's own recorder stopped reading the console: `cpu/iop/lsudelay.irx`
 prints more after it, and what a console prints there is not known. One program by hand:
 
@@ -117,6 +119,9 @@ prints more after it, and what a console prints there is not known. One program 
 ps2emu-dev run "$PS2_TESTS/ps2autotests/tests/cpu/ee/alu.elf" --bios --headless --kputchar --max-cycles 100000000
 ps2emu-dev run "$PS2_TESTS/ps2autotests/tests/cpu/iop/alu.irx" --bios --headless --kputchar --max-cycles 200000000
 ```
+
+`--cpu interpreter` runs it interpreted. `--gfx lockstep` keeps VIF1, VU1 and the GIF with the DMAC, which
+tells a fault of a recompiler from one of the graphics thread's timing.
 
 ### A recompiler that leaves after every block
 
