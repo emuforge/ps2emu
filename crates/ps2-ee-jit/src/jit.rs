@@ -7328,6 +7328,19 @@ fn emit_branch_and_delay(
     let rt = br.rt();
     let is_uncond_beq = matches!(br.op(), op::BEQ | op::BEQL) && rs == rt;
     let is_never_bne = br.op() == op::BNE && rs == rt;
+    let links = br.op() == op::REGIMM
+        && matches!(br.rt(), regimm::BLTZAL | regimm::BGEZAL | regimm::BLTZALL | regimm::BGEZALL);
+    let is_cond_pair = !(matches!(br.op(), op::J | op::JAL | op::SPECIAL)
+        || is_uncond_beq
+        || is_likely
+        || is_never_bne);
+    // The condition is tested after a delay slot that cannot leave the block and that
+    // writes nothing that the branch reads, so that no target has to be stored.
+    let tests_late = is_cond_pair
+        && !links
+        && poll_loop_cycles.is_none()
+        && plain_alu_dest(ds)
+            .is_some_and(|d| d == 0 || br.op() == op::COP1 || (d != rs && d != rt));
 
     match br.op() {
         op::J => {
@@ -7355,84 +7368,18 @@ fn emit_branch_and_delay(
                 a.mov_mi32(Reg::Rbp, OFF_BR_TARGET, t);
             }
         }
-        op::BEQ | op::BEQL | op::BNE | op::BNEL => {
-            if rt == 0 {
-                if let Some(hr) = ra.ensure_loaded(a, rs) {
-                    a.test_rr64(hr, hr);
-                } else {
-                    a.cmp_mi64(Reg::Rbx, gpr_lo(rs), 0);
-                }
-            } else if rs == 0 {
-                if let Some(ht) = ra.ensure_loaded(a, rt) {
-                    a.test_rr64(ht, ht);
-                } else {
-                    a.cmp_mi64(Reg::Rbx, gpr_lo(rt), 0);
-                }
-            } else {
-                let h_rs = ra.ensure_loaded(a, rs);
-                let h_rt = ra.ensure_loaded(a, rt);
-                if let Some(hr) = h_rs {
-                    if let Some(ht) = h_rt {
-                        a.cmp_rr64(hr, ht);
-                    } else {
-                        a.cmp_rm64(hr, Reg::Rbx, gpr_lo(rt));
-                    }
-                } else {
-                    ra.load_into_r64(a, Reg::Rax, rs);
-                    if let Some(ht) = h_rt {
-                        a.cmp_rr64(Reg::Rax, ht);
-                    } else {
-                        a.cmp_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rt));
-                    }
-                }
-            }
-            let taken_cc = if matches!(br.op(), op::BEQ | op::BEQL) { Cc::E } else { Cc::Ne };
+        _ if tests_late => {}
+        op::REGIMM if links => {
+            ra.load_into_r64(a, Reg::Rax, rs);
+            ra.write_imm_sext32(a, 31, fallthrough as i32);
+            a.cmp_ri64(Reg::Rax, 0);
+            let taken_cc = regimm_cc(br.rt());
             emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
         }
-        op::BLEZ | op::BLEZL | op::BGTZ | op::BGTZL => {
-            if let Some(hr) = ra.ensure_loaded(a, rs) {
-                a.cmp_ri64(hr, 0);
-            } else {
-                a.cmp_mi64(Reg::Rbx, gpr_lo(rs), 0);
-            }
-            let taken_cc = if matches!(br.op(), op::BLEZ | op::BLEZL) { Cc::Le } else { Cc::G };
+        _ => {
+            let taken_cc = emit_condition(a, br, ra);
             emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
         }
-        op::REGIMM => {
-            let sub = br.rt();
-            let links =
-                matches!(sub, regimm::BLTZAL | regimm::BGEZAL | regimm::BLTZALL | regimm::BGEZALL);
-            if links {
-                ra.load_into_r64(a, Reg::Rax, rs);
-                ra.write_imm_sext32(a, 31, fallthrough as i32);
-                a.cmp_ri64(Reg::Rax, 0);
-            } else if let Some(hr) = ra.ensure_loaded(a, rs) {
-                a.cmp_ri64(hr, 0);
-            } else {
-                a.cmp_mi64(Reg::Rbx, gpr_lo(rs), 0);
-            }
-            let taken_cc =
-                if matches!(sub, regimm::BLTZ | regimm::BLTZL | regimm::BLTZAL | regimm::BLTZALL) {
-                    Cc::L
-                } else {
-                    Cc::Ge
-                };
-            emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
-        }
-        op::COP0 => {
-            let sub = br.rt() & 0x1F;
-            a.test_mi8(Reg::Rbp, OFF_CPCOND0, 1);
-            let taken_cc = if (sub & 1) == 0 { Cc::E } else { Cc::Ne }; // BC0F/BC0FL vs BC0T/BC0TL
-            emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
-        }
-        op::COP1 => {
-            let sub = br.rt() & 0x1F;
-            a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FCR31);
-            a.test_ri32(Reg::Rax, ps2_ee::cop1::FCR31_COND);
-            let taken_cc = if (sub & 1) == 0 { Cc::E } else { Cc::Ne }; // BC1F / BC1FL vs BC1T / BC1TL
-            emit_cond_target(a, taken_cc, is_likely, rel_target, fallthrough, lbl_not_taken_likely);
-        }
-        _ => unreachable!(),
     }
 
     let dirty_before_ds = ra.current_dirty_mask();
@@ -7446,10 +7393,9 @@ fn emit_branch_and_delay(
     } else {
         None
     };
-    let is_cond_pair = const_target.is_none() && br.op() != op::SPECIAL;
     let can_self_loop = is_cond_pair && rel_target == start_pc;
     let can_likely_self_loop = is_likely && !is_uncond_beq && rel_target == start_pc;
-    let mut emit_fast_tail = |a: &mut Asm, ra: &EeRegAlloc| {
+    let mut emit_fast_tail = |a: &mut Asm, ra: &mut EeRegAlloc| {
         let dirty_after_ds = ra.current_dirty_mask();
         a.add_ri64(Reg::R13, cycles_before_br + 2);
         if !ra.is_self_loop {
@@ -7477,7 +7423,9 @@ fn emit_branch_and_delay(
             emit_chain_dispatch_const(a, target_pc, no_stop_pc, pending_links);
             return;
         }
-        a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
+        if !tests_late {
+            a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
+        }
         if let Some(iter_cycles) = poll_loop_cycles {
             // Idempotent RAM-polling loop: once iteration 1 takes the backward branch
             // to `rel_target` without faulting/MMIO/SMC, all subsequent iterations until
@@ -7515,8 +7463,13 @@ fn emit_branch_and_delay(
         }
         if can_self_loop {
             let lbl_not_self = a.new_label();
-            a.cmp_ri32(Reg::Rdi, start_pc as i32);
-            a.jcc(Cc::Ne, lbl_not_self);
+            let taken_cc = if tests_late {
+                emit_condition(a, br, ra)
+            } else {
+                a.cmp_ri32(Reg::Rdi, start_pc as i32);
+                Cc::E
+            };
+            a.jcc(invert_cc(taken_cc), lbl_not_self);
             if !no_stop_pc {
                 let lbl_stop_chain = a.new_label();
                 a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
@@ -7543,7 +7496,16 @@ fn emit_branch_and_delay(
             if ra.is_self_loop {
                 ra.emit_flush_mask(a, dirty_after_ds);
             }
-            emit_chain_dispatch_pair(a, rel_target, fallthrough, no_stop_pc, pending_links);
+            if tests_late {
+                let lbl_taken = a.new_label();
+                let taken_cc = emit_condition(a, br, ra);
+                a.jcc(taken_cc, lbl_taken);
+                emit_chain_dispatch_const(a, fallthrough, no_stop_pc, pending_links);
+                a.bind(lbl_taken);
+                emit_chain_dispatch_const(a, rel_target, no_stop_pc, pending_links);
+            } else {
+                emit_chain_dispatch_pair(a, rel_target, fallthrough, no_stop_pc, pending_links);
+            }
         } else {
             if ra.is_self_loop {
                 ra.emit_flush_mask(a, dirty_after_ds);
@@ -7591,6 +7553,101 @@ fn emit_branch_and_delay(
         ra.emit_flush_mask(a, dirty_before_ds);
         a.add_ri64(Reg::R13, cycles_before_br + 1);
         emit_chain_dispatch_const(a, fallthrough, no_stop_pc, pending_links);
+    }
+}
+
+/// The register that an instruction writes which only computes and cannot fault.
+fn plain_alu_dest(w: Word) -> Option<usize> {
+    match w.op() {
+        op::ADDIU | op::DADDIU | op::SLTI | op::SLTIU | op::ANDI | op::ORI | op::XORI | op::LUI => {
+            Some(w.rt())
+        }
+        op::SPECIAL
+            if matches!(
+                w.funct(),
+                special::SLL
+                    | special::SRL
+                    | special::SRA
+                    | special::SLLV
+                    | special::SRLV
+                    | special::SRAV
+                    | special::ADDU
+                    | special::SUBU
+                    | special::DADDU
+                    | special::DSUBU
+                    | special::AND
+                    | special::OR
+                    | special::XOR
+                    | special::NOR
+                    | special::SLT
+                    | special::SLTU
+                    | special::MOVZ
+                    | special::MOVN
+            ) =>
+        {
+            Some(w.rd())
+        }
+        _ => None,
+    }
+}
+
+fn regimm_cc(sub: usize) -> Cc {
+    if matches!(sub, regimm::BLTZ | regimm::BLTZL | regimm::BLTZAL | regimm::BLTZALL) {
+        Cc::L
+    } else {
+        Cc::Ge
+    }
+}
+
+/// Compares what a conditional branch without a link reads, and returns the condition under
+/// which it is taken.
+fn emit_condition(a: &mut Asm, br: Word, ra: &mut EeRegAlloc) -> Cc {
+    let (rs, rt) = (br.rs(), br.rt());
+    match br.op() {
+        op::BEQ | op::BEQL | op::BNE | op::BNEL => {
+            if rs == 0 || rt == 0 {
+                let r = rs | rt;
+                if let Some(h) = ra.ensure_loaded(a, r) {
+                    a.test_rr64(h, h);
+                } else {
+                    a.cmp_mi64(Reg::Rbx, gpr_lo(r), 0);
+                }
+            } else {
+                let h_rs = ra.ensure_loaded(a, rs);
+                let h_rt = ra.ensure_loaded(a, rt);
+                let h_rs = h_rs.unwrap_or_else(|| {
+                    a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(rs));
+                    Reg::Rax
+                });
+                if let Some(h) = h_rt {
+                    a.cmp_rr64(h_rs, h);
+                } else {
+                    a.cmp_rm64(h_rs, Reg::Rbx, gpr_lo(rt));
+                }
+            }
+            if matches!(br.op(), op::BEQ | op::BEQL) { Cc::E } else { Cc::Ne }
+        }
+        op::BLEZ | op::BLEZL | op::BGTZ | op::BGTZL | op::REGIMM => {
+            if let Some(h) = ra.ensure_loaded(a, rs) {
+                a.cmp_ri64(h, 0);
+            } else {
+                a.cmp_mi64(Reg::Rbx, gpr_lo(rs), 0);
+            }
+            match br.op() {
+                op::REGIMM => regimm_cc(rt),
+                op::BLEZ | op::BLEZL => Cc::Le,
+                _ => Cc::G,
+            }
+        }
+        op::COP0 => {
+            a.test_mi8(Reg::Rbp, OFF_CPCOND0, 1);
+            if rt & 1 == 0 { Cc::E } else { Cc::Ne }
+        }
+        op::COP1 => {
+            a.test_mi8(Reg::Rbp, OFF_FCR31 + 2, (ps2_ee::cop1::FCR31_COND >> 16) as u8);
+            if rt & 1 == 0 { Cc::E } else { Cc::Ne }
+        }
+        _ => unreachable!("not a conditional branch"),
     }
 }
 
