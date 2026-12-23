@@ -317,6 +317,8 @@ impl Ee {
         mut next_limit_and_sync: impl FnMut(&mut crate::cop0::Cop0, &mut B) -> Cycle,
     ) -> Cycle {
         let mut obs = NoopObserver;
+        // A program can jump to FFFFFFFFh, so that value has to be told from "none".
+        let stops_at = |pc: u32| pc != u32::MAX && (pc == stop_pc0 || pc == stop_pc1);
         let mut fetch_vpage: u32 = u32::MAX;
         let mut fetch_pbase: u32 = 0;
         let mut fetch_ctx: u64 = u64::MAX;
@@ -391,7 +393,7 @@ impl Ee {
                     } else {
                         self.tick(1 + Cycle::from(data_cost));
                     }
-                    if self.pc == stop_pc0 || self.pc == stop_pc1 {
+                    if stops_at(self.pc) {
                         break;
                     }
                     limit = target.min(next_limit_and_sync(&mut self.cop0, bus));
@@ -417,7 +419,7 @@ impl Ee {
 
             let mut wrapped = WithObserver { bus, obs: &mut obs };
             self.step_inner(&mut wrapped);
-            if self.pc == stop_pc0 || self.pc == stop_pc1 {
+            if stops_at(self.pc) {
                 break;
             }
             limit = target.min(next_limit_and_sync(&mut self.cop0, bus));

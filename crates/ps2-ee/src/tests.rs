@@ -1512,3 +1512,21 @@ fn tick_random_n_and_idle_loop_skip_match_single_stepping() {
         assert_eq!(fast, base, "run_slice diverged for limit={limit} compare={compare}");
     }
 }
+
+/// FFFFFFFFh stands for "no stop address", and is still an address that a program can jump to.
+#[test]
+fn run_slice_does_not_stop_at_ffffffff() {
+    let mut bus = TestBus::new(0x1000);
+    // addiu v0, zero, -1; jr v0; nop
+    bus.write_code(0, &[0x2402_FFFF, 0x0040_0008, 0]);
+    let mut stepped = Ee::new();
+    stepped.cop0.status = 0;
+    stepped.pc = 0x8000_0000;
+    stepped.next_pc = 0x8000_0004;
+    let mut run = stepped.clone();
+    while stepped.at < 40 {
+        stepped.step(&mut bus);
+    }
+    run.run_slice(40, u32::MAX, u32::MAX, &mut bus, |_, _| 40);
+    assert_eq!(run, stepped);
+}
