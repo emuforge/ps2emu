@@ -54,6 +54,9 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
 
   --frames N            number of frames to run (default 60, or 600 with --until-pc)
   --until-pc HEX        `run`: stop as soon as the EE PC equals HEX (alias: --stop-pc)
+  --until-word HEX:HEX  `run`: stop after the first frame that leaves VALUE in the word of EE RAM
+                        at ADDR (ADDR:VALUE), and fail when none does
+  --dump-ram PATH       `run`: write EE main RAM to PATH at the end
   --max-cycles N        `run`: stop after at most N EE cycles (alias: --cycles)
   --out FILE            `verify` and `core`: output path for per-frame hashes
   --pal                 use PAL timing (312 lines) instead of NTSC (262 lines)
@@ -111,6 +114,10 @@ struct Options {
     elf_path: String,
     frames: Option<usize>,
     until_pc: Option<u32>,
+    /// Stop after the first frame that leaves this value in this word of EE main RAM.
+    until_word: Option<(u32, u32)>,
+    /// Where to write EE main RAM at the end.
+    dump_ram: Option<String>,
     max_cycles: Option<Cycle>,
     out: Option<String>,
     pal: bool,
@@ -189,6 +196,23 @@ fn parse_hex_u32(text: &str) -> Result<u32, String> {
 }
 
 /// Parses a decimal or `0x`-prefixed hex `usize`.
+/// `ADDR:VALUE`, both hexadecimal, for a word of EE main RAM.
+fn parse_word(text: &str) -> Result<(u32, u32), String> {
+    let (addr, value) = text
+        .split_once(':')
+        .ok_or_else(|| format!("--until-word expects ADDR:VALUE, got `{text}`"))?;
+    let addr = parse_hex_u32(addr)?;
+    if !addr.is_multiple_of(4) || addr >= 32 << 20 {
+        return Err(format!("--until-word needs a word of EE main RAM, got `{text}`"));
+    }
+    Ok((addr, parse_hex_u32(value)?))
+}
+
+fn word_is(ram: &[u8], (addr, value): (u32, u32)) -> bool {
+    let at = addr as usize;
+    ram[at..at + 4] == value.to_le_bytes()
+}
+
 fn parse_usize(text: &str) -> Result<usize, String> {
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         usize::from_str_radix(hex, 16).map_err(|_| format!("invalid length `{text}`"))
@@ -262,6 +286,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         elf_path: elf_path.clone(),
         frames: None,
         until_pc: None,
+        until_word: None,
+        dump_ram: None,
         max_cycles: None,
         out: None,
         pal: false,
@@ -319,6 +345,12 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--until-pc" | "--stop-pc" => {
                 let raw = next_arg(rest, &mut i, flag)?;
                 opts.until_pc = Some(parse_hex_u32(raw)?);
+            }
+            "--until-word" => {
+                opts.until_word = Some(parse_word(next_arg(rest, &mut i, "--until-word")?)?);
+            }
+            "--dump-ram" => {
+                opts.dump_ram = Some(next_arg(rest, &mut i, "--dump-ram")?.to_owned());
             }
             "--max-cycles" | "--cycles" => {
                 let raw = next_arg(rest, &mut i, flag)?;
@@ -1363,6 +1395,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     run_traced(&mut machine, run_opts, opts.trace_syscalls, &mut stderr, cap)
                 } else if !opts.presses.is_empty()
                     || opts.diag_last > 0
+                    || opts.until_word.is_some()
                     || opts.dump_audio.is_some()
                 {
                     let start_cyc = machine.now;
@@ -1370,6 +1403,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     let mut rgba_tmp = Vec::new();
                     let mut pcm_tmp = [0i16; 4096];
                     let mut wav_samples: Vec<i16> = Vec::new();
+                    let mut ran = 0;
                     for f in 0..frames {
                         let mut mask = 0xFFFFu16;
                         for p in &opts.presses {
@@ -1398,6 +1432,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                         if opts.use_vulkan && !(opts.diag_last > 0 && f >= diag_from) {
                             let _ = machine.gs.readout_display_frame_pipelined(&mut rgba_tmp);
                         }
+                        ran = f + 1;
                         let run_ms = ft0.elapsed().as_secs_f64() * 1e3;
                         let mut audio_peak = 0u16;
                         let mut drained = 0usize;
@@ -1494,6 +1529,9 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                                 let _ = std::fs::write(&out_p, &jpeg);
                             }
                         }
+                        if opts.until_word.is_some_and(|word| word_is(machine.ram(), word)) {
+                            break;
+                        }
                     }
                     if opts.diag_last > 0 {
                         if let Some(s) = machine.ee_jit_stats() {
@@ -1549,7 +1587,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     }
                     RunSummary {
                         stop: StopReason::FrameLimit,
-                        frames,
+                        frames: ran,
                         cycles: machine.now.saturating_sub(start_cyc),
                         pc: machine.ee.pc,
                     }
@@ -1560,6 +1598,9 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 if let Some(path) = opts.save_state.as_deref() {
                     let bytes = machine.save_state();
                     std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?;
+                }
+                if let Some(path) = opts.dump_ram.as_deref() {
+                    std::fs::write(path, machine.ram()).map_err(|e| format!("{path}: {e}"))?;
                 }
                 if let Some(path) = opts.dump_frame.as_deref() {
                     let mut rgba = Vec::new();
@@ -1591,6 +1632,14 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     eprint!("{}", format_memory_dump(&machine, range)?);
                 }
                 println!("{}", format_run_json(summary, us, ram));
+                if let Some(word) = opts.until_word
+                    && !word_is(machine.ram(), word)
+                {
+                    let (addr, value) = word;
+                    return Err(format!(
+                        "0x{addr:08x} did not become 0x{value:08x} within {frames} frames"
+                    ));
+                }
                 if let Some(target_pc) = opts.until_pc
                     && summary.stop != StopReason::ReachedPc
                 {
@@ -1874,6 +1923,8 @@ mod tests {
             elf_path: "mem.elf".into(),
             frames: Some(1),
             until_pc: Some(main_loop),
+            until_word: None,
+            dump_ram: None,
             max_cycles: Some(10_000),
             out: None,
             pal: false,
@@ -1905,6 +1956,36 @@ mod tests {
 
         let miss_opts = Options { until_pc: Some(0x0010_0040), max_cycles: Some(200), ..ok_opts };
         assert!(dispatch(&miss_opts, &elf, None).is_err());
+    }
+
+    #[test]
+    fn until_word_takes_a_word_of_main_ram_and_refuses_anything_else() {
+        assert_eq!(parse_word("200000:2a"), Ok((0x0020_0000, 0x2A)));
+        assert!(parse_word("200002:2a").is_err());
+        assert!(parse_word("2000000:2a").is_err());
+        assert!(parse_word("200000").is_err());
+    }
+
+    #[test]
+    #[cfg(not(feature = "firmware"))]
+    fn dispatch_run_until_word_stops_when_ram_has_the_value_and_fails_when_it_never_does() {
+        let (elf, _) = make_store_and_loop_elf(0x0010_0000);
+        let run = |more: &[&str]| {
+            let mut args = vec!["run".to_owned(), "store.elf".to_owned(), "--headless".to_owned()];
+            args.extend(more.iter().map(|arg| (*arg).to_owned()));
+            dispatch(&parse_args(&args).expect("options are right"), &elf, None)
+        };
+        let ram = std::env::temp_dir().join(format!("ps2emu-until-word-{}", std::process::id()));
+        let path = ram.to_str().expect("a temporary path is text");
+        run(&["--frames", "2", "--dump-ram", path]).expect("runs");
+        let bytes = std::fs::read(&ram).expect("RAM is written");
+        std::fs::remove_file(&ram).expect("it is ours");
+        assert_eq!(bytes.len(), 32 << 20);
+        let stored =
+            u32::from_le_bytes(bytes[0x0020_0000..0x0020_0004].try_into().expect("a word"));
+        assert_ne!(stored, 0);
+        run(&["--frames", "2", "--until-word", &format!("200000:{stored:x}")]).expect("is there");
+        assert!(run(&["--frames", "2", "--until-word", &format!("200000:{:x}", !stored)]).is_err());
     }
 
     #[test]

@@ -102,6 +102,16 @@ ps2emu-dev run "$PS2_TESTS/ps2autotests/tests/cpu/ee/alu.elf" --bios --headless 
 ps2emu-dev run "$PS2_TESTS/ps2autotests/tests/cpu/iop/alu.irx" --bios --headless --kputchar --max-cycles 200000000
 ```
 
+### The same moment in another emulator
+
+Another emulator is run as a closed box, and two options of `run` find the moment that it shows:
+`--until-word ADDR:VALUE` stops after the first frame that leaves VALUE in a word of EE RAM (a
+counter of the game's own, such as the fields since the scene began), and `--dump-ram FILE` writes
+EE RAM. A difference is a place to look, and never says which side is right: PCSX2 v2.8.2 with its
+default float settings does not give the console's results in `cpu/ee_fpu/arithmetic.elf`,
+`cpu/ee_fpu/muldiv.elf`, `cpu/ee_fpu/sqrt.elf` and `vu/games/triace.elf`, so floats that differ in
+their last bits are expected.
+
 ### Comparing `ps2-bios` against an owner's dump (`--features firmware`)
 
 To grow `ps2-bios` against an owner's own local 4 MB BIOS dump at the boundary without ever
