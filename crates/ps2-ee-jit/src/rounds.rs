@@ -15,8 +15,9 @@ use ps2_types::bus::{Cost, Device, EeBus};
 use ps2_types::cop2::Cop2Outcome;
 use ps2_types::map::SCRATCHPAD_LEN;
 
-/// The longest round that is looked for, in instructions.
-const MAX_STEPS: u32 = 4096;
+/// The longest round that is looked for, in instructions. A proof of a longer one costs more
+/// than skipping it saves.
+const MAX_STEPS: u32 = 200;
 /// Shorter rounds are loops within a block, which skip by themselves.
 const MIN_CYCLES: Cycle = 8;
 /// Proofs kept for one address.
@@ -27,8 +28,8 @@ const MAX_WATCHES: usize = 4;
 /// about 80 cycles of compiled code, so proofs take a quarter of what skipping saves.
 const MAX_CREDIT: u32 = 1 << 15;
 const CYCLES_FOR_CREDIT: Cycle = 320;
-/// Slices for one instruction of credit, for a program that did not wait so far.
-const SLICES_FOR_CREDIT: u32 = 16;
+/// Of so many slices one is looked at. It adds one instruction of credit.
+const SLICES_FOR_LOOK: u32 = 16;
 
 /// A quadword of RAM that a round touches.
 #[derive(Clone, Copy)]
@@ -383,6 +384,8 @@ pub struct Round {
     /// Whether compiled code came back to the start with a block that begins there. Only then
     /// does it meet the limit at the same places without the rounds.
     returns: bool,
+    /// The lowest address in the round where a block starts, as one does after each branch.
+    block: u32,
 }
 
 fn bits(bytes: u16) -> u128 {
@@ -395,8 +398,15 @@ fn quad_at(ram: &[u8], quad: u32) -> u128 {
 }
 
 impl Round {
-    /// Runs one round of up to `most` instructions from `ee` on a copy. Also gives the number of instructions run.
-    fn prove(ee: &Ee, ram: &[u8], quads: &mut Quads, most: u32) -> (Option<Self>, u32) {
+    /// Runs one round of up to `most` instructions from `ee` on a copy. Also gives the number
+    /// of instructions run. A round that passes a watched address needs no proof.
+    fn prove(
+        ee: &Ee,
+        ram: &[u8],
+        quads: &mut Quads,
+        most: u32,
+        is_watched: impl Fn(u32) -> bool,
+    ) -> (Option<Self>, u32) {
         if ee.in_delay_slot || ee.cop0.perf != 0 || ee.cop0.interrupt_pending() {
             return (None, 0);
         }
@@ -404,6 +414,7 @@ impl Round {
         let mut bus = Trial { ram, quads, last: 0, scratchpad: Vec::new(), outside: false };
         let mut end = ee.clone();
         let mut registers = Halves::default();
+        let mut block = u32::MAX;
         for steps in 1..=most {
             // The fetch reads the word again, so that it is among the inputs.
             let word = Word(u32::from_le_bytes(bus.get(end.pc & 0x1FFF_FFFC).0));
@@ -412,6 +423,7 @@ impl Round {
             }
             registers.add(word);
             let (pc, next_pc) = (end.pc, end.next_pc);
+            let after_branch = end.in_delay_slot;
             let in_handler = end.cop0.status & status::EXL != 0;
             end.step(&mut bus);
             // An instruction that faults, or an interrupt, does not do what `registers` says.
@@ -421,6 +433,12 @@ impl Round {
             let went_on = end.pc == next_pc || end.pc == pc.wrapping_add(8) || leaves;
             if bus.outside || !went_on {
                 return (None, steps);
+            }
+            if after_branch {
+                if is_watched(end.pc) {
+                    return (None, steps);
+                }
+                block = block.min(end.pc);
             }
             let is_back = end.pc == ee.pc
                 && Self::same_inputs(&end, ee, registers)
@@ -446,7 +464,7 @@ impl Round {
                 };
                 let (inputs, outputs) = (list(|q| q.read), list(|q| q.written));
                 return (
-                    Some(Self { end, registers, cycles, inputs, outputs, returns: false }),
+                    Some(Self { end, registers, cycles, inputs, outputs, returns: false, block }),
                     steps,
                 );
             }
@@ -521,8 +539,8 @@ struct Watch {
     rounds: Vec<Round>,
     /// Where the next proof goes.
     next: usize,
-    /// The round that held on the last arrival, and when that was.
-    last: Option<(usize, Cycle)>,
+    /// The round that held on the last arrival, when that was, and `Rounds::run` then.
+    last: Option<(usize, Cycle, u64)>,
     /// The registers at the last arrival without a round that held.
     unknown: u64,
     /// Arrivals without a round that held until the next proof is tried, and how many it will
@@ -552,6 +570,8 @@ pub struct Rounds {
     /// Instructions that proofs may run. Skipped rounds and time add to it.
     credit: u32,
     slices: u32,
+    /// Counts what [`Self::interrupted`] is told.
+    run: u64,
     /// Cycles skipped so far.
     pub skipped: u64,
     /// Rounds proven so far.
@@ -582,14 +602,20 @@ impl Rounds {
             quads: Quads::new(),
             credit: MAX_CREDIT / 2,
             slices: 0,
+            run: 0,
             skipped: 0,
             proven: 0,
             enabled: true,
         }
     }
 
-    /// Sets the block of `pc` when it is watched, and says whether it is.
+    /// Sets the new block of `pc` when it is watched, and says whether it is. With new code
+    /// the address may be part of a wait where it was none before.
     pub fn set_code(&mut self, pc: u32, code: *const u8) -> bool {
+        let stop = &mut self.stops[(pc >> 2) as usize % 64];
+        if stop.pc == pc {
+            *stop = Stop::default();
+        }
         let Some(w) = self.watches.iter_mut().find(|w| w.pc == pc) else { return false };
         w.code = code;
         true
@@ -601,19 +627,21 @@ impl Rounds {
     }
 
     /// Forgets the last arrivals: the next one may not have come by compiled code alone.
+    #[inline]
     pub fn interrupted(&mut self) {
-        for w in &mut self.watches {
-            w.last = None;
-        }
+        self.run += 1;
     }
 
-    /// Notes where a slice ended. Gives the address to watch when the program waits there.
+    /// Whether to look at where this slice ended.
+    #[inline]
+    pub fn looks(&mut self) -> bool {
+        self.slices = self.slices.wrapping_add(1);
+        self.slices.is_multiple_of(SLICES_FOR_LOOK)
+    }
+
+    /// Looks at where a slice ended. Gives the address to watch when the program waits there.
     pub fn stopped(&mut self, ee: &Ee, ram: &[u8]) -> Option<u32> {
-        self.slices += 1;
-        if self.slices == SLICES_FOR_CREDIT {
-            self.slices = 0;
-            self.credit = (self.credit + 1).min(MAX_CREDIT);
-        }
+        self.credit = (self.credit + 1).min(MAX_CREDIT);
         if !self.enabled || ee.in_delay_slot || self.watches.iter().any(|w| w.pc == ee.pc) {
             return None;
         }
@@ -636,24 +664,28 @@ impl Rounds {
         if self.credit < MAX_STEPS || self.watches.len() == MAX_WATCHES {
             return None;
         }
-        stop.pause = (stop.pause * 8 + 7).min(1 << 16);
+        stop.pause = (stop.pause * 8 + 7).min(1 << 12);
         stop.rest = stop.pause;
-        let (round, steps) = Round::prove(ee, ram, &mut self.quads, MAX_STEPS);
+        let watches = &self.watches;
+        let is_watched = |pc| watches.iter().any(|w| w.pc == pc);
+        let (round, steps) = Round::prove(ee, ram, &mut self.quads, MAX_STEPS, is_watched);
         self.credit -= steps;
-        let round = round?;
-        self.proven += 1;
+        let pc = round?.block;
+        if pc == u32::MAX {
+            return None;
+        }
         self.watches.push(Watch {
-            pc: ee.pc,
+            pc,
             code: core::ptr::null(),
-            rounds: vec![round],
-            next: 1,
+            rounds: Vec::new(),
+            next: 0,
             last: None,
             unknown: 0,
             wait: 0,
             patience: 1,
             worth: 64,
         });
-        Some(ee.pc)
+        Some(pc)
     }
 
     /// The program is at a watched address, at the start of a block, and nothing happens
@@ -670,17 +702,17 @@ impl Rounds {
         };
         let w = &mut self.watches[n];
         let left = limit.saturating_sub(ee.at);
-        if w.rounds.iter().all(|r| r.cycles > left) {
+        if !w.rounds.is_empty() && w.rounds.iter().all(|r| r.cycles > left) {
             w.last = None;
         } else if let Some(i) = w.rounds.iter().position(|r| r.holds(ee, ram)) {
             let round = &mut w.rounds[i];
-            if w.last.is_some_and(|(j, at)| j == i && at + round.cycles == ee.at) {
+            if w.last == Some((i, ee.at.wrapping_sub(round.cycles), self.run)) {
                 round.returns = true;
             }
             let skip = if round.returns { left / round.cycles * round.cycles } else { 0 };
             // Compiled code would drop itself at such a store.
             let skip = if round.outputs.iter().any(|o| is_code(o.0)) { 0 } else { skip };
-            w.last = Some((i, ee.at + skip));
+            w.last = Some((i, ee.at + skip, self.run));
             if skip > 0 {
                 round.leave(ee, ram);
                 w.worth = (w.worth + 16).min(1024);
@@ -695,13 +727,13 @@ impl Rounds {
             let longest = w.rounds.iter().map(|r| r.cycles as u32).max().unwrap_or(MAX_STEPS);
             w.wait = w.wait.saturating_sub(1);
             if w.unknown == now && w.wait == 0 && self.credit >= longest {
-                let (round, steps) = Round::prove(ee, ram, &mut self.quads, longest);
+                let (round, steps) = Round::prove(ee, ram, &mut self.quads, longest, |_| false);
                 self.credit -= steps;
                 w.patience = if round.is_some() { 1 } else { (w.patience * 2).min(1 << 12) };
                 w.wait = w.patience;
                 if let Some(round) = round {
                     self.proven += 1;
-                    w.last = Some((w.next, ee.at));
+                    w.last = Some((w.next, ee.at, self.run));
                     if w.next < w.rounds.len() {
                         w.rounds[w.next] = round;
                     } else {

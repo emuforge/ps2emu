@@ -12,7 +12,7 @@ const CODE: u32 = 0x0010_0000;
 /// The word that the program waits for, then words that it may use.
 const FLAG: u32 = 0x0020_0000;
 const STACK: u32 = 0x0021_0000;
-const SLICES: usize = 400;
+const SLICES: usize = 1200;
 
 const V0: u32 = 2;
 const A0: u32 = 4;
@@ -54,7 +54,7 @@ fn wait_with_calls(inside: &[u32]) -> Vec<u32> {
     words
 }
 
-/// Runs `words` in slices of 1,500 to 1,899 cycles, with `event` after each, and gives the
+/// Runs `words` in slices of 1,500 to 2,699 cycles, with `event` after each, and gives the
 /// cycles skipped.
 fn compare(words: &[u32], event: impl Fn(&mut Bus, usize)) -> u64 {
     let mut start = Ee::new();
@@ -112,11 +112,13 @@ fn a_word_that_dma_writes_is_seen_after_each_write() {
     // The function copies the word at 4 to 8.
     let copy = [i_type(op::LW, A0, T1, 4), i_type(op::SW, A0, T1, 8)];
     let skipped = compare(&wait_with_calls(&copy), |bus, n| {
-        if n % 20 == 0 {
+        if n >= SLICES / 2 && n % 20 == 0 {
             set(bus, FLAG + 4, n as u32);
         }
     });
-    assert!(skipped > 0);
+    // More than the cycles before the first write.
+    let before = (0..=SLICES / 2).map(|n| 1500 + n as u64).sum();
+    assert!(skipped > before, "{skipped}, {before}");
 }
 
 #[test]
