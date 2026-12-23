@@ -1,10 +1,10 @@
 //! GS texture sampling, CLUT cache management, and texture color functions.
 //!
 //! `TEX0`/`TEX1`/`TEX2` fields, LOD calculation, `STQ` -> `UV` conversion,
-//! CLUT cache control (`CLD` 0..=5), `CSM1`/`CSM2` (`TEXCLUT`) CLUT layout,
-//! `CLAMP_1/2` coordinate wrap/clamp/region modes, `TEXA` alpha expansion, and
-//! the four color functions (`Modulate`, `Decal`, `Highlight`, `Highlight2`)
-//! follow ps2tek ("GS Textures") and public PS2 GS register specifications.
+//! CLUT cache control (`CLD` 0..=5) and the four color functions (`Modulate`,
+//! `Decal`, `Highlight`, `Highlight2`) follow ps2tek ("GS Textures"). It has no
+//! bit layouts for `TEXCLUT`, `CLAMP_1/2` and `TEXA`, and the source of the ones
+//! here is not recorded (`docs/hw/gs.md`).
 
 use crate::regs::{Context, Tex0Config};
 use crate::vram::{

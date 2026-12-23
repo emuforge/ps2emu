@@ -31,7 +31,10 @@ The BIOS ROM is not saved, as it never changes; `ps2-bios` keeps nothing outside
 ## Save and load protocol
 
 Each crate saves and loads its section with one function for both directions (`state_section`), so the two
-cannot drift apart. A load checks the whole stream (`forge_state::check`) before anything is replaced, so a
+cannot drift apart. The GS's memory in a state is complete whichever renderer is on: before a save, the
+Vulkan renderer writes the color and Z that only the GPU holds to a copy of it, and the running GS is left as it was.
+A state from one renderer loads into the other. At a higher render scale a state holds the 1x picture, and with 32-bit
+Z the Vulkan renderer keeps only the upper 24 significant bits. A load checks the whole stream (`forge_state::check`) before anything is replaced, so a
 state that cannot be used changes nothing. Values that could make the core panic are checked when they are
 loaded. Memory cards are files of their own and are never in a state.
 

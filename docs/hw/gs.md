@@ -74,6 +74,72 @@ display controller reads out the 1x RGBA8888 picture from VRAM via `DisplayCircu
   scissor, alpha test (`ATST`/`AFAIL`), destination alpha test (`DATE`/`DATM` per format), depth test
   (`ZTE`/`ZTST`), alpha blending `(((A - B) * C) >> 7) + D` with `COLCLAMP`, and `FBMASK` applied before
   format conversion (ps2tek, "GS Textures", "GS Fog", "GS Alpha Blending", "GS Tests and Pixel Control").
+- **Where a pixel is sampled:** a sprite covers the pixels whose integer position is in `[min, max)` along each
+  axis, and takes its texture coordinates at that position. No document says so; games' sprites do. Soulcalibur II
+  copies its picture in strips such as X 64.0 to 127.5 with U 64.5 to 128.0. Only samples at integer positions leave
+  no gap between the strips and hit the center of each texel. Triangles are sampled at pixel centers
+  ([not known](#not-known-yet)).
+
+## Registers without a documented bit layout
+
+ps2tek gives the addresses of these registers and not their bits. The code handles most of them as follows. **Where
+it has each layout from is not recorded, so it counts as not known** until a public document or a test is named here.
+
+| Register | What the code does |
+|---|---|
+| `CLAMP_1/2` | wrap mode for S in bits 1:0 and T in 3:2 (repeat, clamp, region clamp, region repeat), then `MINU`, `MAXU`, `MINV` and `MAXV`, 10 bits each from bit 4 |
+| `TEXA` | alpha for 16-bit and 24-bit texels: `TA0` in bits 7:0, `AEM` in bit 15 (black is transparent), `TA1` in bits 39:32 |
+| `TEXCLUT` | place of a linear CLUT (`CSM2`): `CBW` in bits 5:0, `COU` in 11:6, `COV` in 21:12 |
+| `PABE` | bit 0: blend only pixels with source alpha bit 7 set |
+| `FBA_1/2` | bit 0: set bit 7 of the alpha that is written |
+| `SCANMSK` | bits 1:0: `2` leaves out even lines and `3` odd ones |
+| `MIPTBP1/2` | stored only: every texture is read from its largest level |
+| `DIMX`, `DTHE` | stored only: **there is no dithering**, in either renderer |
+
+## The order of pixels in memory
+
+Pixels are not in linear order inside a page. `vram.rs` has a table of the 32 blocks in a page for 32-bit formats, one
+for `PSMCT16` and `PSMT4` and one for `PSMCT16S`, and the order of words in a 16-word column. The Z formats use the
+same tables with block number XOR 24, and 8-bit and 4-bit texels exchange the halves of every other column.
+
+**The source of these tables is not recorded, so it is not known.** What supports them:
+
+- ps2tek says that color and Z formats, and 32-bit and 8-bit formats, are ordered differently, without tables. Its
+  "Interleaved Clear" has color in the left half of a 64x32 page and Z with the same base in the right half, which is
+  what XOR 24 gives.
+- Unit tests check that each table uses every place in a page once, and that the fast paths, the CLUT and the shaders
+  use the same order. They cannot tell whether the order is the console's.
+
+A test program with recorded console output, which writes in one format and reads back in another, would settle it.
+
+## Two renderers
+
+`ps2-gs` draws with the software rasterizer, and `ps2-gs-vk` with Vulkan at 1x to 8x. Both have the same front end
+(registers, vertex queue, transfers, CLUT cache), so a fault there is in both.
+
+With Vulkan, color and Z that were drawn are on the GPU until something needs them in memory. A savestate, a texture
+in the same place and a transfer to the EE write them back. A savestate reads a complete copy, and nothing that is
+drawn later depends on it.
+
+**Comparing the renderers:** `cargo run --release -p ps2-gs-vk --example compare_renderers -- run STATE DISC FRAMES`
+compares the frame buffer on display after each frame. `save` checks that saving changes nothing, and `load` that each
+renderer loads the other's states.
+
+Known differences of the Vulkan renderer at 1x:
+
+| Cause | What Vulkan does |
+|---|---|
+| destination alpha test (`DATE`) | not done: every pixel passes |
+| `FBMASK` of part of a channel | the channel is written whole |
+| `COLCLAMP = 0` | clamps |
+| blending between Cs and Cd | rounds to the nearest value instead of down, and `As` or `FIX` above `80h` counts as `80h`. Many thin layers add up |
+| blending with `Ad` | adds or subtracts `Cs * Ad` in two halves, up to 2 off; any other equation uses `Ad / 255` |
+| `PABE` | right only where the equation is a blend between Cs and Cd by `As` |
+| 16-bit targets | keep 8 bits per channel until they are written to memory |
+| 32-bit Z | keeps the upper 24 significant bits |
+| bilinear filtering | uses the whole fraction, and software 4 bits of it; which the GS does is not known |
+| Z read as a texture, and one place used in two formats | written back only when the texture starts inside a color target |
+| a transfer inside local memory | copies what the CPU's memory has, without what only the GPU drew |
 
 ## Not known yet
 
@@ -88,15 +154,9 @@ display controller reads out the 1x RGBA8888 picture from VRAM via `DisplayCircu
   64-bit values in `privileged` while `Gs::display_circuit` decodes `PMODE.EN1/EN2`, `DISPFB1/2`, and
   `DISPLAY1/2` readout fields. Two-circuit blending, background color compositing, and feedback write-back
   (`EXTBUF`/`EXTDATA`/`EXTWRITE`) await a public specification or hardware test programs.
-- **Intra-page VRAM swizzle tables and CSM1 CLUT swizzling:** ps2tek notes that color, depth, 16-bit, 8-bit,
-  and 4-bit formats swizzle differently within an 8 KB page, but does not give the block/column tables.
-  Pixels inside each 8 KB page are stored in provisional 2x2 block-tiled quads (32 blocks of 64 words per
-  page, bijective per page so adjacent 64-word CLUT blocks never collide) until a public specification or
-  ps2autotests `gs/` settles the exact hardware block/column swizzle tables.
-- **Bit layouts of `CLAMP_1/2`, `TEXCLUT`, `SCANMSK`, `MIPTBP1/2_1/2`, `TEXA`, `DIMX`, `DTHE`, `PABE`, and
-  `FBA_1/2`:** ps2tek lists their register addresses without bit layouts; the raw 64-bit values are stored in
-  state, texture coordinates wrap modulo texture size, and dithering/CLAMP/FBA/scanmask are not active
-  yet.
-- **Exact subpixel fill-rule tie-breaking:** triangles use a watertight 64-bit top-left edge rule at pixel
-  centers with no backface culling, sprites cover `[ceil(min/16)..ceil(max/16))`, and lines use integer DDA;
-  ps2autotests `gs/` will verify edge tie-breaking and provoking-vertex details.
+- **Pixel order and undocumented registers:** the sources of [the block tables](#the-order-of-pixels-in-memory) and of
+  [the bit layouts](#registers-without-a-documented-bit-layout) that the code uses, and how `DIMX` and `DTHE` dither.
+- **Which pixels triangles and lines cover:** triangles use a watertight top-left edge rule at pixel centers, without
+  culling. Sprites are sampled at integer positions, so it may be that triangles are too. Lines take one pixel for
+  each step along the longer axis, both ends included. No test in ps2autotests covers drawing.
+- **The rounding of interpolated color, fog, Z and texture coordinates.**

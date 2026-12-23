@@ -1217,7 +1217,7 @@ impl VkContext {
             DynamicStateLevel::FullDynamic => vec![PipelineKey::UNIVERSAL],
             DynamicStateLevel::DepthDynamic => {
                 let mut v = Vec::new();
-                for blend_kind in [0u8, 1, 2, 3, 4, 5, 6] {
+                for blend_kind in [0u8, 1, 4, 6, 29, 30] {
                     for color_mask in [0x0Fu8, 0x07, 0x00] {
                         v.push(PipelineKey { blend_kind, ztst: 1, depth_write: false, color_mask });
                     }
@@ -1226,7 +1226,7 @@ impl VkContext {
             }
             DynamicStateLevel::Baseline => {
                 let mut v = Vec::new();
-                for blend_kind in [0u8, 1, 2, 3, 4] {
+                for blend_kind in [0u8, 1, 4, 29, 30] {
                     for (ztst, depth_write) in [(1u8, false), (1, true), (2, true), (2, false)] {
                         v.push(PipelineKey { blend_kind, ztst, depth_write, color_mask: 0x0F });
                     }
@@ -1821,6 +1821,44 @@ impl VkContext {
         }
     }
 
+    /// Copies the first `width` x `height` pixels of a depth image into a tightly
+    /// packed linear `D32_SFLOAT` buffer.
+    pub fn cmd_copy_depth_image_to_buffer(
+        &self,
+        src: &mut Image2D,
+        dst: &Buffer,
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.cmd_transition_image(src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        let region = [vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: width,
+            buffer_image_height: height,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: vk::Extent3D { width, height, depth: 1 },
+        }];
+        // SAFETY: `dst` holds at least `width * height * 4` bytes and `src` is in `TRANSFER_SRC_OPTIMAL`.
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(
+                self.cmd_buf,
+                src.handle,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst.handle,
+                &region,
+            );
+        }
+    }
+
     /// Records a buffer-to-buffer copy of `size` bytes.
     pub fn cmd_copy_buffer(&self, src: &Buffer, dst: &Buffer, size: u64) {
         self.cmd_copy_buffer_raw(src.handle, dst.handle, size);
@@ -2179,7 +2217,7 @@ const fn ztst_to_compare_op(ztst: u8) -> vk::CompareOp {
     }
 }
 
-/// Maps `PipelineKey::blend_kind` (`1..=28`) to `(src_color, dst_color, color_op)`
+/// Maps `PipelineKey::blend_kind` (`1..=30`) to `(src_color, dst_color, color_op)`
 /// covering all standard PS2 `((A - B) * C) >> 7 + D` blend equations.
 #[inline]
 const fn blend_factors(blend_kind: u8) -> (vk::BlendFactor, vk::BlendFactor, vk::BlendOp) {
@@ -2250,8 +2288,23 @@ const fn blend_factors(blend_kind: u8) -> (vk::BlendFactor, vk::BlendFactor, vk:
             vk::BlendFactor::CONSTANT_ALPHA,
             vk::BlendOp::ADD,
         ),
+        // 29: Cs + Cd, with Cs multiplied by As or FIX in the shader
+        29 => (vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendOp::ADD),
+        // 30: Cd - Cs, with Cs multiplied by As or FIX in the shader
+        30 => (vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendOp::REVERSE_SUBTRACT),
         // Fallback: standard src-alpha lerp
         _ => (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
+    }
+}
+
+/// The factor for source alpha: with `C = As` the shader gives `As / 128`, and
+/// the blend constant `128 / 255` turns it into the alpha to store.
+#[inline]
+const fn src_alpha_factor(blend_kind: u8) -> vk::BlendFactor {
+    if matches!(blend_kind, 1..=3 | 11 | 12 | 14 | 16 | 18 | 20 | 21) {
+        vk::BlendFactor::CONSTANT_ALPHA
+    } else {
+        vk::BlendFactor::ONE
     }
 }
 
@@ -2271,7 +2324,7 @@ fn build_blend_attachment(
         .src_color_blend_factor(src_c)
         .dst_color_blend_factor(dst_c)
         .color_blend_op(op_c)
-        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .src_alpha_blend_factor(src_alpha_factor(blend_kind))
         .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
         .alpha_blend_op(vk::BlendOp::ADD)
         .color_write_mask(write_mask)
@@ -2286,7 +2339,7 @@ fn build_blend_equation_ext(blend_kind: u8) -> vk::ColorBlendEquationEXT {
         .src_color_blend_factor(src_c)
         .dst_color_blend_factor(dst_c)
         .color_blend_op(op_c)
-        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .src_alpha_blend_factor(src_alpha_factor(blend_kind))
         .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
         .alpha_blend_op(vk::BlendOp::ADD)
 }

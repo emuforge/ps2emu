@@ -24,7 +24,8 @@ struct DrawMeta {
     uint clamp_v_clut;
     // Word 4: ta0 (0..7), ta1 (8..15), aem (16), ate (17), atst (18..20), afail (21..22), aref (24..31)
     uint texa_atest;
-    // Word 5: fogcol RGB (0..23), alpha_blend (24), alpha_scale_src (25), pabe (26), scanmsk (27..28), z_only (29)
+    // Word 5: fogcol RGB (0..23), alpha_blend (24), alpha_scale_src (25), pabe (26), scanmsk (27..28),
+    // premultiply (29), premultiply rounds up (30), premultiply by FIX (31)
     uint fog_blend;
     // Word 6: clut_slot index (0..N)
     uint clut_slot;
@@ -319,7 +320,8 @@ vec4 sample_texture(DrawMeta m, vec2 uv) {
     }
 
     if (filter_mode == 0u) {
-        ivec2 ip = ivec2(floor(uv));
+        // A coordinate on a texel's edge must not fall to the texel before it.
+        ivec2 ip = ivec2(floor(uv + vec2(1.0 / 512.0)));
         uint ix = clamp_coord(ip.x, tw, wms, minu, maxu);
         uint iy = clamp_coord(ip.y, th, wmt, minv, maxv);
         return fetch_texel(m, ix, iy);
@@ -377,7 +379,7 @@ void main() {
         if (scanmsk == 3u && ((y_1x & 1u) != 0u)) discard;
     }
 
-    vec4 col = clamp(v_rgba, vec4(0.0), vec4(255.0));
+    vec4 col = floor(clamp(v_rgba, vec4(0.0), vec4(255.0)) + vec4(0.5));
 
     bool textured = (m.tex_info & 0x80000000u) != 0u;
     if (textured) {
@@ -394,26 +396,30 @@ void main() {
         vec4 tex = sample_texture(m, uv);
         uint tcc = (m.tex_info >> 27u) & 1u;
         uint tfx = (m.tex_info >> 28u) & 3u;
+        // The products are shifted right by 7, which drops the fraction
+        // (ps2tek, "GS Textures").
+        tex = floor(tex + vec4(0.5));
+        vec4 product = min(floor(tex * col * (1.0 / 128.0)), vec4(255.0));
         if (tfx == 0u) {
-            // MODULATE: (tex * vtx) >> 7
-            col.rgb = min(tex.rgb * col.rgb * (1.0 / 128.0), vec3(255.0));
-            col.a = (tcc != 0u) ? min(tex.a * col.a * (1.0 / 128.0), 255.0) : col.a;
+            // MODULATE
+            col.rgb = product.rgb;
+            col.a = (tcc != 0u) ? product.a : col.a;
         } else if (tfx == 1u) {
             // DECAL
             col.rgb = tex.rgb;
             col.a = (tcc != 0u) ? tex.a : col.a;
         } else if (tfx == 2u) {
             // HIGHLIGHT
-            col.rgb = min(tex.rgb * col.rgb * (1.0 / 128.0) + vec3(col.a), vec3(255.0));
+            col.rgb = min(product.rgb + vec3(col.a), vec3(255.0));
             col.a = (tcc != 0u) ? min(tex.a + col.a, 255.0) : col.a;
         } else {
             // HIGHLIGHT2
-            col.rgb = min(tex.rgb * col.rgb * (1.0 / 128.0) + vec3(col.a), vec3(255.0));
+            col.rgb = min(product.rgb + vec3(col.a), vec3(255.0));
             col.a = (tcc != 0u) ? tex.a : col.a;
         }
     }
 
-    // Fog: mix(fogcol, col.rgb, fog / 255.0)
+    // Fog: ((F * color) >> 8) + (((255 - F) * FOGCOL) >> 8) (ps2tek, "GS Fog").
     bool fog_en = (m.clamp_v_clut & 0x80000000u) != 0u;
     if (fog_en) {
         vec3 fog_rgb = vec3(
@@ -421,7 +427,9 @@ void main() {
             float((m.fog_blend >> 8u) & 255u),
             float((m.fog_blend >> 16u) & 255u)
         );
-        col.rgb = mix(fog_rgb, col.rgb, clamp(v_fog, 0.0, 1.0));
+        float f = floor(clamp(v_fog, 0.0, 1.0) * 255.0 + 0.5);
+        col.rgb = floor(f * col.rgb * (1.0 / 256.0))
+                + floor((255.0 - f) * fog_rgb * (1.0 / 256.0));
     }
 
     // Alpha test (`ATE`). When `pc.invert_ate != 0`, invert the pass predicate so a
@@ -442,7 +450,7 @@ void main() {
     // FBA bit sets bit 7 of output alpha.
     bool fba = (m.clamp_u_info & 0x80000000u) != 0u;
     if (fba) {
-        col.a = max(col.a, 128.0);
+        col.a = (col.a < 128.0) ? col.a + 128.0 : col.a;
     }
 
     // PS2 alpha blending uses 0x80 (128) as 1.0 (100% weight).
@@ -456,6 +464,15 @@ void main() {
         } else {
             out_a = clamp(col.a * (1.0 / 128.0), 0.0, 1.0);
         }
+    }
+
+    // `Cs * C >> 7` with C = As or FIX, for equations that add it to Cd, take it
+    // from Cd or store it. Subtracting rounds up, as `(0 - Cs) * C` is negative
+    // when it is shifted. The target's 8 bits clamp as `COLCLAMP` does.
+    if ((m.fog_blend & 0x20000000u) != 0u) {
+        float c = ((m.fog_blend & 0x80000000u) != 0u) ? float(m.extra & 0xFFu) : col.a;
+        vec3 scaled = col.rgb * c * (1.0 / 128.0);
+        col.rgb = ((m.fog_blend & 0x40000000u) != 0u) ? ceil(scaled) : floor(scaled);
     }
 
     out_color = vec4(clamp(col.rgb * (1.0 / 255.0), vec3(0.0), vec3(1.0)), out_a);

@@ -13,7 +13,8 @@
 //!   (ps2tek notes the GS has no native culling).
 //! - Sprites cover `[ceil(min/16)..ceil(max/16))` along X and Y so adjacent
 //!   integer-aligned sprites (such as 64x32 clear tiles) leave no gaps or
-//!   overlaps.
+//!   overlaps, and take texture coordinates at integer pixels, as games' sprites
+//!   need (`docs/hw/gs.md`, "Where a pixel is sampled").
 //! - Lines use major-axis integer DDA between `(sx >> 4, sy >> 4)` endpoints.
 //! - Flat-shaded triangles and lines hold the provoking (last) vertex's RGBA
 //!   while interpolating Z and fog per pixel; sprites use the provoking
@@ -261,8 +262,8 @@ fn draw_sprite(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vertex
         if (state.scanmsk == 2 && (py & 1) == 0) || (state.scanmsk == 3 && (py & 1) == 1) {
             continue;
         }
-        let ty = ((py as f32 + 0.5) - origin_y) * inv_span_y;
-        let tx0 = ((x_start as f32 + 0.5) - origin_x) * inv_span_x;
+        let ty = (py as f32 - origin_y) * inv_span_y;
+        let tx0 = (x_start as f32 - origin_x) * inv_span_x;
         let mut cur_u = u0 + (u1 - u0) * tx0;
         let cur_v = v_0 + (v_1 - v_0) * ty;
         let mut cur_s = s0 + (s1 - s0) * tx0;

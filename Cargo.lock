@@ -2008,6 +2008,9 @@ name = "ps2-gs-vk"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "forge-disc",
+ "forge-state",
+ "ps2-core",
  "ps2-gs",
  "ps2-types",
 ]
