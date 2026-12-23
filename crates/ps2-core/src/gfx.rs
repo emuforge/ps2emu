@@ -44,6 +44,9 @@ const VU_SLICE: Cycle = 256;
 /// letting it run ahead gains nothing and makes the wait longer.
 const POLL_JOIN: Cycle = 2048;
 
+/// A status read so long after the last one is a question of its own, not a wait.
+const POLL_GAP: Cycle = 128;
+
 const VIF_STAT_BUSY: u32 = 0x0100_0007;
 const GIF_STAT_BUSY: u32 = 0x0100_0C00;
 const VIF_FDR: u32 = 1 << 23;
@@ -681,6 +684,8 @@ pub(crate) struct Link {
     /// Batches in a row that had nothing in them.
     quiet: usize,
     last_csr_read: Cycle,
+    /// When the EE last read a status, or 0.
+    last_poll: Cycle,
     last_join: Cycle,
     /// When the next batch goes out.
     pub(crate) next: Cycle,
@@ -771,6 +776,8 @@ impl Link {
         copy_display(&away, gs);
         pipe.gs.gs = away;
         pipe.at = now;
+        // A frame ends whole and a state is saved between frames, so this needs no saving.
+        self.last_poll = 0;
         self.busy = pipe.vu_busy()
             || pipe.vif.can_step()
             || !pipe.vif_in.items.is_empty()
@@ -988,12 +995,22 @@ impl Link {
         self.raise(vif, vu);
     }
 
-    /// Settles when the EE polls `CSR`. One read, as for the field, does not.
+    /// A read of `CSR` on its own has all that was sent until `now`. In a loop, which waits
+    /// for something in it, the reads after the first only settle.
     pub(crate) fn csr_read(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) {
-        if now.saturating_sub(self.last_csr_read) < POLL {
+        if self.last_csr_read != 0 && now.saturating_sub(self.last_csr_read) < POLL {
             self.settle(gs);
+        } else if self.busy || self.outstanding() {
+            let _ = self.join(now, None, gs);
         }
         self.last_csr_read = now;
+    }
+
+    /// Brings the labels of `SIGNAL` and `LABEL` up to date for a read of `SIGLBLID`.
+    pub(crate) fn siglblid_read(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) {
+        if self.busy || self.outstanding() {
+            let _ = self.join(now, None, gs);
+        }
     }
 
     /// Takes all answers but the newest [`LAG`], for an access that looks at them.
@@ -1157,10 +1174,12 @@ impl Link {
         self.vu_running || self.outstanding()
     }
 
-    /// Brings the status up to date for a poll, but not at every one.
+    /// Brings the status up to date for a read on its own, and in a loop now and then.
     fn refresh(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) {
         self.stats.polls += 1;
-        if (self.busy || self.outstanding()) && now >= self.last_join + POLL_JOIN {
+        let first = self.last_poll == 0 || now >= self.last_poll + POLL_GAP;
+        self.last_poll = now;
+        if (self.busy || self.outstanding()) && (first || now >= self.last_join + POLL_JOIN) {
             let _ = self.join(now, None, gs);
         }
     }

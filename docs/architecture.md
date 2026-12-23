@@ -115,8 +115,9 @@ stays with the EE. The two sides share no memory.
   and PATH3. A burst names how much of the other stream has to be taken before it, which keeps their order.
 - **SIGNAL.** A second one waits until the EE has cleared the first in `CSR`.
 - **Joins,** where the EE waits for the worker to reach its own time: VU1 memory, VIF1 and GIF registers other
-  than the two status registers, readback, a status poll (at most every 2,048 cycles), and the end of a frame. After
-  that everything is back in the `Machine`.
+  than the two status registers, readback, `SIGLBLID`, a read of `CSR`, `VIF1_STAT`, `GIF_STAT` or `VPU_STAT` on
+  its own, and the end of a frame. In a loop that waits for a status, the reads after the first join only every
+  2,048 cycles, and those of `CSR` not at all. After a frame everything is back in the `Machine`.
 - **Checks.** `GfxMode::Inline` does the same on one thread and has to give the same state. `GfxMode::Lockstep`
   runs these parts with the DMAC, as the interpreter always does.
 

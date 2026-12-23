@@ -2617,12 +2617,19 @@ impl BusView<'_> {
         if self.is_away(region, offset) {
             return (self.read_away::<N>(phys, now), CORE_ACCESS_COST);
         }
-        if region == Region::GsPrivileged
-            && offset == ps2_gs::Privileged::Csr.offset()
-            && let Some(link) = self.link.as_deref_mut()
-        {
-            link.csr_read(now, self.gs);
-            link.raise(&mut self.vifs.vif1, &mut self.vus.vu1);
+        if region == Region::GsPrivileged && self.link.is_some() {
+            if offset == ps2_gs::Privileged::Csr.offset() {
+                if let Some(link) = self.link.as_deref_mut() {
+                    link.csr_read(now, self.gs);
+                    link.raise(&mut self.vifs.vif1, &mut self.vus.vu1);
+                }
+            } else if offset & !7 == ps2_gs::Privileged::Siglblid.offset() {
+                self.catch_up_bus_if_dma_runnable(now);
+                if let Some(link) = self.link.as_deref_mut() {
+                    link.siglblid_read(now, self.gs);
+                    link.raise(&mut self.vifs.vif1, &mut self.vus.vu1);
+                }
+            }
         }
         match region {
             Region::Ram => {
@@ -6853,7 +6860,8 @@ mod tests {
         use ps2_bios::mips::{Assembler, reg};
 
         const COUNT: usize = 6144;
-        let entry = 0x0010_0000u32;
+        // Recompiled code needs no TLB entry in KSEG0.
+        let entry = 0x8010_0000u32;
         let mut p = Assembler::new(entry);
         p.li32(reg::T0, 0x1000_F180); // KPUTCHAR
         p.mov(reg::T1, reg::ZERO); // i = 0
@@ -6865,6 +6873,10 @@ mod tests {
         p.addiu(reg::T1, reg::T1, 1);
         p.bne(reg::T1, reg::T2, loop_lbl);
         p.nop();
+        // Code close to the stop address is interpreted.
+        for _ in 0..256 {
+            p.nop();
+        }
         let done_pc = p.current_addr();
         let done_lbl = p.here();
         p.beq(reg::ZERO, reg::ZERO, done_lbl);
@@ -6886,9 +6898,96 @@ mod tests {
         });
         assert_eq!(summary.stop, StopReason::ReachedPc);
         assert_eq!(sink.len(), COUNT);
+        assert!(m.ee_jit_stats().is_some_and(|s| s.entries > 0), "the recompilers ran");
         assert_eq!(m.bus.kputchar_len(), 0);
         let expected: Vec<u8> = (0..COUNT).map(|i| b'A' + (i as u8 & 0x1F)).collect();
         assert_eq!(sink, expected);
+    }
+
+    /// What `ps2autotests` `gs/signal`, `gs/label` and `dma/vif/unpack` do: send, wait for
+    /// the DMA's end and read once.
+    #[test]
+    fn one_read_after_a_dma_sees_what_the_dma_did() {
+        use ps2_bios::mips::{Assembler, reg};
+
+        const OUT: u32 = 0x0021_0000;
+        let entry = 0x0010_0000u32;
+        // For each of VIF1 and PATH3: a packet, and then registers read once.
+        let sends: [(u32, u32, u32, &[u32]); 2] = [
+            (0x1000_9000, 0x0020_0000, 1, &[0x1000_3C00]),
+            (0x1000_A000, 0x0020_0100, 3, &[0x1200_1000, 0x1200_1080, 0x1200_1084]),
+        ];
+        let mut p = Assembler::new(entry);
+        p.li32(reg::S0, OUT);
+        p.li32(reg::T0, 0x1000_E000);
+        p.addiu(reg::T1, reg::ZERO, 1);
+        p.sw(reg::T1, reg::T0, 0);
+        let mut slot = 0;
+        for (channel, packet, qwords, reads) in sends {
+            p.li32(reg::T0, channel);
+            p.li32(reg::T1, packet);
+            p.sw(reg::T1, reg::T0, 0x10);
+            p.li32(reg::T1, qwords);
+            p.sw(reg::T1, reg::T0, 0x20);
+            p.li32(reg::T1, 0x101);
+            p.sw(reg::T1, reg::T0, 0);
+            let wait = p.here();
+            p.lw(reg::T1, reg::T0, 0);
+            p.andi(reg::T1, reg::T1, 0x100);
+            p.bne(reg::T1, reg::ZERO, wait);
+            p.nop();
+            for &from in reads {
+                p.li32(reg::T0, from);
+                p.lw(reg::T1, reg::T0, 0);
+                p.sw(reg::T1, reg::S0, slot);
+                slot += 4;
+            }
+        }
+        let done_pc = p.current_addr();
+        let done = p.here();
+        p.beq(reg::ZERO, reg::ZERO, done);
+        p.nop();
+        let prog = p.finish();
+        // UNPACK V4-32 of two vectors, without its data.
+        let vif: Vec<u8> =
+            [0, 0, 0x0100_0101, 0x6C02_0000u32].iter().flat_map(|w| w.to_le_bytes()).collect();
+        // Two A+D writes: SIGNAL and LABEL.
+        let gif: Vec<u8> = [
+            0x1000_0000_0000_8002u64,
+            0xE,
+            0xFFFF_FFFF_7654_3210,
+            0x60,
+            0xFFFF_FFFF_89AB_CDEF,
+            0x62,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let elf = elf::build_test_elf(
+            entry,
+            &[
+                (entry, &prog, prog.len() as u32),
+                (0x0020_0000, &vif, vif.len() as u32),
+                (0x0020_0100, &gif, gif.len() as u32),
+            ],
+        );
+        for mode in [GfxMode::Lockstep, GfxMode::Inline, GfxMode::Threaded] {
+            let mut m = Machine::new(PowerOn::default(), false);
+            m.set_gfx_mode(mode);
+            m.load_elf(&elf).expect("ELF loads");
+            m.iop_active = false;
+            let summary = m.run_headless_with_options(RunOptions {
+                max_frames: 1,
+                max_cycles: Some(200_000),
+                target_pc: Some(done_pc),
+                ..RunOptions::default()
+            });
+            assert_eq!(summary.stop, StopReason::ReachedPc, "{mode:?}");
+            let got: Vec<u32> = (0..4).map(|i| m.read32(OUT + i * 4, m.now).0).collect();
+            assert_eq!(got[0] & 3, 1, "{mode:?}: VPS waits for data");
+            assert_eq!(got[1] & 1, 1, "{mode:?}: CSR.SIGNAL");
+            assert_eq!(got[2..], [0x7654_3210, 0x89AB_CDEF], "{mode:?}: SIGLBLID");
+        }
     }
 
     #[test]
