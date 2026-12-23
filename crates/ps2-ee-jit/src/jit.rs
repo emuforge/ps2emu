@@ -72,6 +72,7 @@ const EXIT_UNCOMPILED: u32 = 1;
 const EXIT_NEAR_LIMIT: u32 = 2;
 const EXIT_INTERP_STEP: u32 = 3;
 const EXIT_SMC: u32 = 4;
+const EXIT_REASONS: usize = 5;
 
 /// [`jit_system_helper`] results: go on at `ctx.pc`, return to Rust at `ctx.pc`
 /// because an interrupt is now pending, or leave the instruction to the
@@ -106,22 +107,26 @@ impl DispatchEntry {
 /// Shared control state pinned in `RBP` while running compiled x86_64 code.
 #[repr(C)]
 struct JitContext {
-    gpr_ptr: *mut Reg128,
-    ram_ptr: *mut u8,
+    // Blocks use these most: a displacement below 128 takes one byte.
     scratchpad_ptr: *mut u8,
-    dispatch_ptr: *const DispatchEntry,
     code_word_bitmap_ptr: *const u64,
-    exit_trampoline: *const u8,
     fpu_f_ptr: *mut u32,
-    cop1_helper: *const u8,
-    bus_ptr: *mut (),
-    cop0_ptr: *mut Cop0,
-    caches_ptr: *mut Caches,
     vu0_vf_ptr: *mut [u32; 4],
     vu0_vi_ptr: *mut u16,
     vu0_acc_ptr: *mut [u32; 4],
     vu0_q_ptr: *mut u32,
     vu0_i_ptr: *mut u32,
+    exit_trampoline: *const u8,
+    /// [`Trampolines::at_rdi`] and [`Trampolines::address`].
+    exits_at_rdi: [*const u8; EXIT_REASONS],
+    address_stub: *const u8,
+    gpr_ptr: *mut Reg128,
+    ram_ptr: *mut u8,
+    dispatch_ptr: *const DispatchEntry,
+    cop1_helper: *const u8,
+    bus_ptr: *mut (),
+    cop0_ptr: *mut Cop0,
+    caches_ptr: *mut Caches,
     vu0_mac_ptr: *mut u16,
     vu0_status_ptr: *mut u16,
     vu0_clip_ptr: *mut u32,
@@ -295,6 +300,8 @@ const OFF_SCRATCHPAD_PTR: i32 = offset_of!(JitContext, scratchpad_ptr) as i32;
 const OFF_DISPATCH_PTR: i32 = offset_of!(JitContext, dispatch_ptr) as i32;
 const OFF_CODE_WORD_BITMAP_PTR: i32 = offset_of!(JitContext, code_word_bitmap_ptr) as i32;
 const OFF_EXIT_TRAMPOLINE: i32 = offset_of!(JitContext, exit_trampoline) as i32;
+const OFF_EXITS_AT_RDI: i32 = offset_of!(JitContext, exits_at_rdi) as i32;
+const OFF_ADDRESS_STUB: i32 = offset_of!(JitContext, address_stub) as i32;
 const OFF_FPU_F_PTR: i32 = offset_of!(JitContext, fpu_f_ptr) as i32;
 const OFF_COP1_HELPER: i32 = offset_of!(JitContext, cop1_helper) as i32;
 const OFF_COP0_PTR: i32 = offset_of!(JitContext, cop0_ptr) as i32;
@@ -1011,13 +1018,11 @@ impl EeJit {
         let mut code = CodeParts::new(count, part_len)
             .map_err(|e| format!("forge-jit-memory allocation failed: {e}"))?;
         let mut asm = Asm::new();
-        let Trampolines {
-            enter: enter_fn,
-            exit: exit_trampoline,
-            exit_interp: exit_interp_trampoline,
-            watched: watch_trampoline,
-        } = emit_trampolines(&mut code.memory, &mut asm)?;
+        let Trampolines { enter: enter_fn, exit: exit_trampoline, at_rdi, address: address_stub } =
+            emit_trampolines(&mut code.memory, &mut asm)?;
         code.begin();
+        let exit_interp_trampoline = at_rdi[EXIT_INTERP_STEP as usize];
+        let watch_trampoline = at_rdi[EXIT_UNCOMPILED as usize];
 
         let dispatch = vec![DispatchEntry::empty(exit_interp_trampoline); DISPATCH_LEN];
         let code_word_bitmap = vec![0u64; CODE_WORD_BITMAP_WORDS];
@@ -1028,6 +1033,8 @@ impl EeJit {
             dispatch_ptr: dispatch.as_ptr(),
             code_word_bitmap_ptr: code_word_bitmap.as_ptr(),
             exit_trampoline,
+            exits_at_rdi: at_rdi,
+            address_stub,
             fpu_f_ptr: core::ptr::null_mut(),
             cop1_helper: jit_cop1_helper as *const () as *const u8,
             bus_ptr: core::ptr::null_mut(),
@@ -1153,20 +1160,18 @@ impl EeJit {
     /// entry/exit trampolines).
     pub fn invalidate_all(&mut self) {
         self.code.memory.reset();
-        let Trampolines {
-            enter: enter_fn,
-            exit: exit_trampoline,
-            exit_interp: exit_interp_trampoline,
-            watched: watch_trampoline,
-        } = emit_trampolines(&mut self.code.memory, &mut self.asm)
-            .expect("trampolines fit in code cache");
+        let Trampolines { enter: enter_fn, exit: exit_trampoline, at_rdi, address: address_stub } =
+            emit_trampolines(&mut self.code.memory, &mut self.asm)
+                .expect("trampolines fit in code cache");
         self.code.begin();
-        self.watch_trampoline = watch_trampoline;
+        self.watch_trampoline = at_rdi[EXIT_UNCOMPILED as usize];
         self.enter_fn = enter_fn;
         self.exit_trampoline = exit_trampoline;
-        self.exit_interp_trampoline = exit_interp_trampoline;
+        self.exit_interp_trampoline = at_rdi[EXIT_INTERP_STEP as usize];
+        self.ctx.exits_at_rdi = at_rdi;
+        self.ctx.address_stub = address_stub;
         self.ctx.exit_trampoline = exit_trampoline;
-        self.dispatch.fill(DispatchEntry::empty(exit_interp_trampoline));
+        self.dispatch.fill(DispatchEntry::empty(self.exit_interp_trampoline));
         for slots in &mut self.page_slots {
             slots.clear();
         }
@@ -1786,18 +1791,10 @@ impl EeJit {
             self.asm.sub_rr64(Reg::Rax, Reg::R13);
             self.asm.and_ri64(Reg::Rax, !1);
             self.asm.add_rr64(Reg::R13, Reg::Rax);
-            self.asm.mov_mi32(Reg::Rbp, OFF_PC, start_pc);
-            self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, start_pc.wrapping_add(4));
-            self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
-            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+            emit_exit_at(&mut self.asm, start_pc, EXIT_LIMIT);
 
             self.asm.bind(lbl_near);
-            self.asm.mov_mi32(Reg::Rbp, OFF_PC, start_pc);
-            self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, start_pc.wrapping_add(4));
-            self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
-            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+            emit_exit_at(&mut self.asm, start_pc, EXIT_NEAR_LIMIT);
 
             return self.install_block(start_pc, phys_start, phys_page, 2, phys_start, 2, &[]);
         }
@@ -1830,11 +1827,7 @@ impl EeJit {
             self.asm.sub_rr64(Reg::Rax, Reg::R13);
             self.asm.and_ri64(Reg::Rax, !1);
             self.asm.add_rr64(Reg::R13, Reg::Rax);
-            self.asm.mov_mi32(Reg::Rbp, OFF_PC, start_pc);
-            self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, start_pc.wrapping_add(4));
-            self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
-            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+            emit_exit_at(&mut self.asm, start_pc, EXIT_LIMIT);
 
             self.asm.bind(lbl_exit_loop);
             self.asm.add_ri64(Reg::R13, if is_likely { 1 } else { 2 });
@@ -1846,11 +1839,7 @@ impl EeJit {
             );
 
             self.asm.bind(lbl_near);
-            self.asm.mov_mi32(Reg::Rbp, OFF_PC, start_pc);
-            self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, start_pc.wrapping_add(4));
-            self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
-            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+            emit_exit_at(&mut self.asm, start_pc, EXIT_NEAR_LIMIT);
 
             return self.install_block(
                 start_pc,
@@ -2063,11 +2052,7 @@ impl EeJit {
             let next_pc = start_pc.wrapping_add((block_len * 4) as u32);
             ra.emit_flush_mask(&mut self.asm, ra.current_dirty_mask());
             self.asm.add_ri64(Reg::R13, block_len as i32);
-            self.asm.mov_mi32(Reg::Rbp, OFF_PC, next_pc);
-            self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, next_pc.wrapping_add(4));
-            self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-            self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_INTERP_STEP);
-            self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+            emit_exit_at(&mut self.asm, next_pc, EXIT_INTERP_STEP);
         } else {
             let next_pc = start_pc.wrapping_add((block_len * 4) as u32);
             ra.emit_flush_mask(&mut self.asm, ra.current_dirty_mask());
@@ -2082,11 +2067,7 @@ impl EeJit {
 
         // Near-limit exit stub.
         self.asm.bind(lbl_near);
-        self.asm.mov_mi32(Reg::Rbp, OFF_PC, start_pc);
-        self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, start_pc.wrapping_add(4));
-        self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-        self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_NEAR_LIMIT);
-        self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+        emit_exit_at(&mut self.asm, start_pc, EXIT_NEAR_LIMIT);
 
         // Out-of-line non-KUSEG memory dispatch stubs (scratchpad, uncached, UCAB, KSEG, EE I/O)
         // kept separate from hot KUSEG RAM code for compact L1 instruction-cache footprint.
@@ -2101,17 +2082,11 @@ impl EeJit {
             if stub.post_io_exit {
                 self.asm.add_ri64(Reg::R13, stub.cycles_before + 1);
                 if stub.in_delay_slot {
-                    self.asm.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
-                    self.asm.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rax);
-                    self.asm.add_ri32(Reg::Rax, 4);
-                    self.asm.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rax);
+                    self.asm.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
                 } else {
-                    self.asm.mov_mi32(Reg::Rbp, OFF_PC, stub.next_pc);
-                    self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, stub.next_pc.wrapping_add(4));
+                    self.asm.mov_ri32(Reg::Rdi, stub.next_pc);
                 }
-                self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-                self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
-                self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+                self.asm.jmp_mem(Reg::Rbp, exit_at_rdi(EXIT_LIMIT));
                 continue;
             }
             if stub.stall_limit_exit {
@@ -2134,6 +2109,14 @@ impl EeJit {
             }
             if stub.cycles_before > 0 {
                 self.asm.add_ri64(Reg::R13, stub.cycles_before);
+            }
+            if !stub.in_delay_slot && stub.next_pc == stub.pc.wrapping_add(4) {
+                let reason = if stub.is_smc { EXIT_SMC } else { EXIT_INTERP_STEP };
+                if stub.is_smc {
+                    self.asm.mov_mr32(Reg::Rbp, OFF_SMC_PHYS, Reg::Rax);
+                }
+                emit_exit_at(&mut self.asm, stub.pc, reason);
+                continue;
             }
             self.asm.mov_mi32(Reg::Rbp, OFF_PC, stub.pc);
             if stub.next_pc_from_br_target {
@@ -2735,8 +2718,10 @@ fn translate_fetch_ram(cop0: &Cop0, pc: u32) -> Option<u32> {
 struct Trampolines {
     enter: EnterFn,
     exit: *const u8,
-    exit_interp: *const u8,
-    watched: *const u8,
+    /// Leave at the program address in EDI, by reason.
+    at_rdi: [*const u8; EXIT_REASONS],
+    /// [`emit_address_stub`].
+    address: *const u8,
 }
 
 /// Emits the shared host-ABI (`System V` on Unix, `Win64` on Windows) entry,
@@ -2779,28 +2764,26 @@ fn emit_trampolines(code: &mut CodeMemory, asm: &mut Asm) -> Result<Trampolines,
     code.align(16);
     let exit_ptr = code.push(asm.finish()).ok_or("failed to allocate exit trampoline")?;
 
-    // 2. Shared non-inlineable target trampoline (entered from chain dispatch with EDI = pc).
-    asm.clear();
-    asm.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
-    asm.add_ri32(Reg::Rdi, 4);
-    asm.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
-    asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-    asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_INTERP_STEP);
-    asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
-    code.align(16);
-    let exit_interp_ptr =
-        code.push(asm.finish()).ok_or("failed to allocate exit_interp trampoline")?;
+    // 2. Exits for the program address in EDI, one for each reason. They are where the dispatch
+    // table leads for an address without a block, and what blocks use to leave.
+    let mut at_rdi = [core::ptr::null(); EXIT_REASONS];
+    for (reason, exit) in at_rdi.iter_mut().enumerate() {
+        asm.clear();
+        asm.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
+        asm.add_ri32(Reg::Rdi, 4);
+        asm.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
+        asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
+        asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, reason as u32);
+        asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+        code.align(16);
+        *exit = code.push(asm.finish()).ok_or("failed to allocate an exit")?;
+    }
 
-    // 3. The same for an address that `Rounds` watches.
+    // 3. What an address outside of RAM is.
     asm.clear();
-    asm.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
-    asm.add_ri32(Reg::Rdi, 4);
-    asm.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
-    asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-    asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_UNCOMPILED);
-    asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+    emit_address_stub(asm);
     code.align(16);
-    let watched = code.push(asm.finish()).ok_or("failed to allocate watch trampoline")?;
+    let address = code.push(asm.finish()).ok_or("failed to allocate the address stub")?;
 
     // 4. Entry trampoline: ABI_ARG0 = ctx, ABI_ARG1 = block_ptr.
     asm.clear();
@@ -2842,7 +2825,7 @@ fn emit_trampolines(code: &mut CodeMemory, asm: &mut Asm) -> Result<Trampolines,
     // SAFETY: `enter_ptr` points to the host-ABI entry trampoline just emitted
     // into W^X executable memory inside `code`.
     let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
-    Ok(Trampolines { enter: enter_fn, exit: exit_ptr, exit_interp: exit_interp_ptr, watched })
+    Ok(Trampolines { enter: enter_fn, exit: exit_ptr, at_rdi, address })
 }
 
 /// Emits direct block-to-block `jmp rel32` chaining for a compile-time constant
@@ -2883,18 +2866,10 @@ fn emit_chain_dispatch_const(
     pending_links.push(PendingLink { site_off, fallback_label: lbl_uncompiled, target_pc });
 
     a.bind(lbl_limit);
-    a.mov_mi32(Reg::Rbp, OFF_PC, target_pc);
-    a.mov_mi32(Reg::Rbp, OFF_NEXT_PC, target_pc.wrapping_add(4));
-    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
-    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+    emit_exit_at(a, target_pc, EXIT_LIMIT);
 
     a.bind(lbl_uncompiled);
-    a.mov_mi32(Reg::Rbp, OFF_PC, target_pc);
-    a.mov_mi32(Reg::Rbp, OFF_NEXT_PC, target_pc.wrapping_add(4));
-    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_UNCOMPILED);
-    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+    emit_exit_at(a, target_pc, EXIT_UNCOMPILED);
 }
 
 /// Emits 2-way direct `jmp rel32` chaining for a conditional branch with `EDI`
@@ -2957,20 +2932,10 @@ fn emit_chain_dispatch_pair(
     });
 
     a.bind(lbl_limit);
-    a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
-    a.add_ri32(Reg::Rdi, 4);
-    a.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
-    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
-    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+    a.jmp_mem(Reg::Rbp, exit_at_rdi(EXIT_LIMIT));
 
     a.bind(lbl_uncompiled);
-    a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
-    a.add_ri32(Reg::Rdi, 4);
-    a.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
-    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_UNCOMPILED);
-    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+    a.jmp_mem(Reg::Rbp, exit_at_rdi(EXIT_UNCOMPILED));
 }
 
 /// Emits direct block-to-block dispatch chaining for `EDI = next_pc` (dynamic `JR`/`JALR`).
@@ -3016,20 +2981,10 @@ fn emit_chain_dispatch(a: &mut Asm, no_stop_pc: bool) {
     a.jmp_sib(Reg::R15, Reg::Rax, 0, 8);
 
     a.bind(lbl_limit);
-    a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
-    a.add_ri32(Reg::Rdi, 4);
-    a.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
-    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
-    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+    a.jmp_mem(Reg::Rbp, exit_at_rdi(EXIT_LIMIT));
 
     a.bind(lbl_uncompiled);
-    a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rdi);
-    a.add_ri32(Reg::Rdi, 4);
-    a.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rdi);
-    a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_UNCOMPILED);
-    a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+    a.jmp_mem(Reg::Rbp, exit_at_rdi(EXIT_UNCOMPILED));
 }
 
 #[inline]
@@ -6702,30 +6657,13 @@ fn emit_ram_address(a: &mut Asm, cur_pc: u32, align_mask: u32, kuseg_ram: bool, 
     }
 }
 
-/// Emits cold-path address translation for `EAX = vaddr` (already verified aligned
-/// and not in the part of RAM that [`emit_ram_address`] takes), jumping to `lbl_ram` (`RAX = phys_off` in `0..32 MiB`),
-/// `lbl_spr` (`RAX = spr_off` in `0..16 KiB`), `lbl_io` (`RAX = phys_io` in
-/// `0x1000_0000..0x1200_2000`), or `lbl_slow`.
-fn emit_cold_addr_dispatch(
-    a: &mut Asm,
-    lbl_ram: Label,
-    lbl_spr: Label,
-    lbl_io: Label,
-    lbl_slow: Label,
-) {
-    // Scratchpad check: (eax - 0x7000_0000) < 0x4000
-    let chk_uncached = a.new_label();
-    a.mov_rr32(Reg::Rdx, Reg::Rax);
-    a.add_ri32(Reg::Rdx, -(0x7000_0000u32 as i32));
-    a.cmp_ri32(Reg::Rdx, SCRATCHPAD_LEN as i32);
-    a.jcc(Cc::Ae, chk_uncached);
-    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_SCRATCHPAD);
-    a.jcc(Cc::E, lbl_slow);
-    a.mov_rr32(Reg::Rax, Reg::Rdx);
-    a.jmp(lbl_spr);
+/// Emits the function that sorts an address in EAX that is neither in the scratchpad nor taken
+/// by [`emit_ram_address`]. It leaves the offset in EAX and flags for
+/// [`emit_cold_addr_dispatch`], and changes EDX.
+fn emit_address_stub(a: &mut Asm) {
+    let [lbl_ram, lbl_io, lbl_slow] = [(); 3].map(|()| a.new_label());
 
     // Uncached 0x2000_0000..0x2200_0000
-    a.bind(chk_uncached);
     let chk_ucab = a.new_label();
     a.mov_rr32(Reg::Rdx, Reg::Rax);
     a.add_ri32(Reg::Rdx, -(0x2000_0000u32 as i32));
@@ -6779,6 +6717,50 @@ fn emit_cold_addr_dispatch(
     a.cmp_ri32(Reg::Rdx, 0x0200_2000i32);
     a.jcc(Cc::B, lbl_io);
     a.jmp(lbl_slow);
+
+    for (label, kind) in [(lbl_ram, 0), (lbl_io, 1), (lbl_slow, -1)] {
+        a.bind(label);
+        a.mov_ri32(Reg::Rdx, kind as u32);
+        a.cmp_ri32(Reg::Rdx, 1);
+        a.ret();
+    }
+}
+
+/// Emits the jumps for what the address in EAX is, which is then an offset. Changes EDX.
+fn emit_cold_addr_dispatch(
+    a: &mut Asm,
+    lbl_ram: Label,
+    lbl_spr: Label,
+    lbl_io: Label,
+    lbl_slow: Label,
+) {
+    // Games use the scratchpad so much that its test is worth the bytes in each block.
+    let lbl_other = a.new_label();
+    a.mov_rr32(Reg::Rdx, Reg::Rax);
+    a.add_ri32(Reg::Rdx, -(0x7000_0000u32 as i32));
+    a.cmp_ri32(Reg::Rdx, SCRATCHPAD_LEN as i32);
+    a.jcc(Cc::Ae, lbl_other);
+    a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_SCRATCHPAD);
+    a.jcc(Cc::E, lbl_slow);
+    a.mov_rr32(Reg::Rax, Reg::Rdx);
+    a.jmp(lbl_spr);
+
+    a.bind(lbl_other);
+    a.call_mem(Reg::Rbp, OFF_ADDRESS_STUB);
+    a.jcc(Cc::B, lbl_ram);
+    a.jcc(Cc::S, lbl_slow);
+    a.jmp(lbl_io);
+}
+
+/// Where the context has the exit for `reason` at the program address in EDI.
+const fn exit_at_rdi(reason: u32) -> i32 {
+    OFF_EXITS_AT_RDI + 8 * reason as i32
+}
+
+/// Leaves compiled code at `pc`.
+fn emit_exit_at(a: &mut Asm, pc: u32, reason: u32) {
+    a.mov_ri32(Reg::Rdi, pc);
+    a.jmp_mem(Reg::Rbp, exit_at_rdi(reason));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7695,11 +7677,7 @@ fn emit_branch_and_delay(
             a.div_r64(Reg::Rcx);
             a.imul_rr64(Reg::Rax, Reg::Rcx);
             a.add_rr64(Reg::R13, Reg::Rax);
-            a.mov_mi32(Reg::Rbp, OFF_PC, rel_target);
-            a.mov_mi32(Reg::Rbp, OFF_NEXT_PC, rel_target.wrapping_add(4));
-            a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
-            a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_LIMIT);
-            a.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
+            emit_exit_at(a, rel_target, EXIT_LIMIT);
             a.bind(lbl_no_poll_ff);
         }
         if can_self_loop {
