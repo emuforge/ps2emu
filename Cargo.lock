@@ -316,15 +316,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "constant_time_eq"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -632,7 +623,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "forge-app"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
+source = "git+https://github.com/emuforge/forge?rev=6159683a15d82b07a59586fba77941ebb21cd56b#6159683a15d82b07a59586fba77941ebb21cd56b"
 dependencies = [
  "android-activity",
  "block2 0.6.2",
@@ -671,9 +662,10 @@ dependencies = [
 [[package]]
 name = "forge-c"
 version = "0.2.0"
-source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
+source = "git+https://github.com/emuforge/forge?rev=6159683a15d82b07a59586fba77941ebb21cd56b#6159683a15d82b07a59586fba77941ebb21cd56b"
 dependencies = [
  "forge-app",
+ "forge-disc",
  "forge-menu",
  "libloading",
  "log",
@@ -684,18 +676,18 @@ dependencies = [
 [[package]]
 name = "forge-disc"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
+source = "git+https://github.com/emuforge/forge?rev=6159683a15d82b07a59586fba77941ebb21cd56b#6159683a15d82b07a59586fba77941ebb21cd56b"
 dependencies = [
  "chd",
  "crc32fast",
+ "forge-zip",
  "miniz_oxide 0.9.1",
- "zip",
 ]
 
 [[package]]
 name = "forge-firmware"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
+source = "git+https://github.com/emuforge/forge?rev=6159683a15d82b07a59586fba77941ebb21cd56b#6159683a15d82b07a59586fba77941ebb21cd56b"
 dependencies = [
  "serde_json",
  "sha1",
@@ -704,7 +696,7 @@ dependencies = [
 [[package]]
 name = "forge-jit-memory"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
+source = "git+https://github.com/emuforge/forge?rev=6159683a15d82b07a59586fba77941ebb21cd56b#6159683a15d82b07a59586fba77941ebb21cd56b"
 dependencies = [
  "libc",
 ]
@@ -712,7 +704,7 @@ dependencies = [
 [[package]]
 name = "forge-lab"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
+source = "git+https://github.com/emuforge/forge?rev=6159683a15d82b07a59586fba77941ebb21cd56b#6159683a15d82b07a59586fba77941ebb21cd56b"
 dependencies = [
  "serde",
  "serde_json",
@@ -722,12 +714,12 @@ dependencies = [
 [[package]]
 name = "forge-menu"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
+source = "git+https://github.com/emuforge/forge?rev=6159683a15d82b07a59586fba77941ebb21cd56b#6159683a15d82b07a59586fba77941ebb21cd56b"
 
 [[package]]
 name = "forge-pulse"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
+source = "git+https://github.com/emuforge/forge?rev=6159683a15d82b07a59586fba77941ebb21cd56b#6159683a15d82b07a59586fba77941ebb21cd56b"
 dependencies = [
  "log",
  "pulseaudio",
@@ -736,7 +728,7 @@ dependencies = [
 [[package]]
 name = "forge-r3000"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
+source = "git+https://github.com/emuforge/forge?rev=6159683a15d82b07a59586fba77941ebb21cd56b#6159683a15d82b07a59586fba77941ebb21cd56b"
 dependencies = [
  "forge-state",
 ]
@@ -744,12 +736,12 @@ dependencies = [
 [[package]]
 name = "forge-state"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
+source = "git+https://github.com/emuforge/forge?rev=6159683a15d82b07a59586fba77941ebb21cd56b#6159683a15d82b07a59586fba77941ebb21cd56b"
 
 [[package]]
 name = "forge-zip"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=7f55c953de6713093e420bc5adf3864a3c442225#7f55c953de6713093e420bc5adf3864a3c442225"
+source = "git+https://github.com/emuforge/forge?rev=6159683a15d82b07a59586fba77941ebb21cd56b#6159683a15d82b07a59586fba77941ebb21cd56b"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -900,7 +892,7 @@ dependencies = [
  "libc",
  "libudev-sys",
  "log",
- "nix 0.31.4",
+ "nix",
  "objc2-core-foundation",
  "objc2-io-kit",
  "uuid",
@@ -1355,18 +1347,6 @@ name = "nix"
 version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases",
- "libc",
-]
-
-[[package]]
-name = "nix"
-version = "0.32.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -2671,12 +2651,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
-name = "typed-path"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3358,46 +3332,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zeroize"
-version = "1.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
-dependencies = [
- "zeroize_derive",
-]
-
-[[package]]
-name = "zeroize_derive"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "zip"
-version = "9.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
-dependencies = [
- "constant_time_eq",
- "crc32fast",
- "flate2",
- "getrandom",
- "indexmap",
- "libc",
- "memchr",
- "nix 0.32.0",
- "typed-path",
- "windows-sys 0.61.2",
- "zeroize",
- "zopfli",
-]
-
-[[package]]
 name = "zlib-rs"
 version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3408,18 +3342,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zopfli"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
-dependencies = [
- "bumpalo",
- "crc32fast",
- "log",
- "simd-adler32",
-]
 
 [[package]]
 name = "zrip"

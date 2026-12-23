@@ -1575,6 +1575,11 @@ impl Console for Ps2Console {
         self.card_snapshots.get(port)?.as_deref()
     }
 
+    fn card_generation(&self, port: usize) -> Option<u64> {
+        self.card_snapshots.get(port)?.as_ref()?;
+        self.card_generations.get(port).copied()
+    }
+
     fn memory(&self) -> &'static [Memory] {
         &MEMORY
     }

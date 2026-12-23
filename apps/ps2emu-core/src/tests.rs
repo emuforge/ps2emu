@@ -297,6 +297,8 @@ fn pace_own_memcard_persistence_across_savestate_and_unload_reload_in_one_proces
         sharing: None,
         share_buffers: None,
         show_shared: None,
+        accepts_dmabuf: None,
+        show_dmabuf: None,
     };
     // SAFETY: `session` and `host` are valid.
     assert_eq!(unsafe { emuforge_present(session, &raw const host) }, 1);
