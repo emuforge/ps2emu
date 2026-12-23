@@ -109,7 +109,7 @@ serial opcodes rest on the public Rambus Direct RDRAM 128-Mbit datasheet and own
 - How the DMAC shares the bus with the EE (`D_CTRL`'s cycle stealing and release cycle), channel arbitration
   priority among simultaneously active channels, and stall control (`D_CTRL.STS`/`STD`, `D_STADR`, `refs`,
   `cnts`): ps2tek names the fields without a protocol description. Channels that can run take turns of
-  8 bus cycles here, in the order of their numbers, at 1 quadword per bus cycle. The length and the order of a turn
+  32 bus cycles here, in the order of their numbers, at 1 quadword per bus cycle. The length and the order of a turn
   are our choice. What rests on games is that a scratchpad transfer goes on beside a long VIF1 list: Soulcalibur II
   read stale data and put a fighter in the wrong place for one tick when VIF1 kept the bus for its whole list, and
   turns of 4, 8, 16 and 32 all gave the same position. A timing test program and ps2autotests `dma/` will settle these.
