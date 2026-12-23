@@ -125,6 +125,10 @@ Vertices go to the GPU as the vertex queue has them, 32 bytes each: X and Y in 1
 S, T and Q or U and V. `raster.vert` turns them into floats. Triangles name their vertices by index, so a strip adds one
 vertex and three indices for each triangle. With flat shading each triangle has its own three, and lines are floats.
 
+The GIF passes on all the vertices of a tag that have come (`GsInput::kick_vertices`). While smooth triangles of a strip
+are drawn alike, `Gs::add_strip` writes them to the renderer's lists in one loop. Everything else, and a strip with an
+alpha that has to be blended differently, goes through the vertex queue one vertex at a time.
+
 **Comparing the renderers:** `cargo run --release -p ps2-gs-vk --example compare_renderers -- run STATE DISC FRAMES`
 compares the frame buffer on display after each frame. `save` checks that saving changes nothing, and `load` that each
 renderer loads the other's states.
