@@ -6912,10 +6912,11 @@ mod tests {
 
         const OUT: u32 = 0x0021_0000;
         let entry = 0x0010_0000u32;
-        // For each of VIF1 and PATH3: a packet, and then registers read once.
-        let sends: [(u32, u32, u32, &[u32]); 2] = [
+        // A packet for VIF1 or PATH3 each, and then registers read once.
+        let sends: [(u32, u32, u32, &[u32]); 3] = [
             (0x1000_9000, 0x0020_0000, 1, &[0x1000_3C00]),
-            (0x1000_A000, 0x0020_0100, 3, &[0x1200_1000, 0x1200_1080, 0x1200_1084]),
+            (0x1000_A000, 0x0020_0100, 2, &[0x1200_1000]),
+            (0x1000_A000, 0x0020_0200, 2, &[0x1200_1084, 0x1200_1080]),
         ];
         let mut p = Assembler::new(entry);
         p.li32(reg::S0, OUT);
@@ -6951,24 +6952,21 @@ mod tests {
         // UNPACK V4-32 of two vectors, without its data.
         let vif: Vec<u8> =
             [0, 0, 0x0100_0101, 0x6C02_0000u32].iter().flat_map(|w| w.to_le_bytes()).collect();
-        // Two A+D writes: SIGNAL and LABEL.
-        let gif: Vec<u8> = [
-            0x1000_0000_0000_8002u64,
-            0xE,
-            0xFFFF_FFFF_7654_3210,
-            0x60,
-            0xFFFF_FFFF_89AB_CDEF,
-            0x62,
-        ]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
+        // One A+D write each: SIGNAL and LABEL.
+        let [signal, label] = [[0xFFFF_FFFF_7654_3210u64, 0x60], [0xFFFF_FFFF_89AB_CDEF, 0x62]]
+            .map(|[value, to]| {
+                [0x1000_0000_0000_8001, 0xE, value, to]
+                    .iter()
+                    .flat_map(|w: &u64| w.to_le_bytes())
+                    .collect::<Vec<u8>>()
+            });
         let elf = elf::build_test_elf(
             entry,
             &[
                 (entry, &prog, prog.len() as u32),
                 (0x0020_0000, &vif, vif.len() as u32),
-                (0x0020_0100, &gif, gif.len() as u32),
+                (0x0020_0100, &signal, signal.len() as u32),
+                (0x0020_0200, &label, label.len() as u32),
             ],
         );
         for mode in [GfxMode::Lockstep, GfxMode::Inline, GfxMode::Threaded] {
@@ -6986,7 +6984,7 @@ mod tests {
             let got: Vec<u32> = (0..4).map(|i| m.read32(OUT + i * 4, m.now).0).collect();
             assert_eq!(got[0] & 3, 1, "{mode:?}: VPS waits for data");
             assert_eq!(got[1] & 1, 1, "{mode:?}: CSR.SIGNAL");
-            assert_eq!(got[2..], [0x7654_3210, 0x89AB_CDEF], "{mode:?}: SIGLBLID");
+            assert_eq!(got[2..], [0x89AB_CDEF, 0x7654_3210], "{mode:?}: SIGLBLID");
         }
     }
 
