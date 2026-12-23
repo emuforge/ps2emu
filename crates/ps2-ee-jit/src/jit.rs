@@ -6317,28 +6317,28 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         op::LB => {
             let (v, c) = mem.read8(phys, now);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(i64::from(v as i8) as u64);
+                gprs[rt].set_lo_u64(i64::from(v as i8) as u64);
             }
             c
         }
         op::LBU => {
             let (v, c) = mem.read8(phys, now);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(u64::from(v));
+                gprs[rt].set_lo_u64(u64::from(v));
             }
             c
         }
         op::LH => {
             let (v, c) = mem.read16(phys, now);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(i64::from(v as i16) as u64);
+                gprs[rt].set_lo_u64(i64::from(v as i16) as u64);
             }
             c
         }
         op::LHU => {
             let (v, c) = mem.read16(phys, now);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(u64::from(v));
+                gprs[rt].set_lo_u64(u64::from(v));
             }
             c
         }
@@ -6346,7 +6346,7 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
             let (v, c) = mem.read32(phys, now);
             loaded_u32 = Some(v);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(i64::from(v as i32) as u64);
+                gprs[rt].set_lo_u64(i64::from(v as i32) as u64);
             }
             c
         }
@@ -6354,14 +6354,14 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
             let (v, c) = mem.read32(phys, now);
             loaded_u32 = Some(v);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(u64::from(v));
+                gprs[rt].set_lo_u64(u64::from(v));
             }
             c
         }
         op::LD => {
             let (v, c) = mem.read64(phys, now);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(v);
+                gprs[rt].set_lo_u64(v);
             }
             c
         }
