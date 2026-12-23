@@ -342,7 +342,10 @@ impl Vif {
             end: (len + p.ready - 1) * 4,
         };
 
+        let mut before = None;
         while p.time < cycles {
+            debug_assert!(before < Some(p.time), "a turn that takes no time never ends");
+            before = Some(p.time);
             if self.phase == CmdPhase::Unpack {
                 if !self.stream_unpack(&src, &mut p, cycles, memory) {
                     break;
@@ -437,7 +440,7 @@ impl Vif {
         true
     }
 
-    /// Goes on with an `UNPACK`. Returns whether it is done.
+    /// Goes on with an `UNPACK`. Returns whether it is done, which takes a cycle or more.
     fn stream_unpack(
         &mut self,
         src: &Source,
@@ -449,6 +452,10 @@ impl Vif {
             return false;
         };
         let Some(merge) = self.stream_merge() else { return false };
+        if self.unpack.remaining_outputs == 0 {
+            // Only a savestate has this. [`Self::catch_up_direct_streaming`] ends it.
+            return false;
+        }
         // The rest of a vector or of a word.
         while self.unpack.buf_len > 0 || self.unpack.word_rem > 0 {
             let words = usize::from(self.unpack.word_rem == 0);
@@ -484,7 +491,7 @@ impl Vif {
         }
         let vectors = units * unit.vectors + tail;
         if vectors == 0 {
-            return left == 0;
+            return false;
         }
 
         let (cl, wl) = (usize::from(u.cl), usize::from(u.wl));
