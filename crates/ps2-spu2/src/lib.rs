@@ -929,12 +929,18 @@ impl Spu2 {
     /// ring buffer without allocating.
     pub fn drain_samples(&mut self, out: &mut [i16]) -> usize {
         let count = out.len().min(usize::from(self.sample_len)) & !1;
-        for slot in out.iter_mut().take(count) {
-            let idx = usize::from(self.sample_head);
-            *slot = self.sample_ring[idx];
-            self.sample_head = ((idx + 1) % SAMPLE_RING_CAPACITY) as u16;
-            self.sample_len -= 1;
+        if count == 0 {
+            return 0;
         }
+        let head = usize::from(self.sample_head);
+        let first = count.min(SAMPLE_RING_CAPACITY - head);
+        out[..first].copy_from_slice(&self.sample_ring[head..head + first]);
+        let second = count - first;
+        if second > 0 {
+            out[first..count].copy_from_slice(&self.sample_ring[..second]);
+        }
+        self.sample_head = ((head + count) & (SAMPLE_RING_CAPACITY - 1)) as u16;
+        self.sample_len -= count as u16;
         count
     }
 
@@ -949,6 +955,23 @@ impl Spu2 {
                 let mut lines = Lines(self.irq_lines);
                 lines.raise_iop(IopIrq::Spu2);
                 self.irq_lines = lines.0;
+            }
+        }
+    }
+
+    /// Raises [`IopIrq::Spu2`] if any address in `[start_hw, start_hw + len_hw)` matches
+    /// either core's `IRQA` (caller guarantees `start_hw + len_hw <= RAM_HALFWORDS`).
+    #[inline]
+    fn check_irqa_range(&mut self, start_hw: u32, len_hw: u32) {
+        let end_hw = start_hw + len_hw;
+        for core in &self.cores {
+            if core.irqa != 0 {
+                let irqa = core.irqa & (RAM_HALFWORDS - 1);
+                if irqa >= start_hw && irqa < end_hw {
+                    let mut lines = Lines(self.irq_lines);
+                    lines.raise_iop(IopIrq::Spu2);
+                    self.irq_lines = lines.0;
+                }
             }
         }
     }
@@ -977,6 +1000,7 @@ impl Spu2 {
         }
     }
 
+    #[cfg(test)]
     fn push_stereo_sample(&mut self, left: i16, right: i16) {
         if usize::from(self.sample_len) + 2 > SAMPLE_RING_CAPACITY {
             // Drop oldest stereo frame if host has not drained the ring.
@@ -988,6 +1012,94 @@ impl Spu2 {
         self.sample_ring[tail] = left;
         self.sample_ring[(tail + 1) % SAMPLE_RING_CAPACITY] = right;
         self.sample_len += 2;
+    }
+
+    /// Pushes `frames` zero stereo sample pairs (`[0, 0]`) into `sample_ring` in bulk,
+    /// preserving exact ring head/len wrap and overflow semantics.
+    fn push_zero_samples(&mut self, frames: u64) {
+        if frames == 0 {
+            return;
+        }
+        let cap = SAMPLE_RING_CAPACITY as u64;
+        let elems = frames.saturating_mul(2);
+        let cur_head = usize::from(self.sample_head) as u64;
+        let cur_len = usize::from(self.sample_len) as u64;
+        let total = cur_len.saturating_add(elems);
+        let write_start = ((cur_head + cur_len) & (cap - 1)) as usize;
+
+        if elems >= cap {
+            self.sample_ring.fill(0);
+            let excess = total - cap;
+            self.sample_head = ((cur_head + excess) & (cap - 1)) as u16;
+            self.sample_len = SAMPLE_RING_CAPACITY as u16;
+            return;
+        }
+
+        let elems_usize = elems as usize;
+        let first = elems_usize.min(SAMPLE_RING_CAPACITY - write_start);
+        self.sample_ring[write_start..write_start + first].fill(0);
+        let second = elems_usize - first;
+        if second > 0 {
+            self.sample_ring[..second].fill(0);
+        }
+
+        if total > cap {
+            let excess = total - cap;
+            self.sample_head = ((cur_head + excess) & (cap - 1)) as u16;
+            self.sample_len = SAMPLE_RING_CAPACITY as u16;
+        } else {
+            self.sample_len = total as u16;
+        }
+    }
+
+    /// Clamps and appends `n` stereo frames (`left[..n]`, `right[..n]`) into `sample_ring`
+    /// with at most one wrap split.
+    fn push_stereo_chunk(&mut self, left: &[i32], right: &[i32]) {
+        let n = left.len();
+        debug_assert_eq!(n, right.len());
+        if n == 0 {
+            return;
+        }
+        let elems = n * 2;
+        debug_assert!(elems <= SAMPLE_RING_CAPACITY);
+        let cur_head = usize::from(self.sample_head);
+        let cur_len = usize::from(self.sample_len);
+        let write_start = (cur_head + cur_len) & (SAMPLE_RING_CAPACITY - 1);
+
+        let first_frames = n.min((SAMPLE_RING_CAPACITY - write_start) / 2);
+        let dst_first = &mut self.sample_ring[write_start..write_start + first_frames * 2];
+        for (pair, (&l, &r)) in dst_first
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(left[..first_frames].iter().zip(&right[..first_frames]))
+        {
+            pair[0] = l.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            pair[1] = r.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        }
+
+        let rem_frames = n - first_frames;
+        if rem_frames > 0 {
+            let dst_second = &mut self.sample_ring[..rem_frames * 2];
+            for (pair, (&l, &r)) in dst_second
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(left[first_frames..n].iter().zip(&right[first_frames..n]))
+            {
+                pair[0] = l.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                pair[1] = r.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            }
+        }
+
+        let total = cur_len + elems;
+        if total > SAMPLE_RING_CAPACITY {
+            let excess = total - SAMPLE_RING_CAPACITY;
+            self.sample_head = ((cur_head + excess) & (SAMPLE_RING_CAPACITY - 1)) as u16;
+            self.sample_len = SAMPLE_RING_CAPACITY as u16;
+        } else {
+            self.sample_len = total as u16;
+        }
     }
 
     /// Decodes one 16-byte Sony SPU/SPU2 BRR ADPCM block at `block_hw_addr`
@@ -1081,10 +1193,10 @@ impl Spu2 {
         }
     }
 
-    /// Advances SPU2 by one stereo sample period, mixing all 48 BRR ADPCM voices,
-    /// active AutoDMA streams, and Core 0 -> Core 1 routing with full hardware
-    /// `VMIXL`/`VMIXR`/`MMIX`/`ATTR`/`AVOL`/`BVOL`/`MVOL` volume and mute controls.
-    fn step_sample(&mut self) {
+    /// Scalar reference implementation of one stereo sample period, kept under `#[cfg(test)]`
+    /// for bit-exact differential verification against [`Self::step_samples`].
+    #[cfg(test)]
+    fn step_sample_scalar(&mut self) {
         let sample_tick = self.samples_done;
         let c0_mvl = step_volume_sweep(self.mvol_l, &mut self.mvolx_l, sample_tick);
         let c0_mvr = step_volume_sweep(self.mvol_r, &mut self.mvolx_r, sample_tick);
@@ -1252,6 +1364,583 @@ impl Spu2 {
         let right = final_out.1.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
         self.push_stereo_sample(left, right);
         self.samples_done += 1;
+    }
+
+    /// Steps a master volume register across `count` ticks without producing per-sample
+    /// output (used on silent or muted fast paths).
+    #[inline]
+    fn advance_master_volume_only(reg: u16, cur_volx: &mut u16, base_tick: u64, count: u64) {
+        if (reg & 0x8000) == 0 {
+            *cur_volx = direct_volx(reg);
+            return;
+        }
+        for k in 0..count {
+            let _ = step_volume_sweep(reg, cur_volx, base_tick + k);
+        }
+    }
+
+    /// Evaluates one master volume channel for `n` samples: returns `Some(const_scale)` in O(1)
+    /// when direct (non-sweep), or populates `out[..n]` and returns `None` when sweeping.
+    #[inline]
+    fn eval_master_volume_chunk(
+        reg: u16,
+        cur_volx: &mut u16,
+        base_tick: u64,
+        n: usize,
+        out: &mut [i32; 64],
+    ) -> Option<i32> {
+        if (reg & 0x8000) == 0 {
+            let v = direct_volx(reg);
+            *cur_volx = v;
+            return Some(i32::from(v as i16));
+        }
+        for (k, slot) in out[..n].iter_mut().enumerate() {
+            *slot = step_volume_sweep(reg, cur_volx, base_tick + k as u64);
+        }
+        None
+    }
+
+    /// Mixes all active ADPCM voices on `core_idx` over `n` samples (`n <= 64`) in voice-outer
+    /// order into `acc_l[..n]` and `acc_r[..n]`.
+    fn mix_core_voices_chunk(
+        &mut self,
+        core_idx: usize,
+        base_tick: u64,
+        n: usize,
+        acc_l: &mut [i32; 64],
+        acc_r: &mut [i32; 64],
+    ) {
+        let (vmixl, vmixr, mmix_reg, mut active) = {
+            let c = &self.cores[core_idx];
+            (c.vmixl, c.vmixr, c.mmix, c.active_voices)
+        };
+        let mix_voice_l = (mmix_reg & mmix::SINL) != 0;
+        let mix_voice_r = (mmix_reg & mmix::SINR) != 0;
+
+        while active != 0 {
+            let v = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let vbit = 1u32 << v;
+            let regs = self.cores[core_idx].voice_regs[v];
+            let vol_l_reg = regs[0];
+            let vol_r_reg = regs[1];
+            let pitch_step = u32::from(regs[2].min(0x3FFF));
+            let adsr1 = regs[3];
+            let adsr2 = regs[4];
+            let to_l = mix_voice_l && (vmixl & vbit) != 0;
+            let to_r = mix_voice_r && (vmixr & vbit) != 0;
+            let const_vol = (vol_l_reg & 0x8000) == 0 && (vol_r_reg & 0x8000) == 0;
+            let sustain_hold = ((adsr2 >> 6) & 0x7F) == 0x7F;
+
+            if const_vol {
+                let vl_raw = direct_volx(vol_l_reg);
+                let vr_raw = direct_volx(vol_r_reg);
+                let vl_scale = i32::from(vl_raw as i16);
+                let vr_scale = i32::from(vr_raw as i16);
+                let mut volx_written = false;
+                let mut i = 0usize;
+
+                while i < n {
+                    if !self.cores[core_idx].voices[v].block_loaded {
+                        self.decode_voice_block(core_idx, v);
+                        if self.cores[core_idx].voices[v].phase == AdsrPhase::Off {
+                            break;
+                        }
+                    }
+                    volx_written = true;
+
+                    // Fast inner span: constant envelope (`Sustain` infinite hold or `env_wait > 0`)
+                    // and zero BRR block crossings within the current 28-sample block.
+                    let (phase, env_wait, pc) = {
+                        let vs = &self.cores[core_idx].voices[v];
+                        (vs.phase, vs.env_wait, vs.pitch_counter)
+                    };
+                    let env_const_span = if env_wait > 0 {
+                        (env_wait as usize).min(n - i)
+                    } else if phase == AdsrPhase::Sustain && sustain_hold {
+                        n - i
+                    } else {
+                        0
+                    };
+                    let block_const_span = if env_const_span > 0 && pc < (28 << 12) {
+                        let limit = (28 << 12) - 1 - pc;
+                        limit
+                            .checked_div(pitch_step)
+                            .map_or(env_const_span, |q| (q as usize).min(env_const_span))
+                    } else {
+                        0
+                    };
+
+                    if block_const_span > 0 {
+                        let vs = &mut self.cores[core_idx].voices[v];
+                        let env = vs.env;
+                        let mut cur_pc = vs.pitch_counter;
+                        let samples = &vs.samples;
+                        let prev = vs.prev_sample;
+                        if env_wait > 0 {
+                            vs.env_wait -= block_const_span as u32;
+                        }
+                        match (to_l, to_r) {
+                            (true, true) => {
+                                for (dl, dr) in acc_l[i..i + block_const_span]
+                                    .iter_mut()
+                                    .zip(&mut acc_r[i..i + block_const_span])
+                                {
+                                    let idx = (cur_pc >> 12) as usize;
+                                    let frac = (cur_pc & 0x0FFF) as i32;
+                                    let s0 =
+                                        i32::from(if idx == 0 { prev } else { samples[idx - 1] });
+                                    let s1 = i32::from(samples[idx]);
+                                    let raw = s0 + (((s1 - s0) * frac) >> 12);
+                                    let env_sample = (raw * env) >> 15;
+                                    *dl += (env_sample * vl_scale) >> 15;
+                                    *dr += (env_sample * vr_scale) >> 15;
+                                    cur_pc += pitch_step;
+                                }
+                            }
+                            (true, false) => {
+                                for dl in &mut acc_l[i..i + block_const_span] {
+                                    let idx = (cur_pc >> 12) as usize;
+                                    let frac = (cur_pc & 0x0FFF) as i32;
+                                    let s0 =
+                                        i32::from(if idx == 0 { prev } else { samples[idx - 1] });
+                                    let s1 = i32::from(samples[idx]);
+                                    let raw = s0 + (((s1 - s0) * frac) >> 12);
+                                    let env_sample = (raw * env) >> 15;
+                                    *dl += (env_sample * vl_scale) >> 15;
+                                    cur_pc += pitch_step;
+                                }
+                            }
+                            (false, true) => {
+                                for dr in &mut acc_r[i..i + block_const_span] {
+                                    let idx = (cur_pc >> 12) as usize;
+                                    let frac = (cur_pc & 0x0FFF) as i32;
+                                    let s0 =
+                                        i32::from(if idx == 0 { prev } else { samples[idx - 1] });
+                                    let s1 = i32::from(samples[idx]);
+                                    let raw = s0 + (((s1 - s0) * frac) >> 12);
+                                    let env_sample = (raw * env) >> 15;
+                                    *dr += (env_sample * vr_scale) >> 15;
+                                    cur_pc += pitch_step;
+                                }
+                            }
+                            (false, false) => {
+                                cur_pc += pitch_step * (block_const_span as u32);
+                            }
+                        }
+                        vs.pitch_counter = cur_pc;
+                        self.cores[core_idx].voice_regs[v][5] = env as u16;
+                        i += block_const_span;
+                        continue;
+                    }
+
+                    // Single sample (ADSR change or BRR block boundary).
+                    let (raw_sample, env, stopped) = {
+                        let core = &mut self.cores[core_idx];
+                        let vs = &mut core.voices[v];
+                        let idx = ((vs.pitch_counter >> 12) as usize).min(27);
+                        let frac = (vs.pitch_counter & 0x0FFF) as i32;
+                        let s0 =
+                            i32::from(if idx == 0 { vs.prev_sample } else { vs.samples[idx - 1] });
+                        let s1 = i32::from(vs.samples[idx]);
+                        let interp = s0 + (((s1 - s0) * frac) >> 12);
+                        vs.step_adsr(adsr1, adsr2);
+                        let e = vs.env;
+                        core.voice_regs[v][5] = e as u16;
+                        if vs.phase == AdsrPhase::Off {
+                            core.active_voices &= !vbit;
+                            (0, 0, true)
+                        } else {
+                            (interp, e, false)
+                        }
+                    };
+                    if stopped {
+                        break;
+                    }
+
+                    let env_sample = (raw_sample * env) >> 15;
+                    if to_l {
+                        acc_l[i] += (env_sample * vl_scale) >> 15;
+                    }
+                    if to_r {
+                        acc_r[i] += (env_sample * vr_scale) >> 15;
+                    }
+
+                    let mut next_pc = self.cores[core_idx].voices[v].pitch_counter + pitch_step;
+                    let mut ended = false;
+                    while (next_pc >> 12) >= 28 {
+                        next_pc -= 28 << 12;
+                        let flags = self.cores[core_idx].voices[v].block_flags;
+                        if (flags & 0x01) != 0 {
+                            let core = &mut self.cores[core_idx];
+                            core.endx |= vbit;
+                            if (flags & 0x02) != 0 {
+                                let lsa = core.voice_addrs[v][1] & (RAM_HALFWORDS - 1);
+                                core.voice_addrs[v][2] = lsa;
+                            } else {
+                                core.voices[v].phase = AdsrPhase::Off;
+                                core.voices[v].env = 0;
+                                core.voice_regs[v][5] = 0;
+                                core.active_voices &= !vbit;
+                                ended = true;
+                                break;
+                            }
+                        }
+                        self.decode_voice_block(core_idx, v);
+                        if self.cores[core_idx].voices[v].phase == AdsrPhase::Off {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    self.cores[core_idx].voices[v].pitch_counter = next_pc;
+                    if ended {
+                        break;
+                    }
+                    i += 1;
+                }
+
+                if volx_written {
+                    self.cores[core_idx].voice_regs[v][6] = vl_raw;
+                    self.cores[core_idx].voice_regs[v][7] = vr_raw;
+                }
+            } else {
+                // Sweeping per-voice volume path (rare; voice-outer loop).
+                for i in 0..n {
+                    if !self.cores[core_idx].voices[v].block_loaded {
+                        self.decode_voice_block(core_idx, v);
+                        if self.cores[core_idx].voices[v].phase == AdsrPhase::Off {
+                            break;
+                        }
+                    }
+                    let tick = base_tick + i as u64;
+                    let (raw_sample, env, vl_scale, vr_scale, stopped) = {
+                        let core = &mut self.cores[core_idx];
+                        let vs = &mut core.voices[v];
+                        let idx = ((vs.pitch_counter >> 12) as usize).min(27);
+                        let frac = (vs.pitch_counter & 0x0FFF) as i32;
+                        let s0 =
+                            i32::from(if idx == 0 { vs.prev_sample } else { vs.samples[idx - 1] });
+                        let s1 = i32::from(vs.samples[idx]);
+                        let interp = s0 + (((s1 - s0) * frac) >> 12);
+                        vs.step_adsr(adsr1, adsr2);
+                        let e = vs.env;
+                        core.voice_regs[v][5] = e as u16;
+                        let vl = step_volume_sweep(vol_l_reg, &mut core.voice_regs[v][6], tick);
+                        let vr = step_volume_sweep(vol_r_reg, &mut core.voice_regs[v][7], tick);
+                        if vs.phase == AdsrPhase::Off {
+                            core.active_voices &= !vbit;
+                            (0, 0, 0, 0, true)
+                        } else {
+                            (interp, e, vl, vr, false)
+                        }
+                    };
+                    if stopped {
+                        break;
+                    }
+
+                    let env_sample = (raw_sample * env) >> 15;
+                    if to_l {
+                        acc_l[i] += (env_sample * vl_scale) >> 15;
+                    }
+                    if to_r {
+                        acc_r[i] += (env_sample * vr_scale) >> 15;
+                    }
+
+                    let mut next_pc = self.cores[core_idx].voices[v].pitch_counter + pitch_step;
+                    let mut ended = false;
+                    while (next_pc >> 12) >= 28 {
+                        next_pc -= 28 << 12;
+                        let flags = self.cores[core_idx].voices[v].block_flags;
+                        if (flags & 0x01) != 0 {
+                            let core = &mut self.cores[core_idx];
+                            core.endx |= vbit;
+                            if (flags & 0x02) != 0 {
+                                let lsa = core.voice_addrs[v][1] & (RAM_HALFWORDS - 1);
+                                core.voice_addrs[v][2] = lsa;
+                            } else {
+                                core.voices[v].phase = AdsrPhase::Off;
+                                core.voices[v].env = 0;
+                                core.voice_regs[v][5] = 0;
+                                core.active_voices &= !vbit;
+                                ended = true;
+                                break;
+                            }
+                        }
+                        self.decode_voice_block(core_idx, v);
+                        if self.cores[core_idx].voices[v].phase == AdsrPhase::Off {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    self.cores[core_idx].voices[v].pitch_counter = next_pc;
+                    if ended {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mixes AutoDMA (`MEMIN`) stereo PCM for `core_idx` over `n` samples (`n <= 64`) in
+    /// contiguous auto-vectorizable slices, checking `IRQA` once per span.
+    fn mix_core_adma_chunk(
+        &mut self,
+        core_idx: usize,
+        n: usize,
+        acc_l: &mut [i32; 64],
+        acc_r: &mut [i32; 64],
+    ) {
+        if !self.cores[core_idx].adma_write_active(core_idx) {
+            return;
+        }
+        let mmix_reg = self.cores[core_idx].mmix;
+        let mix_min_l = (mmix_reg & mmix::MINL) != 0;
+        let mix_min_r = (mmix_reg & mmix::MINR) != 0;
+        let (bvl, bvr) = if core_idx == 0 {
+            (i32::from(self.bvol_l as i16), i32::from(self.bvol_r as i16))
+        } else {
+            (i32::from(self.c1_bvol_l as i16), i32::from(self.c1_bvol_r as i16))
+        };
+
+        let mut i = 0usize;
+        while i < n {
+            let buf = usize::from(self.cores[core_idx].adma_read_buf & 1);
+            if !self.cores[core_idx].adma_buf_ready[buf] {
+                break;
+            }
+            let pos = usize::from(self.cores[core_idx].adma_read_pos);
+            let limit = usize::from(self.cores[core_idx].adma_buf_samples[buf]);
+            let take = (n - i).min(ADMA_BLOCK_SAMPLES - pos);
+            let active_take = limit.saturating_sub(pos).min(take);
+
+            if active_take > 0 {
+                let (l_base, r_base) = memin::bases(core_idx, buf);
+                let l_start = l_base + pos as u32;
+                let r_start = r_base + pos as u32;
+                self.check_irqa_range(l_start, active_take as u32);
+                self.check_irqa_range(r_start, active_take as u32);
+
+                let l_byte = (l_start as usize) * 2;
+                let r_byte = (r_start as usize) * 2;
+                let span_bytes = active_take * 2;
+                if mix_min_l && l_byte + span_bytes <= self.ram.len() {
+                    let src = &self.ram[l_byte..l_byte + span_bytes];
+                    for (dst, &pair) in
+                        acc_l[i..i + active_take].iter_mut().zip(src.as_chunks::<2>().0)
+                    {
+                        let s = i32::from(i16::from_le_bytes(pair));
+                        *dst += (s * bvl) >> 15;
+                    }
+                }
+                if mix_min_r && r_byte + span_bytes <= self.ram.len() {
+                    let src = &self.ram[r_byte..r_byte + span_bytes];
+                    for (dst, &pair) in
+                        acc_r[i..i + active_take].iter_mut().zip(src.as_chunks::<2>().0)
+                    {
+                        let s = i32::from(i16::from_le_bytes(pair));
+                        *dst += (s * bvr) >> 15;
+                    }
+                }
+            }
+
+            let next_pos = pos + take;
+            if next_pos >= ADMA_BLOCK_SAMPLES {
+                let core = &mut self.cores[core_idx];
+                core.adma_read_pos = 0;
+                core.adma_buf_ready[buf] = false;
+                core.adma_buf_samples[buf] = 0;
+                core.adma_read_buf = (buf as u8) ^ 1;
+            } else {
+                self.cores[core_idx].adma_read_pos = next_pos as u16;
+            }
+            i += take;
+        }
+    }
+
+    /// Advances SPU2 by `count` stereo sample periods using voice-outer 64-sample chunked
+    /// mixing with hoisted volume/mix/mute gates and a silent zero-fill fast path.
+    fn step_samples(&mut self, mut count: u64) {
+        const MIX_CHUNK: usize = 64;
+        if count == 0 {
+            return;
+        }
+
+        // Fast silent path: no active voices and no ready AutoDMA buffers on either core.
+        let c0_adma_ready = self.cores[0].adma_write_active(0)
+            && self.cores[0].adma_buf_ready[usize::from(self.cores[0].adma_read_buf & 1)];
+        let c1_adma_ready = self.cores[1].adma_write_active(1)
+            && self.cores[1].adma_buf_ready[usize::from(self.cores[1].adma_read_buf & 1)];
+        if self.cores[0].active_voices == 0
+            && self.cores[1].active_voices == 0
+            && !c0_adma_ready
+            && !c1_adma_ready
+        {
+            let base_tick = self.samples_done;
+            Self::advance_master_volume_only(self.mvol_l, &mut self.mvolx_l, base_tick, count);
+            Self::advance_master_volume_only(self.mvol_r, &mut self.mvolx_r, base_tick, count);
+            Self::advance_master_volume_only(
+                self.c1_mvol_l,
+                &mut self.c1_mvolx_l,
+                base_tick,
+                count,
+            );
+            Self::advance_master_volume_only(
+                self.c1_mvol_r,
+                &mut self.c1_mvolx_r,
+                base_tick,
+                count,
+            );
+            self.push_zero_samples(count);
+            self.samples_done += count;
+            return;
+        }
+
+        let mut core0_l = [0i32; MIX_CHUNK];
+        let mut core0_r = [0i32; MIX_CHUNK];
+        let mut core1_l = [0i32; MIX_CHUNK];
+        let mut core1_r = [0i32; MIX_CHUNK];
+        let mut mv_l = [0i32; MIX_CHUNK];
+        let mut mv_r = [0i32; MIX_CHUNK];
+
+        while count > 0 {
+            let n = (count as usize).min(MIX_CHUNK);
+            let base_tick = self.samples_done;
+
+            core0_l[..n].fill(0);
+            core0_r[..n].fill(0);
+            core1_l[..n].fill(0);
+            core1_r[..n].fill(0);
+
+            // 1. Voice-outer ADPCM + chunked AutoDMA mixing per core.
+            if self.cores[0].active_voices != 0 {
+                self.mix_core_voices_chunk(0, base_tick, n, &mut core0_l, &mut core0_r);
+            }
+            self.mix_core_adma_chunk(0, n, &mut core0_l, &mut core0_r);
+
+            if self.cores[1].active_voices != 0 {
+                self.mix_core_voices_chunk(1, base_tick, n, &mut core1_l, &mut core1_r);
+            }
+            self.mix_core_adma_chunk(1, n, &mut core1_l, &mut core1_r);
+
+            // 2. Core 0 master volume + ATTR enable/unmute gate + Core 0 -> Core 1 routing.
+            let c0_enabled = (self.cores[0].attr & attr::ENABLE_UNMUTE) == attr::ENABLE_UNMUTE;
+            if c0_enabled {
+                let c0_mvl = Self::eval_master_volume_chunk(
+                    self.mvol_l,
+                    &mut self.mvolx_l,
+                    base_tick,
+                    n,
+                    &mut mv_l,
+                );
+                let c0_mvr = Self::eval_master_volume_chunk(
+                    self.mvol_r,
+                    &mut self.mvolx_r,
+                    base_tick,
+                    n,
+                    &mut mv_r,
+                );
+                if let Some(mvl) = c0_mvl {
+                    for s in &mut core0_l[..n] {
+                        *s = ((*s).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) * mvl) >> 15;
+                    }
+                } else {
+                    for (s, &mvl) in core0_l[..n].iter_mut().zip(&mv_l[..n]) {
+                        *s = ((*s).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) * mvl) >> 15;
+                    }
+                }
+                if let Some(mvr) = c0_mvr {
+                    for s in &mut core0_r[..n] {
+                        *s = ((*s).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) * mvr) >> 15;
+                    }
+                } else {
+                    for (s, &mvr) in core0_r[..n].iter_mut().zip(&mv_r[..n]) {
+                        *s = ((*s).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) * mvr) >> 15;
+                    }
+                }
+
+                let c1_mmix = self.cores[1].mmix;
+                if (c1_mmix & mmix::MSNDL) != 0 {
+                    let avol_l = i32::from(self.c1_avol_l as i16);
+                    for (dst, &src) in core1_l[..n].iter_mut().zip(&core0_l[..n]) {
+                        *dst += (src * avol_l) >> 15;
+                    }
+                }
+                if (c1_mmix & mmix::MSNDR) != 0 {
+                    let avol_r = i32::from(self.c1_avol_r as i16);
+                    for (dst, &src) in core1_r[..n].iter_mut().zip(&core0_r[..n]) {
+                        *dst += (src * avol_r) >> 15;
+                    }
+                }
+            } else {
+                Self::advance_master_volume_only(
+                    self.mvol_l,
+                    &mut self.mvolx_l,
+                    base_tick,
+                    n as u64,
+                );
+                Self::advance_master_volume_only(
+                    self.mvol_r,
+                    &mut self.mvolx_r,
+                    base_tick,
+                    n as u64,
+                );
+            }
+
+            // 3. Core 1 master volume + ATTR enable/unmute gate + bulk ring output.
+            let c1_enabled = (self.cores[1].attr & attr::ENABLE_UNMUTE) == attr::ENABLE_UNMUTE;
+            if c1_enabled {
+                let c1_mvl = Self::eval_master_volume_chunk(
+                    self.c1_mvol_l,
+                    &mut self.c1_mvolx_l,
+                    base_tick,
+                    n,
+                    &mut mv_l,
+                );
+                let c1_mvr = Self::eval_master_volume_chunk(
+                    self.c1_mvol_r,
+                    &mut self.c1_mvolx_r,
+                    base_tick,
+                    n,
+                    &mut mv_r,
+                );
+                if let Some(mvl) = c1_mvl {
+                    for s in &mut core1_l[..n] {
+                        *s = ((*s).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) * mvl) >> 15;
+                    }
+                } else {
+                    for (s, &mvl) in core1_l[..n].iter_mut().zip(&mv_l[..n]) {
+                        *s = ((*s).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) * mvl) >> 15;
+                    }
+                }
+                if let Some(mvr) = c1_mvr {
+                    for s in &mut core1_r[..n] {
+                        *s = ((*s).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) * mvr) >> 15;
+                    }
+                } else {
+                    for (s, &mvr) in core1_r[..n].iter_mut().zip(&mv_r[..n]) {
+                        *s = ((*s).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) * mvr) >> 15;
+                    }
+                }
+                self.push_stereo_chunk(&core1_l[..n], &core1_r[..n]);
+            } else {
+                Self::advance_master_volume_only(
+                    self.c1_mvol_l,
+                    &mut self.c1_mvolx_l,
+                    base_tick,
+                    n as u64,
+                );
+                Self::advance_master_volume_only(
+                    self.c1_mvol_r,
+                    &mut self.c1_mvolx_r,
+                    base_tick,
+                    n as u64,
+                );
+                self.push_zero_samples(n as u64);
+            }
+
+            self.samples_done += n as u64;
+            count -= n as u64;
+        }
     }
 
     /// Reads one 16-bit SPU2 register at `offset` from [`BASE`].
@@ -1676,8 +2365,8 @@ impl Timed for Spu2 {
             return;
         }
         let target_samples = self.sample_domain().own_at(to);
-        while self.samples_done < target_samples {
-            self.step_sample();
+        if target_samples > self.samples_done {
+            self.step_samples(target_samples - self.samples_done);
         }
         self.at = to;
     }
@@ -2332,6 +3021,202 @@ mod tests {
             target.catch_up(t);
             let mut words = [0u32; 2];
             let _ = target.core_dma(0).transfer_words(Direction::ToPeer, &mut words, t);
+        }
+    }
+
+    #[test]
+    fn step_samples_matches_scalar_across_voices_adma_sweeps_and_irqa() {
+        let mut base = Spu2::new();
+
+        // Populate several distinct BRR blocks in sound RAM:
+        // Block A at hw 0x1000 (byte 0x2000): loop start + repeat, filter 1, shift 2.
+        let blk_a = 0x1000usize * 2;
+        base.ram[blk_a] = (1 << 4) | 2;
+        base.ram[blk_a + 1] = 0x06; // LOOP_START | LOOP_REPEAT
+        for i in 0..14 {
+            base.ram[blk_a + 2 + i] = ((i as u8).wrapping_mul(37)).wrapping_add(0x23);
+        }
+
+        // Block B at hw 0x1008 (byte 0x2010): normal block -> Block C at 0x1010: one-shot end.
+        let blk_b = 0x1008usize * 2;
+        base.ram[blk_b] = (2 << 4) | 3;
+        base.ram[blk_b + 1] = 0x00;
+        for i in 0..14 {
+            base.ram[blk_b + 2 + i] = ((i as u8).wrapping_mul(53)).wrapping_add(0x71);
+        }
+        let blk_c = 0x1010usize * 2;
+        base.ram[blk_c] = 1;
+        base.ram[blk_c + 1] = 0x01; // END (one-shot)
+        for i in 0..14 {
+            base.ram[blk_c + 2 + i] = ((i as u8).wrapping_mul(19)).wrapping_add(0x45);
+        }
+
+        // Core 0 setup: enabled + unmuted, non-unity MVOL/BVOL, VMIX routing mix.
+        base.cores[0].attr = attr::ENABLE_UNMUTE;
+        base.cores[0].mmix = mmix::SINL | mmix::SINR | mmix::MINL | mmix::MINR;
+        base.cores[0].vmixl = 0b0000_0111; // v0, v1, v2 -> L; v3 -> right-only; v4 -> muted
+        base.cores[0].vmixr = 0b0000_1101; // v0, v2, v3 -> R; v1 -> left-only
+        base.mvol_l = 0x3800;
+        base.mvol_r = 0x3400;
+        base.bvol_l = 0x6000;
+        base.bvol_r = 0x5800;
+
+        // Core 0 v0: looping voice in infinite Sustain hold (fast constant-env path), fractional pitch.
+        base.cores[0].voice_regs[0] = [0x3FFF, 0x3000, 0x1333, 0x000F, 0x1FC0, 0x6000, 0, 0];
+        base.cores[0].voice_addrs[0] = [0x1000, 0x1000, 0x1000];
+        base.cores[0].voices[0].phase = AdsrPhase::Sustain;
+        base.cores[0].voices[0].env = 0x6000;
+
+        // Core 0 v1: one-shot voice (block B -> block C) hitting ENDX + Off, left-only.
+        base.cores[0].voice_regs[1] = [0x3200, 0x2000, 0x1800, 0x000F, 0x1FC0, 0x7000, 0, 0];
+        base.cores[0].voice_addrs[1] = [0x1008, 0x1008, 0x1008];
+        base.cores[0].voices[1].phase = AdsrPhase::Attack;
+        base.cores[0].voices[1].env = 0x1000;
+
+        // Core 0 v2: voice with env_wait > 0 and Release -> Off mid-chunk.
+        base.cores[0].voice_regs[2] = [0x2800, 0x2800, 0x0C00, 0x000F, 0x0005, 0x0400, 0, 0];
+        base.cores[0].voice_addrs[2] = [0x1000, 0x1000, 0x1000];
+        base.cores[0].voices[2].phase = AdsrPhase::Release;
+        base.cores[0].voices[2].env = 0x0400;
+        base.cores[0].voices[2].env_wait = 12;
+
+        // Core 0 v3: sweeping VOLL/VOLR (exponential decreasing + linear increasing), right-only.
+        base.cores[0].voice_regs[3] =
+            [0xE018, 0x8010, 0x1000, 0x000F, 0x1FC0, 0x5000, 0x7000, 0x1000];
+        base.cores[0].voice_addrs[3] = [0x1000, 0x1000, 0x1000];
+        base.cores[0].voices[3].phase = AdsrPhase::Sustain;
+        base.cores[0].voices[3].env = 0x5000;
+
+        // Core 0 v4: active voice muted in both VMIXL/VMIXR (exercises (false, false) pitch fast path).
+        base.cores[0].voice_regs[4] = [0x3FFF, 0x3FFF, 0x1111, 0x000F, 0x1FC0, 0x7FFF, 0, 0];
+        base.cores[0].voice_addrs[4] = [0x1000, 0x1000, 0x1000];
+        base.cores[0].voices[4].phase = AdsrPhase::Sustain;
+        base.cores[0].voices[4].env = 0x7FFF;
+        base.cores[0].active_voices = 0b0001_1111;
+
+        // Core 1 setup: enabled + unmuted, Core 0 -> Core 1 AVOL routing, AutoDMA across buffer flip,
+        // plus sweeping C1_MVOL_L and IRQA inside Core 1 MEMIN buffer 1.
+        base.cores[1].attr = attr::ENABLE_UNMUTE;
+        base.cores[1].mmix =
+            mmix::SINL | mmix::SINR | mmix::MINL | mmix::MINR | mmix::MSNDL | mmix::MSNDR;
+        base.cores[1].vmixl = 0b0011;
+        base.cores[1].vmixr = 0b0011;
+        base.c1_avol_l = 0x5000;
+        base.c1_avol_r = 0x6000;
+        base.c1_bvol_l = 0x7000;
+        base.c1_bvol_r = 0x6800;
+        base.c1_mvol_l = 0x8014; // Linear increasing sweep
+        base.c1_mvolx_l = 0x2000;
+        base.c1_mvol_r = 0x3C00; // Direct
+
+        // Core 1 v0: active looping voice with zero pitch (exercises pitch_step == 0).
+        base.cores[1].voice_regs[0] = [0x2400, 0x2600, 0x0000, 0x000F, 0x1FC0, 0x4000, 0, 0];
+        base.cores[1].voice_addrs[0] = [0x1000, 0x1000, 0x1000];
+        base.cores[1].voices[0].phase = AdsrPhase::Sustain;
+        base.cores[1].voices[0].env = 0x4000;
+        base.cores[1].active_voices = 0b0001;
+
+        // Populate AutoDMA buffers on Core 0 (partial buffer 0) and Core 1 (full buf 0 + partial buf 1).
+        base.cores[0].adma_ctrl = adma_ctrl::CORE0_WRITE;
+        base.cores[0].adma_read_buf = 0;
+        base.cores[0].adma_read_pos = 244;
+        base.cores[0].adma_buf_ready = [true, false];
+        base.cores[0].adma_buf_samples = [250, 0];
+
+        base.cores[1].adma_ctrl = adma_ctrl::CORE1_WRITE;
+        base.cores[1].adma_read_buf = 0;
+        base.cores[1].adma_read_pos = 240;
+        base.cores[1].adma_buf_ready = [true, true];
+        base.cores[1].adma_buf_samples = [256, 20];
+        base.cores[1].irqa = memin::CORE1_LEFT_1 + 7; // Hit during buffer 1 read
+
+        for core_idx in 0..CORES {
+            for buf in 0..2 {
+                let (lb, rb) = memin::bases(core_idx, buf);
+                for s in 0..ADMA_BLOCK_SAMPLES {
+                    let lv =
+                        ((s as i32 * 97 + core_idx as i32 * 1000 - 12000) as i16).to_le_bytes();
+                    let rv = ((s as i32 * -83 + buf as i32 * 500 + 8000) as i16).to_le_bytes();
+                    let l_off = ((lb as usize) + s) * 2;
+                    let r_off = ((rb as usize) + s) * 2;
+                    base.ram[l_off..l_off + 2].copy_from_slice(&lv);
+                    base.ram[r_off..r_off + 2].copy_from_slice(&rv);
+                }
+            }
+        }
+
+        // Start sample_ring near wraparound to test ring boundary wrapping & overflow.
+        base.sample_head = (SAMPLE_RING_CAPACITY - 16) as u16;
+        base.sample_len = 10;
+        for i in 0..10 {
+            base.sample_ring[(usize::from(base.sample_head) + i) % SAMPLE_RING_CAPACITY] =
+                (i as i16) * 111;
+        }
+
+        let mut chunked = base.clone();
+        let mut scalar = base;
+
+        for &batch in &[1u64, 17, 64, 130, 500] {
+            chunked.step_samples(batch);
+            for _ in 0..batch {
+                scalar.step_sample_scalar();
+            }
+            assert_eq!(chunked, scalar, "mismatch after batch={batch}");
+        }
+
+        // Verify IRQA fired from MEMIN buffer 1 and ENDX latched for one-shot v1.
+        assert_ne!(chunked.irq_lines & (1 << (IopIrq::Spu2 as u32)), 0);
+        assert_ne!(chunked.cores[0].endx & (1 << 1), 0);
+
+        // Verify bulk drain_samples across wraparound matches element-by-element.
+        let mut out_c = [0i16; 1024];
+        let mut out_s = [0i16; 1024];
+        let nc = chunked.drain_samples(&mut out_c);
+        let ns = scalar.drain_samples(&mut out_s);
+        assert_eq!(nc, ns);
+        assert_eq!(&out_c[..nc], &out_s[..ns]);
+        assert_eq!(chunked, scalar);
+
+        // Also verify muted ATTR paths (Core 0 muted, then Core 1 muted) match scalar bit-for-bit.
+        chunked.cores[0].attr = 0;
+        scalar.cores[0].attr = 0;
+        chunked.mvol_l = 0xA010; // Sweeping while muted
+        scalar.mvol_l = 0xA010;
+        chunked.step_samples(75);
+        for _ in 0..75 {
+            scalar.step_sample_scalar();
+        }
+        assert_eq!(chunked, scalar, "mismatch with Core 0 muted");
+
+        chunked.cores[1].attr = 0;
+        scalar.cores[1].attr = 0;
+        chunked.step_samples(80);
+        for _ in 0..80 {
+            scalar.step_sample_scalar();
+        }
+        assert_eq!(chunked, scalar, "mismatch with Core 1 muted");
+    }
+
+    #[test]
+    fn step_samples_silent_fast_path_matches_scalar_including_sweeps_and_ring_wrap() {
+        let mut base = Spu2::new();
+        base.mvol_l = 0xA012; // Sweeping master volume
+        base.mvolx_l = 0x6000;
+        base.c1_mvol_r = 0x8010;
+        base.c1_mvolx_r = 0x1000;
+        base.sample_head = (SAMPLE_RING_CAPACITY - 6) as u16;
+        base.sample_len = 20;
+        base.sample_ring.fill(0x1234);
+
+        let mut chunked = base.clone();
+        let mut scalar = base;
+
+        for &batch in &[15u64, 200, 2500] {
+            chunked.step_samples(batch);
+            for _ in 0..batch {
+                scalar.step_sample_scalar();
+            }
+            assert_eq!(chunked, scalar, "silent fast-path mismatch after batch={batch}");
         }
     }
 }
