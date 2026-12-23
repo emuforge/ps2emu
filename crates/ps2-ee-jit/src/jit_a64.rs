@@ -25,6 +25,7 @@ use ps2_types::sched::Timed;
 
 use crate::JitStats;
 use crate::a64::{Asm, Cond, Label, Reg, Shift, VReg, VecSize, encode_b_rel26};
+use crate::scratchpad::{self, IoOrScratchpad};
 
 /// Size of EE Main RAM in bytes (32 MiB).
 const RAM_LEN: usize = 32 * 1024 * 1024;
@@ -90,7 +91,6 @@ const ALLOC_REGS: [Reg; MAX_ALLOC_SLOTS] = [Reg::X25, Reg::X26, Reg::X27, Reg::X
 const FAST_KUSEG_RAM: u8 = 0x01;
 const FAST_UNCACHED_RAM: u8 = 0x02;
 const FAST_KSEG_RAM: u8 = 0x04;
-const FAST_SCRATCHPAD: u8 = 0x08;
 
 /// Tagged direct-mapped block dispatch entry (`16` bytes, indexed by `(pc >> 2) & DISPATCH_MASK`).
 #[repr(C)]
@@ -1243,20 +1243,7 @@ impl EeJit {
                 continue;
             }
 
-            let scratchpad_ptr = if let Some(sp) = bus.fast_scratchpad_mut() {
-                if sp.len() >= SCRATCHPAD_LEN as usize {
-                    sp.as_mut_ptr()
-                } else {
-                    core::ptr::null_mut()
-                }
-            } else {
-                let sp = bus.scratchpad(ee.at);
-                if sp.len() >= SCRATCHPAD_LEN as usize {
-                    sp.as_mut_ptr()
-                } else {
-                    core::ptr::null_mut()
-                }
-            };
+            let scratchpad_ptr = scratchpad::direct_ptr(bus);
             let (
                 vu0_vf_ptr,
                 vu0_acc_ptr,
@@ -1300,9 +1287,6 @@ impl EeJit {
             let mut fast_flags = self.cached_fast_flags;
             if is_kernel {
                 fast_flags |= FAST_KSEG_RAM;
-            }
-            if scratchpad_ptr.is_null() {
-                fast_flags &= !FAST_SCRATCHPAD;
             }
 
             {
@@ -4416,7 +4400,7 @@ fn emit_cold_addr_dispatch(
     a.cmp_reg32(SCR2, SCR3);
     a.b_cond(Cond::Cs, lbl_slow);
     a.ldrb_imm(SCR1, REG_CTX, OFF_FAST_RAM_FLAGS);
-    a.tbz(SCR1, 3, lbl_slow);
+    a.tbz(SCR1, 3, lbl_slow); // the TLB maps the scratchpad
     a.mov_reg32(SCR0, SCR2);
     a.b(lbl_spr);
 }
@@ -5027,9 +5011,11 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
     a.bind(stub.label);
     emit_cold_addr_dispatch(a, stub.lbl_ram, lbl_spr, lbl_io, stub.lbl_slow);
 
-    // Scratchpad access (`W0 = spr_off` in `0..16 KiB`).
+    // Scratchpad access (`W0 = spr_off` in `0..16 KiB`). The pointer is null while
+    // DMA uses the scratchpad.
     a.bind(lbl_spr);
     a.ldr64_imm(SCR5, REG_CTX, OFF_SCRATCHPAD_PTR);
+    a.cbz64(SCR5, lbl_io);
     if stub.is_store {
         emit_write_to_base(a, stub.opc, stub.rt, stub.cycles_before, SCR5, ra);
     } else {
@@ -5716,6 +5702,7 @@ unsafe extern "C" fn jit_lqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
     // SAFETY: `ctx.bus_ptr` points to `B` for `run_slice`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
     bus.lqc2(ft as u8, ctx.tmp_qword, now);
+    ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
 }
 
 unsafe extern "C" fn jit_sqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32, now: u64) {
@@ -5890,6 +5877,7 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
     let rt = ((opc_and_rt >> 8) & 0x1F) as usize;
 
     if matches!(opc, op::LW | op::LWU)
+        && phys >= SCRATCHPAD_LEN
         && let Some((v, next_tick)) = bus.fast_read32_io(phys, now)
     {
         if rt != 0 {
@@ -5923,38 +5911,39 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
     }
 
     let before = bus.jit_signal_state();
+    let mut mem = IoOrScratchpad(bus);
     let mut loaded_u32: Option<u32> = None;
     let cost = match opc {
         op::LB => {
-            let (v, c) = bus.read8(phys, now);
+            let (v, c) = mem.read8(phys, now);
             if rt != 0 {
                 gprs[rt].lo = i64::from(v as i8) as u64;
             }
             c
         }
         op::LBU => {
-            let (v, c) = bus.read8(phys, now);
+            let (v, c) = mem.read8(phys, now);
             if rt != 0 {
                 gprs[rt].lo = u64::from(v);
             }
             c
         }
         op::LH => {
-            let (v, c) = bus.read16(phys, now);
+            let (v, c) = mem.read16(phys, now);
             if rt != 0 {
                 gprs[rt].lo = i64::from(v as i16) as u64;
             }
             c
         }
         op::LHU => {
-            let (v, c) = bus.read16(phys, now);
+            let (v, c) = mem.read16(phys, now);
             if rt != 0 {
                 gprs[rt].lo = u64::from(v);
             }
             c
         }
         op::LW => {
-            let (v, c) = bus.read32(phys, now);
+            let (v, c) = mem.read32(phys, now);
             loaded_u32 = Some(v);
             if rt != 0 {
                 gprs[rt].lo = i64::from(v as i32) as u64;
@@ -5962,7 +5951,7 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
             c
         }
         op::LWU => {
-            let (v, c) = bus.read32(phys, now);
+            let (v, c) = mem.read32(phys, now);
             loaded_u32 = Some(v);
             if rt != 0 {
                 gprs[rt].lo = u64::from(v);
@@ -5970,34 +5959,35 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
             c
         }
         op::LD => {
-            let (v, c) = bus.read64(phys, now);
+            let (v, c) = mem.read64(phys, now);
             if rt != 0 {
                 gprs[rt].lo = v;
             }
             c
         }
         op::LQ => {
-            let (v, c) = bus.read128(phys, now);
+            let (v, c) = mem.read128(phys, now);
             if rt != 0 {
                 gprs[rt] = Reg128::from_u128(v);
             }
             c
         }
         op::LWC1 => {
-            let (v, c) = bus.read32(phys, now);
+            let (v, c) = mem.read32(phys, now);
             // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`).
             let fpr = unsafe { core::slice::from_raw_parts_mut(ctx.fpu_f_ptr, 32) };
             fpr[rt] = v;
             c
         }
         op::LQC2 => {
-            let (v, c) = bus.read128(phys, now);
+            let (v, c) = mem.read128(phys, now);
             let words = [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32];
-            bus.lqc2(rt as u8, words, now);
+            mem.0.lqc2(rt as u8, words, now);
             c
         }
         _ => 0,
     };
+    ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
     if after != before || bus.has_dirty_ram_pages() {
         ctx.poll_streak = 0;
@@ -6055,27 +6045,29 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     ctx.poll_streak = 0;
 
     let before = bus.jit_signal_state();
+    let mut mem = IoOrScratchpad(bus);
     let cost = match opc {
-        op::SB => bus.write8(phys, gprs[rt].lo_u64() as u8, now),
-        op::SH => bus.write16(phys, gprs[rt].lo_u64() as u16, now),
-        op::SW => bus.write32(phys, gprs[rt].lo_u64() as u32, now),
-        op::SD => bus.write64(phys, gprs[rt].lo_u64(), now),
-        op::SQ => bus.write128(phys, gprs[rt].as_u128(), now),
+        op::SB => mem.write8(phys, gprs[rt].lo_u64() as u8, now),
+        op::SH => mem.write16(phys, gprs[rt].lo_u64() as u16, now),
+        op::SW => mem.write32(phys, gprs[rt].lo_u64() as u32, now),
+        op::SD => mem.write64(phys, gprs[rt].lo_u64(), now),
+        op::SQ => mem.write128(phys, gprs[rt].as_u128(), now),
         op::SWC1 => {
             // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`).
             let fpr = unsafe { core::slice::from_raw_parts(ctx.fpu_f_ptr, 32) };
-            bus.write32(phys, fpr[rt], now)
+            mem.write32(phys, fpr[rt], now)
         }
         op::SQC2 => {
-            let words = bus.sqc2(rt as u8, now);
+            let words = mem.0.sqc2(rt as u8, now);
             let val = u128::from(words[0])
                 | (u128::from(words[1]) << 32)
                 | (u128::from(words[2]) << 64)
                 | (u128::from(words[3]) << 96);
-            bus.write128(phys, val, now)
+            mem.write128(phys, val, now)
         }
         _ => 0,
     };
+    ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
     u32::from(after != before || cost != 0 || bus.has_dirty_ram_pages())
 }

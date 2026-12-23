@@ -9,6 +9,10 @@ repository.workspace = true
 homepage.workspace = true
 publish.workspace = true
 
+[features]
+# Test switch: every compiled block returns to Rust. Never in a published or measured build.
+leave-every-block = []
+
 [lints]
 workspace = true
 

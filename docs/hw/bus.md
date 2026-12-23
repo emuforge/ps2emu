@@ -25,8 +25,10 @@ the GIF at 3000h; VIF0 at 3800h and VIF1 at 3C00h; the GIF's FIFO at 6000h; the 
 ours: to where the next one starts.
 
 The scratchpad (16 KB) has no physical address; the EE reaches it through `EeBus::scratchpad`, and the DMAC
-reaches it through bit 31 of `MADR`, `TADR`, `ASR0`, `ASR1` or through `SPR_FROM`/`SPR_TO`'s `SADR`. Main RAM
-and scratchpad accesses catch up the DMAC first only while a DMA channel is active; ROM reads never catch up.
+reaches it through bit 31 of `MADR`, `TADR`, `ASR0`, `ASR1` or through `SPR_FROM`/`SPR_TO`'s `SADR`. A main
+RAM access catches up the DMAC first only while a DMA channel can run, and a scratchpad access only while a
+channel that uses the scratchpad can; ROM reads never catch up. Compiled code reads and writes main RAM without
+a catch-up, and the scratchpad too unless such a channel can run.
 `KPUTCHAR` (1000F180h) writes into a fixed 4 KB buffer without allocating.
 
 ## The DMAC

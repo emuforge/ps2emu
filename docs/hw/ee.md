@@ -32,6 +32,9 @@ reaches memory and devices only through `EeBus` ([the bus](bus.md)). Scratchpad 
   interrupt. With `ERL` set, in a delay slot, and for every other COP0 write, the TLB instructions and all of
   these on AArch64, the interpreter runs the instruction. On x86-64 a COP2 instruction that moves the machine's
   deadline also moves the running block's limit; on AArch64 it is seen at the next return to Rust.
+- **Scratchpad DMA and the recompiler:** entering compiled code does not catch up the DMAC, so the machine's
+  state does not depend on how often that happens. While DMA uses the scratchpad, a compiled access to it goes
+  through a helper that catches up the DMAC at that access's cycle, as the interpreter does.
 - **Caches:** models the visible behaviour of the 16 KB 2-way instruction cache (128 lines, 64-byte ways,
   7-bit index in virtual bits 12..6, physical tag bits 31..12) and 8 KB 2-way write-back data cache (64 lines,
   64-byte ways, 6-bit index in virtual bits 11..6, physical tag bits 31..12, dirty write-back and way locking)
