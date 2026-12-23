@@ -24,7 +24,9 @@ use ps2_types::map::SCRATCHPAD_LEN;
 use ps2_types::sched::Timed;
 
 use crate::JitStats;
-use crate::a64::{Asm, Cond, Label, Reg, Shift, VReg, VecSize, encode_b_rel26};
+use crate::a64::{
+    Asm, Cond, Label, Reg, Shift, VReg, VecSize, encode_b_rel26, encode_logical_imm32,
+};
 use crate::last_store::LastStore;
 use crate::scratchpad::{self, IoOrScratchpad};
 
@@ -776,6 +778,7 @@ struct SlowStub {
 
 /// Deferred cold memory translation stub (KSEG0/KSEG1/uncached/scratchpad/MMIO).
 struct ColdMemStub {
+    align_mask: u32,
     label: Label,
     lbl_ram: Label,
     lbl_done: Label,
@@ -793,7 +796,8 @@ struct ColdMemStub {
 /// Block-local invariant flags so repeated guards inside a block are emitted once.
 #[derive(Default)]
 struct BlockGuards {
-    kuseg_ram_checked: bool,
+    /// Whether user addresses below [`RAM_LEN`] are RAM. A change drops all blocks.
+    kuseg_ram: bool,
     cu1_checked: bool,
     cu2_checked: bool,
     cop0_checked: bool,
@@ -994,12 +998,12 @@ impl EeJit {
         }
         let new_flags = cop0.fast_ram_flags();
         if self.cached_tlb_ctx != u64::MAX {
-            let kuseg_lost =
-                (self.cached_fast_flags & FAST_KUSEG_RAM) != 0 && (new_flags & FAST_KUSEG_RAM) == 0;
+            // Blocks have it built in whether user addresses are RAM.
+            let kuseg_changed = ((self.cached_fast_flags ^ new_flags) & FAST_KUSEG_RAM) != 0;
             let uncached_lost = self.has_uncached_blocks
                 && (self.cached_fast_flags & FAST_UNCACHED_RAM) != 0
                 && (new_flags & FAST_UNCACHED_RAM) == 0;
-            if self.has_nonlinear_blocks || kuseg_lost || uncached_lost {
+            if self.has_nonlinear_blocks || kuseg_changed || uncached_lost {
                 self.invalidate_all();
             }
         }
@@ -1592,7 +1596,10 @@ impl EeJit {
         };
 
         let mut ra = EeRegAlloc::analyze(&words[..count], ends_with_branch, is_self_loop_candidate);
-        let mut guards = BlockGuards::default();
+        let mut guards = BlockGuards {
+            kuseg_ram: (self.cached_fast_flags & FAST_KUSEG_RAM) != 0,
+            ..BlockGuards::default()
+        };
         let mut slow_stubs: Vec<SlowStub> = Vec::new();
         let mut cold_mem_stubs: Vec<ColdMemStub> = Vec::new();
         let mut pending_links: Vec<PendingLink> = Vec::new();
@@ -4312,8 +4319,40 @@ fn emit_cop2_neon(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
 // Fastmem Loads, Stores, 2-Level SMC & Cold Address Dispatch
 // =============================================================================
 
+/// Goes to `lbl_cold` unless the address in `W0` is aligned and in main RAM, and leaves the
+/// physical address in `W0`. Kernel code (`cur_pc` in `kseg0`, which only runs in kernel
+/// mode) reaches RAM through `kseg0` as well as through user addresses.
+fn emit_ram_address(a: &mut Asm, cur_pc: u32, align_mask: u32, kuseg_ram: bool, lbl_cold: Label) {
+    const OUTSIDE: u32 = !(RAM_LEN as u32 - 1);
+    const KSEG0: u32 = 0x8000_0000;
+    const {
+        assert!(encode_logical_imm32(!KSEG0).is_some());
+        assert!(encode_logical_imm32(OUTSIDE).is_some());
+        assert!(encode_logical_imm32(OUTSIDE | 1).is_some());
+        assert!(encode_logical_imm32(OUTSIDE | 3).is_some());
+        assert!(encode_logical_imm32(OUTSIDE | 7).is_some());
+    }
+    let outside = OUTSIDE | align_mask;
+    let encoded = if cur_pc >= KSEG0 {
+        if !kuseg_ram {
+            a.tbz(SCR0, 31, lbl_cold);
+        }
+        a.try_and_imm32(SCR1, SCR0, !KSEG0) && a.try_tst_imm32(SCR1, outside)
+    } else if kuseg_ram {
+        a.try_tst_imm32(SCR0, outside)
+    } else {
+        a.b(lbl_cold);
+        return;
+    };
+    debug_assert!(encoded);
+    a.b_cond(Cond::Ne, lbl_cold);
+    if cur_pc >= KSEG0 {
+        a.mov_reg32(SCR0, SCR1);
+    }
+}
+
 /// Emits cold-path address translation for `W0 = vaddr` (already verified aligned
-/// and `>= RAM_LEN`), jumping to `lbl_ram` (`W0 = phys_off` in `0..32 MiB`),
+/// and not in the part of RAM that [`emit_ram_address`] takes), jumping to `lbl_ram` (`W0 = phys_off` in `0..32 MiB`),
 /// `lbl_spr` (`W0 = spr_off` in `0..16 KiB`), `lbl_io` (`W0 = phys_io` in
 /// `0x1000_0000..0x1200_2000`), or `lbl_slow`.
 fn emit_cold_addr_dispatch(
@@ -4801,18 +4840,7 @@ fn emit_load(
         op::LD => 7u32,
         _ => 0u32,
     };
-    if align_mask != 0 {
-        let _ = a.try_tst_imm32(SCR0, align_mask);
-        a.b_cond(Cond::Ne, lbl_slow);
-    }
-
-    a.mov_imm32(SCR1, RAM_LEN as u32);
-    a.cmp_reg32(SCR0, SCR1);
-    a.b_cond(Cond::Cs, lbl_cold);
-    if !guards.kuseg_ram_checked {
-        a.ldrb_imm(SCR1, REG_CTX, OFF_FAST_RAM_FLAGS);
-        a.tbz(SCR1, 0, lbl_slow); // FAST_KUSEG_RAM = 0x01 = bit 0
-    }
+    emit_ram_address(a, cur_pc, align_mask, guards.kuseg_ram, lbl_cold);
 
     a.bind(lbl_ram);
     emit_read_from_base(a, opc, rt, cycles_before, REG_RAM, ra);
@@ -4821,6 +4849,7 @@ fn emit_load(
         ra.mark_written(rt);
     }
     cold_mem_stubs.push(ColdMemStub {
+        align_mask,
         label: lbl_cold,
         lbl_ram,
         lbl_done,
@@ -4904,7 +4933,14 @@ fn emit_store(
         stall_limit_exit: false,
         dirty_mask: 0,
     });
+    let align_mask = match opc {
+        op::SH => 1u32,
+        op::SW | op::SWC1 => 3u32,
+        op::SD => 7u32,
+        _ => 0u32,
+    };
     cold_mem_stubs.push(ColdMemStub {
+        align_mask,
         label: lbl_cold,
         lbl_ram,
         lbl_done,
@@ -4934,24 +4970,7 @@ fn emit_store(
         let _ = a.try_and_imm32(SCR0, SCR0, !0xFu32);
     }
 
-    let align_mask = match opc {
-        op::SH => 1u32,
-        op::SW | op::SWC1 => 3u32,
-        op::SD => 7u32,
-        _ => 0u32,
-    };
-    if align_mask != 0 {
-        let _ = a.try_tst_imm32(SCR0, align_mask);
-        a.b_cond(Cond::Ne, lbl_slow);
-    }
-
-    a.mov_imm32(SCR1, RAM_LEN as u32);
-    a.cmp_reg32(SCR0, SCR1);
-    a.b_cond(Cond::Cs, lbl_cold);
-    if !guards.kuseg_ram_checked {
-        a.ldrb_imm(SCR1, REG_CTX, OFF_FAST_RAM_FLAGS);
-        a.tbz(SCR1, 0, lbl_slow);
-    }
+    emit_ram_address(a, cur_pc, align_mask, guards.kuseg_ram, lbl_cold);
 
     a.bind(lbl_ram);
     // L1 4 KiB page SMC check: page = phys >> 12; word = page >> 6; bit = page & 63.
@@ -5003,6 +5022,11 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
     );
     let lbl_io = if is_unaligned { stub.lbl_slow } else { a.new_label() };
     a.bind(stub.label);
+    if stub.align_mask != 0 {
+        let encoded = a.try_tst_imm32(SCR0, stub.align_mask);
+        debug_assert!(encoded);
+        a.b_cond(Cond::Ne, stub.lbl_slow);
+    }
     emit_cold_addr_dispatch(a, stub.lbl_ram, lbl_spr, lbl_io, stub.lbl_slow);
 
     // Scratchpad access (`W0 = spr_off` in `0..16 KiB`). The pointer is null while
