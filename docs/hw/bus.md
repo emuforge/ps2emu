@@ -74,8 +74,12 @@ many as PATH3's FIFO has room for. When `QWC` reaches 0 the DMAC calls `end`, se
 
 `INTC_STAT` at 1000F000h (writing 1 clears a bit) and `INTC_MASK` at 1000F010h (writing 1 flips a bit). Its 15
 lines are in `EeIrq` (ps2tek, "EE Interrupt Controller (INTC)"). It drives the EE's INT0 whenever
-`(INTC_STAT & INTC_MASK) != 0`. Sub-word writes keep untouched lanes at 0 so write-1-to-clear and
-write-1-to-toggle bits in other bytes are never disturbed.
+`(INTC_STAT & INTC_MASK) != 0`, with an 8 EE-cycle (4 bus-cycle) propagation latency on 0-to-1 edges of the
+combined line (`INT0_PROPAGATION_CYCLES`). This matches real hardware behavior observed through black-box
+firmware comparisons (`sceGsSyncV(0)` polling `INTC_STAT` bit 2 while an `AddIntcHandler(2)` VBlankStart
+handler is enabled: the tight poll observes bit 2 before the kernel's `INT0` dispatcher clears `INTC_STAT`
+and invokes user handlers). Sub-word writes keep untouched lanes at 0 so write-1-to-clear and write-1-to-toggle
+bits in other bytes are never disturbed.
 
 Four 16-bit timers, each with `COUNT` (+00h), `MODE` (+10h), `COMP` (+20h) and, on timers 0 and 1 only, `HOLD`
 (+30h). Each counts the bus clock (2 EE cycles), bus clock / 16 (32 EE cycles), bus clock / 256 (512 EE cycles),

@@ -625,14 +625,15 @@ impl Ipu {
     }
 
     /// Computes `IPU_TOP` (`10002030h`, ps2tek "IPU I/O Registers"): next 32 bits of the
-    /// bitstream, with bit 63 (`BUSY`) set when a command is executing or fewer than 32
-    /// bits are available.
+    /// bitstream (left-aligned with whatever bits are currently available), with bit 63
+    /// (`BUSY`) set when a command is executing or fewer than 32 bits are available.
     #[must_use]
     pub fn read_top(&self) -> u64 {
-        match self.peek_bits(32) {
-            Some(bits) if !self.is_busy() => u64::from(bits),
-            Some(bits) => u64::from(bits) | (1u64 << 63),
-            None => 1u64 << 63,
+        let (bits, avail) = self.peek_bits_left_aligned();
+        if !self.is_busy() && avail == 32 {
+            u64::from(bits)
+        } else {
+            u64::from(bits) | (1u64 << 63)
         }
     }
 
@@ -2622,5 +2623,31 @@ mod tests {
         assert!(!dst.idec_has_quant);
         assert!(!dst.waiting_for_input);
         assert_eq!(dst.bdec_coeffs, [0; 64]);
+    }
+
+    #[test]
+    fn ipu_top_exposes_left_aligned_partial_bits_when_fewer_than_32_remain() {
+        let mut ipu = Ipu::default();
+        // Push one quadword whose last 2 bytes are 0xAB, 0xCD (bits 112..128).
+        let mut bytes = [0u8; 16];
+        bytes[14] = 0xAB;
+        bytes[15] = 0xCD;
+        let mut q = [u128::from_le_bytes(bytes)];
+        assert_eq!(ipu.dma_to().transfer_qwords(Direction::ToPeer, &mut q, 0), 1);
+
+        // Advance to bp = 112 (16 bits left: 0xABCD).
+        assert!(ipu.advance_bits(112));
+        assert_eq!(ipu.available_bits(), 16);
+        assert_eq!(ipu.read64(reg::TOP, 0).0, (1u64 << 63) | 0xABCD_0000);
+
+        // Advance 9 more bits -> bp = 121 (7 bits left: low 7 bits of 0xCD = 0b100_1101 -> 0x9A00_0000).
+        assert!(ipu.advance_bits(9));
+        assert_eq!(ipu.available_bits(), 7);
+        assert_eq!(ipu.read64(reg::TOP, 0).0, (1u64 << 63) | 0x9A00_0000);
+
+        // Advance remaining 7 bits -> 0 bits left: BUSY set and data bits zero.
+        assert!(ipu.advance_bits(7));
+        assert_eq!(ipu.available_bits(), 0);
+        assert_eq!(ipu.read64(reg::TOP, 0).0, 1u64 << 63);
     }
 }

@@ -128,7 +128,7 @@ fn the_saved_layout_of_the_bus_is_pinned() {
     Bus::default().state_section(&mut io);
     let channel_shape = "4,4,4,4,4,4,4,1,1,1,8,1,1,1,1,";
     let expected = format!(
-        "EBUSv2{{8,seq(1,)seq(1,){}{}{}{}1,4,4,2,2,2,2,}}",
+        "EBUSv3{{8,seq(1,)seq(1,){}8,{}{}{}1,4,4,2,2,2,2,}}",
         "4,".repeat(3),
         "4,".repeat(8),
         channel_shape.repeat(10),
@@ -369,13 +369,55 @@ fn kputchar_drains_and_streams_more_than_cap_without_changing_savestate_layout()
     Bus::default().state_section(&mut io);
     let channel_shape = "4,4,4,4,4,4,4,1,1,1,8,1,1,1,1,";
     let expected_shape = format!(
-        "EBUSv2{{8,seq(1,)seq(1,){}{}{}{}1,4,4,2,2,2,2,}}",
+        "EBUSv3{{8,seq(1,)seq(1,){}8,{}{}{}1,4,4,2,2,2,2,}}",
         "4,".repeat(3),
         "4,".repeat(8),
         channel_shape.repeat(10),
         "4,".repeat(16),
     );
     assert_eq!(io.shape(), expected_shape);
+}
+
+#[test]
+fn ebus_v2_savestate_loads_with_immediate_int0_default() {
+    let mut source = Bus::new(0x33, false);
+    source.at = 500;
+    source.intc_stat = 1 << (EeIrq::VblankStart as u32);
+    source.intc_mask = 1 << (EeIrq::VblankStart as u32);
+    source.mch_ricm = 0x0021_0040;
+    source.mch_drd = 0x0000_08C0;
+    source.rdram_init = [0x08C0, 0x08C1];
+    source.rdram_devid = [0x0010, 0x0011];
+
+    let mut save_v2 = StateIo::save();
+    save_v2.section(SECTION, 2, |io, _| {
+        io.io(&mut source.at);
+        io.io(&mut source.ram);
+        io.io(&mut source.scratchpad);
+        io.io(&mut source.intc_stat);
+        io.io(&mut source.intc_mask);
+        io.io(&mut source.raised);
+        io.io(&mut source.dmac);
+        io.io(&mut source.channels);
+        io.io(&mut source.timers);
+        io.io(&mut source.pal);
+        io.io(&mut source.mch_ricm);
+        io.io(&mut source.mch_drd);
+        io.io(&mut source.rdram_init);
+        io.io(&mut source.rdram_devid);
+    });
+    assert_eq!(save_v2.failed(), None);
+
+    let mut loaded = Bus::new(0, true);
+    loaded.int0_assert_at = 9999;
+    let mut load_io = StateIo::load(save_v2.into_bytes());
+    loaded.state_section(&mut load_io);
+    assert_eq!(load_io.failed(), None);
+    assert_eq!(loaded.int0_assert_at, 0);
+    assert!(loaded.int0_asserted());
+    assert_eq!(loaded.mch_ricm, source.mch_ricm);
+    assert_eq!(loaded.rdram_devid, source.rdram_devid);
+    assert!(loaded == source);
 }
 
 // ---------------------------------------------------------------------------
@@ -411,15 +453,43 @@ fn intc_mask_toggles_on_write_one_and_drives_int0() {
     bus.raise_irq(EeIrq::Timer2, 0);
     assert!(!bus.int0_asserted());
 
-    // Toggle Timer2 mask on -> INT0 asserted; bits 15..31 masked off.
+    // Toggle Timer2 mask on -> bits 15..31 masked off; INT0 propagates after
+    // INT0_PROPAGATION_CYCLES (8 EE cycles = 4 bus cycles).
     bus.write32(0x1000_F010, 0xFFFF_0000 | (1 << (EeIrq::Timer2 as u32)), 0);
     assert_eq!(bus.read32(0x1000_F010, 0).0, 1 << (EeIrq::Timer2 as u32));
-    assert!(bus.int0_asserted());
-
-    // Toggle Timer2 mask off again -> INT0 deasserted.
-    bus.write32(0x1000_F010, 1 << (EeIrq::Timer2 as u32), 0);
-    assert_eq!(bus.read32(0x1000_F010, 0).0, 0);
     assert!(!bus.int0_asserted());
+    assert_eq!(bus.next_event(), intc::INT0_PROPAGATION_CYCLES);
+    bus.catch_up(intc::INT0_PROPAGATION_CYCLES - 1);
+    assert!(!bus.int0_asserted());
+    bus.catch_up(intc::INT0_PROPAGATION_CYCLES);
+    assert!(bus.int0_asserted());
+    assert_eq!(bus.next_event(), NEVER);
+
+    // Toggle Timer2 mask off again -> INT0 deasserted immediately.
+    bus.write32(0x1000_F010, 1 << (EeIrq::Timer2 as u32), intc::INT0_PROPAGATION_CYCLES);
+    assert_eq!(bus.read32(0x1000_F010, intc::INT0_PROPAGATION_CYCLES).0, 0);
+    assert!(!bus.int0_asserted());
+}
+
+#[test]
+fn int0_propagation_delay_matches_stepped_and_preserves_second_irq_deadline() {
+    let mut bus = Bus::new(0, false);
+    bus.write32(0x1000_0020, 10, 0);
+    bus.write32(0x1000_0010, timer::MODE_ZRET | timer::MODE_CUE | timer::MODE_CMPE, 0);
+    bus.write32(0x1000_F010, (1 << (EeIrq::Timer0 as u32)) | (1 << (EeIrq::VblankStart as u32)), 0);
+
+    // Lazy vs single-cycle stepping must agree across both the timer match at 20
+    // and the INT0 propagation edge at 28.
+    assert!(lazy_matches_stepped(&bus, 0, 40));
+
+    // A second unmasked IRQ arriving during the propagation window must not push
+    // the INT0 deadline back.
+    bus.catch_up(20);
+    assert_eq!(bus.next_event(), 20 + intc::INT0_PROPAGATION_CYCLES);
+    bus.raise_irq(EeIrq::VblankStart, 24);
+    assert_eq!(bus.next_event(), 20 + intc::INT0_PROPAGATION_CYCLES);
+    bus.catch_up(20 + intc::INT0_PROPAGATION_CYCLES);
+    assert!(bus.int0_asserted());
 }
 
 // ---------------------------------------------------------------------------
@@ -485,32 +555,37 @@ fn timer_compare_overflow_zret_and_edge_triggered_irq_work() {
     bus.catch_up(20);
     assert_eq!(bus.read32(0x1000_0000, 20).0, 0);
     assert_ne!(bus.read32(0x1000_0010, 20).0 & timer::MODE_EQUF, 0);
+    assert!(!bus.int0_asserted());
+    assert_eq!(bus.next_event(), 20 + intc::INT0_PROPAGATION_CYCLES);
+    bus.catch_up(20 + intc::INT0_PROPAGATION_CYCLES);
     assert!(bus.int0_asserted());
 
     // Acknowledge INTC_STAT WITHOUT clearing EQUF: a second match at cycle 40
     // MUST NOT raise another IRQ (edge-triggered on 0->1 of EQUF).
-    bus.write32(0x1000_F000, 1 << (EeIrq::Timer0 as u32), 20);
+    bus.write32(0x1000_F000, 1 << (EeIrq::Timer0 as u32), 28);
     assert!(!bus.int0_asserted());
     assert_eq!(bus.next_event(), NEVER);
     bus.catch_up(40);
     assert!(!bus.int0_asserted());
 
     // Clear EQUF via byte write to byte 1 of T0_MODE (preserving low config byte):
-    // next match at cycle 60 raises IRQ again.
+    // next match at cycle 60 raises IRQ again and asserts INT0 at cycle 68.
     bus.write8(0x1000_0011, (timer::MODE_EQUF >> 8) as u8 | (timer::MODE_CMPE >> 8) as u8, 40);
     assert_eq!(bus.read32(0x1000_0010, 40).0 & timer::MODE_EQUF, 0);
     assert_eq!(bus.next_event(), 60);
     bus.catch_up(60);
+    assert!(!bus.int0_asserted());
+    bus.catch_up(60 + intc::INT0_PROPAGATION_CYCLES);
     assert!(bus.int0_asserted());
 
     // Timer 1: overflow FFFFh -> 0000h sets OVFF and raises Timer1 IRQ.
-    bus.write32(0x1000_0800, 0xFFFE, 60);
-    bus.write32(0x1000_0810, timer::MODE_CUE | timer::MODE_OVFE, 60);
-    assert_eq!(bus.next_event(), 64);
-    bus.catch_up(64);
-    assert_eq!(bus.read32(0x1000_0800, 64).0, 0);
-    assert_ne!(bus.read32(0x1000_0810, 64).0 & timer::MODE_OVFF, 0);
-    assert_ne!(bus.read32(0x1000_F000, 64).0 & (1 << (EeIrq::Timer1 as u32)), 0);
+    bus.write32(0x1000_0800, 0xFFFE, 68);
+    bus.write32(0x1000_0810, timer::MODE_CUE | timer::MODE_OVFE, 68);
+    assert_eq!(bus.next_event(), 72);
+    bus.catch_up(72);
+    assert_eq!(bus.read32(0x1000_0800, 72).0, 0);
+    assert_ne!(bus.read32(0x1000_0810, 72).0 & timer::MODE_OVFF, 0);
+    assert_ne!(bus.read32(0x1000_F000, 72).0 & (1 << (EeIrq::Timer1 as u32)), 0);
 }
 
 #[test]

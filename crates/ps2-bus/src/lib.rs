@@ -55,7 +55,7 @@ use ps2_types::sched::Timed;
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"EBUS";
 /// The savestate section's version.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Size of the scratchpad in bytes: 16 KB (ps2tek, "Memory Map").
 pub const SCRATCHPAD_LEN: usize = map::SCRATCHPAD_LEN as usize;
@@ -237,6 +237,9 @@ pub struct Bus {
     pub intc_mask: u32,
     /// Lines raised since the controller last took them ([`Lines`]).
     pub raised: u32,
+    /// EE cycle at which a rising `(INTC_STAT & INTC_MASK)` edge reaches INT0
+    /// (`0` when no propagation delay is active).
+    pub int0_assert_at: Cycle,
     /// The DMAC's own registers.
     pub dmac: Dmac,
     /// The ten channels, by number ([`EeChannel`]).
@@ -282,6 +285,7 @@ impl Default for Bus {
             intc_stat: 0,
             intc_mask: 0,
             raised: 0,
+            int0_assert_at: 0,
             dmac: Dmac::default(),
             channels: [Channel::default(); 10],
             timers: [Timer::default(); 4],
@@ -310,6 +314,7 @@ state_struct!(
         intc_stat,
         intc_mask,
         raised,
+        int0_assert_at,
         dmac,
         channels,
         timers,
@@ -356,6 +361,7 @@ impl Bus {
         self.intc_stat = 0;
         self.intc_mask = 0;
         self.raised = 0;
+        self.int0_assert_at = 0;
         self.dmac = Dmac { enable: dmac::D_ENABLER_BOOT, ..Dmac::default() };
         self.channels = [Channel::default(); 10];
         self.timers = [Timer::default(); 4];
@@ -507,17 +513,31 @@ impl Bus {
         Some((t.count, next_tick))
     }
 
+    /// Updates the INT0 rising-edge propagation timestamp after any mutation
+    /// to `intc_stat`, `intc_mask`, or `raised`.
+    #[inline]
+    fn update_int0_edge(&mut self, was_raw: bool, now: Cycle) {
+        let is_raw = intc::raw_asserted(self.intc_stat, self.intc_mask, self.raised);
+        if !was_raw && is_raw {
+            self.int0_assert_at = now.saturating_add(intc::INT0_PROPAGATION_CYCLES);
+        } else if !is_raw {
+            self.int0_assert_at = 0;
+        }
+    }
+
     /// Synchronizes all four EE timers to `to` and absorbs any raised IRQs.
     pub fn sync_all_timers(&mut self, to: Cycle) {
+        let was_raw = intc::raw_asserted(self.intc_stat, self.intc_mask, self.raised);
         for i in 0..4 {
             self.advance_timer(i, to);
         }
         intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
+        self.update_int0_edge(was_raw, to);
     }
 
-    /// Saves or loads the bus's section, reading both v1 (defaulting Direct
-    /// RDRAM chip state) and v2 layouts, and rejecting invalid RAM or
-    /// scratchpad sizes on load so the core cannot panic on corrupted states.
+    /// Saves or loads the bus's section, reading v1, v2, and v3 layouts, and
+    /// rejecting invalid RAM or scratchpad sizes on load so the core cannot
+    /// panic on corrupted states.
     pub fn state_section(&mut self, io: &mut StateIo) {
         if !io.loading() {
             self.sync_all_timers(self.at);
@@ -525,6 +545,23 @@ impl Bus {
         io.section(SECTION, VERSION, |io, version| {
             match version {
                 VERSION => io.io(self),
+                2 => {
+                    io.io(&mut self.at);
+                    io.io(&mut self.ram);
+                    io.io(&mut self.scratchpad);
+                    io.io(&mut self.intc_stat);
+                    io.io(&mut self.intc_mask);
+                    io.io(&mut self.raised);
+                    io.io(&mut self.dmac);
+                    io.io(&mut self.channels);
+                    io.io(&mut self.timers);
+                    io.io(&mut self.pal);
+                    io.io(&mut self.mch_ricm);
+                    io.io(&mut self.mch_drd);
+                    io.io(&mut self.rdram_init);
+                    io.io(&mut self.rdram_devid);
+                    self.int0_assert_at = 0;
+                }
                 1 => {
                     io.io(&mut self.at);
                     io.io(&mut self.ram);
@@ -540,6 +577,7 @@ impl Bus {
                     self.mch_drd = 0;
                     self.rdram_init = [0x1F; 2];
                     self.rdram_devid = [0; 2];
+                    self.int0_assert_at = 0;
                 }
                 _ => io.fail(format!("unsupported EBUS section version {version}")),
             }
@@ -562,7 +600,13 @@ impl Bus {
     /// Whether the interrupt controller asserts INT0 to the EE.
     #[must_use]
     pub const fn int0_asserted(&self) -> bool {
-        intc::int0_asserted(self.intc_stat, self.intc_mask, self.raised)
+        intc::int0_asserted(
+            self.intc_stat,
+            self.intc_mask,
+            self.raised,
+            self.at,
+            self.int0_assert_at,
+        )
     }
 
     /// Whether the DMAC asserts INT1 to the EE.
@@ -714,8 +758,10 @@ impl Bus {
             self.timers[0].latch_hold();
             self.timers[1].latch_hold();
         }
+        let was_raw = intc::raw_asserted(self.intc_stat, self.intc_mask, self.raised);
         intc::raise_line(&mut self.raised, line);
         intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
+        self.update_int0_edge(was_raw, now);
     }
 
     /// Takes all raised EE lines from `lines` at `now`, latching `T0_HOLD` and
@@ -732,6 +778,7 @@ impl Bus {
         now: Cycle,
         peers: &mut P,
     ) {
+        let was_raw = intc::raw_asserted(self.intc_stat, self.intc_mask, self.raised);
         let taken = intc::take_lines(&mut self.raised, lines);
         if (taken & (1 << (EeIrq::Sbus as u32))) != 0 {
             self.catch_up_with_peers(now, peers);
@@ -741,10 +788,12 @@ impl Bus {
             self.timers[1].latch_hold();
         }
         intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
+        self.update_int0_edge(was_raw, now);
     }
 
     /// Catches up due timers and runnable DMAC channels to `to` using `peers`.
     pub fn catch_up_with_peers<P: DmaPeers + ?Sized>(&mut self, to: Cycle, peers: &mut P) {
+        let was_raw = intc::raw_asserted(self.intc_stat, self.intc_mask, self.raised);
         let sbus_bit = 1u32 << (EeIrq::Sbus as u32);
         let sbus_pending = (self.raised & sbus_bit) != 0;
 
@@ -783,6 +832,7 @@ impl Bus {
         }
 
         intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
+        self.update_int0_edge(was_raw, self.at);
     }
 
     /// Returns the scratchpad slice after catching up any runnable DMA to `now`.
@@ -868,8 +918,10 @@ impl Bus {
                 let idx = (aligned / timer::TIMER_STRIDE) as usize;
                 let reg = aligned % timer::TIMER_STRIDE;
                 if idx < 4 {
+                    let was_raw = intc::raw_asserted(self.intc_stat, self.intc_mask, self.raised);
                     self.advance_timer(idx, now);
                     intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
+                    self.update_int0_edge(was_raw, now);
                     self.timers[idx].read32(reg, idx < 2)
                 } else {
                     0
@@ -972,6 +1024,7 @@ impl Bus {
                 let idx = (aligned / timer::TIMER_STRIDE) as usize;
                 let reg = aligned % timer::TIMER_STRIDE;
                 if idx < 4 {
+                    let was_raw = intc::raw_asserted(self.intc_stat, self.intc_mask, self.raised);
                     self.advance_timer(idx, now);
                     let has_hold = idx < 2;
                     let t = &mut self.timers[idx];
@@ -990,6 +1043,7 @@ impl Bus {
                     t.write32(reg, merged, has_hold);
                     self.refresh_timer_next_event(idx);
                     intc::absorb_raised(&mut self.intc_stat, &mut self.raised);
+                    self.update_int0_edge(was_raw, now);
                 }
             }
             IoBlock::DmacChannels => {
@@ -1023,8 +1077,10 @@ impl Bus {
             }
             IoBlock::Intc => {
                 self.catch_up_with_peers(now, peers);
+                let was_raw = intc::raw_asserted(self.intc_stat, self.intc_mask, self.raised);
                 // Both INTC_STAT (W1C) and INTC_MASK (W1T) treat 0 bits as no effect.
                 intc::write32(&mut self.intc_stat, &mut self.intc_mask, aligned, shifted);
+                self.update_int0_edge(was_raw, now);
             }
             IoBlock::Misc => {
                 if offset == KPUTCHAR_OFFSET {
@@ -1142,7 +1198,14 @@ impl Timed for Bus {
         } else {
             ps2_types::sched::NEVER
         };
-        dma_next.min(self.timer_cache.min_next)
+        let int0_next = if self.int0_assert_at > self.at
+            && intc::raw_asserted(self.intc_stat, self.intc_mask, self.raised)
+        {
+            self.int0_assert_at
+        } else {
+            ps2_types::sched::NEVER
+        };
+        dma_next.min(self.timer_cache.min_next).min(int0_next)
     }
 
     fn catch_up(&mut self, to: Cycle) {

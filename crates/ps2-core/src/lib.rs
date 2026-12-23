@@ -2098,6 +2098,9 @@ impl BusView<'_> {
                                 .unwrap_or((0, CORE_ACCESS_COST))
                         };
                         let full = val.to_le_bytes();
+                        if block == IoBlock::Timers {
+                            self.deadline.earlier(self.bus.next_event());
+                        }
                         let mut out = [0u8; N];
                         out.copy_from_slice(&full[..N]);
                         (out, cost)
@@ -4420,16 +4423,20 @@ mod tests {
         assert_eq!(m.deadline().at(), 50);
 
         let mut bus_at_during_loop = Vec::new();
-        m.run_until(60, |_ee, view, now| {
-            if now == 20 || now == 49 || now == 55 {
+        m.run_until(62, |_ee, view, now| {
+            if now == 20 || now == 49 || now == 55 || now == 60 {
                 bus_at_during_loop.push((now, view.bus.at, view.int0_asserted()));
             }
             1
         });
 
-        // At cycles 20 and 49 the bus has NOT been caught up yet; at cycle 55 it
-        // caught up at the deadline (50) and INT0 is now asserted.
-        assert_eq!(bus_at_during_loop, vec![(20, 0, false), (49, 0, false), (55, 50, true)]);
+        // At cycles 20 and 49 the bus has NOT been caught up yet; at cycle 50
+        // the timer fires into INTC_STAT and schedules INT0 propagation at
+        // 50 + 8 = 58, so INT0 is false at 55 and true by cycle 60.
+        assert_eq!(
+            bus_at_during_loop,
+            vec![(20, 0, false), (49, 0, false), (55, 50, false), (60, 58, true)]
+        );
         assert!(m.int0_asserted());
     }
 
@@ -4453,8 +4460,9 @@ mod tests {
             1
         });
 
-        // Timer fired at cycle 20, so INT0 is visible immediately at cycle 20.
-        assert_eq!(int0_seen_at, Some(20));
+        // Timer fired at cycle 20, and INT0 reaches the EE after the 8 EE-cycle
+        // (4 bus-cycle) propagation delay at cycle 28.
+        assert_eq!(int0_seen_at, Some(20 + ps2_bus::intc::INT0_PROPAGATION_CYCLES));
     }
 
     #[test]
@@ -7603,6 +7611,105 @@ mod tests {
                 let got = u128::from_le_bytes(m.bus.ram[off..off + 16].try_into().unwrap());
                 assert_eq!(got, want, "mode={mode:?}: readback qword {i} mismatch");
             }
+        }
+    }
+
+    #[test]
+    fn sce_gs_sync_v_intc_stat_poll_exits_and_runs_vblank_handler_in_both_modes() {
+        // Reproduces the `sceGsSyncV(0)` + `AddIntcHandler(2)` + `EnableIntc(2)` pattern:
+        // main code clears `INTC_STAT` bit 2 (VBlankStart) and polls `(*INTC_STAT & 4)`
+        // while an `INTC 2` handler is enabled. Because the INTC asserts `INT0` after
+        // `INT0_PROPAGATION_CYCLES` (8 EE cycles), the tight poll sees bit 2 before the
+        // kernel's interrupt dispatcher acknowledges `INTC_STAT` and invokes the handler.
+        let entry = 0x0010_0000u32;
+        let handler_addr = 0x0010_0100u32;
+        let counters_phys = 0x0018_0000usize; // [0] = poll_count, [4] = handler_count
+
+        let main_code: [u32; 28] = [
+            // AddIntcHandler(cause=2, handler=0x0010_0100, next=0, arg=0) -> syscall 0x10
+            addiu(3, 0, 0x10), // 00: $v1 = 0x10
+            addiu(4, 0, 2),    // 04: $a0 = 2 (VBlankStart)
+            lui(5, 0x0010),    // 08: $a1 = 0x0010_0000
+            ori(5, 5, 0x0100), // 0C: $a1 = 0x0010_0100
+            addiu(6, 0, 0),    // 10: $a2 = 0
+            addiu(7, 0, 0),    // 14: $a3 = 0
+            0x0000_000C,       // 18: syscall
+            // EnableIntc(2) -> syscall 0x14
+            addiu(3, 0, 0x14), // 1C: $v1 = 0x14
+            addiu(4, 0, 2),    // 20: $a0 = 2
+            0x0000_000C,       // 24: syscall
+            // Setup registers:
+            //   $s0 = 0x1000_F000 (INTC_STAT), $s1 = 0x2018_0000 (uncached counters)
+            //   $s2 = 0 (poll_count), $s3 = 3 (target)
+            lui(16, 0x1000),     // 28: $s0 = 0x1000_0000
+            ori(16, 16, 0xF000), // 2C: $s0 = 0x1000_F000
+            lui(17, 0x2018),     // 30: $s1 = 0x2018_0000 (uncached)
+            addiu(18, 0, 0),     // 34: $s2 = 0
+            addiu(19, 0, 3),     // 38: $s3 = 3
+            addiu(8, 0, 4),      // 3C: $t0 = 4 (VBlankStart bit)
+            // outer_loop (index 16, PC +0x40): *INTC_STAT = 4
+            sw(8, 16, 0), // 40: sw $t0, 0($s0)
+            // poll (index 17, PC +0x44): while (!(*INTC_STAT & 4)) {}
+            0x8E09_0000,      // 44: lw $t1, 0($s0)
+            0x3129_0004,      // 48: andi $t1, $t1, 4
+            beq(9, 0, -3),    // 4C: beq $t1, $zero, poll
+            0,                // 50: nop
+            addiu(18, 18, 1), // 54: $s2 += 1
+            sw(18, 17, 0),    // 58: counters[0] = $s2
+            bne(18, 19, -8),  // 5C: bne $s2, 3, outer_loop
+            0,                // 60: nop
+            // done (index 25, PC +0x64): spin
+            beq(0, 0, -1), // 64: b done
+            0,             // 68: nop
+            0,             // 6C: pad
+        ];
+
+        // INTC 2 handler at 0x0010_0100: increments counters[1] at 0x2018_0004 and returns 0.
+        let handler_code: [u32; 8] = [
+            lui(8, 0x2018), // 00: $t0 = 0x2018_0000 (uncached)
+            0x8D09_0004,    // 04: lw $t1, 4($t0)
+            addiu(9, 9, 1), // 08: $t1 += 1
+            sw(9, 8, 4),    // 0C: sw $t1, 4($t0)
+            addiu(2, 0, 0), // 10: $v0 = 0
+            0x03E0_0008,    // 14: jr $ra
+            0,              // 18: nop
+            0,              // 1C: pad
+        ];
+
+        let main_bytes = encode_words(&main_code);
+        let handler_bytes = encode_words(&handler_code);
+        let elf_bytes = elf::build_test_elf(
+            entry,
+            &[
+                (entry, &main_bytes, main_bytes.len() as u32),
+                (handler_addr, &handler_bytes, handler_bytes.len() as u32),
+            ],
+        );
+
+        for mode in [CpuMode::Interpreter, CpuMode::Jit] {
+            let mut m = Machine::with_settings(Settings {
+                video: VideoStandard::Ntsc,
+                power_on: PowerOn::default(),
+            });
+            m.set_cpu_mode(mode);
+            m.load_elf_with_bios(&elf_bytes, PowerOn::default(), DEFAULT_SIDELOAD_SP)
+                .expect("ELF loads with HLE BIOS");
+            let _ =
+                m.run_headless_with_options(RunOptions { max_frames: 6, ..RunOptions::default() });
+
+            let poll_count =
+                u32::from_le_bytes(m.bus.ram[counters_phys..counters_phys + 4].try_into().unwrap());
+            let handler_count = u32::from_le_bytes(
+                m.bus.ram[counters_phys + 4..counters_phys + 8].try_into().unwrap(),
+            );
+            assert_eq!(
+                poll_count, 3,
+                "mode={mode:?}: sceGsSyncV INTC_STAT poll must observe 3 VBlanks (handler_count={handler_count})"
+            );
+            assert!(
+                handler_count >= 3,
+                "mode={mode:?}: INTC 2 handler must also run on each VBlank (got {handler_count})"
+            );
         }
     }
 }

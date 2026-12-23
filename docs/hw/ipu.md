@@ -12,8 +12,9 @@ pixel-packing conversions for the Emotion Engine. Crate: `ps2-ipu`.
   - `IPU_CTRL` (`10002010h`, 32-bit R/W): live `IFC`/`OFC` counts, `CBP`, `ECD`, `SCD`, `IDP`, `AS`, `IVF`,
     `QST`, `MP1`, `PCT`, `BUSY`, and `RST` (which raises `EeIrq::Ipu` when a command is executing).
   - `IPU_BP` (`10002020h`, 32-bit R): `BP` (0-127), `IFC` (0-8), `FP` (0-2).
-  - `IPU_TOP` (`10002030h`, 64-bit R): next 32 bits of the bitstream, with bit 63 (`BUSY`) set when a command
-    is executing or fewer than 32 bits are available.
+  - `IPU_TOP` (`10002030h`, 64-bit R): next 32 bits of the bitstream (left-aligned with whatever available bits
+    remain when fewer than 32 are buffered), with bit 63 (`BUSY`) set when a command is executing or fewer than
+    32 bits are available.
 - **FIFOs & DMA (`IoBlock::IpuFifo`, `DmaPeer`):** fixed 8-quadword input FIFO (`IPU_TO`, EE DMA ch 4,
   `10007010h`), 2-quadword internal bitstream buffer (`FP`), and 8-quadword output FIFO (`IPU_FROM`, EE DMA ch 3,
   `10007000h`), with zero runtime heap allocation.
