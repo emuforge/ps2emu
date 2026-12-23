@@ -27,6 +27,11 @@ reaches memory and devices only through `EeBus` ([the bus](bus.md)). Scratchpad 
   `V`/`D`/`C`, and scratchpad `S`, where `EntryLo0.S == 1` always maps the fixed 16 KB window `vaddr[31:14]`
   even with `PageMask == 0`), `Random` bounded by `[Wired, 47]`, and the `Count`/`Compare` timer as a
   `Timed` part (`Cop0Timer`, verified with `lazy_matches_stepped`).
+- **System instructions in the recompiler:** on x86-64, `SYSCALL`, `ERET`, `MTC0 EPC` and `MTC0 Status` are
+  blocks of one instruction that chain like any other, and return to Rust only when they enable a pending
+  interrupt. With `ERL` set, in a delay slot, and for every other COP0 write, the TLB instructions and all of
+  these on AArch64, the interpreter runs the instruction. On x86-64 a COP2 instruction that moves the machine's
+  deadline also moves the running block's limit; on AArch64 it is seen at the next return to Rust.
 - **Caches:** models the visible behaviour of the 16 KB 2-way instruction cache (128 lines, 64-byte ways,
   7-bit index in virtual bits 12..6, physical tag bits 31..12) and 8 KB 2-way write-back data cache (64 lines,
   64-byte ways, 6-bit index in virtual bits 11..6, physical tag bits 31..12, dirty write-back and way locking)
