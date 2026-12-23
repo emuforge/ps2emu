@@ -28,9 +28,15 @@ struct DrawMeta {
     uint fog_blend;
     // Word 6: clut_slot index (0..N)
     uint clut_slot;
-    // Word 7: alpha_fix (0..7) | reserved
+    // Word 7: alpha_fix (0..7) | use_rt_tex (bit 8) | reserved
     uint extra;
 };
+
+layout(push_constant) uniform Push {
+    vec2 inv_rt_size; // (2.0 / rt_w_1x, 2.0 / rt_h_1x)
+    uint render_scale;
+    uint _pad;
+} pc;
 
 layout(set = 0, binding = 0, std430) readonly buffer VramBuf {
     uint vram[];
@@ -43,6 +49,8 @@ layout(set = 0, binding = 1, std430) readonly buffer ClutBuf {
 layout(set = 0, binding = 2, std430) readonly buffer MetaBuf {
     DrawMeta metas[];
 };
+
+layout(set = 0, binding = 3, rgba8) readonly uniform image2D rt_tex;
 
 const uint BLOCK_32[32] = uint[32](
      0u,  1u,  4u,  5u, 16u, 17u, 20u, 21u,
@@ -220,6 +228,72 @@ vec4 sample_bilinear(DrawMeta m, vec2 uv) {
     return mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y);
 }
 
+uint clamp_coord_scaled(int c, uint size_1x, uint mode, uint cmin_1x, uint cmax_1x, uint scale) {
+    uint size_s = max(size_1x, 1u) * scale;
+    if (mode == 0u) {
+        int m = int(size_s);
+        int r = c % m;
+        return uint(r < 0 ? r + m : r);
+    } else if (mode == 1u) {
+        return uint(clamp(c, 0, int(size_s) - 1));
+    } else if (mode == 2u) {
+        int lo = int(cmin_1x * scale);
+        int hi = int((cmax_1x + 1u) * scale) - 1;
+        return uint(max(clamp(c, lo, max(hi, lo)), 0));
+    } else {
+        int sc = int(scale);
+        int c1 = (c >= 0) ? (c / sc) : ((c - sc + 1) / sc);
+        int sub = c - c1 * sc;
+        uint w1 = (uint(c1) & cmin_1x) | cmax_1x;
+        return w1 * scale + uint(sub);
+    }
+}
+
+vec4 fetch_rt_texel(DrawMeta m, uint ix_s, uint iy_s) {
+    ivec2 sz = imageSize(rt_tex);
+    ivec2 p = clamp(ivec2(int(ix_s), int(iy_s)), ivec2(0), max(sz - ivec2(1), ivec2(0)));
+    vec4 c = imageLoad(rt_tex, p) * 255.0;
+    uint tpsm = (m.tex_info >> 21u) & 0x3Fu;
+    if (tpsm == 0x01u || tpsm == 0x31u) {
+        uint ta0 = m.texa_atest & 0xFFu;
+        bool aem = ((m.texa_atest >> 16u) & 1u) != 0u;
+        bool zero_rgb = (c.r < 0.5 && c.g < 0.5 && c.b < 0.5);
+        c.a = (aem && zero_rgb) ? 0.0 : float(ta0);
+    } else if (tpsm == 0x02u || tpsm == 0x0Au) {
+        uint ta0 = m.texa_atest & 0xFFu;
+        uint ta1 = (m.texa_atest >> 8u) & 0xFFu;
+        bool aem = ((m.texa_atest >> 16u) & 1u) != 0u;
+        bool zero_rgb = (c.r < 0.5 && c.g < 0.5 && c.b < 0.5);
+        c.a = (c.a >= 128.0) ? float(ta1) : ((aem && zero_rgb) ? 0.0 : float(ta0));
+    }
+    return c;
+}
+
+vec4 sample_rt_bilinear(DrawMeta m, vec2 uv_s, uint scale) {
+    uint tw = m.tex_dims & 0xFFFFu;
+    uint th = m.tex_dims >> 16u;
+    uint wms = m.clamp_u_info & 3u;
+    uint wmt = (m.clamp_u_info >> 2u) & 3u;
+    uint minu = (m.clamp_u_info >> 4u) & 0x3FFu;
+    uint maxu = (m.clamp_u_info >> 14u) & 0x3FFu;
+    uint minv = m.clamp_v_clut & 0x3FFu;
+    uint maxv = (m.clamp_v_clut >> 10u) & 0x3FFu;
+
+    vec2 f = uv_s - vec2(0.5);
+    ivec2 p0 = ivec2(floor(f));
+    vec2 frac = clamp(f - vec2(p0), vec2(0.0), vec2(1.0));
+    uint ix0 = clamp_coord_scaled(p0.x, tw, wms, minu, maxu, scale);
+    uint iy0 = clamp_coord_scaled(p0.y, th, wmt, minv, maxv, scale);
+    uint ix1 = clamp_coord_scaled(p0.x + 1, tw, wms, minu, maxu, scale);
+    uint iy1 = clamp_coord_scaled(p0.y + 1, th, wmt, minv, maxv, scale);
+
+    vec4 c00 = fetch_rt_texel(m, ix0, iy0);
+    vec4 c10 = fetch_rt_texel(m, ix1, iy0);
+    vec4 c01 = fetch_rt_texel(m, ix0, iy1);
+    vec4 c11 = fetch_rt_texel(m, ix1, iy1);
+    return mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y);
+}
+
 vec4 sample_texture(DrawMeta m, vec2 uv) {
     uint tw = m.tex_dims & 0xFFFFu;
     uint th = m.tex_dims >> 16u;
@@ -231,6 +305,18 @@ vec4 sample_texture(DrawMeta m, vec2 uv) {
     uint maxv = (m.clamp_v_clut >> 10u) & 0x3FFu;
     uint filter_mode = (m.clamp_u_info >> 24u) & 3u; // 0=nearest, 1=bilinear
     uint max_aniso = (m.clamp_u_info >> 26u) & 31u;
+
+    if ((m.extra & 0x100u) != 0u) {
+        uint scale = max(pc.render_scale, 1u);
+        vec2 uv_s = uv * float(scale);
+        if (filter_mode == 0u) {
+            ivec2 ip = ivec2(floor(uv_s));
+            uint ix = clamp_coord_scaled(ip.x, tw, wms, minu, maxu, scale);
+            uint iy = clamp_coord_scaled(ip.y, th, wmt, minv, maxv, scale);
+            return fetch_rt_texel(m, ix, iy);
+        }
+        return sample_rt_bilinear(m, uv_s, scale);
+    }
 
     if (filter_mode == 0u) {
         ivec2 ip = ivec2(floor(uv));
@@ -283,10 +369,13 @@ bool alpha_test_pass(float a_255, uint atst, float aref) {
 void main() {
     DrawMeta m = metas[v_meta_idx];
 
-    // SCANMSK even/odd scanline discard.
+    // SCANMSK even/odd scanline discard (evaluated in 1x GS scanline coordinates).
     uint scanmsk = (m.fog_blend >> 27u) & 3u;
-    if (scanmsk == 2u && ((int(gl_FragCoord.y) & 1) == 0)) discard;
-    if (scanmsk == 3u && ((int(gl_FragCoord.y) & 1) != 0)) discard;
+    if (scanmsk >= 2u) {
+        uint y_1x = uint(gl_FragCoord.y) / max(pc.render_scale, 1u);
+        if (scanmsk == 2u && ((y_1x & 1u) == 0u)) discard;
+        if (scanmsk == 3u && ((y_1x & 1u) != 0u)) discard;
+    }
 
     vec4 col = clamp(v_rgba, vec4(0.0), vec4(255.0));
 

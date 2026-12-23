@@ -294,6 +294,38 @@ state_struct!(Gs {
     cached_attrs,
 });
 
+/// Maximum vertex-to-vertex X or Y span of a GS primitive in 12.4 fixed-point
+/// (`0x8000` = `2048.0` pixels). Primitives whose bounding span reaches or
+/// exceeds 2048 pixels overflow the 16-bit signed 12.4 edge delta (such as
+/// off-screen vertices that wrapped across the 4096-pixel `XYZ2` boundary)
+/// and are discarded without drawing.
+const MAX_PRIM_SPAN_12_4: i32 = 0x8000;
+
+#[inline(always)]
+fn prim_exceeds_guard_band(vertices: &[Vertex; 3], count: u8) -> bool {
+    if count < 2 {
+        return false;
+    }
+    let v0 = vertices[0];
+    let v1 = vertices[1];
+    let (mut min_x, mut max_x) = if v0.sx <= v1.sx { (v0.sx, v1.sx) } else { (v1.sx, v0.sx) };
+    let (mut min_y, mut max_y) = if v0.sy <= v1.sy { (v0.sy, v1.sy) } else { (v1.sy, v0.sy) };
+    if count >= 3 {
+        let v2 = vertices[2];
+        if v2.sx < min_x {
+            min_x = v2.sx;
+        } else if v2.sx > max_x {
+            max_x = v2.sx;
+        }
+        if v2.sy < min_y {
+            min_y = v2.sy;
+        } else if v2.sy > max_y {
+            max_y = v2.sy;
+        }
+    }
+    (max_x - min_x) >= MAX_PRIM_SPAN_12_4 || (max_y - min_y) >= MAX_PRIM_SPAN_12_4
+}
+
 impl Gs {
     /// Creates a new GS with its 4 MB VRAM allocated once at power-on.
     ///
@@ -842,6 +874,9 @@ impl Gs {
 
     #[inline(always)]
     fn kick_draw(&mut self, attrs: DrawAttrs, count: u8) {
+        if prim_exceeds_guard_band(&self.vtx_queue, count) {
+            return;
+        }
         if !self.vram_cpu_dirty
             && count == 3
             && let Some(backend) = self.backend.backend.as_deref_mut()
@@ -2536,5 +2571,61 @@ mod tests {
             );
             assert_eq!(gs_fast.transfer, gs_ref.transfer, "TransferState mismatch for {psm:?}");
         }
+    }
+
+    #[test]
+    fn primitives_exceeding_guard_band_span_are_discarded() {
+        let mut gs = Gs::new();
+        gs.write_reg(reg::FRAME_1, 1u64 << 16, 0); // 64px wide CT32 at page 0
+        gs.write_reg(reg::ZBUF_1, (1u64 << 32) | 4, 0); // ZMSK=1
+        gs.write_reg(reg::SCISSOR_1, (63u64 << 16) | (63u64 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, 0, 0);
+
+        let xyz = |x_px: u64, y_px: u64| -> u64 {
+            ((x_px * 16) & 0xFFFF) | (((y_px * 16) & 0xFFFF) << 16) | (100u64 << 32)
+        };
+
+        // Valid red triangle covering (20, 20).
+        gs.write_reg(reg::PRIM, 3, 0); // Triangle
+        gs.write_reg(reg::RGBAQ, 0x8000_00F0, 0); // R=0xF0
+        gs.write_reg(reg::XYZ2, xyz(0, 0), 0);
+        gs.write_reg(reg::XYZ2, xyz(60, 0), 0);
+        gs.write_reg(reg::XYZ2, xyz(0, 60), 0);
+        let red_px = vram::read_pixel_raw(&gs.vram, 0, 1, Psm::Ct32, 20, 20);
+        assert_eq!(red_px & 0x00FF_FFFF, 0x0000_00F0);
+
+        // Wrapped/oversized green triangle (span_x = 2500 >= 2048) must be discarded.
+        gs.write_reg(reg::RGBAQ, 0x8000_E000, 0); // G=0xE0
+        gs.write_reg(reg::XYZ2, xyz(0, 0), 0);
+        gs.write_reg(reg::XYZ2, xyz(2500, 0), 0);
+        gs.write_reg(reg::XYZ2, xyz(0, 60), 0);
+        assert_eq!(
+            vram::read_pixel_raw(&gs.vram, 0, 1, Psm::Ct32, 20, 20) & 0x00FF_FFFF,
+            0x0000_00F0,
+            "triangle with X span >= 2048 px must not overwrite framebuffer"
+        );
+
+        // Exact boundary Y span = 2048 (0x8000 in 12.4) must also be discarded.
+        gs.write_reg(reg::RGBAQ, 0x80D0_0000, 0); // B=0xD0
+        gs.write_reg(reg::XYZ2, xyz(0, 0), 0);
+        gs.write_reg(reg::XYZ2, xyz(60, 0), 0);
+        gs.write_reg(reg::XYZ2, xyz(0, 2048), 0);
+        assert_eq!(
+            vram::read_pixel_raw(&gs.vram, 0, 1, Psm::Ct32, 20, 20) & 0x00FF_FFFF,
+            0x0000_00F0,
+            "triangle with Y span == 2048 px must be discarded"
+        );
+
+        // Valid sprite with span 2047 (< 2048), clipped by scissor, must draw normally.
+        gs.write_reg(reg::PRIM, 6, 0); // Sprite
+        gs.write_reg(reg::RGBAQ, 0x80C0_4020, 0);
+        gs.write_reg(reg::XYZ2, xyz(0, 0), 0);
+        gs.write_reg(reg::XYZ2, xyz(2047, 2047), 0);
+        assert_eq!(
+            vram::read_pixel_raw(&gs.vram, 0, 1, Psm::Ct32, 20, 20) & 0x00FF_FFFF,
+            0x00C0_4020,
+            "sprite with span 2047 px (< 2048) must draw normally"
+        );
     }
 }

@@ -126,6 +126,26 @@ vec3 sample_field_line(uint sx, uint field_line_1x, uint sub_y, uint scale) {
     return sample_src(sx, sy);
 }
 
+vec3 sample_rt_linear_y(uint sx, float y_f, uint max_y) {
+    float cy = clamp(y_f, 0.0, float(max_y));
+    uint y0 = uint(floor(cy));
+    uint y1 = min(y0 + 1u, max_y);
+    float frac = cy - float(y0);
+    vec3 c0 = sample_src(sx, pc.src_y_px + y0);
+    vec3 c1 = sample_src(sx, pc.src_y_px + y1);
+    return mix(c0, c1, frac);
+}
+
+vec3 sample_hist_linear_y(uint ux, float y_f, uint max_y, bool use_same) {
+    float cy = clamp(y_f, 0.0, float(max_y));
+    uint y0 = uint(floor(cy));
+    uint y1 = min(y0 + 1u, max_y);
+    float frac = cy - float(y0);
+    uint p0 = use_same ? prev_same[y0 * pc.out_width + ux] : prev_opp[y0 * pc.out_width + ux];
+    uint p1 = use_same ? prev_same[y1 * pc.out_width + ux] : prev_opp[y1 * pc.out_width + ux];
+    return mix(unpack_rgb(p0), unpack_rgb(p1), frac);
+}
+
 void main() {
     uint ux = gl_GlobalInvocationID.x;
     uint uy = gl_GlobalInvocationID.y;
@@ -138,54 +158,108 @@ void main() {
         // CSR.FIELD toggles at VBlank start, so at display readout `odd_field == 0` carries
         // even display scanlines (2k) and `odd_field == 1` carries odd display scanlines (2k + 1).
         uint scale = max(pc.scale, 1u);
-        uint src_h_1x = max(pc.src_height_px / scale, 1u);
-        uint line_1x = uy / scale;
-        uint sub_y = uy - line_1x * scale;
         uint field_parity = pc.odd_field & 1u;
-        uint k_raw = line_1x >> 1u;
-        uint k = min(k_raw, src_h_1x - 1u);
-        uint field_idx = (k * scale + sub_y) * pc.out_width + ux;
 
-        if ((line_1x & 1u) == field_parity) {
-            vec3 curr = sample_field_line(sx, k, sub_y, scale);
-            if (k_raw < src_h_1x) {
-                cur_field[field_idx] = pack_rgba(curr);
+        if (scale > 1u && pc.use_rt != 0u) {
+            // Upscaled hardware RT deinterlacing: each field RT already holds `src_height_px`
+            // (`224 * scale`) continuous upscaled rows, with odd fields shifted by `+scale`
+            // output rows (`+0.5 * scale` field rows) to match PS2 half-scanline field parity.
+            // Recording raw field rows into `cur_field` at `(uy >> 1)` avoids `scale`-row
+            // sawtooth striping while preserving exact temporal motion-adaptive stabilization.
+            uint max_y = max(pc.src_height_px, 1u) - 1u;
+            if ((uy & 1u) == 0u) {
+                uint r = uy >> 1u;
+                if (r < pc.src_height_px) {
+                    cur_field[r * pc.out_width + ux] = pack_rgba(sample_src(sx, pc.src_y_px + r));
+                }
             }
+
+            float y_curr = (float(uy) + 0.5 - float(field_parity * scale)) * 0.5 - 0.5;
+            vec3 curr = sample_rt_linear_y(sx, y_curr, max_y);
+
             if (pc.deinterlace == 1u) {
-                // Blend: 0.25 / 0.5 / 0.25 anti-flicker vertical filter.
-                uint k_prev = (k > 0u) ? (k - 1u) : 0u;
-                uint k_next = min(k + 1u, src_h_1x - 1u);
-                vec3 above = sample_field_line(sx, k_prev, sub_y, scale);
-                vec3 below = sample_field_line(sx, k_next, sub_y, scale);
+                // Blend: vertical 0.25 / 0.5 / 0.25 anti-flicker filter across upscaled field rows.
+                vec3 above = sample_rt_linear_y(sx, y_curr - 1.0, max_y);
+                vec3 below = sample_rt_linear_y(sx, y_curr + 1.0, max_y);
                 rgb = 0.25 * above + 0.5 * curr + 0.25 * below;
-            } else {
+            } else if ((pc.has_prev & 1u) == 0u) {
                 rgb = curr;
+            } else if (pc.deinterlace == 2u) {
+                float y_opp = (float(uy) + 0.5 - float((1u - field_parity) * scale)) * 0.5 - 0.5;
+                vec3 opp = sample_hist_linear_y(ux, y_opp, max_y, false);
+                rgb = ((uy & 1u) == field_parity) ? curr : opp;
+            } else if ((pc.has_prev & 2u) == 0u) {
+                rgb = curr;
+            } else {
+                // Motion-adaptive temporal stabilization on aligned even/odd upscaled fields:
+                // static regions blend the aligned opposite field to remove residual field shimmer,
+                // while moving regions (including 1-field transients detected via vertical
+                // clamping of `prev_opp_c`) switch smoothly to `curr` with zero ghosting or sawtooth.
+                float y_opp = (float(uy) + 0.5 - float((1u - field_parity) * scale)) * 0.5 - 0.5;
+                vec3 prev_opp_c = sample_hist_linear_y(ux, y_opp, max_y, false);
+                vec3 prev_same_c = sample_hist_linear_y(ux, y_curr, max_y, true);
+                vec3 curr_up = sample_rt_linear_y(sx, y_curr - 1.0, max_y);
+                vec3 curr_dn = sample_rt_linear_y(sx, y_curr + 1.0, max_y);
+                vec3 lo = min(curr, min(curr_up, curr_dn));
+                vec3 hi = max(curr, max(curr_up, curr_dn));
+                vec3 opp_out = max(lo - prev_opp_c, vec3(0.0)) + max(prev_opp_c - hi, vec3(0.0));
+                vec3 diff = abs(curr - prev_same_c);
+                float motion = max(
+                    diff.r + diff.g + diff.b,
+                    opp_out.r + opp_out.g + opp_out.b
+                );
+                float t = smoothstep(0.03, 0.16, motion);
+                rgb = mix(0.5 * (curr + prev_opp_c), curr, t);
             }
         } else {
-            uint k_above = (field_parity == 0u) ? k : ((k > 0u) ? (k - 1u) : 0u);
-            uint k_below = (field_parity == 0u) ? min(k + 1u, src_h_1x - 1u) : k;
-            vec3 curr_above = sample_field_line(sx, k_above, sub_y, scale);
-            vec3 curr_below = sample_field_line(sx, k_below, sub_y, scale);
-            vec3 bob = 0.5 * (curr_above + curr_below);
+            uint src_h_1x = max(pc.src_height_px / scale, 1u);
+            uint line_1x = uy / scale;
+            uint sub_y = uy - line_1x * scale;
+            uint k_raw = line_1x >> 1u;
+            uint k = min(k_raw, src_h_1x - 1u);
+            uint field_idx = (k * scale + sub_y) * pc.out_width + ux;
 
-            if (pc.deinterlace == 1u || (pc.has_prev & 1u) == 0u) {
-                rgb = bob;
-            } else if (pc.deinterlace == 2u) {
-                rgb = unpack_rgb(prev_opp[field_idx]);
-            } else if ((pc.has_prev & 2u) == 0u) {
-                rgb = bob;
+            if ((line_1x & 1u) == field_parity) {
+                vec3 curr = sample_field_line(sx, k, sub_y, scale);
+                if (k_raw < src_h_1x) {
+                    cur_field[field_idx] = pack_rgba(curr);
+                }
+                if (pc.deinterlace == 1u) {
+                    // Blend: 0.25 / 0.5 / 0.25 anti-flicker vertical filter.
+                    uint k_prev = (k > 0u) ? (k - 1u) : 0u;
+                    uint k_next = min(k + 1u, src_h_1x - 1u);
+                    vec3 above = sample_field_line(sx, k_prev, sub_y, scale);
+                    vec3 below = sample_field_line(sx, k_next, sub_y, scale);
+                    rgb = 0.25 * above + 0.5 * curr + 0.25 * below;
+                } else {
+                    rgb = curr;
+                }
             } else {
-                // Same-parity temporal motion-adaptive Bob/Weave: compare the current raw field
-                // against the previous raw field of the same parity (`prev_same`) so static
-                // high-contrast horizontal edges weave cleanly with zero feedback oscillation.
-                vec3 prev_mid = unpack_rgb(prev_opp[field_idx]);
-                vec3 prev_above = unpack_rgb(prev_same[(k_above * scale + sub_y) * pc.out_width + ux]);
-                vec3 prev_below = unpack_rgb(prev_same[(k_below * scale + sub_y) * pc.out_width + ux]);
-                vec3 da = abs(curr_above - prev_above);
-                vec3 db = abs(curr_below - prev_below);
-                float motion = max(da.r + da.g + da.b, db.r + db.g + db.b);
-                float t = smoothstep(0.03, 0.16, motion);
-                rgb = mix(prev_mid, bob, t);
+                uint k_above = (field_parity == 0u) ? k : ((k > 0u) ? (k - 1u) : 0u);
+                uint k_below = (field_parity == 0u) ? min(k + 1u, src_h_1x - 1u) : k;
+                vec3 curr_above = sample_field_line(sx, k_above, sub_y, scale);
+                vec3 curr_below = sample_field_line(sx, k_below, sub_y, scale);
+                vec3 bob = 0.5 * (curr_above + curr_below);
+
+                if (pc.deinterlace == 1u || (pc.has_prev & 1u) == 0u) {
+                    rgb = bob;
+                } else if (pc.deinterlace == 2u) {
+                    rgb = unpack_rgb(prev_opp[field_idx]);
+                } else if ((pc.has_prev & 2u) == 0u) {
+                    rgb = bob;
+                } else {
+                    // Same-parity temporal motion-adaptive Bob/Weave: compare the current raw field
+                    // against the previous raw field of the same parity (`prev_same`) so static
+                    // high-contrast horizontal edges weave cleanly with zero feedback oscillation.
+                    vec3 prev_mid = unpack_rgb(prev_opp[field_idx]);
+                    vec3 prev_above = unpack_rgb(prev_same[(k_above * scale + sub_y) * pc.out_width + ux]);
+                    vec3 prev_below = unpack_rgb(prev_same[(k_below * scale + sub_y) * pc.out_width + ux]);
+                    vec3 da = abs(curr_above - prev_above);
+                    vec3 db = abs(curr_below - prev_below);
+                    float motion = max(da.r + da.g + da.b, db.r + db.g + db.b);
+                    float t = smoothstep(0.03, 0.16, motion);
+                    rgb = mix(prev_mid, bob, t);
+                }
             }
         }
     } else {

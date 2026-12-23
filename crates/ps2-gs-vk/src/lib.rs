@@ -78,6 +78,9 @@ struct ZbKey {
 struct ColorRt {
     image: Image2D,
     ds_blit: vk::DescriptorSet,
+    /// Per-slot graphics descriptor sets binding this RT at binding 3 (`rt_tex`)
+    /// so subsequent draws can sample it directly at full `render_scale`x resolution.
+    ds_gfx: [vk::DescriptorSet; 2],
     width_1x: u32,
     height_1x: u32,
     /// Active rendered height in 1x GS pixels (derived from scissor/draw bounds),
@@ -101,6 +104,9 @@ struct DepthRt {
 struct DrawRun {
     rt_key: RtKey,
     zb_key: ZbKey,
+    /// Optional upscaled GPU RT sampled directly via `rt_tex` (binding 3) instead
+    /// of downsampling to 1x `vram_buf`.
+    sampled_rt: Option<RtKey>,
     fb_psm: Psm,
     key: PipelineKey,
     scissor_1x: [i32; 4],
@@ -176,7 +182,7 @@ pub struct VulkanGsBackend {
     clut_hashes: Vec<u64>,
     last_clut_gen: u64,
     last_clut_slot: u32,
-    last_tex0_raw: Option<u64>,
+    last_tex0_state: Option<(u64, RtKey, Option<RtKey>)>,
     last_rt_mark: Option<(RtKey, Psm, i32)>,
     last_meta: Option<([u32; 8], u32)>,
     last_draw_cache: Option<CachedDrawVal>,
@@ -348,6 +354,7 @@ impl VulkanGsBackend {
             ctx.write_desc_ssbo(ds_gfx, 0, &vram_buf);
             ctx.write_desc_ssbo(ds_gfx, 1, &clut_buf);
             ctx.write_desc_ssbo(ds_gfx, 2, &meta_buf);
+            ctx.write_desc_storage_image(ds_gfx, 3, &dummy_rt);
 
             let ds_deint = ctx.alloc_descriptor_set(cp_deinterlace.set_layout)?;
             ctx.write_desc_ssbo(ds_deint, 0, &vram_buf);
@@ -411,7 +418,7 @@ impl VulkanGsBackend {
             clut_hashes: Vec::with_capacity(32),
             last_clut_gen: 0,
             last_clut_slot: 0,
-            last_tex0_raw: None,
+            last_tex0_state: None,
             last_rt_mark: None,
             last_meta: None,
             last_draw_cache: None,
@@ -484,6 +491,8 @@ impl VulkanGsBackend {
         }
         for (_, rt) in self.color_rts.drain() {
             self.ctx.free_descriptor_set(rt.ds_blit);
+            self.ctx.free_descriptor_set(rt.ds_gfx[0]);
+            self.ctx.free_descriptor_set(rt.ds_gfx[1]);
             self.ctx.destroy_image_2d(rt.image);
         }
         for (_, zb) in self.depth_rts.drain() {
@@ -616,6 +625,9 @@ impl VulkanGsBackend {
             let old = std::mem::replace(&mut self.slots[s].meta_buf, nb);
             self.ctx.destroy_buffer(old);
             self.ctx.write_desc_ssbo(self.slots[s].ds_gfx, 2, &self.slots[s].meta_buf);
+            for rt in self.color_rts.values() {
+                self.ctx.write_desc_ssbo(rt.ds_gfx[s], 2, &self.slots[s].meta_buf);
+            }
         }
         let clut_bytes = (self.clut_staging.len() * 4) as u64;
         if clut_bytes > self.slots[s].clut_buf.size {
@@ -629,6 +641,9 @@ impl VulkanGsBackend {
             let old = std::mem::replace(&mut self.slots[s].clut_buf, nb);
             self.ctx.destroy_buffer(old);
             self.ctx.write_desc_ssbo(self.slots[s].ds_gfx, 1, &self.slots[s].clut_buf);
+            for rt in self.color_rts.values() {
+                self.ctx.write_desc_ssbo(rt.ds_gfx[s], 1, &self.slots[s].clut_buf);
+            }
         }
         Ok(())
     }
@@ -660,11 +675,22 @@ impl VulkanGsBackend {
             self.ctx.write_desc_ssbo(ds_blit, 0, &self.vram_buf);
             self.ctx.write_desc_storage_image(ds_blit, 1, &img);
             self.ctx.write_desc_ssbo(ds_blit, 2, &self.out_buf_b);
+            let ds_gfx0 = self.ctx.alloc_descriptor_set(self.gfx.set_layout)?;
+            self.ctx.write_desc_ssbo(ds_gfx0, 0, &self.vram_buf);
+            self.ctx.write_desc_ssbo(ds_gfx0, 1, &self.slots[0].clut_buf);
+            self.ctx.write_desc_ssbo(ds_gfx0, 2, &self.slots[0].meta_buf);
+            self.ctx.write_desc_storage_image(ds_gfx0, 3, &img);
+            let ds_gfx1 = self.ctx.alloc_descriptor_set(self.gfx.set_layout)?;
+            self.ctx.write_desc_ssbo(ds_gfx1, 0, &self.vram_buf);
+            self.ctx.write_desc_ssbo(ds_gfx1, 1, &self.slots[1].clut_buf);
+            self.ctx.write_desc_ssbo(ds_gfx1, 2, &self.slots[1].meta_buf);
+            self.ctx.write_desc_storage_image(ds_gfx1, 3, &img);
             self.color_rts.insert(
                 rt_key,
                 ColorRt {
                     image: img,
                     ds_blit,
+                    ds_gfx: [ds_gfx0, ds_gfx1],
                     width_1x,
                     height_1x,
                     used_height_1x: 0,
@@ -831,6 +857,34 @@ impl VulkanGsBackend {
         None
     }
 
+    /// Returns a compatible active GPU color RT that `tex0` can sample directly
+    /// at full `render_scale`x resolution instead of downsampling to 1x VRAM.
+    #[inline]
+    fn find_direct_sample_rt(&self, tex0: Tex0Config, dst_rt: RtKey) -> Option<RtKey> {
+        if (tex0.tbp0 & 31) != 0
+            || !matches!(tex0.psm, Psm::Ct32 | Psm::Ct24 | Psm::Ct16 | Psm::Ct16S)
+        {
+            return None;
+        }
+        let src_rk = RtKey { fbp_pages: tex0.tbp0 / 32, fbw_blocks: tex0.tbw.max(1) };
+        if src_rk == dst_rt {
+            return None;
+        }
+        if let Some(&(src_psm, _)) = self.pending_dirty_rts.get(&src_rk)
+            && rt_sample_psm_compatible(src_psm, tex0.psm)
+        {
+            return Some(src_rk);
+        }
+        if let Some(rt) = self.color_rts.get(&src_rk)
+            && rt.has_gpu_draws
+            && !rt.needs_vram_upload
+            && rt_sample_psm_compatible(rt.psm, tex0.psm)
+        {
+            return Some(src_rk);
+        }
+        None
+    }
+
     /// Marks all VRAM pages covered by `(rt_key, psm, height_1x)` as overwritten
     /// in GPU `vram_buf` so subsequent `on_vram_write` calls re-upload CPU textures
     /// even when the CPU-side bytes match `cpu_vram_shadow`.
@@ -902,7 +956,7 @@ impl VulkanGsBackend {
             });
             self.cmd_run_cursor = self.runs.len();
             self.sampled_vram_pages = [0; 8];
-            self.last_tex0_raw = None;
+            self.last_tex0_state = None;
         }
     }
 
@@ -1196,6 +1250,7 @@ impl VulkanGsBackend {
                     while idx < run_end {
                         let rt_key = self.runs[idx].rt_key;
                         let zb_key = self.runs[idx].zb_key;
+                        let sampled_rt = self.runs[idx].sampled_rt;
                         let fb = self.run_fbs_scratch[idx];
 
                         let mut batch_max_y = 0u32;
@@ -1204,6 +1259,7 @@ impl VulkanGsBackend {
                             while j < run_end
                                 && self.runs[j].rt_key == rt_key
                                 && self.runs[j].zb_key == zb_key
+                                && self.runs[j].sampled_rt == sampled_rt
                             {
                                 let sy1 = (self.runs[j].scissor_1x[3] + 1)
                                     .clamp(1, RT_HEIGHT_1X as i32)
@@ -1212,6 +1268,19 @@ impl VulkanGsBackend {
                                 j += 1;
                             }
                         }
+
+                        // Transition any directly sampled source RT to GENERAL and select its
+                        // descriptor set (binding 3 = source RT) before beginning the render pass.
+                        let ds_gfx = if let Some(src_rk) = sampled_rt
+                            && src_rk != rt_key
+                            && let Some(src_rt) = self.color_rts.get_mut(&src_rk)
+                        {
+                            self.ctx
+                                .cmd_transition_image(&mut src_rt.image, vk::ImageLayout::GENERAL);
+                            src_rt.ds_gfx[s]
+                        } else {
+                            self.slots[s].ds_gfx
+                        };
 
                         let (w_1x, h_1x) = {
                             let rt = self.color_rts.get_mut(&rt_key).unwrap();
@@ -1243,7 +1312,7 @@ impl VulkanGsBackend {
                             fb,
                             w_1x * scale,
                             h_1x * scale,
-                            self.slots[s].ds_gfx,
+                            ds_gfx,
                             &self.slots[s].vtx_buf,
                             &push_vert,
                         );
@@ -1251,6 +1320,7 @@ impl VulkanGsBackend {
                         while idx < run_end
                             && self.runs[idx].rt_key == rt_key
                             && self.runs[idx].zb_key == zb_key
+                            && self.runs[idx].sampled_rt == sampled_rt
                         {
                             let run = self.runs[idx];
                             let sx0 = (run.scissor_1x[0].max(0) as u32 * scale).min(w_1x * scale);
@@ -1292,7 +1362,7 @@ impl VulkanGsBackend {
         self.clut_staging.clear();
         self.clut_hashes.clear();
         self.last_clut_gen = 0;
-        self.last_tex0_raw = None;
+        self.last_tex0_state = None;
         self.last_rt_mark = None;
         self.last_meta = None;
         self.last_draw_cache = None;
@@ -1483,6 +1553,7 @@ impl VulkanGsBackend {
         &mut self,
         rt_key: RtKey,
         zb_key: ZbKey,
+        sampled_rt: Option<RtKey>,
         fb_psm: Psm,
         key: PipelineKey,
         scissor_1x: [i32; 4],
@@ -1494,6 +1565,7 @@ impl VulkanGsBackend {
             && let Some(last) = self.runs.last_mut()
             && last.rt_key == rt_key
             && last.zb_key == zb_key
+            && last.sampled_rt == sampled_rt
             && last.key == key
             && last.scissor_1x == scissor_1x
             && (last.blend_fix - blend_fix).abs() < 1e-5
@@ -1504,6 +1576,7 @@ impl VulkanGsBackend {
             self.runs.push(DrawRun {
                 rt_key,
                 zb_key,
+                sampled_rt,
                 fb_psm,
                 key,
                 scissor_1x,
@@ -1591,6 +1664,7 @@ impl GsBackend for VulkanGsBackend {
             return;
         }
         self.last_draw_cache = None;
+        self.last_tex0_state = None;
         if overlaps_rt || overlaps_queued {
             // Defer into the same Vulkan command buffer instead of stalling on a mid-frame
             // fence: close the open draw batch so prior draws/RTs execute before the fresh
@@ -1624,6 +1698,18 @@ impl GsBackend for VulkanGsBackend {
                 // let display readout fall back to CPU VRAM until GPU draws again.
                 if hit_pages * 2 >= total.max(1) {
                     rt.has_gpu_draws = false;
+                }
+            }
+        }
+        for (&rk, &(psm, used_h)) in &self.pending_dirty_rts {
+            let eff_h = if used_h > 0 { used_h } else { RT_HEIGHT_1X };
+            let total = Self::rt_page_span(rk.fbw_blocks, psm, eff_h) as usize;
+            let start = rk.fbp_pages as usize;
+            let end = (start + total).min(512);
+            for page in start..end {
+                if (changed[page >> 6] & (1u64 << (page & 63))) != 0 {
+                    invalidated_rts.push(rk);
+                    break;
                 }
             }
         }
@@ -1698,41 +1784,56 @@ impl GsBackend for VulkanGsBackend {
             }
         }
 
-        // If this textured draw samples another RT that has dirty GPU draws,
-        // schedule a deferred downsample into `vram_buf` inside the same command buffer.
+        // If this textured draw samples another GPU color RT directly (compatible format,
+        // page-aligned base, matching width), bind that upscaled RT image in `raster.frag`
+        // at full `render_scale`x resolution instead of downsampling to 1x VRAM. Otherwise,
+        // fall back to deferred 1x RT->VRAM sync for format-reinterpreted/swizzled RTTs.
         let tex0 = Tex0Config::from_u64(prim.ctx.tex0);
-        if prim.attrs.textured && self.last_tex0_raw != Some(prim.ctx.tex0) {
-            if let Some((rtt_key, rtt_psm, rtt_h)) =
-                self.find_overlapping_dirty_rt(tex0.tbp0, Some(rt_key))
+        let sampled_rt = if prim.attrs.textured {
+            if let Some((prev_tex0, prev_dst, prev_sampled)) = self.last_tex0_state
+                && prev_tex0 == prim.ctx.tex0
+                && prev_dst == rt_key
             {
-                self.close_open_draw_runs();
-                self.frame_cmds.push(FrameCmd::SyncRtToVram {
-                    rt_key: rtt_key,
-                    height_1x: rtt_h,
-                    psm: rtt_psm,
-                });
-                self.mark_gpu_vram_overwritten(rtt_key, rtt_psm, rtt_h);
-                self.pending_dirty_rts.remove(&rtt_key);
-                if let Some(rt) = self.color_rts.get_mut(&rtt_key) {
-                    rt.dirty_in_vram = false;
+                prev_sampled
+            } else {
+                let direct = self.find_direct_sample_rt(tex0, rt_key);
+                if direct.is_none() {
+                    if let Some((rtt_key, rtt_psm, rtt_h)) =
+                        self.find_overlapping_dirty_rt(tex0.tbp0, Some(rt_key))
+                    {
+                        self.close_open_draw_runs();
+                        self.frame_cmds.push(FrameCmd::SyncRtToVram {
+                            rt_key: rtt_key,
+                            height_1x: rtt_h,
+                            psm: rtt_psm,
+                        });
+                        self.mark_gpu_vram_overwritten(rtt_key, rtt_psm, rtt_h);
+                        self.pending_dirty_rts.remove(&rtt_key);
+                        if let Some(rt) = self.color_rts.get_mut(&rtt_key) {
+                            rt.dirty_in_vram = false;
+                        }
+                        self.rebuild_dirty_rt_pages();
+                    }
+                    // Record exact sampled VRAM pages so a later overlapping CPU upload triggers a flush.
+                    let tex_mask = ps2_gs::vram::rect_page_mask(
+                        tex0.tbp0,
+                        tex0.tbw,
+                        tex0.psm,
+                        0,
+                        0,
+                        tex0.width,
+                        tex0.height,
+                    );
+                    for (dst, src) in self.sampled_vram_pages.iter_mut().zip(tex_mask) {
+                        *dst |= src;
+                    }
                 }
-                self.rebuild_dirty_rt_pages();
+                self.last_tex0_state = Some((prim.ctx.tex0, rt_key, direct));
+                direct
             }
-            // Record exact sampled VRAM pages so a later overlapping CPU upload triggers a flush.
-            let tex_mask = ps2_gs::vram::rect_page_mask(
-                tex0.tbp0,
-                tex0.tbw,
-                tex0.psm,
-                0,
-                0,
-                tex0.width,
-                tex0.height,
-            );
-            for (dst, src) in self.sampled_vram_pages.iter_mut().zip(tex_mask) {
-                *dst |= src;
-            }
-            self.last_tex0_raw = Some(prim.ctx.tex0);
-        }
+        } else {
+            None
+        };
 
         let test = TestConfig::from_u64(prim.ctx.test);
         // Handle Z-test and base Z-write settings.
@@ -1883,7 +1984,7 @@ impl GsBackend for VulkanGsBackend {
             | (((prim.pabe & 1) as u32) << 26)
             | (((prim.scanmsk & 3) as u32) << 27);
         let w6 = clut_slot;
-        let w7 = u32::from(alpha_fix);
+        let w7 = u32::from(alpha_fix) | (u32::from(sampled_rt.is_some()) << 8);
         let meta_words = [w0, w1, w2, w3, w4, w5, w6, w7];
         let meta_idx = if let Some((prev_words, prev_idx)) = self.last_meta
             && prev_words == meta_words
@@ -1915,34 +2016,37 @@ impl GsBackend for VulkanGsBackend {
             PrimType::Sprite if prim.vertex_count >= 2 => {
                 let v0 = vs[0];
                 let v1 = vs[1];
-                let x0 = ((v0.sx.min(v1.sx) + 15) >> 4) as f32;
-                let y0 = ((v0.sy.min(v1.sy) + 15) >> 4) as f32;
-                let x1 = ((v0.sx.max(v1.sx) + 15) >> 4) as f32;
-                let y1 = ((v0.sy.max(v1.sy) + 15) >> 4) as f32;
+                let (rx0_16, rx1_16, u0_16, u1_16, s0_bits, s1_bits) = if v0.sx <= v1.sx {
+                    (v0.sx, v1.sx, v0.u, v1.u, v0.s_bits, v1.s_bits)
+                } else {
+                    (v1.sx, v0.sx, v1.u, v0.u, v1.s_bits, v0.s_bits)
+                };
+                let (ry0_16, ry1_16, v0_16, v1_16, t0_bits, t1_bits) = if v0.sy <= v1.sy {
+                    (v0.sy, v1.sy, v0.v, v1.v, v0.t_bits, v1.t_bits)
+                } else {
+                    (v1.sy, v0.sy, v1.v, v0.v, v1.t_bits, v0.t_bits)
+                };
+                let x0 = ((rx0_16 + 15) >> 4) as f32;
+                let y0 = ((ry0_16 + 15) >> 4) as f32;
+                let x1 = ((rx1_16 + 15) >> 4) as f32;
+                let y1 = ((ry1_16 + 15) >> 4) as f32;
                 let z = normalize_z(v1.z, zpsm);
                 let fog = f32::from(v1.fog) * (1.0 / 255.0);
                 let rgba = [f32::from(v1.r), f32::from(v1.g), f32::from(v1.b), f32::from(v1.a)];
-                let (u0, vv0, u1, vv1, q) = if use_uv {
-                    (
-                        f32::from(v0.u) / 16.0,
-                        f32::from(v0.v) / 16.0,
-                        f32::from(v1.u) / 16.0,
-                        f32::from(v1.v) / 16.0,
-                        1.0f32,
-                    )
+                let (lu, ru, tv, bv, q) = if use_uv {
+                    let (lu, ru) = align_sprite_uv_axis(rx0_16, rx1_16, x0, x1, u0_16, u1_16);
+                    let (tv, bv) = align_sprite_uv_axis(ry0_16, ry1_16, y0, y1, v0_16, v1_16);
+                    (lu, ru, tv, bv, 1.0f32)
                 } else {
                     let q1 = f32::from_bits(v1.q_bits);
                     (
-                        f32::from_bits(v0.s_bits),
-                        f32::from_bits(v0.t_bits),
-                        f32::from_bits(v1.s_bits),
-                        f32::from_bits(v1.t_bits),
+                        f32::from_bits(s0_bits),
+                        f32::from_bits(s1_bits),
+                        f32::from_bits(t0_bits),
+                        f32::from_bits(t1_bits),
                         if q1 == 0.0 { 1.0 } else { q1 },
                     )
                 };
-                // Map UVs consistently if v0/v1 were swapped in X or Y.
-                let (lu, ru) = if v0.sx <= v1.sx { (u0, u1) } else { (u1, u0) };
-                let (tv, bv) = if v0.sy <= v1.sy { (vv0, vv1) } else { (vv1, vv0) };
                 let corners = [
                     (x0, y0, lu, tv),
                     (x1, y0, ru, tv),
@@ -2025,7 +2129,17 @@ impl GsBackend for VulkanGsBackend {
         }
         let scissor_1x = [sx0, sy0, sx1, sy1];
         let key = PipelineKey { blend_kind, ztst, depth_write, color_mask };
-        self.push_draw_run(rt_key, zb_key, fb_psm, key, scissor_1x, blend_fix, first_vertex, added);
+        self.push_draw_run(
+            rt_key,
+            zb_key,
+            sampled_rt,
+            fb_psm,
+            key,
+            scissor_1x,
+            blend_fix,
+            first_vertex,
+            added,
+        );
 
         // Emit optional second pass for `ATE` with `AFAIL = 1/2/3` (inverted alpha test
         // on failing pixels with restricted write masks).
@@ -2051,7 +2165,7 @@ impl GsBackend for VulkanGsBackend {
             }
             let key2 = PipelineKey { blend_kind, ztst, depth_write: dw2, color_mask: cm2 };
             self.push_draw_run(
-                rt_key, zb_key, fb_psm, key2, scissor_1x, blend_fix, first_v2, added,
+                rt_key, zb_key, sampled_rt, fb_psm, key2, scissor_1x, blend_fix, first_v2, added,
             );
         } else if matches!(
             prim.attrs.prim_type,
@@ -2131,7 +2245,7 @@ impl GsBackend for VulkanGsBackend {
         self.clut_staging.clear();
         self.clut_hashes.clear();
         self.last_clut_gen = 0;
-        self.last_tex0_raw = None;
+        self.last_tex0_state = None;
         self.last_rt_mark = None;
         self.last_meta = None;
         self.last_draw_cache = None;
@@ -2206,6 +2320,50 @@ impl Drop for VulkanGsBackend {
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_deinterlace);
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_fxaa);
         self.ctx.destroy_graphics_pipelines_in_place(&mut self.gfx);
+    }
+}
+
+#[inline]
+const fn rt_sample_psm_compatible(rt_psm: Psm, tex_psm: Psm) -> bool {
+    matches!(
+        (rt_psm, tex_psm),
+        (Psm::Ct32 | Psm::Ct24, Psm::Ct32 | Psm::Ct24)
+            | (Psm::Ct16, Psm::Ct16)
+            | (Psm::Ct16S, Psm::Ct16S)
+    )
+}
+
+/// Maps a PS2 `SPRITE` `UV` axis from ordered raw 12.4 endpoints `(r0_16, r1_16)`
+/// and 10.4 texel endpoints `(uv0_16, uv1_16)` onto the rounded pixel span
+/// `[p0, p1)` for Vulkan rasterization.
+///
+/// On PS2 GS hardware, pixel centers sit at integer coordinates (`px.0`) while
+/// texel centers sit at `tx + 0.5`. When a sprite uses fractional XY endpoints
+/// or `.5` texel-center UVs (e.g. `xy = 64.0..127.5`, `uv = 64.5..128.0`),
+/// shifting by `-0.5 * slope` aligns Vulkan's `px + 0.5` pixel centers (and all
+/// `scale x scale` upscaled subpixels inside `[px, px + 1)`) onto the exact
+/// intended texels without crossing swizzle or tile boundaries.
+#[inline]
+fn align_sprite_uv_axis(
+    r0_16: i32,
+    r1_16: i32,
+    p0: f32,
+    p1: f32,
+    uv0_16: u16,
+    uv1_16: u16,
+) -> (f32, f32) {
+    let u0 = f32::from(uv0_16) * (1.0 / 16.0);
+    let u1 = f32::from(uv1_16) * (1.0 / 16.0);
+    let raw_span = (r1_16 - r0_16) as f32 * (1.0 / 16.0);
+    if raw_span <= 0.0 {
+        return (u0, u1);
+    }
+    if (r0_16 & 0xF) != 0 || (r1_16 & 0xF) != 0 || (uv0_16 & 0xF) == 8 {
+        let r0 = r0_16 as f32 * (1.0 / 16.0);
+        let slope = (u1 - u0) / raw_span;
+        (u0 + (p0 - r0 - 0.5) * slope, u0 + (p1 - r0 - 0.5) * slope)
+    } else {
+        (u0, u1)
     }
 }
 
@@ -2734,5 +2892,215 @@ mod tests {
         assert_eq!(vk.runs[0].vertex_count, 6);
         assert_eq!(vk.runs[1].vertex_count, 3);
         assert_eq!(vk.runs[1].scissor_1x, [0, 0, 319, 223]);
+    }
+
+    #[test]
+    fn align_sprite_uv_axis_maps_half_pixel_ps2_tiles_without_boundary_bleed() {
+        // Shadow-buffer 64px tile copy: xy = 64.0..127.5, uv = 64.5..128.0 -> exact [64.0, 128.0).
+        let (u0, u1) =
+            align_sprite_uv_axis(64 * 16, 127 * 16 + 8, 64.0, 128.0, 64 * 16 + 8, 128 * 16);
+        assert!((u0 - 64.0).abs() < 1e-5, "u0={u0}");
+        assert!((u1 - 128.0).abs() < 1e-5, "u1={u1}");
+
+        // 2:1 vertical field-resolve strip: xy = 7.5..15.5, uv = 16.0..32.0 -> exact [16.0, 32.0).
+        let (v0, v1) = align_sprite_uv_axis(7 * 16 + 8, 15 * 16 + 8, 8.0, 16.0, 16 * 16, 32 * 16);
+        assert!((v0 - 16.0).abs() < 1e-5, "v0={v0}");
+        assert!((v1 - 32.0).abs() < 1e-5, "v1={v1}");
+
+        // Plain integer-aligned UV sprite stays unchanged.
+        let (p0, p1) = align_sprite_uv_axis(0, 64 * 16, 0.0, 64.0, 0, 64 * 16);
+        assert_eq!((p0, p1), (0.0, 64.0));
+    }
+
+    #[test]
+    fn vulkan_direct_rt_sampling_preserves_4x_detail_without_vram_downsample() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let cfg = GsRenderConfig {
+            render_scale: 4,
+            fxaa: false,
+            anisotropy: 1,
+            texture_filter: GsTextureFilter::Native,
+            deinterlace: GsDeinterlaceMode::Bob,
+        };
+        let backend = VulkanGsBackend::new(cfg).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+
+        // Display FBP=0x8C (640x448 progressive, CT24).
+        gs.set_privileged_reg(ps2_gs::Privileged::Smode2, 0x0);
+        gs.set_privileged_reg(ps2_gs::Privileged::Pmode, 0x2);
+        gs.set_privileged_reg(
+            ps2_gs::Privileged::Dispfb2,
+            0x8Cu64 | (10u64 << 9) | ((Psm::Ct24 as u64) << 15),
+        );
+        gs.set_privileged_reg(
+            ps2_gs::Privileged::Display2,
+            (3u64 << 23) | (2559u64 << 32) | (447u64 << 44),
+        );
+
+        // Pass 1: Render a crisp 4x diagonal red triangle onto black in FBP=0 (CT32, 640x448).
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, (1u64 << 32) | 0xD2, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, 0, 0);
+        // Clear FBP=0 black.
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x8000_0000, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (640u64 * 16) | ((448u64 * 16) << 16), 0);
+        // Draw red diagonal triangle: (100,100) -> (200,100) -> (200,200).
+        gs.write_reg(reg::PRIM, 3, 0);
+        gs.write_reg(reg::RGBAQ, 0x8000_00FF, 0);
+        gs.write_reg(reg::XYZ2, (100u64 * 16) | ((100u64 * 16) << 16), 0);
+        gs.write_reg(reg::XYZ2, (200u64 * 16) | ((100u64 * 16) << 16), 0);
+        gs.write_reg(reg::XYZ2, (200u64 * 16) | ((200u64 * 16) << 16), 0);
+
+        // Pass 2: Copy FBP=0 -> FBP=0x8C (CT24) via textured UV sprite sampling TBP0=0 as CT24.
+        gs.write_reg(reg::FRAME_1, 0x8Cu64 | (10u64 << 16) | ((Psm::Ct24 as u64) << 24), 0);
+        // TEX0: TBP0=0, TBW=10, PSM=CT24, TW=10(1024), TH=9(512), TFCC=DECAL(1)
+        let tex0 = (10u64 << 14)
+            | ((Psm::Ct24 as u64) << 20)
+            | (10u64 << 26)
+            | (9u64 << 30)
+            | (1u64 << 35);
+        gs.write_reg(reg::TEX0_1, tex0, 0);
+        gs.write_reg(reg::TEX1_1, 0, 0); // nearest
+        gs.write_reg(reg::TEXA, 0x80u64, 0);
+        gs.write_reg(reg::CLAMP_1, 2 | (2 << 2) | (639u64 << 14) | (447u64 << 34), 0);
+        // PRIM: Sprite(6), TME=1 (bit 4), FST/UV=1 (bit 8)
+        gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8), 0);
+        gs.write_reg(reg::RGBAQ, 0x8080_8080, 0);
+        gs.write_reg(reg::UV, 8 | (8 << 16), 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::UV, (640u64 * 16) | ((448u64 * 16) << 16), 0);
+        gs.write_reg(reg::XYZ2, (639u64 * 16 + 8) | ((447u64 * 16 + 8) << 16), 0);
+
+        // Verify direct RT sampling skipped 1x `SyncRtToVram` and bound RT0 directly.
+        {
+            let vk = gs
+                .backend_mut()
+                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                .expect("VulkanGsBackend");
+            assert!(
+                !vk.frame_cmds.iter().any(|c| matches!(c, FrameCmd::SyncRtToVram { .. })),
+                "compatible RT-to-RT draw must not schedule 1x SyncRtToVram downsample"
+            );
+            let copy_run = vk.runs.last().expect("copy run");
+            assert_eq!(
+                copy_run.sampled_rt,
+                Some(RtKey { fbp_pages: 0, fbw_blocks: 10 }),
+                "copy run must sample source RT directly"
+            );
+        }
+
+        let mut rgba = Vec::new();
+        let (w, h) = gs.readout_display_frame_scaled(&mut rgba);
+        assert_eq!((w, h), (2560, 1792));
+
+        // Along diagonal x == y at 1x cell (150, 150) -> 4x block [600..604, 600..604]:
+        // upper-right subpixel (603, 600) must be bright red while lower-left subpixel (600, 603)
+        // must remain black, proving 4x subpixel detail survived RT-to-RT sampling.
+        let hi_idx = (600 * 2560 + 603) * 4;
+        let lo_idx = (603 * 2560 + 600) * 4;
+        assert!(
+            rgba[hi_idx] > 230 && rgba[lo_idx] < 20,
+            "expected sharp 4x diagonal inside 1x cell: hi={:?}, lo={:?}",
+            &rgba[hi_idx..hi_idx + 4],
+            &rgba[lo_idx..lo_idx + 4]
+        );
+    }
+
+    #[test]
+    fn vulkan_upscaled_interlaced_deinterlace_is_monotonic_without_sawtooth_or_ghosting() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let cfg = GsRenderConfig {
+            render_scale: 4,
+            fxaa: false,
+            anisotropy: 1,
+            texture_filter: GsTextureFilter::Native,
+            deinterlace: GsDeinterlaceMode::Bob,
+        };
+        let backend = VulkanGsBackend::new(cfg).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.set_privileged_reg(ps2_gs::Privileged::Smode2, 0x3);
+        gs.set_privileged_reg(ps2_gs::Privileged::Pmode, 0x2);
+        gs.set_privileged_reg(ps2_gs::Privileged::Dispfb2, 10u64 << 9);
+        gs.set_privileged_reg(
+            ps2_gs::Privileged::Display2,
+            (3u64 << 23) | (2559u64 << 32) | (447u64 << 44),
+        );
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, (1u64 << 32) | 0x8C, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (223u64 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, 0, 0);
+
+        // Draw a smooth vertical Gouraud gradient from 0 at y=0 to 240 at y=224 across 3 fields.
+        let mut out = Vec::new();
+        for f in 0..3 {
+            gs.odd_field = (f & 1) != 0;
+            // PRIM: TriangleStrip(4) with IIP=1 (bit 3, Gouraud)
+            gs.write_reg(reg::PRIM, 4 | (1 << 3), 0);
+            gs.write_reg(reg::RGBAQ, 0x8000_0000, 0);
+            gs.write_reg(reg::XYZ2, 0, 0);
+            gs.write_reg(reg::RGBAQ, 0x8000_0000, 0);
+            gs.write_reg(reg::XYZ2, 640u64 * 16, 0);
+            gs.write_reg(reg::RGBAQ, 0x80F0_F0F0, 0);
+            gs.write_reg(reg::XYZ2, (224u64 * 16) << 16, 0);
+            gs.write_reg(reg::RGBAQ, 0x80F0_F0F0, 0);
+            gs.write_reg(reg::XYZ2, (640u64 * 16) | ((224u64 * 16) << 16), 0);
+            let dims = gs.readout_display_frame_scaled(&mut out);
+            assert_eq!(dims, (2560, 1792));
+        }
+
+        // Verify central column is monotonically non-decreasing (no 4px sawtooth inversions).
+        let mut prev = out[(16 * 2560 + 1280) * 4];
+        for y in 17..1776 {
+            let cur = out[(y * 2560 + 1280) * 4];
+            assert!(
+                cur + 1 >= prev,
+                "4x deinterlaced gradient inverted at y={y}: prev={prev}, cur={cur}"
+            );
+            prev = cur;
+        }
+
+        // Verify 1-field transient motion rejection (zero 50% ghosting when an object appears
+        // on `prev_opp` only and disappears on `curr`, leaving `curr == prev_same == black`).
+        let draw_solid = |gs: &mut Gs, y0: u64, y1: u64, rgba: u64| {
+            gs.write_reg(reg::PRIM, 6, 0);
+            gs.write_reg(reg::RGBAQ, rgba, 0);
+            gs.write_reg(reg::XYZ2, (y0 * 16) << 16, 0);
+            gs.write_reg(reg::XYZ2, (640u64 * 16) | ((y1 * 16) << 16), 0);
+        };
+        // Even field (prev_same): all black.
+        gs.odd_field = false;
+        draw_solid(&mut gs, 0, 224, 0x8000_0000);
+        gs.readout_display_frame_scaled(&mut out);
+        // Odd field (prev_opp): bright white band in center.
+        gs.odd_field = true;
+        draw_solid(&mut gs, 0, 224, 0x8000_0000);
+        draw_solid(&mut gs, 80, 140, 0x80FF_FFFF);
+        gs.readout_display_frame_scaled(&mut out);
+        // Next even field (curr): all black again -> center must be pure black (zero ghosting).
+        gs.odd_field = false;
+        draw_solid(&mut gs, 0, 224, 0x8000_0000);
+        gs.readout_display_frame_scaled(&mut out);
+        let ghost_px = out[(880 * 2560 + 1280) * 4];
+        assert!(
+            ghost_px <= 2,
+            "1-field transient object must not ghost onto next black field, got {ghost_px}"
+        );
     }
 }
