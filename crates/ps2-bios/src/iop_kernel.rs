@@ -3891,27 +3891,44 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.nop();
 
     // 0Ah sceSifAddCmdHandler($a0 = cid, $a1 = handler, $a2 = harg)
+    // Updates an existing slot matching `cid` in-place, otherwise claims the first free slot.
     b.asm.bind(lbl_add_handler);
     b.asm.addiu(reg::T0, reg::ZERO, STATE_SIF_USR_CMDS);
     b.asm.addiu(reg::T1, reg::ZERO, STATE_SIF_USR_CMDS + 192);
+    b.asm.mov(reg::T4, reg::ZERO); // first free slot pointer
     let ah_loop = b.asm.here();
     let ah_next = b.asm.new_label();
+    let ah_check_cid = b.asm.new_label();
+    let ah_store = b.asm.new_label();
     let ah_done = b.asm.new_label();
-    b.asm.beq(reg::T0, reg::T1, ah_done);
+    b.asm.beq(reg::T0, reg::T1, ah_store);
     b.asm.nop();
-    b.asm.lw(reg::T2, reg::T0, 4); // fn
+    b.asm.lw(reg::T2, reg::T0, 0); // cid
+    b.asm.lw(reg::T3, reg::T0, 4); // fn
     b.asm.nop();
-    b.asm.bne(reg::T2, reg::ZERO, ah_next);
+    b.asm.bne(reg::T3, reg::ZERO, ah_check_cid);
     b.asm.nop();
-    b.asm.sw(reg::A0, reg::T0, 0);
-    b.asm.sw(reg::A1, reg::T0, 4);
-    b.asm.sw(reg::A2, reg::T0, 8);
-    b.asm.beq(reg::ZERO, reg::ZERO, ah_done);
+    b.asm.bne(reg::T4, reg::ZERO, ah_next);
+    b.asm.nop();
+    b.asm.mov(reg::T4, reg::T0);
+    b.asm.beq(reg::ZERO, reg::ZERO, ah_next);
+    b.asm.nop();
+    b.asm.bind(ah_check_cid);
+    b.asm.bne(reg::T2, reg::A0, ah_next);
+    b.asm.nop();
+    b.asm.mov(reg::T4, reg::T0);
+    b.asm.beq(reg::ZERO, reg::ZERO, ah_store);
     b.asm.nop();
     b.asm.bind(ah_next);
     b.asm.addiu(reg::T0, reg::T0, 12);
     b.asm.beq(reg::ZERO, reg::ZERO, ah_loop);
     b.asm.nop();
+    b.asm.bind(ah_store);
+    b.asm.beq(reg::T4, reg::ZERO, ah_done);
+    b.asm.nop();
+    b.asm.sw(reg::A0, reg::T4, 0);
+    b.asm.sw(reg::A1, reg::T4, 4);
+    b.asm.sw(reg::A2, reg::T4, 8);
     b.asm.bind(ah_done);
     b.asm.jr(reg::RA);
     b.asm.nop();
@@ -3940,15 +3957,17 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 0Ch/0Dh sceSifSendCmd($a0 = cid, $a1 = pkt, $a2 = psize, $a3 = src_extra)
-    // Populates `SifCmdHeader` in `$a1` and sends to EE receive buffer over SIF0.
+    // 0Ch/0Dh sceSifSendCmd / isceSifSendCmd($a0 = cid, $a1 = pkt, $a2 = psize,
+    // $a3 = src_extra, sp+16 = dest_extra, sp+20 = size_extra):
+    // Populates `SifCmdHeader` in `$a1` (including `dsize`/`dest` when an extra
+    // payload is supplied) and transfers optional extra data + command packet
+    // to EE over SIF0 (`ps2tek`, "BIOS IOP SIFCMD", "SIF RPC Basics").
     b.asm.bind(lbl_send_cmd);
-    b.asm.addiu(reg::SP, reg::SP, -16);
-    b.asm.sw(reg::RA, reg::SP, 0);
-    b.asm.andi(reg::T0, reg::A2, 0xFF);
-    b.asm.sw(reg::T0, reg::A1, 0); // psize | dsize=0
-    b.asm.sw(reg::ZERO, reg::A1, 4); // dest=0
-    b.asm.sw(reg::A0, reg::A1, 8); // cid
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::RA, reg::SP, 16);
+    b.asm.lw(reg::T4, reg::SP, 48); // caller sp+16 = dest_extra
+    b.asm.lw(reg::T5, reg::SP, 52); // caller sp+20 = size_extra
+    b.asm.sw(reg::A0, reg::A1, 8); // pkt->cid = cid (fills load-delay slot)
     b.asm.lw(reg::T1, reg::ZERO, STATE_SIF_EE_RECV);
     b.asm.nop();
     let sc_have_ee = b.asm.new_label();
@@ -3958,17 +3977,48 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.lw(reg::T1, reg::T2, 0);
     b.asm.nop();
     b.asm.bind(sc_have_ee);
+    let sc_no_extra = b.asm.new_label();
+    let sc_send = b.asm.new_label();
+    b.asm.beq(reg::A3, reg::ZERO, sc_no_extra);
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, sc_no_extra);
+    b.asm.nop();
+    b.asm.blez(reg::T5, sc_no_extra);
+    b.asm.nop();
+    // 2-descriptor batch: [0] extra payload (`cnt`), [1] command packet (`INT_O | ERT`).
+    b.asm.andi(reg::T0, reg::A2, 0xFF);
+    b.asm.sll(reg::T3, reg::T5, 8);
+    b.asm.or(reg::T0, reg::T0, reg::T3);
+    b.asm.sw(reg::T0, reg::A1, 0); // psize | (dsize << 8)
+    b.asm.sw(reg::T4, reg::A1, 4); // dest = dest_extra
+    b.asm.sw(reg::A3, reg::ZERO, STATE_SIFCMD_DMA_LIST);
+    b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 4);
+    b.asm.sw(reg::T5, reg::ZERO, STATE_SIFCMD_DMA_LIST + 8);
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
+    b.asm.sw(reg::A1, reg::ZERO, STATE_SIFCMD_DMA_LIST + 16);
+    b.asm.sw(reg::T1, reg::ZERO, STATE_SIFCMD_DMA_LIST + 20);
+    b.asm.sw(reg::A2, reg::ZERO, STATE_SIFCMD_DMA_LIST + 24);
+    b.asm.addiu(reg::T2, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
+    b.asm.sw(reg::T2, reg::ZERO, STATE_SIFCMD_DMA_LIST + 28);
+    b.asm.addiu(reg::A1, reg::ZERO, 2);
+    b.asm.beq(reg::ZERO, reg::ZERO, sc_send);
+    b.asm.nop();
+    b.asm.bind(sc_no_extra);
+    b.asm.andi(reg::T0, reg::A2, 0xFF);
+    b.asm.sw(reg::T0, reg::A1, 0); // psize | dsize=0
+    b.asm.sw(reg::ZERO, reg::A1, 4); // dest=0
     b.asm.sw(reg::A1, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.asm.sw(reg::T1, reg::ZERO, STATE_SIFCMD_DMA_LIST + 4);
     b.asm.sw(reg::A2, reg::ZERO, STATE_SIFCMD_DMA_LIST + 8);
     b.asm.addiu(reg::T2, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
     b.asm.sw(reg::T2, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
-    b.asm.addiu(reg::A0, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.asm.bind(sc_send);
+    b.asm.addiu(reg::A0, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
-    b.asm.lw(reg::RA, reg::SP, 0);
-    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.lw(reg::RA, reg::SP, 16);
+    b.asm.addiu(reg::SP, reg::SP, 32);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -4366,13 +4416,17 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
 
     // ------------------------------------------------------------------------
     // SIF1 incoming command & RPC dispatcher (invoked when DICR2.27 fires).
-    // Reads packet from `STATE_SIF_IOP_RECV` (`0x0000_3000`).
-    // Stack frame (64 B): `SP+0..15` = MIPS O32 callee argument home area;
+    // Copies up to 128 bytes from `STATE_SIF_IOP_RECV` (`0x0000_3000`) into
+    // `SP+64..191`, clears the mailbox header so stale packets cannot replay,
+    // and passes the intact `SifCmdHeader` + payload in `$s0` (`SP+64`) to all
+    // system and user command handlers (`ps2tek`, "SIF RPC Basics").
+    // Stack frame (192 B): `SP+0..15` = MIPS O32 callee argument home area;
     // `SP+16..36` = saved `$s0..$s4, $ra`;
-    // `SP+40..52` = saved `CALL` header (`rec_id`, `pkt_addr`, `rpc_id`, `client`).
+    // `SP+40..52` = saved `CALL` header (`rec_id`, `pkt_addr`, `rpc_id`, `client`);
+    // `SP+64..191` = 128-byte local copy of incoming SIF1 packet.
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_dispatch_sif1);
-    b.asm.addiu(reg::SP, reg::SP, -64);
+    b.asm.addiu(reg::SP, reg::SP, -192);
     b.asm.sw(reg::S0, reg::SP, 16);
     b.asm.sw(reg::S1, reg::SP, 20);
     b.asm.sw(reg::S2, reg::SP, 24);
@@ -4380,10 +4434,10 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::S4, reg::SP, 32);
     b.asm.sw(reg::RA, reg::SP, 36);
 
-    b.asm.lw(reg::S0, reg::ZERO, STATE_SIF_IOP_RECV); // pkt ptr (0x3000)
+    b.asm.lw(reg::T6, reg::ZERO, STATE_SIF_IOP_RECV); // mailbox ptr (0x3000)
     b.asm.nop();
-    b.asm.lw(reg::T0, reg::S0, 0); // psize
-    b.asm.lw(reg::S1, reg::S0, 8); // cid
+    b.asm.lw(reg::T0, reg::T6, 0); // psize | (dsize << 8)
+    b.asm.lw(reg::S1, reg::T6, 8); // cid
     b.asm.nop();
 
     let try_sreg = b.asm.new_label();
@@ -4396,13 +4450,28 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     let disp_done = b.asm.new_label();
 
     // Ignore non-command SIF1 DMAs (e.g., raw EE->IOP data transfers with IRQ/END
-    // targeting another IOP address) when SMCOM has no pending command, and clear
-    // the header immediately so this packet cannot be re-dispatched later.
+    // targeting another IOP address) when SMCOM has no pending command.
     b.asm.or(reg::T0, reg::T0, reg::S1);
     b.asm.beq(reg::T0, reg::ZERO, disp_done);
     b.asm.nop();
-    b.asm.sw(reg::ZERO, reg::S0, 0);
-    b.asm.sw(reg::ZERO, reg::S0, 8);
+
+    // Copy 32 words (128 B, full SIFCMD packet window) to `SP+64` so user
+    // handlers observe the unmodified `SifCmdHeader` (`psize`, `dsize`, `cid`),
+    // then clear mailbox header words `0` and `8` to prevent re-dispatch.
+    b.asm.mov(reg::T0, reg::T6);
+    b.asm.addiu(reg::S0, reg::SP, 64);
+    b.asm.mov(reg::T1, reg::S0);
+    b.asm.addiu(reg::T2, reg::ZERO, 32);
+    let pkt_cp = b.asm.here();
+    b.asm.lw(reg::T3, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 4);
+    b.asm.sw(reg::T3, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 4);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, pkt_cp);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::T6, 0);
+    b.asm.sw(reg::ZERO, reg::T6, 8);
 
     // 80000000h CHANGE_SADDR: `STATE_SIF_EE_RECV = pkt[+16]`.
     b.asm.li32(reg::T0, SIF_CMD_CHANGE_SADDR);
@@ -4827,6 +4896,15 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::ZERO, reg::T3, 4);
     b.asm.li32(reg::T7, SIF_CMD_RPC_END);
     b.asm.sw(reg::T7, reg::T3, 8);
+    b.asm.sw(reg::ZERO, reg::T3, 12);
+    b.asm.lw(reg::T7, reg::S0, 16); // rec_id
+    b.asm.lw(reg::T8, reg::S0, 20); // pkt_addr
+    b.asm.sw(reg::T7, reg::T3, 16);
+    b.asm.sw(reg::T8, reg::T3, 20);
+    b.asm.lw(reg::T7, reg::S0, 24); // rpc_id
+    b.asm.lw(reg::T8, reg::S0, 28); // receive (client)
+    b.asm.sw(reg::T7, reg::T3, 24);
+    b.asm.sw(reg::T8, reg::T3, 28);
     b.asm.sw(reg::S1, reg::T3, 32);
     b.asm.bal(sub_ee_recv);
     b.asm.nop();
@@ -4864,8 +4942,11 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.bne(reg::T2, reg::S1, usr_next);
     b.asm.nop();
     b.asm.mov(reg::A0, reg::S0);
+    b.asm.addiu(reg::T5, reg::ZERO, 1);
+    b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
     b.asm.jalr(reg::RA, reg::T3);
     b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
     b.asm.beq(reg::ZERO, reg::ZERO, disp_done);
     b.asm.nop();
     b.asm.bind(usr_next);
@@ -4880,8 +4961,11 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.beq(reg::T0, reg::ZERO, no_sif1_cb);
     b.asm.nop();
+    b.asm.addiu(reg::T5, reg::ZERO, 1);
+    b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
     b.asm.jalr(reg::RA, reg::T0);
     b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
     b.asm.bind(no_sif1_cb);
     b.asm.lw(reg::S0, reg::SP, 16);
     b.asm.lw(reg::S1, reg::SP, 20);
@@ -4889,7 +4973,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.lw(reg::S3, reg::SP, 28);
     b.asm.lw(reg::S4, reg::SP, 32);
     b.asm.lw(reg::RA, reg::SP, 36);
-    b.asm.addiu(reg::SP, reg::SP, 64);
+    b.asm.addiu(reg::SP, reg::SP, 192);
     b.asm.jr(reg::RA);
     b.asm.nop();
 

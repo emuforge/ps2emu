@@ -902,6 +902,9 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     let lbl_init = b.asm.new_label();
     let lbl_standby = b.asm.new_label();
     let lbl_read = b.asm.new_label();
+    let lbl_read_raw = b.asm.new_label();
+    let lbl_fire_cb = b.asm.new_label();
+    let lbl_wait_ncmd_and_cb = b.asm.new_label();
     let lbl_seek = b.asm.new_label();
     let lbl_get_err = b.asm.new_label();
     let lbl_get_toc = b.asm.new_label();
@@ -934,6 +937,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
         (0x27, lbl_ret_one),
         (0x33, lbl_ret_one),
         (0x4B, lbl_ret_one),
+        (0x72, lbl_ret_one),
     ]);
     let exp_tbl = b.emit_export_table(EXPORT_NAME_CDVDMAN, 0x0101, &exports);
     let lc_stubs = b.emit_import_table(EXPORT_NAME_LOADCORE, 0x0101, &[0x06]);
@@ -945,13 +949,13 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.emit_bytes_padded(b"cdrom\0");
 
     // 00h _start: register `"cdvdman"` exports, publish `lbl_search_file` /
-    // `lbl_read` hooks for `IOMAN` `cdrom0:` access, and register `"cdrom"`.
+    // `lbl_read_raw` hooks for `IOMAN` `cdrom0:` access, and register `"cdrom"`.
     b.asm.bind(lbl_start);
     b.asm.addiu(reg::SP, reg::SP, -16);
     b.asm.sw(reg::RA, reg::SP, 0);
     b.la_reloc(reg::T0, lbl_search_file);
     b.asm.sw(reg::T0, reg::ZERO, STATE_CDVD_SEARCH_FN);
-    b.la_reloc(reg::T0, lbl_read);
+    b.la_reloc(reg::T0, lbl_read_raw);
     b.asm.sw(reg::T0, reg::ZERO, STATE_CDVD_READ_FN);
     b.la_reloc(reg::A0, exp_tbl);
     b.jal_reloc(imp_reg_lib);
@@ -979,20 +983,38 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 05h sceCdStandby(): N-command 02h (`Standby`).
+    // 05h sceCdStandby(): N-command 02h (`Standby`) + completion callback (5).
     b.asm.bind(lbl_standby);
     b.asm.li32(reg::T0, IOP_CDVD_BASE);
     b.asm.addiu(reg::T1, reg::ZERO, 0x02);
     b.asm.sb(reg::T1, reg::T0, 0x00);
-    b.asm.addiu(reg::V0, reg::ZERO, 1);
-    b.asm.jr(reg::RA);
+    b.asm.addiu(reg::A0, reg::ZERO, 5); // SCECdFuncStandby
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_wait_ncmd_and_cb);
     b.asm.nop();
 
     // 06h sceCdRead($a0 = lbn, $a1 = sectors, $a2 = buff, $a3 = mode_ptr):
-    // Reads `sectors` 2048-byte user sectors via real `ps2-cdvd` N-cmd `06h`
-    // (CD, 2048 B) or `08h` (DVD, 2064 B -> strips 12-byte DVD header + 4-byte
-    // EDC) through IOP DMA ch 3 (`1F80_10B0h`) using `IOP_CDVD_SECTOR_BUF`.
+    // Executes `lbl_read_raw`, then fires any `sceCdCallback` (`25h`) with
+    // `SCECdFuncRead` (`1`).
     b.asm.bind(lbl_read);
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::RA, reg::SP, 16);
+    b.jal_reloc(lbl_read_raw);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::ZERO, 1); // SCECdFuncRead
+    b.jal_reloc(lbl_fire_cb);
+    b.asm.nop();
+    b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.lw(reg::RA, reg::SP, 16);
+    b.asm.addiu(reg::SP, reg::SP, 32);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // Internal sector read (used by `06h`, `0Ah sceCdSearchFile`, and `IOMAN`
+    // `cdrom0:`): reads `sectors` 2048-byte user sectors via real `ps2-cdvd`
+    // N-cmd `06h` (CD, 2048 B) or `08h` (DVD, 2064 B -> strips 12-byte DVD
+    // header + 4-byte EDC) through IOP DMA ch 3 (`1F80_10B0h`) using
+    // `IOP_CDVD_SECTOR_BUF` without firing user `sceCdCallback`.
+    b.asm.bind(lbl_read_raw);
     b.asm.addiu(reg::SP, reg::SP, -56);
     b.asm.sw(reg::S0, reg::SP, 16);
     b.asm.sw(reg::S1, reg::SP, 20);
@@ -1175,7 +1197,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 07h sceCdSeek($a0 = lbn): 4-byte LE lbn + N-cmd 05h.
+    // 07h sceCdSeek($a0 = lbn): 4-byte LE lbn + N-cmd 05h + callback (4).
     b.asm.bind(lbl_seek);
     b.asm.li32(reg::T0, IOP_CDVD_BASE);
     b.asm.sb(reg::A0, reg::T0, 0x01);
@@ -1187,8 +1209,8 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.sb(reg::T1, reg::T0, 0x01);
     b.asm.addiu(reg::T1, reg::ZERO, 0x05);
     b.asm.sb(reg::T1, reg::T0, 0x00);
-    b.asm.addiu(reg::V0, reg::ZERO, 1);
-    b.asm.jr(reg::RA);
+    b.asm.addiu(reg::A0, reg::ZERO, 4); // SCECdFuncSeek
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_wait_ncmd_and_cb);
     b.asm.nop();
 
     // 08h sceCdGetError()
@@ -1279,7 +1301,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
     b.asm.mov(reg::A3, reg::ZERO);
-    b.jal_reloc(lbl_read);
+    b.jal_reloc(lbl_read_raw);
     b.asm.nop();
 
     b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
@@ -1407,7 +1429,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
     b.asm.mov(reg::A3, reg::ZERO);
-    b.jal_reloc(lbl_read);
+    b.jal_reloc(lbl_read_raw);
     b.asm.nop();
 
     // Walk directory records in `IOP_CDVD_SECTOR_BUF` (`T0 = rec_ptr`, `T8 = sec_end`).
@@ -1599,7 +1621,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
     b.asm.mov(reg::A3, reg::ZERO);
-    b.jal_reloc(lbl_read);
+    b.jal_reloc(lbl_read_raw);
     b.asm.nop();
 
     b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
@@ -1632,7 +1654,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
     b.asm.mov(reg::A3, reg::ZERO);
-    b.jal_reloc(lbl_read);
+    b.jal_reloc(lbl_read_raw);
     b.asm.nop();
 
     b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
@@ -1686,7 +1708,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
     b.asm.mov(reg::A3, reg::ZERO);
-    b.jal_reloc(lbl_read);
+    b.jal_reloc(lbl_read_raw);
     b.asm.nop();
 
     b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
@@ -1774,7 +1796,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
     b.asm.mov(reg::A3, reg::ZERO);
-    b.jal_reloc(lbl_read);
+    b.jal_reloc(lbl_read_raw);
     b.asm.nop();
 
     b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
@@ -1831,7 +1853,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
     b.asm.mov(reg::A3, reg::ZERO);
-    b.jal_reloc(lbl_read);
+    b.jal_reloc(lbl_read_raw);
     b.asm.nop();
     b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
     b.asm.mov(reg::T1, reg::S7);
@@ -1995,7 +2017,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.asm.li32(reg::A2, IOP_CDVD_SECTOR_BUF);
     b.asm.mov(reg::A3, reg::ZERO);
-    b.jal_reloc(lbl_read);
+    b.jal_reloc(lbl_read_raw);
     b.asm.nop();
 
     b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
@@ -2130,12 +2152,77 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 0Fh sceCdStop(): N-cmd 03h.
+    // 0Fh sceCdStop(): N-cmd 03h + completion callback (6).
     b.asm.bind(lbl_stop);
     b.asm.li32(reg::T0, IOP_CDVD_BASE);
     b.asm.addiu(reg::T1, reg::ZERO, 0x03);
     b.asm.sb(reg::T1, reg::T0, 0x00);
+    b.asm.addiu(reg::A0, reg::ZERO, 6); // SCECdFuncStop
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_wait_ncmd_and_cb);
+    b.asm.nop();
+
+    // Internal helper: waits for N_STATUS BUSY == 0 (yielding on worker threads
+    // outside interrupt context), then invokes `lbl_fire_cb($a0)` and returns 1.
+    b.asm.bind(lbl_wait_ncmd_and_cb);
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::RA, reg::SP, 20);
+    b.asm.mov(reg::S0, reg::A0); // func_code
+    b.asm.li32(reg::T0, IOP_CDVD_BASE);
+    let wn_loop = b.asm.here();
+    let wn_done = b.asm.new_label();
+    b.asm.lbu(reg::T1, reg::T0, 0x01); // N_STATUS
+    b.asm.nop();
+    b.asm.andi(reg::T1, reg::T1, 0x80); // BUSY
+    b.asm.beq(reg::T1, reg::ZERO, wn_done);
+    b.asm.nop();
+    b.asm.lw(reg::T8, reg::ZERO, STATE_TH_CUR_TID);
+    b.asm.lw(reg::T9, reg::ZERO, STATE_CDVD_YIELD_FN);
+    b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.sltiu(reg::T8, reg::T8, 2);
+    b.asm.bne(reg::T8, reg::ZERO, wn_loop);
+    b.asm.nop();
+    b.asm.bne(reg::T4, reg::ZERO, wn_loop);
+    b.asm.nop();
+    b.asm.beq(reg::T9, reg::ZERO, wn_loop);
+    b.asm.nop();
+    b.asm.jalr(reg::RA, reg::T9);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_CDVD_BASE);
+    b.asm.beq(reg::ZERO, reg::ZERO, wn_loop);
+    b.asm.nop();
+    b.asm.bind(wn_done);
+    b.asm.mov(reg::A0, reg::S0);
+    b.jal_reloc(lbl_fire_cb);
+    b.asm.nop();
     b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::RA, reg::SP, 20);
+    b.asm.addiu(reg::SP, reg::SP, 32);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // Internal helper: invokes `STATE_CDVD_CALLBACK_FN($a0)` inside interrupt
+    // context (`STATE_INTR_DEPTH = 1`), preserving prior depth across calls.
+    b.asm.bind(lbl_fire_cb);
+    b.asm.lw(reg::T0, reg::ZERO, STATE_CDVD_CALLBACK_FN);
+    b.asm.nop();
+    let cb_skip = b.asm.new_label();
+    b.asm.beq(reg::T0, reg::ZERO, cb_skip);
+    b.asm.nop();
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::RA, reg::SP, 20);
+    b.asm.lw(reg::S0, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.addiu(reg::T1, reg::ZERO, 1);
+    b.asm.sw(reg::T1, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.jalr(reg::RA, reg::T0);
+    b.asm.nop();
+    b.asm.sw(reg::S0, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::RA, reg::SP, 20);
+    b.asm.addiu(reg::SP, reg::SP, 32);
+    b.asm.bind(cb_skip);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -3788,8 +3875,41 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.bind(bt_core1);
     b.asm.li32(reg::T7, IOP_DMA_HI_BASE);
     b.asm.bind(bt_arm);
-    b.asm.sw(reg::T4, reg::T7, 0x0); // MADR = half 0 start
-    b.asm.srl(reg::T6, reg::T5, 6); // blocks = half_size / 64
+    // Support `SD_TRANS_MODE_WRITE_FROM` (`(mode & 3) == 3`): 5th arg at `16($sp)`
+    // gives the initial IOP start address within `[buf, buf + size)`.
+    b.asm.mov(reg::T8, reg::T4); // initial MADR = buf
+    b.asm.mov(reg::T9, reg::T5); // initial remaining bytes in half = half_size
+    b.asm.andi(reg::T2, reg::A1, 3);
+    b.asm.addiu(reg::T3, reg::ZERO, 3);
+    let bt_start_ready = b.asm.new_label();
+    b.asm.bne(reg::T2, reg::T3, bt_start_ready);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::SP, 16); // start_addr
+    b.asm.li32(reg::T3, 0x001F_FFFF);
+    b.asm.and(reg::T2, reg::T2, reg::T3);
+    b.asm.addu(reg::T3, reg::T4, reg::A3); // buf_end = buf + size
+    b.asm.sltu(reg::T6, reg::T2, reg::T4); // start < buf?
+    b.asm.bne(reg::T6, reg::ZERO, bt_start_ready);
+    b.asm.nop();
+    b.asm.sltu(reg::T6, reg::T2, reg::T3); // start < buf_end?
+    b.asm.beq(reg::T6, reg::ZERO, bt_start_ready);
+    b.asm.nop();
+    b.asm.mov(reg::T8, reg::T2); // MADR = start_addr
+    b.asm.addu(reg::T6, reg::T4, reg::T5); // half1 = buf + half_size
+    let bt_wf_h0 = b.asm.new_label();
+    b.asm.sltu(reg::T9, reg::T2, reg::T6); // start < half1?
+    b.asm.bne(reg::T9, reg::ZERO, bt_wf_h0);
+    b.asm.nop();
+    b.asm.addiu(reg::T9, reg::ZERO, 1);
+    b.asm.sw(reg::T9, reg::T1, 68); // sd_block_half_idx[chan] = 1
+    b.asm.subu(reg::T9, reg::T3, reg::T2); // rem = buf_end - start_addr
+    b.asm.beq(reg::ZERO, reg::ZERO, bt_start_ready);
+    b.asm.nop();
+    b.asm.bind(bt_wf_h0);
+    b.asm.subu(reg::T9, reg::T6, reg::T2); // rem = half1 - start_addr
+    b.asm.bind(bt_start_ready);
+    b.asm.sw(reg::T8, reg::T7, 0x0); // MADR
+    b.asm.srl(reg::T6, reg::T9, 6); // blocks = rem / 64
     let bt_blocks_ok = b.asm.new_label();
     b.asm.bne(reg::T6, reg::ZERO, bt_blocks_ok);
     b.asm.nop();
@@ -4142,6 +4262,12 @@ pub fn build_libsd_irx() -> Vec<u8> {
 
 /// Builds the `rom0:SDRDRV` relocatable ELF32 IRX (`sceSdRemote` SIF RPC server
 /// `80000701h` bridging EE sound-remote calls to `LIBSD`).
+///
+/// Forwards `0x8000..=0x8100` (`rSdInit` through `rSdBlockTransStatus`, step
+/// `0x10`, mapping 1-to-1 to `LIBSD` exports `04h..=14h`) and `0x81A0`
+/// (`rSdStopTrans` -> `LIBSD` `1Eh`), passing up to five arguments
+/// (`buf+4..+20`, 5th argument at `16($sp)`) and writing the return value to
+/// `buf+0`.
 #[must_use]
 pub fn build_sdrdrv_irx() -> Vec<u8> {
     let mut b = IrxBuilder::new();
@@ -4152,8 +4278,14 @@ pub fn build_sdrdrv_irx() -> Vec<u8> {
     let imp_alloc = sm_stubs[0];
     let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11]);
     let imp_reg_rpc = sc_stubs[0];
-    let sd_stubs = b.emit_import_table(EXPORT_NAME_LIBSD, 0x0101, &[0x04]);
-    let imp_sd_init = sd_stubs[0];
+    let sd_stubs = b.emit_import_table(
+        EXPORT_NAME_LIBSD,
+        0x0101,
+        &[
+            0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11,
+            0x12, 0x13, 0x14, 0x1E,
+        ],
+    );
 
     // 00h _start: allocate 512 B (SifRpcServerData + 384 B buffer) and register 80000701h.
     b.asm.bind(lbl_start);
@@ -4176,13 +4308,6 @@ pub fn build_sdrdrv_irx() -> Vec<u8> {
     b.asm.sw(reg::ZERO, reg::SP, 24);
     b.jal_reloc(imp_reg_rpc);
     b.asm.nop();
-    // Allocate 32 KB (16-sector) staging buffer for multi-sector `sceCdRead` / `StRead`.
-    b.asm.mov(reg::A0, reg::ZERO);
-    b.asm.li32(reg::A1, 32768);
-    b.asm.mov(reg::A2, reg::ZERO);
-    b.jal_reloc(imp_alloc);
-    b.asm.nop();
-    b.asm.sw(reg::V0, reg::ZERO, STATE_CDVD_READ_BUF);
 
     b.asm.bind(done);
     b.asm.mov(reg::V0, reg::ZERO);
@@ -4191,52 +4316,79 @@ pub fn build_sdrdrv_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 80000701h sceSdRemote RPC: invokes `LIBSD::sceSdInit` on `0x8000`,
-    // returns 0 (success) or 1 (transfer complete) for status queries.
+    // 80000701h sceSdRemote RPC: dispatches `cmd = buf[0]` (or `$a0` if `buf[0]`
+    // is not `0x8xxx`) to the corresponding `LIBSD` export with arguments from
+    // `buf[4..=20]` and stores the return value in `buf[0]`.
+    // Stack frame (48 B): `0..15` O32 arg home, `16($sp)` 5th arg, `24($sp)` `$s0`, `28($sp)` `$ra`.
     b.asm.bind(lbl_rpc);
-    b.asm.addiu(reg::SP, reg::SP, -16);
-    b.asm.sw(reg::S0, reg::SP, 0);
-    b.asm.sw(reg::RA, reg::SP, 4);
+    b.asm.addiu(reg::SP, reg::SP, -48);
+    b.asm.sw(reg::S0, reg::SP, 24);
+    b.asm.sw(reg::RA, reg::SP, 28);
     b.asm.mov(reg::S0, reg::A1);
-    b.asm.lw(reg::T0, reg::S0, 0); // command word
+
+    // Select command ID from `buf[0]` (masked to 16 bits), falling back to `$a0` (`fno`).
+    b.asm.lw(reg::T0, reg::S0, 0);
     b.asm.nop();
-    let not_init = b.asm.new_label();
-    let not_stat = b.asm.new_label();
-    let ret = b.asm.new_label();
-    b.asm.li32(reg::T1, 0x8000); // rSdInit
-    b.asm.bne(reg::T0, reg::T1, not_init);
+    b.asm.andi(reg::T0, reg::T0, 0xFFFF);
+    b.asm.andi(reg::T1, reg::T0, 0xF000);
+    b.asm.li32(reg::T2, 0x8000);
+    let cmd_ready = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::T2, cmd_ready);
     b.asm.nop();
+    b.asm.andi(reg::T0, reg::A0, 0xFFFF);
+    b.asm.bind(cmd_ready);
+
+    // Preload all 5 arguments from `buf+4..+20`.
     b.asm.lw(reg::A0, reg::S0, 4);
+    b.asm.lw(reg::A1, reg::S0, 8);
+    b.asm.lw(reg::A2, reg::S0, 12);
+    b.asm.lw(reg::A3, reg::S0, 16);
+    b.asm.lw(reg::T3, reg::S0, 20);
     b.asm.nop();
-    b.jal_reloc(imp_sd_init);
-    b.asm.nop();
+    b.asm.sw(reg::T3, reg::SP, 16);
+
+    let store_ret = b.asm.new_label();
+    let cmds: [(u32, crate::mips::Label); 18] = [
+        (0x8000, sd_stubs[0]),  // rSdInit (04h)
+        (0x8010, sd_stubs[1]),  // rSdSetParam (05h)
+        (0x8020, sd_stubs[2]),  // rSdGetParam (06h)
+        (0x8030, sd_stubs[3]),  // rSdSetSwitch (07h)
+        (0x8040, sd_stubs[4]),  // rSdGetSwitch (08h)
+        (0x8050, sd_stubs[5]),  // rSdSetAddr (09h)
+        (0x8060, sd_stubs[6]),  // rSdGetAddr (0Ah)
+        (0x8070, sd_stubs[7]),  // rSdSetCoreAttr (0Bh)
+        (0x8080, sd_stubs[8]),  // rSdGetCoreAttr (0Ch)
+        (0x8090, sd_stubs[9]),  // rSdNote2Pitch (0Dh)
+        (0x80A0, sd_stubs[10]), // rSdPitch2Note (0Eh)
+        (0x80B0, sd_stubs[11]), // rSdProcBatch (0Fh)
+        (0x80C0, sd_stubs[12]), // rSdProcBatchEx (10h)
+        (0x80D0, sd_stubs[13]), // rSdVoiceTrans (11h)
+        (0x80E0, sd_stubs[14]), // rSdBlockTrans (12h)
+        (0x80F0, sd_stubs[15]), // rSdVoiceTransStatus (13h)
+        (0x8100, sd_stubs[16]), // rSdBlockTransStatus (14h)
+        (0x81A0, sd_stubs[17]), // rSdStopTrans (1Eh)
+    ];
+    for (cmd_id, stub_lbl) in cmds {
+        let next = b.asm.new_label();
+        b.asm.li32(reg::T1, cmd_id);
+        b.asm.bne(reg::T0, reg::T1, next);
+        b.asm.nop();
+        b.jal_reloc(stub_lbl);
+        b.asm.nop();
+        b.asm.beq(reg::ZERO, reg::ZERO, store_ret);
+        b.asm.nop();
+        b.asm.bind(next);
+    }
+
+    // Unhandled command (e.g. callbacks / effects): return 0.
+    b.asm.mov(reg::V0, reg::ZERO);
+
+    b.asm.bind(store_ret);
     b.asm.sw(reg::V0, reg::S0, 0);
-    b.asm.beq(reg::ZERO, reg::ZERO, ret);
-    b.asm.nop();
-
-    b.asm.bind(not_init);
-    // VoiceTransStatus (0x80D0) / BlockTransStatus (0x80E0): return 1 (complete).
-    b.asm.li32(reg::T1, 0x80D0);
-    let ret_one = b.asm.new_label();
-    b.asm.beq(reg::T0, reg::T1, ret_one);
-    b.asm.nop();
-    b.asm.li32(reg::T1, 0x80E0);
-    b.asm.bne(reg::T0, reg::T1, not_stat);
-    b.asm.nop();
-    b.asm.bind(ret_one);
-    b.asm.addiu(reg::T2, reg::ZERO, 1);
-    b.asm.sw(reg::T2, reg::S0, 0);
-    b.asm.beq(reg::ZERO, reg::ZERO, ret);
-    b.asm.nop();
-
-    b.asm.bind(not_stat);
-    b.asm.sw(reg::ZERO, reg::S0, 0);
-
-    b.asm.bind(ret);
     b.asm.mov(reg::V0, reg::S0);
-    b.asm.lw(reg::S0, reg::SP, 0);
-    b.asm.lw(reg::RA, reg::SP, 4);
-    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.lw(reg::S0, reg::SP, 24);
+    b.asm.lw(reg::RA, reg::SP, 28);
+    b.asm.addiu(reg::SP, reg::SP, 48);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -4302,5 +4454,30 @@ mod tests {
             patched += linker.link_import(&mut ram, imp);
         }
         assert_eq!(patched, 11, "CDVDFSV must link all 11 CDVDMAN imports");
+
+        // Verify provisional CDVDMAN export 0x72 is populated.
+        let cd_off = (cd_exps[0] - cdvdman.load_base) as usize;
+        assert_ne!(rd32(&cdvdman.image, cd_off + 20 + 0x72 * 4), 0);
+    }
+
+    #[test]
+    fn sdrdrv_relocates_and_links_all_18_libsd_imports() {
+        let mut ram = vec![0u8; IOP_RAM_SIZE as usize];
+        let libsd = relocate_irx_elf(&build_libsd_irx(), 0x0001_0000).expect("LIBSD");
+        let sdrdrv = relocate_irx_elf(&build_sdrdrv_irx(), 0x0002_0000).expect("SDRDRV");
+        ram[0x0001_0000..0x0001_0000 + libsd.image.len()].copy_from_slice(&libsd.image);
+        ram[0x0002_0000..0x0002_0000 + sdrdrv.image.len()].copy_from_slice(&sdrdrv.image);
+
+        let sd_exps = find_magic(&libsd.image, libsd.load_base, EXPORT_MAGIC);
+        assert_eq!(sd_exps.len(), 1);
+        let mut linker = LoadCoreLinker::default();
+        assert!(linker.register_export(&mut ram, sd_exps[0]));
+
+        let sdr_imps = find_magic(&sdrdrv.image, sdrdrv.load_base, IMPORT_MAGIC);
+        let mut patched = 0usize;
+        for imp in sdr_imps {
+            patched += linker.link_import(&mut ram, imp);
+        }
+        assert_eq!(patched, 18, "SDRDRV must link all 18 LIBSD imports (04h..=14h, 1Eh)");
     }
 }

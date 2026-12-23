@@ -319,31 +319,32 @@ impl Sio2 {
             total_bytes += clamped;
 
             let mut reply_buf = [0xFFu8; 512];
-            let replied = if port < PORTS {
-                match cmd_buf[0] {
-                    pad::PERIPHERAL_ID => {
-                        self.pads[port].execute(&cmd_buf[..clamped], &mut reply_buf[..clamped])
-                    }
-                    memcard::PERIPHERAL_ID => {
-                        let n = self.memcards[port].execute(
-                            &mut self.memcard_data[port],
-                            &cmd_buf[..clamped],
-                            &mut reply_buf[..clamped],
-                        );
-                        if n > 0 && matches!(cmd_buf.get(1).copied(), Some(0x42 | 0x82)) {
-                            self.memcard_write_gen[port] =
-                                self.memcard_write_gen[port].wrapping_add(1);
-                        }
-                        n
-                    }
-                    multitap::PERIPHERAL_ID => {
-                        self.multitaps[port].execute(&cmd_buf[..clamped], &mut reply_buf[..clamped])
-                    }
-                    // PERIPHERAL_INFRARED (0x61) and unknown peripheral IDs report disconnected.
-                    _ => 0,
+            let replied = match cmd_buf[0] {
+                pad::PERIPHERAL_ID if port < PORTS => {
+                    self.pads[port].execute(&cmd_buf[..clamped], &mut reply_buf[..clamped])
                 }
-            } else {
-                0
+                memcard::PERIPHERAL_ID => {
+                    // Retail `XMCMAN`/`SIO2MAN` addresses Memory Card slots 0/1 using
+                    // `SEND3` ports `2`/`3`, while `rom0:MCMAN` uses `0`/`1`; both map
+                    // onto physical ports `0`/`1` (`port & 1`).
+                    let mc_port = port & 1;
+                    let n = self.memcards[mc_port].execute(
+                        &mut self.memcard_data[mc_port],
+                        &cmd_buf[..clamped],
+                        &mut reply_buf[..clamped],
+                    );
+                    if n > 0 && matches!(cmd_buf.get(1).copied(), Some(0x42 | 0x82)) {
+                        self.memcard_write_gen[mc_port] =
+                            self.memcard_write_gen[mc_port].wrapping_add(1);
+                    }
+                    n
+                }
+                multitap::PERIPHERAL_ID if port < PORTS => {
+                    self.multitaps[port].execute(&cmd_buf[..clamped], &mut reply_buf[..clamped])
+                }
+                // PERIPHERAL_INFRARED (0x61), out-of-range pad/multitap ports, and
+                // unknown peripheral IDs report disconnected.
+                _ => 0,
             };
 
             if replied > 0 {
@@ -1109,5 +1110,39 @@ mod tests {
         assert_eq!(reply[0..3], [0xFF, 0x41, 0x5A]);
         assert_eq!(reply[3], 0xFF);
         assert_eq!(out_words[1].to_le_bytes()[0], 0xFF);
+    }
+
+    #[test]
+    fn memcard_responds_on_send3_ports_2_and_3_and_pad_44h_switches_digital_analog() {
+        let mut sio2 = Sio2::with_default_devices();
+        let mut now = 0;
+
+        // Retail XMCMAN/SIO2MAN addresses memory card slot 0 via SEND3 port 2
+        // (and slot 1 via port 3). Probe 81h 11h on port 2 must succeed!
+        let mc_probe = run_command(&mut sio2, 2, &[0x81, 0x11, 0x00, 0x00], &mut now);
+        assert_eq!(sio2.read32(reg::RECV1, now).0, RECV1_CONNECTED);
+        assert_eq!(mc_probe[1], 0x2B);
+        assert_eq!(mc_probe[2], 0x55);
+
+        // Slot 1 (port 3) has no card attached -> RECV1 disconnected.
+        let _ = run_command(&mut sio2, 3, &[0x81, 0x11, 0x00, 0x00], &mut now);
+        assert_eq!(sio2.read32(reg::RECV1, now).0, RECV1_DISCONNECTED);
+
+        // Enter config mode on DualShock 2 (port 0), switch to Analog (73h) via 44h,
+        // exit config mode, verify 42h reports 73h, then switch back to Digital (41h).
+        let _ = run_command(&mut sio2, 0, &[0x01, 0x43, 0x00, 0x01, 0x00], &mut now);
+        let r44_on =
+            run_command(&mut sio2, 0, &[0x01, 0x44, 0x00, 0x01, 0x03, 0, 0, 0, 0], &mut now);
+        assert_eq!(&r44_on[0..3], &[0xFF, 0xF3, 0x5A]);
+        let _ = run_command(&mut sio2, 0, &[0x01, 0x43, 0x00, 0x00, 0, 0, 0, 0, 0], &mut now);
+        let poll_analog = run_command(&mut sio2, 0, &[0x01, 0x42, 0, 0, 0, 0, 0, 0, 0], &mut now);
+        assert_eq!(poll_analog[1], 0x73);
+        assert_eq!(&poll_analog[5..9], &[0x80, 0x80, 0x80, 0x80]);
+
+        let _ = run_command(&mut sio2, 0, &[0x01, 0x43, 0x00, 0x01, 0x00], &mut now);
+        let _ = run_command(&mut sio2, 0, &[0x01, 0x44, 0x00, 0x00, 0x03, 0, 0, 0, 0], &mut now);
+        let _ = run_command(&mut sio2, 0, &[0x01, 0x43, 0x00, 0x00, 0, 0, 0, 0, 0], &mut now);
+        let poll_digital = run_command(&mut sio2, 0, &[0x01, 0x42, 0, 0, 0], &mut now);
+        assert_eq!(poll_digital[1], 0x41);
     }
 }

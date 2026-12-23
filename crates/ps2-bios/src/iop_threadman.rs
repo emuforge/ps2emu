@@ -6338,4 +6338,343 @@ mod tests {
         assert_eq!(vm.regs[reg::S2 as usize], 0x5555_6666);
         assert_eq!(vm.regs[reg::S3 as usize], 0x7777_8888);
     }
+
+    #[test]
+    fn sifcmd_add_handler_updates_inplace_send_cmd_encodes_extra_and_dispatch_preserves_header_and_intr_depth()
+     {
+        use crate::iop_state::{
+            IOP_SIF1_RECV_ADDR, STATE_SIF_DMA_CB_FN, STATE_SIF_EE_RECV, STATE_SIF_IOP_RECV,
+            STATE_SIF_USR_CMDS, STATE_SIFCMD_DMA_LIST,
+        };
+        use crate::sif_rpc::{SIF_DMA_ERT, SIF_DMA_INT_O};
+
+        let mut vm = IopTestVm::new();
+        let sc_base = 0x0004_0000u32;
+        let sc_rel = relocate_irx_elf(&build_sifcmd_irx(), sc_base).expect("SIFCMD relocates");
+        vm.ram[sc_base as usize..sc_base as usize + sc_rel.image.len()]
+            .copy_from_slice(&sc_rel.image);
+        let sc_exp = find_magic(&sc_rel.image, sc_base, EXPORT_MAGIC)[0];
+        let fn_start = rd32(&vm.ram, sc_exp as usize + 20);
+        let fn_add_handler = rd32(&vm.ram, sc_exp as usize + 20 + 0x0A * 4);
+        let fn_send_cmd = rd32(&vm.ram, sc_exp as usize + 20 + 0x0C * 4);
+
+        // Stub `sifman 07h` (`sceSifSetDma`) to record `(list_ptr, count)` at `dma_log`,
+        // `sifman 18h` to no-op, `sifman 1Eh` to store callback in `STATE_SIF_DMA_CB_FN`,
+        // and `loadcore 06h` to no-op.
+        let dma_log = SCRATCH_BASE + 0x400;
+        let mut s_dma = Assembler::new(0x001D_6000);
+        s_dma.li32(reg::T0, dma_log);
+        s_dma.sw(reg::A0, reg::T0, 0);
+        s_dma.sw(reg::A1, reg::T0, 4);
+        s_dma.addiu(reg::V0, reg::ZERO, 1);
+        s_dma.jr(reg::RA);
+        s_dma.nop();
+        let s_dma_addr = vm.install_code(0x001D_6000, &s_dma.finish());
+
+        let mut s_setcb = Assembler::new(0x001D_6040);
+        s_setcb.sw(reg::A0, reg::ZERO, STATE_SIF_DMA_CB_FN);
+        s_setcb.mov(reg::V0, reg::ZERO);
+        s_setcb.jr(reg::RA);
+        s_setcb.nop();
+        let s_setcb_addr = vm.install_code(0x001D_6040, &s_setcb.finish());
+
+        let mut s_nop = Assembler::new(0x001D_6080);
+        s_nop.mov(reg::V0, reg::ZERO);
+        s_nop.jr(reg::RA);
+        s_nop.nop();
+        let s_nop_addr = vm.install_code(0x001D_6080, &s_nop.finish());
+
+        for imp in find_magic(&sc_rel.image, sc_base, IMPORT_MAGIC) {
+            let name = export_name(&vm.ram, imp);
+            let mut cur = imp + 20;
+            while vm.r32(cur) != 0 {
+                let idx = vm.r32(cur + 4) & 0xFFFF;
+                let target = match (name.as_str(), idx) {
+                    ("sifman", 0x07) => s_dma_addr,
+                    ("sifman", 0x1E) => s_setcb_addr,
+                    _ => s_nop_addr,
+                };
+                vm.w32(cur, 0x0800_0000 | ((target >> 2) & 0x03FF_FFFF));
+                vm.w32(cur + 4, 0);
+                cur += 8;
+            }
+        }
+
+        // Run SIFCMD `_start` to publish `lbl_dispatch_sif1` into `STATE_SIF_DMA_CB_FN`.
+        let _ = vm.call(fn_start, &[0, 0, 0, 0]);
+        let fn_dispatch = vm.r32(STATE_SIF_DMA_CB_FN as u32);
+        assert_ne!(fn_dispatch, 0, "SIFCMD _start must register SIF1 dispatcher");
+
+        // 1. Register handler A then replace it in-place with handler B for the same `cid = 2`.
+        let cb_log = SCRATCH_BASE + 0x500;
+        let mut cb_b = Assembler::new(0x001D_6100);
+        // Spill O32 arg home area, then record pkt header words + harg + STATE_INTR_DEPTH.
+        cb_b.sw(reg::A0, reg::SP, 0);
+        cb_b.sw(reg::A1, reg::SP, 4);
+        cb_b.li32(reg::T0, cb_log);
+        cb_b.lw(reg::T1, reg::A0, 0); // psize | (dsize << 8)
+        cb_b.lw(reg::T2, reg::A0, 4); // dest
+        cb_b.lw(reg::T3, reg::A0, 8); // cid
+        cb_b.lw(reg::T4, reg::A0, 12); // opt
+        cb_b.lw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+        cb_b.sw(reg::T1, reg::T0, 0);
+        cb_b.sw(reg::T2, reg::T0, 4);
+        cb_b.sw(reg::T3, reg::T0, 8);
+        cb_b.sw(reg::T4, reg::T0, 12);
+        cb_b.sw(reg::A1, reg::T0, 16);
+        cb_b.sw(reg::T5, reg::T0, 20);
+        cb_b.jr(reg::RA);
+        cb_b.nop();
+        let cb_b_addr = vm.install_code(0x001D_6100, &cb_b.finish());
+
+        let _ = vm.call(fn_add_handler, &[2, 0x001D_6080, 0x1111, 0]);
+        let _ = vm.call(fn_add_handler, &[2, cb_b_addr, 0x2222, 0]);
+        // Only slot 0 should be populated; slot 1 must remain free (no shadowed duplicate).
+        assert_eq!(vm.r32(STATE_SIF_USR_CMDS as u32 + 4), cb_b_addr);
+        assert_eq!(vm.r32(STATE_SIF_USR_CMDS as u32 + 8), 0x2222);
+        assert_eq!(vm.r32(STATE_SIF_USR_CMDS as u32 + 12 + 4), 0);
+
+        // 2. Dispatch a `cid = 2` packet via `lbl_dispatch_sif1` and verify intact header
+        //    and `STATE_INTR_DEPTH == 1` inside the callback (`0` after return).
+        vm.w32(STATE_SIF_IOP_RECV as u32, IOP_SIF1_RECV_ADDR);
+        vm.w32(IOP_SIF1_RECV_ADDR, 0x0001_0030); // psize=0x30, dsize=0x100
+        vm.w32(IOP_SIF1_RECV_ADDR + 4, 0x0012_3400);
+        vm.w32(IOP_SIF1_RECV_ADDR + 8, 2); // cid
+        vm.w32(IOP_SIF1_RECV_ADDR + 12, 0x42); // opt
+        let _ = vm.call(fn_dispatch, &[0, 0, 0, 0]);
+        assert_eq!(vm.r32(cb_log), 0x0001_0030, "user handler must observe unmodified psize/dsize");
+        assert_eq!(vm.r32(cb_log + 4), 0x0012_3400);
+        assert_eq!(vm.r32(cb_log + 8), 2, "user handler must observe unmodified cid");
+        assert_eq!(vm.r32(cb_log + 12), 0x42);
+        assert_eq!(vm.r32(cb_log + 16), 0x2222);
+        assert_eq!(vm.r32(cb_log + 20), 1, "user SIF1 callback must execute with INTR_DEPTH=1");
+        assert_eq!(vm.r32(STATE_INTR_DEPTH as u32), 0, "INTR_DEPTH must clear after callback");
+        assert_eq!(vm.r32(IOP_SIF1_RECV_ADDR), 0, "mailbox word 0 cleared after dispatch");
+        assert_eq!(vm.r32(IOP_SIF1_RECV_ADDR + 8), 0, "mailbox cid cleared after dispatch");
+
+        // 3. Verify `SIFCMD 0Ch` (`sceSifSendCmd`) 6-argument extra payload handling.
+        vm.w32(STATE_SIF_EE_RECV as u32, 0x001C_9880);
+        let pkt = SCRATCH_BASE + 0x600;
+        let extra_src = SCRATCH_BASE + 0x700;
+        let extra_dest = 0x0022_0000u32;
+        let extra_size = 0x100u32;
+        let sp = vm.regs[reg::SP as usize];
+        vm.w32(sp + 16, extra_dest);
+        vm.w32(sp + 20, extra_size);
+        let _ = vm.call(fn_send_cmd, &[7, pkt, 0x30, extra_src]);
+        assert_eq!(vm.r32(pkt), 0x30 | (extra_size << 8));
+        assert_eq!(vm.r32(pkt + 4), extra_dest);
+        assert_eq!(vm.r32(pkt + 8), 7);
+        assert_eq!(vm.r32(dma_log), STATE_SIFCMD_DMA_LIST as u32);
+        assert_eq!(vm.r32(dma_log + 4), 2, "extra payload must emit a 2-descriptor SIF0 batch");
+        let dl = STATE_SIFCMD_DMA_LIST as u32;
+        assert_eq!(vm.r32(dl), extra_src);
+        assert_eq!(vm.r32(dl + 4), extra_dest);
+        assert_eq!(vm.r32(dl + 8), extra_size);
+        assert_eq!(vm.r32(dl + 12), 0);
+        assert_eq!(vm.r32(dl + 16), pkt);
+        assert_eq!(vm.r32(dl + 20), 0x001C_9880);
+        assert_eq!(vm.r32(dl + 24), 0x30);
+        assert_eq!(vm.r32(dl + 28), SIF_DMA_INT_O | SIF_DMA_ERT);
+    }
+
+    #[test]
+    fn cdvdman_callback_fires_on_ncmd_completion_in_intr_context_and_not_on_raw_read() {
+        use crate::iop_modules::build_cdvdman_irx;
+        use crate::iop_state::{STATE_CDVD_CALLBACK_FN, STATE_CDVD_READ_FN};
+
+        let mut vm = IopTestVm::new();
+        let cd_base = 0x0004_0000u32;
+        let cd_rel = relocate_irx_elf(&build_cdvdman_irx(), cd_base).expect("CDVDMAN relocates");
+        vm.ram[cd_base as usize..cd_base as usize + cd_rel.image.len()]
+            .copy_from_slice(&cd_rel.image);
+        let cd_exp = find_magic(&cd_rel.image, cd_base, EXPORT_MAGIC)[0];
+        let fn_start = rd32(&vm.ram, cd_exp as usize + 20);
+        let fn_standby = rd32(&vm.ram, cd_exp as usize + 20 + 0x05 * 4);
+        let fn_read = rd32(&vm.ram, cd_exp as usize + 20 + 0x06 * 4);
+        let fn_seek = rd32(&vm.ram, cd_exp as usize + 20 + 0x07 * 4);
+        let fn_stop = rd32(&vm.ram, cd_exp as usize + 20 + 0x0F * 4);
+        let fn_callback = rd32(&vm.ram, cd_exp as usize + 20 + 0x25 * 4);
+
+        // Stub `loadcore` and `ioman` imports to no-op.
+        let mut s_nop = Assembler::new(0x001D_7000);
+        s_nop.mov(reg::V0, reg::ZERO);
+        s_nop.jr(reg::RA);
+        s_nop.nop();
+        let s_nop_addr = vm.install_code(0x001D_7000, &s_nop.finish());
+        for imp in find_magic(&cd_rel.image, cd_base, IMPORT_MAGIC) {
+            let mut cur = imp + 20;
+            while vm.r32(cur) != 0 {
+                vm.w32(cur, 0x0800_0000 | ((s_nop_addr >> 2) & 0x03FF_FFFF));
+                vm.w32(cur + 4, 0);
+                cur += 8;
+            }
+        }
+        let _ = vm.call(fn_start, &[0, 0, 0, 0]);
+        let fn_read_raw = vm.r32(STATE_CDVD_READ_FN as u32);
+        assert_ne!(fn_read_raw, 0);
+        assert_ne!(fn_read_raw, fn_read, "IOMAN raw read hook must bypass user sceCdCallback");
+
+        // Install a callback that spills O32 `0($sp)`, increments call count, and records
+        // `(func_code, STATE_INTR_DEPTH)`.
+        let cb_log = SCRATCH_BASE + 0x800;
+        let mut cb = Assembler::new(0x001D_7100);
+        cb.sw(reg::A0, reg::SP, 0);
+        cb.li32(reg::T0, cb_log);
+        cb.lw(reg::T1, reg::T0, 0); // count
+        cb.lw(reg::T2, reg::ZERO, STATE_INTR_DEPTH);
+        cb.addiu(reg::T1, reg::T1, 1);
+        cb.sw(reg::T1, reg::T0, 0);
+        cb.sw(reg::A0, reg::T0, 4); // last func_code
+        cb.sw(reg::T2, reg::T0, 8); // observed INTR_DEPTH
+        cb.jr(reg::RA);
+        cb.nop();
+        let cb_addr = vm.install_code(0x001D_7100, &cb.finish());
+
+        assert_eq!(vm.call(fn_callback, &[cb_addr, 0, 0, 0]), 0);
+        assert_eq!(vm.r32(STATE_CDVD_CALLBACK_FN as u32), cb_addr);
+        // Re-registering returns previous callback pointer.
+        assert_eq!(vm.call(fn_callback, &[cb_addr, 0, 0, 0]) as u32, cb_addr);
+
+        // Internal `lbl_read_raw` (0 sectors) must NOT invoke `sceCdCallback`.
+        assert_eq!(vm.call(fn_read_raw, &[16, 0, SCRATCH_BASE, 0]), 1);
+        assert_eq!(vm.r32(cb_log), 0, "raw read must not trigger user sceCdCallback");
+
+        // Public `06h` Read (1), `07h` Seek (4), `05h` Standby (5), and `0Fh` Stop (6) must each
+        // invoke the callback with `STATE_INTR_DEPTH == 1` and restore `STATE_INTR_DEPTH == 0`.
+        for (expected_count, expected_code, target, arg0) in [
+            (1u32, 1u32, fn_read, 16u32),
+            (2, 4, fn_seek, 0x10),
+            (3, 5, fn_standby, 0),
+            (4, 6, fn_stop, 0),
+        ] {
+            assert_eq!(vm.call(target, &[arg0, 0, SCRATCH_BASE, 0]), 1);
+            assert_eq!(vm.r32(cb_log), expected_count);
+            assert_eq!(vm.r32(cb_log + 4), expected_code);
+            assert_eq!(vm.r32(cb_log + 8), 1);
+            assert_eq!(vm.r32(STATE_INTR_DEPTH as u32), 0);
+        }
+    }
+
+    #[test]
+    fn sdrdrv_rpc_forwards_block_trans_and_status_with_five_args_to_libsd() {
+        use crate::iop_modules::build_sdrdrv_irx;
+
+        let mut vm = IopTestVm::new();
+        let sdr_base = 0x0004_0000u32;
+        let sdr_rel = relocate_irx_elf(&build_sdrdrv_irx(), sdr_base).expect("SDRDRV relocates");
+        vm.ram[sdr_base as usize..sdr_base as usize + sdr_rel.image.len()]
+            .copy_from_slice(&sdr_rel.image);
+
+        // Capture `lbl_rpc` registered via `sifcmd 11h`, plus mock `sysmem 04h` and `libsd`
+        // (`05h SetParam`, `12h BlockTrans`, `14h BlockTransStatus`).
+        let rpc_log = SCRATCH_BASE + 0x900;
+        let mut s_alloc = Assembler::new(0x001D_8000);
+        s_alloc.li32(reg::V0, SCRATCH_BASE + 0xA00);
+        s_alloc.jr(reg::RA);
+        s_alloc.nop();
+        let s_alloc_addr = vm.install_code(0x001D_8000, &s_alloc.finish());
+
+        let mut s_reg_rpc = Assembler::new(0x001D_8040);
+        s_reg_rpc.li32(reg::T0, rpc_log);
+        s_reg_rpc.sw(reg::A2, reg::T0, 0); // handler fn
+        s_reg_rpc.mov(reg::V0, reg::ZERO);
+        s_reg_rpc.jr(reg::RA);
+        s_reg_rpc.nop();
+        let s_reg_rpc_addr = vm.install_code(0x001D_8040, &s_reg_rpc.finish());
+
+        let mut s_set_param = Assembler::new(0x001D_8080);
+        s_set_param.li32(reg::T0, rpc_log + 0x10);
+        s_set_param.sw(reg::A0, reg::T0, 0);
+        s_set_param.sw(reg::A1, reg::T0, 4);
+        s_set_param.mov(reg::V0, reg::ZERO);
+        s_set_param.jr(reg::RA);
+        s_set_param.nop();
+        let s_set_param_addr = vm.install_code(0x001D_8080, &s_set_param.finish());
+
+        let mut s_block_trans = Assembler::new(0x001D_80C0);
+        s_block_trans.li32(reg::T0, rpc_log + 0x20);
+        s_block_trans.sw(reg::A0, reg::T0, 0);
+        s_block_trans.sw(reg::A1, reg::T0, 4);
+        s_block_trans.sw(reg::A2, reg::T0, 8);
+        s_block_trans.sw(reg::A3, reg::T0, 12);
+        s_block_trans.lw(reg::T1, reg::SP, 16); // 5th arg
+        s_block_trans.nop();
+        s_block_trans.sw(reg::T1, reg::T0, 16);
+        s_block_trans.mov(reg::V0, reg::A3); // return size
+        s_block_trans.jr(reg::RA);
+        s_block_trans.nop();
+        let s_block_trans_addr = vm.install_code(0x001D_80C0, &s_block_trans.finish());
+
+        let mut s_block_stat = Assembler::new(0x001D_8120);
+        s_block_stat.li32(reg::T0, rpc_log + 0x40);
+        s_block_stat.sw(reg::A0, reg::T0, 0);
+        s_block_stat.sw(reg::A1, reg::T0, 4);
+        s_block_stat.li32(reg::V0, 0x0103_C200);
+        s_block_stat.jr(reg::RA);
+        s_block_stat.nop();
+        let s_block_stat_addr = vm.install_code(0x001D_8120, &s_block_stat.finish());
+
+        let mut s_nop = Assembler::new(0x001D_8160);
+        s_nop.mov(reg::V0, reg::ZERO);
+        s_nop.jr(reg::RA);
+        s_nop.nop();
+        let s_nop_addr = vm.install_code(0x001D_8160, &s_nop.finish());
+
+        for imp in find_magic(&sdr_rel.image, sdr_base, IMPORT_MAGIC) {
+            let name = export_name(&vm.ram, imp);
+            let mut cur = imp + 20;
+            while vm.r32(cur) != 0 {
+                let idx = vm.r32(cur + 4) & 0xFFFF;
+                let target = match (name.as_str(), idx) {
+                    ("sysmem", 0x04) => s_alloc_addr,
+                    ("sifcmd", 0x11) => s_reg_rpc_addr,
+                    ("libsd", 0x05) => s_set_param_addr,
+                    ("libsd", 0x12) => s_block_trans_addr,
+                    ("libsd", 0x14) => s_block_stat_addr,
+                    _ => s_nop_addr,
+                };
+                vm.w32(cur, 0x0800_0000 | ((target >> 2) & 0x03FF_FFFF));
+                vm.w32(cur + 4, 0);
+                cur += 8;
+            }
+        }
+
+        let _ = vm.call(sdr_rel.entry_addr, &[0, 0, 0, 0]);
+        let fn_rpc = vm.r32(rpc_log);
+        assert_ne!(fn_rpc, 0, "SDRDRV _start must register 80000701h RPC handler");
+
+        let buf = SCRATCH_BASE + 0xB00;
+        // 0x8010 rSdSetParam(entry=0x0980, val=0x3FFF)
+        vm.w32(buf, 0x8010);
+        vm.w32(buf + 4, 0x0980);
+        vm.w32(buf + 8, 0x3FFF);
+        assert_eq!(vm.call(fn_rpc, &[0x8010, buf, 24, 0]) as u32, buf);
+        assert_eq!(vm.r32(rpc_log + 0x10), 0x0980);
+        assert_eq!(vm.r32(rpc_log + 0x14), 0x3FFF);
+
+        // 0x80E0 rSdBlockTrans(chan=0, mode=0x13, addr=0x038000, size=0x4000, start=0x039000)
+        vm.w32(buf, 0x80E0);
+        vm.w32(buf + 4, 0);
+        vm.w32(buf + 8, 0x13);
+        vm.w32(buf + 12, 0x0003_8000);
+        vm.w32(buf + 16, 0x4000);
+        vm.w32(buf + 20, 0x0003_9000);
+        assert_eq!(vm.call(fn_rpc, &[0x80E0, buf, 24, 0]) as u32, buf);
+        assert_eq!(vm.r32(buf), 0x4000);
+        assert_eq!(vm.r32(rpc_log + 0x20), 0);
+        assert_eq!(vm.r32(rpc_log + 0x24), 0x13);
+        assert_eq!(vm.r32(rpc_log + 0x28), 0x0003_8000);
+        assert_eq!(vm.r32(rpc_log + 0x2C), 0x4000);
+        assert_eq!(vm.r32(rpc_log + 0x30), 0x0003_9000);
+
+        // 0x8100 rSdBlockTransStatus(chan=0, flag=0) -> 0x0103_C200
+        vm.w32(buf, 0x8100);
+        vm.w32(buf + 4, 0);
+        vm.w32(buf + 8, 0);
+        assert_eq!(vm.call(fn_rpc, &[0x8100, buf, 24, 0]) as u32, buf);
+        assert_eq!(vm.r32(buf), 0x0103_C200);
+        assert_eq!(vm.r32(rpc_log + 0x40), 0);
+        assert_eq!(vm.r32(rpc_log + 0x44), 0);
+    }
 }

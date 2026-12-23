@@ -260,6 +260,13 @@ impl Pad {
                     }
                 }
             }
+            // 44h - Set Mode and Lock (config mode only: 0 = Digital, 1 = Analog).
+            0x44 => {
+                out[1] = 0xF3;
+                let analog = cmd.get(3).copied().unwrap_or(0) != 0;
+                self.mode = if analog { PadMode::Analog } else { PadMode::Digital };
+                copy_payload(&mut out[3..len], &[0x00; 6]);
+            }
             // 45h - Query Model and Mode.
             0x45 => {
                 out[1] = 0xF3;
@@ -362,7 +369,30 @@ impl Pad {
             dst[5] = self.input.ly;
         }
         if include_pressures && self.mode == PadMode::DualShock2 && dst.len() >= 18 {
-            dst[6..18].copy_from_slice(&self.input.pressures);
+            const PRESSURE_BITS: [u16; 12] = [
+                buttons::RIGHT,
+                buttons::LEFT,
+                buttons::UP,
+                buttons::DOWN,
+                buttons::TRIANGLE,
+                buttons::CIRCLE,
+                buttons::CROSS,
+                buttons::SQUARE,
+                buttons::L1,
+                buttons::R1,
+                buttons::L2,
+                buttons::R2,
+            ];
+            for (i, &bit) in PRESSURE_BITS.iter().enumerate() {
+                let p = self.input.pressures[i];
+                dst[6 + i] = if p != 0 {
+                    p
+                } else if (self.input.buttons & bit) == 0 {
+                    0xFF
+                } else {
+                    0
+                };
+            }
         }
     }
 }
@@ -457,5 +487,33 @@ mod tests {
         assert_eq!(pad.motors_normalized(), [0.0, 0.0]);
         assert_eq!(send(&mut pad, &[0x01, 0x42, 0x00, 0x01, 0xFF]).len(), 0);
         assert_eq!(pad.motors, [0, 0]);
+    }
+
+    #[test]
+    fn dualshock2_pressure_bytes_fallback_to_ff_for_pressed_digital_buttons() {
+        let mut pad = Pad::dualshock2();
+        // Enter config mode, enable DualShock 2 pressure mode via 4Fh, exit config mode.
+        let _ = send(&mut pad, &[0x01, 0x43, 0x00, 0x01, 0x00]);
+        let _ = send(&mut pad, &[0x01, 0x4F, 0x00, 0xFF, 0xFF, 0x03, 0x00, 0x00, 0x00]);
+        let _ = send(&mut pad, &[0x01, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+        // Press LEFT (pressure index 1) and CROSS (pressure index 6) digitally, and set an
+        // explicit partial analog pressure on CIRCLE (index 5).
+        pad.input.buttons &= !(buttons::LEFT | buttons::CROSS | buttons::CIRCLE);
+        pad.input.pressures[5] = 0x42;
+
+        let mut cmd = [0u8; 21];
+        cmd[0] = 0x01;
+        cmd[1] = 0x42;
+        let reply = send(&mut pad, &cmd);
+        assert_eq!(reply[1], 0x79);
+        assert_eq!(reply[2], 0x5A);
+        // Pressure bytes start at reply[9] (out[3 + 6]):
+        // 0=Right, 1=Left, 2=Up, 3=Down, 4=Triangle, 5=Circle, 6=Cross, 7=Square, ...
+        assert_eq!(reply[9], 0x00); // Right released
+        assert_eq!(reply[10], 0xFF); // Left digitally pressed -> 0xFF fallback
+        assert_eq!(reply[14], 0x42); // Circle explicit analog pressure preserved
+        assert_eq!(reply[15], 0xFF); // Cross digitally pressed -> 0xFF fallback
+        assert_eq!(reply[16], 0x00); // Square released
     }
 }

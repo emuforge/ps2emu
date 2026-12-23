@@ -15,17 +15,20 @@ The serial interface to the controllers, memory cards and the multitap, on the I
   on transfer completion.
 - **DualShock / DualShock 2 controllers (`pad.rs`, peripheral `01h`):** digital (`41h`), analog (`73h`), DualShock 2
   analog+pressure (`79h`), and config mode (`F3h`); commands `41h` (Query Masked Mode), `42h` (Read Data), `43h`
-  (Enter/Exit Config Mode), `45h` (Query Model and Mode), `46h` (Query Act), `47h` (Query Comb), `4Ch` (Query Mode),
-  `4Dh` (Vibration Toggle), and `4Fh` (Set Button Mask).
+  (Enter/Exit Config Mode), `44h` (Set Mode and Lock: `cmd[3] != 0` selects analog, `0` selects digital), `45h`
+  (Query Model and Mode), `46h` (Query Act), `47h` (Query Comb), `4Ch` (Query Mode), `4Dh` (Vibration Toggle), and
+  `4Fh` (Set Button Mask). In mode `79h`, digitally pressed buttons with a zero explicit analog pressure byte report
+  full pressure (`FFh`), preserving any non-zero explicit analog pressure verbatim.
   - Note on ps2tek stick axis order: "SIO2 Standard Controllers" both duplicates the fourth label ("Analog right
     joystick, x-axis") and lists Y before X (`ry, rx, ly, lx`), whereas `pad.rs` emits `rx, ry, lx, ly`. The exact
     X/Y axis order needs verification against a pad test or hardware.
-- **PS2 8 MB flash memory cards (`memcard.rs`, peripheral `81h`):** `11h` Probe, `12h` Flush, `21h`/`22h`/`23h`
-  Start Erase/Write/Read, `26h` Get Specs (512-byte page + 16-byte ECC spare, 16 pages/erase block, 16,384 pages,
-  XOR checksum `52h`), `27h`/`28h` Set/Get Terminator (reset `55h`), `42h` Write Data, `43h` Read Data (with XOR
-  checksum; note ps2tek's table body has a typo `Command: 42` under `43h`), `81h` Read/Write End, `82h` Erase Block
-  (`FFh` fill), `BFh`/`F0h`/`F3h`/`F7h` detection/auth responses, plus superblock formatting/parsing. Backing flash
-  bytes are excluded from savestates so loading a savestate never loses saves.
+- **PS2 8 MB flash memory cards (`memcard.rs`, peripheral `81h`):** addressed by retail `SIO2MAN`/`XMCMAN` on `SEND3`
+  ports `2` and `3` (mapped via `port & 1` to physical slots `0` and `1`, alongside ports `0` and `1`); `11h` Probe,
+  `12h` Flush, `21h`/`22h`/`23h` Start Erase/Write/Read, `26h` Get Specs (512-byte page + 16-byte ECC spare, 16
+  pages/erase block, 16,384 pages, XOR checksum `52h`), `27h`/`28h` Set/Get Terminator (reset `55h`), `42h` Write
+  Data, `43h` Read Data (with XOR checksum; note ps2tek's table body has a typo `Command: 42` under `43h`), `81h`
+  Read/Write End, `82h` Erase Block (`FFh` fill), `BFh`/`F0h`/`F3h`/`F7h` detection/auth responses, plus superblock
+  formatting/parsing. Backing flash bytes are excluded from savestates so loading a savestate never loses saves.
 - **Multitap (`multitap.rs`, peripheral `21h`):** slot-selection state scaffold; command bytes await a documented
   source (below).
 - **Timing & savestates:** implements `Timed` (`next_event` / `catch_up`, tested with `lazy_matches_stepped`) and
