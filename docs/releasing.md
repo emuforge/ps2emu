@@ -6,7 +6,8 @@ What the repository's workflows build, and where it ends up. This page stays ali
 ## Pre-releases and stable releases
 
 A push to `main` runs `ci.yml`, which calls `emuforge/forge`'s shared `emulator.yml` and
-`emulator-release.yml` workflows (with `macos: true` and `windows: true`). When every job passes,
+`emulator-release.yml` workflows (with `linux_arm64: true`, `linux_musl: true`, `macos: true`,
+`macos_archs: arm64`, `macos_moltenvk: true`, and `windows: true`). When every job passes,
 CI publishes a GitHub pre-release named by the 7-character commit SHA (`ps2emu-<commit>-...`).
 
 Pushing a version tag (such as `0.1.0`) through `./harness release ps2emu <version> --yes`
@@ -46,8 +47,8 @@ In the table below, `<prefix>` is `ps2emu-<commit>` on pre-releases from `main` 
 | Linux aarch64 (musl) | `<prefix>-aarch64-linux-musl-lab.tar.gz` | Unattended musl batch runner (`ps2emu-lab`) |
 | Android arm64 | `<prefix>-arm64-android.apk` | Signed Android APK (`org.emuforge.ps2emu`) |
 | Android arm64 | `<prefix>-arm64-android-core.zip` | Pure `forge-c` v0.2 Android core (`libps2emu_core.so`) |
-| macOS universal (arm64 + x86_64) | `<prefix>-universal-macos.zip` | Ad-hoc signed `ps2emu.app` bundle (macOS 12+) |
-| macOS universal (arm64 + x86_64) | `<prefix>-universal-macos-core.zip` | Pure `forge-c` v0.2 universal core (`libps2emu_core.dylib`) |
+| macOS arm64 (Apple Silicon) | `<prefix>-arm64-macos.zip` | Ad-hoc signed `ps2emu.app` bundle (macOS 12+) with bundled `libMoltenVK.dylib` (`packaging/macos/ps2emu.entitlements` ready for hardened-runtime `MAP_JIT` signing) |
+| macOS arm64 (Apple Silicon) | `<prefix>-arm64-macos-core.zip` | Pure `forge-c` v0.2 arm64 core (`libps2emu_core.dylib`) |
 | Windows x86_64 | `<prefix>-x86_64-windows.zip` | Portable `ps2emu/ps2emu.exe` folder (static MSVC CRT) |
 | Windows x86_64 | `<prefix>-x86_64-windows-core.zip` | Pure `forge-c` v0.2 Windows core (`ps2emu_core.dll`) |
 | Checksums | `SHA256SUMS` | SHA-256 checksums for every published artifact |
@@ -75,8 +76,8 @@ LIBC=musl ../forge/release/check-linux.sh ps2emu target/release-linux-musl/dist 
 # Android arm64 (requires ANDROID_HOME)
 ../forge/release/build-android.sh . "$(git rev-parse --short=7 HEAD)-local"
 
-# macOS (run on macOS; set ARCHS="arm64 x86_64" for universal)
-ARCHS="arm64 x86_64" ../forge/release/build-macos.sh .
+# macOS (run on Apple Silicon macOS with Homebrew molten-vk)
+ARCHS=arm64 MOLTENVK=brew ../forge/release/build-macos.sh .
 
 # Windows (run on Windows in Git Bash / MSYS2)
 ../forge/release/build-windows.sh .
@@ -86,5 +87,5 @@ ARCHS="arm64 x86_64" ../forge/release/build-macos.sh .
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pull requests, pushes to `main`, version tags | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, cargo-deny, `forge-docs`) and `emulator-release.yml` (`macos: true`, `windows: true`) |
+| `ci.yml` | pull requests, pushes to `main`, version tags | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, cargo-deny, `forge-docs`) and `emulator-release.yml` (`linux_arm64: true`, `linux_musl: true`, `macos: true`, `macos_archs: arm64`, `macos_moltenvk: true`, `windows: true`) |
 | `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml` to attach `ci-report.json`, notify Discord, and refresh hub and site |

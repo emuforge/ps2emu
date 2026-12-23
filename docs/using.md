@@ -27,7 +27,7 @@ Options and `GAME` may appear in any order, and option values may also be writte
 |---|---|
 | `--fullscreen` | Start in fullscreen and save the setting |
 | `--volume N` | Set output volume (`0` to `100`) for this run |
-| `--cpu NAME` | Choose the CPU backend for this run (`interpreter`) |
+| `--cpu NAME` | Choose the CPU backend for this run (`automatic`, `jit`, or `interpreter`) |
 | `--state STATE` | Start from a savestate: a slot number (`0` to `9`) or a file path |
 | `--data-dir DIR` | Override where saves, memory cards, savestates, screenshots, and settings live |
 | `--log LEVEL` | Log verbosity: `off`, `error`, `warn`, `info` (default), `debug`, or `trace` |
@@ -112,9 +112,15 @@ Settings are exposed as one flat list stored in `settings.txt` and edited from t
 | `vsync` | VSync | Off, On | Off | Live |
 | `show_fps` | Show FPS | Off, On | Off | Live |
 | `volume` | Volume | `0%` to `100%` (step `5%`) | `100%` | Live |
+| `gpu` | Renderer | `Automatic`, `Vulkan`, `Software` | `Automatic` | At reset |
+| `render_scale` | Internal resolution | `1x`, `2x`, `3x`, `4x`, `6x`, `8x` | `1x` | Live |
+| `fxaa` | FXAA anti-aliasing | Off, On | Off | Live |
+| `anisotropy` | Anisotropic filtering | `Off`, `2x`, `4x`, `8x`, `16x` | `Off` | Live |
+| `texture_filter` | Texture filtering | `Native`, `Bilinear`, `Nearest` | `Native` | Live |
+| `deinterlace` | Deinterlacing | `Bob`, `Blend`, `Weave` | `Bob` | Live |
 | `region` | Region | `Auto`, `NTSC-U/C`, `NTSC-J`, `PAL` | `Auto` | At reset |
 | `disc_speed` | Disc speed | `Console`, `Fast` | `Console` | Live |
-| `cpu` | CPU | `Interpreter` | `Interpreter` | At reset |
+| `cpu` | CPU | `Automatic`, `JIT`, `Interpreter` | `Automatic` | At reset |
 | `port1_card` | Memory card 1 | Off, On (in `Controls`) | On | At reset |
 | `port2_card` | Memory card 2 | Off, On (in `Controls`) | Off | At reset |
 | `rumble` | Rumble | Off, On | On | Live |
@@ -155,8 +161,8 @@ Each title's savestates live under its canonical lowercase title ID: the disc se
 
 ## Platform notes and front ends
 
-- **Linux:** Published for x86_64 and aarch64 on both glibc (floor 2.28) and musl as standalone AppImages and `.tar.gz` archives. Run `ps2emu --install-desktop` to install `ps2emu.desktop` and the 256x256 PNG icon into `~/.local/share` so Wayland and X11 desktops match the window (`StartupWMClass=ps2emu`).
-- **macOS:** Published as a universal (Apple silicon and Intel) `ps2emu.app` bundle for macOS 12 and later. Bundles are ad-hoc signed rather than notarized; on first launch, allow the app in System Settings under Privacy & Security.
-- **Windows:** Published as a portable x86_64 zip with the MSVC CRT linked statically (no separate Visual C++ Redistributable required).
-- **Android:** Published as an arm64 APK (`org.emuforge.ps2emu`). Starting the app without arguments opens the Android file picker.
-- **`forge-c` v0.2 live core (`apps/ps2emu-core`):** Because PlayStation 2 is a live core (`Pace::Own`), front ends load the native `forge-c` v0.2 shared library (`libps2emu_core.so` on Linux/Android, `libps2emu_core.dylib` on macOS, `ps2emu_core.dll` on Windows) published in each platform's `-core.zip` archive. It exports `emuforge_*` with waker and audio-host callbacks, embedded DualShock 2 controller SVG and normalized layout TOML, icon PNG, and canonical `emuforge_identify`. ps2emu does not publish a libretro dual-export library and has no WebAssembly build yet (deferred until the interpreters are measured; see [Features](features.md)).
+- **Linux:** Published for `x86_64` and `aarch64` on both glibc (floor 2.28) and musl as standalone AppImages and `.tar.gz` archives, with native `x86_64` and `AArch64` (+ 128-bit NEON) JITs and Vulkan 1.1 hardware rendering. Run `ps2emu --install-desktop` to install `ps2emu.desktop` and the 256x256 PNG icon into `~/.local/share` so Wayland and X11 desktops match the window (`StartupWMClass=ps2emu`).
+- **macOS:** Published as an Apple Silicon (`arm64`) `ps2emu.app` bundle for macOS 12 and later with bundled `libMoltenVK.dylib` (Metal-backed Vulkan 1.1 hardware rendering) and native `AArch64` (+ 128-bit NEON) EE, VU0/VU1, and IOP JITs on `MAP_JIT`. Bundles are ad-hoc signed rather than notarized; on first launch, allow the app in System Settings under Privacy & Security.
+- **Windows:** Published as a portable `x86_64` zip with the MSVC CRT linked statically (no separate Visual C++ Redistributable required), native Win64 `x86_64` EE, VU0/VU1, and IOP JITs, and Vulkan 1.1 hardware rendering.
+- **Android:** Published as an `arm64-v8a` APK (`org.emuforge.ps2emu`) with native `AArch64` (+ 128-bit NEON) EE, VU0/VU1, and IOP JITs, Vulkan 1.1 hardware rendering with app-private `VkPipelineCache` persistence, and DualShock 2 controls. Starting the app without arguments opens the Android file picker.
+- **`forge-c` v0.2 live core (`apps/ps2emu-core`):** Because PlayStation 2 is a live core (`Pace::Own`), front ends load the native `forge-c` v0.2 shared library (`libps2emu_core.so` on Linux/Android, `libps2emu_core.dylib` on macOS, `ps2emu_core.dll` on Windows) published in each platform's `-core.zip` archive. It exports `emuforge_*` with waker and audio-host callbacks, embedded black DualShock 2 controller SVG and 24-hotspot layout TOML (with analog stick and `L2`/`R2` trigger gauges), icon PNG, and canonical `emuforge_identify`. ps2emu does not publish a libretro dual-export library and has no WebAssembly build yet (deferred until the interpreters are measured; see [Features](features.md)).

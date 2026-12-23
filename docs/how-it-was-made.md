@@ -141,21 +141,26 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
 
 ## What this can and cannot show
 
-- **Verified so far:** workspace build, lint, license, documentation, 292 workspace unit and integration tests across
-  all 19 members, savestate layout pins, atomic savestate reload determinism, lazy-vs-stepped timing equivalence across
-  all Milestone 2 and Milestone 3 hardware crates, `SingleStepTests/r3000` (55,000 / 55,000 on `forge-r3000`),
-  `ps2-bios` Stage 1, Stage 2, and Stage 3 P0/P1 boot, EE cooperative threads/semaphores, INTC/DMAC handler queues, IRX
-  relocation/linking, SIF CMD/RPC (`sceSifGetOtherData`, `FILEIO 80000001h` `fno=3` stdout), and `rom0:`
-  hardware-driver tests, 18 synthetic mock-ROM `forge-firmware` boundary tests, pinned `ps2autotests` (54 / 55 exact
-  byte-for-byte `.expected` passes and 55 / 55 clean `stop="exit"` across EE CPU integer/SIMD/COP0/FPU, VU0 macro,
-  VU0/VU1 micro, DMAC, SPR, VIF, GS, EE kernel threads/interrupts, and EE memory, plus 198 / 208 lines exact on
-  `vu/lower/efu.elf`),
-  and shared `forge-r3000`, `forge-disc` DVD/UDF, and `forge-firmware` checks pinned at `emuforge/forge` `7f55c95`.
-- **Not verified yet:** no hardware console measurements have been run; live `compare` against an owner's local BIOS
-  dump runs on the owner's machine only; 1 / 55 pinned `ps2autotests` ELF (`vu/lower/efu.elf`) has 10 remaining 1-2 ULP
-  lines awaiting hardware verification of VU1 EFU internal reciprocal and Booth carry-in rounding;
-  `ps2-bios` Stage 3 remaining work (IOP `THREADMAN`/`SYSCLIB`, `UDNL` reboot, disc/ELF launcher), SPU2 voice
-  synthesis, and IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding are not implemented yet; and no commercial games have been
-  booted.
-- CI does not run commercial games or retail BIOS dumps. Per-game results belong only in the compatibility database
-  (`ps2emu-compatibility`) and never in this repository.
+- **Verified so far:** workspace build, lint, license, documentation, full workspace unit and
+  integration tests across all crates and apps (verified natively on Linux `x86_64`, Windows 11
+  MSVC `x86_64` at 470 / 470 PASS with 0 clippy warnings, macOS Apple Silicon M2 Metal/MoltenVK,
+  and Pixel 8 Pro Android `arm64-v8a` Mali-G715 Vulkan + ARMv8-A NEON silicon), savestate layout
+  pins, atomic savestate reload determinism, lazy-vs-stepped timing equivalence across all hardware
+  crates, `SingleStepTests/r3000` (55,000 / 55,000 on `forge-r3000`), `ps2-bios` Stage 3 complete
+  (20 boot-resident IOP IRXs including `THREADMAN`/`UDNL`/`CDVDMAN`/`CDVDFSV`, on-demand `rom0:`
+  modules, and `rom0:OSDSYS`), 48-voice SPU2 BRR ADPCM/ADSR, IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC`,
+  Vulkan 1.1 MTGS hardware GS (`ps2-gs-vk`) with MoltenVK portability, native `x86_64` (Linux and
+  Windows) and `AArch64` (+ 128-bit NEON) JITs for EE, VU0/VU1, and IOP, synthetic mock-ROM
+  `forge-firmware` boundary tests (20 / 20 PASS), pinned `ps2autotests` (EE 54 / 55 exact
+  byte-for-byte and 55 / 55 clean `stop="exit"`, IOP 23 / 23 clean `stop="exit"` and 23 / 23 exact
+  through `-- TEST END`), and local release packaging checks across Linux (`build-linux.sh` +
+  `check-linux.sh` on AlmaLinux 8 and Debian), Windows (`build-windows.sh` with static CRT), macOS
+  (`build-macos.sh` with bundled MoltenVK and `codesign --verify --deep --strict`), and Android
+  (`build-android.sh` signed APK).
+- **Not verified yet:** no hardware console measurements have been run; live `compare` /
+  `boundary-diff` against an owner's local BIOS dump runs on the owner's machine only; 1 / 55
+  pinned EE `ps2autotests` ELF (`vu/lower/efu.elf`) has 10 remaining 1-2 ULP lines awaiting
+  hardware verification of VU1 EFU internal reciprocal and Booth carry-in rounding; SPU2 reverb and
+  intra-page GS VRAM/CLUT swizzle remain deferred.
+- CI does not run commercial games or retail BIOS dumps. Per-game results belong only in the
+  compatibility database (`ps2emu-compatibility`) and never in this repository.

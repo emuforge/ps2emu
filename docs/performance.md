@@ -414,10 +414,46 @@ vulkan`, `cargo build --release -p ps2emu-dev`) comparing the pre-wave `d91ffd7`
   full-game playthroughs, display swapchain latency across window managers, audio driver latency,
   software rasterizer speed, or performance on other CPUs, GPUs, or operating systems.
 
+### VIF0/TTE DMAC wakeup churn elimination and multi-platform JIT wave (`7c3c235` through `76eccbe`)
+
+27. **Eliminate `VIF0`/`VIF1` `CHCR.TTE` 2-cycle DMAC wakeup churn and stream `VIF0` bytes
+    (`d113b46`; `ps2-vif`, `ps2-bus`, `ps2-core`):**
+    - Profiling `7c3c235` on Metal Gear Solid 2 Tanker 2x showed `96.1%` (`480,711 / 500,000`) of
+      EE `catch_up_inner` wakeups came from DMAC (`Vif0` falling into 2-cycle single-step wakeups
+      plus `waiting_dreq && tte_pending` ping-ponging whenever `fifo_len > 0` while `dreq()` was
+      still true).
+    - Added `Vif::can_accept_tag_upper()` and `DmaPeers::tte_ready()`, included `EeChannel::Vif0`
+      in batched `next_event_for_channel` and zero-copy `transfer_bytes_to_peer` with `vu0_jit`
+      peer catch-up, and added `Machine::vif_next_event_for_tte` to drain TTE-stalled VIF FIFOs in
+      one exact burst.
+    - **Measured isolated A/B results (`ab64191` -> `d113b46`, Linux `x86_64`, Ryzen 9 5950X, Intel
+      Arc A750, `--gpu vulkan --scale 2`):**
+      - Metal Gear Solid 2 (deck `30..90f`, 2x): `22.32 ms` (`44.8 fps`) -> **`15.17 ms` (`65.9 fps`)**
+        steady-state (**1.47x faster**; retired instructions `21.69B -> 15.96B` **`-26.4%`**, EE
+        JIT entries `1,941,795 -> 588,352` **`-69.7%`**, `EXIT_LIMIT` **`-77.7%`**; deterministic
+        Vulkan/software RAM hash parity `cf04b9eac685051c`).
+      - Soulcalibur II (battle `60..180f`, 2x): `13.90 ms` -> **`12.02 ms` (`83.2 fps`)**.
+      - Resident Evil 4 (village `60..180f`, 2x): `13.15 ms` -> **`11.11 ms` (`90.0 fps`)**.
+      - Grand Theft Auto III (3D `60f`, 2x): `16.11 ms` -> **`14.98 ms` (`66.8 fps`)** (`-4.6%`
+        CPU cycles); intro FMV (`100..400f`) bit-exact (`ebfb5a94699ee1a6`).
+28. **Native Windows `x86_64` and `AArch64` (+ 128-bit NEON) JIT backends across all three CPUs
+    (`ab64191`, `b8af679`, `336c016`, `aef71f7`, `f354cbd`, `76eccbe`; `ps2-ee-jit`, `ps2-vu-jit`,
+    `ps2-iop-jit`):**
+    - Enabled native Win64 ABI trampolines and helper calls across `ps2-ee-jit`, `ps2-vu-jit`, and
+      `ps2-iop-jit` (42 / 42 JIT tests PASS in both debug and release on Windows 11 MSVC).
+    - Added pure-Rust ARMv8-A (+ 128-bit NEON) encoders (`#![forbid(unsafe_code)]`, encodings
+      cross-verified bit-for-bit against `clang -target aarch64-linux-gnu`) and full native AArch64
+      JIT backends for IOP (`aef71f7`, 9 / 9 PASS on Pixel 8 Pro), VU0/VU1 (`f354cbd`, 16 pinned
+      read-only VFs in `V16..=V31`, hardware `FPCR` `DN|FZ|RTZ`, 20 / 20 PASS on Pixel 8 Pro), and
+      EE (`76eccbe`, 4 callee-saved write-back GPR slots `X25..=X28`, native 128-bit NEON MMI,
+      direct `b rel26` chaining, 15 / 15 PASS on Pixel 8 Pro), supporting Linux `aarch64`, Android
+      `arm64-v8a`, macOS Apple Silicon (`MAP_JIT`), iOS, and Windows ARM64.
+
 ## Next performance milestones
 
 - Further EE/VU register allocation across branches, inline EE `SYSCALL`/`ERET` fast paths for
   tight kernel wait loops, and further draw-submission / VRAM-upload optimization for heavy
   multi-pass 3D scenes above `2x` scale.
+- Native AArch64 (`arm64`) steady-state benchmark measurements on Apple Silicon and Android devices.
 - Optional SIMD or scanline batching in `ps2-gs` for full-screen sprite fills and PCRTC display
   readout while preserving exact 1x software rasterizer output.

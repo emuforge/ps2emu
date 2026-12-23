@@ -1,10 +1,11 @@
 # Architecture
 
 How ps2emu is put together, and how its parts run and talk to each other. All hardware subsystem crates,
-`ps2-core`, `ps2-bios` Stage 1, and the Milestone 5 apps (`apps/ps2emu`, `apps/ps2emu-core`,
-`apps/ps2emu-lab`, and `apps/ps2emu-dev` including the opt-in `--features firmware` boundary watch) are
-implemented on the shared `ps2-types` interfaces; `ps2-bios` Stages 2 and 3 and the remaining hardware
-gaps are built next. Each part's page in [the hardware](hw/README.md) says what it rests on.
+the Vulkan 1.1 hardware renderer (`ps2-gs-vk`), the native `x86_64` and `AArch64` (+ 128-bit NEON)
+dynamic recompilers (`ps2-ee-jit`, `ps2-vu-jit`, `ps2-iop-jit`), `ps2-core`, `ps2-bios` Stage 3, and
+the front-end and developer apps (`apps/ps2emu`, `apps/ps2emu-core`, `apps/ps2emu-lab`, and
+`apps/ps2emu-dev` including the opt-in `--features firmware` boundary watch) are implemented on the
+shared `ps2-types` interfaces. Each part's page in [the hardware](hw/README.md) says what it rests on.
 
 ## The parts
 
@@ -17,13 +18,17 @@ the standalone app and headless tools.
 |---|---|
 | `crates/ps2-types` | What the parts share: the time base and clock domains, `Timed` and the deadline, the EE's physical map, the `Device` and `EeBus` traits, the DMA handshake, the interrupt lines, the GIF's paths and what the GS takes |
 | `crates/ps2-ee` | The Emotion Engine's processor: the R5900 core, COP0 (exceptions, TLB, caches) and COP1 |
+| `crates/ps2-ee-jit` | Native `x86_64` (SSE2) and `AArch64` (128-bit NEON) dynamic recompiler for the R5900 Emotion Engine on `forge-jit-memory` (Linux, macOS, Windows, Android, iOS), with interpreter fallback on other targets |
 | `crates/ps2-bus` | The EE's bus: main RAM, the scratchpad, the DMAC, the interrupt controller and the timers |
 | `crates/ps2-vu` | VU0 and VU1, with their code and data memories |
+| `crates/ps2-vu-jit` | Native `x86_64` (SSE2) and `AArch64` (128-bit NEON) dynamic recompiler for VU0 and VU1 on `forge-jit-memory` (Linux, macOS, Windows, Android, iOS), with interpreter fallback on other targets |
 | `crates/ps2-vif` | VIF0 and VIF1 |
 | `crates/ps2-gif` | The GIF: PATH1, PATH2 and PATH3, and which runs |
-| `crates/ps2-gs` | The Graphics Synthesizer and its display controller |
-| `crates/ps2-ipu` | The image processing unit |
+| `crates/ps2-gs` | The Graphics Synthesizer 1x software renderer, VRAM, and display controller |
+| `crates/ps2-gs-vk` | Vulkan 1.1 hardware GS renderer (`1x` to `8x`, dedicated MTGS worker thread, 3-tier dynamic state, persistent `VkPipelineCache`, MoltenVK portability on macOS/iOS, and zero-copy Unix `Screen::share`) |
+| `crates/ps2-ipu` | The image processing unit (including MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding) |
 | `crates/ps2-iop` | The I/O processor's `forge-r3000` MIPS I core, 2 MB RAM, 13-channel DMA, 26-line interrupt controller and six timers |
+| `crates/ps2-iop-jit` | Native `x86_64` and `AArch64` dynamic recompiler for the R3000A I/O processor on `forge-jit-memory` (Linux, macOS, Windows, Android, iOS), with interpreter fallback on other targets |
 | `crates/ps2-sif` | The SIF between the EE and the I/O processor |
 | `crates/ps2-spu2` | SPU2, the sound processor |
 | `crates/ps2-cdvd` | The CD and DVD drive, plus read-only ISO 9660 and UDF filesystem readers (`fs`) |
@@ -126,17 +131,17 @@ each crate pins the section's layout (`the_saved_layout_of_..._is_pinned`).
 |---|---|---|---|---|
 | 1 | `PS2 ` | 1 | `ps2-core` | the time, slice length, and which sliced processors (IOP, VU0/VU1 micro) are active |
 | 2 | `EE  ` | 1 | `ps2-ee` | its time, PC, delay-slot state, 32 128-bit GPRs, `HI`/`LO`/`HI1`/`LO1`/`SA`, COP0 registers, 48-entry TLB and timer, COP1 registers and FPU state, and visible I-Cache and D-Cache state |
-| 3 | `EBUS` | 2 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, raised lines, the DMAC and its ten channels (including in-flight chain/MFIFO/interleave state), the four timers, the PAL/NTSC timing flag, and the `MCH_RICM`/`MCH_DRD` Direct RDRAM chip state (version 1 states remain readable with default RDRAM state) |
+| 3 | `EBUS` | 3 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, `int0_assert_at`, raised lines, the DMAC and its ten channels (including in-flight chain/MFIFO/interleave state), the four timers, the PAL/NTSC timing flag, and the `MCH_RICM`/`MCH_DRD` Direct RDRAM chip state (version 1 and 2 states remain readable with defaults) |
 | 4 | `VU  ` | 1 | `ps2-vu` | VU0 and VU1 memories, `vf`/`vi`/`ACC`/`Q`/`P`/`I`/`R`/`TPC`/`CMSAR0`, flags, FMAC/FDIV/EFU/XGKICK pipelines, signals, IRQs and slice length |
 | 5 | `VIF ` | 1 | `ps2-vif` | VIF0 and VIF1 registers, FIFOs, command/UNPACK state, PATH3 mask, signals, IRQs and action queues |
 | 6 | `GIF ` | 1 | `ps2-gif` | its time, registers, arbiter, PATH3 mask/DMA flags, GIFtag parser state, internal `Q` and 16-quadword PATH3 FIFO |
-| 7 | `GS  ` | 1 | `ps2-gs` | its time, 4 MB VRAM, 19 privileged registers, video timing, IRQs, general/context/transfer registers, CLUT cache and vertex queue |
+| 7 | `GS  ` | 2 | `ps2-gs` | its time, 4 MB VRAM, 19 privileged registers, video timing, IRQs, general/context/transfer registers, dual-bank CLUT cache and vertex queue (version 1 states remain readable with defaults) |
 | 8 | `IPU ` | 2 | `ps2-ipu` | its time, control/BP registers, internal and input/output FIFOs, active command state, `IQ`/`VQ` tables, thresholds, macroblock buffers, and MPEG DC predictors / streaming `BDEC`/`IDEC` state (version 1 states remain readable with default MPEG state) |
 | 9 | `SIF ` | 1 | `ps2-sif` | its time, six mailbox/control registers and three fixed-capacity word FIFOs (`sif0`, `sif1`, `sif2`) |
 | 10 | `IOP ` | 1 | `ps2-iop` | its EE/IOP cycles, PS1/PAL flags, `forge-r3000` CPU core, 2 MB RAM, INTC, 13 DMA channels/control registers and six timers |
-| 11 | `SPU2` | 1 | `ps2-spu2` | its time, 2 MB sound memory, both cores' registers/AutoDMA state, global volumes, sample counter, IRQs and sample ring buffer |
+| 11 | `SPU2` | 3 | `ps2-spu2` | its time, 2 MB sound memory, both cores' 24-voice BRR ADPCM/ADSR/pitch/sweep and AutoDMA state, global volumes, sample counter, IRQs and sample ring buffer (version 1 and 2 states remain readable with defaults) |
 | 12 | `CDVD` | 1 | `ps2-cdvd` | its time, N/S command registers and FIFOs, drive status, disc metadata, NVRAM config, RTC state, sector/TOC buffers and IRQs |
-| 13 | `SIO2` | 1 | `ps2-sio2` | its time, `SEND3`/`SEND1..2`/`CTRL`/`RECV1..3`/`ISTAT`, FIFOs, transfer timing and pad/memory-card/multitap protocol state (8 MB card flash excluded) |
+| 13 | `SIO2` | 2 | `ps2-sio2` | its time, `SEND3`/`SEND1..2`/`CTRL`/`RECV1..3`/`ISTAT`, 8,192-byte FIFOs, transfer timing and pad/memory-card/multitap protocol state (8 MB card flash excluded; version 1 states remain readable) |
 
 `ps2-bios` has no section: what it keeps is in the processors' RAM. The rest of each part's state is added to
 its section as the part is built; [savestates](savestates.md) says how a section changes.

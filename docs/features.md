@@ -25,10 +25,10 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 | Ten savestate slots for each game, with pictures, and starting from a state | done |
 | Settings kept between runs, and changed while a game runs where the console allows it | done |
 | Rewind and fast forward | not for this console: a live core has no replay standard |
-| Render scale, antialiasing (FXAA) and anisotropic filtering (the console draws in 3D) | done (Vulkan 1.1 hardware renderer on a dedicated MTGS worker thread with `1x` to `8x` internal resolution, 3-tier `EDS1`/`EDS3` dynamic state, disk-persisted `VkPipelineCache`, FXAA, up to `16x` anisotropic filtering, texture filtering override, `Bob`/`Blend`/`Weave` deinterlacing, and 4-slot zero-copy Unix direct-to-ring `Screen::share` presentation, alongside the exact 1x software renderer) |
+| Render scale, antialiasing (FXAA) and anisotropic filtering (the console draws in 3D) | done (Vulkan 1.1 hardware renderer on a dedicated MTGS worker thread with `1x` to `8x` internal resolution, 3-tier `EDS1`/`EDS3` dynamic state, disk-persisted `VkPipelineCache` across Linux/Windows/macOS/Android, MoltenVK portability on macOS/iOS, FXAA, up to `16x` anisotropic filtering, texture filtering override, `Bob`/`Blend`/`Weave` deinterlacing, and 4-slot zero-copy Unix direct-to-ring `Screen::share` presentation, alongside the exact 1x software renderer) |
 | Rumble, with a setting to turn it off | done (the DualShock 2's two motors including bit-0 small-motor activation; pauses while menu is open) |
 | The drive's own speed, or fast loading | done (`Console` and `Fast` modes wired end-to-end to `Cdvd::fast_disc`) |
-| A choice of ways to run the CPUs, and `--cpu` (interpreter, then recompilers for the EE and VUs) | done (`Automatic`, `x86_64` JIT recompilers for EE, VU0/VU1, and IOP on `forge-jit-memory`, and `Interpreter`) |
+| A choice of ways to run the CPUs, and `--cpu` (interpreter, then recompilers for the EE and VUs) | done (`Automatic`, native `x86_64` and `AArch64` (+ 128-bit NEON) JIT recompilers for EE, VU0/VU1, and IOP on `forge-jit-memory` across Linux, macOS, Windows, Android, and iOS, and `Interpreter`) |
 | Asking the host for its performance profile | planned |
 | A widescreen setting of the console's own | not for this console: the console has none; games that offer 16:9 set it themselves |
 

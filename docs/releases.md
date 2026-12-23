@@ -13,35 +13,50 @@ No versioned release has been cut yet. Current work on `main` includes:
 
 - **Core and hardware subsystems (`crates/ps2-core` and subsystem crates):** Emotion Engine (R5900,
   MMI, COP0 with `PCCR`/`PCR0`/`PCR1` cycle counters, 48-entry TLB, visible I/D caches, PS2
-  single-precision COP1, and COP2/`LQC2`/`SQC2` VU0 macro wiring), EE bus/DMAC/INTC/timers,
-  GIF PATH1/2/3 arbiter, exact 1x Graphics Synthesizer software renderer and display controller
-  (including `SIGNAL`/`LABEL` `SIGLBLID` updates), VU0/VU1 (full upper and micro-mode lower 32-bit
-  binary decode, VU1 EFU, `XGKICK`, and `CTC2 $31` `CMSAR1` VU1 launch), VIF0/VIF1 (direct FIFO
-  writes, full `UNPACK`/`STCYCL`/`STMOD`/`STMASK`, and `MARK`/interrupt stalls), IOP
+  single-precision COP1, and COP2/`LQC2`/`SQC2` VU0 macro wiring), EE bus/DMAC/INTC/timers
+  (including `DmaPeers::tte_ready()` and zero-copy `VIF0`/`VIF1`/`GIF` streaming), GIF PATH1/2/3
+  arbiter, exact 1x Graphics Synthesizer software renderer (`ps2-gs`), Vulkan 1.1 hardware GS
+  renderer (`ps2-gs-vk`, `1x` to `8x` internal resolution, dedicated MTGS worker thread, 3-tier
+  `EDS1`/`EDS3` dynamic state, persistent `VkPipelineCache` across Linux/Windows/macOS/Android,
+  macOS/iOS MoltenVK portability, FXAA, up to `16x` anisotropic filtering, `Bob`/`Blend`/`Weave`
+  deinterlacing, and zero-copy Unix `Screen::share`), VU0/VU1 (full upper and micro-mode lower
+  32-bit binary decode, VU1 EFU, `XGKICK`, and `CTC2 $31` `CMSAR1` VU1 launch), VIF0/VIF1, IOP
   (`forge-r3000` verified at 55,000 / 55,000 on `SingleStepTests/r3000`, DMAC, INTC, timers), SIF,
-  CD/DVD drive with ISO 9660 and UDF filesystem readers, SPU2 registers and AutoDMA, SIO2 DualShock
-  2 (including analog pressures and rumble motors) and 8 MB memory cards, IPU core commands, and
-  atomic 13-section versioned savestates.
-- **Built-in BIOS (`ps2-bios` Stage 1, Stage 2, and Stage 3 P0/P1):** Deterministic 4 MB ROM image
+  CD/DVD drive with ISO 9660 and UDF readers, 48-voice SPU2 (BRR ADPCM, ADSR, 4.12 fixed-point
+  pitch interpolation, hardware mixing/sweeps, normal DMA, and AutoDMA), SIO2 DualShock 2
+  (analog pressures and two rumble motors) and 8 MB memory cards (8 KB FIFOs, strided DMA,
+  multi-page transfers), IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` FMV decoding, and atomic 13-section
+  versioned savestates.
+- **Native `x86_64` and `AArch64` dynamic recompilers (`ps2-ee-jit`, `ps2-vu-jit`, `ps2-iop-jit`):**
+  Built on `forge-jit-memory` for Linux, macOS Apple Silicon (`MAP_JIT`), Windows (`x86_64` and
+  ARM64), Android (`arm64-v8a`), and iOS (`x86_64` SSE2 and native `AArch64` + 128-bit NEON
+  backends with direct block chaining, 2-level SMC bitmaps, write-back GPR/VF register allocation,
+  and bit-exact lockstep differential tests against all three interpreters).
+- **Built-in BIOS (`ps2-bios` Stage 3 complete):** Deterministic 4 MB ROM image
   (`ROMDIR`/`EXTINFO`/`ROMVER`), `SYSTEM.CNF` parser, shared EE/IOP boot sequence with SIF sync,
-  cooperative EE threads, semaphores, INTC/DMAC handler queues, 14 boot-resident IOP kernel/service
-  IRXs (including `SIFCMD 17h` and `FILEIO`/`IOMAN` TTY stdout), 7 on-demand `rom0:` hardware-driver
-  IRXs, `apps/ps2emu-dev --bios` ELF runner (54 / 55 exact byte-for-byte passes and 55 / 55 clean
-  exits across pinned `ps2autotests`, with `vu/lower/efu.elf` at 198 / 208 lines within 1-2 ULPs),
-  and opt-in developer boundary comparison (`apps/ps2emu-dev --features firmware`).
-- **Front ends and tools:** Standalone `apps/ps2emu` (`Pace::Own` live core, DualShock 2 mapping,
-  flat settings, 8 MB memory card persistence preserved across savestates, Linux desktop entry),
-  pure `forge-c` v0.2 shared library (`apps/ps2emu-core` with embedded controller art and canonical
-  title identification), unattended lab runner (`apps/ps2emu-lab`), and release packaging across
-  Linux (glibc/musl, x86_64/aarch64), Android (arm64), macOS (universal), and Windows (x86_64).
+  `UDNL`/`IOPRP` IOP reboot, standalone `rom0:OSDSYS` disc/ELF launcher, EE kernel syscalls
+  (threads, semaphores, INTC/DMAC queues, `LoadExecPS2`/`ExecPS2`, SIF DMA), 20 boot-resident IOP
+  kernel/service IRXs (including `LOADCORE`, 6-table `THREADMAN`, `INTRMANI`, `DMACMAN`,
+  `TIMEMANI`, `SYSCLIB`, `VBLANK`, `IOMAN`, `STDIO`, `CDVDMAN`, `CDVDFSV`, `MODLOAD`, `SIFMAN`,
+  `SIFCMD`, `LOADFILE`, `FILEIO`), on-demand `rom0:` modules (`SIO2MAN`, `PADMAN`, `MCMAN`,
+  `MCSERV`, `LIBSD`, `SDRDRV`), pinned `ps2autotests` (EE 55 / 55 clean exits and 54 / 55 exact;
+  IOP 23 / 23 clean exits and 23 / 23 exact through `-- TEST END`), and opt-in developer boundary
+  comparison (`apps/ps2emu-dev --features firmware`).
+- **Front ends, controller art, and cross-platform packaging:** Standalone `apps/ps2emu`
+  (`Pace::Own` live core, DualShock 2 mapping, 11 flat settings, 8 MB memory card persistence
+  preserved across savestates, Linux desktop entry), pure `forge-c` v0.2 shared library
+  (`apps/ps2emu-core` with embedded black DualShock 2 controller SVG, 24-hotspot layout TOML, and
+  canonical title identification), unattended lab runner (`apps/ps2emu-lab`), and release
+  packaging across Linux (glibc/musl, `x86_64`/`aarch64`), Android (`arm64-v8a`), macOS Apple
+  Silicon (`arm64` with bundled MoltenVK and `packaging/macos/ps2emu.entitlements`), and Windows
+  (`x86_64` portable zip with static MSVC CRT).
 
 ### Known limitations
 
-- `ps2-bios` Stage 3 remaining work (IOP `THREADMAN`/`SYSCLIB`, `UDNL` reboot, and disc/ELF
-  launcher), SPU2 per-voice ADPCM/ADSR/interpolation/reverb, IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC`
-  decoding, intra-page GS VRAM/CLUT swizzle, and 1-2 ULP VU1 EFU reciprocal/Booth rounding edge
-  cases are still under development.
-- WebAssembly support and JIT recompilers are deferred until the interpreters are measured.
+- SPU2 reverb, intra-page GS VRAM/CLUT swizzle, 1-2 ULP VU1 EFU reciprocal/Booth rounding edge
+  cases (`vu/lower/efu.elf` 198 / 208 exact), and remaining commercial-disc BIOS RPC edge cases
+  are still under development.
+- WebAssembly support remains deferred until interpreter speed is measured.
 
 See [Using ps2emu](using.md), [Status](status.md), [Features](features.md),
 [Architecture](architecture.md), [Releasing](releasing.md), and [Roadmap](../ROADMAP.md).
