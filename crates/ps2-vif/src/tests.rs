@@ -2005,6 +2005,8 @@ fn a_stream_is_the_same_as_filling_the_fifo_step_by_step() {
         let mut data = vec![0xAAu8; 0x4000];
         let mut at = 0;
         while at < input.len() {
+            // A command that does not exist stops VIF1 until `FBRST`.
+            assert_eq!(vif.stat & (stat::ER0 | stat::ER1), 0, "round {round}");
             let room = vif.fifo_free_qwords();
             at += vif.push_bytes_fast(&input[at..][..(input.len() - at).min(room * 16)]) * 16;
             if vif.can_stream() {

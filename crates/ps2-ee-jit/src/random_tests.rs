@@ -19,19 +19,19 @@ const PROGRAM_LEN: usize = 96;
 /// Registers that hold addresses, which other instructions leave alone.
 const BASES: [u32; 6] = [16, 17, 18, 19, 20, 21];
 
-struct Bus {
-    ram: Vec<u8>,
+pub struct Bus {
+    pub ram: Vec<u8>,
     scratchpad: Vec<u8>,
     /// Pages written through the bus, which is how the interpreter writes.
     dirty: [u64; 128],
 }
 
 impl Bus {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { ram: vec![0; RAM_LEN], scratchpad: vec![0; 0x4000], dirty: [0; 128] }
     }
 
-    fn write_words(&mut self, at: u32, words: &[u32]) {
+    pub fn write_words(&mut self, at: u32, words: &[u32]) {
         for (n, w) in words.iter().enumerate() {
             let at = at as usize + n * 4;
             self.ram[at..at + 4].copy_from_slice(&w.to_le_bytes());
@@ -43,7 +43,7 @@ impl Bus {
         self.ram.get(at..at + N).map_or([0; N], |b| b.try_into().unwrap())
     }
 
-    fn put(&mut self, at: u32, bytes: &[u8]) {
+    pub fn put(&mut self, at: u32, bytes: &[u8]) {
         let at = at as usize;
         if let Some(to) = self.ram.get_mut(at..at + bytes.len()) {
             to.copy_from_slice(bytes);
@@ -152,11 +152,11 @@ impl Rng {
     }
 }
 
-fn i_type(op: u8, rs: u32, rt: u32, imm: u32) -> u32 {
+pub fn i_type(op: u8, rs: u32, rt: u32, imm: u32) -> u32 {
     (u32::from(op) << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF)
 }
 
-fn r_type(op: u8, rs: u32, rt: u32, rd: u32, sa: u32, funct: u32) -> u32 {
+pub fn r_type(op: u8, rs: u32, rt: u32, rd: u32, sa: u32, funct: u32) -> u32 {
     (u32::from(op) << 26) | (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | funct
 }
 
@@ -316,7 +316,7 @@ fn program(r: &mut Rng, base: u32) -> Vec<u32> {
 }
 
 /// Main RAM at 0, uncached at 2000_0000h and 3000_0000h, and the scratchpad at 7000_0000h.
-fn map_memory(ee: &mut Ee) {
+pub fn map_memory(ee: &mut Ee) {
     const PAGE_16M: u32 = 0x01FF_E000;
     for (n, (at, cache)) in [(0, 3), (0x2000_0000, 2), (0x3000_0000, 7)].into_iter().enumerate() {
         ee.cop0.index = n as u32;
@@ -428,10 +428,6 @@ fn random_programs_match_the_interpreter() {
             stop += 1 + u64::from(if r.below(3) == 0 { r.below(12) } else { r.below(700) });
             i.run_slice(stop, u32::MAX, u32::MAX, &mut bus_i, |_, _| stop);
             jit.run_slice(&mut j, stop, u32::MAX, u32::MAX, &mut bus_j, |_, _| stop);
-            // The interpreter's `run_slice` takes this address for a stop.
-            if i.pc == u32::MAX {
-                break;
-            }
             let what = format!("seed {seed}, mode {mode}, cycle {stop}");
             compare(&j, &i, &what);
             for at in [CODE as usize, DATA as usize] {
