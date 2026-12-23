@@ -1,6 +1,6 @@
 [package]
 name = "ps2-iop-jit"
-description = "Native x86_64 dynamic recompiler for the PlayStation 2 I/O Processor (MIPS R3000A)."
+description = "Native x86_64 and AArch64 dynamic recompiler for the PlayStation 2 I/O Processor (MIPS R3000A)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,5 +16,5 @@ workspace = true
 forge-r3000.workspace = true
 ps2-iop.workspace = true
 
-[target.'cfg(all(target_arch = "x86_64", any(unix, windows)))'.dependencies]
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))'.dependencies]
 forge-jit-memory.workspace = true

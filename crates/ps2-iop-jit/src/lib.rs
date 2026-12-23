@@ -1,18 +1,22 @@
-//! Native x86_64 dynamic recompiler for the PlayStation 2 I/O Processor
-//! (MIPS R3000A).
+//! Native x86_64 and AArch64 dynamic recompiler for the PlayStation 2 I/O
+//! Processor (MIPS R3000A).
 //!
-//! Compiles MIPS I basic blocks in 2 MiB IOP RAM directly into native x86_64
-//! machine code with exact MIPS I load-delay semantics, 2-level (64-byte line +
-//! 4-byte word) self-modifying code and word-verified DMA invalidation, inline
-//! COP0 `MFC0`/`MTC0 SR`/`RFE`, zero-exit MMIO helpers, and direct block-to-block
-//! dispatch chaining.
+//! Compiles MIPS I basic blocks in 2 MiB IOP RAM directly into native x86_64 or
+//! AArch64 machine code with exact MIPS I load-delay semantics, 2-level (64-byte
+//! line + 4-byte word) self-modifying code and word-verified DMA invalidation,
+//! inline COP0 `MFC0`/`MTC0 SR`/`RFE`, zero-exit MMIO helpers, and direct
+//! block-to-block dispatch chaining.
 //!
-//! On non-x86_64 or non-Unix/Windows targets, [`IopJit`] transparently falls back
-//! to [`forge_r3000::Cpu::run_until`].
+//! On other architectures or non-Unix/Windows targets, [`IopJit`] transparently
+//! falls back to [`forge_r3000::Cpu::run_until`].
 #![deny(unsafe_code)]
 
+#[cfg(any(test, all(target_arch = "aarch64", any(unix, windows))))]
+mod a64;
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod jit;
+#[cfg(all(target_arch = "aarch64", any(unix, windows)))]
+mod jit_a64;
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod x64;
 
@@ -35,15 +39,17 @@ pub struct IopJitStats {
 
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 pub use jit::IopJit;
+#[cfg(all(target_arch = "aarch64", any(unix, windows)))]
+pub use jit_a64::IopJit;
 
-/// Fallback stub on non-x86_64 or non-Unix/Windows targets that delegates to `Cpu::run_until`.
-#[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
+/// Fallback stub on unsupported targets that delegates to `Cpu::run_until`.
+#[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows))))]
 #[derive(Debug, Default)]
 pub struct IopJit {
     stats: IopJitStats,
 }
 
-#[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
+#[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows))))]
 impl IopJit {
     /// Creates a fallback IOP JIT wrapper.
     pub fn new() -> Result<Self, String> {
@@ -60,7 +66,7 @@ impl IopJit {
     pub fn invalidate_all(&mut self) {}
 }
 
-#[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
+#[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows))))]
 impl ps2_iop::IopCpuRunner for IopJit {
     fn run_until<B: ps2_iop::IopJitBus>(
         &mut self,
