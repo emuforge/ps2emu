@@ -3318,6 +3318,53 @@ impl EeBus for BusView<'_> {
         }
     }
 
+    #[inline]
+    fn vu0_regs_mut(&mut self) -> Option<ps2_types::bus::Vu0Regs<'_>> {
+        let vu0 = &mut self.vus.vu0;
+        Some(ps2_types::bus::Vu0Regs {
+            vf: &mut vu0.vf,
+            vi: &mut vu0.vi,
+            acc: &mut vu0.acc,
+            q: &mut vu0.q,
+            i: &mut vu0.i,
+            mac: &mut vu0.mac_flags,
+            status: &mut vu0.status_flags,
+            clip: &mut vu0.clip_flags,
+        })
+    }
+
+    #[inline]
+    fn vu0_busy(&self) -> u8 {
+        use ps2_types::bus::{VU0_DIVIDES, VU0_FLAGS_DUE, VU0_RUNS};
+        let vu0 = &self.vus.vu0;
+        if vu0.running || vu0.efu.busy {
+            return VU0_RUNS;
+        }
+        (u8::from(vu0.fdiv.busy) * VU0_DIVIDES) | (u8::from(vu0.fmac.is_active()) * VU0_FLAGS_DUE)
+    }
+
+    #[inline]
+    fn vu0_call(&mut self, addr: u16, now: Cycle) -> bool {
+        if self.vu0_busy() & (ps2_types::bus::VU0_RUNS | ps2_types::bus::VU0_DIVIDES) != 0 {
+            return false;
+        }
+        let vu0 = &mut self.vus.vu0;
+        if now > vu0.at {
+            vu0.fmac.advance_by(
+                (now - vu0.at).min(4),
+                &mut vu0.mac_flags,
+                &mut vu0.clip_flags,
+                &mut vu0.status_flags,
+            );
+            vu0.at = now;
+        }
+        vu0.start_micro(addr);
+        self.signals_dirty = true;
+        *self.vu0_micro_active = true;
+        self.deadline.earlier(vu0.at.saturating_add(self.slice_cycles));
+        true
+    }
+
     fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle) {
         if self.vus.vu0.running || self.vus.vu0.fdiv.busy || self.vus.vu0.efu.busy {
             self.catch_up_vu0_on_access(now);
@@ -6912,6 +6959,38 @@ mod tests {
         assert_eq!(m.bus.kputchar_len(), 0);
         let expected: Vec<u8> = (0..COUNT).map(|i| b'A' + (i as u8 & 0x1F)).collect();
         assert_eq!(sink, expected);
+    }
+
+    #[test]
+    fn vu0_call_does_what_vcallms_does() {
+        use ps2_types::bus::EeBus;
+
+        for late in [0, 2, 9] {
+            for divides in [false, true] {
+                let run = |short: bool| {
+                    let mut m = Machine::new(PowerOn::default(), false);
+                    m.vus.vu0.at = 100;
+                    m.vus.vu0.fmac.schedule_mac(0x0081);
+                    m.vus.vu0.fmac.schedule_clip(0x15);
+                    if divides {
+                        m.vus.vu0.fdiv.start(7, 5, false, false);
+                    }
+                    let now = 100 + late;
+                    let done = {
+                        let (_, mut view) = m.split_ee();
+                        let done = short && view.vu0_call(0x40, now);
+                        if !done {
+                            // VCALLMS 8
+                            view.exec_cop2(0x4A00_0238, [0; 4], now);
+                        }
+                        done
+                    };
+                    assert_eq!(done, short && !divides);
+                    (m.vus.vu0.clone(), m.vu0_micro_active, m.deadline.at())
+                };
+                assert_eq!(run(true), run(false), "{late} cycles later, dividing: {divides}");
+            }
+        }
     }
 
     /// What `ps2autotests` `gs/signal`, `gs/label` and `dma/vif/unpack` do: send, wait for
