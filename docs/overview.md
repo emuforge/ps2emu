@@ -1,8 +1,8 @@
 # PlayStation 2 games, with a BIOS of our own
 
 ps2emu emulates the PlayStation 2 from disc images (`.iso`, `.cue`, `.chd`) and standalone `.elf`
-executables. It is in early active development: [Status](status.md) says what is implemented and
-what is still in progress.
+executables. It is a work in progress and is not considered stable yet: [Status](status.md) says
+what is implemented and what is still in progress.
 
 **There is no console BIOS to supply.** Most emulators of this console ask the player for one.
 ps2emu includes its own replacement, `ps2-bios`, built from public documentation and what games and

@@ -4,6 +4,9 @@
 
 A PlayStation 2 emulator in Rust, part of [emuforge](https://emuforge.org).
 
+> **Work in progress:** `ps2emu` is under active development and is **not considered stable yet**.
+> Features, performance, savestate formats, and game compatibility are still changing rapidly.
+
 `docs/status.md` says what works today and what is still in progress.
 
 - **Documentation:** <https://emuforge.org/emulators/ps2emu/docs/>

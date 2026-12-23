@@ -16,7 +16,7 @@ the `docs/` folder of the repository at `main`. Per-game test results live in th
 ## Design
 
 - **[Architecture](architecture.md)**: crates, timing, clocks, synchronization, and how parts talk.
-- **[Performance](performance.md)**: verified bit-exact interpreter, scheduler, and rasterizer optimizations and measurements.
+- **[Performance](performance.md)**: verified JIT, Vulkan MTGS, scheduler, and subsystem optimizations and measurements.
 - **[Savestates](savestates.md)**: versioned `forge-state` sections, save/load protocol, and versioning rules.
 - **[How it was made](how-it-was-made.md)**: owner decisions, agent work, build order, and verification caveats.
 
