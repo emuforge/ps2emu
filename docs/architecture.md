@@ -107,7 +107,8 @@ GIF and the GS front end are away from the machine, on a worker thread (`ps2-cor
 stays with the EE. The two sides share no memory.
 
 - **What goes over.** The DMAC's bursts for VIF1 and PATH3 are copied out of memory when they are read, and
-  each burst and register write carries its simulated time. A batch goes out every 8,192 cycles while there is work.
+  each burst and register write carries its simulated time. A batch ends every 8,192 cycles while there is work.
+  It goes over at once while the worker is awake. While it sleeps, up to 3 go over together, for one wake-up.
 - **What comes back.** The answer to a batch is taken 4 batches later, or 64 when neither VIF1 nor SIGNAL or
   FINISH can interrupt the EE. The EE waits there if the worker is behind. So an event reaches the EE late by a
   simulated time that does not depend on the host.
@@ -117,6 +118,9 @@ stays with the EE. The two sides share no memory.
 - **Joins,** where the EE waits for the worker to reach its own time: VU1 memory, VIF1 and GIF registers other
   than the two status registers, readback, a status poll (at most every 2,048 cycles), and the end of a frame. After
   that everything is back in the `Machine`.
+- **Long `UNPACK`s.** The worker takes the time in steps in which VIF1 reads half of its FIFO. An `UNPACK` without a
+  mask runs over several of them at once (`Vif::run_full_fifo`), up to where a step could do more than refill the FIFO:
+  data that has not arrived, a tag, PATH3 or VU1's turn. The state after it is that of the single steps.
 - **Checks.** `GfxMode::Inline` does the same on one thread and has to give the same state. `GfxMode::Lockstep`
   runs these parts with the DMAC, as the interpreter always does.
 
