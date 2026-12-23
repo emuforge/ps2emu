@@ -143,6 +143,18 @@ struct Options {
     detail: usize,
     #[cfg(feature = "firmware")]
     only: Option<u32>,
+    #[cfg(feature = "firmware")]
+    boot_frames: usize,
+    #[cfg(feature = "firmware")]
+    direct_boot: bool,
+    #[cfg(feature = "firmware")]
+    load_fw_state: Option<String>,
+    #[cfg(feature = "firmware")]
+    save_fw_state: Option<String>,
+    #[cfg(feature = "firmware")]
+    dump_fw_frame: Option<String>,
+    #[cfg(feature = "firmware")]
+    dump_ours_frame: Option<String>,
 }
 
 impl Options {
@@ -282,6 +294,18 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         detail: 0,
         #[cfg(feature = "firmware")]
         only: None,
+        #[cfg(feature = "firmware")]
+        boot_frames: compare::DEFAULT_BOUNDARY_BOOT_FRAMES,
+        #[cfg(feature = "firmware")]
+        direct_boot: false,
+        #[cfg(feature = "firmware")]
+        load_fw_state: None,
+        #[cfg(feature = "firmware")]
+        save_fw_state: None,
+        #[cfg(feature = "firmware")]
+        dump_fw_frame: None,
+        #[cfg(feature = "firmware")]
+        dump_ours_frame: None,
     };
 
     let mut i = 0;
@@ -426,6 +450,30 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--only" => {
                 let raw = next_arg(rest, &mut i, "--only")?;
                 opts.only = Some(parse_hex_u32(raw)?);
+            }
+            #[cfg(feature = "firmware")]
+            "--boot-frames" => {
+                let raw = next_arg(rest, &mut i, "--boot-frames")?;
+                opts.boot_frames = raw.parse().map_err(|_| format!("--boot-frames {raw}?"))?;
+            }
+            #[cfg(feature = "firmware")]
+            "--direct-boot" => opts.direct_boot = true,
+            #[cfg(feature = "firmware")]
+            "--load-fw-state" => {
+                opts.load_fw_state = Some(next_arg(rest, &mut i, "--load-fw-state")?.to_owned());
+            }
+            #[cfg(feature = "firmware")]
+            "--save-fw-state" => {
+                opts.save_fw_state = Some(next_arg(rest, &mut i, "--save-fw-state")?.to_owned());
+            }
+            #[cfg(feature = "firmware")]
+            "--dump-fw-frame" => {
+                opts.dump_fw_frame = Some(next_arg(rest, &mut i, "--dump-fw-frame")?.to_owned());
+            }
+            #[cfg(feature = "firmware")]
+            "--dump-ours-frame" => {
+                opts.dump_ours_frame =
+                    Some(next_arg(rest, &mut i, "--dump-ours-frame")?.to_owned());
             }
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -1164,6 +1212,35 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 frames,
                 detail: opts.detail,
                 only: opts.only,
+            })?;
+            print!("{report}");
+        }
+        #[cfg(feature = "firmware")]
+        "boundary-diff" => {
+            let fw_path =
+                opts.firmware.as_deref().ok_or("--firmware PATH is needed for boundary-diff")?;
+            let presses: Vec<(usize, usize, u16)> =
+                opts.presses.iter().map(|p| (p.start_frame, p.end_frame, p.mask)).collect();
+            let report = compare::run_boundary_diff(compare::BoundaryRequest {
+                elf_bytes,
+                disc_path,
+                settings,
+                initial_sp: opts.sp,
+                firmware_path: fw_path,
+                frames,
+                boot_frames: opts.boot_frames,
+                direct_boot: opts.direct_boot,
+                cpu_mode: opts.cpu_mode,
+                use_vulkan: opts.use_vulkan,
+                render_config: opts.render_config,
+                memcard: opts.memcard,
+                presses: &presses,
+                trace_syscalls: opts.trace_syscalls,
+                detail: opts.detail,
+                load_fw_state: opts.load_fw_state.as_deref(),
+                save_fw_state: opts.save_fw_state.as_deref(),
+                dump_fw_frame: opts.dump_fw_frame.as_deref(),
+                dump_ours_frame: opts.dump_ours_frame.as_deref(),
             })?;
             print!("{report}");
         }

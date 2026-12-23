@@ -7,15 +7,23 @@
 //! `ps2_bios::romdir::validate_rom_structure`.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 
+use forge_disc::Disc;
 use forge_firmware::{Call, Memory, Options as CompareOptions, Register, Watched, Write};
 use ps2_bios::BiosBuild;
 use ps2_bios::romdir::{ROM_LEN, validate_rom_structure};
 use ps2_core::elf;
 use ps2_core::{
-    IOP_RAM_LEN, LoadedElf, Machine, MachineObserver, Settings, StepObserver, ee_status as status,
+    CpuMode, IOP_RAM_LEN, LoadedElf, Machine, MachineObserver, Settings, StepObserver,
+    ee_status as status,
 };
+use ps2_gs::GsRenderConfig;
+use ps2_gs_vk::VulkanGsBackend;
+use ps2_sio2::memcard::{MemcardState, Superblock};
+use ps2_sio2::pad::Pad;
 
 /// Physical start of EE user main RAM (first 1 MB is EE kernel RAM).
 const EE_USER_RAM_BASE: u32 = 0x0010_0000;
@@ -286,8 +294,8 @@ fn validate_user_elf(elf_bytes: &[u8]) -> Result<elf::ElfImage, String> {
 
 /// Boots `machine` from the shared reset vector (`BFC0_0000h`) until the ROM
 /// clears `COP0.Status.BEV`, installs a non-zero EE common exception vector at
-/// physical `0000_0180h`, and either completes SIF boot sync (`MSFLG & 20000h`
-/// and `SMFLG & 40000h`) or reaches `max_cycles`.
+/// physical `0000_0180h`, and completes either SIF sync (`MSFLG & 20000h` and
+/// `SMFLG & 40000h`) or OSDSYS ready (`GS PMODE != 0` and `SMFLG & 30000h == 30000h`).
 ///
 /// Never includes any ROM bytes or firmware PCs in error messages.
 fn boot_firmware_rom(machine: &mut Machine, max_cycles: u64) -> Result<(), String> {
@@ -302,8 +310,10 @@ fn boot_firmware_rom(machine: &mut Machine, max_cycles: u64) -> Result<(), Strin
             machine.bus.ram[0x0182],
             machine.bus.ram[0x0183],
         ]);
-        let sif_synced = (machine.sif.msflg & SIF_MSFLG_EE_READY) != 0
-            && (machine.sif.smflg & SIF_SMFLG_IOP_READY) != 0;
+        let pmode = machine.gs.privileged_reg(ps2_gs::Privileged::Pmode);
+        let sif_synced = ((machine.sif.msflg & SIF_MSFLG_EE_READY) != 0
+            && (machine.sif.smflg & SIF_SMFLG_IOP_READY) != 0)
+            || (pmode != 0 && (machine.sif.smflg & 0x0003_0000) == 0x0003_0000);
         if bev_clear && vec_word != 0 && sif_synced {
             return Ok(());
         }
@@ -356,6 +366,7 @@ fn overlay_user_elf(
     let loaded =
         elf::load_into_ram(elf_bytes, &mut machine.bus.ram).map_err(|e| format!("refused: {e}"))?;
     invalidate_ee_caches(machine, |phys| (EE_USER_RAM_BASE..EE_RAM_END).contains(&phys));
+    machine.invalidate_jit();
     machine.ee.pc = loaded.entry;
     machine.ee.next_pc = loaded.entry.wrapping_add(4);
     machine.ee.in_delay_slot = false;
@@ -363,6 +374,129 @@ fn overlay_user_elf(
     machine.ee.cop0.status &= !(status::EXL | status::ERL);
     machine.refresh_deadline();
     Ok(loaded)
+}
+
+/// Launches a user ELF inside a booted firmware ROM by:
+/// 1. Invoking `SYSCALL 06h` (`LoadExecPS2(path, 0, NULL)`) when `boot_path`
+///    is given (or with an empty path for teardown) so the firmware cleanly
+///    tears down OSDSYS threads, INTC/DMAC handlers, and SIF0 DMA before
+///    handing off to the game (and natively loads region-matching discs).
+/// 2. If `LoadExecPS2` did not already enter `target_entry`, loading the
+///    validated user-RAM ELF (`>= 0010_0000h`) and invoking `SYSCALL 07h`
+///    (`ExecPS2(entry, 0, 0, 0)`) from a trampoline at `01FE_0000h`.
+/// 3. Restoring the exact pre-launch `Machine` snapshot and falling back to
+///    `overlay_user_elf` for minimal synthetic mock ROMs without `ExecPS2`.
+fn launch_user_elf_in_firmware(
+    machine: &mut Machine,
+    elf_bytes: &[u8],
+    boot_path: Option<&str>,
+    initial_sp: u32,
+    log: Option<&mut BoundaryLog>,
+) -> Result<u32, String> {
+    use ps2_bios::mips::{Assembler, reg};
+
+    const TRAMP_ADDR: u32 = 0x01FE_0000;
+    const PATH_ADDR: u32 = 0x01FE_0100;
+
+    let image = validate_user_elf(elf_bytes)?;
+    let target_entry = image.header.entry;
+    let fallback_machine = machine.clone();
+
+    // 1. Run `SYSCALL 06h` (`LoadExecPS2`) when the firmware has booted OSDSYS
+    // (`GS PMODE != 0`) to tear down OSDSYS INTC/DMAC/SIF0 handlers cleanly
+    // (or boot a region-matching disc natively).
+    let osdsys_active = machine.gs.privileged_reg(ps2_gs::Privileged::Pmode) != 0;
+    if osdsys_active {
+        let path_str = boot_path.unwrap_or("");
+        let mut path_bytes = path_str.as_bytes().to_vec();
+        path_bytes.push(0);
+        let p_off = PATH_ADDR as usize;
+        if p_off + path_bytes.len() <= machine.bus.ram.len() {
+            machine.bus.ram[p_off..p_off + path_bytes.len()].copy_from_slice(&path_bytes);
+            let mut t = Assembler::new(TRAMP_ADDR);
+            t.li32(reg::A0, PATH_ADDR);
+            t.mov(reg::A1, reg::ZERO);
+            t.mov(reg::A2, reg::ZERO);
+            t.addiu(reg::V1, reg::ZERO, 0x06);
+            t.syscall();
+            t.nop();
+            let tramp_code = t.finish();
+            let t_off = TRAMP_ADDR as usize;
+            machine.bus.ram[t_off..t_off + tramp_code.len()].copy_from_slice(&tramp_code);
+
+            invalidate_ee_caches(machine, |phys| (TRAMP_ADDR..TRAMP_ADDR + 0x2000).contains(&phys));
+            machine.invalidate_jit();
+            machine.ee.pc = TRAMP_ADDR;
+            machine.ee.next_pc = TRAMP_ADDR.wrapping_add(4);
+            machine.ee.in_delay_slot = false;
+            machine.ee.cop0.status &= !(status::EXL | status::ERL | status::EIE);
+            machine.refresh_deadline();
+
+            let start_cyc = machine.now;
+            let run = machine.run_until_pc(target_entry, 4, Some(15_000_000));
+            if run.stop == ps2_core::StopReason::ReachedPc {
+                machine.invalidate_jit();
+                if let Some(log) = log {
+                    log.boot_milestones.push(format!(
+                        "launch=LoadExecPS2 ok cycles={} entry=0x{:08x}",
+                        machine.now - start_cyc,
+                        target_entry
+                    ));
+                }
+                return Ok(target_entry);
+            }
+        }
+    }
+
+    // 2. Load the validated user ELF into EE user RAM and invoke `SYSCALL 07h` (`ExecPS2`).
+    let loaded =
+        elf::load_into_ram(elf_bytes, &mut machine.bus.ram).map_err(|e| format!("refused: {e}"))?;
+    let mut t = Assembler::new(TRAMP_ADDR);
+    t.li32(reg::A0, loaded.entry);
+    t.mov(reg::A1, reg::ZERO);
+    t.mov(reg::A2, reg::ZERO);
+    t.mov(reg::A3, reg::ZERO);
+    t.addiu(reg::V1, reg::ZERO, 0x07);
+    t.syscall();
+    t.nop();
+    let tramp_code = t.finish();
+    let off = TRAMP_ADDR as usize;
+    machine.bus.ram[off..off + tramp_code.len()].copy_from_slice(&tramp_code);
+
+    invalidate_ee_caches(machine, |phys| (EE_USER_RAM_BASE..EE_RAM_END).contains(&phys));
+    machine.invalidate_jit();
+    machine.ee.pc = TRAMP_ADDR;
+    machine.ee.next_pc = TRAMP_ADDR.wrapping_add(4);
+    machine.ee.in_delay_slot = false;
+    machine.ee.gpr[29].set_lo_u64(u64::from(initial_sp));
+    // Disable EE interrupts (`EIE = 0`) across the trampoline so no active
+    // OSDSYS INTC/VBlank handler fires into overwritten user RAM before
+    // `SYSCALL 07h` (`ExecPS2`) enters the game's entry point.
+    machine.ee.cop0.status &= !(status::EXL | status::ERL | status::EIE);
+    machine.refresh_deadline();
+
+    let start_cyc = machine.now;
+    let run = machine.run_until_pc(loaded.entry, 5, Some(5_000_000));
+    if run.stop == ps2_core::StopReason::ReachedPc {
+        machine.invalidate_jit();
+        if let Some(log) = log {
+            log.boot_milestones.push(format!(
+                "launch=ExecPS2 ok cycles={} entry=0x{:08x}",
+                machine.now - start_cyc,
+                loaded.entry
+            ));
+        }
+        return Ok(loaded.entry);
+    }
+
+    // 3. Fallback for minimal mock ROMs without `ExecPS2`: restore exact
+    // pre-trampoline machine state so no partial handler side effects remain.
+    *machine = fallback_machine;
+    if let Some(log) = log {
+        log.boot_milestones.push("launch=overlay_fallback".into());
+    }
+    let _ = overlay_user_elf(machine, elf_bytes, initial_sp)?;
+    Ok(target_entry)
 }
 
 impl Ps2Watched {
@@ -393,7 +527,7 @@ impl Ps2Watched {
         let shared_orig: Arc<[u8]> = Arc::from(original_rom);
         machine.install_bios_rom(shared_orig);
         boot_firmware_rom(&mut machine, boot_budget_cycles)?;
-        overlay_user_elf(&mut machine, elf_bytes, initial_sp)?;
+        launch_user_elf_in_firmware(&mut machine, elf_bytes, None, initial_sp, None)?;
         Ok(Self::from_booted_machine(machine))
     }
 
@@ -726,6 +860,1064 @@ pub fn run_compare(request: CompareRequest<'_>) -> Result<String, String> {
     Ok(report.text())
 }
 
+// ---------------------------------------------------------------------------
+// Full-run black-box boundary trace/diff (`boundary-diff`, `--features firmware`).
+// Strictly records game/hardware boundary events (EE syscalls from user RAM,
+// SIF1 CMD/RPC headers, CDVD N/S commands, SIO2 pad/memcard/rumble, SPU2
+// voices/ADMA/audio peaks, GS mode/luma). Never logs BIOS bytes or BIOS PCs.
+// ---------------------------------------------------------------------------
+
+/// Default frames to let a firmware ROM boot before overlaying a user ELF
+/// (unless `--direct-boot` is selected or boot settles earlier).
+pub const DEFAULT_BOUNDARY_BOOT_FRAMES: usize = 300;
+/// Maximum boundary events retained per category to bound output size.
+const MAX_BOUNDARY_EVENTS: usize = 2048;
+
+/// Parameters for [`run_boundary_diff`].
+pub struct BoundaryRequest<'a> {
+    pub elf_bytes: &'a [u8],
+    pub disc_path: Option<&'a Path>,
+    pub settings: Settings,
+    pub initial_sp: u32,
+    pub firmware_path: &'a str,
+    pub frames: usize,
+    pub boot_frames: usize,
+    pub direct_boot: bool,
+    pub cpu_mode: CpuMode,
+    pub use_vulkan: bool,
+    pub render_config: GsRenderConfig,
+    pub memcard: bool,
+    pub presses: &'a [(usize, usize, u16)],
+    pub trace_syscalls: bool,
+    pub detail: usize,
+    pub load_fw_state: Option<&'a str>,
+    pub save_fw_state: Option<&'a str>,
+    pub dump_fw_frame: Option<&'a str>,
+    pub dump_ours_frame: Option<&'a str>,
+}
+
+/// Hardware-only per-frame snapshot (never holds firmware bytes or BIOS PCs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HwSnapshot {
+    frame: usize,
+    cycles: u64,
+    in_user_ram: bool,
+    msflg: u32,
+    smflg: u32,
+    mscom: u32,
+    smcom: u32,
+    ee_status: u32,
+    intc_stat: u32,
+    intc_mask: u32,
+    dmac_ctrl: u32,
+    dmac_stat: u32,
+    d5_chcr: u32,
+    d5_qwc: u32,
+    d5_madr: u32,
+    d6_chcr: u32,
+    iop_i_stat: u32,
+    iop_i_mask: u32,
+    iop_i_ctrl: u32,
+    iop_dicr: u32,
+    iop_dicr2: u32,
+    iop_ch3_chcr: u32,
+    iop_ch9_chcr: u32,
+    iop_ch10_chcr: u32,
+    iop_ch10_madr: u32,
+    iop_ch10_bcr: u32,
+    iop_ch10_tadr: u32,
+    sif0_words: usize,
+    sif1_words: usize,
+    cdvd_status: u8,
+    cdvd_ncmd: u8,
+    cdvd_scmd: u8,
+    cdvd_istat: u8,
+    cdvd_disc_type: u8,
+    cdvd_error: u8,
+    sio2_recv1: u32,
+    sio2_istat: u32,
+    pad0_mode: u8,
+    pad0_motors: [u8; 2],
+    mc0_write_gen: u64,
+    spu2_c0_kon: u32,
+    spu2_c0_act: u32,
+    spu2_c0_adma: u16,
+    spu2_c1_kon: u32,
+    spu2_c1_act: u32,
+    spu2_c1_adma: u16,
+    audio_peak: u16,
+    gs_pmode: u64,
+    gs_dfb1: u64,
+    gs_dfb2: u64,
+    gs_luma_x10: u32,
+    gs_w: u32,
+    gs_h: u32,
+}
+
+impl HwSnapshot {
+    fn capture(
+        machine: &mut Machine,
+        frame: usize,
+        audio_peak: u16,
+        rgba_buf: &mut Vec<u8>,
+    ) -> Self {
+        let (gs_w, gs_h) = machine.gs.readout_display_frame_scaled(rgba_buf);
+        let mut luma_sum = 0u64;
+        let mut px_cnt = 0u64;
+        for px in rgba_buf.as_chunks::<4>().0.iter().step_by(16) {
+            luma_sum += u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]);
+            px_cnt += 3;
+        }
+        let gs_luma_x10 = (luma_sum * 10).checked_div(px_cnt).unwrap_or(0) as u32;
+        let in_user_ram = ee_virt_to_phys(machine.ee.pc)
+            .is_some_and(|p| (EE_USER_RAM_BASE..EE_RAM_END).contains(&p));
+        Self {
+            frame,
+            cycles: machine.now,
+            in_user_ram,
+            msflg: machine.sif.msflg,
+            smflg: machine.sif.smflg,
+            mscom: machine.sif.mscom,
+            smcom: machine.sif.smcom,
+            ee_status: machine.ee.cop0.status & STATUS_COMPARED_MASK,
+            intc_stat: machine.bus.intc_stat,
+            intc_mask: machine.bus.intc_mask,
+            dmac_ctrl: machine.bus.dmac.ctrl,
+            dmac_stat: machine.bus.dmac.stat,
+            d5_chcr: machine.bus.channels[5].chcr,
+            d5_qwc: machine.bus.channels[5].qwc,
+            d5_madr: machine.bus.channels[5].madr,
+            d6_chcr: machine.bus.channels[6].chcr,
+            iop_i_stat: machine.iop.i_stat,
+            iop_i_mask: machine.iop.i_mask,
+            iop_i_ctrl: machine.iop.i_ctrl,
+            iop_dicr: machine.iop.dma_control[1],
+            iop_dicr2: machine.iop.dma_control[3],
+            iop_ch3_chcr: machine.iop.channels[3].chcr,
+            iop_ch9_chcr: machine.iop.channels[9].chcr,
+            iop_ch10_chcr: machine.iop.channels[10].chcr,
+            iop_ch10_madr: machine.iop.channels[10].madr,
+            iop_ch10_bcr: machine.iop.channels[10].bcr,
+            iop_ch10_tadr: machine.iop.channels[10].tadr,
+            sif0_words: machine.sif.sif0.len(),
+            sif1_words: machine.sif.sif1.len(),
+            cdvd_status: machine.cdvd.status,
+            cdvd_ncmd: machine.cdvd.n_command,
+            cdvd_scmd: machine.cdvd.s_command,
+            cdvd_istat: machine.cdvd.i_stat,
+            cdvd_disc_type: machine.cdvd.disc_type,
+            cdvd_error: machine.cdvd.error,
+            sio2_recv1: machine.sio2.recv[0],
+            sio2_istat: machine.sio2.istat,
+            pad0_mode: machine.sio2.pads[0].mode.id_byte(),
+            pad0_motors: machine.sio2.pads[0].motors,
+            mc0_write_gen: machine.sio2.memcard_write_gen[0],
+            spu2_c0_kon: machine.spu2.cores[0].kon,
+            spu2_c0_act: machine.spu2.cores[0].active_voices,
+            spu2_c0_adma: machine.spu2.cores[0].adma_ctrl,
+            spu2_c1_kon: machine.spu2.cores[1].kon,
+            spu2_c1_act: machine.spu2.cores[1].active_voices,
+            spu2_c1_adma: machine.spu2.cores[1].adma_ctrl,
+            audio_peak,
+            gs_pmode: machine.gs.privileged_reg(ps2_gs::Privileged::Pmode),
+            gs_dfb1: machine.gs.privileged_reg(ps2_gs::Privileged::Dispfb1),
+            gs_dfb2: machine.gs.privileged_reg(ps2_gs::Privileged::Dispfb2),
+            gs_luma_x10,
+            gs_w,
+            gs_h,
+        }
+    }
+
+    fn format_compact(&self) -> String {
+        format!(
+            "f={:04} user={} msflg=0x{:08x} smflg=0x{:08x} mscom=0x{:08x} smcom=0x{:08x} \
+             ee_sr=0x{:08x} intc=(0x{:x}/0x{:x}) dmac=(0x{:x},st=0x{:x},d5=0x{:x}/q{}/m0x{:x},d6=0x{:x}) \
+             iop_irq=(st=0x{:x},mk=0x{:x},ct={}) dicr=(0x{:x},0x{:x}) ch=(3:0x{:x},9:0x{:x},10:0x{:x},m=0x{:x},b=0x{:x},t=0x{:x}) fifo=(s0:{},s1:{}) \
+             cdvd=(st=0x{:02x},n=0x{:02x},s=0x{:02x},is=0x{:02x},dt=0x{:02x},err=0x{:02x}) \
+             sio2=(r1=0x{:x},pad=0x{:02x},mot={:?},mc_w={}) \
+             spu=(adma={:x}/{:x},act={:06x}/{:06x},peak={}) \
+             gs=(pm=0x{:x},luma={}.{},{}x{})",
+            self.frame,
+            u8::from(self.in_user_ram),
+            self.msflg,
+            self.smflg,
+            self.mscom,
+            self.smcom,
+            self.ee_status,
+            self.intc_stat,
+            self.intc_mask,
+            self.dmac_ctrl,
+            self.dmac_stat,
+            self.d5_chcr,
+            self.d5_qwc,
+            self.d5_madr,
+            self.d6_chcr,
+            self.iop_i_stat,
+            self.iop_i_mask,
+            self.iop_i_ctrl,
+            self.iop_dicr,
+            self.iop_dicr2,
+            self.iop_ch3_chcr,
+            self.iop_ch9_chcr,
+            self.iop_ch10_chcr,
+            self.iop_ch10_madr,
+            self.iop_ch10_bcr,
+            self.iop_ch10_tadr,
+            self.sif0_words,
+            self.sif1_words,
+            self.cdvd_status,
+            self.cdvd_ncmd,
+            self.cdvd_scmd,
+            self.cdvd_istat,
+            self.cdvd_disc_type,
+            self.cdvd_error,
+            self.sio2_recv1,
+            self.pad0_mode,
+            self.pad0_motors,
+            self.mc0_write_gen,
+            self.spu2_c0_adma,
+            self.spu2_c1_adma,
+            self.spu2_c0_act,
+            self.spu2_c1_act,
+            self.audio_peak,
+            self.gs_pmode,
+            self.gs_luma_x10 / 10,
+            self.gs_luma_x10 % 10,
+            self.gs_w,
+            self.gs_h,
+        )
+    }
+}
+
+/// A game-side EE `SYSCALL` boundary event (strictly when caller is in EE user RAM).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SyscallEvent {
+    frame: usize,
+    from: u32,
+    v1: i32,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    a3: u32,
+    ret_v0: Option<u32>,
+}
+
+/// A SIF1 CMD/RPC boundary packet sent from EE to IOP (`SMCOM`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Sif1Event {
+    frame: usize,
+    cid: u32,
+    sid: u32,
+    fno: u32,
+    send_size: u32,
+    recv_size: u32,
+    rmode: u32,
+}
+
+/// A CDVD hardware N-command or S-command boundary event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CdvdEvent {
+    frame: usize,
+    is_s_cmd: bool,
+    cmd: u8,
+    disc_type: u8,
+    error: u8,
+}
+
+/// A SIO2 pad/memcard/rumble state transition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Sio2Event {
+    frame: usize,
+    pad0_mode: u8,
+    motors: [u8; 2],
+    mc0_write_gen: u64,
+}
+
+/// Collected boundary trace for one machine (`firmware` or `ours`).
+#[derive(Default)]
+struct BoundaryLog {
+    boot_milestones: Vec<String>,
+    post_boot: Option<HwSnapshot>,
+    syscalls: Vec<SyscallEvent>,
+    sif1_events: Vec<Sif1Event>,
+    cdvd_events: Vec<CdvdEvent>,
+    sio2_events: Vec<Sio2Event>,
+    frames: Vec<HwSnapshot>,
+}
+
+struct BoundaryNoopObserver;
+impl StepObserver for BoundaryNoopObserver {}
+impl MachineObserver for BoundaryNoopObserver {}
+
+fn snapshot_sif1_event(machine: &Machine, frame: usize) -> Option<(Sif1Event, [u8; 64])> {
+    let addr = if machine.sif.smcom != 0
+        && (machine.sif.smcom as usize).checked_add(64).is_some_and(|e| e <= machine.iop.ram.len())
+    {
+        machine.sif.smcom as usize
+    } else {
+        return None;
+    };
+    let slice = machine.iop.ram.get(addr..addr + 64)?;
+    let mut pkt = [0u8; 64];
+    pkt.copy_from_slice(slice);
+    let w = |off: usize| u32::from_le_bytes([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]]);
+    let cid = w(8);
+    if cid == 0 {
+        return None;
+    }
+    let event = match cid {
+        0x8000_0003 => {
+            Sif1Event { frame, cid, sid: 0, fno: w(20), send_size: w(16), recv_size: 0, rmode: 0 }
+        }
+        0x8000_0009 => {
+            Sif1Event { frame, cid, sid: w(32), fno: 0, send_size: 0, recv_size: 0, rmode: 0 }
+        }
+        0x8000_000A => {
+            let server = w(52);
+            let sid = if server != 0
+                && (server as usize).checked_add(4).is_some_and(|e| e <= machine.iop.ram.len())
+            {
+                machine.iop.read_ram32(server)
+            } else {
+                0
+            };
+            Sif1Event {
+                frame,
+                cid,
+                sid,
+                fno: w(32),
+                send_size: w(36),
+                recv_size: w(44),
+                rmode: w(48),
+            }
+        }
+        _ => {
+            Sif1Event { frame, cid, sid: 0, fno: 0, send_size: w(0) & 0xFF, recv_size: 0, rmode: 0 }
+        }
+    };
+    Some((event, pkt))
+}
+
+fn drain_audio_peak(machine: &mut Machine) -> u16 {
+    let mut pcm = [0i16; 2048];
+    let mut peak = 0u16;
+    loop {
+        let n = machine.drain_sound(&mut pcm);
+        if n == 0 {
+            break;
+        }
+        for &s in &pcm[..n] {
+            peak = peak.max(s.unsigned_abs());
+        }
+    }
+    peak
+}
+
+fn write_jpeg_frame(machine: &mut Machine, path: &str) -> Result<(), String> {
+    let mut rgba = Vec::new();
+    let (w, h) = machine.gs.readout_display_frame_scaled(&mut rgba);
+    if w == 0 || h == 0 || rgba.is_empty() {
+        return Ok(());
+    }
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    let mut jpeg = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 92);
+    encoder
+        .encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| format!("{path}: jpeg encode failed: {e}"))?;
+    std::fs::write(path, &jpeg).map_err(|e| format!("{path}: {e}"))
+}
+
+fn configure_boundary_machine(
+    machine: &mut Machine,
+    disc_path: Option<&Path>,
+    cpu_mode: CpuMode,
+    use_vulkan: bool,
+    render_config: GsRenderConfig,
+    memcard: bool,
+    has_presses: bool,
+) -> Result<(), String> {
+    machine.set_headless(false);
+    machine.set_cpu_mode(cpu_mode);
+    if let Some(p) = disc_path {
+        machine.attach_disc(Disc::open(p)?);
+    }
+    if memcard {
+        machine.sio2.memcards[0] = MemcardState::standard_8mb();
+        machine.sio2.memcard_data[0] = Superblock::format_8mb_image();
+    }
+    if has_presses {
+        machine.sio2.pads[0] = Pad::dualshock2();
+    }
+    if use_vulkan {
+        let vk = VulkanGsBackend::new(render_config)?;
+        machine.gs.set_backend(Some(Box::new(vk)));
+    }
+    Ok(())
+}
+
+/// Boots a ROM (either local firmware or built-in `ps2-bios`) while logging
+/// strictly hardware boundary transitions (zero ROM bytes or BIOS PCs).
+fn boot_with_boundary_log(
+    machine: &mut Machine,
+    boot_frames: usize,
+    stop_on_sif_sync: bool,
+    log: &mut BoundaryLog,
+) {
+    let mut prev_bev = (machine.ee.cop0.status & status::BEV) != 0;
+    let mut prev_msflg = machine.sif.msflg;
+    let mut prev_smflg = machine.sif.smflg;
+    let mut prev_ncmd = machine.cdvd.n_command;
+    let mut prev_scmd = machine.cdvd.s_command;
+    let mut prev_pmode = 0u64;
+    let mut prev_user = false;
+    let mut ready_frame: Option<usize> = None;
+    let mut rgba_tmp = Vec::new();
+
+    for f in 0..boot_frames {
+        machine.run_frame();
+        let _ = drain_audio_peak(machine);
+        let bev = (machine.ee.cop0.status & status::BEV) != 0;
+        if bev != prev_bev {
+            log.boot_milestones.push(format!(
+                "f={f:04} cycles={} BEV={}",
+                machine.now,
+                u8::from(bev)
+            ));
+            prev_bev = bev;
+        }
+        if machine.sif.msflg != prev_msflg || machine.sif.smflg != prev_smflg {
+            log.boot_milestones.push(format!(
+                "f={f:04} cycles={} SIF msflg=0x{:08x} smflg=0x{:08x} mscom=0x{:08x} smcom=0x{:08x}",
+                machine.now, machine.sif.msflg, machine.sif.smflg, machine.sif.mscom, machine.sif.smcom
+            ));
+            prev_msflg = machine.sif.msflg;
+            prev_smflg = machine.sif.smflg;
+        }
+        if machine.cdvd.n_command != prev_ncmd {
+            log.boot_milestones.push(format!(
+                "f={f:04} CDVD N-cmd=0x{:02x} st=0x{:02x} dt=0x{:02x} err=0x{:02x}",
+                machine.cdvd.n_command,
+                machine.cdvd.status,
+                machine.cdvd.disc_type,
+                machine.cdvd.error
+            ));
+            prev_ncmd = machine.cdvd.n_command;
+        }
+        if machine.cdvd.s_command != prev_scmd {
+            log.boot_milestones.push(format!(
+                "f={f:04} CDVD S-cmd=0x{:02x} st=0x{:02x} dt=0x{:02x} err=0x{:02x}",
+                machine.cdvd.s_command,
+                machine.cdvd.status,
+                machine.cdvd.disc_type,
+                machine.cdvd.error
+            ));
+            prev_scmd = machine.cdvd.s_command;
+        }
+        let pmode = machine.gs.privileged_reg(ps2_gs::Privileged::Pmode);
+        if (pmode != 0) != (prev_pmode != 0) {
+            log.boot_milestones.push(format!("f={f:04} GS PMODE=0x{pmode:x}"));
+            prev_pmode = pmode;
+        }
+        let in_user = ee_virt_to_phys(machine.ee.pc)
+            .is_some_and(|p| (EE_USER_RAM_BASE..EE_RAM_END).contains(&p));
+        if in_user != prev_user {
+            log.boot_milestones.push(format!("f={f:04} entered_user_ram={}", u8::from(in_user)));
+            prev_user = in_user;
+        }
+        let vec_word = u32::from_le_bytes([
+            machine.bus.ram[0x0180],
+            machine.bus.ram[0x0181],
+            machine.bus.ram[0x0182],
+            machine.bus.ram[0x0183],
+        ]);
+        let synced = !bev
+            && vec_word != 0
+            && (((machine.sif.msflg & SIF_MSFLG_EE_READY) != 0
+                && (machine.sif.smflg & SIF_SMFLG_IOP_READY) != 0)
+                || (pmode != 0 && (machine.sif.smflg & 0x0003_0000) == 0x0003_0000));
+        if synced && ready_frame.is_none() {
+            ready_frame = Some(f);
+            log.boot_milestones.push(format!("f={f:04} cycles={} BOOT_READY", machine.now));
+        }
+        if stop_on_sif_sync
+            && let Some(sf) = ready_frame
+            && f >= sf.saturating_add(4)
+        {
+            break;
+        }
+    }
+    let peak = drain_audio_peak(machine);
+    log.post_boot = Some(HwSnapshot::capture(machine, boot_frames, peak, &mut rgba_tmp));
+}
+
+fn run_boundary_frames(
+    machine: &mut Machine,
+    frames: usize,
+    presses: &[(usize, usize, u16)],
+    trace_syscalls: bool,
+    log: &mut BoundaryLog,
+) {
+    let mut rgba_tmp = Vec::new();
+    let mut last_sif1_pkt = [0u8; 64];
+    let mut last_ncmd = machine.cdvd.n_command;
+    let mut last_scmd = machine.cdvd.s_command;
+    let mut last_pad_mode = machine.sio2.pads[0].mode.id_byte();
+    let mut last_motors = machine.sio2.pads[0].motors;
+    let mut last_mc_w = machine.sio2.memcard_write_gen[0];
+    let mut pending_syscall_idx: Option<usize> = None;
+    let mut obs = BoundaryNoopObserver;
+
+    for f in 0..frames {
+        if !presses.is_empty() {
+            let mut mask = 0xFFFFu16;
+            for &(start, end, bit) in presses {
+                if f >= start && f < end {
+                    mask &= !bit;
+                }
+            }
+            machine.sio2.pads[0].input.buttons = mask;
+        }
+
+        if trace_syscalls {
+            let cpf = machine.frame_clock().cycles_per_frame();
+            let frame_end = machine.now.saturating_add(cpf);
+            machine.ee.at = machine.now;
+            machine.refresh_deadline();
+            while machine.now < frame_end {
+                let prev_pc = machine.ee.pc;
+                let prev_iop_at = machine.iop.at;
+                let _ = machine.step_ee_observed(&mut obs);
+
+                let prev_in_user = ee_virt_to_phys(prev_pc)
+                    .is_some_and(|p| (EE_USER_RAM_BASE..EE_RAM_END).contains(&p));
+                let cur_in_user = ee_virt_to_phys(machine.ee.pc)
+                    .is_some_and(|p| (EE_USER_RAM_BASE..EE_RAM_END).contains(&p));
+
+                if let Some(idx) = pending_syscall_idx
+                    && cur_in_user
+                    && (machine.ee.cop0.status & (status::EXL | status::ERL)) == 0
+                {
+                    if let Some(ev) = log.syscalls.get_mut(idx) {
+                        ev.ret_v0 = Some(machine.ee.gpr[2].lo_u32());
+                    }
+                    pending_syscall_idx = None;
+                }
+
+                if prev_in_user && machine.ee.pc == EE_COMMON_VECTOR {
+                    let exc_code = (machine.ee.cop0.cause_value() >> 2) & 0x1F;
+                    if exc_code == 8 && log.syscalls.len() < MAX_BOUNDARY_EVENTS {
+                        let idx = log.syscalls.len();
+                        log.syscalls.push(SyscallEvent {
+                            frame: f,
+                            from: prev_pc,
+                            v1: machine.ee.gpr[3].lo_u32() as i32,
+                            a0: machine.ee.gpr[4].lo_u32(),
+                            a1: machine.ee.gpr[5].lo_u32(),
+                            a2: machine.ee.gpr[6].lo_u32(),
+                            a3: machine.ee.gpr[7].lo_u32(),
+                            ret_v0: None,
+                        });
+                        pending_syscall_idx = Some(idx);
+                    }
+                }
+
+                if machine.iop.at != prev_iop_at {
+                    if let Some((ev, pkt)) = snapshot_sif1_event(machine, f)
+                        && pkt != last_sif1_pkt
+                        && log.sif1_events.len() < MAX_BOUNDARY_EVENTS
+                    {
+                        last_sif1_pkt = pkt;
+                        log.sif1_events.push(ev);
+                    }
+                    if machine.cdvd.n_command != last_ncmd {
+                        last_ncmd = machine.cdvd.n_command;
+                        if log.cdvd_events.len() < MAX_BOUNDARY_EVENTS {
+                            log.cdvd_events.push(CdvdEvent {
+                                frame: f,
+                                is_s_cmd: false,
+                                cmd: last_ncmd,
+                                disc_type: machine.cdvd.disc_type,
+                                error: machine.cdvd.error,
+                            });
+                        }
+                    }
+                    if machine.cdvd.s_command != last_scmd {
+                        last_scmd = machine.cdvd.s_command;
+                        if log.cdvd_events.len() < MAX_BOUNDARY_EVENTS {
+                            log.cdvd_events.push(CdvdEvent {
+                                frame: f,
+                                is_s_cmd: true,
+                                cmd: last_scmd,
+                                disc_type: machine.cdvd.disc_type,
+                                error: machine.cdvd.error,
+                            });
+                        }
+                    }
+                }
+            }
+            let now = machine.now;
+            machine.catch_up_all(now);
+        } else {
+            machine.run_frame();
+            if let Some((ev, pkt)) = snapshot_sif1_event(machine, f)
+                && pkt != last_sif1_pkt
+                && log.sif1_events.len() < MAX_BOUNDARY_EVENTS
+            {
+                last_sif1_pkt = pkt;
+                log.sif1_events.push(ev);
+            }
+            if machine.cdvd.n_command != last_ncmd {
+                last_ncmd = machine.cdvd.n_command;
+                if log.cdvd_events.len() < MAX_BOUNDARY_EVENTS {
+                    log.cdvd_events.push(CdvdEvent {
+                        frame: f,
+                        is_s_cmd: false,
+                        cmd: last_ncmd,
+                        disc_type: machine.cdvd.disc_type,
+                        error: machine.cdvd.error,
+                    });
+                }
+            }
+            if machine.cdvd.s_command != last_scmd {
+                last_scmd = machine.cdvd.s_command;
+                if log.cdvd_events.len() < MAX_BOUNDARY_EVENTS {
+                    log.cdvd_events.push(CdvdEvent {
+                        frame: f,
+                        is_s_cmd: true,
+                        cmd: last_scmd,
+                        disc_type: machine.cdvd.disc_type,
+                        error: machine.cdvd.error,
+                    });
+                }
+            }
+        }
+
+        let pad_mode = machine.sio2.pads[0].mode.id_byte();
+        let motors = machine.sio2.pads[0].motors;
+        let mc_w = machine.sio2.memcard_write_gen[0];
+        if (pad_mode != last_pad_mode || motors != last_motors || mc_w != last_mc_w)
+            && log.sio2_events.len() < MAX_BOUNDARY_EVENTS
+        {
+            last_pad_mode = pad_mode;
+            last_motors = motors;
+            last_mc_w = mc_w;
+            log.sio2_events.push(Sio2Event {
+                frame: f,
+                pad0_mode: pad_mode,
+                motors,
+                mc0_write_gen: mc_w,
+            });
+        }
+
+        let peak = drain_audio_peak(machine);
+        log.frames.push(HwSnapshot::capture(machine, f, peak, &mut rgba_tmp));
+    }
+}
+
+fn format_boundary_diff(fw: &BoundaryLog, ours: &BoundaryLog, detail: usize) -> String {
+    let mut out = String::new();
+    let cap = if detail == 0 { 24 } else { detail };
+
+    let _ = writeln!(out, "=== BOOT MILESTONES (firmware) ===");
+    for line in fw.boot_milestones.iter().take(cap) {
+        let _ = writeln!(out, "  {line}");
+    }
+    if fw.boot_milestones.len() > cap {
+        let _ = writeln!(out, "  ... ({} total)", fw.boot_milestones.len());
+    }
+    if let Some(pb) = &fw.post_boot {
+        let _ = writeln!(out, "  post-boot: {}", pb.format_compact());
+    }
+
+    let _ = writeln!(out, "=== BOOT MILESTONES (ours) ===");
+    for line in ours.boot_milestones.iter().take(cap) {
+        let _ = writeln!(out, "  {line}");
+    }
+    if ours.boot_milestones.len() > cap {
+        let _ = writeln!(out, "  ... ({} total)", ours.boot_milestones.len());
+    }
+    if let Some(pb) = &ours.post_boot {
+        let _ = writeln!(out, "  post-boot: {}", pb.format_compact());
+    }
+
+    let _ = writeln!(out, "=== FIRST-DIVERGENCE SUMMARY ===");
+
+    // 1. EE Syscalls (game user RAM callers only)
+    let sc_min = fw.syscalls.len().min(ours.syscalls.len());
+    let mut sc_div = None;
+    for i in 0..sc_min {
+        let a = &fw.syscalls[i];
+        let b = &ours.syscalls[i];
+        if a.v1 != b.v1 || a.from != b.from || a.ret_v0 != b.ret_v0 {
+            sc_div = Some(i);
+            break;
+        }
+    }
+    match sc_div {
+        Some(i) => {
+            let a = &fw.syscalls[i];
+            let b = &ours.syscalls[i];
+            let _ = writeln!(
+                out,
+                "  syscalls: first diff at #{i} (fw={} ours={}):\n    fw:   f={} from=0x{:08x} v1=0x{:x} ({}) a0=0x{:08x} a1=0x{:08x} ret={:?}\n    ours: f={} from=0x{:08x} v1=0x{:x} ({}) a0=0x{:08x} a1=0x{:08x} ret={:?}",
+                fw.syscalls.len(),
+                ours.syscalls.len(),
+                a.frame,
+                a.from,
+                a.v1,
+                a.v1,
+                a.a0,
+                a.a1,
+                a.ret_v0,
+                b.frame,
+                b.from,
+                b.v1,
+                b.v1,
+                b.a0,
+                b.a1,
+                b.ret_v0,
+            );
+        }
+        None if fw.syscalls.len() != ours.syscalls.len() => {
+            let _ = writeln!(
+                out,
+                "  syscalls: prefix matched {sc_min}, counts differ (fw={} ours={})",
+                fw.syscalls.len(),
+                ours.syscalls.len()
+            );
+            if let Some(next) = fw.syscalls.get(sc_min) {
+                let _ = writeln!(
+                    out,
+                    "    next fw:   f={} from=0x{:08x} v1=0x{:x} ({}) a0=0x{:08x} ret={:?}",
+                    next.frame, next.from, next.v1, next.v1, next.a0, next.ret_v0
+                );
+            }
+            if let Some(next) = ours.syscalls.get(sc_min) {
+                let _ = writeln!(
+                    out,
+                    "    next ours: f={} from=0x{:08x} v1=0x{:x} ({}) a0=0x{:08x} ret={:?}",
+                    next.frame, next.from, next.v1, next.v1, next.a0, next.ret_v0
+                );
+            }
+        }
+        None => {
+            let _ = writeln!(out, "  syscalls: matched ({} calls)", fw.syscalls.len());
+        }
+    }
+
+    // 2. SIF1 RPCs
+    let sif_min = fw.sif1_events.len().min(ours.sif1_events.len());
+    let sif_div = (0..sif_min).find(|&i| {
+        let a = &fw.sif1_events[i];
+        let b = &ours.sif1_events[i];
+        (a.cid, a.sid, a.fno, a.send_size, a.recv_size)
+            != (b.cid, b.sid, b.fno, b.send_size, b.recv_size)
+    });
+    match sif_div {
+        Some(i) => {
+            let a = &fw.sif1_events[i];
+            let b = &ours.sif1_events[i];
+            let _ = writeln!(
+                out,
+                "  sif1: first diff at #{i} (fw={} ours={}):\n    fw:   f={} cid=0x{:08x} sid=0x{:08x} fno=0x{:x} send={} recv={} rmode=0x{:x}\n    ours: f={} cid=0x{:08x} sid=0x{:08x} fno=0x{:x} send={} recv={} rmode=0x{:x}",
+                fw.sif1_events.len(),
+                ours.sif1_events.len(),
+                a.frame,
+                a.cid,
+                a.sid,
+                a.fno,
+                a.send_size,
+                a.recv_size,
+                a.rmode,
+                b.frame,
+                b.cid,
+                b.sid,
+                b.fno,
+                b.send_size,
+                b.recv_size,
+                b.rmode,
+            );
+        }
+        None if fw.sif1_events.len() != ours.sif1_events.len() => {
+            let _ = writeln!(
+                out,
+                "  sif1: prefix matched {sif_min}, counts differ (fw={} ours={})",
+                fw.sif1_events.len(),
+                ours.sif1_events.len()
+            );
+        }
+        None => {
+            let _ = writeln!(out, "  sif1: matched ({} events)", fw.sif1_events.len());
+        }
+    }
+
+    // 3. CDVD N/S commands
+    let cd_min = fw.cdvd_events.len().min(ours.cdvd_events.len());
+    let cd_div = (0..cd_min).find(|&i| {
+        let a = &fw.cdvd_events[i];
+        let b = &ours.cdvd_events[i];
+        (a.is_s_cmd, a.cmd, a.error) != (b.is_s_cmd, b.cmd, b.error)
+    });
+    match cd_div {
+        Some(i) => {
+            let a = &fw.cdvd_events[i];
+            let b = &ours.cdvd_events[i];
+            let _ = writeln!(
+                out,
+                "  cdvd: first diff at #{i} (fw={} ours={}): fw=f{}:{}:0x{:02x}(err=0x{:02x}) ours=f{}:{}:0x{:02x}(err=0x{:02x})",
+                fw.cdvd_events.len(),
+                ours.cdvd_events.len(),
+                a.frame,
+                if a.is_s_cmd { "S" } else { "N" },
+                a.cmd,
+                a.error,
+                b.frame,
+                if b.is_s_cmd { "S" } else { "N" },
+                b.cmd,
+                b.error,
+            );
+        }
+        None if fw.cdvd_events.len() != ours.cdvd_events.len() => {
+            let _ = writeln!(
+                out,
+                "  cdvd: prefix matched {cd_min}, counts differ (fw={} ours={})",
+                fw.cdvd_events.len(),
+                ours.cdvd_events.len()
+            );
+        }
+        None => {
+            let _ = writeln!(out, "  cdvd: matched ({} events)", fw.cdvd_events.len());
+        }
+    }
+
+    // 4. SIO2 pad / memcard / rumble
+    let sio_min = fw.sio2_events.len().min(ours.sio2_events.len());
+    let sio_div = (0..sio_min).find(|&i| {
+        let a = &fw.sio2_events[i];
+        let b = &ours.sio2_events[i];
+        (a.pad0_mode, a.motors, a.mc0_write_gen) != (b.pad0_mode, b.motors, b.mc0_write_gen)
+    });
+    match sio_div {
+        Some(i) => {
+            let a = &fw.sio2_events[i];
+            let b = &ours.sio2_events[i];
+            let _ = writeln!(
+                out,
+                "  sio2: first diff at #{i} (fw={} ours={}): fw=(f{},pad=0x{:02x},mot={:?},mc_w={}) ours=(f{},pad=0x{:02x},mot={:?},mc_w={})",
+                fw.sio2_events.len(),
+                ours.sio2_events.len(),
+                a.frame,
+                a.pad0_mode,
+                a.motors,
+                a.mc0_write_gen,
+                b.frame,
+                b.pad0_mode,
+                b.motors,
+                b.mc0_write_gen,
+            );
+        }
+        None if fw.sio2_events.len() != ours.sio2_events.len() => {
+            let _ = writeln!(
+                out,
+                "  sio2: prefix matched {sio_min}, counts differ (fw={} ours={})",
+                fw.sio2_events.len(),
+                ours.sio2_events.len()
+            );
+        }
+        None => {
+            let _ = writeln!(out, "  sio2: matched ({} events)", fw.sio2_events.len());
+        }
+    }
+
+    // 5. Per-frame SPU2 & GS first divergences
+    let f_min = fw.frames.len().min(ours.frames.len());
+    let spu_div = (0..f_min).find(|&i| {
+        let a = &fw.frames[i];
+        let b = &ours.frames[i];
+        (a.spu2_c0_adma != 0) != (b.spu2_c0_adma != 0)
+            || (a.spu2_c1_adma != 0) != (b.spu2_c1_adma != 0)
+            || (a.spu2_c0_act != 0) != (b.spu2_c0_act != 0)
+            || (a.spu2_c1_act != 0) != (b.spu2_c1_act != 0)
+            || (a.audio_peak > 64) != (b.audio_peak > 64)
+    });
+    if let Some(i) = spu_div {
+        let a = &fw.frames[i];
+        let b = &ours.frames[i];
+        let _ = writeln!(
+            out,
+            "  spu2: first diff at f={i:04}: fw=(adma={:x}/{:x},act={:06x}/{:06x},peak={}) ours=(adma={:x}/{:x},act={:06x}/{:06x},peak={})",
+            a.spu2_c0_adma,
+            a.spu2_c1_adma,
+            a.spu2_c0_act,
+            a.spu2_c1_act,
+            a.audio_peak,
+            b.spu2_c0_adma,
+            b.spu2_c1_adma,
+            b.spu2_c0_act,
+            b.spu2_c1_act,
+            b.audio_peak,
+        );
+    } else {
+        let _ = writeln!(out, "  spu2: activity matched across {f_min} frames");
+    }
+
+    let gs_div = (0..f_min).find(|&i| {
+        let a = &fw.frames[i];
+        let b = &ours.frames[i];
+        a.gs_pmode != b.gs_pmode || a.gs_luma_x10.abs_diff(b.gs_luma_x10) >= 20
+    });
+    if let Some(i) = gs_div {
+        let a = &fw.frames[i];
+        let b = &ours.frames[i];
+        let _ = writeln!(
+            out,
+            "  gs:   first diff at f={i:04}: fw=(pm=0x{:x},luma={}.{},{}x{}) ours=(pm=0x{:x},luma={}.{},{}x{})",
+            a.gs_pmode,
+            a.gs_luma_x10 / 10,
+            a.gs_luma_x10 % 10,
+            a.gs_w,
+            a.gs_h,
+            b.gs_pmode,
+            b.gs_luma_x10 / 10,
+            b.gs_luma_x10 % 10,
+            b.gs_w,
+            b.gs_h,
+        );
+    } else {
+        let _ = writeln!(out, "  gs:   pmode/luma matched across {f_min} frames");
+    }
+
+    if let Some(last) = fw.frames.last() {
+        let _ = writeln!(out, "=== FINAL FRAME (firmware) ===\n  {}", last.format_compact());
+    }
+    if let Some(last) = ours.frames.last() {
+        let _ = writeln!(out, "=== FINAL FRAME (ours) ===\n  {}", last.format_compact());
+    }
+    out
+}
+
+/// Runs a full-run black-box boundary trace/diff comparing an owner's local
+/// firmware ROM (`request.firmware_path`) against built-in `ps2-bios` across
+/// EE syscalls (from user RAM), SIF1 CMD/RPCs, CDVD N/S commands, SIO2
+/// pad/memcard/rumble, SPU2 voices/ADMA/audio peaks, and GS mode/luma.
+///
+/// Never emits BIOS ROM bytes, kernel RAM bytes, or internal BIOS PCs.
+///
+/// # Errors
+/// Returns an error if the ROM fails structural validation, the ELF is
+/// refused, or any requested local state/frame file cannot be read/written.
+pub fn run_boundary_diff(request: BoundaryRequest<'_>) -> Result<String, String> {
+    let rom_bytes = std::fs::read(request.firmware_path)
+        .map_err(|e| format!("{}: {e}", request.firmware_path))?;
+    validate_rom_structure(&rom_bytes).map_err(|e| format!("invalid BIOS ROM: {e}"))?;
+    if !request.direct_boot {
+        let _ = validate_user_elf(request.elf_bytes)?;
+    }
+
+    let has_presses = !request.presses.is_empty();
+
+    // 1. Run local firmware side.
+    let mut fw_log = BoundaryLog::default();
+    let mut fw_machine = Machine::with_settings(request.settings);
+    configure_boundary_machine(
+        &mut fw_machine,
+        request.disc_path,
+        request.cpu_mode,
+        request.use_vulkan,
+        request.render_config,
+        request.memcard,
+        has_presses,
+    )?;
+    // Always install the validated 4 MB ROM before loading a saved state
+    // (savestates intentionally exclude the 4 MB ROM image).
+    fw_machine.install_bios_rom(Arc::from(rom_bytes));
+    if let Some(path) = request.load_fw_state {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        fw_machine.load_all(&bytes)?;
+        // Re-attach the requested disc after loading a reusable pre-launch boot
+        // state so one saved boot state works across multiple game titles.
+        if let Some(p) = request.disc_path {
+            fw_machine.attach_disc(Disc::open(p)?);
+        }
+        fw_log.boot_milestones.push("loaded pre-launch firmware boot state".into());
+    } else {
+        boot_with_boundary_log(
+            &mut fw_machine,
+            request.boot_frames,
+            !request.direct_boot,
+            &mut fw_log,
+        );
+        if let Some(path) = request.save_fw_state {
+            let bytes = fw_machine.save_state();
+            std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?;
+        }
+    }
+    if !request.direct_boot {
+        let disc_boot_path = request.disc_path.and_then(|p| {
+            let mut d = Disc::open(p).ok()?;
+            let id = ps2_core::identify::identify_disc(&mut d).ok()?;
+            Some(format!("cdrom0:\\{};1", id.boot_path.join("\\")))
+        });
+        launch_user_elf_in_firmware(
+            &mut fw_machine,
+            request.elf_bytes,
+            disc_boot_path.as_deref(),
+            request.initial_sp,
+            Some(&mut fw_log),
+        )?;
+    }
+    run_boundary_frames(
+        &mut fw_machine,
+        request.frames,
+        request.presses,
+        request.trace_syscalls,
+        &mut fw_log,
+    );
+    if let Some(path) = request.dump_fw_frame {
+        write_jpeg_frame(&mut fw_machine, path)?;
+    }
+
+    // 2. Run built-in HLE `ps2-bios` side.
+    let mut ours_log = BoundaryLog::default();
+    let mut ours_machine = Machine::with_settings(request.settings);
+    configure_boundary_machine(
+        &mut ours_machine,
+        request.disc_path,
+        request.cpu_mode,
+        request.use_vulkan,
+        request.render_config,
+        request.memcard,
+        has_presses,
+    )?;
+    if request.direct_boot {
+        let _ = ours_machine.boot_bios(request.settings.power_on);
+        boot_with_boundary_log(&mut ours_machine, request.boot_frames, false, &mut ours_log);
+    } else {
+        let _ = ours_machine
+            .load_elf_with_bios(request.elf_bytes, request.settings.power_on, request.initial_sp)
+            .map_err(|e| format!("refused: {e}"))?;
+        let mut rgba_tmp = Vec::new();
+        let peak = drain_audio_peak(&mut ours_machine);
+        ours_log.post_boot = Some(HwSnapshot::capture(&mut ours_machine, 0, peak, &mut rgba_tmp));
+    }
+    run_boundary_frames(
+        &mut ours_machine,
+        request.frames,
+        request.presses,
+        request.trace_syscalls,
+        &mut ours_log,
+    );
+    if let Some(path) = request.dump_ours_frame {
+        write_jpeg_frame(&mut ours_machine, path)?;
+    }
+
+    Ok(format_boundary_diff(&fw_log, &ours_log, request.detail))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,6 +2212,66 @@ mod tests {
         assert_eq!(normalize_user_sp(0x8001_FFE0), None); // EE kernel stack
         assert_eq!(normalize_user_sp(0x0001_FFE0), None); // EE kernel stack
         assert_eq!(normalize_user_sp(0x7000_3FF0), None); // Scratchpad stack
+    }
+
+    #[test]
+    fn boundary_diff_detects_syscall_divergence_without_leaking_rom_or_iop_bytes() {
+        let entry = 0x0010_0000u32;
+        let mut u = Assembler::new(entry);
+        u.addiu(reg::V1, reg::ZERO, 0x7F);
+        u.syscall();
+        let spin = u.here();
+        u.beq(reg::ZERO, reg::ZERO, spin);
+        u.nop();
+        let elf_bytes = build_minimal_elf(entry, &u.finish());
+
+        let mock_rom = build_bootable_mock_rom();
+        let rom_path = std::env::temp_dir()
+            .join(format!("ps2emu_boundary_diff_test_{}.bin", std::process::id()));
+        std::fs::write(&rom_path, &mock_rom).expect("write mock ROM to temp dir");
+        let rom_path_str = rom_path.to_str().expect("utf-8 temp path");
+
+        let report = run_boundary_diff(BoundaryRequest {
+            elf_bytes: &elf_bytes,
+            disc_path: None,
+            settings: Settings::default(),
+            initial_sp: 0x01FF_FF00,
+            firmware_path: rom_path_str,
+            frames: 1,
+            boot_frames: 2,
+            direct_boot: false,
+            cpu_mode: CpuMode::Interpreter,
+            use_vulkan: false,
+            render_config: GsRenderConfig::default(),
+            memcard: false,
+            presses: &[],
+            trace_syscalls: true,
+            detail: 16,
+            load_fw_state: None,
+            save_fw_state: None,
+            dump_fw_frame: None,
+            dump_ours_frame: None,
+        });
+        let _ = std::fs::remove_file(&rom_path);
+
+        let text = report.expect("boundary-diff succeeds on synthetic mock ROM");
+        assert!(text.contains("=== BOOT MILESTONES (firmware) ==="), "{text}");
+        assert!(text.contains("=== FIRST-DIVERGENCE SUMMARY ==="), "{text}");
+        // Mock ROM returns 0x0100_0000 (16777216) for SYSCALL 7Fh; ours returns 0x0200_0000 (33554432).
+        assert!(
+            text.contains("syscalls: first diff at #0")
+                && text.contains("v1=0x7f")
+                && text.contains("Some(16777216)")
+                && text.contains("Some(33554432)"),
+            "{text}"
+        );
+        // Never leak mock ROM secret byte (0x5A), IOP secret byte (0x6B), or internal BIOS PCs.
+        assert!(!text.contains("5A") && !text.contains("5a"), "ROM byte leaked: {text}");
+        assert!(!text.contains("6B") && !text.contains("6b"), "IOP byte leaked: {text}");
+        assert!(
+            !text.contains("bfc0") && !text.contains("BFC0") && !text.contains("80000180"),
+            "BIOS PC leaked: {text}"
+        );
     }
 
     #[test]

@@ -100,8 +100,20 @@ reading or disassembling it ([the BIOS](hw/bios.md),
 
 ```text
 cargo run -p ps2emu-dev --features firmware -- compare GAME.elf --firmware PATH [--frames N] [--detail N] [--only HEX]
+cargo run -p ps2emu-dev --features firmware -- boundary-diff GAME.iso|GAME.elf --firmware PATH \
+    [--frames N] [--boot-frames N] [--direct-boot] [--gpu software|vulkan] [--memcard] \
+    [--press START:END:BTN] [--trace-syscalls] [--detail N] \
+    [--save-fw-state FILE | --load-fw-state FILE] \
+    [--dump-fw-frame FILE] [--dump-ours-frame FILE]
 ```
 
+- `compare` runs `forge_firmware::compare` for per-syscall black-box comparison.
+- `boundary-diff` runs both the owner's local firmware and built-in `ps2-bios` side by side and
+  prints a concise first-divergence summary across game-boundary events (EE syscalls from user RAM,
+  SIF1 CMD/RPC headers, CDVD N/S commands, SIO2 pad/memory card/rumble state, SPU2 voices/ADMA/audio
+  peaks, and GS `PMODE`/luma) without ever logging BIOS bytes or internal BIOS PCs. Use
+  `--save-fw-state` once to save the booted pre-launch firmware state and reuse it across multiple
+  titles with `--load-fw-state`.
 - The `firmware` feature lives strictly on `apps/ps2emu-dev` and is never enabled in the standard
   build, `ps2-core`, `apps/ps2emu`, `apps/ps2emu-core`, `apps/ps2emu-lab`, CI, or any published
   binary.
