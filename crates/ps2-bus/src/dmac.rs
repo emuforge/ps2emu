@@ -1153,7 +1153,24 @@ fn step_data_slow<P: DmaPeers + ?Sized>(
             limit = 1;
         }
 
-        for _ in 0..limit {
+        let in_a_row = !(is_interleave && tqwc > 0) && !mfifo_spr;
+        let copied = if in_a_row {
+            copy_spr_run(ram, scratchpad, dirty_pages, ch, &channels[idx], limit)
+        } else {
+            0
+        };
+        if copied > 0 {
+            let bytes = (copied as u32).wrapping_mul(16);
+            let tadr = advance_addr(dmac, channels[idx].tadr, bytes, false);
+            let state = &mut channels[idx];
+            state.sadr = state.sadr.wrapping_add(bytes) & SADR_MASK;
+            state.madr = state.madr.wrapping_add(bytes) & 0x7FFF_FFF0;
+            if state.tag_cnt {
+                state.tadr = tadr;
+            }
+            state.qwc -= copied as u32;
+        }
+        for _ in copied..limit {
             let madr = channels[idx].madr;
             let sadr = channels[idx].sadr;
             if ch == EeChannel::SprFrom {
@@ -1698,6 +1715,41 @@ fn write_dma_qword(
     } else {
         write_ram_qword(ram, dirty_pages, addr, value);
     }
+}
+
+/// Copies `count` quadwords that follow each other between main RAM and the scratchpad,
+/// and returns how many it copied: all, or none if a memory does not have its usual size.
+fn copy_spr_run(
+    ram: &mut [u8],
+    scratchpad: &mut [u8],
+    dirty_pages: &mut crate::DmaDirtyPages,
+    ch: EeChannel,
+    state: &Channel,
+    count: u64,
+) -> u64 {
+    if ram.len() != RAM_LEN || scratchpad.len() != SPR_LEN {
+        return 0;
+    }
+    let mut ram_at = state.madr as usize & (RAM_LEN - 16);
+    let mut spr_at = state.sadr as usize & (SPR_LEN - 16);
+    let mut left = count as usize * 16;
+    while left > 0 {
+        let len = left.min(RAM_LEN - ram_at).min(SPR_LEN - spr_at);
+        let main = &mut ram[ram_at..ram_at + len];
+        let spr = &mut scratchpad[spr_at..spr_at + len];
+        if ch == EeChannel::SprFrom {
+            main.copy_from_slice(spr);
+            for page in (ram_at & !0xFFF..ram_at + len).step_by(0x1000) {
+                dirty_pages.mark_offset(page);
+            }
+        } else {
+            spr.copy_from_slice(main);
+        }
+        ram_at = (ram_at + len) % RAM_LEN;
+        spr_at = (spr_at + len) % SPR_LEN;
+        left -= len;
+    }
+    count
 }
 
 /// Reads a 16-byte aligned quadword from main RAM (wrapping within 32 MB).
