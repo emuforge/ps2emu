@@ -30,6 +30,7 @@ const RAM_LEN: usize = 32 * 1024 * 1024;
 use ps2_types::sched::Timed;
 
 use crate::JitStats;
+use crate::last_store::LastStore;
 use crate::scratchpad::{self, IoOrScratchpad};
 use crate::x64::{Asm, Cc, Label, Reg, Xmm};
 
@@ -80,7 +81,7 @@ const COP0_ERET: u8 = 0x18;
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DispatchEntry {
-    /// Virtual PC tag (`u32::MAX` = empty slot, since valid PCs are 4-byte aligned).
+    /// Virtual PC tag (`u32::MAX` = empty slot).
     pc: u32,
     /// Lower 16 bits: physical 4 KiB page (`0..8192`). Upper 16 bits: compiled
     /// block length in instructions (`block_len`).
@@ -89,9 +90,10 @@ struct DispatchEntry {
     code: *const u8,
 }
 
-impl Default for DispatchEntry {
-    fn default() -> Self {
-        Self { pc: u32::MAX, page_and_len: 0xFFFF, code: core::ptr::null() }
+impl DispatchEntry {
+    /// `code` is the exit to the interpreter, as a jump to FFFF_FFFFh finds an empty entry.
+    const fn empty(code: *const u8) -> Self {
+        Self { pc: u32::MAX, page_and_len: 0xFFFF, code }
     }
 }
 
@@ -980,7 +982,7 @@ impl EeJit {
         let (enter_fn, exit_trampoline, exit_interp_trampoline) =
             emit_trampolines(&mut code, &mut asm)?;
 
-        let dispatch = vec![DispatchEntry::default(); DISPATCH_LEN];
+        let dispatch = vec![DispatchEntry::empty(exit_interp_trampoline); DISPATCH_LEN];
         let code_word_bitmap = vec![0u64; CODE_WORD_BITMAP_WORDS];
         let mut ctx = Box::new(JitContext {
             gpr_ptr: core::ptr::null_mut(),
@@ -1067,7 +1069,7 @@ impl EeJit {
             code_page_summary: [0; 2],
         });
         let no_chain_dispatch = if LEAVE_EVERY_BLOCK {
-            vec![DispatchEntry::default(); DISPATCH_LEN]
+            vec![DispatchEntry::empty(exit_interp_trampoline); DISPATCH_LEN]
         } else {
             Vec::new()
         };
@@ -1112,7 +1114,7 @@ impl EeJit {
         self.exit_trampoline = exit_trampoline;
         self.exit_interp_trampoline = exit_interp_trampoline;
         self.ctx.exit_trampoline = exit_trampoline;
-        self.dispatch.fill(DispatchEntry::default());
+        self.dispatch.fill(DispatchEntry::empty(exit_interp_trampoline));
         for slots in &mut self.page_slots {
             slots.clear();
         }
@@ -1176,7 +1178,7 @@ impl EeJit {
         for &slot in &slots {
             let entry = self.dispatch[slot as usize];
             if (entry.page_and_len & 0xFFFF) as usize == page {
-                self.dispatch[slot as usize] = DispatchEntry::default();
+                self.dispatch[slot as usize] = DispatchEntry::empty(self.exit_interp_trampoline);
                 if entry.pc != u32::MAX && entry.code != self.exit_interp_trampoline {
                     self.unlink_pc(entry.pc);
                 }
@@ -1259,6 +1261,18 @@ impl EeJit {
         }
     }
 
+    /// Interprets one instruction and drops the compiled code that it wrote to. The bus
+    /// does not mark pages for the stores of the interpreter.
+    fn interpret_one<B: EeBus>(&mut self, ee: &mut Ee, bus: &mut B) {
+        let mut store = LastStore::default();
+        ee.step_observed(bus, &mut store);
+        self.stats.interp_steps += 1;
+        if store.words().any(|w| (self.code_word_bitmap[w >> 6] >> (w & 63)) & 1 != 0) {
+            self.invalidate_page(store.phys as usize >> 12);
+        }
+        self.flush_dma_dirty_pages(bus);
+    }
+
     /// Runs the Emotion Engine using compiled x86_64 blocks up to `target` or
     /// the dynamic deadline returned by `next_limit_and_sync`, matching
     /// [`Ee::run_slice`] bit-for-bit.
@@ -1271,6 +1285,8 @@ impl EeJit {
         bus: &mut B,
         mut next_limit_and_sync: impl FnMut(&mut Cop0, &mut B) -> Cycle,
     ) -> Cycle {
+        // `u32::MAX` means no stop, also when the program jumps there.
+        let at_stop = |pc: u32| pc != u32::MAX && (pc == stop_pc0 || pc == stop_pc1);
         let mut limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
         if ee.at >= limit {
             return ee.at;
@@ -1309,15 +1325,13 @@ impl EeJit {
         }
 
         loop {
-            if ee.at >= limit || ee.pc == stop_pc0 || ee.pc == stop_pc1 {
+            if ee.at >= limit || at_stop(ee.pc) {
                 break;
             }
 
             // Interrupts, delay-slot resumes, or unaligned PCs step cleanly via the interpreter.
             if ee.cop0.interrupt_pending() || ee.in_delay_slot || (ee.pc & 3) != 0 {
-                ee.step(bus);
-                self.stats.interp_steps += 1;
-                self.flush_dma_dirty_pages(bus);
+                self.interpret_one(ee, bus);
                 limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 continue;
             }
@@ -1336,9 +1350,7 @@ impl EeJit {
             let near_stop = (stop_pc0 != u32::MAX && stop_pc0.wrapping_sub(pc) < STOP_PC_GUARD)
                 || (stop_pc1 != u32::MAX && stop_pc1.wrapping_sub(pc) < STOP_PC_GUARD);
             if priv_fault || near_stop {
-                ee.step(bus);
-                self.stats.interp_steps += 1;
-                self.flush_dma_dirty_pages(bus);
+                self.interpret_one(ee, bus);
                 limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 continue;
             }
@@ -1347,9 +1359,7 @@ impl EeJit {
             let hard_cap = target.min(timer_ev);
             let jit_limit = limit.min(timer_ev);
             if ee.at >= jit_limit {
-                ee.step(bus);
-                self.stats.interp_steps += 1;
-                self.flush_dma_dirty_pages(bus);
+                self.interpret_one(ee, bus);
                 limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 continue;
             }
@@ -1364,9 +1374,7 @@ impl EeJit {
             let entry = self.dispatch[slot];
             let (code_ptr, block_len) = if entry.pc == pc && !entry.code.is_null() {
                 if entry.code == self.exit_interp_trampoline {
-                    ee.step(bus);
-                    self.stats.interp_steps += 1;
-                    self.flush_dma_dirty_pages(bus);
+                    self.interpret_one(ee, bus);
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                     continue;
                 }
@@ -1375,10 +1383,8 @@ impl EeJit {
                 // Avoid compiling throwaway mid-block suffix blocks right at an
                 // exact cycle boundary when only a few cycles remain.
                 if exact_limit && jit_limit.saturating_sub(ee.at) < 16 {
-                    while ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
-                        ee.step(bus);
-                        self.stats.interp_steps += 1;
-                        self.flush_dma_dirty_pages(bus);
+                    while ee.at < jit_limit && !at_stop(ee.pc) {
+                        self.interpret_one(ee, bus);
                         if target.min(next_limit_and_sync(&mut ee.cop0, bus)) < limit {
                             break;
                         }
@@ -1390,9 +1396,7 @@ impl EeJit {
                     Some((ptr, len)) => (ptr, u64::from(len)),
                     None => {
                         self.stats.compile_none += 1;
-                        ee.step(bus);
-                        self.stats.interp_steps += 1;
-                        self.flush_dma_dirty_pages(bus);
+                        self.interpret_one(ee, bus);
                         limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                         continue;
                     }
@@ -1401,10 +1405,8 @@ impl EeJit {
 
             if exact_limit && ee.at.saturating_add(block_len) > jit_limit {
                 self.stats.exit_near_limit += 1;
-                while ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
-                    ee.step(bus);
-                    self.stats.interp_steps += 1;
-                    self.flush_dma_dirty_pages(bus);
+                while ee.at < jit_limit && !at_stop(ee.pc) {
+                    self.interpret_one(ee, bus);
                     if target.min(next_limit_and_sync(&mut ee.cop0, bus)) < limit {
                         break;
                     }
@@ -1501,10 +1503,8 @@ impl EeJit {
                 }
                 EXIT_NEAR_LIMIT => {
                     self.stats.exit_near_limit += 1;
-                    while ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
-                        ee.step(bus);
-                        self.stats.interp_steps += 1;
-                        self.flush_dma_dirty_pages(bus);
+                    while ee.at < jit_limit && !at_stop(ee.pc) {
+                        self.interpret_one(ee, bus);
                         if target.min(next_limit_and_sync(&mut ee.cop0, bus)) < limit {
                             break;
                         }
@@ -1528,10 +1528,8 @@ impl EeJit {
                     } else {
                         self.stats.last_slow_word = 0;
                     }
-                    if ee.at < jit_limit && ee.pc != stop_pc0 && ee.pc != stop_pc1 {
-                        ee.step(bus);
-                        self.stats.interp_steps += 1;
-                        self.flush_dma_dirty_pages(bus);
+                    if ee.at < jit_limit && !at_stop(ee.pc) {
+                        self.interpret_one(ee, bus);
                     }
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 }
@@ -1539,9 +1537,7 @@ impl EeJit {
                     let phys = self.ctx.smc_phys as usize;
                     self.stats.smc_hits += 1;
                     self.invalidate_page(phys >> 12);
-                    ee.step(bus);
-                    self.stats.interp_steps += 1;
-                    self.flush_dma_dirty_pages(bus);
+                    self.interpret_one(ee, bus);
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 }
                 _ => {
