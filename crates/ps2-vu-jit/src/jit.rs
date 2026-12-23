@@ -6050,18 +6050,36 @@ mod tests {
             vu_i.i = value(&mut next);
             vu_i.q = value(&mut next);
             let mut words = Vec::new();
+            // Products for the accumulator, with a sum or a move of their operands after them.
+            let (mut want_mula, mut want_sum) = (false, false);
             while words.len() < 1 + round as usize % 16 {
                 let upper = next() & 0x01FF_FFFF;
-                match decode_upper(upper).1 {
-                    Some(op) if op != UpperOp::Nop && can_inline_upper(op) => {}
-                    _ => continue,
+                let Some(op) = decode_upper(upper).1 else { continue };
+                if op == UpperOp::Nop || !can_inline_upper(op) {
+                    continue;
                 }
+                let mula = matches!(op, UpperOp::Mula { .. } | UpperOp::MulaBc { .. });
+                let sum = matches!(
+                    op,
+                    UpperOp::Madd { .. }
+                        | UpperOp::MaddBc { .. }
+                        | UpperOp::MaddaBc { .. }
+                        | UpperOp::MsubBc { .. }
+                );
+                if want_mula && !mula || want_sum && !sum {
+                    continue;
+                }
+                want_mula = !mula && next() % 4 == 0;
+                want_sum = mula && next() % 4 != 0;
+                // MOVE.xyzw
+                let mov = (0x40u32 << 25) | (0xF << 21) | (next() & 0x001F_F800) | (0x0C << 6);
                 let fdiv = (0x40u32 << 25) | (next() & 0x01FF_F800) | (0x0E << 6) | 0x3C;
                 match next() % 8 {
                     k @ 0..3 => {
                         words.push((upper, fdiv + k));
                         words.push((0x2FF, l_waitq));
                     }
+                    3 => words.push((upper, mov | 0x3C)),
                     _ => words.push((upper, l_nop)),
                 }
             }
