@@ -68,7 +68,6 @@ struct VuJitContext {
     ftoi15_scale: [u32; 4],
     /// 16-entry LUT reversing SSE `movmskps` bit order (`[w,z,y,x]`) to VU
     /// `FieldMask`/MAC order (`[x,y,z,w]`).
-    mac_rev_lut: [u16; 16],
     /// 256-entry LUT mapping low byte of `mac_flags` (`Z`/`S`) to `Status`
     /// current + sticky bits (`cur | (cur << 6)`).
     mac_to_status_lut: [u16; 256],
@@ -128,7 +127,6 @@ const OFF_ITOF15_SCALE: i32 = offset_of!(VuJitContext, itof15_scale) as i32;
 const OFF_FTOI4_SCALE: i32 = offset_of!(VuJitContext, ftoi4_scale) as i32;
 const OFF_FTOI12_SCALE: i32 = offset_of!(VuJitContext, ftoi12_scale) as i32;
 const OFF_FTOI15_SCALE: i32 = offset_of!(VuJitContext, ftoi15_scale) as i32;
-const OFF_MAC_REV_LUT: i32 = offset_of!(VuJitContext, mac_rev_lut) as i32;
 const OFF_MAC_TO_STATUS_LUT: i32 = offset_of!(VuJitContext, mac_to_status_lut) as i32;
 const OFF_SNAP_VF: i32 = offset_of!(VuJitContext, snap_vf) as i32;
 const OFF_VF_PTR: i32 = offset_of!(VuJitContext, vf_ptr) as i32;
@@ -332,14 +330,6 @@ fn build_lane_masks() -> [[u32; 4]; 16] {
     masks
 }
 
-fn build_mac_rev_lut() -> [u16; 16] {
-    let mut lut = [0u16; 16];
-    for (m, slot) in lut.iter_mut().enumerate() {
-        *slot = (((m & 1) << 3) | ((m & 2) << 1) | ((m & 4) >> 1) | ((m & 8) >> 3)) as u16;
-    }
-    lut
-}
-
 fn build_mac_to_status_lut() -> [u16; 256] {
     let mut lut = [0u16; 256];
     for (mac, slot) in lut.iter_mut().enumerate() {
@@ -351,11 +341,24 @@ fn build_mac_to_status_lut() -> [u16; 256] {
     lut
 }
 
+/// What is known about the queue of MAC flags when an FMAC's flags are ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacQueue {
+    Empty,
+    /// All entries are due, and the newest is entry 0.
+    Due,
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MacTrackMode {
     None,
     MacOnly,
     MacAndStatus,
+    /// Nothing looks at the flags before they are due: straight into `mac_flags`.
+    Now(MacQueue),
+    /// Into this entry of the queue, where the FMACs that follow leave it.
+    Entry(u8, MacQueue),
 }
 
 /// Scans VU microcode once per `code_gen` to determine whether any instruction
@@ -669,6 +672,67 @@ fn compute_block_mac_modes(
     modes
 }
 
+/// Gives the FMACs of a block that is not step checked their places in the queue, so that
+/// nothing has to be shifted at run time. One slot of `pairs` is one cycle or, at a wait for
+/// FDIV or the EFU, more.
+fn place_mac_flags(
+    pairs: &[(u16, UpperCtrl, UpperOp, LowerOp)],
+    ebit_at: Option<usize>,
+    modes: &mut [MacTrackMode; MAX_BLOCK_CYCLES],
+) {
+    // Slots in which the queue is read, or in which the block can end early.
+    let looks = |from: usize, to: usize| {
+        (from..=to).any(|k| {
+            Some(k) == ebit_at
+                || matches!(
+                    pairs[k].3,
+                    LowerOp::Fmand { .. }
+                        | LowerOp::Fmeq { .. }
+                        | LowerOp::Fmor { .. }
+                        | LowerOp::WaitQ
+                        | LowerOp::WaitP
+                        | LowerOp::Div { .. }
+                        | LowerOp::Sqrt { .. }
+                        | LowerOp::Rsqrt { .. }
+                        | LowerOp::Efu { .. }
+                )
+        })
+    };
+    let tracked: Vec<usize> =
+        (0..pairs.len()).filter(|&k| modes[k] == MacTrackMode::MacOnly).collect();
+    // The slot from which on every entry is due. Those of earlier blocks are due in 3 cycles.
+    let mut due = 3;
+    let mut empty = false;
+    let mut i = 0;
+    while let Some(&at) = tracked.get(i) {
+        let queue = match (empty, at >= due) {
+            (true, _) => MacQueue::Empty,
+            (_, true) => MacQueue::Due,
+            _ => MacQueue::Unknown,
+        };
+        if at + 4 <= pairs.len() && !looks(at, at + 3) {
+            modes[at] = MacTrackMode::Now(queue);
+            empty = true;
+            i += 1;
+            continue;
+        }
+        if queue == MacQueue::Unknown {
+            i += 1;
+            due = at + 4;
+            continue;
+        }
+        let group = tracked[i..].iter().take(4).take_while(|&&k| k == at || !looks(at, k));
+        let group: Vec<usize> = group.copied().collect();
+        for (n, &k) in group.iter().enumerate() {
+            let queue = if n == 0 { queue } else { MacQueue::Empty };
+            modes[k] = MacTrackMode::Entry((group.len() - 1 - n) as u8, queue);
+        }
+        due = group[group.len() - 1] + 4;
+        empty = false;
+        i += group.len();
+    }
+}
+
 type Pair = (u16, UpperCtrl, UpperOp, LowerOp);
 
 /// The pairs of a block with their stalls for FMAC results, one slot for each cycle.
@@ -957,7 +1021,6 @@ impl VuJit {
             ftoi4_scale: [f32::to_bits(16.0); 4],
             ftoi12_scale: [f32::to_bits(4096.0); 4],
             ftoi15_scale: [f32::to_bits(32768.0); 4],
-            mac_rev_lut: build_mac_rev_lut(),
             mac_to_status_lut: build_mac_to_status_lut(),
             snap_vf: [0; 4],
             vf_ptr: core::ptr::null_mut(),
@@ -2221,7 +2284,7 @@ impl VuJit {
         let effective_count =
             if ends_with_branch && !branch_ds_inlineable { body_len + 1 } else { count };
         let any_mac = (step_checked && exit_reaches_mac) || !schedule.undo.is_empty();
-        let mac_modes = if any_mac && reaches_mac && !reaches_status {
+        let mut mac_modes = if any_mac && reaches_mac && !reaches_status {
             let mut m = [MacTrackMode::None; MAX_BLOCK_CYCLES];
             for (k, mode) in m.iter_mut().enumerate().take(effective_count) {
                 if is_fmac_upper(pairs[k].2) {
@@ -2239,6 +2302,10 @@ impl VuJit {
             )
         };
         let commit_status = reaches_status;
+        if !step_checked && !any_mac && !reaches_status {
+            let ebit_at = ends_with_ebit.then_some(body_len);
+            place_mac_flags(&pairs[..effective_count], ebit_at, &mut mac_modes);
+        }
 
         let pinned = select_pinned_fmac_vfs(&pairs[..count], is_self_loop);
         let mut san = SanTrack::new();
@@ -3242,27 +3309,51 @@ fn emit_commit_mac(a: &mut Asm, cycle_idx: i32, update_status: bool) {
 /// from the 4-lane SSE2 FMAC result in `val` and schedules it into the 4-cycle
 /// FIFO (`mac_p_at` / `mac_p_val`) at `R13 + cycle_idx + 4`.
 /// Preserves `val` (`Xmm0`/`Xmm1`), `Xmm5..Xmm7`, `Xmm11..Xmm15`.
-fn emit_schedule_mac(a: &mut Asm, val: Xmm, dest: u8, cycle_idx: i32, update_status: bool) {
+fn emit_schedule_mac(a: &mut Asm, val: Xmm, dest: u8, cycle_idx: i32, mode: MacTrackMode) {
+    let update_status = mode == MacTrackMode::MacAndStatus;
     let d = u32::from(dest & 0x0F);
     if d == 0 {
         a.xor_rr32(Reg::Rcx, Reg::Rcx);
     } else {
-        // Z (bits 3..0): exp == 0 in active lanes (FTZ/DAZ flushes denormals to 0).
+        // x is the highest bit of each four.
         a.movaps_xx(Xmm::Xmm2, val);
-        a.movups_xm(Xmm::Xmm3, Reg::Rbp, OFF_EXP_MASK);
-        a.andps_xx(Xmm::Xmm2, Xmm::Xmm3);
+        a.shufps_xxi(Xmm::Xmm2, Xmm::Xmm2, 0x1B);
+        a.movmskps_rx(Reg::Rcx, Xmm::Xmm2);
+        a.shl_ri32(Reg::Rcx, 4);
+        // `VU_MXCSR` has DAZ, so a denormal equals zero.
         a.pxor_xx(Xmm::Xmm3, Xmm::Xmm3);
-        a.pcmpeqd_xx(Xmm::Xmm3, Xmm::Xmm2);
-        a.movmskps_rx(Reg::Rcx, Xmm::Xmm3);
-        a.movzx_rm16_sib(Reg::Rcx, Reg::Rbp, Reg::Rcx, 1, OFF_MAC_REV_LUT);
-        a.and_ri32(Reg::Rcx, d);
-
-        // S (bits 7..4): sign bit 31 == 1 in active lanes.
-        a.movmskps_rx(Reg::Rax, val);
-        a.movzx_rm16_sib(Reg::Rax, Reg::Rbp, Reg::Rax, 1, OFF_MAC_REV_LUT);
-        a.and_ri32(Reg::Rax, d);
-        a.shl_ri32(Reg::Rax, 4);
+        a.cmpeqps_xx(Xmm::Xmm3, Xmm::Xmm2);
+        a.movmskps_rx(Reg::Rax, Xmm::Xmm3);
         a.or_rr32(Reg::Rcx, Reg::Rax);
+        if d != 0x0F {
+            a.and_ri32(Reg::Rcx, d << 4 | d);
+        }
+    }
+
+    if let MacTrackMode::Now(queue) | MacTrackMode::Entry(_, queue) = mode {
+        if queue == MacQueue::Due && matches!(mode, MacTrackMode::Entry(..)) {
+            // Entry 0 is the newest one.
+            let lbl_none = a.new_label();
+            a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_MAC_P_AT);
+            a.add_ri64(Reg::Rax, 1);
+            a.jcc(Cc::E, lbl_none);
+            a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_MAC_P_VAL);
+            a.mov_mr32(Reg::Rbp, OFF_MAC_FLAGS, Reg::Rax);
+            a.bind(lbl_none);
+        }
+        if queue != MacQueue::Empty {
+            a.pcmpeqd_xx(Xmm::Xmm2, Xmm::Xmm2);
+            a.movups_mx(Reg::Rbp, OFF_MAC_P_AT, Xmm::Xmm2);
+            a.movups_mx(Reg::Rbp, OFF_MAC_P_AT + 16, Xmm::Xmm2);
+        }
+        if let MacTrackMode::Entry(entry, _) = mode {
+            a.lea_mem(Reg::Rax, Reg::R13, cycle_idx + 4);
+            a.mov_mr64(Reg::Rbp, OFF_MAC_P_AT + i32::from(entry) * 8, Reg::Rax);
+            a.mov_mr32(Reg::Rbp, OFF_MAC_P_VAL + i32::from(entry) * 4, Reg::Rcx);
+        } else {
+            a.mov_mr32(Reg::Rbp, OFF_MAC_FLAGS, Reg::Rcx);
+        }
+        return;
     }
 
     // If slot 3 is occupied (guaranteed >= 4 cycles old), commit it first.
@@ -3736,7 +3827,31 @@ fn emit_sanitize_f32_gpr(a: &mut Asm, reg: Reg, scratch: Reg) {
 /// Matches `ps2_vu::float::{ps2_max, ps2_min}` bit-for-bit across all 2^32 patterns,
 /// including PS2 finite `0x7FFF_FFFF`/`0xFFFF_FFFF`, denormals, and `-0.0`/`+0.0` ties.
 /// Clobbers `Xmm1..Xmm7`.
+///
+/// `VU_MXCSR` has DAZ, so `maxps` and `minps` take denormals as signed zeros, and of two
+/// equal operands they give the second one. Only the numbers that are NaNs to them need
+/// the integer path.
 fn emit_ps2_minmax(a: &mut Asm, is_min: bool) {
+    let (fast, done) = (a.new_label(), a.new_label());
+    a.movaps_xx(Xmm::Xmm2, Xmm::Xmm0);
+    a.cmpunordps_xx(Xmm::Xmm2, Xmm::Xmm1);
+    a.movmskps_rx(Reg::Rax, Xmm::Xmm2);
+    a.test_rr32(Reg::Rax, Reg::Rax);
+    a.jcc(Cc::E, fast);
+    emit_ps2_minmax_integer(a, is_min);
+    a.jmp(done);
+    a.bind(fast);
+    if is_min {
+        a.minps_xx(Xmm::Xmm1, Xmm::Xmm0);
+    } else {
+        a.maxps_xx(Xmm::Xmm1, Xmm::Xmm0);
+    }
+    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm1);
+    a.bind(done);
+}
+
+/// [`emit_ps2_minmax`] for every number, with integer comparisons.
+fn emit_ps2_minmax_integer(a: &mut Asm, is_min: bool) {
     a.pxor_xx(Xmm::Xmm6, Xmm::Xmm6);
     a.movups_xm(Xmm::Xmm7, Reg::Rbp, OFF_EXP_MASK);
     a.movups_xm(Xmm::Xmm5, Reg::Rbp, OFF_ABS_MASK);
@@ -3975,13 +4090,7 @@ fn emit_upper(
         }
         a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                Xmm::Xmm0,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, Xmm::Xmm0, true, vfc);
         if let Some(r) = fd {
@@ -4005,13 +4114,7 @@ fn emit_upper(
         }
         a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                Xmm::Xmm0,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, Xmm::Xmm0, true, vfc);
         if let Some(r) = fd {
@@ -4035,13 +4138,7 @@ fn emit_upper(
         }
         a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                Xmm::Xmm0,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, Xmm::Xmm0, true, vfc);
         if let Some(r) = fd {
@@ -4072,13 +4169,7 @@ fn emit_upper(
             a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
         }
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                Xmm::Xmm0,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, Xmm::Xmm0, true, vfc);
         if let Some(r) = fd {
@@ -4107,13 +4198,7 @@ fn emit_upper(
         }
         a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                Xmm::Xmm1,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, Xmm::Xmm1, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, Xmm::Xmm1, true, vfc);
         if let Some(r) = fd {
@@ -5614,6 +5699,40 @@ mod tests {
     }
 
     #[test]
+    fn max_and_mini_match_the_interpreter_for_all_kinds_of_numbers() {
+        let mut kinds = vec![0u32, 1, 0x007F_FFFF, 0x0080_0000, 0x3F80_0000, 0x3F80_0001];
+        kinds.extend([0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FC0_0000, 0x7FFF_FFFF]);
+        kinds.extend(kinds.clone().iter().map(|k| k | 0x8000_0000));
+        // One lane at a time has the pair, so that each kind meets each path.
+        let mut vu = Vu::new(Unit::Vu1);
+        let word = |funct: u32, fd: u32| 0xF << 21 | 2 << 16 | 1 << 11 | fd << 6 | funct;
+        let nop = enc_u_nop(UpperCtrl::default());
+        let end = enc_u_nop(UpperCtrl { e: true, ..Default::default() });
+        for (i, upper) in [word(0x2B, 3), word(0x2F, 4), end, nop].into_iter().enumerate() {
+            vu.write_micro_pair(i, upper, 0x8000_033C);
+        }
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        for &x in &kinds {
+            for &y in &kinds {
+                for others in [f(1.5), 0x7FFF_FFFE] {
+                    vu.vf[1] = [others, x, f(-2.0), y];
+                    vu.vf[2] = [f(1.0), y, others, x];
+                    vu.start_micro(0);
+                    let to = vu.at + 40;
+                    jit.catch_up(&mut vu, to);
+                    assert!(!vu.running);
+                    for i in 0..4 {
+                        let (a, b) = (vu.vf[1][i], vu.vf[2][i]);
+                        let want = (ps2_vu::float::ps2_max(a, b), ps2_vu::float::ps2_min(a, b));
+                        assert_eq!((vu.vf[3][i], vu.vf[4][i]), want, "{a:08x} {b:08x}");
+                    }
+                }
+            }
+        }
+        assert!(jit.stats().blocks_compiled > 0);
+    }
+
+    #[test]
     fn vu_jit_float_parity_minmax_ftoi_fdiv_and_fmac_overflow() {
         let mut vu_i = Vu::new(Unit::Vu1);
         // vf01 / vf02: PS2 finite max/min, signed zeros, denormals for MAX/MINI.
@@ -6589,6 +6708,79 @@ mod tests {
 
     /// Random programs with a hazard in most pairs do what the interpreter does, and take its
     /// time: always as one block without FDIV, and else within 4 cycles.
+    #[test]
+    fn mac_flags_of_random_programs_match_the_interpreter() {
+        let mut seed = 0x1234_5679u32;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) % n
+        };
+        let mut read = 0;
+        for case in 0..3000u32 {
+            let mut vu_i = Vu::new(Unit::Vu1);
+            vu_i.vf[1] = [f(-2.0), f(0.0), f(3.0), 0x8000_0001];
+            vu_i.vf[2] = [f(1.0), f(-0.0), f(-3.0), f(4.0)];
+            vu_i.vf[3] = [f(2.0), f(-4.0), f(3.0), f(-4.0)];
+            vu_i.vf[4] = [0x0000_0001, f(5.0), f(-1.0), f(0.0)];
+            vu_i.vi[1] = 3;
+            vu_i.vi[2] = 0xFF;
+            let nop = enc_u_nop(UpperCtrl::default());
+            let count = 6 + rnd(26) as usize;
+            for idx in 0..count {
+                // The sources are never written, so that no pair waits for an FMAC.
+                let (d, ft, fs) = (1 + rnd(15), 1 + rnd(4), 1 + rnd(4));
+                let s1 = d << 21 | ft << 16 | fs << 11 | (10 + rnd(5)) << 6;
+                let mut u = match rnd(5) {
+                    0 => s1 | 0x28, // ADD
+                    1 => s1 | 0x2C, // SUB
+                    2 => s1 | 0x2A, // MUL
+                    _ => nop,
+                };
+                let to = 5 + rnd(10);
+                let l = match rnd(if case % 3 == 0 { 12 } else { 9 }) {
+                    0 => 0x1A << 25 | to << 16 | 2 << 11,              // FMAND
+                    1 => 0x1B << 25 | to << 16 | to << 11,             // FMOR
+                    2 if idx + 4 < count => 0x20 << 25 | (1 + rnd(2)), // B
+                    9 => 0x40 << 25 | 3 << 16 | 1 << 11 | 0x3BC,       // DIV
+                    10 => 0x40 << 25 | 0x3BF,                          // WAITQ
+                    _ => 0x8000_033C,
+                };
+                if idx + 1 == count {
+                    u |= 1 << 30;
+                }
+                vu_i.write_micro_pair(idx, u, l);
+            }
+            if case % 2 != 0 {
+                // IADDI vi1, vi1, -1; two pairs on, IBNE vi1, vi0, and a delay slot.
+                let at = 2 + rnd(count as u32 - 5) as usize;
+                let back = -(at as i32 + 1);
+                let l_dec = 0x40u32 << 25 | 1 << 16 | 1 << 11 | 0x1F << 6 | 0x32;
+                vu_i.write_micro_pair(at - 2, nop, l_dec);
+                vu_i.write_micro_pair(at - 1, nop, 0x8000_033C);
+                vu_i.write_micro_pair(at, nop, 0x29 << 25 | 1 << 11 | back as u32 & 0x7FF);
+                vu_i.write_micro_pair(at + 1, nop, 0x8000_033C);
+            }
+            vu_i.start_micro(0);
+            let start = vu_i.clone();
+            vu_i.catch_up(2000);
+            for slice in [2000, 1 + u64::from(rnd(23))] {
+                let mut vu_j = start.clone();
+                let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+                let mut to = 0;
+                while to < 2000 {
+                    to += slice;
+                    jit.catch_up(&mut vu_j, to.min(2000));
+                }
+                assert_eq!(vu_j.running, vu_i.running, "case {case}, slice {slice}");
+                assert_eq!((vu_j.vf, vu_j.vi), (vu_i.vf, vu_i.vi), "case {case}, slice {slice}");
+            }
+            read += usize::from(vu_i.vi[5..15].iter().any(|&v| v != 0));
+        }
+        assert!(read > 1500, "only {read} programs read a flag");
+    }
+
     #[test]
     fn stalls_for_fmac_results_match_the_interpreter() {
         let mut seed = 0x2545_F491u32;

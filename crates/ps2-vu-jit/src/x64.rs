@@ -831,6 +831,23 @@ impl Asm {
         self.emit(0x01); // LT
     }
 
+    /// Sets the lanes in which the operands are equal.
+    pub fn cmpeqps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xC2);
+        self.modrm_reg(dst.lo(), src.lo());
+        self.emit(0x00);
+    }
+    /// Sets the lanes in which either operand is a NaN.
+    pub fn cmpunordps_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xC2);
+        self.modrm_reg(dst.lo(), src.lo());
+        self.emit(0x03);
+    }
+
     pub fn movmskps_rx(&mut self, dst: Reg, src: Xmm) {
         self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
