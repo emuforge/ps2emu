@@ -65,9 +65,10 @@ display controller reads out the 1x RGBA8888 picture from VRAM via `DisplayCircu
 - **Primitives and contexts:** `PRIM`, `PRMODECONT`, `PRMODE`, contexts 1 and 2, `RGBAQ`, `ST` (lower 8 bits
   of `S` and `T` zeroed on write), `UV` (10.4 unsigned fixed-point), `FOG`, `XYOFFSET_1/2` subtraction on
   vertex kick, `XYZ2`/`XYZF2` (drawing kick), and `XYZ3`/`XYZF3` (queue advance without drawing; ps2tek, "GS
-  Primitives", "GS Vertex Attributes"). Primitives whose X or Y vertex span reaches or exceeds `0x8000` in
-  12.4 fixed-point (`2048.0` pixels) exceed the signed 16-bit edge-delta guard band and are discarded without
-  drawing.
+  Primitives", "GS Vertex Attributes"). Edge-setup primitives (triangles and lines) whose X or Y vertex span
+  reaches or exceeds `0x8000` in 12.4 fixed-point (`2048.0` pixels) exceed the signed 16-bit edge-delta guard
+  band and are discarded without drawing; axis-aligned sprites and points span the full 4,096-pixel primitive
+  space clipped by `SCISSOR`.
 - **Textures, fog, tests, and blending:** `TEX0`/`TEX1`/`TEX2` (`CLD` modes `0..=5`, `CBP0`/`CBP1`, LOD and
   nearest/bilinear selection, `Modulate`/`Decal`/`Highlight`/`Highlight2` for RGB and RGBA), fog equation,
   scissor, alpha test (`ATST`/`AFAIL`), destination alpha test (`DATE`/`DATM` per format), depth test

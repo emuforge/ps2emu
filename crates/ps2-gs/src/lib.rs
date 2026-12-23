@@ -294,16 +294,18 @@ state_struct!(Gs {
     cached_attrs,
 });
 
-/// Maximum vertex-to-vertex X or Y span of a GS primitive in 12.4 fixed-point
-/// (`0x8000` = `2048.0` pixels). Primitives whose bounding span reaches or
-/// exceeds 2048 pixels overflow the 16-bit signed 12.4 edge delta (such as
-/// off-screen vertices that wrapped across the 4096-pixel `XYZ2` boundary)
-/// and are discarded without drawing.
+/// Maximum vertex-to-vertex X or Y span of an edge-setup GS primitive
+/// (triangles and lines) in 12.4 fixed-point (`0x8000` = `2048.0` pixels).
+/// Edge-setup primitives whose bounding span reaches or exceeds 2048 pixels
+/// overflow the 16-bit signed 12.4 edge delta (such as off-screen vertices that
+/// wrapped across the 4096-pixel `XYZ2` boundary) and are discarded without
+/// drawing. Axis-aligned `Sprite` and `Point` primitives span the full
+/// 4096x4096 primitive coordinate space clipped by `SCISSOR`.
 const MAX_PRIM_SPAN_12_4: i32 = 0x8000;
 
 #[inline(always)]
-fn prim_exceeds_guard_band(vertices: &[Vertex; 3], count: u8) -> bool {
-    if count < 2 {
+fn prim_exceeds_guard_band(prim_type: PrimType, vertices: &[Vertex; 3], count: u8) -> bool {
+    if count < 2 || matches!(prim_type, PrimType::Sprite | PrimType::Point) {
         return false;
     }
     let v0 = vertices[0];
@@ -881,7 +883,7 @@ impl Gs {
 
     #[inline(always)]
     fn kick_draw(&mut self, attrs: DrawAttrs, count: u8) {
-        if prim_exceeds_guard_band(&self.vtx_queue, count) {
+        if prim_exceeds_guard_band(attrs.prim_type, &self.vtx_queue, count) {
             return;
         }
         if !self.vram_cpu_dirty
@@ -2624,15 +2626,40 @@ mod tests {
             "triangle with Y span == 2048 px must be discarded"
         );
 
-        // Valid sprite with span 2047 (< 2048), clipped by scissor, must draw normally.
-        gs.write_reg(reg::PRIM, 6, 0); // Sprite
+        // Valid triangle with span 2047 (< 2048), clipped by scissor, must draw normally.
+        gs.write_reg(reg::PRIM, 3, 0); // Triangle
         gs.write_reg(reg::RGBAQ, 0x80C0_4020, 0);
         gs.write_reg(reg::XYZ2, xyz(0, 0), 0);
-        gs.write_reg(reg::XYZ2, xyz(2047, 2047), 0);
+        gs.write_reg(reg::XYZ2, xyz(2047, 0), 0);
+        gs.write_reg(reg::XYZ2, xyz(0, 2047), 0);
         assert_eq!(
             vram::read_pixel_raw(&gs.vram, 0, 1, Psm::Ct32, 20, 20) & 0x00FF_FFFF,
             0x00C0_4020,
-            "sprite with span 2047 px (< 2048) must draw normally"
+            "triangle with span 2047 px (< 2048) must draw normally"
+        );
+
+        // Axis-aligned fullscreen clear Sprite with span >= 2048 (e.g. (-1536,-1600)..(2048,2271)
+        // via XYOFFSET=2048, span 3584x3871) must NOT be discarded and must clear color+Z inside SCISSOR.
+        gs.write_reg(reg::ZBUF_1, 4, 0); // ZMSK=0, ZBP=4 (Z32)
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0); // ZTE=1, ALWAYS
+        gs.write_reg(reg::XYOFFSET_1, (2048u64 * 16) | ((2048u64 * 16) << 32), 0);
+        gs.write_reg(reg::PRIM, 6, 0); // Sprite
+        gs.write_reg(reg::RGBAQ, 0x8011_2233, 0);
+        let xyz_z = |x_px: u64, y_px: u64, z: u64| -> u64 {
+            ((x_px * 16) & 0xFFFF) | (((y_px * 16) & 0xFFFF) << 16) | (z << 32)
+        };
+        // With XYOFFSET=2048: raw (512, 448) -> (-1536, -1600); raw (4095, 4095) -> (2047, 2047).
+        gs.write_reg(reg::XYZ2, xyz_z(512, 448, 0x1234), 0);
+        gs.write_reg(reg::XYZ2, xyz_z(4095, 4095, 0x1234), 0);
+        assert_eq!(
+            vram::read_pixel_raw(&gs.vram, 0, 1, Psm::Ct32, 20, 20) & 0x00FF_FFFF,
+            0x0011_2233,
+            "large Sprite with span >= 2048 px must clear color inside SCISSOR"
+        );
+        assert_eq!(
+            vram::read_pixel_raw(&gs.vram, 4 * 32, 1, Psm::Z32, 20, 20),
+            0x1234,
+            "large Sprite with span >= 2048 px must clear Z inside SCISSOR"
         );
     }
 }

@@ -859,25 +859,17 @@ impl VulkanGsBackend {
         self.dirty_rt_pages = mask;
     }
 
-    /// Checks whether a texture starting at `tbp0_blocks` overlaps any dirty GPU RT.
-    /// Finds any dirty render target (either already rendered in `color_rts` or
-    /// queued in `pending_dirty_rts`) whose VRAM page range overlaps `tbp0_blocks`
-    /// (excluding `exclude_rt`), returning `(rt_key, psm, eff_height_1x)`.
+    /// Checks whether a texture starting at `tbp0_blocks` overlaps any dirty GPU RT
+    /// (either already rendered in `color_rts` or queued in `pending_dirty_rts`),
+    /// returning `(rt_key, psm, eff_height_1x)`.
     #[inline]
-    fn find_overlapping_dirty_rt(
-        &self,
-        tbp0_blocks: u32,
-        exclude_rt: Option<RtKey>,
-    ) -> Option<(RtKey, Psm, u32)> {
+    fn find_overlapping_dirty_rt(&self, tbp0_blocks: u32) -> Option<(RtKey, Psm, u32)> {
         let t_page = (tbp0_blocks / 32) as usize;
         if t_page >= 512 || (self.dirty_rt_pages[t_page >> 6] & (1u64 << (t_page & 63))) == 0 {
             return None;
         }
         let t_page = t_page as u32;
         for (&rk, &(psm, used_h)) in &self.pending_dirty_rts {
-            if Some(rk) == exclude_rt {
-                continue;
-            }
             let eff_h = if used_h > 0 { used_h } else { RT_HEIGHT_1X };
             let span = Self::rt_page_span(rk.fbw_blocks, psm, eff_h);
             let rt_end = rk.fbp_pages.saturating_add(span);
@@ -886,7 +878,7 @@ impl VulkanGsBackend {
             }
         }
         for (&rk, rt) in &self.color_rts {
-            if Some(rk) == exclude_rt || !rt.dirty_in_vram {
+            if !rt.dirty_in_vram {
                 continue;
             }
             let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
@@ -1008,6 +1000,7 @@ impl VulkanGsBackend {
         let rt_psm = self.color_rts.get(&rt_key).map_or(Psm::Ct32, |r| r.psm);
         self.mark_gpu_vram_overwritten(rt_key, rt_psm, height_1x);
         self.pending_dirty_rts.remove(&rt_key);
+        self.last_rt_mark = None;
         self.rebuild_dirty_rt_pages();
         Ok(())
     }
@@ -1865,6 +1858,7 @@ impl GsBackend for VulkanGsBackend {
             for rk in invalidated_rts {
                 self.pending_dirty_rts.remove(&rk);
             }
+            self.last_rt_mark = None;
             self.rebuild_dirty_rt_pages();
         }
         if self.vram_stage_len >= 16 * 1024 * 1024 {
@@ -1947,7 +1941,7 @@ impl GsBackend for VulkanGsBackend {
                 let direct = self.find_direct_sample_rt(tex0, rt_key);
                 if direct.is_none() {
                     if let Some((rtt_key, rtt_psm, rtt_h)) =
-                        self.find_overlapping_dirty_rt(tex0.tbp0, Some(rt_key))
+                        self.find_overlapping_dirty_rt(tex0.tbp0)
                     {
                         self.close_open_draw_runs();
                         self.frame_cmds.push(FrameCmd::SyncRtToVram {
@@ -1957,6 +1951,7 @@ impl GsBackend for VulkanGsBackend {
                         });
                         self.mark_gpu_vram_overwritten(rtt_key, rtt_psm, rtt_h);
                         self.pending_dirty_rts.remove(&rtt_key);
+                        self.last_rt_mark = None;
                         if let Some(rt) = self.color_rts.get_mut(&rtt_key) {
                             rt.dirty_in_vram = false;
                         }
@@ -1980,6 +1975,7 @@ impl GsBackend for VulkanGsBackend {
                 direct
             }
         } else {
+            self.last_tex0_state = None;
             None
         };
 
@@ -2009,6 +2005,7 @@ impl GsBackend for VulkanGsBackend {
                 height_1x: alias_h,
             });
             self.pending_dirty_rts.remove(&alias_rk);
+            self.last_rt_mark = None;
             if let Some(rt) = self.color_rts.get_mut(&alias_rk) {
                 rt.dirty_in_vram = false;
             }
@@ -3420,5 +3417,110 @@ mod tests {
                 "exact same-page Ct16S -> Z16S alias must schedule SyncVramToDepth"
             );
         }
+    }
+
+    #[test]
+    fn vulkan_self_sampling_rt_syncs_to_vram_and_samples_fresh_gpu_pixels() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let backend =
+            VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+
+        // Configure 512x448 progressive display at FBP=0, FBW=8 (512 px), CT32.
+        gs.set_privileged_reg(ps2_gs::Privileged::Smode2, 0x0);
+        gs.set_privileged_reg(ps2_gs::Privileged::Pmode, 0x2);
+        gs.set_privileged_reg(ps2_gs::Privileged::Dispfb2, 8u64 << 9);
+        gs.set_privileged_reg(
+            ps2_gs::Privileged::Display2,
+            (3u64 << 23) | (2047u64 << 32) | (447u64 << 44),
+        );
+        gs.write_reg(reg::FRAME_1, 8u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, (1u64 << 32) | 0x80, 0);
+        gs.write_reg(reg::SCISSOR_1, (511u64 << 16) | (447u64 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, 0, 0);
+
+        // 1. Draw solid red into left half [0..256) and black into right half [256..512) of FBP=0.
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x8000_00F0, 0); // bright red
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (256u64 * 16) | ((448u64 * 16) << 16), 0);
+        gs.write_reg(reg::RGBAQ, 0x8000_0000, 0); // black
+        gs.write_reg(reg::XYZ2, 256u64 * 16, 0);
+        gs.write_reg(reg::XYZ2, (512u64 * 16) | ((448u64 * 16) << 16), 0);
+
+        // 2. Self-sample FBP=0 (TBP0=0, TBW=8, CT32) from left half [0..256) into right half [256..512).
+        let tex0 = (8u64 << 14) | (9u64 << 26) | (9u64 << 30) | (1u64 << 35); // 512x512 CT32 DECAL
+        gs.write_reg(reg::TEX0_1, tex0, 0);
+        gs.write_reg(reg::TEX1_1, 0, 0);
+        gs.write_reg(reg::CLAMP_1, 1 | (1 << 2), 0);
+        gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8), 0); // Textured UV Sprite
+        gs.write_reg(reg::RGBAQ, 0x8080_8080, 0);
+        gs.write_reg(reg::UV, 0, 0);
+        gs.write_reg(reg::XYZ2, 256u64 * 16, 0);
+        gs.write_reg(reg::UV, (256u64 * 16) | ((448u64 * 16) << 16), 0);
+        gs.write_reg(reg::XYZ2, (512u64 * 16) | ((448u64 * 16) << 16), 0);
+
+        // 3. Intervening untextured green draw into left half [0..256), followed by a second
+        // self-sampling copy into [384..512): untextured draw must invalidate `last_tex0_state`
+        // so the second self-sampling copy re-syncs and copies green (not stale red).
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x8000_E000, 0); // bright green
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (256u64 * 16) | ((448u64 * 16) << 16), 0);
+
+        gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8), 0);
+        gs.write_reg(reg::RGBAQ, 0x8080_8080, 0);
+        gs.write_reg(reg::UV, 0, 0);
+        gs.write_reg(reg::XYZ2, 384u64 * 16, 0);
+        gs.write_reg(reg::UV, (128u64 * 16) | ((448u64 * 16) << 16), 0);
+        gs.write_reg(reg::XYZ2, (512u64 * 16) | ((448u64 * 16) << 16), 0);
+
+        let sync_count = {
+            let vk = gs
+                .backend_mut()
+                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                .expect("VulkanGsBackend");
+            vk.frame_cmds
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        FrameCmd::SyncRtToVram {
+                            rt_key: RtKey { fbp_pages: 0, fbw_blocks: 8 },
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        assert_eq!(
+            sync_count, 2,
+            "each self-sampling pass after a write must schedule SyncRtToVram"
+        );
+
+        let mut rgba = Vec::new();
+        let (w, h) = gs.readout_display_frame_scaled(&mut rgba);
+        assert_eq!((w, h), (512, 448));
+        // x=300 (from pass 1 self-sample) must be bright red (not stale black VRAM).
+        let p_red = (200 * 512 + 300) * 4;
+        assert!(
+            rgba[p_red] > 210 && rgba[p_red + 1] < 20,
+            "pass 1 self-sample must copy red, got {:?}",
+            &rgba[p_red..p_red + 4]
+        );
+        // x=440 (from pass 2 self-sample after untextured green draw) must be bright green.
+        let p_green = (200 * 512 + 440) * 4;
+        assert!(
+            rgba[p_green + 1] > 200 && rgba[p_green] < 20,
+            "pass 2 self-sample after untextured draw must re-sync green, got {:?}",
+            &rgba[p_green..p_green + 4]
+        );
     }
 }
