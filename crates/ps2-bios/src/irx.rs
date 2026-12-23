@@ -75,6 +75,9 @@ pub const EXPORT_NAME_DMACMAN: &str = "dmacman";
 pub const EXPORT_NAME_IOMAN: &str = "ioman";
 /// Provisional export-table name for `MODLOAD` (exact retail name not known).
 pub const EXPORT_NAME_MODLOAD: &str = "modload";
+/// Export-table name for `SECRMAN` (observed in retail `MODULES.DAT`/`MODULE.IPK`
+/// `secrman@0x0103` imports; `ps2tek`, "BIOS IOP SECRMAN").
+pub const EXPORT_NAME_SECRMAN: &str = "secrman";
 /// Provisional export-table name for `SIFMAN` (exact retail name not known).
 pub const EXPORT_NAME_SIFMAN: &str = "sifman";
 /// Provisional export-table name for `SIFCMD` (exact retail name not known).

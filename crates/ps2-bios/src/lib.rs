@@ -54,7 +54,7 @@ const ROMVER_BYTES: &[u8; 16] = b"0100EC20261216\n\0";
 /// Includes `SYSCLIB`, `THREADMAN`, `VBLANK`, `STDIO`, `CDVDMAN`, and
 /// `CDVDFSV` as boot-resident services in strict dependency order so every
 /// boot module resolves its imports immediately (`docs/hw/bios.md`).
-const IOPBTCONF_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nEXCEPMAN\nINTRMANI\nDMACMAN\nTIMEMANI\nSYSCLIB\nTHREADMAN\nVBLANK\nIOMAN\nROMDRV\nSTDIO\nCDVDMAN\nMODLOAD\nSIFMAN\nSIFCMD\nLOADFILE\nFILEIO\nCDVDFSV\nEESYNC\n";
+const IOPBTCONF_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nEXCEPMAN\nINTRMANI\nDMACMAN\nTIMEMANI\nSYSCLIB\nTHREADMAN\nVBLANK\nIOMAN\nROMDRV\nSTDIO\nCDVDMAN\nMODLOAD\nSECRMAN\nSIFMAN\nSIFCMD\nLOADFILE\nFILEIO\nCDVDFSV\nEESYNC\n";
 
 /// `IOPBTCON2` reboot script (`ps2tek`, "BIOS IOP REBOOT", "BIOS IOP IOPBOOT").
 const IOPBTCON2_BYTES: &[u8] =
@@ -131,6 +131,7 @@ pub fn build() -> BiosBuild {
         RomFile { name: "ROMDRV", data: iop_kernel::build_romdrv_irx() },
         RomFile { name: "STDIO", data: iop_sysclib::build_stdio_irx() },
         RomFile { name: "MODLOAD", data: iop_kernel::build_modload_irx() },
+        RomFile { name: "SECRMAN", data: iop_kernel::build_secrman_irx() },
         RomFile { name: "UDNL", data: iop_kernel::build_udnl_irx() },
         RomFile { name: "SIFMAN", data: iop_kernel::build_sifman_irx() },
         RomFile { name: "SIFCMD", data: iop_kernel::build_sifcmd_irx() },
@@ -378,6 +379,7 @@ mod tests {
             "ROMDRV",
             "STDIO",
             "MODLOAD",
+            "SECRMAN",
             "UDNL",
             "SIFMAN",
             "SIFCMD",
@@ -411,6 +413,7 @@ mod tests {
             "ROMDRV",
             "STDIO",
             "MODLOAD",
+            "SECRMAN",
             "UDNL",
             "SIFMAN",
             "SIFCMD",
@@ -676,5 +679,112 @@ mod tests {
             total_patched += linker.link_import(&mut ram, imp);
         }
         assert_eq!(total_patched, 9, "FILEIO must link 5 IOMAN + 1 SIFMAN + 3 SIFCMD stubs");
+    }
+
+    #[test]
+    fn priority1_iop_exports_relocate_and_expose_secrman_modload_loadcore_sifcmd_thbase_and_cdvdman_slots()
+     {
+        let mut ram = vec![0u8; iop_state::IOP_RAM_SIZE as usize];
+        let rd32 =
+            |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let find_magic = |buf: &[u8], base: u32, magic: u32| -> Vec<u32> {
+            (0..buf.len().saturating_sub(20))
+                .step_by(4)
+                .filter(|&off| rd32(buf, off) == magic)
+                .map(|off| base + off as u32)
+                .collect()
+        };
+
+        let modules: [(&str, u32, Vec<u8>); 6] = [
+            ("LOADCORE", 0x0001_0000, iop_kernel::build_loadcore_irx()),
+            ("MODLOAD", 0x0001_8000, iop_kernel::build_modload_irx()),
+            ("SECRMAN", 0x0002_0000, iop_kernel::build_secrman_irx()),
+            ("SIFCMD", 0x0002_4000, iop_kernel::build_sifcmd_irx()),
+            ("THREADMAN", 0x0002_C000, iop_threadman::build_threadman_irx()),
+            ("CDVDMAN", 0x0003_8000, iop_modules::build_cdvdman_irx()),
+        ];
+
+        let mut linker = irx::LoadCoreLinker::default();
+        for (name, base, elf) in &modules {
+            let rel = irx::relocate_irx_elf(elf, *base)
+                .unwrap_or_else(|e| panic!("{name} relocate failed: {e:?}"));
+            let b = *base as usize;
+            ram[b..b + rel.image.len()].copy_from_slice(&rel.image);
+            for exp in find_magic(&rel.image, *base, irx::EXPORT_MAGIC) {
+                assert!(linker.register_export(&mut ram, exp), "{name} export failed");
+            }
+        }
+
+        let check_slots = |lib: &str, ver: u32, slots: &[usize]| {
+            let tbl = *linker
+                .exports
+                .iter()
+                .find(|&&e| {
+                    let s = &ram[e as usize + 12..e as usize + 20];
+                    let end = s.iter().position(|&b| b == 0).unwrap_or(8);
+                    &s[..end] == lib.as_bytes()
+                })
+                .unwrap_or_else(|| panic!("missing export `{lib}`"));
+            assert_eq!(rd32(&ram, tbl as usize + 8) & 0xFFFF, ver, "{lib} version");
+            let unimpl = rd32(&ram, tbl as usize + 20 + 4);
+            for &slot in slots {
+                assert_ne!(
+                    rd32(&ram, tbl as usize + 20 + slot * 4),
+                    unimpl,
+                    "{lib} slot {slot:#x} must not map to unimpl stub"
+                );
+            }
+        };
+
+        check_slots("loadcore", 0x0103, &[0x1B]);
+        check_slots("modload", 0x0108, &[0x05, 0x0C, 0x0D, 0x11]);
+        check_slots(
+            "secrman",
+            0x0103,
+            &[0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D],
+        );
+        check_slots("sifcmd", 0x0101, &[0x1C]);
+        check_slots("thbase", 0x0102, &[0x2B, 0x2D]);
+        check_slots("cdvdman", 0x0101, &[0x25, 0x27, 0x33, 0x4B]);
+    }
+
+    #[test]
+    fn sifcmd_get_other_data_rearms_iop_sif1_channel_before_returning() {
+        let sifcmd = irx::relocate_irx_elf(&iop_kernel::build_sifcmd_irx(), 0x0002_0000)
+            .expect("SIFCMD relocates");
+        let rd32 =
+            |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let exp = (0..sifcmd.image.len().saturating_sub(20))
+            .step_by(4)
+            .find(|&off| rd32(&sifcmd.image, off) == irx::EXPORT_MAGIC)
+            .expect("SIFCMD export table");
+        let fn_17 = rd32(&sifcmd.image, exp + 20 + 0x17 * 4);
+        let fn_18 = rd32(&sifcmd.image, exp + 20 + 0x18 * 4);
+        let start = (fn_17 - sifcmd.load_base) as usize;
+        let end = (fn_18 - sifcmd.load_base) as usize;
+        assert!(end > start);
+
+        // `SIFCMD 17h` must reserve an O32 frame (`addiu $sp, $sp, -32`) and re-arm
+        // IOP DMA ch 10 (`IOP_DMA_SIF1 = 0x1F80_1530`, `CHCR = 0x0100_0700`) both
+        // before sending `OTHER_DATA` and in `god_done` before returning (>= 2 times).
+        let words: Vec<u32> = sifcmd.image[start..end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let lui_sif1 = 0x3C08_0000u32 | (iop_state::IOP_DMA_SIF1 >> 16); // lui $t0, hi(IOP_DMA_SIF1)
+        let ori_sif1 = 0x3508_0000u32 | (iop_state::IOP_DMA_SIF1 & 0xFFFF); // ori $t0, $t0, lo(IOP_DMA_SIF1)
+        let lui_chcr = 0x3C09_0100u32; // lui $t1, 0x0100
+        let ori_chcr = 0x3529_0700u32; // ori $t1, $t1, 0x0700
+        let sw_chcr = 0xAD09_0008u32; // sw $t1, 8($t0)
+        let rearm_count = words
+            .windows(5)
+            .filter(|w| *w == [lui_sif1, ori_sif1, lui_chcr, ori_chcr, sw_chcr])
+            .count();
+        assert!(
+            rearm_count >= 2,
+            "SIFCMD 17h must re-arm IOP DMA ch 10 before OTHER_DATA and before returning (found {rearm_count})"
+        );
     }
 }

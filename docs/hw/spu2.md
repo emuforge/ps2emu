@@ -10,9 +10,11 @@ The sound processor: two cores of 24 voices each, Core 1 `400h` after Core 0 fro
   transfer FIFO `DATA` (`+0x1AC`), `SPU_ADMA_CTRL` (`+0x1B0`), per-voice start/loop/next H/L addresses
   (`+0x1C0..0x2E0`), `ENDX` (`+0x340`), `STATX` (`+0x344`), repeated for Core 1 at `+0x400`, plus global
   volume registers `MVOL_L/R`, `EVOL_L/R`, `AVOL_L/R` (`1F900760h`–`1F90076Ah`).
-- **2 MB sound memory, normal DMA & `IRQA`:** manual FIFO (`DATA`) and normal IOP DMA channels 4 and 7
+- **2 MB sound memory, normal DMA, `STATX`, & `IRQA`:** manual FIFO (`DATA`) and normal IOP DMA channels 4 and 7
   (`CoreDma`, `IopDmaPeer`) read/write 16-bit halfwords at `TSA` modulo `0x10_0000` halfwords, raising
-  `IopIrq::Spu2` when `IRQA` matches an accessed halfword address.
+  `IopIrq::Spu2` when `IRQA` matches an accessed halfword address. `STATX` (`+0x344`) mirrors `ATTR` bits `0..=5`,
+  clears bit 7 (`DMA_READY`) when normal DMA write/read mode (`ATTR[5:4] == 2` or `3`) is armed, and sets bit 7
+  while clearing bit 10 (`DMA_BUSY`) on `CoreDma::end` (observed on retail `LIBSD.IRX` ch 4 completion handlers).
 - **AutoDMA (`MEMIN`) streaming:** double-buffered 1,024-byte signed 16-bit stereo PCM blocks (512 bytes left,
   512 bytes right) and partial blocks into `2000h–23FFh` (Core 0) and `2400h–27FFh` (Core 1), mutually exclusive
   with normal DMA on the same core, mixed at 48 kHz (`SAMPLE_DOMAIN`, 6,144 EE cycles/sample) or 44.1 kHz

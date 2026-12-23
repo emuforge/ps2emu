@@ -174,6 +174,16 @@ pub const STATE_CDVD_READ_FN: i16 = 0x0CB8;
 pub const STATE_CDVD_READ_BUF: i16 = 0x0CBC;
 /// `CDVDFSV` yield helper (`DelayThread`) called by `CDVDMAN` during sector waits (`0x0CC0`).
 pub const STATE_CDVD_YIELD_FN: i16 = 0x0CC0;
+/// `SECRMAN` registered memory card command callback (`04h`, `0x0CC4`).
+pub const STATE_SECR_MC_CMD_FN: i16 = 0x0CC4;
+/// `SECRMAN` registered memory card device ID callback (`05h`, `0x0CC8`).
+pub const STATE_SECR_MC_DEVID_FN: i16 = 0x0CC8;
+/// `CDVDMAN` registered completion callback (`25h`, `0x0CCC`).
+pub const STATE_CDVD_CALLBACK_FN: i16 = 0x0CCC;
+/// `INTRMANI` per-channel IOP DMA IRQ handler table: 13 entries x 8 bytes
+/// `{ fn, arg }` for DMA channels `0..=12` (`irq 32..=38` -> ch `0..=6` in
+/// `DICR`, `irq 40..=45` -> ch `7..=12` in `DICR2`; `0x0E00..0x0E68`).
+pub const STATE_DMA_INTR_TABLE: i16 = 0x0E00;
 
 /// 4 KB read-only host-observable IOP `IOMAN` TTY ring buffer (`0x0000_1000..0x0000_1FFF`).
 pub const IOP_TTY_RING_ADDR: u32 = 0x0000_1000;

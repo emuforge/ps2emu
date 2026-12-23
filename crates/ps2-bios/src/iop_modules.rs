@@ -19,9 +19,9 @@ pub use crate::iop_mc::{build_mcman_irx, build_mcserv_irx};
 use crate::iop_state::{
     IOP_CDVD_BASE, IOP_CDVD_SECTOR_BUF, IOP_DMA_DICR, IOP_DMA_DICR2, IOP_DMA_DMACEN,
     IOP_DMA_DMACINTEN, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE, IOP_DMA_LO_BASE, IOP_DMA_SIF0,
-    IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_CDVD_READ_BUF, STATE_CDVD_READ_FN, STATE_CDVD_SEARCH_FN,
-    STATE_CDVD_STREAM_LSN, STATE_CDVD_YIELD_FN, STATE_INTR_DEPTH, STATE_PAD_STATE_PTR,
-    STATE_TH_CUR_TID,
+    IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_CDVD_CALLBACK_FN, STATE_CDVD_READ_BUF, STATE_CDVD_READ_FN,
+    STATE_CDVD_SEARCH_FN, STATE_CDVD_STREAM_LSN, STATE_CDVD_YIELD_FN, STATE_INTR_DEPTH,
+    STATE_PAD_STATE_PTR, STATE_TH_CUR_TID,
 };
 use crate::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD,
@@ -912,6 +912,8 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     let lbl_stop = b.asm.new_label();
     let lbl_status = b.asm.new_label();
     let lbl_apply_scmd = b.asm.new_label();
+    let lbl_callback = b.asm.new_label();
+    let lbl_ret_one = b.asm.new_label();
 
     let exports = sparse_exports(&[
         (0x00, lbl_start),
@@ -928,6 +930,10 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
         (0x0F, lbl_stop),
         (0x1C, lbl_status),
         (0x1D, lbl_apply_scmd),
+        (0x25, lbl_callback),
+        (0x27, lbl_ret_one),
+        (0x33, lbl_ret_one),
+        (0x4B, lbl_ret_one),
     ]);
     let exp_tbl = b.emit_export_table(EXPORT_NAME_CDVDMAN, 0x0101, &exports);
     let lc_stubs = b.emit_import_table(EXPORT_NAME_LOADCORE, 0x0101, &[0x06]);
@@ -987,16 +993,16 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     // (CD, 2048 B) or `08h` (DVD, 2064 B -> strips 12-byte DVD header + 4-byte
     // EDC) through IOP DMA ch 3 (`1F80_10B0h`) using `IOP_CDVD_SECTOR_BUF`.
     b.asm.bind(lbl_read);
-    b.asm.addiu(reg::SP, reg::SP, -40);
-    b.asm.sw(reg::S0, reg::SP, 0);
-    b.asm.sw(reg::S1, reg::SP, 4);
-    b.asm.sw(reg::S2, reg::SP, 8);
-    b.asm.sw(reg::S3, reg::SP, 12);
-    b.asm.sw(reg::S4, reg::SP, 16);
-    b.asm.sw(reg::S5, reg::SP, 20);
-    b.asm.sw(reg::S6, reg::SP, 24);
-    b.asm.sw(reg::S7, reg::SP, 28);
-    b.asm.sw(reg::RA, reg::SP, 32);
+    b.asm.addiu(reg::SP, reg::SP, -56);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::S1, reg::SP, 20);
+    b.asm.sw(reg::S2, reg::SP, 24);
+    b.asm.sw(reg::S3, reg::SP, 28);
+    b.asm.sw(reg::S4, reg::SP, 32);
+    b.asm.sw(reg::S5, reg::SP, 36);
+    b.asm.sw(reg::S6, reg::SP, 40);
+    b.asm.sw(reg::S7, reg::SP, 44);
+    b.asm.sw(reg::RA, reg::SP, 48);
     b.asm.mov(reg::S0, reg::A0); // lbn
     b.asm.mov(reg::S1, reg::A1); // remaining sectors
     b.asm.mov(reg::S2, reg::A2); // dst buff
@@ -1156,16 +1162,16 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
 
     b.asm.bind(rd_done);
     b.asm.addiu(reg::V0, reg::ZERO, 1);
-    b.asm.lw(reg::S0, reg::SP, 0);
-    b.asm.lw(reg::S1, reg::SP, 4);
-    b.asm.lw(reg::S2, reg::SP, 8);
-    b.asm.lw(reg::S3, reg::SP, 12);
-    b.asm.lw(reg::S4, reg::SP, 16);
-    b.asm.lw(reg::S5, reg::SP, 20);
-    b.asm.lw(reg::S6, reg::SP, 24);
-    b.asm.lw(reg::S7, reg::SP, 28);
-    b.asm.lw(reg::RA, reg::SP, 32);
-    b.asm.addiu(reg::SP, reg::SP, 40);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::S1, reg::SP, 20);
+    b.asm.lw(reg::S2, reg::SP, 24);
+    b.asm.lw(reg::S3, reg::SP, 28);
+    b.asm.lw(reg::S4, reg::SP, 32);
+    b.asm.lw(reg::S5, reg::SP, 36);
+    b.asm.lw(reg::S6, reg::SP, 40);
+    b.asm.lw(reg::S7, reg::SP, 44);
+    b.asm.lw(reg::RA, reg::SP, 48);
+    b.asm.addiu(reg::SP, reg::SP, 56);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -2187,6 +2193,19 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.bind(sr_done);
 
+    b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 25h sceCdCallback($a0 = func): records completion callback and returns previous.
+    b.asm.bind(lbl_callback);
+    b.asm.lw(reg::V0, reg::ZERO, STATE_CDVD_CALLBACK_FN);
+    b.asm.sw(reg::A0, reg::ZERO, STATE_CDVD_CALLBACK_FN);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 27h / 33h / 4Bh (`sceCdMmode`, `ps2tek` "BIOS IOP CDVDMAN"): return 1 (success).
+    b.asm.bind(lbl_ret_one);
     b.asm.addiu(reg::V0, reg::ZERO, 1);
     b.asm.jr(reg::RA);
     b.asm.nop();
@@ -3919,11 +3938,12 @@ pub fn build_libsd_irx() -> Vec<u8> {
     // IOP IRQ 3 (DMA) completion handler for SPU2 Core 0 (ch 4, DICR bit 28)
     // and Core 1 (ch 7, DICR2 bit 24): re-arms AutoDMA loop buffers and invokes
     // registered `sceSdSetTransIntrHandler` / `sceSdSetTransCallback` handlers.
+    // Reserves `0($sp)..15($sp)` as the MIPS O32 callee argument home area.
     b.asm.bind(lbl_dma_irq);
-    b.asm.addiu(reg::SP, reg::SP, -24);
-    b.asm.sw(reg::S0, reg::SP, 0);
-    b.asm.sw(reg::S1, reg::SP, 4);
-    b.asm.sw(reg::RA, reg::SP, 8);
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::S1, reg::SP, 20);
+    b.asm.sw(reg::RA, reg::SP, 24);
     b.la_reloc(reg::S0, lbl_sd_data);
 
     // Check Core 0 (ch 4: DICR bit 28).
@@ -4078,17 +4098,18 @@ pub fn build_libsd_irx() -> Vec<u8> {
 
     b.asm.bind(dma_irq_done);
     b.asm.addiu(reg::V0, reg::ZERO, 1);
-    b.asm.lw(reg::S0, reg::SP, 0);
-    b.asm.lw(reg::S1, reg::SP, 4);
-    b.asm.lw(reg::RA, reg::SP, 8);
-    b.asm.addiu(reg::SP, reg::SP, 24);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::S1, reg::SP, 20);
+    b.asm.lw(reg::RA, reg::SP, 24);
+    b.asm.addiu(reg::SP, reg::SP, 32);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
     // IOP IRQ 9 (SPU2 IRQA) handler.
+    // Reserves `0($sp)..15($sp)` as the MIPS O32 callee argument home area.
     b.asm.bind(lbl_spu2_irq);
-    b.asm.addiu(reg::SP, reg::SP, -16);
-    b.asm.sw(reg::RA, reg::SP, 0);
+    b.asm.addiu(reg::SP, reg::SP, -24);
+    b.asm.sw(reg::RA, reg::SP, 16);
     b.la_reloc(reg::T0, lbl_sd_data);
     let spu_try_old = b.asm.new_label();
     let spu_done = b.asm.new_label();
@@ -4111,8 +4132,8 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.bind(spu_done);
     b.asm.addiu(reg::V0, reg::ZERO, 1);
-    b.asm.lw(reg::RA, reg::SP, 0);
-    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.lw(reg::RA, reg::SP, 16);
+    b.asm.addiu(reg::SP, reg::SP, 24);
     b.asm.jr(reg::RA);
     b.asm.nop();
 

@@ -100,6 +100,23 @@ pub mod adma_ctrl {
     pub const READ: u16 = 1 << 2;
 }
 
+/// Bit masks for `ATTR` (`+0x19A`) and `STATX` (`+0x344`).
+pub mod statx {
+    /// Bits `0..=5`: status mirror of `ATTR` bits `0..=5` (audio enables + DMA mode).
+    pub const ATTR_MODE_MASK: u16 = 0x003F;
+    /// Bits `5..=4`: DMA transfer mode field (`0x00` stop, `0x10` manual write,
+    /// `0x20` DMA write, `0x30` DMA read).
+    pub const DMA_MODE_MASK: u16 = 0x0030;
+    /// `ATTR` DMA write mode (`bits 5..=4 == 0b10`).
+    pub const DMA_MODE_WRITE: u16 = 0x0020;
+    /// `ATTR` DMA read mode (`bits 5..=4 == 0b11`).
+    pub const DMA_MODE_READ: u16 = 0x0030;
+    /// Bit 7: DMA transfer finished / DREQ ready (`1` when completed/ready).
+    pub const DMA_READY: u16 = 0x0080;
+    /// Bit 10: DMA busy (`0` when idle/completed).
+    pub const DMA_BUSY: u16 = 0x0400;
+}
+
 /// Register offsets within one core bank (`0x000..0x400`) and global area (`0x760..0x76C`),
 /// from [`BASE`] (ps2tek, "I/O Maps").
 pub mod reg {
@@ -1166,7 +1183,20 @@ impl Spu2 {
                 self.apply_koff(core_idx, hi);
             }
             reg::ATTR => {
-                self.cores[core_idx].attr = value;
+                let c = &mut self.cores[core_idx];
+                c.attr = value;
+                // Mirror low 6 mode bits into `STATX[5:0]`; clear `DMA_READY` while a
+                // normal DMA write/read mode is armed until `CoreDma::end` completes it.
+                c.statx = (c.statx & !statx::ATTR_MODE_MASK) | (value & statx::ATTR_MODE_MASK);
+                match value & statx::DMA_MODE_MASK {
+                    statx::DMA_MODE_WRITE | statx::DMA_MODE_READ => {
+                        c.statx &= !statx::DMA_READY;
+                    }
+                    0 => {
+                        c.statx &= !statx::DMA_BUSY;
+                    }
+                    _ => {}
+                }
             }
             reg::IRQA_HI => {
                 let c = &mut self.cores[core_idx];
@@ -1470,6 +1500,8 @@ impl IopDmaPeer for CoreDma<'_> {
         if self.spu2.cores[self.core].adma_write_active(self.core) {
             self.spu2.adma_end(self.core);
         }
+        let c = &mut self.spu2.cores[self.core];
+        c.statx = (c.statx & !statx::DMA_BUSY) | statx::DMA_READY;
     }
 }
 
@@ -1569,6 +1601,36 @@ mod tests {
         let mut read_back = [0u32; 2];
         assert_eq!(spu2.core_dma(0).transfer_words(Direction::FromPeer, &mut read_back, 0), 2);
         assert_eq!(read_back, payload);
+    }
+
+    #[test]
+    fn statx_mirrors_attr_mode_bits_and_sets_dma_ready_on_normal_dma_end() {
+        let mut spu2 = Spu2::new();
+        for core_idx in 0..CORES {
+            let base = (core_idx as u32) * CORE_STRIDE;
+            // Arm normal DMA write mode (`0xC020`, bits 5..=4 == 0b10):
+            // STATX[5:0] mirrors ATTR[5:0] and DMA_READY (bit 7) clears until DMA completes.
+            spu2.write16(base + reg::ATTR, 0xC020, 0);
+            let armed = spu2.read16(base + reg::STATX, 0).0;
+            assert_eq!(armed & statx::ATTR_MODE_MASK, 0x0020);
+            assert_eq!(armed & statx::DMA_READY, 0);
+
+            // Transfer words and finish DMA: CoreDma::end sets STATX DMA_READY (0x0080)
+            // and clears DMA_BUSY (0x0400).
+            let mut words = [0x1234_5678u32; 4];
+            assert_eq!(spu2.core_dma(core_idx).transfer_words(Direction::ToPeer, &mut words, 0), 4);
+            spu2.core_dma(core_idx).end(0);
+            let done = spu2.read16(base + reg::STATX, 0).0;
+            assert_eq!(done & statx::ATTR_MODE_MASK, 0x0020);
+            assert_ne!(done & statx::DMA_READY, 0);
+            assert_eq!(done & statx::DMA_BUSY, 0);
+
+            // Clearing DMA mode in ATTR updates STATX[5:0] cleanly.
+            spu2.write16(base + reg::ATTR, 0xC001, 0);
+            let stopped = spu2.read16(base + reg::STATX, 0).0;
+            assert_eq!(stopped & statx::ATTR_MODE_MASK, 0x0001);
+            assert_eq!(stopped & statx::DMA_BUSY, 0);
+        }
     }
 
     #[test]

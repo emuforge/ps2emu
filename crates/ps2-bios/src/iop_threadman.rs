@@ -14,12 +14,13 @@
 
 use crate::iop_kernel::sparse_exports;
 use crate::iop_state::{
-    IOP_DMA_DICR, IOP_I_MASK, IOP_I_STAT, STATE_INTR_DEPTH, STATE_INTR_TABLE, STATE_TH_ALARM_TABLE,
-    STATE_TH_CUR_TID, STATE_TH_EF_TABLE, STATE_TH_FPL_TABLE, STATE_TH_MBX_TABLE,
-    STATE_TH_READY_SEQ, STATE_TH_SEMA_TABLE, STATE_TH_SYS_STATUS, STATE_TH_SYSTIME_HI,
-    STATE_TH_SYSTIME_LO, STATE_TH_TCB_TABLE, STATE_TH_TICK_FN, STATE_TH_VPL_TABLE,
-    STATE_TH_WAIT_AUX, STATE_TIMR_HANDLERS, STATE_VBLANK_END_CNT, STATE_VBLANK_HANDLERS,
-    STATE_VBLANK_POLL_FN, STATE_VBLANK_START_CNT, STATE_VBLANK_STATE, STATE_VBLANK_WAITERS,
+    IOP_DMA_DICR, IOP_DMA_DICR2, IOP_I_MASK, IOP_I_STAT, STATE_DMA_INTR_TABLE, STATE_INTR_DEPTH,
+    STATE_INTR_TABLE, STATE_TH_ALARM_TABLE, STATE_TH_CUR_TID, STATE_TH_EF_TABLE,
+    STATE_TH_FPL_TABLE, STATE_TH_MBX_TABLE, STATE_TH_READY_SEQ, STATE_TH_SEMA_TABLE,
+    STATE_TH_SYS_STATUS, STATE_TH_SYSTIME_HI, STATE_TH_SYSTIME_LO, STATE_TH_TCB_TABLE,
+    STATE_TH_TICK_FN, STATE_TH_VPL_TABLE, STATE_TH_WAIT_AUX, STATE_TIMR_HANDLERS,
+    STATE_VBLANK_END_CNT, STATE_VBLANK_HANDLERS, STATE_VBLANK_POLL_FN, STATE_VBLANK_START_CNT,
+    STATE_VBLANK_STATE, STATE_VBLANK_WAITERS,
 };
 use crate::irx::{
     EXPORT_NAME_LOADCORE, EXPORT_NAME_SYSMEM, EXPORT_NAME_THBASE, EXPORT_NAME_THEVENT,
@@ -312,6 +313,8 @@ pub fn build_threadman_irx() -> Vec<u8> {
     let lbl_usec2clk = b.asm.new_label();
     let lbl_clk2usec = b.asm.new_label();
     let lbl_get_sys_stat = b.asm.new_label();
+    let lbl_get_systime_low = b.asm.new_label();
+    let lbl_thbase_2d = b.asm.new_label();
 
     // Shared `_start` stub for auxiliary export tables (`00h` returns 0).
     let lbl_aux_start = b.asm.new_label();
@@ -409,6 +412,8 @@ pub fn build_threadman_irx() -> Vec<u8> {
         (0x27, lbl_usec2clk),
         (0x28, lbl_clk2usec),
         (0x29, lbl_get_sys_stat),
+        (0x2B, lbl_get_systime_low),
+        (0x2D, lbl_thbase_2d),
     ]);
     let exp_thbase = b.emit_export_table(EXPORT_NAME_THBASE, 0x0102, &thbase_exports);
 
@@ -1593,6 +1598,25 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.nop();
 
     // ------------------------------------------------------------------------
+    // `thbase 2Bh` GetSystemTimeLow() -> low 32 bits of monotonic system clock
+    // (observed in `thbase@0x0102:[0x2b, 0x2d]` retail IRX imports).
+    // ------------------------------------------------------------------------
+    b.asm.bind(lbl_get_systime_low);
+    b.asm.lw(reg::V0, reg::ZERO, STATE_TH_SYSTIME_LO);
+    b.asm.nop();
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // ------------------------------------------------------------------------
+    // `thbase 2Dh` provisional export (observed in `thbase@0x0102:[0x2b, 0x2d]`
+    // retail IRX imports; exact semantics not known, returns 0 cleanly).
+    // ------------------------------------------------------------------------
+    b.asm.bind(lbl_thbase_2d);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // ------------------------------------------------------------------------
     // `thsemap 04h` CreateSema($a0 = iop_sema_t*) -> sid (1..=31) | err
     // Layout: { attr(+0), option(+4), initial(+8), max(+12) }.
     // ------------------------------------------------------------------------
@@ -1921,12 +1945,14 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // 4. Restores its own prologue frame and tail-jumps to `lbl_resched`!
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_tick);
-    b.asm.addiu(reg::SP, reg::SP, -24);
-    b.asm.sw(reg::S0, reg::SP, 0);
-    b.asm.sw(reg::S1, reg::SP, 4);
-    b.asm.sw(reg::S2, reg::SP, 8);
-    b.asm.sw(reg::S3, reg::SP, 12);
-    b.asm.sw(reg::RA, reg::SP, 16);
+    // Reserve `0($sp)..15($sp)` as the MIPS O32 callee argument home area so
+    // alarm callbacks spilling `$a0..$a3` never clobber `$s0..$s3`/`$ra`.
+    b.asm.addiu(reg::SP, reg::SP, -40);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::S1, reg::SP, 20);
+    b.asm.sw(reg::S2, reg::SP, 24);
+    b.asm.sw(reg::S3, reg::SP, 28);
+    b.asm.sw(reg::RA, reg::SP, 32);
 
     // 1. Advance `STATE_TH_SYSTIME_LO/HI` by 128 ticks.
     b.asm.lw(reg::S2, reg::ZERO, STATE_TH_SYSTIME_LO);
@@ -2036,12 +2062,12 @@ pub fn build_threadman_irx() -> Vec<u8> {
 
     // 4. Restore prologue frame cleanly before tail-jumping to `lbl_resched`.
     b.asm.bind(tk_dly_done);
-    b.asm.lw(reg::S0, reg::SP, 0);
-    b.asm.lw(reg::S1, reg::SP, 4);
-    b.asm.lw(reg::S2, reg::SP, 8);
-    b.asm.lw(reg::S3, reg::SP, 12);
-    b.asm.lw(reg::RA, reg::SP, 16);
-    b.asm.addiu(reg::SP, reg::SP, 24);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::S1, reg::SP, 20);
+    b.asm.lw(reg::S2, reg::SP, 24);
+    b.asm.lw(reg::S3, reg::SP, 28);
+    b.asm.lw(reg::RA, reg::SP, 32);
+    b.asm.addiu(reg::SP, reg::SP, 40);
     b.asm.mov(reg::V0, reg::ZERO);
     // fallthrough directly into `lbl_resched`!
 
@@ -4485,12 +4511,14 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.beq(reg::T2, reg::ZERO, poll_fast_ret);
     b.asm.nop();
 
-    b.asm.addiu(reg::SP, reg::SP, -16);
-    b.asm.sw(reg::S0, reg::SP, 0);
-    b.asm.sw(reg::RA, reg::SP, 4);
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::RA, reg::SP, 20);
     b.asm.mov(reg::S0, reg::T2); // latched IRQ bits
 
-    // Bit 3: IOP DMA (`IopIrq::Dma`): dispatch registered `INTRMANI` handler.
+    // Bit 3: IOP DMA (`IopIrq::Dma`): dispatch per-channel `STATE_DMA_INTR_TABLE`
+    // handlers (DICR ch 0..=6 and DICR2 ch 7..=9, 11..=12; ch 10 SIF1 is owned
+    // by `LOADCORE`) plus any legacy `STATE_INTR_TABLE[3]` handler (`rom0:LIBSD`).
     let poll_chk_spu2 = b.asm.new_label();
     b.asm.andi(reg::T3, reg::S0, 1 << 3);
     b.asm.beq(reg::T3, reg::ZERO, poll_chk_spu2);
@@ -4498,6 +4526,71 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.li32(reg::T0, IOP_I_STAT);
     b.asm.li32(reg::T1, !(1u32 << 3));
     b.asm.sw(reg::T1, reg::T0, 0);
+
+    // Dispatch unmasked pending `DICR` channels 0..=6 (`irq 32..=38`).
+    for ch in 0..7u32 {
+        let next_ch = b.asm.new_label();
+        b.asm.li32(reg::T0, IOP_DMA_DICR);
+        b.asm.lw(reg::T1, reg::T0, 0);
+        b.asm.nop();
+        b.asm.srl(reg::T2, reg::T1, 24);
+        b.asm.srl(reg::T3, reg::T1, 16);
+        b.asm.and(reg::T2, reg::T2, reg::T3);
+        b.asm.andi(reg::T2, reg::T2, (1u16) << ch);
+        b.asm.beq(reg::T2, reg::ZERO, next_ch);
+        b.asm.nop();
+        b.asm.lw(reg::T4, reg::ZERO, STATE_DMA_INTR_TABLE + (ch as i16) * 8);
+        b.asm.lw(reg::A0, reg::ZERO, STATE_DMA_INTR_TABLE + (ch as i16) * 8 + 4);
+        b.asm.nop();
+        b.asm.beq(reg::T4, reg::ZERO, next_ch);
+        b.asm.nop();
+        // W1C channel flag bit `(24 + ch)` while preserving writable bits `0x00FF_7FFF`.
+        b.asm.li32(reg::T5, 0x00FF_7FFF);
+        b.asm.and(reg::T1, reg::T1, reg::T5);
+        b.asm.li32(reg::T5, 1u32 << (24 + ch));
+        b.asm.or(reg::T1, reg::T1, reg::T5);
+        b.asm.sw(reg::T1, reg::T0, 0);
+        b.asm.addiu(reg::T5, reg::ZERO, 1);
+        b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+        b.asm.jalr(reg::RA, reg::T4);
+        b.asm.nop();
+        b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+        b.asm.bind(next_ch);
+    }
+
+    // Dispatch unmasked pending `DICR2` channels 7, 8, 9, 11, 12 (`irq 40..=45`,
+    // excluding ch 10 SIF1 bit 27 handled by `LOADCORE`).
+    for ch in [7u32, 8, 9, 11, 12] {
+        let bit = ch - 7;
+        let next_ch = b.asm.new_label();
+        b.asm.li32(reg::T0, IOP_DMA_DICR2);
+        b.asm.lw(reg::T1, reg::T0, 0);
+        b.asm.nop();
+        b.asm.srl(reg::T2, reg::T1, 24);
+        b.asm.srl(reg::T3, reg::T1, 16);
+        b.asm.and(reg::T2, reg::T2, reg::T3);
+        b.asm.andi(reg::T2, reg::T2, (1u16) << bit);
+        b.asm.beq(reg::T2, reg::ZERO, next_ch);
+        b.asm.nop();
+        b.asm.lw(reg::T4, reg::ZERO, STATE_DMA_INTR_TABLE + (ch as i16) * 8);
+        b.asm.lw(reg::A0, reg::ZERO, STATE_DMA_INTR_TABLE + (ch as i16) * 8 + 4);
+        b.asm.nop();
+        b.asm.beq(reg::T4, reg::ZERO, next_ch);
+        b.asm.nop();
+        // W1C channel flag bit `(24 + bit)` while preserving writable bits `0x003F_1FFF`.
+        b.asm.li32(reg::T5, 0x003F_1FFF);
+        b.asm.and(reg::T1, reg::T1, reg::T5);
+        b.asm.li32(reg::T5, 1u32 << (24 + bit));
+        b.asm.or(reg::T1, reg::T1, reg::T5);
+        b.asm.sw(reg::T1, reg::T0, 0);
+        b.asm.addiu(reg::T5, reg::ZERO, 1);
+        b.asm.sw(reg::T5, reg::ZERO, STATE_INTR_DEPTH);
+        b.asm.jalr(reg::RA, reg::T4);
+        b.asm.nop();
+        b.asm.sw(reg::ZERO, reg::ZERO, STATE_INTR_DEPTH);
+        b.asm.bind(next_ch);
+    }
+
     b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_TABLE + 3 * 8);
     b.asm.lw(reg::A0, reg::ZERO, STATE_INTR_TABLE + 3 * 8 + 4);
     b.asm.nop();
@@ -4662,9 +4755,9 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.nop();
 
     b.asm.bind(poll_done);
-    b.asm.lw(reg::S0, reg::SP, 0);
-    b.asm.lw(reg::RA, reg::SP, 4);
-    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::RA, reg::SP, 20);
+    b.asm.addiu(reg::SP, reg::SP, 32);
     b.asm.bind(poll_fast_ret);
     b.asm.jr(reg::RA);
     b.asm.nop();
@@ -4678,11 +4771,11 @@ pub fn build_vblank_irx() -> Vec<u8> {
     // 3. Wakes all queued `STATE_VBLANK_WAITERS` matching `end_flag`.
     // ------------------------------------------------------------------------
     b.asm.bind(sub_dispatch_edge);
-    b.asm.addiu(reg::SP, reg::SP, -24);
-    b.asm.sw(reg::S0, reg::SP, 0);
-    b.asm.sw(reg::S1, reg::SP, 4);
-    b.asm.sw(reg::S2, reg::SP, 8);
-    b.asm.sw(reg::RA, reg::SP, 12);
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::S1, reg::SP, 20);
+    b.asm.sw(reg::S2, reg::SP, 24);
+    b.asm.sw(reg::RA, reg::SP, 28);
     b.asm.mov(reg::S0, reg::A0); // end_flag
     b.asm.mov(reg::S1, reg::ZERO); // visited bitmask (bits 0..15)
 
@@ -4790,11 +4883,11 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.nop();
 
     b.asm.bind(de_done);
-    b.asm.lw(reg::S0, reg::SP, 0);
-    b.asm.lw(reg::S1, reg::SP, 4);
-    b.asm.lw(reg::S2, reg::SP, 8);
-    b.asm.lw(reg::RA, reg::SP, 12);
-    b.asm.addiu(reg::SP, reg::SP, 24);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::S1, reg::SP, 20);
+    b.asm.lw(reg::S2, reg::SP, 24);
+    b.asm.lw(reg::RA, reg::SP, 28);
+    b.asm.addiu(reg::SP, reg::SP, 32);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -6125,5 +6218,124 @@ mod tests {
         assert_eq!(vm.call_export("thbase", 0x05, &[t_lo, 0, 0, 0]), 0);
         assert_eq!(vm.call_export("thbase", 0x05, &[t_hi, 0, 0, 0]), 0);
         assert_eq!(vm.call_export("thfpool", 0x05, &[fpl, 0, 0, 0]), -412);
+    }
+
+    #[test]
+    fn intrmani_registers_and_releases_per_channel_dma_irqs_and_thbase_2b_reads_systime_low() {
+        let mut vm = IopTestVm::new();
+        // Relocate and load INTRMANI into the live R3000A VM.
+        let im_base = 0x0003_0000u32;
+        let im_rel = relocate_irx_elf(&build_intrmani_irx(), im_base).expect("INTRMANI relocates");
+        vm.ram[im_base as usize..im_base as usize + im_rel.image.len()]
+            .copy_from_slice(&im_rel.image);
+        let im_exp = find_magic(&im_rel.image, im_base, EXPORT_MAGIC)[0];
+        let fn_reg = rd32(&vm.ram, im_exp as usize + 20 + 0x04 * 4);
+        let fn_rel = rd32(&vm.ram, im_exp as usize + 20 + 0x05 * 4);
+
+        // Reject invalid IRQ codes (`-1`, `26..=31`, `39`, `46`) with `-101` (KE_ILLEGAL_INTRCODE).
+        for bad in [-1i32, 26, 31, 39, 46] {
+            assert_eq!(
+                vm.call(fn_reg, &[bad as u32, 1, 0x0001_2340, 0]),
+                -101,
+                "RegisterIntrHandler({bad}) must reject invalid code"
+            );
+            assert_eq!(
+                vm.call(fn_rel, &[bad as u32, 0, 0, 0]),
+                -101,
+                "ReleaseIntrHandler({bad}) must reject invalid code"
+            );
+        }
+
+        // Register per-channel DMA IRQ handlers in both DICR (32..=38) and DICR2 (40..=45).
+        for (irq, ch, handler, arg) in [
+            (36u32, 4u32, 0x0005_1234u32, 0xABCD_0004u32), // SPU2 Core 0 (DMA ch 4)
+            (40u32, 7u32, 0x0005_5678u32, 0xABCD_0007u32), // SPU2 Core 1 (DMA ch 7)
+            (45u32, 12u32, 0x0005_9ABCu32, 0xABCD_000Cu32), // SIO2out (DMA ch 12)
+        ] {
+            let slot = STATE_DMA_INTR_TABLE as u32 + ch * 8;
+            assert_eq!(vm.call(fn_reg, &[irq, 1, handler, arg]), 0);
+            assert_eq!(vm.r32(slot), handler);
+            assert_eq!(vm.r32(slot + 4), arg);
+            // Duplicate registration must fail with -104 (KE_FOUND_HANDLER).
+            assert_eq!(vm.call(fn_reg, &[irq, 1, handler, arg]), -104);
+            // Release clears slot; second release fails with -105 (KE_NOTFOUND_HANDLER).
+            assert_eq!(vm.call(fn_rel, &[irq, 0, 0, 0]), 0);
+            assert_eq!(vm.r32(slot), 0);
+            assert_eq!(vm.call(fn_rel, &[irq, 0, 0, 0]), -105);
+        }
+
+        // `thbase 2Bh` (GetSystemTimeLow) returns `STATE_TH_SYSTIME_LO`; `2Dh` returns 0.
+        vm.w32(STATE_TH_SYSTIME_LO as u32, 0x1357_9BDF);
+        assert_eq!(vm.call_export("thbase", 0x2B, &[0, 0, 0, 0]) as u32, 0x1357_9BDF);
+        assert_eq!(vm.call_export("thbase", 0x2D, &[0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn sifcmd_exec_request_preserves_caller_frame_when_callback_spills_o32_arg_save_area() {
+        let mut vm = IopTestVm::new();
+        // Relocate SIFCMD into VM and stub its `sifman` import (`07h`) to return 0 without MMIO.
+        let sc_base = 0x0004_0000u32;
+        let sc_rel = relocate_irx_elf(&build_sifcmd_irx(), sc_base).expect("SIFCMD relocates");
+        vm.ram[sc_base as usize..sc_base as usize + sc_rel.image.len()]
+            .copy_from_slice(&sc_rel.image);
+        let sc_exp = find_magic(&sc_rel.image, sc_base, EXPORT_MAGIC)[0];
+        let fn_exec_req = rd32(&vm.ram, sc_exp as usize + 20 + 0x15 * 4);
+
+        // Stub `sifman` import table inside SIFCMD to a trivial `jr $ra; mov $v0, $zero`.
+        let mut stub = Assembler::new(0x001D_5000);
+        stub.mov(reg::V0, reg::ZERO);
+        stub.jr(reg::RA);
+        stub.nop();
+        let stub_addr = vm.install_code(0x001D_5000, &stub.finish());
+        for imp in find_magic(&sc_rel.image, sc_base, IMPORT_MAGIC) {
+            let name = export_name(&vm.ram, imp);
+            if name == "sifman" {
+                let mut cur = imp + 20;
+                while vm.r32(cur) != 0 {
+                    // Patch `jr $ra; addiu $0, $0, idx` -> `j stub_addr; nop`.
+                    vm.w32(cur, 0x0800_0000 | ((stub_addr >> 2) & 0x03FF_FFFF));
+                    vm.w32(cur + 4, 0);
+                    cur += 8;
+                }
+            }
+        }
+
+        // Install a synthetic RPC server callback (matching retail `USBKB.IRX` O32 prologue)
+        // that spills `$a0..$a3` into caller-reserved `0..12($sp)` and sets a marker word.
+        let marker_addr = SCRATCH_BASE + 0x500;
+        let mut cb = Assembler::new(0x001D_5100);
+        cb.sw(reg::A0, reg::SP, 0);
+        cb.sw(reg::A1, reg::SP, 4);
+        cb.sw(reg::A2, reg::SP, 8);
+        cb.sw(reg::A3, reg::SP, 12);
+        cb.li32(reg::T0, marker_addr);
+        cb.li32(reg::T1, 0xCAFE_BABE);
+        cb.sw(reg::T1, reg::T0, 0);
+        cb.mov(reg::V0, reg::ZERO);
+        cb.jr(reg::RA);
+        cb.nop();
+        let cb_addr = vm.install_code(0x001D_5100, &cb.finish());
+
+        // Populate a synthetic `SifRpcServerData` (`sd`) in scratch RAM.
+        let sd = SCRATCH_BASE + 0x600;
+        vm.w32(sd + 0x04, cb_addr); // sd->func
+        vm.w32(sd + 0x08, SCRATCH_BASE + 0x700); // sd->buff
+        vm.w32(sd + 0x0C, 0x10); // sd->size
+        vm.w32(sd + 0x24, 0x1234_5678); // sd->rpc_number (spilled to 0($sp))
+        vm.w32(sd + 0x28, 0); // sd->receive = 0 (REND only)
+        vm.w32(sd + 0x2C, 0); // sd->rsize = 0
+
+        // Seed sentinel values in callee-saved registers `$s0..$s3`; before the O32 frame fix,
+        // `cb`'s spills to `0..12($sp)` clobbered `$s0..$s3`/`$ra` and crashed `SIFCMD 15h`.
+        vm.regs[reg::S0 as usize] = 0x1111_2222;
+        vm.regs[reg::S1 as usize] = 0x3333_4444;
+        vm.regs[reg::S2 as usize] = 0x5555_6666;
+        vm.regs[reg::S3 as usize] = 0x7777_8888;
+        let _ = vm.call(fn_exec_req, &[sd, 0, 0, 0]);
+        assert_eq!(vm.r32(marker_addr), 0xCAFE_BABE, "RPC callback must have run");
+        assert_eq!(vm.regs[reg::S0 as usize], 0x1111_2222);
+        assert_eq!(vm.regs[reg::S1 as usize], 0x3333_4444);
+        assert_eq!(vm.regs[reg::S2 as usize], 0x5555_6666);
+        assert_eq!(vm.regs[reg::S3 as usize], 0x7777_8888);
     }
 }
