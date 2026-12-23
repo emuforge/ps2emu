@@ -9,6 +9,7 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -67,6 +68,11 @@ pub const SETTING_PORT2_CARD: usize = 10;
 const MAX_FRAME_WIDTH: u16 = 1024;
 const MAX_FRAME_HEIGHT: u16 = 512;
 const MAX_FRAME_BYTES: usize = MAX_FRAME_WIDTH as usize * MAX_FRAME_HEIGHT as usize * 4;
+/// Maximum overrun debt carried across frames (`frame_duration / 4`, ~4.17 ms
+/// at 59.94 Hz). Small timer or single-frame jitter self-corrects so audio
+/// stays phase-locked, while larger hitches reset the deadline cleanly instead
+/// of triggering multi-frame zero-sleep bursts that drop frames.
+const MAX_PACE_DEBT_DIVISOR: u32 = 4;
 /// Default display width in pixels before the first GS frame readout.
 const DEFAULT_WIDTH: u16 = 640;
 /// Default NTSC display height in pixels.
@@ -391,6 +397,15 @@ fn readout_display(machine: &mut Machine, out_rgba: &mut Vec<u8>) -> (u32, u32, 
     (w, h, len)
 }
 
+/// Reads the current RGBA8888 frame synchronously (used on `reset` and
+/// `load_state` so the newly restored frame is immediately visible even when
+/// paused, rather than returning a stale pipelined slot).
+fn readout_display_immediate(machine: &mut Machine, out_rgba: &mut Vec<u8>) -> (u32, u32, usize) {
+    let (w, h) = machine.gs.readout_display_frame_scaled(out_rgba);
+    let len = out_rgba.len();
+    (w, h, len)
+}
+
 fn decode_render_scale(choice: i32) -> u32 {
     match choice {
         1 => 2,
@@ -529,7 +544,12 @@ struct LiveInput {
     render_config_dirty: bool,
 }
 
-/// Double-buffered RGBA8888 presentation slot shared between worker and host.
+/// Triple-buffered RGBA8888 mailbox slot shared between worker and host.
+///
+/// The worker writes into its private `local_rgba`, swaps with `frame.rgba`
+/// under `Shared::frame`, and the host swaps `frame.rgba` with its private
+/// `present_rgba` under the same lock before copying into `Screen::pixels`
+/// outside the lock.
 #[derive(Debug)]
 struct SharedFrame {
     rgba: Vec<u8>,
@@ -546,7 +566,8 @@ struct Shared {
     live: Mutex<LiveInput>,
     frame: Mutex<SharedFrame>,
     sound_feed: Mutex<Option<SoundFeed>>,
-    card_dirty: Mutex<[bool; 2]>,
+    sound_feed_dirty: AtomicBool,
+    card_dirty: AtomicBool,
     waker: Waker,
 }
 
@@ -580,6 +601,9 @@ pub struct Ps2Console {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     last_size: (u32, u32),
+    /// Host-owned RGBA8888 staging buffer swapped with `SharedFrame::rgba`
+    /// under lock so copying into `Screen::pixels` never blocks the worker.
+    present_rgba: Vec<u8>,
     /// Pre-allocated host-side memory card snapshots returned by [`Console::card`].
     card_snapshots: [Option<Vec<u8>>; 2],
 }
@@ -704,7 +728,8 @@ impl Ps2Console {
                 ready: false,
             }),
             sound_feed: Mutex::new(None),
-            card_dirty: Mutex::new([false; 2]),
+            sound_feed_dirty: AtomicBool::new(false),
+            card_dirty: AtomicBool::new(false),
             waker: start.waker(),
         });
 
@@ -721,6 +746,7 @@ impl Ps2Console {
             shared,
             worker: Some(worker),
             last_size: (u32::from(DEFAULT_WIDTH), u32::from(default_h)),
+            present_rgba: vec![0u8; MAX_FRAME_BYTES],
             card_snapshots,
         }))
     }
@@ -728,13 +754,10 @@ impl Ps2Console {
     /// Copies the live memory card bytes out of `machine.sio2` into the
     /// pre-allocated host snapshots without reallocating.
     fn sync_cards_from_machine(&mut self) {
-        {
-            let mut dirty = self.shared.card_dirty.lock().unwrap_or_else(PoisonError::into_inner);
-            *dirty = [false; 2];
-        }
-
         let snapshots = &mut self.card_snapshots;
+        let card_dirty = &self.shared.card_dirty;
         with_machine(&self.shared, |machine| {
+            card_dirty.store(false, Ordering::Release);
             for (snap, src) in snapshots.iter_mut().zip(machine.sio2.memcard_data.iter()) {
                 if let Some(snap) = snap.as_mut()
                     && src.len() == snap.len()
@@ -748,11 +771,7 @@ impl Ps2Console {
     /// Refreshes host-side memory card snapshots only when the worker flagged
     /// SIO2 memory card activity.
     fn sync_cards_if_dirty(&mut self) {
-        let any_dirty = {
-            let dirty = self.shared.card_dirty.lock().unwrap_or_else(PoisonError::into_inner);
-            dirty[0] || dirty[1]
-        };
-        if any_dirty {
+        if self.shared.card_dirty.load(Ordering::Acquire) {
             self.sync_cards_from_machine();
         }
     }
@@ -778,10 +797,32 @@ impl Drop for Ps2Console {
     }
 }
 
+/// Advances `next_deadline` by one `frame_duration` and returns the remaining
+/// sleep time when ahead of `now`. Overruns larger than `frame_duration / 4`
+/// reset `next_deadline = now` so a slow frame never triggers multi-frame
+/// zero-sleep bursts that overwrite unpresented frames.
+fn advance_frame_deadline(
+    next_deadline: &mut Instant,
+    now: Instant,
+    frame_duration: Duration,
+) -> Option<Duration> {
+    *next_deadline += frame_duration;
+    if let Some(remaining) = next_deadline.checked_duration_since(now) {
+        Some(remaining)
+    } else {
+        if now.saturating_duration_since(*next_deadline) > frame_duration / MAX_PACE_DEBT_DIVISOR {
+            *next_deadline = now;
+        }
+        None
+    }
+}
+
 /// Background live-core execution loop for [`Ps2Console`].
 fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
     let mut local_rgba = vec![0u8; MAX_FRAME_BYTES];
     let mut pcm = [0i16; ps2_spu2::SAMPLE_RING_CAPACITY];
+    let mut cached_feed: Option<SoundFeed> = None;
+    let mut prev_motors = [[0.0f32; 2]; 2];
     let mut next_deadline = Instant::now();
 
     loop {
@@ -840,76 +881,84 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration) {
             } else {
                 [[0.0, 0.0]; 2]
             };
-            {
+            if motors != prev_motors {
+                prev_motors = motors;
                 let mut live = shared.live.lock().unwrap_or_else(PoisonError::into_inner);
                 live.motors = motors;
             }
 
             let (w, h, len) = readout_display(&mut machine, &mut local_rgba);
 
+            // Refresh cached SoundFeed only when the host installs or replaces it.
+            if shared.sound_feed_dirty.swap(false, Ordering::AcqRel) {
+                cached_feed =
+                    shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            }
             // Drain SPU2 stereo PCM into the attached SoundFeed (or discard if no device).
-            let feed = shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).clone();
             loop {
                 let n = machine.drain_sound(&mut pcm);
                 if n == 0 {
                     break;
                 }
-                if let Some(ref feed) = feed {
+                if let Some(ref feed) = cached_feed {
                     feed.push(&pcm[..n]);
                 }
             }
 
-            let touched = [
-                machine.sio2.memcards[0].connected
-                    && machine.sio2.memcard_write_gen[0] != mc_before[0],
-                machine.sio2.memcards[1].connected
-                    && machine.sio2.memcard_write_gen[1] != mc_before[1],
-            ];
+            let touched = (machine.sio2.memcards[0].connected
+                && machine.sio2.memcard_write_gen[0] != mc_before[0])
+                || (machine.sio2.memcards[1].connected
+                    && machine.sio2.memcard_write_gen[1] != mc_before[1]);
 
             (w, h, len, touched)
         };
 
-        if cards_touched[0] || cards_touched[1] {
-            let mut dirty = shared.card_dirty.lock().unwrap_or_else(PoisonError::into_inner);
-            dirty[0] |= cards_touched[0];
-            dirty[1] |= cards_touched[1];
+        if cards_touched {
+            shared.card_dirty.store(true, Ordering::Release);
         }
 
-        {
+        if byte_len > 0 {
             let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-            if byte_len > 0 {
-                std::mem::swap(&mut frame.rgba, &mut local_rgba);
-                frame.width = width;
-                frame.height = height;
-                frame.ready = true;
-            }
+            std::mem::swap(&mut frame.rgba, &mut local_rgba);
+            frame.width = width;
+            frame.height = height;
+            frame.ready = true;
         }
 
         {
             let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
             gate.worker_in_frame = false;
-            shared.cvar.notify_all();
+            if gate.host_wants_machine || !gate.running || gate.shutdown {
+                shared.cvar.notify_all();
+            }
         }
 
         // Wake the host only when a rendered frame was actually published
         // (pipelined Vulkan returns `byte_len == 0` on the initial priming
         // frame, which immediately proceeds to frame 1 without sleeping).
         if byte_len == 0 {
+            next_deadline = Instant::now();
             continue;
         }
         shared.waker.wake();
 
-        // Pace to exact console frame rate with a deadline accumulator (reset if > 2 frames behind),
-        // waking early on pause/save/shutdown.
+        // Pace to exact console frame rate with a bounded deadline accumulator,
+        // looping on spurious condvar wakeups and waking immediately on
+        // pause, save/load, or shutdown.
         let now = Instant::now();
-        next_deadline += frame_duration;
-        if let Some(remaining) = next_deadline.checked_duration_since(now) {
-            let gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
-            if gate.running && !gate.shutdown && !gate.host_wants_machine {
-                let _ = shared.cvar.wait_timeout(gate, remaining);
+        if advance_frame_deadline(&mut next_deadline, now, frame_duration).is_some() {
+            let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            while let Some(remaining) = next_deadline.checked_duration_since(Instant::now()) {
+                if !gate.running || gate.shutdown || gate.host_wants_machine {
+                    next_deadline = Instant::now();
+                    break;
+                }
+                let (g, _) = shared
+                    .cvar
+                    .wait_timeout(gate, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                gate = g;
             }
-        } else if now.saturating_duration_since(next_deadline) > frame_duration * 2 {
-            next_deadline = now;
         }
     }
 }
@@ -959,6 +1008,7 @@ impl Console for Ps2Console {
     fn sound_feed(&mut self, feed: SoundFeed) {
         let mut slot = self.shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner);
         *slot = Some(feed);
+        self.shared.sound_feed_dirty.store(true, Ordering::Release);
     }
 
     fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
@@ -1013,7 +1063,7 @@ impl Console for Ps2Console {
             let boot = boot_machine(machine, boot_elf.as_deref(), is_disc);
             if boot.is_ok() {
                 let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                let (w, h, len) = readout_display(machine, &mut frame.rgba);
+                let (w, h, len) = readout_display_immediate(machine, &mut frame.rgba);
                 if len > 0 {
                     frame.width = w;
                     frame.height = h;
@@ -1037,20 +1087,21 @@ impl Console for Ps2Console {
             if !frame.ready {
                 None
             } else {
-                let (w, h) = (frame.width, frame.height);
-                let needed = w as usize * h as usize * 4;
-                if frame.rgba.len() >= needed {
-                    let dst = screen.pixels(w, h);
-                    if dst.len() == needed {
-                        dst.copy_from_slice(&frame.rgba[..needed]);
-                    }
-                }
+                let size = (frame.width, frame.height);
+                std::mem::swap(&mut frame.rgba, &mut self.present_rgba);
                 frame.ready = false;
-                Some((w, h))
+                Some(size)
             }
         };
-        if let Some(size) = shown {
-            self.last_size = size;
+        if let Some((w, h)) = shown {
+            let needed = w as usize * h as usize * 4;
+            if self.present_rgba.len() >= needed {
+                let dst = screen.pixels(w, h);
+                if dst.len() == needed {
+                    dst.copy_from_slice(&self.present_rgba[..needed]);
+                }
+            }
+            self.last_size = (w, h);
         }
         self.sync_cards_if_dirty();
         Ok(())
@@ -1111,7 +1162,7 @@ impl Console for Ps2Console {
         let result = with_machine(&self.shared, |machine| {
             machine.load_all(state)?;
             let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-            let (w, h, len) = readout_display(machine, &mut frame.rgba);
+            let (w, h, len) = readout_display_immediate(machine, &mut frame.rgba);
             if len > 0 {
                 frame.width = w;
                 frame.height = h;
@@ -1499,5 +1550,37 @@ mod tests {
         boot_machine(&mut machine, None, true).expect("disc without elf resets to bios");
         assert_eq!(machine.pc(), 0xBFC0_0000);
         assert_eq!(machine.now, 0);
+    }
+
+    #[test]
+    fn advance_frame_deadline_paces_steadily_and_clamps_hitches() {
+        let frame = Duration::from_micros(16_683);
+        let t0 = Instant::now();
+
+        // Fast frame (10 ms): returns remaining sleep time (~6.683 ms).
+        let mut deadline = t0;
+        let rem = advance_frame_deadline(&mut deadline, t0 + Duration::from_millis(10), frame);
+        assert_eq!(rem, Some(Duration::from_micros(6_683)));
+        assert_eq!(deadline, t0 + frame);
+
+        // Small overrun (2 ms <= frame/4): carries debt so the next fast frame
+        // re-locks onto the exact 59.94 Hz grid for audio sync.
+        let mut deadline = t0;
+        let t1 = t0 + frame + Duration::from_millis(2);
+        assert_eq!(advance_frame_deadline(&mut deadline, t1, frame), None);
+        assert_eq!(deadline, t0 + frame);
+        let t2 = t1 + Duration::from_millis(12);
+        let rem2 = advance_frame_deadline(&mut deadline, t2, frame);
+        assert_eq!(rem2, Some(frame - Duration::from_millis(14)));
+
+        // Large hitch (25 ms overrun > frame/4): resets deadline to `now` so
+        // the following light frame sleeps cleanly instead of bursting.
+        let mut deadline = t0;
+        let hitch_now = t0 + frame + Duration::from_millis(25);
+        assert_eq!(advance_frame_deadline(&mut deadline, hitch_now, frame), None);
+        assert_eq!(deadline, hitch_now);
+        let next_now = hitch_now + Duration::from_millis(10);
+        let rem_after_hitch = advance_frame_deadline(&mut deadline, next_now, frame);
+        assert_eq!(rem_after_hitch, Some(frame - Duration::from_millis(10)));
     }
 }
