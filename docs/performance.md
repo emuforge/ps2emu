@@ -1,8 +1,8 @@
 # Performance
 
-This page records verified, bit-exact interpreter, scheduler, and software rasterizer optimizations
-in `ps2emu` and their measured impact on `ps2emu-dev run`. Every change is verified to keep
-per-frame state and savestate reload (`ps2emu-dev reload`) bit-identical.
+This page records verified, bit-exact interpreter, scheduler, x86_64 JIT, pipeline, and GS/Vulkan
+optimizations in `ps2emu` and their measured impact on `ps2emu-dev run`. Every change is verified
+to keep per-frame state and savestate reload (`ps2emu-dev reload`) bit-identical.
 
 ## Measurement setup
 
@@ -224,9 +224,101 @@ perf stat -e cycles:u,instructions:u,cache-misses:u,branch-misses:u \
   playthroughs, window/swapchain presentation pacing, audio backend latency, software rasterizer
   speed, or performance on other CPUs, GPUs, or operating systems.
 
+### Multi-scene JIT, VIF/GIF streaming, and Vulkan 2-pass ATE rounds (`84c8af5` through `b98eb3c`)
+
+Five further verified optimization rounds targeted heavier multi-microprogram, 2-pass alpha-test
+(`ATE`), unaligned-EE-memory, and PATH2/5-register 3D scenes while also incorporating cycle-exact
+VU MAC/Status flag tracking (`6da32dd`) and exact VU cycle-limit enforcement (`06343c3`):
+
+17. **Direct `jmp rel32` linking, VU1 VF cache, branchless `bulk_unpack_direct`, and inline VIF/GIF
+    (`84c8af5`, `c5ee31e`; `ps2-ee-jit`, `ps2-vu-jit`, `ps2-vif`, `ps2-gif`, `ps2-bus`,
+    `ps2-core`):**
+    - Added direct `jmp rel32` block linking in `ps2-ee-jit` and `ps2-vu-jit`, VU1 `VuVfCache`
+      register caching, `EXIT_XGKICK` fast re-entry, and fast VU0 COP2 dispatch.
+    - Unified masked and unmasked 128-bit `bulk_unpack_direct` with a cold `MODE != 0` split
+      (shrinking code size from `27.7 KB` to `22.4 KB`), inlined VIF wait/command paths, replaced
+      linear DMAC runnable scans with bit-scans, batched GIF `REGLIST`/`IMAGE`/PATH1/PATH3, and
+      added idle IOP/VU1 skips.
+    - Preserves identical output because every linked block validates target state on entry and
+      cold `MODE != 0` / masked unpack paths are differentially tested against stepped `catch_up`.
+18. **Cycle-exact VU JIT, 64-slot multi-program VU cache, and inline VU1 EFU (`6da32dd`,
+    `06343c3`, `a6c0368`; `ps2-vu-jit`, `ps2-vu`):**
+    - Implemented 4-cycle FMAC `MAC`/`Status` flag tracking with CFG dead-MAC elision, inline
+      `FMAND`/`FMEQ`/`FMOR`, and exact `vu.at <= to` budget enforcement via lazily compiled
+      `short_dispatch` tail blocks.
+    - Replaced single-program VU JIT invalidation with a content-hashed 64-slot multi-program cache
+      (`MAX_CACHED_PROGRAMS = 64`, 8 MiB `CodeMemory`), eliminating MPG flush churn (`4,203 -> 0`
+      flushes in multi-microprogram 3D scenes; `2,541`/`292 -> 0` in secondary scenes), and inlined
+      VU1 `EFU`/`MFP`/`WAITP` (`-94.9%` to `-98.9%` VU1 interpreter fallback cycles).
+    - Preserves identical output because program cache entries are keyed by exact code content hash
+      and `short_dispatch` enforces the exact cycle budget of the stepped interpreter.
+19. **2-pass `ATE` draw-run coalescing, render-pass bind dedup, zero-copy Unix `Screen::share`, and
+    triple-buffered frame pacing (`f329a49`, `28173f5`, `b709012`; `ps2-gs`, `ps2-gs-vk`,
+    `apps/ps2emu`):**
+    - Coalesced contiguous 2-pass alpha-test (`ATE` `AFAIL = 1/2/3`) draw runs in `ps2-gs-vk` by
+      attaching an optional `pass2_key` to `DrawRun` and reusing the exact pass-1 vertex and
+      `DrawMeta` slice through a 1-bit `invert_ate` push constant in `raster.frag`, re-enabled
+      `on_draw_tri_fast` for 2-pass `ATE` triangle strips, and deduplicated pipeline, scissor,
+      blend-constant, and push-constant binds via `RenderPassState`.
+    - On isolated `c36f1f8` A/B runs (60 frames, `--gpu vulkan`), this cut mid-frame Vulkan flushes
+      from `6 -> 1` and `5 -> 1`, speeding up a 2-pass-heavy 3D urban scene (Grand Theft Auto III,
+      `SLUS_200.62`) by **2.38x** at 1x (`53.0 -> 22.3 ms/frame`) and **2.35x** at 2x
+      (`53.0 -> 22.6 ms/frame`), a 2-pass-heavy 3D deck scene (Metal Gear Solid 2) by **1.71x** at
+      1x (`56.1 -> 32.9 ms/frame`) and **1.78x** at 2x (`57.2 -> 32.1 ms/frame`), and Soulcalibur
+      II at 4x by **1.11x** (`21.0 -> 19.0 ms/frame`) with bit-identical pixels.
+    - Added zero-copy Unix `VK_KHR_external_memory_fd` + `VK_KHR_external_semaphore_fd`
+      `Screen::share` presentation (`SharedRing`) with CPU fallback, plus triple-buffered
+      `SharedFrame` swap and bounded `frame_duration / 4` catch-up debt in `apps/ps2emu`.
+20. **Direct VIF `MpgData`/`DIRECT`/`UNPACK` streaming and GIF PATH2/5-reg fast paths (`bb96933`;
+    `ps2-vif`, `ps2-gif`, `ps2-bus`, `ps2-core`):**
+    - Added `Gif::feed_path2_words`, shared PATH1/PATH3 `feed_path_bytes_inner` with a 5-register
+      NOP-padded (`0x41F2F`/`0x51F2F`) packed-vertex fast loop, monomorphized `VifDirectSink` /
+      `catch_up_direct_streaming` (direct 4-word `MpgData` writes to `vu_code`, contiguous
+      `DIRECT`/`DIRECTHL` FIFO slice streaming, and inline `Idle -> Unpack` chaining), `Vif1`
+      `max_batch = 256`, and active-mask `refresh_dma_runnable_cache_for_mask`.
+    - Cut retired instructions by **-12.8%** on the Metal Gear Solid 2 60-frame scene
+      (`32.12 -> 29.80 ms/frame`) and **-7.7%** on the Grand Theft Auto III 60-frame scene
+      (`21.83 -> 19.39 ms/frame`) with bit-identical EE RAM hashes.
+21. **EE inline unaligned loads/stores, O(1) `efu_mul`/`FmacPipe` drain, and x86_64 memory-operand
+    emitters (`d7ccdc7`, `b98eb3c`; `ps2-ee-jit`, `ps2-vu-jit`, `ps2-vu`):**
+    - Inlined EE unaligned loads/stores (`LWL`/`LWR`/`LDL`/`LDR`/`SWL`/`SWR`/`SDL`/`SDR`, cutting
+      EE interpreter fallback cycles by **-98.7%** on Grand Theft Auto III and dropping 60-frame
+      average from `24.27` to `15.54 ms/frame`), inlined idle-VU0 `CFC2`/`CTC2`, and routed
+      `fdiv_near_limit_exits` directly into `short_dispatch`.
+    - Replaced the 13-iteration radix-4 Booth loop in `ps2-vu` `efu_mul` with O(1) closed-form
+      64-bit arithmetic, added O(1) `FmacPipe::advance_by` drain, hoisted slice-invariant
+      `EeJit::run_slice` setup, and added x86_64 memory-operand ALU/compare emitters plus zero-cycle
+      `rt == 0` stores in `ps2-ee-jit`.
+    - Preserves identical output: exhaustive low-4-bit + 4,096-pair PRNG tests verify `efu_mul`,
+      step-for-step unit tests verify `FmacPipe::advance_by`, and differential JIT tests verify all
+      memory-operand emitters, unaligned accesses, and linking branches (`BGEZAL $31`).
+
+### Measured multi-scene Vulkan results (`b98eb3c`)
+
+Measured on `2026-12-23` on Linux `x86_64` (AMD Ryzen 9 5950X, Intel Arc A750 Vulkan, `--gpu
+vulkan`, `cargo build --release -p ps2emu-dev`) comparing clean `51e7e6f` against `b98eb3c`:
+
+| Scene (`--gpu vulkan`) | `51e7e6f` avg | `b98eb3c` avg (fps) | Retired instructions | CPU cycles | EE RAM hash (identical) |
+|---|---:|---:|---:|---:|---|
+| Soulcalibur II (`SLUS_206.43`, 180f battle) | `16.69 ms` | **`16.40 ms` (`61.0`)** | `40.98B -> 40.34B` (`-1.56%`) | `15.37B -> 15.19B` (`-1.13%`) | `9eab8a578035a55a` |
+| Grand Theft Auto III (`SLUS_200.62`, 60f 3D scene) | `15.40 ms` | **`15.36 ms` (`65.1`)** | `14.01B -> 13.89B` (`-0.83%`) | not reported (`2.150B -> 2.147B` branches) | `b9ae2c84dae77cde` |
+| Metal Gear Solid 2 (60f 3D deck scene) | `26.41 ms` | **`25.77 ms` (`38.8`)** | `22.65B -> 22.41B` (`-1.06%`) | `8.51B -> 8.42B` (`-1.00%`) | `250a4422d68408a7` |
+| Resident Evil 4 (120f 3D scene) | `8.33 ms` | **`7.81 ms` (`128.1`)** | `14.85B -> 14.51B` (`-2.28%`) | `5.70B -> 5.57B` (`-2.27%`) | `4f498c0326da278a` |
+
+- Note on the Soulcalibur II hash change between `57baf65` (`41edacbaddb9ee91`, `14.94 ms/frame`)
+  and `b98eb3c` (`9eab8a578035a55a`, `16.40 ms/frame`): commits `6da32dd`, `06343c3`, `36e9f05`,
+  and `e941aee` landed between those builds to enforce exact 4-cycle VU FMAC `MAC`/`Status`
+  tracking, exact VU cycle-limit termination, hardware-preemptive IOP R3000A IRQs, and full
+  48-voice SPU2 ADPCM/ADSR hardware mixing. Every optimization commit after those accuracy fixes
+  verified bit-identical RAM hashes across all four scenes.
+- **What these numbers do not show:** These measurements cover short savestate captures on one
+  Linux desktop CPU/GPU using headless `--gpu vulkan`. They do not measure full-game playthroughs,
+  swapchain presentation pacing across displays, audio backend latency, software rasterizer speed,
+  or performance on other CPUs, GPUs, or operating systems.
+
 ## Next performance milestones
 
-- Further EE COP2 bridge (`BusView::exec_cop2` / `jit_cop2_helper`) and VU1 register allocation
-  improvements for heavier 3D titles.
+- Further EE/VU hot-block register allocation, COP2 bridge overhead reduction, and Vulkan
+  draw-submission / VRAM-upload optimization for heavy multi-pass 3D scenes at `2x` to `4x` scale.
 - Optional SIMD or scanline batching in `ps2-gs` for full-screen sprite fills and PCRTC display
   readout while preserving exact 1x software rasterizer output.

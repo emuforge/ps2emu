@@ -18,17 +18,17 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 | A game from its file on the command line, and the base's options | done |
 | The menu overlay, from forge: pause, savestates, controls, settings, reset and quit | done |
 | Window and fullscreen, aspect ratio (4:3 and 16:9 as the game sets the output), integer scaling, VSync, frame rate on screen, screenshots | done |
-| Sound and volume | done (SPU2 AutoDMA and volume wired; per-voice synthesis planned) |
+| Sound and volume | done (48-voice SPU2 BRR ADPCM, ADSR, 4.12 fixed-point pitch interpolation, hardware mixing/sweeps, and AutoDMA wired; reverb planned) |
 | Gamepads on every port, plugged in at any time, and the keyboard | done |
 | Standard button mapping, with every control able to be mapped again | done |
 | The console's own saves: memory cards | done (`cards/port1.sav` and `cards/port2.sav`, preserved across savestates) |
 | Ten savestate slots for each game, with pictures, and starting from a state | done |
 | Settings kept between runs, and changed while a game runs where the console allows it | done |
 | Rewind and fast forward | not for this console: a live core has no replay standard |
-| Render scale, antialiasing (FXAA) and anisotropic filtering (the console draws in 3D) | planned, after the exact 1x software renderer |
-| Rumble, with a setting to turn it off | done (the DualShock 2's two motors; pauses while menu is open) |
-| The drive's own speed, or fast loading | done (setting wired in `ps2emu`; CDVD fast-timing override planned) |
-| A choice of ways to run the CPUs, and `--cpu` (interpreter, then recompilers for the EE and VUs) | done for `Interpreter`; EE and VU recompilers planned |
+| Render scale, antialiasing (FXAA) and anisotropic filtering (the console draws in 3D) | done (Vulkan 1.1 hardware renderer with `1x` to `8x` internal resolution, FXAA, up to `16x` anisotropic filtering, texture filtering override, `Bob`/`Blend`/`Weave` deinterlacing, and zero-copy Unix `Screen::share` presentation, alongside the exact 1x software renderer) |
+| Rumble, with a setting to turn it off | done (the DualShock 2's two motors including bit-0 small-motor activation; pauses while menu is open) |
+| The drive's own speed, or fast loading | done (`Console` and `Fast` modes wired end-to-end to `Cdvd::fast_disc`) |
+| A choice of ways to run the CPUs, and `--cpu` (interpreter, then recompilers for the EE and VUs) | done (`Automatic`, `x86_64` JIT recompilers for EE, VU0/VU1, and IOP on `forge-jit-memory`, and `Interpreter`) |
 | Asking the host for its performance profile | planned |
 | A widescreen setting of the console's own | not for this console: the console has none; games that offer 16:9 set it themselves |
 
@@ -40,17 +40,17 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 | ELF programs, started without a disc | done |
 | Each region (NTSC-J, NTSC-U/C, PAL), and 50 Hz and 60 Hz output | done |
 | The Emotion Engine (R5900 with its FPU), VU0 and VU1, the VIFs, the GIF, the DMAC, the IPU, timers and interrupts | done (including IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding) |
-| The Graphics Synthesizer and its CRT controller (interlaced and progressive output) | done (exact 1x software renderer; intra-page swizzle planned) |
-| The I/O processor, its DMA, timers and interrupts, and the SIF between the two processors | done |
-| The SPU2 (two sound cores) | planned (register map, 2 MB RAM, normal DMA and AutoDMA done; per-voice ADPCM/ADSR/reverb planned) |
-| The CDVD drive: CD and DVD, single and dual layer | done |
-| DualShock 2, with its analog sticks, pressure-sensitive buttons and two motors, on both ports | done |
-| Memory cards (8 MB, the console's own size), one in each slot | done |
+| The Graphics Synthesizer and its CRT controller (interlaced and progressive output) | done (exact 1x software renderer with CSM1 CLUT swizzle and Vulkan 1.1 hardware renderer up to `8x` with direct upscaled RT sampling and monotonic upscaled deinterlacing; intra-page VRAM swizzle planned) |
+| The I/O processor, its DMA, timers and interrupts, and the SIF between the two processors | done (including `CHCR.30` `SIF1` chain mode and 4-word quadword `SIF0`/`SIF1` alignment) |
+| The SPU2 (two sound cores) | done except reverb (48-voice BRR ADPCM, ADSR, 4.12 fixed-point pitch interpolation, hardware mixing/sweeps, register map, 2 MB RAM, normal DMA, and AutoDMA done; reverb planned) |
+| The CDVD drive: CD and DVD, single and dual layer | done (including `ForbidDVD` scoped to `DVDV` and `fast_disc` override) |
+| DualShock 2, with its analog sticks, pressure-sensitive buttons and two motors, on both ports | done (including mode/pressure reporting and bit-0 small-motor rumble) |
+| Memory cards (8 MB, the console's own size), one in each slot | done (including PS1 memory card probe no-ack `0xFF`) |
 | Multitap, for up to eight controllers | planned (scaffold in `ps2-sio2`; subcommands not known) |
 | GunCon 2 light gun, best effort | to be decided |
 | USB devices (wheels, keyboard, and others that games use) | to be decided |
 | The network adapter and hard disk (DEV9) | to be decided |
-| Our own BIOS, `ps2-bios`: the EE kernel, the I/O processor's kernel and the `rom0:` modules | done (Stage 3 complete: EE syscalls including `LoadExecPS2`/`ExecPS2` and standalone `rom0:OSDSYS`, full 6-table `THREADMAN`, `SYSCLIB`, streaming `STDIO`, `VBLANK`, `UDNL`/`IOPRP` reboot, ISO 9660 + UDF `CDVDMAN`, threaded `LOADFILE`/`SIFCMD`, and on-demand `rom0:` modules; remaining commercial-disc RPC subfunctions grown from boundary runs) |
+| Our own BIOS, `ps2-bios`: the EE kernel, the I/O processor's kernel and the `rom0:` modules | done (Stage 3 complete: EE syscalls including `LoadExecPS2`/`ExecPS2`, `SetupThread` stack reservation, `ReferThreadStatus`/`ReferSemaStatus`, and standalone `rom0:OSDSYS`; hardware-preemptive IOP R3000A IRQs with `TIMEMANI` overflow and `STATE_INTR_DEPTH`/`IEc` nesting guards; full 6-table `THREADMAN` with Timer-5 36.864 MHz `GetSystemTime`; `SYSCLIB`, streaming `STDIO`, `VBLANK`, `UDNL`/`IOPRP` reboot, ISO 9660 + UDF `CDVDMAN`, `CDVDFSV` including `sceCdReadIOPm`, threaded `LOADFILE`/`SIFCMD`, `SDRDRV` 18-command forwarding to `LIBSD`, and on-demand `rom0:` modules; remaining commercial-disc RPC subfunctions grown from boundary runs) |
 
 ## Extras
 
