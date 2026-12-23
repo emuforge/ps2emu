@@ -496,8 +496,9 @@ tests passing on both devices:
 ### Cost of the FMAC's own sums in the VU recompiler
 
 An SSE2 sum keeps bits that the VU's aligner drops, and has no numbers with exponent `0xFF`
-([Floating-point format](hw/vu.md#floating-point-format)). `emit_ps2_addsub_avx2` drops those bits with a mask
-from the distance of the two exponents, in 19 instructions with the test for large operands. Operands with
+([Floating-point format](hw/vu.md#floating-point-format)). `emit_ps2_addsub_avx2` sorts the
+operands by exponent and masks the smaller one by the distance of the exponents, in 16 instructions with the
+test for large operands (17 for a difference). Operands with
 exponent 254 or 255 go to `emit_scaled_add` and `emit_scaled_mul`, which compute with smaller exponents. Without
 AVX2 the recompiler truncates with two more sums and calls `ps2_vu::float`, which is slower.
 
@@ -508,6 +509,11 @@ User-mode cost of all threads for a field, 150 fields from a savestate in play, 
 |---|---:|---:|
 | Soulcalibur II (`SLUS_206.43`) fight | `191.1M -> 199.7M` | `72.2M -> 77.8M` |
 | Tony Hawk's Pro Skater 3 | `127.0M -> 130.4M` | `42.8M -> 45.1M` |
+
+That is with a mask for both operands. Masking only the smaller one, computing results in the register that keeps
+them, and keeping up to six VF registers in SSE registers takes 6.6M and 5.1M instructions a field off again
+(`200.0M -> 193.4M` and `121.8M -> 116.7M`, against the build before those three changes). The cycles were not
+measured on an idle computer.
 
 ## Next performance milestones
 
