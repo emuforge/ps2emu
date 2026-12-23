@@ -2553,6 +2553,34 @@ impl BusView<'_> {
         }
     }
 
+    /// Runs VU0 until an `M` bit lets a waiting `QMTC2.I` or `CTC2.I` go on, or its program
+    /// ends, and at most to `limit`. Returns the cycle in which `word` goes on.
+    fn advance_vu0_to_release(&mut self, word: u32, limit: Cycle) -> Cycle {
+        self.vus.vu0.signals.vif_itop = self.vifs.vif0.itop as u16;
+        self.vus.vu0.vu1_running = self.vus.vu1.running;
+        let vu0 = &mut self.vus.vu0;
+        if (word >> 21) & 0x1F == 5
+            && let Some(jit) = self.vu0_jit.as_deref_mut()
+            && let Some(at) = jit.run_to_end_with_release(vu0, (word >> 11) as u8 & 0x1F, limit)
+        {
+            *self.vu0_micro_active = false;
+            return at;
+        }
+        while vu0.running && !vu0.interlock_released && vu0.at < limit {
+            if let Some(jit) = self.vu0_jit.as_deref_mut() {
+                // Compiled code does not stop at the bit, so it runs no further than that.
+                let to = limit.min(vu0.at + vu0.least_cycles_to_release());
+                jit.catch_up_until_cop2_ready_ex(vu0, to, false);
+            } else {
+                vu0.step_one_cycle();
+            }
+        }
+        if !vu0.running {
+            *self.vu0_micro_active = false;
+        }
+        vu0.at
+    }
+
     /// Catches up VU1 to `now` on access to VU1 memory or VIF1 registers.
     fn catch_up_vu1_on_access(&mut self, now: Cycle) {
         if now > self.vus.vu1.at {
@@ -3252,7 +3280,13 @@ impl EeBus for BusView<'_> {
         let mut cur_now = now;
         let mut outcome = self.exec_cop2(word, rt_value, cur_now);
         if matches!(outcome, Cop2Outcome::Stalled) && limit > cur_now {
-            let next_now = self.cop2_stall_advance(cur_now, limit);
+            // `QMTC2.I` and `CTC2.I`
+            let until_released = matches!((word >> 21) & 0x1F, 5 | 6) && (word & 1) != 0;
+            let next_now = if until_released {
+                self.advance_vu0_to_release(word, limit).max(cur_now)
+            } else {
+                self.cop2_stall_advance(cur_now, limit)
+            };
             if next_now > cur_now {
                 cur_now = next_now;
                 if cur_now < limit {
@@ -6990,6 +7024,106 @@ mod tests {
                 };
                 assert_eq!(run(true), run(false), "{late} cycles later, dividing: {divides}");
             }
+        }
+    }
+
+    /// ps2tek, "Upper Instructions": the `M` bit ends the wait of one `QMTC2.I` or `CTC2.I`.
+    /// Those that find no bit wait for the program's end.
+    #[test]
+    fn an_m_bit_ends_the_wait_of_one_transfer_to_vu0() {
+        use ps2_types::bus::EeBus;
+
+        const NOP: (u32, u32) = (0x0000_02FF, 0x8000_033C);
+        // vf2 = vf1 + vf1, and the same into vf3 from vf2, which waits 3 cycles.
+        let add = |fd: u32, fs: u32| (0xF << 21 | fs << 16 | fs << 11 | fd << 6 | 0x28, NOP.1);
+        let looped = [
+            (NOP.0, 0x40 << 25 | 1 << 16 | 1 << 11 | 0x1F << 6 | 0x32), // IADDI vi1, vi1, -1
+            NOP,
+            (NOP.0, 0x29 << 25 | 1 << 11 | 0x7FD), // IBNE vi1, vi0, -3
+            NOP,
+        ];
+        let qmtc2_i = |vf: u32| 0x48A0_0001 | vf << 11;
+        for compiled in [false, true] {
+            // The pairs before the one with the bit, and the cycles that they take.
+            for (before, cycles) in [
+                (vec![], 0),
+                (vec![NOP; 9], 9),
+                (vec![add(2, 1), add(3, 2)], 5),
+                (looped.to_vec(), 12),
+            ] {
+                let mut m = Machine::new(PowerOn::default(), false);
+                m.vus.vu0.vi[1] = 3;
+                let mut pairs = before.clone();
+                pairs.push((NOP.0 | 1 << 29, NOP.1));
+                pairs.extend([NOP; 20]);
+                pairs.extend([(NOP.0 | 1 << 30, NOP.1), NOP]);
+                for (i, &(upper, lower)) in pairs.iter().enumerate() {
+                    m.vus.vu0.write_micro_pair(i, upper, lower);
+                }
+                m.vus.vu0.at = 100;
+                m.vus.vu0.start_micro(0);
+                m.vu0_micro_active = true;
+                let mut jit = ps2_vu_jit::VuJit::new(ps2_vu::Unit::Vu0).unwrap();
+                let (_, mut view) = m.split_ee();
+                view.vu0_jit = compiled.then_some(&mut jit);
+                let (done, at) = view.exec_cop2_with_limit(qmtc2_i(9), [7; 4], 100, 10_000);
+                assert_eq!((done, at), (Cop2Outcome::Completed, 101 + cycles), "{compiled}");
+                let (done, at) = view.exec_cop2_with_limit(qmtc2_i(10), [8; 4], at, 10_000);
+                assert_eq!((done, at), (Cop2Outcome::Completed, 123 + cycles), "{compiled}");
+                assert_eq!(jit.stats().entries > 0, compiled);
+                assert_eq!((m.vus.vu0.vf[9], m.vus.vu0.vf[10]), ([7; 4], [8; 4]));
+            }
+        }
+    }
+
+    /// The bit in the program's last pair but one: the delay slot is still to come when the
+    /// transfer goes on, and reads the register before or after it as on the console.
+    #[test]
+    fn an_m_bit_with_the_e_bit_lets_the_delay_slot_see_the_transfer() {
+        use ps2_types::bus::EeBus;
+
+        const NOP: (u32, u32) = (0x0000_02FF, 0x8000_033C);
+        // vf5 = vf + vf
+        let add = |vf: u32| (0xF << 21 | vf << 16 | vf << 11 | 5 << 6 | 0x28, NOP.1);
+        let two = 2.0f32.to_bits();
+        for (delay, stalls, steps) in [(add(1), false, 0), (add(9), false, 2), (add(1), true, 2)] {
+            let run = |compiled: bool| {
+                let mut m = Machine::new(PowerOn::default(), false);
+                m.vus.vu0.vf[1] = [1.0f32.to_bits(); 4];
+                m.vus.vu0.vf[9] = [3.0f32.to_bits(); 4];
+                // MOVE vf1, vf1 just before the delay slot makes it wait.
+                let last = if stalls { 0x81E1_0B3C } else { NOP.1 };
+                for (i, (upper, lower)) in
+                    [NOP, NOP, NOP, (NOP.0 | 3 << 29, last), delay].into_iter().enumerate()
+                {
+                    m.vus.vu0.write_micro_pair(i, upper, lower);
+                }
+                let mut jit = ps2_vu_jit::VuJit::new(ps2_vu::Unit::Vu0).unwrap();
+                let (_, mut view) = m.split_ee();
+                view.vu0_jit = compiled.then_some(&mut jit);
+                let mut seen = Vec::new();
+                let mut steps = 0;
+                // The second time the block is compiled already.
+                for start in [100, 200] {
+                    view.vus.vu0.at = start;
+                    view.vus.vu0.start_micro(0);
+                    *view.vu0_micro_active = true;
+                    let before = view.vu0_jit.as_ref().map_or(0, |j| j.stats().interp_cycles);
+                    // QMTC2.I vf9, and QMFC2 vf5 a cycle and more later
+                    let done = view.exec_cop2_with_limit(0x48A0_4801, [two; 4], start, 10_000);
+                    let next = view.exec_cop2_with_limit(0x4820_2800, [0; 4], done.1 + 1, 10_000);
+                    steps = view.vu0_jit.as_ref().map_or(0, |j| j.stats().interp_cycles) - before;
+                    view.exec_cop2(0x4820_2800, [0; 4], start + 50);
+                    let vu0 = &view.vus.vu0;
+                    seen.push((done, next, vu0.vf, vu0.running, vu0.at, vu0.mac_flags));
+                }
+                (seen, steps)
+            };
+            let (interpreted, _) = run(false);
+            let (compiled, compiled_steps) = run(true);
+            assert_eq!(compiled, interpreted);
+            assert_eq!(interpreted[1].0, (Cop2Outcome::Completed, 204));
+            assert_eq!(compiled_steps, steps, "delay slot {delay:x?}, stalls: {stalls}");
         }
     }
 

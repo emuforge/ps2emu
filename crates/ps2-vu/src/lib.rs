@@ -480,6 +480,32 @@ impl Vu {
         self.at += 1;
     }
 
+    /// The fewest cycles in which the running program can come to an `M` bit or stop: the pairs
+    /// up to there, or up to the next jump.
+    #[must_use]
+    pub fn least_cycles_to_release(&self) -> u64 {
+        if self.branch_pending || self.e_delay {
+            return 1;
+        }
+        let mut pairs = 0;
+        for i in 0..self.code.len() / 8 {
+            let off = (usize::from(self.tpc) + i * 8) % self.code.len();
+            let word =
+                |o: usize| u32::from_le_bytes(self.code[o..o + 4].try_into().unwrap_or_default());
+            let (ctrl, _) = decode_upper(word(off + 4));
+            pairs += 1;
+            if ctrl.m || ctrl.d || ctrl.t {
+                break;
+            }
+            let lower = if ctrl.i { LowerOp::Nop } else { decode_lower(word(off)) };
+            if ctrl.e || lower.is_branch() {
+                pairs += 1;
+                break;
+            }
+        }
+        pairs.max(1)
+    }
+
     fn fetch_pair(&self) -> (u32, u32) {
         if self.code.len() < 8 {
             return (0, 0);
