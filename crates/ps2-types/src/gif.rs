@@ -165,27 +165,6 @@ pub trait GsInput {
             self.write_reg(reg, regs.xyz, now);
         }
     }
-    /// One vertex with `ST`, for a caller that has it taken apart. The GIF calls
-    /// [`Self::kick_vertices`].
-    fn kick_packed_vertex(
-        &mut self,
-        st: u64,
-        rgbaq: u64,
-        xyz_val: u64,
-        has_fog_24z: bool,
-        drawing_kick: bool,
-        now: Cycle,
-    ) {
-        self.write_reg(0x02, st, now);
-        self.write_reg(0x01, rgbaq, now);
-        let reg = match (has_fog_24z, drawing_kick) {
-            (true, true) => 0x04,
-            (false, true) => 0x05,
-            (true, false) => 0x0C,
-            (false, false) => 0x0D,
-        };
-        self.write_reg(reg, xyz_val, now);
-    }
     /// 64 bits of image data from the GS's memory, when the transfer goes the
     /// other way (`BUSDIR`); `None` when there is none yet.
     fn read_image(&mut self, now: Cycle) -> Option<u64>;
