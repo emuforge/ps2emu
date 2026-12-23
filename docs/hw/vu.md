@@ -48,6 +48,12 @@ The VUs use the PS2 single-precision float format (ps2tek, "EE COP1 Floating Poi
 - Rounding is round-towards-zero. FMAC addition uses a 1-guard-bit finite alignment shifter with no sticky
   borrow (`diff >= 25` shifts the smaller significand to zero), confirmed by `ps2autotests` (`97469ff`)
   `vu/games/triace.elf` (`0x4254_6666 + 0xB3E2_A618 == 0x4254_6666`) and `vu/lower/efu.elf`.
+- The recompiler (`ps2-vu-jit`, `x86_64`) gives the interpreter's numbers. It truncates the smaller operand at
+  the guard bit before a truncating sum. When operands or results reach exponent `0xFF`, it computes with
+  smaller exponents (AVX2) or with `ps2_vu::float` (without AVX2, `DIV` and `SQRT`). `RSQRT` always uses
+  `ps2_vu::float`, as its root is not rounded before the division.
+  It does not report the `U` bits of the MAC flags. The `AArch64` backend still uses plain NEON sums and
+  replaces exponent `0xFF` with `0x7F7F_FFFF`, so its last places and largest numbers differ.
 - VU1 EFU operations use sequential PS2 float arithmetic (`ESUM`, `ESADD`), Hastings (1955) polynomial
   approximations (`EATAN`/`EATANxy`/`EATANxz` 8-term odd polynomial with `pi/4` added before `t^15`;
   `EEXP` 6-term `1/(1 + sum)^4` with `1.0` added before `x^6`; `ESIN` 5-term Sheet 16 odd polynomial in
@@ -113,7 +119,8 @@ halt) when the core polls at `next_event()` deadlines without an intervening EE 
   immediate scaling, and the exact hardware meaning of COP2 control registers `vi19` (`0x0000_2E30`) and
   `vi24` (`0x0000_0C0C`) observed in `transfer.elf` are not explicitly drawn in ps2tek (`1c91660`);
   targeted hardware tests would settle them.
-- **Floating-point and EFU edge cases:** overflow clamp value (`0x7FFF_FFFF` vs `0x7F7F_FFFF`), `U` vs `Z`
+- **Floating-point and EFU edge cases:** the FMAC's overflow value (`0x7FFF_FFFF` here, which
+  `cpu/ee_fpu/arithmetic.elf` shows for COP1 and `vu/lower/efu.elf` for the EFU), `U` vs `Z`
   flag interaction on non-zero underflow, `DIV`/`RSQRT` result bits on `0/0` or `x/0`, `MAX`/`MINI`
   tie-breaking on `+0.0` vs `-0.0`, `FTOI` overflow clamping, `MADD`/`MSUB` intermediate rounding, and
   two remaining 1-2 ULP details in VU1 EFU (`efu.elf` matches 198/208 entries bit-for-bit): the internal

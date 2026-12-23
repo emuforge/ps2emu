@@ -493,6 +493,22 @@ tests passing on both devices:
       Pro Skater 3, and the last two 0.98 (0.97 to 1.00) and 0.96 (0.95 to 0.97). RAM is the same after
       each run. The app, AArch64 and other games were not timed.
 
+### Cost of the FMAC's own sums in the VU recompiler
+
+An SSE2 sum keeps bits that the VU's aligner drops, and has no numbers with exponent `0xFF`
+([Floating-point format](hw/vu.md#floating-point-format)). `emit_ps2_addsub_avx2` drops those bits with a mask
+from the distance of the two exponents, in 19 instructions with the test for large operands. Operands with
+exponent 254 or 255 go to `emit_scaled_add` and `emit_scaled_mul`, which compute with smaller exponents. Without
+AVX2 the recompiler truncates with two more sums and calls `ps2_vu::float`, which is slower.
+
+User-mode cost of all threads for a field, 150 fields from a savestate in play, `--gpu vulkan`, Linux `x86_64`
+(AMD Ryzen 9 5950X), 5 alternating rounds, against `1ac8234`, which has plain SSE2 sums:
+
+| Scene | Instructions | Cycles |
+|---|---:|---:|
+| Soulcalibur II (`SLUS_206.43`) fight | `191.1M -> 199.7M` | `72.2M -> 77.8M` |
+| Tony Hawk's Pro Skater 3 | `127.0M -> 130.4M` | `42.8M -> 45.1M` |
+
 ## Next performance milestones
 
 - Further EE/VU register allocation across branches, inline EE `SYSCALL`/`ERET` fast paths for
