@@ -1725,13 +1725,7 @@ impl GsBackend for VulkanGsBackend {
         if !has_matching && self.batch.is_empty() && !self.has_dirty_vram_pages {
             return;
         }
-        let reset_shared = self.drain_pending_async();
-        #[cfg(unix)]
-        if reset_shared {
-            self.disable_sharing();
-        }
-        #[cfg(not(unix))]
-        let _ = reset_shared;
+        // A picture still on its way has a channel of its own, and stays.
         let batch = self.take_batch();
         let (tx, rx) = mpsc::sync_channel(1);
         if self.cmd_tx.send(GsCmd::LocalToHostReadback { batch, sbp, reply: tx }).is_ok()
@@ -2784,6 +2778,36 @@ mod tests {
             ghost_px <= 2,
             "1-field transient object must not ghost onto next black field, got {ghost_px}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_picture_survives_a_readback_of_vram() {
+        let Some((_, mut gs)) = software_and_vulkan() else {
+            return;
+        };
+        fn vk(gs: &mut Gs) -> &mut VulkanGsBackend {
+            gs.backend_mut().unwrap().as_any_mut().downcast_mut().unwrap()
+        }
+        if !vk(&mut gs).supports_sharing() {
+            return;
+        }
+        let mut shown = 0;
+        // One field to start, and one for each of the four buffers.
+        for field in 0..5u64 {
+            gs.write_reg(reg::RGBAQ, 0x8000_0000 + field, 0);
+            draw_flat_sprites(&mut gs, Psm::Ct32, Psm::Z24, &[([0, 0, 64, 64], 0, 1)]);
+            let (circuit, interlaced, odd) = gs.prepare_display_backend();
+            let picture = vk(&mut gs).render_display_shared(circuit, interlaced, odd).unwrap();
+            shown += u32::from(picture.is_some());
+            // The game reads what it drew.
+            draw_flat_sprites(&mut gs, Psm::Ct32, Psm::Z24, &[([0, 0, 8, 8], 0, 1)]);
+            gs.write_reg(reg::BITBLTBUF, 10 << 16, 0);
+            gs.write_reg(reg::TRXPOS, 0, 0);
+            gs.write_reg(reg::TRXREG, 8 | (8 << 32), 0);
+            gs.write_reg(reg::TRXDIR, 1, 0);
+        }
+        assert_eq!(shown, 4);
     }
 
     #[cfg(unix)]
