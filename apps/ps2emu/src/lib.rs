@@ -928,6 +928,8 @@ struct FrameClock {
     over: f64,
     /// The buffer ran low, and frames follow each other until it is back at the target.
     filling: bool,
+    /// How long after its start a frame's picture is shown.
+    show_after: Duration,
 }
 
 impl FrameClock {
@@ -937,7 +939,20 @@ impl FrameClock {
     const SMOOTH: f64 = 0.05;
 
     const fn new(now: Instant) -> Self {
-        Self { next: now, over: 0.0, filling: true }
+        Self { next: now, over: 0.0, filling: true, show_after: Duration::ZERO }
+    }
+
+    /// How long after its start to show the picture of a frame that took `work`.
+    ///
+    /// Frames take a different time each, and pictures that are shown as soon as they are ready
+    /// come unevenly. So they are shown as late as the slowest of the last frames was ready,
+    /// which goes down by a hundredth with each frame.
+    fn show_after(&mut self, work: Duration, frame: Duration) -> Duration {
+        if self.filling {
+            return work;
+        }
+        self.show_after = self.show_after.mul_f64(0.99).max(work).min(frame.mul_f64(0.9));
+        self.show_after
     }
 
     /// When the next frame starts, after one has ended at `now`. `queued` stereo frames wait,
@@ -992,6 +1007,17 @@ fn advance_frame_deadline(
     }
 }
 
+/// Sleeps until `at`, or until the app pauses the game, wants the machine or shuts down.
+fn wait_until(shared: &Shared, at: Instant) {
+    let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+    while let Some(remaining) = at.checked_duration_since(Instant::now()) {
+        if !gate.running || gate.shutdown || gate.host_wants_machine {
+            return;
+        }
+        gate = shared.cvar.wait_timeout(gate, remaining).unwrap_or_else(PoisonError::into_inner).0;
+    }
+}
+
 /// Background live-core execution loop for [`Ps2Console`].
 fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame: usize) {
     let mut local_rgba = vec![0u8; MAX_FRAME_BYTES];
@@ -1027,6 +1053,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             }
             gate.worker_in_frame = true;
         }
+        let frame_began = Instant::now();
 
         // Refresh cached SoundFeed and wire its `on_drained` wakeup callback
         // before running the frame so newly attached devices immediately wake pacing.
@@ -1234,6 +1261,10 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             next_deadline = Instant::now();
             continue;
         }
+        if cached_feed.is_some() {
+            let show = frame_began + clock.show_after(frame_began.elapsed(), frame_duration);
+            wait_until(&shared, show);
+        }
         shared.waker.wake();
 
         // While a sound device takes sound, `FrameClock` says when the next frame starts.
@@ -1253,17 +1284,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                 let sizes = [feed.period(), target, samples_per_frame];
                 let start =
                     clock.after_frame(now, frame_duration, feed.queued(), since_drain, sizes);
-                let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
-                while let Some(remaining) = start.checked_duration_since(Instant::now()) {
-                    if !gate.running || gate.shutdown || gate.host_wants_machine {
-                        break;
-                    }
-                    let (g, _) = shared
-                        .cvar
-                        .wait_timeout(gate, remaining)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    gate = g;
-                }
+                wait_until(&shared, start);
                 next_deadline = Instant::now();
                 true
             }
@@ -2081,6 +2102,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pictures_are_shown_as_late_as_the_slow_frames_need() {
+        let frame = Duration::from_micros(16_683);
+        let ms = Duration::from_millis;
+        let mut clock = FrameClock::new(Instant::now());
+        assert_eq!(clock.show_after(ms(9), frame), ms(9), "at once while the buffer fills");
+        clock.filling = false;
+        assert_eq!(clock.show_after(ms(12), frame), ms(12));
+        let next = clock.show_after(ms(8), frame);
+        assert!(next > ms(11) && next < ms(12));
+        assert!(clock.show_after(ms(40), frame) < frame);
     }
 
     #[test]
