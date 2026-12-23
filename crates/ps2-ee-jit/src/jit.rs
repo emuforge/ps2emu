@@ -30,12 +30,12 @@ use ps2_types::map::SCRATCHPAD_LEN;
 const RAM_LEN: usize = 32 * 1024 * 1024;
 use ps2_types::sched::Timed;
 
-use crate::JitStats;
 use crate::code_parts::{CodeParts, Dropped};
 use crate::last_store::LastStore;
 use crate::rounds::{Arrival, Rounds};
 use crate::scratchpad::{self, IoOrScratchpad};
 use crate::x64::{Asm, Cc, Label, Reg, Xmm};
+use crate::{FRAME_COPY, JitStats};
 
 /// The code memory: [`CODE_PARTS`] parts of so many bytes. It takes real memory as it is used.
 const CODE_PART_BYTES: usize = 1024 * 1024;
@@ -1965,6 +1965,14 @@ impl EeJit {
         let lbl_loop_preload = self.asm.new_label();
         let lbl_loop_top = self.asm.new_label();
 
+        if start_pc >= 0x8000_0000
+            && words.starts_with(&FRAME_COPY)
+            && (self.cached_fast_flags & FAST_KUSEG_RAM) != 0
+            && !LEAVE_EVERY_BLOCK
+        {
+            emit_frame_copy(&mut self.asm, self.compiled_no_stop_pc);
+        }
+
         // Entry budget guard: only drop to exact single-stepping when
         // `ctx.exact_limit != 0` (near frame/test target, COP0 timer, or stop_pc).
         let lbl_go = self.asm.new_label();
@@ -2593,6 +2601,94 @@ fn analyze_idempotent_poll_loop(
     }
 
     Some(n_insns as u32)
+}
+
+/// Emits what goes before the block of [`FRAME_COPY`]: it does the passes that end before
+/// `r14` two at a time. The last pass of the loop is never among them, so the block after it
+/// leaves the loop and stops where it does without this. Whatever is not a plain copy within
+/// RAM, to pages without compiled code, is left to the block.
+fn emit_frame_copy(a: &mut Asm, no_stop_pc: bool) {
+    const TO: usize = 8;
+    const FROM: usize = 10;
+    const END: usize = 11;
+    const PASS: u32 = FRAME_COPY.len() as u32;
+    /// Longer copies are left to the block, which keeps the target within two pages.
+    const MOST: u32 = 1024;
+    const OUTSIDE: u32 = !(RAM_LEN as u32 - 1) & 0x7FFF_FFFF;
+
+    let lbl_block = a.new_label();
+    let lbl_in_time = a.new_label();
+    let lbl_copy = a.new_label();
+
+    if !no_stop_pc {
+        a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+        a.jcc(Cc::E, lbl_block);
+    }
+    // rcx = the bytes of all passes but the last. The loop does not meet every end, but none
+    // before that.
+    a.mov_rm32(Reg::Rsi, Reg::Rbx, gpr_lo(FROM));
+    a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(END));
+    a.sub_rr32(Reg::Rcx, Reg::Rsi);
+    a.add_ri32(Reg::Rcx, -8);
+    a.cmp_ri32(Reg::Rcx, MOST as i32);
+    a.jcc(Cc::A, lbl_block);
+    // rsi, rdi = the places in RAM.
+    a.mov_rm32(Reg::Rdi, Reg::Rbx, gpr_lo(TO));
+    for place in [Reg::Rsi, Reg::Rdi] {
+        a.test_ri32(place, OUTSIDE | 7);
+        a.jcc(Cc::Ne, lbl_block);
+        a.and_ri32(place, RAM_LEN as u32 - 1);
+        a.cmp_ri32(place, (RAM_LEN as u32 - MOST) as i32);
+        a.jcc(Cc::A, lbl_block);
+    }
+    // The second pass of a pair reads what the first one wrote.
+    a.lea_mem32(Reg::Rax, Reg::Rsi, 8);
+    a.cmp_rr32(Reg::Rax, Reg::Rdi);
+    a.jcc(Cc::E, lbl_block);
+    for last in [0, MOST as i32 - 1] {
+        a.lea_mem32(Reg::Rax, Reg::Rdi, last);
+        a.shr_ri32(Reg::Rax, 12);
+        a.cmp_mi8_sib(Reg::Rbp, Reg::Rax, 0, OFF_CODE_PAGES, 0);
+        a.jcc(Cc::Ne, lbl_block);
+    }
+    // At most as many passes as end before r14.
+    a.mov_rr64(Reg::Rax, Reg::R14);
+    a.sub_rr64(Reg::Rax, Reg::R13);
+    a.jcc(Cc::Be, lbl_block);
+    a.shr_ri32(Reg::Rcx, 3);
+    a.mov_ri32(Reg::R8, PASS);
+    a.mov_rr64(Reg::Rdx, Reg::Rcx);
+    a.imul_rr64(Reg::Rdx, Reg::R8);
+    a.cmp_rr64(Reg::Rdx, Reg::Rax);
+    a.jcc(Cc::B, lbl_in_time);
+    a.add_ri64(Reg::Rax, -1);
+    a.xor_rr32(Reg::Rdx, Reg::Rdx);
+    a.div_r64(Reg::R8);
+    a.mov_rr64(Reg::Rcx, Reg::Rax);
+    a.bind(lbl_in_time);
+    a.and_ri32(Reg::Rcx, !1);
+    a.jcc(Cc::E, lbl_block);
+
+    // rcx = the passes to do. `$12` stays as it is, as the block loads it first.
+    a.imul_rr64(Reg::R8, Reg::Rcx);
+    a.add_rr64(Reg::R13, Reg::R8);
+    a.shl_ri32(Reg::Rcx, 3);
+    a.add_rr64(Reg::Rsi, Reg::R12);
+    a.add_rr64(Reg::Rdi, Reg::R12);
+    a.xor_rr32(Reg::Rdx, Reg::Rdx);
+    a.bind(lbl_copy);
+    a.movdqu_xm_sib(Xmm::Xmm0, Reg::Rsi, Reg::Rdx, 0, 0);
+    a.movdqu_mx_sib(Reg::Rdi, Reg::Rdx, 0, 0, Xmm::Xmm0);
+    a.add_ri32(Reg::Rdx, 16);
+    a.cmp_rr32(Reg::Rdx, Reg::Rcx);
+    a.jcc(Cc::Ne, lbl_copy);
+    for gpr in [FROM, TO] {
+        a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(gpr));
+        a.add_rr32(Reg::Rax, Reg::Rcx);
+        a.movsxd(Reg::Rax, Reg::Rax);
+        a.mov_mr64(Reg::Rbx, gpr_lo(gpr), Reg::Rax);
+    }
+    a.bind(lbl_block);
 }
 
 struct CountdownLoop {
@@ -9738,6 +9834,76 @@ mod tests {
                 jit.run_slice(&mut j, cycles, u32::MAX, u32::MAX, &mut bus_j, |_, _| cycles);
                 assert_same_processor(&j, &i, &format!("case {n}, {cycles} cycles"));
             }
+        }
+    }
+
+    /// The kernel's copy of a thread's frame, stopped at every cycle of it, and in every case
+    /// that is not a plain copy within RAM.
+    #[test]
+    fn the_copy_of_a_frame_matches_the_interpreter() {
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        let (mut ram_i, mut ram_j) = (TestBus::new(), TestBus::new());
+        let mut run = |to: u64, from: u64, end: u64, limits: &[Cycle]| {
+            let mut start = Ee::new();
+            start.cop0.status = 0;
+            crate::random_tests::map_memory(&mut start);
+            start.pc = 0x8000_1000;
+            start.next_pc = 0x8000_1004;
+            start.gpr[8] = Reg128::from_u64(to);
+            start.gpr[10] = Reg128::from_u64(from);
+            start.gpr[11] = Reg128::from_u64(end);
+            for &cycles in limits {
+                jit.invalidate_all();
+                for ram in [&mut ram_i, &mut ram_j] {
+                    for place in [0, from, to] {
+                        let page = (place as usize % RAM_LEN) & !0xFFF;
+                        ram.ram[page.saturating_sub(4096)..(page + 8192).min(RAM_LEN)].fill(0);
+                    }
+                    for n in 0..512 {
+                        ram.write_words(
+                            (from as u32).wrapping_add(n * 4),
+                            &[n.wrapping_mul(0x0123_4567)],
+                        );
+                    }
+                    // Leads into the loop, and out of it to: addiu $20, $20, 1; beq $0, $0, -1
+                    ram.write_words(0x1000, &[0x2673_0001, 0x1000_0001, 0]);
+                    ram.write_words(0x100C, &FRAME_COPY);
+                    ram.write_words(0x1024, &[0x2694_0001, 0x1000_FFFF, 0]);
+                }
+                let (mut i, mut j) = (start.clone(), start.clone());
+                i.run_slice(cycles, u32::MAX, u32::MAX, &mut ram_i, |_, _| cycles);
+                jit.run_slice(&mut j, cycles, u32::MAX, u32::MAX, &mut ram_j, |_, _| cycles);
+                let what = format!("{from:X} to {to:X}, end {end:X}, {cycles} cycles");
+                assert_same_processor(&j, &i, &what);
+                assert!(jit.cached_fast_flags & FAST_KUSEG_RAM != 0, "the copy is recognised");
+                assert!(ram_i.ram == ram_j.ram, "RAM: {what}");
+            }
+        };
+        let (from, to) = (0xFFFF_FFFF_8001_9000, 0x0123_4560);
+        // Stopped at every cycle of a short copy, and here and there in a frame's.
+        run(to, from, from + 72, &(1..60).collect::<Vec<_>>());
+        run(to, from, from + 640, &[99, 100, 101, 102, 103, 104, 105, 482, 483, 484, 485, 1000]);
+        for length in [8, 16, 24, 1024, 1032, 1040, 2048] {
+            run(to, from, from + length, &[3000]);
+        }
+        // Source and target overlap.
+        let near = [-24_i64, -16, -8, 0, 8, 16, 24, 632];
+        for by in near {
+            run(from.wrapping_add_signed(by), from, from + 640, &[1000]);
+        }
+        // Across a page, in the page of the loop, over the loop, at the end of RAM, and in the
+        // scratchpad and in RAM without the cache.
+        let last = RAM_LEN as u64 - 640;
+        for to in [0x0123_4F00, 0x1400, 0x0E00, 0x0FF0, last, 0x7000_0000, 0x2012_3000] {
+            run(to, from, from + 640, &[250, 1000]);
+        }
+        run(to, 0xFFFF_FFFF_8000_0000 + last, 0xFFFF_FFFF_8000_0000 + last + 632, &[1000]);
+        // Out of RAM at its end.
+        run(to, 0xFFFF_FFFF_8000_0000 + last, 0xFFFF_FFFF_8000_0000 + last + 1000, &[1000]);
+        run(0xFFFF_FFFF_8000_0000 + last, from, from + 1000, &[1000]);
+        // An end that is never met: not a multiple of 8 away, or with another high half.
+        for end in [from + 60, (from + 640) & 0xFFFF_FFFF, from + 640 - (1 << 40)] {
+            run(to, from, end, &[1000]);
         }
     }
 

@@ -64,8 +64,7 @@ struct VuJitContext {
     exp_2: [u32; 4],
     exp_64: [u32; 4],
     ieee_max: [u32; 4],
-    lanes_1: [u32; 4],
-    lanes_24: [u32; 4],
+    exp_24: [u32; 4],
     /// Operands and results of `jit_float_helper`, and the registers its thunk keeps.
     float_x: [u32; 4],
     float_y: [u32; 4],
@@ -146,8 +145,7 @@ const OFF_IEEE_LIMIT: i32 = offset_of!(VuJitContext, ieee_limit) as i32;
 const OFF_EXP_2: i32 = offset_of!(VuJitContext, exp_2) as i32;
 const OFF_EXP_64: i32 = offset_of!(VuJitContext, exp_64) as i32;
 const OFF_IEEE_MAX: i32 = offset_of!(VuJitContext, ieee_max) as i32;
-const OFF_LANES_1: i32 = offset_of!(VuJitContext, lanes_1) as i32;
-const OFF_LANES_24: i32 = offset_of!(VuJitContext, lanes_24) as i32;
+const OFF_EXP_24: i32 = offset_of!(VuJitContext, exp_24) as i32;
 const OFF_ITOF4_SCALE: i32 = offset_of!(VuJitContext, itof4_scale) as i32;
 const OFF_ITOF12_SCALE: i32 = offset_of!(VuJitContext, itof12_scale) as i32;
 const OFF_ITOF15_SCALE: i32 = offset_of!(VuJitContext, itof15_scale) as i32;
@@ -1113,8 +1111,7 @@ impl VuJit {
             exp_2: [2 << 23; 4],
             exp_64: [64 << 23; 4],
             ieee_max: [0x7F7F_FFFF; 4],
-            lanes_1: [1; 4],
-            lanes_24: [24; 4],
+            exp_24: [24 << 23; 4],
             float_x: [0; 4],
             float_y: [0; 4],
             float_acc: [0; 4],
@@ -2454,7 +2451,7 @@ impl VuJit {
         }
 
         let pinned = select_pinned_fmac_vfs(&pairs[..count], is_self_loop);
-        let mut vfc = VuVfCache::new();
+        let mut vfc = VuVfCache::new(&pinned);
         let lbl_near_limit = self.asm.new_label();
         if !step_checked {
             // Guard against overshooting `limit` (`R14`): if fewer than
@@ -2935,7 +2932,7 @@ fn emit_trampolines(
 ) -> Result<(EnterFn, *const u8, *const u8, *const u8, *const u8), String> {
     // Pinned XMM registers live across all chained VU JIT blocks:
     //   Xmm8  = ctx.abs_mask     ([0x7FFF_FFFF; 4])
-    //   Xmm9  = ctx.ieee_limit   ([0x7F7F_FFFE; 4])
+    //   Xmm9  = ctx.exp_24       ([24 << 23; 4]) with AVX2, else ctx.ieee_limit ([0x7F7F_FFFE; 4])
     //   Xmm10 = ctx.exp_mask     ([0x7F80_0000; 4])
     //   Xmm11 = ctx.acc          (live VU accumulator)
     // 1. Exit trampoline: save R13 -> ctx.cycles, Xmm11 -> *ctx.acc_ptr, restore host MXCSR & callee-saved regs, ret.
@@ -3063,8 +3060,7 @@ fn emit_trampolines(
     asm.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
     asm.mov_rm64(Reg::R15, Reg::Rbp, OFF_DATA_PTR);
     asm.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_ABS_MASK);
-    asm.movups_xm(Xmm::Xmm9, Reg::Rbp, OFF_IEEE_LIMIT);
-    asm.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_EXP_MASK);
+    emit_load_exp_constants(asm);
     asm.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
     asm.movups_xm(Xmm::Xmm11, Reg::Rax, 0);
     asm.jmp_reg(ABI_ARG1);
@@ -3763,40 +3759,125 @@ fn select_pinned_fmac_vfs(
     out
 }
 
-/// Intra-block 2-register write-through VF cache in `Xmm6`/`Xmm7`:
-/// - `exact_reg` (`Xmm6`): copy of a recently written full-mask destination `vf[reg]`
-///   (eliminates store-to-load stalls on back-to-back ops).
-/// - `bc_reg` (`Xmm7`): copy of a recently broadcast-read `vf[reg]` (saves 3 of 4 loads in
-///   `MULAx`/`MADDAy`/`MADDAz`/`MADDw`).
+/// The VF registers that lie in SSE registers while a block is compiled. Memory always has
+/// them too, so that a block can be left anywhere.
 struct VuVfCache {
-    exact_reg: u8,
-    bc_reg: u8,
+    /// The SSE register, the VF register in it, and when it was used last.
+    slots: [(Xmm, Option<u8>, u32); 6],
+    len: usize,
+    now: u32,
 }
 
 impl VuVfCache {
-    const fn new() -> Self {
-        Self { exact_reg: 0, bc_reg: 0 }
+    fn new(pinned: &PinnedVfs) -> Self {
+        let all = [Xmm::Xmm6, Xmm::Xmm7, Xmm::Xmm12, Xmm::Xmm13, Xmm::Xmm14, Xmm::Xmm15];
+        let mut cache = Self { slots: [(Xmm::Xmm6, None, 0); 6], len: 0, now: 0 };
+        for xmm in all {
+            if pinned.entries().iter().all(|e| e.1 != xmm) {
+                cache.slots[cache.len].0 = xmm;
+                cache.len += 1;
+            }
+        }
+        cache
     }
 
-    #[inline]
-    fn clear_all(&mut self) {
-        self.exact_reg = 0;
-        self.bc_reg = 0;
+    fn clear(&mut self) {
+        for slot in &mut self.slots {
+            slot.1 = None;
+        }
     }
 
-    #[inline]
-    fn invalidate(&mut self, reg: u8) {
-        let r = reg & 0x1F;
-        if r == 0 {
-            return;
-        }
-        if self.exact_reg == r {
-            self.exact_reg = 0;
-        }
-        if self.bc_reg == r {
-            self.bc_reg = 0;
-        }
+    fn get(&mut self, r: u8) -> Option<Xmm> {
+        self.now += 1;
+        let slot = self.slots[..self.len].iter_mut().find(|s| s.1 == Some(r))?;
+        slot.2 = self.now;
+        Some(slot.0)
     }
+
+    /// The SSE register for `r`: the one that has it, or the one used longest ago. There are
+    /// always two or more, so the operand read just before stays.
+    fn take(&mut self, r: u8) -> Xmm {
+        if let Some(xmm) = self.get(r) {
+            return xmm;
+        }
+        let slot = self.slots[..self.len].iter_mut().min_by_key(|s| (s.1.is_some(), s.2));
+        let slot = slot.expect("two registers are never pinned");
+        (slot.1, slot.2) = (Some(r), self.now);
+        slot.0
+    }
+}
+
+/// The SSE register that has `vf[r]`, loading it if none has.
+fn emit_read_vf(a: &mut Asm, r: u8, pinned: &PinnedVfs, vfc: &mut VuVfCache) -> Xmm {
+    let r = r & 0x1F;
+    if let Some(xmm) = pinned.get(r).or_else(|| vfc.get(r)) {
+        return xmm;
+    }
+    let xmm = vfc.take(r);
+    a.movups_xm(xmm, Reg::Rbx, vf_off(r));
+    xmm
+}
+
+/// [`emit_read_vf`] for the lower instruction of a pair whose upper one has written `saved_vf`.
+fn emit_read_vf_lower(
+    a: &mut Asm,
+    r: u8,
+    saved_vf: Option<u8>,
+    pinned: &PinnedVfs,
+    vfc: &mut VuVfCache,
+) -> Xmm {
+    if saved_vf == Some(r & 0x1F) {
+        a.movups_xm(Xmm::Xmm0, Reg::Rbp, OFF_SNAP_VF);
+        return Xmm::Xmm0;
+    }
+    emit_read_vf(a, r, pinned, vfc)
+}
+
+/// Writes the lanes `dest` of `src` to `vf[r]`. Without AVX2 `src` has to be a scratch
+/// register. Clobbers `Xmm2` and `Xmm3`.
+fn emit_write_vf(a: &mut Asm, r: u8, dest: FieldMask, src: Xmm, vfc: &mut VuVfCache) {
+    let (r, m) = (r & 0x1F, dest.0 & 0x0F);
+    if r == 0 || m == 0 {
+        return;
+    }
+    if m != 0x0F && a.avx2 {
+        let old = vfc.get(r);
+        let xmm = vfc.take(r);
+        let keep = !m.reverse_bits() >> 4;
+        match old {
+            Some(old) => a.vblendps_xxxi(xmm, src, old, keep),
+            None => a.vblendps_xxmi(xmm, src, Reg::Rbx, vf_off(r), keep),
+        }
+        a.movups_mx(Reg::Rbx, vf_off(r), xmm);
+        return;
+    }
+    emit_masked_store_vec(a, Reg::Rbx, vf_off(r), dest, src);
+    let xmm = vfc.take(r);
+    if xmm != src {
+        a.movaps_xx(xmm, src);
+    }
+}
+
+/// Loads the lanes `dest` of `vf[r]` from VU memory at `Rax`.
+fn emit_lq(a: &mut Asm, r: u8, dest: FieldMask, vfc: &mut VuVfCache) {
+    if dest.0 & 0x0F == 0x0F {
+        let xmm = vfc.take(r & 0x1F);
+        a.movups_xm_sib(xmm, Reg::R15, Reg::Rax, 0, 0);
+        a.movups_mx(Reg::Rbx, vf_off(r), xmm);
+    } else {
+        a.movups_xm_sib(Xmm::Xmm0, Reg::R15, Reg::Rax, 0, 0);
+        emit_write_vf(a, r, dest, Xmm::Xmm0, vfc);
+    }
+}
+
+/// Stores the lanes `dest` of `src` to VU memory at `Rax`.
+fn emit_sq(a: &mut Asm, dest: FieldMask, src: Xmm) {
+    let mut src = src;
+    if dest.0 & 0x0F != 0x0F && src != Xmm::Xmm0 {
+        a.movaps_xx(Xmm::Xmm0, src);
+        src = Xmm::Xmm0;
+    }
+    emit_masked_store_sib(a, Reg::R15, Reg::Rax, 0, dest, src);
 }
 
 /// Emits one upper + lower instruction pair preserving exact simultaneous read semantics.
@@ -3854,8 +3935,8 @@ fn emit_pair(
     }
     let saved_vf = upper_dest_vf(upper).filter(|&u_fd| lower_reads_vf(lower, u_fd));
     if let Some(u_fd) = saved_vf {
-        a.movups_xm(Xmm::Xmm5, Reg::Rbx, vf_off(u_fd));
-        a.movups_mx(Reg::Rbp, OFF_SNAP_VF, Xmm::Xmm5);
+        let old = emit_read_vf(a, u_fd, pinned, vfc);
+        a.movups_mx(Reg::Rbp, OFF_SNAP_VF, old);
     }
     emit_upper(a, upper, cycle_idx, saved_vf, mac_mode, pinned, vfc, colds);
     emit_lower(
@@ -3868,33 +3949,13 @@ fn emit_pair(
         is_vu1,
         step_checked,
         commit_status,
+        pinned,
+        vfc,
         colds,
     );
-    // Update `vfc` for lower ops that overwrite `vf[ft]` or clobber XMMs.
-    match lower {
-        LowerOp::Lq { ft, .. }
-        | LowerOp::Lqi { ft, .. }
-        | LowerOp::Lqd { ft, .. }
-        | LowerOp::Mfir { ft, .. }
-        | LowerOp::Mfp { ft, .. }
-        | LowerOp::Move { ft, .. }
-        | LowerOp::Mr32 { ft, .. } => {
-            vfc.invalidate(ft);
-        }
-        LowerOp::Efu { .. } => {
-            vfc.clear_all();
-        }
-        _ => {}
-    }
-}
-
-/// Loads `vf[reg]` into `dst`, using `OFF_SNAP_VF` if `saved_vf == Some(reg)`.
-fn emit_load_vf(a: &mut Asm, dst: Xmm, reg: u8, saved_vf: Option<u8>) {
-    let r = reg & 0x1F;
-    if saved_vf == Some(r) {
-        a.movups_xm(dst, Reg::Rbp, OFF_SNAP_VF);
-    } else {
-        a.movups_xm(dst, Reg::Rbx, vf_off(r));
+    if matches!(lower, LowerOp::Efu { .. }) {
+        // `jit_efu_helper` keeps no SSE register.
+        vfc.clear();
     }
 }
 
@@ -3977,7 +4038,7 @@ fn emit_leave_on_signs(a: &mut Asm, v: Xmm, dest: FieldMask, cold: Label) {
 /// [`emit_ieee_guard`] for a result without a sum, with AVX2. Clobbers `Xmm3`.
 fn emit_ieee_guard_avx(a: &mut Asm, v: Xmm, dest: FieldMask, cold: Label) {
     a.v_xxx(V::And, Xmm::Xmm3, v, Xmm::Xmm8);
-    a.v_xxx(V::CmpGtI, Xmm::Xmm3, Xmm::Xmm3, Xmm::Xmm9);
+    a.v_xxm(V::CmpGtI, Xmm::Xmm3, Xmm::Xmm3, Reg::Rbp, OFF_IEEE_LIMIT);
     emit_leave_on_signs(a, Xmm::Xmm3, dest, cold);
 }
 
@@ -3994,7 +4055,7 @@ fn emit_align_avx(a: &mut Asm, x: Xmm, y: Xmm, k: Xmm) {
     }
 }
 
-/// [`emit_ps2_addsub`] with AVX2, into `Xmm0`. Leaves for `cold` when the larger operand of
+/// [`emit_ps2_addsub`] with AVX2, into `to`, which may be `x` or `y`. Leaves for `cold` when the larger operand of
 /// a lane that `dest` writes has exponent 254 or 255, before `x` and `y` are changed: with
 /// smaller ones the sum is an IEEE number. Clobbers `Xmm3` to `Xmm5` and `k`.
 ///
@@ -4003,32 +4064,35 @@ fn emit_align_avx(a: &mut Asm, x: Xmm, y: Xmm, k: Xmm) {
 fn emit_ps2_addsub_avx2(
     a: &mut Asm,
     (x, y): (Xmm, Xmm),
-    k: Xmm,
+    (k, to): (Xmm, Xmm),
     subtract: bool,
     dest: FieldMask,
     cold: Label,
 ) {
     let (ex, ey, m) = (Xmm::Xmm3, Xmm::Xmm4, Xmm::Xmm5);
-    a.v_xxx(V::And, ex, x, Xmm::Xmm8);
-    a.v_xxx(V::And, ey, y, Xmm::Xmm8);
+    a.v_xxx(V::And, ex, x, Xmm::Xmm10);
+    a.v_xxx(V::And, ey, y, Xmm::Xmm10);
     a.v_xxx(V::MaxI, m, ex, ey);
     a.v_xxm(V::AddI, m, m, Reg::Rbp, OFF_EXP_2);
     emit_leave_on_signs(a, m, dest, cold);
-    a.psrad_xi(ex, 23);
-    a.psrad_xi(ey, 23);
-    let (nx, ny, m) = (k, Xmm::Xmm3, Xmm::Xmm4);
-    a.v_xxx(V::SubSatW, nx, ey, ex);
-    a.v_xxx(V::SubSatW, ny, ex, ey);
-    a.v_xxm(V::SubSatW, nx, nx, Reg::Rbp, OFF_LANES_1);
-    a.v_xxm(V::SubSatW, ny, ny, Reg::Rbp, OFF_LANES_1);
-    a.movups_xm(Xmm::Xmm5, Reg::Rbp, OFF_LANES_24);
-    a.v_xxx(V::CmpGtI, m, Xmm::Xmm5, nx);
-    a.v_xxx(V::Shl, m, m, nx);
-    a.v_xxx(V::And, nx, m, x);
-    a.v_xxx(V::CmpGtI, m, Xmm::Xmm5, ny);
-    a.v_xxx(V::Shl, m, m, ny);
-    a.v_xxx(V::And, ny, m, y);
-    a.v_xxx(if subtract { V::Sub } else { V::Add }, Xmm::Xmm0, nx, ny);
+    let d = Xmm::Xmm3;
+    a.v_xxx(V::SubI, d, ex, ey);
+    let (mut y, small, large) = (y, Xmm::Xmm4, k);
+    if subtract {
+        a.v_xxm(V::Xor, Xmm::Xmm5, y, Reg::Rbp, OFF_SIGN_MASK);
+        y = Xmm::Xmm5;
+    }
+    a.vblendvps_xxxx(small, y, x, d);
+    a.vblendvps_xxxx(large, x, y, d);
+    // How many bits go, in the place of the exponent.
+    a.vpabsd_xx(d, d);
+    a.v_xxm(V::SubSatW, d, d, Reg::Rbp, OFF_EXP_LSB_MASK);
+    let keep = Xmm::Xmm5;
+    a.v_xxx(V::CmpGtI, keep, Xmm::Xmm9, d);
+    a.psrad_xi(d, 23);
+    a.v_xxx(V::Shl, keep, keep, d);
+    a.v_xxx(V::And, small, small, keep);
+    a.v_xxx(V::Add, to, large, small);
 }
 
 /// The end of [`emit_scaled_mul`] and [`emit_scaled_add`]. `Xmm2` has the magnitudes with
@@ -4056,7 +4120,7 @@ fn emit_scaled_end(a: &mut Asm) {
 fn emit_scaled_mul(a: &mut Asm) {
     a.v_xxx(V::Mul, Xmm::Xmm2, Xmm::Xmm0, Xmm::Xmm1);
     a.v_xxx(V::And, Xmm::Xmm2, Xmm::Xmm2, Xmm::Xmm8);
-    a.v_xxx(V::CmpGtI, Xmm::Xmm2, Xmm::Xmm2, Xmm::Xmm9);
+    a.v_xxm(V::CmpGtI, Xmm::Xmm2, Xmm::Xmm2, Reg::Rbp, OFF_IEEE_LIMIT);
     a.v_xxm(V::And, Xmm::Xmm2, Xmm::Xmm2, Reg::Rbp, OFF_EXP_64);
     a.v_xxx(V::And, Xmm::Xmm3, Xmm::Xmm0, Xmm::Xmm8);
     a.v_xxx(V::And, Xmm::Xmm4, Xmm::Xmm1, Xmm::Xmm8);
@@ -4120,8 +4184,8 @@ enum FloatOp {
 enum FloatRegs {
     /// FMAC lanes. Without `x` that operand is in `float_x` already.
     Vec { x: Option<Xmm>, y: Xmm, result: Xmm },
-    /// FMAC lanes with AVX2: operands in `Xmm0` and `Xmm1`, result in `Xmm0`.
-    Avx(FieldMask),
+    /// FMAC lanes with AVX2: the lanes, the operands' registers, and the result's.
+    Avx(FieldMask, Xmm, Xmm, Xmm),
     /// `FDIV`: numerator in `Rax`, divisor in `Rdx`, result in `Rax`.
     Fdiv,
 }
@@ -4138,7 +4202,13 @@ struct ColdFloat {
 fn emit_cold_floats(a: &mut Asm, colds: Vec<ColdFloat>) {
     for c in colds {
         a.bind(c.entry);
-        if let FloatRegs::Avx(dest) = c.regs {
+        if let FloatRegs::Avx(dest, x, y, result) = c.regs {
+            if x != Xmm::Xmm0 {
+                a.movaps_xx(Xmm::Xmm0, x);
+            }
+            if y != Xmm::Xmm1 {
+                a.movaps_xx(Xmm::Xmm1, y);
+            }
             if matches!(c.op, FloatOp::Mul | FloatOp::Madd | FloatOp::Msub) {
                 a.call_mem(Reg::Rbp, OFF_SCALED_MUL);
             }
@@ -4151,6 +4221,9 @@ fn emit_cold_floats(a: &mut Asm, colds: Vec<ColdFloat>) {
             }
             if c.op != FloatOp::Mul {
                 a.call_mem(Reg::Rbp, OFF_SCALED_ADD);
+            }
+            if result != Xmm::Xmm0 {
+                a.movaps_xx(result, Xmm::Xmm0);
             }
             a.and_ri32(Reg::Rdi, u32::from(dest.0 & 0x0F) << 12);
             a.jmp(c.back);
@@ -4165,7 +4238,7 @@ fn emit_cold_floats(a: &mut Asm, colds: Vec<ColdFloat>) {
                 a.movups_mx(Reg::Rbp, OFF_FLOAT_RESULT, result);
                 a.mov_rr32(ABI_ARG2, Reg::Rax);
             }
-            FloatRegs::Avx(_) => unreachable!("computed above"),
+            FloatRegs::Avx(..) => unreachable!("computed above"),
             FloatRegs::Fdiv => {
                 a.mov_mr32(Reg::Rbp, OFF_FLOAT_X, Reg::Rax);
                 a.mov_mr32(Reg::Rbp, OFF_FLOAT_Y, Reg::Rdx);
@@ -4178,7 +4251,7 @@ fn emit_cold_floats(a: &mut Asm, colds: Vec<ColdFloat>) {
                 a.movups_xm(result, Reg::Rbp, OFF_FLOAT_RESULT);
                 a.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_FLOAT_OVERFLOW);
             }
-            FloatRegs::Avx(_) => {}
+            FloatRegs::Avx(..) => {}
             FloatRegs::Fdiv => a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FLOAT_RESULT),
         }
         a.jmp(c.back);
@@ -4201,6 +4274,12 @@ fn push_float_routines(
     Ok(at)
 }
 
+/// Loads `Xmm9` and `Xmm10`, which compiled code never writes.
+fn emit_load_exp_constants(a: &mut Asm) {
+    a.movups_xm(Xmm::Xmm9, Reg::Rbp, if a.avx2 { OFF_EXP_24 } else { OFF_IEEE_LIMIT });
+    a.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_EXP_MASK);
+}
+
 /// Emits the thunk through which compiled blocks call [`jit_float_helper`]: it keeps every
 /// register that is live inside a block.
 fn emit_float_thunk(a: &mut Asm) {
@@ -4221,8 +4300,7 @@ fn emit_float_thunk(a: &mut Asm) {
         a.movups_xm(xmm, Reg::Rbp, OFF_FLOAT_SAVED + i as i32 * 16);
     }
     a.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_ABS_MASK);
-    a.movups_xm(Xmm::Xmm9, Reg::Rbp, OFF_IEEE_LIMIT);
-    a.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_EXP_MASK);
+    emit_load_exp_constants(a);
     a.mov_rm64(Reg::R8, Reg::Rbp, OFF_SAVED_R8);
     a.add_ri64(Reg::Rsp, 40);
     a.ret();
@@ -4375,88 +4453,89 @@ fn emit_upper(
         ImmI,
         RegQ,
     }
-    // Loads a whole VF register into `dst` from where it is cached.
-    let load_vf = |a: &mut Asm, dst: Xmm, r: u8, vfc: &VuVfCache| {
-        if let Some(xmm) = pinned.get(r) {
-            a.movaps_xx(dst, xmm);
-        } else if r != 0 && vfc.exact_reg == r {
-            a.movaps_xx(dst, Xmm::Xmm6);
-        } else if r != 0 && vfc.bc_reg == r {
-            a.movaps_xx(dst, Xmm::Xmm7);
-        } else {
-            a.movups_xm(dst, Reg::Rbx, vf_off(r));
+    // Where the two operands are: with AVX2 in any registers, and else in `Xmm0` and `Xmm1`.
+    let operands = core::cell::Cell::new((Xmm::Xmm0, Xmm::Xmm1));
+    let set = |a: &mut Asm, first: bool, xmm: Xmm| {
+        let scratch = if first { Xmm::Xmm0 } else { Xmm::Xmm1 };
+        let at = if a.avx2 { xmm } else { scratch };
+        if at != xmm {
+            a.movaps_xx(at, xmm);
         }
+        let (x, y) = operands.get();
+        operands.set(if first { (at, y) } else { (x, at) });
     };
-    // These load the first operand into `Xmm0` and the second into `Xmm1`, and return
-    // whether it is known to be zero in every lane of `dest` (`vf00`).
-    let load_lhs = |a: &mut Asm, fs: u8, vfc: &VuVfCache, dest: FieldMask| -> bool {
-        let r = fs & 0x1F;
-        load_vf(a, Xmm::Xmm0, r, vfc);
-        r == 0 && dest.0 & 1 == 0
+    // These load the operands, and return whether one is known to be zero in every lane of
+    // `dest` (`vf00`).
+    let load_lhs = |a: &mut Asm, fs: u8, vfc: &mut VuVfCache, dest: FieldMask| -> bool {
+        let xmm = emit_read_vf(a, fs, pinned, vfc);
+        set(a, true, xmm);
+        fs & 0x1F == 0 && dest.0 & 1 == 0
     };
     let load_rhs = |a: &mut Asm, rhs: Rhs, dest: FieldMask, vfc: &mut VuVfCache| -> bool {
         match rhs {
             Rhs::Vec(ft) => {
-                let r = ft & 0x1F;
-                load_vf(a, Xmm::Xmm1, r, vfc);
-                r == 0 && dest.0 & 1 == 0
+                let xmm = emit_read_vf(a, ft, pinned, vfc);
+                set(a, false, xmm);
+                ft & 0x1F == 0 && dest.0 & 1 == 0
             }
             Rhs::Bc(ft, bc) => {
-                let r = ft & 0x1F;
-                if r != 0 && pinned.get(r).is_none() && vfc.exact_reg != r && vfc.bc_reg != r {
-                    // The other lanes of this register are often broadcast next.
-                    a.movups_xm(Xmm::Xmm7, Reg::Rbx, vf_off(r));
-                    vfc.bc_reg = r;
-                }
-                let cached = pinned.get(r).or(match r {
-                    0 => None,
-                    _ if vfc.exact_reg == r => Some(Xmm::Xmm6),
-                    _ if vfc.bc_reg == r => Some(Xmm::Xmm7),
-                    _ => None,
-                });
-                if let Some(xmm) = cached.filter(|_| a.avx2) {
+                let xmm = emit_read_vf(a, ft, pinned, vfc);
+                if a.avx2 {
                     a.vpermilps_xxi(Xmm::Xmm1, xmm, bc_shuf(bc));
                 } else {
-                    load_vf(a, Xmm::Xmm1, r, vfc);
+                    a.movaps_xx(Xmm::Xmm1, xmm);
                     a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, bc_shuf(bc));
                 }
-                r == 0 && bc.index() < 3
+                set(a, false, Xmm::Xmm1);
+                ft & 0x1F == 0 && bc.index() < 3
             }
-            Rhs::ImmI => {
-                a.movss_xm(Xmm::Xmm1, Reg::Rbp, OFF_I_REG);
-                a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00);
-                false
-            }
-            Rhs::RegQ => {
-                emit_fdiv_check_commit(a, cycle_idx);
-                a.movss_xm(Xmm::Xmm1, Reg::Rbp, OFF_Q);
-                a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00);
+            Rhs::ImmI | Rhs::RegQ => {
+                let mut from = OFF_I_REG;
+                if matches!(rhs, Rhs::RegQ) {
+                    emit_fdiv_check_commit(a, cycle_idx);
+                    from = OFF_Q;
+                }
+                if a.avx2 {
+                    a.vbroadcastss_xm(Xmm::Xmm1, Reg::Rbp, from);
+                } else {
+                    a.movss_xm(Xmm::Xmm1, Reg::Rbp, from);
+                    a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x00);
+                }
+                set(a, false, Xmm::Xmm1);
                 false
             }
         }
+    };
+    // Puts the operands into `Xmm0` and `Xmm1`.
+    let to_scratch = |a: &mut Asm| {
+        let (x, y) = operands.get();
+        if x != Xmm::Xmm0 {
+            a.movaps_xx(Xmm::Xmm0, x);
+        }
+        if y != Xmm::Xmm1 {
+            a.movaps_xx(Xmm::Xmm1, y);
+        }
+        operands.set((Xmm::Xmm0, Xmm::Xmm1));
     };
 
     let write_vf_or_acc =
         |a: &mut Asm, dest: FieldMask, fd: Option<u8>, src: Xmm, vfc: &mut VuVfCache| {
             if let Some(reg) = fd {
-                let r = reg & 0x1F;
-                if r != 0 {
-                    emit_masked_store_vec(a, Reg::Rbx, vf_off(r), dest, src);
-                    if dest.0 & 0x0F != 0 {
-                        a.movaps_xx(Xmm::Xmm6, src);
-                        vfc.exact_reg = r;
-                        if vfc.bc_reg == r {
-                            vfc.bc_reg = 0;
-                        }
-                    }
-                }
+                emit_write_vf(a, reg, dest, src, vfc);
             } else {
                 let m = dest.0 & 0x0F;
                 if m == 0x0F {
-                    a.movaps_xx(Xmm::Xmm11, src);
+                    if src != Xmm::Xmm11 {
+                        a.movaps_xx(Xmm::Xmm11, src);
+                    }
                 } else if m != 0 {
-                    emit_keep_lanes(a, src, Xmm::Xmm11, m);
-                    a.movaps_xx(Xmm::Xmm11, src);
+                    if a.avx2 {
+                        let keep = !m.reverse_bits() >> 4;
+                        a.vblendps_xxxi(Xmm::Xmm11, src, Xmm::Xmm11, keep);
+                    } else {
+                        emit_keep_lanes(a, src, Xmm::Xmm11, m);
+                        a.movaps_xx(Xmm::Xmm11, src);
+                    }
                 }
             }
         };
@@ -4500,30 +4579,42 @@ fn emit_upper(
         }
         let (entry, back) = (a.new_label(), a.new_label());
         let subtract = matches!(op, FloatOp::Sub | FloatOp::Msub);
+        let (x, y) = operands.get();
+        // Where a result that replaces the whole register goes at once.
+        let whole = match fd.map(|r| r & 0x1F) {
+            _ if dest.0 & 0x0F != 0x0F => None,
+            None => Some(Xmm::Xmm11),
+            Some(0) => None,
+            Some(r) => Some(vfc.take(r)),
+        };
+        let result;
         if op == FloatOp::Mul || zero {
             let plain = match op {
                 FloatOp::Mul => V::Mul,
                 FloatOp::Sub => V::Sub,
                 _ => V::Add,
             };
-            a.v_xxx(plain, Xmm::Xmm2, Xmm::Xmm0, Xmm::Xmm1);
-            emit_ieee_guard_avx(a, Xmm::Xmm2, dest, entry);
-            a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
-        } else if matches!(op, FloatOp::Madd | FloatOp::Msub) {
-            a.v_xxx(V::Mul, Xmm::Xmm2, Xmm::Xmm0, Xmm::Xmm1);
-            let xy = (Xmm::Xmm11, Xmm::Xmm2);
-            emit_ps2_addsub_avx2(a, xy, Xmm::Xmm0, subtract, dest, entry);
+            // The cold path needs the operands.
+            result = whole.filter(|&to| to != x && to != y).unwrap_or(Xmm::Xmm2);
+            a.v_xxx(plain, result, x, y);
+            emit_ieee_guard_avx(a, result, dest, entry);
         } else {
-            let xy = (Xmm::Xmm0, Xmm::Xmm1);
-            emit_ps2_addsub_avx2(a, xy, Xmm::Xmm2, subtract, dest, entry);
+            result = whole.unwrap_or(Xmm::Xmm0);
+            if matches!(op, FloatOp::Madd | FloatOp::Msub) {
+                a.v_xxx(V::Mul, Xmm::Xmm2, x, y);
+                let (xy, to) = ((Xmm::Xmm11, Xmm::Xmm2), (Xmm::Xmm0, result));
+                emit_ps2_addsub_avx2(a, xy, to, subtract, dest, entry);
+            } else {
+                emit_ps2_addsub_avx2(a, (x, y), (Xmm::Xmm2, result), subtract, dest, entry);
+            }
         }
         a.bind(back);
-        let regs = FloatRegs::Avx(dest);
+        let regs = FloatRegs::Avx(dest, x, y, result);
         colds.borrow_mut().push(ColdFloat { entry, back, op, regs });
+        write_vf_or_acc(a, dest, fd, result, vfc);
         if track {
-            emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
+            emit_schedule_mac(a, whole.unwrap_or(result), dest.0, cycle_idx, mac_mode);
         }
-        write_vf_or_acc(a, dest, fd, Xmm::Xmm0, vfc);
     };
     let emit_fmac_addsub = |a: &mut Asm,
                             dest: FieldMask,
@@ -4793,91 +4884,72 @@ fn emit_upper(
         UpperOp::Opmula { fs, ft } => {
             // a = [s.y, s.z, s.x, ?] (0xC9), b = [t.z, t.x, t.y, ?] (0xD2)
             load_lhs(a, fs, vfc, FieldMask::XYZ);
-            a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0xC9);
             load_rhs(a, Rhs::Vec(ft), FieldMask::XYZ, vfc);
+            to_scratch(a);
+            a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0xC9);
             a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xD2);
             emit_fmac_mul(a, FieldMask::XYZ, None, vfc);
         }
         UpperOp::Opmsub { fd, fs, ft } => {
             load_lhs(a, fs, vfc, FieldMask::XYZ);
-            a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0xC9);
             load_rhs(a, Rhs::Vec(ft), FieldMask::XYZ, vfc);
+            to_scratch(a);
+            a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0xC9);
             a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xD2);
             emit_fmac_msub(a, FieldMask::XYZ, Some(fd), vfc);
         }
         UpperOp::Max { dest, fd, fs, ft } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
-            } else {
-                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            }
+            load_lhs(a, fs, vfc, dest);
             load_rhs(a, Rhs::Vec(ft), dest, vfc);
+            to_scratch(a);
             emit_ps2_minmax(a, false);
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::MaxBc { dest, fd, fs, ft, bc } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
-            } else {
-                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            }
+            load_lhs(a, fs, vfc, dest);
             load_rhs(a, Rhs::Bc(ft, bc), dest, vfc);
+            to_scratch(a);
             emit_ps2_minmax(a, false);
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::MaxI { dest, fd, fs } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
-            } else {
-                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            }
+            load_lhs(a, fs, vfc, dest);
             load_rhs(a, Rhs::ImmI, dest, vfc);
+            to_scratch(a);
             emit_ps2_minmax(a, false);
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::Mini { dest, fd, fs, ft } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
-            } else {
-                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            }
+            load_lhs(a, fs, vfc, dest);
             load_rhs(a, Rhs::Vec(ft), dest, vfc);
+            to_scratch(a);
             emit_ps2_minmax(a, true);
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::MiniBc { dest, fd, fs, ft, bc } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
-            } else {
-                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            }
+            load_lhs(a, fs, vfc, dest);
             load_rhs(a, Rhs::Bc(ft, bc), dest, vfc);
+            to_scratch(a);
             emit_ps2_minmax(a, true);
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::MiniI { dest, fd, fs } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
-            } else {
-                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            }
+            load_lhs(a, fs, vfc, dest);
             load_rhs(a, Rhs::ImmI, dest, vfc);
+            to_scratch(a);
             emit_ps2_minmax(a, true);
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::Abs { dest, ft, fs } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
-            } else {
-                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            }
+            let from = emit_read_vf(a, fs, pinned, vfc);
+            a.movaps_xx(Xmm::Xmm0, from);
             a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ABS_MASK);
             a.andps_xx(Xmm::Xmm0, Xmm::Xmm1);
             write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0, vfc);
         }
         UpperOp::Itof { dest, ft, fs, frac_bits } => {
-            a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            a.cvtdq2ps_xx(Xmm::Xmm0, Xmm::Xmm0);
+            let from = emit_read_vf(a, fs, pinned, vfc);
+            a.cvtdq2ps_xx(Xmm::Xmm0, from);
             match frac_bits {
                 4 => {
                     a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ITOF4_SCALE);
@@ -4896,11 +4968,8 @@ fn emit_upper(
             write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0, vfc);
         }
         UpperOp::Ftoi { dest, ft, fs, frac_bits } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm6);
-            } else {
-                a.movups_xm(Xmm::Xmm0, Reg::Rbx, vf_off(fs));
-            }
+            let from = emit_read_vf(a, fs, pinned, vfc);
+            a.movaps_xx(Xmm::Xmm0, from);
             a.movaps_xx(Xmm::Xmm4, Xmm::Xmm0);
             match frac_bits {
                 4 => {
@@ -5007,6 +5076,8 @@ fn emit_lower(
     is_vu1: bool,
     step_checked: bool,
     commit_status: bool,
+    pinned: &PinnedVfs,
+    vfc: &mut VuVfCache,
     colds: &mut Vec<ColdFloat>,
 ) {
     match op {
@@ -5217,15 +5288,21 @@ fn emit_lower(
         }
         LowerOp::Move { dest, ft, fs } => {
             if (ft & 0x1F) != 0 {
-                emit_load_vf(a, Xmm::Xmm0, fs, saved_vf);
-                emit_masked_store_vec(a, Reg::Rbx, vf_off(ft), dest, Xmm::Xmm0);
+                let from = emit_read_vf_lower(a, fs, saved_vf, pinned, vfc);
+                if from != Xmm::Xmm0 {
+                    a.movaps_xx(Xmm::Xmm0, from);
+                }
+                emit_write_vf(a, ft, dest, Xmm::Xmm0, vfc);
             }
         }
         LowerOp::Mr32 { dest, ft, fs } => {
             if (ft & 0x1F) != 0 {
-                emit_load_vf(a, Xmm::Xmm0, fs, saved_vf);
+                let from = emit_read_vf_lower(a, fs, saved_vf, pinned, vfc);
+                if from != Xmm::Xmm0 {
+                    a.movaps_xx(Xmm::Xmm0, from);
+                }
                 a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0x39); // [y, z, w, x]
-                emit_masked_store_vec(a, Reg::Rbx, vf_off(ft), dest, Xmm::Xmm0);
+                emit_write_vf(a, ft, dest, Xmm::Xmm0, vfc);
             }
         }
         LowerOp::Lq { dest, ft, is, offset } => {
@@ -5236,8 +5313,7 @@ fn emit_lower(
                 }
                 a.and_ri32(Reg::Rax, data_qw_mask);
                 a.shl_ri32(Reg::Rax, 4);
-                a.movups_xm_sib(Xmm::Xmm0, Reg::R15, Reg::Rax, 0, 0);
-                emit_masked_store_vec(a, Reg::Rbx, vf_off(ft), dest, Xmm::Xmm0);
+                emit_lq(a, ft, dest, vfc);
             }
         }
         LowerOp::Sq { dest, fs, it, offset } => {
@@ -5247,8 +5323,8 @@ fn emit_lower(
             }
             a.and_ri32(Reg::Rax, data_qw_mask);
             a.shl_ri32(Reg::Rax, 4);
-            emit_load_vf(a, Xmm::Xmm0, fs, saved_vf);
-            emit_masked_store_sib(a, Reg::R15, Reg::Rax, 0, dest, Xmm::Xmm0);
+            let from = emit_read_vf_lower(a, fs, saved_vf, pinned, vfc);
+            emit_sq(a, dest, from);
         }
         LowerOp::Lqi { dest, ft, is } => {
             a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
@@ -5260,8 +5336,7 @@ fn emit_lower(
             if (ft & 0x1F) != 0 {
                 a.and_ri32(Reg::Rax, data_qw_mask);
                 a.shl_ri32(Reg::Rax, 4);
-                a.movups_xm_sib(Xmm::Xmm0, Reg::R15, Reg::Rax, 0, 0);
-                emit_masked_store_vec(a, Reg::Rbx, vf_off(ft), dest, Xmm::Xmm0);
+                emit_lq(a, ft, dest, vfc);
             }
         }
         LowerOp::Sqi { dest, fs, it } => {
@@ -5273,8 +5348,8 @@ fn emit_lower(
             }
             a.and_ri32(Reg::Rax, data_qw_mask);
             a.shl_ri32(Reg::Rax, 4);
-            emit_load_vf(a, Xmm::Xmm0, fs, saved_vf);
-            emit_masked_store_sib(a, Reg::R15, Reg::Rax, 0, dest, Xmm::Xmm0);
+            let from = emit_read_vf_lower(a, fs, saved_vf, pinned, vfc);
+            emit_sq(a, dest, from);
         }
         LowerOp::Lqd { dest, ft, is } => {
             a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
@@ -5285,8 +5360,7 @@ fn emit_lower(
             if (ft & 0x1F) != 0 {
                 a.and_ri32(Reg::Rax, data_qw_mask);
                 a.shl_ri32(Reg::Rax, 4);
-                a.movups_xm_sib(Xmm::Xmm0, Reg::R15, Reg::Rax, 0, 0);
-                emit_masked_store_vec(a, Reg::Rbx, vf_off(ft), dest, Xmm::Xmm0);
+                emit_lq(a, ft, dest, vfc);
             }
         }
         LowerOp::Sqd { dest, fs, it } => {
@@ -5297,8 +5371,8 @@ fn emit_lower(
             }
             a.and_ri32(Reg::Rax, data_qw_mask);
             a.shl_ri32(Reg::Rax, 4);
-            emit_load_vf(a, Xmm::Xmm0, fs, saved_vf);
-            emit_masked_store_sib(a, Reg::R15, Reg::Rax, 0, dest, Xmm::Xmm0);
+            let from = emit_read_vf_lower(a, fs, saved_vf, pinned, vfc);
+            emit_sq(a, dest, from);
         }
         LowerOp::Mtir { it, fs, fsf } => {
             if (it & 0x0F) != 0 {
@@ -5316,7 +5390,7 @@ fn emit_lower(
                 a.movsx_rm16_32(Reg::Rax, Reg::R12, vi_off(is));
                 a.movd_xr32(Xmm::Xmm0, Reg::Rax);
                 a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0x00);
-                emit_masked_store_vec(a, Reg::Rbx, vf_off(ft), dest, Xmm::Xmm0);
+                emit_write_vf(a, ft, dest, Xmm::Xmm0, vfc);
             }
         }
         LowerOp::Ilw { dest, it, is, offset } => {
@@ -5468,7 +5542,7 @@ fn emit_lower(
             if (ft & 0x1F) != 0 {
                 a.movss_xm(Xmm::Xmm0, Reg::Rbp, OFF_P_REG);
                 a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0x00);
-                emit_masked_store_vec(a, Reg::Rbx, vf_off(ft), dest, Xmm::Xmm0);
+                emit_write_vf(a, ft, dest, Xmm::Xmm0, vfc);
             }
         }
         LowerOp::Efu { op, fs, fsf } => {
@@ -5491,8 +5565,7 @@ fn emit_lower(
             a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
             // Restore pinned XMM constants, live `acc` (`Xmm11`), and optional `R8`.
             a.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_ABS_MASK);
-            a.movups_xm(Xmm::Xmm9, Reg::Rbp, OFF_IEEE_LIMIT);
-            a.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_EXP_MASK);
+            emit_load_exp_constants(a);
             a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
             a.movups_xm(Xmm::Xmm11, Reg::Rax, 0);
             if step_checked {
@@ -6122,18 +6195,36 @@ mod tests {
             vu_i.i = value(&mut next);
             vu_i.q = value(&mut next);
             let mut words = Vec::new();
+            // Products for the accumulator, with a sum or a move of their operands after them.
+            let (mut want_mula, mut want_sum) = (false, false);
             while words.len() < 1 + round as usize % 16 {
                 let upper = next() & 0x01FF_FFFF;
-                match decode_upper(upper).1 {
-                    Some(op) if op != UpperOp::Nop && can_inline_upper(op) => {}
-                    _ => continue,
+                let Some(op) = decode_upper(upper).1 else { continue };
+                if op == UpperOp::Nop || !can_inline_upper(op) {
+                    continue;
                 }
+                let mula = matches!(op, UpperOp::Mula { .. } | UpperOp::MulaBc { .. });
+                let sum = matches!(
+                    op,
+                    UpperOp::Madd { .. }
+                        | UpperOp::MaddBc { .. }
+                        | UpperOp::MaddaBc { .. }
+                        | UpperOp::MsubBc { .. }
+                );
+                if want_mula && !mula || want_sum && !sum {
+                    continue;
+                }
+                want_mula = !mula && next() % 4 == 0;
+                want_sum = mula && next() % 4 != 0;
+                // MOVE.xyzw
+                let mov = (0x40u32 << 25) | (0xF << 21) | (next() & 0x001F_F800) | (0x0C << 6);
                 let fdiv = (0x40u32 << 25) | (next() & 0x01FF_F800) | (0x0E << 6) | 0x3C;
                 match next() % 8 {
                     k @ 0..3 => {
                         words.push((upper, fdiv + k));
                         words.push((0x2FF, l_waitq));
                     }
+                    3 => words.push((upper, mov | 0x3C)),
                     _ => words.push((upper, l_nop)),
                 }
             }
@@ -6151,6 +6242,8 @@ mod tests {
                 let mut vu_j = started.clone();
                 let mut jit = VuJit::new(unit).expect("VuJit initializes");
                 jit.asm.avx2 &= avx2;
+                // The trampolines load constants by it.
+                jit.invalidate_all();
                 jit.catch_up(&mut vu_j, cut);
                 // A savestate or a full cache throws the code away between two blocks.
                 if round % 4 < 2 {

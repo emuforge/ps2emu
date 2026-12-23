@@ -1893,3 +1893,11 @@ fn ee_sif_set_dma_queues_back_to_back_transfers_without_dropping() {
     assert_eq!(rd_iop(iop_dst3), 0x3300_0000);
     assert_eq!(rd_iop(iop_dst3 + 252), 0x3300_003F);
 }
+
+/// The recompiler copies a thread's frame fast only where it finds this very loop.
+#[test]
+fn the_kernel_has_the_copy_that_the_recompiler_knows() {
+    let kernel = ps2_bios::build().ee_kernel.image;
+    let copy: Vec<u8> = ps2_ee_jit::FRAME_COPY.iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(kernel.windows(copy.len()).filter(|w| *w == copy).count(), 1);
+}
