@@ -5910,8 +5910,10 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         return 0;
     }
 
-    let before = bus.jit_signal_state();
-    let mut mem = IoOrScratchpad(bus);
+    let mut mem = IoOrScratchpad::new(bus, phys, now);
+    // Such an access changes nothing but the scratchpad, or VU0 with COP2's.
+    let quiet = mem.as_is && !matches!(opc, op::LQC2 | op::SQC2);
+    let before = if quiet { Default::default() } else { mem.bus.jit_signal_state() };
     let mut loaded_u32: Option<u32> = None;
     let cost = match opc {
         op::LB => {
@@ -5982,11 +5984,15 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         op::LQC2 => {
             let (v, c) = mem.read128(phys, now);
             let words = [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32];
-            mem.0.lqc2(rt as u8, words, now);
+            mem.bus.lqc2(rt as u8, words, now);
             c
         }
         _ => 0,
     };
+    if quiet {
+        ctx.poll_streak = 0;
+        return u32::from(bus.has_dirty_ram_pages());
+    }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
     if after != before || bus.has_dirty_ram_pages() {
@@ -6044,8 +6050,10 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     let rt = ((opc_and_rt >> 8) & 0x1F) as usize;
     ctx.poll_streak = 0;
 
-    let before = bus.jit_signal_state();
-    let mut mem = IoOrScratchpad(bus);
+    let mut mem = IoOrScratchpad::new(bus, phys, now);
+    // Such an access changes nothing but the scratchpad, or VU0 with COP2's.
+    let quiet = mem.as_is && !matches!(opc, op::LQC2 | op::SQC2);
+    let before = if quiet { Default::default() } else { mem.bus.jit_signal_state() };
     let cost = match opc {
         op::SB => mem.write8(phys, gprs[rt].lo_u64() as u8, now),
         op::SH => mem.write16(phys, gprs[rt].lo_u64() as u16, now),
@@ -6058,7 +6066,7 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
             mem.write32(phys, fpr[rt], now)
         }
         op::SQC2 => {
-            let words = mem.0.sqc2(rt as u8, now);
+            let words = mem.bus.sqc2(rt as u8, now);
             let val = u128::from(words[0])
                 | (u128::from(words[1]) << 32)
                 | (u128::from(words[2]) << 64)
@@ -6067,6 +6075,9 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
         }
         _ => 0,
     };
+    if quiet {
+        return u32::from(bus.has_dirty_ram_pages());
+    }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
     u32::from(after != before || cost != 0 || bus.has_dirty_ram_pages())

@@ -6308,8 +6308,10 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         }
         return 0;
     }
-    let before = bus.jit_signal_state();
-    let mut mem = IoOrScratchpad(bus);
+    let mut mem = IoOrScratchpad::new(bus, phys, now);
+    // Such an access changes nothing but the scratchpad, or VU0 with COP2's.
+    let quiet = mem.as_is && !matches!(opc, op::LQC2 | op::SQC2);
+    let before = if quiet { Default::default() } else { mem.bus.jit_signal_state() };
     let mut loaded_u32: Option<u32> = None;
     let cost = match opc {
         op::LB => {
@@ -6380,11 +6382,15 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         op::LQC2 => {
             let (v, c) = mem.read128(phys, now);
             let words = [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32];
-            mem.0.lqc2(rt as u8, words, now);
+            mem.bus.lqc2(rt as u8, words, now);
             c
         }
         _ => 0,
     };
+    if quiet {
+        ctx.poll_streak = 0;
+        return u32::from(ctx.dma_wrote_ram(bus, phys));
+    }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
     if after != before || ctx.dma_wrote_ram(bus, phys) {
@@ -6445,8 +6451,10 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     let rt = ((opc_and_rt >> 8) & 0x1F) as usize;
     ctx.poll_streak = 0;
 
-    let before = bus.jit_signal_state();
-    let mut mem = IoOrScratchpad(bus);
+    let mut mem = IoOrScratchpad::new(bus, phys, now);
+    // Such an access changes nothing but the scratchpad, or VU0 with COP2's.
+    let quiet = mem.as_is && !matches!(opc, op::LQC2 | op::SQC2);
+    let before = if quiet { Default::default() } else { mem.bus.jit_signal_state() };
     let cost = match opc {
         op::SB => mem.write8(phys, gprs[rt].lo_u64() as u8, now),
         op::SH => mem.write16(phys, gprs[rt].lo_u64() as u16, now),
@@ -6459,7 +6467,7 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
             mem.write32(phys, fpr[rt], now)
         }
         op::SQC2 => {
-            let words = mem.0.sqc2(rt as u8, now);
+            let words = mem.bus.sqc2(rt as u8, now);
             let val = u128::from(words[0])
                 | (u128::from(words[1]) << 32)
                 | (u128::from(words[2]) << 64)
@@ -6468,6 +6476,9 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
         }
         _ => 0,
     };
+    if quiet {
+        return u32::from(ctx.dma_wrote_ram(bus, phys));
+    }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
     u32::from(after != before || cost != 0 || ctx.dma_wrote_ram(bus, phys))
@@ -8128,6 +8139,8 @@ mod tests {
         /// that it was brought up to in the first word.
         spr_dma: bool,
         spr_caught_up_at: Vec<Cycle>,
+        /// The first quadword of the scratchpad that DMA does not use.
+        spr_free_from: u32,
     }
 
     impl Vu0MockBus {
@@ -8148,6 +8161,7 @@ mod tests {
                 cop2_deadline: None,
                 spr_dma: false,
                 spr_caught_up_at: Vec::new(),
+                spr_free_from: u32::MAX,
             }
         }
 
@@ -8219,6 +8233,12 @@ mod tests {
                 self.spr_caught_up_at.push(now);
                 self.scratchpad[..4].copy_from_slice(&(now as u32).to_le_bytes());
             }
+            &mut self.scratchpad
+        }
+        fn scratchpad_dma_can_wait(&self, offset: u32, _now: Cycle) -> bool {
+            offset >= self.spr_free_from
+        }
+        fn scratchpad_as_is(&mut self) -> &mut [u8] {
             &mut self.scratchpad
         }
         fn fast_scratchpad_mut(&mut self) -> Option<&mut [u8]> {
@@ -9311,8 +9331,9 @@ mod tests {
 
     #[test]
     fn scratchpad_dma_is_caught_up_at_the_accesses_and_nowhere_else() {
-        let run = |compiled: bool| {
+        let run = |compiled: bool, free_from: u32| {
             let mut bus = Vu0MockBus::new();
+            bus.spr_free_from = free_from;
             bus.write_words(
                 0x1000,
                 &[
@@ -9349,8 +9370,12 @@ mod tests {
             }
             (bus.spr_caught_up_at, bus.scratchpad, ee.gpr)
         };
-        let interpreter = run(false);
+        let interpreter = run(false, u32::MAX);
         assert_eq!(interpreter.0.len(), 3 * 16);
-        assert!(run(true) == interpreter);
+        assert!(run(true, u32::MAX) == interpreter);
+        // Two of the three accesses are to a quadword that DMA does not use.
+        let compiled = run(true, 16);
+        assert_eq!(compiled.0.len(), 16);
+        assert!(compiled.1[4..] == interpreter.1[4..] && compiled.2 == interpreter.2);
     }
 }
