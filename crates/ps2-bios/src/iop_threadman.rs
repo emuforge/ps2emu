@@ -14,13 +14,14 @@
 
 use crate::iop_kernel::sparse_exports;
 use crate::iop_state::{
-    IOP_DMA_DICR, IOP_DMA_DICR2, IOP_I_MASK, IOP_I_STAT, STATE_DMA_INTR_TABLE, STATE_EXCEP_TABLE,
-    STATE_INTR_DEPTH, STATE_INTR_TABLE, STATE_TH_ALARM_TABLE, STATE_TH_CUR_TID, STATE_TH_EF_TABLE,
-    STATE_TH_FPL_TABLE, STATE_TH_MBX_TABLE, STATE_TH_READY_SEQ, STATE_TH_SEMA_TABLE,
-    STATE_TH_SYS_STATUS, STATE_TH_SYSTIME_HI, STATE_TH_SYSTIME_LO, STATE_TH_TCB_TABLE,
-    STATE_TH_TICK_FN, STATE_TH_VPL_TABLE, STATE_TH_WAIT_AUX, STATE_TIMR_HANDLERS,
-    STATE_VBLANK_END_CNT, STATE_VBLANK_HANDLERS, STATE_VBLANK_POLL_FN, STATE_VBLANK_START_CNT,
-    STATE_VBLANK_STATE, STATE_VBLANK_WAITERS,
+    IOP_DMA_DICR, IOP_DMA_DICR2, IOP_I_MASK, IOP_I_STAT, IOP_TMR5_COUNT, IOP_TMR5_MODE,
+    STATE_DMA_INTR_TABLE, STATE_EXCEP_TABLE, STATE_INTR_DEPTH, STATE_INTR_TABLE,
+    STATE_TH_ALARM_TABLE, STATE_TH_CUR_TID, STATE_TH_EF_TABLE, STATE_TH_FPL_TABLE,
+    STATE_TH_MBX_TABLE, STATE_TH_READY_SEQ, STATE_TH_SEMA_TABLE, STATE_TH_SYS_STATUS,
+    STATE_TH_SYSTIME_HI, STATE_TH_SYSTIME_HW_LAST, STATE_TH_SYSTIME_LO, STATE_TH_TCB_TABLE,
+    STATE_TH_TICK_FN, STATE_TH_VPL_TABLE, STATE_TH_WAIT_AUX, STATE_TIMR_ALLOC_MASK,
+    STATE_TIMR_HANDLERS, STATE_VBLANK_END_CNT, STATE_VBLANK_HANDLERS, STATE_VBLANK_POLL_FN,
+    STATE_VBLANK_START_CNT, STATE_VBLANK_STATE, STATE_VBLANK_WAITERS,
 };
 use crate::irx::{
     EXPORT_NAME_LOADCORE, EXPORT_NAME_SYSMEM, EXPORT_NAME_THBASE, EXPORT_NAME_THEVENT,
@@ -413,6 +414,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     let sub_vpl_try_alloc = b.asm.new_label();
     let sub_mul32 = b.asm.new_label();
     let sub_usec_to_ticks = b.asm.new_label();
+    let sub_sync_systime = b.asm.new_label();
     let sub_div64_u32 = b.asm.new_label();
     let sub_start_common = b.asm.new_label();
 
@@ -574,6 +576,16 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // `EXCEPMAN`'s `STATE_EXCEP_TABLE[0]`.
     b.la_reloc(reg::T0, lbl_irq_handler);
     b.asm.sw(reg::T0, reg::ZERO, STATE_EXCEP_TABLE);
+
+    // Reserve 32-bit IOP hardware Timer 5 in `STATE_TIMR_ALLOC_MASK` (bit 5)
+    // and start it free-running at 1:1 36.864 MHz (`mode = 0`, no IRQs) to back
+    // `GetSystemTime`, `GetSystemTimeLow`, `DelayThread`, and `SetAlarm`.
+    b.asm.lw(reg::T0, reg::ZERO, STATE_TIMR_ALLOC_MASK);
+    b.asm.li32(reg::T1, IOP_TMR5_MODE); // fills load-delay slot of $t0
+    b.asm.ori(reg::T0, reg::T0, 1 << 5);
+    b.asm.sw(reg::T0, reg::ZERO, STATE_TIMR_ALLOC_MASK);
+    b.asm.sw(reg::ZERO, reg::T1, 0);
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_TH_SYSTIME_HW_LAST);
 
     for exp in [exp_thbase, exp_thsemap, exp_thevent, exp_thmsgbx, exp_thvpool, exp_thfpool] {
         b.la_reloc(reg::A0, exp);
@@ -1453,7 +1465,6 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.mov(reg::T9, reg::RA);
     b.asm.bal(sub_usec_to_ticks); // ($v0 = lo, $v1 = hi)
     b.asm.nop();
-    b.asm.mov(reg::RA, reg::T9);
     // Ensure at least 1 tick delta so `DelayThread(0)` still yields cleanly.
     let dly_nz = b.asm.new_label();
     b.asm.or(reg::T0, reg::V0, reg::V1);
@@ -1461,11 +1472,14 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.addiu(reg::V0, reg::ZERO, 1);
     b.asm.bind(dly_nz);
+    // Sync `STATE_TH_SYSTIME_LO/HI` to live 36.864 MHz Timer 5.
+    b.asm.mov(reg::T0, reg::ZERO);
+    b.asm.bal(sub_sync_systime); // returns $t2 = lo, $t3 = hi; preserves $v0, $v1, $t9
+    b.asm.nop();
+    b.asm.mov(reg::RA, reg::T9);
     // target = systime + (v1:v0)
-    b.asm.lw(reg::T2, reg::ZERO, STATE_TH_SYSTIME_LO);
-    b.asm.lw(reg::T3, reg::ZERO, STATE_TH_SYSTIME_HI);
     b.asm.lw(reg::T4, reg::ZERO, STATE_TH_CUR_TID);
-    b.asm.addu(reg::T5, reg::T2, reg::V0); // target_lo
+    b.asm.addu(reg::T5, reg::T2, reg::V0); // target_lo (fills $t4 load-delay)
     b.asm.sltu(reg::T6, reg::T5, reg::T2); // carry
     b.asm.addu(reg::T7, reg::T3, reg::V1);
     b.asm.addu(reg::T7, reg::T7, reg::T6); // target_hi
@@ -1484,31 +1498,26 @@ pub fn build_threadman_irx() -> Vec<u8> {
 
     // ------------------------------------------------------------------------
     // `thbase 22h` GetSystemTime($a0 = SysClock*) -> 0
-    // Advances monotonic system time by 64 ticks so busy-wait loops observe progress.
+    // Syncs 64-bit system clock against 32-bit hardware Timer 5 (36.864 MHz),
+    // falling back to +64 ticks in standalone `IopTestVm` without hardware timers.
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_get_systime);
     b.asm.mfc0(reg::T8, cop0::STATUS);
-    b.asm.nop();
+    b.asm.mov(reg::T7, reg::RA); // save $ra (fills $t8 load-delay)
     b.asm.andi(reg::T9, reg::T8, 0xFFFE);
     b.asm.mtc0(reg::T9, cop0::STATUS);
+    b.asm.addiu(reg::T0, reg::ZERO, 64);
+    b.asm.bal(sub_sync_systime); // returns $t2 = lo, $t3 = hi
     b.asm.nop();
-    b.asm.lw(reg::T0, reg::ZERO, STATE_TH_SYSTIME_LO);
-    b.asm.lw(reg::T1, reg::ZERO, STATE_TH_SYSTIME_HI);
-    b.asm.nop();
-    b.asm.addiu(reg::T2, reg::T0, 64);
-    b.asm.sltu(reg::T3, reg::T2, reg::T0);
-    b.asm.addu(reg::T1, reg::T1, reg::T3);
-    b.asm.sw(reg::T2, reg::ZERO, STATE_TH_SYSTIME_LO);
-    b.asm.sw(reg::T1, reg::ZERO, STATE_TH_SYSTIME_HI);
     let gst_null = b.asm.new_label();
     b.asm.beq(reg::A0, reg::ZERO, gst_null);
     b.asm.nop();
     b.asm.sw(reg::T2, reg::A0, 0);
-    b.asm.sw(reg::T1, reg::A0, 4);
+    b.asm.sw(reg::T3, reg::A0, 4);
     b.asm.bind(gst_null);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.mtc0(reg::T8, cop0::STATUS);
-    b.asm.jr(reg::RA);
+    b.asm.jr(reg::T7);
     b.asm.nop();
 
     // ------------------------------------------------------------------------
@@ -1540,21 +1549,25 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.nop();
 
     b.asm.bind(sa_found);
-    b.asm.lw(reg::T2, reg::A0, 0); // delta_lo
-    b.asm.lw(reg::T3, reg::A0, 4); // delta_hi
-    b.asm.lw(reg::T4, reg::ZERO, STATE_TH_SYSTIME_LO);
-    b.asm.lw(reg::T5, reg::ZERO, STATE_TH_SYSTIME_HI);
+    b.asm.mov(reg::T6, reg::T0); // save alarm slot ptr
+    b.asm.mov(reg::T7, reg::RA); // save $ra
+    b.asm.mov(reg::T0, reg::ZERO);
+    b.asm.bal(sub_sync_systime); // returns $t2 = now_lo, $t3 = now_hi
     b.asm.nop();
-    b.asm.addu(reg::T6, reg::T4, reg::T2);
-    b.asm.sltu(reg::T7, reg::T6, reg::T4);
-    b.asm.addu(reg::T5, reg::T5, reg::T3);
-    b.asm.addu(reg::T5, reg::T5, reg::T7);
+    b.asm.mov(reg::RA, reg::T7);
+    b.asm.lw(reg::T4, reg::A0, 0); // delta_lo
+    b.asm.lw(reg::T5, reg::A0, 4); // delta_hi
+    b.asm.nop();
+    b.asm.addu(reg::T0, reg::T2, reg::T4); // target_lo
+    b.asm.sltu(reg::T1, reg::T0, reg::T2); // carry
+    b.asm.addu(reg::T3, reg::T3, reg::T5);
+    b.asm.addu(reg::T3, reg::T3, reg::T1); // target_hi
     b.asm.addiu(reg::T2, reg::ZERO, 1);
-    b.asm.sw(reg::T2, reg::T0, ALARM_ACTIVE);
-    b.asm.sw(reg::T6, reg::T0, ALARM_TARGET_LO);
-    b.asm.sw(reg::T5, reg::T0, ALARM_TARGET_HI);
-    b.asm.sw(reg::A1, reg::T0, ALARM_CB);
-    b.asm.sw(reg::A2, reg::T0, ALARM_ARG);
+    b.asm.sw(reg::T2, reg::T6, ALARM_ACTIVE);
+    b.asm.sw(reg::T0, reg::T6, ALARM_TARGET_LO);
+    b.asm.sw(reg::T3, reg::T6, ALARM_TARGET_HI);
+    b.asm.sw(reg::A1, reg::T6, ALARM_CB);
+    b.asm.sw(reg::A2, reg::T6, ALARM_ARG);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.mtc0(reg::T8, cop0::STATUS);
     b.asm.jr(reg::RA);
@@ -1682,9 +1695,16 @@ pub fn build_threadman_irx() -> Vec<u8> {
     // (observed in `thbase@0x0102:[0x2b, 0x2d]` retail IRX imports).
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_get_systime_low);
-    b.asm.lw(reg::V0, reg::ZERO, STATE_TH_SYSTIME_LO);
+    b.asm.mfc0(reg::T8, cop0::STATUS);
+    b.asm.mov(reg::T7, reg::RA); // save $ra (fills $t8 load-delay)
+    b.asm.andi(reg::T9, reg::T8, 0xFFFE);
+    b.asm.mtc0(reg::T9, cop0::STATUS);
+    b.asm.mov(reg::T0, reg::ZERO);
+    b.asm.bal(sub_sync_systime); // returns $t2 = lo, $t3 = hi
     b.asm.nop();
-    b.asm.jr(reg::RA);
+    b.asm.mov(reg::V0, reg::T2);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
+    b.asm.jr(reg::T7);
     b.asm.nop();
 
     // ------------------------------------------------------------------------
@@ -2038,16 +2058,12 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.sw(reg::S3, reg::SP, 28);
     b.asm.sw(reg::RA, reg::SP, 32);
 
-    // 1. Advance `STATE_TH_SYSTIME_LO/HI` by 128 ticks.
-    b.asm.lw(reg::S2, reg::ZERO, STATE_TH_SYSTIME_LO);
-    b.asm.lw(reg::S3, reg::ZERO, STATE_TH_SYSTIME_HI);
+    // 1. Sync `STATE_TH_SYSTIME_LO/HI` to live 36.864 MHz Timer 5 (fallback +128 in IopTestVm).
+    b.asm.addiu(reg::T0, reg::ZERO, 128);
+    b.asm.bal(sub_sync_systime); // returns $t2 = lo, $t3 = hi
     b.asm.nop();
-    b.asm.addiu(reg::T0, reg::S2, 128);
-    b.asm.sltu(reg::T1, reg::T0, reg::S2);
-    b.asm.mov(reg::S2, reg::T0);
-    b.asm.addu(reg::S3, reg::S3, reg::T1);
-    b.asm.sw(reg::S2, reg::ZERO, STATE_TH_SYSTIME_LO);
-    b.asm.sw(reg::S3, reg::ZERO, STATE_TH_SYSTIME_HI);
+    b.asm.mov(reg::S2, reg::T2);
+    b.asm.mov(reg::S3, reg::T3);
 
     // 2. Fire expired alarms (`STATE_TH_ALARM_TABLE`, 16 x 32 B).
     b.asm.addiu(reg::S0, reg::ZERO, STATE_TH_ALARM_TABLE);
@@ -2540,6 +2556,40 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.sltu(reg::T4, reg::T0, reg::V0);
     b.asm.mov(reg::V0, reg::T0);
     b.asm.addu(reg::V1, reg::V1, reg::T4);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // ------------------------------------------------------------------------
+    // Internal helper: `sub_sync_systime($t0 = fallback_delta) -> ($t2 = lo, $t3 = hi)`
+    // Syncs 64-bit `STATE_TH_SYSTIME_LO/HI` against free-running 32-bit IOP
+    // hardware Timer 5 (`IOP_TMR5_COUNT`, exact 36.864 MHz). Caller must hold
+    // `COP0.STATUS.IEc == 0`. Uses `$t0` fallback only when `hw_now == 0` and
+    // `hw_last == 0` (standalone `IopTestVm` without hardware timers).
+    // Clobbers `$t0..$t5`; preserves `$t6..$t9`, `$a0..$a3`, `$v0..$v1`, `$s0..$s7`.
+    // ------------------------------------------------------------------------
+    b.asm.bind(sub_sync_systime);
+    let sst_add = b.asm.new_label();
+    let sst_done = b.asm.new_label();
+    b.asm.li32(reg::T1, IOP_TMR5_COUNT);
+    b.asm.lw(reg::T4, reg::T1, 0); // hw_now
+    b.asm.lw(reg::T5, reg::ZERO, STATE_TH_SYSTIME_HW_LAST); // hw_last
+    b.asm.lw(reg::T2, reg::ZERO, STATE_TH_SYSTIME_LO); // cur_lo (fills $t5 load-delay)
+    b.asm.lw(reg::T3, reg::ZERO, STATE_TH_SYSTIME_HI); // cur_hi
+    b.asm.or(reg::T1, reg::T4, reg::T5); // hw_now | hw_last (fills $t3 load-delay)
+    b.asm.beq(reg::T1, reg::ZERO, sst_add);
+    b.asm.nop();
+    b.asm.subu(reg::T0, reg::T4, reg::T5); // delta = hw_now.wrapping_sub(hw_last)
+    b.asm.sw(reg::T4, reg::ZERO, STATE_TH_SYSTIME_HW_LAST);
+    b.asm.bind(sst_add);
+    b.asm.beq(reg::T0, reg::ZERO, sst_done);
+    b.asm.nop();
+    b.asm.addu(reg::T1, reg::T2, reg::T0); // new_lo
+    b.asm.sltu(reg::T4, reg::T1, reg::T2); // carry
+    b.asm.mov(reg::T2, reg::T1);
+    b.asm.addu(reg::T3, reg::T3, reg::T4); // new_hi
+    b.asm.sw(reg::T2, reg::ZERO, STATE_TH_SYSTIME_LO);
+    b.asm.sw(reg::T3, reg::ZERO, STATE_TH_SYSTIME_HI);
+    b.asm.bind(sst_done);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -5280,6 +5330,7 @@ mod tests {
         lo: u32,
         cop0_sr: u32,
         cop0_epc: u32,
+        tmr5_count: u32,
         pc: u32,
         next_pc: u32,
         load_delay: Option<(usize, u32)>,
@@ -5334,6 +5385,7 @@ mod tests {
                 lo: 0,
                 cop0_sr: 0,
                 cop0_epc: 0,
+                tmr5_count: 0,
                 pc: 0,
                 next_pc: 0,
                 load_delay: None,
@@ -5370,10 +5422,26 @@ mod tests {
         }
 
         fn r32(&self, addr: u32) -> u32 {
+            if addr == IOP_TMR5_COUNT {
+                return self.tmr5_count;
+            }
+            if addr == IOP_TMR5_MODE {
+                return 0x0400;
+            }
             rd32(&self.ram, (addr & 0x001F_FFFF) as usize)
         }
 
         fn w32(&mut self, addr: u32, val: u32) {
+            // Model 32-bit IOP hardware Timer 5 (`0xBF80_14A0`/`0xBF80_14A4`) separately
+            // so writes never alias into `IOP_TTY_RING_ADDR` (`0x1000..0x1FFF`).
+            if addr == IOP_TMR5_COUNT {
+                self.tmr5_count = val;
+                return;
+            }
+            if addr == IOP_TMR5_MODE {
+                self.tmr5_count = 0;
+                return;
+            }
             // Model IOP DMA `DICR2` (`0x1F80_1570`) write-1-to-clear interrupt flags
             // in bits 24..=29 while preserving writable control/mask bits (`0x003F_1FFF`).
             if addr == crate::iop_state::IOP_DMA_DICR2 {
@@ -7371,5 +7439,59 @@ mod tests {
         );
         assert_eq!(vm.cop0_sr, 0x0401, "COP0.SR must return to IM2 | IEc after preemption");
         assert_eq!(vm.r32(IOP_I_STAT), 0, "I_STAT bit 14 must be cleared");
+    }
+
+    #[test]
+    fn threadman_systime_tracks_32bit_timer5_with_64bit_wraparound_and_reserves_timer5() {
+        let mut vm = IopTestVm::new();
+        // Load `TIMEMANI` so we can verify `AllocHardTimer` skips Timer 5.
+        let mut linker = LoadCoreLinker::default();
+        for (_, exp) in &vm.exports {
+            assert!(linker.register_export(&mut vm.ram, *exp));
+        }
+        let timr_elf = build_timemani_irx();
+        let rel = relocate_irx_elf(&timr_elf, 0x0002_E000).expect("TIMEMANI relocate");
+        vm.ram[0x0002_E000..0x0002_E000 + rel.image.len()].copy_from_slice(&rel.image);
+        for exp in find_magic(&rel.image, 0x0002_E000, EXPORT_MAGIC) {
+            assert!(linker.register_export(&mut vm.ram, exp));
+            vm.exports.push((export_name(&vm.ram, exp), exp));
+        }
+        for imp in find_magic(&rel.image, 0x0002_E000, IMPORT_MAGIC) {
+            assert!(linker.link_import(&mut vm.ram, imp) > 0);
+        }
+        assert_eq!(vm.call(rel.entry_addr, &[0, 0, 0, 0]), 0);
+
+        // `THREADMAN._start` must reserve bit 5 in `STATE_TIMR_ALLOC_MASK`.
+        assert_ne!(vm.r32(STATE_TIMR_ALLOC_MASK as u32) & (1 << 5), 0);
+        assert_eq!(vm.call_export("timrman", 0x04, &[1, 32, 1, 0]), 3);
+        assert_eq!(vm.call_export("timrman", 0x04, &[1, 32, 1, 0]), 4);
+        assert_eq!(
+            vm.call_export("timrman", 0x04, &[1, 32, 1, 0]),
+            -1,
+            "Timer 5 must remain reserved for THREADMAN system clock"
+        );
+
+        // Advance Timer 5 to `0xFFFF_FF00` and read via `GetSystemTime`.
+        let clk_ptr = SCRATCH_BASE + 0x400;
+        vm.tmr5_count = 0xFFFF_FF00;
+        assert_eq!(vm.call_export("thbase", 0x22, &[clk_ptr, 0, 0, 0]), 0);
+        assert_eq!(vm.r32(clk_ptr), 0xFFFF_FF00);
+        assert_eq!(vm.r32(clk_ptr + 4), 0);
+        assert_eq!(vm.call_export("thbase", 0x2B, &[0, 0, 0, 0]) as u32, 0xFFFF_FF00);
+
+        // Wrap Timer 5 past 2^32 (`+0x300` ticks -> `0x0000_0200`) and verify
+        // 64-bit carry into `STATE_TH_SYSTIME_HI` via `GetSystemTimeLow` + `GetSystemTime`.
+        vm.tmr5_count = 0x0000_0200;
+        assert_eq!(vm.call_export("thbase", 0x2B, &[0, 0, 0, 0]) as u32, 0x0000_0200);
+        assert_eq!(vm.call_export("thbase", 0x22, &[clk_ptr, 0, 0, 0]), 0);
+        assert_eq!(vm.r32(clk_ptr), 0x0000_0200);
+        assert_eq!(vm.r32(clk_ptr + 4), 1);
+
+        // Advance Timer 5 by 1 second (36,864,000 ticks) and verify `lbl_tick`
+        // syncs `STATE_TH_SYSTIME_LO/HI` to exact Timer 5 delta (not +128).
+        vm.tmr5_count = vm.tmr5_count.wrapping_add(36_864_000);
+        vm.call(vm.tick_fn, &[0, 0, 0, 0]);
+        assert_eq!(vm.r32(STATE_TH_SYSTIME_LO as u32), 0x0000_0200 + 36_864_000);
+        assert_eq!(vm.r32(STATE_TH_SYSTIME_HI as u32), 1);
     }
 }

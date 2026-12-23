@@ -180,6 +180,9 @@ pub const STATE_SECR_MC_CMD_FN: i16 = 0x0CC4;
 pub const STATE_SECR_MC_DEVID_FN: i16 = 0x0CC8;
 /// `CDVDMAN` registered completion callback (`25h`, `0x0CCC`).
 pub const STATE_CDVD_CALLBACK_FN: i16 = 0x0CCC;
+/// Last observed 32-bit IOP hardware Timer 5 counter value (`0xBF80_14A0`)
+/// used by `THREADMAN` to advance `STATE_TH_SYSTIME_LO/HI` at exact 36.864 MHz (`0x0CD0`).
+pub const STATE_TH_SYSTIME_HW_LAST: i16 = 0x0CD0;
 /// `INTRMANI` per-channel IOP DMA IRQ handler table: 13 entries x 8 bytes
 /// `{ fn, arg }` for DMA channels `0..=12` (`irq 32..=38` -> ch `0..=6` in
 /// `DICR`, `irq 40..=45` -> ch `7..=12` in `DICR2`; `0x0E00..0x0E68`).
@@ -253,6 +256,11 @@ pub const IOP_I_STAT: u32 = 0xBF80_1070;
 pub const IOP_I_MASK: u32 = 0xBF80_1074;
 /// IOP INTC `I_CTRL` (`1F80_1078h`).
 pub const IOP_I_CTRL: u32 = 0xBF80_1078;
+
+/// IOP 32-bit hardware Timer 5 counter (`1F80_14A0h`, 1:1 36.864 MHz sysclock).
+pub const IOP_TMR5_COUNT: u32 = 0xBF80_14A0;
+/// IOP 32-bit hardware Timer 5 mode (`1F80_14A4h`).
+pub const IOP_TMR5_MODE: u32 = 0xBF80_14A4;
 
 /// IOP DMA channels 0..6 base (`1F80_1080h`, stride `0x10`).
 pub const IOP_DMA_LO_BASE: u32 = 0xBF80_1080;

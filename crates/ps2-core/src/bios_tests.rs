@@ -1177,13 +1177,20 @@ fn ps2_bios_syscall_06h_loadexecps2_resets_kernel_and_passes_argv() {
     p2.li32(reg::T8, out_base);
     p2.sw(reg::V0, reg::T8, 12); // out[3] = tid (1)
 
-    // ReferThreadStatus (30h) on old helper tid=2 -> must fail (< 0).
+    // ReferThreadStatus (30h) on old cleared helper tid=2 -> must return 0
+    // (valid in-range deleted/free TCB slot). Also check out-of-range tid=256 -> -1.
     p2.addiu(reg::A0, reg::ZERO, 2);
     p2.li32(reg::A1, out_base + 0x80);
     p2.addiu(reg::V1, reg::ZERO, 0x30);
     p2.syscall();
     p2.li32(reg::T8, out_base);
-    p2.sw(reg::V0, reg::T8, 16); // out[4] = ReferThreadStatus(2) (< 0)
+    p2.sw(reg::V0, reg::T8, 16); // out[4] = ReferThreadStatus(2) (== 0)
+    p2.addiu(reg::A0, reg::ZERO, 256);
+    p2.mov(reg::A1, reg::ZERO);
+    p2.addiu(reg::V1, reg::ZERO, 0x30);
+    p2.syscall();
+    p2.li32(reg::T8, out_base);
+    p2.sw(reg::V0, reg::T8, 32); // out[8] = ReferThreadStatus(256, NULL) (== -1)
 
     // PollSema (45h) on old semaphore sid=1 -> must fail (-1).
     p2.addiu(reg::A0, reg::ZERO, 1);
@@ -1314,7 +1321,8 @@ fn ps2_bios_syscall_06h_loadexecps2_resets_kernel_and_passes_argv() {
     assert_eq!(read_cstr_ee(&m.bus.ram, arg0_copy), "cdrom0:\\NEXT.ELF;1");
     assert_eq!(read_cstr_ee(&m.bus.ram, arg1_copy), "--stage=2");
     assert_eq!(rd32(out_base + 12), 1, "GetThreadId() == 1 after LoadExecPS2");
-    assert!((rd32(out_base + 16) as i32) < 0, "old helper tid 2 cleared");
+    assert_eq!(rd32(out_base + 16), 0, "old helper tid 2 cleared (status == 0)");
+    assert_eq!(rd32(out_base + 32) as i32, -1, "out-of-range ReferThreadStatus(256) == -1");
     assert_eq!(rd32(out_base + 20) as i32, -1, "old semaphore 1 cleared");
     assert_eq!(rd32(out_base + 24), 1, "fresh CreateSema allocates sid 1");
     assert_eq!(rd32(bss_addr), 0, "PT_LOAD BSS region zeroed by LoadExecPS2");

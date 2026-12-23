@@ -1937,10 +1937,13 @@ pub fn emit_stage3_handlers(
     a.nop();
 
     // Syscalls `30h` (`ReferThreadStatus`) / `31h` (`iReferThreadStatus`).
-    // Resolves `tid == 0` to `cur_tid`, skips struct writes when `$a1 == NULL`
-    // (still returning `tcb.status`), and writes the 9 `ps2tek` `ThreadParam`
-    // words (`0x00..=0x20`) plus `wait_type` (`0x24`), `sema_id` (`0x28`), and
-    // `wakeup_count` (`0x2C`) (`ps2autotests` `stat.elf` and `wakeup.elf`).
+    // Resolves `tid == 0` to `cur_tid`, returns `-1` only for out-of-range
+    // `tid`, returns `0` for valid deleted/free slots (`TCB_STATUS == 0`,
+    // writing `status = 0` if `$a1 != NULL`), skips struct writes when
+    // `$a1 == NULL` (still returning `tcb.status`), and writes the 9 `ps2tek`
+    // `ThreadParam` words (`0x00..=0x20`) plus `wait_type` (`0x24`),
+    // `sema_id` (`0x28`), and `wakeup_count` (`0x2C`) (`ps2autotests`
+    // `stat.elf` and `wakeup.elf`).
     a.bind(lbls.sys_30);
     let s30_fail = a.new_label();
     let s30_have_tid = a.new_label();
@@ -1958,11 +1961,11 @@ pub fn emit_stage3_handlers(
     a.li32(reg::T2, EE_TCB_TABLE_ADDR);
     a.addu(reg::T1, reg::T2, reg::T1);
     a.lw(reg::V0, reg::T1, TCB_STATUS);
-    a.beq(reg::V0, reg::ZERO, s30_fail);
-    a.nop();
     a.beq(reg::A1, reg::ZERO, s30_done);
     a.nop();
-    a.sw(reg::V0, reg::A1, 0x00); // status
+    a.sw(reg::V0, reg::A1, 0x00); // status (0 for deleted/free slots)
+    a.beq(reg::V0, reg::ZERO, s30_done);
+    a.nop();
     a.lw(reg::T3, reg::T1, TCB_ENTRY_FUNC);
     a.sw(reg::T3, reg::A1, 0x04); // func
     a.lw(reg::T3, reg::T1, TCB_INIT_STACK);
