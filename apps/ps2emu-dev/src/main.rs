@@ -50,7 +50,8 @@ usage: ps2emu-dev COMMAND ELF [options]
            what follows
   info     parses the ELF and prints its entry point and PT_LOAD segments
 
-forge's tools/builds.py uses run, verify, core and reload to compare two builds.
+forge's tools/builds.py uses run, verify, core and reload to compare two builds. verify, core and
+reload draw in software from power-on, and refuse the options that they do not use.
 
   --frames N            number of frames to run (default 60, or 600 with --until-pc)
   --until-pc HEX        `run`: stop as soon as the EE PC equals HEX (alias: --stop-pc)
@@ -73,7 +74,9 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
                         (auto-enabled when the input file has a .irx extension)
   --trace-syscalls      `run`: log EE SYSCALL entries and SIF1 BIND/CALL packets to stderr
   --trace-sif           `run`: log SIF1 RESET/BIND/CALL packets to stderr (without syscall spam)
-  --dump-frame PATH     `run`: write the final displayed frame as JPEG to PATH
+  --dump-frame PATH     `run`: write the final displayed frame to PATH: every pixel as it is
+                        when it ends in .ppm, as JPEG when it ends in .jpg or .jpeg. With
+                        --diag-last, {f} in PATH stands for the frame's number
   --dump-audio PATH     `run`: write drained stereo SPU2 audio as 48 kHz WAV to PATH
   --load-state PATH     `run`: load a ps2emu savestate before running frames
   --save-state PATH     `run`: save a ps2emu savestate after running frames
@@ -93,6 +96,51 @@ forge's tools/builds.py uses run, verify, core and reload to compare two builds.
 
 It ends with status 3 when the core refuses the ELF.
 ";
+
+/// The options of `verify`, `core` and `reload`.
+const HASH_OPTIONS: [&str; 8] =
+    ["--frames", "--out", "--pal", "--headless", "--ram-fill", "--seed", "--sp", "--cpu"];
+
+/// How `--dump-frame` writes a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PictureFormat {
+    Ppm,
+    Jpeg,
+}
+
+impl PictureFormat {
+    fn of(path: &str) -> Result<Self, String> {
+        let ending = Path::new(path).extension().and_then(OsStr::to_str).unwrap_or("");
+        match ending.to_ascii_lowercase().as_str() {
+            "ppm" => Ok(Self::Ppm),
+            "jpg" | "jpeg" => Ok(Self::Jpeg),
+            _ => Err(format!("--dump-frame {path}: the name has to end in .ppm, .jpg or .jpeg")),
+        }
+    }
+
+    /// The picture's red, green and blue as a file. Alpha is left out.
+    fn encode(self, w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+        let rgb = rgba.as_chunks::<4>().0.iter().flat_map(|px| [px[0], px[1], px[2]]);
+        match self {
+            Self::Ppm => {
+                Ok(format!("P6\n{w} {h}\n255\n").into_bytes().into_iter().chain(rgb).collect())
+            }
+            Self::Jpeg => {
+                let rgb: Vec<u8> = rgb.collect();
+                let mut out = Vec::new();
+                jpeg_encoder::Encoder::new(&mut out, 92)
+                    .encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+                    .map_err(|e| format!("jpeg encode failed: {e}"))?;
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn write_picture(path: &str, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    let bytes = PictureFormat::of(path)?.encode(w, h, rgba).map_err(|e| format!("{path}: {e}"))?;
+    std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))
+}
 
 /// A requested EE memory dump range (`--dump-addr HEX:LEN`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,6 +389,11 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut i = 0;
     while i < rest.len() {
         let flag = rest[i].as_str();
+        if matches!(opts.command.as_str(), "verify" | "core" | "reload")
+            && !HASH_OPTIONS.contains(&flag)
+        {
+            return Err(format!("`{}` does not use {flag}", opts.command));
+        }
         match flag {
             "--frames" => {
                 let raw = next_arg(rest, &mut i, "--frames")?;
@@ -396,7 +449,9 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--trace-syscalls" => opts.trace_syscalls = true,
             "--trace-sif" => opts.trace_sif = true,
             "--dump-frame" => {
-                opts.dump_frame = Some(next_arg(rest, &mut i, "--dump-frame")?.to_owned());
+                let path = next_arg(rest, &mut i, "--dump-frame")?;
+                PictureFormat::of(path)?;
+                opts.dump_frame = Some(path.to_owned());
             }
             "--dump-audio" => {
                 opts.dump_audio = Some(next_arg(rest, &mut i, "--dump-audio")?.to_owned());
@@ -522,6 +577,9 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             other => return Err(format!("unknown option `{other}`")),
         }
         i += 1;
+    }
+    if opts.diag_last == 0 && opts.dump_frame.as_ref().is_some_and(|path| path.contains("{f}")) {
+        return Err("--dump-frame with {f} needs --diag-last".into());
     }
     Ok(opts)
 }
@@ -1527,19 +1585,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                                 && !rgba_tmp.is_empty()
                             {
                                 let out_p = tpl.replace("{f}", &format!("{f:04}"));
-                                let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-                                for px in rgba_tmp.as_chunks::<4>().0 {
-                                    rgb.extend_from_slice(&px[..3]);
-                                }
-                                let mut jpeg = Vec::new();
-                                let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 92);
-                                let _ = encoder.encode(
-                                    &rgb,
-                                    w as u16,
-                                    h as u16,
-                                    jpeg_encoder::ColorType::Rgb,
-                                );
-                                let _ = std::fs::write(&out_p, &jpeg);
+                                write_picture(&out_p, w, h, &rgba_tmp)?;
                             }
                         }
                         if opts.until_word.is_some_and(|word| word_is(machine.ram(), word)) {
@@ -1616,20 +1662,13 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 if let Some(path) = opts.dump_ram.as_deref() {
                     std::fs::write(path, machine.ram()).map_err(|e| format!("{path}: {e}"))?;
                 }
-                if let Some(path) = opts.dump_frame.as_deref() {
+                if let Some(path) = opts.dump_frame.as_deref()
+                    && !path.contains("{f}")
+                {
                     let mut rgba = Vec::new();
                     let (w, h) = machine.gs.readout_display_frame_scaled(&mut rgba);
                     if w > 0 && h > 0 && !rgba.is_empty() {
-                        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-                        for px in rgba.as_chunks::<4>().0 {
-                            rgb.extend_from_slice(&px[..3]);
-                        }
-                        let mut jpeg = Vec::new();
-                        let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 92);
-                        encoder
-                            .encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
-                            .map_err(|e| format!("{path}: jpeg encode failed: {e}"))?;
-                        std::fs::write(path, &jpeg).map_err(|e| format!("{path}: {e}"))?;
+                        write_picture(path, w, h, &rgba)?;
                     }
                 }
                 let denom = summary.frames.max(1) as f64;
@@ -1843,6 +1882,32 @@ mod tests {
         let bad_dump: Vec<String> =
             ["run", "a.elf", "--dump-addr", "0x00100000"].into_iter().map(String::from).collect();
         assert!(parse_args(&bad_dump).is_err());
+    }
+
+    #[test]
+    fn hash_commands_refuse_options_that_they_do_not_use() {
+        let parse = |args: &[&str]| parse_args(&args.iter().map(|&a| a.into()).collect::<Vec<_>>());
+        for command in ["verify", "core", "reload"] {
+            for option in [["--gpu", "vulkan"], ["--load-state", "a.state"], ["--scale", "2"]] {
+                let err = parse(&[command, "a.elf", option[0], option[1]]).unwrap_err();
+                assert!(err.contains(option[0]), "{command}: {err}");
+                assert!(parse(&["run", "a.elf", option[0], option[1]]).is_ok());
+            }
+            assert!(parse(&[command, "a.elf", "--out", "f", "--headless", "--seed", "1"]).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_ppm_picture_keeps_every_pixel() {
+        let rgba = [1, 2, 3, 128, 254, 0, 255, 0];
+        let ppm = PictureFormat::of("a.ppm").unwrap().encode(2, 1, &rgba).unwrap();
+        assert_eq!(ppm, b"P6\n2 1\n255\n\x01\x02\x03\xFE\x00\xFF");
+        assert_eq!(PictureFormat::of("a.JPG"), Ok(PictureFormat::Jpeg));
+        assert!(PictureFormat::of("a.png").is_err());
+        let args =
+            ["run", "a.elf", "--dump-frame", "{f}.ppm", "--diag-last", "2"].map(String::from);
+        assert!(parse_args(&args).is_ok());
+        assert!(parse_args(&args[..4]).is_err());
     }
 
     #[test]

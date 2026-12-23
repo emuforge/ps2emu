@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use forge_state::StateIo;
 use ps2_types::Cycle;
 use ps2_types::dma::{Direction, DmaPeer, Qword};
-use ps2_types::gif::{GifPath, GsInput};
+use ps2_types::gif::{GifPath, GsInput, VertexLayout};
 use ps2_types::map::{self, IoBlock, Region};
 use ps2_types::sched::{NEVER, Timed};
 
@@ -244,16 +244,8 @@ impl GsInput for Tap {
     }
 
     #[inline]
-    fn kick_packed_vertex(
-        &mut self,
-        st: u64,
-        rgbaq: u64,
-        xyz_val: u64,
-        has_fog_24z: bool,
-        drawing_kick: bool,
-        now: Cycle,
-    ) {
-        self.gs.kick_packed_vertex(st, rgbaq, xyz_val, has_fog_24z, drawing_kick, now);
+    fn kick_vertices(&mut self, layout: VertexLayout, vertices: &[u8], q: u32, now: Cycle) {
+        self.gs.kick_vertices(layout, vertices, q, now);
     }
 
     #[inline]

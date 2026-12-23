@@ -22,7 +22,7 @@ use forge_state::{StateIo, state_struct};
 use ps2_types::Cycle;
 use ps2_types::bus::{Cost, Device};
 use ps2_types::dma::{Direction, DmaPeer, Qword};
-use ps2_types::gif::{GifPath, GsInput};
+use ps2_types::gif::{GifPath, GsInput, VertexLayout, VertexTexture};
 use ps2_types::sched::{NEVER, Timed};
 use regs::{ctrl, mode, offset, stat};
 use tag::{GifFormat, gs_reg, packed_reg, reg_descriptor};
@@ -569,327 +569,23 @@ impl Gif {
                     break;
                 }
             }
-            // Ultra-fast inner loops for hot 3D vertex and register layouts:
-            // PACKED `STQ+RGBA+XYZF2/XYZ2` (`0x412`/`0x512`), `NOP+STQ+NOP+RGBA+XYZF2/XYZ2`
-            // (`0x41F2F`/`0x51F2F`), `UV+RGBA+XYZF2/XYZ2` (`0x413`/`0x513`),
-            // `RGBA+XYZF2/XYZ2` (`0x41`/`0x51`), `A+D` (`0xE`), `XYZF2/XYZ2` (`0x4`/`0x5`),
-            // `REGLIST`, and `IMAGE`.
+            // Vertices ([`VertexLayout`]), `A+D`, a position alone, `REGLIST` and `IMAGE` are
+            // passed on many at a time.
             if self.in_tag_data {
                 if self.tag_flg == 0 && self.tag_reg_idx == 0 {
-                    if self.tag_nregs == 3 && matches!(self.tag_regs & 0xFFF, 0x412 | 0x512) {
-                        let has_fog_24z = (self.tag_regs & 0xF00) == 0x400;
-                        let avail_verts = (total_qw - consumed) / 3;
-                        let verts = avail_verts.min(usize::from(self.tag_nloop_rem));
-                        if verts > 0 {
-                            let start = consumed << 4;
-                            let end = start + verts * 48;
-                            let mut last_q = self.internal_q;
-                            if has_fog_24z {
-                                for chunk in bytes[start..end].as_chunks::<48>().0 {
-                                    let st_lo = u64::from_le_bytes([
-                                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5],
-                                        chunk[6], chunk[7],
-                                    ]);
-                                    let q_bits = u32::from_le_bytes([
-                                        chunk[8], chunk[9], chunk[10], chunk[11],
-                                    ]);
-                                    last_q = q_bits;
-                                    let rgbaq = u64::from(chunk[16])
-                                        | (u64::from(chunk[20]) << 8)
-                                        | (u64::from(chunk[24]) << 16)
-                                        | (u64::from(chunk[28]) << 24)
-                                        | (u64::from(q_bits) << 32);
-                                    let xyz_lo = u64::from_le_bytes([
-                                        chunk[32], chunk[33], chunk[34], chunk[35], chunk[36],
-                                        chunk[37], chunk[38], chunk[39],
-                                    ]);
-                                    let xyz_hi = u64::from_le_bytes([
-                                        chunk[40], chunk[41], chunk[42], chunk[43], chunk[44],
-                                        chunk[45], chunk[46], chunk[47],
-                                    ]);
-                                    let x = xyz_lo & 0xFFFF;
-                                    let y = (xyz_lo >> 32) & 0xFFFF;
-                                    let z = (xyz_hi >> 4) & 0xFF_FFFF;
-                                    let f = (xyz_hi >> 36) & 0xFF;
-                                    let adc = ((xyz_hi >> 47) & 1) != 0;
-                                    let xyz_val = x | (y << 16) | (z << 32) | (f << 56);
-                                    gs.kick_packed_vertex(st_lo, rgbaq, xyz_val, true, !adc, now);
-                                }
-                            } else {
-                                for chunk in bytes[start..end].as_chunks::<48>().0 {
-                                    let st_lo = u64::from_le_bytes([
-                                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5],
-                                        chunk[6], chunk[7],
-                                    ]);
-                                    let q_bits = u32::from_le_bytes([
-                                        chunk[8], chunk[9], chunk[10], chunk[11],
-                                    ]);
-                                    last_q = q_bits;
-                                    let rgbaq = u64::from(chunk[16])
-                                        | (u64::from(chunk[20]) << 8)
-                                        | (u64::from(chunk[24]) << 16)
-                                        | (u64::from(chunk[28]) << 24)
-                                        | (u64::from(q_bits) << 32);
-                                    let xyz_lo = u64::from_le_bytes([
-                                        chunk[32], chunk[33], chunk[34], chunk[35], chunk[36],
-                                        chunk[37], chunk[38], chunk[39],
-                                    ]);
-                                    let xyz_hi = u64::from_le_bytes([
-                                        chunk[40], chunk[41], chunk[42], chunk[43], chunk[44],
-                                        chunk[45], chunk[46], chunk[47],
-                                    ]);
-                                    let x = xyz_lo & 0xFFFF;
-                                    let y = (xyz_lo >> 32) & 0xFFFF;
-                                    let z = xyz_hi & 0xFFFF_FFFF;
-                                    let adc = ((xyz_hi >> 47) & 1) != 0;
-                                    let xyz_val = x | (y << 16) | (z << 32);
-                                    gs.kick_packed_vertex(st_lo, rgbaq, xyz_val, false, !adc, now);
-                                }
+                    if let Some(layout) = VertexLayout::of(self.tag_nregs, self.tag_regs) {
+                        let vertices = ((total_qw - consumed) / layout.qwords)
+                            .min(usize::from(self.tag_nloop_rem));
+                        if vertices > 0 {
+                            let end = consumed + vertices * layout.qwords;
+                            let data = &bytes[consumed * 16..end * 16];
+                            gs.kick_vertices(layout, data, self.internal_q, now);
+                            if layout.texture == VertexTexture::Stq {
+                                let last = &data[data.len() - layout.qwords * 16..];
+                                let _ = layout.registers(last, &mut self.internal_q);
                             }
-                            self.internal_q = last_q;
-                            consumed += verts * 3;
-                            self.tag_nloop_rem -= verts as u16;
-                            if self.tag_nloop_rem == 0 {
-                                self.finish_tag();
-                            }
-                            continue;
-                        }
-                    } else if self.tag_nregs == 5
-                        && matches!(self.tag_regs & 0xF_FFFF, 0x41F2F | 0x51F2F)
-                    {
-                        let has_fog_24z = (self.tag_regs & 0xF_0000) == 0x4_0000;
-                        let avail_verts = (total_qw - consumed) / 5;
-                        let verts = avail_verts.min(usize::from(self.tag_nloop_rem));
-                        if verts > 0 {
-                            let start = consumed << 4;
-                            let end = start + verts * 80;
-                            let mut last_q = self.internal_q;
-                            if has_fog_24z {
-                                for chunk in bytes[start..end].as_chunks::<80>().0 {
-                                    let st_lo = u64::from_le_bytes([
-                                        chunk[16], chunk[17], chunk[18], chunk[19], chunk[20],
-                                        chunk[21], chunk[22], chunk[23],
-                                    ]);
-                                    let q_bits = u32::from_le_bytes([
-                                        chunk[24], chunk[25], chunk[26], chunk[27],
-                                    ]);
-                                    last_q = q_bits;
-                                    let rgbaq = u64::from(chunk[48])
-                                        | (u64::from(chunk[52]) << 8)
-                                        | (u64::from(chunk[56]) << 16)
-                                        | (u64::from(chunk[60]) << 24)
-                                        | (u64::from(q_bits) << 32);
-                                    let xyz_lo = u64::from_le_bytes([
-                                        chunk[64], chunk[65], chunk[66], chunk[67], chunk[68],
-                                        chunk[69], chunk[70], chunk[71],
-                                    ]);
-                                    let xyz_hi = u64::from_le_bytes([
-                                        chunk[72], chunk[73], chunk[74], chunk[75], chunk[76],
-                                        chunk[77], chunk[78], chunk[79],
-                                    ]);
-                                    let x = xyz_lo & 0xFFFF;
-                                    let y = (xyz_lo >> 32) & 0xFFFF;
-                                    let z = (xyz_hi >> 4) & 0xFF_FFFF;
-                                    let f = (xyz_hi >> 36) & 0xFF;
-                                    let adc = ((xyz_hi >> 47) & 1) != 0;
-                                    let xyz_val = x | (y << 16) | (z << 32) | (f << 56);
-                                    gs.kick_packed_vertex(st_lo, rgbaq, xyz_val, true, !adc, now);
-                                }
-                            } else {
-                                for chunk in bytes[start..end].as_chunks::<80>().0 {
-                                    let st_lo = u64::from_le_bytes([
-                                        chunk[16], chunk[17], chunk[18], chunk[19], chunk[20],
-                                        chunk[21], chunk[22], chunk[23],
-                                    ]);
-                                    let q_bits = u32::from_le_bytes([
-                                        chunk[24], chunk[25], chunk[26], chunk[27],
-                                    ]);
-                                    last_q = q_bits;
-                                    let rgbaq = u64::from(chunk[48])
-                                        | (u64::from(chunk[52]) << 8)
-                                        | (u64::from(chunk[56]) << 16)
-                                        | (u64::from(chunk[60]) << 24)
-                                        | (u64::from(q_bits) << 32);
-                                    let xyz_lo = u64::from_le_bytes([
-                                        chunk[64], chunk[65], chunk[66], chunk[67], chunk[68],
-                                        chunk[69], chunk[70], chunk[71],
-                                    ]);
-                                    let xyz_hi = u64::from_le_bytes([
-                                        chunk[72], chunk[73], chunk[74], chunk[75], chunk[76],
-                                        chunk[77], chunk[78], chunk[79],
-                                    ]);
-                                    let x = xyz_lo & 0xFFFF;
-                                    let y = (xyz_lo >> 32) & 0xFFFF;
-                                    let z = xyz_hi & 0xFFFF_FFFF;
-                                    let adc = ((xyz_hi >> 47) & 1) != 0;
-                                    let xyz_val = x | (y << 16) | (z << 32);
-                                    gs.kick_packed_vertex(st_lo, rgbaq, xyz_val, false, !adc, now);
-                                }
-                            }
-                            self.internal_q = last_q;
-                            consumed += verts * 5;
-                            self.tag_nloop_rem -= verts as u16;
-                            if self.tag_nloop_rem == 0 {
-                                self.finish_tag();
-                            }
-                            continue;
-                        }
-                    } else if self.tag_nregs == 3 && matches!(self.tag_regs & 0xFFF, 0x413 | 0x513)
-                    {
-                        let has_fog_24z = (self.tag_regs & 0xF00) == 0x400;
-                        let avail_verts = (total_qw - consumed) / 3;
-                        let verts = avail_verts.min(usize::from(self.tag_nloop_rem));
-                        if verts > 0 {
-                            let start = consumed << 4;
-                            let end = start + verts * 48;
-                            let q_hi = u64::from(self.internal_q) << 32;
-                            if has_fog_24z {
-                                for chunk in bytes[start..end].as_chunks::<48>().0 {
-                                    let uv_lo = u64::from_le_bytes([
-                                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5],
-                                        chunk[6], chunk[7],
-                                    ]);
-                                    let u = uv_lo & 0x3FFF;
-                                    let v = (uv_lo >> 32) & 0x3FFF;
-                                    gs.write_reg(gs_reg::UV, u | (v << 16), now);
-                                    let rgbaq = u64::from(chunk[16])
-                                        | (u64::from(chunk[20]) << 8)
-                                        | (u64::from(chunk[24]) << 16)
-                                        | (u64::from(chunk[28]) << 24)
-                                        | q_hi;
-                                    gs.write_reg(gs_reg::RGBAQ, rgbaq, now);
-                                    let xyz_lo = u64::from_le_bytes([
-                                        chunk[32], chunk[33], chunk[34], chunk[35], chunk[36],
-                                        chunk[37], chunk[38], chunk[39],
-                                    ]);
-                                    let xyz_hi = u64::from_le_bytes([
-                                        chunk[40], chunk[41], chunk[42], chunk[43], chunk[44],
-                                        chunk[45], chunk[46], chunk[47],
-                                    ]);
-                                    let x = xyz_lo & 0xFFFF;
-                                    let y = (xyz_lo >> 32) & 0xFFFF;
-                                    let z = (xyz_hi >> 4) & 0xFF_FFFF;
-                                    let f = (xyz_hi >> 36) & 0xFF;
-                                    let target = if ((xyz_hi >> 47) & 1) != 0 {
-                                        gs_reg::XYZF3
-                                    } else {
-                                        gs_reg::XYZF2
-                                    };
-                                    gs.write_reg(
-                                        target,
-                                        x | (y << 16) | (z << 32) | (f << 56),
-                                        now,
-                                    );
-                                }
-                            } else {
-                                for chunk in bytes[start..end].as_chunks::<48>().0 {
-                                    let uv_lo = u64::from_le_bytes([
-                                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5],
-                                        chunk[6], chunk[7],
-                                    ]);
-                                    let u = uv_lo & 0x3FFF;
-                                    let v = (uv_lo >> 32) & 0x3FFF;
-                                    gs.write_reg(gs_reg::UV, u | (v << 16), now);
-                                    let rgbaq = u64::from(chunk[16])
-                                        | (u64::from(chunk[20]) << 8)
-                                        | (u64::from(chunk[24]) << 16)
-                                        | (u64::from(chunk[28]) << 24)
-                                        | q_hi;
-                                    gs.write_reg(gs_reg::RGBAQ, rgbaq, now);
-                                    let xyz_lo = u64::from_le_bytes([
-                                        chunk[32], chunk[33], chunk[34], chunk[35], chunk[36],
-                                        chunk[37], chunk[38], chunk[39],
-                                    ]);
-                                    let xyz_hi = u64::from_le_bytes([
-                                        chunk[40], chunk[41], chunk[42], chunk[43], chunk[44],
-                                        chunk[45], chunk[46], chunk[47],
-                                    ]);
-                                    let x = xyz_lo & 0xFFFF;
-                                    let y = (xyz_lo >> 32) & 0xFFFF;
-                                    let z = xyz_hi & 0xFFFF_FFFF;
-                                    let target = if ((xyz_hi >> 47) & 1) != 0 {
-                                        gs_reg::XYZ3
-                                    } else {
-                                        gs_reg::XYZ2
-                                    };
-                                    gs.write_reg(target, x | (y << 16) | (z << 32), now);
-                                }
-                            }
-                            consumed += verts * 3;
-                            self.tag_nloop_rem -= verts as u16;
-                            if self.tag_nloop_rem == 0 {
-                                self.finish_tag();
-                            }
-                            continue;
-                        }
-                    } else if self.tag_nregs == 2 && matches!(self.tag_regs & 0xFF, 0x41 | 0x51) {
-                        let has_fog_24z = (self.tag_regs & 0xF0) == 0x40;
-                        let avail_verts = (total_qw - consumed) >> 1;
-                        let verts = avail_verts.min(usize::from(self.tag_nloop_rem));
-                        if verts > 0 {
-                            let start = consumed << 4;
-                            let end = start + verts * 32;
-                            let q_hi = u64::from(self.internal_q) << 32;
-                            if has_fog_24z {
-                                for chunk in bytes[start..end].as_chunks::<32>().0 {
-                                    let rgbaq = u64::from(chunk[0])
-                                        | (u64::from(chunk[4]) << 8)
-                                        | (u64::from(chunk[8]) << 16)
-                                        | (u64::from(chunk[12]) << 24)
-                                        | q_hi;
-                                    gs.write_reg(gs_reg::RGBAQ, rgbaq, now);
-                                    let xyz_lo = u64::from_le_bytes([
-                                        chunk[16], chunk[17], chunk[18], chunk[19], chunk[20],
-                                        chunk[21], chunk[22], chunk[23],
-                                    ]);
-                                    let xyz_hi = u64::from_le_bytes([
-                                        chunk[24], chunk[25], chunk[26], chunk[27], chunk[28],
-                                        chunk[29], chunk[30], chunk[31],
-                                    ]);
-                                    let x = xyz_lo & 0xFFFF;
-                                    let y = (xyz_lo >> 32) & 0xFFFF;
-                                    let z = (xyz_hi >> 4) & 0xFF_FFFF;
-                                    let f = (xyz_hi >> 36) & 0xFF;
-                                    let target = if ((xyz_hi >> 47) & 1) != 0 {
-                                        gs_reg::XYZF3
-                                    } else {
-                                        gs_reg::XYZF2
-                                    };
-                                    gs.write_reg(
-                                        target,
-                                        x | (y << 16) | (z << 32) | (f << 56),
-                                        now,
-                                    );
-                                }
-                            } else {
-                                for chunk in bytes[start..end].as_chunks::<32>().0 {
-                                    let rgbaq = u64::from(chunk[0])
-                                        | (u64::from(chunk[4]) << 8)
-                                        | (u64::from(chunk[8]) << 16)
-                                        | (u64::from(chunk[12]) << 24)
-                                        | q_hi;
-                                    gs.write_reg(gs_reg::RGBAQ, rgbaq, now);
-                                    let xyz_lo = u64::from_le_bytes([
-                                        chunk[16], chunk[17], chunk[18], chunk[19], chunk[20],
-                                        chunk[21], chunk[22], chunk[23],
-                                    ]);
-                                    let xyz_hi = u64::from_le_bytes([
-                                        chunk[24], chunk[25], chunk[26], chunk[27], chunk[28],
-                                        chunk[29], chunk[30], chunk[31],
-                                    ]);
-                                    let x = xyz_lo & 0xFFFF;
-                                    let y = (xyz_lo >> 32) & 0xFFFF;
-                                    let z = xyz_hi & 0xFFFF_FFFF;
-                                    let target = if ((xyz_hi >> 47) & 1) != 0 {
-                                        gs_reg::XYZ3
-                                    } else {
-                                        gs_reg::XYZ2
-                                    };
-                                    gs.write_reg(target, x | (y << 16) | (z << 32), now);
-                                }
-                            }
-                            consumed += verts << 1;
-                            self.tag_nloop_rem -= verts as u16;
+                            consumed = end;
+                            self.tag_nloop_rem -= vertices as u16;
                             if self.tag_nloop_rem == 0 {
                                 self.finish_tag();
                             }
@@ -1866,6 +1562,49 @@ mod tests {
             | (u64::from(flg & 0x3) << 58)
             | (u64::from(nregs & 0xF) << 60);
         u128::from(lo) | (u128::from(regs) << 64)
+    }
+
+    #[test]
+    fn vertices_are_the_same_wherever_a_packet_is_cut() {
+        const LISTS: [(u8, u64); 8] = [
+            (3, 0x412),
+            (3, 0x512),
+            (3, 0x413),
+            (3, 0x513),
+            (5, 0x41F2F),
+            (5, 0x51F2F),
+            (2, 0x41),
+            (2, 0x51),
+        ];
+        for (nregs, regs) in LISTS {
+            // Two tags with vertices, SIGNAL and FINISH between them.
+            let mut packet = vec![make_tag(4, false, true, 0x1C, 0, nregs, regs)];
+            let vertices = |from: u128, count: usize| {
+                (0..count * usize::from(nregs)).map(move |i| {
+                    (from + i as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835)
+                })
+            };
+            packet.extend(vertices(1, 4));
+            packet.push(make_tag(2, false, false, 0, 0, 1, 0xE));
+            packet.extend([0x1234 | (0x60 << 64), 0x61 << 64]);
+            packet.push(make_tag(3, true, false, 0, 0, nregs, regs));
+            packet.extend(vertices(99, 3));
+            let bytes: Vec<u8> = packet.iter().flat_map(|qword| qword.to_le_bytes()).collect();
+
+            let mut one_by_one = (Gif::new(), MockGs::default());
+            for qword in bytes.as_chunks::<16>().0 {
+                one_by_one.0.feed_path1_bytes(qword, &mut one_by_one.1, 5);
+            }
+            for cut in 0..=packet.len() {
+                let mut gif = Gif::new();
+                let mut gs = MockGs::default();
+                let (a, b) = bytes.split_at(cut * 16);
+                assert_eq!(gif.feed_path1_bytes(a, &mut gs, 5), cut);
+                assert_eq!(gif.feed_path1_bytes(b, &mut gs, 5), packet.len() - cut);
+                assert_eq!(gs.regs, one_by_one.1.regs, "{regs:#x} cut at {cut}");
+                assert_eq!(gif, one_by_one.0, "{regs:#x} cut at {cut}");
+            }
+        }
     }
 
     #[test]
