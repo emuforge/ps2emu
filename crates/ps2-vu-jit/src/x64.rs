@@ -897,6 +897,45 @@ impl Asm {
         self.emit(imm8);
     }
 
+    /// The lanes of `y` where `mask` has its sign bit, and else those of `x`. Needs
+    /// [`Self::avx2`].
+    pub fn vblendvps_xxxx(&mut self, dst: Xmm, x: Xmm, y: Xmm, mask: Xmm) {
+        self.vex((1, 3), dst.hi(), x.hi() << 3 | x.lo(), y.hi());
+        self.emit(0x4A);
+        self.modrm_reg(dst.lo(), y.lo());
+        self.emit((mask.hi() << 3 | mask.lo()) << 4);
+    }
+
+    /// The absolute value of signed lanes. Needs [`Self::avx2`].
+    pub fn vpabsd_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.vex((1, 2), dst.hi(), 0, src.hi());
+        self.emit(0x1E);
+        self.modrm_reg(dst.lo(), src.lo());
+    }
+
+    /// All lanes from one in memory. Needs [`Self::avx2`].
+    pub fn vbroadcastss_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.vex((1, 2), dst.hi(), 0, base.hi());
+        self.emit(0x18);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    /// `x` with those lanes of `y` whose bits are set in `lanes`. Needs [`Self::avx2`].
+    pub fn vblendps_xxxi(&mut self, dst: Xmm, x: Xmm, y: Xmm, lanes: u8) {
+        self.vex((1, 3), dst.hi(), x.hi() << 3 | x.lo(), y.hi());
+        self.emit(0x0C);
+        self.modrm_reg(dst.lo(), y.lo());
+        self.emit(lanes);
+    }
+
+    /// [`Self::vblendps_xxxi`] with lanes from memory.
+    pub fn vblendps_xxmi(&mut self, dst: Xmm, x: Xmm, base: Reg, disp: i32, lanes: u8) {
+        self.vex((1, 3), dst.hi(), x.hi() << 3 | x.lo(), base.hi());
+        self.emit(0x0C);
+        self.modrm_mem(dst.lo(), base, disp);
+        self.emit(lanes);
+    }
+
     /// `dst = x op y`. Needs [`Self::avx2`].
     pub fn v_xxx(&mut self, op: V, dst: Xmm, x: Xmm, y: Xmm) {
         let (pp, map, code) = op.code();
