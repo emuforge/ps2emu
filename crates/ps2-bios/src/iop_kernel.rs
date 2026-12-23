@@ -4215,24 +4215,85 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     // `8000000Ch` (`OTHER_DATA`) over SIF0, then waits for EE's SIF1 reply
     // (`[data, REND]` in one batch or `[data]` then `[REND]` in two batches;
     // `ps2tek`, "BIOS IOP SIFCMD" 17h, "SIF RPC Commands" 8000000Ch).
+    // Stack frame (112 B): `SP+0..15` O32 arg home, `SP+16..39` saved
+    // `$s0..$s4, $ra`, `SP+40..87` local 48-byte `SifRpcOtherDataPkt`,
+    // `SP+88..103` local 16-byte `SifDmaTransfer` (thread-safe against
+    // concurrent RPC servers writing `STATE_SIFCMD_TX_BUF`).
     b.asm.bind(lbl_get_other_data);
-    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.addiu(reg::SP, reg::SP, -112);
     b.asm.sw(reg::S0, reg::SP, 16);
-    b.asm.sw(reg::RA, reg::SP, 20);
+    b.asm.sw(reg::S1, reg::SP, 20);
+    b.asm.sw(reg::S2, reg::SP, 24);
+    b.asm.sw(reg::S3, reg::SP, 28);
+    b.asm.sw(reg::S4, reg::SP, 32);
+    b.asm.sw(reg::RA, reg::SP, 36);
+    b.asm.mov(reg::S1, reg::A0); // rd
+    b.asm.mov(reg::S2, reg::A1); // src (EE RAM)
+    b.asm.mov(reg::S3, reg::A2); // dest (IOP RAM)
+    b.asm.mov(reg::S4, reg::A3); // size
 
     // Load SMCOM receive buffer pointer (`STATE_SIF_IOP_RECV`, 0x0000_3000) and
-    // clear its `cid` slot (`SMCOM + 8`) to unambiguously detect EE's `REND`.
+    // drain any already-pending SIF1 packet sitting in `SMCOM` / `DICR2.27`
+    // before sending `OTHER_DATA` so concurrent EE RPC CALLs are never wiped.
     b.asm.lw(reg::S0, reg::ZERO, STATE_SIF_IOP_RECV);
     b.asm.nop();
-    b.asm.sw(reg::ZERO, reg::S0, 8);
+    let god_pre_drain = b.asm.here();
+    let god_pre_check_smcom = b.asm.new_label();
+    let god_pre_ready = b.asm.new_label();
+    b.asm.li32(reg::T0, IOP_DMA_DICR2);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T2, 1 << 27);
+    b.asm.and(reg::T3, reg::T1, reg::T2);
+    b.asm.beq(reg::T3, reg::ZERO, god_pre_check_smcom);
+    b.asm.nop();
+    b.asm.li32(reg::T3, 0x003F_1FFF);
+    b.asm.and(reg::T1, reg::T1, reg::T3);
+    b.asm.or(reg::T1, reg::T1, reg::T2);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    let god_pre_skip_clr = b.asm.new_label();
+    b.asm.li32(reg::T0, IOP_DMA_DICR);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.bltz(reg::T1, god_pre_skip_clr);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_I_STAT);
+    b.asm.li32(reg::T1, !(1u32 << 3));
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.bind(god_pre_skip_clr);
+    b.asm.lw(reg::T0, reg::S0, 0);
+    b.asm.lw(reg::T1, reg::S0, 8);
+    b.asm.nop();
+    b.asm.or(reg::T0, reg::T0, reg::T1);
+    let god_pre_rearm = b.asm.new_label();
+    b.asm.beq(reg::T0, reg::ZERO, god_pre_rearm);
+    b.asm.nop();
+    b.jal_reloc(lbl_dispatch_sif1);
+    b.asm.nop();
+    b.asm.bind(god_pre_rearm);
+    b.asm.li32(reg::T0, IOP_DMA_SIF1);
+    b.asm.li32(reg::T1, 0x0100_0700);
+    b.asm.sw(reg::T1, reg::T0, 8);
+    b.asm.beq(reg::ZERO, reg::ZERO, god_pre_drain);
+    b.asm.nop();
 
-    // Re-arm IOP DMA ch 10 (SIF1) before sending `OTHER_DATA` to EE (zero race window).
+    b.asm.bind(god_pre_check_smcom);
+    b.asm.lw(reg::T0, reg::S0, 8);
+    b.asm.nop();
+    b.asm.beq(reg::T0, reg::ZERO, god_pre_ready);
+    b.asm.nop();
+    b.jal_reloc(lbl_dispatch_sif1);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, god_pre_drain);
+    b.asm.nop();
+
+    b.asm.bind(god_pre_ready);
+    // Ensure IOP DMA ch 10 (SIF1) is armed before sending `OTHER_DATA` to EE.
     b.asm.li32(reg::T0, IOP_DMA_SIF1);
     b.asm.li32(reg::T1, 0x0100_0700);
     b.asm.sw(reg::T1, reg::T0, 8);
 
-    // Build 48-byte `SifRpcOtherDataPkt` at `STATE_SIFCMD_TX_BUF`.
-    b.asm.addiu(reg::T3, reg::ZERO, STATE_SIFCMD_TX_BUF);
+    // Build 48-byte `SifRpcOtherDataPkt` on the local stack (`SP+40`).
+    b.asm.addiu(reg::T3, reg::SP, 40);
     b.asm.addiu(reg::T4, reg::ZERO, 48);
     b.asm.sw(reg::T4, reg::T3, 0); // psize = 48, dsize = 0
     b.asm.sw(reg::ZERO, reg::T3, 4); // dest = 0
@@ -4242,22 +4303,23 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::ZERO, reg::T3, 16); // rec_id = 0
     b.asm.sw(reg::ZERO, reg::T3, 20); // pkt_addr = 0
     b.asm.sw(reg::ZERO, reg::T3, 24); // rpc_id = 0
-    b.asm.sw(reg::A0, reg::T3, 28); // receive = rd
-    b.asm.sw(reg::A1, reg::T3, 32); // src (EE RAM)
-    b.asm.sw(reg::A2, reg::T3, 36); // dest (IOP RAM)
-    b.asm.sw(reg::A3, reg::T3, 40); // size
+    b.asm.sw(reg::S1, reg::T3, 28); // receive = rd
+    b.asm.sw(reg::S2, reg::T3, 32); // src (EE RAM)
+    b.asm.sw(reg::S3, reg::T3, 36); // dest (IOP RAM)
+    b.asm.sw(reg::S4, reg::T3, 40); // size
     b.asm.sw(reg::ZERO, reg::T3, 44); // 0
 
-    // Transmit 48-byte `OTHER_DATA` packet to EE (`sub_ee_recv`) via SIF0 DMA.
+    // Transmit 48-byte `OTHER_DATA` packet to EE (`sub_ee_recv`) via SIF0 DMA
+    // using the local `SifDmaTransfer` descriptor at `SP+88`.
     b.asm.bal(sub_ee_recv);
     b.asm.nop();
-    b.asm.sw(reg::T3, reg::ZERO, STATE_SIFCMD_DMA_LIST);
-    b.asm.sw(reg::T9, reg::ZERO, STATE_SIFCMD_DMA_LIST + 4);
+    b.asm.addiu(reg::A0, reg::SP, 88);
+    b.asm.sw(reg::T3, reg::A0, 0);
+    b.asm.sw(reg::T9, reg::A0, 4);
     b.asm.addiu(reg::T4, reg::ZERO, 48);
-    b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 8);
+    b.asm.sw(reg::T4, reg::A0, 8);
     b.asm.addiu(reg::T4, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
-    b.asm.sw(reg::T4, reg::ZERO, STATE_SIFCMD_DMA_LIST + 12);
-    b.asm.addiu(reg::A0, reg::ZERO, STATE_SIFCMD_DMA_LIST);
+    b.asm.sw(reg::T4, reg::A0, 12);
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
@@ -4295,7 +4357,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.beq(reg::T0, reg::T1, god_done);
     b.asm.nop();
 
-    // If an unrelated SIF1 packet (e.g. PADMAN CALL from another EE thread)
+    // If an unrelated SIF1 packet (e.g. PADMAN/STAT CALL from another EE thread)
     // arrived before EE's OTHER_DATA REND, dispatch it instead of dropping it.
     let god_rearm = b.asm.new_label();
     b.asm.beq(reg::T0, reg::ZERO, god_rearm);
@@ -4316,6 +4378,13 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.bind(god_done);
     b.asm.sw(reg::ZERO, reg::S0, 0);
     b.asm.sw(reg::ZERO, reg::S0, 8);
+    // Clear `rd->rpcd.paddr` (`+0x00`) when `rd != NULL` so `sceSifCheckStatRpc`
+    // sees completion.
+    let god_no_rd = b.asm.new_label();
+    b.asm.beq(reg::S1, reg::ZERO, god_no_rd);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::S1, 0);
+    b.asm.bind(god_no_rd);
     // Re-arm IOP DMA ch 10 (`SIF1`) so subsequent EE SIF1 packets drain even
     // when `sceSifGetOtherData` was called from a worker thread (`LOADFILE` /
     // game IRX) rather than inline inside `LOADCORE`'s SIF1 dispatch loop.
@@ -4324,8 +4393,12 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::T1, reg::T0, 8);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.lw(reg::S0, reg::SP, 16);
-    b.asm.lw(reg::RA, reg::SP, 20);
-    b.asm.addiu(reg::SP, reg::SP, 32);
+    b.asm.lw(reg::S1, reg::SP, 20);
+    b.asm.lw(reg::S2, reg::SP, 24);
+    b.asm.lw(reg::S3, reg::SP, 28);
+    b.asm.lw(reg::S4, reg::SP, 32);
+    b.asm.lw(reg::RA, reg::SP, 36);
+    b.asm.addiu(reg::SP, reg::SP, 112);
     b.asm.jr(reg::RA);
     b.asm.nop();
 

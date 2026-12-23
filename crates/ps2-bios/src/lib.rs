@@ -492,8 +492,8 @@ mod tests {
         for &slot in &[
             0x10usize, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x29, 0x2A,
             0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
-            0x39, 0x3A, 0x3C, 0x3D, 0x3E, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x4A, 0x4B,
-            0x79, 0x7A,
+            0x39, 0x3A, 0x3C, 0x3D, 0x3E, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+            0x4A, 0x4B, 0x79, 0x7A,
         ] {
             assert_ne!(table[slot], unimpl, "Stage 3 syscall slot 0x{slot:02X} must be populated");
             assert!(
@@ -764,9 +764,10 @@ mod tests {
         let end = (fn_18 - sifcmd.load_base) as usize;
         assert!(end > start);
 
-        // `SIFCMD 17h` must reserve an O32 frame (`addiu $sp, $sp, -32`) and re-arm
-        // IOP DMA ch 10 (`IOP_DMA_SIF1 = 0x1F80_1530`, `CHCR = 0x0100_0700`) both
-        // before sending `OTHER_DATA` and in `god_done` before returning (>= 2 times).
+        // `SIFCMD 17h` must reserve a 112-byte stack frame (O32 home + saved regs +
+        // stack-local `OTHER_DATA` packet and DMA descriptor) and re-arm IOP DMA
+        // ch 10 (`IOP_DMA_SIF1 = 0x1F80_1530`, `CHCR = 0x0100_0700`) before sending
+        // `OTHER_DATA` and in `god_done` before returning (>= 2 times).
         let words: Vec<u32> = sifcmd.image[start..end]
             .as_chunks::<4>()
             .0
@@ -785,6 +786,43 @@ mod tests {
         assert!(
             rearm_count >= 2,
             "SIFCMD 17h must re-arm IOP DMA ch 10 before OTHER_DATA and before returning (found {rearm_count})"
+        );
+    }
+
+    #[test]
+    fn ee_refer_sema_status_and_sif_set_dma_smcom_staging_emitted() {
+        let bios = build();
+        let table = &bios.ee_kernel.syscall_table;
+        let bytes = &bios.ee_kernel.image;
+        let words: Vec<u32> =
+            bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+
+        // `47h` (`ReferSemaStatus`) and `48h` (`iReferSemaStatus`) share the same
+        // non-rescheduling handler and populate all 6 `SemaParam` words (`+0x00..+0x14`)
+        // via `sw $t3, off($a1)`.
+        assert_eq!(table[0x47], table[0x48]);
+        let s47_idx = ((table[0x47] - EE_KERNEL_BASE) / 4) as usize;
+        let s47_slice = &words[s47_idx..(s47_idx + 40).min(words.len())];
+        for off in [0x00u32, 0x04, 0x08, 0x0C, 0x10, 0x14] {
+            let sw_t3_a1 = 0xACAB_0000 | off; // sw $t3, off($a1)
+            assert!(
+                s47_slice.contains(&sw_t3_a1),
+                "ReferSemaStatus missing SemaParam store at +0x{off:02X}"
+            );
+        }
+
+        // `77h` (`SifSetDma`) stages small `SMCOM` command packets (`<= 128 B`) into
+        // each ring slot's `0x0C00..0x1000` KSEG1 staging area (`addiu $v1, $t2, 0x0C00`
+        // and `addiu $a2, $t2, 0x1000`).
+        let s77_idx = ((table[0x77] - EE_KERNEL_BASE) / 4) as usize;
+        let s77_slice = &words[s77_idx..(s77_idx + 140).min(words.len())];
+        assert!(
+            s77_slice.contains(&0x2543_0C00),
+            "SifSetDma missing slot + 0x0C00 SMCOM staging cursor"
+        );
+        assert!(
+            s77_slice.contains(&0x2546_1000),
+            "SifSetDma missing slot + 0x1000 SMCOM staging bound"
         );
     }
 }

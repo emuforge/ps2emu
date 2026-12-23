@@ -261,6 +261,8 @@ pub struct Stage3Labels {
     pub sys_44: Label,
     /// `45h` `PollSema` / `46h` `iPollSema`.
     pub sys_45: Label,
+    /// `47h` `ReferSemaStatus` / `48h` `iReferSemaStatus`.
+    pub sys_47: Label,
     /// Reschedule entry jumped to from positive syscall / IRQ epilogue (`$k0 = src_frame`).
     pub reschedule_from_frame: Label,
     /// Callable subroutine resetting TCBs (`0..255`), 128 ready queues, 256
@@ -308,6 +310,7 @@ pub fn alloc_stage3_labels(a: &mut Assembler) -> Stage3Labels {
         sys_43: a.new_label(),
         sys_44: a.new_label(),
         sys_45: a.new_label(),
+        sys_47: a.new_label(),
         reschedule_from_frame: a.new_label(),
         reset_tables: a.new_label(),
     }
@@ -2801,6 +2804,43 @@ pub fn emit_stage3_handlers(
     a.jr(reg::RA);
     a.nop();
     a.bind(s45_fail);
+    a.addiu(reg::V0, reg::ZERO, -1);
+    a.jr(reg::RA);
+    a.nop();
+
+    // Syscalls `47h` (`ReferSemaStatus`) / `48h` (`iReferSemaStatus`):
+    // `($a0 = sid, $a1 = SemaParam*) -> sid | -1`.
+    a.bind(lbls.sys_47);
+    let s47_fail = a.new_label();
+    let s47_ret = a.new_label();
+    a.sltiu(reg::T0, reg::A0, EE_MAX_SEMAS as i16);
+    a.beq(reg::T0, reg::ZERO, s47_fail);
+    a.nop();
+    a.sll(reg::T1, reg::A0, 6);
+    a.li32(reg::T2, EE_SEMA_TABLE_ADDR);
+    a.addu(reg::T1, reg::T2, reg::T1);
+    a.lw(reg::T3, reg::T1, SEMA_IN_USE);
+    a.beq(reg::T3, reg::ZERO, s47_fail);
+    a.nop();
+    a.beq(reg::A1, reg::ZERO, s47_ret);
+    a.nop();
+    a.lw(reg::T3, reg::T1, SEMA_COUNT);
+    a.sw(reg::T3, reg::A1, 0x00);
+    a.lw(reg::T3, reg::T1, SEMA_MAX_COUNT);
+    a.sw(reg::T3, reg::A1, 0x04);
+    a.lw(reg::T3, reg::T1, SEMA_INIT_COUNT);
+    a.sw(reg::T3, reg::A1, 0x08);
+    a.lw(reg::T3, reg::T1, SEMA_WAIT_THREADS);
+    a.sw(reg::T3, reg::A1, 0x0C);
+    a.lw(reg::T3, reg::T1, SEMA_ATTR);
+    a.sw(reg::T3, reg::A1, 0x10);
+    a.lw(reg::T3, reg::T1, SEMA_OPTION);
+    a.sw(reg::T3, reg::A1, 0x14);
+    a.bind(s47_ret);
+    a.mov(reg::V0, reg::A0);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(s47_fail);
     a.addiu(reg::V0, reg::ZERO, -1);
     a.jr(reg::RA);
     a.nop();

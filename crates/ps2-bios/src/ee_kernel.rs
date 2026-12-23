@@ -1380,13 +1380,19 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.li32(reg::T7, 0x00FF_FFFF);
     a.and(reg::T9, reg::T9, reg::T7);
 
-    // Compute KSEG1 chain write cursor for slot `(TAIL & 15)`.
+    // Compute KSEG1 chain write cursor for slot `(TAIL & 15)`, plus the
+    // 1,024-byte inline staging cursor (`slot + 0xC00..0xFFF`, free after the
+    // 64 * 48 = 3,072-byte max descriptor area) used to snapshot small `SMCOM`
+    // command packets (`<= 128 B`) so caller/IRQ stack reuse cannot clobber
+    // queued or asynchronously draining `sceSifSendCmd` / `isceSifSendCmd` data.
     a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
     a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
     a.andi(reg::T2, reg::T2, EE_SIF_RING_MASK as u16);
     a.sll(reg::T2, reg::T2, 12);
     a.li32(reg::T7, EE_SIF_CHAIN_ADDR);
     a.or(reg::T2, reg::T2, reg::T7); // chain write cursor
+    a.addiu(reg::V1, reg::T2, 0x0C00); // inline SMCOM staging cursor (KSEG1)
+    a.addiu(reg::A2, reg::T2, 0x1000); // exclusive end of slot staging area
     a.mov(reg::T0, reg::A0); // sdd pointer
     let sys77_loop = a.here();
     a.lw(reg::T3, reg::T0, 0); // src
@@ -1395,6 +1401,10 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.addiu(reg::T5, reg::T5, 15);
     a.srl(reg::T5, reg::T5, 4); // qwc = (size + 15) >> 4
     a.sll(reg::T6, reg::T5, 2); // words = qwc * 4
+    // Preserve 16-byte-aligned caller virtual `src` pointer in `$a3` for inline
+    // `SMCOM` packet staging before converting `$t3` to a DMAC physical address.
+    a.addiu(reg::T7, reg::ZERO, -16);
+    a.and(reg::A3, reg::T3, reg::T7);
 
     // Convert `src` to EE DMAC physical address (or SPR bit 31 for 7000_xxxxh).
     let sys77_not_spr = a.new_label();
@@ -1423,8 +1433,38 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.and(reg::T4, reg::T4, reg::T7);
     let sys77_set_end_irq = a.new_label();
     let sys77_not_last_tag = a.new_label();
-    a.beq(reg::T4, reg::T9, sys77_set_end_irq);
+    let sys77_not_smcom = a.new_label();
+    a.bne(reg::T4, reg::T9, sys77_not_smcom);
     a.nop();
+    // Descriptor targets `SMCOM`: snapshot `1..=8` QWs (`<= 128 B`) into this
+    // slot's KSEG1 staging area (`$v1..$a2`) so volatile stack buffers stay
+    // intact until DMAC ch 6 finishes draining the slot.
+    a.beq(reg::T5, reg::ZERO, sys77_set_end_irq);
+    a.nop();
+    a.sltiu(reg::T7, reg::T5, 9);
+    a.beq(reg::T7, reg::ZERO, sys77_set_end_irq);
+    a.nop();
+    a.sll(reg::T7, reg::T5, 4); // bytes = qwc * 16
+    a.addu(reg::T8, reg::V1, reg::T7); // next staging cursor
+    a.sltu(reg::T7, reg::A2, reg::T8); // end < next? (overflow)
+    a.bne(reg::T7, reg::ZERO, sys77_set_end_irq);
+    a.nop();
+    // Point DMAC `ADDR` at the physical address of `$v1`, copy `$t6` words
+    // from caller virtual `$a3` into uncached `$v1`, and advance `$v1 = $t8`.
+    a.li32(reg::T7, 0x01FF_FFF0);
+    a.and(reg::T3, reg::V1, reg::T7);
+    a.mov(reg::T7, reg::T6); // remaining words
+    let sys77_cp_loop = a.here();
+    a.lw(reg::V0, reg::A3, 0);
+    a.sw(reg::V0, reg::V1, 0);
+    a.addiu(reg::A3, reg::A3, 4);
+    a.addiu(reg::V1, reg::V1, 4);
+    a.addiu(reg::T7, reg::T7, -1);
+    a.bne(reg::T7, reg::ZERO, sys77_cp_loop);
+    a.nop();
+    a.beq(reg::ZERO, reg::ZERO, sys77_set_end_irq);
+    a.nop();
+    a.bind(sys77_not_smcom);
     a.lw(reg::T8, reg::T0, 12); // attr
     a.andi(reg::T8, reg::T8, 0x0040); // SIF_DMA_ERT
     a.beq(reg::T8, reg::ZERO, sys77_not_last_tag);
@@ -1788,6 +1828,8 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         (0x44, s3.sys_44),
         (0x45, s3.sys_45),
         (0x46, s3.sys_45),
+        (0x47, s3.sys_47),
+        (0x48, s3.sys_47),
         (0x4A, lbl_sys_4a),
         (0x4B, lbl_sys_4b),
         (0x64, lbl_sys_64),

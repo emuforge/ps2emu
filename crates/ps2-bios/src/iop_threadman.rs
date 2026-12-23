@@ -5025,6 +5025,16 @@ mod tests {
         }
 
         fn w32(&mut self, addr: u32, val: u32) {
+            // Model IOP DMA `DICR2` (`0x1F80_1570`) write-1-to-clear interrupt flags
+            // in bits 24..=29 while preserving writable control/mask bits (`0x003F_1FFF`).
+            if addr == crate::iop_state::IOP_DMA_DICR2 {
+                let off = (addr & 0x001F_FFFF) as usize;
+                let cur = rd32(&self.ram, off);
+                let next_flags = (cur & 0x3F00_0000) & !(val & 0x3F00_0000);
+                let next = (val & 0x003F_1FFF) | next_flags;
+                wr32(&mut self.ram, off, next);
+                return;
+            }
             wr32(&mut self.ram, (addr & 0x001F_FFFF) as usize, val);
         }
 
@@ -6676,5 +6686,134 @@ mod tests {
         assert_eq!(vm.r32(buf), 0x0103_C200);
         assert_eq!(vm.r32(rpc_log + 0x40), 0);
         assert_eq!(vm.r32(rpc_log + 0x44), 0);
+    }
+
+    #[test]
+    fn sifcmd_get_other_data_drains_pending_smcom_uses_stack_tx_and_clears_rd() {
+        use crate::iop_kernel::build_sifcmd_irx;
+        use crate::iop_state::{
+            IOP_DMA_DICR2, IOP_DMA_SIF1, IOP_SIF1_RECV_ADDR, STATE_SIF_EE_RECV, STATE_SIF_IOP_RECV,
+            STATE_SIFCMD_TX_BUF,
+        };
+
+        let mut vm = IopTestVm::new();
+        let sc_base = 0x0003_8000u32;
+        let sc_rel = relocate_irx_elf(&build_sifcmd_irx(), sc_base).expect("SIFCMD relocates");
+        vm.ram[sc_base as usize..sc_base as usize + sc_rel.image.len()]
+            .copy_from_slice(&sc_rel.image);
+
+        let sc_exp = find_magic(&sc_rel.image, sc_base, EXPORT_MAGIC)[0];
+        let fn_add_handler = vm.r32(sc_exp + 20 + 0x0A * 4);
+        let fn_get_other = vm.r32(sc_exp + 20 + 0x17 * 4);
+
+        // Log area recording: [+0] pending user-cmd count, [+4] pending user-cmd arg0,
+        // [+8] DMA sdd ptr, [+12] DMA packet src ptr, [+16..+52] OTHER_DATA packet header/fields.
+        let log = SCRATCH_BASE + 0xC00;
+
+        // Mock `sifman 07h` (`sceSifSetDma`): record caller's `sdd` & `OTHER_DATA`
+        // packet words, verify the pending SMCOM packet was already dispatched, then
+        // simulate EE's `REND` reply (`0x8000_0008`) into `SMCOM` + `DICR2.27`.
+        let mut s_dma = Assembler::new(0x001D_9000);
+        s_dma.li32(reg::T0, log);
+        s_dma.sw(reg::A0, reg::T0, 8); // sdd ptr
+        s_dma.lw(reg::T1, reg::A0, 0); // pkt src ptr
+        s_dma.nop();
+        s_dma.sw(reg::T1, reg::T0, 12);
+        s_dma.lw(reg::T2, reg::T1, 8); // cid
+        s_dma.lw(reg::T3, reg::T1, 28); // rd
+        s_dma.lw(reg::T4, reg::T1, 32); // src
+        s_dma.lw(reg::T5, reg::T1, 36); // dest
+        s_dma.lw(reg::T6, reg::T1, 40); // size
+        s_dma.sw(reg::T2, reg::T0, 16);
+        s_dma.sw(reg::T3, reg::T0, 20);
+        s_dma.sw(reg::T4, reg::T0, 24);
+        s_dma.sw(reg::T5, reg::T0, 28);
+        s_dma.sw(reg::T6, reg::T0, 32);
+        // Record pending-user-cmd count observed AT THE MOMENT `OTHER_DATA` is sent.
+        s_dma.lw(reg::T7, reg::T0, 0);
+        s_dma.nop();
+        s_dma.sw(reg::T7, reg::T0, 36);
+        // Deliver EE `REND` into `SMCOM` and raise `DICR2` bit 27 directly in RAM.
+        s_dma.li32(reg::T8, IOP_SIF1_RECV_ADDR);
+        s_dma.addiu(reg::T9, reg::ZERO, 48);
+        s_dma.sw(reg::T9, reg::T8, 0);
+        s_dma.li32(reg::T9, 0x8000_0008);
+        s_dma.sw(reg::T9, reg::T8, 8);
+        s_dma.li32(reg::T9, 0x8000_000C);
+        s_dma.sw(reg::T9, reg::T8, 32);
+        // Set DICR2.27 via direct RAM alias (`IOP_DMA_DICR2 & 0x001F_FFFF`) so W1C does not clear it.
+        s_dma.li32(reg::T8, IOP_DMA_DICR2 & 0x001F_FFFF);
+        s_dma.li32(reg::T9, 1u32 << 27);
+        s_dma.sw(reg::T9, reg::T8, 0);
+        s_dma.addiu(reg::V0, reg::ZERO, 1);
+        s_dma.jr(reg::RA);
+        s_dma.nop();
+        let s_dma_addr = vm.install_code(0x001D_9000, &s_dma.finish());
+
+        let mut s_nop = Assembler::new(0x001D_9100);
+        s_nop.mov(reg::V0, reg::ZERO);
+        s_nop.jr(reg::RA);
+        s_nop.nop();
+        let s_nop_addr = vm.install_code(0x001D_9100, &s_nop.finish());
+
+        for imp in find_magic(&sc_rel.image, sc_base, IMPORT_MAGIC) {
+            let name = export_name(&vm.ram, imp);
+            let mut cur = imp + 20;
+            while vm.r32(cur) != 0 {
+                let idx = vm.r32(cur + 4) & 0xFFFF;
+                let target = if name == "sifman" && idx == 0x07 { s_dma_addr } else { s_nop_addr };
+                vm.w32(cur, 0x0800_0000 | ((target >> 2) & 0x03FF_FFFF));
+                vm.w32(cur + 4, 0);
+                cur += 8;
+            }
+        }
+
+        // User SIFCMD handler for `cid = 0x0000_0042` that records its invocation and payload.
+        let mut h_user = Assembler::new(0x001D_9140);
+        h_user.li32(reg::T0, log);
+        h_user.lw(reg::T1, reg::T0, 0);
+        h_user.lw(reg::T2, reg::A0, 16); // payload word 0
+        h_user.addiu(reg::T1, reg::T1, 1);
+        h_user.sw(reg::T1, reg::T0, 0);
+        h_user.sw(reg::T2, reg::T0, 4);
+        h_user.jr(reg::RA);
+        h_user.nop();
+        let h_user_addr = vm.install_code(0x001D_9140, &h_user.finish());
+
+        vm.w32(STATE_SIF_IOP_RECV as u32, IOP_SIF1_RECV_ADDR);
+        vm.w32(STATE_SIF_EE_RECV as u32, 0x0046_2EC0);
+        assert_eq!(vm.call(fn_add_handler, &[0x0000_0042, h_user_addr, 0, 0]), 0);
+
+        // Plant a sentinel in `STATE_SIFCMD_TX_BUF` and a non-zero `rd->rpcd.paddr`.
+        vm.w32(STATE_SIFCMD_TX_BUF as u32, 0xDEAD_BEEF);
+        let rd = SCRATCH_BASE + 0xD00;
+        vm.w32(rd, 0x1234_5678);
+
+        // Pre-populate `SMCOM` with a pending EE user packet (`cid = 0x42`, payload `0xCAFE_BABE`)
+        // and set `DICR2.27` directly in RAM to simulate an unread SIF1 packet arriving before
+        // `sceSifGetOtherData` starts.
+        vm.w32(IOP_SIF1_RECV_ADDR, 32);
+        vm.w32(IOP_SIF1_RECV_ADDR + 8, 0x0000_0042);
+        vm.w32(IOP_SIF1_RECV_ADDR + 16, 0xCAFE_BABE);
+        vm.w32(IOP_DMA_DICR2 & 0x001F_FFFF, 1u32 << 27);
+        vm.w32(IOP_DMA_SIF1 + 8, 0);
+
+        assert_eq!(vm.call(fn_get_other, &[rd, 0x00BE_0800, 0x0009_0638, 0x0400]), 0);
+
+        // Pending SMCOM packet was dispatched BEFORE `OTHER_DATA` was sent.
+        assert_eq!(vm.r32(log), 1, "pending SMCOM packet must be dispatched, not wiped");
+        assert_eq!(vm.r32(log + 4), 0xCAFE_BABE);
+        assert_eq!(vm.r32(log + 36), 1, "pending packet must drain before OTHER_DATA TX");
+        // `OTHER_DATA` used stack-local buffers rather than shared `STATE_SIFCMD_TX_BUF`.
+        assert_eq!(vm.r32(STATE_SIFCMD_TX_BUF as u32), 0xDEAD_BEEF);
+        assert_ne!(vm.r32(log + 12), STATE_SIFCMD_TX_BUF as u32);
+        assert_eq!(vm.r32(log + 16), 0x8000_000C);
+        assert_eq!(vm.r32(log + 20), rd);
+        assert_eq!(vm.r32(log + 24), 0x00BE_0800);
+        assert_eq!(vm.r32(log + 28), 0x0009_0638);
+        assert_eq!(vm.r32(log + 32), 0x0400);
+        // `rd->rpcd.paddr` cleared and IOP DMA ch 10 re-armed.
+        assert_eq!(vm.r32(rd), 0);
+        assert_eq!(vm.r32(IOP_DMA_SIF1 + 8), 0x0100_0700);
     }
 }
