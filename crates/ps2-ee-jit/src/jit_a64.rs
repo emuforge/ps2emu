@@ -218,6 +218,7 @@ const OFF_CPCOND0: u32 = offset_of!(JitContext, cpcond0) as u32;
 const OFF_COP0_USABLE: u32 = offset_of!(JitContext, cop0_usable) as u32;
 const OFF_EI_DI_ENABLED: u32 = offset_of!(JitContext, ei_di_enabled) as u32;
 const OFF_VU0_IDLE: u32 = offset_of!(JitContext, vu0_idle) as u32;
+const OFF_EXACT_LIMIT: u32 = offset_of!(JitContext, exact_limit) as u32;
 const OFF_NO_STOP_PC: u32 = offset_of!(JitContext, no_stop_pc) as u32;
 const OFF_CODE_PAGE_BITMAP: u16 = offset_of!(JitContext, code_page_bitmap) as u16;
 
@@ -1506,7 +1507,20 @@ impl EeJit {
         let mut pending_links: Vec<PendingLink> = Vec::new();
 
         self.asm.clear();
+        let lbl_go = self.asm.new_label();
+        let lbl_near = self.asm.new_label();
         let lbl_loop_top = self.asm.new_label();
+
+        // Exact cycle budget guard: when `ctx.exact_limit != 0` (near frame/test
+        // target, COP0 timer, or `stop_pc`), drop to interpreter single-stepping
+        // instead of overshooting `REG_LIM` via a chained block.
+        self.asm.ldrb_imm(SCR0, REG_CTX, OFF_EXACT_LIMIT);
+        self.asm.cbz32(SCR0, lbl_go);
+        self.asm.add_imm64(SCR0, REG_CYC, block_len as u16);
+        self.asm.cmp_reg64(SCR0, REG_LIM);
+        self.asm.b_cond(Cond::Hi, lbl_near);
+        self.asm.bind(lbl_go);
+
         ra.preload_loop_entries(&mut self.asm);
         self.asm.bind(lbl_loop_top);
 
@@ -1571,6 +1585,10 @@ impl EeJit {
         for stub in slow_stubs {
             emit_slow_stub(&mut self.asm, stub, &ra);
         }
+
+        // Exact-limit entry budget guard exit.
+        self.asm.bind(lbl_near);
+        emit_exit_const(&mut self.asm, start_pc, EXIT_NEAR_LIMIT);
 
         self.install_block(start_pc, phys_start, phys_page, block_len as u16, &pending_links)
     }
@@ -2425,19 +2443,17 @@ fn emit_inline_insn(
             );
         }
         op::REGIMM => {
-            // MTSAB / MTSAH: SA = ((gpr[rs] ^ imm) & 0xF) * 8  (or & 7 * 16)
+            // MTSAB / MTSAH: `ee.sa` is stored in bytes (`0..=15`) matching `ps2-ee`
+            // (`MTSAB`: `(gpr[rs] ^ imm) & 0xF`, `MTSAH`: `((gpr[rs] ^ imm) & 0x7) * 2`).
             let s = ra.load_src64(a, rs, SCR0);
             let imm = w.imm();
+            a.movz32(SCR1, imm, 0);
+            a.eor_reg32(SCR0, s, SCR1);
             if w.rt() == regimm::MTSAB {
-                a.movz32(SCR1, imm, 0);
-                a.eor_reg32(SCR0, s, SCR1);
                 let _ = a.try_and_imm32(SCR0, SCR0, 0xF);
-                a.lsl_imm32(SCR0, SCR0, 3);
             } else {
-                a.movz32(SCR1, imm, 0);
-                a.eor_reg32(SCR0, s, SCR1);
                 let _ = a.try_and_imm32(SCR0, SCR0, 0x7);
-                a.lsl_imm32(SCR0, SCR0, 4);
+                a.lsl_imm32(SCR0, SCR0, 1);
             }
             a.str32_imm(SCR0, REG_CTX, OFF_SA);
         }
@@ -4596,14 +4612,16 @@ fn emit_branch_and_delay(
     }
 
     // Fast self-loop back-edge keeping `X25..=X28` resident across iterations!
+    // Check `REG_CYC + block_len <= REG_LIM` so a self-loop never overshoots `REG_LIM`.
     if ra.is_self_loop && rel_target == start_pc {
         let lbl_exit_loop = a.new_label();
         a.add_imm64(REG_CYC, REG_CYC, block_len as u16);
         a.mov_imm32(SCR0, start_pc);
         a.cmp_reg32(SCR_TARGET, SCR0);
         a.b_cond(Cond::Ne, lbl_exit_loop);
-        a.cmp_reg64(REG_CYC, REG_LIM);
-        a.b_cond(Cond::Cc, lbl_loop_top);
+        a.add_imm64(SCR1, REG_CYC, block_len as u16);
+        a.cmp_reg64(SCR1, REG_LIM);
+        a.b_cond(Cond::Ls, lbl_loop_top);
 
         a.bind(lbl_exit_loop);
         ra.emit_flush_mask(a, ra.current_dirty_mask());
@@ -5021,11 +5039,7 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         && let Some((v, next_tick)) = bus.fast_read32_io(phys, now)
     {
         if rt != 0 {
-            gprs[rt] = if opc == op::LW {
-                Reg128::from_u64(i64::from(v as i32) as u64)
-            } else {
-                Reg128::from_u64(u64::from(v))
-            };
+            gprs[rt].lo = if opc == op::LW { i64::from(v as i32) as u64 } else { u64::from(v) };
         }
         if phys == ctx.poll_phys
             && v == ctx.poll_val
@@ -5060,28 +5074,28 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         op::LB => {
             let (v, c) = bus.read8(phys, now);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(i64::from(v as i8) as u64);
+                gprs[rt].lo = i64::from(v as i8) as u64;
             }
             c
         }
         op::LBU => {
             let (v, c) = bus.read8(phys, now);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(u64::from(v));
+                gprs[rt].lo = u64::from(v);
             }
             c
         }
         op::LH => {
             let (v, c) = bus.read16(phys, now);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(i64::from(v as i16) as u64);
+                gprs[rt].lo = i64::from(v as i16) as u64;
             }
             c
         }
         op::LHU => {
             let (v, c) = bus.read16(phys, now);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(u64::from(v));
+                gprs[rt].lo = u64::from(v);
             }
             c
         }
@@ -5089,7 +5103,7 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
             let (v, c) = bus.read32(phys, now);
             loaded_u32 = Some(v);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(i64::from(v as i32) as u64);
+                gprs[rt].lo = i64::from(v as i32) as u64;
             }
             c
         }
@@ -5097,14 +5111,14 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
             let (v, c) = bus.read32(phys, now);
             loaded_u32 = Some(v);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(u64::from(v));
+                gprs[rt].lo = u64::from(v);
             }
             c
         }
         op::LD => {
             let (v, c) = bus.read64(phys, now);
             if rt != 0 {
-                gprs[rt] = Reg128::from_u64(v);
+                gprs[rt].lo = v;
             }
             c
         }
@@ -5674,5 +5688,42 @@ mod tests {
             0,                                 // nop
         ];
         run_lockstep(&program, 0x0010_0000, 200);
+    }
+
+    #[test]
+    fn a64_jit_matches_interpreter_on_mtsab_mtsah_qfsrv_and_exact_cycle_limit() {
+        // Exercise MTSAB (byte shift 0..15) and MTSAH (halfword shift 0..14) with QFSRV
+        // (128-bit unaligned memcpy funnel shift) and exact cycle-limit stopping inside
+        // a tight self-loop (must never overshoot `target`).
+        let program = [
+            i_ins(0x0F, 0, 1, 0x1122),         // lui    $1, 0x1122
+            i_ins(0x0D, 1, 1, 0x3344),         // ori    $1, $1, 0x3344
+            i_ins(0x0F, 0, 2, 0x5566),         // lui    $2, 0x5566
+            i_ins(0x0D, 2, 2, 0x7788),         // ori    $2, $2, 0x7788
+            r_ins(0x1C, 1, 2, 3, 0x0E, 0x09),  // pcpyld $3, $1, $2
+            r_ins(0x1C, 2, 1, 4, 0x0E, 0x09),  // pcpyld $4, $2, $1
+            i_ins(0x09, 0, 5, 5),              // addiu  $5, $0, 5
+            i_ins(0x01, 5, 0x18, 2),           // mtsab  $5, 2  -> sa = (5 ^ 2) & 0xF = 7 bytes
+            r_ins(0x00, 0, 0, 6, 0, 0x28),     // mfsa   $6     -> 7
+            r_ins(0x1C, 3, 4, 7, 0x1B, 0x28),  // qfsrv  $7, $3, $4
+            i_ins(0x01, 5, 0x19, 1),           // mtsah  $5, 1  -> sa = ((5 ^ 1) & 7) * 2 = 8 bytes
+            r_ins(0x00, 0, 0, 8, 0, 0x28),     // mfsa   $8     -> 8
+            r_ins(0x1C, 3, 4, 9, 0x1B, 0x28),  // qfsrv  $9, $3, $4
+            i_ins(0x01, 5, 0x19, 2),           // mtsah  $5, 2  -> sa = ((5 ^ 2) & 7) * 2 = 14 bytes
+            r_ins(0x1C, 3, 4, 10, 0x1B, 0x28), // qfsrv $10, $3, $4
+            // Tight 4-insn self-loop tested at odd cycle limits (never overshoot):
+            i_ins(0x09, 0, 11, 50), // addiu  $11, $0, 50
+            // loop @ +0x40:
+            i_ins(0x09, 12, 12, 3),  // addiu  $12, $12, 3
+            i_ins(0x09, 11, 11, -1), // addiu $11, $11, -1
+            i_ins(0x05, 11, 0, -3),  // bne    $11, $0, -3
+            0,                       // nop
+            0x1000_FFFF,             // beq    $0, $0, -1
+            0,                       // nop
+        ];
+        // Test mid-loop exact cycle limits across all mod-4 remainders.
+        for lim in [41u64, 42, 43, 44, 75, 260] {
+            run_lockstep(&program, 0x0010_0000, lim);
+        }
     }
 }
