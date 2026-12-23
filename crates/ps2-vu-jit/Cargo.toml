@@ -1,6 +1,6 @@
 [package]
 name = "ps2-vu-jit"
-description = "Native x86_64/SSE2 dynamic recompiler for the PlayStation 2 Vector Units (VU0 and VU1)."
+description = "Native x86_64/SSE2 and AArch64/NEON dynamic recompiler for the PlayStation 2 Vector Units (VU0 and VU1)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,5 +16,5 @@ workspace = true
 ps2-types.workspace = true
 ps2-vu.workspace = true
 
-[target.'cfg(all(target_arch = "x86_64", any(unix, windows)))'.dependencies]
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))'.dependencies]
 forge-jit-memory.workspace = true

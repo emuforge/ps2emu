@@ -1,16 +1,21 @@
-//! Native x86_64/SSE2 dynamic recompiler for the PlayStation 2 Vector Units
-//! (VU0 and VU1).
+//! Native x86_64/SSE2 and AArch64/NEON dynamic recompiler for the PlayStation 2
+//! Vector Units (VU0 and VU1).
 //!
-//! Compiles VU microprogram basic blocks directly into 128-bit SSE2 vector
-//! machine code with hardware FTZ+DAZ+RTZ MXCSR semantics and direct O(1)
-//! table-indexed block-to-block chaining across VU branches.
+//! Compiles VU microprogram basic blocks directly into 128-bit SSE2 or NEON
+//! vector machine code with hardware FTZ+RTZ semantics (MXCSR on x86_64, FPCR
+//! on AArch64) and direct O(1) table-indexed block-to-block chaining across VU
+//! branches.
 //!
-//! On non-x86_64 hosts (or when explicitly disabled), [`VuJit`] transparently
-//! falls back to [`ps2_vu::Vu::catch_up`].
+//! On other architectures or non-Unix/Windows targets (or when explicitly
+//! disabled), [`VuJit`] transparently falls back to [`ps2_vu::Vu::catch_up`].
 #![deny(unsafe_code)]
 
+#[cfg(any(test, all(target_arch = "aarch64", any(unix, windows))))]
+mod a64;
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod jit;
+#[cfg(all(target_arch = "aarch64", any(unix, windows)))]
+mod jit_a64;
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod x64;
 
@@ -35,15 +40,17 @@ pub struct VuJitStats {
 
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 pub use jit::VuJit;
+#[cfg(all(target_arch = "aarch64", any(unix, windows)))]
+pub use jit_a64::VuJit;
 
-/// Fallback stub on non-x86_64 targets that delegates to [`ps2_vu::Vu`].
-#[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
+/// Fallback stub on unsupported targets that delegates to [`ps2_vu::Vu`].
+#[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows))))]
 #[derive(Debug, Default)]
 pub struct VuJit {
     stats: VuJitStats,
 }
 
-#[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
+#[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows))))]
 impl VuJit {
     /// Creates a fallback VU JIT wrapper for the given unit.
     pub fn new(_unit: ps2_vu::Unit) -> Result<Self, String> {
