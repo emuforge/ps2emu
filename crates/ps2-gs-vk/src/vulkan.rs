@@ -40,10 +40,47 @@ pub struct DeviceInfo {
     pub kind: DeviceKind,
 }
 
+fn load_entry() -> Result<ash::Entry, String> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            #[cfg(target_os = "macos")]
+            if let Some(contents) = exe.parent().and_then(std::path::Path::parent) {
+                candidates.push(contents.join("Frameworks/libMoltenVK.dylib"));
+            }
+            #[cfg(target_os = "ios")]
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("Frameworks/MoltenVK.framework/MoltenVK"));
+                candidates.push(dir.join("Frameworks/libMoltenVK.dylib"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        candidates.extend(
+            [
+                "libvulkan.1.dylib",
+                "libvulkan.dylib",
+                "/opt/homebrew/lib/libvulkan.1.dylib",
+                "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
+                "/usr/local/lib/libvulkan.1.dylib",
+                "/usr/local/lib/libMoltenVK.dylib",
+            ]
+            .map(PathBuf::from),
+        );
+        for path in &candidates {
+            // SAFETY: Loading a platform Vulkan/MoltenVK loader dynamic library.
+            if let Ok(entry) = unsafe { ash::Entry::load_from(path) } {
+                return Ok(entry);
+            }
+        }
+    }
+    // SAFETY: Loading the system Vulkan loader library has no preconditions.
+    unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader failed: {e}"))
+}
+
 /// Enumerates Vulkan 1.1+ devices with a graphics + compute queue family.
 pub fn enumerate_devices() -> Result<Vec<DeviceInfo>, String> {
-    // SAFETY: Loading the Vulkan entry loader has no preconditions.
-    let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader failed: {e}"))?;
+    let entry = load_entry()?;
     let instance = create_instance(&entry)?;
     // SAFETY: `instance` is valid and destroyed before returning.
     let phys = unsafe { instance.enumerate_physical_devices() }
@@ -89,8 +126,33 @@ fn create_instance(entry: &ash::Entry) -> Result<ash::Instance, String> {
         .engine_name(&app_name)
         .engine_version(vk::make_api_version(0, 0, 1, 0))
         .api_version(vk::API_VERSION_1_1);
-    let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
-    // SAFETY: `create_info` and `app_info` point to live C strings for this call.
+
+    #[allow(unused_mut)]
+    let mut exts: Vec<*const std::ffi::c_char> = Vec::new();
+    #[allow(unused_mut)]
+    let mut flags = vk::InstanceCreateFlags::empty();
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        // SAFETY: Querying available instance extensions before instance creation.
+        if let Ok(avail) = unsafe { entry.enumerate_instance_extension_properties(None) } {
+            let port = ash::khr::portability_enumeration::NAME;
+            if avail.iter().any(|p| {
+                // SAFETY: `extension_name` is a NUL-terminated fixed-size C string from Vulkan.
+                let ext = unsafe { CStr::from_ptr(p.extension_name.as_ptr()) };
+                ext == port
+            }) {
+                exts.push(port.as_ptr());
+                flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+            }
+        }
+    }
+
+    let create_info = vk::InstanceCreateInfo::default()
+        .application_info(&app_info)
+        .enabled_extension_names(&exts)
+        .flags(flags);
+    // SAFETY: `create_info`, `app_info`, and `exts` point to live C strings for this call.
     unsafe { entry.create_instance(&create_info, None) }
         .map_err(|e| format!("vkCreateInstance failed: {e}"))
 }
@@ -108,7 +170,9 @@ pub struct Buffer {
     pub handle: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub size: u64,
+    #[cfg(unix)]
     pub allocation_size: u64,
+    #[cfg(unix)]
     pub dedicated: bool,
     mapped: Option<NonNull<u8>>,
 }
@@ -253,6 +317,7 @@ pub struct VkContext {
     instance: ash::Instance,
     pub device: ash::Device,
     pub queue: vk::Queue,
+    #[cfg(unix)]
     pub queue_family: u32,
     pub cmd_pool: vk::CommandPool,
     pub cmd_bufs: [vk::CommandBuffer; 2],
@@ -282,9 +347,7 @@ unsafe impl Send for VkContext {}
 impl VkContext {
     /// Creates a Vulkan 1.1+ context preferring discrete > integrated > other > CPU.
     pub fn new(preferred_index: Option<usize>) -> Result<Self, String> {
-        // SAFETY: Loading the Vulkan loader library has no preconditions.
-        let entry =
-            unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader failed: {e}"))?;
+        let entry = load_entry()?;
         let instance = create_instance(&entry)?;
         // SAFETY: `instance` is valid.
         let phys_list = unsafe { instance.enumerate_physical_devices() }
@@ -354,6 +417,14 @@ impl VkContext {
                     ext == needle
                 })
             };
+
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                let port_sub = ash::khr::portability_subset::NAME;
+                if has_ext(port_sub) {
+                    enabled_exts.push(port_sub.as_ptr());
+                }
+            }
 
             if has_ext(ash::ext::extended_dynamic_state::NAME) {
                 let mut eds1_q = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
@@ -533,6 +604,7 @@ impl VkContext {
             instance,
             device,
             queue,
+            #[cfg(unix)]
             queue_family: qfam,
             cmd_pool,
             cmd_bufs,
@@ -654,7 +726,16 @@ impl VkContext {
         } else {
             None
         };
-        Ok(Buffer { handle, memory, size, allocation_size: reqs.size, dedicated: false, mapped })
+        Ok(Buffer {
+            handle,
+            memory,
+            size,
+            #[cfg(unix)]
+            allocation_size: reqs.size,
+            #[cfg(unix)]
+            dedicated: false,
+            mapped,
+        })
     }
 
     /// Creates a dedicated device-local buffer exported as an opaque FD along
@@ -2022,9 +2103,24 @@ fn pipeline_cache_path() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(xdg).join("ps2emu").join("vk-pipeline-cache-v1.bin"));
     }
+    #[cfg(target_os = "android")]
+    if let Ok(tmp) = std::env::var("TMPDIR")
+        && !tmp.is_empty()
+    {
+        return Some(PathBuf::from(tmp).join("ps2emu").join("vk-pipeline-cache-v1.bin"));
+    }
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
     {
+        #[cfg(target_os = "macos")]
+        return Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("ps2emu")
+                .join("vk-pipeline-cache-v1.bin"),
+        );
+        #[cfg(not(target_os = "macos"))]
         return Some(
             PathBuf::from(home).join(".cache").join("ps2emu").join("vk-pipeline-cache-v1.bin"),
         );
