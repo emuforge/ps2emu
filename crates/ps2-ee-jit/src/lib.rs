@@ -48,6 +48,10 @@ pub struct JitStats {
     pub last_slow_pc: u32,
     /// Raw instruction word at `last_slow_pc` (0 if non-RAM).
     pub last_slow_word: u32,
+    /// Rounds of a wait that were proven to change nothing.
+    pub rounds_proven: u64,
+    /// Cycles of such rounds that were skipped.
+    pub round_cycles: u64,
 }
 
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
@@ -55,6 +59,10 @@ mod scratchpad;
 
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod jit;
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
+mod rounds;
+#[cfg(all(test, target_arch = "x86_64", any(unix, windows)))]
+mod rounds_tests;
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod x64;
 
@@ -120,6 +128,8 @@ mod stub {
                 last_cnone_word: 0,
                 last_slow_pc: 0,
                 last_slow_word: 0,
+                rounds_proven: 0,
+                round_cycles: 0,
             }
         }
 
