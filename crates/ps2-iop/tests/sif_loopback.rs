@@ -183,17 +183,12 @@ fn sif1_destination_chain_and_sif0_source_chain_loopback_with_backpressure() {
     iop.i_stat &= !(1 << (IopIrq::Dma as u32));
 
     // Set up IOP SIF0 (channel 9) source chain at TADR = 0x3000 with CHCR.8=1:
-    // - 2-word EE DMAtag header at TADR+8..+12: (qwc=9 | end_id=7<<28, ee_dst=0x0010_0000)
-    // - Plus 2 padding words + 36 payload words = 38 + 2 = 40 words = 10 qwords!
-    // Wait: to keep quadword alignment clean for EE SIF0, put the 2-word EE DMAtag
-    // in TADR+8..+12 and 2 padding words at the start of the payload buffer (0x1FF8..0x2000).
+    // - 4-word quadword EE DMAtag header emitted from TADR+8..+12: (qwc=9 | end_id=7<<28, ee_dst, 0, 0)
+    // - Plus 36 payload words (9 qwords) from 0x2000 -> 10 qwords total.
     let ee_tag_lo: u32 = 9 | (7 << 28); // QWC = 9, ID = end (7)
     let ee_tag_hi: u32 = 0x0010_0000; // EE destination address
-    iop.write_ram32(0x1FF8, 0xAAAA_5555);
-    iop.write_ram32(0x1FFC, 0x5555_AAAA);
-    // Tag at 0x3000: src=0x1FF8, END=1, words=38 (2 pad + 36 payload; plus 2 header = 40 words = 10 qwords).
-    iop.write_ram32(0x3000, 0x0000_1FF8 | (1 << 31));
-    iop.write_ram32(0x3004, 38);
+    iop.write_ram32(0x3000, 0x0000_2000 | (1 << 31));
+    iop.write_ram32(0x3004, 36);
     iop.write_ram32(0x3008, ee_tag_lo);
     iop.write_ram32(0x300C, ee_tag_hi);
 
@@ -227,8 +222,8 @@ fn sif1_destination_chain_and_sif0_source_chain_loopback_with_backpressure() {
     assert_ne!(iop.i_stat & (1 << (IopIrq::Dma as u32)), 0);
     assert_eq!(ee_rx.len(), 10);
 
-    // Quadword 0 carries the 2-word EE DMAtag from TADR+8..+12 and the 2 pad words.
-    assert_eq!(ee_rx[0], pack_qword(ee_tag_lo, ee_tag_hi, 0xAAAA_5555, 0x5555_AAAA));
+    // Quadword 0 carries the 2-word EE DMAtag from TADR+8..+12 zero-padded to a full quadword.
+    assert_eq!(ee_rx[0], pack_qword(ee_tag_lo, ee_tag_hi, 0, 0));
     // Quadwords 1..=7 match Packet 1's 28 words; quadwords 8..=9 match Packet 2's 8 words.
     for q in 0..7usize {
         let base = 0x1000 + (q as u32) * 4;

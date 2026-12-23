@@ -15,8 +15,8 @@ through forge's `forge-disc` (with DVD-ROM and ECMA-167/OSTA UDF support added t
 - **N commands:** `00h NOP`, `01h NOPsync`, `02h Standby`, `03h Stop`, `04h Pause`, `05h Seek`, `06h ReadCd` (block
   sizes 2,048 / 2,328 / 2,340 bytes), `08h ReadDvd` (2,064-byte ECMA-267 Data Frame), `09h GetToc`, and `BREAK`.
 - **S commands:** `03h:00h MechaconVersion`, `05h UpdateStickyFlags`, `08h ReadRTC` / `09h WriteRTC` (deterministic
-  RTC driven strictly from `Cycle` and `EE_HZ`, never the host clock), `15h ForbidDVD`, `40h OpenConfig`,
-  `41h ReadConfig`, `43h CloseConfig`.
+  RTC driven strictly from `Cycle` and `EE_HZ`, never the host clock), `15h ForbidDVD` (forbids `DVDV` video reads
+  only, never `PS2_DVD` game discs), `40h OpenConfig`, `41h ReadConfig`, `43h CloseConfig`.
 - **DMA & IRQs:** delivers sector and TOC blocks to IOP DMA channel 3 (`IopDmaPeer`, `IopChannel::Cdvd`) from fixed
   buffers (no heap allocation while running), and raises `IopIrq::Cdvd`.
 - **Timing & savestates:** implements `Timed` (`next_event` / `catch_up`, tested with `lazy_matches_stepped`) and

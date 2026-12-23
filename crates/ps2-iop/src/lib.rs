@@ -1553,11 +1553,13 @@ mod tests {
         // Tag 0 at 0x3000: 0-word non-end tag, CHCR.8 == 0 (8-byte stride -> next tag at 0x3008).
         iop.write_ram32(0x3000, 0x0000_2000);
         iop.write_ram32(0x3004, 0);
-        // Tag 1 at 0x3008: 2-word end tag pointing to 0x2000.
+        // Tag 1 at 0x3008: 4-word (1 QW) end tag pointing to 0x2000.
         iop.write_ram32(0x3008, 0x0000_2000 | (1 << 31));
-        iop.write_ram32(0x300C, 2);
+        iop.write_ram32(0x300C, 4);
         iop.write_ram32(0x2000, 0x1111_2222);
         iop.write_ram32(0x2004, 0x3333_4444);
+        iop.write_ram32(0x2008, 0x5555_6666);
+        iop.write_ram32(0x200C, 0x7777_8888);
 
         let chcr = dma::CHCR_FROM_RAM | (3 << dma::CHCR_MODE_SHIFT) | dma::CHCR_START;
         iop.channels[IopChannel::Sif0 as usize].write32(0xC, 0x0000_3000);
@@ -1566,7 +1568,90 @@ mod tests {
         let mut periph = SinkPeriph { received: Vec::new() };
         iop.catch_up_hw_only(8 * 16, &mut periph);
         assert!(!iop.channels[IopChannel::Sif0 as usize].is_busy());
-        assert_eq!(periph.received, vec![0x1111_2222, 0x3333_4444]);
+        assert_eq!(periph.received, vec![0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888]);
+    }
+
+    #[test]
+    fn dma_chcr_bit30_distinguishes_sif1_chain_sio2_slice_and_ps1_hang() {
+        let mut ch = dma::Channel::default();
+        // PS2 SIFMAN arms SIF1 with 0x4100_0300 -> effective chain mode (3), not halted.
+        ch.write32(0x8, 0x4100_0300);
+        assert_eq!(ch.mode(), 3);
+        assert!(ch.need_tag);
+        let mut channels = [dma::Channel::default(); 13];
+        channels[IopChannel::Sif1 as usize] = ch;
+        let mut ctrl = dma::reset_control(false);
+        ctrl[dma::IDX_DPCR2] = 1 << 15; // enable ch 10 (SIF1)
+        assert!(dma::any_channel_active(&channels, &ctrl));
+
+        // PS2 SIO2 arms ch 11/12 with 0x4100_0200 (bit 8 clear) -> slice mode (1), not halted.
+        let mut sio2 = dma::Channel::default();
+        sio2.write32(0x4, 0x0001_0004);
+        sio2.write32(0x8, 0x4100_0200);
+        assert_eq!(sio2.mode(), 1);
+        assert!(!sio2.need_tag);
+        assert_eq!(sio2.words_remaining, 4);
+
+        // PS1 slice mode with bit 8 set and bit 30 clear (0x0100_0300) remains halted.
+        let mut ps1_hang = dma::Channel::default();
+        ps1_hang.write32(0x8, 0x0100_0300);
+        assert_eq!(ps1_hang.mode(), 1);
+        channels[IopChannel::Sif1 as usize] = ps1_hang;
+        assert!(!dma::any_channel_active(&channels, &ctrl));
+    }
+
+    #[test]
+    fn dma_sif0_pads_tag_header_and_payload_to_quadword_boundaries() {
+        struct SinkPeriph {
+            received: Vec<u32>,
+        }
+        impl IopPeripherals for SinkPeriph {
+            fn dma_dreq(&mut self, channel: IopChannel, _now: Cycle) -> bool {
+                channel == IopChannel::Sif0
+            }
+            fn dma_transfer_words(
+                &mut self,
+                channel: IopChannel,
+                dir: Direction,
+                data: &mut [u32],
+                _now: Cycle,
+            ) -> usize {
+                if channel == IopChannel::Sif0 && dir == Direction::ToPeer {
+                    self.received.extend_from_slice(data);
+                    return data.len();
+                }
+                0
+            }
+        }
+
+        let mut iop = Iop::new();
+        iop.dma_control[dma::IDX_DPCR2] = 1 << 11; // enable SIF0
+        // 6-word (24-byte) payload at 0x2000 with EE DMAtag QWC=2 at TADR+8..+12.
+        for i in 0..8u32 {
+            iop.write_ram32(0x2000 + i * 4, 0xA000_0000 + i);
+        }
+        iop.write_ram32(0x3000, 0x0000_2000 | (1 << 31));
+        iop.write_ram32(0x3004, 6);
+        iop.write_ram32(0x3008, 0x7000_0002); // EE DMAtag: END, QWC=2
+        iop.write_ram32(0x300C, 0x0008_C250); // EE dest addr
+
+        let chcr = dma::CHCR_FROM_RAM
+            | (3 << dma::CHCR_MODE_SHIFT)
+            | dma::CHCR_TAG_HEADER
+            | dma::CHCR_START;
+        iop.channels[IopChannel::Sif0 as usize].write32(0xC, 0x0000_3000);
+        iop.channels[IopChannel::Sif0 as usize].write32(0x8, chcr);
+
+        let mut periph = SinkPeriph { received: Vec::new() };
+        iop.catch_up_hw_only(8 * 32, &mut periph);
+        assert!(!iop.channels[IopChannel::Sif0 as usize].is_busy());
+        // 4-word quadword tag header [h0, h1, 0, 0] + 8-word quadword-rounded payload = 12 words (3 QWs).
+        assert_eq!(periph.received.len(), 12);
+        assert_eq!(&periph.received[..4], &[0x7000_0002, 0x0008_C250, 0, 0]);
+        assert_eq!(
+            &periph.received[4..10],
+            &[0xA000_0000, 0xA000_0001, 0xA000_0002, 0xA000_0003, 0xA000_0004, 0xA000_0005,]
+        );
     }
 
     #[test]

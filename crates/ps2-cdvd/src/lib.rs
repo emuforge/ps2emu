@@ -672,10 +672,15 @@ impl Cdvd {
                 }
             }
             // 08h ReadDvd: params[0..4] = sector, params[4..8] = count; 2064-byte Data Frame.
+            // Per ps2tek ("CDVD S Commands", 15h ForbidDVD), ForbidDVD forbids DVD-Video
+            // (`DVDV`) reads only, not PS2 game DVDs (`PS2_DVD`).
             0x08 => {
                 let start = param_u32(&self.n_params, 0);
                 let count = param_u32(&self.n_params, 4);
-                if count == 0 || self.disc_type == disc_type::NO_DISC || self.dvd_forbidden {
+                if count == 0
+                    || self.disc_type == disc_type::NO_DISC
+                    || (self.dvd_forbidden && self.disc_type == disc_type::DVDV)
+                {
                     self.fail_n_command(0x01);
                 } else {
                     let spinning = (self.status & drive_status::SPINNING) != 0;
@@ -1538,10 +1543,21 @@ mod tests {
         assert_eq!(cdvd.read8(reg::S_RESULT, later).0, 0x00);
         assert_eq!(cdvd.read8(reg::STICKY_STATUS, later).0, cdvd.read8(reg::STATUS, later).0);
 
-        // 15h ForbidDVD blocks subsequent ReadDvd commands.
+        // 15h ForbidDVD blocks DVD-Video (`DVDV`) reads while still allowing PS2 game DVDs (`PS2_DVD`).
         cdvd.set_disc_metadata(disc_type::PS2_DVD, 100, 0, true);
         cdvd.write8(reg::S_CMD, 0x15, later);
         assert_eq!(cdvd.read8(reg::S_RESULT, later).0, EMULATOR_FORBID_DVD_RESULT);
+        for b in 0u32.to_le_bytes() {
+            cdvd.write8(reg::N_STATUS_PARAM, b, later);
+        }
+        for b in 1u32.to_le_bytes() {
+            cdvd.write8(reg::N_STATUS_PARAM, b, later);
+        }
+        cdvd.write8(reg::N_CMD, 0x08, later);
+        assert_eq!(cdvd.read8(reg::ERROR, later).0, 0);
+        // Cancel the active PS2_DVD read, switch to DVDV, and verify ReadDvd fails.
+        cdvd.write8(reg::BREAK, 1, later);
+        cdvd.set_disc_metadata(disc_type::DVDV, 100, 0, true);
         for b in 0u32.to_le_bytes() {
             cdvd.write8(reg::N_STATUS_PARAM, b, later);
         }

@@ -64,6 +64,9 @@ pub const CHCR_START: u32 = 1 << 24;
 pub const CHCR_FORCE: u32 = 1 << 28;
 /// `CHCR` bit 29: pause in forced burst / keep bit 28 set in other modes.
 pub const CHCR_PAUSE_OR_KEEP_FORCE: u32 = 1 << 29;
+/// `CHCR` bit 30: PS2 `SIF1` chain-mode selector when paired with mode 1 +
+/// `CHCR_TAG_HEADER` (`0x4100_0300` vs `SIO2` slice `0x4100_0200`).
+pub const CHCR_CHAIN_BIT30: u32 = 1 << 30;
 
 /// `DICR` bit 15: bus error flag.
 pub const DICR_BUS_ERR: u32 = 1 << 15;
@@ -146,11 +149,21 @@ state_struct!(Channel {
 });
 
 impl Channel {
-    /// Returns the 2-bit transfer mode from `CHCR` bits 9..=10.
+    /// Returns the effective 2-bit transfer mode from `CHCR`.
+    ///
+    /// On PS2 hardware, `SIFMAN` arms `SIF1` (`1F80_1538h`) in destination-chain
+    /// mode using `CHCR = 0x4100_0300` (raw mode 1 with `CHCR_TAG_HEADER` and
+    /// `CHCR_CHAIN_BIT30`), whereas `SIO2` uses `0x4100_0200` (slice mode, bit 8
+    /// clear) and PS1 software without bit 30 treats mode 1 + bit 8 as a hang.
     #[inline]
     #[must_use]
     pub const fn mode(&self) -> u32 {
-        (self.chcr >> CHCR_MODE_SHIFT) & 3
+        let raw = (self.chcr >> CHCR_MODE_SHIFT) & 3;
+        if raw == 1 && (self.chcr & CHCR_TAG_HEADER) != 0 && (self.chcr & CHCR_CHAIN_BIT30) != 0 {
+            3
+        } else {
+            raw
+        }
     }
 
     /// Returns whether the channel's `start/busy` bit (`CHCR.24`) is set.
@@ -890,21 +903,24 @@ fn step_chain<P: IopPeripherals>(
             ch.madr = w0 & 0x00FF_FFFF;
             ch.tag_irq = (w0 & (1 << 30)) != 0;
             ch.tag_end = (w0 & (1 << 31)) != 0;
-            ch.words_remaining = w1 & 0x00FF_FFFF;
+            let raw_words = w1 & 0x00FF_FFFF;
+            // SIF0 transfers 128-bit (4-word) quadwords to EE DMAC channel 5.
+            ch.words_remaining =
+                if channel == IopChannel::Sif0 { raw_words.next_multiple_of(4) } else { raw_words };
 
             if (ch.chcr & CHCR_TAG_HEADER) != 0 {
-                // ps2tek, "IOP DMA": if CHCR.8 is set, transfer 2 words at
-                // TADR + 8 before the payload (used by SIF0 for the EE DMAtag).
+                // ps2tek, "IOP DMA": if CHCR.8 is set, transfer the tag words
+                // at TADR + 8..+12 before the payload. On SIF0, EE DMAC ch 5
+                // consumes a full 4-word (128-bit) quadword for the EE DMAtag.
                 let Some(h0) = ram_read32(ram, ch.tadr.wrapping_add(8)) else {
                     return (0, raise_bus_error(ch, dma_control, dma_irq_prev));
                 };
                 let Some(h1) = ram_read32(ram, ch.tadr.wrapping_add(12)) else {
                     return (0, raise_bus_error(ch, dma_control, dma_irq_prev));
                 };
-                ch.header_words[0] = h0;
-                ch.header_words[1] = h1;
+                ch.header_words = [h0, h1, 0, 0];
                 ch.header_pos = 0;
-                ch.header_len = 2;
+                ch.header_len = if channel == IopChannel::Sif0 { 4 } else { 2 };
                 ch.tadr = ch.tadr.wrapping_add(16) & 0x00FF_FFFF;
             } else {
                 ch.header_pos = 0;
@@ -978,7 +994,10 @@ fn step_chain<P: IopPeripherals>(
             ch.madr = w0 & 0x00FF_FFFF;
             ch.tag_irq = (w0 & (1 << 30)) != 0;
             ch.tag_end = (w0 & (1 << 31)) != 0;
-            ch.words_remaining = w1 & 0x00FF_FFFF;
+            let raw_words = w1 & 0x00FF_FFFF;
+            // SIF1 receives 128-bit (4-word) quadwords from EE DMAC channel 6.
+            ch.words_remaining =
+                if channel == IopChannel::Sif1 { raw_words.next_multiple_of(4) } else { raw_words };
             ch.header_pos = 0;
             ch.header_len = 0;
             ch.need_tag = false;
