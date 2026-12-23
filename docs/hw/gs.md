@@ -147,6 +147,7 @@ Known differences of the Vulkan renderer at 1x:
 | `FBMASK` of part of a channel | the channel is written whole |
 | `COLCLAMP = 0` | clamps |
 | blending between Cs and Cd | rounds to the nearest value instead of down, and many thin layers add up |
+| `Cs * C` above 255, less `Cd * (C - 1)` | `Cs * C` is held at 255 before the rest is taken off, up to 43 off in the test |
 | `As` above `80h` | counts as `80h` where Cd is multiplied by it, unless a blend between Cs and Cd has one alpha for the whole primitive |
 | `(Cd - Cs) * C + Cd`, `(Cs - Cd) * FIX`, `(Cd - Cs) * FIX` and a few with `Ad` | another equation is used; `Cd * Ad + Cd` leaves Cd as it is |
 | `FBA` | where Cd is multiplied by `As`, bit 7 counts in the blend too |
