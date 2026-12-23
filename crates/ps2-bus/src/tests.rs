@@ -1080,8 +1080,8 @@ fn vif1_list_beside_spr_from(vif1_qwc: u32, spr_qwc: u32) -> BusWithPeer {
 #[test]
 fn a_long_vif1_list_does_not_hold_up_a_scratchpad_transfer() {
     let mut both = vif1_list_beside_spr_from(4096, 16);
-    // Twice the 16 bus cycles that it takes alone, and one turn of VIF1 more.
-    both.catch_up(2 * (2 * 16 + 8 + 2));
+    // The 16 bus cycles that it takes alone, one turn of VIF1, and the end.
+    both.catch_up(2 * (16 + 32 + 2));
     assert!(!both.bus.channels[EeChannel::SprFrom as usize].active());
     assert_eq!(both.bus.read128(0x300 + 15 * 16, 0).0, 0x770F);
     assert!(both.bus.channels[EeChannel::Vif1 as usize].active());

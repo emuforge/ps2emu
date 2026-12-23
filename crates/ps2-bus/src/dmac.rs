@@ -144,7 +144,8 @@ const BATCH_QWORDS: usize = 256;
 /// a channel cannot hold the bus for a whole list: the peripherals behind the channels
 /// have short FIFOs and take data at their own pace. Turns keep a scratchpad transfer
 /// going beside a long VIF1 list even when the VIF1 peer accepts data without a pause.
-const TURN: u64 = 8;
+/// Shorter turns cut the lists into more calls of the peers.
+const TURN: u64 = 32;
 
 /// Provides the [`DmaPeer`] for each external EE DMA channel (`Vif0`..=`Sif2`).
 ///
