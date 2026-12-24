@@ -114,7 +114,7 @@ struct JitContext {
     // Blocks use these most: a displacement below 128 takes one byte.
     scratchpad_ptr: *mut u8,
     code_word_bitmap_ptr: *const u64,
-    fpu_f_ptr: *mut u32,
+    ee_ptr: *mut Ee,
     vu0_vf_ptr: *mut [u32; 4],
     vu0_vi_ptr: *mut u16,
     vu0_acc_ptr: *mut [u32; 4],
@@ -171,10 +171,6 @@ struct JitContext {
     poll_val: u32,
     poll_streak: u32,
     _poll_pad: u32,
-    hi: u64,
-    lo: u64,
-    hi1: u64,
-    lo1: u64,
     br_target: u32,
     pc: u32,
     next_pc: u32,
@@ -183,9 +179,6 @@ struct JitContext {
     refused_pc: u32,
     stop_pc0: u32,
     stop_pc1: u32,
-    sa: u32,
-    fcr31: u32,
-    fpu_acc: u32,
     vu_mxcsr: u32,
     tmp_addr: u32,
     in_delay_slot: u8,
@@ -199,7 +192,14 @@ struct JitContext {
     /// [`EeBus::vu0_busy`].
     vu0_busy: u8,
     no_stop_pc: u8,
-    _pad: [u8; 6],
+    /// Whether compiled code has put off a `VCALLMS`, and [`JitContext::bus`] has to run it.
+    vu0_call_due: u8,
+    _pad: [u8; 5],
+    /// Its address, and the cycle that it belongs to.
+    vu0_call_addr: u32,
+    vu0_call_at: u64,
+    /// [`EeBus::vu0_slice`].
+    vu0_slice: u64,
     /// 4 KiB physical RAM page bitmap marking pages that hold compiled blocks.
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
     /// Two-word 128-bit summary mask where bit `w` is set iff `code_page_bitmap[w] != 0`.
@@ -249,15 +249,20 @@ impl JitContext {
         );
     }
 
-    /// Whether an access at `addr` leaves compiled code because DMA wrote RAM. After an
-    /// access to the scratchpad only a 256 KiB region that also has compiled code counts.
-    fn dma_wrote_ram<B: EeBus>(&self, bus: &B, addr: u32) -> bool {
+    /// Whether an access at `addr` leaves compiled code because DMA wrote RAM: when a
+    /// 256 KiB region that it wrote also has compiled code, or, after an I/O access, when
+    /// the limit has come.
+    fn leaves_for_dma<B: EeBus>(&self, bus: &mut B, addr: u32, now: Cycle) -> bool {
         if !bus.has_dirty_ram_pages() {
             return false;
         }
         let dirty = bus.dirty_ram_summary();
         let code = self.code_page_summary;
-        addr >= SCRATCHPAD_LEN || ((dirty[0] & code[0]) | (dirty[1] & code[1])) != 0
+        if ((dirty[0] & code[0]) | (dirty[1] & code[1])) != 0 {
+            return true;
+        }
+        bus.clear_dirty_ram_pages();
+        addr >= SCRATCHPAD_LEN && now + 1 >= self.limit
     }
 
     /// Brings `Random`, `Count` and the performance counters up to `now`.
@@ -282,18 +287,46 @@ impl JitContext {
         }
     }
 
+    /// The bus that compiled code runs on. Every helper takes it from here, as a `VCALLMS` that
+    /// was put off runs first: nothing outside compiled code sees VU0 without its program.
+    ///
+    /// # Safety
+    /// `B` is the type that `EeJit::run_slice` runs with, and the bus is not borrowed elsewhere.
+    #[inline]
+    unsafe fn bus<'a, B: EeBus>(&mut self) -> &'a mut B {
+        // SAFETY: `bus_ptr` points to the `B` passed into `EeJit::run_slice`.
+        let bus = unsafe { &mut *self.bus_ptr.cast::<B>() };
+        self.run_vu0_call(bus);
+        bus
+    }
+
+    /// Runs a `VCALLMS` that compiled code has put off.
+    #[inline]
+    fn run_vu0_call<B: EeBus>(&mut self, bus: &mut B) {
+        if self.vu0_call_due != 0 {
+            self.vu0_call_due = 0;
+            let called = bus.vu0_call(self.vu0_call_addr as u16, self.vu0_call_at);
+            debug_assert!(called, "VU0 was free when compiled code put the call off");
+        }
+    }
+
     /// Points compiled code at VU0's registers.
     fn set_vu0_pointers<B: EeBus>(&mut self, bus: &mut B) {
         if let Some(r) = bus.vu0_regs_mut() {
-            self.vu0_vf_ptr = r.vf.as_mut_ptr();
-            self.vu0_vi_ptr = r.vi.as_mut_ptr();
-            self.vu0_acc_ptr = r.acc;
-            self.vu0_q_ptr = r.q;
-            self.vu0_i_ptr = r.i;
-            self.vu0_mac_ptr = r.mac;
-            self.vu0_status_ptr = r.status;
-            self.vu0_clip_ptr = r.clip;
+            // They are all in the same VU0.
+            let vf = r.vf.as_mut_ptr();
+            if self.vu0_vf_ptr != vf {
+                self.vu0_vf_ptr = vf;
+                self.vu0_vi_ptr = r.vi.as_mut_ptr();
+                self.vu0_acc_ptr = r.acc;
+                self.vu0_q_ptr = r.q;
+                self.vu0_i_ptr = r.i;
+                self.vu0_mac_ptr = r.mac;
+                self.vu0_status_ptr = r.status;
+                self.vu0_clip_ptr = r.clip;
+            }
             self.vu0_busy = bus.vu0_busy();
+            self.vu0_slice = bus.vu0_slice();
         } else {
             self.vu0_busy = VU0_RUNS;
         }
@@ -347,10 +380,6 @@ const OFF_TMP_QWORD: i32 = offset_of!(JitContext, tmp_qword) as i32;
 const OFF_CYCLES: i32 = offset_of!(JitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(JitContext, limit) as i32;
 const OFF_STALL_DELTA: i32 = offset_of!(JitContext, stall_delta) as i32;
-const OFF_HI: i32 = offset_of!(JitContext, hi) as i32;
-const OFF_LO: i32 = offset_of!(JitContext, lo) as i32;
-const OFF_HI1: i32 = offset_of!(JitContext, hi1) as i32;
-const OFF_LO1: i32 = offset_of!(JitContext, lo1) as i32;
 const OFF_BR_TARGET: i32 = offset_of!(JitContext, br_target) as i32;
 const OFF_PC: i32 = offset_of!(JitContext, pc) as i32;
 const OFF_NEXT_PC: i32 = offset_of!(JitContext, next_pc) as i32;
@@ -359,12 +388,17 @@ const OFF_REFUSED_PC: i32 = offset_of!(JitContext, refused_pc) as i32;
 const OFF_SMC_PHYS: i32 = offset_of!(JitContext, smc_phys) as i32;
 const OFF_STOP_PC0: i32 = offset_of!(JitContext, stop_pc0) as i32;
 const OFF_STOP_PC1: i32 = offset_of!(JitContext, stop_pc1) as i32;
-const OFF_SA: i32 = offset_of!(JitContext, sa) as i32;
-/// The FPU's registers from RBX, as both register files are in [`Ee`].
-const OFF_FPR: i32 =
-    (offset_of!(Ee, cop1) + offset_of!(Cop1, fpr)) as i32 - offset_of!(Ee, gpr) as i32;
-const OFF_FCR31: i32 = offset_of!(JitContext, fcr31) as i32;
-const OFF_FPU_ACC: i32 = offset_of!(JitContext, fpu_acc) as i32;
+// Registers of [`Ee`] from RBX, which points to the general ones.
+const OFF_GPR: i32 = offset_of!(Ee, gpr) as i32;
+const OFF_HI: i32 = offset_of!(Ee, hi) as i32 - OFF_GPR;
+const OFF_LO: i32 = offset_of!(Ee, lo) as i32 - OFF_GPR;
+const OFF_HI1: i32 = offset_of!(Ee, hi1) as i32 - OFF_GPR;
+const OFF_LO1: i32 = offset_of!(Ee, lo1) as i32 - OFF_GPR;
+const OFF_SA: i32 = offset_of!(Ee, sa) as i32 - OFF_GPR;
+const OFF_COP1: i32 = offset_of!(Ee, cop1) as i32 - OFF_GPR;
+const OFF_FPR: i32 = OFF_COP1 + offset_of!(Cop1, fpr) as i32;
+const OFF_FCR31: i32 = OFF_COP1 + offset_of!(Cop1, fcr31) as i32;
+const OFF_FPU_ACC: i32 = OFF_COP1 + offset_of!(Cop1, acc) as i32;
 const OFF_VU_MXCSR: i32 = offset_of!(JitContext, vu_mxcsr) as i32;
 const OFF_TMP_ADDR: i32 = offset_of!(JitContext, tmp_addr) as i32;
 const OFF_IN_DELAY_SLOT: i32 = offset_of!(JitContext, in_delay_slot) as i32;
@@ -376,6 +410,10 @@ const OFF_CPCOND0: i32 = offset_of!(JitContext, cpcond0) as i32;
 const OFF_COP0_USABLE: i32 = offset_of!(JitContext, cop0_usable) as i32;
 const OFF_EI_DI_ENABLED: i32 = offset_of!(JitContext, ei_di_enabled) as i32;
 const OFF_VU0_BUSY: i32 = offset_of!(JitContext, vu0_busy) as i32;
+const OFF_VU0_CALL_DUE: i32 = offset_of!(JitContext, vu0_call_due) as i32;
+const OFF_VU0_CALL_ADDR: i32 = offset_of!(JitContext, vu0_call_addr) as i32;
+const OFF_VU0_CALL_AT: i32 = offset_of!(JitContext, vu0_call_at) as i32;
+const OFF_VU0_SLICE: i32 = offset_of!(JitContext, vu0_slice) as i32;
 const OFF_NO_STOP_PC: i32 = offset_of!(JitContext, no_stop_pc) as i32;
 const OFF_CODE_PAGES: i32 = offset_of!(JitContext, code_pages) as i32;
 const OFF_COP0_INDEX: i32 = offset_of!(Cop0, index) as i32;
@@ -1044,7 +1082,7 @@ impl EeJit {
             exit_trampoline,
             exits_at_rdi: at_rdi,
             address_stub,
-            fpu_f_ptr: core::ptr::null_mut(),
+            ee_ptr: core::ptr::null_mut(),
             cop1_helper: jit_cop1_helper as *const () as *const u8,
             bus_ptr: core::ptr::null_mut(),
             cop0_ptr: core::ptr::null_mut(),
@@ -1093,10 +1131,6 @@ impl EeJit {
             poll_val: 0,
             poll_streak: 0,
             _poll_pad: 0,
-            hi: 0,
-            lo: 0,
-            hi1: 0,
-            lo1: 0,
             br_target: 0,
             pc: 0,
             next_pc: 0,
@@ -1105,9 +1139,6 @@ impl EeJit {
             refused_pc: 0,
             stop_pc0: u32::MAX,
             stop_pc1: u32::MAX,
-            sa: 0,
-            fcr31: 0,
-            fpu_acc: 0,
             vu_mxcsr: 0xFFC0,
             tmp_addr: 0,
             in_delay_slot: 0,
@@ -1120,7 +1151,11 @@ impl EeJit {
             ei_di_enabled: 0,
             vu0_busy: VU0_RUNS,
             no_stop_pc: 1,
-            _pad: [0; 6],
+            vu0_call_due: 0,
+            _pad: [0; 5],
+            vu0_call_addr: 0,
+            vu0_call_at: 0,
+            vu0_slice: 0,
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
             code_page_summary: [0; 2],
             code_pages: [0; RAM_PAGES + 1],
@@ -1613,13 +1648,13 @@ impl EeJit {
 
             {
                 let ctx = &mut *self.ctx;
-                // Compiled code reaches the FPU's registers from this one as well.
+                // Compiled code reaches the other registers from this pointer as well.
                 let ee_ptr: *mut Ee = &mut *ee;
                 // SAFETY: a field of `ee`.
                 ctx.gpr_ptr = unsafe { &raw mut (*ee_ptr).gpr }.cast();
                 ctx.ram_ptr = ram_ptr;
                 ctx.scratchpad_ptr = scratchpad_ptr;
-                ctx.fpu_f_ptr = ee.cop1.fpr.as_mut_ptr();
+                ctx.ee_ptr = ee_ptr;
                 ctx.bus_ptr = (bus as *mut B).cast::<()>();
                 ctx.cop0_ptr = (&mut ee.cop0) as *mut Cop0;
                 ctx.caches_ptr = (&mut ee.caches) as *mut Caches;
@@ -1628,18 +1663,11 @@ impl EeJit {
                 ctx.limit = jit_limit;
                 ctx.hard_cap = hard_cap;
                 ctx.stall_delta = 0;
-                ctx.hi = ee.hi;
-                ctx.lo = ee.lo;
-                ctx.hi1 = ee.hi1;
-                ctx.lo1 = ee.lo1;
                 ctx.pc = pc;
                 ctx.next_pc = ee.next_pc;
                 ctx.in_delay_slot = 0;
                 ctx.exit_reason = EXIT_LIMIT;
                 ctx.smc_phys = 0;
-                ctx.sa = ee.sa;
-                ctx.fcr31 = ee.cop1.fcr31;
-                ctx.fpu_acc = ee.cop1.acc;
                 ctx.fast_ram_flags = self.cached_fast_flags;
                 ctx.set_status_flags(&ee.cop0);
                 ctx.exact_limit = u8::from(exact_limit);
@@ -1655,15 +1683,10 @@ impl EeJit {
                 (self.enter_fn)(ctx_ptr, code_ptr);
             }
 
+            self.ctx.run_vu0_call(bus);
+
             // Flush architectural state and exact COP0 Count/Random/Perf deltas back to `ee`.
             let delta = self.ctx.cycles.saturating_sub(self.ctx.synced_cycles);
-            ee.hi = self.ctx.hi;
-            ee.lo = self.ctx.lo;
-            ee.hi1 = self.ctx.hi1;
-            ee.lo1 = self.ctx.lo1;
-            ee.sa = self.ctx.sa;
-            ee.cop1.fcr31 = self.ctx.fcr31;
-            ee.cop1.acc = self.ctx.fpu_acc;
             ee.pc = self.ctx.pc;
             ee.next_pc = self.ctx.next_pc;
             ee.in_delay_slot = self.ctx.in_delay_slot != 0;
@@ -3653,7 +3676,7 @@ fn emit_inline_insn(
             if rs == 0 {
                 let imm = u32::from(w.imm());
                 let sa = if rt == regimm::MTSAB { imm & 0x0F } else { (imm & 0x07) * 2 };
-                a.mov_mi32(Reg::Rbp, OFF_SA, sa);
+                a.mov_mi32(Reg::Rbx, OFF_SA, sa);
             } else {
                 ra.load_into_r32(a, Reg::Rax, rs);
                 let imm = i32::from(w.imm());
@@ -3666,7 +3689,7 @@ fn emit_inline_insn(
                     a.and_ri32(Reg::Rax, 0x07);
                     a.shl_ri32(Reg::Rax, 1);
                 }
-                a.mov_mr32(Reg::Rbp, OFF_SA, Reg::Rax);
+                a.mov_mr32(Reg::Rbx, OFF_SA, Reg::Rax);
             }
         }
         op::MMI => emit_mmi(a, w, rs, rt, rd, ra),
@@ -3880,7 +3903,11 @@ fn emit_inline_insn(
                 let lbl_cop2_done = a.new_label();
                 a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, unless);
                 a.jcc(Cc::Ne, lbl_helper);
-                emit_cop2_sse2(a, w.0, lbl_helper, ra);
+                if is_vcallms(w.0) {
+                    emit_vu0_call(a, w.0, cycles_before, lbl_helper);
+                } else {
+                    emit_cop2_sse2(a, w.0, lbl_helper, ra);
+                }
                 let valid_after = ra.valid_mask;
                 a.jmp(lbl_cop2_done);
 
@@ -3942,14 +3969,14 @@ fn emit_inline_div(
         a.div_r32(Reg::Rcx);
         a.movsxd(Reg::Rax, Reg::Rax);
         a.movsxd(Reg::Rdx, Reg::Rdx);
-        a.mov_mr64(Reg::Rbp, off_lo, Reg::Rax);
-        a.mov_mr64(Reg::Rbp, off_hi, Reg::Rdx);
+        a.mov_mr64(Reg::Rbx, off_lo, Reg::Rax);
+        a.mov_mr64(Reg::Rbx, off_hi, Reg::Rdx);
         a.jmp(lbl_done);
 
         a.bind(lbl_div0);
-        a.mov_mi64_sext32(Reg::Rbp, off_lo, -1);
+        a.mov_mi64_sext32(Reg::Rbx, off_lo, -1);
         a.movsxd(Reg::Rax, Reg::Rax);
-        a.mov_mr64(Reg::Rbp, off_hi, Reg::Rax);
+        a.mov_mr64(Reg::Rbx, off_hi, Reg::Rax);
         a.bind(lbl_done);
     } else {
         let lbl_normal = a.new_label();
@@ -3957,8 +3984,8 @@ fn emit_inline_div(
         a.jcc(Cc::Ne, lbl_normal);
         a.cmp_ri32(Reg::Rax, i32::MIN);
         a.jcc(Cc::Ne, lbl_normal);
-        a.mov_mi64_sext32(Reg::Rbp, off_lo, i32::MIN);
-        a.mov_mi64_sext32(Reg::Rbp, off_hi, 0);
+        a.mov_mi64_sext32(Reg::Rbx, off_lo, i32::MIN);
+        a.mov_mi64_sext32(Reg::Rbx, off_hi, 0);
         a.jmp(lbl_done);
 
         a.bind(lbl_normal);
@@ -3966,19 +3993,19 @@ fn emit_inline_div(
         a.idiv_r32(Reg::Rcx);
         a.movsxd(Reg::Rax, Reg::Rax);
         a.movsxd(Reg::Rdx, Reg::Rdx);
-        a.mov_mr64(Reg::Rbp, off_lo, Reg::Rax);
-        a.mov_mr64(Reg::Rbp, off_hi, Reg::Rdx);
+        a.mov_mr64(Reg::Rbx, off_lo, Reg::Rax);
+        a.mov_mr64(Reg::Rbx, off_hi, Reg::Rdx);
         a.jmp(lbl_done);
 
         a.bind(lbl_div0);
         a.movsxd(Reg::Rdx, Reg::Rax);
-        a.mov_mr64(Reg::Rbp, off_hi, Reg::Rdx);
+        a.mov_mr64(Reg::Rbx, off_hi, Reg::Rdx);
         a.mov_ri32(Reg::Rcx, 1);
         a.mov_ri32(Reg::Rdx, u32::MAX);
         a.test_rr32(Reg::Rax, Reg::Rax);
         a.cmovcc32(Cc::Ns, Reg::Rcx, Reg::Rdx);
         a.movsxd(Reg::Rcx, Reg::Rcx);
-        a.mov_mr64(Reg::Rbp, off_lo, Reg::Rcx);
+        a.mov_mr64(Reg::Rbx, off_lo, Reg::Rcx);
         a.bind(lbl_done);
     }
 }
@@ -4514,31 +4541,31 @@ fn emit_special(
         special::MFHI => {
             if rd != 0 {
                 let dst = ra.dest_reg_or(rd, Reg::Rax);
-                a.mov_rm64(dst, Reg::Rbp, OFF_HI);
+                a.mov_rm64(dst, Reg::Rbx, OFF_HI);
                 ra.commit_dest(a, rd, dst);
             }
         }
         special::MTHI => {
             if let Some(h) = ra.ensure_loaded(a, rs) {
-                a.mov_mr64(Reg::Rbp, OFF_HI, h);
+                a.mov_mr64(Reg::Rbx, OFF_HI, h);
             } else {
                 ra.load_into_r64(a, Reg::Rax, rs);
-                a.mov_mr64(Reg::Rbp, OFF_HI, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, OFF_HI, Reg::Rax);
             }
         }
         special::MFLO => {
             if rd != 0 {
                 let dst = ra.dest_reg_or(rd, Reg::Rax);
-                a.mov_rm64(dst, Reg::Rbp, OFF_LO);
+                a.mov_rm64(dst, Reg::Rbx, OFF_LO);
                 ra.commit_dest(a, rd, dst);
             }
         }
         special::MTLO => {
             if let Some(h) = ra.ensure_loaded(a, rs) {
-                a.mov_mr64(Reg::Rbp, OFF_LO, h);
+                a.mov_mr64(Reg::Rbx, OFF_LO, h);
             } else {
                 ra.load_into_r64(a, Reg::Rax, rs);
-                a.mov_mr64(Reg::Rbp, OFF_LO, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, OFF_LO, Reg::Rax);
             }
         }
         special::MULT => {
@@ -4548,8 +4575,8 @@ fn emit_special(
             a.mov_rr64(Reg::Rdx, Reg::Rax);
             a.movsxd(Reg::Rax, Reg::Rax);
             a.sar_ri64(Reg::Rdx, 32);
-            a.mov_mr64(Reg::Rbp, OFF_LO, Reg::Rax);
-            a.mov_mr64(Reg::Rbp, OFF_HI, Reg::Rdx);
+            a.mov_mr64(Reg::Rbx, OFF_LO, Reg::Rax);
+            a.mov_mr64(Reg::Rbx, OFF_HI, Reg::Rdx);
             if rd != 0 {
                 ra.commit_dest(a, rd, Reg::Rax);
             }
@@ -4561,8 +4588,8 @@ fn emit_special(
             a.mov_rr64(Reg::Rdx, Reg::Rax);
             a.movsxd(Reg::Rax, Reg::Rax);
             a.sar_ri64(Reg::Rdx, 32);
-            a.mov_mr64(Reg::Rbp, OFF_LO, Reg::Rax);
-            a.mov_mr64(Reg::Rbp, OFF_HI, Reg::Rdx);
+            a.mov_mr64(Reg::Rbx, OFF_LO, Reg::Rax);
+            a.mov_mr64(Reg::Rbx, OFF_HI, Reg::Rdx);
             if rd != 0 {
                 ra.commit_dest(a, rd, Reg::Rax);
             }
@@ -4573,14 +4600,14 @@ fn emit_special(
         special::MFSA => {
             if rd != 0 {
                 let dst = ra.dest_reg_or(rd, Reg::Rax);
-                a.mov_rm32(dst, Reg::Rbp, OFF_SA);
+                a.mov_rm32(dst, Reg::Rbx, OFF_SA);
                 ra.commit_dest(a, rd, dst);
             }
         }
         special::MTSA => {
             ra.load_into_r32(a, Reg::Rax, rs);
             a.and_ri32(Reg::Rax, 0x0F);
-            a.mov_mr32(Reg::Rbp, OFF_SA, Reg::Rax);
+            a.mov_mr32(Reg::Rbx, OFF_SA, Reg::Rax);
         }
         _ => unreachable!("non-inlineable SPECIAL funct"),
     }
@@ -4602,16 +4629,16 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize, ra: &mut EeRe
             }
             a.imul_rr64(Reg::Rax, Reg::Rdx);
             // acc = ((hi as u32 as u64) << 32) | (lo as u32 as u64)
-            a.mov_rm32(Reg::Rcx, Reg::Rbp, off_hi);
+            a.mov_rm32(Reg::Rcx, Reg::Rbx, off_hi);
             a.shl_ri64(Reg::Rcx, 32);
-            a.mov_rm32(Reg::Rdx, Reg::Rbp, off_lo);
+            a.mov_rm32(Reg::Rdx, Reg::Rbx, off_lo);
             a.or_rr64(Reg::Rcx, Reg::Rdx);
             a.add_rr64(Reg::Rax, Reg::Rcx);
             a.mov_rr64(Reg::Rdx, Reg::Rax);
             a.movsxd(Reg::Rax, Reg::Rax);
             a.sar_ri64(Reg::Rdx, 32);
-            a.mov_mr64(Reg::Rbp, off_lo, Reg::Rax);
-            a.mov_mr64(Reg::Rbp, off_hi, Reg::Rdx);
+            a.mov_mr64(Reg::Rbx, off_lo, Reg::Rax);
+            a.mov_mr64(Reg::Rbx, off_hi, Reg::Rdx);
             if rd != 0 {
                 ra.commit_dest(a, rd, Reg::Rax);
             }
@@ -4620,34 +4647,34 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize, ra: &mut EeRe
             // MFHI1
             if rd != 0 {
                 let dst = ra.dest_reg_or(rd, Reg::Rax);
-                a.mov_rm64(dst, Reg::Rbp, OFF_HI1);
+                a.mov_rm64(dst, Reg::Rbx, OFF_HI1);
                 ra.commit_dest(a, rd, dst);
             }
         }
         0x11 => {
             // MTHI1
             if let Some(h) = ra.ensure_loaded(a, rs) {
-                a.mov_mr64(Reg::Rbp, OFF_HI1, h);
+                a.mov_mr64(Reg::Rbx, OFF_HI1, h);
             } else {
                 ra.load_into_r64(a, Reg::Rax, rs);
-                a.mov_mr64(Reg::Rbp, OFF_HI1, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, OFF_HI1, Reg::Rax);
             }
         }
         0x12 => {
             // MFLO1
             if rd != 0 {
                 let dst = ra.dest_reg_or(rd, Reg::Rax);
-                a.mov_rm64(dst, Reg::Rbp, OFF_LO1);
+                a.mov_rm64(dst, Reg::Rbx, OFF_LO1);
                 ra.commit_dest(a, rd, dst);
             }
         }
         0x13 => {
             // MTLO1
             if let Some(h) = ra.ensure_loaded(a, rs) {
-                a.mov_mr64(Reg::Rbp, OFF_LO1, h);
+                a.mov_mr64(Reg::Rbx, OFF_LO1, h);
             } else {
                 ra.load_into_r64(a, Reg::Rax, rs);
-                a.mov_mr64(Reg::Rbp, OFF_LO1, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, OFF_LO1, Reg::Rax);
             }
         }
         0x18 => {
@@ -4658,8 +4685,8 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize, ra: &mut EeRe
             a.mov_rr64(Reg::Rdx, Reg::Rax);
             a.movsxd(Reg::Rax, Reg::Rax);
             a.sar_ri64(Reg::Rdx, 32);
-            a.mov_mr64(Reg::Rbp, OFF_LO1, Reg::Rax);
-            a.mov_mr64(Reg::Rbp, OFF_HI1, Reg::Rdx);
+            a.mov_mr64(Reg::Rbx, OFF_LO1, Reg::Rax);
+            a.mov_mr64(Reg::Rbx, OFF_HI1, Reg::Rdx);
             if rd != 0 {
                 ra.commit_dest(a, rd, Reg::Rax);
             }
@@ -4672,8 +4699,8 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize, ra: &mut EeRe
             a.mov_rr64(Reg::Rdx, Reg::Rax);
             a.movsxd(Reg::Rax, Reg::Rax);
             a.sar_ri64(Reg::Rdx, 32);
-            a.mov_mr64(Reg::Rbp, OFF_LO1, Reg::Rax);
-            a.mov_mr64(Reg::Rbp, OFF_HI1, Reg::Rdx);
+            a.mov_mr64(Reg::Rbx, OFF_LO1, Reg::Rax);
+            a.mov_mr64(Reg::Rbx, OFF_HI1, Reg::Rdx);
             if rd != 0 {
                 ra.commit_dest(a, rd, Reg::Rax);
             }
@@ -5059,7 +5086,7 @@ fn emit_cop1(
                     ra.write_imm_sext32(a, ft, ps2_ee::cop1::FCR0_RESET as i32);
                 } else {
                     let dst = ra.dest_reg_or(ft, Reg::Rax);
-                    a.movsxd_rm(dst, Reg::Rbp, OFF_FCR31);
+                    a.movsxd_rm(dst, Reg::Rbx, OFF_FCR31);
                     ra.commit_dest(a, ft, dst);
                 }
             }
@@ -5079,7 +5106,7 @@ fn emit_cop1(
                 ra.load_into_r32(a, Reg::Rax, ft);
                 a.and_ri32(Reg::Rax, ps2_ee::cop1::FCR31_WRITABLE_MASK);
                 a.or_ri32(Reg::Rax, ps2_ee::cop1::FCR31_RESET);
-                a.mov_mr32(Reg::Rbp, OFF_FCR31, Reg::Rax);
+                a.mov_mr32(Reg::Rbx, OFF_FCR31, Reg::Rax);
             }
         }
         0x10 => match w.funct() {
@@ -5131,9 +5158,9 @@ fn emit_cop1(
             }
             0x30 => {
                 // C.F.S
-                a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FCR31);
+                a.mov_rm32(Reg::Rax, Reg::Rbx, OFF_FCR31);
                 a.and_ri32(Reg::Rax, !ps2_ee::cop1::FCR31_COND);
-                a.mov_mr32(Reg::Rbp, OFF_FCR31, Reg::Rax);
+                a.mov_mr32(Reg::Rbx, OFF_FCR31, Reg::Rax);
             }
             0x32 | 0x34 | 0x36 => {
                 // C.EQ.S, C.LT.S, C.LE.S. The host's compare is the same, denormals being zero,
@@ -5151,10 +5178,10 @@ fn emit_cop1(
                 a.bind(lbl_set);
                 a.movzx_rr8_32(Reg::Rax, Reg::Rax);
                 a.shl_ri32(Reg::Rax, 23);
-                a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_FCR31);
+                a.mov_rm32(Reg::Rcx, Reg::Rbx, OFF_FCR31);
                 a.and_ri32(Reg::Rcx, !ps2_ee::cop1::FCR31_COND);
                 a.or_rr32(Reg::Rcx, Reg::Rax);
-                a.mov_mr32(Reg::Rbp, OFF_FCR31, Reg::Rcx);
+                a.mov_mr32(Reg::Rbx, OFF_FCR31, Reg::Rcx);
                 guards.fpu_cold.push(FpuCold::Compare { w, lbl_unordered, lbl_set });
             }
             _ => {
@@ -5266,9 +5293,9 @@ fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
         if adds {
             // The accumulator is the first operand, the product the second one.
             a.mov_rr32(Reg::Rcx, Reg::Rax);
-            a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FPU_ACC);
+            a.mov_rm32(Reg::Rax, Reg::Rbx, OFF_FPU_ACC);
             a.movd_xr(Xmm::Xmm0, Reg::Rax);
-            first = (Reg::Rbp, OFF_FPU_ACC);
+            first = (Reg::Rbx, OFF_FPU_ACC);
         }
         special
     });
@@ -5292,11 +5319,11 @@ fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
         (emit_ieee_result(a, Xmm::Xmm0), cold)
     });
     if to_acc {
-        a.movss_mx(Reg::Rbp, OFF_FPU_ACC, result);
+        a.movss_mx(Reg::Rbx, OFF_FPU_ACC, result);
     } else {
         a.movss_mx(Reg::Rbx, fd, result);
     }
-    a.test_mi32(Reg::Rbp, OFF_FCR31, ps2_ee::cop1::FCR31_CAUSE_MASK);
+    a.test_mi32(Reg::Rbx, OFF_FCR31, ps2_ee::cop1::FCR31_CAUSE_MASK);
     a.jcc(Cc::Ne, lbl_clear);
     a.bind(lbl_done);
     guards.fpu_cold.push(FpuCold::Fmac(Box::new(FmacCold {
@@ -5382,7 +5409,7 @@ fn emit_fpu_cold(a: &mut Asm, cold: FpuCold, ra: &EeRegAlloc) {
     a.jmp(c.lbl_done);
 
     a.bind(c.lbl_clear);
-    a.and_mi32(Reg::Rbp, OFF_FCR31, !ps2_ee::cop1::FCR31_CAUSE_MASK);
+    a.and_mi32(Reg::Rbx, OFF_FCR31, !ps2_ee::cop1::FCR31_CAUSE_MASK);
     a.jmp(c.lbl_done);
 }
 
@@ -5392,8 +5419,8 @@ unsafe extern "C" fn jit_cop1_helper(ctx_ptr: *mut JitContext, raw_word: u32) {
     use ps2_ee::cop1;
     // SAFETY: `ctx_ptr` points to uniquely borrowed `JitContext` for `run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`) for `run_slice`.
-    let fpr = unsafe { core::slice::from_raw_parts_mut(ctx.fpu_f_ptr, 32) };
+    // SAFETY: `ctx.ee_ptr` is valid for `run_slice`, and nothing else borrows `cop1`.
+    let Cop1 { fpr, acc, fcr31, .. } = unsafe { &mut (*ctx.ee_ptr).cop1 };
     let w = Word(raw_word);
     let fmt = w.rs();
     let ft = w.rt();
@@ -5428,67 +5455,67 @@ unsafe extern "C" fn jit_cop1_helper(ctx_ptr: *mut JitContext, raw_word: u32) {
         0x00 => {
             let (res, ovf, udf) = cop1::add_with_flags(a, b);
             fpr[fd] = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            set_fmac(fcr31, ovf, udf);
         }
         0x01 => {
             let (res, ovf, udf) = cop1::sub_with_flags(a, b);
             fpr[fd] = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            set_fmac(fcr31, ovf, udf);
         }
         0x02 => {
             let (res, ovf, udf) = cop1::mul_with_flags(a, b);
             fpr[fd] = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            set_fmac(fcr31, ovf, udf);
         }
         0x03 => {
             let (res, inv, div0) = cop1::div_with_flags(a, b);
             fpr[fd] = res;
-            set_fdiv(&mut ctx.fcr31, inv, div0);
+            set_fdiv(fcr31, inv, div0);
         }
         0x04 => {
             let (res, inv, div0) = cop1::sqrt_with_flags(b);
             fpr[fd] = res;
-            set_fdiv(&mut ctx.fcr31, inv, div0);
+            set_fdiv(fcr31, inv, div0);
         }
         0x16 => {
             let (res, inv, div0) = cop1::rsqrt_with_flags(a, b);
             fpr[fd] = res;
-            set_fdiv(&mut ctx.fcr31, inv, div0);
+            set_fdiv(fcr31, inv, div0);
         }
         0x18 => {
             let (res, ovf, udf) = cop1::add_with_flags(a, b);
-            ctx.fpu_acc = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            *acc = res;
+            set_fmac(fcr31, ovf, udf);
         }
         0x19 => {
             let (res, ovf, udf) = cop1::sub_with_flags(a, b);
-            ctx.fpu_acc = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            *acc = res;
+            set_fmac(fcr31, ovf, udf);
         }
         0x1A => {
             let (res, ovf, udf) = cop1::mul_with_flags(a, b);
-            ctx.fpu_acc = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            *acc = res;
+            set_fmac(fcr31, ovf, udf);
         }
         0x1C => {
-            let (res, ovf, udf) = cop1::madd_with_flags(ctx.fpu_acc, a, b);
+            let (res, ovf, udf) = cop1::madd_with_flags(*acc, a, b);
             fpr[fd] = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            set_fmac(fcr31, ovf, udf);
         }
         0x1D => {
-            let (res, ovf, udf) = cop1::msub_with_flags(ctx.fpu_acc, a, b);
+            let (res, ovf, udf) = cop1::msub_with_flags(*acc, a, b);
             fpr[fd] = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            set_fmac(fcr31, ovf, udf);
         }
         0x1E => {
-            let (res, ovf, udf) = cop1::madd_with_flags(ctx.fpu_acc, a, b);
-            ctx.fpu_acc = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            let (res, ovf, udf) = cop1::madd_with_flags(*acc, a, b);
+            *acc = res;
+            set_fmac(fcr31, ovf, udf);
         }
         0x1F => {
-            let (res, ovf, udf) = cop1::msub_with_flags(ctx.fpu_acc, a, b);
-            ctx.fpu_acc = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            let (res, ovf, udf) = cop1::msub_with_flags(*acc, a, b);
+            *acc = res;
+            set_fmac(fcr31, ovf, udf);
         }
         0x24 => fpr[fd] = cop1::cvt_w_s(a),
         0x28 => fpr[fd] = cop1::max(a, b),
@@ -5564,6 +5591,7 @@ fn cop2_inline_unless(word: u32) -> Option<u8> {
         0x10..=0x1F => {
             let func = (word & 0x3F) as u8;
             match func {
+                0x38 => Some(VU0_RUNS | VU0_DIVIDES), // VCALLMS
                 0x10..=0x17 | 0x1D | 0x1F | 0x2B | 0x2F => Some(MOVES), // VMAX*, VMINI*
                 0x00..=0x2F => Some(FMAC),
                 0x3C..=0x3F => match (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2) {
@@ -5579,6 +5607,29 @@ fn cop2_inline_unless(word: u32) -> Option<u8> {
         }
         _ => None,
     }
+}
+
+fn is_vcallms(word: u32) -> bool {
+    word >> 25 == 0x25 && word & 0x3F == 0x38
+}
+
+/// The address that a `VCALLMS` starts at.
+fn vcallms_addr(word: u32) -> u16 {
+    ((word >> 6) as u16 & 0x7FFF).wrapping_mul(8)
+}
+
+/// Puts a `VCALLMS` off: [`JitContext::bus`] runs it, with the cycle noted here. For compiled
+/// code VU0 runs from now on. Goes to `lbl_helper` where the call would move the limit.
+fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: i32, lbl_helper: Label) {
+    a.lea_mem(Reg::Rax, Reg::R13, cycles_before);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_SLICE);
+    a.add_rr64(Reg::Rdx, Reg::Rax);
+    a.cmp_rr64(Reg::R14, Reg::Rdx);
+    a.jcc(Cc::A, lbl_helper);
+    a.mov_mr64(Reg::Rbp, OFF_VU0_CALL_AT, Reg::Rax);
+    a.mov_mi32(Reg::Rbp, OFF_VU0_CALL_ADDR, u32::from(vcallms_addr(word)));
+    a.mov_mi8(Reg::Rbp, OFF_VU0_CALL_DUE, 1);
+    a.mov_mi8(Reg::Rbp, OFF_VU0_BUSY, VU0_RUNS);
 }
 
 /// Guards an SSE2 FMAC result `val` against IEEE Inf/NaN (`exp == 0xFF`) in any
@@ -6264,20 +6315,28 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     // SAFETY: `ctx_ptr`, `ctx.bus_ptr`, and `ctx.gpr_ptr` are uniquely borrowed
     // for the synchronous duration of `EeJit::run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `ctx.bus_ptr` points to the `B` passed into `EeJit::run_slice`.
-    let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    // SAFETY: `B` is the bus of `EeJit::run_slice`, and only this helper uses it now.
+    let bus = unsafe { ctx.bus::<B>() };
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
 
     let before = bus.jit_signal_state();
     ctx.stall_delta = 0;
     // VCALLMS
-    if raw_word >> 25 == 0x25 && raw_word & 0x3F == 0x38 {
-        let addr = (((raw_word >> 6) & 0x7FFF) as u16).wrapping_mul(8);
-        if bus.vu0_call(addr, now) {
-            ctx.follow_vu0(bus, before.1);
-            return 0;
+    if is_vcallms(raw_word) && bus.vu0_call(vcallms_addr(raw_word), now) {
+        ctx.follow_vu0(bus, before.1);
+        return 0;
+    }
+    // QMTC2.I, mostly after the end of the program that it waits for
+    if raw_word >> 21 == 0x12 << 5 | 5 && raw_word & 1 != 0 && bus.vu0_has_ended(now) {
+        let (rt, rd) = (Word(raw_word).rt(), Word(raw_word).rd());
+        if rd != 0 {
+            let value = if rt == 0 { [0; 4] } else { gprs[rt].to_u32s() };
+            // SAFETY: `vu0_vf_ptr` points to the bus's 32 registers, and `rd` is below 32.
+            unsafe { *ctx.vu0_vf_ptr.add(rd) = value };
         }
+        ctx.follow_vu0(bus, before.1);
+        return 0;
     }
     // Only `CFC2` and `CTC2` reach other parts than VU0.
     let control = matches!((raw_word >> 21) & 0x1F, 0x02 | 0x06);
@@ -6335,8 +6394,8 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
 unsafe extern "C" fn jit_lqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32, now: u64) {
     // SAFETY: `ctx_ptr` and `ctx.bus_ptr` are uniquely borrowed for `run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `ctx.bus_ptr` points to `B` for `run_slice`.
-    let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    // SAFETY: `B` is the bus of `EeJit::run_slice`, and only this helper uses it now.
+    let bus = unsafe { ctx.bus::<B>() };
     let before = bus.jit_signal_state().1;
     bus.lqc2(ft as u8, ctx.tmp_qword, now);
     ctx.follow_vu0(bus, before);
@@ -6346,8 +6405,8 @@ unsafe extern "C" fn jit_lqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
 unsafe extern "C" fn jit_sqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32, now: u64) {
     // SAFETY: `ctx_ptr` and `ctx.bus_ptr` are uniquely borrowed for `run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `ctx.bus_ptr` points to `B` for `run_slice`.
-    let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    // SAFETY: `B` is the bus of `EeJit::run_slice`, and only this helper uses it now.
+    let bus = unsafe { ctx.bus::<B>() };
     let before = bus.jit_signal_state().1;
     ctx.tmp_qword = bus.sqc2(ft as u8, now);
     ctx.follow_vu0(bus, before);
@@ -6409,13 +6468,14 @@ unsafe extern "C" fn jit_mmi_helper(ctx_ptr: *mut JitContext, raw_word: u32) {
     let gpr = unsafe { &mut *(ctx.gpr_ptr.cast::<[Reg128; 32]>()) };
     let word = Word(raw_word);
     if let Some(mmi) = decode_mmi(word) {
-        let mut regs =
-            MmiRegs { gpr, hi: ctx.hi, lo: ctx.lo, hi1: ctx.hi1, lo1: ctx.lo1, sa: ctx.sa };
+        // SAFETY: `ctx.ee_ptr` is valid for `run_slice`, and nothing else borrows these.
+        let (hi, lo, hi1, lo1, sa) = unsafe {
+            let ee = ctx.ee_ptr;
+            (&mut (*ee).hi, &mut (*ee).lo, &mut (*ee).hi1, &mut (*ee).lo1, (*ee).sa)
+        };
+        let mut regs = MmiRegs { gpr, hi: *hi, lo: *lo, hi1: *hi1, lo1: *lo1, sa };
         regs.exec_decoded(mmi, word);
-        ctx.hi = regs.hi;
-        ctx.lo = regs.lo;
-        ctx.hi1 = regs.hi1;
-        ctx.lo1 = regs.lo1;
+        (*hi, *lo, *hi1, *lo1) = (regs.hi, regs.lo, regs.hi1, regs.lo1);
     }
 }
 
@@ -6543,7 +6603,8 @@ unsafe extern "C" fn jit_cache_helper(ctx_ptr: *mut JitContext, raw_word: u32) -
 /// Zero-exit EE MMIO load helper for aligned physical EE I/O addresses
 /// (`0x1000_0000..0x1200_2000`). Writes the loaded value into `gpr[rt]` (or
 /// `fpu_f[rt]` / VU0 `vf[rt]`) and returns `1` only if `INT0`/`INT1`/`CPCOND0`
-/// or the machine deadline changed, otherwise `0` to stay inside compiled code.
+/// or the machine deadline changed, or [`JitContext::leaves_for_dma`], otherwise `0` to stay
+/// inside compiled code.
 unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
     ctx_ptr: *mut JitContext,
     phys: u32,
@@ -6552,8 +6613,8 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
 ) -> u32 {
     // SAFETY: `ctx_ptr` is uniquely borrowed for the synchronous duration of `EeJit::run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `ctx.bus_ptr` points to the `B` passed into `EeJit::run_slice`.
-    let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    // SAFETY: `B` is the bus of `EeJit::run_slice`, and only this helper uses it now.
+    let bus = unsafe { ctx.bus::<B>() };
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
     let opc = (opc_and_rt & 0xFF) as u8;
@@ -6664,8 +6725,8 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         }
         op::LWC1 => {
             let (v, c) = mem.read32(phys, now);
-            // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`).
-            let fpr = unsafe { core::slice::from_raw_parts_mut(ctx.fpu_f_ptr, 32) };
+            // SAFETY: `ctx.ee_ptr` is valid for `run_slice`, and nothing else borrows `cop1`.
+            let fpr = unsafe { &mut (*ctx.ee_ptr).cop1.fpr };
             fpr[rt] = v;
             c
         }
@@ -6679,15 +6740,17 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
     };
     if quiet {
         ctx.poll_streak = 0;
-        return u32::from(ctx.dma_wrote_ram(bus, phys));
+        return u32::from(ctx.leaves_for_dma(bus, phys, now));
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
-    if after != before || ctx.dma_wrote_ram(bus, phys) {
+    let dma_wrote = bus.has_dirty_ram_pages();
+    if after != before || ctx.leaves_for_dma(bus, phys, now) {
         ctx.poll_streak = 0;
         return 1;
     }
     if let Some(v) = loaded_u32
+        && !dma_wrote
         && is_pollable_ee_status_reg(phys)
     {
         if phys == ctx.poll_phys
@@ -6724,7 +6787,7 @@ const fn is_pollable_ee_status_reg(phys: u32) -> bool {
 
 /// Zero-exit EE MMIO store helper for aligned physical EE I/O addresses
 /// (`0x1000_0000..0x1200_2000`). Returns `1` only if `INT0`/`INT1`/`CPCOND0`,
-/// machine deadline, or DMA dirty RAM pages changed.
+/// machine deadline changed, the access has a cost, or [`JitContext::leaves_for_dma`].
 unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     ctx_ptr: *mut JitContext,
     phys: u32,
@@ -6733,8 +6796,8 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
 ) -> u32 {
     // SAFETY: `ctx_ptr` is uniquely borrowed for the synchronous duration of `EeJit::run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `ctx.bus_ptr` points to the `B` passed into `EeJit::run_slice`.
-    let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    // SAFETY: `B` is the bus of `EeJit::run_slice`, and only this helper uses it now.
+    let bus = unsafe { ctx.bus::<B>() };
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts(ctx.gpr_ptr, 32) };
     let opc = (opc_and_rt & 0xFF) as u8;
@@ -6752,8 +6815,8 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
         op::SD => mem.write64(phys, gprs[rt].lo_u64(), now),
         op::SQ => mem.write128(phys, gprs[rt].as_u128(), now),
         op::SWC1 => {
-            // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`).
-            let fpr = unsafe { core::slice::from_raw_parts(ctx.fpu_f_ptr, 32) };
+            // SAFETY: `ctx.ee_ptr` is valid for `run_slice`, and nothing else borrows `cop1`.
+            let fpr = unsafe { &(*ctx.ee_ptr).cop1.fpr };
             mem.write32(phys, fpr[rt], now)
         }
         op::SQC2 => {
@@ -6767,11 +6830,11 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
         _ => 0,
     };
     if quiet {
-        return u32::from(ctx.dma_wrote_ram(bus, phys));
+        return u32::from(ctx.leaves_for_dma(bus, phys, now));
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
-    u32::from(after != before || cost != 0 || ctx.dma_wrote_ram(bus, phys))
+    u32::from(after != before || cost != 0 || ctx.leaves_for_dma(bus, phys, now))
 }
 
 /// Goes to `lbl_cold` unless the address in `EAX` is aligned and in main RAM, with one
@@ -8277,7 +8340,7 @@ fn emit_condition(a: &mut Asm, br: Word, ra: &mut EeRegAlloc) -> Cc {
             if rt & 1 == 0 { Cc::E } else { Cc::Ne }
         }
         op::COP1 => {
-            a.test_mi8(Reg::Rbp, OFF_FCR31 + 2, (ps2_ee::cop1::FCR31_COND >> 16) as u8);
+            a.test_mi8(Reg::Rbx, OFF_FCR31 + 2, (ps2_ee::cop1::FCR31_COND >> 16) as u8);
             if rt & 1 == 0 { Cc::E } else { Cc::Ne }
         }
         _ => unreachable!("not a conditional branch"),
@@ -8332,14 +8395,49 @@ mod tests {
     use ps2_types::bus::{Cost, Device, Vu0Regs};
     use ps2_types::cop2::Cop2Outcome;
 
+    /// 32 MB of RAM with marked memory behind it. Compiled code reaches RAM by a pointer, so a
+    /// store past its end changes the marks, and nothing else would tell.
+    struct Ram(Vec<u8>);
+
+    impl Ram {
+        const BEHIND: usize = 4096;
+        const MARK: u8 = 0xA5;
+
+        fn new() -> Self {
+            let mut bytes = vec![0; RAM_LEN];
+            bytes.resize(RAM_LEN + Self::BEHIND, Self::MARK);
+            Self(bytes)
+        }
+    }
+
+    impl core::ops::Deref for Ram {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            &self.0[..RAM_LEN]
+        }
+    }
+
+    impl core::ops::DerefMut for Ram {
+        fn deref_mut(&mut self) -> &mut [u8] {
+            &mut self.0[..RAM_LEN]
+        }
+    }
+
+    impl Drop for Ram {
+        fn drop(&mut self) {
+            let stand = self.0[RAM_LEN..].iter().all(|&b| b == Self::MARK);
+            assert!(stand || std::thread::panicking(), "a store went past the end of RAM");
+        }
+    }
+
     struct TestBus {
-        ram: Vec<u8>,
+        ram: Ram,
         scratchpad: Vec<u8>,
     }
 
     impl TestBus {
         fn new() -> Self {
-            Self { ram: vec![0u8; RAM_LEN], scratchpad: vec![0u8; SCRATCHPAD_LEN as usize] }
+            Self { ram: Ram::new(), scratchpad: vec![0u8; SCRATCHPAD_LEN as usize] }
         }
 
         fn write_words(&mut self, addr: u32, words: &[u32]) {
@@ -8461,7 +8559,7 @@ mod tests {
         assert_eq!(ee_jit.cop0.timer.count, ee_interp.cop0.timer.count, "COP0.Count mismatch");
         assert_eq!(ee_jit.cop0.random, ee_interp.cop0.random, "COP0.Random mismatch");
         assert_eq!(ee_jit.cop1, ee_interp.cop1, "COP1 mismatch");
-        assert_eq!(bus_jit.ram, bus_interp.ram, "RAM mismatch");
+        assert!(*bus_jit.ram == *bus_interp.ram, "RAM mismatch");
         assert!(jit.stats().blocks_compiled > 0, "expected compiled blocks");
     }
 
@@ -8791,12 +8889,18 @@ mod tests {
         /// The machine's deadline, and the one that the next COP2 instruction sets.
         deadline: Cycle,
         cop2_deadline: Option<Cycle>,
+        /// [`EeBus::vu0_slice`], and the calls that it allows.
+        vu0_slice: Cycle,
+        vu0_calls: Vec<(u16, Cycle)>,
         /// DMA uses the scratchpad from the first write to `D9_CHCR`. It leaves the cycle
         /// that it was brought up to in the first word.
         spr_dma: bool,
         spr_caught_up_at: Vec<Cycle>,
         /// The first quadword of the scratchpad that DMA does not use.
         spr_free_from: u32,
+        /// The page that DMA writes at each read of `D2_CHCR`, and those written.
+        dma_page: Option<u32>,
+        dirty: [u64; 2],
     }
 
     impl Vu0MockBus {
@@ -8818,9 +8922,13 @@ mod tests {
                 helper_calls: 0,
                 deadline: Cycle::MAX,
                 cop2_deadline: None,
+                vu0_slice: 0,
+                vu0_calls: Vec::new(),
                 spr_dma: false,
                 spr_caught_up_at: Vec::new(),
                 spr_free_from: u32::MAX,
+                dma_page: None,
+                dirty: [0; 2],
             }
         }
 
@@ -8842,6 +8950,12 @@ mod tests {
             (u16::from_le_bytes([b[0], b[1]]), 0)
         }
         fn read32(&mut self, offset: u32, _now: Cycle) -> (u32, Cost) {
+            if let Some(page) = self.dma_page
+                && offset == 0x1000_A000
+            {
+                self.write_words((page << 12) + 12, &[0x2484_0002]); // addiu $4, $4, 2
+                self.dirty[(page >> 12) as usize] |= 1 << ((page >> 6) & 63);
+            }
             let b = self.ram.get(offset as usize..offset as usize + 4).unwrap_or(&[0; 4]);
             (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), 0)
         }
@@ -8923,6 +9037,21 @@ mod tests {
         fn jit_signal_state(&self) -> (u8, Cycle) {
             (0, self.deadline)
         }
+        fn has_dirty_ram_pages(&self) -> bool {
+            self.dirty != [0; 2]
+        }
+        fn dirty_ram_summary(&self) -> [u64; 2] {
+            self.dirty
+        }
+        fn clear_dirty_ram_pages(&mut self) {
+            self.dirty = [0; 2];
+        }
+        fn take_dirty_ram_pages(&mut self, out: &mut [u64; 128]) -> bool {
+            if let Some(page) = self.dma_page {
+                out[(page >> 6) as usize] |= 1 << (page & 63);
+            }
+            std::mem::take(&mut self.dirty) != [0; 2]
+        }
         fn vu0_regs_mut(&mut self) -> Option<Vu0Regs<'_>> {
             Some(Vu0Regs {
                 vf: &mut self.vf,
@@ -8937,6 +9066,16 @@ mod tests {
         }
         fn vu0_busy(&self) -> u8 {
             self.busy
+        }
+        fn vu0_slice(&self) -> Cycle {
+            self.vu0_slice
+        }
+        fn vu0_call(&mut self, addr: u16, now: Cycle) -> bool {
+            if self.vu0_slice > 0 {
+                self.vu0_calls.push((addr, now));
+                self.deadline = self.deadline.min(now + self.vu0_slice);
+            }
+            self.vu0_slice > 0
         }
     }
 
@@ -9960,7 +10099,7 @@ mod tests {
                 let what = format!("{from:X} to {to:X}, end {end:X}, {cycles} cycles");
                 assert_same_processor(&j, &i, &what);
                 assert!(jit.cached_fast_flags & FAST_KUSEG_RAM != 0, "the copy is recognised");
-                assert!(ram_i.ram == ram_j.ram, "RAM: {what}");
+                assert!(*ram_i.ram == *ram_j.ram, "RAM: {what}");
             }
         };
         let (from, to) = (0xFFFF_FFFF_8001_9000, 0x0123_4560);
@@ -10155,6 +10294,69 @@ mod tests {
             assert!((deadline..latest).contains(&ee.at), "stopped at {}", ee.at);
         }
         assert_eq!(bus.helper_calls, 2);
+    }
+
+    /// A `VCALLMS` that is put off runs with its own cycle when the slice ends, and one that
+    /// brings the machine's deadline forward ends the slice there.
+    #[test]
+    fn a_vcallms_put_off_keeps_its_cycle_and_its_deadline() {
+        for (slice, end) in [(500, 500), (5_000, 1_000)] {
+            let mut bus = Vu0MockBus::new();
+            bus.vu0_slice = slice;
+            // addiu $2, $2, 1 twice, VCALLMS 0x40, then a loop.
+            let words = [0x2442_0001, 0x2442_0001, 0x4A00_0238, 0x2442_0001, 0x1000_FFFE, 0];
+            bus.write_words(0x1000, &words);
+            let mut jit = EeJit::new().expect("EeJit initializes");
+            // The first run compiles both blocks, so the second stays in them.
+            for start in [0, 10_000] {
+                bus.deadline = Cycle::MAX;
+                let mut ee = Ee::new();
+                ee.cop0.status = status::CU2;
+                (ee.at, ee.cop0.timer.at) = (start, start);
+                (ee.pc, ee.next_pc) = (0x8000_1000, 0x8000_1004);
+                let target = start + 1_000;
+                jit.run_slice(&mut ee, target, u32::MAX, u32::MAX, &mut bus, |_, b| b.deadline);
+                assert_eq!(bus.vu0_calls.pop(), Some((0x40, start + 2)));
+                let end = start + end;
+                assert!((end..end + 10).contains(&ee.at), "stopped at {}", ee.at);
+            }
+            assert_eq!(bus.helper_calls, 0);
+        }
+    }
+
+    #[test]
+    fn compiled_code_goes_on_when_dma_writes_ram_without_code() {
+        let run = |compiled: bool, page: u32| {
+            let mut bus = Vu0MockBus::new();
+            bus.dma_page = Some(page);
+            bus.write_words(
+                0x1000,
+                &[
+                    0x3C02_B000, // lui   $2, 0xB000
+                    0x3442_A000, // ori   $2, $2, 0xA000
+                    0x8C43_0000, // lw    $3, 0($2)     loop:
+                    0x2484_0001, // addiu $4, $4, 1     where DMA writes when page is 1
+                    0x1000_FFFD, // beq   $0, $0, loop
+                    0x0000_0000, // nop
+                ],
+            );
+            let mut ee = Ee::new();
+            ee.pc = 0x8000_1000;
+            ee.next_pc = 0x8000_1004;
+            let mut entries = 0;
+            if compiled {
+                let mut jit = EeJit::new().expect("EeJit initializes");
+                jit.run_slice(&mut ee, 1_000, u32::MAX, u32::MAX, &mut bus, |_, _| 1_000);
+                entries = jit.stats().entries;
+            } else {
+                ee.run_slice(1_000, u32::MAX, u32::MAX, &mut bus, |_, _| 1_000);
+            }
+            ((ee.at, ee.gpr), entries)
+        };
+        let (elsewhere, entries) = run(true, 0x800);
+        assert!(elsewhere == run(false, 0x800).0);
+        assert!((1..10).contains(&entries), "{entries} entries");
+        assert!(run(true, 1).0 == run(false, 1).0);
     }
 
     #[test]

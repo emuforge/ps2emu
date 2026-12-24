@@ -225,7 +225,8 @@ pub trait EeBus: Device {
         None
     }
 
-    /// VU0's registers. They stay where they are while the bus exists.
+    /// VU0's registers. They stay where they are while the bus exists, and each at the same
+    /// distance from `vf` in every bus.
     #[inline]
     fn vu0_regs_mut(&mut self) -> Option<Vu0Regs<'_>> {
         None
@@ -243,6 +244,20 @@ pub trait EeBus: Device {
     #[inline]
     fn vu0_call(&mut self, _addr: u16, _now: Cycle) -> bool {
         false
+    }
+
+    /// Brings VU0 up to `now` for a `QMTC2.I`, and says whether that can go on without a wait
+    /// because no microprogram runs any more. Compiled code then writes the register.
+    #[inline]
+    fn vu0_has_ended(&mut self, _now: Cycle) -> bool {
+        false
+    }
+
+    /// The most cycles from [`Self::vu0_call`] to the machine's next deadline. With 0 compiled
+    /// code puts no call off.
+    #[inline]
+    fn vu0_slice(&self) -> Cycle {
+        0
     }
 
     /// Snapshot of `(irq_and_cpcond0_bits, deadline_cycle)` used by zero-exit
