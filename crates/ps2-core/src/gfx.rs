@@ -1171,15 +1171,13 @@ impl Link {
         self.raise(vif, vu);
     }
 
-    /// A read of `CSR` on its own has all that was sent until `now`. In a loop, which waits
-    /// for something in it, the reads after the first only settle.
+    /// A read of `CSR` on its own has all that was sent until `now`. A loop waits for
+    /// something in it, and a `FINISH` it waits for is at most [`POLL_JOIN`] late.
     pub(crate) fn csr_read(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) {
-        if self.last_csr_read != 0 && now.saturating_sub(self.last_csr_read) < POLL {
-            self.settle(gs);
-        } else if self.busy || self.outstanding() {
-            let _ = self.join(now, None, gs);
-        }
+        let first = self.last_csr_read == 0 || now >= self.last_csr_read + POLL;
         self.last_csr_read = now;
+        self.join_for_poll(first, now, gs);
+        self.settle(gs);
     }
 
     /// Brings the labels of `SIGNAL` and `LABEL` up to date for a read of `SIGLBLID`.
@@ -1399,6 +1397,12 @@ impl Link {
         self.stats.polls += 1;
         let first = self.last_poll == 0 || now >= self.last_poll + POLL_GAP;
         self.last_poll = now;
+        self.join_for_poll(first, now, gs);
+    }
+
+    /// Brings everything up to `now` for the first read of a poll, and then once in
+    /// [`POLL_JOIN`] cycles. Nothing can come from an idle pipe, so that costs nothing.
+    fn join_for_poll(&mut self, first: bool, now: Cycle, gs: &mut ps2_gs::Gs) {
         if (self.busy || self.outstanding()) && (first || now >= self.last_join + POLL_JOIN) {
             let _ = self.join(now, None, gs);
         }
@@ -1493,6 +1497,28 @@ mod tests {
         gs.set_privileged_reg(ps2_gs::Privileged::Csr, 0);
         link.deliver(&mut gs);
         assert_eq!(gs.privileged_reg(ps2_gs::Privileged::Siglblid), 3);
+    }
+
+    #[test]
+    fn a_loop_on_csr_sees_a_finish_soon() {
+        let (mut link, mut gs) = (Link::new(), ps2_gs::Gs::default());
+        link.pipe = Some(Box::default());
+        let finish = |gs: &ps2_gs::Gs| gs.privileged_reg(ps2_gs::Privileged::Csr) & 2 != 0;
+        link.csr_read(1000, &mut gs);
+        for qw in [1u128 | 1 << 15 | 1 << 60 | 0xE << 64, 0x61 << 64] {
+            link.gif_data(&qw.to_le_bytes(), 1100);
+        }
+        let seen = (1100..100_000).step_by(8).find(|&now| {
+            link.csr_read(now, &mut gs);
+            finish(&gs)
+        });
+        assert!(seen.is_some_and(|at| at <= 1100 + POLL_JOIN), "{seen:?}");
+        // The pipe is idle, so the loop goes on without asking it.
+        let joins = link.stats.joins;
+        for now in (4000..100_000).step_by(8) {
+            link.csr_read(now, &mut gs);
+        }
+        assert_eq!(link.stats.joins, joins);
     }
 
     #[test]
