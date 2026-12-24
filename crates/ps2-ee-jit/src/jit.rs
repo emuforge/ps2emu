@@ -5245,9 +5245,6 @@ struct Special {
 }
 
 struct SumCold {
-    /// Exponents 63 or more apart, and the way back when one of the two is zero.
-    lbl_far: Label,
-    lbl_near: Label,
     /// Where the first operand is in memory. The second is in [`Xmm::Xmm1`].
     first: (Reg, i32),
     subtract: bool,
@@ -5265,6 +5262,35 @@ fn emit_ieee_result(a: &mut Asm, x: Xmm) -> Special {
     a.jcc(Cc::A, special.label);
     a.bind(special.lbl_right);
     special
+}
+
+/// Emits the sum of EAX and ECX into [`Xmm::Xmm0`]. The operand with the smaller exponent
+/// loses the bits that the FPU's aligner drops, all but one of those below the last place of
+/// the other. Changes EAX, ECX, EDX, ESI and [`Xmm::Xmm2`], and leaves [`Xmm::Xmm1`].
+fn emit_aligned_sum(a: &mut Asm) {
+    a.lea_sib32(Reg::Rdx, Reg::Rax, Reg::Rax, 0);
+    a.lea_sib32(Reg::Rsi, Reg::Rcx, Reg::Rcx, 0);
+    a.shr_ri32(Reg::Rdx, 24);
+    a.shr_ri32(Reg::Rsi, 24);
+    a.sub_rr32(Reg::Rdx, Reg::Rsi);
+    // EAX the larger exponent, ESI the smaller one, ECX their distance.
+    a.mov_rr32(Reg::Rsi, Reg::Rcx);
+    a.cmovcc32(Cc::L, Reg::Rsi, Reg::Rax);
+    a.cmovcc32(Cc::L, Reg::Rax, Reg::Rcx);
+    a.movd_xr(Xmm::Xmm0, Reg::Rax);
+    a.mov_rr32(Reg::Rcx, Reg::Rdx);
+    a.neg_r32(Reg::Rcx);
+    a.cmovcc32(Cc::L, Reg::Rcx, Reg::Rdx);
+    // A mask without the lowest `distance - 1` bits, and 0 from 25 on.
+    a.mov_ri32(Reg::Rdx, u32::MAX);
+    a.shl_cl32(Reg::Rdx);
+    a.sar_ri32(Reg::Rdx, 1);
+    a.xor_rr32(Reg::Rax, Reg::Rax);
+    a.cmp_ri32(Reg::Rcx, 24);
+    a.cmovcc32(Cc::A, Reg::Rdx, Reg::Rax);
+    a.and_rr64(Reg::Rsi, Reg::Rdx);
+    a.movd_xr(Xmm::Xmm2, Reg::Rsi);
+    a.addss_xx(Xmm::Xmm0, Xmm::Xmm2);
 }
 
 /// Emits ADD.S, SUB.S, MUL.S, MADD.S, MSUB.S and the same to the accumulator, as
@@ -5306,23 +5332,12 @@ fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
         special
     });
     let sum = adds.then(|| {
-        // The aligner shifts the smaller operand out from 64 on, where the host still borrows.
-        // The difference of the doubled bits is within one exponent of that of the exponents.
-        let cold = SumCold { lbl_far: a.new_label(), lbl_near: a.new_label(), first, subtract };
-        a.add_rr32(Reg::Rax, Reg::Rax);
-        a.add_rr32(Reg::Rcx, Reg::Rcx);
-        a.sub_rr64(Reg::Rax, Reg::Rcx);
-        a.add_ri64(Reg::Rax, 62 << 24);
-        a.cmp_ri64(Reg::Rax, 124 << 24);
-        a.jcc(Cc::A, cold.lbl_far);
-        a.bind(cold.lbl_near);
         if subtract {
-            a.subss_xx(Xmm::Xmm0, Xmm::Xmm1);
-        } else {
-            a.addss_xx(Xmm::Xmm0, Xmm::Xmm1);
+            a.xor_ri32(Reg::Rcx, !MAGNITUDE);
         }
+        emit_aligned_sum(a);
         result = Xmm::Xmm0;
-        (emit_ieee_result(a, Xmm::Xmm0), cold)
+        (emit_ieee_result(a, Xmm::Xmm0), SumCold { first, subtract })
     });
     if to_acc {
         a.movss_mx(Reg::Rbx, OFF_FPU_ACC, result);
@@ -5383,14 +5398,6 @@ fn emit_fpu_cold(a: &mut Asm, cold: FpuCold, ra: &EeRegAlloc) {
         a.jmp(c.lbl_helper);
     }
     if let Some((special, sum)) = c.sum {
-        a.bind(sum.lbl_far);
-        a.movd_rx(Reg::Rcx, Xmm::Xmm1);
-        a.test_ri32(Reg::Rcx, EXPONENT);
-        a.jcc(Cc::E, sum.lbl_near);
-        a.test_mi32(sum.first.0, sum.first.1, EXPONENT);
-        a.jcc(Cc::E, sum.lbl_near);
-        a.jmp(c.lbl_helper);
-
         // A sum of 0 is right when the operands cancel, or are both 0.
         a.bind(special.label);
         a.test_ri32(Reg::Rax, MAGNITUDE);

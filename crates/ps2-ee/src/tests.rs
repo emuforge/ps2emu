@@ -603,10 +603,10 @@ fn cop1_ps2_floating_point_format_and_instructions_match_ps2tek_and_mips_iv() {
     assert_eq!(cop1::add(exp255, exp255), cop1::MAX_POS_BITS);
     assert_eq!(cop1::sub(exp255, 0x7F00_0000), 0x7F00_0000); // 2^128 - 2^127 = 2^127
 
-    // Round-toward-zero: 1.0 - 2^-30 must truncate downward to 1.0 - 2^-24 (0x3F7F_FFFF).
+    // The aligner drops 2^-30 below 1.0 without a borrow (inferred, docs/hw/ee.md).
     let one = 0x3F80_0000;
     let neg_tiny = 0x8000_0000 | ((127 - 30) << 23);
-    assert_eq!(cop1::add(one, neg_tiny), 0x3F7F_FFFF);
+    assert_eq!(cop1::add(one, neg_tiny), one);
 
     // Multiplication, division, sqrt, rsqrt, conversions.
     let two = 0x4000_0000;
@@ -1143,6 +1143,14 @@ fn cop1_arithmetic_muldiv_sqrt_and_rsqrt_edge_cases_match_ps2autotests() {
     assert_eq!(cop1::sub(one, max_exp), 0xFF80_0001);
     assert_eq!(cop1::sub(cf_max, one), cf_max);
     assert_eq!(cop1::sub(one, cf_max), cf_min);
+
+    // One bit below the last place takes part, the others are dropped without a borrow
+    // (inferred, docs/hw/ee.md).
+    let two_to_minus = |k: u32| (127 - k) << 23;
+    assert_eq!(cop1::sub(one, two_to_minus(23)), 0x3F7F_FFFE);
+    assert_eq!(cop1::sub(one, two_to_minus(24)), 0x3F7F_FFFF);
+    assert_eq!(cop1::sub(one, two_to_minus(25)), one);
+    assert_eq!(cop1::sub(one, 0x3400_0001), 0x3F7F_FFFE);
 
     // MAX.S / MIN.S treat +0.0 as strictly greater than -0.0.
     assert_eq!(cop1::max(0x8000_0000, 0x0000_0000), 0x0000_0000);

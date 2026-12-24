@@ -213,8 +213,9 @@ const fn isqrt_u64(n: u64) -> u64 {
 /// Adds two unpacked PS2 floats (allowing unclamped intermediate exponents for
 /// `MADD`/`MSUB`), returning `(bits, overflow, underflow)`.
 ///
-/// Alignment differences `>= 64` shift the smaller operand out to zero without
-/// a sticky borrow (`ps2autotests` `97469ff` `cpu/ee_fpu/arithmetic.elf`).
+/// The aligner keeps one bit below the last place and drops the rest without a borrow, as
+/// the VUs' adders do. `ps2autotests` `97469ff` `cpu/ee_fpu/arithmetic.elf` shows that it
+/// drops bits; that it keeps one is inferred (`docs/hw/ee.md`).
 const fn add_unpacked(a: (bool, i32, u32), b: (bool, i32, u32)) -> (u32, bool, bool) {
     let (sa, ea, ma) = a;
     let (sb, eb, mb) = b;
@@ -236,25 +237,23 @@ const fn add_unpacked(a: (bool, i32, u32), b: (bool, i32, u32)) -> (u32, bool, b
     };
 
     let diff = (ea - eb) as u32;
-    let ma_ext = (ma as u128) << 64;
-    let mb_ext = if diff < 64 { ((mb as u128) << 64) >> diff } else { 0u128 };
+    let ma_ext = ma << 1;
+    let mb_ext = if diff < 32 { (mb << 1) >> diff } else { 0 };
 
     if sa == sb {
         let sum = ma_ext + mb_ext;
-        if sum >= (1u128 << 88) {
-            pack_with_flags(sa, ea + 1, (sum >> 65) as u32)
+        if sum >= 1 << 25 {
+            pack_with_flags(sa, ea + 1, sum >> 2)
         } else {
-            pack_with_flags(sa, ea, (sum >> 64) as u32)
+            pack_with_flags(sa, ea, sum >> 1)
         }
     } else {
         let rem = ma_ext - mb_ext;
         if rem == 0 {
             return (0, false, false);
         }
-        let msb = 127 - rem.leading_zeros() as i32;
-        let shift = 87 - msb;
-        let norm = rem << shift;
-        pack_with_flags(sa, ea - shift, (norm >> 64) as u32)
+        let shift = rem.leading_zeros() as i32 - 7;
+        pack_with_flags(sa, ea - shift, (rem << shift) >> 1)
     }
 }
 
