@@ -1427,7 +1427,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 let read = |path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"));
                 let first =
                     if opts.load_after > 0 { &opts.play_from } else { &opts.load_state }.as_deref();
-                let (mut machine, exit_pc) = if let Some(state_path) = first {
+                let (mut machine, mut exit_pc) = if let Some(state_path) = first {
                     let state_bytes = read(state_path)?;
                     let mut m = Machine::with_settings(settings);
                     m.set_headless(opts.headless);
@@ -1471,6 +1471,20 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     machine.gs.set_backend(Some(Box::new(vk)));
                 }
                 let mut kputchar_sink = opts.kputchar.then(Vec::new);
+                machine.set_gfx_mode(opts.gfx);
+                if let Some(path) = opts.load_state.as_deref().filter(|_| opts.load_after > 0) {
+                    let state = read(path)?;
+                    let played = machine.run_headless_with_options(RunOptions {
+                        max_frames: opts.load_after,
+                        ..RunOptions::default()
+                    });
+                    if played.frames < opts.load_after {
+                        return Err(format!("it stopped after {} frames of play", played.frames));
+                    }
+                    machine.load_all(&state)?;
+                    // As in a run that loads it at the start.
+                    exit_pc = None;
+                }
                 let run_opts = RunOptions {
                     max_frames: frames,
                     max_cycles: opts.max_cycles,
@@ -1479,15 +1493,6 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     kputchar_sink: kputchar_sink.as_mut(),
                     iop_tty_ring: (opts.bios || is_irx).then_some(IopTtyRing::BIOS_DEFAULT),
                 };
-                machine.set_gfx_mode(opts.gfx);
-                if let Some(path) = opts.load_state.as_deref().filter(|_| opts.load_after > 0) {
-                    let state = read(path)?;
-                    machine.run_headless_with_options(RunOptions {
-                        max_frames: opts.load_after,
-                        ..RunOptions::default()
-                    });
-                    machine.load_all(&state)?;
-                }
                 let start = Instant::now();
                 let before = cpu_seconds(start);
                 let summary = if opts.trace_syscalls || opts.trace_sif {
