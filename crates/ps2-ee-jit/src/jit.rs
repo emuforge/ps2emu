@@ -8395,14 +8395,49 @@ mod tests {
     use ps2_types::bus::{Cost, Device, Vu0Regs};
     use ps2_types::cop2::Cop2Outcome;
 
+    /// 32 MB of RAM with marked memory behind it. Compiled code reaches RAM by a pointer, so a
+    /// store past its end changes the marks, and nothing else would tell.
+    struct Ram(Vec<u8>);
+
+    impl Ram {
+        const BEHIND: usize = 4096;
+        const MARK: u8 = 0xA5;
+
+        fn new() -> Self {
+            let mut bytes = vec![0; RAM_LEN];
+            bytes.resize(RAM_LEN + Self::BEHIND, Self::MARK);
+            Self(bytes)
+        }
+    }
+
+    impl core::ops::Deref for Ram {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            &self.0[..RAM_LEN]
+        }
+    }
+
+    impl core::ops::DerefMut for Ram {
+        fn deref_mut(&mut self) -> &mut [u8] {
+            &mut self.0[..RAM_LEN]
+        }
+    }
+
+    impl Drop for Ram {
+        fn drop(&mut self) {
+            let stand = self.0[RAM_LEN..].iter().all(|&b| b == Self::MARK);
+            assert!(stand || std::thread::panicking(), "a store went past the end of RAM");
+        }
+    }
+
     struct TestBus {
-        ram: Vec<u8>,
+        ram: Ram,
         scratchpad: Vec<u8>,
     }
 
     impl TestBus {
         fn new() -> Self {
-            Self { ram: vec![0u8; RAM_LEN], scratchpad: vec![0u8; SCRATCHPAD_LEN as usize] }
+            Self { ram: Ram::new(), scratchpad: vec![0u8; SCRATCHPAD_LEN as usize] }
         }
 
         fn write_words(&mut self, addr: u32, words: &[u32]) {
@@ -8524,7 +8559,7 @@ mod tests {
         assert_eq!(ee_jit.cop0.timer.count, ee_interp.cop0.timer.count, "COP0.Count mismatch");
         assert_eq!(ee_jit.cop0.random, ee_interp.cop0.random, "COP0.Random mismatch");
         assert_eq!(ee_jit.cop1, ee_interp.cop1, "COP1 mismatch");
-        assert_eq!(bus_jit.ram, bus_interp.ram, "RAM mismatch");
+        assert!(*bus_jit.ram == *bus_interp.ram, "RAM mismatch");
         assert!(jit.stats().blocks_compiled > 0, "expected compiled blocks");
     }
 
@@ -10064,7 +10099,7 @@ mod tests {
                 let what = format!("{from:X} to {to:X}, end {end:X}, {cycles} cycles");
                 assert_same_processor(&j, &i, &what);
                 assert!(jit.cached_fast_flags & FAST_KUSEG_RAM != 0, "the copy is recognised");
-                assert!(ram_i.ram == ram_j.ram, "RAM: {what}");
+                assert!(*ram_i.ram == *ram_j.ram, "RAM: {what}");
             }
         };
         let (from, to) = (0xFFFF_FFFF_8001_9000, 0x0123_4560);
