@@ -79,6 +79,9 @@ reload draw in software from power-on, and refuse the options that they do not u
                         --diag-last, {f} in PATH stands for the frame's number
   --dump-audio PATH     `run`: write drained stereo SPU2 audio as 48 kHz WAV to PATH
   --load-state PATH     `run`: load a ps2emu savestate before running frames
+  --load-after N        `run`: play N frames first and load the state of --load-state into the
+                        same machine, as the app does. The run after it is the same as without
+  --play-from PATH      `run`: the savestate that --load-after plays, instead of from power-on
   --save-state PATH     `run`: save a ps2emu savestate after running frames
   --slice N             `run`: override processor slice length in EE cycles
   --cpu MODE            EE CPU backend: auto, jit (default), or interpreter
@@ -186,6 +189,8 @@ struct Options {
     dump_frame: Option<String>,
     dump_audio: Option<String>,
     load_state: Option<String>,
+    load_after: usize,
+    play_from: Option<String>,
     save_state: Option<String>,
     slice_cycles: Option<Cycle>,
     cpu_mode: CpuMode,
@@ -357,6 +362,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         dump_frame: None,
         dump_audio: None,
         load_state: None,
+        load_after: 0,
+        play_from: None,
         save_state: None,
         slice_cycles: None,
         cpu_mode: CpuMode::Jit,
@@ -458,6 +465,13 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             "--load-state" => {
                 opts.load_state = Some(next_arg(rest, &mut i, "--load-state")?.to_owned());
+            }
+            "--load-after" => {
+                let raw = next_arg(rest, &mut i, "--load-after")?;
+                opts.load_after = raw.parse().map_err(|_| format!("--load-after {raw}?"))?;
+            }
+            "--play-from" => {
+                opts.play_from = Some(next_arg(rest, &mut i, "--play-from")?.to_owned());
             }
             "--save-state" => {
                 opts.save_state = Some(next_arg(rest, &mut i, "--save-state")?.to_owned());
@@ -580,6 +594,12 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     }
     if opts.diag_last == 0 && opts.dump_frame.as_ref().is_some_and(|path| path.contains("{f}")) {
         return Err("--dump-frame with {f} needs --diag-last".into());
+    }
+    if opts.load_after > 0 && opts.load_state.is_none() {
+        return Err("--load-after needs --load-state".into());
+    }
+    if opts.play_from.is_some() && opts.load_after == 0 {
+        return Err("--play-from needs --load-after".into());
     }
     Ok(opts)
 }
@@ -1404,9 +1424,11 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
         "run" => {
             let is_irx = opts.is_irx_mode();
             for _ in 0..opts.times {
-                let (mut machine, exit_pc) = if let Some(state_path) = opts.load_state.as_deref() {
-                    let state_bytes =
-                        std::fs::read(state_path).map_err(|e| format!("{state_path}: {e}"))?;
+                let read = |path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"));
+                let first =
+                    if opts.load_after > 0 { &opts.play_from } else { &opts.load_state }.as_deref();
+                let (mut machine, mut exit_pc) = if let Some(state_path) = first {
+                    let state_bytes = read(state_path)?;
                     let mut m = Machine::with_settings(settings);
                     m.set_headless(opts.headless);
                     m.set_cpu_mode(opts.cpu_mode);
@@ -1437,11 +1459,11 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     machine.slice_cycles = slice;
                     machine.refresh_deadline();
                 }
-                if opts.memcard && opts.load_state.is_none() {
+                if opts.memcard && first.is_none() {
                     machine.sio2.memcards[0] = MemcardState::standard_8mb();
                     machine.sio2.memcard_data[0] = Superblock::format_8mb_image();
                 }
-                if !opts.presses.is_empty() && opts.load_state.is_none() {
+                if !opts.presses.is_empty() && first.is_none() {
                     machine.sio2.pads[0] = Pad::dualshock2();
                 }
                 if opts.use_vulkan {
@@ -1449,6 +1471,20 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     machine.gs.set_backend(Some(Box::new(vk)));
                 }
                 let mut kputchar_sink = opts.kputchar.then(Vec::new);
+                machine.set_gfx_mode(opts.gfx);
+                if let Some(path) = opts.load_state.as_deref().filter(|_| opts.load_after > 0) {
+                    let state = read(path)?;
+                    let played = machine.run_headless_with_options(RunOptions {
+                        max_frames: opts.load_after,
+                        ..RunOptions::default()
+                    });
+                    if played.frames < opts.load_after {
+                        return Err(format!("it stopped after {} frames of play", played.frames));
+                    }
+                    machine.load_all(&state)?;
+                    // As in a run that loads it at the start.
+                    exit_pc = None;
+                }
                 let run_opts = RunOptions {
                     max_frames: frames,
                     max_cycles: opts.max_cycles,
@@ -1457,7 +1493,6 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     kputchar_sink: kputchar_sink.as_mut(),
                     iop_tty_ring: (opts.bios || is_irx).then_some(IopTtyRing::BIOS_DEFAULT),
                 };
-                machine.set_gfx_mode(opts.gfx);
                 let start = Instant::now();
                 let before = cpu_seconds(start);
                 let summary = if opts.trace_syscalls || opts.trace_sif {
@@ -2023,6 +2058,8 @@ mod tests {
             dump_frame: None,
             dump_audio: None,
             load_state: None,
+            load_after: 0,
+            play_from: None,
             save_state: None,
             slice_cycles: None,
             cpu_mode: CpuMode::Jit,
@@ -2066,6 +2103,42 @@ mod tests {
         assert_ne!(stored, 0);
         run(&["--frames", "2", "--until-word", &format!("200000:{stored:x}")]).expect("is there");
         assert!(run(&["--frames", "2", "--until-word", &format!("200000:{:x}", !stored)]).is_err());
+    }
+
+    /// A state of one program is loaded while another one runs at the same addresses.
+    #[test]
+    #[cfg(not(feature = "firmware"))]
+    fn a_state_loaded_after_play_goes_on_as_one_loaded_at_the_start() {
+        // lui $8, 0x20; then for ever: addiu $9, $9, STEP; sw $9, 0($8); beq $0, $0, -3; nop
+        let counts_by = |step: u32| {
+            let words = [0x3C08_0020, 0x2529_0000 | step, 0xAD09_0000, 0x1000_FFFD, 0];
+            make_elf(0x0010_0000, &words.map(u32::to_le_bytes).concat())
+        };
+        let (ours, other) = (counts_by(1), counts_by(3));
+        let dir = std::env::temp_dir();
+        let path = |name: &str| {
+            let file = dir.join(format!("ps2emu-load-after-{}-{name}", std::process::id()));
+            file.to_str().expect("a temporary path is text").to_owned()
+        };
+        let run = |elf: &[u8], more: &[&str]| {
+            let args = ["run", "a.elf", "--headless", "--frames", "2"];
+            let args: Vec<_> = args.iter().chain(more).map(|arg| (*arg).to_owned()).collect();
+            dispatch(&parse_args(&args)?, elf, None)
+        };
+        let (state, ram) = (path("state"), path("ram"));
+        let dump = |elf: &[u8], more: &[&str]| {
+            run(elf, &[more, &["--dump-ram", &ram]].concat()).expect("runs");
+            std::fs::read(&ram).expect("RAM is written")
+        };
+        run(&ours, &["--save-state", &state]).expect("saves");
+        let at_start = dump(&ours, &["--load-state", &state]);
+        assert!(dump(&other, &[]) != at_start, "the programs differ");
+        assert!(dump(&other, &["--load-state", &state, "--load-after", "2"]) == at_start);
+        assert!(run(&ours, &["--load-after", "2"]).is_err());
+        assert!(run(&ours, &["--load-state", &state, "--play-from", &state]).is_err());
+        for file in [&state, &ram] {
+            std::fs::remove_file(file).expect("it is ours");
+        }
     }
 
     #[test]

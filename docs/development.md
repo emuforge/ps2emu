@@ -71,6 +71,10 @@ ps2emu-dev info GAME.elf
 - `--dump-frame PATH` writes a picture: `.ppm` keeps every pixel, for comparing two builds, and `.jpg`
   is smaller, for looking at. Use the same options for both builds: deinterlacing depends on the
   picture that was read out before, so reading the same field again gives another one.
+- `run --load-state STATE --load-after N` plays N frames first and then loads the state into the same
+  machine, as the app does. The JSON line at the end has to be the same as without `--load-after`,
+  apart from `us`. `--play-from STATE` plays another savestate before that, so that code of another
+  scene is compiled when the state comes.
 - `verify`, `core` and `reload` draw in software from power-on, and refuse options such as `--gpu` and
   `--load-state`.
 - `verify` writes 32 bytes per frame (four little-endian 64-bit hashes: memory, picture, sound,
