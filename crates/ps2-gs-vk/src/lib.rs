@@ -35,7 +35,7 @@ use ps2_gs::backend::{
 use ps2_gs::crtc::DisplayCircuit;
 use ps2_gs::regs::{PrimType, TestConfig, Tex0Config, Vertex};
 use ps2_gs::texture::{ClampConfig, ClutCache};
-use ps2_gs::vram::{Psm, VRAM_LEN};
+use ps2_gs::vram::{Psm, VRAM_LEN, rect_page_mask};
 
 #[cfg(unix)]
 pub use crate::share::{SharedBufferExport, SharedFrame, SharedPresent};
@@ -1702,49 +1702,44 @@ impl GsBackend for VulkanGsBackend {
         &mut self,
         vram: &mut [u8],
         sbp: u32,
-        _sbw: u32,
-        _spsm: Psm,
-        _sx: u32,
-        _sy: u32,
-        _w: u32,
-        _h: u32,
+        sbw: u32,
+        spsm: Psm,
+        sx: u32,
+        sy: u32,
+        w: u32,
+        h: u32,
     ) {
         if vram.len() < VRAM_LEN {
             return;
         }
-        let s_page = sbp / 32;
-        let has_matching = self.rt_meta.iter().any(|(&rk, rt)| {
-            if !rt.dirty_in_vram {
-                return false;
-            }
-            let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
-            let span = Self::rt_page_span(rk.fbw_blocks, rt.psm, eff_h);
-            s_page >= rk.fbp_pages && s_page < rk.fbp_pages.saturating_add(span)
-        });
+        let read = rect_page_mask(sbp, sbw, spsm, sx, sy, w, h);
+        // Color and Z that only a target holds go to the GPU's VRAM first.
+        self.sync_dirty_targets(&read);
+        let newer = self.gpu_overwritten_vram_pages;
+        let mut pages = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| read[i] & newer[i]);
         // `vram` is up to date then, and the draws in the batch need not be done first.
-        if !has_matching {
+        if pages == [0; 8] {
             return;
+        }
+        // Nothing was drawn since the last readback: this one goes on with the same picture,
+        // so what is left of it comes at once.
+        if self.batch.is_empty() {
+            pages = newer;
         }
         // A picture still on its way has a channel of its own, and stays.
         let batch = self.take_batch();
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.cmd_tx.send(GsCmd::LocalToHostReadback { batch, sbp, reply: tx }).is_ok()
-            && let Ok(Some(fresh_vram)) = rx.recv()
-        {
-            vram[..VRAM_LEN].copy_from_slice(&fresh_vram[..VRAM_LEN]);
-            self.cpu_vram_shadow[..VRAM_LEN].copy_from_slice(&fresh_vram[..VRAM_LEN]);
-            self.gpu_overwritten_vram_pages = [0; 8];
-            for (&rk, rt) in &mut self.rt_meta {
-                if !rt.dirty_in_vram {
-                    continue;
-                }
-                let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
-                let span = Self::rt_page_span(rk.fbw_blocks, rt.psm, eff_h);
-                if s_page >= rk.fbp_pages && s_page < rk.fbp_pages.saturating_add(span) {
-                    rt.dirty_in_vram = false;
-                }
-            }
-            self.rebuild_dirty_rt_pages();
+        if self.cmd_tx.send(GsCmd::ReadPages { batch, pages, reply: tx }).is_err() {
+            return;
+        }
+        let Ok(Ok(fresh)) = rx.recv() else {
+            return;
+        };
+        let covered = (0..512usize).filter(|p| pages[p >> 6] >> (p & 63) & 1 != 0);
+        for (page, bytes) in covered.zip(fresh.as_chunks::<8192>().0) {
+            vram[page * 8192..][..8192].copy_from_slice(bytes);
+            self.cpu_vram_shadow[page * 8192..][..8192].copy_from_slice(bytes);
+            self.gpu_overwritten_vram_pages[page >> 6] &= !(1 << (page & 63));
         }
     }
 
@@ -2818,8 +2813,48 @@ mod tests {
             (waits, gs.vram[page as usize * 8192..][..4].to_vec())
         };
         assert_eq!(read(&mut gs, page as u64), (false, 0x1234_5678u32.to_le_bytes().to_vec()));
-        // The target itself is drawn first.
+        // The target itself is drawn first, its color and its Z.
         assert!(read(&mut gs, 0).0);
+        draw_flat_sprites(&mut gs, Psm::Ct32, Psm::Z24, &[([0, 0, 64, 64], 0, 2)]);
+        assert!(read(&mut gs, 140).0);
+    }
+
+    /// Reads all pixels of 32 bits in the 640x64 at the top of a buffer.
+    fn read_top(gs: &mut Gs, block: u64, psm: Psm, lines: std::ops::Range<u64>) -> Vec<u32> {
+        gs.write_reg(reg::BITBLTBUF, block | 10 << 16 | (psm as u64) << 24, 0);
+        gs.write_reg(reg::TRXPOS, lines.start << 16, 0);
+        gs.write_reg(reg::TRXREG, 640 | (lines.end - lines.start) << 32, 0);
+        gs.write_reg(reg::TRXDIR, 1, 0);
+        lines
+            .flat_map(|y| (0..640).map(move |x| (x, y as u32)))
+            .map(|(x, y)| ps2_gs::vram::read_pixel_raw(&gs.vram, block as u32, 10, psm, x, y))
+            .collect()
+    }
+
+    #[test]
+    fn a_readback_of_color_or_z_gives_what_was_drawn() {
+        let Some((mut software, mut vulkan)) = software_and_vulkan() else {
+            return;
+        };
+        let mut read = [&mut software, &mut vulkan].map(|gs| {
+            let mut all = Vec::new();
+            for round in 0..3u32 {
+                gs.write_reg(reg::RGBAQ, 0x8018_4080 + u64::from(round), 0);
+                let z = 0x12_3400 * (round + 1);
+                let sprites = [([0, 0, 640, 448], 0, 5 + round), ([24, 8, 200, 50], 0, z)];
+                draw_flat_sprites(gs, Psm::Ct32, Psm::Z32, &sprites);
+                all.push(read_top(gs, 140 * 32, Psm::Z32, 0..8));
+                // Parts of the buffer that the first readback did not ask for.
+                all.push(read_top(gs, 140 * 32, Psm::Z32, 32..64));
+                all.push(read_top(gs, 140 * 32, Psm::Z32, 400..440));
+                all.push(read_top(gs, 0, Psm::Ct32, 0..64));
+            }
+            all
+        });
+        let (vulkan, software) = (read[1].split_off(0), read[0].split_off(0));
+        for (i, (vulkan, software)) in vulkan.iter().zip(&software).enumerate() {
+            assert!(vulkan == software, "readback {i} differs");
+        }
     }
 
     #[cfg(unix)]
