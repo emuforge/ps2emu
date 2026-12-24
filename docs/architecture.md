@@ -89,6 +89,9 @@ catches up, so no clock can drift. Time is counted in EE cycles everywhere, on t
   and the value goes here with the test that set it. The defaults, in EE cycles, are 4,096 for VU0, 8,192 for the
   I/O processor, and 256 for VU1 while it runs with the DMAC (`GfxMode::Lockstep` and the interpreters). With 4,096
   for VU1, Soulcalibur II took 99 % of a field to draw a picture instead of 65 %, and made one every two fields.
+- **Known gaps of the graphics thread:** interrupts of the GS arrive late while DMA ends early, and the two offset each
+  other. A `DIRECT` right after an `MSCAL` or `MPG` can go before an earlier `XGKICK`. Details are in
+  [The graphics thread](#the-graphics-thread).
 
 ### Who can hold up whom
 
@@ -140,6 +143,7 @@ stays with the EE. The two sides share no memory.
   PATH3 gets data and before a `DIRECT`, so that an earlier `XGKICK` goes first. What VIF1 writes to VU1's memory
   can reach a running program up to 256 cycles early. In the four scenes compared, VU1 sent the GIF the same data
   with 4 cycles as with 256.
+- **Known gap:** a `DIRECT` within the same 32 cycles after an `MSCAL` or `MPG` can still go before an earlier `XGKICK`.
 - **Checks.** `GfxMode::Inline` does the same on one thread and has to give the same state. `GfxMode::Lockstep`
   runs these parts with the DMAC, as the interpreter always does.
 
