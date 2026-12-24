@@ -85,8 +85,8 @@ mod a64;
 #[cfg(all(target_arch = "aarch64", any(unix, windows)))]
 mod jit_a64;
 
-#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
-mod code_parts;
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+mod code_parts_tests;
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 mod last_store;
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]

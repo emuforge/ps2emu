@@ -12,6 +12,7 @@ use core::mem::offset_of;
 use std::collections::HashMap;
 
 use forge_jit_memory::CodeMemory;
+use ps2_code_parts::{CodeParts, Dropped};
 use ps2_ee::Ee;
 use ps2_ee::cache::Caches;
 use ps2_ee::cop0::{AccessKind, Cop0, Cop0Timer, Privilege, Translation, reg as cop0_reg, status};
@@ -27,7 +28,6 @@ use crate::JitStats;
 use crate::a64::{
     Asm, Cond, Label, Reg, Shift, VReg, VecSize, encode_b_rel26, encode_logical_imm32,
 };
-use crate::code_parts::{CodeParts, Dropped};
 use crate::last_store::LastStore;
 use crate::scratchpad::{self, IoOrScratchpad};
 

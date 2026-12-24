@@ -22,6 +22,7 @@ ps2-ee.workspace = true
 
 [target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))'.dependencies]
 forge-jit-memory.workspace = true
+ps2-code-parts.workspace = true
 
 [dev-dependencies]
 ps2-vu.workspace = true

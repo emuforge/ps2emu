@@ -1945,6 +1945,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps2-code-parts"
+version = "0.1.0"
+dependencies = [
+ "forge-jit-memory",
+]
+
+[[package]]
 name = "ps2-core"
 version = "0.1.0"
 dependencies = [
@@ -1983,6 +1990,7 @@ name = "ps2-ee-jit"
 version = "0.1.0"
 dependencies = [
  "forge-jit-memory",
+ "ps2-code-parts",
  "ps2-ee",
  "ps2-types",
  "ps2-vu",
@@ -2092,6 +2100,7 @@ name = "ps2-vu-jit"
 version = "0.1.0"
 dependencies = [
  "forge-jit-memory",
+ "ps2-code-parts",
  "ps2-types",
  "ps2-vu",
 ]

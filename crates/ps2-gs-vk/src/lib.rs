@@ -385,15 +385,20 @@ impl VulkanGsBackend {
         }
     }
 
-    /// Drains any in-flight async pipelined or shared display reply from the GS worker.
-    /// Returns `true` when an unpresented Unix shared frame was discarded so callers
-    /// can reset the shared ring's binary semaphores cleanly.
-    fn drain_pending_async(&mut self) -> bool {
+    /// Drains a pipelined picture and leaves a shared one, which the host still has to show.
+    fn drain_pipelined(&mut self) {
         if let Some(rx) = self.pending_pipelined.take()
             && let Ok(Some((_, _, buf))) = rx.recv()
         {
             self.spare_rgba_buf = buf;
         }
+    }
+
+    /// Drains any in-flight async pipelined or shared display reply from the GS worker.
+    /// Returns `true` when an unpresented Unix shared frame was discarded so callers
+    /// can reset the shared ring's binary semaphores cleanly.
+    fn drain_pending_async(&mut self) -> bool {
+        self.drain_pipelined();
         #[cfg(unix)]
         {
             if let Some(rx) = self.pending_shared.take()
@@ -780,13 +785,7 @@ impl VulkanGsBackend {
         pipelined: bool,
     ) -> Option<(u32, u32)> {
         if !pipelined {
-            let reset_shared = self.drain_pending_async();
-            #[cfg(unix)]
-            if reset_shared {
-                self.disable_sharing();
-            }
-            #[cfg(not(unix))]
-            let _ = reset_shared;
+            self.drain_pipelined();
             let batch = self.take_batch();
             let out_buf = std::mem::take(out_rgba);
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -1722,7 +1721,8 @@ impl GsBackend for VulkanGsBackend {
             let span = Self::rt_page_span(rk.fbw_blocks, rt.psm, eff_h);
             s_page >= rk.fbp_pages && s_page < rk.fbp_pages.saturating_add(span)
         });
-        if !has_matching && self.batch.is_empty() && !self.has_dirty_vram_pages {
+        // `vram` is up to date then, and the draws in the batch need not be done first.
+        if !has_matching {
             return;
         }
         // A picture still on its way has a channel of its own, and stays.
@@ -1759,7 +1759,7 @@ impl GsBackend for VulkanGsBackend {
     }
 
     fn on_load_state(&mut self, vram: &[u8], _clut: &ClutCache) {
-        let reset_shared = self.drain_pending_async();
+        self.drain_pipelined();
         self.batch.clear_for_recycle();
         self.clut_hashes.clear();
         self.last_clut_gen = 0;
@@ -1778,19 +1778,9 @@ impl GsBackend for VulkanGsBackend {
         self.queued_rt_pages = [0; 8];
         self.gpu_overwritten_vram_pages = [0; 8];
         let (tx, rx) = mpsc::sync_channel(1);
-        if self
-            .cmd_tx
-            .send(GsCmd::LoadState {
-                #[cfg(unix)]
-                reset_shared,
-                reply: tx,
-            })
-            .is_ok()
-        {
+        if self.cmd_tx.send(GsCmd::LoadState { reply: tx }).is_ok() {
             let _ = rx.recv();
         }
-        #[cfg(not(unix))]
-        let _ = reset_shared;
         if vram.len() >= VRAM_LEN {
             self.cpu_vram_shadow[..VRAM_LEN].copy_from_slice(&vram[..VRAM_LEN]);
         }
@@ -2790,34 +2780,81 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_shared_picture_survives_a_readback_of_vram() {
+    fn a_readback_of_memory_without_a_target_does_not_wait_for_the_gpu() {
         let Some((_, mut gs)) = software_and_vulkan() else {
             return;
         };
-        fn vk(gs: &mut Gs) -> &mut VulkanGsBackend {
-            gs.backend_mut().unwrap().as_any_mut().downcast_mut().unwrap()
+        let page = 300;
+        for word in gs.vram[page * 8192..][..8192].as_chunks_mut::<4>().0 {
+            *word = 0x1234_5678u32.to_le_bytes();
         }
-        if !vk(&mut gs).supports_sharing() {
-            return;
-        }
-        let mut shown = 0;
-        // One field to start, and one for each of the four buffers.
-        for field in 0..5u64 {
-            gs.write_reg(reg::RGBAQ, 0x8000_0000 + field, 0);
-            draw_flat_sprites(&mut gs, Psm::Ct32, Psm::Z24, &[([0, 0, 64, 64], 0, 1)]);
-            let (circuit, interlaced, odd) = gs.prepare_display_backend();
-            let picture = vk(&mut gs).render_display_shared(circuit, interlaced, odd).unwrap();
-            shown += u32::from(picture.is_some());
-            // The game reads what it drew.
-            draw_flat_sprites(&mut gs, Psm::Ct32, Psm::Z24, &[([0, 0, 8, 8], 0, 1)]);
-            gs.write_reg(reg::BITBLTBUF, 10 << 16, 0);
+        draw_flat_sprites(&mut gs, Psm::Ct32, Psm::Z24, &[([0, 0, 64, 64], 0, 1)]);
+        let read = |gs: &mut Gs, page: u64| {
+            gs.write_reg(reg::BITBLTBUF, (page * 32) | 10 << 16, 0);
             gs.write_reg(reg::TRXPOS, 0, 0);
             gs.write_reg(reg::TRXREG, 8 | (8 << 32), 0);
             gs.write_reg(reg::TRXDIR, 1, 0);
+            let waits = {
+                let vk: &mut VulkanGsBackend =
+                    gs.backend_mut().unwrap().as_any_mut().downcast_mut().unwrap();
+                vk.batch.is_empty()
+            };
+            (waits, gs.vram[page as usize * 8192..][..4].to_vec())
+        };
+        assert_eq!(read(&mut gs, page as u64), (false, 0x1234_5678u32.to_le_bytes().to_vec()));
+        // The target itself is drawn first.
+        assert!(read(&mut gs, 0).0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_picture_survives_all_but_a_change_of_size() {
+        fn vk(gs: &mut Gs) -> &mut VulkanGsBackend {
+            gs.backend_mut().unwrap().as_any_mut().downcast_mut().unwrap()
         }
-        assert_eq!(shown, 4);
+        // What happens between two fields, and in how many the host gets a picture.
+        type Event = (&'static str, fn(&mut Gs));
+        let between: [Event; 4] = [
+            ("a readback of VRAM", |gs| {
+                draw_flat_sprites(gs, Psm::Ct32, Psm::Z24, &[([0, 0, 8, 8], 0, 1)]);
+                gs.write_reg(reg::BITBLTBUF, 10 << 16, 0);
+                gs.write_reg(reg::TRXPOS, 0, 0);
+                gs.write_reg(reg::TRXREG, 8 | (8 << 32), 0);
+                gs.write_reg(reg::TRXDIR, 1, 0);
+            }),
+            ("a screenshot", |gs| {
+                let (w, h) = gs.readout_display_frame_scaled(&mut Vec::new());
+                assert!(w > 0 && h > 0);
+            }),
+            ("a loaded state", |gs| {
+                let (vram, clut) = (gs.vram.clone(), gs.clut.clone());
+                vk(gs).on_load_state(&vram, &clut);
+            }),
+            ("a saved state", |gs| {
+                let vram = gs.vram.clone();
+                assert!(vk(gs).snapshot_vram(&vram).is_some());
+            }),
+        ];
+        for (what, happens) in between {
+            let Some((_, mut gs)) = software_and_vulkan() else {
+                return;
+            };
+            if !vk(&mut gs).supports_sharing() {
+                return;
+            }
+            let mut shown = 0;
+            // One field to start, and one for each of the four buffers.
+            for field in 0..5u64 {
+                gs.write_reg(reg::RGBAQ, 0x8000_0000 + field, 0);
+                draw_flat_sprites(&mut gs, Psm::Ct32, Psm::Z24, &[([0, 0, 64, 64], 0, 1)]);
+                let (circuit, interlaced, odd) = gs.prepare_display_backend();
+                let picture = vk(&mut gs).render_display_shared(circuit, interlaced, odd).unwrap();
+                shown += u32::from(picture.is_some());
+                happens(&mut gs);
+            }
+            assert_eq!(shown, 4, "{what}");
+        }
     }
 
     #[cfg(unix)]
