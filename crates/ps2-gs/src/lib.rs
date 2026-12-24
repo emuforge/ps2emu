@@ -849,17 +849,20 @@ impl Gs {
     fn add_strip(&mut self, layout: VertexLayout, vertices: &[u8], q: u32) -> bool {
         use VertexTexture::{None, Stq, Uv};
         match (layout.qwords, layout.texture, layout.fog) {
-            (3, Stq, true) => self.add_strip_of::<48>(layout, vertices, q),
-            (3, Stq, false) => self.add_strip_of::<48>(layout, vertices, q),
-            (3, Uv, _) => self.add_strip_of::<48>(layout, vertices, q),
-            (5, Stq, _) => self.add_strip_of::<80>(layout, vertices, q),
-            (2, None, _) => self.add_strip_of::<32>(layout, vertices, q),
+            (3, Stq, true) => self.add_strip_of::<48, 1, true>(layout, vertices, q),
+            (3, Stq, false) => self.add_strip_of::<48, 1, false>(layout, vertices, q),
+            (3, Uv, true) => self.add_strip_of::<48, 2, true>(layout, vertices, q),
+            (3, Uv, false) => self.add_strip_of::<48, 2, false>(layout, vertices, q),
+            (5, Stq, true) => self.add_strip_of::<80, 1, true>(layout, vertices, q),
+            (5, Stq, false) => self.add_strip_of::<80, 1, false>(layout, vertices, q),
+            (2, None, true) => self.add_strip_of::<32, 0, true>(layout, vertices, q),
+            (2, None, false) => self.add_strip_of::<32, 0, false>(layout, vertices, q),
             _ => false,
         }
     }
 
     #[inline(always)]
-    fn add_strip_of<const BYTES: usize>(
+    fn add_strip_of<const BYTES: usize, const TEX: u8, const FOG: bool>(
         &mut self,
         layout: VertexLayout,
         vertices: &[u8],
@@ -874,9 +877,12 @@ impl Gs {
         let old_len = lane.vertices.len();
 
         // What the vertices do not bring comes from the registers.
-        let fog = u32::from(self.fog) << 24;
-        let uv = (self.uv & 0x3FFF) as u32 | (((self.uv >> 16) & 0x3FFF) as u32) << 16;
-        let (s, t) = (self.st as u32, (self.st >> 32) as u32);
+        let reg_fog = u32::from(self.fog) << 24;
+        let reg_uv = (self.uv & 0x3FFF) as u32 | (((self.uv >> 16) & 0x3FFF) as u32) << 16;
+        let (reg_s, reg_t) = (self.st as u32, (self.st >> 32) as u32);
+        let xyz_idx = BYTES / 16 - 1;
+        let rgba_idx = layout.rgba_at;
+        let tex_idx = layout.texture_at;
 
         let mut queue_at = [0u32; 2];
         let mut common = Common::new(lane.alphas);
@@ -891,26 +897,39 @@ impl Gs {
         let mut skipped = 0usize;
         for (vertex, out) in vertices.iter().zip(out) {
             let qwords = vertex.as_chunks::<16>().0;
-            let read = |at: usize| {
-                let q = u128::from_le_bytes(qwords[at]);
-                [q as u32, (q >> 32) as u32, (q >> 64) as u32, (q >> 96) as u32]
+            let read_u32 = |qw: &[u8; 16], lane: usize| {
+                let b = lane * 4;
+                u32::from_le_bytes([qw[b], qw[b + 1], qw[b + 2], qw[b + 3]])
             };
-            let [x, y, z, w] = read(layout.qwords - 1);
+            let xyz_qw = &qwords[xyz_idx];
+            let x = read_u32(xyz_qw, 0);
+            let y = read_u32(xyz_qw, 1);
+            let z_raw = read_u32(xyz_qw, 2);
+            let w = read_u32(xyz_qw, 3);
             let (z, fog) =
-                if layout.fog { ((z >> 4) & 0xFF_FFFF, (w << 20) & 0xFF00_0000) } else { (z, fog) };
-            let [r, g, b, a] = read(layout.rgba_at);
-            let a = a & 0xFF;
+                if FOG { ((z_raw >> 4) & 0xFF_FFFF, (w << 20) & 0xFF00_0000) } else { (z_raw, reg_fog) };
+            let rgba_qw = &qwords[rgba_idx];
+            let r = read_u32(rgba_qw, 0);
+            let g = read_u32(rgba_qw, 1);
+            let b = read_u32(rgba_qw, 2);
+            let a = read_u32(rgba_qw, 3) & 0xFF;
             let rgba = (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16) | (a << 24);
-            let (s, t, q, uv) = match layout.texture {
-                VertexTexture::Stq => {
-                    let [s, t, q, _] = read(layout.texture_at);
-                    (s & 0xFFFF_FF00, t & 0xFFFF_FF00, q, uv)
+            let (tex0, t, vq) = match TEX {
+                1 => {
+                    let tqw = &qwords[tex_idx];
+                    let s = read_u32(tqw, 0) & 0xFFFF_FF00;
+                    let t = read_u32(tqw, 1) & 0xFFFF_FF00;
+                    let vq = read_u32(tqw, 2);
+                    (if format.use_uv { reg_uv } else { s }, t, vq)
                 }
-                VertexTexture::Uv => {
-                    let [u, v, ..] = read(layout.texture_at);
-                    (s, t, q, (u & 0x3FFF) | ((v & 0x3FFF) << 16))
+                2 => {
+                    let tqw = &qwords[tex_idx];
+                    let u = read_u32(tqw, 0);
+                    let v = read_u32(tqw, 1);
+                    let uv = (u & 0x3FFF) | ((v & 0x3FFF) << 16);
+                    (if format.use_uv { uv } else { reg_s }, reg_t, q)
                 }
-                VertexTexture::None => (s, t, q, uv),
+                _ => (if format.use_uv { reg_uv } else { reg_s }, reg_t, q),
             };
             let (sx, sy) = ((x & 0xFFFF) as i32 - offset_x, (y & 0xFFFF) as i32 - offset_y);
             common.add(sx, sy, a);
@@ -920,9 +939,9 @@ impl Gs {
                 sy as u32,
                 z,
                 rgba,
-                if format.use_uv { uv } else { s },
+                tex0,
                 t,
-                q,
+                vq,
                 format.word,
             ];
         }
@@ -934,8 +953,8 @@ impl Gs {
         // The first vertices only draw with those in the queue.
         let count = vertices.len();
         let draws = |i: usize| {
-            let w = vertices[i].as_chunks::<16>().0[layout.qwords - 1];
-            u16::from_le_bytes([w[12], w[13]]) & 0x8000 == 0
+            let v = &vertices[i];
+            (u16::from_le_bytes([v[BYTES - 4], v[BYTES - 3]]) & 0x8000) == 0
         };
         let new = |i: usize| first + i as u32;
         let ends = [
@@ -947,14 +966,41 @@ impl Gs {
             },
         ];
         let idle = (0..2 - queued).filter(|&i| !draws(i)).count();
-        if common.far < MAX_PRIM_SPAN_12_4 as u32 && skipped == idle {
-            for triangle in ends.into_iter().flatten() {
-                lane.indices.extend_from_slice(&triangle);
-            }
-            let triangles = lane.indices.grow(3 * (count - 2));
-            for (i, out) in triangles.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let at = first + i as u32;
-                *out = [at, at + 1, at + 2];
+        if common.far < MAX_PRIM_SPAN_12_4 as u32 {
+            if skipped == idle {
+                for triangle in ends.into_iter().flatten() {
+                    lane.indices.extend_from_slice(&triangle);
+                }
+                let triangles = lane.indices.grow(3 * (count - 2));
+                for (i, out) in triangles.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let at = first + i as u32;
+                    *out = [at, at + 1, at + 2];
+                }
+            } else {
+                // All vertices are inside the GS guard band, so every non-ADC triangle
+                // is drawable without per-triangle span re-checks.
+                let base_idx = lane.indices.len();
+                let max_tris = (count - 2) + queued;
+                let out_buf = lane.indices.grow(3 * max_tris);
+                let mut written = 0usize;
+                for (i, triangle) in ends.into_iter().enumerate() {
+                    if let Some(tri) = triangle
+                        && draws(i)
+                    {
+                        out_buf[written..written + 3].copy_from_slice(&tri);
+                        written += 3;
+                    }
+                }
+                for (i, v) in vertices.iter().enumerate().skip(2) {
+                    if (u16::from_le_bytes([v[BYTES - 4], v[BYTES - 3]]) & 0x8000) == 0 {
+                        let at = first + (i as u32) - 2;
+                        out_buf[written] = at;
+                        out_buf[written + 1] = at + 1;
+                        out_buf[written + 2] = at + 2;
+                        written += 3;
+                    }
+                }
+                lane.indices.truncate(base_idx + written);
             }
             lane.max_sy = lane.max_sy.max(common.max_y);
         } else {

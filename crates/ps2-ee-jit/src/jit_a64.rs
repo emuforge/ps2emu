@@ -7271,25 +7271,6 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         return 0;
     }
 
-    // QMTC2.I fast path when the preceding VU0 microprogram has already ended by `now`.
-    if raw_word >> 21 == (0x12 << 5) | 5 && (raw_word & 1) != 0 && bus.vu0_has_ended(now) {
-        let rd = Word(raw_word).rd();
-        if rd != 0
-            && let Some(regs) = bus.vu0_regs_mut()
-        {
-            regs.vf[rd] = rt_val;
-        }
-        ctx.sync_vu0_fast_ptrs(bus);
-        let after = bus.jit_signal_state();
-        if after.1 != before.1 && after.1 < ctx.limit {
-            ctx.limit = after.1;
-            if ctx.exact_limit != 0 && now.saturating_add(MAX_BLOCK_INSNS as u64) > ctx.limit {
-                return 2;
-            }
-        }
-        return 0;
-    }
-
     let (outcome, cur_now) = bus.exec_cop2_with_limit(raw_word, rt_val, now, ctx.limit);
     let adv = cur_now.saturating_sub(now);
     if adv > 0 {

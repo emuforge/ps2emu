@@ -873,18 +873,27 @@ impl VuJit {
         if self.unit == Unit::Vu1 {
             self.catch_up_inner::<true, _>(vu, to, None::<fn(&[u8]) -> usize>, StopMode::None);
         } else {
+            if self.run_vu0_fast(vu, to, true) {
+                if vu.at < to {
+                    if vu.fmac.is_active() {
+                        vu.fmac.advance_by(
+                            to - vu.at,
+                            &mut vu.mac_flags,
+                            &mut vu.clip_flags,
+                            &mut vu.status_flags,
+                        );
+                    }
+                    vu.at = to;
+                }
+                return;
+            }
             self.catch_up_inner::<false, _>(vu, to, None::<fn(&[u8]) -> usize>, StopMode::None);
         }
     }
 
     /// Advances VU0 up to `to`, stopping immediately when VU0 micro-mode and FDIV are idle.
     pub fn catch_up_until_cop2_ready(&mut self, vu: &mut Vu, to: Cycle) {
-        self.catch_up_inner::<false, _>(
-            vu,
-            to,
-            None::<fn(&[u8]) -> usize>,
-            StopMode::Cop2Ready { wait_fdiv: true },
-        );
+        self.catch_up_until_cop2_ready_ex(vu, to, true);
     }
 
     /// Runs VU0 to its program's end when that is one block and a waiting `QMTC2.I` to `vf`
@@ -918,7 +927,93 @@ impl VuJit {
         Some(end - 1)
     }
 
-    /// Zero-marshalling fast entry for clean single-block VU0 microprograms
+    /// Zero-marshalling fast path for compiled VU0 microprograms (single-block
+    /// or directly-chained multi-block) when `!fdiv.busy`, `!e_delay`, and
+    /// `!branch_pending` (also handling pending delayed MAC flags without hazards
+    /// or clips). Returns `true` when VU0 stopped with `!vu.running` and
+    /// satisfied `wait_fdiv`.
+    #[inline]
+    fn run_vu0_fast(&mut self, vu: &mut Vu, to: Cycle, wait_fdiv: bool) -> bool {
+        if to <= vu.at
+            || !vu.running
+            || vu.e_delay
+            || vu.branch_pending
+            || vu.fdiv.busy
+            || self.cached_code_gen != vu.code_gen.0
+            || self.programs.is_empty()
+            || vu.code.len() != self.unit.mem_len()
+            || vu.data.len() != self.unit.mem_len()
+        {
+            return false;
+        }
+        let any_haz = (vu.fmac.hazards[0].cycles_left
+            | vu.fmac.hazards[1].cycles_left
+            | vu.fmac.hazards[2].cycles_left
+            | vu.fmac.hazards[3].cycles_left
+            | vu.fmac.hazards[4].cycles_left
+            | vu.fmac.hazards[5].cycles_left)
+            != 0;
+        if any_haz {
+            return false;
+        }
+        let any_clip = vu.fmac.flags[0].update_clip
+            | vu.fmac.flags[1].update_clip
+            | vu.fmac.flags[2].update_clip
+            | vu.fmac.flags[3].update_clip;
+        if any_clip {
+            return false;
+        }
+        let tpc = vu.tpc & self.code_mask;
+        let slot = usize::from(tpc >> 3);
+        let prog = &self.programs[self.active_prog];
+        let ptr = prog.dispatch[slot];
+        if ptr == self.exit_uncompiled_trampoline || ptr == self.exit_interp_trampoline {
+            return false;
+        }
+        if vu.at.saturating_add(u64::from(prog.block_cycles[slot])) > to {
+            return false;
+        }
+        let any_flags = (vu.fmac.flags[0].cycles_left
+            | vu.fmac.flags[1].cycles_left
+            | vu.fmac.flags[2].cycles_left
+            | vu.fmac.flags[3].cycles_left)
+            != 0;
+        if any_flags {
+            let mut pending = [(0u8, 0u16); 4];
+            let mut n = 0usize;
+            for f in &mut vu.fmac.flags {
+                if f.cycles_left > 0 {
+                    if f.update_mac {
+                        pending[n] = (f.cycles_left, f.mac);
+                        n += 1;
+                    }
+                    *f = ps2_vu::pipeline::FlagWrite::default();
+                }
+            }
+            if n > 0 {
+                for i in 1..n {
+                    let cur = pending[i];
+                    let mut j = i;
+                    while j > 0 && pending[j - 1].0 < cur.0 {
+                        pending[j] = pending[j - 1];
+                        j -= 1;
+                    }
+                    pending[j] = cur;
+                }
+                let start_at = vu.at;
+                self.ctx.mac_p_at = [u64::MAX; 4];
+                self.ctx.mac_p_val = [0; 4];
+                for (i, &(rem, val)) in pending.iter().take(n).enumerate() {
+                    self.ctx.mac_p_at[i] = start_at.saturating_add(u64::from(rem));
+                    self.ctx.mac_p_val[i] = u32::from(val);
+                }
+            }
+        }
+        self.run_vu0_single_block_fast(vu, ptr, tpc, to);
+        !vu.running && (!wait_fdiv || !vu.fdiv.busy)
+    }
+
+    /// Zero-marshalling fast entry for clean compiled VU0 microprograms
     /// (`!fdiv.busy`, `!fmac.is_active()`, `!e_delay`, `!branch_pending`).
     #[inline]
     fn run_vu0_single_block_fast(&mut self, vu: &mut Vu, ptr: *const u8, tpc: u16, end: Cycle) {
@@ -944,7 +1039,7 @@ impl VuJit {
             ctx.exit_reason = EXIT_LIMIT;
             ctx.vif_itop = vu.signals.vif_itop;
             ctx.branch_pending = 0;
-            ctx.interlock_released = 0;
+            ctx.interlock_released = u8::from(vu.interlock_released);
         }
         self.stats.entries += 1;
         let ctx_ptr: *mut VuJitContext = &mut *self.ctx;
@@ -963,6 +1058,22 @@ impl VuJit {
         vu.clip_flags = self.ctx.clip_flags & 0x00FF_FFFF;
         vu.mac_flags = self.ctx.mac_flags as u16;
         vu.status_flags = self.ctx.status_flags as u16;
+        vu.interlock_released = self.ctx.interlock_released != 0;
+        if self.ctx.branch_pending != 0 {
+            vu.branch_pending = true;
+            vu.branch_target = (self.ctx.br_target as u16) & self.code_mask;
+        }
+        if self.ctx.fdiv_ready_at != u64::MAX {
+            if self.ctx.fdiv_ready_at <= end_at {
+                vu.q = self.ctx.pending_q;
+                vu.fdiv.busy = false;
+                vu.fdiv.cycles_left = 0;
+            } else {
+                vu.fdiv.busy = true;
+                vu.fdiv.pending_q = self.ctx.pending_q;
+                vu.fdiv.cycles_left = (self.ctx.fdiv_ready_at - end_at).min(255) as u8;
+            }
+        }
         if self.ctx.mac_p_at[0] != u64::MAX {
             let mut next_slot = 0usize;
             for k in (0..4).rev() {
@@ -1023,6 +1134,9 @@ impl VuJit {
 
     /// Advances VU0 up to `to`, stopping when VU0 micro-mode (and optionally FDIV) finishes.
     pub fn catch_up_until_cop2_ready_ex(&mut self, vu: &mut Vu, to: Cycle, wait_fdiv: bool) {
+        if self.run_vu0_fast(vu, to, wait_fdiv) {
+            return;
+        }
         self.catch_up_inner::<false, _>(
             vu,
             to,

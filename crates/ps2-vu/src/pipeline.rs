@@ -201,38 +201,73 @@ impl FmacPipe {
         }
         let taken = max_steps.min(u64::from(max_left)) as u8;
         if max_haz > 0 {
-            for entry in &mut self.hazards {
-                if entry.cycles_left > 0 {
-                    if entry.cycles_left <= taken {
-                        entry.cycles_left = 0;
-                        entry.reg = 0;
-                        entry.mask = 0;
-                    } else {
-                        entry.cycles_left -= taken;
+            if max_haz <= taken {
+                self.hazards = [FmacWrite::default(); FMAC_HAZARD_SLOTS];
+            } else {
+                for entry in &mut self.hazards {
+                    if entry.cycles_left > 0 {
+                        if entry.cycles_left <= taken {
+                            entry.cycles_left = 0;
+                            entry.reg = 0;
+                            entry.mask = 0;
+                        } else {
+                            entry.cycles_left -= taken;
+                        }
                     }
                 }
             }
         }
         if max_flag > 0 {
-            for step in 1..=taken {
-                for entry in &mut self.flags {
-                    if entry.cycles_left == step {
-                        if entry.update_mac {
-                            *mac_flags = entry.mac;
-                            update_status_from_mac(status_flags, entry.mac);
+            let any_clip = self.flags[0].update_clip
+                | self.flags[1].update_clip
+                | self.flags[2].update_clip
+                | self.flags[3].update_clip;
+            if max_flag <= taken && !any_clip {
+                let mut sticky: u16 = 0;
+                let mut last_cycle: u8 = 0;
+                let mut last_mac: u16 = 0;
+                let mut last_cur: u16 = 0;
+                for entry in &self.flags {
+                    if entry.cycles_left > 0 && entry.update_mac {
+                        let m = entry.mac;
+                        let cur = u16::from((m & 0x000F) != 0)
+                            | (u16::from((m & 0x00F0) != 0) << 1)
+                            | (u16::from((m & 0x0F00) != 0) << 2)
+                            | (u16::from((m & 0xF000) != 0) << 3);
+                        sticky |= cur << 6;
+                        if entry.cycles_left >= last_cycle {
+                            last_cycle = entry.cycles_left;
+                            last_mac = m;
+                            last_cur = cur;
                         }
-                        if entry.update_clip {
-                            *clip_flags =
-                                ((*clip_flags << 6) | u32::from(entry.clip_bits)) & 0xFF_FFFF;
-                        }
-                        *entry = FlagWrite::default();
                     }
                 }
-            }
-            if max_flag > taken {
-                for entry in &mut self.flags {
-                    if entry.cycles_left > taken {
-                        entry.cycles_left -= taken;
+                if last_cycle > 0 {
+                    *mac_flags = last_mac;
+                    *status_flags = (*status_flags & !0x000F) | last_cur | sticky;
+                }
+                self.flags = [FlagWrite::default(); FLAG_DELAY_SLOTS];
+            } else {
+                for step in 1..=taken {
+                    for entry in &mut self.flags {
+                        if entry.cycles_left == step {
+                            if entry.update_mac {
+                                *mac_flags = entry.mac;
+                                update_status_from_mac(status_flags, entry.mac);
+                            }
+                            if entry.update_clip {
+                                *clip_flags =
+                                    ((*clip_flags << 6) | u32::from(entry.clip_bits)) & 0xFF_FFFF;
+                            }
+                            *entry = FlagWrite::default();
+                        }
+                    }
+                }
+                if max_flag > taken {
+                    for entry in &mut self.flags {
+                        if entry.cycles_left > taken {
+                            entry.cycles_left -= taken;
+                        }
                     }
                 }
             }

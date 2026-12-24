@@ -3287,8 +3287,78 @@ impl EeBus for BusView<'_> {
                 if cur_now >= limit {
                     return (Cop2Outcome::Stalled, cur_now);
                 }
+                if !self.vus.vu0.fdiv.busy {
+                    if cur_now > self.vus.vu0.at {
+                        if self.vus.vu0.fmac.is_active() {
+                            let steps = (cur_now - self.vus.vu0.at).min(4);
+                            self.vus.vu0.fmac.advance_by(
+                                steps,
+                                &mut self.vus.vu0.mac_flags,
+                                &mut self.vus.vu0.clip_flags,
+                                &mut self.vus.vu0.status_flags,
+                            );
+                        }
+                        self.vus.vu0.at = cur_now;
+                    }
+                    if rs == 0x01 {
+                        let rd = ((word >> 11) & 0x1F) as usize;
+                        let value = if rd == 0 {
+                            [
+                                ps2_vu::float::POS_ZERO,
+                                ps2_vu::float::POS_ZERO,
+                                ps2_vu::float::POS_ZERO,
+                                ps2_vu::float::ONE,
+                            ]
+                        } else {
+                            self.vus.vu0.vf[rd]
+                        };
+                        return (
+                            Cop2Outcome::WriteGpr { rt: ((word >> 16) & 0x1F) as u8, value },
+                            cur_now,
+                        );
+                    }
+                    if (word >> 25) == 0x25 && func == 0x38 {
+                        let byte_addr = (((word >> 6) & 0x7FFF) as u16).wrapping_mul(8);
+                        self.vus.vu0.start_micro(byte_addr);
+                        self.signals_dirty = true;
+                        *self.vu0_micro_active = true;
+                        self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
+                        return (Cop2Outcome::Completed, cur_now);
+                    }
+                    if (rs & 0x10) != 0 && func >= 0x3C && op2 == 0x3B {
+                        return (Cop2Outcome::Completed, cur_now);
+                    }
+                }
                 let outcome = self.exec_cop2(word, rt_value, cur_now);
                 return (outcome, cur_now);
+            }
+            if rs == 0x05 && (word & 1) != 0 {
+                let rd = ((word >> 11) & 0x1F) as u8;
+                self.vus.vu0.signals.vif_itop = self.vifs.vif0.itop as u16;
+                self.vus.vu0.vu1_running = self.vus.vu1.running;
+                if let Some(jit) = self.vu0_jit.as_deref_mut()
+                    && let Some(at) = jit.run_to_end_with_release(&mut self.vus.vu0, rd, limit)
+                {
+                    *self.vu0_micro_active = false;
+                    let cur_now = at.max(now);
+                    if cur_now > self.vus.vu0.at {
+                        if self.vus.vu0.fmac.is_active() {
+                            let steps = (cur_now - self.vus.vu0.at).min(4);
+                            self.vus.vu0.fmac.advance_by(
+                                steps,
+                                &mut self.vus.vu0.mac_flags,
+                                &mut self.vus.vu0.clip_flags,
+                                &mut self.vus.vu0.status_flags,
+                            );
+                        }
+                        self.vus.vu0.at = cur_now;
+                    }
+                    self.vus.vu0.interlock_released = false;
+                    if rd != 0 {
+                        self.vus.vu0.vf[usize::from(rd)] = rt_value;
+                    }
+                    return (Cop2Outcome::Completed, cur_now);
+                }
             }
         }
         let mut cur_now = now;
