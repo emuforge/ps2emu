@@ -5611,7 +5611,7 @@ fn cop2_inline_unless(word: u32) -> Option<u8> {
                 0x38 => Some(VU0_RUNS | VU0_DIVIDES), // VCALLMS
                 0x10..=0x17 | 0x1D | 0x1F | 0x2B | 0x2F => Some(MOVES), // VMAX*, VMINI*
                 0x00..=0x2F => Some(fmac(func)),
-                0x3C..=0x3F => match func & 3 | (word >> 6 & 0x1F) as u8 * 4 {
+                0x3C..=0x3F => match (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2) {
                     // VITOF*, VFTOI*, VABS, VNOP, VMOVE, VMR32
                     0x10..=0x17 | 0x1D | 0x2F..=0x31 => Some(MOVES),
                     0x1F => Some(VU0_RUNS | VU0_FLAGS_DUE), // VCLIP
