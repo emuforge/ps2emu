@@ -323,6 +323,17 @@ impl Pipe {
         }
     }
 
+    /// Whether [`Self::feed_gif`] has something for PATH3. VU1 has to be at `cur` then, as an
+    /// `XGKICK` before it takes the GIF first.
+    fn path3_waits(&self, cur: Cycle) -> bool {
+        self.gif.fifo_len > 0
+            || self.gif_in.items.front().is_some_and(|it| {
+                it.at <= cur
+                    && (self.vif_in.taken >= it.after
+                        || self.gif.arbiter.active() == Some(GifPath::Path3))
+            })
+    }
+
     /// Gives PATH3 what has arrived by `cur`. Returns whether it took any.
     fn feed_gif(&mut self, cur: Cycle) -> bool {
         let mut any = false;
@@ -498,6 +509,9 @@ impl Pipe {
         let mut cur = self.at;
         let mut force = false;
         while cur < to {
+            if self.path3_waits(cur) {
+                self.vu_to(cur);
+            }
             let mut fed = self.feed_gif(cur);
             fed |= self.feed_vif(cur, force);
             force = false;
@@ -1497,6 +1511,37 @@ mod tests {
         gs.set_privileged_reg(ps2_gs::Privileged::Csr, 0);
         link.deliver(&mut gs);
         assert_eq!(gs.privileged_reg(ps2_gs::Privileged::Siglblid), 3);
+    }
+
+    /// VU1 runs behind VIF1, and has kicked before the data for PATH3 arrives.
+    #[test]
+    fn a_kick_goes_before_later_data_for_path3() {
+        let label = |n: u128| [1u128 | 1 << 15 | 1 << 60 | 0xE << 64, 0xFF << 32 | n | 0x62 << 64];
+        let bytes = |qws: [u128; 2]| qws.map(u128::to_le_bytes).concat();
+        let mut pipe = Pipe {
+            vif: ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1),
+            vu: ps2_vu::Vu::new(ps2_vu::Unit::Vu1),
+            ..Pipe::default()
+        };
+        pipe.vu.data[..32].copy_from_slice(&bytes(label(1)));
+        // XGKICK VI0 in the first instruction, and the E bit in the second.
+        for (i, (lower, upper)) in
+            [(0x8000_06FCu32, 0x2FFu32), (0x8000_033C, 0x4000_02FF), (0x8000_033C, 0x2FF)]
+                .into_iter()
+                .enumerate()
+        {
+            pipe.vu.code[i * 8..i * 8 + 4].copy_from_slice(&lower.to_le_bytes());
+            pipe.vu.code[i * 8 + 4..i * 8 + 8].copy_from_slice(&upper.to_le_bytes());
+        }
+        pipe.vu.start_micro(0);
+        let [mut vif, mut gif] = [Half::default(), Half::default()];
+        Link::push(&mut vif, &[0; 64 * 16], 0, 0);
+        Link::push(&mut gif, &bytes(label(2)), 150, 0);
+        pipe.vif_in.append(&mut vif);
+        pipe.gif_in.append(&mut gif);
+        pipe.run_to(1000);
+        let labels: Vec<_> = pipe.gs.events.iter().map(|&(reg, v)| (reg, v as u32)).collect();
+        assert_eq!(labels, [(0x62, 1), (0x62, 2)]);
     }
 
     #[test]
