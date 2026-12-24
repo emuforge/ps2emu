@@ -11,7 +11,7 @@
 use core::mem::offset_of;
 use std::collections::HashMap;
 
-use crate::bases::{self, Group};
+use crate::bases::{self, Group, Region};
 use forge_jit_memory::CodeMemory;
 use ps2_ee::Ee;
 use ps2_ee::cache::Caches;
@@ -987,8 +987,9 @@ pub struct EeJit {
     page_slots: Vec<Vec<u32>>,
     /// Direct `jmp rel32` caller sites keyed by target virtual PC for O(1) linking/unlinking.
     incoming_links: HashMap<u32, Vec<LinkSite>>,
-    /// Instructions of a block, as bits, whose [`Group`] was refused.
-    refused: HashMap<u32, u64>,
+    /// By block, the instructions at which a [`Group`] was refused, and where the address was.
+    /// None after a second time: each access has its own test then.
+    refused: HashMap<u32, Vec<(u8, Option<Region>)>>,
     ctx: Box<JitContext>,
     asm: Asm,
     cached_tlb_ctx: u64,
@@ -1722,12 +1723,20 @@ impl EeJit {
                 }
                 EXIT_REFUSED => {
                     let block = self.ctx.refused_pc;
-                    let at = ee.pc.wrapping_sub(block) >> 2;
-                    *self.refused.entry(block).or_default() |= 1 << (at & 63);
-                    // The block that goes on here begins with the same access.
-                    *self.refused.entry(ee.pc).or_default() |= 1;
+                    let at = (ee.pc.wrapping_sub(block) >> 2) as u8;
+                    let word = translate_fetch_ram(&ee.cop0, ee.pc)
+                        .and_then(|from| bus.fast_ram()?.get(from as usize..)?.first_chunk())
+                        .map(|&bytes| Word(u32::from_le_bytes(bytes)));
+                    let region = word.and_then(|w| {
+                        let address = (ee.gpr[w.rs()].lo as u32).wrapping_add_signed(w.simm());
+                        Region::of(address, ee.pc)
+                    });
+                    let seen = self.refused.entry(block).or_default();
+                    match seen.iter_mut().find(|(n, _)| *n == at) {
+                        Some((_, region)) => *region = None,
+                        None => seen.push((at, region)),
+                    }
                     self.drop_block(block);
-                    self.drop_block(ee.pc);
                     self.stats.groups_refused += 1;
                 }
                 EXIT_SMC => {
@@ -2011,11 +2020,10 @@ impl EeJit {
             kuseg_ram: (self.cached_fast_flags & FAST_KUSEG_RAM) != 0,
             ..BlockGuards::default()
         };
-        if start_pc >= 0x8000_0000 || guards.kuseg_ram {
-            let refused = self.refused.get(&start_pc).copied().unwrap_or(0);
-            guards.groups = bases::groups(&words[..block_len]);
-            guards.groups.retain(|g| g.all & refused == 0);
-        }
+        let refused = self.refused.get(&start_pc).map_or(&[][..], |r| r);
+        let registers = core::array::from_fn(|r| ee.gpr[r].lo as u32);
+        guards.groups = bases::groups(&words[..block_len], registers, start_pc, refused);
+        guards.groups.retain(|g| g.region != bases::RAM || guards.kuseg_ram);
 
         // Generalized O(1) fast-forward for pure-ALU countdown self-loops
         // (e.g. `pref; addiu $v0, +0x40; addiu $v1, -1; nop; nop; bgtz $v1, self; nop`).
@@ -2320,6 +2328,8 @@ struct ColdMemStub {
     rt: usize,
     cycles_before: i32,
     is_store: bool,
+    /// The address is an offset in the scratchpad already.
+    only_io: bool,
     dirty_mask: u8,
     reload_mask: u8,
 }
@@ -6815,22 +6825,29 @@ fn emit_ram_address(a: &mut Asm, cur_pc: u32, align_mask: u32, kuseg_ram: bool, 
     }
 }
 
+/// Where an access of a [`Group`] goes: a register with the start of the memory, an index and a
+/// displacement. For the scratchpad the index is EAX, and the label is for when DMA uses it.
+struct GroupAddress {
+    base: Reg,
+    at: (Reg, i32),
+    lbl_io: Option<Label>,
+}
+
 /// Emits what the access at `cycles_before` needs of its [`Group`], if it is in one: the tests
-/// at the first access and at the first store. Gives the index register and the displacement
-/// from the start of RAM. Changes EAX, ECX and EDX.
+/// at the first access and at the first store. Changes EAX, ECX, EDX and ESI.
 fn emit_group_address(
     a: &mut Asm,
     w: Word,
-    cur_pc: u32,
     in_delay_slot: bool,
     cycles_before: i32,
     ra: &mut EeRegAlloc,
     guards: &mut BlockGuards,
-) -> Option<(Reg, i32)> {
+) -> Option<GroupAddress> {
     let g = guards.group(cycles_before)?;
+    let in_ram = g.region != bases::SCRATCHPAD;
     let at = cycles_before as u32;
     let first = g.all.trailing_zeros() == at;
-    let first_store = g.stores.trailing_zeros() == at;
+    let first_store = in_ram && g.stores.trailing_zeros() == at;
     if in_delay_slot && (first || first_store) {
         // The way out does not keep the branch.
         return None;
@@ -6839,14 +6856,14 @@ fn emit_group_address(
         a.mov_rm32(Reg::Rax, Reg::Rbx, gpr_lo(g.base));
         Reg::Rax
     });
-    // Code in KSEG0 uses KSEG0, whose addresses become offsets by a wrap of 32 bits. A user
-    // address is an offset as it is, when the whole register is one.
-    let kernel = cur_pc >= 0x8000_0000;
+    // A KSEG0 address becomes an offset by a wrap of 32 bits. Another one does by a
+    // displacement, when the whole register is an address.
+    let wraps = g.region == bases::KSEG0;
     let offset = |a: &mut Asm, dst: Reg, simm: i32| {
-        if kernel {
+        if wraps {
             a.lea_mem32(dst, index, simm.wrapping_add(i32::MIN));
         } else {
-            a.lea_mem(dst, index, simm);
+            a.lea_mem(dst, index, simm - g.region.start as i32);
         }
     };
     if first || first_store {
@@ -6854,6 +6871,10 @@ fn emit_group_address(
         let dirty_mask = ra.current_dirty_mask();
         guards.refused.push(RefusedStub { label, cycles_before, dirty_mask });
         if first {
+            if g.region.flag != 0 {
+                a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, g.region.flag);
+                a.jcc(Cc::E, label);
+            }
             // Rounded down, both ends are a multiple of the largest access when the base is.
             let (low, high) = (g.low & !(g.align as i32), g.high & !(g.align as i32));
             offset(a, Reg::Rdx, high);
@@ -6861,7 +6882,8 @@ fn emit_group_address(
                 offset(a, Reg::Rcx, low);
                 a.or_rr64(Reg::Rdx, Reg::Rcx);
             }
-            a.test_ri64(Reg::Rdx, !(RAM_LEN as i32 - 1) | g.align as i32);
+            let len = if in_ram { RAM_LEN as i32 } else { SCRATCHPAD_LEN as i32 };
+            a.test_ri64(Reg::Rdx, !(len - 1) | g.align as i32);
             a.jcc(Cc::Ne, label);
         }
         if first_store {
@@ -6876,11 +6898,67 @@ fn emit_group_address(
             a.jcc(Cc::Ne, label);
         }
     }
-    if kernel || w.op() == op::SQC2 {
+    if !in_ram {
         offset(a, Reg::Rax, w.simm());
-        return Some((Reg::Rax, 0));
+        let lbl_io = a.new_label();
+        a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_SCRATCHPAD_PTR);
+        a.test_rr64(Reg::Rsi, Reg::Rsi);
+        a.jcc(Cc::E, lbl_io);
+        return Some(GroupAddress { base: Reg::Rsi, at: (Reg::Rax, 0), lbl_io: Some(lbl_io) });
     }
-    Some((index, w.simm()))
+    if wraps || w.op() == op::SQC2 {
+        offset(a, Reg::Rax, w.simm());
+        return Some(GroupAddress { base: Reg::R12, at: (Reg::Rax, 0), lbl_io: None });
+    }
+    let at = (index, w.simm() - g.region.start as i32);
+    Some(GroupAddress { base: Reg::R12, at, lbl_io: None })
+}
+
+/// Leaves the way through the I/O helper for a scratchpad access while DMA uses it.
+#[allow(clippy::too_many_arguments)]
+fn push_group_io(
+    a: &mut Asm,
+    w: Word,
+    label: Label,
+    pc: u32,
+    next_pc: u32,
+    in_delay_slot: bool,
+    cycles_before: i32,
+    is_store: bool,
+    (dirty_mask, reload_mask): (u8, u8),
+    slow_stubs: &mut Vec<SlowStub>,
+    cold_mem_stubs: &mut Vec<ColdMemStub>,
+) {
+    let [lbl_done, lbl_io_exit] = [(); 2].map(|()| a.new_label());
+    a.bind(lbl_done);
+    slow_stubs.push(SlowStub {
+        label: lbl_io_exit,
+        pc,
+        next_pc,
+        next_pc_from_br_target: in_delay_slot,
+        in_delay_slot,
+        cycles_before,
+        is_smc: false,
+        post_io_exit: true,
+        stall_limit_exit: false,
+        dirty_mask: 0,
+    });
+    cold_mem_stubs.push(ColdMemStub {
+        align_mask: 0,
+        label,
+        lbl_ram: label,
+        lbl_done,
+        lbl_slow: label,
+        lbl_io_exit,
+        smc_check: None,
+        opc: w.op(),
+        rt: w.rt(),
+        cycles_before,
+        is_store,
+        only_io: true,
+        dirty_mask,
+        reload_mask,
+    });
 }
 
 /// Leaves the block when the FPU, or else VU0, is off.
@@ -7400,43 +7478,45 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
     );
     let lbl_io = if is_unaligned { stub.lbl_slow } else { a.new_label() };
     a.bind(stub.label);
-    if stub.align_mask != 0 {
-        a.test_ri32(Reg::Rax, stub.align_mask);
-        a.jcc(Cc::Ne, stub.lbl_slow);
-    }
-    emit_cold_addr_dispatch(a, stub.lbl_ram, lbl_spr, lbl_io, stub.lbl_slow);
+    if !stub.only_io {
+        if stub.align_mask != 0 {
+            a.test_ri32(Reg::Rax, stub.align_mask);
+            a.jcc(Cc::Ne, stub.lbl_slow);
+        }
+        emit_cold_addr_dispatch(a, stub.lbl_ram, lbl_spr, lbl_io, stub.lbl_slow);
 
-    // The pointer is null while DMA uses the scratchpad.
-    a.bind(lbl_spr);
-    a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_SCRATCHPAD_PTR);
-    a.test_rr64(Reg::Rsi, Reg::Rsi);
-    a.jcc(Cc::E, lbl_io);
-    if stub.is_store {
-        emit_write_to_base(
-            a,
-            stub.opc,
-            stub.rt,
-            stub.cycles_before,
-            Reg::Rsi,
-            (Reg::Rax, 0),
-            ra,
-            stub.dirty_mask,
-            stub.reload_mask,
-        );
-    } else {
-        emit_read_from_base(
-            a,
-            stub.opc,
-            stub.rt,
-            stub.cycles_before,
-            Reg::Rsi,
-            (Reg::Rax, 0),
-            ra,
-            stub.dirty_mask,
-            stub.reload_mask,
-        );
+        // The pointer is null while DMA uses the scratchpad.
+        a.bind(lbl_spr);
+        a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_SCRATCHPAD_PTR);
+        a.test_rr64(Reg::Rsi, Reg::Rsi);
+        a.jcc(Cc::E, lbl_io);
+        if stub.is_store {
+            emit_write_to_base(
+                a,
+                stub.opc,
+                stub.rt,
+                stub.cycles_before,
+                Reg::Rsi,
+                (Reg::Rax, 0),
+                ra,
+                stub.dirty_mask,
+                stub.reload_mask,
+            );
+        } else {
+            emit_read_from_base(
+                a,
+                stub.opc,
+                stub.rt,
+                stub.cycles_before,
+                Reg::Rsi,
+                (Reg::Rax, 0),
+                ra,
+                stub.dirty_mask,
+                stub.reload_mask,
+            );
+        }
+        a.jmp(stub.lbl_done);
     }
-    a.jmp(stub.lbl_done);
 
     if !is_unaligned {
         a.bind(lbl_io);
@@ -7508,24 +7588,40 @@ fn emit_load(
     let rs = w.rs();
     let rt = w.rt();
     let opc = w.op();
-    if let Some(at) = emit_group_address(a, w, cur_pc, in_delay_slot, cycles_before, ra, guards) {
+    if guards.group(cycles_before).is_some() && (opc == op::LWC1 || opc == op::LQC2) {
+        emit_cop_enabled(
+            a,
+            opc == op::LWC1,
+            cur_pc,
+            next_pc,
+            in_delay_slot,
+            cycles_before,
+            ra,
+            guards,
+            slow_stubs,
+        );
+    }
+    if let Some(at) = emit_group_address(a, w, in_delay_slot, cycles_before, ra, guards) {
         let (dirty, valid) = (ra.current_dirty_mask(), ra.valid_mask);
-        if opc == op::LWC1 || opc == op::LQC2 {
-            emit_cop_enabled(
+        emit_read_from_base(a, opc, rt, cycles_before, at.base, at.at, ra, dirty, valid);
+        if !matches!(opc, op::LQ | op::LWC1 | op::LQC2) && rt != 0 {
+            ra.mark_written(rt);
+        }
+        if let Some(label) = at.lbl_io {
+            let masks = (dirty, ra.valid_mask);
+            push_group_io(
                 a,
-                opc == op::LWC1,
+                w,
+                label,
                 cur_pc,
                 next_pc,
                 in_delay_slot,
                 cycles_before,
-                ra,
-                guards,
+                false,
+                masks,
                 slow_stubs,
+                cold_mem_stubs,
             );
-        }
-        emit_read_from_base(a, opc, rt, cycles_before, Reg::R12, at, ra, dirty, valid);
-        if !matches!(opc, op::LQ | op::LWC1 | op::LQC2) && rt != 0 {
-            ra.mark_written(rt);
         }
         return;
     }
@@ -7630,6 +7726,7 @@ fn emit_load(
         rt,
         cycles_before,
         is_store: false,
+        only_io: false,
         dirty_mask: dirty_before,
         reload_mask: ra.valid_mask,
     });
@@ -7669,9 +7766,24 @@ fn emit_store(
             );
         }
     }
-    if let Some(at) = emit_group_address(a, w, cur_pc, in_delay_slot, cycles_before, ra, guards) {
+    if let Some(at) = emit_group_address(a, w, in_delay_slot, cycles_before, ra, guards) {
         let (dirty, valid) = (ra.current_dirty_mask(), ra.valid_mask);
-        emit_write_to_base(a, opc, rt, cycles_before, Reg::R12, at, ra, dirty, valid);
+        emit_write_to_base(a, opc, rt, cycles_before, at.base, at.at, ra, dirty, valid);
+        if let Some(label) = at.lbl_io {
+            push_group_io(
+                a,
+                w,
+                label,
+                cur_pc,
+                next_pc,
+                in_delay_slot,
+                cycles_before,
+                true,
+                (dirty, valid),
+                slow_stubs,
+                cold_mem_stubs,
+            );
+        }
         return;
     }
     let lbl_slow = a.new_label();
@@ -7745,6 +7857,7 @@ fn emit_store(
         rt,
         cycles_before,
         is_store: true,
+        only_io: false,
         dirty_mask: dirty_before,
         reload_mask: valid_before,
     });
