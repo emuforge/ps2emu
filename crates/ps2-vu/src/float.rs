@@ -486,12 +486,11 @@ const fn full_adders(a: u32, b: u32, c: u32) -> (u32, u32) {
     (a ^ b ^ c, ((a & b) | (a & c) | (b & c)) << 1)
 }
 
-/// VU1 EFU divider (`num / den`) in pure integer arithmetic.
+/// VU1 EFU divider (`num / den`): the 25 digits of [`efu_quotient`], without the last one when the
+/// quotient of the mantissas is 1 or more.
 ///
-/// Produces a 24-bit truncated quotient when `m_num >= m_den` and a 25-bit
-/// round-to-nearest-even quotient when `m_num < m_den`, matching
-/// `ps2autotests` (`97469ff`) `vu/lower/efu.elf` (`EATAN`, `EATANxy`,
-/// `EATANxz`, `EEXP`, `ERSADD`).
+/// It gives every quotient of `ps2autotests` (`97469ff`) `vu/lower/efu.elf`. The design is chosen
+/// to fit those results, not documented: `docs/hw/vu.md`.
 #[must_use]
 pub(crate) const fn efu_div(num: u32, den: u32) -> u32 {
     let sign_bit = (num ^ den) & SIGN_MASK;
@@ -503,32 +502,57 @@ pub(crate) const fn efu_div(num: u32, den: u32) -> u32 {
     if ea == 0 {
         return sign_bit;
     }
-    let ma = ((1u32 << 23) | (num & MANT_MASK)) as u64;
-    let mb = ((1u32 << 23) | (den & MANT_MASK)) as u64;
-    let mut exp = ea - eb + 127;
-    let q = if ma >= mb {
-        (ma << 23) / mb
-    } else {
-        exp -= 1;
-        let scaled = ma << 24;
-        let mut q = scaled / mb;
-        let rem = scaled % mb;
-        if (rem << 1) > mb || ((rem << 1) == mb && (q & 1) != 0) {
-            q += 1;
-            if q >= (1u64 << 24) {
-                q >>= 1;
-                exp += 1;
-            }
-        }
-        q
-    };
+    let digits = efu_quotient((1 << 23) | (num & MANT_MASK), (1 << 23) | (den & MANT_MASK));
+    let over = digits >> 24;
+    let q = digits >> over;
+    let exp = ea - eb + 126 + over as i32;
     if exp <= 0 {
         return sign_bit;
     }
     if exp > 255 {
         return sign_bit | MAX_MAGNITUDE;
     }
-    sign_bit | ((exp as u32) << 23) | ((q as u32) & MANT_MASK)
+    sign_bit | ((exp as u32) << 23) | (q & MANT_MASK)
+}
+
+/// `num * 2^24 / den` for two 24-bit mantissas, as 25 radix-2 digits of -1, 0 or 1.
+///
+/// The remainder is a sum word and a carry word with 30 fraction bits. A digit is chosen from the
+/// top three bits of both, added, and the OR of the next bit of each (Matsubara, Toshiba,
+/// EP 0717350, Fig. 8). Three digits are made in a clock, the first clock makes the last two of its
+/// three. The adder of the remainder adds 0 for a digit 0. The words that the later digits of the
+/// clock are chosen from stay as they are for it.
+pub(crate) const fn efu_quotient(num: u32, den: u32) -> u32 {
+    let divisor = den << 6;
+    let (mut sum, mut carry) = (num << 5, 0u32);
+    let (mut sum_ahead, mut carry_ahead) = (sum, carry);
+    let mut quotient = 0u32;
+    let mut place = 0;
+    while place < 25 {
+        if place % 3 == 2 {
+            (sum_ahead, carry_ahead) = (sum, carry);
+        }
+        (sum, carry) = (sum << 1, carry << 1);
+        (sum_ahead, carry_ahead) = (sum_ahead << 1, carry_ahead << 1);
+        let top = (sum_ahead & 0xE000_0000).wrapping_add(carry_ahead & 0xE000_0000);
+        let estimate = (top | ((sum_ahead | carry_ahead) & 0x1000_0000)) as i32;
+        quotient <<= 1;
+        let multiple = if estimate > 0 {
+            quotient += 1;
+            divisor.wrapping_neg()
+        } else if estimate < -0x2000_0000 {
+            quotient -= 1;
+            divisor
+        } else {
+            0
+        };
+        (sum, carry) = full_adders(sum, carry, multiple);
+        if multiple != 0 {
+            (sum_ahead, carry_ahead) = full_adders(sum_ahead, carry_ahead, multiple);
+        }
+        place += 1;
+    }
+    quotient
 }
 
 /// VU1 EFU square root (`sqrt(|val|)`) in pure integer arithmetic.

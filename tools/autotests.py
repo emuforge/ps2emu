@@ -30,15 +30,10 @@ import sys
 COMMIT = "97469ffbed8631277b94e28d01dabd702aa97ef3"
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MODES = {"compiled": "jit", "interpreted": "interpreter"}
-EFU = "last place of the EFU's quotients (ERCPR, ERSQRT, ERLENG)"
 # For each mode, the programs that differ: how many lines, and why.
 KNOWN = {
-    "compiled": {
-        "vu/lower/efu.elf": (6, EFU),
-    },
-    "interpreted": {
-        "vu/lower/efu.elf": (6, EFU),
-    },
+    "compiled": {},
+    "interpreted": {},
 }
 if platform.machine().lower() in ("arm64", "aarch64"):
     KNOWN["compiled"] |= {
