@@ -27,6 +27,7 @@ pub mod regs;
 pub mod texture;
 pub mod transfer;
 pub mod vram;
+pub mod words;
 
 pub use backend::{GsBackend, GsDeinterlaceMode, GsDrawPrim, GsRenderConfig, GsTextureFilter};
 pub use crtc::{DisplayCircuit, VideoStandard, VideoTiming, pcrtc_display_circuit};
@@ -885,9 +886,8 @@ impl Gs {
             common.add(v.sx, v.sy, u32::from(v.a));
         }
         let first = (lane.vertices.len() / backend::HW_VERTEX_WORDS) as u32;
-        let start = lane.vertices.len();
-        lane.vertices.resize(start + vertices.len() * backend::HW_VERTEX_WORDS, 0);
-        let out = lane.vertices[start..].as_chunks_mut::<{ backend::HW_VERTEX_WORDS }>().0;
+        let out = lane.vertices.grow(vertices.len() * backend::HW_VERTEX_WORDS);
+        let out = out.as_chunks_mut::<{ backend::HW_VERTEX_WORDS }>().0;
         let mut skipped = 0usize;
         for (vertex, out) in vertices.iter().zip(out) {
             let qwords = vertex.as_chunks::<16>().0;
@@ -950,9 +950,8 @@ impl Gs {
             for triangle in ends.into_iter().flatten() {
                 lane.indices.extend_from_slice(&triangle);
             }
-            let start = lane.indices.len();
-            lane.indices.resize(start + 3 * (count - 2), 0);
-            for (i, out) in lane.indices[start..].as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let triangles = lane.indices.grow(3 * (count - 2));
+            for (i, out) in triangles.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let at = first + i as u32;
                 *out = [at, at + 1, at + 2];
             }

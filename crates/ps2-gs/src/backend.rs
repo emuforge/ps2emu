@@ -12,6 +12,7 @@ use crate::crtc::DisplayCircuit;
 use crate::regs::{Context, DrawAttrs, Vertex};
 use crate::texture::ClutCache;
 use crate::vram::Psm;
+use crate::words::WordList;
 
 /// Texture filtering override for hardware GS rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -129,9 +130,9 @@ impl VertexFormat {
 #[derive(Debug, Default)]
 pub struct TriangleLane {
     /// Words of the vertices, [`HW_VERTEX_WORDS`] each.
-    pub vertices: Vec<u32>,
+    pub vertices: WordList,
     /// Three for each triangle: which vertices it has.
-    pub indices: Vec<u32>,
+    pub indices: WordList,
     /// The largest Y (12.4) of the triangles added.
     pub max_sy: i32,
     /// [`GsDrawPrim::state_gen`] that the triangles are drawn with.
