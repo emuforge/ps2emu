@@ -53,8 +53,8 @@ No versioned release has been cut yet. Current work on `main` includes:
 
 ### Known limitations
 
-- SPU2 reverb, intra-page GS VRAM/CLUT swizzle, 1-2 ULP VU1 EFU reciprocal/Booth rounding edge
-  cases (`vu/lower/efu.elf` 198 / 208 exact), and remaining commercial-disc BIOS RPC edge cases
+- SPU2 reverb, intra-page GS VRAM/CLUT swizzle, the last place of some VU1 EFU quotients
+  (`vu/lower/efu.elf` 202 / 208 exact), and remaining commercial-disc BIOS RPC edge cases
   are still under development.
 - WebAssembly support remains deferred until interpreter speed is measured.
 

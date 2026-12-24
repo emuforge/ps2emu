@@ -417,50 +417,25 @@ pub fn clip_flags(vec: [u32; 4], w_bits: u32) -> u32 {
     flags
 }
 
-/// VU1 EFU truncated radix-4 Booth multiplier discarding the low 3 columns.
+/// VU1's EFU multiplier: a radix-4 Booth multiplier with `b` recoded, whose last adder leaves
+/// out the low 9 columns of the two words that it adds. Their carry is lost.
 ///
-/// Reproduces the PS2 radix-4 Booth bit-0/bit-2 carry-in omission observed in
-/// `ps2autotests` (`97469ff`) `vu/lower/efu.elf` (`EATAN`, `EATANxy`, `EATANxz`,
-/// `EEXP`, `ESADD`) and `cpu/ee_fpu/muldiv.elf` (`1.0 * 0x3FFF_FFFF ==
-/// 0x3FFF_FFFE`).
+/// Rests on the 96 results of `EATAN`, `EATANxy`, `EATANxz`, `EEXP`, `ESADD` and `ESIN` in
+/// `ps2autotests` (`97469ff`) `vu/lower/efu.elf`. Few of them depend on the lost carry: `docs/hw/vu.md`.
 #[must_use]
 pub(crate) fn efu_mul(a: u32, b: u32) -> u32 {
-    let sa = (a >> 31) != 0;
-    let sb = (b >> 31) != 0;
+    let sign_bit = (a ^ b) & SIGN_MASK;
     let ea = ((a >> 23) & 0xFF) as i32;
     let eb = ((b >> 23) & 0xFF) as i32;
-    let sign_bit = if sa ^ sb { SIGN_MASK } else { 0 };
     if ea == 0 || eb == 0 {
         return sign_bit;
     }
-
-    let ma = i64::from((1u32 << 23) | (a & MANT_MASK));
+    let ma = (1u32 << 23) | (a & MANT_MASK);
     let mb = (1u32 << 23) | (b & MANT_MASK);
-    // Exact radix-4 Booth sum across all 13 rows equals `ma * mb`. For every row
-    // `i >= 2` (`shift >= 4`), `(row & !7) + cin == (d * ma) << shift` identically,
-    // so only rows `i = 0` (`shift = 0`) and `i = 1` (`shift = 2`) drop bits `2..0`
-    // and omit the negative-digit carry-in.
-    let booth_digit = |bits: u32| -> i64 {
-        match bits {
-            0 | 7 => 0,
-            1 | 2 => 1,
-            3 => 2,
-            4 => -2,
-            _ => -1,
-        }
-    };
-    let d0 = booth_digit((mb & 3) << 1);
-    let t0 = d0 * ma;
-    let r0 = if d0 >= 0 { t0 & !7 } else { (t0 - 1) & !7 };
-
-    let d1 = booth_digit((mb >> 1) & 7);
-    let t1 = (d1 * ma) << 2;
-    let r1 = if d1 >= 0 { t1 & !7 } else { ((d1 * ma - 1) << 2) & !7 };
-
-    let total = ma * i64::from(mb) + (r0 - t0) + (r1 - t1);
+    let total = u64::from(ma) * u64::from(mb) - u64::from(efu_mul_lost(ma, mb));
 
     let mut exp = ea + eb - 127;
-    let sig = if total >= (1i64 << 47) {
+    let sig = if total >= (1u64 << 47) {
         exp += 1;
         (total >> 24) as u32
     } else {
@@ -473,6 +448,42 @@ pub(crate) fn efu_mul(a: u32, b: u32) -> u32 {
         return sign_bit | MAX_MAGNITUDE;
     }
     sign_bit | ((exp as u32) << 23) | (sig & MANT_MASK)
+}
+
+/// What the last two words of [`efu_mul`]'s adder tree hold in their low 9 columns.
+///
+/// Only the Booth rows 0 to 4 and their carry-ins reach these columns, so the other eight rows
+/// are zeros here.
+const fn efu_mul_lost(ma: u32, mb: u32) -> u32 {
+    const LOW: u32 = 0x1FF;
+    let mut row = [0u32; 5];
+    let mut carry_in = 0;
+    let mut i = 0;
+    while i < 5 {
+        let digit = ((mb << 1) >> (2 * i)) & 7;
+        let size = match digit {
+            0 | 7 => 0,
+            3 | 4 => ma << 1,
+            _ => ma,
+        };
+        let negative = digit >= 4 && digit != 7;
+        // A negative row is the complement. Its +1 stands in the free low columns of the next row.
+        row[i] = ((if negative { !size } else { size }) << (2 * i)) | carry_in;
+        carry_in = if negative { 1 << (2 * i) } else { 0 };
+        i += 1;
+    }
+    let (s, c) = full_adders(row[0], row[1], row[2]);
+    let (s, c) = full_adders(s, c, row[3]);
+    let (s, c) = full_adders(s, c, carry_in);
+    let (s, c) = full_adders(s, c, 0);
+    let (s, c) = full_adders(s, c, row[4]);
+    let (s, c) = full_adders(s, c, 0);
+    (s & LOW) + (c & LOW)
+}
+
+/// A full adder in each column: three words to a sum word and a carry word.
+const fn full_adders(a: u32, b: u32, c: u32) -> (u32, u32) {
+    (a ^ b ^ c, ((a & b) | (a & c) | (b & c)) << 1)
 }
 
 /// VU1 EFU divider (`num / den`) in pure integer arithmetic.
