@@ -199,7 +199,14 @@ struct JitContext {
     /// [`EeBus::vu0_busy`].
     vu0_busy: u8,
     no_stop_pc: u8,
-    _pad: [u8; 6],
+    /// Whether compiled code has put off a `VCALLMS`, and [`JitContext::bus`] has to run it.
+    vu0_call_due: u8,
+    _pad: [u8; 5],
+    /// Its address, and the cycle that it belongs to.
+    vu0_call_addr: u32,
+    vu0_call_at: u64,
+    /// [`EeBus::vu0_slice`].
+    vu0_slice: u64,
     /// 4 KiB physical RAM page bitmap marking pages that hold compiled blocks.
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
     /// Two-word 128-bit summary mask where bit `w` is set iff `code_page_bitmap[w] != 0`.
@@ -282,6 +289,29 @@ impl JitContext {
         }
     }
 
+    /// The bus that compiled code runs on. Every helper takes it from here, as a `VCALLMS` that
+    /// was put off runs first: nothing outside compiled code sees VU0 without its program.
+    ///
+    /// # Safety
+    /// `B` is the type that `EeJit::run_slice` runs with, and the bus is not borrowed elsewhere.
+    #[inline]
+    unsafe fn bus<'a, B: EeBus>(&mut self) -> &'a mut B {
+        // SAFETY: `bus_ptr` points to the `B` passed into `EeJit::run_slice`.
+        let bus = unsafe { &mut *self.bus_ptr.cast::<B>() };
+        self.run_vu0_call(bus);
+        bus
+    }
+
+    /// Runs a `VCALLMS` that compiled code has put off.
+    #[inline]
+    fn run_vu0_call<B: EeBus>(&mut self, bus: &mut B) {
+        if self.vu0_call_due != 0 {
+            self.vu0_call_due = 0;
+            let called = bus.vu0_call(self.vu0_call_addr as u16, self.vu0_call_at);
+            debug_assert!(called, "VU0 was free when compiled code put the call off");
+        }
+    }
+
     /// Points compiled code at VU0's registers.
     fn set_vu0_pointers<B: EeBus>(&mut self, bus: &mut B) {
         if let Some(r) = bus.vu0_regs_mut() {
@@ -294,6 +324,7 @@ impl JitContext {
             self.vu0_status_ptr = r.status;
             self.vu0_clip_ptr = r.clip;
             self.vu0_busy = bus.vu0_busy();
+            self.vu0_slice = bus.vu0_slice();
         } else {
             self.vu0_busy = VU0_RUNS;
         }
@@ -376,6 +407,10 @@ const OFF_CPCOND0: i32 = offset_of!(JitContext, cpcond0) as i32;
 const OFF_COP0_USABLE: i32 = offset_of!(JitContext, cop0_usable) as i32;
 const OFF_EI_DI_ENABLED: i32 = offset_of!(JitContext, ei_di_enabled) as i32;
 const OFF_VU0_BUSY: i32 = offset_of!(JitContext, vu0_busy) as i32;
+const OFF_VU0_CALL_DUE: i32 = offset_of!(JitContext, vu0_call_due) as i32;
+const OFF_VU0_CALL_ADDR: i32 = offset_of!(JitContext, vu0_call_addr) as i32;
+const OFF_VU0_CALL_AT: i32 = offset_of!(JitContext, vu0_call_at) as i32;
+const OFF_VU0_SLICE: i32 = offset_of!(JitContext, vu0_slice) as i32;
 const OFF_NO_STOP_PC: i32 = offset_of!(JitContext, no_stop_pc) as i32;
 const OFF_CODE_PAGES: i32 = offset_of!(JitContext, code_pages) as i32;
 const OFF_COP0_INDEX: i32 = offset_of!(Cop0, index) as i32;
@@ -1120,7 +1155,11 @@ impl EeJit {
             ei_di_enabled: 0,
             vu0_busy: VU0_RUNS,
             no_stop_pc: 1,
-            _pad: [0; 6],
+            vu0_call_due: 0,
+            _pad: [0; 5],
+            vu0_call_addr: 0,
+            vu0_call_at: 0,
+            vu0_slice: 0,
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
             code_page_summary: [0; 2],
             code_pages: [0; RAM_PAGES + 1],
@@ -1654,6 +1693,8 @@ impl EeJit {
             unsafe {
                 (self.enter_fn)(ctx_ptr, code_ptr);
             }
+
+            self.ctx.run_vu0_call(bus);
 
             // Flush architectural state and exact COP0 Count/Random/Perf deltas back to `ee`.
             let delta = self.ctx.cycles.saturating_sub(self.ctx.synced_cycles);
@@ -3880,7 +3921,11 @@ fn emit_inline_insn(
                 let lbl_cop2_done = a.new_label();
                 a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, unless);
                 a.jcc(Cc::Ne, lbl_helper);
-                emit_cop2_sse2(a, w.0, lbl_helper, ra);
+                if is_vcallms(w.0) {
+                    emit_vu0_call(a, w.0, cycles_before, lbl_helper);
+                } else {
+                    emit_cop2_sse2(a, w.0, lbl_helper, ra);
+                }
                 let valid_after = ra.valid_mask;
                 a.jmp(lbl_cop2_done);
 
@@ -5564,6 +5609,7 @@ fn cop2_inline_unless(word: u32) -> Option<u8> {
         0x10..=0x1F => {
             let func = (word & 0x3F) as u8;
             match func {
+                0x38 => Some(VU0_RUNS | VU0_DIVIDES), // VCALLMS
                 0x10..=0x17 | 0x1D | 0x1F | 0x2B | 0x2F => Some(MOVES), // VMAX*, VMINI*
                 0x00..=0x2F => Some(FMAC),
                 0x3C..=0x3F => match (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2) {
@@ -5579,6 +5625,29 @@ fn cop2_inline_unless(word: u32) -> Option<u8> {
         }
         _ => None,
     }
+}
+
+fn is_vcallms(word: u32) -> bool {
+    word >> 25 == 0x25 && word & 0x3F == 0x38
+}
+
+/// The address that a `VCALLMS` starts at.
+fn vcallms_addr(word: u32) -> u16 {
+    ((word >> 6) as u16 & 0x7FFF).wrapping_mul(8)
+}
+
+/// Puts a `VCALLMS` off: [`JitContext::bus`] runs it, with the cycle noted here. For compiled
+/// code VU0 runs from now on. Goes to `lbl_helper` where the call would move the limit.
+fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: i32, lbl_helper: Label) {
+    a.lea_mem(Reg::Rax, Reg::R13, cycles_before);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_SLICE);
+    a.add_rr64(Reg::Rdx, Reg::Rax);
+    a.cmp_rr64(Reg::R14, Reg::Rdx);
+    a.jcc(Cc::A, lbl_helper);
+    a.mov_mr64(Reg::Rbp, OFF_VU0_CALL_AT, Reg::Rax);
+    a.mov_mi32(Reg::Rbp, OFF_VU0_CALL_ADDR, u32::from(vcallms_addr(word)));
+    a.mov_mi8(Reg::Rbp, OFF_VU0_CALL_DUE, 1);
+    a.mov_mi8(Reg::Rbp, OFF_VU0_BUSY, VU0_RUNS);
 }
 
 /// Guards an SSE2 FMAC result `val` against IEEE Inf/NaN (`exp == 0xFF`) in any
@@ -6264,20 +6333,28 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     // SAFETY: `ctx_ptr`, `ctx.bus_ptr`, and `ctx.gpr_ptr` are uniquely borrowed
     // for the synchronous duration of `EeJit::run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `ctx.bus_ptr` points to the `B` passed into `EeJit::run_slice`.
-    let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    // SAFETY: `B` is the bus of `EeJit::run_slice`, and only this helper uses it now.
+    let bus = unsafe { ctx.bus::<B>() };
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
 
     let before = bus.jit_signal_state();
     ctx.stall_delta = 0;
     // VCALLMS
-    if raw_word >> 25 == 0x25 && raw_word & 0x3F == 0x38 {
-        let addr = (((raw_word >> 6) & 0x7FFF) as u16).wrapping_mul(8);
-        if bus.vu0_call(addr, now) {
-            ctx.follow_vu0(bus, before.1);
-            return 0;
+    if is_vcallms(raw_word) && bus.vu0_call(vcallms_addr(raw_word), now) {
+        ctx.follow_vu0(bus, before.1);
+        return 0;
+    }
+    // QMTC2.I, mostly after the end of the program that it waits for
+    if raw_word >> 21 == 0x12 << 5 | 5 && raw_word & 1 != 0 && bus.vu0_has_ended(now) {
+        let (rt, rd) = (Word(raw_word).rt(), Word(raw_word).rd());
+        if rd != 0 {
+            let value = if rt == 0 { [0; 4] } else { gprs[rt].to_u32s() };
+            // SAFETY: `vu0_vf_ptr` points to the bus's 32 registers, and `rd` is below 32.
+            unsafe { *ctx.vu0_vf_ptr.add(rd) = value };
         }
+        ctx.follow_vu0(bus, before.1);
+        return 0;
     }
     // Only `CFC2` and `CTC2` reach other parts than VU0.
     let control = matches!((raw_word >> 21) & 0x1F, 0x02 | 0x06);
@@ -6335,8 +6412,8 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
 unsafe extern "C" fn jit_lqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32, now: u64) {
     // SAFETY: `ctx_ptr` and `ctx.bus_ptr` are uniquely borrowed for `run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `ctx.bus_ptr` points to `B` for `run_slice`.
-    let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    // SAFETY: `B` is the bus of `EeJit::run_slice`, and only this helper uses it now.
+    let bus = unsafe { ctx.bus::<B>() };
     let before = bus.jit_signal_state().1;
     bus.lqc2(ft as u8, ctx.tmp_qword, now);
     ctx.follow_vu0(bus, before);
@@ -6346,8 +6423,8 @@ unsafe extern "C" fn jit_lqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
 unsafe extern "C" fn jit_sqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32, now: u64) {
     // SAFETY: `ctx_ptr` and `ctx.bus_ptr` are uniquely borrowed for `run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `ctx.bus_ptr` points to `B` for `run_slice`.
-    let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    // SAFETY: `B` is the bus of `EeJit::run_slice`, and only this helper uses it now.
+    let bus = unsafe { ctx.bus::<B>() };
     let before = bus.jit_signal_state().1;
     ctx.tmp_qword = bus.sqc2(ft as u8, now);
     ctx.follow_vu0(bus, before);
@@ -6552,8 +6629,8 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
 ) -> u32 {
     // SAFETY: `ctx_ptr` is uniquely borrowed for the synchronous duration of `EeJit::run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `ctx.bus_ptr` points to the `B` passed into `EeJit::run_slice`.
-    let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    // SAFETY: `B` is the bus of `EeJit::run_slice`, and only this helper uses it now.
+    let bus = unsafe { ctx.bus::<B>() };
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
     let opc = (opc_and_rt & 0xFF) as u8;
@@ -6733,8 +6810,8 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
 ) -> u32 {
     // SAFETY: `ctx_ptr` is uniquely borrowed for the synchronous duration of `EeJit::run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `ctx.bus_ptr` points to the `B` passed into `EeJit::run_slice`.
-    let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    // SAFETY: `B` is the bus of `EeJit::run_slice`, and only this helper uses it now.
+    let bus = unsafe { ctx.bus::<B>() };
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts(ctx.gpr_ptr, 32) };
     let opc = (opc_and_rt & 0xFF) as u8;
@@ -8791,6 +8868,9 @@ mod tests {
         /// The machine's deadline, and the one that the next COP2 instruction sets.
         deadline: Cycle,
         cop2_deadline: Option<Cycle>,
+        /// [`EeBus::vu0_slice`], and the calls that it allows.
+        vu0_slice: Cycle,
+        vu0_calls: Vec<(u16, Cycle)>,
         /// DMA uses the scratchpad from the first write to `D9_CHCR`. It leaves the cycle
         /// that it was brought up to in the first word.
         spr_dma: bool,
@@ -8818,6 +8898,8 @@ mod tests {
                 helper_calls: 0,
                 deadline: Cycle::MAX,
                 cop2_deadline: None,
+                vu0_slice: 0,
+                vu0_calls: Vec::new(),
                 spr_dma: false,
                 spr_caught_up_at: Vec::new(),
                 spr_free_from: u32::MAX,
@@ -8937,6 +9019,16 @@ mod tests {
         }
         fn vu0_busy(&self) -> u8 {
             self.busy
+        }
+        fn vu0_slice(&self) -> Cycle {
+            self.vu0_slice
+        }
+        fn vu0_call(&mut self, addr: u16, now: Cycle) -> bool {
+            if self.vu0_slice > 0 {
+                self.vu0_calls.push((addr, now));
+                self.deadline = self.deadline.min(now + self.vu0_slice);
+            }
+            self.vu0_slice > 0
         }
     }
 
@@ -10155,6 +10247,34 @@ mod tests {
             assert!((deadline..latest).contains(&ee.at), "stopped at {}", ee.at);
         }
         assert_eq!(bus.helper_calls, 2);
+    }
+
+    /// A `VCALLMS` that is put off runs with its own cycle when the slice ends, and one that
+    /// brings the machine's deadline forward ends the slice there.
+    #[test]
+    fn a_vcallms_put_off_keeps_its_cycle_and_its_deadline() {
+        for (slice, end) in [(500, 500), (5_000, 1_000)] {
+            let mut bus = Vu0MockBus::new();
+            bus.vu0_slice = slice;
+            // addiu $2, $2, 1 twice, VCALLMS 0x40, then a loop.
+            let words = [0x2442_0001, 0x2442_0001, 0x4A00_0238, 0x2442_0001, 0x1000_FFFE, 0];
+            bus.write_words(0x1000, &words);
+            let mut jit = EeJit::new().expect("EeJit initializes");
+            // The first run compiles both blocks, so the second stays in them.
+            for start in [0, 10_000] {
+                bus.deadline = Cycle::MAX;
+                let mut ee = Ee::new();
+                ee.cop0.status = status::CU2;
+                (ee.at, ee.cop0.timer.at) = (start, start);
+                (ee.pc, ee.next_pc) = (0x8000_1000, 0x8000_1004);
+                let target = start + 1_000;
+                jit.run_slice(&mut ee, target, u32::MAX, u32::MAX, &mut bus, |_, b| b.deadline);
+                assert_eq!(bus.vu0_calls.pop(), Some((0x40, start + 2)));
+                let end = start + end;
+                assert!((end..end + 10).contains(&ee.at), "stopped at {}", ee.at);
+            }
+            assert_eq!(bus.helper_calls, 0);
+        }
     }
 
     #[test]

@@ -3399,6 +3399,30 @@ impl EeBus for BusView<'_> {
         true
     }
 
+    #[inline]
+    fn vu0_has_ended(&mut self, now: Cycle) -> bool {
+        #[cfg(test)]
+        if tests::VU0_AT_ONCE.get() {
+            return false;
+        }
+        self.catch_up_vu0_on_access(now);
+        let vu0 = &mut self.vus.vu0;
+        if vu0.running {
+            return false;
+        }
+        vu0.interlock_released = false;
+        true
+    }
+
+    #[inline]
+    fn vu0_slice(&self) -> Cycle {
+        #[cfg(test)]
+        if tests::VU0_AT_ONCE.get() {
+            return 0;
+        }
+        self.slice_cycles
+    }
+
     fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle) {
         if self.vus.vu0.running || self.vus.vu0.fdiv.busy || self.vus.vu0.efu.busy {
             self.catch_up_vu0_on_access(now);
@@ -7028,6 +7052,187 @@ mod tests {
                 assert_eq!(run(true), run(false), "{late} cycles later, dividing: {divides}");
             }
         }
+    }
+
+    thread_local! {
+        /// Compiled code starts each microprogram at once, and the bus makes every transfer.
+        pub(super) static VU0_AT_ONCE: core::cell::Cell<bool> =
+            const { core::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn a_transfer_after_the_end_of_a_microprogram_leaves_vu0_as_the_bus_does() {
+        use ps2_types::bus::EeBus;
+
+        // QMTC2.I vf9
+        let run = |short: bool| {
+            let mut m = Machine::new(PowerOn::default(), false);
+            let vu0 = &mut m.vus.vu0;
+            for (i, upper) in [0x2FF | 1 << 29, 0x2FF | 1 << 30, 0x2FF].into_iter().enumerate() {
+                vu0.write_micro_pair(i, upper, 0x8000_033C);
+            }
+            vu0.at = 100;
+            vu0.start_micro(0);
+            m.vu0_micro_active = true;
+            let (_, mut view) = m.split_ee();
+            if short {
+                assert!(!view.vu0_has_ended(102), "it runs in cycle 102");
+                assert!(view.vu0_has_ended(110));
+                view.vus.vu0.vf[9] = [7; 4];
+            } else {
+                view.exec_cop2(0x48A0_4801, [7; 4], 110);
+            }
+            (m.vus.vu0.clone(), m.vu0_micro_active, m.vifs.vif0.signals.vu_running)
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    /// Programs of the EE that start microprograms and look at VU0 in every way, stopped again
+    /// and again: compiled code puts the start off, and nothing may show it.
+    #[test]
+    fn nothing_shows_that_the_start_of_a_microprogram_is_put_off() {
+        const NOP: (u32, u32) = (0x0000_02FF, 0x8000_033C);
+        const E: u32 = 1 << 30;
+        const M: u32 = 1 << 29;
+        const D: u32 = 1 << 28;
+        const LENGTH: usize = 600;
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut random = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) as u32 % n
+        };
+        // vf[d] = vf[s] + vf[t] and vf[s] * vf[t], of vf1 to vf4
+        let sum = |d: u32, s: u32, t: u32, mul: bool| {
+            0xF << 21 | t << 16 | s << 11 | d << 6 | if mul { 0x2A } else { 0x28 }
+        };
+        let store = 1 << 25 | 0xF << 21 | 2 << 11; // SQ vf2, 0(vi0)
+        let load = 0xF << 21 | 3 << 16 | 1; // LQ vf3, 1(vi0)
+        let divide = 0x40 << 25 | 3 << 16 | 2 << 11 | 0x0E << 6 | 0x3C; // DIV Q, vf2x, vf3x
+        let less = 0x40 << 25 | 1 << 16 | 1 << 11 | 0x1F << 6 | 0x32; // IADDI vi1, vi1, -1
+        let again = 0x29 << 25 | 1 << 11 | 0x7FD; // IBNE vi1, vi0, -3
+        let start = 0x40 << 25 | 1 << 16 | 3 << 6 | 0x32; // IADDI vi1, vi0, 3
+        let programs: [Vec<(u32, u32)>; 7] = [
+            vec![(sum(1, 1, 2, false) | E, NOP.1), NOP],
+            vec![(sum(2, 1, 3, false), load), (sum(3, 2, 2, true), store), (NOP.0 | E, NOP.1), NOP],
+            vec![
+                (sum(4, 1, 2, true), NOP.1),
+                (NOP.0 | M, NOP.1),
+                (sum(1, 4, 3, false), store),
+                NOP,
+                (NOP.0 | E, NOP.1),
+                (sum(2, 1, 1, false), NOP.1),
+            ],
+            vec![NOP, NOP, (sum(3, 1, 4, false) | E | M, NOP.1), (sum(2, 1, 1, false), NOP.1)],
+            vec![
+                (NOP.0, start),
+                NOP,
+                (NOP.0, less),
+                NOP,
+                (NOP.0, again),
+                NOP,
+                (NOP.0 | E, NOP.1),
+                NOP,
+            ],
+            vec![(NOP.0, divide), (sum(2, 3, 4, false), NOP.1), (NOP.0 | E, NOP.1), NOP],
+            vec![NOP, (NOP.0 | D, NOP.1), (sum(4, 3, 3, false), NOP.1), (NOP.0 | E, NOP.1), NOP],
+        ];
+        let mut starts = 0;
+        for round in 0..60 {
+            let mut code = Vec::new();
+            while code.len() < LENGTH {
+                let (rt, vf, i) = (8 + random(4), 1 + random(4), random(2));
+                let cop2 = |rs: u32, rt: u32, rd: u32, i: u32| {
+                    0x4800_0000 | rs << 21 | rt << 16 | rd << 11 | i
+                };
+                match random(24) {
+                    0..=4 => {
+                        starts += 1;
+                        code.push(0x4A00_0038 | (random(7) * 16) << 6);
+                    }
+                    5 | 6 => code.push(cop2(5, rt, vf, 1)),
+                    7 => code.push(cop2(5, rt, vf, 0)),
+                    8 | 9 => code.push(cop2(1, rt, vf, i)),
+                    10 => code.push(cop2(2, rt, [1, 16, 17, 22, 26, 29][random(6) as usize], i)),
+                    11 => code.push(cop2(6, rt, [1, 16, 21, 22][random(4) as usize], i)),
+                    // CTC2 of FBRST: stops at the D bit from now on, or not
+                    12 => code.push(cop2(6, 12 + random(2), 28, 0)),
+                    // LQC2 and SQC2 in RAM, by $16
+                    13 => code.push(0xDA00_0000 | vf << 16 | (random(4) * 16)),
+                    14 => code.push(0xFA00_0000 | vf << 16 | (random(4) * 16)),
+                    // LW and SW in VU0's data memory, by $17, and LW of VIF0_STAT, by $18
+                    15 => code.push(0x8E20_0000 | rt << 16 | (random(8) * 4)),
+                    16 => code.push(0xAE20_0000 | rt << 16 | (random(8) * 4)),
+                    17 => code.push(0x8E40_0000 | rt << 16),
+                    // VWAITQ, VDIV Q, vf1x, vf2x, VMAX vf3, vf1, vf2, VCALLMSR
+                    18 => code.push(0x4A00_03BF),
+                    19 => code.push(0x4A02_0BBC),
+                    20 => code.push(0x4BE2_08EB),
+                    21 => code.push(0x4A00_0039),
+                    // A block ends.
+                    22 => code.extend([0x1000_0001, 0]),
+                    _ => code.extend((0..random(12)).map(|_| 0x2508_0001)),
+                }
+            }
+            code.extend([0x1000_FFFF, 0]);
+            let cuts: Vec<Cycle> = (0..40).map(|_| 1 + Cycle::from(random(90))).collect();
+            let machine = || {
+                let mut m = Machine::new(PowerOn::default(), false);
+                m.iop_active = false;
+                // A call moves the end of a slice in every second program.
+                m.set_slice_cycles(if round % 2 == 0 { DEFAULT_PROCESSOR_SLICE } else { 24 });
+                for (n, pairs) in programs.iter().enumerate() {
+                    for (i, &(upper, lower)) in pairs.iter().enumerate() {
+                        m.vus.vu0.write_micro_pair(n * 16 + i, upper, lower);
+                    }
+                }
+                for (i, vf) in m.vus.vu0.vf[1..5].iter_mut().enumerate() {
+                    *vf = [(i as f32 + 1.5).to_bits(); 4];
+                }
+                for (i, word) in code.iter().enumerate() {
+                    m.bus.ram[0x10_0000 + i * 4..][..4].copy_from_slice(&word.to_le_bytes());
+                }
+                for (r, value) in [
+                    (8, 0x3F80_0000u64),
+                    (9, 0x4000_0000),
+                    (10, 2),
+                    (11, 0x4040_0000),
+                    (12, 4),
+                    (13, 0),
+                ] {
+                    m.ee.gpr[r].lo = value;
+                }
+                m.ee.gpr[16].lo = 0xFFFF_FFFF_8020_0000;
+                m.ee.gpr[17].lo = 0xFFFF_FFFF_B100_4000;
+                m.ee.gpr[18].lo = 0xFFFF_FFFF_B000_3800;
+                m.ee.cop0.status = 1 << 30;
+                (m.ee.pc, m.ee.next_pc) = (0x8010_0000, 0x8010_0004);
+                m
+            };
+            let run = |m: &mut Machine, cycles: Cycle| {
+                let _ = m.run_headless_with_options(RunOptions {
+                    max_frames: 1,
+                    max_cycles: Some(cycles),
+                    ..RunOptions::default()
+                });
+            };
+            let (mut compiled, mut at_once) = (machine(), machine());
+            for (n, &cut) in cuts.iter().enumerate() {
+                run(&mut compiled, cut);
+                VU0_AT_ONCE.set(true);
+                run(&mut at_once, cut);
+                VU0_AT_ONCE.set(false);
+                let what = format!("program {round}, stop {n}");
+                assert_eq!((compiled.now, compiled.ee.pc), (at_once.now, at_once.ee.pc), "{what}");
+                assert_eq!(compiled.vus.vu0, at_once.vus.vu0, "{what}");
+                assert_eq!(compiled.deadline.at(), at_once.deadline.at(), "{what}");
+                assert_eq!(compiled.ee.gpr, at_once.ee.gpr, "{what}");
+                assert!(compiled.bus.ram == at_once.bus.ram, "{what}");
+            }
+            assert!(compiled.ee_jit_stats().is_some_and(|s| s.entries > 0));
+        }
+        assert!(starts > 2000);
     }
 
     /// ps2tek, "Upper Instructions": the `M` bit ends the wait of one `QMTC2.I` or `CTC2.I`.

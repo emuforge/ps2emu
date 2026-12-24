@@ -245,6 +245,20 @@ pub trait EeBus: Device {
         false
     }
 
+    /// Brings VU0 up to `now` for a `QMTC2.I`, and says whether that can go on without a wait
+    /// because no microprogram runs any more. Compiled code then writes the register.
+    #[inline]
+    fn vu0_has_ended(&mut self, _now: Cycle) -> bool {
+        false
+    }
+
+    /// The most cycles from [`Self::vu0_call`] to the machine's next deadline. With 0 compiled
+    /// code puts no call off.
+    #[inline]
+    fn vu0_slice(&self) -> Cycle {
+        0
+    }
+
     /// Snapshot of `(irq_and_cpcond0_bits, deadline_cycle)` used by zero-exit
     /// JIT MMIO helpers to detect whether an I/O access changed `INT0`, `INT1`,
     /// `CPCOND0`, or tightened the machine deadline.
