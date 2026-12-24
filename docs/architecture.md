@@ -88,7 +88,8 @@ catches up, so no clock can drift. Time is counted in EE cycles everywhere, on t
   short a slice has to be is **not known**: custom SIF ELFs, ps2autotests' VU tests and games will settle it,
   and the value goes here with the test that set it. The defaults, in EE cycles, are 4,096 for VU0, 8,192 for the
   I/O processor, and 256 for VU1 while it runs with the DMAC (`GfxMode::Lockstep` and the interpreters). With 4,096
-  for VU1, Soulcalibur II took 99 % of a field to draw a picture instead of 65 %, and made one every two fields.
+  for VU1, a game that sends many short programs took 99 % of a field to draw a picture instead of 65 %, and made one
+  every two fields.
 - **Known gaps of the graphics thread:** interrupts of the GS arrive late while DMA ends early, and the two offset each
   other. A `DIRECT` right after an `MSCAL` or `MPG` can go before an earlier `XGKICK`. Details are in
   [The graphics thread](#the-graphics-thread).
@@ -120,8 +121,8 @@ stays with the EE. The two sides share no memory.
 - **DMA end** comes when the data has left memory, with up to 65,536 quadwords waiting in front of each of VIF1
   and PATH3. A burst names how much of the other stream has to be taken before it, which keeps their order.
 - **Known gap: two errors that nearly cancel.** An interrupt for SIGNAL or FINISH reaches the EE up to 5 batches late,
-  41,340 cycles at most in the games measured. DMA ends early, as nothing waits for a full FIFO. Soulcalibur II sends
-  about 38 pieces a picture, and the handler of SIGNAL starts the next one, so both change how long a picture takes: 64.2 %
+  41,340 cycles at most in the games measured. DMA ends early, as nothing waits for a full FIFO. A game can send
+  its picture in about 38 pieces, where the handler of SIGNAL starts the next one. Then both change how long a picture takes: 64.2 %
   of a field on the graphics thread, 61.8 % in lockstep with a slice of 16 cycles, and 51.6 % on the graphics thread
   with interrupts at most 4,452 cycles late. So the two have to be corrected together.
 - **SIGNAL.** A second one waits until the EE has cleared the first in `CSR`.
