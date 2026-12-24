@@ -69,9 +69,9 @@ and what is missing here. Take a row out when a test shows that it is kept.
 | | Missing |
 |---|---|
 | 3 | `ps2-bios` Stage 3 is complete (`PADMAN` `libpad` VBlank DualShock 2 DMA, `SDRDRV` 18-command forwarding, and `CDVDFSV` `sceCdReadIOPm` implemented); remaining commercial-disc SIF RPC wire formats (`MCSERV`, `PADMAN` rumble, and newer disc `FILEIO`/`CDVDFSV` subfunctions) will be added one finding per call from owner boundary runs and playtests |
-| 7 | remaining hardware subsystems and edge cases: SPU2 reverb, intra-page GS VRAM swizzle, and VU1 EFU 1-2 ULP reciprocal/Booth rounding internals (`efu.elf` 198/208 exact) |
+| 7 | remaining hardware subsystems and edge cases: SPU2 reverb, intra-page GS VRAM swizzle, and the last place of the VU1 EFU's divider (`efu.elf` 202/208 exact) |
 | 8 | bit-exact interpreter, scheduler, `x86_64` (Linux/Windows) and `AArch64` (+ 128-bit NEON) EE/VU/IOP JIT, and GS/Vulkan optimizations recorded in [Performance](performance.md); automatic speed standard and WebAssembly target remain pending |
-| 9 | remaining 1 / 55 EE `ps2autotests` mismatch (`vu/lower/efu.elf` at 198/208 lines within 1-2 ULPs; `SingleStepTests/r3000` 55,000 / 55,000, EE `ps2autotests` 54 / 55 exact with 55 / 55 clean `stop="exit"`, and IOP `ps2autotests` 23 / 23 clean `stop="exit"` and 23 / 23 exact through `-- TEST END` now pass), custom freestanding ELFs for subsystems absent from `ps2autotests`, and playtest sweeps on owners' libraries |
+| 9 | remaining 1 / 55 EE `ps2autotests` mismatch (`vu/lower/efu.elf` at 202/208 lines, the others off by 1 ULP; `SingleStepTests/r3000` 55,000 / 55,000, EE `ps2autotests` 54 / 55 exact with 55 / 55 clean `stop="exit"`, and IOP `ps2autotests` 23 / 23 clean `stop="exit"` and 23 / 23 exact through `-- TEST END` now pass), custom freestanding ELFs for subsystems absent from `ps2autotests`, and playtest sweeps on owners' libraries |
 | 10 | nothing is missing (`ATTRIBUTION.md` names each source and license, enforced by `cargo deny check`) |
 
 ## Known gaps and guesses
@@ -84,8 +84,8 @@ and what is missing here. Take a row out when a test shows that it is kept.
   `EMULATOR_MECHACON_VERSION = 00020603h`, `EMULATOR_FORBID_DVD_RESULT = 0x05`,
   `EMULATOR_OPEN_CONFIG_RESULT = 0x00`) rest on values that ps2tek credits to emulator behavior rather than
   hardware measurement, and remain marked for hardware/test-program verification ([CD/DVD](hw/cdvd.md)).
-- **Deferred hardware detail awaiting public sources or tests:** VU1 EFU internal reciprocal and Booth
-  carry-in rounding on the final 10 entries of `efu.elf` ([VU](hw/vu.md)), SPU2 reverb
+- **Deferred hardware detail awaiting public sources or tests:** the VU1 EFU's divider
+  on the final 6 entries of `efu.elf` ([VU](hw/vu.md)), SPU2 reverb
   ([SPU2](hw/spu2.md)), SIO2 multitap (`21h`) subcommands and MagicGate (`F0h`) XOR
   ([SIO2](hw/sio2.md)), and intra-page GS VRAM swizzle tables ([GS](hw/gs.md)).
 - Each page in [the hardware](hw/README.md) lists what is not known for its part.

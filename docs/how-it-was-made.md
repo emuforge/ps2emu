@@ -159,8 +159,8 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
   (`build-android.sh` signed APK).
 - **Not verified yet:** no hardware console measurements have been run; live `compare` /
   `boundary-diff` against an owner's local BIOS dump runs on the owner's machine only; 1 / 55
-  pinned EE `ps2autotests` ELF (`vu/lower/efu.elf`) has 10 remaining 1-2 ULP lines awaiting
-  hardware verification of VU1 EFU internal reciprocal and Booth carry-in rounding; SPU2 reverb and
+  pinned EE `ps2autotests` ELF (`vu/lower/efu.elf`) has 6 remaining 1 ULP lines, as the
+  VU1 EFU's divider is not known; SPU2 reverb and
   intra-page GS VRAM/CLUT swizzle remain deferred.
 - CI does not run commercial games or retail BIOS dumps. Per-game results belong only in the
   compatibility database (`ps2emu-compatibility`) and never in this repository.

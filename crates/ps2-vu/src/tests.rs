@@ -1331,10 +1331,14 @@ fn vu1_efu_binary_microprogram_matches_efu_expected_vectors() {
     assert_eq!(run_efu(enc_lower_sp2(FieldMask::XYZ.0, 0, 0, 1, 0x73D), max_mant), 0x3DAA_AAAC);
     assert_eq!(run_efu(enc_lower_sp2(FieldMask::XYZW.0, 0, 0, 1, 0x77E), max_mant), 0x40FF_FFFE);
 
-    // ESIN (0x7FC, FIELD_Z) on pi and 3pi/2
+    // ESIN (0x7FC, FIELD_Z). The last four need the carry that the multiplier loses.
     let esin_z = enc_lower_sp2(Bc::Z as u8, 0, 0, 1, 0x7FC);
     assert_eq!(run_efu(esin_z, pi), 0x3B56_5DE0);
     assert_eq!(run_efu(esin_z, three_pi_2), 0xBF1A_9934);
+    assert_eq!(run_efu(esin_z, [0x3F80_0000; 4]), 0x3F57_6AA4);
+    assert_eq!(run_efu(esin_z, neg_one), 0xBF57_6AA4);
+    assert_eq!(run_efu(esin_z, dec), 0x3F68_C815);
+    assert_eq!(run_efu(esin_z, max_mant), 0x3F68_C816);
 
     // Verify lazy catch-up matches single-cycle stepping on a binary VU1 EFU microprogram.
     let mut vu = Vu::new(Unit::Vu1);
@@ -1371,37 +1375,46 @@ fn catch_up_until_vif_ready_stops_at_exact_completion_cycle() {
 
 #[test]
 fn efu_mul_closed_form_matches_13_row_radix4_booth_reference() {
+    fn add3([a, b, c]: [u64; 3]) -> [u64; 2] {
+        [a ^ b ^ c, ((a & b) | (a & c) | (b & c)) << 1]
+    }
+    fn add4([a, b, c, d]: [u64; 4]) -> [u64; 2] {
+        let [s, c] = add3([a, b, c]);
+        add3([s, c, d])
+    }
+    // All 13 rows in 64 columns, the whole tree, and a last adder without the low 9 columns.
     fn efu_mul_ref(a: u32, b: u32) -> u32 {
-        let sa = (a >> 31) != 0;
-        let sb = (b >> 31) != 0;
+        let sign_bit = (a ^ b) & 0x8000_0000;
         let ea = ((a >> 23) & 0xFF) as i32;
         let eb = ((b >> 23) & 0xFF) as i32;
-        let sign_bit = if sa ^ sb { 0x8000_0000 } else { 0 };
         if ea == 0 || eb == 0 {
             return sign_bit;
         }
         let ma = i64::from((1u32 << 23) | (a & 0x007F_FFFF));
         let mb = (1u32 << 23) | (b & 0x007F_FFFF);
-        let b_ext = mb << 1;
-        let mut total = 0i64;
-        for i in 0..13u32 {
-            let shift = 2 * i;
-            let d: i64 = match (b_ext >> shift) & 7 {
-                0 | 7 => 0,
-                1 | 2 => 1,
-                3 => 2,
-                4 => -2,
-                _ => -1,
-            };
-            let (row, cin) = if d >= 0 {
-                ((d * ma) << shift, 0)
-            } else {
-                ((d * ma - 1) << shift, if shift >= 3 { 1i64 << shift } else { 0 })
-            };
-            total += (row & !7) + cin;
+        let mut rows = [0u64; 13];
+        for i in 0..13 {
+            let digit = [0, 1, 1, 2, -2, -1, -1, 0][(((mb << 1) >> (2 * i)) & 7) as usize];
+            // The complement of a negative row, and its +1 in the next row.
+            rows[i] |= ((digit * ma - i64::from(digit < 0)) << (2 * i)) as u64;
+            if digit < 0 {
+                rows[i + 1] |= 1 << (2 * i);
+            }
         }
+        let exact = (ma * i64::from(mb)) as u64;
+        assert_eq!(rows.iter().fold(0u64, |sum, &row| sum.wrapping_add(row)), exact);
+
+        let [a0, a1] = add4([rows[0], rows[1], rows[2], rows[3]]);
+        let [b0, b1] = add4([rows[5], rows[6], rows[7], rows[8]]);
+        let [c0, c1] = add4([rows[9], rows[10], rows[11], rows[12]]);
+        let [d0, d1] = add4([a0, a1, b0, b1]);
+        let [e0, e1] = add3([c0, c1, rows[4]]);
+        let [s, c] = add4([d0, d1, e0, e1]);
+        assert_eq!(s.wrapping_add(c), exact);
+        let total = (s & !0x1FF).wrapping_add(c & !0x1FF);
+
         let mut exp = ea + eb - 127;
-        let sig = if total >= (1i64 << 47) {
+        let sig = if total >= (1u64 << 47) {
             exp += 1;
             (total >> 24) as u32
         } else {
@@ -1416,29 +1429,36 @@ fn efu_mul_closed_form_matches_13_row_radix4_booth_reference() {
         sign_bit | ((exp as u32) << 23) | (sig & 0x007F_FFFF)
     }
 
+    let same =
+        |a, b| assert_eq!(crate::float::efu_mul(a, b), efu_mul_ref(a, b), "{a:08X} x {b:08X}");
     // Exhaustive over all 16x16 low-4-bit mantissa patterns around key boundaries.
     let bases = [0x3F80_0000u32, 0x3FFF_FFF0, 0xBF80_0000, 0x4000_0000, 0x7F7F_FFF0, 0x0080_0000];
     for &ba in &bases {
         for &bb in &bases {
             for lo_a in 0..16u32 {
                 for lo_b in 0..16u32 {
-                    let a = ba | lo_a;
-                    let b = bb | lo_b;
-                    assert_eq!(crate::float::efu_mul(a, b), efu_mul_ref(a, b));
+                    same(ba | lo_a, bb | lo_b);
                 }
             }
         }
     }
-    // 4,096 deterministic pseudo-random pairs spanning signs, exponents, denormals, exp=255.
+    // Fractions that end in zeros: the lost carry shows in their products.
+    for a in [0x3F80_0000, 0x3FA0_0000, 0x3FC0_0000, 0x3FFF_F000] {
+        for low in 0..0x4000 {
+            same(a, 0x3F80_0000 | low);
+            same(0x3F80_0000 | low, a);
+        }
+    }
+    // Deterministic pseudo-random pairs spanning signs, exponents, denormals, exp=255.
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut next_u32 = || {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (state >> 32) as u32
     };
     for _ in 0..4096 {
-        let a = next_u32();
-        let b = next_u32();
-        assert_eq!(crate::float::efu_mul(a, b), efu_mul_ref(a, b));
+        let (a, b) = (next_u32(), next_u32());
+        same(a, b);
+        same(a & 0xFFFF_F000, b & 0xFF80_0FFF);
     }
 }
 
