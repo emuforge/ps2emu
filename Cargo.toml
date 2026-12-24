@@ -63,3 +63,6 @@ opt-level = 1
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
+
+[patch."https://github.com/emuforge/forge"]
+forge-jit-memory = { path = "../forge/crates/forge-jit-memory" }

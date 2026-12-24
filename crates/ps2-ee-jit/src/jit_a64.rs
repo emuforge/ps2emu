@@ -11,11 +11,14 @@
 use core::mem::offset_of;
 use std::collections::HashMap;
 
-use forge_jit_memory::CodeMemory;
+use forge_jit_memory::{CodeMemory, FastmemGuard, FaultInfo};
 use ps2_code_parts::{CodeParts, Dropped};
 use ps2_ee::Ee;
 use ps2_ee::cache::Caches;
-use ps2_ee::cop0::{AccessKind, Cop0, Cop0Timer, Privilege, Translation, reg as cop0_reg, status};
+use ps2_ee::cop0::{
+    AccessKind, Cop0, Cop0Timer, ExcCode, Level1Kind, Privilege, Translation, pccr,
+    reg as cop0_reg, status,
+};
 use ps2_ee::decode::{Word, decode_mmi, op, regimm, special};
 use ps2_ee::mmi::MmiRegs;
 use ps2_ee::reg::Reg128;
@@ -63,6 +66,11 @@ const EXIT_NEAR_LIMIT: u32 = 2;
 const EXIT_INTERP_STEP: u32 = 3;
 const EXIT_SMC: u32 = 4;
 
+const SYSTEM_GO_ON: u32 = 0;
+const SYSTEM_INTERRUPT: u32 = 1;
+const SYSTEM_INTERPRET: u32 = 2;
+const COP0_ERET: u8 = 0x18;
+
 /// Pinned callee-saved host registers across compiled blocks (AAPCS64):
 /// - `X19`: `ctx` (`*mut JitContext`)
 /// - `X20`: `gpr_ptr` (`*mut Reg128`)
@@ -96,6 +104,23 @@ const ALLOC_REGS: [Reg; MAX_ALLOC_SLOTS] = [Reg::X25, Reg::X26, Reg::X27, Reg::X
 const FAST_KUSEG_RAM: u8 = 0x01;
 const FAST_UNCACHED_RAM: u8 = 0x02;
 const FAST_KSEG_RAM: u8 = 0x04;
+const FAST_ACCEL_RAM: u8 = 0x10;
+
+/// Sorted mapping from one faulting fastmem `ldr`/`str` host PC to its in-block
+/// cold recovery stub PC. Searched lock-free inside the Unix signal handler.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FaultEntry {
+    fault_pc: usize,
+    stub_pc: usize,
+}
+
+/// Unresolved fastmem fault site recorded during block emission.
+#[derive(Clone, Copy)]
+struct PendingFault {
+    site_off: usize,
+    stub_label: Label,
+}
 
 /// Tagged direct-mapped block dispatch entry (`16` bytes, indexed by `(pc >> 2) & DISPATCH_MASK`).
 #[repr(C)]
@@ -143,9 +168,16 @@ struct JitContext {
     tmp_qword: [u32; 4],
     gpr_ptr: *mut Reg128,
     ram_ptr: *mut u8,
+    arena_ptr: *mut u8,
     scratchpad_ptr: *mut u8,
     dispatch_ptr: *const DispatchEntry,
     code_word_bitmap_ptr: *const u64,
+    code_mem_ptr: *mut CodeMemory,
+    fault_table_ptr: *const FaultEntry,
+    fault_table_len: usize,
+    last_fault_pc: usize,
+    last_fault_stub: usize,
+    backpatch_helper: *const u8,
     exit_trampoline: *const u8,
     fpu_f_ptr: *mut u32,
     cop1_helper: *const u8,
@@ -166,6 +198,7 @@ struct JitContext {
     mfc0_helper: *const u8,
     mmi_helper: *const u8,
     cache_helper: *const u8,
+    system_helper: *const u8,
     cycles: u64,
     synced_cycles: u64,
     limit: u64,
@@ -199,12 +232,70 @@ struct JitContext {
     cop0_usable: u8,
     ei_di_enabled: u8,
     vu0_idle: u8,
+    vu0_call_due: u8,
     no_stop_pc: u8,
-    _pad: [u8; 6],
+    _pad: [u8; 5],
+    vu0_call_addr: u32,
+    _vu0_call_pad: u32,
+    vu0_call_at: u64,
+    vu0_slice: u64,
     /// Precomputed `(cur_status | (cur_status << 6))` indexed by `mac_flags` (`0..256`).
     mac_to_status_lut: [u16; 256],
     /// 4 KiB physical RAM page bitmap marking pages that hold compiled blocks.
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
+}
+
+impl JitContext {
+    /// Sets the flags that compiled code tests in place of `COP0.Status`.
+    fn set_status_flags(&mut self, cop0: &Cop0) {
+        let is_kernel = cop0.privilege() == Privilege::Kernel;
+        if is_kernel {
+            self.fast_ram_flags |= FAST_KSEG_RAM;
+        } else {
+            self.fast_ram_flags &= !FAST_KSEG_RAM;
+        }
+        self.cu1_enabled = u8::from((cop0.status & status::CU1) != 0);
+        self.cu2_enabled = u8::from((cop0.status & status::CU2) != 0);
+        self.cop0_usable = u8::from(is_kernel || (cop0.status & status::CU0) != 0);
+        self.ei_di_enabled = u8::from(cop0.ei_di_enabled());
+    }
+
+    /// Brings `Random`, `Count`, and the performance counters up to `now`.
+    fn sync_cop0(&mut self, cop0: &mut Cop0, now: Cycle) {
+        let delta = now.saturating_sub(self.synced_cycles);
+        if delta > 0 {
+            cop0.tick_random_n(delta);
+            cop0.timer.catch_up(now);
+            cop0.tick_perf(delta as u32);
+            self.synced_cycles = now;
+        }
+    }
+
+    /// Starts any `VCALLMS` that compiled code put off before accessing the bus.
+    #[inline]
+    fn run_vu0_call<B: EeBus>(&mut self, bus: &mut B) {
+        if self.vu0_call_due != 0 {
+            self.vu0_call_due = 0;
+            let called = bus.vu0_call(self.vu0_call_addr as u16, self.vu0_call_at);
+            debug_assert!(called, "VU0 was free when compiled code put the call off");
+        }
+    }
+
+    /// Refreshes cached VU0 fast pointers and idle status from `bus`.
+    #[inline]
+    fn sync_vu0_fast_ptrs<B: EeBus>(&mut self, bus: &mut B) {
+        if let Some((vf, acc, q, i, mac, status)) = bus.fast_vu0_ptrs_mut() {
+            self.vu0_vf_ptr = vf.as_mut_ptr();
+            self.vu0_acc_ptr = acc as *mut [u32; 4];
+            self.vu0_q_ptr = q as *mut u32;
+            self.vu0_i_ptr = i as *mut u32;
+            self.vu0_mac_ptr = mac as *mut u16;
+            self.vu0_status_ptr = status as *mut u16;
+            self.vu0_idle = 1;
+        } else {
+            self.vu0_idle = 0;
+        }
+    }
 }
 
 const OFF_LANE_MASKS: u32 = offset_of!(JitContext, lane_masks) as u32;
@@ -224,9 +315,12 @@ const OFF_FTOI12_LIMIT: u32 = offset_of!(JitContext, ftoi12_limit) as u32;
 const OFF_FTOI15_LIMIT: u32 = offset_of!(JitContext, ftoi15_limit) as u32;
 const OFF_GPR_PTR: u32 = offset_of!(JitContext, gpr_ptr) as u32;
 const OFF_RAM_PTR: u32 = offset_of!(JitContext, ram_ptr) as u32;
+const OFF_ARENA_PTR: u32 = offset_of!(JitContext, arena_ptr) as u32;
 const OFF_SCRATCHPAD_PTR: u32 = offset_of!(JitContext, scratchpad_ptr) as u32;
 const OFF_DISPATCH_PTR: u32 = offset_of!(JitContext, dispatch_ptr) as u32;
 const OFF_CODE_WORD_BITMAP_PTR: u32 = offset_of!(JitContext, code_word_bitmap_ptr) as u32;
+const OFF_LAST_FAULT_PC: u32 = offset_of!(JitContext, last_fault_pc) as u32;
+const OFF_BACKPATCH_HELPER: u32 = offset_of!(JitContext, backpatch_helper) as u32;
 const OFF_EXIT_TRAMPOLINE: u32 = offset_of!(JitContext, exit_trampoline) as u32;
 const OFF_FPU_F_PTR: u32 = offset_of!(JitContext, fpu_f_ptr) as u32;
 const OFF_COP1_HELPER: u32 = offset_of!(JitContext, cop1_helper) as u32;
@@ -245,6 +339,7 @@ const OFF_IO_STORE_HELPER: u32 = offset_of!(JitContext, io_store_helper) as u32;
 const OFF_MFC0_HELPER: u32 = offset_of!(JitContext, mfc0_helper) as u32;
 const OFF_MMI_HELPER: u32 = offset_of!(JitContext, mmi_helper) as u32;
 const OFF_CACHE_HELPER: u32 = offset_of!(JitContext, cache_helper) as u32;
+const OFF_SYSTEM_HELPER: u32 = offset_of!(JitContext, system_helper) as u32;
 const OFF_TMP_QWORD: u32 = offset_of!(JitContext, tmp_qword) as u32;
 const OFF_CYCLES: u32 = offset_of!(JitContext, cycles) as u32;
 const OFF_LIMIT: u32 = offset_of!(JitContext, limit) as u32;
@@ -271,6 +366,11 @@ const OFF_CPCOND0: u32 = offset_of!(JitContext, cpcond0) as u32;
 const OFF_COP0_USABLE: u32 = offset_of!(JitContext, cop0_usable) as u32;
 const OFF_EI_DI_ENABLED: u32 = offset_of!(JitContext, ei_di_enabled) as u32;
 const OFF_VU0_IDLE: u32 = offset_of!(JitContext, vu0_idle) as u32;
+const OFF_VU0_CALL_DUE: u32 = offset_of!(JitContext, vu0_call_due) as u32;
+const OFF_VU0_CALL_ADDR: u32 = offset_of!(JitContext, vu0_call_addr) as u32;
+const OFF_VU0_CALL_AT: u32 = offset_of!(JitContext, vu0_call_at) as u32;
+const OFF_VU0_SLICE: u32 = offset_of!(JitContext, vu0_slice) as u32;
+const OFF_FPU_ACC: u32 = offset_of!(JitContext, fpu_acc) as u32;
 const OFF_EXACT_LIMIT: u32 = offset_of!(JitContext, exact_limit) as u32;
 const OFF_NO_STOP_PC: u32 = offset_of!(JitContext, no_stop_pc) as u32;
 const OFF_MAC_TO_STATUS_LUT: u32 = offset_of!(JitContext, mac_to_status_lut) as u32;
@@ -800,6 +900,14 @@ struct ColdMemStub {
 struct BlockGuards {
     /// Whether user addresses below [`RAM_LEN`] are RAM. A change drops all blocks.
     kuseg_ram: bool,
+    /// Whether this block was compiled for kernel privilege (`KSEG0/1` reachable).
+    is_kernel: bool,
+    /// Whether hardware 4 GiB fastmem + `mprotect` SMC is active for this block.
+    use_fastmem: bool,
+    /// Fastmem faulting instruction sites collected while emitting this block.
+    pending_faults: Vec<PendingFault>,
+    /// Cold FPU edge-case stubs emitted at the end of the block.
+    fpu_cold: Vec<FpuCold>,
     cu1_checked: bool,
     cu2_checked: bool,
     cop0_checked: bool,
@@ -815,6 +923,20 @@ pub struct EeJit {
     code_word_bitmap: Vec<u64>,
     page_slots: Vec<Vec<u32>>,
     incoming_links: HashMap<u32, Vec<LinkSite>>,
+    /// Sorted fastmem fault table searched by the Unix signal handler.
+    fault_table: Vec<FaultEntry>,
+    /// Whether compiled blocks emit hardware fastmem accesses (`REG_RAM = arena_base`).
+    use_fastmem: bool,
+    /// Host page shift (`14` for 16 KiB Apple Silicon, `12` for 4 KiB Linux).
+    host_page_shift: usize,
+    /// Number of 4 KiB PS2 code pages inside each host page.
+    host_page_code_count: Vec<u16>,
+    /// Current OS `mprotect` read-only state per host page.
+    host_page_is_ro: Vec<bool>,
+    /// Host pages whose desired RO state may differ from `host_page_is_ro`.
+    dirty_prot_pages: Vec<usize>,
+    /// Currently enabled fastmem alias window mask (`KUSEG|UNCACHED|ACCEL|KSEG|SPR`).
+    arena_window_mask: u8,
     ctx: Box<JitContext>,
     asm: Asm,
     cached_tlb_ctx: u64,
@@ -877,9 +999,16 @@ impl EeJit {
             tmp_qword: [0; 4],
             gpr_ptr: core::ptr::null_mut(),
             ram_ptr: core::ptr::null_mut(),
+            arena_ptr: core::ptr::null_mut(),
             scratchpad_ptr: core::ptr::null_mut(),
             dispatch_ptr: dispatch.as_ptr(),
             code_word_bitmap_ptr: code_word_bitmap.as_ptr(),
+            code_mem_ptr: core::ptr::null_mut(),
+            fault_table_ptr: core::ptr::null(),
+            fault_table_len: 0,
+            last_fault_pc: 0,
+            last_fault_stub: 0,
+            backpatch_helper: jit_backpatch_helper as *const () as *const u8,
             exit_trampoline,
             fpu_f_ptr: core::ptr::null_mut(),
             cop1_helper: jit_cop1_helper as *const () as *const u8,
@@ -900,6 +1029,7 @@ impl EeJit {
             mfc0_helper: jit_mfc0_helper as *const () as *const u8,
             mmi_helper: jit_mmi_helper as *const () as *const u8,
             cache_helper: jit_cache_helper as *const () as *const u8,
+            system_helper: jit_system_helper as *const () as *const u8,
             cycles: 0,
             synced_cycles: 0,
             limit: 0,
@@ -933,8 +1063,13 @@ impl EeJit {
             cop0_usable: 0,
             ei_di_enabled: 0,
             vu0_idle: 0,
+            vu0_call_due: 0,
             no_stop_pc: 1,
-            _pad: [0; 6],
+            _pad: [0; 5],
+            vu0_call_addr: 0,
+            _vu0_call_pad: 0,
+            vu0_call_at: 0,
+            vu0_slice: 0,
             mac_to_status_lut: build_mac_to_status_lut(),
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
         });
@@ -950,6 +1085,13 @@ impl EeJit {
             code_word_bitmap,
             page_slots: vec![Vec::new(); RAM_PAGES],
             incoming_links: HashMap::new(),
+            fault_table: Vec::new(),
+            use_fastmem: false,
+            host_page_shift: 12,
+            host_page_code_count: Vec::new(),
+            host_page_is_ro: Vec::new(),
+            dirty_prot_pages: Vec::new(),
+            arena_window_mask: 0x17,
             ctx,
             asm,
             cached_tlb_ctx: u64::MAX,
@@ -984,6 +1126,13 @@ impl EeJit {
             slots.clear();
         }
         self.incoming_links.clear();
+        self.fault_table.clear();
+        for (hp, cnt) in self.host_page_code_count.iter_mut().enumerate() {
+            if *cnt != 0 {
+                *cnt = 0;
+                self.dirty_prot_pages.push(hp);
+            }
+        }
         for (w, bits) in self.ctx.code_page_bitmap.iter().enumerate() {
             let mut b = *bits;
             while b != 0 {
@@ -1034,6 +1183,15 @@ impl EeJit {
         if self.ctx.code_page_bitmap[word] == 0 {
             self.code_page_summary[word >> 6] &= !(1u64 << (word & 63));
         }
+        if self.use_fastmem {
+            let hp = (page << 12) >> self.host_page_shift;
+            if let Some(cnt) = self.host_page_code_count.get_mut(hp) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.dirty_prot_pages.push(hp);
+                }
+            }
+        }
         self.code_word_bitmap[page * 16..page * 16 + 16].fill(0);
         let mut slots = core::mem::take(&mut self.page_slots[page]);
         for &slot in &slots {
@@ -1074,7 +1232,70 @@ impl EeJit {
                 self.stats.blocks_dropped += 1;
             }
         }
+        self.fault_table.retain(|e| !old.contains(e.fault_pc as *const u8));
         self.stats.parts_dropped += 1;
+    }
+
+    /// Synchronizes hardware fastmem window protections (only when non-ERL TLB
+    /// mappings actually change) and per-host-page `PROT_READ` SMC protections
+    /// right before entering compiled AArch64 code.
+    #[inline]
+    fn sync_fastmem_state<B: EeBus>(&mut self, bus: &B, fast_flags: u8) {
+        let mut want: u8 = 0;
+        if (fast_flags & FAST_KUSEG_RAM) != 0 {
+            want |= 1 << 0;
+        }
+        if (fast_flags & FAST_UNCACHED_RAM) != 0 {
+            want |= 1 << 1;
+        }
+        if (fast_flags & FAST_ACCEL_RAM) != 0 {
+            want |= 1 << 2;
+        }
+        // Bit 4 (`0x7000_0000` scratchpad) is always kept `PROT_NONE` in `want`
+        // so SPR DMA bursts never trigger `mprotect`; scratchpad accesses backpatch
+        // once to `lbl_spr`.
+        let diff = want ^ self.arena_window_mask;
+        if diff != 0 {
+            let mut ram_enabled = false;
+            if (diff & (1 << 0)) != 0 {
+                let on = (want & (1 << 0)) != 0;
+                bus.fastmem_set_window_prot(0x0000_0000, RAM_LEN, if on { 2 } else { 0 });
+                ram_enabled |= on;
+            }
+            if (diff & (1 << 1)) != 0 {
+                let on = (want & (1 << 1)) != 0;
+                bus.fastmem_set_window_prot(0x2000_0000, RAM_LEN, if on { 2 } else { 0 });
+                ram_enabled |= on;
+            }
+            if (diff & (1 << 2)) != 0 {
+                let on = (want & (1 << 2)) != 0;
+                bus.fastmem_set_window_prot(0x3000_0000, RAM_LEN, if on { 2 } else { 0 });
+                ram_enabled |= on;
+            }
+            if (diff & (1 << 4)) != 0 {
+                bus.fastmem_set_window_prot(0x7000_0000, SCRATCHPAD_LEN as usize, 0);
+            }
+            self.arena_window_mask = want;
+            if ram_enabled {
+                let pages_per_host = 1usize << (self.host_page_shift - 12);
+                for (hp, &cnt) in self.host_page_code_count.iter().enumerate() {
+                    if cnt > 0 {
+                        bus.fastmem_protect_ram_page(hp * pages_per_host, true);
+                        self.host_page_is_ro[hp] = true;
+                    }
+                }
+            }
+        }
+        if !self.dirty_prot_pages.is_empty() {
+            let pages_per_host = 1usize << (self.host_page_shift - 12);
+            for hp in self.dirty_prot_pages.drain(..) {
+                let want_ro = self.host_page_code_count[hp] > 0;
+                if self.host_page_is_ro[hp] != want_ro {
+                    bus.fastmem_protect_ram_page(hp * pages_per_host, want_ro);
+                    self.host_page_is_ro[hp] = want_ro;
+                }
+            }
+        }
     }
 
     fn unlink_pc(&mut self, pc: u32) {
@@ -1190,6 +1411,24 @@ impl EeJit {
             return ee.run_slice(target, stop_pc0, stop_pc1, bus, next_limit_and_sync);
         }
 
+        let arena_base = bus.fastmem_arena_base().filter(|_| bus.fastmem_page_size() <= 4096);
+        let want_fastmem = arena_base.is_some();
+        if want_fastmem != self.use_fastmem {
+            self.use_fastmem = want_fastmem;
+            if want_fastmem {
+                let ps = bus.fastmem_page_size().max(4096);
+                self.host_page_shift = ps.trailing_zeros() as usize;
+                let n_hp = RAM_LEN >> self.host_page_shift;
+                self.host_page_code_count.clear();
+                self.host_page_code_count.resize(n_hp, 0);
+                self.host_page_is_ro.clear();
+                self.host_page_is_ro.resize(n_hp, false);
+                self.dirty_prot_pages.clear();
+                self.arena_window_mask = 0x17;
+            }
+            self.invalidate_all();
+        }
+
         {
             let ctx = &mut *self.ctx;
             ctx.cop2_helper = jit_cop2_helper::<B> as *const () as *const u8;
@@ -1201,6 +1440,17 @@ impl EeJit {
             ctx.stop_pc1 = stop_pc1;
             ctx.no_stop_pc = u8::from(no_stop_pc);
         }
+
+        // Install the thread-local fastmem fault handler ONCE per `run_slice`
+        // rather than per block entry.
+        let ctx_guard_ptr: *mut () = (&raw mut *self.ctx).cast();
+        let _fastmem_guard = if let Some(base) = arena_base {
+            // SAFETY: `self.ctx` is boxed at a stable heap address for the entire
+            // duration of `run_slice`, and `fastmem_fault_callback` is async-signal-safe.
+            unsafe { FastmemGuard::enter(base, fastmem_fault_callback, ctx_guard_ptr).ok() }
+        } else {
+            None
+        };
 
         loop {
             if ee.at >= limit || at_stop(ee.pc) {
@@ -1223,9 +1473,10 @@ impl EeJit {
             let is_kernel = ee.cop0.privilege() == Privilege::Kernel;
             let pc = ee.pc;
             let priv_fault = (pc & 0x8000_0000) != 0 && !is_kernel;
+            let erl_active = self.use_fastmem && (ee.cop0.status & status::ERL) != 0;
             let near_stop = (stop_pc0 != u32::MAX && stop_pc0.wrapping_sub(pc) < STOP_PC_GUARD)
                 || (stop_pc1 != u32::MAX && stop_pc1.wrapping_sub(pc) < STOP_PC_GUARD);
-            if priv_fault || near_stop {
+            if priv_fault || erl_active || near_stop {
                 self.interpret_one(ee, bus);
                 limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 continue;
@@ -1331,12 +1582,21 @@ impl EeJit {
             if is_kernel {
                 fast_flags |= FAST_KSEG_RAM;
             }
+            if self.use_fastmem {
+                self.sync_fastmem_state(bus, fast_flags);
+            }
 
             {
                 let ctx = &mut *self.ctx;
                 ctx.gpr_ptr = ee.gpr.as_mut_ptr();
                 ctx.ram_ptr = ram_ptr;
+                ctx.arena_ptr = arena_base.unwrap_or(ram_ptr);
                 ctx.scratchpad_ptr = scratchpad_ptr;
+                ctx.code_mem_ptr = &raw mut self.code.memory;
+                ctx.fault_table_ptr = self.fault_table.as_ptr();
+                ctx.fault_table_len = self.fault_table.len();
+                ctx.last_fault_pc = 0;
+                ctx.last_fault_stub = 0;
                 ctx.fpu_f_ptr = ee.cop1.fpr.as_mut_ptr();
                 ctx.bus_ptr = (bus as *mut B).cast::<()>();
                 ctx.cop0_ptr = (&mut ee.cop0) as *mut Cop0;
@@ -1371,6 +1631,8 @@ impl EeJit {
                 ctx.cop0_usable = u8::from(is_kernel || (ee.cop0.status & status::CU0) != 0);
                 ctx.ei_di_enabled = u8::from(ee.cop0.ei_di_enabled());
                 ctx.vu0_idle = vu0_idle;
+                ctx.vu0_call_due = 0;
+                ctx.vu0_slice = bus.vu0_slice();
             }
 
             self.stats.entries += 1;
@@ -1381,6 +1643,8 @@ impl EeJit {
             unsafe {
                 (self.enter_fn)(ctx_ptr, code_ptr);
             }
+            self.ctx.last_fault_pc = 0;
+            self.ctx.run_vu0_call(bus);
 
             let delta = self.ctx.cycles.saturating_sub(self.ctx.synced_cycles);
             ee.hi = self.ctx.hi;
@@ -1400,11 +1664,12 @@ impl EeJit {
                 ee.tick_cycles(delta);
             }
             self.flush_dma_dirty_pages(bus);
+            let jit_limit = self.ctx.limit;
+            limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
 
             match self.ctx.exit_reason {
                 EXIT_LIMIT => {
                     self.stats.exit_limit += 1;
-                    limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 }
                 EXIT_UNCOMPILED => {
                     let slot = ((ee.pc >> 2) & DISPATCH_MASK) as usize;
@@ -1531,7 +1796,7 @@ impl EeJit {
 
             self.asm.bind(lbl_near);
             emit_exit_const(&mut self.asm, start_pc, EXIT_NEAR_LIMIT);
-            return self.install_block(start_pc, phys_start, phys_page, 2, &[]);
+            return self.install_block(start_pc, phys_start, phys_page, 2, &[], &[]);
         }
 
         // O(1) `bc0f -1; nop` / `bc0t -1; nop` DMA wait-loop fast-forward.
@@ -1573,7 +1838,7 @@ impl EeJit {
 
             self.asm.bind(lbl_near);
             emit_exit_const(&mut self.asm, start_pc, EXIT_NEAR_LIMIT);
-            return self.install_block(start_pc, phys_start, phys_page, 2, &pending_links);
+            return self.install_block(start_pc, phys_start, phys_page, 2, &pending_links, &[]);
         }
 
         // Scan up to the first branch/jump (+ delay slot) or non-inlineable instruction.
@@ -1597,6 +1862,26 @@ impl EeJit {
         }
 
         if count == 0 {
+            let first = Word(words[0]);
+            if is_system_op(first) {
+                self.asm.clear();
+                let mut pending_links = Vec::new();
+                emit_system_block(
+                    &mut self.asm,
+                    first,
+                    start_pc,
+                    self.compiled_no_stop_pc,
+                    &mut pending_links,
+                );
+                return self.install_block(
+                    start_pc,
+                    phys_start,
+                    phys_page,
+                    1,
+                    &pending_links,
+                    &[],
+                );
+            }
             self.stats.last_cnone_pc = start_pc;
             self.stats.last_cnone_word = words[0];
             let slot = ((start_pc >> 2) & DISPATCH_MASK) as usize;
@@ -1633,6 +1918,8 @@ impl EeJit {
         let mut ra = EeRegAlloc::analyze(&words[..count], ends_with_branch, is_self_loop_candidate);
         let mut guards = BlockGuards {
             kuseg_ram: (self.cached_fast_flags & FAST_KUSEG_RAM) != 0,
+            is_kernel: start_pc >= 0x8000_0000,
+            use_fastmem: self.use_fastmem,
             ..BlockGuards::default()
         };
         let mut slow_stubs: Vec<SlowStub> = Vec::new();
@@ -1702,7 +1989,7 @@ impl EeJit {
             ra.emit_flush_mask(&mut self.asm, ra.current_dirty_mask());
             self.asm.add_imm64(REG_CYC, REG_CYC, block_len as u16);
             let fallthrough_pc = start_pc.wrapping_add(block_len * 4);
-            if stopped_at_non_inline {
+            if stopped_at_non_inline && !is_system_op(Word(words[count])) {
                 emit_exit_const(&mut self.asm, fallthrough_pc, EXIT_INTERP_STEP);
             } else {
                 emit_chain_dispatch_const(
@@ -1714,9 +2001,14 @@ impl EeJit {
             }
         }
 
+        // Emit cold FPU edge-case stubs.
+        for cold in guards.fpu_cold {
+            emit_fpu_cold(&mut self.asm, cold);
+        }
+
         // Emit cold memory translation stubs.
         for stub in cold_mem_stubs {
-            emit_cold_mem_stub(&mut self.asm, stub, &ra);
+            emit_cold_mem_stub(&mut self.asm, stub, &ra, guards.use_fastmem);
         }
 
         // Emit slow-path exit stubs.
@@ -1728,7 +2020,14 @@ impl EeJit {
         self.asm.bind(lbl_near);
         emit_exit_const(&mut self.asm, start_pc, EXIT_NEAR_LIMIT);
 
-        self.install_block(start_pc, phys_start, phys_page, block_len as u16, &pending_links)
+        self.install_block(
+            start_pc,
+            phys_start,
+            phys_page,
+            block_len as u16,
+            &pending_links,
+            &guards.pending_faults,
+        )
     }
 
     fn mark_code_page(&mut self, phys_page: usize, phys_start: u32, block_len: u16, slot: usize) {
@@ -1737,6 +2036,16 @@ impl EeJit {
         if (self.ctx.code_page_bitmap[word] & bit) == 0 {
             self.ctx.code_page_bitmap[word] |= bit;
             self.code_page_summary[word >> 6] |= 1u64 << (word & 63);
+            if self.use_fastmem {
+                let hp = (phys_page << 12) >> self.host_page_shift;
+                if let Some(cnt) = self.host_page_code_count.get_mut(hp) {
+                    let prev = *cnt;
+                    *cnt = prev.saturating_add(1);
+                    if prev == 0 {
+                        self.dirty_prot_pages.push(hp);
+                    }
+                }
+            }
         }
         let first_word = (phys_start as usize) >> 2;
         for i in 0..usize::from(block_len) {
@@ -1753,9 +2062,31 @@ impl EeJit {
         phys_page: usize,
         block_len: u16,
         pending_links: &[PendingLink],
+        pending_faults: &[PendingFault],
     ) -> Option<(*const u8, u16)> {
         let bytes = self.asm.finish();
         let code_ptr = self.code.push(bytes)?;
+
+        if !pending_faults.is_empty() {
+            let base = code_ptr as usize;
+            let mut need_sort = self
+                .fault_table
+                .last()
+                .is_some_and(|last| last.fault_pc >= base + pending_faults[0].site_off);
+            for pf in pending_faults {
+                let fault_pc = base + pf.site_off;
+                let stub_pc = base + self.asm.label_offset(pf.stub_label);
+                if let Some(last) = self.fault_table.last()
+                    && last.fault_pc >= fault_pc
+                {
+                    need_sort = true;
+                }
+                self.fault_table.push(FaultEntry { fault_pc, stub_pc });
+            }
+            if need_sort {
+                self.fault_table.sort_unstable_by_key(|e| e.fault_pc);
+            }
+        }
 
         // Resolve outgoing direct links to already-compiled targets and record link sites.
         for pl in pending_links {
@@ -1885,7 +2216,7 @@ fn emit_trampolines(
     asm.msr_fpcr(SCR4);
     asm.mov_reg64(REG_CTX, Reg::X0);
     asm.ldr64_imm(REG_GPR, REG_CTX, OFF_GPR_PTR);
-    asm.ldr64_imm(REG_RAM, REG_CTX, OFF_RAM_PTR);
+    asm.ldr64_imm(REG_RAM, REG_CTX, OFF_ARENA_PTR);
     asm.ldr64_imm(REG_CYC, REG_CTX, OFF_CYCLES);
     asm.ldr64_imm(REG_LIM, REG_CTX, OFF_LIMIT);
     asm.ldr64_imm(REG_DISP, REG_CTX, OFF_DISPATCH_PTR);
@@ -2223,6 +2554,127 @@ const fn is_inline_neon_mmi(w: Word) -> bool {
         0x29 => matches!(w.sa(), 0x0A | 0x0E | 0x12 | 0x13),
         _ => false,
     }
+}
+
+#[inline]
+fn is_system_op(w: Word) -> bool {
+    match w.op() {
+        op::SPECIAL => w.funct() == special::SYSCALL,
+        op::COP0 => match w.rs() {
+            0x04 => matches!(w.rd() as u8, cop0_reg::EPC | cop0_reg::STATUS),
+            0x10 => w.funct() == COP0_ERET,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Emits a 1-instruction compiled block for `SYSCALL`, `ERET`, `MTC0 EPC`, or `MTC0 Status`,
+/// chaining directly to the next target with zero interpreter exits.
+fn emit_system_block(
+    a: &mut Asm,
+    w: Word,
+    pc: u32,
+    no_stop_pc: bool,
+    pending_links: &mut Vec<PendingLink>,
+) {
+    let next_pc = pc.wrapping_add(4);
+    let lbl_slow = a.new_label();
+    let is_mtc0 = w.op() == op::COP0 && w.rs() == 0x04;
+
+    if w.op() == op::COP0 {
+        a.ldrb_imm(SCR0, REG_CTX, OFF_COP0_USABLE);
+        a.cbz32(SCR0, lbl_slow);
+    }
+
+    if is_mtc0 && w.rd() as u8 == cop0_reg::EPC {
+        if w.rt() == 0 {
+            a.movz32(SCR1, 0, 0);
+        } else {
+            a.ldr32_imm(SCR1, REG_GPR, gpr_lo(w.rt()));
+        }
+        a.ldr64_imm(SCR0, REG_CTX, OFF_COP0_PTR);
+        a.str32_imm(SCR1, SCR0, OFF_COP0_EPC);
+        a.add_imm64(REG_CYC, REG_CYC, 1);
+        emit_chain_dispatch_const(a, next_pc, no_stop_pc, pending_links);
+    } else {
+        a.mov_imm32(SCR0, pc);
+        a.str32_imm(SCR0, REG_CTX, OFF_PC);
+        if is_mtc0 {
+            if w.rt() == 0 {
+                a.movz32(Reg::X2, 0, 0);
+            } else {
+                a.ldr32_imm(Reg::X2, REG_GPR, gpr_lo(w.rt()));
+            }
+        } else {
+            a.movz32(Reg::X2, 0, 0);
+        }
+        a.mov_reg64(Reg::X0, REG_CTX);
+        a.mov_imm32(Reg::X1, w.0);
+        a.mov_reg64(Reg::X3, REG_CYC);
+        emit_blr_with_host_fpcr(a, OFF_SYSTEM_HELPER);
+        a.cmp_imm32(Reg::X0, SYSTEM_INTERPRET as u16);
+        a.b_cond(Cond::Eq, lbl_slow);
+        a.add_imm64(REG_CYC, REG_CYC, 1);
+        a.ldr32_imm(SCR_TARGET, REG_CTX, OFF_PC);
+        let lbl_go = a.new_label();
+        a.cmp_imm32(Reg::X0, SYSTEM_GO_ON as u16);
+        a.b_cond(Cond::Eq, lbl_go);
+        // Interrupt pending: exit cleanly to Rust at `ctx.pc`.
+        a.add_imm32(SCR0, SCR_TARGET, 4);
+        a.str32_imm(SCR0, REG_CTX, OFF_NEXT_PC);
+        a.strb_imm(Reg::Xzr, REG_CTX, OFF_IN_DELAY_SLOT);
+        a.movz32(SCR0, EXIT_LIMIT as u16, 0);
+        a.str32_imm(SCR0, REG_CTX, OFF_EXIT_REASON);
+        emit_jump_exit(a);
+
+        a.bind(lbl_go);
+        if is_mtc0 {
+            emit_chain_dispatch_const(a, next_pc, no_stop_pc, pending_links);
+        } else {
+            emit_chain_dispatch(a, no_stop_pc);
+        }
+    }
+
+    a.bind(lbl_slow);
+    a.mov_imm32(SCR0, pc);
+    a.str32_imm(SCR0, REG_CTX, OFF_PC);
+    a.mov_imm32(SCR0, next_pc);
+    a.str32_imm(SCR0, REG_CTX, OFF_NEXT_PC);
+    a.strb_imm(Reg::Xzr, REG_CTX, OFF_IN_DELAY_SLOT);
+    a.movz32(SCR0, EXIT_INTERP_STEP as u16, 0);
+    a.str32_imm(SCR0, REG_CTX, OFF_EXIT_REASON);
+    emit_jump_exit(a);
+}
+
+#[inline]
+const fn is_vcallms(word: u32) -> bool {
+    word >> 25 == 0x25 && (word & 0x3F) == 0x38
+}
+
+#[inline]
+const fn vcallms_addr(word: u32) -> u16 {
+    (((word >> 6) as u16) & 0x7FFF).wrapping_mul(8)
+}
+
+/// Defers a `VCALLMS` when VU0 is idle and its slice does not tighten `REG_LIM`.
+fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: u32, lbl_helper: Label) {
+    a.ldr64_imm(SCR1, REG_CTX, OFF_VU0_SLICE);
+    a.cbz64(SCR1, lbl_helper);
+    if cycles_before > 0 {
+        a.add_imm64(SCR0, REG_CYC, cycles_before as u16);
+    } else {
+        a.mov_reg64(SCR0, REG_CYC);
+    }
+    a.add_reg64(SCR2, SCR0, SCR1);
+    a.cmp_reg64(SCR2, REG_LIM);
+    a.b_cond(Cond::Cc, lbl_helper);
+    a.str64_imm(SCR0, REG_CTX, OFF_VU0_CALL_AT);
+    a.movz32(SCR1, vcallms_addr(word), 0);
+    a.str32_imm(SCR1, REG_CTX, OFF_VU0_CALL_ADDR);
+    a.movz32(SCR1, 1, 0);
+    a.strb_imm(SCR1, REG_CTX, OFF_VU0_CALL_DUE);
+    a.strb_imm(Reg::Xzr, REG_CTX, OFF_VU0_IDLE);
 }
 
 #[inline]
@@ -2728,8 +3180,37 @@ fn emit_inline_insn(
             });
 
             // Fast inline 128-bit NEON path for QMFC2/QMTC2/CFC2/CTC2 and hot VU0
-            // macro-mode vector ops when VU0 is completely idle (zero C-call overhead).
-            if can_inline_cop2_neon(w.0) {
+            // macro-mode vector ops when VU0 is completely idle (zero C-call overhead),
+            // plus deferred `VCALLMS` when VU0 is idle and its slice does not tighten `REG_LIM`.
+            if is_vcallms(w.0) {
+                let dirty_before = ra.current_dirty_mask();
+                let valid_after = ra.valid_mask;
+                let lbl_helper = a.new_label();
+                let lbl_cop2_done = a.new_label();
+                a.ldrb_imm(SCR0, REG_CTX, OFF_VU0_IDLE);
+                a.cbz32(SCR0, lbl_helper);
+                emit_vu0_call(a, w.0, cycles_before, lbl_helper);
+                a.b(lbl_cop2_done);
+
+                a.bind(lbl_helper);
+                ra.emit_flush_mask(a, dirty_before);
+                a.mov_reg64(Reg::X0, REG_CTX);
+                a.mov_imm32(Reg::X1, w.0);
+                if cycles_before > 0 {
+                    a.add_imm64(Reg::X2, REG_CYC, cycles_before as u16);
+                } else {
+                    a.mov_reg64(Reg::X2, REG_CYC);
+                }
+                emit_blr_with_host_fpcr(a, OFF_COP2_HELPER);
+                a.cmp_imm32(Reg::X0, 1);
+                a.b_cond(Cond::Eq, slow_helper);
+                a.b_cond(Cond::Hi, stall_limit);
+                a.ldr64_imm(REG_LIM, REG_CTX, OFF_LIMIT);
+                a.ldr64_imm(SCR1, REG_CTX, OFF_STALL_DELTA);
+                a.add_reg64(REG_CYC, REG_CYC, SCR1);
+                ra.emit_reload_mask(a, valid_after);
+                a.bind(lbl_cop2_done);
+            } else if can_inline_cop2_neon(w.0) {
                 let fmt = ((w.0 >> 21) & 0x1F) as u8;
                 if fmt == 0x06 {
                     // Ensure `CTC2` source is loaded before splitting hot/cold paths.
@@ -2757,6 +3238,7 @@ fn emit_inline_insn(
                 a.cmp_imm32(Reg::X0, 1);
                 a.b_cond(Cond::Eq, slow_helper);
                 a.b_cond(Cond::Hi, stall_limit);
+                a.ldr64_imm(REG_LIM, REG_CTX, OFF_LIMIT);
                 a.ldr64_imm(SCR1, REG_CTX, OFF_STALL_DELTA);
                 a.add_reg64(REG_CYC, REG_CYC, SCR1);
                 ra.emit_reload_mask(a, valid_after);
@@ -2774,7 +3256,8 @@ fn emit_inline_insn(
                 a.cmp_imm32(Reg::X0, 1);
                 a.b_cond(Cond::Eq, slow_helper);
                 a.b_cond(Cond::Hi, stall_limit);
-                // Status 0: fold any VU0 interlock stall delta into REG_CYC.
+                // Status 0: fold any VU0 interlock stall delta and updated limit.
+                a.ldr64_imm(REG_LIM, REG_CTX, OFF_LIMIT);
                 a.ldr64_imm(SCR1, REG_CTX, OFF_STALL_DELTA);
                 a.add_reg64(REG_CYC, REG_CYC, SCR1);
             }
@@ -3655,8 +4138,90 @@ fn emit_cop1(
                 let _ = a.try_eor_imm32(SCR0, SCR0, 0x8000_0000);
                 a.str32_imm(SCR0, SCR1, (fd as u32) * 4);
             }
+            0x00..=0x02 | 0x18..=0x1A | 0x1C..=0x1F => {
+                // Exact inline AArch64 scalar FP for ADD.S/SUB.S/MUL.S/ADDA.S/SUBA.S/MULA.S/
+                // MADD.S/MSUB.S/MADDA.S/MSUBA.S (hardware VU_FPCR is already FZ | RTZ).
+                emit_fmac(a, w, guards);
+            }
+            0x24 => {
+                // CVT.W.S fd, fs: exact RTZ f32 -> i32 with PS2 saturation for |x| >= 2^31
+                // or exponent == 0xFF (no NaN, clamped to 0x7FFF_FFFF / 0x8000_0000).
+                let lbl_clamp = a.new_label();
+                let lbl_done = a.new_label();
+                a.ldr64_imm(SCR5, REG_CTX, OFF_FPU_F_PTR);
+                a.ldr32_imm(SCR0, SCR5, (fs as u32) * 4);
+                let _ = a.try_and_imm32(SCR1, SCR0, 0x7FFF_FFFF);
+                a.movz32(SCR2, 0x4F00, 16); // 2^31
+                a.cmp_reg32(SCR1, SCR2);
+                a.b_cond(Cond::Cs, lbl_clamp);
+                a.fmov_w_to_s(VReg::V0, SCR0);
+                a.fcvtzs_w_s(SCR0, VReg::V0);
+                a.b(lbl_done);
+
+                a.bind(lbl_clamp);
+                a.mov_imm32(SCR1, 0x7FFF_FFFF);
+                a.movz32(SCR2, 0x8000, 16);
+                a.cmp_imm32(SCR0, 0);
+                a.csel32(SCR0, SCR2, SCR1, Cond::Lt);
+
+                a.bind(lbl_done);
+                a.str32_imm(SCR0, SCR5, (fd as u32) * 4);
+            }
+            0x28 | 0x29 => {
+                // MAX.S (0x28) / MIN.S (0x29): exact sign-magnitude total order (-0.0 < +0.0),
+                // flushing denormal mantissas in the comparison key while preserving original bits.
+                let is_min = w.funct() == 0x29;
+                a.ldr64_imm(SCR5, REG_CTX, OFF_FPU_F_PTR);
+                a.ldr32_imm(SCR0, SCR5, (fs as u32) * 4);
+                a.ldr32_imm(SCR1, SCR5, (ft as u32) * 4);
+                let _ = a.try_and_imm32(SCR4, SCR0, 0x8000_0000);
+                let _ = a.try_tst_imm32(SCR0, FPU_EXPONENT);
+                a.csel32(SCR2, SCR4, SCR0, Cond::Eq);
+                a.asr_imm32(SCR4, SCR2, 31);
+                let _ = a.try_and_imm32(SCR4, SCR4, FPU_MAGNITUDE);
+                a.eor_reg32(SCR2, SCR2, SCR4);
+
+                let _ = a.try_and_imm32(SCR4, SCR1, 0x8000_0000);
+                let _ = a.try_tst_imm32(SCR1, FPU_EXPONENT);
+                a.csel32(SCR3, SCR4, SCR1, Cond::Eq);
+                a.asr_imm32(SCR4, SCR3, 31);
+                let _ = a.try_and_imm32(SCR4, SCR4, FPU_MAGNITUDE);
+                a.eor_reg32(SCR3, SCR3, SCR4);
+
+                a.cmp_reg32(SCR2, SCR3);
+                a.csel32(SCR0, SCR1, SCR0, if is_min { Cond::Gt } else { Cond::Lt });
+                a.str32_imm(SCR0, SCR5, (fd as u32) * 4);
+            }
+            0x30 => {
+                // C.F.S
+                a.ldr32_imm(SCR0, REG_CTX, OFF_FCR31);
+                let _ = a.try_and_imm32(SCR0, SCR0, !ps2_ee::cop1::FCR31_COND);
+                a.str32_imm(SCR0, REG_CTX, OFF_FCR31);
+            }
+            0x32 | 0x34 | 0x36 => {
+                // C.EQ.S, C.LT.S, C.LE.S (hardware FZ handles denormals; unordered exp==0xFF
+                // falls to cold exact sign-magnitude compare).
+                let lbl_unordered = a.new_label();
+                let lbl_set = a.new_label();
+                a.ldr64_imm(SCR5, REG_CTX, OFF_FPU_F_PTR);
+                a.ldr_s_imm(VReg::V0, SCR5, (fs as u32) * 4);
+                a.ldr_s_imm(VReg::V1, SCR5, (ft as u32) * 4);
+                a.fcmp_s(VReg::V0, VReg::V1);
+                a.b_cond(Cond::Vs, lbl_unordered);
+                let cc = match w.funct() {
+                    0x32 => Cond::Eq,
+                    0x34 => Cond::Mi,
+                    _ => Cond::Ls,
+                };
+                a.cset32(SCR0, cc);
+                a.bind(lbl_set);
+                a.ldr32_imm(SCR1, REG_CTX, OFF_FCR31);
+                a.bfi32(SCR1, SCR0, 23, 1);
+                a.str32_imm(SCR1, REG_CTX, OFF_FCR31);
+                guards.fpu_cold.push(FpuCold::Compare { w, lbl_unordered, lbl_set });
+            }
             _ => {
-                // Bit-exact PS2 COP1 arithmetic & compare helper (zero JIT exit;
+                // Bit-exact PS2 COP1 DIV/SQRT/RSQRT helper (zero JIT exit;
                 // callee-saved ALLOC_REGS survive untouched).
                 a.mov_reg64(Reg::X0, REG_CTX);
                 a.mov_imm32(Reg::X1, w.0);
@@ -3665,14 +4230,234 @@ fn emit_cop1(
             }
         },
         0x14 => {
-            // CVT.S.W fd, fs via exact helper (PS2 RTZ rounding).
-            a.mov_reg64(Reg::X0, REG_CTX);
-            a.mov_imm32(Reg::X1, w.0);
-            a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP1_HELPER);
-            a.blr(SCR_TMP);
+            // CVT.S.W fd, fs: exact RTZ signed i32 -> f32 (VU_FPCR is already RTZ).
+            a.ldr64_imm(SCR5, REG_CTX, OFF_FPU_F_PTR);
+            a.ldr32_imm(SCR0, SCR5, (fs as u32) * 4);
+            a.scvtf_s_w(VReg::V0, SCR0);
+            a.str_s_imm(VReg::V0, SCR5, (fd as u32) * 4);
         }
         _ => unreachable!("non-inlineable COP1 fmt"),
     }
+}
+
+const FPU_MAGNITUDE: u32 = 0x7FFF_FFFF;
+const FPU_EXPONENT: u32 = 0x7F80_0000;
+
+enum FpuCold {
+    Compare { w: Word, lbl_unordered: Label, lbl_set: Label },
+    Fmac(Box<FmacCold>),
+}
+
+struct FmacCold {
+    w: Word,
+    lbl_helper: Label,
+    carry: Option<(Label, Label)>,
+    lbl_clear: Label,
+    lbl_done: Label,
+    product: Option<FpuSpecial>,
+    sum: Option<(FpuSpecial, FpuSumCold)>,
+}
+
+struct FpuSpecial {
+    label: Label,
+    lbl_right: Label,
+}
+
+struct FpuSumCold {
+    first_is_acc: bool,
+    subtract: bool,
+}
+
+fn emit_ps2_ordered_key_a64(a: &mut Asm, reg: Reg) {
+    let lbl_norm = a.new_label();
+    let lbl_done = a.new_label();
+    let _ = a.try_tst_imm32(reg, FPU_EXPONENT);
+    a.b_cond(Cond::Ne, lbl_norm);
+    a.movz32(reg, 0, 0);
+    a.b(lbl_done);
+    a.bind(lbl_norm);
+    a.tbz(reg, 31, lbl_done);
+    let _ = a.try_and_imm32(reg, reg, FPU_MAGNITUDE);
+    a.neg32(reg, reg);
+    a.bind(lbl_done);
+}
+
+/// Tests that the scalar result in `v` is non-zero and strictly below `FLT_MAX`
+/// (so hardware `FZ|RTZ` matches PS2 FPU and no operand had exponent 255).
+/// Leaves the bit pattern in `SCR0`; clobbers `SCR2`, `SCR3`.
+fn emit_ieee_result_a64(a: &mut Asm, v: VReg) -> FpuSpecial {
+    let special = FpuSpecial { label: a.new_label(), lbl_right: a.new_label() };
+    a.fmov_s_to_w(SCR0, v);
+    a.lsl_imm32(SCR2, SCR0, 1);
+    a.movz32(SCR3, 0x0100, 16);
+    a.sub_reg32(SCR2, SCR2, SCR3);
+    a.mov_imm32(SCR3, 0xFDFF_FFFC);
+    a.cmp_reg32(SCR2, SCR3);
+    a.b_cond(Cond::Hi, special.label);
+    a.bind(special.lbl_right);
+    special
+}
+
+/// Exact PS2 FPU sum of `SCR0` and `SCR1` into `V0` (preserving `V1` = second operand).
+/// Drops bits below the 1-guard-bit aligner window of the larger-exponent operand.
+/// Clobbers `SCR0`, `SCR2`, `SCR3`, `SCR4`, `V2`.
+fn emit_aligned_sum_a64(a: &mut Asm) {
+    a.lsl_imm32(SCR2, SCR0, 1);
+    a.lsr_imm32(SCR2, SCR2, 24);
+    a.lsl_imm32(SCR3, SCR1, 1);
+    a.lsr_imm32(SCR3, SCR3, 24);
+    a.subs_reg32(SCR2, SCR2, SCR3);
+    a.csel32(SCR3, SCR0, SCR1, Cond::Lt); // smaller exponent
+    a.csel32(SCR0, SCR1, SCR0, Cond::Lt); // larger exponent
+    a.fmov_w_to_s(VReg::V0, SCR0);
+    a.neg32(SCR4, SCR2);
+    a.csel32(SCR2, SCR4, SCR2, Cond::Lt); // |exp_a - exp_b|
+    a.movn32(SCR4, 0, 0);
+    a.lsl_reg32(SCR4, SCR4, SCR2);
+    a.asr_imm32(SCR4, SCR4, 1);
+    a.cmp_imm32(SCR2, 24);
+    a.csel32(SCR4, Reg::Xzr, SCR4, Cond::Hi);
+    a.and_reg32(SCR3, SCR3, SCR4);
+    a.fmov_w_to_s(VReg::V2, SCR3);
+    a.fadd_s(VReg::V0, VReg::V0, VReg::V2);
+}
+
+fn emit_fmac(a: &mut Asm, w: Word, guards: &mut BlockGuards) {
+    let fs = w.rd();
+    let ft = w.rt();
+    let fd = w.sa() as usize;
+    let f = w.funct();
+    let to_acc = matches!(f, 0x18..=0x1A | 0x1E | 0x1F);
+    let subtract = matches!(f, 0x01 | 0x19 | 0x1D | 0x1F);
+    let multiplies = matches!(f, 0x02 | 0x1A | 0x1C..=0x1F);
+    let adds = !matches!(f, 0x02 | 0x1A);
+    let lbl_helper = a.new_label();
+    let lbl_clear = a.new_label();
+    let lbl_done = a.new_label();
+
+    a.ldr64_imm(SCR5, REG_CTX, OFF_FPU_F_PTR);
+    a.ldr32_imm(SCR0, SCR5, (fs as u32) * 4);
+    a.ldr32_imm(SCR1, SCR5, (ft as u32) * 4);
+    a.fmov_w_to_s(VReg::V0, SCR0);
+    a.fmov_w_to_s(VReg::V1, SCR1);
+    let mut result = VReg::V0;
+    let carry = multiplies.then(|| (a.new_label(), a.new_label()));
+    let mut first_is_acc = false;
+    let product = carry.map(|(lbl_zeros, lbl_carry)| {
+        a.tbz(SCR1, 1, lbl_carry);
+        let _ = a.try_tst_imm32(SCR0, 0x003F_FFFF);
+        a.b_cond(Cond::Eq, lbl_zeros);
+        a.bind(lbl_carry);
+        a.fmul_s(VReg::V1, VReg::V0, VReg::V1);
+        result = VReg::V1;
+        let special = emit_ieee_result_a64(a, VReg::V1);
+        if adds {
+            a.mov_reg32(SCR1, SCR0);
+            a.ldr32_imm(SCR0, REG_CTX, OFF_FPU_ACC);
+            a.fmov_w_to_s(VReg::V0, SCR0);
+            first_is_acc = true;
+        }
+        special
+    });
+    let sum = adds.then(|| {
+        if subtract {
+            let _ = a.try_eor_imm32(SCR1, SCR1, 0x8000_0000);
+        }
+        emit_aligned_sum_a64(a);
+        result = VReg::V0;
+        (emit_ieee_result_a64(a, VReg::V0), FpuSumCold { first_is_acc, subtract })
+    });
+    if to_acc {
+        a.str_s_imm(result, REG_CTX, OFF_FPU_ACC);
+    } else {
+        a.str_s_imm(result, SCR5, (fd as u32) * 4);
+    }
+    a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
+    let _ = a.try_tst_imm32(SCR2, ps2_ee::cop1::FCR31_CAUSE_MASK);
+    a.b_cond(Cond::Ne, lbl_clear);
+    a.bind(lbl_done);
+
+    guards.fpu_cold.push(FpuCold::Fmac(Box::new(FmacCold {
+        w,
+        lbl_helper,
+        carry,
+        lbl_clear,
+        lbl_done,
+        product,
+        sum,
+    })));
+}
+
+fn emit_fpu_cold(a: &mut Asm, cold: FpuCold) {
+    let c = match cold {
+        FpuCold::Fmac(c) => c,
+        FpuCold::Compare { w, lbl_unordered, lbl_set } => {
+            a.bind(lbl_unordered);
+            a.ldr64_imm(SCR5, REG_CTX, OFF_FPU_F_PTR);
+            a.ldr32_imm(SCR0, SCR5, (w.rd() as u32) * 4);
+            a.ldr32_imm(SCR1, SCR5, (w.rt() as u32) * 4);
+            emit_ps2_ordered_key_a64(a, SCR0);
+            emit_ps2_ordered_key_a64(a, SCR1);
+            a.cmp_reg32(SCR0, SCR1);
+            let cc = match w.funct() {
+                0x32 => Cond::Eq,
+                0x34 => Cond::Lt,
+                _ => Cond::Le,
+            };
+            a.cset32(SCR0, cc);
+            a.b(lbl_set);
+            return;
+        }
+    };
+    if let Some((lbl_zeros, lbl_carry)) = c.carry {
+        a.bind(lbl_zeros);
+        let _ = a.try_tst_imm32(SCR0, FPU_EXPONENT);
+        a.b_cond(Cond::Eq, lbl_carry);
+        a.b(c.lbl_helper);
+    }
+    if let Some(special) = c.product {
+        a.bind(special.label);
+        let _ = a.try_tst_imm32(SCR0, FPU_MAGNITUDE);
+        a.b_cond(Cond::Ne, c.lbl_helper);
+        a.ldr32_imm(SCR2, SCR5, (c.w.rd() as u32) * 4);
+        let _ = a.try_tst_imm32(SCR2, FPU_EXPONENT);
+        a.b_cond(Cond::Eq, special.lbl_right);
+        a.ldr32_imm(SCR2, SCR5, (c.w.rt() as u32) * 4);
+        let _ = a.try_tst_imm32(SCR2, FPU_EXPONENT);
+        a.b_cond(Cond::Eq, special.lbl_right);
+        a.b(c.lbl_helper);
+    }
+    if let Some((special, sum)) = c.sum {
+        a.bind(special.label);
+        let _ = a.try_tst_imm32(SCR0, FPU_MAGNITUDE);
+        a.b_cond(Cond::Ne, c.lbl_helper);
+        if sum.first_is_acc {
+            a.ldr32_imm(SCR0, REG_CTX, OFF_FPU_ACC);
+        } else {
+            a.ldr32_imm(SCR0, SCR5, (c.w.rd() as u32) * 4);
+        }
+        a.fmov_s_to_w(SCR2, VReg::V1);
+        if !sum.subtract {
+            let _ = a.try_eor_imm32(SCR2, SCR2, 0x8000_0000);
+        }
+        a.cmp_reg32(SCR0, SCR2);
+        a.b_cond(Cond::Eq, special.lbl_right);
+        a.orr_reg32(SCR0, SCR0, SCR2);
+        let _ = a.try_tst_imm32(SCR0, FPU_EXPONENT);
+        a.b_cond(Cond::Eq, special.lbl_right);
+    }
+    a.bind(c.lbl_helper);
+    a.mov_reg64(Reg::X0, REG_CTX);
+    a.mov_imm32(Reg::X1, c.w.0);
+    a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP1_HELPER);
+    a.blr(SCR_TMP);
+    a.b(c.lbl_done);
+
+    a.bind(c.lbl_clear);
+    a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
+    let _ = a.try_and_imm32(SCR2, SCR2, !ps2_ee::cop1::FCR31_CAUSE_MASK);
+    a.str32_imm(SCR2, REG_CTX, OFF_FCR31);
+    a.b(c.lbl_done);
 }
 
 // =============================================================================
@@ -4664,6 +5449,18 @@ fn emit_write_to_base(
     base: Reg,
     ra: &EeRegAlloc,
 ) {
+    emit_write_to_base_with_reload(a, opc, rt, cycles_before, base, OFF_SCRATCHPAD_PTR, ra);
+}
+
+fn emit_write_to_base_with_reload(
+    a: &mut Asm,
+    opc: u8,
+    rt: usize,
+    cycles_before: u32,
+    base: Reg,
+    reload_off: u32,
+    ra: &EeRegAlloc,
+) {
     match opc {
         op::SB => {
             let v = if rt == 0 {
@@ -4796,7 +5593,7 @@ fn emit_write_to_base(
             if base == REG_RAM {
                 a.str_q_reg_uxtw(VReg::V0, REG_RAM, SCR0);
             } else {
-                a.ldr64_imm(SCR5, REG_CTX, OFF_SCRATCHPAD_PTR);
+                a.ldr64_imm(SCR5, REG_CTX, reload_off);
                 a.str_q_reg_uxtw(VReg::V0, SCR5, SCR0);
             }
         }
@@ -4875,11 +5672,44 @@ fn emit_load(
         op::LD => 7u32,
         _ => 0u32,
     };
-    emit_ram_address(a, cur_pc, align_mask, guards.kuseg_ram, lbl_cold);
-
-    a.bind(lbl_ram);
-    emit_read_from_base(a, opc, rt, cycles_before, REG_RAM, ra);
-    a.bind(lbl_done);
+    let is_unaligned = matches!(opc, op::LWL | op::LWR | op::LDL | op::LDR);
+    if guards.use_fastmem && !is_unaligned {
+        // User-space blocks (`start_pc < 0x8000_0000`) may run in either Kernel or
+        // User privilege; folding bit 31 into the single `tst` mask rejects KSEG0/1
+        // in user mode with zero extra instructions and zero `mprotect` churn on ERET.
+        let check_mask = align_mask | if guards.is_kernel { 0 } else { 0x8000_0000 };
+        if check_mask != 0 {
+            let encoded = a.try_tst_imm32(SCR0, check_mask);
+            debug_assert!(encoded);
+            a.b_cond(Cond::Ne, lbl_cold);
+        }
+        let site_off = a.len();
+        guards.pending_faults.push(PendingFault { site_off, stub_label: lbl_cold });
+        if rt == 0 && !matches!(opc, op::LWC1 | op::LQC2) {
+            match opc {
+                op::LB | op::LBU => a.ldrb_reg_uxtw(SCR1, REG_RAM, SCR0),
+                op::LH | op::LHU => a.ldrh_reg_uxtw(SCR1, REG_RAM, SCR0),
+                op::LW | op::LWU => a.ldr32_reg_uxtw(SCR1, REG_RAM, SCR0),
+                op::LD => a.ldr64_reg_uxtw(SCR1, REG_RAM, SCR0),
+                op::LQ => a.ldr_q_reg_uxtw(VReg::V0, REG_RAM, SCR0),
+                _ => unreachable!(),
+            }
+        } else {
+            emit_read_from_base(a, opc, rt, cycles_before, REG_RAM, ra);
+        }
+        a.bind(lbl_done);
+    } else {
+        emit_ram_address(a, cur_pc, align_mask, guards.kuseg_ram, lbl_cold);
+        a.bind(lbl_ram);
+        let base = if guards.use_fastmem {
+            a.ldr64_imm(SCR5, REG_CTX, OFF_RAM_PTR);
+            SCR5
+        } else {
+            REG_RAM
+        };
+        emit_read_from_base(a, opc, rt, cycles_before, base, ra);
+        a.bind(lbl_done);
+    }
     if matches!(opc, op::LB | op::LBU | op::LH | op::LHU | op::LW | op::LWU | op::LD) && rt != 0 {
         ra.mark_written(rt);
     }
@@ -5005,20 +5835,88 @@ fn emit_store(
         let _ = a.try_and_imm32(SCR0, SCR0, !0xFu32);
     }
 
-    emit_ram_address(a, cur_pc, align_mask, guards.kuseg_ram, lbl_cold);
+    let is_unaligned = matches!(opc, op::SWL | op::SWR | op::SDL | op::SDR);
+    if guards.use_fastmem && !is_unaligned {
+        if opc == op::SQC2 {
+            // Only take the direct arena store when VU0 is idle so a fault never
+            // re-invokes `sqc2_helper` with side effects.
+            a.ldrb_imm(SCR1, REG_CTX, OFF_VU0_IDLE);
+            a.cbz32(SCR1, lbl_cold);
+        }
+        let check_mask = align_mask | if guards.is_kernel { 0 } else { 0x8000_0000 };
+        if check_mask != 0 {
+            let encoded = a.try_tst_imm32(SCR0, check_mask);
+            debug_assert!(encoded);
+            a.b_cond(Cond::Ne, lbl_cold);
+        }
+        match opc {
+            op::SB | op::SH | op::SW | op::SD => {
+                let v = if rt == 0 {
+                    Reg::Xzr
+                } else if let Some(h) = ra.reg_of(rt) {
+                    h
+                } else if opc == op::SD {
+                    a.ldr64_imm(SCR1, REG_GPR, gpr_lo(rt));
+                    SCR1
+                } else {
+                    a.ldr32_imm(SCR1, REG_GPR, gpr_lo(rt));
+                    SCR1
+                };
+                let site_off = a.len();
+                guards.pending_faults.push(PendingFault { site_off, stub_label: lbl_cold });
+                match opc {
+                    op::SB => a.strb_reg_uxtw(v, REG_RAM, SCR0),
+                    op::SH => a.strh_reg_uxtw(v, REG_RAM, SCR0),
+                    op::SW => a.str32_reg_uxtw(v, REG_RAM, SCR0),
+                    op::SD => a.str64_reg_uxtw(v, REG_RAM, SCR0),
+                    _ => unreachable!(),
+                }
+            }
+            op::SQ => {
+                a.ldr_q_imm(VReg::V0, REG_GPR, gpr_lo(rt));
+                let site_off = a.len();
+                guards.pending_faults.push(PendingFault { site_off, stub_label: lbl_cold });
+                a.str_q_reg_uxtw(VReg::V0, REG_RAM, SCR0);
+            }
+            op::SWC1 => {
+                a.ldr64_imm(SCR2, REG_CTX, OFF_FPU_F_PTR);
+                a.ldr32_imm(SCR1, SCR2, (rt as u32) * 4);
+                let site_off = a.len();
+                guards.pending_faults.push(PendingFault { site_off, stub_label: lbl_cold });
+                a.str32_reg_uxtw(SCR1, REG_RAM, SCR0);
+            }
+            op::SQC2 => {
+                a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_VF_PTR);
+                a.ldr_q_imm(VReg::V0, SCR2, (rt as u32) * 16);
+                let site_off = a.len();
+                guards.pending_faults.push(PendingFault { site_off, stub_label: lbl_cold });
+                a.str_q_reg_uxtw(VReg::V0, REG_RAM, SCR0);
+            }
+            _ => unreachable!(),
+        }
+        a.bind(lbl_done);
+    } else {
+        emit_ram_address(a, cur_pc, align_mask, guards.kuseg_ram, lbl_cold);
 
-    a.bind(lbl_ram);
-    // L1 4 KiB page SMC check: page = phys >> 12; word = page >> 6; bit = page & 63.
-    a.lsr_imm32(SCR1, SCR0, 12);
-    a.lsr_imm32(SCR2, SCR1, 6);
-    a.add_imm64(SCR3, REG_CTX, OFF_CODE_PAGE_BITMAP);
-    a.ldr64_reg_scaled(SCR3, SCR3, SCR2);
-    a.lsr_reg64(SCR3, SCR3, SCR1); // shifts by (SCR1 & 63)
-    a.tbnz(SCR3, 0, lbl_smc_word_check);
+        a.bind(lbl_ram);
+        // L1 4 KiB page SMC check: page = phys >> 12; word = page >> 6; bit = page & 63.
+        a.lsr_imm32(SCR1, SCR0, 12);
+        a.lsr_imm32(SCR2, SCR1, 6);
+        a.add_imm64(SCR3, REG_CTX, OFF_CODE_PAGE_BITMAP);
+        a.ldr64_reg_scaled(SCR3, SCR3, SCR2);
+        a.lsr_reg64(SCR3, SCR3, SCR1); // shifts by (SCR1 & 63)
+        a.tbnz(SCR3, 0, lbl_smc_word_check);
 
-    a.bind(lbl_do_write);
-    emit_write_to_base(a, opc, rt, cycles_before, REG_RAM, ra);
-    a.bind(lbl_done);
+        a.bind(lbl_do_write);
+        let base = if guards.use_fastmem {
+            a.ldr64_imm(SCR5, REG_CTX, OFF_RAM_PTR);
+            SCR5
+        } else {
+            REG_RAM
+        };
+        emit_write_to_base_with_reload(a, opc, rt, cycles_before, base, OFF_RAM_PTR, ra);
+        a.bind(lbl_done);
+    }
 }
 
 #[inline]
@@ -5049,12 +5947,13 @@ fn emit_vaddr_into_scr0(a: &mut Asm, rs: usize, simm: i32, h_rs: Option<Reg>) {
     }
 }
 
-fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
+fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastmem: bool) {
     let lbl_spr = a.new_label();
     let is_unaligned = matches!(
         stub.opc,
         op::LWL | op::LWR | op::LDL | op::LDR | op::SWL | op::SWR | op::SDL | op::SDR
     );
+    let fastmem_direct = use_fastmem && !is_unaligned;
     let lbl_io = if is_unaligned { stub.lbl_slow } else { a.new_label() };
     a.bind(stub.label);
     if stub.align_mask != 0 {
@@ -5062,11 +5961,47 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
         debug_assert!(encoded);
         a.b_cond(Cond::Ne, stub.lbl_slow);
     }
+    if fastmem_direct {
+        // KUSEG RAM (`0x0000_0000..0x0200_0000`) can reach `lbl_cold` on fastmem
+        // (e.g., store to a `PROT_READ` code host page, `SQC2` while VU0 busy, or a
+        // backpatched polymorphic access).
+        let lbl_not_kuseg = a.new_label();
+        a.mov_imm32(SCR1, RAM_LEN as u32);
+        a.cmp_reg32(SCR0, SCR1);
+        a.b_cond(Cond::Cs, lbl_not_kuseg);
+        a.ldrb_imm(SCR1, REG_CTX, OFF_FAST_RAM_FLAGS);
+        a.tbz(SCR1, 0, stub.lbl_slow);
+        a.b(stub.lbl_ram);
+        a.bind(lbl_not_kuseg);
+    }
     emit_cold_addr_dispatch(a, stub.lbl_ram, lbl_spr, lbl_io, stub.lbl_slow);
+
+    if fastmem_direct {
+        a.bind(stub.lbl_ram);
+        if stub.is_store {
+            if let Some((lbl_smc_word_check, _, _)) = stub.smc_check {
+                a.b(lbl_smc_word_check);
+            }
+        } else {
+            a.ldr64_imm(SCR5, REG_CTX, OFF_RAM_PTR);
+            emit_read_from_base(a, stub.opc, stub.rt, stub.cycles_before, SCR5, ra);
+            a.b(stub.lbl_done);
+        }
+    }
 
     // Scratchpad access (`W0 = spr_off` in `0..16 KiB`). The pointer is null while
     // DMA uses the scratchpad.
     a.bind(lbl_spr);
+    if fastmem_direct {
+        let lbl_no_spr_bp = a.new_label();
+        a.ldr64_imm(SCR1, REG_CTX, OFF_LAST_FAULT_PC);
+        a.cbz64(SCR1, lbl_no_spr_bp);
+        a.str32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
+        a.mov_reg64(Reg::X0, REG_CTX);
+        emit_blr_with_host_fpcr(a, OFF_BACKPATCH_HELPER);
+        a.ldr32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
+        a.bind(lbl_no_spr_bp);
+    }
     a.ldr64_imm(SCR5, REG_CTX, OFF_SCRATCHPAD_PTR);
     a.cbz64(SCR5, lbl_io);
     if stub.is_store {
@@ -5139,6 +6074,32 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
             a.tbnz(SCR3, 0, lbl_smc_hit);
         }
         a.b(lbl_do_write);
+
+        if fastmem_direct {
+            a.bind(lbl_do_write);
+            // If we arrived via a false-sharing fault on a 16 KiB host page, backpatch
+            // this store site once so hot `.data` loops sharing a host page with `.text`
+            // never take repeated kernel signals.
+            let lbl_no_bp = a.new_label();
+            a.ldr64_imm(SCR1, REG_CTX, OFF_LAST_FAULT_PC);
+            a.cbz64(SCR1, lbl_no_bp);
+            a.str32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
+            a.mov_reg64(Reg::X0, REG_CTX);
+            emit_blr_with_host_fpcr(a, OFF_BACKPATCH_HELPER);
+            a.ldr32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
+            a.bind(lbl_no_bp);
+            a.ldr64_imm(SCR5, REG_CTX, OFF_RAM_PTR);
+            emit_write_to_base_with_reload(
+                a,
+                stub.opc,
+                stub.rt,
+                stub.cycles_before,
+                SCR5,
+                OFF_RAM_PTR,
+                ra,
+            );
+            a.b(stub.lbl_done);
+        }
 
         a.bind(lbl_smc_hit);
         a.str32_imm(SCR0, REG_CTX, OFF_SMC_PHYS);
@@ -5687,38 +6648,38 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     let ctx = unsafe { &mut *ctx_ptr };
     // SAFETY: `ctx.bus_ptr` points to the `B` passed into `EeJit::run_slice`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    ctx.run_vu0_call(bus);
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
 
     ctx.stall_delta = 0;
+    let before = bus.jit_signal_state();
     let rt_idx = Word(raw_word).rt();
     let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
 
-    let sync_vu0 = |ctx: &mut JitContext, bus: &mut B| {
-        if let Some((vf, acc, q, i, mac, status)) = bus.fast_vu0_ptrs_mut() {
-            ctx.vu0_vf_ptr = vf.as_mut_ptr();
-            ctx.vu0_acc_ptr = acc as *mut [u32; 4];
-            ctx.vu0_q_ptr = q as *mut u32;
-            ctx.vu0_i_ptr = i as *mut u32;
-            ctx.vu0_mac_ptr = mac as *mut u16;
-            ctx.vu0_status_ptr = status as *mut u16;
-            ctx.vu0_idle = 1;
-        } else {
-            ctx.vu0_idle = 0;
+    if is_vcallms(raw_word) && bus.vu0_call(vcallms_addr(raw_word), now) {
+        ctx.sync_vu0_fast_ptrs(bus);
+        let after = bus.jit_signal_state();
+        if after.1 != before.1 && after.1 < ctx.limit {
+            ctx.limit = after.1;
+            if ctx.exact_limit != 0 && now.saturating_add(MAX_BLOCK_INSNS as u64) > ctx.limit {
+                return 2;
+            }
         }
-    };
+        return 0;
+    }
 
     let (outcome, cur_now) = bus.exec_cop2_with_limit(raw_word, rt_val, now, ctx.limit);
     let adv = cur_now.saturating_sub(now);
     if adv > 0 {
         ctx.stall_delta = adv;
         if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= ctx.limit {
-            sync_vu0(ctx, bus);
+            ctx.sync_vu0_fast_ptrs(bus);
             return 2;
         }
     }
 
-    let status = match outcome {
+    let mut status = match outcome {
         Cop2Outcome::Completed => 0,
         Cop2Outcome::WriteGpr { rt, value } => {
             let idx = usize::from(rt) & 0x1F;
@@ -5745,7 +6706,19 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         | Cop2Outcome::Branch { .. }
         | Cop2Outcome::UnknownControlReg { .. } => 1,
     };
-    sync_vu0(ctx, bus);
+    ctx.sync_vu0_fast_ptrs(bus);
+    if status == 0 {
+        let after = bus.jit_signal_state();
+        if after.0 != before.0 {
+            ctx.limit = cur_now;
+            status = 2;
+        } else if after.1 != before.1 && after.1 < ctx.limit {
+            ctx.limit = after.1;
+            if ctx.exact_limit != 0 && cur_now.saturating_add(MAX_BLOCK_INSNS as u64) > ctx.limit {
+                status = 2;
+            }
+        }
+    }
     status
 }
 
@@ -5754,8 +6727,10 @@ unsafe extern "C" fn jit_lqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
     let ctx = unsafe { &mut *ctx_ptr };
     // SAFETY: `ctx.bus_ptr` points to `B` for `run_slice`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    ctx.run_vu0_call(bus);
     bus.lqc2(ft as u8, ctx.tmp_qword, now);
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
+    ctx.sync_vu0_fast_ptrs(bus);
 }
 
 unsafe extern "C" fn jit_sqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32, now: u64) {
@@ -5763,7 +6738,39 @@ unsafe extern "C" fn jit_sqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
     let ctx = unsafe { &mut *ctx_ptr };
     // SAFETY: `ctx.bus_ptr` points to `B` for `run_slice`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    ctx.run_vu0_call(bus);
     ctx.tmp_qword = bus.sqc2(ft as u8, now);
+    ctx.sync_vu0_fast_ptrs(bus);
+}
+
+unsafe extern "C" fn jit_system_helper(
+    ctx_ptr: *mut JitContext,
+    raw_word: u32,
+    value: u32,
+    now: u64,
+) -> u32 {
+    // SAFETY: `ctx_ptr` and `ctx.cop0_ptr` are uniquely borrowed for `run_slice`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    // SAFETY: `ctx.cop0_ptr` points to `Ee::cop0` for the duration of `run_slice`.
+    let cop0 = unsafe { &mut *ctx.cop0_ptr };
+    let w = Word(raw_word);
+    let is_mtc0 = w.op() == op::COP0 && w.rs() == 0x04;
+    if (cop0.status & status::ERL) != 0 || (is_mtc0 && (value & status::ERL) != 0) {
+        return SYSTEM_INTERPRET;
+    }
+    if (cop0.perf & pccr::CTE) != 0 {
+        ctx.sync_cop0(cop0, now);
+    }
+    ctx.pc = if is_mtc0 {
+        cop0.write_reg(cop0_reg::STATUS, value);
+        ctx.pc.wrapping_add(4)
+    } else if w.op() == op::COP0 {
+        cop0.eret()
+    } else {
+        cop0.take_level1(ctx.pc, false, ExcCode::Syscall, Level1Kind::General, None)
+    };
+    ctx.set_status_flags(cop0);
+    if cop0.interrupt_pending() { SYSTEM_INTERRUPT } else { SYSTEM_GO_ON }
 }
 
 unsafe extern "C" fn jit_mfc0_helper(ctx_ptr: *mut JitContext, raw_word: u32, now: u64) -> u32 {
@@ -5924,10 +6931,14 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
     let ctx = unsafe { &mut *ctx_ptr };
     // SAFETY: `ctx.bus_ptr` points to `B`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    ctx.run_vu0_call(bus);
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
     let opc = (opc_and_rt & 0xFF) as u8;
     let rt = ((opc_and_rt >> 8) & 0x1F) as usize;
+    if ctx.last_fault_pc != 0 {
+        try_backpatch_fault_site(ctx);
+    }
 
     if matches!(opc, op::LW | op::LWU)
         && phys >= SCRATCHPAD_LEN
@@ -6047,6 +7058,7 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         return u32::from(bus.has_dirty_ram_pages());
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
+    ctx.sync_vu0_fast_ptrs(bus);
     let after = bus.jit_signal_state();
     if after != before || bus.has_dirty_ram_pages() {
         ctx.poll_streak = 0;
@@ -6097,11 +7109,15 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     let ctx = unsafe { &mut *ctx_ptr };
     // SAFETY: `ctx.bus_ptr` points to `B`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
+    ctx.run_vu0_call(bus);
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts(ctx.gpr_ptr, 32) };
     let opc = (opc_and_rt & 0xFF) as u8;
     let rt = ((opc_and_rt >> 8) & 0x1F) as usize;
     ctx.poll_streak = 0;
+    if ctx.last_fault_pc != 0 {
+        try_backpatch_fault_site(ctx);
+    }
 
     let mut mem = IoOrScratchpad::new(bus, phys, now);
     // Such an access changes nothing but the scratchpad, or VU0 with COP2's.
@@ -6132,8 +7148,57 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
         return u32::from(bus.has_dirty_ram_pages());
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
+    ctx.sync_vu0_fast_ptrs(bus);
     let after = bus.jit_signal_state();
     u32::from(after != before || cost != 0 || bus.has_dirty_ram_pages())
+}
+
+/// Async-signal-safe fault handler registered via [`FastmemGuard`] during `EeJit::run_slice`.
+/// Looks up the faulting instruction PC in the sorted `fault_table` and redirects
+/// execution to its in-block cold recovery stub.
+unsafe fn fastmem_fault_callback(ctx_ptr: *mut (), info: FaultInfo) -> Option<usize> {
+    // SAFETY: `ctx_ptr` points to the live `JitContext` for the duration of `FastmemGuard`,
+    // and `fault_table_ptr..fault_table_len` is immutable while compiled code executes.
+    let ctx = unsafe { &mut *(ctx_ptr.cast::<JitContext>()) };
+    if ctx.fault_table_ptr.is_null() || ctx.fault_table_len == 0 {
+        return None;
+    }
+    // SAFETY: `fault_table_ptr` points to `fault_table_len` sorted `FaultEntry` values.
+    let table = unsafe { core::slice::from_raw_parts(ctx.fault_table_ptr, ctx.fault_table_len) };
+    let idx = table.binary_search_by_key(&info.pc, |e| e.fault_pc).ok()?;
+    let entry = table[idx];
+    ctx.last_fault_pc = entry.fault_pc;
+    ctx.last_fault_stub = entry.stub_pc;
+    Some(entry.stub_pc)
+}
+
+/// Backpatches the most recent faulting fastmem instruction into an unconditional
+/// `b rel26` jump to its in-block cold stub so hot MMIO or false-shared `.data`
+/// accesses never incur a second kernel trap.
+#[cold]
+fn try_backpatch_fault_site(ctx: &mut JitContext) {
+    let fault_pc = ctx.last_fault_pc;
+    let stub_pc = ctx.last_fault_stub;
+    ctx.last_fault_pc = 0;
+    ctx.last_fault_stub = 0;
+    if fault_pc == 0 || stub_pc == 0 || ctx.code_mem_ptr.is_null() {
+        return;
+    }
+    let rel = (stub_pc as isize) - (fault_pc as isize);
+    if let Some(word) = encode_b_rel26(rel) {
+        // SAFETY: `code_mem_ptr` points to `EeJit.code.memory` on the executing thread,
+        // `fault_pc` is a 4-byte aligned instruction inside a compiled block, and `word`
+        // is a valid unconditional branch to the block's own cold stub.
+        unsafe {
+            let _ = (*ctx.code_mem_ptr).patch_words(fault_pc as *const u8, &[word]);
+        }
+    }
+}
+
+unsafe extern "C" fn jit_backpatch_helper(ctx_ptr: *mut JitContext) {
+    // SAFETY: `ctx_ptr` points to the live `JitContext` for `run_slice`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    try_backpatch_fault_site(ctx);
 }
 
 // =============================================================================

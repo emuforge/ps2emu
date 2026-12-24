@@ -267,4 +267,29 @@ pub trait EeBus: Device {
     fn jit_signal_state(&self) -> (u8, Cycle) {
         (0xFF, 0)
     }
+
+    /// Promotes main RAM and scratchpad into a 4 GiB hardware fastmem arena if
+    /// supported by the host and returns the arena base pointer (`None` when
+    /// unsupported or when DMA makes direct RAM access unsafe).
+    #[inline]
+    fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
+        None
+    }
+
+    /// Host virtual memory page size used by the hardware fastmem arena.
+    #[inline]
+    fn fastmem_page_size(&self) -> usize {
+        4096
+    }
+
+    /// Sets write protection (`read_only = true` -> `PROT_READ`, `false` -> `PROT_READ | PROT_WRITE`)
+    /// on every arena alias overlapping the 4 KiB physical RAM page `phys_page_4k`,
+    /// leaving the canonical backing view writable.
+    #[inline]
+    fn fastmem_protect_ram_page(&self, _phys_page_4k: usize, _read_only: bool) {}
+
+    /// Sets the protection of a guest virtual alias window inside the fastmem
+    /// arena (`prot`: `0` = none, `1` = read-only, `2` = read-write).
+    #[inline]
+    fn fastmem_set_window_prot(&self, _guest_offset: u32, _len: usize, _prot: u8) {}
 }

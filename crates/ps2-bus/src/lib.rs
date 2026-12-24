@@ -42,9 +42,12 @@ mod tests;
 pub use dmac::{Channel, DmaPeers, Dmac, NoPeers, RAM_LEN};
 pub use timer::Timer;
 
+use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use forge_state::{StateIo, state_struct};
+use forge_jit_memory::{AliasProt, ArenaAlias, FastmemArena, FastmemControl, FastmemRegion};
+use forge_state::{StateIo, Stateful, state_struct};
 use ps2_types::Cycle;
 use ps2_types::bus::{Cost, Device, EeBus};
 use ps2_types::clock::Domain;
@@ -240,15 +243,154 @@ impl PartialEq for CachedTimers {
 
 impl Eq for CachedTimers {}
 
+/// Backing storage for EE main RAM or scratchpad: starts as a plain heap `Vec<u8>`
+/// and promotes seamlessly into a canonical RW [`FastmemRegion`] inside a 4 GiB
+/// hardware fastmem arena when an EE dynamic recompiler runs.
+pub enum BusMem {
+    /// Standard heap byte buffer.
+    Heap(Vec<u8>),
+    /// Canonical read/write view of a hardware fastmem backing region.
+    Arena(FastmemRegion),
+}
+
+impl Default for BusMem {
+    #[inline]
+    fn default() -> Self {
+        Self::Heap(Vec::new())
+    }
+}
+
+impl BusMem {
+    /// Returns the underlying byte slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(v) => v.as_slice(),
+            Self::Arena(r) => r,
+        }
+    }
+
+    /// Returns the underlying mutable byte slice.
+    #[inline]
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(v) => v.as_mut_slice(),
+            Self::Arena(r) => r,
+        }
+    }
+}
+
+impl Deref for BusMem {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for BusMem {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl AsRef<[u8]> for BusMem {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsMut<[u8]> for BusMem {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Clone for BusMem {
+    fn clone(&self) -> Self {
+        Self::Heap(self.as_slice().to_vec())
+    }
+}
+
+impl fmt::Debug for BusMem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BusMem").field("len", &self.len()).finish()
+    }
+}
+
+impl PartialEq for BusMem {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for BusMem {}
+
+impl Stateful for BusMem {
+    fn state(&mut self, io: &mut StateIo) {
+        match self {
+            Self::Heap(v) => v.state(io),
+            Self::Arena(r) => {
+                let mut len = r.len() as u64;
+                len.state(io);
+                if io.loading() {
+                    if len as usize == r.len() {
+                        io.bytes(r);
+                    } else {
+                        let mut v = vec![0u8; len as usize];
+                        io.bytes(&mut v);
+                        *self = Self::Heap(v);
+                    }
+                } else {
+                    io.bytes(r);
+                }
+            }
+        }
+    }
+}
+
+/// Non-serialized optional [`FastmemControl`] ignored by `PartialEq` and `Clone`.
+#[derive(Default)]
+struct CachedFastmem(Option<FastmemControl>);
+
+impl Clone for CachedFastmem {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl fmt::Debug for CachedFastmem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CachedFastmem").field(&self.0.is_some()).finish()
+    }
+}
+
+impl PartialEq for CachedFastmem {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedFastmem {}
+
 /// The bus and what it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bus {
     /// The cycle that the DMAC and timers have caught up to.
     pub at: Cycle,
     /// Main RAM, 32 MB.
-    pub ram: Vec<u8>,
+    pub ram: BusMem,
     /// The scratchpad, 16 KB.
-    pub scratchpad: Vec<u8>,
+    pub scratchpad: BusMem,
     /// `INTC_STAT`.
     pub intc_stat: u32,
     /// `INTC_MASK`.
@@ -298,14 +440,16 @@ pub struct Bus {
     timer_cache: CachedTimers,
     /// Non-serialized 4 KB page dirty bitmap updated on every DMAC write to EE RAM.
     pub dma_dirty_pages: DmaDirtyPages,
+    /// Non-serialized hardware fastmem arena control handle (allocated lazily on first JIT run).
+    fastmem: CachedFastmem,
 }
 
 impl Default for Bus {
     fn default() -> Self {
         Self {
             at: 0,
-            ram: Vec::new(),
-            scratchpad: Vec::new(),
+            ram: BusMem::default(),
+            scratchpad: BusMem::default(),
             intc_stat: 0,
             intc_mask: 0,
             raised: 0,
@@ -329,6 +473,7 @@ impl Default for Bus {
             dma_spr_cached: CachedBool(false),
             timer_cache: CachedTimers::default(),
             dma_dirty_pages: DmaDirtyPages::default(),
+            fastmem: CachedFastmem::default(),
         }
     }
 }
@@ -363,6 +508,7 @@ state_struct!(
         dma_spr_cached,
         timer_cache,
         dma_dirty_pages,
+        fastmem,
     }
 );
 
@@ -373,14 +519,76 @@ impl Bus {
     #[must_use]
     pub fn new(ram_fill: u8, pal: bool) -> Self {
         let mut bus = Self {
-            ram: vec![ram_fill; RAM_LEN],
-            scratchpad: vec![0; SCRATCHPAD_LEN],
+            ram: BusMem::Heap(vec![ram_fill; RAM_LEN]),
+            scratchpad: BusMem::Heap(vec![0; SCRATCHPAD_LEN]),
             rom: Arc::from(vec![0; ROM_LEN]),
             pal,
             ..Self::default()
         };
         bus.dmac.enable = dmac::D_ENABLER_BOOT;
         bus
+    }
+
+    /// Promotes `ram` and `scratchpad` into a 4 GiB hardware fastmem arena
+    /// (aliasing 32 MiB RAM at KUSEG `0x0000_0000`, uncached `0x2000_0000`,
+    /// accelerated `0x3000_0000`, KSEG0 `0x8000_0000`, KSEG1 `0xA000_0000`, and
+    /// 16 KiB scratchpad at `0x7000_0000`) and returns the arena base pointer.
+    pub fn ensure_fastmem(&mut self) -> Option<*mut u8> {
+        if let Some(ctrl) = &self.fastmem.0 {
+            return Some(ctrl.arena_base());
+        }
+        if self.ram.len() != RAM_LEN || self.scratchpad.len() != SCRATCHPAD_LEN {
+            return None;
+        }
+        let aliases = [
+            ArenaAlias { guest_offset: 0x0000_0000, region_index: 0 },
+            ArenaAlias { guest_offset: 0x2000_0000, region_index: 0 },
+            ArenaAlias { guest_offset: 0x3000_0000, region_index: 0 },
+            ArenaAlias { guest_offset: 0x8000_0000, region_index: 0 },
+            ArenaAlias { guest_offset: 0xA000_0000, region_index: 0 },
+            ArenaAlias { guest_offset: 0x7000_0000, region_index: 1 },
+        ];
+        let arena = FastmemArena::new(&[RAM_LEN, SCRATCHPAD_LEN], &aliases).ok()?;
+        let (ctrl, mut regions) = arena.into_parts();
+        let mut spr_reg = regions.pop()?;
+        let mut ram_reg = regions.pop()?;
+        ram_reg.copy_from_slice(self.ram.as_slice());
+        spr_reg.copy_from_slice(self.scratchpad.as_slice());
+        let base = ctrl.arena_base();
+        self.ram = BusMem::Arena(ram_reg);
+        self.scratchpad = BusMem::Arena(spr_reg);
+        self.fastmem.0 = Some(ctrl);
+        Some(base)
+    }
+
+    /// Host page size of the active fastmem arena (`4096` if inactive).
+    #[inline]
+    #[must_use]
+    pub fn fastmem_page_size(&self) -> usize {
+        self.fastmem.0.as_ref().map_or(4096, FastmemControl::page_size)
+    }
+
+    /// Sets write protection on every arena alias overlapping the 4 KiB physical
+    /// RAM page `phys_page_4k`.
+    #[inline]
+    pub fn fastmem_protect_ram_page(&self, phys_page_4k: usize, read_only: bool) {
+        if let Some(ctrl) = &self.fastmem.0 {
+            let prot = if read_only { AliasProt::ReadOnly } else { AliasProt::ReadWrite };
+            let _ = ctrl.protect_region_aliases(0, phys_page_4k * 4096, 4096, prot);
+        }
+    }
+
+    /// Sets the protection of a guest virtual alias window in the fastmem arena.
+    #[inline]
+    pub fn fastmem_set_window_prot(&self, guest_offset: u32, len: usize, prot: u8) {
+        if let Some(ctrl) = &self.fastmem.0 {
+            let p = match prot {
+                0 => AliasProt::None,
+                1 => AliasProt::ReadOnly,
+                _ => AliasProt::ReadWrite,
+            };
+            let _ = ctrl.protect_alias(guest_offset, len, p);
+        }
     }
 
     /// Resets the bus without reallocating RAM, scratchpad, or ROM buffers.
@@ -1446,5 +1654,25 @@ impl EeBus for Bus {
     #[inline]
     fn take_dirty_ram_pages(&mut self, out: &mut [u64; 128]) -> bool {
         self.dma_dirty_pages.take_into(out)
+    }
+
+    #[inline]
+    fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
+        if self.dma_runnable_cached.0 { None } else { self.ensure_fastmem() }
+    }
+
+    #[inline]
+    fn fastmem_page_size(&self) -> usize {
+        Self::fastmem_page_size(self)
+    }
+
+    #[inline]
+    fn fastmem_protect_ram_page(&self, phys_page_4k: usize, read_only: bool) {
+        Self::fastmem_protect_ram_page(self, phys_page_4k, read_only);
+    }
+
+    #[inline]
+    fn fastmem_set_window_prot(&self, guest_offset: u32, len: usize, prot: u8) {
+        Self::fastmem_set_window_prot(self, guest_offset, len, prot);
     }
 }

@@ -3429,6 +3429,26 @@ impl EeBus for BusView<'_> {
     }
 
     #[inline]
+    fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
+        self.bus.ensure_fastmem()
+    }
+
+    #[inline]
+    fn fastmem_page_size(&self) -> usize {
+        self.bus.fastmem_page_size()
+    }
+
+    #[inline]
+    fn fastmem_protect_ram_page(&self, phys_page_4k: usize, read_only: bool) {
+        self.bus.fastmem_protect_ram_page(phys_page_4k, read_only);
+    }
+
+    #[inline]
+    fn fastmem_set_window_prot(&self, guest_offset: u32, len: usize, prot: u8) {
+        self.bus.fastmem_set_window_prot(guest_offset, len, prot);
+    }
+
+    #[inline]
     fn vu0_slice(&self) -> Cycle {
         #[cfg(test)]
         if tests::VU0_AT_ONCE.get() {

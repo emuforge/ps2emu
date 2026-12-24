@@ -13,5 +13,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+forge-jit-memory.workspace = true
 forge-state.workspace = true
 ps2-types.workspace = true
