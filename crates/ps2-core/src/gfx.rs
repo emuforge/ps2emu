@@ -519,6 +519,14 @@ impl Pipe {
             if self.vif.can_step() {
                 let step = self.stream(cur, to);
                 if self.vif.at < step {
+                    // The same for PATH2 as in `path3_waits`.
+                    if self.vu.at < self.vif.at
+                        && self.vif.direct_is_next()
+                        && self.gif.arbiter.active() != Some(GifPath::Path2)
+                    {
+                        self.vu_to(self.vif.at);
+                        refresh_single_vif_signals(&mut self.vif, &self.vu, &self.gif);
+                    }
                     catch_up_vif_to_presynced(
                         &mut self.vif,
                         &mut self.vu,
@@ -1513,35 +1521,50 @@ mod tests {
         assert_eq!(gs.privileged_reg(ps2_gs::Privileged::Siglblid), 3);
     }
 
-    /// VU1 runs behind VIF1, and has kicked before the data for PATH3 arrives.
-    #[test]
-    fn a_kick_goes_before_later_data_for_path3() {
-        let label = |n: u128| [1u128 | 1 << 15 | 1 << 60 | 0xE << 64, 0xFF << 32 | n | 0x62 << 64];
-        let bytes = |qws: [u128; 2]| qws.map(u128::to_le_bytes).concat();
+    /// What sets `LABEL` to `n`: a packet of one A+D.
+    fn label(n: u128) -> Vec<u8> {
+        let tag = 1u128 | 1 << 15 | 1 << 60 | 0xE << 64;
+        [tag, 0xFF << 32 | n | 0x62 << 64].map(u128::to_le_bytes).concat()
+    }
+
+    /// The labels in the order in which the GS gets them. VU1 starts a program at 0 that
+    /// kicks label 1 with its first instruction, and runs behind VIF1.
+    fn labels_after_a_kick(vif: &[u8], gif: &[u8]) -> Vec<u64> {
         let mut pipe = Pipe {
             vif: ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1),
             vu: ps2_vu::Vu::new(ps2_vu::Unit::Vu1),
             ..Pipe::default()
         };
-        pipe.vu.data[..32].copy_from_slice(&bytes(label(1)));
-        // XGKICK VI0 in the first instruction, and the E bit in the second.
-        for (i, (lower, upper)) in
-            [(0x8000_06FCu32, 0x2FFu32), (0x8000_033C, 0x4000_02FF), (0x8000_033C, 0x2FF)]
-                .into_iter()
-                .enumerate()
-        {
-            pipe.vu.code[i * 8..i * 8 + 4].copy_from_slice(&lower.to_le_bytes());
-            pipe.vu.code[i * 8 + 4..i * 8 + 8].copy_from_slice(&upper.to_le_bytes());
-        }
+        pipe.vu.data[..32].copy_from_slice(&label(1));
+        // XGKICK VI0, and the E bit in the second instruction.
+        let program = [0x8000_06FCu32, 0x2FF, 0x8000_033C, 0x4000_02FF, 0x8000_033C, 0x2FF];
+        pipe.vu.code[..24].copy_from_slice(&program.map(u32::to_le_bytes).concat());
         pipe.vu.start_micro(0);
-        let [mut vif, mut gif] = [Half::default(), Half::default()];
-        Link::push(&mut vif, &[0; 64 * 16], 0, 0);
-        Link::push(&mut gif, &bytes(label(2)), 150, 0);
-        pipe.vif_in.append(&mut vif);
-        pipe.gif_in.append(&mut gif);
+        let [mut to_vif, mut to_gif] = [Half::default(), Half::default()];
+        Link::push(&mut to_vif, vif, 0, 0);
+        if !gif.is_empty() {
+            Link::push(&mut to_gif, gif, 150, 0);
+        }
+        pipe.vif_in.append(&mut to_vif);
+        pipe.gif_in.append(&mut to_gif);
         pipe.run_to(1000);
-        let labels: Vec<_> = pipe.gs.events.iter().map(|&(reg, v)| (reg, v as u32)).collect();
-        assert_eq!(labels, [(0x62, 1), (0x62, 2)]);
+        pipe.gs.events.iter().map(|&(_, value)| value & 0xFF).collect()
+    }
+
+    #[test]
+    fn a_kick_goes_before_later_data_for_path3() {
+        assert_eq!(labels_after_a_kick(&[0; 64 * 16], &label(2)), [1, 2]);
+    }
+
+    #[test]
+    fn a_kick_goes_before_a_later_direct() {
+        for before in 4..60 {
+            // DIRECT is the last word of its quadword, as its data starts with the next.
+            let mut vif = vec![0; before * 16 + 12];
+            vif.extend(0x5000_0002u32.to_le_bytes());
+            vif.extend(label(2));
+            assert_eq!(labels_after_a_kick(&vif, &[]), [1, 2], "{before}");
+        }
     }
 
     #[test]
