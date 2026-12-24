@@ -225,7 +225,8 @@ pub trait EeBus: Device {
         None
     }
 
-    /// VU0's registers. They stay where they are while the bus exists.
+    /// VU0's registers. They stay where they are while the bus exists, and each at the same
+    /// distance from `vf` in every bus.
     #[inline]
     fn vu0_regs_mut(&mut self) -> Option<Vu0Regs<'_>> {
         None
