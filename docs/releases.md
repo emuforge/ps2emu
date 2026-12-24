@@ -5,9 +5,12 @@ Release notes for versioned releases of ps2emu, newest first. Update this page o
 Per-game test outcomes live in the
 [compatibility database](https://emuforge.org/emulators/ps2emu/compatibility/), never here.
 
-## Unreleased
+## 0.1.0 - Alpha baseline
 
-No versioned release has been cut yet. Current work on `main` includes:
+First standardized 0.1.0 alpha baseline release of ps2emu, a from-scratch PlayStation 2 emulator
+in Rust with its own built-in BIOS (`ps2-bios`), exact 1x software GS, Vulkan 1.1 hardware GS
+(`ps2-gs-vk`), and native `x86_64` and `AArch64` EE/VU/IOP dynamic recompilers. No console BIOS
+dump is required: your own game disc or ELF is the only file needed.
 
 ### Highlights
 
@@ -19,7 +22,8 @@ No versioned release has been cut yet. Current work on `main` includes:
   renderer (`ps2-gs-vk`, `1x` to `8x` internal resolution, dedicated MTGS worker thread, 3-tier
   `EDS1`/`EDS3` dynamic state, persistent `VkPipelineCache` across Linux/Windows/macOS/Android,
   macOS/iOS MoltenVK portability, FXAA, up to `16x` anisotropic filtering, `Bob`/`Blend`/`Weave`
-  deinterlacing, and zero-copy Unix `Screen::share`), VU0/VU1 (full upper and micro-mode lower
+  deinterlacing, zero-copy Unix `Screen::share`, and pipelined 4-slot Linux DMA-BUF zero-copy
+  streaming over `forge-c` ABI 0.5), VU0/VU1 (full upper and micro-mode lower
   32-bit binary decode, VU1 EFU, `XGKICK`, and `CTC2 $31` `CMSAR1` VU1 launch), VIF0/VIF1, IOP
   (`forge-r3000` verified at 55,000 / 55,000 on `SingleStepTests/r3000`, DMAC, INTC, timers), SIF,
   CD/DVD drive with ISO 9660 and UDF readers, 48-voice SPU2 (BRR ADPCM, ADSR, 4.12 fixed-point

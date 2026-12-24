@@ -10,6 +10,8 @@
 #[cfg(unix)]
 use std::collections::VecDeque;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -19,7 +21,9 @@ use std::time::{Duration, Instant};
 use forge_app::desktop;
 use forge_app::screen::Screen;
 #[cfg(unix)]
-use forge_app::screen::{SharedBuffer, SharedPicture};
+use forge_app::screen::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, DmabufPicture, SharedBuffer, SharedPicture,
+};
 use forge_app::standalone::{
     Axis, Button, Console, Core, Emulator, Input, Memory, Opens, PLAYERS, Pace, Setting, SoundFeed,
     Start, Values, Waker,
@@ -580,6 +584,10 @@ struct SharedFrame {
     pending_shared: VecDeque<ps2_gs_vk::SharedFrame>,
     #[cfg(unix)]
     released_ids: Vec<u32>,
+    #[cfg(unix)]
+    pending_dmabuf: VecDeque<ps2_gs_vk::DmabufFrame>,
+    #[cfg(unix)]
+    dmabuf_released_ids: Vec<u32>,
 }
 
 /// Debounced memory card snapshot mailbox passed from worker to host via O(1)
@@ -607,6 +615,10 @@ struct Shared {
     sharing_enabled: AtomicBool,
     #[cfg(unix)]
     sharing_disable_req: AtomicBool,
+    #[cfg(unix)]
+    dmabuf_enabled: AtomicBool,
+    #[cfg(unix)]
+    dmabuf_disable_req: AtomicBool,
     waker: Waker,
 }
 
@@ -653,6 +665,15 @@ pub struct Ps2Console {
     /// Shared buffer ID currently held by OpenGL (`gl_state.holding`).
     #[cfg(unix)]
     held_shared_id: Option<u32>,
+    /// Whether the active Vulkan GS backend supports Linux DRM PRIME DMA-BUF export.
+    #[cfg(unix)]
+    dmabuf_supported: bool,
+    /// True once `present()` has probed `screen.accepts_dmabuf()`.
+    #[cfg(unix)]
+    dmabuf_probed: bool,
+    /// DMA-BUF frames currently queued in an ABI 0.5 streaming encoder ring (max 2 in-flight).
+    #[cfg(unix)]
+    dmabuf_in_flight: VecDeque<(u32, Arc<OwnedFd>)>,
     /// Pre-allocated host-side memory card snapshots returned by [`Console::card`].
     card_snapshots: [Option<Vec<u8>>; 2],
     /// Monotonic per-port write generation bumped whenever `card_snapshots[port]` changes.
@@ -718,12 +739,18 @@ impl Ps2Console {
         machine.set_cpu_mode(cpu_mode);
         #[cfg(unix)]
         let mut vk_sharing_ids: Option<([u8; 16], [u8; 16])> = None;
+        #[cfg(unix)]
+        let mut dmabuf_supported = false;
         match gpu_setting {
             1 => {
                 let vk = VulkanGsBackend::new(render_config)?;
                 #[cfg(unix)]
                 if vk.supports_sharing() {
                     vk_sharing_ids = Some((vk.device_uuid(), vk.driver_uuid()));
+                }
+                #[cfg(unix)]
+                {
+                    dmabuf_supported = vk.supports_dmabuf();
                 }
                 machine.gs.set_backend(Some(Box::new(vk)));
             }
@@ -732,6 +759,10 @@ impl Ps2Console {
                     #[cfg(unix)]
                     if vk.supports_sharing() {
                         vk_sharing_ids = Some((vk.device_uuid(), vk.driver_uuid()));
+                    }
+                    #[cfg(unix)]
+                    {
+                        dmabuf_supported = vk.supports_dmabuf();
                     }
                     machine.gs.set_backend(Some(Box::new(vk)));
                 }
@@ -794,6 +825,10 @@ impl Ps2Console {
                 pending_shared: VecDeque::new(),
                 #[cfg(unix)]
                 released_ids: Vec::new(),
+                #[cfg(unix)]
+                pending_dmabuf: VecDeque::new(),
+                #[cfg(unix)]
+                dmabuf_released_ids: Vec::new(),
             }),
             cards: Mutex::new(SharedCards { snapshots: [None, None], dirty: [false, false] }),
             card_snapshot_ready: AtomicBool::new(false),
@@ -804,6 +839,10 @@ impl Ps2Console {
             sharing_enabled: AtomicBool::new(false),
             #[cfg(unix)]
             sharing_disable_req: AtomicBool::new(false),
+            #[cfg(unix)]
+            dmabuf_enabled: AtomicBool::new(false),
+            #[cfg(unix)]
+            dmabuf_disable_req: AtomicBool::new(false),
             waker: start.waker(),
         });
 
@@ -827,6 +866,12 @@ impl Ps2Console {
             sharing_probed: false,
             #[cfg(unix)]
             held_shared_id: None,
+            #[cfg(unix)]
+            dmabuf_supported,
+            #[cfg(unix)]
+            dmabuf_probed: false,
+            #[cfg(unix)]
+            dmabuf_in_flight: VecDeque::with_capacity(4),
             card_snapshots,
             card_generations: [0, 0],
         }))
@@ -1134,6 +1179,8 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             #[cfg(unix)]
             let mut shared_present: Option<ps2_gs_vk::SharedPresent> = None;
             #[cfg(unix)]
+            let mut dmabuf_present: Option<ps2_gs_vk::DmabufFrame> = None;
+            #[cfg(unix)]
             {
                 if shared.sharing_disable_req.swap(false, Ordering::AcqRel)
                     && let Some(backend) = machine.gs.backend_mut()
@@ -1141,7 +1188,39 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                 {
                     vk.disable_sharing();
                 }
-                if shared.sharing_enabled.load(Ordering::Acquire) {
+                if shared.dmabuf_disable_req.swap(false, Ordering::AcqRel)
+                    && let Some(backend) = machine.gs.backend_mut()
+                    && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGsBackend>()
+                {
+                    vk.disable_dmabuf();
+                }
+                if shared.dmabuf_enabled.load(Ordering::Acquire) {
+                    let released = {
+                        let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                        std::mem::take(&mut frame.dmabuf_released_ids)
+                    };
+                    let (circuit, interlaced, odd) = machine.gs.prepare_display_backend();
+                    if let Some(backend) = machine.gs.backend_mut()
+                        && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGsBackend>()
+                    {
+                        for id in released {
+                            vk.mark_dmabuf_released(id);
+                        }
+                        match vk.render_display_dmabuf(circuit, interlaced, odd) {
+                            Ok(present) => {
+                                used_shared = true;
+                                dmabuf_present = present;
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "DMA-BUF zero-copy unavailable ({e}), falling back to memory"
+                                );
+                                shared.dmabuf_enabled.store(false, Ordering::Release);
+                                vk.disable_dmabuf();
+                            }
+                        }
+                    }
+                } else if shared.sharing_enabled.load(Ordering::Acquire) {
                     let released = {
                         let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
                         std::mem::take(&mut frame.released_ids)
@@ -1169,6 +1248,8 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             }
             #[cfg(not(unix))]
             let shared_present: Option<()> = None;
+            #[cfg(not(unix))]
+            let dmabuf_present: Option<()> = None;
 
             let (w, h, len) = if used_shared {
                 (0, 0, 0)
@@ -1222,10 +1303,24 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                 shared.card_snapshot_ready.store(true, Ordering::Release);
             }
 
-            (len > 0, (used_shared, shared_present), w, h, len, pushed_stereo_frames)
+            (
+                len > 0,
+                (used_shared, shared_present, dmabuf_present),
+                w,
+                h,
+                len,
+                pushed_stereo_frames,
+            )
         };
 
-        let (used_shared, shared_present) = published_shared;
+        let (used_shared, shared_present, dmabuf_present) = published_shared;
+        #[cfg(unix)]
+        if let Some(present) = dmabuf_present {
+            let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            frame.pending_dmabuf.push_back(present);
+        }
+        #[cfg(not(unix))]
+        let _ = dmabuf_present;
         #[cfg(unix)]
         if let Some(present) = shared_present {
             let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1433,6 +1528,24 @@ impl Console for Ps2Console {
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         #[cfg(unix)]
+        if screen.accepts_dmabuf() {
+            if !self.dmabuf_probed {
+                self.dmabuf_probed = true;
+                if self.dmabuf_supported {
+                    log::info!("streaming pictures stay on the GPU (DMA-BUF ring)");
+                    self.shared.dmabuf_enabled.store(true, Ordering::Release);
+                } else {
+                    log::info!("DMA-BUF export unavailable; streaming pictures will be copied");
+                }
+            }
+        } else if self.shared.dmabuf_enabled.load(Ordering::Acquire) {
+            self.dmabuf_probed = false;
+            self.shared.dmabuf_enabled.store(false, Ordering::Release);
+            self.shared.dmabuf_disable_req.store(true, Ordering::Release);
+            self.dmabuf_in_flight.clear();
+        }
+
+        #[cfg(unix)]
         match screen.sharing() {
             // The app also asks for a picture before its window can share one.
             None if self.shared.sharing_enabled.load(Ordering::Acquire) => {
@@ -1441,7 +1554,9 @@ impl Console for Ps2Console {
                 self.shared.sharing_disable_req.store(true, Ordering::Release);
                 self.held_shared_id = None;
             }
-            Some(app) if !self.sharing_probed => {
+            Some(app)
+                if !self.sharing_probed && !self.shared.dmabuf_enabled.load(Ordering::Acquire) =>
+            {
                 self.sharing_probed = true;
                 let gs = self.vk_sharing_ids;
                 if gs.is_some_and(|(device, driver)| app.accepts(device, driver)) {
@@ -1455,10 +1570,11 @@ impl Console for Ps2Console {
         }
 
         #[cfg(unix)]
-        let (new_bufs, shared_q, shown_cpu) = {
+        let (new_bufs, shared_q, dmabuf_q, shown_cpu) = {
             let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
             let new_bufs = std::mem::take(&mut frame.new_buffers);
             let shared_q = std::mem::take(&mut frame.pending_shared);
+            let dmabuf_q = std::mem::take(&mut frame.pending_dmabuf);
             let shown_cpu = if !frame.ready {
                 None
             } else {
@@ -1467,7 +1583,7 @@ impl Console for Ps2Console {
                 frame.ready = false;
                 Some(size)
             };
-            (new_bufs, shared_q, shown_cpu)
+            (new_bufs, shared_q, dmabuf_q, shown_cpu)
         };
         #[cfg(not(unix))]
         let shown_cpu = {
@@ -1481,6 +1597,68 @@ impl Console for Ps2Console {
                 Some(size)
             }
         };
+
+        #[cfg(unix)]
+        if !dmabuf_q.is_empty() {
+            if !screen.accepts_dmabuf() {
+                let released: Vec<u32> = dmabuf_q.into_iter().map(|p| p.id).collect();
+                let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                frame.dmabuf_released_ids.extend(released);
+            } else {
+                let async_ring = screen.accepts_dmabuf_ring();
+                let mut newly_released = Vec::new();
+                let mut ok = Ok(());
+                for pic in dmabuf_q {
+                    let dmabuf_pic = DmabufPicture {
+                        fd: pic.fd.as_raw_fd(),
+                        size: pic.size,
+                        offset: pic.offset,
+                        stride: pic.stride,
+                        drm_format: DRM_FORMAT_ABGR8888,
+                        modifier: DRM_FORMAT_MOD_LINEAR,
+                    };
+                    if async_ring {
+                        ok = screen.dmabuf_push(u64::from(pic.id), dmabuf_pic);
+                        if ok.is_ok() {
+                            self.last_size = pic.size;
+                            self.dmabuf_in_flight.push_back((pic.id, pic.fd));
+                            while self.dmabuf_in_flight.len() > 2 {
+                                if let Some((old_id, _old_fd)) = self.dmabuf_in_flight.pop_front() {
+                                    screen.dmabuf_wait(u64::from(old_id));
+                                    newly_released.push(old_id);
+                                }
+                            }
+                        } else {
+                            newly_released.push(pic.id);
+                            break;
+                        }
+                    } else {
+                        ok = screen.dmabuf(dmabuf_pic);
+                        if ok.is_ok() {
+                            self.last_size = pic.size;
+                        }
+                        newly_released.push(pic.id);
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                }
+                if !newly_released.is_empty() {
+                    let mut frame =
+                        self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                    frame.dmabuf_released_ids.extend(newly_released);
+                }
+                if let Err(e) = ok {
+                    log::warn!("DMA-BUF zero-copy unavailable ({e}), falling back to memory");
+                    if async_ring {
+                        screen.dmabuf_wait(0);
+                    }
+                    self.dmabuf_in_flight.clear();
+                    self.shared.dmabuf_enabled.store(false, Ordering::Release);
+                    self.shared.dmabuf_disable_req.store(true, Ordering::Release);
+                }
+            }
+        }
 
         #[cfg(unix)]
         if !new_bufs.is_empty() || !shared_q.is_empty() {

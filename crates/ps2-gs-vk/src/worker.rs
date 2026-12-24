@@ -18,7 +18,7 @@ use ps2_gs::vram::{Psm, VRAM_LEN};
 use ps2_gs::words::WordList;
 
 #[cfg(unix)]
-use crate::share::{SharedFrame, SharedPresent, SharedRing};
+use crate::share::{DmabufFrame, DmabufRing, SharedFrame, SharedPresent, SharedRing};
 use crate::vulkan::{
     Buffer, BufferMem, ComputePipeline, DeviceKind, DynamicStateLevel, GraphicsPipelines, Image2D,
     RenderPassState, VkContext,
@@ -110,6 +110,7 @@ pub(crate) struct WorkerInitInfo {
     pub(crate) device_uuid: [u8; 16],
     pub(crate) driver_uuid: [u8; 16],
     pub(crate) supports_sharing: bool,
+    pub(crate) supports_dmabuf: bool,
     pub(crate) thread_id: ThreadId,
 }
 
@@ -182,6 +183,19 @@ pub(crate) enum GsCmd {
     /// Tear down the Unix external-memory shared ring cleanly.
     #[cfg(unix)]
     DisableSharing { reply: mpsc::SyncSender<()> },
+    /// Asynchronous zero-copy Linux DMA-BUF render into a 4-slot streaming ring.
+    #[cfg(unix)]
+    RenderDisplayDmabuf {
+        batch: FrameBatch,
+        circuit: DisplayCircuit,
+        interlaced_frame: bool,
+        odd_field: bool,
+        released_ids: Vec<u32>,
+        reply: mpsc::SyncSender<Result<Option<DmabufFrame>, String>>,
+    },
+    /// Tear down the Unix Linux DMA-BUF ring cleanly.
+    #[cfg(unix)]
+    DisableDmabuf { reply: mpsc::SyncSender<()> },
     /// Clean worker shutdown and Vulkan resource teardown.
     /// Ends the thread. `batches` are all there are, with the memory they were lent.
     Shutdown { batches: Vec<FrameBatch> },
@@ -251,6 +265,8 @@ struct GpuWorker {
     active_scale: u32,
     #[cfg(unix)]
     shared_ring: SharedRing,
+    #[cfg(unix)]
+    dmabuf_ring: DmabufRing,
     compiled_gfx_count: Arc<AtomicUsize>,
     recycle_tx: mpsc::Sender<FrameBatch>,
 }
@@ -462,6 +478,7 @@ impl GpuWorker {
             device_uuid: ctx.device_uuid,
             driver_uuid: ctx.driver_uuid,
             supports_sharing: ctx.supports_external_fd(),
+            supports_dmabuf: ctx.supports_dmabuf(),
             thread_id: thread::current().id(),
         };
 
@@ -497,6 +514,8 @@ impl GpuWorker {
             active_scale: config.render_scale,
             #[cfg(unix)]
             shared_ring: SharedRing::new(),
+            #[cfg(unix)]
+            dmabuf_ring: DmabufRing::new(),
             compiled_gfx_count,
             recycle_tx,
         };
@@ -543,6 +562,7 @@ impl GpuWorker {
                         #[cfg(unix)]
                         if reset_shared {
                             self.shared_ring.destroy_all(&self.ctx);
+                            self.dmabuf_ring.destroy_all(&self.ctx);
                         }
                         self.active_scale = config.render_scale;
                     } else if let Some(b) = &mut batch
@@ -644,6 +664,33 @@ impl GpuWorker {
                 GsCmd::DisableSharing { reply } => {
                     self.wait_all_in_flight();
                     self.shared_ring.destroy_all(&self.ctx);
+                    let _ = reply.send(());
+                }
+                #[cfg(unix)]
+                GsCmd::RenderDisplayDmabuf {
+                    mut batch,
+                    circuit,
+                    interlaced_frame,
+                    odd_field,
+                    released_ids,
+                    reply,
+                } => {
+                    for id in released_ids {
+                        self.dmabuf_ring.mark_released(id);
+                    }
+                    let res = self.render_display_dmabuf(
+                        &mut batch,
+                        circuit,
+                        interlaced_frame,
+                        odd_field,
+                    );
+                    self.recycle(batch);
+                    let _ = reply.send(res);
+                }
+                #[cfg(unix)]
+                GsCmd::DisableDmabuf { reply } => {
+                    self.wait_all_in_flight();
+                    self.dmabuf_ring.destroy_all(&self.ctx);
                     let _ = reply.send(());
                 }
                 GsCmd::Shutdown { batches } => {
@@ -1356,7 +1403,7 @@ impl GpuWorker {
         odd_field: bool,
         out_w: u32,
         out_h: u32,
-        direct_external: Option<(vk::Buffer, u64, bool)>,
+        direct_external: Option<(vk::Buffer, u64, bool, bool)>,
     ) -> Result<vk::Buffer, String> {
         let scale = self.active_scale;
         let cmd_open = self.prepare_and_record_draws(s, batch)?;
@@ -1378,7 +1425,7 @@ impl GpuWorker {
 
         let deint_direct_ext = if !self.config.fxaa { direct_external } else { None };
         let fxaa_direct_ext = if self.config.fxaa { direct_external } else { None };
-        if let Some((ext_handle, ext_size, _)) = deint_direct_ext {
+        if let Some((ext_handle, ext_size, _, _)) = deint_direct_ext {
             self.ctx.write_desc_ssbo_raw(ds_deint, 2, ext_handle, ext_size);
         } else {
             self.ctx.write_desc_ssbo(ds_deint, 2, &self.out_buf_a);
@@ -1437,7 +1484,7 @@ impl GpuWorker {
             self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
         }
         #[cfg(unix)]
-        if let Some((ext_handle, ext_size, true)) = deint_direct_ext {
+        if let Some((ext_handle, ext_size, true, true)) = deint_direct_ext {
             self.ctx.cmd_acquire_from_external_compute(ext_handle, ext_size);
         }
         self.ctx.cmd_dispatch_compute(
@@ -1448,7 +1495,7 @@ impl GpuWorker {
             out_h.div_ceil(16),
         );
         #[cfg(unix)]
-        if let Some((ext_handle, ext_size, _)) = deint_direct_ext {
+        if let Some((ext_handle, ext_size, _, true)) = deint_direct_ext {
             self.ctx.cmd_release_to_external_compute(ext_handle, ext_size);
         } else {
             self.ctx.cmd_compute_barrier();
@@ -1468,13 +1515,13 @@ impl GpuWorker {
         }
 
         if self.config.fxaa {
-            if let Some((ext_handle, ext_size, _)) = fxaa_direct_ext {
+            if let Some((ext_handle, ext_size, _, _)) = fxaa_direct_ext {
                 self.ctx.write_desc_ssbo_raw(ds_fxaa, 1, ext_handle, ext_size);
             } else {
                 self.ctx.write_desc_ssbo(ds_fxaa, 1, &self.out_buf_b);
             }
             #[cfg(unix)]
-            if let Some((ext_handle, ext_size, true)) = fxaa_direct_ext {
+            if let Some((ext_handle, ext_size, true, true)) = fxaa_direct_ext {
                 self.ctx.cmd_acquire_from_external_compute(ext_handle, ext_size);
             }
             let push_fxaa = pack_u32s::<16>(&[out_w, out_h, out_w, out_w]);
@@ -1486,13 +1533,16 @@ impl GpuWorker {
                 out_h.div_ceil(16),
             );
             #[cfg(unix)]
-            if let Some((ext_handle, ext_size, _)) = fxaa_direct_ext {
+            if let Some((ext_handle, ext_size, _, true)) = fxaa_direct_ext {
                 self.ctx.cmd_release_to_external_compute(ext_handle, ext_size);
                 return Ok(ext_handle);
             }
             self.ctx.cmd_compute_barrier();
+            if let Some((ext_handle, _, _, _)) = fxaa_direct_ext {
+                return Ok(ext_handle);
+            }
             Ok(self.out_buf_b.handle)
-        } else if let Some((ext_handle, _, _)) = deint_direct_ext {
+        } else if let Some((ext_handle, _, _, _)) = deint_direct_ext {
             Ok(ext_handle)
         } else {
             Ok(self.out_buf_a.handle)
@@ -1542,7 +1592,7 @@ impl GpuWorker {
             odd_field,
             out_w,
             out_h,
-            Some((ring_handle, ring_size, needs_acquire)),
+            Some((ring_handle, ring_size, needs_acquire, true)),
         )?;
         self.ctx.submit_async_semaphores(wait_sem, Some(signal_sem))?;
 
@@ -1553,6 +1603,81 @@ impl GpuWorker {
             new_buffers,
             frame: SharedFrame { id: ring_id, size: (out_w, out_h), offset: 0, stride: out_w * 4 },
         }))
+    }
+
+    #[cfg(unix)]
+    fn render_display_dmabuf(
+        &mut self,
+        batch: &mut FrameBatch,
+        circuit: DisplayCircuit,
+        interlaced_frame: bool,
+        odd_field: bool,
+    ) -> Result<Option<DmabufFrame>, String> {
+        let scale = self.active_scale;
+        let out_w = (u32::from(circuit.width).max(64) * scale).min(8192);
+        let out_h = (u32::from(circuit.height).max(64) * scale).min(8192);
+        let pixels = (out_w as usize) * (out_h as usize);
+        let row_bytes = out_w * 4;
+        let stride = row_bytes.next_multiple_of(256);
+        let byte_len = u64::from(stride) * u64::from(out_h);
+        self.ensure_out_buffers(pixels)?;
+
+        if self.dmabuf_ring.needs_realloc(byte_len) {
+            self.wait_all_in_flight();
+        }
+        self.dmabuf_ring.ensure_capacity(&self.ctx, byte_len)?;
+
+        let Some((ring_id, ring_handle, ring_size, ring_fd)) = self.dmabuf_ring.acquire_free_slot()
+        else {
+            let s = self.cur_slot;
+            self.wait_slot_if_in_flight(s)?;
+            if self.prepare_and_record_draws(s, batch)? {
+                self.ctx.submit_async()?;
+                self.slots[s].in_flight = true;
+                self.cur_slot = 1 - s;
+            }
+            return Ok(None);
+        };
+
+        let s = self.cur_slot;
+        self.wait_slot_if_in_flight(s)?;
+        if stride == row_bytes {
+            let _ = self.record_display_passes(
+                s,
+                batch,
+                circuit,
+                interlaced_frame,
+                odd_field,
+                out_w,
+                out_h,
+                Some((ring_handle, ring_size, false, false)),
+            )?;
+        } else {
+            let final_buf = self.record_display_passes(
+                s,
+                batch,
+                circuit,
+                interlaced_frame,
+                odd_field,
+                out_w,
+                out_h,
+                None,
+            )?;
+            let mut regions = Vec::with_capacity(out_h as usize);
+            for y in 0..u64::from(out_h) {
+                regions.push(vk::BufferCopy {
+                    src_offset: y * u64::from(row_bytes),
+                    dst_offset: y * u64::from(stride),
+                    size: u64::from(row_bytes),
+                });
+            }
+            self.ctx.cmd_copy_buffer_regions_raw(final_buf, ring_handle, &regions);
+            self.ctx.cmd_full_barrier();
+        }
+        self.ctx.submit_and_wait()?;
+        self.cur_slot = 1 - s;
+
+        Ok(Some(DmabufFrame { id: ring_id, fd: ring_fd, size: (out_w, out_h), offset: 0, stride }))
     }
 
     fn render_display_readback(
@@ -1605,7 +1730,10 @@ impl Drop for GpuWorker {
         self.wait_all_in_flight();
         self.ctx.wait_idle();
         #[cfg(unix)]
-        self.shared_ring.destroy_all(&self.ctx);
+        {
+            self.shared_ring.destroy_all(&self.ctx);
+            self.dmabuf_ring.destroy_all(&self.ctx);
+        }
         self.destroy_all_rts();
         self.ctx.destroy_image_2d_in_place(&mut self.dummy_rt);
         self.ctx.destroy_buffer_in_place(&mut self.vram_buf);

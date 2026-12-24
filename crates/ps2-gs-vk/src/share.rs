@@ -2,6 +2,7 @@
 //! `Screen::share` / `Screen::shared` presentation path on Unix.
 
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 use ash::vk;
 
@@ -191,6 +192,112 @@ impl SharedRing {
                 slot.ready_sem,
                 needs_acquire,
             ));
+        }
+        None
+    }
+}
+
+/// Linear RGBA8 picture exported as a Linux DRM PRIME DMA-BUF (`DRM_FORMAT_ABGR8888`,
+/// `DRM_FORMAT_MOD_LINEAR`) for zero-copy streaming hosts (`emuserver`).
+#[derive(Clone, Debug)]
+pub struct DmabufFrame {
+    /// Non-zero slot identifier unique across ring reallocations, used with `dmabuf_push` / `dmabuf_wait`.
+    pub id: u32,
+    /// Shared handle keeping the exported Linux DMA-BUF FD open while presented.
+    pub fd: Arc<OwnedFd>,
+    /// Output width and height in pixels.
+    pub size: (u32, u32),
+    /// Byte offset of the first row inside the DMA-BUF (always 0).
+    pub offset: u64,
+    /// Row stride in bytes (4 bytes per pixel, rounded up to a multiple of 256).
+    pub stride: u32,
+}
+
+struct DmabufSlot {
+    id: u32,
+    buffer: Buffer,
+    fd: Arc<OwnedFd>,
+    in_use: bool,
+}
+
+/// Four-slot Linux DMA-BUF ring for pipelined zero-copy streaming encoders
+/// (1 slot rendered by Vulkan, up to 2 held by the encoder thread, 1 free).
+pub(crate) struct DmabufRing {
+    slots: Vec<DmabufSlot>,
+    capacity_bytes: u64,
+    next_id: u32,
+    cursor: usize,
+}
+
+impl DmabufRing {
+    pub(crate) fn new() -> Self {
+        Self { slots: Vec::new(), capacity_bytes: 0, next_id: 1, cursor: 0 }
+    }
+
+    pub(crate) fn destroy_all(&mut self, vk: &VkContext) {
+        if self.slots.is_empty() {
+            return;
+        }
+        vk.wait_idle();
+        for slot in self.slots.drain(..) {
+            vk.destroy_buffer(slot.buffer);
+        }
+        self.capacity_bytes = 0;
+        self.cursor = 0;
+    }
+
+    pub(crate) fn needs_realloc(&self, needed_bytes: u64) -> bool {
+        let aligned = needed_bytes.next_multiple_of(4096);
+        self.slots.is_empty() || self.capacity_bytes < aligned
+    }
+
+    pub(crate) fn ensure_capacity(
+        &mut self,
+        vk: &VkContext,
+        needed_bytes: u64,
+    ) -> Result<(), String> {
+        let aligned = needed_bytes.next_multiple_of(4096);
+        if !self.slots.is_empty() && self.capacity_bytes >= aligned {
+            return Ok(());
+        }
+        self.destroy_all(vk);
+        for _ in 0..RING_SLOTS {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            let (buffer, fd) = match vk.create_dmabuf_buffer(aligned) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.destroy_all(vk);
+                    return Err(e);
+                }
+            };
+            self.slots.push(DmabufSlot { id, buffer, fd: Arc::new(fd), in_use: false });
+        }
+        self.capacity_bytes = aligned;
+        self.cursor = 0;
+        Ok(())
+    }
+
+    pub(crate) fn mark_released(&mut self, id: u32) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
+            slot.in_use = false;
+        }
+    }
+
+    pub(crate) fn acquire_free_slot(&mut self) -> Option<(u32, vk::Buffer, u64, Arc<OwnedFd>)> {
+        let n = self.slots.len();
+        if n == 0 {
+            return None;
+        }
+        for offset in 0..n {
+            let idx = (self.cursor + offset) % n;
+            let slot = &mut self.slots[idx];
+            if slot.in_use {
+                continue;
+            }
+            slot.in_use = true;
+            self.cursor = (idx + 1) % n;
+            return Some((slot.id, slot.buffer.handle, slot.buffer.size, Arc::clone(&slot.fd)));
         }
         None
     }

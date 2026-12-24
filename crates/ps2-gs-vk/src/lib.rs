@@ -38,7 +38,7 @@ use ps2_gs::texture::{ClampConfig, ClutCache};
 use ps2_gs::vram::{Psm, VRAM_LEN, rect_page_mask};
 
 #[cfg(unix)]
-pub use crate::share::{SharedBufferExport, SharedFrame, SharedPresent};
+pub use crate::share::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
 use crate::vulkan::PipelineKey;
 pub use crate::vulkan::{DeviceInfo, DeviceKind, DynamicStateLevel, enumerate_devices};
 use crate::worker::{FrameBatch, GsCmd, ReadbackReply, SpawnedWorker, spawn_worker};
@@ -175,6 +175,7 @@ pub struct VulkanGsBackend {
     device_uuid: [u8; 16],
     driver_uuid: [u8; 16],
     supports_sharing: bool,
+    supports_dmabuf: bool,
     compiled_gfx_count: Arc<AtomicUsize>,
 
     // Pending async frame replies from the dedicated GS worker thread.
@@ -184,6 +185,10 @@ pub struct VulkanGsBackend {
     pending_shared: Option<mpsc::Receiver<Result<Option<SharedPresent>, String>>>,
     #[cfg(unix)]
     pending_released_ids: Vec<u32>,
+    #[cfg(unix)]
+    pending_dmabuf: Option<mpsc::Receiver<Result<Option<DmabufFrame>, String>>>,
+    #[cfg(unix)]
+    pending_dmabuf_released_ids: Vec<u32>,
 
     // EE-thread RT metadata mirror and CPU-side draw/VRAM batch staging.
     rt_meta: HashMap<RtKey, RtMeta>,
@@ -282,6 +287,7 @@ impl VulkanGsBackend {
             device_uuid: info.device_uuid,
             driver_uuid: info.driver_uuid,
             supports_sharing: info.supports_sharing,
+            supports_dmabuf: info.supports_dmabuf,
             compiled_gfx_count,
             pending_pipelined: None,
             spare_rgba_buf: Vec::new(),
@@ -289,6 +295,10 @@ impl VulkanGsBackend {
             pending_shared: None,
             #[cfg(unix)]
             pending_released_ids: Vec::with_capacity(8),
+            #[cfg(unix)]
+            pending_dmabuf: None,
+            #[cfg(unix)]
+            pending_dmabuf_released_ids: Vec::with_capacity(8),
             rt_meta: HashMap::new(),
             zb_meta: HashMap::new(),
             open_targets: None,
@@ -368,10 +378,23 @@ impl VulkanGsBackend {
         self.supports_sharing
     }
 
+    /// Returns `true` when Linux DRM PRIME DMA-BUF export is supported on this
+    /// Vulkan device for zero-copy streaming hosts (`emuserver`).
+    #[must_use]
+    pub fn supports_dmabuf(&self) -> bool {
+        self.supports_dmabuf
+    }
+
     /// Marks shared buffer `id` as released by OpenGL so it may be reused.
     #[cfg(unix)]
     pub fn mark_shared_released(&mut self, id: u32) {
         self.pending_released_ids.push(id);
+    }
+
+    /// Marks DMA-BUF ring slot `id` as released by the streaming host so it may be reused.
+    #[cfg(unix)]
+    pub fn mark_dmabuf_released(&mut self, id: u32) {
+        self.pending_dmabuf_released_ids.push(id);
     }
 
     /// Tears down the external-memory shared buffer ring and waits for GPU idle.
@@ -385,6 +408,17 @@ impl VulkanGsBackend {
         }
     }
 
+    /// Tears down the Linux DMA-BUF ring and waits for GPU idle.
+    #[cfg(unix)]
+    pub fn disable_dmabuf(&mut self) {
+        let _ = self.drain_pending_async();
+        self.pending_dmabuf_released_ids.clear();
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.cmd_tx.send(GsCmd::DisableDmabuf { reply: tx }).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
     /// Drains a pipelined picture and leaves a shared one, which the host still has to show.
     fn drain_pipelined(&mut self) {
         if let Some(rx) = self.pending_pipelined.take()
@@ -394,13 +428,18 @@ impl VulkanGsBackend {
         }
     }
 
-    /// Drains any in-flight async pipelined or shared display reply from the GS worker.
+    /// Drains any in-flight async pipelined, shared, or DMA-BUF display reply from the GS worker.
     /// Returns `true` when an unpresented Unix shared frame was discarded so callers
     /// can reset the shared ring's binary semaphores cleanly.
     fn drain_pending_async(&mut self) -> bool {
         self.drain_pipelined();
         #[cfg(unix)]
         {
+            if let Some(rx) = self.pending_dmabuf.take()
+                && let Ok(Ok(Some(frame))) = rx.recv()
+            {
+                self.pending_dmabuf_released_ids.push(frame.id);
+            }
             if let Some(rx) = self.pending_shared.take()
                 && let Ok(Ok(Some(_))) = rx.recv()
             {
@@ -768,6 +807,52 @@ impl VulkanGsBackend {
             })
             .map_err(|_| "ps2-gs-vk worker thread disconnected".to_string())?;
         self.pending_shared = Some(reply_rx);
+
+        if let Some(rx) = prev_rx {
+            rx.recv().map_err(|_| "ps2-gs-vk worker thread disconnected".to_string())?
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Pipelined zero-copy Linux DMA-BUF render directly into a 4-slot exported
+    /// ring buffer on the dedicated GS worker thread (1-frame pipelined so EE/VU
+    /// emulation, Vulkan rendering, and hardware video encoding overlap).
+    ///
+    /// Returns `Ok(None)` on the initial priming frame or when all ring buffers
+    /// are still held/queued by the host.
+    ///
+    /// # Errors
+    /// Returns an error if DMA-BUF export is unavailable, buffer export fails,
+    /// or Vulkan submission fails.
+    #[cfg(unix)]
+    pub fn render_display_dmabuf(
+        &mut self,
+        circuit: DisplayCircuit,
+        interlaced_frame: bool,
+        odd_field: bool,
+    ) -> Result<Option<DmabufFrame>, String> {
+        if let Some(rx) = self.pending_pipelined.take()
+            && let Ok(Some((_, _, buf))) = rx.recv()
+        {
+            self.spare_rgba_buf = buf;
+        }
+        let batch = self.take_batch();
+        let released_ids = std::mem::take(&mut self.pending_dmabuf_released_ids);
+        let prev_rx = self.pending_dmabuf.take();
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(GsCmd::RenderDisplayDmabuf {
+                batch,
+                circuit,
+                interlaced_frame,
+                odd_field,
+                released_ids,
+                reply: reply_tx,
+            })
+            .map_err(|_| "ps2-gs-vk worker thread disconnected".to_string())?;
+        self.pending_dmabuf = Some(reply_rx);
 
         if let Some(rx) = prev_rx {
             rx.recv().map_err(|_| "ps2-gs-vk worker thread disconnected".to_string())?
@@ -2905,6 +2990,60 @@ mod tests {
             }
             assert_eq!(shown, 4, "{what}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vulkan_dmabuf_ring_exports_frames_and_recycles_slots() {
+        use std::os::fd::AsRawFd;
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let cfg = GsRenderConfig {
+            render_scale: 2,
+            fxaa: false,
+            anisotropy: 1,
+            texture_filter: GsTextureFilter::Native,
+            deinterlace: GsDeinterlaceMode::Bob,
+        };
+        let backend = VulkanGsBackend::new(cfg).expect("init VulkanGsBackend");
+        if !backend.supports_dmabuf() {
+            return;
+        }
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, (1u64 << 32) | 0x8C, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+
+        let (circuit, interlaced, odd) = gs.prepare_display_backend();
+        let vk = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend");
+
+        // First call primes the 1-frame-late pipeline; next 6 calls deliver valid DMA-BUF
+        // frames and cleanly recycle slots once released.
+        assert!(vk.render_display_dmabuf(circuit, interlaced, odd).unwrap().is_none());
+        let mut seen_ids = Vec::new();
+        for _ in 0..6 {
+            let frame = vk
+                .render_display_dmabuf(circuit, interlaced, odd)
+                .expect("dmabuf render")
+                .expect("pipelined dmabuf frame");
+            assert!(frame.id > 0);
+            assert!(frame.fd.as_raw_fd() >= 0);
+            assert_eq!(frame.size, (1280, 896));
+            assert_eq!(frame.stride % 256, 0);
+            seen_ids.push(frame.id);
+            vk.mark_dmabuf_released(frame.id);
+        }
+        // Verify ring cycles through multiple slots without stalling.
+        assert!(seen_ids.iter().collect::<std::collections::HashSet<_>>().len() >= 2);
+        vk.disable_dmabuf();
     }
 
     #[cfg(unix)]
