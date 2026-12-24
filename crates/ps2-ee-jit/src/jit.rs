@@ -162,8 +162,12 @@ struct JitContext {
     tmp_qword: [u32; 4],
     cycles: u64,
     synced_cycles: u64,
+    /// Compiled code starts no block from this cycle on. A whole block before `end` when
+    /// `end` is exact, so that no block has to test its own length.
     limit: u64,
-    /// Earliest of the caller's `target` and the COP0 timer event; `limit` never passes it.
+    /// The cycle to run to.
+    end: u64,
+    /// Earliest of the caller's `target` and the COP0 timer event; `end` never passes it.
     hard_cap: u64,
     stall_delta: u64,
     poll_last_cycle: u64,
@@ -235,6 +239,7 @@ impl JitContext {
         }
         if after.0 != before.0 {
             self.limit = now;
+            self.end = now;
             return;
         }
         self.follow_deadline(after.1);
@@ -242,18 +247,23 @@ impl JitContext {
 
     /// Moves `limit` to the machine's new deadline.
     fn follow_deadline(&mut self, deadline: Cycle) {
-        self.limit = self.hard_cap.min(deadline);
-        self.exact_limit = u8::from(
-            self.no_stop_pc == 0
-                || self.limit.saturating_add(MAX_BLOCK_INSNS as u64) > self.hard_cap,
-        );
+        self.set_end(self.hard_cap.min(deadline));
+    }
+
+    /// Sets the cycle to run to. A block may pass it, but neither `hard_cap` nor a stop PC.
+    fn set_end(&mut self, end: Cycle) {
+        const BLOCK: u64 = MAX_BLOCK_INSNS as u64;
+        let exact = self.no_stop_pc == 0 || end.saturating_add(BLOCK) > self.hard_cap;
+        self.exact_limit = u8::from(exact);
+        self.limit = if exact { end.saturating_sub(BLOCK) } else { end };
+        self.end = end;
     }
 
     /// Moves `limit` to the new `deadline` after an access at `now`, and says whether the
-    /// block can go on. Blocks look at the limit only at their start, unless it is exact.
+    /// block can go on. Blocks look at the limit only at their start.
     fn goes_on_to(&mut self, deadline: Cycle, now: Cycle) -> bool {
         self.follow_deadline(deadline);
-        self.exact_limit == 0 && now + 1 < self.limit
+        now + 1 < self.limit
     }
 
     /// Whether an access at `addr` leaves compiled code because DMA wrote RAM: when a
@@ -386,6 +396,7 @@ const OFF_MAC_TO_STATUS_LUT: i32 = offset_of!(JitContext, mac_to_status_lut) as 
 const OFF_TMP_QWORD: i32 = offset_of!(JitContext, tmp_qword) as i32;
 const OFF_CYCLES: i32 = offset_of!(JitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(JitContext, limit) as i32;
+const OFF_END: i32 = offset_of!(JitContext, end) as i32;
 const OFF_STALL_DELTA: i32 = offset_of!(JitContext, stall_delta) as i32;
 const OFF_BR_TARGET: i32 = offset_of!(JitContext, br_target) as i32;
 const OFF_PC: i32 = offset_of!(JitContext, pc) as i32;
@@ -1131,6 +1142,7 @@ impl EeJit {
             cycles: 0,
             synced_cycles: 0,
             limit: 0,
+            end: 0,
             hard_cap: 0,
             stall_delta: 0,
             poll_last_cycle: 0,
@@ -1626,6 +1638,7 @@ impl EeJit {
                 }
             };
 
+            // Past `ctx.limit` compiled code leaves after one block, and this one has to fit.
             if exact_limit && ee.at.saturating_add(block_len) > jit_limit {
                 self.stats.exit_near_limit += 1;
                 while ee.at < jit_limit && !at_stop(ee.pc) {
@@ -1667,8 +1680,8 @@ impl EeJit {
                 ctx.caches_ptr = (&mut ee.caches) as *mut Caches;
                 ctx.cycles = start_cycles;
                 ctx.synced_cycles = start_cycles;
-                ctx.limit = jit_limit;
                 ctx.hard_cap = hard_cap;
+                ctx.set_end(jit_limit);
                 ctx.stall_delta = 0;
                 ctx.pc = pc;
                 ctx.next_pc = ee.next_pc;
@@ -1677,7 +1690,6 @@ impl EeJit {
                 ctx.smc_phys = 0;
                 ctx.fast_ram_flags = self.cached_fast_flags;
                 ctx.set_status_flags(&ee.cop0);
-                ctx.exact_limit = u8::from(exact_limit);
                 ctx.cpcond0 = u8::from(ee.cop0.cpcond0);
             }
 
@@ -1704,7 +1716,7 @@ impl EeJit {
                 ee.tick_cycles(delta);
             }
             if self.ctx.exit_reason == EXIT_UNCOMPILED && self.rounds.code(ee.pc).is_some() {
-                if self.ctx.limit != jit_limit {
+                if self.ctx.end != jit_limit {
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 }
                 self.stats.exit_uncompiled += 1;
@@ -1712,7 +1724,7 @@ impl EeJit {
             }
             self.flush_dma_dirty_pages(bus);
             // Compiled code may have moved the limit ([`JitContext::follow_machine`]).
-            let jit_limit = self.ctx.limit;
+            let jit_limit = self.ctx.end;
             limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
 
             match self.ctx.exit_reason {
@@ -1856,12 +1868,13 @@ impl EeJit {
         {
             self.asm.clear();
             let lbl_near = self.asm.new_label();
-            // If r13 + 2 > r14, exit near-limit to let interpreter finish 1 cycle.
+            // If r13 + 2 > end, exit near-limit to let interpreter finish 1 cycle.
+            self.asm.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_END);
             self.asm.lea_mem(Reg::Rax, Reg::R13, 2);
-            self.asm.cmp_rr64(Reg::Rax, Reg::R14);
+            self.asm.cmp_rr64(Reg::Rax, Reg::Rcx);
             self.asm.jcc(Cc::A, lbl_near);
-            // rax = (r14 - r13) & !1; r13 += rax
-            self.asm.mov_rr64(Reg::Rax, Reg::R14);
+            // rax = (end - r13) & !1; r13 += rax
+            self.asm.mov_rr64(Reg::Rax, Reg::Rcx);
             self.asm.sub_rr64(Reg::Rax, Reg::R13);
             self.asm.and_ri64(Reg::Rax, !1);
             self.asm.add_rr64(Reg::R13, Reg::Rax);
@@ -1876,7 +1889,7 @@ impl EeJit {
         // Special-case pure 2-instruction `bc0f -1; nop` / `bc0t -1; nop` DMA
         // wait loops (`0x4100_FFFF` / `0x4101_FFFF` / likely variants): since
         // `CPCOND0` cannot change without exiting the EE slice, O(1) fast-forward
-        // `r13` straight to `r14` when looping, or chain directly to `start_pc + 8`!
+        // `r13` straight to `end` when looping, or chain directly to `start_pc + 8`!
         if max_words >= 2
             && words[1] == 0
             && (words[0] == 0x4100_FFFF
@@ -1893,11 +1906,12 @@ impl EeJit {
             self.asm.test_mi8(Reg::Rbp, OFF_CPCOND0, 1);
             // Jump out of spin loop when condition is NOT satisfied.
             self.asm.jcc(if is_bc0t { Cc::E } else { Cc::Ne }, lbl_exit_loop);
-            // Spinning: if r13 + 2 > r14, exit near-limit to let interpreter finish 1 cycle.
+            // Spinning: if r13 + 2 > end, exit near-limit to let interpreter finish 1 cycle.
+            self.asm.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_END);
             self.asm.lea_mem(Reg::Rax, Reg::R13, 2);
-            self.asm.cmp_rr64(Reg::Rax, Reg::R14);
+            self.asm.cmp_rr64(Reg::Rax, Reg::Rcx);
             self.asm.jcc(Cc::A, lbl_near);
-            self.asm.mov_rr64(Reg::Rax, Reg::R14);
+            self.asm.mov_rr64(Reg::Rax, Reg::Rcx);
             self.asm.sub_rr64(Reg::Rax, Reg::R13);
             self.asm.and_ri64(Reg::Rax, !1);
             self.asm.add_rr64(Reg::R13, Reg::Rax);
@@ -2003,7 +2017,6 @@ impl EeJit {
         let mut slow_stubs: Vec<SlowStub> = Vec::new();
         let mut cold_mem_stubs: Vec<ColdMemStub> = Vec::new();
         let mut pending_links: Vec<PendingLink> = Vec::new();
-        let lbl_near = self.asm.new_label();
         let lbl_loop_preload = self.asm.new_label();
         let lbl_loop_top = self.asm.new_label();
 
@@ -2014,16 +2027,6 @@ impl EeJit {
         {
             emit_frame_copy(&mut self.asm, self.compiled_no_stop_pc);
         }
-
-        // Entry budget guard: only drop to exact single-stepping when
-        // `ctx.exact_limit != 0` (near frame/test target, COP0 timer, or stop_pc).
-        let lbl_go = self.asm.new_label();
-        self.asm.test_mi8(Reg::Rbp, OFF_EXACT_LIMIT, 1);
-        self.asm.jcc(Cc::E, lbl_go);
-        self.asm.lea_mem(Reg::Rax, Reg::R13, block_len as i32);
-        self.asm.cmp_rr64(Reg::Rax, Reg::R14);
-        self.asm.jcc(Cc::A, lbl_near);
-        self.asm.bind(lbl_go);
 
         let body_len = if ends_with_branch { block_len - 2 } else { block_len };
 
@@ -2150,10 +2153,6 @@ impl EeJit {
                 &mut pending_links,
             );
         }
-
-        // Near-limit exit stub.
-        self.asm.bind(lbl_near);
-        emit_exit_at(&mut self.asm, start_pc, EXIT_NEAR_LIMIT);
 
         // Out-of-line non-KUSEG memory dispatch stubs (scratchpad, uncached, UCAB, KSEG, EE I/O)
         // kept separate from hot KUSEG RAM code for compact L1 instruction-cache footprint.
@@ -5626,13 +5625,13 @@ fn vcallms_addr(word: u32) -> u16 {
 }
 
 /// Puts a `VCALLMS` off: [`JitContext::bus`] runs it, with the cycle noted here. For compiled
-/// code VU0 runs from now on. Goes to `lbl_helper` where the call would move the limit.
+/// code VU0 runs from now on. Goes to `lbl_helper` where the call would move `end`.
 fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: i32, lbl_helper: Label) {
     a.lea_mem(Reg::Rax, Reg::R13, cycles_before);
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_SLICE);
     a.add_rr64(Reg::Rdx, Reg::Rax);
-    a.cmp_rr64(Reg::R14, Reg::Rdx);
-    a.jcc(Cc::A, lbl_helper);
+    a.cmp_rm64(Reg::Rdx, Reg::Rbp, OFF_END);
+    a.jcc(Cc::B, lbl_helper);
     a.mov_mr64(Reg::Rbp, OFF_VU0_CALL_AT, Reg::Rax);
     a.mov_mi32(Reg::Rbp, OFF_VU0_CALL_ADDR, u32::from(vcallms_addr(word)));
     a.mov_mi8(Reg::Rbp, OFF_VU0_CALL_DUE, 1);
@@ -6312,7 +6311,7 @@ fn emit_cop2_clip(a: &mut Asm, fs: usize, ft: usize) {
 /// Return codes:
 /// - `0`: completed (with optional VU0 interlock stall cycles stored in `ctx.stall_delta`)
 /// - `1`: fall back to exact interpreter (`Reserved`, `Branch`, `UnknownControlReg`, or 0-cycle stall)
-/// - `2`: stalled until `ctx.limit` (with stall cycles stored in `ctx.stall_delta`; exits cleanly with `EXIT_LIMIT`)
+/// - `2`: stalled until `ctx.end` (with stall cycles stored in `ctx.stall_delta`; exits cleanly with `EXIT_LIMIT`)
 unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     ctx_ptr: *mut JitContext,
     raw_word: u32,
@@ -6350,11 +6349,11 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     let rt_idx = Word(raw_word).rt();
     let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
 
-    let (outcome, cur_now) = bus.exec_cop2_with_limit(raw_word, rt_val, now, ctx.limit);
+    let (outcome, cur_now) = bus.exec_cop2_with_limit(raw_word, rt_val, now, ctx.end);
     let adv = cur_now.saturating_sub(now);
     if adv > 0 {
         ctx.stall_delta = adv;
-        if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= ctx.limit {
+        if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= ctx.end {
             ctx.vu0_busy = bus.vu0_busy();
             return 2;
         }
@@ -8120,14 +8119,15 @@ fn emit_branch_and_delay(
                     let lbl_stop_chain = a.new_label();
                     a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
                     a.jcc(Cc::E, lbl_stop_chain);
-                    a.lea_mem(Reg::Rax, Reg::R13, cycles_before_br + 2);
-                    a.cmp_rr64(Reg::Rax, Reg::R14);
-                    a.jcc(Cc::Be, lbl_loop_top);
+                    a.cmp_rr64(Reg::R13, Reg::R14);
+                    a.jcc(Cc::B, lbl_loop_top);
                     a.bind(lbl_stop_chain);
                 } else {
-                    a.lea_mem(Reg::Rax, Reg::R13, cycles_before_br + 2);
-                    a.cmp_rr64(Reg::Rax, Reg::R14);
-                    a.jcc(Cc::Be, lbl_loop_top);
+                    a.cmp_rr64(Reg::R13, Reg::R14);
+                    a.jcc(Cc::B, lbl_loop_top);
+                    ra.emit_flush_mask(a, dirty_after_ds);
+                    emit_exit_at(a, start_pc, EXIT_LIMIT);
+                    return;
                 }
                 ra.emit_flush_mask(a, dirty_after_ds);
             } else if ra.is_self_loop {
@@ -8183,19 +8183,21 @@ fn emit_branch_and_delay(
                 let lbl_stop_chain = a.new_label();
                 a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
                 a.jcc(Cc::E, lbl_stop_chain);
-                a.lea_mem(Reg::Rax, Reg::R13, cycles_before_br + 2);
-                a.cmp_rr64(Reg::Rax, Reg::R14);
-                a.jcc(Cc::Be, lbl_loop_top);
+                a.cmp_rr64(Reg::R13, Reg::R14);
+                a.jcc(Cc::B, lbl_loop_top);
                 a.bind(lbl_stop_chain);
             } else {
-                a.lea_mem(Reg::Rax, Reg::R13, cycles_before_br + 2);
-                a.cmp_rr64(Reg::Rax, Reg::R14);
-                a.jcc(Cc::Be, lbl_loop_top);
+                a.cmp_rr64(Reg::R13, Reg::R14);
+                a.jcc(Cc::B, lbl_loop_top);
             }
             if ra.is_self_loop {
                 ra.emit_flush_mask(a, dirty_after_ds);
             }
-            emit_chain_dispatch_const(a, start_pc, no_stop_pc, pending_links);
+            if no_stop_pc {
+                emit_exit_at(a, start_pc, EXIT_LIMIT);
+            } else {
+                emit_chain_dispatch_const(a, start_pc, no_stop_pc, pending_links);
+            }
             a.bind(lbl_not_self);
             if ra.is_self_loop {
                 ra.emit_flush_mask(a, dirty_after_ds);
@@ -10413,7 +10415,8 @@ mod tests {
         };
         let (elsewhere, entries) = run(true, 0x800);
         assert!(elsewhere == run(false, 0x800).0);
-        assert!((1..10).contains(&entries), "{entries} entries");
+        // 250 rounds, of which those before the end are one entry each.
+        assert!((1..50).contains(&entries), "{entries} entries");
         assert!(run(true, 1).0 == run(false, 1).0);
     }
 
