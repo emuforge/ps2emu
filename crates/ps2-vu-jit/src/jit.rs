@@ -110,6 +110,11 @@ struct VuJitContext {
     mac_p_val: [u32; 4],
     q: u32,
     pending_q: u32,
+    /// The bits of the status register that the running division sets: I or D with its sticky bit.
+    pending_fdiv_flags: u32,
+    /// The bits I, D, IS and DS ([`FDIV_FLAGS`]) of the status register. Compiled code changes
+    /// them only when a division ends, and reads none.
+    fdiv_flags: u32,
     p_reg: u32,
     pending_p: u32,
     i_reg: u32,
@@ -185,6 +190,8 @@ const OFF_MAC_P_AT: i32 = offset_of!(VuJitContext, mac_p_at) as i32;
 const OFF_MAC_P_VAL: i32 = offset_of!(VuJitContext, mac_p_val) as i32;
 const OFF_Q: i32 = offset_of!(VuJitContext, q) as i32;
 const OFF_PENDING_Q: i32 = offset_of!(VuJitContext, pending_q) as i32;
+const OFF_PENDING_FDIV_FLAGS: i32 = offset_of!(VuJitContext, pending_fdiv_flags) as i32;
+const OFF_FDIV_FLAGS: i32 = offset_of!(VuJitContext, fdiv_flags) as i32;
 const OFF_P_REG: i32 = offset_of!(VuJitContext, p_reg) as i32;
 const OFF_PENDING_P: i32 = offset_of!(VuJitContext, pending_p) as i32;
 const OFF_I_REG: i32 = offset_of!(VuJitContext, i_reg) as i32;
@@ -946,6 +953,19 @@ impl Schedule {
         stall_for_writes(code, tpc, &self.writes_before(self.pairs.len()))
     }
 
+    /// Emitted before this block goes on at `tpc`, `R13` being the time there: when the program
+    /// ends within two pairs, the next one can start before the last results are ready.
+    fn emit_writes_past_end(&self, a: &mut Asm, code: &[u8], tpc: u16) {
+        let ends = |at: u16| {
+            let off = usize::from(tpc.wrapping_add(at)) % code.len() + 4;
+            let upper = [code[off], code[off + 1], code[off + 2], code[off + 3]];
+            decode_upper(u32::from_le_bytes(upper)).0.e
+        };
+        if ends(0) || ends(8) {
+            self.emit_exit_writes(a, self.pairs.len(), 0);
+        }
+    }
+
     /// Emitted where compiled code stops before slot `slot`, `R13 + done` being the time of
     /// that slot: `VuJit` hands the writes on to [`Vu::fmac`].
     fn emit_exit_writes(&self, a: &mut Asm, slot: usize, done: i32) -> bool {
@@ -1162,6 +1182,8 @@ impl VuJit {
             mac_p_val: [0; 4],
             q: 0,
             pending_q: 0,
+            pending_fdiv_flags: 0,
+            fdiv_flags: 0,
             p_reg: 0,
             pending_p: 0,
             i_reg: 0,
@@ -1864,6 +1886,9 @@ impl VuJit {
 
                 ctx.q = vu.q;
                 ctx.pending_q = vu.fdiv.pending_q;
+                ctx.pending_fdiv_flags = (u32::from(vu.fdiv.pending_invalid) * FDIV_INVALID)
+                    | (u32::from(vu.fdiv.pending_div_zero) * FDIV_BY_ZERO);
+                ctx.fdiv_flags = u32::from(vu.status_flags) & FDIV_FLAGS;
                 if IS_VU1 {
                     ctx.p_reg = vu.p;
                     ctx.pending_p = vu.efu.pending_p;
@@ -2005,13 +2030,20 @@ impl VuJit {
                     vu.fdiv.cycles_left = 0;
                 } else if self.ctx.fdiv_ready_at <= end_at {
                     vu.q = self.ctx.pending_q;
+                    self.ctx.fdiv_flags =
+                        (self.ctx.fdiv_flags & !FDIV_CURRENT) | self.ctx.pending_fdiv_flags;
                     vu.fdiv.busy = false;
                     vu.fdiv.cycles_left = 0;
                 } else {
                     vu.fdiv.busy = true;
                     vu.fdiv.pending_q = self.ctx.pending_q;
+                    vu.fdiv.pending_invalid = self.ctx.pending_fdiv_flags & FDIV_INVALID != 0;
+                    vu.fdiv.pending_div_zero = self.ctx.pending_fdiv_flags & FDIV_BY_ZERO != 0;
                     vu.fdiv.cycles_left = (self.ctx.fdiv_ready_at - end_at).min(255) as u8;
                 }
+
+                vu.status_flags =
+                    (vu.status_flags & !FDIV_FLAGS as u16) | self.ctx.fdiv_flags as u16;
 
                 // Sync VU1 EFU pipeline completion state back to `vu.efu`.
                 if IS_VU1 {
@@ -2060,7 +2092,8 @@ impl VuJit {
                 if track_mac {
                     vu.mac_flags = self.ctx.mac_flags as u16;
                     if track_status {
-                        vu.status_flags = self.ctx.status_flags as u16;
+                        vu.status_flags = (vu.status_flags & FDIV_FLAGS as u16)
+                            | (self.ctx.status_flags as u16 & !FDIV_FLAGS as u16);
                     }
                     if self.ctx.mac_p_at[0] != u64::MAX {
                         for k in (0..4).rev() {
@@ -2645,6 +2678,8 @@ impl VuJit {
             if !is_vu1 && ds_ctrl.m {
                 self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
             }
+            // The next program can start before the last results are ready.
+            schedule.emit_exit_writes(&mut self.asm, count, count as i32);
             let next_pc = ds_pc.wrapping_add(8) & mask;
             self.asm.add_ri64(Reg::R13, count as i32);
             self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(next_pc));
@@ -2748,6 +2783,7 @@ impl VuJit {
                 if matches!(br_lower, LowerOp::Branch { .. } | LowerOp::BranchAndLink { .. })
                     && let Some(target_tpc) = static_taken
                 {
+                    schedule.emit_writes_past_end(&mut self.asm, code, target_tpc);
                     emit_chain_dispatch_const(
                         &mut self.asm,
                         target_tpc,
@@ -2784,6 +2820,7 @@ impl VuJit {
                         }
                         self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
                         self.asm.bind(lbl_loop_exit);
+                        schedule.emit_writes_past_end(&mut self.asm, code, fallthrough_tpc);
                         emit_chain_dispatch_const(
                             &mut self.asm,
                             fallthrough_tpc,
@@ -2794,6 +2831,7 @@ impl VuJit {
                     } else if let Some(taken_tpc) = static_taken {
                         emit_chain_dispatch_pair(
                             &mut self.asm,
+                            code,
                             [taken_tpc, fallthrough_tpc]
                                 .map(|tpc| (tpc, schedule.stall_before(code, tpc))),
                             &schedule,
@@ -2825,6 +2863,7 @@ impl VuJit {
             let next_pc = last_pc.wrapping_add(8) & mask;
             self.asm.add_ri64(Reg::R13, count as i32);
             let stall = schedule.stall_before(code, next_pc);
+            schedule.emit_writes_past_end(&mut self.asm, code, next_pc);
             emit_chain_dispatch_const(&mut self.asm, next_pc, stall, &schedule, &mut pending_links);
         }
 
@@ -2847,7 +2886,8 @@ impl VuJit {
                 let same = writes.iter().filter(|w| w.0 == reg && w.1 & mask != 0);
                 same.map(|w| w.2).max().unwrap_or(0)
             };
-            if waits_for(code, pc_at, delay_fallthrough.is_some(), left) {
+            // Another program can start when this one ends.
+            if ends_with_ebit || waits_for(code, pc_at, delay_fallthrough.is_some(), left) {
                 schedule.emit_exit_writes(&mut self.asm, slot, slot as i32);
             }
             self.asm.mov_rr64(Reg::R13, Reg::R14);
@@ -2914,8 +2954,7 @@ impl VuJit {
                 self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
             } else {
                 if commit_fdiv {
-                    self.asm.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_Q);
-                    self.asm.mov_mr32(Reg::Rbp, OFF_Q, Reg::Rcx);
+                    emit_fdiv_end(&mut self.asm);
                     self.asm.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT, u32::MAX);
                     self.asm.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT + 4, u32::MAX);
                 }
@@ -3178,6 +3217,7 @@ fn emit_chain_dispatch_const(
 /// already holds either `taken_tpc` or `fallthrough_tpc`).
 fn emit_chain_dispatch_pair(
     a: &mut Asm,
+    code: &[u8],
     [taken, fallthrough]: [(u16, i32); 2],
     schedule: &Schedule,
     pending_links: &mut Vec<VuPendingLink>,
@@ -3193,6 +3233,7 @@ fn emit_chain_dispatch_pair(
         if i == 1 {
             a.bind(lbl_taken);
         }
+        schedule.emit_writes_past_end(a, code, target_tpc);
         if stall > 0 {
             a.lea_mem(Reg::Rax, Reg::R13, stall);
             a.cmp_rr64(Reg::Rax, Reg::R14);
@@ -3477,6 +3518,44 @@ fn emit_masked_store_sib(
     a.movups_mx_sib(base, index, 0, disp, src_xmm);
 }
 
+/// I and IS in the status register, which a division of 0 by 0 or a negative root sets.
+const FDIV_INVALID: u32 = 0x410;
+/// D and DS, which any other division by 0 sets.
+const FDIV_BY_ZERO: u32 = 0x820;
+/// I and D. A division that ends sets or clears both.
+const FDIV_CURRENT: u32 = 0x030;
+const FDIV_FLAGS: u32 = FDIV_INVALID | FDIV_BY_ZERO;
+
+/// Ends a division: `Q` and the status flags take its results. Clobbers `Rax` and `Rcx`.
+fn emit_fdiv_end(a: &mut Asm) {
+    a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_Q);
+    a.mov_mr32(Reg::Rbp, OFF_Q, Reg::Rcx);
+    a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_FDIV_FLAGS);
+    a.and_ri32(Reg::Rcx, !FDIV_CURRENT);
+    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_PENDING_FDIV_FLAGS);
+    a.or_rr32(Reg::Rcx, Reg::Rax);
+    a.mov_mr32(Reg::Rbp, OFF_FDIV_FLAGS, Reg::Rcx);
+}
+
+/// The flags of a division by zero, where `num` is what is divided. Clobbers `Rsi`.
+fn emit_fdiv_by_zero_flags(a: &mut Asm, num: Reg) {
+    let lbl_by_zero = a.new_label();
+    a.mov_ri32(Reg::Rsi, FDIV_BY_ZERO);
+    a.test_ri32(num, 0x7F80_0000);
+    a.jcc(Cc::Ne, lbl_by_zero);
+    a.mov_ri32(Reg::Rsi, FDIV_INVALID);
+    a.bind(lbl_by_zero);
+    a.mov_mr32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, Reg::Rsi);
+}
+
+/// The flags of a root of `val`, when that is not zero. Clobbers `Rsi`.
+fn emit_fdiv_root_flags(a: &mut Asm, val: Reg) {
+    a.mov_rr32(Reg::Rsi, val);
+    a.sar_ri32(Reg::Rsi, 31);
+    a.and_ri32(Reg::Rsi, FDIV_INVALID);
+    a.mov_mr32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, Reg::Rsi);
+}
+
 /// Commits `pending_q -> q` if `fdiv_ready_at <= r13 + cycle_idx`.
 fn emit_fdiv_check_commit(a: &mut Asm, cycle_idx: i32) {
     let lbl_done = a.new_label();
@@ -3484,8 +3563,7 @@ fn emit_fdiv_check_commit(a: &mut Asm, cycle_idx: i32) {
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FDIV_READY_AT);
     a.cmp_rr64(Reg::Rax, Reg::Rdx);
     a.jcc(Cc::B, lbl_done);
-    a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_Q);
-    a.mov_mr32(Reg::Rbp, OFF_Q, Reg::Rcx);
+    emit_fdiv_end(a);
     // Set fdiv_ready_at = u64::MAX (-1).
     a.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT, u32::MAX);
     a.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT + 4, u32::MAX);
@@ -5163,6 +5241,7 @@ fn emit_lower(
             a.mov_rr32(Reg::Rcx, Reg::Rax);
             a.xor_rr32(Reg::Rcx, Reg::Rdx);
             a.and_ri32(Reg::Rcx, 0x8000_0000);
+            a.mov_mi32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, 0);
 
             let lbl_den_nz = a.new_label();
             let lbl_num_nz = a.new_label();
@@ -5170,6 +5249,7 @@ fn emit_lower(
             a.test_ri32(Reg::Rdx, 0x7F80_0000);
             a.jcc(Cc::Ne, lbl_den_nz);
             // Denominator is 0: result = sign | 0x7FFF_FFFF.
+            emit_fdiv_by_zero_flags(a, Reg::Rax);
             a.mov_rr32(Reg::Rax, Reg::Rcx);
             a.or_ri32(Reg::Rax, 0x7FFF_FFFF);
             a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rax);
@@ -5218,12 +5298,14 @@ fn emit_lower(
         }
         LowerOp::Sqrt { ft, ftf } => {
             emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf);
+            emit_fdiv_root_flags(a, Reg::Rdx);
             a.and_ri32(Reg::Rdx, 0x7FFF_FFFF);
             let lbl_nz = a.new_label();
             let lbl_done = a.new_label();
             a.test_ri32(Reg::Rdx, 0x7F80_0000);
             a.jcc(Cc::Ne, lbl_nz);
             a.mov_mi32(Reg::Rbp, OFF_PENDING_Q, 0);
+            a.mov_mi32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, 0);
             a.jmp(lbl_done);
 
             a.bind(lbl_nz);
@@ -5251,6 +5333,7 @@ fn emit_lower(
             emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf);
             a.mov_rr32(Reg::Rcx, Reg::Rax);
             a.and_ri32(Reg::Rcx, 0x8000_0000);
+            emit_fdiv_root_flags(a, Reg::Rdx);
             a.and_ri32(Reg::Rdx, 0x7FFF_FFFF);
 
             let lbl_den_nz = a.new_label();
@@ -5258,6 +5341,7 @@ fn emit_lower(
             let lbl_done = a.new_label();
             a.test_ri32(Reg::Rdx, 0x7F80_0000);
             a.jcc(Cc::Ne, lbl_den_nz);
+            emit_fdiv_by_zero_flags(a, Reg::Rax);
             a.mov_rr32(Reg::Rax, Reg::Rcx);
             a.or_ri32(Reg::Rax, 0x7FFF_FFFF);
             a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rax);
@@ -5780,8 +5864,7 @@ fn emit_fdiv_pair_guard(
         a.sub_ri64(Reg::R13, cycle_idx);
     }
     a.bind(lbl_commit);
-    a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_Q);
-    a.mov_mr32(Reg::Rbp, OFF_Q, Reg::Rcx);
+    emit_fdiv_end(a);
     if clear_ready_at {
         a.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT, u32::MAX);
         a.mov_mi32(Reg::Rbp, OFF_FDIV_READY_AT + 4, u32::MAX);
@@ -7426,6 +7509,47 @@ mod tests {
             read += usize::from(vu_i.vi[5..15].iter().any(|&v| v != 0));
         }
         assert!(read > 1500, "only {read} programs read a flag");
+    }
+
+    /// ps2tek, "Status Flags": a division sets I or D with its sticky bit when it ends, or
+    /// clears both, and leaves the sticky bits.
+    #[test]
+    fn divisions_set_the_status_flags_as_in_the_interpreter() {
+        const NOP: (u32, u32) = (0x0000_02FF, 0x8000_033C);
+        // vf1 = (0, 1, -4, 0.0 with a sign)
+        let values = [0, 0x3F80_0000, 0xC080_0000, 0x8000_0000];
+        // Q = vf1[fsf] / vf1[ftf], the root of vf1[ftf], and vf1[fsf] / that root
+        let operations = (0..16).flat_map(|n| [0x3BC, 0x3BD, 0x3BE].map(|op| (n, op)));
+        let operations: Vec<u32> =
+            operations.map(|(n, op)| 0x40 << 25 | n << 21 | 1 << 16 | 1 << 11 | op).collect();
+        for unit in [Unit::Vu0, Unit::Vu1] {
+            let mut seen = 0;
+            for first in 0..operations.len() {
+                let mut a = Vu::new(unit);
+                a.vf[1] = values;
+                // The second one ends after the first, and the last one is never waited for.
+                for (i, k) in [0, 7, 20].into_iter().enumerate() {
+                    let lower = operations[(first + k) % operations.len()];
+                    a.write_micro_pair(i, NOP.0, lower);
+                }
+                a.write_micro_pair(3, NOP.0 | 1 << 30, NOP.1);
+                a.write_micro_pair(4, NOP.0, NOP.1);
+                a.start_micro(0);
+                let mut b = a.clone();
+                let mut jit = VuJit::new(unit).unwrap();
+                for step in [3, 9, 5, 2, 3, 30] {
+                    let to = b.at + step;
+                    a.catch_up(to);
+                    jit.catch_up(&mut b, to);
+                    assert_eq!(b.at, a.at, "{unit:?} {first}");
+                    assert_eq!((b.q, b.status_flags), (a.q, a.status_flags), "{unit:?} {first}");
+                    assert_eq!(b.fdiv, a.fdiv, "{unit:?} {first}");
+                    seen |= a.status_flags;
+                }
+                assert!(jit.stats().entries > 0);
+            }
+            assert_eq!(seen & 0xC30, 0xC30);
+        }
     }
 
     #[test]

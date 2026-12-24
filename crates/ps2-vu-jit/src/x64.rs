@@ -598,6 +598,13 @@ impl Asm {
         self.emit32(imm);
     }
 
+    pub fn sar_ri32(&mut self, dst: Reg, imm: u8) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xC1);
+        self.modrm_reg(7, dst.lo());
+        self.emit(imm);
+    }
+
     pub fn shr_ri32(&mut self, dst: Reg, imm: u8) {
         self.rex(false, 0, 0, dst.hi());
         self.emit(0xC1);

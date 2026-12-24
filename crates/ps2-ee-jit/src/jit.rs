@@ -6765,6 +6765,8 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         return u32::from(ctx.leaves_for_dma(bus, phys, now));
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
+    // VIF0 can have started a program, or VU0 ended one.
+    ctx.vu0_busy = bus.vu0_busy();
     let after = bus.jit_signal_state();
     let dma_wrote = bus.has_dirty_ram_pages();
     if after != before || ctx.leaves_for_dma(bus, phys, now) {
@@ -6855,6 +6857,8 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
         return u32::from(ctx.leaves_for_dma(bus, phys, now));
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
+    // VIF0 can have started a program, or VU0 ended one.
+    ctx.vu0_busy = bus.vu0_busy();
     let after = bus.jit_signal_state();
     u32::from(after != before || cost != 0 || ctx.leaves_for_dma(bus, phys, now))
 }
