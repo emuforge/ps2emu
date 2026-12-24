@@ -1057,6 +1057,14 @@ impl Asm {
         self.emit32(imm);
     }
 
+    /// `imm` is sign-extended.
+    pub fn test_ri64(&mut self, a: Reg, imm: i32) {
+        self.rex(true, 0, 0, a.hi());
+        self.emit(0xF7);
+        self.modrm_reg(0, a.lo());
+        self.emit32(imm as u32);
+    }
+
     pub fn test_mi8(&mut self, base: Reg, disp: i32, imm: u8) {
         self.rex(false, 0, 0, base.hi());
         self.emit(0xF6);
@@ -1070,6 +1078,14 @@ impl Asm {
         self.emit(0x80);
         self.modrm_sib(7, base, index, scale, disp);
         self.emit(imm);
+    }
+
+    pub fn cmp_mi16_sib(&mut self, base: Reg, index: Reg, scale: u8, disp: i32, imm: i8) {
+        self.emit(0x66);
+        self.rex(false, 0, index.hi(), base.hi());
+        self.emit(0x83);
+        self.modrm_sib(7, base, index, scale, disp);
+        self.emit(imm as u8);
     }
 
     /// `bt [base + disp], bit_reg` (sets CF to bit `bit_reg` in bitmap at `[base + disp]`).

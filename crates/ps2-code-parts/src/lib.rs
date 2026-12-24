@@ -3,7 +3,8 @@
 //! When a part is full, the next one is emptied and filled anew. So only the oldest blocks go
 //! at a time, and they are compiled again one by one, as the program comes to them.
 
-#![allow(unsafe_code)]
+#![deny(unsafe_code)]
+#![cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 
 use std::ops::Range;
 
@@ -14,7 +15,7 @@ pub const MOST_FOR_BLOCK: usize = 32 * 1024;
 
 #[derive(Default)]
 struct Part {
-    /// The address in the program and the code of each block.
+    /// The key and the code of each block.
     blocks: Vec<(u32, *const u8)>,
     /// Where the direct jumps of these blocks lead.
     targets: Vec<u32>,
@@ -24,17 +25,21 @@ struct Part {
 pub struct Dropped {
     /// The addresses of its code.
     code: Range<usize>,
+    /// The key and the code of each block.
     pub blocks: Vec<(u32, *const u8)>,
     /// Where its direct jumps lead, each address once.
     pub targets: Vec<u32>,
 }
 
 impl Dropped {
+    /// Whether `code` is in the part.
+    #[must_use]
     pub fn contains(&self, code: *const u8) -> bool {
         self.code.contains(&(code as usize))
     }
 }
 
+/// The memory and its parts.
 pub struct CodeParts {
     /// Used directly only for the code that stays, which [`Self::begin`] ends.
     pub memory: CodeMemory,
@@ -51,6 +56,12 @@ pub struct CodeParts {
 
 impl CodeParts {
     /// `count` parts of `part_len` bytes, a power of two.
+    ///
+    /// # Errors
+    /// When the system gives no memory for code.
+    ///
+    /// # Panics
+    /// When there are fewer than two parts, or a block does not fit into one.
     pub fn new(count: usize, part_len: usize) -> std::io::Result<Self> {
         assert!(count > 1 && part_len > MOST_FOR_BLOCK && part_len.is_power_of_two());
         let memory = CodeMemory::new(count * part_len)?;
@@ -100,6 +111,7 @@ impl CodeParts {
 
     /// Copies the code of a block into the current part and gives its address, or `None` when
     /// it does not fit.
+    #[allow(unsafe_code)]
     pub fn push(&mut self, code: &[u8]) -> Option<*const u8> {
         let at = self.at.next_multiple_of(16);
         if at + code.len() > (self.now + 1) * self.part_len {
@@ -120,81 +132,11 @@ impl CodeParts {
         Some(to)
     }
 
-    /// Notes the block that was pushed last: its address in the program and where its direct
-    /// jumps lead.
-    pub fn note(&mut self, pc: u32, code: *const u8, targets: impl Iterator<Item = u32>) {
+    /// Notes the block that was pushed last: its key, such as its address in the program, and
+    /// the keys that its direct jumps lead to.
+    pub fn note(&mut self, key: u32, code: *const u8, targets: impl Iterator<Item = u32>) {
         let part = &mut self.parts[self.now];
-        part.blocks.push((pc, code));
+        part.blocks.push((key, code));
         part.targets.extend(targets);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ps2_ee::Ee;
-    use ps2_ee::cop0::status;
-    use ps2_ee::decode::op;
-    use ps2_ee::reg::Reg128;
-    use ps2_types::bus::EeBus;
-
-    use crate::EeJit;
-    use crate::random_tests::{Bus, i_type, map_memory};
-
-    const CODE: u32 = 0x0010_0000;
-    const DATA: u32 = 0x0020_0000;
-    const T0: u32 = 8;
-    const T1: u32 = 9;
-    const A0: u32 = 4;
-    const BLOCKS: u32 = 1200;
-
-    /// A loop through more blocks than fit, some of which change while it runs.
-    #[test]
-    fn a_full_memory_loses_one_part_at_a_time() {
-        let mut words = Vec::new();
-        for n in 0..BLOCKS {
-            let to = if n + 1 == BLOCKS { 0u32.wrapping_sub(words.len() as u32 + 4) } else { 1 };
-            words.extend([
-                i_type(op::LW, A0, T1, (n * 4) & 0xFFC),
-                i_type(op::ADDIU, T0, T0, n),
-                i_type(op::SW, A0, T0, (n * 4) & 0xFFC),
-                i_type(op::BEQ, 0, 0, to),
-                i_type(op::ADDIU, T1, T0, 1),
-            ]);
-        }
-        let (mut bus_a, mut bus_b) = (Bus::new(), Bus::new());
-        bus_a.write_words(CODE, &words);
-        bus_b.write_words(CODE, &words);
-        let mut a = Ee::new();
-        map_memory(&mut a);
-        a.cop0.status = status::CU0 | status::CU1;
-        (a.pc, a.next_pc) = (CODE, CODE + 4);
-        a.gpr[A0 as usize] = Reg128::from_u64(u64::from(DATA));
-        let mut b = a.clone();
-
-        const PART: usize = 64 * 1024;
-        let mut jit = EeJit::with_code_parts(4, PART).expect("EeJit initializes");
-        let (mut before, mut most) = (jit.stats(), 0);
-        for n in 1..4000u32 {
-            let at = u64::from(n) * 23;
-            a.run_slice(at, u32::MAX, u32::MAX, &mut bus_a, |_, _| at);
-            jit.run_slice(&mut b, at, u32::MAX, u32::MAX, &mut bus_b, |_, _| at);
-            assert_eq!((a.at, a.pc, a.gpr), (b.at, b.pc, b.gpr), "slice {n}");
-            if n % 64 == 0 {
-                let block = n.wrapping_mul(0x9E37_79B1) % BLOCKS;
-                let word = i_type(op::ADDIU, T0, T0, n).to_le_bytes();
-                bus_a.put(CODE + block * 20 + 4, &word);
-                bus_b.put(CODE + block * 20 + 4, &word);
-            }
-            let now = jit.stats();
-            assert!(now.parts_dropped - before.parts_dropped <= 1, "slice {n}");
-            most = most.max(now.blocks_dropped - before.blocks_dropped);
-            before = now;
-        }
-        assert_eq!(before.full_flushes, 0);
-        assert!(before.parts_dropped > 20, "{}", before.parts_dropped);
-        // A part holds fewer blocks than this, and more than a few.
-        assert!((10..PART as u64 / 200).contains(&most), "{most}");
-        let data = DATA as usize..DATA as usize + 0x1000;
-        assert!(bus_a.fast_ram().unwrap()[data.clone()] == bus_b.fast_ram().unwrap()[data]);
     }
 }

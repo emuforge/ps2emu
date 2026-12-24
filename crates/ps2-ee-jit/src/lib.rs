@@ -13,6 +13,12 @@
 //! pure-Rust interpreter.
 #![deny(unsafe_code)]
 
+/// The loop with which our own BIOS copies a thread's frame to the thread's stack:
+/// `ld $12, 0($10)`, `sd $12, 0($8)`, 8 added to both addresses, `bne $10, $11` back, `nop`.
+/// The recompiler does its passes two at a time.
+pub const FRAME_COPY: [u32; 6] =
+    [0xDD4C_0000, 0xFD0C_0000, 0x254A_0008, 0x2508_0008, 0x154B_FFFB, 0];
+
 /// Diagnostic counters for EE JIT profiling and testing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JitStats {
@@ -42,6 +48,8 @@ pub struct JitStats {
     pub exit_near_limit: u64,
     /// Exits due to slow-path instruction (MMIO/COP/unaligned/unimplemented).
     pub exit_interp_step: u64,
+    /// Blocks compiled again as accesses through one base register were not all to RAM.
+    pub groups_refused: u64,
     /// Times `compile_block` returned `None` (first insn uninlineable or non-RAM).
     pub compile_none: u64,
     /// Most recent PC and raw instruction word that returned `None` from `compile_block`.
@@ -62,6 +70,8 @@ pub struct JitStats {
 mod scratchpad;
 
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
+mod bases;
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod jit;
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod rounds;
@@ -75,8 +85,8 @@ mod a64;
 #[cfg(all(target_arch = "aarch64", any(unix, windows)))]
 mod jit_a64;
 
-#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
-mod code_parts;
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+mod code_parts_tests;
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 mod last_store;
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]

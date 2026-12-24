@@ -1759,4 +1759,24 @@ mod tests {
             assert_eq!(ends[0], ends[1], "{seed}");
         }
     }
+
+    /// A state from before the graphics link was saved, loaded by a machine that has played.
+    #[test]
+    fn an_old_state_leaves_nothing_of_the_graphics_link() {
+        const HEAD: usize = 16;
+        let state = crate::Machine::new(crate::PowerOn::default(), false).save_state();
+        let len = u64::from_le_bytes(state[8..HEAD].try_into().unwrap()) as usize;
+        // Version 1 has the first 19 bytes of the section.
+        let mut old = [&crate::SECTION[..], &1u32.to_le_bytes(), &19u64.to_le_bytes()].concat();
+        old.extend_from_slice(&state[HEAD..HEAD + 19]);
+        old.extend_from_slice(&state[HEAD + len..]);
+        let mut fresh = crate::Machine::new(crate::PowerOn::default(), false);
+        fresh.load_all(&old).expect("an old state loads");
+        let mut played = crate::Machine::new(crate::PowerOn::default(), false);
+        played.gfx.last_csr_read = 7;
+        played.gfx.vif_added = 4;
+        assert_ne!(played.save_state(), fresh.save_state());
+        played.load_all(&old).expect("an old state loads");
+        assert!(played.save_state() == fresh.save_state());
+    }
 }

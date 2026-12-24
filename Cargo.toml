@@ -29,6 +29,7 @@ jpeg-encoder = "0.7"
 sha1 = "0.10"
 ps2-types = { path = "crates/ps2-types" }
 ps2-ee = { path = "crates/ps2-ee" }
+ps2-code-parts = { path = "crates/ps2-code-parts" }
 ps2-ee-jit = { path = "crates/ps2-ee-jit" }
 ps2-bus = { path = "crates/ps2-bus" }
 ps2-vu = { path = "crates/ps2-vu" }

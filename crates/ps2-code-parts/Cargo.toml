@@ -1,0 +1,16 @@
+[package]
+name = "ps2-code-parts"
+description = "The memory for compiled code of the PlayStation 2 recompilers, emptied part by part."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))'.dependencies]
+forge-jit-memory.workspace = true
