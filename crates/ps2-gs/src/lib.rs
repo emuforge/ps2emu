@@ -892,14 +892,15 @@ impl Gs {
         for (vertex, out) in vertices.iter().zip(out) {
             let qwords = vertex.as_chunks::<16>().0;
             let read = |at: usize| {
-                let q = qwords[at].as_chunks::<4>().0;
-                [0, 1, 2, 3].map(|i| u32::from_le_bytes(q[i]))
+                let q = u128::from_le_bytes(qwords[at]);
+                [q as u32, (q >> 32) as u32, (q >> 64) as u32, (q >> 96) as u32]
             };
             let [x, y, z, w] = read(layout.qwords - 1);
             let (z, fog) =
                 if layout.fog { ((z >> 4) & 0xFF_FFFF, (w << 20) & 0xFF00_0000) } else { (z, fog) };
-            let [r, g, b, a] = read(layout.rgba_at).map(|c| c & 0xFF);
-            let rgba = r | (g << 8) | (b << 16) | (a << 24);
+            let [r, g, b, a] = read(layout.rgba_at);
+            let a = a & 0xFF;
+            let rgba = (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16) | (a << 24);
             let (s, t, q, uv) = match layout.texture {
                 VertexTexture::Stq => {
                     let [s, t, q, _] = read(layout.texture_at);

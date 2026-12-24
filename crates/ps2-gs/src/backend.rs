@@ -173,17 +173,17 @@ impl TriangleLane {
 
     /// Adds a triangle of vertices that are there already, unless it is too large to draw.
     pub(crate) fn add_if_drawable(&mut self, triangle: [u32; 3]) {
-        let xy = triangle.map(|at| {
-            let at = at as usize * HW_VERTEX_WORDS;
-            (((self.vertices[at] << 8) as i32) >> 8, self.vertices[at + 1] as i32)
-        });
-        let span = |of: fn(&(i32, i32)) -> i32| {
-            let [a, b, c] = xy.each_ref().map(of);
-            a.max(b).max(c) - a.min(b).min(c)
-        };
-        if span(|v| v.0) < crate::MAX_PRIM_SPAN_12_4 && span(|v| v.1) < crate::MAX_PRIM_SPAN_12_4 {
+        let vertices = self.vertices.as_chunks::<HW_VERTEX_WORDS>().0;
+        let [a, b, c] = triangle;
+        let (a, b, c) = (&vertices[a as usize], &vertices[b as usize], &vertices[c as usize]);
+        let span = |a: i32, b: i32, c: i32| a.max(b).max(c) - a.min(b).min(c);
+        let x = |v: &[u32; HW_VERTEX_WORDS]| ((v[0] << 8) as i32) >> 8;
+        let [ya, yb, yc] = [a[1] as i32, b[1] as i32, c[1] as i32];
+        if span(x(a), x(b), x(c)) < crate::MAX_PRIM_SPAN_12_4
+            && span(ya, yb, yc) < crate::MAX_PRIM_SPAN_12_4
+        {
             self.indices.extend_from_slice(&triangle);
-            self.max_sy = self.max_sy.max(xy[0].1).max(xy[1].1).max(xy[2].1);
+            self.max_sy = self.max_sy.max(ya).max(yb).max(yc);
         }
     }
 
