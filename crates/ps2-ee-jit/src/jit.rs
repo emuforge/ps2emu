@@ -249,15 +249,20 @@ impl JitContext {
         );
     }
 
-    /// Whether an access at `addr` leaves compiled code because DMA wrote RAM. After an
-    /// access to the scratchpad only a 256 KiB region that also has compiled code counts.
-    fn dma_wrote_ram<B: EeBus>(&self, bus: &B, addr: u32) -> bool {
+    /// Whether an access at `addr` leaves compiled code because DMA wrote RAM: when a
+    /// 256 KiB region that it wrote also has compiled code, or, after an I/O access, when
+    /// the limit has come.
+    fn leaves_for_dma<B: EeBus>(&self, bus: &mut B, addr: u32, now: Cycle) -> bool {
         if !bus.has_dirty_ram_pages() {
             return false;
         }
         let dirty = bus.dirty_ram_summary();
         let code = self.code_page_summary;
-        addr >= SCRATCHPAD_LEN || ((dirty[0] & code[0]) | (dirty[1] & code[1])) != 0
+        if ((dirty[0] & code[0]) | (dirty[1] & code[1])) != 0 {
+            return true;
+        }
+        bus.clear_dirty_ram_pages();
+        addr >= SCRATCHPAD_LEN && now + 1 >= self.limit
     }
 
     /// Brings `Random`, `Count` and the performance counters up to `now`.
@@ -6543,7 +6548,8 @@ unsafe extern "C" fn jit_cache_helper(ctx_ptr: *mut JitContext, raw_word: u32) -
 /// Zero-exit EE MMIO load helper for aligned physical EE I/O addresses
 /// (`0x1000_0000..0x1200_2000`). Writes the loaded value into `gpr[rt]` (or
 /// `fpu_f[rt]` / VU0 `vf[rt]`) and returns `1` only if `INT0`/`INT1`/`CPCOND0`
-/// or the machine deadline changed, otherwise `0` to stay inside compiled code.
+/// or the machine deadline changed, or [`JitContext::leaves_for_dma`], otherwise `0` to stay
+/// inside compiled code.
 unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
     ctx_ptr: *mut JitContext,
     phys: u32,
@@ -6679,15 +6685,17 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
     };
     if quiet {
         ctx.poll_streak = 0;
-        return u32::from(ctx.dma_wrote_ram(bus, phys));
+        return u32::from(ctx.leaves_for_dma(bus, phys, now));
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
-    if after != before || ctx.dma_wrote_ram(bus, phys) {
+    let dma_wrote = bus.has_dirty_ram_pages();
+    if after != before || ctx.leaves_for_dma(bus, phys, now) {
         ctx.poll_streak = 0;
         return 1;
     }
     if let Some(v) = loaded_u32
+        && !dma_wrote
         && is_pollable_ee_status_reg(phys)
     {
         if phys == ctx.poll_phys
@@ -6724,7 +6732,7 @@ const fn is_pollable_ee_status_reg(phys: u32) -> bool {
 
 /// Zero-exit EE MMIO store helper for aligned physical EE I/O addresses
 /// (`0x1000_0000..0x1200_2000`). Returns `1` only if `INT0`/`INT1`/`CPCOND0`,
-/// machine deadline, or DMA dirty RAM pages changed.
+/// machine deadline changed, the access has a cost, or [`JitContext::leaves_for_dma`].
 unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     ctx_ptr: *mut JitContext,
     phys: u32,
@@ -6767,11 +6775,11 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
         _ => 0,
     };
     if quiet {
-        return u32::from(ctx.dma_wrote_ram(bus, phys));
+        return u32::from(ctx.leaves_for_dma(bus, phys, now));
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
-    u32::from(after != before || cost != 0 || ctx.dma_wrote_ram(bus, phys))
+    u32::from(after != before || cost != 0 || ctx.leaves_for_dma(bus, phys, now))
 }
 
 /// Goes to `lbl_cold` unless the address in `EAX` is aligned and in main RAM, with one
@@ -8797,6 +8805,9 @@ mod tests {
         spr_caught_up_at: Vec<Cycle>,
         /// The first quadword of the scratchpad that DMA does not use.
         spr_free_from: u32,
+        /// The page that DMA writes at each read of `D2_CHCR`, and those written.
+        dma_page: Option<u32>,
+        dirty: [u64; 2],
     }
 
     impl Vu0MockBus {
@@ -8821,6 +8832,8 @@ mod tests {
                 spr_dma: false,
                 spr_caught_up_at: Vec::new(),
                 spr_free_from: u32::MAX,
+                dma_page: None,
+                dirty: [0; 2],
             }
         }
 
@@ -8842,6 +8855,12 @@ mod tests {
             (u16::from_le_bytes([b[0], b[1]]), 0)
         }
         fn read32(&mut self, offset: u32, _now: Cycle) -> (u32, Cost) {
+            if let Some(page) = self.dma_page
+                && offset == 0x1000_A000
+            {
+                self.write_words((page << 12) + 12, &[0x2484_0002]); // addiu $4, $4, 2
+                self.dirty[(page >> 12) as usize] |= 1 << ((page >> 6) & 63);
+            }
             let b = self.ram.get(offset as usize..offset as usize + 4).unwrap_or(&[0; 4]);
             (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), 0)
         }
@@ -8922,6 +8941,21 @@ mod tests {
         }
         fn jit_signal_state(&self) -> (u8, Cycle) {
             (0, self.deadline)
+        }
+        fn has_dirty_ram_pages(&self) -> bool {
+            self.dirty != [0; 2]
+        }
+        fn dirty_ram_summary(&self) -> [u64; 2] {
+            self.dirty
+        }
+        fn clear_dirty_ram_pages(&mut self) {
+            self.dirty = [0; 2];
+        }
+        fn take_dirty_ram_pages(&mut self, out: &mut [u64; 128]) -> bool {
+            if let Some(page) = self.dma_page {
+                out[(page >> 6) as usize] |= 1 << (page & 63);
+            }
+            std::mem::take(&mut self.dirty) != [0; 2]
         }
         fn vu0_regs_mut(&mut self) -> Option<Vu0Regs<'_>> {
             Some(Vu0Regs {
@@ -10155,6 +10189,41 @@ mod tests {
             assert!((deadline..latest).contains(&ee.at), "stopped at {}", ee.at);
         }
         assert_eq!(bus.helper_calls, 2);
+    }
+
+    #[test]
+    fn compiled_code_goes_on_when_dma_writes_ram_without_code() {
+        let run = |compiled: bool, page: u32| {
+            let mut bus = Vu0MockBus::new();
+            bus.dma_page = Some(page);
+            bus.write_words(
+                0x1000,
+                &[
+                    0x3C02_B000, // lui   $2, 0xB000
+                    0x3442_A000, // ori   $2, $2, 0xA000
+                    0x8C43_0000, // lw    $3, 0($2)     loop:
+                    0x2484_0001, // addiu $4, $4, 1     where DMA writes when page is 1
+                    0x1000_FFFD, // beq   $0, $0, loop
+                    0x0000_0000, // nop
+                ],
+            );
+            let mut ee = Ee::new();
+            ee.pc = 0x8000_1000;
+            ee.next_pc = 0x8000_1004;
+            let mut entries = 0;
+            if compiled {
+                let mut jit = EeJit::new().expect("EeJit initializes");
+                jit.run_slice(&mut ee, 1_000, u32::MAX, u32::MAX, &mut bus, |_, _| 1_000);
+                entries = jit.stats().entries;
+            } else {
+                ee.run_slice(1_000, u32::MAX, u32::MAX, &mut bus, |_, _| 1_000);
+            }
+            ((ee.at, ee.gpr), entries)
+        };
+        let (elsewhere, entries) = run(true, 0x800);
+        assert!(elsewhere == run(false, 0x800).0);
+        assert!((1..10).contains(&entries), "{entries} entries");
+        assert!(run(true, 1).0 == run(false, 1).0);
     }
 
     #[test]
