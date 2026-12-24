@@ -114,7 +114,7 @@ struct JitContext {
     // Blocks use these most: a displacement below 128 takes one byte.
     scratchpad_ptr: *mut u8,
     code_word_bitmap_ptr: *const u64,
-    fpu_f_ptr: *mut u32,
+    ee_ptr: *mut Ee,
     vu0_vf_ptr: *mut [u32; 4],
     vu0_vi_ptr: *mut u16,
     vu0_acc_ptr: *mut [u32; 4],
@@ -171,10 +171,6 @@ struct JitContext {
     poll_val: u32,
     poll_streak: u32,
     _poll_pad: u32,
-    hi: u64,
-    lo: u64,
-    hi1: u64,
-    lo1: u64,
     br_target: u32,
     pc: u32,
     next_pc: u32,
@@ -183,9 +179,6 @@ struct JitContext {
     refused_pc: u32,
     stop_pc0: u32,
     stop_pc1: u32,
-    sa: u32,
-    fcr31: u32,
-    fpu_acc: u32,
     vu_mxcsr: u32,
     tmp_addr: u32,
     in_delay_slot: u8,
@@ -320,14 +313,18 @@ impl JitContext {
     /// Points compiled code at VU0's registers.
     fn set_vu0_pointers<B: EeBus>(&mut self, bus: &mut B) {
         if let Some(r) = bus.vu0_regs_mut() {
-            self.vu0_vf_ptr = r.vf.as_mut_ptr();
-            self.vu0_vi_ptr = r.vi.as_mut_ptr();
-            self.vu0_acc_ptr = r.acc;
-            self.vu0_q_ptr = r.q;
-            self.vu0_i_ptr = r.i;
-            self.vu0_mac_ptr = r.mac;
-            self.vu0_status_ptr = r.status;
-            self.vu0_clip_ptr = r.clip;
+            // They are all in the same VU0.
+            let vf = r.vf.as_mut_ptr();
+            if self.vu0_vf_ptr != vf {
+                self.vu0_vf_ptr = vf;
+                self.vu0_vi_ptr = r.vi.as_mut_ptr();
+                self.vu0_acc_ptr = r.acc;
+                self.vu0_q_ptr = r.q;
+                self.vu0_i_ptr = r.i;
+                self.vu0_mac_ptr = r.mac;
+                self.vu0_status_ptr = r.status;
+                self.vu0_clip_ptr = r.clip;
+            }
             self.vu0_busy = bus.vu0_busy();
             self.vu0_slice = bus.vu0_slice();
         } else {
@@ -383,10 +380,6 @@ const OFF_TMP_QWORD: i32 = offset_of!(JitContext, tmp_qword) as i32;
 const OFF_CYCLES: i32 = offset_of!(JitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(JitContext, limit) as i32;
 const OFF_STALL_DELTA: i32 = offset_of!(JitContext, stall_delta) as i32;
-const OFF_HI: i32 = offset_of!(JitContext, hi) as i32;
-const OFF_LO: i32 = offset_of!(JitContext, lo) as i32;
-const OFF_HI1: i32 = offset_of!(JitContext, hi1) as i32;
-const OFF_LO1: i32 = offset_of!(JitContext, lo1) as i32;
 const OFF_BR_TARGET: i32 = offset_of!(JitContext, br_target) as i32;
 const OFF_PC: i32 = offset_of!(JitContext, pc) as i32;
 const OFF_NEXT_PC: i32 = offset_of!(JitContext, next_pc) as i32;
@@ -395,12 +388,17 @@ const OFF_REFUSED_PC: i32 = offset_of!(JitContext, refused_pc) as i32;
 const OFF_SMC_PHYS: i32 = offset_of!(JitContext, smc_phys) as i32;
 const OFF_STOP_PC0: i32 = offset_of!(JitContext, stop_pc0) as i32;
 const OFF_STOP_PC1: i32 = offset_of!(JitContext, stop_pc1) as i32;
-const OFF_SA: i32 = offset_of!(JitContext, sa) as i32;
-/// The FPU's registers from RBX, as both register files are in [`Ee`].
-const OFF_FPR: i32 =
-    (offset_of!(Ee, cop1) + offset_of!(Cop1, fpr)) as i32 - offset_of!(Ee, gpr) as i32;
-const OFF_FCR31: i32 = offset_of!(JitContext, fcr31) as i32;
-const OFF_FPU_ACC: i32 = offset_of!(JitContext, fpu_acc) as i32;
+// Registers of [`Ee`] from RBX, which points to the general ones.
+const OFF_GPR: i32 = offset_of!(Ee, gpr) as i32;
+const OFF_HI: i32 = offset_of!(Ee, hi) as i32 - OFF_GPR;
+const OFF_LO: i32 = offset_of!(Ee, lo) as i32 - OFF_GPR;
+const OFF_HI1: i32 = offset_of!(Ee, hi1) as i32 - OFF_GPR;
+const OFF_LO1: i32 = offset_of!(Ee, lo1) as i32 - OFF_GPR;
+const OFF_SA: i32 = offset_of!(Ee, sa) as i32 - OFF_GPR;
+const OFF_COP1: i32 = offset_of!(Ee, cop1) as i32 - OFF_GPR;
+const OFF_FPR: i32 = OFF_COP1 + offset_of!(Cop1, fpr) as i32;
+const OFF_FCR31: i32 = OFF_COP1 + offset_of!(Cop1, fcr31) as i32;
+const OFF_FPU_ACC: i32 = OFF_COP1 + offset_of!(Cop1, acc) as i32;
 const OFF_VU_MXCSR: i32 = offset_of!(JitContext, vu_mxcsr) as i32;
 const OFF_TMP_ADDR: i32 = offset_of!(JitContext, tmp_addr) as i32;
 const OFF_IN_DELAY_SLOT: i32 = offset_of!(JitContext, in_delay_slot) as i32;
@@ -1084,7 +1082,7 @@ impl EeJit {
             exit_trampoline,
             exits_at_rdi: at_rdi,
             address_stub,
-            fpu_f_ptr: core::ptr::null_mut(),
+            ee_ptr: core::ptr::null_mut(),
             cop1_helper: jit_cop1_helper as *const () as *const u8,
             bus_ptr: core::ptr::null_mut(),
             cop0_ptr: core::ptr::null_mut(),
@@ -1133,10 +1131,6 @@ impl EeJit {
             poll_val: 0,
             poll_streak: 0,
             _poll_pad: 0,
-            hi: 0,
-            lo: 0,
-            hi1: 0,
-            lo1: 0,
             br_target: 0,
             pc: 0,
             next_pc: 0,
@@ -1145,9 +1139,6 @@ impl EeJit {
             refused_pc: 0,
             stop_pc0: u32::MAX,
             stop_pc1: u32::MAX,
-            sa: 0,
-            fcr31: 0,
-            fpu_acc: 0,
             vu_mxcsr: 0xFFC0,
             tmp_addr: 0,
             in_delay_slot: 0,
@@ -1657,13 +1648,13 @@ impl EeJit {
 
             {
                 let ctx = &mut *self.ctx;
-                // Compiled code reaches the FPU's registers from this one as well.
+                // Compiled code reaches the other registers from this pointer as well.
                 let ee_ptr: *mut Ee = &mut *ee;
                 // SAFETY: a field of `ee`.
                 ctx.gpr_ptr = unsafe { &raw mut (*ee_ptr).gpr }.cast();
                 ctx.ram_ptr = ram_ptr;
                 ctx.scratchpad_ptr = scratchpad_ptr;
-                ctx.fpu_f_ptr = ee.cop1.fpr.as_mut_ptr();
+                ctx.ee_ptr = ee_ptr;
                 ctx.bus_ptr = (bus as *mut B).cast::<()>();
                 ctx.cop0_ptr = (&mut ee.cop0) as *mut Cop0;
                 ctx.caches_ptr = (&mut ee.caches) as *mut Caches;
@@ -1672,18 +1663,11 @@ impl EeJit {
                 ctx.limit = jit_limit;
                 ctx.hard_cap = hard_cap;
                 ctx.stall_delta = 0;
-                ctx.hi = ee.hi;
-                ctx.lo = ee.lo;
-                ctx.hi1 = ee.hi1;
-                ctx.lo1 = ee.lo1;
                 ctx.pc = pc;
                 ctx.next_pc = ee.next_pc;
                 ctx.in_delay_slot = 0;
                 ctx.exit_reason = EXIT_LIMIT;
                 ctx.smc_phys = 0;
-                ctx.sa = ee.sa;
-                ctx.fcr31 = ee.cop1.fcr31;
-                ctx.fpu_acc = ee.cop1.acc;
                 ctx.fast_ram_flags = self.cached_fast_flags;
                 ctx.set_status_flags(&ee.cop0);
                 ctx.exact_limit = u8::from(exact_limit);
@@ -1703,13 +1687,6 @@ impl EeJit {
 
             // Flush architectural state and exact COP0 Count/Random/Perf deltas back to `ee`.
             let delta = self.ctx.cycles.saturating_sub(self.ctx.synced_cycles);
-            ee.hi = self.ctx.hi;
-            ee.lo = self.ctx.lo;
-            ee.hi1 = self.ctx.hi1;
-            ee.lo1 = self.ctx.lo1;
-            ee.sa = self.ctx.sa;
-            ee.cop1.fcr31 = self.ctx.fcr31;
-            ee.cop1.acc = self.ctx.fpu_acc;
             ee.pc = self.ctx.pc;
             ee.next_pc = self.ctx.next_pc;
             ee.in_delay_slot = self.ctx.in_delay_slot != 0;
@@ -3699,7 +3676,7 @@ fn emit_inline_insn(
             if rs == 0 {
                 let imm = u32::from(w.imm());
                 let sa = if rt == regimm::MTSAB { imm & 0x0F } else { (imm & 0x07) * 2 };
-                a.mov_mi32(Reg::Rbp, OFF_SA, sa);
+                a.mov_mi32(Reg::Rbx, OFF_SA, sa);
             } else {
                 ra.load_into_r32(a, Reg::Rax, rs);
                 let imm = i32::from(w.imm());
@@ -3712,7 +3689,7 @@ fn emit_inline_insn(
                     a.and_ri32(Reg::Rax, 0x07);
                     a.shl_ri32(Reg::Rax, 1);
                 }
-                a.mov_mr32(Reg::Rbp, OFF_SA, Reg::Rax);
+                a.mov_mr32(Reg::Rbx, OFF_SA, Reg::Rax);
             }
         }
         op::MMI => emit_mmi(a, w, rs, rt, rd, ra),
@@ -3992,14 +3969,14 @@ fn emit_inline_div(
         a.div_r32(Reg::Rcx);
         a.movsxd(Reg::Rax, Reg::Rax);
         a.movsxd(Reg::Rdx, Reg::Rdx);
-        a.mov_mr64(Reg::Rbp, off_lo, Reg::Rax);
-        a.mov_mr64(Reg::Rbp, off_hi, Reg::Rdx);
+        a.mov_mr64(Reg::Rbx, off_lo, Reg::Rax);
+        a.mov_mr64(Reg::Rbx, off_hi, Reg::Rdx);
         a.jmp(lbl_done);
 
         a.bind(lbl_div0);
-        a.mov_mi64_sext32(Reg::Rbp, off_lo, -1);
+        a.mov_mi64_sext32(Reg::Rbx, off_lo, -1);
         a.movsxd(Reg::Rax, Reg::Rax);
-        a.mov_mr64(Reg::Rbp, off_hi, Reg::Rax);
+        a.mov_mr64(Reg::Rbx, off_hi, Reg::Rax);
         a.bind(lbl_done);
     } else {
         let lbl_normal = a.new_label();
@@ -4007,8 +3984,8 @@ fn emit_inline_div(
         a.jcc(Cc::Ne, lbl_normal);
         a.cmp_ri32(Reg::Rax, i32::MIN);
         a.jcc(Cc::Ne, lbl_normal);
-        a.mov_mi64_sext32(Reg::Rbp, off_lo, i32::MIN);
-        a.mov_mi64_sext32(Reg::Rbp, off_hi, 0);
+        a.mov_mi64_sext32(Reg::Rbx, off_lo, i32::MIN);
+        a.mov_mi64_sext32(Reg::Rbx, off_hi, 0);
         a.jmp(lbl_done);
 
         a.bind(lbl_normal);
@@ -4016,19 +3993,19 @@ fn emit_inline_div(
         a.idiv_r32(Reg::Rcx);
         a.movsxd(Reg::Rax, Reg::Rax);
         a.movsxd(Reg::Rdx, Reg::Rdx);
-        a.mov_mr64(Reg::Rbp, off_lo, Reg::Rax);
-        a.mov_mr64(Reg::Rbp, off_hi, Reg::Rdx);
+        a.mov_mr64(Reg::Rbx, off_lo, Reg::Rax);
+        a.mov_mr64(Reg::Rbx, off_hi, Reg::Rdx);
         a.jmp(lbl_done);
 
         a.bind(lbl_div0);
         a.movsxd(Reg::Rdx, Reg::Rax);
-        a.mov_mr64(Reg::Rbp, off_hi, Reg::Rdx);
+        a.mov_mr64(Reg::Rbx, off_hi, Reg::Rdx);
         a.mov_ri32(Reg::Rcx, 1);
         a.mov_ri32(Reg::Rdx, u32::MAX);
         a.test_rr32(Reg::Rax, Reg::Rax);
         a.cmovcc32(Cc::Ns, Reg::Rcx, Reg::Rdx);
         a.movsxd(Reg::Rcx, Reg::Rcx);
-        a.mov_mr64(Reg::Rbp, off_lo, Reg::Rcx);
+        a.mov_mr64(Reg::Rbx, off_lo, Reg::Rcx);
         a.bind(lbl_done);
     }
 }
@@ -4564,31 +4541,31 @@ fn emit_special(
         special::MFHI => {
             if rd != 0 {
                 let dst = ra.dest_reg_or(rd, Reg::Rax);
-                a.mov_rm64(dst, Reg::Rbp, OFF_HI);
+                a.mov_rm64(dst, Reg::Rbx, OFF_HI);
                 ra.commit_dest(a, rd, dst);
             }
         }
         special::MTHI => {
             if let Some(h) = ra.ensure_loaded(a, rs) {
-                a.mov_mr64(Reg::Rbp, OFF_HI, h);
+                a.mov_mr64(Reg::Rbx, OFF_HI, h);
             } else {
                 ra.load_into_r64(a, Reg::Rax, rs);
-                a.mov_mr64(Reg::Rbp, OFF_HI, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, OFF_HI, Reg::Rax);
             }
         }
         special::MFLO => {
             if rd != 0 {
                 let dst = ra.dest_reg_or(rd, Reg::Rax);
-                a.mov_rm64(dst, Reg::Rbp, OFF_LO);
+                a.mov_rm64(dst, Reg::Rbx, OFF_LO);
                 ra.commit_dest(a, rd, dst);
             }
         }
         special::MTLO => {
             if let Some(h) = ra.ensure_loaded(a, rs) {
-                a.mov_mr64(Reg::Rbp, OFF_LO, h);
+                a.mov_mr64(Reg::Rbx, OFF_LO, h);
             } else {
                 ra.load_into_r64(a, Reg::Rax, rs);
-                a.mov_mr64(Reg::Rbp, OFF_LO, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, OFF_LO, Reg::Rax);
             }
         }
         special::MULT => {
@@ -4598,8 +4575,8 @@ fn emit_special(
             a.mov_rr64(Reg::Rdx, Reg::Rax);
             a.movsxd(Reg::Rax, Reg::Rax);
             a.sar_ri64(Reg::Rdx, 32);
-            a.mov_mr64(Reg::Rbp, OFF_LO, Reg::Rax);
-            a.mov_mr64(Reg::Rbp, OFF_HI, Reg::Rdx);
+            a.mov_mr64(Reg::Rbx, OFF_LO, Reg::Rax);
+            a.mov_mr64(Reg::Rbx, OFF_HI, Reg::Rdx);
             if rd != 0 {
                 ra.commit_dest(a, rd, Reg::Rax);
             }
@@ -4611,8 +4588,8 @@ fn emit_special(
             a.mov_rr64(Reg::Rdx, Reg::Rax);
             a.movsxd(Reg::Rax, Reg::Rax);
             a.sar_ri64(Reg::Rdx, 32);
-            a.mov_mr64(Reg::Rbp, OFF_LO, Reg::Rax);
-            a.mov_mr64(Reg::Rbp, OFF_HI, Reg::Rdx);
+            a.mov_mr64(Reg::Rbx, OFF_LO, Reg::Rax);
+            a.mov_mr64(Reg::Rbx, OFF_HI, Reg::Rdx);
             if rd != 0 {
                 ra.commit_dest(a, rd, Reg::Rax);
             }
@@ -4623,14 +4600,14 @@ fn emit_special(
         special::MFSA => {
             if rd != 0 {
                 let dst = ra.dest_reg_or(rd, Reg::Rax);
-                a.mov_rm32(dst, Reg::Rbp, OFF_SA);
+                a.mov_rm32(dst, Reg::Rbx, OFF_SA);
                 ra.commit_dest(a, rd, dst);
             }
         }
         special::MTSA => {
             ra.load_into_r32(a, Reg::Rax, rs);
             a.and_ri32(Reg::Rax, 0x0F);
-            a.mov_mr32(Reg::Rbp, OFF_SA, Reg::Rax);
+            a.mov_mr32(Reg::Rbx, OFF_SA, Reg::Rax);
         }
         _ => unreachable!("non-inlineable SPECIAL funct"),
     }
@@ -4652,16 +4629,16 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize, ra: &mut EeRe
             }
             a.imul_rr64(Reg::Rax, Reg::Rdx);
             // acc = ((hi as u32 as u64) << 32) | (lo as u32 as u64)
-            a.mov_rm32(Reg::Rcx, Reg::Rbp, off_hi);
+            a.mov_rm32(Reg::Rcx, Reg::Rbx, off_hi);
             a.shl_ri64(Reg::Rcx, 32);
-            a.mov_rm32(Reg::Rdx, Reg::Rbp, off_lo);
+            a.mov_rm32(Reg::Rdx, Reg::Rbx, off_lo);
             a.or_rr64(Reg::Rcx, Reg::Rdx);
             a.add_rr64(Reg::Rax, Reg::Rcx);
             a.mov_rr64(Reg::Rdx, Reg::Rax);
             a.movsxd(Reg::Rax, Reg::Rax);
             a.sar_ri64(Reg::Rdx, 32);
-            a.mov_mr64(Reg::Rbp, off_lo, Reg::Rax);
-            a.mov_mr64(Reg::Rbp, off_hi, Reg::Rdx);
+            a.mov_mr64(Reg::Rbx, off_lo, Reg::Rax);
+            a.mov_mr64(Reg::Rbx, off_hi, Reg::Rdx);
             if rd != 0 {
                 ra.commit_dest(a, rd, Reg::Rax);
             }
@@ -4670,34 +4647,34 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize, ra: &mut EeRe
             // MFHI1
             if rd != 0 {
                 let dst = ra.dest_reg_or(rd, Reg::Rax);
-                a.mov_rm64(dst, Reg::Rbp, OFF_HI1);
+                a.mov_rm64(dst, Reg::Rbx, OFF_HI1);
                 ra.commit_dest(a, rd, dst);
             }
         }
         0x11 => {
             // MTHI1
             if let Some(h) = ra.ensure_loaded(a, rs) {
-                a.mov_mr64(Reg::Rbp, OFF_HI1, h);
+                a.mov_mr64(Reg::Rbx, OFF_HI1, h);
             } else {
                 ra.load_into_r64(a, Reg::Rax, rs);
-                a.mov_mr64(Reg::Rbp, OFF_HI1, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, OFF_HI1, Reg::Rax);
             }
         }
         0x12 => {
             // MFLO1
             if rd != 0 {
                 let dst = ra.dest_reg_or(rd, Reg::Rax);
-                a.mov_rm64(dst, Reg::Rbp, OFF_LO1);
+                a.mov_rm64(dst, Reg::Rbx, OFF_LO1);
                 ra.commit_dest(a, rd, dst);
             }
         }
         0x13 => {
             // MTLO1
             if let Some(h) = ra.ensure_loaded(a, rs) {
-                a.mov_mr64(Reg::Rbp, OFF_LO1, h);
+                a.mov_mr64(Reg::Rbx, OFF_LO1, h);
             } else {
                 ra.load_into_r64(a, Reg::Rax, rs);
-                a.mov_mr64(Reg::Rbp, OFF_LO1, Reg::Rax);
+                a.mov_mr64(Reg::Rbx, OFF_LO1, Reg::Rax);
             }
         }
         0x18 => {
@@ -4708,8 +4685,8 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize, ra: &mut EeRe
             a.mov_rr64(Reg::Rdx, Reg::Rax);
             a.movsxd(Reg::Rax, Reg::Rax);
             a.sar_ri64(Reg::Rdx, 32);
-            a.mov_mr64(Reg::Rbp, OFF_LO1, Reg::Rax);
-            a.mov_mr64(Reg::Rbp, OFF_HI1, Reg::Rdx);
+            a.mov_mr64(Reg::Rbx, OFF_LO1, Reg::Rax);
+            a.mov_mr64(Reg::Rbx, OFF_HI1, Reg::Rdx);
             if rd != 0 {
                 ra.commit_dest(a, rd, Reg::Rax);
             }
@@ -4722,8 +4699,8 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize, ra: &mut EeRe
             a.mov_rr64(Reg::Rdx, Reg::Rax);
             a.movsxd(Reg::Rax, Reg::Rax);
             a.sar_ri64(Reg::Rdx, 32);
-            a.mov_mr64(Reg::Rbp, OFF_LO1, Reg::Rax);
-            a.mov_mr64(Reg::Rbp, OFF_HI1, Reg::Rdx);
+            a.mov_mr64(Reg::Rbx, OFF_LO1, Reg::Rax);
+            a.mov_mr64(Reg::Rbx, OFF_HI1, Reg::Rdx);
             if rd != 0 {
                 ra.commit_dest(a, rd, Reg::Rax);
             }
@@ -5109,7 +5086,7 @@ fn emit_cop1(
                     ra.write_imm_sext32(a, ft, ps2_ee::cop1::FCR0_RESET as i32);
                 } else {
                     let dst = ra.dest_reg_or(ft, Reg::Rax);
-                    a.movsxd_rm(dst, Reg::Rbp, OFF_FCR31);
+                    a.movsxd_rm(dst, Reg::Rbx, OFF_FCR31);
                     ra.commit_dest(a, ft, dst);
                 }
             }
@@ -5129,7 +5106,7 @@ fn emit_cop1(
                 ra.load_into_r32(a, Reg::Rax, ft);
                 a.and_ri32(Reg::Rax, ps2_ee::cop1::FCR31_WRITABLE_MASK);
                 a.or_ri32(Reg::Rax, ps2_ee::cop1::FCR31_RESET);
-                a.mov_mr32(Reg::Rbp, OFF_FCR31, Reg::Rax);
+                a.mov_mr32(Reg::Rbx, OFF_FCR31, Reg::Rax);
             }
         }
         0x10 => match w.funct() {
@@ -5181,9 +5158,9 @@ fn emit_cop1(
             }
             0x30 => {
                 // C.F.S
-                a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FCR31);
+                a.mov_rm32(Reg::Rax, Reg::Rbx, OFF_FCR31);
                 a.and_ri32(Reg::Rax, !ps2_ee::cop1::FCR31_COND);
-                a.mov_mr32(Reg::Rbp, OFF_FCR31, Reg::Rax);
+                a.mov_mr32(Reg::Rbx, OFF_FCR31, Reg::Rax);
             }
             0x32 | 0x34 | 0x36 => {
                 // C.EQ.S, C.LT.S, C.LE.S. The host's compare is the same, denormals being zero,
@@ -5201,10 +5178,10 @@ fn emit_cop1(
                 a.bind(lbl_set);
                 a.movzx_rr8_32(Reg::Rax, Reg::Rax);
                 a.shl_ri32(Reg::Rax, 23);
-                a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_FCR31);
+                a.mov_rm32(Reg::Rcx, Reg::Rbx, OFF_FCR31);
                 a.and_ri32(Reg::Rcx, !ps2_ee::cop1::FCR31_COND);
                 a.or_rr32(Reg::Rcx, Reg::Rax);
-                a.mov_mr32(Reg::Rbp, OFF_FCR31, Reg::Rcx);
+                a.mov_mr32(Reg::Rbx, OFF_FCR31, Reg::Rcx);
                 guards.fpu_cold.push(FpuCold::Compare { w, lbl_unordered, lbl_set });
             }
             _ => {
@@ -5316,9 +5293,9 @@ fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
         if adds {
             // The accumulator is the first operand, the product the second one.
             a.mov_rr32(Reg::Rcx, Reg::Rax);
-            a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_FPU_ACC);
+            a.mov_rm32(Reg::Rax, Reg::Rbx, OFF_FPU_ACC);
             a.movd_xr(Xmm::Xmm0, Reg::Rax);
-            first = (Reg::Rbp, OFF_FPU_ACC);
+            first = (Reg::Rbx, OFF_FPU_ACC);
         }
         special
     });
@@ -5342,11 +5319,11 @@ fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
         (emit_ieee_result(a, Xmm::Xmm0), cold)
     });
     if to_acc {
-        a.movss_mx(Reg::Rbp, OFF_FPU_ACC, result);
+        a.movss_mx(Reg::Rbx, OFF_FPU_ACC, result);
     } else {
         a.movss_mx(Reg::Rbx, fd, result);
     }
-    a.test_mi32(Reg::Rbp, OFF_FCR31, ps2_ee::cop1::FCR31_CAUSE_MASK);
+    a.test_mi32(Reg::Rbx, OFF_FCR31, ps2_ee::cop1::FCR31_CAUSE_MASK);
     a.jcc(Cc::Ne, lbl_clear);
     a.bind(lbl_done);
     guards.fpu_cold.push(FpuCold::Fmac(Box::new(FmacCold {
@@ -5432,7 +5409,7 @@ fn emit_fpu_cold(a: &mut Asm, cold: FpuCold, ra: &EeRegAlloc) {
     a.jmp(c.lbl_done);
 
     a.bind(c.lbl_clear);
-    a.and_mi32(Reg::Rbp, OFF_FCR31, !ps2_ee::cop1::FCR31_CAUSE_MASK);
+    a.and_mi32(Reg::Rbx, OFF_FCR31, !ps2_ee::cop1::FCR31_CAUSE_MASK);
     a.jmp(c.lbl_done);
 }
 
@@ -5442,8 +5419,8 @@ unsafe extern "C" fn jit_cop1_helper(ctx_ptr: *mut JitContext, raw_word: u32) {
     use ps2_ee::cop1;
     // SAFETY: `ctx_ptr` points to uniquely borrowed `JitContext` for `run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`) for `run_slice`.
-    let fpr = unsafe { core::slice::from_raw_parts_mut(ctx.fpu_f_ptr, 32) };
+    // SAFETY: `ctx.ee_ptr` is valid for `run_slice`, and nothing else borrows `cop1`.
+    let Cop1 { fpr, acc, fcr31, .. } = unsafe { &mut (*ctx.ee_ptr).cop1 };
     let w = Word(raw_word);
     let fmt = w.rs();
     let ft = w.rt();
@@ -5478,67 +5455,67 @@ unsafe extern "C" fn jit_cop1_helper(ctx_ptr: *mut JitContext, raw_word: u32) {
         0x00 => {
             let (res, ovf, udf) = cop1::add_with_flags(a, b);
             fpr[fd] = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            set_fmac(fcr31, ovf, udf);
         }
         0x01 => {
             let (res, ovf, udf) = cop1::sub_with_flags(a, b);
             fpr[fd] = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            set_fmac(fcr31, ovf, udf);
         }
         0x02 => {
             let (res, ovf, udf) = cop1::mul_with_flags(a, b);
             fpr[fd] = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            set_fmac(fcr31, ovf, udf);
         }
         0x03 => {
             let (res, inv, div0) = cop1::div_with_flags(a, b);
             fpr[fd] = res;
-            set_fdiv(&mut ctx.fcr31, inv, div0);
+            set_fdiv(fcr31, inv, div0);
         }
         0x04 => {
             let (res, inv, div0) = cop1::sqrt_with_flags(b);
             fpr[fd] = res;
-            set_fdiv(&mut ctx.fcr31, inv, div0);
+            set_fdiv(fcr31, inv, div0);
         }
         0x16 => {
             let (res, inv, div0) = cop1::rsqrt_with_flags(a, b);
             fpr[fd] = res;
-            set_fdiv(&mut ctx.fcr31, inv, div0);
+            set_fdiv(fcr31, inv, div0);
         }
         0x18 => {
             let (res, ovf, udf) = cop1::add_with_flags(a, b);
-            ctx.fpu_acc = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            *acc = res;
+            set_fmac(fcr31, ovf, udf);
         }
         0x19 => {
             let (res, ovf, udf) = cop1::sub_with_flags(a, b);
-            ctx.fpu_acc = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            *acc = res;
+            set_fmac(fcr31, ovf, udf);
         }
         0x1A => {
             let (res, ovf, udf) = cop1::mul_with_flags(a, b);
-            ctx.fpu_acc = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            *acc = res;
+            set_fmac(fcr31, ovf, udf);
         }
         0x1C => {
-            let (res, ovf, udf) = cop1::madd_with_flags(ctx.fpu_acc, a, b);
+            let (res, ovf, udf) = cop1::madd_with_flags(*acc, a, b);
             fpr[fd] = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            set_fmac(fcr31, ovf, udf);
         }
         0x1D => {
-            let (res, ovf, udf) = cop1::msub_with_flags(ctx.fpu_acc, a, b);
+            let (res, ovf, udf) = cop1::msub_with_flags(*acc, a, b);
             fpr[fd] = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            set_fmac(fcr31, ovf, udf);
         }
         0x1E => {
-            let (res, ovf, udf) = cop1::madd_with_flags(ctx.fpu_acc, a, b);
-            ctx.fpu_acc = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            let (res, ovf, udf) = cop1::madd_with_flags(*acc, a, b);
+            *acc = res;
+            set_fmac(fcr31, ovf, udf);
         }
         0x1F => {
-            let (res, ovf, udf) = cop1::msub_with_flags(ctx.fpu_acc, a, b);
-            ctx.fpu_acc = res;
-            set_fmac(&mut ctx.fcr31, ovf, udf);
+            let (res, ovf, udf) = cop1::msub_with_flags(*acc, a, b);
+            *acc = res;
+            set_fmac(fcr31, ovf, udf);
         }
         0x24 => fpr[fd] = cop1::cvt_w_s(a),
         0x28 => fpr[fd] = cop1::max(a, b),
@@ -6491,13 +6468,14 @@ unsafe extern "C" fn jit_mmi_helper(ctx_ptr: *mut JitContext, raw_word: u32) {
     let gpr = unsafe { &mut *(ctx.gpr_ptr.cast::<[Reg128; 32]>()) };
     let word = Word(raw_word);
     if let Some(mmi) = decode_mmi(word) {
-        let mut regs =
-            MmiRegs { gpr, hi: ctx.hi, lo: ctx.lo, hi1: ctx.hi1, lo1: ctx.lo1, sa: ctx.sa };
+        // SAFETY: `ctx.ee_ptr` is valid for `run_slice`, and nothing else borrows these.
+        let (hi, lo, hi1, lo1, sa) = unsafe {
+            let ee = ctx.ee_ptr;
+            (&mut (*ee).hi, &mut (*ee).lo, &mut (*ee).hi1, &mut (*ee).lo1, (*ee).sa)
+        };
+        let mut regs = MmiRegs { gpr, hi: *hi, lo: *lo, hi1: *hi1, lo1: *lo1, sa };
         regs.exec_decoded(mmi, word);
-        ctx.hi = regs.hi;
-        ctx.lo = regs.lo;
-        ctx.hi1 = regs.hi1;
-        ctx.lo1 = regs.lo1;
+        (*hi, *lo, *hi1, *lo1) = (regs.hi, regs.lo, regs.hi1, regs.lo1);
     }
 }
 
@@ -6747,8 +6725,8 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         }
         op::LWC1 => {
             let (v, c) = mem.read32(phys, now);
-            // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`).
-            let fpr = unsafe { core::slice::from_raw_parts_mut(ctx.fpu_f_ptr, 32) };
+            // SAFETY: `ctx.ee_ptr` is valid for `run_slice`, and nothing else borrows `cop1`.
+            let fpr = unsafe { &mut (*ctx.ee_ptr).cop1.fpr };
             fpr[rt] = v;
             c
         }
@@ -6837,8 +6815,8 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
         op::SD => mem.write64(phys, gprs[rt].lo_u64(), now),
         op::SQ => mem.write128(phys, gprs[rt].as_u128(), now),
         op::SWC1 => {
-            // SAFETY: `ctx.fpu_f_ptr` points to `Ee::cop1.fpr` (`[u32; 32]`).
-            let fpr = unsafe { core::slice::from_raw_parts(ctx.fpu_f_ptr, 32) };
+            // SAFETY: `ctx.ee_ptr` is valid for `run_slice`, and nothing else borrows `cop1`.
+            let fpr = unsafe { &(*ctx.ee_ptr).cop1.fpr };
             mem.write32(phys, fpr[rt], now)
         }
         op::SQC2 => {
@@ -8362,7 +8340,7 @@ fn emit_condition(a: &mut Asm, br: Word, ra: &mut EeRegAlloc) -> Cc {
             if rt & 1 == 0 { Cc::E } else { Cc::Ne }
         }
         op::COP1 => {
-            a.test_mi8(Reg::Rbp, OFF_FCR31 + 2, (ps2_ee::cop1::FCR31_COND >> 16) as u8);
+            a.test_mi8(Reg::Rbx, OFF_FCR31 + 2, (ps2_ee::cop1::FCR31_COND >> 16) as u8);
             if rt & 1 == 0 { Cc::E } else { Cc::Ne }
         }
         _ => unreachable!("not a conditional branch"),
