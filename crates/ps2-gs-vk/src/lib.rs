@@ -1721,7 +1721,8 @@ impl GsBackend for VulkanGsBackend {
             let span = Self::rt_page_span(rk.fbw_blocks, rt.psm, eff_h);
             s_page >= rk.fbp_pages && s_page < rk.fbp_pages.saturating_add(span)
         });
-        if !has_matching && self.batch.is_empty() && !self.has_dirty_vram_pages {
+        // `vram` is up to date then, and the draws in the batch need not be done first.
+        if !has_matching {
             return;
         }
         // A picture still on its way has a channel of its own, and stays.
@@ -2777,6 +2778,33 @@ mod tests {
             ghost_px <= 2,
             "1-field transient object must not ghost onto next black field, got {ghost_px}"
         );
+    }
+
+    #[test]
+    fn a_readback_of_memory_without_a_target_does_not_wait_for_the_gpu() {
+        let Some((_, mut gs)) = software_and_vulkan() else {
+            return;
+        };
+        let page = 300;
+        for word in gs.vram[page * 8192..][..8192].chunks_exact_mut(4) {
+            word.copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        }
+        draw_flat_sprites(&mut gs, Psm::Ct32, Psm::Z24, &[([0, 0, 64, 64], 0, 1)]);
+        let read = |gs: &mut Gs, page: u64| {
+            gs.write_reg(reg::BITBLTBUF, (page * 32) | 10 << 16, 0);
+            gs.write_reg(reg::TRXPOS, 0, 0);
+            gs.write_reg(reg::TRXREG, 8 | (8 << 32), 0);
+            gs.write_reg(reg::TRXDIR, 1, 0);
+            let waits = {
+                let vk: &mut VulkanGsBackend =
+                    gs.backend_mut().unwrap().as_any_mut().downcast_mut().unwrap();
+                vk.batch.is_empty()
+            };
+            (waits, gs.vram[page as usize * 8192..][..4].to_vec())
+        };
+        assert_eq!(read(&mut gs, page as u64), (false, 0x1234_5678u32.to_le_bytes().to_vec()));
+        // The target itself is drawn first.
+        assert!(read(&mut gs, 0).0);
     }
 
     #[cfg(unix)]
