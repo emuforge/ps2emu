@@ -2176,10 +2176,9 @@ fn first_mask_lane(mask: FieldMask) -> usize {
 /// polynomial approximations verified against `ps2autotests` (`97469ff`)
 /// `vu/lower/efu.elf`.
 ///
-/// Matches 198 of 208 entries bit-for-bit across all 13 operations (9 of 13
-/// operations 16/16 exact); remaining 1-2 ULP deltas on 4 `ESIN` inputs and
-/// 5 reciprocal mantissas (`ERCPR`, `ERSQRT`, `ERLENG`) are documented in
-/// `docs/hw/vu.md`.
+/// Matches 202 of 208 entries bit-for-bit across all 13 operations (10 of 13
+/// operations 16/16 exact). The other 6 end in a division (`ERCPR`, `ERSQRT`,
+/// `ERLENG`) and are off by one in the last place: `docs/hw/vu.md`.
 pub fn eval_efu(op: EfuOp, fs: [u32; 4], fsf: Bc) -> u32 {
     let s = fs[fsf.index()];
     match op {

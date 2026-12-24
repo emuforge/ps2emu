@@ -58,8 +58,16 @@ The VUs use the PS2 single-precision float format (ps2tek, "EE COP1 Floating Poi
   approximations (`EATAN`/`EATANxy`/`EATANxz` 8-term odd polynomial with `pi/4` added before `t^15`;
   `EEXP` 6-term `1/(1 + sum)^4` with `1.0` added before `x^6`; `ESIN` 5-term Sheet 16 odd polynomial in
   radians), a 49-bit radicand square root (`isqrt(m << 25)` RNE for even unbiased exponents, `isqrt(m << 24)`
-  truncated for odd unbiased exponents, matching all 32 `ESQRT`/`ELENG` vectors), and a truncated radix-4
-  Booth multiplier discarding the low 3 columns (`ps2autotests` `97469ff`, `vu/lower/efu.elf`).
+  truncated for odd unbiased exponents, matching all 32 `ESQRT`/`ELENG` vectors).
+- The EFU's multiplier has 13 radix-4 Booth rows, with the second factor recoded. A negative row is the
+  complement, and its +1 stands in the free low columns of the next row. Full adders reduce the rows to two
+  words, first rows 0 to 3, 5 to 8 and 9 to 12, and row 4 later. The last adder leaves out the low 9 columns of
+  both words, so their carry is lost and a product can be one too low in its last place. This gives all 96
+  results of `EATAN`, `EATANxy`, `EATANxz`, `EEXP`, `ESADD` and `ESIN` (`ps2autotests` `97469ff`,
+  `vu/lower/efu.elf`). **It is inferred from those results, not documented.** Few of them depend on the lost
+  carry, mostly 1.0 by a constant: exact for the fraction `FFFFF5h`, one too low for `84D7E7h` and `AAAAA4h`.
+  Other trees give the same 96 results and differ in rare products: `3F90_0002h` by `3FB0_0002h` is
+  `3FC6_0005h` here and `3FC6_0004h` in those. A console could tell.
 
 ## Pipelines and execution
 
@@ -126,10 +134,11 @@ halt) when the core polls at `next_event()` deadlines without an intervening EE 
   `cpu/ee_fpu/arithmetic.elf` shows for COP1 and `vu/lower/efu.elf` for the EFU), `U` vs `Z`
   flag interaction on non-zero underflow, `DIV`/`RSQRT` result bits on `0/0` or `x/0`, `MAX`/`MINI`
   tie-breaking on `+0.0` vs `-0.0`, `FTOI` overflow clamping, `MADD`/`MSUB` intermediate rounding, and
-  two remaining 1-2 ULP details in VU1 EFU (`efu.elf` matches 198/208 entries bit-for-bit): the internal
-  VU1 EFU reciprocal rounding algorithm on 5 mantissas (`ERCPR` `CVF_GARBAGE2`/`CVF_3PI_OVER2`, `ERSQRT`
-  `CVF_PI_OVER2`, `ERLENG` `CVF_PI_OVER2`/`CVF_PI`/`CVF_3PI_OVER2`) and the exact Booth carry-in truncation
-  depth reconciling `ESIN` (`CVF_ONE`/`CVF_NEGONE`/`CVF_DECREASING`/`CVF_MAX_MANTISSA`) with `EATAN`
-  (`CVF_ZERO`/`CVF_MAX`).
+  the EFU's divider, which is off by one in the last place on 5 mantissas (6 of the 208 lines of `efu.elf`:
+  `ERCPR` `CVF_GARBAGE2`/`CVF_3PI_OVER2`, `ERSQRT` `CVF_PI_OVER2`, `ERLENG`
+  `CVF_PI_OVER2`/`CVF_PI`/`CVF_3PI_OVER2`). The console's quotients are neither truncated nor rounded.
+- **Last place of the FDIV's results:** `DIV`, `SQRT` and `RSQRT` truncate here. That is a guess: every
+  result that `vu/lower/fdivdelay.elf` recorded is a power of two. The EE FPU's do not always truncate
+  (`cpu/ee_fpu/muldiv.elf`, `sqrt.elf`: 1.0 by `3FFF_FFFFh` is `3F00_0001h`).
 - **Timing:** VU bus access cost in EE cycles, PATH1 quadwords-per-cycle rate, and the production slice
   length needed by commercial games (`ps2autotests` `vu/` and games will settle them).
