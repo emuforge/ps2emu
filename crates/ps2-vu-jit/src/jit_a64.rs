@@ -16,7 +16,7 @@ use ps2_types::sched::Timed;
 use ps2_vu::float::{ONE, POS_ZERO};
 use ps2_vu::isa::{Bc, EfuOp, FieldMask, LowerOp, UpperCtrl, UpperOp, decode_lower, decode_upper};
 use ps2_vu::pipeline::update_status_from_mac;
-use ps2_vu::{Unit, Vu, eval_efu};
+use ps2_vu::{Unit, Vu, eval_efu, for_each_fmac_read, for_each_fmac_write};
 
 use crate::VuJitStats;
 use crate::a64::{Asm, Cond, Label, Reg, VReg, encode_b_rel26};
@@ -259,6 +259,13 @@ fn hash_vu_code(code: &[u8]) -> u64 {
     h
 }
 
+/// What [`VuJit::run_to_end_with_release`] has to know of a block.
+#[derive(Clone, Copy)]
+struct ReleaseAtEnd {
+    cycles: u8,
+    delay_uses: u32,
+}
+
 /// One content-hashed compiled VU microprogram sharing the parent `CodeMemory`.
 struct CachedProgram {
     /// When it was last chosen, for [`VuJit::select_or_create_program`].
@@ -267,6 +274,7 @@ struct CachedProgram {
     code_snapshot: Vec<u8>,
     dispatch: Vec<*const u8>,
     block_cycles: Vec<u8>,
+    release_at_end: std::collections::HashMap<u16, ReleaseAtEnd>,
     short_dispatch: Vec<*const u8>,
     incoming_links: Vec<Vec<VuLinkSite>>,
     code_reads_mac: bool,
@@ -790,6 +798,7 @@ impl VuJit {
             }
             prog.dispatch[slot] = self.exit_uncompiled_trampoline;
             prog.block_cycles[slot] = 0;
+            prog.release_at_end.remove(&(key as u16));
             for link in &prog.incoming_links[slot] {
                 // SAFETY: compiled code does not run while blocks are compiled, and `site` is a
                 // jump in a block that stays.
@@ -835,6 +844,7 @@ impl VuJit {
             code_snapshot: code.to_vec(),
             dispatch: vec![self.exit_uncompiled_trampoline; self.slots],
             block_cycles: vec![0u8; self.slots],
+            release_at_end: std::collections::HashMap::new(),
             short_dispatch: vec![self.exit_near_limit_trampoline; self.slots],
             incoming_links: vec![Vec::new(); self.slots],
             code_reads_mac,
@@ -877,14 +887,26 @@ impl VuJit {
         );
     }
 
-    /// `None`: only x86-64 has this short way.
-    pub fn run_to_end_with_release(
-        &mut self,
-        _: &mut ps2_vu::Vu,
-        _: u8,
-        _: ps2_types::Cycle,
-    ) -> Option<ps2_types::Cycle> {
-        None
+    /// Runs VU0 to its program's end when that is one block and a waiting `QMTC2.I` to `vf`
+    /// can proceed after the `E`-bit pair. Returns the cycle at which `QMTC2.I` may proceed.
+    pub fn run_to_end_with_release(&mut self, vu: &mut Vu, vf: u8, limit: Cycle) -> Option<Cycle> {
+        if self.cached_code_gen != vu.code_gen.0 || vu.e_delay || vu.branch_pending || vu.fdiv.busy
+        {
+            return None;
+        }
+        let tpc = vu.tpc & self.code_mask;
+        let block = *self.programs.get(self.active_prog)?.release_at_end.get(&tpc)?;
+        let end = vu.at + u64::from(block.cycles);
+        if !vu.running
+            || vu.interlock_released
+            || end > limit
+            || ((block.delay_uses >> (vf & 0x1F)) & 1) != 0
+        {
+            return None;
+        }
+        self.catch_up_until_cop2_ready_ex(vu, end, false);
+        debug_assert!(!vu.running && vu.at == end);
+        Some(end - 1)
     }
 
     /// Advances VU0 up to `to`, stopping when VU0 micro-mode (and optionally FDIV) finishes.
@@ -1821,6 +1843,10 @@ impl VuJit {
         let mut mid_limit_exits: Vec<(Label, u16, u16, Option<u16>)> = Vec::new();
         let mut pending_links: Vec<VuPendingLink> = Vec::new();
 
+        let release_at_end = (!is_vu1 && !step_checked && ends_with_ebit)
+            .then(|| compute_release_at_end(&pairs[..count]))
+            .flatten();
+
         let body_len = if ends_with_branch || ends_with_ebit {
             count - 2
         } else if ends_with_xgkick {
@@ -2313,6 +2339,9 @@ impl VuJit {
 
         prog.dispatch[slot] = ptr;
         prog.block_cycles[slot] = effective_count as u8;
+        if let Some(release) = release_at_end {
+            prog.release_at_end.insert(start_tpc, release);
+        }
 
         for (link, target_tpc) in links {
             let tslot = usize::from(target_tpc >> 3);
@@ -2890,6 +2919,25 @@ impl PinnedVfs {
         }
         None
     }
+}
+
+/// Returns `ReleaseAtEnd` metadata for a single-block VU0 program whose first
+/// `M` bit sits on the `E`-bit pair and that executes no FDIV/WaitQ stalls.
+fn compute_release_at_end(block: &[(u16, UpperCtrl, UpperOp, LowerOp)]) -> Option<ReleaseAtEnd> {
+    let [before @ .., end, delay] = block else { return None };
+    let is_fdiv = |lower| {
+        matches!(
+            lower,
+            LowerOp::WaitQ | LowerOp::Div { .. } | LowerOp::Sqrt { .. } | LowerOp::Rsqrt { .. }
+        )
+    };
+    if !end.1.m || before.iter().any(|p| p.1.m) || block.iter().any(|p| is_fdiv(p.3)) {
+        return None;
+    }
+    let mut delay_uses = 0u32;
+    for_each_fmac_read(delay.2, delay.3, |reg, _| delay_uses |= 1u32 << (reg & 0x1F));
+    for_each_fmac_write(delay.2, delay.3, |reg, _| delay_uses |= 1u32 << (reg & 0x1F));
+    Some(ReleaseAtEnd { cycles: block.len() as u8, delay_uses })
 }
 
 const fn static_branch_target(br: LowerOp, br_pc: u16, code_mask: u16) -> Option<u16> {
