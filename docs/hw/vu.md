@@ -117,7 +117,8 @@ that ends in `JR` or `JALR` with such results has a table of the delay for each 
 
 ### Micro-mode slices
 
-In micro mode each unit implements `Timed` and runs in slices of `slice_cycles` (default 64, configurable).
+In micro mode each unit implements `Timed` and runs in slices of `slice_cycles`. `ps2-core` sets their length
+([What runs late](../architecture.md#what-runs-late-and-what-can-see-it)).
 Lazy catch-up matches single-cycle stepping (`lazy_matches_stepped`) identically for any slice length because
 `catch_up` executes the same per-cycle pipeline model regardless of chunking. Slice length only bounds how
 late an external observer sees an asynchronous side effect (such as a `D`/`T` interrupt line or microprogram

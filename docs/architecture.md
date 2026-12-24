@@ -137,6 +137,10 @@ stays with the EE. The two sides share no memory.
   other data arrives, PATH3 can go on, VU1's slice is due, or the command does something else. `UNPACK` has one loop for
   each format, sign and way of writing. `MODE` 1 to 3, filling writes and masks that differ between cycles take
   `Vif::catch_up_direct_streaming`, which steps through the FIFO.
+- **VU1 runs behind VIF1,** by up to 256 cycles while VIF1 has something to do. It is brought up to VIF1's time before
+  PATH3 gets data and before a `DIRECT`, so that an earlier `XGKICK` goes first. What VIF1 writes to VU1's memory
+  can reach a running program up to 256 cycles early. In the four scenes compared, VU1 sent the GIF the same data
+  with 4 cycles as with 256.
 - **Checks.** `GfxMode::Inline` does the same on one thread and has to give the same state. `GfxMode::Lockstep`
   runs these parts with the DMAC, as the interpreter always does.
 
