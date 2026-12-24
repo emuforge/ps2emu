@@ -120,6 +120,9 @@ stays with the EE. The two sides share no memory.
   than the two status registers, readback, `SIGLBLID`, a read of `CSR`, `VIF1_STAT`, `GIF_STAT` or `VPU_STAT` on
   its own, and the end of a frame. In a loop that waits for a status, the reads after the first join only every
   2,048 cycles, and those of `CSR` not at all. After a frame everything is back in the `Machine`.
+- **A readback over VIF1 joins once for up to 4096 quadwords.** The answer brings a copy of what comes next. The EE's
+  end hands it to the DMAC, and sends what was taken with the next batch. Anything else that is sent to the worker ends
+  the copy, so the FIFO counts and savestates are those of single steps.
 - **VIF1 reads the data where it lies.** The worker takes the time in steps in which VIF1 reads half of its FIFO.
   Commands that only change VIF1's registers and VU memory run over several steps at once, straight from the batch's
   data (`Pipe::stream`, `Vif::run_stream`). A stretch ends where a step could do more than refill the FIFO: a tag or
