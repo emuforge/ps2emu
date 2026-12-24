@@ -53,7 +53,8 @@ The VUs use the PS2 single-precision float format (ps2tek, "EE COP1 Floating Poi
   smaller exponents (AVX2) or with `ps2_vu::float` (without AVX2, `DIV` and `SQRT`). `RSQRT` always uses
   `ps2_vu::float`, as its root is not rounded before the division.
   It does not report the `U` bits of the MAC flags. The `AArch64` backend still uses plain NEON sums and
-  replaces exponent `0xFF` with `0x7F7F_FFFF`, so its last places and largest numbers differ.
+  replaces exponent `0xFF` with `0x7F7F_FFFF`, so its last places and largest numbers differ. Compiled macro mode gives the same
+  numbers and flags as the interpreter on x86-64, and has NEON's sums on AArch64.
 - VU1 EFU operations use sequential PS2 float arithmetic (`ESUM`, `ESADD`), Hastings (1955) polynomial
   approximations (`EATAN`/`EATANxy`/`EATANxz` 8-term odd polynomial with `pi/4` added before `t^15`;
   `EEXP` 6-term `1/(1 + sum)^4` with `1.0` added before `x^6`; `ESIN` 5-term Sheet 16 odd polynomial in
