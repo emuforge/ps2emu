@@ -118,8 +118,9 @@ stays with the EE. The two sides share no memory.
 - **SIGNAL.** A second one waits until the EE has cleared the first in `CSR`.
 - **Joins,** where the EE waits for the worker to reach its own time: VU1 memory, VIF1 and GIF registers other
   than the two status registers, readback, `SIGLBLID`, a read of `CSR`, `VIF1_STAT`, `GIF_STAT` or `VPU_STAT` on
-  its own, and the end of a frame. In a loop that waits for a status, the reads after the first join only every
-  2,048 cycles, and those of `CSR` not at all. After a frame everything is back in the `Machine`.
+  its own, and the end of a frame. In a loop that waits for a status or for `CSR`, the reads after the first
+  join only every 2,048 cycles, and only while something is under way. After a frame everything is back in the
+  `Machine`.
 - **A readback over VIF1 joins once for up to 4096 quadwords.** The answer brings a copy of what comes next. The EE's
   end hands it to the DMAC, and sends what was taken with the next batch. Anything else that is sent to the worker ends
   the copy, so the FIFO counts and savestates are those of single steps.
