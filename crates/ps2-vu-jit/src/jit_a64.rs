@@ -182,6 +182,9 @@ const V_MAC_S_W: VReg = VReg::V14;
 
 type EnterFn = unsafe extern "C" fn(*mut VuJitContext, *const u8);
 
+type StallLimitExit = (Label, u16, Option<u16>, u32, u16);
+type FdivNearLimitExit = (Label, u16, Option<u16>, bool, u32, u16);
+
 #[derive(Clone, Copy)]
 struct VuLinkSite {
     site: *const u8,
@@ -2063,10 +2066,10 @@ impl VuJit {
         }
 
         self.asm.clear();
-        let mut slow_exits: Vec<(Label, u16, u16)> = Vec::new();
-        let mut stall_limit_exits: Vec<(Label, u16, Option<u16>)> = Vec::new();
-        let mut fdiv_near_limit_exits: Vec<(Label, u16, Option<u16>, bool)> = Vec::new();
-        let mut mid_limit_exits: Vec<(Label, u16, u16, Option<u16>)> = Vec::new();
+        let mut slow_exits: Vec<(Label, u16, u16, u32, u16)> = Vec::new();
+        let mut stall_limit_exits: Vec<StallLimitExit> = Vec::new();
+        let mut fdiv_near_limit_exits: Vec<FdivNearLimitExit> = Vec::new();
+        let mut mid_limit_exits: Vec<(Label, u16, u16, Option<u16>, u32, u16)> = Vec::new();
         let mut pending_links: Vec<VuPendingLink> = Vec::new();
 
         let release_at_end = (!is_vu1 && !step_checked && ends_with_ebit)
@@ -2162,9 +2165,11 @@ impl VuJit {
         };
         let commit_status = reaches_status;
 
-        let pinned = select_pinned_fmac_vfs(&pairs[..count], is_self_loop);
+        let alloc = select_reg_alloc(&pairs[..effective_count], is_self_loop, is_vu1);
         let mut san = SanTrack::new();
         let mut vfc = VuVfCache::new();
+        let mut dirty_vf: u32 = if is_self_loop { u32::MAX } else { 0 };
+        let mut dirty_vi: u16 = if is_self_loop { u16::MAX } else { 0 };
         let lbl_near_limit = self.asm.new_label();
         if !step_checked {
             self.asm.add_imm64(Reg::X0, REG_CYCLES, effective_count as u16);
@@ -2173,10 +2178,24 @@ impl VuJit {
         } else {
             self.asm.sub_reg64(REG_STEP_REM, REG_LIMIT, REG_CYCLES);
         }
-        for &(reg, vreg) in pinned.entries() {
-            self.asm.ldr_q_imm(vreg, REG_VF, vf_off(reg));
-            emit_sanitize_f32_vec(&mut self.asm, vreg);
-            san.mark_vf(reg, 0x0F, true);
+        for &(reg, vreg, kind, _written, live_in) in alloc.vf_entries() {
+            match kind {
+                VfPinKind::RoFmac => {
+                    self.asm.ldr_q_imm(vreg, REG_VF, vf_off(reg));
+                    emit_sanitize_f32_vec(&mut self.asm, vreg);
+                    san.mark_vf(reg, 0x0F, true);
+                }
+                VfPinKind::Rw => {
+                    if live_in || is_self_loop {
+                        self.asm.ldr_q_imm(vreg, REG_VF, vf_off(reg));
+                    }
+                }
+            }
+        }
+        for &(reg, hreg, _written, live_in) in alloc.vi_entries() {
+            if live_in || is_self_loop {
+                self.asm.ldrh_imm(hreg, REG_VI, vi_off(reg));
+            }
         }
         let lbl_loop_head = self.asm.new_label();
         if is_self_loop {
@@ -2197,9 +2216,11 @@ impl VuJit {
                 is_vu1,
                 mac_modes[idx],
                 commit_status,
-                &pinned,
+                &alloc,
                 &mut san,
                 &mut vfc,
+                &mut dirty_vf,
+                &mut dirty_vi,
                 &mut stall_limit_exits,
                 &mut fdiv_near_limit_exits,
             );
@@ -2216,7 +2237,7 @@ impl VuJit {
             {
                 let lbl_mid = self.asm.new_label();
                 let next_pc = cur_pc.wrapping_add(8) & mask;
-                mid_limit_exits.push((lbl_mid, next_pc, (idx + 1) as u16, None));
+                mid_limit_exits.push((lbl_mid, next_pc, (idx + 1) as u16, None, dirty_vf, dirty_vi));
                 self.asm.subs_imm64(REG_STEP_REM, REG_STEP_REM, 1);
                 self.asm.b_cond(Cond::Eq, lbl_mid);
             }
@@ -2228,13 +2249,14 @@ impl VuJit {
             let (ds_pc, ds_ctrl, ds_upper, ds_lower) = pairs[e_idx + 1];
             let lbl_ebit_ok = self.asm.new_label();
             let lbl_need_interp = self.asm.new_label();
-            slow_exits.push((lbl_need_interp, e_pc, e_idx as u16));
+            slow_exits.push((lbl_need_interp, e_pc, e_idx as u16, dirty_vf, dirty_vi));
             self.asm.add_imm64(Reg::X0, REG_CYCLES, (e_idx + 2) as u16);
             self.asm.cmp_reg64(Reg::X0, REG_LIMIT);
             self.asm.b_cond(Cond::Ls, lbl_ebit_ok);
             self.asm.add_imm64(Reg::X0, REG_CYCLES, e_idx as u16);
             self.asm.cmp_reg64(Reg::X0, REG_LIMIT);
             self.asm.b_cond(Cond::Lo, lbl_need_interp);
+            emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi);
             self.asm.mov_reg64(REG_CYCLES, Reg::X0);
             self.asm.mov_imm32(Reg::X0, u32::from(e_pc));
             self.asm.str32_imm(Reg::X0, REG_CTX, OFF_TPC);
@@ -2256,9 +2278,11 @@ impl VuJit {
                 is_vu1,
                 mac_modes[e_idx],
                 commit_status,
-                &pinned,
+                &alloc,
                 &mut san,
                 &mut vfc,
+                &mut dirty_vf,
+                &mut dirty_vi,
                 &mut stall_limit_exits,
                 &mut fdiv_near_limit_exits,
             );
@@ -2279,9 +2303,11 @@ impl VuJit {
                 is_vu1,
                 mac_modes[e_idx + 1],
                 commit_status,
-                &pinned,
+                &alloc,
                 &mut san,
                 &mut vfc,
+                &mut dirty_vf,
+                &mut dirty_vi,
                 &mut stall_limit_exits,
                 &mut fdiv_near_limit_exits,
             );
@@ -2289,6 +2315,7 @@ impl VuJit {
                 self.asm.mov_imm32(Reg::X0, 1);
                 self.asm.strb_imm(Reg::X0, REG_CTX, OFF_INTERLOCK_RELEASED);
             }
+            emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi);
             let next_pc = ds_pc.wrapping_add(8) & mask;
             self.asm.add_imm64(REG_CYCLES, REG_CYCLES, count as u16);
             self.asm.mov_imm32(Reg::X0, u32::from(next_pc));
@@ -2305,19 +2332,23 @@ impl VuJit {
                 x_upper,
                 x_idx as u16,
                 mac_modes[x_idx],
-                &pinned,
+                &alloc,
                 &mut san,
                 &mut vfc,
             );
-            if is == 0 {
+            if let Some(u_fd) = upper_dest_vf(x_upper) {
+                dirty_vf |= 1u32 << u_fd;
+            }
+            let r = is & 0x0F;
+            if r == 0 {
                 self.asm.mov_imm32(Reg::X0, 0);
             } else {
-                self.asm.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-                self.asm.mov_imm32(Reg::X1, 0x03FF);
-                self.asm.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+                let src = emit_read_vi(&mut self.asm, Reg::X0, r, &alloc);
+                self.asm.and_low_bits32(Reg::X0, src, 10);
                 self.asm.lsl_imm32(Reg::X0, Reg::X0, 4);
             }
             self.asm.strh_imm(Reg::X0, REG_CTX, OFF_XGKICK_ADDR);
+            emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi);
             let next_pc = x_pc.wrapping_add(8) & mask;
             self.asm.add_imm64(REG_CYCLES, REG_CYCLES, count as u16);
             self.asm.mov_imm32(Reg::X0, u32::from(next_pc));
@@ -2335,15 +2366,18 @@ impl VuJit {
                 br_upper,
                 br_idx as u16,
                 mac_modes[br_idx],
-                &pinned,
+                &alloc,
                 &mut san,
                 &mut vfc,
             );
+            if let Some(u_fd) = upper_dest_vf(br_upper) {
+                dirty_vf |= 1u32 << u_fd;
+            }
             if !is_vu1 && br_ctrl.m {
                 self.asm.mov_imm32(Reg::X0, 1);
                 self.asm.strb_imm(Reg::X0, REG_CTX, OFF_INTERLOCK_RELEASED);
             }
-            emit_branch_target(&mut self.asm, br_lower, br_pc, mask);
+            emit_branch_target(&mut self.asm, br_lower, br_pc, mask, &alloc, &mut dirty_vi);
 
             if branch_ds_inlineable {
                 let fallthrough_tpc = ds_pc.wrapping_add(8) & mask;
@@ -2354,6 +2388,8 @@ impl VuJit {
                         ds_pc,
                         (br_idx + 1) as u16,
                         Some(fallthrough_tpc),
+                        dirty_vf,
+                        dirty_vi,
                     ));
                     self.asm.subs_imm64(REG_STEP_REM, REG_STEP_REM, 1);
                     self.asm.b_cond(Cond::Eq, lbl_br_lim);
@@ -2371,9 +2407,11 @@ impl VuJit {
                     is_vu1,
                     mac_modes[br_idx + 1],
                     commit_status,
-                    &pinned,
+                    &alloc,
                     &mut san,
                     &mut vfc,
+                    &mut dirty_vf,
+                    &mut dirty_vi,
                     &mut stall_limit_exits,
                     &mut fdiv_near_limit_exits,
                 );
@@ -2386,6 +2424,7 @@ impl VuJit {
                 if matches!(br_lower, LowerOp::Branch { .. } | LowerOp::BranchAndLink { .. })
                     && let Some(target_tpc) = static_taken
                 {
+                    emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi);
                     emit_chain_dispatch_const(&mut self.asm, target_tpc, &mut pending_links);
                 } else {
                     self.asm.ldr32_imm(Reg::X0, REG_CTX, OFF_BR_TARGET);
@@ -2397,6 +2436,7 @@ impl VuJit {
                         self.asm.add_imm64(Reg::X1, REG_CYCLES, effective_count as u16);
                         self.asm.cmp_reg64(Reg::X1, REG_LIMIT);
                         self.asm.b_cond(Cond::Ls, lbl_loop_head);
+                        emit_flush_alloc(&mut self.asm, &alloc, u32::MAX, u16::MAX);
                         self.asm.cmp_reg64(REG_CYCLES, REG_LIMIT);
                         self.asm.b_cond(Cond::Lo, lbl_near_limit);
                         self.asm.str32_imm(Reg::X0, REG_CTX, OFF_TPC);
@@ -2404,12 +2444,14 @@ impl VuJit {
                         self.asm.str32_imm(Reg::X1, REG_CTX, OFF_EXIT_REASON);
                         self.asm.br(REG_EXIT);
                         self.asm.bind(lbl_loop_exit);
+                        emit_flush_alloc(&mut self.asm, &alloc, u32::MAX, u16::MAX);
                         emit_chain_dispatch_const(
                             &mut self.asm,
                             fallthrough_tpc,
                             &mut pending_links,
                         );
                     } else if let Some(taken_tpc) = static_taken {
+                        emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi);
                         emit_chain_dispatch_pair(
                             &mut self.asm,
                             taken_tpc,
@@ -2417,10 +2459,12 @@ impl VuJit {
                             &mut pending_links,
                         );
                     } else {
+                        emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi);
                         emit_chain_dispatch(&mut self.asm);
                     }
                 }
             } else {
+                emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi);
                 self.asm.add_imm64(REG_CYCLES, REG_CYCLES, (br_idx + 1) as u16);
                 self.asm.mov_imm32(Reg::X0, u32::from(ds_pc));
                 self.asm.str32_imm(Reg::X0, REG_CTX, OFF_TPC);
@@ -2431,6 +2475,7 @@ impl VuJit {
                 self.asm.br(REG_EXIT);
             }
         } else if stopped_interp {
+            emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi);
             let next_pc = start_tpc.wrapping_add((count * 8) as u16) & mask;
             self.asm.add_imm64(REG_CYCLES, REG_CYCLES, count as u16);
             self.asm.mov_imm32(Reg::X0, u32::from(next_pc));
@@ -2439,6 +2484,7 @@ impl VuJit {
             self.asm.str32_imm(Reg::X1, REG_CTX, OFF_EXIT_REASON);
             self.asm.br(REG_EXIT);
         } else {
+            emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi);
             let next_pc = start_tpc.wrapping_add((count * 8) as u16) & mask;
             self.asm.add_imm64(REG_CYCLES, REG_CYCLES, count as u16);
             emit_chain_dispatch_const(&mut self.asm, next_pc, &mut pending_links);
@@ -2452,8 +2498,9 @@ impl VuJit {
             self.asm.br(Reg::X16);
         }
 
-        for (lbl, pc_at, cycles_done, delay_fallthrough) in mid_limit_exits {
+        for (lbl, pc_at, cycles_done, delay_fallthrough, ex_vf, ex_vi) in mid_limit_exits {
             self.asm.bind(lbl);
+            emit_flush_alloc(&mut self.asm, &alloc, ex_vf, ex_vi);
             self.asm.add_imm64(REG_CYCLES, REG_CYCLES, cycles_done);
             self.asm.mov_imm32(Reg::X0, u32::from(pc_at));
             self.asm.str32_imm(Reg::X0, REG_CTX, OFF_TPC);
@@ -2469,8 +2516,9 @@ impl VuJit {
             self.asm.br(REG_EXIT);
         }
 
-        for (lbl, pc_at, cycles_done) in slow_exits {
+        for (lbl, pc_at, cycles_done, ex_vf, ex_vi) in slow_exits {
             self.asm.bind(lbl);
+            emit_flush_alloc(&mut self.asm, &alloc, ex_vf, ex_vi);
             if cycles_done > 0 {
                 self.asm.add_imm64(REG_CYCLES, REG_CYCLES, cycles_done);
             }
@@ -2481,8 +2529,9 @@ impl VuJit {
             self.asm.br(REG_EXIT);
         }
 
-        for (lbl, pc_at, delay_fallthrough) in stall_limit_exits {
+        for (lbl, pc_at, delay_fallthrough, ex_vf, ex_vi) in stall_limit_exits {
             self.asm.bind(lbl);
+            emit_flush_alloc(&mut self.asm, &alloc, ex_vf, ex_vi);
             self.asm.mov_reg64(REG_CYCLES, REG_LIMIT);
             self.asm.mov_imm32(Reg::X0, u32::from(pc_at));
             self.asm.str32_imm(Reg::X0, REG_CTX, OFF_TPC);
@@ -2498,8 +2547,9 @@ impl VuJit {
             self.asm.br(REG_EXIT);
         }
 
-        for (lbl, pc_at, delay_fallthrough, commit_fdiv) in fdiv_near_limit_exits {
+        for (lbl, pc_at, delay_fallthrough, commit_fdiv, ex_vf, ex_vi) in fdiv_near_limit_exits {
             self.asm.bind(lbl);
+            emit_flush_alloc(&mut self.asm, &alloc, ex_vf, ex_vi);
             self.asm.mov_reg64(REG_CYCLES, Reg::X2);
             if let Some(fallthrough) = delay_fallthrough {
                 self.asm.mov_imm32(Reg::X0, u32::from(pc_at));
@@ -3128,31 +3178,157 @@ impl SanTrack {
     }
 }
 
-/// Up to 16 read-only FMAC-only VF registers pinned & pre-sanitized in `V16..=V31`.
-struct PinnedVfs {
-    entries: [(u8, VReg); 16],
-    len: usize,
+/// How a pinned `vf[1..32]` register in `V16..=V31` is managed across a block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VfPinKind {
+    /// Read-only FMAC-only register: pre-sanitized on entry, never written back.
+    RoFmac,
+    /// General read-write register: holds raw 128-bit PS2 bits, written back if written.
+    Rw,
 }
 
-impl PinnedVfs {
+/// Per-block write-back register allocation for `vf[1..32]` (`V16..=V31`) and
+/// `vi[1..16]` (`X7..=X15`).
+struct VuRegAlloc {
+    vf_map: [Option<(VReg, VfPinKind)>; 32],
+    /// `(guest_reg, hw_vreg, kind, written, live_in)`.
+    vf_entries: [(u8, VReg, VfPinKind, bool, bool); 16],
+    vf_len: usize,
+    vi_map: [Option<Reg>; 16],
+    /// `(guest_reg, hw_reg, written, live_in)`.
+    vi_entries: [(u8, Reg, bool, bool); 9],
+    vi_len: usize,
+}
+
+impl VuRegAlloc {
     const fn empty() -> Self {
-        Self { entries: [(0, VReg::V16); 16], len: 0 }
-    }
-
-    #[inline]
-    fn entries(&self) -> &[(u8, VReg)] {
-        &self.entries[..self.len]
-    }
-
-    #[inline]
-    fn get(&self, reg: u8) -> Option<VReg> {
-        let r = reg & 0x1F;
-        for &(pr, vreg) in &self.entries[..self.len] {
-            if pr == r {
-                return Some(vreg);
-            }
+        Self {
+            vf_map: [None; 32],
+            vf_entries: [(0, VReg::V16, VfPinKind::RoFmac, false, false); 16],
+            vf_len: 0,
+            vi_map: [None; 16],
+            vi_entries: [(0, Reg::X7, false, false); 9],
+            vi_len: 0,
         }
-        None
+    }
+
+    #[inline]
+    fn vf_entries(&self) -> &[(u8, VReg, VfPinKind, bool, bool)] {
+        &self.vf_entries[..self.vf_len]
+    }
+
+    #[inline]
+    fn vi_entries(&self) -> &[(u8, Reg, bool, bool)] {
+        &self.vi_entries[..self.vi_len]
+    }
+
+    #[inline]
+    fn get_vf(&self, reg: u8) -> Option<(VReg, VfPinKind)> {
+        self.vf_map[(reg & 0x1F) as usize]
+    }
+
+    #[inline]
+    fn get_vi(&self, reg: u8) -> Option<Reg> {
+        self.vi_map[(reg & 0x0F) as usize]
+    }
+}
+
+/// Flushes all dirty write-back VF (`V16..V31`) and VI (`X7..X15`) registers
+/// back to `Vu::vf` / `Vu::vi`. Clobbers zero GPRs, zero NEON regs, and zero flags.
+fn emit_flush_alloc(a: &mut Asm, alloc: &VuRegAlloc, vf_mask: u32, vi_mask: u16) {
+    for &(r, vreg, kind, written, _) in alloc.vf_entries() {
+        if kind == VfPinKind::Rw && written && ((vf_mask >> r) & 1) != 0 {
+            a.str_q_imm(vreg, REG_VF, vf_off(r));
+        }
+    }
+    for &(r, hreg, written, _) in alloc.vi_entries() {
+        if written && ((vi_mask >> r) & 1) != 0 {
+            a.strh_imm(hreg, REG_VI, vi_off(r));
+        }
+    }
+}
+
+#[inline]
+fn emit_mask_qw_addr(a: &mut Asm, dst: Reg, src: Reg, data_qw_mask: u32) {
+    if data_qw_mask == 0x03FF {
+        a.and_low_bits32(dst, src, 10);
+    } else if data_qw_mask == 0x00FF {
+        a.and_low_bits32(dst, src, 8);
+    } else {
+        a.mov_imm32(Reg::X1, data_qw_mask);
+        a.and_reg32(dst, src, Reg::X1);
+    }
+}
+
+/// Returns a register holding zero-extended 16-bit `vi[reg]` (either its pinned
+/// `X7..X15` directly, or loaded into `scratch`).
+#[inline]
+fn emit_read_vi(a: &mut Asm, scratch: Reg, reg: u8, alloc: &VuRegAlloc) -> Reg {
+    let r = reg & 0x0F;
+    if r == 0 {
+        a.mov_imm32(scratch, 0);
+        scratch
+    } else if let Some(hw) = alloc.get_vi(r) {
+        hw
+    } else {
+        a.ldrh_imm(scratch, REG_VI, vi_off(r));
+        scratch
+    }
+}
+
+/// Loads sign-extended 16-bit `vi[reg]` into 32-bit `dst`.
+#[inline]
+fn emit_read_vi_signed(a: &mut Asm, dst: Reg, reg: u8, alloc: &VuRegAlloc) {
+    let r = reg & 0x0F;
+    if r == 0 {
+        a.mov_imm32(dst, 0);
+    } else if let Some(hw) = alloc.get_vi(r) {
+        a.sxth32(dst, hw);
+    } else {
+        a.ldrsh32_imm(dst, REG_VI, vi_off(r));
+    }
+}
+
+/// Writes `src` into `vi[reg]` (keeping pinned `X7..X15` zero-extended to 16 bits).
+#[inline]
+fn emit_write_vi(a: &mut Asm, reg: u8, src: Reg, already_u16: bool, alloc: &VuRegAlloc) {
+    let r = reg & 0x0F;
+    if r == 0 {
+        return;
+    }
+    if let Some(hw) = alloc.get_vi(r) {
+        if already_u16 {
+            if hw != src {
+                a.mov_reg32(hw, src);
+            }
+        } else {
+            a.uxth32(hw, src);
+        }
+    } else {
+        a.strh_imm(src, REG_VI, vi_off(r));
+    }
+}
+
+/// Writes `src` into `vf[reg]` with `dest` lane mask (directly into pinned `V16..V31`
+/// when write-back allocated, or into `[REG_VF + off]`).
+#[inline]
+fn emit_store_vf(a: &mut Asm, reg: u8, dest: FieldMask, src: VReg, alloc: &VuRegAlloc) {
+    let r = reg & 0x1F;
+    if r == 0 {
+        return;
+    }
+    if let Some((vreg, VfPinKind::Rw)) = alloc.get_vf(r) {
+        let m = dest.0 & 0x0F;
+        if m == 0x0F {
+            if vreg != src {
+                a.v_mov(vreg, src);
+            }
+        } else if m != 0 {
+            a.ldr_q_imm(VReg::V2, REG_CTX, OFF_LANE_MASKS + u32::from(m) * 16);
+            a.v_bit(vreg, src, VReg::V2);
+        }
+    } else {
+        emit_masked_store_vec(a, REG_VF, vf_off(r), dest, src);
     }
 }
 
@@ -3191,49 +3367,84 @@ const fn static_branch_target(br: LowerOp, br_pc: u16, code_mask: u16) -> Option
     Some(pc_after.wrapping_add(offset.wrapping_mul(8) as u16) & code_mask)
 }
 
-fn select_pinned_fmac_vfs(
+fn select_reg_alloc(
     pairs: &[(u16, UpperCtrl, UpperOp, LowerOp)],
     is_self_loop: bool,
-) -> PinnedVfs {
-    // Blocks invoking `jit_efu_helper` clobber caller-saved V16..V31.
-    if pairs.iter().any(|p| matches!(p.3, LowerOp::Efu { .. })) {
-        return PinnedVfs::empty();
+    is_vu1: bool,
+) -> VuRegAlloc {
+    // Blocks invoking `jit_efu_helper` clobber caller-saved X7..X15 and V16..V31.
+    if is_vu1 && pairs.iter().any(|p| matches!(p.3, LowerOp::Efu { .. })) {
+        return VuRegAlloc::empty();
     }
-    let mut fmac_reads = [0u16; 32];
-    let mut ineligible = [false; 32];
-    ineligible[0] = true;
+    let mut vf_uses = [0u16; 32];
+    let mut vf_written = [false; 32];
+    let mut vf_non_fmac_read = [false; 32];
+    let mut vf_def_full = [false; 32];
+    let mut vf_live_in = [false; 32];
+
+    let mut vi_uses = [0u16; 16];
+    let mut vi_written = [false; 16];
+    let mut vi_def = [false; 16];
+    let mut vi_live_in = [false; 16];
+
+    let rd_vf = |r: u8,
+                 non_fmac: bool,
+                 uses: &mut [u16; 32],
+                 nfr: &mut [bool; 32],
+                 def: &[bool; 32],
+                 live: &mut [bool; 32]| {
+        let r = (r & 0x1F) as usize;
+        if r == 0 {
+            return;
+        }
+        uses[r] = uses[r].saturating_add(1);
+        if non_fmac {
+            nfr[r] = true;
+        }
+        if !def[r] {
+            live[r] = true;
+        }
+    };
+    let wr_vf = |r: u8,
+                 dest: FieldMask,
+                 uses: &mut [u16; 32],
+                 written: &mut [bool; 32],
+                 def: &mut [bool; 32],
+                 live: &mut [bool; 32]| {
+        let r = (r & 0x1F) as usize;
+        if r == 0 || dest.0 == 0 {
+            return;
+        }
+        uses[r] = uses[r].saturating_add(1);
+        written[r] = true;
+        if dest.0 == 0x0F {
+            def[r] = true;
+        } else if !def[r] {
+            live[r] = true;
+        }
+    };
+    let rd_vi = |r: u8, uses: &mut [u16; 16], def: &[bool; 16], live: &mut [bool; 16]| {
+        let r = (r & 0x0F) as usize;
+        if r == 0 {
+            return;
+        }
+        uses[r] = uses[r].saturating_add(1);
+        if !def[r] {
+            live[r] = true;
+        }
+    };
+    let wr_vi = |r: u8, uses: &mut [u16; 16], written: &mut [bool; 16], def: &mut [bool; 16]| {
+        let r = (r & 0x0F) as usize;
+        if r == 0 {
+            return;
+        }
+        uses[r] = uses[r].saturating_add(1);
+        written[r] = true;
+        def[r] = true;
+    };
 
     for &(_, _, upper, lower) in pairs {
-        if let Some(w) = upper_dest_vf(upper) {
-            ineligible[(w & 0x1F) as usize] = true;
-        }
-        match lower {
-            LowerOp::Lq { ft, .. }
-            | LowerOp::Lqi { ft, .. }
-            | LowerOp::Lqd { ft, .. }
-            | LowerOp::Mfir { ft, .. }
-            | LowerOp::Mfp { ft, .. } => {
-                ineligible[(ft & 0x1F) as usize] = true;
-            }
-            LowerOp::Move { ft, fs, .. } | LowerOp::Mr32 { ft, fs, .. } => {
-                ineligible[(ft & 0x1F) as usize] = true;
-                ineligible[(fs & 0x1F) as usize] = true;
-            }
-            LowerOp::Sq { fs, .. }
-            | LowerOp::Sqi { fs, .. }
-            | LowerOp::Sqd { fs, .. }
-            | LowerOp::Mtir { fs, .. } => {
-                ineligible[(fs & 0x1F) as usize] = true;
-            }
-            LowerOp::Div { fs, ft, .. } | LowerOp::Rsqrt { fs, ft, .. } => {
-                ineligible[(fs & 0x1F) as usize] = true;
-                ineligible[(ft & 0x1F) as usize] = true;
-            }
-            LowerOp::Sqrt { ft, .. } => {
-                ineligible[(ft & 0x1F) as usize] = true;
-            }
-            _ => {}
-        }
+        // Upper reads (before upper write)
         match upper {
             UpperOp::Add { fs, ft, .. }
             | UpperOp::AddBc { fs, ft, .. }
@@ -3257,8 +3468,8 @@ fn select_pinned_fmac_vfs(
             | UpperOp::MsubaBc { fs, ft, .. }
             | UpperOp::Opmula { fs, ft }
             | UpperOp::Opmsub { fs, ft, .. } => {
-                fmac_reads[(fs & 0x1F) as usize] += 1;
-                fmac_reads[(ft & 0x1F) as usize] += 1;
+                rd_vf(fs, false, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
+                rd_vf(ft, false, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
             }
             UpperOp::AddI { fs, .. }
             | UpperOp::AddQ { fs, .. }
@@ -3280,24 +3491,167 @@ fn select_pinned_fmac_vfs(
             | UpperOp::MsubQ { fs, .. }
             | UpperOp::MsubaI { fs, .. }
             | UpperOp::MsubaQ { fs, .. } => {
-                fmac_reads[(fs & 0x1F) as usize] += 1;
+                rd_vf(fs, false, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
             }
             UpperOp::Max { fs, ft, .. }
             | UpperOp::MaxBc { fs, ft, .. }
             | UpperOp::Mini { fs, ft, .. }
             | UpperOp::MiniBc { fs, ft, .. }
             | UpperOp::Clip { fs, ft } => {
-                ineligible[(fs & 0x1F) as usize] = true;
-                ineligible[(ft & 0x1F) as usize] = true;
+                rd_vf(fs, true, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
+                rd_vf(ft, true, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
             }
             UpperOp::MaxI { fs, .. }
             | UpperOp::MiniI { fs, .. }
             | UpperOp::Abs { fs, .. }
             | UpperOp::Itof { fs, .. }
             | UpperOp::Ftoi { fs, .. } => {
-                ineligible[(fs & 0x1F) as usize] = true;
+                rd_vf(fs, true, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
             }
             UpperOp::Nop => {}
+        }
+
+        // Lower reads of VF happen conceptually simultaneously with upper (seeing pre-upper value).
+        match lower {
+            LowerOp::Move { fs, .. }
+            | LowerOp::Mr32 { fs, .. }
+            | LowerOp::Sq { fs, .. }
+            | LowerOp::Sqi { fs, .. }
+            | LowerOp::Sqd { fs, .. }
+            | LowerOp::Mtir { fs, .. } => {
+                rd_vf(fs, true, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
+            }
+            LowerOp::Div { fs, ft, .. } | LowerOp::Rsqrt { fs, ft, .. } => {
+                rd_vf(fs, true, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
+                rd_vf(ft, true, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
+            }
+            LowerOp::Sqrt { ft, .. } => {
+                rd_vf(ft, true, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
+            }
+            _ => {}
+        }
+
+        // Upper VF write
+        match upper {
+            UpperOp::Add { dest, fd, .. }
+            | UpperOp::AddBc { dest, fd, .. }
+            | UpperOp::AddI { dest, fd, .. }
+            | UpperOp::AddQ { dest, fd, .. }
+            | UpperOp::Sub { dest, fd, .. }
+            | UpperOp::SubBc { dest, fd, .. }
+            | UpperOp::SubI { dest, fd, .. }
+            | UpperOp::SubQ { dest, fd, .. }
+            | UpperOp::Mul { dest, fd, .. }
+            | UpperOp::MulBc { dest, fd, .. }
+            | UpperOp::MulI { dest, fd, .. }
+            | UpperOp::MulQ { dest, fd, .. }
+            | UpperOp::Madd { dest, fd, .. }
+            | UpperOp::MaddBc { dest, fd, .. }
+            | UpperOp::MaddI { dest, fd, .. }
+            | UpperOp::MaddQ { dest, fd, .. }
+            | UpperOp::Msub { dest, fd, .. }
+            | UpperOp::MsubBc { dest, fd, .. }
+            | UpperOp::MsubI { dest, fd, .. }
+            | UpperOp::MsubQ { dest, fd, .. }
+            | UpperOp::Max { dest, fd, .. }
+            | UpperOp::MaxBc { dest, fd, .. }
+            | UpperOp::MaxI { dest, fd, .. }
+            | UpperOp::Mini { dest, fd, .. }
+            | UpperOp::MiniBc { dest, fd, .. }
+            | UpperOp::MiniI { dest, fd, .. } => {
+                wr_vf(fd, dest, &mut vf_uses, &mut vf_written, &mut vf_def_full, &mut vf_live_in);
+            }
+            UpperOp::Opmsub { fd, .. } => {
+                wr_vf(
+                    fd,
+                    FieldMask::XYZ,
+                    &mut vf_uses,
+                    &mut vf_written,
+                    &mut vf_def_full,
+                    &mut vf_live_in,
+                );
+            }
+            UpperOp::Abs { dest, ft, .. }
+            | UpperOp::Itof { dest, ft, .. }
+            | UpperOp::Ftoi { dest, ft, .. } => {
+                wr_vf(ft, dest, &mut vf_uses, &mut vf_written, &mut vf_def_full, &mut vf_live_in);
+            }
+            _ => {}
+        }
+
+        // Lower VF writes & VI reads/writes
+        match lower {
+            LowerOp::Lq { dest, ft, is, .. } => {
+                rd_vi(is, &mut vi_uses, &vi_def, &mut vi_live_in);
+                wr_vf(ft, dest, &mut vf_uses, &mut vf_written, &mut vf_def_full, &mut vf_live_in);
+            }
+            LowerOp::Lqi { dest, ft, is } | LowerOp::Lqd { dest, ft, is } => {
+                rd_vi(is, &mut vi_uses, &vi_def, &mut vi_live_in);
+                wr_vi(is, &mut vi_uses, &mut vi_written, &mut vi_def);
+                wr_vf(ft, dest, &mut vf_uses, &mut vf_written, &mut vf_def_full, &mut vf_live_in);
+            }
+            LowerOp::Sq { it, .. } => {
+                rd_vi(it, &mut vi_uses, &vi_def, &mut vi_live_in);
+            }
+            LowerOp::Sqi { it, .. } | LowerOp::Sqd { it, .. } => {
+                rd_vi(it, &mut vi_uses, &vi_def, &mut vi_live_in);
+                wr_vi(it, &mut vi_uses, &mut vi_written, &mut vi_def);
+            }
+            LowerOp::Move { dest, ft, .. }
+            | LowerOp::Mr32 { dest, ft, .. }
+            | LowerOp::Mfp { dest, ft } => {
+                wr_vf(ft, dest, &mut vf_uses, &mut vf_written, &mut vf_def_full, &mut vf_live_in);
+            }
+            LowerOp::Mfir { dest, ft, is } => {
+                rd_vi(is, &mut vi_uses, &vi_def, &mut vi_live_in);
+                wr_vf(ft, dest, &mut vf_uses, &mut vf_written, &mut vf_def_full, &mut vf_live_in);
+            }
+            LowerOp::Mtir { it, .. }
+            | LowerOp::Fcget { it }
+            | LowerOp::Xtop { it }
+            | LowerOp::Xitop { it }
+            | LowerOp::BranchAndLink { it, .. } => {
+                wr_vi(it, &mut vi_uses, &mut vi_written, &mut vi_def);
+            }
+            LowerOp::Fcand { .. } | LowerOp::Fcor { .. } | LowerOp::Fceq { .. } => {
+                wr_vi(1, &mut vi_uses, &mut vi_written, &mut vi_def);
+            }
+            LowerOp::Iadd { id, is, it }
+            | LowerOp::Isub { id, is, it }
+            | LowerOp::Iand { id, is, it }
+            | LowerOp::Ior { id, is, it } => {
+                rd_vi(is, &mut vi_uses, &vi_def, &mut vi_live_in);
+                rd_vi(it, &mut vi_uses, &vi_def, &mut vi_live_in);
+                wr_vi(id, &mut vi_uses, &mut vi_written, &mut vi_def);
+            }
+            LowerOp::Iaddi { it, is, .. }
+            | LowerOp::Iaddiu { it, is, .. }
+            | LowerOp::Isubiu { it, is, .. }
+            | LowerOp::Ilw { it, is, .. }
+            | LowerOp::Ilwr { it, is, .. }
+            | LowerOp::Fmand { it, is }
+            | LowerOp::Fmeq { it, is }
+            | LowerOp::Fmor { it, is }
+            | LowerOp::Jalr { it, is } => {
+                rd_vi(is, &mut vi_uses, &vi_def, &mut vi_live_in);
+                wr_vi(it, &mut vi_uses, &mut vi_written, &mut vi_def);
+            }
+            LowerOp::Isw { it, is, .. }
+            | LowerOp::Iswr { it, is, .. }
+            | LowerOp::Ibeq { is, it, .. }
+            | LowerOp::Ibne { is, it, .. } => {
+                rd_vi(is, &mut vi_uses, &vi_def, &mut vi_live_in);
+                rd_vi(it, &mut vi_uses, &vi_def, &mut vi_live_in);
+            }
+            LowerOp::Ibltz { is, .. }
+            | LowerOp::Ibgtz { is, .. }
+            | LowerOp::Iblez { is, .. }
+            | LowerOp::Ibgez { is, .. }
+            | LowerOp::Jr { is }
+            | LowerOp::XgKick { is } => {
+                rd_vi(is, &mut vi_uses, &vi_def, &mut vi_live_in);
+            }
+            _ => {}
         }
     }
 
@@ -3320,24 +3674,61 @@ fn select_pinned_fmac_vfs(
         VReg::V30,
         VReg::V31,
     ];
-    let mut out = PinnedVfs::empty();
-    let mut picked = [false; 32];
+    const VI_REGS: [Reg; 9] = [
+        Reg::X7,
+        Reg::X8,
+        Reg::X9,
+        Reg::X10,
+        Reg::X11,
+        Reg::X12,
+        Reg::X13,
+        Reg::X14,
+        Reg::X15,
+    ];
+    let mut out = VuRegAlloc::empty();
+
+    let mut picked_vf = [false; 32];
     for vreg in VREGS {
         let mut best_reg = 0usize;
         let mut best_cnt = 0u16;
         for r in 1..32usize {
-            if !ineligible[r] && !picked[r] && fmac_reads[r] >= min_uses && fmac_reads[r] > best_cnt
-            {
+            if !picked_vf[r] && vf_uses[r] >= min_uses && vf_uses[r] > best_cnt {
                 best_reg = r;
-                best_cnt = fmac_reads[r];
+                best_cnt = vf_uses[r];
             }
         }
         if best_reg == 0 {
             break;
         }
-        picked[best_reg] = true;
-        out.entries[out.len] = (best_reg as u8, vreg);
-        out.len += 1;
+        picked_vf[best_reg] = true;
+        let kind = if !vf_written[best_reg] && !vf_non_fmac_read[best_reg] {
+            VfPinKind::RoFmac
+        } else {
+            VfPinKind::Rw
+        };
+        out.vf_map[best_reg] = Some((vreg, kind));
+        out.vf_entries[out.vf_len] =
+            (best_reg as u8, vreg, kind, vf_written[best_reg], vf_live_in[best_reg]);
+        out.vf_len += 1;
+    }
+
+    let mut picked_vi = [false; 16];
+    for hreg in VI_REGS {
+        let mut best_reg = 0usize;
+        let mut best_cnt = 0u16;
+        for r in 1..16usize {
+            if !picked_vi[r] && vi_uses[r] >= min_uses && vi_uses[r] > best_cnt {
+                best_reg = r;
+                best_cnt = vi_uses[r];
+            }
+        }
+        if best_reg == 0 {
+            break;
+        }
+        picked_vi[best_reg] = true;
+        out.vi_map[best_reg] = Some(hreg);
+        out.vi_entries[out.vi_len] = (best_reg as u8, hreg, vi_written[best_reg], vi_live_in[best_reg]);
+        out.vi_len += 1;
     }
     out
 }
@@ -3387,11 +3778,13 @@ fn emit_pair(
     is_vu1: bool,
     mac_mode: MacTrackMode,
     commit_status: bool,
-    pinned: &PinnedVfs,
+    alloc: &VuRegAlloc,
     san: &mut SanTrack,
     vfc: &mut VuVfCache,
-    stall_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
-    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>, bool)>,
+    dirty_vf: &mut u32,
+    dirty_vi: &mut u16,
+    stall_limit_exits: &mut Vec<StallLimitExit>,
+    fdiv_near_limit_exits: &mut Vec<FdivNearLimitExit>,
 ) {
     if matches!(
         lower,
@@ -3405,6 +3798,8 @@ fn emit_pair(
             step_checked,
             delay_fallthrough,
             matches!(lower, LowerOp::WaitQ),
+            *dirty_vf,
+            *dirty_vi,
             stall_limit_exits,
             fdiv_near_limit_exits,
         );
@@ -3417,6 +3812,8 @@ fn emit_pair(
             step_checked,
             delay_fallthrough,
             matches!(lower, LowerOp::Efu { .. }),
+            *dirty_vf,
+            *dirty_vi,
             stall_limit_exits,
             fdiv_near_limit_exits,
         );
@@ -3424,22 +3821,49 @@ fn emit_pair(
     let saved_vf = upper_dest_vf(upper).filter(|&u_fd| lower_reads_vf(lower, u_fd));
     let saved_vf_san = saved_vf.map_or(0, |r| san.vf[(r & 0x1F) as usize]);
     if let Some(u_fd) = saved_vf {
-        a.ldr_q_imm(VReg::V5, REG_VF, vf_off(u_fd));
-        a.str_q_imm(VReg::V5, REG_CTX, OFF_SNAP_VF);
+        if let Some((vreg, _)) = alloc.get_vf(u_fd) {
+            a.str_q_imm(vreg, REG_CTX, OFF_SNAP_VF);
+        } else {
+            a.ldr_q_imm(VReg::V5, REG_VF, vf_off(u_fd));
+            a.str_q_imm(VReg::V5, REG_CTX, OFF_SNAP_VF);
+        }
     }
-    emit_upper(a, upper, cycle_idx, mac_mode, pinned, san, vfc);
-    emit_lower(a, lower, cycle_idx, saved_vf, data_qw_mask, is_vu1, commit_status);
+    emit_upper(a, upper, cycle_idx, mac_mode, alloc, san, vfc);
+    if let Some(u_fd) = upper_dest_vf(upper) {
+        *dirty_vf |= 1u32 << u_fd;
+    }
+    emit_lower(a, lower, cycle_idx, saved_vf, data_qw_mask, is_vu1, commit_status, alloc);
     match lower {
         LowerOp::Loi(imm) => {
             san.i_ok = (imm & 0x7F80_0000) != 0x7F80_0000;
         }
         LowerOp::Lq { dest, ft, .. }
-        | LowerOp::Lqi { dest, ft, .. }
-        | LowerOp::Lqd { dest, ft, .. }
         | LowerOp::Mfir { dest, ft, .. }
         | LowerOp::Mfp { dest, ft } => {
             san.mark_vf(ft, dest.0, false);
             vfc.invalidate(ft);
+            let r = ft & 0x1F;
+            if r != 0 {
+                *dirty_vf |= 1u32 << r;
+            }
+        }
+        LowerOp::Lqi { dest, ft, is } | LowerOp::Lqd { dest, ft, is } => {
+            san.mark_vf(ft, dest.0, false);
+            vfc.invalidate(ft);
+            let r = ft & 0x1F;
+            if r != 0 {
+                *dirty_vf |= 1u32 << r;
+            }
+            let ir = is & 0x0F;
+            if ir != 0 {
+                *dirty_vi |= 1u16 << ir;
+            }
+        }
+        LowerOp::Sqi { it, .. } | LowerOp::Sqd { it, .. } => {
+            let ir = it & 0x0F;
+            if ir != 0 {
+                *dirty_vi |= 1u16 << ir;
+            }
         }
         LowerOp::Efu { .. } => {
             vfc.clear_all();
@@ -3453,6 +3877,10 @@ fn emit_pair(
             let ok = (src_mask & dest.0) == dest.0;
             san.mark_vf(ft, dest.0, ok);
             vfc.invalidate(ft);
+            let r = ft & 0x1F;
+            if r != 0 {
+                *dirty_vf |= 1u32 << r;
+            }
         }
         LowerOp::Mr32 { dest, ft, fs } => {
             let src_mask = if saved_vf == Some(fs & 0x1F) {
@@ -3462,24 +3890,70 @@ fn emit_pair(
             };
             san.mark_vf(ft, dest.0, src_mask == 0x0F);
             vfc.invalidate(ft);
+            let r = ft & 0x1F;
+            if r != 0 {
+                *dirty_vf |= 1u32 << r;
+            }
+        }
+        LowerOp::Iadd { id, .. }
+        | LowerOp::Isub { id, .. }
+        | LowerOp::Iand { id, .. }
+        | LowerOp::Ior { id, .. } => {
+            let ir = id & 0x0F;
+            if ir != 0 {
+                *dirty_vi |= 1u16 << ir;
+            }
+        }
+        LowerOp::Iaddi { it, .. }
+        | LowerOp::Iaddiu { it, .. }
+        | LowerOp::Isubiu { it, .. }
+        | LowerOp::Mtir { it, .. }
+        | LowerOp::Ilw { it, .. }
+        | LowerOp::Ilwr { it, .. }
+        | LowerOp::Fcget { it }
+        | LowerOp::Fmand { it, .. }
+        | LowerOp::Fmeq { it, .. }
+        | LowerOp::Fmor { it, .. }
+        | LowerOp::Xitop { it }
+        | LowerOp::Xtop { it } => {
+            let ir = it & 0x0F;
+            if ir != 0 {
+                *dirty_vi |= 1u16 << ir;
+            }
+        }
+        LowerOp::Fcand { .. } | LowerOp::Fcor { .. } | LowerOp::Fceq { .. } => {
+            *dirty_vi |= 1u16 << 1;
         }
         _ => {}
     }
 }
 
-fn emit_load_vf(a: &mut Asm, dst: VReg, reg: u8, saved_vf: Option<u8>) {
+fn emit_load_vf(a: &mut Asm, dst: VReg, reg: u8, saved_vf: Option<u8>, alloc: &VuRegAlloc) {
     let r = reg & 0x1F;
     if saved_vf == Some(r) {
         a.ldr_q_imm(dst, REG_CTX, OFF_SNAP_VF);
+    } else if let Some((vreg, _)) = alloc.get_vf(r) {
+        if dst != vreg {
+            a.v_mov(dst, vreg);
+        }
     } else {
         a.ldr_q_imm(dst, REG_VF, vf_off(r));
     }
 }
 
-fn emit_load_vf_lane_u32(a: &mut Asm, dst: Reg, reg: u8, lane: usize, saved_vf: Option<u8>) {
+fn emit_load_vf_lane_u32(
+    a: &mut Asm,
+    dst: Reg,
+    reg: u8,
+    lane: usize,
+    saved_vf: Option<u8>,
+    alloc: &VuRegAlloc,
+) {
     let r = reg & 0x1F;
     if saved_vf == Some(r) {
         a.ldr32_imm(dst, REG_CTX, OFF_SNAP_VF + (lane as u32) * 4);
+    } else if let Some((vreg, _)) = alloc.get_vf(r) {
+        a.v_umov_w(dst, vreg, lane as u8);
     } else {
         a.ldr32_imm(dst, REG_VF, vf_off(r) + (lane as u32) * 4);
     }
@@ -3553,7 +4027,7 @@ fn emit_upper(
     op: UpperOp,
     cycle_idx: u16,
     mac_mode: MacTrackMode,
-    pinned: &PinnedVfs,
+    alloc: &VuRegAlloc,
     san: &mut SanTrack,
     vfc: &mut VuVfCache,
 ) {
@@ -3567,9 +4041,9 @@ fn emit_upper(
     let load_fmac_lhs =
         |a: &mut Asm, fs: u8, san: &SanTrack, vfc: &VuVfCache, dest: FieldMask| -> bool {
             let r = fs & 0x1F;
-            if let Some(vreg) = pinned.get(r) {
+            if let Some((vreg, kind)) = alloc.get_vf(r) {
                 a.v_mov(VReg::V0, vreg);
-                true
+                kind == VfPinKind::RoFmac || san.vf_lanes_ok(r, dest.0)
             } else if r != 0 && vfc.exact_reg == r {
                 a.v_mov(VReg::V0, V_EXACT);
                 true
@@ -3592,9 +4066,9 @@ fn emit_upper(
         match rhs {
             Rhs::Vec(ft) => {
                 let r = ft & 0x1F;
-                if let Some(vreg) = pinned.get(r) {
+                if let Some((vreg, kind)) = alloc.get_vf(r) {
                     a.v_mov(VReg::V1, vreg);
-                    true
+                    kind == VfPinKind::RoFmac || san.vf_lanes_ok(r, dest.0)
                 } else if r != 0 && vfc.exact_reg == r {
                     a.v_mov(VReg::V1, V_EXACT);
                     true
@@ -3609,9 +4083,20 @@ fn emit_upper(
             Rhs::Bc(ft, bc) => {
                 let r = ft & 0x1F;
                 let idx = bc.index() as u8;
-                if let Some(vreg) = pinned.get(r) {
-                    a.v_dup_4s_elem(VReg::V1, vreg, idx);
-                    true
+                if let Some((vreg, kind)) = alloc.get_vf(r) {
+                    if kind == VfPinKind::RoFmac || san.vf_bc_ok(r, bc) {
+                        a.v_dup_4s_elem(VReg::V1, vreg, idx);
+                        true
+                    } else if vfc.san_reg == r {
+                        a.v_dup_4s_elem(VReg::V1, V_SAN, idx);
+                        true
+                    } else {
+                        a.v_mov(V_SAN, vreg);
+                        emit_sanitize_f32_vec(a, V_SAN);
+                        vfc.san_reg = r;
+                        a.v_dup_4s_elem(VReg::V1, V_SAN, idx);
+                        true
+                    }
                 } else if r != 0 && vfc.exact_reg == r {
                     a.v_dup_4s_elem(VReg::V1, V_EXACT, idx);
                     true
@@ -3644,12 +4129,26 @@ fn emit_upper(
         }
     };
 
+    let load_lhs_raw = |a: &mut Asm, fs: u8, vfc: &VuVfCache| {
+        let r = fs & 0x1F;
+        if let Some((vreg, _)) = alloc.get_vf(r) {
+            a.v_mov(VReg::V0, vreg);
+        } else if r != 0 && vfc.exact_reg == r {
+            a.v_mov(VReg::V0, V_EXACT);
+        } else {
+            a.ldr_q_imm(VReg::V0, REG_VF, vf_off(r));
+        }
+    };
+
     let load_rhs_raw =
         |a: &mut Asm, rhs: Rhs, dest: FieldMask, san: &SanTrack, vfc: &VuVfCache| -> bool {
             match rhs {
                 Rhs::Vec(ft) => {
                     let r = ft & 0x1F;
-                    if r != 0 && vfc.exact_reg == r {
+                    if let Some((vreg, kind)) = alloc.get_vf(r) {
+                        a.v_mov(VReg::V1, vreg);
+                        kind == VfPinKind::RoFmac || san.vf_lanes_ok(r, dest.0)
+                    } else if r != 0 && vfc.exact_reg == r {
                         a.v_mov(VReg::V1, V_EXACT);
                         true
                     } else {
@@ -3660,7 +4159,10 @@ fn emit_upper(
                 Rhs::Bc(ft, bc) => {
                     let r = ft & 0x1F;
                     let idx = bc.index() as u8;
-                    if r != 0 && vfc.exact_reg == r {
+                    if let Some((vreg, kind)) = alloc.get_vf(r) {
+                        a.v_dup_4s_elem(VReg::V1, vreg, idx);
+                        kind == VfPinKind::RoFmac || san.vf_bc_ok(r, bc)
+                    } else if r != 0 && vfc.exact_reg == r {
                         a.v_dup_4s_elem(VReg::V1, V_EXACT, idx);
                         true
                     } else {
@@ -3687,15 +4189,28 @@ fn emit_upper(
         if let Some(reg) = fd {
             let r = reg & 0x1F;
             if r != 0 {
-                emit_masked_store_vec(a, REG_VF, vf_off(r), dest, src);
-                if cache_san && (dest.0 & 0x0F) == 0x0F {
-                    a.v_mov(V_EXACT, src);
-                    vfc.exact_reg = r;
-                    if vfc.san_reg == r {
-                        vfc.san_reg = 0;
+                if let Some((vreg, VfPinKind::Rw)) = alloc.get_vf(r) {
+                    let m = dest.0 & 0x0F;
+                    if m == 0x0F {
+                        if vreg != src {
+                            a.v_mov(vreg, src);
+                        }
+                    } else if m != 0 {
+                        a.ldr_q_imm(VReg::V2, REG_CTX, OFF_LANE_MASKS + u32::from(m) * 16);
+                        a.v_bit(vreg, src, VReg::V2);
                     }
-                } else {
                     vfc.invalidate(r);
+                } else {
+                    emit_masked_store_vec(a, REG_VF, vf_off(r), dest, src);
+                    if cache_san && (dest.0 & 0x0F) == 0x0F {
+                        a.v_mov(V_EXACT, src);
+                        vfc.exact_reg = r;
+                        if vfc.san_reg == r {
+                            vfc.san_reg = 0;
+                        }
+                    } else {
+                        vfc.invalidate(r);
+                    }
                 }
             }
         } else {
@@ -4105,83 +4620,55 @@ fn emit_upper(
             emit_fmac_msub(a, FieldMask::XYZ, Some(fd), lhs_ok, rhs_ok, san, vfc);
         }
         UpperOp::Max { dest, fd, fs, ft } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.v_mov(VReg::V0, V_EXACT);
-            } else {
-                a.ldr_q_imm(VReg::V0, REG_VF, vf_off(fs));
-            }
+            load_lhs_raw(a, fs, vfc);
             let rhs_ok = load_rhs_raw(a, Rhs::Vec(ft), dest, san, vfc);
             emit_ps2_minmax(a, false);
             write_vf_or_acc(a, dest, Some(fd), VReg::V0, false, vfc);
             san.mark_vf(fd, dest.0, san.vf_lanes_ok(fs, dest.0) && rhs_ok);
         }
         UpperOp::MaxBc { dest, fd, fs, ft, bc } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.v_mov(VReg::V0, V_EXACT);
-            } else {
-                a.ldr_q_imm(VReg::V0, REG_VF, vf_off(fs));
-            }
+            load_lhs_raw(a, fs, vfc);
             let rhs_ok = load_rhs_raw(a, Rhs::Bc(ft, bc), dest, san, vfc);
             emit_ps2_minmax(a, false);
             write_vf_or_acc(a, dest, Some(fd), VReg::V0, false, vfc);
             san.mark_vf(fd, dest.0, san.vf_lanes_ok(fs, dest.0) && rhs_ok);
         }
         UpperOp::MaxI { dest, fd, fs } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.v_mov(VReg::V0, V_EXACT);
-            } else {
-                a.ldr_q_imm(VReg::V0, REG_VF, vf_off(fs));
-            }
+            load_lhs_raw(a, fs, vfc);
             let rhs_ok = load_rhs_raw(a, Rhs::ImmI, dest, san, vfc);
             emit_ps2_minmax(a, false);
             write_vf_or_acc(a, dest, Some(fd), VReg::V0, false, vfc);
             san.mark_vf(fd, dest.0, san.vf_lanes_ok(fs, dest.0) && rhs_ok);
         }
         UpperOp::Mini { dest, fd, fs, ft } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.v_mov(VReg::V0, V_EXACT);
-            } else {
-                a.ldr_q_imm(VReg::V0, REG_VF, vf_off(fs));
-            }
+            load_lhs_raw(a, fs, vfc);
             let rhs_ok = load_rhs_raw(a, Rhs::Vec(ft), dest, san, vfc);
             emit_ps2_minmax(a, true);
             write_vf_or_acc(a, dest, Some(fd), VReg::V0, false, vfc);
             san.mark_vf(fd, dest.0, san.vf_lanes_ok(fs, dest.0) && rhs_ok);
         }
         UpperOp::MiniBc { dest, fd, fs, ft, bc } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.v_mov(VReg::V0, V_EXACT);
-            } else {
-                a.ldr_q_imm(VReg::V0, REG_VF, vf_off(fs));
-            }
+            load_lhs_raw(a, fs, vfc);
             let rhs_ok = load_rhs_raw(a, Rhs::Bc(ft, bc), dest, san, vfc);
             emit_ps2_minmax(a, true);
             write_vf_or_acc(a, dest, Some(fd), VReg::V0, false, vfc);
             san.mark_vf(fd, dest.0, san.vf_lanes_ok(fs, dest.0) && rhs_ok);
         }
         UpperOp::MiniI { dest, fd, fs } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.v_mov(VReg::V0, V_EXACT);
-            } else {
-                a.ldr_q_imm(VReg::V0, REG_VF, vf_off(fs));
-            }
+            load_lhs_raw(a, fs, vfc);
             let rhs_ok = load_rhs_raw(a, Rhs::ImmI, dest, san, vfc);
             emit_ps2_minmax(a, true);
             write_vf_or_acc(a, dest, Some(fd), VReg::V0, false, vfc);
             san.mark_vf(fd, dest.0, san.vf_lanes_ok(fs, dest.0) && rhs_ok);
         }
         UpperOp::Abs { dest, ft, fs } => {
-            if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
-                a.v_mov(VReg::V0, V_EXACT);
-            } else {
-                a.ldr_q_imm(VReg::V0, REG_VF, vf_off(fs));
-            }
+            load_lhs_raw(a, fs, vfc);
             a.v_and(VReg::V0, VReg::V0, V_ABS_MASK);
             write_vf_or_acc(a, dest, Some(ft), VReg::V0, false, vfc);
             san.mark_vf(ft, dest.0, san.vf_lanes_ok(fs, dest.0));
         }
         UpperOp::Itof { dest, ft, fs, frac_bits } => {
-            a.ldr_q_imm(VReg::V0, REG_VF, vf_off(fs));
+            load_lhs_raw(a, fs, vfc);
             a.v_scvtf_4s(VReg::V0, VReg::V0);
             match frac_bits {
                 4 => {
@@ -4202,12 +4689,16 @@ fn emit_upper(
             san.mark_vf(ft, dest.0, true);
         }
         UpperOp::Ftoi { dest, ft, fs, frac_bits } => {
-            let src_ok = if (fs & 0x1F) != 0 && vfc.exact_reg == (fs & 0x1F) {
+            let r = fs & 0x1F;
+            let src_ok = if let Some((vreg, kind)) = alloc.get_vf(r) {
+                a.v_mov(VReg::V0, vreg);
+                kind == VfPinKind::RoFmac || san.vf_lanes_ok(r, dest.0)
+            } else if r != 0 && vfc.exact_reg == r {
                 a.v_mov(VReg::V0, V_EXACT);
                 true
             } else {
-                a.ldr_q_imm(VReg::V0, REG_VF, vf_off(fs));
-                san.vf_lanes_ok(fs, dest.0)
+                a.ldr_q_imm(VReg::V0, REG_VF, vf_off(r));
+                san.vf_lanes_ok(r, dest.0)
             };
             // On ARMv8-A, `FCVTZS` returns 0 for IEEE NaN (`exp == 0xFF`) instead of
             // saturating like PS2 finite max floats. Sanitizing `exp == 0xFF` to
@@ -4239,7 +4730,11 @@ fn emit_upper(
             // Load |w| into W2, flushing denormals (exp == 0) to 0.
             a.mov_imm32(Reg::X4, 0x7FFF_FFFF);
             a.mov_imm32(Reg::X5, 0x7F80_0000);
-            a.ldr32_imm(Reg::X2, REG_VF, vf_off(ft) + 12);
+            if let Some((vreg, _)) = alloc.get_vf(ft) {
+                a.v_umov_w(Reg::X2, vreg, 3);
+            } else {
+                a.ldr32_imm(Reg::X2, REG_VF, vf_off(ft) + 12);
+            }
             a.and_reg32(Reg::X2, Reg::X2, Reg::X4);
             let lbl_w_ok = a.new_label();
             a.tst_reg32(Reg::X2, Reg::X5);
@@ -4247,11 +4742,16 @@ fn emit_upper(
             a.mov_imm32(Reg::X2, 0);
             a.bind(lbl_w_ok);
 
+            let fs_pin = alloc.get_vf(fs).map(|(v, _)| v);
             a.mov_imm32(Reg::X3, 0);
             for lane in 0..3u32 {
                 let lbl_next = a.new_label();
                 let lbl_neg = a.new_label();
-                a.ldr32_imm(Reg::X0, REG_VF, vf_off(fs) + lane * 4);
+                if let Some(vreg) = fs_pin {
+                    a.v_umov_w(Reg::X0, vreg, lane as u8);
+                } else {
+                    a.ldr32_imm(Reg::X0, REG_VF, vf_off(fs) + lane * 4);
+                }
                 a.and_reg32(Reg::X1, Reg::X0, Reg::X4);
                 a.tst_reg32(Reg::X1, Reg::X5);
                 a.b_cond(Cond::Eq, lbl_next);
@@ -4294,6 +4794,7 @@ fn emit_upper(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_lower(
     a: &mut Asm,
     op: LowerOp,
@@ -4302,6 +4803,7 @@ fn emit_lower(
     data_qw_mask: u32,
     is_vu1: bool,
     commit_status: bool,
+    alloc: &VuRegAlloc,
 ) {
     match op {
         LowerOp::Nop | LowerOp::WaitQ | LowerOp::WaitP => {}
@@ -4310,8 +4812,8 @@ fn emit_lower(
             a.str32_imm(Reg::X0, REG_CTX, OFF_I_REG);
         }
         LowerOp::Div { fs, fsf, ft, ftf } => {
-            emit_load_vf_lane_u32(a, Reg::X0, fs, fsf.index(), saved_vf);
-            emit_load_vf_lane_u32(a, Reg::X1, ft, ftf.index(), saved_vf);
+            emit_load_vf_lane_u32(a, Reg::X0, fs, fsf.index(), saved_vf, alloc);
+            emit_load_vf_lane_u32(a, Reg::X1, ft, ftf.index(), saved_vf, alloc);
             // Result sign = (num ^ den) & 0x8000_0000 in W2.
             a.eor_reg32(Reg::X2, Reg::X0, Reg::X1);
             a.mov_imm32(Reg::X3, 0x8000_0000);
@@ -4355,7 +4857,7 @@ fn emit_lower(
             a.str64_imm(Reg::X0, REG_CTX, OFF_FDIV_READY_AT);
         }
         LowerOp::Sqrt { ft, ftf } => {
-            emit_load_vf_lane_u32(a, Reg::X1, ft, ftf.index(), saved_vf);
+            emit_load_vf_lane_u32(a, Reg::X1, ft, ftf.index(), saved_vf, alloc);
             a.mov_imm32(Reg::X3, 0x7FFF_FFFF);
             a.and_reg32(Reg::X1, Reg::X1, Reg::X3);
             let lbl_nz = a.new_label();
@@ -4378,8 +4880,8 @@ fn emit_lower(
             a.str64_imm(Reg::X0, REG_CTX, OFF_FDIV_READY_AT);
         }
         LowerOp::Rsqrt { fs, fsf, ft, ftf } => {
-            emit_load_vf_lane_u32(a, Reg::X0, fs, fsf.index(), saved_vf);
-            emit_load_vf_lane_u32(a, Reg::X1, ft, ftf.index(), saved_vf);
+            emit_load_vf_lane_u32(a, Reg::X0, fs, fsf.index(), saved_vf, alloc);
+            emit_load_vf_lane_u32(a, Reg::X1, ft, ftf.index(), saved_vf, alloc);
             a.mov_imm32(Reg::X3, 0x8000_0000);
             a.and_reg32(Reg::X2, Reg::X0, Reg::X3);
             a.mov_imm32(Reg::X3, 0x7FFF_FFFF);
@@ -4424,256 +4926,366 @@ fn emit_lower(
         }
         LowerOp::Iadd { id, is, it } => {
             if (id & 0x0F) != 0 {
-                a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-                a.ldrh_imm(Reg::X1, REG_VI, vi_off(it));
-                a.add_reg32(Reg::X0, Reg::X0, Reg::X1);
-                a.strh_imm(Reg::X0, REG_VI, vi_off(id));
+                let rs = emit_read_vi(a, Reg::X0, is, alloc);
+                let rt = emit_read_vi(a, Reg::X1, it, alloc);
+                a.add_reg32(Reg::X0, rs, rt);
+                emit_write_vi(a, id, Reg::X0, false, alloc);
             }
         }
         LowerOp::Isub { id, is, it } => {
             if (id & 0x0F) != 0 {
-                a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-                a.ldrh_imm(Reg::X1, REG_VI, vi_off(it));
-                a.sub_reg32(Reg::X0, Reg::X0, Reg::X1);
-                a.strh_imm(Reg::X0, REG_VI, vi_off(id));
+                let rs = emit_read_vi(a, Reg::X0, is, alloc);
+                let rt = emit_read_vi(a, Reg::X1, it, alloc);
+                a.sub_reg32(Reg::X0, rs, rt);
+                emit_write_vi(a, id, Reg::X0, false, alloc);
             }
         }
         LowerOp::Iaddi { it, is, imm } => {
             if (it & 0x0F) != 0 {
-                a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
+                let rs = emit_read_vi(a, Reg::X0, is, alloc);
                 if imm > 0 {
-                    a.add_imm32(Reg::X0, Reg::X0, imm as u16);
+                    a.add_imm32(Reg::X0, rs, imm as u16);
+                    emit_write_vi(a, it, Reg::X0, false, alloc);
                 } else if imm < 0 {
-                    a.sub_imm32(Reg::X0, Reg::X0, (-imm) as u16);
+                    a.sub_imm32(Reg::X0, rs, (-imm) as u16);
+                    emit_write_vi(a, it, Reg::X0, false, alloc);
+                } else {
+                    emit_write_vi(a, it, rs, true, alloc);
                 }
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
             }
         }
         LowerOp::Iaddiu { it, is, imm } => {
             if (it & 0x0F) != 0 {
-                a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
                 let v = u32::from(imm & 0x7FFF);
-                if v != 0 {
-                    if v < 4096 {
-                        a.add_imm32(Reg::X0, Reg::X0, v as u16);
+                if (is & 0x0F) == 0 {
+                    if let Some(hw) = alloc.get_vi(it) {
+                        a.mov_imm32(hw, v);
                     } else {
-                        a.mov_imm32(Reg::X1, v);
-                        a.add_reg32(Reg::X0, Reg::X0, Reg::X1);
+                        a.mov_imm32(Reg::X0, v);
+                        a.strh_imm(Reg::X0, REG_VI, vi_off(it));
+                    }
+                } else {
+                    let rs = emit_read_vi(a, Reg::X0, is, alloc);
+                    if v != 0 {
+                        if v < 4096 {
+                            a.add_imm32(Reg::X0, rs, v as u16);
+                        } else {
+                            a.mov_imm32(Reg::X1, v);
+                            a.add_reg32(Reg::X0, rs, Reg::X1);
+                        }
+                        emit_write_vi(a, it, Reg::X0, false, alloc);
+                    } else {
+                        emit_write_vi(a, it, rs, true, alloc);
                     }
                 }
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
             }
         }
         LowerOp::Isubiu { it, is, imm } => {
             if (it & 0x0F) != 0 {
-                a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
+                let rs = emit_read_vi(a, Reg::X0, is, alloc);
                 let v = u32::from(imm & 0x7FFF);
                 if v != 0 {
                     if v < 4096 {
-                        a.sub_imm32(Reg::X0, Reg::X0, v as u16);
+                        a.sub_imm32(Reg::X0, rs, v as u16);
                     } else {
                         a.mov_imm32(Reg::X1, v);
-                        a.sub_reg32(Reg::X0, Reg::X0, Reg::X1);
+                        a.sub_reg32(Reg::X0, rs, Reg::X1);
                     }
+                    emit_write_vi(a, it, Reg::X0, false, alloc);
+                } else {
+                    emit_write_vi(a, it, rs, true, alloc);
                 }
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
             }
         }
         LowerOp::Iand { id, is, it } => {
             if (id & 0x0F) != 0 {
-                a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-                a.ldrh_imm(Reg::X1, REG_VI, vi_off(it));
-                a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
-                a.strh_imm(Reg::X0, REG_VI, vi_off(id));
+                let rs = emit_read_vi(a, Reg::X0, is, alloc);
+                let rt = emit_read_vi(a, Reg::X1, it, alloc);
+                let dst = alloc.get_vi(id).unwrap_or(Reg::X0);
+                a.and_reg32(dst, rs, rt);
+                if alloc.get_vi(id).is_none() {
+                    a.strh_imm(dst, REG_VI, vi_off(id));
+                }
             }
         }
         LowerOp::Ior { id, is, it } => {
             if (id & 0x0F) != 0 {
-                a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-                a.ldrh_imm(Reg::X1, REG_VI, vi_off(it));
-                a.orr_reg32(Reg::X0, Reg::X0, Reg::X1);
-                a.strh_imm(Reg::X0, REG_VI, vi_off(id));
+                let rs = emit_read_vi(a, Reg::X0, is, alloc);
+                let rt = emit_read_vi(a, Reg::X1, it, alloc);
+                let dst = alloc.get_vi(id).unwrap_or(Reg::X0);
+                a.orr_reg32(dst, rs, rt);
+                if alloc.get_vi(id).is_none() {
+                    a.strh_imm(dst, REG_VI, vi_off(id));
+                }
             }
         }
         LowerOp::Move { dest, ft, fs } => {
             if (ft & 0x1F) != 0 {
-                emit_load_vf(a, VReg::V0, fs, saved_vf);
-                emit_masked_store_vec(a, REG_VF, vf_off(ft), dest, VReg::V0);
+                emit_load_vf(a, VReg::V0, fs, saved_vf, alloc);
+                emit_store_vf(a, ft, dest, VReg::V0, alloc);
             }
         }
         LowerOp::Mr32 { dest, ft, fs } => {
             if (ft & 0x1F) != 0 {
-                emit_load_vf(a, VReg::V0, fs, saved_vf);
+                emit_load_vf(a, VReg::V0, fs, saved_vf, alloc);
                 a.v_ext(VReg::V0, VReg::V0, VReg::V0, 4);
-                emit_masked_store_vec(a, REG_VF, vf_off(ft), dest, VReg::V0);
+                emit_store_vf(a, ft, dest, VReg::V0, alloc);
             }
         }
         LowerOp::Lq { dest, ft, is, offset } => {
             if (ft & 0x1F) != 0 {
-                a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-                if offset > 0 {
-                    a.add_imm32(Reg::X0, Reg::X0, offset as u16);
+                let base = emit_read_vi(a, Reg::X0, is, alloc);
+                let addr_src = if offset > 0 {
+                    a.add_imm32(Reg::X0, base, offset as u16);
+                    Reg::X0
                 } else if offset < 0 {
-                    a.sub_imm32(Reg::X0, Reg::X0, (-offset) as u16);
-                }
-                a.mov_imm32(Reg::X1, data_qw_mask);
-                a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+                    a.sub_imm32(Reg::X0, base, (-offset) as u16);
+                    Reg::X0
+                } else {
+                    base
+                };
+                emit_mask_qw_addr(a, Reg::X0, addr_src, data_qw_mask);
                 a.lsl_imm32(Reg::X0, Reg::X0, 4);
-                a.ldr_q_reg(VReg::V0, REG_DATA, Reg::X0);
-                emit_masked_store_vec(a, REG_VF, vf_off(ft), dest, VReg::V0);
+                if dest.0 == 0x0F
+                    && let Some((vreg, VfPinKind::Rw)) = alloc.get_vf(ft)
+                {
+                    a.ldr_q_reg(vreg, REG_DATA, Reg::X0);
+                } else {
+                    a.ldr_q_reg(VReg::V0, REG_DATA, Reg::X0);
+                    emit_store_vf(a, ft, dest, VReg::V0, alloc);
+                }
             }
         }
         LowerOp::Sq { dest, fs, it, offset } => {
-            a.ldrh_imm(Reg::X0, REG_VI, vi_off(it));
-            if offset > 0 {
-                a.add_imm32(Reg::X0, Reg::X0, offset as u16);
+            let base = emit_read_vi(a, Reg::X0, it, alloc);
+            let addr_src = if offset > 0 {
+                a.add_imm32(Reg::X0, base, offset as u16);
+                Reg::X0
             } else if offset < 0 {
-                a.sub_imm32(Reg::X0, Reg::X0, (-offset) as u16);
-            }
-            a.mov_imm32(Reg::X1, data_qw_mask);
-            a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+                a.sub_imm32(Reg::X0, base, (-offset) as u16);
+                Reg::X0
+            } else {
+                base
+            };
+            emit_mask_qw_addr(a, Reg::X0, addr_src, data_qw_mask);
             a.lsl_imm32(Reg::X0, Reg::X0, 4);
-            emit_load_vf(a, VReg::V0, fs, saved_vf);
-            emit_masked_store_reg(a, REG_DATA, Reg::X0, dest, VReg::V0);
+            let r = fs & 0x1F;
+            if saved_vf != Some(r)
+                && let Some((vreg, _)) = alloc.get_vf(r)
+            {
+                emit_masked_store_reg(a, REG_DATA, Reg::X0, dest, vreg);
+            } else {
+                emit_load_vf(a, VReg::V0, fs, saved_vf, alloc);
+                emit_masked_store_reg(a, REG_DATA, Reg::X0, dest, VReg::V0);
+            }
         }
         LowerOp::Lqi { dest, ft, is } => {
-            a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-            if (is & 0x0F) != 0 {
-                a.add_imm32(Reg::X1, Reg::X0, 1);
-                a.strh_imm(Reg::X1, REG_VI, vi_off(is));
-            }
+            let base = emit_read_vi(a, Reg::X0, is, alloc);
+            let addr_src = if (is & 0x0F) != 0 {
+                if let Some(hw) = alloc.get_vi(is) {
+                    a.mov_reg32(Reg::X0, hw);
+                    a.add_imm32(hw, hw, 1);
+                    a.uxth32(hw, hw);
+                    Reg::X0
+                } else {
+                    a.add_imm32(Reg::X1, base, 1);
+                    a.strh_imm(Reg::X1, REG_VI, vi_off(is));
+                    base
+                }
+            } else {
+                base
+            };
             if (ft & 0x1F) != 0 {
-                a.mov_imm32(Reg::X1, data_qw_mask);
-                a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+                emit_mask_qw_addr(a, Reg::X0, addr_src, data_qw_mask);
                 a.lsl_imm32(Reg::X0, Reg::X0, 4);
-                a.ldr_q_reg(VReg::V0, REG_DATA, Reg::X0);
-                emit_masked_store_vec(a, REG_VF, vf_off(ft), dest, VReg::V0);
+                if dest.0 == 0x0F
+                    && let Some((vreg, VfPinKind::Rw)) = alloc.get_vf(ft)
+                {
+                    a.ldr_q_reg(vreg, REG_DATA, Reg::X0);
+                } else {
+                    a.ldr_q_reg(VReg::V0, REG_DATA, Reg::X0);
+                    emit_store_vf(a, ft, dest, VReg::V0, alloc);
+                }
             }
         }
         LowerOp::Sqi { dest, fs, it } => {
-            a.ldrh_imm(Reg::X0, REG_VI, vi_off(it));
-            if (it & 0x0F) != 0 {
-                a.add_imm32(Reg::X1, Reg::X0, 1);
-                a.strh_imm(Reg::X1, REG_VI, vi_off(it));
-            }
-            a.mov_imm32(Reg::X1, data_qw_mask);
-            a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+            let base = emit_read_vi(a, Reg::X0, it, alloc);
+            let addr_src = if (it & 0x0F) != 0 {
+                if let Some(hw) = alloc.get_vi(it) {
+                    a.mov_reg32(Reg::X0, hw);
+                    a.add_imm32(hw, hw, 1);
+                    a.uxth32(hw, hw);
+                    Reg::X0
+                } else {
+                    a.add_imm32(Reg::X1, base, 1);
+                    a.strh_imm(Reg::X1, REG_VI, vi_off(it));
+                    base
+                }
+            } else {
+                base
+            };
+            emit_mask_qw_addr(a, Reg::X0, addr_src, data_qw_mask);
             a.lsl_imm32(Reg::X0, Reg::X0, 4);
-            emit_load_vf(a, VReg::V0, fs, saved_vf);
-            emit_masked_store_reg(a, REG_DATA, Reg::X0, dest, VReg::V0);
+            let r = fs & 0x1F;
+            if saved_vf != Some(r)
+                && let Some((vreg, _)) = alloc.get_vf(r)
+            {
+                emit_masked_store_reg(a, REG_DATA, Reg::X0, dest, vreg);
+            } else {
+                emit_load_vf(a, VReg::V0, fs, saved_vf, alloc);
+                emit_masked_store_reg(a, REG_DATA, Reg::X0, dest, VReg::V0);
+            }
         }
         LowerOp::Lqd { dest, ft, is } => {
-            a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-            a.sub_imm32(Reg::X0, Reg::X0, 1);
-            if (is & 0x0F) != 0 {
-                a.strh_imm(Reg::X0, REG_VI, vi_off(is));
-            }
+            let base = emit_read_vi(a, Reg::X0, is, alloc);
+            let addr_src = if (is & 0x0F) != 0 {
+                if let Some(hw) = alloc.get_vi(is) {
+                    a.sub_imm32(hw, hw, 1);
+                    a.uxth32(hw, hw);
+                    hw
+                } else {
+                    a.sub_imm32(Reg::X0, base, 1);
+                    a.strh_imm(Reg::X0, REG_VI, vi_off(is));
+                    Reg::X0
+                }
+            } else {
+                a.sub_imm32(Reg::X0, base, 1);
+                Reg::X0
+            };
             if (ft & 0x1F) != 0 {
-                a.mov_imm32(Reg::X1, data_qw_mask);
-                a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+                emit_mask_qw_addr(a, Reg::X0, addr_src, data_qw_mask);
                 a.lsl_imm32(Reg::X0, Reg::X0, 4);
-                a.ldr_q_reg(VReg::V0, REG_DATA, Reg::X0);
-                emit_masked_store_vec(a, REG_VF, vf_off(ft), dest, VReg::V0);
+                if dest.0 == 0x0F
+                    && let Some((vreg, VfPinKind::Rw)) = alloc.get_vf(ft)
+                {
+                    a.ldr_q_reg(vreg, REG_DATA, Reg::X0);
+                } else {
+                    a.ldr_q_reg(VReg::V0, REG_DATA, Reg::X0);
+                    emit_store_vf(a, ft, dest, VReg::V0, alloc);
+                }
             }
         }
         LowerOp::Sqd { dest, fs, it } => {
-            a.ldrh_imm(Reg::X0, REG_VI, vi_off(it));
-            a.sub_imm32(Reg::X0, Reg::X0, 1);
-            if (it & 0x0F) != 0 {
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
-            }
-            a.mov_imm32(Reg::X1, data_qw_mask);
-            a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+            let base = emit_read_vi(a, Reg::X0, it, alloc);
+            let addr_src = if (it & 0x0F) != 0 {
+                if let Some(hw) = alloc.get_vi(it) {
+                    a.sub_imm32(hw, hw, 1);
+                    a.uxth32(hw, hw);
+                    hw
+                } else {
+                    a.sub_imm32(Reg::X0, base, 1);
+                    a.strh_imm(Reg::X0, REG_VI, vi_off(it));
+                    Reg::X0
+                }
+            } else {
+                a.sub_imm32(Reg::X0, base, 1);
+                Reg::X0
+            };
+            emit_mask_qw_addr(a, Reg::X0, addr_src, data_qw_mask);
             a.lsl_imm32(Reg::X0, Reg::X0, 4);
-            emit_load_vf(a, VReg::V0, fs, saved_vf);
-            emit_masked_store_reg(a, REG_DATA, Reg::X0, dest, VReg::V0);
+            let r = fs & 0x1F;
+            if saved_vf != Some(r)
+                && let Some((vreg, _)) = alloc.get_vf(r)
+            {
+                emit_masked_store_reg(a, REG_DATA, Reg::X0, dest, vreg);
+            } else {
+                emit_load_vf(a, VReg::V0, fs, saved_vf, alloc);
+                emit_masked_store_reg(a, REG_DATA, Reg::X0, dest, VReg::V0);
+            }
         }
         LowerOp::Mtir { it, fs, fsf } => {
             if (it & 0x0F) != 0 {
-                let r = fs & 0x1F;
-                if saved_vf == Some(r) {
-                    a.ldrh_imm(Reg::X0, REG_CTX, OFF_SNAP_VF + (fsf.index() as u32) * 4);
-                } else {
-                    a.ldrh_imm(Reg::X0, REG_VF, vf_off(r) + (fsf.index() as u32) * 4);
-                }
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
+                emit_load_vf_lane_u32(a, Reg::X0, fs, fsf.index(), saved_vf, alloc);
+                emit_write_vi(a, it, Reg::X0, false, alloc);
             }
         }
         LowerOp::Mfir { dest, ft, is } => {
             if (ft & 0x1F) != 0 {
-                a.ldrsh32_imm(Reg::X0, REG_VI, vi_off(is));
+                emit_read_vi_signed(a, Reg::X0, is, alloc);
                 a.v_dup_4s_gpr(VReg::V0, Reg::X0);
-                emit_masked_store_vec(a, REG_VF, vf_off(ft), dest, VReg::V0);
+                emit_store_vf(a, ft, dest, VReg::V0, alloc);
             }
         }
         LowerOp::Ilw { dest, it, is, offset } => {
             if (it & 0x0F) != 0 {
                 let lane = first_mask_lane(dest) as u16;
-                a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-                if offset > 0 {
-                    a.add_imm32(Reg::X0, Reg::X0, offset as u16);
+                let base = emit_read_vi(a, Reg::X0, is, alloc);
+                let addr_src = if offset > 0 {
+                    a.add_imm32(Reg::X0, base, offset as u16);
+                    Reg::X0
                 } else if offset < 0 {
-                    a.sub_imm32(Reg::X0, Reg::X0, (-offset) as u16);
-                }
-                a.mov_imm32(Reg::X1, data_qw_mask);
-                a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+                    a.sub_imm32(Reg::X0, base, (-offset) as u16);
+                    Reg::X0
+                } else {
+                    base
+                };
+                emit_mask_qw_addr(a, Reg::X0, addr_src, data_qw_mask);
                 a.lsl_imm32(Reg::X0, Reg::X0, 4);
                 if lane != 0 {
                     a.add_imm32(Reg::X0, Reg::X0, lane * 4);
                 }
-                a.ldrh_reg(Reg::X1, REG_DATA, Reg::X0);
-                a.strh_imm(Reg::X1, REG_VI, vi_off(it));
+                if let Some(hw) = alloc.get_vi(it) {
+                    a.ldrh_reg(hw, REG_DATA, Reg::X0);
+                } else {
+                    a.ldrh_reg(Reg::X1, REG_DATA, Reg::X0);
+                    a.strh_imm(Reg::X1, REG_VI, vi_off(it));
+                }
             }
         }
         LowerOp::Ilwr { dest, it, is } => {
             if (it & 0x0F) != 0 {
                 let lane = first_mask_lane(dest) as u16;
-                a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-                a.mov_imm32(Reg::X1, data_qw_mask);
-                a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+                let base = emit_read_vi(a, Reg::X0, is, alloc);
+                emit_mask_qw_addr(a, Reg::X0, base, data_qw_mask);
                 a.lsl_imm32(Reg::X0, Reg::X0, 4);
                 if lane != 0 {
                     a.add_imm32(Reg::X0, Reg::X0, lane * 4);
                 }
-                a.ldrh_reg(Reg::X1, REG_DATA, Reg::X0);
-                a.strh_imm(Reg::X1, REG_VI, vi_off(it));
+                if let Some(hw) = alloc.get_vi(it) {
+                    a.ldrh_reg(hw, REG_DATA, Reg::X0);
+                } else {
+                    a.ldrh_reg(Reg::X1, REG_DATA, Reg::X0);
+                    a.strh_imm(Reg::X1, REG_VI, vi_off(it));
+                }
             }
         }
         LowerOp::Isw { dest, it, is, offset } => {
-            a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-            if offset > 0 {
-                a.add_imm32(Reg::X0, Reg::X0, offset as u16);
+            let base = emit_read_vi(a, Reg::X0, is, alloc);
+            let addr_src = if offset > 0 {
+                a.add_imm32(Reg::X0, base, offset as u16);
+                Reg::X0
             } else if offset < 0 {
-                a.sub_imm32(Reg::X0, Reg::X0, (-offset) as u16);
-            }
-            a.mov_imm32(Reg::X1, data_qw_mask);
-            a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+                a.sub_imm32(Reg::X0, base, (-offset) as u16);
+                Reg::X0
+            } else {
+                base
+            };
+            emit_mask_qw_addr(a, Reg::X0, addr_src, data_qw_mask);
             a.lsl_imm32(Reg::X0, Reg::X0, 4);
-            a.ldrh_imm(Reg::X2, REG_VI, vi_off(it));
+            let val_reg = emit_read_vi(a, Reg::X2, it, alloc);
             for lane in 0..4usize {
                 if dest.lane(lane) {
                     if lane == 0 {
-                        a.str32_reg(Reg::X2, REG_DATA, Reg::X0);
+                        a.str32_reg(val_reg, REG_DATA, Reg::X0);
                     } else {
                         a.add_imm32(Reg::X1, Reg::X0, (lane * 4) as u16);
-                        a.str32_reg(Reg::X2, REG_DATA, Reg::X1);
+                        a.str32_reg(val_reg, REG_DATA, Reg::X1);
                     }
                 }
             }
         }
         LowerOp::Iswr { dest, it, is } => {
-            a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-            a.mov_imm32(Reg::X1, data_qw_mask);
-            a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+            let base = emit_read_vi(a, Reg::X0, is, alloc);
+            emit_mask_qw_addr(a, Reg::X0, base, data_qw_mask);
             a.lsl_imm32(Reg::X0, Reg::X0, 4);
-            a.ldrh_imm(Reg::X2, REG_VI, vi_off(it));
+            let val_reg = emit_read_vi(a, Reg::X2, it, alloc);
             for lane in 0..4usize {
                 if dest.lane(lane) {
                     if lane == 0 {
-                        a.str32_reg(Reg::X2, REG_DATA, Reg::X0);
+                        a.str32_reg(val_reg, REG_DATA, Reg::X0);
                     } else {
                         a.add_imm32(Reg::X1, Reg::X0, (lane * 4) as u16);
-                        a.str32_reg(Reg::X2, REG_DATA, Reg::X1);
+                        a.str32_reg(val_reg, REG_DATA, Reg::X1);
                     }
                 }
             }
@@ -4687,9 +5299,8 @@ fn emit_lower(
             emit_commit_clip(a, cycle_idx);
             if (it & 0x0F) != 0 {
                 a.ldr32_imm(Reg::X0, REG_CTX, OFF_CLIP_FLAGS);
-                a.mov_imm32(Reg::X1, 0x0FFF);
-                a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
+                a.and_low_bits32(Reg::X0, Reg::X0, 12);
+                emit_write_vi(a, it, Reg::X0, true, alloc);
             }
         }
         LowerOp::Fcand { imm24 } => {
@@ -4698,7 +5309,7 @@ fn emit_lower(
             a.mov_imm32(Reg::X1, imm24 & 0x00FF_FFFF);
             a.tst_reg32(Reg::X0, Reg::X1);
             a.cset32(Reg::X0, Cond::Ne);
-            a.strh_imm(Reg::X0, REG_VI, vi_off(1));
+            emit_write_vi(a, 1, Reg::X0, true, alloc);
         }
         LowerOp::Fcor { imm24 } => {
             emit_commit_clip(a, cycle_idx);
@@ -4709,7 +5320,7 @@ fn emit_lower(
             a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
             a.cmp_reg32(Reg::X0, Reg::X1);
             a.cset32(Reg::X0, Cond::Eq);
-            a.strh_imm(Reg::X0, REG_VI, vi_off(1));
+            emit_write_vi(a, 1, Reg::X0, true, alloc);
         }
         LowerOp::Fceq { imm24 } => {
             emit_commit_clip(a, cycle_idx);
@@ -4719,7 +5330,7 @@ fn emit_lower(
             a.mov_imm32(Reg::X1, imm24 & 0x00FF_FFFF);
             a.cmp_reg32(Reg::X0, Reg::X1);
             a.cset32(Reg::X0, Cond::Eq);
-            a.strh_imm(Reg::X0, REG_VI, vi_off(1));
+            emit_write_vi(a, 1, Reg::X0, true, alloc);
         }
         LowerOp::Fmand { it, is } => {
             emit_commit_mac(a, cycle_idx, commit_status);
@@ -4727,27 +5338,22 @@ fn emit_lower(
                 if (is & 0x0F) == 0 {
                     a.mov_imm32(Reg::X0, 0);
                 } else {
-                    a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
+                    let rs = emit_read_vi(a, Reg::X0, is, alloc);
                     a.ldr32_imm(Reg::X1, REG_CTX, OFF_MAC_FLAGS);
-                    a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+                    a.and_reg32(Reg::X0, rs, Reg::X1);
                 }
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
+                emit_write_vi(a, it, Reg::X0, true, alloc);
             }
         }
         LowerOp::Fmeq { it, is } => {
             emit_commit_mac(a, cycle_idx, commit_status);
             if (it & 0x0F) != 0 {
-                if (is & 0x0F) == 0 {
-                    a.mov_imm32(Reg::X0, 0);
-                } else {
-                    a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-                }
+                let rs = emit_read_vi(a, Reg::X0, is, alloc);
                 a.ldr32_imm(Reg::X1, REG_CTX, OFF_MAC_FLAGS);
-                a.mov_imm32(Reg::X2, 0xFFFF);
-                a.and_reg32(Reg::X1, Reg::X1, Reg::X2);
-                a.cmp_reg32(Reg::X0, Reg::X1);
+                a.uxth32(Reg::X1, Reg::X1);
+                a.cmp_reg32(rs, Reg::X1);
                 a.cset32(Reg::X0, Cond::Eq);
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
+                emit_write_vi(a, it, Reg::X0, true, alloc);
             }
         }
         LowerOp::Fmor { it, is } => {
@@ -4755,26 +5361,24 @@ fn emit_lower(
             if (it & 0x0F) != 0 {
                 a.ldr32_imm(Reg::X0, REG_CTX, OFF_MAC_FLAGS);
                 if (is & 0x0F) != 0 {
-                    a.ldrh_imm(Reg::X1, REG_VI, vi_off(is));
-                    a.orr_reg32(Reg::X0, Reg::X0, Reg::X1);
+                    let rs = emit_read_vi(a, Reg::X1, is, alloc);
+                    a.orr_reg32(Reg::X0, Reg::X0, rs);
                 }
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
+                emit_write_vi(a, it, Reg::X0, false, alloc);
             }
         }
         LowerOp::Xitop { it } => {
             if (it & 0x0F) != 0 {
                 a.ldrh_imm(Reg::X0, REG_CTX, OFF_VIF_ITOP);
-                a.mov_imm32(Reg::X1, 0x03FF);
-                a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
+                a.and_low_bits32(Reg::X0, Reg::X0, 10);
+                emit_write_vi(a, it, Reg::X0, true, alloc);
             }
         }
         LowerOp::Xtop { it } => {
             if is_vu1 && (it & 0x0F) != 0 {
                 a.ldrh_imm(Reg::X0, REG_CTX, OFF_VIF_TOP);
-                a.mov_imm32(Reg::X1, 0x03FF);
-                a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
+                a.and_low_bits32(Reg::X0, Reg::X0, 10);
+                emit_write_vi(a, it, Reg::X0, true, alloc);
             }
         }
         LowerOp::Mfp { dest, ft } => {
@@ -4782,7 +5386,7 @@ fn emit_lower(
             if (ft & 0x1F) != 0 {
                 a.ldr32_imm(Reg::X0, REG_CTX, OFF_P_REG);
                 a.v_dup_4s_gpr(VReg::V0, Reg::X0);
-                emit_masked_store_vec(a, REG_VF, vf_off(ft), dest, VReg::V0);
+                emit_store_vf(a, ft, dest, VReg::V0, alloc);
             }
         }
         LowerOp::Efu { op, fs, fsf } => {
@@ -4836,13 +5440,15 @@ fn emit_efu_pair_guard(
     step_checked: bool,
     delay_fallthrough: Option<u16>,
     is_efu: bool,
-    stall_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
-    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>, bool)>,
+    dirty_vf: u32,
+    dirty_vi: u16,
+    stall_limit_exits: &mut Vec<StallLimitExit>,
+    fdiv_near_limit_exits: &mut Vec<FdivNearLimitExit>,
 ) {
     let lbl_ok = a.new_label();
     let lbl_ready = a.new_label();
     let lbl_stall_limit = a.new_label();
-    stall_limit_exits.push((lbl_stall_limit, cur_pc, delay_fallthrough));
+    stall_limit_exits.push((lbl_stall_limit, cur_pc, delay_fallthrough, dirty_vf, dirty_vi));
     // `X2` holds `stall_until` (passed into `fdiv_near_limit_exits`).
     a.ldr64_imm(Reg::X2, REG_CTX, OFF_EFU_READY_AT);
     a.cmn_imm64(Reg::X2, 1);
@@ -4855,7 +5461,14 @@ fn emit_efu_pair_guard(
     a.b_cond(Cond::Hs, lbl_stall_limit);
     if !step_checked {
         let lbl_efu_near = a.new_label();
-        fdiv_near_limit_exits.push((lbl_efu_near, cur_pc, delay_fallthrough, false));
+        fdiv_near_limit_exits.push((
+            lbl_efu_near,
+            cur_pc,
+            delay_fallthrough,
+            false,
+            dirty_vf,
+            dirty_vi,
+        ));
         a.add_imm64(Reg::X0, Reg::X2, remaining_cycles);
         a.cmp_reg64(Reg::X0, REG_LIMIT);
         a.b_cond(Cond::Hi, lbl_efu_near);
@@ -4883,13 +5496,15 @@ fn emit_fdiv_pair_guard(
     step_checked: bool,
     delay_fallthrough: Option<u16>,
     clear_ready_at: bool,
-    stall_limit_exits: &mut Vec<(Label, u16, Option<u16>)>,
-    fdiv_near_limit_exits: &mut Vec<(Label, u16, Option<u16>, bool)>,
+    dirty_vf: u32,
+    dirty_vi: u16,
+    stall_limit_exits: &mut Vec<StallLimitExit>,
+    fdiv_near_limit_exits: &mut Vec<FdivNearLimitExit>,
 ) {
     let lbl_ok = a.new_label();
     let lbl_commit = a.new_label();
     let lbl_stall_limit = a.new_label();
-    stall_limit_exits.push((lbl_stall_limit, cur_pc, delay_fallthrough));
+    stall_limit_exits.push((lbl_stall_limit, cur_pc, delay_fallthrough, dirty_vf, dirty_vi));
     // `X2` holds `fdiv_ready_at` (passed into `fdiv_near_limit_exits`).
     a.ldr64_imm(Reg::X2, REG_CTX, OFF_FDIV_READY_AT);
     a.cmn_imm64(Reg::X2, 1);
@@ -4901,7 +5516,14 @@ fn emit_fdiv_pair_guard(
     a.b_cond(Cond::Hs, lbl_stall_limit);
     if !step_checked {
         let lbl_fdiv_near = a.new_label();
-        fdiv_near_limit_exits.push((lbl_fdiv_near, cur_pc, delay_fallthrough, true));
+        fdiv_near_limit_exits.push((
+            lbl_fdiv_near,
+            cur_pc,
+            delay_fallthrough,
+            true,
+            dirty_vf,
+            dirty_vi,
+        ));
         a.add_imm64(Reg::X0, Reg::X2, remaining_cycles);
         a.cmp_reg64(Reg::X0, REG_LIMIT);
         a.b_cond(Cond::Hi, lbl_fdiv_near);
@@ -4922,7 +5544,14 @@ fn emit_fdiv_pair_guard(
     a.bind(lbl_ok);
 }
 
-fn emit_branch_target(a: &mut Asm, br: LowerOp, br_pc: u16, code_mask: u16) {
+fn emit_branch_target(
+    a: &mut Asm,
+    br: LowerOp,
+    br_pc: u16,
+    code_mask: u16,
+    alloc: &VuRegAlloc,
+    dirty_vi: &mut u16,
+) {
     let pc_after = br_pc.wrapping_add(8) & code_mask;
     let fallthrough = pc_after.wrapping_add(8) & code_mask;
     let rel_target = |offset: i16| -> u32 {
@@ -4935,9 +5564,11 @@ fn emit_branch_target(a: &mut Asm, br: LowerOp, br_pc: u16, code_mask: u16) {
             a.str32_imm(Reg::X0, REG_CTX, OFF_BR_TARGET);
         }
         LowerOp::BranchAndLink { it, offset } => {
-            if (it & 0x0F) != 0 {
+            let ir = it & 0x0F;
+            if ir != 0 {
                 a.mov_imm32(Reg::X0, u32::from(fallthrough >> 3));
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
+                emit_write_vi(a, ir, Reg::X0, true, alloc);
+                *dirty_vi |= 1u16 << ir;
             }
             a.mov_imm32(Reg::X0, rel_target(offset));
             a.str32_imm(Reg::X0, REG_CTX, OFF_BR_TARGET);
@@ -4945,25 +5576,25 @@ fn emit_branch_target(a: &mut Asm, br: LowerOp, br_pc: u16, code_mask: u16) {
         LowerOp::Ibeq { is, it, offset } => {
             a.mov_imm32(Reg::X2, u32::from(fallthrough));
             a.mov_imm32(Reg::X3, rel_target(offset));
-            a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-            a.ldrh_imm(Reg::X1, REG_VI, vi_off(it));
-            a.cmp_reg32(Reg::X0, Reg::X1);
+            let rs = emit_read_vi(a, Reg::X0, is, alloc);
+            let rt = emit_read_vi(a, Reg::X1, it, alloc);
+            a.cmp_reg32(rs, rt);
             a.csel32(Reg::X2, Reg::X3, Reg::X2, Cond::Eq);
             a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
         }
         LowerOp::Ibne { is, it, offset } => {
             a.mov_imm32(Reg::X2, u32::from(fallthrough));
             a.mov_imm32(Reg::X3, rel_target(offset));
-            a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-            a.ldrh_imm(Reg::X1, REG_VI, vi_off(it));
-            a.cmp_reg32(Reg::X0, Reg::X1);
+            let rs = emit_read_vi(a, Reg::X0, is, alloc);
+            let rt = emit_read_vi(a, Reg::X1, it, alloc);
+            a.cmp_reg32(rs, rt);
             a.csel32(Reg::X2, Reg::X3, Reg::X2, Cond::Ne);
             a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
         }
         LowerOp::Ibltz { is, offset } => {
             a.mov_imm32(Reg::X2, u32::from(fallthrough));
             a.mov_imm32(Reg::X3, rel_target(offset));
-            a.ldrsh32_imm(Reg::X0, REG_VI, vi_off(is));
+            emit_read_vi_signed(a, Reg::X0, is, alloc);
             a.cmp_imm32(Reg::X0, 0);
             a.csel32(Reg::X2, Reg::X3, Reg::X2, Cond::Lt);
             a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
@@ -4971,7 +5602,7 @@ fn emit_branch_target(a: &mut Asm, br: LowerOp, br_pc: u16, code_mask: u16) {
         LowerOp::Ibgtz { is, offset } => {
             a.mov_imm32(Reg::X2, u32::from(fallthrough));
             a.mov_imm32(Reg::X3, rel_target(offset));
-            a.ldrsh32_imm(Reg::X0, REG_VI, vi_off(is));
+            emit_read_vi_signed(a, Reg::X0, is, alloc);
             a.cmp_imm32(Reg::X0, 0);
             a.csel32(Reg::X2, Reg::X3, Reg::X2, Cond::Gt);
             a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
@@ -4979,7 +5610,7 @@ fn emit_branch_target(a: &mut Asm, br: LowerOp, br_pc: u16, code_mask: u16) {
         LowerOp::Iblez { is, offset } => {
             a.mov_imm32(Reg::X2, u32::from(fallthrough));
             a.mov_imm32(Reg::X3, rel_target(offset));
-            a.ldrsh32_imm(Reg::X0, REG_VI, vi_off(is));
+            emit_read_vi_signed(a, Reg::X0, is, alloc);
             a.cmp_imm32(Reg::X0, 0);
             a.csel32(Reg::X2, Reg::X3, Reg::X2, Cond::Le);
             a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
@@ -4987,27 +5618,29 @@ fn emit_branch_target(a: &mut Asm, br: LowerOp, br_pc: u16, code_mask: u16) {
         LowerOp::Ibgez { is, offset } => {
             a.mov_imm32(Reg::X2, u32::from(fallthrough));
             a.mov_imm32(Reg::X3, rel_target(offset));
-            a.ldrsh32_imm(Reg::X0, REG_VI, vi_off(is));
+            emit_read_vi_signed(a, Reg::X0, is, alloc);
             a.cmp_imm32(Reg::X0, 0);
             a.csel32(Reg::X2, Reg::X3, Reg::X2, Cond::Ge);
             a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
         }
         LowerOp::Jr { is } => {
-            a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-            a.lsl_imm32(Reg::X0, Reg::X0, 3);
+            let rs = emit_read_vi(a, Reg::X0, is, alloc);
+            a.lsl_imm32(Reg::X0, rs, 3);
             a.mov_imm32(Reg::X1, u32::from(code_mask));
             a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
             a.str32_imm(Reg::X0, REG_CTX, OFF_BR_TARGET);
         }
         LowerOp::Jalr { it, is } => {
-            a.ldrh_imm(Reg::X0, REG_VI, vi_off(is));
-            a.lsl_imm32(Reg::X0, Reg::X0, 3);
+            let rs = emit_read_vi(a, Reg::X0, is, alloc);
+            a.lsl_imm32(Reg::X0, rs, 3);
             a.mov_imm32(Reg::X1, u32::from(code_mask));
             a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
             a.str32_imm(Reg::X0, REG_CTX, OFF_BR_TARGET);
-            if (it & 0x0F) != 0 {
+            let ir = it & 0x0F;
+            if ir != 0 {
                 a.mov_imm32(Reg::X0, u32::from(fallthrough >> 3));
-                a.strh_imm(Reg::X0, REG_VI, vi_off(it));
+                emit_write_vi(a, ir, Reg::X0, true, alloc);
+                *dirty_vi |= 1u16 << ir;
             }
         }
         _ => unreachable!("non-branch passed to emit_branch_target"),

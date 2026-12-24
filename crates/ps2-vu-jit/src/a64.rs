@@ -443,6 +443,23 @@ impl Asm {
         self.emit(0x5300_7C00 | (u32::from(shift) << 16) | (rn.enc() << 5) | rd.enc());
     }
 
+    /// `UXTH Wd, Wn` (`UBFM Wd, Wn, #0, #15`): zero-extends low 16 bits.
+    pub(crate) fn uxth32(&mut self, rd: Reg, rn: Reg) {
+        self.emit(0x5300_3C00 | (rn.enc() << 5) | rd.enc());
+    }
+
+    /// `SXTH Wd, Wn` (`SBFM Wd, Wn, #0, #15`): sign-extends low 16 bits to 32 bits.
+    pub(crate) fn sxth32(&mut self, rd: Reg, rn: Reg) {
+        self.emit(0x1300_3C00 | (rn.enc() << 5) | rd.enc());
+    }
+
+    /// `AND Wd, Wn, #((1 << bits) - 1)` for `1 <= bits <= 31` in one instruction.
+    pub(crate) fn and_low_bits32(&mut self, rd: Reg, rn: Reg, bits: u8) {
+        debug_assert!((1..=31).contains(&bits));
+        let imms = u32::from(bits - 1);
+        self.emit(0x1200_0000 | (imms << 10) | (rn.enc() << 5) | rd.enc());
+    }
+
     /// `CSEL Wd, Wn, Wm, cond`.
     pub(crate) fn csel32(&mut self, rd: Reg, rn: Reg, rm: Reg, cond: Cond) {
         self.emit(0x1A80_0000 | (rm.enc() << 16) | (cond.enc() << 12) | (rn.enc() << 5) | rd.enc());
@@ -742,6 +759,13 @@ impl Asm {
         self.emit(0x4E04_0C00 | (rn.enc() << 5) | vd.enc());
     }
 
+    /// `UMOV Wd, Vn.S[idx]` (`idx` in `0..4`, accepts all `V0..V31`).
+    pub(crate) fn v_umov_w(&mut self, rd: Reg, vn: VReg, idx: u8) {
+        debug_assert!(idx < 4);
+        let imm5 = (u32::from(idx) << 3) | 0b0100;
+        self.emit(0x0E00_3C00 | (imm5 << 16) | (vn.enc() << 5) | rd.enc());
+    }
+
     /// `MOV Vd.S[dst_idx], Vn.S[src_idx]` (`INS`).
     pub(crate) fn v_ins_4s_elem(&mut self, vd: VReg, dst_idx: u8, vn: VReg, src_idx: u8) {
         debug_assert!(dst_idx < 4 && src_idx < 4);
@@ -834,6 +858,11 @@ mod tests {
         let cases: &[(&str, u32, u32)] = &[
             ("mrs x27, fpcr", word_of(|a| a.mrs_fpcr(Reg::X27)), 0xD53B_441B),
             ("msr fpcr, x0", word_of(|a| a.msr_fpcr(Reg::X0)), 0xD51B_4400),
+            ("uxth w8, w0", word_of(|a| a.uxth32(Reg::X8, Reg::X0)), 0x5300_3C08),
+            ("sxth w0, w8", word_of(|a| a.sxth32(Reg::X0, Reg::X8)), 0x1300_3D00),
+            ("and w0, w8, #0x3ff", word_of(|a| a.and_low_bits32(Reg::X0, Reg::X8, 10)), 0x1200_2500),
+            ("and w0, w8, #0xff", word_of(|a| a.and_low_bits32(Reg::X0, Reg::X8, 8)), 0x1200_1D00),
+            ("umov w2, v16.s[3]", word_of(|a| a.v_umov_w(Reg::X2, VReg::V16, 3)), 0x0E1C_3E02),
             (
                 "stp d8, d9, [sp, #96]",
                 word_of(|a| a.stp_d_imm(VReg::V8, VReg::V9, Reg::Sp, 96)),
