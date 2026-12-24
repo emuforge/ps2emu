@@ -7360,8 +7360,8 @@ mod tests {
                 code.push(0x4A00_0000 | dest << 21 | 2 << 16 | 1 << 11 | low);
                 // CFC2 of MAC and Status, SW of both, and SQC2
                 code.extend([0x4848_8800, 0x4849_8000]);
-                code.extend([0xAE28_0000 | n * 32, 0xAE29_0000 | n * 32 + 4]);
-                code.push(0xFA23_0000 | n * 32 + 16);
+                code.extend([0xAE28_0000 | (n * 32), 0xAE29_0000 | (n * 32 + 4)]);
+                code.push(0xFA23_0000 | (n * 32 + 16));
             }
             code.extend([0x1000_FFFF, 0]);
             let pool: Vec<u32> = (0..4096)
