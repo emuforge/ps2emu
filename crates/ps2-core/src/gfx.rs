@@ -323,6 +323,17 @@ impl Pipe {
         }
     }
 
+    /// Whether [`Self::feed_gif`] has something for PATH3. VU1 has to be at `cur` then, as an
+    /// `XGKICK` before it takes the GIF first.
+    fn path3_waits(&self, cur: Cycle) -> bool {
+        self.gif.fifo_len > 0
+            || self.gif_in.items.front().is_some_and(|it| {
+                it.at <= cur
+                    && (self.vif_in.taken >= it.after
+                        || self.gif.arbiter.active() == Some(GifPath::Path3))
+            })
+    }
+
     /// Gives PATH3 what has arrived by `cur`. Returns whether it took any.
     fn feed_gif(&mut self, cur: Cycle) -> bool {
         let mut any = false;
@@ -498,6 +509,9 @@ impl Pipe {
         let mut cur = self.at;
         let mut force = false;
         while cur < to {
+            if self.path3_waits(cur) {
+                self.vu_to(cur);
+            }
             let mut fed = self.feed_gif(cur);
             fed |= self.feed_vif(cur, force);
             force = false;
@@ -505,6 +519,14 @@ impl Pipe {
             if self.vif.can_step() {
                 let step = self.stream(cur, to);
                 if self.vif.at < step {
+                    // The same for PATH2 as in `path3_waits`.
+                    if self.vu.at < self.vif.at
+                        && self.vif.direct_is_next()
+                        && self.gif.arbiter.active() != Some(GifPath::Path2)
+                    {
+                        self.vu_to(self.vif.at);
+                        refresh_single_vif_signals(&mut self.vif, &self.vu, &self.gif);
+                    }
                     catch_up_vif_to_presynced(
                         &mut self.vif,
                         &mut self.vu,
@@ -1497,6 +1519,52 @@ mod tests {
         gs.set_privileged_reg(ps2_gs::Privileged::Csr, 0);
         link.deliver(&mut gs);
         assert_eq!(gs.privileged_reg(ps2_gs::Privileged::Siglblid), 3);
+    }
+
+    /// What sets `LABEL` to `n`: a packet of one A+D.
+    fn label(n: u128) -> Vec<u8> {
+        let tag = 1u128 | 1 << 15 | 1 << 60 | 0xE << 64;
+        [tag, 0xFF << 32 | n | 0x62 << 64].map(u128::to_le_bytes).concat()
+    }
+
+    /// The labels in the order in which the GS gets them. VU1 starts a program at 0 that
+    /// kicks label 1 with its first instruction, and runs behind VIF1.
+    fn labels_after_a_kick(vif: &[u8], gif: &[u8]) -> Vec<u64> {
+        let mut pipe = Pipe {
+            vif: ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1),
+            vu: ps2_vu::Vu::new(ps2_vu::Unit::Vu1),
+            ..Pipe::default()
+        };
+        pipe.vu.data[..32].copy_from_slice(&label(1));
+        // XGKICK VI0, and the E bit in the second instruction.
+        let program = [0x8000_06FCu32, 0x2FF, 0x8000_033C, 0x4000_02FF, 0x8000_033C, 0x2FF];
+        pipe.vu.code[..24].copy_from_slice(&program.map(u32::to_le_bytes).concat());
+        pipe.vu.start_micro(0);
+        let [mut to_vif, mut to_gif] = [Half::default(), Half::default()];
+        Link::push(&mut to_vif, vif, 0, 0);
+        if !gif.is_empty() {
+            Link::push(&mut to_gif, gif, 150, 0);
+        }
+        pipe.vif_in.append(&mut to_vif);
+        pipe.gif_in.append(&mut to_gif);
+        pipe.run_to(1000);
+        pipe.gs.events.iter().map(|&(_, value)| value & 0xFF).collect()
+    }
+
+    #[test]
+    fn a_kick_goes_before_later_data_for_path3() {
+        assert_eq!(labels_after_a_kick(&[0; 64 * 16], &label(2)), [1, 2]);
+    }
+
+    #[test]
+    fn a_kick_goes_before_a_later_direct() {
+        for before in 4..60 {
+            // DIRECT is the last word of its quadword, as its data starts with the next.
+            let mut vif = vec![0; before * 16 + 12];
+            vif.extend(0x5000_0002u32.to_le_bytes());
+            vif.extend(label(2));
+            assert_eq!(labels_after_a_kick(&vif, &[]), [1, 2], "{before}");
+        }
     }
 
     #[test]

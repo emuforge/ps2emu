@@ -1002,6 +1002,22 @@ impl Vif {
         self.pop_fifo_qword_raw()
     }
 
+    /// Whether the next word is a `DIRECT` or `DIRECTHL`, or belongs to one.
+    #[must_use]
+    pub fn direct_is_next(&self) -> bool {
+        match self.phase {
+            CmdPhase::Direct | CmdPhase::DirectHl => true,
+            CmdPhase::Idle => {
+                let word = match self.cur_qw_rem {
+                    0 => self.fifo[usize::from(self.fifo_head) % VIF1_FIFO_QWORDS][0],
+                    n => self.cur_qw[usize::from(4 - n)],
+                };
+                self.has_word() && matches!(word >> 24 & 0x7F, 0x50 | 0x51)
+            }
+            _ => false,
+        }
+    }
+
     fn cur_qw_has_pending_direct_cmd(&self) -> bool {
         let data_words = match self.phase {
             CmdPhase::StMask => 1,

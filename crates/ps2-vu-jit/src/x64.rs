@@ -454,6 +454,19 @@ impl Asm {
         self.emit32(imm);
     }
 
+    pub fn and_mi32(&mut self, base: Reg, disp: i32, imm: u32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x81);
+        self.modrm_mem(4, base, disp);
+        self.emit32(imm);
+    }
+
+    pub fn or_mr32(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.rex(false, src.hi(), 0, base.hi());
+        self.emit(0x09);
+        self.modrm_mem(src.lo(), base, disp);
+    }
+
     pub fn mov_mi16(&mut self, base: Reg, disp: i32, imm: u16) {
         self.emit(0x66);
         self.rex(false, 0, 0, base.hi());
@@ -596,6 +609,13 @@ impl Asm {
         self.emit(0xF7);
         self.modrm_reg(0, a.lo());
         self.emit32(imm);
+    }
+
+    pub fn sar_ri32(&mut self, dst: Reg, imm: u8) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xC1);
+        self.modrm_reg(7, dst.lo());
+        self.emit(imm);
     }
 
     pub fn shr_ri32(&mut self, dst: Reg, imm: u8) {

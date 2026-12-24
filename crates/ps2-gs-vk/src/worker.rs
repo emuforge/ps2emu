@@ -137,7 +137,12 @@ pub(crate) enum GsCmd {
         reply: Option<mpsc::SyncSender<()>>,
     },
     /// Synchronous GS->EE `TRXDIR = 1` VRAM readback for matching dirty RTs.
-    LocalToHostReadback { batch: FrameBatch, sbp: u32, reply: mpsc::SyncSender<Option<Vec<u8>>> },
+    /// Does the draws, and answers with the 8 KiB pages of VRAM in the mask, one after another.
+    ReadPages {
+        batch: FrameBatch,
+        pages: [u64; 8],
+        reply: mpsc::SyncSender<Result<Vec<u8>, String>>,
+    },
     /// Synchronous copy of VRAM with `targets` written to it, for a savestate.
     SnapshotVram {
         batch: FrameBatch,
@@ -559,8 +564,8 @@ impl GpuWorker {
                         let _ = tx.send(());
                     }
                 }
-                GsCmd::LocalToHostReadback { mut batch, sbp, reply } => {
-                    let data = self.handle_local_to_host_readback(&mut batch, sbp);
+                GsCmd::ReadPages { mut batch, pages, reply } => {
+                    let data = self.read_pages(&mut batch, &pages);
                     self.recycle(batch);
                     let _ = reply.send(data);
                 }
@@ -1316,88 +1321,29 @@ impl GpuWorker {
         Ok(())
     }
 
-    fn sync_rt_to_vram_gpu(&mut self, rt_key: RtKey) -> Result<(), String> {
-        let Some(rt) = self.color_rts.get(&rt_key) else {
-            return Ok(());
-        };
-        if !rt.dirty_in_vram {
-            return Ok(());
-        }
-        let width_1x = rt.width_1x;
-        let height_1x =
-            if rt.used_height_1x > 0 { rt.used_height_1x.min(rt.height_1x) } else { rt.height_1x };
-        let psm = rt.psm as u32;
-        let scale = self.active_scale;
-        let ds_blit = rt.ds_blit;
-
+    /// Returns the pages of VRAM in the mask as they are after the draws in `batch`.
+    fn read_pages(&mut self, batch: &mut FrameBatch, pages: &[u64; 8]) -> Result<Vec<u8>, String> {
         self.wait_all_in_flight();
-        self.ctx.select_slot(self.cur_slot);
-        self.ctx.begin_cmd()?;
-        if let Some(rt_mut) = self.color_rts.get_mut(&rt_key) {
-            self.ctx.cmd_transition_image(&mut rt_mut.image, vk::ImageLayout::GENERAL);
+        let slot = self.cur_slot;
+        if !self.prepare_and_record_draws(slot, batch)? {
+            self.ctx.select_slot(slot);
+            self.ctx.begin_cmd()?;
         }
-        let push = pack_u32s::<32>(&[
-            1,
-            rt_key.fbp_pages * 32,
-            rt_key.fbw_blocks.max(1),
-            psm,
-            width_1x,
-            height_1x,
-            scale,
-            0,
-        ]);
-        self.ctx.cmd_dispatch_compute(
-            &self.cp_vram_blit,
-            ds_blit,
-            &push,
-            width_1x.div_ceil(16),
-            height_1x.div_ceil(16),
-        );
+        let page_bytes = (VRAM_LEN / 512) as u64;
+        let mut regions: Vec<vk::BufferCopy> = Vec::new();
+        for page in (0..512u64).filter(|p| pages[(p >> 6) as usize] >> (p & 63) & 1 != 0) {
+            regions.push(vk::BufferCopy {
+                src_offset: page * page_bytes,
+                dst_offset: regions.len() as u64 * page_bytes,
+                size: page_bytes,
+            });
+        }
+        self.ctx.cmd_full_barrier();
+        self.ctx.cmd_copy_buffer_regions(&self.vram_buf, &self.vram_readback, &regions);
         self.ctx.cmd_full_barrier();
         self.ctx.submit_and_wait()?;
-        if let Some(rt_mut) = self.color_rts.get_mut(&rt_key) {
-            rt_mut.dirty_in_vram = false;
-        }
-        Ok(())
-    }
-
-    fn handle_local_to_host_readback(
-        &mut self,
-        batch: &mut FrameBatch,
-        sbp: u32,
-    ) -> Option<Vec<u8>> {
-        let _ = self.flush_draws_sync(batch);
-        let s_page = sbp / 32;
-        let matching_keys: Vec<RtKey> = self
-            .color_rts
-            .iter()
-            .filter_map(|(&rk, rt)| {
-                if !rt.dirty_in_vram {
-                    return None;
-                }
-                let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
-                let span = crate::VulkanGsBackend::rt_page_span(rk.fbw_blocks, rt.psm, eff_h);
-                let rt_end = rk.fbp_pages.saturating_add(span);
-                if s_page >= rk.fbp_pages && s_page < rt_end { Some(rk) } else { None }
-            })
-            .collect();
-        if matching_keys.is_empty() {
-            return None;
-        }
-        for rk in matching_keys {
-            let _ = self.sync_rt_to_vram_gpu(rk);
-        }
-        self.wait_all_in_flight();
-        self.ctx.select_slot(self.cur_slot);
-        if self.ctx.begin_cmd().is_ok() {
-            self.ctx.cmd_copy_buffer(&self.vram_buf, &self.vram_readback, VRAM_LEN as u64);
-            if self.ctx.submit_and_wait().is_ok()
-                && let Some(src) = self.vram_readback.as_slice()
-            {
-                return Some(src[..VRAM_LEN].to_vec());
-            }
-        }
-        None
+        let bytes = self.vram_readback.as_slice().ok_or("VRAM readback is not mapped")?;
+        Ok(bytes[..regions.len() * page_bytes as usize].to_vec())
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -50,6 +50,17 @@ No versioned release has been cut yet. Current work on `main` includes:
   packaging across Linux (glibc/musl, `x86_64`/`aarch64`), Android (`arm64-v8a`), macOS Apple
   Silicon (`arm64` with bundled MoltenVK and `packaging/macos/ps2emu.entitlements`), and Windows
   (`x86_64` portable zip with static MSVC CRT).
+- **Speed and exactness:** VIF1, VU1, the GIF and the front half of the GS run on a thread of their own
+  beside the EE, which waits for it when a program asks for its state
+  ([architecture](architecture.md)). Compiled code skips waits that come back to the same state, tests an
+  address once for each base register, and drops the oldest part of a full code memory instead of all of it.
+  Vertices and VRAM pages are written straight into the GPU's buffers. Compiled VU sums give the console's
+  numbers. Savestates with the Vulkan renderer hold the color and Z that were drawn, and blending, texture
+  color and fog follow the documented formulas ([GS](hw/gs.md)). The app starts frames on an even clock that
+  follows the sound device. Measured results are in [Performance](performance.md).
+- **Tests that anyone can repeat:** `tools/autotests.py` compares all 78 `ps2autotests` programs with the
+  console's recorded output, compiled and interpreted, and `tools/motion.py` finds fields that do not follow
+  from the ones around them ([Development](development.md)).
 
 ### Known limitations
 

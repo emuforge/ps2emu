@@ -470,7 +470,9 @@ fn random_programs_match_the_interpreter() {
     }
     // A program can fault at once and never come back.
     assert!(compiled * 10 >= programs * 9, "{compiled} of {programs} programs were compiled");
-    assert!(programs < 100 || refused > 0, "no group was refused");
+    // Only x86-64 has one test for the accesses through one base register.
+    let groups = cfg!(target_arch = "x86_64");
+    assert!(programs < 100 || !groups || refused > 0, "no group was refused");
 }
 
 /// A float for the FPU, often at a distance from `near` where the host's sum changes its way.
