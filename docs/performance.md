@@ -570,6 +570,19 @@ CPU time of all threads for a field, `ps2emu-dev` with `--gpu vulkan`, from save
 
 These are six short captures on one computer. The app, AArch64 and other games were not timed.
 
+From `5a67934`, before this round, to `1283329`, measured the same way. Soulcalibur II is against `9126e90`, as
+`5a67934` cannot read its savestate. It takes about 3 % more instructions since `034994d`, mostly for handing the last
+results of a VU program on to the next one:
+
+| Scene | before | `1283329` | |
+|---|---:|---:|---:|
+| Resident Evil 4, intro | `7.94 ms` | `6.03 ms` | `-24 %` |
+| Grand Theft Auto III, intro movie | `10.91 ms` | `7.13 ms` | `-35 %` |
+| Tony Hawk's Pro Skater 3, in play | `14.60 ms` | `12.07 ms` | `-17 %` |
+| Soulcalibur II, a fight (from `9126e90`) | `18.84 ms` | `17.07 ms` | `-9 %` |
+
+The times of the two tables are not comparable with each other: the same build took more in the second session.
+
 ## Next performance milestones
 
 - Checks of stores against pages with compiled code, and address checks, in EE code. Keeping EE registers across
