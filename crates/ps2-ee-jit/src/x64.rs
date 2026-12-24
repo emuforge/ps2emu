@@ -67,6 +67,8 @@ pub enum Cc {
     A = 0x7,
     S = 0x8,
     Ns = 0x9,
+    P = 0xA,
+    Np = 0xB,
     L = 0xC,
     Ge = 0xD,
     Le = 0xE,
@@ -1057,6 +1059,27 @@ impl Asm {
         self.emit32(imm);
     }
 
+    pub fn test_mi32(&mut self, base: Reg, disp: i32, imm: u32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0xF7);
+        self.modrm_mem(0, base, disp);
+        self.emit32(imm);
+    }
+
+    pub fn and_mi32(&mut self, base: Reg, disp: i32, imm: u32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x81);
+        self.modrm_mem(4, base, disp);
+        self.emit32(imm);
+    }
+
+    /// 32-bit `lea dst, [base + index + disp]`.
+    pub fn lea_sib32(&mut self, dst: Reg, base: Reg, index: Reg, disp: i32) {
+        self.rex(false, dst.hi(), index.hi(), base.hi());
+        self.emit(0x8D);
+        self.modrm_sib(dst.lo(), base, index, 0, disp);
+    }
+
     /// `imm` is sign-extended.
     pub fn test_ri64(&mut self, a: Reg, imm: i32) {
         self.rex(true, 0, 0, a.hi());
@@ -1301,6 +1324,13 @@ impl Asm {
         self.emit(0x0F);
         self.emit(0x7E);
         self.modrm_reg(src as u8, dst.lo());
+    }
+
+    pub fn ucomiss_xm(&mut self, a: Xmm, base: Reg, disp: i32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0x2E);
+        self.modrm_mem(a as u8, base, disp);
     }
 
     pub fn addss_xx(&mut self, dst: Xmm, src: Xmm) {
