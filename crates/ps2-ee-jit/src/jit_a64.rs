@@ -103,9 +103,26 @@ const SCR5: Reg = Reg::X10;
 const SCR_TARGET: Reg = Reg::X12;
 const SCR_TMP: Reg = Reg::X16;
 
-/// Number of callee-saved MIPS GPR cache slots (`X25..=X28`).
-const MAX_ALLOC_SLOTS: usize = 4;
-const ALLOC_REGS: [Reg; MAX_ALLOC_SLOTS] = [Reg::X25, Reg::X26, Reg::X27, Reg::X28];
+/// Number of MIPS GPR cache slots:
+/// - Slots `0..4`: callee-saved `X25..=X28` (survive all Rust helper `BLR` calls)
+/// - Slots `4..13`: caller-saved `X4..=X8, X11, X13..=X15` (flushed/reloaded only on helper calls)
+const MAX_ALLOC_SLOTS: usize = 13;
+const CALLER_SAVED_SLOT_MASK: u16 = 0x1FF0;
+const ALLOC_REGS: [Reg; MAX_ALLOC_SLOTS] = [
+    Reg::X25,
+    Reg::X26,
+    Reg::X27,
+    Reg::X28,
+    Reg::X4,
+    Reg::X5,
+    Reg::X6,
+    Reg::X7,
+    Reg::X8,
+    Reg::X11,
+    Reg::X13,
+    Reg::X14,
+    Reg::X15,
+];
 
 const FAST_KUSEG_RAM: u8 = 0x01;
 const FAST_UNCACHED_RAM: u8 = 0x02;
@@ -442,16 +459,16 @@ const fn gpr_lo(idx: usize) -> u32 {
 }
 
 /// Write-back intra-block and self-loop MIPS GPR register allocator using
-/// callee-saved AArch64 registers `[X25, X26, X27, X28]`.
+/// callee-saved `[X25..=X28]` and caller-saved `[X4..=X8, X11, X13..=X15]`.
 #[derive(Clone, Copy)]
 struct EeRegAlloc {
     num_slots: usize,
     slot_gpr: [u8; MAX_ALLOC_SLOTS],
     gpr_slot: [u8; 32],
-    valid_mask: u8,
-    dirty_mask: u8,
+    valid_mask: u16,
+    dirty_mask: u16,
     is_self_loop: bool,
-    loop_dirty_mask: u8,
+    loop_dirty_mask: u16,
 }
 
 impl EeRegAlloc {
@@ -712,7 +729,7 @@ impl EeRegAlloc {
             ra.slot_gpr[slot] = best_r as u8;
             ra.gpr_slot[best_r] = slot as u8;
             if is_self_loop && writes[best_r] > 0 {
-                ra.loop_dirty_mask |= 1u8 << slot;
+                ra.loop_dirty_mask |= 1u16 << slot;
             }
             ra.num_slots = slot + 1;
         }
@@ -731,13 +748,13 @@ impl EeRegAlloc {
     }
 
     #[inline(always)]
-    fn current_dirty_mask(&self) -> u8 {
+    fn current_dirty_mask(&self) -> u16 {
         if self.is_self_loop { self.loop_dirty_mask } else { self.dirty_mask }
     }
 
     #[inline(always)]
-    fn all_slots_mask(&self) -> u8 {
-        ((1u16 << self.num_slots) - 1) as u8
+    fn all_slots_mask(&self) -> u16 {
+        ((1u32 << self.num_slots) - 1) as u16
     }
 
     fn preload_loop_entries(&mut self, a: &mut Asm) {
@@ -754,7 +771,7 @@ impl EeRegAlloc {
     #[inline]
     fn ensure_loaded(&mut self, a: &mut Asm, gpr: usize) -> Option<Reg> {
         let s = self.slot_of(gpr)?;
-        let bit = 1u8 << s;
+        let bit = 1u16 << s;
         if (self.valid_mask & bit) == 0 {
             a.ldr64_imm(ALLOC_REGS[s], REG_GPR, gpr_lo(gpr));
             self.valid_mask |= bit;
@@ -765,7 +782,7 @@ impl EeRegAlloc {
     #[inline]
     fn mark_written(&mut self, gpr: usize) {
         if let Some(s) = self.slot_of(gpr) {
-            let bit = 1u8 << s;
+            let bit = 1u16 << s;
             self.valid_mask |= bit;
             self.dirty_mask |= bit;
         }
@@ -826,23 +843,23 @@ impl EeRegAlloc {
         self.commit_dest(a, gpr, dst);
     }
 
-    fn emit_flush_mask(&self, a: &mut Asm, mask: u8) {
+    fn emit_flush_mask(&self, a: &mut Asm, mask: u16) {
         if mask == 0 {
             return;
         }
         for s in 0..self.num_slots {
-            if (mask & (1u8 << s)) != 0 {
+            if (mask & (1u16 << s)) != 0 {
                 a.str64_imm(ALLOC_REGS[s], REG_GPR, gpr_lo(self.slot_gpr[s] as usize));
             }
         }
     }
 
-    fn emit_reload_mask(&self, a: &mut Asm, mask: u8) {
+    fn emit_reload_mask(&self, a: &mut Asm, mask: u16) {
         if mask == 0 {
             return;
         }
         for s in 0..self.num_slots {
-            if (mask & (1u8 << s)) != 0 {
+            if (mask & (1u16 << s)) != 0 {
                 a.ldr64_imm(ALLOC_REGS[s], REG_GPR, gpr_lo(self.slot_gpr[s] as usize));
             }
         }
@@ -884,7 +901,7 @@ struct SlowStub {
     is_smc: bool,
     post_io_exit: bool,
     stall_limit_exit: bool,
-    dirty_mask: u8,
+    dirty_mask: u16,
 }
 
 /// Deferred cold memory translation stub (KSEG0/KSEG1/uncached/scratchpad/MMIO).
@@ -900,15 +917,15 @@ struct ColdMemStub {
     rt: usize,
     cycles_before: u32,
     is_store: bool,
-    dirty_mask: u8,
-    reload_mask: u8,
+    dirty_mask: u16,
+    reload_mask: u16,
 }
 
 /// Cold exit when a [`Group`]'s region, alignment, or code-page guard fails.
 struct RefusedStub {
     label: Label,
     cycles_before: u32,
-    dirty_mask: u8,
+    dirty_mask: u16,
 }
 
 /// Cold I/O fallback for a scratchpad [`Group`] access while SPR DMA is active.
@@ -920,8 +937,8 @@ struct GroupIoStub {
     rt: usize,
     cycles_before: u32,
     is_store: bool,
-    dirty_mask: u8,
-    reload_mask: u8,
+    dirty_mask: u16,
+    reload_mask: u16,
 }
 
 /// Block-local invariant flags so repeated guards inside a block are emitted once.
@@ -2191,7 +2208,7 @@ impl EeJit {
 
         // Emit cold FPU edge-case stubs.
         for cold in guards.fpu_cold {
-            emit_fpu_cold(&mut self.asm, cold);
+            emit_fpu_cold(&mut self.asm, cold, &ra);
         }
 
         // Emit cold stubs for refused base-register groups.
@@ -2822,7 +2839,8 @@ fn emit_system_block(
         a.mov_reg64(Reg::X0, REG_CTX);
         a.mov_imm32(Reg::X1, w.0);
         a.mov_reg64(Reg::X3, REG_CYC);
-        emit_blr_with_host_fpcr(a, OFF_SYSTEM_HELPER);
+        a.ldr64_imm(SCR_TMP, REG_CTX, OFF_SYSTEM_HELPER);
+        a.blr(SCR_TMP);
         a.cmp_imm32(Reg::X0, SYSTEM_INTERPRET as u16);
         a.b_cond(Cond::Eq, lbl_slow);
         a.add_imm64(REG_CYC, REG_CYC, 1);
@@ -3411,7 +3429,8 @@ fn emit_inline_insn(
                 } else {
                     a.mov_reg64(Reg::X2, REG_CYC);
                 }
-                emit_blr_with_host_fpcr(a, OFF_COP2_HELPER);
+                a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP2_HELPER);
+                a.blr(SCR_TMP);
                 a.cmp_imm32(Reg::X0, 1);
                 a.b_cond(Cond::Eq, slow_helper);
                 a.b_cond(Cond::Hi, stall_limit);
@@ -3444,7 +3463,8 @@ fn emit_inline_insn(
                 } else {
                     a.mov_reg64(Reg::X2, REG_CYC);
                 }
-                emit_blr_with_host_fpcr(a, OFF_COP2_HELPER);
+                a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP2_HELPER);
+                a.blr(SCR_TMP);
                 a.cmp_imm32(Reg::X0, 1);
                 a.b_cond(Cond::Eq, slow_helper);
                 a.b_cond(Cond::Hi, stall_limit);
@@ -3462,7 +3482,8 @@ fn emit_inline_insn(
                 } else {
                     a.mov_reg64(Reg::X2, REG_CYC);
                 }
-                emit_blr_with_host_fpcr(a, OFF_COP2_HELPER);
+                a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP2_HELPER);
+                a.blr(SCR_TMP);
                 a.cmp_imm32(Reg::X0, 1);
                 a.b_cond(Cond::Eq, slow_helper);
                 a.b_cond(Cond::Hi, stall_limit);
@@ -4234,7 +4255,9 @@ fn emit_cop0(
         a.ldrsw_imm(dst, SCR1, off);
         ra.commit_dest(a, rt, dst);
     } else if matches!(cop_rd, cop0_reg::RANDOM | cop0_reg::PERF) {
-        // Callee-saved ALLOC_REGS survive `jit_mfc0_helper` untouched!
+        let cs_dirty = ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK;
+        let cs_valid = ra.valid_mask & CALLER_SAVED_SLOT_MASK;
+        ra.emit_flush_mask(a, cs_dirty);
         a.mov_reg64(Reg::X0, REG_CTX);
         a.mov_imm32(Reg::X1, w.0);
         if cycles_before > 0 {
@@ -4245,6 +4268,11 @@ fn emit_cop0(
         a.ldr64_imm(SCR_TMP, REG_CTX, OFF_MFC0_HELPER);
         a.blr(SCR_TMP);
         let dst = ra.dest_reg_or(rt, SCR0);
+        let reload = match ra.slot_of(rt) {
+            Some(s) => cs_valid & !(1u16 << s),
+            None => cs_valid,
+        };
+        ra.emit_reload_mask(a, reload);
         a.sxtw64(dst, Reg::X0);
         ra.commit_dest(a, rt, dst);
     } else {
@@ -4351,7 +4379,7 @@ fn emit_cop1(
             0x00..=0x02 | 0x18..=0x1A | 0x1C..=0x1F => {
                 // Exact inline AArch64 scalar FP for ADD.S/SUB.S/MUL.S/ADDA.S/SUBA.S/MULA.S/
                 // MADD.S/MSUB.S/MADDA.S/MSUBA.S (hardware VU_FPCR is already FZ | RTZ).
-                emit_fmac(a, w, guards);
+                emit_fmac(a, w, ra, guards);
             }
             0x24 => {
                 // CVT.W.S fd, fs: exact RTZ f32 -> i32 with PS2 saturation for |x| >= 2^31
@@ -4431,12 +4459,15 @@ fn emit_cop1(
                 guards.fpu_cold.push(FpuCold::Compare { w, lbl_unordered, lbl_set });
             }
             _ => {
-                // Bit-exact PS2 COP1 DIV/SQRT/RSQRT helper (zero JIT exit;
-                // callee-saved ALLOC_REGS survive untouched).
+                // Bit-exact PS2 COP1 DIV/SQRT/RSQRT helper (zero JIT exit).
+                let cs_dirty = ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK;
+                let cs_valid = ra.valid_mask & CALLER_SAVED_SLOT_MASK;
+                ra.emit_flush_mask(a, cs_dirty);
                 a.mov_reg64(Reg::X0, REG_CTX);
                 a.mov_imm32(Reg::X1, w.0);
                 a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP1_HELPER);
                 a.blr(SCR_TMP);
+                ra.emit_reload_mask(a, cs_valid);
             }
         },
         0x14 => {
@@ -4466,6 +4497,8 @@ struct FmacCold {
     lbl_done: Label,
     product: Option<FpuSpecial>,
     sum: Option<(FpuSpecial, FpuSumCold)>,
+    dirty_mask: u16,
+    valid_mask: u16,
 }
 
 struct FpuSpecial {
@@ -4532,7 +4565,7 @@ fn emit_aligned_sum_a64(a: &mut Asm) {
     a.fadd_s(VReg::V0, VReg::V0, VReg::V2);
 }
 
-fn emit_fmac(a: &mut Asm, w: Word, guards: &mut BlockGuards) {
+fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
     let fs = w.rd();
     let ft = w.rt();
     let fd = w.sa() as usize;
@@ -4595,10 +4628,12 @@ fn emit_fmac(a: &mut Asm, w: Word, guards: &mut BlockGuards) {
         lbl_done,
         product,
         sum,
+        dirty_mask: ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK,
+        valid_mask: ra.valid_mask & CALLER_SAVED_SLOT_MASK,
     })));
 }
 
-fn emit_fpu_cold(a: &mut Asm, cold: FpuCold) {
+fn emit_fpu_cold(a: &mut Asm, cold: FpuCold, ra: &EeRegAlloc) {
     let c = match cold {
         FpuCold::Fmac(c) => c,
         FpuCold::Compare { w, lbl_unordered, lbl_set } => {
@@ -4657,10 +4692,12 @@ fn emit_fpu_cold(a: &mut Asm, cold: FpuCold) {
         a.b_cond(Cond::Eq, special.lbl_right);
     }
     a.bind(c.lbl_helper);
+    ra.emit_flush_mask(a, c.dirty_mask);
     a.mov_reg64(Reg::X0, REG_CTX);
     a.mov_imm32(Reg::X1, c.w.0);
     a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP1_HELPER);
     a.blr(SCR_TMP);
+    ra.emit_reload_mask(a, c.valid_mask);
     a.b(c.lbl_done);
 
     a.bind(c.lbl_clear);
@@ -5476,6 +5513,8 @@ fn emit_read_from_base(
     cycles_before: u32,
     base: Reg,
     ra: &EeRegAlloc,
+    caller_dirty: u16,
+    caller_valid: u16,
 ) {
     match opc {
         op::LB => {
@@ -5636,6 +5675,7 @@ fn emit_read_from_base(
             }
             a.b(lbl_done);
             a.bind(lbl_helper);
+            ra.emit_flush_mask(a, caller_dirty);
             a.str_q_imm(VReg::V0, REG_CTX, OFF_TMP_QWORD);
             a.mov_reg64(Reg::X0, REG_CTX);
             a.movz32(Reg::X1, rt as u16, 0);
@@ -5644,13 +5684,16 @@ fn emit_read_from_base(
             } else {
                 a.mov_reg64(Reg::X2, REG_CYC);
             }
-            emit_blr_with_host_fpcr(a, OFF_LQC2_HELPER);
+            a.ldr64_imm(SCR_TMP, REG_CTX, OFF_LQC2_HELPER);
+            a.blr(SCR_TMP);
+            ra.emit_reload_mask(a, caller_valid);
             a.bind(lbl_done);
         }
         _ => unreachable!(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_write_to_base(
     a: &mut Asm,
     opc: u8,
@@ -5658,10 +5701,23 @@ fn emit_write_to_base(
     cycles_before: u32,
     base: Reg,
     ra: &EeRegAlloc,
+    caller_dirty: u16,
+    caller_valid: u16,
 ) {
-    emit_write_to_base_with_reload(a, opc, rt, cycles_before, base, OFF_SCRATCHPAD_PTR, ra);
+    emit_write_to_base_with_reload(
+        a,
+        opc,
+        rt,
+        cycles_before,
+        base,
+        OFF_SCRATCHPAD_PTR,
+        ra,
+        caller_dirty,
+        caller_valid,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_write_to_base_with_reload(
     a: &mut Asm,
     opc: u8,
@@ -5670,6 +5726,8 @@ fn emit_write_to_base_with_reload(
     base: Reg,
     reload_off: u32,
     ra: &EeRegAlloc,
+    caller_dirty: u16,
+    caller_valid: u16,
 ) {
     match opc {
         op::SB => {
@@ -5788,6 +5846,7 @@ fn emit_write_to_base_with_reload(
             a.ldr_q_imm(VReg::V0, SCR2, (rt as u32) * 16);
             a.b(lbl_write);
             a.bind(lbl_helper);
+            ra.emit_flush_mask(a, caller_dirty);
             a.str32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
             a.mov_reg64(Reg::X0, REG_CTX);
             a.movz32(Reg::X1, rt as u16, 0);
@@ -5796,7 +5855,9 @@ fn emit_write_to_base_with_reload(
             } else {
                 a.mov_reg64(Reg::X2, REG_CYC);
             }
-            emit_blr_with_host_fpcr(a, OFF_SQC2_HELPER);
+            a.ldr64_imm(SCR_TMP, REG_CTX, OFF_SQC2_HELPER);
+            a.blr(SCR_TMP);
+            ra.emit_reload_mask(a, caller_valid);
             a.ldr32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
             a.ldr_q_imm(VReg::V0, REG_CTX, OFF_TMP_QWORD);
             a.bind(lbl_write);
@@ -5983,7 +6044,16 @@ fn emit_load(
         && let Some(ga) = emit_group_address(a, w, in_delay_slot, cycles_before, ra, guards)
     {
         let dirty_before = ra.current_dirty_mask();
-        emit_read_from_base(a, opc, rt, cycles_before, ga.base, ra);
+        emit_read_from_base(
+            a,
+            opc,
+            rt,
+            cycles_before,
+            ga.base,
+            ra,
+            dirty_before & CALLER_SAVED_SLOT_MASK,
+            ra.valid_mask & CALLER_SAVED_SLOT_MASK,
+        );
         if matches!(opc, op::LB | op::LBU | op::LH | op::LHU | op::LW | op::LWU | op::LD) && rt != 0
         {
             ra.mark_written(rt);
@@ -6087,7 +6157,16 @@ fn emit_load(
                 _ => unreachable!(),
             }
         } else {
-            emit_read_from_base(a, opc, rt, cycles_before, REG_RAM, ra);
+            emit_read_from_base(
+                a,
+                opc,
+                rt,
+                cycles_before,
+                REG_RAM,
+                ra,
+                dirty_before & CALLER_SAVED_SLOT_MASK,
+                ra.valid_mask & CALLER_SAVED_SLOT_MASK,
+            );
         }
         a.bind(lbl_done);
     } else {
@@ -6099,7 +6178,16 @@ fn emit_load(
         } else {
             REG_RAM
         };
-        emit_read_from_base(a, opc, rt, cycles_before, base, ra);
+        emit_read_from_base(
+            a,
+            opc,
+            rt,
+            cycles_before,
+            base,
+            ra,
+            dirty_before & CALLER_SAVED_SLOT_MASK,
+            ra.valid_mask & CALLER_SAVED_SLOT_MASK,
+        );
         a.bind(lbl_done);
     }
     if matches!(opc, op::LB | op::LBU | op::LH | op::LHU | op::LW | op::LWU | op::LD) && rt != 0 {
@@ -6183,7 +6271,17 @@ fn emit_store(
             let dirty_before = ra.current_dirty_mask();
             let valid_before = ra.valid_mask;
             let reload_off = if ga.lbl_io.is_some() { OFF_SCRATCHPAD_PTR } else { OFF_RAM_PTR };
-            emit_write_to_base_with_reload(a, opc, rt, cycles_before, ga.base, reload_off, ra);
+            emit_write_to_base_with_reload(
+                a,
+                opc,
+                rt,
+                cycles_before,
+                ga.base,
+                reload_off,
+                ra,
+                dirty_before & CALLER_SAVED_SLOT_MASK,
+                valid_before & CALLER_SAVED_SLOT_MASK,
+            );
             if let Some(lbl_io) = ga.lbl_io {
                 let lbl_done = a.new_label();
                 let lbl_io_exit = a.new_label();
@@ -6372,7 +6470,17 @@ fn emit_store(
         } else {
             REG_RAM
         };
-        emit_write_to_base_with_reload(a, opc, rt, cycles_before, base, OFF_RAM_PTR, ra);
+        emit_write_to_base_with_reload(
+            a,
+            opc,
+            rt,
+            cycles_before,
+            base,
+            OFF_RAM_PTR,
+            ra,
+            dirty_before & CALLER_SAVED_SLOT_MASK,
+            valid_before & CALLER_SAVED_SLOT_MASK,
+        );
         a.bind(lbl_done);
     }
 }
@@ -6442,7 +6550,16 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
             }
         } else {
             a.ldr64_imm(SCR5, REG_CTX, OFF_RAM_PTR);
-            emit_read_from_base(a, stub.opc, stub.rt, stub.cycles_before, SCR5, ra);
+            emit_read_from_base(
+                a,
+                stub.opc,
+                stub.rt,
+                stub.cycles_before,
+                SCR5,
+                ra,
+                stub.dirty_mask & CALLER_SAVED_SLOT_MASK,
+                stub.reload_mask & CALLER_SAVED_SLOT_MASK,
+            );
             a.b(stub.lbl_done);
         }
     }
@@ -6455,17 +6572,37 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
         a.ldr64_imm(SCR1, REG_CTX, OFF_LAST_FAULT_PC);
         a.cbz64(SCR1, lbl_no_spr_bp);
         a.str32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
+        ra.emit_flush_mask(a, stub.dirty_mask & CALLER_SAVED_SLOT_MASK);
         a.mov_reg64(Reg::X0, REG_CTX);
         emit_blr_with_host_fpcr(a, OFF_BACKPATCH_HELPER);
+        ra.emit_reload_mask(a, stub.reload_mask & CALLER_SAVED_SLOT_MASK);
         a.ldr32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
         a.bind(lbl_no_spr_bp);
     }
     a.ldr64_imm(SCR5, REG_CTX, OFF_SCRATCHPAD_PTR);
     a.cbz64(SCR5, lbl_io);
     if stub.is_store {
-        emit_write_to_base(a, stub.opc, stub.rt, stub.cycles_before, SCR5, ra);
+        emit_write_to_base(
+            a,
+            stub.opc,
+            stub.rt,
+            stub.cycles_before,
+            SCR5,
+            ra,
+            stub.dirty_mask & CALLER_SAVED_SLOT_MASK,
+            stub.reload_mask & CALLER_SAVED_SLOT_MASK,
+        );
     } else {
-        emit_read_from_base(a, stub.opc, stub.rt, stub.cycles_before, SCR5, ra);
+        emit_read_from_base(
+            a,
+            stub.opc,
+            stub.rt,
+            stub.cycles_before,
+            SCR5,
+            ra,
+            stub.dirty_mask & CALLER_SAVED_SLOT_MASK,
+            stub.reload_mask & CALLER_SAVED_SLOT_MASK,
+        );
     }
     a.b(stub.lbl_done);
 
@@ -6498,9 +6635,12 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
         a.b(stub.lbl_io_exit);
 
         a.bind(lbl_io_ok);
-        if !stub.is_store && stub.rt != 0 {
-            ra.emit_reload_mask(a, stub.reload_mask);
-        }
+        let reload = if !stub.is_store && stub.rt != 0 {
+            stub.reload_mask
+        } else {
+            stub.reload_mask & CALLER_SAVED_SLOT_MASK
+        };
+        ra.emit_reload_mask(a, reload);
         a.b(stub.lbl_done);
     }
 
@@ -6542,8 +6682,10 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
             a.ldr64_imm(SCR1, REG_CTX, OFF_LAST_FAULT_PC);
             a.cbz64(SCR1, lbl_no_bp);
             a.str32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
+            ra.emit_flush_mask(a, stub.dirty_mask & CALLER_SAVED_SLOT_MASK);
             a.mov_reg64(Reg::X0, REG_CTX);
             emit_blr_with_host_fpcr(a, OFF_BACKPATCH_HELPER);
+            ra.emit_reload_mask(a, stub.reload_mask & CALLER_SAVED_SLOT_MASK);
             a.ldr32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
             a.bind(lbl_no_bp);
             a.ldr64_imm(SCR5, REG_CTX, OFF_RAM_PTR);
@@ -6555,6 +6697,8 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
                 SCR5,
                 OFF_RAM_PTR,
                 ra,
+                stub.dirty_mask & CALLER_SAVED_SLOT_MASK,
+                stub.reload_mask & CALLER_SAVED_SLOT_MASK,
             );
             a.b(stub.lbl_done);
         }

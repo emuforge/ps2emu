@@ -45,7 +45,7 @@ const POLL: Cycle = 4096;
 /// The longest run of quadwords merged into one item.
 const MERGE: u32 = 64;
 /// How far VU1 may be behind VIF1 while neither waits for the other.
-const VU_SLICE: Cycle = 256;
+const VU_SLICE: Cycle = 2048;
 /// A status poll joins when the last join is this old: the EE only waits then, so
 /// letting it run ahead gains nothing and makes the wait longer.
 const POLL_JOIN: Cycle = 2048;

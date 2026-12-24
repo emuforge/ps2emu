@@ -904,9 +904,121 @@ impl VuJit {
         {
             return None;
         }
+        if !vu.fmac.is_active() {
+            let slot = usize::from(tpc >> 3);
+            let ptr = self.programs[self.active_prog].dispatch[slot];
+            if ptr != self.exit_uncompiled_trampoline && ptr != self.exit_interp_trampoline {
+                self.run_vu0_single_block_fast(vu, ptr, tpc, end);
+                debug_assert!(!vu.running && vu.at == end);
+                return Some(end - 1);
+            }
+        }
         self.catch_up_until_cop2_ready_ex(vu, end, false);
         debug_assert!(!vu.running && vu.at == end);
         Some(end - 1)
+    }
+
+    /// Zero-marshalling fast entry for clean single-block VU0 microprograms
+    /// (`!fdiv.busy`, `!fmac.is_active()`, `!e_delay`, `!branch_pending`).
+    #[inline]
+    fn run_vu0_single_block_fast(&mut self, vu: &mut Vu, ptr: *const u8, tpc: u16, end: Cycle) {
+        vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
+        vu.vi[0] = 0;
+        {
+            let ctx = &mut *self.ctx;
+            ctx.vf_ptr = vu.vf.as_mut_ptr();
+            ctx.vi_ptr = vu.vi.as_mut_ptr();
+            ctx.data_ptr = vu.data.as_mut_ptr();
+            ctx.acc_ptr = &raw mut vu.acc;
+            ctx.cycles = vu.at;
+            ctx.limit = end;
+            ctx.fdiv_ready_at = u64::MAX;
+            ctx.q = vu.q;
+            ctx.pending_q = vu.fdiv.pending_q;
+            ctx.i_reg = vu.i;
+            ctx.clip_flags = vu.clip_flags & 0x00FF_FFFF;
+            ctx.mac_flags = u32::from(vu.mac_flags);
+            ctx.status_flags = u32::from(vu.status_flags);
+            ctx.tpc = u32::from(tpc);
+            ctx.br_target = 0;
+            ctx.exit_reason = EXIT_LIMIT;
+            ctx.vif_itop = vu.signals.vif_itop;
+            ctx.branch_pending = 0;
+            ctx.interlock_released = 0;
+        }
+        self.stats.entries += 1;
+        let ctx_ptr: *mut VuJitContext = &mut *self.ctx;
+        // SAFETY: `ptr` is valid compiled AArch64 code for this program and all
+        // pointers in `ctx_ptr` remain uniquely borrowed for the synchronous call.
+        unsafe {
+            (self.enter_fn)(ctx_ptr, ptr);
+        }
+        let end_at = self.ctx.cycles;
+        vu.at = end_at;
+        vu.tpc = (self.ctx.tpc as u16) & self.code_mask;
+        vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
+        vu.vi[0] = 0;
+        vu.q = self.ctx.q;
+        vu.i = self.ctx.i_reg;
+        vu.clip_flags = self.ctx.clip_flags & 0x00FF_FFFF;
+        vu.mac_flags = self.ctx.mac_flags as u16;
+        vu.status_flags = self.ctx.status_flags as u16;
+        if self.ctx.mac_p_at[0] != u64::MAX {
+            let mut next_slot = 0usize;
+            for k in (0..4).rev() {
+                let at = self.ctx.mac_p_at[k];
+                if at == u64::MAX {
+                    continue;
+                }
+                let val = self.ctx.mac_p_val[k] as u16;
+                if at <= end_at {
+                    vu.mac_flags = val;
+                    update_status_from_mac(&mut vu.status_flags, val);
+                } else if next_slot < 4 {
+                    let s = &mut vu.fmac.flags[next_slot];
+                    s.cycles_left = (at - end_at).min(4) as u8;
+                    s.update_mac = true;
+                    s.mac = val;
+                    s.update_clip = false;
+                    s.clip_bits = 0;
+                    next_slot += 1;
+                }
+            }
+            self.ctx.mac_p_at = [u64::MAX; 4];
+            self.ctx.mac_p_val = [0; 4];
+        }
+        if self.ctx.clip_p_at[0] != u64::MAX {
+            for k in (0..4).rev() {
+                let at = self.ctx.clip_p_at[k];
+                if at == u64::MAX {
+                    continue;
+                }
+                let bits = (self.ctx.clip_p_bits[k] & 0x3F) as u8;
+                if at <= end_at {
+                    vu.clip_flags = ((vu.clip_flags << 6) | u32::from(bits)) & 0x00FF_FFFF;
+                } else {
+                    let rem = (at - end_at).min(4) as u8;
+                    let idx = vu
+                        .fmac
+                        .flags
+                        .iter()
+                        .position(|e| e.cycles_left == rem && !e.update_clip)
+                        .or_else(|| vu.fmac.flags.iter().position(|e| e.cycles_left == 0));
+                    if let Some(idx) = idx {
+                        let s = &mut vu.fmac.flags[idx];
+                        s.cycles_left = rem;
+                        s.update_clip = true;
+                        s.clip_bits = bits;
+                    }
+                }
+            }
+            self.ctx.clip_p_at = [u64::MAX; 4];
+            self.ctx.clip_p_bits = [0; 4];
+        }
+        if self.ctx.exit_reason == EXIT_EBIT_DONE {
+            vu.running = false;
+            vu.e_delay = false;
+        }
     }
 
     /// Advances VU0 up to `to`, stopping when VU0 micro-mode (and optionally FDIV) finishes.
@@ -2383,12 +2495,17 @@ fn emit_trampolines(
     code: &mut CodeMemory,
     asm: &mut Asm,
 ) -> Result<(EnterFn, *const u8, *const u8, *const u8, *const u8), String> {
-    // 1. Exit trampoline: save cycles + live ACC, restore host FPCR, D8..D15, X19..X30, ret.
+    // 1. Exit trampoline: save cycles + live ACC, restore host FPCR (only if changed), D8..D15, X19..X30, ret.
     asm.clear();
     asm.str64_imm(REG_CYCLES, REG_CTX, OFF_CYCLES);
     asm.ldr64_imm(Reg::X0, REG_CTX, OFF_ACC_PTR);
     asm.str_q_imm(V_ACC, Reg::X0, 0);
+    asm.mov_imm32(Reg::X0, VU_FPCR);
+    let lbl_skip_restore_fpcr = asm.new_label();
+    asm.cmp_reg32(REG_SAVED_FPCR, Reg::X0);
+    asm.b_cond(Cond::Eq, lbl_skip_restore_fpcr);
     asm.msr_fpcr(REG_SAVED_FPCR);
+    asm.bind(lbl_skip_restore_fpcr);
     asm.ldp_d_imm(VReg::V8, VReg::V9, Reg::Sp, 96);
     asm.ldp_d_imm(VReg::V10, VReg::V11, Reg::Sp, 112);
     asm.ldp_d_imm(VReg::V12, VReg::V13, Reg::Sp, 128);
@@ -2456,7 +2573,11 @@ fn emit_trampolines(
     asm.mov_reg64(Reg::X16, Reg::X1);
     asm.mrs_fpcr(REG_SAVED_FPCR);
     asm.mov_imm32(Reg::X0, VU_FPCR);
+    let lbl_skip_set_fpcr = asm.new_label();
+    asm.cmp_reg32(REG_SAVED_FPCR, Reg::X0);
+    asm.b_cond(Cond::Eq, lbl_skip_set_fpcr);
     asm.msr_fpcr(Reg::X0);
+    asm.bind(lbl_skip_set_fpcr);
     asm.ldr64_imm(REG_VF, REG_CTX, OFF_VF_PTR);
     asm.ldr64_imm(REG_VI, REG_CTX, OFF_VI_PTR);
     asm.ldr64_imm(REG_CYCLES, REG_CTX, OFF_CYCLES);
