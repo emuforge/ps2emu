@@ -26,8 +26,10 @@ pub struct VuJitStats {
     pub blocks_compiled: u64,
     /// Total native JIT entries.
     pub entries: u64,
-    /// Total full code-cache invalidations due to VU code memory writes or loads.
+    /// Times that all compiled code was dropped, for a reset or a loaded state.
     pub flushes: u64,
+    /// Times that the oldest part of the compiled code was dropped to make room.
+    pub parts_dropped: u64,
     /// Cycles stepped via the exact interpreter fallback.
     pub interp_cycles: u64,
     /// Last VU `tpc` that forced an interpreter fallback (diagnostic).

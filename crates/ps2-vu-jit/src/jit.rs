@@ -9,6 +9,7 @@
 use core::mem::offset_of;
 
 use forge_jit_memory::CodeMemory;
+use ps2_code_parts::{CodeParts, Dropped};
 use ps2_types::Cycle;
 use ps2_types::sched::Timed;
 use ps2_vu::float;
@@ -20,12 +21,12 @@ use ps2_vu::{FMAC_LATENCY, Unit, Vu, eval_efu, for_each_fmac_read, for_each_fmac
 use crate::VuJitStats;
 use crate::x64::{Asm, Cc, Label, Reg, V, Xmm};
 
-/// Executable code cache capacity per VU (8 MiB virtual; demand-paged so up to
-/// `MAX_CACHED_PROGRAMS` microprograms stay resident across `VIF MPG` swaps).
-const CODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// The memory for the compiled code of a unit ([`CodeParts`]).
+const CODE_PARTS: usize = 8;
+const CODE_PART_BYTES: usize = 1024 * 1024;
 
-/// Maximum number of distinct content-hashed VU microprogram images cached
-/// concurrently before resetting the shared code cache.
+/// How many contents of the program memory have compiled code. One more takes the place of the
+/// one that was not run for longest.
 const MAX_CACHED_PROGRAMS: usize = 64;
 
 /// Maximum 64-bit VU instruction pairs compiled into one basic block.
@@ -223,6 +224,8 @@ type EnterFn = unsafe extern "C" fn(*mut VuJitContext, *const u8);
 #[derive(Clone, Copy)]
 struct VuLinkSite {
     site: *const u8,
+    /// The jump there while the block that it leads to is not compiled.
+    unlinked: [u8; 5],
 }
 
 #[derive(Clone, Copy)]
@@ -316,6 +319,8 @@ struct ReleaseAtEnd {
 
 /// One content-hashed compiled VU microprogram sharing the parent `CodeMemory`.
 struct CachedProgram {
+    /// When it was last chosen, for [`VuJit::select_or_create_program`].
+    chosen: u64,
     hash: u64,
     code_snapshot: Vec<u8>,
     dispatch: Vec<*const u8>,
@@ -345,7 +350,7 @@ pub struct VuJit {
     slots: usize,
     code_mask: u16,
     data_qw_mask: u32,
-    code: CodeMemory,
+    code: CodeParts,
     enter_fn: EnterFn,
     exit_trampoline: *const u8,
     exit_uncompiled_trampoline: *const u8,
@@ -353,6 +358,8 @@ pub struct VuJit {
     exit_near_limit_trampoline: *const u8,
     programs: Vec<CachedProgram>,
     active_prog: usize,
+    /// Counts the times that another program was chosen.
+    chosen: u64,
     active_reads_mac: bool,
     active_reads_status: bool,
     ctx: Box<VuJitContext>,
@@ -370,7 +377,7 @@ impl core::fmt::Debug for VuJit {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("VuJit")
             .field("unit", &self.unit)
-            .field("code_used", &self.code.used())
+            .field("code_used", &self.code.memory.used())
             .field("stats", &self.stats)
             .finish()
     }
@@ -1084,22 +1091,29 @@ impl VuJit {
     /// Allocates W^X code memory via `forge-jit-memory` and emits entry/exit
     /// trampolines for the given vector unit (`Unit::Vu0` or `Unit::Vu1`).
     pub fn new(unit: Unit) -> Result<Self, String> {
+        Self::with_code_parts(unit, CODE_PARTS, CODE_PART_BYTES)
+    }
+
+    /// With a memory for compiled code of another size.
+    fn with_code_parts(unit: Unit, count: usize, part_len: usize) -> Result<Self, String> {
         let mem_len = unit.mem_len();
         let slots = mem_len / 8;
         let code_mask = ((mem_len - 1) & !7) as u16;
         let data_qw_mask = ((mem_len / 16) - 1) as u32;
 
-        let mut code = CodeMemory::new(CODE_CACHE_BYTES)
+        let mut code = CodeParts::new(count, part_len)
             .map_err(|e| format!("forge-jit-memory allocation failed: {e}"))?;
         let mut asm = Asm::new();
-        let [float_thunk, scaled_mul, scaled_add] = push_float_routines(&mut code, &mut asm)?;
+        let [float_thunk, scaled_mul, scaled_add] =
+            push_float_routines(&mut code.memory, &mut asm)?;
         let (
             enter_fn,
             exit_trampoline,
             exit_uncompiled_trampoline,
             exit_interp_trampoline,
             exit_near_limit_trampoline,
-        ) = emit_trampolines(&mut code, &mut asm)?;
+        ) = emit_trampolines(&mut code.memory, &mut asm)?;
+        code.begin();
 
         let ctx = Box::new(VuJitContext {
             lane_masks: build_lane_masks(),
@@ -1183,6 +1197,7 @@ impl VuJit {
             exit_near_limit_trampoline,
             programs: Vec::with_capacity(MAX_CACHED_PROGRAMS),
             active_prog: 0,
+            chosen: 0,
             active_reads_mac: unit == Unit::Vu0,
             active_reads_status: unit == Unit::Vu0,
             ctx,
@@ -1200,18 +1215,19 @@ impl VuJit {
 
     /// Invalidates all compiled microprogram blocks and resets the code cache.
     pub fn invalidate_all(&mut self) {
-        self.code.reset();
+        self.code.memory.reset();
         let (
             enter_fn,
             exit_trampoline,
             exit_uncompiled_trampoline,
             exit_interp_trampoline,
             exit_near_limit_trampoline,
-        ) = emit_trampolines(&mut self.code, &mut self.asm)
+        ) = emit_trampolines(&mut self.code.memory, &mut self.asm)
             .expect("vu-jit trampolines fit in code cache");
         [self.ctx.float_thunk, self.ctx.scaled_mul, self.ctx.scaled_add] =
-            push_float_routines(&mut self.code, &mut self.asm)
+            push_float_routines(&mut self.code.memory, &mut self.asm)
                 .expect("vu-jit routines fit in code cache");
+        self.code.begin();
         self.enter_fn = enter_fn;
         self.exit_trampoline = exit_trampoline;
         self.exit_uncompiled_trampoline = exit_uncompiled_trampoline;
@@ -1228,9 +1244,47 @@ impl VuJit {
         self.stats.flushes += 1;
     }
 
+    /// The key of an address of the active program in [`CodeParts`], and of a block there.
+    fn key(&self, tpc: u16, short: bool) -> u32 {
+        (self.active_prog as u32) << 16 | u32::from(tpc) | u32::from(short)
+    }
+
+    /// Takes away all that leads to the blocks of a part of the memory.
+    fn drop_part(&mut self, old: &Dropped) {
+        for &key in &old.targets {
+            if let Some(prog) = self.programs.get_mut((key >> 16) as usize) {
+                prog.incoming_links[(key & 0xFFFF) as usize >> 3].retain(|l| !old.contains(l.site));
+            }
+        }
+        // The number of a program can have gone to another one: only what is in the part counts.
+        for &(key, code) in &old.blocks {
+            let Some(prog) = self.programs.get_mut((key >> 16) as usize) else { continue };
+            let slot = (key & 0xFFFF) as usize >> 3;
+            if key & 1 != 0 {
+                if prog.short_dispatch[slot] == code {
+                    prog.short_dispatch[slot] = self.exit_near_limit_trampoline;
+                }
+                continue;
+            }
+            if prog.dispatch[slot] != code {
+                continue;
+            }
+            prog.dispatch[slot] = self.exit_uncompiled_trampoline;
+            prog.block_cycles[slot] = 0;
+            prog.release_at_end.remove(&(key as u16));
+            for link in &prog.incoming_links[slot] {
+                // SAFETY: compiled code does not run while blocks are compiled, and `site` is a
+                // jump in a block that stays.
+                unsafe {
+                    let _ = self.code.memory.patch(link.site, &link.unlinked);
+                }
+            }
+        }
+        self.stats.parts_dropped += 1;
+    }
+
     /// Selects an existing content-hashed `CachedProgram` matching `code`, or
-    /// creates a new cache entry (flushing only when all `MAX_CACHED_PROGRAMS`
-    /// slots or `CodeMemory` are full).
+    /// creates a new cache entry.
     fn select_or_create_program(&mut self, code: &[u8]) {
         let hash = hash_vu_code(code);
         if !self.programs.is_empty() {
@@ -1246,7 +1300,9 @@ impl VuJit {
                 .position(|p| p.hash == hash && p.code_snapshot.as_slice() == code)
             {
                 self.active_prog = idx;
-                let prog = &self.programs[idx];
+                self.chosen += 1;
+                let prog = &mut self.programs[idx];
+                prog.chosen = self.chosen;
                 self.active_reads_mac = prog.code_reads_mac;
                 self.active_reads_status = prog.code_reads_status;
                 self.ctx.dispatch_ptr = prog.dispatch.as_ptr();
@@ -1254,14 +1310,11 @@ impl VuJit {
                 return;
             }
         }
-        if self.programs.len() >= MAX_CACHED_PROGRAMS
-            || self.code.used() + 65_536 > self.code.capacity()
-        {
-            self.invalidate_all();
-        }
         let (code_reads_mac, code_reads_status) =
             if self.unit == Unit::Vu1 { scan_code_flag_reads(code) } else { (true, true) };
+        self.chosen += 1;
         let prog = CachedProgram {
+            chosen: self.chosen,
             hash,
             code_snapshot: code.to_vec(),
             dispatch: vec![self.exit_uncompiled_trampoline; self.slots],
@@ -1274,8 +1327,16 @@ impl VuJit {
             code_reads_mac,
             code_reads_status,
         };
-        let idx = self.programs.len();
-        self.programs.push(prog);
+        let idx = if self.programs.len() < MAX_CACHED_PROGRAMS {
+            self.programs.push(prog);
+            self.programs.len() - 1
+        } else {
+            let oldest = |i: &usize| self.programs[*i].chosen;
+            let idx = (0..MAX_CACHED_PROGRAMS).min_by_key(oldest).unwrap_or(0);
+            // Its code stays until its part is dropped, but nothing leads there any more.
+            self.programs[idx] = prog;
+            idx
+        };
         self.active_prog = idx;
         let prog = &self.programs[idx];
         self.active_reads_mac = prog.code_reads_mac;
@@ -2205,9 +2266,8 @@ impl VuJit {
         start_tpc: u16,
         step_checked: bool,
     ) -> *const u8 {
-        if self.code.used() + 32_768 > self.code.capacity() {
-            self.invalidate_all();
-            self.select_or_create_program(code);
+        if let Some(old) = self.code.make_room() {
+            self.drop_part(&old);
         }
 
         let mask = self.code_mask;
@@ -2865,29 +2925,37 @@ impl VuJit {
             }
         }
 
-        self.code.align(16);
         let bytes = self.asm.finish();
         let Some(ptr) = self.code.push(bytes) else {
-            self.invalidate_all();
-            self.select_or_create_program(code);
             return self.exit_interp_trampoline;
         };
+        let unlinked = |site_off: usize| std::array::from_fn(|i| bytes[site_off + i]);
+        let links: Vec<_> = pending_links
+            .iter()
+            .map(|pl| {
+                let site = ptr.wrapping_add(pl.site_off);
+                (VuLinkSite { site, unlinked: unlinked(pl.site_off) }, pl.target_tpc)
+            })
+            .collect();
         self.stats.blocks_compiled += 1;
+        let key = self.key(start_tpc, step_checked);
+        let first = self.key(0, false);
+        let targets = links.iter().map(|l| first | u32::from(l.1));
+        self.code.note(key, ptr, targets);
 
         let prog = &mut self.programs[self.active_prog];
         if step_checked {
             prog.short_dispatch[slot] = ptr;
-            for pl in pending_links {
-                let site = ptr.wrapping_add(pl.site_off);
-                let tslot = usize::from(pl.target_tpc >> 3);
-                prog.incoming_links[tslot].push(VuLinkSite { site });
+            for (link, target_tpc) in links {
+                let tslot = usize::from(target_tpc >> 3);
+                prog.incoming_links[tslot].push(link);
                 let tptr = prog.dispatch[tslot];
                 if tptr != self.exit_uncompiled_trampoline && tptr != self.exit_interp_trampoline {
-                    let patch = make_jmp_rel32(site, tptr);
+                    let patch = make_jmp_rel32(link.site, tptr);
                     // SAFETY: Nothing executes in `self.code` during compilation,
-                    // and `site` points to the 5-byte `0xE9 rel32` just pushed.
+                    // and `link.site` points to the 5-byte `0xE9 rel32` just pushed.
                     unsafe {
-                        let _ = self.code.patch(site, &patch);
+                        let _ = self.code.memory.patch(link.site, &patch);
                     }
                 }
             }
@@ -2900,17 +2968,16 @@ impl VuJit {
             prog.release_at_end.insert(start_tpc, release);
         }
 
-        for pl in pending_links {
-            let site = ptr.wrapping_add(pl.site_off);
-            let tslot = usize::from(pl.target_tpc >> 3);
-            prog.incoming_links[tslot].push(VuLinkSite { site });
+        for (link, target_tpc) in links {
+            let tslot = usize::from(target_tpc >> 3);
+            prog.incoming_links[tslot].push(link);
             let tptr = prog.dispatch[tslot];
             if tptr != self.exit_uncompiled_trampoline && tptr != self.exit_interp_trampoline {
-                let patch = make_jmp_rel32(site, tptr);
+                let patch = make_jmp_rel32(link.site, tptr);
                 // SAFETY: Nothing executes in `self.code` during `compile_block`,
-                // and `site` points to the 5-byte `0xE9 rel32` just pushed.
+                // and `link.site` points to the 5-byte `0xE9 rel32` just pushed.
                 unsafe {
-                    let _ = self.code.patch(site, &patch);
+                    let _ = self.code.memory.patch(link.site, &patch);
                 }
             }
         }
@@ -2919,7 +2986,7 @@ impl VuJit {
             // SAFETY: Nothing executes in `self.code` during `compile_block`,
             // and `ls.site` is a valid 5-byte `jmp rel32` site in `self.code`.
             unsafe {
-                let _ = self.code.patch(ls.site, &patch);
+                let _ = self.code.memory.patch(ls.site, &patch);
             }
         }
         ptr
@@ -7459,5 +7526,105 @@ mod tests {
         //   an earlier block is not known when a block is compiled.
         // JR and JALR are in 30 of them, and in 581 if such a jump does not look at its target.
         assert!(inexact <= 135, "{inexact} of 6000 runs take another time: {classes:?}");
+    }
+
+    /// More blocks than fit, over and over, of programs that change places in memory: only a
+    /// part of them goes at a time, and nothing leads to what is gone.
+    #[test]
+    fn a_full_memory_loses_one_part_at_a_time() {
+        let mut seed = 0x6C07_8965u32;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) % n
+        };
+        const PART: usize = 64 * 1024;
+        let mut jit = VuJit::with_code_parts(Unit::Vu1, 3, PART).expect("VuJit initializes");
+        let mut programs = Vec::new();
+        for _ in 0..3 {
+            let mut vu = Vu::new(Unit::Vu1);
+            vu.vf[1..8].fill([f(1.5), f(-2.0), f(0.25), f(0.5)]);
+            let count = 1200;
+            for idx in 0..count {
+                let (d, ft, fs, fd) = (1 + rnd(15), 1 + rnd(5), 1 + rnd(5), 1 + rnd(5));
+                let s1 = d << 21 | ft << 16 | fs << 11 | fd << 6;
+                let mut u = match rnd(4) {
+                    0 => s1 | 0x28, // ADD
+                    1 => s1 | 0x2C, // SUB
+                    2 => s1 | 0x2B, // MAX
+                    _ => enc_u_nop(UpperCtrl::default()),
+                };
+                let vi = 1 + rnd(3);
+                let l = match rnd(8) {
+                    0 if idx + 8 < count => 0x20 << 25 | (1 + rnd(5)), // B
+                    // IBNE and IBEQ, over some pairs
+                    1 if idx + 8 < count => 0x29 << 25 | vi << 11 | (1 + rnd(5)),
+                    2 if idx + 8 < count => 0x28 << 25 | vi << 11 | (1 + rnd(5)),
+                    3 => 0x40 << 25 | vi << 16 | vi << 11 | 1 << 6 | 0x32, // IADDI
+                    4 => d << 21 | ft << 16 | rnd(64),                     // LQ
+                    5 => 0x01 << 25 | d << 21 | fs << 11 | rnd(64),        // SQ
+                    _ => 0x8000_033C,
+                };
+                if idx + 1 == count {
+                    u |= 1 << 30;
+                }
+                vu.write_micro_pair(idx as usize, u, l);
+            }
+            programs.push(vu);
+        }
+        let mut before = jit.stats();
+        for round in 0..60 {
+            let n = rnd(3) as usize;
+            let mut a = programs[n].clone();
+            a.code_gen.0 = 1 + round;
+            a.vi[1..4].fill(rnd(4) as u16);
+            a.start_micro(0);
+            let mut b = a.clone();
+            while a.running {
+                a.step_one_cycle();
+            }
+            while b.running {
+                let to = b.at + 1 + u64::from(rnd(40));
+                jit.catch_up_until_cop2_ready_ex(&mut b, to, false);
+                let now = jit.stats();
+                assert!(now.parts_dropped - before.parts_dropped <= 1, "round {round}");
+                before = now;
+            }
+            assert_eq!((a.vf, a.vi), (b.vf, b.vi), "round {round}");
+            assert_eq!(a.data, b.data, "round {round}");
+        }
+        assert_eq!(before.flushes, 0);
+        assert!(before.parts_dropped > 20, "{}", before.parts_dropped);
+    }
+
+    /// More contents of the program memory than places for them: the one that was not run for
+    /// longest gives its place away, and the others keep their code.
+    #[test]
+    fn a_new_program_takes_the_place_of_the_oldest() {
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        let mut run = |n: u16| {
+            let mut vu = Vu::new(Unit::Vu1);
+            // IADDIU vi1, vi0, n
+            let l = 0x08 << 25 | 1 << 16 | u32::from(n);
+            vu.write_micro_pair(0, enc_u_nop(UpperCtrl { e: true, ..Default::default() }), l);
+            vu.write_micro_pair(1, enc_u_nop(UpperCtrl::default()), 0x8000_033C);
+            vu.code_gen.0 = 100 + u64::from(n);
+            vu.start_micro(0);
+            jit.catch_up(&mut vu, 50);
+            assert_eq!((vu.running, vu.vi[1]), (false, n));
+            jit.stats()
+        };
+        let most = MAX_CACHED_PROGRAMS as u16;
+        for n in 0..most {
+            run(n);
+        }
+        let full = run(0).blocks_compiled;
+        // It takes the place of program 1.
+        assert_eq!(run(most).blocks_compiled, full + 1);
+        assert_eq!(run(0).blocks_compiled, full + 1);
+        assert_eq!(run(2).blocks_compiled, full + 1);
+        let end = run(1);
+        assert_eq!((end.blocks_compiled, end.flushes), (full + 2, 0));
     }
 }

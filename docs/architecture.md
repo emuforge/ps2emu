@@ -20,6 +20,7 @@ the standalone app and headless tools.
 | `crates/ps2-ee` | The Emotion Engine's processor: the R5900 core, COP0 (exceptions, TLB, caches) and COP1 |
 | `crates/ps2-ee-jit` | Native `x86_64` (SSE2) and `AArch64` (128-bit NEON) dynamic recompiler for the R5900 Emotion Engine on `forge-jit-memory` (Linux, macOS, Windows, Android, iOS), with interpreter fallback on other targets |
 | `crates/ps2-bus` | The EE's bus: main RAM, the scratchpad, the DMAC, the interrupt controller and the timers |
+| `crates/ps2-code-parts` | The memory for compiled code of the EE's and the VUs' recompilers on `forge-jit-memory`: when it is full, only the oldest part of it is emptied |
 | `crates/ps2-vu` | VU0 and VU1, with their code and data memories |
 | `crates/ps2-vu-jit` | Native `x86_64` (SSE2) and `AArch64` (128-bit NEON) dynamic recompiler for VU0 and VU1 on `forge-jit-memory` (Linux, macOS, Windows, Android, iOS), with interpreter fallback on other targets |
 | `crates/ps2-vif` | VIF0 and VIF1 |
