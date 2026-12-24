@@ -472,3 +472,109 @@ fn random_programs_match_the_interpreter() {
     assert!(compiled * 10 >= programs * 9, "{compiled} of {programs} programs were compiled");
     assert!(programs < 100 || refused > 0, "no group was refused");
 }
+
+/// A float for the FPU, often at a distance from `near` where the host's sum changes its way.
+fn float(r: &mut Rng, near: u32) -> u32 {
+    let exponent = match r.below(4) {
+        0 => r.pick(&[0, 1, 2, 24, 126, 127, 128, 253, 254, 255]),
+        1 => r.below(256),
+        _ => {
+            let by = r.pick(&[0, 1, 2, 23, 24, 25, 61, 62, 63, 64, 65, 66, 127, 128, 192, 200]);
+            let near = near >> 23 & 0xFF;
+            if r.below(2) == 0 { (near + by).min(255) } else { near.saturating_sub(by) }
+        }
+    };
+    let fraction = match r.below(3) {
+        0 => r.pick(&[0, 1, 2, 3, 0x40_0000, 0x40_0002, 0x7F_FFFE, 0x7F_FFFF]),
+        _ => r.next() as u32 & 0x7F_FFFF,
+    };
+    (r.below(2) << 31) | (exponent << 23) | fraction
+}
+
+/// Each operation of the FPU's adder and multiplier on operands from a table.
+#[test]
+fn fpu_operations_match_the_interpreter() {
+    const ROWS: usize = 512;
+    const OPERATIONS: [u32; 19] = [
+        0, 1, 2, 0x18, 0x19, 0x1A, 0x1C, 0x1D, 0x1E, 0x1F, 0x24, 0x28, 0x29, 0x32, 0x34, 0x36, 5,
+        6, 7,
+    ];
+    let fpu = |f, fd, fs, ft| r_type(op::COP1, 0x10, ft, fs, fd, f);
+    let (mut bus_i, mut bus_j) = (Bus::new(), Bus::new());
+    let first = setting("PS2_EE_RANDOM_SEED", 1);
+    let programs = setting("PS2_EE_RANDOM_PROGRAMS", 400);
+    for seed in first..first + programs {
+        let r = &mut Rng(seed);
+        let f = OPERATIONS[seed as usize % OPERATIONS.len()];
+        let fd = 1 + r.below(3);
+        let words = [
+            i_type(op::LWC1, 16, 1, 0),
+            i_type(op::LWC1, 16, 2, 4),
+            i_type(op::LWC1, 16, 5, 8),
+            i_type(op::LW, 16, 8, 12),
+            // The accumulator from f5, f0 being 0.
+            fpu(0x18, 0, 5, 0),
+            r_type(op::COP1, 6, 8, 31, 0, 0),
+            fpu(f, fd, 1, 2),
+            r_type(op::COP1, 2, 9, 31, 0, 0),
+            // It is read as `f4 = ACC - f0 * f0`, which keeps the sign of a zero.
+            fpu(0x1D, 4, 0, 0),
+            i_type(op::SW, 17, 9, 0),
+            i_type(op::SWC1, 17, fd, 4),
+            i_type(op::SWC1, 17, 4, 8),
+            i_type(op::ADDIU, 16, 16, 16),
+            i_type(op::ADDIU, 17, 17, 16),
+            (u32::from(op::J) << 26) | (CODE >> 2),
+            0,
+        ];
+        let mut rows = Vec::with_capacity(ROWS * 4);
+        for _ in 0..ROWS {
+            let near = r.next() as u32;
+            let a = float(r, near);
+            let b = match r.below(12) {
+                0 => a,
+                1 => a ^ (1 << 31),
+                _ => float(r, a),
+            };
+            let product = ps2_ee::cop1::mul(a, b);
+            let acc = match r.below(6) {
+                0 => product,
+                1 => product ^ (1 << 31),
+                _ => float(r, product),
+            };
+            rows.extend([a, b, acc, r.next() as u32]);
+        }
+        for bus in [&mut bus_i, &mut bus_j] {
+            bus.write_words(CODE, &words);
+            bus.write_words(DATA, &rows);
+        }
+        let mut i = Ee::new();
+        map_memory(&mut i);
+        i.cop0.status = status::CU0 | status::CU1;
+        i.gpr[16] = Reg128::from_u64(u64::from(DATA));
+        i.gpr[17] = Reg128::from_u64(u64::from(DATA) + 0x1_0000);
+        i.pc = CODE;
+        i.next_pc = CODE + 4;
+        let mut j = i.clone();
+        let mut jit = EeJit::with_code_parts(2, 64 * 1024).expect("EeJit initializes");
+        let done = u64::from(DATA) + 16 * ROWS as u64;
+        while i.gpr[16].lo < done {
+            let stop = i.at + 200;
+            i.run_slice(stop, u32::MAX, u32::MAX, &mut bus_i, |_, _| stop);
+            jit.run_slice(&mut j, stop, u32::MAX, u32::MAX, &mut bus_j, |_, _| stop);
+        }
+        let results =
+            |bus: &Bus, n: usize| -> [u8; 16] { bus.get(DATA + 0x1_0000 + 16 * n as u32) };
+        for n in 0..ROWS {
+            assert!(
+                results(&bus_j, n) == results(&bus_i, n),
+                "seed {seed}, operation {f:02X}h to f{fd}, {:08X?}: {:02X?}, interpreted {:02X?}",
+                &rows[n * 4..n * 4 + 4],
+                results(&bus_j, n),
+                results(&bus_i, n)
+            );
+        }
+        compare(&j, &i, &format!("seed {seed}"));
+        assert!(jit.stats().entries > 0);
+    }
+}
