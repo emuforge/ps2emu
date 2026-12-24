@@ -15,6 +15,7 @@ use ash::vk;
 use ps2_gs::backend::{GsDeinterlaceMode, GsRenderConfig};
 use ps2_gs::crtc::DisplayCircuit;
 use ps2_gs::vram::{Psm, VRAM_LEN};
+use ps2_gs::words::WordList;
 
 #[cfg(unix)]
 use crate::share::{SharedFrame, SharedPresent, SharedRing};
@@ -28,17 +29,31 @@ use crate::{
     ZbKey, pack_u32s,
 };
 
-/// Maximum retained `vram_stage` capacity when recycling a `FrameBatch` (4 MiB).
-const MAX_RECYCLED_VRAM_STAGE_CAP: usize = VRAM_LEN;
+/// The lists of a [`FrameBatch`] and the buffers of a [`FrameSlot`] that the GPU reads them from.
+const VTX: usize = 0;
+const IDX: usize = 1;
+const META: usize = 2;
+const CLUT: usize = 3;
+const VRAM: usize = 4;
+/// How each is used, its bytes at the start, and its binding in `ds_gfx`.
+const UPLOADS: [(vk::BufferUsageFlags, usize, Option<u32>); 5] = [
+    (vk::BufferUsageFlags::STORAGE_BUFFER, INITIAL_VTX_CAP * VTX_BYTES, Some(4)),
+    (vk::BufferUsageFlags::INDEX_BUFFER, INITIAL_IDX_CAP * 4, None),
+    (vk::BufferUsageFlags::STORAGE_BUFFER, INITIAL_META_CAP * META_BYTES, Some(2)),
+    (vk::BufferUsageFlags::STORAGE_BUFFER, INITIAL_CLUT_SLOTS * CLUT_SLOT_WORDS * 4, Some(1)),
+    (vk::BufferUsageFlags::TRANSFER_SRC, VRAM_LEN, None),
+];
 
 /// Owned per-frame CPU draw/upload staging batch transferred from the EE thread
 /// to the dedicated GS worker thread and recycled to avoid per-frame allocations.
 pub(crate) struct FrameBatch {
-    pub(crate) vtx_staging: Vec<u32>,
-    pub(crate) idx_staging: Vec<u32>,
-    pub(crate) meta_staging: Vec<u32>,
-    pub(crate) clut_staging: Vec<u32>,
-    pub(crate) vram_stage: Vec<u8>,
+    pub(crate) vtx_staging: WordList,
+    pub(crate) idx_staging: WordList,
+    pub(crate) meta_staging: WordList,
+    pub(crate) clut_staging: WordList,
+    pub(crate) vram_stage: WordList,
+    /// What the five lists are in, by `VTX` to `VRAM`. See [`GpuWorker::take_uploads`].
+    buffers: [Option<Buffer>; 5],
     pub(crate) runs: Vec<DrawRun>,
     pub(crate) frame_cmds: Vec<FrameCmd>,
     pub(crate) vertex_count: u64,
@@ -47,11 +62,12 @@ pub(crate) struct FrameBatch {
 impl FrameBatch {
     pub(crate) fn new() -> Self {
         Self {
-            vtx_staging: Vec::with_capacity(INITIAL_VTX_CAP * VTX_WORDS),
-            idx_staging: Vec::with_capacity(INITIAL_IDX_CAP),
-            meta_staging: Vec::with_capacity(INITIAL_META_CAP * META_WORDS),
-            clut_staging: Vec::with_capacity(32 * CLUT_SLOT_WORDS),
-            vram_stage: Vec::with_capacity(256 * 1024),
+            vtx_staging: WordList::with_capacity(INITIAL_VTX_CAP * VTX_WORDS),
+            idx_staging: WordList::with_capacity(INITIAL_IDX_CAP),
+            meta_staging: WordList::with_capacity(INITIAL_META_CAP * META_WORDS),
+            clut_staging: WordList::with_capacity(32 * CLUT_SLOT_WORDS),
+            vram_stage: WordList::with_capacity(64 * 1024),
+            buffers: [const { None }; 5],
             runs: Vec::with_capacity(1024),
             frame_cmds: Vec::with_capacity(64),
             vertex_count: 0,
@@ -64,12 +80,20 @@ impl FrameBatch {
         self.meta_staging.clear();
         self.clut_staging.clear();
         self.vram_stage.clear();
-        if self.vram_stage.capacity() > MAX_RECYCLED_VRAM_STAGE_CAP {
-            self.vram_stage.shrink_to(MAX_RECYCLED_VRAM_STAGE_CAP);
-        }
         self.runs.clear();
         self.frame_cmds.clear();
         self.vertex_count = 0;
+    }
+
+    fn lists(&mut self) -> [(&mut WordList, &mut Option<Buffer>); 5] {
+        let [vtx, idx, meta, clut, vram] = &mut self.buffers;
+        [
+            (&mut self.vtx_staging, vtx),
+            (&mut self.idx_staging, idx),
+            (&mut self.meta_staging, meta),
+            (&mut self.clut_staging, clut),
+            (&mut self.vram_stage, vram),
+        ]
     }
 
     #[inline]
@@ -154,7 +178,8 @@ pub(crate) enum GsCmd {
     #[cfg(unix)]
     DisableSharing { reply: mpsc::SyncSender<()> },
     /// Clean worker shutdown and Vulkan resource teardown.
-    Shutdown,
+    /// Ends the thread. `batches` are all there are, with the memory they were lent.
+    Shutdown { batches: Vec<FrameBatch> },
 }
 
 struct ColorRt {
@@ -174,11 +199,7 @@ struct DepthRt {
 }
 
 struct FrameSlot {
-    vram_stage: Buffer,
-    vtx_buf: Buffer,
-    idx_buf: Buffer,
-    meta_buf: Buffer,
-    clut_buf: Buffer,
+    uploads: [Buffer; 5],
     out_readback: Buffer,
     ds_gfx: vk::DescriptorSet,
     ds_deint: vk::DescriptorSet,
@@ -392,31 +413,11 @@ impl GpuWorker {
         )?;
 
         let make_slot = || -> Result<FrameSlot, String> {
-            let vram_stage = ctx.create_buffer(
-                VRAM_LEN as u64,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-                BufferMem::HostUpload,
-            )?;
-            let vtx_buf = ctx.create_buffer(
-                (INITIAL_VTX_CAP * VTX_BYTES) as u64,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                BufferMem::HostUpload,
-            )?;
-            let idx_buf = ctx.create_buffer(
-                (INITIAL_IDX_CAP * 4) as u64,
-                vk::BufferUsageFlags::INDEX_BUFFER,
-                BufferMem::HostUpload,
-            )?;
-            let meta_buf = ctx.create_buffer(
-                (INITIAL_META_CAP * META_BYTES) as u64,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                BufferMem::HostUpload,
-            )?;
-            let clut_buf = ctx.create_buffer(
-                (INITIAL_CLUT_SLOTS * CLUT_SLOT_WORDS * 4) as u64,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                BufferMem::HostUpload,
-            )?;
+            let upload = |k: usize| {
+                let (usage, bytes, _) = UPLOADS[k];
+                ctx.create_buffer(bytes as u64, usage, BufferMem::HostUpload)
+            };
+            let uploads = [upload(VTX)?, upload(IDX)?, upload(META)?, upload(CLUT)?, upload(VRAM)?];
             let out_readback = ctx.create_buffer(
                 out_bytes,
                 vk::BufferUsageFlags::TRANSFER_DST,
@@ -424,10 +425,10 @@ impl GpuWorker {
             )?;
             let ds_gfx = ctx.alloc_descriptor_set(gfx.set_layout)?;
             ctx.write_desc_ssbo(ds_gfx, 0, &vram_buf);
-            ctx.write_desc_ssbo(ds_gfx, 1, &clut_buf);
-            ctx.write_desc_ssbo(ds_gfx, 2, &meta_buf);
+            ctx.write_desc_ssbo(ds_gfx, 1, &uploads[CLUT]);
+            ctx.write_desc_ssbo(ds_gfx, 2, &uploads[META]);
             ctx.write_desc_storage_image(ds_gfx, 3, &dummy_rt);
-            ctx.write_desc_ssbo(ds_gfx, 4, &vtx_buf);
+            ctx.write_desc_ssbo(ds_gfx, 4, &uploads[VTX]);
 
             let ds_deint = ctx.alloc_descriptor_set(cp_deinterlace.set_layout)?;
             ctx.write_desc_ssbo(ds_deint, 0, &vram_buf);
@@ -440,18 +441,7 @@ impl GpuWorker {
             let ds_fxaa = ctx.alloc_descriptor_set(cp_fxaa.set_layout)?;
             ctx.write_desc_ssbo(ds_fxaa, 0, &out_buf_a);
             ctx.write_desc_ssbo(ds_fxaa, 1, &out_buf_b);
-            Ok(FrameSlot {
-                vram_stage,
-                vtx_buf,
-                idx_buf,
-                meta_buf,
-                clut_buf,
-                out_readback,
-                ds_gfx,
-                ds_deint,
-                ds_fxaa,
-                in_flight: false,
-            })
+            Ok(FrameSlot { uploads, out_readback, ds_gfx, ds_deint, ds_fxaa, in_flight: false })
         };
         let slots = [make_slot()?, make_slot()?];
 
@@ -520,10 +510,10 @@ impl GpuWorker {
     fn run_loop(&mut self, cmd_rx: mpsc::Receiver<GsCmd>) {
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
-                GsCmd::SubmitDraws { batch } => {
+                GsCmd::SubmitDraws { mut batch } => {
                     let s = self.cur_slot;
                     if self.wait_slot_if_in_flight(s).is_ok()
-                        && self.prepare_and_record_draws(s, &batch).unwrap_or(false)
+                        && self.prepare_and_record_draws(s, &mut batch).unwrap_or(false)
                         && self.ctx.submit_async().is_ok()
                     {
                         self.slots[s].in_flight = true;
@@ -532,7 +522,7 @@ impl GpuWorker {
                     self.recycle(batch);
                 }
                 GsCmd::SetConfig {
-                    batch,
+                    mut batch,
                     config,
                     #[cfg(unix)]
                     reset_shared,
@@ -541,7 +531,7 @@ impl GpuWorker {
                     let scale_changed = config.render_scale != self.active_scale;
                     self.config = config;
                     if scale_changed {
-                        if let Some(ref b) = batch {
+                        if let Some(b) = &mut batch {
                             let _ = self.flush_draws_sync(b);
                         }
                         self.destroy_all_rts();
@@ -550,7 +540,7 @@ impl GpuWorker {
                             self.shared_ring.destroy_all(&self.ctx);
                         }
                         self.active_scale = config.render_scale;
-                    } else if let Some(ref b) = batch
+                    } else if let Some(b) = &mut batch
                         && !b.is_empty()
                     {
                         let s = self.cur_slot;
@@ -569,13 +559,13 @@ impl GpuWorker {
                         let _ = tx.send(());
                     }
                 }
-                GsCmd::LocalToHostReadback { batch, sbp, reply } => {
-                    let data = self.handle_local_to_host_readback(&batch, sbp);
+                GsCmd::LocalToHostReadback { mut batch, sbp, reply } => {
+                    let data = self.handle_local_to_host_readback(&mut batch, sbp);
                     self.recycle(batch);
                     let _ = reply.send(data);
                 }
-                GsCmd::SnapshotVram { batch, targets, reply } => {
-                    let data = self.snapshot_vram(&batch, &targets);
+                GsCmd::SnapshotVram { mut batch, targets, reply } => {
+                    let data = self.snapshot_vram(&mut batch, &targets);
                     self.recycle(batch);
                     let _ = reply.send(data.ok());
                 }
@@ -587,7 +577,7 @@ impl GpuWorker {
                     let _ = reply.send(());
                 }
                 GsCmd::RenderDisplaySync {
-                    batch,
+                    mut batch,
                     circuit,
                     interlaced_frame,
                     odd_field,
@@ -595,7 +585,7 @@ impl GpuWorker {
                     reply,
                 } => {
                     let res = self.render_display_readback(
-                        &batch,
+                        &mut batch,
                         circuit,
                         interlaced_frame,
                         odd_field,
@@ -606,7 +596,7 @@ impl GpuWorker {
                     let _ = reply.send(res);
                 }
                 GsCmd::RenderDisplayPipelined {
-                    batch,
+                    mut batch,
                     circuit,
                     interlaced_frame,
                     odd_field,
@@ -614,7 +604,7 @@ impl GpuWorker {
                     reply,
                 } => {
                     let res = self.render_display_readback(
-                        &batch,
+                        &mut batch,
                         circuit,
                         interlaced_frame,
                         odd_field,
@@ -626,7 +616,7 @@ impl GpuWorker {
                 }
                 #[cfg(unix)]
                 GsCmd::RenderDisplayShared {
-                    batch,
+                    mut batch,
                     circuit,
                     interlaced_frame,
                     odd_field,
@@ -636,8 +626,12 @@ impl GpuWorker {
                     for id in released_ids {
                         self.shared_ring.mark_released(id);
                     }
-                    let res =
-                        self.render_display_shared(&batch, circuit, interlaced_frame, odd_field);
+                    let res = self.render_display_shared(
+                        &mut batch,
+                        circuit,
+                        interlaced_frame,
+                        odd_field,
+                    );
                     self.recycle(batch);
                     let _ = reply.send(res);
                 }
@@ -647,7 +641,14 @@ impl GpuWorker {
                     self.shared_ring.destroy_all(&self.ctx);
                     let _ = reply.send(());
                 }
-                GsCmd::Shutdown => break,
+                GsCmd::Shutdown { batches } => {
+                    for mut batch in batches {
+                        for (list, buf) in batch.lists() {
+                            self.retire(list, buf);
+                        }
+                    }
+                    break;
+                }
             }
         }
     }
@@ -782,85 +783,62 @@ impl GpuWorker {
         Ok(())
     }
 
-    fn ensure_staging_gpu_buffers(
-        &mut self,
-        slot: usize,
-        batch: &FrameBatch,
-    ) -> Result<(), String> {
-        let s = slot & 1;
-        let vram_bytes = batch.vram_stage.len() as u64;
-        if vram_bytes > self.slots[s].vram_stage.size {
-            self.wait_slot_if_in_flight(s)?;
-            let cap = vram_bytes.next_power_of_two();
-            let nb = self.ctx.create_buffer(
-                cap,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-                BufferMem::HostUpload,
-            )?;
-            let old = std::mem::replace(&mut self.slots[s].vram_stage, nb);
-            self.ctx.destroy_buffer(old);
-        }
-        let vtx_bytes = (batch.vtx_staging.len() * 4) as u64;
-        if vtx_bytes > self.slots[s].vtx_buf.size {
-            self.wait_slot_if_in_flight(s)?;
-            let cap = vtx_bytes.next_power_of_two();
-            let nb = self.ctx.create_buffer(
-                cap,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                BufferMem::HostUpload,
-            )?;
-            let old = std::mem::replace(&mut self.slots[s].vtx_buf, nb);
-            self.ctx.destroy_buffer(old);
-            self.ctx.write_desc_ssbo(self.slots[s].ds_gfx, 4, &self.slots[s].vtx_buf);
-            for rt in self.color_rts.values() {
-                self.ctx.write_desc_ssbo(rt.ds_gfx[s], 4, &self.slots[s].vtx_buf);
+    /// Has slot `s` read what is in the batch's lists. A list that is in a buffer of the
+    /// batch changes places with the slot's, which the GPU is done with, and any other one is
+    /// copied. The batch gets lent memory for its next lists where the host reads it fast.
+    fn take_uploads(&mut self, s: usize, batch: &mut FrameBatch) -> Result<(), String> {
+        self.wait_slot_if_in_flight(s)?;
+        for (k, (list, spare)) in batch.lists().into_iter().enumerate() {
+            if list.is_empty() {
+                continue;
             }
-        }
-        let idx_bytes = (batch.idx_staging.len() * 4) as u64;
-        if idx_bytes > self.slots[s].idx_buf.size {
-            self.wait_slot_if_in_flight(s)?;
-            let cap = idx_bytes.next_power_of_two();
-            let nb = self.ctx.create_buffer(
-                cap,
-                vk::BufferUsageFlags::INDEX_BUFFER,
-                BufferMem::HostUpload,
-            )?;
-            let old = std::mem::replace(&mut self.slots[s].idx_buf, nb);
-            self.ctx.destroy_buffer(old);
-        }
-        let meta_bytes = (batch.meta_staging.len() * 4) as u64;
-        if meta_bytes > self.slots[s].meta_buf.size {
-            self.wait_slot_if_in_flight(s)?;
-            let cap = meta_bytes.next_power_of_two();
-            let nb = self.ctx.create_buffer(
-                cap,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                BufferMem::HostUpload,
-            )?;
-            let old = std::mem::replace(&mut self.slots[s].meta_buf, nb);
-            self.ctx.destroy_buffer(old);
-            self.ctx.write_desc_ssbo(self.slots[s].ds_gfx, 2, &self.slots[s].meta_buf);
-            for rt in self.color_rts.values() {
-                self.ctx.write_desc_ssbo(rt.ds_gfx[s], 2, &self.slots[s].meta_buf);
+            let (usage, _, binding) = UPLOADS[k];
+            let bytes = (list.len() * 4) as u64;
+            let old = self.slots[s].uploads[k].handle;
+            let in_buffer = list.is_in_lent();
+            if !in_buffer {
+                if bytes > self.slots[s].uploads[k].size {
+                    let cap = bytes.next_power_of_two();
+                    let larger = self.ctx.create_buffer(cap, usage, BufferMem::HostUpload)?;
+                    self.ctx
+                        .destroy_buffer(std::mem::replace(&mut self.slots[s].uploads[k], larger));
+                }
+                self.slots[s].uploads[k].copy_from_u32_slice(list);
+                self.retire(list, spare);
+                let size = self.slots[s].uploads[k].size;
+                if self.slots[s].uploads[k].is_cached() {
+                    *spare = self.ctx.create_buffer(size, usage, BufferMem::HostUpload).ok();
+                }
+            } else if let (Some(words), Some(buf)) = (list.take_lent(), spare.as_mut()) {
+                self.ctx.give_back(buf, words);
+                std::mem::swap(buf, &mut self.slots[s].uploads[k]);
             }
-        }
-        let clut_bytes = (batch.clut_staging.len() * 4) as u64;
-        if clut_bytes > self.slots[s].clut_buf.size {
-            self.wait_slot_if_in_flight(s)?;
-            let cap = clut_bytes.next_power_of_two();
-            let nb = self.ctx.create_buffer(
-                cap,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                BufferMem::HostUpload,
-            )?;
-            let old = std::mem::replace(&mut self.slots[s].clut_buf, nb);
-            self.ctx.destroy_buffer(old);
-            self.ctx.write_desc_ssbo(self.slots[s].ds_gfx, 1, &self.slots[s].clut_buf);
-            for rt in self.color_rts.values() {
-                self.ctx.write_desc_ssbo(rt.ds_gfx[s], 1, &self.slots[s].clut_buf);
+            if let Some(words) = spare.as_mut().and_then(|buf| self.ctx.lend(buf)) {
+                list.lend(words);
+            } else if let Some(buf) = spare.take() {
+                self.ctx.destroy_buffer(buf);
+            }
+            let slot = &self.slots[s];
+            if let Some(binding) = binding
+                && slot.uploads[k].handle != old
+            {
+                self.ctx.write_desc_ssbo(slot.ds_gfx, binding, &slot.uploads[k]);
+                for rt in self.color_rts.values() {
+                    self.ctx.write_desc_ssbo(rt.ds_gfx[s], binding, &slot.uploads[k]);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Destroys the buffer that a list was lent.
+    fn retire(&self, list: &mut WordList, buf: &mut Option<Buffer>) {
+        if let Some(mut buf) = buf.take() {
+            if let Some(words) = list.take_lent() {
+                self.ctx.give_back(&mut buf, words);
+            }
+            self.ctx.destroy_buffer(buf);
+        }
     }
 
     fn ensure_rt_and_depth(
@@ -892,16 +870,16 @@ impl GpuWorker {
             self.ctx.write_desc_ssbo(ds_blit, 2, &self.depth_stage);
             let ds_gfx0 = self.ctx.alloc_descriptor_set(self.gfx.set_layout)?;
             self.ctx.write_desc_ssbo(ds_gfx0, 0, &self.vram_buf);
-            self.ctx.write_desc_ssbo(ds_gfx0, 1, &self.slots[0].clut_buf);
-            self.ctx.write_desc_ssbo(ds_gfx0, 2, &self.slots[0].meta_buf);
+            self.ctx.write_desc_ssbo(ds_gfx0, 1, &self.slots[0].uploads[CLUT]);
+            self.ctx.write_desc_ssbo(ds_gfx0, 2, &self.slots[0].uploads[META]);
             self.ctx.write_desc_storage_image(ds_gfx0, 3, &img);
-            self.ctx.write_desc_ssbo(ds_gfx0, 4, &self.slots[0].vtx_buf);
+            self.ctx.write_desc_ssbo(ds_gfx0, 4, &self.slots[0].uploads[VTX]);
             let ds_gfx1 = self.ctx.alloc_descriptor_set(self.gfx.set_layout)?;
             self.ctx.write_desc_ssbo(ds_gfx1, 0, &self.vram_buf);
-            self.ctx.write_desc_ssbo(ds_gfx1, 1, &self.slots[1].clut_buf);
-            self.ctx.write_desc_ssbo(ds_gfx1, 2, &self.slots[1].meta_buf);
+            self.ctx.write_desc_ssbo(ds_gfx1, 1, &self.slots[1].uploads[CLUT]);
+            self.ctx.write_desc_ssbo(ds_gfx1, 2, &self.slots[1].uploads[META]);
             self.ctx.write_desc_storage_image(ds_gfx1, 3, &img);
-            self.ctx.write_desc_ssbo(ds_gfx1, 4, &self.slots[1].vtx_buf);
+            self.ctx.write_desc_ssbo(ds_gfx1, 4, &self.slots[1].uploads[VTX]);
             self.color_rts.insert(
                 rt_key,
                 ColorRt {
@@ -949,32 +927,13 @@ impl GpuWorker {
     fn prepare_and_record_draws(
         &mut self,
         slot: usize,
-        batch: &FrameBatch,
+        batch: &mut FrameBatch,
     ) -> Result<bool, String> {
         let s = slot & 1;
         if batch.frame_cmds.is_empty() {
             return Ok(false);
         }
-        self.wait_slot_if_in_flight(s)?;
-        self.ensure_staging_gpu_buffers(s, batch)?;
-
-        if !batch.vram_stage.is_empty()
-            && let Some(dst) = self.slots[s].vram_stage.as_mut_slice()
-        {
-            dst[..batch.vram_stage.len()].copy_from_slice(&batch.vram_stage);
-        }
-        if !batch.vtx_staging.is_empty() {
-            self.slots[s].vtx_buf.copy_from_u32_slice(&batch.vtx_staging);
-        }
-        if !batch.idx_staging.is_empty() {
-            self.slots[s].idx_buf.copy_from_u32_slice(&batch.idx_staging);
-        }
-        if !batch.meta_staging.is_empty() {
-            self.slots[s].meta_buf.copy_from_u32_slice(&batch.meta_staging);
-        }
-        if !batch.clut_staging.is_empty() {
-            self.slots[s].clut_buf.copy_from_u32_slice(&batch.clut_staging);
-        }
+        self.take_uploads(s, batch)?;
 
         let scale = self.active_scale;
         let mut max_depth_pixels = 0usize;
@@ -1056,7 +1015,7 @@ impl GpuWorker {
                         }
                     }
                     self.ctx.cmd_copy_buffer_regions(
-                        &self.slots[s].vram_stage,
+                        &self.slots[s].uploads[VRAM],
                         &self.vram_buf,
                         &self.copy_batch_scratch,
                     );
@@ -1175,7 +1134,7 @@ impl GpuWorker {
                             w_1x * scale,
                             h_1x * scale,
                             ds_gfx,
-                            &self.slots[s].idx_buf,
+                            &self.slots[s].uploads[IDX],
                             &push_vert,
                         );
                         let mut rp_state = RenderPassState::default();
@@ -1310,7 +1269,7 @@ impl GpuWorker {
     /// and the targets as they were.
     fn snapshot_vram(
         &mut self,
-        batch: &FrameBatch,
+        batch: &mut FrameBatch,
         targets: &[SyncTarget],
     ) -> Result<Vec<u8>, String> {
         self.flush_draws_sync(batch)?;
@@ -1348,7 +1307,7 @@ impl GpuWorker {
         Ok(bytes[..VRAM_LEN].to_vec())
     }
 
-    fn flush_draws_sync(&mut self, batch: &FrameBatch) -> Result<(), String> {
+    fn flush_draws_sync(&mut self, batch: &mut FrameBatch) -> Result<(), String> {
         self.wait_all_in_flight();
         let slot = self.cur_slot;
         if self.prepare_and_record_draws(slot, batch)? {
@@ -1402,7 +1361,11 @@ impl GpuWorker {
         Ok(())
     }
 
-    fn handle_local_to_host_readback(&mut self, batch: &FrameBatch, sbp: u32) -> Option<Vec<u8>> {
+    fn handle_local_to_host_readback(
+        &mut self,
+        batch: &mut FrameBatch,
+        sbp: u32,
+    ) -> Option<Vec<u8>> {
         let _ = self.flush_draws_sync(batch);
         let s_page = sbp / 32;
         let matching_keys: Vec<RtKey> = self
@@ -1441,7 +1404,7 @@ impl GpuWorker {
     fn record_display_passes(
         &mut self,
         s: usize,
-        batch: &FrameBatch,
+        batch: &mut FrameBatch,
         circuit: DisplayCircuit,
         interlaced_frame: bool,
         odd_field: bool,
@@ -1593,7 +1556,7 @@ impl GpuWorker {
     #[cfg(unix)]
     fn render_display_shared(
         &mut self,
-        batch: &FrameBatch,
+        batch: &mut FrameBatch,
         circuit: DisplayCircuit,
         interlaced_frame: bool,
         odd_field: bool,
@@ -1648,7 +1611,7 @@ impl GpuWorker {
 
     fn render_display_readback(
         &mut self,
-        batch: &FrameBatch,
+        batch: &mut FrameBatch,
         circuit: DisplayCircuit,
         interlaced_frame: bool,
         odd_field: bool,
@@ -1702,11 +1665,9 @@ impl Drop for GpuWorker {
         self.ctx.destroy_buffer_in_place(&mut self.vram_buf);
         self.ctx.destroy_buffer_in_place(&mut self.vram_readback);
         for slot in &mut self.slots {
-            self.ctx.destroy_buffer_in_place(&mut slot.vram_stage);
-            self.ctx.destroy_buffer_in_place(&mut slot.vtx_buf);
-            self.ctx.destroy_buffer_in_place(&mut slot.idx_buf);
-            self.ctx.destroy_buffer_in_place(&mut slot.meta_buf);
-            self.ctx.destroy_buffer_in_place(&mut slot.clut_buf);
+            for buf in &mut slot.uploads {
+                self.ctx.destroy_buffer_in_place(buf);
+            }
             self.ctx.destroy_buffer_in_place(&mut slot.out_readback);
         }
         self.ctx.destroy_buffer_in_place(&mut self.out_buf_a);
