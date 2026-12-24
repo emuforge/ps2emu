@@ -614,8 +614,8 @@ impl VulkanGsBackend {
     fn stage_vram_copy_run(&mut self, start_blk: usize, end_blk: usize) {
         let dst_off = start_blk * 256;
         let len = (end_blk - start_blk) * 256;
-        let src_off = self.batch.vram_stage.len();
-        self.batch.vram_stage.extend_from_slice(&self.cpu_vram_shadow[dst_off..dst_off + len]);
+        let src_off = self.batch.vram_stage.len() * 4;
+        self.batch.vram_stage.extend_from_bytes(&self.cpu_vram_shadow[dst_off..dst_off + len]);
         self.total_vram_upload_bytes += len as u64;
         self.batch.frame_cmds.push(FrameCmd::VramCopy {
             src_off: src_off as u64,
@@ -1190,7 +1190,7 @@ impl GsBackend for VulkanGsBackend {
             self.last_rt_mark = None;
             self.rebuild_dirty_rt_pages();
         }
-        if self.batch.vram_stage.len() >= 16 * 1024 * 1024 {
+        if self.batch.vram_stage.len() >= 4 * 1024 * 1024 {
             self.submit_batch_async();
         }
     }
@@ -1819,7 +1819,22 @@ impl GsBackend for VulkanGsBackend {
 impl Drop for VulkanGsBackend {
     fn drop(&mut self) {
         let _ = self.drain_pending_async();
-        let _ = self.cmd_tx.send(GsCmd::Shutdown);
+        // Once this is answered, the thread has given all other batches back.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let config = self.config;
+        let barrier = GsCmd::SetConfig {
+            batch: None,
+            config,
+            #[cfg(unix)]
+            reset_shared: false,
+            reply: Some(tx),
+        };
+        if self.cmd_tx.send(barrier).is_ok() {
+            let _ = rx.recv();
+        }
+        let mut batches: Vec<FrameBatch> = self.recycle_rx.try_iter().collect();
+        batches.push(std::mem::replace(&mut self.batch, FrameBatch::new()));
+        let _ = self.cmd_tx.send(GsCmd::Shutdown { batches });
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
         }
@@ -2428,11 +2443,11 @@ mod tests {
         backend.cpu_vram_shadow[0..256].fill(0xA5);
         backend.cpu_vram_shadow[256..512].fill(0x5A);
         backend.stage_vram_copy_run(0, 1);
-        assert_eq!(backend.batch.vram_stage.len(), 256);
+        assert_eq!(backend.batch.vram_stage.len(), 64);
         backend.stage_vram_copy_run(1, 2);
-        assert_eq!(backend.batch.vram_stage.len(), 512);
-        assert!(backend.batch.vram_stage[0..256].iter().all(|&b| b == 0xA5));
-        assert!(backend.batch.vram_stage[256..512].iter().all(|&b| b == 0x5A));
+        assert_eq!(backend.batch.vram_stage.len(), 128);
+        assert!(backend.batch.vram_stage[..64].iter().all(|&w| w == 0xA5A5_A5A5));
+        assert!(backend.batch.vram_stage[64..].iter().all(|&w| w == 0x5A5A_5A5A));
         backend.batch.vram_stage.clear();
         backend.batch.frame_cmds.clear();
 
@@ -3521,6 +3536,27 @@ mod tests {
     }
 
     const BLEND: u64 = 1 << 6;
+
+    /// The second round needs more room than any buffer has at the start.
+    #[test]
+    fn lists_in_the_gpus_buffers_draw_the_same_when_they_outgrow_them() {
+        let Some((mut software, mut vulkan)) = software_and_vulkan() else {
+            return;
+        };
+        for (round, count) in [3, INITIAL_VTX_CAP as u64 / 2, 5, 7, 9].into_iter().enumerate() {
+            for gs in [&mut software, &mut vulkan] {
+                for i in 0..count {
+                    let (x, y) = (i * 8 % 632, i / 79 * 8 % 440);
+                    gs.write_reg(reg::RGBAQ, 0x8000_0000 | (i * 77 + round as u64), 0);
+                    let z = (round as u32) << 16 | i as u32;
+                    draw_flat_sprites(gs, Psm::Ct32, Psm::Z24, &[([x, y, x + 8, y + 8], 0, z)]);
+                }
+            }
+            let mut loaded = Gs::new();
+            load(&mut loaded, &save(&mut vulkan));
+            assert!(loaded.vram == software.vram, "round {round}: VRAM differs");
+        }
+    }
 
     #[test]
     fn a_savestate_has_the_color_and_z_that_only_the_gpu_holds() {
