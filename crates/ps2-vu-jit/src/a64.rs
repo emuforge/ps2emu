@@ -860,7 +860,11 @@ mod tests {
             ("msr fpcr, x0", word_of(|a| a.msr_fpcr(Reg::X0)), 0xD51B_4400),
             ("uxth w8, w0", word_of(|a| a.uxth32(Reg::X8, Reg::X0)), 0x5300_3C08),
             ("sxth w0, w8", word_of(|a| a.sxth32(Reg::X0, Reg::X8)), 0x1300_3D00),
-            ("and w0, w8, #0x3ff", word_of(|a| a.and_low_bits32(Reg::X0, Reg::X8, 10)), 0x1200_2500),
+            (
+                "and w0, w8, #0x3ff",
+                word_of(|a| a.and_low_bits32(Reg::X0, Reg::X8, 10)),
+                0x1200_2500,
+            ),
             ("and w0, w8, #0xff", word_of(|a| a.and_low_bits32(Reg::X0, Reg::X8, 8)), 0x1200_1D00),
             ("umov w2, v16.s[3]", word_of(|a| a.v_umov_w(Reg::X2, VReg::V16, 3)), 0x0E1C_3E02),
             (

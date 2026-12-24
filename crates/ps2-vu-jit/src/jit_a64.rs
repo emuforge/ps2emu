@@ -2237,7 +2237,14 @@ impl VuJit {
             {
                 let lbl_mid = self.asm.new_label();
                 let next_pc = cur_pc.wrapping_add(8) & mask;
-                mid_limit_exits.push((lbl_mid, next_pc, (idx + 1) as u16, None, dirty_vf, dirty_vi));
+                mid_limit_exits.push((
+                    lbl_mid,
+                    next_pc,
+                    (idx + 1) as u16,
+                    None,
+                    dirty_vf,
+                    dirty_vi,
+                ));
                 self.asm.subs_imm64(REG_STEP_REM, REG_STEP_REM, 1);
                 self.asm.b_cond(Cond::Eq, lbl_mid);
             }
@@ -3468,8 +3475,22 @@ fn select_reg_alloc(
             | UpperOp::MsubaBc { fs, ft, .. }
             | UpperOp::Opmula { fs, ft }
             | UpperOp::Opmsub { fs, ft, .. } => {
-                rd_vf(fs, false, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
-                rd_vf(ft, false, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
+                rd_vf(
+                    fs,
+                    false,
+                    &mut vf_uses,
+                    &mut vf_non_fmac_read,
+                    &vf_def_full,
+                    &mut vf_live_in,
+                );
+                rd_vf(
+                    ft,
+                    false,
+                    &mut vf_uses,
+                    &mut vf_non_fmac_read,
+                    &vf_def_full,
+                    &mut vf_live_in,
+                );
             }
             UpperOp::AddI { fs, .. }
             | UpperOp::AddQ { fs, .. }
@@ -3491,7 +3512,14 @@ fn select_reg_alloc(
             | UpperOp::MsubQ { fs, .. }
             | UpperOp::MsubaI { fs, .. }
             | UpperOp::MsubaQ { fs, .. } => {
-                rd_vf(fs, false, &mut vf_uses, &mut vf_non_fmac_read, &vf_def_full, &mut vf_live_in);
+                rd_vf(
+                    fs,
+                    false,
+                    &mut vf_uses,
+                    &mut vf_non_fmac_read,
+                    &vf_def_full,
+                    &mut vf_live_in,
+                );
             }
             UpperOp::Max { fs, ft, .. }
             | UpperOp::MaxBc { fs, ft, .. }
@@ -3674,17 +3702,8 @@ fn select_reg_alloc(
         VReg::V30,
         VReg::V31,
     ];
-    const VI_REGS: [Reg; 9] = [
-        Reg::X7,
-        Reg::X8,
-        Reg::X9,
-        Reg::X10,
-        Reg::X11,
-        Reg::X12,
-        Reg::X13,
-        Reg::X14,
-        Reg::X15,
-    ];
+    const VI_REGS: [Reg; 9] =
+        [Reg::X7, Reg::X8, Reg::X9, Reg::X10, Reg::X11, Reg::X12, Reg::X13, Reg::X14, Reg::X15];
     let mut out = VuRegAlloc::empty();
 
     let mut picked_vf = [false; 32];
@@ -3727,7 +3746,8 @@ fn select_reg_alloc(
         }
         picked_vi[best_reg] = true;
         out.vi_map[best_reg] = Some(hreg);
-        out.vi_entries[out.vi_len] = (best_reg as u8, hreg, vi_written[best_reg], vi_live_in[best_reg]);
+        out.vi_entries[out.vi_len] =
+            (best_reg as u8, hreg, vi_written[best_reg], vi_live_in[best_reg]);
         out.vi_len += 1;
     }
     out

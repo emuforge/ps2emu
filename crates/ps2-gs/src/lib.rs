@@ -906,8 +906,11 @@ impl Gs {
             let y = read_u32(xyz_qw, 1);
             let z_raw = read_u32(xyz_qw, 2);
             let w = read_u32(xyz_qw, 3);
-            let (z, fog) =
-                if FOG { ((z_raw >> 4) & 0xFF_FFFF, (w << 20) & 0xFF00_0000) } else { (z_raw, reg_fog) };
+            let (z, fog) = if FOG {
+                ((z_raw >> 4) & 0xFF_FFFF, (w << 20) & 0xFF00_0000)
+            } else {
+                (z_raw, reg_fog)
+            };
             let rgba_qw = &qwords[rgba_idx];
             let r = read_u32(rgba_qw, 0);
             let g = read_u32(rgba_qw, 1);
@@ -934,16 +937,7 @@ impl Gs {
             let (sx, sy) = ((x & 0xFFFF) as i32 - offset_x, (y & 0xFFFF) as i32 - offset_y);
             common.add(sx, sy, a);
             skipped += usize::from(w & 0x8000 != 0);
-            *out = [
-                (sx as u32 & 0x00FF_FFFF) | fog,
-                sy as u32,
-                z,
-                rgba,
-                tex0,
-                t,
-                vq,
-                format.word,
-            ];
+            *out = [(sx as u32 & 0x00FF_FFFF) | fog, sy as u32, z, rgba, tex0, t, vq, format.word];
         }
         if common.alpha < 0 {
             lane.vertices.truncate(old_len);

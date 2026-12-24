@@ -2072,14 +2072,7 @@ impl EeJit {
                     self.compiled_no_stop_pc,
                     &mut pending_links,
                 );
-                return self.install_block(
-                    start_pc,
-                    phys_start,
-                    phys_page,
-                    1,
-                    &pending_links,
-                    &[],
-                );
+                return self.install_block(start_pc, phys_start, phys_page, 1, &pending_links, &[]);
             }
             self.stats.last_cnone_pc = start_pc;
             self.stats.last_cnone_word = words[0];
