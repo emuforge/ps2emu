@@ -39,7 +39,7 @@ No versioned release has been cut yet. Current work on `main` includes:
   kernel/service IRXs (including `LOADCORE`, 6-table `THREADMAN`, `INTRMANI`, `DMACMAN`,
   `TIMEMANI`, `SYSCLIB`, `VBLANK`, `IOMAN`, `STDIO`, `CDVDMAN`, `CDVDFSV`, `MODLOAD`, `SIFMAN`,
   `SIFCMD`, `LOADFILE`, `FILEIO`), on-demand `rom0:` modules (`SIO2MAN`, `PADMAN`, `MCMAN`,
-  `MCSERV`, `LIBSD`, `SDRDRV`), pinned `ps2autotests` (EE 55 / 55 clean exits and 54 / 55 exact;
+  `MCSERV`, `LIBSD`, `SDRDRV`), pinned `ps2autotests` (EE 55 / 55 clean exits and 55 / 55 exact;
   IOP 23 / 23 clean exits and 23 / 23 exact through `-- TEST END`), and opt-in developer boundary
   comparison (`apps/ps2emu-dev --features firmware`).
 - **Front ends, controller art, and cross-platform packaging:** Standalone `apps/ps2emu`
@@ -53,8 +53,7 @@ No versioned release has been cut yet. Current work on `main` includes:
 
 ### Known limitations
 
-- SPU2 reverb, intra-page GS VRAM/CLUT swizzle, the last place of some VU1 EFU quotients
-  (`vu/lower/efu.elf` 202 / 208 exact), and remaining commercial-disc BIOS RPC edge cases
+- SPU2 reverb, intra-page GS VRAM/CLUT swizzle, and remaining commercial-disc BIOS RPC edge cases
   are still under development.
 - WebAssembly support remains deferred until interpreter speed is measured.
 

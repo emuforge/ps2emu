@@ -1520,3 +1520,85 @@ fn fmac_pipe_advance_by_matches_single_cycle_tick_for_all_steps() {
         assert_eq!(st_a, st_t, "status mismatch at steps={steps}");
     }
 }
+
+#[test]
+fn efu_div_gives_the_recorded_quotients() {
+    let mantissa = |num: u32, den: u32| {
+        crate::float::efu_div(0x3F80_0000 | (num & 0x7F_FFFF), 0x3F80_0000 | (den & 0x7F_FFFF))
+            & 0x7F_FFFF
+            | 0x80_0000
+    };
+    // `ps2autotests` (`97469ff`), `vu/lower/efu.elf`: mantissas of the divisor and of 1.0 / divisor.
+    const RECIPROCALS: [(u32, u32); 31] = [
+        (0xFF_FFFF, 0x80_0001), // ERCPR MAX_MANTISSA
+        (0xAD_BEEF, 0xBC_98EB), // ERCPR GARBAGE2
+        (0xC0_0000, 0xAA_AAAB), // ERCPR INCREASING
+        (0xC9_0FDB, 0xA2_F983), // ERCPR PI_OVER2
+        (0x96_CBE4, 0xD9_4CB0), // ERCPR 3PI_OVER2
+        (0xBF_FFFE, 0xAA_AAAC), // ERSADD MAX_MANTISSA
+        (0xE0_0000, 0x92_4925), // ERSADD INCREASING
+        (0xE8_0000, 0x8D_3DCB), // ERSADD DECREASING
+        (0xEC_DED9, 0x8A_5652), // ERSADD PI_OVER2
+        (0x85_3D5A, 0xF5_EECB), // ERSADD 3PI_OVER2
+        (0xEC_7327, 0x8A_9554), // EEXP MAX_MANTISSA
+        (0xAD_F848, 0xBC_5ABF), // EEXP ONE
+        (0xBC_62FF, 0xAD_F0AA), // EEXP NEGONE
+        (0xA0_AF34, 0xCB_ED7F), // EEXP INCREASING
+        (0x99_EF62, 0xD4_DE73), // EEXP PI_OVER2
+        (0xB9_2016, 0xB1_0121), // EEXP PI
+        (0xDE_A1F5, 0x93_2F25), // EEXP 3PI_OVER2
+        (0xB5_04F3, 0xB5_04F3), // ERSQRT MAX
+        (0x80_0000, 0x80_0000), // ERSQRT MAX_EXP
+        (0x95_2108, 0xDB_BAAC), // ERSQRT GARBAGE2
+        (0xDD_B3D7, 0x93_CD3A), // ERSQRT INCREASING
+        (0xB5_04F3, 0xB5_04F3), // ERSQRT DECREASING
+        (0xA0_6C99, 0xCC_4229), // ERSQRT PI_OVER2
+        (0xE2_DFC4, 0x90_6EBB), // ERSQRT PI
+        (0x8A_EE73, 0xEB_DB7A), // ERSQRT 3PI_OVER2
+        (0xDD_B3D6, 0x93_CD3B), // ERLENG MAX_MANTISSA
+        (0x96_77E2, 0xD9_C601), // ERLENG GARBAGE2
+        (0xEF_7750, 0x88_D677), // ERLENG INCREASING
+        (0xAC_5345, 0xBE_26EB), // ERLENG DECREASING
+        (0xAE_1FEF, 0xBC_2FDA), // ERLENG PI_OVER2
+        (0x82_97F3, 0xFA_EA7A), // ERLENG 3PI_OVER2
+    ];
+    for (den, want) in RECIPROCALS {
+        assert_eq!(mantissa(0x80_0000, den), want, "1.0 / {den:06X}");
+    }
+    // The last three are the EE FPU's (`cpu/ee_fpu/muldiv.elf`, `sqrt.elf`).
+    const QUOTIENTS: [(u32, u32, u32); 10] = [
+        (0xFF_FFFE, 0xBF_FFFF, 0xAA_AAAA),
+        (0x80_0000, 0xC0_0000, 0xAA_AAAB),
+        (0x92_1FB6, 0xA4_87ED, 0xE3_5C16),
+        (0x89_0FDB, 0x84_87ED, 0x84_6046),
+        (0xED_97C8, 0xB6_CBE4, 0xA6_5EC8),
+        (0x80_0000, 0xE0_0000, 0x92_4925),
+        (0xFF_FFFF, 0xFF_FFFF, 0x80_0000),
+        (0x80_0000, 0xA0_0000, 0xCC_CCCD),
+        (0xC0_0000, 0xDD_B3D7, 0xDD_B3D7),
+        (0xFF_FFFF, 0xB5_04F3, 0xB5_04F2),
+    ];
+    for (num, den, want) in QUOTIENTS {
+        assert_eq!(mantissa(num, den), want, "{num:06X} / {den:06X}");
+    }
+}
+
+#[test]
+fn efu_div_is_within_one_and_exact_where_the_quotient_is() {
+    use crate::float::efu_quotient;
+    let mut seed = 0x1234_5678u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for _ in 0..200_000 {
+        let [num, den] = [next(), next()].map(|word| 0x80_0000 | (word >> 9));
+        // 25 digits against the exact quotient: less than one unit away.
+        let error = i64::from(efu_quotient(num, den)) * i64::from(den) - (i64::from(num) << 24);
+        assert!(error.abs() <= i64::from(den), "{num:06X} / {den:06X}");
+        assert_eq!(efu_quotient(den, den), 1 << 24);
+        assert_eq!(efu_quotient(den, 0x80_0000) >> 1, den);
+    }
+}

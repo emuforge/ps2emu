@@ -68,6 +68,22 @@ The VUs use the PS2 single-precision float format (ps2tek, "EE COP1 Floating Poi
   carry, mostly 1.0 by a constant: exact for the fraction `FFFFF5h`, one too low for `84D7E7h` and `AAAAA4h`.
   Other trees give the same 96 results and differ in rare products: `3F90_0002h` by `3FB0_0002h` is
   `3FC6_0005h` here and `3FC6_0004h` in those. A console could tell.
+- The EFU's divider makes 25 radix-2 digits of -1, 0 or 1, the first worth 1. The remainder is a sum word and a
+  carry word. The top three bits of both are added: `000` with both next bits 0, and `111`, give the digit 0,
+  other sums give the digit of their sign. This rule is in a public patent application of Toshiba (Gensoh
+  Matsubara, EP 0717350 A2, Fig. 8). Three digits are made in a clock, two in the first and in the last. For a
+  digit 0 the remainder's adder adds 0, while the words that the later digits of the same clock are chosen from
+  stay as they are. A quotient of 1 or more leaves out the last digit. Nothing is corrected at the end, so a
+  result is up to one unit in the last place away from the exact quotient, on either side.
+  **The divider is a design chosen to fit the recorded results. It is not documented that the console has it.**
+  The patent's rule with one digit a clock gives 28 of the 31 different divisions by which `ERCPR`, `ERSADD`,
+  `ERSQRT`, `ERLENG` and `EEXP` end in `vu/lower/efu.elf`. Four choices were made to fit all 31: the digits in a
+  clock, where the first clock starts, what a digit 0 does to the remainder, and what it does to the words
+  ahead. Other designs would fit too: some differ only in how a multiple is negated, and tables without a rule
+  in a radix-4 divider can be made to fit. The quotients of `EATAN` and three of the EE FPU's
+  (`cpu/ee_fpu/muldiv.elf`, `sqrt.elf`) were not used in the choice, and come out right. When the four choices are
+  made with 6 to 20 of the 31 results left out, 90 to 95 % of those left out come out right. A quotient rounded
+  below 1 and truncated from 1 on gives 84 %.
 
 ## Pipelines and execution
 
@@ -134,9 +150,8 @@ halt) when the core polls at `next_event()` deadlines without an intervening EE 
   `cpu/ee_fpu/arithmetic.elf` shows for COP1 and `vu/lower/efu.elf` for the EFU), `U` vs `Z`
   flag interaction on non-zero underflow, `DIV`/`RSQRT` result bits on `0/0` or `x/0`, `MAX`/`MINI`
   tie-breaking on `+0.0` vs `-0.0`, `FTOI` overflow clamping, `MADD`/`MSUB` intermediate rounding, and
-  the EFU's divider, which is off by one in the last place on 5 mantissas (6 of the 208 lines of `efu.elf`:
-  `ERCPR` `CVF_GARBAGE2`/`CVF_3PI_OVER2`, `ERSQRT` `CVF_PI_OVER2`, `ERLENG`
-  `CVF_PI_OVER2`/`CVF_PI`/`CVF_3PI_OVER2`). The console's quotients are neither truncated nor rounded.
+  whether the EFU's multiplier and divider are the console's: both are inferred from `efu.elf`, and more
+  recorded reciprocals would tell.
 - **Last place of the FDIV's results:** `DIV`, `SQRT` and `RSQRT` truncate here. That is a guess: every
   result that `vu/lower/fdivdelay.elf` recorded is a power of two. The EE FPU's do not always truncate
   (`cpu/ee_fpu/muldiv.elf`, `sqrt.elf`: 1.0 by `3FFF_FFFFh` is `3F00_0001h`).

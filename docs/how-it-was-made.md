@@ -135,7 +135,7 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
   (`the_saved_layout_of_..._is_pinned`).
 - **External hardware test suites:** `SingleStepTests/r3000` (55,000 / 55,000 PASS against `forge-r3000`),
   `ps2autotests` (ISC, pinned at commit `97469ffbed8631277b94e28d01dabd702aa97ef3` outside the repository under
-  `$PS2_TESTS`: 55 EE ELFs run via `ps2emu-dev run --bios --headless --kputchar`, currently 54 / 55 exact
+  `$PS2_TESTS`: 55 EE ELFs run via `ps2emu-dev run --bios --headless --kputchar`, currently 55 / 55 exact
   byte-for-byte `.expected` passes and 55 / 55 clean `stop="exit"`), and custom freestanding ELFs built with
   pinned `ps2dev/ps2dev` (`-ffreestanding -nostdlib`).
 
@@ -151,16 +151,15 @@ How ps2emu was designed, built, and verified by owners working with AI agents. S
   modules, and `rom0:OSDSYS`), 48-voice SPU2 BRR ADPCM/ADSR, IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC`,
   Vulkan 1.1 MTGS hardware GS (`ps2-gs-vk`) with MoltenVK portability, native `x86_64` (Linux and
   Windows) and `AArch64` (+ 128-bit NEON) JITs for EE, VU0/VU1, and IOP, synthetic mock-ROM
-  `forge-firmware` boundary tests (20 / 20 PASS), pinned `ps2autotests` (EE 54 / 55 exact
+  `forge-firmware` boundary tests (20 / 20 PASS), pinned `ps2autotests` (EE 55 / 55 exact
   byte-for-byte and 55 / 55 clean `stop="exit"`, IOP 23 / 23 clean `stop="exit"` and 23 / 23 exact
   through `-- TEST END`), and local release packaging checks across Linux (`build-linux.sh` +
   `check-linux.sh` on AlmaLinux 8 and Debian), Windows (`build-windows.sh` with static CRT), macOS
   (`build-macos.sh` with bundled MoltenVK and `codesign --verify --deep --strict`), and Android
   (`build-android.sh` signed APK).
 - **Not verified yet:** no hardware console measurements have been run; live `compare` /
-  `boundary-diff` against an owner's local BIOS dump runs on the owner's machine only; 1 / 55
-  pinned EE `ps2autotests` ELF (`vu/lower/efu.elf`) has 6 remaining 1 ULP lines, as the
-  VU1 EFU's divider is not known; SPU2 reverb and
+  `boundary-diff` against an owner's local BIOS dump runs on the owner's machine only; the
+  VU1 EFU's multiplier and divider are inferred from `vu/lower/efu.elf` ([VU](hw/vu.md)); SPU2 reverb and
   intra-page GS VRAM/CLUT swizzle remain deferred.
 - CI does not run commercial games or retail BIOS dumps. Per-game results belong only in the
   compatibility database (`ps2emu-compatibility`) and never in this repository.
