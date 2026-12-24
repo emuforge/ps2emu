@@ -86,8 +86,9 @@ catches up, so no clock can drift. Time is counted in EE cycles everywhere, on t
   processor's RAM, a vector unit's memory or registers), and at least once per slice. **What one of them does
   to another part is seen at most one slice late.** This is the one place where the design is not exact. How
   short a slice has to be is **not known**: custom SIF ELFs, ps2autotests' VU tests and games will settle it,
-  and the value goes here with the test that set it. `ps2-core` starts with `DEFAULT_PROCESSOR_SLICE = 256` EE
-  cycles (32 IOP cycles at 8:1) as an initial deterministic slice length.
+  and the value goes here with the test that set it. The defaults, in EE cycles, are 4,096 for VU0, 8,192 for the
+  I/O processor, and 256 for VU1 while it runs with the DMAC (`GfxMode::Lockstep` and the interpreters). With 4,096
+  for VU1, Soulcalibur II took 99 % of a field to draw a picture instead of 65 %, and made one every two fields.
 
 ### Who can hold up whom
 
@@ -115,6 +116,11 @@ stays with the EE. The two sides share no memory.
   simulated time that does not depend on the host.
 - **DMA end** comes when the data has left memory, with up to 65,536 quadwords waiting in front of each of VIF1
   and PATH3. A burst names how much of the other stream has to be taken before it, which keeps their order.
+- **Known gap: two errors that nearly cancel.** An interrupt for SIGNAL or FINISH reaches the EE up to 5 batches late,
+  41,340 cycles at most in the games measured. DMA ends early, as nothing waits for a full FIFO. Soulcalibur II sends
+  about 38 pieces a picture, and the handler of SIGNAL starts the next one, so both change how long a picture takes: 64.2 %
+  of a field on the graphics thread, 61.8 % in lockstep with a slice of 16 cycles, and 51.6 % on the graphics thread
+  with interrupts at most 4,452 cycles late. So the two have to be corrected together.
 - **SIGNAL.** A second one waits until the EE has cleared the first in `CSR`.
 - **Joins,** where the EE waits for the worker to reach its own time: VU1 memory, VIF1 and GIF registers other
   than the two status registers, readback, `SIGLBLID`, a read of `CSR`, `VIF1_STAT`, `GIF_STAT` or `VPU_STAT` on
