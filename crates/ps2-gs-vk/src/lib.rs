@@ -2786,8 +2786,8 @@ mod tests {
             return;
         };
         let page = 300;
-        for word in gs.vram[page * 8192..][..8192].chunks_exact_mut(4) {
-            word.copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        for word in gs.vram[page * 8192..][..8192].as_chunks_mut::<4>().0 {
+            *word = 0x1234_5678u32.to_le_bytes();
         }
         draw_flat_sprites(&mut gs, Psm::Ct32, Psm::Z24, &[([0, 0, 64, 64], 0, 1)]);
         let read = |gs: &mut Gs, page: u64| {
