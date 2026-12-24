@@ -88,6 +88,9 @@ On x86-64 the recompiler works out the FMAC stalls when it compiles a block: a s
 slot of the block. Results still on their way at the end of a block delay the next one as a whole, by what
 its first three pairs need, so a program in several blocks can end up to a few cycles off. A block
 that ends in `JR` or `JALR` with such results has a table of the delay for each target. AArch64's recompiler has no such stalls.
+There, `vu/lower/fdivdelay.elf` (24 lines, no stalls) and `vu/games/triace.elf` (1 line, plain NEON sums) differ in
+compiled code, and `tools/autotests.py` knows both. Interpreted, they match the console.
+Its compiled divisions do not set I and D in the status register either.
 
 ### How VU0, VU1, VIF and GIF talk
 
