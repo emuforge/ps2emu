@@ -69,13 +69,13 @@ pub struct JitStats {
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 mod scratchpad;
 
-#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 mod bases;
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod jit;
-#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 mod rounds;
-#[cfg(all(test, target_arch = "x86_64", any(unix, windows)))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 mod rounds_tests;
 #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
 mod x64;

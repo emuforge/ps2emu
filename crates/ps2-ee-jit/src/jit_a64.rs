@@ -31,7 +31,9 @@ use crate::JitStats;
 use crate::a64::{
     Asm, Cond, Label, Reg, Shift, VReg, VecSize, encode_b_rel26, encode_logical_imm32,
 };
+use crate::bases::{self, Group, Region};
 use crate::last_store::LastStore;
+use crate::rounds::{Arrival, Rounds};
 use crate::scratchpad::{self, IoOrScratchpad};
 
 /// Size of EE Main RAM in bytes (32 MiB).
@@ -43,6 +45,9 @@ const CODE_PARTS: usize = 64;
 
 /// Maximum R5900 instructions compiled into a single basic block.
 const MAX_BLOCK_INSNS: usize = 64;
+
+/// Slices of at least this many cycles are looked at for waits.
+const WAIT_SLICE: Cycle = 256;
 
 /// Byte distance ahead of `stop_pc0`/`stop_pc1` within which execution drops
 /// out to single-stepping so mid-block or delay-slot stop PCs are never skipped.
@@ -65,6 +70,7 @@ const EXIT_UNCOMPILED: u32 = 1;
 const EXIT_NEAR_LIMIT: u32 = 2;
 const EXIT_INTERP_STEP: u32 = 3;
 const EXIT_SMC: u32 = 4;
+const EXIT_REFUSED: u32 = 5;
 
 const SYSTEM_GO_ON: u32 = 0;
 const SYSTEM_INTERRUPT: u32 = 1;
@@ -172,6 +178,7 @@ struct JitContext {
     scratchpad_ptr: *mut u8,
     dispatch_ptr: *const DispatchEntry,
     code_word_bitmap_ptr: *const u64,
+    code_pages_ptr: *const u8,
     code_mem_ptr: *mut CodeMemory,
     fault_table_ptr: *const FaultEntry,
     fault_table_len: usize,
@@ -217,6 +224,7 @@ struct JitContext {
     next_pc: u32,
     exit_reason: u32,
     smc_phys: u32,
+    refused_pc: u32,
     stop_pc0: u32,
     stop_pc1: u32,
     sa: u32,
@@ -319,6 +327,7 @@ const OFF_ARENA_PTR: u32 = offset_of!(JitContext, arena_ptr) as u32;
 const OFF_SCRATCHPAD_PTR: u32 = offset_of!(JitContext, scratchpad_ptr) as u32;
 const OFF_DISPATCH_PTR: u32 = offset_of!(JitContext, dispatch_ptr) as u32;
 const OFF_CODE_WORD_BITMAP_PTR: u32 = offset_of!(JitContext, code_word_bitmap_ptr) as u32;
+const OFF_CODE_PAGES_PTR: u32 = offset_of!(JitContext, code_pages_ptr) as u32;
 const OFF_LAST_FAULT_PC: u32 = offset_of!(JitContext, last_fault_pc) as u32;
 const OFF_BACKPATCH_HELPER: u32 = offset_of!(JitContext, backpatch_helper) as u32;
 const OFF_EXIT_TRAMPOLINE: u32 = offset_of!(JitContext, exit_trampoline) as u32;
@@ -353,6 +362,7 @@ const OFF_PC: u32 = offset_of!(JitContext, pc) as u32;
 const OFF_NEXT_PC: u32 = offset_of!(JitContext, next_pc) as u32;
 const OFF_EXIT_REASON: u32 = offset_of!(JitContext, exit_reason) as u32;
 const OFF_SMC_PHYS: u32 = offset_of!(JitContext, smc_phys) as u32;
+const OFF_REFUSED_PC: u32 = offset_of!(JitContext, refused_pc) as u32;
 const OFF_STOP_PC0: u32 = offset_of!(JitContext, stop_pc0) as u32;
 const OFF_STOP_PC1: u32 = offset_of!(JitContext, stop_pc1) as u32;
 const OFF_SA: u32 = offset_of!(JitContext, sa) as u32;
@@ -374,7 +384,6 @@ const OFF_FPU_ACC: u32 = offset_of!(JitContext, fpu_acc) as u32;
 const OFF_EXACT_LIMIT: u32 = offset_of!(JitContext, exact_limit) as u32;
 const OFF_NO_STOP_PC: u32 = offset_of!(JitContext, no_stop_pc) as u32;
 const OFF_MAC_TO_STATUS_LUT: u32 = offset_of!(JitContext, mac_to_status_lut) as u32;
-const OFF_CODE_PAGE_BITMAP: u16 = offset_of!(JitContext, code_page_bitmap) as u16;
 
 const OFF_COP0_INDEX: u32 = offset_of!(Cop0, index) as u32;
 const OFF_COP0_ENTRY_LO0: u32 = offset_of!(Cop0, entry_lo0) as u32;
@@ -895,6 +904,26 @@ struct ColdMemStub {
     reload_mask: u8,
 }
 
+/// Cold exit when a [`Group`]'s region, alignment, or code-page guard fails.
+struct RefusedStub {
+    label: Label,
+    cycles_before: u32,
+    dirty_mask: u8,
+}
+
+/// Cold I/O fallback for a scratchpad [`Group`] access while SPR DMA is active.
+struct GroupIoStub {
+    label: Label,
+    lbl_done: Label,
+    lbl_io_exit: Label,
+    opc: u8,
+    rt: usize,
+    cycles_before: u32,
+    is_store: bool,
+    dirty_mask: u8,
+    reload_mask: u8,
+}
+
 /// Block-local invariant flags so repeated guards inside a block are emitted once.
 #[derive(Default)]
 struct BlockGuards {
@@ -904,6 +933,12 @@ struct BlockGuards {
     is_kernel: bool,
     /// Whether hardware 4 GiB fastmem + `mprotect` SMC is active for this block.
     use_fastmem: bool,
+    /// Base-register access groups hoisted to one test per group.
+    groups: Vec<Group>,
+    /// Cold stubs for refused group guards.
+    refused: Vec<RefusedStub>,
+    /// Cold stubs for scratchpad group accesses during SPR DMA.
+    group_io: Vec<GroupIoStub>,
     /// Fastmem faulting instruction sites collected while emitting this block.
     pending_faults: Vec<PendingFault>,
     /// Cold FPU edge-case stubs emitted at the end of the block.
@@ -913,16 +948,28 @@ struct BlockGuards {
     cop0_checked: bool,
 }
 
+impl BlockGuards {
+    /// The [`Group`] covering instruction `at`, if any.
+    fn group(&self, at: u32) -> Option<Group> {
+        self.groups.iter().find(|g| g.all & (1u64 << at) != 0).copied()
+    }
+}
+
 /// Native AArch64 dynamic recompiler for the PlayStation 2 Emotion Engine.
 pub struct EeJit {
     code: CodeParts,
     enter_fn: EnterFn,
     exit_trampoline: *const u8,
     exit_interp_trampoline: *const u8,
+    watch_trampoline: *const u8,
     dispatch: Vec<DispatchEntry>,
     code_word_bitmap: Vec<u64>,
+    code_pages: Vec<u8>,
     page_slots: Vec<Vec<u32>>,
     incoming_links: HashMap<u32, Vec<LinkSite>>,
+    /// Instructions whose group guess was refused, keyed by block start PC.
+    refused: HashMap<u32, Vec<(u8, Option<Region>)>>,
+    rounds: Rounds,
     /// Sorted fastmem fault table searched by the Unix signal handler.
     fault_table: Vec<FaultEntry>,
     /// Whether compiled blocks emit hardware fastmem accesses (`REG_RAM = arena_base`).
@@ -974,12 +1021,13 @@ impl EeJit {
         let mut code = CodeParts::new(count, part_len)
             .map_err(|e| format!("forge-jit-memory allocation failed: {e}"))?;
         let mut asm = Asm::new();
-        let (enter_fn, exit_trampoline, exit_interp_trampoline) =
+        let (enter_fn, exit_trampoline, exit_interp_trampoline, watch_trampoline) =
             emit_trampolines(&mut code.memory, &mut asm)?;
         code.begin();
 
         let dispatch = vec![DispatchEntry::empty(exit_interp_trampoline); DISPATCH_LEN];
         let code_word_bitmap = vec![0u64; CODE_WORD_BITMAP_WORDS];
+        let code_pages = vec![0u8; RAM_PAGES + 1];
         let mut ctx = Box::new(JitContext {
             lane_masks: build_vu_lane_masks(),
             abs_mask: [0x7FFF_FFFF; 4],
@@ -1003,6 +1051,7 @@ impl EeJit {
             scratchpad_ptr: core::ptr::null_mut(),
             dispatch_ptr: dispatch.as_ptr(),
             code_word_bitmap_ptr: code_word_bitmap.as_ptr(),
+            code_pages_ptr: code_pages.as_ptr(),
             code_mem_ptr: core::ptr::null_mut(),
             fault_table_ptr: core::ptr::null(),
             fault_table_len: 0,
@@ -1048,6 +1097,7 @@ impl EeJit {
             next_pc: 0,
             exit_reason: EXIT_LIMIT,
             smc_phys: 0,
+            refused_pc: 0,
             stop_pc0: u32::MAX,
             stop_pc1: u32::MAX,
             sa: 0,
@@ -1075,16 +1125,21 @@ impl EeJit {
         });
         ctx.dispatch_ptr = dispatch.as_ptr();
         ctx.code_word_bitmap_ptr = code_word_bitmap.as_ptr();
+        ctx.code_pages_ptr = code_pages.as_ptr();
 
         Ok(Self {
             code,
             enter_fn,
             exit_trampoline,
             exit_interp_trampoline,
+            watch_trampoline,
             dispatch,
             code_word_bitmap,
+            code_pages,
             page_slots: vec![Vec::new(); RAM_PAGES],
             incoming_links: HashMap::new(),
+            refused: HashMap::new(),
+            rounds: Rounds::new(),
             fault_table: Vec::new(),
             use_fastmem: false,
             host_page_shift: 12,
@@ -1107,25 +1162,108 @@ impl EeJit {
     /// Returns diagnostic statistics accumulated by this JIT instance.
     #[must_use]
     pub const fn stats(&self) -> JitStats {
-        self.stats
+        let mut stats = self.stats;
+        stats.rounds_proven = self.rounds.proven;
+        stats.round_cycles = self.rounds.skipped;
+        stats
+    }
+
+    /// Enables or disables automatic wait-loop round skipping (used by tests).
+    #[cfg(test)]
+    pub fn set_skip_rounds(&mut self, on: bool) {
+        self.rounds.enabled = on;
+    }
+
+    /// Whether the code of a dispatch entry is a block that others may jump to.
+    fn is_block(&self, code: *const u8) -> bool {
+        !code.is_null() && code != self.exit_interp_trampoline && code != self.watch_trampoline
+    }
+
+    /// Makes compiled code leave at `pc`, where the program waits.
+    fn watch(&mut self, pc: u32) {
+        let slot = ((pc >> 2) & DISPATCH_MASK) as usize;
+        let entry = self.dispatch[slot];
+        if entry.pc == pc && self.is_block(entry.code) {
+            self.rounds.set_code(pc, entry.code);
+            self.dispatch[slot].code = self.watch_trampoline;
+            self.unlink_pc(pc);
+        }
+    }
+
+    /// Skips the rounds of a wait at a watched address, and gives the block to go on with.
+    fn arrive<B: EeBus>(
+        &mut self,
+        ee: &mut Ee,
+        bus: &mut B,
+        slot: usize,
+        limit: Cycle,
+    ) -> *const u8 {
+        let code = self.rounds.code(ee.pc);
+        let ram = bus.fast_ram_mut().unwrap_or_default();
+        let words = &self.code_word_bitmap;
+        let is_code = |quad: u32| (words[quad as usize >> 4] >> ((quad & 15) * 4)) & 15 != 0;
+        match self.rounds.arrived(ee, ram, limit, is_code) {
+            Arrival::Skip(0) => {}
+            Arrival::Skip(cycles) => {
+                ee.cop0.tick_random_n(cycles);
+                ee.tick_cycles(cycles);
+            }
+            Arrival::Leave(code) => {
+                self.dispatch[slot].code = code;
+                self.link_pc(ee.pc, code);
+            }
+        }
+        code.expect("a watched address")
+    }
+
+    /// Links all waiting direct `b rel26` caller sites targeting `pc` to `code_ptr`.
+    fn link_pc(&mut self, pc: u32, code_ptr: *const u8) {
+        if let Some(waiters) = self.incoming_links.get(&pc) {
+            for &ls in waiters {
+                let rel = (code_ptr as isize) - (ls.site as isize);
+                if let Some(word) = encode_b_rel26(rel) {
+                    // SAFETY: Not executing compiled code; `ls.site` is in `self.code`.
+                    unsafe {
+                        let _ = self.code.memory.patch(ls.site, &word.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Forgets the block at `pc`, if there is one.
+    fn drop_block(&mut self, pc: u32) {
+        let slot = ((pc >> 2) & DISPATCH_MASK) as usize;
+        let entry = self.dispatch[slot];
+        if entry.pc != pc {
+            return;
+        }
+        let slots = &mut self.page_slots[(entry.page_and_len & 0xFFFF) as usize];
+        if let Some(n) = slots.iter().position(|&s| s as usize == slot) {
+            slots.swap_remove(n);
+        }
+        self.dispatch[slot] = DispatchEntry::empty(self.exit_interp_trampoline);
+        self.unlink_pc(pc);
     }
 
     /// Discards all compiled blocks and resets the code cache.
     pub fn invalidate_all(&mut self) {
         self.code.memory.reset();
-        let (enter_fn, exit_trampoline, exit_interp_trampoline) =
+        let (enter_fn, exit_trampoline, exit_interp_trampoline, watch_trampoline) =
             emit_trampolines(&mut self.code.memory, &mut self.asm)
                 .expect("trampolines fit in code cache");
         self.code.begin();
         self.enter_fn = enter_fn;
         self.exit_trampoline = exit_trampoline;
         self.exit_interp_trampoline = exit_interp_trampoline;
+        self.watch_trampoline = watch_trampoline;
         self.ctx.exit_trampoline = exit_trampoline;
         self.dispatch.fill(DispatchEntry::empty(exit_interp_trampoline));
         for slots in &mut self.page_slots {
             slots.clear();
         }
         self.incoming_links.clear();
+        self.refused.clear();
         self.fault_table.clear();
         for (hp, cnt) in self.host_page_code_count.iter_mut().enumerate() {
             if *cnt != 0 {
@@ -1142,6 +1280,7 @@ impl EeJit {
             }
         }
         self.ctx.code_page_bitmap.fill(0);
+        self.code_pages.fill(0);
         self.code_page_summary = [0; 2];
         self.cached_tlb_ctx = u64::MAX;
         self.has_uncached_blocks = false;
@@ -1180,6 +1319,7 @@ impl EeJit {
             return;
         }
         self.ctx.code_page_bitmap[word] &= !bit;
+        self.code_pages[page] = 0;
         if self.ctx.code_page_bitmap[word] == 0 {
             self.code_page_summary[word >> 6] &= !(1u64 << (word & 63));
         }
@@ -1221,14 +1361,10 @@ impl EeJit {
         for &(pc, code) in &old.blocks {
             let slot = ((pc >> 2) & DISPATCH_MASK) as usize;
             let entry = self.dispatch[slot];
-            let now = entry.code;
+            let is_watched = entry.code == self.watch_trampoline;
+            let now = if is_watched { self.rounds.code(pc) } else { None }.unwrap_or(entry.code);
             if entry.pc == pc && now == code {
-                let slots = &mut self.page_slots[(entry.page_and_len & 0xFFFF) as usize];
-                if let Some(n) = slots.iter().position(|&s| s as usize == slot) {
-                    slots.swap_remove(n);
-                }
-                self.dispatch[slot] = DispatchEntry::empty(self.exit_interp_trampoline);
-                self.unlink_pc(pc);
+                self.drop_block(pc);
                 self.stats.blocks_dropped += 1;
             }
         }
@@ -1369,6 +1505,7 @@ impl EeJit {
     /// Interprets one instruction and drops the compiled code that it wrote to. The bus
     /// does not mark pages for the stores of the interpreter.
     fn interpret_one<B: EeBus>(&mut self, ee: &mut Ee, bus: &mut B) {
+        self.rounds.interrupted();
         let mut store = LastStore::default();
         ee.step_observed(bus, &mut store);
         self.stats.interp_steps += 1;
@@ -1396,6 +1533,9 @@ impl EeJit {
         if ee.at >= limit {
             return ee.at;
         }
+
+        let started = ee.at;
+        self.rounds.interrupted();
 
         self.sync_tlb_context(&ee.cop0);
 
@@ -1502,7 +1642,17 @@ impl EeJit {
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                     continue;
                 }
-                (entry.code, u64::from(entry.page_and_len >> 16))
+                let code = if entry.code == self.watch_trampoline {
+                    let skip_limit = if no_stop_pc { jit_limit } else { ee.at };
+                    let code = self.arrive(ee, bus, slot, skip_limit);
+                    if ee.at >= jit_limit {
+                        continue;
+                    }
+                    code
+                } else {
+                    entry.code
+                };
+                (code, u64::from(entry.page_and_len >> 16))
             } else {
                 if exact_limit && jit_limit.saturating_sub(ee.at) < 16 {
                     while ee.at < jit_limit && !at_stop(ee.pc) {
@@ -1663,6 +1813,13 @@ impl EeJit {
                 ee.cop0.tick_random_n(delta);
                 ee.tick_cycles(delta);
             }
+            if self.ctx.exit_reason == EXIT_UNCOMPILED && self.rounds.code(ee.pc).is_some() {
+                if self.ctx.limit != jit_limit {
+                    limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                }
+                self.stats.exit_uncompiled += 1;
+                continue;
+            }
             self.flush_dma_dirty_pages(bus);
             let jit_limit = self.ctx.limit;
             limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
@@ -1716,6 +1873,24 @@ impl EeJit {
                     }
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 }
+                EXIT_REFUSED => {
+                    let block = self.ctx.refused_pc;
+                    let at = (ee.pc.wrapping_sub(block) >> 2) as u8;
+                    let word = translate_fetch_ram(&ee.cop0, ee.pc)
+                        .and_then(|from| bus.fast_ram()?.get(from as usize..)?.first_chunk())
+                        .map(|&bytes| Word(u32::from_le_bytes(bytes)));
+                    let region = word.and_then(|w| {
+                        let address = (ee.gpr[w.rs()].lo as u32).wrapping_add_signed(w.simm());
+                        Region::of(address, ee.pc)
+                    });
+                    let seen = self.refused.entry(block).or_default();
+                    match seen.iter_mut().find(|(n, _)| *n == at) {
+                        Some((_, r)) => *r = None,
+                        None => seen.push((at, region)),
+                    }
+                    self.drop_block(block);
+                    self.stats.groups_refused += 1;
+                }
                 EXIT_SMC => {
                     let phys = self.ctx.smc_phys as usize;
                     self.stats.smc_hits += 1;
@@ -1727,6 +1902,13 @@ impl EeJit {
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
                 }
             }
+        }
+        if ee.at - started >= WAIT_SLICE
+            && self.rounds.looks()
+            && let Some(ram) = bus.fast_ram()
+            && let Some(pc) = self.rounds.stopped(ee, ram)
+        {
+            self.watch(pc);
         }
         ee.at
     }
@@ -1922,6 +2104,12 @@ impl EeJit {
             use_fastmem: self.use_fastmem,
             ..BlockGuards::default()
         };
+        if !guards.use_fastmem {
+            let refused = self.refused.get(&start_pc).map_or(&[][..], Vec::as_slice);
+            let registers = ee.gpr.map(|r| r.lo as u32);
+            guards.groups = bases::groups(&words[..count], registers, start_pc, refused);
+            guards.groups.retain(|g| g.region != bases::RAM || guards.kuseg_ram);
+        }
         let mut slow_stubs: Vec<SlowStub> = Vec::new();
         let mut cold_mem_stubs: Vec<ColdMemStub> = Vec::new();
         let mut pending_links: Vec<PendingLink> = Vec::new();
@@ -2006,6 +2194,24 @@ impl EeJit {
             emit_fpu_cold(&mut self.asm, cold);
         }
 
+        // Emit cold stubs for refused base-register groups.
+        for stub in guards.refused {
+            self.asm.bind(stub.label);
+            ra.emit_flush_mask(&mut self.asm, stub.dirty_mask);
+            if stub.cycles_before > 0 {
+                self.asm.add_imm64(REG_CYC, REG_CYC, stub.cycles_before as u16);
+            }
+            self.asm.mov_imm32(SCR0, start_pc);
+            self.asm.str32_imm(SCR0, REG_CTX, OFF_REFUSED_PC);
+            let pc = start_pc.wrapping_add(stub.cycles_before * 4);
+            emit_exit_const(&mut self.asm, pc, EXIT_REFUSED);
+        }
+
+        // Emit cold I/O stubs for scratchpad groups during SPR DMA.
+        for stub in guards.group_io {
+            emit_group_io_stub(&mut self.asm, stub, &ra);
+        }
+
         // Emit cold memory translation stubs.
         for stub in cold_mem_stubs {
             emit_cold_mem_stub(&mut self.asm, stub, &ra, guards.use_fastmem);
@@ -2035,6 +2241,7 @@ impl EeJit {
         let bit = 1u64 << (phys_page & 63);
         if (self.ctx.code_page_bitmap[word] & bit) == 0 {
             self.ctx.code_page_bitmap[word] |= bit;
+            self.code_pages[phys_page] = 1;
             self.code_page_summary[word >> 6] |= 1u64 << (word & 63);
             if self.use_fastmem {
                 let hp = (phys_page << 12) >> self.host_page_shift;
@@ -2094,10 +2301,7 @@ impl EeJit {
             let fallback = code_ptr.wrapping_add(self.asm.label_offset(pl.fallback_label));
             let target_slot = ((pl.target_pc >> 2) & DISPATCH_MASK) as usize;
             let target_entry = self.dispatch[target_slot];
-            if target_entry.pc == pl.target_pc
-                && !target_entry.code.is_null()
-                && target_entry.code != self.exit_interp_trampoline
-            {
+            if target_entry.pc == pl.target_pc && self.is_block(target_entry.code) {
                 let rel = (target_entry.code as isize) - (site as isize);
                 if let Some(word) = encode_b_rel26(rel) {
                     // SAFETY: Not executing compiled code; `site` is in `self.code`.
@@ -2109,22 +2313,9 @@ impl EeJit {
             self.incoming_links.entry(pl.target_pc).or_default().push(LinkSite { site, fallback });
         }
 
-        // Back-patch any existing caller sites waiting on `start_pc`.
-        if let Some(waiters) = self.incoming_links.get(&start_pc) {
-            for &ls in waiters {
-                let rel = (code_ptr as isize) - (ls.site as isize);
-                if let Some(word) = encode_b_rel26(rel) {
-                    // SAFETY: Not executing compiled code; `ls.site` is in `self.code`.
-                    unsafe {
-                        let _ = self.code.memory.patch(ls.site, &word.to_le_bytes());
-                    }
-                }
-            }
-        }
-
         let slot = ((start_pc >> 2) & DISPATCH_MASK) as usize;
         let prev = self.dispatch[slot];
-        if prev.pc != u32::MAX && prev.pc != start_pc && prev.code != self.exit_interp_trampoline {
+        if prev.pc != u32::MAX && prev.pc != start_pc && self.is_block(prev.code) {
             self.unlink_pc(prev.pc);
         }
         self.dispatch[slot] = DispatchEntry {
@@ -2133,6 +2324,12 @@ impl EeJit {
             code: code_ptr,
         };
         self.mark_code_page(phys_page, phys_start, block_len, slot);
+        if self.rounds.set_code(start_pc, code_ptr) {
+            self.dispatch[slot].code = self.watch_trampoline;
+            self.unlink_pc(start_pc);
+        } else {
+            self.link_pc(start_pc, code_ptr);
+        }
         self.stats.blocks_compiled += 1;
         self.code.note(start_pc, code_ptr, pending_links.iter().map(|pl| pl.target_pc));
         Some((code_ptr, block_len))
@@ -2170,7 +2367,7 @@ const VU_FPCR_HI16: u16 = 0x03C0;
 fn emit_trampolines(
     code: &mut CodeMemory,
     asm: &mut Asm,
-) -> Result<(EnterFn, *const u8, *const u8), String> {
+) -> Result<(EnterFn, *const u8, *const u8, *const u8), String> {
     // 1. Exit trampoline: save X22 -> ctx.cycles, restore host FPCR & X19..X30, ret.
     asm.clear();
     asm.str64_imm(REG_CYC, REG_CTX, OFF_CYCLES);
@@ -2200,6 +2397,19 @@ fn emit_trampolines(
     let exit_interp_ptr =
         code.push(asm.finish()).ok_or("failed to allocate exit_interp trampoline")?;
 
+    // 2b. Shared watched-wait trampoline (entered with W12 = pc -> EXIT_UNCOMPILED).
+    asm.clear();
+    asm.str32_imm(SCR_TARGET, REG_CTX, OFF_PC);
+    asm.add_imm32(SCR_TARGET, SCR_TARGET, 4);
+    asm.str32_imm(SCR_TARGET, REG_CTX, OFF_NEXT_PC);
+    asm.strb_imm(Reg::Xzr, REG_CTX, OFF_IN_DELAY_SLOT);
+    asm.movz32(SCR0, EXIT_UNCOMPILED as u16, 0);
+    asm.str32_imm(SCR0, REG_CTX, OFF_EXIT_REASON);
+    asm.ldr64_imm(SCR_TMP, REG_CTX, OFF_EXIT_TRAMPOLINE);
+    asm.br(SCR_TMP);
+    code.align(16);
+    let watch_ptr = code.push(asm.finish()).ok_or("failed to allocate watch trampoline")?;
+
     // 3. Entry trampoline: X0 = ctx, X1 = block_ptr (112B 16B-aligned AAPCS64 frame;
     //    [SP, #96] stores saved host FPCR while compiled blocks run under VU_FPCR).
     asm.clear();
@@ -2226,7 +2436,7 @@ fn emit_trampolines(
 
     // SAFETY: `enter_ptr` points to the AAPCS64 entry trampoline in W^X executable memory.
     let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
-    Ok((enter_fn, exit_ptr, exit_interp_ptr))
+    Ok((enter_fn, exit_ptr, exit_interp_ptr, watch_ptr))
 }
 
 /// Calls a cold Rust helper (`ctx[helper_off]`) with host `FPCR` restored across
@@ -5601,6 +5811,121 @@ fn emit_write_to_base_with_reload(
     }
 }
 
+struct GroupAddress {
+    base: Reg,
+    lbl_io: Option<Label>,
+}
+
+/// Emits a [`Group`]'s hoisted base-register check (on its first access / first store)
+/// and places the 32-bit region offset for `w` into `SCR0`.
+fn emit_group_address(
+    a: &mut Asm,
+    w: Word,
+    in_delay_slot: bool,
+    cycles_before: u32,
+    ra: &mut EeRegAlloc,
+    guards: &mut BlockGuards,
+) -> Option<GroupAddress> {
+    let g = guards.group(cycles_before)?;
+    let in_ram = g.region != bases::SCRATCHPAD;
+    let first = g.all.trailing_zeros() == cycles_before;
+    let first_store = in_ram && g.stores.trailing_zeros() == cycles_before;
+    if in_delay_slot && (first || first_store) {
+        return None;
+    }
+    let h_base = ra.ensure_loaded(a, g.base);
+    let emit_off = |a: &mut Asm, dst: Reg, simm: i32| {
+        let delta = simm.wrapping_sub(g.region.start as i32);
+        if let Some(h) = h_base {
+            if delta == 0 {
+                a.mov_reg32(dst, h);
+            } else if (1..=0x0FFF).contains(&delta) {
+                a.add_imm32(dst, h, delta as u16);
+            } else if (-0x0FFF..0).contains(&delta) {
+                a.sub_imm32(dst, h, (-delta) as u16);
+            } else {
+                a.mov_imm32(SCR4, delta as u32);
+                a.add_reg32(dst, h, SCR4);
+            }
+        } else {
+            a.ldr32_imm(dst, REG_GPR, gpr_lo(g.base));
+            if (1..=0x0FFF).contains(&delta) {
+                a.add_imm32(dst, dst, delta as u16);
+            } else if (-0x0FFF..0).contains(&delta) {
+                a.sub_imm32(dst, dst, (-delta) as u16);
+            } else if delta != 0 {
+                a.mov_imm32(SCR4, delta as u32);
+                a.add_reg32(dst, dst, SCR4);
+            }
+        }
+    };
+    if first || first_store {
+        let label = a.new_label();
+        guards.refused.push(RefusedStub {
+            label,
+            cycles_before,
+            dirty_mask: ra.current_dirty_mask(),
+        });
+        if first {
+            if g.region.flag != 0 {
+                a.ldrb_imm(SCR2, REG_CTX, OFF_FAST_RAM_FLAGS);
+                let _ = a.try_tst_imm32(SCR2, u32::from(g.region.flag));
+                a.b_cond(Cond::Eq, label);
+            }
+            let (low, high) = (g.low & !(g.align as i32), g.high & !(g.align as i32));
+            emit_off(a, SCR2, high);
+            if low != high {
+                emit_off(a, SCR3, low);
+                a.orr_reg32(SCR2, SCR2, SCR3);
+            }
+            let len = if in_ram { RAM_LEN as u32 } else { SCRATCHPAD_LEN };
+            let mask = !(len - 1) | g.align;
+            if !a.try_tst_imm32(SCR2, mask) {
+                a.mov_imm32(SCR3, mask);
+                a.tst_reg32(SCR2, SCR3);
+            }
+            a.b_cond(Cond::Ne, label);
+        }
+        if first_store {
+            emit_off(a, SCR1, g.store_low);
+            a.lsr_imm32(SCR1, SCR1, 12);
+            a.ldr64_imm(SCR2, REG_CTX, OFF_CODE_PAGES_PTR);
+            if g.store_low == g.store_high {
+                a.ldrb_reg_uxtw(SCR2, SCR2, SCR1);
+            } else {
+                a.ldrh_reg_uxtw(SCR2, SCR2, SCR1);
+            }
+            a.cbnz32(SCR2, label);
+        }
+    }
+    emit_off(a, SCR0, w.simm());
+    if !in_ram {
+        let lbl_io = a.new_label();
+        a.ldr64_imm(SCR5, REG_CTX, OFF_SCRATCHPAD_PTR);
+        a.cbz64(SCR5, lbl_io);
+        return Some(GroupAddress { base: SCR5, lbl_io: Some(lbl_io) });
+    }
+    Some(GroupAddress { base: REG_RAM, lbl_io: None })
+}
+
+fn emit_group_io_stub(a: &mut Asm, stub: GroupIoStub, ra: &EeRegAlloc) {
+    a.bind(stub.label);
+    ra.emit_flush_mask(a, stub.dirty_mask);
+    a.mov_reg32(Reg::X1, SCR0);
+    a.mov_reg64(Reg::X0, REG_CTX);
+    a.mov_imm32(Reg::X2, u32::from(stub.opc) | ((stub.rt as u32) << 8));
+    if stub.cycles_before > 0 {
+        a.add_imm64(Reg::X3, REG_CYC, stub.cycles_before as u16);
+    } else {
+        a.mov_reg64(Reg::X3, REG_CYC);
+    }
+    let helper_off = if stub.is_store { OFF_IO_STORE_HELPER } else { OFF_IO_LOAD_HELPER };
+    emit_blr_with_host_fpcr(a, helper_off);
+    ra.emit_reload_mask(a, stub.reload_mask);
+    a.cbnz32(Reg::X0, stub.lbl_io_exit);
+    a.b(stub.lbl_done);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_load(
     a: &mut Asm,
@@ -5617,6 +5942,83 @@ fn emit_load(
     let rs = w.rs();
     let rt = w.rt();
     let opc = w.op();
+
+    if opc == op::LWC1 && !guards.cu1_checked {
+        let lbl_slow = a.new_label();
+        slow_stubs.push(SlowStub {
+            label: lbl_slow,
+            pc: cur_pc,
+            next_pc,
+            next_pc_from_br_target: in_delay_slot,
+            in_delay_slot,
+            cycles_before,
+            is_smc: false,
+            post_io_exit: false,
+            stall_limit_exit: false,
+            dirty_mask: ra.current_dirty_mask(),
+        });
+        a.ldrb_imm(SCR0, REG_CTX, OFF_CU1_ENABLED);
+        a.cbz32(SCR0, lbl_slow);
+        guards.cu1_checked = true;
+    } else if opc == op::LQC2 && !guards.cu2_checked {
+        let lbl_slow = a.new_label();
+        slow_stubs.push(SlowStub {
+            label: lbl_slow,
+            pc: cur_pc,
+            next_pc,
+            next_pc_from_br_target: in_delay_slot,
+            in_delay_slot,
+            cycles_before,
+            is_smc: false,
+            post_io_exit: false,
+            stall_limit_exit: false,
+            dirty_mask: ra.current_dirty_mask(),
+        });
+        a.ldrb_imm(SCR0, REG_CTX, OFF_CU2_ENABLED);
+        a.cbz32(SCR0, lbl_slow);
+        guards.cu2_checked = true;
+    }
+
+    if !guards.use_fastmem
+        && let Some(ga) = emit_group_address(a, w, in_delay_slot, cycles_before, ra, guards)
+    {
+        let dirty_before = ra.current_dirty_mask();
+        emit_read_from_base(a, opc, rt, cycles_before, ga.base, ra);
+        if matches!(opc, op::LB | op::LBU | op::LH | op::LHU | op::LW | op::LWU | op::LD) && rt != 0
+        {
+            ra.mark_written(rt);
+        }
+        if let Some(lbl_io) = ga.lbl_io {
+            let lbl_done = a.new_label();
+            let lbl_io_exit = a.new_label();
+            a.bind(lbl_done);
+            slow_stubs.push(SlowStub {
+                label: lbl_io_exit,
+                pc: cur_pc,
+                next_pc,
+                next_pc_from_br_target: in_delay_slot,
+                in_delay_slot,
+                cycles_before,
+                is_smc: false,
+                post_io_exit: true,
+                stall_limit_exit: false,
+                dirty_mask: 0,
+            });
+            guards.group_io.push(GroupIoStub {
+                label: lbl_io,
+                lbl_done,
+                lbl_io_exit,
+                opc,
+                rt,
+                cycles_before,
+                is_store: false,
+                dirty_mask: dirty_before,
+                reload_mask: ra.valid_mask,
+            });
+        }
+        return;
+    }
+
     let lbl_slow = a.new_label();
     let lbl_io_exit = a.new_label();
     let lbl_cold = a.new_label();
@@ -5650,16 +6052,6 @@ fn emit_load(
         stall_limit_exit: false,
         dirty_mask: 0,
     });
-
-    if opc == op::LWC1 && !guards.cu1_checked {
-        a.ldrb_imm(SCR0, REG_CTX, OFF_CU1_ENABLED);
-        a.cbz32(SCR0, lbl_slow);
-        guards.cu1_checked = true;
-    } else if opc == op::LQC2 && !guards.cu2_checked {
-        a.ldrb_imm(SCR0, REG_CTX, OFF_CU2_ENABLED);
-        a.cbz32(SCR0, lbl_slow);
-        guards.cu2_checked = true;
-    }
 
     emit_vaddr_into_scr0(a, rs, w.simm(), h_rs);
     if opc == op::LQ || opc == op::LQC2 {
@@ -5746,6 +6138,84 @@ fn emit_store(
     let rs = w.rs();
     let rt = w.rt();
     let opc = w.op();
+
+    if opc == op::SWC1 && !guards.cu1_checked {
+        let lbl_slow = a.new_label();
+        slow_stubs.push(SlowStub {
+            label: lbl_slow,
+            pc: cur_pc,
+            next_pc,
+            next_pc_from_br_target: in_delay_slot,
+            in_delay_slot,
+            cycles_before,
+            is_smc: false,
+            post_io_exit: false,
+            stall_limit_exit: false,
+            dirty_mask: ra.current_dirty_mask(),
+        });
+        a.ldrb_imm(SCR0, REG_CTX, OFF_CU1_ENABLED);
+        a.cbz32(SCR0, lbl_slow);
+        guards.cu1_checked = true;
+    } else if opc == op::SQC2 && !guards.cu2_checked {
+        let lbl_slow = a.new_label();
+        slow_stubs.push(SlowStub {
+            label: lbl_slow,
+            pc: cur_pc,
+            next_pc,
+            next_pc_from_br_target: in_delay_slot,
+            in_delay_slot,
+            cycles_before,
+            is_smc: false,
+            post_io_exit: false,
+            stall_limit_exit: false,
+            dirty_mask: ra.current_dirty_mask(),
+        });
+        a.ldrb_imm(SCR0, REG_CTX, OFF_CU2_ENABLED);
+        a.cbz32(SCR0, lbl_slow);
+        guards.cu2_checked = true;
+    }
+
+    if !guards.use_fastmem {
+        if matches!(opc, op::SB | op::SH | op::SW | op::SD) {
+            let _ = ra.ensure_loaded(a, rt);
+        }
+        if let Some(ga) = emit_group_address(a, w, in_delay_slot, cycles_before, ra, guards) {
+            let dirty_before = ra.current_dirty_mask();
+            let valid_before = ra.valid_mask;
+            let reload_off = if ga.lbl_io.is_some() { OFF_SCRATCHPAD_PTR } else { OFF_RAM_PTR };
+            emit_write_to_base_with_reload(a, opc, rt, cycles_before, ga.base, reload_off, ra);
+            if let Some(lbl_io) = ga.lbl_io {
+                let lbl_done = a.new_label();
+                let lbl_io_exit = a.new_label();
+                a.bind(lbl_done);
+                slow_stubs.push(SlowStub {
+                    label: lbl_io_exit,
+                    pc: cur_pc,
+                    next_pc,
+                    next_pc_from_br_target: in_delay_slot,
+                    in_delay_slot,
+                    cycles_before,
+                    is_smc: false,
+                    post_io_exit: true,
+                    stall_limit_exit: false,
+                    dirty_mask: 0,
+                });
+                guards.group_io.push(GroupIoStub {
+                    label: lbl_io,
+                    lbl_done,
+                    lbl_io_exit,
+                    opc,
+                    rt,
+                    cycles_before,
+                    is_store: true,
+                    dirty_mask: dirty_before,
+                    reload_mask: valid_before,
+                });
+            }
+            return;
+        }
+    }
+
     let lbl_slow = a.new_label();
     let lbl_smc = a.new_label();
     let lbl_smc_word_check = a.new_label();
@@ -5820,16 +6290,6 @@ fn emit_store(
         reload_mask: valid_before,
     });
 
-    if opc == op::SWC1 && !guards.cu1_checked {
-        a.ldrb_imm(SCR0, REG_CTX, OFF_CU1_ENABLED);
-        a.cbz32(SCR0, lbl_slow);
-        guards.cu1_checked = true;
-    } else if opc == op::SQC2 && !guards.cu2_checked {
-        a.ldrb_imm(SCR0, REG_CTX, OFF_CU2_ENABLED);
-        a.cbz32(SCR0, lbl_slow);
-        guards.cu2_checked = true;
-    }
-
     emit_vaddr_into_scr0(a, rs, w.simm(), h_rs);
     if opc == op::SQ || opc == op::SQC2 {
         let _ = a.try_and_imm32(SCR0, SCR0, !0xFu32);
@@ -5899,13 +6359,11 @@ fn emit_store(
         emit_ram_address(a, cur_pc, align_mask, guards.kuseg_ram, lbl_cold);
 
         a.bind(lbl_ram);
-        // L1 4 KiB page SMC check: page = phys >> 12; word = page >> 6; bit = page & 63.
+        // L1 4 KiB page SMC check via 1-byte `code_pages` array.
         a.lsr_imm32(SCR1, SCR0, 12);
-        a.lsr_imm32(SCR2, SCR1, 6);
-        a.add_imm64(SCR3, REG_CTX, OFF_CODE_PAGE_BITMAP);
-        a.ldr64_reg_scaled(SCR3, SCR3, SCR2);
-        a.lsr_reg64(SCR3, SCR3, SCR1); // shifts by (SCR1 & 63)
-        a.tbnz(SCR3, 0, lbl_smc_word_check);
+        a.ldr64_imm(SCR2, REG_CTX, OFF_CODE_PAGES_PTR);
+        a.ldrb_reg_uxtw(SCR2, SCR2, SCR1);
+        a.cbnz32(SCR2, lbl_smc_word_check);
 
         a.bind(lbl_do_write);
         let base = if guards.use_fastmem {
