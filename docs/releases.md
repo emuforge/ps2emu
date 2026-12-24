@@ -55,8 +55,8 @@ No versioned release has been cut yet. Current work on `main` includes:
   ([architecture](architecture.md)). Compiled code skips waits that come back to the same state, tests an
   address once for each base register, and drops the oldest part of a full code memory instead of all of it.
   Vertices and VRAM pages are written straight into the GPU's buffers. Compiled VU sums give the console's
-  numbers, and the EE's FPU adds by the same rule. Savestates with the Vulkan renderer hold the color and Z that were drawn, and blending, texture
-  color and fog follow the documented formulas ([GS](hw/gs.md)). The app starts frames on an even clock that
+  numbers, and the EE's FPU adds by the same rule. Savestates with the Vulkan renderer hold the color and Z
+  that were drawn, and blending, texture color and fog follow the documented formulas ([GS](hw/gs.md)). The app starts frames on an even clock that
   follows the sound device. Measured results are in [Performance](performance.md).
 - **Tests that anyone can repeat:** `tools/autotests.py` compares all 78 `ps2autotests` programs with the
   console's recorded output, compiled and interpreted, and `tools/motion.py` finds fields that do not follow
