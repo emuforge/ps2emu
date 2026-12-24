@@ -5569,12 +5569,16 @@ fn emit_ps2_minmax_key(a: &mut Asm, reg: Reg, tmp: Reg) {
 /// The bits of [`EeBus::vu0_busy`] with which a COP2 instruction needs the helper. Without
 /// them compiled code executes it itself. `None` for the instructions that always need it.
 ///
-/// The FMAC instructions differ between the two: the helper's sums are exact and it sets
-/// the U flags, SSE2's sums can be off in the last place. So where each of them runs is
-/// part of the results: compiled code has them unless VU0 divides.
+/// The results of the FMAC instructions are the same in both. Only those that read Q wait for
+/// a division.
 fn cop2_inline_unless(word: u32) -> Option<u8> {
     const MOVES: u8 = VU0_RUNS;
-    const FMAC: u8 = VU0_RUNS | VU0_DIVIDES;
+    const fn fmac(code: u8) -> u8 {
+        match code {
+            0x1C | 0x20 | 0x21 | 0x24 | 0x25 => VU0_RUNS | VU0_DIVIDES,
+            _ => VU0_RUNS,
+        }
+    }
     let fmt = ((word >> 21) & 0x1F) as u8;
     let rd = ((word >> 11) & 0x1F) as u8;
     match fmt {
@@ -5599,13 +5603,13 @@ fn cop2_inline_unless(word: u32) -> Option<u8> {
             match func {
                 0x38 => Some(VU0_RUNS | VU0_DIVIDES), // VCALLMS
                 0x10..=0x17 | 0x1D | 0x1F | 0x2B | 0x2F => Some(MOVES), // VMAX*, VMINI*
-                0x00..=0x2F => Some(FMAC),
-                0x3C..=0x3F => match (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2) {
+                0x00..=0x2F => Some(fmac(func)),
+                0x3C..=0x3F => match func & 3 | (word >> 6 & 0x1F) as u8 * 4 {
                     // VITOF*, VFTOI*, VABS, VNOP, VMOVE, VMR32
                     0x10..=0x17 | 0x1D | 0x2F..=0x31 => Some(MOVES),
                     0x1F => Some(VU0_RUNS | VU0_FLAGS_DUE), // VCLIP
                     0x3B => Some(VU0_RUNS | VU0_DIVIDES),   // VWAITQ
-                    0x00..=0x2A | 0x2C..=0x2E => Some(FMAC),
+                    code @ (0x00..=0x2A | 0x2C..=0x2E) => Some(fmac(code)),
                     _ => None,
                 },
                 _ => None,
@@ -5643,7 +5647,11 @@ fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: i32, lbl_helper: Label) 
 /// exact `ps2-vu` integer/f64 math handles PS2 finite `0x7FFF_FFFF` without NaN
 /// poisoning), and updates `vu0.mac_flags` (`Z`, `S`, `O=0`) + `vu0.status_flags`.
 /// Leaves `val` and `Rdx` untouched when returning normally.
-fn emit_vu0_guard_and_flags(a: &mut Asm, val: Xmm, dest: u8, lbl_helper: Label) {
+///
+/// `val` is `Xmm0`. A result that is too small for a number has the flag U too, which the
+/// helper sets.
+fn emit_vu0_guard_and_flags(a: &mut Asm, result: Vu0Result, dest: u8, lbl_helper: Label) {
+    let val = Xmm::Xmm0;
     let d = u32::from(dest & 0x0F);
     if d == 0 {
         a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_MAC_PTR);
@@ -5669,6 +5677,12 @@ fn emit_vu0_guard_and_flags(a: &mut Asm, val: Xmm, dest: u8, lbl_helper: Label) 
     a.movaps_xx(Xmm::Xmm5, Xmm::Xmm3);
     a.movups_xm(Xmm::Xmm4, Reg::Rbp, OFF_OVF_GUARD_MAX);
     a.pcmpgtd_xx(Xmm::Xmm5, Xmm::Xmm4);
+    if matches!(result, Vu0Result::SumOfProduct) {
+        a.movups_xm(Xmm::Xmm6, Reg::Rbp, OFF_ABS_MASK);
+        a.andps_xx(Xmm::Xmm6, Xmm::Xmm1);
+        a.pcmpgtd_xx(Xmm::Xmm6, Xmm::Xmm4);
+        a.orps_xx(Xmm::Xmm5, Xmm::Xmm6);
+    }
     a.movmskps_rx(Reg::Rax, Xmm::Xmm5);
     a.test_ri32(Reg::Rax, dest_sse);
     a.jcc(Cc::Ne, lbl_helper);
@@ -5681,6 +5695,23 @@ fn emit_vu0_guard_and_flags(a: &mut Asm, val: Xmm, dest: u8, lbl_helper: Label) 
     a.movmskps_rx(Reg::Rax, Xmm::Xmm5);
     a.movzx_rm8_sib(Reg::Rax, Reg::Rbp, Reg::Rax, 0, OFF_MAC_REV_LUT);
     a.and_ri32(Reg::Rax, d);
+    let lbl_no_zero = a.new_label();
+    a.jcc(Cc::E, lbl_no_zero);
+    // Zeros that are right: of operands that cancel, and of a factor that is zero.
+    if let Vu0Result::Product(fs, order) = result {
+        a.movups_xm(Xmm::Xmm7, Reg::Rdx, fs as i32 * 16);
+        a.shufps_xxi(Xmm::Xmm7, Xmm::Xmm7, order);
+        a.andps_xx(Xmm::Xmm7, Xmm::Xmm4);
+        a.andps_xx(Xmm::Xmm4, Xmm::Xmm1);
+        a.minps_xx(Xmm::Xmm7, Xmm::Xmm4);
+        a.pxor_xx(Xmm::Xmm3, Xmm::Xmm3);
+        a.pcmpeqd_xx(Xmm::Xmm7, Xmm::Xmm3);
+    }
+    a.andnps_xx(Xmm::Xmm7, Xmm::Xmm5);
+    a.movmskps_rx(Reg::Rcx, Xmm::Xmm7);
+    a.test_ri32(Reg::Rcx, dest_sse);
+    a.jcc(Cc::Ne, lbl_helper);
+    a.bind(lbl_no_zero);
 
     // 3. Sign (`S`, bits 7..4).
     a.movmskps_rx(Reg::Rcx, val);
@@ -5699,6 +5730,97 @@ fn emit_vu0_guard_and_flags(a: &mut Asm, val: Xmm, dest: u8, lbl_helper: Label) 
     a.and_ri32(Reg::Rax, !0x000F);
     a.or_rr32(Reg::Rax, Reg::Rsi);
     a.mov_mr16(Reg::Rcx, 0, Reg::Rax);
+}
+
+/// What the FMAC's result in `Xmm0` is, and what is left of its operands.
+#[derive(Clone, Copy)]
+enum Vu0Result {
+    /// Of [`emit_vu0_sum`].
+    Sum,
+    /// The same, with the product in `Xmm1`.
+    SumOfProduct,
+    /// `vf[.0]`, its lanes in the order `.1`, times `Xmm1`.
+    Product(usize, u8),
+}
+
+/// `x + y` or `x - y` into `Xmm0`, as `ps2_vu::float::ps2_add` computes them for exponents
+/// below 255. `Xmm7` gets the lanes with equal magnitudes. Keeps `x` and `y`, which are not
+/// above `Xmm2`, and clobbers `Xmm3` to `Xmm6`.
+///
+/// The FMAC's aligner keeps one bit of the smaller operand below the larger one's last
+/// place. With `C` one exponent below the larger operand's, `(|v| + C) - C` truncates `|v|`
+/// there, and the truncating sum of the two is then the FMAC's. A lane that is not below `C`
+/// has nothing to drop and adds zero instead.
+fn emit_vu0_sum(a: &mut Asm, x: Xmm, y: Xmm, subtract: bool) {
+    let (ux, uy, c, k) = (Xmm::Xmm3, Xmm::Xmm4, Xmm::Xmm5, Xmm::Xmm6);
+    a.movups_xm(ux, Reg::Rbp, OFF_ABS_MASK);
+    a.movaps_xx(uy, ux);
+    a.andps_xx(ux, x);
+    a.andps_xx(uy, y);
+    a.movaps_xx(Xmm::Xmm7, ux);
+    a.pcmpeqd_xx(Xmm::Xmm7, uy);
+    a.movups_xm(c, Reg::Rbp, OFF_EXP_MASK);
+    a.movaps_xx(k, ux);
+    a.maxps_xx(k, uy);
+    a.andps_xx(c, k);
+    a.pcmpeqd_xx(k, k);
+    a.psrld_xi(k, 31);
+    a.pslld_xi(k, 23);
+    a.psubd_xx(c, k);
+    for (v, u) in [(x, ux), (y, uy)] {
+        a.movaps_xx(k, c);
+        a.pcmpgtd_xx(k, u);
+        a.andps_xx(k, c);
+        a.addps_xx(u, k);
+        a.subps_xx(u, k);
+        a.movups_xm(k, Reg::Rbp, OFF_ABS_MASK);
+        a.andnps_xx(k, v);
+        a.orps_xx(u, k);
+    }
+    if subtract {
+        a.subps_xx(ux, uy);
+    } else {
+        a.addps_xx(ux, uy);
+    }
+    a.movaps_xx(Xmm::Xmm0, ux);
+}
+
+/// The FMAC operation `code`, which has the same numbers with a result in `vf` and in `ACC`,
+/// into `Xmm0`, and its flags. `Rdx` points to `vf` and stays.
+fn emit_vu0_fmac(a: &mut Asm, code: u8, (fs, ft): (usize, usize), dest: u8, lbl_helper: Label) {
+    a.movups_xm(Xmm::Xmm0, Reg::Rdx, fs as i32 * 16);
+    match code {
+        0x28..=0x2D => a.movups_xm(Xmm::Xmm1, Reg::Rdx, ft as i32 * 16),
+        0x1C | 0x1E | 0x20..=0x27 => {
+            let q = matches!(code, 0x1C | 0x20 | 0x21 | 0x24 | 0x25);
+            a.mov_rm64(Reg::Rcx, Reg::Rbp, if q { OFF_VU0_Q_PTR } else { OFF_VU0_I_PTR });
+            a.movss_xm(Xmm::Xmm1, Reg::Rcx, 0);
+            a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0);
+        }
+        _ => {
+            a.movups_xm(Xmm::Xmm1, Reg::Rdx, ft as i32 * 16);
+            a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, (code & 3) * 0x55);
+        }
+    }
+    let result = match code {
+        0x18..=0x1B | 0x1C | 0x1E | 0x2A => {
+            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            Vu0Result::Product(fs, 0xE4)
+        }
+        0x08..=0x0F | 0x21 | 0x23 | 0x25 | 0x27 | 0x29 | 0x2D => {
+            a.mulps_xx(Xmm::Xmm1, Xmm::Xmm0);
+            a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
+            a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+            emit_vu0_sum(a, Xmm::Xmm2, Xmm::Xmm1, matches!(code, 0x0C..=0x0F | 0x25 | 0x27 | 0x2D));
+            Vu0Result::SumOfProduct
+        }
+        0x00..=0x07 | 0x20 | 0x22 | 0x24 | 0x26 | 0x28 | 0x2C => {
+            emit_vu0_sum(a, Xmm::Xmm0, Xmm::Xmm1, matches!(code, 0x04..=0x07 | 0x24 | 0x26 | 0x2C));
+            Vu0Result::Sum
+        }
+        _ => unreachable!("no FMAC operation: {code:02x}"),
+    };
+    emit_vu0_guard_and_flags(a, result, dest, lbl_helper);
 }
 
 /// Exact PS2 sign-magnitude vector `VMAX`/`VMIN` on `Xmm0` and `Xmm1` -> `Xmm0`
@@ -5898,10 +6020,11 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
             a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
             a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
             a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-            a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
-            emit_vu0_guard_and_flags(a, Xmm::Xmm2, 0x0E, lbl_helper);
+            a.movaps_xx(Xmm::Xmm1, Xmm::Xmm0);
+            emit_vu0_sum(a, Xmm::Xmm2, Xmm::Xmm1, true);
+            emit_vu0_guard_and_flags(a, Vu0Result::SumOfProduct, 0x0E, lbl_helper);
             if fd != 0 {
-                store_masked(a, Reg::Rdx, (fd as i32) * 16, 0x0E, Xmm::Xmm2);
+                store_masked(a, Reg::Rdx, (fd as i32) * 16, 0x0E, Xmm::Xmm0);
             }
             return;
         }
@@ -5942,122 +6065,10 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
             return;
         }
         if dest == 0 {
-            emit_vu0_guard_and_flags(a, Xmm::Xmm0, 0, lbl_helper);
+            emit_vu0_guard_and_flags(a, Vu0Result::Sum, 0, lbl_helper);
             return;
         }
-        a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
-        match func {
-            0x00..=0x03 => {
-                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
-                a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x04..=0x07 => {
-                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
-                a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x08..=0x0B => {
-                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
-            }
-            0x0C..=0x0F => {
-                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
-            }
-            0x18..=0x1B => {
-                load_rhs_bc(a, Reg::Rdx, ft, func & 3);
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x1C => {
-                load_rhs_scalar(a, OFF_VU0_Q_PTR);
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x1E => {
-                load_rhs_scalar(a, OFF_VU0_I_PTR);
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x20 => {
-                load_rhs_scalar(a, OFF_VU0_Q_PTR);
-                a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x21 => {
-                load_rhs_scalar(a, OFF_VU0_Q_PTR);
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
-            }
-            0x22 => {
-                load_rhs_scalar(a, OFF_VU0_I_PTR);
-                a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x23 => {
-                load_rhs_scalar(a, OFF_VU0_I_PTR);
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
-            }
-            0x24 => {
-                load_rhs_scalar(a, OFF_VU0_Q_PTR);
-                a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x25 => {
-                load_rhs_scalar(a, OFF_VU0_Q_PTR);
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
-            }
-            0x26 => {
-                load_rhs_scalar(a, OFF_VU0_I_PTR);
-                a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x27 => {
-                load_rhs_scalar(a, OFF_VU0_I_PTR);
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
-            }
-            0x28 => {
-                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
-                a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x29 => {
-                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
-            }
-            0x2A => {
-                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x2C => {
-                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
-                a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            0x2D => {
-                a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
-            }
-            _ => unreachable!(),
-        }
-        emit_vu0_guard_and_flags(a, Xmm::Xmm0, dest, lbl_helper);
+        emit_vu0_fmac(a, func, (fs, ft), dest, lbl_helper);
         if fd != 0 {
             store_masked(a, Reg::Rdx, (fd as i32) * 16, dest, Xmm::Xmm0);
         }
@@ -6075,7 +6086,7 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
             a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
             a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xD2);
             a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            emit_vu0_guard_and_flags(a, Xmm::Xmm0, 0x0E, lbl_helper);
+            emit_vu0_guard_and_flags(a, Vu0Result::Product(fs, 0xC9), 0x0E, lbl_helper);
             a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
             store_masked(a, Reg::Rcx, 0, 0x0E, Xmm::Xmm0);
         }
@@ -6146,122 +6157,10 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
         }
         _ => {
             if dest == 0 {
-                emit_vu0_guard_and_flags(a, Xmm::Xmm0, 0, lbl_helper);
+                emit_vu0_guard_and_flags(a, Vu0Result::Sum, 0, lbl_helper);
                 return;
             }
-            a.movups_xm(Xmm::Xmm0, Reg::Rdx, (fs as i32) * 16);
-            match op2 {
-                0x00..=0x03 => {
-                    load_rhs_bc(a, Reg::Rdx, ft, op2 & 3);
-                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x04..=0x07 => {
-                    load_rhs_bc(a, Reg::Rdx, ft, op2 & 3);
-                    a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x08..=0x0B => {
-                    load_rhs_bc(a, Reg::Rdx, ft, op2 & 3);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
-                }
-                0x0C..=0x0F => {
-                    load_rhs_bc(a, Reg::Rdx, ft, op2 & 3);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                    a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
-                    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
-                }
-                0x18..=0x1B => {
-                    load_rhs_bc(a, Reg::Rdx, ft, op2 & 3);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x1C => {
-                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x1E => {
-                    load_rhs_scalar(a, OFF_VU0_I_PTR);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x20 => {
-                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
-                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x21 => {
-                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
-                }
-                0x22 => {
-                    load_rhs_scalar(a, OFF_VU0_I_PTR);
-                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x23 => {
-                    load_rhs_scalar(a, OFF_VU0_I_PTR);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
-                }
-                0x24 => {
-                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
-                    a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x25 => {
-                    load_rhs_scalar(a, OFF_VU0_Q_PTR);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                    a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
-                    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
-                }
-                0x26 => {
-                    load_rhs_scalar(a, OFF_VU0_I_PTR);
-                    a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x27 => {
-                    load_rhs_scalar(a, OFF_VU0_I_PTR);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                    a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
-                    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
-                }
-                0x28 => {
-                    a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
-                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x29 => {
-                    a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
-                }
-                0x2A => {
-                    a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x2C => {
-                    a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
-                    a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-                0x2D => {
-                    a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
-                    a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-                    a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-                    a.subps_xx(Xmm::Xmm2, Xmm::Xmm0);
-                    a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
-                }
-                _ => unreachable!(),
-            }
-            emit_vu0_guard_and_flags(a, Xmm::Xmm0, dest, lbl_helper);
+            emit_vu0_fmac(a, op2, (fs, ft), dest, lbl_helper);
             a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
             store_masked(a, Reg::Rcx, 0, dest, Xmm::Xmm0);
         }
@@ -10213,7 +10112,8 @@ mod tests {
             // Q: CFC2 of it, VWAITQ.
             cop2(0x02 << 21 | 6 << 16 | 22 << 11),
             cop2(1 << 25 | 0x0E << 6 | 0x3F),
-            // Both: CFC2 and CTC2 of Status. The FMAC: VMUL, VMULq, VADDAq, VSUB.
+            // Both: CFC2 and CTC2 of Status. The FMAC: VMUL, VMULq, VADDAq, VSUB, of which
+            // two read Q.
             cop2(0x02 << 21 | 5 << 16 | 16 << 11),
             cop2(0x06 << 21 | 6 << 16 | 16 << 11),
             cop2(1 << 25 | 0xF << 21 | 2 << 16 | 1 << 11 | 5 << 6 | 0x2A),
@@ -10225,9 +10125,9 @@ mod tests {
         ];
         for (busy, helper_calls) in [
             (0, 0),
-            (VU0_DIVIDES, 8),
+            (VU0_DIVIDES, 6),
             (VU0_FLAGS_DUE, 5),
-            (VU0_DIVIDES | VU0_FLAGS_DUE, 11),
+            (VU0_DIVIDES | VU0_FLAGS_DUE, 9),
             (VU0_RUNS, 14),
         ] {
             let mut bus = Vu0MockBus::new();

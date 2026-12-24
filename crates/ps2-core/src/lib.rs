@@ -7332,6 +7332,76 @@ mod tests {
         assert!(differ.is_empty(), "{differ:?}");
     }
 
+    /// Every FMAC operation of macro mode on random numbers: its result and flags.
+    #[test]
+    #[cfg_attr(
+        target_arch = "aarch64",
+        ignore = "compiled VU sums on AArch64 are plain NEON sums (docs/hw/vu.md)"
+    )]
+    fn compiled_macro_arithmetic_is_the_interpreters() {
+        const POOL: usize = 0x20_0000;
+        const OUT: usize = 0x20_8000;
+        let mut random = Random(0x1357_9BDF_2468_ACE1);
+        for round in 0..24 {
+            let mut code = Vec::new();
+            for n in 0..400u32 {
+                // LQC2 vf1, vf2 and the operation into vf3 or ACC, with I and Q as they are
+                code.push(0xDA01_0000 | random.below(1024) << 4);
+                code.push(0xDA02_0000 | random.below(1024) << 4);
+                let (dest, field) = (1 + random.below(15), random.below(0x2F));
+                let field = if (0x10..0x18).contains(&field) { field + 0x18 } else { field };
+                let field = match field {
+                    0x1D | 0x1F | 0x2B => 0x28,
+                    code => code,
+                };
+                let to_acc = random.below(3) == 0;
+                let low =
+                    if to_acc { (field & 0x7C) << 4 | 0x3C | field & 3 } else { 0xC0 | field };
+                code.push(0x4A00_0000 | dest << 21 | 2 << 16 | 1 << 11 | low);
+                // CFC2 of MAC and Status, SW of both, and SQC2
+                code.extend([0x4848_8800, 0x4849_8000]);
+                code.extend([0xAE28_0000 | n * 32, 0xAE29_0000 | n * 32 + 4]);
+                code.push(0xFA23_0000 | n * 32 + 16);
+            }
+            code.extend([0x1000_FFFF, 0]);
+            let pool: Vec<u32> = (0..4096)
+                .map(|i| {
+                    let exponent = match random.below(8) {
+                        0 => [0, 1, 2, 253, 254, 255][random.below(6) as usize],
+                        1 => random.below(256),
+                        // Lanes with a small and a large product
+                        2 => 60 + random.below(10),
+                        3 => 185 + random.below(12),
+                        _ => 120 + random.below(30),
+                    };
+                    let fraction = random.below(1 << 23) & if i % 3 == 0 { 0x70_0000 } else { !0 };
+                    random.below(2) << 31 | exponent << 23 | fraction
+                })
+                .collect();
+            let [compiled, interpreted] = [CpuMode::Jit, CpuMode::Interpreter].map(|mode| {
+                let mut m = machine_with_vu0(&code, mode, DEFAULT_PROCESSOR_SLICE);
+                m.ee.gpr[17].lo = 0xFFFF_FFFF_8000_0000 | OUT as u64;
+                m.vus.vu0.i = pool[round];
+                m.vus.vu0.q = pool[round + 100];
+                for (i, word) in pool.iter().enumerate() {
+                    m.bus.ram[POOL + i * 4..][..4].copy_from_slice(&word.to_le_bytes());
+                }
+                run_cycles(&mut m, 60_000);
+                m
+            });
+            let end = 0xFFFF_FFFF_8010_0000 + (code.len() as u64 - 2) * 4;
+            for m in [&compiled, &interpreted] {
+                assert!((end..end + 8).contains(&(m.ee.pc as i32 as u64)), "{:08X}", m.ee.pc);
+            }
+            for n in 0..400 {
+                let row = |m: &Machine| m.bus.ram[OUT + n * 32..][..32].to_vec();
+                let operation = code[n * 8 + 2];
+                assert_eq!(row(&compiled), row(&interpreted), "{round}: {n}, {operation:08X}");
+            }
+            assert_eq!(compiled.vus.vu0.acc, interpreted.vus.vu0.acc);
+        }
+    }
+
     /// ps2tek, "Upper Instructions": the `M` bit ends the wait of one `QMTC2.I` or `CTC2.I`.
     /// Those that find no bit wait for the program's end.
     #[test]
