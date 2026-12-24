@@ -147,6 +147,7 @@ Known differences of the Vulkan renderer at 1x:
 | `FBMASK` of part of a channel | the channel is written whole |
 | `COLCLAMP = 0` | clamps |
 | blending between Cs and Cd | `Cs * C` is rounded down and the sum to the nearest value: off by 1 in about a quarter of cases, up as often as down |
+| readback of a Z buffer | gives what VRAM held before the GPU drew that Z; the software renderer gives the drawn Z |
 | `Cs * C` above 255, less `Cd * (C - 1)` | `Cs * C` is held at 255 before the rest is taken off, up to 43 off in the test |
 | `As` above `80h` | counts as `80h` where Cd is multiplied by it, unless a blend between Cs and Cd has one alpha for the whole primitive |
 | `(Cd - Cs) * C + Cd`, `(Cs - Cd) * FIX`, `(Cd - Cs) * FIX` and a few with `Ad` | another equation is used; `Cd * Ad + Cd` leaves Cd as it is |
