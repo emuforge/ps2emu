@@ -175,6 +175,10 @@ pub struct Buffer {
     #[cfg(unix)]
     pub dedicated: bool,
     mapped: Option<NonNull<u8>>,
+    /// Whether the host reads it as fast as its own memory.
+    cached: bool,
+    /// Whether [`VkContext::lend`] has given the mapping away.
+    lent: bool,
 }
 
 /// Exported opaque-FD handles for a shared external-memory buffer and its
@@ -193,18 +197,16 @@ pub struct ExportedHandles {
 unsafe impl Send for Buffer {}
 
 impl Buffer {
-    /// Returns a writable slice into a persistently mapped host buffer.
+    /// Whether the host reads it as fast as its own memory.
     #[must_use]
-    pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
-        let ptr = self.mapped?;
-        // SAFETY: `ptr` was mapped for `self.size` bytes and we have exclusive `&mut self`.
-        Some(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), self.size as usize) })
+    pub const fn is_cached(&self) -> bool {
+        self.cached
     }
 
     /// Returns a readable slice into a persistently mapped host buffer.
     #[must_use]
     pub fn as_slice(&self) -> Option<&[u8]> {
-        let ptr = self.mapped?;
+        let ptr = self.mapped.filter(|_| !self.lent)?;
         // SAFETY: `ptr` was mapped for `self.size` bytes and `&self` prevents aliasing writes.
         Some(unsafe { std::slice::from_raw_parts(ptr.as_ptr(), self.size as usize) })
     }
@@ -216,7 +218,7 @@ impl Buffer {
         if byte_len == 0 || byte_len as u64 > self.size {
             return;
         }
-        let Some(ptr) = self.mapped else {
+        let Some(ptr) = self.mapped.filter(|_| !self.lent) else {
             return;
         };
         // SAFETY: `ptr` is mapped for `self.size >= byte_len` bytes, `&mut self`
@@ -331,6 +333,8 @@ pub struct VkContext {
     pipeline_cache: vk::PipelineCache,
     pipeline_cache_dirty: AtomicBool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
+    /// How many mappings are lent.
+    lent: std::cell::Cell<usize>,
     pub device_name: String,
     pub device_kind: DeviceKind,
     pub device_uuid: [u8; 16],
@@ -627,6 +631,7 @@ impl VkContext {
             pipeline_cache,
             pipeline_cache_dirty: AtomicBool::new(false),
             mem_props,
+            lent: std::cell::Cell::new(0),
             device_name,
             device_kind,
             device_uuid,
@@ -747,6 +752,10 @@ impl VkContext {
             #[cfg(unix)]
             dedicated: false,
             mapped,
+            cached: self.mem_props.memory_types[mem_idx as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_CACHED),
+            lent: false,
         })
     }
 
@@ -886,6 +895,8 @@ impl VkContext {
             allocation_size: req.size,
             dedicated: true,
             mapped: None,
+            cached: false,
+            lent: false,
         };
         let handles = ExportedHandles { memory_fd, ready_sem, ready_fd, released_sem, released_fd };
         Ok((buffer, handles))
@@ -908,7 +919,8 @@ impl VkContext {
 
     /// Destroys a buffer in place (safe for `Drop` implementations).
     pub fn destroy_buffer_in_place(&self, buf: &mut Buffer) {
-        if buf.handle == vk::Buffer::null() {
+        // Somebody can still write to memory that is lent, so it stays.
+        if buf.handle == vk::Buffer::null() || buf.lent {
             return;
         }
         // SAFETY: Caller guarantees GPU commands referencing `buf` have completed.
@@ -921,6 +933,29 @@ impl VkContext {
         }
         buf.handle = vk::Buffer::null();
         buf.memory = vk::DeviceMemory::null();
+    }
+
+    /// Lends the mapping of a buffer, until [`Self::give_back`] has it again. Only one that the
+    /// host reads fast is lent, and the caller sees to it that the GPU does not use it meanwhile.
+    pub fn lend(&self, buf: &mut Buffer) -> Option<&'static mut [u32]> {
+        let ptr = buf.mapped.filter(|_| buf.cached && !buf.lent)?;
+        buf.lent = true;
+        self.lent.set(self.lent.get() + 1);
+        // SAFETY: `ptr` is mapped for `buf.size` bytes, and Vulkan aligns a mapping to at least 64.
+        // Nothing else reaches the mapping while `buf.lent` is set, and neither the buffer nor
+        // the device goes away before it is given back.
+        Some(unsafe {
+            std::slice::from_raw_parts_mut(ptr.as_ptr().cast::<u32>(), (buf.size / 4) as usize)
+        })
+    }
+
+    /// Takes back what [`Self::lend`] gave away for `buf`.
+    pub fn give_back(&self, buf: &mut Buffer, words: &'static mut [u32]) {
+        if buf.lent && buf.mapped.is_some_and(|p| p.as_ptr().cast_const() == words.as_ptr().cast())
+        {
+            buf.lent = false;
+            self.lent.set(self.lent.get() - 1);
+        }
     }
 
     /// Creates a 2D device-local image and its `ImageView`.
@@ -2103,6 +2138,10 @@ impl VkContext {
 
 impl Drop for VkContext {
     fn drop(&mut self) {
+        // A list still has memory of it.
+        if self.lent.get() > 0 {
+            return;
+        }
         // SAFETY: All child pipelines, buffers, images, and framebuffers are destroyed by
         // `VulkanGsBackend::drop` before `VkContext` is dropped.
         unsafe {

@@ -249,6 +249,13 @@ impl JitContext {
         );
     }
 
+    /// Moves `limit` to the new `deadline` after an access at `now`, and says whether the
+    /// block can go on. Blocks look at the limit only at their start, unless it is exact.
+    fn goes_on_to(&mut self, deadline: Cycle, now: Cycle) -> bool {
+        self.follow_deadline(deadline);
+        self.exact_limit == 0 && now + 1 < self.limit
+    }
+
     /// Whether an access at `addr` leaves compiled code because DMA wrote RAM: when a
     /// 256 KiB region that it wrote also has compiled code, or, after an I/O access, when
     /// the limit has come.
@@ -6786,8 +6793,9 @@ const fn is_pollable_ee_status_reg(phys: u32) -> bool {
 }
 
 /// Zero-exit EE MMIO store helper for aligned physical EE I/O addresses
-/// (`0x1000_0000..0x1200_2000`). Returns `1` only if `INT0`/`INT1`/`CPCOND0`,
-/// machine deadline changed, the access has a cost, or [`JitContext::leaves_for_dma`].
+/// (`0x1000_0000..0x1200_2000`). Returns `1` only if `INT0`/`INT1`/`CPCOND0` changed, the
+/// access has a cost, the machine's deadline moved and not [`JitContext::goes_on_to`], or
+/// [`JitContext::leaves_for_dma`]. The caller has to load the pinned limit register again.
 unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     ctx_ptr: *mut JitContext,
     phys: u32,
@@ -6834,7 +6842,11 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     let after = bus.jit_signal_state();
-    u32::from(after != before || cost != 0 || ctx.leaves_for_dma(bus, phys, now))
+    let goes_on = after.0 == before.0
+        && cost == 0
+        && (after.1 == before.1 || ctx.goes_on_to(after.1, now))
+        && !ctx.leaves_for_dma(bus, phys, now);
+    u32::from(!goes_on)
 }
 
 /// Goes to `lbl_cold` unless the address in `EAX` is aligned and in main RAM, with one
@@ -7561,6 +7573,7 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc) {
         if stub.is_store {
             a.test_rr32(Reg::Rax, Reg::Rax);
             a.jcc(Cc::Ne, stub.lbl_io_exit);
+            a.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
         } else {
             let lbl_io_rejoin = a.new_label();
             a.cmp_ri32(Reg::Rax, 1);
@@ -8979,8 +8992,11 @@ mod tests {
             }
             0
         }
-        fn write32(&mut self, offset: u32, value: u32, _now: Cycle) -> Cost {
+        fn write32(&mut self, offset: u32, value: u32, now: Cycle) -> Cost {
             self.spr_dma |= offset == 0x1000_D400;
+            if offset == 0x1000_2000 {
+                self.deadline = now + Cycle::from(value);
+            }
             if let Some(s) = self.ram.get_mut(offset as usize..offset as usize + 4) {
                 s.copy_from_slice(&value.to_le_bytes());
             }
@@ -10321,6 +10337,48 @@ mod tests {
                 assert!((end..end + 10).contains(&ee.at), "stopped at {}", ee.at);
             }
             assert_eq!(bus.helper_calls, 0);
+        }
+    }
+
+    #[test]
+    fn a_store_that_moves_the_deadline_leaves_only_when_it_has_come() {
+        // The store sets the deadline to `ahead` cycles after it. Then a loop.
+        let run = |compiled: bool, ahead: u32| {
+            let mut bus = Vu0MockBus::new();
+            bus.write_words(
+                0x1000,
+                &[
+                    0x3C02_B000,         // lui   $2, 0xB000
+                    0x3442_2000,         // ori   $2, $2, 0x2000
+                    0x2403_0000 | ahead, // addiu $3, $0, ahead
+                    0xAC43_0000,         // sw    $3, 0($2)
+                    0x2484_0001,         // addiu $4, $4, 1
+                    0x1000_FFFE,         // beq   $0, $0, -2
+                    0x0000_0000,         // nop
+                ],
+            );
+            let mut ee = Ee::new();
+            ee.pc = 0x8000_1000;
+            ee.next_pc = 0x8000_1004;
+            let mut entries = 0;
+            if compiled {
+                let mut jit = EeJit::new().expect("EeJit initializes");
+                jit.run_slice(&mut ee, 100_000, u32::MAX, u32::MAX, &mut bus, |_, b| b.deadline);
+                entries = jit.stats().entries;
+            } else {
+                ee.run_slice(100_000, u32::MAX, u32::MAX, &mut bus, |_, b| b.deadline);
+            }
+            (ee.at, ee.gpr[4].lo, entries)
+        };
+        // The store is the fourth instruction, at cycle 3.
+        assert_eq!(run(true, 1), (4, 0, 1));
+        assert_eq!(run(false, 1).0, 4);
+        for ahead in [2, 5, 500] {
+            let (at, rounds, entries) = run(true, ahead);
+            let latest = 3 + Cycle::from(ahead) + MAX_BLOCK_INSNS as u64;
+            assert!((3 + Cycle::from(ahead)..latest).contains(&at), "{ahead}: stopped at {at}");
+            assert_eq!(rounds, (at - 4) / 3 + u64::from((at - 4) % 3 != 0));
+            assert!(entries <= 2, "{ahead}: {entries} entries");
         }
     }
 
