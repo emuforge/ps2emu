@@ -4,10 +4,6 @@ This page records verified, bit-exact interpreter, scheduler, x86_64 JIT, pipeli
 optimizations in `ps2emu` and their measured impact on `ps2emu-dev run`. Every change is verified
 to keep per-frame state and savestate reload (`ps2emu-dev reload`) bit-identical.
 
-The numbered rounds describe the code of the commits that they name. Later rounds have replaced parts of
-it; [the architecture](architecture.md) and [the hardware pages](hw/README.md) say how it works now. The newest totals
-are in [Whole-app CPU time](#whole-app-cpu-time-9126e90-to-034994d).
-
 ## Measurement setup
 
 - **Host:** Linux `x86_64`, AMD Ryzen 9 5950X (single-threaded core loop).
@@ -89,8 +85,8 @@ Additional verified optimization rounds targeting real-time 60 fps 3D gameplay (
    `ps2-gs-vk`, `apps/ps2emu`):**
    - Consolidated VRAM copies, RT uploads, draw passes, RTT downsamples, depth syncs,
      deinterlacing, and FXAA into one command buffer per frame (`fl = 1`).
-   - Added a cache of the last draw key, and a 512-bit `dirty_rt_pages` bitmask in
-     `VulkanGsBackend::on_draw`.
+   - Added `CachedDrawKey` triangle-strip fast path, `u32` bulk staging copies, and a 512-bit
+     `dirty_rt_pages` bitmask in `VulkanGsBackend::on_draw`.
    - Added double-buffered `FrameSlot` async GPU submission (`render_display_pipelined`) in
      `VulkanGsBackend` and `Ps2Console` so frame N GPU rasterization overlaps frame N+1 CPU
      emulation.
@@ -101,8 +97,7 @@ Additional verified optimization rounds targeting real-time 60 fps 3D gameplay (
      in `Xmm8..Xmm11`, and added per-block lane-exact `SanTrack` to omit redundant float
      sanitization.
    - Added contiguous VU1 memory streaming (`XgKickPipe::stream_direct_bytes` ->
-     `Gif::feed_path1_bytes`) and cached `DrawAttrs` on `Gs`. Vertices go straight into the GPU's
-     buffer since `034994d`.
+     `Gif::feed_path1_bytes` -> `GsInput::kick_packed_vertex`) and cached `DrawAttrs` on `Gs`.
    - Added single-shot VU0 interlock catch-up (`EeBus::exec_cop2_with_limit`), hoisted per-scanline
      swizzle math in `ps2_gs::transfer::write_hwreg_qwords`, specialized unmasked `bulk_unpack_direct`
      and `NOP` skipping in `ps2-vif`, and wired `Cdvd::fast_disc` to the `disc_speed` setting.
@@ -157,8 +152,8 @@ Additional verified optimization rounds targeting real-time 60 fps 3D gameplay (
       conditional branches targeting `tpc = 0`.
     - Inlined scalar SSE2 COP1 arithmetic (`ADD.S`, `SUB.S`, `MUL.S`, `ADDA.S`, `SUBA.S`,
       `MULA.S`, `MADD.S`, `MSUB.S`, `MADDA.S`, `MSUBA.S`, `CVT.W.S`, `CVT.S.W`, `MAX.S`, `MIN.S`)
-      with exact PS2 IEEE-deviation guards falling back to `jit_cop1_helper`. Since `27742e3` one test
-      of the result stands for most of them (exponent 255, overflow, underflow). Also added
+      with exact PS2 IEEE-deviation guards (exponent 255, large exponent delta, 2-adic Booth
+      carry, RTZ overflow, cancellation underflow) falling back to `jit_cop1_helper`, plus
       `mac_to_status_lut` and inline COP2 `VMAX*`/`VMIN*`/`VITOF*`/`VWAITQ`.
     - Preserves identical output because every guard falls back to the exact bit-level helper on
       edge cases (verified across 7,406 COP1 edge-case checks and VU0/VU1 differential JIT tests).
@@ -185,8 +180,9 @@ Additional verified optimization rounds targeting real-time 60 fps 3D gameplay (
       on toggle, and `VFTOI` falls back to `jit_cop2_helper` on overflow or `exp == 0xFF`.
 16. **State-gen triangle fast path, CSM1 CLUT cache, column-chunk HWREG, and direct VRAM staging
     (`57baf65`; `ps2-gs`, `ps2-gs-vk`):**
-    - Added `draw_state_gen` in `ps2-gs`, a number that changes with the draw state, so that
-      draws need not compare its registers.
+    - Added `draw_state_gen` and `GsBackend::on_draw_tri_fast` in `ps2-gs` and `ps2-gs-vk` so
+      steady-state triangles validate draw state with two `u64` comparisons and push a single
+      36-`u32` triangle slice.
     - Added compile-time CSM1 CLUT swizzle tables with per-page `clut_dirty_pages` skip caching,
       rewrote `write_hwreg_qwords` around 64-byte GS column chunks (`Ct32`/`Ct16`/`Ct8`/`Ct4`),
       and eliminated the intermediate CPU staging copy in `VulkanGsBackend::stage_vram_copy_run`
@@ -546,35 +542,11 @@ the `CSR` change, with which Soulcalibur II gets its events earlier:
 What `VIF1` does around the vectors takes 14.3M of Soulcalibur II's instructions and 15.5M of Tony Hawk's: 7.3 % and
 12.6 %.
 
-### Whole-app CPU time (`9126e90` to `034994d`)
-
-CPU time of all threads for a field, `ps2emu-dev` with `--gpu vulkan`, from savestates, two alternating rounds
-(Linux `x86_64`, AMD Ryzen 9 5950X, Intel Arc A750):
-
-| Scene | `9126e90` | `034994d` | |
-|---|---:|---:|---:|
-| Soulcalibur II, a fight | `17.05 ms` | `14.45 ms` | `-15 %` |
-| Soulcalibur II, before the intro | `15.89 ms` | `13.98 ms` | `-12 %` |
-| Resident Evil 4, intro | `5.52 ms` | `4.90 ms` | `-11 %` |
-| Grand Theft Auto III, intro movie | `6.82 ms` | `6.38 ms` | `-6 %` |
-| Tony Hawk's Pro Skater 3, in play | `9.26 ms` | `9.22 ms` | `0 %` |
-| Metal Gear Solid 2, title | `1.54 ms` | `1.53 ms` | `-1 %` |
-
-- **EE recompiler:** one address test for each base register of a block, shared code for addresses that are not RAM,
-  one test of the result for the FPU's sums and products, `HI`, `LO`, `SA` and the FPU's registers used in place, and
-  code that goes on when DMA wrote RAM without code.
-- **VUs:** cheaper exact sums, `VCALLMS` that only notes the call, and code memory that loses its oldest part instead
-  of all of it.
-- **Graphics:** `V4-32` vectors straight from the DMA data, vertices and VRAM pages straight into the GPU's buffers, and
-  readbacks in one piece.
-
-These are six short captures on one computer. The app, AArch64 and other games were not timed.
-
 ## Next performance milestones
 
-- Checks of stores against pages with compiled code, and address checks, in EE code. Keeping EE registers across
-  linked blocks is not one: the loads that it would save are at most 0.06 % of all instructions in three scenes.
-- Draw submission and VRAM uploads of heavy multi-pass 3D scenes above `2x` scale.
+- Further EE/VU register allocation across branches, inline EE `SYSCALL`/`ERET` fast paths for
+  tight kernel wait loops, and further draw-submission / VRAM-upload optimization for heavy
+  multi-pass 3D scenes above `2x` scale.
 - `VIF1`'s FIFO as a count instead of a copy: `VIF1` would read a batch in one piece, without a step for each refill.
 - Optional SIMD or scanline batching in `ps2-gs` for full-screen sprite fills and PCRTC display
   readout while preserving exact 1x software rasterizer output.
