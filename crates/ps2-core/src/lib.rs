@@ -3899,6 +3899,9 @@ impl Machine {
             io.io(self);
             if version >= 2 {
                 self.gfx.state(io);
+            } else if io.loading() {
+                // Nothing waited for the graphics thread in these.
+                self.gfx.forget();
             }
             if io.loading() && io.failed().is_none() && self.slice_cycles == 0 {
                 io.fail("PS2 slice_cycles must be non-zero");
