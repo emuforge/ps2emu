@@ -22,13 +22,15 @@ const BASES: [u32; 6] = [16, 17, 18, 19, 20, 21];
 pub struct Bus {
     pub ram: Vec<u8>,
     scratchpad: Vec<u8>,
+    /// Compiled code can use the scratchpad without a call, as no DMA uses it.
+    direct: bool,
     /// Pages written through the bus, which is how the interpreter writes.
     dirty: [u64; 128],
 }
 
 impl Bus {
     pub fn new() -> Self {
-        Self { ram: vec![0; RAM_LEN], scratchpad: vec![0; 0x4000], dirty: [0; 128] }
+        Self { ram: vec![0; RAM_LEN], scratchpad: vec![0; 0x4000], direct: false, dirty: [0; 128] }
     }
 
     pub fn write_words(&mut self, at: u32, words: &[u32]) {
@@ -93,6 +95,9 @@ impl Device for Bus {
 impl EeBus for Bus {
     fn scratchpad(&mut self, _now: Cycle) -> &mut [u8] {
         &mut self.scratchpad
+    }
+    fn fast_scratchpad_mut(&mut self) -> Option<&mut [u8]> {
+        self.direct.then_some(&mut self.scratchpad[..])
     }
     fn exec_cop2(&mut self, _word: u32, _rt: [u32; 4], _now: Cycle) -> Cop2Outcome {
         Cop2Outcome::Completed
@@ -161,7 +166,7 @@ pub fn r_type(op: u8, rs: u32, rt: u32, rd: u32, sa: u32, funct: u32) -> u32 {
 }
 
 fn load_or_store(r: &mut Rng) -> u32 {
-    const OPS: [(u8, u32); 24] = [
+    const OPS: [(u8, u32); 26] = [
         (op::LB, 1),
         (op::LBU, 1),
         (op::LH, 2),
@@ -172,6 +177,8 @@ fn load_or_store(r: &mut Rng) -> u32 {
         (op::LD, 8),
         (op::LQ, 16),
         (op::LWC1, 4),
+        (op::LQC2, 16),
+        (op::SQC2, 16),
         (op::LWL, 1),
         (op::LWR, 1),
         (op::LDL, 1),
@@ -379,6 +386,7 @@ fn random_programs_match_the_interpreter() {
         let kernel_code = mode == 1 || r.below(2) == 0;
         let base = if kernel_code { 0x8000_0000 | CODE } else { CODE };
         let words = program(r, base);
+        bus_j.direct = r.below(2) == 0;
         let mut data = vec![0u8; 0x1000];
         data.iter_mut().for_each(|b| *b = r.next() as u8);
         for bus in [&mut bus_i, &mut bus_j] {
@@ -394,7 +402,7 @@ fn random_programs_match_the_interpreter() {
 
         let mut i = Ee::new();
         map_memory(&mut i);
-        i.cop0.status = status::CU0 | status::CU1;
+        i.cop0.status = status::CU0 | status::CU1 | if r.below(2) == 0 { status::CU2 } else { 0 };
         match mode {
             // User addresses are not mapped.
             1 => {
