@@ -76,14 +76,16 @@ The VUs use the PS2 single-precision float format (ps2tek, "EE COP1 Floating Poi
   stay as they are. A quotient of 1 or more leaves out the last digit. Nothing is corrected at the end, so a
   result is up to one unit in the last place away from the exact quotient, on either side.
   **The divider is a design chosen to fit the recorded results. It is not documented that the console has it.**
-  The patent's rule with one digit a clock gives 28 of the 31 different divisions by which `ERCPR`, `ERSADD`,
-  `ERSQRT`, `ERLENG` and `EEXP` end in `vu/lower/efu.elf`. Four choices were made to fit all 31: the digits in a
+  The patent's rule with 25 digits, one a clock, gives 28 of the 31 different divisions by which `ERCPR`,
+  `ERSADD`, `ERSQRT`, `ERLENG` and `EEXP` end in `vu/lower/efu.elf`. Four choices were made to fit all 31: the digits in a
   clock, where the first clock starts, what a digit 0 does to the remainder, and what it does to the words
   ahead. Other designs would fit too: some differ only in how a multiple is negated, and tables without a rule
   in a radix-4 divider can be made to fit. The quotients of `EATAN` and three of the EE FPU's
-  (`cpu/ee_fpu/muldiv.elf`, `sqrt.elf`) were not used in the choice, and come out right. When the four choices are
+  (`cpu/ee_fpu/muldiv.elf`, `sqrt.elf`) were not used in the choice, and come out right. Two of
+  those three are from `RSQRT`, and count only if it divides at once instead of multiplying by a reciprocal. When the four choices are
   made with 6 to 20 of the 31 results left out, 90 to 95 % of those left out come out right. A quotient rounded
-  below 1 and truncated from 1 on gives 84 %.
+  below 1 and truncated from 1 on gives 84 %. The kinds of design that this compares were chosen with all 31
+  results known, so the 90 to 95 % are too high for a real prediction.
 
 ## Pipelines and execution
 
