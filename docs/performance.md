@@ -583,6 +583,29 @@ results of a VU program on to the next one:
 
 The times of the two tables are not comparable with each other: the same build took more in the second session.
 
+### AArch64 EE/VU JIT parity, register allocation, and VU0/GS fast paths (`43a2102` through `ac8defd`)
+
+Six verified optimization commits brought the AArch64 EE and VU0/VU1 JIT backends up to parity with `x86_64` and added ARM64-specific register allocation alongside shared VU0 and GS fast paths:
+
+- **AArch64 EE JIT (`43a2102`, `3b365c8`, `3fd1018`; `ps2-ee-jit`, `ps2-bus`, `ps2-types`, `forge-jit-memory`):**
+  - Enabled base-register access groups (`bases.rs`), wait-loop round skipping (`rounds.rs`), 1-byte `code_pages` L1 SMC lookup, inline scalar COP1 FP, inline `SYSCALL`/`ERET`/`MTC0`, and deferred `VCALLMS` on AArch64.
+  - Expanded EE write-back GPR allocation to 13 slots (`X25..=X28` callee-saved plus 9 caller-saved slots) and skipped redundant `MSR FPCR` flushes across helper calls.
+  - Added `FastmemArena` / `FastmemGuard` plumbing for 4 KiB host pages (inactive on 16 KiB macOS hosts).
+- **AArch64 VU0/VU1 JIT and shared VU0/GS paths (`0740538`, `3fd1018`, `e1a0124`, `ac8defd`; `ps2-vu-jit`, `ps2-vu`, `ps2-core`, `ps2-gs`):**
+  - Added 16-slot NEON VF (`V16..=V31`) and 9-slot VI (`X7..=X15`) write-back register allocation with zero-flush self-loops and direct `ldr_q_reg`/`str_q_reg` into pinned VF slots on AArch64.
+  - Added AArch64 VU0 `run_to_end_with_release`, `QMTC2.I` fast path, zero-marshalling `run_vu0_fast`, and `VU_SLICE = 2048`.
+  - Added flat drain in `FmacPipe::advance_by`, direct post-interlock `QMFC2.I`/`QMTC2.I`/`VCALLMS`/`VWAITQ` completion in `ps2-core`, and a guarded ADC strip fast path with const-generic vertex layouts in `Gs::add_strip_of`.
+
+Measured on `2026-12-24` on Apple M2 MacBook Air (macOS `arm64`, MoltenVK `--gpu vulkan --scale 2`) using `ps2emu-dev run` on Soulcalibur II (`SLUS_206.43`, active 3D battle savestate, 4 alternating rounds, comparing `4b91c0c` against `ac8defd`):
+
+| Window (Apple M2, 2x Vulkan) | `4b91c0c` wall (fps) | `ac8defd` wall (fps) | `4b91c0c` all-thread CPU | `ac8defd` all-thread CPU |
+|---|---:|---:|---:|---:|
+| Full 180 frames (incl. startup) | `14.17 ms/f` (`70.6`) | **`11.69 ms/f` (`85.6`, `-17.5%`)** | `19.29 ms/f` | **`15.65 ms/f` (`-18.9%`)** |
+| Steady-state `60..180f` | `11.73 ms/f` (`85.3`) | **`9.43 ms/f` (`106.0`, `-19.6%`)** | `17.27 ms/f` | **`13.54 ms/f` (`-21.6%`)** |
+
+- **Equivalence verification:** Identical final EE RAM hash (`03109999c60872c2`), identical cycle count (`883,778,400`), pixel-identical 180th frame PPM (`cmp -s`), full workspace `clippy` and tests passing on both Linux `x86_64` and macOS `arm64`, `ps2autotests` passing (`EE 53/55, IOP 23/23` with the 2 known AArch64 VU diffs), and live foreground Metal `ps2emu` preview completing 240 frames in `4.19 s` with `0` late frames.
+- **What these numbers do not show:** This table covers one 3D battle savestate on one Apple Silicon laptop using headless `--gpu vulkan --scale 2`. It does not measure full-game playthroughs, other titles, thermal throttling over long sessions, or `x86_64` speedups from the shared core/GS/VU changes.
+
 ## Next performance milestones
 
 - Checks of stores against pages with compiled code, and address checks, in EE code. Keeping EE registers across

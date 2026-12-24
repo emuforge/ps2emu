@@ -17,14 +17,14 @@ publish = false
 
 [workspace.dependencies]
 # What every emuforge emulator shares, pinned to one commit of emuforge/forge.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "6159683a15d82b07a59586fba77941ebb21cd56b" }
-forge-c = { git = "https://github.com/emuforge/forge", rev = "6159683a15d82b07a59586fba77941ebb21cd56b" }
-forge-disc = { git = "https://github.com/emuforge/forge", rev = "6159683a15d82b07a59586fba77941ebb21cd56b" }
-forge-firmware = { git = "https://github.com/emuforge/forge", rev = "6159683a15d82b07a59586fba77941ebb21cd56b" }
-forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "6159683a15d82b07a59586fba77941ebb21cd56b" }
-forge-lab = { git = "https://github.com/emuforge/forge", rev = "6159683a15d82b07a59586fba77941ebb21cd56b" }
-forge-r3000 = { git = "https://github.com/emuforge/forge", rev = "6159683a15d82b07a59586fba77941ebb21cd56b" }
-forge-state = { git = "https://github.com/emuforge/forge", rev = "6159683a15d82b07a59586fba77941ebb21cd56b" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "5543f70c152786a362daac11f5835e2acbf479ea" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "5543f70c152786a362daac11f5835e2acbf479ea" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "5543f70c152786a362daac11f5835e2acbf479ea" }
+forge-firmware = { git = "https://github.com/emuforge/forge", rev = "5543f70c152786a362daac11f5835e2acbf479ea" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "5543f70c152786a362daac11f5835e2acbf479ea" }
+forge-lab = { git = "https://github.com/emuforge/forge", rev = "5543f70c152786a362daac11f5835e2acbf479ea" }
+forge-r3000 = { git = "https://github.com/emuforge/forge", rev = "5543f70c152786a362daac11f5835e2acbf479ea" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "5543f70c152786a362daac11f5835e2acbf479ea" }
 jpeg-encoder = "0.7"
 sha1 = "0.10"
 ps2-types = { path = "crates/ps2-types" }
@@ -63,6 +63,3 @@ opt-level = 1
 lto = "thin"
 codegen-units = 4
 debug = "line-tables-only"
-
-[patch."https://github.com/emuforge/forge"]
-forge-jit-memory = { path = "../forge/crates/forge-jit-memory" }
