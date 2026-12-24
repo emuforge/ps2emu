@@ -108,13 +108,11 @@ struct VuJitContext {
     clip_p_bits: [u32; 4],
     mac_p_at: [u64; 4],
     mac_p_val: [u32; 4],
-    q: u32,
-    pending_q: u32,
-    /// The bits of the status register that the running division sets: I or D with its sticky bit.
-    pending_fdiv_flags: u32,
-    /// The bits I, D, IS and DS ([`FDIV_FLAGS`]) of the status register. Compiled code changes
-    /// them only when a division ends, and reads none.
-    fdiv_flags: u32,
+    /// `Q`, and the bits [`FDIV_FLAGS`] of the status register, which compiled code changes only
+    /// when a division ends.
+    q_and_flags: [u32; 2],
+    /// What `q_and_flags` becomes when the running division ends, or its value when none runs.
+    pending_q_and_flags: [u32; 2],
     p_reg: u32,
     pending_p: u32,
     i_reg: u32,
@@ -188,10 +186,9 @@ const OFF_CLIP_P_AT: i32 = offset_of!(VuJitContext, clip_p_at) as i32;
 const OFF_CLIP_P_BITS: i32 = offset_of!(VuJitContext, clip_p_bits) as i32;
 const OFF_MAC_P_AT: i32 = offset_of!(VuJitContext, mac_p_at) as i32;
 const OFF_MAC_P_VAL: i32 = offset_of!(VuJitContext, mac_p_val) as i32;
-const OFF_Q: i32 = offset_of!(VuJitContext, q) as i32;
-const OFF_PENDING_Q: i32 = offset_of!(VuJitContext, pending_q) as i32;
-const OFF_PENDING_FDIV_FLAGS: i32 = offset_of!(VuJitContext, pending_fdiv_flags) as i32;
-const OFF_FDIV_FLAGS: i32 = offset_of!(VuJitContext, fdiv_flags) as i32;
+const OFF_Q: i32 = offset_of!(VuJitContext, q_and_flags) as i32;
+const OFF_PENDING_Q: i32 = offset_of!(VuJitContext, pending_q_and_flags) as i32;
+const OFF_PENDING_FDIV_FLAGS: i32 = OFF_PENDING_Q + 4;
 const OFF_P_REG: i32 = offset_of!(VuJitContext, p_reg) as i32;
 const OFF_PENDING_P: i32 = offset_of!(VuJitContext, pending_p) as i32;
 const OFF_I_REG: i32 = offset_of!(VuJitContext, i_reg) as i32;
@@ -1180,10 +1177,8 @@ impl VuJit {
             clip_p_bits: [0; 4],
             mac_p_at: [u64::MAX; 4],
             mac_p_val: [0; 4],
-            q: 0,
-            pending_q: 0,
-            pending_fdiv_flags: 0,
-            fdiv_flags: 0,
+            q_and_flags: [0; 2],
+            pending_q_and_flags: [0; 2],
             p_reg: 0,
             pending_p: 0,
             i_reg: 0,
@@ -1884,11 +1879,17 @@ impl VuJit {
                     fmac_flags_drained = true;
                 }
 
-                ctx.q = vu.q;
-                ctx.pending_q = vu.fdiv.pending_q;
-                ctx.pending_fdiv_flags = (u32::from(vu.fdiv.pending_invalid) * FDIV_INVALID)
-                    | (u32::from(vu.fdiv.pending_div_zero) * FDIV_BY_ZERO);
-                ctx.fdiv_flags = u32::from(vu.status_flags) & FDIV_FLAGS;
+                ctx.q_and_flags[0] = vu.q;
+                ctx.pending_q_and_flags[0] = vu.fdiv.pending_q;
+                let flags = u32::from(vu.status_flags) & FDIV_FLAGS;
+                ctx.q_and_flags[1] = flags;
+                ctx.pending_q_and_flags[1] = if vu.fdiv.busy {
+                    (flags & !FDIV_CURRENT)
+                        | (u32::from(vu.fdiv.pending_invalid) * FDIV_INVALID)
+                        | (u32::from(vu.fdiv.pending_div_zero) * FDIV_BY_ZERO)
+                } else {
+                    flags
+                };
                 if IS_VU1 {
                     ctx.p_reg = vu.p;
                     ctx.pending_p = vu.efu.pending_p;
@@ -2013,7 +2014,7 @@ impl VuJit {
 
                 vu.at = end_at;
                 vu.tpc = (self.ctx.tpc as u16) & self.code_mask;
-                vu.q = self.ctx.q;
+                vu.q = self.ctx.q_and_flags[0];
                 vu.i = self.ctx.i_reg;
                 vu.clip_flags = self.ctx.clip_flags & 0x00FF_FFFF;
                 if !IS_VU1 {
@@ -2029,21 +2030,22 @@ impl VuJit {
                     vu.fdiv.busy = false;
                     vu.fdiv.cycles_left = 0;
                 } else if self.ctx.fdiv_ready_at <= end_at {
-                    vu.q = self.ctx.pending_q;
-                    self.ctx.fdiv_flags =
-                        (self.ctx.fdiv_flags & !FDIV_CURRENT) | self.ctx.pending_fdiv_flags;
+                    vu.q = self.ctx.pending_q_and_flags[0];
+                    self.ctx.q_and_flags[1] = self.ctx.pending_q_and_flags[1];
                     vu.fdiv.busy = false;
                     vu.fdiv.cycles_left = 0;
                 } else {
                     vu.fdiv.busy = true;
-                    vu.fdiv.pending_q = self.ctx.pending_q;
-                    vu.fdiv.pending_invalid = self.ctx.pending_fdiv_flags & FDIV_INVALID != 0;
-                    vu.fdiv.pending_div_zero = self.ctx.pending_fdiv_flags & FDIV_BY_ZERO != 0;
+                    vu.fdiv.pending_q = self.ctx.pending_q_and_flags[0];
+                    vu.fdiv.pending_invalid =
+                        self.ctx.pending_q_and_flags[1] & FDIV_CURRENT & FDIV_INVALID != 0;
+                    vu.fdiv.pending_div_zero =
+                        self.ctx.pending_q_and_flags[1] & FDIV_CURRENT & FDIV_BY_ZERO != 0;
                     vu.fdiv.cycles_left = (self.ctx.fdiv_ready_at - end_at).min(255) as u8;
                 }
 
                 vu.status_flags =
-                    (vu.status_flags & !FDIV_FLAGS as u16) | self.ctx.fdiv_flags as u16;
+                    (vu.status_flags & !FDIV_FLAGS as u16) | self.ctx.q_and_flags[1] as u16;
 
                 // Sync VU1 EFU pipeline completion state back to `vu.efu`.
                 if IS_VU1 {
@@ -3526,15 +3528,15 @@ const FDIV_BY_ZERO: u32 = 0x820;
 const FDIV_CURRENT: u32 = 0x030;
 const FDIV_FLAGS: u32 = FDIV_INVALID | FDIV_BY_ZERO;
 
-/// Ends a division: `Q` and the status flags take its results. Clobbers `Rax` and `Rcx`.
+/// Ends a division: `Q` and the status flags take its results. Clobbers `Rcx`.
 fn emit_fdiv_end(a: &mut Asm) {
-    a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_Q);
-    a.mov_mr32(Reg::Rbp, OFF_Q, Reg::Rcx);
-    a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_FDIV_FLAGS);
-    a.and_ri32(Reg::Rcx, !FDIV_CURRENT);
-    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_PENDING_FDIV_FLAGS);
-    a.or_rr32(Reg::Rcx, Reg::Rax);
-    a.mov_mr32(Reg::Rbp, OFF_FDIV_FLAGS, Reg::Rcx);
+    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_PENDING_Q);
+    a.mov_mr64(Reg::Rbp, OFF_Q, Reg::Rcx);
+}
+
+/// The flags of a division that starts, before those that it sets.
+fn emit_fdiv_clear_flags(a: &mut Asm) {
+    a.and_mi32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, !FDIV_CURRENT);
 }
 
 /// The flags of a division by zero, where `num` is what is divided. Clobbers `Rsi`.
@@ -3545,15 +3547,14 @@ fn emit_fdiv_by_zero_flags(a: &mut Asm, num: Reg) {
     a.jcc(Cc::Ne, lbl_by_zero);
     a.mov_ri32(Reg::Rsi, FDIV_INVALID);
     a.bind(lbl_by_zero);
-    a.mov_mr32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, Reg::Rsi);
+    a.or_mr32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, Reg::Rsi);
 }
 
-/// The flags of a root of `val`, when that is not zero. Clobbers `Rsi`.
+/// Puts the flags of a root of `val`, when that is not zero, into `Rsi`.
 fn emit_fdiv_root_flags(a: &mut Asm, val: Reg) {
     a.mov_rr32(Reg::Rsi, val);
     a.sar_ri32(Reg::Rsi, 31);
     a.and_ri32(Reg::Rsi, FDIV_INVALID);
-    a.mov_mr32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, Reg::Rsi);
 }
 
 /// Commits `pending_q -> q` if `fdiv_ready_at <= r13 + cycle_idx`.
@@ -5241,7 +5242,7 @@ fn emit_lower(
             a.mov_rr32(Reg::Rcx, Reg::Rax);
             a.xor_rr32(Reg::Rcx, Reg::Rdx);
             a.and_ri32(Reg::Rcx, 0x8000_0000);
-            a.mov_mi32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, 0);
+            emit_fdiv_clear_flags(a);
 
             let lbl_den_nz = a.new_label();
             let lbl_num_nz = a.new_label();
@@ -5298,6 +5299,7 @@ fn emit_lower(
         }
         LowerOp::Sqrt { ft, ftf } => {
             emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf);
+            emit_fdiv_clear_flags(a);
             emit_fdiv_root_flags(a, Reg::Rdx);
             a.and_ri32(Reg::Rdx, 0x7FFF_FFFF);
             let lbl_nz = a.new_label();
@@ -5305,10 +5307,10 @@ fn emit_lower(
             a.test_ri32(Reg::Rdx, 0x7F80_0000);
             a.jcc(Cc::Ne, lbl_nz);
             a.mov_mi32(Reg::Rbp, OFF_PENDING_Q, 0);
-            a.mov_mi32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, 0);
             a.jmp(lbl_done);
 
             a.bind(lbl_nz);
+            a.or_mr32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, Reg::Rsi);
             let (lbl_cold, lbl_back) = (a.new_label(), a.new_label());
             a.cmp_ri32(Reg::Rdx, 0x7F80_0000);
             a.jcc(Cc::Ge, lbl_cold);
@@ -5333,6 +5335,7 @@ fn emit_lower(
             emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf);
             a.mov_rr32(Reg::Rcx, Reg::Rax);
             a.and_ri32(Reg::Rcx, 0x8000_0000);
+            emit_fdiv_clear_flags(a);
             emit_fdiv_root_flags(a, Reg::Rdx);
             a.and_ri32(Reg::Rdx, 0x7FFF_FFFF);
 
@@ -5348,6 +5351,7 @@ fn emit_lower(
             a.jmp(lbl_done);
 
             a.bind(lbl_den_nz);
+            a.or_mr32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, Reg::Rsi);
             a.test_ri32(Reg::Rax, 0x7F80_0000);
             a.jcc(Cc::Ne, lbl_num_nz);
             a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rcx);
