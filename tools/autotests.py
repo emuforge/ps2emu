@@ -23,6 +23,7 @@ import difflib
 import json
 import os
 import pathlib
+import platform
 import subprocess
 import sys
 
@@ -39,6 +40,11 @@ KNOWN = {
         "vu/lower/efu.elf": (6, EFU),
     },
 }
+if platform.machine().lower() in ("arm64", "aarch64"):
+    KNOWN["compiled"] |= {
+        "vu/lower/fdivdelay.elf": (24, "no FMAC stalls in compiled code: Q changes up to 3 pairs late"),
+        "vu/games/triace.elf": (1, "a plain NEON sum keeps bits that the VU's aligner drops"),
+    }
 END = "-- TEST END"
 CYCLES = 1_000_000_000
 

@@ -253,6 +253,8 @@ VU MAC/Status flag tracking (`6da32dd`) and exact VU cycle-limit enforcement (`0
       (`MAX_CACHED_PROGRAMS = 64`, 8 MiB `CodeMemory`), eliminating MPG flush churn (`4,203 -> 0`
       flushes in multi-microprogram 3D scenes; `2,541`/`292 -> 0` in secondary scenes), and inlined
       VU1 `EFU`/`MFP`/`WAITP` (`-94.9%` to `-98.9%` VU1 interpreter fallback cycles).
+    - The memory now has 8 parts, and filling it empties only the oldest one
+      ([below](#vu1s-code-memory-and-the-graphics-thread)).
     - Preserves identical output because program cache entries are keyed by exact code content hash
       and `short_dispatch` enforces the exact cycle budget of the stepped interpreter.
 19. **2-pass `ATE` draw-run coalescing, render-pass bind dedup, zero-copy Unix `Screen::share`, and
@@ -363,7 +365,8 @@ overhead, and removed remaining scheduler and IOP idle-loop bottlenecks:
       fused `Machine::catch_up_inner` deadline refreshes with conditional `sync_vif_and_vu_signals`,
       deferred `StartVu`/`ContinueVu` in `CoreVifSink`, and decoupled `DEFAULT_IOP_SLICE = 8_192`
       while keeping VU0/VU1 lockstep at `4_096` (cutting Soulcalibur II battle by 12.8% on
-      isolated A/B, bit-exact).
+      isolated A/B, bit-exact). VU1's slice is now 256
+      ([What runs late](architecture.md#what-runs-late-and-what-can-see-it)).
 25. **EE write-back GPR allocator, inline `MFC0`/`DIV`/45 SSE2 MMI ops, IOP 2-level SMC + inline
     COP0, and zero-COP0 `LOADCORE` `idle_poll` (`5191759`, `7c12bd9`, `fd21083`; `ps2-iop-jit`,
     `ps2-bios`, `ps2-ee-jit`):**
@@ -519,6 +522,30 @@ them, and keeping up to six VF registers in SSE registers takes 6.6M and 5.1M in
 (`200.0M -> 193.4M` and `121.8M -> 116.7M`, against the build before those three changes). The cycles were not
 measured on an idle computer.
 
+### VU1's code memory and the graphics thread
+
+- **Code memory (`b89c855`).** 64 programs share 8 parts of 1 MiB (`ps2-code-parts`). A full memory loses only its
+  oldest part, and one program more replaces the one that was chosen least recently. AArch64 has the same.
+- **`UNPACK` of `V4-32` without a mask and without gaps** copies the vectors straight from the DMA data (`7b020f5`).
+- **A loop that reads `CSR`** waits for the worker every 2,048 cycles, and only while something is under way (`b531f6a`).
+  Between two rounds of Soulcalibur II the game reads `CSR` 81 to 85 times a field instead of about 5,850.
+- **VU1 is brought up to the time of VIF1 before PATH3 gets data (`3bb5579`) and before a `DIRECT` (`b88fda5`),** as an
+  earlier `XGKICK` goes first. This is for right results. User-mode cycles did not change with the first one, and
+  instructions rose by at most 0.2 % with either.
+
+Instructions for a field, all threads, 150 fields from a savestate in play, `--gpu vulkan`; the RAM is the same but for
+the `CSR` change, with which Soulcalibur II gets its events earlier:
+
+| Change | Soulcalibur II fight | Tony Hawk's Pro Skater 3 |
+|---|---:|---:|
+| `V4-32` as a copy | `211.9M -> 210.6M` | `135.7M -> 135.9M` |
+| Loop on `CSR` | `210.6M -> 210.5M` | `136.4M -> 136.4M` |
+| VU1 before PATH3 | `207.4M -> 207.8M` | `133.3M -> 133.4M` |
+| VU1 before `DIRECT` | `207.6M -> 207.6M` | `134.5M -> 134.7M` |
+
+What `VIF1` does around the vectors takes 14.3M of Soulcalibur II's instructions and 15.5M of Tony Hawk's: 7.3 % and
+12.6 %.
+
 ### Whole-app CPU time (`9126e90` to `034994d`)
 
 CPU time of all threads for a field, `ps2emu-dev` with `--gpu vulkan`, from savestates, two alternating rounds
@@ -548,5 +575,6 @@ These are six short captures on one computer. The app, AArch64 and other games w
 - Checks of stores against pages with compiled code, and address checks, in EE code. Keeping EE registers across
   linked blocks is not one: the loads that it would save are at most 0.06 % of all instructions in three scenes.
 - Draw submission and VRAM uploads of heavy multi-pass 3D scenes above `2x` scale.
+- `VIF1`'s FIFO as a count instead of a copy: `VIF1` would read a batch in one piece, without a step for each refill.
 - Optional SIMD or scanline batching in `ps2-gs` for full-screen sprite fills and PCRTC display
   readout while preserving exact 1x software rasterizer output.

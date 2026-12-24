@@ -86,8 +86,13 @@ catches up, so no clock can drift. Time is counted in EE cycles everywhere, on t
   processor's RAM, a vector unit's memory or registers), and at least once per slice. **What one of them does
   to another part is seen at most one slice late.** This is the one place where the design is not exact. How
   short a slice has to be is **not known**: custom SIF ELFs, ps2autotests' VU tests and games will settle it,
-  and the value goes here with the test that set it. `ps2-core` starts with `DEFAULT_PROCESSOR_SLICE = 256` EE
-  cycles (32 IOP cycles at 8:1) as an initial deterministic slice length.
+  and the value goes here with the test that set it. The defaults, in EE cycles, are 4,096 for VU0, 8,192 for the
+  I/O processor, and 256 for VU1 while it runs with the DMAC (`GfxMode::Lockstep` and the interpreters). With 4,096
+  for VU1, a game that sends many short programs took 99 % of a field to draw a picture instead of 65 %, and made one
+  every two fields.
+- **Known gaps of the graphics thread:** interrupts of the GS arrive late while DMA ends early, and the two offset each
+  other. A `DIRECT` right after an `MSCAL` or `MPG` can go before an earlier `XGKICK`. Details are in
+  [The graphics thread](#the-graphics-thread).
 
 ### Who can hold up whom
 
@@ -115,6 +120,11 @@ stays with the EE. The two sides share no memory.
   simulated time that does not depend on the host.
 - **DMA end** comes when the data has left memory, with up to 65,536 quadwords waiting in front of each of VIF1
   and PATH3. A burst names how much of the other stream has to be taken before it, which keeps their order.
+- **Known gap: two errors that nearly cancel.** An interrupt for SIGNAL or FINISH reaches the EE up to 5 batches late,
+  41,340 cycles at most in the games measured. DMA ends early, as nothing waits for a full FIFO. A game can send
+  its picture in about 38 pieces, where the handler of SIGNAL starts the next one. Then both change how long a picture takes: 64.2 %
+  of a field on the graphics thread, 61.8 % in lockstep with a slice of 16 cycles, and 51.6 % on the graphics thread
+  with interrupts at most 4,452 cycles late. So the two have to be corrected together.
 - **SIGNAL.** A second one waits until the EE has cleared the first in `CSR`.
 - **Joins,** where the EE waits for the worker to reach its own time: VU1 memory, VIF1 and GIF registers other
   than the two status registers, readback, `SIGLBLID`, a read of `CSR`, `VIF1_STAT`, `GIF_STAT` or `VPU_STAT` on
@@ -130,6 +140,11 @@ stays with the EE. The two sides share no memory.
   other data arrives, PATH3 can go on, VU1's slice is due, or the command does something else. `UNPACK` has one loop for
   each format, sign and way of writing. `MODE` 1 to 3, filling writes and masks that differ between cycles take
   `Vif::catch_up_direct_streaming`, which steps through the FIFO.
+- **VU1 runs behind VIF1,** by up to 256 cycles while VIF1 has something to do. It is brought up to VIF1's time before
+  PATH3 gets data and before a `DIRECT`, so that an earlier `XGKICK` goes first. What VIF1 writes to VU1's memory
+  can reach a running program up to 256 cycles early. In the four scenes compared, VU1 sent the GIF the same data
+  with 4 cycles as with 256.
+- **Known gap:** a `DIRECT` within the same 32 cycles after an `MSCAL` or `MPG` can still go before an earlier `XGKICK`.
 - **Checks.** `GfxMode::Inline` does the same on one thread and has to give the same state. `GfxMode::Lockstep`
   runs these parts with the DMAC, as the interpreter always does.
 

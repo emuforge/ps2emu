@@ -130,7 +130,8 @@ ps2emu-dev run "$PS2_TESTS/ps2autotests/tests/cpu/iop/alu.irx" --bios --headless
 ```
 
 `--cpu interpreter` runs it interpreted. `--gfx lockstep` keeps VIF1, VU1 and the GIF with the DMAC, which
-tells a fault of a recompiler from one of the graphics thread's timing.
+tells a fault of a recompiler from one of the graphics thread's timing. `--slice N` sets the slice of
+all other processors. A comparison of timing needs a slice of 256 or less for VU1, which is lockstep's default.
 
 ### A recompiler that leaves after every block
 
