@@ -232,6 +232,18 @@ impl Target<'_> {
         }
     }
 
+    /// Copies whole vectors to one address after the other.
+    fn copy(&mut self, words: &[[u8; 4]]) {
+        let mut from = words.as_flattened();
+        while !from.is_empty() {
+            let addr = self.addr % VU1_QWORDS;
+            let (now, later) = from.split_at(from.len().min((VU1_QWORDS - addr) * 16));
+            self.memory.as_flattened_mut()[addr * 16..][..now.len()].copy_from_slice(now);
+            self.addr += now.len() / 16;
+            from = later;
+        }
+    }
+
     /// One loop for each format, sign and way of writing.
     fn unpack<const MASKED: bool, const UNSIGNED: bool>(
         &mut self,
@@ -273,6 +285,16 @@ impl Target<'_> {
                     [byte(c >> 8), byte(c >> 16), byte(c >> 24), 0],
                 ]
             }),
+            UnpackFormat::V4_32 if !MASKED && self.stride == 1 => {
+                // What is in the FIFO, and the vector that may be partly in it.
+                let units = n.0;
+                let first = src.len.saturating_sub(at).div_ceil(4).min(units);
+                self.all::<MASKED, 4, 1>(src, at, (first, 0), |v| [v]);
+                if first < units {
+                    let from = at + first * 4 - src.len;
+                    self.copy(&src.more[from..][..(units - first) * 4]);
+                }
+            }
             UnpackFormat::V4_32 => self.all::<MASKED, 4, 1>(src, at, n, |v| [v]),
             UnpackFormat::V4_16 => self.all::<MASKED, 2, 1>(src, at, n, |[a, b]| {
                 [[half(a), half(a >> 16), half(b), half(b >> 16)]]
