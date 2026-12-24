@@ -108,6 +108,15 @@ reaches memory and devices only through `EeBus` ([the bus](bus.md)). Scratchpad 
 
 ## Not known yet
 
+- **How many bits the FPU's adder keeps below the last place (inferred: one).** Before a sum the operand with the
+  smaller exponent is shifted right. ps2emu keeps one bit below the last place and drops the rest without a borrow,
+  in the interpreter and in compiled code. What a console recorded (`ps2autotests` `97469ff`, `cpu/ee_fpu/*`) shows
+  only that bits are dropped: its sums of two numbers other than 0 have exponents 0, 1 or 128 apart, and an adder
+  that keeps anything from 0 to 104 bits gives all of them. One that keeps every bit does not. That it is one bit is
+  taken from the VUs' adders, where it was recorded ([the vector units](vu.md)); that both units share the design is
+  an assumption. The choice shows in the last place, when signs differ and exponents are 2 or more apart. A test
+  program that prints `1.0 - 2^-k` for `k` from 23 to 126 would settle it: with one bit kept, `k = 24` gives
+  `3F7FFFFF` and `k = 25` gives `3F800000`; with `n` bits, `3F800000` starts at `k = 24 + n`.
 - **Mixed branch-in-delay-slot combinations not covered by `ps2autotests`.** Cases such as a not-taken
   `BC1F`/`BC1T` inside a taken branch's delay slot, `BC1T` inside an integer `BEQ`'s delay slot, or `BC0*`/`BC2*`
   chains are UNPREDICTABLE in MIPS IV / TX79 and are not exercised by `ps2autotests` (`97469ff`); a dedicated

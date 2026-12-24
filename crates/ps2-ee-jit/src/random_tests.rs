@@ -491,6 +491,27 @@ fn float(r: &mut Rng, near: u32) -> u32 {
     (r.below(2) << 31) | (exponent << 23) | fraction
 }
 
+/// The FPU's sums are those of the VUs. Their limits differ: exponent 255 is a number here.
+#[test]
+fn fpu_sums_match_the_vus() {
+    let r = &mut Rng(1);
+    let mut far = 0;
+    for _ in 0..200_000 {
+        let (distance, fraction) = (r.below(254), r.next() as u32 & 0x7F_FFFF);
+        let small = 1 + r.below(u64::from(254 - distance));
+        let a = (r.below(2) << 31) | ((small + distance) << 23) | fraction;
+        let b = (r.below(2) << 31) | (small << 23) | (r.next() as u32 & 0x7F_FFFF);
+        for (a, b) in [(a, b), (b, a)] {
+            let (sum, over, under) = ps2_ee::cop1::add_with_flags(a, b);
+            if !over && !under && sum >> 23 & 0xFF != 255 {
+                assert_eq!(sum, ps2_vu::float::ps2_add(a, b).0, "{a:08X} {b:08X}");
+                far += u32::from(distance > 24);
+            }
+        }
+    }
+    assert!(far > 100_000);
+}
+
 /// Each operation of the FPU's adder and multiplier on operands from a table.
 #[test]
 fn fpu_operations_match_the_interpreter() {
