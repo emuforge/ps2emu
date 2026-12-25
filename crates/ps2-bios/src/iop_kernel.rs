@@ -846,10 +846,18 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.nop();
 
     // Slow path: mask `IEc` while acknowledging SIF1 DMA and running callback.
+    // Re-check `DICR2.27` after masking `IEc` because a preemptive DMA IRQ
+    // (`VBLANK` `lbl_poll`) may have already acknowledged, dispatched, and
+    // re-armed SIF1 between the unguarded poll above and `mtc0`.
     b.asm.mfc0(reg::T4, cop0::STATUS);
     b.asm.nop();
     b.asm.andi(reg::T4, reg::T4, 0xFFFE);
     b.asm.mtc0(reg::T4, cop0::STATUS);
+    b.asm.nop();
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.and(reg::T3, reg::T1, reg::T2);
+    b.asm.beq(reg::T3, reg::ZERO, idle_reenable_iec);
     b.asm.nop();
     // Acknowledge DICR2 bit 27 while preserving writable IQE + mask bits (`0x003F_1FFF`).
     b.asm.li32(reg::T3, 0x003F_1FFF);
@@ -3113,7 +3121,6 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.mov(reg::S0, reg::A0); // save original path for cdrom0: fallback
     let lm_fail = b.asm.new_label();
     let lm_ret = b.asm.new_label();
-    let lm_try_cd = b.asm.new_label();
     // 1. Find the start of the basename (byte after the last ':', '\\', or '/').
     b.asm.mov(reg::T0, reg::A0); // scan cursor
     b.asm.mov(reg::T3, reg::A0); // basename start
@@ -3182,6 +3189,7 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.addiu(reg::A0, reg::ZERO, STATE_SCRATCH_NAME);
     b.asm.bal(sub_find_romdir);
     b.asm.nop();
+    let lm_try_cd = b.asm.new_label();
     b.asm.beq(reg::V0, reg::ZERO, lm_try_cd);
     b.asm.nop();
     b.asm.mov(reg::A0, reg::V0);
@@ -4409,6 +4417,17 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.lw(reg::T0, reg::S0, 8);
     b.asm.nop();
     b.asm.beq(reg::T0, reg::ZERO, god_pre_ready);
+    b.asm.nop();
+    // If IOP DMA ch 10 (`SIF1`) is still mid-transfer (`CHCR.START == 1`) with
+    // `DICR2.27 == 0`, words 0..11 may already be visible in `SMCOM` before
+    // the rest of the packet (e.g. `CALL.server` at +52) arrives. Wait in
+    // `god_pre_drain` until ch 10 finishes and raises `DICR2.27` instead of
+    // dispatching a torn half-written packet.
+    b.asm.li32(reg::T1, IOP_DMA_SIF1);
+    b.asm.lw(reg::T2, reg::T1, 8);
+    b.asm.lui(reg::T3, 0x0100);
+    b.asm.and(reg::T2, reg::T2, reg::T3);
+    b.asm.bne(reg::T2, reg::ZERO, god_pre_drain);
     b.asm.nop();
     b.jal_reloc(lbl_dispatch_sif1);
     b.asm.nop();

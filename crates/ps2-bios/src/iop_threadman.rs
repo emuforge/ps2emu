@@ -14,15 +14,15 @@
 
 use crate::iop_kernel::sparse_exports;
 use crate::iop_state::{
-    IOP_DMA_DICR, IOP_DMA_DICR2, IOP_I_MASK, IOP_I_STAT, IOP_TMR5_COUNT, IOP_TMR5_MODE,
-    STATE_DMA_INTR_TABLE, STATE_EXCEP_TABLE, STATE_INTR_DEPTH, STATE_INTR_TABLE,
-    STATE_TH_ALARM_TABLE, STATE_TH_CUR_TID, STATE_TH_EF_TABLE, STATE_TH_FPL_TABLE,
-    STATE_TH_HAS_TIMERS, STATE_TH_MBX_TABLE, STATE_TH_NEXT_EXP_HI, STATE_TH_NEXT_EXP_LO,
-    STATE_TH_READY_SEQ, STATE_TH_SEMA_TABLE, STATE_TH_SYS_STATUS, STATE_TH_SYSTIME_HI,
-    STATE_TH_SYSTIME_HW_LAST, STATE_TH_SYSTIME_LO, STATE_TH_TCB_TABLE, STATE_TH_TICK_FN,
-    STATE_TH_VPL_TABLE, STATE_TH_WAIT_AUX, STATE_TIMR_ALLOC_MASK, STATE_TIMR_HANDLERS,
-    STATE_VBLANK_END_CNT, STATE_VBLANK_HANDLERS, STATE_VBLANK_POLL_FN, STATE_VBLANK_START_CNT,
-    STATE_VBLANK_STATE, STATE_VBLANK_WAITERS,
+    IOP_DMA_DICR, IOP_DMA_DICR2, IOP_DMA_SIF1, IOP_I_MASK, IOP_I_STAT, IOP_TMR5_COUNT,
+    IOP_TMR5_MODE, STATE_DMA_INTR_TABLE, STATE_EXCEP_TABLE, STATE_INTR_DEPTH, STATE_INTR_TABLE,
+    STATE_SIF_DMA_CB_ARG, STATE_SIF_DMA_CB_FN, STATE_TH_ALARM_TABLE, STATE_TH_CUR_TID,
+    STATE_TH_EF_TABLE, STATE_TH_FPL_TABLE, STATE_TH_HAS_TIMERS, STATE_TH_MBX_TABLE,
+    STATE_TH_NEXT_EXP_HI, STATE_TH_NEXT_EXP_LO, STATE_TH_READY_SEQ, STATE_TH_SEMA_TABLE,
+    STATE_TH_SYS_STATUS, STATE_TH_SYSTIME_HI, STATE_TH_SYSTIME_HW_LAST, STATE_TH_SYSTIME_LO,
+    STATE_TH_TCB_TABLE, STATE_TH_TICK_FN, STATE_TH_VPL_TABLE, STATE_TH_WAIT_AUX,
+    STATE_TIMR_ALLOC_MASK, STATE_TIMR_HANDLERS, STATE_VBLANK_END_CNT, STATE_VBLANK_HANDLERS,
+    STATE_VBLANK_POLL_FN, STATE_VBLANK_START_CNT, STATE_VBLANK_STATE, STATE_VBLANK_WAITERS,
 };
 use crate::irx::{
     EXPORT_NAME_LOADCORE, EXPORT_NAME_SYSMEM, EXPORT_NAME_THBASE, EXPORT_NAME_THEVENT,
@@ -424,6 +424,8 @@ pub fn build_threadman_irx() -> Vec<u8> {
 
     // Internal scheduler & sync helpers.
     let lbl_tick = b.asm.new_label();
+    let sub_tick_timers_if_due = b.asm.new_label();
+    let sub_tick_timers = b.asm.new_label();
     let lbl_resched = b.asm.new_label();
     let lbl_resched_from_irq = b.asm.new_label();
     let lbl_irq_handler = b.asm.new_label();
@@ -2086,15 +2088,15 @@ pub fn build_threadman_irx() -> Vec<u8> {
     //    its prologue frame, and tail-jumps to `lbl_resched`!
     // ------------------------------------------------------------------------
     b.asm.bind(lbl_tick);
-    let tk_full = b.asm.new_label();
+    let tk_do_full = b.asm.new_label();
     let tk_fast_ret = b.asm.new_label();
-    b.asm.beq(reg::A0, reg::ZERO, tk_full);
+    b.asm.beq(reg::A0, reg::ZERO, tk_do_full);
     b.asm.nop();
     b.asm.lw(reg::T6, reg::ZERO, STATE_TH_NEXT_EXP_LO);
     b.asm.lw(reg::T7, reg::ZERO, STATE_TH_NEXT_EXP_HI);
     b.asm.nop();
     b.asm.or(reg::T0, reg::T6, reg::T7);
-    b.asm.beq(reg::T0, reg::ZERO, tk_full);
+    b.asm.beq(reg::T0, reg::ZERO, tk_do_full);
     b.asm.nop();
     // Lock-free seqlock snapshot of `STATE_TH_SYSTIME_*` + live Timer 5 count.
     b.asm.lw(reg::T2, reg::ZERO, STATE_TH_SYSTIME_LO);
@@ -2104,9 +2106,9 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.lw(reg::T4, reg::T1, 0); // hw_now
     b.asm.lw(reg::T8, reg::ZERO, STATE_TH_SYSTIME_LO); // re-read for seqlock
     b.asm.or(reg::T0, reg::T4, reg::T5); // hw_now | hw_last (fills $t8 load-delay)
-    b.asm.bne(reg::T8, reg::T2, tk_full);
+    b.asm.bne(reg::T8, reg::T2, tk_do_full);
     b.asm.nop();
-    b.asm.beq(reg::T0, reg::ZERO, tk_full); // IopTestVm fallback
+    b.asm.beq(reg::T0, reg::ZERO, tk_do_full); // IopTestVm fallback
     b.asm.nop();
     b.asm.subu(reg::T0, reg::T4, reg::T5); // delta = hw_now.wrapping_sub(hw_last)
     b.asm.addu(reg::T1, reg::T2, reg::T0); // now_lo
@@ -2116,16 +2118,60 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.sltu(reg::T0, reg::T3, reg::T7);
     b.asm.bne(reg::T0, reg::ZERO, tk_fast_ret);
     b.asm.nop();
-    b.asm.bne(reg::T3, reg::T7, tk_full);
+    b.asm.bne(reg::T3, reg::T7, tk_do_full);
     b.asm.nop();
     b.asm.sltu(reg::T0, reg::T1, reg::T6);
-    b.asm.beq(reg::T0, reg::ZERO, tk_full);
+    b.asm.beq(reg::T0, reg::ZERO, tk_do_full);
     b.asm.nop();
     b.asm.bind(tk_fast_ret);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    b.asm.bind(tk_full);
+    b.asm.bind(tk_do_full);
+    emit_iec_disable(&mut b.asm);
+    b.asm.addiu(reg::SP, reg::SP, -16);
+    b.asm.sw(reg::RA, reg::SP, 12);
+    b.asm.bal(sub_tick_timers);
+    b.asm.nop();
+    b.asm.lw(reg::RA, reg::SP, 12);
+    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.beq(reg::ZERO, reg::ZERO, lbl_resched);
+    b.asm.nop();
+
+    // Shared timer/alarm expiration check callable from hardware IRQ context
+    // (`lbl_irq_handler`) so spinning higher-priority threads never starve
+    // `SetAlarm` or `DelayThread` timers.
+    b.asm.bind(sub_tick_timers_if_due);
+    b.asm.lw(reg::T6, reg::ZERO, STATE_TH_NEXT_EXP_LO);
+    b.asm.lw(reg::T7, reg::ZERO, STATE_TH_NEXT_EXP_HI);
+    b.asm.nop();
+    b.asm.or(reg::T0, reg::T6, reg::T7);
+    b.asm.beq(reg::T0, reg::ZERO, sub_tick_timers);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::ZERO, STATE_TH_SYSTIME_LO);
+    b.asm.lw(reg::T3, reg::ZERO, STATE_TH_SYSTIME_HI);
+    b.asm.lw(reg::T5, reg::ZERO, STATE_TH_SYSTIME_HW_LAST);
+    b.asm.li32(reg::T1, IOP_TMR5_COUNT);
+    b.asm.lw(reg::T4, reg::T1, 0);
+    b.asm.nop();
+    b.asm.or(reg::T0, reg::T4, reg::T5);
+    b.asm.beq(reg::T0, reg::ZERO, sub_tick_timers);
+    b.asm.nop();
+    b.asm.subu(reg::T0, reg::T4, reg::T5);
+    b.asm.addu(reg::T1, reg::T2, reg::T0);
+    b.asm.sltu(reg::T4, reg::T1, reg::T2);
+    b.asm.addu(reg::T3, reg::T3, reg::T4);
+    b.asm.sltu(reg::T0, reg::T3, reg::T7);
+    b.asm.bne(reg::T0, reg::ZERO, tk_fast_ret);
+    b.asm.nop();
+    b.asm.bne(reg::T3, reg::T7, sub_tick_timers);
+    b.asm.nop();
+    b.asm.sltu(reg::T0, reg::T1, reg::T6);
+    b.asm.bne(reg::T0, reg::ZERO, tk_fast_ret);
+    b.asm.nop();
+
+    b.asm.bind(sub_tick_timers);
     emit_iec_disable(&mut b.asm);
     // Reserve `0($sp)..15($sp)` as the MIPS O32 callee argument home area so
     // alarm callbacks spilling `$a0..$a3` never clobber `$s0..$s6`/`$ra`.
@@ -2309,8 +2355,8 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.lw(reg::S6, reg::SP, 40);
     b.asm.lw(reg::RA, reg::SP, 44);
     b.asm.addiu(reg::SP, reg::SP, 56);
-    b.asm.mov(reg::V0, reg::ZERO);
-    // fallthrough directly into `lbl_resched`!
+    b.asm.jr(reg::RA);
+    b.asm.nop();
 
     // ------------------------------------------------------------------------
     // Strict-priority scheduler and R3000A context switcher, shared by
@@ -2624,11 +2670,20 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.bne(reg::T0, reg::ZERO, irq_drain_loop);
     b.asm.nop();
 
-    // 3. Mask `IEc` before restoring `STATE_INTR_DEPTH` so a callback that
-    //    manually re-enabled interrupts can never trigger a nested IRQ across
-    //    `STATE_INTR_DEPTH -> 0` or `lbl_resched_from_irq`'s `$sp`/`CUR_TID` swap.
+    // 3. Mask `IEc` before ticking due timers and restoring `STATE_INTR_DEPTH`
+    //    so a callback that manually re-enabled interrupts can never trigger a
+    //    nested IRQ across `STATE_INTR_DEPTH -> 0` or `lbl_resched_from_irq`'s
+    //    `$sp`/`CUR_TID` swap.
     b.asm.bind(irq_drained);
     emit_iec_disable(&mut b.asm);
+    let irq_skip_timers = b.asm.new_label();
+    b.asm.lw(reg::T0, reg::ZERO, STATE_TH_HAS_TIMERS);
+    b.asm.nop();
+    b.asm.beq(reg::T0, reg::ZERO, irq_skip_timers);
+    b.asm.nop();
+    b.asm.bal(sub_tick_timers_if_due);
+    b.asm.nop();
+    b.asm.bind(irq_skip_timers);
     b.asm.lw(reg::S0, reg::SP, 144);
     b.asm.nop();
     b.asm.sw(reg::S0, reg::ZERO, STATE_INTR_DEPTH);
@@ -5062,8 +5117,7 @@ pub fn build_vblank_irx() -> Vec<u8> {
         b.asm.bind(next_ch);
     }
 
-    // Dispatch unmasked pending `DICR2` channels 7, 8, 9, 11, 12 (`irq 40..=45`,
-    // excluding ch 10 SIF1 bit 27 handled by `LOADCORE`).
+    // Dispatch unmasked pending `DICR2` channels 7, 8, 9, 11, 12 (`irq 40..=45`).
     for ch in [7u32, 8, 9, 11, 12] {
         let bit = ch - 7;
         let next_ch = b.asm.new_label();
@@ -5093,6 +5147,40 @@ pub fn build_vblank_irx() -> Vec<u8> {
         emit_intr_depth_dec(&mut b.asm);
         b.asm.bind(next_ch);
     }
+
+    // Dispatch IOP DMA ch 10 (`SIF1`, `DICR2` bit 27 / mask bit 19) directly
+    // from DMA IRQ context so spinning higher-priority IOP threads can never
+    // starve EE-to-IOP SIF1 packet delivery or leave `DICR2.27`/`DICR.31` latched.
+    let next_sif1 = b.asm.new_label();
+    let rearm_sif1_irq = b.asm.new_label();
+    b.asm.li32(reg::T0, IOP_DMA_DICR2);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.srl(reg::T2, reg::T1, 24);
+    b.asm.srl(reg::T3, reg::T1, 16);
+    b.asm.and(reg::T2, reg::T2, reg::T3);
+    b.asm.andi(reg::T2, reg::T2, 1u16 << 3);
+    b.asm.beq(reg::T2, reg::ZERO, next_sif1);
+    b.asm.nop();
+    b.asm.li32(reg::T5, 0x003F_1FFF);
+    b.asm.and(reg::T1, reg::T1, reg::T5);
+    b.asm.li32(reg::T5, 1u32 << 27);
+    b.asm.or(reg::T1, reg::T1, reg::T5);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.lw(reg::T4, reg::ZERO, STATE_SIF_DMA_CB_FN);
+    b.asm.lw(reg::A0, reg::ZERO, STATE_SIF_DMA_CB_ARG);
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, rearm_sif1_irq);
+    b.asm.nop();
+    emit_intr_depth_inc(&mut b.asm);
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+    emit_intr_depth_dec(&mut b.asm);
+    b.asm.bind(rearm_sif1_irq);
+    b.asm.li32(reg::T0, IOP_DMA_SIF1);
+    b.asm.li32(reg::T1, 0x0100_0700);
+    b.asm.sw(reg::T1, reg::T0, 8);
+    b.asm.bind(next_sif1);
 
     b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_TABLE + 3 * 8);
     b.asm.lw(reg::A0, reg::ZERO, STATE_INTR_TABLE + 3 * 8 + 4);
@@ -5472,6 +5560,7 @@ mod tests {
         next_pc: u32,
         load_delay: Option<(usize, u32)>,
         exports: Vec<(String, u32)>,
+        linker: LoadCoreLinker,
         tick_fn: u32,
         /// Helper thread procedures installed in RAM.
         helper_addrs: Vec<u32>,
@@ -5527,6 +5616,7 @@ mod tests {
                 next_pc: 0,
                 load_delay: None,
                 exports,
+                linker,
                 tick_fn: 0,
                 helper_addrs: Vec::new(),
             };
@@ -5539,6 +5629,20 @@ mod tests {
             vm.tick_fn = rd32(&vm.ram, STATE_TH_TICK_FN as usize);
             assert_ne!(vm.tick_fn, 0);
             vm
+        }
+
+        fn load_irx(&mut self, base: u32, elf: &[u8]) -> u32 {
+            let rel = relocate_irx_elf(elf, base).expect("IRX relocate failed");
+            let b = base as usize;
+            self.ram[b..b + rel.image.len()].copy_from_slice(&rel.image);
+            for exp in find_magic(&rel.image, base, EXPORT_MAGIC) {
+                assert!(self.linker.register_export(&mut self.ram, exp));
+                self.exports.push((export_name(&self.ram, exp), exp));
+            }
+            for imp in find_magic(&rel.image, base, IMPORT_MAGIC) {
+                assert!(self.linker.link_import(&mut self.ram, imp) > 0, "IRX import link failed");
+            }
+            rel.entry_addr
         }
 
         fn export_fn(&self, lib: &str, idx: usize) -> u32 {
@@ -7950,5 +8054,94 @@ mod tests {
         vm.call(vm.tick_fn, &[1, 0, 0, 0]);
         assert_eq!(vm.r32(STATE_TH_HAS_TIMERS as u32), 0);
         assert_eq!(vm.r32(STATE_TH_NEXT_EXP_LO as u32), 0);
+    }
+
+    #[test]
+    fn vblank_poll_dispatches_sif1_ch10_and_irq_handler_ticks_due_timers() {
+        let mut vm = IopTestVm::new();
+        let vblank_entry = vm.load_irx(0x0002_6000, &build_vblank_irx());
+        assert_eq!(vm.call(vblank_entry, &[0, 0, 0, 0]), 0);
+        let poll_fn = vm.r32(STATE_VBLANK_POLL_FN as u32);
+        let irq_entry = vm.r32(STATE_EXCEP_TABLE as u32);
+        assert_ne!(poll_fn, 0);
+        assert_ne!(irq_entry, 0);
+
+        // Install a SIF1 DMA callback that records `(call_count, STATE_INTR_DEPTH, arg)`.
+        let sif_log = SCRATCH_BASE + 0x600;
+        vm.w32(sif_log, 0);
+        vm.w32(sif_log + 4, 0);
+        vm.w32(sif_log + 8, 0);
+        let mut sif_cb = Assembler::new(0x001D_E000);
+        sif_cb.li32(reg::T0, sif_log);
+        sif_cb.lw(reg::T1, reg::T0, 0);
+        sif_cb.lw(reg::T2, reg::ZERO, STATE_INTR_DEPTH);
+        sif_cb.addiu(reg::T1, reg::T1, 1);
+        sif_cb.sw(reg::T1, reg::T0, 0);
+        sif_cb.sw(reg::T2, reg::T0, 4);
+        sif_cb.sw(reg::A0, reg::T0, 8);
+        sif_cb.jr(reg::RA);
+        sif_cb.nop();
+        let sif_cb_addr = vm.install_code(0x001D_E000, &sif_cb.finish());
+        vm.w32(STATE_SIF_DMA_CB_FN as u32, sif_cb_addr);
+        vm.w32(STATE_SIF_DMA_CB_ARG as u32, 0x51F1);
+
+        // Trigger IOP DMA IRQ (`I_STAT`/`I_MASK` bit 3) + ch 10 (`DICR2` bit 27 / mask bit 19)
+        // with `IOP_DMA_SIF1.CHCR = 0`.
+        wr32(&mut vm.ram, (IOP_I_STAT & 0x001F_FFFF) as usize, 1u32 << 3);
+        vm.w32(IOP_I_MASK, 1u32 << 3);
+        vm.w32(IOP_DMA_DICR2 & 0x001F_FFFF, (1u32 << 27) | (1u32 << 19));
+        vm.w32(IOP_DMA_SIF1 + 8, 0);
+        vm.call(poll_fn, &[0, 0, 0, 0]);
+        assert_eq!(vm.r32(sif_log), 1, "VBLANK poll must dispatch ch 10 SIF1 DMA callback");
+        assert_eq!(vm.r32(sif_log + 4), 1, "ch 10 callback must execute with INTR_DEPTH == 1");
+        assert_eq!(vm.r32(sif_log + 8), 0x51F1);
+        assert_eq!(vm.r32(STATE_INTR_DEPTH as u32), 0);
+        assert_eq!(
+            vm.r32(IOP_DMA_SIF1 + 8),
+            0x0100_0700,
+            "VBLANK poll must re-arm IOP DMA ch 10 after SIF1 dispatch"
+        );
+
+        // Verify `lbl_irq_handler` ticks due `THREADMAN` timers on IRQ return even without
+        // returning to `LOADCORE`'s idle loop.
+        vm.tmr5_count = 2_000;
+        vm.call(vm.tick_fn, &[0, 0, 0, 0]);
+        let alarm_log = SCRATCH_BASE + 0x620;
+        vm.w32(alarm_log, 0);
+        let mut alarm_cb = Assembler::new(0x001D_E100);
+        alarm_cb.addiu(reg::T0, reg::ZERO, 0x4321);
+        alarm_cb.sw(reg::T0, reg::A0, 0);
+        alarm_cb.mov(reg::V0, reg::ZERO);
+        alarm_cb.jr(reg::RA);
+        alarm_cb.nop();
+        let alarm_cb_addr = vm.install_code(0x001D_E100, &alarm_cb.finish());
+        let clk = SCRATCH_BASE + 0x630;
+        vm.w32(clk, 100);
+        vm.w32(clk + 4, 0);
+        assert_eq!(vm.call_export("thbase", 0x23, &[clk, alarm_cb_addr, alarm_log, 0]), 0);
+
+        // Deliver a hardware IRQ (`lbl_irq_handler`) once Timer 5 reaches 2100.
+        vm.tmr5_count = 2_100;
+        let ret_pc = 0x001D_E200u32;
+        let mut ret_stub = Assembler::new(ret_pc);
+        ret_stub.jr(reg::RA);
+        ret_stub.nop();
+        let _ = vm.install_code(ret_pc, &ret_stub.finish());
+        vm.cop0_epc = ret_pc;
+        vm.cop0_sr = 0x0404; // KUo/IEo/IEp=1, IEc=0 as on MIPS ExcCode 0 entry
+        wr32(&mut vm.ram, (IOP_I_STAT & 0x001F_FFFF) as usize, 0);
+        vm.w32(IOP_I_MASK, 0);
+        vm.regs[reg::RA as usize] = HALT_RA;
+        vm.pc = irq_entry;
+        vm.next_pc = irq_entry + 4;
+        vm.load_delay = None;
+        for _ in 0..10_000 {
+            if vm.pc == HALT_RA {
+                break;
+            }
+            vm.step();
+        }
+        assert_eq!(vm.pc, HALT_RA, "IRQ handler must return cleanly to interrupted thread");
+        assert_eq!(vm.r32(alarm_log), 0x4321, "lbl_irq_handler must tick due THREADMAN timers");
     }
 }
