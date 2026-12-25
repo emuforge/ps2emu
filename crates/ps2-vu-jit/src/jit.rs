@@ -65,13 +65,14 @@ struct VuJitContext {
     exp_2: [u32; 4],
     exp_64: [u32; 4],
     ieee_max: [u32; 4],
+    ieee_min: [u32; 4],
     exp_24: [u32; 4],
     /// Operands and results of `jit_float_helper`, and the registers its thunk keeps.
     float_x: [u32; 4],
     float_y: [u32; 4],
     float_acc: [u32; 4],
     float_result: [u32; 4],
-    float_saved: [[u32; 4]; 7],
+    float_saved: [[u32; 4]; 10],
     /// `ITOF4/12/15` scale factors (`2^-4`, `2^-12`, `2^-15`).
     itof4_scale: [u32; 4],
     itof12_scale: [u32; 4],
@@ -97,6 +98,13 @@ struct VuJitContext {
     efu_helper: *const u8,
     float_helper: *const u8,
     float_thunk: *const u8,
+    xgkick_helper: *const u8,
+    xgkick_thunk: *const u8,
+    xgkick_pipe_ptr: *mut (),
+    xgkick_ready_ptr: *mut bool,
+    xgkick_data_len: usize,
+    xgkick_sink_fn: *const u8,
+    xgkick_sink_data: *mut (),
     scaled_mul: *const u8,
     scaled_add: *const u8,
     cycles: u64,
@@ -150,6 +158,7 @@ const OFF_IEEE_LIMIT: i32 = offset_of!(VuJitContext, ieee_limit) as i32;
 const OFF_EXP_2: i32 = offset_of!(VuJitContext, exp_2) as i32;
 const OFF_EXP_64: i32 = offset_of!(VuJitContext, exp_64) as i32;
 const OFF_IEEE_MAX: i32 = offset_of!(VuJitContext, ieee_max) as i32;
+const OFF_IEEE_MIN: i32 = offset_of!(VuJitContext, ieee_min) as i32;
 const OFF_EXP_24: i32 = offset_of!(VuJitContext, exp_24) as i32;
 const OFF_ITOF4_SCALE: i32 = offset_of!(VuJitContext, itof4_scale) as i32;
 const OFF_ITOF12_SCALE: i32 = offset_of!(VuJitContext, itof12_scale) as i32;
@@ -173,6 +182,8 @@ const OFF_FLOAT_RESULT: i32 = offset_of!(VuJitContext, float_result) as i32;
 const OFF_FLOAT_SAVED: i32 = offset_of!(VuJitContext, float_saved) as i32;
 const OFF_FLOAT_HELPER: i32 = offset_of!(VuJitContext, float_helper) as i32;
 const OFF_FLOAT_THUNK: i32 = offset_of!(VuJitContext, float_thunk) as i32;
+const OFF_XGKICK_HELPER: i32 = offset_of!(VuJitContext, xgkick_helper) as i32;
+const OFF_XGKICK_THUNK: i32 = offset_of!(VuJitContext, xgkick_thunk) as i32;
 const OFF_SCALED_MUL: i32 = offset_of!(VuJitContext, scaled_mul) as i32;
 const OFF_SCALED_ADD: i32 = offset_of!(VuJitContext, scaled_add) as i32;
 const OFF_RUST_MXCSR: i32 = offset_of!(VuJitContext, rust_mxcsr) as i32;
@@ -300,6 +311,62 @@ unsafe extern "C" fn jit_efu_helper(src_vf: *const [u32; 4], op_tag: u32, fsf: u
     eval_efu(op, fs, bc)
 }
 
+/// Type-erased trampoline for invoking a `&mut F` PATH1 slice sink from `jit_xgkick_helper`.
+///
+/// # Safety
+/// `data` must point to a valid, exclusively borrowed `F` for the duration of the call.
+unsafe fn invoke_path1_sink<F: FnMut(&[u8]) -> usize>(data: *mut (), bytes: &[u8]) -> usize {
+    // SAFETY: Caller guarantees `data` is a live `&mut F` set by `catch_up_inner`.
+    let f = unsafe { &mut *(data.cast::<F>()) };
+    f(bytes)
+}
+
+/// Executes a VU1 `XGKICK` from inside compiled x86_64 code, streaming the entire
+/// GIF packet straight from VU1 data memory into the PATH1 sink without exiting JIT.
+///
+/// # Safety
+/// `ctx` must be the active `VuJitContext` with valid `data_ptr`, `xgkick_pipe_ptr`,
+/// `xgkick_ready_ptr`, and (when `xgkick_sink_fn` is non-null) matching `xgkick_sink_data`.
+unsafe extern "C" fn jit_xgkick_helper(ctx: *mut VuJitContext, addr: u32) {
+    // SAFETY: `catch_up_inner` initializes these pointers to disjoint fields of `Vu`
+    // and the local `path1_sink` before entering compiled code and clears them on return.
+    let ctx = unsafe { &mut *ctx };
+    if ctx.xgkick_pipe_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `xgkick_pipe_ptr` points to `vu.xgkick`, disjoint from `vf`/`vi`/`acc`/`data`.
+    let xgkick = unsafe { &mut *ctx.xgkick_pipe_ptr.cast::<ps2_vu::pipeline::XgKickPipe>() };
+    // SAFETY: `data_ptr` and `xgkick_data_len` describe `vu.data` (read-only during this call).
+    let data = unsafe { core::slice::from_raw_parts(ctx.data_ptr, ctx.xgkick_data_len) };
+    // SAFETY: `xgkick_ready_ptr` points to `vu.signals.gif_path1_ready`, disjoint from other ptrs.
+    let ready = unsafe { &mut *ctx.xgkick_ready_ptr };
+    if !ctx.xgkick_sink_fn.is_null() {
+        // SAFETY: `xgkick_sink_fn` was set to `invoke_path1_sink::<F>` in `catch_up_inner`.
+        let sink_fn: unsafe fn(*mut (), &[u8]) -> usize =
+            unsafe { core::mem::transmute(ctx.xgkick_sink_fn) };
+        let sink_data = ctx.xgkick_sink_data;
+        let mut call_sink = |bytes: &[u8]| {
+            // SAFETY: `sink_data` matches `F` of `sink_fn` and stays borrowed during `enter_fn`.
+            unsafe { sink_fn(sink_data, bytes) }
+        };
+        if xgkick.active {
+            let _ = xgkick.stream_direct_bytes(data, 16384, &mut call_sink);
+        }
+        xgkick.kick(addr as u16);
+        if xgkick.active {
+            let spent = xgkick.stream_direct_bytes(data, 16384, &mut call_sink);
+            if spent == 0 && xgkick.active {
+                *ready = false;
+            }
+        }
+    } else {
+        xgkick.kick(addr as u16);
+        if xgkick.active {
+            xgkick.tick(data, *ready);
+        }
+    }
+}
+
 /// Fast 64-bit content hash over 8-byte aligned VU microcode memory (4 KiB VU0 / 16 KiB VU1).
 #[inline]
 fn hash_vu_code(code: &[u8]) -> u64 {
@@ -378,6 +445,7 @@ pub struct VuJit {
     chosen: u64,
     active_reads_mac: bool,
     active_reads_status: bool,
+    fast_math: bool,
     ctx: Box<VuJitContext>,
     asm: Asm,
     cached_code_gen: u64,
@@ -1222,7 +1290,7 @@ impl VuJit {
         let mut code = CodeParts::new(count, part_len)
             .map_err(|e| format!("forge-jit-memory allocation failed: {e}"))?;
         let mut asm = Asm::new();
-        let [float_thunk, scaled_mul, scaled_add] =
+        let [float_thunk, xgkick_thunk, scaled_mul, scaled_add] =
             push_float_routines(&mut code.memory, &mut asm)?;
         let (
             enter_fn,
@@ -1243,12 +1311,13 @@ impl VuJit {
             exp_2: [2 << 23; 4],
             exp_64: [64 << 23; 4],
             ieee_max: [0x7F7F_FFFF; 4],
+            ieee_min: [0xFF7F_FFFF; 4],
             exp_24: [24 << 23; 4],
             float_x: [0; 4],
             float_y: [0; 4],
             float_acc: [0; 4],
             float_result: [0; 4],
-            float_saved: [[0; 4]; 7],
+            float_saved: [[0; 4]; 10],
             itof4_scale: [f32::to_bits(1.0 / 16.0); 4],
             itof12_scale: [f32::to_bits(1.0 / 4096.0); 4],
             itof15_scale: [f32::to_bits(1.0 / 32768.0); 4],
@@ -1267,6 +1336,13 @@ impl VuJit {
             efu_helper: jit_efu_helper as *const () as *const u8,
             float_helper: jit_float_helper as *const () as *const u8,
             float_thunk,
+            xgkick_helper: jit_xgkick_helper as *const () as *const u8,
+            xgkick_thunk,
+            xgkick_pipe_ptr: core::ptr::null_mut(),
+            xgkick_ready_ptr: core::ptr::null_mut(),
+            xgkick_data_len: 0,
+            xgkick_sink_fn: core::ptr::null(),
+            xgkick_sink_data: core::ptr::null_mut(),
             scaled_mul,
             scaled_add,
             cycles: 0,
@@ -1319,6 +1395,7 @@ impl VuJit {
             chosen: 0,
             active_reads_mac: unit == Unit::Vu0,
             active_reads_status: unit == Unit::Vu0,
+            fast_math: false,
             ctx,
             asm,
             cached_code_gen: u64::MAX,
@@ -1332,6 +1409,21 @@ impl VuJit {
         self.stats
     }
 
+    /// Enables or disables fast approximate IEEE+clamp arithmetic, expanded
+    /// XMM register allocation, and inline VU1 `XGKICK` packet streaming.
+    pub fn set_fast_math(&mut self, on: bool) {
+        if self.fast_math != on {
+            self.fast_math = on;
+            self.invalidate_all();
+        }
+    }
+
+    /// Returns whether fast approximate math mode is currently enabled.
+    #[must_use]
+    pub const fn fast_math(&self) -> bool {
+        self.fast_math
+    }
+
     /// Invalidates all compiled microprogram blocks and resets the code cache.
     pub fn invalidate_all(&mut self) {
         self.code.memory.reset();
@@ -1343,7 +1435,7 @@ impl VuJit {
             exit_near_limit_trampoline,
         ) = emit_trampolines(&mut self.code.memory, &mut self.asm)
             .expect("vu-jit trampolines fit in code cache");
-        [self.ctx.float_thunk, self.ctx.scaled_mul, self.ctx.scaled_add] =
+        [self.ctx.float_thunk, self.ctx.xgkick_thunk, self.ctx.scaled_mul, self.ctx.scaled_add] =
             push_float_routines(&mut self.code.memory, &mut self.asm)
                 .expect("vu-jit routines fit in code cache");
         self.code.begin();
@@ -2398,12 +2490,31 @@ impl VuJit {
             let mut start_at = start_at;
             loop {
                 self.stats.entries += 1;
+                if IS_VU1 && self.fast_math {
+                    self.ctx.xgkick_pipe_ptr = (&raw mut vu.xgkick).cast::<()>();
+                    self.ctx.xgkick_ready_ptr = &raw mut vu.signals.gif_path1_ready;
+                    self.ctx.xgkick_data_len = vu.data.len();
+                    if let Some(sink) = path1_sink.as_mut() {
+                        self.ctx.xgkick_sink_fn = invoke_path1_sink::<F> as *const () as *const u8;
+                        self.ctx.xgkick_sink_data = (sink as *mut F).cast::<()>();
+                    } else {
+                        self.ctx.xgkick_sink_fn = core::ptr::null();
+                        self.ctx.xgkick_sink_data = core::ptr::null_mut();
+                    }
+                }
                 let ctx_ptr: *mut VuJitContext = &mut *self.ctx;
                 // SAFETY: `enter_fn` and `ptr` are valid x86_64/SSE2 machine code in
                 // `self.code`, and all pointers inside `ctx_ptr` remain uniquely
                 // borrowed and valid until `enter_fn` returns synchronously.
                 unsafe {
                     (self.enter_fn)(ctx_ptr, ptr);
+                }
+                if IS_VU1 && self.fast_math {
+                    self.ctx.xgkick_pipe_ptr = core::ptr::null_mut();
+                    self.ctx.xgkick_ready_ptr = core::ptr::null_mut();
+                    self.ctx.xgkick_data_len = 0;
+                    self.ctx.xgkick_sink_fn = core::ptr::null();
+                    self.ctx.xgkick_sink_data = core::ptr::null_mut();
                 }
 
                 let end_at = self.ctx.cycles;
@@ -2794,6 +2905,8 @@ impl VuJit {
 
         let mask = self.code_mask;
         let is_vu1 = self.unit == Unit::Vu1;
+        let fast_math = self.fast_math;
+        let inline_xgkick = is_vu1 && fast_math;
 
         // Decode up to MAX_BLOCK_PAIRS instruction pairs starting at start_tpc.
         let mut pairs: [(u16, UpperCtrl, UpperOp, LowerOp); MAX_BLOCK_PAIRS] =
@@ -2823,7 +2936,7 @@ impl VuJit {
                 // Inline E-bit pair + its delay-slot pair natively when both are inlineable.
                 if count + 2 <= MAX_BLOCK_PAIRS
                     && !is_lower_branch(lower)
-                    && can_inline_lower(lower, is_vu1)
+                    && can_inline_lower(lower, is_vu1, inline_xgkick)
                 {
                     let ds_pc = pc.wrapping_add(8) & mask;
                     let ds_off = usize::from(ds_pc);
@@ -2846,7 +2959,7 @@ impl VuJit {
                         && !ds_ctrl.t
                         && can_inline_upper(ds_u)
                         && !is_lower_branch(ds_l)
-                        && can_inline_lower(ds_l, is_vu1)
+                        && can_inline_lower(ds_l, is_vu1, inline_xgkick)
                     {
                         pairs[count] = (pc, ctrl, upper, lower);
                         pairs[count + 1] = (ds_pc, ds_ctrl, ds_u, ds_l);
@@ -2858,7 +2971,7 @@ impl VuJit {
                 stopped_interp = true;
                 break;
             }
-            if is_vu1 && matches!(lower, LowerOp::XgKick { .. }) {
+            if is_vu1 && !inline_xgkick && matches!(lower, LowerOp::XgKick { .. }) {
                 pairs[count] = (pc, ctrl, upper, lower);
                 count += 1;
                 ends_with_xgkick = true;
@@ -2893,7 +3006,7 @@ impl VuJit {
                 }
                 break;
             }
-            if !can_inline_lower(lower, is_vu1) {
+            if !can_inline_lower(lower, is_vu1, inline_xgkick) {
                 stopped_interp = true;
                 break;
             }
@@ -2951,7 +3064,7 @@ impl VuJit {
                 && !ds_ctrl.t
                 && can_inline_upper(ds_upper)
                 && !is_lower_branch(ds_lower)
-                && can_inline_lower(ds_lower, is_vu1);
+                && can_inline_lower(ds_lower, is_vu1, inline_xgkick);
             ds_ok && static_branch_target(br_lower, br_pc, mask) == Some(start_tpc)
         } else {
             false
@@ -3002,7 +3115,7 @@ impl VuJit {
                 && !ds_ctrl.t
                 && can_inline_upper(ds_upper)
                 && !is_lower_branch(ds_lower)
-                && can_inline_lower(ds_lower, is_vu1)
+                && can_inline_lower(ds_lower, is_vu1, inline_xgkick)
         } else {
             false
         };
@@ -3032,8 +3145,10 @@ impl VuJit {
             place_mac_flags(&pairs[..effective_count], ebit_at, &mut mac_modes);
         }
 
-        let alloc = select_block_alloc(&pairs[..effective_count], is_self_loop, step_checked);
-        let mut vfc = VuVfCache::new(&alloc);
+        let wide_xmm = fast_math && self.asm.avx2;
+        let alloc =
+            select_block_alloc(&pairs[..effective_count], is_self_loop, step_checked, wide_xmm);
+        let mut vfc = VuVfCache::new(&alloc, wide_xmm);
         let mut dirty_vf: u32 = if is_self_loop { alloc.vf_written_mask } else { 0 };
         let mut dirty_vi: u16 = if is_self_loop { alloc.vi_written_mask } else { 0 };
         let lbl_near_limit = self.asm.new_label();
@@ -3079,6 +3194,7 @@ impl VuJit {
                 None,
                 self.data_qw_mask,
                 is_vu1,
+                fast_math,
                 mac_modes[idx],
                 commit_status,
                 &alloc,
@@ -3161,6 +3277,7 @@ impl VuJit {
                 None,
                 self.data_qw_mask,
                 is_vu1,
+                fast_math,
                 mac_modes[e_idx],
                 commit_status,
                 &alloc,
@@ -3186,6 +3303,7 @@ impl VuJit {
                 None,
                 self.data_qw_mask,
                 is_vu1,
+                fast_math,
                 mac_modes[ds_idx],
                 commit_status,
                 &alloc,
@@ -3216,6 +3334,7 @@ impl VuJit {
                 x_upper,
                 x_idx as i32,
                 None,
+                fast_math,
                 mac_modes[x_idx],
                 &alloc,
                 &mut dirty_vf,
@@ -3252,6 +3371,7 @@ impl VuJit {
                 br_upper,
                 br_idx as i32,
                 None,
+                fast_math,
                 mac_modes[br_idx],
                 &alloc,
                 &mut dirty_vf,
@@ -3269,7 +3389,7 @@ impl VuJit {
                 && !ds_ctrl.t
                 && can_inline_upper(ds_upper)
                 && !is_lower_branch(ds_lower)
-                && can_inline_lower(ds_lower, is_vu1);
+                && can_inline_lower(ds_lower, is_vu1, inline_xgkick);
 
             if ds_inlineable {
                 let fallthrough_tpc = ds_pc.wrapping_add(8) & mask;
@@ -3301,6 +3421,7 @@ impl VuJit {
                     Some(fallthrough_tpc),
                     self.data_qw_mask,
                     is_vu1,
+                    fast_math,
                     mac_modes[ds_idx],
                     commit_status,
                     &alloc,
@@ -3974,7 +4095,7 @@ const fn is_lower_branch(op: LowerOp) -> bool {
 }
 
 #[inline]
-const fn can_inline_lower(op: LowerOp, is_vu1: bool) -> bool {
+const fn can_inline_lower(op: LowerOp, is_vu1: bool, inline_xgkick: bool) -> bool {
     match op {
         LowerOp::Nop
         | LowerOp::Loi(_)
@@ -4014,6 +4135,7 @@ const fn can_inline_lower(op: LowerOp, is_vu1: bool) -> bool {
         | LowerOp::Xitop { .. }
         | LowerOp::Xtop { .. } => true,
         LowerOp::Mfp { .. } | LowerOp::WaitP | LowerOp::Efu { .. } => is_vu1,
+        LowerOp::XgKick { .. } => inline_xgkick,
         _ => false,
     }
 }
@@ -4327,12 +4449,12 @@ fn emit_schedule_mac(a: &mut Asm, val: Xmm, dest: u8, cycle_idx: i32, mode: MacT
     a.mov_mr32(Reg::Rbp, OFF_MAC_P_VAL, Reg::Rcx);
 }
 
-/// Block-level allocation of up to 4 VF registers (`Xmm12..Xmm15`) and up to 4 VI
-/// registers (`R9, R10, R11`, plus `R8` when `!step_checked` on non-Windows) for one
-/// compiled VU basic block (or across all iterations of a self-loop).
+/// Block-level allocation of up to 7 VF registers (`Xmm12..Xmm15`, plus `Xmm9`,
+/// `Xmm10`, `Xmm7` in fast-math AVX2 mode) and up to 4 VI registers (`R9, R10, R11`,
+/// plus `R8` when `!step_checked` on non-Windows) for one compiled VU basic block.
 struct VuBlockAlloc {
     /// `(vf_reg, xmm, written, live_in)`
-    vf_entries: [(u8, Xmm, bool, bool); 4],
+    vf_entries: [(u8, Xmm, bool, bool); 7],
     vf_len: usize,
     vf_written_mask: u32,
     /// `(vi_reg, host_reg, written, live_in)`
@@ -4344,7 +4466,7 @@ struct VuBlockAlloc {
 impl VuBlockAlloc {
     const fn empty() -> Self {
         Self {
-            vf_entries: [(0, Xmm::Xmm12, false, false); 4],
+            vf_entries: [(0, Xmm::Xmm12, false, false); 7],
             vf_len: 0,
             vf_written_mask: 0,
             vi_entries: [(0, Reg::R9, false, false); 4],
@@ -4389,7 +4511,7 @@ impl VuBlockAlloc {
 /// Snapshot of currently dirty dynamic [`VuVfCache`] entries at a cold exit point.
 #[derive(Clone, Copy)]
 struct VfSnap {
-    entries: [(u8, Xmm); 6],
+    entries: [(u8, Xmm); 9],
     len: usize,
 }
 
@@ -4398,7 +4520,7 @@ type FdivNearLimitExitEntry = (Label, u16, usize, Option<u16>, bool, u32, u16, V
 
 impl VfSnap {
     const fn empty() -> Self {
-        Self { entries: [(0, Xmm::Xmm6); 6], len: 0 }
+        Self { entries: [(0, Xmm::Xmm6); 9], len: 0 }
     }
 }
 
@@ -4419,13 +4541,15 @@ const fn static_branch_target(br: LowerOp, br_pc: u16, code_mask: u16) -> Option
     Some(pc_after.wrapping_add(offset.wrapping_mul(8) as u16) & code_mask)
 }
 
-/// Selects up to 4 VF registers (`Xmm12..Xmm15`) and up to 4 VI registers (`R9..R11`,
-/// plus `R8` when `!step_checked` on non-Windows) to keep live in host registers across
-/// one compiled VU basic block (and across all iterations of a self-loop).
+/// Selects up to 7 VF registers (`Xmm12..Xmm15`, plus `Xmm9`, `Xmm10`, `Xmm7`
+/// when `wide_xmm`) and up to 4 VI registers (`R9..R11`, plus `R8` when
+/// `!step_checked` on non-Windows) to keep live in host registers across one
+/// compiled VU basic block (and across all iterations of a self-loop).
 fn select_block_alloc(
     pairs: &[(u16, UpperCtrl, UpperOp, LowerOp)],
     is_self_loop: bool,
     step_checked: bool,
+    wide_xmm: bool,
 ) -> VuBlockAlloc {
     // Blocks invoking `jit_efu_helper` clobber caller-saved XMMs and GPRs.
     if pairs.iter().any(|p| matches!(p.3, LowerOp::Efu { .. })) {
@@ -4670,9 +4794,13 @@ fn select_block_alloc(
     let min_uses = if is_self_loop { 1u16 } else { 2u16 };
     let mut out = VuBlockAlloc::empty();
 
-    let vf_xmms = [Xmm::Xmm12, Xmm::Xmm13, Xmm::Xmm14, Xmm::Xmm15];
+    let vf_xmms: &[Xmm] = if wide_xmm {
+        &[Xmm::Xmm12, Xmm::Xmm13, Xmm::Xmm14, Xmm::Xmm15, Xmm::Xmm9, Xmm::Xmm10, Xmm::Xmm7]
+    } else {
+        &[Xmm::Xmm12, Xmm::Xmm13, Xmm::Xmm14, Xmm::Xmm15]
+    };
     let mut vf_picked = [false; 32];
-    for xmm in vf_xmms {
+    for &xmm in vf_xmms {
         let mut best_reg = 0usize;
         let mut best_cnt = 0u16;
         for r in 1..32usize {
@@ -4748,20 +4876,35 @@ fn emit_flush_alloc(
 }
 
 /// Write-back dynamic cache of non-pinned VF registers in spare SSE registers
-/// (`Xmm6`, `Xmm7`, plus any unpinned `Xmm12..Xmm15`). Dirty slots are written back to
-/// `vf[]` lazily on eviction or block exit.
+/// (`Xmm6`, `Xmm7`, plus unpinned `Xmm12..Xmm15`, and `Xmm5`, `Xmm9`, `Xmm10`
+/// in fast-math AVX2 mode). Dirty slots are written back to `vf[]` lazily on
+/// eviction or block exit.
 struct VuVfCache {
     /// `(xmm, vf_reg, last_used, dirty)`
-    slots: [(Xmm, Option<u8>, u32, bool); 6],
+    slots: [(Xmm, Option<u8>, u32, bool); 9],
     len: usize,
     now: u32,
 }
 
 impl VuVfCache {
-    fn new(alloc: &VuBlockAlloc) -> Self {
-        let all = [Xmm::Xmm6, Xmm::Xmm7, Xmm::Xmm12, Xmm::Xmm13, Xmm::Xmm14, Xmm::Xmm15];
-        let mut cache = Self { slots: [(Xmm::Xmm6, None, 0, false); 6], len: 0, now: 0 };
-        for xmm in all {
+    fn new(alloc: &VuBlockAlloc, wide_xmm: bool) -> Self {
+        let all: &[Xmm] = if wide_xmm {
+            &[
+                Xmm::Xmm5,
+                Xmm::Xmm6,
+                Xmm::Xmm7,
+                Xmm::Xmm9,
+                Xmm::Xmm10,
+                Xmm::Xmm12,
+                Xmm::Xmm13,
+                Xmm::Xmm14,
+                Xmm::Xmm15,
+            ]
+        } else {
+            &[Xmm::Xmm6, Xmm::Xmm7, Xmm::Xmm12, Xmm::Xmm13, Xmm::Xmm14, Xmm::Xmm15]
+        };
+        let mut cache = Self { slots: [(Xmm::Xmm6, None, 0, false); 9], len: 0, now: 0 };
+        for &xmm in all {
             if alloc.vf_entries().iter().all(|e| e.1 != xmm) {
                 cache.slots[cache.len].0 = xmm;
                 cache.len += 1;
@@ -5105,6 +5248,7 @@ fn emit_pair(
     delay_fallthrough: Option<u16>,
     data_qw_mask: u32,
     is_vu1: bool,
+    fast_math: bool,
     mac_mode: MacTrackMode,
     commit_status: bool,
     alloc: &VuBlockAlloc,
@@ -5158,7 +5302,7 @@ fn emit_pair(
         let old = emit_read_vf(a, u_fd, alloc, vfc);
         a.movups_mx(Reg::Rbp, OFF_SNAP_VF, old);
     }
-    emit_upper(a, upper, cycle_idx, saved_vf, mac_mode, alloc, dirty_vf, vfc, colds);
+    emit_upper(a, upper, cycle_idx, saved_vf, fast_math, mac_mode, alloc, dirty_vf, vfc, colds);
     emit_lower(
         a,
         lower,
@@ -5167,6 +5311,7 @@ fn emit_pair(
         saved_vf,
         data_qw_mask,
         is_vu1,
+        fast_math,
         step_checked,
         commit_status,
         alloc,
@@ -5368,9 +5513,10 @@ fn emit_scaled_mul(a: &mut Asm) {
 
 /// Adds `Xmm0` and `Xmm1` as `ps2_vu::float::ps2_add` does, into `Xmm0`, with the overflow
 /// bits of the MAC flags in `Rdi`. Where an exponent is 254 or 255, both operands are taken
-/// 4 times smaller. What gets too small for that is dropped by the aligner. Clobbers `Xmm2`
-/// to `Xmm5` and `float_x`.
+/// 4 times smaller. What gets too small for that is dropped by the aligner. Preserves `Xmm5`
+/// and does not rely on `Xmm10`; clobbers `Xmm2` to `Xmm4` and `float_x`/`float_saved[0]`.
 fn emit_scaled_add(a: &mut Asm) {
+    a.movups_mx(Reg::Rbp, OFF_FLOAT_SAVED, Xmm::Xmm5);
     a.v_xxx(V::And, Xmm::Xmm3, Xmm::Xmm0, Xmm::Xmm8);
     a.v_xxx(V::And, Xmm::Xmm4, Xmm::Xmm1, Xmm::Xmm8);
     a.v_xxx(V::MaxI, Xmm::Xmm5, Xmm::Xmm3, Xmm::Xmm4);
@@ -5383,7 +5529,7 @@ fn emit_scaled_add(a: &mut Asm) {
         a.v_xxm(V::MaxI, u, u, Reg::Rbp, OFF_LANE_MASKS);
     }
     a.v_xxx(V::SubI, Xmm::Xmm5, Xmm::Xmm5, Xmm::Xmm2);
-    a.v_xxx(V::And, Xmm::Xmm5, Xmm::Xmm5, Xmm::Xmm10);
+    a.v_xxm(V::And, Xmm::Xmm5, Xmm::Xmm5, Reg::Rbp, OFF_EXP_MASK);
     a.v_xxm(V::SubI, Xmm::Xmm5, Xmm::Xmm5, Reg::Rbp, OFF_EXP_LSB_MASK);
     emit_align_avx(a, Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2);
     a.v_xxx(V::Add, Xmm::Xmm0, Xmm::Xmm3, Xmm::Xmm4);
@@ -5391,6 +5537,7 @@ fn emit_scaled_add(a: &mut Asm) {
     a.v_xxm(V::CmpGtI, Xmm::Xmm3, Xmm::Xmm2, Reg::Rbp, OFF_LANE_MASKS);
     a.v_xxm(V::And, Xmm::Xmm3, Xmm::Xmm3, Reg::Rbp, OFF_FLOAT_X);
     a.v_xxx(V::AddI, Xmm::Xmm2, Xmm::Xmm2, Xmm::Xmm3);
+    a.movups_xm(Xmm::Xmm5, Reg::Rbp, OFF_FLOAT_SAVED);
     emit_scaled_end(a);
 }
 
@@ -5488,13 +5635,15 @@ fn emit_cold_floats(a: &mut Asm, colds: Vec<ColdFloat>) {
 }
 
 /// Puts the routines that compiled code calls through the context in the code cache, and returns
-/// [`emit_float_thunk`]'s, [`emit_scaled_mul`]'s and [`emit_scaled_add`]'s addresses.
+/// [`emit_float_thunk`]'s, [`emit_xgkick_thunk`]'s, [`emit_scaled_mul`]'s and [`emit_scaled_add`]'s addresses.
 fn push_float_routines(
     code: &mut CodeMemory,
     asm: &mut Asm,
-) -> Result<[*const u8; 3], &'static str> {
-    let mut at = [core::ptr::null(); 3];
-    for (at, emit) in at.iter_mut().zip([emit_float_thunk, emit_scaled_mul, emit_scaled_add]) {
+) -> Result<[*const u8; 4], &'static str> {
+    let mut at = [core::ptr::null(); 4];
+    for (at, emit) in
+        at.iter_mut().zip([emit_float_thunk, emit_xgkick_thunk, emit_scaled_mul, emit_scaled_add])
+    {
         asm.clear();
         emit(asm);
         code.align(16);
@@ -5503,25 +5652,36 @@ fn push_float_routines(
     Ok(at)
 }
 
-/// Loads `Xmm9` and `Xmm10`, which compiled code never writes.
+/// Loads `Xmm9` and `Xmm10`, which compiled code never writes in exact mode.
 fn emit_load_exp_constants(a: &mut Asm) {
     a.movups_xm(Xmm::Xmm9, Reg::Rbp, if a.avx2 { OFF_EXP_24 } else { OFF_IEEE_LIMIT });
     a.movups_xm(Xmm::Xmm10, Reg::Rbp, OFF_EXP_MASK);
 }
 
+const THUNK_LIVE_XMMS: [Xmm; 10] = [
+    Xmm::Xmm5,
+    Xmm::Xmm6,
+    Xmm::Xmm7,
+    Xmm::Xmm9,
+    Xmm::Xmm10,
+    Xmm::Xmm11,
+    Xmm::Xmm12,
+    Xmm::Xmm13,
+    Xmm::Xmm14,
+    Xmm::Xmm15,
+];
+const THUNK_LIVE_VI: [Reg; 3] = [Reg::R9, Reg::R10, Reg::R11];
+
 /// Emits the thunk through which compiled blocks call [`jit_float_helper`]: it keeps every
-/// register that is live inside a block.
+/// register that is live inside a block (including `Xmm5`/`Xmm9`/`Xmm10`).
 fn emit_float_thunk(a: &mut Asm) {
-    const LIVE: [Xmm; 7] =
-        [Xmm::Xmm6, Xmm::Xmm7, Xmm::Xmm11, Xmm::Xmm12, Xmm::Xmm13, Xmm::Xmm14, Xmm::Xmm15];
-    const LIVE_VI: [Reg; 3] = [Reg::R9, Reg::R10, Reg::R11];
     // The return address, and Win64's 32 bytes of shadow space.
     a.sub_ri64(Reg::Rsp, 40);
     a.mov_mr64(Reg::Rbp, OFF_SAVED_R8, Reg::R8);
-    for (i, &r) in LIVE_VI.iter().enumerate() {
+    for (i, &r) in THUNK_LIVE_VI.iter().enumerate() {
         a.mov_mr64(Reg::Rbp, OFF_SAVED_VI_REGS + i as i32 * 8, r);
     }
-    for (i, &xmm) in LIVE.iter().enumerate() {
+    for (i, &xmm) in THUNK_LIVE_XMMS.iter().enumerate() {
         a.movups_mx(Reg::Rbp, OFF_FLOAT_SAVED + i as i32 * 16, xmm);
     }
     a.movups_mx(Reg::Rbp, OFF_FLOAT_ACC, Xmm::Xmm11);
@@ -5529,12 +5689,38 @@ fn emit_float_thunk(a: &mut Asm) {
     a.ldmxcsr(Reg::Rbp, OFF_RUST_MXCSR);
     a.call_mem(Reg::Rbp, OFF_FLOAT_HELPER);
     a.ldmxcsr(Reg::Rbp, OFF_VU_MXCSR);
-    for (i, &xmm) in LIVE.iter().enumerate() {
+    for (i, &xmm) in THUNK_LIVE_XMMS.iter().enumerate() {
         a.movups_xm(xmm, Reg::Rbp, OFF_FLOAT_SAVED + i as i32 * 16);
     }
     a.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_ABS_MASK);
-    emit_load_exp_constants(a);
-    for (i, &r) in LIVE_VI.iter().enumerate() {
+    for (i, &r) in THUNK_LIVE_VI.iter().enumerate() {
+        a.mov_rm64(r, Reg::Rbp, OFF_SAVED_VI_REGS + i as i32 * 8);
+    }
+    a.mov_rm64(Reg::R8, Reg::Rbp, OFF_SAVED_R8);
+    a.add_ri64(Reg::Rsp, 40);
+    a.ret();
+}
+
+/// Emits the thunk through which compiled VU1 blocks call [`jit_xgkick_helper`]
+/// (`ABI_ARG1` = aligned byte address) without flushing or exiting the block.
+fn emit_xgkick_thunk(a: &mut Asm) {
+    a.sub_ri64(Reg::Rsp, 40);
+    a.mov_mr64(Reg::Rbp, OFF_SAVED_R8, Reg::R8);
+    for (i, &r) in THUNK_LIVE_VI.iter().enumerate() {
+        a.mov_mr64(Reg::Rbp, OFF_SAVED_VI_REGS + i as i32 * 8, r);
+    }
+    for (i, &xmm) in THUNK_LIVE_XMMS.iter().enumerate() {
+        a.movups_mx(Reg::Rbp, OFF_FLOAT_SAVED + i as i32 * 16, xmm);
+    }
+    a.mov_rr64(ABI_ARG0, Reg::Rbp);
+    a.ldmxcsr(Reg::Rbp, OFF_RUST_MXCSR);
+    a.call_mem(Reg::Rbp, OFF_XGKICK_HELPER);
+    a.ldmxcsr(Reg::Rbp, OFF_VU_MXCSR);
+    for (i, &xmm) in THUNK_LIVE_XMMS.iter().enumerate() {
+        a.movups_xm(xmm, Reg::Rbp, OFF_FLOAT_SAVED + i as i32 * 16);
+    }
+    a.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_ABS_MASK);
+    for (i, &r) in THUNK_LIVE_VI.iter().enumerate() {
         a.mov_rm64(r, Reg::Rbp, OFF_SAVED_VI_REGS + i as i32 * 8);
     }
     a.mov_rm64(Reg::R8, Reg::Rbp, OFF_SAVED_R8);
@@ -5621,23 +5807,23 @@ fn emit_ps2_minmax(a: &mut Asm, is_min: bool) {
 }
 
 /// [`emit_ps2_minmax`] for every number, with integer comparisons.
+/// Uses `Xmm8` (`abs_mask`) so `Xmm5` stays preserved for `VuVfCache`.
 fn emit_ps2_minmax_integer(a: &mut Asm, is_min: bool) {
     a.pxor_xx(Xmm::Xmm6, Xmm::Xmm6);
     a.movups_xm(Xmm::Xmm7, Reg::Rbp, OFF_EXP_MASK);
-    a.movups_xm(Xmm::Xmm5, Reg::Rbp, OFF_ABS_MASK);
 
     // Flush denormals (exp == 0 -> signed zero) in Xmm0 and Xmm1.
     a.movaps_xx(Xmm::Xmm2, Xmm::Xmm0);
     a.pand_xx(Xmm::Xmm2, Xmm::Xmm7);
     a.pcmpeqd_xx(Xmm::Xmm2, Xmm::Xmm6);
-    a.pand_xx(Xmm::Xmm2, Xmm::Xmm5);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm8);
     a.pandn_xx(Xmm::Xmm2, Xmm::Xmm0);
     a.movaps_xx(Xmm::Xmm0, Xmm::Xmm2);
 
     a.movaps_xx(Xmm::Xmm2, Xmm::Xmm1);
     a.pand_xx(Xmm::Xmm2, Xmm::Xmm7);
     a.pcmpeqd_xx(Xmm::Xmm2, Xmm::Xmm6);
-    a.pand_xx(Xmm::Xmm2, Xmm::Xmm5);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm8);
     a.pandn_xx(Xmm::Xmm2, Xmm::Xmm1);
     a.movaps_xx(Xmm::Xmm1, Xmm::Xmm2);
 
@@ -5647,14 +5833,14 @@ fn emit_ps2_minmax_integer(a: &mut Asm, is_min: bool) {
     a.movaps_xx(Xmm::Xmm4, Xmm::Xmm0);
     a.psrad_xi(Xmm::Xmm4, 31);
     a.movaps_xx(Xmm::Xmm2, Xmm::Xmm0);
-    a.pand_xx(Xmm::Xmm2, Xmm::Xmm5);
+    a.pand_xx(Xmm::Xmm2, Xmm::Xmm8);
     a.pxor_xx(Xmm::Xmm2, Xmm::Xmm4);
     a.psubd_xx(Xmm::Xmm2, Xmm::Xmm4);
 
     a.movaps_xx(Xmm::Xmm4, Xmm::Xmm1);
     a.psrad_xi(Xmm::Xmm4, 31);
     a.movaps_xx(Xmm::Xmm3, Xmm::Xmm1);
-    a.pand_xx(Xmm::Xmm3, Xmm::Xmm5);
+    a.pand_xx(Xmm::Xmm3, Xmm::Xmm8);
     a.pxor_xx(Xmm::Xmm3, Xmm::Xmm4);
     a.psubd_xx(Xmm::Xmm3, Xmm::Xmm4);
 
@@ -5678,6 +5864,7 @@ fn emit_upper(
     op: UpperOp,
     cycle_idx: i32,
     _saved_vf: Option<u8>,
+    fast_math: bool,
     mac_mode: MacTrackMode,
     alloc: &VuBlockAlloc,
     dirty_vf: &mut u32,
@@ -5827,6 +6014,40 @@ fn emit_upper(
             Some(0) => None,
             Some(r) => alloc.get_vf(r).or_else(|| vfc.take_avoiding(a, r, (Some(x), Some(y)))),
         };
+        if fast_math {
+            // Keep `x`, `y`, and (for `Madd`/`Msub`) `Xmm11` intact for the rare
+            // cold path when an operand/result hits exp == 255 / Inf / NaN.
+            let result = whole
+                .filter(|&to| {
+                    to != x
+                        && to != y
+                        && (!matches!(op, FloatOp::Madd | FloatOp::Msub) || to != Xmm::Xmm11)
+                })
+                .unwrap_or(Xmm::Xmm4);
+            match op {
+                FloatOp::Add => a.v_xxx(V::Add, result, x, y),
+                FloatOp::Sub => a.v_xxx(V::Sub, result, x, y),
+                FloatOp::Mul => a.v_xxx(V::Mul, result, x, y),
+                FloatOp::Madd => {
+                    a.v_xxx(V::Mul, Xmm::Xmm2, x, y);
+                    a.v_xxx(V::Add, result, Xmm::Xmm11, Xmm::Xmm2);
+                }
+                FloatOp::Msub => {
+                    a.v_xxx(V::Mul, Xmm::Xmm2, x, y);
+                    a.v_xxx(V::Sub, result, Xmm::Xmm11, Xmm::Xmm2);
+                }
+                _ => unreachable!(),
+            }
+            emit_ieee_guard_avx(a, result, dest, entry);
+            a.bind(back);
+            let regs = FloatRegs::Avx(dest, x, y, result);
+            colds.borrow_mut().push(ColdFloat { entry, back, op, regs });
+            write_vf_or_acc(a, dest, fd, result, vfc);
+            if track {
+                emit_schedule_mac(a, whole.unwrap_or(result), dest.0, cycle_idx, mac_mode);
+            }
+            return;
+        }
         let result;
         if op == FloatOp::Mul || zero {
             let plain = match op {
@@ -6319,6 +6540,7 @@ fn emit_lower(
     saved_vf: Option<u8>,
     data_qw_mask: u32,
     is_vu1: bool,
+    fast_math: bool,
     step_checked: bool,
     commit_status: bool,
     alloc: &VuBlockAlloc,
@@ -6365,33 +6587,42 @@ fn emit_lower(
             a.jmp(lbl_div_done);
 
             a.bind(lbl_num_nz);
-            let (lbl_cold, lbl_back) = (a.new_label(), a.new_label());
-            // Exponent 255 is no IEEE number.
-            for reg in [Reg::Rax, Reg::Rdx] {
-                a.mov_rr32(Reg::Rsi, reg);
+            if fast_math && a.avx2 {
+                a.movd_xr32(Xmm::Xmm0, Reg::Rax);
+                a.movd_xr32(Xmm::Xmm1, Reg::Rdx);
+                a.divss_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.v_xxm(V::Min, Xmm::Xmm0, Xmm::Xmm0, Reg::Rbp, OFF_IEEE_MAX);
+                a.v_xxm(V::Max, Xmm::Xmm0, Xmm::Xmm0, Reg::Rbp, OFF_IEEE_MIN);
+                a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+            } else {
+                let (lbl_cold, lbl_back) = (a.new_label(), a.new_label());
+                // Exponent 255 is no IEEE number.
+                for reg in [Reg::Rax, Reg::Rdx] {
+                    a.mov_rr32(Reg::Rsi, reg);
+                    a.and_ri32(Reg::Rsi, 0x7FFF_FFFF);
+                    a.cmp_ri32(Reg::Rsi, 0x7F80_0000);
+                    a.jcc(Cc::Ge, lbl_cold);
+                }
+                // Nor is a quotient of 2^128 or more: leave at 2^126 by the exponents.
+                a.mov_rr32(Reg::Rsi, Reg::Rax);
                 a.and_ri32(Reg::Rsi, 0x7FFF_FFFF);
-                a.cmp_ri32(Reg::Rsi, 0x7F80_0000);
+                a.mov_rr32(Reg::Rdi, Reg::Rdx);
+                a.and_ri32(Reg::Rdi, 0x7FFF_FFFF);
+                a.sub_rr32(Reg::Rsi, Reg::Rdi);
+                a.cmp_ri32(Reg::Rsi, 0x3F00_0000);
                 a.jcc(Cc::Ge, lbl_cold);
+                colds.push(ColdFloat {
+                    entry: lbl_cold,
+                    back: lbl_back,
+                    op: FloatOp::Div,
+                    regs: FloatRegs::Fdiv,
+                });
+                a.movd_xr32(Xmm::Xmm0, Reg::Rax);
+                a.movd_xr32(Xmm::Xmm1, Reg::Rdx);
+                a.divss_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+                a.bind(lbl_back);
             }
-            // Nor is a quotient of 2^128 or more: leave at 2^126 by the exponents.
-            a.mov_rr32(Reg::Rsi, Reg::Rax);
-            a.and_ri32(Reg::Rsi, 0x7FFF_FFFF);
-            a.mov_rr32(Reg::Rdi, Reg::Rdx);
-            a.and_ri32(Reg::Rdi, 0x7FFF_FFFF);
-            a.sub_rr32(Reg::Rsi, Reg::Rdi);
-            a.cmp_ri32(Reg::Rsi, 0x3F00_0000);
-            a.jcc(Cc::Ge, lbl_cold);
-            colds.push(ColdFloat {
-                entry: lbl_cold,
-                back: lbl_back,
-                op: FloatOp::Div,
-                regs: FloatRegs::Fdiv,
-            });
-            a.movd_xr32(Xmm::Xmm0, Reg::Rax);
-            a.movd_xr32(Xmm::Xmm1, Reg::Rdx);
-            a.divss_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movd_r32x(Reg::Rax, Xmm::Xmm0);
-            a.bind(lbl_back);
             a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rax);
 
             a.bind(lbl_div_done);
@@ -6412,19 +6643,26 @@ fn emit_lower(
 
             a.bind(lbl_nz);
             a.or_mr32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, Reg::Rsi);
-            let (lbl_cold, lbl_back) = (a.new_label(), a.new_label());
-            a.cmp_ri32(Reg::Rdx, 0x7F80_0000);
-            a.jcc(Cc::Ge, lbl_cold);
-            colds.push(ColdFloat {
-                entry: lbl_cold,
-                back: lbl_back,
-                op: FloatOp::Sqrt,
-                regs: FloatRegs::Fdiv,
-            });
-            a.movd_xr32(Xmm::Xmm0, Reg::Rdx);
-            a.sqrtss_xx(Xmm::Xmm0, Xmm::Xmm0);
-            a.movd_r32x(Reg::Rax, Xmm::Xmm0);
-            a.bind(lbl_back);
+            if fast_math && a.avx2 {
+                a.movd_xr32(Xmm::Xmm0, Reg::Rdx);
+                a.sqrtss_xx(Xmm::Xmm0, Xmm::Xmm0);
+                a.v_xxm(V::Min, Xmm::Xmm0, Xmm::Xmm0, Reg::Rbp, OFF_IEEE_MAX);
+                a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+            } else {
+                let (lbl_cold, lbl_back) = (a.new_label(), a.new_label());
+                a.cmp_ri32(Reg::Rdx, 0x7F80_0000);
+                a.jcc(Cc::Ge, lbl_cold);
+                colds.push(ColdFloat {
+                    entry: lbl_cold,
+                    back: lbl_back,
+                    op: FloatOp::Sqrt,
+                    regs: FloatRegs::Fdiv,
+                });
+                a.movd_xr32(Xmm::Xmm0, Reg::Rdx);
+                a.sqrtss_xx(Xmm::Xmm0, Xmm::Xmm0);
+                a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+                a.bind(lbl_back);
+            }
             a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rax);
 
             a.bind(lbl_done);
@@ -6459,22 +6697,34 @@ fn emit_lower(
             a.jmp(lbl_done);
 
             a.bind(lbl_num_nz);
-            // The root is not rounded to a PS2 float before the division, so this is one for
-            // the helper.
-            let (lbl_cold, lbl_back) = (a.new_label(), a.new_label());
-            a.jmp(lbl_cold);
-            colds.push(ColdFloat {
-                entry: lbl_cold,
-                back: lbl_back,
-                op: FloatOp::Rsqrt,
-                regs: FloatRegs::Fdiv,
-            });
-            a.movd_xr32(Xmm::Xmm0, Reg::Rax);
-            a.movd_xr32(Xmm::Xmm1, Reg::Rdx);
-            a.sqrtss_xx(Xmm::Xmm1, Xmm::Xmm1);
-            a.divss_xx(Xmm::Xmm0, Xmm::Xmm1);
-            a.movd_r32x(Reg::Rax, Xmm::Xmm0);
-            a.bind(lbl_back);
+            if fast_math {
+                a.movd_xr32(Xmm::Xmm0, Reg::Rax);
+                a.movd_xr32(Xmm::Xmm1, Reg::Rdx);
+                a.sqrtss_xx(Xmm::Xmm1, Xmm::Xmm1);
+                a.divss_xx(Xmm::Xmm0, Xmm::Xmm1);
+                if a.avx2 {
+                    a.v_xxm(V::Min, Xmm::Xmm0, Xmm::Xmm0, Reg::Rbp, OFF_IEEE_MAX);
+                    a.v_xxm(V::Max, Xmm::Xmm0, Xmm::Xmm0, Reg::Rbp, OFF_IEEE_MIN);
+                }
+                a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+            } else {
+                // The root is not rounded to a PS2 float before the division, so this is one for
+                // the helper.
+                let (lbl_cold, lbl_back) = (a.new_label(), a.new_label());
+                a.jmp(lbl_cold);
+                colds.push(ColdFloat {
+                    entry: lbl_cold,
+                    back: lbl_back,
+                    op: FloatOp::Rsqrt,
+                    regs: FloatRegs::Fdiv,
+                });
+                a.movd_xr32(Xmm::Xmm0, Reg::Rax);
+                a.movd_xr32(Xmm::Xmm1, Reg::Rdx);
+                a.sqrtss_xx(Xmm::Xmm1, Xmm::Xmm1);
+                a.divss_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+                a.bind(lbl_back);
+            }
             a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rax);
 
             a.bind(lbl_done);
@@ -6831,6 +7081,17 @@ fn emit_lower(
             }
             a.lea_mem(Reg::Rcx, Reg::R13, cycle_idx + i32::from(op.latency()));
             a.mov_mr64(Reg::Rbp, OFF_EFU_READY_AT, Reg::Rcx);
+        }
+        LowerOp::XgKick { is } => {
+            let r = is & 0x0F;
+            if r == 0 {
+                a.xor_rr32(ABI_ARG1, ABI_ARG1);
+            } else {
+                emit_read_vi_into(a, ABI_ARG1, r, alloc);
+                a.and_ri32(ABI_ARG1, 0x03FF);
+                a.shl_ri32(ABI_ARG1, 4);
+            }
+            a.call_mem(Reg::Rbp, OFF_XGKICK_THUNK);
         }
         _ => unreachable!("non-inlineable lower op"),
     }
@@ -9043,5 +9304,139 @@ mod tests {
         assert_eq!(vu_jit.vf, vu_ref.vf);
         assert_eq!(vu_jit.mac_flags, vu_ref.mac_flags);
         assert_eq!(vu_jit.status_flags, vu_ref.status_flags);
+    }
+
+    #[test]
+    fn vu1_fast_math_wide_xmm_ieee_guard_and_inline_xgkick() {
+        let mut vu_i = Vu::new(Unit::Vu1);
+        // Seed 8 live VF registers (exercises 7 pinned + dynamic cache in wide_xmm)
+        // plus PS2 finite 0x7FFF_FFFF * 0.0 = 0.0 IEEE-guard fallback.
+        for (r, slot) in vu_i.vf.iter_mut().enumerate().take(9).skip(1) {
+            let v = r as f32;
+            *slot = [f(v), f(-v * 0.5), f(v * 2.0), f(1.0)];
+        }
+        vu_i.vf[9] = [0x7FFF_FFFF, f(2.0), f(4.0), f(9.0)];
+        vu_i.vf[10] = [f(0.0), f(3.0), f(0.5), f(1.0)];
+        // Stage a 2-qword GIF packet at VU1 data qword 16 (EOP=1, NLOOP=1, NREGS=1, PACKED)
+        // and another 2-qword packet at qword 20 for delay-slot XGKICK.
+        vu_i.write_data_qword(16, [0x0000_8001, 0x1000_0000, 0x0000_000E, 0]);
+        vu_i.write_data_qword(17, [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00]);
+        vu_i.write_data_qword(20, [0x0000_8001, 0x1000_0000, 0x0000_000E, 0]);
+        vu_i.write_data_qword(21, [0xDEAD_BEEF, 0xCAFE_BABE, 0x0123_4567, 0x89AB_CDEF]);
+
+        let u_nop = enc_u_nop(UpperCtrl::default());
+        let u_nop_e = enc_u_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
+        let s1_u = |dest: FieldMask, ft: u8, fs: u8, fd: u8, funct: u32| -> u32 {
+            (u32::from(dest.0) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (u32::from(fd) << 6)
+                | funct
+        };
+        let s2_u = |dest: FieldMask, ft: u8, fs: u8, op_hi: u32, op_lo: u32| -> u32 {
+            (u32::from(dest.0) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (op_hi << 6)
+                | 0x3C
+                | op_lo
+        };
+        let l_nop = 0x8000_033Cu32;
+        let l_iaddiu = |it: u8, is: u8, imm: u16| -> u32 {
+            (0x08u32 << 25)
+                | (((u32::from(imm) >> 11) & 0xF) << 21)
+                | (u32::from(it) << 16)
+                | (u32::from(is) << 11)
+                | (u32::from(imm) & 0x7FF)
+        };
+        let l_iaddi = |it: u8, is: u8, imm5: i8| -> u32 {
+            (0x40u32 << 25)
+                | (u32::from(it) << 16)
+                | (u32::from(is) << 11)
+                | ((u32::from(imm5 as u8) & 0x1F) << 6)
+                | 0x32
+        };
+        // XGKICK is: bits 31..25 = 0x40, Special2 0x6C (hi=0x1B, lo=0)
+        let l_xgkick =
+            |is: u8| -> u32 { (0x40u32 << 25) | (u32::from(is) << 11) | (0x1Bu32 << 6) | 0x3C };
+        // RSQRT Q, fs.fsf, ft.ftf: Special2 0x3A (hi=0x0E, lo=2)
+        let l_rsqrt = |fs: u8, fsf: Bc, ft: u8, ftf: Bc| -> u32 {
+            (0x40u32 << 25)
+                | ((ftf.index() as u32) << 23)
+                | ((fsf.index() as u32) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (0x0Eu32 << 6)
+                | 0x3E
+        };
+        let l_waitq = (0x40u32 << 25) | (0x0Eu32 << 6) | 0x3F;
+        let l_ibne = |is: u8, it: u8, off: i16| -> u32 {
+            (0x29u32 << 25)
+                | (u32::from(it) << 16)
+                | (u32::from(is) << 11)
+                | (u32::from(off as u16) & 0x7FF)
+        };
+        let u_add = |fd, fs, ft| s1_u(FieldMask::XYZW, ft, fs, fd, 0x28);
+        let u_sub = |fd, fs, ft| s1_u(FieldMask::XYZW, ft, fs, fd, 0x2C);
+        let u_mul = |fd, fs, ft| s1_u(FieldMask::XYZW, ft, fs, fd, 0x2A);
+        let u_mula = |fs, ft| s2_u(FieldMask::XYZW, ft, fs, 0x0A, 2);
+        let u_madd = |fd, fs, ft| s1_u(FieldMask::XYZW, ft, fs, fd, 0x29);
+        let u_mulq = |fd, fs| s1_u(FieldMask::XYZW, 0, fs, fd, 0x1C);
+
+        let prog: &[(u32, u32)] = &[
+            (u_nop, l_iaddiu(1, 0, 16)),          // 0: vi01 = 16
+            (u_nop, l_iaddiu(2, 0, 20)),          // 1: vi02 = 20
+            (u_nop, l_iaddiu(3, 0, 2)),           // 2: vi03 = 2
+            (u_mul(11, 9, 10), l_xgkick(1)),      // 3: 0x7FFF_FFFF*0.0=0.0 + inline body XGKICK
+            (u_nop, l_rsqrt(0, Bc::W, 9, Bc::W)), // 4: Q = 1.0 / sqrt(9.0) = 1/3
+            (u_nop, l_waitq),                     // 5: WAITQ
+            // loop (idx 6): touch vf01..vf08 across 2 iterations + delay-slot XGKICK
+            (u_add(1, 1, 2), l_nop),              // 6
+            (u_sub(3, 3, 4), l_nop),              // 7
+            (u_mula(5, 6), l_nop),                // 8
+            (u_madd(7, 7, 8), l_iaddi(3, 3, -1)), // 9
+            (u_mulq(12, 7), l_ibne(3, 0, -5)),    // 10: loop back to 6
+            (u_nop, l_xgkick(2)),                 // 11: delay-slot XGKICK (runs 2x)
+            (u_nop_e, l_nop),                     // 12: E-bit
+            (u_nop, l_nop),                       // 13: E delay slot
+        ];
+        for (idx, &(u, l)) in prog.iter().enumerate() {
+            vu_i.write_micro_pair(idx, u, l);
+        }
+        vu_i.start_micro(0);
+
+        let mut vu_j = vu_i.clone();
+        let mut ref_qwords: Vec<[u32; 4]> = Vec::new();
+        while vu_i.running || vu_i.xgkick.active || vu_i.xgkick.out_len > 0 {
+            vu_i.step_one_cycle();
+            while let Some(qw) = vu_i.pop_path1_qword() {
+                ref_qwords.push(qw);
+            }
+        }
+
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        jit.set_fast_math(true);
+        assert!(jit.fast_math());
+        let mut jit_qwords: Vec<[u32; 4]> = Vec::new();
+        jit.catch_up_with_path1_bytes_sink(&mut vu_j, 500, |bytes| {
+            for chunk in bytes.as_chunks::<16>().0 {
+                jit_qwords.push([
+                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                    u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                    u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+                    u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
+                ]);
+            }
+            bytes.len() / 16
+        });
+
+        assert!(!vu_j.running);
+        assert_eq!(jit.stats().interp_cycles, 0, "inline body & delay-slot XGKICK need 0 interp");
+        assert_eq!(jit_qwords, ref_qwords, "inline XGKICK packets must match interpreter");
+        assert_eq!(vu_j.vf[11][0], 0, "0.0 * 0x7FFF_FFFF must guard-fallback to 0.0, not +FLT_MAX");
+        assert_eq!(vu_j.vf[1], vu_i.vf[1]);
+        assert_eq!(vu_j.vf[3], vu_i.vf[3]);
+        assert_eq!(vu_j.vf[7], vu_i.vf[7]);
+        assert!((f32::from_bits(vu_j.q) - (1.0 / 3.0)).abs() < 1e-6);
     }
 }

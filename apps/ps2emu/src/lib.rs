@@ -737,6 +737,9 @@ impl Ps2Console {
         let video = resolve_video_standard(region_setting, &identity);
         let mut machine = Machine::new(PowerOn::default(), video.is_pal());
         machine.set_cpu_mode(cpu_mode);
+        if cpu_mode == CpuMode::Jit {
+            machine.set_fast_math(true);
+        }
         #[cfg(unix)]
         let mut vk_sharing_ids: Option<([u8; 16], [u8; 16])> = None;
         #[cfg(unix)]

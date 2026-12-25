@@ -609,7 +609,6 @@ impl EeRegAlloc {
                 op::LQC2 | op::SQC2 => {
                     reads[rs] += 1;
                     base_uses[rs] += 1;
-                    has_helper_call = true;
                 }
                 op::REGIMM => {
                     // MTSAB / MTSAH
@@ -719,7 +718,17 @@ impl EeRegAlloc {
                     0x04 | 0x06 => reads[rt] += 1,
                     0x10 if !matches!(
                         w.funct(),
-                        0x05..=0x07 | 0x24 | 0x28 | 0x29 | 0x30 | 0x32 | 0x34 | 0x36
+                        0x00..=0x02
+                            | 0x05..=0x07
+                            | 0x18..=0x1A
+                            | 0x1C..=0x1F
+                            | 0x24
+                            | 0x28
+                            | 0x29
+                            | 0x30
+                            | 0x32
+                            | 0x34
+                            | 0x36
                     ) =>
                     {
                         has_helper_call = true;
@@ -727,7 +736,9 @@ impl EeRegAlloc {
                     _ => {}
                 },
                 op::COP2 => {
-                    has_helper_call = true;
+                    if cop2_inline_unless(w.0).is_none() {
+                        has_helper_call = true;
+                    }
                     match w.rs() {
                         0x01 | 0x05 => excluded[rt] = true, // QMFC2 / QMTC2 (128-bit)
                         0x02 => writes[rt] += 1,            // CFC2
@@ -1055,6 +1066,8 @@ pub struct EeJit {
     has_nonlinear_blocks: bool,
     /// Whether compiled blocks omit `stop_pc0`/`stop_pc1` debugger guard checks.
     compiled_no_stop_pc: bool,
+    /// Fast approximate COP1/COP2 arithmetic and dead COP2 flag elision.
+    fast_math: bool,
     stats: JitStats,
 }
 
@@ -1209,8 +1222,24 @@ impl EeJit {
             has_uncached_blocks: false,
             has_nonlinear_blocks: false,
             compiled_no_stop_pc: true,
+            fast_math: false,
             stats: JitStats::default(),
         })
+    }
+
+    /// Enables or disables fast approximate COP1/COP2 arithmetic and intra-block
+    /// COP2 dead-flag elision (recompiles blocks on change).
+    pub fn set_fast_math(&mut self, on: bool) {
+        if self.fast_math != on {
+            self.fast_math = on;
+            self.invalidate_all();
+        }
+    }
+
+    /// Returns whether fast approximate COP1/COP2 mode is currently enabled.
+    #[must_use]
+    pub const fn fast_math(&self) -> bool {
+        self.fast_math
     }
 
     /// Returns diagnostic statistics accumulated by this JIT instance.
@@ -2053,14 +2082,33 @@ impl EeJit {
 
         // Per-block invariant guard tracker: avoids repeating block-invariant
         // `CU1`/`CU2`/`COP0` and KUSEG `FAST_KUSEG_RAM` checks within one block.
+        let cop2_skip_flags =
+            if self.fast_math { compute_cop2_skip_flags(&words[..body_len]) } else { 0 };
         let mut guards = BlockGuards {
             kuseg_ram: (self.cached_fast_flags & FAST_KUSEG_RAM) != 0,
+            fast_math: self.fast_math,
+            cop2_skip_flags,
             ..BlockGuards::default()
         };
         let refused = self.refused.get(&start_pc).map_or(&[][..], |r| r);
         let registers = core::array::from_fn(|r| ee.gpr[r].lo as u32);
         guards.groups = bases::groups(&words[..block_len], registers, start_pc, refused);
         guards.groups.retain(|g| g.region != bases::RAM || guards.kuseg_ram);
+
+        // Per-block realistic R5900 cycle cost when `fast_math` is enabled
+        // (1 cycle ALU/NOP, 2 cycles mem/branch/COP1/COP2/MMI, 3 MULT, 12 DIV),
+        // or exact 1 cycle/insn in exact mode.
+        let (block_cycles, br_not_taken_cycles) = if self.fast_math {
+            let total: i32 = words[..block_len].iter().map(|&w| insn_cycles(w)).sum();
+            let br_nt: i32 = if ends_with_branch {
+                words[..=body_len].iter().map(|&w| insn_cycles(w)).sum()
+            } else {
+                total
+            };
+            (total, br_nt)
+        } else {
+            (block_len as i32, (body_len + 1) as i32)
+        };
 
         // Generalized O(1) fast-forward for pure-ALU countdown self-loops
         // (e.g. `pref; addiu $v0, +0x40; addiu $v1, -1; nop; nop; bgtz $v1, self; nop`).
@@ -2073,7 +2121,7 @@ impl EeJit {
             emit_countdown_fast_forward(
                 &mut self.asm,
                 &loop_info,
-                block_len as u32,
+                block_cycles as u32,
                 start_pc,
                 start_pc.wrapping_add((block_len * 4) as u32),
                 lbl_loop_preload,
@@ -2128,6 +2176,8 @@ impl EeJit {
                 br_pc,
                 ds_pc,
                 br_idx as i32,
+                block_cycles,
+                br_not_taken_cycles,
                 start_pc,
                 lbl_loop_top,
                 poll_loop_cycles,
@@ -2141,12 +2191,12 @@ impl EeJit {
         } else if stopped_uninlineable {
             let next_pc = start_pc.wrapping_add((block_len * 4) as u32);
             ra.emit_flush_mask(&mut self.asm, ra.current_dirty_mask());
-            self.asm.add_ri64(Reg::R13, block_len as i32);
+            self.asm.add_ri64(Reg::R13, block_cycles);
             emit_exit_at(&mut self.asm, next_pc, EXIT_INTERP_STEP);
         } else {
             let next_pc = start_pc.wrapping_add((block_len * 4) as u32);
             ra.emit_flush_mask(&mut self.asm, ra.current_dirty_mask());
-            self.asm.add_ri64(Reg::R13, block_len as i32);
+            self.asm.add_ri64(Reg::R13, block_cycles);
             emit_chain_dispatch_const(
                 &mut self.asm,
                 next_pc,
@@ -2159,6 +2209,25 @@ impl EeJit {
         // kept separate from hot KUSEG RAM code for compact L1 instruction-cache footprint.
         for mstub in cold_mem_stubs {
             emit_cold_mem_stub(&mut self.asm, mstub, &ra);
+        }
+
+        // Out-of-line COP2 slow-path helper stubs (VU0 busy / exp==255 fallback).
+        for cstub in core::mem::take(&mut guards.cop2_cold) {
+            self.asm.bind(cstub.label);
+            ra.emit_flush_mask(&mut self.asm, cstub.dirty_before);
+            self.asm.mov_rr64(ABI_ARG0, Reg::Rbp);
+            self.asm.mov_ri32(ABI_ARG1, cstub.word);
+            self.asm.lea_mem(ABI_ARG2, Reg::R13, cstub.cycles_before);
+            self.asm.call_mem(Reg::Rbp, OFF_COP2_HELPER);
+            self.asm.cmp_ri32(Reg::Rax, 1);
+            self.asm.jcc(Cc::E, cstub.slow_helper);
+            self.asm.cmp_ri32(Reg::Rax, 2);
+            self.asm.jcc(Cc::E, cstub.stall_limit);
+            self.asm.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
+            self.asm.add_rr64(Reg::R13, Reg::Rdx);
+            self.asm.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
+            ra.emit_reload_mask(&mut self.asm, cstub.valid_after);
+            self.asm.jmp(cstub.lbl_done);
         }
 
         // Cold slow-path / SMC / post-IO-exit / stall-to-limit stubs.
@@ -2238,7 +2307,7 @@ impl EeJit {
             start_pc,
             phys_start,
             phys_page,
-            block_len as u16,
+            block_cycles as u16,
             mark_phys_start,
             mark_words,
             &pending_links,
@@ -2322,9 +2391,25 @@ struct BlockGuards {
     cop0_checked: bool,
     /// Whether user addresses below [`RAM_LEN`] are RAM. A change drops all blocks.
     kuseg_ram: bool,
+    /// Fast approximate COP1/COP2 arithmetic and dead COP2 flag elision.
+    fast_math: bool,
+    /// Bit `i` set when COP2 FMAC at instruction `i` has dead MAC/Status flags.
+    cop2_skip_flags: u64,
     groups: Vec<Group>,
     fpu_cold: Vec<FpuCold>,
+    cop2_cold: Vec<ColdCop2Stub>,
     refused: Vec<RefusedStub>,
+}
+
+struct ColdCop2Stub {
+    label: Label,
+    lbl_done: Label,
+    slow_helper: Label,
+    stall_limit: Label,
+    word: u32,
+    cycles_before: i32,
+    dirty_before: u8,
+    valid_after: u8,
 }
 
 impl BlockGuards {
@@ -3913,26 +3998,22 @@ fn emit_inline_insn(
                 if is_vcallms(w.0) {
                     emit_vu0_call(a, w.0, cycles_before, lbl_helper);
                 } else {
-                    emit_cop2_sse2(a, w.0, lbl_helper, ra);
+                    let skip_flags =
+                        guards.fast_math && ((guards.cop2_skip_flags >> cycles_before) & 1 != 0);
+                    emit_cop2_sse2(a, w.0, lbl_helper, guards.fast_math, skip_flags, ra);
                 }
                 let valid_after = ra.valid_mask;
-                a.jmp(lbl_cop2_done);
-
-                a.bind(lbl_helper);
-                ra.emit_flush_mask(a, dirty_before);
-                a.mov_rr64(ABI_ARG0, Reg::Rbp);
-                a.mov_ri32(ABI_ARG1, w.0);
-                a.lea_mem(ABI_ARG2, Reg::R13, cycles_before);
-                a.call_mem(Reg::Rbp, OFF_COP2_HELPER);
-                a.cmp_ri32(Reg::Rax, 1);
-                a.jcc(Cc::E, slow_helper);
-                a.cmp_ri32(Reg::Rax, 2);
-                a.jcc(Cc::E, stall_limit);
-                a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
-                a.add_rr64(Reg::R13, Reg::Rdx);
-                a.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
-                ra.emit_reload_mask(a, valid_after);
                 a.bind(lbl_cop2_done);
+                guards.cop2_cold.push(ColdCop2Stub {
+                    label: lbl_helper,
+                    lbl_done: lbl_cop2_done,
+                    slow_helper,
+                    stall_limit,
+                    word: w.0,
+                    cycles_before,
+                    dirty_before,
+                    valid_after,
+                });
             } else {
                 ra.flush_and_invalidate_all(a);
                 a.mov_rr64(ABI_ARG0, Reg::Rbp);
@@ -5295,7 +5376,7 @@ fn emit_aligned_sum(a: &mut Asm) {
 }
 
 /// Emits ADD.S, SUB.S, MUL.S, MADD.S, MSUB.S and the same to the accumulator, as
-/// `ps2_ee::cop1` computes them.
+/// `ps2_ee::cop1` computes them (or via direct IEEE SSE2 + exp==255 guard in `fast_math`).
 fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
     let (fs, ft, fd) = (fpr(w.rd()), fpr(w.rt()), fpr(w.sa() as usize));
     let f = w.funct();
@@ -5304,6 +5385,52 @@ fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
     let multiplies = matches!(f, 0x02 | 0x1A | 0x1C..=0x1F);
     let adds = !matches!(f, 0x02 | 0x1A);
     let [lbl_helper, lbl_clear, lbl_done] = [(); 3].map(|()| a.new_label());
+
+    if guards.fast_math {
+        a.movss_xm(Xmm::Xmm0, Reg::Rbx, fs);
+        a.movss_xm(Xmm::Xmm1, Reg::Rbx, ft);
+        match (multiplies, adds, subtract) {
+            (false, true, false) => a.addss_xx(Xmm::Xmm0, Xmm::Xmm1),
+            (false, true, true) => a.subss_xx(Xmm::Xmm0, Xmm::Xmm1),
+            (true, false, _) => a.mulss_xx(Xmm::Xmm0, Xmm::Xmm1),
+            (true, true, false) => {
+                a.mulss_xx(Xmm::Xmm0, Xmm::Xmm1);
+                a.movss_xm(Xmm::Xmm1, Reg::Rbx, OFF_FPU_ACC);
+                a.addss_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            (true, true, true) => {
+                a.mulss_xx(Xmm::Xmm1, Xmm::Xmm0);
+                a.movss_xm(Xmm::Xmm0, Reg::Rbx, OFF_FPU_ACC);
+                a.subss_xx(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            _ => unreachable!(),
+        }
+        // Guard against exp == 255 / Inf / NaN / overflow without touching normal zeros.
+        a.movd_rx(Reg::Rax, Xmm::Xmm0);
+        a.lea_sib32(Reg::Rcx, Reg::Rax, Reg::Rax, 0);
+        a.cmp_ri32(Reg::Rcx, 0xFEFF_FFFCu32 as i32);
+        a.jcc(Cc::A, lbl_helper);
+        if to_acc {
+            a.movss_mx(Reg::Rbx, OFF_FPU_ACC, Xmm::Xmm0);
+        } else {
+            a.movss_mx(Reg::Rbx, fd, Xmm::Xmm0);
+        }
+        a.test_mi32(Reg::Rbx, OFF_FCR31, ps2_ee::cop1::FCR31_CAUSE_MASK);
+        a.jcc(Cc::Ne, lbl_clear);
+        a.bind(lbl_done);
+        guards.fpu_cold.push(FpuCold::Fmac(Box::new(FmacCold {
+            w,
+            lbl_helper,
+            carry: None,
+            lbl_clear,
+            lbl_done,
+            product: None,
+            sum: None,
+            dirty_mask: ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK,
+            valid_mask: ra.valid_mask & CALLER_SAVED_SLOT_MASK,
+        })));
+        return;
+    }
 
     a.mov_rm32(Reg::Rax, Reg::Rbx, fs);
     a.mov_rm32(Reg::Rcx, Reg::Rbx, ft);
@@ -5657,18 +5784,73 @@ fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: i32, lbl_helper: Label) 
     a.mov_mi8(Reg::Rbp, OFF_VU0_BUSY, VU0_RUNS);
 }
 
+/// Computes a bitmask of instruction indices in `words` whose COP2 FMAC
+/// `mac_flags`/`status_flags` updates are dead (overwritten by a later COP2 FMAC
+/// in the same block before any `CFC2(16/17)`, `CTC2(16)`, `VCALLMS`, non-inlineable
+/// COP2 op, or block exit can observe them).
+fn compute_cop2_skip_flags(words: &[u32]) -> u64 {
+    let mut skip = 0u64;
+    let mut flags_live = true;
+    for (i, &raw) in words.iter().enumerate().rev() {
+        let w = Word(raw);
+        if w.op() != op::COP2 {
+            continue;
+        }
+        let fmt = ((raw >> 21) & 0x1F) as u8;
+        let rd = ((raw >> 11) & 0x1F) as u8;
+        match fmt {
+            0x02 if matches!(rd, 16 | 17) => flags_live = true,
+            0x06 if rd == 16 => flags_live = true,
+            0x01 | 0x02 | 0x05 | 0x06 => {
+                if cop2_inline_unless(raw).is_none() {
+                    flags_live = true;
+                }
+            }
+            0x10..=0x1F => {
+                let func = (raw & 0x3F) as u8;
+                let is_fmac = if func < 0x3C {
+                    func <= 0x2F && !matches!(func, 0x10..=0x17 | 0x1D | 0x1F | 0x2B | 0x2F)
+                } else {
+                    let op2 = (func & 3) | ((((raw >> 6) & 0x1F) as u8) << 2);
+                    matches!(op2, 0x00..=0x2A | 0x2C..=0x2E)
+                };
+                if is_fmac {
+                    if !flags_live {
+                        skip |= 1u64 << i;
+                    }
+                    flags_live = false;
+                } else if is_vcallms(raw) || cop2_inline_unless(raw).is_none() {
+                    flags_live = true;
+                }
+            }
+            _ => flags_live = true,
+        }
+    }
+    skip
+}
+
 /// Guards an SSE2 FMAC result `val` against IEEE Inf/NaN (`exp == 0xFF`) in any
 /// active lane of `dest` (jumping to `lbl_helper` BEFORE mutating `vf`/`acc` so
 /// exact `ps2-vu` integer/f64 math handles PS2 finite `0x7FFF_FFFF` without NaN
-/// poisoning), and updates `vu0.mac_flags` (`Z`, `S`, `O=0`) + `vu0.status_flags`.
-/// Leaves `val` and `Rdx` untouched when returning normally.
+/// poisoning), and updates `vu0.mac_flags` (`Z`, `S`, `O=0`) + `vu0.status_flags`
+/// unless `skip_flags` is set. Leaves `val` and `Rdx` untouched when returning normally.
 ///
 /// `val` is `Xmm0`. A result that is too small for a number has the flag U too, which the
 /// helper sets.
-fn emit_vu0_guard_and_flags(a: &mut Asm, result: Vu0Result, dest: u8, lbl_helper: Label) {
+fn emit_vu0_guard_and_flags(
+    a: &mut Asm,
+    result: Vu0Result,
+    dest: u8,
+    lbl_helper: Label,
+    fast_math: bool,
+    skip_flags: bool,
+) {
     let val = Xmm::Xmm0;
     let d = u32::from(dest & 0x0F);
     if d == 0 {
+        if skip_flags {
+            return;
+        }
         a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_MAC_PTR);
         a.xor_rr32(Reg::Rax, Reg::Rax);
         a.mov_mr16(Reg::Rcx, 0, Reg::Rax);
@@ -5702,6 +5884,10 @@ fn emit_vu0_guard_and_flags(a: &mut Asm, result: Vu0Result, dest: u8, lbl_helper
     a.test_ri32(Reg::Rax, dest_sse);
     a.jcc(Cc::Ne, lbl_helper);
 
+    if skip_flags {
+        return;
+    }
+
     // 2. Zero (`Z`, bits 3..0): exp == 0 (exact PS2 zero + FTZ/DAZ).
     a.movups_xm(Xmm::Xmm4, Reg::Rbp, OFF_EXP_MASK);
     a.andps_xx(Xmm::Xmm3, Xmm::Xmm4);
@@ -5710,23 +5896,25 @@ fn emit_vu0_guard_and_flags(a: &mut Asm, result: Vu0Result, dest: u8, lbl_helper
     a.movmskps_rx(Reg::Rax, Xmm::Xmm5);
     a.movzx_rm8_sib(Reg::Rax, Reg::Rbp, Reg::Rax, 0, OFF_MAC_REV_LUT);
     a.and_ri32(Reg::Rax, d);
-    let lbl_no_zero = a.new_label();
-    a.jcc(Cc::E, lbl_no_zero);
-    // Zeros that are right: of operands that cancel, and of a factor that is zero.
-    if let Vu0Result::Product(fs, order) = result {
-        a.movups_xm(Xmm::Xmm7, Reg::Rdx, fs as i32 * 16);
-        a.shufps_xxi(Xmm::Xmm7, Xmm::Xmm7, order);
-        a.andps_xx(Xmm::Xmm7, Xmm::Xmm4);
-        a.andps_xx(Xmm::Xmm4, Xmm::Xmm1);
-        a.minps_xx(Xmm::Xmm7, Xmm::Xmm4);
-        a.pxor_xx(Xmm::Xmm3, Xmm::Xmm3);
-        a.pcmpeqd_xx(Xmm::Xmm7, Xmm::Xmm3);
+    if !fast_math {
+        let lbl_no_zero = a.new_label();
+        a.jcc(Cc::E, lbl_no_zero);
+        // Zeros that are right: of operands that cancel, and of a factor that is zero.
+        if let Vu0Result::Product(fs, order) = result {
+            a.movups_xm(Xmm::Xmm7, Reg::Rdx, fs as i32 * 16);
+            a.shufps_xxi(Xmm::Xmm7, Xmm::Xmm7, order);
+            a.andps_xx(Xmm::Xmm7, Xmm::Xmm4);
+            a.andps_xx(Xmm::Xmm4, Xmm::Xmm1);
+            a.minps_xx(Xmm::Xmm7, Xmm::Xmm4);
+            a.pxor_xx(Xmm::Xmm3, Xmm::Xmm3);
+            a.pcmpeqd_xx(Xmm::Xmm7, Xmm::Xmm3);
+        }
+        a.andnps_xx(Xmm::Xmm7, Xmm::Xmm5);
+        a.movmskps_rx(Reg::Rcx, Xmm::Xmm7);
+        a.test_ri32(Reg::Rcx, dest_sse);
+        a.jcc(Cc::Ne, lbl_helper);
+        a.bind(lbl_no_zero);
     }
-    a.andnps_xx(Xmm::Xmm7, Xmm::Xmm5);
-    a.movmskps_rx(Reg::Rcx, Xmm::Xmm7);
-    a.test_ri32(Reg::Rcx, dest_sse);
-    a.jcc(Cc::Ne, lbl_helper);
-    a.bind(lbl_no_zero);
 
     // 3. Sign (`S`, bits 7..4).
     a.movmskps_rx(Reg::Rcx, val);
@@ -5802,7 +5990,15 @@ fn emit_vu0_sum(a: &mut Asm, x: Xmm, y: Xmm, subtract: bool) {
 
 /// The FMAC operation `code`, which has the same numbers with a result in `vf` and in `ACC`,
 /// into `Xmm0`, and its flags. `Rdx` points to `vf` and stays.
-fn emit_vu0_fmac(a: &mut Asm, code: u8, (fs, ft): (usize, usize), dest: u8, lbl_helper: Label) {
+fn emit_vu0_fmac(
+    a: &mut Asm,
+    code: u8,
+    (fs, ft): (usize, usize),
+    dest: u8,
+    lbl_helper: Label,
+    fast_math: bool,
+    skip_flags: bool,
+) {
     a.movups_xm(Xmm::Xmm0, Reg::Rdx, fs as i32 * 16);
     match code {
         0x28..=0x2D => a.movups_xm(Xmm::Xmm1, Reg::Rdx, ft as i32 * 16),
@@ -5823,19 +6019,38 @@ fn emit_vu0_fmac(a: &mut Asm, code: u8, (fs, ft): (usize, usize), dest: u8, lbl_
             Vu0Result::Product(fs, 0xE4)
         }
         0x08..=0x0F | 0x21 | 0x23 | 0x25 | 0x27 | 0x29 | 0x2D => {
+            let subtract = matches!(code, 0x0C..=0x0F | 0x25 | 0x27 | 0x2D);
             a.mulps_xx(Xmm::Xmm1, Xmm::Xmm0);
             a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-            a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-            emit_vu0_sum(a, Xmm::Xmm2, Xmm::Xmm1, matches!(code, 0x0C..=0x0F | 0x25 | 0x27 | 0x2D));
+            if fast_math {
+                a.movups_xm(Xmm::Xmm0, Reg::Rcx, 0);
+                if subtract {
+                    a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                } else {
+                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+            } else {
+                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                emit_vu0_sum(a, Xmm::Xmm2, Xmm::Xmm1, subtract);
+            }
             Vu0Result::SumOfProduct
         }
         0x00..=0x07 | 0x20 | 0x22 | 0x24 | 0x26 | 0x28 | 0x2C => {
-            emit_vu0_sum(a, Xmm::Xmm0, Xmm::Xmm1, matches!(code, 0x04..=0x07 | 0x24 | 0x26 | 0x2C));
+            let subtract = matches!(code, 0x04..=0x07 | 0x24 | 0x26 | 0x2C);
+            if fast_math {
+                if subtract {
+                    a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                } else {
+                    a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                }
+            } else {
+                emit_vu0_sum(a, Xmm::Xmm0, Xmm::Xmm1, subtract);
+            }
             Vu0Result::Sum
         }
         _ => unreachable!("no FMAC operation: {code:02x}"),
     };
-    emit_vu0_guard_and_flags(a, result, dest, lbl_helper);
+    emit_vu0_guard_and_flags(a, result, dest, lbl_helper, fast_math, skip_flags);
 }
 
 /// Exact PS2 sign-magnitude vector `VMAX`/`VMIN` on `Xmm0` and `Xmm1` -> `Xmm0`
@@ -5891,7 +6106,14 @@ fn emit_cop2_ps2_minmax(a: &mut Asm, is_min: bool) {
 /// `ctx.vu0_i_ptr`, `ctx.vu0_mac_ptr`, and `ctx.vu0_status_ptr` (called only
 /// when `ctx.vu0_busy` has none of the bits that [`cop2_inline_unless`] names). Any FMAC lane producing `exp == 0xFF` jumps to
 /// `lbl_helper` before writing state.
-fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc) {
+fn emit_cop2_sse2(
+    a: &mut Asm,
+    word: u32,
+    lbl_helper: Label,
+    fast_math: bool,
+    skip_flags: bool,
+    ra: &mut EeRegAlloc,
+) {
     let fmt = ((word >> 21) & 0x1F) as u8;
     let rt = ((word >> 16) & 0x1F) as usize;
     let rd = ((word >> 11) & 0x1F) as usize;
@@ -6032,12 +6254,23 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
             a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0xC9);
             a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
             a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xD2);
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            a.mulps_xx(Xmm::Xmm1, Xmm::Xmm0);
             a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
-            a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
-            a.movaps_xx(Xmm::Xmm1, Xmm::Xmm0);
-            emit_vu0_sum(a, Xmm::Xmm2, Xmm::Xmm1, true);
-            emit_vu0_guard_and_flags(a, Vu0Result::SumOfProduct, 0x0E, lbl_helper);
+            if fast_math {
+                a.movups_xm(Xmm::Xmm0, Reg::Rcx, 0);
+                a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
+            } else {
+                a.movups_xm(Xmm::Xmm2, Reg::Rcx, 0);
+                emit_vu0_sum(a, Xmm::Xmm2, Xmm::Xmm1, true);
+            }
+            emit_vu0_guard_and_flags(
+                a,
+                Vu0Result::SumOfProduct,
+                0x0E,
+                lbl_helper,
+                fast_math,
+                skip_flags,
+            );
             if fd != 0 {
                 store_masked(a, Reg::Rdx, (fd as i32) * 16, 0x0E, Xmm::Xmm0);
             }
@@ -6080,10 +6313,10 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
             return;
         }
         if dest == 0 {
-            emit_vu0_guard_and_flags(a, Vu0Result::Sum, 0, lbl_helper);
+            emit_vu0_guard_and_flags(a, Vu0Result::Sum, 0, lbl_helper, fast_math, skip_flags);
             return;
         }
-        emit_vu0_fmac(a, func, (fs, ft), dest, lbl_helper);
+        emit_vu0_fmac(a, func, (fs, ft), dest, lbl_helper, fast_math, skip_flags);
         if fd != 0 {
             store_masked(a, Reg::Rdx, (fd as i32) * 16, dest, Xmm::Xmm0);
         }
@@ -6101,7 +6334,14 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
             a.movups_xm(Xmm::Xmm1, Reg::Rdx, (ft as i32) * 16);
             a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xD2);
             a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            emit_vu0_guard_and_flags(a, Vu0Result::Product(fs, 0xC9), 0x0E, lbl_helper);
+            emit_vu0_guard_and_flags(
+                a,
+                Vu0Result::Product(fs, 0xC9),
+                0x0E,
+                lbl_helper,
+                fast_math,
+                skip_flags,
+            );
             a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
             store_masked(a, Reg::Rcx, 0, 0x0E, Xmm::Xmm0);
         }
@@ -6172,10 +6412,10 @@ fn emit_cop2_sse2(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
         }
         _ => {
             if dest == 0 {
-                emit_vu0_guard_and_flags(a, Vu0Result::Sum, 0, lbl_helper);
+                emit_vu0_guard_and_flags(a, Vu0Result::Sum, 0, lbl_helper, fast_math, skip_flags);
                 return;
             }
-            emit_vu0_fmac(a, op2, (fs, ft), dest, lbl_helper);
+            emit_vu0_fmac(a, op2, (fs, ft), dest, lbl_helper, fast_math, skip_flags);
             a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_ACC_PTR);
             store_masked(a, Reg::Rcx, 0, dest, Xmm::Xmm0);
         }
@@ -7944,6 +8184,65 @@ fn emit_store(
     a.bind(lbl_done);
 }
 
+/// Realistic R5900 EE cycle cost estimate for one instruction when `fast_math`
+/// is enabled (1 cycle ALU/NOP, 2 cycles memory/branch/COP1/COP2/MMI, 3 cycles
+/// multiply, 12 cycles divide).
+#[inline]
+const fn insn_cycles(raw: u32) -> i32 {
+    if raw == 0 {
+        return 1;
+    }
+    let w = Word(raw);
+    match w.op() {
+        op::LB
+        | op::LBU
+        | op::LH
+        | op::LHU
+        | op::LW
+        | op::LWU
+        | op::LD
+        | op::LQ
+        | op::LWL
+        | op::LWR
+        | op::LDL
+        | op::LDR
+        | op::LWC1
+        | op::LQC2
+        | op::SB
+        | op::SH
+        | op::SW
+        | op::SD
+        | op::SQ
+        | op::SWL
+        | op::SWR
+        | op::SDL
+        | op::SDR
+        | op::SWC1
+        | op::SQC2
+        | op::BEQ
+        | op::BNE
+        | op::BLEZ
+        | op::BGTZ
+        | op::BEQL
+        | op::BNEL
+        | op::BLEZL
+        | op::BGTZL
+        | op::REGIMM
+        | op::J
+        | op::JAL
+        | op::COP1
+        | op::COP2
+        | op::MMI => 2,
+        op::SPECIAL => match w.funct() {
+            special::JR | special::JALR => 2,
+            special::MULT | special::MULTU => 3,
+            special::DIV | special::DIVU => 12,
+            _ => 1,
+        },
+        _ => 1,
+    }
+}
+
 /// Emits a branch or jump together with its delay slot and chains directly into
 /// the resolved target PC (with a tight direct jump back to `lbl_loop_top` for
 /// self-loops when no debugger stop PC is active).
@@ -7955,6 +8254,8 @@ fn emit_branch_and_delay(
     br_pc: u32,
     ds_pc: u32,
     cycles_before_br: i32,
+    block_cycles: i32,
+    br_not_taken_cycles: i32,
     start_pc: u32,
     lbl_loop_top: Label,
     poll_loop_cycles: Option<u32>,
@@ -8094,7 +8395,7 @@ fn emit_branch_and_delay(
     let can_likely_self_loop = is_likely && !is_uncond_beq && rel_target == start_pc;
     let mut emit_fast_tail = |a: &mut Asm, ra: &mut EeRegAlloc| {
         let dirty_after_ds = ra.current_dirty_mask();
-        a.add_ri64(Reg::R13, cycles_before_br + 2);
+        a.add_ri64(Reg::R13, block_cycles);
         if !ra.is_self_loop {
             ra.emit_flush_mask(a, dirty_after_ds);
         }
@@ -8244,10 +8545,10 @@ fn emit_branch_and_delay(
     }
 
     if is_likely {
-        // Likely branch NOT taken: delay slot is nullified (`+1` cycle, jump to `fallthrough`).
+        // Likely branch NOT taken: delay slot is nullified, jump to `fallthrough`.
         a.bind(lbl_not_taken_likely);
         ra.emit_flush_mask(a, dirty_before_ds);
-        a.add_ri64(Reg::R13, cycles_before_br + 1);
+        a.add_ri64(Reg::R13, br_not_taken_cycles);
         emit_chain_dispatch_const(a, fallthrough, no_stop_pc, pending_links);
     }
 }
@@ -10479,5 +10780,110 @@ mod tests {
         let compiled = run(true, 16);
         assert_eq!(compiled.0.len(), 16);
         assert!(compiled.1[4..] == interpreter.1[4..] && compiled.2 == interpreter.2);
+    }
+
+    #[test]
+    fn ee_fast_math_cop1_cop2_dead_flags_self_loop_and_cycle_costs() {
+        let cop2 = |raw: u32| (op::COP2 as u32) << 26 | (raw & 0x03FF_FFFF);
+        let vmul = |fd: u32, fs: u32, ft: u32| {
+            cop2(1 << 25 | 0xF << 21 | ft << 16 | fs << 11 | fd << 6 | 0x2A)
+        };
+        let vadd = |fd: u32, fs: u32, ft: u32| {
+            cop2(1 << 25 | 0xF << 21 | ft << 16 | fs << 11 | fd << 6 | 0x28)
+        };
+        let vmula =
+            |fs: u32, ft: u32| cop2(1 << 25 | 0xF << 21 | ft << 16 | fs << 11 | 0x0A << 6 | 0x3E);
+        let vmadd = |fd: u32, fs: u32, ft: u32| {
+            cop2(1 << 25 | 0xF << 21 | ft << 16 | fs << 11 | fd << 6 | 0x29)
+        };
+        let cfc2 = |rt: u32, rd: u32| cop2(0x02 << 21 | rt << 16 | rd << 11);
+        let add_s = |fd: u32, fs: u32, ft: u32| {
+            (op::COP1 as u32) << 26 | 0x10 << 21 | ft << 16 | fs << 11 | fd << 6
+        };
+        let mul_s = |fd: u32, fs: u32, ft: u32| {
+            (op::COP1 as u32) << 26 | 0x10 << 21 | ft << 16 | fs << 11 | fd << 6 | 0x02
+        };
+
+        // Verify dead-flag analysis elides intermediate FMACs while preserving
+        // flags before CFC2(17) and block exit.
+        let sample = [
+            vmul(3, 1, 2),  // 0: overwritten by [1] -> skip
+            vadd(4, 3, 2),  // 1: read by CFC2(17) at [2] -> live!
+            cfc2(8, 17),    // 2: reads MAC flags
+            vmula(1, 2),    // 3: overwritten by [4] -> skip
+            vmadd(5, 1, 2), // 4: live at block exit!
+        ];
+        assert_eq!(compute_cop2_skip_flags(&sample), (1 << 0) | (1 << 3));
+
+        // Execute COP1 (incl. 0x7FFF_FFFF * 0.0 guard fallback) + COP2 + self-loop
+        // under both exact and fast_math modes.
+        let program = [
+            mul_s(3, 1, 2), // 0: f3 = 0x7FFF_FFFF * 0.0 -> 0.0 via guard fallback
+            add_s(4, 4, 5), // 1: f4 = f4 + f5
+            vmul(3, 1, 2),  // 2: vf3 = vf1 * vf2 (dead flags)
+            vadd(4, 3, 2),  // 3: vf4 = vf3 + vf2 (live for CFC2)
+            cfc2(8, 17),    // 4: r8 = MAC flags of vf4
+            vmula(1, 2),    // 5: ACC = vf1 * vf2 (dead flags)
+            vmadd(5, 1, 2), // 6: vf5 = ACC + vf1 * vf2 (live at exit)
+            // Self-loop with COP1 + COP2 (3 iterations: r1 = 3 -> 0)
+            add_s(6, 6, 5), // 7: loop: f6 += f5
+            vadd(6, 6, 1),  // 8: vf6 += vf1
+            0x2421_FFFF,    // 9: addiu $1, $1, -1
+            0x1420_FFFC,    // 10: bne $1, $0, loop
+            0x0000_0000,    // 11: nop
+            // Jump >256 bytes away so `STOP_PC_GUARD` doesn't force interpreter stepping.
+            0x0800_0480, // 12: j 0x8000_1200
+            0x0000_0000, // 13: nop
+        ];
+
+        let run_case = |fast_math: bool| {
+            let mut bus = Vu0MockBus::new();
+            bus.write_words(0x1000, &program);
+            bus.write_words(0x1200, &[0x1000_FFFF, 0]);
+            bus.vf[1] = [1.0f32.to_bits(), (-2.0f32).to_bits(), 0.0f32.to_bits(), 3.0f32.to_bits()];
+            bus.vf[2] = [2.0f32.to_bits(), 2.0f32.to_bits(), 4.0f32.to_bits(), (-1.0f32).to_bits()];
+            bus.vf[6] = [0; 4];
+            let mut ee = Ee::new();
+            ee.cop0.status = status::CU1 | status::CU2;
+            ee.pc = 0x8000_1000;
+            ee.next_pc = 0x8000_1004;
+            ee.gpr[1] = Reg128::from_u64(3);
+            ee.cop1.fpr[1] = 0x7FFF_FFFF;
+            ee.cop1.fpr[2] = 0.0f32.to_bits();
+            ee.cop1.fpr[4] = 1.5f32.to_bits();
+            ee.cop1.fpr[5] = 2.25f32.to_bits();
+            ee.cop1.fpr[6] = 0.0f32.to_bits();
+            let mut jit = EeJit::new().expect("EeJit initializes");
+            jit.set_fast_math(fast_math);
+            assert_eq!(jit.fast_math(), fast_math);
+            jit.run_slice(&mut ee, 200, 0x8000_1200, u32::MAX, &mut bus, |_, _| 200);
+            assert!(jit.stats().blocks_compiled > 0, "program must run in compiled JIT blocks");
+            (
+                ee.at,
+                ee.cop1.fpr[3],
+                ee.cop1.fpr[4],
+                ee.cop1.fpr[6],
+                ee.gpr[8].lo_u64(),
+                bus.vf[5],
+                bus.vf[6],
+                bus.mac,
+            )
+        };
+
+        let exact = run_case(false);
+        let fast = run_case(true);
+        assert_eq!(fast.1, 0, "COP1 0x7FFF_FFFF * 0.0 must fall back to 0.0");
+        assert_eq!(fast.2, exact.2, "COP1 ADD.S mismatch");
+        assert_eq!(fast.3, exact.3, "COP1 self-loop ADD.S mismatch");
+        assert_eq!(fast.4, exact.4, "mid-block CFC2(17) MAC flags must match");
+        assert_eq!(fast.5, exact.5, "COP2 VMULA/VMADD result mismatch");
+        assert_eq!(fast.6, exact.6, "COP2 self-loop VADD result mismatch");
+        assert_eq!(fast.7, exact.7, "exit-live COP2 MAC flags must match");
+        assert!(
+            fast.0 > exact.0,
+            "fast_math realistic R5900 cycle costs ({}) must exceed 1 cycle/insn ({})",
+            fast.0,
+            exact.0
+        );
     }
 }

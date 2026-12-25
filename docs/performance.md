@@ -659,6 +659,60 @@ Measured on `2026-12-25` on Linux `x86_64` (Intel N97, 4 cores/4 threads, Intel 
 
 - **What these numbers do not show:** These measurements cover five savestate captures on one low-power Intel N97 UMA system using headless `--bios --gpu vulkan` at 1x scale. They do not measure discrete GPUs, `AArch64` hosts, higher internal resolutions, or live swapchain presentation.
 
+### VU/EE JIT fast-math, expanded XMM allocation, inline XGKICK, COP2 dead-flag elision, and realistic EE cycle costs (post-`882e30c`)
+
+Added an opt-in `Machine::set_fast_math(bool)` performance mode (enabled by default in the live
+`ps2emu` core when running on JIT and selectable via `--fast-math` in `ps2emu-dev`; raw
+`Machine::new()` / `EeJit::new()` / `VuJit::new()` default to bit-exact mode):
+
+- **Always-on exact EE JIT improvements (`ps2-ee-jit`):**
+  - Moved `COP2` `lbl_helper` cold fallback stubs out-of-line (`ColdCop2Stub`) to eliminate
+    unconditional jumps and cold helper code from hot COP2 instruction streams.
+  - Enabled `is_self_loop` write-back GPR register allocation on loops containing inline COP1 FMAC,
+    inline COP2, `LQC2`, and `SQC2` instructions (whose cold stubs already save/restore
+    caller-saved GPR slots).
+- **VU JIT fast-math, wide XMM allocation, and inline `XGKICK` (`ps2-vu-jit`):**
+  - Replaced the 18-instruction `emit_ps2_addsub_avx2` aligner sequence with plain AVX2
+    `vaddps`/`vsubps`/`vmulps` plus off-critical-path `emit_ieee_guard_avx` fallback to
+    `emit_scaled_mul`/`emit_scaled_add` for exponent-255 / overflow lanes (preserving `0.0 * 0x7FFF_FFFF = 0.0`
+    and MAC overflow flags).
+  - Freed `Xmm5`, `Xmm9`, and `Xmm10` in fast-math AVX2 mode to expand VF register allocation from
+    4 pinned / 6 cached XMMs to 7 pinned / 9 cached XMMs (plus `Xmm11 = ACC`), and inlined
+    `DIV`/`SQRT`/`RSQRT` with `vminps`/`vmaxps` clamping.
+  - Inlined VU1 `XGKICK` (including in branch delay slots) via `emit_xgkick_thunk` ->
+    `jit_xgkick_helper`, streaming entire GIF packets directly from VU1 data memory into the PATH1
+    sink without terminating the block or exiting the JIT.
+- **EE COP1/COP2 fast-math, COP2 dead-flag analysis, realistic EE cycle costs, and non-interleaved VU1 (`ps2-ee-jit`, `ps2-core`):**
+  - Replaced 23-instruction COP1 `emit_aligned_sum` and 27-instruction COP2 `emit_vu0_sum` with
+    direct SSE2 `addss`/`subss`/`mulss`/`addps`/`subps` plus `exp == 0xFF` fallback guards.
+  - Added backward intra-block COP2 dead-flag liveness (`compute_cop2_skip_flags`) to skip
+    `mac_flags`/`status_flags` computation and memory writes on intermediate COP2 FMAC ops
+    overwritten before any `CFC2(16/17)`, `CTC2(16)`, `VCALLMS`, or block exit.
+  - Added realistic R5900 EE per-instruction cycle costs (`insn_cycles`: 1 cycle ALU/NOP, 2 cycles
+    memory/branch/COP1/COP2/MMI, 3 cycles `MULT`, 12 cycles `DIV`) and removed arbitrary 2048-cycle
+    VIF1/VU1 interleaving (`Pipe::vu_slice`) so VU1 microprograms run to completion without
+    artificial slice splits.
+
+Measured on `2026-12-25` on Linux `x86_64` (Intel N97, 4c/4t Gracemont, Intel UHD ADL-N,
+`--gpu vulkan --scale 1 --headless`, 360 frames from savestates, comparing `882e30c` baseline vs
+exact mode and `--fast-math`):
+
+| Scene (Intel N97, 1x Vulkan, 360f) | `882e30c` wall (`us`) | Exact after wall (`us`) | `--fast-math` wall (`us`) | Wall speedup (`fps`) |
+|---|---:|---:|---:|---|
+| Soulcalibur II (`sc2-fight`) | `19.08 ms` (`15.13 ms`) | `18.27 ms` (`14.40 ms`) | **`15.77 ms` (`12.38 ms`)** | **`-17.3%` (`63.4 fps`)** |
+| Resident Evil 4 (`re4_village`) | `14.54 ms` (`5.52 ms`) | `14.00 ms` (`5.24 ms`) | **`11.73 ms` (`4.91 ms`)** | **`-19.3%` (`85.3 fps`)** |
+| Tony Hawk's Pro Skater 3 (`thps3-in-play`) | `16.81 ms` (`6.32 ms`) | `16.71 ms` (`6.17 ms`) | **`14.80 ms` (`5.78 ms`)** | **`-12.0%` (`67.6 fps`)** |
+| Metal Gear Solid 2 (`mgs2-title`) | `6.75 ms` (`1.75 ms`) | `6.66 ms` (`1.69 ms`) | **`6.72 ms` (`1.74 ms`)** | **`148.8 fps`** |
+| Grand Theft Auto III (`gta3-intro-movie`) | `10.29 ms` (`9.89 ms`) | `10.19 ms` (`9.01 ms`) | **`9.47 ms` (`8.33 ms`)** | **`-8.0%` (`105.6 fps`)** |
+
+- **Verification:** Exact mode preserves bit-exact EE RAM hashes across all 5 scenes. `--fast-math`
+  was visually verified on frame captures for Soulcalibur II (matching exact `0'07"61` fight clock
+  with zero dropped internal frames), Resident Evil 4, Tony Hawk's Pro Skater 3 (`1:54` clock), and
+  Grand Theft Auto III.
+- **What these numbers do not show:** Headless 1x Vulkan runs on one Intel N97 UMA system do not
+  measure discrete GPUs, `AArch64` hosts, higher internal resolutions, or live swapchain/encoder
+  pacing.
+
 ## Next performance milestones
 
 - Checks of stores against pages with compiled code, and address checks, in EE code. Keeping EE registers across

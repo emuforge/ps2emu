@@ -68,6 +68,15 @@ impl VuJit {
     /// Invalidates any compiled microprogram blocks.
     pub fn invalidate_all(&mut self) {}
 
+    /// Enables or disables fast approximate math and inline `XGKICK` (no-op in fallback mode).
+    pub fn set_fast_math(&mut self, _on: bool) {}
+
+    /// Returns whether fast approximate math is enabled (always `false` in fallback mode).
+    #[must_use]
+    pub const fn fast_math(&self) -> bool {
+        false
+    }
+
     /// Advances `vu` to `to` using the interpreter fallback.
     pub fn catch_up(&mut self, vu: &mut ps2_vu::Vu, to: ps2_types::Cycle) {
         use ps2_types::sched::Timed;

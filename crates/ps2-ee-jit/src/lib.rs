@@ -121,6 +121,15 @@ mod stub {
         /// Discards compiled blocks (no-op on unsupported hosts).
         pub fn invalidate_all(&mut self) {}
 
+        /// Enables or disables fast approximate COP1/COP2 math (no-op on unsupported hosts).
+        pub fn set_fast_math(&mut self, _on: bool) {}
+
+        /// Returns whether fast approximate COP1/COP2 math is enabled.
+        #[must_use]
+        pub const fn fast_math(&self) -> bool {
+            false
+        }
+
         /// Invalidates any compiled blocks on 4 KiB pages marked in `dirty`.
         pub fn invalidate_dirty_pages(&mut self, _dirty: &[u64; 128]) {}
 

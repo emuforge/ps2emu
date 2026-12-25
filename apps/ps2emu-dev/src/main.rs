@@ -202,6 +202,7 @@ struct Options {
     presses: Vec<PadPress>,
     diag_last: usize,
     gfx: ps2_core::GfxMode,
+    fast_math: bool,
     #[cfg(feature = "firmware")]
     firmware: Option<String>,
     #[cfg(feature = "firmware")]
@@ -376,6 +377,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         presses: Vec::new(),
         diag_last: 0,
         gfx: ps2_core::GfxMode::Threaded,
+        fast_math: false,
         #[cfg(feature = "firmware")]
         firmware: None,
         #[cfg(feature = "firmware")]
@@ -557,6 +559,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 let raw = next_arg(rest, &mut i, "--diag-last")?;
                 opts.diag_last = raw.parse().map_err(|_| format!("--diag-last {raw}?"))?;
             }
+            "--fast-math" => opts.fast_math = true,
             #[cfg(feature = "firmware")]
             "--firmware" => {
                 opts.firmware = Some(next_arg(rest, &mut i, "--firmware")?.to_owned());
@@ -1485,6 +1488,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 }
                 let mut kputchar_sink = opts.kputchar.then(Vec::new);
                 machine.set_gfx_mode(opts.gfx);
+                machine.set_fast_math(opts.fast_math);
                 if let Some(path) = opts.load_state.as_deref().filter(|_| opts.load_after > 0) {
                     let state = read(path)?;
                     let played = machine.run_headless_with_options(RunOptions {
@@ -2082,6 +2086,7 @@ mod tests {
             presses: Vec::new(),
             diag_last: 0,
             gfx: ps2_core::GfxMode::Threaded,
+            fast_math: false,
         };
         assert!(dispatch(&ok_opts, &elf, None).is_ok());
 

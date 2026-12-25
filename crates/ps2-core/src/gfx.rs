@@ -429,6 +429,15 @@ impl Pipe {
         any
     }
 
+    #[inline]
+    fn vu_slice(&self) -> Cycle {
+        if self.jit.as_deref().is_some_and(ps2_vu_jit::VuJit::fast_math) {
+            Cycle::MAX / 4
+        } else {
+            VU_SLICE
+        }
+    }
+
     /// Runs VIF1 commands straight from the DMA data over one or more of
     /// [`Self::run_to`]'s steps, and returns the end of the last one. The steps after
     /// the first are those that could only refill the FIFO.
@@ -437,6 +446,7 @@ impl Pipe {
         if self.vif.at != cur || !self.vif.can_stream() {
             return one;
         }
+        let vu_slice = self.vu_slice();
         let Ok(memory) = self.vu.data.as_chunks_mut::<16>().0.try_into() else {
             return one;
         };
@@ -444,7 +454,7 @@ impl Pipe {
         // The time from which a step could do something else.
         let mut until = if self.gif.fifo_len == 0 { to } else { one };
         if self.vu.running || self.vu.xgkick.active || self.vu.xgkick.out_len > 0 {
-            until = until.min(self.vu.at + VU_SLICE);
+            until = until.min(self.vu.at.saturating_add(vu_slice));
         }
         if let Some(it) = self.gif_in.items.front() {
             // VIF1 takes a quadword in four cycles at most.
@@ -543,7 +553,7 @@ impl Pipe {
                     );
                 }
                 cur = step;
-                if self.vu.at + VU_SLICE <= cur {
+                if self.vu.at.saturating_add(self.vu_slice()) <= cur {
                     self.vu_to(cur);
                 }
                 continue;

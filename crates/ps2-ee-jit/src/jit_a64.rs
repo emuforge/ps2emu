@@ -1185,6 +1185,15 @@ impl EeJit {
         stats
     }
 
+    /// Enables or disables fast approximate COP1/COP2 math (no-op on AArch64).
+    pub fn set_fast_math(&mut self, _on: bool) {}
+
+    /// Returns whether fast approximate COP1/COP2 math is enabled.
+    #[must_use]
+    pub const fn fast_math(&self) -> bool {
+        false
+    }
+
     /// Enables or disables automatic wait-loop round skipping (used by tests).
     #[cfg(test)]
     pub fn set_skip_rounds(&mut self, on: bool) {

@@ -189,15 +189,26 @@ pub enum CpuMode {
 struct EeJitSlot {
     jit: Option<Box<ps2_ee_jit::EeJit>>,
     init_attempted: bool,
+    fast_math: bool,
 }
 
 impl EeJitSlot {
     fn get_or_init(&mut self) -> Option<&mut ps2_ee_jit::EeJit> {
         if !self.init_attempted {
             self.init_attempted = true;
-            self.jit = ps2_ee_jit::EeJit::new().ok().map(Box::new);
+            self.jit = ps2_ee_jit::EeJit::new().ok().map(|mut j| {
+                j.set_fast_math(self.fast_math);
+                Box::new(j)
+            });
         }
         self.jit.as_deref_mut()
+    }
+
+    fn set_fast_math(&mut self, on: bool) {
+        self.fast_math = on;
+        if let Some(jit) = self.jit.as_deref_mut() {
+            jit.set_fast_math(on);
+        }
     }
 
     fn invalidate_all(&mut self) {
@@ -276,14 +287,31 @@ struct VuJitSlot {
     vu0: Option<Box<ps2_vu_jit::VuJit>>,
     vu1: Option<Box<ps2_vu_jit::VuJit>>,
     init_attempted: bool,
+    fast_math: bool,
 }
 
 impl VuJitSlot {
     fn ensure_init(&mut self) {
         if !self.init_attempted {
             self.init_attempted = true;
-            self.vu0 = ps2_vu_jit::VuJit::new(ps2_vu::Unit::Vu0).ok().map(Box::new);
-            self.vu1 = ps2_vu_jit::VuJit::new(ps2_vu::Unit::Vu1).ok().map(Box::new);
+            self.vu0 = ps2_vu_jit::VuJit::new(ps2_vu::Unit::Vu0).ok().map(|mut j| {
+                j.set_fast_math(self.fast_math);
+                Box::new(j)
+            });
+            self.vu1 = ps2_vu_jit::VuJit::new(ps2_vu::Unit::Vu1).ok().map(|mut j| {
+                j.set_fast_math(self.fast_math);
+                Box::new(j)
+            });
+        }
+    }
+
+    fn set_fast_math(&mut self, on: bool) {
+        self.fast_math = on;
+        if let Some(j) = self.vu0.as_deref_mut() {
+            j.set_fast_math(on);
+        }
+        if let Some(j) = self.vu1.as_deref_mut() {
+            j.set_fast_math(on);
         }
     }
 
@@ -4787,6 +4815,20 @@ impl Machine {
     /// Selects how VIF1, VU1 and the GIF are run, for developer checks.
     pub fn set_gfx_mode(&mut self, mode: GfxMode) {
         self.gfx.mode = mode;
+    }
+
+    /// Enables or disables fast approximate EE/VU JIT arithmetic, expanded VU
+    /// XMM allocation, COP2 dead-flag elision, and inline VU1 `XGKICK` streaming.
+    pub fn set_fast_math(&mut self, on: bool) {
+        self.gfx_home();
+        self.ee_jit.set_fast_math(on);
+        self.vu_jits.set_fast_math(on);
+    }
+
+    /// Returns whether fast approximate VU JIT mode is enabled.
+    #[must_use]
+    pub const fn fast_math(&self) -> bool {
+        self.vu_jits.fast_math
     }
 
     /// Counts of the work handed to the graphics thread.

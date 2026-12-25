@@ -746,6 +746,15 @@ impl VuJit {
         self.stats
     }
 
+    /// Enables or disables fast approximate math and inline `XGKICK` (no-op on AArch64).
+    pub fn set_fast_math(&mut self, _on: bool) {}
+
+    /// Returns whether fast approximate math is enabled.
+    #[must_use]
+    pub const fn fast_math(&self) -> bool {
+        false
+    }
+
     /// Invalidates all compiled microprogram blocks and resets the code cache.
     pub fn invalidate_all(&mut self) {
         self.code.memory.reset();

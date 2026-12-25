@@ -117,6 +117,8 @@ pub enum V {
     Add,
     Mul,
     Sub,
+    Min,
+    Max,
     /// Signed integers.
     CmpGtI,
     AddI,
@@ -142,6 +144,8 @@ impl V {
             Self::Add => (0, 1, 0x58),
             Self::Mul => (0, 1, 0x59),
             Self::Sub => (0, 1, 0x5C),
+            Self::Min => (0, 1, 0x5D),
+            Self::Max => (0, 1, 0x5F),
             Self::CmpGtI => (1, 1, 0x66),
             Self::AddI => (1, 1, 0xFE),
             Self::SubI => (1, 1, 0xFA),
