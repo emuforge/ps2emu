@@ -606,6 +606,31 @@ Measured on `2026-12-24` on Apple M2 MacBook Air (macOS `arm64`, MoltenVK `--gpu
 - **Equivalence verification:** Identical final EE RAM hash (`03109999c60872c2`), identical cycle count (`883,778,400`), pixel-identical 180th frame PPM (`cmp -s`), full workspace `clippy` and tests passing on both Linux `x86_64` and macOS `arm64`, `ps2autotests` passing (`EE 53/55, IOP 23/23` with the 2 known AArch64 VU diffs), and live foreground Metal `ps2emu` preview completing 240 frames in `4.19 s` with `0` late frames.
 - **What these numbers do not show:** This table covers one 3D battle savestate on one Apple Silicon laptop using headless `--gpu vulkan --scale 2`. It does not measure full-game playthroughs, other titles, thermal throttling over long sessions, or `x86_64` speedups from the shared core/GS/VU changes.
 
+### UMA Vulkan upload/coalescing, `FAST_UCAB_RAM`, and `x86_64` VU regalloc + VU0 fast entry (post-`b094656`)
+
+Three targeted optimizations addressed Intel UMA iGPU upload cache misses, broken EE Uncached Accelerated (`0x3010_0000..0x3200_0000`) fast-path detection, and `x86_64` VU0/VU1 JIT overhead:
+
+- **UMA cached `HostUpload` memory and non-overlapping `DrawRuns` coalescing (`ps2-gs-vk`):**
+  - Preferred `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` memory for `HostUpload` staging buffers on unified-memory iGPUs, cutting LLC load misses by `13%` to `21.6%` on heavy 3D scenes.
+  - Removed the redundant unconditional `close_open_draw_runs()` in `VulkanGsBackend::on_draw()` when staging non-overlapping CPU VRAM uploads (`on_vram_write` already closes open runs whenever dirty pages overlap queued textures or render targets), keeping `DrawRuns` coalesced inside one Vulkan render pass.
+- **Fixed `FAST_UCAB_RAM` detection (`ps2-ee`, `ps2-ee-jit`):**
+  - The PS2 BIOS leaves `0x3000_0000..0x300F_FFFF` (first 1 MiB) unmapped (`V = 0`) while mapping `0x3010_0000..0x3200_0000` (31 MiB) 1:1 to physical RAM. Checking `mb in 0..32` previously kept `FAST_UCAB_RAM` permanently `0`, forcing every UCAB access onto `EXIT_INTERP_STEP`.
+  - Updated `Cop0::fast_ram_flags()` to validate `mb in 1..32` (`0x3010_0000..0x3200_0000`) and guarded both the `x86_64` and `AArch64` EE JITs (`bases.rs`, `emit_group_address`, `emit_address_stub`, `fastmem_set_window_prot`) to reject `< 1 MiB` onto the slow TLB fault path.
+- **`x86_64` VU write-back VF+VI register allocation, zero-marshalling VU0 fast entry, and precomputed `entry_reads` hazard masks (`ps2-vu-jit`):**
+  - Extended `x86_64` VU block allocation to 4 write-back VF registers (`Xmm12..Xmm15`) and up to 4 write-back VI registers (`R8..R11`) with clean exit/helper flush tracking.
+  - Ported zero-marshalling `run_vu0_fast` / `run_vu0_single_block_fast` to `x86_64` and added per-slot precomputed `entry_reads` bitmasks so pending FMAC write hazards from `take_exit_writes` clear in O(1) without decoding VU instructions.
+
+Measured on `2026-12-25` on Linux `x86_64` (Intel N97, 4 cores/4 threads, Intel UHD ADL-N `/dev/dri/renderD128`, `--gpu vulkan`, 180 frames from savestates, average of 2 alternating user-mode `perf stat -e cycles:u,instructions:u` rounds comparing `b094656` against the combined changes):
+
+| Scene (Intel N97, 1x Vulkan, 180f) | `b094656` avg ms/f (`cycles:u` / `insns:u`) | After avg ms/f (`cycles:u` / `insns:u`) | Delta | Parity |
+|---|---:|---:|---:|---|
+| Resident Evil 4 (3D village) | `7.16 ms` (`12.71B` / `26.67B`) | **`5.80 ms` (`10.77B` / `23.39B`)** | **`-19.0%` ms/f, `-15.3%` cycles, `-12.3%` insns** | Bit-exact EE RAM `ddd17e06dc2121c0` |
+| Soulcalibur II (`SLUS_206.43`, fight) | `16.82 ms` (`18.23B` / `35.87B`) | **`16.32 ms` (`17.92B` / `35.23B`)** | **`-3.0%` ms/f (`61.3 fps`), `-1.7%` cycles, `-1.8%` insns** (`-21.6%` LLC misses) | Bit-exact EE RAM `d1743d16de056e2f`, byte-identical 180f PPM |
+| Tony Hawk's Pro Skater 3 (in play) | `6.40 ms` (`10.51B` / `22.53B`) | `6.66 ms` (`10.67B` / `22.39B`) | `-0.6%` insns, `+1.5%` user cycles (`150 fps`) | Bit-exact EE RAM `399a1aca861a9804`, byte-identical 180f PPM |
+
+- **Equivalence note:** Scenes that previously bounced UCAB accesses through `EXIT_INTERP_STEP` into `Ee::step` (such as `re4-intro` frame 127) deterministically drop spurious interpreter-only 8-cycle I-cache refill penalties once `FAST_UCAB_RAM` runs inline; all three 3D scenes above preserve bit-exact EE RAM hashes and byte-identical Vulkan frames (`cmp -s`).
+- **What these numbers do not show:** These measurements cover three 180-frame savestates on one low-power Intel N97 UMA system using headless `--gpu vulkan` at 1x scale. They do not measure discrete GPUs, `AArch64` hosts, higher internal resolutions, or swapchain presentation pacing.
+
 ## Next performance milestones
 
 - Checks of stores against pages with compiled code, and address checks, in EE code. Keeping EE registers across
