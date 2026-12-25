@@ -1933,3 +1933,38 @@ fn tte_ready_prevents_false_poll_wakeup_until_peer_accepts_tte() {
     assert!(!bus.channels[EeChannel::Vif0 as usize].active());
     assert_eq!(peer.upper_log, vec![0x1122_3344_5566_7788]);
 }
+
+#[test]
+fn fastmem_protect_ram_page_tracks_active_window_mask_and_ucab_hole() {
+    use core::sync::atomic::Ordering;
+
+    let mut bus = Bus::new(0, false);
+    if bus.ensure_fastmem().is_none() {
+        // Host page size != 4 KiB (e.g. 16 KiB Apple Silicon): fastmem inactive.
+        return;
+    }
+    assert_eq!(bus.fastmem.window_mask.load(Ordering::Relaxed), 0x1F);
+
+    // Disabling KUSEG (bit 0) and UCAB (bit 2) clears their window mask bits.
+    bus.fastmem_set_window_prot(0x0000_0000, 32 * 1024 * 1024, 0);
+    bus.fastmem_set_window_prot(0x3010_0000, 31 * 1024 * 1024, 0);
+    assert_eq!(bus.fastmem.window_mask.load(Ordering::Relaxed), 0x1A);
+
+    // Protecting/unprotecting a page in the first 1 MiB (phys_page_4k = 10) and
+    // above 1 MiB (phys_page_4k = 300) must not alter `window_mask` or crash on
+    // the unmapped `0x3000_0000..0x300F_FFFF` UCAB hole.
+    bus.fastmem_protect_ram_page(10, true);
+    bus.fastmem_protect_ram_page(10, false);
+    bus.fastmem_protect_ram_page(300, true);
+    bus.fastmem_protect_ram_page(300, false);
+    assert_eq!(bus.fastmem.window_mask.load(Ordering::Relaxed), 0x1A);
+
+    // Re-enabling UCAB restores bit 2 while still skipping the 1 MiB hole for page 10.
+    bus.fastmem_set_window_prot(0x3010_0000, 31 * 1024 * 1024, 3);
+    assert_eq!(bus.fastmem.window_mask.load(Ordering::Relaxed), 0x1E);
+    bus.fastmem_protect_ram_page(10, true);
+    bus.fastmem_protect_ram_page(300, true);
+    bus.fastmem_protect_ram_page(10, false);
+    bus.fastmem_protect_ram_page(300, false);
+    assert_eq!(bus.fastmem.window_mask.load(Ordering::Relaxed), 0x1E);
+}

@@ -324,6 +324,7 @@ impl JitContext {
             self.vu0_call_due = 0;
             let called = bus.vu0_call(self.vu0_call_addr as u16, self.vu0_call_at);
             debug_assert!(called, "VU0 was free when compiled code put the call off");
+            self.follow_deadline(bus.jit_signal_state().1);
         }
     }
 
@@ -5635,14 +5636,21 @@ fn vcallms_addr(word: u32) -> u16 {
     ((word >> 6) as u16 & 0x7FFF).wrapping_mul(8)
 }
 
-/// Puts a `VCALLMS` off: [`JitContext::bus`] runs it, with the cycle noted here. For compiled
-/// code VU0 runs from now on. Goes to `lbl_helper` where the call would move `end`.
+/// Puts a `VCALLMS` off: [`JitContext::bus`] or `vu0_start_and_exec_cop2` runs it
+/// with the cycle noted here. Clamps live `R14` temporarily to `now + vu0_slice`
+/// without shortening `ctx.limit`/`ctx.end`, so if a following COP2 op finishes VU0
+/// inline, the un-clamped limit is restored with zero phantom slice exits.
 fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: i32, lbl_helper: Label) {
-    a.lea_mem(Reg::Rax, Reg::R13, cycles_before);
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_SLICE);
+    a.test_rr64(Reg::Rdx, Reg::Rdx);
+    a.jcc(Cc::E, lbl_helper);
+    a.lea_mem(Reg::Rax, Reg::R13, cycles_before);
     a.add_rr64(Reg::Rdx, Reg::Rax);
-    a.cmp_rm64(Reg::Rdx, Reg::Rbp, OFF_END);
-    a.jcc(Cc::B, lbl_helper);
+    a.cmp_rr64(Reg::Rdx, Reg::R14);
+    let lbl_keep_limit = a.new_label();
+    a.jcc(Cc::Ae, lbl_keep_limit);
+    a.mov_rr64(Reg::R14, Reg::Rdx);
+    a.bind(lbl_keep_limit);
     a.mov_mr64(Reg::Rbp, OFF_VU0_CALL_AT, Reg::Rax);
     a.mov_mi32(Reg::Rbp, OFF_VU0_CALL_ADDR, u32::from(vcallms_addr(word)));
     a.mov_mi8(Reg::Rbp, OFF_VU0_CALL_DUE, 1);
@@ -6227,13 +6235,75 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     // SAFETY: `ctx_ptr`, `ctx.bus_ptr`, and `ctx.gpr_ptr` are uniquely borrowed
     // for the synchronous duration of `EeJit::run_slice`.
     let ctx = unsafe { &mut *ctx_ptr };
-    // SAFETY: `B` is the bus of `EeJit::run_slice`, and only this helper uses it now.
-    let bus = unsafe { ctx.bus::<B>() };
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
 
-    let before = bus.jit_signal_state();
+    // Only `CFC2` and `CTC2` reach other parts than VU0.
+    let control = matches!((raw_word >> 21) & 0x1F, 0x02 | 0x06);
     ctx.stall_delta = 0;
+
+    // Fused deferred `VCALLMS` + COP2 execution: start VU0 and resolve the
+    // following COP2 instruction in one call without prematurely shortening
+    // the machine deadline when VU0 finishes within `ctx.end`.
+    if !control && ctx.vu0_call_due != 0 {
+        ctx.vu0_call_due = 0;
+        let call_addr = ctx.vu0_call_addr as u16;
+        let call_at = ctx.vu0_call_at;
+        // SAFETY: `bus_ptr` points to `B` for `run_slice`, and `vu0_call_due` was just consumed.
+        let bus = unsafe { &mut *ctx.bus_ptr.cast::<B>() };
+        let before_deadline = bus.jit_signal_state().1;
+        let rt_idx = Word(raw_word).rt();
+        let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
+        let eff_end = if ctx.vu0_slice != 0 {
+            ctx.end.min(call_at.saturating_add(ctx.vu0_slice))
+        } else {
+            ctx.end
+        };
+        let (outcome, cur_now) =
+            bus.vu0_start_and_exec_cop2(call_addr, call_at, raw_word, rt_val, now, eff_end);
+        let adv = cur_now.saturating_sub(now);
+        if adv > 0 {
+            ctx.stall_delta = adv;
+            if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= eff_end {
+                ctx.follow_vu0(bus, before_deadline);
+                return 2;
+            }
+        }
+        let status = match outcome {
+            Cop2Outcome::Completed => 0,
+            Cop2Outcome::WriteGpr { rt, value } => {
+                let idx = usize::from(rt) & 0x1F;
+                if idx != 0 {
+                    gprs[idx] = Reg128::from_u32s(value);
+                }
+                0
+            }
+            Cop2Outcome::WriteGpr32 { rt, value } => {
+                let idx = usize::from(rt) & 0x1F;
+                if idx != 0 {
+                    gprs[idx].set_lo_i32(value);
+                }
+                0
+            }
+            Cop2Outcome::Stalled => {
+                if ctx.stall_delta > 0 {
+                    2
+                } else {
+                    1
+                }
+            }
+            Cop2Outcome::Reserved(_)
+            | Cop2Outcome::Branch { .. }
+            | Cop2Outcome::UnknownControlReg { .. } => 1,
+        };
+        ctx.follow_vu0(bus, before_deadline);
+        return status;
+    }
+
+    // SAFETY: `B` is the bus of `EeJit::run_slice`, and only this helper uses it now.
+    let bus = unsafe { ctx.bus::<B>() };
+
+    let before = bus.jit_signal_state();
     // VCALLMS
     if is_vcallms(raw_word) && bus.vu0_call(vcallms_addr(raw_word), now) {
         ctx.follow_vu0(bus, before.1);
@@ -6250,8 +6320,6 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         ctx.follow_vu0(bus, before.1);
         return 0;
     }
-    // Only `CFC2` and `CTC2` reach other parts than VU0.
-    let control = matches!((raw_word >> 21) & 0x1F, 0x02 | 0x06);
     let rt_idx = Word(raw_word).rt();
     let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
 
@@ -10257,6 +10325,31 @@ mod tests {
                 assert!((end..end + 10).contains(&ee.at), "stopped at {}", ee.at);
             }
             assert_eq!(bus.helper_calls, 0);
+        }
+    }
+
+    #[test]
+    fn fused_deferred_vcallms_and_cop2_preserves_deadline() {
+        let mut bus = Vu0MockBus::new();
+        bus.vu0_slice = 500;
+        // VCALLMS 0x40, addiu $2, $2, 1, QMFC2.I $3, $vf01, loop.
+        let qmfc2_i = (0x12u32 << 26) | (0x01 << 21) | (3 << 16) | (1 << 11) | 1;
+        let words = [0x4A00_0238, 0x2442_0001, qmfc2_i, 0x2442_0001, 0x1000_FFFE, 0];
+        bus.write_words(0x1000, &words);
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        for start in [0, 10_000] {
+            bus.deadline = Cycle::MAX;
+            let mut ee = Ee::new();
+            ee.cop0.status = status::CU2;
+            (ee.at, ee.cop0.timer.at) = (start, start);
+            (ee.pc, ee.next_pc) = (0x8000_1000, 0x8000_1004);
+            let target = start + 1_000;
+            jit.run_slice(&mut ee, target, u32::MAX, u32::MAX, &mut bus, |_, b| b.deadline);
+            assert_eq!(bus.vu0_calls.pop(), Some((0x40, start)));
+            // `VCALLMS` lowered the deadline to `start + vu0_slice`, and the fused
+            // `QMFC2.I` path honors that exact deadline identically to non-deferred execution.
+            let expected_end = start + 500;
+            assert!((expected_end..expected_end + 10).contains(&ee.at), "stopped at {}", ee.at);
         }
     }
 

@@ -114,10 +114,12 @@ struct Queue {
 
 impl Queue {
     fn append(&mut self, half: &mut Half) {
-        self.items.extend(half.items.drain(..));
+        if !half.items.is_empty() {
+            self.items.reserve(half.items.len());
+            self.items.extend(half.items.drain(..));
+        }
         if !half.data.is_empty() {
-            let empty = self.free.pop().unwrap_or_default();
-            self.blocks.push_back(std::mem::replace(&mut half.data, empty));
+            self.blocks.push_back(std::mem::take(&mut half.data));
         }
     }
 
@@ -269,6 +271,11 @@ impl GsInput for Tap {
     #[inline]
     fn write_image_qwords(&mut self, qwords: &[u128], now: Cycle) {
         self.gs.write_image_qwords(qwords, now);
+    }
+
+    #[inline]
+    fn write_image_bytes(&mut self, bytes: &[u8], now: Cycle) {
+        self.gs.write_image_bytes(bytes, now);
     }
 
     #[inline]
@@ -761,6 +768,19 @@ impl Pipe {
         if !self.gif_in.items.is_empty() {
             r.gif_stat |= GIF_STAT_BUSY & !0xC00;
         }
+        // Return warm, already-drained DMA staging buffers back to the EE thread
+        // AFTER `run_to(to)` has freed them, preventing `cap == 0` Vec reallocations
+        // on the critical EE thread (`Link::vif_data` / `Link::gif_data`).
+        if batch.vif.data.capacity() == 0
+            && let Some(buf) = self.vif_in.free.pop()
+        {
+            batch.vif.data = buf;
+        }
+        if batch.gif.data.capacity() == 0
+            && let Some(buf) = self.gif_in.free.pop()
+        {
+            batch.gif.data = buf;
+        }
         r.spare = batch;
         r
     }
@@ -1093,8 +1113,48 @@ impl Link {
         }
     }
 
+    fn reclaim_spare(spare_pool: &mut Vec<Batch>, cur_batch: &mut Batch, mut spare: Batch) {
+        if spare.vif.data.capacity() == 0
+            && spare.gif.data.capacity() == 0
+            && spare.vif.items.capacity() == 0
+            && spare.gif.items.capacity() == 0
+        {
+            return;
+        }
+        // If `cur_batch` currently holds no queued bytes and no buffer,
+        // promote the freshly-drained hot buffer directly onto the EE thread.
+        if cur_batch.vif.data.is_empty()
+            && cur_batch.vif.data.capacity() == 0
+            && spare.vif.data.capacity() > 0
+        {
+            std::mem::swap(&mut cur_batch.vif.data, &mut spare.vif.data);
+        }
+        if cur_batch.gif.data.is_empty()
+            && cur_batch.gif.data.capacity() == 0
+            && spare.gif.data.capacity() > 0
+        {
+            std::mem::swap(&mut cur_batch.gif.data, &mut spare.gif.data);
+        }
+        // LIFO stack keeps the hottest 2-4 buffers at the top in L2/L3 while
+        // keeping burst buffers alive without `mmap`/`munmap` page-fault churn.
+        spare_pool.push(spare);
+    }
+
     fn submit(&mut self, to: Cycle, ask: Option<Ask>) {
-        let mut batch = std::mem::replace(&mut self.batch, self.spare.pop().unwrap_or_default());
+        let mut next = self.spare.pop().unwrap_or_default();
+        // Keep hot unused staging buffers pinned on the EE thread instead of
+        // shipping empty `Vec<u8>` allocations to the worker and back.
+        if self.batch.vif.data.is_empty()
+            && self.batch.vif.data.capacity() > next.vif.data.capacity()
+        {
+            std::mem::swap(&mut self.batch.vif.data, &mut next.vif.data);
+        }
+        if self.batch.gif.data.is_empty()
+            && self.batch.gif.data.capacity() > next.gif.data.capacity()
+        {
+            std::mem::swap(&mut self.batch.gif.data, &mut next.gif.data);
+        }
+        let mut batch = std::mem::replace(&mut self.batch, next);
         batch.to = to;
         batch.ask = ask;
         self.stats.batches += 1;
@@ -1102,7 +1162,10 @@ impl Link {
         if self.mode == GfxMode::Threaded && self.worker.is_some() {
             self.held.push(batch);
         } else if let Some(pipe) = self.pipe.as_deref_mut() {
-            self.answers.push_back(pipe.run(batch));
+            let mut r = pipe.run(batch);
+            let spare = std::mem::take(&mut r.spare);
+            Self::reclaim_spare(&mut self.spare, &mut self.batch, spare);
+            self.answers.push_back(r);
         }
     }
 
@@ -1136,7 +1199,8 @@ impl Link {
         self.vu_irqs |= r.vu_irqs;
         self.events.extend(r.events.drain(..));
         self.deliver(gs);
-        self.spare.push(std::mem::take(&mut r.spare));
+        let spare = std::mem::take(&mut r.spare);
+        Self::reclaim_spare(&mut self.spare, &mut self.batch, spare);
         r
     }
 
@@ -1172,7 +1236,13 @@ impl Link {
         }
         self.submit(now, None);
         if let Some(w) = &self.worker {
-            self.answers.extend(w.rx.try_iter());
+            // Reclaim host-only `r.spare` buffers immediately as replies arrive
+            // without altering when guest-visible reply state is applied.
+            while let Ok(mut r) = w.rx.try_recv() {
+                let spare = std::mem::take(&mut r.spare);
+                Self::reclaim_spare(&mut self.spare, &mut self.batch, spare);
+                self.answers.push_back(r);
+            }
         }
         // A batch costs the least when it does not have to wake the worker.
         let asleep = self.answers.len() + self.held.len() == self.in_flight;
@@ -1283,6 +1353,9 @@ impl Link {
 
     fn push(half: &mut Half, bytes: &[u8], at: Cycle, after: u64) {
         let n = (bytes.len() / 16) as u32;
+        if half.data.capacity() == 0 {
+            half.data.reserve(bytes.len().max(4096));
+        }
         half.data.extend_from_slice(bytes);
         if let Some(Item { at: from, after: a, kind: Kind::Data(have) }) = half.items.last_mut()
             && *a == after

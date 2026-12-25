@@ -2593,3 +2593,91 @@ fn build_blend_equation_ext(blend_kind: u8) -> vk::ColorBlendEquationEXT {
         .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
         .alpha_blend_op(vk::BlendOp::ADD)
 }
+
+/// Copies little-endian bytes from `src` into a write-only GPU staging slice
+/// `dst` (`dst.len() * 4 == src.len()`), using non-temporal streaming stores
+/// (`MOVNTDQ`) on x86_64 when `non_temporal` is true and the transfer is large
+/// enough to avoid Read-For-Ownership DRAM traffic and L2/L3 cache pollution on
+/// unified-memory iGPUs. Callers using `non_temporal = true` must call
+/// [`fence_staging_writes`] before handing the buffer to the GPU.
+#[inline]
+pub(crate) fn copy_bytes_to_staging_words(dst: &mut [u32], src: &[u8], non_temporal: bool) {
+    let byte_len = std::mem::size_of_val(dst);
+    debug_assert_eq!(byte_len, src.len());
+    #[cfg(target_arch = "x86_64")]
+    if non_temporal && byte_len >= 256 {
+        use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_stream_si128};
+        let mut d = dst.as_mut_ptr().cast::<u8>();
+        let mut s = src.as_ptr();
+        let mut rem = byte_len;
+        let misalign = (d as usize) & 15;
+        if misalign != 0 {
+            let head = (16 - misalign).min(rem);
+            // SAFETY: `d` and `s` are valid for `rem >= head` bytes and do not overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(s, d, head);
+                d = d.add(head);
+                s = s.add(head);
+            }
+            rem -= head;
+        }
+        while rem >= 64 {
+            // SAFETY: `d` is 16-byte aligned and valid for 64 bytes; `s` is valid for 64 bytes;
+            // SSE2 (`_mm_loadu_si128` / `_mm_stream_si128`) is baseline on x86_64.
+            unsafe {
+                let v0 = _mm_loadu_si128(s.cast::<__m128i>());
+                let v1 = _mm_loadu_si128(s.add(16).cast::<__m128i>());
+                let v2 = _mm_loadu_si128(s.add(32).cast::<__m128i>());
+                let v3 = _mm_loadu_si128(s.add(48).cast::<__m128i>());
+                _mm_stream_si128(d.cast::<__m128i>(), v0);
+                _mm_stream_si128(d.add(16).cast::<__m128i>(), v1);
+                _mm_stream_si128(d.add(32).cast::<__m128i>(), v2);
+                _mm_stream_si128(d.add(48).cast::<__m128i>(), v3);
+                d = d.add(64);
+                s = s.add(64);
+            }
+            rem -= 64;
+        }
+        while rem >= 16 {
+            // SAFETY: `d` is 16-byte aligned and valid for 16 bytes; `s` is valid for 16 bytes.
+            unsafe {
+                let v = _mm_loadu_si128(s.cast::<__m128i>());
+                _mm_stream_si128(d.cast::<__m128i>(), v);
+                d = d.add(16);
+                s = s.add(16);
+            }
+            rem -= 16;
+        }
+        if rem > 0 {
+            // SAFETY: `d` and `s` are valid for `rem` bytes and do not overlap.
+            unsafe {
+                std::ptr::copy_nonoverlapping(s, d, rem);
+            }
+        }
+        return;
+    }
+    let _ = non_temporal;
+    // SAFETY: `dst` and `src` have equal byte length `byte_len` and do not overlap;
+    // little-endian host layout matches `u32::from_le_bytes`.
+    #[cfg(target_endian = "little")]
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), byte_len);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (to, from) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+            *to = u32::from_le_bytes(*from);
+        }
+    }
+}
+
+/// Orders prior non-temporal streaming writes from [`copy_bytes_to_staging_words`]
+/// globally visible before Vulkan queue submission.
+#[inline]
+pub(crate) fn fence_staging_writes() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_sfence` is a baseline SSE instruction with no memory preconditions.
+    unsafe {
+        core::arch::x86_64::_mm_sfence();
+    }
+}

@@ -247,8 +247,9 @@ pub trait GsBackend: Send + Any {
 
     /// Notifies the backend that CPU/DMA transfers modified canonical 4 MB VRAM.
     /// `dirty_pages` is a 512-bit mask of 8 KiB GS VRAM pages touched since the
-    /// last notification (`[u64::MAX; 8]` means check all pages).
-    fn on_vram_write(&mut self, vram: &[u8], dirty_pages: [u64; 8]);
+    /// last notification, and `dirty_blocks[page]` is the exact 32-bit mask of
+    /// modified 256-byte GS blocks inside each set page.
+    fn on_vram_write(&mut self, vram: &[u8], dirty_pages: [u64; 8], dirty_blocks: &[u32; 512]);
 
     /// Submits one completed primitive to the hardware renderer.
     ///
@@ -335,6 +336,7 @@ pub(crate) struct BackendSlot {
     /// Lent by `backend` while triangles are drawn alike.
     pub(crate) lane: Option<Box<TriangleLane>>,
     pub(crate) dirty_pages: [u64; 8],
+    pub(crate) dirty_blocks: [u32; 512],
     pub(crate) transfer_marked: bool,
     pub(crate) draw_state_gen: u64,
     pub(crate) clut_dirty_pages: [u64; 8],
@@ -366,6 +368,30 @@ impl BackendSlot {
         self.get()?;
         self.backend.take()
     }
+
+    /// Flushes `dirty_pages` / `dirty_blocks` directly to the attached backend
+    /// without copying the 2 KiB `dirty_blocks` array onto the stack, then
+    /// clears only the touched page entries (O(dirty_pages)).
+    #[inline]
+    pub(crate) fn flush_vram(&mut self, vram: &[u8]) {
+        let dirty_pages = self.dirty_pages;
+        if let Some(backend) = self.backend.as_deref_mut() {
+            if let Some(mut lane) = self.lane.take() {
+                backend.close_triangles(&mut lane);
+            }
+            backend.on_vram_write(vram, dirty_pages, &self.dirty_blocks);
+            for (word_idx, &word) in dirty_pages.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    self.dirty_blocks[(word_idx << 6) | bit] = 0;
+                }
+            }
+        }
+        self.dirty_pages = [0; 8];
+        self.transfer_marked = false;
+    }
 }
 
 impl Default for BackendSlot {
@@ -374,6 +400,7 @@ impl Default for BackendSlot {
             backend: None,
             lane: None,
             dirty_pages: [0; 8],
+            dirty_blocks: [0; 512],
             transfer_marked: false,
             draw_state_gen: 1,
             clut_dirty_pages: [u64::MAX; 8],

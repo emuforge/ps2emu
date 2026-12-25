@@ -503,6 +503,112 @@ pub fn rect_page_mask(
     mask
 }
 
+/// Marks the exact 256-byte GS VRAM blocks (and their enclosing 8 KiB pages)
+/// touched by transfer rectangle `(sx, sy, w, h)` in `(base_blocks, bw_blocks, psm)`.
+///
+/// Fully covered 8 KiB pages take an O(1) whole-page fast path; partially covered
+/// pages mark only the exact intersecting 256-byte blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn mark_rect_blocks(
+    base_blocks: u32,
+    bw_blocks: u32,
+    psm: Psm,
+    sx: u32,
+    sy: u32,
+    w: u32,
+    h: u32,
+    dirty_pages: &mut [u64; 8],
+    dirty_blocks: &mut [u32; 512],
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let bw_b = bw_blocks.max(1);
+    let (pw, ph) = psm.page_dims();
+    let (bw, bh) = match psm {
+        Psm::Ct32 | Psm::Ct24 | Psm::Ct8H | Psm::Ct4Hl | Psm::Ct4Hh | Psm::Z32 | Psm::Z24 => {
+            (8u32, 8u32)
+        }
+        Psm::Ct16 | Psm::Ct16S | Psm::Z16 | Psm::Z16S => (16u32, 8u32),
+        Psm::Ct8 => (16u32, 16u32),
+        Psm::Ct4 => (32u32, 16u32),
+    };
+    let pages_per_row = match psm {
+        Psm::Ct8 | Psm::Ct4 => (bw_b >> 1).max(1),
+        _ => bw_b,
+    };
+    let w_clamped = w.min(2048);
+    let h_clamped = h.min(2048);
+    let x0 = sx & 0x7FF;
+    let y0 = sy & 0x7FF;
+    let x1 = x0 + w_clamped - 1;
+    let y1 = y0 + h_clamped - 1;
+    let x_start = x0 / pw;
+    let y_start = y0 / ph;
+    let x_end = x1 / pw;
+    let y_end = y1 / ph;
+    let max_x_pages = 2048 / pw;
+    let max_y_pages = 2048 / ph;
+    let base_page = base_blocks >> 5;
+    let base_rem = base_blocks & 31;
+    let z_xor = if matches!(psm, Psm::Z32 | Psm::Z24 | Psm::Z16 | Psm::Z16S) { 24u32 } else { 0 };
+
+    for py_unwrapped in y_start..=y_end.min(y_start + max_y_pages - 1) {
+        let py = py_unwrapped % max_y_pages;
+        let row_base = py * pages_per_row;
+        let ly0 = if py_unwrapped == y_start { y0 % ph } else { 0 };
+        let ly1 = if py_unwrapped == y_end { y1 % ph } else { ph - 1 };
+        let full_y = ly0 == 0 && ly1 == ph - 1;
+        let by0 = (ly0 / bh) as usize;
+        let by1 = (ly1 / bh) as usize;
+        for px_unwrapped in x_start..=x_end.min(x_start + max_x_pages - 1) {
+            let px = px_unwrapped % max_x_pages;
+            let page_idx = row_base + px;
+            let lx0 = if px_unwrapped == x_start { x0 % pw } else { 0 };
+            let lx1 = if px_unwrapped == x_end { x1 % pw } else { pw - 1 };
+            if full_y && lx0 == 0 && lx1 == pw - 1 {
+                let p0 = (base_page + page_idx) as usize & 511;
+                if base_rem == 0 {
+                    dirty_pages[p0 >> 6] |= 1u64 << (p0 & 63);
+                    dirty_blocks[p0] = u32::MAX;
+                } else {
+                    let lo_mask = u32::MAX << base_rem;
+                    let hi_mask = u32::MAX >> (32 - base_rem);
+                    dirty_pages[p0 >> 6] |= 1u64 << (p0 & 63);
+                    dirty_blocks[p0] |= lo_mask;
+                    let p1 = (p0 + 1) & 511;
+                    dirty_pages[p1 >> 6] |= 1u64 << (p1 & 63);
+                    dirty_blocks[p1] |= hi_mask;
+                }
+                continue;
+            }
+            let bx0 = (lx0 / bw) as usize;
+            let bx1 = (lx1 / bw) as usize;
+            let page_blk_base = base_blocks + page_idx * 32;
+            for by in by0..=by1 {
+                for bx in bx0..=bx1 {
+                    let b_in_page = match psm {
+                        Psm::Ct32
+                        | Psm::Ct24
+                        | Psm::Ct8H
+                        | Psm::Ct4Hl
+                        | Psm::Ct4Hh
+                        | Psm::Z32
+                        | Psm::Z24
+                        | Psm::Ct8 => u32::from(BLOCK_32[by][bx]) ^ z_xor,
+                        Psm::Ct16 | Psm::Z16 | Psm::Ct4 => u32::from(BLOCK_16[by][bx]) ^ z_xor,
+                        Psm::Ct16S | Psm::Z16S => u32::from(BLOCK_16S[by][bx]) ^ z_xor,
+                    };
+                    let blk = (page_blk_base + b_in_page) as usize & 0x3FFF;
+                    let p = blk >> 5;
+                    dirty_pages[p >> 6] |= 1u64 << (p & 63);
+                    dirty_blocks[p] |= 1u32 << (blk & 31);
+                }
+            }
+        }
+    }
+}
+
 /// Reads the raw pixel value (width according to `psm`) at `(x, y)`.
 #[inline(always)]
 #[must_use]

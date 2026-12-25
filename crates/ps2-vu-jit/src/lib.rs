@@ -80,6 +80,12 @@ impl VuJit {
         self.catch_up_until_cop2_ready_ex(vu, to, true);
     }
 
+    /// Conservatively reports that VU0 code may contain an `M` bit in fallback mode.
+    #[inline]
+    pub fn vu0_has_m_bit(&self, _vu: &ps2_vu::Vu) -> bool {
+        true
+    }
+
     /// `None`: only x86-64 has this short way.
     pub fn run_to_end_with_release(
         &mut self,
@@ -88,6 +94,28 @@ impl VuJit {
         _: ps2_types::Cycle,
     ) -> Option<ps2_types::Cycle> {
         None
+    }
+
+    /// `None`: fallback implementation.
+    pub fn run_to_end_with_release_at(
+        &mut self,
+        _: &mut ps2_vu::Vu,
+        _: u8,
+        _: ps2_types::Cycle,
+        _: ps2_types::Cycle,
+    ) -> Option<ps2_types::Cycle> {
+        None
+    }
+
+    /// Same as [`Self::catch_up_until_cop2_ready_ex`].
+    pub fn catch_up_until_cop2_ready_at(
+        &mut self,
+        vu: &mut ps2_vu::Vu,
+        _min_commit_at: ps2_types::Cycle,
+        to: ps2_types::Cycle,
+        wait_fdiv: bool,
+    ) {
+        self.catch_up_until_cop2_ready_ex(vu, to, wait_fdiv);
     }
 
     /// Advances VU0 up to `to`, stopping as soon as VU0 finishes running

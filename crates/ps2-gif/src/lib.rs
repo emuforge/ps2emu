@@ -704,24 +704,12 @@ impl Gif {
                     consumed += used;
                     continue;
                 } else if self.tag_flg >= 2 {
-                    // IMAGE batch loop in 64-qword stack chunks.
+                    // Zero-copy IMAGE batch directly from the DMA byte slice.
                     let n = (total_qw - consumed).min(usize::from(self.tag_nloop_rem));
                     if n > 0 {
-                        let mut rem = n;
-                        let mut off = consumed << 4;
-                        let mut buf = [0u128; 64];
-                        while rem > 0 {
-                            let take = rem.min(64);
-                            for (slot, chunk) in buf[..take]
-                                .iter_mut()
-                                .zip(bytes[off..off + (take << 4)].as_chunks::<16>().0)
-                            {
-                                *slot = u128::from_le_bytes(*chunk);
-                            }
-                            gs.write_image_qwords(&buf[..take], now);
-                            off += take << 4;
-                            rem -= take;
-                        }
+                        let start = consumed << 4;
+                        let end = start + (n << 4);
+                        gs.write_image_bytes(&bytes[start..end], now);
                         consumed += n;
                         self.tag_nloop_rem -= n as u16;
                         if self.tag_nloop_rem == 0 {

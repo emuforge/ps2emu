@@ -30,9 +30,28 @@ pub fn start_transfer(vram: &mut [u8], tr: &mut TransferState, dir: u8) {
 }
 
 /// Writes a slice of 128-bit GIF `IMAGE`-mode quadwords (`lo` then `hi`) into
-/// VRAM for an active host-to-local transfer (`TRXDIR == 0`), hoisting register
-/// decoding and per-scanline swizzle math out of the inner loop.
+/// VRAM for an active host-to-local transfer (`TRXDIR == 0`).
 pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u128]) {
+    let mut buf = [[0u8; 16]; 64];
+    for group in qwords.chunks(64) {
+        if tr.trxdir != 0 {
+            break;
+        }
+        for (dst, &qw) in buf[..group.len()].iter_mut().zip(group) {
+            *dst = qw.to_le_bytes();
+        }
+        write_hwreg_chunks(vram, tr, &buf[..group.len()]);
+    }
+}
+
+/// Zero-copy batched GIF `IMAGE`-mode upload from a contiguous 16-byte-aligned
+/// DMA byte slice into VRAM (`TRXDIR == 0`), hoisting register decoding and
+/// per-scanline swizzle math out of the inner loop without `u128` staging.
+pub fn write_hwreg_bytes(vram: &mut [u8], tr: &mut TransferState, bytes: &[u8]) {
+    write_hwreg_chunks(vram, tr, bytes.as_chunks::<16>().0);
+}
+
+fn write_hwreg_chunks(vram: &mut [u8], tr: &mut TransferState, qwords: &[[u8; 16]]) {
     if tr.trxdir != 0 || qwords.is_empty() || vram.len() < crate::vram::VRAM_LEN {
         return;
     }
@@ -52,6 +71,22 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
     // multiples of 4 columns (1 block = 4 columns, 1 page = 128 columns).
     let base_cols = (dbp as usize) * 4;
     const COL_MASK: usize = (crate::vram::VRAM_LEN / 64) - 1;
+    #[inline(always)]
+    fn qw_lo_bytes(qw: &[u8; 16]) -> [u8; 8] {
+        [qw[0], qw[1], qw[2], qw[3], qw[4], qw[5], qw[6], qw[7]]
+    }
+    #[inline(always)]
+    fn qw_hi_bytes(qw: &[u8; 16]) -> [u8; 8] {
+        [qw[8], qw[9], qw[10], qw[11], qw[12], qw[13], qw[14], qw[15]]
+    }
+    #[inline(always)]
+    fn qw_lo_u64(qw: &[u8; 16]) -> u64 {
+        u64::from_le_bytes(qw_lo_bytes(qw))
+    }
+    #[inline(always)]
+    fn qw_hi_u64(qw: &[u8; 16]) -> u64 {
+        u64::from_le_bytes(qw_hi_bytes(qw))
+    }
 
     match dpsm {
         Psm::Ct32 | Psm::Z32 => {
@@ -82,35 +117,35 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                         // lookup per 32 bytes and zero per-pixel bounds checks.
                         if col_row == 0 {
                             while q_idx + 2 <= q_end {
-                                let qw0 = qwords[q_idx];
-                                let qw1 = qwords[q_idx + 1];
+                                let qw0 = &qwords[q_idx];
+                                let qw1 = &qwords[q_idx + 1];
                                 let p = page_y + (cur_x0 >> 6) as usize;
                                 let c = &mut vram_cols[(base_cols
                                     + p * 128
                                     + blk_col[((cur_x0 & 63) >> 3) as usize])
                                     & COL_MASK];
                                 let qs = c.as_chunks_mut::<8>().0;
-                                qs[0] = (qw0 as u64).to_le_bytes();
-                                qs[2] = ((qw0 >> 64) as u64).to_le_bytes();
-                                qs[4] = (qw1 as u64).to_le_bytes();
-                                qs[6] = ((qw1 >> 64) as u64).to_le_bytes();
+                                qs[0] = qw_lo_bytes(qw0);
+                                qs[2] = qw_hi_bytes(qw0);
+                                qs[4] = qw_lo_bytes(qw1);
+                                qs[6] = qw_hi_bytes(qw1);
                                 cur_x0 = (cur_x0 + 8) & 0x7FF;
                                 q_idx += 2;
                             }
                         } else {
                             while q_idx + 2 <= q_end {
-                                let qw0 = qwords[q_idx];
-                                let qw1 = qwords[q_idx + 1];
+                                let qw0 = &qwords[q_idx];
+                                let qw1 = &qwords[q_idx + 1];
                                 let p = page_y + (cur_x0 >> 6) as usize;
                                 let c = &mut vram_cols[(base_cols
                                     + p * 128
                                     + blk_col[((cur_x0 & 63) >> 3) as usize])
                                     & COL_MASK];
                                 let qs = c.as_chunks_mut::<8>().0;
-                                qs[1] = (qw0 as u64).to_le_bytes();
-                                qs[3] = ((qw0 >> 64) as u64).to_le_bytes();
-                                qs[5] = (qw1 as u64).to_le_bytes();
-                                qs[7] = ((qw1 >> 64) as u64).to_le_bytes();
+                                qs[1] = qw_lo_bytes(qw0);
+                                qs[3] = qw_hi_bytes(qw0);
+                                qs[5] = qw_lo_bytes(qw1);
+                                qs[7] = qw_hi_bytes(qw1);
                                 cur_x0 = (cur_x0 + 8) & 0x7FF;
                                 q_idx += 2;
                             }
@@ -118,7 +153,7 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                     }
                     if (cur_x0 & 3) == 0 {
                         while q_idx < q_end {
-                            let qw = qwords[q_idx];
+                            let qw = &qwords[q_idx];
                             let p = page_y + (cur_x0 >> 6) as usize;
                             let c = &mut vram_cols[(base_cols
                                 + p * 128
@@ -126,14 +161,14 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                                 & COL_MASK];
                             let qs = c.as_chunks_mut::<8>().0;
                             let q0 = ((cur_x0 & 7) as usize) | col_row;
-                            qs[q0] = (qw as u64).to_le_bytes();
-                            qs[q0 + 2] = ((qw >> 64) as u64).to_le_bytes();
+                            qs[q0] = qw_lo_bytes(qw);
+                            qs[q0 + 2] = qw_hi_bytes(qw);
                             cur_x0 = (cur_x0 + 4) & 0x7FF;
                             q_idx += 1;
                         }
                     } else {
                         while q_idx < q_end {
-                            let qw = qwords[q_idx];
+                            let qw = &qwords[q_idx];
                             let cur_x2 = (cur_x0 + 2) & 0x7FF;
                             let p0 = page_y + (cur_x0 >> 6) as usize;
                             let c0 = &mut vram_cols[(base_cols
@@ -141,14 +176,14 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                                 + blk_col[((cur_x0 & 63) >> 3) as usize])
                                 & COL_MASK];
                             c0.as_chunks_mut::<8>().0[((cur_x0 & 7) as usize) | col_row] =
-                                (qw as u64).to_le_bytes();
+                                qw_lo_bytes(qw);
                             let p1 = page_y + (cur_x2 >> 6) as usize;
                             let c1 = &mut vram_cols[(base_cols
                                 + p1 * 128
                                 + blk_col[((cur_x2 & 63) >> 3) as usize])
                                 & COL_MASK];
                             c1.as_chunks_mut::<8>().0[((cur_x2 & 7) as usize) | col_row] =
-                                ((qw >> 64) as u64).to_le_bytes();
+                                qw_hi_bytes(qw);
                             cur_x0 = (cur_x0 + 4) & 0x7FF;
                             q_idx += 1;
                         }
@@ -166,9 +201,9 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                         tr.tx = tx as u16;
                     }
                 } else {
-                    let qw = qwords[i];
-                    write_hwreg(vram_arr, tr, qw as u64);
-                    write_hwreg(vram_arr, tr, (qw >> 64) as u64);
+                    let qw = &qwords[i];
+                    write_hwreg(vram_arr, tr, qw_lo_u64(qw));
+                    write_hwreg(vram_arr, tr, qw_hi_u64(qw));
                     i += 1;
                 }
             }
@@ -202,7 +237,7 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                         core::array::from_fn(|k| crate::vram::col_32(col_row, k) << 1);
                     let vram_cols = vram_arr.as_chunks_mut::<64>().0;
                     let mut x = x0;
-                    for &qw in &qwords[i..i + n] {
+                    for bytes in &qwords[i..i + n] {
                         let page = page_y + (x >> 6) as usize;
                         let c = &mut vram_cols[(base_cols
                             + page * 128
@@ -210,7 +245,6 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                             & COL_MASK];
                         let hs = c.as_chunks_mut::<2>().0;
                         let sub = ((x & 15) >> 3) as usize;
-                        let bytes = qw.to_le_bytes();
                         for (lane, &col_half) in cols.iter().enumerate() {
                             hs[(col_half | sub) & 31] = [bytes[lane * 2], bytes[lane * 2 + 1]];
                         }
@@ -229,9 +263,9 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                         tr.tx = tx as u16;
                     }
                 } else {
-                    let qw = qwords[i];
-                    let lo = qw as u64;
-                    let hi = (qw >> 64) as u64;
+                    let qw = &qwords[i];
+                    let lo = qw_lo_u64(qw);
+                    let hi = qw_hi_u64(qw);
                     if tx + 8 <= w && (x0 & 3) == 0 {
                         let y = (dsay + ty) & 0x7FF;
                         write_ct16_quad(vram_arr, dbp, dbw, dpsm, x0, y, lo);
@@ -271,36 +305,32 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                     let vram_cols = vram_arr.as_chunks_mut::<64>().0;
                     let mut x = x0;
                     if sub0 == 0 {
-                        for &qw in &qwords[i..i + n] {
+                        for qw in &qwords[i..i + n] {
                             let page = page_y + (x >> 7) as usize;
                             let c = &mut vram_cols[(base_cols
                                 + page * 128
                                 + blk_col[((x & 127) >> 4) as usize])
                                 & COL_MASK];
                             let ws = c.as_chunks_mut::<4>().0;
-                            let b0 = (qw as u64).to_le_bytes();
-                            let b1 = ((qw >> 64) as u64).to_le_bytes();
                             for (lane, &cw) in cols.iter().enumerate() {
                                 let w = &mut ws[cw & 15];
-                                w[0] = b0[lane];
-                                w[2] = b1[lane];
+                                w[0] = qw[lane];
+                                w[2] = qw[lane + 8];
                             }
                             x = (x + 16) & 0x7FF;
                         }
                     } else {
-                        for &qw in &qwords[i..i + n] {
+                        for qw in &qwords[i..i + n] {
                             let page = page_y + (x >> 7) as usize;
                             let c = &mut vram_cols[(base_cols
                                 + page * 128
                                 + blk_col[((x & 127) >> 4) as usize])
                                 & COL_MASK];
                             let ws = c.as_chunks_mut::<4>().0;
-                            let b0 = (qw as u64).to_le_bytes();
-                            let b1 = ((qw >> 64) as u64).to_le_bytes();
                             for (lane, &cw) in cols.iter().enumerate() {
                                 let w = &mut ws[cw & 15];
-                                w[1] = b0[lane];
-                                w[3] = b1[lane];
+                                w[1] = qw[lane];
+                                w[3] = qw[lane + 8];
                             }
                             x = (x + 16) & 0x7FF;
                         }
@@ -318,9 +348,9 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                         tr.tx = tx as u16;
                     }
                 } else {
-                    let qw = qwords[i];
-                    let lo = qw as u64;
-                    let hi = (qw >> 64) as u64;
+                    let qw = &qwords[i];
+                    let lo = qw_lo_u64(qw);
+                    let hi = qw_hi_u64(qw);
                     if tx + 16 <= w && (x0 & 7) == 0 {
                         let y = (dsay + ty) & 0x7FF;
                         write_ct8_oct(vram_arr, dbp, dbw, x0, y, lo);
@@ -361,19 +391,17 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                     let mut x = x0;
                     let (keep_mask, nib_shift) =
                         if hi_nib { (0x0F0F_0F0Fu32, 4u32) } else { (0xF0F0_F0F0u32, 0u32) };
-                    for &qw in &qwords[i..i + n] {
+                    for qw in &qwords[i..i + n] {
                         let page = page_y + (x >> 7) as usize;
                         let c = &mut vram_cols[(base_cols
                             + page * 128
                             + blk_col[((x & 127) >> 5) as usize])
                             & COL_MASK];
                         let ws = c.as_chunks_mut::<4>().0;
-                        let lo = qw as u64;
-                        let hi = (qw >> 64) as u64;
-                        let w0 = lo as u32;
-                        let w1 = (lo >> 32) as u32;
-                        let w2 = hi as u32;
-                        let w3 = (hi >> 32) as u32;
+                        let w0 = u32::from_le_bytes([qw[0], qw[1], qw[2], qw[3]]);
+                        let w1 = u32::from_le_bytes([qw[4], qw[5], qw[6], qw[7]]);
+                        let w2 = u32::from_le_bytes([qw[8], qw[9], qw[10], qw[11]]);
+                        let w3 = u32::from_le_bytes([qw[12], qw[13], qw[14], qw[15]]);
                         for (lane, &cw) in cols.iter().enumerate() {
                             let slot = &mut ws[cw & 15];
                             let sh = lane * 4;
@@ -399,9 +427,9 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
                         tr.tx = tx as u16;
                     }
                 } else {
-                    let qw = qwords[i];
-                    let lo = qw as u64;
-                    let hi = (qw >> 64) as u64;
+                    let qw = &qwords[i];
+                    let lo = qw_lo_u64(qw);
+                    let hi = qw_hi_u64(qw);
                     if tx + 32 <= w && (x0 & 15) == 0 {
                         let y = (dsay + ty) & 0x7FF;
                         write_ct4_hex(vram_arr, dbp, dbw, x0, y, lo);
@@ -416,12 +444,12 @@ pub fn write_hwreg_qwords(vram: &mut [u8], tr: &mut TransferState, qwords: &[u12
             }
         }
         _ => {
-            for &qw in qwords {
+            for qw in qwords {
                 if tr.trxdir != 0 {
                     break;
                 }
-                write_hwreg(vram_arr, tr, qw as u64);
-                write_hwreg(vram_arr, tr, (qw >> 64) as u64);
+                write_hwreg(vram_arr, tr, qw_lo_u64(qw));
+                write_hwreg(vram_arr, tr, qw_hi_u64(qw));
             }
         }
     }

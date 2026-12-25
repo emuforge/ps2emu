@@ -473,6 +473,7 @@ impl Gs {
             self.backend.last_clut_reload = None;
             self.vram_cpu_dirty = false;
             self.backend.dirty_pages = [0; 8];
+            self.backend.dirty_blocks = [0; 512];
             self.backend.transfer_marked = false;
             if let Some(backend) = self.backend.get() {
                 backend.on_load_state(&self.vram, &self.clut);
@@ -519,6 +520,7 @@ impl Gs {
             b.on_load_state(&self.vram, &self.clut);
         }
         backend.dirty_pages = [0; 8];
+        backend.dirty_blocks = [0; 512];
         backend.transfer_marked = false;
         backend.draw_state_gen = 1;
         backend.clut_dirty_pages = [u64::MAX; 8];
@@ -539,6 +541,7 @@ impl Gs {
     /// altering guest GS state.
     pub fn take_backend(&mut self) -> Option<Box<dyn GsBackend>> {
         self.backend.dirty_pages = [0; 8];
+        self.backend.dirty_blocks = [0; 512];
         self.backend.transfer_marked = false;
         self.backend.take()
     }
@@ -561,20 +564,34 @@ impl Gs {
         }
         let (w, h) = self.transfer.size();
         let (dsax, dsay) = self.transfer.dst_pos();
-        let mask = vram::rect_page_mask(
-            self.transfer.dbp(),
-            self.transfer.dbw(),
-            self.transfer.dpsm(),
-            dsax,
-            dsay,
-            w,
-            h,
-        );
-        for (dst, src) in self.backend.clut_dirty_pages.iter_mut().zip(mask) {
-            *dst |= src;
-        }
         if self.backend.is_some() {
-            for (dst, src) in self.backend.dirty_pages.iter_mut().zip(mask) {
+            let mut pages = [0u64; 8];
+            vram::mark_rect_blocks(
+                self.transfer.dbp(),
+                self.transfer.dbw(),
+                self.transfer.dpsm(),
+                dsax,
+                dsay,
+                w,
+                h,
+                &mut pages,
+                &mut self.backend.dirty_blocks,
+            );
+            for i in 0..8 {
+                self.backend.clut_dirty_pages[i] |= pages[i];
+                self.backend.dirty_pages[i] |= pages[i];
+            }
+        } else {
+            let mask = vram::rect_page_mask(
+                self.transfer.dbp(),
+                self.transfer.dbw(),
+                self.transfer.dpsm(),
+                dsax,
+                dsay,
+                w,
+                h,
+            );
+            for (dst, src) in self.backend.clut_dirty_pages.iter_mut().zip(mask) {
                 *dst |= src;
             }
         }
@@ -586,12 +603,7 @@ impl Gs {
         if !self.vram_cpu_dirty {
             return;
         }
-        let dirty_pages = self.backend.dirty_pages;
-        if let Some(b) = self.backend.get() {
-            b.on_vram_write(&self.vram, dirty_pages);
-        }
-        self.backend.dirty_pages = [0; 8];
-        self.backend.transfer_marked = false;
+        self.backend.flush_vram(&self.vram);
         self.vram_cpu_dirty = false;
     }
 
@@ -1671,6 +1683,15 @@ impl GsInput for Gs {
         }
     }
 
+    fn write_image_bytes(&mut self, bytes: &[u8], now: Cycle) {
+        self.catch_up(now);
+        if self.transfer.trxdir == 0 && bytes.len() >= 16 {
+            self.mark_current_transfer_dirty();
+            self.vram_cpu_dirty = true;
+            transfer::write_hwreg_bytes(&mut self.vram, &mut self.transfer, bytes);
+        }
+    }
+
     fn read_image(&mut self, now: Cycle) -> Option<u64> {
         self.catch_up(now);
         // ps2tek ("GS Transfers"): BUSDIR must be set for VRAM->GIF.
@@ -1887,7 +1908,7 @@ mod tests {
         fn config(&self) -> GsRenderConfig {
             GsRenderConfig::default()
         }
-        fn on_vram_write(&mut self, _: &[u8], _: [u64; 8]) {}
+        fn on_vram_write(&mut self, _: &[u8], _: [u64; 8], _: &[u32; 512]) {}
         fn on_draw(&mut self, prim: &GsDrawPrim, _: &[u8], clut: &ClutCache) -> bool {
             // Alpha above 80h may not join the others, as in some blend equations.
             let high = prim.vertices.iter().any(|v| v.a > 0x80);
@@ -3168,5 +3189,93 @@ mod tests {
             0x1234,
             "large Sprite with span >= 2048 px must clear Z inside SCISSOR"
         );
+    }
+
+    #[test]
+    fn mark_rect_blocks_covers_every_pixel_across_all_psms_and_unaligned_bases() {
+        let psms = [
+            Psm::Ct32,
+            Psm::Ct24,
+            Psm::Ct16,
+            Psm::Ct16S,
+            Psm::Ct8,
+            Psm::Ct4,
+            Psm::Z32,
+            Psm::Z24,
+            Psm::Z16,
+            Psm::Z16S,
+        ];
+        let cases: &[(u32, u32, u32, u32, u32, u32)] = &[
+            (0, 2, 0, 0, 128, 64),   // full multi-page aligned
+            (7, 2, 0, 0, 128, 64),   // full multi-page unaligned base_blocks
+            (19, 4, 5, 3, 41, 29),   // partial sub-page unaligned base_blocks
+            (32, 1, 60, 28, 16, 12), // straddling page boundary
+        ];
+        for psm in psms {
+            for &(base_blocks, bw_blocks, sx, sy, w, h) in cases {
+                let mut pages = [0u64; 8];
+                let mut blocks = [0u32; 512];
+                vram::mark_rect_blocks(
+                    base_blocks,
+                    bw_blocks,
+                    psm,
+                    sx,
+                    sy,
+                    w,
+                    h,
+                    &mut pages,
+                    &mut blocks,
+                );
+                // Every pixel in the rect must land in a marked 256-byte block and page.
+                for y in sy..sy + h {
+                    for x in sx..sx + w {
+                        let (word_addr, _) =
+                            vram::pixel_location(base_blocks, bw_blocks, psm, x & 0x7FF, y & 0x7FF);
+                        let blk = (word_addr / vram::WORDS_PER_BLOCK) & 0x3FFF;
+                        let page = blk >> 5;
+                        assert_ne!(
+                            pages[page >> 6] & (1u64 << (page & 63)),
+                            0,
+                            "missing dirty page for {psm:?} base={base_blocks} ({x},{y})"
+                        );
+                        assert_ne!(
+                            blocks[page] & (1u32 << (blk & 31)),
+                            0,
+                            "missing dirty block for {psm:?} base={base_blocks} ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn write_hwreg_bytes_matches_write_hwreg_qwords_exact() {
+        for (psm, bw, w, h) in [
+            (Psm::Ct32, 2u64, 64u64, 16u64),
+            (Psm::Ct16, 2, 64, 16),
+            (Psm::Ct8, 2, 128, 16),
+            (Psm::Ct4, 2, 128, 16),
+        ] {
+            let mut gs_qw = Gs::new();
+            let mut gs_bytes = Gs::new();
+            let bitblt = (bw << 48) | (u64::from(psm as u8) << 56);
+            let trxreg = w | (h << 32);
+            for gs in [&mut gs_qw, &mut gs_bytes] {
+                gs.write_reg(reg::BITBLTBUF, bitblt, 0);
+                gs.write_reg(reg::TRXPOS, 0, 0);
+                gs.write_reg(reg::TRXREG, trxreg, 0);
+                gs.write_reg(reg::TRXDIR, 0, 0);
+            }
+            let total_bytes = ((w * h * u64::from(psm.transfer_bpp())) / 8) as usize;
+            let raw: Vec<u8> =
+                (0..total_bytes).map(|i| (i.wrapping_mul(73) ^ 0x5A) as u8).collect();
+            let qws: Vec<u128> =
+                raw.as_chunks::<16>().0.iter().map(|c| u128::from_le_bytes(*c)).collect();
+            gs_qw.write_image_qwords(&qws, 10);
+            gs_bytes.write_image_bytes(&raw, 10);
+            assert_eq!(gs_bytes.vram, gs_qw.vram, "VRAM mismatch for {psm:?}");
+            assert_eq!(gs_bytes.transfer, gs_qw.transfer, "transfer cursor mismatch for {psm:?}");
+        }
     }
 }

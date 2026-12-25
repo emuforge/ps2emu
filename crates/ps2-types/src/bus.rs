@@ -208,6 +208,23 @@ pub trait EeBus: Device {
         (outcome, cur_now)
     }
 
+    /// Starts a deferred `VCALLMS` at `(call_addr, call_at)` and immediately
+    /// executes the following COP2 instruction up to `limit`, avoiding
+    /// unnecessary deadline shortening when VU0 finishes within `limit`.
+    #[inline]
+    fn vu0_start_and_exec_cop2(
+        &mut self,
+        call_addr: u16,
+        call_at: Cycle,
+        word: u32,
+        rt_value: [u32; 4],
+        now: Cycle,
+        limit: Cycle,
+    ) -> (Cop2Outcome, Cycle) {
+        let _ = self.vu0_call(call_addr, call_at);
+        self.exec_cop2_with_limit(word, rt_value, now, limit)
+    }
+
     /// Fast-path 32-bit read for free-running side-effect-free EE I/O registers
     /// (such as ungated, non-IRQ `T0_COUNT..T3_COUNT` polling loops). Returns
     /// `(value, next_tick_ee_cycle)` where `next_tick_ee_cycle` is the earliest

@@ -144,6 +144,18 @@ pub trait GsInput {
             self.write_image((qw >> 64) as u64, now);
         }
     }
+    /// Zero-copy batched 16-byte-aligned image bytes for a GIF `IMAGE` mode
+    /// transfer (little-endian low 64 bits then high 64 bits per quadword).
+    /// Defaults to chunking into [`Self::write_image_qwords`].
+    fn write_image_bytes(&mut self, bytes: &[u8], now: Cycle) {
+        let mut buf = [0u128; 64];
+        for chunk_group in bytes.as_chunks::<16>().0.chunks(64) {
+            for (slot, qw) in buf[..chunk_group.len()].iter_mut().zip(chunk_group) {
+                *slot = u128::from_le_bytes(*qw);
+            }
+            self.write_image_qwords(&buf[..chunk_group.len()], now);
+        }
+    }
     /// The vertices of one GIFtag, or as many as have come: whole vertices of `layout`.
     /// `q` is the GIF's Q before them.
     fn kick_vertices(&mut self, layout: VertexLayout, vertices: &[u8], mut q: u32, now: Cycle) {

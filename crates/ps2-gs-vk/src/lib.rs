@@ -214,19 +214,16 @@ pub struct VulkanGsBackend {
     /// `pending_dirty_rts` or `rt_meta` (for O(1) `find_overlapping_dirty_rt` rejection).
     dirty_rt_pages: [u64; 8],
     cmd_run_cursor: usize,
-    /// 512-bit summary mask of 8 KiB GS VRAM pages with at least one dirty 256-byte block.
-    dirty_vram_pages: [u64; 8],
-    /// Per-page 32-bit mask of dirty 256-byte GS blocks (`512 * 32 * 256 = 4 MiB`).
-    dirty_vram_blocks: [u32; 512],
-    has_dirty_vram_pages: bool,
+    /// Whether a full 4 MiB VRAM upload from canonical `Gs::vram` is pending
+    /// (after power-on or savestate load).
+    initial_vram_upload_pending: bool,
     /// 512-bit mask of VRAM pages referenced by queued draws in `self.batch.runs`.
     sampled_vram_pages: [u64; 8],
     /// 512-bit mask of VRAM pages targeted as color RTs by queued draws in `self.batch.runs`.
     queued_rt_pages: [u64; 8],
     /// 512-bit mask of VRAM pages overwritten in GPU `vram_buf` by RT->VRAM syncs
-    /// (so `cpu_vram_shadow` no longer reflects GPU `vram_buf` for these pages).
+    /// (so CPU `Gs::vram` may lag GPU `vram_buf` for these pages until read back).
     gpu_overwritten_vram_pages: [u64; 8],
-    cpu_vram_shadow: Vec<u8>,
     /// Total GPU flushes executed (useful for diagnostics/benchmarks).
     pub flush_count: u64,
     /// Total hardware vertices rasterized.
@@ -316,13 +313,10 @@ impl VulkanGsBackend {
             pending_dirty_rts: HashMap::new(),
             dirty_rt_pages: [0; 8],
             cmd_run_cursor: 0,
-            dirty_vram_pages: [u64::MAX; 8],
-            dirty_vram_blocks: [u32::MAX; 512],
-            has_dirty_vram_pages: true,
+            initial_vram_upload_pending: true,
             sampled_vram_pages: [0; 8],
             queued_rt_pages: [0; 8],
             gpu_overwritten_vram_pages: [0; 8],
-            cpu_vram_shadow: vec![0u8; VRAM_LEN],
             flush_count: 0,
             total_vertices: 0,
             total_vram_upload_bytes: 0,
@@ -648,13 +642,16 @@ impl VulkanGsBackend {
         }
     }
 
-    /// Copies one contiguous dirty block run `[start_blk..end_blk)` into
-    /// `self.batch.vram_stage` (without stalling on Vulkan) and appends a `FrameCmd::VramCopy`.
-    fn stage_vram_copy_run(&mut self, start_blk: usize, end_blk: usize) {
+    /// Copies one contiguous dirty 256-byte block run `[start_blk..end_blk)` directly
+    /// from canonical `vram` into `self.batch.vram_stage` (lent Vulkan `HostUpload`
+    /// memory) and appends a `FrameCmd::VramCopy`.
+    fn stage_vram_copy_run(&mut self, vram: &[u8], start_blk: usize, end_blk: usize) {
         let dst_off = start_blk * 256;
         let len = (end_blk - start_blk) * 256;
         let src_off = self.batch.vram_stage.len() * 4;
-        self.batch.vram_stage.extend_from_bytes(&self.cpu_vram_shadow[dst_off..dst_off + len]);
+        let non_temporal = self.batch.vram_stage.is_in_lent();
+        let dst = self.batch.vram_stage.grow(len / 4);
+        vulkan::copy_bytes_to_staging_words(dst, &vram[dst_off..dst_off + len], non_temporal);
         self.total_vram_upload_bytes += len as u64;
         self.batch.frame_cmds.push(FrameCmd::VramCopy {
             src_off: src_off as u64,
@@ -663,31 +660,40 @@ impl VulkanGsBackend {
         });
     }
 
-    /// Snapshots all currently set 256-byte blocks in `self.dirty_vram_blocks`
-    /// from `self.cpu_vram_shadow` into `self.batch.vram_stage` and appends
-    /// coalesced `FrameCmd::VramCopy` entries in chronological order.
-    fn commit_dirty_vram_copies(&mut self) {
-        if !self.has_dirty_vram_pages {
-            return;
+    /// Stages a full 4 MiB initial VRAM upload directly from canonical `vram` if
+    /// one is pending (after init or savestate load).
+    #[inline]
+    fn ensure_initial_vram_uploaded(&mut self, vram: &[u8]) {
+        if self.initial_vram_upload_pending && vram.len() >= VRAM_LEN {
+            self.initial_vram_upload_pending = false;
+            self.stage_vram_copy_run(vram, 0, VRAM_LEN / 256);
         }
+    }
+
+    /// Coalesces set 256-byte blocks in `dirty_pages` / `dirty_blocks` and stages
+    /// them directly from canonical `vram` into `self.batch.vram_stage` in one pass.
+    fn stage_dirty_vram_blocks(
+        &mut self,
+        vram: &[u8],
+        dirty_pages: [u64; 8],
+        dirty_blocks: &[u32; 512],
+    ) {
         let mut run_start: Option<usize> = None;
         let mut run_end: usize = 0;
 
-        for word_idx in 0..8usize {
-            let mut w = self.dirty_vram_pages[word_idx];
+        for (word_idx, &word) in dirty_pages.iter().enumerate() {
+            let mut w = word;
             if w == 0 {
                 if let Some(rs) = run_start.take() {
-                    self.stage_vram_copy_run(rs, run_end);
+                    self.stage_vram_copy_run(vram, rs, run_end);
                 }
                 continue;
             }
-            self.dirty_vram_pages[word_idx] = 0;
             while w != 0 {
                 let bit_idx = w.trailing_zeros() as usize;
                 w &= w - 1;
                 let page = (word_idx << 6) | bit_idx;
-                let mut bmask = self.dirty_vram_blocks[page];
-                self.dirty_vram_blocks[page] = 0;
+                let mut bmask = dirty_blocks[page];
                 if bmask == 0 {
                     continue;
                 }
@@ -697,7 +703,7 @@ impl VulkanGsBackend {
                         run_end = page_blk_base + 32;
                     } else {
                         if let Some(rs) = run_start.take() {
-                            self.stage_vram_copy_run(rs, run_end);
+                            self.stage_vram_copy_run(vram, rs, run_end);
                         }
                         run_start = Some(page_blk_base);
                         run_end = page_blk_base + 32;
@@ -719,7 +725,7 @@ impl VulkanGsBackend {
                         run_end = span_end;
                     } else {
                         if let Some(rs) = run_start.take() {
-                            self.stage_vram_copy_run(rs, run_end);
+                            self.stage_vram_copy_run(vram, rs, run_end);
                         }
                         run_start = Some(span_start);
                         run_end = span_end;
@@ -728,16 +734,17 @@ impl VulkanGsBackend {
             }
         }
         if let Some(rs) = run_start {
-            self.stage_vram_copy_run(rs, run_end);
+            self.stage_vram_copy_run(vram, rs, run_end);
         }
-        self.has_dirty_vram_pages = false;
     }
 
     /// Finalizes the current `FrameBatch`, swaps in a recycled empty batch,
     /// and resets per-batch frontend staging caches.
     fn take_batch(&mut self) -> FrameBatch {
         self.close_open_draw_runs();
-        self.commit_dirty_vram_copies();
+        if !self.batch.vram_stage.is_empty() && self.batch.vram_stage.is_in_lent() {
+            vulkan::fence_staging_writes();
+        }
         if !self.batch.frame_cmds.is_empty() {
             self.flush_count += 1;
             self.total_vertices += self.batch.vertex_count;
@@ -863,12 +870,14 @@ impl VulkanGsBackend {
 
     fn render_display_impl(
         &mut self,
+        vram: &[u8],
         circuit: DisplayCircuit,
         interlaced_frame: bool,
         odd_field: bool,
         out_rgba: &mut Vec<u8>,
         pipelined: bool,
     ) -> Option<(u32, u32)> {
+        self.ensure_initial_vram_uploaded(vram);
         if !pipelined {
             self.drain_pipelined();
             let batch = self.take_batch();
@@ -1126,9 +1135,6 @@ impl GsBackend for VulkanGsBackend {
             self.pending_dirty_rts.clear();
             self.dirty_rt_pages = [0; 8];
             self.active_scale = config.render_scale;
-            self.dirty_vram_pages = [u64::MAX; 8];
-            self.dirty_vram_blocks = [u32::MAX; 512];
-            self.has_dirty_vram_pages = true;
         } else {
             let _ = self.cmd_tx.send(GsCmd::SetConfig {
                 batch: None,
@@ -1144,12 +1150,17 @@ impl GsBackend for VulkanGsBackend {
         self.config
     }
 
-    fn on_vram_write(&mut self, vram: &[u8], dirty_pages: [u64; 8]) {
+    fn on_vram_write(&mut self, vram: &[u8], dirty_pages: [u64; 8], dirty_blocks: &[u32; 512]) {
         if vram.len() < VRAM_LEN {
             return;
         }
-        // Only inspect 8 KiB pages marked in `dirty_pages`, tracking exact changed
-        // 256-byte GS blocks so small CLUT/sprite uploads do not copy full 8 KiB pages.
+        if self.initial_vram_upload_pending {
+            // Stage the initial full-VRAM upload now so zero-copy display paths
+            // (`render_display_dmabuf` / `render_display_shared`) cannot observe
+            // uninitialized GPU VRAM when a title uploads pixels before its first draw.
+            self.ensure_initial_vram_uploaded(vram);
+            return;
+        }
         let mut changed = [0u64; 8];
         let mut any_changed = false;
         let mut overlaps_queued = false;
@@ -1162,36 +1173,21 @@ impl GsBackend for VulkanGsBackend {
                 let bit_idx = w.trailing_zeros() as usize;
                 w &= w - 1;
                 let page = (word_idx << 6) | bit_idx;
-                let off = page * 8192;
-                let bit = 1u64 << bit_idx;
-                let gpu_stale = (self.gpu_overwritten_vram_pages[word_idx] & bit) != 0;
-                let mut bmask = 0u32;
-                if gpu_stale {
-                    self.cpu_vram_shadow[off..off + 8192].copy_from_slice(&vram[off..off + 8192]);
-                    bmask = u32::MAX;
-                    self.gpu_overwritten_vram_pages[word_idx] &= !bit;
-                } else {
-                    for b in 0..32usize {
-                        let bo = off + b * 256;
-                        let src = &vram[bo..bo + 256];
-                        let dst = &mut self.cpu_vram_shadow[bo..bo + 256];
-                        if src != &*dst {
-                            dst.copy_from_slice(src);
-                            bmask |= 1u32 << b;
-                        }
-                    }
+                let bmask = dirty_blocks[page];
+                if bmask == 0 {
+                    continue;
                 }
-                if bmask != 0 {
-                    changed[word_idx] |= bit;
-                    self.dirty_vram_pages[word_idx] |= bit;
-                    self.dirty_vram_blocks[page] |= bmask;
-                    any_changed = true;
-                    if has_runs && (self.sampled_vram_pages[word_idx] & bit) != 0 {
-                        overlaps_queued = true;
-                    }
-                    if has_frame_draws && (self.queued_rt_pages[word_idx] & bit) != 0 {
-                        overlaps_rt = true;
-                    }
+                let bit = 1u64 << bit_idx;
+                if bmask == u32::MAX {
+                    self.gpu_overwritten_vram_pages[word_idx] &= !bit;
+                }
+                changed[word_idx] |= bit;
+                any_changed = true;
+                if has_runs && (self.sampled_vram_pages[word_idx] & bit) != 0 {
+                    overlaps_queued = true;
+                }
+                if has_frame_draws && (self.queued_rt_pages[word_idx] & bit) != 0 {
+                    overlaps_rt = true;
                 }
             }
         }
@@ -1203,7 +1199,6 @@ impl GsBackend for VulkanGsBackend {
         if overlaps_rt || overlaps_queued {
             self.close_open_draw_runs();
         }
-        self.has_dirty_vram_pages = true;
 
         // CPU VRAM is now newer than any cached GPU RT whose active page range was
         // overwritten: clear `dirty_in_vram` and mark `needs_vram_upload` so future
@@ -1275,6 +1270,9 @@ impl GsBackend for VulkanGsBackend {
             self.last_rt_mark = None;
             self.rebuild_dirty_rt_pages();
         }
+        // Stage modified 256-byte block runs directly from hot `Gs::vram` into
+        // the lent Vulkan `HostUpload` buffer (zero `cpu_vram_shadow` copy).
+        self.stage_dirty_vram_blocks(vram, changed, dirty_blocks);
         if self.batch.vram_stage.len() >= 4 * 1024 * 1024 {
             self.submit_batch_async();
         }
@@ -1299,15 +1297,8 @@ impl GsBackend for VulkanGsBackend {
         self.batch.idx_staging = std::mem::take(&mut lane.indices);
     }
 
-    fn on_draw(&mut self, prim: &GsDrawPrim, _vram: &[u8], clut: &ClutCache) -> bool {
-        // Snapshot any newly uploaded CPU VRAM pages into `frame_cmds` before
-        // queuing draws that may sample them. `on_vram_write` already closed
-        // open draw runs if any dirty page overlapped queued sampled textures
-        // or render targets, so non-overlapping uploads can hoist safely ahead
-        // of the open `DrawRuns` without splitting the Vulkan render pass.
-        if self.has_dirty_vram_pages {
-            self.commit_dirty_vram_copies();
-        }
+    fn on_draw(&mut self, prim: &GsDrawPrim, vram: &[u8], clut: &ClutCache) -> bool {
+        self.ensure_initial_vram_uploaded(vram);
         let fb_psm = prim.ctx.frame_psm();
         let fbp_pages = (prim.ctx.frame & 0x1FF) as u32;
         let fbw_blocks = prim.ctx.frame_width_blocks().max(1);
@@ -1799,6 +1790,7 @@ impl GsBackend for VulkanGsBackend {
             return;
         }
         let read = rect_page_mask(sbp, sbw, spsm, sx, sy, w, h);
+        self.ensure_initial_vram_uploaded(vram);
         // Color and Z that only a target holds go to the GPU's VRAM first.
         self.sync_dirty_targets(&read);
         let newer = self.gpu_overwritten_vram_pages;
@@ -1824,12 +1816,12 @@ impl GsBackend for VulkanGsBackend {
         let covered = (0..512usize).filter(|p| pages[p >> 6] >> (p & 63) & 1 != 0);
         for (page, bytes) in covered.zip(fresh.as_chunks::<8192>().0) {
             vram[page * 8192..][..8192].copy_from_slice(bytes);
-            self.cpu_vram_shadow[page * 8192..][..8192].copy_from_slice(bytes);
             self.gpu_overwritten_vram_pages[page >> 6] &= !(1 << (page & 63));
         }
     }
 
-    fn snapshot_vram(&mut self, _vram: &[u8]) -> Option<Vec<u8>> {
+    fn snapshot_vram(&mut self, vram: &[u8]) -> Option<Vec<u8>> {
+        self.ensure_initial_vram_uploaded(vram);
         // The worker writes the targets to its VRAM only for the readback, so
         // they stay dirty here.
         let targets = self.dirty_targets(&[u64::MAX; 8]);
@@ -1863,33 +1855,33 @@ impl GsBackend for VulkanGsBackend {
             let _ = rx.recv();
         }
         if vram.len() >= VRAM_LEN {
-            self.cpu_vram_shadow[..VRAM_LEN].copy_from_slice(&vram[..VRAM_LEN]);
+            self.stage_vram_copy_run(vram, 0, VRAM_LEN / 256);
+            self.initial_vram_upload_pending = false;
+        } else {
+            self.initial_vram_upload_pending = true;
         }
-        self.dirty_vram_pages = [u64::MAX; 8];
-        self.dirty_vram_blocks = [u32::MAX; 512];
-        self.has_dirty_vram_pages = true;
     }
 
     fn render_display(
         &mut self,
-        _vram: &[u8],
+        vram: &[u8],
         circuit: DisplayCircuit,
         interlaced_frame: bool,
         odd_field: bool,
         out_rgba: &mut Vec<u8>,
     ) -> Option<(u32, u32)> {
-        self.render_display_impl(circuit, interlaced_frame, odd_field, out_rgba, false)
+        self.render_display_impl(vram, circuit, interlaced_frame, odd_field, out_rgba, false)
     }
 
     fn render_display_pipelined(
         &mut self,
-        _vram: &[u8],
+        vram: &[u8],
         circuit: DisplayCircuit,
         interlaced_frame: bool,
         odd_field: bool,
         out_rgba: &mut Vec<u8>,
     ) -> Option<(u32, u32)> {
-        self.render_display_impl(circuit, interlaced_frame, odd_field, out_rgba, true)
+        self.render_display_impl(vram, circuit, interlaced_frame, odd_field, out_rgba, true)
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -2521,11 +2513,12 @@ mod tests {
         let mut backend =
             VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
         // Verify CPU-side `batch.vram_stage` multi-upload appends cleanly without stalling.
-        backend.cpu_vram_shadow[0..256].fill(0xA5);
-        backend.cpu_vram_shadow[256..512].fill(0x5A);
-        backend.stage_vram_copy_run(0, 1);
+        let mut vram = vec![0u8; VRAM_LEN];
+        vram[0..256].fill(0xA5);
+        vram[256..512].fill(0x5A);
+        backend.stage_vram_copy_run(&vram, 0, 1);
         assert_eq!(backend.batch.vram_stage.len(), 64);
-        backend.stage_vram_copy_run(1, 2);
+        backend.stage_vram_copy_run(&vram, 1, 2);
         assert_eq!(backend.batch.vram_stage.len(), 128);
         assert!(backend.batch.vram_stage[..64].iter().all(|&w| w == 0xA5A5_A5A5));
         assert!(backend.batch.vram_stage[64..].iter().all(|&w| w == 0x5A5A_5A5A));

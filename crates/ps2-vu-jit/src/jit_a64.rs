@@ -899,6 +899,34 @@ impl VuJit {
         self.catch_up_until_cop2_ready_ex(vu, to, true);
     }
 
+    /// Conservatively reports that VU0 code may contain an `M` bit on AArch64.
+    #[inline]
+    pub fn vu0_has_m_bit(&self, _vu: &Vu) -> bool {
+        true
+    }
+
+    /// Same as [`Self::catch_up_until_cop2_ready_ex`] (accepting `min_commit_at` for API parity).
+    pub fn catch_up_until_cop2_ready_at(
+        &mut self,
+        vu: &mut Vu,
+        _min_commit_at: Cycle,
+        to: Cycle,
+        wait_fdiv: bool,
+    ) {
+        self.catch_up_until_cop2_ready_ex(vu, to, wait_fdiv);
+    }
+
+    /// Same as [`Self::run_to_end_with_release`] (accepting `min_commit_at` for API parity).
+    pub fn run_to_end_with_release_at(
+        &mut self,
+        vu: &mut Vu,
+        vf: u8,
+        _min_commit_at: Cycle,
+        limit: Cycle,
+    ) -> Option<Cycle> {
+        self.run_to_end_with_release(vu, vf, limit)
+    }
+
     /// Runs VU0 to its program's end when that is one block and a waiting `QMTC2.I` to `vf`
     /// can proceed after the `E`-bit pair. Returns the cycle at which `QMTC2.I` may proceed.
     pub fn run_to_end_with_release(&mut self, vu: &mut Vu, vf: u8, limit: Cycle) -> Option<Cycle> {

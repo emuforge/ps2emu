@@ -358,18 +358,23 @@ impl Stateful for BusMem {
 
 /// Non-serialized optional [`FastmemControl`] ignored by `PartialEq` and `Clone`.
 #[derive(Default)]
-struct CachedFastmem(Option<FastmemControl>);
+struct CachedFastmem {
+    ctrl: Option<FastmemControl>,
+    /// Bitmask of enabled user-accessible RAM alias windows:
+    /// bit 0 = `0x0000_0000`, bit 1 = `0x2000_0000`, bit 2 = `0x3010_0000..0x3200_0000`.
+    window_mask: core::sync::atomic::AtomicU8,
+}
 
 impl Clone for CachedFastmem {
     #[inline]
     fn clone(&self) -> Self {
-        Self(None)
+        Self::default()
     }
 }
 
 impl fmt::Debug for CachedFastmem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("CachedFastmem").field(&self.0.is_some()).finish()
+        f.debug_tuple("CachedFastmem").field(&self.ctrl.is_some()).finish()
     }
 }
 
@@ -534,7 +539,7 @@ impl Bus {
     /// accelerated `0x3000_0000`, KSEG0 `0x8000_0000`, KSEG1 `0xA000_0000`, and
     /// 16 KiB scratchpad at `0x7000_0000`) and returns the arena base pointer.
     pub fn ensure_fastmem(&mut self) -> Option<*mut u8> {
-        if let Some(ctrl) = &self.fastmem.0 {
+        if let Some(ctrl) = &self.fastmem.ctrl {
             return Some(ctrl.arena_base());
         }
         if self.ram.len() != RAM_LEN || self.scratchpad.len() != SCRATCHPAD_LEN {
@@ -554,10 +559,15 @@ impl Bus {
         let mut ram_reg = regions.pop()?;
         ram_reg.copy_from_slice(self.ram.as_slice());
         spr_reg.copy_from_slice(self.scratchpad.as_slice());
+        // PS2 BIOS leaves 0x3000_0000..0x300F_FFFF unmapped; scratchpad stays
+        // PROT_NONE so SPR DMA bursts never trigger mprotect.
+        let _ = ctrl.protect_alias(0x3000_0000, 0x0010_0000, AliasProt::None);
+        let _ = ctrl.protect_alias(0x7000_0000, SCRATCHPAD_LEN, AliasProt::None);
         let base = ctrl.arena_base();
         self.ram = BusMem::Arena(ram_reg);
         self.scratchpad = BusMem::Arena(spr_reg);
-        self.fastmem.0 = Some(ctrl);
+        self.fastmem.ctrl = Some(ctrl);
+        self.fastmem.window_mask.store(0x1F, core::sync::atomic::Ordering::Relaxed);
         Some(base)
     }
 
@@ -565,29 +575,61 @@ impl Bus {
     #[inline]
     #[must_use]
     pub fn fastmem_page_size(&self) -> usize {
-        self.fastmem.0.as_ref().map_or(4096, FastmemControl::page_size)
+        self.fastmem.ctrl.as_ref().map_or(4096, FastmemControl::page_size)
     }
 
-    /// Sets write protection on every arena alias overlapping the 4 KiB physical
-    /// RAM page `phys_page_4k`.
+    /// Sets write protection on every currently enabled arena alias overlapping
+    /// the 4 KiB physical RAM page `phys_page_4k` (never exposing disabled TLB
+    /// windows or the unmapped `0x3000_0000..0x300F_FFFF` UCAB hole).
     #[inline]
     pub fn fastmem_protect_ram_page(&self, phys_page_4k: usize, read_only: bool) {
-        if let Some(ctrl) = &self.fastmem.0 {
+        if let Some(ctrl) = &self.fastmem.ctrl {
+            let off = (phys_page_4k * 4096) as u32;
             let prot = if read_only { AliasProt::ReadOnly } else { AliasProt::ReadWrite };
-            let _ = ctrl.protect_region_aliases(0, phys_page_4k * 4096, 4096, prot);
+            let mask = self.fastmem.window_mask.load(core::sync::atomic::Ordering::Relaxed);
+            if (mask & (1 << 0)) != 0 {
+                let _ = ctrl.protect_alias(off, 4096, prot);
+            }
+            if (mask & (1 << 1)) != 0 {
+                let _ = ctrl.protect_alias(0x2000_0000 + off, 4096, prot);
+            }
+            if (mask & (1 << 2)) != 0 && off >= 0x0010_0000 {
+                let _ = ctrl.protect_alias(0x3000_0000 + off, 4096, prot);
+            }
+            if (mask & (1 << 3)) != 0 {
+                let _ = ctrl.protect_alias(0x8000_0000 + off, 4096, prot);
+            }
+            if (mask & (1 << 4)) != 0 {
+                let _ = ctrl.protect_alias(0xA000_0000 + off, 4096, prot);
+            }
         }
     }
 
     /// Sets the protection of a guest virtual alias window in the fastmem arena.
     #[inline]
     pub fn fastmem_set_window_prot(&self, guest_offset: u32, len: usize, prot: u8) {
-        if let Some(ctrl) = &self.fastmem.0 {
+        if let Some(ctrl) = &self.fastmem.ctrl {
             let p = match prot {
                 0 => AliasProt::None,
                 1 => AliasProt::ReadOnly,
                 _ => AliasProt::ReadWrite,
             };
             let _ = ctrl.protect_alias(guest_offset, len, p);
+            let bit = match guest_offset {
+                0x0000_0000 => 1u8 << 0,
+                0x2000_0000 => 1u8 << 1,
+                0x3010_0000 => 1u8 << 2,
+                0x8000_0000 => 1u8 << 3,
+                0xA000_0000 => 1u8 << 4,
+                _ => 0,
+            };
+            if bit != 0 {
+                if prot != 0 {
+                    self.fastmem.window_mask.fetch_or(bit, core::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.fastmem.window_mask.fetch_and(!bit, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
     }
 

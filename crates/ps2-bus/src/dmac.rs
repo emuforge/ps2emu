@@ -787,6 +787,10 @@ fn channel_on_turn(
     channels: &[Channel; 10],
     bus: u64,
 ) -> Option<(EeChannel, bool)> {
+    if active_mask.is_power_of_two() {
+        let ch = EeChannel::ALL[active_mask.trailing_zeros() as usize];
+        return can_run(dmac, channels, ch).then_some((ch, false));
+    }
     let mut runnable = 0u16;
     let mut m = active_mask;
     while m != 0 {

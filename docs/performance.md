@@ -631,6 +631,34 @@ Measured on `2026-12-25` on Linux `x86_64` (Intel N97, 4 cores/4 threads, Intel 
 - **Equivalence note:** Scenes that previously bounced UCAB accesses through `EXIT_INTERP_STEP` into `Ee::step` (such as `re4-intro` frame 127) deterministically drop spurious interpreter-only 8-cycle I-cache refill penalties once `FAST_UCAB_RAM` runs inline; all three 3D scenes above preserve bit-exact EE RAM hashes and byte-identical Vulkan frames (`cmp -s`).
 - **What these numbers do not show:** These measurements cover three 180-frame savestates on one low-power Intel N97 UMA system using headless `--gpu vulkan` at 1x scale. They do not measure discrete GPUs, `AArch64` hosts, higher internal resolutions, or swapchain presentation pacing.
 
+### Zero-copy VRAM/GIF/DMA pipeline and EE↔VU0 boundary optimizations (post-`fc437e7`)
+
+Focused on unified-memory iGPU DRAM bandwidth and the frame-pacing EE↔VU0 critical path:
+
+- **Zero-shadow direct VRAM staging with non-temporal streaming (`ps2-gs`, `ps2-gs-vk`):**
+  - Added exact 256-byte GS block dirty tracking (`vram::mark_rect_blocks`, `BackendSlot::flush_vram`) across all PSMs and removed the 4 MiB `cpu_vram_shadow` buffer, `memcmp` diffing, and double copies in `VulkanGsBackend::on_vram_write`.
+  - Replaced cached `memcpy` into lent Vulkan `HostUpload` `vram_stage` buffers with x86_64 non-temporal streaming stores (`MOVNTDQ` + `SFENCE` per submitted batch), eliminating Read-For-Ownership DRAM reads and L2/L3 cache pollution on unified-memory iGPUs.
+- **Zero-copy GIF `IMAGE` transfer and hot LIFO DMA buffer recycling (`ps2-gif`, `ps2-gs`, `ps2-core`, `ps2-bus`):**
+  - Added `GsInput::write_image_bytes` / `transfer::write_hwreg_bytes` so GIF `IMAGE` mode writes 16-byte slices straight into GS VRAM without `[0u128; 64]` stack staging or `u128` pack/unpack.
+  - Updated `gfx::Link` and `gfx::Pipe` to harvest host-only `r.spare` staging buffers immediately in LIFO order, pin unused staging buffers on the EE thread, return freshly drained buffers after `Pipe::run_to`, and added a single-channel fast path in `dmac::channel_on_turn`.
+- **EE↔VU0 boundary fusion and trampoline/pipeline reductions (`ps2-ee-jit`, `ps2-vu-jit`, `ps2-core`, `ps2-types`):**
+  - Skipped redundant serializing `ldmxcsr` instructions on `x86_64` `VuJit` entry/exit trampolines when already running under `EeJit`'s `MXCSR = 0xFFC0`.
+  - Added fused `EeBus::vu0_start_and_exec_cop2`, always-deferred `VCALLMS` via temporary `R14` clamping (avoiding phantom deadline shortenings), flat per-slot `release_at_end` lookup (covering both M-bit-on-E-bit and no-M-bit single-block VU0 microprograms), `vu0_has_m_bit` multi-block `QMTC2.I` fast path, linear `take_exit_writes`, and direct post-exit `min_commit_at` FMAC hazard/flag commitment.
+- **Fastmem active-window protection fix (`ps2-bus`):**
+  - Tracked active fastmem alias windows (`window_mask`) so `fastmem_protect_ram_page` skips disabled windows and the unmapped `0x3000_0000..0x300F_FFFF` UCAB hole.
+
+Measured on `2026-12-25` on Linux `x86_64` (Intel N97, 4 cores/4 threads, Intel UHD ADL-N `/dev/dri/renderD128`, `--bios --gpu vulkan`, user-mode `perf stat` comparing clean `fc437e7` against the combined changes):
+
+| Scene (Intel N97, 1x Vulkan) | `fc437e7` ms/f (`wall`) | After ms/f (`wall`) | Cache misses | LLC load / store misses | Parity |
+|---|---:|---:|---:|---:|---|
+| Soulcalibur II (`sc2-fight`, 360f) | `16.12 ms` (`7.38 s`) | **`14.98 ms` (`6.88 s`, `-7.1%`)** | `255.6M -> 209.2M` (`-18.1%`) | `5.74M -> 4.50M` (`-21.5%`) / `8.95M -> 2.77M` (`-69.0%`) | Bit-exact RAM `29eaa39c79822796`, pixel-exact PPM |
+| Tony Hawk's Pro Skater 3 (`thps3-in-play`, 180f) | `6.90 ms` (`3.97 s`) | **`6.85 ms` (`3.23 s`, `-18.6%` wall)** | `77.9M -> 77.7M` (`-0.2%`) | `1.10M -> 0.99M` (`-10.7%`) / `0.85M -> 1.05M` | Bit-exact RAM `399a1aca861a9804`, pixel-exact PPM |
+| Resident Evil 4 (`re4_village`, 180f) | `6.10 ms` (`2.86 s`) | **`5.97 ms` (`2.83 s`, `-2.1%`)** | `83.5M -> 69.3M` (`-17.0%`) | `1.82M -> 0.74M` (`-59.1%`) / `1.51M -> 0.97M` (`-35.7%`) | Bit-exact RAM `ddd17e06dc2121c0` |
+| Grand Theft Auto III (`gta3_usa_fixed`, 180f) | `0.70 ms` (`0.45 s`) | **`0.65 ms` (`0.46 s`, `-6.2%`)** | `4.06M -> 3.86M` (`-5.1%`) | `96K -> 83K` (`-14.0%`) / `44K -> 45K` | Bit-exact RAM `c797cbe428621489`, pixel-exact PPM |
+| Metal Gear Solid 2 (`mgs2-title`, 180f) | `1.56 ms` (`1.44 s`) | **`1.48 ms` (`1.39 s`, `-5.2%`)** | `14.6M -> 14.3M` (`-2.4%`) | `300K -> 237K` (`-20.9%`) / `498K -> 509K` | Bit-exact RAM `6f59c36ceffadf91`, pixel-exact PPM |
+
+- **What these numbers do not show:** These measurements cover five savestate captures on one low-power Intel N97 UMA system using headless `--bios --gpu vulkan` at 1x scale. They do not measure discrete GPUs, `AArch64` hosts, higher internal resolutions, or live swapchain presentation.
+
 ## Next performance milestones
 
 - Checks of stores against pages with compiled code, and address checks, in EE code. Keeping EE registers across
