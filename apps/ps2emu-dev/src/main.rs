@@ -93,7 +93,8 @@ reload draw in software from power-on, and refuse the options that they do not u
   --aniso N             Vulkan anisotropic filtering 1, 2, 4, 8, or 16 (default 1)
   --filter MODE         Vulkan texture filter: native, bilinear, or nearest
   --deinterlace MODE    Vulkan deinterlace mode: bob, blend, or weave
-  --memcard             attach an unformatted 8 MB PS2 memory card in port 1
+  --memcard             attach a formatted 8 MB PS2 memory card in port 1
+  --memcard-file PATH   attach an existing 8 MB PS2 memory card image in port 1
   --press F:BTN:LEN     hold pad 1 button BTN starting at frame F for LEN frames
   --diag-last N         print per-frame GS/SPU2/timing diagnostics for the last N frames
 
@@ -197,6 +198,7 @@ struct Options {
     use_vulkan: bool,
     render_config: GsRenderConfig,
     memcard: bool,
+    memcard_file: Option<String>,
     presses: Vec<PadPress>,
     diag_last: usize,
     gfx: ps2_core::GfxMode,
@@ -370,6 +372,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         use_vulkan: false,
         render_config: GsRenderConfig::default(),
         memcard: false,
+        memcard_file: None,
         presses: Vec::new(),
         diag_last: 0,
         gfx: ps2_core::GfxMode::Threaded,
@@ -534,6 +537,10 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 };
             }
             "--memcard" => opts.memcard = true,
+            "--memcard-file" => {
+                opts.memcard = true;
+                opts.memcard_file = Some(next_arg(rest, &mut i, "--memcard-file")?.to_owned());
+            }
             "--press" => {
                 let raw = next_arg(rest, &mut i, "--press")?;
                 opts.presses.push(parse_press(raw)?);
@@ -1356,6 +1363,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 use_vulkan: opts.use_vulkan,
                 render_config: opts.render_config,
                 memcard: opts.memcard,
+                memcard_file: opts.memcard_file.as_deref(),
                 presses: &presses,
                 trace_syscalls: opts.trace_syscalls,
                 detail: opts.detail,
@@ -1461,7 +1469,12 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 }
                 if opts.memcard && first.is_none() {
                     machine.sio2.memcards[0] = MemcardState::standard_8mb();
-                    machine.sio2.memcard_data[0] = Superblock::format_8mb_image();
+                    machine.sio2.memcard_data[0] = if let Some(path) = opts.memcard_file.as_deref()
+                    {
+                        read(path)?
+                    } else {
+                        Superblock::format_8mb_image()
+                    };
                 }
                 if !opts.presses.is_empty() && first.is_none() {
                     machine.sio2.pads[0] = Pad::dualshock2();
@@ -2052,6 +2065,7 @@ mod tests {
             kputchar: false,
             bios: false,
             memcard: false,
+            memcard_file: None,
             irx: false,
             trace_syscalls: false,
             trace_sif: false,

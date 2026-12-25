@@ -1669,6 +1669,28 @@ fn ps2_bios_mcserv_formats_creates_writes_reads_and_deletes_on_8mb_memcard() {
     p.li32(reg::T8, out_base);
     p.sw(reg::T1, reg::T8, 52); // out[13] = bytes read (16)
 
+    // 10b. mcSeek(0) + mcReadFixAlign (fno = 0x16, 64-byte aligned read) into ee_read_buf + 0x100:
+    // 16 bytes < 64 B alignment lands in mcEndParam_t `src2` (`+80`) with `size2 == 16`, `dest2 == ee_read_buf + 0x100`.
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::S4, reg::T0, 0); // fd
+    p.sw(reg::ZERO, reg::T0, 16); // offset = 0
+    p.sw(reg::ZERO, reg::T0, 20); // SEEK_SET
+    emit_call(&mut p, 0x04, 48, 16);
+
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::S4, reg::T0, 0); // fd
+    p.addiu(reg::T1, reg::ZERO, 16);
+    p.sw(reg::T1, reg::T0, 12); // size = 16
+    p.li32(reg::T1, ee_read_buf + 0x100);
+    p.sw(reg::T1, reg::T0, 24); // ee_buf (64-byte aligned, < 64 B total -> tail in src2)
+    p.li32(reg::T1, ee_end_param);
+    p.sw(reg::T1, reg::T0, 28); // ee_param
+    emit_call(&mut p, 0x16, 48, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T8, out_base);
+    p.sw(reg::T1, reg::T8, 60); // out[15] = bytes read via fno=0x16 (16)
+
     p.li32(reg::T0, payload_buf);
     p.sw(reg::S4, reg::T0, 0);
     emit_call(&mut p, 0x03, 48, 16);
@@ -1775,15 +1797,30 @@ fn ps2_bios_mcserv_formats_creates_writes_reads_and_deletes_on_8mb_memcard() {
         b"EMUFORGE_PS2_MC!",
         "mcRead payload matches written bytes"
     );
+    assert_eq!(rd32(out_base + 60), 16, "mcReadFixAlign (fno=0x16) read 16 bytes");
+    assert_eq!(rd32(ee_end_param + 4), 16, "mcReadFixAlign size2 == 16");
+    assert_eq!(rd32(ee_end_param + 12), ee_read_buf + 0x100, "mcReadFixAlign dest2");
+    assert_eq!(
+        &m.bus.ram[(ee_end_param + 80) as usize..(ee_end_param + 96) as usize],
+        b"EMUFORGE_PS2_MC!",
+        "mcReadFixAlign src2 payload matches written bytes"
+    );
     assert_eq!(rd32(out_base + 56), 0, "mcDelete == 0");
 
-    // Verify genuine Sony 8 MB MCFS superblock on raw flash storage page 0.
+    // Verify genuine Sony 8 MB MCFS superblock (`card_flags = 0x2B` + inverted Hamming ECC)
+    // on raw flash storage page 0.
     let page0: &[u8; 512] = m.sio2.memcard_data[0][..512].try_into().unwrap();
     let sb = Superblock::parse(page0).expect("valid formatted Sony MCFS superblock");
     assert_eq!(sb.page_size, 512);
     assert_eq!(sb.total_clusters, 8192);
     assert_eq!(sb.alloc_offset, 41);
     assert_eq!(sb.alloc_end, 8135);
+    assert_eq!(sb.card_flags, ps2_sio2::memcard::DEFAULT_CARD_FLAGS);
+    assert_eq!(
+        &m.sio2.memcard_data[0][512..528],
+        &ps2_sio2::memcard::compute_page_ecc(page0),
+        "McWritePage writes valid inverted Hamming ECC into the 16-byte spare area"
+    );
 }
 
 #[test]

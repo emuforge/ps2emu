@@ -7520,6 +7520,200 @@ mod tests {
     }
 
     #[test]
+    fn sifcmd_bind_and_call_rpc_to_ee_and_check_stat_rpc() {
+        use crate::iop_kernel::build_sifcmd_irx;
+        use crate::iop_state::{
+            IOP_DMA_DICR2, IOP_SIF1_RECV_ADDR, STATE_SIF_EE_RECV, STATE_SIF_IOP_RECV,
+        };
+
+        let mut vm = IopTestVm::new();
+        let sc_base = 0x0003_8000u32;
+        let sc_rel = relocate_irx_elf(&build_sifcmd_irx(), sc_base).expect("SIFCMD relocates");
+        vm.ram[sc_base as usize..sc_base as usize + sc_rel.image.len()]
+            .copy_from_slice(&sc_rel.image);
+
+        let sc_exp = find_magic(&sc_rel.image, sc_base, EXPORT_MAGIC)[0];
+        let fn_bind_rpc = vm.r32(sc_exp + 20 + 0x0F * 4);
+        let fn_call_rpc = vm.r32(sc_exp + 20 + 0x10 * 4);
+        let fn_check_stat = vm.r32(sc_exp + 20 + 0x12 * 4);
+
+        let log = SCRATCH_BASE + 0xC00;
+        let cd = SCRATCH_BASE + 0xD00;
+        let send_buf = SCRATCH_BASE + 0xD80;
+        let recv_buf = SCRATCH_BASE + 0xE00;
+        let ee_srv = 0x0046_6018u32;
+        let ee_buff = 0x0046_6080u32;
+        let ee_cbuff = 0x0046_60C0u32;
+
+        // End callback recording `(end_count, end_param)` into `log + 0x40..0x48`.
+        let mut h_end = Assembler::new(0x001D_9200);
+        h_end.li32(reg::T0, log);
+        h_end.lw(reg::T1, reg::T0, 0x40);
+        h_end.nop();
+        h_end.addiu(reg::T1, reg::T1, 1);
+        h_end.sw(reg::T1, reg::T0, 0x40);
+        h_end.sw(reg::A0, reg::T0, 0x44);
+        h_end.jr(reg::RA);
+        h_end.nop();
+        let h_end_addr = vm.install_code(0x001D_9200, &h_end.finish());
+
+        // Mock `sifman 07h` (`sceSifSetDma`):
+        // - Records `count` ($a1) at `log + 0`, descriptor 0 `(src, dst, size)` at `log + 4..16`,
+        //   and the SIF packet's `(psize_dsize, dest, cid, client, word8, word9, server)` at
+        //   `log + 16..44`.
+        // - Unless `log[+0x3C] != 0` (used to test `SIF_RPC_M_NOWAIT` pending state), immediately
+        //   delivers a matching EE `REND` (`0x8000_0008`) into `SMCOM` and sets `DICR2.27`.
+        let mut s_dma = Assembler::new(0x001D_9000);
+        let dma_one_desc = s_dma.new_label();
+        let dma_no_reply = s_dma.new_label();
+        let dma_not_bind = s_dma.new_label();
+        s_dma.li32(reg::T0, log);
+        s_dma.sw(reg::A1, reg::T0, 0); // count
+        s_dma.lw(reg::T1, reg::A0, 0);
+        s_dma.lw(reg::T2, reg::A0, 4);
+        s_dma.lw(reg::T3, reg::A0, 8);
+        s_dma.sw(reg::T1, reg::T0, 4);
+        s_dma.sw(reg::T2, reg::T0, 8);
+        s_dma.sw(reg::T3, reg::T0, 12);
+        // Locate command packet descriptor (desc 0 if count == 1, else desc 1 at A0 + 16).
+        s_dma.addiu(reg::T4, reg::ZERO, 1);
+        s_dma.beq(reg::A1, reg::T4, dma_one_desc);
+        s_dma.nop();
+        s_dma.lw(reg::T1, reg::A0, 16); // desc[1].src = CALL pkt
+        s_dma.nop();
+        s_dma.bind(dma_one_desc);
+        s_dma.lw(reg::T2, reg::T1, 0); // psize | (dsize << 8)
+        s_dma.lw(reg::T3, reg::T1, 4); // dest
+        s_dma.lw(reg::T4, reg::T1, 8); // cid
+        s_dma.lw(reg::T5, reg::T1, 28); // client
+        s_dma.lw(reg::T6, reg::T1, 32); // sid or rpc_number
+        s_dma.lw(reg::T7, reg::T1, 36); // send_size
+        s_dma.lw(reg::T8, reg::T1, 52); // server (for CALL)
+        s_dma.sw(reg::T2, reg::T0, 16);
+        s_dma.sw(reg::T3, reg::T0, 20);
+        s_dma.sw(reg::T4, reg::T0, 24);
+        s_dma.sw(reg::T5, reg::T0, 28);
+        s_dma.sw(reg::T6, reg::T0, 32);
+        s_dma.sw(reg::T7, reg::T0, 36);
+        s_dma.sw(reg::T8, reg::T0, 40);
+        // Skip synthetic REND when `log[+0x3C] != 0` (NOWAIT test).
+        s_dma.lw(reg::T9, reg::T0, 0x3C);
+        s_dma.nop();
+        s_dma.bne(reg::T9, reg::ZERO, dma_no_reply);
+        s_dma.nop();
+        // Deliver EE `REND` into `SMCOM` and set `DICR2.27`.
+        s_dma.li32(reg::T8, IOP_SIF1_RECV_ADDR);
+        s_dma.addiu(reg::T9, reg::ZERO, 48);
+        s_dma.sw(reg::T9, reg::T8, 0);
+        s_dma.li32(reg::T9, 0x8000_0008);
+        s_dma.sw(reg::T9, reg::T8, 8);
+        s_dma.sw(reg::T5, reg::T8, 28); // client
+        s_dma.sw(reg::T4, reg::T8, 32); // trigger_cid
+        s_dma.li32(reg::T9, 0x8000_0009);
+        s_dma.bne(reg::T4, reg::T9, dma_not_bind);
+        s_dma.nop();
+        s_dma.li32(reg::T9, ee_srv);
+        s_dma.sw(reg::T9, reg::T8, 36);
+        s_dma.li32(reg::T9, ee_buff);
+        s_dma.sw(reg::T9, reg::T8, 40);
+        s_dma.li32(reg::T9, ee_cbuff);
+        s_dma.sw(reg::T9, reg::T8, 44);
+        s_dma.bind(dma_not_bind);
+        s_dma.li32(reg::T8, IOP_DMA_DICR2 & 0x001F_FFFF);
+        s_dma.li32(reg::T9, 1u32 << 27);
+        s_dma.sw(reg::T9, reg::T8, 0);
+        s_dma.bind(dma_no_reply);
+        s_dma.addiu(reg::V0, reg::ZERO, 1);
+        s_dma.jr(reg::RA);
+        s_dma.nop();
+        let s_dma_addr = vm.install_code(0x001D_9000, &s_dma.finish());
+
+        let mut s_nop = Assembler::new(0x001D_91C0);
+        s_nop.mov(reg::V0, reg::ZERO);
+        s_nop.jr(reg::RA);
+        s_nop.nop();
+        let s_nop_addr = vm.install_code(0x001D_91C0, &s_nop.finish());
+
+        for imp in find_magic(&sc_rel.image, sc_base, IMPORT_MAGIC) {
+            let name = export_name(&vm.ram, imp);
+            let mut cur = imp + 20;
+            while vm.r32(cur) != 0 {
+                let idx = vm.r32(cur + 4) & 0xFFFF;
+                let target = if name == "sifman" && idx == 0x07 { s_dma_addr } else { s_nop_addr };
+                vm.w32(cur, 0x0800_0000 | ((target >> 2) & 0x03FF_FFFF));
+                vm.w32(cur + 4, 0);
+                cur += 8;
+            }
+        }
+
+        vm.w32(STATE_SIF_IOP_RECV as u32, IOP_SIF1_RECV_ADDR);
+        vm.w32(STATE_SIF_EE_RECV as u32, 0x0046_2EC0);
+
+        // 1. Unbound client cannot call RPC (`cd->server == 0` -> `-1`).
+        assert_eq!(vm.call(fn_call_rpc, &[cd, 1, 0, send_buf]), -1);
+
+        // 2. Blocking `sceSifBindRpc(cd, 0x8000_0400, 0)` binds EE server and populates `cd`.
+        assert_eq!(vm.call(fn_bind_rpc, &[cd, 0x8000_0400, 0, 0]), 0);
+        assert_eq!(vm.r32(log), 1, "BIND sends 1 SIF0 descriptor");
+        assert_eq!(vm.r32(log + 24), 0x8000_0009, "cid == SIF_CMD_RPC_BIND");
+        assert_eq!(vm.r32(log + 28), cd);
+        assert_eq!(vm.r32(log + 32), 0x8000_0400);
+        assert_eq!(vm.r32(cd), 0, "REND clears cd->hdr.pkt_addr");
+        assert_eq!(vm.r32(cd + 0x14), ee_buff, "cd->buff populated from REND");
+        assert_eq!(vm.r32(cd + 0x18), ee_cbuff, "cd->cbuff populated from REND");
+        assert_eq!(vm.r32(cd + 0x24), ee_srv, "cd->server populated from REND");
+        assert_eq!(vm.call(fn_check_stat, &[cd, 0, 0, 0]), 0, "idle after blocking bind");
+
+        // 3. Blocking 9-arg `sceSifCallRpc` sends 2 descriptors (`send -> cd->buff`, `CALL -> ee_recv`),
+        //    waits for EE `REND`, invokes `end_function(end_param)`, and clears `pkt_addr`.
+        let mut caller = Assembler::new(0x001D_9280);
+        caller.addiu(reg::SP, reg::SP, -48);
+        caller.sw(reg::RA, reg::SP, 44);
+        caller.li32(reg::A0, cd);
+        caller.addiu(reg::A1, reg::ZERO, 1); // fno = 1
+        caller.mov(reg::A2, reg::ZERO); // mode = 0 (blocking)
+        caller.li32(reg::A3, send_buf);
+        caller.addiu(reg::T0, reg::ZERO, 0x80);
+        caller.sw(reg::T0, reg::SP, 16); // ssize = 0x80
+        caller.li32(reg::T0, recv_buf);
+        caller.sw(reg::T0, reg::SP, 20); // receive
+        caller.addiu(reg::T0, reg::ZERO, 0x80);
+        caller.sw(reg::T0, reg::SP, 24); // rsize = 0x80
+        caller.li32(reg::T0, h_end_addr);
+        caller.sw(reg::T0, reg::SP, 28); // end_function
+        caller.li32(reg::T0, 0x1357_2468);
+        caller.sw(reg::T0, reg::SP, 32); // end_param
+        caller.li32(reg::T9, fn_call_rpc);
+        caller.jalr(reg::RA, reg::T9);
+        caller.nop();
+        caller.lw(reg::RA, reg::SP, 44);
+        caller.addiu(reg::SP, reg::SP, 48);
+        caller.jr(reg::RA);
+        caller.nop();
+        let caller_addr = vm.install_code(0x001D_9280, &caller.finish());
+
+        assert_eq!(vm.call(caller_addr, &[0, 0, 0, 0]), 0);
+        assert_eq!(vm.r32(log), 2, "CALL with payload sends 2 SIF0 descriptors");
+        assert_eq!(vm.r32(log + 4), send_buf, "desc 0 src == send_buf");
+        assert_eq!(vm.r32(log + 8), ee_buff, "desc 0 dst == cd->buff");
+        assert_eq!(vm.r32(log + 12), 0x80, "desc 0 size == ssize");
+        assert_eq!(vm.r32(log + 16), 64 | (0x80 << 8), "psize=64 | (ssize<<8)");
+        assert_eq!(vm.r32(log + 20), ee_buff, "pkt.dest == cd->buff");
+        assert_eq!(vm.r32(log + 24), 0x8000_000A, "cid == SIF_CMD_RPC_CALL");
+        assert_eq!(vm.r32(log + 32), 1, "rpc_number == 1");
+        assert_eq!(vm.r32(log + 36), 0x80, "send_size == 0x80");
+        assert_eq!(vm.r32(log + 40), ee_srv, "server == cd->server");
+        assert_eq!(vm.r32(log + 0x40), 1, "end_function invoked once on REND");
+        assert_eq!(vm.r32(log + 0x44), 0x1357_2468, "end_param forwarded to end_function");
+        assert_eq!(vm.call(fn_check_stat, &[cd, 0, 0, 0]), 0, "idle after blocking call");
+
+        // 4. `SIF_RPC_M_NOWAIT` (`mode = 1`) returns immediately while `sceSifCheckStatRpc` reports busy (`1`).
+        vm.w32(log + 0x3C, 1);
+        assert_eq!(vm.call(fn_call_rpc, &[cd, 2, 1, 0]), 0);
+        assert_eq!(vm.call(fn_check_stat, &[cd, 0, 0, 0]), 1, "busy while NOWAIT REND pending");
+    }
+
+    #[test]
     fn threadman_hardware_irq_preempts_busy_spin_thread_and_preserves_full_context() {
         let mut vm = IopTestVm::new();
         let irq_entry = vm.r32(STATE_EXCEP_TABLE as u32);

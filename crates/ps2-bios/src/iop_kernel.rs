@@ -3906,6 +3906,8 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     let lbl_export_1c = b.asm.new_label();
     let lbl_dispatch_sif1 = b.asm.new_label();
     let sub_ee_recv = b.asm.new_label();
+    let sub_sif1_pre_drain = b.asm.new_label();
+    let sub_sif1_wait_client = b.asm.new_label();
 
     let exports = sparse_exports(&[
         (0x00, lbl_start),
@@ -3971,10 +3973,395 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.bind(lbl_init_cmd);
     b.asm.bind(lbl_exit_cmd);
     b.asm.bind(lbl_init_rpc);
-    b.asm.bind(lbl_bind_rpc);
-    b.asm.bind(lbl_call_rpc);
-    b.asm.bind(lbl_check_stat_rpc);
     b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 12h sceSifCheckStatRpc($a0 = SifRpcClientData* cd) -> 1 if busy, 0 if idle.
+    b.asm.bind(lbl_check_stat_rpc);
+    let csr_idle = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, csr_idle);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::A0, 0); // cd->hdr.pkt_addr
+    b.asm.nop();
+    b.asm.beq(reg::T0, reg::ZERO, csr_idle);
+    b.asm.nop();
+    b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+    b.asm.bind(csr_idle);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 0Fh sceSifBindRpc($a0 = SifRpcClientData* cd, $a1 = sid, $a2 = mode) -> 0.
+    // Sends a 48-byte `SIF_CMD_RPC_BIND` (`0x8000_0009`) to EE over SIF0 and,
+    // unless `SIF_RPC_M_NOWAIT` (bit 0) is set, waits for EE's `REND` reply
+    // populating `cd->server` (+0x24), `cd->buff` (+0x14), and `cd->cbuff` (+0x18).
+    // Stack frame (112 B): `SP+0..15` O32 arg home, `SP+16..43` saved `$s0..$s5, $ra`,
+    // `SP+48..95` local 48-byte `SifRpcBindPkt`, `SP+96..111` local `SifDmaTransfer`.
+    b.asm.bind(lbl_bind_rpc);
+    let bind_rpc_null = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, bind_rpc_null);
+    b.asm.nop();
+    b.asm.addiu(reg::SP, reg::SP, -112);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::S1, reg::SP, 20);
+    b.asm.sw(reg::S2, reg::SP, 24);
+    b.asm.sw(reg::S3, reg::SP, 28);
+    b.asm.sw(reg::S4, reg::SP, 32);
+    b.asm.sw(reg::S5, reg::SP, 36);
+    b.asm.sw(reg::RA, reg::SP, 40);
+    b.asm.mov(reg::S1, reg::A0); // cd
+    b.asm.mov(reg::S2, reg::A1); // sid
+    b.asm.mov(reg::S3, reg::A2); // mode
+
+    // Initialize `SifRpcClientData` fields (40 B) and mark busy (`hdr.pkt_addr = cd`).
+    b.asm.sw(reg::S1, reg::S1, 0x00); // hdr.pkt_addr = cd (non-zero)
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::S1, 0x04); // hdr.rpc_id = 1
+    b.asm.sw(reg::ZERO, reg::S1, 0x08); // hdr.sema_id = 0
+    b.asm.sw(reg::S3, reg::S1, 0x0C); // hdr.mode = mode
+    b.asm.sw(reg::ZERO, reg::S1, 0x10); // command = 0
+    b.asm.sw(reg::ZERO, reg::S1, 0x14); // buff = NULL
+    b.asm.sw(reg::ZERO, reg::S1, 0x18); // cbuff = NULL
+    b.asm.sw(reg::ZERO, reg::S1, 0x1C); // end_function = NULL
+    b.asm.sw(reg::ZERO, reg::S1, 0x20); // end_param = NULL
+    b.asm.sw(reg::ZERO, reg::S1, 0x24); // server = NULL
+
+    // Mask `IEc` while draining stale SIF1 packets, transmitting BIND, and waiting.
+    b.asm.mfc0(reg::S5, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T0, reg::S5, 0xFFFE);
+    b.asm.mtc0(reg::T0, cop0::STATUS);
+    b.asm.nop();
+
+    b.asm.lw(reg::S0, reg::ZERO, STATE_SIF_IOP_RECV);
+    b.asm.nop();
+    b.jal_reloc(sub_sif1_pre_drain);
+    b.asm.nop();
+
+    // Build 48-byte `SifRpcBindPkt` at `SP+48`.
+    b.asm.addiu(reg::T3, reg::SP, 48);
+    b.asm.addiu(reg::T4, reg::ZERO, 48);
+    b.asm.sw(reg::T4, reg::T3, 0); // psize = 48, dsize = 0
+    b.asm.sw(reg::ZERO, reg::T3, 4); // dest = 0
+    b.asm.li32(reg::T4, SIF_CMD_RPC_BIND);
+    b.asm.sw(reg::T4, reg::T3, 8); // cid = 0x8000_0009
+    b.asm.sw(reg::ZERO, reg::T3, 12); // opt = 0
+    b.asm.sw(reg::ZERO, reg::T3, 16); // rec_id = 0
+    b.asm.sw(reg::S1, reg::T3, 20); // pkt_addr = cd
+    b.asm.addiu(reg::T4, reg::ZERO, 1);
+    b.asm.sw(reg::T4, reg::T3, 24); // rpc_id = 1
+    b.asm.sw(reg::S1, reg::T3, 28); // client = cd
+    b.asm.sw(reg::S2, reg::T3, 32); // sid
+    b.asm.sw(reg::ZERO, reg::T3, 36);
+    b.asm.sw(reg::ZERO, reg::T3, 40);
+    b.asm.sw(reg::ZERO, reg::T3, 44);
+
+    // Send 48-byte BIND packet to EE over SIF0.
+    b.asm.bal(sub_ee_recv);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::SP, 96);
+    b.asm.sw(reg::T3, reg::A0, 0);
+    b.asm.sw(reg::T9, reg::A0, 4);
+    b.asm.addiu(reg::T4, reg::ZERO, 48);
+    b.asm.sw(reg::T4, reg::A0, 8);
+    b.asm.addiu(reg::T4, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
+    b.asm.sw(reg::T4, reg::A0, 12);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+
+    // Unless `SIF_RPC_M_NOWAIT` (bit 0) is set, wait for EE's REND to clear `cd->hdr.pkt_addr`.
+    b.asm.andi(reg::T0, reg::S3, 1);
+    let bind_rpc_done = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::ZERO, bind_rpc_done);
+    b.asm.nop();
+    b.jal_reloc(sub_sif1_wait_client);
+    b.asm.nop();
+
+    b.asm.bind(bind_rpc_done);
+    b.asm.mtc0(reg::S5, cop0::STATUS);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::S1, reg::SP, 20);
+    b.asm.lw(reg::S2, reg::SP, 24);
+    b.asm.lw(reg::S3, reg::SP, 28);
+    b.asm.lw(reg::S4, reg::SP, 32);
+    b.asm.lw(reg::S5, reg::SP, 36);
+    b.asm.lw(reg::RA, reg::SP, 40);
+    b.asm.addiu(reg::SP, reg::SP, 112);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+    b.asm.bind(bind_rpc_null);
+    b.asm.addiu(reg::V0, reg::ZERO, -1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 10h sceSifCallRpc($a0 = cd, $a1 = fno, $a2 = mode, $a3 = send,
+    //                   sp+16 = ssize, sp+20 = receive, sp+24 = rsize,
+    //                   sp+28 = end_function, sp+32 = end_param) -> 0 (or -1 if unbound).
+    // Stack frame (144 B): `SP+0..15` O32 arg home, `SP+16..47` saved `$s0..$s6, $ra`,
+    // `SP+48..111` local 64-byte `SifRpcCallPkt`, `SP+112..143` 2-descriptor `SifDmaTransfer`.
+    b.asm.bind(lbl_call_rpc);
+    let call_rpc_err = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, call_rpc_err);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::A0, 0x24); // cd->server
+    b.asm.nop();
+    b.asm.beq(reg::T0, reg::ZERO, call_rpc_err);
+    b.asm.nop();
+
+    b.asm.addiu(reg::SP, reg::SP, -144);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::S1, reg::SP, 20);
+    b.asm.sw(reg::S2, reg::SP, 24);
+    b.asm.sw(reg::S3, reg::SP, 28);
+    b.asm.sw(reg::S4, reg::SP, 32);
+    b.asm.sw(reg::S5, reg::SP, 36);
+    b.asm.sw(reg::S6, reg::SP, 40);
+    b.asm.sw(reg::RA, reg::SP, 44);
+    b.asm.mov(reg::S1, reg::A0); // cd
+    b.asm.mov(reg::S2, reg::A1); // rpc_number (fno)
+    b.asm.mov(reg::S3, reg::A2); // mode
+    b.asm.mov(reg::S4, reg::A3); // send (IOP RAM ptr)
+    b.asm.lw(reg::S6, reg::SP, 160); // ssize (caller sp+16)
+
+    // Populate `cd` fields (`pkt_addr = cd`, `mode`, `command`, `end_function`, `end_param`).
+    b.asm.sw(reg::S1, reg::S1, 0x00); // hdr.pkt_addr = cd (busy)
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::S1, 0x04); // hdr.rpc_id = 1
+    b.asm.sw(reg::S3, reg::S1, 0x0C); // hdr.mode = mode
+    b.asm.sw(reg::S2, reg::S1, 0x10); // command = fno
+    b.asm.lw(reg::T0, reg::SP, 172); // end_function (caller sp+28)
+    b.asm.lw(reg::T1, reg::SP, 176); // end_param (caller sp+32)
+    b.asm.nop();
+    b.asm.sw(reg::T0, reg::S1, 0x1C);
+    b.asm.sw(reg::T1, reg::S1, 0x20);
+
+    // Mask `IEc`, pre-drain any pending SIF1 packet, and ensure ch 10 is armed.
+    b.asm.mfc0(reg::S5, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T0, reg::S5, 0xFFFE);
+    b.asm.mtc0(reg::T0, cop0::STATUS);
+    b.asm.nop();
+
+    b.asm.lw(reg::S0, reg::ZERO, STATE_SIF_IOP_RECV);
+    b.asm.nop();
+    b.jal_reloc(sub_sif1_pre_drain);
+    b.asm.nop();
+
+    // Build 64-byte `SifRpcCallPkt` at `SP+48`.
+    b.asm.addiu(reg::T3, reg::SP, 48);
+    b.asm.addiu(reg::T4, reg::ZERO, 64);
+    b.asm.sw(reg::T4, reg::T3, 0); // psize = 64, dsize = 0 (updated below if extra payload)
+    b.asm.sw(reg::ZERO, reg::T3, 4); // dest = 0
+    b.asm.li32(reg::T4, SIF_CMD_RPC_CALL);
+    b.asm.sw(reg::T4, reg::T3, 8); // cid = 0x8000_000A
+    b.asm.sw(reg::ZERO, reg::T3, 12); // opt = 0
+    b.asm.sw(reg::ZERO, reg::T3, 16); // rec_id = 0
+    b.asm.sw(reg::S1, reg::T3, 20); // pkt_addr = cd
+    b.asm.addiu(reg::T4, reg::ZERO, 1);
+    b.asm.sw(reg::T4, reg::T3, 24); // rpc_id = 1
+    b.asm.sw(reg::S1, reg::T3, 28); // client = cd
+    b.asm.sw(reg::S2, reg::T3, 32); // rpc_number = fno
+    b.asm.sw(reg::S6, reg::T3, 36); // send_size = ssize
+    b.asm.lw(reg::T4, reg::SP, 164); // receive (caller sp+20)
+    b.asm.lw(reg::T5, reg::SP, 168); // rsize (caller sp+24)
+    b.asm.lw(reg::T6, reg::S1, 0x24); // cd->server
+    b.asm.addiu(reg::T7, reg::ZERO, 1); // rmode = 1 (request REND)
+    b.asm.sw(reg::T4, reg::T3, 40); // receive
+    b.asm.sw(reg::T5, reg::T3, 44); // recv_size
+    b.asm.sw(reg::T7, reg::T3, 48); // rmode
+    b.asm.sw(reg::T6, reg::T3, 52); // server
+    b.asm.sw(reg::ZERO, reg::T3, 56);
+    b.asm.sw(reg::ZERO, reg::T3, 60);
+
+    b.asm.bal(sub_ee_recv);
+    b.asm.nop();
+
+    // If `send != NULL && cd->buff != NULL && ssize > 0`, DMA `[send -> cd->buff, CALL -> ee_recv]`.
+    b.asm.lw(reg::T5, reg::S1, 0x14); // cd->buff (EE server buffer)
+    b.asm.nop();
+    let call_rpc_no_send = b.asm.new_label();
+    let call_rpc_tx = b.asm.new_label();
+    b.asm.beq(reg::S4, reg::ZERO, call_rpc_no_send);
+    b.asm.nop();
+    b.asm.beq(reg::T5, reg::ZERO, call_rpc_no_send);
+    b.asm.nop();
+    b.asm.blez(reg::S6, call_rpc_no_send);
+    b.asm.nop();
+
+    b.asm.sll(reg::T4, reg::S6, 8);
+    b.asm.ori(reg::T4, reg::T4, 64);
+    b.asm.sw(reg::T4, reg::T3, 0); // psize = 64 | (ssize << 8)
+    b.asm.sw(reg::T5, reg::T3, 4); // dest = cd->buff
+    b.asm.addiu(reg::A0, reg::SP, 112);
+    b.asm.sw(reg::S4, reg::A0, 0);
+    b.asm.sw(reg::T5, reg::A0, 4);
+    b.asm.sw(reg::S6, reg::A0, 8);
+    b.asm.sw(reg::ZERO, reg::A0, 12);
+    b.asm.sw(reg::T3, reg::A0, 16);
+    b.asm.sw(reg::T9, reg::A0, 20);
+    b.asm.addiu(reg::T4, reg::ZERO, 64);
+    b.asm.sw(reg::T4, reg::A0, 24);
+    b.asm.addiu(reg::T4, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
+    b.asm.sw(reg::T4, reg::A0, 28);
+    b.asm.addiu(reg::A1, reg::ZERO, 2);
+    b.asm.beq(reg::ZERO, reg::ZERO, call_rpc_tx);
+    b.asm.nop();
+
+    b.asm.bind(call_rpc_no_send);
+    b.asm.addiu(reg::A0, reg::SP, 112);
+    b.asm.sw(reg::T3, reg::A0, 0);
+    b.asm.sw(reg::T9, reg::A0, 4);
+    b.asm.addiu(reg::T4, reg::ZERO, 64);
+    b.asm.sw(reg::T4, reg::A0, 8);
+    b.asm.addiu(reg::T4, reg::ZERO, (SIF_DMA_INT_O | SIF_DMA_ERT) as i16);
+    b.asm.sw(reg::T4, reg::A0, 12);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+
+    b.asm.bind(call_rpc_tx);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+
+    // Unless `SIF_RPC_M_NOWAIT` (bit 0) is set, wait for EE's REND to clear `cd->hdr.pkt_addr`.
+    b.asm.andi(reg::T0, reg::S3, 1);
+    let call_rpc_done = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::ZERO, call_rpc_done);
+    b.asm.nop();
+    b.jal_reloc(sub_sif1_wait_client);
+    b.asm.nop();
+
+    b.asm.bind(call_rpc_done);
+    b.asm.mtc0(reg::S5, cop0::STATUS);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::S1, reg::SP, 20);
+    b.asm.lw(reg::S2, reg::SP, 24);
+    b.asm.lw(reg::S3, reg::SP, 28);
+    b.asm.lw(reg::S4, reg::SP, 32);
+    b.asm.lw(reg::S5, reg::SP, 36);
+    b.asm.lw(reg::S6, reg::SP, 40);
+    b.asm.lw(reg::RA, reg::SP, 44);
+    b.asm.addiu(reg::SP, reg::SP, 144);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+    b.asm.bind(call_rpc_err);
+    b.asm.addiu(reg::V0, reg::ZERO, -1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // Helper: drain any already-pending SIF1 packet in `SMCOM` (`$s0`) / `DICR2.27`
+    // and ensure IOP DMA ch 10 (`SIF1`) is armed. Called with `IEc == 0`.
+    b.asm.bind(sub_sif1_pre_drain);
+    b.asm.addiu(reg::SP, reg::SP, -16);
+    b.asm.sw(reg::RA, reg::SP, 12);
+    let spd_loop = b.asm.here();
+    let spd_check_smcom = b.asm.new_label();
+    let spd_ready = b.asm.new_label();
+    b.asm.li32(reg::T0, IOP_DMA_DICR2);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T2, 1 << 27);
+    b.asm.and(reg::T3, reg::T1, reg::T2);
+    b.asm.beq(reg::T3, reg::ZERO, spd_check_smcom);
+    b.asm.nop();
+    b.asm.li32(reg::T3, 0x003F_1FFF);
+    b.asm.and(reg::T1, reg::T1, reg::T3);
+    b.asm.or(reg::T1, reg::T1, reg::T2);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    let spd_skip_clr = b.asm.new_label();
+    b.asm.li32(reg::T0, IOP_DMA_DICR);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.bltz(reg::T1, spd_skip_clr);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_I_STAT);
+    b.asm.li32(reg::T1, !(1u32 << 3));
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.bind(spd_skip_clr);
+    b.asm.lw(reg::T0, reg::S0, 0);
+    b.asm.lw(reg::T1, reg::S0, 8);
+    b.asm.nop();
+    b.asm.or(reg::T0, reg::T0, reg::T1);
+    let spd_rearm = b.asm.new_label();
+    b.asm.beq(reg::T0, reg::ZERO, spd_rearm);
+    b.asm.nop();
+    b.jal_reloc(lbl_dispatch_sif1);
+    b.asm.nop();
+    b.asm.bind(spd_rearm);
+    b.asm.li32(reg::T0, IOP_DMA_SIF1);
+    b.asm.li32(reg::T1, 0x0100_0700);
+    b.asm.sw(reg::T1, reg::T0, 8);
+    b.asm.beq(reg::ZERO, reg::ZERO, spd_loop);
+    b.asm.nop();
+    b.asm.bind(spd_check_smcom);
+    b.asm.lw(reg::T0, reg::S0, 8);
+    b.asm.nop();
+    b.asm.beq(reg::T0, reg::ZERO, spd_ready);
+    b.asm.nop();
+    b.asm.li32(reg::T1, IOP_DMA_SIF1);
+    b.asm.lw(reg::T2, reg::T1, 8);
+    b.asm.lui(reg::T3, 0x0100);
+    b.asm.and(reg::T2, reg::T2, reg::T3);
+    b.asm.bne(reg::T2, reg::ZERO, spd_loop);
+    b.asm.nop();
+    b.jal_reloc(lbl_dispatch_sif1);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, spd_loop);
+    b.asm.nop();
+    b.asm.bind(spd_ready);
+    b.asm.li32(reg::T0, IOP_DMA_SIF1);
+    b.asm.li32(reg::T1, 0x0100_0700);
+    b.asm.sw(reg::T1, reg::T0, 8);
+    b.asm.lw(reg::RA, reg::SP, 12);
+    b.asm.addiu(reg::SP, reg::SP, 16);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // Helper: poll `DICR2.27` and dispatch incoming SIF1 packets via `lbl_dispatch_sif1`
+    // until EE's `REND` clears `cd->hdr.pkt_addr` (`0($s1)`). Called with `IEc == 0`.
+    b.asm.bind(sub_sif1_wait_client);
+    b.asm.addiu(reg::SP, reg::SP, -16);
+    b.asm.sw(reg::RA, reg::SP, 12);
+    let swc_check = b.asm.here();
+    let swc_done = b.asm.new_label();
+    b.asm.lw(reg::T0, reg::S1, 0); // cd->hdr.pkt_addr
+    b.asm.nop();
+    b.asm.beq(reg::T0, reg::ZERO, swc_done);
+    b.asm.nop();
+    let swc_poll = b.asm.here();
+    b.asm.li32(reg::T0, IOP_DMA_DICR2);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T2, 1 << 27);
+    b.asm.and(reg::T3, reg::T1, reg::T2);
+    b.asm.beq(reg::T3, reg::ZERO, swc_poll);
+    b.asm.nop();
+    b.asm.li32(reg::T3, 0x003F_1FFF);
+    b.asm.and(reg::T1, reg::T1, reg::T3);
+    b.asm.or(reg::T1, reg::T1, reg::T2);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    let swc_skip_clr = b.asm.new_label();
+    b.asm.li32(reg::T0, IOP_DMA_DICR);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.bltz(reg::T1, swc_skip_clr);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_I_STAT);
+    b.asm.li32(reg::T1, !(1u32 << 3));
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.bind(swc_skip_clr);
+    b.jal_reloc(lbl_dispatch_sif1);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_DMA_SIF1);
+    b.asm.li32(reg::T1, 0x0100_0700);
+    b.asm.sw(reg::T1, reg::T0, 8);
+    b.asm.beq(reg::ZERO, reg::ZERO, swc_check);
+    b.asm.nop();
+    b.asm.bind(swc_done);
+    b.asm.lw(reg::RA, reg::SP, 12);
+    b.asm.addiu(reg::SP, reg::SP, 16);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -4666,6 +5053,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     let try_sreg = b.asm.new_label();
     let try_init = b.asm.new_label();
     let try_reset = b.asm.new_label();
+    let try_rend = b.asm.new_label();
     let try_bind = b.asm.new_label();
     let try_call = b.asm.new_label();
     let try_other = b.asm.new_label();
@@ -4771,7 +5159,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     // + `UDNL`.
     b.asm.bind(try_reset);
     b.asm.li32(reg::T0, SIF_CMD_RESET);
-    b.asm.bne(reg::S1, reg::T0, try_bind);
+    b.asm.bne(reg::S1, reg::T0, try_rend);
     b.asm.nop();
 
     // Copy `pkt[+24..]` into `STATE_REBOOT_CMD` (`0x0800..0x0880`), clamped to 127 bytes.
@@ -4857,6 +5245,48 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.addiu(reg::A0, reg::ZERO, STATE_REBOOT_CMD);
     b.asm.mov(reg::A1, reg::T8);
     b.jal_reloc(imp_reboot_start);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, disp_done);
+    b.asm.nop();
+
+    // 80000008h RPC REND (EE -> IOP reply to IOP `sceSifBindRpc` / `sceSifCallRpc`
+    // / `sceSifGetOtherData`): updates `SifRpcClientData` (`pkt[+28]`), invokes
+    // `end_function(end_param)` on `CALL`, and clears `cd->hdr.pkt_addr` (`+0x00`).
+    b.asm.bind(try_rend);
+    b.asm.li32(reg::T0, SIF_CMD_RPC_END);
+    b.asm.bne(reg::S1, reg::T0, try_bind);
+    b.asm.nop();
+    b.asm.lw(reg::S2, reg::S0, 28); // client (IOP SifRpcClientData*)
+    b.asm.lw(reg::T1, reg::S0, 32); // trigger_cid
+    b.asm.nop();
+    b.asm.beq(reg::S2, reg::ZERO, disp_done);
+    b.asm.nop();
+    b.asm.li32(reg::T0, SIF_CMD_RPC_BIND);
+    let rend_not_bind = b.asm.new_label();
+    b.asm.bne(reg::T1, reg::T0, rend_not_bind);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::S0, 36); // EE server ptr
+    b.asm.lw(reg::T3, reg::S0, 40); // EE server->buff
+    b.asm.lw(reg::T4, reg::S0, 44); // EE server->cbuff
+    b.asm.nop();
+    b.asm.sw(reg::T2, reg::S2, 0x24); // cd->server
+    b.asm.sw(reg::T3, reg::S2, 0x14); // cd->buff
+    b.asm.sw(reg::T4, reg::S2, 0x18); // cd->cbuff
+    b.asm.sw(reg::ZERO, reg::S2, 0x00); // cd->hdr.pkt_addr = 0
+    b.asm.beq(reg::ZERO, reg::ZERO, disp_done);
+    b.asm.nop();
+
+    b.asm.bind(rend_not_bind);
+    b.asm.sw(reg::ZERO, reg::S2, 0x00); // cd->hdr.pkt_addr = 0
+    b.asm.li32(reg::T0, SIF_CMD_RPC_CALL);
+    b.asm.bne(reg::T1, reg::T0, disp_done);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::S2, 0x1C); // cd->end_function
+    b.asm.lw(reg::A0, reg::S2, 0x20); // cd->end_param
+    b.asm.nop();
+    b.asm.beq(reg::T2, reg::ZERO, disp_done);
+    b.asm.nop();
+    b.asm.jalr(reg::RA, reg::T2);
     b.asm.nop();
     b.asm.beq(reg::ZERO, reg::ZERO, disp_done);
     b.asm.nop();

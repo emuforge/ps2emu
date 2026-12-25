@@ -180,6 +180,21 @@ pub fn build_mcman_irx() -> Vec<u8> {
     let lbl_sb_magic = b.asm.here();
     b.asm.emit_bytes_padded(b"Sony PS2 Memory Card Format 1.2.0.0\0");
 
+    // Embedded 256-byte Sony PS2 Hamming ECC column/overall parity table.
+    let lbl_ecc_table = b.asm.here();
+    let ecc_table: [u8; 256] = std::array::from_fn(|i| {
+        let byte = i as u8;
+        let p_all = (byte.count_ones() & 1) as u8;
+        let p_hi4 = ((byte & 0xF0).count_ones() & 1) as u8;
+        let p_cc = ((byte & 0xCC).count_ones() & 1) as u8;
+        let p_aa = ((byte & 0xAA).count_ones() & 1) as u8;
+        let p_lo4 = ((byte & 0x0F).count_ones() & 1) as u8;
+        let p_33 = ((byte & 0x33).count_ones() & 1) as u8;
+        let p_55 = ((byte & 0x55).count_ones() & 1) as u8;
+        (p_all << 7) | (p_hi4 << 6) | (p_cc << 5) | (p_aa << 4) | (p_lo4 << 2) | (p_33 << 1) | p_55
+    });
+    b.asm.emit_bytes_padded(&ecc_table);
+
     // -----------------------------------------------------------------------
     // 00h _start: allocate & zero 16 KB workspace, save pointer, register exports.
     // -----------------------------------------------------------------------
@@ -476,18 +491,21 @@ pub fn build_mcman_irx() -> Vec<u8> {
 
     // -----------------------------------------------------------------------
     // 13h McWritePage($a0 = port, $a1 = slot, $a2 = page, $a3 = buff):
-    // 22h Start Write + 4 x 42h Write Data (128 B) + 81h End.
+    // 22h Start Write + 4 x 42h Write Data (128 B) + 42h Write Data (16 B ECC spare) + 81h End.
+    // Stack frame (48 B): SP+0..20 saved $s0..$s4, $ra; SP+24..39 local 16-byte ECC spare.
     // -----------------------------------------------------------------------
     b.asm.bind(lbl_write_page);
-    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.addiu(reg::SP, reg::SP, -48);
     b.asm.sw(reg::S0, reg::SP, 0);
     b.asm.sw(reg::S1, reg::SP, 4);
     b.asm.sw(reg::S2, reg::SP, 8);
     b.asm.sw(reg::S3, reg::SP, 12);
-    b.asm.sw(reg::RA, reg::SP, 16);
+    b.asm.sw(reg::S4, reg::SP, 16);
+    b.asm.sw(reg::RA, reg::SP, 20);
     b.asm.lw(reg::S0, reg::ZERO, STATE_MC_STATE_PTR);
     b.asm.andi(reg::S1, reg::A0, 1); // port
     b.asm.mov(reg::S2, reg::A3); // src cursor
+    b.asm.addiu(reg::S4, reg::SP, 24); // ECC spare write cursor
 
     // 22h Start Write (9 bytes).
     b.asm.addiu(reg::T0, reg::ZERO, 0x81);
@@ -513,7 +531,7 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.bne(reg::V0, reg::T0, wp_fail);
     b.asm.nop();
 
-    // 4 x 128-byte 42h Write Data (134 bytes each).
+    // 4 x 128-byte 42h Write Data (134 bytes each), computing 3-byte inverted Hamming ECC per chunk.
     b.asm.addiu(reg::S3, reg::ZERO, 4);
     let wp_loop = b.asm.here();
     b.asm.addiu(reg::T0, reg::ZERO, 0x81);
@@ -525,15 +543,44 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T0, reg::S0, OFF_SIO_IN + 3);
     b.asm.addiu(reg::T1, reg::ZERO, 128);
     b.asm.mov(reg::T3, reg::ZERO); // xor checksum
+    b.la_reloc(reg::T4, lbl_ecc_table);
+    b.asm.mov(reg::T5, reg::ZERO); // cp
+    b.asm.mov(reg::T6, reg::ZERO); // lp0
+    b.asm.mov(reg::T7, reg::ZERO); // lp1
+    b.asm.mov(reg::T8, reg::ZERO); // idx (0..128)
+    b.asm.addiu(reg::T9, reg::ZERO, 0xFF); // !idx & 0xFF
     let wp_cp = b.asm.here();
     b.asm.lbu(reg::T2, reg::S2, 0);
     b.asm.addiu(reg::S2, reg::S2, 1);
     b.asm.sb(reg::T2, reg::T0, 0);
     b.asm.xor(reg::T3, reg::T3, reg::T2);
+    b.asm.addu(reg::V0, reg::T4, reg::T2);
+    b.asm.lbu(reg::V1, reg::V0, 0);
+    b.asm.nop();
+    b.asm.xor(reg::T5, reg::T5, reg::V1);
+    b.asm.andi(reg::A0, reg::V1, 0x80);
+    let wp_ecc_even = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, wp_ecc_even);
+    b.asm.nop();
+    b.asm.xor(reg::T6, reg::T6, reg::T9);
+    b.asm.xor(reg::T7, reg::T7, reg::T8);
+    b.asm.bind(wp_ecc_even);
+    b.asm.addiu(reg::T8, reg::T8, 1);
+    b.asm.addiu(reg::T9, reg::T9, -1);
     b.asm.addiu(reg::T0, reg::T0, 1);
     b.asm.addiu(reg::T1, reg::T1, -1);
     b.asm.bne(reg::T1, reg::ZERO, wp_cp);
     b.asm.nop();
+    b.asm.nor(reg::T5, reg::ZERO, reg::T5);
+    b.asm.andi(reg::T5, reg::T5, 0x77);
+    b.asm.sb(reg::T5, reg::S4, 0);
+    b.asm.nor(reg::T6, reg::ZERO, reg::T6);
+    b.asm.andi(reg::T6, reg::T6, 0x7F);
+    b.asm.sb(reg::T6, reg::S4, 1);
+    b.asm.nor(reg::T7, reg::ZERO, reg::T7);
+    b.asm.andi(reg::T7, reg::T7, 0x7F);
+    b.asm.sb(reg::T7, reg::S4, 2);
+    b.asm.addiu(reg::S4, reg::S4, 3);
     b.asm.sb(reg::T3, reg::S0, OFF_SIO_IN + 131);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 132);
     b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 133);
@@ -543,6 +590,36 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.addiu(reg::S3, reg::S3, -1);
     b.asm.bne(reg::S3, reg::ZERO, wp_loop);
+    b.asm.nop();
+
+    // 16-byte 42h Write Data (22 bytes) for the ECC spare area (12 ECC bytes + 4 x 0xFF).
+    b.asm.addiu(reg::T0, reg::ZERO, -1);
+    b.asm.sw(reg::T0, reg::SP, 36);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x81);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x42);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 1);
+    b.asm.addiu(reg::T0, reg::ZERO, 16);
+    b.asm.sb(reg::T0, reg::S0, OFF_SIO_IN + 2);
+    b.asm.addiu(reg::T0, reg::S0, OFF_SIO_IN + 3);
+    b.asm.addiu(reg::T4, reg::SP, 24);
+    b.asm.addiu(reg::T1, reg::ZERO, 16);
+    b.asm.mov(reg::T3, reg::ZERO);
+    let wp_spare_cp = b.asm.here();
+    b.asm.lbu(reg::T2, reg::T4, 0);
+    b.asm.addiu(reg::T4, reg::T4, 1);
+    b.asm.sb(reg::T2, reg::T0, 0);
+    b.asm.xor(reg::T3, reg::T3, reg::T2);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.addiu(reg::T1, reg::T1, -1);
+    b.asm.bne(reg::T1, reg::ZERO, wp_spare_cp);
+    b.asm.nop();
+    b.asm.sb(reg::T3, reg::S0, OFF_SIO_IN + 19);
+    b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 20);
+    b.asm.sb(reg::ZERO, reg::S0, OFF_SIO_IN + 21);
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.addiu(reg::A1, reg::ZERO, 22);
+    b.jal_reloc(sub_sio_xfer);
     b.asm.nop();
 
     // 81h End (4 bytes).
@@ -566,8 +643,9 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.lw(reg::S1, reg::SP, 4);
     b.asm.lw(reg::S2, reg::SP, 8);
     b.asm.lw(reg::S3, reg::SP, 12);
-    b.asm.lw(reg::RA, reg::SP, 16);
-    b.asm.addiu(reg::SP, reg::SP, 32);
+    b.asm.lw(reg::S4, reg::SP, 16);
+    b.asm.lw(reg::RA, reg::SP, 20);
+    b.asm.addiu(reg::SP, reg::SP, 48);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -1151,8 +1229,8 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.addiu(reg::T0, reg::ZERO, 2);
     b.asm.sb(reg::T0, reg::S0, OFF_PAGE_A + 384); // card_type = 2
-    b.asm.addiu(reg::T0, reg::ZERO, 0x52);
-    b.asm.sb(reg::T0, reg::S0, OFF_PAGE_A + 385); // card_flags = 0x52
+    b.asm.addiu(reg::T0, reg::ZERO, 0x2B);
+    b.asm.sb(reg::T0, reg::S0, OFF_PAGE_A + 385); // card_flags = 0x2B (CF_USE_ECC, erased = 0xFF)
 
     b.asm.mov(reg::A0, reg::S1);
     b.asm.mov(reg::A1, reg::S2);
@@ -3379,6 +3457,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     let h_close = b.asm.new_label();
     let h_seek = b.asm.new_label();
     let h_read = b.asm.new_label();
+    let h_read64 = b.asm.new_label();
     let h_write = b.asm.new_label();
     let h_flush = b.asm.new_label();
     let h_mkdir = b.asm.new_label();
@@ -3394,7 +3473,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     let h_ok0 = b.asm.new_label();
     let h_ret = b.asm.new_label();
 
-    // Dispatch table matching Sony SDK MCSERV (`0xFE, 0x01..0x15`) and XMCSERV (`0x70..0x82`).
+    // Dispatch table matching Sony SDK MCSERV (`0xFE, 0x01..0x16`) and XMCSERV (`0x70..0x82`).
     let cases: &[(i16, crate::mips::Label)] = &[
         (0x00, h_legacy0),
         (0xFE, h_init),
@@ -3409,6 +3488,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
         (0x75, h_seek),
         (0x05, h_read),
         (0x73, h_read),
+        (0x16, h_read64),
         (0x06, h_write),
         (0x74, h_write),
         (0x0A, h_flush),
@@ -3534,136 +3614,173 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
     b.asm.nop();
 
-    // fno = 0x05 / 0x73: mcRead (mcDescParam_t: fd=+0, size=+12, buffer=+24, param=+28).
-    // Handles unaligned EE buffers cleanly via 192-byte mcEndParam_t
-    // (size1=+0, size2=+4, dest1=+8, dest2=+12, src1[64]=+16, src2[64]=+80).
-    b.asm.bind(h_read);
-    b.asm.lw(reg::S2, reg::S0, 0); // fd
-    b.asm.lw(reg::S3, reg::S0, 12); // remaining size
-    b.asm.lw(reg::S4, reg::S0, 24); // ee_buf
-    b.asm.lw(reg::S5, reg::S0, 28); // ee_param (mcEndParam_t)
-    b.asm.mov(reg::S6, reg::ZERO); // total read
-    // Zero 192-byte mcEndParam_t at OFF_END_PARAM.
-    for off in (0..192i16).step_by(4) {
-        b.asm.sw(reg::ZERO, reg::S0, OFF_END_PARAM + off);
+    // fno = 0x05 / 0x73: mcRead (16-byte DMA alignment),
+    // fno = 0x16: mcReadFixAlign / mcRead2 (64-byte EE D-cache line alignment,
+    // used by SDK 2.x/3.x `libmc` when `mcserv` reports version >= 0x020A).
+    // Both use `mcDescParam_t` (`fd=+0, size=+12, buffer=+24, param=+28`) and
+    // return leading/trailing unaligned fragments via 192-byte `mcEndParam_t`
+    // (`size1=+0, size2=+4, dest1=+8, dest2=+12, src1[64]=+16, src2[64]=+80`).
+    for (entry_lbl, align) in [(h_read, 16i16), (h_read64, 64i16)] {
+        let align_mask = align - 1;
+        b.asm.bind(entry_lbl);
+        b.asm.lw(reg::S2, reg::S0, 0); // fd
+        b.asm.lw(reg::S3, reg::S0, 12); // remaining size
+        b.asm.lw(reg::S4, reg::S0, 24); // ee_buf
+        b.asm.lw(reg::S5, reg::S0, 28); // ee_param (mcEndParam_t)
+        b.asm.mov(reg::S6, reg::ZERO); // total read
+        // Zero 192-byte mcEndParam_t at OFF_END_PARAM.
+        for off in (0..192i16).step_by(4) {
+            b.asm.sw(reg::ZERO, reg::S0, OFF_END_PARAM + off);
+        }
+
+        // 1. Leading unaligned bytes: size1 = (align - (ee_buf & mask)) & mask, clamped to S3.
+        b.asm.andi(reg::T0, reg::S4, align_mask as u16);
+        let mrd_aligned = b.asm.new_label();
+        let mrd_finish = b.asm.new_label();
+        b.asm.beq(reg::T0, reg::ZERO, mrd_aligned);
+        b.asm.nop();
+        b.asm.blez(reg::S3, mrd_aligned);
+        b.asm.nop();
+        b.asm.addiu(reg::T1, reg::ZERO, align);
+        b.asm.subu(reg::T1, reg::T1, reg::T0); // align - (ee_buf & mask)
+        b.asm.sltu(reg::T2, reg::S3, reg::T1);
+        let mrd_s1_ok = b.asm.new_label();
+        b.asm.beq(reg::T2, reg::ZERO, mrd_s1_ok);
+        b.asm.nop();
+        b.asm.mov(reg::T1, reg::S3);
+        b.asm.bind(mrd_s1_ok);
+        b.asm.sw(reg::T1, reg::SP, 16); // requested leading length
+        b.asm.mov(reg::A0, reg::S2);
+        b.asm.addiu(reg::A1, reg::S0, OFF_END_PARAM + 16); // src1[64]
+        b.asm.mov(reg::A2, reg::T1);
+        b.jal_reloc(imp_mc_read);
+        b.asm.nop();
+        let mrd_s1_nonneg = b.asm.new_label();
+        b.asm.bgez(reg::V0, mrd_s1_nonneg);
+        b.asm.nop();
+        b.asm.mov(reg::S6, reg::V0); // propagate negative error
+        b.asm.beq(reg::ZERO, reg::ZERO, mrd_finish);
+        b.asm.nop();
+        b.asm.bind(mrd_s1_nonneg);
+        b.asm.beq(reg::V0, reg::ZERO, mrd_finish);
+        b.asm.nop();
+        b.asm.sw(reg::V0, reg::S0, OFF_END_PARAM); // size1
+        b.asm.sw(reg::S4, reg::S0, OFF_END_PARAM + 8); // dest1
+        b.asm.addu(reg::S6, reg::S6, reg::V0);
+        b.asm.addu(reg::S4, reg::S4, reg::V0);
+        b.asm.subu(reg::S3, reg::S3, reg::V0);
+        // Short read before reaching the aligned boundary: stop now.
+        b.asm.lw(reg::T1, reg::SP, 16);
+        b.asm.nop();
+        b.asm.bne(reg::V0, reg::T1, mrd_finish);
+        b.asm.nop();
+
+        // 2. `align`-byte aligned bulk chunks (up to 4096 B each) DMA'd directly to EE `S4`.
+        b.asm.bind(mrd_aligned);
+        let mrd_tail = b.asm.new_label();
+        let mrd_bulk = b.asm.here();
+        b.asm.sltiu(reg::T0, reg::S3, align);
+        b.asm.bne(reg::T0, reg::ZERO, mrd_tail);
+        b.asm.nop();
+        // chunk = min(S3 & !mask, STAGE_CHUNK).
+        b.asm.addiu(reg::T1, reg::ZERO, !align_mask);
+        b.asm.and(reg::T1, reg::S3, reg::T1);
+        b.asm.sltiu(reg::T2, reg::T1, STAGE_CHUNK);
+        let mrd_bk_ok = b.asm.new_label();
+        b.asm.bne(reg::T2, reg::ZERO, mrd_bk_ok);
+        b.asm.nop();
+        b.asm.addiu(reg::T1, reg::ZERO, STAGE_CHUNK);
+        b.asm.bind(mrd_bk_ok);
+        b.asm.mov(reg::A0, reg::S2);
+        b.asm.addiu(reg::A1, reg::S0, OFF_STAGE);
+        b.asm.mov(reg::A2, reg::T1);
+        b.jal_reloc(imp_mc_read);
+        b.asm.nop();
+        let mrd_bk_nonneg = b.asm.new_label();
+        b.asm.bgez(reg::V0, mrd_bk_nonneg);
+        b.asm.nop();
+        b.asm.bne(reg::S6, reg::ZERO, mrd_finish);
+        b.asm.nop();
+        b.asm.mov(reg::S6, reg::V0);
+        b.asm.beq(reg::ZERO, reg::ZERO, mrd_finish);
+        b.asm.nop();
+        b.asm.bind(mrd_bk_nonneg);
+        b.asm.beq(reg::V0, reg::ZERO, mrd_finish);
+        b.asm.nop();
+        b.asm.sw(reg::V0, reg::SP, 16); // actual read bytes
+        // Aligned portion = V0 & !mask, trailing = V0 & mask.
+        b.asm.addiu(reg::T2, reg::ZERO, !align_mask);
+        b.asm.and(reg::T3, reg::V0, reg::T2);
+        let mrd_no_dma = b.asm.new_label();
+        b.asm.beq(reg::T3, reg::ZERO, mrd_no_dma);
+        b.asm.nop();
+        b.asm.addiu(reg::A0, reg::S0, OFF_STAGE);
+        b.asm.mov(reg::A1, reg::S4);
+        b.asm.mov(reg::A2, reg::T3);
+        b.jal_reloc(sub_dma_to_ee);
+        b.asm.nop();
+        b.asm.bind(mrd_no_dma);
+        b.asm.lw(reg::T0, reg::SP, 16); // V0
+        b.asm.addiu(reg::T2, reg::ZERO, !align_mask);
+        b.asm.and(reg::T3, reg::T0, reg::T2); // aligned
+        b.asm.andi(reg::T4, reg::T0, align_mask as u16); // short-read tail
+        b.asm.addu(reg::S4, reg::S4, reg::T3);
+        b.asm.addu(reg::S6, reg::S6, reg::T0);
+        b.asm.subu(reg::S3, reg::S3, reg::T0);
+        b.asm.beq(reg::T4, reg::ZERO, mrd_bulk);
+        b.asm.nop();
+        // Copy short-read tail into src2[64] (+80) and stop.
+        b.asm.sw(reg::T4, reg::S0, OFF_END_PARAM + 4); // size2
+        b.asm.sw(reg::S4, reg::S0, OFF_END_PARAM + 12); // dest2
+        b.asm.addu(reg::T5, reg::S0, reg::T3);
+        b.asm.addiu(reg::T5, reg::T5, OFF_STAGE);
+        b.asm.addiu(reg::T6, reg::S0, OFF_END_PARAM + 80);
+        let mrd_st = b.asm.here();
+        b.asm.lbu(reg::T7, reg::T5, 0);
+        b.asm.addiu(reg::T5, reg::T5, 1);
+        b.asm.sb(reg::T7, reg::T6, 0);
+        b.asm.addiu(reg::T6, reg::T6, 1);
+        b.asm.addiu(reg::T4, reg::T4, -1);
+        b.asm.bne(reg::T4, reg::ZERO, mrd_st);
+        b.asm.nop();
+        b.asm.beq(reg::ZERO, reg::ZERO, mrd_finish);
+        b.asm.nop();
+
+        // 3. Remaining 1..(align-1) tail bytes -> src2[64] (+80).
+        b.asm.bind(mrd_tail);
+        b.asm.blez(reg::S3, mrd_finish);
+        b.asm.nop();
+        b.asm.mov(reg::A0, reg::S2);
+        b.asm.addiu(reg::A1, reg::S0, OFF_END_PARAM + 80);
+        b.asm.mov(reg::A2, reg::S3);
+        b.jal_reloc(imp_mc_read);
+        b.asm.nop();
+        let mrd_tl_nonneg = b.asm.new_label();
+        b.asm.bgez(reg::V0, mrd_tl_nonneg);
+        b.asm.nop();
+        b.asm.bne(reg::S6, reg::ZERO, mrd_finish);
+        b.asm.nop();
+        b.asm.mov(reg::S6, reg::V0);
+        b.asm.beq(reg::ZERO, reg::ZERO, mrd_finish);
+        b.asm.nop();
+        b.asm.bind(mrd_tl_nonneg);
+        b.asm.beq(reg::V0, reg::ZERO, mrd_finish);
+        b.asm.nop();
+        b.asm.sw(reg::V0, reg::S0, OFF_END_PARAM + 4); // size2
+        b.asm.sw(reg::S4, reg::S0, OFF_END_PARAM + 12); // dest2
+        b.asm.addu(reg::S6, reg::S6, reg::V0);
+
+        b.asm.bind(mrd_finish);
+        // DMA 192-byte mcEndParam_t to EE `S5` if non-null.
+        b.asm.addiu(reg::A0, reg::S0, OFF_END_PARAM);
+        b.asm.mov(reg::A1, reg::S5);
+        b.asm.addiu(reg::A2, reg::ZERO, 192);
+        b.jal_reloc(sub_dma_to_ee);
+        b.asm.nop();
+        b.asm.sw(reg::S6, reg::S0, 0);
+        b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
+        b.asm.nop();
     }
-
-    // 1. Leading unaligned bytes: size1 = (16 - (ee_buf & 15)) & 15, clamped to S3.
-    b.asm.andi(reg::T0, reg::S4, 15);
-    let mrd_aligned = b.asm.new_label();
-    b.asm.beq(reg::T0, reg::ZERO, mrd_aligned);
-    b.asm.nop();
-    b.asm.blez(reg::S3, mrd_aligned);
-    b.asm.nop();
-    b.asm.addiu(reg::T1, reg::ZERO, 16);
-    b.asm.subu(reg::T1, reg::T1, reg::T0); // 16 - (ee_buf & 15)
-    b.asm.sltu(reg::T2, reg::S3, reg::T1);
-    let mrd_s1_ok = b.asm.new_label();
-    b.asm.beq(reg::T2, reg::ZERO, mrd_s1_ok);
-    b.asm.nop();
-    b.asm.mov(reg::T1, reg::S3);
-    b.asm.bind(mrd_s1_ok);
-    b.asm.mov(reg::A0, reg::S2);
-    b.asm.addiu(reg::A1, reg::S0, OFF_END_PARAM + 16); // src1[16]
-    b.asm.mov(reg::A2, reg::T1);
-    b.jal_reloc(imp_mc_read);
-    b.asm.nop();
-    let mrd_finish = b.asm.new_label();
-    b.asm.bltz(reg::V0, mrd_finish);
-    b.asm.nop();
-    b.asm.sw(reg::V0, reg::S0, OFF_END_PARAM); // size1
-    b.asm.sw(reg::S4, reg::S0, OFF_END_PARAM + 8); // dest1
-    b.asm.addu(reg::S6, reg::S6, reg::V0);
-    b.asm.addu(reg::S4, reg::S4, reg::V0);
-    b.asm.subu(reg::S3, reg::S3, reg::V0);
-
-    // 2. 16-byte aligned bulk chunks (up to 4096 B each) DMA'd directly to EE `S4`.
-    b.asm.bind(mrd_aligned);
-    let mrd_tail = b.asm.new_label();
-    let mrd_bulk = b.asm.here();
-    b.asm.sltiu(reg::T0, reg::S3, 16);
-    b.asm.bne(reg::T0, reg::ZERO, mrd_tail);
-    b.asm.nop();
-    // chunk = min(S3 & !15, STAGE_CHUNK).
-    b.asm.addiu(reg::T1, reg::ZERO, !15i16);
-    b.asm.and(reg::T1, reg::S3, reg::T1);
-    b.asm.sltiu(reg::T2, reg::T1, STAGE_CHUNK);
-    let mrd_bk_ok = b.asm.new_label();
-    b.asm.bne(reg::T2, reg::ZERO, mrd_bk_ok);
-    b.asm.nop();
-    b.asm.addiu(reg::T1, reg::ZERO, STAGE_CHUNK);
-    b.asm.bind(mrd_bk_ok);
-    b.asm.mov(reg::A0, reg::S2);
-    b.asm.addiu(reg::A1, reg::S0, OFF_STAGE);
-    b.asm.mov(reg::A2, reg::T1);
-    b.jal_reloc(imp_mc_read);
-    b.asm.nop();
-    b.asm.blez(reg::V0, mrd_tail);
-    b.asm.nop();
-    b.asm.sw(reg::V0, reg::SP, 16); // actual read bytes
-    // Aligned portion = V0 & !15, trailing = V0 & 15.
-    b.asm.addiu(reg::T2, reg::ZERO, !15i16);
-    b.asm.and(reg::T3, reg::V0, reg::T2);
-    let mrd_no_dma = b.asm.new_label();
-    b.asm.beq(reg::T3, reg::ZERO, mrd_no_dma);
-    b.asm.nop();
-    b.asm.addiu(reg::A0, reg::S0, OFF_STAGE);
-    b.asm.mov(reg::A1, reg::S4);
-    b.asm.mov(reg::A2, reg::T3);
-    b.jal_reloc(sub_dma_to_ee);
-    b.asm.nop();
-    b.asm.bind(mrd_no_dma);
-    b.asm.lw(reg::T0, reg::SP, 16); // V0
-    b.asm.addiu(reg::T2, reg::ZERO, !15i16);
-    b.asm.and(reg::T3, reg::T0, reg::T2); // aligned
-    b.asm.andi(reg::T4, reg::T0, 15); // short-read tail
-    b.asm.addu(reg::S4, reg::S4, reg::T3);
-    b.asm.addu(reg::S6, reg::S6, reg::T0);
-    b.asm.subu(reg::S3, reg::S3, reg::T0);
-    b.asm.beq(reg::T4, reg::ZERO, mrd_bulk);
-    b.asm.nop();
-    // Copy short-read tail into src2[64] (+80) and stop.
-    b.asm.sw(reg::T4, reg::S0, OFF_END_PARAM + 4); // size2
-    b.asm.sw(reg::S4, reg::S0, OFF_END_PARAM + 12); // dest2
-    b.asm.addu(reg::T5, reg::S0, reg::T3);
-    b.asm.addiu(reg::T5, reg::T5, OFF_STAGE);
-    b.asm.addiu(reg::T6, reg::S0, OFF_END_PARAM + 80);
-    let mrd_st = b.asm.here();
-    b.asm.lbu(reg::T7, reg::T5, 0);
-    b.asm.addiu(reg::T5, reg::T5, 1);
-    b.asm.sb(reg::T7, reg::T6, 0);
-    b.asm.addiu(reg::T6, reg::T6, 1);
-    b.asm.addiu(reg::T4, reg::T4, -1);
-    b.asm.bne(reg::T4, reg::ZERO, mrd_st);
-    b.asm.nop();
-    b.asm.beq(reg::ZERO, reg::ZERO, mrd_finish);
-    b.asm.nop();
-
-    // 3. Remaining 1..15 tail bytes -> src2[64] (+80).
-    b.asm.bind(mrd_tail);
-    b.asm.blez(reg::S3, mrd_finish);
-    b.asm.nop();
-    b.asm.mov(reg::A0, reg::S2);
-    b.asm.addiu(reg::A1, reg::S0, OFF_END_PARAM + 80);
-    b.asm.mov(reg::A2, reg::S3);
-    b.jal_reloc(imp_mc_read);
-    b.asm.nop();
-    b.asm.blez(reg::V0, mrd_finish);
-    b.asm.nop();
-    b.asm.sw(reg::V0, reg::S0, OFF_END_PARAM + 4); // size2
-    b.asm.sw(reg::S4, reg::S0, OFF_END_PARAM + 12); // dest2
-    b.asm.addu(reg::S6, reg::S6, reg::V0);
-
-    b.asm.bind(mrd_finish);
-    // DMA 192-byte mcEndParam_t to EE `S5` if non-null.
-    b.asm.addiu(reg::A0, reg::S0, OFF_END_PARAM);
-    b.asm.mov(reg::A1, reg::S5);
-    b.asm.addiu(reg::A2, reg::ZERO, 192);
-    b.jal_reloc(sub_dma_to_ee);
-    b.asm.nop();
-    b.asm.sw(reg::S6, reg::S0, 0);
-    b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
-    b.asm.nop();
 
     // fno = 0x06 / 0x74: mcWrite (mcDescParam_t: fd=+0, size=bulk_size(+12),
     //   origin=head_len(+20), buffer=ee_src+head_len(+24), data[16]=+32).

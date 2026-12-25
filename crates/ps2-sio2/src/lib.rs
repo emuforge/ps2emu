@@ -930,7 +930,21 @@ mod tests {
             (sb.page_size, sb.pages_per_cluster, sb.pages_per_erase_block, sb.total_clusters),
             (512, 2, 16, 8192)
         );
-        assert_eq!((sb.card_type, sb.card_flags), (2, 0x52));
+        assert_eq!((sb.card_type, sb.card_flags), (2, memcard::DEFAULT_CARD_FLAGS));
+
+        // Verify Sony inverted Hamming ECC on formatted 8 MB card pages (superblock + root dir).
+        let img = memcard::Superblock::format_8mb_image();
+        assert_eq!(memcard::compute_ecc_128(&[0u8; 128]), [0x77, 0x7F, 0x7F]);
+        for page_idx in [0usize, 16, 17, 18, 82, 83] {
+            let base = page_idx * memcard::RAW_PAGE_SIZE;
+            let data: &[u8; memcard::PAGE_DATA_SIZE as usize] =
+                img[base..base + memcard::PAGE_DATA_SIZE as usize].try_into().unwrap();
+            let expected_spare = memcard::compute_page_ecc(data);
+            assert_eq!(
+                &img[base + memcard::PAGE_DATA_SIZE as usize..base + memcard::RAW_PAGE_SIZE],
+                &expected_spare
+            );
+        }
     }
 
     #[test]

@@ -30,6 +30,65 @@ pub const DEFAULT_TERMINATOR: u8 = 0x55;
 pub const REPLY_ACK: u8 = 0x2B;
 /// Superblock magic string (28 bytes, ps2tek "SIO2 PS2 Memcard Filesystem").
 pub const SUPERBLOCK_MAGIC: &[u8; 28] = b"Sony PS2 Memory Card Format ";
+/// Standard Sony 8 MB memory card `card_flags` (`0x2B`: `CF_USE_ECC | 0x02 | CF_BAD_BLOCK | 0x20`,
+/// with erased flash bytes reading as `0xFF`).
+pub const DEFAULT_CARD_FLAGS: u8 = 0x2B;
+
+/// Precomputed 256-entry Sony PS2 memory card Hamming ECC column/overall parity table.
+const ECC_XOR_TABLE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let p_all = (b.count_ones() & 1) as u8;
+        let p_hi4 = ((b & 0xF0).count_ones() & 1) as u8;
+        let p_cc = ((b & 0xCC).count_ones() & 1) as u8;
+        let p_aa = ((b & 0xAA).count_ones() & 1) as u8;
+        let p_lo4 = ((b & 0x0F).count_ones() & 1) as u8;
+        let p_33 = ((b & 0x33).count_ones() & 1) as u8;
+        let p_55 = ((b & 0x55).count_ones() & 1) as u8;
+        table[i] = (p_all << 7)
+            | (p_hi4 << 6)
+            | (p_cc << 5)
+            | (p_aa << 4)
+            | (p_lo4 << 2)
+            | (p_33 << 1)
+            | p_55;
+        i += 1;
+    }
+    table
+};
+
+/// Computes the 3-byte inverted Hamming ECC for one 128-byte memory card chunk
+/// (matching Sony `mcman`/`libmc` ECC format for cards with `CF_USE_ECC` set).
+#[must_use]
+pub fn compute_ecc_128(chunk: &[u8; 128]) -> [u8; 3] {
+    let mut cp = 0u8;
+    let mut lp0 = 0u8;
+    let mut lp1 = 0u8;
+    for (idx, &byte) in chunk.iter().enumerate() {
+        let x = ECC_XOR_TABLE[usize::from(byte)];
+        cp ^= x;
+        if (x & 0x80) != 0 {
+            lp0 ^= !idx as u8;
+            lp1 ^= idx as u8;
+        }
+    }
+    [!cp & 0x77, !lp0 & 0x7F, !lp1 & 0x7F]
+}
+
+/// Computes the 16-byte ECC spare area (four 3-byte chunk ECCs followed by four `0xFF` bytes)
+/// for one 512-byte memory card page.
+#[must_use]
+pub fn compute_page_ecc(page: &[u8; PAGE_DATA_SIZE as usize]) -> [u8; PAGE_SPARE_SIZE as usize] {
+    let mut spare = [0xFFu8; PAGE_SPARE_SIZE as usize];
+    for (chunk_idx, chunk) in page.as_chunks::<128>().0.iter().enumerate() {
+        let ecc = compute_ecc_128(chunk);
+        let dst = chunk_idx * 3;
+        spare[dst..dst + 3].copy_from_slice(&ecc);
+    }
+    spare
+}
 
 /// Protocol state of one PS2 memory card slot (saved in the `SIO2` savestate section;
 /// the 8 MB flash bytes themselves are stored separately so savestates never lose saves).
@@ -286,7 +345,7 @@ pub struct Superblock {
     pub backup_block2: u32,
     /// Memory card type (`2` = PS2 memory card).
     pub card_type: u8,
-    /// Card flags (default `0x52`).
+    /// Card flags (default `0x2B`: ECC enabled, bad-block support, erased = `0xFF`).
     pub card_flags: u8,
 }
 
@@ -313,17 +372,20 @@ impl Superblock {
             entry.copy_from_slice(&(-1i32).to_le_bytes());
         }
         page[384] = 2;
-        page[385] = 0x52;
+        page[385] = DEFAULT_CARD_FLAGS;
     }
 
     /// Formats a standard 8 MB PS2 memory card image (superblock, indirect FAT,
-    /// FAT, and empty root directory), matching a factory-formatted Sony 8 MB card.
+    /// FAT, and empty root directory) with valid 16-byte ECC spare areas on every
+    /// written page, matching a factory-formatted Sony 8 MB card.
     #[must_use]
     pub fn format_8mb_image() -> Vec<u8> {
         let mut image = vec![0xFFu8; CARD_BYTE_SIZE];
         let write_page = |img: &mut [u8], page_idx: usize, data: &[u8; PAGE_DATA_SIZE as usize]| {
             let base = page_idx * RAW_PAGE_SIZE;
             img[base..base + PAGE_DATA_SIZE as usize].copy_from_slice(data);
+            let spare = compute_page_ecc(data);
+            img[base + PAGE_DATA_SIZE as usize..base + RAW_PAGE_SIZE].copy_from_slice(&spare);
         };
 
         // Page 0: Superblock.
