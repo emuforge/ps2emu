@@ -713,6 +713,51 @@ exact mode and `--fast-math`):
   measure discrete GPUs, `AArch64` hosts, higher internal resolutions, or live swapchain/encoder
   pacing.
 
+### Specialized Vulkan shaders, pooled `VkImage` texture cache, VU FMA3/branchless CLIP, and VIF1 `DIRECT` streaming (post-`5dcfadb`)
+
+- **Vulkan GS specialized fragment shaders and pooled hardware `VkImage` texture cache (`ps2-gs-vk`):**
+  - Added 9 specialization-constant variants of `raster.frag` (`SPEC_TEX_MODE`, `SPEC_ALLOW_DISCARD`,
+    `SPEC_ALLOW_FOG_FORM`) so opaque draws keep Early-Z enabled and textured draws skip runtime
+    software VRAM/CLUT decoding.
+  - Added `tex_decode.comp` and a 256-entry `TextureCache` in `GpuWorker` decoding all PS2 PSMs,
+    `TEXA`, and active-slice CLUT hashes into hardware-sampled `R8G8B8A8_UNORM` `VkImage`s (`set = 1`)
+    with VRAM page-mask invalidation.
+  - Added size-bucketed `PooledTex` (`Image2D` + 8 immutable-sampler descriptor sets) and
+    `decode_ds_pool` recycling tracked per `FrameSlot` (achieving 98.5%–99.3% pool reuse and
+    eliminating per-frame `vkAllocateMemory`/`vkFreeMemory` DRM ioctls on streaming VRAM textures).
+- **VU JIT FMA3, plain AVX2 fast-math, branchless SSE2 `CLIP`, and inline `FSAND`/`FSOR`/`FSEQ` (`ps2-vu-jit`):**
+  - Replaced scalar 10-branch `UpperOp::Clip` (which flushed `fs`/`ft` to memory) with exact
+    branchless SSE2 `CLIP` directly on cached XMMs, and used pinned `Xmm8` (`abs_mask`) in
+    `UpperOp::Abs` (exact-mode safe).
+  - Inlined read-only status flag ops `FSAND`, `FSOR`, and `FSEQ` (exact-mode safe).
+  - Under `--fast-math`, emitted plain in-place AVX2/FMA3 (`vfmadd231ps`/`vfnmadd231ps`/
+    `vfmadd213ps`/`vfnmadd213ps`) for FMAC ops and 1-instruction `vmaxps`/`vminps` for
+    `MAX`/`MINI`, eliminating per-FMAC IEEE guard checks, extra register copies, and cold thunks.
+- **VIF1 `DIRECT`/`DIRECTHL` direct-slice streaming to GIF PATH2 (`ps2-gif`, `ps2-vif`, `ps2-core`):**
+  - Added `Gif::feed_path2_bytes` (reusing `feed_path_bytes_inner`'s zero-copy `write_image_bytes`
+    and `kick_vertices` fast paths) and `Pipe::stream_direct` so active `DIRECT`/`DIRECTHL`
+    transfers stream contiguous DMA slices directly into GIF PATH2 without 16-qword `vif.fifo`
+    copying.
+
+Measured on `2026-12-25` on Linux `x86_64` (Intel N97, 4c/4t Gracemont, Intel UHD ADL-N,
+`--gpu vulkan --fast-math --diag-last 1`, 240 frames per-frame pipelined display loop from
+savestates, comparing `5dcfadb` baseline vs after):
+
+| Scene (Intel N97, 240f, `--fast-math`) | 1x `5dcfadb` wall | 1x After wall (`fps`) | 2x `5dcfadb` wall | 2x After wall (`fps`) |
+|---|---:|---:|---:|---:|
+| Soulcalibur II (`sc2-fight`) | `17.33 ms` (`57.7 fps`) | **`16.09–16.30 ms` (`61.4–62.1 fps`)** | `31.58 ms` (`31.7 fps`) | **`27.15 ms` (`36.8 fps`, `-14.0%`)** |
+| Resident Evil 4 (`re4_village`) | `12.69 ms` (`78.8 fps`) | **`11.45 ms` (`87.3 fps`, `-9.8%`)** | `32.32 ms` (`30.9 fps`) | **`19.10 ms` (`52.3 fps`, `-40.9%`)** |
+| Tony Hawk's Pro Skater 3 (`thps3-in-play`) | `13.20 ms` (`75.8 fps`) | **`12.56 ms` (`79.6 fps`, `-4.8%`)** | `17.49 ms` (`57.2 fps`) | **`13.39 ms` (`74.7 fps`, `-23.4%`)** |
+| Metal Gear Solid 2 (`mgs2-title`) | `8.83 ms` (`113.3 fps`) | **`7.99 ms` (`125.1 fps`, `-9.5%`)** | `26.07 ms` (`38.4 fps`) | **`23.37 ms` (`42.8 fps`, `-10.4%`)** |
+| Grand Theft Auto III (`gta3-intro-movie`) | `10.62 ms` (`94.2 fps`) | **`10.39 ms` (`96.2 fps`, `-2.2%`)** | `11.08 ms` (`90.3 fps`) | **`10.76 ms` (`92.9 fps`, `-2.9%`)** |
+
+- **Verification:** All workspace unit and GPU tests pass, exact-mode VU/GIF/VIF/gfx tests preserve
+  bit-exact parity, and 1x/2x Vulkan frame dumps for Soulcalibur II, Resident Evil 4, Tony Hawk's
+  Pro Skater 3, and Grand Theft Auto III were visually verified with zero rendering artifacts.
+- **What these numbers do not show:** Per-frame pipelined CPU readback (`--diag-last 1`) on one
+  Intel N97 UMA system does not measure discrete GPUs, `AArch64` hosts, or live DMA-BUF encoder
+  pacing.
+
 ## Next performance milestones
 
 - Checks of stores against pages with compiled code, and address checks, in EE code. Keeping EE registers across

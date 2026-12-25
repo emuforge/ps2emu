@@ -25,8 +25,9 @@ use crate::vulkan::{
 };
 use crate::{
     CLUT_SLOT_WORDS, DrawRun, FrameCmd, INITIAL_CLUT_SLOTS, INITIAL_IDX_CAP, INITIAL_META_CAP,
-    INITIAL_VTX_CAP, META_BYTES, META_WORDS, RT_HEIGHT_1X, RtKey, SyncTarget, VTX_BYTES, VTX_WORDS,
-    ZbKey, pack_u32s,
+    INITIAL_VTX_CAP, META_BYTES, META_WORDS, RT_HEIGHT_1X, RtKey, SyncTarget, TexCacheKey,
+    TexCacheRef, VTX_BYTES, VTX_WORDS, VulkanGsBackend, ZbKey, pack_u32s, page_range_mask,
+    page_span,
 };
 
 /// The lists of a [`FrameBatch`] and the buffers of a [`FrameSlot`] that the GPU reads them from.
@@ -217,6 +218,207 @@ struct DepthRt {
     image: Image2D,
 }
 
+/// Maximum number of decoded hardware `VkImage` textures kept live in the GS
+/// texture cache before LRU eviction retires unused textures.
+const MAX_CACHED_TEXTURES: usize = 256;
+
+/// Maximum number of idle `VkImage` textures retained in the size-bucketed pool
+/// to avoid per-frame `vkAllocateMemory` / `vkFreeMemory` kernel ioctls when
+/// titles stream dynamic textures through VRAM.
+const MAX_POOLED_TEXTURES: usize = 256;
+
+struct PooledTex {
+    image: Image2D,
+    ds_sample: [vk::DescriptorSet; 8],
+}
+
+impl PooledTex {
+    fn destroy(self, ctx: &VkContext) {
+        for ds in self.ds_sample {
+            ctx.free_descriptor_set(ds);
+        }
+        ctx.destroy_image_2d(self.image);
+    }
+}
+
+struct CachedTex {
+    dims: (u16, u16),
+    tex: PooledTex,
+    page_mask: [u64; 8],
+    last_used: u64,
+}
+
+struct TextureCache {
+    samplers: [vk::Sampler; 8],
+    dummy_tex: Image2D,
+    dummy_tex_ds: vk::DescriptorSet,
+    entries: HashMap<TexCacheKey, CachedTex>,
+    /// Idle `(tw, th)` images + sampler descriptor sets recycled from retired
+    /// textures so streaming texture uploads incur zero `vkAllocateMemory` calls.
+    pool: HashMap<(u16, u16), Vec<PooledTex>>,
+    pooled_count: usize,
+    /// Retired textures tagged with a 2-bit mask of command-buffer slots that
+    /// may still reference them (bit 0 = slot 0, bit 1 = slot 1).
+    retired_tex: Vec<(u8, (u16, u16), PooledTex)>,
+    /// Reusable compute decode descriptor sets (`cp_tex_decode`).
+    decode_ds_pool: Vec<vk::DescriptorSet>,
+    /// In-flight compute decode descriptor sets returned to `decode_ds_pool`
+    /// once their slot finishes.
+    retired_decode_ds: Vec<(u8, vk::DescriptorSet)>,
+    use_stamp: u64,
+}
+
+impl TextureCache {
+    fn new(ctx: &VkContext, tex_set_layout: vk::DescriptorSetLayout) -> Result<Self, String> {
+        let mut samplers = [vk::Sampler::null(); 8];
+        for (idx, slot) in samplers.iter_mut().enumerate() {
+            let wms_clamp = (idx & 1) != 0;
+            let wmt_clamp = (idx & 2) != 0;
+            let linear = (idx & 4) != 0;
+            *slot = match ctx.create_sampler(wms_clamp, wmt_clamp, linear) {
+                Ok(s) => s,
+                Err(e) => {
+                    for s in samplers {
+                        ctx.destroy_sampler(s);
+                    }
+                    return Err(e);
+                }
+            };
+        }
+        let dummy_tex = ctx.create_image_2d(
+            1,
+            1,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        let dummy_tex_ds = ctx.alloc_descriptor_set(tex_set_layout)?;
+        ctx.write_desc_sampler(dummy_tex_ds, 0, &dummy_tex, samplers[0]);
+        Ok(Self {
+            samplers,
+            dummy_tex,
+            dummy_tex_ds,
+            entries: HashMap::with_capacity(MAX_CACHED_TEXTURES),
+            pool: HashMap::with_capacity(32),
+            pooled_count: 0,
+            retired_tex: Vec::with_capacity(64),
+            decode_ds_pool: Vec::with_capacity(64),
+            retired_decode_ds: Vec::with_capacity(64),
+            use_stamp: 0,
+        })
+    }
+
+    fn return_to_pool(&mut self, ctx: &VkContext, dims: (u16, u16), mut tex: PooledTex) {
+        if self.pooled_count < MAX_POOLED_TEXTURES {
+            tex.image.layout = vk::ImageLayout::UNDEFINED;
+            self.pool.entry(dims).or_default().push(tex);
+            self.pooled_count += 1;
+        } else {
+            tex.destroy(ctx);
+        }
+    }
+
+    fn reclaim_slot(&mut self, ctx: &VkContext, slot: usize) {
+        let clear = !(1u8 << (slot & 1));
+        let mut i = 0;
+        while i < self.retired_tex.len() {
+            self.retired_tex[i].0 &= clear;
+            if self.retired_tex[i].0 == 0 {
+                let (_, dims, tex) = self.retired_tex.swap_remove(i);
+                self.return_to_pool(ctx, dims, tex);
+            } else {
+                i += 1;
+            }
+        }
+        let mut j = 0;
+        while j < self.retired_decode_ds.len() {
+            self.retired_decode_ds[j].0 &= clear;
+            if self.retired_decode_ds[j].0 == 0 {
+                let (_, ds) = self.retired_decode_ds.swap_remove(j);
+                self.decode_ds_pool.push(ds);
+            } else {
+                j += 1;
+            }
+        }
+    }
+
+    fn reclaim_all(&mut self, ctx: &VkContext) {
+        let retired = std::mem::take(&mut self.retired_tex);
+        for (_, dims, tex) in retired {
+            self.return_to_pool(ctx, dims, tex);
+        }
+        for (_, ds) in self.retired_decode_ds.drain(..) {
+            self.decode_ds_pool.push(ds);
+        }
+    }
+
+    fn invalidate_pages(&mut self, pages: &[u64; 8], live_mask: u8) {
+        if self.entries.is_empty() || *pages == [0; 8] {
+            return;
+        }
+        let mut dead_keys: Vec<TexCacheKey> = Vec::new();
+        for (&k, entry) in &self.entries {
+            if (0..8).any(|w| (entry.page_mask[w] & pages[w]) != 0) {
+                dead_keys.push(k);
+            }
+        }
+        for k in dead_keys {
+            if let Some(entry) = self.entries.remove(&k) {
+                self.retired_tex.push((live_mask, entry.dims, entry.tex));
+            }
+        }
+    }
+
+    fn evict_if_full(&mut self, cur_cmd_stamp: u64, live_mask: u8) {
+        while self.entries.len() >= MAX_CACHED_TEXTURES {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.last_used < cur_cmd_stamp)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(&k, _)| k);
+            let Some(k) = victim else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&k) {
+                self.retired_tex.push((live_mask, entry.dims, entry.tex));
+            }
+        }
+    }
+
+    fn clear_all(&mut self, ctx: &VkContext) {
+        for (_, _, tex) in self.retired_tex.drain(..) {
+            tex.destroy(ctx);
+        }
+        for (_, entry) in self.entries.drain() {
+            entry.tex.destroy(ctx);
+        }
+        for (_, list) in self.pool.drain() {
+            for tex in list {
+                tex.destroy(ctx);
+            }
+        }
+        self.pooled_count = 0;
+        for (_, ds) in self.retired_decode_ds.drain(..) {
+            ctx.free_descriptor_set(ds);
+        }
+        for ds in self.decode_ds_pool.drain(..) {
+            ctx.free_descriptor_set(ds);
+        }
+    }
+
+    fn destroy_all(&mut self, ctx: &VkContext) {
+        self.clear_all(ctx);
+        ctx.free_descriptor_set(self.dummy_tex_ds);
+        self.dummy_tex_ds = vk::DescriptorSet::null();
+        ctx.destroy_image_2d_in_place(&mut self.dummy_tex);
+        for s in &mut self.samplers {
+            ctx.destroy_sampler(*s);
+            *s = vk::Sampler::null();
+        }
+    }
+}
+
 struct FrameSlot {
     uploads: [Buffer; 5],
     out_readback: Buffer,
@@ -231,6 +433,7 @@ struct GpuWorker {
     config: GsRenderConfig,
     gfx: GraphicsPipelines,
     cp_vram_blit: ComputePipeline,
+    cp_tex_decode: ComputePipeline,
     cp_deinterlace: ComputePipeline,
     cp_fxaa: ComputePipeline,
 
@@ -257,10 +460,13 @@ struct GpuWorker {
     depth_rts: HashMap<ZbKey, DepthRt>,
     framebuffers: HashMap<(RtKey, ZbKey), vk::Framebuffer>,
     dummy_rt: Image2D,
+    tex_cache: TextureCache,
 
     copy_batch_scratch: Vec<vk::BufferCopy>,
     run_fbs_scratch: Vec<vk::Framebuffer>,
     run_pipes_scratch: Vec<(vk::Pipeline, Option<vk::Pipeline>)>,
+    run_tex_ds_scratch: Vec<Option<vk::DescriptorSet>>,
+    decoded_tex_scratch: Vec<vk::Image>,
 
     active_scale: u32,
     #[cfg(unix)]
@@ -351,6 +557,15 @@ impl GpuWorker {
             ],
             32,
         )?;
+        let cp_tex_decode = ctx.create_compute_pipeline(
+            crate::shaders::TEX_DECODE_COMP,
+            &[
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_IMAGE,
+            ],
+            32,
+        )?;
         let cp_deinterlace = ctx.create_compute_pipeline(
             crate::shaders::DEINTERLACE_COMP,
             &[
@@ -432,6 +647,7 @@ impl GpuWorker {
             vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
             vk::ImageAspectFlags::COLOR,
         )?;
+        let tex_cache = TextureCache::new(&ctx, gfx.tex_set_layout)?;
 
         let make_slot = || -> Result<FrameSlot, String> {
             let upload = |k: usize| {
@@ -487,6 +703,7 @@ impl GpuWorker {
             config,
             gfx,
             cp_vram_blit,
+            cp_tex_decode,
             cp_deinterlace,
             cp_fxaa,
             vram_buf,
@@ -508,9 +725,12 @@ impl GpuWorker {
             depth_rts: HashMap::new(),
             framebuffers: HashMap::new(),
             dummy_rt,
+            tex_cache,
             copy_batch_scratch: Vec::with_capacity(128),
             run_fbs_scratch: Vec::with_capacity(256),
             run_pipes_scratch: Vec::with_capacity(256),
+            run_tex_ds_scratch: Vec::with_capacity(256),
+            decoded_tex_scratch: Vec::with_capacity(32),
             active_scale: config.render_scale,
             #[cfg(unix)]
             shared_ring: SharedRing::new(),
@@ -522,6 +742,11 @@ impl GpuWorker {
         worker.ctx.begin_cmd()?;
         worker.ctx.cmd_clear_color_image(&mut worker.dummy_rt);
         worker.ctx.cmd_transition_image(&mut worker.dummy_rt, vk::ImageLayout::GENERAL);
+        worker.ctx.cmd_clear_color_image(&mut worker.tex_cache.dummy_tex);
+        worker.ctx.cmd_transition_image(
+            &mut worker.tex_cache.dummy_tex,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
         worker.ctx.submit_and_wait()?;
         Ok((worker, info))
     }
@@ -599,6 +824,7 @@ impl GpuWorker {
                     self.prev_deint_dims = None;
                     self.prev_deint_fields = 0;
                     self.destroy_all_rts();
+                    self.tex_cache.clear_all(&self.ctx);
                     let _ = reply.send(());
                 }
                 GsCmd::RenderDisplaySync {
@@ -710,6 +936,7 @@ impl GpuWorker {
         if self.slots[s].in_flight {
             self.ctx.wait_slot(s)?;
             self.slots[s].in_flight = false;
+            self.tex_cache.reclaim_slot(&self.ctx, s);
         }
         Ok(())
     }
@@ -721,6 +948,7 @@ impl GpuWorker {
                 self.slots[s].in_flight = false;
             }
         }
+        self.tex_cache.reclaim_all(&self.ctx);
     }
 
     fn destroy_all_rts(&mut self) {
@@ -1039,6 +1267,9 @@ impl GpuWorker {
             }
         }
 
+        let live_mask = (1u8 << s) | if self.slots[1 - s].in_flight { 1u8 << (1 - s) } else { 0 };
+        let cur_cmd_stamp = self.tex_cache.use_stamp.wrapping_add(1);
+
         let mut ci = 0usize;
         while ci < batch.frame_cmds.len() {
             match batch.frame_cmds[ci] {
@@ -1053,6 +1284,7 @@ impl GpuWorker {
                 }
                 FrameCmd::VramCopy { .. } => {
                     self.copy_batch_scratch.clear();
+                    let mut dirty_pages = [0u64; 8];
                     while ci < batch.frame_cmds.len() {
                         if let FrameCmd::VramCopy { src_off, dst_off, size } = batch.frame_cmds[ci]
                         {
@@ -1061,11 +1293,19 @@ impl GpuWorker {
                                 dst_offset: dst_off,
                                 size,
                             });
+                            if size > 0 {
+                                let p0 = (dst_off / 8192) as usize;
+                                let p1 = ((dst_off + size).div_ceil(8192) as usize).min(512);
+                                for p in p0..p1 {
+                                    dirty_pages[p >> 6] |= 1u64 << (p & 63);
+                                }
+                            }
                             ci += 1;
                         } else {
                             break;
                         }
                     }
+                    self.tex_cache.invalidate_pages(&dirty_pages, live_mask);
                     self.ctx.cmd_copy_buffer_regions(
                         &self.slots[s].uploads[VRAM],
                         &self.vram_buf,
@@ -1078,6 +1318,9 @@ impl GpuWorker {
                     ci += 1;
                 }
                 FrameCmd::SyncRtToVram { rt_key, height_1x, psm } => {
+                    let span = VulkanGsBackend::rt_page_span(rt_key.fbw_blocks, psm, height_1x);
+                    let written = page_range_mask(rt_key.fbp_pages, span);
+                    self.tex_cache.invalidate_pages(&written, live_mask);
                     self.record_color_blit(1, rt_key, psm, height_1x);
                     if let Some(rt) = self.color_rts.get_mut(&rt_key) {
                         rt.dirty_in_vram = false;
@@ -1085,6 +1328,9 @@ impl GpuWorker {
                     ci += 1;
                 }
                 FrameCmd::SyncDepthToVram { zb_key, height_1x, psm } => {
+                    let span = page_span(zb_key.fbw_blocks, psm, height_1x);
+                    let written = page_range_mask(zb_key.zbp_pages, span);
+                    self.tex_cache.invalidate_pages(&written, live_mask);
                     self.record_depth_to_vram(zb_key, psm, height_1x);
                     ci += 1;
                 }
@@ -1127,21 +1373,41 @@ impl GpuWorker {
                         let zb_key = batch.runs[idx].zb_key;
                         let sampled_rt = batch.runs[idx].sampled_rt;
                         let fb = self.run_fbs_scratch[idx];
+                        let group_start = idx;
 
                         let mut batch_max_y = 0u32;
+                        let mut group_end = idx;
+                        while group_end < run_end
+                            && batch.runs[group_end].rt_key == rt_key
+                            && batch.runs[group_end].zb_key == zb_key
+                            && batch.runs[group_end].sampled_rt == sampled_rt
                         {
-                            let mut j = idx;
-                            while j < run_end
-                                && batch.runs[j].rt_key == rt_key
-                                && batch.runs[j].zb_key == zb_key
-                                && batch.runs[j].sampled_rt == sampled_rt
-                            {
-                                let sy1 = (batch.runs[j].scissor_1x[3] + 1)
-                                    .clamp(1, RT_HEIGHT_1X as i32)
-                                    as u32;
-                                batch_max_y = batch_max_y.max(sy1);
-                                j += 1;
-                            }
+                            let sy1 = (batch.runs[group_end].scissor_1x[3] + 1)
+                                .clamp(1, RT_HEIGHT_1X as i32)
+                                as u32;
+                            batch_max_y = batch_max_y.max(sy1);
+                            group_end += 1;
+                        }
+
+                        // Resolve and decode any missed hardware-cached textures for this
+                        // render-pass group before opening the render pass.
+                        self.run_tex_ds_scratch.clear();
+                        self.decoded_tex_scratch.clear();
+                        for run in &batch.runs[group_start..group_end] {
+                            let ds = match run.tex_cache {
+                                Some(tref) => Some(self.resolve_cached_tex(
+                                    s,
+                                    tref,
+                                    cur_cmd_stamp,
+                                    live_mask,
+                                )?),
+                                None => None,
+                            };
+                            self.run_tex_ds_scratch.push(ds);
+                        }
+                        if !self.decoded_tex_scratch.is_empty() {
+                            self.ctx
+                                .cmd_transition_textures_to_shader_read(&self.decoded_tex_scratch);
                         }
 
                         let ds_gfx = if let Some(src_rk) = sampled_rt
@@ -1176,6 +1442,14 @@ impl GpuWorker {
                             );
                         }
 
+                        let initial_tex_ds = self
+                            .run_tex_ds_scratch
+                            .iter()
+                            .copied()
+                            .flatten()
+                            .next()
+                            .unwrap_or(self.tex_cache.dummy_tex_ds);
+
                         let mut push_vert = [0u8; 16];
                         push_vert[0..4].copy_from_slice(&(2.0f32 / w_1x as f32).to_le_bytes());
                         push_vert[4..8].copy_from_slice(&(2.0f32 / h_1x as f32).to_le_bytes());
@@ -1186,17 +1460,18 @@ impl GpuWorker {
                             w_1x * scale,
                             h_1x * scale,
                             ds_gfx,
+                            initial_tex_ds,
                             &self.slots[s].uploads[IDX],
                             &push_vert,
                         );
-                        let mut rp_state = RenderPassState::default();
+                        let mut rp_state = RenderPassState {
+                            tex_ds: initial_tex_ds,
+                            ..RenderPassState::default()
+                        };
 
-                        while idx < run_end
-                            && batch.runs[idx].rt_key == rt_key
-                            && batch.runs[idx].zb_key == zb_key
-                            && batch.runs[idx].sampled_rt == sampled_rt
-                        {
+                        while idx < group_end {
                             let run = batch.runs[idx];
+                            let tex_ds = self.run_tex_ds_scratch[idx - group_start];
                             let sx0 = (run.scissor_1x[0].max(0) as u32 * scale).min(w_1x * scale);
                             let sy0 = (run.scissor_1x[1].max(0) as u32 * scale).min(h_1x * scale);
                             let sx1 =
@@ -1217,6 +1492,7 @@ impl GpuWorker {
                                     &mut rp_state,
                                     pipe1,
                                     run.key,
+                                    tex_ds,
                                     scissor,
                                     run.blend_fix,
                                     0,
@@ -1229,6 +1505,7 @@ impl GpuWorker {
                                         &mut rp_state,
                                         pipe2,
                                         key2,
+                                        tex_ds,
                                         scissor,
                                         run.blend_fix,
                                         u32::from(run.pass2_inverts_ate),
@@ -1247,6 +1524,111 @@ impl GpuWorker {
             }
         }
         Ok(true)
+    }
+
+    /// Looks up `tref` in the hardware texture cache, decoding it via
+    /// `tex_decode.comp` into a fresh `VkImage` on a miss, and returns its
+    /// `set = 1` combined-image-sampler descriptor set.
+    fn resolve_cached_tex(
+        &mut self,
+        slot: usize,
+        tref: TexCacheRef,
+        cur_cmd_stamp: u64,
+        live_mask: u8,
+    ) -> Result<vk::DescriptorSet, String> {
+        let sampler_idx = usize::from(tref.sampler_idx & 7);
+        self.tex_cache.use_stamp = self.tex_cache.use_stamp.wrapping_add(1);
+        let stamp = self.tex_cache.use_stamp;
+
+        if let Some(entry) = self.tex_cache.entries.get_mut(&tref.key) {
+            entry.last_used = stamp;
+            if entry.tex.ds_sample[sampler_idx] == vk::DescriptorSet::null() {
+                let ds = self.ctx.alloc_descriptor_set(self.gfx.tex_set_layout)?;
+                self.ctx.write_desc_sampler(
+                    ds,
+                    0,
+                    &entry.tex.image,
+                    self.tex_cache.samplers[sampler_idx],
+                );
+                entry.tex.ds_sample[sampler_idx] = ds;
+            }
+            return Ok(entry.tex.ds_sample[sampler_idx]);
+        }
+
+        self.tex_cache.evict_if_full(cur_cmd_stamp, live_mask);
+        let key = tref.key;
+        let tw = u32::from(key.tw).max(1);
+        let th = u32::from(key.th).max(1);
+        let dims = (tw as u16, th as u16);
+
+        let mut pooled = if let Some(list) = self.tex_cache.pool.get_mut(&dims)
+            && let Some(tex) = list.pop()
+        {
+            self.tex_cache.pooled_count -= 1;
+            tex
+        } else {
+            let image = self.ctx.create_image_2d(
+                tw,
+                th,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageAspectFlags::COLOR,
+            )?;
+            PooledTex { image, ds_sample: [vk::DescriptorSet::null(); 8] }
+        };
+
+        self.ctx.cmd_transition_tex_for_decode(&mut pooled.image);
+
+        let ds_decode = match self.tex_cache.decode_ds_pool.pop() {
+            Some(ds) => ds,
+            None => self.ctx.alloc_descriptor_set(self.cp_tex_decode.set_layout)?,
+        };
+        self.ctx.write_desc_ssbo(ds_decode, 0, &self.vram_buf);
+        self.ctx.write_desc_ssbo(ds_decode, 1, &self.slots[slot].uploads[CLUT]);
+        self.ctx.write_desc_storage_image(ds_decode, 2, &pooled.image);
+        let clut_info = u32::from(key.csa_off & 0x1FF) | (u32::from(key.is_16bit_clut) << 9);
+        let push = pack_u32s::<32>(&[
+            u32::from(key.tbp0),
+            u32::from(key.tbw),
+            u32::from(key.tpsm),
+            tw,
+            th,
+            key.texa_bits,
+            clut_info,
+            tref.clut_slot,
+        ]);
+        self.ctx.cmd_dispatch_compute(
+            &self.cp_tex_decode,
+            ds_decode,
+            &push,
+            tw.div_ceil(16),
+            th.div_ceil(16),
+        );
+        self.tex_cache.retired_decode_ds.push((1u8 << (slot & 1), ds_decode));
+        self.decoded_tex_scratch.push(pooled.image.handle);
+        pooled.image.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+
+        if pooled.ds_sample[sampler_idx] == vk::DescriptorSet::null() {
+            let ds = self.ctx.alloc_descriptor_set(self.gfx.tex_set_layout)?;
+            self.ctx.write_desc_sampler(ds, 0, &pooled.image, self.tex_cache.samplers[sampler_idx]);
+            pooled.ds_sample[sampler_idx] = ds;
+        }
+        let ds_sample_set = pooled.ds_sample[sampler_idx];
+
+        let psm = Psm::from_u8(key.tpsm);
+        let page_mask = ps2_gs::vram::rect_page_mask(
+            u32::from(key.tbp0),
+            u32::from(key.tbw),
+            psm,
+            0,
+            0,
+            tw,
+            th,
+        );
+        self.tex_cache
+            .entries
+            .insert(key, CachedTex { dims, tex: pooled, page_mask, last_used: stamp });
+        Ok(ds_sample_set)
     }
 
     /// Records a copy between a color target and VRAM: `mode` 0 fills the target,
@@ -1364,6 +1746,7 @@ impl GpuWorker {
         let slot = self.cur_slot;
         if self.prepare_and_record_draws(slot, batch)? {
             self.ctx.submit_and_wait()?;
+            self.tex_cache.reclaim_slot(&self.ctx, slot);
         }
         Ok(())
     }
@@ -1389,6 +1772,7 @@ impl GpuWorker {
         self.ctx.cmd_copy_buffer_regions(&self.vram_buf, &self.vram_readback, &regions);
         self.ctx.cmd_full_barrier();
         self.ctx.submit_and_wait()?;
+        self.tex_cache.reclaim_slot(&self.ctx, slot);
         let bytes = self.vram_readback.as_slice().ok_or("VRAM readback is not mapped")?;
         Ok(bytes[..regions.len() * page_bytes as usize].to_vec())
     }
@@ -1675,6 +2059,7 @@ impl GpuWorker {
             self.ctx.cmd_full_barrier();
         }
         self.ctx.submit_and_wait()?;
+        self.tex_cache.reclaim_slot(&self.ctx, s);
         self.cur_slot = 1 - s;
 
         Ok(Some(DmabufFrame { id: ring_id, fd: ring_fd, size: (out_w, out_h), offset: 0, stride }))
@@ -1717,6 +2102,7 @@ impl GpuWorker {
 
         self.ctx.cmd_copy_buffer_raw(final_buf, self.slots[s].out_readback.handle, byte_len as u64);
         self.ctx.submit_and_wait().ok()?;
+        self.tex_cache.reclaim_slot(&self.ctx, s);
         let src = self.slots[s].out_readback.as_slice()?;
         out_rgba.resize(byte_len, 0);
         out_rgba.copy_from_slice(&src[..byte_len]);
@@ -1735,6 +2121,7 @@ impl Drop for GpuWorker {
             self.dmabuf_ring.destroy_all(&self.ctx);
         }
         self.destroy_all_rts();
+        self.tex_cache.destroy_all(&self.ctx);
         self.ctx.destroy_image_2d_in_place(&mut self.dummy_rt);
         self.ctx.destroy_buffer_in_place(&mut self.vram_buf);
         self.ctx.destroy_buffer_in_place(&mut self.vram_readback);
@@ -1752,6 +2139,7 @@ impl Drop for GpuWorker {
             self.ctx.destroy_buffer_in_place(b);
         }
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_vram_blit);
+        self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_tex_decode);
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_deinterlace);
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_fxaa);
         self.ctx.destroy_graphics_pipelines_in_place(&mut self.gfx);

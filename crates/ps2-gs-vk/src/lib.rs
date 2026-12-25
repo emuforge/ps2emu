@@ -127,6 +127,32 @@ pub(crate) enum SyncTarget {
     Depth { key: ZbKey, height_1x: u32, psm: Psm },
 }
 
+/// Cache key uniquely identifying one decoded PS2 texture image in the GS
+/// hardware `VkImage` texture cache (sampler wrap/filter mode is selected
+/// separately so one decoded image serves all sampler states).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TexCacheKey {
+    pub(crate) tbp0: u16,
+    pub(crate) tbw: u8,
+    pub(crate) tpsm: u8,
+    pub(crate) tw: u16,
+    pub(crate) th: u16,
+    pub(crate) texa_bits: u32,
+    pub(crate) csa_off: u16,
+    pub(crate) is_16bit_clut: bool,
+    pub(crate) clut_hash: u64,
+}
+
+/// Hardware texture cache reference attached to a `DrawRun`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TexCacheRef {
+    pub(crate) key: TexCacheKey,
+    /// Sampler index `0..8`: bit 0 = `wms == CLAMP`, bit 1 = `wmt == CLAMP`, bit 2 = `bilinear`.
+    pub(crate) sampler_idx: u8,
+    /// Batch CLUT snapshot slot (`cluts[]`) used if decoding on a cache miss.
+    pub(crate) clut_slot: u32,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DrawRun {
     pub(crate) rt_key: RtKey,
@@ -134,6 +160,8 @@ pub(crate) struct DrawRun {
     /// Optional upscaled GPU RT sampled directly via `rt_tex` (binding 3) instead
     /// of downsampling to 1x `vram_buf`.
     pub(crate) sampled_rt: Option<RtKey>,
+    /// Optional hardware `VkImage` cached texture bound to `set = 1, binding = 0`.
+    pub(crate) tex_cache: Option<TexCacheRef>,
     pub(crate) fb_psm: Psm,
     pub(crate) key: PipelineKey,
     /// Optional second-pass pipeline for `ATE` with `AFAIL = 1/2/3`, replaying
@@ -199,9 +227,11 @@ pub struct VulkanGsBackend {
     /// Counts target switches ([`RtMeta::seq`]).
     target_seq: u64,
     batch: FrameBatch,
-    clut_hashes: Vec<u64>,
+    /// Per-slot `(full_512_hash, lo_256_hash)` for CLUT snapshots in `batch.clut_staging`.
+    clut_hashes: Vec<(u64, u64)>,
     last_clut_gen: u64,
     last_clut_slot: u32,
+    last_clut_slice_hash: Option<(u32, u16, bool, bool, u64)>,
     last_tex0_state: Option<(u64, RtKey, Option<RtKey>)>,
     last_rt_mark: Option<(RtKey, Psm, i32)>,
     last_zb_mark: Option<(ZbKey, Psm, bool)>,
@@ -305,6 +335,7 @@ impl VulkanGsBackend {
             clut_hashes: Vec::with_capacity(32),
             last_clut_gen: 0,
             last_clut_slot: 0,
+            last_clut_slice_hash: None,
             last_tex0_state: None,
             last_rt_mark: None,
             last_zb_mark: None,
@@ -451,14 +482,86 @@ impl VulkanGsBackend {
         {
             return self.last_clut_slot;
         }
-        // 4-way unrolled 64-bit lane FNV-1a hash across all 512 CLUT words
-        // (breaks the 512-step serial multiply dependency chain by 8x).
+        // 4-way unrolled 64-bit lane FNV-1a hash across the lower 256 words
+        // (`h_lo`, directly reused for 8-bit `csa_off == 0` texture keys) and
+        // upper 256 words (`h_full`, used to deduplicate full 512-word slots).
         const PRIME: u64 = 0x0000_0100_0000_01B3;
+        let hash_256 = |slice: &[u32; 256]| -> u64 {
+            let mut h0 = 0xCBF2_9CE4_8422_2325u64;
+            let mut h1 = 0x8422_2325_CBF2_9CE4u64;
+            let mut h2 = 0x9E37_79B9_7F4A_7C15u64;
+            let mut h3 = 0xBF58_476D_1CE4_E5B9u64;
+            for chunk in slice.as_chunks::<8>().0 {
+                let a = u64::from(chunk[0]) | (u64::from(chunk[1]) << 32);
+                let b = u64::from(chunk[2]) | (u64::from(chunk[3]) << 32);
+                let c = u64::from(chunk[4]) | (u64::from(chunk[5]) << 32);
+                let d = u64::from(chunk[6]) | (u64::from(chunk[7]) << 32);
+                h0 = (h0 ^ a).wrapping_mul(PRIME);
+                h1 = (h1 ^ b).wrapping_mul(PRIME);
+                h2 = (h2 ^ c).wrapping_mul(PRIME);
+                h3 = (h3 ^ d).wrapping_mul(PRIME);
+            }
+            ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME))
+                ^ ((h2 ^ h3.rotate_left(31)).wrapping_mul(PRIME))
+        };
+        let h_lo = hash_256(&clut.entries);
+        let h_hi = hash_256(&clut.entries_hi);
+        let h = (h_lo ^ h_hi.rotate_left(23)).wrapping_mul(PRIME);
+        for (idx, &(existing, _)) in self.clut_hashes.iter().enumerate() {
+            if existing == h {
+                let base = idx * CLUT_SLOT_WORDS;
+                if self.batch.clut_staging[base..base + 256] == clut.entries
+                    && self.batch.clut_staging[base + 256..base + 512] == clut.entries_hi
+                {
+                    self.last_clut_gen = clut_gen;
+                    self.last_clut_slot = idx as u32;
+                    return idx as u32;
+                }
+            }
+        }
+        let slot = self.clut_hashes.len() as u32;
+        self.clut_hashes.push((h, h_lo));
+        self.batch.clut_staging.extend_from_slice(&clut.entries);
+        self.batch.clut_staging.extend_from_slice(&clut.entries_hi);
+        self.last_clut_gen = clut_gen;
+        self.last_clut_slot = slot;
+        slot
+    }
+
+    /// Hashes only the active CLUT entries (16 for 4-bit or 256 for 8-bit) read
+    /// by an indexed texture so changes to unrelated palette slots do not miss
+    /// the hardware texture cache.
+    fn hash_clut_slice(
+        &mut self,
+        clut_slot: u32,
+        csa_off: u16,
+        is_16bit_clut: bool,
+        is_4bit: bool,
+    ) -> u64 {
+        if !is_4bit && csa_off == 0 {
+            return self.clut_hashes[clut_slot as usize].1;
+        }
+        if let Some((ps, po, p16, p4, ph)) = self.last_clut_slice_hash
+            && ps == clut_slot
+            && po == csa_off
+            && p16 == is_16bit_clut
+            && p4 == is_4bit
+        {
+            return ph;
+        }
+        const PRIME: u64 = 0x0000_0100_0000_01B3;
+        let base = clut_slot as usize * CLUT_SLOT_WORDS;
+        let limit = if is_16bit_clut { 512usize } else { 256usize };
+        let count = if is_4bit { 16usize } else { 256usize };
+        let start = (csa_off as usize) & (limit - 1);
+        let first_end = (start + count).min(limit);
+        let wrap_len = (start + count).saturating_sub(limit);
+        let table = &self.batch.clut_staging[base..base + limit];
         let mut h0 = 0xCBF2_9CE4_8422_2325u64;
         let mut h1 = 0x8422_2325_CBF2_9CE4u64;
         let mut h2 = 0x9E37_79B9_7F4A_7C15u64;
         let mut h3 = 0xBF58_476D_1CE4_E5B9u64;
-        for slice in [&clut.entries, &clut.entries_hi] {
+        for slice in [&table[start..first_end], &table[..wrap_len]] {
             for chunk in slice.as_chunks::<8>().0 {
                 let a = u64::from(chunk[0]) | (u64::from(chunk[1]) << 32);
                 let b = u64::from(chunk[2]) | (u64::from(chunk[3]) << 32);
@@ -472,25 +575,8 @@ impl VulkanGsBackend {
         }
         let h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME))
             ^ ((h2 ^ h3.rotate_left(31)).wrapping_mul(PRIME));
-        for (idx, &existing) in self.clut_hashes.iter().enumerate() {
-            if existing == h {
-                let base = idx * CLUT_SLOT_WORDS;
-                if self.batch.clut_staging[base..base + 256] == clut.entries
-                    && self.batch.clut_staging[base + 256..base + 512] == clut.entries_hi
-                {
-                    self.last_clut_gen = clut_gen;
-                    self.last_clut_slot = idx as u32;
-                    return idx as u32;
-                }
-            }
-        }
-        let slot = self.clut_hashes.len() as u32;
-        self.clut_hashes.push(h);
-        self.batch.clut_staging.extend_from_slice(&clut.entries);
-        self.batch.clut_staging.extend_from_slice(&clut.entries_hi);
-        self.last_clut_gen = clut_gen;
-        self.last_clut_slot = slot;
-        slot
+        self.last_clut_slice_hash = Some((clut_slot, csa_off, is_16bit_clut, is_4bit, h));
+        h
     }
 
     /// Returns the page count occupied by a color RT using its active `used_height_1x`.
@@ -751,6 +837,7 @@ impl VulkanGsBackend {
         }
         self.clut_hashes.clear();
         self.last_clut_gen = 0;
+        self.last_clut_slice_hash = None;
         self.last_tex0_state = None;
         self.last_rt_mark = None;
         self.last_zb_mark = None;
@@ -1063,6 +1150,7 @@ impl VulkanGsBackend {
         rt_key: RtKey,
         zb_key: ZbKey,
         sampled_rt: Option<RtKey>,
+        tex_cache: Option<TexCacheRef>,
         fb_psm: Psm,
         key: PipelineKey,
         pass2_key: Option<PipelineKey>,
@@ -1078,6 +1166,8 @@ impl VulkanGsBackend {
             && last.rt_key == rt_key
             && last.zb_key == zb_key
             && last.sampled_rt == sampled_rt
+            && last.tex_cache.map(|t| (t.key, t.sampler_idx))
+                == tex_cache.map(|t| (t.key, t.sampler_idx))
             && last.key == key
             && last.pass2_key == pass2_key
             && last.pass2_inverts_ate == pass2_inverts_ate
@@ -1091,6 +1181,7 @@ impl VulkanGsBackend {
                 rt_key,
                 zb_key,
                 sampled_rt,
+                tex_cache,
                 fb_psm,
                 key,
                 pass2_key,
@@ -1559,6 +1650,48 @@ impl GsBackend for VulkanGsBackend {
         let ta1 = ((prim.texa >> 32) & 0xFF) as u32;
         let aem = ((prim.texa >> 15) & 1) as u32;
 
+        let tex_cache = if prim.attrs.textured
+            && sampled_rt.is_none()
+            && clamp.wms <= 1
+            && clamp.wmt <= 1
+            && (1..=1024).contains(&tex0.width)
+            && (1..=1024).contains(&tex0.height)
+            && aniso <= 1
+        {
+            let texa_bits = match tex0.psm {
+                Psm::Ct24 | Psm::Z24 => ta0 | (aem << 16),
+                Psm::Ct16 | Psm::Ct16S | Psm::Z16 | Psm::Z16S => ta0 | (ta1 << 8) | (aem << 16),
+                _ => 0,
+            };
+            let (key_csa_off, key_is_16bit, clut_hash) = if tex0.psm.is_indexed() {
+                let is_4bit = matches!(tex0.psm, Psm::Ct4 | Psm::Ct4Hl | Psm::Ct4Hh);
+                let h = self.hash_clut_slice(clut_slot, csa_off as u16, is_16bit_clut, is_4bit);
+                (csa_off as u16, is_16bit_clut, h)
+            } else {
+                (0, false, 0)
+            };
+            let sampler_idx = u8::from(clamp.wms == 1)
+                | (u8::from(clamp.wmt == 1) << 1)
+                | (u8::from(bilinear) << 2);
+            Some(TexCacheRef {
+                key: TexCacheKey {
+                    tbp0: (tex0.tbp0 & 0x3FFF) as u16,
+                    tbw: (tex0.tbw & 0x3F) as u8,
+                    tpsm: tex0.psm as u8,
+                    tw: tex0.width as u16,
+                    th: tex0.height as u16,
+                    texa_bits,
+                    csa_off: key_csa_off,
+                    is_16bit_clut: key_is_16bit,
+                    clut_hash,
+                },
+                sampler_idx,
+                clut_slot,
+            })
+        } else {
+            None
+        };
+
         let w0 = (tex0.tbp0 & 0x3FFF)
             | ((tex0.tbw & 0x3F) << 14)
             | (((tex0.psm as u32) & 0x3F) << 21)
@@ -1596,7 +1729,8 @@ impl GsBackend for VulkanGsBackend {
         let w6 = clut_slot;
         let w7 = u32::from(alpha_fix)
             | (u32::from(sampled_rt.is_some()) << 8)
-            | ((source_form as u32) << 9);
+            | ((source_form as u32) << 9)
+            | (u32::from(tex_cache.is_some()) << 12);
         let meta_words = [w0, w1, w2, w3, w4, w5, w6, w7];
         let meta_idx = if let Some((prev_words, prev_idx)) = self.last_meta
             && prev_words == meta_words
@@ -1738,7 +1872,23 @@ impl GsBackend for VulkanGsBackend {
         // multiplies by `Ad / 128`: adding or subtracting `Cs * Ad` twice makes
         // up for it. Only the second pass writes Z and alpha, which the first reads.
         let doubled = matches!(blend_kind, 10 | 22) && pass2.is_none();
-        let whole_key = PipelineKey { blend_kind, ztst, depth_write, color_mask };
+        let allow_discard = ate_discard || (prim.scanmsk & 3) >= 2;
+        let allow_fog_form = prim.attrs.fog || source_form != SourceForm::Color;
+        let shader_variant = if !prim.attrs.textured {
+            if allow_discard || allow_fog_form { 2 } else { 1 }
+        } else if tex_cache.is_some() {
+            match (allow_discard, allow_fog_form) {
+                (false, false) => 3,
+                (false, true) => 4,
+                (true, false) => 5,
+                (true, true) => 6,
+            }
+        } else if allow_discard {
+            8
+        } else {
+            7
+        };
+        let whole_key = PipelineKey { blend_kind, ztst, depth_write, color_mask, shader_variant };
         let key = whole_key;
         let key = if doubled {
             PipelineKey { depth_write: false, color_mask: color_mask & 7, ..key }
@@ -1750,12 +1900,14 @@ impl GsBackend for VulkanGsBackend {
             ztst,
             depth_write: dw2,
             color_mask: cm2,
+            shader_variant,
         });
         let pass2_key = if doubled { Some(whole_key) } else { pass2_key };
         self.push_draw_run(
             rt_key,
             zb_key,
             sampled_rt,
+            tex_cache,
             fb_psm,
             key,
             pass2_key,
@@ -1836,6 +1988,7 @@ impl GsBackend for VulkanGsBackend {
         self.batch.clear_for_recycle();
         self.clut_hashes.clear();
         self.last_clut_gen = 0;
+        self.last_clut_slice_hash = None;
         self.last_tex0_state = None;
         self.last_rt_mark = None;
         self.last_zb_mark = None;
@@ -1915,13 +2068,13 @@ impl Drop for VulkanGsBackend {
 }
 
 /// The number of 8 KiB pages from its base that a color or Z target covers.
-fn page_span(fbw_blocks: u32, psm: Psm, height_1x: u32) -> u32 {
+pub(crate) fn page_span(fbw_blocks: u32, psm: Psm, height_1x: u32) -> u32 {
     let lines = if matches!(psm, Psm::Ct16 | Psm::Ct16S | Psm::Z16 | Psm::Z16S) { 64 } else { 32 };
     fbw_blocks.max(1) * height_1x.div_ceil(lines)
 }
 
 /// The mask of `span` pages from `start`, cut off at the end of VRAM.
-fn page_range_mask(start: u32, span: u32) -> [u64; 8] {
+pub(crate) fn page_range_mask(start: u32, span: u32) -> [u64; 8] {
     let mut mask = [0u64; 8];
     for p in start..(start + span).min(512) {
         mask[(p >> 6) as usize] |= 1u64 << (p & 63);
@@ -2589,9 +2742,12 @@ mod tests {
 
     #[test]
     fn no_state_builds_a_pipeline_in_play_and_every_level_draws_the_same() {
+        use crate::vulkan::FULL_DYNAMIC_VARIANTS;
         use DynamicStateLevel::{Baseline, DepthDynamic, FullDynamic};
         let mut pictures = Vec::new();
-        for (level, built) in [(FullDynamic, 1), (DepthDynamic, 541), (Baseline, 3247)] {
+        for (level, built) in
+            [(FullDynamic, FULL_DYNAMIC_VARIANTS), (DepthDynamic, 541), (Baseline, 3247)]
+        {
             let Ok(backend) =
                 VulkanGsBackend::with_dynamic_state(None, level, GsRenderConfig::default())
             else {
@@ -3450,7 +3606,12 @@ mod tests {
         let initial_pipes = backend.compiled_gfx_pipelines();
         assert!(initial_pipes >= 1, "startup prewarm must compile at least one graphics pipeline");
         if dyn_level == DynamicStateLevel::FullDynamic {
-            assert_eq!(initial_pipes, 1, "FullDynamic must compile exactly 1 universal pipeline");
+            assert_eq!(
+                initial_pipes,
+                crate::vulkan::FULL_DYNAMIC_VARIANTS,
+                "FullDynamic must compile exactly {} specialized pipelines",
+                crate::vulkan::FULL_DYNAMIC_VARIANTS
+            );
         }
 
         let mut gs = Gs::new();
@@ -3524,7 +3685,8 @@ mod tests {
             .compiled_gfx_pipelines();
         if dyn_level == DynamicStateLevel::FullDynamic {
             assert_eq!(
-                final_pipes, 1,
+                final_pipes,
+                crate::vulkan::FULL_DYNAMIC_VARIANTS,
                 "FullDynamic must execute all blend/mask/depth permutations with 0 mid-game compiles"
             );
         }
@@ -4024,5 +4186,100 @@ mod tests {
         assert_eq!(vk.cmd_run_cursor, 0);
         assert!(!vk.batch.runs.is_empty());
         assert_eq!(largest_difference(&mut software, &mut vulkan), 0);
+    }
+
+    #[test]
+    fn texture_cache_handles_vram_and_clut_updates_and_sampler_modes() {
+        let Some((mut software, mut vulkan)) = software_and_vulkan() else {
+            return;
+        };
+        const TEX_BLK: u64 = 200 * 32;
+        const CLUT_BLK: u64 = 240 * 32;
+        const TEXTURED_UV: u64 = (1 << 4) | (1 << 8);
+
+        let upload_clut = |gs: &mut Gs, colors: [u32; 16]| {
+            gs.write_reg(reg::BITBLTBUF, (CLUT_BLK << 32) | (1u64 << 48), 0);
+            gs.write_reg(reg::TRXPOS, 0, 0);
+            gs.write_reg(reg::TRXREG, 8 | (2u64 << 32), 0);
+            gs.write_reg(reg::TRXDIR, 0, 0);
+            for pair in colors.as_chunks::<2>().0 {
+                gs.write_reg(reg::HWREG, u64::from(pair[0]) | (u64::from(pair[1]) << 32), 0);
+            }
+        };
+        let upload_t4_checker = |gs: &mut Gs, a: u8, b: u8| {
+            gs.write_reg(
+                reg::BITBLTBUF,
+                (TEX_BLK << 32) | (1u64 << 48) | ((Psm::Ct4 as u64) << 56),
+                0,
+            );
+            gs.write_reg(reg::TRXPOS, 0, 0);
+            gs.write_reg(reg::TRXREG, 16 | (16u64 << 32), 0);
+            gs.write_reg(reg::TRXDIR, 0, 0);
+            for y in 0..16u32 {
+                let mut word = 0u64;
+                for x in 0..16u32 {
+                    let nib = if ((x >> 2) ^ (y >> 2)) & 1 == 0 { a } else { b };
+                    word |= u64::from(nib & 0xF) << (x * 4);
+                }
+                gs.write_reg(reg::HWREG, word, 0);
+            }
+        };
+
+        let mut pal1 = [0x8000_0000u32; 16];
+        pal1[1] = 0x8010_20F0;
+        pal1[2] = 0x80F0_D010;
+        let mut pal2 = [0x8000_0000u32; 16];
+        pal2[1] = 0x8020_E030;
+        pal2[2] = 0x80C0_30E0;
+
+        // TEX0: TBP0=TEX_BLK, TBW=1, PSM=Ct4(0x14), TW=4(16), TH=4(16), TCC=1, TFX=DECAL(1),
+        // CBP=CLUT_BLK, CPSM=Ct32(0), CLD=1.
+        let tex0_val = TEX_BLK
+            | (1u64 << 14)
+            | ((Psm::Ct4 as u64) << 20)
+            | (4u64 << 26)
+            | (4u64 << 30)
+            | (1u64 << 34)
+            | (1u64 << 35)
+            | (CLUT_BLK << 37)
+            | (1u64 << 61);
+
+        let draw_quad = |gs: &mut Gs, x0: u64, y0: u64, u1: u64, v1: u64, clamp: u64, tex1: u64| {
+            gs.write_reg(reg::CLAMP_1, clamp, 0);
+            gs.write_reg(reg::TEX1_1, tex1, 0);
+            gs.write_reg(reg::RGBAQ, 0x8080_8080, 0);
+            gs.write_reg(reg::PRIM, 6 | TEXTURED_UV, 0);
+            gs.write_reg(reg::UV, 0, 0);
+            gs.write_reg(reg::XYZ2, (x0 * 16) | ((y0 * 16) << 16) | (2 << 32), 0);
+            gs.write_reg(reg::UV, (u1 * 16) | ((v1 * 16) << 16), 0);
+            gs.write_reg(reg::XYZ2, ((x0 + 32) * 16) | (((y0 + 32) * 16) << 16) | (2 << 32), 0);
+        };
+
+        for gs in [&mut software, &mut vulkan] {
+            gs.write_reg(reg::FRAME_1, 10 << 16, 0);
+            gs.write_reg(reg::ZBUF_1, 150 | (2 << 24), 0);
+            gs.write_reg(reg::SCISSOR_1, (127 << 16) | (127 << 48), 0);
+            gs.write_reg(reg::XYOFFSET_1, 0, 0);
+            gs.write_reg(reg::TEST_1, 0, 0);
+            // 1. Initial indexed texture with pal1, REPEAT + NEAREST.
+            upload_t4_checker(gs, 1, 2);
+            upload_clut(gs, pal1);
+            gs.write_reg(reg::TEX0_1, tex0_val, 0);
+            draw_quad(gs, 0, 0, 32, 32, 0, 0);
+            // 2. Same cached texture with CLAMP + LINEAR (shares decoded VkImage, different sampler).
+            draw_quad(gs, 32, 0, 32, 32, 0x05, 0x60);
+            // 3. Same VRAM pixels with updated CLUT pal2 (must differentiate via clut_hash).
+            upload_clut(gs, pal2);
+            gs.write_reg(reg::TEX0_1, tex0_val, 0);
+            draw_quad(gs, 0, 32, 16, 16, 0, 0);
+            // 4. Overwrite VRAM texture pixels in-place (must invalidate cached VkImage).
+            upload_t4_checker(gs, 2, 1);
+            draw_quad(gs, 32, 32, 16, 16, 0, 0);
+        }
+
+        assert!(
+            largest_difference(&mut software, &mut vulkan) <= 1,
+            "cached VkImage must match software GS across CLUT, VRAM, and sampler changes"
+        );
     }
 }

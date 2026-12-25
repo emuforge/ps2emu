@@ -104,6 +104,8 @@ pub struct Asm {
     pub sse41: bool,
     /// Whether this CPU has AVX2, likewise.
     pub avx2: bool,
+    /// Whether this CPU has FMA3 (`vfmadd231ps`/`vfnmadd231ps`).
+    pub fma: bool,
 }
 
 /// AVX and AVX2 operations on four lanes, with an operand and a result of their own.
@@ -167,6 +169,7 @@ impl Asm {
             fixups: Vec::with_capacity(64),
             sse41: std::arch::is_x86_feature_detected!("sse4.1"),
             avx2: std::arch::is_x86_feature_detected!("avx2"),
+            fma: std::arch::is_x86_feature_detected!("fma"),
         }
     }
 
@@ -810,6 +813,22 @@ impl Asm {
         self.modrm_reg(dst.lo(), src.lo());
     }
 
+    pub fn punpckldq_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0x62);
+        self.modrm_reg(dst.lo(), src.lo());
+    }
+
+    pub fn punpckhdq_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0x6A);
+        self.modrm_reg(dst.lo(), src.lo());
+    }
+
     pub fn psrad_xi(&mut self, dst: Xmm, imm8: u8) {
         self.emit(0x66);
         self.rex(false, 0, 0, dst.hi());
@@ -972,6 +991,34 @@ impl Asm {
         self.emit(0x0C);
         self.modrm_mem(dst.lo(), base, disp);
         self.emit(lanes);
+    }
+
+    /// `dst = dst + x * y`. Needs [`Self::fma`].
+    pub fn vfmadd231ps_xxx(&mut self, dst: Xmm, x: Xmm, y: Xmm) {
+        self.vex((1, 2), dst.hi(), x.hi() << 3 | x.lo(), y.hi());
+        self.emit(0xB8);
+        self.modrm_reg(dst.lo(), y.lo());
+    }
+
+    /// `dst = dst - x * y`. Needs [`Self::fma`].
+    pub fn vfnmadd231ps_xxx(&mut self, dst: Xmm, x: Xmm, y: Xmm) {
+        self.vex((1, 2), dst.hi(), x.hi() << 3 | x.lo(), y.hi());
+        self.emit(0xBC);
+        self.modrm_reg(dst.lo(), y.lo());
+    }
+
+    /// `dst = dst * x + y`. Needs [`Self::fma`].
+    pub fn vfmadd213ps_xxx(&mut self, dst: Xmm, x: Xmm, y: Xmm) {
+        self.vex((1, 2), dst.hi(), x.hi() << 3 | x.lo(), y.hi());
+        self.emit(0xA8);
+        self.modrm_reg(dst.lo(), y.lo());
+    }
+
+    /// `dst = y - dst * x`. Needs [`Self::fma`].
+    pub fn vfnmadd213ps_xxx(&mut self, dst: Xmm, x: Xmm, y: Xmm) {
+        self.vex((1, 2), dst.hi(), x.hi() << 3 | x.lo(), y.hi());
+        self.emit(0xAC);
+        self.modrm_reg(dst.lo(), y.lo());
     }
 
     /// `dst = x op y`. Needs [`Self::avx2`].

@@ -420,6 +420,25 @@ impl Gif {
         self.feed_path_bytes_inner(GifPath::Path1, bytes, gs, now)
     }
 
+    /// Batched streaming variant for contiguous 16-byte-aligned PATH2 quadword
+    /// slices straight from VIF1 `DIRECT`/`DIRECTHL` DMA buffers (defers
+    /// `refresh_stat` to caller's [`Self::finish_burst`]). Returns the number of
+    /// 16-byte quadwords consumed.
+    #[inline]
+    pub fn feed_path2_bytes<G: GsInput>(&mut self, bytes: &[u8], gs: &mut G, now: Cycle) -> usize {
+        if (bytes.len() >> 4) == 0 {
+            return 0;
+        }
+        if now > self.at {
+            self.at = now;
+        }
+        if self.is_paused() || self.dir_gs_to_ee {
+            self.arbiter.queue(GifPath::Path2);
+            return 0;
+        }
+        self.feed_path_bytes_inner(GifPath::Path2, bytes, gs, now)
+    }
+
     /// Batched streaming variant for contiguous `[u32; 4]` PATH2 quadword slices
     /// straight from the VIF1 FIFO (`DIRECT` / `DIRECTHL`; defers `refresh_stat`
     /// to caller's [`Self::finish_burst`]). Returns the number of quadwords consumed.

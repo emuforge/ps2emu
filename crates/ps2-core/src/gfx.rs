@@ -521,6 +521,75 @@ impl Pipe {
         next
     }
 
+    /// Streams active VIF1 `DIRECT`/`DIRECTHL` quadwords straight from `vif_in`
+    /// into GIF PATH2 without copying 16 quadwords at a time through `vif.fifo`.
+    fn stream_direct(&mut self, mut cur: Cycle, to: Cycle) -> Cycle {
+        if self.vif.at != cur || !self.vif.can_stream_direct() {
+            return cur;
+        }
+        if self.gif.is_paused()
+            || self.gif.dir_gs_to_ee
+            || (self.vif.is_direct_hl() && self.gif.path3_in_image_mode())
+        {
+            return cur;
+        }
+        if self.vu.at < cur && self.gif.arbiter.active() != Some(GifPath::Path2) {
+            self.vu_to(cur);
+        }
+        let mut until = if self.gif.fifo_len == 0 { to } else { cur };
+        if self.vu_busy() {
+            until = until.min(self.vu.at.saturating_add(self.vu_slice()));
+        }
+        if let Some(it) = self.gif_in.items.front() {
+            let mid_packet = self.gif.arbiter.active() == Some(GifPath::Path3);
+            if mid_packet {
+                until = until.min(it.at);
+            } else if it.at <= cur && self.vif_in.taken >= it.after {
+                return cur;
+            } else if it.at > cur {
+                until = until.min(it.at);
+            }
+        }
+        if until <= cur {
+            return cur;
+        }
+        let mut any = false;
+        while cur < until && self.vif.remaining_units > 0 {
+            let Some(&it) = self.vif_in.items.front() else { break };
+            let Kind::Data(n) = it.kind else { break };
+            if it.at > cur || (self.gif_in.taken < it.after && !self.gif.arbiter.path3_masked) {
+                break;
+            }
+            let avail_qw = self.vif_in.bytes().len() >> 4;
+            let take = (n as usize)
+                .min(avail_qw)
+                .min(self.vif.remaining_units as usize)
+                .min((until - cur) as usize);
+            if take == 0 {
+                break;
+            }
+            let accepted =
+                self.gif.feed_path2_bytes(&self.vif_in.bytes()[..take * 16], &mut self.gs, cur);
+            if accepted == 0 {
+                break;
+            }
+            self.vif_in.take(accepted);
+            self.vif.advance_direct_stream(accepted as u32);
+            cur += accepted as Cycle;
+            any = true;
+            if accepted < take {
+                break;
+            }
+        }
+        if any {
+            self.gif.finish_burst();
+            if self.vu.at.saturating_add(self.vu_slice()) <= cur {
+                self.vu_to(cur);
+            }
+        }
+        cur
+    }
+
     /// Runs everything to `to`. All that arrives before `to` has to be queued.
     fn run_to(&mut self, to: Cycle) {
         let mut cur = self.at;
@@ -530,6 +599,11 @@ impl Pipe {
                 self.vu_to(cur);
             }
             let mut fed = self.feed_gif(cur);
+            let direct_end = self.stream_direct(cur, to);
+            if direct_end > cur {
+                cur = direct_end;
+                continue;
+            }
             fed |= self.feed_vif(cur, force);
             force = false;
             refresh_single_vif_signals(&mut self.vif, &self.vu, &self.gif);

@@ -1,12 +1,14 @@
 shaderc 2025.2-1;spirv-tools 2025.1~rc1-1;glslang 15.1.0+1.4.309.0-1;;Target: SPIR-V 1.0;
 896476676 11977 deinterlace.comp
 986262935 3170 fxaa.comp
+2519570920 6081 tex_decode.comp
 2383694545 9399 vram_blit.comp
 1786062599 2693 raster.vert
-669025426 18884 raster.frag
-1543370125 790 build.sh
+1346695908 20504 raster.frag
+3020551536 809 build.sh
 2618384162 64492 spv/deinterlace.spv
 3584293435 12340 spv/fxaa.spv
-1461622578 156580 spv/raster_frag.spv
+3115386703 158544 spv/raster_frag.spv
 2723039528 3764 spv/raster_vert.spv
+3957432387 10456 spv/tex_decode.spv
 667118501 22140 spv/vram_blit.spv

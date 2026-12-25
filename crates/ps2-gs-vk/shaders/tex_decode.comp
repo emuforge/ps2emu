@@ -1,0 +1,168 @@
+#version 450
+
+// Decodes one PS2 swizzled VRAM texture (any PSM, with optional CLUT and TEXA)
+// into a hardware-sampled linear RGBA8888 VkImage in the GS texture cache.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer VramBuf {
+    uint vram[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer ClutBuf {
+    uint cluts[];
+};
+
+layout(set = 0, binding = 2, rgba8) writeonly uniform image2D dst_tex;
+
+layout(push_constant) uniform Push {
+    uint tbp0;
+    uint tbw;
+    uint tpsm;
+    uint tw;
+    uint th;
+    uint texa_bits; // ta0 (0..7) | ta1 (8..15) | aem (16)
+    uint clut_info; // csa_off (0..8) | is_16bit_clut (9)
+    uint clut_slot;
+} pc;
+
+const uint BLOCK_32[32] = uint[32](
+     0u,  1u,  4u,  5u, 16u, 17u, 20u, 21u,
+     2u,  3u,  6u,  7u, 18u, 19u, 22u, 23u,
+     8u,  9u, 12u, 13u, 24u, 25u, 28u, 29u,
+    10u, 11u, 14u, 15u, 26u, 27u, 30u, 31u
+);
+
+const uint BLOCK_16[32] = uint[32](
+     0u,  2u,  8u, 10u,
+     1u,  3u,  9u, 11u,
+     4u,  6u, 12u, 14u,
+     5u,  7u, 13u, 15u,
+    16u, 18u, 24u, 26u,
+    17u, 19u, 25u, 27u,
+    20u, 22u, 28u, 30u,
+    21u, 23u, 29u, 31u
+);
+
+const uint BLOCK_16S[32] = uint[32](
+     0u,  2u, 16u, 18u,
+     1u,  3u, 17u, 19u,
+     8u, 10u, 24u, 26u,
+     9u, 11u, 25u, 27u,
+     4u,  6u, 20u, 22u,
+     5u,  7u, 21u, 23u,
+    12u, 14u, 28u, 30u,
+    13u, 15u, 29u, 31u
+);
+
+const uint COL_32[16] = uint[16](
+    0u, 1u, 4u, 5u, 8u, 9u, 12u, 13u,
+    2u, 3u, 6u, 7u, 10u, 11u, 14u, 15u
+);
+
+uint read_vram_pixel(uint base_blocks, uint bw_blocks, uint psm, uint x, uint y) {
+    uint bw_b = max(bw_blocks, 1u);
+    if (psm == 0x00u || psm == 0x01u || psm == 0x1Bu || psm == 0x24u || psm == 0x2Cu || psm == 0x30u || psm == 0x31u) {
+        uint page = (y >> 5u) * bw_b + (x >> 6u);
+        uint bx = (x & 63u) >> 3u;
+        uint by = (y & 31u) >> 3u;
+        uint blk = BLOCK_32[(by << 3u) | bx];
+        if (psm == 0x30u || psm == 0x31u) blk ^= 24u;
+        uint lx = x & 7u;
+        uint ly = y & 7u;
+        uint wib = ((ly >> 1u) << 4u) | COL_32[((ly & 1u) << 3u) | lx];
+        uint word = ((base_blocks << 6u) + (page << 11u) + (blk << 6u) + wib) & 0xFFFFFu;
+        uint val = vram[word];
+        if (psm == 0x00u || psm == 0x30u) return val;
+        if (psm == 0x01u || psm == 0x31u) return val & 0x00FFFFFFu;
+        if (psm == 0x1Bu) return (val >> 24u) & 0xFFu;
+        if (psm == 0x24u) return (val >> 24u) & 0x0Fu;
+        return (val >> 28u) & 0x0Fu;
+    } else if (psm == 0x02u || psm == 0x0Au || psm == 0x32u || psm == 0x3Au) {
+        uint page = (y >> 6u) * bw_b + (x >> 6u);
+        uint bx = (x & 63u) >> 4u;
+        uint by = (y & 63u) >> 3u;
+        uint blk = (psm == 0x02u || psm == 0x32u) ? BLOCK_16[(by << 2u) | bx] : BLOCK_16S[(by << 2u) | bx];
+        if (psm == 0x32u || psm == 0x3Au) blk ^= 24u;
+        uint lx = x & 15u;
+        uint ly = y & 7u;
+        uint wib = ((ly >> 1u) << 4u) | COL_32[((ly & 1u) << 3u) | (lx & 7u)];
+        uint sub = lx >> 3u;
+        uint word = ((base_blocks << 6u) + (page << 11u) + (blk << 6u) + wib) & 0xFFFFFu;
+        return (vram[word] >> (sub << 4u)) & 0xFFFFu;
+    } else if (psm == 0x13u) {
+        uint ppr = max(bw_b >> 1u, 1u);
+        uint page = (y >> 6u) * ppr + (x >> 7u);
+        uint bx = (x & 127u) >> 4u;
+        uint by = (y & 63u) >> 4u;
+        uint blk = BLOCK_32[(by << 3u) | bx];
+        uint lx = x & 15u;
+        uint ly = y & 15u;
+        uint col = ly >> 2u;
+        uint cy = ly & 3u;
+        uint xr = ((col ^ (cy >> 1u)) & 1u) << 2u;
+        uint wx = (lx & 7u) ^ xr;
+        uint wib = (col << 4u) | COL_32[((cy & 1u) << 3u) | wx];
+        uint sub = ((lx >> 3u) << 1u) | (cy >> 1u);
+        uint word = ((base_blocks << 6u) + (page << 11u) + (blk << 6u) + wib) & 0xFFFFFu;
+        return (vram[word] >> (sub << 3u)) & 0xFFu;
+    } else if (psm == 0x14u) {
+        uint ppr = max(bw_b >> 1u, 1u);
+        uint page = (y >> 7u) * ppr + (x >> 7u);
+        uint bx = (x & 127u) >> 5u;
+        uint by = (y & 127u) >> 4u;
+        uint blk = BLOCK_16[(by << 2u) | bx];
+        uint lx = x & 31u;
+        uint ly = y & 15u;
+        uint col = ly >> 2u;
+        uint cy = ly & 3u;
+        uint xr = ((col ^ (cy >> 1u)) & 1u) << 2u;
+        uint wx = (lx & 7u) ^ xr;
+        uint wib = (col << 4u) | COL_32[((cy & 1u) << 3u) | wx];
+        uint sub = ((lx >> 3u) << 1u) | (cy >> 1u);
+        uint word = ((base_blocks << 6u) + (page << 11u) + (blk << 6u) + wib) & 0xFFFFFu;
+        return (vram[word] >> (sub << 2u)) & 0x0Fu;
+    }
+    return 0u;
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.tw || y >= pc.th) {
+        return;
+    }
+
+    uint raw = read_vram_pixel(pc.tbp0, pc.tbw, pc.tpsm, x, y);
+    uint rgba;
+    if (pc.tpsm == 0x00u || pc.tpsm == 0x30u) {
+        rgba = raw;
+    } else if (pc.tpsm == 0x01u || pc.tpsm == 0x31u) {
+        uint ta0 = pc.texa_bits & 0xFFu;
+        bool aem = ((pc.texa_bits >> 16u) & 1u) != 0u;
+        uint a = (aem && raw == 0u) ? 0u : ta0;
+        rgba = raw | (a << 24u);
+    } else if (pc.tpsm == 0x02u || pc.tpsm == 0x0Au || pc.tpsm == 0x32u || pc.tpsm == 0x3Au) {
+        uint r = (raw & 0x1Fu) << 3u;
+        uint g = ((raw >> 5u) & 0x1Fu) << 3u;
+        uint b = ((raw >> 10u) & 0x1Fu) << 3u;
+        uint ta0 = pc.texa_bits & 0xFFu;
+        uint ta1 = (pc.texa_bits >> 8u) & 0xFFu;
+        bool aem = ((pc.texa_bits >> 16u) & 1u) != 0u;
+        uint a = ((raw & 0x8000u) != 0u) ? ta1 : ((aem && (raw & 0x7FFFu) == 0u) ? 0u : ta0);
+        rgba = r | (g << 8u) | (b << 16u) | (a << 24u);
+    } else {
+        uint csa_off = pc.clut_info & 0x1FFu;
+        uint entry_mask = ((pc.clut_info & 0x200u) != 0u) ? 0x1FFu : 0xFFu;
+        uint idx = (csa_off + raw) & entry_mask;
+        rgba = cluts[pc.clut_slot * 512u + idx];
+    }
+
+    vec4 c = vec4(
+        float(rgba & 255u),
+        float((rgba >> 8u) & 255u),
+        float((rgba >> 16u) & 255u),
+        float((rgba >> 24u) & 255u)
+    ) * (1.0 / 255.0);
+    imageStore(dst_tex, ivec2(x, y), c);
+}

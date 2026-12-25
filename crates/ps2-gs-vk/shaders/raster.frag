@@ -39,6 +39,10 @@ layout(push_constant) uniform Push {
     uint invert_ate;  // 0 = normal ATE pass, 1 = inverted ATE second pass (AFAIL = 1/2/3)
 } pc;
 
+layout(constant_id = 0) const uint SPEC_TEX_MODE = 0u;
+layout(constant_id = 1) const uint SPEC_ALLOW_DISCARD = 1u;
+layout(constant_id = 2) const uint SPEC_ALLOW_FOG_FORM = 1u;
+
 layout(set = 0, binding = 0, std430) readonly buffer VramBuf {
     uint vram[];
 };
@@ -52,6 +56,8 @@ layout(set = 0, binding = 2, std430) readonly buffer MetaBuf {
 };
 
 layout(set = 0, binding = 3, rgba8) readonly uniform image2D rt_tex;
+
+layout(set = 1, binding = 0) uniform sampler2D cached_tex;
 
 const uint BLOCK_32[32] = uint[32](
      0u,  1u,  4u,  5u, 16u, 17u, 20u, 21u,
@@ -368,82 +374,113 @@ bool alpha_test_pass(float a_255, uint atst, float aref) {
     return a != r;                      // NOTEQUAL
 }
 
+vec4 sample_cached_tex(DrawMeta m, bool use_uv) {
+    uint tw = m.tex_dims & 0xFFFFu;
+    uint th = m.tex_dims >> 16u;
+    vec2 inv_dims = vec2(1.0 / float(tw), 1.0 / float(th));
+    vec2 norm_uv;
+    if (use_uv) {
+        norm_uv = v_stq.xy * inv_dims;
+    } else {
+        float inv_q = (abs(v_stq.z) > 1e-12) ? (1.0 / v_stq.z) : 1.0;
+        norm_uv = v_stq.xy * inv_q;
+    }
+    uint filter_mode = (m.clamp_u_info >> 24u) & 3u;
+    if (filter_mode == 0u) {
+        norm_uv += vec2(1.0 / 512.0) * inv_dims;
+    }
+    return textureLod(cached_tex, norm_uv, 0.0) * 255.0;
+}
+
 void main() {
     DrawMeta m = metas[v_meta_idx];
 
     // SCANMSK even/odd scanline discard (evaluated in 1x GS scanline coordinates).
-    uint scanmsk = (m.fog_blend >> 27u) & 3u;
-    if (scanmsk >= 2u) {
-        uint y_1x = uint(gl_FragCoord.y) / max(pc.render_scale, 1u);
-        if (scanmsk == 2u && ((y_1x & 1u) == 0u)) discard;
-        if (scanmsk == 3u && ((y_1x & 1u) != 0u)) discard;
+    if (SPEC_ALLOW_DISCARD != 0u) {
+        uint scanmsk = (m.fog_blend >> 27u) & 3u;
+        if (scanmsk >= 2u) {
+            uint y_1x = uint(gl_FragCoord.y) / max(pc.render_scale, 1u);
+            if (scanmsk == 2u && ((y_1x & 1u) == 0u)) discard;
+            if (scanmsk == 3u && ((y_1x & 1u) != 0u)) discard;
+        }
     }
 
     vec4 col = floor(clamp(v_rgba, vec4(0.0), vec4(255.0)) + vec4(0.5));
 
-    bool textured = (m.tex_info & 0x80000000u) != 0u;
-    if (textured) {
-        bool use_uv = (m.tex_info & 0x40000000u) != 0u;
-        vec2 uv;
-        if (use_uv) {
-            uv = v_stq.xy;
-        } else {
-            float inv_q = (abs(v_stq.z) > 1e-12) ? (1.0 / v_stq.z) : 1.0;
-            uint tw = m.tex_dims & 0xFFFFu;
-            uint th = m.tex_dims >> 16u;
-            uv = vec2(v_stq.x * inv_q * float(tw), v_stq.y * inv_q * float(th));
-        }
-        vec4 tex = sample_texture(m, uv);
-        uint tcc = (m.tex_info >> 27u) & 1u;
-        uint tfx = (m.tex_info >> 28u) & 3u;
-        // The products are shifted right by 7, which drops the fraction
-        // (ps2tek, "GS Textures").
-        tex = floor(tex + vec4(0.5));
-        vec4 product = min(floor(tex * col * (1.0 / 128.0)), vec4(255.0));
-        if (tfx == 0u) {
-            // MODULATE
-            col.rgb = product.rgb;
-            col.a = (tcc != 0u) ? product.a : col.a;
-        } else if (tfx == 1u) {
-            // DECAL
-            col.rgb = tex.rgb;
-            col.a = (tcc != 0u) ? tex.a : col.a;
-        } else if (tfx == 2u) {
-            // HIGHLIGHT
-            col.rgb = min(product.rgb + vec3(col.a), vec3(255.0));
-            col.a = (tcc != 0u) ? min(tex.a + col.a, 255.0) : col.a;
-        } else {
-            // HIGHLIGHT2
-            col.rgb = min(product.rgb + vec3(col.a), vec3(255.0));
-            col.a = (tcc != 0u) ? tex.a : col.a;
+    if (SPEC_TEX_MODE != 1u) {
+        bool textured = (SPEC_TEX_MODE >= 2u) || ((m.tex_info & 0x80000000u) != 0u);
+        if (textured) {
+            bool use_uv = (m.tex_info & 0x40000000u) != 0u;
+            vec4 tex;
+            if (SPEC_TEX_MODE == 2u || (SPEC_TEX_MODE == 0u && (m.extra & 0x1000u) != 0u)) {
+                tex = sample_cached_tex(m, use_uv);
+            } else {
+                vec2 uv;
+                if (use_uv) {
+                    uv = v_stq.xy;
+                } else {
+                    float inv_q = (abs(v_stq.z) > 1e-12) ? (1.0 / v_stq.z) : 1.0;
+                    uint tw = m.tex_dims & 0xFFFFu;
+                    uint th = m.tex_dims >> 16u;
+                    uv = vec2(v_stq.x * inv_q * float(tw), v_stq.y * inv_q * float(th));
+                }
+                tex = sample_texture(m, uv);
+            }
+            uint tcc = (m.tex_info >> 27u) & 1u;
+            uint tfx = (m.tex_info >> 28u) & 3u;
+            // The products are shifted right by 7, which drops the fraction
+            // (ps2tek, "GS Textures").
+            tex = floor(tex + vec4(0.5));
+            vec4 product = min(floor(tex * col * (1.0 / 128.0)), vec4(255.0));
+            if (tfx == 0u) {
+                // MODULATE
+                col.rgb = product.rgb;
+                col.a = (tcc != 0u) ? product.a : col.a;
+            } else if (tfx == 1u) {
+                // DECAL
+                col.rgb = tex.rgb;
+                col.a = (tcc != 0u) ? tex.a : col.a;
+            } else if (tfx == 2u) {
+                // HIGHLIGHT
+                col.rgb = min(product.rgb + vec3(col.a), vec3(255.0));
+                col.a = (tcc != 0u) ? min(tex.a + col.a, 255.0) : col.a;
+            } else {
+                // HIGHLIGHT2
+                col.rgb = min(product.rgb + vec3(col.a), vec3(255.0));
+                col.a = (tcc != 0u) ? tex.a : col.a;
+            }
         }
     }
 
     // Fog: ((F * color) >> 8) + (((255 - F) * FOGCOL) >> 8) (ps2tek, "GS Fog").
-    bool fog_en = (m.clamp_v_clut & 0x80000000u) != 0u;
-    if (fog_en) {
-        vec3 fog_rgb = vec3(
-            float(m.fog_blend & 255u),
-            float((m.fog_blend >> 8u) & 255u),
-            float((m.fog_blend >> 16u) & 255u)
-        );
-        float f = floor(clamp(v_fog, 0.0, 1.0) * 255.0 + 0.5);
-        col.rgb = floor(f * col.rgb * (1.0 / 256.0))
-                + floor((255.0 - f) * fog_rgb * (1.0 / 256.0));
+    if (SPEC_ALLOW_FOG_FORM != 0u) {
+        bool fog_en = (m.clamp_v_clut & 0x80000000u) != 0u;
+        if (fog_en) {
+            vec3 fog_rgb = vec3(
+                float(m.fog_blend & 255u),
+                float((m.fog_blend >> 8u) & 255u),
+                float((m.fog_blend >> 16u) & 255u)
+            );
+            float f = floor(clamp(v_fog, 0.0, 1.0) * 255.0 + 0.5);
+            col.rgb = floor(f * col.rgb * (1.0 / 256.0))
+                    + floor((255.0 - f) * fog_rgb * (1.0 / 256.0));
+        }
     }
 
     // Alpha test (`ATE`). When `pc.invert_ate != 0`, invert the pass predicate so a
     // batched second pass (`AFAIL = 1/2/3`) reuses the same vertex and metadata slice.
-    bool ate = ((m.texa_atest >> 17u) & 1u) != 0u;
-    if (ate) {
-        uint atst = (m.texa_atest >> 18u) & 7u;
-        float aref = float((m.texa_atest >> 24u) & 255u);
-        bool passed = alpha_test_pass(col.a, atst, aref);
-        if (pc.invert_ate != 0u) {
-            passed = !passed;
-        }
-        if (!passed) {
-            discard;
+    if (SPEC_ALLOW_DISCARD != 0u) {
+        bool ate = ((m.texa_atest >> 17u) & 1u) != 0u;
+        if (ate) {
+            uint atst = (m.texa_atest >> 18u) & 7u;
+            float aref = float((m.texa_atest >> 24u) & 255u);
+            bool passed = alpha_test_pass(col.a, atst, aref);
+            if (pc.invert_ate != 0u) {
+                passed = !passed;
+            }
+            if (!passed) {
+                discard;
+            }
         }
     }
 
@@ -473,22 +510,24 @@ void main() {
     // a blend factor can do (`SourceForm` in lib.rs). `C` is As or FIX, from 0 to
     // 255 / 128. A product that is subtracted rounds up, as it is negative when
     // the GS shifts it. The target's 8 bits clamp as `COLCLAMP` does.
-    uint form = (m.extra >> 9u) & 7u;
-    if (form != 0u) {
-        float c = ((m.fog_blend & 0x80000000u) != 0u) ? float(m.extra & 0xFFu) : source_a;
-        vec3 scaled = col.rgb * c * (1.0 / 128.0);
-        if (form == 1u) {
-            col.rgb = floor(scaled);
-        } else if (form == 2u) {
-            col.rgb = ceil(scaled);
-        } else if (form == 3u) {
-            col.rgb += floor(scaled);
-        } else if (form == 4u) {
-            col.rgb -= ceil(scaled);
-        } else if (form == 5u) {
-            col.rgb = vec3(c * (255.0 / 128.0));
-        } else {
-            col.rgb = floor(col.rgb * min(c, 128.0) * (1.0 / 128.0));
+    if (SPEC_ALLOW_FOG_FORM != 0u) {
+        uint form = (m.extra >> 9u) & 7u;
+        if (form != 0u) {
+            float c = ((m.fog_blend & 0x80000000u) != 0u) ? float(m.extra & 0xFFu) : source_a;
+            vec3 scaled = col.rgb * c * (1.0 / 128.0);
+            if (form == 1u) {
+                col.rgb = floor(scaled);
+            } else if (form == 2u) {
+                col.rgb = ceil(scaled);
+            } else if (form == 3u) {
+                col.rgb += floor(scaled);
+            } else if (form == 4u) {
+                col.rgb -= ceil(scaled);
+            } else if (form == 5u) {
+                col.rgb = vec3(c * (255.0 / 128.0));
+            } else {
+                col.rgb = floor(col.rgb * min(c, 128.0) * (1.0 / 128.0));
+            }
         }
     }
 

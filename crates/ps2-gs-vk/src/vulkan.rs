@@ -253,6 +253,9 @@ pub enum DynamicStateLevel {
 /// [`PipelineKey::blend_kind`] is below this.
 const BLEND_KINDS: u8 = 36;
 
+/// Number of specialized fragment shader variants prewarmed on `FullDynamic`.
+pub const FULL_DYNAMIC_VARIANTS: usize = 9;
+
 /// Hardware graphics pipeline permutation key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PipelineKey {
@@ -265,12 +268,14 @@ pub struct PipelineKey {
     pub depth_write: bool,
     /// 4-bit RGBA color write mask (`R=1, G=2, B=4, A=8`).
     pub color_mask: u8,
+    /// Fragment shader specialization variant (`0` = generic, `1..=8` = specialized).
+    pub shader_variant: u8,
 }
 
 impl PipelineKey {
-    /// Single universal pipeline key used when `DynamicStateLevel::FullDynamic` is active.
+    /// Default universal pipeline key used as the base when `DynamicStateLevel::FullDynamic` is active.
     pub const UNIVERSAL: Self =
-        Self { blend_kind: 0, ztst: 1, depth_write: false, color_mask: 0xF };
+        Self { blend_kind: 0, ztst: 1, depth_write: false, color_mask: 0xF, shader_variant: 0 };
 }
 
 /// Compute pipeline + descriptor set layout + pipeline layout.
@@ -285,6 +290,7 @@ pub struct ComputePipeline {
 #[derive(Clone, Copy, Default)]
 pub struct RenderPassState {
     pub pipe: vk::Pipeline,
+    pub tex_ds: vk::DescriptorSet,
     pub scissor: Option<vk::Rect2D>,
     pub blend_fix_bits: Option<u32>,
     pub invert_ate: u32,
@@ -295,11 +301,13 @@ pub struct RenderPassState {
     pub color_mask: Option<u8>,
 }
 
-/// Graphics pipeline cache sharing one render pass (`LOAD` color + `LOAD` depth)
-/// and one descriptor set layout (`vram`, `clut`, `meta` SSBOs).
+/// Graphics pipeline cache sharing one render pass (`LOAD` color + `LOAD` depth),
+/// descriptor set 0 (`vram`, `clut`, `meta`, `rt_tex`, `verts`), and descriptor
+/// set 1 (`cached_tex` combined image sampler).
 pub struct GraphicsPipelines {
     pub render_pass: vk::RenderPass,
     pub set_layout: vk::DescriptorSetLayout,
+    pub tex_set_layout: vk::DescriptorSetLayout,
     pub layout: vk::PipelineLayout,
     vert_mod: vk::ShaderModule,
     frag_mod: vk::ShaderModule,
@@ -635,12 +643,16 @@ impl VkContext {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 1024,
+                descriptor_count: 2048,
             },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 256 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 512 },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: 2560,
+            },
         ];
         let dp_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(256)
+            .max_sets(3072)
             .pool_sizes(&pool_sizes)
             .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
         // SAFETY: `device` is valid.
@@ -1411,16 +1423,27 @@ impl VkContext {
         let set_layout = unsafe { self.device.create_descriptor_set_layout(&dsl_info, None) }
             .map_err(|e| format!("vkCreateDescriptorSetLayout(gfx) failed: {e}"))?;
 
+        let tex_bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let tex_dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&tex_bindings);
+        // SAFETY: `self.device` is valid.
+        let tex_set_layout =
+            unsafe { self.device.create_descriptor_set_layout(&tex_dsl_info, None) }
+                .map_err(|e| format!("vkCreateDescriptorSetLayout(gfx_tex) failed: {e}"))?;
+
         let push_ranges = [vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
             offset: 0,
             size: 16,
         }];
-        let layouts = [set_layout];
+        let layouts = [set_layout, tex_set_layout];
         let pl_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&layouts)
             .push_constant_ranges(&push_ranges);
-        // SAFETY: `set_layout` is valid.
+        // SAFETY: `set_layout` and `tex_set_layout` are valid.
         let layout = unsafe { self.device.create_pipeline_layout(&pl_info, None) }
             .map_err(|e| format!("vkCreatePipelineLayout(gfx) failed: {e}"))?;
 
@@ -1442,6 +1465,7 @@ impl VkContext {
         Ok(GraphicsPipelines {
             render_pass,
             set_layout,
+            tex_set_layout,
             layout,
             vert_mod,
             frag_mod,
@@ -1454,9 +1478,18 @@ impl VkContext {
     #[inline]
     pub fn canonical_pipeline_key(&self, key: PipelineKey) -> PipelineKey {
         let key = match self.dynamic_state {
-            DynamicStateLevel::FullDynamic => return PipelineKey::UNIVERSAL,
-            DynamicStateLevel::DepthDynamic => PipelineKey { ztst: 1, depth_write: false, ..key },
-            DynamicStateLevel::Baseline => key,
+            DynamicStateLevel::FullDynamic => {
+                let variant = if usize::from(key.shader_variant) < FULL_DYNAMIC_VARIANTS {
+                    key.shader_variant
+                } else {
+                    0
+                };
+                return PipelineKey { shader_variant: variant, ..PipelineKey::UNIVERSAL };
+            }
+            DynamicStateLevel::DepthDynamic => {
+                PipelineKey { ztst: 1, depth_write: false, shader_variant: 0, ..key }
+            }
+            DynamicStateLevel::Baseline => PipelineKey { shader_variant: 0, ..key },
         };
         if key.ztst == 0 {
             // Nothing passes.
@@ -1468,20 +1501,33 @@ impl VkContext {
         }
     }
 
-    /// Builds every pipeline that a draw can ask for, so that none is built in play: one with
-    /// all state dynamic, 541 with only the depth state dynamic, and 3,247 with neither.
-    /// `self.pipeline_cache` keeps them for the next start.
+    /// Builds every pipeline that a draw can ask for, so that none is built in play:
+    /// `FULL_DYNAMIC_VARIANTS` (9) specialized variants with all state dynamic, 541 with
+    /// only the depth state dynamic, and 3,247 with neither. `self.pipeline_cache` keeps
+    /// them for the next start.
     pub fn prewarm_gfx_pipelines(&self, gfx: &mut GraphicsPipelines) -> Result<(), String> {
         let mut keys: Vec<PipelineKey> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for blend_kind in 0..BLEND_KINDS {
-            for color_mask in 0..16 {
-                for ztst in 0..4 {
-                    for depth_write in [false, true] {
-                        let key = PipelineKey { blend_kind, ztst, depth_write, color_mask };
-                        let key = self.canonical_pipeline_key(key);
-                        if seen.insert(key) {
-                            keys.push(key);
+        if self.dynamic_state == DynamicStateLevel::FullDynamic {
+            for shader_variant in 0..FULL_DYNAMIC_VARIANTS as u8 {
+                keys.push(PipelineKey { shader_variant, ..PipelineKey::UNIVERSAL });
+            }
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            for blend_kind in 0..BLEND_KINDS {
+                for color_mask in 0..16 {
+                    for ztst in 0..4 {
+                        for depth_write in [false, true] {
+                            let key = PipelineKey {
+                                blend_kind,
+                                ztst,
+                                depth_write,
+                                color_mask,
+                                shader_variant: 0,
+                            };
+                            let key = self.canonical_pipeline_key(key);
+                            if seen.insert(key) {
+                                keys.push(key);
+                            }
                         }
                     }
                 }
@@ -1514,17 +1560,44 @@ impl VkContext {
         gfx: &mut GraphicsPipelines,
         keys: &[PipelineKey],
     ) -> Result<(), String> {
-        let entry = c"main";
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(gfx.vert_mod)
-                .name(entry),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(gfx.frag_mod)
-                .name(entry),
+        const SPEC_MAP: [vk::SpecializationMapEntry; 3] = [
+            vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 },
+            vk::SpecializationMapEntry { constant_id: 1, offset: 4, size: 4 },
+            vk::SpecializationMapEntry { constant_id: 2, offset: 8, size: 4 },
         ];
+        let entry = c"main";
+        let spec_bytes: Vec<[u8; 12]> = keys
+            .iter()
+            .map(|k| {
+                let [tex_mode, allow_discard, allow_fog_form] =
+                    shader_variant_specs(k.shader_variant);
+                let mut b = [0u8; 12];
+                b[0..4].copy_from_slice(&tex_mode.to_le_bytes());
+                b[4..8].copy_from_slice(&allow_discard.to_le_bytes());
+                b[8..12].copy_from_slice(&allow_fog_form.to_le_bytes());
+                b
+            })
+            .collect();
+        let spec_infos: Vec<vk::SpecializationInfo<'_>> = spec_bytes
+            .iter()
+            .map(|b| vk::SpecializationInfo::default().map_entries(&SPEC_MAP).data(b))
+            .collect();
+        let stages_per_key: Vec<[vk::PipelineShaderStageCreateInfo<'_>; 2]> = spec_infos
+            .iter()
+            .map(|spec| {
+                [
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::VERTEX)
+                        .module(gfx.vert_mod)
+                        .name(entry),
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::FRAGMENT)
+                        .module(gfx.frag_mod)
+                        .name(entry)
+                        .specialization_info(spec),
+                ]
+            })
+            .collect();
 
         // `raster.vert` reads its vertices from a storage buffer.
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
@@ -1579,7 +1652,7 @@ impl VkContext {
         let gp_infos: Vec<vk::GraphicsPipelineCreateInfo<'_>> = (0..keys.len())
             .map(|i| {
                 vk::GraphicsPipelineCreateInfo::default()
-                    .stages(&stages)
+                    .stages(&stages_per_key[i])
                     .vertex_input_state(&vertex_input)
                     .input_assembly_state(&input_assembly)
                     .viewport_state(&viewport_state)
@@ -1618,10 +1691,150 @@ impl VkContext {
             self.device.destroy_shader_module(gfx.vert_mod, None);
             self.device.destroy_shader_module(gfx.frag_mod, None);
             self.device.destroy_pipeline_layout(gfx.layout, None);
+            self.device.destroy_descriptor_set_layout(gfx.tex_set_layout, None);
             self.device.destroy_descriptor_set_layout(gfx.set_layout, None);
             self.device.destroy_render_pass(gfx.render_pass, None);
         }
         gfx.render_pass = vk::RenderPass::null();
+    }
+
+    /// Creates a Vulkan 1.1 immutable 2D texture sampler for the GS texture cache.
+    pub fn create_sampler(
+        &self,
+        wms_clamp: bool,
+        wmt_clamp: bool,
+        linear: bool,
+    ) -> Result<vk::Sampler, String> {
+        let filter = if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+        let addr_u = if wms_clamp {
+            vk::SamplerAddressMode::CLAMP_TO_EDGE
+        } else {
+            vk::SamplerAddressMode::REPEAT
+        };
+        let addr_v = if wmt_clamp {
+            vk::SamplerAddressMode::CLAMP_TO_EDGE
+        } else {
+            vk::SamplerAddressMode::REPEAT
+        };
+        let info = vk::SamplerCreateInfo::default()
+            .mag_filter(filter)
+            .min_filter(filter)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(addr_u)
+            .address_mode_v(addr_v)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .min_lod(0.0)
+            .max_lod(0.0);
+        // SAFETY: `self.device` is valid.
+        unsafe { self.device.create_sampler(&info, None) }
+            .map_err(|e| format!("vkCreateSampler failed: {e}"))
+    }
+
+    /// Destroys a Vulkan sampler.
+    pub fn destroy_sampler(&self, sampler: vk::Sampler) {
+        if sampler == vk::Sampler::null() {
+            return;
+        }
+        // SAFETY: Caller guarantees no GPU work references `sampler`.
+        unsafe { self.device.destroy_sampler(sampler, None) };
+    }
+
+    /// Updates a combined image sampler binding (`SHADER_READ_ONLY_OPTIMAL`) on a descriptor set.
+    pub fn write_desc_sampler(
+        &self,
+        set: vk::DescriptorSet,
+        binding: u32,
+        img: &Image2D,
+        sampler: vk::Sampler,
+    ) {
+        let info = [vk::DescriptorImageInfo {
+            sampler,
+            image_view: img.view,
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(binding)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&info);
+        // SAFETY: `set`, `img.view`, and `sampler` are valid.
+        unsafe { self.device.update_descriptor_sets(&[write], &[]) };
+    }
+
+    /// Transitions a freshly created texture image from `UNDEFINED` to `GENERAL`
+    /// for compute shader decode (`tex_decode.comp`).
+    pub fn cmd_transition_tex_for_decode(&self, img: &mut Image2D) {
+        if img.layout == vk::ImageLayout::GENERAL {
+            return;
+        }
+        let barrier = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .old_layout(img.layout)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(img.handle)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: img.aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and `img` is valid.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barrier,
+            );
+        }
+        img.layout = vk::ImageLayout::GENERAL;
+    }
+
+    /// Transitions one or more newly decoded texture images in a single barrier from
+    /// `GENERAL` (compute write) to `SHADER_READ_ONLY_OPTIMAL` (fragment sample).
+    pub fn cmd_transition_textures_to_shader_read(&self, images: &[vk::Image]) {
+        if images.is_empty() {
+            return;
+        }
+        let barriers: Vec<vk::ImageMemoryBarrier<'_>> = images
+            .iter()
+            .map(|&image| {
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+            })
+            .collect();
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and all handles are valid.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barriers,
+            );
+        }
     }
 
     /// Allocates one descriptor set from `self.desc_pool`.
@@ -2203,7 +2416,8 @@ impl VkContext {
         }
     }
 
-    /// Begins the graphics render pass on `fb` with viewport `(width, height)`.
+    /// Begins the graphics render pass on `fb` with viewport `(width, height)`,
+    /// binding both descriptor set 0 (`set`) and descriptor set 1 (`tex_ds`).
     #[allow(clippy::too_many_arguments)]
     pub fn cmd_begin_render_pass(
         &self,
@@ -2212,6 +2426,7 @@ impl VkContext {
         width: u32,
         height: u32,
         set: vk::DescriptorSet,
+        tex_ds: vk::DescriptorSet,
         idx_buf: &Buffer,
         push_vert: &[u8; 16],
     ) {
@@ -2239,7 +2454,7 @@ impl VkContext {
                 vk::PipelineBindPoint::GRAPHICS,
                 gfx.layout,
                 0,
-                &[set],
+                &[set, tex_ds],
                 &[],
             );
             self.device.cmd_push_constants(
@@ -2259,8 +2474,9 @@ impl VkContext {
     }
 
     /// Issues one graphics draw run inside an active render pass, skipping
-    /// redundant pipeline, dynamic depth/blend/mask, scissor, blend-constant,
-    /// and `invert_ate` push-constant binds when unchanged since the previous draw.
+    /// redundant pipeline, texture descriptor set, dynamic depth/blend/mask,
+    /// scissor, blend-constant, and `invert_ate` push-constant binds when
+    /// unchanged since the previous draw.
     #[allow(clippy::too_many_arguments)]
     pub fn cmd_draw_run_cached(
         &self,
@@ -2268,6 +2484,7 @@ impl VkContext {
         state: &mut RenderPassState,
         pipe: vk::Pipeline,
         key: PipelineKey,
+        tex_ds: Option<vk::DescriptorSet>,
         scissor: vk::Rect2D,
         blend_fix: f32,
         invert_ate: u32,
@@ -2280,6 +2497,19 @@ impl VkContext {
             if state.pipe != pipe {
                 self.device.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::GRAPHICS, pipe);
                 state.pipe = pipe;
+            }
+            if let Some(ds) = tex_ds
+                && state.tex_ds != ds
+            {
+                self.device.cmd_bind_descriptor_sets(
+                    self.cmd_buf,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    gfx.layout,
+                    1,
+                    &[ds],
+                    &[],
+                );
+                state.tex_ds = ds;
             }
             if let Some(eds1) = &self.eds1 {
                 if state.depth_write != Some(key.depth_write) {
@@ -2444,6 +2674,21 @@ fn save_pipeline_cache_bytes(bytes: &[u8]) {
         let _ = std::fs::rename(&tmp, &path);
     } else {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[inline]
+const fn shader_variant_specs(variant: u8) -> [u32; 3] {
+    match variant {
+        1 => [1, 0, 0], // untextured, Early-Z, no fog/form
+        2 => [1, 1, 1], // untextured, discard + fog/form
+        3 => [2, 0, 0], // cached sampler2D, Early-Z, no fog/form
+        4 => [2, 0, 1], // cached sampler2D, Early-Z, fog/form
+        5 => [2, 1, 0], // cached sampler2D, discard, no fog/form
+        6 => [2, 1, 1], // cached sampler2D, discard + fog/form
+        7 => [3, 0, 1], // software vram/rt_tex, Early-Z, fog/form
+        8 => [3, 1, 1], // software vram/rt_tex, discard + fog/form
+        _ => [0, 1, 1], // generic
     }
 }
 

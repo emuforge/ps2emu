@@ -1143,6 +1143,41 @@ impl Vif {
         matches!(self.unit, VifUnit::Vif1) && (self.stat & stat::FDR) != 0
     }
 
+    /// Whether VIF1 is mid-`DIRECT`/`DIRECTHL` with an empty FIFO and can stream
+    /// contiguous DMA quadwords straight to GIF PATH2 without copying through `self.fifo`.
+    #[inline]
+    #[must_use]
+    pub const fn can_stream_direct(&self) -> bool {
+        matches!(self.unit, VifUnit::Vif1)
+            && matches!(self.phase, CmdPhase::Direct | CmdPhase::DirectHl)
+            && self.fifo_len == 0
+            && self.cur_qw_rem == 0
+            && self.actions_len == 0
+            && self.remaining_units > 0
+            && !self.pending_irq_bit
+            && !self.stop_after_cmd
+            && (self.stat & stat::STALL_MASK) == 0
+            && !self.is_reverse_fdr()
+    }
+
+    /// Whether the current `DIRECT` command is `DIRECTHL` (halts during PATH3 IMAGE mode).
+    #[inline]
+    #[must_use]
+    pub const fn is_direct_hl(&self) -> bool {
+        matches!(self.phase, CmdPhase::DirectHl)
+    }
+
+    /// Advances an active `DIRECT`/`DIRECTHL` transfer after `accepted` quadwords
+    /// were streamed straight into GIF PATH2 from the DMA buffer.
+    #[inline]
+    pub fn advance_direct_stream(&mut self, accepted: u32) {
+        self.remaining_units -= accepted;
+        self.at += Cycle::from(accepted);
+        if self.remaining_units == 0 {
+            self.finish_command();
+        }
+    }
+
     /// Whether VIF1's FIFO has room for another reverse-readback quadword.
     #[must_use]
     pub const fn has_reverse_fifo_space(&self) -> bool {

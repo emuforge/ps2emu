@@ -20,6 +20,7 @@ compile() {
 compile raster vert raster_vert
 compile raster frag raster_frag
 compile vram_blit
+compile tex_decode
 compile deinterlace
 compile fxaa
 
