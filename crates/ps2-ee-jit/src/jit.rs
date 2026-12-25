@@ -6840,6 +6840,12 @@ fn emit_group_address(
             let len = if in_ram { RAM_LEN as i32 } else { SCRATCHPAD_LEN as i32 };
             a.test_ri64(Reg::Rdx, !(len - 1) | g.align as i32);
             a.jcc(Cc::Ne, label);
+            if g.region == bases::ACCELERATED {
+                // PS2 BIOS leaves 0x3000_0000..0x300F_FFFF unmapped (V = 0); reject < 1 MiB.
+                let low_reg = if low == high { Reg::Rdx } else { Reg::Rcx };
+                a.cmp_ri32(low_reg, 0x0010_0000);
+                a.jcc(Cc::B, label);
+            }
         }
         if first_store {
             offset(a, Reg::Rcx, g.store_low);
@@ -6971,15 +6977,16 @@ fn emit_address_stub(a: &mut Asm) {
     a.mov_rr32(Reg::Rax, Reg::Rdx);
     a.jmp(lbl_ram);
 
-    // Uncached Accelerated 0x3000_0000..0x3200_0000
+    // Uncached Accelerated 0x3010_0000..0x3200_0000 (31 MiB; first 1 MiB is unmapped in BIOS)
     a.bind(chk_ucab);
     let chk_io = a.new_label();
     a.mov_rr32(Reg::Rdx, Reg::Rax);
-    a.add_ri32(Reg::Rdx, -(0x3000_0000u32 as i32));
-    a.cmp_ri32(Reg::Rdx, RAM_LEN as i32);
+    a.add_ri32(Reg::Rdx, -(0x3010_0000u32 as i32));
+    a.cmp_ri32(Reg::Rdx, (RAM_LEN - 0x0010_0000) as i32);
     a.jcc(Cc::Ae, chk_io);
     a.test_mi8(Reg::Rbp, OFF_FAST_RAM_FLAGS, FAST_UCAB_RAM);
     a.jcc(Cc::E, lbl_slow);
+    a.add_ri32(Reg::Rdx, 0x0010_0000);
     a.mov_rr32(Reg::Rax, Reg::Rdx);
     a.jmp(lbl_ram);
 

@@ -836,7 +836,7 @@ impl Cop0 {
     /// - bit 0 (`0x01`): `0000_0000h..0200_0000h` -> physical RAM `0..32 MB`
     /// - bit 1 (`0x02`): `2000_0000h..2200_0000h` -> physical RAM `0..32 MB`
     /// - bit 3 (`0x08`): `7000_0000h..7000_4000h` -> 16 KB Scratchpad
-    /// - bit 4 (`0x10`): `3000_0000h..3200_0000h` -> physical RAM `0..32 MB` (UCAB)
+    /// - bit 4 (`0x10`): `3010_0000h..3200_0000h` -> physical RAM `1..32 MB` (UCAB)
     /// - bit 5 (`0x20`): `1000_0000h..1200_2000h` -> physical EE I/O 1:1
     #[must_use]
     pub fn fast_ram_flags(&self) -> u8 {
@@ -846,7 +846,7 @@ impl Cop0 {
             return flags;
         }
         // Check 0000_0000h..0200_0000h, 2000_0000h..2200_0000h, and
-        // 3000_0000h..3200_0000h in 1 MB steps and ensure no smaller
+        // 3010_0000h..3200_0000h in 1 MB steps and ensure no smaller
         // overlapping TLB entry overrides any page inside them.
         let mut kuseg_ok = true;
         let mut uncached_ok = true;
@@ -872,7 +872,7 @@ impl Cop0 {
                 }
             }
         }
-        for mb in 0..32u32 {
+        for mb in 1..32u32 {
             let va_a = 0x3000_0000 + (mb << 20);
             match self.translate_with_writable(va_a, AccessKind::Store) {
                 Ok((Translation::Physical { phys, .. }, true)) if phys == (mb << 20) => {}
@@ -908,7 +908,7 @@ impl Cop0 {
                 if (0x2000_0000..0x2200_0000).contains(&vpn2_base) {
                     uncached_ok = false;
                 }
-                if (0x3000_0000..0x3200_0000).contains(&vpn2_base) {
+                if (0x3010_0000..0x3200_0000).contains(&vpn2_base) {
                     ucab_ok = false;
                 }
                 if (0x1000_0000..0x1201_0000).contains(&vpn2_base) {

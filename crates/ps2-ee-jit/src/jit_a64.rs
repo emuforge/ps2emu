@@ -1422,7 +1422,13 @@ impl EeJit {
             }
             if (diff & (1 << 2)) != 0 {
                 let on = (want & (1 << 2)) != 0;
-                bus.fastmem_set_window_prot(0x3000_0000, RAM_LEN, if on { 2 } else { 0 });
+                // PS2 BIOS leaves 0x3000_0000..0x300F_FFFF unmapped (V = 0).
+                bus.fastmem_set_window_prot(0x3000_0000, 0x0010_0000, 0);
+                bus.fastmem_set_window_prot(
+                    0x3010_0000,
+                    RAM_LEN - 0x0010_0000,
+                    if on { 2 } else { 0 },
+                );
                 ram_enabled |= on;
             }
             if (diff & (1 << 4)) != 0 {
@@ -5473,16 +5479,17 @@ fn emit_cold_addr_dispatch(
     a.mov_reg32(SCR0, SCR2);
     a.b(lbl_ram);
 
-    // 4. Uncached accelerated RAM (`0x3000_0000..0x3200_0000`).
+    // 4. Uncached accelerated RAM (`0x3010_0000..0x3200_0000`, 31 MiB).
     a.bind(lbl_check_ucab);
-    a.mov_imm32(SCR1, 0x3000_0000);
+    a.mov_imm32(SCR1, 0x3010_0000);
     a.sub_reg32(SCR2, SCR0, SCR1);
-    a.mov_imm32(SCR3, RAM_LEN as u32);
+    a.mov_imm32(SCR3, (RAM_LEN - 0x0010_0000) as u32);
     a.cmp_reg32(SCR2, SCR3);
     a.b_cond(Cond::Cs, lbl_check_spr);
     a.ldrb_imm(SCR1, REG_CTX, OFF_FAST_RAM_FLAGS);
     a.tbz(SCR1, 4, lbl_slow);
-    a.mov_reg32(SCR0, SCR2);
+    a.mov_imm32(SCR1, 0x0010_0000);
+    a.add_reg32(SCR0, SCR2, SCR1);
     a.b(lbl_ram);
 
     // 5. Scratchpad (`0x7000_0000..0x7000_4000`).
@@ -5939,6 +5946,12 @@ fn emit_group_address(
                 a.tst_reg32(SCR2, SCR3);
             }
             a.b_cond(Cond::Ne, label);
+            if g.region == bases::ACCELERATED {
+                let low_reg = if low == high { SCR2 } else { SCR3 };
+                a.mov_imm32(SCR4, 0x0010_0000);
+                a.cmp_reg32(low_reg, SCR4);
+                a.b_cond(Cond::Cc, label);
+            }
         }
         if first_store {
             emit_off(a, SCR1, g.store_low);

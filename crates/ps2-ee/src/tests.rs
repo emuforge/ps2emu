@@ -1538,3 +1538,51 @@ fn run_slice_does_not_stop_at_ffffffff() {
     run.run_slice(40, u32::MAX, u32::MAX, &mut bus, |_, _| 40);
     assert_eq!(run, stepped);
 }
+
+#[test]
+fn fast_ram_flags_sets_ucab_when_first_mb_is_unmapped() {
+    use crate::cop0::{AccessKind, Cop0};
+
+    let mut cop0 = Cop0::new();
+    cop0.status = 0; // ERL = 0, TLB active
+
+    // Install PS2 BIOS UCAB layout:
+    // - 0x3000_0000..0x300F_FFFF (1 MiB) invalid (V = 0), 0x3010_0000..0x301F_FFFF valid (V = 1, D = 1)
+    // - 0x3020_0000..0x31FF_FFFF (30 MiB) valid 1:1 mapped to physical 0x0020_0000..0x01FF_FFFF.
+    let write_pair =
+        |cop0: &mut Cop0, idx: u32, va: u32, pfn0: u32, v0: bool, pfn1: u32, mask: u32| {
+            cop0.index = idx;
+            cop0.page_mask = mask << 13;
+            cop0.entry_hi = va & !0x1FFF;
+            cop0.entry_lo0 = (pfn0 << 6) | (u32::from(v0) << 1) | (1 << 2) | 1; // D=1, G=1
+            cop0.entry_lo1 = (pfn1 << 6) | (1 << 1) | (1 << 2) | 1; // V=1, D=1, G=1
+            cop0.tlbwi();
+        };
+    // 1 MiB page pairs (mask = 0x0FF, 2 MiB aligned): 0x3000_0000..0x307F_FFFF.
+    write_pair(&mut cop0, 0, 0x3000_0000, 0x0000, false, 0x0100, 0x00FF);
+    write_pair(&mut cop0, 1, 0x3020_0000, 0x0200, true, 0x0300, 0x00FF);
+    write_pair(&mut cop0, 2, 0x3040_0000, 0x0400, true, 0x0500, 0x00FF);
+    write_pair(&mut cop0, 3, 0x3060_0000, 0x0600, true, 0x0700, 0x00FF);
+    // 4 MiB page pairs (mask = 0x3FF, 8 MiB aligned): 0x3080_0000..0x31FF_FFFF.
+    write_pair(&mut cop0, 4, 0x3080_0000, 0x0800, true, 0x0C00, 0x03FF);
+    write_pair(&mut cop0, 5, 0x3100_0000, 0x1000, true, 0x1400, 0x03FF);
+    write_pair(&mut cop0, 6, 0x3180_0000, 0x1800, true, 0x1C00, 0x03FF);
+
+    assert_ne!(
+        cop0.fast_ram_flags() & 0x10,
+        0,
+        "FAST_UCAB_RAM must be set when 0x3010_0000..0x3200_0000 is mapped 1:1 even with 0x3000_0000 unmapped"
+    );
+    assert!(
+        cop0.translate_with_writable(0x3000_0000, AccessKind::Load).is_err(),
+        "0x3000_0000 must still fault in TLB"
+    );
+
+    // A sub-1 MiB override inside 0x3000_0000..0x300F_FFFF must NOT clear FAST_UCAB_RAM.
+    write_pair(&mut cop0, 7, 0x3000_4000, 0x0010, true, 0x0011, 0);
+    assert_ne!(cop0.fast_ram_flags() & 0x10, 0);
+
+    // A sub-1 MiB override inside 0x3010_0000..0x3200_0000 MUST clear FAST_UCAB_RAM.
+    write_pair(&mut cop0, 8, 0x3010_4000, 0x0020, true, 0x0021, 0);
+    assert_eq!(cop0.fast_ram_flags() & 0x10, 0);
+}

@@ -18,7 +18,7 @@ pub(crate) struct Region {
 pub(crate) const RAM: Region = Region { start: 0, flag: 0 };
 pub(crate) const KSEG0: Region = Region { start: 0x8000_0000, flag: 0 };
 const UNCACHED: Region = Region { start: 0x2000_0000, flag: 0x02 };
-const ACCELERATED: Region = Region { start: 0x3000_0000, flag: 0x10 };
+pub(crate) const ACCELERATED: Region = Region { start: 0x3000_0000, flag: 0x10 };
 pub(crate) const SCRATCHPAD: Region = Region { start: 0x7000_0000, flag: 0x08 };
 
 impl Region {
@@ -27,7 +27,7 @@ impl Region {
         Some(match address >> 24 {
             0x00 | 0x01 => RAM,
             0x20 | 0x21 => UNCACHED,
-            0x30 | 0x31 => ACCELERATED,
+            0x30 | 0x31 if address >= 0x3010_0000 => ACCELERATED,
             0x70 => SCRATCHPAD,
             0x80 | 0x81 if pc >= KSEG0.start => KSEG0,
             _ => return None,
