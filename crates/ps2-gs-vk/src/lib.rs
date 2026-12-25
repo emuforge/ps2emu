@@ -1301,10 +1301,11 @@ impl GsBackend for VulkanGsBackend {
 
     fn on_draw(&mut self, prim: &GsDrawPrim, _vram: &[u8], clut: &ClutCache) -> bool {
         // Snapshot any newly uploaded CPU VRAM pages into `frame_cmds` before
-        // queuing draws that may sample them (closing any open prior draw batch
-        // so strict chronological ordering is preserved inside one command buffer).
+        // queuing draws that may sample them. `on_vram_write` already closed
+        // open draw runs if any dirty page overlapped queued sampled textures
+        // or render targets, so non-overlapping uploads can hoist safely ahead
+        // of the open `DrawRuns` without splitting the Vulkan render pass.
         if self.has_dirty_vram_pages {
-            self.close_open_draw_runs();
             self.commit_dirty_vram_copies();
         }
         let fb_psm = prim.ctx.frame_psm();
@@ -3982,5 +3983,53 @@ mod tests {
             }
         }
         assert!(largest_difference(&mut software, &mut vulkan) <= 1);
+    }
+
+    #[test]
+    fn non_overlapping_vram_write_keeps_open_draw_runs_coalesced() {
+        let Some((mut software, mut vulkan)) = software_and_vulkan() else {
+            return;
+        };
+        for gs in [&mut software, &mut vulkan] {
+            gs.write_reg(reg::FRAME_1, 10 << 16, 0);
+            gs.write_reg(reg::ZBUF_1, 150 | (2 << 24), 0);
+            gs.write_reg(reg::SCISSOR_1, (63 << 16) | (63 << 48), 0);
+            gs.write_reg(reg::XYOFFSET_1, 0, 0);
+            gs.write_reg(reg::TEST_1, 0, 0);
+            // First sprite into framebuffer page 0.
+            gs.write_reg(reg::RGBAQ, 0x8020_40C0, 0);
+            draw_flat_sprites(gs, Psm::Ct32, Psm::Z24, &[([0, 0, 32, 32], 0, 1)]);
+            // Non-overlapping CPU VRAM write to high page 400 (block 400 * 32 = 12800,
+            // outside FB/ZBUF and unused as texture).
+            gs.write_reg(reg::BITBLTBUF, ((400u64 * 32) << 32) | (1u64 << 48), 0);
+            gs.write_reg(reg::TRXPOS, 0, 0);
+            gs.write_reg(reg::TRXREG, 16 | (16u64 << 32), 0);
+            gs.write_reg(reg::TRXDIR, 0, 0);
+            for _ in 0..64 {
+                gs.write_reg(reg::HWREG, 0x80FF_8040_80FF_8040, 0);
+            }
+            // Second sprite into framebuffer page 0 must coalesce into the same open DrawRuns.
+            gs.write_reg(reg::RGBAQ, 0x80C0_8020, 0);
+            draw_flat_sprites(gs, Psm::Ct32, Psm::Z24, &[([16, 16, 48, 48], 0, 1)]);
+        }
+        let vk = vulkan
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("vulkan backend active");
+        let split_draw_runs =
+            vk.batch.frame_cmds.iter().filter(|c| matches!(c, FrameCmd::DrawRuns { .. })).count();
+        let hoisted_vram_copies =
+            vk.batch.frame_cmds.iter().filter(|c| matches!(c, FrameCmd::VramCopy { .. })).count();
+        assert_eq!(
+            split_draw_runs, 0,
+            "non-overlapping VRAM write must keep open draw runs unsplit in a single batch"
+        );
+        assert!(
+            hoisted_vram_copies >= 1,
+            "non-overlapping VRAM write must hoist VramCopy ahead of the open draw runs"
+        );
+        assert_eq!(vk.cmd_run_cursor, 0);
+        assert!(!vk.batch.runs.is_empty());
+        assert_eq!(largest_difference(&mut software, &mut vulkan), 0);
     }
 }

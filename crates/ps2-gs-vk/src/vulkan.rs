@@ -708,6 +708,24 @@ impl VkContext {
         }
     }
 
+    fn find_memory_type_exact(
+        &self,
+        type_bits: u32,
+        flags: vk::MemoryPropertyFlags,
+        min_heap_bytes: u64,
+    ) -> Option<u32> {
+        let count = self.mem_props.memory_type_count as usize;
+        for (i, ty) in self.mem_props.memory_types.iter().enumerate().take(count) {
+            if (type_bits & (1u32 << i)) != 0 && ty.property_flags.contains(flags) {
+                let heap_size = self.mem_props.memory_heaps[ty.heap_index as usize].size;
+                if heap_size >= min_heap_bytes {
+                    return Some(i as u32);
+                }
+            }
+        }
+        None
+    }
+
     fn find_memory_type(
         &self,
         type_bits: u32,
@@ -749,31 +767,64 @@ impl VkContext {
             .map_err(|e| format!("vkCreateBuffer failed: {e}"))?;
         // SAFETY: `handle` is a valid buffer on `self.device`.
         let reqs = unsafe { self.device.get_buffer_memory_requirements(handle) };
-        let (required, preferred, min_pref_heap, map_host) = match mem {
+        let (mem_idx, map_host) = match mem {
             BufferMem::DeviceLocal => (
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                vk::MemoryPropertyFlags::empty(),
-                0u64,
+                self.find_memory_type(
+                    reqs.memory_type_bits,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    vk::MemoryPropertyFlags::empty(),
+                    0,
+                )?,
                 false,
             ),
-            // Prefer ReBAR (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`) when the
-            // GPU exposes a large (>= 512 MiB) host-visible VRAM heap so uploads bypass
-            // PCIe reads, while avoiding small 256 MiB non-ReBAR BAR apertures.
-            BufferMem::HostUpload => (
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                512 * 1024 * 1024,
-                true,
-            ),
+            // On unified-memory / integrated GPUs, prefer `DEVICE_LOCAL | HOST_CACHED`
+            // so uploads stay both GPU-local and CPU-cached for zero-copy `lend()`.
+            // Otherwise prefer large (>= 512 MiB) ReBAR VRAM, then cached host RAM.
+            BufferMem::HostUpload => {
+                let req =
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+                let idx = self
+                    .find_memory_type_exact(
+                        reqs.memory_type_bits,
+                        req | vk::MemoryPropertyFlags::DEVICE_LOCAL
+                            | vk::MemoryPropertyFlags::HOST_CACHED,
+                        0,
+                    )
+                    .or_else(|| {
+                        self.find_memory_type_exact(
+                            reqs.memory_type_bits,
+                            req | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                            512 * 1024 * 1024,
+                        )
+                    })
+                    .or_else(|| {
+                        self.find_memory_type_exact(
+                            reqs.memory_type_bits,
+                            req | vk::MemoryPropertyFlags::HOST_CACHED,
+                            0,
+                        )
+                    })
+                    .map(Ok)
+                    .unwrap_or_else(|| {
+                        self.find_memory_type(
+                            reqs.memory_type_bits,
+                            req,
+                            vk::MemoryPropertyFlags::empty(),
+                            0,
+                        )
+                    })?;
+                (idx, true)
+            }
             BufferMem::HostReadback => (
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                vk::MemoryPropertyFlags::HOST_CACHED,
-                0u64,
+                self.find_memory_type(
+                    reqs.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    vk::MemoryPropertyFlags::HOST_CACHED,
+                    0,
+                )?,
                 true,
             ),
         };
-        let mem_idx =
-            self.find_memory_type(reqs.memory_type_bits, required, preferred, min_pref_heap)?;
         let alloc =
             vk::MemoryAllocateInfo::default().allocation_size(reqs.size).memory_type_index(mem_idx);
         // SAFETY: `mem_idx` came from `self.mem_props` matching `reqs`.
