@@ -104,6 +104,7 @@ struct VuJitContext {
     fdiv_ready_at: u64,
     efu_ready_at: u64,
     saved_r8: u64,
+    saved_vi_regs: [u64; 3],
     clip_p_at: [u64; 4],
     clip_p_bits: [u32; 4],
     mac_p_at: [u64; 4],
@@ -182,6 +183,7 @@ const OFF_LIMIT: i32 = offset_of!(VuJitContext, limit) as i32;
 const OFF_FDIV_READY_AT: i32 = offset_of!(VuJitContext, fdiv_ready_at) as i32;
 const OFF_EFU_READY_AT: i32 = offset_of!(VuJitContext, efu_ready_at) as i32;
 const OFF_SAVED_R8: i32 = offset_of!(VuJitContext, saved_r8) as i32;
+const OFF_SAVED_VI_REGS: i32 = offset_of!(VuJitContext, saved_vi_regs) as i32;
 const OFF_CLIP_P_AT: i32 = offset_of!(VuJitContext, clip_p_at) as i32;
 const OFF_CLIP_P_BITS: i32 = offset_of!(VuJitContext, clip_p_bits) as i32;
 const OFF_MAC_P_AT: i32 = offset_of!(VuJitContext, mac_p_at) as i32;
@@ -329,6 +331,10 @@ struct CachedProgram {
     code_snapshot: Vec<u8>,
     dispatch: Vec<*const u8>,
     block_cycles: Vec<u8>,
+    /// Conservative bitmask of VF registers read in the first `FMAC_LATENCY - 1`
+    /// cycles from each slot (matching `waits_for(..., after_branch = false)`),
+    /// or `u32::MAX` for uncompiled slots or cycle-0 indirect branches.
+    entry_reads: Vec<u32>,
     /// VU0's blocks that end the program and have their first `M` bit in the pair with the `E`
     /// bit, by address ([`VuJit::run_to_end_with_release`]).
     release_at_end: std::collections::HashMap<u16, ReleaseAtEnd>,
@@ -1066,6 +1072,58 @@ enum StopMode {
     VifReady { wait_path1: bool },
 }
 
+/// Union of VF register indices read in the first `FMAC_LATENCY - 1` cycles starting at `tpc`
+/// (matching `waits_for(..., after_branch = false)`). Returns `u32::MAX` if a cycle-0 indirect
+/// branch (`JR`/`JALR`) can reach an unknown target at cycle 2.
+fn entry_reads_mask(code: &[u8], tpc: u16) -> u32 {
+    let mask = (code.len() - 1) as u16;
+    let mut reads = 0u32;
+    let mut add_pair = |pc: u16| -> LowerOp {
+        let off = usize::from(pc & mask);
+        let lw = u32::from_le_bytes([code[off], code[off + 1], code[off + 2], code[off + 3]]);
+        let uw = u32::from_le_bytes([code[off + 4], code[off + 5], code[off + 6], code[off + 7]]);
+        let (ctrl, upper) = decode_upper(uw);
+        let lower = if ctrl.i { LowerOp::Nop } else { decode_lower(lw) };
+        for_each_fmac_read(upper.unwrap_or(UpperOp::Nop), lower, |reg, m| {
+            if m != 0 {
+                reads |= 1u32 << (reg & 0x1F);
+            }
+        });
+        lower
+    };
+    let lower0 = add_pair(tpc);
+    for i in 1..(FMAC_LATENCY as u16 - 1) {
+        let _ = add_pair(tpc.wrapping_add(i * 8));
+    }
+    if is_lower_branch(lower0) {
+        match static_branch_target(lower0, tpc, mask) {
+            Some(target) => {
+                let _ = add_pair(target);
+            }
+            None => return u32::MAX,
+        }
+    }
+    reads
+}
+
+/// Cycles that the pairs at `tpc` have to wait for what `vu` wrote before, using a precomputed
+/// `reads_mask` from [`entry_reads_mask`] to skip decoding when no active hazard register overlaps.
+#[inline]
+fn entry_stall_with_mask(vu: &Vu, tpc: u16, reads_mask: u32) -> (bool, u64) {
+    let mut any_haz = false;
+    let mut haz_mask = 0u32;
+    for h in &vu.fmac.hazards {
+        if h.cycles_left != 0 {
+            any_haz = true;
+            haz_mask |= 1u32 << (h.reg & 0x1F);
+        }
+    }
+    if !any_haz || (haz_mask & reads_mask) == 0 {
+        return (any_haz, 0);
+    }
+    (true, entry_stall(vu, tpc))
+}
+
 /// Cycles that the pairs at `tpc` have to wait for what `vu` wrote before.
 fn entry_stall(vu: &Vu, tpc: u16) -> u64 {
     let hazards = &vu.fmac.hazards;
@@ -1173,6 +1231,7 @@ impl VuJit {
             fdiv_ready_at: u64::MAX,
             efu_ready_at: u64::MAX,
             saved_r8: 0,
+            saved_vi_regs: [0; 3],
             clip_p_at: [u64::MAX; 4],
             clip_p_bits: [0; 4],
             mac_p_at: [u64::MAX; 4],
@@ -1288,6 +1347,7 @@ impl VuJit {
             }
             prog.dispatch[slot] = self.exit_uncompiled_trampoline;
             prog.block_cycles[slot] = 0;
+            prog.entry_reads[slot] = u32::MAX;
             prog.release_at_end.remove(&(key as u16));
             for link in &prog.incoming_links[slot] {
                 // SAFETY: compiled code does not run while blocks are compiled, and `site` is a
@@ -1336,6 +1396,7 @@ impl VuJit {
             code_snapshot: code.to_vec(),
             dispatch: vec![self.exit_uncompiled_trampoline; self.slots],
             block_cycles: vec![0u8; self.slots],
+            entry_reads: vec![u32::MAX; self.slots],
             release_at_end: std::collections::HashMap::new(),
             short_dispatch: vec![self.exit_near_limit_trampoline; self.slots],
             incoming_links: vec![Vec::new(); self.slots],
@@ -1368,9 +1429,31 @@ impl VuJit {
     pub fn catch_up(&mut self, vu: &mut Vu, to: Cycle) {
         if self.unit == Unit::Vu1 {
             self.catch_up_inner::<true, _>(vu, to, None::<fn(&[u8]) -> usize>, StopMode::None);
-        } else {
-            self.catch_up_inner::<false, _>(vu, to, None::<fn(&[u8]) -> usize>, StopMode::None);
+            return;
         }
+        if to <= vu.at {
+            return;
+        }
+        if vu.is_completely_idle() {
+            vu.at = to;
+            return;
+        }
+        if self.run_vu0_fast(vu, to, false) && !vu.fdiv.busy {
+            if vu.at < to {
+                let taken = vu.fmac.advance_by(
+                    to - vu.at,
+                    &mut vu.mac_flags,
+                    &mut vu.clip_flags,
+                    &mut vu.status_flags,
+                );
+                vu.at += taken;
+            }
+            if !vu.fmac.is_active() {
+                vu.at = to;
+            }
+            return;
+        }
+        self.catch_up_inner::<false, _>(vu, to, None::<fn(&[u8]) -> usize>, StopMode::None);
     }
 
     /// Advances VU0 up to `to`, stopping immediately at the exact cycle VU0
@@ -1378,17 +1461,18 @@ impl VuJit {
     /// so stalled EE COP2 interlocks (`QMFC2.I`, `CFC2.I`, `VWAITQ`) resume
     /// without single-stepping 1 cycle at a time.
     pub fn catch_up_until_cop2_ready(&mut self, vu: &mut Vu, to: Cycle) {
-        self.catch_up_inner::<false, _>(
-            vu,
-            to,
-            None::<fn(&[u8]) -> usize>,
-            StopMode::Cop2Ready { wait_fdiv: true },
-        );
+        self.catch_up_until_cop2_ready_ex(vu, to, true);
     }
 
     /// Advances VU0 up to `to`, stopping immediately at the exact cycle VU0
     /// finishes running micro-mode (and optionally FDIV if `wait_fdiv` is true).
     pub fn catch_up_until_cop2_ready_ex(&mut self, vu: &mut Vu, to: Cycle, wait_fdiv: bool) {
+        if to <= vu.at || (!vu.running && (!wait_fdiv || !vu.fdiv.busy)) {
+            return;
+        }
+        if self.run_vu0_fast(vu, to, wait_fdiv) {
+            return;
+        }
         self.catch_up_inner::<false, _>(
             vu,
             to,
@@ -1407,19 +1491,271 @@ impl VuJit {
             return None;
         }
         let tpc = vu.tpc & self.code_mask;
-        let block = *self.programs.get(self.active_prog)?.release_at_end.get(&tpc)?;
+        let slot = usize::from(tpc >> 3);
+        let prog = self.programs.get(self.active_prog)?;
+        let block = *prog.release_at_end.get(&tpc)?;
         let end = vu.at + u64::from(block.cycles);
         if !vu.running
             || vu.interlock_released
             || end > limit
             || block.delay_uses >> (vf & 0x1F) & 1 != 0
-            || entry_stall(vu, tpc) != 0
         {
             return None;
+        }
+        let (any_haz, stall) = entry_stall_with_mask(vu, tpc, prog.entry_reads[slot]);
+        if stall != 0 {
+            return None;
+        }
+        let any_flags = (vu.fmac.flags[0].cycles_left
+            | vu.fmac.flags[1].cycles_left
+            | vu.fmac.flags[2].cycles_left
+            | vu.fmac.flags[3].cycles_left)
+            != 0;
+        if !any_flags
+            && vu.code.len() == self.unit.mem_len()
+            && vu.data.len() == self.unit.mem_len()
+        {
+            let ptr = prog.dispatch[slot];
+            if ptr != self.exit_uncompiled_trampoline && ptr != self.exit_interp_trampoline {
+                self.run_vu0_single_block_fast(vu, ptr, tpc, vu.at, 0, end, any_haz);
+                debug_assert!(!vu.running && vu.at == end);
+                return Some(end - 1);
+            }
         }
         self.catch_up_until_cop2_ready_ex(vu, end, false);
         debug_assert!(!vu.running && vu.at == end);
         Some(end - 1)
+    }
+
+    /// Zero-marshalling fast path for compiled VU0 microprograms (single-block
+    /// or directly-chained multi-block) when `!fdiv.busy`, `!e_delay`, and
+    /// `!branch_pending` (handling pending FMAC write hazards and delayed MAC
+    /// flags without clips). Returns `true` when VU0 stopped with `!vu.running`
+    /// and satisfied `wait_fdiv`.
+    #[inline]
+    fn run_vu0_fast(&mut self, vu: &mut Vu, to: Cycle, wait_fdiv: bool) -> bool {
+        if to <= vu.at
+            || !vu.running
+            || vu.e_delay
+            || vu.branch_pending
+            || vu.fdiv.busy
+            || self.cached_code_gen != vu.code_gen.0
+            || self.programs.is_empty()
+            || vu.code.len() != self.unit.mem_len()
+            || vu.data.len() != self.unit.mem_len()
+        {
+            return false;
+        }
+        let any_clip = vu.fmac.flags[0].update_clip
+            | vu.fmac.flags[1].update_clip
+            | vu.fmac.flags[2].update_clip
+            | vu.fmac.flags[3].update_clip;
+        if any_clip {
+            return false;
+        }
+        let tpc = vu.tpc & self.code_mask;
+        let slot = usize::from(tpc >> 3);
+        let prog = &self.programs[self.active_prog];
+        let ptr = prog.dispatch[slot];
+        if ptr == self.exit_uncompiled_trampoline || ptr == self.exit_interp_trampoline {
+            return false;
+        }
+        let (any_haz, stall) = entry_stall_with_mask(vu, tpc, prog.entry_reads[slot]);
+        let start_at = vu.at;
+        if start_at.saturating_add(stall).saturating_add(u64::from(prog.block_cycles[slot])) > to {
+            return false;
+        }
+        let any_flags = (vu.fmac.flags[0].cycles_left
+            | vu.fmac.flags[1].cycles_left
+            | vu.fmac.flags[2].cycles_left
+            | vu.fmac.flags[3].cycles_left)
+            != 0;
+        if any_flags {
+            let mut pending = [(0u8, 0u16); 4];
+            let mut n = 0usize;
+            for f in &mut vu.fmac.flags {
+                if f.cycles_left > 0 {
+                    if f.update_mac {
+                        pending[n] = (f.cycles_left, f.mac);
+                        n += 1;
+                    }
+                    *f = ps2_vu::pipeline::FlagWrite::default();
+                }
+            }
+            if n > 0 {
+                for i in 1..n {
+                    let cur = pending[i];
+                    let mut j = i;
+                    while j > 0 && pending[j - 1].0 < cur.0 {
+                        pending[j] = pending[j - 1];
+                        j -= 1;
+                    }
+                    pending[j] = cur;
+                }
+                self.ctx.mac_p_at = [u64::MAX; 4];
+                self.ctx.mac_p_val = [0; 4];
+                for (i, &(rem, val)) in pending.iter().take(n).enumerate() {
+                    self.ctx.mac_p_at[i] = start_at.saturating_add(u64::from(rem));
+                    self.ctx.mac_p_val[i] = u32::from(val);
+                }
+            }
+        }
+        self.run_vu0_single_block_fast(vu, ptr, tpc, start_at, stall, to, any_haz);
+        !vu.running && (!wait_fdiv || !vu.fdiv.busy)
+    }
+
+    /// Zero-marshalling fast entry for clean compiled VU0 microprograms
+    /// (`!fdiv.busy`, no pending clip flags, `!e_delay`, `!branch_pending`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn run_vu0_single_block_fast(
+        &mut self,
+        vu: &mut Vu,
+        ptr: *const u8,
+        tpc: u16,
+        start_at: Cycle,
+        stall: Cycle,
+        end: Cycle,
+        any_haz: bool,
+    ) {
+        vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
+        vu.vi[0] = 0;
+        {
+            let ctx = &mut *self.ctx;
+            ctx.vf_ptr = vu.vf.as_mut_ptr();
+            ctx.vi_ptr = vu.vi.as_mut_ptr();
+            ctx.data_ptr = vu.data.as_mut_ptr();
+            ctx.acc_ptr = &raw mut vu.acc;
+            ctx.cycles = start_at + stall;
+            ctx.limit = end;
+            ctx.fdiv_ready_at = u64::MAX;
+            ctx.q_and_flags[0] = vu.q;
+            ctx.pending_q_and_flags[0] = vu.fdiv.pending_q;
+            let flags = u32::from(vu.status_flags) & FDIV_FLAGS;
+            ctx.q_and_flags[1] = flags;
+            ctx.pending_q_and_flags[1] = flags;
+            ctx.i_reg = vu.i;
+            ctx.clip_flags = vu.clip_flags & 0x00FF_FFFF;
+            ctx.mac_flags = u32::from(vu.mac_flags);
+            ctx.status_flags = u32::from(vu.status_flags);
+            ctx.tpc = u32::from(tpc);
+            ctx.br_target = 0;
+            ctx.exit_reason = EXIT_LIMIT;
+            ctx.vif_itop = vu.signals.vif_itop;
+            ctx.branch_pending = 0;
+            ctx.interlock_released = u8::from(vu.interlock_released);
+        }
+        self.stats.entries += 1;
+        let ctx_ptr: *mut VuJitContext = &mut *self.ctx;
+        // SAFETY: `enter_fn` and `ptr` are valid compiled x86_64/SSE2 code for this
+        // program and all pointers in `ctx_ptr` remain uniquely borrowed until return.
+        unsafe {
+            (self.enter_fn)(ctx_ptr, ptr);
+        }
+        let end_at = self.ctx.cycles;
+        vu.at = end_at;
+        vu.tpc = (self.ctx.tpc as u16) & self.code_mask;
+        vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
+        vu.vi[0] = 0;
+        vu.q = self.ctx.q_and_flags[0];
+        vu.i = self.ctx.i_reg;
+        vu.clip_flags = self.ctx.clip_flags & 0x00FF_FFFF;
+        vu.mac_flags = self.ctx.mac_flags as u16;
+        vu.interlock_released = self.ctx.interlock_released != 0;
+        if self.ctx.branch_pending != 0 {
+            vu.branch_pending = true;
+            vu.branch_target = (self.ctx.br_target as u16) & self.code_mask;
+        }
+        if self.ctx.fdiv_ready_at != u64::MAX {
+            if self.ctx.fdiv_ready_at <= end_at {
+                vu.q = self.ctx.pending_q_and_flags[0];
+                self.ctx.q_and_flags[1] = self.ctx.pending_q_and_flags[1];
+                vu.fdiv.busy = false;
+                vu.fdiv.cycles_left = 0;
+            } else {
+                vu.fdiv.busy = true;
+                vu.fdiv.pending_q = self.ctx.pending_q_and_flags[0];
+                vu.fdiv.pending_invalid =
+                    self.ctx.pending_q_and_flags[1] & FDIV_CURRENT & FDIV_INVALID != 0;
+                vu.fdiv.pending_div_zero =
+                    self.ctx.pending_q_and_flags[1] & FDIV_CURRENT & FDIV_BY_ZERO != 0;
+                vu.fdiv.cycles_left = (self.ctx.fdiv_ready_at - end_at).min(255) as u8;
+            }
+        }
+        vu.status_flags = (self.ctx.status_flags as u16 & !FDIV_FLAGS as u16)
+            | (self.ctx.q_and_flags[1] as u16 & FDIV_FLAGS as u16);
+        if any_haz {
+            let delta = end_at.saturating_sub(start_at);
+            if delta >= 4 {
+                vu.fmac.hazards = [FmacWrite::default(); 6];
+            } else if delta > 0 {
+                let d = delta as u8;
+                for h in &mut vu.fmac.hazards {
+                    if h.cycles_left <= d {
+                        *h = FmacWrite::default();
+                    } else {
+                        h.cycles_left -= d;
+                    }
+                }
+            }
+        }
+        self.take_exit_writes(vu, end_at);
+        if self.ctx.mac_p_at[0] != u64::MAX {
+            let mut next_slot = 0usize;
+            for k in (0..4).rev() {
+                let at = self.ctx.mac_p_at[k];
+                if at == u64::MAX {
+                    continue;
+                }
+                let val = self.ctx.mac_p_val[k] as u16;
+                if at <= end_at {
+                    vu.mac_flags = val;
+                    update_status_from_mac(&mut vu.status_flags, val);
+                } else if next_slot < 4 {
+                    let s = &mut vu.fmac.flags[next_slot];
+                    s.cycles_left = (at - end_at).min(4) as u8;
+                    s.update_mac = true;
+                    s.mac = val;
+                    s.update_clip = false;
+                    s.clip_bits = 0;
+                    next_slot += 1;
+                }
+            }
+            self.ctx.mac_p_at = [u64::MAX; 4];
+            self.ctx.mac_p_val = [0; 4];
+        }
+        if self.ctx.clip_p_at[0] != u64::MAX {
+            for k in (0..4).rev() {
+                let at = self.ctx.clip_p_at[k];
+                if at == u64::MAX {
+                    continue;
+                }
+                let bits = (self.ctx.clip_p_bits[k] & 0x3F) as u8;
+                if at <= end_at {
+                    vu.clip_flags = ((vu.clip_flags << 6) | u32::from(bits)) & 0x00FF_FFFF;
+                } else {
+                    let rem = (at - end_at).min(4) as u8;
+                    let idx = vu
+                        .fmac
+                        .flags
+                        .iter()
+                        .position(|e| e.cycles_left == rem && !e.update_clip)
+                        .or_else(|| vu.fmac.flags.iter().position(|e| e.cycles_left == 0));
+                    if let Some(idx) = idx {
+                        let s = &mut vu.fmac.flags[idx];
+                        s.cycles_left = rem;
+                        s.update_clip = true;
+                        s.clip_bits = bits;
+                    }
+                }
+            }
+            self.ctx.clip_p_at = [u64::MAX; 4];
+            self.ctx.clip_p_bits = [0; 4];
+        }
+        if self.ctx.exit_reason == EXIT_EBIT_DONE {
+            vu.running = false;
+            vu.e_delay = false;
+        }
     }
 
     /// Advances VU1 to `to`, streaming `XGKICK` PATH1 quadwords in contiguous
@@ -1752,7 +2088,11 @@ impl VuJit {
                 self.stats.interp_cycles += 1;
                 continue;
             }
-            let stall = entry_stall(vu, tpc as u16);
+            let (_, stall) = entry_stall_with_mask(
+                vu,
+                tpc as u16,
+                self.programs[self.active_prog].entry_reads[slot],
+            );
             if vu.at + stall >= to {
                 vu.step_one_cycle();
                 if IS_VU1
@@ -1976,10 +2316,14 @@ impl VuJit {
                         }
                     }
                     self.take_exit_writes(vu, end_at);
-                    let stall = entry_stall(vu, self.ctx.tpc as u16 & self.code_mask);
+                    let next_tpc = (self.ctx.tpc as u16) & self.code_mask;
+                    let next_slot = usize::from(next_tpc >> 3);
+                    let (_, stall) = entry_stall_with_mask(
+                        vu,
+                        next_tpc,
+                        self.programs[self.active_prog].entry_reads[next_slot],
+                    );
                     if !vu.xgkick.stall_after_second && end_at + stall < to {
-                        let next_tpc = (self.ctx.tpc as u16) & self.code_mask;
-                        let next_slot = usize::from(next_tpc >> 3);
                         let mut next_ptr = self.programs[self.active_prog].dispatch[next_slot];
                         if next_ptr == self.exit_uncompiled_trampoline {
                             next_ptr = self.compile_block(&vu.code, next_tpc);
@@ -2428,12 +2772,12 @@ impl VuJit {
         }
 
         self.asm.clear();
-        let mut slow_exits: Vec<(Label, u16, i32)> = Vec::new();
+        let mut slow_exits: Vec<(Label, u16, i32, u32, u16, VfSnap)> = Vec::new();
         let mut colds: Vec<ColdFloat> = Vec::new();
-        let mut stall_limit_exits: Vec<(Label, u16, usize, Option<u16>)> = Vec::new();
-        // `(label, pc_at, delay_fallthrough, commit_fdiv)`
-        let mut fdiv_near_limit_exits: Vec<(Label, u16, usize, Option<u16>, bool)> = Vec::new();
-        let mut mid_limit_exits: Vec<(Label, u16, usize, Option<u16>)> = Vec::new();
+        let mut stall_limit_exits: Vec<LimitExitEntry> = Vec::new();
+        // `(label, pc_at, slot, delay_fallthrough, commit_fdiv, dirty_vf, dirty_vi, vf_snap)`
+        let mut fdiv_near_limit_exits: Vec<FdivNearLimitExitEntry> = Vec::new();
+        let mut mid_limit_exits: Vec<LimitExitEntry> = Vec::new();
         let mut pending_links: Vec<VuPendingLink> = Vec::new();
 
         // From here on `pairs` has a slot for each cycle: a stall is an empty pair at the
@@ -2545,13 +2889,15 @@ impl VuJit {
             place_mac_flags(&pairs[..effective_count], ebit_at, &mut mac_modes);
         }
 
-        let pinned = select_pinned_fmac_vfs(&pairs[..count], is_self_loop);
-        let mut vfc = VuVfCache::new(&pinned);
+        let alloc = select_block_alloc(&pairs[..effective_count], is_self_loop, step_checked);
+        let mut vfc = VuVfCache::new(&alloc);
+        let mut dirty_vf: u32 = if is_self_loop { alloc.vf_written_mask } else { 0 };
+        let mut dirty_vi: u16 = if is_self_loop { alloc.vi_written_mask } else { 0 };
         let lbl_near_limit = self.asm.new_label();
         if !step_checked {
             // Guard against overshooting `limit` (`R14`): if fewer than
             // `effective_count` cycles remain (`R13 + effective_count > R14`),
-            // exit with `EXIT_NEAR_LIMIT` before loading pinned VFs so `vu.at`
+            // exit with `EXIT_NEAR_LIMIT` before loading pinned regs so `vu.at`
             // never exceeds the caller's `to` boundary.
             self.asm.lea_mem(Reg::Rax, Reg::R13, effective_count as i32);
             self.asm.cmp_rr64(Reg::Rax, Reg::R14);
@@ -2562,8 +2908,15 @@ impl VuJit {
             self.asm.mov_rr64(Reg::R8, Reg::R14);
             self.asm.sub_rr64(Reg::R8, Reg::R13);
         }
-        for &(reg, xmm) in pinned.entries() {
-            self.asm.movups_xm(xmm, Reg::Rbx, vf_off(reg));
+        for &(reg, xmm, _written, live_in) in alloc.vf_entries() {
+            if live_in || is_self_loop {
+                self.asm.movups_xm(xmm, Reg::Rbx, vf_off(reg));
+            }
+        }
+        for &(reg, hreg, _written, live_in) in alloc.vi_entries() {
+            if live_in || is_self_loop {
+                self.asm.movzx_rm16(hreg, Reg::R12, vi_off(reg));
+            }
         }
         let lbl_loop_head = self.asm.new_label();
         if is_self_loop {
@@ -2585,7 +2938,9 @@ impl VuJit {
                 is_vu1,
                 mac_modes[idx],
                 commit_status,
-                &pinned,
+                &alloc,
+                &mut dirty_vf,
+                &mut dirty_vi,
                 &mut vfc,
                 &mut colds,
                 &mut stall_limit_exits,
@@ -2603,7 +2958,15 @@ impl VuJit {
             {
                 let lbl_mid = self.asm.new_label();
                 let next_pc = pairs.get(idx + 1).map_or(cur_pc.wrapping_add(8) & mask, |p| p.0);
-                mid_limit_exits.push((lbl_mid, next_pc, idx + 1, None));
+                mid_limit_exits.push((
+                    lbl_mid,
+                    next_pc,
+                    idx + 1,
+                    None,
+                    dirty_vf,
+                    dirty_vi,
+                    vfc.dirty_snapshot(),
+                ));
                 self.asm.sub_ri64(Reg::R8, 1);
                 self.asm.jcc(Cc::E, lbl_mid);
             }
@@ -2619,7 +2982,15 @@ impl VuJit {
             // so the next call executes the E-bit + delay slot natively in JIT (zero interp!).
             let lbl_ebit_ok = self.asm.new_label();
             let lbl_need_interp = self.asm.new_label();
-            slow_exits.push((lbl_need_interp, e_pc, e_idx as i32));
+            let pre_ebit_snap = vfc.dirty_snapshot();
+            slow_exits.push((
+                lbl_need_interp,
+                e_pc,
+                e_idx as i32,
+                dirty_vf,
+                dirty_vi,
+                pre_ebit_snap,
+            ));
             self.asm.lea_mem(Reg::Rax, Reg::R13, count as i32);
             self.asm.cmp_rr64(Reg::Rax, Reg::R14);
             self.asm.jcc(Cc::Be, lbl_ebit_ok);
@@ -2627,6 +2998,7 @@ impl VuJit {
             self.asm.lea_mem(Reg::Rax, Reg::R13, e_idx as i32);
             self.asm.cmp_rr64(Reg::Rax, Reg::R14);
             self.asm.jcc(Cc::B, lbl_need_interp);
+            emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi, pre_ebit_snap);
             schedule.emit_exit_writes(&mut self.asm, e_idx, e_idx as i32);
             self.asm.add_ri64(Reg::R13, e_idx as i32);
             self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(e_pc));
@@ -2648,7 +3020,9 @@ impl VuJit {
                 is_vu1,
                 mac_modes[e_idx],
                 commit_status,
-                &pinned,
+                &alloc,
+                &mut dirty_vf,
+                &mut dirty_vi,
                 &mut vfc,
                 &mut colds,
                 &mut stall_limit_exits,
@@ -2671,7 +3045,9 @@ impl VuJit {
                 is_vu1,
                 mac_modes[ds_idx],
                 commit_status,
-                &pinned,
+                &alloc,
+                &mut dirty_vf,
+                &mut dirty_vi,
                 &mut vfc,
                 &mut colds,
                 &mut stall_limit_exits,
@@ -2681,6 +3057,7 @@ impl VuJit {
                 self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
             }
             // The next program can start before the last results are ready.
+            emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi, vfc.dirty_snapshot());
             schedule.emit_exit_writes(&mut self.asm, count, count as i32);
             let next_pc = ds_pc.wrapping_add(8) & mask;
             self.asm.add_ri64(Reg::R13, count as i32);
@@ -2697,18 +3074,21 @@ impl VuJit {
                 x_idx as i32,
                 None,
                 mac_modes[x_idx],
-                &pinned,
+                &alloc,
+                &mut dirty_vf,
                 &mut vfc,
                 &mut colds,
             );
-            if is == 0 {
+            let r = is & 0x0F;
+            if r == 0 {
                 self.asm.xor_rr32(Reg::Rax, Reg::Rax);
             } else {
-                self.asm.movzx_rm16(Reg::Rax, Reg::R12, i32::from(is) * 2);
+                emit_read_vi_into(&mut self.asm, Reg::Rax, r, &alloc);
                 self.asm.and_ri32(Reg::Rax, 0x03FF);
                 self.asm.shl_ri32(Reg::Rax, 4);
             }
             self.asm.mov_mr16(Reg::Rbp, OFF_XGKICK_ADDR, Reg::Rax);
+            emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi, vfc.dirty_snapshot());
             let next_pc = x_pc.wrapping_add(8) & mask;
             if schedule.stall_before(code, next_pc) > 0 {
                 schedule.emit_exit_writes(&mut self.asm, count, count as i32);
@@ -2730,7 +3110,8 @@ impl VuJit {
                 br_idx as i32,
                 None,
                 mac_modes[br_idx],
-                &pinned,
+                &alloc,
+                &mut dirty_vf,
                 &mut vfc,
                 &mut colds,
             );
@@ -2738,7 +3119,7 @@ impl VuJit {
                 self.asm.mov_mi8(Reg::Rbp, OFF_INTERLOCK_RELEASED, 1);
             }
             // Evaluate branch condition and target into `ctx.br_target` (and link vi[]).
-            emit_branch_target(&mut self.asm, br_lower, br_pc, mask);
+            emit_branch_target(&mut self.asm, br_lower, br_pc, mask, &alloc, &mut dirty_vi);
 
             let ds_inlineable = !ds_ctrl.e
                 && !ds_ctrl.d
@@ -2751,7 +3132,15 @@ impl VuJit {
                 let fallthrough_tpc = ds_pc.wrapping_add(8) & mask;
                 if step_checked {
                     let lbl_br_lim = self.asm.new_label();
-                    mid_limit_exits.push((lbl_br_lim, ds_pc, br_idx + 1, Some(fallthrough_tpc)));
+                    mid_limit_exits.push((
+                        lbl_br_lim,
+                        ds_pc,
+                        br_idx + 1,
+                        Some(fallthrough_tpc),
+                        dirty_vf,
+                        dirty_vi,
+                        vfc.dirty_snapshot(),
+                    ));
                     schedule.emit_wait(&mut self.asm, br_idx + 1, true);
                     self.asm.sub_ri64(Reg::R8, (ds_idx - br_idx) as i32);
                     self.asm.jcc(Cc::Be, lbl_br_lim);
@@ -2771,7 +3160,9 @@ impl VuJit {
                     is_vu1,
                     mac_modes[ds_idx],
                     commit_status,
-                    &pinned,
+                    &alloc,
+                    &mut dirty_vf,
+                    &mut dirty_vi,
                     &mut vfc,
                     &mut colds,
                     &mut stall_limit_exits,
@@ -2785,6 +3176,13 @@ impl VuJit {
                 if matches!(br_lower, LowerOp::Branch { .. } | LowerOp::BranchAndLink { .. })
                     && let Some(target_tpc) = static_taken
                 {
+                    emit_flush_alloc(
+                        &mut self.asm,
+                        &alloc,
+                        dirty_vf,
+                        dirty_vi,
+                        vfc.dirty_snapshot(),
+                    );
                     schedule.emit_writes_past_end(&mut self.asm, code, target_tpc);
                     emit_chain_dispatch_const(
                         &mut self.asm,
@@ -2794,8 +3192,12 @@ impl VuJit {
                         &mut pending_links,
                     );
                 } else {
-                    self.asm.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
                     if is_self_loop {
+                        // Flush non-pinned dynamic VF cache entries before the back-edge
+                        // while keeping all pinned VFs (`Xmm12..Xmm15`) and pinned VIs
+                        // (`R9..R11, R8`) resident across loop iterations!
+                        vfc.flush_all(&mut self.asm);
+                        self.asm.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
                         let lbl_loop_exit = self.asm.new_label();
                         self.asm.cmp_ri32(Reg::Rdi, i32::from(start_tpc));
                         self.asm.jcc(Cc::Ne, lbl_loop_exit);
@@ -2811,6 +3213,13 @@ impl VuJit {
                             self.asm.jmp(lbl_loop_head);
                         }
                         self.asm.bind(lbl_no_room);
+                        emit_flush_alloc(
+                            &mut self.asm,
+                            &alloc,
+                            alloc.vf_written_mask,
+                            alloc.vi_written_mask,
+                            VfSnap::empty(),
+                        );
                         self.asm.mov_mr32(Reg::Rbp, OFF_TPC, Reg::Rdi);
                         if stall == 0 {
                             self.asm.cmp_rr64(Reg::R13, Reg::R14);
@@ -2822,6 +3231,13 @@ impl VuJit {
                         }
                         self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
                         self.asm.bind(lbl_loop_exit);
+                        emit_flush_alloc(
+                            &mut self.asm,
+                            &alloc,
+                            alloc.vf_written_mask,
+                            alloc.vi_written_mask,
+                            VfSnap::empty(),
+                        );
                         schedule.emit_writes_past_end(&mut self.asm, code, fallthrough_tpc);
                         emit_chain_dispatch_const(
                             &mut self.asm,
@@ -2831,6 +3247,14 @@ impl VuJit {
                             &mut pending_links,
                         );
                     } else if let Some(taken_tpc) = static_taken {
+                        emit_flush_alloc(
+                            &mut self.asm,
+                            &alloc,
+                            dirty_vf,
+                            dirty_vi,
+                            vfc.dirty_snapshot(),
+                        );
+                        self.asm.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
                         emit_chain_dispatch_pair(
                             &mut self.asm,
                             code,
@@ -2840,6 +3264,14 @@ impl VuJit {
                             &mut pending_links,
                         );
                     } else {
+                        emit_flush_alloc(
+                            &mut self.asm,
+                            &alloc,
+                            dirty_vf,
+                            dirty_vi,
+                            vfc.dirty_snapshot(),
+                        );
+                        self.asm.mov_rm32(Reg::Rdi, Reg::Rbp, OFF_BR_TARGET);
                         let prog = &mut self.programs[self.active_prog];
                         let stalls = prog.stalls_at_targets(code, &schedule);
                         emit_chain_dispatch(&mut self.asm, &schedule, stalls);
@@ -2847,6 +3279,7 @@ impl VuJit {
                 }
             } else {
                 // Hand delay slot to interpreter with branch_pending = 1.
+                emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi, vfc.dirty_snapshot());
                 schedule.emit_exit_writes(&mut self.asm, br_idx + 1, (br_idx + 1) as i32);
                 self.asm.add_ri64(Reg::R13, (br_idx + 1) as i32);
                 self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(ds_pc));
@@ -2855,6 +3288,7 @@ impl VuJit {
                 self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
             }
         } else if stopped_interp {
+            emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi, vfc.dirty_snapshot());
             let next_pc = last_pc.wrapping_add(8) & mask;
             schedule.emit_exit_writes(&mut self.asm, count, count as i32);
             self.asm.add_ri64(Reg::R13, count as i32);
@@ -2862,6 +3296,7 @@ impl VuJit {
             self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_INTERP);
             self.asm.jmp_mem(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
         } else {
+            emit_flush_alloc(&mut self.asm, &alloc, dirty_vf, dirty_vi, vfc.dirty_snapshot());
             let next_pc = last_pc.wrapping_add(8) & mask;
             self.asm.add_ri64(Reg::R13, count as i32);
             let stall = schedule.stall_before(code, next_pc);
@@ -2881,8 +3316,9 @@ impl VuJit {
         }
 
         // Cold mid-block exact-limit exits (step-checked tail blocks only).
-        for (lbl, pc_at, slot, delay_fallthrough) in mid_limit_exits {
+        for (lbl, pc_at, slot, delay_fallthrough, dvf, dvi, snap) in mid_limit_exits {
             self.asm.bind(lbl);
+            emit_flush_alloc(&mut self.asm, &alloc, dvf, dvi, snap);
             let writes = schedule.writes_before(slot);
             let left = |reg, mask| {
                 let same = writes.iter().filter(|w| w.0 == reg && w.1 & mask != 0);
@@ -2907,8 +3343,9 @@ impl VuJit {
         emit_cold_floats(&mut self.asm, colds);
 
         // Cold slow exits.
-        for (lbl, pc_at, cycles_done) in slow_exits {
+        for (lbl, pc_at, cycles_done, dvf, dvi, snap) in slow_exits {
             self.asm.bind(lbl);
+            emit_flush_alloc(&mut self.asm, &alloc, dvf, dvi, snap);
             schedule.emit_exit_writes(&mut self.asm, cycles_done as usize, cycles_done);
             if cycles_done > 0 {
                 self.asm.add_ri64(Reg::R13, cycles_done);
@@ -2920,8 +3357,9 @@ impl VuJit {
 
         // Cold FDIV-stall-to-limit exits (fast-forward straight to `r14` without
         // dropping to `Vu::step_one_cycle`).
-        for (lbl, pc_at, slot, delay_fallthrough) in stall_limit_exits {
+        for (lbl, pc_at, slot, delay_fallthrough, dvf, dvi, snap) in stall_limit_exits {
             self.asm.bind(lbl);
+            emit_flush_alloc(&mut self.asm, &alloc, dvf, dvi, snap);
             schedule.emit_exit_writes(&mut self.asm, slot, slot as i32);
             self.asm.mov_rr64(Reg::R13, Reg::R14);
             self.asm.mov_mi32(Reg::Rbp, OFF_TPC, u32::from(pc_at));
@@ -2938,8 +3376,11 @@ impl VuJit {
         // Cold FDIV/EFU-stall near-limit exits: fast-forward `R13` to `RDX < R14`.
         // When not in a branch delay slot, jump directly into `short_dispatch[pc_at >> 3]`
         // (committing completed FDIV `Q` first) to avoid a Rust trampoline round-trip!
-        for (lbl, pc_at, slot, delay_fallthrough, commit_fdiv) in fdiv_near_limit_exits {
+        for (lbl, pc_at, slot, delay_fallthrough, commit_fdiv, dvf, dvi, snap) in
+            fdiv_near_limit_exits
+        {
             self.asm.bind(lbl);
+            emit_flush_alloc(&mut self.asm, &alloc, dvf, dvi, snap);
             let writes = schedule.emit_exit_writes(&mut self.asm, slot, slot as i32);
             self.asm.mov_rr64(Reg::R13, Reg::Rdx);
             if let Some(fallthrough) = delay_fallthrough {
@@ -3005,6 +3446,7 @@ impl VuJit {
 
         prog.dispatch[slot] = ptr;
         prog.block_cycles[slot] = effective_count as u8;
+        prog.entry_reads[slot] = entry_reads_mask(code, start_tpc);
         if let Some(release) = release_at_end {
             prog.release_at_end.insert(start_tpc, release);
         }
@@ -3482,22 +3924,6 @@ fn emit_keep_lanes(a: &mut Asm, v: Xmm, old: Xmm, written: u8) {
     }
 }
 
-/// Emits masked write of `src_xmm` to `[base + disp]` using `Xmm2`/`Xmm3` as scratch.
-/// `src_xmm` has all of the register then, unless `dest` is empty.
-fn emit_masked_store_vec(a: &mut Asm, base: Reg, disp: i32, dest: FieldMask, src_xmm: Xmm) {
-    let m = dest.0 & 0x0F;
-    if m == 0 {
-        return;
-    }
-    if m == 0x0F {
-        a.movups_mx(base, disp, src_xmm);
-        return;
-    }
-    a.movups_xm(Xmm::Xmm3, base, disp);
-    emit_keep_lanes(a, src_xmm, Xmm::Xmm3, m);
-    a.movups_mx(base, disp, src_xmm);
-}
-
 /// Emits masked write of `src_xmm` to `[base + index + disp]` using `Xmm2`/`Xmm3`.
 fn emit_masked_store_sib(
     a: &mut Asm,
@@ -3723,32 +4149,78 @@ fn emit_schedule_mac(a: &mut Asm, val: Xmm, dest: u8, cycle_idx: i32, mode: MacT
     a.mov_mr32(Reg::Rbp, OFF_MAC_P_VAL, Reg::Rcx);
 }
 
-/// Up to 4 read-only FMAC-only VF registers pinned in `Xmm12..Xmm15`
-/// for the lifetime of one compiled VU basic block (or across all iterations of a self-loop).
-struct PinnedVfs {
-    entries: [(u8, Xmm); 4],
-    len: usize,
+/// Block-level allocation of up to 4 VF registers (`Xmm12..Xmm15`) and up to 4 VI
+/// registers (`R9, R10, R11`, plus `R8` when `!step_checked` on non-Windows) for one
+/// compiled VU basic block (or across all iterations of a self-loop).
+struct VuBlockAlloc {
+    /// `(vf_reg, xmm, written, live_in)`
+    vf_entries: [(u8, Xmm, bool, bool); 4],
+    vf_len: usize,
+    vf_written_mask: u32,
+    /// `(vi_reg, host_reg, written, live_in)`
+    vi_entries: [(u8, Reg, bool, bool); 4],
+    vi_len: usize,
+    vi_written_mask: u16,
 }
 
-impl PinnedVfs {
+impl VuBlockAlloc {
     const fn empty() -> Self {
-        Self { entries: [(0, Xmm::Xmm12); 4], len: 0 }
+        Self {
+            vf_entries: [(0, Xmm::Xmm12, false, false); 4],
+            vf_len: 0,
+            vf_written_mask: 0,
+            vi_entries: [(0, Reg::R9, false, false); 4],
+            vi_len: 0,
+            vi_written_mask: 0,
+        }
     }
 
     #[inline]
-    fn entries(&self) -> &[(u8, Xmm)] {
-        &self.entries[..self.len]
+    fn vf_entries(&self) -> &[(u8, Xmm, bool, bool)] {
+        &self.vf_entries[..self.vf_len]
     }
 
     #[inline]
-    fn get(&self, reg: u8) -> Option<Xmm> {
+    fn vi_entries(&self) -> &[(u8, Reg, bool, bool)] {
+        &self.vi_entries[..self.vi_len]
+    }
+
+    #[inline]
+    fn get_vf(&self, reg: u8) -> Option<Xmm> {
         let r = reg & 0x1F;
-        for &(pr, xmm) in &self.entries[..self.len] {
+        for &(pr, xmm, _, _) in &self.vf_entries[..self.vf_len] {
             if pr == r {
                 return Some(xmm);
             }
         }
         None
+    }
+
+    #[inline]
+    fn get_vi(&self, reg: u8) -> Option<Reg> {
+        let r = reg & 0x0F;
+        for &(pr, hreg, _, _) in &self.vi_entries[..self.vi_len] {
+            if pr == r {
+                return Some(hreg);
+            }
+        }
+        None
+    }
+}
+
+/// Snapshot of currently dirty dynamic [`VuVfCache`] entries at a cold exit point.
+#[derive(Clone, Copy)]
+struct VfSnap {
+    entries: [(u8, Xmm); 6],
+    len: usize,
+}
+
+type LimitExitEntry = (Label, u16, usize, Option<u16>, u32, u16, VfSnap);
+type FdivNearLimitExitEntry = (Label, u16, usize, Option<u16>, bool, u32, u16, VfSnap);
+
+impl VfSnap {
+    const fn empty() -> Self {
+        Self { entries: [(0, Xmm::Xmm6); 6], len: 0 }
     }
 }
 
@@ -3769,51 +4241,58 @@ const fn static_branch_target(br: LowerOp, br_pc: u16, code_mask: u16) -> Option
     Some(pc_after.wrapping_add(offset.wrapping_mul(8) as u16) & code_mask)
 }
 
-/// Selects up to 4 read-only FMAC-only VF registers (`vf01..=vf31`) in `pairs`
-/// to load once in the block prologue into `Xmm12..Xmm15`.
-fn select_pinned_fmac_vfs(
+/// Selects up to 4 VF registers (`Xmm12..Xmm15`) and up to 4 VI registers (`R9..R11`,
+/// plus `R8` when `!step_checked` on non-Windows) to keep live in host registers across
+/// one compiled VU basic block (and across all iterations of a self-loop).
+fn select_block_alloc(
     pairs: &[(u16, UpperCtrl, UpperOp, LowerOp)],
     is_self_loop: bool,
-) -> PinnedVfs {
-    // Blocks invoking `jit_efu_helper` clobber caller-saved XMM12..XMM15.
+    step_checked: bool,
+) -> VuBlockAlloc {
+    // Blocks invoking `jit_efu_helper` clobber caller-saved XMMs and GPRs.
     if pairs.iter().any(|p| matches!(p.3, LowerOp::Efu { .. })) {
-        return PinnedVfs::empty();
+        return VuBlockAlloc::empty();
     }
-    let mut fmac_reads = [0u16; 32];
-    let mut ineligible = [false; 32];
-    ineligible[0] = true; // vf00 is constant
+
+    struct RegStats<const N: usize> {
+        uses: [u16; N],
+        written: [bool; N],
+        live_in: [bool; N],
+        defined: [bool; N],
+    }
+    impl<const N: usize> RegStats<N> {
+        fn new() -> Self {
+            Self { uses: [0; N], written: [false; N], live_in: [false; N], defined: [false; N] }
+        }
+        fn read(&mut self, r: u8, mask: u8) {
+            let r = (r & mask) as usize;
+            if r == 0 {
+                return;
+            }
+            self.uses[r] += 1;
+            if !self.defined[r] {
+                self.live_in[r] = true;
+            }
+        }
+        fn write(&mut self, r: u8, mask: u8, partial: bool) {
+            let r = (r & mask) as usize;
+            if r == 0 {
+                return;
+            }
+            self.uses[r] += 1;
+            self.written[r] = true;
+            if partial && !self.defined[r] {
+                self.live_in[r] = true;
+            }
+            self.defined[r] = true;
+        }
+    }
+
+    let mut vf = RegStats::<32>::new();
+    let mut vi = RegStats::<16>::new();
 
     for &(_, _, upper, lower) in pairs {
-        if let Some(w) = upper_dest_vf(upper) {
-            ineligible[(w & 0x1F) as usize] = true;
-        }
-        match lower {
-            LowerOp::Lq { ft, .. }
-            | LowerOp::Lqi { ft, .. }
-            | LowerOp::Lqd { ft, .. }
-            | LowerOp::Mfir { ft, .. }
-            | LowerOp::Mfp { ft, .. } => {
-                ineligible[(ft & 0x1F) as usize] = true;
-            }
-            LowerOp::Move { ft, fs, .. } | LowerOp::Mr32 { ft, fs, .. } => {
-                ineligible[(ft & 0x1F) as usize] = true;
-                ineligible[(fs & 0x1F) as usize] = true;
-            }
-            LowerOp::Sq { fs, .. }
-            | LowerOp::Sqi { fs, .. }
-            | LowerOp::Sqd { fs, .. }
-            | LowerOp::Mtir { fs, .. } => {
-                ineligible[(fs & 0x1F) as usize] = true;
-            }
-            LowerOp::Div { fs, ft, .. } | LowerOp::Rsqrt { fs, ft, .. } => {
-                ineligible[(fs & 0x1F) as usize] = true;
-                ineligible[(ft & 0x1F) as usize] = true;
-            }
-            LowerOp::Sqrt { ft, .. } => {
-                ineligible[(ft & 0x1F) as usize] = true;
-            }
-            _ => {}
-        }
+        // 1. All reads happen before any writes in the pair.
         match upper {
             UpperOp::Add { fs, ft, .. }
             | UpperOp::AddBc { fs, ft, .. }
@@ -3836,9 +4315,14 @@ fn select_pinned_fmac_vfs(
             | UpperOp::Msuba { fs, ft, .. }
             | UpperOp::MsubaBc { fs, ft, .. }
             | UpperOp::Opmula { fs, ft }
-            | UpperOp::Opmsub { fs, ft, .. } => {
-                fmac_reads[(fs & 0x1F) as usize] += 1;
-                fmac_reads[(ft & 0x1F) as usize] += 1;
+            | UpperOp::Opmsub { fs, ft, .. }
+            | UpperOp::Max { fs, ft, .. }
+            | UpperOp::MaxBc { fs, ft, .. }
+            | UpperOp::Mini { fs, ft, .. }
+            | UpperOp::MiniBc { fs, ft, .. }
+            | UpperOp::Clip { fs, ft } => {
+                vf.read(fs, 0x1F);
+                vf.read(ft, 0x1F);
             }
             UpperOp::AddI { fs, .. }
             | UpperOp::AddQ { fs, .. }
@@ -3859,67 +4343,248 @@ fn select_pinned_fmac_vfs(
             | UpperOp::MsubI { fs, .. }
             | UpperOp::MsubQ { fs, .. }
             | UpperOp::MsubaI { fs, .. }
-            | UpperOp::MsubaQ { fs, .. } => {
-                fmac_reads[(fs & 0x1F) as usize] += 1;
-            }
-            UpperOp::Max { fs, ft, .. }
-            | UpperOp::MaxBc { fs, ft, .. }
-            | UpperOp::Mini { fs, ft, .. }
-            | UpperOp::MiniBc { fs, ft, .. }
-            | UpperOp::Clip { fs, ft } => {
-                ineligible[(fs & 0x1F) as usize] = true;
-                ineligible[(ft & 0x1F) as usize] = true;
-            }
-            UpperOp::MaxI { fs, .. }
+            | UpperOp::MsubaQ { fs, .. }
+            | UpperOp::MaxI { fs, .. }
             | UpperOp::MiniI { fs, .. }
             | UpperOp::Abs { fs, .. }
             | UpperOp::Itof { fs, .. }
             | UpperOp::Ftoi { fs, .. } => {
-                ineligible[(fs & 0x1F) as usize] = true;
+                vf.read(fs, 0x1F);
             }
             UpperOp::Nop => {}
+        }
+        match lower {
+            LowerOp::Move { fs, .. }
+            | LowerOp::Mr32 { fs, .. }
+            | LowerOp::Sq { fs, .. }
+            | LowerOp::Sqi { fs, .. }
+            | LowerOp::Sqd { fs, .. }
+            | LowerOp::Mtir { fs, .. } => {
+                vf.read(fs, 0x1F);
+            }
+            LowerOp::Div { fs, ft, .. } | LowerOp::Rsqrt { fs, ft, .. } => {
+                vf.read(fs, 0x1F);
+                vf.read(ft, 0x1F);
+            }
+            LowerOp::Sqrt { ft, .. } => {
+                vf.read(ft, 0x1F);
+            }
+            _ => {}
+        }
+        match lower {
+            LowerOp::Iadd { is, it, .. }
+            | LowerOp::Isub { is, it, .. }
+            | LowerOp::Iand { is, it, .. }
+            | LowerOp::Ior { is, it, .. }
+            | LowerOp::Isw { is, it, .. }
+            | LowerOp::Iswr { is, it, .. }
+            | LowerOp::Ibeq { is, it, .. }
+            | LowerOp::Ibne { is, it, .. } => {
+                vi.read(is, 0x0F);
+                vi.read(it, 0x0F);
+            }
+            LowerOp::Iaddi { is, .. }
+            | LowerOp::Iaddiu { is, .. }
+            | LowerOp::Isubiu { is, .. }
+            | LowerOp::Lq { is, .. }
+            | LowerOp::Lqi { is, .. }
+            | LowerOp::Lqd { is, .. }
+            | LowerOp::Mfir { is, .. }
+            | LowerOp::Ilw { is, .. }
+            | LowerOp::Ilwr { is, .. }
+            | LowerOp::Fmand { is, .. }
+            | LowerOp::Fmeq { is, .. }
+            | LowerOp::Fmor { is, .. }
+            | LowerOp::XgKick { is }
+            | LowerOp::Jr { is }
+            | LowerOp::Jalr { is, .. }
+            | LowerOp::Ibltz { is, .. }
+            | LowerOp::Ibgtz { is, .. }
+            | LowerOp::Iblez { is, .. }
+            | LowerOp::Ibgez { is, .. } => {
+                vi.read(is, 0x0F);
+            }
+            LowerOp::Sq { it, .. } | LowerOp::Sqi { it, .. } | LowerOp::Sqd { it, .. } => {
+                vi.read(it, 0x0F);
+            }
+            _ => {}
+        }
+
+        // 2. Record all writes.
+        let mut write_vf = |r: u8, mask: FieldMask| {
+            let m = mask.0 & 0x0F;
+            if m != 0 {
+                vf.write(r, 0x1F, m != 0x0F);
+            }
+        };
+        match upper {
+            UpperOp::Add { dest, fd, .. }
+            | UpperOp::AddBc { dest, fd, .. }
+            | UpperOp::AddI { dest, fd, .. }
+            | UpperOp::AddQ { dest, fd, .. }
+            | UpperOp::Sub { dest, fd, .. }
+            | UpperOp::SubBc { dest, fd, .. }
+            | UpperOp::SubI { dest, fd, .. }
+            | UpperOp::SubQ { dest, fd, .. }
+            | UpperOp::Mul { dest, fd, .. }
+            | UpperOp::MulBc { dest, fd, .. }
+            | UpperOp::MulI { dest, fd, .. }
+            | UpperOp::MulQ { dest, fd, .. }
+            | UpperOp::Madd { dest, fd, .. }
+            | UpperOp::MaddBc { dest, fd, .. }
+            | UpperOp::MaddI { dest, fd, .. }
+            | UpperOp::MaddQ { dest, fd, .. }
+            | UpperOp::Msub { dest, fd, .. }
+            | UpperOp::MsubBc { dest, fd, .. }
+            | UpperOp::MsubI { dest, fd, .. }
+            | UpperOp::MsubQ { dest, fd, .. }
+            | UpperOp::Max { dest, fd, .. }
+            | UpperOp::MaxBc { dest, fd, .. }
+            | UpperOp::MaxI { dest, fd, .. }
+            | UpperOp::Mini { dest, fd, .. }
+            | UpperOp::MiniBc { dest, fd, .. }
+            | UpperOp::MiniI { dest, fd, .. } => write_vf(fd, dest),
+            UpperOp::Opmsub { fd, .. } => write_vf(fd, FieldMask::XYZ),
+            UpperOp::Abs { dest, ft, .. }
+            | UpperOp::Itof { dest, ft, .. }
+            | UpperOp::Ftoi { dest, ft, .. } => write_vf(ft, dest),
+            _ => {}
+        }
+        match lower {
+            LowerOp::Lq { dest, ft, .. }
+            | LowerOp::Lqi { dest, ft, .. }
+            | LowerOp::Lqd { dest, ft, .. }
+            | LowerOp::Move { dest, ft, .. }
+            | LowerOp::Mr32 { dest, ft, .. }
+            | LowerOp::Mfir { dest, ft, .. }
+            | LowerOp::Mfp { dest, ft } => write_vf(ft, dest),
+            _ => {}
+        }
+        match lower {
+            LowerOp::Iadd { id, .. }
+            | LowerOp::Isub { id, .. }
+            | LowerOp::Iand { id, .. }
+            | LowerOp::Ior { id, .. } => vi.write(id, 0x0F, false),
+            LowerOp::Iaddi { it, .. }
+            | LowerOp::Iaddiu { it, .. }
+            | LowerOp::Isubiu { it, .. }
+            | LowerOp::Sqi { it, .. }
+            | LowerOp::Sqd { it, .. }
+            | LowerOp::Mtir { it, .. }
+            | LowerOp::Ilw { it, .. }
+            | LowerOp::Ilwr { it, .. }
+            | LowerOp::Fcget { it }
+            | LowerOp::Fmand { it, .. }
+            | LowerOp::Fmeq { it, .. }
+            | LowerOp::Fmor { it, .. }
+            | LowerOp::Xitop { it }
+            | LowerOp::Xtop { it }
+            | LowerOp::BranchAndLink { it, .. }
+            | LowerOp::Jalr { it, .. } => vi.write(it, 0x0F, false),
+            LowerOp::Lqi { is, .. } | LowerOp::Lqd { is, .. } => vi.write(is, 0x0F, false),
+            LowerOp::Fcand { .. } | LowerOp::Fcor { .. } | LowerOp::Fceq { .. } => {
+                vi.write(1, 0x0F, false);
+            }
+            _ => {}
         }
     }
 
     let min_uses = if is_self_loop { 1u16 } else { 2u16 };
-    let xmms = [Xmm::Xmm12, Xmm::Xmm13, Xmm::Xmm14, Xmm::Xmm15];
-    let mut out = PinnedVfs::empty();
-    let mut picked = [false; 32];
-    for xmm in xmms {
+    let mut out = VuBlockAlloc::empty();
+
+    let vf_xmms = [Xmm::Xmm12, Xmm::Xmm13, Xmm::Xmm14, Xmm::Xmm15];
+    let mut vf_picked = [false; 32];
+    for xmm in vf_xmms {
         let mut best_reg = 0usize;
         let mut best_cnt = 0u16;
         for r in 1..32usize {
-            if !ineligible[r] && !picked[r] && fmac_reads[r] >= min_uses && fmac_reads[r] > best_cnt
-            {
+            if !vf_picked[r] && vf.uses[r] >= min_uses && vf.uses[r] > best_cnt {
                 best_reg = r;
-                best_cnt = fmac_reads[r];
+                best_cnt = vf.uses[r];
             }
         }
         if best_reg == 0 {
             break;
         }
-        picked[best_reg] = true;
-        out.entries[out.len] = (best_reg as u8, xmm);
-        out.len += 1;
+        vf_picked[best_reg] = true;
+        out.vf_entries[out.vf_len] =
+            (best_reg as u8, xmm, vf.written[best_reg], vf.live_in[best_reg]);
+        out.vf_len += 1;
+        if vf.written[best_reg] {
+            out.vf_written_mask |= 1u32 << best_reg;
+        }
     }
+
+    let vi_regs: &[Reg] = if !step_checked && cfg!(not(windows)) {
+        &[Reg::R9, Reg::R10, Reg::R11, Reg::R8]
+    } else {
+        &[Reg::R9, Reg::R10, Reg::R11]
+    };
+    let mut vi_picked = [false; 16];
+    for &hreg in vi_regs {
+        let mut best_reg = 0usize;
+        let mut best_cnt = 0u16;
+        for r in 1..16usize {
+            if !vi_picked[r] && vi.uses[r] >= min_uses && vi.uses[r] > best_cnt {
+                best_reg = r;
+                best_cnt = vi.uses[r];
+            }
+        }
+        if best_reg == 0 {
+            break;
+        }
+        vi_picked[best_reg] = true;
+        out.vi_entries[out.vi_len] =
+            (best_reg as u8, hreg, vi.written[best_reg], vi.live_in[best_reg]);
+        out.vi_len += 1;
+        if vi.written[best_reg] {
+            out.vi_written_mask |= 1u16 << best_reg;
+        }
+    }
+
     out
 }
 
-/// The VF registers that lie in SSE registers while a block is compiled. Memory always has
-/// them too, so that a block can be left anywhere.
+/// Flushes all dirty pinned VF/VI registers and dirty dynamic VF cache entries to `Vu`.
+/// Preserves all GPRs and EFLAGS.
+fn emit_flush_alloc(
+    a: &mut Asm,
+    alloc: &VuBlockAlloc,
+    dirty_vf: u32,
+    dirty_vi: u16,
+    vf_snap: VfSnap,
+) {
+    for &(reg, xmm, _written, _live_in) in alloc.vf_entries() {
+        if (dirty_vf >> reg) & 1 != 0 {
+            a.movups_mx(Reg::Rbx, vf_off(reg), xmm);
+        }
+    }
+    for &(reg, xmm) in &vf_snap.entries[..vf_snap.len] {
+        a.movups_mx(Reg::Rbx, vf_off(reg), xmm);
+    }
+    for &(reg, hreg, _written, _live_in) in alloc.vi_entries() {
+        if (dirty_vi >> reg) & 1 != 0 {
+            a.mov_mr16(Reg::R12, vi_off(reg), hreg);
+        }
+    }
+}
+
+/// Write-back dynamic cache of non-pinned VF registers in spare SSE registers
+/// (`Xmm6`, `Xmm7`, plus any unpinned `Xmm12..Xmm15`). Dirty slots are written back to
+/// `vf[]` lazily on eviction or block exit.
 struct VuVfCache {
-    /// The SSE register, the VF register in it, and when it was used last.
-    slots: [(Xmm, Option<u8>, u32); 6],
+    /// `(xmm, vf_reg, last_used, dirty)`
+    slots: [(Xmm, Option<u8>, u32, bool); 6],
     len: usize,
     now: u32,
 }
 
 impl VuVfCache {
-    fn new(pinned: &PinnedVfs) -> Self {
+    fn new(alloc: &VuBlockAlloc) -> Self {
         let all = [Xmm::Xmm6, Xmm::Xmm7, Xmm::Xmm12, Xmm::Xmm13, Xmm::Xmm14, Xmm::Xmm15];
-        let mut cache = Self { slots: [(Xmm::Xmm6, None, 0); 6], len: 0, now: 0 };
+        let mut cache = Self { slots: [(Xmm::Xmm6, None, 0, false); 6], len: 0, now: 0 };
         for xmm in all {
-            if pinned.entries().iter().all(|e| e.1 != xmm) {
+            if alloc.vf_entries().iter().all(|e| e.1 != xmm) {
                 cache.slots[cache.len].0 = xmm;
                 cache.len += 1;
             }
@@ -3927,39 +4592,212 @@ impl VuVfCache {
         cache
     }
 
-    fn clear(&mut self) {
-        for slot in &mut self.slots {
+    fn dirty_snapshot(&self) -> VfSnap {
+        let mut snap = VfSnap::empty();
+        for &(xmm, reg, _, dirty) in &self.slots[..self.len] {
+            if dirty && let Some(r) = reg {
+                snap.entries[snap.len] = (r, xmm);
+                snap.len += 1;
+            }
+        }
+        snap
+    }
+
+    fn flush_all(&mut self, a: &mut Asm) {
+        for slot in &mut self.slots[..self.len] {
+            if slot.3
+                && let Some(r) = slot.1
+            {
+                a.movups_mx(Reg::Rbx, vf_off(r), slot.0);
+                slot.3 = false;
+            }
+        }
+    }
+
+    fn flush_and_clear(&mut self, a: &mut Asm) {
+        self.flush_all(a);
+        for slot in &mut self.slots[..self.len] {
             slot.1 = None;
+            slot.3 = false;
+        }
+    }
+
+    fn flush_reg(&mut self, a: &mut Asm, r: u8) {
+        let r = r & 0x1F;
+        if let Some(slot) = self.slots[..self.len].iter_mut().find(|s| s.1 == Some(r))
+            && slot.3
+        {
+            a.movups_mx(Reg::Rbx, vf_off(r), slot.0);
+            slot.3 = false;
         }
     }
 
     fn get(&mut self, r: u8) -> Option<Xmm> {
+        let r = r & 0x1F;
         self.now += 1;
         let slot = self.slots[..self.len].iter_mut().find(|s| s.1 == Some(r))?;
         slot.2 = self.now;
         Some(slot.0)
     }
 
-    /// The SSE register for `r`: the one that has it, or the one used longest ago. There are
-    /// always two or more, so the operand read just before stays.
-    fn take(&mut self, r: u8) -> Xmm {
+    fn mark_dirty(&mut self, r: u8) {
+        let r = r & 0x1F;
+        if let Some(slot) = self.slots[..self.len].iter_mut().find(|s| s.1 == Some(r)) {
+            slot.3 = true;
+        }
+    }
+
+    /// Returns the SSE register for `r`, evicting (and flushing if dirty) the LRU slot.
+    fn take(&mut self, a: &mut Asm, r: u8, dirty_on_assign: bool) -> Xmm {
+        let r = r & 0x1F;
         if let Some(xmm) = self.get(r) {
+            if dirty_on_assign {
+                self.mark_dirty(r);
+            }
             return xmm;
         }
-        let slot = self.slots[..self.len].iter_mut().min_by_key(|s| (s.1.is_some(), s.2));
-        let slot = slot.expect("two registers are never pinned");
-        (slot.1, slot.2) = (Some(r), self.now);
+        let slot = self.slots[..self.len]
+            .iter_mut()
+            .min_by_key(|s| (s.1.is_some(), s.2))
+            .expect("two registers are never pinned");
+        if slot.3
+            && let Some(old_r) = slot.1
+        {
+            a.movups_mx(Reg::Rbx, vf_off(old_r), slot.0);
+        }
+        (slot.1, slot.2, slot.3) = (Some(r), self.now, dirty_on_assign);
         slot.0
+    }
+
+    /// Like [`Self::take`], but avoids evicting any register in `avoid`, returning `None`
+    /// if all dynamic slots are occupied by `avoid`.
+    fn take_avoiding(
+        &mut self,
+        a: &mut Asm,
+        r: u8,
+        avoid: (Option<Xmm>, Option<Xmm>),
+    ) -> Option<Xmm> {
+        let r = r & 0x1F;
+        if let Some(xmm) = self.get(r) {
+            return Some(xmm);
+        }
+        let slot = self.slots[..self.len]
+            .iter_mut()
+            .filter(|s| Some(s.0) != avoid.0 && Some(s.0) != avoid.1)
+            .min_by_key(|s| (s.1.is_some(), s.2))?;
+        if slot.3
+            && let Some(old_r) = slot.1
+        {
+            a.movups_mx(Reg::Rbx, vf_off(old_r), slot.0);
+        }
+        (slot.1, slot.2, slot.3) = (Some(r), self.now, false);
+        Some(slot.0)
+    }
+}
+
+/// Ensures `vf[r]` in memory is up-to-date before a memory-based lane read (`CLIP`, `DIV`,
+/// `SQRT`, `RSQRT`, `MTIR`).
+fn emit_flush_vf_reg(
+    a: &mut Asm,
+    r: u8,
+    alloc: &VuBlockAlloc,
+    dirty_vf: &mut u32,
+    vfc: &mut VuVfCache,
+) {
+    let r = r & 0x1F;
+    if r == 0 {
+        return;
+    }
+    if let Some(xmm) = alloc.get_vf(r) {
+        if (*dirty_vf >> r) & 1 != 0 {
+            a.movups_mx(Reg::Rbx, vf_off(r), xmm);
+            *dirty_vf &= !(1u32 << r);
+        }
+    } else {
+        vfc.flush_reg(a, r);
+    }
+}
+
+/// Returns a register containing the zero-extended 16-bit value of `vi[r]`.
+/// Callers must NOT modify the returned register when it is a pinned host register.
+fn emit_read_vi(a: &mut Asm, scratch: Reg, r: u8, alloc: &VuBlockAlloc) -> Reg {
+    let r = r & 0x0F;
+    if r == 0 {
+        a.xor_rr32(scratch, scratch);
+        return scratch;
+    }
+    if let Some(hreg) = alloc.get_vi(r) {
+        return hreg;
+    }
+    a.movzx_rm16(scratch, Reg::R12, vi_off(r));
+    scratch
+}
+
+/// Loads the zero-extended 16-bit value of `vi[r]` into `dst`.
+fn emit_read_vi_into(a: &mut Asm, dst: Reg, r: u8, alloc: &VuBlockAlloc) {
+    let r = r & 0x0F;
+    if r == 0 {
+        a.xor_rr32(dst, dst);
+        return;
+    }
+    if let Some(hreg) = alloc.get_vi(r) {
+        if dst != hreg {
+            a.mov_rr32(dst, hreg);
+        }
+    } else {
+        a.movzx_rm16(dst, Reg::R12, vi_off(r));
+    }
+}
+
+/// Loads the sign-extended 16-bit value of `vi[r]` into 32-bit `dst`.
+fn emit_read_vi_sext32(a: &mut Asm, dst: Reg, r: u8, alloc: &VuBlockAlloc) {
+    let r = r & 0x0F;
+    if r == 0 {
+        a.xor_rr32(dst, dst);
+        return;
+    }
+    if let Some(hreg) = alloc.get_vi(r) {
+        a.movsx_rr16_32(dst, hreg);
+    } else {
+        a.movsx_rm16_32(dst, Reg::R12, vi_off(r));
+    }
+}
+
+/// Writes the low 16 bits of `src` to `vi[r]`, keeping pinned VI registers zero-extended.
+fn emit_write_vi(a: &mut Asm, r: u8, src: Reg, alloc: &VuBlockAlloc, dirty_vi: &mut u16) {
+    let r = r & 0x0F;
+    if r == 0 {
+        return;
+    }
+    if let Some(hreg) = alloc.get_vi(r) {
+        a.movzx_rr16_32(hreg, src);
+        *dirty_vi |= 1u16 << r;
+    } else {
+        a.mov_mr16(Reg::R12, vi_off(r), src);
+    }
+}
+
+/// Writes a 16-bit immediate to `vi[r]`.
+fn emit_write_vi_imm16(a: &mut Asm, r: u8, imm: u16, alloc: &VuBlockAlloc, dirty_vi: &mut u16) {
+    let r = r & 0x0F;
+    if r == 0 {
+        return;
+    }
+    if let Some(hreg) = alloc.get_vi(r) {
+        a.mov_ri32(hreg, u32::from(imm));
+        *dirty_vi |= 1u16 << r;
+    } else {
+        a.mov_mi16(Reg::R12, vi_off(r), imm);
     }
 }
 
 /// The SSE register that has `vf[r]`, loading it if none has.
-fn emit_read_vf(a: &mut Asm, r: u8, pinned: &PinnedVfs, vfc: &mut VuVfCache) -> Xmm {
+fn emit_read_vf(a: &mut Asm, r: u8, alloc: &VuBlockAlloc, vfc: &mut VuVfCache) -> Xmm {
     let r = r & 0x1F;
-    if let Some(xmm) = pinned.get(r).or_else(|| vfc.get(r)) {
+    if let Some(xmm) = alloc.get_vf(r).or_else(|| vfc.get(r)) {
         return xmm;
     }
-    let xmm = vfc.take(r);
+    let xmm = vfc.take(a, r, false);
     a.movups_xm(xmm, Reg::Rbx, vf_off(r));
     xmm
 }
@@ -3969,50 +4807,100 @@ fn emit_read_vf_lower(
     a: &mut Asm,
     r: u8,
     saved_vf: Option<u8>,
-    pinned: &PinnedVfs,
+    alloc: &VuBlockAlloc,
     vfc: &mut VuVfCache,
 ) -> Xmm {
     if saved_vf == Some(r & 0x1F) {
         a.movups_xm(Xmm::Xmm0, Reg::Rbp, OFF_SNAP_VF);
         return Xmm::Xmm0;
     }
-    emit_read_vf(a, r, pinned, vfc)
+    emit_read_vf(a, r, alloc, vfc)
 }
 
-/// Writes the lanes `dest` of `src` to `vf[r]`. Without AVX2 `src` has to be a scratch
-/// register. Clobbers `Xmm2` and `Xmm3`.
-fn emit_write_vf(a: &mut Asm, r: u8, dest: FieldMask, src: Xmm, vfc: &mut VuVfCache) {
+/// Writes the lanes `dest` of `src` to `vf[r]` (write-back: no memory store until
+/// eviction or block exit). Clobbers `Xmm0`, `Xmm2`, and `Xmm3` when `!a.avx2`.
+fn emit_write_vf(
+    a: &mut Asm,
+    r: u8,
+    dest: FieldMask,
+    src: Xmm,
+    alloc: &VuBlockAlloc,
+    dirty_vf: &mut u32,
+    vfc: &mut VuVfCache,
+) {
     let (r, m) = (r & 0x1F, dest.0 & 0x0F);
     if r == 0 || m == 0 {
         return;
     }
-    if m != 0x0F && a.avx2 {
-        let old = vfc.get(r);
-        let xmm = vfc.take(r);
+    if let Some(dst) = alloc.get_vf(r) {
+        if m == 0x0F {
+            if dst != src {
+                a.movaps_xx(dst, src);
+            }
+        } else if a.avx2 {
+            let keep = !m.reverse_bits() >> 4;
+            a.vblendps_xxxi(dst, src, dst, keep);
+        } else {
+            if src != Xmm::Xmm0 {
+                a.movaps_xx(Xmm::Xmm0, src);
+            }
+            emit_keep_lanes(a, Xmm::Xmm0, dst, m);
+            a.movaps_xx(dst, Xmm::Xmm0);
+        }
+        *dirty_vf |= 1u32 << r;
+        return;
+    }
+    if m == 0x0F {
+        let xmm = vfc.take(a, r, true);
+        if xmm != src {
+            a.movaps_xx(xmm, src);
+        }
+        return;
+    }
+    let old = vfc.get(r);
+    let xmm = vfc.take(a, r, true);
+    if a.avx2 {
         let keep = !m.reverse_bits() >> 4;
         match old {
             Some(old) => a.vblendps_xxxi(xmm, src, old, keep),
             None => a.vblendps_xxmi(xmm, src, Reg::Rbx, vf_off(r), keep),
         }
-        a.movups_mx(Reg::Rbx, vf_off(r), xmm);
-        return;
-    }
-    emit_masked_store_vec(a, Reg::Rbx, vf_off(r), dest, src);
-    let xmm = vfc.take(r);
-    if xmm != src {
-        a.movaps_xx(xmm, src);
+    } else {
+        if old.is_none() {
+            a.movups_xm(xmm, Reg::Rbx, vf_off(r));
+        }
+        if src != Xmm::Xmm0 {
+            a.movaps_xx(Xmm::Xmm0, src);
+        }
+        emit_keep_lanes(a, Xmm::Xmm0, xmm, m);
+        a.movaps_xx(xmm, Xmm::Xmm0);
     }
 }
 
 /// Loads the lanes `dest` of `vf[r]` from VU memory at `Rax`.
-fn emit_lq(a: &mut Asm, r: u8, dest: FieldMask, vfc: &mut VuVfCache) {
+fn emit_lq(
+    a: &mut Asm,
+    r: u8,
+    dest: FieldMask,
+    alloc: &VuBlockAlloc,
+    dirty_vf: &mut u32,
+    vfc: &mut VuVfCache,
+) {
+    let r = r & 0x1F;
+    if r == 0 || dest.0 & 0x0F == 0 {
+        return;
+    }
     if dest.0 & 0x0F == 0x0F {
-        let xmm = vfc.take(r & 0x1F);
-        a.movups_xm_sib(xmm, Reg::R15, Reg::Rax, 0, 0);
-        a.movups_mx(Reg::Rbx, vf_off(r), xmm);
+        if let Some(xmm) = alloc.get_vf(r) {
+            a.movups_xm_sib(xmm, Reg::R15, Reg::Rax, 0, 0);
+            *dirty_vf |= 1u32 << r;
+        } else {
+            let xmm = vfc.take(a, r, true);
+            a.movups_xm_sib(xmm, Reg::R15, Reg::Rax, 0, 0);
+        }
     } else {
         a.movups_xm_sib(Xmm::Xmm0, Reg::R15, Reg::Rax, 0, 0);
-        emit_write_vf(a, r, dest, Xmm::Xmm0, vfc);
+        emit_write_vf(a, r, dest, Xmm::Xmm0, alloc, dirty_vf, vfc);
     }
 }
 
@@ -4041,11 +4929,13 @@ fn emit_pair(
     is_vu1: bool,
     mac_mode: MacTrackMode,
     commit_status: bool,
-    pinned: &PinnedVfs,
+    alloc: &VuBlockAlloc,
+    dirty_vf: &mut u32,
+    dirty_vi: &mut u16,
     vfc: &mut VuVfCache,
     colds: &mut Vec<ColdFloat>,
-    stall_limit_exits: &mut Vec<(Label, u16, usize, Option<u16>)>,
-    fdiv_near_limit_exits: &mut Vec<(Label, u16, usize, Option<u16>, bool)>,
+    stall_limit_exits: &mut Vec<LimitExitEntry>,
+    fdiv_near_limit_exits: &mut Vec<FdivNearLimitExitEntry>,
 ) {
     // Hardware checks FDIV structural/WAITQ stall BEFORE issuing either the upper
     // or lower instruction of the pair. Running this guard before `emit_upper`
@@ -4063,6 +4953,9 @@ fn emit_pair(
             step_checked,
             delay_fallthrough,
             matches!(lower, LowerOp::WaitQ),
+            *dirty_vf,
+            *dirty_vi,
+            vfc.dirty_snapshot(),
             stall_limit_exits,
             fdiv_near_limit_exits,
         );
@@ -4075,16 +4968,19 @@ fn emit_pair(
             step_checked,
             delay_fallthrough,
             matches!(lower, LowerOp::Efu { .. }),
+            *dirty_vf,
+            *dirty_vi,
+            vfc.dirty_snapshot(),
             stall_limit_exits,
             fdiv_near_limit_exits,
         );
     }
     let saved_vf = upper_dest_vf(upper).filter(|&u_fd| lower_reads_vf(lower, u_fd));
     if let Some(u_fd) = saved_vf {
-        let old = emit_read_vf(a, u_fd, pinned, vfc);
+        let old = emit_read_vf(a, u_fd, alloc, vfc);
         a.movups_mx(Reg::Rbp, OFF_SNAP_VF, old);
     }
-    emit_upper(a, upper, cycle_idx, saved_vf, mac_mode, pinned, vfc, colds);
+    emit_upper(a, upper, cycle_idx, saved_vf, mac_mode, alloc, dirty_vf, vfc, colds);
     emit_lower(
         a,
         lower,
@@ -4095,22 +4991,31 @@ fn emit_pair(
         is_vu1,
         step_checked,
         commit_status,
-        pinned,
+        alloc,
+        dirty_vf,
+        dirty_vi,
         vfc,
         colds,
     );
-    if matches!(lower, LowerOp::Efu { .. }) {
-        // `jit_efu_helper` keeps no SSE register.
-        vfc.clear();
-    }
 }
 
 /// Loads raw 32-bit lane `lane` of `vf[reg]` into `dst`, using `OFF_SNAP_VF` if saved.
-fn emit_load_vf_lane_u32(a: &mut Asm, dst: Reg, reg: u8, lane: usize, saved_vf: Option<u8>) {
+#[allow(clippy::too_many_arguments)]
+fn emit_load_vf_lane_u32(
+    a: &mut Asm,
+    dst: Reg,
+    reg: u8,
+    lane: usize,
+    saved_vf: Option<u8>,
+    alloc: &VuBlockAlloc,
+    dirty_vf: &mut u32,
+    vfc: &mut VuVfCache,
+) {
     let r = reg & 0x1F;
     if saved_vf == Some(r) {
         a.mov_rm32(dst, Reg::Rbp, OFF_SNAP_VF + (lane as i32) * 4);
     } else {
+        emit_flush_vf_reg(a, r, alloc, dirty_vf, vfc);
         a.mov_rm32(dst, Reg::Rbx, vf_off(r) + (lane as i32) * 4);
     }
 }
@@ -4431,9 +5336,13 @@ fn emit_load_exp_constants(a: &mut Asm) {
 fn emit_float_thunk(a: &mut Asm) {
     const LIVE: [Xmm; 7] =
         [Xmm::Xmm6, Xmm::Xmm7, Xmm::Xmm11, Xmm::Xmm12, Xmm::Xmm13, Xmm::Xmm14, Xmm::Xmm15];
+    const LIVE_VI: [Reg; 3] = [Reg::R9, Reg::R10, Reg::R11];
     // The return address, and Win64's 32 bytes of shadow space.
     a.sub_ri64(Reg::Rsp, 40);
     a.mov_mr64(Reg::Rbp, OFF_SAVED_R8, Reg::R8);
+    for (i, &r) in LIVE_VI.iter().enumerate() {
+        a.mov_mr64(Reg::Rbp, OFF_SAVED_VI_REGS + i as i32 * 8, r);
+    }
     for (i, &xmm) in LIVE.iter().enumerate() {
         a.movups_mx(Reg::Rbp, OFF_FLOAT_SAVED + i as i32 * 16, xmm);
     }
@@ -4447,6 +5356,9 @@ fn emit_float_thunk(a: &mut Asm) {
     }
     a.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_ABS_MASK);
     emit_load_exp_constants(a);
+    for (i, &r) in LIVE_VI.iter().enumerate() {
+        a.mov_rm64(r, Reg::Rbp, OFF_SAVED_VI_REGS + i as i32 * 8);
+    }
     a.mov_rm64(Reg::R8, Reg::Rbp, OFF_SAVED_R8);
     a.add_ri64(Reg::Rsp, 40);
     a.ret();
@@ -4589,7 +5501,8 @@ fn emit_upper(
     cycle_idx: i32,
     _saved_vf: Option<u8>,
     mac_mode: MacTrackMode,
-    pinned: &PinnedVfs,
+    alloc: &VuBlockAlloc,
+    dirty_vf: &mut u32,
     vfc: &mut VuVfCache,
     colds: &mut Vec<ColdFloat>,
 ) {
@@ -4613,19 +5526,19 @@ fn emit_upper(
     // These load the operands, and return whether one is known to be zero in every lane of
     // `dest` (`vf00`).
     let load_lhs = |a: &mut Asm, fs: u8, vfc: &mut VuVfCache, dest: FieldMask| -> bool {
-        let xmm = emit_read_vf(a, fs, pinned, vfc);
+        let xmm = emit_read_vf(a, fs, alloc, vfc);
         set(a, true, xmm);
         fs & 0x1F == 0 && dest.0 & 1 == 0
     };
     let load_rhs = |a: &mut Asm, rhs: Rhs, dest: FieldMask, vfc: &mut VuVfCache| -> bool {
         match rhs {
             Rhs::Vec(ft) => {
-                let xmm = emit_read_vf(a, ft, pinned, vfc);
+                let xmm = emit_read_vf(a, ft, alloc, vfc);
                 set(a, false, xmm);
                 ft & 0x1F == 0 && dest.0 & 1 == 0
             }
             Rhs::Bc(ft, bc) => {
-                let xmm = emit_read_vf(a, ft, pinned, vfc);
+                let xmm = emit_read_vf(a, ft, alloc, vfc);
                 if a.avx2 {
                     a.vpermilps_xxi(Xmm::Xmm1, xmm, bc_shuf(bc));
                 } else {
@@ -4664,10 +5577,13 @@ fn emit_upper(
         operands.set((Xmm::Xmm0, Xmm::Xmm1));
     };
 
+    let dirty_vf_cell = core::cell::Cell::new(*dirty_vf);
     let write_vf_or_acc =
         |a: &mut Asm, dest: FieldMask, fd: Option<u8>, src: Xmm, vfc: &mut VuVfCache| {
             if let Some(reg) = fd {
-                emit_write_vf(a, reg, dest, src, vfc);
+                let mut dvf = dirty_vf_cell.get();
+                emit_write_vf(a, reg, dest, src, alloc, &mut dvf, vfc);
+                dirty_vf_cell.set(dvf);
             } else {
                 let m = dest.0 & 0x0F;
                 if m == 0x0F {
@@ -4731,7 +5647,7 @@ fn emit_upper(
             _ if dest.0 & 0x0F != 0x0F => None,
             None => Some(Xmm::Xmm11),
             Some(0) => None,
-            Some(r) => Some(vfc.take(r)),
+            Some(r) => alloc.get_vf(r).or_else(|| vfc.take_avoiding(a, r, (Some(x), Some(y)))),
         };
         let result;
         if op == FloatOp::Mul || zero {
@@ -5087,14 +6003,14 @@ fn emit_upper(
             write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
         }
         UpperOp::Abs { dest, ft, fs } => {
-            let from = emit_read_vf(a, fs, pinned, vfc);
+            let from = emit_read_vf(a, fs, alloc, vfc);
             a.movaps_xx(Xmm::Xmm0, from);
             a.movups_xm(Xmm::Xmm1, Reg::Rbp, OFF_ABS_MASK);
             a.andps_xx(Xmm::Xmm0, Xmm::Xmm1);
             write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0, vfc);
         }
         UpperOp::Itof { dest, ft, fs, frac_bits } => {
-            let from = emit_read_vf(a, fs, pinned, vfc);
+            let from = emit_read_vf(a, fs, alloc, vfc);
             a.cvtdq2ps_xx(Xmm::Xmm0, from);
             match frac_bits {
                 4 => {
@@ -5114,7 +6030,7 @@ fn emit_upper(
             write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0, vfc);
         }
         UpperOp::Ftoi { dest, ft, fs, frac_bits } => {
-            let from = emit_read_vf(a, fs, pinned, vfc);
+            let from = emit_read_vf(a, fs, alloc, vfc);
             a.movaps_xx(Xmm::Xmm0, from);
             a.movaps_xx(Xmm::Xmm4, Xmm::Xmm0);
             match frac_bits {
@@ -5144,6 +6060,10 @@ fn emit_upper(
             write_vf_or_acc(a, dest, Some(ft), Xmm::Xmm0, vfc);
         }
         UpperOp::Clip { fs, ft } => {
+            let mut dvf = dirty_vf_cell.get();
+            emit_flush_vf_reg(a, ft, alloc, &mut dvf, vfc);
+            emit_flush_vf_reg(a, fs, alloc, &mut dvf, vfc);
+            dirty_vf_cell.set(dvf);
             // Exact PS2 6-bit CLIP flags using sign-magnitude integer comparisons
             // (matches PS2's non-IEEE `0x7FFF_FFFF`/`0xFFFF_FFFF` finite max floats
             // and denormal-to-zero semantics with zero NaN miscompares):
@@ -5209,6 +6129,7 @@ fn emit_upper(
             a.mov_mr32(Reg::Rbp, OFF_CLIP_P_BITS, Reg::Rcx);
         }
     }
+    *dirty_vf = dirty_vf_cell.get();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5222,7 +6143,9 @@ fn emit_lower(
     is_vu1: bool,
     step_checked: bool,
     commit_status: bool,
-    pinned: &PinnedVfs,
+    alloc: &VuBlockAlloc,
+    dirty_vf: &mut u32,
+    dirty_vi: &mut u16,
     vfc: &mut VuVfCache,
     colds: &mut Vec<ColdFloat>,
 ) {
@@ -5236,8 +6159,8 @@ fn emit_lower(
             // by `emit_fdiv_pair_guard` at the start of `emit_pair`.
         }
         LowerOp::Div { fs, fsf, ft, ftf } => {
-            emit_load_vf_lane_u32(a, Reg::Rax, fs, fsf.index(), saved_vf);
-            emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf);
+            emit_load_vf_lane_u32(a, Reg::Rax, fs, fsf.index(), saved_vf, alloc, dirty_vf, vfc);
+            emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf, alloc, dirty_vf, vfc);
             // Result sign = (num ^ den) & 0x8000_0000 in Rcx.
             a.mov_rr32(Reg::Rcx, Reg::Rax);
             a.xor_rr32(Reg::Rcx, Reg::Rdx);
@@ -5298,7 +6221,7 @@ fn emit_lower(
             a.mov_mr64(Reg::Rbp, OFF_FDIV_READY_AT, Reg::Rax);
         }
         LowerOp::Sqrt { ft, ftf } => {
-            emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf);
+            emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf, alloc, dirty_vf, vfc);
             emit_fdiv_clear_flags(a);
             emit_fdiv_root_flags(a, Reg::Rdx);
             a.and_ri32(Reg::Rdx, 0x7FFF_FFFF);
@@ -5331,8 +6254,8 @@ fn emit_lower(
             a.mov_mr64(Reg::Rbp, OFF_FDIV_READY_AT, Reg::Rax);
         }
         LowerOp::Rsqrt { fs, fsf, ft, ftf } => {
-            emit_load_vf_lane_u32(a, Reg::Rax, fs, fsf.index(), saved_vf);
-            emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf);
+            emit_load_vf_lane_u32(a, Reg::Rax, fs, fsf.index(), saved_vf, alloc, dirty_vf, vfc);
+            emit_load_vf_lane_u32(a, Reg::Rdx, ft, ftf.index(), saved_vf, alloc, dirty_vf, vfc);
             a.mov_rr32(Reg::Rcx, Reg::Rax);
             a.and_ri32(Reg::Rcx, 0x8000_0000);
             emit_fdiv_clear_flags(a);
@@ -5382,151 +6305,153 @@ fn emit_lower(
         }
         LowerOp::Iadd { id, is, it } => {
             if (id & 0x0F) != 0 {
-                a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
-                a.movzx_rm16(Reg::Rdx, Reg::R12, vi_off(it));
-                a.add_rr32(Reg::Rax, Reg::Rdx);
-                a.mov_mr16(Reg::R12, vi_off(id), Reg::Rax);
+                emit_read_vi_into(a, Reg::Rax, is, alloc);
+                let rt = emit_read_vi(a, Reg::Rdx, it, alloc);
+                a.add_rr32(Reg::Rax, rt);
+                emit_write_vi(a, id, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Isub { id, is, it } => {
             if (id & 0x0F) != 0 {
-                a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
-                a.movzx_rm16(Reg::Rdx, Reg::R12, vi_off(it));
-                a.sub_rr32(Reg::Rax, Reg::Rdx);
-                a.mov_mr16(Reg::R12, vi_off(id), Reg::Rax);
+                emit_read_vi_into(a, Reg::Rax, is, alloc);
+                let rt = emit_read_vi(a, Reg::Rdx, it, alloc);
+                a.sub_rr32(Reg::Rax, rt);
+                emit_write_vi(a, id, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Iaddi { it, is, imm } => {
             if (it & 0x0F) != 0 {
-                a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+                emit_read_vi_into(a, Reg::Rax, is, alloc);
                 if imm != 0 {
                     a.add_ri32(Reg::Rax, i32::from(imm));
                 }
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rax);
+                emit_write_vi(a, it, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Iaddiu { it, is, imm } => {
             if (it & 0x0F) != 0 {
-                a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+                emit_read_vi_into(a, Reg::Rax, is, alloc);
                 let v = i32::from(imm & 0x7FFF);
                 if v != 0 {
                     a.add_ri32(Reg::Rax, v);
                 }
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rax);
+                emit_write_vi(a, it, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Isubiu { it, is, imm } => {
             if (it & 0x0F) != 0 {
-                a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+                emit_read_vi_into(a, Reg::Rax, is, alloc);
                 let v = i32::from(imm & 0x7FFF);
                 if v != 0 {
                     a.sub_ri32(Reg::Rax, v);
                 }
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rax);
+                emit_write_vi(a, it, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Iand { id, is, it } => {
             if (id & 0x0F) != 0 {
-                a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
-                a.movzx_rm16(Reg::Rdx, Reg::R12, vi_off(it));
-                a.and_rr32(Reg::Rax, Reg::Rdx);
-                a.mov_mr16(Reg::R12, vi_off(id), Reg::Rax);
+                emit_read_vi_into(a, Reg::Rax, is, alloc);
+                let rt = emit_read_vi(a, Reg::Rdx, it, alloc);
+                a.and_rr32(Reg::Rax, rt);
+                emit_write_vi(a, id, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Ior { id, is, it } => {
             if (id & 0x0F) != 0 {
-                a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
-                a.movzx_rm16(Reg::Rdx, Reg::R12, vi_off(it));
-                a.or_rr32(Reg::Rax, Reg::Rdx);
-                a.mov_mr16(Reg::R12, vi_off(id), Reg::Rax);
+                emit_read_vi_into(a, Reg::Rax, is, alloc);
+                let rt = emit_read_vi(a, Reg::Rdx, it, alloc);
+                a.or_rr32(Reg::Rax, rt);
+                emit_write_vi(a, id, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Move { dest, ft, fs } => {
             if (ft & 0x1F) != 0 {
-                let from = emit_read_vf_lower(a, fs, saved_vf, pinned, vfc);
-                if from != Xmm::Xmm0 {
+                let from = emit_read_vf_lower(a, fs, saved_vf, alloc, vfc);
+                if from != Xmm::Xmm0 && !a.avx2 {
                     a.movaps_xx(Xmm::Xmm0, from);
+                    emit_write_vf(a, ft, dest, Xmm::Xmm0, alloc, dirty_vf, vfc);
+                } else {
+                    emit_write_vf(a, ft, dest, from, alloc, dirty_vf, vfc);
                 }
-                emit_write_vf(a, ft, dest, Xmm::Xmm0, vfc);
             }
         }
         LowerOp::Mr32 { dest, ft, fs } => {
             if (ft & 0x1F) != 0 {
-                let from = emit_read_vf_lower(a, fs, saved_vf, pinned, vfc);
+                let from = emit_read_vf_lower(a, fs, saved_vf, alloc, vfc);
                 if from != Xmm::Xmm0 {
                     a.movaps_xx(Xmm::Xmm0, from);
                 }
                 a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0x39); // [y, z, w, x]
-                emit_write_vf(a, ft, dest, Xmm::Xmm0, vfc);
+                emit_write_vf(a, ft, dest, Xmm::Xmm0, alloc, dirty_vf, vfc);
             }
         }
         LowerOp::Lq { dest, ft, is, offset } => {
             if (ft & 0x1F) != 0 {
-                a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+                emit_read_vi_into(a, Reg::Rax, is, alloc);
                 if offset != 0 {
                     a.add_ri32(Reg::Rax, i32::from(offset));
                 }
                 a.and_ri32(Reg::Rax, data_qw_mask);
                 a.shl_ri32(Reg::Rax, 4);
-                emit_lq(a, ft, dest, vfc);
+                emit_lq(a, ft, dest, alloc, dirty_vf, vfc);
             }
         }
         LowerOp::Sq { dest, fs, it, offset } => {
-            a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(it));
+            emit_read_vi_into(a, Reg::Rax, it, alloc);
             if offset != 0 {
                 a.add_ri32(Reg::Rax, i32::from(offset));
             }
             a.and_ri32(Reg::Rax, data_qw_mask);
             a.shl_ri32(Reg::Rax, 4);
-            let from = emit_read_vf_lower(a, fs, saved_vf, pinned, vfc);
+            let from = emit_read_vf_lower(a, fs, saved_vf, alloc, vfc);
             emit_sq(a, dest, from);
         }
         LowerOp::Lqi { dest, ft, is } => {
-            a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+            emit_read_vi_into(a, Reg::Rax, is, alloc);
             if (is & 0x0F) != 0 {
                 a.mov_rr32(Reg::Rdx, Reg::Rax);
                 a.add_ri32(Reg::Rdx, 1);
-                a.mov_mr16(Reg::R12, vi_off(is), Reg::Rdx);
+                emit_write_vi(a, is, Reg::Rdx, alloc, dirty_vi);
             }
             if (ft & 0x1F) != 0 {
                 a.and_ri32(Reg::Rax, data_qw_mask);
                 a.shl_ri32(Reg::Rax, 4);
-                emit_lq(a, ft, dest, vfc);
+                emit_lq(a, ft, dest, alloc, dirty_vf, vfc);
             }
         }
         LowerOp::Sqi { dest, fs, it } => {
-            a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(it));
+            emit_read_vi_into(a, Reg::Rax, it, alloc);
             if (it & 0x0F) != 0 {
                 a.mov_rr32(Reg::Rdx, Reg::Rax);
                 a.add_ri32(Reg::Rdx, 1);
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rdx);
+                emit_write_vi(a, it, Reg::Rdx, alloc, dirty_vi);
             }
             a.and_ri32(Reg::Rax, data_qw_mask);
             a.shl_ri32(Reg::Rax, 4);
-            let from = emit_read_vf_lower(a, fs, saved_vf, pinned, vfc);
+            let from = emit_read_vf_lower(a, fs, saved_vf, alloc, vfc);
             emit_sq(a, dest, from);
         }
         LowerOp::Lqd { dest, ft, is } => {
-            a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+            emit_read_vi_into(a, Reg::Rax, is, alloc);
             a.sub_ri32(Reg::Rax, 1);
             if (is & 0x0F) != 0 {
-                a.mov_mr16(Reg::R12, vi_off(is), Reg::Rax);
+                emit_write_vi(a, is, Reg::Rax, alloc, dirty_vi);
             }
             if (ft & 0x1F) != 0 {
                 a.and_ri32(Reg::Rax, data_qw_mask);
                 a.shl_ri32(Reg::Rax, 4);
-                emit_lq(a, ft, dest, vfc);
+                emit_lq(a, ft, dest, alloc, dirty_vf, vfc);
             }
         }
         LowerOp::Sqd { dest, fs, it } => {
-            a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(it));
+            emit_read_vi_into(a, Reg::Rax, it, alloc);
             a.sub_ri32(Reg::Rax, 1);
             if (it & 0x0F) != 0 {
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rax);
+                emit_write_vi(a, it, Reg::Rax, alloc, dirty_vi);
             }
             a.and_ri32(Reg::Rax, data_qw_mask);
             a.shl_ri32(Reg::Rax, 4);
-            let from = emit_read_vf_lower(a, fs, saved_vf, pinned, vfc);
+            let from = emit_read_vf_lower(a, fs, saved_vf, alloc, vfc);
             emit_sq(a, dest, from);
         }
         LowerOp::Mtir { it, fs, fsf } => {
@@ -5535,64 +6460,65 @@ fn emit_lower(
                 if saved_vf == Some(r) {
                     a.movzx_rm16(Reg::Rax, Reg::Rbp, OFF_SNAP_VF + (fsf.index() as i32) * 4);
                 } else {
+                    emit_flush_vf_reg(a, r, alloc, dirty_vf, vfc);
                     a.movzx_rm16(Reg::Rax, Reg::Rbx, vf_off(r) + (fsf.index() as i32) * 4);
                 }
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rax);
+                emit_write_vi(a, it, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Mfir { dest, ft, is } => {
             if (ft & 0x1F) != 0 {
-                a.movsx_rm16_32(Reg::Rax, Reg::R12, vi_off(is));
+                emit_read_vi_sext32(a, Reg::Rax, is, alloc);
                 a.movd_xr32(Xmm::Xmm0, Reg::Rax);
                 a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0x00);
-                emit_write_vf(a, ft, dest, Xmm::Xmm0, vfc);
+                emit_write_vf(a, ft, dest, Xmm::Xmm0, alloc, dirty_vf, vfc);
             }
         }
         LowerOp::Ilw { dest, it, is, offset } => {
             if (it & 0x0F) != 0 {
                 let lane = first_mask_lane(dest);
-                a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+                emit_read_vi_into(a, Reg::Rax, is, alloc);
                 if offset != 0 {
                     a.add_ri32(Reg::Rax, i32::from(offset));
                 }
                 a.and_ri32(Reg::Rax, data_qw_mask);
                 a.shl_ri32(Reg::Rax, 4);
                 a.movzx_rm16_sib(Reg::Rdx, Reg::R15, Reg::Rax, 0, (lane as i32) * 4);
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rdx);
+                emit_write_vi(a, it, Reg::Rdx, alloc, dirty_vi);
             }
         }
         LowerOp::Ilwr { dest, it, is } => {
             if (it & 0x0F) != 0 {
                 let lane = first_mask_lane(dest);
-                a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+                emit_read_vi_into(a, Reg::Rax, is, alloc);
                 a.and_ri32(Reg::Rax, data_qw_mask);
                 a.shl_ri32(Reg::Rax, 4);
                 a.movzx_rm16_sib(Reg::Rdx, Reg::R15, Reg::Rax, 0, (lane as i32) * 4);
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rdx);
+                emit_write_vi(a, it, Reg::Rdx, alloc, dirty_vi);
             }
         }
         LowerOp::Isw { dest, it, is, offset } => {
-            a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+            emit_read_vi_into(a, Reg::Rax, is, alloc);
             if offset != 0 {
                 a.add_ri32(Reg::Rax, i32::from(offset));
             }
             a.and_ri32(Reg::Rax, data_qw_mask);
             a.shl_ri32(Reg::Rax, 4);
-            a.movzx_rm16(Reg::Rdx, Reg::R12, vi_off(it));
+            let rt = emit_read_vi(a, Reg::Rdx, it, alloc);
             for lane in 0..4 {
                 if dest.lane(lane) {
-                    a.mov_mr32_sib(Reg::R15, Reg::Rax, 0, (lane as i32) * 4, Reg::Rdx);
+                    a.mov_mr32_sib(Reg::R15, Reg::Rax, 0, (lane as i32) * 4, rt);
                 }
             }
         }
         LowerOp::Iswr { dest, it, is } => {
-            a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+            emit_read_vi_into(a, Reg::Rax, is, alloc);
             a.and_ri32(Reg::Rax, data_qw_mask);
             a.shl_ri32(Reg::Rax, 4);
-            a.movzx_rm16(Reg::Rdx, Reg::R12, vi_off(it));
+            let rt = emit_read_vi(a, Reg::Rdx, it, alloc);
             for lane in 0..4 {
                 if dest.lane(lane) {
-                    a.mov_mr32_sib(Reg::R15, Reg::Rax, 0, (lane as i32) * 4, Reg::Rdx);
+                    a.mov_mr32_sib(Reg::R15, Reg::Rax, 0, (lane as i32) * 4, rt);
                 }
             }
         }
@@ -5605,7 +6531,7 @@ fn emit_lower(
             if (it & 0x0F) != 0 {
                 a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_CLIP_FLAGS);
                 a.and_ri32(Reg::Rax, 0x0FFF);
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rax);
+                emit_write_vi(a, it, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Fcand { imm24 } => {
@@ -5614,7 +6540,7 @@ fn emit_lower(
             a.test_ri32(Reg::Rax, imm24 & 0x00FF_FFFF);
             a.setcc(Cc::Ne, Reg::Rax);
             a.movzx_rr8_32(Reg::Rax, Reg::Rax);
-            a.mov_mr16(Reg::R12, vi_off(1), Reg::Rax);
+            emit_write_vi(a, 1, Reg::Rax, alloc, dirty_vi);
         }
         LowerOp::Fcor { imm24 } => {
             emit_commit_clip(a, cycle_idx);
@@ -5624,7 +6550,7 @@ fn emit_lower(
             a.cmp_ri32(Reg::Rax, 0x00FF_FFFF);
             a.setcc(Cc::E, Reg::Rax);
             a.movzx_rr8_32(Reg::Rax, Reg::Rax);
-            a.mov_mr16(Reg::R12, vi_off(1), Reg::Rax);
+            emit_write_vi(a, 1, Reg::Rax, alloc, dirty_vi);
         }
         LowerOp::Fceq { imm24 } => {
             emit_commit_clip(a, cycle_idx);
@@ -5633,7 +6559,7 @@ fn emit_lower(
             a.cmp_ri32(Reg::Rax, (imm24 & 0x00FF_FFFF) as i32);
             a.setcc(Cc::E, Reg::Rax);
             a.movzx_rr8_32(Reg::Rax, Reg::Rax);
-            a.mov_mr16(Reg::R12, vi_off(1), Reg::Rax);
+            emit_write_vi(a, 1, Reg::Rax, alloc, dirty_vi);
         }
         LowerOp::Fmand { it, is } => {
             emit_commit_mac(a, cycle_idx, commit_status);
@@ -5641,27 +6567,23 @@ fn emit_lower(
                 if (is & 0x0F) == 0 {
                     a.xor_rr32(Reg::Rax, Reg::Rax);
                 } else {
-                    a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+                    emit_read_vi_into(a, Reg::Rax, is, alloc);
                     a.mov_rm32(Reg::Rdx, Reg::Rbp, OFF_MAC_FLAGS);
                     a.and_rr32(Reg::Rax, Reg::Rdx);
                 }
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rax);
+                emit_write_vi(a, it, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Fmeq { it, is } => {
             emit_commit_mac(a, cycle_idx, commit_status);
             if (it & 0x0F) != 0 {
-                if (is & 0x0F) == 0 {
-                    a.xor_rr32(Reg::Rax, Reg::Rax);
-                } else {
-                    a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
-                }
+                emit_read_vi_into(a, Reg::Rax, is, alloc);
                 a.mov_rm32(Reg::Rdx, Reg::Rbp, OFF_MAC_FLAGS);
                 a.and_ri32(Reg::Rdx, 0xFFFF);
                 a.cmp_rr32(Reg::Rax, Reg::Rdx);
                 a.setcc(Cc::E, Reg::Rax);
                 a.movzx_rr8_32(Reg::Rax, Reg::Rax);
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rax);
+                emit_write_vi(a, it, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Fmor { it, is } => {
@@ -5669,24 +6591,24 @@ fn emit_lower(
             if (it & 0x0F) != 0 {
                 a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_MAC_FLAGS);
                 if (is & 0x0F) != 0 {
-                    a.movzx_rm16(Reg::Rdx, Reg::R12, vi_off(is));
-                    a.or_rr32(Reg::Rax, Reg::Rdx);
+                    let rs = emit_read_vi(a, Reg::Rdx, is, alloc);
+                    a.or_rr32(Reg::Rax, rs);
                 }
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rax);
+                emit_write_vi(a, it, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Xitop { it } => {
             if (it & 0x0F) != 0 {
                 a.movzx_rm16(Reg::Rax, Reg::Rbp, OFF_VIF_ITOP);
                 a.and_ri32(Reg::Rax, 0x03FF);
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rax);
+                emit_write_vi(a, it, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::Xtop { it } => {
             if is_vu1 && (it & 0x0F) != 0 {
                 a.movzx_rm16(Reg::Rax, Reg::Rbp, OFF_VIF_TOP);
                 a.and_ri32(Reg::Rax, 0x03FF);
-                a.mov_mr16(Reg::R12, vi_off(it), Reg::Rax);
+                emit_write_vi(a, it, Reg::Rax, alloc, dirty_vi);
             }
         }
         LowerOp::WaitP => {
@@ -5697,10 +6619,13 @@ fn emit_lower(
             if (ft & 0x1F) != 0 {
                 a.movss_xm(Xmm::Xmm0, Reg::Rbp, OFF_P_REG);
                 a.shufps_xxi(Xmm::Xmm0, Xmm::Xmm0, 0x00);
-                emit_write_vf(a, ft, dest, Xmm::Xmm0, vfc);
+                emit_write_vf(a, ft, dest, Xmm::Xmm0, alloc, dirty_vf, vfc);
             }
         }
         LowerOp::Efu { op, fs, fsf } => {
+            // Flush all dirty dynamic VF slots before calling `jit_efu_helper`, which
+            // reads `vf[fs]` from memory and clobbers caller-saved XMMs.
+            vfc.flush_and_clear(a);
             // Save live `Xmm11` (`acc`) and optional step-checked `R8` before calling
             // `jit_efu_helper(src_vf_ptr, op_tag, fsf)` (`Rsp % 16 == 0`).
             a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
@@ -5760,13 +6685,24 @@ fn emit_efu_pair_guard(
     step_checked: bool,
     delay_fallthrough: Option<u16>,
     is_efu: bool,
-    stall_limit_exits: &mut Vec<(Label, u16, usize, Option<u16>)>,
-    fdiv_near_limit_exits: &mut Vec<(Label, u16, usize, Option<u16>, bool)>,
+    dirty_vf: u32,
+    dirty_vi: u16,
+    vf_snap: VfSnap,
+    stall_limit_exits: &mut Vec<LimitExitEntry>,
+    fdiv_near_limit_exits: &mut Vec<FdivNearLimitExitEntry>,
 ) {
     let lbl_ok = a.new_label();
     let lbl_ready = a.new_label();
     let lbl_stall_limit = a.new_label();
-    stall_limit_exits.push((lbl_stall_limit, cur_pc, cycle_idx as usize, delay_fallthrough));
+    stall_limit_exits.push((
+        lbl_stall_limit,
+        cur_pc,
+        cycle_idx as usize,
+        delay_fallthrough,
+        dirty_vf,
+        dirty_vi,
+        vf_snap,
+    ));
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_EFU_READY_AT);
     // If efu_ready_at == u64::MAX (idle), rdx + 1 == 0.
     a.lea_mem(Reg::Rcx, Reg::Rdx, 1);
@@ -5790,6 +6726,9 @@ fn emit_efu_pair_guard(
             cycle_idx as usize,
             delay_fallthrough,
             false,
+            dirty_vf,
+            dirty_vi,
+            vf_snap,
         ));
         a.lea_mem(Reg::Rax, Reg::Rdx, remaining_cycles);
         a.cmp_rr64(Reg::Rax, Reg::R14);
@@ -5822,13 +6761,24 @@ fn emit_fdiv_pair_guard(
     step_checked: bool,
     delay_fallthrough: Option<u16>,
     clear_ready_at: bool,
-    stall_limit_exits: &mut Vec<(Label, u16, usize, Option<u16>)>,
-    fdiv_near_limit_exits: &mut Vec<(Label, u16, usize, Option<u16>, bool)>,
+    dirty_vf: u32,
+    dirty_vi: u16,
+    vf_snap: VfSnap,
+    stall_limit_exits: &mut Vec<LimitExitEntry>,
+    fdiv_near_limit_exits: &mut Vec<FdivNearLimitExitEntry>,
 ) {
     let lbl_ok = a.new_label();
     let lbl_commit = a.new_label();
     let lbl_stall_limit = a.new_label();
-    stall_limit_exits.push((lbl_stall_limit, cur_pc, cycle_idx as usize, delay_fallthrough));
+    stall_limit_exits.push((
+        lbl_stall_limit,
+        cur_pc,
+        cycle_idx as usize,
+        delay_fallthrough,
+        dirty_vf,
+        dirty_vi,
+        vf_snap,
+    ));
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_FDIV_READY_AT);
     // If fdiv_ready_at == u64::MAX (idle), rdx + 1 == 0 (64-bit).
     a.lea_mem(Reg::Rcx, Reg::Rdx, 1);
@@ -5853,6 +6803,9 @@ fn emit_fdiv_pair_guard(
             cycle_idx as usize,
             delay_fallthrough,
             true,
+            dirty_vf,
+            dirty_vi,
+            vf_snap,
         ));
         a.lea_mem(Reg::Rax, Reg::Rdx, remaining_cycles);
         a.cmp_rr64(Reg::Rax, Reg::R14);
@@ -5876,7 +6829,14 @@ fn emit_fdiv_pair_guard(
     a.bind(lbl_ok);
 }
 
-fn emit_branch_target(a: &mut Asm, br: LowerOp, br_pc: u16, code_mask: u16) {
+fn emit_branch_target(
+    a: &mut Asm,
+    br: LowerOp,
+    br_pc: u16,
+    code_mask: u16,
+    alloc: &VuBlockAlloc,
+    dirty_vi: &mut u16,
+) {
     let pc_after = br_pc.wrapping_add(8) & code_mask;
     let fallthrough = pc_after.wrapping_add(8) & code_mask;
     let rel_target = |offset: i16| -> u32 {
@@ -5890,32 +6850,40 @@ fn emit_branch_target(a: &mut Asm, br: LowerOp, br_pc: u16, code_mask: u16) {
         LowerOp::BranchAndLink { it, offset } => {
             if (it & 0x0F) != 0 {
                 let link = fallthrough >> 3;
-                a.mov_mi16(Reg::R12, vi_off(it), link);
+                emit_write_vi_imm16(a, it, link, alloc, dirty_vi);
             }
             a.mov_mi32(Reg::Rbp, OFF_BR_TARGET, rel_target(offset));
         }
         LowerOp::Ibeq { is, it, offset } => {
             a.mov_ri32(Reg::Rcx, u32::from(fallthrough));
             a.mov_ri32(Reg::Rsi, rel_target(offset));
-            a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
-            a.movzx_rm16(Reg::Rdx, Reg::R12, vi_off(it));
-            a.cmp_rr32(Reg::Rax, Reg::Rdx);
+            let rs = emit_read_vi(a, Reg::Rax, is, alloc);
+            if (it & 0x0F) == 0 {
+                a.cmp_ri32(rs, 0);
+            } else {
+                let rt = emit_read_vi(a, Reg::Rdx, it, alloc);
+                a.cmp_rr32(rs, rt);
+            }
             a.cmovcc32(Cc::E, Reg::Rcx, Reg::Rsi);
             a.mov_mr32(Reg::Rbp, OFF_BR_TARGET, Reg::Rcx);
         }
         LowerOp::Ibne { is, it, offset } => {
             a.mov_ri32(Reg::Rcx, u32::from(fallthrough));
             a.mov_ri32(Reg::Rsi, rel_target(offset));
-            a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
-            a.movzx_rm16(Reg::Rdx, Reg::R12, vi_off(it));
-            a.cmp_rr32(Reg::Rax, Reg::Rdx);
+            let rs = emit_read_vi(a, Reg::Rax, is, alloc);
+            if (it & 0x0F) == 0 {
+                a.cmp_ri32(rs, 0);
+            } else {
+                let rt = emit_read_vi(a, Reg::Rdx, it, alloc);
+                a.cmp_rr32(rs, rt);
+            }
             a.cmovcc32(Cc::Ne, Reg::Rcx, Reg::Rsi);
             a.mov_mr32(Reg::Rbp, OFF_BR_TARGET, Reg::Rcx);
         }
         LowerOp::Ibltz { is, offset } => {
             a.mov_ri32(Reg::Rcx, u32::from(fallthrough));
             a.mov_ri32(Reg::Rsi, rel_target(offset));
-            a.movsx_rm16_32(Reg::Rax, Reg::R12, vi_off(is));
+            emit_read_vi_sext32(a, Reg::Rax, is, alloc);
             a.cmp_ri32(Reg::Rax, 0);
             a.cmovcc32(Cc::L, Reg::Rcx, Reg::Rsi);
             a.mov_mr32(Reg::Rbp, OFF_BR_TARGET, Reg::Rcx);
@@ -5923,7 +6891,7 @@ fn emit_branch_target(a: &mut Asm, br: LowerOp, br_pc: u16, code_mask: u16) {
         LowerOp::Ibgtz { is, offset } => {
             a.mov_ri32(Reg::Rcx, u32::from(fallthrough));
             a.mov_ri32(Reg::Rsi, rel_target(offset));
-            a.movsx_rm16_32(Reg::Rax, Reg::R12, vi_off(is));
+            emit_read_vi_sext32(a, Reg::Rax, is, alloc);
             a.cmp_ri32(Reg::Rax, 0);
             a.cmovcc32(Cc::G, Reg::Rcx, Reg::Rsi);
             a.mov_mr32(Reg::Rbp, OFF_BR_TARGET, Reg::Rcx);
@@ -5931,7 +6899,7 @@ fn emit_branch_target(a: &mut Asm, br: LowerOp, br_pc: u16, code_mask: u16) {
         LowerOp::Iblez { is, offset } => {
             a.mov_ri32(Reg::Rcx, u32::from(fallthrough));
             a.mov_ri32(Reg::Rsi, rel_target(offset));
-            a.movsx_rm16_32(Reg::Rax, Reg::R12, vi_off(is));
+            emit_read_vi_sext32(a, Reg::Rax, is, alloc);
             a.cmp_ri32(Reg::Rax, 0);
             a.cmovcc32(Cc::Le, Reg::Rcx, Reg::Rsi);
             a.mov_mr32(Reg::Rbp, OFF_BR_TARGET, Reg::Rcx);
@@ -5939,26 +6907,26 @@ fn emit_branch_target(a: &mut Asm, br: LowerOp, br_pc: u16, code_mask: u16) {
         LowerOp::Ibgez { is, offset } => {
             a.mov_ri32(Reg::Rcx, u32::from(fallthrough));
             a.mov_ri32(Reg::Rsi, rel_target(offset));
-            a.movsx_rm16_32(Reg::Rax, Reg::R12, vi_off(is));
+            emit_read_vi_sext32(a, Reg::Rax, is, alloc);
             a.cmp_ri32(Reg::Rax, 0);
             a.cmovcc32(Cc::Ge, Reg::Rcx, Reg::Rsi);
             a.mov_mr32(Reg::Rbp, OFF_BR_TARGET, Reg::Rcx);
         }
         LowerOp::Jr { is } => {
-            a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+            emit_read_vi_into(a, Reg::Rax, is, alloc);
             a.shl_ri32(Reg::Rax, 3);
             a.and_ri32(Reg::Rax, u32::from(code_mask));
             a.mov_mr32(Reg::Rbp, OFF_BR_TARGET, Reg::Rax);
         }
         LowerOp::Jalr { it, is } => {
             // Read `is` BEFORE writing `it` in case `it == is`.
-            a.movzx_rm16(Reg::Rax, Reg::R12, vi_off(is));
+            emit_read_vi_into(a, Reg::Rax, is, alloc);
             a.shl_ri32(Reg::Rax, 3);
             a.and_ri32(Reg::Rax, u32::from(code_mask));
             a.mov_mr32(Reg::Rbp, OFF_BR_TARGET, Reg::Rax);
             if (it & 0x0F) != 0 {
                 let link = fallthrough >> 3;
-                a.mov_mi16(Reg::R12, vi_off(it), link);
+                emit_write_vi_imm16(a, it, link, alloc, dirty_vi);
             }
         }
         _ => unreachable!("non-branch passed to emit_branch_target"),
@@ -7754,5 +8722,80 @@ mod tests {
         assert_eq!(run(2).blocks_compiled, full + 1);
         let end = run(1);
         assert_eq!((end.blocks_compiled, end.flushes), (full + 2, 0));
+    }
+
+    #[test]
+    fn vu0_fast_entry_handles_pending_hazards_mac_flags_and_matches_interpreter() {
+        let mut jit = VuJit::new(Unit::Vu0).expect("VuJit initializes");
+        let mut vu_ref = Vu::new(Unit::Vu0);
+        // Microprogram 0 (TPC 0): exercises write-back VF+VI regalloc in a 3-iter loop
+        // and ends with M+E so `run_to_end_with_release` and `take_exit_writes` both run.
+        let add = |fd: u32, fs: u32, ft: u32, ctrl: UpperCtrl| {
+            let mut w = (0xF << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 0x28;
+            if ctrl.e {
+                w |= 1 << 30;
+            }
+            if ctrl.m {
+                w |= 1 << 29;
+            }
+            w
+        };
+        let mul =
+            |fd: u32, fs: u32, ft: u32| (0xF << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 0x2A;
+        let sub =
+            |fd: u32, fs: u32, ft: u32| (0xF << 21) | (ft << 16) | (fs << 11) | (fd << 6) | 0x2C;
+        let nop_l = 0x8000_033Cu32;
+        vu_ref.write_micro_pair(0, enc_u_nop(UpperCtrl::default()), (0x08 << 25) | (1 << 16) | 3);
+        vu_ref.write_micro_pair(
+            1,
+            add(1, 1, 2, UpperCtrl::default()),
+            (0x40 << 25) | (1 << 16) | (1 << 11) | (0x1F << 6) | 0x32,
+        );
+        vu_ref.write_micro_pair(2, mul(3, 1, 4), (0x29 << 25) | (1 << 11) | (0x7FE & 0x7FF));
+        vu_ref.write_micro_pair(3, enc_u_nop(UpperCtrl::default()), nop_l);
+        vu_ref.write_micro_pair(
+            4,
+            add(5, 3, 2, UpperCtrl { e: true, m: true, ..Default::default() }),
+            nop_l,
+        );
+        vu_ref.write_micro_pair(5, sub(6, 5, 4), nop_l);
+        // Microprogram 1 (TPC 48, slot 6): immediately reads vf06 (hazard overlap with prog 0).
+        vu_ref.write_micro_pair(
+            6,
+            add(7, 6, 1, UpperCtrl { e: true, ..Default::default() }),
+            nop_l,
+        );
+        vu_ref.write_micro_pair(7, enc_u_nop(UpperCtrl::default()), nop_l);
+        vu_ref.vf[1] = [f(1.0), f(-2.0), f(0.5), f(4.0)];
+        vu_ref.vf[2] = [f(0.25), f(0.5), f(-1.0), f(2.0)];
+        vu_ref.vf[4] = [f(2.0), f(3.0), f(4.0), f(0.5)];
+        vu_ref.code_gen.0 = 42;
+
+        let mut vu_jit = vu_ref.clone();
+        for _ in 0..2 {
+            vu_ref.start_micro(0);
+            vu_jit.start_micro(0);
+            while vu_ref.running {
+                vu_ref.step_one_cycle();
+            }
+            let limit = vu_jit.at + 200;
+            jit.catch_up_until_cop2_ready_ex(&mut vu_jit, limit, false);
+            assert_eq!(vu_jit.at, vu_ref.at, "prog 0 cycle count");
+            assert_eq!(vu_jit.vf, vu_ref.vf, "prog 0 vf parity");
+            assert_eq!(vu_jit.vi, vu_ref.vi, "prog 0 vi parity");
+            assert_eq!(vu_jit.mac_flags, vu_ref.mac_flags, "prog 0 mac_flags");
+
+            // Start prog 1 immediately (0 idle cycles) so prog 0's vf06 hazard & MAC flags are live.
+            vu_ref.start_micro(48);
+            vu_jit.start_micro(48);
+            while vu_ref.running {
+                vu_ref.step_one_cycle();
+            }
+            jit.catch_up(&mut vu_jit, vu_ref.at);
+            assert_eq!(vu_jit.at, vu_ref.at, "prog 1 cycle count with live hazard");
+            assert_eq!(vu_jit.vf, vu_ref.vf, "prog 1 vf parity");
+            assert_eq!(vu_jit.mac_flags, vu_ref.mac_flags, "prog 1 mac_flags");
+            assert_eq!(vu_jit.status_flags, vu_ref.status_flags, "prog 1 status_flags");
+        }
     }
 }

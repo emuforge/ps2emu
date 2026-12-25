@@ -654,6 +654,20 @@ impl Asm {
         self.modrm_reg(dst.lo(), src.lo());
     }
 
+    pub fn movzx_rr16_32(&mut self, dst: Reg, src: Reg) {
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xB7);
+        self.modrm_reg(dst.lo(), src.lo());
+    }
+
+    pub fn movsx_rr16_32(&mut self, dst: Reg, src: Reg) {
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xBF);
+        self.modrm_reg(dst.lo(), src.lo());
+    }
+
     pub fn cmovcc32(&mut self, cc: Cc, dst: Reg, src: Reg) {
         self.rex(false, dst.hi(), 0, src.hi());
         self.emit(0x0F);
