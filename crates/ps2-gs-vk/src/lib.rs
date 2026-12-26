@@ -24,6 +24,8 @@ mod worker;
 
 use core::any::Any;
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -214,9 +216,11 @@ pub struct VulkanGsBackend {
     #[cfg(unix)]
     pending_released_ids: Vec<u32>,
     #[cfg(unix)]
-    pending_dmabuf: Option<mpsc::Receiver<Result<Option<DmabufFrame>, String>>>,
+    pending_dmabuf: VecDeque<mpsc::Receiver<Result<Option<DmabufFrame>, String>>>,
     #[cfg(unix)]
     pending_dmabuf_released_ids: Vec<u32>,
+    #[cfg(unix)]
+    dmabuf_pipeline_depth: usize,
 
     // EE-thread RT metadata mirror and CPU-side draw/VRAM batch staging.
     rt_meta: HashMap<RtKey, RtMeta>,
@@ -232,7 +236,7 @@ pub struct VulkanGsBackend {
     last_clut_gen: u64,
     last_clut_slot: u32,
     last_clut_slice_hash: Option<(u32, u16, bool, bool, u64)>,
-    last_tex0_state: Option<(u64, RtKey, Option<RtKey>)>,
+    last_tex0_state: Option<(u64, RtKey, Option<RtKey>, bool)>,
     last_rt_mark: Option<(RtKey, Psm, i32)>,
     last_zb_mark: Option<(ZbKey, Psm, bool)>,
     last_meta: Option<([u32; 8], u32)>,
@@ -254,6 +258,15 @@ pub struct VulkanGsBackend {
     /// 512-bit mask of VRAM pages overwritten in GPU `vram_buf` by RT->VRAM syncs
     /// (so CPU `Gs::vram` may lag GPU `vram_buf` for these pages until read back).
     gpu_overwritten_vram_pages: [u64; 8],
+    /// Monotonic display frame counter used by the texture-cache streaming filter.
+    tex_frame_index: u64,
+    /// Last display frame on which each VRAM page was written (`0` = never written).
+    page_last_write_frame: [u64; 512],
+    /// Display frame until which a frequently rewritten (streaming) VRAM page bypasses
+    /// `TextureCache` decoding and samples directly from GPU VRAM.
+    page_hot_until_frame: [u64; 512],
+    /// 512-bit mask of VRAM pages currently marked as streaming/hot.
+    hot_vram_pages: [u64; 8],
     /// Total GPU flushes executed (useful for diagnostics/benchmarks).
     pub flush_count: u64,
     /// Total hardware vertices rasterized.
@@ -323,9 +336,11 @@ impl VulkanGsBackend {
             #[cfg(unix)]
             pending_released_ids: Vec::with_capacity(8),
             #[cfg(unix)]
-            pending_dmabuf: None,
+            pending_dmabuf: VecDeque::with_capacity(4),
             #[cfg(unix)]
             pending_dmabuf_released_ids: Vec::with_capacity(8),
+            #[cfg(unix)]
+            dmabuf_pipeline_depth: 1,
             rt_meta: HashMap::new(),
             zb_meta: HashMap::new(),
             open_targets: None,
@@ -348,6 +363,10 @@ impl VulkanGsBackend {
             sampled_vram_pages: [0; 8],
             queued_rt_pages: [0; 8],
             gpu_overwritten_vram_pages: [0; 8],
+            tex_frame_index: 1,
+            page_last_write_frame: [0; 512],
+            page_hot_until_frame: [0; 512],
+            hot_vram_pages: [0; 8],
             flush_count: 0,
             total_vertices: 0,
             total_vram_upload_bytes: 0,
@@ -422,6 +441,15 @@ impl VulkanGsBackend {
         self.pending_dmabuf_released_ids.push(id);
     }
 
+    /// Configures the maximum number of in-flight frames (`1..=2`) overlapped
+    /// across the EE/GS DMA-BUF pipeline. Depth `1` is strictly 1-frame late;
+    /// depth `2` adapts between 1 and 2 frames so uneven heavy/light 30 Hz frames
+    /// do not stall the CPU thread on the prior GPU frame.
+    #[cfg(unix)]
+    pub fn set_dmabuf_pipeline_depth(&mut self, depth: usize) {
+        self.dmabuf_pipeline_depth = depth.clamp(1, 2);
+    }
+
     /// Tears down the external-memory shared buffer ring and waits for GPU idle.
     #[cfg(unix)]
     pub fn disable_sharing(&mut self) {
@@ -460,10 +488,10 @@ impl VulkanGsBackend {
         self.drain_pipelined();
         #[cfg(unix)]
         {
-            if let Some(rx) = self.pending_dmabuf.take()
-                && let Ok(Ok(Some(frame))) = rx.recv()
-            {
-                self.pending_dmabuf_released_ids.push(frame.id);
+            while let Some(rx) = self.pending_dmabuf.pop_front() {
+                if let Ok(Ok(Some(frame))) = rx.recv() {
+                    self.pending_dmabuf_released_ids.push(frame.id);
+                }
             }
             if let Some(rx) = self.pending_shared.take()
                 && let Ok(Ok(Some(_))) = rx.recv()
@@ -670,6 +698,46 @@ impl VulkanGsBackend {
         None
     }
 
+    /// Tracks per-page VRAM write frequency so frequently overwritten streaming
+    /// texture regions bypass `TextureCache` decode/allocation churn while
+    /// resident textures remain hardware-cached.
+    fn note_vram_pages_written(&mut self, pages: &[u64; 8]) {
+        const STREAM_WINDOW_FRAMES: u64 = 8;
+        const HOT_COOLDOWN_FRAMES: u64 = 30;
+        let now = self.tex_frame_index;
+        for (word_idx, &word) in pages.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let page = (word_idx << 6) | bit;
+                let prev = self.page_last_write_frame[page];
+                if prev != 0 && now.saturating_sub(prev) <= STREAM_WINDOW_FRAMES {
+                    self.page_hot_until_frame[page] = now.saturating_add(HOT_COOLDOWN_FRAMES);
+                    self.hot_vram_pages[word_idx] |= 1u64 << bit;
+                }
+                self.page_last_write_frame[page] = now;
+            }
+        }
+    }
+
+    /// Advances the per-display-frame counter and expires cooled-down streaming pages.
+    fn advance_tex_frame(&mut self) {
+        self.tex_frame_index = self.tex_frame_index.saturating_add(1);
+        let now = self.tex_frame_index;
+        for word_idx in 0..8 {
+            let mut w = self.hot_vram_pages[word_idx];
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let page = (word_idx << 6) | bit;
+                if self.page_hot_until_frame[page] <= now {
+                    self.hot_vram_pages[word_idx] &= !(1u64 << bit);
+                }
+            }
+        }
+    }
+
     /// Marks all VRAM pages covered by `(rt_key, psm, height_1x)` as overwritten
     /// in GPU `vram_buf` so subsequent `on_vram_write` calls re-upload CPU textures
     /// even when the CPU-side bytes match `cpu_vram_shadow`.
@@ -848,6 +916,7 @@ impl VulkanGsBackend {
         interlaced_frame: bool,
         odd_field: bool,
     ) -> Result<Option<SharedPresent>, String> {
+        self.advance_tex_frame();
         if let Some(rx) = self.pending_pipelined.take()
             && let Ok(Some((_, _, buf))) = rx.recv()
         {
@@ -894,6 +963,7 @@ impl VulkanGsBackend {
         interlaced_frame: bool,
         odd_field: bool,
     ) -> Result<Option<DmabufFrame>, String> {
+        self.advance_tex_frame();
         if let Some(rx) = self.pending_pipelined.take()
             && let Ok(Some((_, _, buf))) = rx.recv()
         {
@@ -901,7 +971,6 @@ impl VulkanGsBackend {
         }
         let batch = self.take_batch();
         let released_ids = std::mem::take(&mut self.pending_dmabuf_released_ids);
-        let prev_rx = self.pending_dmabuf.take();
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.cmd_tx
@@ -914,13 +983,36 @@ impl VulkanGsBackend {
                 reply: reply_tx,
             })
             .map_err(|_| "ps2-gs-vk worker thread disconnected".to_string())?;
-        self.pending_dmabuf = Some(reply_rx);
+        self.pending_dmabuf.push_back(reply_rx);
 
-        if let Some(rx) = prev_rx {
-            rx.recv().map_err(|_| "ps2-gs-vk worker thread disconnected".to_string())?
-        } else {
-            Ok(None)
+        // Adaptive 1-to-2 frame pipelining when `dmabuf_pipeline_depth == 2`:
+        // fast GPU frames return immediately at depth 1 (`try_recv`), while
+        // uneven 30 Hz heavy/light frames overlap up to depth 2 so light CPU
+        // frames do not stall waiting on the prior heavy GPU frame.
+        let depth = self.dmabuf_pipeline_depth.clamp(1, 2);
+        if self.pending_dmabuf.len() > depth {
+            if let Some(rx) = self.pending_dmabuf.pop_front() {
+                return rx
+                    .recv()
+                    .map_err(|_| "ps2-gs-vk worker thread disconnected".to_string())?;
+            }
+        } else if depth > 1
+            && self.pending_dmabuf.len() >= 2
+            && let Some(front) = self.pending_dmabuf.front()
+        {
+            match front.try_recv() {
+                Ok(res) => {
+                    let _ = self.pending_dmabuf.pop_front();
+                    return res;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let _ = self.pending_dmabuf.pop_front();
+                    return Err("ps2-gs-vk worker thread disconnected".to_string());
+                }
+            }
         }
+        Ok(None)
     }
 
     fn render_display_impl(
@@ -932,6 +1024,7 @@ impl VulkanGsBackend {
         out_rgba: &mut Vec<u8>,
         pipelined: bool,
     ) -> Option<(u32, u32)> {
+        self.advance_tex_frame();
         self.ensure_initial_vram_uploaded(vram);
         if !pipelined {
             self.drain_pipelined();
@@ -991,7 +1084,13 @@ impl VulkanGsBackend {
         let Some(open) = self.open_targets.take() else {
             return;
         };
-        let bottom = (self.open_max_sy >> 4).min(open.scissor_y1) + 1;
+        if self.open_max_sy <= 0 {
+            self.open_max_sy = i32::MIN;
+            return;
+        }
+        // `open_max_sy` is the exclusive bottom edge in 12.4 fixed point (sprites and
+        // top-left triangles exclude their exact bottom coordinate; points/lines add 16).
+        let bottom = ((self.open_max_sy.saturating_sub(1)) >> 4).min(open.scissor_y1) + 1;
         self.open_max_sy = i32::MIN;
         let lines = bottom.clamp(0, RT_HEIGHT_1X as i32) as u32;
         if let Some(rt) = self.rt_meta.get_mut(&open.rt_key) {
@@ -1045,6 +1144,9 @@ impl VulkanGsBackend {
                         psm,
                     });
                     self.mark_gpu_vram_overwritten(key, psm, height_1x);
+                    let span = Self::rt_page_span(key.fbw_blocks, psm, height_1x);
+                    let written = page_range_mask(key.fbp_pages, span);
+                    self.note_vram_pages_written(&written);
                     self.pending_dirty_rts.remove(&key);
                     if let Some(rt) = self.rt_meta.get_mut(&key) {
                         rt.dirty_in_vram = false;
@@ -1058,6 +1160,7 @@ impl VulkanGsBackend {
                     });
                     let span = page_span(key.fbw_blocks, psm, height_1x);
                     let written = page_range_mask(key.zbp_pages, span);
+                    self.note_vram_pages_written(&written);
                     for (dst, src) in self.gpu_overwritten_vram_pages.iter_mut().zip(written) {
                         *dst |= src;
                     }
@@ -1329,8 +1432,28 @@ impl GsBackend for VulkanGsBackend {
             self.last_rt_mark = None;
             self.rebuild_dirty_rt_pages();
         }
+        // CPU VRAM writes that overlap a GPU depth target make CPU VRAM newer than
+        // that depth target: drop its `zb_meta` entry so a subsequent textured draw
+        // over those pages never overwrites the freshly uploaded CPU texture with
+        // stale depth data via `SyncDepthToVram`, and any later depth-buffered draw
+        // re-syncs fresh VRAM via `SyncVramToDepth`.
+        if !self.zb_meta.is_empty() {
+            self.note_drawn_lines();
+            let prev_zb_len = self.zb_meta.len();
+            self.zb_meta.retain(|&zk, zb| {
+                let eff_h = if zb.drawn_height_1x > 0 { zb.drawn_height_1x } else { RT_HEIGHT_1X };
+                let span = page_span(zk.fbw_blocks, zb.psm, eff_h);
+                let end = (zk.zbp_pages + span).min(512);
+                !(zk.zbp_pages..end).any(|p| (changed[(p >> 6) as usize] & (1u64 << (p & 63))) != 0)
+            });
+            if self.zb_meta.len() != prev_zb_len {
+                self.close_open_draw_runs();
+                self.last_zb_mark = None;
+            }
+        }
         // Stage modified 256-byte block runs directly from hot `Gs::vram` into
         // the lent Vulkan `HostUpload` buffer (zero `cpu_vram_shadow` copy).
+        self.note_vram_pages_written(&changed);
         self.stage_dirty_vram_blocks(vram, changed, dirty_blocks);
         if self.batch.vram_stage.len() >= 4 * 1024 * 1024 {
             self.submit_batch_async();
@@ -1382,14 +1505,15 @@ impl GsBackend for VulkanGsBackend {
         // at full `render_scale`x resolution instead of downsampling to 1x VRAM. Otherwise,
         // fall back to deferred 1x RT->VRAM sync for format-reinterpreted/swizzled RTTs.
         let tex0 = Tex0Config::from_u64(prim.ctx.tex0);
-        let sampled_rt = if prim.attrs.textured {
-            if let Some((prev_tex0, prev_dst, prev_sampled)) = self.last_tex0_state
+        let (sampled_rt, tex_is_hot) = if prim.attrs.textured {
+            if let Some((prev_tex0, prev_dst, prev_sampled, prev_hot)) = self.last_tex0_state
                 && prev_tex0 == prim.ctx.tex0
                 && prev_dst == rt_key
             {
-                prev_sampled
+                (prev_sampled, prev_hot)
             } else {
                 let direct = self.find_direct_sample_rt(tex0, rt_key);
+                let mut is_hot = false;
                 if direct.is_none() {
                     let tex_mask = ps2_gs::vram::rect_page_mask(
                         tex0.tbp0,
@@ -1401,30 +1525,34 @@ impl GsBackend for VulkanGsBackend {
                         tex0.height,
                     );
                     let hits_dirty_rt = (0..8).any(|w| (self.dirty_rt_pages[w] & tex_mask[w]) != 0);
-                    let hits_dirty_zb = self.zb_meta.iter().any(|(&zk, zb)| {
-                        if !zb.dirty_in_vram {
-                            return false;
-                        }
-                        let h = zb.drawn_height_1x.max(RT_HEIGHT_1X);
-                        let span = page_span(zk.fbw_blocks, zb.psm, h);
-                        let end = (zk.zbp_pages + span).min(512);
-                        (zk.zbp_pages..end)
-                            .any(|p| (tex_mask[(p >> 6) as usize] & (1u64 << (p & 63))) != 0)
-                    });
+                    let mut hits_dirty_zb = false;
+                    if !hits_dirty_rt && self.zb_meta.values().any(|zb| zb.dirty_in_vram) {
+                        self.note_drawn_lines();
+                        hits_dirty_zb = self.zb_meta.iter().any(|(&zk, zb)| {
+                            if !zb.dirty_in_vram || zb.drawn_height_1x == 0 {
+                                return false;
+                            }
+                            let span = page_span(zk.fbw_blocks, zb.psm, zb.drawn_height_1x);
+                            let end = (zk.zbp_pages + span).min(512);
+                            (zk.zbp_pages..end)
+                                .any(|p| (tex_mask[(p >> 6) as usize] & (1u64 << (p & 63))) != 0)
+                        });
+                    }
                     if hits_dirty_rt || hits_dirty_zb {
                         self.sync_dirty_targets(&tex_mask);
                     }
+                    is_hot = (0..8).any(|w| (self.hot_vram_pages[w] & tex_mask[w]) != 0);
                     // Record exact sampled VRAM pages so a later overlapping CPU upload triggers a flush.
                     for (dst, src) in self.sampled_vram_pages.iter_mut().zip(tex_mask) {
                         *dst |= src;
                     }
                 }
-                self.last_tex0_state = Some((prim.ctx.tex0, rt_key, direct));
-                direct
+                self.last_tex0_state = Some((prim.ctx.tex0, rt_key, direct, is_hot));
+                (direct, is_hot)
             }
         } else {
             self.last_tex0_state = None;
-            None
+            (None, false)
         };
 
         let test = TestConfig::from_u64(prim.ctx.test);
@@ -1524,8 +1652,16 @@ impl GsBackend for VulkanGsBackend {
             self.note_drawn_lines();
             self.open_targets = Some(open);
         }
+        let sy_pad = if matches!(
+            prim.attrs.prim_type,
+            PrimType::Point | PrimType::Line | PrimType::LineStrip
+        ) {
+            16
+        } else {
+            0
+        };
         for v in &prim.vertices[..usize::from(prim.vertex_count).min(3)] {
-            self.open_max_sy = self.open_max_sy.max(v.sy);
+            self.open_max_sy = self.open_max_sy.max(v.sy.saturating_add(sy_pad));
         }
 
         // Compute base color write mask from `FRAME.FBMSK`.
@@ -1615,7 +1751,8 @@ impl GsBackend for VulkanGsBackend {
         let ta1 = ((prim.texa >> 32) & 0xFF) as u32;
         let aem = ((prim.texa >> 15) & 1) as u32;
 
-        let tex_cache = if prim.attrs.textured
+        let tex_cache = if !tex_is_hot
+            && prim.attrs.textured
             && sampled_rt.is_none()
             && clamp.wms <= 1
             && clamp.wmt <= 1
@@ -1951,10 +2088,10 @@ impl GsBackend for VulkanGsBackend {
     fn on_load_state(&mut self, vram: &[u8], _clut: &ClutCache) {
         self.drain_pipelined();
         #[cfg(unix)]
-        if let Some(rx) = self.pending_dmabuf.take()
-            && let Ok(Ok(Some(frame))) = rx.recv()
-        {
-            self.pending_dmabuf_released_ids.push(frame.id);
+        while let Some(rx) = self.pending_dmabuf.pop_front() {
+            if let Ok(Ok(Some(frame))) = rx.recv() {
+                self.pending_dmabuf_released_ids.push(frame.id);
+            }
         }
         self.batch.clear_for_recycle();
         self.clut_hashes.clear();
@@ -1974,6 +2111,10 @@ impl GsBackend for VulkanGsBackend {
         self.sampled_vram_pages = [0; 8];
         self.queued_rt_pages = [0; 8];
         self.gpu_overwritten_vram_pages = [0; 8];
+        self.tex_frame_index = 1;
+        self.page_last_write_frame = [0; 512];
+        self.page_hot_until_frame = [0; 512];
+        self.hot_vram_pages = [0; 8];
         let (tx, rx) = mpsc::sync_channel(1);
         if self.cmd_tx.send(GsCmd::LoadState { reply: tx }).is_ok() {
             let _ = rx.recv();
@@ -4307,5 +4448,207 @@ mod tests {
                 "frame {frame}: sampling a dirty depth buffer as a texture must schedule SyncDepthToVram"
             );
         }
+    }
+
+    #[test]
+    fn cpu_vram_write_over_dirty_depth_target_prevents_stale_depth_sync() {
+        let Ok(backend) = VulkanGsBackend::new(GsRenderConfig::default()) else {
+            return;
+        };
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::SCISSOR_1, (511u64 << 16) | (255u64 << 48), 0);
+
+        // 1. Draw opaque geometry updating ZBP=224 (Z24).
+        gs.write_reg(reg::FRAME_1, 8u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, 224u64 | (1u64 << 24), 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0);
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x80FF_FFFF, 0);
+        gs.write_reg(reg::XYZ2, 0x0010_0000u64 << 32, 0);
+        gs.write_reg(reg::XYZ2, (64u64 * 16) | ((64u64 * 16) << 16) | (0x0010_0000u64 << 32), 0);
+
+        // 2. Overwrite ZBP=224 pages with a CPU host->local VRAM texture upload.
+        gs.write_reg(reg::BITBLTBUF, ((224u64 * 32) << 32) | (8u64 << 48), 0);
+        gs.write_reg(reg::TRXPOS, 0, 0);
+        gs.write_reg(reg::TRXREG, 64 | (32u64 << 32), 0);
+        gs.write_reg(reg::TRXDIR, 0, 0);
+        for _ in 0..(64 * 32 / 2) {
+            gs.write_reg(reg::HWREG, 0x8020_4060_8020_4060, 0);
+        }
+
+        // 3. Sample the newly uploaded texture at TBP0=224*32: must NOT emit SyncDepthToVram
+        // (which would overwrite the freshly uploaded CPU texture with stale depth values).
+        gs.write_reg(reg::FRAME_1, 112u64 | (8u64 << 16), 0);
+        gs.write_reg(reg::ZBUF_1, 224u64 | (1u64 << 24) | (1u64 << 32), 0);
+        gs.write_reg(reg::TEST_1, 0, 0);
+        gs.write_reg(reg::TEX0_1, (224u64 * 32) | (8u64 << 14) | (6u64 << 26) | (5u64 << 30), 0);
+        gs.write_reg(reg::PRIM, 6 | (1 << 4), 0);
+        gs.write_reg(reg::UV, 0, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::UV, (64u64 * 16) | ((32u64 * 16) << 16), 0);
+        gs.write_reg(reg::XYZ2, (64u64 * 16) | ((32u64 * 16) << 16), 0);
+
+        let vk = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend");
+        let batch = vk.take_batch();
+        let depth_syncs = batch
+            .frame_cmds
+            .iter()
+            .filter(|c| matches!(c, FrameCmd::SyncDepthToVram { .. }))
+            .count();
+        assert_eq!(
+            depth_syncs, 0,
+            "CPU VRAM upload over a dirty depth target must invalidate zb_meta and skip SyncDepthToVram"
+        );
+    }
+
+    #[test]
+    fn note_drawn_lines_treats_sprite_bottom_edge_as_exclusive() {
+        let Ok(backend) = VulkanGsBackend::new(GsRenderConfig::default()) else {
+            return;
+        };
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        // Scissor extends past 448 (to 511), matching titles that leave SCAY1 generous.
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (511u64 << 48), 0);
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        // ZBP=280, Z16S (psm=0x3A => 0x0A in ZBUF.PSM): 640x448 occupies exactly 70 pages (280..350).
+        gs.write_reg(reg::ZBUF_1, 280u64 | (0x0Au64 << 24), 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0);
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x80FF_FFFF, 0);
+        gs.write_reg(reg::XYZ2, 0x0000_FFFFu64 << 32, 0);
+        gs.write_reg(reg::XYZ2, (640u64 * 16) | ((448u64 * 16) << 16) | (0x0000_FFFFu64 << 32), 0);
+
+        // Upload a CPU texture right after the 448-line Z16S buffer at page 350.
+        gs.write_reg(reg::BITBLTBUF, ((350u64 * 32) << 32) | (1u64 << 48), 0);
+        gs.write_reg(reg::TRXPOS, 0, 0);
+        gs.write_reg(reg::TRXREG, 64 | (32u64 << 32), 0);
+        gs.write_reg(reg::TRXDIR, 0, 0);
+        for _ in 0..(64 * 32 / 2) {
+            gs.write_reg(reg::HWREG, 0x8010_2030_8010_2030, 0);
+        }
+        let _ = gs.prepare_display_backend();
+
+        let vk = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend");
+        let zb = vk.zb_meta.get(&ZbKey { zbp_pages: 280, fbw_blocks: 10 }).copied();
+        assert!(
+            zb.is_some(),
+            "upload at page 350 must not invalidate 448-line Z16S target at 280..350"
+        );
+        assert_eq!(zb.unwrap().drawn_height_1x, 448);
+    }
+
+    #[test]
+    fn streaming_vram_pages_bypass_texture_cache_while_resident_pages_stay_cached() {
+        let Ok(backend) = VulkanGsBackend::new(GsRenderConfig::default()) else {
+            return;
+        };
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, 150 | (2 << 24), 0);
+        gs.write_reg(reg::SCISSOR_1, (127 << 16) | (127 << 48), 0);
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, 0, 0);
+
+        let upload_64x32 = |gs: &mut Gs, page: u64, fill: u64| {
+            gs.write_reg(reg::BITBLTBUF, ((page * 32) << 32) | (1u64 << 48), 0);
+            gs.write_reg(reg::TRXPOS, 0, 0);
+            gs.write_reg(reg::TRXREG, 64 | (32u64 << 32), 0);
+            gs.write_reg(reg::TRXDIR, 0, 0);
+            for _ in 0..(64 * 32 / 2) {
+                gs.write_reg(reg::HWREG, fill, 0);
+            }
+            let _ = gs.prepare_display_backend();
+        };
+        let draw_tex = |gs: &mut Gs, page: u64| {
+            gs.write_reg(reg::TEX0_1, (page * 32) | (1u64 << 14) | (6u64 << 26) | (5u64 << 30), 0);
+            gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8), 0);
+            gs.write_reg(reg::UV, 0, 0);
+            gs.write_reg(reg::XYZ2, 0, 0);
+            gs.write_reg(reg::UV, (64u64 * 16) | ((32u64 * 16) << 16), 0);
+            gs.write_reg(reg::XYZ2, (32u64 * 16) | ((32u64 * 16) << 16), 0);
+        };
+
+        // Prime initial VRAM upload, then upload resident page 300 once and streaming page 320 twice.
+        upload_64x32(&mut gs, 290, 0x8000_0000_8000_0000);
+        upload_64x32(&mut gs, 300, 0x8011_2233_8011_2233);
+        upload_64x32(&mut gs, 320, 0x8044_5566_8044_5566);
+        upload_64x32(&mut gs, 320, 0x8077_8899_8077_8899);
+
+        draw_tex(&mut gs, 300);
+        draw_tex(&mut gs, 320);
+
+        let vk = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend");
+        let batch = vk.take_batch();
+        assert_eq!(batch.runs.len(), 2);
+        assert!(batch.runs[0].tex_cache.is_some(), "resident page 300 must stay hardware-cached");
+        assert!(batch.runs[1].tex_cache.is_none(), "streaming page 320 must bypass TextureCache");
+
+        // After 30 quiet display frames without rewrites, page 320 cools down and re-enables cache.
+        for _ in 0..31 {
+            vk.advance_tex_frame();
+        }
+        draw_tex(&mut gs, 320);
+        let vk = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend");
+        let cooled = vk.take_batch();
+        assert!(
+            cooled.runs.last().is_some_and(|r| r.tex_cache.is_some()),
+            "cooled-down page 320 must re-enable TextureCache"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vulkan_dmabuf_ring_depth_two_delivers_and_recycles_cleanly() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let backend = VulkanGsBackend::new(GsRenderConfig::default()).expect("init");
+        if !backend.supports_dmabuf() {
+            return;
+        }
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, (1u64 << 32) | 0x8C, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+
+        let (circuit, interlaced, odd) = gs.prepare_display_backend();
+        let vk = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend");
+        vk.set_dmabuf_pipeline_depth(2);
+
+        let mut delivered = 0usize;
+        for _ in 0..10 {
+            if let Some(frame) = vk.render_display_dmabuf(circuit, interlaced, odd).expect("render")
+            {
+                assert!(frame.id > 0);
+                vk.mark_dmabuf_released(frame.id);
+                delivered += 1;
+            }
+        }
+        assert!(delivered >= 8, "depth-2 DMA-BUF pipeline must deliver at least 8 of 10 frames");
+        vk.disable_dmabuf();
     }
 }

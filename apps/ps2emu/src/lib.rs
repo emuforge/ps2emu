@@ -1030,6 +1030,7 @@ impl FrameClock {
     /// which goes down by a hundredth with each frame.
     fn show_after(&mut self, work: Duration, frame: Duration) -> Duration {
         if self.filling {
+            self.show_after = Duration::ZERO;
             return work;
         }
         self.show_after = self.show_after.mul_f64(0.99).max(work).min(frame.mul_f64(0.9));
@@ -1052,9 +1053,10 @@ impl FrameClock {
         let played = (since_drain.as_secs_f64() * a_second).min(period as f64);
         let over = queued as f64 - played + period as f64 / 2.0 - target as f64;
         self.filling =
-            if self.filling { over < 0.0 } else { over < -(samples_per_frame as f64 * 1.25) };
+            if self.filling { over < 0.0 } else { over < -(samples_per_frame as f64 * 0.75) };
         if self.filling {
             self.over = 0.0;
+            self.show_after = Duration::ZERO;
             self.next = now;
             return now;
         }
@@ -1240,6 +1242,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                     if let Some(backend) = machine.gs.backend_mut()
                         && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGsBackend>()
                     {
+                        vk.set_dmabuf_pipeline_depth(2);
                         for id in released {
                             vk.mark_dmabuf_released(id);
                         }
@@ -1394,9 +1397,15 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             next_deadline = Instant::now();
             continue;
         }
-        if cached_feed.is_some() {
-            let show = frame_began + clock.show_after(frame_began.elapsed(), frame_duration);
-            wait_until(&shared, show);
+        if let Some(ref feed) = cached_feed
+            && pushed_stereo_frames > 0
+            && feed.capacity() > 0
+        {
+            let target = audio_pace_target(feed.period(), feed.capacity(), samples_per_frame);
+            if !clock.filling && feed.queued() >= target {
+                let show = frame_began + clock.show_after(frame_began.elapsed(), frame_duration);
+                wait_until(&shared, show);
+            }
         }
         shared.waker.wake();
 
@@ -2764,5 +2773,67 @@ mod tests {
         session.console().turn_off();
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_clock_resets_show_after_on_fill_and_absorbs_alternating_heavy_light_frames() {
+        let frame = Duration::from_secs_f64(1.0 / 59.94);
+        let ms = Duration::from_millis;
+
+        // Entering `filling` resets a latched `show_after` so fast recovery frames do not sleep.
+        let t0 = Instant::now();
+        let mut clock = FrameClock::new(t0);
+        clock.filling = false;
+        assert!(clock.show_after(ms(24), frame) > ms(14));
+        let _ = clock.after_frame(t0 + ms(24), frame, 1000, Duration::ZERO, [512, 2112, 800]);
+        assert!(clock.filling);
+        assert_eq!(clock.show_after, Duration::ZERO);
+
+        // Alternating 24 ms / 9 ms frames (average 16.5 ms < 16.683 ms) must sustain zero
+        // audio underruns across both 512-frame and 960-frame audio device periods.
+        for period in [512usize, 960] {
+            const SAMPLES: usize = 800;
+            let target = audio_pace_target(period, 16_384, SAMPLES);
+            let device = Duration::from_secs_f64(period as f64 / 48_000.0);
+            let start = Instant::now();
+            let mut clock = FrameClock::new(start);
+            let (mut now, mut drained, mut queued) = (start, start, 0usize);
+            let mut underruns = 0u32;
+
+            for i in 0..900u64 {
+                let began = now;
+                let work = if i % 2 == 0 { ms(24) } else { ms(9) };
+                now += work;
+                let mut take = |until: Instant, queued: &mut usize| {
+                    while drained + device <= until {
+                        drained += device;
+                        if i > 30 && *queued < period {
+                            underruns += 1;
+                        }
+                        *queued = queued.saturating_sub(period);
+                    }
+                    until - drained
+                };
+                let _ = take(now, &mut queued);
+                queued += SAMPLES;
+                if !clock.filling && queued >= target {
+                    let show = began + clock.show_after(now - began, frame);
+                    if show > now {
+                        now = show;
+                        let _ = take(now, &mut queued);
+                    }
+                }
+                let since = take(now, &mut queued);
+                let next = clock.after_frame(now, frame, queued, since, [period, target, SAMPLES]);
+                if next > now {
+                    now = next;
+                    let _ = take(now, &mut queued);
+                }
+            }
+            assert_eq!(
+                underruns, 0,
+                "alternating 24ms/9ms frames must not starve audio for period {period}"
+            );
+        }
     }
 }

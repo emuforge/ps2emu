@@ -27,6 +27,11 @@ use crate::vulkan::{Buffer, VkContext};
 /// for the host thread across VSync jitter, and one free for the next Vulkan frame.
 const RING_SLOTS: usize = 4;
 
+/// Number of buffers in the Linux DMA-BUF streaming ring: up to two held by the
+/// hardware video encoder, up to two in-flight across the EE/GS pipeline, and
+/// one free for the next Vulkan render.
+const DMABUF_RING_SLOTS: usize = 5;
+
 /// Exported buffer and binary semaphores handed once to the front end
 /// (`forge_app::screen::SharedBuffer`).
 #[derive(Debug)]
@@ -275,7 +280,7 @@ impl DmabufRing {
             return Ok(());
         }
         self.destroy_all(vk);
-        for _ in 0..RING_SLOTS {
+        for _ in 0..DMABUF_RING_SLOTS {
             let id = alloc_dmabuf_slot_id();
             let (buffer, fd) = match vk.create_dmabuf_buffer(aligned) {
                 Ok(pair) => pair,
