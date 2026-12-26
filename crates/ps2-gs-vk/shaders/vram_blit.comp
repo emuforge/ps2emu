@@ -22,6 +22,8 @@ layout(set = 0, binding = 2, std430) buffer DepthBuf {
     uint depth_out[];
 };
 
+layout(set = 0, binding = 3) uniform sampler2D src_tex;
+
 layout(push_constant) uniform Push {
     uint mode;         // 0 = vram->rt, 1 = rt->vram, 2 = vram->depth_out, 3 = depth_out->vram
     uint base_blocks;  // fbp_pages * 32 or zbp_pages * 32
@@ -124,7 +126,7 @@ uint pack_z(float d) {
 }
 
 float depth_at(uint x, uint y) {
-    return uintBitsToFloat(depth_out[y * pc.scale * pc.width_1x * pc.scale + x * pc.scale]);
+    return texelFetch(src_tex, ivec2(int(x * pc.scale), int(y * pc.scale)), 0).r;
 }
 
 void main() {
@@ -210,7 +212,7 @@ void main() {
         vec4 acc = vec4(0.0);
         for (uint dy = 0u; dy < pc.scale; ++dy) {
             for (uint dx = 0u; dx < pc.scale; ++dx) {
-                acc += imageLoad(rt_img, ivec2(gx * pc.scale + dx, gy * pc.scale + dy));
+                acc += texelFetch(src_tex, ivec2(int(gx * pc.scale + dx), int(gy * pc.scale + dy)), 0);
             }
         }
         acc *= 1.0 / float(pc.scale * pc.scale);
@@ -227,7 +229,7 @@ void main() {
                 vec4 acc2 = vec4(0.0);
                 for (uint dy = 0u; dy < pc.scale; ++dy) {
                     for (uint dx = 0u; dx < pc.scale; ++dx) {
-                        acc2 += imageLoad(rt_img, ivec2((gx + 8u) * pc.scale + dx, gy * pc.scale + dy));
+                        acc2 += texelFetch(src_tex, ivec2(int((gx + 8u) * pc.scale + dx), int(gy * pc.scale + dy)), 0);
                     }
                 }
                 acc2 *= 1.0 / float(pc.scale * pc.scale);

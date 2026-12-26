@@ -55,7 +55,7 @@ layout(set = 0, binding = 2, std430) readonly buffer MetaBuf {
     DrawMeta metas[];
 };
 
-layout(set = 0, binding = 3, rgba8) readonly uniform image2D rt_tex;
+layout(set = 0, binding = 3) uniform sampler2D rt_tex;
 
 layout(set = 1, binding = 0) uniform sampler2D cached_tex;
 
@@ -257,9 +257,9 @@ uint clamp_coord_scaled(int c, uint size_1x, uint mode, uint cmin_1x, uint cmax_
 }
 
 vec4 fetch_rt_texel(DrawMeta m, uint ix_s, uint iy_s) {
-    ivec2 sz = imageSize(rt_tex);
+    ivec2 sz = textureSize(rt_tex, 0);
     ivec2 p = clamp(ivec2(int(ix_s), int(iy_s)), ivec2(0), max(sz - ivec2(1), ivec2(0)));
-    vec4 c = imageLoad(rt_tex, p) * 255.0;
+    vec4 c = texelFetch(rt_tex, p, 0) * 255.0;
     uint tpsm = (m.tex_info >> 21u) & 0x3Fu;
     if (tpsm == 0x01u || tpsm == 0x31u) {
         uint ta0 = m.texa_atest & 0xFFu;
@@ -301,6 +301,57 @@ vec4 sample_rt_bilinear(DrawMeta m, vec2 uv_s, uint scale) {
     return mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y);
 }
 
+vec4 sample_rt_tex(DrawMeta m, vec2 uv) {
+    uint tw = m.tex_dims & 0xFFFFu;
+    uint th = m.tex_dims >> 16u;
+    uint wms = m.clamp_u_info & 3u;
+    uint wmt = (m.clamp_u_info >> 2u) & 3u;
+    uint filter_mode = (m.clamp_u_info >> 24u) & 3u;
+    uint tpsm = (m.tex_info >> 21u) & 0x3Fu;
+    uint scale = max(pc.render_scale, 1u);
+    vec2 uv_s = uv * float(scale);
+
+    // Hardware bilinear path for CLAMP / REGION_CLAMP direct RT sampling.
+    bool aem = ((m.texa_atest >> 16u) & 1u) != 0u;
+    if (filter_mode != 0u
+        && (wms == 1u || wms == 2u)
+        && (wmt == 1u || wmt == 2u)
+        && (tpsm == 0x00u || (tpsm == 0x01u && !aem)))
+    {
+        vec2 sz = vec2(textureSize(rt_tex, 0));
+        uint minu = (m.clamp_u_info >> 4u) & 0x3FFu;
+        uint maxu = (m.clamp_u_info >> 14u) & 0x3FFu;
+        uint minv = m.clamp_v_clut & 0x3FFu;
+        uint maxv = (m.clamp_v_clut >> 10u) & 0x3FFu;
+        float lo_x = (wms == 2u) ? (float(minu * scale) + 0.5) : 0.5;
+        float hi_x = (wms == 2u) ? (float((maxu + 1u) * scale) - 0.5) : (float(tw * scale) - 0.5);
+        hi_x = min(max(hi_x, lo_x), sz.x - 0.5);
+        lo_x = min(lo_x, hi_x);
+        float lo_y = (wmt == 2u) ? (float(minv * scale) + 0.5) : 0.5;
+        float hi_y = (wmt == 2u) ? (float((maxv + 1u) * scale) - 0.5) : (float(th * scale) - 0.5);
+        hi_y = min(max(hi_y, lo_y), sz.y - 0.5);
+        lo_y = min(lo_y, hi_y);
+        vec2 uv_c = clamp(uv_s, vec2(lo_x, lo_y), vec2(hi_x, hi_y));
+        vec4 c = textureLod(rt_tex, uv_c / sz, 0.0) * 255.0;
+        if (tpsm == 0x01u) {
+            c.a = float(m.texa_atest & 0xFFu);
+        }
+        return c;
+    }
+
+    if (filter_mode == 0u) {
+        uint minu = (m.clamp_u_info >> 4u) & 0x3FFu;
+        uint maxu = (m.clamp_u_info >> 14u) & 0x3FFu;
+        uint minv = m.clamp_v_clut & 0x3FFu;
+        uint maxv = (m.clamp_v_clut >> 10u) & 0x3FFu;
+        ivec2 ip = ivec2(floor(uv_s));
+        uint ix = clamp_coord_scaled(ip.x, tw, wms, minu, maxu, scale);
+        uint iy = clamp_coord_scaled(ip.y, th, wmt, minv, maxv, scale);
+        return fetch_rt_texel(m, ix, iy);
+    }
+    return sample_rt_bilinear(m, uv_s, scale);
+}
+
 vec4 sample_texture(DrawMeta m, vec2 uv) {
     uint tw = m.tex_dims & 0xFFFFu;
     uint th = m.tex_dims >> 16u;
@@ -313,16 +364,8 @@ vec4 sample_texture(DrawMeta m, vec2 uv) {
     uint filter_mode = (m.clamp_u_info >> 24u) & 3u; // 0=nearest, 1=bilinear
     uint max_aniso = (m.clamp_u_info >> 26u) & 31u;
 
-    if ((m.extra & 0x100u) != 0u) {
-        uint scale = max(pc.render_scale, 1u);
-        vec2 uv_s = uv * float(scale);
-        if (filter_mode == 0u) {
-            ivec2 ip = ivec2(floor(uv_s));
-            uint ix = clamp_coord_scaled(ip.x, tw, wms, minu, maxu, scale);
-            uint iy = clamp_coord_scaled(ip.y, th, wmt, minv, maxv, scale);
-            return fetch_rt_texel(m, ix, iy);
-        }
-        return sample_rt_bilinear(m, uv_s, scale);
+    if (SPEC_TEX_MODE != 3u && (m.extra & 0x100u) != 0u) {
+        return sample_rt_tex(m, uv);
     }
 
     if (filter_mode == 0u) {
@@ -424,7 +467,11 @@ void main() {
                     uint th = m.tex_dims >> 16u;
                     uv = vec2(v_stq.x * inv_q * float(tw), v_stq.y * inv_q * float(th));
                 }
-                tex = sample_texture(m, uv);
+                if (SPEC_TEX_MODE == 4u) {
+                    tex = sample_rt_tex(m, uv);
+                } else {
+                    tex = sample_texture(m, uv);
+                }
             }
             uint tcc = (m.tex_info >> 27u) & 1u;
             uint tfx = (m.tex_info >> 28u) & 3u;

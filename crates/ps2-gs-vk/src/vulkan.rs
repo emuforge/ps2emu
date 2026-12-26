@@ -229,6 +229,90 @@ impl Buffer {
     }
 }
 
+/// Stack-allocated batch of up to three render-pass image layout transitions
+/// (`src_rt`, `rt`, `zb`) plus optional same-layout color/depth attachment
+/// memory-barrier flags, flushed in a single `vkCmdPipelineBarrier`.
+pub struct RenderPassBarrierBatch {
+    pub(crate) img_barriers: [vk::ImageMemoryBarrier<'static>; 3],
+    pub(crate) img_count: usize,
+    pub(crate) src_stage: vk::PipelineStageFlags,
+    pub(crate) dst_stage: vk::PipelineStageFlags,
+    pub(crate) mem_src: vk::AccessFlags,
+    pub(crate) mem_dst: vk::AccessFlags,
+}
+
+impl RenderPassBarrierBatch {
+    /// Creates an empty barrier batch.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            img_barriers: [vk::ImageMemoryBarrier::default(); 3],
+            img_count: 0,
+            src_stage: vk::PipelineStageFlags::empty(),
+            dst_stage: vk::PipelineStageFlags::empty(),
+            mem_src: vk::AccessFlags::empty(),
+            mem_dst: vk::AccessFlags::empty(),
+        }
+    }
+
+    /// Queues a layout transition on `img` if its current layout differs from
+    /// `new_layout`, updating `img.layout` and returning `true` when queued.
+    pub fn transition(&mut self, img: &mut Image2D, new_layout: vk::ImageLayout) -> bool {
+        if img.layout == new_layout {
+            return false;
+        }
+        let (ss, sa) = VkContext::layout_sync(img.layout, false);
+        let (ds, da) = VkContext::layout_sync(new_layout, true);
+        self.src_stage |= ss;
+        self.dst_stage |= ds;
+        self.img_barriers[self.img_count] = vk::ImageMemoryBarrier::default()
+            .src_access_mask(sa)
+            .dst_access_mask(da)
+            .old_layout(img.layout)
+            .new_layout(new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(img.handle)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: img.aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        self.img_count += 1;
+        img.layout = new_layout;
+        true
+    }
+
+    /// Transitions `img` to `COLOR_ATTACHMENT_OPTIMAL`, or records a same-layout
+    /// color-attachment memory barrier if `needs_barrier` is set.
+    pub fn transition_or_color_barrier(&mut self, img: &mut Image2D, needs_barrier: bool) {
+        if !self.transition(img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL) && needs_barrier {
+            self.src_stage |= vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+            self.dst_stage |= vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+            self.mem_src |= vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+            self.mem_dst |=
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+        }
+    }
+
+    /// Transitions `img` to `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`, or records a
+    /// same-layout depth-attachment memory barrier if `needs_barrier` is set.
+    pub fn transition_or_depth_barrier(&mut self, img: &mut Image2D, needs_barrier: bool) {
+        if !self.transition(img, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL) && needs_barrier
+        {
+            self.src_stage |= vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+            self.dst_stage |= vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+            self.mem_src |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+            self.mem_dst |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        }
+    }
+}
+
 /// Owned 2D Vulkan image (`R8G8B8A8_UNORM` or `D32_SFLOAT`) with layout tracking.
 pub struct Image2D {
     pub handle: vk::Image,
@@ -254,7 +338,7 @@ pub enum DynamicStateLevel {
 const BLEND_KINDS: u8 = 36;
 
 /// Number of specialized fragment shader variants prewarmed on `FullDynamic`.
-pub const FULL_DYNAMIC_VARIANTS: usize = 9;
+pub const FULL_DYNAMIC_VARIANTS: usize = 11;
 
 /// Hardware graphics pipeline permutation key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1412,7 +1496,7 @@ impl VkContext {
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(3)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
@@ -2112,28 +2196,89 @@ impl VkContext {
         }
     }
 
-    /// Transitions `img` from its tracked layout to `new_layout`.
+    /// Maps an image layout to tight `(PipelineStageFlags, AccessFlags)` for either
+    /// the source (`is_dst == false`) or destination (`is_dst == true`) of a barrier.
+    fn layout_sync(
+        layout: vk::ImageLayout,
+        is_dst: bool,
+    ) -> (vk::PipelineStageFlags, vk::AccessFlags) {
+        match layout {
+            vk::ImageLayout::UNDEFINED => {
+                if is_dst {
+                    (vk::PipelineStageFlags::ALL_COMMANDS, vk::AccessFlags::empty())
+                } else {
+                    (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty())
+                }
+            }
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                if is_dst {
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                } else {
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                },
+            ),
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                if is_dst {
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                } else {
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                },
+            ),
+            vk::ImageLayout::GENERAL => (
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                if is_dst {
+                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+                } else {
+                    vk::AccessFlags::SHADER_WRITE
+                },
+            ),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                if is_dst { vk::AccessFlags::SHADER_READ } else { vk::AccessFlags::empty() },
+            ),
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL => {
+                (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE)
+            }
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
+                vk::PipelineStageFlags::TRANSFER,
+                if is_dst { vk::AccessFlags::TRANSFER_READ } else { vk::AccessFlags::empty() },
+            ),
+            _ => (
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                if is_dst {
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_READ
+                        | vk::AccessFlags::TRANSFER_WRITE
+                        | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                } else {
+                    vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_WRITE
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                },
+            ),
+        }
+    }
+
+    /// Transitions `img` from its tracked layout to `new_layout` using layout-specific
+    /// pipeline stages and access masks.
     pub fn cmd_transition_image(&self, img: &mut Image2D, new_layout: vk::ImageLayout) {
         if img.layout == new_layout {
             return;
         }
+        let (src_stage, src_access) = Self::layout_sync(img.layout, false);
+        let (dst_stage, dst_access) = Self::layout_sync(new_layout, true);
         let barrier = [vk::ImageMemoryBarrier::default()
-            .src_access_mask(
-                vk::AccessFlags::SHADER_WRITE
-                    | vk::AccessFlags::TRANSFER_WRITE
-                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            )
-            .dst_access_mask(
-                vk::AccessFlags::SHADER_READ
-                    | vk::AccessFlags::SHADER_WRITE
-                    | vk::AccessFlags::TRANSFER_READ
-                    | vk::AccessFlags::TRANSFER_WRITE
-                    | vk::AccessFlags::COLOR_ATTACHMENT_READ
-                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            )
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access)
             .old_layout(img.layout)
             .new_layout(new_layout)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -2150,8 +2295,8 @@ impl VkContext {
         unsafe {
             self.device.cmd_pipeline_barrier(
                 self.cmd_buf,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                src_stage,
+                dst_stage,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
@@ -2159,6 +2304,31 @@ impl VkContext {
             );
         }
         img.layout = new_layout;
+    }
+
+    /// Emits a single combined pipeline barrier for up to three render-pass image
+    /// transitions (`src_rt`, `rt`, `zb`) plus any same-layout color/depth attachment
+    /// hazard flags collected in `batch`.
+    pub fn cmd_flush_render_pass_barriers(&self, batch: &RenderPassBarrierBatch) {
+        if batch.img_count == 0 && batch.mem_src.is_empty() {
+            return;
+        }
+        let mem = [vk::MemoryBarrier::default()
+            .src_access_mask(batch.mem_src)
+            .dst_access_mask(batch.mem_dst)];
+        let mem_slice: &[vk::MemoryBarrier<'_>] = if batch.mem_src.is_empty() { &[] } else { &mem };
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and all image handles are valid.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                batch.src_stage,
+                batch.dst_stage,
+                vk::DependencyFlags::empty(),
+                mem_slice,
+                &[],
+                &batch.img_barriers[..batch.img_count],
+            );
+        }
     }
 
     /// Clears a color image (in `TRANSFER_DST_OPTIMAL`) to RGBA zero.
@@ -2249,44 +2419,6 @@ impl VkContext {
                 src.handle,
                 dst.handle,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &region,
-            );
-        }
-    }
-
-    /// Copies the first `width` x `height` pixels of a depth image into a tightly
-    /// packed linear `D32_SFLOAT` buffer.
-    pub fn cmd_copy_depth_image_to_buffer(
-        &self,
-        src: &mut Image2D,
-        dst: &Buffer,
-        width: u32,
-        height: u32,
-    ) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        self.cmd_transition_image(src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-        let region = [vk::BufferImageCopy {
-            buffer_offset: 0,
-            buffer_row_length: width,
-            buffer_image_height: height,
-            image_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::DEPTH,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-            image_extent: vk::Extent3D { width, height, depth: 1 },
-        }];
-        // SAFETY: `dst` holds at least `width * height * 4` bytes and `src` is in `TRANSFER_SRC_OPTIMAL`.
-        unsafe {
-            self.device.cmd_copy_image_to_buffer(
-                self.cmd_buf,
-                src.handle,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                dst.handle,
                 &region,
             );
         }
@@ -2419,8 +2551,9 @@ impl VkContext {
         }
     }
 
-    /// Begins the graphics render pass on `fb` with viewport `(width, height)`,
-    /// binding both descriptor set 0 (`set`) and descriptor set 1 (`tex_ds`).
+    /// Begins the graphics render pass on `fb` with viewport `(width, height)` and
+    /// tile load/store region `render_area`, binding both descriptor set 0 (`set`)
+    /// and descriptor set 1 (`tex_ds`).
     #[allow(clippy::too_many_arguments)]
     pub fn cmd_begin_render_pass(
         &self,
@@ -2428,6 +2561,7 @@ impl VkContext {
         fb: vk::Framebuffer,
         width: u32,
         height: u32,
+        render_area: vk::Rect2D,
         set: vk::DescriptorSet,
         tex_ds: vk::DescriptorSet,
         idx_buf: &Buffer,
@@ -2436,10 +2570,7 @@ impl VkContext {
         let info = vk::RenderPassBeginInfo::default()
             .render_pass(gfx.render_pass)
             .framebuffer(fb)
-            .render_area(vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D { width, height },
-            });
+            .render_area(render_area);
         let vp = [vk::Viewport {
             x: 0.0,
             y: 0.0,
@@ -2683,15 +2814,17 @@ fn save_pipeline_cache_bytes(bytes: &[u8]) {
 #[inline]
 const fn shader_variant_specs(variant: u8) -> [u32; 3] {
     match variant {
-        1 => [1, 0, 0], // untextured, Early-Z, no fog/form
-        2 => [1, 1, 1], // untextured, discard + fog/form
-        3 => [2, 0, 0], // cached sampler2D, Early-Z, no fog/form
-        4 => [2, 0, 1], // cached sampler2D, Early-Z, fog/form
-        5 => [2, 1, 0], // cached sampler2D, discard, no fog/form
-        6 => [2, 1, 1], // cached sampler2D, discard + fog/form
-        7 => [3, 0, 1], // software vram/rt_tex, Early-Z, fog/form
-        8 => [3, 1, 1], // software vram/rt_tex, discard + fog/form
-        _ => [0, 1, 1], // generic
+        1 => [1, 0, 0],  // untextured, Early-Z, no fog/form
+        2 => [1, 1, 1],  // untextured, discard + fog/form
+        3 => [2, 0, 0],  // cached sampler2D, Early-Z, no fog/form
+        4 => [2, 0, 1],  // cached sampler2D, Early-Z, fog/form
+        5 => [2, 1, 0],  // cached sampler2D, discard, no fog/form
+        6 => [2, 1, 1],  // cached sampler2D, discard + fog/form
+        7 => [3, 0, 1],  // software vram, Early-Z, fog/form
+        8 => [3, 1, 1],  // software vram, discard + fog/form
+        9 => [4, 0, 1],  // direct rt_tex sampler2D, Early-Z, fog/form
+        10 => [4, 1, 1], // direct rt_tex sampler2D, discard + fog/form
+        _ => [0, 1, 1],  // generic
     }
 }
 

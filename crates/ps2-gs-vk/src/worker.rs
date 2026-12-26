@@ -21,7 +21,7 @@ use ps2_gs::words::WordList;
 use crate::share::{DmabufFrame, DmabufRing, SharedFrame, SharedPresent, SharedRing};
 use crate::vulkan::{
     Buffer, BufferMem, ComputePipeline, DeviceKind, DynamicStateLevel, GraphicsPipelines, Image2D,
-    RenderPassState, VkContext,
+    RenderPassBarrierBatch, RenderPassState, VkContext,
 };
 use crate::{
     CLUT_SLOT_WORDS, DrawRun, FrameCmd, INITIAL_CLUT_SLOTS, INITIAL_IDX_CAP, INITIAL_META_CAP,
@@ -212,10 +212,13 @@ struct ColorRt {
     psm: Psm,
     dirty_in_vram: bool,
     has_gpu_draws: bool,
+    needs_gfx_barrier: bool,
 }
 
 struct DepthRt {
     image: Image2D,
+    ds_blit: vk::DescriptorSet,
+    needs_gfx_barrier: bool,
 }
 
 /// Maximum number of decoded hardware `VkImage` textures kept live in the GS
@@ -554,6 +557,7 @@ impl GpuWorker {
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::STORAGE_IMAGE,
                 vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
             ],
             32,
         )?;
@@ -664,7 +668,7 @@ impl GpuWorker {
             ctx.write_desc_ssbo(ds_gfx, 0, &vram_buf);
             ctx.write_desc_ssbo(ds_gfx, 1, &uploads[CLUT]);
             ctx.write_desc_ssbo(ds_gfx, 2, &uploads[META]);
-            ctx.write_desc_storage_image(ds_gfx, 3, &dummy_rt);
+            ctx.write_desc_sampler(ds_gfx, 3, &tex_cache.dummy_tex, tex_cache.samplers[7]);
             ctx.write_desc_ssbo(ds_gfx, 4, &uploads[VTX]);
 
             let ds_deint = ctx.alloc_descriptor_set(cp_deinterlace.set_layout)?;
@@ -686,6 +690,7 @@ impl GpuWorker {
         ctx.write_desc_ssbo(ds_blit, 0, &vram_buf);
         ctx.write_desc_storage_image(ds_blit, 1, &dummy_rt);
         ctx.write_desc_ssbo(ds_blit, 2, &depth_stage);
+        ctx.write_desc_sampler(ds_blit, 3, &tex_cache.dummy_tex, tex_cache.samplers[3]);
 
         let info = WorkerInitInfo {
             device_name: ctx.device_name.clone(),
@@ -964,6 +969,7 @@ impl GpuWorker {
             self.ctx.destroy_image_2d(rt.image);
         }
         for (_, zb) in self.depth_rts.drain() {
+            self.ctx.free_descriptor_set(zb.ds_blit);
             self.ctx.destroy_image_2d(zb.image);
         }
     }
@@ -1060,6 +1066,9 @@ impl GpuWorker {
         for rt in self.color_rts.values() {
             self.ctx.write_desc_ssbo(rt.ds_blit, 2, &self.depth_stage);
         }
+        for zb in self.depth_rts.values() {
+            self.ctx.write_desc_ssbo(zb.ds_blit, 2, &self.depth_stage);
+        }
         Ok(())
     }
 
@@ -1140,6 +1149,7 @@ impl GpuWorker {
                 vk::Format::R8G8B8A8_UNORM,
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
                     | vk::ImageUsageFlags::STORAGE
+                    | vk::ImageUsageFlags::SAMPLED
                     | vk::ImageUsageFlags::TRANSFER_DST
                     | vk::ImageUsageFlags::TRANSFER_SRC,
                 vk::ImageAspectFlags::COLOR,
@@ -1148,17 +1158,18 @@ impl GpuWorker {
             self.ctx.write_desc_ssbo(ds_blit, 0, &self.vram_buf);
             self.ctx.write_desc_storage_image(ds_blit, 1, &img);
             self.ctx.write_desc_ssbo(ds_blit, 2, &self.depth_stage);
+            self.ctx.write_desc_sampler(ds_blit, 3, &img, self.tex_cache.samplers[3]);
             let ds_gfx0 = self.ctx.alloc_descriptor_set(self.gfx.set_layout)?;
             self.ctx.write_desc_ssbo(ds_gfx0, 0, &self.vram_buf);
             self.ctx.write_desc_ssbo(ds_gfx0, 1, &self.slots[0].uploads[CLUT]);
             self.ctx.write_desc_ssbo(ds_gfx0, 2, &self.slots[0].uploads[META]);
-            self.ctx.write_desc_storage_image(ds_gfx0, 3, &img);
+            self.ctx.write_desc_sampler(ds_gfx0, 3, &img, self.tex_cache.samplers[7]);
             self.ctx.write_desc_ssbo(ds_gfx0, 4, &self.slots[0].uploads[VTX]);
             let ds_gfx1 = self.ctx.alloc_descriptor_set(self.gfx.set_layout)?;
             self.ctx.write_desc_ssbo(ds_gfx1, 0, &self.vram_buf);
             self.ctx.write_desc_ssbo(ds_gfx1, 1, &self.slots[1].uploads[CLUT]);
             self.ctx.write_desc_ssbo(ds_gfx1, 2, &self.slots[1].uploads[META]);
-            self.ctx.write_desc_storage_image(ds_gfx1, 3, &img);
+            self.ctx.write_desc_sampler(ds_gfx1, 3, &img, self.tex_cache.samplers[7]);
             self.ctx.write_desc_ssbo(ds_gfx1, 4, &self.slots[1].uploads[VTX]);
             self.color_rts.insert(
                 rt_key,
@@ -1172,6 +1183,7 @@ impl GpuWorker {
                     psm: fb_psm,
                     dirty_in_vram: false,
                     has_gpu_draws: false,
+                    needs_gfx_barrier: false,
                 },
             );
         }
@@ -1181,11 +1193,18 @@ impl GpuWorker {
                 h_px,
                 vk::Format::D32_SFLOAT,
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::SAMPLED
                     | vk::ImageUsageFlags::TRANSFER_DST
                     | vk::ImageUsageFlags::TRANSFER_SRC,
                 vk::ImageAspectFlags::DEPTH,
             )?;
-            self.depth_rts.insert(zb_key, DepthRt { image: img });
+            let ds_blit = self.ctx.alloc_descriptor_set(self.cp_vram_blit.set_layout)?;
+            self.ctx.write_desc_ssbo(ds_blit, 0, &self.vram_buf);
+            self.ctx.write_desc_storage_image(ds_blit, 1, &self.dummy_rt);
+            self.ctx.write_desc_ssbo(ds_blit, 2, &self.depth_stage);
+            self.ctx.write_desc_sampler(ds_blit, 3, &img, self.tex_cache.samplers[3]);
+            self.depth_rts
+                .insert(zb_key, DepthRt { image: img, ds_blit, needs_gfx_barrier: false });
         }
 
         if let Some(&fb) = self.framebuffers.get(&(rt_key, zb_key)) {
@@ -1218,15 +1237,10 @@ impl GpuWorker {
         let scale = self.active_scale;
         let mut max_depth_pixels = 0usize;
         for &cmd in &batch.frame_cmds {
-            let (width_1x, height_1x) = match cmd {
-                FrameCmd::SyncVramToDepth { width_1x, height_1x, .. } => (width_1x, height_1x),
-                FrameCmd::SyncDepthToVram { zb_key, height_1x, .. } => {
-                    (target_width_1x(zb_key.fbw_blocks), height_1x)
-                }
-                _ => continue,
-            };
-            let px = (width_1x * scale) as usize * (height_1x * scale) as usize;
-            max_depth_pixels = max_depth_pixels.max(px);
+            if let FrameCmd::SyncVramToDepth { width_1x, height_1x, .. } = cmd {
+                let px = (width_1x * scale) as usize * (height_1x * scale) as usize;
+                max_depth_pixels = max_depth_pixels.max(px);
+            }
         }
         if max_depth_pixels > 0 {
             self.ensure_depth_stage(max_depth_pixels)?;
@@ -1362,7 +1376,7 @@ impl GpuWorker {
                             w_px,
                             h_px,
                         );
-                        self.ctx.cmd_full_barrier();
+                        self.ctx.cmd_transfer_to_shader_barrier();
                     }
                     ci += 1;
                 }
@@ -1376,18 +1390,54 @@ impl GpuWorker {
                         let group_start = idx;
 
                         let mut batch_max_y = 0u32;
+                        let mut group_writes_depth = false;
                         let mut group_end = idx;
                         while group_end < run_end
                             && batch.runs[group_end].rt_key == rt_key
                             && batch.runs[group_end].zb_key == zb_key
                             && batch.runs[group_end].sampled_rt == sampled_rt
                         {
-                            let sy1 = (batch.runs[group_end].scissor_1x[3] + 1)
-                                .clamp(1, RT_HEIGHT_1X as i32)
-                                as u32;
+                            let run = &batch.runs[group_end];
+                            let sy1 = (run.scissor_1x[3] + 1).clamp(1, RT_HEIGHT_1X as i32) as u32;
                             batch_max_y = batch_max_y.max(sy1);
+                            if run.key.depth_write || run.pass2_key.is_some_and(|k| k.depth_write) {
+                                group_writes_depth = true;
+                            }
                             group_end += 1;
                         }
+
+                        // Compute tight render_area from the union of draw scissors in this
+                        // group so tile load/store only touches rendered pixels.
+                        let (w_1x, h_1x) = {
+                            let rt = &self.color_rts[&rt_key];
+                            (rt.width_1x, rt.height_1x)
+                        };
+                        let w_px = w_1x * scale;
+                        let h_px = h_1x * scale;
+                        let mut ra_x0 = w_px;
+                        let mut ra_y0 = h_px;
+                        let mut ra_x1 = 0u32;
+                        let mut ra_y1 = 0u32;
+                        for run in &batch.runs[group_start..group_end] {
+                            let sx0 = (run.scissor_1x[0].max(0) as u32 * scale).min(w_px);
+                            let sy0 = (run.scissor_1x[1].max(0) as u32 * scale).min(h_px);
+                            let sx1 = ((run.scissor_1x[2] + 1).max(0) as u32 * scale).min(w_px);
+                            let sy1 = ((run.scissor_1x[3] + 1).max(0) as u32 * scale).min(h_px);
+                            if sx1 > sx0 && sy1 > sy0 {
+                                ra_x0 = ra_x0.min(sx0);
+                                ra_y0 = ra_y0.min(sy0);
+                                ra_x1 = ra_x1.max(sx1);
+                                ra_y1 = ra_y1.max(sy1);
+                            }
+                        }
+                        if ra_x1 <= ra_x0 || ra_y1 <= ra_y0 {
+                            idx = group_end;
+                            continue;
+                        }
+                        let render_area = vk::Rect2D {
+                            offset: vk::Offset2D { x: ra_x0 as i32, y: ra_y0 as i32 },
+                            extent: vk::Extent2D { width: ra_x1 - ra_x0, height: ra_y1 - ra_y0 },
+                        };
 
                         // Resolve and decode any missed hardware-cached textures for this
                         // render-pass group before opening the render pass.
@@ -1410,37 +1460,40 @@ impl GpuWorker {
                                 .cmd_transition_textures_to_shader_read(&self.decoded_tex_scratch);
                         }
 
+                        let mut barriers = RenderPassBarrierBatch::new();
                         let ds_gfx = if let Some(src_rk) = sampled_rt
                             && src_rk != rt_key
                             && let Some(src_rt) = self.color_rts.get_mut(&src_rk)
                         {
-                            self.ctx
-                                .cmd_transition_image(&mut src_rt.image, vk::ImageLayout::GENERAL);
+                            if barriers.transition(
+                                &mut src_rt.image,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            ) {
+                                src_rt.needs_gfx_barrier = false;
+                            }
                             src_rt.ds_gfx[s]
                         } else {
                             self.slots[s].ds_gfx
                         };
 
-                        let (w_1x, h_1x) = {
+                        {
                             let rt = self.color_rts.get_mut(&rt_key).unwrap();
-                            self.ctx.cmd_transition_image(
-                                &mut rt.image,
-                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                            );
+                            barriers
+                                .transition_or_color_barrier(&mut rt.image, rt.needs_gfx_barrier);
+                            rt.needs_gfx_barrier = true;
                             rt.dirty_in_vram = true;
                             rt.has_gpu_draws = true;
                             rt.psm = batch.runs[idx].fb_psm;
                             rt.used_height_1x =
                                 rt.used_height_1x.max(batch_max_y).min(rt.height_1x);
-                            (rt.width_1x, rt.height_1x)
-                        };
+                        }
                         {
                             let zb = self.depth_rts.get_mut(&zb_key).unwrap();
-                            self.ctx.cmd_transition_image(
-                                &mut zb.image,
-                                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                            );
+                            barriers
+                                .transition_or_depth_barrier(&mut zb.image, zb.needs_gfx_barrier);
+                            zb.needs_gfx_barrier = group_writes_depth;
                         }
+                        self.ctx.cmd_flush_render_pass_barriers(&barriers);
 
                         let initial_tex_ds = self
                             .run_tex_ds_scratch
@@ -1457,8 +1510,9 @@ impl GpuWorker {
                         self.ctx.cmd_begin_render_pass(
                             &self.gfx,
                             fb,
-                            w_1x * scale,
-                            h_1x * scale,
+                            w_px,
+                            h_px,
+                            render_area,
                             ds_gfx,
                             initial_tex_ds,
                             &self.slots[s].uploads[IDX],
@@ -1472,12 +1526,10 @@ impl GpuWorker {
                         while idx < group_end {
                             let run = batch.runs[idx];
                             let tex_ds = self.run_tex_ds_scratch[idx - group_start];
-                            let sx0 = (run.scissor_1x[0].max(0) as u32 * scale).min(w_1x * scale);
-                            let sy0 = (run.scissor_1x[1].max(0) as u32 * scale).min(h_1x * scale);
-                            let sx1 =
-                                ((run.scissor_1x[2] + 1).max(0) as u32 * scale).min(w_1x * scale);
-                            let sy1 =
-                                ((run.scissor_1x[3] + 1).max(0) as u32 * scale).min(h_1x * scale);
+                            let sx0 = (run.scissor_1x[0].max(0) as u32 * scale).min(w_px);
+                            let sy0 = (run.scissor_1x[1].max(0) as u32 * scale).min(h_px);
+                            let sx1 = ((run.scissor_1x[2] + 1).max(0) as u32 * scale).min(w_px);
+                            let sy1 = ((run.scissor_1x[3] + 1).max(0) as u32 * scale).min(h_px);
                             let scissor = vk::Rect2D {
                                 offset: vk::Offset2D { x: sx0 as i32, y: sy0 as i32 },
                                 extent: vk::Extent2D {
@@ -1517,7 +1569,13 @@ impl GpuWorker {
                             idx += 1;
                         }
                         self.ctx.cmd_end_render_pass();
-                        self.ctx.cmd_gfx_to_read_barrier();
+                    }
+                    self.ctx.cmd_gfx_to_read_barrier();
+                    for rt in self.color_rts.values_mut() {
+                        rt.needs_gfx_barrier = false;
+                    }
+                    for zb in self.depth_rts.values_mut() {
+                        zb.needs_gfx_barrier = false;
                     }
                     ci += 1;
                 }
@@ -1631,8 +1689,9 @@ impl GpuWorker {
         Ok(ds_sample_set)
     }
 
-    /// Records a copy between a color target and VRAM: `mode` 0 fills the target,
-    /// 1 writes it to VRAM (`vram_blit.comp`).
+    /// Records a copy between a color target and VRAM: `mode` 0 fills the target
+    /// (`GENERAL` storage image), `mode` 1 writes it to VRAM (`SHADER_READ_ONLY_OPTIMAL`
+    /// sampled image, preserving framebuffer compression).
     fn record_color_blit(&mut self, mode: u32, rt_key: RtKey, psm: Psm, height_1x: u32) {
         let Some(rt) = self.color_rts.get_mut(&rt_key) else {
             return;
@@ -1640,7 +1699,13 @@ impl GpuWorker {
         let width_1x = rt.width_1x;
         let height_1x = height_1x.clamp(1, rt.height_1x);
         let ds_blit = rt.ds_blit;
-        self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::GENERAL);
+        let layout = if mode == 0 {
+            vk::ImageLayout::GENERAL
+        } else {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        };
+        self.ctx.cmd_transition_image(&mut rt.image, layout);
+        rt.needs_gfx_barrier = false;
         let push = pack_u32s::<32>(&[
             mode,
             rt_key.fbp_pages * 32,
@@ -1662,23 +1727,20 @@ impl GpuWorker {
         self.ctx.cmd_compute_barrier();
     }
 
-    /// Records a write of a depth target to VRAM through `depth_stage`, which
-    /// the caller has made large enough.
+    /// Records a direct compute write of a depth target to 1x swizzled VRAM by
+    /// sampling `zb.image` in `SHADER_READ_ONLY_OPTIMAL` without a staging copy.
     fn record_depth_to_vram(&mut self, zb_key: ZbKey, psm: Psm, height_1x: u32) {
         let scale = self.active_scale;
         let width_1x = target_width_1x(zb_key.fbw_blocks);
         let height_1x = height_1x.clamp(1, RT_HEIGHT_1X);
-        let Some(zb) = self.depth_rts.get_mut(&zb_key) else {
-            return;
+        let ds_blit = {
+            let Some(zb) = self.depth_rts.get_mut(&zb_key) else {
+                return;
+            };
+            self.ctx.cmd_transition_image(&mut zb.image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            zb.needs_gfx_barrier = false;
+            zb.ds_blit
         };
-        self.ctx.cmd_full_barrier();
-        self.ctx.cmd_copy_depth_image_to_buffer(
-            &mut zb.image,
-            &self.depth_stage,
-            width_1x * scale,
-            height_1x * scale,
-        );
-        self.ctx.cmd_full_barrier();
         let push = pack_u32s::<32>(&[
             3,
             zb_key.zbp_pages * 32,
@@ -1691,12 +1753,12 @@ impl GpuWorker {
         ]);
         self.ctx.cmd_dispatch_compute(
             &self.cp_vram_blit,
-            self.ds_blit,
+            ds_blit,
             &push,
             width_1x.div_ceil(16),
             height_1x.div_ceil(16),
         );
-        self.ctx.cmd_full_barrier();
+        self.ctx.cmd_compute_barrier();
     }
 
     /// Returns VRAM with `targets` written to it, and leaves the GPU's own VRAM
