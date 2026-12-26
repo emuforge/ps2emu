@@ -17,14 +17,14 @@ publish = false
 
 [workspace.dependencies]
 # What every emuforge emulator shares, pinned to one commit of emuforge/forge.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
-forge-c = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
-forge-disc = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
-forge-firmware = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
-forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
-forge-lab = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
-forge-r3000 = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
-forge-state = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "336355305ee6ee584629318ed434d93205411f0b" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "336355305ee6ee584629318ed434d93205411f0b" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "336355305ee6ee584629318ed434d93205411f0b" }
+forge-firmware = { git = "https://github.com/emuforge/forge", rev = "336355305ee6ee584629318ed434d93205411f0b" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "336355305ee6ee584629318ed434d93205411f0b" }
+forge-lab = { git = "https://github.com/emuforge/forge", rev = "336355305ee6ee584629318ed434d93205411f0b" }
+forge-r3000 = { git = "https://github.com/emuforge/forge", rev = "336355305ee6ee584629318ed434d93205411f0b" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "336355305ee6ee584629318ed434d93205411f0b" }
 jpeg-encoder = "0.7"
 sha1 = "0.10"
 ps2-types = { path = "crates/ps2-types" }
