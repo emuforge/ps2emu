@@ -1435,6 +1435,10 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     let lbl_stop = b.asm.new_label();
     let lbl_status = b.asm.new_label();
     let lbl_apply_scmd = b.asm.new_label();
+    let lbl_open_cfg = b.asm.new_label();
+    let lbl_close_cfg = b.asm.new_label();
+    let lbl_rw_cfg = b.asm.new_label();
+    let lbl_read_key = b.asm.new_label();
     let lbl_callback = b.asm.new_label();
     let lbl_ret_one = b.asm.new_label();
 
@@ -1453,7 +1457,15 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
         (0x0F, lbl_stop),
         (0x1C, lbl_status),
         (0x1D, lbl_apply_scmd),
+        (0x1E, lbl_ret_one), // sceCdSetHDMode
+        (0x1F, lbl_open_cfg),
+        (0x20, lbl_close_cfg),
+        (0x21, lbl_rw_cfg), // sceCdReadConfig
+        (0x22, lbl_rw_cfg), // sceCdWriteConfig
+        (0x23, lbl_read_key),
+        (0x24, lbl_ret_one), // sceCdDecSet
         (0x25, lbl_callback),
+        (0x26, lbl_ret_one), // sceCdPause
         (0x27, lbl_ret_one),
         (0x33, lbl_ret_one),
         (0x4B, lbl_ret_one),
@@ -1467,6 +1479,13 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
 
     let cdrom_name = b.asm.here();
     b.asm.emit_bytes_padded(b"cdrom\0");
+    // 20-byte `IODevice`: `{ name (+0), type (+4), version (+8), desc (+12), ops (+16) }`.
+    let cdrom_dev = b.asm.here();
+    b.word_reloc(cdrom_name);
+    b.asm.emit(0x10);
+    b.asm.emit(1);
+    b.word_reloc(cdrom_name);
+    b.asm.emit(0);
 
     // 00h _start: register `"cdvdman"` exports, publish `lbl_search_file` /
     // `lbl_read_raw` hooks for `IOMAN` `cdrom0:` access, and register `"cdrom"`.
@@ -1480,7 +1499,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.la_reloc(reg::A0, exp_tbl);
     b.jal_reloc(imp_reg_lib);
     b.asm.nop();
-    b.la_reloc(reg::A0, cdrom_name);
+    b.la_reloc(reg::A0, cdrom_dev);
     b.jal_reloc(imp_add_drv);
     b.asm.nop();
     b.asm.mov(reg::V0, reg::ZERO);
@@ -2809,6 +2828,45 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
+    // 1Fh sceCdOpenConfig($a0 = block, $a1 = mode, $a2 = block_count, $a3 = result*) -> 0
+    b.asm.bind(lbl_open_cfg);
+    let oc_null = b.asm.new_label();
+    b.asm.beq(reg::A3, reg::ZERO, oc_null);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::A3, 0);
+    b.asm.bind(oc_null);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 20h sceCdCloseConfig($a0 = result*) -> 0
+    b.asm.bind(lbl_close_cfg);
+    let cc_null = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, cc_null);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::A0, 0);
+    b.asm.bind(cc_null);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 21h/22h sceCdReadConfig/sceCdWriteConfig($a0 = buff, $a1 = result*) -> 0
+    b.asm.bind(lbl_rw_cfg);
+    let rwc_null = b.asm.new_label();
+    b.asm.beq(reg::A1, reg::ZERO, rwc_null);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::A1, 0);
+    b.asm.bind(rwc_null);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 23h sceCdReadKey($a0, $a1, $a2, $a3) -> 0 (no MagicGate keys).
+    b.asm.bind(lbl_read_key);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
     // 25h sceCdCallback($a0 = func): records completion callback and returns previous.
     b.asm.bind(lbl_callback);
     b.asm.lw(reg::V0, reg::ZERO, STATE_CDVD_CALLBACK_FN);
@@ -2816,7 +2874,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 27h / 33h / 4Bh (`sceCdMmode`, `ps2tek` "BIOS IOP CDVDMAN"): return 1 (success).
+    // 1Eh / 24h / 26h / 27h / 33h / 4Bh / 72h (`sceCdMmode`, `ps2tek` "BIOS IOP CDVDMAN"): return 1.
     b.asm.bind(lbl_ret_one);
     b.asm.addiu(reg::V0, reg::ZERO, 1);
     b.asm.jr(reg::RA);

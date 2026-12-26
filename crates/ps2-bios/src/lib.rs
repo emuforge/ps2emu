@@ -695,8 +695,9 @@ mod tests {
                 .collect()
         };
 
-        let modules: [(&str, u32, Vec<u8>); 6] = [
+        let modules: [(&str, u32, Vec<u8>); 7] = [
             ("LOADCORE", 0x0001_0000, iop_kernel::build_loadcore_irx()),
+            ("DMACMAN", 0x0001_4000, iop_kernel::build_dmacman_irx()),
             ("MODLOAD", 0x0001_8000, iop_kernel::build_modload_irx()),
             ("SECRMAN", 0x0002_0000, iop_kernel::build_secrman_irx()),
             ("SIFCMD", 0x0002_4000, iop_kernel::build_sifcmd_irx()),
@@ -737,15 +738,20 @@ mod tests {
         };
 
         check_slots("loadcore", 0x0103, &[0x1B]);
+        check_slots("dmacman", 0x0101, &[0x1C, 0x20, 0x21, 0x22, 0x23]);
         check_slots("modload", 0x0108, &[0x05, 0x0C, 0x0D, 0x11]);
         check_slots(
             "secrman",
             0x0103,
-            &[0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D],
+            &[0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D],
         );
         check_slots("sifcmd", 0x0101, &[0x1C]);
-        check_slots("thbase", 0x0102, &[0x2B, 0x2D]);
-        check_slots("cdvdman", 0x0101, &[0x25, 0x27, 0x33, 0x4B]);
+        check_slots("thbase", 0x0102, &[0x2A, 0x2B, 0x2D]);
+        check_slots(
+            "cdvdman",
+            0x0101,
+            &[0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x33, 0x4B, 0x72],
+        );
     }
 
     #[test]

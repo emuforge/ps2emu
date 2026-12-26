@@ -2462,7 +2462,8 @@ pub fn emit_stage3_handlers(
     a.nop();
     a.lw(reg::T0, reg::A0, 0x04); // max_count
     a.lw(reg::T1, reg::A0, 0x08); // init_count
-    a.blez(reg::T0, s40_fail);
+    // Allow `max_count == 0` (with `init_count == 0`); observed in `SLUS_212.62`.
+    a.bltz(reg::T0, s40_fail);
     a.nop();
     a.bltz(reg::T1, s40_fail);
     a.nop();
@@ -2852,4 +2853,206 @@ pub fn emit_stage3_handlers(
     a.addiu(reg::V0, reg::ZERO, -1);
     a.jr(reg::RA);
     a.nop();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{build, overlay_ee_kernel};
+
+    struct EeSemaVm {
+        ram: Vec<u8>,
+        syscalls: [u32; crate::ee_kernel::EE_SYSCALL_TABLE_LEN],
+    }
+
+    impl EeSemaVm {
+        fn new() -> Self {
+            let bios = build();
+            let mut ram = vec![0u8; 0x0010_0000];
+            overlay_ee_kernel(&mut ram, &bios, &[]);
+            Self { ram, syscalls: bios.ee_kernel.syscall_table }
+        }
+
+        fn rd32(&self, addr: u32) -> u32 {
+            let off = (addr & 0x1FFF_FFFF) as usize;
+            u32::from_le_bytes(self.ram[off..off + 4].try_into().expect("aligned rd32"))
+        }
+
+        fn wr32(&mut self, addr: u32, val: u32) {
+            let off = (addr & 0x1FFF_FFFF) as usize;
+            self.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+
+        /// Executes one assembled EE kernel semaphore syscall handler (`40h..46h`)
+        /// directly from `EE_KERNEL_BASE` until it returns to `SENTINEL_RA`.
+        fn call_syscall(&mut self, num: usize, a0: u32) -> i32 {
+            const SENTINEL_RA: u32 = 0x800F_FFFC;
+            let mut regs = [0u32; 32];
+            regs[reg::A0 as usize] = a0;
+            regs[reg::SP as usize] = 0x8009_0000;
+            regs[reg::RA as usize] = SENTINEL_RA;
+
+            let mut pc = self.syscalls[num];
+            let mut next_pc = pc.wrapping_add(4);
+            for _ in 0..4096 {
+                if pc == SENTINEL_RA {
+                    return regs[reg::V0 as usize] as i32;
+                }
+                let insn = self.rd32(pc);
+                let op = insn >> 26;
+                let rs = ((insn >> 21) & 0x1F) as usize;
+                let rt = ((insn >> 16) & 0x1F) as usize;
+                let rd = ((insn >> 11) & 0x1F) as usize;
+                let shamt = (insn >> 6) & 0x1F;
+                let funct = insn & 0x3F;
+                let imm = insn & 0xFFFF;
+                let simm = (imm as i16) as i32 as u32;
+                let cur_next = next_pc;
+                let mut branch_target = cur_next.wrapping_add(4);
+
+                match op {
+                    0x00 => match funct {
+                        0x00 => regs[rd] = regs[rt].wrapping_shl(shamt), // SLL / NOP
+                        0x08 => branch_target = regs[rs],                // JR
+                        0x21 => regs[rd] = regs[rs].wrapping_add(regs[rt]), // ADDU
+                        0x25 => regs[rd] = regs[rs] | regs[rt],          // OR / MOV
+                        0x2A => regs[rd] = u32::from((regs[rs] as i32) < (regs[rt] as i32)), // SLT
+                        other => panic!("unexpected SPECIAL funct 0x{other:02X} at 0x{pc:08X}"),
+                    },
+                    0x01 if rt == 0x00 => {
+                        // BLTZ
+                        if (regs[rs] as i32) < 0 {
+                            branch_target = cur_next.wrapping_add(simm.wrapping_shl(2));
+                        }
+                    }
+                    0x03 => {
+                        // JAL
+                        regs[reg::RA as usize] = cur_next.wrapping_add(4);
+                        branch_target = (cur_next & 0xF000_0000) | ((insn & 0x03FF_FFFF) << 2);
+                    }
+                    0x04 => {
+                        // BEQ
+                        if regs[rs] == regs[rt] {
+                            branch_target = cur_next.wrapping_add(simm.wrapping_shl(2));
+                        }
+                    }
+                    0x05 => {
+                        // BNE
+                        if regs[rs] != regs[rt] {
+                            branch_target = cur_next.wrapping_add(simm.wrapping_shl(2));
+                        }
+                    }
+                    0x06 => {
+                        // BLEZ
+                        if (regs[rs] as i32) <= 0 {
+                            branch_target = cur_next.wrapping_add(simm.wrapping_shl(2));
+                        }
+                    }
+                    0x09 => regs[rt] = regs[rs].wrapping_add(simm), // ADDIU
+                    0x0B => regs[rt] = u32::from(regs[rs] < simm),  // SLTIU
+                    0x0D => regs[rt] = regs[rs] | imm,              // ORI
+                    0x0F => regs[rt] = imm << 16,                   // LUI
+                    0x23 => regs[rt] = self.rd32(regs[rs].wrapping_add(simm)), // LW
+                    0x2B => self.wr32(regs[rs].wrapping_add(simm), regs[rt]), // SW
+                    other => panic!("unexpected opcode 0x{other:02X} at 0x{pc:08X}"),
+                }
+                regs[0] = 0;
+                pc = cur_next;
+                next_pc = branch_target;
+            }
+            panic!("syscall 0x{num:02X} exceeded step budget at 0x{pc:08X}");
+        }
+
+        fn write_sema_param(&mut self, addr: u32, max_count: i32, init_count: i32) {
+            self.wr32(addr, 0);
+            self.wr32(addr + 0x04, max_count as u32);
+            self.wr32(addr + 0x08, init_count as u32);
+            self.wr32(addr + 0x0C, 0);
+            self.wr32(addr + 0x10, 0x1122_3344);
+            self.wr32(addr + 0x14, 0x5566_7788);
+        }
+    }
+
+    #[test]
+    fn create_sema_accepts_zero_max_count_and_preserves_bounds_and_ops() {
+        let mut vm = EeSemaVm::new();
+        let param = 0x8008_8000;
+        let need_resched = EE_KERNEL_DATA_ADDR + DATA_NEED_RESCHED as u32;
+        let tcb1 = EE_TCB_TABLE_ADDR + EE_TCB_SIZE;
+
+        // Error cases: null pointer, negative max_count, negative init_count, init > max.
+        assert_eq!(vm.call_syscall(0x40, 0), -1);
+        for (max_c, init_c) in [(-1, 0), (0, -1), (0, 1), (1, 2), (1, -1)] {
+            vm.write_sema_param(param, max_c, init_c);
+            assert_eq!(
+                vm.call_syscall(0x40, param),
+                -1,
+                "CreateSema(max={max_c}, init={init_c}) must fail"
+            );
+        }
+
+        // Valid case observed in SLUS_212.62: max_count == 0, init_count == 0.
+        vm.write_sema_param(param, 0, 0);
+        let sid = vm.call_syscall(0x40, param);
+        assert_eq!(sid, 1);
+        let sema = EE_SEMA_TABLE_ADDR + (sid as u32) * EE_SEMA_SIZE;
+        assert_eq!(vm.rd32(sema + SEMA_IN_USE as u32), 1);
+        assert_eq!(vm.rd32(sema + SEMA_COUNT as u32), 0);
+        assert_eq!(vm.rd32(sema + SEMA_MAX_COUNT as u32), 0);
+        assert_eq!(vm.rd32(sema + SEMA_INIT_COUNT as u32), 0);
+        assert_eq!(vm.rd32(sema + SEMA_WAIT_THREADS as u32), 0);
+        assert_eq!(vm.rd32(sema + SEMA_WAIT_HEAD as u32) as i32, -1);
+
+        // PollSema / iPollSema on count == 0 fail without decrementing.
+        assert_eq!(vm.call_syscall(0x45, sid as u32), -1);
+        assert_eq!(vm.call_syscall(0x46, sid as u32), -1);
+        assert_eq!(vm.rd32(sema + SEMA_COUNT as u32), 0);
+
+        // SignalSema / iSignalSema with no waiters and count == max_count == 0 fail
+        // without incrementing count past max_count or requesting a reschedule.
+        vm.wr32(need_resched, 0);
+        assert_eq!(vm.call_syscall(0x43, sid as u32), -1);
+        assert_eq!(vm.call_syscall(0x42, sid as u32), -1);
+        assert_eq!(vm.rd32(sema + SEMA_COUNT as u32), 0);
+        assert_eq!(vm.rd32(need_resched), 0);
+
+        // WaitSema blocks cur_tid (1) on the max_count == 0 semaphore.
+        assert_eq!(vm.call_syscall(0x44, sid as u32), sid);
+        assert_eq!(vm.rd32(tcb1 + TCB_STATUS as u32), THS_WAIT);
+        assert_eq!(vm.rd32(tcb1 + TCB_WAIT_TYPE as u32), WAIT_SEMA as u32);
+        assert_eq!(vm.rd32(tcb1 + TCB_SEMA_ID as u32), sid as u32);
+        assert_eq!(vm.rd32(sema + SEMA_WAIT_THREADS as u32), 1);
+        assert_eq!(vm.rd32(sema + SEMA_WAIT_HEAD as u32), 1);
+        assert_eq!(vm.rd32(need_resched), 1);
+
+        // iSignalSema wakes the waiting thread (returns -2) and keeps count == 0.
+        vm.wr32(need_resched, 0);
+        assert_eq!(vm.call_syscall(0x43, sid as u32), -2);
+        assert_eq!(vm.rd32(tcb1 + TCB_STATUS as u32), THS_READY);
+        assert_eq!(vm.rd32(tcb1 + TCB_WAIT_TYPE as u32), 0);
+        assert_eq!(vm.rd32(tcb1 + TCB_SEMA_ID as u32) as i32, -1);
+        assert_eq!(vm.rd32(sema + SEMA_WAIT_THREADS as u32), 0);
+        assert_eq!(vm.rd32(sema + SEMA_COUNT as u32), 0);
+
+        // Wait again, then SignalSema wakes the waiter, sets need_resched, and returns sid.
+        vm.wr32(tcb1 + TCB_STATUS as u32, THS_RUN);
+        vm.wr32(need_resched, 0);
+        assert_eq!(vm.call_syscall(0x44, sid as u32), sid);
+        vm.wr32(need_resched, 0);
+        assert_eq!(vm.call_syscall(0x42, sid as u32), sid);
+        assert_eq!(vm.rd32(tcb1 + TCB_STATUS as u32), THS_READY);
+        assert_eq!(vm.rd32(sema + SEMA_WAIT_THREADS as u32), 0);
+        assert_eq!(vm.rd32(sema + SEMA_COUNT as u32), 0);
+        assert_eq!(vm.rd32(need_resched), 1);
+
+        // Wait a third time, then DeleteSema releases the waiter and frees the slot.
+        vm.wr32(tcb1 + TCB_STATUS as u32, THS_RUN);
+        vm.wr32(need_resched, 0);
+        assert_eq!(vm.call_syscall(0x44, sid as u32), sid);
+        vm.wr32(need_resched, 0);
+        assert_eq!(vm.call_syscall(0x41, sid as u32), sid);
+        assert_eq!(vm.rd32(tcb1 + TCB_STATUS as u32), THS_READY);
+        assert_eq!(vm.rd32(sema + SEMA_IN_USE as u32), 0);
+        assert_eq!(vm.rd32(need_resched), 1);
+    }
 }

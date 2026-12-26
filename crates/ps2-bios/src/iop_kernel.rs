@@ -1805,6 +1805,7 @@ pub fn build_dmacman_irx() -> Vec<u8> {
     let lbl_get_dicr2 = b.asm.new_label();
     let lbl_request = b.asm.new_label();
     let lbl_transfer = b.asm.new_label();
+    let lbl_set_prio = b.asm.new_label();
     let lbl_enable_ch = b.asm.new_label();
     let lbl_disable_ch = b.asm.new_label();
     let sub_chan_base = b.asm.new_label();
@@ -1829,6 +1830,7 @@ pub fn build_dmacman_irx() -> Vec<u8> {
         (0x17, lbl_get_dicr2),
         (0x1C, lbl_request),
         (0x20, lbl_transfer),
+        (0x21, lbl_set_prio),
         (0x22, lbl_enable_ch),
         (0x23, lbl_disable_ch),
     ]);
@@ -1960,6 +1962,42 @@ pub fn build_dmacman_irx() -> Vec<u8> {
     b.asm.or(reg::T1, reg::T1, reg::T2);
     b.asm.sw(reg::T1, reg::T0, 0x8);
     b.asm.jr(reg::T9);
+    b.asm.nop();
+
+    // 21h DmaSetChanPrio($a0 = chan, $a1 = val): updates 3-bit priority in
+    // `DPCR` (`chan < 7`) or `DPCR2` (`7..=12`), preserving existing enable
+    // bit 3 when `val < 8` and setting bit 3 if bit 3 is present in `val`.
+    b.asm.bind(lbl_set_prio);
+    let sp_done = b.asm.new_label();
+    let sp_hi = b.asm.new_label();
+    let sp_apply = b.asm.new_label();
+    b.asm.sltiu(reg::T0, reg::A0, 13);
+    b.asm.beq(reg::T0, reg::ZERO, sp_done);
+    b.asm.nop();
+    b.asm.sltiu(reg::T0, reg::A0, 7);
+    b.asm.beq(reg::T0, reg::ZERO, sp_hi);
+    b.asm.nop();
+    b.asm.sll(reg::T1, reg::A0, 2); // shift = chan * 4
+    b.asm.li32(reg::T0, IOP_DMA_DPCR);
+    b.asm.beq(reg::ZERO, reg::ZERO, sp_apply);
+    b.asm.nop();
+    b.asm.bind(sp_hi);
+    b.asm.addiu(reg::T1, reg::A0, -7);
+    b.asm.sll(reg::T1, reg::T1, 2); // shift = (chan - 7) * 4
+    b.asm.li32(reg::T0, IOP_DMA_DPCR2);
+    b.asm.bind(sp_apply);
+    b.asm.addiu(reg::T2, reg::ZERO, 7); // 3-bit priority mask
+    b.asm.sllv(reg::T2, reg::T2, reg::T1);
+    b.asm.nor(reg::T2, reg::T2, reg::ZERO);
+    b.asm.andi(reg::T4, reg::A1, 0x0F); // priority bits 0..2 + optional enable bit 3
+    b.asm.sllv(reg::T4, reg::T4, reg::T1);
+    b.asm.lw(reg::T3, reg::T0, 0);
+    b.asm.nop();
+    b.asm.and(reg::T3, reg::T3, reg::T2);
+    b.asm.or(reg::T3, reg::T3, reg::T4);
+    b.asm.sw(reg::T3, reg::T0, 0);
+    b.asm.bind(sp_done);
+    b.asm.jr(reg::RA);
     b.asm.nop();
 
     // 22h DmaEnableChan($a0) / 23h DmaDisableChan($a0).
@@ -2101,51 +2139,106 @@ pub fn build_timemani_irx() -> Vec<u8> {
     b.asm.nop();
 
     // 04h AllocHardTimer($a0 = source, $a1 = size, $a2 = prescale) -> timid (0..=5) | -1
+    // Selects a free hardware timer supporting `(source, size, prescale)` per
+    // `ps2tek` ("IOP Timers") and initializes its `mode` register with the
+    // requested clock source and prescaler (IRQs disabled) so a subsequent
+    // `SetTimerHandler` before `SetupHardTimer` runs at the requested rate.
     b.asm.bind(lbl_alloc);
     b.asm.lw(reg::T0, reg::ZERO, STATE_TIMR_ALLOC_MASK);
-    b.asm.addiu(reg::T1, reg::ZERO, 32); // fills load-delay slot of $t0
-    let alloc_16 = b.asm.new_label();
-    let alloc_scan = b.asm.new_label();
+    b.asm.mov(reg::T6, reg::ZERO); // fallback-to-timer-0 flag (fills load-delay slot)
+    let alloc_chk_hline = b.asm.new_label();
+    let alloc_hline_16 = b.asm.new_label();
+    let alloc_sys = b.asm.new_label();
+    let alloc_sys_p8 = b.asm.new_label();
+    let alloc_sys_p8_16 = b.asm.new_label();
+    let alloc_sys_p1 = b.asm.new_label();
+    let alloc_sys_p1_16 = b.asm.new_label();
+    let alloc_scan_init = b.asm.new_label();
     let alloc_found = b.asm.new_label();
     let alloc_fail = b.asm.new_label();
-    b.asm.bne(reg::A1, reg::T1, alloc_16);
+
+    // source == 2 (pixel clock): Timer 0 only.
+    b.asm.addiu(reg::T3, reg::ZERO, 2);
+    b.asm.bne(reg::A0, reg::T3, alloc_chk_hline);
     b.asm.nop();
-    // 32-bit timer: scan 3..=5.
-    b.asm.addiu(reg::T2, reg::ZERO, 3);
-    b.asm.addiu(reg::T3, reg::ZERO, 6);
-    b.asm.beq(reg::ZERO, reg::ZERO, alloc_scan);
+    b.asm.addiu(reg::T1, reg::ZERO, 0x01);
+    b.asm.beq(reg::ZERO, reg::ZERO, alloc_scan_init);
     b.asm.nop();
-    // 16-bit timer: scan 1..=5 then fallback 0 (or 0..=5 if source == 2 pixel clock).
-    b.asm.bind(alloc_16);
-    b.asm.addiu(reg::T1, reg::ZERO, 2);
-    let alloc_start1 = b.asm.new_label();
-    b.asm.bne(reg::A0, reg::T1, alloc_start1);
+
+    // source == 4 (HBlank): Timer 3 (32-bit) or Timers 1, 3 (16-bit).
+    b.asm.bind(alloc_chk_hline);
+    b.asm.addiu(reg::T3, reg::ZERO, 4);
+    b.asm.bne(reg::A0, reg::T3, alloc_sys);
     b.asm.nop();
+    b.asm.addiu(reg::T3, reg::ZERO, 32);
+    b.asm.bne(reg::A1, reg::T3, alloc_hline_16);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::ZERO, 0x08);
+    b.asm.beq(reg::ZERO, reg::ZERO, alloc_scan_init);
+    b.asm.nop();
+    b.asm.bind(alloc_hline_16);
+    b.asm.addiu(reg::T1, reg::ZERO, 0x0A);
+    b.asm.beq(reg::ZERO, reg::ZERO, alloc_scan_init);
+    b.asm.nop();
+
+    // SysClock: match prescaler capability (T4/T5 for /16 & /256; T2/T4/T5 for /8).
+    b.asm.bind(alloc_sys);
+    b.asm.sltiu(reg::T3, reg::A2, 16);
+    b.asm.bne(reg::T3, reg::ZERO, alloc_sys_p8);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::ZERO, 0x30); // T4, T5
+    b.asm.beq(reg::ZERO, reg::ZERO, alloc_scan_init);
+    b.asm.nop();
+
+    b.asm.bind(alloc_sys_p8);
+    b.asm.sltiu(reg::T3, reg::A2, 8);
+    b.asm.bne(reg::T3, reg::ZERO, alloc_sys_p1);
+    b.asm.nop();
+    b.asm.addiu(reg::T3, reg::ZERO, 32);
+    b.asm.bne(reg::A1, reg::T3, alloc_sys_p8_16);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::ZERO, 0x30); // T4, T5
+    b.asm.beq(reg::ZERO, reg::ZERO, alloc_scan_init);
+    b.asm.nop();
+    b.asm.bind(alloc_sys_p8_16);
+    b.asm.addiu(reg::T1, reg::ZERO, 0x34); // T2, T4, T5
+    b.asm.beq(reg::ZERO, reg::ZERO, alloc_scan_init);
+    b.asm.nop();
+
+    b.asm.bind(alloc_sys_p1);
+    b.asm.addiu(reg::T3, reg::ZERO, 32);
+    b.asm.bne(reg::A1, reg::T3, alloc_sys_p1_16);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::ZERO, 0x38); // T3, T4, T5
+    b.asm.beq(reg::ZERO, reg::ZERO, alloc_scan_init);
+    b.asm.nop();
+    b.asm.bind(alloc_sys_p1_16);
+    b.asm.addiu(reg::T1, reg::ZERO, 0x3E); // T1..=T5, fallback T0
+    b.asm.addiu(reg::T6, reg::ZERO, 1);
+
+    b.asm.bind(alloc_scan_init);
     b.asm.mov(reg::T2, reg::ZERO);
     b.asm.addiu(reg::T3, reg::ZERO, 6);
-    b.asm.beq(reg::ZERO, reg::ZERO, alloc_scan);
-    b.asm.nop();
-    b.asm.bind(alloc_start1);
-    b.asm.addiu(reg::T2, reg::ZERO, 1);
-    b.asm.addiu(reg::T3, reg::ZERO, 6);
-
-    b.asm.bind(alloc_scan);
+    let alloc_scan = b.asm.here();
     let alloc_try0 = b.asm.new_label();
+    let alloc_next = b.asm.new_label();
     b.asm.beq(reg::T2, reg::T3, alloc_try0);
     b.asm.nop();
     b.asm.addiu(reg::T4, reg::ZERO, 1);
     b.asm.sllv(reg::T4, reg::T4, reg::T2);
+    b.asm.and(reg::T5, reg::T1, reg::T4);
+    b.asm.beq(reg::T5, reg::ZERO, alloc_next);
+    b.asm.nop();
     b.asm.and(reg::T5, reg::T0, reg::T4);
     b.asm.beq(reg::T5, reg::ZERO, alloc_found);
     b.asm.nop();
+    b.asm.bind(alloc_next);
     b.asm.addiu(reg::T2, reg::T2, 1);
     b.asm.beq(reg::ZERO, reg::ZERO, alloc_scan);
     b.asm.nop();
 
     b.asm.bind(alloc_try0);
-    // Fallback to timer 0 if not 32-bit and bit 0 is free.
-    b.asm.addiu(reg::T1, reg::ZERO, 32);
-    b.asm.beq(reg::A1, reg::T1, alloc_fail);
+    b.asm.beq(reg::T6, reg::ZERO, alloc_fail);
     b.asm.nop();
     b.asm.andi(reg::T5, reg::T0, 1);
     b.asm.bne(reg::T5, reg::ZERO, alloc_fail);
@@ -2162,6 +2255,74 @@ pub fn build_timemani_irx() -> Vec<u8> {
     b.asm.sw(reg::ZERO, reg::T5, 4);
     b.asm.sw(reg::ZERO, reg::T5, 8);
     b.asm.sw(reg::ZERO, reg::T5, 12);
+
+    // Initialize hardware timer `mode` with `(source, prescale)` bits (IRQs off).
+    b.asm.mov(reg::T3, reg::ZERO);
+    let al_set_ext = b.asm.new_label();
+    let al_chk_t2 = b.asm.new_label();
+    let al_chk_t45 = b.asm.new_label();
+    let al_p16 = b.asm.new_label();
+    let al_p8 = b.asm.new_label();
+    let al_wr_mode = b.asm.new_label();
+    let al_hi_base = b.asm.new_label();
+    let al_do_wr = b.asm.new_label();
+    b.asm.addiu(reg::T5, reg::ZERO, 2);
+    b.asm.beq(reg::A0, reg::T5, al_set_ext);
+    b.asm.nop();
+    b.asm.addiu(reg::T5, reg::ZERO, 4);
+    b.asm.bne(reg::A0, reg::T5, al_chk_t2);
+    b.asm.nop();
+    b.asm.bind(al_set_ext);
+    b.asm.ori(reg::T3, reg::T3, 0x0100); // external clock (pixel on T0, HBlank on T1/T3)
+    b.asm.bind(al_chk_t2);
+    b.asm.addiu(reg::T5, reg::ZERO, 2);
+    b.asm.bne(reg::T2, reg::T5, al_chk_t45);
+    b.asm.nop();
+    b.asm.sltiu(reg::T5, reg::A2, 8);
+    b.asm.bne(reg::T5, reg::ZERO, al_wr_mode);
+    b.asm.nop();
+    b.asm.ori(reg::T3, reg::T3, 0x0200); // T2 /8
+    b.asm.beq(reg::ZERO, reg::ZERO, al_wr_mode);
+    b.asm.nop();
+    b.asm.bind(al_chk_t45);
+    b.asm.sltiu(reg::T5, reg::T2, 4);
+    b.asm.bne(reg::T5, reg::ZERO, al_wr_mode);
+    b.asm.nop();
+    b.asm.sltiu(reg::T5, reg::A2, 256);
+    b.asm.bne(reg::T5, reg::ZERO, al_p16);
+    b.asm.nop();
+    b.asm.ori(reg::T3, reg::T3, 3 << 13); // /256
+    b.asm.beq(reg::ZERO, reg::ZERO, al_wr_mode);
+    b.asm.nop();
+    b.asm.bind(al_p16);
+    b.asm.sltiu(reg::T5, reg::A2, 16);
+    b.asm.bne(reg::T5, reg::ZERO, al_p8);
+    b.asm.nop();
+    b.asm.ori(reg::T3, reg::T3, 2 << 13); // /16
+    b.asm.beq(reg::ZERO, reg::ZERO, al_wr_mode);
+    b.asm.nop();
+    b.asm.bind(al_p8);
+    b.asm.sltiu(reg::T5, reg::A2, 8);
+    b.asm.bne(reg::T5, reg::ZERO, al_wr_mode);
+    b.asm.nop();
+    b.asm.ori(reg::T3, reg::T3, 1 << 13); // /8
+    b.asm.bind(al_wr_mode);
+    b.asm.sltiu(reg::T5, reg::T2, 3);
+    b.asm.beq(reg::T5, reg::ZERO, al_hi_base);
+    b.asm.nop();
+    b.asm.sll(reg::T7, reg::T2, 4);
+    b.asm.li32(reg::T5, 0xBF80_1100);
+    b.asm.addu(reg::T7, reg::T7, reg::T5);
+    b.asm.beq(reg::ZERO, reg::ZERO, al_do_wr);
+    b.asm.nop();
+    b.asm.bind(al_hi_base);
+    b.asm.addiu(reg::T7, reg::T2, -3);
+    b.asm.sll(reg::T7, reg::T7, 4);
+    b.asm.li32(reg::T5, 0xBF80_1480);
+    b.asm.addu(reg::T7, reg::T7, reg::T5);
+    b.asm.bind(al_do_wr);
+    b.asm.sw(reg::T3, reg::T7, 4);
+
     b.asm.mov(reg::V0, reg::T2);
     b.asm.jr(reg::RA);
     b.asm.nop();
@@ -2920,20 +3081,29 @@ pub fn build_ioman_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 14h AddDrv($a0 = device*): records driver pointer in first free slot.
+    // 14h int AddDrv(IODevice *device): records `(device->name, device)` in
+    // the first free `STATE_IOMAN_DRVS` slot (`ps2tek`, "BIOS IOP IOMAN";
+    // `device->name` at `+0`, `device->ops` at `+16`).
     b.asm.bind(lbl_add_drv);
+    let drv_fail = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, drv_fail);
+    b.asm.nop();
+    b.asm.lw(reg::T3, reg::A0, 0); // device->name
+    b.asm.nop();
+    b.asm.beq(reg::T3, reg::ZERO, drv_fail);
+    b.asm.nop();
     b.asm.addiu(reg::T0, reg::ZERO, STATE_IOMAN_DRVS);
     b.asm.addiu(reg::T1, reg::ZERO, STATE_IOMAN_DRVS + 64);
     let drv_loop = b.asm.here();
     let drv_next = b.asm.new_label();
-    let drv_full = b.asm.new_label();
-    b.asm.beq(reg::T0, reg::T1, drv_full);
+    b.asm.beq(reg::T0, reg::T1, drv_fail);
     b.asm.nop();
     b.asm.lw(reg::T2, reg::T0, 0);
     b.asm.nop();
     b.asm.bne(reg::T2, reg::ZERO, drv_next);
     b.asm.nop();
-    b.asm.sw(reg::A0, reg::T0, 0);
+    b.asm.sw(reg::T3, reg::T0, 0); // name_ptr
+    b.asm.sw(reg::A0, reg::T0, 4); // device_ptr
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.jr(reg::RA);
     b.asm.nop();
@@ -2941,14 +3111,54 @@ pub fn build_ioman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T0, reg::T0, 8);
     b.asm.beq(reg::ZERO, reg::ZERO, drv_loop);
     b.asm.nop();
-    b.asm.bind(drv_full);
+    b.asm.bind(drv_fail);
     b.asm.addiu(reg::V0, reg::ZERO, -1);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 15h DelDrv($a0 = name)
+    // 15h int DelDrv(const char *name): clears the first matching driver slot
+    // by comparing the NUL-terminated driver name string.
     b.asm.bind(lbl_del_drv);
+    let dd_fail = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, dd_fail);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::ZERO, STATE_IOMAN_DRVS);
+    b.asm.addiu(reg::T1, reg::ZERO, STATE_IOMAN_DRVS + 64);
+    let dd_loop = b.asm.here();
+    let dd_next = b.asm.new_label();
+    let dd_match = b.asm.new_label();
+    b.asm.beq(reg::T0, reg::T1, dd_fail);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::T0, 0); // slot name_ptr
+    b.asm.nop();
+    b.asm.beq(reg::T2, reg::ZERO, dd_next);
+    b.asm.nop();
+    b.asm.mov(reg::T3, reg::T2);
+    b.asm.mov(reg::T4, reg::A0);
+    let dd_cmp = b.asm.here();
+    b.asm.lbu(reg::T5, reg::T3, 0);
+    b.asm.lbu(reg::T6, reg::T4, 0);
+    b.asm.nop();
+    b.asm.bne(reg::T5, reg::T6, dd_next);
+    b.asm.nop();
+    b.asm.beq(reg::T5, reg::ZERO, dd_match);
+    b.asm.nop();
+    b.asm.addiu(reg::T3, reg::T3, 1);
+    b.asm.addiu(reg::T4, reg::T4, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, dd_cmp);
+    b.asm.nop();
+    b.asm.bind(dd_match);
+    b.asm.sw(reg::ZERO, reg::T0, 0);
+    b.asm.sw(reg::ZERO, reg::T0, 4);
     b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+    b.asm.bind(dd_next);
+    b.asm.addiu(reg::T0, reg::T0, 8);
+    b.asm.beq(reg::ZERO, reg::ZERO, dd_loop);
+    b.asm.nop();
+    b.asm.bind(dd_fail);
+    b.asm.addiu(reg::V0, reg::ZERO, -1);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -2970,11 +3180,18 @@ pub fn build_romdrv_irx() -> Vec<u8> {
 
     let dev_name = b.asm.here();
     b.asm.emit_bytes_padded(b"rom0\0");
+    // 20-byte `IODevice`: `{ name (+0), type (+4), version (+8), desc (+12), ops (+16) }`.
+    let rom_dev = b.asm.here();
+    b.word_reloc(dev_name);
+    b.asm.emit(0x10);
+    b.asm.emit(1);
+    b.word_reloc(dev_name);
+    b.asm.emit(0);
 
     b.asm.bind(lbl_start);
     b.asm.addiu(reg::SP, reg::SP, -16);
     b.asm.sw(reg::RA, reg::SP, 0);
-    b.la_reloc(reg::A0, dev_name);
+    b.la_reloc(reg::A0, rom_dev);
     b.jal_reloc(imp_add_drv);
     b.asm.nop();
     b.asm.mov(reg::V0, reg::ZERO);
@@ -7223,11 +7440,19 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, hp_ret);
     b.asm.nop();
     b.asm.bind(hp_free);
+    let hp_unknown = b.asm.new_label();
+    b.asm.addiu(reg::T0, reg::ZERO, 2);
+    b.asm.bne(reg::A0, reg::T0, hp_unknown);
+    b.asm.nop();
     b.asm.lw(reg::A0, reg::S0, 0);
     b.asm.nop();
     b.jal_reloc(imp_free);
     b.asm.nop();
     b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, hp_ret);
+    b.asm.nop();
+    b.asm.bind(hp_unknown);
+    b.asm.sw(reg::ZERO, reg::S0, 0);
     b.asm.bind(hp_ret);
     b.asm.mov(reg::V0, reg::S0);
     b.asm.lw(reg::S0, reg::SP, 0);
@@ -7257,6 +7482,7 @@ pub fn build_secrman_irx() -> Vec<u8> {
 
     let exports = sparse_exports(&[
         (0x00, lbl_start),
+        (0x02, lbl_ret_zero),
         (0x04, lbl_set_mc_cmd),
         (0x05, lbl_set_mc_devid),
         (0x06, lbl_auth_ok),

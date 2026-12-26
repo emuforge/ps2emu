@@ -370,6 +370,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
     let lbl_usec2clk = b.asm.new_label();
     let lbl_clk2usec = b.asm.new_label();
     let lbl_get_sys_stat = b.asm.new_label();
+    let lbl_thbase_2a = b.asm.new_label();
     let lbl_get_systime_low = b.asm.new_label();
     let lbl_thbase_2d = b.asm.new_label();
 
@@ -477,6 +478,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
         (0x27, lbl_usec2clk),
         (0x28, lbl_clk2usec),
         (0x29, lbl_get_sys_stat),
+        (0x2A, lbl_thbase_2a),
         (0x2B, lbl_get_systime_low),
         (0x2D, lbl_thbase_2d),
     ]);
@@ -1719,6 +1721,17 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.bind(lbl_get_sys_stat);
     b.asm.lw(reg::V0, reg::ZERO, STATE_TH_SYS_STATUS);
     b.asm.nop();
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // ------------------------------------------------------------------------
+    // `thbase 2Ah` (fno=42) -> 0
+    // Exact semantics are not known (omitted from pinned `ps2tek`); boundary
+    // runs observed game IRXs importing `thbase 2Ah` (`ver=0x0102`) and calling
+    // it with `(0, 0, 0)` (`docs/hw/bios.md`).
+    // ------------------------------------------------------------------------
+    b.asm.bind(lbl_thbase_2a);
+    b.asm.mov(reg::V0, reg::ZERO);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -3824,10 +3837,12 @@ fn emit_thvpool(b: &mut IrxBuilder, shared: &ThreadmanShared, vpl: &VplLabels) {
     // 06h/07h/08h AllocateVpl / pAllocateVpl / ipAllocateVpl($a0 = vplid, $a1 = size).
     let av_body = b.asm.new_label();
     b.asm.bind(vpl.alloc);
+    emit_iec_disable(&mut b.asm);
     b.asm.addiu(reg::T8, reg::ZERO, 1); // blocking = 1
     b.asm.beq(reg::ZERO, reg::ZERO, av_body);
     b.asm.nop();
     b.asm.bind(vpl.palloc);
+    emit_iec_disable(&mut b.asm);
     b.asm.mov(reg::T8, reg::ZERO); // blocking = 0
 
     b.asm.bind(av_body);
@@ -3886,11 +3901,11 @@ fn emit_thvpool(b: &mut IrxBuilder, shared: &ThreadmanShared, vpl: &VplLabels) {
     b.asm.nop();
 
     b.asm.bind(av_ret);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
     b.asm.bind(av_err_unknown);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_VPLID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
 
     // 09h FreeVpl($a0 = vplid, $a1 = ptr) -> 0 | KE_UNKNOWN_VPLID | KE_ILLEGAL_MEMBLOCK.
@@ -4269,10 +4284,12 @@ fn emit_thfpool(b: &mut IrxBuilder, shared: &ThreadmanShared, fpl: &FplLabels) {
     // 06h/07h/08h AllocateFpl / pAllocateFpl / ipAllocateFpl($a0 = fplid) -> ptr | err.
     let af_body = b.asm.new_label();
     b.asm.bind(fpl.alloc);
+    emit_iec_disable(&mut b.asm);
     b.asm.addiu(reg::T8, reg::ZERO, 1); // blocking = 1
     b.asm.beq(reg::ZERO, reg::ZERO, af_body);
     b.asm.nop();
     b.asm.bind(fpl.palloc);
+    emit_iec_disable(&mut b.asm);
     b.asm.mov(reg::T8, reg::ZERO); // blocking = 0
 
     b.asm.bind(af_body);
@@ -4322,7 +4339,7 @@ fn emit_thfpool(b: &mut IrxBuilder, shared: &ThreadmanShared, fpl: &FplLabels) {
     b.asm.sb(reg::T2, reg::T7, 0);
     b.asm.addiu(reg::T3, reg::T3, -1);
     b.asm.sw(reg::T3, reg::T1, FPL_FREE_BLKS);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
 
     b.asm.bind(af_empty);
@@ -4354,11 +4371,11 @@ fn emit_thfpool(b: &mut IrxBuilder, shared: &ThreadmanShared, fpl: &FplLabels) {
 
     b.asm.bind(af_err_unknown);
     b.asm.addiu(reg::V0, reg::ZERO, KE_UNKNOWN_FPLID);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
     b.asm.bind(af_err_mem);
     b.asm.addiu(reg::V0, reg::ZERO, KE_NO_MEMORY);
-    b.asm.jr(reg::RA);
+    b.asm.beq(reg::ZERO, reg::ZERO, shared.lbl_ret_reenable_iec);
     b.asm.nop();
 
     // 09h FreeFpl($a0 = fplid, $a1 = ptr) -> 0 | KE_UNKNOWN_FPLID | KE_ILLEGAL_MEMBLOCK.
@@ -8337,5 +8354,85 @@ mod tests {
         }
         assert_eq!(vm.pc, HALT_RA, "IRQ handler must return cleanly to interrupted thread");
         assert_eq!(vm.r32(alarm_log), 0x4321, "lbl_irq_handler must tick due THREADMAN timers");
+    }
+
+    #[test]
+    fn thbase_2a_and_vpl_fpl_alloc_mask_and_restore_iec() {
+        let mut vm = IopTestVm::new();
+        vm.cop0_sr = 0x0401;
+
+        let call_observing_mask = |vm: &mut IopTestVm, lib: &str, idx: usize, args: &[u32; 4]| {
+            let target = vm.export_fn(lib, idx);
+            vm.regs[reg::A0 as usize] = args[0];
+            vm.regs[reg::A1 as usize] = args[1];
+            vm.regs[reg::A2 as usize] = args[2];
+            vm.regs[reg::A3 as usize] = args[3];
+            vm.regs[reg::RA as usize] = HALT_RA;
+            vm.pc = target;
+            vm.next_pc = target.wrapping_add(4);
+            vm.load_delay = None;
+            let mut saw_masked = false;
+            for _ in 0..200_000 {
+                if vm.pc == HALT_RA {
+                    return (vm.regs[reg::V0 as usize] as i32, saw_masked);
+                }
+                if (vm.cop0_sr & 1) == 0 {
+                    saw_masked = true;
+                }
+                vm.step();
+            }
+            panic!("exceeded step budget calling {lib} 0x{idx:02X}");
+        };
+
+        // `thbase 2Ah` (fno=42) links cleanly and returns 0.
+        assert_eq!(vm.call_export("thbase", 0x2A, &[0, 0, 0, 0]), 0);
+        assert_eq!(vm.cop0_sr, 0x0401);
+
+        // `thvpool` AllocateVpl / pAllocateVpl mask IEc and restore on success and errors.
+        let param = SCRATCH_BASE + 0x100;
+        vm.w32(param, 0);
+        vm.w32(param + 4, 0);
+        vm.w32(param + 8, 0x200);
+        let vpl = vm.call_export("thvpool", 0x04, &[param, 0, 0, 0]) as u32;
+        let (blk, m1) = call_observing_mask(&mut vm, "thvpool", 0x06, &[vpl, 32, 0, 0]);
+        assert!(blk > 0);
+        assert!(m1);
+        assert_eq!(vm.cop0_sr, 0x0401);
+        let (r, m2) = call_observing_mask(&mut vm, "thvpool", 0x07, &[vpl, 0x200, 0, 0]);
+        assert_eq!(r, -427);
+        assert!(m2);
+        assert_eq!(vm.cop0_sr, 0x0401);
+        let (r, m3) = call_observing_mask(&mut vm, "thvpool", 0x06, &[31, 32, 0, 0]);
+        assert_eq!(r, -411);
+        assert!(m3);
+        assert_eq!(vm.cop0_sr, 0x0401);
+        assert_eq!(vm.call_export("thvpool", 0x05, &[vpl, 0, 0, 0]), 0);
+
+        // `thfpool` AllocateFpl / pAllocateFpl mask IEc and restore on success and errors,
+        // and leave IEc masked when called in interrupt context (`STATE_INTR_DEPTH > 0`).
+        vm.w32(param, 0);
+        vm.w32(param + 4, 0);
+        vm.w32(param + 8, 32);
+        vm.w32(param + 12, 1);
+        let fpl = vm.call_export("thfpool", 0x04, &[param, 0, 0, 0]) as u32;
+        let (fb, m1) = call_observing_mask(&mut vm, "thfpool", 0x06, &[fpl, 0, 0, 0]);
+        assert!(fb > 0);
+        assert!(m1);
+        assert_eq!(vm.cop0_sr, 0x0401);
+        let (r, m2) = call_observing_mask(&mut vm, "thfpool", 0x07, &[fpl, 0, 0, 0]);
+        assert_eq!(r, -400);
+        assert!(m2);
+        assert_eq!(vm.cop0_sr, 0x0401);
+        let (r, m3) = call_observing_mask(&mut vm, "thfpool", 0x06, &[31, 0, 0, 0]);
+        assert_eq!(r, -412);
+        assert!(m3);
+        assert_eq!(vm.cop0_sr, 0x0401);
+        vm.w32(STATE_INTR_DEPTH as u32, 1);
+        vm.cop0_sr = 0x0400;
+        assert_eq!(vm.call_export("thfpool", 0x08, &[fpl, 0, 0, 0]), -400);
+        assert_eq!(vm.cop0_sr, 0x0400, "ipAllocateFpl inside ISR must keep IEc=0");
+        vm.w32(STATE_INTR_DEPTH as u32, 0);
+        vm.cop0_sr = 0x0401;
+        assert_eq!(vm.call_export("thfpool", 0x05, &[fpl, 0, 0, 0]), 0);
     }
 }

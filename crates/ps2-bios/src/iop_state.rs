@@ -82,7 +82,7 @@ pub const STATE_SIF_RPC_HEAD: i16 = 0x0460;
 pub const STATE_IOP_RP_VERSION: i16 = 0x0464;
 /// `SIFCMD` user command handler table: 16 entries x 12 bytes `{ cid, fn, arg }` (`0x0468..0x0528`).
 pub const STATE_SIF_USR_CMDS: i16 = 0x0468;
-/// `IOMAN` driver table: 8 entries x 8 bytes `{ name_ptr, ops_ptr }` (`0x0530..0x0570`).
+/// `IOMAN` driver table: 8 entries x 8 bytes `{ name_ptr, device_ptr }` (`0x0530..0x0570`).
 pub const STATE_IOMAN_DRVS: i16 = 0x0530;
 /// `IOMAN` open FD table: 16 entries x 16 bytes `{ in_use, rom_or_lba, size, pos }`
 /// (`0x0D00..0x0E00`; slots `0..=2` reserved for stdin/stdout/stderr, `open` allocates `3..=15`).

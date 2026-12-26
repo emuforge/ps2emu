@@ -6,9 +6,11 @@
 use std::path::PathBuf;
 
 use forge_disc::Disc;
+use ps2_bios::iop_state::{IOP_DMA_DPCR, IOP_DMA_DPCR2, STATE_IOMAN_DRVS};
 use ps2_bios::irx::{
+    EXPORT_NAME_CDVDMAN, EXPORT_NAME_DMACMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_SECRMAN,
     EXPORT_NAME_SIFCMD, EXPORT_NAME_STDIO, EXPORT_NAME_SYSCLIB, EXPORT_NAME_THBASE,
-    EXPORT_NAME_THSEMAP, EXPORT_NAME_VBLANK, IrxBuilder,
+    EXPORT_NAME_THSEMAP, EXPORT_NAME_TIMRMAN, EXPORT_NAME_VBLANK, IrxBuilder,
 };
 use ps2_bios::mips::{Assembler, reg};
 use ps2_bios::sif_rpc::{
@@ -1937,4 +1939,397 @@ fn the_kernel_has_the_copy_that_the_recompiler_knows() {
     let kernel = ps2_bios::build().ee_kernel.image;
     let copy: Vec<u8> = ps2_ee_jit::FRAME_COPY.iter().flat_map(|w| w.to_le_bytes()).collect();
     assert_eq!(kernel.windows(copy.len()).filter(|w| *w == copy).count(), 1);
+}
+
+#[test]
+fn ps2_bios_carryover_ioman_dmacman_cdvdman_secrman_and_thbase2a_end_to_end() {
+    let mut b = IrxBuilder::new();
+    let lbl_start = b.asm.new_label();
+
+    let dmacman = b.emit_import_table(EXPORT_NAME_DMACMAN, 0x0101, &[0x21]);
+    let imp_set_prio = dmacman[0];
+
+    let ioman = b.emit_import_table(EXPORT_NAME_IOMAN, 0x0101, &[0x14, 0x15]);
+    let imp_add_drv = ioman[0];
+    let imp_del_drv = ioman[1];
+
+    let cdvdman = b.emit_import_table(
+        EXPORT_NAME_CDVDMAN,
+        0x0101,
+        &[0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x26],
+    );
+    let imp_cd_1e = cdvdman[0];
+    let imp_cd_1f = cdvdman[1];
+    let imp_cd_20 = cdvdman[2];
+    let imp_cd_21 = cdvdman[3];
+    let imp_cd_22 = cdvdman[4];
+    let imp_cd_23 = cdvdman[5];
+    let imp_cd_24 = cdvdman[6];
+    let imp_cd_26 = cdvdman[7];
+
+    let secrman = b.emit_import_table(EXPORT_NAME_SECRMAN, 0x0103, &[0x02]);
+    let imp_secr_02 = secrman[0];
+
+    let thbase = b.emit_import_table(EXPORT_NAME_THBASE, 0x0102, &[0x2A]);
+    let imp_thbase_2a = thbase[0];
+
+    let timrman = b.emit_import_table(EXPORT_NAME_TIMRMAN, 0x0101, &[0x04, 0x06, 0x08]);
+    let imp_alloc_tmr = timrman[0];
+    let imp_free_tmr = timrman[1];
+    let imp_get_tmr_stat = timrman[2];
+
+    let str_test = b.asm.here();
+    b.asm.emit_bytes_padded(b"tst0\0");
+    let dev_test = b.asm.here();
+    b.word_reloc(str_test);
+    b.asm.emit(0x10);
+    b.asm.emit(1);
+    b.word_reloc(str_test);
+    b.asm.emit(0xCAFE_BABE);
+
+    let dev_null_name = b.asm.here();
+    b.asm.emit(0);
+    b.asm.emit(0x10);
+    b.asm.emit(1);
+    b.asm.emit(0);
+    b.asm.emit(0);
+
+    let out_addr = 0x001E_3000u32;
+    let res_cell = 0x001E_3080u32;
+
+    b.asm.bind(lbl_start);
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::S1, reg::SP, 20);
+    b.asm.sw(reg::RA, reg::SP, 24);
+    b.asm.li32(reg::S0, out_addr);
+    b.asm.li32(reg::S1, res_cell);
+
+    // 1. DMACMAN 21h on ch 4 (DPCR) and ch 7 (DPCR2), then capture readbacks.
+    b.asm.addiu(reg::A0, reg::ZERO, 4);
+    b.asm.addiu(reg::A1, reg::ZERO, 5);
+    b.jal_reloc(imp_set_prio);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::ZERO, 7);
+    b.asm.addiu(reg::A1, reg::ZERO, 3);
+    b.jal_reloc(imp_set_prio);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_DMA_DPCR);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T0, IOP_DMA_DPCR2);
+    b.asm.sw(reg::T1, reg::S0, 0x48);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.sw(reg::T1, reg::S0, 0x4C);
+
+    // 2. IOMAN AddDrv(NULL) -> -1, AddDrv(null_name) -> -1, AddDrv(&dev_test) -> 0,
+    //    DelDrv("tst0") -> 0, DelDrv("tst0") -> -1.
+    b.asm.mov(reg::A0, reg::ZERO);
+    b.jal_reloc(imp_add_drv);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x00);
+
+    b.la_reloc(reg::A0, dev_null_name);
+    b.jal_reloc(imp_add_drv);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x04);
+
+    b.la_reloc(reg::A0, dev_test);
+    b.jal_reloc(imp_add_drv);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x08);
+
+    b.la_reloc(reg::A0, str_test);
+    b.jal_reloc(imp_del_drv);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x0C);
+
+    b.la_reloc(reg::A0, str_test);
+    b.jal_reloc(imp_del_drv);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x10);
+
+    // 3. CDVDMAN 1Eh..=24h, 26h.
+    b.jal_reloc(imp_cd_1e);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x14);
+
+    b.asm.addiu(reg::T0, reg::ZERO, 0x77);
+    b.asm.sw(reg::T0, reg::S1, 0);
+    b.asm.mov(reg::A3, reg::S1);
+    b.jal_reloc(imp_cd_1f);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x18);
+    b.asm.lw(reg::T0, reg::S1, 0);
+    b.asm.nop();
+    b.asm.sw(reg::T0, reg::S0, 0x1C);
+
+    b.asm.addiu(reg::T0, reg::ZERO, 0x77);
+    b.asm.sw(reg::T0, reg::S1, 0);
+    b.asm.mov(reg::A0, reg::S1);
+    b.jal_reloc(imp_cd_20);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x20);
+    b.asm.lw(reg::T0, reg::S1, 0);
+    b.asm.nop();
+    b.asm.sw(reg::T0, reg::S0, 0x24);
+
+    b.asm.addiu(reg::T0, reg::ZERO, 0x77);
+    b.asm.sw(reg::T0, reg::S1, 0);
+    b.asm.mov(reg::A1, reg::S1);
+    b.jal_reloc(imp_cd_21);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x28);
+
+    b.asm.mov(reg::A1, reg::S1);
+    b.jal_reloc(imp_cd_22);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x2C);
+
+    b.jal_reloc(imp_cd_23);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x30);
+
+    b.jal_reloc(imp_cd_24);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x34);
+
+    b.jal_reloc(imp_cd_26);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x38);
+
+    // 4. SECRMAN 02h and thbase 2Ah.
+    b.jal_reloc(imp_secr_02);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x3C);
+
+    b.jal_reloc(imp_thbase_2a);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x40);
+
+    // 5. TIMEMANI AllocHardTimer capability selection & initial mode setup:
+    //    HBlank 16-bit -> Timer 1 with mode 0x0100; SysClock /256 -> Timer 4 with 3<<13;
+    //    SysClock /8 16-bit -> Timer 2 with 0x0200. Free all three afterwards.
+    b.asm.addiu(reg::A0, reg::ZERO, 4); // HBlank
+    b.asm.addiu(reg::A1, reg::ZERO, 16);
+    b.asm.addiu(reg::A2, reg::ZERO, 1);
+    b.jal_reloc(imp_alloc_tmr);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x50);
+    b.asm.mov(reg::A0, reg::V0);
+    b.jal_reloc(imp_get_tmr_stat);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x54);
+
+    b.asm.addiu(reg::A0, reg::ZERO, 1); // SysClock
+    b.asm.addiu(reg::A1, reg::ZERO, 16);
+    b.asm.addiu(reg::A2, reg::ZERO, 256);
+    b.jal_reloc(imp_alloc_tmr);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x58);
+    b.asm.mov(reg::A0, reg::V0);
+    b.jal_reloc(imp_get_tmr_stat);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x5C);
+
+    b.asm.addiu(reg::A0, reg::ZERO, 1); // SysClock
+    b.asm.addiu(reg::A1, reg::ZERO, 16);
+    b.asm.addiu(reg::A2, reg::ZERO, 8);
+    b.jal_reloc(imp_alloc_tmr);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x60);
+    b.asm.mov(reg::A0, reg::V0);
+    b.jal_reloc(imp_get_tmr_stat);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0x64);
+
+    for off in [0x50i16, 0x58, 0x60] {
+        b.asm.lw(reg::A0, reg::S0, off);
+        b.asm.nop();
+        b.jal_reloc(imp_free_tmr);
+        b.asm.nop();
+    }
+
+    // Sentinel marking completion.
+    b.asm.li32(reg::T0, 0x00CA_FE01);
+    b.asm.sw(reg::T0, reg::S0, 0x44);
+
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::S1, reg::SP, 20);
+    b.asm.lw(reg::RA, reg::SP, 24);
+    b.asm.addiu(reg::SP, reg::SP, 32);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    let irx_bytes = b.finish_elf(lbl_start);
+    let (iso, _) = build_synthetic_iso(&[("CARRY.IRX;1", &irx_bytes)]);
+    let disc = Disc::from_iso_bytes(iso).expect("synthetic ISO");
+
+    let mut m = Machine::new(PowerOn::default(), false);
+    m.attach_disc(disc);
+
+    let entry = 0x0010_0000u32;
+    let ee_rx_rend = 0x0021_0000u32;
+    let ee_rx_reply = 0x0022_0000u32;
+    let pkt_init = 0x0020_0000u32;
+    let pkt_bind = 0x0020_0080u32;
+    let pkt_call = 0x0020_0100u32;
+    let payload_buf = 0x0020_1000u32;
+    let sdd_init = 0x0020_4000u32;
+    let sdd_bind = 0x0020_4040u32;
+    let sdd_call = 0x0020_4080u32;
+
+    let mut p = Assembler::new(entry);
+    emit_ee_sif_tx(&mut p, sdd_init, 1, false);
+
+    // Bind LOADFILE (`80000006h`) and load `cdrom0:\CARRY.IRX;1`.
+    p.li32(reg::T0, pkt_bind);
+    p.li32(reg::T1, SID_LOADFILE);
+    p.sw(reg::T1, reg::T0, 32);
+    emit_ee_sif_tx(&mut p, sdd_bind, 1, true);
+    p.li32(reg::T0, ee_rx_rend);
+    p.lw(reg::T1, reg::T0, 36);
+    p.lw(reg::T2, reg::T0, 40);
+    p.li32(reg::T3, pkt_call);
+    p.sw(reg::T1, reg::T3, 52);
+    p.li32(reg::T4, sdd_call);
+    p.sw(reg::T2, reg::T4, 4);
+
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 0);
+    for (i, chunk) in b"cdrom0:\\CARRY.IRX;1\0".chunks(4).enumerate() {
+        let w = u32::from_le_bytes(chunk.try_into().unwrap());
+        p.li32(reg::T1, w);
+        p.sw(reg::T1, reg::T0, (8 + i * 4) as i16);
+    }
+    p.li32(reg::T0, pkt_call);
+    p.sw(reg::ZERO, reg::T0, 32); // fno = 0
+    p.addiu(reg::T1, reg::ZERO, 512);
+    p.sw(reg::T1, reg::T0, 36);
+    p.addiu(reg::T1, reg::ZERO, 16);
+    p.sw(reg::T1, reg::T0, 44);
+    p.li32(reg::T2, sdd_call);
+    p.addiu(reg::T1, reg::ZERO, 512);
+    p.sw(reg::T1, reg::T2, 8);
+    emit_ee_sif_tx(&mut p, sdd_call, 2, true);
+
+    p.jr(reg::RA);
+    p.nop();
+
+    let elf = wrap_ee_elf(entry, &p.finish());
+    let (_, exit_pc) =
+        m.load_elf_with_bios(&elf, PowerOn::default(), DEFAULT_SIDELOAD_SP).expect("bios boot");
+    assert!(m.now < 4_900_000, "ps2-bios boot exceeded 1-frame budget: {} cycles", m.now);
+
+    let iop_recv = m.read32(0x1000_F210, m.now).0;
+    let wr = |ram: &mut [u8], addr: u32, bytes: &[u8]| {
+        ram[addr as usize..addr as usize + bytes.len()].copy_from_slice(bytes);
+    };
+    wr(&mut m.bus.ram, pkt_init, &encode_init_pkt(0, ee_rx_rend));
+    wr(
+        &mut m.bus.ram,
+        pkt_bind,
+        &SifRpcBindPkt { rec_id: 1, pkt_addr: pkt_bind, rpc_id: 1, client: 0x0018_0000, sid: 0 }
+            .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        pkt_call,
+        &SifRpcCallPkt {
+            rec_id: 2,
+            pkt_addr: pkt_call,
+            rpc_id: 2,
+            client: 0x0018_0000,
+            rpc_number: 0,
+            send_size: 16,
+            receive: ee_rx_reply,
+            recv_size: 16,
+            rmode: 0,
+            server: 0,
+        }
+        .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_init,
+        &SifDmaTransfer { src: pkt_init, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_bind,
+        &SifDmaTransfer { src: pkt_bind, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call,
+        &SifDmaTransfer { src: payload_buf, dest: 0, size: 16, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call + 16,
+        &SifDmaTransfer { src: pkt_call, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+    );
+
+    let run = m.run_until_pc(exit_pc, 60, Some(300_000_000));
+    assert_eq!(run.stop, StopReason::ReachedPc, "carryover test stalled at 0x{:08X}", run.pc);
+
+    let rd_iop = |addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes(m.iop.ram[a..a + 4].try_into().unwrap())
+    };
+    let read_iop_cstr = |ptr: u32| -> String {
+        let mut s = Vec::new();
+        let mut a = (ptr & 0x001F_FFFF) as usize;
+        while a < m.iop.ram.len() && m.iop.ram[a] != 0 && s.len() < 32 {
+            s.push(m.iop.ram[a]);
+            a += 1;
+        }
+        String::from_utf8_lossy(&s).into_owned()
+    };
+
+    assert_eq!(rd_iop(out_addr + 0x44), 0x00CA_FE01, "IRX _start must run to completion");
+    assert_eq!(rd_iop(out_addr) as i32, -1, "AddDrv(NULL) must fail");
+    assert_eq!(rd_iop(out_addr + 0x04) as i32, -1, "AddDrv(null name) must fail");
+    assert_eq!(rd_iop(out_addr + 0x08) as i32, 0, "AddDrv(tst0) must succeed");
+    assert_eq!(rd_iop(out_addr + 0x0C) as i32, 0, "DelDrv(tst0) must succeed");
+    assert_eq!(rd_iop(out_addr + 0x10) as i32, -1, "second DelDrv(tst0) must fail");
+    assert_eq!(rd_iop(out_addr + 0x14), 1, "CDVDMAN 1Eh");
+    assert_eq!(rd_iop(out_addr + 0x18), 0, "CDVDMAN 1Fh");
+    assert_eq!(rd_iop(out_addr + 0x1C), 0, "CDVDMAN 1Fh clears *result");
+    assert_eq!(rd_iop(out_addr + 0x20), 0, "CDVDMAN 20h");
+    assert_eq!(rd_iop(out_addr + 0x24), 0, "CDVDMAN 20h clears *result");
+    assert_eq!(rd_iop(out_addr + 0x28), 0, "CDVDMAN 21h");
+    assert_eq!(rd_iop(out_addr + 0x2C), 0, "CDVDMAN 22h");
+    assert_eq!(rd_iop(out_addr + 0x30), 0, "CDVDMAN 23h");
+    assert_eq!(rd_iop(out_addr + 0x34), 1, "CDVDMAN 24h");
+    assert_eq!(rd_iop(out_addr + 0x38), 1, "CDVDMAN 26h");
+    assert_eq!(rd_iop(out_addr + 0x3C), 0, "SECRMAN 02h");
+    assert_eq!(rd_iop(out_addr + 0x40), 0, "thbase 2Ah");
+    assert_eq!(rd_iop(out_addr + 0x50), 1, "AllocHardTimer(HBlank, 16, 1) -> Timer 1");
+    assert_eq!(rd_iop(out_addr + 0x54) & 0x63FF, 0x0100, "Timer 1 mode initialized to HBlank");
+    assert_eq!(rd_iop(out_addr + 0x58), 4, "AllocHardTimer(SysClock, 16, 256) -> Timer 4");
+    assert_eq!(rd_iop(out_addr + 0x5C) & 0x63FF, 3 << 13, "Timer 4 mode initialized to /256");
+    assert_eq!(rd_iop(out_addr + 0x60), 2, "AllocHardTimer(SysClock, 16, 8) -> Timer 2");
+    assert_eq!(rd_iop(out_addr + 0x64) & 0x63FF, 0x0200, "Timer 2 mode initialized to /8");
+
+    // Verify DMACMAN 21h updated ch 4 priority to 5 (preserving bit 3 enable = 0xD)
+    // and ch 7 priority to 3 (preserving bit 3 enable = 0xB).
+    let dpcr = rd_iop(out_addr + 0x48);
+    let dpcr2 = rd_iop(out_addr + 0x4C);
+    assert_eq!((dpcr >> 16) & 0xF, 0xD, "DPCR ch 4 nibble must be enable|5 (got 0x{dpcr:08X})");
+    assert_eq!(dpcr2 & 0xF, 0xB, "DPCR2 ch 7 nibble must be enable|3 (got 0x{dpcr2:08X})");
+
+    // Verify boot drivers ("rom0", "cdrom") are registered cleanly with valid IODevice name strings
+    // and "tst0" was cleared by DelDrv.
+    let mut drv_names = Vec::new();
+    for slot in 0..8u32 {
+        let name_ptr = rd_iop(STATE_IOMAN_DRVS as u32 + slot * 8);
+        if name_ptr != 0 {
+            let dev_ptr = rd_iop(STATE_IOMAN_DRVS as u32 + slot * 8 + 4);
+            assert_ne!(dev_ptr, 0, "IOMAN slot {slot} must record device_ptr");
+            drv_names.push(read_iop_cstr(name_ptr));
+        }
+    }
+    assert_eq!(drv_names, vec!["rom0", "cdrom"]);
 }
