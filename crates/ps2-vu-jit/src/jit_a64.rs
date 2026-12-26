@@ -105,6 +105,9 @@ struct VuJitContext {
     vif_itop: u16,
     vif_top: u16,
     xgkick_addr: u16,
+    vi_branch_delay_val: u16,
+    vi_branch_delay_reg: u16,
+    vi_branch_delay_at: u64,
     branch_pending: u8,
     interlock_released: u8,
 }
@@ -154,6 +157,9 @@ const OFF_EXIT_REASON: u32 = offset_of!(VuJitContext, exit_reason) as u32;
 const OFF_VIF_ITOP: u32 = offset_of!(VuJitContext, vif_itop) as u32;
 const OFF_VIF_TOP: u32 = offset_of!(VuJitContext, vif_top) as u32;
 const OFF_XGKICK_ADDR: u32 = offset_of!(VuJitContext, xgkick_addr) as u32;
+const OFF_VI_BRANCH_DELAY_VAL: u32 = offset_of!(VuJitContext, vi_branch_delay_val) as u32;
+const OFF_VI_BRANCH_DELAY_REG: u32 = offset_of!(VuJitContext, vi_branch_delay_reg) as u32;
+const OFF_VI_BRANCH_DELAY_AT: u32 = offset_of!(VuJitContext, vi_branch_delay_at) as u32;
 const OFF_BRANCH_PENDING: u32 = offset_of!(VuJitContext, branch_pending) as u32;
 const OFF_INTERLOCK_RELEASED: u32 = offset_of!(VuJitContext, interlock_released) as u32;
 
@@ -713,6 +719,9 @@ impl VuJit {
             vif_itop: 0,
             vif_top: 0,
             xgkick_addr: 0,
+            vi_branch_delay_val: 0,
+            vi_branch_delay_reg: 0,
+            vi_branch_delay_at: u64::MAX,
             branch_pending: 0,
             interlock_released: 0,
         });
@@ -1078,6 +1087,15 @@ impl VuJit {
             ctx.br_target = 0;
             ctx.exit_reason = EXIT_LIMIT;
             ctx.vif_itop = vu.signals.vif_itop;
+            if vu.vi_branch_delay_reg != 0 {
+                ctx.vi_branch_delay_at = vu.at;
+                ctx.vi_branch_delay_reg = u16::from(vu.vi_branch_delay_reg);
+                ctx.vi_branch_delay_val = vu.vi_branch_delay_val;
+            } else {
+                ctx.vi_branch_delay_at = u64::MAX;
+                ctx.vi_branch_delay_reg = 0;
+                ctx.vi_branch_delay_val = 0;
+            }
             ctx.branch_pending = 0;
             ctx.interlock_released = u8::from(vu.interlock_released);
         }
@@ -1169,6 +1187,13 @@ impl VuJit {
         if self.ctx.exit_reason == EXIT_EBIT_DONE {
             vu.running = false;
             vu.e_delay = false;
+        }
+        if vu.running && self.ctx.vi_branch_delay_at == end_at {
+            vu.vi_branch_delay_reg = self.ctx.vi_branch_delay_reg as u8;
+            vu.vi_branch_delay_val = self.ctx.vi_branch_delay_val;
+        } else {
+            vu.vi_branch_delay_reg = 0;
+            vu.vi_branch_delay_val = 0;
         }
     }
 
@@ -1622,6 +1647,15 @@ impl VuJit {
                 ctx.br_target = 0;
                 ctx.exit_reason = EXIT_LIMIT;
                 ctx.vif_itop = vu.signals.vif_itop;
+                if vu.vi_branch_delay_reg != 0 {
+                    ctx.vi_branch_delay_at = start_at;
+                    ctx.vi_branch_delay_reg = u16::from(vu.vi_branch_delay_reg);
+                    ctx.vi_branch_delay_val = vu.vi_branch_delay_val;
+                } else {
+                    ctx.vi_branch_delay_at = u64::MAX;
+                    ctx.vi_branch_delay_reg = 0;
+                    ctx.vi_branch_delay_val = 0;
+                }
                 ctx.branch_pending = 0;
             }
 
@@ -1730,6 +1764,13 @@ impl VuJit {
                 if self.ctx.branch_pending != 0 {
                     vu.branch_pending = true;
                     vu.branch_target = (self.ctx.br_target as u16) & self.code_mask;
+                }
+                if reason != EXIT_EBIT_DONE && self.ctx.vi_branch_delay_at == end_at {
+                    vu.vi_branch_delay_reg = self.ctx.vi_branch_delay_reg as u8;
+                    vu.vi_branch_delay_val = self.ctx.vi_branch_delay_val;
+                } else {
+                    vu.vi_branch_delay_reg = 0;
+                    vu.vi_branch_delay_val = 0;
                 }
 
                 if self.ctx.fdiv_ready_at == u64::MAX {
@@ -2202,7 +2243,43 @@ impl VuJit {
         };
         let commit_status = reaches_status;
 
-        let alloc = select_reg_alloc(&pairs[..effective_count], is_self_loop, is_vu1);
+        let br_hazard = if ends_with_branch && pairs[body_len].3.is_cond_branch() {
+            let br_lower = pairs[body_len].3;
+            if body_len == 0 {
+                BranchViHazard::Dynamic
+            } else if let Some(r) = vi_branch_hazard_reg_for(pairs[body_len - 1].3, is_vu1) {
+                if cond_branch_reads(br_lower, r) {
+                    BranchViHazard::Static(r)
+                } else {
+                    BranchViHazard::None
+                }
+            } else {
+                BranchViHazard::None
+            }
+        } else {
+            BranchViHazard::None
+        };
+
+        let mut record_vi_delay = [None; MAX_BLOCK_PAIRS];
+        for (idx, slot_rec) in record_vi_delay.iter_mut().enumerate().take(effective_count) {
+            if let Some(r) = vi_branch_hazard_reg_for(pairs[idx].3, is_vu1) {
+                let needed = (step_checked && !(ends_with_ebit && idx + 1 == effective_count))
+                    || (ends_with_branch
+                        && br_hazard == BranchViHazard::Static(r)
+                        && idx + 1 == body_len)
+                    || (!ends_with_ebit && !ends_with_xgkick && idx + 1 == effective_count);
+                if needed {
+                    *slot_rec = Some(r);
+                }
+            }
+        }
+
+        let alloc = select_reg_alloc(
+            &pairs[..effective_count],
+            &record_vi_delay[..effective_count],
+            is_self_loop,
+            is_vu1,
+        );
         let mut san = SanTrack::new();
         let mut vfc = VuVfCache::new();
         let mut dirty_vf: u32 = if is_self_loop { u32::MAX } else { 0 };
@@ -2249,6 +2326,7 @@ impl VuJit {
                 (effective_count - idx) as u16,
                 step_checked,
                 None,
+                record_vi_delay[idx],
                 self.data_qw_mask,
                 is_vu1,
                 mac_modes[idx],
@@ -2318,6 +2396,7 @@ impl VuJit {
                 (effective_count - e_idx) as u16,
                 false,
                 None,
+                record_vi_delay[e_idx],
                 self.data_qw_mask,
                 is_vu1,
                 mac_modes[e_idx],
@@ -2343,6 +2422,7 @@ impl VuJit {
                 (effective_count - (e_idx + 1)) as u16,
                 false,
                 None,
+                record_vi_delay[e_idx + 1],
                 self.data_qw_mask,
                 is_vu1,
                 mac_modes[e_idx + 1],
@@ -2421,7 +2501,15 @@ impl VuJit {
                 self.asm.mov_imm32(Reg::X0, 1);
                 self.asm.strb_imm(Reg::X0, REG_CTX, OFF_INTERLOCK_RELEASED);
             }
-            emit_branch_target(&mut self.asm, br_lower, br_pc, mask, &alloc, &mut dirty_vi);
+            emit_branch_target(
+                &mut self.asm,
+                br_lower,
+                br_pc,
+                mask,
+                br_hazard,
+                &alloc,
+                &mut dirty_vi,
+            );
 
             if branch_ds_inlineable {
                 let fallthrough_tpc = ds_pc.wrapping_add(8) & mask;
@@ -2447,6 +2535,7 @@ impl VuJit {
                     (effective_count - (br_idx + 1)) as u16,
                     step_checked,
                     Some(fallthrough_tpc),
+                    record_vi_delay[br_idx + 1],
                     self.data_qw_mask,
                     is_vu1,
                     mac_modes[br_idx + 1],
@@ -3413,6 +3502,7 @@ const fn static_branch_target(br: LowerOp, br_pc: u16, code_mask: u16) -> Option
 
 fn select_reg_alloc(
     pairs: &[(u16, UpperCtrl, UpperOp, LowerOp)],
+    record_vi_delay: &[Option<u8>],
     is_self_loop: bool,
     is_vu1: bool,
 ) -> VuRegAlloc {
@@ -3487,7 +3577,13 @@ fn select_reg_alloc(
         def[r] = true;
     };
 
-    for &(_, _, upper, lower) in pairs {
+    for (idx, &(_, _, upper, lower)) in pairs.iter().enumerate() {
+        if let Some(r) = record_vi_delay[idx] {
+            let ri = (r & 0x0F) as usize;
+            if ri != 0 && !vi_def[ri] {
+                vi_live_in[ri] = true;
+            }
+        }
         // Upper reads (before upper write)
         match upper {
             UpperOp::Add { fs, ft, .. }
@@ -3821,6 +3917,47 @@ impl VuVfCache {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BranchViHazard {
+    None,
+    Static(u8),
+    Dynamic,
+}
+
+#[inline]
+const fn cond_branch_reads(op: LowerOp, reg: u8) -> bool {
+    let r = reg & 0x0F;
+    if r == 0 {
+        return false;
+    }
+    match op {
+        LowerOp::Ibeq { is, it, .. } | LowerOp::Ibne { is, it, .. } => {
+            (is & 0x0F) == r || (it & 0x0F) == r
+        }
+        LowerOp::Ibltz { is, .. }
+        | LowerOp::Ibgtz { is, .. }
+        | LowerOp::Iblez { is, .. }
+        | LowerOp::Ibgez { is, .. } => (is & 0x0F) == r,
+        _ => false,
+    }
+}
+
+#[inline]
+const fn vi_branch_hazard_reg_for(op: LowerOp, is_vu1: bool) -> Option<u8> {
+    if !is_vu1 && matches!(op, LowerOp::Xtop { .. }) { None } else { op.vi_branch_hazard_reg() }
+}
+
+/// Records the pre-write value of `vi[r]` for the PS2 VU 1-cycle conditional
+/// branch hazard, valid on cycle `REG_CYCLES + cycle_idx + 1`. Clobbers `X0`.
+fn emit_record_vi_branch_delay(a: &mut Asm, r: u8, cycle_idx: u16, alloc: &VuRegAlloc) {
+    let src = emit_read_vi(a, Reg::X0, r, alloc);
+    a.strh_imm(src, REG_CTX, OFF_VI_BRANCH_DELAY_VAL);
+    a.mov_imm32(Reg::X0, u32::from(r));
+    a.strh_imm(Reg::X0, REG_CTX, OFF_VI_BRANCH_DELAY_REG);
+    a.add_imm64(Reg::X0, REG_CYCLES, cycle_idx + 1);
+    a.str64_imm(Reg::X0, REG_CTX, OFF_VI_BRANCH_DELAY_AT);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_pair(
     a: &mut Asm,
@@ -3831,6 +3968,7 @@ fn emit_pair(
     remaining_cycles: u16,
     step_checked: bool,
     delay_fallthrough: Option<u16>,
+    record_vi_delay: Option<u8>,
     data_qw_mask: u32,
     is_vu1: bool,
     mac_mode: MacTrackMode,
@@ -3888,6 +4026,9 @@ fn emit_pair(
     emit_upper(a, upper, cycle_idx, mac_mode, alloc, san, vfc);
     if let Some(u_fd) = upper_dest_vf(upper) {
         *dirty_vf |= 1u32 << u_fd;
+    }
+    if let Some(haz_reg) = record_vi_delay {
+        emit_record_vi_branch_delay(a, haz_reg, cycle_idx, alloc);
     }
     emit_lower(a, lower, cycle_idx, saved_vf, data_qw_mask, is_vu1, commit_status, alloc);
     match lower {
@@ -5606,6 +5747,7 @@ fn emit_branch_target(
     br: LowerOp,
     br_pc: u16,
     code_mask: u16,
+    hazard: BranchViHazard,
     alloc: &VuRegAlloc,
     dirty_vi: &mut u16,
 ) {
@@ -5613,6 +5755,126 @@ fn emit_branch_target(
     let fallthrough = pc_after.wrapping_add(8) & code_mask;
     let rel_target = |offset: i16| -> u32 {
         u32::from(pc_after.wrapping_add(offset.wrapping_mul(8) as u16) & code_mask)
+    };
+
+    let emit_read_vi_into = |a: &mut Asm, dst: Reg, reg: u8| {
+        let r = reg & 0x0F;
+        if r == 0 {
+            a.mov_imm32(dst, 0);
+        } else if let Some(hw) = alloc.get_vi(r) {
+            if dst != hw {
+                a.mov_reg32(dst, hw);
+            }
+        } else {
+            a.ldrh_imm(dst, REG_VI, vi_off(r));
+        }
+    };
+
+    let emit_cmp_two_vi = |a: &mut Asm, is: u8, it: u8, cond: Cond, offset: i16| {
+        let is_r = is & 0x0F;
+        let it_r = it & 0x0F;
+        match hazard {
+            BranchViHazard::None => {
+                a.mov_imm32(Reg::X2, u32::from(fallthrough));
+                a.mov_imm32(Reg::X3, rel_target(offset));
+                let rs = emit_read_vi(a, Reg::X0, is_r, alloc);
+                let rt = emit_read_vi(a, Reg::X1, it_r, alloc);
+                a.cmp_reg32(rs, rt);
+                a.csel32(Reg::X2, Reg::X3, Reg::X2, cond);
+                a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
+            }
+            BranchViHazard::Static(haz_reg) => {
+                a.mov_imm32(Reg::X2, u32::from(fallthrough));
+                a.mov_imm32(Reg::X3, rel_target(offset));
+                let rs = if is_r == haz_reg {
+                    a.ldrh_imm(Reg::X0, REG_CTX, OFF_VI_BRANCH_DELAY_VAL);
+                    Reg::X0
+                } else {
+                    emit_read_vi(a, Reg::X0, is_r, alloc)
+                };
+                let rt = if it_r == haz_reg {
+                    a.ldrh_imm(Reg::X1, REG_CTX, OFF_VI_BRANCH_DELAY_VAL);
+                    Reg::X1
+                } else {
+                    emit_read_vi(a, Reg::X1, it_r, alloc)
+                };
+                a.cmp_reg32(rs, rt);
+                a.csel32(Reg::X2, Reg::X3, Reg::X2, cond);
+                a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
+            }
+            BranchViHazard::Dynamic => {
+                emit_read_vi_into(a, Reg::X0, is_r);
+                emit_read_vi_into(a, Reg::X1, it_r);
+                if is_r != 0 || it_r != 0 {
+                    let lbl_no_delay = a.new_label();
+                    a.ldr64_imm(Reg::X4, REG_CTX, OFF_VI_BRANCH_DELAY_AT);
+                    a.cmp_reg64(REG_CYCLES, Reg::X4);
+                    a.b_cond(Cond::Ne, lbl_no_delay);
+                    a.ldrh_imm(Reg::X4, REG_CTX, OFF_VI_BRANCH_DELAY_REG);
+                    a.ldrh_imm(Reg::X5, REG_CTX, OFF_VI_BRANCH_DELAY_VAL);
+                    if is_r != 0 {
+                        a.cmp_imm32(Reg::X4, u16::from(is_r));
+                        a.csel32(Reg::X0, Reg::X5, Reg::X0, Cond::Eq);
+                    }
+                    if it_r != 0 {
+                        a.cmp_imm32(Reg::X4, u16::from(it_r));
+                        a.csel32(Reg::X1, Reg::X5, Reg::X1, Cond::Eq);
+                    }
+                    a.bind(lbl_no_delay);
+                }
+                a.mov_imm32(Reg::X2, u32::from(fallthrough));
+                a.mov_imm32(Reg::X3, rel_target(offset));
+                a.cmp_reg32(Reg::X0, Reg::X1);
+                a.csel32(Reg::X2, Reg::X3, Reg::X2, cond);
+                a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
+            }
+        }
+    };
+
+    let emit_cmp_zero_vi = |a: &mut Asm, is: u8, cond: Cond, offset: i16| {
+        let is_r = is & 0x0F;
+        match hazard {
+            BranchViHazard::None => {
+                a.mov_imm32(Reg::X2, u32::from(fallthrough));
+                a.mov_imm32(Reg::X3, rel_target(offset));
+                emit_read_vi_signed(a, Reg::X0, is_r, alloc);
+                a.cmp_imm32(Reg::X0, 0);
+                a.csel32(Reg::X2, Reg::X3, Reg::X2, cond);
+                a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
+            }
+            BranchViHazard::Static(haz_reg) => {
+                a.mov_imm32(Reg::X2, u32::from(fallthrough));
+                a.mov_imm32(Reg::X3, rel_target(offset));
+                if is_r == haz_reg {
+                    a.ldrsh32_imm(Reg::X0, REG_CTX, OFF_VI_BRANCH_DELAY_VAL);
+                } else {
+                    emit_read_vi_signed(a, Reg::X0, is_r, alloc);
+                }
+                a.cmp_imm32(Reg::X0, 0);
+                a.csel32(Reg::X2, Reg::X3, Reg::X2, cond);
+                a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
+            }
+            BranchViHazard::Dynamic => {
+                emit_read_vi_into(a, Reg::X0, is_r);
+                if is_r != 0 {
+                    let lbl_no_delay = a.new_label();
+                    a.ldr64_imm(Reg::X4, REG_CTX, OFF_VI_BRANCH_DELAY_AT);
+                    a.cmp_reg64(REG_CYCLES, Reg::X4);
+                    a.b_cond(Cond::Ne, lbl_no_delay);
+                    a.ldrh_imm(Reg::X4, REG_CTX, OFF_VI_BRANCH_DELAY_REG);
+                    a.ldrh_imm(Reg::X5, REG_CTX, OFF_VI_BRANCH_DELAY_VAL);
+                    a.cmp_imm32(Reg::X4, u16::from(is_r));
+                    a.csel32(Reg::X0, Reg::X5, Reg::X0, Cond::Eq);
+                    a.bind(lbl_no_delay);
+                }
+                a.sxth32(Reg::X0, Reg::X0);
+                a.mov_imm32(Reg::X2, u32::from(fallthrough));
+                a.mov_imm32(Reg::X3, rel_target(offset));
+                a.cmp_imm32(Reg::X0, 0);
+                a.csel32(Reg::X2, Reg::X3, Reg::X2, cond);
+                a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
+            }
+        }
     };
 
     match br {
@@ -5630,56 +5892,12 @@ fn emit_branch_target(
             a.mov_imm32(Reg::X0, rel_target(offset));
             a.str32_imm(Reg::X0, REG_CTX, OFF_BR_TARGET);
         }
-        LowerOp::Ibeq { is, it, offset } => {
-            a.mov_imm32(Reg::X2, u32::from(fallthrough));
-            a.mov_imm32(Reg::X3, rel_target(offset));
-            let rs = emit_read_vi(a, Reg::X0, is, alloc);
-            let rt = emit_read_vi(a, Reg::X1, it, alloc);
-            a.cmp_reg32(rs, rt);
-            a.csel32(Reg::X2, Reg::X3, Reg::X2, Cond::Eq);
-            a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
-        }
-        LowerOp::Ibne { is, it, offset } => {
-            a.mov_imm32(Reg::X2, u32::from(fallthrough));
-            a.mov_imm32(Reg::X3, rel_target(offset));
-            let rs = emit_read_vi(a, Reg::X0, is, alloc);
-            let rt = emit_read_vi(a, Reg::X1, it, alloc);
-            a.cmp_reg32(rs, rt);
-            a.csel32(Reg::X2, Reg::X3, Reg::X2, Cond::Ne);
-            a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
-        }
-        LowerOp::Ibltz { is, offset } => {
-            a.mov_imm32(Reg::X2, u32::from(fallthrough));
-            a.mov_imm32(Reg::X3, rel_target(offset));
-            emit_read_vi_signed(a, Reg::X0, is, alloc);
-            a.cmp_imm32(Reg::X0, 0);
-            a.csel32(Reg::X2, Reg::X3, Reg::X2, Cond::Lt);
-            a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
-        }
-        LowerOp::Ibgtz { is, offset } => {
-            a.mov_imm32(Reg::X2, u32::from(fallthrough));
-            a.mov_imm32(Reg::X3, rel_target(offset));
-            emit_read_vi_signed(a, Reg::X0, is, alloc);
-            a.cmp_imm32(Reg::X0, 0);
-            a.csel32(Reg::X2, Reg::X3, Reg::X2, Cond::Gt);
-            a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
-        }
-        LowerOp::Iblez { is, offset } => {
-            a.mov_imm32(Reg::X2, u32::from(fallthrough));
-            a.mov_imm32(Reg::X3, rel_target(offset));
-            emit_read_vi_signed(a, Reg::X0, is, alloc);
-            a.cmp_imm32(Reg::X0, 0);
-            a.csel32(Reg::X2, Reg::X3, Reg::X2, Cond::Le);
-            a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
-        }
-        LowerOp::Ibgez { is, offset } => {
-            a.mov_imm32(Reg::X2, u32::from(fallthrough));
-            a.mov_imm32(Reg::X3, rel_target(offset));
-            emit_read_vi_signed(a, Reg::X0, is, alloc);
-            a.cmp_imm32(Reg::X0, 0);
-            a.csel32(Reg::X2, Reg::X3, Reg::X2, Cond::Ge);
-            a.str32_imm(Reg::X2, REG_CTX, OFF_BR_TARGET);
-        }
+        LowerOp::Ibeq { is, it, offset } => emit_cmp_two_vi(a, is, it, Cond::Eq, offset),
+        LowerOp::Ibne { is, it, offset } => emit_cmp_two_vi(a, is, it, Cond::Ne, offset),
+        LowerOp::Ibltz { is, offset } => emit_cmp_zero_vi(a, is, Cond::Lt, offset),
+        LowerOp::Ibgtz { is, offset } => emit_cmp_zero_vi(a, is, Cond::Gt, offset),
+        LowerOp::Iblez { is, offset } => emit_cmp_zero_vi(a, is, Cond::Le, offset),
+        LowerOp::Ibgez { is, offset } => emit_cmp_zero_vi(a, is, Cond::Ge, offset),
         LowerOp::Jr { is } => {
             let rs = emit_read_vi(a, Reg::X0, is, alloc);
             a.lsl_imm32(Reg::X0, rs, 3);
@@ -7126,5 +7344,104 @@ mod tests {
         assert_eq!(path1_j, path1_i, "XGKICK PATH1 bytes mismatch");
         assert_eq!(path1_j.len(), 16, "expected 1 GIFtag qword streamed");
         assert_eq!(jit.stats().interp_cycles, 0);
+    }
+
+    #[test]
+    fn vu_jit_integer_branch_delay_hazard_matches_interpreter() {
+        let u_nop: u32 = 0x0000_02FF;
+        let u_nop_e: u32 = 0x4000_02FF;
+        let l_nop: u32 = 0x8000_033C;
+        let l_lqd = |ft: u8, is: u8| -> u32 {
+            (0x40u32 << 25)
+                | (0xFu32 << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(is) << 11)
+                | ((0x36u32 >> 2) << 6)
+                | 0x3C
+                | (0x36 & 3)
+        };
+        let l_iand = |id: u8, is: u8, it: u8| -> u32 {
+            (0x40u32 << 25)
+                | (u32::from(it) << 16)
+                | (u32::from(is) << 11)
+                | (u32::from(id) << 6)
+                | 0x34
+        };
+        let l_iaddiu = |it: u8, is: u8, imm: u16| -> u32 {
+            let lo = u32::from(imm & 0x07FF);
+            let hi = u32::from((imm >> 11) & 0x0F);
+            (0x08u32 << 25) | (hi << 21) | (u32::from(it) << 16) | (u32::from(is) << 11) | lo
+        };
+        let l_iaddi = |it: u8, is: u8, imm5: i8| -> u32 {
+            (0x40u32 << 25)
+                | (u32::from(it) << 16)
+                | (u32::from(is) << 11)
+                | (u32::from((imm5 as u8) & 0x1F) << 6)
+                | 0x32
+        };
+        let l_fcand = |imm24: u32| -> u32 { (0x12u32 << 25) | (imm24 & 0x00FF_FFFF) };
+        let l_b = |off: i16| -> u32 { (0x20u32 << 25) | (u32::from(off as u16) & 0x07FF) };
+        let l_ibeq = |is: u8, it: u8, off: i16| -> u32 {
+            (0x28u32 << 25)
+                | (u32::from(it) << 16)
+                | (u32::from(is) << 11)
+                | (u32::from(off as u16) & 0x07FF)
+        };
+        let l_ibne = |is: u8, it: u8, off: i16| -> u32 {
+            (0x29u32 << 25)
+                | (u32::from(it) << 16)
+                | (u32::from(is) << 11)
+                | (u32::from(off as u16) & 0x07FF)
+        };
+        let l_ibltz = |is: u8, off: i16| -> u32 {
+            (0x2Cu32 << 25) | (u32::from(is) << 11) | (u32::from(off as u16) & 0x07FF)
+        };
+
+        let prog: &[(u32, u32)] = &[
+            (u_nop, l_lqd(1, 8)),
+            (u_nop, l_ibeq(4, 8, 2)),
+            (u_nop, l_nop),
+            (u_nop, l_iaddiu(11, 0, 0xEE)),
+            (u_nop, l_b(1)),
+            (u_nop, l_iand(7, 7, 6)),
+            (u_nop, l_ibltz(7, 2)),
+            (u_nop, l_nop),
+            (u_nop, l_iaddiu(12, 0, 0xEE)),
+            (u_nop, l_fcand(1)),
+            (u_nop, l_ibne(1, 0, 2)),
+            (u_nop, l_nop),
+            (u_nop, l_iaddiu(13, 0, 0xEE)),
+            (u_nop, l_ibne(10, 0, -1)),
+            (u_nop, l_iaddi(10, 10, -1)),
+            (u_nop_e, l_nop),
+            (u_nop, l_nop),
+        ];
+
+        let make_vu = || {
+            let mut vu = Vu::new(Unit::Vu1);
+            vu.clip_flags = 1;
+            vu.vi[4] = 10;
+            vu.vi[6] = 0x7FFF;
+            vu.vi[7] = 0x8001;
+            vu.vi[8] = 10;
+            vu.vi[10] = 3;
+            for (idx, &(u, l)) in prog.iter().enumerate() {
+                vu.write_micro_pair(idx, u, l);
+            }
+            vu.start_micro(0);
+            vu
+        };
+
+        let mut vu_i = make_vu();
+        while vu_i.running {
+            vu_i.step_one_cycle();
+        }
+        let mut vu_j = make_vu();
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes on aarch64");
+        jit.catch_up(&mut vu_j, 500);
+        assert_eq!(jit.stats().interp_cycles, 0);
+        assert_eq!(vu_j.vi, vu_i.vi);
+        assert_eq!(vu_j.tpc, vu_i.tpc);
+        assert_eq!(vu_j.running, vu_i.running);
     }
 }

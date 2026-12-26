@@ -98,7 +98,7 @@ carry `I` (load lower word into `I`), `E` (end microprogram after one delay slot
 | Pipeline | Latencies and stall rules | Source |
 |---|---|---|
 | FMAC | 6 stages; RAW hazard on `vf01..vf31` stalls up to 3 cycles per field; no hazard checks on `vf00`, `ACC`, `I`, `Q`, `P`, `R`; MAC and CLIP flags commit 4 cycles after issue | ps2tek, "VU Registers", "FMAC Pipeline" |
-| Integer | 1-cycle latency via bypassing | ps2tek, "Integer Pipeline" |
+| Integer | 1-cycle latency via bypassing; a conditional branch (`IBEQ`, `IBNE`, `IBLTZ`, `IBGTZ`, `IBLEZ`, `IBGEZ`) issuing on the immediately following cycle (with no intervening stall) after a non-flag integer write (`IADD`/`ISUB`/`IADDI`/`IADDIU`/`ISUBIU`/`IAND`/`IOR`/`LQI`/`LQD`/`SQI`/`SQD`/`ILW`/`ILWR`/`MTIR`/`XTOP`/`XITOP`) reads the register's pre-write value; flag-check ops (`FC*`, `FM*`, `FS*`) and `JR`/`JALR` are exempt | ps2tek, "Integer Pipeline"; Sony EE VU User's Manual (`IBEQ` programming note) |
 | FDIV | `DIV` and `SQRT`: 7 cycles (max stall 6); `RSQRT`: 13 cycles (max stall 12); reading `Q` in flight returns the old `Q`; `WAITQ` stalls until done | ps2tek, "FDIV Pipeline" |
 | EFU (VU1 only) | `ESADD` 11; `ERCPR`/`ESQRT`/`ESUM` 12; `ELENG`/`ERSADD`/`ERSQRT` 18; `ERLENG` 24; `ESIN` 29; `EEXP` 44; `EATAN*` 54; writeback is not hazard-checked (stall is 1 cycle shorter than FDIV); `WAITP` stalls | ps2tek, "EFU Pipeline" |
 | `XGKICK` (VU1 only) | Streams GIF packets to PATH1 concurrently; a second `XGKICK` in flight causes the instruction after the second `XGKICK` to stall until the first PATH1 transfer finishes | ps2tek, "XGKICK Pipeline", "GIFtags" |

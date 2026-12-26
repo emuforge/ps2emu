@@ -70,7 +70,7 @@ fn the_saved_layout_of_the_vector_units_is_pinned() {
         "1,1,4,",
         xgkick_qwords,
     );
-    assert_eq!(io.shape(), format!("VU  v1{{{vu}{vu}}}"));
+    assert_eq!(io.shape(), format!("VU  v2{{{vu}{vu}1,2,1,2,}}"));
 }
 
 #[test]
@@ -85,9 +85,13 @@ fn vector_units_roundtrip_through_savestate_without_loss() {
     vus.vu0.status_flags = 0x0FC3;
     vus.vu0.vu1_running = true;
     vus.vu0.vu1_fbrst_pending = 0x02;
+    vus.vu0.vi_branch_delay_reg = 4;
+    vus.vu0.vi_branch_delay_val = 0xBEEF;
     vus.vu1.p = f(2.0);
     vus.vu1.tpc = 0x40;
     vus.vu1.running = true;
+    vus.vu1.vi_branch_delay_reg = 8;
+    vus.vu1.vi_branch_delay_val = 0x028F;
 
     let mut save = StateIo::save();
     vus.state_section(&mut save);
@@ -98,6 +102,24 @@ fn vector_units_roundtrip_through_savestate_without_loss() {
     loaded.state_section(&mut load);
     assert_eq!(load.failed(), None);
     assert_eq!(loaded, vus);
+
+    // Loading a v1 section (without the trailing branch-delay fields) must
+    // succeed and default `vi_branch_delay_reg`/`vi_branch_delay_val` to 0.
+    let mut v1_save = StateIo::save();
+    v1_save.section(crate::SECTION, 1, |io, _| io.io(&mut vus));
+    let mut from_v1 = Vus::new();
+    from_v1.vu0.vi_branch_delay_reg = 9;
+    from_v1.vu0.vi_branch_delay_val = 0x1234;
+    from_v1.vu1.vi_branch_delay_reg = 7;
+    from_v1.vu1.vi_branch_delay_val = 0x5678;
+    let mut load_v1 = StateIo::load(v1_save.into_bytes());
+    from_v1.state_section(&mut load_v1);
+    assert_eq!(load_v1.failed(), None);
+    assert_eq!(from_v1.vu0.vi_branch_delay_reg, 0);
+    assert_eq!(from_v1.vu0.vi_branch_delay_val, 0);
+    assert_eq!(from_v1.vu1.vi_branch_delay_reg, 0);
+    assert_eq!(from_v1.vu1.vi_branch_delay_val, 0);
+    assert_eq!(from_v1.vu1.tpc, 0x40);
 }
 
 #[test]
@@ -1601,4 +1623,101 @@ fn efu_div_is_within_one_and_exact_where_the_quotient_is() {
         assert_eq!(efu_quotient(den, den), 1 << 24);
         assert_eq!(efu_quotient(den, 0x80_0000) >> 1, den);
     }
+}
+
+#[test]
+fn integer_write_to_conditional_branch_reads_old_value_without_intervening_cycle() {
+    // Source: Sony EE VU User's Manual (1-cycle integer-write-to-conditional-branch hazard).
+    // 1. LQD (vi08) immediately followed by IBEQ vi04, vi08:
+    //    vi04 == vi08 == 10 before LQD decrements vi08 to 9 -> IBEQ MUST see old vi08 == 10
+    //    and take the branch, while vi08 retains its decremented value 9.
+    let mut vu = Vu::new(Unit::Vu1);
+    vu.vi[4] = 10;
+    vu.vi[8] = 10;
+    vu.start_micro(0);
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Nop,
+        LowerOp::Lqd { dest: FieldMask::XYZW, ft: 1, is: 8 },
+    ));
+    assert_eq!(vu.vi[8], 9);
+    assert_eq!(vu.vi_branch_delay_reg, 8);
+    assert_eq!(vu.vi_branch_delay_val, 10);
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Nop,
+        LowerOp::Ibeq { is: 4, it: 8, offset: 5 },
+    ));
+    assert!(vu.branch_pending, "IBEQ immediately after LQD must evaluate pre-decrement vi08");
+    assert_eq!(vu.branch_target, 0x38);
+    assert_eq!(vu.vi[8], 9);
+
+    // 2. IAND clearing sign bit immediately followed by IBLTZ:
+    //    vi07 = 0x8001 (negative), vi06 = 0x7FFF -> IAND clears bit 15 to 1,
+    //    but IBLTZ on the very next cycle sees old 0x8001 (< 0) and takes the branch.
+    let mut vu = Vu::new(Unit::Vu1);
+    vu.vi[6] = 0x7FFF;
+    vu.vi[7] = 0x8001;
+    vu.start_micro(0);
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Nop,
+        LowerOp::Iand { id: 7, is: 7, it: 6 },
+    ));
+    assert_eq!(vu.vi[7], 1);
+    assert!(
+        vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Ibltz { is: 7, offset: 3 },)
+    );
+    assert!(vu.branch_pending, "IBLTZ immediately after IAND must see pre-write negative vi07");
+
+    // 3. Flag-check instructions (FCAND / FMAND) are explicitly exempt:
+    //    IBNE immediately after FCAND must see the NEW vi01 value.
+    let mut vu = Vu::new(Unit::Vu1);
+    vu.clip_flags = 0x0000_0001;
+    vu.vi[1] = 0;
+    vu.start_micro(0);
+    assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Fcand { imm24: 0x1 }));
+    assert_eq!(vu.vi[1], 1);
+    assert_eq!(vu.vi_branch_delay_reg, 0);
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Nop,
+        LowerOp::Ibne { is: 1, it: 0, offset: 2 },
+    ));
+    assert!(vu.branch_pending, "FCAND -> IBNE must read the new vi01 value");
+
+    // 4. An FMAC RAW stall cycle between LQD and IBEQ clears the 1-cycle hazard,
+    //    so IBEQ reads the NEW (decremented) vi08 value and does NOT branch.
+    let mut vu = Vu::new(Unit::Vu1);
+    vu.vi[4] = 10;
+    vu.vi[8] = 10;
+    vu.start_micro(0);
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Add { dest: FieldMask::XYZW, fd: 2, fs: 0, ft: 0 },
+        LowerOp::Lqd { dest: FieldMask::XYZW, ft: 1, is: 8 },
+    ));
+    assert_eq!(vu.vi[8], 9);
+    // Next pair reads vf02 (written 1 cycle ago -> 3-cycle FMAC stall).
+    let ibeq_with_fmac_read = (
+        UpperOp::Add { dest: FieldMask::XYZW, fd: 3, fs: 2, ft: 0 },
+        LowerOp::Ibeq { is: 4, it: 8, offset: 5 },
+    );
+    assert!(!vu.step_typed(UpperCtrl::default(), ibeq_with_fmac_read.0, ibeq_with_fmac_read.1));
+    assert_eq!(vu.vi_branch_delay_reg, 0, "FMAC stall cycle must clear vi_branch_delay_reg");
+    while !vu.step_typed(UpperCtrl::default(), ibeq_with_fmac_read.0, ibeq_with_fmac_read.1) {}
+    assert!(!vu.branch_pending, "after FMAC stall, IBEQ must read decremented vi08 (9 != 10)");
+
+    // 5. Unconditional JR immediately after IADDIU reads the NEW vi value.
+    let mut vu = Vu::new(Unit::Vu1);
+    vu.vi[5] = 1;
+    vu.start_micro(0);
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Nop,
+        LowerOp::Iaddiu { it: 5, is: 0, imm: 7 },
+    ));
+    assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Jr { is: 5 }));
+    assert!(vu.branch_pending);
+    assert_eq!(vu.branch_target, 7 * 8);
 }

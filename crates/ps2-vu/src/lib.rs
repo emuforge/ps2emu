@@ -42,7 +42,7 @@ use crate::pipeline::{
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"VU  ";
 /// The savestate section's version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// VU0's code memory and its data memory are 4 KB each (ps2tek, "VU Architecture").
 pub const VU0_MEM_LEN: usize = 4 << 10;
@@ -195,6 +195,13 @@ pub struct Vu {
     /// `bit 1 = FB1` from `FBRST`/`vi28`, `bit 2 = CMSAR1` microprogram start
     /// from `vi31`).
     pub vu1_fbrst_pending: u8,
+    /// Non-zero integer register (`1..=15`) written by a non-flag lower op on
+    /// the immediately preceding cycle, triggering the 1-cycle conditional
+    /// branch hazard (Sony EE VU User's Manual). `0` when inactive.
+    pub vi_branch_delay_reg: u8,
+    /// Pre-write value of `vi[vi_branch_delay_reg]` observed by a conditional
+    /// branch issuing on the immediately following cycle.
+    pub vi_branch_delay_val: u16,
     /// Non-serialized generation counter bumped on any write to `code` or load.
     pub code_gen: CodeGen,
 }
@@ -233,7 +240,7 @@ state_struct!(
         vu1_running,
         vu1_fbrst_pending,
     }
-    skip { code_gen }
+    skip { code_gen, vi_branch_delay_reg, vi_branch_delay_val }
 );
 
 impl Vu {
@@ -302,6 +309,8 @@ impl Vu {
         self.e_delay = false;
         self.branch_pending = false;
         self.interlock_released = false;
+        self.vi_branch_delay_reg = 0;
+        self.vi_branch_delay_val = 0;
     }
 
     /// Resumes microprogram execution from the current `TPC` (ps2tek, "VIF
@@ -313,6 +322,8 @@ impl Vu {
         self.e_delay = false;
         self.branch_pending = false;
         self.interlock_released = false;
+        self.vi_branch_delay_reg = 0;
+        self.vi_branch_delay_val = 0;
     }
 
     /// Applies `FBRST` reset/force-break control bits (`bit 0 = reset`,
@@ -324,6 +335,8 @@ impl Vu {
             self.branch_pending = false;
             self.branch_target = 0;
             self.interlock_released = false;
+            self.vi_branch_delay_reg = 0;
+            self.vi_branch_delay_val = 0;
             self.tpc = 0;
             self.mac_flags = 0;
             self.clip_flags = 0;
@@ -336,6 +349,8 @@ impl Vu {
             self.running = false;
             self.e_delay = false;
             self.branch_pending = false;
+            self.vi_branch_delay_reg = 0;
+            self.vi_branch_delay_val = 0;
         }
     }
 
@@ -445,7 +460,13 @@ impl Vu {
     ///
     /// Returns `true` if the pair issued, or `false` if the cycle was a stall.
     pub fn step_typed(&mut self, ctrl: UpperCtrl, upper: UpperOp, lower: LowerOp) -> bool {
-        let issued = if self.running { self.try_issue_pair(ctrl, upper, lower) } else { false };
+        let issued = if self.running {
+            self.try_issue_pair(ctrl, upper, lower)
+        } else {
+            self.vi_branch_delay_reg = 0;
+            self.vi_branch_delay_val = 0;
+            false
+        };
         self.tick_pipelines();
         self.at += 1;
         issued
@@ -475,6 +496,9 @@ impl Vu {
             let upper = upper_opt.unwrap_or(UpperOp::Nop);
             let lower = if ctrl.i { LowerOp::Loi(lower_word) } else { decode_lower(lower_word) };
             self.try_issue_pair(ctrl, upper, lower);
+        } else {
+            self.vi_branch_delay_reg = 0;
+            self.vi_branch_delay_val = 0;
         }
         self.tick_pipelines();
         self.at += 1;
@@ -531,6 +555,8 @@ impl Vu {
         // 1. XGKICK double-kick stall (ps2tek, "XGKICK Pipeline"): the
         // instruction *after* a second XGKICK stalls until PATH1 completes.
         if self.xgkick.stall_after_second {
+            self.vi_branch_delay_reg = 0;
+            self.vi_branch_delay_val = 0;
             return false;
         }
         // 2. FDIV structural/WAITQ stall (ps2tek, "FDIV Pipeline").
@@ -540,6 +566,8 @@ impl Vu {
                 LowerOp::Div { .. } | LowerOp::Sqrt { .. } | LowerOp::Rsqrt { .. } | LowerOp::WaitQ
             )
         {
+            self.vi_branch_delay_reg = 0;
+            self.vi_branch_delay_val = 0;
             return false;
         }
         // 3. EFU structural/WAITP stall on VU1 (ps2tek, "EFU Pipeline": writeback
@@ -548,12 +576,22 @@ impl Vu {
             && self.efu.should_stall()
             && matches!(lower, LowerOp::Efu { .. } | LowerOp::WaitP)
         {
+            self.vi_branch_delay_reg = 0;
+            self.vi_branch_delay_val = 0;
             return false;
         }
         // 4. FMAC read-after-write hazard check per VF field (ps2tek, "FMAC Pipeline").
         if self.has_fmac_hazard(upper, lower) {
+            self.vi_branch_delay_reg = 0;
+            self.vi_branch_delay_val = 0;
             return false;
         }
+
+        // Capture any 1-cycle integer-branch delay hazard from the previous
+        // cycle before clearing it for the current pair.
+        let branch_delay = (self.vi_branch_delay_reg, self.vi_branch_delay_val);
+        self.vi_branch_delay_reg = 0;
+        self.vi_branch_delay_val = 0;
 
         // Compute next PC (handling pending branch delay slot).
         let code_mask = self.code_addr_mask();
@@ -592,6 +630,7 @@ impl Vu {
                     lower,
                     saved_vf,
                     &snap_vi,
+                    branch_delay,
                     snap_p,
                     snap_r,
                     snap_mac,
@@ -610,6 +649,8 @@ impl Vu {
         if ctrl.d || ctrl.t {
             self.running = false;
             self.e_delay = false;
+            self.vi_branch_delay_reg = 0;
+            self.vi_branch_delay_val = 0;
             let mut lines = Lines(self.raised_irqs);
             lines.raise_ee(self.unit.irq());
             self.raised_irqs = lines.0;
@@ -617,6 +658,8 @@ impl Vu {
             // The E-bit delay slot just executed; end microprogram.
             self.running = false;
             self.e_delay = false;
+            self.vi_branch_delay_reg = 0;
+            self.vi_branch_delay_val = 0;
         } else if ctrl.e {
             self.e_delay = true;
         }
@@ -994,6 +1037,7 @@ impl Vu {
         op: LowerOp,
         saved_vf: Option<(u8, [u32; 4])>,
         snap_vi: &[u16; 16],
+        branch_delay: (u8, u16),
         snap_p: u32,
         snap_r: u32,
         snap_mac: u16,
@@ -1017,6 +1061,16 @@ impl Vu {
         let vi_at = |r: u8| -> u16 {
             let idx = usize::from(r & 0x0F);
             if idx == 0 { 0 } else { snap_vi[idx] }
+        };
+        let br_vi_at = |r: u8| -> u16 {
+            let idx = r & 0x0F;
+            if idx == 0 {
+                0
+            } else if branch_delay.0 == idx {
+                branch_delay.1
+            } else {
+                snap_vi[usize::from(idx)]
+            }
         };
 
         match op {
@@ -1255,32 +1309,32 @@ impl Vu {
                 self.schedule_rel_branch(pc_after, offset);
             }
             LowerOp::Ibeq { is, it, offset } => {
-                if vi_at(is) == vi_at(it) {
+                if br_vi_at(is) == br_vi_at(it) {
                     self.schedule_rel_branch(pc_after, offset);
                 }
             }
             LowerOp::Ibne { is, it, offset } => {
-                if vi_at(is) != vi_at(it) {
+                if br_vi_at(is) != br_vi_at(it) {
                     self.schedule_rel_branch(pc_after, offset);
                 }
             }
             LowerOp::Ibltz { is, offset } => {
-                if (vi_at(is) as i16) < 0 {
+                if (br_vi_at(is) as i16) < 0 {
                     self.schedule_rel_branch(pc_after, offset);
                 }
             }
             LowerOp::Ibgtz { is, offset } => {
-                if (vi_at(is) as i16) > 0 {
+                if (br_vi_at(is) as i16) > 0 {
                     self.schedule_rel_branch(pc_after, offset);
                 }
             }
             LowerOp::Iblez { is, offset } => {
-                if (vi_at(is) as i16) <= 0 {
+                if (br_vi_at(is) as i16) <= 0 {
                     self.schedule_rel_branch(pc_after, offset);
                 }
             }
             LowerOp::Ibgez { is, offset } => {
-                if (vi_at(is) as i16) >= 0 {
+                if (br_vi_at(is) as i16) >= 0 {
                     self.schedule_rel_branch(pc_after, offset);
                 }
             }
@@ -1294,6 +1348,14 @@ impl Vu {
                 self.branch_pending = true;
                 self.branch_target = vi_at(is).wrapping_mul(8) & self.code_addr_mask();
             }
+        }
+
+        if !immediate
+            && let Some(reg) = op.vi_branch_hazard_reg()
+            && !(matches!(op, LowerOp::Xtop { .. }) && self.unit != Unit::Vu1)
+        {
+            self.vi_branch_delay_reg = reg;
+            self.vi_branch_delay_val = snap_vi[usize::from(reg)];
         }
     }
 
@@ -1335,6 +1397,10 @@ impl Vu {
         self.clip_flags &= 0x00FF_FFFF;
         self.status_flags &= 0x0FFF;
         self.vu1_fbrst_pending &= 0x07;
+        if self.vi_branch_delay_reg > 15 {
+            self.vi_branch_delay_reg = 0;
+            self.vi_branch_delay_val = 0;
+        }
         self.bump_code_gen();
     }
 
@@ -1882,6 +1948,7 @@ impl Cop2 for Vu {
                     op,
                     None,
                     &snap_vi,
+                    (0, 0),
                     snap_p,
                     snap_r,
                     snap_mac,
@@ -2043,7 +2110,20 @@ impl Vus {
 
     /// Saves or loads the vector units' section.
     pub fn state_section(&mut self, io: &mut StateIo) {
-        io.section(SECTION, VERSION, |io, _version| io.io(self));
+        io.section(SECTION, VERSION, |io, version| {
+            io.io(self);
+            if version >= 2 {
+                io.io(&mut self.vu0.vi_branch_delay_reg);
+                io.io(&mut self.vu0.vi_branch_delay_val);
+                io.io(&mut self.vu1.vi_branch_delay_reg);
+                io.io(&mut self.vu1.vi_branch_delay_val);
+            } else if io.loading() {
+                self.vu0.vi_branch_delay_reg = 0;
+                self.vu0.vi_branch_delay_val = 0;
+                self.vu1.vi_branch_delay_reg = 0;
+                self.vu1.vi_branch_delay_val = 0;
+            }
+        });
         if io.loading() {
             self.vu0.normalize_after_load();
             self.vu1.normalize_after_load();

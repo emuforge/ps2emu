@@ -1122,6 +1122,53 @@ impl LowerOp {
                 | Self::Jalr { .. }
         )
     }
+
+    /// Whether this is a conditional integer branch (`IBEQ`/`IBNE`/`IBLTZ`/`IBGTZ`/`IBLEZ`/`IBGEZ`).
+    #[inline]
+    #[must_use]
+    pub const fn is_cond_branch(self) -> bool {
+        matches!(
+            self,
+            Self::Ibeq { .. }
+                | Self::Ibne { .. }
+                | Self::Ibltz { .. }
+                | Self::Ibgtz { .. }
+                | Self::Iblez { .. }
+                | Self::Ibgez { .. }
+        )
+    }
+
+    /// Returns the non-zero integer register (`vi01..=vi15`) written by this
+    /// instruction when that write triggers the PS2 VU 1-cycle integer-branch
+    /// hazard: a conditional branch issuing on the immediately following cycle
+    /// (with no intervening stall) reads the register's pre-write value (Sony EE
+    /// VU User's Manual).
+    ///
+    /// Flag-check instructions (`FC*`, `FM*`, `FS*`) are explicitly exempt.
+    #[inline]
+    #[must_use]
+    pub const fn vi_branch_hazard_reg(self) -> Option<u8> {
+        let reg = match self {
+            Self::Iadd { id, .. }
+            | Self::Isub { id, .. }
+            | Self::Iand { id, .. }
+            | Self::Ior { id, .. } => id,
+            Self::Iaddi { it, .. }
+            | Self::Iaddiu { it, .. }
+            | Self::Isubiu { it, .. }
+            | Self::Sqi { it, .. }
+            | Self::Sqd { it, .. }
+            | Self::Mtir { it, .. }
+            | Self::Ilw { it, .. }
+            | Self::Ilwr { it, .. }
+            | Self::Xitop { it }
+            | Self::Xtop { it } => it,
+            Self::Lqi { is, .. } | Self::Lqd { is, .. } => is,
+            _ => 0,
+        };
+        let r = reg & 0x0F;
+        if r == 0 { None } else { Some(r) }
+    }
 }
 
 /// Elementary Function Unit (EFU) operations exclusive to VU1, with exact cycle
