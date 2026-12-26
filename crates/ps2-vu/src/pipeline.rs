@@ -35,8 +35,8 @@ pub struct FmacWrite {
 
 state_struct!(FmacWrite { reg, mask, cycles_left });
 
-/// One pending MAC/CLIP flag writeback in the 4-cycle FMAC pipeline
-/// (ps2tek, "VU Registers", "MAC Flags" and "Clip Flags").
+/// One pending MAC/CLIP/Status flag writeback in the 4-cycle FMAC pipeline
+/// (ps2tek, "VU Registers", "MAC Flags", "Clip Flags", and "Status Flags").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlagWrite {
     /// Remaining cycles until writeback (`0` means slot unused).
@@ -49,9 +49,16 @@ pub struct FlagWrite {
     pub update_clip: bool,
     /// 6-bit CLIP flag result (`bits 5..0 = {-z, +z, -y, +y, -x, +x}`).
     pub clip_bits: u8,
+    /// Whether this entry writes sticky bits `11..6` (`0x0FC0`) of Status (`FSSET`).
+    pub update_status: bool,
+    /// Sticky Status bits `11..6` (`0x0FC0`) written by `FSSET`.
+    pub status_sticky: u16,
 }
 
-state_struct!(FlagWrite { cycles_left, update_mac, mac, update_clip, clip_bits });
+state_struct!(
+    FlagWrite { cycles_left, update_mac, mac, update_clip, clip_bits }
+    skip { update_status, status_sticky }
+);
 
 /// FMAC RAW hazard tracker and 4-cycle MAC/CLIP flag delay queue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,24 +113,74 @@ impl FmacPipe {
 
     /// Schedules a MAC flag update to commit 4 cycles from now.
     pub fn schedule_mac(&mut self, mac: u16) {
+        if let Some(slot) = self.flags.iter_mut().find(|e| e.cycles_left == 4 && !e.update_mac) {
+            slot.update_mac = true;
+            slot.mac = mac;
+            return;
+        }
         self.push_flag(FlagWrite {
             cycles_left: 4,
             update_mac: true,
             mac,
             update_clip: false,
             clip_bits: 0,
+            update_status: false,
+            status_sticky: 0,
         });
     }
 
     /// Schedules a 6-bit CLIP flag update to commit 4 cycles from now.
     pub fn schedule_clip(&mut self, clip_bits: u8) {
+        let bits = clip_bits & 0x3F;
+        if let Some(slot) = self.flags.iter_mut().find(|e| e.cycles_left == 4 && !e.update_clip) {
+            slot.update_clip = true;
+            slot.clip_bits = bits;
+            return;
+        }
         self.push_flag(FlagWrite {
             cycles_left: 4,
             update_mac: false,
             mac: 0,
             update_clip: true,
-            clip_bits: clip_bits & 0x3F,
+            clip_bits: bits,
+            update_status: false,
+            status_sticky: 0,
         });
+    }
+
+    /// Schedules a 4-cycle pipelined `FSSET` write to Status sticky bits `11..6`
+    /// (`0x0FC0`), merging into any same-cycle slot so `FSSET` commits right
+    /// after same-cycle `update_mac` while preserving non-sticky bits `5..0`.
+    pub fn schedule_status_set(&mut self, sticky: u16) {
+        let masked = sticky & 0x0FC0;
+        if let Some(slot) = self.flags.iter_mut().find(|e| e.cycles_left == 4 && !e.update_status) {
+            slot.update_status = true;
+            slot.status_sticky = masked;
+            return;
+        }
+        self.push_flag(FlagWrite {
+            cycles_left: 4,
+            update_mac: false,
+            mac: 0,
+            update_clip: false,
+            clip_bits: 0,
+            update_status: true,
+            status_sticky: masked,
+        });
+    }
+
+    /// Clears any pending pipelined `FSSET` writes (for direct COP2 `CTC2` Status
+    /// writes so a stale in-flight `FSSET` cannot overwrite them).
+    pub fn clear_pending_status_set(&mut self) {
+        for entry in &mut self.flags {
+            if entry.cycles_left > 0 && entry.update_status {
+                entry.update_status = false;
+                entry.status_sticky = 0;
+                if !entry.update_mac && !entry.update_clip {
+                    *entry = FlagWrite::default();
+                }
+            }
+        }
     }
 
     fn push_flag(&mut self, write: FlagWrite) {
@@ -159,6 +216,9 @@ impl FmacPipe {
                     if entry.update_mac {
                         *mac_flags = entry.mac;
                         update_status_from_mac(status_flags, entry.mac);
+                    }
+                    if entry.update_status {
+                        *status_flags = (*status_flags & 0x003F) | (entry.status_sticky & 0x0FC0);
                     }
                     if entry.update_clip {
                         *clip_flags = ((*clip_flags << 6) | u32::from(entry.clip_bits)) & 0xFF_FFFF;
@@ -218,11 +278,15 @@ impl FmacPipe {
             }
         }
         if max_flag > 0 {
-            let any_clip = self.flags[0].update_clip
+            let any_clip_or_status = self.flags[0].update_clip
                 | self.flags[1].update_clip
                 | self.flags[2].update_clip
-                | self.flags[3].update_clip;
-            if max_flag <= taken && !any_clip {
+                | self.flags[3].update_clip
+                | self.flags[0].update_status
+                | self.flags[1].update_status
+                | self.flags[2].update_status
+                | self.flags[3].update_status;
+            if max_flag <= taken && !any_clip_or_status {
                 let mut sticky: u16 = 0;
                 let mut last_cycle: u8 = 0;
                 let mut last_mac: u16 = 0;
@@ -254,6 +318,10 @@ impl FmacPipe {
                             if entry.update_mac {
                                 *mac_flags = entry.mac;
                                 update_status_from_mac(status_flags, entry.mac);
+                            }
+                            if entry.update_status {
+                                *status_flags =
+                                    (*status_flags & 0x003F) | (entry.status_sticky & 0x0FC0);
                             }
                             if entry.update_clip {
                                 *clip_flags =

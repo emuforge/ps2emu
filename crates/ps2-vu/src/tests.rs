@@ -70,7 +70,7 @@ fn the_saved_layout_of_the_vector_units_is_pinned() {
         "1,1,4,",
         xgkick_qwords,
     );
-    assert_eq!(io.shape(), format!("VU  v2{{{vu}{vu}1,2,1,2,}}"));
+    assert_eq!(io.shape(), format!("VU  v3{{{vu}{vu}1,2,1,2,{}}}", "1,2,".repeat(8)));
 }
 
 #[test]
@@ -87,11 +87,29 @@ fn vector_units_roundtrip_through_savestate_without_loss() {
     vus.vu0.vu1_fbrst_pending = 0x02;
     vus.vu0.vi_branch_delay_reg = 4;
     vus.vu0.vi_branch_delay_val = 0xBEEF;
+    vus.vu0.fmac.flags[0] = crate::pipeline::FlagWrite {
+        cycles_left: 3,
+        update_mac: true,
+        mac: 0x0081,
+        update_clip: false,
+        clip_bits: 0,
+        update_status: true,
+        status_sticky: 0x0140,
+    };
     vus.vu1.p = f(2.0);
     vus.vu1.tpc = 0x40;
     vus.vu1.running = true;
     vus.vu1.vi_branch_delay_reg = 8;
     vus.vu1.vi_branch_delay_val = 0x028F;
+    vus.vu1.fmac.flags[2] = crate::pipeline::FlagWrite {
+        cycles_left: 2,
+        update_mac: false,
+        mac: 0,
+        update_clip: false,
+        clip_bits: 0,
+        update_status: true,
+        status_sticky: 0x0000,
+    };
 
     let mut save = StateIo::save();
     vus.state_section(&mut save);
@@ -103,15 +121,19 @@ fn vector_units_roundtrip_through_savestate_without_loss() {
     assert_eq!(load.failed(), None);
     assert_eq!(loaded, vus);
 
-    // Loading a v1 section (without the trailing branch-delay fields) must
-    // succeed and default `vi_branch_delay_reg`/`vi_branch_delay_val` to 0.
+    // Loading a v1 section (without branch-delay or FSSET fields) must
+    // succeed and default those fields to 0 / false.
     let mut v1_save = StateIo::save();
     v1_save.section(crate::SECTION, 1, |io, _| io.io(&mut vus));
     let mut from_v1 = Vus::new();
     from_v1.vu0.vi_branch_delay_reg = 9;
     from_v1.vu0.vi_branch_delay_val = 0x1234;
+    from_v1.vu0.fmac.flags[0].update_status = true;
+    from_v1.vu0.fmac.flags[0].status_sticky = 0x0FC0;
     from_v1.vu1.vi_branch_delay_reg = 7;
     from_v1.vu1.vi_branch_delay_val = 0x5678;
+    from_v1.vu1.fmac.flags[2].update_status = true;
+    from_v1.vu1.fmac.flags[2].status_sticky = 0x0080;
     let mut load_v1 = StateIo::load(v1_save.into_bytes());
     from_v1.state_section(&mut load_v1);
     assert_eq!(load_v1.failed(), None);
@@ -119,7 +141,39 @@ fn vector_units_roundtrip_through_savestate_without_loss() {
     assert_eq!(from_v1.vu0.vi_branch_delay_val, 0);
     assert_eq!(from_v1.vu1.vi_branch_delay_reg, 0);
     assert_eq!(from_v1.vu1.vi_branch_delay_val, 0);
+    assert!(!from_v1.vu0.fmac.flags[0].update_status);
+    assert_eq!(from_v1.vu0.fmac.flags[0].status_sticky, 0);
+    assert!(!from_v1.vu1.fmac.flags[2].update_status);
+    assert_eq!(from_v1.vu1.fmac.flags[2].status_sticky, 0);
     assert_eq!(from_v1.vu1.tpc, 0x40);
+
+    // Loading a v2 section (with branch-delay fields but without trailing
+    // FSSET fields) must preserve branch-delay fields and clear FSSET fields.
+    let mut v2_save = StateIo::save();
+    v2_save.section(crate::SECTION, 2, |io, _| {
+        io.io(&mut vus);
+        io.io(&mut vus.vu0.vi_branch_delay_reg);
+        io.io(&mut vus.vu0.vi_branch_delay_val);
+        io.io(&mut vus.vu1.vi_branch_delay_reg);
+        io.io(&mut vus.vu1.vi_branch_delay_val);
+    });
+    let mut from_v2 = Vus::new();
+    from_v2.vu0.fmac.flags[0].update_status = true;
+    from_v2.vu0.fmac.flags[0].status_sticky = 0x0FC0;
+    from_v2.vu1.fmac.flags[2].update_status = true;
+    from_v2.vu1.fmac.flags[2].status_sticky = 0x0080;
+    let mut load_v2 = StateIo::load(v2_save.into_bytes());
+    from_v2.state_section(&mut load_v2);
+    assert_eq!(load_v2.failed(), None);
+    assert_eq!(from_v2.vu0.vi_branch_delay_reg, 4);
+    assert_eq!(from_v2.vu0.vi_branch_delay_val, 0xBEEF);
+    assert_eq!(from_v2.vu1.vi_branch_delay_reg, 8);
+    assert_eq!(from_v2.vu1.vi_branch_delay_val, 0x028F);
+    assert!(!from_v2.vu0.fmac.flags[0].update_status);
+    assert_eq!(from_v2.vu0.fmac.flags[0].status_sticky, 0);
+    assert!(!from_v2.vu1.fmac.flags[2].update_status);
+    assert_eq!(from_v2.vu1.fmac.flags[2].status_sticky, 0);
+    assert_eq!(from_v2.vu0.fmac.flags[0].mac, 0x0081);
 }
 
 #[test]
@@ -1491,13 +1545,16 @@ fn fmac_pipe_advance_by_matches_single_cycle_tick_for_all_steps() {
     let mut base = FmacPipe::default();
     base.hazards[0] = FmacWrite { reg: 3, mask: 0xF, cycles_left: 4 };
     base.hazards[1] = FmacWrite { reg: 7, mask: 0x3, cycles_left: 2 };
-    // Intentionally out-of-order cycles_left to verify ascending commit order.
+    // Intentionally out-of-order cycles_left to verify ascending commit order,
+    // including a paired MAC+FSSET slot and an FSSET-only slot.
     base.flags[0] = FlagWrite {
         cycles_left: 4,
         update_mac: true,
         mac: 0x0081,
         update_clip: false,
         clip_bits: 0,
+        update_status: false,
+        status_sticky: 0,
     };
     base.flags[1] = FlagWrite {
         cycles_left: 1,
@@ -1505,15 +1562,26 @@ fn fmac_pipe_advance_by_matches_single_cycle_tick_for_all_steps() {
         mac: 0x0014,
         update_clip: true,
         clip_bits: 0x2A,
+        update_status: true,
+        status_sticky: 0x0000,
     };
-    base.flags[2] =
-        FlagWrite { cycles_left: 3, update_mac: false, mac: 0, update_clip: true, clip_bits: 0x15 };
+    base.flags[2] = FlagWrite {
+        cycles_left: 3,
+        update_mac: false,
+        mac: 0,
+        update_clip: true,
+        clip_bits: 0x15,
+        update_status: true,
+        status_sticky: 0x0140,
+    };
     base.flags[3] = FlagWrite {
         cycles_left: 2,
         update_mac: true,
         mac: 0x0042,
         update_clip: false,
         clip_bits: 0,
+        update_status: false,
+        status_sticky: 0,
     };
 
     for steps in 0..=6u64 {
@@ -1720,4 +1788,164 @@ fn integer_write_to_conditional_branch_reads_old_value_without_intervening_cycle
     assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Jr { is: 5 }));
     assert!(vu.branch_pending);
     assert_eq!(vu.branch_target, 7 * 8);
+}
+
+#[test]
+fn fsset_pipelines_through_4_cycle_fmac_flag_writeback() {
+    // Radiata Stories VU0 6-plane frustum-sphere culling pattern:
+    // - T-3..T-1: negative FMAC ops still in flight
+    // - T+0: MulQ.xy (negative) paired with FSSET 0
+    // - T+1: Addw.xyz vf00, vf17, vf05w (commits before T+6)
+    // - T+2: Addw.xyz vf00, vf18, vf05w (commits before T+6)
+    // - T+3: Subw.yz vf00, vf18, vf05w (negative; commits between T+6 and T+7)
+    // - T+6: FSAND vi02, 0x80 reads sticky Sign (SS) from T+1..T+2 only
+    // - T+7: FSAND vi03, 0x02 reads non-sticky Sign (S) of T+3
+    let run_cull = |vf17_x: f32| -> (u16, u16) {
+        let mut vu = Vu::new(Unit::Vu0);
+        vu.vf[1] = [f(-1.0), f(-2.0), f(-3.0), f(1.0)];
+        vu.vf[2] = [f(-4.0), f(-5.0), f(-6.0), f(1.0)];
+        vu.vf[5] = [f(0.0), f(0.0), f(0.0), f(2.0)]; // sphere radius = 2.0 in w
+        vu.vf[6] = [f(-10.0), f(-20.0), f(5.0), f(1.0)]; // negative x, y
+        vu.vf[17] = [f(vf17_x), f(1.0), f(1.0), f(0.0)];
+        vu.vf[18] = [f(1.0), f(0.5), f(0.5), f(0.0)];
+        vu.q = f(0.5); // MulQ.xy produces (-5.0, -10.0) -> negative!
+        vu.start_micro(0);
+
+        // T-3..T-1: three negative FMAC ops occupy the 4-cycle queue.
+        assert!(vu.step_typed(
+            UpperCtrl::default(),
+            UpperOp::Add { dest: FieldMask::XYZ, fd: 10, fs: 1, ft: 2 },
+            LowerOp::Nop,
+        ));
+        assert!(vu.step_typed(
+            UpperCtrl::default(),
+            UpperOp::Add { dest: FieldMask::XYZ, fd: 11, fs: 1, ft: 2 },
+            LowerOp::Nop,
+        ));
+        assert!(vu.step_typed(
+            UpperCtrl::default(),
+            UpperOp::Add { dest: FieldMask::XYZ, fd: 12, fs: 1, ft: 2 },
+            LowerOp::Nop,
+        ));
+        // T+0: MulQ.xy (negative) paired with FSSET 0.
+        assert!(vu.step_typed(
+            UpperCtrl::default(),
+            UpperOp::MulQ { dest: FieldMask(0b1100), fd: 6, fs: 6 },
+            LowerOp::Fsset { imm12: 0 },
+        ));
+        // T+1: Addw.xyz vf00, vf17, vf05w -> commits before T+6.
+        assert!(vu.step_typed(
+            UpperCtrl::default(),
+            UpperOp::AddBc { dest: FieldMask::XYZ, fd: 0, fs: 17, ft: 5, bc: Bc::W },
+            LowerOp::Nop,
+        ));
+        // T+2: Addw.xyz vf00, vf18, vf05w -> commits before T+6.
+        assert!(vu.step_typed(
+            UpperCtrl::default(),
+            UpperOp::AddBc { dest: FieldMask::XYZ, fd: 0, fs: 18, ft: 5, bc: Bc::W },
+            LowerOp::Nop,
+        ));
+        // T+3: Subw.yz vf00, vf18, vf05w (0.5 - 2.0 = -1.5 -> S=1) -> commits before T+7.
+        assert!(vu.step_typed(
+            UpperCtrl::default(),
+            UpperOp::SubBc { dest: FieldMask(0b0110), fd: 0, fs: 18, ft: 5, bc: Bc::W },
+            LowerOp::Nop,
+        ));
+        // T+4: Nop.
+        assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Nop));
+        // T+5: Subw.z vf08, vf06, vf05w.
+        assert!(vu.step_typed(
+            UpperCtrl::default(),
+            UpperOp::SubBc { dest: FieldMask::Z, fd: 8, fs: 6, ft: 5, bc: Bc::W },
+            LowerOp::Nop,
+        ));
+        // T+6: [E] Addw.z vf09, vf06, vf05w | FSAND vi02, 0x80.
+        assert!(vu.step_typed(
+            UpperCtrl { e: true, ..UpperCtrl::default() },
+            UpperOp::AddBc { dest: FieldMask::Z, fd: 9, fs: 6, ft: 5, bc: Bc::W },
+            LowerOp::Fsand { it: 2, imm12: 0x0080 },
+        ));
+        // T+7: delay slot Nop | FSAND vi03, 0x02.
+        assert!(vu.step_typed(
+            UpperCtrl::default(),
+            UpperOp::Nop,
+            LowerOp::Fsand { it: 3, imm12: 0x0002 },
+        ));
+        assert!(!vu.running);
+        (vu.vi[2], vu.vi[3])
+    };
+
+    // Inside frustum: vf17 + 2.0 > 0 and vf18 + 2.0 > 0 -> SS must be 0 despite
+    // prior T-3..T-1 negative FMACs and same-cycle negative MulQ!
+    assert_eq!(run_cull(1.0), (0x0000, 0x0002));
+    // Outside frustum: vf17.x = -5.0 -> -5.0 + 2.0 = -3.0 < 0 -> SS must be 0x80!
+    assert_eq!(run_cull(-5.0), (0x0080, 0x0002));
+}
+
+#[test]
+fn fsset_nonzero_sticky_mask_ors_later_fmac_and_cop2_ctc2_clears_pending() {
+    let mut vu = Vu::new(Unit::Vu0);
+    vu.vf[1] = [f(-2.0), f(3.0), f(1.0), f(1.0)];
+    vu.vf[2] = [f(2.0), f(1.0), f(1.0), f(1.0)];
+    vu.vf[3] = [f(2.0), f(-3.0), f(1.0), f(1.0)];
+    vu.start_micro(0);
+
+    // Cycle 0: Mul (negative x -> S=1, SS=1) paired with FSSET 0x0140 (US | ZS).
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Mul { dest: FieldMask::XYZW, fd: 4, fs: 1, ft: 2 },
+        LowerOp::Fsset { imm12: 0x0140 },
+    ));
+    // Cycle 1: Add vf1 + vf3 = (0.0, 0.0, 2.0, 2.0) -> Z=1, S=0 (ORs ZS=0x40).
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Add { dest: FieldMask::XYZW, fd: 5, fs: 1, ft: 3 },
+        LowerOp::Nop,
+    ));
+    // Cycle 2: Sub vf0 - vf2 = (-2.0, -1.0, -1.0, 0.0) -> Z=1, S=1 (ORs ZS|SS=0xC0).
+    assert!(vu.step_typed(
+        UpperCtrl::default(),
+        UpperOp::Sub { dest: FieldMask::XYZW, fd: 6, fs: 0, ft: 2 },
+        LowerOp::Nop,
+    ));
+    // Cycle 3: Nop -> commits Cycle 0 at end of this cycle!
+    assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Nop));
+    // After Cycle 0 commits: Mul set S=0x02 (current), then FSSET overwrote sticky
+    // bits 11..6 to 0x0140 (clearing Mul's SS=0x80) while preserving current S=0x02.
+    assert_eq!(vu.status_flags, 0x0142);
+
+    // Cycle 4: Nop -> commits Cycle 1 (Z=1, S=0, ORs ZS=0x40 into 0x0140 -> 0x0141).
+    assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Nop));
+    assert_eq!(vu.status_flags, 0x0141);
+
+    // Cycle 5: Nop -> commits Cycle 2 (Z=1, S=1, ORs ZS|SS=0xC0 into 0x0140 -> 0x01C3).
+    assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Nop));
+    assert_eq!(vu.status_flags, 0x01C3);
+
+    // End microprogram with a pending FSSET 0 in flight, then verify CTC2 vi16
+    // clears the pending FSSET so it cannot overwrite the EE's CTC2 write.
+    assert!(vu.step_typed(
+        UpperCtrl { e: true, ..UpperCtrl::default() },
+        UpperOp::Nop,
+        LowerOp::Nop,
+    ));
+    assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Fsset { imm12: 0 }));
+    assert!(!vu.running);
+    assert!(vu.fmac.is_active());
+    let now = vu.at + 1;
+    // CTC2 $t0, vi16 (fmt=0x06, rd=16) writing 0x0280 (OS | SS).
+    let ctc2_status = (0x12u32 << 26) | (0x06u32 << 21) | (16u32 << 11);
+    assert_eq!(vu.exec_cop2(ctc2_status, [0x0280, 0, 0, 0], now), Cop2Outcome::Completed);
+    // Advance 4 more cycles via CFC2 vi16: sticky bits must remain 0x0280!
+    let cfc2_status = (0x12u32 << 26) | (0x02u32 << 21) | (1u32 << 16) | (16u32 << 11);
+    let out = vu.exec_cop2(cfc2_status, [0; 4], now + 4);
+    assert_eq!(out, Cop2Outcome::WriteGpr32 { rt: 1, value: 0x0283 });
+
+    // Verify FBRST reset clears any pending FSSET entry cleanly.
+    vu.start_micro(0);
+    assert!(vu.step_typed(UpperCtrl::default(), UpperOp::Nop, LowerOp::Fsset { imm12: 0x0FC0 }));
+    assert!(vu.fmac.is_active());
+    vu.apply_fbrst(0x01);
+    assert!(!vu.fmac.is_active());
+    assert_eq!(vu.status_flags, 0);
 }

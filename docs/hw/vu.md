@@ -14,7 +14,7 @@ VU0 is also the EE's COP2 in macro mode, and both run microprograms on their own
 | Special registers | `ACC` (4 x 32-bit float), `Q` (FDIV), `P` (EFU, VU1 only), `I` (upper `I`-bit load), `R` (23-bit LFSR RNG, `x^23 + x^5 + 1`), `TPC` (program counter, 8-byte instruction index), `CMSAR0`/`CMSAR1` | ps2tek, "VU Registers", "Upper Instructions", "VIF Commands"; `ps2autotests` (`97469ff`) `transfer.elf`, `random.elf` |
 | MAC flags | 16-bit: `Ox..Ow` (15..12), `Ux..Uw` (11..8), `Sx..Sw` (7..4), `Zx..Zw` (3..0); 4-cycle pipeline delay; read-only via COP2 `vi17` | ps2tek, "VU Registers"; `ps2autotests` (`97469ff`) `transfer.elf` |
 | Clip flags | 24-bit: four 6-bit entries `{-z, +z, -y, +y, -x, +x}` using strict `>`/`<` against `+/-|w|`; 4-cycle pipeline delay; full 24-bit R/W via COP2 `vi18`, low 12-bit read via `FCGET` | ps2tek, "VU Registers"; `ps2autotests` (`97469ff`) `transfer.elf`, `clip.elf` |
-| Status flags | 12-bit: read-only current `Z, S, U, O, I, D` (bits 0..5) and writable sticky `ZS..DS` (bits 6..11, mask `0x0FC0`) via COP2 `vi16` | ps2tek, "VU Registers"; `ps2autotests` (`97469ff`) `transfer.elf` |
+| Status flags | 12-bit: read-only current `Z, S, U, O, I, D` (bits 0..5) and writable sticky `ZS..DS` (bits 6..11, mask `0x0FC0`) via COP2 `vi16` or micro-mode `FSSET` (4-cycle pipeline delay alongside FMAC flag writeback) | ps2tek, "VU Registers"; `ps2autotests` (`97469ff`) `transfer.elf`; observed in Radiata Stories VU0 culling microprograms |
 
 ### COP2 control register map (`CFC2` / `CTC2`)
 
@@ -97,7 +97,7 @@ carry `I` (load lower word into `I`), `E` (end microprogram after one delay slot
 
 | Pipeline | Latencies and stall rules | Source |
 |---|---|---|
-| FMAC | 6 stages; RAW hazard on `vf01..vf31` stalls up to 3 cycles per field; no hazard checks on `vf00`, `ACC`, `I`, `Q`, `P`, `R`; MAC and CLIP flags commit 4 cycles after issue | ps2tek, "VU Registers", "FMAC Pipeline" |
+| FMAC | 6 stages; RAW hazard on `vf01..vf31` stalls up to 3 cycles per field; no hazard checks on `vf00`, `ACC`, `I`, `Q`, `P`, `R`; MAC, CLIP, and `FSSET` sticky-Status writes commit 4 cycles after issue (`FSSET` applies after any same-cycle upper MAC/Status update while preserving current bits 5..0) | ps2tek, "VU Registers", "FMAC Pipeline"; observed in Radiata Stories VU0 culling microprograms |
 | Integer | 1-cycle latency via bypassing; a conditional branch (`IBEQ`, `IBNE`, `IBLTZ`, `IBGTZ`, `IBLEZ`, `IBGEZ`) issuing on the immediately following cycle (with no intervening stall) after a non-flag integer write (`IADD`/`ISUB`/`IADDI`/`IADDIU`/`ISUBIU`/`IAND`/`IOR`/`LQI`/`LQD`/`SQI`/`SQD`/`ILW`/`ILWR`/`MTIR`/`XTOP`/`XITOP`) reads the register's pre-write value; flag-check ops (`FC*`, `FM*`, `FS*`) and `JR`/`JALR` are exempt | ps2tek, "Integer Pipeline"; Sony EE VU User's Manual (`IBEQ` programming note) |
 | FDIV | `DIV` and `SQRT`: 7 cycles (max stall 6); `RSQRT`: 13 cycles (max stall 12); reading `Q` in flight returns the old `Q`; `WAITQ` stalls until done | ps2tek, "FDIV Pipeline" |
 | EFU (VU1 only) | `ESADD` 11; `ERCPR`/`ESQRT`/`ESUM` 12; `ELENG`/`ERSADD`/`ERSQRT` 18; `ERLENG` 24; `ESIN` 29; `EEXP` 44; `EATAN*` 54; writeback is not hazard-checked (stall is 1 cycle shorter than FDIV); `WAITP` stalls | ps2tek, "EFU Pipeline" |
@@ -162,5 +162,9 @@ halt) when the core polls at `next_event()` deadlines without an intervening EE 
 - **Last place of the FDIV's results:** `DIV`, `SQRT` and `RSQRT` truncate here. That is a guess: every
   result that `vu/lower/fdivdelay.elf` recorded is a power of two. The EE FPU's do not always truncate
   (`cpu/ee_fpu/muldiv.elf`, `sqrt.elf`: 1.0 by `3FFF_FFFFh` is `3F00_0001h`).
+- **Flag-set pipeline interaction (`FCSET`):** whether micro-mode `FCSET` is delayed through the 4-cycle
+  flag pipeline or takes effect immediately relative to in-flight `CLIP` writes is not established by
+  ps2tek (`1c91660`) or `ps2autotests` (`97469ff`). It is currently applied immediately on issue while
+  in-flight `CLIP` writes commit on schedule; a targeted hardware test would settle it.
 - **Timing:** VU bus access cost in EE cycles, PATH1 quadwords-per-cycle rate, and the production slice
   length needed by commercial games (`ps2autotests` `vu/` and games will settle them).

@@ -45,6 +45,12 @@ const EXIT_NEAR_LIMIT: u32 = 3;
 const EXIT_XGKICK: u32 = 4;
 const EXIT_EBIT_DONE: u32 = 5;
 
+/// Bit 31 of a `mac_p_val` entry: also applies 4-cycle pipelined `FSSET`
+/// (`sticky = (entry >> 16) & 0x0FC0`) after any same-cycle MAC update.
+const MAC_ENTRY_FSSET: u32 = 0x8000_0000;
+/// Bit 30 of a `mac_p_val` entry: `FSSET`-only slot (no MAC flag write).
+const MAC_ENTRY_NO_MAC: u32 = 0x4000_0000;
+
 /// Shared control and constant table pinned in `X19` while running compiled VU code.
 #[repr(C, align(16))]
 struct VuJitContext {
@@ -288,6 +294,7 @@ struct CachedProgram {
     incoming_links: Vec<Vec<VuLinkSite>>,
     code_reads_mac: bool,
     code_reads_status: bool,
+    code_has_fsset: bool,
 }
 
 /// Native AArch64 / 128-bit NEON dynamic recompiler for one PlayStation 2 Vector Unit.
@@ -358,9 +365,10 @@ enum MacTrackMode {
     MacAndStatus,
 }
 
-fn scan_code_flag_reads(code: &[u8]) -> (bool, bool) {
+fn scan_code_flag_reads(code: &[u8]) -> (bool, bool, bool) {
     let mut reads_mac = false;
     let mut reads_status = false;
+    let mut has_fsset = false;
     for chunk in code.as_chunks::<8>().0 {
         let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
         if (hi & 0x8000_0000) != 0 {
@@ -374,13 +382,17 @@ fn scan_code_flag_reads(code: &[u8]) -> (bool, bool) {
             LowerOp::Fsand { .. } | LowerOp::Fseq { .. } | LowerOp::Fsor { .. } => {
                 reads_status = true;
             }
+            LowerOp::Fsset { .. } => {
+                reads_status = true;
+                has_fsset = true;
+            }
             _ => {}
         }
-        if reads_mac && reads_status {
+        if reads_mac && reads_status && has_fsset {
             break;
         }
     }
-    (reads_mac, reads_status)
+    (reads_mac, reads_status, has_fsset)
 }
 
 #[inline]
@@ -439,9 +451,13 @@ fn block_can_reach_flag_read(
     is_vu1: bool,
     code_reads_mac: bool,
     code_reads_status: bool,
+    code_has_fsset: bool,
 ) -> (bool, bool) {
     if !is_vu1 {
         return (true, true);
+    }
+    if code_has_fsset {
+        return (code_reads_mac, true);
     }
     if !code_reads_mac && !code_reads_status {
         return (false, false);
@@ -856,8 +872,8 @@ impl VuJit {
                 return;
             }
         }
-        let (code_reads_mac, code_reads_status) =
-            if self.unit == Unit::Vu1 { scan_code_flag_reads(code) } else { (true, true) };
+        let (code_reads_mac, code_reads_status, code_has_fsset) =
+            if self.unit == Unit::Vu1 { scan_code_flag_reads(code) } else { (true, true, true) };
         self.chosen += 1;
         let prog = CachedProgram {
             chosen: self.chosen,
@@ -870,6 +886,7 @@ impl VuJit {
             incoming_links: vec![Vec::new(); self.slots],
             code_reads_mac,
             code_reads_status,
+            code_has_fsset,
         };
         let idx = if self.programs.len() < MAX_CACHED_PROGRAMS {
             self.programs.push(prog);
@@ -1028,12 +1045,18 @@ impl VuJit {
             | vu.fmac.flags[3].cycles_left)
             != 0;
         if any_flags {
-            let mut pending = [(0u8, 0u16); 4];
+            let mut pending = [(0u8, 0u32); 4];
             let mut n = 0usize;
             for f in &mut vu.fmac.flags {
                 if f.cycles_left > 0 {
-                    if f.update_mac {
-                        pending[n] = (f.cycles_left, f.mac);
+                    if f.update_mac || f.update_status {
+                        let mut encoded =
+                            if f.update_mac { u32::from(f.mac) } else { MAC_ENTRY_NO_MAC };
+                        if f.update_status {
+                            encoded |=
+                                MAC_ENTRY_FSSET | (u32::from(f.status_sticky & 0x0FC0) << 16);
+                        }
+                        pending[n] = (f.cycles_left, encoded);
                         n += 1;
                     }
                     *f = ps2_vu::pipeline::FlagWrite::default();
@@ -1054,7 +1077,7 @@ impl VuJit {
                 self.ctx.mac_p_val = [0; 4];
                 for (i, &(rem, val)) in pending.iter().take(n).enumerate() {
                     self.ctx.mac_p_at[i] = start_at.saturating_add(u64::from(rem));
-                    self.ctx.mac_p_val[i] = u32::from(val);
+                    self.ctx.mac_p_val[i] = val;
                 }
             }
         }
@@ -1139,17 +1162,28 @@ impl VuJit {
                 if at == u64::MAX {
                     continue;
                 }
-                let val = self.ctx.mac_p_val[k] as u16;
+                let raw = self.ctx.mac_p_val[k];
+                let has_mac = (raw & MAC_ENTRY_NO_MAC) == 0;
+                let val = raw as u16;
+                let has_status = (raw & MAC_ENTRY_FSSET) != 0;
+                let sticky = ((raw >> 16) as u16) & 0x0FC0;
                 if at <= end_at {
-                    vu.mac_flags = val;
-                    update_status_from_mac(&mut vu.status_flags, val);
+                    if has_mac {
+                        vu.mac_flags = val;
+                        update_status_from_mac(&mut vu.status_flags, val);
+                    }
+                    if has_status {
+                        vu.status_flags = (vu.status_flags & 0x003F) | sticky;
+                    }
                 } else if next_slot < 4 {
                     let s = &mut vu.fmac.flags[next_slot];
                     s.cycles_left = (at - end_at).min(4) as u8;
-                    s.update_mac = true;
-                    s.mac = val;
+                    s.update_mac = has_mac;
+                    s.mac = if has_mac { val } else { 0 };
                     s.update_clip = false;
                     s.clip_bits = 0;
+                    s.update_status = has_status;
+                    s.status_sticky = if has_status { sticky } else { 0 };
                     next_slot += 1;
                 }
             }
@@ -1483,6 +1517,23 @@ impl VuJit {
                 ctx_ptrs_ready = true;
             }
 
+            let has_pending_status = (vu.fmac.flags[0].cycles_left > 0
+                && vu.fmac.flags[0].update_status)
+                || (vu.fmac.flags[1].cycles_left > 0 && vu.fmac.flags[1].update_status)
+                || (vu.fmac.flags[2].cycles_left > 0 && vu.fmac.flags[2].update_status)
+                || (vu.fmac.flags[3].cycles_left > 0 && vu.fmac.flags[3].update_status);
+            if !self.active_reads_status && has_pending_status {
+                vu.step_one_cycle();
+                if IS_VU1
+                    && vu.xgkick.out_len > 0
+                    && let Some(sink) = path1_sink.as_mut()
+                {
+                    let _ = vu.xgkick.stream_direct_bytes(&vu.data, 0, &mut *sink);
+                }
+                self.stats.interp_cycles += 1;
+                continue;
+            }
+
             let tpc = (vu.tpc & self.code_mask) as usize;
             let slot = tpc >> 3;
             let mut ptr = self.programs[self.active_prog].dispatch[slot];
@@ -1565,7 +1616,7 @@ impl VuJit {
                 if any_flags {
                     let mut pending_clips = [(0u8, 0u8); 4];
                     let mut n_clips = 0usize;
-                    let mut pending_macs = [(0u8, 0u16); 4];
+                    let mut pending_macs = [(0u8, 0u32); 4];
                     let mut n_macs = 0usize;
                     let mut any_left = false;
                     for f in &mut vu.fmac.flags {
@@ -1575,12 +1626,22 @@ impl VuJit {
                                 n_clips += 1;
                                 f.update_clip = false;
                             }
-                            if track_mac && f.update_mac {
-                                pending_macs[n_macs] = (f.cycles_left, f.mac);
+                            if track_mac && (f.update_mac || (track_status && f.update_status)) {
+                                let mut encoded =
+                                    if f.update_mac { u32::from(f.mac) } else { MAC_ENTRY_NO_MAC };
+                                if track_status && f.update_status {
+                                    encoded |= MAC_ENTRY_FSSET
+                                        | (u32::from(f.status_sticky & 0x0FC0) << 16);
+                                }
+                                pending_macs[n_macs] = (f.cycles_left, encoded);
                                 n_macs += 1;
                                 f.update_mac = false;
+                                if track_status {
+                                    f.update_status = false;
+                                    f.status_sticky = 0;
+                                }
                             }
-                            if !f.update_mac && !f.update_clip {
+                            if !f.update_mac && !f.update_clip && !f.update_status {
                                 f.cycles_left = 0;
                             } else {
                                 any_left = true;
@@ -1619,7 +1680,7 @@ impl VuJit {
                         ctx.mac_p_val = [0; 4];
                         for (i, &(rem, val)) in pending_macs.iter().take(n_macs).enumerate() {
                             ctx.mac_p_at[i] = start_at.saturating_add(u64::from(rem));
-                            ctx.mac_p_val[i] = u32::from(val);
+                            ctx.mac_p_val[i] = val;
                         }
                     }
                 } else {
@@ -1836,36 +1897,59 @@ impl VuJit {
                             if at == u64::MAX {
                                 continue;
                             }
-                            let val = self.ctx.mac_p_val[k] as u16;
+                            let raw = self.ctx.mac_p_val[k];
+                            let has_mac = (raw & MAC_ENTRY_NO_MAC) == 0;
+                            let val = raw as u16;
+                            let has_status = (raw & MAC_ENTRY_FSSET) != 0;
+                            let sticky = ((raw >> 16) as u16) & 0x0FC0;
                             if at <= end_at {
-                                vu.mac_flags = val;
-                                if track_status {
-                                    update_status_from_mac(&mut vu.status_flags, val);
+                                if has_mac {
+                                    vu.mac_flags = val;
+                                    if track_status {
+                                        update_status_from_mac(&mut vu.status_flags, val);
+                                    }
+                                }
+                                if has_status && track_status {
+                                    vu.status_flags = (vu.status_flags & 0x003F) | sticky;
                                 }
                             } else {
                                 let rem = (at - end_at).min(4) as u8;
                                 if fmac_flags_drained && next_flag_slot < 4 {
                                     let slot = &mut vu.fmac.flags[next_flag_slot];
                                     slot.cycles_left = rem;
-                                    slot.update_mac = true;
-                                    slot.mac = val;
+                                    slot.update_mac = has_mac;
+                                    slot.mac = if has_mac { val } else { 0 };
                                     slot.update_clip = false;
                                     slot.clip_bits = 0;
+                                    slot.update_status = has_status && track_status;
+                                    slot.status_sticky =
+                                        if has_status && track_status { sticky } else { 0 };
                                     next_flag_slot += 1;
                                 } else {
                                     let idx = vu
                                         .fmac
                                         .flags
                                         .iter()
-                                        .position(|e| e.cycles_left == rem && !e.update_mac)
+                                        .position(|e| {
+                                            e.cycles_left == rem
+                                                && (!has_mac || !e.update_mac)
+                                                && (!(has_status && track_status)
+                                                    || !e.update_status)
+                                        })
                                         .or_else(|| {
                                             vu.fmac.flags.iter().position(|e| e.cycles_left == 0)
                                         });
                                     if let Some(idx) = idx {
                                         let slot = &mut vu.fmac.flags[idx];
                                         slot.cycles_left = rem;
-                                        slot.update_mac = true;
-                                        slot.mac = val;
+                                        if has_mac {
+                                            slot.update_mac = true;
+                                            slot.mac = val;
+                                        }
+                                        if has_status && track_status {
+                                            slot.update_status = true;
+                                            slot.status_sticky = sticky;
+                                        }
                                     }
                                 }
                             }
@@ -1900,6 +1984,8 @@ impl VuJit {
                                     slot.mac = 0;
                                     slot.update_clip = true;
                                     slot.clip_bits = bits;
+                                    slot.update_status = false;
+                                    slot.status_sticky = 0;
                                     next_flag_slot += 1;
                                 }
                             } else if let Some(idx) = vu
@@ -2178,6 +2264,7 @@ impl VuJit {
 
         let prog_reads_mac = self.programs[self.active_prog].code_reads_mac;
         let prog_reads_status = self.programs[self.active_prog].code_reads_status;
+        let prog_has_fsset = self.programs[self.active_prog].code_has_fsset;
         let (reaches_mac, reaches_status) = block_can_reach_flag_read(
             code,
             start_tpc,
@@ -2185,6 +2272,7 @@ impl VuJit {
             is_vu1,
             prog_reads_mac,
             prog_reads_status,
+            prog_has_fsset,
         );
         let exit_reaches_mac = if !is_vu1 {
             true
@@ -2205,6 +2293,7 @@ impl VuJit {
                     is_vu1,
                     prog_reads_mac,
                     prog_reads_status,
+                    prog_has_fsset,
                 )
                 .0
             }
@@ -3015,6 +3104,7 @@ const fn can_inline_lower(op: LowerOp, is_vu1: bool) -> bool {
         | LowerOp::Fmand { .. }
         | LowerOp::Fmeq { .. }
         | LowerOp::Fmor { .. }
+        | LowerOp::Fsset { .. }
         | LowerOp::Xitop { .. }
         | LowerOp::Xtop { .. } => true,
         LowerOp::Mfp { .. } | LowerOp::WaitP | LowerOp::Efu { .. } => is_vu1,
@@ -3191,6 +3281,45 @@ fn emit_update_status_from_mac_w0(a: &mut Asm) {
     a.str32_imm(Reg::X0, REG_CTX, OFF_STATUS_FLAGS);
 }
 
+/// Commits one encoded `mac_p_val` entry in `W0` (from `[REG_CTX + off_val]`).
+/// Clobbers `X0`, `X1`, `X2`, `X3`; preserves `X4`, `X5`, `X6` and all NEON regs.
+fn emit_commit_mac_entry(a: &mut Asm, off_val: u32, update_status: bool) {
+    if !update_status {
+        let lbl_skip_mac = a.new_label();
+        a.tbnz(Reg::X0, 30, lbl_skip_mac);
+        a.uxth32(Reg::X0, Reg::X0);
+        a.str32_imm(Reg::X0, REG_CTX, OFF_MAC_FLAGS);
+        a.bind(lbl_skip_mac);
+        return;
+    }
+
+    let lbl_has_fsset = a.new_label();
+    let lbl_done = a.new_label();
+    a.tbnz(Reg::X0, 31, lbl_has_fsset);
+    a.str32_imm(Reg::X0, REG_CTX, OFF_MAC_FLAGS);
+    emit_update_status_from_mac_w0(a);
+    a.b(lbl_done);
+
+    a.bind(lbl_has_fsset);
+    let lbl_skip_mac = a.new_label();
+    a.tbnz(Reg::X0, 30, lbl_skip_mac);
+    a.uxth32(Reg::X0, Reg::X0);
+    a.str32_imm(Reg::X0, REG_CTX, OFF_MAC_FLAGS);
+    emit_update_status_from_mac_w0(a);
+    a.ldr32_imm(Reg::X0, REG_CTX, off_val);
+    a.bind(lbl_skip_mac);
+
+    a.lsr_imm32(Reg::X0, Reg::X0, 16);
+    a.mov_imm32(Reg::X1, 0x0FC0);
+    a.and_reg32(Reg::X0, Reg::X0, Reg::X1);
+    a.ldr32_imm(Reg::X2, REG_CTX, OFF_STATUS_FLAGS);
+    a.and_low_bits32(Reg::X2, Reg::X2, 6);
+    a.orr_reg32(Reg::X2, Reg::X2, Reg::X0);
+    a.str32_imm(Reg::X2, REG_CTX, OFF_STATUS_FLAGS);
+
+    a.bind(lbl_done);
+}
+
 fn emit_commit_mac(a: &mut Asm, cycle_idx: u16, update_status: bool) {
     a.add_imm64(Reg::X4, REG_CYCLES, cycle_idx);
     a.mov_imm64(Reg::X5, u64::MAX);
@@ -3202,13 +3331,34 @@ fn emit_commit_mac(a: &mut Asm, cycle_idx: u16, update_status: bool) {
         a.cmp_reg64(Reg::X4, Reg::X1);
         a.b_cond(Cond::Lo, lbl_skip);
         a.ldr32_imm(Reg::X0, REG_CTX, off_val);
-        a.str32_imm(Reg::X0, REG_CTX, OFF_MAC_FLAGS);
-        if update_status {
-            emit_update_status_from_mac_w0(a);
-        }
+        emit_commit_mac_entry(a, off_val, update_status);
         a.str64_imm(Reg::X5, REG_CTX, off_at);
         a.bind(lbl_skip);
     }
+}
+
+/// Pushes an encoded MAC/FSSET entry in `W6` into slot 0 of the 4-cycle FIFO
+/// ready at `cycles + cycle_idx + 4`, evicting and committing slot 3 if occupied.
+/// Preserves all NEON registers.
+fn emit_push_mac_entry_w6(a: &mut Asm, cycle_idx: u16, update_status: bool) {
+    let lbl_slot3_empty = a.new_label();
+    a.ldr64_imm(Reg::X1, REG_CTX, OFF_MAC_P_AT + 24);
+    a.cmn_imm64(Reg::X1, 1);
+    a.b_cond(Cond::Eq, lbl_slot3_empty);
+    a.ldr32_imm(Reg::X0, REG_CTX, OFF_MAC_P_VAL + 12);
+    emit_commit_mac_entry(a, OFF_MAC_P_VAL + 12, update_status);
+    a.bind(lbl_slot3_empty);
+
+    for src in (0..3u32).rev() {
+        let dst = src + 1;
+        a.ldr64_imm(Reg::X1, REG_CTX, OFF_MAC_P_AT + src * 8);
+        a.str64_imm(Reg::X1, REG_CTX, OFF_MAC_P_AT + dst * 8);
+        a.ldr32_imm(Reg::X0, REG_CTX, OFF_MAC_P_VAL + src * 4);
+        a.str32_imm(Reg::X0, REG_CTX, OFF_MAC_P_VAL + dst * 4);
+    }
+    a.add_imm64(Reg::X0, REG_CYCLES, cycle_idx + 4);
+    a.str64_imm(Reg::X0, REG_CTX, OFF_MAC_P_AT);
+    a.str32_imm(Reg::X6, REG_CTX, OFF_MAC_P_VAL);
 }
 
 /// Computes FMAC `MAC` flags (`Z` bits 3..0, `S` bits 7..4 masked by `dest`)
@@ -3236,27 +3386,7 @@ fn emit_schedule_mac(a: &mut Asm, val: VReg, dest: u8, cycle_idx: u16, update_st
         a.and_reg32(Reg::X6, Reg::X6, Reg::X0);
     }
 
-    let lbl_slot3_empty = a.new_label();
-    a.ldr64_imm(Reg::X1, REG_CTX, OFF_MAC_P_AT + 24);
-    a.cmn_imm64(Reg::X1, 1);
-    a.b_cond(Cond::Eq, lbl_slot3_empty);
-    a.ldr32_imm(Reg::X0, REG_CTX, OFF_MAC_P_VAL + 12);
-    a.str32_imm(Reg::X0, REG_CTX, OFF_MAC_FLAGS);
-    if update_status {
-        emit_update_status_from_mac_w0(a);
-    }
-    a.bind(lbl_slot3_empty);
-
-    for src in (0..3u32).rev() {
-        let dst = src + 1;
-        a.ldr64_imm(Reg::X1, REG_CTX, OFF_MAC_P_AT + src * 8);
-        a.str64_imm(Reg::X1, REG_CTX, OFF_MAC_P_AT + dst * 8);
-        a.ldr32_imm(Reg::X0, REG_CTX, OFF_MAC_P_VAL + src * 4);
-        a.str32_imm(Reg::X0, REG_CTX, OFF_MAC_P_VAL + dst * 4);
-    }
-    a.add_imm64(Reg::X0, REG_CYCLES, cycle_idx + 4);
-    a.str64_imm(Reg::X0, REG_CTX, OFF_MAC_P_AT);
-    a.str32_imm(Reg::X6, REG_CTX, OFF_MAC_P_VAL);
+    emit_push_mac_entry_w6(a, cycle_idx, update_status);
 }
 
 struct SanTrack {
@@ -4030,7 +4160,18 @@ fn emit_pair(
     if let Some(haz_reg) = record_vi_delay {
         emit_record_vi_branch_delay(a, haz_reg, cycle_idx, alloc);
     }
-    emit_lower(a, lower, cycle_idx, saved_vf, data_qw_mask, is_vu1, commit_status, alloc);
+    let same_cycle_fmac = is_fmac_upper(upper) && mac_mode != MacTrackMode::None;
+    emit_lower(
+        a,
+        lower,
+        cycle_idx,
+        saved_vf,
+        data_qw_mask,
+        is_vu1,
+        commit_status,
+        same_cycle_fmac,
+        alloc,
+    );
     match lower {
         LowerOp::Loi(imm) => {
             san.i_ok = (imm & 0x7F80_0000) != 0x7F80_0000;
@@ -5001,6 +5142,7 @@ fn emit_lower(
     data_qw_mask: u32,
     is_vu1: bool,
     commit_status: bool,
+    same_cycle_fmac: bool,
     alloc: &VuRegAlloc,
 ) {
     match op {
@@ -5563,6 +5705,20 @@ fn emit_lower(
                     a.orr_reg32(Reg::X0, Reg::X0, rs);
                 }
                 emit_write_vi(a, it, Reg::X0, false, alloc);
+            }
+        }
+        LowerOp::Fsset { imm12 } => {
+            if commit_status {
+                let sticky = u32::from(imm12 & 0x0FC0);
+                if same_cycle_fmac {
+                    a.ldr32_imm(Reg::X0, REG_CTX, OFF_MAC_P_VAL);
+                    a.mov_imm32(Reg::X1, MAC_ENTRY_FSSET | (sticky << 16));
+                    a.orr_reg32(Reg::X0, Reg::X0, Reg::X1);
+                    a.str32_imm(Reg::X0, REG_CTX, OFF_MAC_P_VAL);
+                } else {
+                    a.mov_imm32(Reg::X6, MAC_ENTRY_FSSET | MAC_ENTRY_NO_MAC | (sticky << 16));
+                    emit_push_mac_entry_w6(a, cycle_idx, true);
+                }
             }
         }
         LowerOp::Xitop { it } => {
@@ -7443,5 +7599,102 @@ mod tests {
         assert_eq!(vu_j.vi, vu_i.vi);
         assert_eq!(vu_j.tpc, vu_i.tpc);
         assert_eq!(vu_j.running, vu_i.running);
+    }
+
+    #[test]
+    fn vu_jit_pipelined_fsset_matches_interpreter() {
+        let f = f32::to_bits;
+        let u_nop: u32 = 0x0000_02FF;
+        let u_nop_e: u32 = 0x4000_02FF;
+        let l_nop: u32 = 0x8000_033C;
+        let s1_u = |dest: FieldMask, ft: u8, fs: u8, fd: u8, op: u32| -> u32 {
+            (u32::from(dest.0) << 21)
+                | (u32::from(ft) << 16)
+                | (u32::from(fs) << 11)
+                | (u32::from(fd) << 6)
+                | op
+        };
+        let u_add = |dest: FieldMask, fd: u8, fs: u8, ft: u8| s1_u(dest, ft, fs, fd, 0x28);
+        let u_addw = |dest: FieldMask, fd: u8, fs: u8, ft: u8| s1_u(dest, ft, fs, fd, 0x03);
+        let u_subw = |dest: FieldMask, fd: u8, fs: u8, ft: u8| s1_u(dest, ft, fs, fd, 0x07);
+        let u_mulq = |dest: FieldMask, fd: u8, fs: u8| s1_u(dest, 0, fs, fd, 0x1C);
+        let enc_imm12 =
+            |imm12: u16| u32::from(imm12 & 0x07FF) | (u32::from(imm12 & 0x0800) << 10);
+        let l_fsset = |imm12: u16| (0x15u32 << 25) | enc_imm12(imm12);
+        let l_fsand =
+            |it: u8, imm12: u16| (0x16u32 << 25) | (u32::from(it) << 16) | enc_imm12(imm12);
+        let l_b = |off: i16| (0x20u32 << 25) | (u32::from(off as u16) & 0x07FF);
+
+        let prog: &[(u32, u32)] = &[
+            (u_add(FieldMask::XYZ, 10, 1, 2), l_nop),             // 0 (T-3): neg
+            (u_add(FieldMask::XYZ, 11, 1, 2), l_nop),             // 1 (T-2): neg
+            (u_add(FieldMask::XYZ, 12, 1, 2), l_nop),             // 2 (T-1): neg
+            (u_mulq(FieldMask(0b1100), 6, 6), l_fsset(0)),        // 3 (T+0): neg MulQ | FSSET 0
+            (u_addw(FieldMask::XYZ, 0, 17, 5), l_nop),            // 4 (T+1): pos (or neg)
+            (u_addw(FieldMask::XYZ, 0, 18, 5), l_nop),            // 5 (T+2): pos
+            (u_subw(FieldMask(0b0110), 0, 18, 5), l_nop),         // 6 (T+3): neg (-1.5)
+            (u_nop, l_nop),                                       // 7 (T+4)
+            (u_subw(FieldMask::Z, 8, 6, 5), l_nop),               // 8 (T+5)
+            (u_addw(FieldMask::Z, 9, 6, 5), l_fsand(2, 0x0080)),  // 9 (T+6): SS of T+1..T+2
+            (u_nop, l_fsand(3, 0x0002)),                          // 10 (T+7): S of T+3
+            (u_add(FieldMask::XYZ, 10, 1, 2), l_nop),             // 11: neg FMAC before FSSET
+            (u_mulq(FieldMask(0b1100), 6, 6), l_fsset(0)),        // 12: cross-block FSSET 0
+            (u_addw(FieldMask::XYZ, 0, 18, 5), l_b(1)),           // 13: pos | jump to 15
+            (u_addw(FieldMask::XYZ, 0, 18, 5), l_nop),            // 14: delay slot (pos)
+            (u_nop, l_nop),                                       // 15: pc=12 FSSET commits here
+            (u_nop, l_nop),                                       // 16: pc=13 Addw commits here
+            (u_nop, l_fsand(4, 0x0080)),                          // 17: must be 0
+            (u_nop, l_fsset(0x0140)),                             // 18: non-FMAC FSSET US|ZS
+            (u_subw(FieldMask(0b0110), 0, 18, 5), l_nop),         // 19: neg -> ORs SS
+            (u_nop, l_nop),                                       // 20
+            (u_nop, l_nop),                                       // 21
+            (u_nop, l_fsand(5, 0x0FFF)),                          // 22: sees 0x0140 | current
+            (u_nop_e, l_nop),                                     // 23
+            (u_nop, l_fsand(6, 0x0FFF)),                          // 24: sees 0x01C0 | S
+        ];
+
+        for unit in [Unit::Vu0, Unit::Vu1] {
+            for vf17_x in [1.0f32, -5.0f32] {
+                let make_vu = || {
+                    let mut vu = Vu::new(unit);
+                    vu.vf[1] = [f(-1.0), f(-2.0), f(-3.0), f(1.0)];
+                    vu.vf[2] = [f(-4.0), f(-5.0), f(-6.0), f(1.0)];
+                    vu.vf[5] = [f(0.0), f(0.0), f(0.0), f(2.0)];
+                    vu.vf[6] = [f(-10.0), f(-20.0), f(5.0), f(1.0)];
+                    vu.vf[17] = [f(vf17_x), f(1.0), f(1.0), f(0.0)];
+                    vu.vf[18] = [f(1.0), f(0.5), f(0.5), f(0.0)];
+                    vu.q = f(0.5);
+                    for (idx, &(u, l)) in prog.iter().enumerate() {
+                        vu.write_micro_pair(idx, u, l);
+                    }
+                    vu.start_micro(0);
+                    vu
+                };
+
+                let mut vu_i = make_vu();
+                while vu_i.running {
+                    vu_i.step_one_cycle();
+                }
+                let mut vu_j = make_vu();
+                let mut jit = VuJit::new(unit).expect("VuJit initializes on aarch64");
+                jit.catch_up(&mut vu_j, 500);
+                assert!(jit.stats().entries > 0);
+                assert_eq!(vu_j.vi[1..=6], vu_i.vi[1..=6], "{unit:?} vf17_x={vf17_x}");
+                assert_eq!(vu_j.mac_flags, vu_i.mac_flags, "{unit:?} vf17_x={vf17_x}");
+                assert_eq!(vu_j.status_flags, vu_i.status_flags, "{unit:?} vf17_x={vf17_x}");
+
+                // 1-cycle step_checked parity across every single cycle.
+                let mut vu_i_s = make_vu();
+                let mut vu_j_s = make_vu();
+                let mut jit_s = VuJit::new(unit).expect("VuJit initializes on aarch64");
+                for cyc in 1..=vu_i.at {
+                    vu_i_s.step_one_cycle();
+                    jit_s.catch_up(&mut vu_j_s, cyc);
+                    assert_eq!(vu_j_s.vi[1..=6], vu_i_s.vi[1..=6], "vi at cyc {cyc}");
+                    assert_eq!(vu_j_s.status_flags, vu_i_s.status_flags, "status at cyc {cyc}");
+                    assert_eq!(vu_j_s.mac_flags, vu_i_s.mac_flags, "mac at cyc {cyc}");
+                }
+            }
+        }
     }
 }

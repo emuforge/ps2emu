@@ -42,7 +42,7 @@ use crate::pipeline::{
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"VU  ";
 /// The savestate section's version.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// VU0's code memory and its data memory are 4 KB each (ps2tek, "VU Architecture").
 pub const VU0_MEM_LEN: usize = 4 << 10;
@@ -1261,7 +1261,12 @@ impl Vu {
                 self.write_vi(1, u16::from((snap_clip & 0x00FF_FFFF) == (imm24 & 0x00FF_FFFF)));
             }
             LowerOp::Fsset { imm12 } => {
-                self.status_flags = (self.status_flags & 0x003F) | (imm12 & 0x0FC0);
+                let sticky = imm12 & 0x0FC0;
+                if immediate {
+                    self.status_flags = (self.status_flags & 0x003F) | sticky;
+                } else {
+                    self.fmac.schedule_status_set(sticky);
+                }
             }
             LowerOp::Fsand { it, imm12 } => {
                 self.write_vi(it, snap_status & (imm12 & 0x0FFF));
@@ -1401,6 +1406,9 @@ impl Vu {
             self.vi_branch_delay_reg = 0;
             self.vi_branch_delay_val = 0;
         }
+        for entry in &mut self.fmac.flags {
+            entry.status_sticky &= 0x0FC0;
+        }
         self.bump_code_gen();
     }
 
@@ -1438,6 +1446,7 @@ impl Vu {
             0..=15 => self.write_vi(rd, val as u16),
             16 => {
                 // Sticky bits 11..6 (`0x0FC0`) are writable; current flags 5..0 are read-only.
+                self.fmac.clear_pending_status_set();
                 self.status_flags = (self.status_flags & 0x003F) | ((val as u16) & 0x0FC0);
             }
             18 => self.clip_flags = val & 0x00FF_FFFF,
@@ -1717,6 +1726,15 @@ impl Cop2 for Vu {
     fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome {
         if now > self.at {
             if !self.running && !self.fdiv.busy && !self.efu.busy {
+                if self.fmac.is_active() {
+                    let steps = (now - self.at).min(4);
+                    self.fmac.advance_by(
+                        steps,
+                        &mut self.mac_flags,
+                        &mut self.clip_flags,
+                        &mut self.status_flags,
+                    );
+                }
                 self.at = now;
             } else {
                 self.catch_up(now);
@@ -2122,6 +2140,21 @@ impl Vus {
                 self.vu0.vi_branch_delay_val = 0;
                 self.vu1.vi_branch_delay_reg = 0;
                 self.vu1.vi_branch_delay_val = 0;
+            }
+            if version >= 3 {
+                for vu in [&mut self.vu0, &mut self.vu1] {
+                    for entry in &mut vu.fmac.flags {
+                        io.io(&mut entry.update_status);
+                        io.io(&mut entry.status_sticky);
+                    }
+                }
+            } else if io.loading() {
+                for vu in [&mut self.vu0, &mut self.vu1] {
+                    for entry in &mut vu.fmac.flags {
+                        entry.update_status = false;
+                        entry.status_sticky = 0;
+                    }
+                }
             }
         });
         if io.loading() {
