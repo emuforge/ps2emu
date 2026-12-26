@@ -6021,40 +6021,33 @@ fn emit_upper(
             Some(r) => alloc.get_vf(r).or_else(|| vfc.take_avoiding(a, r, (Some(x), Some(y)))),
         };
         if fast_math {
-            // Plain in-place AVX2 math under FTZ+DAZ+RTZ MXCSR: finite
-            // overflow saturates to `±FLT_MAX` in hardware with zero guards,
-            // zero branches, and zero cold thunks.
-            let result = whole.unwrap_or(Xmm::Xmm0);
+            // Keep `x`, `y`, and (for `Madd`/`Msub`) `Xmm11` intact for the rare
+            // cold path when an operand/result hits exp == 255 / Inf / NaN.
+            let result = whole
+                .filter(|&to| {
+                    to != x
+                        && to != y
+                        && (!matches!(op, FloatOp::Madd | FloatOp::Msub) || to != Xmm::Xmm11)
+                })
+                .unwrap_or(Xmm::Xmm4);
             match op {
                 FloatOp::Add => a.v_xxx(V::Add, result, x, y),
                 FloatOp::Sub => a.v_xxx(V::Sub, result, x, y),
                 FloatOp::Mul => a.v_xxx(V::Mul, result, x, y),
                 FloatOp::Madd => {
-                    if a.fma && result == Xmm::Xmm11 {
-                        a.vfmadd231ps_xxx(Xmm::Xmm11, x, y);
-                    } else if a.fma && result == x {
-                        a.vfmadd213ps_xxx(x, y, Xmm::Xmm11);
-                    } else if a.fma && result == y {
-                        a.vfmadd213ps_xxx(y, x, Xmm::Xmm11);
-                    } else {
-                        a.v_xxx(V::Mul, Xmm::Xmm2, x, y);
-                        a.v_xxx(V::Add, result, Xmm::Xmm11, Xmm::Xmm2);
-                    }
+                    a.v_xxx(V::Mul, Xmm::Xmm2, x, y);
+                    a.v_xxx(V::Add, result, Xmm::Xmm11, Xmm::Xmm2);
                 }
                 FloatOp::Msub => {
-                    if a.fma && result == Xmm::Xmm11 {
-                        a.vfnmadd231ps_xxx(Xmm::Xmm11, x, y);
-                    } else if a.fma && result == x {
-                        a.vfnmadd213ps_xxx(x, y, Xmm::Xmm11);
-                    } else if a.fma && result == y {
-                        a.vfnmadd213ps_xxx(y, x, Xmm::Xmm11);
-                    } else {
-                        a.v_xxx(V::Mul, Xmm::Xmm2, x, y);
-                        a.v_xxx(V::Sub, result, Xmm::Xmm11, Xmm::Xmm2);
-                    }
+                    a.v_xxx(V::Mul, Xmm::Xmm2, x, y);
+                    a.v_xxx(V::Sub, result, Xmm::Xmm11, Xmm::Xmm2);
                 }
                 _ => unreachable!(),
             }
+            emit_ieee_guard_avx(a, result, dest, entry);
+            a.bind(back);
+            let regs = FloatRegs::Avx(dest, x, y, result);
+            colds.borrow_mut().push(ColdFloat { entry, back, op, regs });
             write_vf_or_acc(a, dest, fd, result, vfc);
             if track {
                 emit_schedule_mac(a, whole.unwrap_or(result), dest.0, cycle_idx, mac_mode);
@@ -6100,21 +6093,8 @@ fn emit_upper(
             let op = if subtract { FloatOp::Sub } else { FloatOp::Add };
             return emit_fmac_avx(a, op, dest, fd, zero, vfc);
         }
-        if fast_math {
-            if subtract {
-                a.subps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            } else {
-                a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            }
-            if track {
-                a.xor_rr32(Reg::Rdi, Reg::Rdi);
-                emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
-            }
-            write_vf_or_acc(a, dest, fd, Xmm::Xmm0, vfc);
-            return;
-        }
-        if zero {
-            // Nothing to align.
+        if zero || fast_math {
+            // Nothing to align (or fast-math direct SSE2 with IEEE exp==255 guard).
             a.movaps_xx(Xmm::Xmm3, Xmm::Xmm0);
             if subtract {
                 a.subps_xx(Xmm::Xmm3, Xmm::Xmm1);
@@ -6140,15 +6120,6 @@ fn emit_upper(
         if a.avx2 {
             return emit_fmac_avx(a, FloatOp::Mul, dest, fd, false, vfc);
         }
-        if fast_math {
-            a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            if track {
-                a.xor_rr32(Reg::Rdi, Reg::Rdi);
-                emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
-            }
-            write_vf_or_acc(a, dest, fd, Xmm::Xmm0, vfc);
-            return;
-        }
         a.movaps_xx(Xmm::Xmm3, Xmm::Xmm0);
         a.mulps_xx(Xmm::Xmm3, Xmm::Xmm1);
         let regs = FloatRegs::Vec { x: Some(Xmm::Xmm0), y: Xmm::Xmm1, result: Xmm::Xmm3 };
@@ -6160,55 +6131,27 @@ fn emit_upper(
                 let op = if subtract { FloatOp::Msub } else { FloatOp::Madd };
                 return emit_fmac_avx(a, op, dest, fd, false, vfc);
             }
-            if fast_math {
-                a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                a.movaps_xx(Xmm::Xmm1, Xmm::Xmm11);
-                if subtract {
-                    a.subps_xx(Xmm::Xmm1, Xmm::Xmm0);
-                } else {
-                    a.addps_xx(Xmm::Xmm1, Xmm::Xmm0);
-                }
-                a.movaps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                if track {
-                    a.xor_rr32(Reg::Rdi, Reg::Rdi);
-                    emit_schedule_mac(a, Xmm::Xmm0, dest.0, cycle_idx, mac_mode);
-                }
-                write_vf_or_acc(a, dest, fd, Xmm::Xmm0, vfc);
-                return;
-            }
             // No register is free to keep the first operand for the helper.
             a.movups_mx(Reg::Rbp, OFF_FLOAT_X, Xmm::Xmm0);
             a.mulps_xx(Xmm::Xmm0, Xmm::Xmm1);
-            emit_ps2_addsub(a, Xmm::Xmm11, Xmm::Xmm0, subtract);
+            if fast_math {
+                a.movaps_xx(Xmm::Xmm3, Xmm::Xmm11);
+                if subtract {
+                    a.subps_xx(Xmm::Xmm3, Xmm::Xmm0);
+                } else {
+                    a.addps_xx(Xmm::Xmm3, Xmm::Xmm0);
+                }
+            } else {
+                emit_ps2_addsub(a, Xmm::Xmm11, Xmm::Xmm0, subtract);
+            }
             let regs = FloatRegs::Vec { x: None, y: Xmm::Xmm1, result: Xmm::Xmm3 };
             let op = if subtract { FloatOp::Msub } else { FloatOp::Madd };
             finish(a, op, dest, fd, regs, (Xmm::Xmm3, Some(Xmm::Xmm0)), vfc);
         };
     let emit_minmax = |a: &mut Asm, dest: FieldMask, fd: u8, is_min: bool, vfc: &mut VuVfCache| {
-        if fast_math && a.avx2 {
-            let (x, y) = operands.get();
-            let r = fd & 0x1F;
-            let whole = if (dest.0 & 0x0F) == 0x0F && r != 0 {
-                alloc.get_vf(r).or_else(|| vfc.take_avoiding(a, r, (Some(x), Some(y))))
-            } else {
-                None
-            };
-            let dst = whole.unwrap_or(Xmm::Xmm0);
-            a.v_xxx(if is_min { V::Min } else { V::Max }, dst, x, y);
-            write_vf_or_acc(a, dest, Some(fd), dst, vfc);
-        } else {
-            to_scratch(a);
-            if fast_math {
-                if is_min {
-                    a.minps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                } else {
-                    a.maxps_xx(Xmm::Xmm0, Xmm::Xmm1);
-                }
-            } else {
-                emit_ps2_minmax(a, is_min);
-            }
-            write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
-        }
+        to_scratch(a);
+        emit_ps2_minmax(a, is_min);
+        write_vf_or_acc(a, dest, Some(fd), Xmm::Xmm0, vfc);
     };
     let emit_fmac_madd = |a: &mut Asm, dest: FieldMask, fd: Option<u8>, vfc: &mut VuVfCache| {
         emit_fmac_macc(a, dest, fd, vfc, false);
@@ -6655,10 +6598,10 @@ fn emit_lower(
             let lbl_div_done = a.new_label();
             a.test_ri32(Reg::Rdx, 0x7F80_0000);
             a.jcc(Cc::Ne, lbl_den_nz);
-            // Denominator is 0: result = sign | 0x7FFF_FFFF (or ±FLT_MAX in fast_math).
+            // Denominator is 0: result = sign | 0x7FFF_FFFF.
             emit_fdiv_by_zero_flags(a, Reg::Rax);
             a.mov_rr32(Reg::Rax, Reg::Rcx);
-            a.or_ri32(Reg::Rax, if fast_math { 0x7F7F_FFFF } else { 0x7FFF_FFFF });
+            a.or_ri32(Reg::Rax, 0x7FFF_FFFF);
             a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rax);
             a.jmp(lbl_div_done);
 
@@ -6768,7 +6711,7 @@ fn emit_lower(
             a.jcc(Cc::Ne, lbl_den_nz);
             emit_fdiv_by_zero_flags(a, Reg::Rax);
             a.mov_rr32(Reg::Rax, Reg::Rcx);
-            a.or_ri32(Reg::Rax, if fast_math { 0x7F7F_FFFF } else { 0x7FFF_FFFF });
+            a.or_ri32(Reg::Rax, 0x7FFF_FFFF);
             a.mov_mr32(Reg::Rbp, OFF_PENDING_Q, Reg::Rax);
             a.jmp(lbl_done);
 
@@ -9541,6 +9484,7 @@ mod tests {
         assert!(!vu_j.running);
         assert_eq!(jit.stats().interp_cycles, 0, "inline body & delay-slot XGKICK need 0 interp");
         assert_eq!(jit_qwords, ref_qwords, "inline XGKICK packets must match interpreter");
+        assert_eq!(vu_j.vf[11][0], 0, "0.0 * 0x7FFF_FFFF must guard-fallback to 0.0, not NaN");
         assert_eq!(vu_j.vf[1], vu_i.vf[1]);
         assert_eq!(vu_j.vf[3], vu_i.vf[3]);
         assert_eq!(vu_j.vf[7], vu_i.vf[7]);

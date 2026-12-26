@@ -1272,6 +1272,7 @@ impl EeJit {
         }
         self.incoming_links.clear();
         self.refused.clear();
+        self.rounds.clear();
         for (w, bits) in self.ctx.code_page_bitmap.iter().enumerate() {
             let mut b = *bits;
             while b != 0 {
@@ -2095,20 +2096,10 @@ impl EeJit {
         guards.groups = bases::groups(&words[..block_len], registers, start_pc, refused);
         guards.groups.retain(|g| g.region != bases::RAM || guards.kuseg_ram);
 
-        // Per-block realistic R5900 cycle cost when `fast_math` is enabled
-        // (1 cycle ALU/NOP, 2 cycles mem/branch/COP1/COP2/MMI, 3 MULT, 12 DIV),
-        // or exact 1 cycle/insn in exact mode.
-        let (block_cycles, br_not_taken_cycles) = if self.fast_math {
-            let total: i32 = words[..block_len].iter().map(|&w| insn_cycles(w)).sum();
-            let br_nt: i32 = if ends_with_branch {
-                words[..=body_len].iter().map(|&w| insn_cycles(w)).sum()
-            } else {
-                total
-            };
-            (total, br_nt)
-        } else {
-            (block_len as i32, (body_len + 1) as i32)
-        };
+        // Exact 1 cycle/insn across both exact and fast_math modes so
+        // EE-to-IOP RPC/VBlank timing (e.g. retail PADMAN handshakes) stays
+        // in lockstep with slow-stub `cycles_before` accounting.
+        let (block_cycles, br_not_taken_cycles) = (block_len as i32, (body_len + 1) as i32);
 
         // Generalized O(1) fast-forward for pure-ALU countdown self-loops
         // (e.g. `pref; addiu $v0, +0x40; addiu $v1, -1; nop; nop; bgtz $v1, self; nop`).
@@ -8184,65 +8175,6 @@ fn emit_store(
     a.bind(lbl_done);
 }
 
-/// Realistic R5900 EE cycle cost estimate for one instruction when `fast_math`
-/// is enabled (1 cycle ALU/NOP, 2 cycles memory/branch/COP1/COP2/MMI, 3 cycles
-/// multiply, 12 cycles divide).
-#[inline]
-const fn insn_cycles(raw: u32) -> i32 {
-    if raw == 0 {
-        return 1;
-    }
-    let w = Word(raw);
-    match w.op() {
-        op::LB
-        | op::LBU
-        | op::LH
-        | op::LHU
-        | op::LW
-        | op::LWU
-        | op::LD
-        | op::LQ
-        | op::LWL
-        | op::LWR
-        | op::LDL
-        | op::LDR
-        | op::LWC1
-        | op::LQC2
-        | op::SB
-        | op::SH
-        | op::SW
-        | op::SD
-        | op::SQ
-        | op::SWL
-        | op::SWR
-        | op::SDL
-        | op::SDR
-        | op::SWC1
-        | op::SQC2
-        | op::BEQ
-        | op::BNE
-        | op::BLEZ
-        | op::BGTZ
-        | op::BEQL
-        | op::BNEL
-        | op::BLEZL
-        | op::BGTZL
-        | op::REGIMM
-        | op::J
-        | op::JAL
-        | op::COP1
-        | op::COP2
-        | op::MMI => 2,
-        op::SPECIAL => match w.funct() {
-            special::JR | special::JALR => 2,
-            special::MULT | special::MULTU => 3,
-            special::DIV | special::DIVU => 12,
-            _ => 1,
-        },
-        _ => 1,
-    }
-}
-
 /// Emits a branch or jump together with its delay slot and chains directly into
 /// the resolved target PC (with a tight direct jump back to `lbl_loop_top` for
 /// self-loops when no debugger stop PC is active).
@@ -10879,11 +10811,10 @@ mod tests {
         assert_eq!(fast.5, exact.5, "COP2 VMULA/VMADD result mismatch");
         assert_eq!(fast.6, exact.6, "COP2 self-loop VADD result mismatch");
         assert_eq!(fast.7, exact.7, "exit-live COP2 MAC flags must match");
-        assert!(
-            fast.0 > exact.0,
-            "fast_math realistic R5900 cycle costs ({}) must exceed 1 cycle/insn ({})",
-            fast.0,
-            exact.0
+        assert_eq!(
+            fast.0, exact.0,
+            "fast_math must preserve exact 1 cycle/insn timing ({} vs {})",
+            fast.0, exact.0
         );
     }
 }

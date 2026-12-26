@@ -141,6 +141,14 @@ impl MemcardState {
         Self { connected: true, ..Self::default() }
     }
 
+    /// Resets memory card protocol state back to power-on defaults while
+    /// preserving physical insertion (`connected`) and card geometry.
+    pub fn reset_power_on(&mut self) {
+        self.terminator = DEFAULT_TERMINATOR;
+        self.active_page = 0;
+        self.byte_offset = 0;
+    }
+
     /// Raw bytes per page (`page_size + 16`).
     #[must_use]
     pub const fn raw_page_size(&self) -> usize {
@@ -371,8 +379,9 @@ impl Superblock {
         for entry in page[208..336].as_chunks_mut::<4>().0 {
             entry.copy_from_slice(&(-1i32).to_le_bytes());
         }
-        page[384] = 2;
-        page[385] = DEFAULT_CARD_FLAGS;
+        // Superblock byte 0x150 (336) = card_type, byte 0x151 (337) = card_flags.
+        page[336] = 2;
+        page[337] = DEFAULT_CARD_FLAGS;
     }
 
     /// Formats a standard 8 MB PS2 memory card image (superblock, indirect FAT,
@@ -427,6 +436,60 @@ impl Superblock {
         image
     }
 
+    /// Upgrades a legacy 8 MB card formatted without ECC or with legacy misplaced
+    /// superblock `card_type`/`card_flags` bytes (`0x180`/`0x181` instead of
+    /// `0x150`/`0x151`) to standard Sony `card_type = 2`, `card_flags = 0x2B` with
+    /// valid Hamming ECC spare bytes on every written page. Returns `true` if migrated.
+    pub fn migrate_legacy_card(image: &mut [u8]) -> bool {
+        if image.len() != CARD_BYTE_SIZE {
+            return false;
+        }
+        let Ok(page0) =
+            <&[u8; PAGE_DATA_SIZE as usize]>::try_from(&image[..PAGE_DATA_SIZE as usize])
+        else {
+            return false;
+        };
+        if &page0[0..28] != SUPERBLOCK_MAGIC {
+            return false;
+        }
+        let misplaced_fields = page0[336] == 0
+            && page0[337] == 0
+            && page0[384] == 2
+            && matches!(page0[385], 0x52 | DEFAULT_CARD_FLAGS);
+        let legacy_no_ecc = page0[336] == 2
+            && page0[337] == 0x52
+            && image[PAGE_DATA_SIZE as usize..RAW_PAGE_SIZE].iter().all(|&b| b == 0xFF);
+        if !misplaced_fields && !legacy_no_ecc {
+            return false;
+        }
+        image[336] = 2;
+        image[337] = DEFAULT_CARD_FLAGS;
+        if misplaced_fields {
+            image[384] = 0;
+            image[385] = 0;
+        }
+        let page0_data: &[u8; PAGE_DATA_SIZE as usize] =
+            image[..PAGE_DATA_SIZE as usize].try_into().expect("page 0 is 512 bytes");
+        let page0_spare = compute_page_ecc(page0_data);
+        image[PAGE_DATA_SIZE as usize..RAW_PAGE_SIZE].copy_from_slice(&page0_spare);
+        for page_idx in 1..TOTAL_PAGES as usize {
+            let base = page_idx * RAW_PAGE_SIZE;
+            let spare_start = base + PAGE_DATA_SIZE as usize;
+            let spare_end = base + RAW_PAGE_SIZE;
+            if image[base..spare_start].iter().all(|&b| b == 0xFF) {
+                continue;
+            }
+            if !image[spare_start..spare_end].iter().all(|&b| b == 0xFF) {
+                continue;
+            }
+            let data: &[u8; PAGE_DATA_SIZE as usize] =
+                image[base..spare_start].try_into().expect("page slice is 512 bytes");
+            let spare = compute_page_ecc(data);
+            image[spare_start..spare_end].copy_from_slice(&spare);
+        }
+        true
+    }
+
     /// Parses a 512-byte page as a PS2 memory card superblock.
     #[must_use]
     pub fn parse(page: &[u8; PAGE_DATA_SIZE as usize]) -> Option<Self> {
@@ -443,8 +506,8 @@ impl Superblock {
             root_dir_cluster: u32::from_le_bytes([page[60], page[61], page[62], page[63]]),
             backup_block1: u32::from_le_bytes([page[64], page[65], page[66], page[67]]),
             backup_block2: u32::from_le_bytes([page[68], page[69], page[70], page[71]]),
-            card_type: page[384],
-            card_flags: page[385],
+            card_type: page[336],
+            card_flags: page[337],
         })
     }
 }

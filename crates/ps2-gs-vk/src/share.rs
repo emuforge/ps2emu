@@ -3,6 +3,21 @@
 
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Process-wide monotonic nonzero ID counter for DMA-BUF ring slots so a newly
+/// powered-on console after power-cycling never collides with slot IDs held by
+/// a streaming host from the previous console instance.
+static NEXT_DMABUF_SLOT_ID: AtomicU32 = AtomicU32::new(1);
+
+fn alloc_dmabuf_slot_id() -> u32 {
+    loop {
+        let id = NEXT_DMABUF_SLOT_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
 
 use ash::vk;
 
@@ -225,13 +240,12 @@ struct DmabufSlot {
 pub(crate) struct DmabufRing {
     slots: Vec<DmabufSlot>,
     capacity_bytes: u64,
-    next_id: u32,
     cursor: usize,
 }
 
 impl DmabufRing {
     pub(crate) fn new() -> Self {
-        Self { slots: Vec::new(), capacity_bytes: 0, next_id: 1, cursor: 0 }
+        Self { slots: Vec::new(), capacity_bytes: 0, cursor: 0 }
     }
 
     pub(crate) fn destroy_all(&mut self, vk: &VkContext) {
@@ -262,8 +276,7 @@ impl DmabufRing {
         }
         self.destroy_all(vk);
         for _ in 0..RING_SLOTS {
-            let id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1).max(1);
+            let id = alloc_dmabuf_slot_id();
             let (buffer, fd) = match vk.create_dmabuf_buffer(aligned) {
                 Ok(pair) => pair,
                 Err(e) => {

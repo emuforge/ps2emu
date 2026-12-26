@@ -199,6 +199,7 @@ struct Options {
     render_config: GsRenderConfig,
     memcard: bool,
     memcard_file: Option<String>,
+    dump_memcard: Option<String>,
     presses: Vec<PadPress>,
     diag_last: usize,
     gfx: ps2_core::GfxMode,
@@ -374,6 +375,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         render_config: GsRenderConfig::default(),
         memcard: false,
         memcard_file: None,
+        dump_memcard: None,
         presses: Vec::new(),
         diag_last: 0,
         gfx: ps2_core::GfxMode::Threaded,
@@ -542,6 +544,9 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--memcard-file" => {
                 opts.memcard = true;
                 opts.memcard_file = Some(next_arg(rest, &mut i, "--memcard-file")?.to_owned());
+            }
+            "--dump-memcard" => {
+                opts.dump_memcard = Some(next_arg(rest, &mut i, "--dump-memcard")?.to_owned());
             }
             "--press" => {
                 let raw = next_arg(rest, &mut i, "--press")?;
@@ -1714,6 +1719,12 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 if let Some(path) = opts.dump_ram.as_deref() {
                     std::fs::write(path, machine.ram()).map_err(|e| format!("{path}: {e}"))?;
                 }
+                if let Some(path) = opts.dump_memcard.as_deref()
+                    && !machine.sio2.memcard_data[0].is_empty()
+                {
+                    std::fs::write(path, &machine.sio2.memcard_data[0])
+                        .map_err(|e| format!("{path}: {e}"))?;
+                }
                 if let Some(path) = opts.dump_frame.as_deref()
                     && !path.contains("{f}")
                 {
@@ -2070,6 +2081,7 @@ mod tests {
             bios: false,
             memcard: false,
             memcard_file: None,
+            dump_memcard: None,
             irx: false,
             trace_syscalls: false,
             trace_sif: false,

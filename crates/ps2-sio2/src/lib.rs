@@ -932,8 +932,13 @@ mod tests {
         );
         assert_eq!((sb.card_type, sb.card_flags), (2, memcard::DEFAULT_CARD_FLAGS));
 
-        // Verify Sony inverted Hamming ECC on formatted 8 MB card pages (superblock + root dir).
+        // Verify Sony superblock byte offsets (0x150 = card_type, 0x151 = card_flags) and
+        // inverted Hamming ECC on formatted 8 MB card pages (superblock + root dir).
         let img = memcard::Superblock::format_8mb_image();
+        assert_eq!(img[0x150], 2);
+        assert_eq!(img[0x151], memcard::DEFAULT_CARD_FLAGS);
+        assert_eq!(img[0x180], 0);
+        assert_eq!(img[0x181], 0);
         assert_eq!(memcard::compute_ecc_128(&[0u8; 128]), [0x77, 0x7F, 0x7F]);
         for page_idx in [0usize, 16, 17, 18, 82, 83] {
             let base = page_idx * memcard::RAW_PAGE_SIZE;
@@ -945,6 +950,36 @@ mod tests {
                 &expected_spare
             );
         }
+    }
+
+    #[test]
+    fn migrate_legacy_card_fixes_misplaced_fields_and_missing_ecc() {
+        let mut legacy = memcard::Superblock::format_8mb_image();
+        // Simulate a pre-fix ps2emu card: card_type/card_flags misplaced at 0x180/0x181,
+        // 0x52 flags, and erased 0xFF spare areas on page 0 and page 82.
+        legacy[0x150] = 0;
+        legacy[0x151] = 0;
+        legacy[0x180] = 2;
+        legacy[0x181] = 0x52;
+        legacy[512..528].fill(0xFF);
+        legacy[82 * 528 + 512..82 * 528 + 528].fill(0xFF);
+
+        assert!(memcard::Superblock::migrate_legacy_card(&mut legacy));
+        assert_eq!(legacy[0x150], 2);
+        assert_eq!(legacy[0x151], memcard::DEFAULT_CARD_FLAGS);
+        assert_eq!(legacy[0x180], 0);
+        assert_eq!(legacy[0x181], 0);
+        for page_idx in [0usize, 82] {
+            let base = page_idx * memcard::RAW_PAGE_SIZE;
+            let data: &[u8; memcard::PAGE_DATA_SIZE as usize] =
+                legacy[base..base + memcard::PAGE_DATA_SIZE as usize].try_into().unwrap();
+            assert_eq!(
+                &legacy[base + memcard::PAGE_DATA_SIZE as usize..base + memcard::RAW_PAGE_SIZE],
+                &memcard::compute_page_ecc(data)
+            );
+        }
+        // Idempotent once migrated.
+        assert!(!memcard::Superblock::migrate_legacy_card(&mut legacy));
     }
 
     #[test]

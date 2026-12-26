@@ -181,6 +181,14 @@ impl Pad {
         }
     }
 
+    /// Resets controller protocol state back to power-on digital mode while
+    /// preserving physical connection and hardware model (`connected`, `kind`).
+    pub fn reset_power_on(&mut self) {
+        let connected = self.connected;
+        let kind = self.kind;
+        *self = Self { connected, kind, ..Self::default() };
+    }
+
     /// Returns the current rumble motor strengths as `[large_low, small_high]` in `0.0..=1.0`
     /// for `forge-app`'s `Console::motors`. Returns `[0.0, 0.0]` when disconnected.
     #[must_use]

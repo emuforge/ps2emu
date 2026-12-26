@@ -1290,6 +1290,7 @@ impl EeJit {
         }
         self.incoming_links.clear();
         self.refused.clear();
+        self.rounds.clear();
         self.fault_table.clear();
         for (hp, cnt) in self.host_page_code_count.iter_mut().enumerate() {
             if *cnt != 0 {

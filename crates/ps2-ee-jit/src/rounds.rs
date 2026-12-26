@@ -609,6 +609,16 @@ impl Rounds {
         }
     }
 
+    /// Clears all watched wait-loops and cached proofs (called on full JIT cache flush).
+    pub fn clear(&mut self) {
+        self.watches.clear();
+        self.stops = [Stop::default(); 64];
+        self.quads.clear();
+        self.credit = MAX_CREDIT / 2;
+        self.slices = 0;
+        self.run = self.run.wrapping_add(1);
+    }
+
     /// Sets the new block of `pc` when it is watched, and says whether it is. With new code
     /// the address may be part of a wait where it was none before.
     pub fn set_code(&mut self, pc: u32, code: *const u8) -> bool {

@@ -1118,6 +1118,11 @@ impl Link {
         };
     }
 
+    /// Stops and joins the graphics worker thread (called on console power-off).
+    pub(crate) fn shutdown(&mut self) {
+        self.worker = None;
+    }
+
     /// Saves or loads what waits between two frames: the two DMA streams, and the
     /// GS events that the EE has not seen.
     pub(crate) fn state(&mut self, io: &mut StateIo) {

@@ -1228,9 +1228,9 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.bne(reg::T1, reg::ZERO, fmt_bb);
     b.asm.nop();
     b.asm.addiu(reg::T0, reg::ZERO, 2);
-    b.asm.sb(reg::T0, reg::S0, OFF_PAGE_A + 384); // card_type = 2
+    b.asm.sb(reg::T0, reg::S0, OFF_PAGE_A + 336); // card_type = 2 (0x150)
     b.asm.addiu(reg::T0, reg::ZERO, 0x2B);
-    b.asm.sb(reg::T0, reg::S0, OFF_PAGE_A + 385); // card_flags = 0x2B (CF_USE_ECC, erased = 0xFF)
+    b.asm.sb(reg::T0, reg::S0, OFF_PAGE_A + 337); // card_flags = 0x2B (0x151: CF_USE_ECC, erased = 0xFF)
 
     b.asm.mov(reg::A0, reg::S1);
     b.asm.mov(reg::A1, reg::S2);

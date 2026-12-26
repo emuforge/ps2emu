@@ -618,38 +618,6 @@ impl VulkanGsBackend {
         self.dirty_rt_pages = mask;
     }
 
-    /// Checks whether a texture starting at `tbp0_blocks` overlaps any dirty GPU RT
-    /// (either already rendered in `rt_meta` or queued in `pending_dirty_rts`),
-    /// returning `(rt_key, psm, eff_height_1x)`.
-    #[inline]
-    fn find_overlapping_dirty_rt(&self, tbp0_blocks: u32) -> Option<(RtKey, Psm, u32)> {
-        let t_page = (tbp0_blocks / 32) as usize;
-        if t_page >= 512 || (self.dirty_rt_pages[t_page >> 6] & (1u64 << (t_page & 63))) == 0 {
-            return None;
-        }
-        let t_page = t_page as u32;
-        for (&rk, &(psm, used_h)) in &self.pending_dirty_rts {
-            let eff_h = if used_h > 0 { used_h } else { RT_HEIGHT_1X };
-            let span = Self::rt_page_span(rk.fbw_blocks, psm, eff_h);
-            let rt_end = rk.fbp_pages.saturating_add(span);
-            if t_page >= rk.fbp_pages && t_page < rt_end {
-                return Some((rk, psm, eff_h));
-            }
-        }
-        for (&rk, rt) in &self.rt_meta {
-            if !rt.dirty_in_vram {
-                continue;
-            }
-            let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
-            let span = Self::rt_page_span(rk.fbw_blocks, rt.psm, eff_h);
-            let rt_end = rk.fbp_pages.saturating_add(span);
-            if t_page >= rk.fbp_pages && t_page < rt_end {
-                return Some((rk, rt.psm, eff_h));
-            }
-        }
-        None
-    }
-
     /// Returns a dirty GPU color RT directly aliased to `zb_key` (same base page,
     /// same block stride, and matching 16-bit or 32-bit element width), used for
     /// hardware color-rendered depth/stencil effects such as `Ct16S -> Z16S`.
@@ -1423,24 +1391,6 @@ impl GsBackend for VulkanGsBackend {
             } else {
                 let direct = self.find_direct_sample_rt(tex0, rt_key);
                 if direct.is_none() {
-                    if let Some((rtt_key, rtt_psm, rtt_h)) =
-                        self.find_overlapping_dirty_rt(tex0.tbp0)
-                    {
-                        self.close_open_draw_runs();
-                        self.batch.frame_cmds.push(FrameCmd::SyncRtToVram {
-                            rt_key: rtt_key,
-                            height_1x: rtt_h,
-                            psm: rtt_psm,
-                        });
-                        self.mark_gpu_vram_overwritten(rtt_key, rtt_psm, rtt_h);
-                        self.pending_dirty_rts.remove(&rtt_key);
-                        self.last_rt_mark = None;
-                        if let Some(rt) = self.rt_meta.get_mut(&rtt_key) {
-                            rt.dirty_in_vram = false;
-                        }
-                        self.rebuild_dirty_rt_pages();
-                    }
-                    // Record exact sampled VRAM pages so a later overlapping CPU upload triggers a flush.
                     let tex_mask = ps2_gs::vram::rect_page_mask(
                         tex0.tbp0,
                         tex0.tbw,
@@ -1450,6 +1400,21 @@ impl GsBackend for VulkanGsBackend {
                         tex0.width,
                         tex0.height,
                     );
+                    let hits_dirty_rt = (0..8).any(|w| (self.dirty_rt_pages[w] & tex_mask[w]) != 0);
+                    let hits_dirty_zb = self.zb_meta.iter().any(|(&zk, zb)| {
+                        if !zb.dirty_in_vram {
+                            return false;
+                        }
+                        let h = zb.drawn_height_1x.max(RT_HEIGHT_1X);
+                        let span = page_span(zk.fbw_blocks, zb.psm, h);
+                        let end = (zk.zbp_pages + span).min(512);
+                        (zk.zbp_pages..end)
+                            .any(|p| (tex_mask[(p >> 6) as usize] & (1u64 << (p & 63))) != 0)
+                    });
+                    if hits_dirty_rt || hits_dirty_zb {
+                        self.sync_dirty_targets(&tex_mask);
+                    }
+                    // Record exact sampled VRAM pages so a later overlapping CPU upload triggers a flush.
                     for (dst, src) in self.sampled_vram_pages.iter_mut().zip(tex_mask) {
                         *dst |= src;
                     }
@@ -1921,7 +1886,7 @@ impl GsBackend for VulkanGsBackend {
         self.next_lane = next_lane;
 
         // Flush proactively asynchronously if CLUT pool or run list grows large.
-        if self.clut_hashes.len() >= 1024 || self.batch.runs.len() >= 8192 {
+        if self.clut_hashes.len() >= 1024 || self.batch.runs.len() >= 2048 {
             self.submit_batch_async();
         }
         true
@@ -1985,6 +1950,12 @@ impl GsBackend for VulkanGsBackend {
 
     fn on_load_state(&mut self, vram: &[u8], _clut: &ClutCache) {
         self.drain_pipelined();
+        #[cfg(unix)]
+        if let Some(rx) = self.pending_dmabuf.take()
+            && let Ok(Ok(Some(frame))) = rx.recv()
+        {
+            self.pending_dmabuf_released_ids.push(frame.id);
+        }
         self.batch.clear_for_recycle();
         self.clut_hashes.clear();
         self.last_clut_gen = 0;
@@ -4281,5 +4252,60 @@ mod tests {
             largest_difference(&mut software, &mut vulkan) <= 1,
             "cached VkImage must match software GS across CLUT, VRAM, and sampler changes"
         );
+    }
+
+    #[test]
+    fn sampling_dirty_depth_target_syncs_depth_to_vram_every_frame() {
+        let Ok(backend) = VulkanGsBackend::new(GsRenderConfig::default()) else {
+            return;
+        };
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::SCISSOR_1, (511u64 << 16) | (255u64 << 48), 0);
+
+        for frame in 0..3u64 {
+            // 1. Draw opaque geometry updating ZBP=224 (Z24).
+            gs.write_reg(reg::FRAME_1, 8u64 << 16, 0);
+            gs.write_reg(reg::ZBUF_1, 224u64 | (1u64 << 24), 0);
+            gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0);
+            gs.write_reg(reg::PRIM, 6, 0);
+            gs.write_reg(reg::RGBAQ, 0x80FF_FFFF, 0);
+            let z = (0x0010_0000 + frame * 0x1000) << 32;
+            gs.write_reg(reg::XYZ2, z, 0);
+            gs.write_reg(reg::XYZ2, (64u64 * 16) | ((64u64 * 16) << 16) | z, 0);
+
+            // 2. Sample ZBP=224 as a texture (TBP0 = 224 * 32) into a separate RT.
+            gs.write_reg(reg::FRAME_1, 112u64 | (8u64 << 16), 0);
+            gs.write_reg(reg::ZBUF_1, 224u64 | (1u64 << 24) | (1u64 << 32), 0);
+            gs.write_reg(reg::TEST_1, 0, 0);
+            gs.write_reg(
+                reg::TEX0_1,
+                (224u64 * 32) | (8u64 << 14) | (8u64 << 26) | (8u64 << 30),
+                0,
+            );
+            gs.write_reg(reg::PRIM, 6 | (1 << 4), 0);
+            gs.write_reg(reg::UV, 0, 0);
+            gs.write_reg(reg::XYZ2, 0, 0);
+            gs.write_reg(reg::UV, (64u64 * 16) | ((64u64 * 16) << 16), 0);
+            gs.write_reg(reg::XYZ2, (64u64 * 16) | ((64u64 * 16) << 16), 0);
+
+            let vk = gs
+                .backend_mut()
+                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                .expect("VulkanGsBackend");
+            let batch = vk.take_batch();
+            let depth_syncs = batch
+                .frame_cmds
+                .iter()
+                .filter(|c| {
+                    matches!(c, FrameCmd::SyncDepthToVram { zb_key, .. } if zb_key.zbp_pages == 224)
+                })
+                .count();
+            assert_eq!(
+                depth_syncs, 1,
+                "frame {frame}: sampling a dirty depth buffer as a texture must schedule SyncDepthToVram"
+            );
+        }
     }
 }

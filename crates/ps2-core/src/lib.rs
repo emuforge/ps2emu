@@ -3764,11 +3764,13 @@ impl Machine {
     /// Resets every hardware part back to power-on state while reusing
     /// allocated memory buffers (no heap allocation).
     pub fn reset(&mut self, power_on: PowerOn) {
+        self.gfx_home();
         self.now = 0;
         self.slice_cycles = DEFAULT_PROCESSOR_SLICE;
         self.iop_active = true;
         self.vu0_micro_active = false;
         self.vu1_micro_active = false;
+        self.iop_next_cache = CachedIopNext::default();
         self.ee.reset();
         self.bus.reset(power_on.ram_fill);
         self.bus.dma_dirty_pages.clear();
@@ -3778,8 +3780,7 @@ impl Machine {
         self.gfx.forget();
         reset_vu_in_place(&mut self.vus.vu0, ps2_vu::Unit::Vu0, self.slice_cycles);
         reset_vu_in_place(&mut self.vus.vu1, ps2_vu::Unit::Vu1, self.slice_cycles);
-        self.vifs.vif0.reset();
-        self.vifs.vif1.reset();
+        self.vifs = ps2_vif::Vifs::new();
         self.gif = ps2_gif::Gif::new();
 
         let gs_std =
@@ -3803,14 +3804,37 @@ impl Machine {
         if let Some(source) = &self.disc {
             apply_disc_source_metadata(&mut self.cdvd, source);
         }
-        // Preserve external memory card flash buffers across reset (Commandment 6).
+        // Preserve external memory card flash buffers and physical device attachment
+        // across reset (Commandment 6), while resetting protocol state to power-on.
         let memcard_data = std::mem::take(&mut self.sio2.memcard_data);
-        let pads = std::mem::take(&mut self.sio2.pads);
-        let memcards = std::mem::take(&mut self.sio2.memcards);
-        self.sio2 = ps2_sio2::Sio2 { memcard_data, pads, memcards, ..ps2_sio2::Sio2::default() };
+        let memcard_write_gen = self.sio2.memcard_write_gen;
+        let mut pads = std::mem::take(&mut self.sio2.pads);
+        for pad in &mut pads {
+            pad.reset_power_on();
+        }
+        let mut memcards = std::mem::take(&mut self.sio2.memcards);
+        for mc in &mut memcards {
+            mc.reset_power_on();
+        }
+        self.sio2 = ps2_sio2::Sio2 {
+            memcard_data,
+            memcard_write_gen,
+            pads,
+            memcards,
+            ..ps2_sio2::Sio2::default()
+        };
 
         self.frame_clock = FrameClock::new(self.video_standard());
         self.refresh_deadline();
+    }
+
+    /// Stops internal host worker threads and releases any attached hardware GS
+    /// backend (used on power-off so a replacement console never overlaps the
+    /// previous Vulkan device or worker threads).
+    pub fn release_host_resources(&mut self) {
+        self.gfx_home();
+        self.gfx.shutdown();
+        let _ = self.gs.take_backend();
     }
 
     /// Sideloads an ELF32 little-endian MIPS executable straight into EE main
@@ -4136,6 +4160,7 @@ impl Machine {
 
     /// Saves all 13 sections in [`SECTIONS`] order into `io`.
     pub fn save_all(&mut self, io: &mut StateIo) {
+        self.gfx_home();
         if !io.loading() {
             self.frame_clock.catch_up(self.now);
             let _ = self.frame_clock.take_ee_lines();
@@ -4178,6 +4203,7 @@ impl Machine {
     /// # Errors
     /// Returns a description of why the savestate could not be loaded.
     pub fn load_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.gfx_home();
         let tags = forge_state::check(bytes)?;
         if tags.as_slice() != SECTIONS.as_slice() {
             return Err("the savestate sections do not match this core".into());
@@ -9800,5 +9826,61 @@ mod tests {
         assert_eq!(&m.vus.vu0.data[0..16], &qw0.to_le_bytes());
         assert_eq!(&m.vus.vu0.data[16..32], &qw1.to_le_bytes());
         assert_eq!(&m.vus.vu0.data[32..48], &qw2.to_le_bytes());
+    }
+
+    #[test]
+    fn machine_reset_clears_vif_timestamps_and_sio2_protocol_state() {
+        let mut m = Machine::new(PowerOn::default(), false);
+        m.sio2.pads[0] = ps2_sio2::pad::Pad::dualshock2();
+        m.sio2.pads[0].mode = ps2_sio2::pad::PadMode::DualShock2;
+        m.sio2.pads[0].config_mode = true;
+        m.sio2.pads[0].motors = [0xFF, 0x80];
+        m.sio2.memcards[0] = ps2_sio2::memcard::MemcardState::standard_8mb();
+        m.sio2.memcards[0].terminator = 0xAA;
+        m.sio2.memcards[0].active_page = 42;
+        m.sio2.memcards[0].byte_offset = 128;
+        m.sio2.memcard_data[0] = vec![0xFF; ps2_sio2::memcard::CARD_BYTE_SIZE];
+        m.sio2.memcard_data[0][0] = 0x5A;
+        m.sio2.memcard_write_gen[0] = 7;
+
+        // Advance machine and VIF timestamps far past zero, as happens during gameplay.
+        m.catch_up_all(10_000_000);
+        assert_eq!(m.vifs.vif0.at, 10_000_000);
+        assert_eq!(m.vifs.vif1.at, 10_000_000);
+
+        m.reset(PowerOn::default());
+
+        assert_eq!(m.now, 0);
+        assert_eq!(m.vifs.vif0.at, 0, "VIF0 timestamp must reset to 0");
+        assert_eq!(m.vifs.vif1.at, 0, "VIF1 timestamp must reset to 0");
+        assert!(m.sio2.pads[0].connected);
+        assert_eq!(m.sio2.pads[0].mode, ps2_sio2::pad::PadMode::Digital);
+        assert!(!m.sio2.pads[0].config_mode);
+        assert_eq!(m.sio2.pads[0].motors, [0, 0]);
+        assert!(m.sio2.memcards[0].connected);
+        assert_eq!(m.sio2.memcards[0].terminator, ps2_sio2::memcard::DEFAULT_TERMINATOR);
+        assert_eq!(m.sio2.memcards[0].active_page, 0);
+        assert_eq!(m.sio2.memcards[0].byte_offset, 0);
+        assert_eq!(m.sio2.memcard_data[0][0], 0x5A, "memory card flash must survive reset");
+        assert_eq!(m.sio2.memcard_write_gen[0], 7);
+
+        // Verify VIF1 executes a DMA packet immediately after reset (not frozen until old `at`).
+        m.bus.write32(0x1000_E000, ps2_bus::dmac::D_CTRL_DMAE, 0);
+        // NOP, NOP, STCYCL(1,1), UNPACK V4-32 count=1 @ VU1 addr=0, followed by 1 quadword.
+        let pkt0: u128 =
+            (u128::from(0x0100_0101u32) << 64) | (u128::from((0x6Cu32 << 24) | (1u32 << 16)) << 96);
+        let payload: u128 = 0xDEAD_BEEF_CAFE_BABE_1122_3344_5566_7788u128;
+        m.bus.ram[0x2000..0x2010].copy_from_slice(&pkt0.to_le_bytes());
+        m.bus.ram[0x2010..0x2020].copy_from_slice(&payload.to_le_bytes());
+        let vif1 = EeChannel::Vif1.base();
+        m.bus.write32(vif1 + ps2_bus::dmac::MADR_OFFSET, 0x2000, 0);
+        m.bus.write32(vif1 + ps2_bus::dmac::QWC_OFFSET, 2, 0);
+        m.bus.write32(vif1 + ps2_bus::dmac::CHCR_OFFSET, ps2_bus::dmac::CHCR_STR | 1, 0);
+
+        m.refresh_deadline();
+        m.catch_up_all(256);
+
+        assert!(!m.bus.channels[EeChannel::Vif1 as usize].active());
+        assert_eq!(&m.vus.vu1.data[0..16], &payload.to_le_bytes());
     }
 }

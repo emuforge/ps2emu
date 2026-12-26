@@ -717,7 +717,7 @@ impl Ps2Console {
                 continue;
             }
             let bytes = match start.card(port)? {
-                Some(existing) => {
+                Some(mut existing) => {
                     if existing.len() != CARD_BYTE_SIZE {
                         return Err(start.wrong_card(
                             port,
@@ -726,6 +726,12 @@ impl Ps2Console {
                                 existing.len()
                             ),
                         ));
+                    }
+                    if Superblock::migrate_legacy_card(&mut existing) {
+                        log::info!(
+                            "migrated legacy port {} PS2 memory card to standard 0x2B ECC format",
+                            port + 1
+                        );
                     }
                     existing
                 }
@@ -940,11 +946,38 @@ impl Ps2Console {
         }
         self.sync_cards_from_machine();
     }
+
+    /// Stops emulation, syncs memory cards, and frees GPU/DMA-BUF/worker-thread
+    /// resources immediately (idempotent). Called from `Console::turn_off` and
+    /// `Drop` so a replacement console during power cycle never overlaps the
+    /// prior Vulkan device, DMA-BUF ring, or `ps2-vu1-gif` thread.
+    fn shutdown_resources(&mut self) {
+        self.stop_worker();
+        #[cfg(unix)]
+        {
+            self.dmabuf_in_flight.clear();
+            self.held_shared_id = None;
+        }
+        {
+            let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            frame.ready = false;
+            #[cfg(unix)]
+            {
+                frame.new_buffers.clear();
+                frame.pending_shared.clear();
+                frame.released_ids.clear();
+                frame.pending_dmabuf.clear();
+                frame.dmabuf_released_ids.clear();
+            }
+        }
+        let mut machine = self.shared.machine.lock().unwrap_or_else(PoisonError::into_inner);
+        machine.release_host_resources();
+    }
 }
 
 impl Drop for Ps2Console {
     fn drop(&mut self) {
-        self.stop_worker();
+        self.shutdown_resources();
     }
 }
 
@@ -1107,6 +1140,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
         // before running the frame so newly attached devices immediately wake pacing.
         if shared.sound_feed_dirty.swap(false, Ordering::AcqRel) {
             cached_feed = shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            clock = FrameClock::new(frame_began);
             if let Some(ref feed) = cached_feed {
                 let shared_cb = Arc::clone(&shared);
                 let drained_at = move || {
@@ -1501,21 +1535,38 @@ impl Console for Ps2Console {
     }
 
     fn turn_off(&mut self) {
-        self.stop_worker();
+        self.shutdown_resources();
     }
 
     fn reset(&mut self) -> bool {
         let boot_elf = self.boot_elf.clone();
         let is_disc = self.identity.kind != MediaKind::StandaloneElf;
+        {
+            let mut live = self.shared.live.lock().unwrap_or_else(PoisonError::into_inner);
+            live.motors = [[0.0, 0.0]; 2];
+        }
         let res = with_machine(&self.shared, |machine| {
             let boot = boot_machine(machine, boot_elf.as_deref(), is_disc);
             if boot.is_ok() {
                 let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                let (w, h, len) = readout_display_immediate(machine, &mut frame.rgba);
-                if len > 0 {
-                    frame.width = w;
-                    frame.height = h;
-                    frame.ready = true;
+                frame.ready = false;
+                #[cfg(unix)]
+                {
+                    let stale: Vec<u32> =
+                        frame.pending_dmabuf.drain(..).map(|pic| pic.id).collect();
+                    frame.dmabuf_released_ids.extend(stale);
+                }
+                #[cfg(unix)]
+                let dmabuf_active = self.shared.dmabuf_enabled.load(Ordering::Acquire);
+                #[cfg(not(unix))]
+                let dmabuf_active = false;
+                if !dmabuf_active {
+                    let (w, h, len) = readout_display_immediate(machine, &mut frame.rgba);
+                    if len > 0 {
+                        frame.width = w;
+                        frame.height = h;
+                        frame.ready = true;
+                    }
                 }
             }
             boot
@@ -1723,7 +1774,13 @@ impl Console for Ps2Console {
             }
         }
 
-        if let Some((w, h)) = shown_cpu {
+        #[cfg(unix)]
+        let skip_cpu = self.shared.dmabuf_enabled.load(Ordering::Acquire);
+        #[cfg(not(unix))]
+        let skip_cpu = false;
+        if let Some((w, h)) = shown_cpu
+            && !skip_cpu
+        {
             let needed = w as usize * h as usize * 4;
             if self.present_rgba.len() >= needed {
                 let dst = screen.pixels(w, h);
@@ -1798,11 +1855,23 @@ impl Console for Ps2Console {
         let result = with_machine(&self.shared, |machine| {
             machine.load_all(state)?;
             let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-            let (w, h, len) = readout_display_immediate(machine, &mut frame.rgba);
-            if len > 0 {
-                frame.width = w;
-                frame.height = h;
-                frame.ready = true;
+            frame.ready = false;
+            #[cfg(unix)]
+            {
+                let stale: Vec<u32> = frame.pending_dmabuf.drain(..).map(|pic| pic.id).collect();
+                frame.dmabuf_released_ids.extend(stale);
+            }
+            #[cfg(unix)]
+            let dmabuf_active = self.shared.dmabuf_enabled.load(Ordering::Acquire);
+            #[cfg(not(unix))]
+            let dmabuf_active = false;
+            if !dmabuf_active {
+                let (w, h, len) = readout_display_immediate(machine, &mut frame.rgba);
+                if len > 0 {
+                    frame.width = w;
+                    frame.height = h;
+                    frame.ready = true;
+                }
             }
             Ok::<(), String>(())
         });
@@ -2551,6 +2620,146 @@ mod tests {
             host.pixel_calls > pixels_after_reset,
             "worker must continue presenting via Screen::pixels after sharing fallback"
         );
+
+        session.console().turn_off();
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_core_dmabuf_ring_survives_soft_reset_and_power_cycle_without_cpu_pixels_or_id_collision()
+     {
+        use forge_app::screen::ScreenHost;
+        use forge_app::standalone::SoundSink;
+
+        let Ok(vk_probe) = VulkanGsBackend::new(GsRenderConfig::default()) else {
+            return;
+        };
+        if !vk_probe.supports_dmabuf() {
+            return;
+        }
+        drop(vk_probe);
+
+        struct DmabufMockHost {
+            dmabuf_pushes: Vec<(u64, (u32, u32))>,
+            dmabuf_waits: Vec<u64>,
+            pixel_calls: usize,
+            pixels: Vec<u8>,
+        }
+        impl ScreenHost for DmabufMockHost {
+            fn map_pixels(&mut self, width: u32, height: u32) -> &mut [u8] {
+                self.pixel_calls += 1;
+                self.pixels.resize(width as usize * height as usize * 4, 0);
+                &mut self.pixels
+            }
+            fn accepts_dmabuf(&self) -> bool {
+                true
+            }
+            fn accepts_dmabuf_ring(&self) -> bool {
+                true
+            }
+            fn dmabuf_push(&mut self, id: u64, picture: DmabufPicture) -> Result<(), String> {
+                self.dmabuf_pushes.push((id, picture.size));
+                Ok(())
+            }
+            fn dmabuf_wait(&mut self, id: u64) {
+                self.dmabuf_waits.push(id);
+            }
+        }
+        struct CountingSink {
+            frames: AtomicUsize,
+        }
+        impl SoundSink for CountingSink {
+            fn push(&self, samples: &[i16]) {
+                self.frames.fetch_add(samples.len() / 2, Ordering::Relaxed);
+            }
+            fn queued(&self) -> usize {
+                0
+            }
+            fn period(&self) -> usize {
+                512
+            }
+            fn capacity(&self) -> usize {
+                16_384
+            }
+            fn on_drained(&self, _drained: Arc<dyn Fn() + Send + Sync>) {}
+        }
+
+        let dir = temp_dir("dmabuf-reset-cycle");
+        let data_dir = dir.join("data");
+        let elf_path = dir.join("loop.elf");
+        std::fs::write(&elf_path, build_nop_loop_elf()).expect("write test elf");
+
+        let sink = Arc::new(CountingSink { frames: AtomicUsize::new(0) });
+        let mut session =
+            Session::open(CORE, &elf_path, &data_dir, false, &[], Waker::none()).expect("open");
+        session.console().sound_feed(SoundFeed::from_sink(Arc::clone(&sink) as Arc<dyn SoundSink>));
+        let mut host = DmabufMockHost {
+            dmabuf_pushes: Vec::new(),
+            dmabuf_waits: Vec::new(),
+            pixel_calls: 0,
+            pixels: Vec::new(),
+        };
+        let (mut mem, mut scratch) = (Vec::new(), Vec::new());
+
+        let t0 = Instant::now();
+        while host.dmabuf_pushes.len() < 10 && t0.elapsed() < Duration::from_secs(10) {
+            let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
+            session.console().present(&mut screen).expect("initial dmabuf present");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(host.dmabuf_pushes.len() >= 10, "initial boot must deliver DMA-BUF frames");
+        assert_eq!(host.pixel_calls, 0, "DMA-BUF host must never receive CPU screen.pixels()");
+        assert!(sink.frames.load(Ordering::Relaxed) > 1000, "initial boot must push audio");
+        let mut prev_max_id = host.dmabuf_pushes.iter().map(|&(id, _)| id).max().unwrap_or(0);
+
+        // Soft reset while DMA-BUF ring is active.
+        assert!(session.console().reset());
+        host.dmabuf_pushes.clear();
+        sink.frames.store(0, Ordering::Relaxed);
+        let t1 = Instant::now();
+        while host.dmabuf_pushes.len() < 10 && t1.elapsed() < Duration::from_secs(10) {
+            let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
+            session.console().present(&mut screen).expect("post-soft-reset present");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(host.dmabuf_pushes.len() >= 10, "soft reset must resume DMA-BUF frames");
+        assert_eq!(host.pixel_calls, 0, "soft reset must not invoke screen.pixels() on DMA-BUF");
+        assert!(sink.frames.load(Ordering::Relaxed) > 1000, "soft reset must keep pushing audio");
+        prev_max_id =
+            prev_max_id.max(host.dmabuf_pushes.iter().map(|&(id, _)| id).max().unwrap_or(0));
+
+        // Power cycle twice in the same process: slot IDs must stay unique and audio/video flow.
+        for cycle in 1..=2 {
+            session.power_cycle().expect("power cycle");
+            sink.frames.store(0, Ordering::Relaxed);
+            session
+                .console()
+                .sound_feed(SoundFeed::from_sink(Arc::clone(&sink) as Arc<dyn SoundSink>));
+            host.dmabuf_pushes.clear();
+            let tc = Instant::now();
+            while host.dmabuf_pushes.len() < 10 && tc.elapsed() < Duration::from_secs(10) {
+                let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
+                session.console().present(&mut screen).expect("post-power-cycle present");
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(host.dmabuf_pushes.len() >= 10, "power cycle {cycle} must deliver DMA-BUF");
+            assert_eq!(
+                host.pixel_calls, 0,
+                "power cycle {cycle} must not invoke screen.pixels() on DMA-BUF"
+            );
+            let min_id = host.dmabuf_pushes.iter().map(|&(id, _)| id).min().unwrap();
+            assert!(
+                min_id > prev_max_id,
+                "power cycle {cycle} slot ID {min_id} collided with previous max {prev_max_id}"
+            );
+            assert!(
+                sink.frames.load(Ordering::Relaxed) > 1000,
+                "power cycle {cycle} must push audio"
+            );
+            prev_max_id = host.dmabuf_pushes.iter().map(|&(id, _)| id).max().unwrap();
+        }
 
         session.console().turn_off();
         drop(session);
