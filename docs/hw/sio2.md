@@ -37,8 +37,9 @@ The serial interface to the controllers, memory cards and the multitap, on the I
   `28h` Get Terminator (5 B, `[FF, FF, 2B, term, 55]`), `42h` Write Data and `43h` Read Data (`size + 6` B,
   supporting both 128-byte single-page and 250-byte `FAh` multi-page chunks with XOR checksum; note ps2tek's table
   body has a typo `Command: 42` under `43h`), `BFh`/`F0h`/`F3h`/`F7h` detection/auth responses (5 B, `2B, term` at
-  bytes 3..5), plus superblock formatting/parsing (`card_flags = 2Bh` with `CF_USE_ECC` set and 12-byte inverted
-  Hamming ECC + 4×`FFh` spare bytes per formatted page). Unknown or non-PS2 commands (such as PS1 card probe `81h 52h 00h`)
+  bytes 3..5), plus superblock formatting/parsing (`card_type` at `0x150` and `card_flags = 2Bh` at `0x151` with
+  `CF_USE_ECC` set, 12-byte inverted Hamming ECC + 4×`FFh` spare bytes per formatted page, and automatic migration
+  of legacy card images on load). Unknown or non-PS2 commands (such as PS1 card probe `81h 52h 00h`)
   leave the bus high (`FFh`) and return no ACK (`RECV1 = 1D100h`). Backing flash bytes are excluded from savestates
   so loading a savestate never loses saves.
 - **Multitap (`multitap.rs`, peripheral `21h`):** slot-selection state scaffold; command bytes await a documented

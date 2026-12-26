@@ -689,7 +689,8 @@ Added an opt-in `Machine::set_fast_math(bool)` performance mode (enabled by defa
     `mac_flags`/`status_flags` computation and memory writes on intermediate COP2 FMAC ops
     overwritten before any `CFC2(16/17)`, `CTC2(16)`, `VCALLMS`, or block exit.
   - Added realistic R5900 EE per-instruction cycle costs (`insn_cycles`: 1 cycle ALU/NOP, 2 cycles
-    memory/branch/COP1/COP2/MMI, 3 cycles `MULT`, 12 cycles `DIV`) and removed arbitrary 2048-cycle
+    memory/branch/COP1/COP2/MMI, 3 cycles `MULT`, 12 cycles `DIV`; subsequently reverted in `ac68e92`
+    to preserve retail IOP `PADMAN` command timing alignment) and removed arbitrary 2048-cycle
     VIF1/VU1 interleaving (`Pipe::vu_slice`) so VU1 microprograms run to completion without
     artificial slice splits.
 
@@ -757,6 +758,49 @@ savestates, comparing `5dcfadb` baseline vs after):
 - **What these numbers do not show:** Per-frame pipelined CPU readback (`--diag-last 1`) on one
   Intel N97 UMA system does not measure discrete GPUs, `AArch64` hosts, or live DMA-BUF encoder
   pacing.
+
+### Streaming texture-cache admission filter, exact depth/line tracking, adaptive 2-deep DMA-BUF pipelining, and audio recovery (`ac68e92`, `b4910b0`)
+
+- **Vulkan depth invalidation and exact line accounting (`ps2-gs-vk`):**
+  - Added dirty depth-target (`zb_meta`) synchronization (`SyncDepthToVram`) when a textured draw
+    samples VRAM overlapping a dirty depth buffer, paired with CPU `on_vram_write` invalidation of
+    overlapping `zb_meta` entries so freshly uploaded CPU textures are never clobbered.
+  - Switched `note_drawn_lines()` to treat sprite/triangle bottom coordinates as exclusive (adding
+    `+16` for points/lines), eliminating off-by-one phantom page overlap on 448-line `Z16S`
+    targets (cutting redundant `SyncVramToDepth` stalls from `102 -> 1` and phantom `SyncRtToVram`
+    syncs from `94 -> 0` on 180-frame driving captures).
+- **Per-page streaming VRAM cooldown filter for `TextureCache` (`ps2-gs-vk`):**
+  - Tracked per-page VRAM write frequency (`page_last_write_frame` / `page_hot_until_frame`) so
+    streaming texture pages rewritten within an 8-frame window bypass `TextureCache` for a
+    30-frame cooldown and sample directly from GPU VRAM, while static resident textures stay
+    hardware-cached.
+  - Cut texture-cache misses by `99.5%–99.8%` (`21,301 -> 116` on Grand Theft Auto III,
+    `15,362 -> 32` on Soulcalibur II, `6,541 -> 13` on Resident Evil 4), cut `vkCreateImage`
+    allocations by up to `99.7%` (`9,474 -> 32` on Soulcalibur II), and eliminated `72%` of
+    texture-split draw calls on Grand Theft Auto III (`53,633 -> 15,004`) while preserving 100%
+    resident cache hits (`38,439` hits, `0` invalidations) on Tony Hawk's Pro Skater 3.
+- **Adaptive 2-deep 5-slot DMA-BUF pipelining and `FrameClock` audio recovery (`ps2-gs-vk`,
+  `apps/ps2emu`):**
+  - Expanded `DmabufRing` to 5 slots and enabled adaptive 1-to-2 frame pipelining
+    (`set_dmabuf_pipeline_depth(2)`) in `Ps2Console` so light CPU frames on uneven 30 Hz titles
+    overlap the prior heavy GPU frame instead of stalling for ~11 ms.
+  - Updated `FrameClock` and `worker_loop` to skip `show_after` presentation delays whenever the
+    audio buffer is below target, reset `show_after` on fill-mode entry, and tighten fill recovery
+    threshold from `-1.25` to `-0.75` frames.
+
+Measured on `2026-12-25` on Linux `x86_64` (Intel N97, 4c/4t Gracemont, Intel UHD ADL-N,
+live `Ps2Console` with DMA-BUF ring and real-time 48 kHz audio drain over 4 s per run, testing
+both 512-frame and 960-frame audio periods):
+
+| Scene (Intel N97, live `Ps2Console` DMA-BUF) | Before (`p=512` / `p=960`) | After (`p=512` / `p=960`) |
+|---|---|---|
+| Grand Theft Auto III (driving) | `51.2 / 50.5 fps`, `52 / 56` underruns (`max push_gap 61.0 ms`) | **`59.0 / 59.5 fps`, `0 / 0` underruns (`min_q 1370 / 1821`)** |
+| Soulcalibur II (fight) | `59.0 / 59.0 fps`, `2 / 0` underruns (`min_q 412 / 1702`) | **`59.0 / 59.2 fps`, `0 / 0` underruns (`min_q 1010 / 1899`)** |
+| Tony Hawk's Pro Skater 3 (Foundry) | `59.5 / 59.2 fps`, `0 / 0` underruns | **`59.2 / 59.2 fps`, `0 / 0` underruns (`min_q 1131 / 2195`)** |
+
+- **What these numbers do not show:** Live `Ps2Console` DMA-BUF runs with a mock host on one Intel
+  N97 system do not measure external VA-API encoder contention, discrete GPUs, or higher internal
+  resolutions.
 
 ## Next performance milestones
 

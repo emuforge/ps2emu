@@ -26,7 +26,7 @@ the standalone app and headless tools.
 | `crates/ps2-vif` | VIF0 and VIF1 |
 | `crates/ps2-gif` | The GIF: PATH1, PATH2 and PATH3, and which runs |
 | `crates/ps2-gs` | The Graphics Synthesizer 1x software renderer, VRAM, and display controller |
-| `crates/ps2-gs-vk` | Vulkan 1.1 hardware GS renderer (`1x` to `8x`, dedicated MTGS worker thread, 3-tier dynamic state, persistent `VkPipelineCache`, MoltenVK portability on macOS/iOS, and zero-copy Unix `Screen::share`) |
+| `crates/ps2-gs-vk` | Vulkan 1.1 hardware GS renderer (`1x` to `8x`, dedicated MTGS worker thread, 3-tier dynamic state with 9 specialized shader variants, pooled `VkImage` texture cache with streaming-page filter, persistent `VkPipelineCache`, MoltenVK portability on macOS/iOS, zero-copy Unix `Screen::share`, and 5-slot adaptive Linux DMA-BUF streaming ring) |
 | `crates/ps2-ipu` | The image processing unit (including MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding) |
 | `crates/ps2-iop` | The I/O processor's `forge-r3000` MIPS I core, 2 MB RAM, 13-channel DMA, 26-line interrupt controller and six timers |
 | `crates/ps2-iop-jit` | Native `x86_64` and `AArch64` dynamic recompiler for the R3000A I/O processor on `forge-jit-memory` (Linux, macOS, Windows, Android, iOS), with interpreter fallback on other targets |

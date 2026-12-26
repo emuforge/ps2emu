@@ -5,6 +5,66 @@ Release notes for versioned releases of ps2emu, newest first. Update this page o
 Per-game test outcomes live in the
 [compatibility database](https://emuforge.org/emulators/ps2emu/compatibility/), never here.
 
+## 0.2.0 - Performance, Vulkan texture cache, BIOS/memory cards, and streaming stability
+
+Milestone release focused on unified-memory GPU/CPU throughput, Vulkan rendering accuracy,
+built-in BIOS controller/SIF RPC and memory card correctness, and smooth real-time streaming
+audio and reset reliability.
+
+### Highlights
+
+- **Vulkan 1.1 hardware GS (`ps2-gs-vk`):**
+  - Added 9 specialized fragment-shader variants (keeping Early-Z enabled on opaque draws) and a
+    pooled hardware `VkImage` texture cache (`tex_decode.comp`) with a per-page VRAM streaming
+    cooldown filter so resident textures stay hardware-cached while frequently overwritten
+    streaming texture regions sample directly from VRAM without decode, allocation, or draw-run
+    splitting churn.
+  - Eliminated the 4 MiB CPU VRAM shadow buffer and redundant copies with exact 256-byte block
+    dirty tracking, UMA cached `HostUpload` memory preference, and x86_64 non-temporal streaming
+    staging (`MOVNTDQ` + `SFENCE`), plus coalesced non-overlapping `DrawRuns`.
+  - Added dirty depth-target (`zb_meta`) VRAM synchronization when sampled as a texture, CPU
+    VRAM write invalidation of overlapping depth targets, and exact exclusive bottom-edge line
+    tracking in `note_drawn_lines` (preventing stale depth overwrites and redundant full-screen
+    depth/RT sync stalls).
+  - Expanded the Linux DMA-BUF zero-copy streaming ring to 5 slots with adaptive 1-to-2 frame
+    pipelining (`set_dmabuf_pipeline_depth`) and process-wide monotonic slot IDs, eliminating
+    CPU/GPU bubbles on uneven 30 Hz frames and slot-ID collisions across power cycles.
+- **EE/VU dynamic recompilers and zero-copy DMA/GIF/VIF pipeline (`ps2-ee-jit`, `ps2-vu-jit`,
+  `ps2-bus`, `ps2-vif`, `ps2-gif`, `ps2-core`):**
+  - Fixed `FAST_UCAB_RAM` detection for `0x3010_0000..0x3200_0000` (guarding the unmapped first
+    1 MiB window) and active-window fastmem page protection.
+  - Added `x86_64` VU write-back VF/VI register allocation, zero-marshalling VU0 fast entry,
+    precomputed `entry_reads` hazard masks, branchless SSE2 `CLIP`, inline `FSAND`/`FSOR`/`FSEQ`,
+    out-of-line EE `COP2` fallback stubs, and self-loop GPR register allocation across inline
+    `COP1`/`COP2`/`LQC2`/`SQC2` loops.
+  - Added opt-in `Machine::set_fast_math(bool)` (active in live JIT play; exact by default in
+    `Machine`/`EeJit`/`VuJit`) enabling AVX2/FMA3 VU arithmetic with `exp == 0xFF` guards, wide
+    VF XMM allocation, inline VU1 `XGKICK` streaming, direct SSE2 EE `COP1`/`COP2` ops, backward
+    intra-block `COP2` dead-flag elision, and non-interleaved VU1 execution.
+  - Eliminated intermediate DMA/GIF/VIF copies with direct `IMAGE` VRAM writes, hot LIFO staging
+    buffer recycling, and direct-slice `VIF1` `DIRECT`/`DIRECTHL` streaming to `GIF` PATH2.
+- **Built-in BIOS and memory cards (`ps2-bios`, `ps2-sio2`, `ps2-core`):**
+  - Fixed `rom0:PADMAN` multi-port VBlank DMA, pad metadata, and mode RPC replies, and fixed IOP
+    `SIF1` channel 10 IRQ-context dispatch, timer ticking during IRQs, and `LOADCORE`/`SIFCMD`
+    races.
+  - Implemented IOP-to-EE SIF RPC (`SIFCMD` / `sceSifCallRpc` from IOP) so IOP services can
+    invoke EE RPC servers cleanly.
+  - Fixed PS2 8 MB memory card superblock `card_type`/`card_flags` offsets to Sony standard
+    `0x150`/`0x151` with valid Hamming ECC (`card_flags = 0x2B`) in both `ps2-sio2` and
+    `rom0:MCMAN`, and added automatic in-place migration of legacy memory card images on load.
+- **Live core audio pacing, soft reset, and power cycle (`apps/ps2emu`, `ps2-core`):**
+  - Updated `FrameClock` and `worker_loop` to skip `show_after` presentation delays whenever the
+    audio buffer is below target, reset `show_after` on fill-mode entry, and tighten fill
+    recovery, eliminating consistent timed audio underruns under load.
+  - Hardened `Machine::reset`, `Ps2Console::reset`, `load_state`, and `turn_off` / `Drop`
+    (`shutdown_resources`): brings the graphics thread home, resets `VIF0`/`VIF1` timestamps and
+    `SIO2` protocol state while preserving memory card flash, clears stale wait-loop/IOP caches,
+    avoids mixing CPU pixels into DMA-BUF streams, and tears down Vulkan/DMA-BUF/worker resources
+    cleanly before replacement consoles start.
+
+See [Performance](performance.md) for measured hardware benchmarks and [Status](status.md) for
+subsystem details.
+
 ## 0.1.0 - Alpha baseline
 
 First standardized 0.1.0 alpha baseline release of ps2emu, a from-scratch PlayStation 2 emulator
