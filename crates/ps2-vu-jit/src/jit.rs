@@ -1478,6 +1478,8 @@ impl VuJit {
         self.ctx.exit_trampoline = exit_trampoline;
         self.ctx.dispatch_ptr = core::ptr::null();
         self.ctx.short_dispatch_ptr = core::ptr::null();
+        self.ctx.mac_p_at = [u64::MAX; 4];
+        self.ctx.clip_p_at = [u64::MAX; 4];
         self.programs.clear();
         self.active_prog = 0;
         self.active_reads_mac = self.unit == Unit::Vu0;
@@ -1638,12 +1640,16 @@ impl VuJit {
         self.catch_up_inner::<false, _>(vu, to, None::<fn(&[u8]) -> usize>, StopMode::None);
     }
 
-    /// Returns whether the currently cached VU0 microprogram has any upper `M` bit
-    /// (conservatively `true` if VU0 code has not been cached for `vu.code_gen`).
+    /// Returns whether the VU0 microprogram has any upper `M` bit, populating
+    /// program metadata on demand so cold caches match warm caches after reload.
     #[inline]
-    pub fn vu0_has_m_bit(&self, vu: &Vu) -> bool {
-        if self.cached_code_gen != vu.code_gen.0 {
+    pub fn vu0_has_m_bit(&mut self, vu: &Vu) -> bool {
+        if vu.code.len() != self.unit.mem_len() {
             return true;
+        }
+        if self.cached_code_gen != vu.code_gen.0 || self.programs.is_empty() {
+            self.select_or_create_program(&vu.code);
+            self.cached_code_gen = vu.code_gen.0;
         }
         self.programs.get(self.active_prog).is_none_or(|p| p.code_has_m_bit)
     }
@@ -1702,12 +1708,25 @@ impl VuJit {
         min_commit_at: Cycle,
         limit: Cycle,
     ) -> Option<Cycle> {
-        if self.cached_code_gen != vu.code_gen.0 || vu.e_delay || vu.branch_pending || vu.fdiv.busy
+        if !vu.running
+            || vu.interlock_released
+            || vu.e_delay
+            || vu.branch_pending
+            || vu.fdiv.busy
+            || vu.code.len() != self.unit.mem_len()
+            || vu.data.len() != self.unit.mem_len()
         {
             return None;
         }
+        if self.cached_code_gen != vu.code_gen.0 || self.programs.is_empty() {
+            self.select_or_create_program(&vu.code);
+            self.cached_code_gen = vu.code_gen.0;
+        }
         let tpc = vu.tpc & self.code_mask;
         let slot = usize::from(tpc >> 3);
+        if self.programs[self.active_prog].dispatch[slot] == self.exit_uncompiled_trampoline {
+            let _ = self.compile_block(&vu.code, tpc);
+        }
         let prog = self.programs.get(self.active_prog)?;
         let block = *prog.release_at_end.get(slot)?;
         if block.cycles == 0 {
@@ -1716,9 +1735,7 @@ impl VuJit {
         let start_at = vu.at;
         let end = start_at + u64::from(block.cycles);
         let release_at = end - u64::from(block.early);
-        if !vu.running
-            || vu.interlock_released
-            || end > limit
+        if end > limit
             || release_at >= limit
             || (block.early != 0 && (block.delay_uses >> (vf & 0x1F)) & 1 != 0)
         {
@@ -1738,8 +1755,7 @@ impl VuJit {
                 | vu.fmac.flags[1].update_clip
                 | vu.fmac.flags[2].update_clip
                 | vu.fmac.flags[3].update_clip);
-        if !any_clip && vu.code.len() == self.unit.mem_len() && vu.data.len() == self.unit.mem_len()
-        {
+        if !any_clip {
             let ptr = prog.dispatch[slot];
             if ptr != self.exit_uncompiled_trampoline && ptr != self.exit_interp_trampoline {
                 if any_flags {
@@ -9847,6 +9863,33 @@ mod tests {
         assert_eq!(vu_jit.vf, vu_ref.vf);
         assert_eq!(vu_jit.mac_flags, vu_ref.mac_flags);
         assert_eq!(vu_jit.status_flags, vu_ref.status_flags);
+
+        // After `invalidate_all()` (savestate reload), both `vu0_has_m_bit` and
+        // `run_to_end_with_release_at` must match the warm cache identically.
+        let mut vu_warm = vu_jit.clone();
+        vu_warm.start_micro(0);
+        let mut vu_cold = vu_warm.clone();
+        let mut jit_cold = VuJit::new(Unit::Vu0).expect("VuJit initializes");
+        jit_cold.invalidate_all();
+
+        assert_eq!(
+            jit_cold.vu0_has_m_bit(&vu_cold),
+            jit.vu0_has_m_bit(&vu_warm),
+            "cold-cache vu0_has_m_bit must match warm cache"
+        );
+        // Re-invalidate to also test cold `run_to_end_with_release_at` before any prior query.
+        jit_cold.invalidate_all();
+        let min_commit2 = vu_warm.at + 10;
+        let limit2 = vu_warm.at + 50;
+        let rel_warm = jit.run_to_end_with_release_at(&mut vu_warm, 4, min_commit2, limit2);
+        let rel_cold = jit_cold.run_to_end_with_release_at(&mut vu_cold, 4, min_commit2, limit2);
+        assert_eq!(rel_cold, rel_warm, "cold-cache release_at must match warm cache");
+        assert!(rel_cold.is_some());
+        assert_eq!(vu_cold.at, vu_warm.at);
+        assert_eq!(vu_cold.running, vu_warm.running);
+        assert_eq!(vu_cold.vf, vu_warm.vf);
+        assert_eq!(vu_cold.mac_flags, vu_warm.mac_flags);
+        assert_eq!(vu_cold.status_flags, vu_warm.status_flags);
     }
 
     #[test]
@@ -10217,8 +10260,7 @@ mod tests {
         let u_addw = |dest: FieldMask, fd: u8, fs: u8, ft: u8| s1_u(dest, ft, fs, fd, 0x03);
         let u_subw = |dest: FieldMask, fd: u8, fs: u8, ft: u8| s1_u(dest, ft, fs, fd, 0x07);
         let u_mulq = |dest: FieldMask, fd: u8, fs: u8| s1_u(dest, 0, fs, fd, 0x1C);
-        let enc_imm12 =
-            |imm12: u16| u32::from(imm12 & 0x07FF) | (u32::from(imm12 & 0x0800) << 10);
+        let enc_imm12 = |imm12: u16| u32::from(imm12 & 0x07FF) | (u32::from(imm12 & 0x0800) << 10);
         let l_fsset = |imm12: u16| (0x15u32 << 25) | enc_imm12(imm12);
         let l_fsand =
             |it: u8, imm12: u16| (0x16u32 << 25) | (u32::from(it) << 16) | enc_imm12(imm12);
@@ -10236,34 +10278,34 @@ mod tests {
 
         // 1. Exact Radiata Stories frustum-cull sequence + cross-block FSSET + non-FMAC FSSET.
         let prog_cull: &[(u32, u32)] = &[
-            (u_add(FieldMask::XYZ, 10, 1, 2), l_nop),             // 0 (T-3): neg
-            (u_add(FieldMask::XYZ, 11, 1, 2), l_nop),             // 1 (T-2): neg
-            (u_add(FieldMask::XYZ, 12, 1, 2), l_nop),             // 2 (T-1): neg
-            (u_mulq(FieldMask(0b1100), 6, 6), l_fsset(0)),        // 3 (T+0): neg MulQ | FSSET 0
-            (u_addw(FieldMask::XYZ, 0, 17, 5), l_nop),            // 4 (T+1): pos (or neg)
-            (u_addw(FieldMask::XYZ, 0, 18, 5), l_nop),            // 5 (T+2): pos
-            (u_subw(FieldMask(0b0110), 0, 18, 5), l_nop),         // 6 (T+3): neg (-1.5)
-            (u_nop, l_nop),                                       // 7 (T+4)
-            (u_subw(FieldMask::Z, 8, 6, 5), l_nop),               // 8 (T+5)
-            (u_addw(FieldMask::Z, 9, 6, 5), l_fsand(2, 0x0080)),  // 9 (T+6): SS of T+1..T+2
-            (u_nop, l_fsand(3, 0x0002)),                          // 10 (T+7): S of T+3
+            (u_add(FieldMask::XYZ, 10, 1, 2), l_nop), // 0 (T-3): neg
+            (u_add(FieldMask::XYZ, 11, 1, 2), l_nop), // 1 (T-2): neg
+            (u_add(FieldMask::XYZ, 12, 1, 2), l_nop), // 2 (T-1): neg
+            (u_mulq(FieldMask(0b1100), 6, 6), l_fsset(0)), // 3 (T+0): neg MulQ | FSSET 0
+            (u_addw(FieldMask::XYZ, 0, 17, 5), l_nop), // 4 (T+1): pos (or neg)
+            (u_addw(FieldMask::XYZ, 0, 18, 5), l_nop), // 5 (T+2): pos
+            (u_subw(FieldMask(0b0110), 0, 18, 5), l_nop), // 6 (T+3): neg (-1.5)
+            (u_nop, l_nop),                           // 7 (T+4)
+            (u_subw(FieldMask::Z, 8, 6, 5), l_nop),   // 8 (T+5)
+            (u_addw(FieldMask::Z, 9, 6, 5), l_fsand(2, 0x0080)), // 9 (T+6): SS of T+1..T+2
+            (u_nop, l_fsand(3, 0x0002)),              // 10 (T+7): S of T+3
             // Cross-block FSSET (Radiata 0x0e08 pattern): FSSET 0 stays in flight across
             // the branch at pc=13 + delay slot at pc=14 and commits inside target block pc=15!
-            (u_add(FieldMask::XYZ, 10, 1, 2), l_nop),             // 11: neg FMAC before FSSET
-            (u_mulq(FieldMask(0b1100), 6, 6), l_fsset(0)),        // 12: neg MulQ | FSSET 0
-            (u_addw(FieldMask::XYZ, 0, 18, 5), l_b(1)),           // 13: pos | jump to 15
-            (u_addw(FieldMask::XYZ, 0, 18, 5), l_nop),            // 14: delay slot (pos)
-            (u_nop, l_nop),                                       // 15: pc=12 FSSET commits here
-            (u_nop, l_nop),                                       // 16: pc=13 Addw commits here
-            (u_nop, l_fsand(4, 0x0080)),                          // 17: must be 0
+            (u_add(FieldMask::XYZ, 10, 1, 2), l_nop), // 11: neg FMAC before FSSET
+            (u_mulq(FieldMask(0b1100), 6, 6), l_fsset(0)), // 12: neg MulQ | FSSET 0
+            (u_addw(FieldMask::XYZ, 0, 18, 5), l_b(1)), // 13: pos | jump to 15
+            (u_addw(FieldMask::XYZ, 0, 18, 5), l_nop), // 14: delay slot (pos)
+            (u_nop, l_nop),                           // 15: pc=12 FSSET commits here
+            (u_nop, l_nop),                           // 16: pc=13 Addw commits here
+            (u_nop, l_fsand(4, 0x0080)),              // 17: must be 0
             // Non-FMAC upper + non-zero sticky mask + later FMAC OR.
-            (u_nop, l_fsset(0x0140)),                             // 18: US | ZS
-            (u_subw(FieldMask(0b0110), 0, 18, 5), l_nop),         // 19: neg -> ORs SS
-            (u_nop, l_nop),                                       // 20
-            (u_nop, l_nop),                                       // 21
-            (u_nop, l_fsand(5, 0x0FFF)),                          // 22: sees 0x0140 | current
-            (u_nop_e, l_nop),                                     // 23
-            (u_nop, l_fsand(6, 0x0FFF)),                          // 24: sees 0x01C0 | S
+            (u_nop, l_fsset(0x0140)),                     // 18: US | ZS
+            (u_subw(FieldMask(0b0110), 0, 18, 5), l_nop), // 19: neg -> ORs SS
+            (u_nop, l_nop),                               // 20
+            (u_nop, l_nop),                               // 21
+            (u_nop, l_fsand(5, 0x0FFF)),                  // 22: sees 0x0140 | current
+            (u_nop_e, l_nop),                             // 23
+            (u_nop, l_fsand(6, 0x0FFF)),                  // 24: sees 0x01C0 | S
         ];
 
         for unit in [Unit::Vu0, Unit::Vu1] {
@@ -10317,21 +10359,21 @@ mod tests {
 
         // 2. FDIV (0/0 -> I|IS) interleaved with FSSET 0 both before and after FDIV completion.
         let prog_fdiv: &[(u32, u32)] = &[
-            (u_nop, l_div(0, 0, 0, 0)),       // 0: 0/0 -> finishes at cycle 7 (I|IS = 0x0410)
-            (u_nop, l_fsset(0)),              // 1: commits at cycle 5 (BEFORE DIV -> IS stays set)
-            (u_nop, l_waitq),                 // 2: stalls until cycle 7
-            (u_nop, l_fsand(1, 0x0FFF)),      // 3 (cyc 8): must see I|IS (0x0410)
-            (u_nop, l_div(0, 0, 0, 0)),       // 4 (cyc 9): 0/0 -> finishes at cyc 16
-            (u_nop, l_nop),                   // 5 (cyc 10)
-            (u_nop, l_nop),                   // 6 (cyc 11)
-            (u_nop, l_nop),                   // 7 (cyc 12)
-            (u_nop, l_fsset(0)),              // 8 (cyc 13): commits at cyc 17 (AFTER DIV!)
-            (u_nop, l_nop),                   // 9 (cyc 14)
-            (u_nop, l_nop),                   // 10 (cyc 15)
-            (u_nop, l_nop),                   // 11 (cyc 16): DIV commits (0x0410)
-            (u_nop, l_nop),                   // 12 (cyc 17): FSSET 0 commits (clears IS -> 0x0010)
-            (u_nop_e, l_fsand(2, 0x0FFF)),    // 13 (cyc 18): must see I=1, IS=0 (0x0010)
-            (u_nop, l_nop),                   // 14
+            (u_nop, l_div(0, 0, 0, 0)), // 0: 0/0 -> finishes at cycle 7 (I|IS = 0x0410)
+            (u_nop, l_fsset(0)),        // 1: commits at cycle 5 (BEFORE DIV -> IS stays set)
+            (u_nop, l_waitq),           // 2: stalls until cycle 7
+            (u_nop, l_fsand(1, 0x0FFF)), // 3 (cyc 8): must see I|IS (0x0410)
+            (u_nop, l_div(0, 0, 0, 0)), // 4 (cyc 9): 0/0 -> finishes at cyc 16
+            (u_nop, l_nop),             // 5 (cyc 10)
+            (u_nop, l_nop),             // 6 (cyc 11)
+            (u_nop, l_nop),             // 7 (cyc 12)
+            (u_nop, l_fsset(0)),        // 8 (cyc 13): commits at cyc 17 (AFTER DIV!)
+            (u_nop, l_nop),             // 9 (cyc 14)
+            (u_nop, l_nop),             // 10 (cyc 15)
+            (u_nop, l_nop),             // 11 (cyc 16): DIV commits (0x0410)
+            (u_nop, l_nop),             // 12 (cyc 17): FSSET 0 commits (clears IS -> 0x0010)
+            (u_nop_e, l_fsand(2, 0x0FFF)), // 13 (cyc 18): must see I=1, IS=0 (0x0010)
+            (u_nop, l_nop),             // 14
         ];
         let make_fdiv_vu = || {
             let mut vu = Vu::new(Unit::Vu0);

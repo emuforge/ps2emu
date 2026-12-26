@@ -688,8 +688,8 @@ impl IopCpuRunner for IopJit {
     fn run_until<B: IopJitBus>(&mut self, cpu: &mut Cpu, bus: &mut B, target_cycle: u64) {
         // Sync externally modified IOP RAM pages (DMA, EE writes, reset, savestate load).
         let dirty = bus.take_dirty_ram_pages();
-        if dirty != [0; CODE_BITMAP_WORDS] && self.invalidate_dirty_pages(dirty, bus.ram_mut()) {
-            cpu.icache.reset();
+        if dirty != [0; CODE_BITMAP_WORDS] {
+            let _ = self.invalidate_dirty_pages(dirty, bus.ram_mut());
         }
 
         // Fall back to exact interpreter when a data-read observer is attached.
@@ -727,10 +727,8 @@ impl IopCpuRunner for IopJit {
                 cpu.step(bus);
                 self.stats.interp_steps += 1;
                 let dirty = bus.take_dirty_ram_pages();
-                if dirty != [0; CODE_BITMAP_WORDS]
-                    && self.invalidate_dirty_pages(dirty, bus.ram_mut())
-                {
-                    cpu.icache.reset();
+                if dirty != [0; CODE_BITMAP_WORDS] {
+                    let _ = self.invalidate_dirty_pages(dirty, bus.ram_mut());
                 }
                 limit = target_cycle.min(bus.next_event());
                 continue;
@@ -746,10 +744,8 @@ impl IopCpuRunner for IopJit {
                 cpu.step(bus);
                 self.stats.interp_steps += 1;
                 let dirty = bus.take_dirty_ram_pages();
-                if dirty != [0; CODE_BITMAP_WORDS]
-                    && self.invalidate_dirty_pages(dirty, bus.ram_mut())
-                {
-                    cpu.icache.reset();
+                if dirty != [0; CODE_BITMAP_WORDS] {
+                    let _ = self.invalidate_dirty_pages(dirty, bus.ram_mut());
                 }
                 limit = target_cycle.min(bus.next_event());
                 continue;
@@ -820,10 +816,8 @@ impl IopCpuRunner for IopJit {
             };
 
             // Sync any DMA dirty pages recorded inside MMIO helpers.
-            if ctx.dma_dirty_pages != [0; CODE_BITMAP_WORDS]
-                && self.invalidate_dirty_pages(ctx.dma_dirty_pages, bus.ram_mut())
-            {
-                cpu.icache.reset();
+            if ctx.dma_dirty_pages != [0; CODE_BITMAP_WORDS] {
+                let _ = self.invalidate_dirty_pages(ctx.dma_dirty_pages, bus.ram_mut());
             }
 
             if ctx.exit_reason == EXIT_UNCOMPILED {
@@ -847,17 +841,14 @@ impl IopCpuRunner for IopJit {
                 }
                 EXIT_SMC if ctx.smc_phys != u32::MAX => {
                     self.stats.smc_hits += 1;
-                    if self.invalidate_word(ctx.smc_phys) {
-                        cpu.icache.reset();
-                    }
+                    let _ = self.invalidate_word(ctx.smc_phys);
                 }
                 _ => {}
             }
 
             let dirty = bus.take_dirty_ram_pages();
-            if dirty != [0; CODE_BITMAP_WORDS] && self.invalidate_dirty_pages(dirty, bus.ram_mut())
-            {
-                cpu.icache.reset();
+            if dirty != [0; CODE_BITMAP_WORDS] {
+                let _ = self.invalidate_dirty_pages(dirty, bus.ram_mut());
             }
             limit = target_cycle.min(bus.next_event());
         }

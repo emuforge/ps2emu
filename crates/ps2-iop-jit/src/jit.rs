@@ -82,6 +82,7 @@ struct IopJitContext {
     code_word_snapshot_ptr: *const u32,
     cycles: u64,
     limit: u64,
+    real_limit: u64,
     target_cycle: u64,
     mult_div_ready_cycle: u64,
     pc: u32,
@@ -93,10 +94,12 @@ struct IopJitContext {
     exit_reason: u32,
     smc_phys: u32,
     tmp_val: u32,
+    cur_next_phys: u32,
+    cur_end_phys: u32,
     in_delay_slot: u8,
     branch_taken: u8,
     load_delay_reg: u8,
-    _pad: u8,
+    deferred_inval: u8,
     poll_phys: [u32; 4],
     poll_val: [u32; 4],
     poll_len: u32,
@@ -128,9 +131,13 @@ const OFF_LOAD_DELAY_VAL: i32 = offset_of!(IopJitContext, load_delay_val) as i32
 const OFF_EXIT_REASON: i32 = offset_of!(IopJitContext, exit_reason) as i32;
 const OFF_SMC_PHYS: i32 = offset_of!(IopJitContext, smc_phys) as i32;
 const OFF_TMP_VAL: i32 = offset_of!(IopJitContext, tmp_val) as i32;
+const OFF_CUR_NEXT_PHYS: i32 = offset_of!(IopJitContext, cur_next_phys) as i32;
+const OFF_CUR_END_PHYS: i32 = offset_of!(IopJitContext, cur_end_phys) as i32;
 const OFF_IN_DELAY_SLOT: i32 = offset_of!(IopJitContext, in_delay_slot) as i32;
 const OFF_BRANCH_TAKEN: i32 = offset_of!(IopJitContext, branch_taken) as i32;
 const OFF_LOAD_DELAY_REG: i32 = offset_of!(IopJitContext, load_delay_reg) as i32;
+const OFF_DEFERRED_INVAL: i32 = offset_of!(IopJitContext, deferred_inval) as i32;
+const OFF_DMA_DIRTY_PAGES: i32 = offset_of!(IopJitContext, dma_dirty_pages) as i32;
 
 const OFF_COP0_BPC: i32 = offset_of!(Cop0, bpc) as i32;
 const OFF_COP0_BDA: i32 = offset_of!(Cop0, bda) as i32;
@@ -168,6 +175,7 @@ struct IoStub {
     label: Label,
     resume: Label,
     insn_pc: u32,
+    insn_phys: u32,
     cycles_before: i32,
     cycles_delta: i32,
     in_delay_slot: bool,
@@ -185,6 +193,7 @@ struct IoStub {
 struct SmcStub {
     label: Label,
     resume: Label,
+    insn_phys: u32,
     after_pc: u32,
     cycles_delta: i32,
     in_delay_slot: bool,
@@ -568,6 +577,7 @@ impl IopJit {
                     cur_pc,
                     ds_word,
                     ds_pc,
+                    ds_phys,
                     start_pc,
                     insn_cost,
                     pending_cycles,
@@ -616,6 +626,7 @@ impl IopJit {
                 &mut self.asm,
                 word,
                 cur_pc,
+                cur_phys,
                 cur_pc.wrapping_add(4),
                 insn_cost,
                 pending_cycles,
@@ -650,7 +661,14 @@ impl IopJit {
         }
 
         // Emit out-of-line cold stubs.
-        emit_cold_stubs(&mut self.asm, &cold_stubs, &cop0_exit_stubs, &io_stubs, &smc_stubs);
+        emit_cold_stubs(
+            &mut self.asm,
+            cur_phys,
+            &cold_stubs,
+            &cop0_exit_stubs,
+            &io_stubs,
+            &smc_stubs,
+        );
 
         let bytes = self.asm.finish();
         self.code.align(16);
@@ -670,9 +688,11 @@ impl IopJit {
 impl IopCpuRunner for IopJit {
     fn run_until<B: IopJitBus>(&mut self, cpu: &mut Cpu, bus: &mut B, target_cycle: u64) {
         // Sync externally modified IOP RAM pages (DMA, EE writes, reset, savestate load).
+        // Never mutate `cpu.icache` based on whether the JIT had compiled code on a page:
+        // architectural I-cache state is serialized and must not depend on JIT cache warmth.
         let dirty = bus.take_dirty_ram_pages();
-        if dirty != [0; CODE_BITMAP_WORDS] && self.invalidate_dirty_pages(dirty, bus.ram_mut()) {
-            cpu.icache.reset();
+        if dirty != [0; CODE_BITMAP_WORDS] {
+            let _ = self.invalidate_dirty_pages(dirty, bus.ram_mut());
         }
 
         // Fall back to exact interpreter when a data-read observer is attached.
@@ -686,9 +706,9 @@ impl IopCpuRunner for IopJit {
             return;
         }
 
-        // Preserve MMIO poll-fast-forward detector state across `EXIT_UNCOMPILED` so
-        // warm vs cold JIT caches (e.g. after savestate reload `invalidate_all`)
-        // produce bit-identical architectural state.
+        // Preserve MMIO poll-fast-forward detector state across `EXIT_UNCOMPILED` and
+        // deferred-invalidation boundary exits so warm vs cold JIT caches (e.g. after
+        // savestate reload `invalidate_all`) produce bit-identical architectural state.
         let mut poll_phys = [0u32; 4];
         let mut poll_val = [0u32; 4];
         let mut poll_len = 0u32;
@@ -710,10 +730,8 @@ impl IopCpuRunner for IopJit {
                 cpu.step(bus);
                 self.stats.interp_steps += 1;
                 let dirty = bus.take_dirty_ram_pages();
-                if dirty != [0; CODE_BITMAP_WORDS]
-                    && self.invalidate_dirty_pages(dirty, bus.ram_mut())
-                {
-                    cpu.icache.reset();
+                if dirty != [0; CODE_BITMAP_WORDS] {
+                    let _ = self.invalidate_dirty_pages(dirty, bus.ram_mut());
                 }
                 limit = target_cycle.min(bus.next_event());
                 continue;
@@ -729,10 +747,8 @@ impl IopCpuRunner for IopJit {
                 cpu.step(bus);
                 self.stats.interp_steps += 1;
                 let dirty = bus.take_dirty_ram_pages();
-                if dirty != [0; CODE_BITMAP_WORDS]
-                    && self.invalidate_dirty_pages(dirty, bus.ram_mut())
-                {
-                    cpu.icache.reset();
+                if dirty != [0; CODE_BITMAP_WORDS] {
+                    let _ = self.invalidate_dirty_pages(dirty, bus.ram_mut());
                 }
                 limit = target_cycle.min(bus.next_event());
                 continue;
@@ -754,6 +770,7 @@ impl IopCpuRunner for IopJit {
                 code_word_snapshot_ptr: self.code_word_snapshot.as_ptr(),
                 cycles: cpu.cycles,
                 limit,
+                real_limit: limit,
                 target_cycle,
                 mult_div_ready_cycle: cpu.mult_div_ready_cycle,
                 pc: cpu.pc,
@@ -765,10 +782,12 @@ impl IopCpuRunner for IopJit {
                 exit_reason: EXIT_LIMIT,
                 smc_phys: 0,
                 tmp_val: 0,
+                cur_next_phys: 0,
+                cur_end_phys: 0,
                 in_delay_slot: 0,
                 branch_taken: 0,
                 load_delay_reg: 0,
-                _pad: 0,
+                deferred_inval: 0,
                 poll_phys,
                 poll_val,
                 poll_len,
@@ -802,14 +821,19 @@ impl IopCpuRunner for IopJit {
                 (0, 0)
             };
 
-            // Sync any DMA dirty pages recorded inside MMIO helpers.
-            if ctx.dma_dirty_pages != [0; CODE_BITMAP_WORDS]
-                && self.invalidate_dirty_pages(ctx.dma_dirty_pages, bus.ram_mut())
-            {
-                cpu.icache.reset();
+            // Sync any DMA dirty pages or deferred SMC stores recorded during JIT execution.
+            if ctx.dma_dirty_pages != [0; CODE_BITMAP_WORDS] {
+                let _ = self.invalidate_dirty_pages(ctx.dma_dirty_pages, bus.ram_mut());
+            }
+            if ctx.deferred_inval == 2 {
+                self.stats.smc_hits += 1;
             }
 
-            if ctx.exit_reason == EXIT_UNCOMPILED {
+            let preserve_poll = ctx.exit_reason == EXIT_UNCOMPILED
+                || (ctx.exit_reason == EXIT_LIMIT
+                    && ctx.deferred_inval != 0
+                    && cpu.cycles < ctx.real_limit);
+            if preserve_poll {
                 poll_phys = ctx.poll_phys;
                 poll_val = ctx.poll_val;
                 poll_len = ctx.poll_len;
@@ -823,24 +847,21 @@ impl IopCpuRunner for IopJit {
             match ctx.exit_reason {
                 EXIT_LIMIT | EXIT_UNCOMPILED => {}
                 EXIT_INTERP_STEP => {
-                    if cpu.cycles < ctx.limit {
+                    if cpu.cycles < ctx.real_limit {
                         cpu.step(bus);
                         self.stats.interp_steps += 1;
                     }
                 }
                 EXIT_SMC if ctx.smc_phys != u32::MAX => {
                     self.stats.smc_hits += 1;
-                    if self.invalidate_word(ctx.smc_phys) {
-                        cpu.icache.reset();
-                    }
+                    let _ = self.invalidate_word(ctx.smc_phys);
                 }
                 _ => {}
             }
 
             let dirty = bus.take_dirty_ram_pages();
-            if dirty != [0; CODE_BITMAP_WORDS] && self.invalidate_dirty_pages(dirty, bus.ram_mut())
-            {
-                cpu.icache.reset();
+            if dirty != [0; CODE_BITMAP_WORDS] {
+                let _ = self.invalidate_dirty_pages(dirty, bus.ram_mut());
             }
             limit = target_cycle.min(bus.next_event());
         }
@@ -1151,6 +1172,7 @@ fn emit_inline_insn(
     a: &mut Asm,
     w: u32,
     insn_pc: u32,
+    insn_phys: u32,
     after_pc: u32,
     insn_cost: i32,
     cycles_delta: i32,
@@ -1546,6 +1568,7 @@ fn emit_inline_insn(
                 label: lbl_io,
                 resume: lbl_resume,
                 insn_pc,
+                insn_phys,
                 cycles_before: cycles_delta,
                 cycles_delta: cycles_delta + insn_cost,
                 in_delay_slot,
@@ -1615,6 +1638,7 @@ fn emit_inline_insn(
             smc_stubs.push(SmcStub {
                 label: lbl_smc,
                 resume: lbl_resume,
+                insn_phys,
                 after_pc,
                 cycles_delta: cycles_delta + insn_cost,
                 in_delay_slot,
@@ -1624,6 +1648,7 @@ fn emit_inline_insn(
                 label: lbl_io,
                 resume: lbl_resume,
                 insn_pc,
+                insn_phys,
                 cycles_before: cycles_delta,
                 cycles_delta: cycles_delta + insn_cost,
                 in_delay_slot,
@@ -1671,6 +1696,7 @@ fn emit_branch_and_delay(
     br_pc: u32,
     ds: u32,
     ds_pc: u32,
+    ds_phys: u32,
     start_pc: u32,
     insn_cost: i32,
     cycles_before_br: i32,
@@ -1765,6 +1791,7 @@ fn emit_branch_and_delay(
             a,
             ds,
             ds_pc,
+            ds_phys,
             fallthrough, // overridden by `use_br_target` on delay-slot stubs
             insn_cost,
             cycles_before_br + insn_cost,
@@ -1847,6 +1874,7 @@ fn emit_branch_tail(
 /// Emits all out-of-line cold stubs appended after the main block body.
 fn emit_cold_stubs(
     a: &mut Asm,
+    block_end_phys: u32,
     cold_stubs: &[ColdStub],
     cop0_exit_stubs: &[Cop0ExitStub],
     io_stubs: &[IoStub],
@@ -1902,23 +1930,48 @@ fn emit_cold_stubs(
         a.bt_mr64(Reg::Rdx, 0, Reg::Rcx);
         a.jcc(Cc::Ae, stub.resume);
 
-        // Actual compiled code word overwritten; store already happened, so commit
-        // any pending load from the previous instruction and exit for word invalidation.
+        // Only exit mid-block if the store overwrote an upcoming instruction of THIS
+        // block (`[next_phys, block_end_phys)`). Stores to compiled code elsewhere defer
+        // invalidation to the block's natural boundary so warm and cold caches stay identical.
+        let next_phys = stub.insn_phys.wrapping_add(4);
+        let can_hit_remaining = !stub.in_delay_slot && next_phys < block_end_phys;
+        if can_hit_remaining {
+            let lbl_immediate = a.new_label();
+            a.mov_rr32(Reg::Rdx, Reg::Rax);
+            a.add_ri32(Reg::Rdx, -(next_phys as i32));
+            a.cmp_ri32(Reg::Rdx, (block_end_phys - next_phys) as i32);
+            a.jcc(Cc::B, lbl_immediate);
+
+            a.mov_rr32(Reg::Rcx, Reg::Rax);
+            a.shr_ri32(Reg::Rcx, 12);
+            a.bts_mr64(Reg::Rbp, OFF_DMA_DIRTY_PAGES, Reg::Rcx);
+            a.mov_mi8(Reg::Rbp, OFF_DEFERRED_INVAL, 2);
+            a.xor_rr32(Reg::R14, Reg::R14);
+            a.mov_mr64(Reg::Rbp, OFF_LIMIT, Reg::R14);
+            a.jmp(stub.resume);
+
+            a.bind(lbl_immediate);
+        } else {
+            a.mov_rr32(Reg::Rcx, Reg::Rax);
+            a.shr_ri32(Reg::Rcx, 12);
+            a.bts_mr64(Reg::Rbp, OFF_DMA_DIRTY_PAGES, Reg::Rcx);
+            a.mov_mi8(Reg::Rbp, OFF_DEFERRED_INVAL, 2);
+            a.xor_rr32(Reg::R14, Reg::R14);
+            a.mov_mr64(Reg::Rbp, OFF_LIMIT, Reg::R14);
+            a.jmp(stub.resume);
+            continue;
+        }
+
+        // Upcoming instruction in this block was overwritten; commit any pending
+        // load from the previous instruction and exit immediately for invalidation.
         a.mov_mr32(Reg::Rbp, OFF_SMC_PHYS, Reg::Rax);
         if stub.prev_load_reg != 0 {
             a.mov_rm32(Reg::Rdx, Reg::Rbp, OFF_LOAD_DELAY_VAL);
             a.mov_mr32(Reg::Rbx, gpr_off(usize::from(stub.prev_load_reg)), Reg::Rdx);
         }
         a.add_ri64(Reg::R13, stub.cycles_delta);
-        if stub.in_delay_slot {
-            a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
-            a.mov_mr32(Reg::Rbp, OFF_PC, Reg::Rax);
-            a.add_ri32(Reg::Rax, 4);
-            a.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rax);
-        } else {
-            a.mov_mi32(Reg::Rbp, OFF_PC, stub.after_pc);
-            a.mov_mi32(Reg::Rbp, OFF_NEXT_PC, stub.after_pc.wrapping_add(4));
-        }
+        a.mov_mi32(Reg::Rbp, OFF_PC, stub.after_pc);
+        a.mov_mi32(Reg::Rbp, OFF_NEXT_PC, stub.after_pc.wrapping_add(4));
         a.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, 0);
         a.mov_mi8(Reg::Rbp, OFF_BRANCH_TAKEN, 0);
         a.mov_mi8(Reg::Rbp, OFF_LOAD_DELAY_REG, 0);
@@ -1928,6 +1981,10 @@ fn emit_cold_stubs(
 
     for stub in io_stubs {
         a.bind(stub.label);
+        let next_phys =
+            if stub.in_delay_slot { block_end_phys } else { stub.insn_phys.wrapping_add(4) };
+        a.mov_mi32(Reg::Rbp, OFF_CUR_NEXT_PHYS, next_phys);
+        a.mov_mi32(Reg::Rbp, OFF_CUR_END_PHYS, block_end_phys);
         if stub.is_write {
             // ESI = vaddr, EDX = val
             a.mov_rr64(Reg::Rdi, Reg::Rbp);
@@ -2059,11 +2116,44 @@ unsafe fn dma_dirty_hits_compiled_words(
     false
 }
 
+/// Returns `true` if any compiled code word on a dirty 4 KiB page within
+/// `[range_start, range_end)` actually changed in RAM.
+#[inline]
+unsafe fn dma_dirty_hits_range(
+    ctx: &IopJitContext,
+    dirty: [u64; CODE_BITMAP_WORDS],
+    range_start: u32,
+    range_end: u32,
+) -> bool {
+    if range_start >= range_end {
+        return false;
+    }
+    let page = (range_start as usize) >> 12;
+    if ((dirty[page >> 6] >> (page & 63)) & 1) == 0 {
+        return false;
+    }
+    let start_w = (range_start as usize) >> 2;
+    let end_w = (range_end as usize) >> 2;
+    for w in start_w..end_w {
+        // SAFETY: `ram_ptr` points to 2 MiB IOP RAM and `w < RAM_WORDS`.
+        let cur = unsafe {
+            let p = ctx.ram_ptr.add(w << 2);
+            u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
+        };
+        // SAFETY: `code_word_snapshot_ptr` has `RAM_WORDS` entries.
+        let snap = unsafe { *ctx.code_word_snapshot_ptr.add(w) };
+        if cur != snap {
+            return true;
+        }
+    }
+    false
+}
+
 /// Zero-exit IOP read helper for KSEG1 RAM, BIOS ROM, and MMIO.
 ///
 /// Returns `0` to stay inside the compiled block, `1` if an IRQ became ready,
-/// `2` if DMA triggered by `bus.set_cycle` modified a compiled code word, or
-/// `3` for KSEG2 internal CPU registers (re-executed in interpreter).
+/// `2` if DMA triggered by `bus.set_cycle` modified an upcoming instruction in
+/// the current block, `3` for KSEG2 internal CPU registers, or `4` for poll fast-forward.
 unsafe extern "sysv64" fn jit_iop_read_helper<B: IopJitBus>(
     ctx_ptr: *mut IopJitContext,
     vaddr: u32,
@@ -2091,7 +2181,9 @@ unsafe extern "sysv64" fn jit_iop_read_helper<B: IopJitBus>(
     };
     ctx.tmp_val = val;
     if is_mmio {
-        ctx.limit = ctx.target_cycle.min(bus.next_event());
+        let next_limit = ctx.target_cycle.min(bus.next_event());
+        ctx.real_limit = next_limit;
+        let mut need_immediate_smc = false;
         let dirty = bus.take_dirty_ram_pages();
         if dirty != [0; CODE_BITMAP_WORDS] {
             // SAFETY: `ctx` bitmap/RAM/snapshot pointers are valid for the duration of `run_until`.
@@ -2099,10 +2191,19 @@ unsafe extern "sysv64" fn jit_iop_read_helper<B: IopJitBus>(
                 for (dst, src) in ctx.dma_dirty_pages.iter_mut().zip(dirty) {
                     *dst |= src;
                 }
-                ctx.smc_phys = u32::MAX;
-                return 2;
+                // SAFETY: `cur_next_phys..cur_end_phys` lies within one 4 KiB page of IOP RAM.
+                let hit_cur = unsafe {
+                    dma_dirty_hits_range(ctx, dirty, ctx.cur_next_phys, ctx.cur_end_phys)
+                };
+                if hit_cur {
+                    ctx.smc_phys = u32::MAX;
+                    need_immediate_smc = true;
+                } else {
+                    ctx.deferred_inval = ctx.deferred_inval.max(1);
+                }
             }
         }
+        ctx.limit = if ctx.deferred_inval != 0 { 0 } else { next_limit };
         // SAFETY: `ctx.cop0_ptr` points to `cpu.cop0` for the duration of `run_until`.
         let cop0 = unsafe { &mut *ctx.cop0_ptr };
         cop0.set_irq_pending(bus.irq_pending());
@@ -2136,14 +2237,18 @@ unsafe extern "sysv64" fn jit_iop_read_helper<B: IopJitBus>(
                 }
             }
             ctx.poll_last_cycle = now;
-            if ctx.poll_streak >= 3 && ctx.limit > now + 32 {
+            if ctx.poll_streak >= 3 && next_limit > now + 32 {
                 ctx.poll_len = 0;
                 ctx.poll_streak = 0;
+                ctx.limit = next_limit;
                 return 4;
             }
         } else {
             ctx.poll_len = 0;
             ctx.poll_streak = 0;
+        }
+        if need_immediate_smc {
+            return 2;
         }
     }
     0
@@ -2213,13 +2318,21 @@ unsafe extern "sysv64" fn jit_iop_write_helper<B: IopJitBus>(
             // SAFETY: `ctx.code_word_bitmap_ptr` points to `IopJit::code_word_bitmap` (`WORD_BITMAP_WORDS`).
             let word_bits = unsafe { *ctx.code_word_bitmap_ptr.add(w >> 6) };
             if (word_bits & (1u64 << (w & 63))) != 0 {
-                ctx.smc_phys = phys;
-                return 2;
+                let p_u32 = p as u32;
+                if (ctx.cur_next_phys..ctx.cur_end_phys).contains(&p_u32) {
+                    ctx.smc_phys = phys;
+                    return 2;
+                }
+                ctx.dma_dirty_pages[page >> 6] |= 1u64 << (page & 63);
+                ctx.deferred_inval = 2;
+                ctx.limit = 0;
             }
         }
     }
     if is_mmio {
-        ctx.limit = ctx.target_cycle.min(bus.next_event());
+        let next_limit = ctx.target_cycle.min(bus.next_event());
+        ctx.real_limit = next_limit;
+        let mut need_immediate_smc = false;
         let dirty = bus.take_dirty_ram_pages();
         if dirty != [0; CODE_BITMAP_WORDS] {
             // SAFETY: `ctx` bitmap/RAM/snapshot pointers are valid for the duration of `run_until`.
@@ -2227,15 +2340,27 @@ unsafe extern "sysv64" fn jit_iop_write_helper<B: IopJitBus>(
                 for (dst, src) in ctx.dma_dirty_pages.iter_mut().zip(dirty) {
                     *dst |= src;
                 }
-                ctx.smc_phys = u32::MAX;
-                return 2;
+                // SAFETY: `cur_next_phys..cur_end_phys` lies within one 4 KiB page of IOP RAM.
+                let hit_cur = unsafe {
+                    dma_dirty_hits_range(ctx, dirty, ctx.cur_next_phys, ctx.cur_end_phys)
+                };
+                if hit_cur {
+                    ctx.smc_phys = u32::MAX;
+                    need_immediate_smc = true;
+                } else {
+                    ctx.deferred_inval = ctx.deferred_inval.max(1);
+                }
             }
         }
+        ctx.limit = if ctx.deferred_inval != 0 { 0 } else { next_limit };
         // SAFETY: `ctx.cop0_ptr` points to `cpu.cop0` for the duration of `run_until`.
         let cop0 = unsafe { &mut *ctx.cop0_ptr };
         cop0.set_irq_pending(bus.irq_pending());
         if cop0.interrupt_ready() {
             return 1;
+        }
+        if need_immediate_smc {
+            return 2;
         }
     }
     0
@@ -2875,5 +3000,97 @@ mod tests {
             cpu_warm.regs[4] < 20,
             "multi-block poll loop should have triggered poll fast-forward"
         );
+    }
+
+    #[test]
+    fn warm_and_cold_cache_keep_identical_icache_and_cycles_on_dma_dirty_pages() {
+        let mut bus_warm = TestBus::new();
+        // SYSCALL exception handler at 0x8000_0080: skip syscall and RFE.
+        bus_warm.write_word(0x0080, 0x401A_7000); // mfc0  $26, $14 (EPC)
+        bus_warm.write_word(0x0084, 0x0000_0000); // nop
+        bus_warm.write_word(0x0088, 0x275A_0004); // addiu $26, $26, 4
+        bus_warm.write_word(0x008C, 0x0340_0008); // jr    $26
+        bus_warm.write_word(0x0090, 0x4200_0010); // rfe
+        // Stale compiled block on page 3 (0x8000_3000) that jumps to main loop.
+        bus_warm.write_word(0x3000, 0x2401_0001); // addiu $1, $0, 1
+        bus_warm.write_word(0x3004, 0x0800_0800); // j     0x8000_2000
+        bus_warm.write_word(0x3008, 0x0000_0000); // nop
+        // Main loop at 0x8000_2000 executing SYSCALL (hits cpu.icache in slow_mode).
+        bus_warm.write_word(0x2000, 0x0000_000C); // syscall
+        bus_warm.write_word(0x2004, 0x2442_0001); // addiu $2, $2, 1
+        bus_warm.write_word(0x2008, 0x0800_0800); // j     0x8000_2000
+        bus_warm.write_word(0x200C, 0x0000_0000); // nop
+
+        let mut cpu_warm = Cpu::new();
+        cpu_warm.cop0.sr = 0; // BEV=0
+        cpu_warm.icache.control = 1 << 11; // Enable IOP I-cache
+        cpu_warm.set_pc(0x8000_3000);
+
+        let mut jit_warm = IopJit::new().expect("IopJit::new");
+        jit_warm.run_until(&mut cpu_warm, &mut bus_warm, 40);
+        assert!(cpu_warm.regs[2] >= 1, "SYSCALL loop must execute during warmup");
+
+        // Snapshot CPU + RAM into a freshly invalidated JIT (savestate reload).
+        let mut cpu_cold = cpu_warm.clone();
+        let mut bus_cold = TestBus::new();
+        bus_cold.ram.copy_from_slice(&bus_warm.ram);
+        let mut jit_cold = IopJit::new().expect("IopJit::new");
+        jit_cold.invalidate_all();
+
+        // Simulate external DMA modifying the stale compiled block on page 3.
+        for bus in [&mut bus_warm, &mut bus_cold] {
+            bus.write_word(0x3000, 0x2401_0099);
+            bus.dirty[0] |= 1u64 << 3;
+        }
+
+        let target = cpu_warm.cycles + 80;
+        jit_warm.run_until(&mut cpu_warm, &mut bus_warm, target);
+        jit_cold.run_until(&mut cpu_cold, &mut bus_cold, target);
+
+        assert_eq!(cpu_cold.cycles, cpu_warm.cycles, "cycles diverged via cache-dependent icache");
+        assert_eq!(cpu_cold.pc, cpu_warm.pc);
+        assert_eq!(cpu_cold.next_pc, cpu_warm.next_pc);
+        assert_eq!(cpu_cold.regs, cpu_warm.regs);
+    }
+
+    #[test]
+    fn warm_and_cold_cache_match_when_ram_store_hits_stale_compiled_code_near_limit() {
+        let mut bus_warm = TestBus::new();
+        // Stale compiled block at 0x8000_3000 (3 cycles -> lands at 0x8000_2000).
+        bus_warm.write_word(0x3000, 0x2401_0001); // addiu $1, $0, 1
+        bus_warm.write_word(0x3004, 0x0800_0800); // j     0x8000_2000
+        bus_warm.write_word(0x3008, 0x0000_0000); // nop
+        // Block at 0x8000_2000: RAM store hits stale compiled word at 0x3000 mid-block.
+        bus_warm.write_word(0x2000, 0x2484_0001); // addiu $4, $4, 1
+        bus_warm.write_word(0x2004, 0xAC04_3000); // sw    $4, 0x3000($0)
+        bus_warm.write_word(0x2008, 0x24A5_0007); // addiu $5, $5, 7
+        bus_warm.write_word(0x200C, 0x24C6_0003); // addiu $6, $6, 3
+        bus_warm.write_word(0x2010, 0x0800_0800); // j     0x8000_2000
+        bus_warm.write_word(0x2014, 0x0000_0000); // nop
+
+        let mut cpu_warm = Cpu::new();
+        cpu_warm.set_pc(0x8000_3000);
+        let mut jit_warm = IopJit::new().expect("IopJit::new");
+        jit_warm.run_until(&mut cpu_warm, &mut bus_warm, 3);
+        assert_eq!(cpu_warm.pc, 0x8000_2000);
+
+        let mut cpu_cold = cpu_warm.clone();
+        let mut bus_cold = TestBus::new();
+        bus_cold.ram.copy_from_slice(&bus_warm.ram);
+        let mut jit_cold = IopJit::new().expect("IopJit::new");
+        jit_cold.invalidate_all();
+
+        // Slice limit falls right at `sw $4, 0x3000($0)` (+2 cycles inside a 6-cycle block).
+        // Warm cache must defer SMC invalidation to block exit instead of splitting the block.
+        let target = cpu_warm.cycles + 2;
+        jit_warm.run_until(&mut cpu_warm, &mut bus_warm, target);
+        jit_cold.run_until(&mut cpu_cold, &mut bus_cold, target);
+
+        assert_eq!(cpu_cold.cycles, cpu_warm.cycles, "mid-block SMC split diverged cycles");
+        assert_eq!(cpu_cold.pc, cpu_warm.pc, "mid-block SMC split diverged PC");
+        assert_eq!(cpu_cold.next_pc, cpu_warm.next_pc);
+        assert_eq!(cpu_cold.regs, cpu_warm.regs, "mid-block SMC split diverged GPRs");
+        assert_eq!(bus_cold.ram[0x3000..0x3004], bus_warm.ram[0x3000..0x3004]);
+        assert!(jit_warm.stats().smc_hits >= 1, "deferred SMC must still count and invalidate");
     }
 }

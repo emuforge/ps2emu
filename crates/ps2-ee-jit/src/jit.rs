@@ -266,10 +266,10 @@ impl JitContext {
         now + 1 < self.limit
     }
 
-    /// Whether an access at `addr` leaves compiled code because DMA wrote RAM: when a
-    /// 256 KiB region that it wrote also has compiled code, or, after an I/O access, when
-    /// the limit has come.
-    fn leaves_for_dma<B: EeBus>(&self, bus: &mut B, addr: u32, now: Cycle) -> bool {
+    /// Whether an access leaves compiled code because DMA wrote RAM: when a
+    /// 256 KiB region that it wrote also has compiled code, or when the limit
+    /// has come.
+    fn leaves_for_dma<B: EeBus>(&self, bus: &mut B, now: Cycle) -> bool {
         if !bus.has_dirty_ram_pages() {
             return false;
         }
@@ -279,7 +279,7 @@ impl JitContext {
             return true;
         }
         bus.clear_dirty_ram_pages();
-        addr >= SCRATCHPAD_LEN && now + 1 >= self.limit
+        now + 1 >= self.limit
     }
 
     /// Brings `Random`, `Count` and the performance counters up to `now`.
@@ -398,6 +398,7 @@ const OFF_TMP_QWORD: i32 = offset_of!(JitContext, tmp_qword) as i32;
 const OFF_CYCLES: i32 = offset_of!(JitContext, cycles) as i32;
 const OFF_LIMIT: i32 = offset_of!(JitContext, limit) as i32;
 const OFF_END: i32 = offset_of!(JitContext, end) as i32;
+const OFF_HARD_CAP: i32 = offset_of!(JitContext, hard_cap) as i32;
 const OFF_STALL_DELTA: i32 = offset_of!(JitContext, stall_delta) as i32;
 const OFF_BR_TARGET: i32 = offset_of!(JitContext, br_target) as i32;
 const OFF_PC: i32 = offset_of!(JitContext, pc) as i32;
@@ -1284,6 +1285,10 @@ impl EeJit {
         self.ctx.code_page_bitmap.fill(0);
         self.ctx.code_page_summary = [0; 2];
         self.ctx.code_pages.fill(0);
+        self.ctx.poll_last_cycle = 0;
+        self.ctx.poll_phys = 0;
+        self.ctx.poll_val = 0;
+        self.ctx.poll_streak = 0;
         self.cached_tlb_ctx = u64::MAX;
         self.has_uncached_blocks = false;
         self.has_nonlinear_blocks = false;
@@ -1516,6 +1521,12 @@ impl EeJit {
     /// Interprets one instruction and drops the compiled code that it wrote to. The bus
     /// does not mark pages for the stores of the interpreter.
     fn interpret_one<B: EeBus>(&mut self, ee: &mut Ee, bus: &mut B) {
+        let _ = self.interpret_one_checked(ee, bus);
+    }
+
+    /// Executes one instruction via the interpreter, invalidating any overwritten
+    /// code page and flushing DMA dirty pages, and returns whether DMA dirtied RAM.
+    fn interpret_one_checked<B: EeBus>(&mut self, ee: &mut Ee, bus: &mut B) -> bool {
         self.rounds.interrupted();
         let mut store = LastStore::default();
         ee.step_observed(bus, &mut store);
@@ -1523,7 +1534,201 @@ impl EeJit {
         if store.words().any(|w| (self.code_word_bitmap[w >> 6] >> (w & 63)) & 1 != 0) {
             self.invalidate_page(store.phys as usize >> 12);
         }
+        let dma_wrote = bus.has_dirty_ram_pages();
         self.flush_dma_dirty_pages(bus);
+        dma_wrote
+    }
+
+    /// Finishes the remaining instructions of a compiled block that exited
+    /// mid-block for a cache-only reason (`EXIT_REFUSED` or `EXIT_SMC`), so
+    /// block-boundary cycle accounting, I/O poll tracking, and slice exits match
+    /// a run whose code cache did not trigger that mid-block exit.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_split_block<B: EeBus>(
+        &mut self,
+        ee: &mut Ee,
+        bus: &mut B,
+        block_pc: u32,
+        orig_len: u32,
+        target: Cycle,
+        stop_pc0: u32,
+        stop_pc1: u32,
+        limit: &mut Cycle,
+        next_limit_and_sync: &mut impl FnMut(&mut Cop0, &mut B) -> Cycle,
+    ) {
+        enum SplitIo {
+            None,
+            Store,
+            OtherLoad,
+            FastTimerLoad(u32, u32, Cycle),
+            PollableStatusLoad(u32, usize),
+        }
+
+        let block_bytes = orig_len.wrapping_mul(4);
+        let block_end = block_pc.wrapping_add(block_bytes);
+        let at_stop = |pc: u32| pc != u32::MAX && (pc == stop_pc0 || pc == stop_pc1);
+        for _ in 0..orig_len {
+            if at_stop(ee.pc) || ee.cop0.interrupt_pending() {
+                break;
+            }
+            if !ee.in_delay_slot && ee.pc.wrapping_sub(block_pc) >= block_bytes {
+                break;
+            }
+            let prev_pc = ee.pc;
+            let prev_at = ee.at;
+            let was_ds = ee.in_delay_slot;
+            let prev_word = translate_fetch_ram(&ee.cop0, prev_pc)
+                .and_then(|from| bus.fast_ram()?.get(from as usize..)?.first_chunk())
+                .map(|&bytes| Word(u32::from_le_bytes(bytes)));
+            let split_io = prev_word.map_or(SplitIo::None, |w| {
+                let (is_store, align_mask) = match w.op() {
+                    op::LB | op::LBU => (false, 0u32),
+                    op::LH | op::LHU => (false, 1),
+                    op::LW | op::LWU | op::LWC1 => (false, 3),
+                    op::LD => (false, 7),
+                    op::LQ | op::LQC2 => (false, 15),
+                    op::SB => (true, 0),
+                    op::SH => (true, 1),
+                    op::SW | op::SWC1 => (true, 3),
+                    op::SD => (true, 7),
+                    op::SQ | op::SQC2 => (true, 15),
+                    _ => return SplitIo::None,
+                };
+                let vaddr = (ee.gpr[w.rs()].lo as u32).wrapping_add_signed(w.simm());
+                if (vaddr & align_mask) != 0 {
+                    return SplitIo::None;
+                }
+                let access = if is_store { AccessKind::Store } else { AccessKind::Load };
+                match ee.cop0.translate(vaddr, access) {
+                    Ok(Translation::Physical { phys, .. })
+                        if (0x1000_0000..0x1200_2000).contains(&phys) =>
+                    {
+                        if is_store {
+                            SplitIo::Store
+                        } else if matches!(w.op(), op::LW | op::LWU) {
+                            if let Some((v, next_tick)) = bus.fast_read32_io(phys, prev_at) {
+                                SplitIo::FastTimerLoad(phys, v, next_tick)
+                            } else if is_pollable_ee_status_reg(phys) {
+                                SplitIo::PollableStatusLoad(phys, w.rt())
+                            } else {
+                                SplitIo::OtherLoad
+                            }
+                        } else {
+                            SplitIo::OtherLoad
+                        }
+                    }
+                    Ok(Translation::Scratchpad { .. }) if scratchpad::direct_ptr(bus).is_null() => {
+                        if is_store {
+                            SplitIo::Store
+                        } else {
+                            SplitIo::OtherLoad
+                        }
+                    }
+                    _ => SplitIo::None,
+                }
+            });
+            let before = bus.jit_signal_state();
+            let dma_wrote = self.interpret_one_checked(ee, bus);
+            let step_cycles = ee.at.saturating_sub(prev_at);
+            let after = bus.jit_signal_state();
+            *limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+
+            // Mirror `jit_io_load_helper` / `jit_io_store_helper` poll tracking when
+            // the instruction completed normally (no exception).
+            let mut store_goes_on = true;
+            if ee.in_delay_slot || ee.pc == prev_pc.wrapping_add(4) || was_ds {
+                match split_io {
+                    SplitIo::None => {}
+                    SplitIo::Store => {
+                        self.ctx.poll_streak = 0;
+                        if after.1 != before.1 {
+                            store_goes_on = self.ctx.goes_on_to(after.1, prev_at);
+                        }
+                    }
+                    SplitIo::OtherLoad => {
+                        self.ctx.poll_streak = 0;
+                    }
+                    SplitIo::FastTimerLoad(phys, v, next_tick) if step_cycles == 1 => {
+                        let ctx = &mut *self.ctx;
+                        if phys == ctx.poll_phys
+                            && v == ctx.poll_val
+                            && prev_at.saturating_sub(ctx.poll_last_cycle) <= 1024
+                        {
+                            ctx.poll_streak = ctx.poll_streak.saturating_add(1);
+                        } else {
+                            ctx.poll_phys = phys;
+                            ctx.poll_val = v;
+                            ctx.poll_streak = 1;
+                        }
+                        ctx.poll_last_cycle = prev_at;
+                        if ctx.poll_streak >= 6
+                            && ctx.exact_limit == 0
+                            && ctx.no_stop_pc != 0
+                            && next_tick > prev_at + 64
+                            && ctx.limit > prev_at + 64
+                        {
+                            let skip_to = next_tick.min(ctx.limit);
+                            if skip_to > prev_at + 32 {
+                                let delta = skip_to - prev_at;
+                                ee.cop0.tick_random_n(delta);
+                                ee.tick_cycles(delta);
+                                ctx.poll_streak = 0;
+                            }
+                        }
+                    }
+                    SplitIo::FastTimerLoad(..) => {
+                        self.ctx.poll_streak = 0;
+                    }
+                    SplitIo::PollableStatusLoad(phys, rt) => {
+                        if after != before || dma_wrote {
+                            self.ctx.poll_streak = 0;
+                        } else {
+                            let v = if rt != 0 { ee.gpr[rt].lo as u32 } else { 0 };
+                            let ctx = &mut *self.ctx;
+                            if phys == ctx.poll_phys
+                                && v == ctx.poll_val
+                                && prev_at.saturating_sub(ctx.poll_last_cycle) <= 512
+                            {
+                                ctx.poll_streak = ctx.poll_streak.saturating_add(1);
+                            } else {
+                                ctx.poll_phys = phys;
+                                ctx.poll_val = v;
+                                ctx.poll_streak = 1;
+                            }
+                            ctx.poll_last_cycle = prev_at;
+                            if ctx.poll_streak >= 3
+                                && ctx.exact_limit == 0
+                                && ctx.no_stop_pc != 0
+                                && ctx.limit > prev_at + 64
+                            {
+                                let delta = ctx.limit - prev_at;
+                                ee.cop0.tick_random_n(delta);
+                                ee.tick_cycles(delta);
+                                ctx.poll_streak = 0;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if was_ds {
+                break;
+            }
+            if !ee.in_delay_slot && (ee.pc != prev_pc.wrapping_add(4) || ee.pc == block_end) {
+                break;
+            }
+            let io_load_signal_exit =
+                matches!(split_io, SplitIo::OtherLoad | SplitIo::PollableStatusLoad(..))
+                    && after != before;
+            if io_load_signal_exit
+                || !store_goes_on
+                || after.0 != before.0
+                || step_cycles > 1
+                || (after.1 != before.1 && ee.at >= *limit)
+            {
+                break;
+            }
+        }
     }
 
     /// Runs the Emotion Engine using compiled x86_64 blocks up to `target` or
@@ -1578,6 +1783,10 @@ impl EeJit {
             ctx.stop_pc0 = stop_pc0;
             ctx.stop_pc1 = stop_pc1;
             ctx.no_stop_pc = u8::from(no_stop_pc);
+            ctx.poll_last_cycle = 0;
+            ctx.poll_phys = 0;
+            ctx.poll_val = 0;
+            ctx.poll_streak = 0;
         }
 
         loop {
@@ -1646,18 +1855,6 @@ impl EeJit {
                 };
                 (code, u64::from(entry.page_and_len >> 16))
             } else {
-                // Avoid compiling throwaway mid-block suffix blocks right at an
-                // exact cycle boundary when only a few cycles remain.
-                if exact_limit && jit_limit.saturating_sub(ee.at) < 16 {
-                    while ee.at < jit_limit && !at_stop(ee.pc) {
-                        self.interpret_one(ee, bus);
-                        if target.min(next_limit_and_sync(&mut ee.cop0, bus)) < limit {
-                            break;
-                        }
-                    }
-                    limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
-                    continue;
-                }
                 match self.compile_block(ee, pc, bus) {
                     Some((ptr, len)) => (ptr, u64::from(len)),
                     None => {
@@ -1755,8 +1952,8 @@ impl EeJit {
             }
             self.flush_dma_dirty_pages(bus);
             // Compiled code may have moved the limit ([`JitContext::follow_machine`]).
-            let jit_limit = self.ctx.end;
             limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+            let jit_limit = self.ctx.end.min(limit);
 
             match self.ctx.exit_reason {
                 EXIT_LIMIT => {
@@ -1799,6 +1996,10 @@ impl EeJit {
                 }
                 EXIT_REFUSED => {
                     let block = self.ctx.refused_pc;
+                    let block_slot = ((block >> 2) & DISPATCH_MASK) as usize;
+                    let orig_entry = self.dispatch[block_slot];
+                    let orig_len =
+                        if orig_entry.pc == block { orig_entry.page_and_len >> 16 } else { 0 };
                     let at = (ee.pc.wrapping_sub(block) >> 2) as u8;
                     let word = translate_fetch_ram(&ee.cop0, ee.pc)
                         .and_then(|from| bus.fast_ram()?.get(from as usize..)?.first_chunk())
@@ -1814,13 +2015,51 @@ impl EeJit {
                     }
                     self.drop_block(block);
                     self.stats.groups_refused += 1;
+                    if at > 0 && orig_len > 0 {
+                        self.finish_split_block(
+                            ee,
+                            bus,
+                            block,
+                            orig_len,
+                            target,
+                            stop_pc0,
+                            stop_pc1,
+                            &mut limit,
+                            &mut next_limit_and_sync,
+                        );
+                    }
                 }
                 EXIT_SMC => {
                     let phys = self.ctx.smc_phys as usize;
+                    let block = self.ctx.refused_pc;
+                    let block_slot = ((block >> 2) & DISPATCH_MASK) as usize;
+                    let orig_entry = self.dispatch[block_slot];
+                    let orig_len =
+                        if orig_entry.pc == block { orig_entry.page_and_len >> 16 } else { 0 };
+                    let was_ds = ee.in_delay_slot;
+                    let prev_pc = ee.pc;
+                    let block_end = block.wrapping_add(orig_len.wrapping_mul(4));
                     self.stats.smc_hits += 1;
                     self.invalidate_page(phys >> 12);
                     self.interpret_one(ee, bus);
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
+                    if !was_ds
+                        && orig_len > 0
+                        && (ee.in_delay_slot
+                            || (ee.pc == prev_pc.wrapping_add(4) && ee.pc != block_end))
+                    {
+                        self.finish_split_block(
+                            ee,
+                            bus,
+                            block,
+                            orig_len,
+                            target,
+                            stop_pc0,
+                            stop_pc1,
+                            &mut limit,
+                            &mut next_limit_and_sync,
+                        );
+                    }
                 }
                 _ => {
                     limit = target.min(next_limit_and_sync(&mut ee.cop0, bus));
@@ -2273,20 +2512,22 @@ impl EeJit {
                 let reason = if stub.is_smc { EXIT_SMC } else { EXIT_INTERP_STEP };
                 if stub.is_smc {
                     self.asm.mov_mr32(Reg::Rbp, OFF_SMC_PHYS, Reg::Rax);
+                    self.asm.mov_mi32(Reg::Rbp, OFF_REFUSED_PC, start_pc);
                 }
                 emit_exit_at(&mut self.asm, stub.pc, reason);
                 continue;
             }
             self.asm.mov_mi32(Reg::Rbp, OFF_PC, stub.pc);
             if stub.next_pc_from_br_target {
-                self.asm.mov_rm32(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
-                self.asm.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rax);
+                self.asm.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_BR_TARGET);
+                self.asm.mov_mr32(Reg::Rbp, OFF_NEXT_PC, Reg::Rcx);
             } else {
                 self.asm.mov_mi32(Reg::Rbp, OFF_NEXT_PC, stub.next_pc);
             }
             self.asm.mov_mi8(Reg::Rbp, OFF_IN_DELAY_SLOT, u8::from(stub.in_delay_slot));
             if stub.is_smc {
                 self.asm.mov_mr32(Reg::Rbp, OFF_SMC_PHYS, Reg::Rax);
+                self.asm.mov_mi32(Reg::Rbp, OFF_REFUSED_PC, start_pc);
                 self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_SMC);
             } else {
                 self.asm.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_INTERP_STEP);
@@ -3807,6 +4048,10 @@ fn emit_inline_insn(
                     a.test_ri32(Reg::Rax, status::EXL | status::ERL);
                     a.jcc(Cc::Ne, lbl_done);
                     a.mov_rm32(Reg::Rcx, Reg::Rdx, OFF_COP0_CAUSE);
+                    a.and_ri32(Reg::Rcx, !ps2_ee::cop0::cause::IP_TIMER);
+                    a.movzx_rm8(Reg::Rsi, Reg::Rdx, OFF_COP0_TIMER_PENDING);
+                    a.shl_ri32(Reg::Rsi, 15);
+                    a.or_rr32(Reg::Rcx, Reg::Rsi);
                     a.and_rr64(Reg::Rax, Reg::Rcx);
                     a.test_ri32(Reg::Rax, 0x8C00);
                     a.jcc(Cc::Ne, lbl_irq_exit);
@@ -5755,24 +6000,43 @@ fn vcallms_addr(word: u32) -> u16 {
 }
 
 /// Puts a `VCALLMS` off: [`JitContext::bus`] or `vu0_start_and_exec_cop2` runs it
-/// with the cycle noted here. Clamps live `R14` temporarily to `now + vu0_slice`
-/// without shortening `ctx.limit`/`ctx.end`, so if a following COP2 op finishes VU0
-/// inline, the un-clamped limit is restored with zero phantom slice exits.
+/// with the cycle noted here. Updates `ctx.end`, `ctx.limit`, `ctx.exact_limit`,
+/// and live `R14` inline matching [`JitContext::follow_deadline`] so chained blocks
+/// and `EXIT_UNCOMPILED` exits observe the exact same deadline.
 fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: i32, lbl_helper: Label) {
     a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_SLICE);
     a.test_rr64(Reg::Rdx, Reg::Rdx);
     a.jcc(Cc::E, lbl_helper);
     a.lea_mem(Reg::Rax, Reg::R13, cycles_before);
     a.add_rr64(Reg::Rdx, Reg::Rax);
-    a.cmp_rr64(Reg::Rdx, Reg::R14);
-    let lbl_keep_limit = a.new_label();
-    a.jcc(Cc::Ae, lbl_keep_limit);
-    a.mov_rr64(Reg::R14, Reg::Rdx);
-    a.bind(lbl_keep_limit);
     a.mov_mr64(Reg::Rbp, OFF_VU0_CALL_AT, Reg::Rax);
     a.mov_mi32(Reg::Rbp, OFF_VU0_CALL_ADDR, u32::from(vcallms_addr(word)));
     a.mov_mi8(Reg::Rbp, OFF_VU0_CALL_DUE, 1);
     a.mov_mi8(Reg::Rbp, OFF_VU0_BUSY, VU0_RUNS);
+    let lbl_keep_limit = a.new_label();
+    let lbl_exact = a.new_label();
+    let lbl_no_underflow = a.new_label();
+    a.cmp_rm64(Reg::Rdx, Reg::Rbp, OFF_END);
+    a.jcc(Cc::Ae, lbl_keep_limit);
+    a.mov_mr64(Reg::Rbp, OFF_END, Reg::Rdx);
+    a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
+    a.jcc(Cc::E, lbl_exact);
+    a.lea_mem(Reg::Rcx, Reg::Rdx, MAX_BLOCK_INSNS as i32);
+    a.cmp_rm64(Reg::Rcx, Reg::Rbp, OFF_HARD_CAP);
+    a.jcc(Cc::A, lbl_exact);
+    a.mov_mi8(Reg::Rbp, OFF_EXACT_LIMIT, 0);
+    a.mov_mr64(Reg::Rbp, OFF_LIMIT, Reg::Rdx);
+    a.mov_rr64(Reg::R14, Reg::Rdx);
+    a.jmp(lbl_keep_limit);
+    a.bind(lbl_exact);
+    a.mov_mi8(Reg::Rbp, OFF_EXACT_LIMIT, 1);
+    a.sub_ri64(Reg::Rdx, MAX_BLOCK_INSNS as i32);
+    a.jcc(Cc::Ae, lbl_no_underflow);
+    a.xor_rr32(Reg::Rdx, Reg::Rdx);
+    a.bind(lbl_no_underflow);
+    a.mov_mr64(Reg::Rbp, OFF_LIMIT, Reg::Rdx);
+    a.mov_rr64(Reg::R14, Reg::Rdx);
+    a.bind(lbl_keep_limit);
 }
 
 /// Computes a bitmask of instruction indices in `words` whose COP2 FMAC
@@ -6838,11 +7102,11 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         && let Some((v, next_tick)) = bus.fast_read32_io(phys, now)
     {
         if rt != 0 {
-            gprs[rt] = if opc == op::LW {
-                Reg128::from_u64(i64::from(v as i32) as u64)
+            gprs[rt].set_lo_u64(if opc == op::LW {
+                i64::from(v as i32) as u64
             } else {
-                Reg128::from_u64(u64::from(v))
-            };
+                u64::from(v)
+            });
         }
         if phys == ctx.poll_phys
             && v == ctx.poll_val
@@ -6951,14 +7215,14 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
     };
     if quiet {
         ctx.poll_streak = 0;
-        return u32::from(ctx.leaves_for_dma(bus, phys, now));
+        return u32::from(ctx.leaves_for_dma(bus, now));
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     // VIF0 can have started a program, or VU0 ended one.
     ctx.vu0_busy = bus.vu0_busy();
     let after = bus.jit_signal_state();
     let dma_wrote = bus.has_dirty_ram_pages();
-    if after != before || ctx.leaves_for_dma(bus, phys, now) {
+    if after != before || ctx.leaves_for_dma(bus, now) {
         ctx.poll_streak = 0;
         return 1;
     }
@@ -7044,7 +7308,7 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
         _ => 0,
     };
     if quiet {
-        return u32::from(ctx.leaves_for_dma(bus, phys, now));
+        return u32::from(ctx.leaves_for_dma(bus, now));
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
     // VIF0 can have started a program, or VU0 ended one.
@@ -7053,7 +7317,7 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
     let goes_on = after.0 == before.0
         && cost == 0
         && (after.1 == before.1 || ctx.goes_on_to(after.1, now))
-        && !ctx.leaves_for_dma(bus, phys, now);
+        && !ctx.leaves_for_dma(bus, now);
     u32::from(!goes_on)
 }
 
@@ -10815,6 +11079,448 @@ mod tests {
             fast.0, exact.0,
             "fast_math must preserve exact 1 cycle/insn timing ({} vs {})",
             fast.0, exact.0
+        );
+    }
+
+    fn assert_ee_and_ram_identical(a: &Ee, ram_a: &[u8], b: &Ee, ram_b: &[u8], label: &str) {
+        assert_eq!(a.at, b.at, "{label}: cycle mismatch");
+        assert_eq!(a.pc, b.pc, "{label}: pc mismatch");
+        assert_eq!(a.next_pc, b.next_pc, "{label}: next_pc mismatch");
+        assert_eq!(a.in_delay_slot, b.in_delay_slot, "{label}: delay-slot mismatch");
+        assert_eq!(a.gpr, b.gpr, "{label}: gpr mismatch");
+        assert_eq!(
+            (a.hi, a.lo, a.hi1, a.lo1, a.sa),
+            (b.hi, b.lo, b.hi1, b.lo1, b.sa),
+            "{label}: hi/lo/sa mismatch"
+        );
+        assert_eq!(a.cop0.timer.count, b.cop0.timer.count, "{label}: COP0.Count mismatch");
+        assert_eq!(a.cop0.random, b.cop0.random, "{label}: COP0.Random mismatch");
+        assert_eq!(a.cop0.status, b.cop0.status, "{label}: COP0.Status mismatch");
+        assert_eq!(a.cop0.cause, b.cop0.cause, "{label}: COP0.Cause mismatch");
+        assert!(ram_a == ram_b, "{label}: RAM mismatch");
+    }
+
+    #[test]
+    fn invalidate_all_mid_run_matches_continuous_on_refused_group_and_smc_near_limit() {
+        // Part 1: mid-block EXIT_REFUSED near a soft slice limit must finish the
+        // original block instead of exiting run_slice early at the refused access.
+        let worker = [
+            0x2421_0001, // addiu $1, $1, 1
+            0x2421_0001, // addiu $1, $1, 1
+            0x2421_0001, // addiu $1, $1, 1
+            0x2421_0001, // addiu $1, $1, 1
+            0x8C82_0000, // lw    $2, 0($4)   (Group base $4 at cycles_before = 4)
+            0x8C83_0004, // lw    $3, 4($4)
+            0x00A2_2821, // addu  $5, $5, $2
+            0x00A3_2821, // addu  $5, $5, $3
+            0x03E0_0008, // jr    $31
+            0x0000_0000, // nop
+        ];
+        let idle = [0x1000_FFFF, 0];
+        let data = [0x1111_2222u32, 0x3333_4444];
+
+        let mut bus_cont = TestBus::new();
+        let mut bus_reload = TestBus::new();
+        for bus in [&mut bus_cont, &mut bus_reload] {
+            bus.write_words(0x0010_0000, &worker);
+            bus.write_words(0x0010_0100, &idle);
+            bus.write_words(0x0020_0000, &data);
+        }
+
+        let mut ee_cont = Ee::new();
+        ee_cont.cop0.timer.compare = 0x1000_0000;
+        let mut ee_reload = ee_cont.clone();
+        let mut jit_cont = EeJit::new().expect("EeJit initializes");
+        let mut jit_reload = EeJit::new().expect("EeJit initializes");
+
+        // Warm up both caches so `worker` refuses the speculative $4 Group twice.
+        for addr in [0x0020_0000u64, 0xFFFF_FFFF_8020_0000, 0x0020_0000] {
+            for (ee, bus, jit) in [
+                (&mut ee_cont, &mut bus_cont, &mut jit_cont),
+                (&mut ee_reload, &mut bus_reload, &mut jit_reload),
+            ] {
+                ee.pc = 0x8010_0000;
+                ee.next_pc = 0x8010_0004;
+                ee.in_delay_slot = false;
+                ee.gpr[4] = Reg128::from_u64(addr);
+                ee.gpr[31] = Reg128::from_u64(0xFFFF_FFFF_8010_0100);
+                let end = ee.at + 12;
+                jit.run_slice(ee, end, u32::MAX, u32::MAX, bus, |_, _| end);
+            }
+        }
+        assert!(jit_cont.stats().groups_refused >= 2);
+
+        // Simulate savestate reload: clear all JIT state on `jit_reload`.
+        jit_reload.invalidate_all();
+
+        // First call after reload compiles `worker` with Group($4, RAM) on `jit_reload`.
+        for (ee, bus, jit) in [
+            (&mut ee_cont, &mut bus_cont, &mut jit_cont),
+            (&mut ee_reload, &mut bus_reload, &mut jit_reload),
+        ] {
+            ee.pc = 0x8010_0000;
+            ee.next_pc = 0x8010_0004;
+            ee.in_delay_slot = false;
+            ee.gpr[4] = Reg128::from_u64(0x0020_0000);
+            ee.gpr[31] = Reg128::from_u64(0xFFFF_FFFF_8010_0100);
+            let end = ee.at + 12;
+            jit.run_slice(ee, end, u32::MAX, u32::MAX, bus, |_, _| end);
+        }
+
+        // Second call uses KSEG0 near a soft limit (`limit = start + 3`, `target = start + 1000`),
+        // triggering mid-block EXIT_REFUSED at `start + 4 > limit` on `jit_reload` only.
+        let refused_before = jit_reload.stats().groups_refused;
+        for (ee, bus, jit) in [
+            (&mut ee_cont, &mut bus_cont, &mut jit_cont),
+            (&mut ee_reload, &mut bus_reload, &mut jit_reload),
+        ] {
+            ee.pc = 0x8010_0000;
+            ee.next_pc = 0x8010_0004;
+            ee.in_delay_slot = false;
+            ee.gpr[4] = Reg128::from_u64(0xFFFF_FFFF_8020_0000);
+            ee.gpr[31] = Reg128::from_u64(0xFFFF_FFFF_8010_0100);
+            let soft_limit = ee.at + 3;
+            let target = ee.at + 1_000;
+            jit.run_slice(ee, target, u32::MAX, u32::MAX, bus, |_, _| soft_limit);
+        }
+        assert!(jit_reload.stats().groups_refused > refused_before);
+        assert_ee_and_ram_identical(
+            &ee_cont,
+            &bus_cont.ram,
+            &ee_reload,
+            &bus_reload.ram,
+            "EXIT_REFUSED",
+        );
+
+        // Part 2: mid-block EXIT_SMC on a stale code word near a soft slice limit
+        // must finish the original block to match a freshly invalidated cache.
+        let overlay_stub = [0x03E0_0008, 0];
+        let writer = [
+            0x2421_0001, // addiu $1, $1, 1
+            0x2421_0001, // addiu $1, $1, 1
+            0x2421_0001, // addiu $1, $1, 1
+            0x2421_0001, // addiu $1, $1, 1
+            0xAC82_0000, // sw    $2, 0($4)   (hits stale code word at 0x0010_2000)
+            0x2421_0001, // addiu $1, $1, 1
+            0x2421_0001, // addiu $1, $1, 1
+            0x2421_0001, // addiu $1, $1, 1
+            0x03E0_0008, // jr    $31
+            0x0000_0000, // nop
+        ];
+        for bus in [&mut bus_cont, &mut bus_reload] {
+            bus.write_words(0x0010_2000, &overlay_stub);
+            bus.write_words(0x0010_3000, &writer);
+        }
+        for (ee, bus, jit) in [
+            (&mut ee_cont, &mut bus_cont, &mut jit_cont),
+            (&mut ee_reload, &mut bus_reload, &mut jit_reload),
+        ] {
+            ee.pc = 0x8010_2000;
+            ee.next_pc = 0x8010_2004;
+            ee.in_delay_slot = false;
+            ee.gpr[31] = Reg128::from_u64(0xFFFF_FFFF_8010_0100);
+            let end = ee.at + 4;
+            jit.run_slice(ee, end, u32::MAX, u32::MAX, bus, |_, _| end);
+        }
+
+        // Reload clears `code_word_bitmap` on `jit_reload`, while `jit_cont` keeps 0x10_2000.
+        jit_reload.invalidate_all();
+
+        let smc_before_cont = jit_cont.stats().smc_hits;
+        let smc_before_reload = jit_reload.stats().smc_hits;
+        for (ee, bus, jit) in [
+            (&mut ee_cont, &mut bus_cont, &mut jit_cont),
+            (&mut ee_reload, &mut bus_reload, &mut jit_reload),
+        ] {
+            ee.pc = 0x8010_3000;
+            ee.next_pc = 0x8010_3004;
+            ee.in_delay_slot = false;
+            ee.gpr[2] = Reg128::from_u64(0x1234_5678);
+            ee.gpr[4] = Reg128::from_u64(0x0010_2000);
+            ee.gpr[31] = Reg128::from_u64(0xFFFF_FFFF_8010_0100);
+            let soft_limit = ee.at + 3;
+            let target = ee.at + 1_000;
+            jit.run_slice(ee, target, u32::MAX, u32::MAX, bus, |_, _| soft_limit);
+        }
+        assert!(jit_cont.stats().smc_hits > smc_before_cont);
+        assert_eq!(jit_reload.stats().smc_hits, smc_before_reload);
+        assert_ee_and_ram_identical(
+            &ee_cont,
+            &bus_cont.ram,
+            &ee_reload,
+            &bus_reload.ram,
+            "EXIT_SMC",
+        );
+    }
+
+    #[test]
+    fn invalidate_all_mid_run_matches_continuous_on_poll_streak_ei_timer_and_vcallms() {
+        // Part 1: poll_streak / poll_last_cycle must not carry across slice boundaries or reloads.
+        let poll_prog = [
+            0x3C01_B000, // lui   $1, 0xB000
+            0x3421_F000, // ori   $1, $1, 0xF000 (phys 0x1000_F000 = INTC_STAT)
+            0x8C22_0000, // lw    $2, 0($1)
+            0x2463_0001, // addiu $3, $3, 1
+            0x1040_FFFD, // beq   $2, $0, -3
+            0x0000_0000, // nop
+        ];
+        let mut bus_cont = TestBus::new();
+        let mut bus_reload = TestBus::new();
+        bus_cont.write_words(0x0010_0000, &poll_prog);
+        bus_reload.write_words(0x0010_0000, &poll_prog);
+
+        let mut ee_cont = Ee::new();
+        ee_cont.pc = 0x8010_0000;
+        ee_cont.next_pc = 0x8010_0004;
+        ee_cont.cop0.timer.compare = 0x1000_0000;
+        let mut jit_cont = EeJit::new().expect("EeJit initializes");
+        // Slice 1 ends after 2 poll reads (which previously left poll_streak == 2 in ctx).
+        jit_cont.run_slice(&mut ee_cont, 10_000, u32::MAX, u32::MAX, &mut bus_cont, |_, _| 10);
+
+        let mut ee_reload = ee_cont.clone();
+        let mut jit_reload = EeJit::new().expect("EeJit initializes");
+        jit_reload.invalidate_all();
+
+        let soft_limit = ee_cont.at + 200;
+        let target = ee_cont.at + 10_000;
+        jit_cont
+            .run_slice(&mut ee_cont, target, u32::MAX, u32::MAX, &mut bus_cont, |_, _| soft_limit);
+        jit_reload.run_slice(
+            &mut ee_reload,
+            target,
+            u32::MAX,
+            u32::MAX,
+            &mut bus_reload,
+            |_, _| soft_limit,
+        );
+        assert_ee_and_ram_identical(
+            &ee_cont,
+            &bus_cont.ram,
+            &ee_reload,
+            &bus_reload.ram,
+            "poll_streak",
+        );
+
+        // Part 2: EI with COP0 timer.pending == true must exit identically whether
+        // the next block is chained (warm) or uncompiled (cold after invalidate_all).
+        let ei_block = [
+            0x4200_0038, // ei
+            0x0804_0008, // j     0x8010_0020
+            0x0000_0000, // nop
+        ];
+        let after_ei = [
+            0x2442_0001, // addiu $2, $2, 1
+            0x1000_FFFF, // beq   $0, $0, -1
+            0x0000_0000, // nop
+        ];
+        let irq_handler = [
+            0x2403_0077, // addiu $3, $0, 0x77
+            0x1000_FFFF, // beq   $0, $0, -1
+            0x0000_0000, // nop
+        ];
+        let mut bus_ei_cont = TestBus::new();
+        let mut bus_ei_reload = TestBus::new();
+        for bus in [&mut bus_ei_cont, &mut bus_ei_reload] {
+            bus.write_words(0x0010_0000, &ei_block);
+            bus.write_words(0x0010_0020, &after_ei);
+            bus.write_words(0x0000_0200, &irq_handler);
+        }
+        let mut jit_ei_cont = EeJit::new().expect("EeJit initializes");
+        let mut jit_ei_reload = EeJit::new().expect("EeJit initializes");
+        // Warm up `jit_ei_cont` so `ei_block` chains directly to `after_ei` (budget > 64).
+        let mut ee_warm = Ee::new();
+        ee_warm.pc = 0x8010_0000;
+        ee_warm.next_pc = 0x8010_0004;
+        ee_warm.cop0.status = status::IE | status::IM_TIMER;
+        ee_warm.cop0.timer.compare = 0x1000_0000;
+        jit_ei_cont.run_slice(&mut ee_warm, 200, u32::MAX, u32::MAX, &mut bus_ei_cont, |_, _| 200);
+
+        let mut ee_ei_cont = Ee::new();
+        ee_ei_cont.pc = 0x8010_0000;
+        ee_ei_cont.next_pc = 0x8010_0004;
+        ee_ei_cont.cop0.status = status::IE | status::IM_TIMER;
+        ee_ei_cont.cop0.timer.compare = 0x1000_0000;
+        ee_ei_cont.cop0.timer.pending = true;
+        let mut ee_ei_reload = ee_ei_cont.clone();
+        jit_ei_reload.invalidate_all();
+
+        jit_ei_cont.run_slice(
+            &mut ee_ei_cont,
+            200,
+            u32::MAX,
+            u32::MAX,
+            &mut bus_ei_cont,
+            |_, _| 200,
+        );
+        jit_ei_reload.run_slice(
+            &mut ee_ei_reload,
+            200,
+            u32::MAX,
+            u32::MAX,
+            &mut bus_ei_reload,
+            |_, _| 200,
+        );
+        assert_eq!(
+            ee_ei_cont.gpr[2].lo_u64(),
+            0,
+            "EI must take pending COP0 timer IRQ before chaining"
+        );
+        assert_eq!(ee_ei_cont.gpr[3].lo_u64(), 0x77, "COP0 timer IRQ handler must execute");
+        assert_ee_and_ram_identical(
+            &ee_ei_cont,
+            &bus_ei_cont.ram,
+            &ee_ei_reload,
+            &bus_ei_reload.ram,
+            "EI timer.pending",
+        );
+
+        // Part 3: deferred VCALLMS followed by a chained idle self-loop must honor
+        // the shortened `call_at + vu0_slice` deadline identically to EXIT_UNCOMPILED.
+        let vcall_block = [
+            0x4A00_0238, // vcallms 0x40
+            0x0804_0004, // j       0x8010_0010
+            0x0000_0000, // nop
+        ];
+        let idle = [0x1000_FFFF, 0];
+        let mut bus_v_cont = Vu0MockBus::new();
+        let mut bus_v_reload = Vu0MockBus::new();
+        for bus in [&mut bus_v_cont, &mut bus_v_reload] {
+            bus.vu0_slice = 200;
+            bus.write_words(0x0010_0000, &vcall_block);
+            bus.write_words(0x0010_0010, &idle);
+        }
+        let mut jit_v_cont = EeJit::new().expect("EeJit initializes");
+        let mut jit_v_reload = EeJit::new().expect("EeJit initializes");
+        // Warm up `jit_v_cont` so `vcall_block` chains directly to `idle`.
+        let mut ee_vwarm = Ee::new();
+        ee_vwarm.pc = 0x8010_0000;
+        ee_vwarm.next_pc = 0x8010_0004;
+        ee_vwarm.cop0.status = status::CU2;
+        ee_vwarm.cop0.timer.compare = 0x1000_0000;
+        bus_v_cont.deadline = Cycle::MAX;
+        jit_v_cont.run_slice(&mut ee_vwarm, 1_000, u32::MAX, u32::MAX, &mut bus_v_cont, |_, b| {
+            b.deadline
+        });
+
+        bus_v_cont.deadline = Cycle::MAX;
+        bus_v_cont.vu0_calls.clear();
+        bus_v_reload.deadline = Cycle::MAX;
+        bus_v_reload.vu0_calls.clear();
+        let mut ee_v_cont = Ee::new();
+        (ee_v_cont.at, ee_v_cont.cop0.timer.at) = (10_000, 10_000);
+        ee_v_cont.pc = 0x8010_0000;
+        ee_v_cont.next_pc = 0x8010_0004;
+        ee_v_cont.cop0.status = status::CU2;
+        ee_v_cont.cop0.timer.compare = 0x1000_0000;
+        let mut ee_v_reload = ee_v_cont.clone();
+        jit_v_reload.invalidate_all();
+
+        jit_v_cont.run_slice(
+            &mut ee_v_cont,
+            11_000,
+            u32::MAX,
+            u32::MAX,
+            &mut bus_v_cont,
+            |_, b| b.deadline,
+        );
+        jit_v_reload.run_slice(
+            &mut ee_v_reload,
+            11_000,
+            u32::MAX,
+            u32::MAX,
+            &mut bus_v_reload,
+            |_, b| b.deadline,
+        );
+        assert_eq!(
+            ee_v_cont.at, 10_200,
+            "chained idle loop after VCALLMS must stop at call_at + vu0_slice"
+        );
+        assert_ee_and_ram_identical(
+            &ee_v_cont,
+            &bus_v_cont.ram,
+            &ee_v_reload,
+            &bus_v_reload.ram,
+            "VCALLMS + idle loop",
+        );
+
+        // Part 4: mid-block EXIT_REFUSED on a pollable EE status register must update
+        // `poll_streak` identically to `jit_io_load_helper` across `invalidate_all()`.
+        let refused_poll = [
+            0x2463_0001, // addiu $3, $3, 1   (at = 0)
+            0x8C82_0000, // lw    $2, 0($4)   (at = 1: Group base $4 -> EXIT_REFUSED on cold)
+            0x8C85_0000, // lw    $5, 0($4)   (second access through $4 forms a bases::Group)
+            0x1040_FFFC, // beq   $2, $0, -4  (loop back to 0x8010_0000)
+            0x0000_0000, // nop
+            0x1000_FFFF, // beq   $0, $0, -1  (exit idle when $2 != 0)
+            0x0000_0000, // nop
+        ];
+        let mut bus_rp_cont = TestBus::new();
+        let mut bus_rp_reload = TestBus::new();
+        for bus in [&mut bus_rp_cont, &mut bus_rp_reload] {
+            bus.write_words(0x0010_0000, &refused_poll);
+            bus.write_words(0x0020_0000, &[1]);
+        }
+
+        let mut jit_rp_cont = EeJit::new().expect("EeJit initializes");
+        let mut jit_rp_reload = EeJit::new().expect("EeJit initializes");
+
+        // Warm up `jit_rp_cont`: compile with RAM ($4 = 0x20_0000), then refuse with I/O.
+        for addr in [0x0020_0000u64, 0xFFFF_FFFF_B000_F000] {
+            let mut ee_rp_warm = Ee::new();
+            ee_rp_warm.pc = 0x8010_0000;
+            ee_rp_warm.next_pc = 0x8010_0004;
+            ee_rp_warm.gpr[4] = Reg128::from_u64(addr);
+            ee_rp_warm.cop0.timer.compare = 0x1000_0000;
+            jit_rp_cont.run_slice(
+                &mut ee_rp_warm,
+                10_000,
+                u32::MAX,
+                u32::MAX,
+                &mut bus_rp_cont,
+                |_, _| 200,
+            );
+        }
+        assert!(jit_rp_cont.stats().groups_refused >= 1);
+
+        // Simulate reload, then call once with RAM so `jit_rp_reload` speculates Group($4, RAM).
+        jit_rp_reload.invalidate_all();
+        let mut ee_rp_cont = Ee::new();
+        ee_rp_cont.cop0.timer.compare = 0x1000_0000;
+        let mut ee_rp_reload = ee_rp_cont.clone();
+        for (ee, bus, jit) in [
+            (&mut ee_rp_cont, &mut bus_rp_cont, &mut jit_rp_cont),
+            (&mut ee_rp_reload, &mut bus_rp_reload, &mut jit_rp_reload),
+        ] {
+            ee.pc = 0x8010_0000;
+            ee.next_pc = 0x8010_0004;
+            ee.in_delay_slot = false;
+            ee.gpr[4] = Reg128::from_u64(0x0020_0000);
+            let end = ee.at + 8;
+            jit.run_slice(ee, end, u32::MAX, u32::MAX, bus, |_, _| end);
+        }
+
+        // Poll INTC_STAT (`0xB000_F000`): `jit_rp_reload` hits EXIT_REFUSED at `at = 1`
+        // and runs `finish_split_block`, matching `jit_rp_cont`'s `poll_streak` tracking.
+        let refused_before = jit_rp_reload.stats().groups_refused;
+        for (ee, bus, jit) in [
+            (&mut ee_rp_cont, &mut bus_rp_cont, &mut jit_rp_cont),
+            (&mut ee_rp_reload, &mut bus_rp_reload, &mut jit_rp_reload),
+        ] {
+            ee.pc = 0x8010_0000;
+            ee.next_pc = 0x8010_0004;
+            ee.in_delay_slot = false;
+            ee.gpr[4] = Reg128::from_u64(0xFFFF_FFFF_B000_F000);
+            let soft_limit = ee.at + 200;
+            let target = ee.at + 10_000;
+            jit.run_slice(ee, target, u32::MAX, u32::MAX, bus, |_, _| soft_limit);
+        }
+        assert!(jit_rp_reload.stats().groups_refused > refused_before);
+        assert_ee_and_ram_identical(
+            &ee_rp_cont,
+            &bus_rp_cont.ram,
+            &ee_rp_reload,
+            &bus_rp_reload.ram,
+            "refused poll_streak",
         );
     }
 }

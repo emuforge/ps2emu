@@ -4224,6 +4224,7 @@ impl Machine {
         staged.iop_jit = std::mem::take(&mut self.iop_jit);
         staged.gfx.adopt_worker(&mut self.gfx);
         staged.iop_jit.invalidate_all();
+        staged.iop.dirty_ram_pages = [0; 8];
         staged.bus.dma_dirty_pages.clear();
         // Preserve any attached hardware GS backend (e.g. Vulkan) across state
         // loads and upload the loaded VRAM + CLUT cache to the GPU.
@@ -4897,6 +4898,7 @@ impl Machine {
         self.ee_jit.invalidate_all();
         self.vu_jits.invalidate_all();
         self.iop_jit.invalidate_all();
+        self.iop.dirty_ram_pages = [0; 8];
         self.bus.dma_dirty_pages.clear();
     }
 
@@ -9882,5 +9884,62 @@ mod tests {
 
         assert!(!m.bus.channels[EeChannel::Vif1 as usize].active());
         assert_eq!(&m.vus.vu1.data[0..16], &payload.to_le_bytes());
+    }
+
+    #[test]
+    fn jit_savestate_reload_matches_continuous_across_vu0_release_and_gfx_modes() {
+        let entry = 0x0010_0000u32;
+        let program = encode_words(&[
+            lui(8, 0x0020), // 00: $t0 = 0x0020_0000
+            addiu(9, 0, 0), // 04: $t1 = 0
+            0x4A00_0038,    // 08: vcallms 0 (runs 2-cycle VU0 E+M block)
+            0x48A8_2001,    // 0C: qmtc2.i vf04, $t0 (exercises release_at_end + vu0_has_m_bit)
+            addiu(9, 9, 1), // 10: $t1 += 1
+            sw(9, 8, 0),    // 14: [0x0020_0000] = $t1
+            beq(0, 0, -5),  // 18: loop back to 0x08
+            0,              // 1C: nop
+        ]);
+        let elf = elf::build_test_elf(entry, &[(entry, &program, program.len() as u32)]);
+        // VU0 pair 0: VADD.xyzw vf03, vf01, vf02 with E + M bits; pair 1: NOP.
+        let vadd_em = (0xFu32 << 21) | (2 << 16) | (1 << 11) | (3 << 6) | 0x28 | (3 << 29);
+        let u_nop = 0x0000_02FFu32;
+        let l_nop = 0x8000_033Cu32;
+
+        for mode in [GfxMode::Lockstep, GfxMode::Threaded] {
+            let setup = || {
+                let mut m = Machine::new(PowerOn::default(), false);
+                m.set_cpu_mode(CpuMode::Jit);
+                m.set_gfx_mode(mode);
+                m.load_elf(&elf).expect("ELF loads");
+                m.ee.cop0.status |= ps2_ee::cop0::status::CU2;
+                m.vus.vu0.vf[1] = [f32::to_bits(1.5), 0, 0, f32::to_bits(1.0)];
+                m.vus.vu0.vf[2] = [f32::to_bits(2.5), 0, 0, f32::to_bits(1.0)];
+                m.vus.vu0.write_micro_pair(0, vadd_em, l_nop);
+                m.vus.vu0.write_micro_pair(1, u_nop, l_nop);
+                m.vus.vu0.code_gen.0 = 1;
+                m
+            };
+
+            let mut a = setup();
+            let _ = a.run_headless(1, Some(20_000), None);
+            let state = a.save_state();
+            let _ = a.run_headless(1, Some(20_000), None);
+
+            let mut b = setup();
+            let _ = b.run_headless(1, Some(50_000), None);
+            b.load_all(&state).expect("reload succeeds");
+            assert_eq!(
+                b.iop.dirty_ram_pages, [0; 8],
+                "load_all must clear iop.dirty_ram_pages after invalidating iop_jit"
+            );
+            let _ = b.run_headless(1, Some(20_000), None);
+
+            assert_eq!(a.now, b.now, "cycle diverged on reload ({mode:?})");
+            assert_eq!(a.pc(), b.pc(), "PC diverged on reload ({mode:?})");
+            assert_eq!(a.ram(), b.ram(), "RAM diverged on reload ({mode:?})");
+            assert_eq!(a.save_state(), b.save_state(), "full state diverged ({mode:?})");
+            let count = u32::from_le_bytes(a.ram()[0x0020_0000..0x0020_0004].try_into().unwrap());
+            assert!(count > 100, "VU0 release loop should execute many iterations ({mode:?})");
+        }
     }
 }

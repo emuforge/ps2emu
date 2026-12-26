@@ -1258,7 +1258,6 @@ fn configure_boundary_machine(
     render_config: GsRenderConfig,
     memcard: bool,
     memcard_file: Option<&str>,
-    has_presses: bool,
 ) -> Result<(), String> {
     machine.set_headless(false);
     machine.set_cpu_mode(cpu_mode);
@@ -1275,7 +1274,6 @@ fn configure_boundary_machine(
     }
     // Always connect a DualShock 2 in port 0 so both firmware and built-in BIOS
     // observe an attached controller regardless of whether `--press` is passed.
-    let _ = has_presses;
     machine.sio2.pads[0] = Pad::dualshock2();
     if use_vulkan {
         let vk = VulkanGsBackend::new(render_config)?;
@@ -1843,8 +1841,6 @@ pub fn run_boundary_diff(request: BoundaryRequest<'_>) -> Result<String, String>
         let _ = validate_user_elf(request.elf_bytes)?;
     }
 
-    let has_presses = !request.presses.is_empty();
-
     // 1. Run local firmware side.
     let mut fw_log = BoundaryLog::default();
     let mut fw_machine = Machine::with_settings(request.settings);
@@ -1856,7 +1852,6 @@ pub fn run_boundary_diff(request: BoundaryRequest<'_>) -> Result<String, String>
         request.render_config,
         request.memcard,
         request.memcard_file,
-        has_presses,
     )?;
     // Always install the validated 4 MB ROM before loading a saved state
     // (savestates intentionally exclude the 4 MB ROM image).
@@ -1928,7 +1923,6 @@ pub fn run_boundary_diff(request: BoundaryRequest<'_>) -> Result<String, String>
         request.render_config,
         request.memcard,
         request.memcard_file,
-        has_presses,
     )?;
     if request.direct_boot {
         let _ = ours_machine.boot_bios(request.settings.power_on);

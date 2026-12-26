@@ -1055,6 +1055,8 @@ impl Link {
         pipe.at = now;
         // A frame ends whole and a state is saved between frames, so this needs no saving.
         self.last_poll = 0;
+        self.quiet = 0;
+        self.same_taken = false;
         self.busy = pipe.vu_busy()
             || pipe.vif.can_step()
             || !pipe.vif_in.items.is_empty()

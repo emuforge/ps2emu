@@ -91,7 +91,7 @@ impl VuJit {
 
     /// Conservatively reports that VU0 code may contain an `M` bit in fallback mode.
     #[inline]
-    pub fn vu0_has_m_bit(&self, _vu: &ps2_vu::Vu) -> bool {
+    pub fn vu0_has_m_bit(&mut self, _vu: &ps2_vu::Vu) -> bool {
         true
     }
 

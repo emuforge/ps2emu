@@ -936,7 +936,7 @@ impl VuJit {
 
     /// Conservatively reports that VU0 code may contain an `M` bit on AArch64.
     #[inline]
-    pub fn vu0_has_m_bit(&self, _vu: &Vu) -> bool {
+    pub fn vu0_has_m_bit(&mut self, _vu: &Vu) -> bool {
         true
     }
 
@@ -965,22 +965,31 @@ impl VuJit {
     /// Runs VU0 to its program's end when that is one block and a waiting `QMTC2.I` to `vf`
     /// can proceed after the `E`-bit pair. Returns the cycle at which `QMTC2.I` may proceed.
     pub fn run_to_end_with_release(&mut self, vu: &mut Vu, vf: u8, limit: Cycle) -> Option<Cycle> {
-        if self.cached_code_gen != vu.code_gen.0 || vu.e_delay || vu.branch_pending || vu.fdiv.busy
+        if !vu.running
+            || vu.interlock_released
+            || vu.e_delay
+            || vu.branch_pending
+            || vu.fdiv.busy
+            || vu.code.len() != self.unit.mem_len()
+            || vu.data.len() != self.unit.mem_len()
         {
             return None;
         }
+        if self.cached_code_gen != vu.code_gen.0 || self.programs.is_empty() {
+            self.select_or_create_program(&vu.code);
+            self.cached_code_gen = vu.code_gen.0;
+        }
         let tpc = vu.tpc & self.code_mask;
+        let slot = usize::from(tpc >> 3);
+        if self.programs[self.active_prog].dispatch[slot] == self.exit_uncompiled_trampoline {
+            let _ = self.compile_block(&vu.code, tpc);
+        }
         let block = *self.programs.get(self.active_prog)?.release_at_end.get(&tpc)?;
         let end = vu.at + u64::from(block.cycles);
-        if !vu.running
-            || vu.interlock_released
-            || end > limit
-            || ((block.delay_uses >> (vf & 0x1F)) & 1) != 0
-        {
+        if end > limit || ((block.delay_uses >> (vf & 0x1F)) & 1) != 0 {
             return None;
         }
         if !vu.fmac.is_active() {
-            let slot = usize::from(tpc >> 3);
             let ptr = self.programs[self.active_prog].dispatch[slot];
             if ptr != self.exit_uncompiled_trampoline && ptr != self.exit_interp_trampoline {
                 self.run_vu0_single_block_fast(vu, ptr, tpc, end);
@@ -7618,39 +7627,38 @@ mod tests {
         let u_addw = |dest: FieldMask, fd: u8, fs: u8, ft: u8| s1_u(dest, ft, fs, fd, 0x03);
         let u_subw = |dest: FieldMask, fd: u8, fs: u8, ft: u8| s1_u(dest, ft, fs, fd, 0x07);
         let u_mulq = |dest: FieldMask, fd: u8, fs: u8| s1_u(dest, 0, fs, fd, 0x1C);
-        let enc_imm12 =
-            |imm12: u16| u32::from(imm12 & 0x07FF) | (u32::from(imm12 & 0x0800) << 10);
+        let enc_imm12 = |imm12: u16| u32::from(imm12 & 0x07FF) | (u32::from(imm12 & 0x0800) << 10);
         let l_fsset = |imm12: u16| (0x15u32 << 25) | enc_imm12(imm12);
         let l_fsand =
             |it: u8, imm12: u16| (0x16u32 << 25) | (u32::from(it) << 16) | enc_imm12(imm12);
         let l_b = |off: i16| (0x20u32 << 25) | (u32::from(off as u16) & 0x07FF);
 
         let prog: &[(u32, u32)] = &[
-            (u_add(FieldMask::XYZ, 10, 1, 2), l_nop),             // 0 (T-3): neg
-            (u_add(FieldMask::XYZ, 11, 1, 2), l_nop),             // 1 (T-2): neg
-            (u_add(FieldMask::XYZ, 12, 1, 2), l_nop),             // 2 (T-1): neg
-            (u_mulq(FieldMask(0b1100), 6, 6), l_fsset(0)),        // 3 (T+0): neg MulQ | FSSET 0
-            (u_addw(FieldMask::XYZ, 0, 17, 5), l_nop),            // 4 (T+1): pos (or neg)
-            (u_addw(FieldMask::XYZ, 0, 18, 5), l_nop),            // 5 (T+2): pos
-            (u_subw(FieldMask(0b0110), 0, 18, 5), l_nop),         // 6 (T+3): neg (-1.5)
-            (u_nop, l_nop),                                       // 7 (T+4)
-            (u_subw(FieldMask::Z, 8, 6, 5), l_nop),               // 8 (T+5)
-            (u_addw(FieldMask::Z, 9, 6, 5), l_fsand(2, 0x0080)),  // 9 (T+6): SS of T+1..T+2
-            (u_nop, l_fsand(3, 0x0002)),                          // 10 (T+7): S of T+3
-            (u_add(FieldMask::XYZ, 10, 1, 2), l_nop),             // 11: neg FMAC before FSSET
-            (u_mulq(FieldMask(0b1100), 6, 6), l_fsset(0)),        // 12: cross-block FSSET 0
-            (u_addw(FieldMask::XYZ, 0, 18, 5), l_b(1)),           // 13: pos | jump to 15
-            (u_addw(FieldMask::XYZ, 0, 18, 5), l_nop),            // 14: delay slot (pos)
-            (u_nop, l_nop),                                       // 15: pc=12 FSSET commits here
-            (u_nop, l_nop),                                       // 16: pc=13 Addw commits here
-            (u_nop, l_fsand(4, 0x0080)),                          // 17: must be 0
-            (u_nop, l_fsset(0x0140)),                             // 18: non-FMAC FSSET US|ZS
-            (u_subw(FieldMask(0b0110), 0, 18, 5), l_nop),         // 19: neg -> ORs SS
-            (u_nop, l_nop),                                       // 20
-            (u_nop, l_nop),                                       // 21
-            (u_nop, l_fsand(5, 0x0FFF)),                          // 22: sees 0x0140 | current
-            (u_nop_e, l_nop),                                     // 23
-            (u_nop, l_fsand(6, 0x0FFF)),                          // 24: sees 0x01C0 | S
+            (u_add(FieldMask::XYZ, 10, 1, 2), l_nop), // 0 (T-3): neg
+            (u_add(FieldMask::XYZ, 11, 1, 2), l_nop), // 1 (T-2): neg
+            (u_add(FieldMask::XYZ, 12, 1, 2), l_nop), // 2 (T-1): neg
+            (u_mulq(FieldMask(0b1100), 6, 6), l_fsset(0)), // 3 (T+0): neg MulQ | FSSET 0
+            (u_addw(FieldMask::XYZ, 0, 17, 5), l_nop), // 4 (T+1): pos (or neg)
+            (u_addw(FieldMask::XYZ, 0, 18, 5), l_nop), // 5 (T+2): pos
+            (u_subw(FieldMask(0b0110), 0, 18, 5), l_nop), // 6 (T+3): neg (-1.5)
+            (u_nop, l_nop),                           // 7 (T+4)
+            (u_subw(FieldMask::Z, 8, 6, 5), l_nop),   // 8 (T+5)
+            (u_addw(FieldMask::Z, 9, 6, 5), l_fsand(2, 0x0080)), // 9 (T+6): SS of T+1..T+2
+            (u_nop, l_fsand(3, 0x0002)),              // 10 (T+7): S of T+3
+            (u_add(FieldMask::XYZ, 10, 1, 2), l_nop), // 11: neg FMAC before FSSET
+            (u_mulq(FieldMask(0b1100), 6, 6), l_fsset(0)), // 12: cross-block FSSET 0
+            (u_addw(FieldMask::XYZ, 0, 18, 5), l_b(1)), // 13: pos | jump to 15
+            (u_addw(FieldMask::XYZ, 0, 18, 5), l_nop), // 14: delay slot (pos)
+            (u_nop, l_nop),                           // 15: pc=12 FSSET commits here
+            (u_nop, l_nop),                           // 16: pc=13 Addw commits here
+            (u_nop, l_fsand(4, 0x0080)),              // 17: must be 0
+            (u_nop, l_fsset(0x0140)),                 // 18: non-FMAC FSSET US|ZS
+            (u_subw(FieldMask(0b0110), 0, 18, 5), l_nop), // 19: neg -> ORs SS
+            (u_nop, l_nop),                           // 20
+            (u_nop, l_nop),                           // 21
+            (u_nop, l_fsand(5, 0x0FFF)),              // 22: sees 0x0140 | current
+            (u_nop_e, l_nop),                         // 23
+            (u_nop, l_fsand(6, 0x0FFF)),              // 24: sees 0x01C0 | S
         ];
 
         for unit in [Unit::Vu0, Unit::Vu1] {

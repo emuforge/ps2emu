@@ -502,6 +502,13 @@ impl Asm {
         self.modrm_mem(bit_reg.lo(), base, disp);
     }
 
+    pub fn bts_mr64(&mut self, base: Reg, disp: i32, bit_reg: Reg) {
+        self.rex(true, bit_reg.hi(), 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0xAB);
+        self.modrm_mem(bit_reg.lo(), base, disp);
+    }
+
     pub fn setcc(&mut self, cc: Cc, dst: Reg) {
         if dst as u8 >= 4 {
             self.rex_always(false, 0, 0, dst.hi());
