@@ -880,4 +880,74 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn sifman_set_dma_is_async_and_sifcmd_links_thsemap_for_blocking_iop_rpc() {
+        let mut ram = vec![0u8; iop_state::IOP_RAM_SIZE as usize];
+        let rd32 =
+            |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let find_magic = |buf: &[u8], base: u32, magic: u32| -> Vec<u32> {
+            (0..buf.len().saturating_sub(20))
+                .step_by(4)
+                .filter(|&off| rd32(buf, off) == magic)
+                .map(|off| base + off as u32)
+                .collect()
+        };
+
+        // 1. Verify `SIFMAN 07h` (`sceSifSetDma`) only polls `D9_CHCR.START` once
+        //    (pre-kick serialization before reusing `STATE_SIF0_TAG_BUF`) and does
+        //    not block post-kick so `DNAS280` `EESYNC` can queue a large SIF0 DMA
+        //    before raising `SMFLG 0x40000`.
+        let sifman = irx::relocate_irx_elf(&iop_kernel::build_sifman_irx(), 0x0001_0000)
+            .expect("SIFMAN relocates");
+        let sm_exp = find_magic(&sifman.image, sifman.load_base, irx::EXPORT_MAGIC)[0];
+        let fn_07 = rd32(&sifman.image, (sm_exp - sifman.load_base) as usize + 20 + 0x07 * 4);
+        let fn_08 = rd32(&sifman.image, (sm_exp - sifman.load_base) as usize + 20 + 0x08 * 4);
+        let s07 = (fn_07 - sifman.load_base) as usize;
+        let e07 = (fn_08 - sifman.load_base) as usize;
+        assert!(e07 > s07);
+        let words07: Vec<u32> = sifman.image[s07..e07]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // `lw $t2, 8($t8)` (D9_CHCR read inside wait_ch9_a) appears once; `sw $t6, 8($t8)`
+        // kicks ch 9 without a second post-kick `lw $t2, 8($t8)` wait loop.
+        let lw_d9_chcr = 0x8F0A_0008u32;
+        let sw_d9_chcr = 0xAF0E_0008u32;
+        let kick_pos =
+            words07.iter().position(|&w| w == sw_d9_chcr).expect("SIFMAN 07h must write D9_CHCR");
+        assert!(
+            words07[..kick_pos].contains(&lw_d9_chcr),
+            "SIFMAN 07h must serialize on D9_CHCR.START before updating STATE_SIF0_TAG_BUF"
+        );
+        assert!(
+            !words07[kick_pos + 1..].contains(&lw_d9_chcr),
+            "SIFMAN 07h must return asynchronously without polling D9_CHCR after kick"
+        );
+
+        // 2. Verify `SIFCMD` links all 4 `thsemap` imports (`04h`, `05h`, `07h`, `08h`)
+        //    against `THREADMAN` so blocking IOP-to-EE RPCs yield via semaphore.
+        let thman = irx::relocate_irx_elf(&iop_threadman::build_threadman_irx(), 0x0002_0000)
+            .expect("THREADMAN relocates");
+        let sifcmd = irx::relocate_irx_elf(&iop_kernel::build_sifcmd_irx(), 0x0003_8000)
+            .expect("SIFCMD relocates");
+        ram[0x0002_0000..0x0002_0000 + thman.image.len()].copy_from_slice(&thman.image);
+        ram[0x0003_8000..0x0003_8000 + sifcmd.image.len()].copy_from_slice(&sifcmd.image);
+
+        let mut linker = irx::LoadCoreLinker::default();
+        for exp in find_magic(&thman.image, thman.load_base, irx::EXPORT_MAGIC) {
+            if &ram[(exp + 12) as usize..(exp + 20) as usize] == b"thsemap\0" {
+                assert!(linker.register_export(&mut ram, exp));
+            }
+        }
+        let sc_imps = find_magic(&sifcmd.image, sifcmd.load_base, irx::IMPORT_MAGIC);
+        let thsemap_patched: usize =
+            sc_imps.into_iter().map(|imp| linker.link_import(&mut ram, imp)).sum();
+        assert_eq!(
+            thsemap_patched, 4,
+            "SIFCMD must link CreateSema/DeleteSema/iSignalSema/WaitSema from thsemap"
+        );
+    }
 }

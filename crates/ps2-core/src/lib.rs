@@ -9182,7 +9182,7 @@ mod tests {
             emit_ee_sif_rpc_roundtrip(p, sdd, 2);
         };
 
-        // Load SIO2MAN and PADMAN, then call PadInit (0x12) and PadPortOpen (0x01).
+        // Load SIO2MAN and PADMAN, then call PadGetModVersion (0x12) and PadPortOpen (0x01).
         emit_bind(&mut p, &mut m.bus.ram, &mut cursor, SID_LOADFILE);
         emit_call(&mut p, &mut m.bus.ram, &mut cursor, 0, b"rom0:SIO2MAN\0", ee_reply, 16);
         emit_call(&mut p, &mut m.bus.ram, &mut cursor, 0, b"rom0:PADMAN\0", ee_reply, 16);
@@ -9214,8 +9214,8 @@ mod tests {
         let w0 = m.read32(ee_reply, m.now).0;
         assert_eq!(
             init_ret,
-            1,
-            "PadInit must return 1 at +12 (pc=0x{:08X}, w0=0x{w0:08X}, s0=0x{:08X}, s1=0x{:08X})",
+            0x0400,
+            "PadGetModVersion (0x12) must return 0x0400 at +12 (pc=0x{:08X}, w0=0x{w0:08X}, s0=0x{:08X}, s1=0x{:08X})",
             m.ee.pc,
             m.ee.gpr[16].lo_u32(),
             m.ee.gpr[17].lo_u32(),

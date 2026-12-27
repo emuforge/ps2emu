@@ -6234,12 +6234,15 @@ mod tests {
             }
         }
 
-        // Verify SIFCMD links loadcore(1) + sifman(3) + thbase(2) = 6 stubs.
+        // Verify SIFCMD links loadcore(1) + sifman(3) + thbase(2) + thsemap(4) = 10 stubs.
         let sifcmd = relocate_irx_elf(&build_sifcmd_irx(), 0x0003_0000).expect("SIFCMD relocates");
         ram[0x0003_0000..0x0003_0000 + sifcmd.image.len()].copy_from_slice(&sifcmd.image);
         let sc_imps = find_magic(&sifcmd.image, sifcmd.load_base, IMPORT_MAGIC);
         let patched: usize = sc_imps.into_iter().map(|i| linker.link_import(&mut ram, i)).sum();
-        assert_eq!(patched, 6, "SIFCMD must link loadcore(1) + sifman(3) + thbase(2)");
+        assert_eq!(
+            patched, 10,
+            "SIFCMD must link loadcore(1) + sifman(3) + thbase(2) + thsemap(4)"
+        );
 
         // Verify export table versions and required slots across all 6 THREADMAN tables.
         let find_exp = |target: &str| -> u32 {

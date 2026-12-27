@@ -21,7 +21,7 @@ use crate::iop_state::{
     IOP_DMA_DMACINTEN, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE, IOP_DMA_LO_BASE, IOP_DMA_SIF0,
     IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_CDVD_CALLBACK_FN, STATE_CDVD_READ_BUF, STATE_CDVD_READ_FN,
     STATE_CDVD_SEARCH_FN, STATE_CDVD_STREAM_LSN, STATE_CDVD_YIELD_FN, STATE_INTR_DEPTH,
-    STATE_PAD_STATE_PTR, STATE_TH_CUR_TID,
+    STATE_PAD_STATE_PTR, STATE_TH_CUR_TID, emit_wait_sif0_idle,
 };
 use crate::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD,
@@ -638,7 +638,7 @@ pub fn build_sio2man_irx() -> Vec<u8> {
 ///
 /// Supports both:
 /// - Standard `libpad` `fno == 1` RPC commands observed in retail titles
-///   (`0x12` init, `0x01` port open registering an EE 256-byte dual pad DMA
+///   (`0x12` `PadGetModVersion` returning `0x0400`, `0x01` port open registering an EE 256-byte dual pad DMA
 ///   buffer, `0x00` port close, `0x05` info mode, `0x06` set main mode,
 ///   `0x0A`/`0x0B` enter/exit press mode, and actuator stubs), plus per-frame
 ///   `VBLANK` (`RegisterVblankHandler`) polling of real `ps2-sio2` DualShock 2
@@ -749,14 +749,6 @@ pub fn build_padman_irx() -> Vec<u8> {
     b.asm.mov(reg::A3, reg::S0); // arg = state ptr
     b.jal_reloc(imp_reg_vblank);
     b.asm.nop();
-
-    // Allocate 32 KB (16-sector) staging buffer for multi-sector `sceCdRead` / `StRead`.
-    b.asm.mov(reg::A0, reg::ZERO);
-    b.asm.li32(reg::A1, 32768);
-    b.asm.mov(reg::A2, reg::ZERO);
-    b.jal_reloc(imp_alloc);
-    b.asm.nop();
-    b.asm.sw(reg::V0, reg::ZERO, STATE_CDVD_READ_BUF);
 
     b.asm.bind(done);
     b.asm.mov(reg::V0, reg::ZERO);
@@ -1542,6 +1534,7 @@ pub fn build_padman_irx() -> Vec<u8> {
     let try_set_mode = b.asm.new_label();
     let try_enter_press = b.asm.new_label();
     let try_exit_press = b.asm.new_label();
+    let try_get_modver = b.asm.new_label();
     let rpc_ok1 = b.asm.new_label();
 
     // 0x01 PadPortOpen(port=buf[4], slot=buf[8], ee_buf=buf[16])
@@ -1704,7 +1697,7 @@ pub fn build_padman_irx() -> Vec<u8> {
     // 0x0B PadExitPressMode(port=buf[4], slot=buf[8])
     b.asm.bind(try_exit_press);
     b.asm.addiu(reg::T1, reg::ZERO, 0x0B);
-    b.asm.bne(reg::T0, reg::T1, rpc_ok1);
+    b.asm.bne(reg::T0, reg::T1, try_get_modver);
     b.asm.nop();
     b.asm.lw(reg::T2, reg::S0, 4);
     b.asm.lw(reg::T3, reg::S0, 8);
@@ -1739,10 +1732,21 @@ pub fn build_padman_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, rpc_ret);
     b.asm.nop();
 
-    // Default (`0x12` PadInit, `0x10`, `0x01` PadPortOpen, `0x00` PadPortClose,
-    // `0x02` PadEnd, `0x08` PadSetActAlign, actuator setters): return 1 at both
-    // `buf[12]` (legacy/open/init return slot) and `buf[20]` (`libpad` result
-    // slot used by `PadPortOpen`/`PadSetMainMode`/`PadSetButtonInfo`/`PadSetActAlign`).
+    // 0x12 PadGetModVersion: returns `0x0400` (major 4, minor 0) in `buf[12]`,
+    // observed in `ICO` and `Devil May Cry` `scePadInit` verifying `(ver >> 8) == 4`.
+    b.asm.bind(try_get_modver);
+    b.asm.addiu(reg::T1, reg::ZERO, 0x12);
+    b.asm.bne(reg::T0, reg::T1, rpc_ok1);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::ZERO, 0x0400);
+    b.asm.sw(reg::T0, reg::S0, 12);
+    b.asm.beq(reg::ZERO, reg::ZERO, rpc_ret);
+    b.asm.nop();
+
+    // Default (`0x10`, `0x01` PadPortOpen, `0x00` PadPortClose, `0x02` PadEnd,
+    // `0x08` PadSetActAlign, actuator setters): return 1 at both `buf[12]`
+    // (legacy/open/init return slot) and `buf[20]` (`libpad` result slot used
+    // by `PadPortOpen`/`PadSetMainMode`/`PadSetButtonInfo`/`PadSetActAlign`).
     b.asm.bind(rpc_ok1);
     b.asm.addiu(reg::T0, reg::ZERO, 1);
     b.asm.sw(reg::T0, reg::S0, 12);
@@ -3613,6 +3617,7 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.sll(reg::T0, reg::S4, 11);
     b.asm.addu(reg::S1, reg::S1, reg::S4);
     b.asm.subu(reg::S2, reg::S2, reg::S4);
@@ -3750,6 +3755,7 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.lw(reg::T2, reg::SP, 40);
     b.asm.nop();
     b.asm.sll(reg::T0, reg::T2, 11);
@@ -3860,6 +3866,7 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.bind(srch_no_dma);
     b.asm.sw(reg::S2, reg::S0, 0);
     b.asm.beq(reg::ZERO, reg::ZERO, srch_done);
@@ -5605,5 +5612,27 @@ mod tests {
         ram[0x0002_0000..0x0002_0000 + rel.image.len()].copy_from_slice(&rel.image);
         let imps = find_magic(&rel.image, rel.load_base, IMPORT_MAGIC);
         assert_eq!(linker.link_import(&mut ram, imps[0]), 1);
+    }
+
+    #[test]
+    fn padman_returns_mod_version_0x0400_for_cmd12_and_does_not_overwrite_cdvd_read_buf() {
+        let padman = relocate_irx_elf(&build_padman_irx(), 0x0001_0000).expect("PADMAN");
+        let words: Vec<u32> =
+            padman.image.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        // `addiu $t1, $zero, 0x12` followed by `addiu $t0, $zero, 0x0400` and `sw $t0, 12($s0)`.
+        let addiu_t1_12 = 0x2409_0012u32;
+        let addiu_t0_0400 = 0x2408_0400u32;
+        let sw_t0_12_s0 = 0xAE08_000Cu32;
+        assert!(words.contains(&addiu_t1_12), "PADMAN must dispatch cmd 0x12 (PadGetModVersion)");
+        assert!(
+            words.windows(2).any(|w| w == [addiu_t0_0400, sw_t0_12_s0]),
+            "PADMAN cmd 0x12 must store 0x0400 in buf[12]"
+        );
+        // Must NOT write `STATE_CDVD_READ_BUF` (`sw $v0, 0x0CBC($zero)`).
+        let sw_v0_cdvd_buf = 0xAC02_0000u32 | (STATE_CDVD_READ_BUF as u16 as u32);
+        assert!(
+            !words.contains(&sw_v0_cdvd_buf),
+            "PADMAN must not allocate or overwrite STATE_CDVD_READ_BUF"
+        );
     }
 }

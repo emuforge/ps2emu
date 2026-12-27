@@ -14,7 +14,7 @@
 //! load-delay slot so `forge-r3000` executes every routine cleanly.
 
 use crate::iop_kernel::sparse_exports;
-use crate::iop_state::STATE_MC_STATE_PTR;
+use crate::iop_state::{STATE_MC_STATE_PTR, emit_wait_sif0_idle};
 use crate::irx::{
     EXPORT_NAME_LOADCORE, EXPORT_NAME_MCMAN, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN,
     EXPORT_NAME_SIO2MAN, EXPORT_NAME_SYSMEM, IrxBuilder,
@@ -3427,6 +3427,7 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.bind(dte_skip);
     b.asm.lw(reg::RA, reg::SP, 0);
     b.asm.addiu(reg::SP, reg::SP, 16);

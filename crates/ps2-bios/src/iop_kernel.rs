@@ -35,17 +35,17 @@ use crate::iop_state::{
     STATE_SIF_RPC_HEAD, STATE_SIF_RPC_QUEUE_HEAD, STATE_SIF_SREG_BASE, STATE_SIF_USR_CMDS,
     STATE_SIF0_TAG_BUF, STATE_SIF1_USER_CB_ARG, STATE_SIF1_USER_CB_FN, STATE_SIFCMD_DMA_LIST,
     STATE_SIFCMD_TX_BUF, STATE_SYSMEM_KPRINTF_CTX, STATE_SYSMEM_KPRINTF_FN, STATE_SYSMEM_TOTAL,
-    STATE_TH_HAS_TIMERS, STATE_TH_TICK_FN, STATE_TIMR_ALLOC_MASK, STATE_TIMR_HANDLERS,
-    STATE_TTY_WRITE_POS, STATE_VBLANK_POLL_FN, SYSMEM_TABLE_ADDR, SYSMEM_TABLE_END,
-    emit_elf32_relocate_subroutine, emit_patch_import_table_subroutine,
+    STATE_TH_CUR_TID, STATE_TH_HAS_TIMERS, STATE_TH_TICK_FN, STATE_TIMR_ALLOC_MASK,
+    STATE_TIMR_HANDLERS, STATE_TTY_WRITE_POS, STATE_VBLANK_POLL_FN, SYSMEM_TABLE_ADDR,
+    SYSMEM_TABLE_END, emit_elf32_relocate_subroutine, emit_patch_import_table_subroutine,
     emit_romdir_find_subroutine, emit_scan_and_link_imports_subroutine,
-    emit_sysmem_first_fit_subroutine,
+    emit_sysmem_first_fit_subroutine, emit_wait_sif0_idle,
 };
 use crate::irx::{
     EXPORT_MAGIC, EXPORT_NAME_CDVDMAN, EXPORT_NAME_DMACMAN, EXPORT_NAME_EXCEPMAN,
     EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LOADCORE, EXPORT_NAME_MODLOAD,
     EXPORT_NAME_SECRMAN, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN, EXPORT_NAME_SYSMEM,
-    EXPORT_NAME_THBASE, EXPORT_NAME_TIMRMAN, IrxBuilder,
+    EXPORT_NAME_THBASE, EXPORT_NAME_THSEMAP, EXPORT_NAME_TIMRMAN, IrxBuilder,
 };
 use crate::mips::{Label, cop0, reg};
 use crate::sif_rpc::{
@@ -4001,18 +4001,15 @@ pub fn build_sifman_irx() -> Vec<u8> {
     b.asm.sw(reg::T5, reg::ZERO, STATE_SIF0_TAG_BUF + 12);
 
     // Start IOP DMA ch 9 (`TADR = STATE_SIF0_TAG_BUF`, `CHCR = 0x0100_0601`).
+    // Return asynchronously once the final descriptor is kicked: `wait_ch9_a`
+    // at the top of the loop serializes subsequent descriptors and calls before
+    // `STATE_SIF0_TAG_BUF` is reused, matching `sceSifSetDma` / `sceSifDmaStat`
+    // and preventing deadlock when `DNAS` `EESYNC` queues its EE clear DMA
+    // before setting `SMFLG 0x40000`.
     b.asm.addiu(reg::T6, reg::ZERO, STATE_SIF0_TAG_BUF);
     b.asm.sw(reg::T6, reg::T8, 12); // D9_TADR
     b.asm.li32(reg::T6, 0x0100_0601); // FROM_RAM | mode 3 | START
     b.asm.sw(reg::T6, reg::T8, 8); // D9_CHCR
-
-    // Wait for ch 9 to finish before modifying the shared tag buffer for the next entry.
-    let wait_ch9_b = b.asm.here();
-    b.asm.lw(reg::T2, reg::T8, 8);
-    b.asm.lui(reg::T3, 0x0100);
-    b.asm.and(reg::T2, reg::T2, reg::T3);
-    b.asm.bne(reg::T2, reg::ZERO, wait_ch9_b);
-    b.asm.nop();
 
     b.asm.addiu(reg::T0, reg::T0, 16);
     b.asm.addiu(reg::T1, reg::T1, -1);
@@ -4111,6 +4108,7 @@ pub fn build_sifman_irx() -> Vec<u8> {
     let sdi_no_cb = b.asm.new_label();
     b.asm.beq(reg::S0, reg::ZERO, sdi_no_cb);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.lw(reg::T0, reg::ZERO, STATE_INTR_DEPTH);
     b.asm.nop();
     b.asm.addiu(reg::T0, reg::T0, 1);
@@ -4212,6 +4210,11 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     let th_stubs = b.emit_import_table(EXPORT_NAME_THBASE, 0x0101, &[0x18, 0x1A]);
     let imp_sleep_thread = th_stubs[0];
     let imp_iwakeup_thread = th_stubs[1];
+    let sema_stubs = b.emit_import_table(EXPORT_NAME_THSEMAP, 0x0101, &[0x04, 0x05, 0x07, 0x08]);
+    let imp_create_sema = sema_stubs[0];
+    let imp_delete_sema = sema_stubs[1];
+    let imp_isignal_sema = sema_stubs[2];
+    let imp_wait_sema = sema_stubs[3];
     let ml_stubs = b.emit_import_table(EXPORT_NAME_MODLOAD, 0x0101, &[0x04]);
     let imp_reboot_start = ml_stubs[0];
 
@@ -4295,6 +4298,42 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::ZERO, reg::S1, 0x20); // end_param = NULL
     b.asm.sw(reg::ZERO, reg::S1, 0x24); // server = NULL
 
+    // For blocking calls on a worker thread outside interrupt context with
+    // interrupts enabled (`IEc == 1`), create a semaphore stored in
+    // `cd->hdr.sema_id` (`+0x08`) so waiting yields to lower-priority IOP
+    // threads while EE services the request.
+    b.asm.mov(reg::S4, reg::ZERO);
+    let bind_no_sema = b.asm.new_label();
+    b.asm.andi(reg::T0, reg::S3, 1);
+    b.asm.bne(reg::T0, reg::ZERO, bind_no_sema);
+    b.asm.nop();
+    b.asm.mfc0(reg::T0, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T0, reg::T0, 1);
+    b.asm.beq(reg::T0, reg::ZERO, bind_no_sema);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::ZERO, STATE_TH_CUR_TID);
+    b.asm.lw(reg::T1, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.nop();
+    b.asm.sltiu(reg::T2, reg::T0, 2);
+    b.asm.bne(reg::T2, reg::ZERO, bind_no_sema);
+    b.asm.nop();
+    b.asm.bne(reg::T1, reg::ZERO, bind_no_sema);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::SP, 48); // attr = SA_THFIFO
+    b.asm.sw(reg::ZERO, reg::SP, 52); // option = 0
+    b.asm.sw(reg::ZERO, reg::SP, 56); // initial = 0
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::SP, 60); // max = 1
+    b.asm.addiu(reg::A0, reg::SP, 48);
+    b.jal_reloc(imp_create_sema);
+    b.asm.nop();
+    b.asm.blez(reg::V0, bind_no_sema);
+    b.asm.nop();
+    b.asm.mov(reg::S4, reg::V0);
+    b.asm.sw(reg::S4, reg::S1, 0x08); // cd->hdr.sema_id
+    b.asm.bind(bind_no_sema);
+
     // Mask `IEc` while draining stale SIF1 packets, transmitting BIND, and waiting.
     b.asm.mfc0(reg::S5, cop0::STATUS);
     b.asm.nop();
@@ -4338,17 +4377,35 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
 
     // Unless `SIF_RPC_M_NOWAIT` (bit 0) is set, wait for EE's REND to clear `cd->hdr.pkt_addr`.
     b.asm.andi(reg::T0, reg::S3, 1);
-    let bind_rpc_done = b.asm.new_label();
-    b.asm.bne(reg::T0, reg::ZERO, bind_rpc_done);
+    let bind_rpc_restore = b.asm.new_label();
+    let bind_rpc_poll = b.asm.new_label();
+    let bind_rpc_ret = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::ZERO, bind_rpc_restore);
     b.asm.nop();
+    b.asm.beq(reg::S4, reg::ZERO, bind_rpc_poll);
+    b.asm.nop();
+    b.asm.mtc0(reg::S5, cop0::STATUS);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S4);
+    b.jal_reloc(imp_wait_sema);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S4);
+    b.jal_reloc(imp_delete_sema);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::S1, 0x08);
+    b.asm.beq(reg::ZERO, reg::ZERO, bind_rpc_ret);
+    b.asm.nop();
+    b.asm.bind(bind_rpc_poll);
     b.jal_reloc(sub_sif1_wait_client);
     b.asm.nop();
 
-    b.asm.bind(bind_rpc_done);
+    b.asm.bind(bind_rpc_restore);
     b.asm.mtc0(reg::S5, cop0::STATUS);
+    b.asm.bind(bind_rpc_ret);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.lw(reg::S0, reg::SP, 16);
     b.asm.lw(reg::S1, reg::SP, 20);
@@ -4405,6 +4462,41 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.sw(reg::T0, reg::S1, 0x1C);
     b.asm.sw(reg::T1, reg::S1, 0x20);
+    b.asm.sw(reg::ZERO, reg::S1, 0x08); // hdr.sema_id = 0
+
+    // For blocking calls on a worker thread outside interrupt context with
+    // interrupts enabled (`IEc == 1`), allocate a semaphore stored in
+    // `cd->hdr.sema_id` (`+0x08`) so `WaitSema` yields to lower-priority IOP
+    // threads while EE handles the call.
+    let call_no_sema = b.asm.new_label();
+    b.asm.andi(reg::T0, reg::S3, 1);
+    b.asm.bne(reg::T0, reg::ZERO, call_no_sema);
+    b.asm.nop();
+    b.asm.mfc0(reg::T0, cop0::STATUS);
+    b.asm.nop();
+    b.asm.andi(reg::T0, reg::T0, 1);
+    b.asm.beq(reg::T0, reg::ZERO, call_no_sema);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::ZERO, STATE_TH_CUR_TID);
+    b.asm.lw(reg::T1, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.nop();
+    b.asm.sltiu(reg::T2, reg::T0, 2);
+    b.asm.bne(reg::T2, reg::ZERO, call_no_sema);
+    b.asm.nop();
+    b.asm.bne(reg::T1, reg::ZERO, call_no_sema);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::SP, 48); // attr = SA_THFIFO
+    b.asm.sw(reg::ZERO, reg::SP, 52); // option = 0
+    b.asm.sw(reg::ZERO, reg::SP, 56); // initial = 0
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::SP, 60); // max = 1
+    b.asm.addiu(reg::A0, reg::SP, 48);
+    b.jal_reloc(imp_create_sema);
+    b.asm.nop();
+    b.asm.blez(reg::V0, call_no_sema);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S1, 0x08); // cd->hdr.sema_id
+    b.asm.bind(call_no_sema);
 
     // Mask `IEc`, pre-drain any pending SIF1 packet, and ensure ch 10 is armed.
     b.asm.mfc0(reg::S5, cop0::STATUS);
@@ -4491,17 +4583,38 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.bind(call_rpc_tx);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
 
     // Unless `SIF_RPC_M_NOWAIT` (bit 0) is set, wait for EE's REND to clear `cd->hdr.pkt_addr`.
     b.asm.andi(reg::T0, reg::S3, 1);
-    let call_rpc_done = b.asm.new_label();
-    b.asm.bne(reg::T0, reg::ZERO, call_rpc_done);
+    let call_rpc_restore = b.asm.new_label();
+    let call_rpc_poll = b.asm.new_label();
+    let call_rpc_ret = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::ZERO, call_rpc_restore);
     b.asm.nop();
+    b.asm.lw(reg::T0, reg::S1, 0x08); // cd->hdr.sema_id
+    b.asm.nop();
+    b.asm.blez(reg::T0, call_rpc_poll);
+    b.asm.nop();
+    b.asm.mtc0(reg::S5, cop0::STATUS);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::T0);
+    b.jal_reloc(imp_wait_sema);
+    b.asm.nop();
+    b.asm.lw(reg::A0, reg::S1, 0x08);
+    b.asm.nop();
+    b.jal_reloc(imp_delete_sema);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::S1, 0x08);
+    b.asm.beq(reg::ZERO, reg::ZERO, call_rpc_ret);
+    b.asm.nop();
+    b.asm.bind(call_rpc_poll);
     b.jal_reloc(sub_sif1_wait_client);
     b.asm.nop();
 
-    b.asm.bind(call_rpc_done);
+    b.asm.bind(call_rpc_restore);
     b.asm.mtc0(reg::S5, cop0::STATUS);
+    b.asm.bind(call_rpc_ret);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.lw(reg::S0, reg::SP, 16);
     b.asm.lw(reg::S1, reg::SP, 20);
@@ -4780,6 +4893,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.addiu(reg::A0, reg::ZERO, STATE_SIFCMD_DMA_LIST);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.mtc0(reg::S0, cop0::STATUS);
     b.asm.lw(reg::S0, reg::SP, 20);
     b.asm.lw(reg::RA, reg::SP, 16);
@@ -4940,6 +5054,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 2);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.beq(reg::ZERO, reg::ZERO, er_done);
     b.asm.nop();
 
@@ -4954,6 +5069,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
 
     b.asm.bind(er_done);
     b.asm.mtc0(reg::S4, cop0::STATUS);
@@ -5124,6 +5240,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
 
     // Wait for EE's `REND` (`0x8000_0008`), handling single-batch (`[data, REND]`)
     // and two-batch (`[data]` then `[REND]`) SIF1 replies.
@@ -5415,6 +5532,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.beq(reg::ZERO, reg::ZERO, disp_done);
     b.asm.nop();
 
@@ -5536,8 +5654,9 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.beq(reg::S2, reg::ZERO, disp_done);
     b.asm.nop();
-    b.asm.li32(reg::T0, SIF_CMD_RPC_BIND);
     let rend_not_bind = b.asm.new_label();
+    let rend_signal_sema = b.asm.new_label();
+    b.asm.li32(reg::T0, SIF_CMD_RPC_BIND);
     b.asm.bne(reg::T1, reg::T0, rend_not_bind);
     b.asm.nop();
     b.asm.lw(reg::T2, reg::S0, 36); // EE server ptr
@@ -5548,20 +5667,28 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.sw(reg::T3, reg::S2, 0x14); // cd->buff
     b.asm.sw(reg::T4, reg::S2, 0x18); // cd->cbuff
     b.asm.sw(reg::ZERO, reg::S2, 0x00); // cd->hdr.pkt_addr = 0
-    b.asm.beq(reg::ZERO, reg::ZERO, disp_done);
+    b.asm.beq(reg::ZERO, reg::ZERO, rend_signal_sema);
     b.asm.nop();
 
     b.asm.bind(rend_not_bind);
     b.asm.sw(reg::ZERO, reg::S2, 0x00); // cd->hdr.pkt_addr = 0
     b.asm.li32(reg::T0, SIF_CMD_RPC_CALL);
-    b.asm.bne(reg::T1, reg::T0, disp_done);
+    b.asm.bne(reg::T1, reg::T0, rend_signal_sema);
     b.asm.nop();
     b.asm.lw(reg::T2, reg::S2, 0x1C); // cd->end_function
     b.asm.lw(reg::A0, reg::S2, 0x20); // cd->end_param
     b.asm.nop();
-    b.asm.beq(reg::T2, reg::ZERO, disp_done);
+    b.asm.beq(reg::T2, reg::ZERO, rend_signal_sema);
     b.asm.nop();
     b.asm.jalr(reg::RA, reg::T2);
+    b.asm.nop();
+
+    b.asm.bind(rend_signal_sema);
+    b.asm.lw(reg::A0, reg::S2, 0x08); // cd->hdr.sema_id
+    b.asm.nop();
+    b.asm.blez(reg::A0, disp_done);
+    b.asm.nop();
+    b.jal_reloc(imp_isignal_sema);
     b.asm.nop();
     b.asm.beq(reg::ZERO, reg::ZERO, disp_done);
     b.asm.nop();
@@ -5637,6 +5764,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.beq(reg::ZERO, reg::ZERO, disp_done);
     b.asm.nop();
 
@@ -5791,6 +5919,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 2);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.beq(reg::ZERO, reg::ZERO, disp_done);
     b.asm.nop();
 
@@ -5805,6 +5934,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.beq(reg::ZERO, reg::ZERO, disp_done);
     b.asm.nop();
 
@@ -5850,6 +5980,7 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 2);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.beq(reg::ZERO, reg::ZERO, disp_done);
     b.asm.nop();
 
@@ -6370,6 +6501,7 @@ pub fn build_loadfile_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
 
     b.asm.lw(reg::T0, reg::S1, 0x2248); // take
     b.asm.nop();
@@ -6407,6 +6539,7 @@ pub fn build_loadfile_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.lw(reg::T0, reg::S1, 0x2248);
     b.asm.nop();
     b.asm.addu(reg::S7, reg::S7, reg::T0);
@@ -7128,6 +7261,7 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.addu(reg::S4, reg::S4, reg::S6);
     b.asm.addu(reg::S2, reg::S2, reg::S6);
     b.asm.subu(reg::S3, reg::S3, reg::S6);
@@ -7401,6 +7535,7 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.addiu(reg::A1, reg::ZERO, 1);
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
     b.asm.li32(reg::A0, SIF_CMD_FIO);
     b.asm.addiu(reg::A1, reg::S0, 1472); // 16-byte cmd_pkt
     b.asm.addiu(reg::A2, reg::ZERO, 16);

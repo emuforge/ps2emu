@@ -300,6 +300,23 @@ pub const IOP_CDVD_BASE: u32 = 0xBF40_2004;
 /// IOP SPU2 register base (`1F90_0000h`).
 pub const IOP_SPU2_BASE: u32 = 0xBF90_0000;
 
+/// Emits a 5-instruction poll waiting until IOP DMA channel 9 (`SIF0`)
+/// `CHCR.START` (bit 24) clears so internal callers that immediately reuse a
+/// staging buffer or stack frame after asynchronous `SIFMAN 07h`
+/// (`sceSifSetDma`) never overwrite bytes still draining to EE RAM.
+///
+/// Clobbers `$t0`, `$t1`, `$t2`. Preserves `$v0`, `$v1`, `$a0..$a3`, `$s0..$s7`, `$ra`.
+pub fn emit_wait_sif0_idle(a: &mut Assembler) {
+    a.li32(reg::T0, IOP_DMA_SIF0);
+    a.lui(reg::T2, 0x0100);
+    let wait = a.here();
+    a.lw(reg::T1, reg::T0, 8);
+    a.nop();
+    a.and(reg::T1, reg::T1, reg::T2);
+    a.bne(reg::T1, reg::ZERO, wait);
+    a.nop();
+}
+
 /// Emits a position-independent MIPS I subroutine that looks up a NUL-terminated
 /// ASCII filename (`$a0`) in `ROMDIR` at `0xBFC0_1000`.
 ///
