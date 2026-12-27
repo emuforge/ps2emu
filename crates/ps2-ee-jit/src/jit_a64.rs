@@ -983,6 +983,9 @@ pub struct EeJit {
     code_word_bitmap: Vec<u64>,
     code_pages: Vec<u8>,
     page_slots: Vec<Vec<u32>>,
+    /// Secondary physical pages (delay slot at `0x...000` for a branch at
+    /// `0x...ffc`) mapped to `(dispatch_slot, start_pc)` for SMC/DMA invalidation.
+    straddle_page_slots: HashMap<usize, Vec<(u32, u32)>>,
     incoming_links: HashMap<u32, Vec<LinkSite>>,
     /// Instructions whose group guess was refused, keyed by block start PC.
     refused: HashMap<u32, Vec<(u8, Option<Region>)>>,
@@ -1154,6 +1157,7 @@ impl EeJit {
             code_word_bitmap,
             code_pages,
             page_slots: vec![Vec::new(); RAM_PAGES],
+            straddle_page_slots: HashMap::new(),
             incoming_links: HashMap::new(),
             refused: HashMap::new(),
             rounds: Rounds::new(),
@@ -1288,6 +1292,7 @@ impl EeJit {
         for slots in &mut self.page_slots {
             slots.clear();
         }
+        self.straddle_page_slots.clear();
         self.incoming_links.clear();
         self.refused.clear();
         self.rounds.clear();
@@ -1372,6 +1377,19 @@ impl EeJit {
         }
         slots.clear();
         self.page_slots[page] = slots;
+        if let Some(extra) = self.straddle_page_slots.remove(&page) {
+            for (slot, expected_pc) in extra {
+                let entry = self.dispatch[slot as usize];
+                if entry.pc == expected_pc {
+                    self.dispatch[slot as usize] =
+                        DispatchEntry::empty(self.exit_interp_trampoline);
+                    self.refused.remove(&entry.pc);
+                    if entry.pc != u32::MAX && self.is_block(entry.code) {
+                        self.unlink_pc(entry.pc);
+                    }
+                }
+            }
+        }
         self.stats.page_invalidations += 1;
     }
 
@@ -2011,7 +2029,7 @@ impl EeJit {
 
             self.asm.bind(lbl_near);
             emit_exit_const(&mut self.asm, start_pc, EXIT_NEAR_LIMIT);
-            return self.install_block(start_pc, phys_start, phys_page, 2, &[], &[]);
+            return self.install_block(start_pc, phys_start, phys_page, 2, None, &[], &[]);
         }
 
         // O(1) `bc0f -1; nop` / `bc0t -1; nop` DMA wait-loop fast-forward.
@@ -2053,19 +2071,62 @@ impl EeJit {
 
             self.asm.bind(lbl_near);
             emit_exit_const(&mut self.asm, start_pc, EXIT_NEAR_LIMIT);
-            return self.install_block(start_pc, phys_start, phys_page, 2, &pending_links, &[]);
+            return self.install_block(
+                start_pc,
+                phys_start,
+                phys_page,
+                2,
+                None,
+                &pending_links,
+                &[],
+            );
         }
 
         // Scan up to the first branch/jump (+ delay slot) or non-inlineable instruction.
         let mut count = 0usize;
         let mut ends_with_branch = false;
         let mut stopped_at_non_inline = false;
+        let mut ds_extra_phys: Option<u32> = None;
         while count < max_words {
             let w = Word(words[count]);
             if is_branch_or_jump(w) {
                 if count + 1 < max_words {
                     count += 2;
                     ends_with_branch = true;
+                } else if count + 1 < MAX_BLOCK_INSNS {
+                    let ds_pc = start_pc.wrapping_add(((count + 1) * 4) as u32);
+                    if let Some(ds_phys) = translate_fetch_ram(&ee.cop0, ds_pc) {
+                        let ds_page = (ds_phys as usize) >> 12;
+                        if (ds_phys as usize) + 4 <= ram.len() && ds_page < RAM_PAGES {
+                            if ds_pc < RAM_LEN as u32 {
+                                if (self.cached_fast_flags & FAST_KUSEG_RAM) == 0
+                                    || ds_phys != ds_pc
+                                {
+                                    self.has_nonlinear_blocks = true;
+                                }
+                            } else if ds_pc >= 0x2000_0000 && ds_pc < 0x2000_0000 + RAM_LEN as u32 {
+                                if (self.cached_fast_flags & FAST_UNCACHED_RAM) != 0
+                                    && ds_phys == ds_pc - 0x2000_0000
+                                {
+                                    self.has_uncached_blocks = true;
+                                } else {
+                                    self.has_nonlinear_blocks = true;
+                                }
+                            } else if !(0x8000_0000..0xC000_0000).contains(&ds_pc) {
+                                self.has_nonlinear_blocks = true;
+                            }
+                            let off = ds_phys as usize;
+                            words[count + 1] = u32::from_le_bytes([
+                                ram[off],
+                                ram[off + 1],
+                                ram[off + 2],
+                                ram[off + 3],
+                            ]);
+                            count += 2;
+                            ends_with_branch = true;
+                            ds_extra_phys = Some(ds_phys);
+                        }
+                    }
                 }
                 break;
             }
@@ -2088,7 +2149,15 @@ impl EeJit {
                     self.compiled_no_stop_pc,
                     &mut pending_links,
                 );
-                return self.install_block(start_pc, phys_start, phys_page, 1, &pending_links, &[]);
+                return self.install_block(
+                    start_pc,
+                    phys_start,
+                    phys_page,
+                    1,
+                    None,
+                    &pending_links,
+                    &[],
+                );
             }
             self.stats.last_cnone_pc = start_pc;
             self.stats.last_cnone_word = words[0];
@@ -2257,12 +2326,18 @@ impl EeJit {
             phys_start,
             phys_page,
             block_len as u16,
+            ds_extra_phys,
             &pending_links,
             &guards.pending_faults,
         )
     }
 
     fn mark_code_page(&mut self, phys_page: usize, phys_start: u32, block_len: u16, slot: usize) {
+        self.mark_code_page_words(phys_page, phys_start, block_len);
+        self.page_slots[phys_page].push(slot as u32);
+    }
+
+    fn mark_code_page_words(&mut self, phys_page: usize, phys_start: u32, word_count: u16) {
         let word = phys_page >> 6;
         let bit = 1u64 << (phys_page & 63);
         if (self.ctx.code_page_bitmap[word] & bit) == 0 {
@@ -2281,19 +2356,20 @@ impl EeJit {
             }
         }
         let first_word = (phys_start as usize) >> 2;
-        for i in 0..usize::from(block_len) {
+        for i in 0..usize::from(word_count) {
             let w_idx = first_word + i;
             self.code_word_bitmap[w_idx >> 6] |= 1u64 << (w_idx & 63);
         }
-        self.page_slots[phys_page].push(slot as u32);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn install_block(
         &mut self,
         start_pc: u32,
         phys_start: u32,
         phys_page: usize,
         block_len: u16,
+        ds_extra_phys: Option<u32>,
         pending_links: &[PendingLink],
         pending_faults: &[PendingFault],
     ) -> Option<(*const u8, u16)> {
@@ -2349,7 +2425,16 @@ impl EeJit {
             page_and_len: (phys_page as u32) | (u32::from(block_len) << 16),
             code: code_ptr,
         };
-        self.mark_code_page(phys_page, phys_start, block_len, slot);
+        let primary_words =
+            if ds_extra_phys.is_some() { block_len.saturating_sub(1) } else { block_len };
+        self.mark_code_page(phys_page, phys_start, primary_words, slot);
+        if let Some(ds_phys) = ds_extra_phys {
+            let ds_page = (ds_phys as usize) >> 12;
+            self.mark_code_page_words(ds_page, ds_phys, 1);
+            if ds_page != phys_page {
+                self.straddle_page_slots.entry(ds_page).or_default().push((slot as u32, start_pc));
+            }
+        }
         if self.rounds.set_code(start_pc, code_ptr) {
             self.dispatch[slot].code = self.watch_trampoline;
             self.unlink_pc(start_pc);
@@ -8542,5 +8627,65 @@ mod tests {
         assert_eq!(ee.gpr[11].hi, 0xDEAD_BEEF_CAFE_BABE);
         assert_eq!(ee.gpr[11].lo, 0x0FC0);
         assert_eq!(ee.gpr[12].lo, 0);
+    }
+
+    #[test]
+    fn a64_jit_compiles_page_straddling_branch_and_invalidates_on_delay_slot_smc() {
+        let mut bus_jit = TestBus::new();
+        let mut bus_int = TestBus::new();
+        for bus in [&mut bus_jit, &mut bus_int] {
+            bus.write_words(
+                0x0010_0FF8,
+                &[
+                    0x2421_FFFF, // 0x0010_0FF8: addiu $1, $1, -1
+                    0x1420_FFFE, // 0x0010_0FFC: bne   $1, $0, -2 (-> 0x0010_0FF8)
+                    0x2442_0003, // 0x0010_1000: addiu $2, $2, 3  (delay slot on next page)
+                    0x1000_FFFF, // 0x0010_1004: beq   $0, $0, -1
+                    0x0000_0000, // 0x0010_1008: nop
+                ],
+            );
+        }
+
+        let mut ee_jit = Ee::new();
+        ee_jit.pc = 0x8010_0FF8;
+        ee_jit.next_pc = 0x8010_0FFC;
+        ee_jit.gpr[1] = Reg128::from_u64(50);
+        let mut ee_int = ee_jit.clone();
+
+        let mut jit = EeJit::new().expect("AArch64 EeJit initializes");
+        jit.run_slice(&mut ee_jit, 500, u32::MAX, u32::MAX, &mut bus_jit, |_, _| 500);
+        while ee_int.at < ee_jit.at {
+            ee_int.step(&mut bus_int);
+        }
+
+        assert_eq!(ee_jit.gpr[1].lo_u64(), 0);
+        assert_eq!(ee_jit.gpr[2].lo_u64(), 150);
+        assert_eq!(jit.stats().interp_steps, 0);
+
+        let smc_prog = [
+            0x3C08_8010, // lui   $8, 0x8010
+            0x3508_1000, // ori   $8, $8, 0x1000
+            0x3C09_2442, // lui   $9, 0x2442
+            0x3529_0007, // ori   $9, $9, 0x0007
+            0xAD09_0000, // sw    $9, 0($8)
+            0x2401_000A, // addiu $1, $0, 10
+            0x0804_03FE, // j     0x8010_0FF8
+            0x0000_0000, // nop
+        ];
+        bus_jit.write_words(0x0010_2000, &smc_prog);
+        bus_int.write_words(0x0010_2000, &smc_prog);
+
+        for ee in [&mut ee_jit, &mut ee_int] {
+            ee.pc = 0x8010_2000;
+            ee.next_pc = 0x8010_2004;
+            ee.in_delay_slot = false;
+            ee.gpr[2] = Reg128::from_u64(0);
+        }
+        let target = ee_jit.at + 200;
+        jit.run_slice(&mut ee_jit, target, u32::MAX, u32::MAX, &mut bus_jit, |_, _| target);
+        while ee_int.at < ee_jit.at {
+            ee_int.step(&mut bus_int);
+        }
+        assert_eq!(ee_jit.gpr[2].lo_u64(), 70);
     }
 }

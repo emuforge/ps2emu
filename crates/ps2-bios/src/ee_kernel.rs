@@ -348,7 +348,6 @@ pub fn assemble_ee_null() -> Vec<u8> {
 pub fn build_ee_kernel() -> EeKernelBuild {
     let mut a = Assembler::new(EE_KERNEL_BASE);
 
-    let lbl_tlb_refill = a.new_label();
     let lbl_common_exc = a.new_label();
     let lbl_interrupt = a.new_label();
     let lbl_entry = a.new_label();
@@ -395,7 +394,11 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // ------------------------------------------------------------------------
 
     // 8000_0000h: Level-1 TLB Refill
-    a.j(lbl_tlb_refill);
+    // Halt cleanly in an idle self-loop on an unhandled TLB Refill so
+    // `COP0.EPC`/`Cause`/`BadVAddr` remain intact and an unmapped fault cannot
+    // enter an infinite `ERET` exception storm.
+    let lbl_tlb_halt = a.here();
+    a.beq(reg::ZERO, reg::ZERO, lbl_tlb_halt);
     a.nop();
 
     // 8000_0080h: Level-2 Performance Counter
@@ -572,13 +575,6 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // Minimal ROM launcher idle loop (`rom0:OSDSYS` idle / `SYSCALL 04h` exit target).
     a.bind(lbl_launcher_wait);
     a.beq(reg::ZERO, reg::ZERO, lbl_launcher_wait);
-    a.nop();
-
-    // ------------------------------------------------------------------------
-    // TLB Refill stub (`8000_0000h` target): return via ERET on unexpected miss.
-    // ------------------------------------------------------------------------
-    a.bind(lbl_tlb_refill);
-    a.eret();
     a.nop();
 
     // ------------------------------------------------------------------------

@@ -2650,6 +2650,59 @@ impl BusView<'_> {
         }
     }
 
+    /// Returns whether DMAC channel 0 (`VIF0`) or `VIF0` itself has pending
+    /// work that could write VU0 code/data memory or start/synchronize VU0.
+    #[inline(always)]
+    fn vif0_has_pending_work(&self) -> bool {
+        self.bus.channels[EeChannel::Vif0 as usize].active()
+            || self.vifs.vif0.fifo_len > 0
+            || self.vifs.vif0.cur_qw_rem > 0
+            || self.vifs.vif0.actions_len > 0
+    }
+
+    /// Catches up DMAC channel 0 (`VIF0`) and `VIF0` to `now` before a COP2
+    /// instruction or `LQC2`/`SQC2` touches VU0, so background `MPG`/`UNPACK`/
+    /// `MSCAL` uploads complete before `VCALLMS` or macro instructions run.
+    #[cold]
+    fn catch_up_vif0_before_vu0(&mut self, now: Cycle) {
+        let before_sigs = (self.bus.int0_asserted(), self.bus.int1_asserted(), self.bus.cpcond0());
+        let d0 = &self.bus.channels[EeChannel::Vif0 as usize];
+        if d0.active() && d0.waiting_dreq {
+            self.catch_up_vu0_on_access(now);
+            sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+            catch_up_vif_to(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
+            if let Some(peers) = self.peers.as_deref_mut() {
+                self.bus.poll_dma_peers(now, peers);
+            } else {
+                let mut internal = MachineDmaPeers {
+                    vus: self.vus,
+                    vifs: self.vifs,
+                    gif: self.gif,
+                    gs: self.gs,
+                    ipu: self.ipu,
+                    sif: self.sif,
+                    vu0_jit: self.vu0_jit.as_deref_mut(),
+                    vu1_jit: self.vu1_jit.as_deref_mut(),
+                    link: self.link.as_deref_mut(),
+                };
+                self.bus.poll_dma_peers(now, &mut internal);
+            }
+        }
+        self.catch_up_bus_if_dma_runnable(now);
+        sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
+        catch_up_vif_to(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
+        if self.vus.vu0.running {
+            self.signals_dirty = true;
+            *self.vu0_micro_active = true;
+            self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
+        }
+        let after_sigs = (self.bus.int0_asserted(), self.bus.int1_asserted(), self.bus.cpcond0());
+        if after_sigs != before_sigs {
+            self.signals_dirty = true;
+            self.deadline.earlier(now);
+        }
+    }
+
     /// Catches up the EE bus (timers and runnable DMAC channels) to `now` when
     /// a DMA channel is runnable, so peripheral status/FIFO reads and writes
     /// never observe stale DMA state on a bus boundary.
@@ -3201,6 +3254,9 @@ impl EeBus for BusView<'_> {
 
     #[inline(always)]
     fn exec_cop2(&mut self, word: u32, rt_value: [u32; 4], now: Cycle) -> Cop2Outcome {
+        if self.vif0_has_pending_work() {
+            self.catch_up_vif0_before_vu0(now);
+        }
         let rs = (word >> 21) & 0x1F;
         let is_ctrl = matches!(rs, 0x02 | 0x06); // CFC2 / CTC2
         if !self.vus.vu0.running && !self.vus.vu0.fdiv.busy && !self.vus.vu0.efu.busy {
@@ -3283,6 +3339,12 @@ impl EeBus for BusView<'_> {
         now: Cycle,
         limit: Cycle,
     ) -> (Cop2Outcome, Cycle) {
+        if self.vif0_has_pending_work() {
+            self.catch_up_vif0_before_vu0(call_at);
+        }
+        if self.vus.vu0.running {
+            self.catch_up_vu0_on_access(call_at);
+        }
         let vu0 = &mut self.vus.vu0;
         if call_at > vu0.at {
             if vu0.fmac.is_active() {
@@ -3313,6 +3375,9 @@ impl EeBus for BusView<'_> {
         now: Cycle,
         limit: Cycle,
     ) -> (Cop2Outcome, Cycle) {
+        if self.vif0_has_pending_work() {
+            self.catch_up_vif0_before_vu0(now);
+        }
         // Single-shot VU0 interlock catch-up: when VU0 is running micro-mode and
         // this COP2 instruction unconditionally interlocks until `!vu0.running`
         // (`QMFC2.I`, `CFC2.I`, `VCALLMS`, `VCALLMSR`, or any CO=1 macro op),
@@ -3518,7 +3583,11 @@ impl EeBus for BusView<'_> {
 
     #[inline]
     fn fast_vu0_ptrs_mut(&mut self) -> Option<ps2_types::bus::Vu0FastPtrs<'_>> {
-        if !self.vus.vu0.running && !self.vus.vu0.fdiv.busy && !self.vus.vu0.efu.busy {
+        if !self.vus.vu0.running
+            && !self.vus.vu0.fdiv.busy
+            && !self.vus.vu0.efu.busy
+            && !self.vif0_has_pending_work()
+        {
             let vu0 = &mut self.vus.vu0;
             Some((
                 &mut vu0.vf,
@@ -3552,7 +3621,7 @@ impl EeBus for BusView<'_> {
     fn vu0_busy(&self) -> u8 {
         use ps2_types::bus::{VU0_DIVIDES, VU0_FLAGS_DUE, VU0_RUNS};
         let vu0 = &self.vus.vu0;
-        if vu0.running || vu0.efu.busy {
+        if vu0.running || vu0.efu.busy || self.vif0_has_pending_work() {
             return VU0_RUNS;
         }
         (u8::from(vu0.fdiv.busy) * VU0_DIVIDES) | (u8::from(vu0.fmac.is_active()) * VU0_FLAGS_DUE)
@@ -3560,7 +3629,10 @@ impl EeBus for BusView<'_> {
 
     #[inline]
     fn vu0_call(&mut self, addr: u16, now: Cycle) -> bool {
-        if self.vu0_busy() & (ps2_types::bus::VU0_RUNS | ps2_types::bus::VU0_DIVIDES) != 0 {
+        if self.vif0_has_pending_work() {
+            self.catch_up_vif0_before_vu0(now);
+        }
+        if self.vus.vu0.running || self.vus.vu0.efu.busy || self.vus.vu0.fdiv.busy {
             return false;
         }
         let vu0 = &mut self.vus.vu0;
@@ -3584,6 +3656,9 @@ impl EeBus for BusView<'_> {
     fn vu0_has_ended(&mut self, now: Cycle) -> bool {
         #[cfg(test)]
         if tests::VU0_AT_ONCE.get() {
+            return false;
+        }
+        if self.vif0_has_pending_work() {
             return false;
         }
         self.catch_up_vu0_on_access(now);
@@ -3625,6 +3700,9 @@ impl EeBus for BusView<'_> {
     }
 
     fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle) {
+        if self.vif0_has_pending_work() {
+            self.catch_up_vif0_before_vu0(now);
+        }
         if self.vus.vu0.running || self.vus.vu0.fdiv.busy || self.vus.vu0.efu.busy {
             self.catch_up_vu0_on_access(now);
         }
@@ -3632,6 +3710,9 @@ impl EeBus for BusView<'_> {
     }
 
     fn sqc2(&mut self, ft: u8, now: Cycle) -> [u32; 4] {
+        if self.vif0_has_pending_work() {
+            self.catch_up_vif0_before_vu0(now);
+        }
         if self.vus.vu0.running || self.vus.vu0.fdiv.busy || self.vus.vu0.efu.busy {
             self.catch_up_vu0_on_access(now);
         }
@@ -9940,6 +10021,163 @@ mod tests {
             assert_eq!(a.save_state(), b.save_state(), "full state diverged ({mode:?})");
             let count = u32::from_le_bytes(a.ram()[0x0020_0000..0x0020_0004].try_into().unwrap());
             assert!(count > 100, "VU0 release loop should execute many iterations ({mode:?})");
+        }
+    }
+
+    #[test]
+    fn vif0_mpg_upload_before_vcallms_completes_without_deadlock() {
+        // Reproduces the concurrency pattern where EE starts a DMAC ch 0 (VIF0)
+        // source-chain `TTE = [FLUSH, MPG]` microprogram upload, does > 20 cycles
+        // of setup (still well under DMAC's 1024-cycle batch wakeup) without
+        // polling `D0_CHCR.STR`, and immediately issues `VCALLMS 0` + `QMFC2.I`.
+        let u_nop: u32 = 0x0000_02FF;
+        let l_nop: u32 = 0x8000_033C;
+        // Upper: `VADD.xyzw vf3, vf1, vf2` with E-bit (bit 30) set.
+        let vadd_e: u32 = (1 << 30) | (0xF << 21) | (2 << 16) | (1 << 11) | (3 << 6) | 0x28;
+        let micro_qwords: [u128; 2] = [
+            // Insn 0 (`vadd_e` + `l_nop`) and Insn 1 (`u_nop` + `l_nop`, E-bit delay slot).
+            u128::from(l_nop)
+                | (u128::from(vadd_e) << 32)
+                | (u128::from(l_nop) << 64)
+                | (u128::from(u_nop) << 96),
+            // Padding pair (`u_nop` + `l_nop` x2).
+            u128::from(l_nop)
+                | (u128::from(u_nop) << 32)
+                | (u128::from(l_nop) << 64)
+                | (u128::from(u_nop) << 96),
+        ];
+
+        let chain_addr: u32 = 0x0020_1000;
+        let prog_addr: u32 = 0x0020_1100;
+        let out_addr: u32 = 0x0020_2000;
+
+        // VIF0 source-chain Tag 0: `REF qwc=2, addr=prog_addr`, `TTE = [FLUSH, MPG(num=4, addr=0)]`.
+        let vif_flush: u32 = 0x1000_0000;
+        let vif_mpg: u32 = (0x4A << 24) | (4 << 16);
+        let tag0 = u128::from((3u64 << 28) | 2 | (u64::from(prog_addr) << 32))
+            | (u128::from(u64::from(vif_flush) | (u64::from(vif_mpg) << 32)) << 64);
+        // Tag 1: `END qwc=0`, `TTE = [NOP, NOP]`.
+        let tag1 = u128::from(7u64 << 28);
+
+        let code = [
+            // Enable DMAC: `D_CTRL = 1`.
+            0x3C08_1000, // lui   $t0, 0x1000
+            0x3508_E000, // ori   $t0, $t0, 0xE000
+            0x2409_0001, // addiu $t1, $zero, 1
+            0xAD09_0000, // sw    $t1, 0($t0)        ; D_CTRL = DMAE
+            // Start DMAC ch 0 (`VIF0`): `D0_QWC = 0`, `D0_TADR = chain_addr`, `D0_CHCR = 0x0145`.
+            0x3C08_1000, // lui   $t0, 0x1000
+            0x3508_8000, // ori   $t0, $t0, 0x8000
+            0xAD00_0020, // sw    $zero, 0x20($t0)   ; D0_QWC = 0
+            0x3C09_0020, // lui   $t1, 0x0020
+            0x3529_1000, // ori   $t1, $t1, 0x1000
+            0xAD09_0030, // sw    $t1, 0x30($t0)     ; D0_TADR = 0x0020_1000
+            0x2409_0145, // addiu $t1, $zero, 0x0145 ; DIR=1, MOD=chain, TTE=1, STR=1
+            0xAD09_0000, // sw    $t1, 0x00($t0)     ; D0_CHCR = 0x0145
+            // Run ~120 EE cycles of CPU setup (well over the ~10-cycle DMA cost, well under 1024).
+            0x240A_0028, // addiu $t2, $zero, 40
+            0x254A_FFFF, // addiu $t2, $t2, -1
+            0x1540_FFFE, // bne   $t2, $zero, -2
+            0x0000_0000, // nop
+            // Immediately invoke VU0 microprogram at 0 and interlock on `vf3`.
+            0x4A00_0038, // vcallms 0x0000
+            0x0000_0000, // nop
+            0x482B_1801, // qmfc2.i $t3, $vf3
+            0x3C08_0020, // lui   $t0, 0x0020
+            0x3508_2000, // ori   $t0, $t0, 0x2000
+            0x7D0B_0000, // sq    $t3, 0($t0)
+            0x1000_FFFF, // beq   $zero, $zero, -1
+            0x0000_0000, // nop
+        ];
+
+        let entry: u32 = 0x0010_0000;
+        let program = encode_words(&code);
+        let elf = elf::build_test_elf(entry, &[(entry, &program, program.len() as u32)]);
+        for mode in [CpuMode::Interpreter, CpuMode::Jit] {
+            let mut m = Machine::new(PowerOn::default(), false);
+            m.set_cpu_mode(mode);
+            m.load_elf(&elf).expect("ELF loads");
+            m.ee.cop0.status |= ps2_ee::cop0::status::CU2;
+            m.vus.vu0.vf[1] = [f32::to_bits(3.0), f32::to_bits(4.0), 0, f32::to_bits(1.0)];
+            m.vus.vu0.vf[2] = [f32::to_bits(5.0), f32::to_bits(6.0), 0, f32::to_bits(2.0)];
+            m.bus.ram[chain_addr as usize..chain_addr as usize + 16]
+                .copy_from_slice(&tag0.to_le_bytes());
+            m.bus.ram[chain_addr as usize + 16..chain_addr as usize + 32]
+                .copy_from_slice(&tag1.to_le_bytes());
+            m.bus.ram[prog_addr as usize..prog_addr as usize + 16]
+                .copy_from_slice(&micro_qwords[0].to_le_bytes());
+            m.bus.ram[prog_addr as usize + 16..prog_addr as usize + 32]
+                .copy_from_slice(&micro_qwords[1].to_le_bytes());
+
+            let _ = m.run_headless(1, Some(5_000), None);
+
+            assert!(!m.vus.vu0.running, "{mode:?}: VU0 must not deadlock in zeroed micro-memory");
+            assert!(
+                !m.bus.channels[EeChannel::Vif0 as usize].active(),
+                "{mode:?}: VIF0 DMA must complete before VCALLMS"
+            );
+            let out_qw = u128::from_le_bytes(
+                m.ram()[out_addr as usize..out_addr as usize + 16].try_into().unwrap(),
+            );
+            let got = [
+                out_qw as u32,
+                (out_qw >> 32) as u32,
+                (out_qw >> 64) as u32,
+                (out_qw >> 96) as u32,
+            ];
+            assert_eq!(
+                got,
+                [f32::to_bits(8.0), f32::to_bits(10.0), 0, f32::to_bits(3.0)],
+                "{mode:?}: uploaded VU0 microprogram must produce vf1 + vf2"
+            );
+        }
+    }
+
+    #[test]
+    fn unhandled_tlb_refill_halts_cleanly_preserving_cop0_fault_state() {
+        let entry: u32 = 0x0010_0000;
+        let code = [
+            0x3C08_0200, // lui   $t0, 0x0200    (unmapped 32 MB boundary)
+            0x8D09_0000, // lw    $t1, 0($t0)    (TLBL fault at 0x0010_0004)
+            0x240A_0099, // addiu $t2, $zero, 0x99 (must not execute)
+            0x1000_FFFF, // beq   $zero, $zero, -1
+            0x0000_0000, // nop
+        ];
+        let program = encode_words(&code);
+        let elf = elf::build_test_elf(entry, &[(entry, &program, program.len() as u32)]);
+
+        for mode in [CpuMode::Interpreter, CpuMode::Jit] {
+            let mut m = Machine::with_settings(Settings {
+                video: VideoStandard::Ntsc,
+                power_on: PowerOn::default(),
+            });
+            m.set_cpu_mode(mode);
+            m.load_elf_with_bios(&elf, PowerOn::default(), DEFAULT_SIDELOAD_SP)
+                .expect("ELF loads with HLE BIOS");
+            m.ee.gpr[10] = Default::default();
+            let _ = m.run_headless(1, Some(20_000), None);
+
+            assert!(
+                matches!(m.pc(), 0x8000_0000 | 0x8000_0004),
+                "{mode:?}: unhandled TLB Refill must halt in 0x8000_0000 loop instead of storming (got 0x{:08x})",
+                m.pc()
+            );
+            assert_eq!(m.ee.cop0.epc, entry + 4, "{mode:?}: COP0.EPC must preserve faulting PC");
+            assert_eq!(
+                m.ee.cop0.bad_vaddr, 0x0200_0000,
+                "{mode:?}: COP0.BadVAddr must preserve faulting address"
+            );
+            assert_eq!(
+                (m.ee.cop0.cause >> 2) & 0x1F,
+                2,
+                "{mode:?}: COP0.Cause.ExcCode must remain TLBL (2)"
+            );
+            assert_ne!(
+                m.ee.cop0.status & ps2_ee::cop0::status::EXL,
+                0,
+                "{mode:?}: Status.EXL must remain set while halted"
+            );
+            assert_eq!(m.ee.gpr[10].lo_u64(), 0, "{mode:?}: instruction after fault must not run");
         }
     }
 }
