@@ -90,6 +90,8 @@ pub const EXPORT_NAME_MCMAN: &str = "mcman";
 pub const EXPORT_NAME_CDVDMAN: &str = "cdvdman";
 /// Provisional export-table name for `LIBSD` (exact retail name not known).
 pub const EXPORT_NAME_LIBSD: &str = "libsd";
+/// Export-table name for `SDRDRV` (observed in retail `sdrdrv@0x0101` imports).
+pub const EXPORT_NAME_SDRDRV: &str = "sdrdrv";
 /// Export-table name for `THREADMAN` basic threading (`ps2tek`, `ps2autotests`).
 pub const EXPORT_NAME_THBASE: &str = "thbase";
 /// Export-table name for `THREADMAN` semaphores (`ps2tek`, `ps2autotests`).

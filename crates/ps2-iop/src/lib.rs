@@ -1676,4 +1676,78 @@ mod tests {
         iop.catch_up(8 * 40);
         assert_eq!(iop.timers[3].target, 0x1234_5678);
     }
+
+    #[test]
+    fn dma_sif1_dicr2_iqe_raises_irq_without_mask_and_rearms_cleanly() {
+        struct Sif1SourcePeriph {
+            words: Vec<u32>,
+            pos: usize,
+        }
+        impl IopPeripherals for Sif1SourcePeriph {
+            fn dma_dreq(&mut self, channel: IopChannel, _now: Cycle) -> bool {
+                channel == IopChannel::Sif1 && self.pos < self.words.len()
+            }
+            fn dma_transfer_words(
+                &mut self,
+                channel: IopChannel,
+                dir: Direction,
+                data: &mut [u32],
+                _now: Cycle,
+            ) -> usize {
+                if channel == IopChannel::Sif1 && dir == Direction::FromPeer {
+                    let avail = self.words.len().saturating_sub(self.pos);
+                    let n = avail.min(data.len());
+                    data[..n].copy_from_slice(&self.words[self.pos..self.pos + n]);
+                    self.pos += n;
+                    return n;
+                }
+                0
+            }
+        }
+
+        let mut iop = Iop::new();
+        // Enable SIF1 (ch 10 -> DPCR2 bit 15), master DMA IRQ (DICR.23),
+        // and ch 10 IQE (DICR2.10) with ch 10 mask (DICR2.19) intentionally 0.
+        iop.dma_control[dma::IDX_DPCR2] = 1 << 15;
+        assert!(!dma::write_dicr(&mut iop.dma_control, &mut iop.dma_irq_prev, dma::DICR_MASTER_EN));
+        assert!(!dma::write_dicr2(&mut iop.dma_control, &mut iop.dma_irq_prev, 1 << 10));
+
+        // Packet 1: 4-word destination-chain tag (END | IRQ, dest=0x3000, len=4) + 4 payload words.
+        let mut periph = Sif1SourcePeriph {
+            words: vec![0xC000_3000, 4, 0, 0, 0x1111_0001, 0x2222_0002, 0x3333_0003, 0x4444_0004],
+            pos: 0,
+        };
+        iop.channels[IopChannel::Sif1 as usize].write32(0x8, 0x0100_0700);
+        iop.catch_up_hw_only(8 * 32, &mut periph);
+
+        assert!(!iop.channels[IopChannel::Sif1 as usize].is_busy());
+        assert_eq!(iop.read_ram32(0x3000), 0x1111_0001);
+        assert_eq!(iop.read_ram32(0x300C), 0x4444_0004);
+        assert_ne!(iop.dma_control[dma::IDX_DICR2] & (1 << 27), 0);
+        assert_ne!(iop.dma_control[dma::IDX_DICR] & dma::DICR_MASTER_FLAG, 0);
+        assert_ne!(iop.i_stat & (1 << (IopIrq::Dma as u32)), 0);
+
+        // Acknowledge I_STAT.3 (W0C) and DICR2.27 (W1C) while preserving IQE bit 10.
+        iop.i_stat &= !(1 << (IopIrq::Dma as u32));
+        assert!(!dma::write_dicr2(
+            &mut iop.dma_control,
+            &mut iop.dma_irq_prev,
+            (1 << 27) | (1 << 10)
+        ));
+        assert_eq!(iop.dma_control[dma::IDX_DICR2] & (1 << 27), 0);
+        assert_eq!(iop.dma_control[dma::IDX_DICR] & dma::DICR_MASTER_FLAG, 0);
+
+        // Re-arm ch 10 and deliver Packet 2: must produce a fresh IopIrq::Dma rising edge.
+        periph.words =
+            vec![0xC000_3000, 4, 0, 0, 0x5555_0005, 0x6666_0006, 0x7777_0007, 0x8888_0008];
+        periph.pos = 0;
+        iop.channels[IopChannel::Sif1 as usize].write32(0x8, 0x0100_0700);
+        iop.catch_up_hw_only(8 * 64, &mut periph);
+
+        assert!(!iop.channels[IopChannel::Sif1 as usize].is_busy());
+        assert_eq!(iop.read_ram32(0x3000), 0x5555_0005);
+        assert_ne!(iop.dma_control[dma::IDX_DICR2] & (1 << 27), 0);
+        assert_ne!(iop.dma_control[dma::IDX_DICR] & dma::DICR_MASTER_FLAG, 0);
+        assert_ne!(iop.i_stat & (1 << (IopIrq::Dma as u32)), 0);
+    }
 }

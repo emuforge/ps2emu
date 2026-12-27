@@ -5063,10 +5063,10 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.li32(reg::T5, IOP_DMA_DICR);
     b.asm.lw(reg::T6, reg::T5, 0);
     b.asm.and(reg::T7, reg::T1, reg::T4); // fills load-delay slot
-    b.asm.srl(reg::T6, reg::T6, 31); // 1 if DICR.31 set
-    b.asm.sll(reg::T6, reg::T6, 3); // move to bit 3
-    b.asm.and(reg::T6, reg::T6, reg::T4); // mask with I_MASK bit 3
-    b.asm.or(reg::T7, reg::T7, reg::T6);
+    b.asm.srl(reg::T8, reg::T6, 31); // 1 if DICR.31 set (keep full DICR in $t6)
+    b.asm.sll(reg::T8, reg::T8, 3); // move to bit 3
+    b.asm.and(reg::T8, reg::T8, reg::T4); // mask with I_MASK bit 3
+    b.asm.or(reg::T7, reg::T7, reg::T8);
     b.asm.li32(
         reg::T8,
         (1 << 2)
@@ -5086,16 +5086,25 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.beq(reg::T2, reg::ZERO, poll_fast_ret);
     b.asm.nop();
 
-    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.addiu(reg::SP, reg::SP, -48);
     b.asm.sw(reg::S0, reg::SP, 16);
-    b.asm.sw(reg::RA, reg::SP, 20);
-    b.asm.sw(reg::S1, reg::SP, 24);
-    b.asm.sw(reg::S2, reg::SP, 28);
+    b.asm.sw(reg::S1, reg::SP, 20);
+    b.asm.sw(reg::S2, reg::SP, 24);
+    b.asm.sw(reg::S3, reg::SP, 28);
+    b.asm.sw(reg::S4, reg::SP, 32);
+    b.asm.sw(reg::RA, reg::SP, 36);
     b.asm.mov(reg::S0, reg::T2); // latched IRQ bits
 
     // Bit 3: IOP DMA (`IopIrq::Dma`): dispatch per-channel `STATE_DMA_INTR_TABLE`
-    // handlers (DICR ch 0..=6 and DICR2 ch 7..=9, 11..=12; ch 10 SIF1 is owned
-    // by `LOADCORE`) plus any legacy `STATE_INTR_TABLE[3]` handler (`rom0:LIBSD`).
+    // handlers (DICR ch 0..=6 and DICR2 ch 7..=9, 11..=12; ch 10 SIF1 invokes
+    // `STATE_SIF_DMA_CB_FN` and re-arms ch 10) plus any legacy `STATE_INTR_TABLE[3]`
+    // handler (`rom0:LIBSD`).
+    //
+    // Read `DICR` (already in `$t6`) and `DICR2` once up front rather than once
+    // per channel so straight-line status reads never trigger `ps2-iop-jit`'s
+    // idle-poll fast-forward heuristic (`poll_streak >= 3`), and include `DICR2`
+    // IQE bits (`4`, `9`, `10`) which raise channel flags independently of the
+    // channel interrupt mask (`ps2tek`, "IOP DMA").
     let poll_chk_spu2 = b.asm.new_label();
     b.asm.andi(reg::T3, reg::S0, 1 << 3);
     b.asm.beq(reg::T3, reg::ZERO, poll_chk_spu2);
@@ -5104,86 +5113,138 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.li32(reg::T1, !(1u32 << 3));
     b.asm.sw(reg::T1, reg::T0, 0);
 
-    // Dispatch unmasked pending `DICR` channels 0..=6 (`irq 32..=38`).
-    for ch in 0..7u32 {
-        let next_ch = b.asm.new_label();
-        b.asm.li32(reg::T0, IOP_DMA_DICR);
-        b.asm.lw(reg::T1, reg::T0, 0);
-        b.asm.nop();
-        b.asm.srl(reg::T2, reg::T1, 24);
-        b.asm.srl(reg::T3, reg::T1, 16);
-        b.asm.and(reg::T2, reg::T2, reg::T3);
-        b.asm.andi(reg::T2, reg::T2, (1u16) << ch);
-        b.asm.beq(reg::T2, reg::ZERO, next_ch);
-        b.asm.nop();
-        b.asm.lw(reg::T4, reg::ZERO, STATE_DMA_INTR_TABLE + (ch as i16) * 8);
-        b.asm.lw(reg::A0, reg::ZERO, STATE_DMA_INTR_TABLE + (ch as i16) * 8 + 4);
-        b.asm.nop();
-        b.asm.beq(reg::T4, reg::ZERO, next_ch);
-        b.asm.nop();
-        // W1C channel flag bit `(24 + ch)` while preserving writable bits `0x00FF_7FFF`.
-        b.asm.li32(reg::T5, 0x00FF_7FFF);
-        b.asm.and(reg::T1, reg::T1, reg::T5);
-        b.asm.li32(reg::T5, 1u32 << (24 + ch));
-        b.asm.or(reg::T1, reg::T1, reg::T5);
-        b.asm.sw(reg::T1, reg::T0, 0);
-        emit_intr_depth_inc(&mut b.asm);
-        b.asm.jalr(reg::RA, reg::T4);
-        b.asm.nop();
-        emit_intr_depth_dec(&mut b.asm);
-        b.asm.bind(next_ch);
-    }
+    // Snapshot `DICR2` once into `$s4` while extracting `DICR` flags/masks from `$t6`.
+    b.asm.li32(reg::T0, IOP_DMA_DICR2);
+    b.asm.lw(reg::S4, reg::T0, 0);
+    b.asm.srl(reg::T2, reg::T6, 24); // fills load-delay slot
+    b.asm.srl(reg::T3, reg::T6, 16);
+    // Include `DICR2.4` (ch 4 IQE) in `DICR` effective mask.
+    b.asm.andi(reg::T4, reg::S4, 1 << 4);
+    b.asm.or(reg::T3, reg::T3, reg::T4);
+    b.asm.and(reg::S1, reg::T2, reg::T3);
+    b.asm.andi(reg::S1, reg::S1, 0x7F); // active_lo (ch 0..=6)
 
-    // Dispatch unmasked pending `DICR2` channels 7, 8, 9, 11, 12 (`irq 40..=45`).
-    for ch in [7u32, 8, 9, 11, 12] {
-        let bit = ch - 7;
-        let next_ch = b.asm.new_label();
-        b.asm.li32(reg::T0, IOP_DMA_DICR2);
-        b.asm.lw(reg::T1, reg::T0, 0);
-        b.asm.nop();
-        b.asm.srl(reg::T2, reg::T1, 24);
-        b.asm.srl(reg::T3, reg::T1, 16);
-        b.asm.and(reg::T2, reg::T2, reg::T3);
-        b.asm.andi(reg::T2, reg::T2, (1u16) << bit);
-        b.asm.beq(reg::T2, reg::ZERO, next_ch);
-        b.asm.nop();
-        b.asm.lw(reg::T4, reg::ZERO, STATE_DMA_INTR_TABLE + (ch as i16) * 8);
-        b.asm.lw(reg::A0, reg::ZERO, STATE_DMA_INTR_TABLE + (ch as i16) * 8 + 4);
-        b.asm.nop();
-        b.asm.beq(reg::T4, reg::ZERO, next_ch);
-        b.asm.nop();
-        // W1C channel flag bit `(24 + bit)` while preserving writable bits `0x003F_1FFF`.
-        b.asm.li32(reg::T5, 0x003F_1FFF);
-        b.asm.and(reg::T1, reg::T1, reg::T5);
-        b.asm.li32(reg::T5, 1u32 << (24 + bit));
-        b.asm.or(reg::T1, reg::T1, reg::T5);
-        b.asm.sw(reg::T1, reg::T0, 0);
-        emit_intr_depth_inc(&mut b.asm);
-        b.asm.jalr(reg::RA, reg::T4);
-        b.asm.nop();
-        emit_intr_depth_dec(&mut b.asm);
-        b.asm.bind(next_ch);
-    }
+    // Compute `active_hi` (ch 7..=12 -> sub 0..=5), including `DICR2.9` (ch 9 -> sub 2)
+    // and `DICR2.10` (ch 10 -> sub 3) IQE bits.
+    b.asm.srl(reg::T2, reg::S4, 24);
+    b.asm.srl(reg::T3, reg::S4, 16);
+    b.asm.srl(reg::T4, reg::S4, 7);
+    b.asm.andi(reg::T4, reg::T4, 0x0C);
+    b.asm.or(reg::T3, reg::T3, reg::T4);
+    b.asm.and(reg::S2, reg::T2, reg::T3);
+    b.asm.andi(reg::S2, reg::S2, 0x3F); // active_hi (sub 0..=5)
 
-    // Dispatch IOP DMA ch 10 (`SIF1`, `DICR2` bit 27 / mask bit 19) directly
-    // from DMA IRQ context so spinning higher-priority IOP threads can never
-    // starve EE-to-IOP SIF1 packet delivery or leave `DICR2.27`/`DICR.31` latched.
-    let next_sif1 = b.asm.new_label();
-    let rearm_sif1_irq = b.asm.new_label();
+    // Dispatch pending `DICR` channels 0..=6 (`irq 32..=38`) when `active_lo != 0`.
+    let dma_chk_hi = b.asm.new_label();
+    b.asm.beq(reg::S1, reg::ZERO, dma_chk_hi);
+    b.asm.nop();
+    b.asm.mov(reg::S3, reg::ZERO); // ch = 0..=6
+    let dma_lo_loop = b.asm.here();
+    let dma_lo_next = b.asm.new_label();
+    b.asm.addiu(reg::T2, reg::ZERO, 1);
+    b.asm.sllv(reg::T2, reg::T2, reg::S3);
+    b.asm.and(reg::T3, reg::S1, reg::T2);
+    b.asm.beq(reg::T3, reg::ZERO, dma_lo_next);
+    b.asm.nop();
+    b.asm.sll(reg::T3, reg::S3, 3);
+    b.asm.lw(reg::T4, reg::T3, STATE_DMA_INTR_TABLE);
+    b.asm.lw(reg::A0, reg::T3, STATE_DMA_INTR_TABLE + 4);
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, dma_lo_next);
+    b.asm.nop();
+    // Re-read `DICR` before W1C bit `(24 + ch)` so earlier handler mask edits are preserved.
+    b.asm.li32(reg::T0, IOP_DMA_DICR);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T5, 0x00FF_7FFF); // fills load-delay slot
+    b.asm.and(reg::T1, reg::T1, reg::T5);
+    b.asm.addiu(reg::T6, reg::S3, 24);
+    b.asm.addiu(reg::T5, reg::ZERO, 1);
+    b.asm.sllv(reg::T5, reg::T5, reg::T6);
+    b.asm.or(reg::T1, reg::T1, reg::T5);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    // Mark cached `DICR2` stale (bit 31 = 1) in case the handler updates `DICR2`.
+    b.asm.lui(reg::S4, 0x8000);
+    emit_intr_depth_inc(&mut b.asm);
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+    emit_intr_depth_dec(&mut b.asm);
+    b.asm.bind(dma_lo_next);
+    b.asm.addiu(reg::S3, reg::S3, 1);
+    b.asm.sltiu(reg::T0, reg::S3, 7);
+    b.asm.bne(reg::T0, reg::ZERO, dma_lo_loop);
+    b.asm.nop();
+
+    // Dispatch pending `DICR2` channels (`7..=12`, sub `0..=5`) when `active_hi != 0`.
+    b.asm.bind(dma_chk_hi);
+    let dma_legacy = b.asm.new_label();
+    b.asm.beq(reg::S2, reg::ZERO, dma_legacy);
+    b.asm.nop();
+
+    // Non-SIF1 `DICR2` channels: sub 0, 1, 2, 4, 5 (`ch 7, 8, 9, 11, 12`, `irq 40..=45`).
+    let dma_chk_sif1 = b.asm.new_label();
+    b.asm.andi(reg::T0, reg::S2, 0x37);
+    b.asm.beq(reg::T0, reg::ZERO, dma_chk_sif1);
+    b.asm.nop();
+    b.asm.mov(reg::S3, reg::ZERO); // sub = 0..=5
+    let dma_hi_loop = b.asm.here();
+    let dma_hi_next = b.asm.new_label();
+    b.asm.addiu(reg::T0, reg::ZERO, 3);
+    b.asm.beq(reg::S3, reg::T0, dma_hi_next); // ch 10 (SIF1) handled below
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, 1);
+    b.asm.sllv(reg::T2, reg::T2, reg::S3);
+    b.asm.and(reg::T3, reg::S2, reg::T2);
+    b.asm.beq(reg::T3, reg::ZERO, dma_hi_next);
+    b.asm.nop();
+    b.asm.addiu(reg::T3, reg::S3, 7);
+    b.asm.sll(reg::T3, reg::T3, 3);
+    b.asm.lw(reg::T4, reg::T3, STATE_DMA_INTR_TABLE);
+    b.asm.lw(reg::A0, reg::T3, STATE_DMA_INTR_TABLE + 4);
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, dma_hi_next);
+    b.asm.nop();
+    // Re-read `DICR2` before W1C bit `(24 + sub)` preserving writable bits `0x003F_1FFF`.
     b.asm.li32(reg::T0, IOP_DMA_DICR2);
     b.asm.lw(reg::T1, reg::T0, 0);
-    b.asm.nop();
-    b.asm.srl(reg::T2, reg::T1, 24);
-    b.asm.srl(reg::T3, reg::T1, 16);
-    b.asm.and(reg::T2, reg::T2, reg::T3);
-    b.asm.andi(reg::T2, reg::T2, 1u16 << 3);
-    b.asm.beq(reg::T2, reg::ZERO, next_sif1);
-    b.asm.nop();
-    b.asm.li32(reg::T5, 0x003F_1FFF);
+    b.asm.li32(reg::T5, 0x003F_1FFF); // fills load-delay slot
     b.asm.and(reg::T1, reg::T1, reg::T5);
+    b.asm.addiu(reg::T6, reg::S3, 24);
+    b.asm.addiu(reg::T5, reg::ZERO, 1);
+    b.asm.sllv(reg::T5, reg::T5, reg::T6);
+    b.asm.or(reg::T1, reg::T1, reg::T5);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.lui(reg::S4, 0x8000);
+    emit_intr_depth_inc(&mut b.asm);
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+    emit_intr_depth_dec(&mut b.asm);
+    b.asm.bind(dma_hi_next);
+    b.asm.addiu(reg::S3, reg::S3, 1);
+    b.asm.sltiu(reg::T0, reg::S3, 6);
+    b.asm.bne(reg::T0, reg::ZERO, dma_hi_loop);
+    b.asm.nop();
+
+    // Dispatch IOP DMA ch 10 (`SIF1`, `DICR2` bit 27 / mask bit 19 or IQE bit 10)
+    // directly from DMA IRQ context so spinning higher-priority IOP threads can
+    // never starve EE-to-IOP SIF1 packet delivery or leave `DICR2.27`/`DICR.31` latched.
+    b.asm.bind(dma_chk_sif1);
+    b.asm.andi(reg::T2, reg::S2, 1 << 3);
+    b.asm.beq(reg::T2, reg::ZERO, dma_legacy);
+    b.asm.nop();
+    let sif1_have_dicr2 = b.asm.new_label();
+    b.asm.bgez(reg::S4, sif1_have_dicr2);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_DMA_DICR2);
+    b.asm.lw(reg::S4, reg::T0, 0);
+    b.asm.nop();
+    b.asm.bind(sif1_have_dicr2);
+    b.asm.li32(reg::T0, IOP_DMA_DICR2);
+    b.asm.li32(reg::T5, 0x003F_1FFF);
+    b.asm.and(reg::T1, reg::S4, reg::T5);
     b.asm.li32(reg::T5, 1u32 << 27);
     b.asm.or(reg::T1, reg::T1, reg::T5);
     b.asm.sw(reg::T1, reg::T0, 0);
+    let rearm_sif1_irq = b.asm.new_label();
     b.asm.lw(reg::T4, reg::ZERO, STATE_SIF_DMA_CB_FN);
     b.asm.lw(reg::A0, reg::ZERO, STATE_SIF_DMA_CB_ARG);
     b.asm.nop();
@@ -5197,8 +5258,8 @@ pub fn build_vblank_irx() -> Vec<u8> {
     b.asm.li32(reg::T0, IOP_DMA_SIF1);
     b.asm.li32(reg::T1, 0x0100_0700);
     b.asm.sw(reg::T1, reg::T0, 8);
-    b.asm.bind(next_sif1);
 
+    b.asm.bind(dma_legacy);
     b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_TABLE + 3 * 8);
     b.asm.lw(reg::A0, reg::ZERO, STATE_INTR_TABLE + 3 * 8 + 4);
     b.asm.nop();
@@ -5389,10 +5450,12 @@ pub fn build_vblank_irx() -> Vec<u8> {
 
     b.asm.bind(poll_done);
     b.asm.lw(reg::S0, reg::SP, 16);
-    b.asm.lw(reg::RA, reg::SP, 20);
-    b.asm.lw(reg::S1, reg::SP, 24);
-    b.asm.lw(reg::S2, reg::SP, 28);
-    b.asm.addiu(reg::SP, reg::SP, 32);
+    b.asm.lw(reg::S1, reg::SP, 20);
+    b.asm.lw(reg::S2, reg::SP, 24);
+    b.asm.lw(reg::S3, reg::SP, 28);
+    b.asm.lw(reg::S4, reg::SP, 32);
+    b.asm.lw(reg::RA, reg::SP, 36);
+    b.asm.addiu(reg::SP, reg::SP, 48);
     b.asm.bind(poll_fast_ret);
     b.asm.jr(reg::RA);
     b.asm.nop();
@@ -5573,6 +5636,11 @@ mod tests {
         cop0_sr: u32,
         cop0_epc: u32,
         tmr5_count: u32,
+        dicr_reads: u32,
+        dicr2_reads: u32,
+        sio2_fifo: Vec<u8>,
+        sio2_out_pos: usize,
+        sio2_istat: u32,
         pc: u32,
         next_pc: u32,
         load_delay: Option<(usize, u32)>,
@@ -5629,6 +5697,11 @@ mod tests {
                 cop0_sr: 0,
                 cop0_epc: 0,
                 tmr5_count: 0,
+                dicr_reads: 0,
+                dicr2_reads: 0,
+                sio2_fifo: Vec::new(),
+                sio2_out_pos: 0,
+                sio2_istat: 0,
                 pc: 0,
                 next_pc: 0,
                 load_delay: None,
@@ -5686,6 +5759,18 @@ mod tests {
             if addr == IOP_TMR5_MODE {
                 return 0x0400;
             }
+            if addr == crate::iop_state::IOP_SIO2_BASE + 0x6C {
+                return 0x0000_1100; // RECV1 connected
+            }
+            if addr == crate::iop_state::IOP_SIO2_BASE + 0x70 {
+                return 0x0000_000F; // RECV2 default
+            }
+            if addr == crate::iop_state::IOP_SIO2_BASE + 0x74 {
+                return 0x0000_0000; // RECV3
+            }
+            if addr == crate::iop_state::IOP_SIO2_BASE + 0x80 {
+                return self.sio2_istat;
+            }
             rd32(&self.ram, (addr & 0x001F_FFFF) as usize)
         }
 
@@ -5700,7 +5785,33 @@ mod tests {
                 self.tmr5_count = 0;
                 return;
             }
-            // Model IOP DMA `DICR2` (`0x1F80_1570`) write-1-to-clear interrupt flags
+            // Model SIO2 CTRL (+0x68) and ISTAT (+0x80) for unit-testing SIO2MAN transfers.
+            if addr == crate::iop_state::IOP_SIO2_BASE + 0x68 {
+                if (val & 0x0C) != 0 {
+                    self.sio2_fifo.clear();
+                    self.sio2_out_pos = 0;
+                }
+                if (val & 0x01) != 0 {
+                    self.sio2_out_pos = 0;
+                    self.sio2_istat |= 1;
+                }
+                wr32(&mut self.ram, (addr & 0x001F_FFFF) as usize, val);
+                return;
+            }
+            if addr == crate::iop_state::IOP_SIO2_BASE + 0x80 {
+                self.sio2_istat &= !val;
+                return;
+            }
+            // Model IOP DMA `DICR` (`0x1F80_10F4`) write-1-to-clear flags in bits 24..=30.
+            if addr == IOP_DMA_DICR {
+                let off = (addr & 0x001F_FFFF) as usize;
+                let cur = rd32(&self.ram, off);
+                let next_flags = (cur & 0x7F00_0000) & !(val & 0x7F00_0000);
+                let next = (val & 0x00FF_7FFF) | next_flags;
+                wr32(&mut self.ram, off, next);
+                return;
+            }
+            // Model IOP DMA `DICR2` (`0x1F80_1574`) write-1-to-clear interrupt flags
             // in bits 24..=29 while preserving writable control/mask bits (`0x003F_1FFF`).
             if addr == crate::iop_state::IOP_DMA_DICR2 {
                 let off = (addr & 0x001F_FFFF) as usize;
@@ -5721,6 +5832,11 @@ mod tests {
         }
 
         fn w8(&mut self, addr: u32, val: u8) {
+            if addr == crate::iop_state::IOP_SIO2_BASE + 0x60 {
+                // Echo FIFOIN byte XOR 0x5A into FIFOOUT so tests verify round-trip transfer.
+                self.sio2_fifo.push(val ^ 0x5A);
+                return;
+            }
             self.ram[(addr & 0x001F_FFFF) as usize] = val;
         }
 
@@ -6017,12 +6133,24 @@ mod tests {
                     check_read(rs);
                     let addr = self.regs[rs].wrapping_add(simm);
                     assert_eq!(addr & 3, 0, "unaligned lw {addr:#010x} at pc={pc:#010x}");
+                    if addr == IOP_DMA_DICR {
+                        self.dicr_reads += 1;
+                    } else if addr == IOP_DMA_DICR2 {
+                        self.dicr2_reads += 1;
+                    }
                     next_load = Some((rt, self.r32(addr)));
                 }
                 0x24 => {
                     check_read(rs);
-                    let addr = self.regs[rs].wrapping_add(simm) & 0x001F_FFFF;
-                    next_load = Some((rt, u32::from(self.ram[addr as usize])));
+                    let raw = self.regs[rs].wrapping_add(simm);
+                    if raw == crate::iop_state::IOP_SIO2_BASE + 0x64 {
+                        let b = self.sio2_fifo.get(self.sio2_out_pos).copied().unwrap_or(0);
+                        self.sio2_out_pos += 1;
+                        next_load = Some((rt, u32::from(b)));
+                    } else {
+                        let addr = raw & 0x001F_FFFF;
+                        next_load = Some((rt, u32::from(self.ram[addr as usize])));
+                    }
                 }
                 0x25 => {
                     check_read(rs);
@@ -8434,5 +8562,238 @@ mod tests {
         vm.w32(STATE_INTR_DEPTH as u32, 0);
         vm.cop0_sr = 0x0401;
         assert_eq!(vm.call_export("thfpool", 0x05, &[fpl, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn vblank_poll_reads_dicr_and_dicr2_once_and_handles_dicr2_iqe_without_mask() {
+        let mut vm = IopTestVm::new();
+        let vblank_entry = vm.load_irx(0x0002_6000, &build_vblank_irx());
+        assert_eq!(vm.call(vblank_entry, &[0, 0, 0, 0]), 0);
+        let poll_fn = vm.r32(STATE_VBLANK_POLL_FN as u32);
+
+        let sif_log = SCRATCH_BASE + 0x600;
+        let ch4_log = SCRATCH_BASE + 0x620;
+        vm.w32(sif_log, 0);
+        vm.w32(ch4_log, 0);
+
+        let mut sif_cb = Assembler::new(0x001D_E000);
+        sif_cb.li32(reg::T0, sif_log);
+        sif_cb.lw(reg::T1, reg::T0, 0);
+        sif_cb.nop();
+        sif_cb.addiu(reg::T1, reg::T1, 1);
+        sif_cb.sw(reg::T1, reg::T0, 0);
+        sif_cb.jr(reg::RA);
+        sif_cb.nop();
+        let sif_cb_addr = vm.install_code(0x001D_E000, &sif_cb.finish());
+        vm.w32(STATE_SIF_DMA_CB_FN as u32, sif_cb_addr);
+        vm.w32(STATE_SIF_DMA_CB_ARG as u32, 0);
+
+        let mut ch4_cb = Assembler::new(0x001D_E080);
+        ch4_cb.li32(reg::T0, ch4_log);
+        ch4_cb.lw(reg::T1, reg::T0, 0);
+        ch4_cb.nop();
+        ch4_cb.addiu(reg::T1, reg::T1, 1);
+        ch4_cb.sw(reg::T1, reg::T0, 0);
+        ch4_cb.jr(reg::RA);
+        ch4_cb.nop();
+        let ch4_cb_addr = vm.install_code(0x001D_E080, &ch4_cb.finish());
+
+        // 1) Masked ch 10 (SIF1): must read DICR once and DICR2 once (never triggering
+        //    ps2-iop-jit poll_streak >= 3), dispatch callback, clear DICR2.27, and re-arm ch 10.
+        wr32(&mut vm.ram, (IOP_I_STAT & 0x001F_FFFF) as usize, 1u32 << 3);
+        vm.w32(IOP_I_MASK, 1u32 << 3);
+        wr32(&mut vm.ram, (IOP_DMA_DICR & 0x001F_FFFF) as usize, 0x8090_0000);
+        wr32(&mut vm.ram, (IOP_DMA_DICR2 & 0x001F_FFFF) as usize, 0x0809_0400);
+        vm.w32(IOP_DMA_SIF1 + 8, 0x0000_0700);
+        vm.dicr_reads = 0;
+        vm.dicr2_reads = 0;
+        vm.call(poll_fn, &[0, 0, 0, 0]);
+        assert_eq!(vm.dicr_reads, 1, "SIF1 DMA poll must read DICR at most once");
+        assert_eq!(vm.dicr2_reads, 1, "SIF1 DMA poll must read DICR2 at most once");
+        assert_eq!(vm.r32(sif_log), 1);
+        assert_eq!(vm.r32(IOP_DMA_DICR2) & (1 << 27), 0);
+        assert_eq!(vm.r32(IOP_DMA_SIF1 + 8), 0x0100_0700);
+
+        // 2) IQE-only ch 10 (DICR2.27 + DICR2.10 with mask DICR2.19 == 0): must still
+        //    dispatch, clear DICR2.27, re-arm ch 10, and read DICR/DICR2 only once each.
+        wr32(&mut vm.ram, (IOP_I_STAT & 0x001F_FFFF) as usize, 1u32 << 3);
+        wr32(&mut vm.ram, (IOP_DMA_DICR & 0x001F_FFFF) as usize, 0x8080_0000);
+        wr32(&mut vm.ram, (IOP_DMA_DICR2 & 0x001F_FFFF) as usize, (1 << 27) | (1 << 10));
+        vm.w32(IOP_DMA_SIF1 + 8, 0x0000_0700);
+        vm.dicr_reads = 0;
+        vm.dicr2_reads = 0;
+        vm.call(poll_fn, &[0, 0, 0, 0]);
+        assert_eq!(vm.dicr_reads, 1);
+        assert_eq!(vm.dicr2_reads, 1);
+        assert_eq!(vm.r32(sif_log), 2);
+        assert_eq!(vm.r32(IOP_DMA_DICR2) & (1 << 27), 0);
+        assert_eq!(vm.r32(IOP_DMA_SIF1 + 8), 0x0100_0700);
+
+        // 3) Simultaneous IQE-only ch 4 (DICR.28 + DICR2.4, mask DICR.20 == 0) and ch 10:
+        //    both handlers must fire, both flags clear, and ch 10 re-arms.
+        vm.w32(STATE_DMA_INTR_TABLE as u32 + 4 * 8, ch4_cb_addr);
+        vm.w32(STATE_DMA_INTR_TABLE as u32 + 4 * 8 + 4, 0);
+        wr32(&mut vm.ram, (IOP_I_STAT & 0x001F_FFFF) as usize, 1u32 << 3);
+        wr32(&mut vm.ram, (IOP_DMA_DICR & 0x001F_FFFF) as usize, (1 << 31) | (1 << 28) | (1 << 23));
+        wr32(
+            &mut vm.ram,
+            (IOP_DMA_DICR2 & 0x001F_FFFF) as usize,
+            (1 << 27) | (1 << 19) | (1 << 10) | (1 << 4),
+        );
+        vm.w32(IOP_DMA_SIF1 + 8, 0x0000_0700);
+        vm.call(poll_fn, &[0, 0, 0, 0]);
+        assert_eq!(vm.r32(ch4_log), 1, "IQE-only ch 4 handler must dispatch");
+        assert_eq!(vm.r32(sif_log), 3, "concurrent ch 10 SIF1 callback must dispatch");
+        assert_eq!(vm.r32(IOP_DMA_DICR) & (1 << 28), 0);
+        assert_eq!(vm.r32(IOP_DMA_DICR2) & (1 << 27), 0);
+        assert_eq!(vm.r32(IOP_DMA_SIF1 + 8), 0x0100_0700);
+    }
+
+    #[test]
+    fn sio2man_v0207_transfer2_mtap_callbacks_and_sdrdrv_05_user_command_dispatch() {
+        let mut vm = IopTestVm::new();
+        let sio2_entry = vm.load_irx(0x0002_6000, &crate::iop_modules::build_sio2man_irx());
+        assert_eq!(vm.call(sio2_entry, &[0, 0, 0, 0]), 0);
+
+        // Default multitap queries before callbacks are registered.
+        assert_eq!(vm.call_export("sio2man", 0x39, &[0, 0, 0, 0]), 0);
+        assert_eq!(vm.call_export("sio2man", 0x3A, &[0, 0, 0, 0]), 1);
+        assert_eq!(vm.call_export("sio2man", 0x3B, &[0, 0, 0, 0]), 1);
+        assert_eq!(vm.call_export("sio2man", 0x3C, &[0, 0, 0, 0]), 0);
+
+        // Register a multitap callback via 36h (Sio2MtapGetSlotMaxSet) and invoke via 3Ah.
+        let mut mtap_cb = Assembler::new(0x001D_E200);
+        mtap_cb.addiu(reg::V0, reg::A0, 4);
+        mtap_cb.jr(reg::RA);
+        mtap_cb.nop();
+        let mtap_cb_addr = vm.install_code(0x001D_E200, &mtap_cb.finish());
+        let _ = vm.call_export("sio2man", 0x36, &[mtap_cb_addr, 0, 0, 0]);
+        assert_eq!(vm.call_export("sio2man", 0x3A, &[1, 0, 0, 0]), 5);
+
+        // Undocumented transfer-bracket exports 3Dh/3Eh/3Fh/43h return 0 cleanly.
+        assert_eq!(vm.call_export("sio2man", 0x3D, &[0, 0, 0, 0]), 0);
+        assert_eq!(vm.call_export("sio2man", 0x3F, &[2, 0, 0, 0]), 0);
+        assert_eq!(vm.call_export("sio2man", 0x3E, &[0, 0, 0, 0]), 0);
+        assert_eq!(vm.call_export("sio2man", 0x43, &[0, 0, 0, 0]), 0);
+
+        // 33h Sio2StartTransfer2: NULL returns 0; PIO transfer echoes via SIO2 FIFO + records RECV1/2.
+        assert_eq!(vm.call_export("sio2man", 0x33, &[0, 0, 0, 0]), 0);
+        let xfer = SCRATCH_BASE + 0x700;
+        let in_buf = SCRATCH_BASE + 0x800;
+        let out_buf = SCRATCH_BASE + 0x820;
+        for off in (0..0x94u32).step_by(4) {
+            vm.w32(xfer + off, 0);
+        }
+        vm.w32(xfer + 0x04, 0xFFC0_0505); // SEND1[0]
+        vm.w32(xfer + 0x14, 0x0002_0014); // SEND2[0]
+        vm.w32(xfer + 0x28, 0x0014_0540); // SEND3[0]
+        vm.w32(xfer + 0x6C, 5); // in_size
+        vm.w32(xfer + 0x70, 5); // out_size
+        vm.w32(xfer + 0x74, in_buf);
+        vm.w32(xfer + 0x78, out_buf);
+        for (i, b) in [0x01u8, 0x42, 0x00, 0x11, 0x22].iter().enumerate() {
+            vm.w8(in_buf + i as u32, *b);
+            vm.w8(out_buf + i as u32, 0);
+        }
+        vm.cop0_sr = 0x0401;
+        assert_eq!(vm.call_export("sio2man", 0x33, &[xfer, 0, 0, 0]), 1);
+        assert_eq!(vm.cop0_sr, 0x0401, "Sio2StartTransfer2 must restore COP0.Status");
+        assert_eq!(vm.r32(xfer), 0x0000_1100);
+        assert_eq!(vm.r32(xfer + 0x24), 0x0000_000F);
+        assert_eq!(vm.ram[out_buf as usize], 0x01 ^ 0x5A);
+        assert_eq!(vm.ram[out_buf as usize + 1], 0x42 ^ 0x5A);
+
+        // 33h Sio2StartTransfer2 DMA path (Persona 4 xmcman style: size words * count blocks).
+        for off in (0..0x94u32).step_by(4) {
+            vm.w32(xfer + off, 0);
+        }
+        let dma_in = SCRATCH_BASE + 0x880;
+        let dma_out = SCRATCH_BASE + 0x8C0;
+        vm.w32(xfer + 0x28, 0x0014_0572); // SEND3[0]
+        vm.w32(xfer + 0x7C, dma_in);
+        vm.w32(xfer + 0x80, 2); // 2 words = 8 bytes
+        vm.w32(xfer + 0x84, 1); // 1 block
+        vm.w32(xfer + 0x88, dma_out);
+        vm.w32(xfer + 0x8C, 2);
+        vm.w32(xfer + 0x90, 1);
+        vm.w32(dma_in, 0x1122_3381);
+        vm.w32(dma_in + 4, 0x5566_7788);
+        vm.w32(dma_out, 0);
+        vm.w32(dma_out + 4, 0);
+        assert_eq!(vm.call_export("sio2man", 0x33, &[xfer, 0, 0, 0]), 1);
+        assert_eq!(vm.r32(dma_out), 0x1122_3381 ^ 0x5A5A_5A5A);
+        assert_eq!(vm.r32(dma_out + 4), 0x5566_7788 ^ 0x5A5A_5A5A);
+
+        // SDRDRV v0101 export 05h registers a user command dispatched by SID_SDRDRV RPC.
+        let sdr_base = 0x0004_0000u32;
+        let sdr_rel =
+            relocate_irx_elf(&crate::iop_modules::build_sdrdrv_irx(), sdr_base).expect("SDRDRV");
+        vm.ram[sdr_base as usize..sdr_base as usize + sdr_rel.image.len()]
+            .copy_from_slice(&sdr_rel.image);
+        for exp in find_magic(&sdr_rel.image, sdr_base, EXPORT_MAGIC) {
+            assert!(vm.linker.register_export(&mut vm.ram, exp));
+            vm.exports.push((export_name(&vm.ram, exp), exp));
+        }
+
+        // Capture `lbl_rpc` registered via `sifcmd 11h` and provide a no-op stub for `libsd`.
+        let sdr_rpc_slot = SCRATCH_BASE + 0x8F0;
+        vm.w32(sdr_rpc_slot, 0);
+        let mut s_reg_rpc = Assembler::new(0x001D_E280);
+        s_reg_rpc.li32(reg::T0, sdr_rpc_slot);
+        s_reg_rpc.sw(reg::A2, reg::T0, 0);
+        s_reg_rpc.mov(reg::V0, reg::ZERO);
+        s_reg_rpc.jr(reg::RA);
+        s_reg_rpc.nop();
+        let s_reg_rpc_addr = vm.install_code(0x001D_E280, &s_reg_rpc.finish());
+
+        let mut s_noop = Assembler::new(0x001D_E2C0);
+        s_noop.mov(reg::V0, reg::ZERO);
+        s_noop.jr(reg::RA);
+        s_noop.nop();
+        let s_noop_addr = vm.install_code(0x001D_E2C0, &s_noop.finish());
+
+        for imp in find_magic(&sdr_rel.image, sdr_base, IMPORT_MAGIC) {
+            let name = export_name(&vm.ram, imp);
+            if name == "loadcore" || name == "sysmem" {
+                assert!(vm.linker.link_import(&mut vm.ram, imp) > 0);
+                continue;
+            }
+            let mut cur = imp + 20;
+            while vm.r32(cur) != 0 {
+                let target = if name == "sifcmd" { s_reg_rpc_addr } else { s_noop_addr };
+                vm.w32(cur, 0x0800_0000 | ((target >> 2) & 0x03FF_FFFF));
+                vm.w32(cur + 4, 0);
+                cur += 8;
+            }
+        }
+
+        assert_eq!(vm.call(sdr_rel.entry_addr, &[0, 0, 0, 0]), 0);
+        let sdr_rpc_fn = vm.r32(sdr_rpc_slot);
+        assert_ne!(sdr_rpc_fn, 0, "SDRDRV must register SID 0x8000_0701");
+
+        // User command callback: records (fno, size, buf[1]) and returns 0x1337.
+        let usr_log = SCRATCH_BASE + 0x900;
+        let mut usr_cb = Assembler::new(0x001D_E300);
+        usr_cb.li32(reg::T0, usr_log);
+        usr_cb.sw(reg::A0, reg::T0, 0);
+        usr_cb.sw(reg::A2, reg::T0, 4);
+        usr_cb.lw(reg::T1, reg::A1, 4);
+        usr_cb.nop();
+        usr_cb.sw(reg::T1, reg::T0, 8);
+        usr_cb.addiu(reg::V0, reg::ZERO, 0x1337);
+        usr_cb.jr(reg::RA);
+        usr_cb.nop();
+        let usr_cb_addr = vm.install_code(0x001D_E300, &usr_cb.finish());
+
+        assert_eq!(vm.call_export("sdrdrv", 0x05, &[0x90F0, usr_cb_addr, 0x2C, 0]), 0);
+        let rpc_buf = SCRATCH_BASE + 0x940;
+        vm.w32(rpc_buf, 0);
+        vm.w32(rpc_buf + 4, 0xCAFE_BABE);
+        let ret = vm.call(sdr_rpc_fn, &[0x90F0, rpc_buf, 0x40, 0]) as u32;
+        assert_eq!(ret, rpc_buf);
+        assert_eq!(vm.r32(rpc_buf), 0x1337);
+        assert_eq!(vm.r32(usr_log), 0x90F0);
+        assert_eq!(vm.r32(usr_log + 4), 0x40);
+        assert_eq!(vm.r32(usr_log + 8), 0xCAFE_BABE);
     }
 }

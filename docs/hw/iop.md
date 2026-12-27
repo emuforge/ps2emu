@@ -23,8 +23,10 @@ in PlayStation mode. Crate: `ps2-iop`, built on `forge-r3000` (moved from `ps1em
   set without `CHCR.30`), Linked-list (mode 2), Chain (mode 3, or mode 1 with both `CHCR.8` and `CHCR.30` set as
   used by `SIF1` `0x41000300`; on `SIF0` and `SIF1`, `CHCR.8` tags and payloads align to 4-word quadwords to match
   EE DMAC channels 5 and 6), internal channel 6 OTC, priority arbitration (lowest priority number, tie broken by
-  highest channel number), bus error (`DICR.15` outside 2 MB RAM), and `DICR2` IQE tag interrupts independent of
-  the channel interrupt mask. External peers connect through `IopDmaPeer` via `IopPeripherals`, in 32-bit words.
+  highest channel number), bus error (`DICR.15` outside 2 MB RAM), and `DICR2` IQE tag interrupts (bits 4, 9, and
+  10 for channels 4, 9, and 10) independent of the channel interrupt mask; `DICR.31` raises `IopIrq::Dma` on its
+  0-to-1 rising edge when `DMACINTEN.0` and `DICR.23` are set and `DMACINTEN.1` is clear. External peers connect
+  through `IopDmaPeer` via `IopPeripherals`, in 32-bit words.
 - **Its interrupt controller** (`I_STAT` 1F801070h write-0-to-clear, `I_MASK` 1F801074h, `I_CTRL` 1F801078h
   read-clears-bit-0) has 26 lines (`IopIrq`; ps2tek, "IOP Interrupts"). When `I_CTRL && (I_STAT & I_MASK)` is
   true, `forge-r3000`'s `Bus::irq_pending` asserts `COP0.Cause.IP2` (bit 10).

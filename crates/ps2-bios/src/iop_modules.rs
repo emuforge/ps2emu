@@ -25,8 +25,8 @@ use crate::iop_state::{
 };
 use crate::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD,
-    EXPORT_NAME_LOADCORE, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN, EXPORT_NAME_SIO2MAN,
-    EXPORT_NAME_SYSMEM, EXPORT_NAME_THBASE, EXPORT_NAME_VBLANK, IrxBuilder,
+    EXPORT_NAME_LOADCORE, EXPORT_NAME_SDRDRV, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN,
+    EXPORT_NAME_SIO2MAN, EXPORT_NAME_SYSMEM, EXPORT_NAME_THBASE, EXPORT_NAME_VBLANK, IrxBuilder,
 };
 use crate::mips::reg;
 use crate::sif_rpc::{
@@ -37,13 +37,16 @@ use crate::sif_rpc::{
 /// Builds the `rom0:SIO2MAN` relocatable ELF32 IRX (`ps2tek`, "BIOS IOP
 /// SIO2MAN", "SIO2 Registers").
 ///
-/// Registers provisional `"sio2man"` exports (`02h`, `04h`..`0Eh`, `13h`..`19h`)
-/// accessing real `ps2-sio2` hardware at `1F80_8200h`.
+/// Registers `"sio2man"` `v0207` exports (`02h`, `04h`..`1Ah`, `30h`..`3Fh`,
+/// `43h`) accessing real `ps2-sio2` hardware at `1F80_8200h` and storing
+/// multitap callback hooks (`35h`..`3Ch`).
 ///
 /// **Not known:** exact retail `Sio2Transfer` struct layout for export `19h`
-/// (`docs/hw/bios.md`). Provisional `Sio2Transfer` layout (20 bytes):
-/// `{ port: u32 (+0), len: u32 (+4), in_buf: u32 (+8), out_buf: u32 (+12),
-/// recv1: u32 (+16) }`.
+/// (`docs/hw/bios.md`, provisional 20-byte struct used by our `rom0:PADMAN`
+/// and `rom0:MCMAN`: `{ port (+0), len (+4), in_buf (+8), out_buf (+12),
+/// recv1 (+16) }`), undocumented register offsets `0Fh`..`12h` (`UnkReg78`/
+/// `UnkReg7C`), and retail `sio2man` exports `3Dh`, `3Eh`, `3Fh`, and `43h`
+/// (not listed in `ps2tek`).
 #[must_use]
 pub fn build_sio2man_irx() -> Vec<u8> {
     let mut b = IrxBuilder::new();
@@ -60,12 +63,32 @@ pub fn build_sio2man_irx() -> Vec<u8> {
     let lbl_set_reg = b.asm.new_label();
     let lbl_get_reg = b.asm.new_label();
     let lbl_get_recv3 = b.asm.new_label();
+    let lbl_ret_void = b.asm.new_label();
+    let lbl_ret_zero = b.asm.new_label();
     let lbl_wr_fifo = b.asm.new_label();
     let lbl_rd_fifo = b.asm.new_label();
     let lbl_set_istat = b.asm.new_label();
     let lbl_get_istat = b.asm.new_label();
     let lbl_init_xfer = b.asm.new_label();
     let lbl_start_xfer = b.asm.new_label();
+    let lbl_reset_xfer = b.asm.new_label();
+    let lbl_mtap_init = b.asm.new_label();
+    let lbl_rm_init = b.asm.new_label();
+    let lbl_unk_init = b.asm.new_label();
+    let lbl_start_xfer2 = b.asm.new_label();
+    let lbl_reset_xfer2 = b.asm.new_label();
+    let lbl_mtap_set_change = b.asm.new_label();
+    let lbl_mtap_set_max = b.asm.new_label();
+    let lbl_mtap_set_max2 = b.asm.new_label();
+    let lbl_mtap_set_upd = b.asm.new_label();
+    let lbl_mtap_change = b.asm.new_label();
+    let lbl_mtap_max = b.asm.new_label();
+    let lbl_mtap_max2 = b.asm.new_label();
+    let lbl_mtap_upd = b.asm.new_label();
+    let lbl_unk_3d = b.asm.new_label();
+    let lbl_unk_3e = b.asm.new_label();
+    let lbl_unk_3f = b.asm.new_label();
+    let lbl_unk_43 = b.asm.new_label();
 
     let exports = sparse_exports(&[
         (0x00, lbl_start),
@@ -81,6 +104,10 @@ pub fn build_sio2man_irx() -> Vec<u8> {
         (0x0C, lbl_set_reg),
         (0x0D, lbl_get_reg),
         (0x0E, lbl_get_recv3),
+        (0x0F, lbl_ret_void),
+        (0x10, lbl_ret_zero),
+        (0x11, lbl_ret_void),
+        (0x12, lbl_ret_zero),
         (0x13, lbl_wr_fifo),
         (0x14, lbl_rd_fifo),
         (0x15, lbl_set_istat),
@@ -88,10 +115,38 @@ pub fn build_sio2man_irx() -> Vec<u8> {
         (0x17, lbl_init_xfer),
         (0x18, lbl_init_xfer),
         (0x19, lbl_start_xfer),
+        (0x1A, lbl_reset_xfer),
+        (0x30, lbl_mtap_init),
+        (0x31, lbl_rm_init),
+        (0x32, lbl_unk_init),
+        (0x33, lbl_start_xfer2),
+        (0x34, lbl_reset_xfer2),
+        (0x35, lbl_mtap_set_change),
+        (0x36, lbl_mtap_set_max),
+        (0x37, lbl_mtap_set_max2),
+        (0x38, lbl_mtap_set_upd),
+        (0x39, lbl_mtap_change),
+        (0x3A, lbl_mtap_max),
+        (0x3B, lbl_mtap_max2),
+        (0x3C, lbl_mtap_upd),
+        (0x3D, lbl_unk_3d),
+        (0x3E, lbl_unk_3e),
+        (0x3F, lbl_unk_3f),
+        (0x43, lbl_unk_43),
     ]);
-    let exp_tbl = b.emit_export_table(EXPORT_NAME_SIO2MAN, 0x0101, &exports);
+    let exp_tbl = b.emit_export_table(EXPORT_NAME_SIO2MAN, 0x0207, &exports);
     let lc_stubs = b.emit_import_table(EXPORT_NAME_LOADCORE, 0x0101, &[0x06]);
     let imp_reg_lib = lc_stubs[0];
+
+    // Module-private multitap callback pointers (4 x 4 bytes, zero-initialized):
+    // +0:  mtap_change_slot_cb (35h / 39h)
+    // +4:  mtap_get_slot_max_cb (36h / 3Ah)
+    // +8:  mtap_get_slot_max2_cb (37h / 3Bh)
+    // +12: mtap_update_slots_cb (38h / 3Ch)
+    let lbl_sio2_data = b.asm.here();
+    for _ in 0..4 {
+        b.asm.emit(0);
+    }
 
     b.asm.bind(lbl_start);
     b.asm.addiu(reg::SP, reg::SP, -16);
@@ -106,6 +161,15 @@ pub fn build_sio2man_irx() -> Vec<u8> {
     b.asm.nop();
 
     b.asm.bind(lbl_exit);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.asm.bind(lbl_ret_void);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.asm.bind(lbl_ret_zero);
+    b.asm.mov(reg::V0, reg::ZERO);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -278,6 +342,293 @@ pub fn build_sio2man_irx() -> Vec<u8> {
     b.asm.addiu(reg::V0, reg::ZERO, 1);
     b.asm.jr(reg::RA);
     b.asm.nop();
+
+    // 1Ah Sio2TransferReset / 34h Sio2ResetTransfer2: reset SIO2 FIFOs & ack ISTAT.
+    for lbl in [lbl_reset_xfer, lbl_reset_xfer2] {
+        b.asm.bind(lbl);
+        b.asm.li32(reg::T0, IOP_SIO2_BASE);
+        b.asm.addiu(reg::T1, reg::ZERO, 0x3BC);
+        b.asm.sw(reg::T1, reg::T0, 0x68);
+        b.asm.addiu(reg::T1, reg::ZERO, 1);
+        b.asm.sw(reg::T1, reg::T0, 0x80);
+        b.asm.jr(reg::RA);
+        b.asm.nop();
+    }
+
+    // 30h Sio2MtapInitTransfer / 31h Sio2RmInitTransfer / 32h Sio2UnkInitTransfer.
+    for lbl in [lbl_mtap_init, lbl_rm_init, lbl_unk_init] {
+        b.asm.bind(lbl);
+        b.asm.li32(reg::T0, IOP_SIO2_BASE);
+        b.asm.addiu(reg::T1, reg::ZERO, 0x3BC);
+        b.asm.sw(reg::T1, reg::T0, 0x68);
+        b.asm.jr(reg::RA);
+        b.asm.nop();
+    }
+
+    // 33h Sio2StartTransfer2($a0 = Sio2Transfer*):
+    // Observed retail `Sio2Transfer` layout (148 bytes, Kingdom Hearts `xpadman`
+    // PIO and Persona 4 `xmcman` DMA):
+    //   +0x00: stat6c (out: RECV1)
+    //   +0x04..+0x10: port_ctrl1[4] (SEND1[0..4])
+    //   +0x14..+0x20: port_ctrl2[4] (SEND2[0..4])
+    //   +0x24: stat70 (out: RECV2)
+    //   +0x28..+0x64: regdata[16] (SEND3[0..16])
+    //   +0x68: stat74 (out: RECV3)
+    //   +0x6C: in_size (PIO input byte count)
+    //   +0x70: out_size (PIO output byte count)
+    //   +0x74: in_buf (PIO input buffer pointer)
+    //   +0x78: out_buf (PIO output buffer pointer)
+    //   +0x7C..+0x84: in_dma { addr, size (words/block), count (blocks) }
+    //   +0x88..+0x90: out_dma { addr, size (words/block), count (blocks) }
+    // Masks COP0.Status.IEc for the duration of the non-reentrant SIO2 FIFO transfer.
+    b.asm.bind(lbl_start_xfer2);
+    let x2_null = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, x2_null);
+    b.asm.nop();
+    b.asm.mfc0(reg::T7, 12);
+    b.asm.addiu(reg::T8, reg::ZERO, !1i16);
+    b.asm.and(reg::T8, reg::T7, reg::T8);
+    b.asm.mtc0(reg::T8, 12);
+    b.asm.nop();
+
+    b.asm.li32(reg::T0, IOP_SIO2_BASE);
+    b.asm.addiu(reg::T1, reg::ZERO, 0x3BC);
+    b.asm.sw(reg::T1, reg::T0, 0x68);
+    b.asm.addiu(reg::T1, reg::ZERO, 1);
+    b.asm.sw(reg::T1, reg::T0, 0x80);
+
+    // Program SEND1[0..4] (+0x40, +0x48, +0x50, +0x58) and SEND2[0..4] (+0x44..+0x5C).
+    for i in 0..4i16 {
+        b.asm.lw(reg::T1, reg::A0, 0x04 + i * 4);
+        b.asm.lw(reg::T2, reg::A0, 0x14 + i * 4);
+        b.asm.nop();
+        b.asm.sw(reg::T1, reg::T0, 0x40 + i * 8);
+        b.asm.sw(reg::T2, reg::T0, 0x44 + i * 8);
+    }
+
+    // Program SEND3[0..16] (+0x00..+0x3C) from trans + 0x28..+0x64.
+    b.asm.addiu(reg::T1, reg::A0, 0x28);
+    b.asm.mov(reg::T2, reg::T0);
+    b.asm.addiu(reg::T3, reg::ZERO, 16);
+    let x2_s3_loop = b.asm.here();
+    b.asm.lw(reg::T4, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 4); // fills load-delay slot
+    b.asm.sw(reg::T4, reg::T2, 0);
+    b.asm.addiu(reg::T2, reg::T2, 4);
+    b.asm.addiu(reg::T3, reg::T3, -1);
+    b.asm.bne(reg::T3, reg::ZERO, x2_s3_loop);
+    b.asm.nop();
+
+    // Track total bytes pushed into FIFOIN in `$t9`.
+    b.asm.mov(reg::T9, reg::ZERO);
+
+    // 1) PIO input: `in_size` (+0x6C) bytes from `in_buf` (+0x74).
+    b.asm.lw(reg::T2, reg::A0, 0x6C);
+    b.asm.lw(reg::T3, reg::A0, 0x74);
+    let x2_pio_in_done = b.asm.new_label();
+    b.asm.nop();
+    b.asm.blez(reg::T2, x2_pio_in_done);
+    b.asm.nop();
+    b.asm.beq(reg::T3, reg::ZERO, x2_pio_in_done);
+    b.asm.nop();
+    b.asm.addu(reg::T9, reg::T9, reg::T2);
+    let x2_pio_in_loop = b.asm.here();
+    b.asm.lbu(reg::T4, reg::T3, 0);
+    b.asm.addiu(reg::T3, reg::T3, 1); // fills load-delay slot
+    b.asm.sb(reg::T4, reg::T0, 0x60);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, x2_pio_in_loop);
+    b.asm.nop();
+    b.asm.bind(x2_pio_in_done);
+
+    // 2) DMA input: `in_dma.count` (+0x84) blocks of `in_dma.size` (+0x80) words
+    //    from `in_dma.addr` (+0x7C) pushed into FIFOIN (`+0x60`).
+    b.asm.lw(reg::T3, reg::A0, 0x7C);
+    b.asm.lw(reg::T4, reg::A0, 0x80);
+    b.asm.lw(reg::T5, reg::A0, 0x84);
+    let x2_dma_in_done = b.asm.new_label();
+    b.asm.nop();
+    b.asm.beq(reg::T3, reg::ZERO, x2_dma_in_done);
+    b.asm.nop();
+    b.asm.blez(reg::T4, x2_dma_in_done);
+    b.asm.nop();
+    b.asm.blez(reg::T5, x2_dma_in_done);
+    b.asm.nop();
+    b.asm.sll(reg::T4, reg::T4, 2); // bytes per block = words * 4
+    let x2_dma_in_blk = b.asm.here();
+    b.asm.mov(reg::T2, reg::T4);
+    b.asm.addu(reg::T9, reg::T9, reg::T4);
+    let x2_dma_in_byte = b.asm.here();
+    b.asm.lbu(reg::T6, reg::T3, 0);
+    b.asm.addiu(reg::T3, reg::T3, 1); // fills load-delay slot
+    b.asm.sb(reg::T6, reg::T0, 0x60);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, x2_dma_in_byte);
+    b.asm.nop();
+    b.asm.addiu(reg::T5, reg::T5, -1);
+    b.asm.bne(reg::T5, reg::ZERO, x2_dma_in_blk);
+    b.asm.nop();
+    b.asm.bind(x2_dma_in_done);
+
+    // Guard against hanging `ISTAT` poll when `SEND3[0] != 0` but 0 input bytes were supplied.
+    b.asm.lw(reg::T1, reg::A0, 0x28);
+    let x2_do_start = b.asm.new_label();
+    let x2_skip_hw = b.asm.new_label();
+    b.asm.nop();
+    b.asm.beq(reg::T1, reg::ZERO, x2_do_start);
+    b.asm.nop();
+    b.asm.beq(reg::T9, reg::ZERO, x2_skip_hw);
+    b.asm.nop();
+
+    // Start transfer (`CTRL = 1`), poll `ISTAT` bit 0, W1C `ISTAT`.
+    b.asm.bind(x2_do_start);
+    b.asm.addiu(reg::T5, reg::ZERO, 1);
+    b.asm.sw(reg::T5, reg::T0, 0x68);
+    let x2_wait = b.asm.here();
+    b.asm.lw(reg::T6, reg::T0, 0x80);
+    b.asm.nop();
+    b.asm.andi(reg::T6, reg::T6, 1);
+    b.asm.beq(reg::T6, reg::ZERO, x2_wait);
+    b.asm.nop();
+    b.asm.sw(reg::T5, reg::T0, 0x80);
+
+    // Record RECV1 (+0x6C -> +0x00), RECV2 (+0x70 -> +0x24), RECV3 (+0x74 -> +0x68).
+    b.asm.lw(reg::T1, reg::T0, 0x6C);
+    b.asm.lw(reg::T2, reg::T0, 0x70);
+    b.asm.lw(reg::T3, reg::T0, 0x74);
+    b.asm.nop();
+    b.asm.sw(reg::T1, reg::A0, 0x00);
+    b.asm.sw(reg::T2, reg::A0, 0x24);
+    b.asm.sw(reg::T3, reg::A0, 0x68);
+
+    // 3) PIO output: `out_size` (+0x70) bytes into `out_buf` (+0x78).
+    b.asm.lw(reg::T2, reg::A0, 0x70);
+    b.asm.lw(reg::T3, reg::A0, 0x78);
+    let x2_pio_out_done = b.asm.new_label();
+    b.asm.nop();
+    b.asm.blez(reg::T2, x2_pio_out_done);
+    b.asm.nop();
+    b.asm.beq(reg::T3, reg::ZERO, x2_pio_out_done);
+    b.asm.nop();
+    let x2_pio_out_loop = b.asm.here();
+    b.asm.lbu(reg::T4, reg::T0, 0x64);
+    b.asm.addiu(reg::T2, reg::T2, -1); // fills load-delay slot
+    b.asm.sb(reg::T4, reg::T3, 0);
+    b.asm.addiu(reg::T3, reg::T3, 1);
+    b.asm.bne(reg::T2, reg::ZERO, x2_pio_out_loop);
+    b.asm.nop();
+    b.asm.bind(x2_pio_out_done);
+
+    // 4) DMA output: `out_dma.count` (+0x90) blocks of `out_dma.size` (+0x8C) words
+    //    into `out_dma.addr` (+0x88) popped from FIFOOUT (`+0x64`).
+    b.asm.lw(reg::T3, reg::A0, 0x88);
+    b.asm.lw(reg::T4, reg::A0, 0x8C);
+    b.asm.lw(reg::T5, reg::A0, 0x90);
+    let x2_dma_out_done = b.asm.new_label();
+    b.asm.nop();
+    b.asm.beq(reg::T3, reg::ZERO, x2_dma_out_done);
+    b.asm.nop();
+    b.asm.blez(reg::T4, x2_dma_out_done);
+    b.asm.nop();
+    b.asm.blez(reg::T5, x2_dma_out_done);
+    b.asm.nop();
+    b.asm.sll(reg::T4, reg::T4, 2); // bytes per block = words * 4
+    let x2_dma_out_blk = b.asm.here();
+    b.asm.mov(reg::T2, reg::T4);
+    let x2_dma_out_byte = b.asm.here();
+    b.asm.lbu(reg::T6, reg::T0, 0x64);
+    b.asm.addiu(reg::T2, reg::T2, -1); // fills load-delay slot
+    b.asm.sb(reg::T6, reg::T3, 0);
+    b.asm.addiu(reg::T3, reg::T3, 1);
+    b.asm.bne(reg::T2, reg::ZERO, x2_dma_out_byte);
+    b.asm.nop();
+    b.asm.addiu(reg::T5, reg::T5, -1);
+    b.asm.bne(reg::T5, reg::ZERO, x2_dma_out_blk);
+    b.asm.nop();
+    b.asm.bind(x2_dma_out_done);
+
+    let x2_restore = b.asm.new_label();
+    b.asm.beq(reg::ZERO, reg::ZERO, x2_restore);
+    b.asm.nop();
+
+    b.asm.bind(x2_skip_hw);
+    b.asm.li32(reg::T1, 0x0001_D100);
+    b.asm.sw(reg::T1, reg::A0, 0x00);
+    b.asm.addiu(reg::T1, reg::ZERO, 0x000F);
+    b.asm.sw(reg::T1, reg::A0, 0x24);
+    b.asm.sw(reg::ZERO, reg::A0, 0x68);
+
+    b.asm.bind(x2_restore);
+    b.asm.mtc0(reg::T7, 12);
+    b.asm.nop();
+    b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.asm.bind(x2_null);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 35h..38h Sio2Mtap*Set($a0 = callback): store multitap callback pointer.
+    for (lbl, off) in [
+        (lbl_mtap_set_change, 0i16),
+        (lbl_mtap_set_max, 4),
+        (lbl_mtap_set_max2, 8),
+        (lbl_mtap_set_upd, 12),
+    ] {
+        b.asm.bind(lbl);
+        b.la_reloc(reg::T0, lbl_sio2_data);
+        b.asm.sw(reg::A0, reg::T0, off);
+        b.asm.jr(reg::RA);
+        b.asm.nop();
+    }
+
+    // 39h..3Ch Sio2Mtap*: tail-call registered callback if non-null, else default.
+    for (lbl, off, default_ret) in [
+        (lbl_mtap_change, 0i16, 0i16),
+        (lbl_mtap_max, 4, 1),
+        (lbl_mtap_max2, 8, 1),
+        (lbl_mtap_upd, 12, 0),
+    ] {
+        b.asm.bind(lbl);
+        b.la_reloc(reg::T0, lbl_sio2_data);
+        b.asm.lw(reg::T1, reg::T0, off);
+        b.asm.nop();
+        let no_cb = b.asm.new_label();
+        b.asm.beq(reg::T1, reg::ZERO, no_cb);
+        b.asm.nop();
+        b.asm.jr(reg::T1);
+        b.asm.nop();
+        b.asm.bind(no_cb);
+        b.asm.addiu(reg::V0, reg::ZERO, default_ret);
+        b.asm.jr(reg::RA);
+        b.asm.nop();
+    }
+
+    // 3Dh/3Fh: undocumented sio2man@0x0203..0x0207 transfer-acquire/init exports
+    // (not listed in `ps2tek`; observed bracketing `33h` `Sio2StartTransfer2` in
+    // Kingdom Hearts and Persona 4). Reset SIO2 FIFOs and return 0; exact
+    // synchronization/lock semantics remain not known.
+    for lbl in [lbl_unk_3d, lbl_unk_3f] {
+        b.asm.bind(lbl);
+        b.asm.li32(reg::T0, IOP_SIO2_BASE);
+        b.asm.addiu(reg::T1, reg::ZERO, 0x3BC);
+        b.asm.sw(reg::T1, reg::T0, 0x68);
+        b.asm.mov(reg::V0, reg::ZERO);
+        b.asm.jr(reg::RA);
+        b.asm.nop();
+    }
+
+    // 3Eh/43h: undocumented sio2man@0x0203..0x0207 exports (`3Eh` observed
+    // immediately after `33h` as transfer-release/reset; `43h` imported by
+    // Persona 4 `sio2man@0x0207`). Return 0; exact semantics remain not known.
+    for lbl in [lbl_unk_3e, lbl_unk_43] {
+        b.asm.bind(lbl);
+        b.asm.mov(reg::V0, reg::ZERO);
+        b.asm.jr(reg::RA);
+        b.asm.nop();
+    }
 
     b.finish_elf(lbl_start)
 }
@@ -4874,7 +5225,12 @@ pub fn build_sdrdrv_irx() -> Vec<u8> {
     let mut b = IrxBuilder::new();
     let lbl_start = b.asm.new_label();
     let lbl_rpc = b.asm.new_label();
+    let lbl_sdr_exp05 = b.asm.new_label();
 
+    let exports = sparse_exports(&[(0x00, lbl_start), (0x05, lbl_sdr_exp05)]);
+    let exp_tbl = b.emit_export_table(EXPORT_NAME_SDRDRV, 0x0101, &exports);
+    let lc_stubs = b.emit_import_table(EXPORT_NAME_LOADCORE, 0x0101, &[0x06]);
+    let imp_reg_lib = lc_stubs[0];
     let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x04]);
     let imp_alloc = sm_stubs[0];
     let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11]);
@@ -4888,10 +5244,21 @@ pub fn build_sdrdrv_irx() -> Vec<u8> {
         ],
     );
 
-    // 00h _start: allocate 512 B (SifRpcServerData + 384 B buffer) and register 80000701h.
+    // Module-private user command table (4 slots x 12 bytes: `{ cmd, func, arg }`,
+    // registered via `"sdrdrv"` export `05h`).
+    let lbl_sdr_data = b.asm.here();
+    for _ in 0..12 {
+        b.asm.emit(0);
+    }
+
+    // 00h _start: register `"sdrdrv"` v0101 export table, allocate 512 B
+    // (SifRpcServerData + 384 B buffer), and register SIF RPC server 80000701h.
     b.asm.bind(lbl_start);
     b.asm.addiu(reg::SP, reg::SP, -32);
     b.asm.sw(reg::RA, reg::SP, 28);
+    b.la_reloc(reg::A0, exp_tbl);
+    b.jal_reloc(imp_reg_lib);
+    b.asm.nop();
     b.asm.mov(reg::A0, reg::ZERO);
     b.asm.addiu(reg::A1, reg::ZERO, 512);
     b.asm.mov(reg::A2, reg::ZERO);
@@ -4917,15 +5284,54 @@ pub fn build_sdrdrv_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
+    // 05h: `"sdrdrv"` v0101 user command handler registration (observed on
+    // Persona 4 passing `(cmd=0x90f0, func=0x38130, arg=0x2c)` followed by
+    // `80000701h` RPC calls with `fno=0x90f0`). Stores up to 4 `{ cmd, func, arg }`
+    // entries; exact semantics of `$a2` and return convention remain not known.
+    b.asm.bind(lbl_sdr_exp05);
+    b.la_reloc(reg::T0, lbl_sdr_data);
+    b.asm.addiu(reg::T1, reg::T0, 48);
+    let exp05_loop = b.asm.here();
+    let exp05_store = b.asm.new_label();
+    let exp05_full = b.asm.new_label();
+    b.asm.beq(reg::T0, reg::T1, exp05_full);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::T0, 0);
+    b.asm.nop();
+    b.asm.beq(reg::T2, reg::ZERO, exp05_store);
+    b.asm.nop();
+    b.asm.beq(reg::T2, reg::A0, exp05_store);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::T0, 12);
+    b.asm.beq(reg::ZERO, reg::ZERO, exp05_loop);
+    b.asm.nop();
+    b.asm.bind(exp05_store);
+    b.asm.sw(reg::A0, reg::T0, 0);
+    b.asm.sw(reg::A1, reg::T0, 4);
+    b.asm.sw(reg::A2, reg::T0, 8);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+    b.asm.bind(exp05_full);
+    b.asm.addiu(reg::V0, reg::ZERO, -1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
     // 80000701h sceSdRemote RPC: dispatches `cmd = buf[0]` (or `$a0` if `buf[0]`
     // is not `0x8xxx`) to the corresponding `LIBSD` export with arguments from
-    // `buf[4..=20]` and stores the return value in `buf[0]`.
-    // Stack frame (48 B): `0..15` O32 arg home, `16($sp)` 5th arg, `24($sp)` `$s0`, `28($sp)` `$ra`.
+    // `buf[4..=20]` and stores the return value in `buf[0]`, or dispatches
+    // registered `"sdrdrv"` `05h` user command callbacks.
+    // Stack frame (64 B): `0..15` O32 arg home, `16($sp)` 5th arg, `24($sp)` `$s0`,
+    // `28($sp)` `$s1`, `32($sp)` `$s2`, `36($sp)` `$ra`.
     b.asm.bind(lbl_rpc);
-    b.asm.addiu(reg::SP, reg::SP, -48);
+    b.asm.addiu(reg::SP, reg::SP, -64);
     b.asm.sw(reg::S0, reg::SP, 24);
-    b.asm.sw(reg::RA, reg::SP, 28);
-    b.asm.mov(reg::S0, reg::A1);
+    b.asm.sw(reg::S1, reg::SP, 28);
+    b.asm.sw(reg::S2, reg::SP, 32);
+    b.asm.sw(reg::RA, reg::SP, 36);
+    b.asm.mov(reg::S0, reg::A1); // buf
+    b.asm.mov(reg::S1, reg::A2); // size
+    b.asm.mov(reg::S2, reg::A0); // fno
 
     // Select command ID from `buf[0]` (masked to 16 bits), falling back to `$a0` (`fno`).
     b.asm.lw(reg::T0, reg::S0, 0);
@@ -4936,7 +5342,7 @@ pub fn build_sdrdrv_irx() -> Vec<u8> {
     let cmd_ready = b.asm.new_label();
     b.asm.beq(reg::T1, reg::T2, cmd_ready);
     b.asm.nop();
-    b.asm.andi(reg::T0, reg::A0, 0xFFFF);
+    b.asm.andi(reg::T0, reg::S2, 0xFFFF);
     b.asm.bind(cmd_ready);
 
     // Preload all 5 arguments from `buf+4..+20`.
@@ -4949,6 +5355,7 @@ pub fn build_sdrdrv_irx() -> Vec<u8> {
     b.asm.sw(reg::T3, reg::SP, 16);
 
     let store_ret = b.asm.new_label();
+    let rpc_done = b.asm.new_label();
     let cmds: [(u32, crate::mips::Label); 18] = [
         (0x8000, sd_stubs[0]),  // rSdInit (04h)
         (0x8010, sd_stubs[1]),  // rSdSetParam (05h)
@@ -4981,15 +5388,50 @@ pub fn build_sdrdrv_irx() -> Vec<u8> {
         b.asm.bind(next);
     }
 
+    // Check user command table populated by `"sdrdrv"` export `05h`.
+    b.la_reloc(reg::T1, lbl_sdr_data);
+    b.asm.addiu(reg::T2, reg::T1, 48);
+    let usr_loop = b.asm.here();
+    let usr_next = b.asm.new_label();
+    let usr_unhandled = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::T2, usr_unhandled);
+    b.asm.nop();
+    b.asm.lw(reg::T3, reg::T1, 0); // cmd
+    b.asm.lw(reg::T4, reg::T1, 4); // func
+    b.asm.nop();
+    b.asm.bne(reg::T3, reg::T0, usr_next);
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, usr_next);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S2); // fno
+    b.asm.mov(reg::A1, reg::S0); // buf
+    b.asm.mov(reg::A2, reg::S1); // size
+    b.asm.jalr(reg::RA, reg::T4);
+    b.asm.nop();
+    // If the user callback returned `buf` (SifRpcFunc convention), preserve
+    // `buf[0]`; otherwise store its scalar return value into `buf[0]`.
+    b.asm.beq(reg::V0, reg::S0, rpc_done);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, store_ret);
+    b.asm.nop();
+    b.asm.bind(usr_next);
+    b.asm.addiu(reg::T1, reg::T1, 12);
+    b.asm.beq(reg::ZERO, reg::ZERO, usr_loop);
+    b.asm.nop();
+
     // Unhandled command (e.g. callbacks / effects): return 0.
+    b.asm.bind(usr_unhandled);
     b.asm.mov(reg::V0, reg::ZERO);
 
     b.asm.bind(store_ret);
     b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.bind(rpc_done);
     b.asm.mov(reg::V0, reg::S0);
     b.asm.lw(reg::S0, reg::SP, 24);
-    b.asm.lw(reg::RA, reg::SP, 28);
-    b.asm.addiu(reg::SP, reg::SP, 48);
+    b.asm.lw(reg::S1, reg::SP, 28);
+    b.asm.lw(reg::S2, reg::SP, 32);
+    b.asm.lw(reg::RA, reg::SP, 36);
+    b.asm.addiu(reg::SP, reg::SP, 64);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -5080,5 +5522,88 @@ mod tests {
             patched += linker.link_import(&mut ram, imp);
         }
         assert_eq!(patched, 18, "SDRDRV must link all 18 LIBSD imports (04h..=14h, 1Eh)");
+    }
+
+    #[test]
+    fn sio2man_relocates_exports_v0207_and_links_all_observed_versions() {
+        let mut ram = vec![0u8; IOP_RAM_SIZE as usize];
+        let sio2 = relocate_irx_elf(&build_sio2man_irx(), 0x0001_0000).expect("SIO2MAN");
+        ram[0x0001_0000..0x0001_0000 + sio2.image.len()].copy_from_slice(&sio2.image);
+
+        let exps = find_magic(&sio2.image, sio2.load_base, EXPORT_MAGIC);
+        assert_eq!(exps.len(), 1);
+        let exp_off = (exps[0] - sio2.load_base) as usize;
+        assert_eq!(rd32(&sio2.image, exp_off + 8) & 0xFFFF, 0x0207);
+        assert_eq!(&sio2.image[exp_off + 12..exp_off + 20], b"sio2man\0");
+
+        let unimpl_slot = rd32(&sio2.image, exp_off + 20 + 4);
+        assert_ne!(unimpl_slot, 0);
+        let required: Vec<usize> =
+            [0x00, 0x02].into_iter().chain(0x04..=0x1A).chain(0x30..=0x3F).chain([0x43]).collect();
+        for idx in required {
+            let addr = rd32(&sio2.image, exp_off + 20 + idx * 4);
+            assert_ne!(addr, 0, "sio2man export 0x{idx:02X} is zero");
+            assert_ne!(addr, unimpl_slot, "sio2man export 0x{idx:02X} hit unimpl stub");
+            assert!(addr >= sio2.load_base && addr < sio2.load_base + sio2.image.len() as u32);
+        }
+        assert_eq!(rd32(&sio2.image, exp_off + 20 + 0x44 * 4), 0);
+
+        // Verify import tables requesting v0101, v0203, v0204, and v0207 all link cleanly.
+        let mut linker = LoadCoreLinker::default();
+        assert!(linker.register_export(&mut ram, exps[0]));
+        for (ver, indices) in [
+            (0x0101u16, &[0x19u16][..]),
+            (0x0203, &[0x30, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x3D, 0x3E]),
+            (0x0204, &[0x33, 0x3D, 0x3E, 0x3F]),
+            (0x0207, &[0x33, 0x3E, 0x3F, 0x43]),
+        ] {
+            let mut client = IrxBuilder::new();
+            let lbl = client.asm.new_label();
+            let _ = client.emit_import_table(EXPORT_NAME_SIO2MAN, ver, indices);
+            client.asm.bind(lbl);
+            client.asm.jr(reg::RA);
+            client.asm.nop();
+            let rel = relocate_irx_elf(&client.finish_elf(lbl), 0x0002_0000).expect("client");
+            ram[0x0002_0000..0x0002_0000 + rel.image.len()].copy_from_slice(&rel.image);
+            let imps = find_magic(&rel.image, rel.load_base, IMPORT_MAGIC);
+            assert_eq!(imps.len(), 1);
+            assert_eq!(
+                linker.link_import(&mut ram, imps[0]),
+                indices.len(),
+                "sio2man@0x{ver:04X} must link all {} imports",
+                indices.len()
+            );
+        }
+    }
+
+    #[test]
+    fn sdrdrv_exports_v0101_slot_05_and_links_client_import() {
+        let mut ram = vec![0u8; IOP_RAM_SIZE as usize];
+        let sdrdrv = relocate_irx_elf(&build_sdrdrv_irx(), 0x0001_0000).expect("SDRDRV");
+        ram[0x0001_0000..0x0001_0000 + sdrdrv.image.len()].copy_from_slice(&sdrdrv.image);
+
+        let exps = find_magic(&sdrdrv.image, sdrdrv.load_base, EXPORT_MAGIC);
+        assert_eq!(exps.len(), 1);
+        let exp_off = (exps[0] - sdrdrv.load_base) as usize;
+        assert_eq!(rd32(&sdrdrv.image, exp_off + 8) & 0xFFFF, 0x0101);
+        assert_eq!(&sdrdrv.image[exp_off + 12..exp_off + 20], b"sdrdrv\0\0");
+        let unimpl_slot = rd32(&sdrdrv.image, exp_off + 20 + 4);
+        let slot05 = rd32(&sdrdrv.image, exp_off + 20 + 5 * 4);
+        assert_ne!(slot05, 0);
+        assert_ne!(slot05, unimpl_slot);
+        assert_eq!(rd32(&sdrdrv.image, exp_off + 20 + 6 * 4), 0);
+
+        let mut linker = LoadCoreLinker::default();
+        assert!(linker.register_export(&mut ram, exps[0]));
+        let mut client = IrxBuilder::new();
+        let lbl = client.asm.new_label();
+        let _ = client.emit_import_table(EXPORT_NAME_SDRDRV, 0x0101, &[0x05]);
+        client.asm.bind(lbl);
+        client.asm.jr(reg::RA);
+        client.asm.nop();
+        let rel = relocate_irx_elf(&client.finish_elf(lbl), 0x0002_0000).expect("client");
+        ram[0x0002_0000..0x0002_0000 + rel.image.len()].copy_from_slice(&rel.image);
+        let imps = find_magic(&rel.image, rel.load_base, IMPORT_MAGIC);
+        assert_eq!(linker.link_import(&mut ram, imps[0]), 1);
     }
 }
