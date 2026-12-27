@@ -1750,4 +1750,120 @@ mod tests {
         assert_ne!(iop.dma_control[dma::IDX_DICR] & dma::DICR_MASTER_FLAG, 0);
         assert_ne!(iop.i_stat & (1 << (IopIrq::Dma as u32)), 0);
     }
+
+    #[test]
+    fn dma_spu2_ch4_and_ch7_slice_dreq_backpressure_and_irq_ack() {
+        struct Spu2SinkPeriph {
+            ready: [bool; 2],
+            words: [Vec<u32>; 2],
+            ended: [u32; 2],
+        }
+        impl IopPeripherals for Spu2SinkPeriph {
+            fn dma_dreq(&mut self, channel: IopChannel, _now: Cycle) -> bool {
+                match channel {
+                    IopChannel::Spu2Core0 => self.ready[0],
+                    IopChannel::Spu2Core1 => self.ready[1],
+                    _ => false,
+                }
+            }
+            fn dma_transfer_words(
+                &mut self,
+                channel: IopChannel,
+                dir: Direction,
+                data: &mut [u32],
+                _now: Cycle,
+            ) -> usize {
+                if dir != Direction::ToPeer {
+                    return 0;
+                }
+                let core = match channel {
+                    IopChannel::Spu2Core0 => 0,
+                    IopChannel::Spu2Core1 => 1,
+                    _ => return 0,
+                };
+                if !self.ready[core] {
+                    return 0;
+                }
+                self.words[core].extend_from_slice(data);
+                data.len()
+            }
+            fn dma_end(&mut self, channel: IopChannel, _now: Cycle) {
+                match channel {
+                    IopChannel::Spu2Core0 => self.ended[0] += 1,
+                    IopChannel::Spu2Core1 => self.ended[1] += 1,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut iop = Iop::new();
+        // Enable ch 4 (DPCR bit 19) and ch 7 (DPCR2 bit 3) + IRQ masks (DICR.23|20, DICR2.16).
+        iop.dma_control[dma::IDX_DPCR] |= 1 << 19;
+        iop.dma_control[dma::IDX_DPCR2] |= 1 << 3;
+        assert!(!dma::write_dicr(
+            &mut iop.dma_control,
+            &mut iop.dma_irq_prev,
+            dma::DICR_MASTER_EN | (1 << 20),
+        ));
+        assert!(!dma::write_dicr2(&mut iop.dma_control, &mut iop.dma_irq_prev, 1 << 16));
+
+        for i in 0..32u32 {
+            iop.write_ram32(0x4000 + i * 4, 0xC000_0000 | i);
+            iop.write_ram32(0x5000 + i * 4, 0xC100_0000 | i);
+        }
+
+        let mut periph = Spu2SinkPeriph {
+            ready: [false, false],
+            words: [Vec::new(), Vec::new()],
+            ended: [0, 0],
+        };
+
+        // Arm ch 4 (Core 0) and ch 7 (Core 1) for 2 slices of 16 words (128 bytes each).
+        let ch4 = IopChannel::Spu2Core0 as usize;
+        let ch7 = IopChannel::Spu2Core1 as usize;
+        iop.channels[ch4].write32(0x0, 0x4000);
+        iop.channels[ch4].write32(0x4, (2 << 16) | 16);
+        iop.channels[ch4].write32(0x8, 0x0100_0201);
+        iop.channels[ch7].write32(0x0, 0x5000);
+        iop.channels[ch7].write32(0x4, (2 << 16) | 16);
+        iop.channels[ch7].write32(0x8, 0x0100_0201);
+
+        // With both DREQs low, neither channel transfers or raises IRQs.
+        iop.catch_up_hw_only(8 * 64, &mut periph);
+        assert!(iop.channels[ch4].is_busy());
+        assert!(iop.channels[ch7].is_busy());
+        assert!(periph.words[0].is_empty() && periph.words[1].is_empty());
+
+        // Raise Core 1 DREQ only: ch 7 completes 32 words and raises DICR2 bit 24 + IopIrq::Dma.
+        periph.ready[1] = true;
+        iop.catch_up_hw_only(8 * 160, &mut periph);
+        assert!(!iop.channels[ch7].is_busy());
+        assert!(iop.channels[ch4].is_busy());
+        assert_eq!(periph.words[1].len(), 32);
+        assert_eq!(periph.words[1][0], 0xC100_0000);
+        assert_eq!(periph.words[1][31], 0xC100_001F);
+        assert_eq!(periph.ended[1], 1);
+        assert_ne!(iop.dma_control[dma::IDX_DICR2] & (1 << 24), 0);
+        assert_ne!(iop.i_stat & (1 << (IopIrq::Dma as u32)), 0);
+
+        // Acknowledge Core 1 flag (W1C DICR2.24) and I_STAT.3, then raise Core 0 DREQ.
+        iop.i_stat &= !(1 << (IopIrq::Dma as u32));
+        assert!(!dma::write_dicr2(
+            &mut iop.dma_control,
+            &mut iop.dma_irq_prev,
+            (1 << 24) | (1 << 16),
+        ));
+        assert_eq!(iop.dma_control[dma::IDX_DICR2] & (1 << 24), 0);
+        assert_eq!(iop.dma_control[dma::IDX_DICR] & dma::DICR_MASTER_FLAG, 0);
+
+        periph.ready[0] = true;
+        iop.catch_up_hw_only(8 * 256, &mut periph);
+        assert!(!iop.channels[ch4].is_busy());
+        assert_eq!(periph.words[0].len(), 32);
+        assert_eq!(periph.words[0][0], 0xC000_0000);
+        assert_eq!(periph.words[0][31], 0xC000_001F);
+        assert_eq!(periph.ended[0], 1);
+        assert_ne!(iop.dma_control[dma::IDX_DICR] & (1 << 28), 0);
+        assert_ne!(iop.i_stat & (1 << (IopIrq::Dma as u32)), 0);
+    }
 }

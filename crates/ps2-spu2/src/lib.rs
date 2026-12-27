@@ -24,9 +24,9 @@ use ps2_types::sched::{NEVER, Timed};
 
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"SPU2";
-/// The savestate section's version (`v3` adds `BVOL_L/R`, `C1_BVOL_L/R`, and
-/// current master volume readback `MVOLX_L/R`/`C1_MVOLX_L/R`; `v1` and `v2` load with defaults).
-pub const VERSION: u32 = 3;
+/// The savestate section's version (`v4` adds per-core `PMON`, `NON`, and `ESA`
+/// registers; `v1`, `v2`, and `v3` load with defaults).
+pub const VERSION: u32 = 4;
 
 /// Base physical address on the I/O processor's bus (ps2tek, "I/O Maps").
 pub const BASE: u32 = 0x1F90_0000;
@@ -163,6 +163,14 @@ pub mod reg {
     /// `0x000..0x180`: 24 voices × 16 bytes of voice registers
     /// (`VOLL`, `VOLR`, `PITCH`, `ADSR1`, `ADSR2`, `ENVX`, `VOLXL`, `VOLXR`).
     pub const VOICE_REGS_END: u32 = 0x180;
+    /// `0x180`: Pitch modulation enable low (voices 0-15).
+    pub const PMON_LO: u32 = 0x180;
+    /// `0x182`: Pitch modulation enable high (voices 16-23).
+    pub const PMON_HI: u32 = 0x182;
+    /// `0x184`: Noise enable low (voices 0-15).
+    pub const NON_LO: u32 = 0x184;
+    /// `0x186`: Noise enable high (voices 16-23).
+    pub const NON_HI: u32 = 0x186;
     /// `0x188`: Voice Mix Left dry low (voices 0–15).
     pub const VMIXL_LO: u32 = 0x188;
     /// `0x18A`: Voice Mix Left dry high (voices 16–23).
@@ -207,6 +215,10 @@ pub mod reg {
     pub const VOICE_ADDRS_START: u32 = 0x1C0;
     /// End of voice address block (`0x2E0`).
     pub const VOICE_ADDRS_END: u32 = 0x2E0;
+    /// `0x2E0`: Effect work area start address high (`ESA` H).
+    pub const ESA_HI: u32 = 0x2E0;
+    /// `0x2E2`: Effect work area start address low (`ESA` L).
+    pub const ESA_LO: u32 = 0x2E2;
     /// `0x340`: `ENDX` low (voices 0–15).
     pub const ENDX_LO: u32 = 0x340;
     /// `0x342`: `ENDX` high (voices 16–23).
@@ -536,6 +548,12 @@ pub struct Core {
     pub vmixer: u32,
     /// Master mix enable register (`+0x198`).
     pub mmix: u16,
+    /// Pitch modulation enable bitmask (`+0x180`/`+0x182`).
+    pub pmon: u32,
+    /// Noise enable bitmask (`+0x184`/`+0x186`).
+    pub non: u32,
+    /// Effect work area start halfword address (`+0x2E0` H / `+0x2E2` L).
+    pub esa: u32,
     /// Bitmask of voices currently active (`phase != AdsrPhase::Off`).
     pub active_voices: u32,
     /// Per-voice BRR ADPCM decoder and ADSR envelope runtime state.
@@ -566,6 +584,9 @@ impl Default for Core {
             vmixr: 0x00FF_FFFF,
             vmixer: 0,
             mmix: mmix::DEFAULT_DRY,
+            pmon: 0,
+            non: 0,
+            esa: 0,
             active_voices: 0,
             voices: [VoiceState::default(); VOICES_PER_CORE],
         }
@@ -594,6 +615,9 @@ state_struct!(Core {
     vmixr,
     vmixer,
     mmix,
+    pmon,
+    non,
+    esa,
     active_voices,
     voices,
 });
@@ -755,14 +779,99 @@ impl Spu2 {
         Self { ram: vec![0; RAM_LEN], ..Self::default() }
     }
 
-    /// Saves or loads SPU2's section (`v3` current; `v1` and `v2` load with defaults).
+    /// Saves or loads SPU2's section (`v4` current; `v1`, `v2`, and `v3` load with defaults).
     pub fn state_section(&mut self, io: &mut StateIo) {
         io.section(SECTION, VERSION, |io, version| match version {
             VERSION => io.io(self),
+            3 => {
+                io.io(&mut self.at);
+                io.io(&mut self.ram);
+                for c in &mut self.cores {
+                    io.io(&mut c.voice_regs);
+                    io.io(&mut c.voice_addrs);
+                    io.io(&mut c.kon);
+                    io.io(&mut c.koff);
+                    io.io(&mut c.attr);
+                    io.io(&mut c.irqa);
+                    io.io(&mut c.tsa);
+                    io.io(&mut c.adma_ctrl);
+                    io.io(&mut c.endx);
+                    io.io(&mut c.statx);
+                    io.io(&mut c.adma_read_buf);
+                    io.io(&mut c.adma_read_pos);
+                    io.io(&mut c.adma_write_buf);
+                    io.io(&mut c.adma_write_pos);
+                    io.io(&mut c.adma_buf_ready);
+                    io.io(&mut c.adma_buf_samples);
+                    io.io(&mut c.vmixl);
+                    io.io(&mut c.vmixel);
+                    io.io(&mut c.vmixr);
+                    io.io(&mut c.vmixer);
+                    io.io(&mut c.mmix);
+                    c.pmon = 0;
+                    c.non = 0;
+                    c.esa = 0;
+                    io.io(&mut c.active_voices);
+                    io.io(&mut c.voices);
+                }
+                io.io(&mut self.mvol_l);
+                io.io(&mut self.mvol_r);
+                io.io(&mut self.evol_l);
+                io.io(&mut self.evol_r);
+                io.io(&mut self.avol_l);
+                io.io(&mut self.avol_r);
+                io.io(&mut self.bvol_l);
+                io.io(&mut self.bvol_r);
+                io.io(&mut self.mvolx_l);
+                io.io(&mut self.mvolx_r);
+                io.io(&mut self.c1_mvol_l);
+                io.io(&mut self.c1_mvol_r);
+                io.io(&mut self.c1_evol_l);
+                io.io(&mut self.c1_evol_r);
+                io.io(&mut self.c1_avol_l);
+                io.io(&mut self.c1_avol_r);
+                io.io(&mut self.c1_bvol_l);
+                io.io(&mut self.c1_bvol_r);
+                io.io(&mut self.c1_mvolx_l);
+                io.io(&mut self.c1_mvolx_r);
+                io.io(&mut self.ps1_mode);
+                io.io(&mut self.samples_done);
+                io.io(&mut self.irq_lines);
+                io.io(&mut self.sample_ring);
+                io.io(&mut self.sample_head);
+                io.io(&mut self.sample_len);
+            }
             2 => {
                 io.io(&mut self.at);
                 io.io(&mut self.ram);
-                io.io(&mut self.cores);
+                for c in &mut self.cores {
+                    io.io(&mut c.voice_regs);
+                    io.io(&mut c.voice_addrs);
+                    io.io(&mut c.kon);
+                    io.io(&mut c.koff);
+                    io.io(&mut c.attr);
+                    io.io(&mut c.irqa);
+                    io.io(&mut c.tsa);
+                    io.io(&mut c.adma_ctrl);
+                    io.io(&mut c.endx);
+                    io.io(&mut c.statx);
+                    io.io(&mut c.adma_read_buf);
+                    io.io(&mut c.adma_read_pos);
+                    io.io(&mut c.adma_write_buf);
+                    io.io(&mut c.adma_write_pos);
+                    io.io(&mut c.adma_buf_ready);
+                    io.io(&mut c.adma_buf_samples);
+                    io.io(&mut c.vmixl);
+                    io.io(&mut c.vmixel);
+                    io.io(&mut c.vmixr);
+                    io.io(&mut c.vmixer);
+                    io.io(&mut c.mmix);
+                    c.pmon = 0;
+                    c.non = 0;
+                    c.esa = 0;
+                    io.io(&mut c.active_voices);
+                    io.io(&mut c.voices);
+                }
                 io.io(&mut self.mvol_l);
                 io.io(&mut self.mvol_r);
                 io.io(&mut self.evol_l);
@@ -841,6 +950,9 @@ impl Spu2 {
                     c.vmixr = 0x00FF_FFFF;
                     c.vmixer = 0;
                     c.mmix = mmix::DEFAULT_DRY;
+                    c.pmon = 0;
+                    c.non = 0;
+                    c.esa = 0;
                     c.active_voices = 0;
                     c.voices = [VoiceState::default(); VOICES_PER_CORE];
                 }
@@ -891,6 +1003,9 @@ impl Spu2 {
             core.adma_buf_samples[1] = core.adma_buf_samples[1].min(ADMA_BLOCK_SAMPLES as u16);
             core.irqa &= RAM_HALFWORDS - 1;
             core.tsa &= RAM_HALFWORDS - 1;
+            core.pmon &= 0x00FF_FFFF;
+            core.non &= 0x00FF_FFFF;
+            core.esa &= RAM_HALFWORDS - 1;
             let mut active = 0u32;
             for (v, vs) in core.voices.iter_mut().enumerate() {
                 vs.env = vs.env.clamp(0, 0x7FFF);
@@ -1988,6 +2103,10 @@ impl Spu2 {
             return if is_low { val as u16 } else { (val >> 16) as u16 };
         }
         match local {
+            reg::PMON_LO => core.pmon as u16,
+            reg::PMON_HI => (core.pmon >> 16) as u16,
+            reg::NON_LO => core.non as u16,
+            reg::NON_HI => (core.non >> 16) as u16,
             reg::VMIXL_LO => core.vmixl as u16,
             reg::VMIXL_HI => (core.vmixl >> 16) as u16,
             reg::VMIXEL_LO => core.vmixel as u16,
@@ -2013,6 +2132,8 @@ impl Spu2 {
                 val
             }
             reg::ADMA_CTRL => core.adma_ctrl,
+            reg::ESA_HI => (core.esa >> 16) as u16,
+            reg::ESA_LO => core.esa as u16,
             reg::ENDX_LO => core.endx as u16,
             reg::ENDX_HI => (core.endx >> 16) as u16,
             reg::STATX => core.statx,
@@ -2146,6 +2267,22 @@ impl Spu2 {
             return;
         }
         match local {
+            reg::PMON_LO => {
+                let c = &mut self.cores[core_idx];
+                c.pmon = (c.pmon & 0x00FF_0000) | u32::from(value);
+            }
+            reg::PMON_HI => {
+                let c = &mut self.cores[core_idx];
+                c.pmon = (c.pmon & 0x0000_FFFF) | (u32::from(value & 0x00FF) << 16);
+            }
+            reg::NON_LO => {
+                let c = &mut self.cores[core_idx];
+                c.non = (c.non & 0x00FF_0000) | u32::from(value);
+            }
+            reg::NON_HI => {
+                let c = &mut self.cores[core_idx];
+                c.non = (c.non & 0x0000_FFFF) | (u32::from(value & 0x00FF) << 16);
+            }
             reg::VMIXL_LO => {
                 let c = &mut self.cores[core_idx];
                 c.vmixl = (c.vmixl & 0x00FF_0000) | u32::from(value);
@@ -2258,13 +2395,17 @@ impl Spu2 {
                     c.adma_buf_samples = [0; 2];
                 }
             }
-            reg::ENDX_LO => {
+            reg::ESA_HI => {
                 let c = &mut self.cores[core_idx];
-                c.endx = (c.endx & 0x00FF_0000) | u32::from(value);
+                c.esa = ((c.esa & 0x0000_FFFF) | (u32::from(value) << 16)) & (RAM_HALFWORDS - 1);
             }
-            reg::ENDX_HI => {
+            reg::ESA_LO => {
                 let c = &mut self.cores[core_idx];
-                c.endx = (c.endx & 0x0000_FFFF) | (u32::from(value & 0x00FF) << 16);
+                c.esa = ((c.esa & 0xFFFF_0000) | u32::from(value)) & (RAM_HALFWORDS - 1);
+            }
+            reg::ENDX_LO | reg::ENDX_HI => {
+                // Writing any value to ENDX clears the core's voice end flags.
+                self.cores[core_idx].endx = 0;
             }
             reg::STATX => {
                 self.cores[core_idx].statx = value;
@@ -2536,13 +2677,13 @@ mod tests {
         Spu2::default().state_section(&mut io);
         let voice_shape = format!("1,4,4,4,{s}2,2,2,1,1,", s = "2,".repeat(28));
         let core_shape = format!(
-            "{vr}{va}4,4,2,4,4,2,4,2,1,2,1,2,1,1,2,2,4,4,4,4,2,4,{vs}",
+            "{vr}{va}4,4,2,4,4,2,4,2,1,2,1,2,1,1,2,2,4,4,4,4,2,4,4,4,4,{vs}",
             vr = "2,".repeat(VOICES_PER_CORE * 8),
             va = "4,".repeat(VOICES_PER_CORE * 3),
             vs = voice_shape.repeat(VOICES_PER_CORE),
         );
         let expected = format!(
-            "SPU2v3{{8,seq(1,){c}{c}2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,1,8,4,{ring}2,2,}}",
+            "SPU2v4{{8,seq(1,){c}{c}2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,1,8,4,{ring}2,2,}}",
             c = core_shape,
             ring = "2,".repeat(SAMPLE_RING_CAPACITY),
         );
@@ -2805,7 +2946,31 @@ mod tests {
         save.section(SECTION, 2, |io, _| {
             io.io(&mut src.at);
             io.io(&mut src.ram);
-            io.io(&mut src.cores);
+            for c in &mut src.cores {
+                io.io(&mut c.voice_regs);
+                io.io(&mut c.voice_addrs);
+                io.io(&mut c.kon);
+                io.io(&mut c.koff);
+                io.io(&mut c.attr);
+                io.io(&mut c.irqa);
+                io.io(&mut c.tsa);
+                io.io(&mut c.adma_ctrl);
+                io.io(&mut c.endx);
+                io.io(&mut c.statx);
+                io.io(&mut c.adma_read_buf);
+                io.io(&mut c.adma_read_pos);
+                io.io(&mut c.adma_write_buf);
+                io.io(&mut c.adma_write_pos);
+                io.io(&mut c.adma_buf_ready);
+                io.io(&mut c.adma_buf_samples);
+                io.io(&mut c.vmixl);
+                io.io(&mut c.vmixel);
+                io.io(&mut c.vmixr);
+                io.io(&mut c.vmixer);
+                io.io(&mut c.mmix);
+                io.io(&mut c.active_voices);
+                io.io(&mut c.voices);
+            }
             io.io(&mut src.mvol_l);
             io.io(&mut src.mvol_r);
             io.io(&mut src.evol_l);
@@ -3218,5 +3383,180 @@ mod tests {
             }
             assert_eq!(chunked, scalar, "silent fast-path mismatch after batch={batch}");
         }
+    }
+
+    #[test]
+    fn endx_write_clears_core_end_flags_independently() {
+        let mut spu2 = Spu2::new();
+        spu2.cores[0].endx = 0x00AB_CDEF;
+        spu2.cores[1].endx = 0x0012_3456;
+
+        // Writing any non-zero value to Core 0 ENDX_LO clears Core 0 flags only.
+        spu2.write16(reg::ENDX_LO, 0x0001, 0);
+        assert_eq!(spu2.read16(reg::ENDX_LO, 0).0, 0);
+        assert_eq!(spu2.read16(reg::ENDX_HI, 0).0, 0);
+        assert_eq!(spu2.cores[0].endx, 0);
+        assert_eq!(spu2.cores[1].endx, 0x0012_3456);
+
+        // Writing to Core 1 ENDX_HI clears Core 1 flags.
+        spu2.write16(CORE_STRIDE + reg::ENDX_HI, 0x00FF, 0);
+        assert_eq!(spu2.read16(CORE_STRIDE + reg::ENDX_LO, 0).0, 0);
+        assert_eq!(spu2.read16(CORE_STRIDE + reg::ENDX_HI, 0).0, 0);
+        assert_eq!(spu2.cores[1].endx, 0);
+    }
+
+    #[test]
+    fn core1_autodma_double_buffer_dreq_mixing_and_statx() {
+        let mut spu2 = Spu2::new();
+        // Bit 0 has no effect on Core 1; bit 1 enables Core 1 AutoDMA write.
+        spu2.write16(CORE_STRIDE + reg::ADMA_CTRL, adma_ctrl::CORE0_WRITE, 0);
+        assert!(!spu2.cores[1].adma_write_active(1));
+        spu2.write16(CORE_STRIDE + reg::ADMA_CTRL, adma_ctrl::CORE1_WRITE, 0);
+        assert!(spu2.cores[1].adma_write_active(1));
+        assert!(spu2.core_dma_dreq_ready(1));
+
+        // Build two 1024-byte blocks with distinct stereo PCM amplitudes.
+        let mut blk0 = [0u32; ADMA_BLOCK_SAMPLES];
+        let l0 = (2400i16 as u16 as u32) | ((2400i16 as u16 as u32) << 16);
+        let r0 = (-1800i16 as u16 as u32) | ((-1800i16 as u16 as u32) << 16);
+        blk0[..128].fill(l0);
+        blk0[128..].fill(r0);
+
+        let mut blk1 = [0u32; ADMA_BLOCK_SAMPLES];
+        let l1 = (-3200i16 as u16 as u32) | ((-3200i16 as u16 as u32) << 16);
+        let r1 = (1600i16 as u16 as u32) | ((1600i16 as u16 as u32) << 16);
+        blk1[..128].fill(l1);
+        blk1[128..].fill(r1);
+
+        assert_eq!(spu2.core_dma(1).transfer_words(Direction::ToPeer, &mut blk0, 0), 256);
+        assert!(spu2.core_dma_dreq_ready(1));
+        assert_eq!(spu2.core_dma(1).transfer_words(Direction::ToPeer, &mut blk1, 0), 256);
+        assert!(!spu2.core_dma_dreq_ready(1));
+        spu2.core_dma(1).end(0);
+        assert_ne!(spu2.read16(CORE_STRIDE + reg::STATX, 0).0 & statx::DMA_READY, 0);
+
+        // Advance through buf 0 -> dreq re-asserts and output matches blk0.
+        let flip1 = spu2.next_event();
+        assert_eq!(flip1, SAMPLE_DOMAIN.ee_at(ADMA_BLOCK_SAMPLES as u64));
+        assert!(spu2.core_dma(1).dreq(flip1));
+        let mut out = [0i16; 512];
+        assert_eq!(spu2.drain_samples(&mut out), 512);
+        for f in out.as_chunks::<2>().0 {
+            assert!((2390..=2400).contains(&f[0]), "expected ~2400 L, got {}", f[0]);
+            assert!((-1800..=-1790).contains(&f[1]), "expected ~-1800 R, got {}", f[1]);
+        }
+
+        // Advance through buf 1 -> output matches blk1.
+        let flip2 = spu2.next_event();
+        assert_eq!(flip2, SAMPLE_DOMAIN.ee_at((ADMA_BLOCK_SAMPLES * 2) as u64));
+        spu2.catch_up(flip2);
+        assert_eq!(spu2.drain_samples(&mut out), 512);
+        for f in out.as_chunks::<2>().0 {
+            assert!((-3200..=-3190).contains(&f[0]), "expected ~-3200 L, got {}", f[0]);
+            assert!((1590..=1600).contains(&f[1]), "expected ~1600 R, got {}", f[1]);
+        }
+    }
+
+    #[test]
+    fn pmon_non_esa_registers_round_trip_and_v3_savestate_migrates() {
+        let mut spu2 = Spu2::new();
+        for core_idx in 0..CORES {
+            let base = (core_idx as u32) * CORE_STRIDE;
+            spu2.write16(base + reg::PMON_LO, 0xA55A, 0);
+            spu2.write16(base + reg::PMON_HI, 0xFF3C, 0);
+            assert_eq!(spu2.read16(base + reg::PMON_LO, 0).0, 0xA55A);
+            assert_eq!(spu2.read16(base + reg::PMON_HI, 0).0, 0x003C);
+
+            spu2.write16(base + reg::NON_LO, 0x1234, 0);
+            spu2.write16(base + reg::NON_HI, 0xFF56, 0);
+            assert_eq!(spu2.read16(base + reg::NON_LO, 0).0, 0x1234);
+            assert_eq!(spu2.read16(base + reg::NON_HI, 0).0, 0x0056);
+
+            spu2.write16(base + reg::ESA_HI, 0x000E, 0);
+            spu2.write16(base + reg::ESA_LO, 0xFFF8, 0);
+            assert_eq!(spu2.read16(base + reg::ESA_HI, 0).0, 0x000E);
+            assert_eq!(spu2.read16(base + reg::ESA_LO, 0).0, 0xFFF8);
+            assert_eq!(spu2.cores[core_idx].esa, 0x000E_FFF8);
+        }
+
+        // Serialize exact v3 layout and verify clean migration into v4.
+        let mut src = Spu2::new();
+        src.at = 24_576;
+        src.cores[0].vmixl = 0x0000_FFFF;
+        src.cores[1].mmix = 0x0FCC;
+        src.bvol_l = 0x5000;
+        src.c1_bvol_r = 0x6000;
+        let mut save = StateIo::save();
+        save.section(SECTION, 3, |io, _| {
+            io.io(&mut src.at);
+            io.io(&mut src.ram);
+            for c in &mut src.cores {
+                io.io(&mut c.voice_regs);
+                io.io(&mut c.voice_addrs);
+                io.io(&mut c.kon);
+                io.io(&mut c.koff);
+                io.io(&mut c.attr);
+                io.io(&mut c.irqa);
+                io.io(&mut c.tsa);
+                io.io(&mut c.adma_ctrl);
+                io.io(&mut c.endx);
+                io.io(&mut c.statx);
+                io.io(&mut c.adma_read_buf);
+                io.io(&mut c.adma_read_pos);
+                io.io(&mut c.adma_write_buf);
+                io.io(&mut c.adma_write_pos);
+                io.io(&mut c.adma_buf_ready);
+                io.io(&mut c.adma_buf_samples);
+                io.io(&mut c.vmixl);
+                io.io(&mut c.vmixel);
+                io.io(&mut c.vmixr);
+                io.io(&mut c.vmixer);
+                io.io(&mut c.mmix);
+                io.io(&mut c.active_voices);
+                io.io(&mut c.voices);
+            }
+            io.io(&mut src.mvol_l);
+            io.io(&mut src.mvol_r);
+            io.io(&mut src.evol_l);
+            io.io(&mut src.evol_r);
+            io.io(&mut src.avol_l);
+            io.io(&mut src.avol_r);
+            io.io(&mut src.bvol_l);
+            io.io(&mut src.bvol_r);
+            io.io(&mut src.mvolx_l);
+            io.io(&mut src.mvolx_r);
+            io.io(&mut src.c1_mvol_l);
+            io.io(&mut src.c1_mvol_r);
+            io.io(&mut src.c1_evol_l);
+            io.io(&mut src.c1_evol_r);
+            io.io(&mut src.c1_avol_l);
+            io.io(&mut src.c1_avol_r);
+            io.io(&mut src.c1_bvol_l);
+            io.io(&mut src.c1_bvol_r);
+            io.io(&mut src.c1_mvolx_l);
+            io.io(&mut src.c1_mvolx_r);
+            io.io(&mut src.ps1_mode);
+            io.io(&mut src.samples_done);
+            io.io(&mut src.irq_lines);
+            io.io(&mut src.sample_ring);
+            io.io(&mut src.sample_head);
+            io.io(&mut src.sample_len);
+        });
+        assert_eq!(save.failed(), None);
+
+        let mut loaded = Spu2::new();
+        loaded.cores[0].pmon = 0xFFFF;
+        loaded.cores[1].esa = 0x1234;
+        let mut load = StateIo::load(save.into_bytes());
+        loaded.state_section(&mut load);
+        assert_eq!(load.failed(), None);
+        assert_eq!(loaded.at, 24_576);
+        assert_eq!(loaded.cores[0].vmixl, 0x0000_FFFF);
+        assert_eq!(loaded.cores[1].mmix, 0x0FCC);
+        assert_eq!(loaded.bvol_l, 0x5000);
+        assert_eq!(loaded.c1_bvol_r, 0x6000);
+        assert_eq!(loaded.cores[0].pmon, 0);
+        assert_eq!(loaded.cores[0].non, 0);
+        assert_eq!(loaded.cores[1].esa, 0);
     }
 }
