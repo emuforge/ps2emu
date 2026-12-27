@@ -220,7 +220,7 @@ To verify and grow `ps2-bios` against an owner's own dump without ever reading o
 
 ### Feature gate and dump rules
 
-- **Developer switch only:** compiled only under `--features firmware` in `apps/ps2emu-dev` (off by default), invoked via `--firmware PATH` with a `compare` subcommand. Never built into `ps2-core`, `ps2emu`, `ps2emu-core`, `ps2emu-lab`, CI, or any published binary; any measured run refuses to start when `firmware` is enabled.
+- **Developer switch only:** compiled only under `--features firmware` in `apps/ps2emu-dev` (off by default), invoked via `--firmware PATH` with `compare` (4 KiB dirty-page tracking, `--load-fw-state`, `--save-fw-state`, and `--max-calls-per-entry`, default `128`) or `boundary-diff` (counts EE user-RAM syscalls by default; `--no-count-syscalls` to skip). Never built into `ps2-core`, `ps2emu`, `ps2emu-core`, `ps2emu-lab`, CI, or any published binary; any measured run refuses to start when `firmware` is enabled.
 - **No dump hashes, names, or paths in the repository:** per the owner rule recorded in [`ATTRIBUTION.md`](../../ATTRIBUTION.md#documents-and-tests), `ps2emu-dev` does not embed a `forge_firmware::Known` table or any dump name, hash, or path in source or documentation. It checks only structural validity locally (4 MB file size and a readable `ROMDIR` `"RESET"` entry) and keeps all logs, savestates, and dumps strictly on the owner's local machine.
 - **No disassembly and no byte leakage:** instruction fetches inside firmware are never logged, and every byte read as data from the original's ROM or firmware RAM masks matching bytes in the diff as `rom` (or summarizes bulk reads at or above `Options::bulk` only as destination address ranges and byte counts).
 

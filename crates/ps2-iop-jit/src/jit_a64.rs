@@ -123,6 +123,7 @@ struct IopJitContext {
     load_delay_reg: u8,
     _pad: u8,
     poll_phys: [u32; 4],
+    poll_pc: [u32; 4],
     poll_val: [u32; 4],
     poll_len: u32,
     poll_streak: u32,
@@ -707,6 +708,7 @@ impl IopCpuRunner for IopJit {
         // warm vs cold JIT caches (e.g. after savestate reload `invalidate_all`)
         // produce bit-identical architectural state.
         let mut poll_phys = [0u32; 4];
+        let mut poll_pc = [0u32; 4];
         let mut poll_val = [0u32; 4];
         let mut poll_len = 0u32;
         let mut poll_streak = 0u32;
@@ -783,6 +785,7 @@ impl IopCpuRunner for IopJit {
                 load_delay_reg: 0,
                 _pad: 0,
                 poll_phys,
+                poll_pc,
                 poll_val,
                 poll_len,
                 poll_streak,
@@ -822,6 +825,7 @@ impl IopCpuRunner for IopJit {
 
             if ctx.exit_reason == EXIT_UNCOMPILED {
                 poll_phys = ctx.poll_phys;
+                poll_pc = ctx.poll_pc;
                 poll_val = ctx.poll_val;
                 poll_len = ctx.poll_len;
                 poll_streak = ctx.poll_streak;
@@ -1991,6 +1995,7 @@ fn emit_cold_stubs(
             a.mov64(Reg::X0, R_CTX);
             a.movz32(Reg::X2, stub.kind as u16, 0);
             a.add_signed_i64(Reg::X3, R_CYCLES, stub.cycles_delta, Reg::X9);
+            a.mov_imm32(Reg::X4, stub.insn_pc);
             a.ldr64_imm(Reg::X16, R_CTX, OFF_READ_HELPER);
             a.blr(Reg::X16);
         }
@@ -2127,6 +2132,7 @@ unsafe extern "C" fn jit_iop_read_helper<B: IopJitBus>(
     vaddr: u32,
     kind: u32,
     now: u64,
+    insn_pc: u32,
 ) -> u32 {
     if vaddr >= 0xC000_0000 {
         return 3;
@@ -2175,7 +2181,11 @@ unsafe extern "C" fn jit_iop_read_helper<B: IopJitBus>(
                 ctx.poll_streak = 0;
             }
             let len = (ctx.poll_len as usize).min(4);
-            let found = ctx.poll_phys[..len].iter().position(|&p| p == phys);
+            // Require both the same MMIO physical address AND the same load
+            // instruction PC so straight-line code reading the same status
+            // register multiple times never false-triggers poll fast-forward;
+            // only an actual control-flow loop repeating a prior poll PC does.
+            let found = (0..len).find(|&i| ctx.poll_phys[i] == phys && ctx.poll_pc[i] == insn_pc);
             match found {
                 Some(i) if ctx.poll_val[i] == val => {
                     ctx.poll_streak = ctx.poll_streak.saturating_add(1);
@@ -2183,10 +2193,12 @@ unsafe extern "C" fn jit_iop_read_helper<B: IopJitBus>(
                 _ => {
                     if found.is_none() && len < 4 {
                         ctx.poll_phys[len] = phys;
+                        ctx.poll_pc[len] = insn_pc;
                         ctx.poll_val[len] = val;
                         ctx.poll_len = (len + 1) as u32;
                     } else {
                         ctx.poll_phys[0] = phys;
+                        ctx.poll_pc[0] = insn_pc;
                         ctx.poll_val[0] = val;
                         ctx.poll_len = 1;
                         ctx.poll_streak = 0;
@@ -2825,5 +2837,54 @@ mod tests {
         assert_eq!(cpu_cold.regs, cpu_warm.regs);
         assert_eq!(cpu_cold.load_delay, cpu_warm.load_delay);
         assert!(cpu_warm.regs[4] < 20);
+    }
+
+    #[test]
+    fn straight_line_repeated_mmio_reads_do_not_trigger_poll_fast_forward() {
+        let mut bus_jit = TestBus::new();
+        let mut bus_interp = TestBus::new();
+        for bus in [&mut bus_jit, &mut bus_interp] {
+            bus.write_word(0x1000, 0x3C01_BF80); // lui   $1, 0xBF80
+            bus.write_word(0x1004, 0x8C22_10F4); // lw    $2, 0x10F4($1)
+            bus.write_word(0x1008, 0x8C22_10F4); // lw    $2, 0x10F4($1)
+            bus.write_word(0x100C, 0x8C22_10F4); // lw    $2, 0x10F4($1)
+            bus.write_word(0x1010, 0x8C22_10F4); // lw    $2, 0x10F4($1)
+            bus.write_word(0x1014, 0x8C22_10F4); // lw    $2, 0x10F4($1)
+            bus.write_word(0x1018, 0x8C22_10F4); // lw    $2, 0x10F4($1)
+            bus.write_word(0x101C, 0x2405_0042); // addiu $5, $0, 0x42
+            bus.write_word(0x1020, 0x0800_0408); // j     0x1020
+            bus.write_word(0x1024, 0x0000_0000); // nop
+        }
+
+        let mut cpu_jit = Cpu::new();
+        let mut cpu_interp = Cpu::new();
+        cpu_jit.set_pc(0x8000_1000);
+        cpu_interp.set_pc(0x8000_1000);
+
+        let mut jit = IopJit::new().expect("IopJit::new");
+        jit.run_until(&mut cpu_jit, &mut bus_jit, 200);
+        cpu_interp.run_until(&mut bus_interp, 200);
+
+        assert_eq!(cpu_jit.regs[5], 0x42);
+        assert_eq!(cpu_jit.regs, cpu_interp.regs);
+        assert_eq!(cpu_jit.pc, 0x8000_1020);
+    }
+
+    #[test]
+    fn backward_branch_mmio_spin_loop_triggers_poll_fast_forward() {
+        let mut bus = TestBus::new();
+        bus.write_word(0x1000, 0x3C01_BF80); // lui   $1, 0xBF80
+        bus.write_word(0x1004, 0x8C22_1070); // lw    $2, 0x1070($1)
+        bus.write_word(0x1008, 0x2484_0001); // addiu $4, $4, 1
+        bus.write_word(0x100C, 0x1040_FFFD); // beq   $2, $0, -3 (-> 0x1004)
+        bus.write_word(0x1010, 0x0000_0000); // nop
+
+        let mut cpu = Cpu::new();
+        cpu.set_pc(0x8000_1000);
+        let mut jit = IopJit::new().expect("IopJit::new");
+        jit.run_until(&mut cpu, &mut bus, 1000);
+
+        assert!(cpu.cycles >= 1000);
+        assert!(cpu.regs[4] < 10);
     }
 }

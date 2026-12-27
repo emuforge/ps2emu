@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use forge_disc::{DVD_SECTOR, Disc};
 use forge_lab::data::{self, BLOCKED, Emulator, SCHEMA, SHOWN, Title};
+use forge_lab::queue::Ended;
 use forge_lab::report::{Outcome, Stage};
 use ps2_core::elf;
 
@@ -381,6 +382,7 @@ fn pack_refuses_dirty_build_and_validates_titles_json() {
         vouched: None,
         movie: None,
         audio_peak: Some(128),
+        last_pc: None,
     };
     dirty_rec.write(&dirty_folder).expect("write dirty record");
 
@@ -481,6 +483,7 @@ fn summary_groups_outcomes_and_normalizes_causes_with_signature() {
         vouched: None,
         movie: None,
         audio_peak: Some(500),
+        last_pc: None,
     };
     let records = [
         base.clone(),
@@ -666,4 +669,131 @@ fn session_readout_uses_pcrtc_dispfb1_and_display1_pixels() {
     assert_eq!(&rgba[hit..hit + 4], &[0x12, 0x34, 0x56, 0xFF]);
     assert_eq!(&rgba[0..4], &[0x00, 0x00, 0x00, 0xFF]);
     assert!(session.print().is_some());
+}
+
+#[test]
+fn timeout_recovery_preserves_partial_progress_stage_picture_and_packs_cleanly() {
+    let dir = scratch("timeout-partial");
+    let db_dir = dir.join("db");
+    let lab_dir = dir.join("lab");
+    let run_dir = lab_dir.join("slus-20062-1-00");
+    std::fs::create_dir_all(&run_dir).expect("create run dir");
+
+    let titles = [Title {
+        id: "slus-20062".into(),
+        name: "Heavy Render Title".into(),
+        aliases: Vec::new(),
+        publisher: String::new(),
+        pictures: true,
+        known: Vec::new(),
+    }];
+    write_compat_db(&db_dir, &titles);
+
+    let commit = "0123456789ab";
+    let fallback = Record {
+        id: "slus-20062".into(),
+        release: "1-00".into(),
+        name: "Heavy Render Title".into(),
+        commit: commit.into(),
+        date: "2026-12-27".into(),
+        outcome: Outcome::Crashed,
+        why: String::new(),
+        seconds: 0.0,
+        first_picture: None,
+        scenes: 0,
+        control: None,
+        vouched: None,
+        movie: None,
+        audio_peak: None,
+        last_pc: None,
+    };
+
+    // Simulate incremental child progress saved before the parent hit the wall-clock limit.
+    let checkpoint = Record {
+        seconds: 14.5,
+        first_picture: Some(2.0),
+        scenes: 3,
+        audio_peak: Some(4200),
+        last_pc: Some("ee=0x00123456 iop=0x00010200".into()),
+        ..fallback.clone()
+    };
+    checkpoint.write(&run_dir).expect("write checkpoint");
+
+    // Simulate 3 scene JPEGs captured before timeout plus a leftover temp file.
+    let rgba: Vec<u8> = (0..64 * 48).flat_map(|i| [(i % 256) as u8, 128, 64, 0xFF]).collect();
+    let jpg = session::encode_jpeg_rgba(64, 48, &rgba, JPEG_QUALITY).expect("encode jpeg");
+    for n in 0..3 {
+        std::fs::write(run_dir.join(format!("scene{n:02}.jpg")), &jpg).expect("write scene jpg");
+    }
+    std::fs::write(run_dir.join("sweep.json.tmp"), b"truncated").expect("write stray tmp");
+
+    let recovered =
+        sweep::finalize_subprocess_record(&run_dir, Ended::TimedOut, &fallback).expect("finalize");
+    assert_eq!(recovered.outcome, Outcome::Hung);
+    assert_eq!(recovered.stage(), Stage::Picture);
+    assert_eq!(recovered.seconds, 14.5);
+    assert_eq!(recovered.first_picture, Some(2.0));
+    assert_eq!(recovered.scenes, 3);
+    assert_eq!(recovered.audio_peak, Some(4200));
+    assert_eq!(recovered.last_pc.as_deref(), Some("ee=0x00123456 iop=0x00010200"));
+    assert!(
+        recovered.why.contains("14.5s") && recovered.why.contains("ee=0x00123456"),
+        "unexpected timeout reason: {}",
+        recovered.why
+    );
+    assert!(!run_dir.join("sweep.json.tmp").exists(), "temp file must be removed");
+
+    // Reload from disk to prove atomic persistence and verify Run / summary / pack compatibility.
+    let on_disk = Record::read(&run_dir).expect("read finalized sweep.json");
+    assert_eq!(on_disk.outcome, Outcome::Hung);
+    assert_eq!(on_disk.stage(), Stage::Picture);
+    let run = on_disk.to_run();
+    assert_eq!(run.stage, Stage::Picture);
+    assert_eq!(run.outcome, Outcome::Hung);
+    assert_eq!(run.seconds, 14.5);
+    assert_eq!(run.first_picture, Some(2.0));
+    assert_eq!(run.scenes, 3);
+
+    let summary = sweep::summarize_records(&[on_disk]);
+    assert_eq!(summary.stages[1], (Stage::Picture, 1));
+    assert_eq!(summary.with_picture, 1);
+
+    let pack_out = dir.join("packed");
+    let batch = sweep::pack_with_commit(&pack_out, &db_dir, &lab_dir, commit).expect("pack");
+    assert_eq!(batch.runs.len(), 1);
+    assert_eq!(batch.runs[0].stage, Stage::Picture);
+    assert_eq!(batch.runs[0].outcome, Outcome::Hung);
+    assert_eq!(batch.runs[0].pictures as usize, SHOWN);
+
+    std::fs::copy(
+        pack_out.join(format!("{}.json", batch.id)),
+        db_dir.join("results").join(format!("{}.json", batch.id)),
+    )
+    .expect("copy batch json");
+    let loaded = data::load(&db_dir).expect("forge-lab validates packed timed-out batch");
+    assert_eq!(loaded.batches.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_one_persists_last_pc_and_leaves_no_temp_files() {
+    let dir = scratch("checkpoint");
+    let elf = make_spin_elf(0x0010_0000);
+    let elf_path = dir.join("spin.elf");
+    std::fs::write(&elf_path, &elf).expect("write elf");
+
+    let run_dir = dir.join("run");
+    let rec = sweep::run_one_with_commit(&elf_path, 1, &run_dir, "0123456789ab").expect("run_one");
+    assert_eq!(rec.outcome, Outcome::Running);
+    assert!(rec.seconds >= 0.9, "unexpected seconds: {}", rec.seconds);
+    assert!(rec.audio_peak.is_some());
+    assert!(
+        rec.last_pc.as_deref().is_some_and(|s| s.starts_with("ee=0x") && s.contains(" iop=0x")),
+        "missing last_pc: {:?}",
+        rec.last_pc
+    );
+    assert!(!run_dir.join("sweep.json.tmp").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

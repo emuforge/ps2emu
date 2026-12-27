@@ -98,6 +98,15 @@ reload draw in software from power-on, and refuse the options that they do not u
   --press F:BTN:LEN     hold pad 1 button BTN starting at frame F for LEN frames
   --diag-last N         print per-frame GS/SPU2/timing diagnostics for the last N frames
 
+When built with `--features firmware`, two extra commands compare a local BIOS dump against
+built-in `ps2-bios` at the boundary:
+  compare               per-call boundary comparison (uses 4 KiB dirty-page tracking; supports
+                        --firmware PATH, --load-fw-state PATH, --save-fw-state PATH,
+                        --max-calls-per-entry N [default 128; 0 = unlimited], --detail N, --only HEX)
+  boundary-diff         full-run black-box boundary trace/diff (counts EE user-RAM syscalls by
+                        default at JIT speed; pass --trace-syscalls for return values and
+                        per-tick IOP events, or --no-count-syscalls to skip syscall counting)
+
 It ends with status 3 when the core refuses the ELF.
 ";
 
@@ -222,6 +231,10 @@ struct Options {
     dump_fw_frame: Option<String>,
     #[cfg(feature = "firmware")]
     dump_ours_frame: Option<String>,
+    #[cfg(feature = "firmware")]
+    max_calls_per_entry: usize,
+    #[cfg(feature = "firmware")]
+    no_count_syscalls: bool,
 }
 
 impl Options {
@@ -398,6 +411,10 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         dump_fw_frame: None,
         #[cfg(feature = "firmware")]
         dump_ours_frame: None,
+        #[cfg(feature = "firmware")]
+        max_calls_per_entry: compare::DEFAULT_MAX_CALLS_PER_ENTRY,
+        #[cfg(feature = "firmware")]
+        no_count_syscalls: false,
     };
 
     let mut i = 0;
@@ -603,6 +620,14 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 opts.dump_ours_frame =
                     Some(next_arg(rest, &mut i, "--dump-ours-frame")?.to_owned());
             }
+            #[cfg(feature = "firmware")]
+            "--max-calls-per-entry" => {
+                let raw = next_arg(rest, &mut i, "--max-calls-per-entry")?;
+                opts.max_calls_per_entry =
+                    raw.parse().map_err(|_| format!("--max-calls-per-entry {raw}?"))?;
+            }
+            #[cfg(feature = "firmware")]
+            "--no-count-syscalls" => opts.no_count_syscalls = true,
             other => return Err(format!("unknown option `{other}`")),
         }
         i += 1;
@@ -1339,16 +1364,20 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
         "compare" => {
             let fw_path =
                 opts.firmware.as_deref().ok_or("--firmware PATH is needed for compare")?;
-            let disc = disc_path.map(Disc::open).transpose()?;
+            let max_calls_per_entry =
+                (opts.max_calls_per_entry > 0).then_some(opts.max_calls_per_entry);
             let report = compare::run_compare(compare::CompareRequest {
                 elf_bytes,
-                disc,
+                disc_path,
                 settings,
                 initial_sp: opts.sp,
                 firmware_path: fw_path,
+                load_fw_state: opts.load_fw_state.as_deref(),
+                save_fw_state: opts.save_fw_state.as_deref(),
                 frames,
                 detail: opts.detail,
                 only: opts.only,
+                max_calls_per_entry,
             })?;
             print!("{report}");
         }
@@ -1374,6 +1403,7 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 memcard_file: opts.memcard_file.as_deref(),
                 presses: &presses,
                 trace_syscalls: opts.trace_syscalls,
+                count_syscalls: !opts.no_count_syscalls,
                 detail: opts.detail,
                 load_fw_state: opts.load_fw_state.as_deref(),
                 save_fw_state: opts.save_fw_state.as_deref(),
@@ -2440,5 +2470,36 @@ mod tests {
                 .collect();
         let opts = parse_args(&args).expect("parses");
         assert!(dispatch(&opts, &irx_bytes, None).is_ok());
+    }
+
+    #[test]
+    #[cfg(feature = "firmware")]
+    fn cli_parses_compare_load_fw_state_max_calls_and_boundary_diff_no_count_syscalls() {
+        let cmp_args: Vec<String> = [
+            "compare",
+            "game.elf",
+            "--firmware",
+            "/tmp/fw.bin",
+            "--load-fw-state",
+            "/tmp/fw.state",
+            "--max-calls-per-entry",
+            "32",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let opts = parse_args(&cmp_args).expect("parses compare flags");
+        assert_eq!(opts.load_fw_state.as_deref(), Some("/tmp/fw.state"));
+        assert_eq!(opts.max_calls_per_entry, 32);
+        assert!(!opts.no_count_syscalls);
+
+        let bdiff_args: Vec<String> =
+            ["boundary-diff", "game.elf", "--firmware", "/tmp/fw.bin", "--no-count-syscalls"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        let bopts = parse_args(&bdiff_args).expect("parses boundary-diff flags");
+        assert!(bopts.no_count_syscalls);
+        assert_eq!(bopts.max_calls_per_entry, compare::DEFAULT_MAX_CALLS_PER_ENTRY);
     }
 }

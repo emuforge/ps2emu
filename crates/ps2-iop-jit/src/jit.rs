@@ -101,6 +101,7 @@ struct IopJitContext {
     load_delay_reg: u8,
     deferred_inval: u8,
     poll_phys: [u32; 4],
+    poll_pc: [u32; 4],
     poll_val: [u32; 4],
     poll_len: u32,
     poll_streak: u32,
@@ -710,6 +711,7 @@ impl IopCpuRunner for IopJit {
         // deferred-invalidation boundary exits so warm vs cold JIT caches (e.g. after
         // savestate reload `invalidate_all`) produce bit-identical architectural state.
         let mut poll_phys = [0u32; 4];
+        let mut poll_pc = [0u32; 4];
         let mut poll_val = [0u32; 4];
         let mut poll_len = 0u32;
         let mut poll_streak = 0u32;
@@ -789,6 +791,7 @@ impl IopCpuRunner for IopJit {
                 load_delay_reg: 0,
                 deferred_inval: 0,
                 poll_phys,
+                poll_pc,
                 poll_val,
                 poll_len,
                 poll_streak,
@@ -835,6 +838,7 @@ impl IopCpuRunner for IopJit {
                     && cpu.cycles < ctx.real_limit);
             if preserve_poll {
                 poll_phys = ctx.poll_phys;
+                poll_pc = ctx.poll_pc;
                 poll_val = ctx.poll_val;
                 poll_len = ctx.poll_len;
                 poll_streak = ctx.poll_streak;
@@ -1996,6 +2000,7 @@ fn emit_cold_stubs(
             a.mov_rr64(Reg::Rdi, Reg::Rbp);
             a.mov_ri32(Reg::Rdx, stub.kind);
             a.lea_mem(Reg::Rcx, Reg::R13, stub.cycles_delta);
+            a.mov_ri32(Reg::R8, stub.insn_pc);
             a.call_mem(Reg::Rbp, OFF_READ_HELPER);
         }
         // Refresh R14 = ctx.limit in case MMIO changed bus.next_event().
@@ -2159,6 +2164,7 @@ unsafe extern "sysv64" fn jit_iop_read_helper<B: IopJitBus>(
     vaddr: u32,
     kind: u32,
     now: u64,
+    insn_pc: u32,
 ) -> u32 {
     if vaddr >= 0xC000_0000 {
         return 3;
@@ -2218,7 +2224,11 @@ unsafe extern "sysv64" fn jit_iop_read_helper<B: IopJitBus>(
                 ctx.poll_streak = 0;
             }
             let len = (ctx.poll_len as usize).min(4);
-            let found = ctx.poll_phys[..len].iter().position(|&p| p == phys);
+            // Require both the same MMIO physical address AND the same load
+            // instruction PC so straight-line code reading the same status
+            // register multiple times never false-triggers poll fast-forward;
+            // only an actual control-flow loop repeating a prior poll PC does.
+            let found = (0..len).find(|&i| ctx.poll_phys[i] == phys && ctx.poll_pc[i] == insn_pc);
             match found {
                 Some(i) if ctx.poll_val[i] == val => {
                     ctx.poll_streak = ctx.poll_streak.saturating_add(1);
@@ -2226,10 +2236,12 @@ unsafe extern "sysv64" fn jit_iop_read_helper<B: IopJitBus>(
                 _ => {
                     if found.is_none() && len < 4 {
                         ctx.poll_phys[len] = phys;
+                        ctx.poll_pc[len] = insn_pc;
                         ctx.poll_val[len] = val;
                         ctx.poll_len = (len + 1) as u32;
                     } else {
                         ctx.poll_phys[0] = phys;
+                        ctx.poll_pc[0] = insn_pc;
                         ctx.poll_val[0] = val;
                         ctx.poll_len = 1;
                         ctx.poll_streak = 0;
@@ -3092,5 +3104,67 @@ mod tests {
         assert_eq!(cpu_cold.regs, cpu_warm.regs, "mid-block SMC split diverged GPRs");
         assert_eq!(bus_cold.ram[0x3000..0x3004], bus_warm.ram[0x3000..0x3004]);
         assert!(jit_warm.stats().smc_hits >= 1, "deferred SMC must still count and invalidate");
+    }
+
+    #[test]
+    fn straight_line_repeated_mmio_reads_do_not_trigger_poll_fast_forward() {
+        // Straight-line code reading the same pollable MMIO status register
+        // (`0x1F80_10F4`, DICR) 6 times at distinct PCs must NOT trigger poll
+        // fast-forward; it must continue executing the trailing `addiu $5, $0, 0x42`.
+        let mut bus_jit = TestBus::new();
+        let mut bus_interp = TestBus::new();
+        for bus in [&mut bus_jit, &mut bus_interp] {
+            bus.write_word(0x1000, 0x3C01_BF80); // lui   $1, 0xBF80
+            bus.write_word(0x1004, 0x8C22_10F4); // lw    $2, 0x10F4($1)
+            bus.write_word(0x1008, 0x8C22_10F4); // lw    $2, 0x10F4($1)
+            bus.write_word(0x100C, 0x8C22_10F4); // lw    $2, 0x10F4($1)
+            bus.write_word(0x1010, 0x8C22_10F4); // lw    $2, 0x10F4($1)
+            bus.write_word(0x1014, 0x8C22_10F4); // lw    $2, 0x10F4($1)
+            bus.write_word(0x1018, 0x8C22_10F4); // lw    $2, 0x10F4($1)
+            bus.write_word(0x101C, 0x2405_0042); // addiu $5, $0, 0x42
+            bus.write_word(0x1020, 0x0800_0408); // j     0x1020 (spin without MMIO)
+            bus.write_word(0x1024, 0x0000_0000); // nop
+        }
+
+        let mut cpu_jit = Cpu::new();
+        let mut cpu_interp = Cpu::new();
+        cpu_jit.set_pc(0x8000_1000);
+        cpu_interp.set_pc(0x8000_1000);
+
+        let mut jit = IopJit::new().expect("IopJit::new");
+        jit.run_until(&mut cpu_jit, &mut bus_jit, 200);
+        cpu_interp.run_until(&mut bus_interp, 200);
+
+        assert_eq!(
+            cpu_jit.regs[5], 0x42,
+            "straight-line MMIO reads must not fast-forward past following instructions"
+        );
+        assert_eq!(cpu_jit.regs, cpu_interp.regs);
+        assert_eq!(cpu_jit.pc, 0x8000_1020);
+    }
+
+    #[test]
+    fn backward_branch_mmio_spin_loop_triggers_poll_fast_forward() {
+        // Tight backward-branch busy-wait loop reading `I_STAT` (`0x1F80_1070`)
+        // from the same PC must still fast-forward cleanly to the slice limit.
+        let mut bus = TestBus::new();
+        bus.write_word(0x1000, 0x3C01_BF80); // lui   $1, 0xBF80
+        // loop at 0x1004:
+        bus.write_word(0x1004, 0x8C22_1070); // lw    $2, 0x1070($1)
+        bus.write_word(0x1008, 0x2484_0001); // addiu $4, $4, 1
+        bus.write_word(0x100C, 0x1040_FFFD); // beq   $2, $0, -3 (-> 0x1004)
+        bus.write_word(0x1010, 0x0000_0000); // nop
+
+        let mut cpu = Cpu::new();
+        cpu.set_pc(0x8000_1000);
+        let mut jit = IopJit::new().expect("IopJit::new");
+        jit.run_until(&mut cpu, &mut bus, 1000);
+
+        assert!(cpu.cycles >= 1000, "should reach slice target: {}", cpu.cycles);
+        assert!(
+            cpu.regs[4] < 10,
+            "true backward-branch spin loop should fast-forward after 4 iterations (got {})",
+            cpu.regs[4]
+        );
     }
 }

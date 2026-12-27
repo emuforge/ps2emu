@@ -275,6 +275,18 @@ impl Ps2Session {
         self.audio_peak
     }
 
+    /// Current Emotion Engine program counter.
+    #[must_use]
+    pub(crate) const fn ee_pc(&self) -> u32 {
+        self.machine.ee.pc
+    }
+
+    /// Current I/O Processor program counter.
+    #[must_use]
+    pub(crate) const fn iop_pc(&self) -> u32 {
+        self.machine.iop.cpu.pc
+    }
+
     /// Applies DualShock 2 button state on port 0.
     pub(crate) fn set_buttons(&mut self, names: &[String]) -> Result<(), String> {
         let input = pad_input_for_buttons(names)?;

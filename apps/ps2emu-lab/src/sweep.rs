@@ -78,6 +78,10 @@ pub(crate) struct Record {
     /// Kept in local sweep records and never published in batches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_peak: Option<u16>,
+    /// Last EE/IOP program counters recorded at the most recent checkpoint.
+    /// Kept in local sweep records and never published in batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pc: Option<String>,
 }
 
 impl Record {
@@ -99,6 +103,7 @@ impl Record {
             vouched: None,
             movie: None,
             audio_peak: None,
+            last_pc: None,
         }
     }
 
@@ -115,11 +120,12 @@ impl Record {
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Writes `sweep.json` into `folder`.
+    /// Atomically writes `sweep.json` into `folder` via a sibling temp file
+    /// and rename so a mid-write timeout kill never corrupts persisted progress.
     pub(crate) fn write(&self, folder: &Path) -> Result<(), String> {
         let path = folder.join(RECORD_FILE);
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+        write_atomic(&path, text.as_bytes())
     }
 
     /// Computes the compatibility [`Stage`] backed by this record's evidence.
@@ -162,6 +168,40 @@ pub(crate) fn check_not_blocked(system: &str, id: &str) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// Atomically writes `bytes` to `path` by writing a sibling `.tmp` file and
+/// renaming it into place.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .ok_or_else(|| format!("{}: missing file name", path.display()))?;
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+/// Removes any leftover `.tmp` files in `folder` after a killed subprocess.
+fn cleanup_temp_files(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "tmp") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Formats the current EE and IOP PCs for local progress checkpoints.
+fn format_last_pc(ee_pc: u32, iop_pc: u32) -> String {
+    format!("ee=0x{ee_pc:08x} iop=0x{iop_pc:08x}")
 }
 
 /// Returns existing JPEG scene files in `folder` (`scene00.jpg`, `scene01.jpg`, ...).
@@ -261,37 +301,78 @@ pub(crate) fn run_one_with_commit(
         session.step_frame();
         record.seconds = f64::from(frame) / rate;
 
-        if (frame.is_multiple_of(LOOK_EVERY) || frame == total_frames)
-            && let Some(print) = session.print().filter(|p| !p.is_blank())
-        {
-            if first_frame.is_none() {
-                first_frame = Some(frame);
-                record.first_picture = Some(record.seconds);
-            }
-            if seen.iter().all(|other| other.distance(&print) > NEW_SCENE) {
-                if scene_jpegs.len() < SCENES_KEPT
-                    && let Ok(jpg) = session.encode_jpeg(JPEG_QUALITY)
-                {
-                    scene_jpegs.push(jpg);
+        if frame.is_multiple_of(LOOK_EVERY) || frame == total_frames {
+            if let Some(print) = session.print().filter(|p| !p.is_blank()) {
+                if first_frame.is_none() {
+                    first_frame = Some(frame);
+                    record.first_picture = Some(record.seconds);
                 }
-                seen.push(print);
+                if seen.iter().all(|other| other.distance(&print) > NEW_SCENE) {
+                    if scene_jpegs.len() < SCENES_KEPT
+                        && let Ok(jpg) = session.encode_jpeg(JPEG_QUALITY)
+                    {
+                        let idx = scene_jpegs.len();
+                        let path = folder.join(format!("scene{idx:02}.jpg"));
+                        write_atomic(&path, &jpg)?;
+                        scene_jpegs.push(jpg);
+                    }
+                    seen.push(print);
+                }
             }
+            record.scenes = u32::try_from(seen.len()).unwrap_or(u32::MAX);
+            record.audio_peak = Some(session.audio_peak());
+            record.last_pc = Some(format_last_pc(session.ee_pc(), session.iop_pc()));
+            record.write(folder)?;
         }
     }
 
-    // Write up to `SHOWN` (2) JPEG pictures selected from the middle via `forge_lab::data::chosen`.
+    // Prune incrementally written scene JPEGs down to up to `SHOWN` (2) middle
+    // pictures selected via `forge_lab::data::chosen`.
     let chosen_range = data::chosen(scene_jpegs.len());
+    let chosen_count = chosen_range.len();
     for (idx, jpg) in scene_jpegs[chosen_range].iter().enumerate() {
         let path = folder.join(format!("scene{idx:02}.jpg"));
-        std::fs::write(&path, jpg).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_atomic(&path, jpg)?;
+    }
+    for extra in chosen_count..scene_jpegs.len() {
+        let path = folder.join(format!("scene{extra:02}.jpg"));
+        let _ = std::fs::remove_file(&path);
     }
 
     record.outcome = Outcome::Running;
     record.why.clear();
     record.scenes = u32::try_from(seen.len()).unwrap_or(u32::MAX);
     record.audio_peak = Some(session.audio_peak());
+    record.last_pc = Some(format_last_pc(session.ee_pc(), session.iop_pc()));
     record.write(folder)?;
     Ok(record)
+}
+
+/// Finalizes a subprocess run's `sweep.json` record after `queue::supervise`
+/// finishes, preserving any incremental progress persisted by the child before
+/// a wall-clock timeout or crash.
+pub(crate) fn finalize_subprocess_record(
+    folder: &Path,
+    ended: Ended,
+    fallback: &Record,
+) -> Result<Record, String> {
+    cleanup_temp_files(folder);
+    let mut result = Record::read(folder).unwrap_or_else(|_| fallback.clone());
+    match ended {
+        Ended::Done => return Ok(result),
+        Ended::Crashed => {
+            result.outcome = Outcome::Crashed;
+        }
+        Ended::TimedOut => {
+            result.outcome = Outcome::Hung;
+            result.why = match result.last_pc.as_deref() {
+                Some(pc) => format!("wall-clock timeout at {:.1}s ({pc})", result.seconds),
+                None => format!("wall-clock timeout at {:.1}s", result.seconds),
+            };
+        }
+    }
+    result.write(folder)?;
+    Ok(result)
 }
 
 /// Runs a single title in an isolated child subprocess with a wall-clock limit.
@@ -320,14 +401,7 @@ fn sweep_subprocess(
     let limit = Duration::from_secs(60 + LIMIT_MULTIPLIER * seconds);
     let ended = queue::supervise(&mut command, limit).map_err(|e| e.to_string())?;
 
-    let mut result = Record::read(folder)?;
-    result.outcome = match ended {
-        Ended::Done => return Ok(result),
-        Ended::Crashed => Outcome::Crashed,
-        Ended::TimedOut => Outcome::Hung,
-    };
-    result.write(folder)?;
-    Ok(result)
+    finalize_subprocess_record(folder, ended, record)
 }
 
 /// Discovers titles in `paths`, refuses blocked titles, and runs each eligible

@@ -5,7 +5,9 @@ in PlayStation mode. Crate: `ps2-iop`, built on `forge-r3000` (moved from `ps1em
 
 ## How it runs and talks
 
-- **Its processor** is `forge-r3000`'s MIPS R3000A interpreter, COP0, and 4 KiB instruction cache. External
+- **Its processor** is `forge-r3000`'s MIPS R3000A interpreter, COP0, and 4 KiB instruction cache, plus `ps2-iop-jit`
+  (x86_64 and AArch64 recompilers; MMIO poll fast-forward keys on both physical address and load instruction PC
+  `(phys, insn_pc)` so straight-line repeated status reads cannot false-trigger fast-forward). External
   devices (SIF, CDVD, SPU2, SIO2, and the shared 4 MB BIOS ROM) attach through `IopPeripherals` so `ps2-iop`
   depends only on `ps2-types`, `forge-r3000`, and `forge-state`.
 - **Its clock** is 36.864 MHz, an eighth of the EE's (`Domain::IOP`; ps2tek, "CDVD Reads and Seeks"), and

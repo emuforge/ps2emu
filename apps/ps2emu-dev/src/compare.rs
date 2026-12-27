@@ -7,12 +7,13 @@
 //! `ps2_bios::romdir::validate_rom_structure`.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
 use forge_disc::Disc;
-use forge_firmware::{Call, Memory, Options as CompareOptions, Register, Watched, Write};
+use forge_firmware::{Call, Memory, Options as CompareOptions, Register, Report, Watched, Write};
 use ps2_bios::BiosBuild;
 use ps2_bios::romdir::{ROM_LEN, validate_rom_structure};
 use ps2_core::elf;
@@ -29,6 +30,21 @@ use ps2_sio2::pad::Pad;
 const EE_USER_RAM_BASE: u32 = 0x0010_0000;
 /// Physical end of EE main RAM (32 MB).
 const EE_RAM_END: u32 = 0x0200_0000;
+/// 4 KiB page shift for EE user-RAM dirty-page tracking.
+const PAGE_SHIFT: u32 = 12;
+/// 4 KiB page size in bytes.
+const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
+/// Number of 4 KiB pages in EE user RAM (`0x0010_0000..0x0200_0000` = 7,936 pages).
+const USER_RAM_PAGES: usize = ((EE_RAM_END - EE_USER_RAM_BASE) as usize) >> PAGE_SHIFT;
+/// `u64` words in the 4 KiB EE user-RAM dirty-page bitmap (`124 x u64` = 992 bytes).
+const USER_RAM_BITMAP_WORDS: usize = USER_RAM_PAGES / 64;
+/// Offset (in `u64` words) of EE user RAM inside `ps2_bus::DmaDirtyPages::pages` (`256 / 64 = 4`).
+const DMA_DIRTY_USER_WORD_OFFSET: usize = ((EE_USER_RAM_BASE as usize) >> PAGE_SHIFT) / 64;
+
+/// Default maximum recorded comparisons per firmware entry point in `compare`.
+/// Prevents tight polling loops (`WaitSema` / `PollSema` / `GetThreadId`) from
+/// paying clone/diff overhead thousands of times per run. Pass `0` for unlimited.
+pub const DEFAULT_MAX_CALLS_PER_ENTRY: usize = 128;
 /// Physical start of the EE's 2 MB IOP RAM window (`ps2tek`, "Memory Map").
 const IOP_RAM_PHYS_BASE: u32 = 0x1C00_0000;
 /// Physical end (exclusive) of the EE's 2 MB IOP RAM window.
@@ -146,16 +162,87 @@ fn record_patch_range(ranges: &mut Vec<(u32, u32)>, start: u32, end: u32) {
     *ranges = merged;
 }
 
+/// 4 KiB dirty-page bitmap covering EE user main RAM (`0x0010_0000..0x0200_0000`,
+/// 7,936 pages = `124 x u64` = 992 bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirtyRamPages {
+    words: [u64; USER_RAM_BITMAP_WORDS],
+}
+
+impl Default for DirtyRamPages {
+    fn default() -> Self {
+        Self { words: [0; USER_RAM_BITMAP_WORDS] }
+    }
+}
+
+impl DirtyRamPages {
+    fn clear(&mut self) {
+        self.words.fill(0);
+    }
+
+    #[inline]
+    fn mark_range(&mut self, phys: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let end = phys.saturating_add(len).min(EE_RAM_END);
+        let start = phys.max(EE_USER_RAM_BASE);
+        if start >= end {
+            return;
+        }
+        let first_page = ((start - EE_USER_RAM_BASE) as usize) >> PAGE_SHIFT;
+        let last_page = ((end - 1 - EE_USER_RAM_BASE) as usize) >> PAGE_SHIFT;
+        for page in first_page..=last_page {
+            self.words[page >> 6] |= 1u64 << (page & 63);
+        }
+    }
+
+    fn absorb_dma_dirty(&mut self, dma_pages: &[u64; 128]) {
+        for (dst, &src) in self.words.iter_mut().zip(&dma_pages[DMA_DIRTY_USER_WORD_OFFSET..]) {
+            *dst |= src;
+        }
+    }
+
+    fn union_with(&self, other: &Self) -> Self {
+        let mut out = Self::default();
+        for i in 0..USER_RAM_BITMAP_WORDS {
+            out.words[i] = self.words[i] | other.words[i];
+        }
+        out
+    }
+
+    fn contains_phys_page(&self, phys: u32) -> bool {
+        if !(EE_USER_RAM_BASE..EE_RAM_END).contains(&phys) {
+            return false;
+        }
+        let page = ((phys - EE_USER_RAM_BASE) as usize) >> PAGE_SHIFT;
+        (self.words[page >> 6] & (1u64 << (page & 63))) != 0
+    }
+
+    fn for_each_dirty_page(&self, mut f: impl FnMut(usize)) {
+        for (word_idx, &bits) in self.words.iter().enumerate() {
+            let mut rem = bits;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                f(word_idx * 64 + bit);
+                rem &= rem - 1;
+            }
+        }
+    }
+}
+
 /// Per-step observer capturing EE/IOP firmware data reads, EE I/O port writes,
-/// and game-written EE kernel patch ranges.
+/// EE user-RAM dirty pages, and game-written EE kernel patch ranges.
 struct StepCapture<'a> {
     from_firmware: bool,
     recording_reads: bool,
     recording_writes: bool,
+    tracking_dirty_ram: bool,
     ee_reads: &'a mut Vec<u32>,
     iop_reads: &'a mut Vec<u32>,
     writes: &'a mut Vec<Write>,
     total_writes: &'a mut usize,
+    dirty_ram: &'a mut DirtyRamPages,
     game_patch_ranges: &'a mut Vec<(u32, u32)>,
 }
 
@@ -189,6 +276,10 @@ impl StepObserver for StepCapture<'_> {
         if !self.from_firmware && phys < EE_USER_RAM_BASE {
             let end = phys.saturating_add(u32::from(bytes)).min(EE_USER_RAM_BASE);
             record_patch_range(self.game_patch_ranges, phys, end);
+        }
+
+        if self.tracking_dirty_ram && (EE_USER_RAM_BASE..EE_RAM_END).contains(&phys) {
+            self.dirty_ram.mark_range(phys, u32::from(bytes));
         }
 
         if !self.recording_writes || !is_ee_io_port(phys) {
@@ -264,6 +355,10 @@ pub struct Ps2Watched {
     writes: Vec<Write>,
     /// Total EE I/O port writes during the current call.
     total_writes: usize,
+    /// Whether 4 KiB EE user-RAM dirty-page tracking is currently active.
+    tracking_dirty_ram: bool,
+    /// 4 KiB EE user-RAM pages dirtied by EE stores since `begin_dirty_ram_tracking`.
+    dirty_ram: DirtyRamPages,
 }
 
 /// Validates that `elf_bytes` is a valid ELF32 MIPS executable whose entry
@@ -527,6 +622,7 @@ impl Ps2Watched {
     /// Returns an error if `elf_bytes` is refused, `original_rom` fails
     /// structural validation, or the ROM does not install its EE exception
     /// vector and clear `BEV` within `boot_budget_cycles`.
+    #[cfg(test)]
     pub fn boot_with_elf(
         settings: Settings,
         original_rom: Vec<u8>,
@@ -549,6 +645,51 @@ impl Ps2Watched {
         Ok(Self::from_booted_machine(machine))
     }
 
+    /// Validates `original_rom` structurally, loads a pre-booted firmware
+    /// savestate from `fw_state_bytes` (or cold-boots from `BFC0_0000h` when
+    /// `None`), attaches any read-only disc and DualShock 2 pad, and launches
+    /// `request.elf_bytes` into EE user RAM (`>= 0010_0000h`).
+    fn prepare_for_compare(
+        request: &CompareRequest<'_>,
+        original_rom: Vec<u8>,
+        disc: Option<forge_disc::Disc>,
+        boot_path: Option<&str>,
+        fw_state_bytes: Option<&[u8]>,
+    ) -> Result<Self, String> {
+        let _ = validate_user_elf(request.elf_bytes)?;
+        validate_rom_structure(&original_rom).map_err(|e| format!("invalid BIOS ROM: {e}"))?;
+        let mut machine = Machine::with_settings(request.settings);
+        machine.set_headless(true);
+        let shared_orig: Arc<[u8]> = Arc::from(original_rom);
+        machine.install_bios_rom(shared_orig);
+        if let Some(state_bytes) = fw_state_bytes {
+            machine.load_all(state_bytes)?;
+            machine.set_headless(true);
+            if let Some(disc) = disc {
+                machine.attach_disc(disc);
+            }
+            machine.sio2.pads[0] = Pad::dualshock2();
+        } else {
+            if let Some(disc) = disc {
+                machine.attach_disc(disc);
+            }
+            machine.sio2.pads[0] = Pad::dualshock2();
+            boot_firmware_rom(&mut machine, DEFAULT_BOOT_BUDGET_CYCLES)?;
+            if let Some(path) = request.save_fw_state {
+                let bytes = machine.save_state();
+                std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?;
+            }
+        }
+        launch_user_elf_in_firmware(
+            &mut machine,
+            request.elf_bytes,
+            boot_path,
+            request.initial_sp,
+            None,
+        )?;
+        Ok(Self::from_booted_machine(machine))
+    }
+
     /// Wraps an already-booted [`Machine`] whose original BIOS ROM is installed.
     fn from_booted_machine(machine: Machine) -> Self {
         let initial_sp = normalize_user_sp(machine.ee.gpr[29].lo_u32()).unwrap_or(EE_RAM_END);
@@ -563,7 +704,39 @@ impl Ps2Watched {
             recording_writes: false,
             writes: Vec::new(),
             total_writes: 0,
+            tracking_dirty_ram: false,
+            dirty_ram: DirtyRamPages::default(),
         }
+    }
+
+    /// Starts recording 4 KiB EE user-RAM pages written by CPU stores, DCache
+    /// writebacks, and DMAC transfers.
+    fn begin_dirty_ram_tracking(&mut self) {
+        self.dirty_ram.clear();
+        self.machine.bus.dma_dirty_pages.clear();
+        self.tracking_dirty_ram = true;
+    }
+
+    /// Finishes dirty-page tracking and returns the union of CPU-written and
+    /// DMAC/DCache-written 4 KiB EE user-RAM pages.
+    fn finish_dirty_ram_tracking(&mut self) -> DirtyRamPages {
+        self.tracking_dirty_ram = false;
+        let mut dma_pages = [0u64; 128];
+        if self.machine.bus.dma_dirty_pages.take_into(&mut dma_pages) {
+            self.dirty_ram.absorb_dma_dirty(&dma_pages);
+        }
+        std::mem::take(&mut self.dirty_ram)
+    }
+
+    /// Copies only the EE user-RAM pages marked in `dirty` from `from` into
+    /// `self` and invalidates overlapping EE cache lines.
+    fn take_dirty_user_ram(&mut self, from: &Self, dirty: &DirtyRamPages) {
+        dirty.for_each_dirty_page(|user_page| {
+            let off = (EE_USER_RAM_BASE as usize) + user_page * PAGE_SIZE;
+            self.machine.bus.ram[off..off + PAGE_SIZE]
+                .copy_from_slice(&from.machine.bus.ram[off..off + PAGE_SIZE]);
+        });
+        invalidate_ee_caches(&mut self.machine, |phys| dirty.contains_phys_page(phys));
     }
 
     fn is_game_patch(&self, phys: u32) -> bool {
@@ -614,10 +787,12 @@ impl Watched for Ps2Watched {
             from_firmware,
             recording_reads: self.recording_reads,
             recording_writes: self.recording_writes,
+            tracking_dirty_ram: self.tracking_dirty_ram,
             ee_reads: &mut self.ee_reads,
             iop_reads: &mut self.iop_reads,
             writes: &mut self.writes,
             total_writes: &mut self.total_writes,
+            dirty_ram: &mut self.dirty_ram,
             game_patch_ranges: &mut self.game_patch_ranges,
         };
         let (_cycles, irq_taken) = self.machine.step_ee_observed(&mut capture);
@@ -834,36 +1009,647 @@ impl Watched for Ps2Watched {
     }
 }
 
+/// Outcome of running a single watched firmware call on one side.
+struct WatchedCallRun {
+    returned: bool,
+    cycles: u64,
+    interrupts: u32,
+    lowest_sp: u32,
+    writes: (Vec<Write>, usize),
+}
+
+/// Runs one watched call until `machine.returned(call)` or `cycles > budget`.
+fn run_watched_call(
+    machine: &mut Ps2Watched,
+    call: &Call,
+    budget: u64,
+    record_writes: bool,
+) -> WatchedCallRun {
+    let start = machine.cycles();
+    let (mut interrupts, mut lowest_sp) = (0u32, machine.sp());
+    if record_writes {
+        machine.note_writes();
+    }
+    loop {
+        interrupts += u32::from(machine.step());
+        lowest_sp = lowest_sp.min(machine.sp());
+        let cycles = machine.cycles() - start;
+        let returned = machine.returned(call);
+        if returned || cycles > budget {
+            let writes = if record_writes { machine.take_writes() } else { (Vec::new(), 0) };
+            return WatchedCallRun { returned, cycles, interrupts, lowest_sp, writes };
+        }
+    }
+}
+
+/// Byte mask hiding values that could have come from the original firmware's
+/// own ROM or kernel bytes (mirroring `forge-firmware`).
+struct FirmwareMask {
+    bulk: bool,
+    values: BTreeSet<u8>,
+}
+
+impl FirmwareMask {
+    fn hides(&self, value: u8) -> bool {
+        self.bulk || self.values.contains(&value)
+    }
+
+    fn show(&self, register: &Register) -> String {
+        let bytes = (0..register.bytes).map(|i| (register.value >> (8 * i)) as u8);
+        if bytes.into_iter().any(|b| self.hides(b)) {
+            "rom".into()
+        } else {
+            fmt_hex(register.value, usize::from(register.bytes) * 2)
+        }
+    }
+}
+
+fn fmt_hex(value: u64, digits: usize) -> String {
+    format!("{value:0digits$X}")
+}
+
+type ByteDiff = (usize, Option<(u8, u8)>, (bool, bool));
+
+fn diff_slice_bytes(
+    before: &[u8],
+    real: &[u8],
+    ours: &[u8],
+    mask: &FirmwareMask,
+    skip: &dyn Fn(usize) -> bool,
+) -> Vec<ByteDiff> {
+    let mut out = Vec::new();
+    for at in 0..real.len().min(ours.len()).min(before.len()) {
+        if skip(at) || real[at] == ours[at] {
+            continue;
+        }
+        let wrote = (real[at] != before[at], ours[at] != before[at]);
+        if mask.hides(real[at]) {
+            if wrote.0 != wrote.1 {
+                out.push((at, None, wrote));
+            }
+        } else {
+            out.push((at, Some((real[at], ours[at])), wrote));
+        }
+    }
+    out
+}
+
+/// Computes the exact EE user-RAM (`0x0010_0000..0x0200_0000`) byte differences
+/// by visiting only the 4 KiB pages in `real_dirty ∪ our_dirty` instead of
+/// scanning all 31 MB on every call.
+///
+/// For any page `p` in `real_dirty`, `before_real_pages` supplies the pre-call
+/// 4 KiB page bytes. For any page `p` in `our_dirty \ real_dirty`, `real_ram`
+/// still holds the untouched pre-call bytes.
+fn diff_dirty_user_ram(
+    before_real_pages: &[(usize, [u8; PAGE_SIZE])],
+    real_ram: &[u8],
+    ours_ram: &[u8],
+    union_dirty: &DirtyRamPages,
+    mask: &FirmwareMask,
+    low_sp: u32,
+    call_back: u32,
+) -> Vec<ByteDiff> {
+    let mut out = Vec::new();
+    union_dirty.for_each_dirty_page(|user_page| {
+        let base_at = user_page * PAGE_SIZE;
+        let off = (EE_USER_RAM_BASE as usize) + base_at;
+        let r_page = &real_ram[off..off + PAGE_SIZE];
+        let o_page = &ours_ram[off..off + PAGE_SIZE];
+        let b_page: &[u8] =
+            if let Ok(idx) = before_real_pages.binary_search_by_key(&user_page, |(p, _)| *p) {
+                &before_real_pages[idx].1
+            } else {
+                // `real` did not modify this page, so `real_ram` equals pre-call RAM.
+                r_page
+            };
+        for i in 0..PAGE_SIZE {
+            if r_page[i] == o_page[i] {
+                continue;
+            }
+            let at = base_at + i;
+            let address = u64::from(EE_USER_RAM_BASE) + at as u64;
+            if address >= u64::from(low_sp) && address < u64::from(call_back) {
+                continue;
+            }
+            let wrote = (r_page[i] != b_page[i], o_page[i] != b_page[i]);
+            if mask.hides(r_page[i]) {
+                if wrote.0 != wrote.1 {
+                    out.push((at, None, wrote));
+                }
+            } else {
+                out.push((at, Some((r_page[i], o_page[i])), wrote));
+            }
+        }
+    });
+    out
+}
+
+fn format_ranges(base: u32, digits: usize, offsets: impl Iterator<Item = usize>) -> String {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for at in offsets {
+        match spans.last_mut() {
+            Some((_, end)) if *end + 1 == at => *end = at,
+            _ => spans.push((at, at)),
+        }
+    }
+    let address = |at: usize| fmt_hex(u64::from(base) + at as u64, digits);
+    let text: Vec<String> = spans
+        .iter()
+        .take(8)
+        .map(|&(a, b)| if a == b { address(a) } else { format!("{}-{}", address(a), address(b)) })
+        .collect();
+    let more =
+        if spans.len() > 8 { format!(" and {} more", spans.len() - 8) } else { String::new() };
+    format!("{}{more}", text.join(","))
+}
+
+fn format_memory_diff(
+    name: &'static str,
+    base: u32,
+    followed: bool,
+    found: &[ByteDiff],
+    digits: usize,
+) -> Option<(&'static str, String)> {
+    if found.is_empty() {
+        return None;
+    }
+    let address = |at: usize| fmt_hex(u64::from(base) + at as u64, digits);
+    let listed = followed || (found.len() <= 8 && found.iter().all(|(_, v, _)| v.is_some()));
+    let text = if listed {
+        let shown: Vec<String> = found
+            .iter()
+            .take(12)
+            .map(|(at, values, wrote)| match values {
+                Some((x, y)) => format!("{} {x:02X}/{y:02X}", address(*at)),
+                None => {
+                    let who = if wrote.0 { "the original" } else { "ours" };
+                    format!("{} written by {who}", address(*at))
+                }
+            })
+            .collect();
+        let more =
+            if found.len() > 12 { format!(" (+{})", found.len() - 12) } else { String::new() };
+        format!("{}{more}", shown.join(" "))
+    } else {
+        let only = |first: bool| {
+            found.iter().filter(|(_, _, w)| if first { w.0 && !w.1 } else { w.1 && !w.0 }).count()
+        };
+        format!(
+            "{} bytes at {} ({} written only by the original, {} only by ours)",
+            found.len(),
+            format_ranges(base, digits, found.iter().map(|(at, _, _)| *at)),
+            only(true),
+            only(false)
+        )
+    };
+    Some((name, text))
+}
+
+fn format_writes_diff(
+    real: &WatchedCallRun,
+    ours: &WatchedCallRun,
+    mask: &FirmwareMask,
+    digits: usize,
+    most: usize,
+) -> Option<String> {
+    let (a, b) = (&real.writes, &ours.writes);
+    if a == b {
+        return None;
+    }
+    let first = a.0.iter().zip(&b.0).position(|(x, y)| x != y).unwrap_or(a.0.len().min(b.0.len()));
+    let show = |list: &[Write], hide: bool| -> String {
+        let shown: Vec<String> = list
+            .iter()
+            .skip(first)
+            .take(most)
+            .map(|w| {
+                let value = (0..w.bytes).map(|i| (w.value >> (8 * i)) as u8);
+                let value = if hide && value.into_iter().any(|v| mask.hides(v)) {
+                    "rom".to_string()
+                } else {
+                    fmt_hex(w.value.into(), usize::from(w.bytes) * 2)
+                };
+                format!("{}={value}", fmt_hex(w.address.into(), digits))
+            })
+            .collect();
+        if shown.is_empty() { "nothing".into() } else { shown.join(" ") }
+    };
+    Some(format!(
+        "{} and ours {} writes; from write {first}: {}, ours {}",
+        a.1,
+        b.1,
+        show(&a.0, true),
+        show(&b.0, false)
+    ))
+}
+
+/// Fast follow-up check mirroring `forge_firmware`'s `follow`, using dirty-page
+/// copies and dirty-page counting for EE user RAM instead of scanning 31 MB.
+fn follow_fast(
+    real: &Ps2Watched,
+    ours: &Ps2Watched,
+    call_dirty: &DirtyRamPages,
+    memories: bool,
+    cycles: u64,
+    dead: (u32, u32),
+) -> Vec<(&'static str, usize)> {
+    let (mut a, mut b) = (real.clone(), real.clone());
+    b.take_registers(ours);
+    if memories {
+        b.take_dirty_user_ram(ours, call_dirty);
+        b.take_memory("spr", ours);
+    }
+    let end = a.cycles() + cycles;
+    a.begin_dirty_ram_tracking();
+    b.begin_dirty_ram_tracking();
+    for side in [&mut a, &mut b] {
+        while side.cycles() < end {
+            side.step();
+        }
+        side.end_frame();
+    }
+    let a_dirty = a.finish_dirty_ram_tracking();
+    let b_dirty = b.finish_dirty_ram_tracking();
+    let mut check_pages = a_dirty.union_with(&b_dirty);
+    if memories {
+        check_pages = check_pages.union_with(call_dirty);
+    }
+
+    let mut ram_diff = 0usize;
+    check_pages.for_each_dirty_page(|user_page| {
+        let base_at = user_page * PAGE_SIZE;
+        let off = (EE_USER_RAM_BASE as usize) + base_at;
+        let sa = &a.machine.bus.ram[off..off + PAGE_SIZE];
+        let sb = &b.machine.bus.ram[off..off + PAGE_SIZE];
+        for i in 0..PAGE_SIZE {
+            if sa[i] != sb[i] {
+                let addr = u64::from(EE_USER_RAM_BASE) + (base_at + i) as u64;
+                if !(addr >= u64::from(dead.0) && addr < u64::from(dead.1)) {
+                    ram_diff += 1;
+                }
+            }
+        }
+    });
+
+    let spr_diff = a
+        .machine
+        .bus
+        .scratchpad
+        .iter()
+        .zip(b.machine.bus.scratchpad.iter())
+        .filter(|(p, q)| p != q)
+        .count();
+    let hw_a = a.hw_snapshot();
+    let hw_b = b.hw_snapshot();
+    let hw_diff = hw_a.iter().zip(hw_b.iter()).filter(|(p, q)| p != q).count();
+
+    vec![("ram", ram_diff), ("spr", spr_diff), ("hw", hw_diff)]
+}
+
+/// Fast PS2 boundary comparison driver producing the exact same
+/// [`forge_firmware::Report`] format as `forge_firmware::compare`, while:
+/// 1. Tracking EE user-RAM writes via 4 KiB dirty-page bitmaps (CPU stores,
+///    DCache writebacks, and DMAC transfers) so diffs scan only touched pages
+///    instead of 31 MB on every syscall.
+/// 2. Cloning `Ps2Watched` once per compared call instead of twice (saving only
+///    pre-call 4 KiB pages for pages dirtied by the original).
+/// 3. Optionally capping recorded comparisons per entry point via
+///    `max_calls_per_entry` so tight polling loops do not dominate runtime.
+pub fn compare_ps2(
+    machine: &mut Ps2Watched,
+    input: &dyn Fn(usize) -> u32,
+    options: &CompareOptions,
+    max_calls_per_entry: Option<usize>,
+) -> Report {
+    let mut report = Report { digits: options.digits, ..Report::default() };
+    let frame_cycles = machine.frame_cycles();
+    let budget = options.budget * frame_cycles;
+    let mut detail = options.detail;
+    let mut frame = 1;
+    let mut until = machine.begin_frame(input(frame));
+
+    'run: loop {
+        while machine.cycles() >= until {
+            machine.end_frame();
+            frame += 1;
+            if frame > options.frames {
+                break 'run;
+            }
+            until = machine.begin_frame(input(frame));
+        }
+        let from = machine.pc();
+        machine.step();
+        let Some(call) = machine.entered(from) else { continue };
+        report.first_call.get_or_insert(frame);
+
+        if let Some(cap) = max_calls_per_entry
+            && report.entries.get(&call.entry).is_some_and(|e| e.calls >= cap)
+        {
+            let _ = run_watched_call(machine, &call, budget, false);
+            continue;
+        }
+
+        let digits = options.digits;
+        let given: Vec<String> = machine
+            .registers()
+            .iter()
+            .map(|r| format!("{}={}", r.name, fmt_hex(r.value, usize::from(r.bytes) * 2)))
+            .collect();
+
+        let before_spr = machine.machine.bus.scratchpad.clone();
+        let before_hw = machine.hw_snapshot();
+        let before_watch: Option<[Option<u8>; 8]> = options.watch.as_ref().map(|(name, at)| {
+            let mut out = [None; 8];
+            let memories = machine.memories();
+            if let Some(mem) = memories.iter().find(|x| x.name == name) {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let offset = at.wrapping_add(i as u32).wrapping_sub(mem.base) as usize;
+                    *slot = mem.bytes.get(offset).copied();
+                }
+            }
+            out
+        });
+
+        let mut other = machine.clone();
+
+        machine.note_reads();
+        machine.begin_dirty_ram_tracking();
+        let real_ran = run_watched_call(machine, &call, budget, true);
+        let real_dirty = machine.finish_dirty_ram_tracking();
+        let read: BTreeSet<u32> = machine.take_reads().into_iter().collect();
+        let elsewhere: BTreeSet<u32> = machine.take_other_reads().into_iter().collect();
+
+        // Snapshot pre-call 4 KiB pages ONLY for pages modified by `real`
+        // (from `other`, whose RAM is still identical to pre-call state).
+        let mut before_real_pages: Vec<(usize, [u8; PAGE_SIZE])> = Vec::new();
+        real_dirty.for_each_dirty_page(|user_page| {
+            let off = (EE_USER_RAM_BASE as usize) + user_page * PAGE_SIZE;
+            let mut page = [0u8; PAGE_SIZE];
+            page.copy_from_slice(&other.machine.bus.ram[off..off + PAGE_SIZE]);
+            before_real_pages.push((user_page, page));
+        });
+
+        other.use_ours();
+        other.begin_dirty_ram_tracking();
+        let our_ran = run_watched_call(&mut other, &call, budget, true);
+        let our_dirty = other.finish_dirty_ram_tracking();
+        let union_dirty = real_dirty.union_with(&our_dirty);
+
+        let mask = FirmwareMask {
+            bulk: read.len() >= options.bulk,
+            values: read.iter().chain(&elsewhere).map(|&at| machine.firmware_byte(at)).collect(),
+        };
+
+        let mut found: Vec<(&'static str, String)> = Vec::new();
+        if !real_ran.returned && !our_ran.returned {
+            found.push(("long", format!("neither returned within {} cycles", real_ran.cycles)));
+        } else {
+            if real_ran.returned != our_ran.returned {
+                let who = if real_ran.returned { "ours" } else { "the original" };
+                found.push((
+                    "return",
+                    format!("{who} did not return within {} cycles", real_ran.cycles),
+                ));
+            } else if machine.pc() != other.pc() || machine.sp() != other.sp() {
+                let at = |m: &Ps2Watched| {
+                    format!(
+                        "{} SP {}",
+                        fmt_hex(m.pc().into(), digits),
+                        fmt_hex(m.sp().into(), digits)
+                    )
+                };
+                found.push(("place", format!("back at {}, ours {}", at(machine), at(&other))));
+            }
+            if let Some(text) =
+                format_writes_diff(&real_ran, &our_ran, &mask, digits, options.writes)
+            {
+                found.push(("ports", text));
+            }
+            if real_ran.interrupts != our_ran.interrupts {
+                found.push((
+                    "interrupt",
+                    format!(
+                        "interrupts during it: {} and ours {}",
+                        real_ran.interrupts, our_ran.interrupts
+                    ),
+                ));
+            }
+            let regs: Vec<String> = machine
+                .registers()
+                .iter()
+                .zip(other.registers())
+                .filter(|(r, o)| r.value & r.compared != o.value & o.compared)
+                .map(|(r, o)| {
+                    if r.compared == u64::MAX >> (64 - 8 * u32::from(r.bytes)) {
+                        format!(
+                            "{} {} ours {}",
+                            r.name,
+                            mask.show(r),
+                            fmt_hex(o.value, usize::from(o.bytes) * 2)
+                        )
+                    } else {
+                        let width = usize::from(r.bytes) * 8;
+                        format!(
+                            "{} {:0width$b} ours {:0width$b}",
+                            r.name,
+                            r.value & r.compared,
+                            o.value & o.compared
+                        )
+                    }
+                })
+                .collect();
+            if !regs.is_empty() {
+                found.push(("regs", regs.join(", ")));
+            }
+
+            let low = real_ran.lowest_sp.min(our_ran.lowest_sp);
+            let ram_diffs = diff_dirty_user_ram(
+                &before_real_pages,
+                &machine.machine.bus.ram,
+                &other.machine.bus.ram,
+                &union_dirty,
+                &mask,
+                low,
+                call.back,
+            );
+            if let Some(entry_diff) =
+                format_memory_diff("ram", EE_USER_RAM_BASE, true, &ram_diffs, digits)
+            {
+                found.push(entry_diff);
+            }
+
+            let spr_diffs = diff_slice_bytes(
+                &before_spr,
+                &machine.machine.bus.scratchpad,
+                &other.machine.bus.scratchpad,
+                &mask,
+                &|_| false,
+            );
+            if let Some(entry_diff) =
+                format_memory_diff("spr", SCRATCHPAD_BASE, true, &spr_diffs, digits)
+            {
+                found.push(entry_diff);
+            }
+
+            let real_hw = machine.hw_snapshot();
+            let ours_hw = other.hw_snapshot();
+            let hw_diffs = diff_slice_bytes(&before_hw, &real_hw, &ours_hw, &mask, &|_| false);
+            if let Some(entry_diff) = format_memory_diff("hw", 0, false, &hw_diffs, digits) {
+                found.push(entry_diff);
+            }
+        }
+
+        let entry = report.entries.entry(call.entry).or_default();
+        entry.calls += 1;
+        entry.cycles += real_ran.cycles;
+        entry.ours += our_ran.cycles;
+        if found.is_empty() {
+            entry.same += 1;
+            continue;
+        }
+
+        let mut text =
+            format!("frame {frame} from {} {}", fmt_hex(call.from.into(), digits), given.join(" "));
+        if mask.bulk {
+            let _ = write!(text, " [copies its own content: {} bytes read]", read.len());
+        } else if !read.is_empty() {
+            let _ = write!(text, " [read {} of its own bytes]", read.len());
+        }
+        if let Some((name, at)) = &options.watch {
+            let show = |m: &Ps2Watched, hide: bool| -> String {
+                let memories = m.memories();
+                let Some(memory) = memories.iter().find(|x| x.name == name) else {
+                    return "no such memory".into();
+                };
+                (0..8u32)
+                    .map(|i| {
+                        let offset = at.wrapping_add(i).wrapping_sub(memory.base) as usize;
+                        match memory.bytes.get(offset) {
+                            Some(&v) if hide && mask.hides(v) => "rom".into(),
+                            Some(v) => format!("{v:02X}"),
+                            None => "--".into(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let before_text = match before_watch {
+                Some(bytes) => bytes
+                    .iter()
+                    .map(|b| match b {
+                        Some(v) => format!("{v:02X}"),
+                        None => "--".into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                None => "no such memory".into(),
+            };
+            let _ = write!(
+                text,
+                "\n      at {name} {}: before {}, after {}, ours {}",
+                fmt_hex((*at).into(), digits),
+                before_text,
+                show(machine, true),
+                show(&other, false)
+            );
+        }
+        for (kind, what) in &found {
+            *entry.kinds.entry(kind).or_default() += 1;
+            let _ = write!(text, "\n      {kind}: {what}");
+        }
+        if found.iter().any(|(kind, _)| !matches!(*kind, "regs" | "interrupt")) {
+            entry.visible += 1;
+        }
+        let followable = found
+            .iter()
+            .all(|(kind, _)| matches!(*kind, "regs" | "interrupt" | "ports" | "ram" | "spr"));
+        if followable && entry.harmless + entry.diverged < options.followed {
+            let length = options.follow * frame_cycles;
+            let dead = (real_ran.lowest_sp.min(our_ran.lowest_sp), call.back);
+            let regs = follow_fast(machine, &other, &union_dirty, false, length, dead);
+            let all = follow_fast(machine, &other, &union_dirty, true, length, dead);
+            let say = |counts: &[(&str, usize)]| {
+                let differ: Vec<String> = counts
+                    .iter()
+                    .filter(|(_, n)| *n > 0)
+                    .map(|(m, n)| format!("{n} bytes of {m}"))
+                    .collect();
+                if differ.is_empty() {
+                    "the same".to_string()
+                } else {
+                    format!("{} differ", differ.join(", "))
+                }
+            };
+            if all.iter().all(|(_, n)| *n == 0) {
+                entry.harmless += 1;
+            } else {
+                entry.diverged += 1;
+            }
+            let _ = write!(
+                text,
+                "\n      after {} frames with our registers: {}; with our memories too: {}",
+                options.follow,
+                say(&regs),
+                say(&all)
+            );
+        }
+        if detail > 0 && options.only.is_none_or(|only| only == call.entry) {
+            detail -= 1;
+            println!("differs {} {text}", fmt_hex(call.entry.into(), digits));
+        }
+        entry.first.get_or_insert(text);
+    }
+    report
+}
+
 /// Parameters for [`run_compare`].
 pub struct CompareRequest<'a> {
     pub elf_bytes: &'a [u8],
-    pub disc: Option<forge_disc::Disc>,
+    pub disc_path: Option<&'a Path>,
     pub settings: Settings,
     pub initial_sp: u32,
     pub firmware_path: &'a str,
+    pub load_fw_state: Option<&'a str>,
+    pub save_fw_state: Option<&'a str>,
     pub frames: usize,
     pub detail: usize,
     pub only: Option<u32>,
+    pub max_calls_per_entry: Option<usize>,
 }
 
-/// Boots an owner's local 4 MB BIOS ROM dump at `request.firmware_path` from
-/// `BFC0_0000h`, overlays `request.elf_bytes` into EE user RAM (`>= 0010_0000h`),
-/// and runs `forge_firmware::compare` for `request.frames` frames.
+/// Loads a pre-booted firmware savestate (when `request.load_fw_state` is set)
+/// or cold-boots an owner's local 4 MB BIOS ROM dump at `request.firmware_path`
+/// from `BFC0_0000h`, launches `request.elf_bytes` into EE user RAM
+/// (`>= 0010_0000h`), and runs dirty-page-accelerated firmware boundary
+/// comparison for `request.frames` frames.
 ///
 /// # Errors
-/// Returns an error if the ELF is refused, the ROM file cannot be read or fails
-/// structural validation, or the ROM fails to install its EE vector within the
-/// boot budget.
+/// Returns an error if the ELF is refused, the ROM or savestate file cannot be
+/// read or fails structural validation, or the ROM fails to install its EE
+/// vector within the boot budget.
 pub fn run_compare(request: CompareRequest<'_>) -> Result<String, String> {
     let rom_bytes = std::fs::read(request.firmware_path)
         .map_err(|e| format!("{}: {e}", request.firmware_path))?;
-    let mut watched = Ps2Watched::boot_with_elf(
-        request.settings,
+    let fw_state_bytes = request
+        .load_fw_state
+        .map(|p| std::fs::read(p).map_err(|e| format!("{p}: {e}")))
+        .transpose()?;
+    let (disc, boot_path) = if let Some(p) = request.disc_path {
+        let mut d = Disc::open(p)?;
+        let bp = ps2_core::identify::identify_disc(&mut d)
+            .ok()
+            .map(|id| format!("cdrom0:\\{};1", id.boot_path.join("\\")));
+        (Some(d), bp)
+    } else {
+        (None, None)
+    };
+    let mut watched = Ps2Watched::prepare_for_compare(
+        &request,
         rom_bytes,
-        request.elf_bytes,
-        request.disc,
-        request.initial_sp,
-        DEFAULT_BOOT_BUDGET_CYCLES,
+        disc,
+        boot_path.as_deref(),
+        fw_state_bytes.as_deref(),
     )?;
     let options = CompareOptions {
         frames: request.frames,
@@ -874,7 +1660,7 @@ pub fn run_compare(request: CompareRequest<'_>) -> Result<String, String> {
         follow: 1,
         ..CompareOptions::default()
     };
-    let report = forge_firmware::compare(&mut watched, &|_| 0, &options);
+    let report = compare_ps2(&mut watched, &|_| 0, &options, request.max_calls_per_entry);
     Ok(report.text())
 }
 
@@ -908,6 +1694,7 @@ pub struct BoundaryRequest<'a> {
     pub memcard_file: Option<&'a str>,
     pub presses: &'a [(usize, usize, u16)],
     pub trace_syscalls: bool,
+    pub count_syscalls: bool,
     pub detail: usize,
     pub load_fw_state: Option<&'a str>,
     pub save_fw_state: Option<&'a str>,
@@ -1158,6 +1945,8 @@ struct BoundaryLog {
     boot_milestones: Vec<String>,
     post_boot: Option<HwSnapshot>,
     syscalls: Vec<SyscallEvent>,
+    total_syscalls: usize,
+    syscall_counts: BTreeMap<i32, usize>,
     sif1_events: Vec<Sif1Event>,
     cdvd_events: Vec<CdvdEvent>,
     sio2_events: Vec<Sio2Event>,
@@ -1382,6 +2171,7 @@ fn run_boundary_frames(
     frames: usize,
     presses: &[(usize, usize, u16)],
     trace_syscalls: bool,
+    count_syscalls: bool,
     log: &mut BoundaryLog,
 ) {
     let mut rgba_tmp = Vec::new();
@@ -1432,19 +2222,24 @@ fn run_boundary_frames(
 
                 if prev_in_user && machine.ee.pc == EE_COMMON_VECTOR {
                     let exc_code = (machine.ee.cop0.cause_value() >> 2) & 0x1F;
-                    if exc_code == 8 && log.syscalls.len() < MAX_BOUNDARY_EVENTS {
-                        let idx = log.syscalls.len();
-                        log.syscalls.push(SyscallEvent {
-                            frame: f,
-                            from: prev_pc,
-                            v1: machine.ee.gpr[3].lo_u32() as i32,
-                            a0: machine.ee.gpr[4].lo_u32(),
-                            a1: machine.ee.gpr[5].lo_u32(),
-                            a2: machine.ee.gpr[6].lo_u32(),
-                            a3: machine.ee.gpr[7].lo_u32(),
-                            ret_v0: None,
-                        });
-                        pending_syscall_idx = Some(idx);
+                    if exc_code == 8 {
+                        let v1 = machine.ee.gpr[3].lo_u32() as i32;
+                        log.total_syscalls += 1;
+                        *log.syscall_counts.entry(v1).or_default() += 1;
+                        if log.syscalls.len() < MAX_BOUNDARY_EVENTS {
+                            let idx = log.syscalls.len();
+                            log.syscalls.push(SyscallEvent {
+                                frame: f,
+                                from: prev_pc,
+                                v1,
+                                a0: machine.ee.gpr[4].lo_u32(),
+                                a1: machine.ee.gpr[5].lo_u32(),
+                                a2: machine.ee.gpr[6].lo_u32(),
+                                a3: machine.ee.gpr[7].lo_u32(),
+                                ret_v0: None,
+                            });
+                            pending_syscall_idx = Some(idx);
+                        }
                     }
                 }
 
@@ -1484,6 +2279,79 @@ fn run_boundary_frames(
             }
             let now = machine.now;
             machine.catch_up_all(now);
+        } else if count_syscalls {
+            // Fast JIT-speed EE syscall counting: run full slices stopping at
+            // `EE_COMMON_VECTOR` (`0x8000_0180`), record user-RAM `SYSCALL`
+            // invocations, and step one instruction past the vector.
+            let cpf = machine.frame_clock().cycles_per_frame();
+            let frame_end = machine.now.saturating_add(cpf);
+            let mut last_counted_cycle: Option<u64> = None;
+            while machine.now < frame_end {
+                let remaining = frame_end - machine.now;
+                let run = machine.run_until_pc(EE_COMMON_VECTOR, 1, Some(remaining));
+                if run.stop == ps2_core::StopReason::ReachedPc && machine.ee.pc == EE_COMMON_VECTOR
+                {
+                    if last_counted_cycle != Some(machine.now) {
+                        last_counted_cycle = Some(machine.now);
+                        let exc_code = (machine.ee.cop0.cause_value() >> 2) & 0x1F;
+                        let epc = machine.ee.cop0.epc;
+                        let from_user = ee_virt_to_phys(epc)
+                            .is_some_and(|p| (EE_USER_RAM_BASE..EE_RAM_END).contains(&p));
+                        if exc_code == 8 && from_user {
+                            let v1 = machine.ee.gpr[3].lo_u32() as i32;
+                            log.total_syscalls += 1;
+                            *log.syscall_counts.entry(v1).or_default() += 1;
+                            if log.syscalls.len() < MAX_BOUNDARY_EVENTS {
+                                log.syscalls.push(SyscallEvent {
+                                    frame: f,
+                                    from: epc,
+                                    v1,
+                                    a0: machine.ee.gpr[4].lo_u32(),
+                                    a1: machine.ee.gpr[5].lo_u32(),
+                                    a2: machine.ee.gpr[6].lo_u32(),
+                                    a3: machine.ee.gpr[7].lo_u32(),
+                                    ret_v0: None,
+                                });
+                            }
+                        }
+                    }
+                    let _ = machine.step_ee_observed(&mut obs);
+                } else {
+                    break;
+                }
+            }
+            machine.catch_up_all(frame_end);
+            if let Some((ev, pkt)) = snapshot_sif1_event(machine, f)
+                && pkt != last_sif1_pkt
+                && log.sif1_events.len() < MAX_BOUNDARY_EVENTS
+            {
+                last_sif1_pkt = pkt;
+                log.sif1_events.push(ev);
+            }
+            if machine.cdvd.n_command != last_ncmd {
+                last_ncmd = machine.cdvd.n_command;
+                if log.cdvd_events.len() < MAX_BOUNDARY_EVENTS {
+                    log.cdvd_events.push(CdvdEvent {
+                        frame: f,
+                        is_s_cmd: false,
+                        cmd: last_ncmd,
+                        disc_type: machine.cdvd.disc_type,
+                        error: machine.cdvd.error,
+                    });
+                }
+            }
+            if machine.cdvd.s_command != last_scmd {
+                last_scmd = machine.cdvd.s_command;
+                if log.cdvd_events.len() < MAX_BOUNDARY_EVENTS {
+                    log.cdvd_events.push(CdvdEvent {
+                        frame: f,
+                        is_s_cmd: true,
+                        cmd: last_scmd,
+                        disc_type: machine.cdvd.disc_type,
+                        error: machine.cdvd.error,
+                    });
+                }
+            }
         } else {
             machine.run_frame();
             if let Some((ev, pkt)) = snapshot_sif1_event(machine, f)
@@ -1541,7 +2409,12 @@ fn run_boundary_frames(
     }
 }
 
-fn format_boundary_diff(fw: &BoundaryLog, ours: &BoundaryLog, detail: usize) -> String {
+fn format_boundary_diff(
+    fw: &BoundaryLog,
+    ours: &BoundaryLog,
+    detail: usize,
+    syscalls_enabled: bool,
+) -> String {
     let mut out = String::new();
     let cap = if detail == 0 { 24 } else { detail };
 
@@ -1570,65 +2443,99 @@ fn format_boundary_diff(fw: &BoundaryLog, ours: &BoundaryLog, detail: usize) -> 
     let _ = writeln!(out, "=== FIRST-DIVERGENCE SUMMARY ===");
 
     // 1. EE Syscalls (game user RAM callers only)
-    let sc_min = fw.syscalls.len().min(ours.syscalls.len());
-    let mut sc_div = None;
-    for i in 0..sc_min {
-        let a = &fw.syscalls[i];
-        let b = &ours.syscalls[i];
-        if a.v1 != b.v1 || a.from != b.from || a.ret_v0 != b.ret_v0 {
-            sc_div = Some(i);
-            break;
-        }
-    }
-    match sc_div {
-        Some(i) => {
+    if !syscalls_enabled {
+        let _ = writeln!(out, "  syscalls: skipped (--no-count-syscalls)");
+    } else {
+        let sc_min = fw.syscalls.len().min(ours.syscalls.len());
+        let mut sc_div = None;
+        for i in 0..sc_min {
             let a = &fw.syscalls[i];
             let b = &ours.syscalls[i];
-            let _ = writeln!(
-                out,
-                "  syscalls: first diff at #{i} (fw={} ours={}):\n    fw:   f={} from=0x{:08x} v1=0x{:x} ({}) a0=0x{:08x} a1=0x{:08x} ret={:?}\n    ours: f={} from=0x{:08x} v1=0x{:x} ({}) a0=0x{:08x} a1=0x{:08x} ret={:?}",
-                fw.syscalls.len(),
-                ours.syscalls.len(),
-                a.frame,
-                a.from,
-                a.v1,
-                a.v1,
-                a.a0,
-                a.a1,
-                a.ret_v0,
-                b.frame,
-                b.from,
-                b.v1,
-                b.v1,
-                b.a0,
-                b.a1,
-                b.ret_v0,
-            );
-        }
-        None if fw.syscalls.len() != ours.syscalls.len() => {
-            let _ = writeln!(
-                out,
-                "  syscalls: prefix matched {sc_min}, counts differ (fw={} ours={})",
-                fw.syscalls.len(),
-                ours.syscalls.len()
-            );
-            if let Some(next) = fw.syscalls.get(sc_min) {
-                let _ = writeln!(
-                    out,
-                    "    next fw:   f={} from=0x{:08x} v1=0x{:x} ({}) a0=0x{:08x} ret={:?}",
-                    next.frame, next.from, next.v1, next.v1, next.a0, next.ret_v0
-                );
-            }
-            if let Some(next) = ours.syscalls.get(sc_min) {
-                let _ = writeln!(
-                    out,
-                    "    next ours: f={} from=0x{:08x} v1=0x{:x} ({}) a0=0x{:08x} ret={:?}",
-                    next.frame, next.from, next.v1, next.v1, next.a0, next.ret_v0
-                );
+            if a.v1 != b.v1 || a.from != b.from || a.ret_v0 != b.ret_v0 {
+                sc_div = Some(i);
+                break;
             }
         }
-        None => {
-            let _ = writeln!(out, "  syscalls: matched ({} calls)", fw.syscalls.len());
+        match sc_div {
+            Some(i) => {
+                let a = &fw.syscalls[i];
+                let b = &ours.syscalls[i];
+                let _ = writeln!(
+                    out,
+                    "  syscalls: first diff at #{i} (fw={} ours={}):\n    fw:   f={} from=0x{:08x} v1=0x{:x} ({}) a0=0x{:08x} a1=0x{:08x} ret={:?}\n    ours: f={} from=0x{:08x} v1=0x{:x} ({}) a0=0x{:08x} a1=0x{:08x} ret={:?}",
+                    fw.total_syscalls,
+                    ours.total_syscalls,
+                    a.frame,
+                    a.from,
+                    a.v1,
+                    a.v1,
+                    a.a0,
+                    a.a1,
+                    a.ret_v0,
+                    b.frame,
+                    b.from,
+                    b.v1,
+                    b.v1,
+                    b.a0,
+                    b.a1,
+                    b.ret_v0,
+                );
+            }
+            None if fw.total_syscalls != ours.total_syscalls => {
+                let _ = writeln!(
+                    out,
+                    "  syscalls: prefix matched {sc_min}, counts differ (fw={} ours={})",
+                    fw.total_syscalls, ours.total_syscalls
+                );
+                if let Some(next) = fw.syscalls.get(sc_min) {
+                    let _ = writeln!(
+                        out,
+                        "    next fw:   f={} from=0x{:08x} v1=0x{:x} ({}) a0=0x{:08x} ret={:?}",
+                        next.frame, next.from, next.v1, next.v1, next.a0, next.ret_v0
+                    );
+                }
+                if let Some(next) = ours.syscalls.get(sc_min) {
+                    let _ = writeln!(
+                        out,
+                        "    next ours: f={} from=0x{:08x} v1=0x{:x} ({}) a0=0x{:08x} ret={:?}",
+                        next.frame, next.from, next.v1, next.v1, next.a0, next.ret_v0
+                    );
+                }
+            }
+            None => {
+                let _ = writeln!(out, "  syscalls: matched ({} calls)", fw.total_syscalls);
+            }
+        }
+        if fw.syscall_counts != ours.syscall_counts || (detail > 0 && !fw.syscall_counts.is_empty())
+        {
+            let mut entries: Vec<(i32, usize, usize)> = fw
+                .syscall_counts
+                .keys()
+                .chain(ours.syscall_counts.keys())
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|v1| {
+                    (
+                        v1,
+                        fw.syscall_counts.get(&v1).copied().unwrap_or(0),
+                        ours.syscall_counts.get(&v1).copied().unwrap_or(0),
+                    )
+                })
+                .collect();
+            entries.sort_by(|a, b| (b.1.max(b.2)).cmp(&(a.1.max(a.2))).then_with(|| a.0.cmp(&b.0)));
+            let top: Vec<String> = entries
+                .iter()
+                .take(8)
+                .map(|(v1, fwc, oc)| format!("0x{:x}:{fwc}/{oc}", *v1 as u32 & 0xFFFF))
+                .collect();
+            let _ = writeln!(
+                out,
+                "    syscall counts (fw/ours, total={}/{}): {}",
+                fw.total_syscalls,
+                ours.total_syscalls,
+                top.join(" ")
+            );
         }
     }
 
@@ -1906,6 +2813,7 @@ pub fn run_boundary_diff(request: BoundaryRequest<'_>) -> Result<String, String>
         request.frames,
         request.presses,
         request.trace_syscalls,
+        request.count_syscalls,
         &mut fw_log,
     );
     if let Some(path) = request.dump_fw_frame {
@@ -1940,13 +2848,19 @@ pub fn run_boundary_diff(request: BoundaryRequest<'_>) -> Result<String, String>
         request.frames,
         request.presses,
         request.trace_syscalls,
+        request.count_syscalls,
         &mut ours_log,
     );
     if let Some(path) = request.dump_ours_frame {
         write_jpeg_frame(&mut ours_machine, path)?;
     }
 
-    Ok(format_boundary_diff(&fw_log, &ours_log, request.detail))
+    Ok(format_boundary_diff(
+        &fw_log,
+        &ours_log,
+        request.detail,
+        request.trace_syscalls || request.count_syscalls,
+    ))
 }
 
 #[cfg(test)]
@@ -2045,6 +2959,20 @@ mod tests {
         r.li32(reg::T0, (3 << 3) | (1 << 2) | (1 << 1) | 1);
         r.mtc0(reg::T0, cop0::ENTRY_LO0);
         r.li32(reg::T0, ((0x0100_0000 >> 12) << 6) | (3 << 3) | (1 << 2) | (1 << 1) | 1);
+        r.mtc0(reg::T0, cop0::ENTRY_LO1);
+        r.sync();
+        r.tlbwi();
+
+        // Map 16 KB scratchpad (`7000_0000h..7000_3FFFh`, `EntryLo0.S = 1`) in TLB slot 1.
+        r.addiu(reg::T0, reg::ZERO, 1);
+        r.mtc0(reg::T0, cop0::INDEX);
+        r.li32(reg::T0, 0x0003 << 13);
+        r.mtc0(reg::T0, cop0::PAGE_MASK);
+        r.li32(reg::T0, 0x7000_0000);
+        r.mtc0(reg::T0, cop0::ENTRY_HI);
+        r.li32(reg::T0, 0x8000_0007);
+        r.mtc0(reg::T0, cop0::ENTRY_LO0);
+        r.addiu(reg::T0, reg::ZERO, 1);
         r.mtc0(reg::T0, cop0::ENTRY_LO1);
         r.sync();
         r.tlbwi();
@@ -2278,6 +3206,7 @@ mod tests {
             memcard_file: None,
             presses: &[],
             trace_syscalls: true,
+            count_syscalls: true,
             detail: 16,
             load_fw_state: None,
             save_fw_state: None,
@@ -2336,6 +3265,374 @@ mod tests {
                 10_000,
             )
             .is_err()
+        );
+    }
+
+    /// Builds a mock ROM whose syscall handler writes across a 4 KiB page
+    /// boundary (`0020_0FFEh..0020_1004h`), writes a scattered byte in another
+    /// page (`0050_0010h`), and triggers a real EE DMAC SPR-from transfer into
+    /// EE user RAM (`0030_0000h`, 4 quadwords = 64 bytes).
+    fn build_dma_and_cross_page_mock_rom() -> Vec<u8> {
+        const HANDLER_ROM_OFF: usize = 0x0400;
+
+        let mut h = Assembler::new(EE_COMMON_VECTOR);
+        h.mfc0(reg::K0, cop0::EPC);
+        h.addiu(reg::K0, reg::K0, 4);
+        h.mtc0(reg::K0, cop0::EPC);
+        // Adjacent bytes spanning page 256 -> page 257 (`0020_0FFE..0020_1004`).
+        h.li32(reg::T0, 0x0020_0FFE);
+        h.addiu(reg::T1, reg::ZERO, 0x11);
+        h.sb(reg::T1, reg::T0, 0);
+        h.addiu(reg::T1, reg::ZERO, 0x22);
+        h.sb(reg::T1, reg::T0, 1);
+        h.addiu(reg::T1, reg::ZERO, 0x33);
+        h.sb(reg::T1, reg::T0, 2);
+        h.addiu(reg::T1, reg::ZERO, 0x44);
+        h.sb(reg::T1, reg::T0, 3);
+        // Scattered write in a distant page (`0050_0010`).
+        h.li32(reg::T0, 0x0050_0010);
+        h.addiu(reg::T1, reg::ZERO, 0x77);
+        h.sb(reg::T1, reg::T0, 0);
+        // Seed scratchpad (`0x7000_0000`) and run EE DMAC SPR-from (channel 8,
+        // `0x1000_D000`) -> EE user RAM `0x0030_0000`, 2 quadwords (32 bytes).
+        h.li32(reg::T0, 0x7000_0000);
+        h.li32(reg::T1, 0xDEAD_BEEF);
+        h.sw(reg::T1, reg::T0, 0);
+        h.li32(reg::T0, 0xB000_E000);
+        h.addiu(reg::T1, reg::ZERO, 1); // D_CTRL.DMAE = 1
+        h.sw(reg::T1, reg::T0, 0);
+        h.li32(reg::T0, 0xB000_D000);
+        h.li32(reg::T1, 0x0030_0000);
+        h.sw(reg::T1, reg::T0, 0x10); // D8_MADR
+        h.addiu(reg::T1, reg::ZERO, 2);
+        h.sw(reg::T1, reg::T0, 0x20); // D8_QWC = 2
+        h.sw(reg::ZERO, reg::T0, 0x80); // D8_SADR = 0
+        h.li32(reg::T1, 0x0100); // D8_CHCR.STR = 1 (normal mode)
+        h.sw(reg::T1, reg::T0, 0x00);
+        // Poll D8_CHCR.STR until DMA finishes writing EE user RAM.
+        let wait_dma = h.here();
+        h.lw(reg::T2, reg::T0, 0x00);
+        h.andi(reg::T2, reg::T2, 0x0100);
+        h.bne(reg::T2, reg::ZERO, wait_dma);
+        h.nop();
+        h.li32(reg::V0, 0x0100_0000);
+        h.eret();
+        h.nop();
+        let handler_bytes = h.finish();
+        assert!(handler_bytes.len() <= 0x100);
+        let handler_words = handler_bytes.len().div_ceil(4) as u32;
+
+        let mut r = Assembler::new(0xBFC0_0000);
+        let lbl_iop = r.new_label();
+        r.mfc0(reg::K0, cop0::PRID);
+        r.nop();
+        r.sltiu(reg::K1, reg::K0, 0x59);
+        r.bne(reg::K1, reg::ZERO, lbl_iop);
+        r.nop();
+
+        r.li32(reg::T0, 0xBFC0_0000 + HANDLER_ROM_OFF as u32);
+        r.li32(reg::T1, EE_COMMON_VECTOR);
+        r.li32(reg::T2, handler_words);
+        let copy_loop = r.here();
+        r.lw(reg::T3, reg::T0, 0);
+        r.sw(reg::T3, reg::T1, 0);
+        r.addiu(reg::T0, reg::T0, 4);
+        r.addiu(reg::T1, reg::T1, 4);
+        r.addiu(reg::T2, reg::T2, -1);
+        r.bne(reg::T2, reg::ZERO, copy_loop);
+        r.nop();
+
+        r.mtc0(reg::ZERO, cop0::INDEX);
+        r.li32(reg::T0, 0x0FFF << 13);
+        r.mtc0(reg::T0, cop0::PAGE_MASK);
+        r.mtc0(reg::ZERO, cop0::ENTRY_HI);
+        r.li32(reg::T0, (3 << 3) | (1 << 2) | (1 << 1) | 1);
+        r.mtc0(reg::T0, cop0::ENTRY_LO0);
+        r.li32(reg::T0, ((0x0100_0000 >> 12) << 6) | (3 << 3) | (1 << 2) | (1 << 1) | 1);
+        r.mtc0(reg::T0, cop0::ENTRY_LO1);
+        r.sync();
+        r.tlbwi();
+
+        // Map 16 KB scratchpad (`7000_0000h..7000_3FFFh`, `EntryLo0.S = 1`) in TLB slot 1.
+        r.addiu(reg::T0, reg::ZERO, 1);
+        r.mtc0(reg::T0, cop0::INDEX);
+        r.li32(reg::T0, 0x0003 << 13);
+        r.mtc0(reg::T0, cop0::PAGE_MASK);
+        r.li32(reg::T0, 0x7000_0000);
+        r.mtc0(reg::T0, cop0::ENTRY_HI);
+        r.li32(reg::T0, 0x8000_0007);
+        r.mtc0(reg::T0, cop0::ENTRY_LO0);
+        r.addiu(reg::T0, reg::ZERO, 1);
+        r.mtc0(reg::T0, cop0::ENTRY_LO1);
+        r.sync();
+        r.tlbwi();
+
+        r.li32(reg::T0, 0x7002_0000);
+        r.mtc0(reg::T0, cop0::STATUS);
+        r.sync();
+
+        r.li32(reg::T0, 0xB000_F220);
+        r.li32(reg::T1, 0x0001_0000);
+        r.sw(reg::T1, reg::T0, 0);
+        r.li32(reg::T2, 0xB000_F230);
+        r.li32(reg::T3, SIF_SMFLG_IOP_READY);
+        let wait_iop = r.here();
+        r.lw(reg::T4, reg::T2, 0);
+        r.and(reg::T4, reg::T4, reg::T3);
+        r.beq(reg::T4, reg::ZERO, wait_iop);
+        r.nop();
+        r.li32(reg::T1, SIF_MSFLG_EE_READY);
+        r.sw(reg::T1, reg::T0, 0);
+        let ee_idle = r.here();
+        r.beq(reg::ZERO, reg::ZERO, ee_idle);
+        r.nop();
+
+        r.bind(lbl_iop);
+        r.li32(reg::T0, 0xBD00_0030);
+        r.li32(reg::T1, 0x0007_0000);
+        r.sw(reg::T1, reg::T0, 0);
+        let iop_idle = r.here();
+        r.beq(reg::ZERO, reg::ZERO, iop_idle);
+        r.nop();
+
+        r.pad_to_offset(HANDLER_ROM_OFF);
+        let mut reset_bytes = r.finish();
+        reset_bytes.extend_from_slice(&handler_bytes);
+        reset_bytes.resize(0x1000, 0);
+        ps2_bios::romdir::build_romdir_image(reset_bytes, Vec::new())
+    }
+
+    #[test]
+    fn dirty_page_compare_matches_full_31mb_scan_including_cross_page_and_dma_writes() {
+        let entry = 0x0010_0000u32;
+        let mut u = Assembler::new(entry);
+        u.addiu(reg::V1, reg::ZERO, 0x7F);
+        u.syscall();
+        let spin = u.here();
+        u.beq(reg::ZERO, reg::ZERO, spin);
+        u.nop();
+        let elf_bytes = build_minimal_elf(entry, &u.finish());
+
+        let mock_rom = build_dma_and_cross_page_mock_rom();
+        let mut watched_full = Ps2Watched::boot_with_elf(
+            Settings::default(),
+            mock_rom,
+            &elf_bytes,
+            None,
+            0x01FF_FF00,
+            1_000_000,
+        )
+        .expect("boots DMA mock ROM");
+        let mut watched_fast = watched_full.clone();
+
+        let opts = CompareOptions {
+            frames: 1,
+            digits: 8,
+            budget: 1,
+            follow: 1,
+            followed: 1,
+            ..CompareOptions::default()
+        };
+        let full_report = forge_firmware::compare(&mut watched_full, &|_| 0, &opts);
+        let fast_report = compare_ps2(&mut watched_fast, &|_| 0, &opts, None);
+
+        assert_eq!(
+            fast_report.text(),
+            full_report.text(),
+            "dirty-page compare output must be 100% identical to full 31 MB scan"
+        );
+        let first = fast_report
+            .entries
+            .get(&0x8000_007F)
+            .and_then(|e| e.first.as_deref())
+            .unwrap_or_default();
+        assert!(first.contains("00200FFE 11/00"), "missing cross-page start: {first}");
+        assert!(first.contains("00201000 33/00"), "missing cross-page next page: {first}");
+        assert!(first.contains("00300000 EF/00"), "missing DMAC destination write: {first}");
+        assert!(first.contains("00500010 77/00"), "missing distant page write: {first}");
+    }
+
+    #[test]
+    fn compare_load_fw_state_matches_cold_boot_report() {
+        let entry = 0x0010_0000u32;
+        let mut u = Assembler::new(entry);
+        u.addiu(reg::V1, reg::ZERO, 0x7F);
+        u.syscall();
+        let spin = u.here();
+        u.beq(reg::ZERO, reg::ZERO, spin);
+        u.nop();
+        let elf_bytes = build_minimal_elf(entry, &u.finish());
+
+        let mock_rom = build_bootable_mock_rom();
+        let tmp = std::env::temp_dir();
+        let rom_path = tmp.join(format!("ps2emu_cmp_rom_{}.bin", std::process::id()));
+        let state_path = tmp.join(format!("ps2emu_cmp_fw_{}.state", std::process::id()));
+        std::fs::write(&rom_path, &mock_rom).expect("write mock ROM");
+        let rom_str = rom_path.to_str().expect("utf8");
+        let state_str = state_path.to_str().expect("utf8");
+
+        let cold_report = run_compare(CompareRequest {
+            elf_bytes: &elf_bytes,
+            disc_path: None,
+            settings: Settings::default(),
+            initial_sp: 0x01FF_FF00,
+            firmware_path: rom_str,
+            load_fw_state: None,
+            save_fw_state: Some(state_str),
+            frames: 1,
+            detail: 0,
+            only: None,
+            max_calls_per_entry: Some(DEFAULT_MAX_CALLS_PER_ENTRY),
+        })
+        .expect("cold compare succeeds and saves fw state");
+        assert!(state_path.is_file(), "pre-launch fw state must be saved");
+
+        let warm_report = run_compare(CompareRequest {
+            elf_bytes: &elf_bytes,
+            disc_path: None,
+            settings: Settings::default(),
+            initial_sp: 0x01FF_FF00,
+            firmware_path: rom_str,
+            load_fw_state: Some(state_str),
+            save_fw_state: None,
+            frames: 1,
+            detail: 0,
+            only: None,
+            max_calls_per_entry: Some(DEFAULT_MAX_CALLS_PER_ENTRY),
+        })
+        .expect("load-fw-state compare succeeds");
+
+        let _ = std::fs::remove_file(&rom_path);
+        let _ = std::fs::remove_file(&state_path);
+        assert_eq!(warm_report, cold_report, "--load-fw-state report must match cold boot");
+    }
+
+    #[test]
+    fn compare_max_calls_per_entry_caps_polling_loops_without_halting_execution() {
+        let entry = 0x0010_0000u32;
+        let mut u = Assembler::new(entry);
+        // Loop 20 times invoking SYSCALL 7Fh, then store loop counter at 0020_0100h.
+        u.addiu(reg::S0, reg::ZERO, 0);
+        u.addiu(reg::S1, reg::ZERO, 20);
+        let loop_lbl = u.here();
+        u.addiu(reg::V1, reg::ZERO, 0x7F);
+        u.syscall();
+        u.addiu(reg::S0, reg::S0, 1);
+        u.bne(reg::S0, reg::S1, loop_lbl);
+        u.nop();
+        u.li32(reg::T0, 0x0020_0100);
+        u.sw(reg::S0, reg::T0, 0);
+        let spin = u.here();
+        u.beq(reg::ZERO, reg::ZERO, spin);
+        u.nop();
+        let elf_bytes = build_minimal_elf(entry, &u.finish());
+
+        let mock_rom = build_bootable_mock_rom();
+        let mut watched_capped = Ps2Watched::boot_with_elf(
+            Settings::default(),
+            mock_rom,
+            &elf_bytes,
+            None,
+            0x01FF_FF00,
+            1_000_000,
+        )
+        .expect("boots mock ROM");
+        let mut watched_uncapped = watched_capped.clone();
+
+        let opts = CompareOptions {
+            frames: 1,
+            digits: 8,
+            budget: 1,
+            follow: 0,
+            followed: 0,
+            ..CompareOptions::default()
+        };
+        let capped = compare_ps2(&mut watched_capped, &|_| 0, &opts, Some(5));
+        let uncapped = compare_ps2(&mut watched_uncapped, &|_| 0, &opts, None);
+
+        assert_eq!(capped.entries.get(&0x8000_007F).expect("entry").calls, 5);
+        assert_eq!(uncapped.entries.get(&0x8000_007F).expect("entry").calls, 20);
+        let done_count = u32::from_le_bytes(
+            watched_capped.machine.bus.ram[0x0020_0100..0x0020_0104].try_into().unwrap(),
+        );
+        assert_eq!(done_count, 20, "all 20 iterations must still execute when capped");
+    }
+
+    #[test]
+    fn boundary_diff_counts_syscalls_by_default_and_respects_no_count_syscalls() {
+        let entry = 0x0010_0000u32;
+        let mut u = Assembler::new(entry);
+        u.addiu(reg::V1, reg::ZERO, 0x7F);
+        u.syscall();
+        let spin = u.here();
+        u.beq(reg::ZERO, reg::ZERO, spin);
+        u.nop();
+        let elf_bytes = build_minimal_elf(entry, &u.finish());
+
+        let mock_rom = build_bootable_mock_rom();
+        let rom_path =
+            std::env::temp_dir().join(format!("ps2emu_bdiff_cnt_test_{}.bin", std::process::id()));
+        std::fs::write(&rom_path, &mock_rom).expect("write mock ROM");
+        let rom_path_str = rom_path.to_str().expect("utf8");
+
+        let default_report = run_boundary_diff(BoundaryRequest {
+            elf_bytes: &elf_bytes,
+            disc_path: None,
+            settings: Settings::default(),
+            initial_sp: 0x01FF_FF00,
+            firmware_path: rom_path_str,
+            frames: 1,
+            boot_frames: 2,
+            direct_boot: false,
+            cpu_mode: CpuMode::Interpreter,
+            use_vulkan: false,
+            render_config: GsRenderConfig::default(),
+            memcard: false,
+            memcard_file: None,
+            presses: &[],
+            trace_syscalls: false,
+            count_syscalls: true,
+            detail: 16,
+            load_fw_state: None,
+            save_fw_state: None,
+            dump_fw_frame: None,
+            dump_ours_frame: None,
+        })
+        .expect("default count_syscalls report");
+        assert!(
+            default_report.contains("syscalls: matched (1 calls)")
+                && default_report.contains("0x7f:1/1"),
+            "expected counted syscalls in default mode:\n{default_report}"
+        );
+
+        let skipped_report = run_boundary_diff(BoundaryRequest {
+            elf_bytes: &elf_bytes,
+            disc_path: None,
+            settings: Settings::default(),
+            initial_sp: 0x01FF_FF00,
+            firmware_path: rom_path_str,
+            frames: 1,
+            boot_frames: 2,
+            direct_boot: false,
+            cpu_mode: CpuMode::Interpreter,
+            use_vulkan: false,
+            render_config: GsRenderConfig::default(),
+            memcard: false,
+            memcard_file: None,
+            presses: &[],
+            trace_syscalls: false,
+            count_syscalls: false,
+            detail: 16,
+            load_fw_state: None,
+            save_fw_state: None,
+            dump_fw_frame: None,
+            dump_ours_frame: None,
+        })
+        .expect("skipped syscall report");
+        let _ = std::fs::remove_file(&rom_path);
+        assert!(
+            skipped_report.contains("syscalls: skipped (--no-count-syscalls)"),
+            "expected skipped note:\n{skipped_report}"
         );
     }
 }
