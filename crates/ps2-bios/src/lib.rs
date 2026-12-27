@@ -831,4 +831,53 @@ mod tests {
             "SifSetDma missing slot + 0x1000 SMCOM staging bound"
         );
     }
+
+    #[test]
+    fn loadfile_fileio_wildcard_version_loadcore_sysmem_free_and_iopheap_fno_4_emitted() {
+        let mut ram = vec![0u8; iop_state::IOP_RAM_SIZE as usize];
+        let rd32 =
+            |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let find_magic = |buf: &[u8], base: u32, magic: u32| -> Vec<u32> {
+            (0..buf.len().saturating_sub(20))
+                .step_by(4)
+                .filter(|&off| rd32(buf, off) == magic)
+                .map(|off| base + off as u32)
+                .collect()
+        };
+
+        let sysmem = irx::relocate_irx_elf(&iop_kernel::build_sysmem_irx(), 0x0001_0000)
+            .expect("SYSMEM relocates");
+        let loadcore = irx::relocate_irx_elf(&iop_kernel::build_loadcore_irx(), 0x0001_8000)
+            .expect("LOADCORE relocates");
+        let loadfile = irx::relocate_irx_elf(&iop_kernel::build_loadfile_irx(), 0x0002_0000)
+            .expect("LOADFILE relocates");
+        let fileio = irx::relocate_irx_elf(&iop_kernel::build_fileio_irx(), 0x0002_8000)
+            .expect("FILEIO relocates");
+
+        ram[0x0001_0000..0x0001_0000 + sysmem.image.len()].copy_from_slice(&sysmem.image);
+        ram[0x0001_8000..0x0001_8000 + loadcore.image.len()].copy_from_slice(&loadcore.image);
+
+        let mut linker = irx::LoadCoreLinker::default();
+        let sm_exp = find_magic(&sysmem.image, sysmem.load_base, irx::EXPORT_MAGIC)[0];
+        assert!(linker.register_export(&mut ram, sm_exp));
+
+        // LOADCORE must import both SYSMEM 04h (AllocSysMemory) and 05h (FreeSysMemory)
+        // so it can reclaim boot-only UDNL IOPRP high-RAM overlays after IOPBTCONF.
+        let lc_imps = find_magic(&loadcore.image, loadcore.load_base, irx::IMPORT_MAGIC);
+        let patched: usize = lc_imps.into_iter().map(|imp| linker.link_import(&mut ram, imp)).sum();
+        assert_eq!(patched, 2, "LOADCORE must link SYSMEM 04h + 05h stubs");
+
+        // LOADFILE and FILEIO must both emit the `"...."` (`0x2E2E_2E2E`) cold-boot
+        // wildcard version constant (`lui $t1, 0x2E2E; ori $t1, $t1, 0x2E2E`).
+        let lui_dots = 0x3C09_2E2Eu32;
+        let ori_dots = 0x3529_2E2Eu32;
+        for (name, img) in [("LOADFILE", &loadfile.image), ("FILEIO", &fileio.image)] {
+            let words: Vec<u32> =
+                img.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            assert!(
+                words.windows(2).any(|w| w == [lui_dots, ori_dots]),
+                "{name} must emit 0x2E2E_2E2E (\"....\") cold-boot wildcard version"
+            );
+        }
+    }
 }

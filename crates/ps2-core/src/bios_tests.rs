@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use forge_disc::Disc;
-use ps2_bios::iop_state::{IOP_DMA_DPCR, IOP_DMA_DPCR2, STATE_IOMAN_DRVS};
+use ps2_bios::iop_state::{IOP_DMA_DPCR, IOP_DMA_DPCR2, STATE_IOMAN_DRVS, STATE_UDNL_IMG_COUNT};
 use ps2_bios::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_DMACMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_SECRMAN,
     EXPORT_NAME_SIFCMD, EXPORT_NAME_STDIO, EXPORT_NAME_SYSCLIB, EXPORT_NAME_THBASE,
@@ -14,9 +14,10 @@ use ps2_bios::irx::{
 };
 use ps2_bios::mips::{Assembler, reg};
 use ps2_bios::sif_rpc::{
-    SID_CDVDFSV_INIT, SID_CDVDFSV_NCMD, SID_CDVDFSV_SCMD, SID_CDVDFSV_SEARCH, SID_LOADFILE,
-    SID_SDRDRV, SIF_CMD_RESET, SIF_CMD_RPC_CALL, SIF_CMD_RPC_END, SifCmdHeader, SifDmaTransfer,
-    SifRpcBindPkt, SifRpcCallPkt, SifRpcRendPkt, encode_init_pkt,
+    SID_CDVDFSV_INIT, SID_CDVDFSV_NCMD, SID_CDVDFSV_SCMD, SID_CDVDFSV_SEARCH, SID_FILEIO_80000001,
+    SID_FILEIO_80000003, SID_LOADFILE, SID_SDRDRV, SIF_CMD_RESET, SIF_CMD_RPC_CALL,
+    SIF_CMD_RPC_END, SifCmdHeader, SifDmaTransfer, SifRpcBindPkt, SifRpcCallPkt, SifRpcRendPkt,
+    encode_init_pkt,
 };
 use ps2_types::bus::Device;
 
@@ -2332,4 +2333,365 @@ fn ps2_bios_carryover_ioman_dmacman_cdvdman_secrman_and_thbase2a_end_to_end() {
         }
     }
     assert_eq!(drv_names, vec!["rom0", "cdrom"]);
+}
+
+#[test]
+fn ps2_bios_loadfile_wildcard_version_buffered_irx_iopheap_fno_1_to_4_and_udnl_reclaim_end_to_end()
+{
+    // 1. Build a relocatable `BUFMOD.IRX` that verifies `argc` and `argv[0]`
+    //    when started via `LOADFILE fno=0x06` (`SifLoadModuleBuffer`) after
+    //    being loaded into IOP RAM via `IOPHEAP fno=0x03` (`LoadIopHeap`).
+    let mut mb = IrxBuilder::new();
+    let lbl_start = mb.asm.new_label();
+    mb.asm.bind(lbl_start);
+    let mod_out = 0x001F_4000u32;
+    mb.asm.li32(reg::T0, mod_out);
+    mb.asm.li32(reg::T1, 0x5032_314F);
+    mb.asm.sw(reg::T1, reg::T0, 0);
+    mb.asm.sw(reg::A0, reg::T0, 4); // argc
+    let no_arg = mb.asm.new_label();
+    mb.asm.blez(reg::A0, no_arg);
+    mb.asm.nop();
+    mb.asm.lw(reg::T2, reg::A1, 0); // argv[0]
+    mb.asm.nop();
+    mb.asm.lbu(reg::T3, reg::T2, 0);
+    mb.asm.lbu(reg::T4, reg::T2, 1);
+    mb.asm.lbu(reg::T5, reg::T2, 2);
+    mb.asm.lbu(reg::T6, reg::T2, 3);
+    mb.asm.nop();
+    mb.asm.sll(reg::T4, reg::T4, 8);
+    mb.asm.sll(reg::T5, reg::T5, 16);
+    mb.asm.sll(reg::T6, reg::T6, 24);
+    mb.asm.or(reg::T3, reg::T3, reg::T4);
+    mb.asm.or(reg::T3, reg::T3, reg::T5);
+    mb.asm.or(reg::T3, reg::T3, reg::T6);
+    mb.asm.sw(reg::T3, reg::T0, 8);
+    mb.asm.bind(no_arg);
+    mb.asm.mov(reg::V0, reg::ZERO); // MODULE_RESIDENT_END
+    mb.asm.jr(reg::RA);
+    mb.asm.nop();
+    let bufmod_irx = mb.finish_elf(lbl_start);
+
+    // 2. Build a 320 KB boot-only `IOPRP24D.IMG` containing `RESET`, `ROMDIR`,
+    //    `LOADFILE`, `FILEIO`, `EESYNC`, and `PADDATA` (no on-demand `rom0:`
+    //    modules). This tests:
+    //    - non-decimal `'D'` + `LOADFILE` presence -> `"...."` wildcard version
+    //    - `LOADCORE` reclaiming the 320 KB high-RAM `UDNL` overlay after boot
+    //      so a subsequent 1.6 MB `IOPHEAP fno=1` allocation succeeds.
+    let eesync_irx = ps2_bios::iop_kernel::build_eesync_irx();
+    let dummy_lf = [0u8; 16];
+    let dummy_fio = [0u8; 16];
+    let pad_blob = vec![0x5Au8; 320 * 1024];
+    let align16 = |n: usize| (n + 15) & !15;
+    let romdir_entries: [(&str, u32); 7] = [
+        ("RESET", 0),
+        ("ROMDIR", 7 * 16),
+        ("LOADFILE", dummy_lf.len() as u32),
+        ("FILEIO", dummy_fio.len() as u32),
+        ("EESYNC", eesync_irx.len() as u32),
+        ("PADDATA", pad_blob.len() as u32),
+        ("", 0),
+    ];
+    let mut ioprp = Vec::new();
+    for (name, size) in romdir_entries {
+        let mut rec = [0u8; 16];
+        rec[..name.len()].copy_from_slice(name.as_bytes());
+        rec[12..16].copy_from_slice(&size.to_le_bytes());
+        ioprp.extend_from_slice(&rec);
+    }
+    ioprp.extend_from_slice(&dummy_lf);
+    ioprp.extend_from_slice(&dummy_fio);
+    ioprp.extend_from_slice(&eesync_irx);
+    ioprp.resize(align16(ioprp.len()), 0);
+    ioprp.extend_from_slice(&pad_blob);
+    ioprp.resize(align16(ioprp.len()), 0);
+
+    let (iso, _) =
+        build_synthetic_iso(&[("BUFMOD.IRX;1", &bufmod_irx), ("IOPRP24D.IMG;1", &ioprp)]);
+    let disc = Disc::from_iso_bytes(iso).expect("synthetic ISO");
+
+    let mut m = Machine::new(PowerOn::default(), false);
+    m.attach_disc(disc);
+
+    let entry = 0x0010_0000u32;
+    let ee_rx_rend = 0x0021_0000u32;
+    let ee_rx_reply = 0x0022_0000u32;
+    let out_base = 0x0023_0000u32;
+    let pkt_init = 0x0020_0000u32;
+    let pkt_reset = 0x0020_0080u32;
+    let pkt_bind = 0x0020_0100u32;
+    let pkt_call = 0x0020_0180u32;
+    let payload_buf = 0x0020_1000u32;
+    let sdd_init = 0x0020_4000u32;
+    let sdd_reset = 0x0020_4020u32;
+    let sdd_bind = 0x0020_4040u32;
+    let sdd_call = 0x0020_4080u32;
+
+    let emit_bind = |p: &mut Assembler, sid: u32| {
+        p.li32(reg::T0, pkt_bind);
+        p.li32(reg::T1, sid);
+        p.sw(reg::T1, reg::T0, 32);
+        emit_ee_sif_tx(p, sdd_bind, 1, true);
+        p.li32(reg::T0, ee_rx_rend);
+        p.lw(reg::T1, reg::T0, 36); // server
+        p.lw(reg::T2, reg::T0, 40); // buff
+        p.li32(reg::T3, pkt_call);
+        p.sw(reg::T1, reg::T3, 52);
+        p.li32(reg::T4, sdd_call);
+        p.sw(reg::T2, reg::T4, 4);
+    };
+    let emit_call = |p: &mut Assembler, fno: u32, send_size: u32, recv_size: u32| {
+        p.li32(reg::T0, pkt_call);
+        p.li32(reg::T1, fno);
+        p.sw(reg::T1, reg::T0, 32);
+        p.li32(reg::T1, send_size);
+        p.sw(reg::T1, reg::T0, 36);
+        p.li32(reg::T1, recv_size);
+        p.sw(reg::T1, reg::T0, 44);
+        if send_size == 0 {
+            emit_ee_sif_tx(p, sdd_call + 16, 1, true);
+        } else {
+            p.li32(reg::T2, sdd_call);
+            p.li32(reg::T1, send_size);
+            p.sw(reg::T1, reg::T2, 8);
+            emit_ee_sif_tx(p, sdd_call, 2, true);
+        }
+    };
+
+    let mut p = Assembler::new(entry);
+    emit_ee_sif_tx(&mut p, sdd_init, 1, false);
+
+    // A. Cold-boot LOADFILE fno=0xFF (send=0, recv=4) -> "...."
+    emit_bind(&mut p, SID_LOADFILE);
+    emit_call(&mut p, 0xFF, 0, 4);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 0); // out[0] = cold LOADFILE version
+
+    // B. Cold-boot FILEIO fno=0xFF -> "...."
+    emit_bind(&mut p, SID_FILEIO_80000001);
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 0);
+    emit_call(&mut p, 0xFF, 16, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 4); // out[1] = cold FILEIO version
+
+    // C. IOPHEAP fno=4 (mode=1 last-fit, size=0x1999, addr=0) -> valid high IOP addr
+    emit_bind(&mut p, SID_FILEIO_80000003);
+    p.li32(reg::T0, payload_buf);
+    p.li32(reg::T1, 0x1999);
+    p.sw(reg::T1, reg::T0, 0); // size
+    p.addiu(reg::T1, reg::ZERO, 1);
+    p.sw(reg::T1, reg::T0, 4); // mode = 1 (last-fit)
+    p.sw(reg::ZERO, reg::T0, 8); // addr = 0
+    emit_call(&mut p, 4, 16, 4);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::S3, reg::T0, 0); // S3 = high IOP buf addr
+    p.li32(reg::T2, out_base);
+    p.sw(reg::S3, reg::T2, 8); // out[2] = AllocSysMemory(mode=1, 0x1999, 0)
+
+    // D. IOPHEAP fno=3 (LoadIopHeap) loads `cdrom0:\BUFMOD.IRX;1` into S3
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::S3, reg::T0, 0); // iop_addr
+    for (i, chunk) in b"cdrom0:\\BUFMOD.IRX;1\0\0\0\0".chunks(4).enumerate() {
+        let w = u32::from_le_bytes(chunk.try_into().unwrap());
+        p.li32(reg::T1, w);
+        p.sw(reg::T1, reg::T0, (4 + i * 4) as i16);
+    }
+    emit_call(&mut p, 3, 32, 4);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 12); // out[3] = LoadIopHeap status (0)
+
+    // E. LOADFILE fno=6 (SifLoadModuleBuffer) starts BUFMOD.IRX from S3 with arg "ARG1"
+    emit_bind(&mut p, SID_LOADFILE);
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::S3, reg::T0, 0); // iop_buf_ptr
+    p.addiu(reg::T1, reg::ZERO, 5);
+    p.sw(reg::T1, reg::T0, 4); // arglen = 5 ("ARG1\0")
+    p.li32(reg::T1, u32::from_le_bytes(*b"ARG1"));
+    p.sw(reg::T1, reg::T0, 0x104);
+    p.sw(reg::ZERO, reg::T0, 0x108);
+    emit_call(&mut p, 6, 512, 8);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0); // mod_id
+    p.lw(reg::T3, reg::T0, 4); // start_ret
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 16); // out[4] = mod_id
+    p.sw(reg::T3, reg::T2, 20); // out[5] = start_ret
+
+    // F. IOPHEAP fno=2 frees S3 cleanly
+    emit_bind(&mut p, SID_FILEIO_80000003);
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::S3, reg::T0, 0);
+    emit_call(&mut p, 2, 16, 4);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 24); // out[6] = FreeIopHeap status (0)
+
+    // G. SIF_CMD_RESET with boot-only 320 KB `IOPRP24D.IMG`
+    p.li32(reg::T0, 0xB000_F230); // SMFLG
+    p.li32(reg::T1, 0x0007_0000);
+    p.sw(reg::T1, reg::T0, 0); // W1C
+    emit_ee_sif_tx(&mut p, sdd_reset, 1, false);
+    let wait_smflg = p.here();
+    p.li32(reg::T0, 0xB000_F230);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, 0x0007_0000);
+    p.and(reg::T1, reg::T1, reg::T2);
+    p.bne(reg::T1, reg::T2, wait_smflg);
+    p.nop();
+
+    // Re-init SIFCMD after reboot, query LOADFILE fno=0xFF ("...."), and
+    // allocate 0x0019_0000 (1600 KB) via IOPHEAP fno=1 (only fits if 320 KB
+    // IOPRP24D.IMG high-RAM reservation was reclaimed by LOADCORE).
+    emit_ee_sif_tx(&mut p, sdd_init, 1, false);
+    p.addiu(reg::T3, reg::ZERO, 2000);
+    let sp_init = p.here();
+    p.addiu(reg::T3, reg::T3, -1);
+    p.bne(reg::T3, reg::ZERO, sp_init);
+    p.nop();
+    emit_bind(&mut p, SID_LOADFILE);
+    emit_call(&mut p, 0xFF, 0, 4);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 28); // out[7] = post-IOPRP24D LOADFILE version ("....")
+
+    emit_bind(&mut p, SID_FILEIO_80000003);
+    p.li32(reg::T0, payload_buf);
+    p.li32(reg::T1, 0x0019_0000);
+    p.sw(reg::T1, reg::T0, 0);
+    emit_call(&mut p, 1, 16, 4);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 32); // out[8] = 1600 KB AllocIopHeap address (non-zero!)
+
+    p.jr(reg::RA);
+    p.nop();
+
+    let elf = wrap_ee_elf(entry, &p.finish());
+    let (_, exit_pc) =
+        m.load_elf_with_bios(&elf, PowerOn::default(), DEFAULT_SIDELOAD_SP).expect("bios boot");
+
+    let iop_recv = m.read32(0x1000_F210, m.now).0;
+    let wr = |ram: &mut [u8], addr: u32, bytes: &[u8]| {
+        ram[addr as usize..addr as usize + bytes.len()].copy_from_slice(bytes);
+    };
+    wr(&mut m.bus.ram, pkt_init, &encode_init_pkt(0, ee_rx_rend));
+    let mut reset_pkt = [0u8; 96];
+    reset_pkt[0..16].copy_from_slice(
+        &SifCmdHeader { psize: 96, dsize: 0, dest: 0, cid: SIF_CMD_RESET, opt: 0 }.to_bytes(),
+    );
+    let reset_cmd = b"rom0:UDNL cdrom0:\\IOPRP24D.IMG;1\0";
+    reset_pkt[16..20].copy_from_slice(&(reset_cmd.len() as u32).to_le_bytes());
+    reset_pkt[24..24 + reset_cmd.len()].copy_from_slice(reset_cmd);
+    wr(&mut m.bus.ram, pkt_reset, &reset_pkt);
+    wr(
+        &mut m.bus.ram,
+        pkt_bind,
+        &SifRpcBindPkt { rec_id: 1, pkt_addr: pkt_bind, rpc_id: 1, client: 0x0018_0000, sid: 0 }
+            .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        pkt_call,
+        &SifRpcCallPkt {
+            rec_id: 2,
+            pkt_addr: pkt_call,
+            rpc_id: 2,
+            client: 0x0018_0000,
+            rpc_number: 0,
+            send_size: 16,
+            receive: ee_rx_reply,
+            recv_size: 16,
+            rmode: 0,
+            server: 0,
+        }
+        .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_init,
+        &SifDmaTransfer { src: pkt_init, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_reset,
+        &SifDmaTransfer { src: pkt_reset, dest: iop_recv, size: 96, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_bind,
+        &SifDmaTransfer { src: pkt_bind, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call,
+        &SifDmaTransfer { src: payload_buf, dest: 0, size: 16, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call + 16,
+        &SifDmaTransfer { src: pkt_call, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+    );
+
+    let run = m.run_until_pc(exit_pc, 90, Some(450_000_000));
+    assert_eq!(run.stop, StopReason::ReachedPc, "Wave P2-1 test stalled at 0x{:08X}", run.pc);
+
+    let rd32 = |buf: &[u8], addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes([buf[a], buf[a + 1], buf[a + 2], buf[a + 3]])
+    };
+    let dots = u32::from_le_bytes(*b"....");
+    assert_eq!(
+        rd32(&m.bus.ram, out_base),
+        dots,
+        "cold-boot LOADFILE fno=0xFF must return \"....\""
+    );
+    assert_eq!(
+        rd32(&m.bus.ram, out_base + 4),
+        dots,
+        "cold-boot FILEIO fno=0xFF must return \"....\""
+    );
+    let high_addr = rd32(&m.bus.ram, out_base + 8);
+    assert!(
+        (0x001E_0000..0x001F_0000).contains(&high_addr),
+        "IOPHEAP fno=4 mode=1 last-fit must return high IOP RAM addr, got 0x{high_addr:08X}"
+    );
+    assert_eq!(rd32(&m.bus.ram, out_base + 12), 0, "IOPHEAP fno=3 LoadIopHeap must succeed");
+    assert!(
+        (rd32(&m.bus.ram, out_base + 16) as i32) > 0,
+        "LOADFILE fno=6 SifLoadModuleBuffer must return positive mod_id"
+    );
+    assert_eq!(rd32(&m.bus.ram, out_base + 20), 0, "BUFMOD.IRX _start must return 0");
+    assert_eq!(rd32(&m.iop.ram, mod_out), 0x5032_314F, "BUFMOD.IRX _start must run on IOP");
+    assert_eq!(rd32(&m.iop.ram, mod_out + 4), 1, "BUFMOD.IRX must receive argc == 1");
+    assert_eq!(
+        rd32(&m.iop.ram, mod_out + 8),
+        u32::from_le_bytes(*b"ARG1"),
+        "BUFMOD.IRX must receive argv[0] == \"ARG1\""
+    );
+    assert_eq!(rd32(&m.bus.ram, out_base + 24), 0, "IOPHEAP fno=2 FreeIopHeap must succeed");
+    assert_eq!(
+        rd32(&m.bus.ram, out_base + 28),
+        dots,
+        "post-IOPRP24D LOADFILE fno=0xFF must return \"....\""
+    );
+    assert_eq!(
+        m.iop.read_ram32(STATE_UDNL_IMG_COUNT as u32),
+        0,
+        "boot-only IOPRP24D overlay must be cleared after LOADCORE boot"
+    );
+    let big_alloc = rd32(&m.bus.ram, out_base + 32);
+    assert_ne!(
+        big_alloc, 0,
+        "1.6 MB IOPHEAP fno=1 allocation must succeed after 320 KB UDNL overlay is reclaimed"
+    );
 }
