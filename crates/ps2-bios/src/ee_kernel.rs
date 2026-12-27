@@ -139,6 +139,8 @@ const EE_T3_COUNT: u32 = 0xB000_1800;
 const EE_T3_MODE: u32 = 0xB000_1810;
 const EE_D_CTRL: u32 = 0xB000_E000;
 const EE_D_STAT: u32 = 0xB000_E010;
+const EE_D_ENABLER: u32 = 0xB000_F520;
+const EE_D_ENABLEW: u32 = 0xB000_F590;
 const EE_D5_CHCR: u32 = 0xB000_C000;
 const EE_D5_QWC: u32 = 0xB000_C020;
 const EE_D6_CHCR: u32 = 0xB000_C400;
@@ -150,9 +152,28 @@ const EE_SIF_MSCOM: u32 = 0xB000_F200;
 const EE_SIF_SMCOM: u32 = 0xB000_F210;
 const EE_SIF_MSFLG: u32 = 0xB000_F220;
 const EE_SIF_SMFLG: u32 = 0xB000_F230;
+const EE_GS_SMODE1: u32 = 0xB200_0010;
 const EE_GS_SMODE2: u32 = 0xB200_0020;
+const EE_GS_SRFSH: u32 = 0xB200_0030;
+const EE_GS_SYNCH1: u32 = 0xB200_0040;
+const EE_GS_SYNCH2: u32 = 0xB200_0050;
+const EE_GS_SYNCV: u32 = 0xB200_0060;
 const EE_GS_CSR: u32 = 0xB200_1000;
 const EE_GS_IMR: u32 = 0xB200_1010;
+
+/// NTSC GS PCRTC timing register values written by `SetGsCrt` (`02h`,
+/// `display_mode = 2`), observed at the GS privileged I/O boundary on
+/// Devil May Cry, Prince of Persia, and Crazy Taxi. Individual bit layouts
+/// of `SMODE1`, `SRFSH`, `SYNCH1`, `SYNCH2`, and `SYNCV` remain not known
+/// (`docs/hw/gs.md`).
+const GS_NTSC_SMODE1_RESET: u64 = 0x0000_0007_4083_4504;
+const GS_NTSC_SMODE1_RUN: u64 = 0x0000_0007_4081_4504;
+const GS_NTSC_SYNCH1: u64 = 0x0007_F5B6_1F06_F040;
+const GS_NTSC_SYNCH2: u64 = 0x0000_0000_0033_A4D8;
+const GS_NTSC_SYNCV: u64 = 0x00C7_8006_01A0_1801;
+const GS_NTSC_SRFSH: u64 = 0x0000_0000_0000_0008;
+/// Boot default `GS_IMR` value (all GS interrupts masked; observed at boot boundary).
+const GS_IMR_BOOT_DEFAULT: u16 = 0xFF00;
 
 /// Main RAM size in bytes returned by syscall `7Fh` (32 MB; `ps2tek`, "Memory Map").
 pub const EE_MAIN_RAM_SIZE: u32 = 0x0200_0000;
@@ -331,6 +352,40 @@ const fn entry_lo(paddr: u32, cache: u32, dirty: bool, valid: bool, global: bool
         | (if global { 1 } else { 0 })
 }
 
+/// Loads an arbitrary unsigned 64-bit constant into `rt` (clobbering only `rt`).
+fn emit_li64(a: &mut Assembler, rt: u8, value: u64) {
+    let hi = (value >> 32) as u32;
+    let lo = value as u32;
+    if hi == 0 {
+        if (lo & 0x8000_0000) == 0 {
+            a.li32(rt, lo);
+        } else {
+            a.ori(rt, reg::ZERO, (lo >> 16) as u16);
+            a.dsll(rt, rt, 16);
+            if (lo as u16) != 0 {
+                a.ori(rt, rt, lo as u16);
+            }
+        }
+        return;
+    }
+    if (hi & 0xFFFF_0000) == 0 {
+        a.ori(rt, reg::ZERO, hi as u16);
+    } else {
+        a.lui(rt, (hi >> 16) as u16);
+        if (hi as u16) != 0 {
+            a.ori(rt, rt, hi as u16);
+        }
+    }
+    a.dsll(rt, rt, 16);
+    if ((lo >> 16) as u16) != 0 {
+        a.ori(rt, rt, (lo >> 16) as u16);
+    }
+    a.dsll(rt, rt, 16);
+    if (lo as u16) != 0 {
+        a.ori(rt, rt, lo as u16);
+    }
+}
+
 /// Assembles the 8-byte `EENULL` idle thread stub (`beq $zero, $zero, -1; nop`)
 /// placed at `8008_1FC0h` (`ps2tek`, "BIOS Boot Process").
 #[must_use]
@@ -481,8 +536,11 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.li32(reg::T1, 0x01FF_0000);
     a.sw(reg::T1, reg::T0, DATA_MAIN_STACK_BASE);
     a.sw(reg::T1, reg::T0, DATA_HEAP_END);
-    a.sw(reg::ZERO, reg::T0, DATA_GS_IMR_LO);
+    a.ori(reg::T1, reg::ZERO, GS_IMR_BOOT_DEFAULT);
+    a.sw(reg::T1, reg::T0, DATA_GS_IMR_LO);
     a.sw(reg::ZERO, reg::T0, DATA_GS_IMR_HI);
+    a.li32(reg::T2, EE_GS_IMR);
+    a.sd(reg::T1, reg::T2, 0);
     a.sw(reg::ZERO, reg::T0, DATA_VSYNC_FLAG_PTR);
     a.sw(reg::ZERO, reg::T0, DATA_VSYNC_CSR_PTR);
     a.sw(reg::ZERO, reg::T0, DATA_BOOT_DONE);
@@ -624,8 +682,26 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.li32(reg::K1, EE_SYSCALL_TABLE_ADDR);
     a.addu(reg::K1, reg::K1, reg::K0);
     a.lw(reg::K0, reg::K1, 0);
+    let pos_null_slot = a.new_label();
+    let pos_after_call = a.new_label();
+    a.beq(reg::K0, reg::ZERO, pos_null_slot);
+    a.nop();
+    // Run positive syscall handlers in kernel mode with EXL = 0, IE = 0, EIE = 0
+    // (0x7002_0C00, matching boundary observations on patched 5Ah/5Bh/83h) so
+    // nested negative syscalls inside game-installed handlers update COP0.EPC cleanly.
+    a.li32(reg::K1, EE_IRQ_HANDLER_STATUS);
+    a.mtc0(reg::K1, cop0::STATUS);
+    a.sync();
     a.jalr(reg::RA, reg::K0);
     a.nop();
+    a.li32(reg::K1, EE_IRQ_HANDLER_STATUS | 0x0002); // re-assert EXL = 1
+    a.mtc0(reg::K1, cop0::STATUS);
+    a.sync();
+    a.beq(reg::ZERO, reg::ZERO, pos_after_call);
+    a.nop();
+    a.bind(pos_null_slot);
+    a.addiu(reg::V0, reg::ZERO, -1);
+    a.bind(pos_after_call);
 
     a.li32(reg::K0, EE_SYSCALL_FRAME_ADDR);
     a.sq(reg::V0, reg::K0, CTX_V0);
@@ -646,8 +722,17 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.li32(reg::K1, EE_SYSCALL_TABLE_ADDR);
     a.addu(reg::K1, reg::K1, reg::K0);
     a.lw(reg::K0, reg::K1, 0);
+    let neg_null_slot = a.new_label();
+    let neg_after_call = a.new_label();
+    a.beq(reg::K0, reg::ZERO, neg_null_slot);
+    a.nop();
     a.jalr(reg::RA, reg::K0);
     a.nop();
+    a.beq(reg::ZERO, reg::ZERO, neg_after_call);
+    a.nop();
+    a.bind(neg_null_slot);
+    a.addiu(reg::V0, reg::ZERO, -1);
+    a.bind(neg_after_call);
 
     a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
     a.lw(reg::RA, reg::K0, DATA_NEG_SAVED_RA);
@@ -956,17 +1041,61 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jr(reg::RA);
     a.nop();
 
-    // Syscall `02h` (GS CRT setup): writes `GS_SMODE2` (`1200_0020h`) from
-    // `($a0 = interlaced, $a1 = display_mode, $a2 = frame)` (`ps2tek`,
-    // "BIOS EE Syscalls" 02h, "GS Privileged Registers" SMODE2).
-    // Not known: exact `PMODE`/`SMODE1`/`SYNCH` writes; boundary run settles.
+    // Syscall `02h` (`SetGsCrt($a0 = interlaced, $a1 = display_mode, $a2 = frame)`):
+    // Initializes the GS PCRTC registers (`ps2tek`, "BIOS EE Syscalls" 02h,
+    // "I/O Maps"). For NTSC (`display_mode == 2`), emits the 7-write (14 x 32-bit)
+    // privileged register sequence observed at the boundary on Devil May Cry,
+    // Prince of Persia, and Crazy Taxi: `SMODE1` (PLL reset) -> `SYNCH1` ->
+    // `SYNCH2` -> `SYNCV` -> `SMODE2` -> `SRFSH` -> `SMODE1` (PLL release).
+    // Not known: PAL (`display_mode == 3`) and VESA/DTV `SMODE1`/`SYNCH1`/
+    // `SYNCH2`/`SYNCV` values; those modes write `SMODE2` (`INT`/`FFMD`) cleanly.
     a.bind(lbl_sys_02);
+    let sys02_non_ntsc = a.new_label();
+    let sys02_done = a.new_label();
     a.andi(reg::T0, reg::A0, 1); // INT bit 0
     a.andi(reg::T1, reg::A2, 1);
     a.sll(reg::T1, reg::T1, 1); // FFMD bit 1
-    a.or(reg::T0, reg::T0, reg::T1);
+    a.or(reg::T0, reg::T0, reg::T1); // SMODE2 value
+
+    a.addiu(reg::T1, reg::ZERO, 2); // display_mode == 2 (NTSC)
+    a.bne(reg::A1, reg::T1, sys02_non_ntsc);
+    a.nop();
+
+    // 1. SMODE1 (PLL reset asserted)
+    emit_li64(&mut a, reg::T1, GS_NTSC_SMODE1_RESET);
+    a.li32(reg::T2, EE_GS_SMODE1);
+    a.sd(reg::T1, reg::T2, 0);
+    // 2. SYNCH1
+    emit_li64(&mut a, reg::T1, GS_NTSC_SYNCH1);
+    a.li32(reg::T2, EE_GS_SYNCH1);
+    a.sd(reg::T1, reg::T2, 0);
+    // 3. SYNCH2
+    emit_li64(&mut a, reg::T1, GS_NTSC_SYNCH2);
+    a.li32(reg::T2, EE_GS_SYNCH2);
+    a.sd(reg::T1, reg::T2, 0);
+    // 4. SYNCV
+    emit_li64(&mut a, reg::T1, GS_NTSC_SYNCV);
+    a.li32(reg::T2, EE_GS_SYNCV);
+    a.sd(reg::T1, reg::T2, 0);
+    // 5. SMODE2 (INT / FFMD)
     a.li32(reg::T2, EE_GS_SMODE2);
     a.sd(reg::T0, reg::T2, 0);
+    // 6. SRFSH
+    emit_li64(&mut a, reg::T1, GS_NTSC_SRFSH);
+    a.li32(reg::T2, EE_GS_SRFSH);
+    a.sd(reg::T1, reg::T2, 0);
+    // 7. SMODE1 (PLL reset cleared)
+    emit_li64(&mut a, reg::T1, GS_NTSC_SMODE1_RUN);
+    a.li32(reg::T2, EE_GS_SMODE1);
+    a.sd(reg::T1, reg::T2, 0);
+    a.beq(reg::ZERO, reg::ZERO, sys02_done);
+    a.nop();
+
+    a.bind(sys02_non_ntsc);
+    a.li32(reg::T2, EE_GS_SMODE2);
+    a.sd(reg::T0, reg::T2, 0);
+
+    a.bind(sys02_done);
     a.mov(reg::V0, reg::ZERO);
     a.jr(reg::RA);
     a.nop();
@@ -1219,14 +1348,15 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jr(reg::RA);
     a.nop();
 
-    // Syscall `74h` (Patch syscall table entry `$a0` with `$a1` without bounds
-    // check; `ps2tek`, "BIOS EE Syscalls" 74h, "BIOS EE Patches").
+    // Syscall `74h` (`void SetSyscall($a0 = index, $a1 = address)`): patches
+    // syscall table entry `$a0` with `$a1` without bounds checking (`ps2tek`,
+    // "BIOS EE Syscalls" 74h, "BIOS EE Patches"). Preserves `$v0` (`void`
+    // return; confirmed by `boundary-diff --trace-syscalls` on Devil May Cry).
     a.bind(lbl_sys_74);
     a.sll(reg::T0, reg::A0, 2);
     a.li32(reg::T1, EE_SYSCALL_TABLE_ADDR);
     a.addu(reg::T1, reg::T1, reg::T0);
     a.sw(reg::A1, reg::T1, 0);
-    a.mov(reg::V0, reg::ZERO);
     a.jr(reg::RA);
     a.nop();
 
@@ -1237,6 +1367,11 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bind(sub_sif1_pump);
     let pump_ret = a.new_label();
     a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    // Guard against uninitialized `DATA_SIF_HEAD`/`DATA_SIF_TAIL` when overlaid
+    // via `overlay_ee_kernel` (`DATA_SIF_LAST_ID == 0` means no transfers yet).
+    a.lw(reg::T1, reg::T0, DATA_SIF_LAST_ID);
+    a.beq(reg::T1, reg::ZERO, pump_ret);
+    a.nop();
     a.lw(reg::T1, reg::T0, DATA_SIF_HEAD);
     a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
     a.beq(reg::T1, reg::T2, pump_ret);
@@ -1251,14 +1386,24 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.sw(reg::T1, reg::T0, DATA_SIF_HEAD);
     a.beq(reg::T1, reg::T2, pump_ret);
     a.nop();
-    // Launch next queued slot `(HEAD & 15)` on EE DMAC ch 6 (SIF1).
+    // Launch next queued slot `(HEAD & 15)` on EE DMAC ch 6 (SIF1), bracketing
+    // channel register setup with `D_ENABLER`/`D_ENABLEW` (`1000F520h`/`1000F590h`)
+    // disable/enable and starting with `D6_CHCR = 0x0184` (`MOD=1`, `TIE=1`, `STR=1`).
+    a.li32(reg::T3, EE_D_ENABLER);
+    a.lw(reg::T4, reg::T3, 0);
+    a.lui(reg::T2, 1); // 0x0001_0000 (DMAC disabled)
+    a.or(reg::T4, reg::T4, reg::T2);
+    a.li32(reg::T3, EE_D_ENABLEW);
+    a.sw(reg::T4, reg::T3, 0);
+    let pump_ctrl_ok = a.new_label();
     a.li32(reg::T3, EE_D_CTRL);
     a.lw(reg::T4, reg::T3, 0);
+    a.andi(reg::T2, reg::T4, 1);
+    a.bne(reg::T2, reg::ZERO, pump_ctrl_ok);
+    a.nop();
     a.ori(reg::T4, reg::T4, 1);
     a.sw(reg::T4, reg::T3, 0);
-    a.li32(reg::T3, EE_D_STAT);
-    a.addiu(reg::T4, reg::ZERO, 1 << 6);
-    a.sw(reg::T4, reg::T3, 0); // W1C clear stale CIS6 before relaunch
+    a.bind(pump_ctrl_ok);
     a.li32(reg::T3, EE_D6_QWC);
     a.sw(reg::ZERO, reg::T3, 0);
     a.andi(reg::T4, reg::T1, EE_SIF_RING_MASK as u16);
@@ -1267,8 +1412,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.or(reg::T4, reg::T4, reg::T3);
     a.li32(reg::T3, EE_D6_TADR);
     a.sw(reg::T4, reg::T3, 0);
+    a.li32(reg::T3, EE_D_ENABLER);
+    a.lw(reg::T4, reg::T3, 0);
+    a.li32(reg::T2, !0x0001_0000u32);
+    a.and(reg::T4, reg::T4, reg::T2);
+    a.li32(reg::T3, EE_D_ENABLEW);
+    a.sw(reg::T4, reg::T3, 0);
     a.li32(reg::T3, EE_D6_CHCR);
-    a.li32(reg::T4, 0x0105); // DIR=1, MOD=1 (chain), STR=1
+    a.addiu(reg::T4, reg::ZERO, 0x0184); // MOD=1 (chain), TIE=1, STR=1
     a.sw(reg::T4, reg::T3, 0);
     a.bind(pump_ret);
     a.jr(reg::RA);
@@ -1283,6 +1434,9 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.mov(reg::RA, reg::T8);
     let sys76_done = a.new_label();
     a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.lw(reg::T1, reg::T0, DATA_SIF_LAST_ID);
+    a.beq(reg::T1, reg::ZERO, sys76_done);
+    a.nop();
     a.lw(reg::T1, reg::T0, DATA_SIF_HEAD);
     a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
     a.beq(reg::T1, reg::T2, sys76_done);
@@ -1325,6 +1479,16 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let sys77_zero = a.new_label();
     a.blez(reg::A1, sys77_zero);
     a.nop();
+    // Initialize `HEAD`/`TAIL` to 0 on the first transfer after boot or
+    // `overlay_ee_kernel` (`DATA_SIF_LAST_ID == 0`).
+    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.lw(reg::T1, reg::T0, DATA_SIF_LAST_ID);
+    let sys77_ring_inited = a.new_label();
+    a.bne(reg::T1, reg::ZERO, sys77_ring_inited);
+    a.nop();
+    a.sw(reg::ZERO, reg::T0, DATA_SIF_HEAD);
+    a.sw(reg::ZERO, reg::T0, DATA_SIF_TAIL);
+    a.bind(sys77_ring_inited);
     // Reap any completed head slot first.
     a.mov(reg::T8, reg::RA);
     a.bal(sub_sif1_pump);
@@ -1537,13 +1701,25 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bne(reg::T2, reg::T4, sys77_queued);
     a.nop();
 
+    // Bracket DMAC ch 6 setup with `D_ENABLER`/`D_ENABLEW` (`1000F520h`/`1000F590h`)
+    // suspend/resume and start channel 6 with `D6_CHCR = 0x0184` (`MOD=1`, `TIE=1`,
+    // `STR=1`, matching the observed post-transfer `d6=0x84` boundary state without
+    // writing `D_CTRL` when already enabled or W1C-clearing `D_STAT.CIS6`).
+    a.li32(reg::T0, EE_D_ENABLER);
+    a.lw(reg::T4, reg::T0, 0);
+    a.lui(reg::T1, 1); // 0x0001_0000 (DMAC disabled)
+    a.or(reg::T1, reg::T4, reg::T1);
+    a.li32(reg::T0, EE_D_ENABLEW);
+    a.sw(reg::T1, reg::T0, 0);
+    let sys77_ctrl_ok = a.new_label();
     a.li32(reg::T0, EE_D_CTRL);
     a.lw(reg::T1, reg::T0, 0);
+    a.andi(reg::T2, reg::T1, 1);
+    a.bne(reg::T2, reg::ZERO, sys77_ctrl_ok);
+    a.nop();
     a.ori(reg::T1, reg::T1, 1);
     a.sw(reg::T1, reg::T0, 0);
-    a.li32(reg::T0, EE_D_STAT);
-    a.addiu(reg::T1, reg::ZERO, 1 << 6);
-    a.sw(reg::T1, reg::T0, 0); // W1C clear stale CIS6
+    a.bind(sys77_ctrl_ok);
     a.li32(reg::T0, EE_D6_QWC);
     a.sw(reg::ZERO, reg::T0, 0);
     a.sll(reg::T3, reg::T3, 12);
@@ -1551,8 +1727,12 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.or(reg::T1, reg::T1, reg::T3);
     a.li32(reg::T0, EE_D6_TADR);
     a.sw(reg::T1, reg::T0, 0);
+    a.li32(reg::T1, !0x0001_0000u32);
+    a.and(reg::T4, reg::T4, reg::T1);
+    a.li32(reg::T0, EE_D_ENABLEW);
+    a.sw(reg::T4, reg::T0, 0);
     a.li32(reg::T0, EE_D6_CHCR);
-    a.li32(reg::T1, 0x0105); // DIR=1, MOD=1 (chain), STR=1
+    a.addiu(reg::T1, reg::ZERO, 0x0184); // MOD=1 (chain), TIE=1, STR=1
     a.sw(reg::T1, reg::T0, 0);
     a.jr(reg::RA);
     a.nop();
@@ -1602,13 +1782,18 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.jr(reg::RA);
     a.nop();
 
-    // Syscall `78h` (Arm SIF0 destination chain: `D5_QWC = 0`, `D5_CHCR = 184h`;
-    // `ps2tek`, "BIOS EE Syscalls" 78h, "SIF DMA").
+    // Syscall `78h` / `-78h` (`SifSetDChain` / `iSifSetDChain`): resets
+    // `D5_CHCR = 0` first so an already-active SIF0 channel (including stale
+    // upper `TAG` bits) stops cleanly, zeroes `D5_QWC`, and arms
+    // `D5_CHCR = 0x0184` (`ps2tek`, "BIOS EE Syscalls" 78h, "SIF DMA"; 3-write
+    // `1000C000 -> 1000C020 -> 1000C000` sequence confirmed by
+    // `forge-firmware::compare` on Disgaea, Devil May Cry, and ICO).
     a.bind(lbl_sys_78);
-    a.li32(reg::T0, EE_D5_QWC);
-    a.sw(reg::ZERO, reg::T0, 0);
     a.li32(reg::T0, EE_D5_CHCR);
-    a.li32(reg::T1, 0x0184);
+    a.sw(reg::ZERO, reg::T0, 0); // stop ch 5 & clear stale TAG before touching D5_QWC
+    a.li32(reg::T2, EE_D5_QWC);
+    a.sw(reg::ZERO, reg::T2, 0);
+    a.addiu(reg::T1, reg::ZERO, 0x0184);
     a.sw(reg::T1, reg::T0, 0);
     a.mov(reg::V0, reg::ZERO);
     a.jr(reg::RA);
@@ -2989,4 +3174,56 @@ fn emit_osdsys_launcher(
     a.nop();
     a.j(lbl_launcher_wait);
     a.nop();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ee_kernel_builds_within_64kb_and_leaves_patch_slots_unimplemented() {
+        let built = build_ee_kernel();
+        assert!(
+            built.image.len() <= (EE_SYSCALL_TABLE_ADDR - EE_KERNEL_BASE) as usize,
+            "EE kernel exceeded 64 KB: 0x{:X}",
+            built.image.len()
+        );
+        // Slots 5Ah, 5Bh, and 83h are dynamically installed by games via `74h`
+        // (`SetSyscall`) and must map to the default unimplemented handler at boot.
+        let unimpl = built.syscall_table[0x55];
+        for &slot in &[0x5Ausize, 0x5B, 0x83] {
+            assert_eq!(
+                built.syscall_table[slot], unimpl,
+                "patch slot 0x{slot:02X} must remain unimplemented at boot"
+            );
+        }
+        // Core P2-5A handlers (`02h`, `74h`, `77h`, `78h`) must be populated.
+        for &slot in &[0x02usize, 0x70, 0x71, 0x74, 0x76, 0x77, 0x78] {
+            assert_ne!(
+                built.syscall_table[slot], unimpl,
+                "syscall slot 0x{slot:02X} must be populated"
+            );
+        }
+    }
+
+    #[test]
+    fn emit_li64_handles_low_high_and_bit31_constants() {
+        // Verify `emit_li64` produces non-empty word-aligned code for all NTSC
+        // GS PCRTC constants without panicking.
+        let mut a = Assembler::new(EE_KERNEL_BASE);
+        for &val in &[
+            GS_NTSC_SMODE1_RESET,
+            GS_NTSC_SMODE1_RUN,
+            GS_NTSC_SYNCH1,
+            GS_NTSC_SYNCH2,
+            GS_NTSC_SYNCV,
+            GS_NTSC_SRFSH,
+            0x0000_0000_8000_0001u64,
+        ] {
+            let before = a.byte_len();
+            emit_li64(&mut a, reg::T1, val);
+            assert!(a.byte_len() > before, "emit_li64(0x{val:016X}) emitted no instructions");
+        }
+        assert_eq!(a.finish().len() % 4, 0);
+    }
 }

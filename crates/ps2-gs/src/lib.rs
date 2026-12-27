@@ -3278,4 +3278,30 @@ mod tests {
             assert_eq!(gs_bytes.transfer, gs_qw.transfer, "transfer cursor mismatch for {psm:?}");
         }
     }
+
+    #[test]
+    fn pcrtc_crt_init_registers_store_full_64bit_values_and_survive_csr_reset() {
+        let mut gs = Gs::new();
+        // Exercise the 7-write NTSC SetGsCrt sequence (`SMODE1` reset, `SYNCH1`,
+        // `SYNCH2`, `SYNCV`, `SMODE2`, `SRFSH`, `SMODE1` run).
+        gs.write64(Privileged::Smode1.offset(), 0x0000_0007_4083_4504, 1);
+        gs.write64(Privileged::Synch1.offset(), 0x0007_F5B6_1F06_F040, 2);
+        gs.write64(Privileged::Synch2.offset(), 0x0000_0000_0033_A4D8, 3);
+        gs.write64(Privileged::Syncv.offset(), 0x00C7_8006_01A0_1801, 4);
+        gs.write64(Privileged::Smode2.offset(), 0x3, 5);
+        gs.write64(Privileged::Srfsh.offset(), 0x8, 6);
+        gs.write64(Privileged::Smode1.offset(), 0x0000_0007_4081_4504, 7);
+
+        // CSR.RESET resets drawing/transfer state without clobbering PCRTC timing registers.
+        gs.write64(Privileged::Csr.offset(), CSR_RESET, 8);
+
+        assert_eq!(gs.read64(Privileged::Smode1.offset(), 9).0, 0x0000_0007_4081_4504);
+        assert_eq!(gs.read64(Privileged::Smode2.offset(), 9).0, 0x3);
+        assert_eq!(gs.read64(Privileged::Srfsh.offset(), 9).0, 0x8);
+        assert_eq!(gs.read64(Privileged::Synch1.offset(), 9).0, 0x0007_F5B6_1F06_F040);
+        assert_eq!(gs.read64(Privileged::Synch2.offset(), 9).0, 0x0000_0000_0033_A4D8);
+        assert_eq!(gs.read64(Privileged::Syncv.offset(), 9).0, 0x00C7_8006_01A0_1801);
+        assert_eq!(gs.display_circuit().width, 640);
+        assert_eq!(gs.display_circuit().height, 448);
+    }
 }

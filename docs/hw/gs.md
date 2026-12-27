@@ -170,9 +170,14 @@ Known differences of the Vulkan renderer at 1x:
 - **Unimplemented PCRTC privileged registers and fields (`SMODE1`, `SMODE2`, `SRFSH`, `SYNCH1`, `SYNCH2`,
   `SYNCV`, two-circuit alpha blending in `PMODE`, `DISPLAY1/2` `DX`/`DY` positioning, `BGCOLOR`, `EXTBUF`,
   `EXTDATA`, `EXTWRITE`):** ps2tek names these registers without full bit layouts; they are stored as raw
-  64-bit values in `privileged` while `Gs::display_circuit` decodes `PMODE.EN1/EN2`, `DISPFB1/2`, and
-  `DISPLAY1/2` readout fields. Two-circuit blending, background color compositing, and feedback write-back
-  (`EXTBUF`/`EXTDATA`/`EXTWRITE`) await a public specification or hardware test programs.
+  64-bit values in `privileged` (preserved across `CSR.RESET`) while `Gs::display_circuit` decodes
+  `PMODE.EN1/EN2`, `DISPFB1/2`, and `DISPLAY1/2` readout fields and `readout_display_frame` decodes
+  `SMODE2.INT`/`FFMD`. `ps2-bios` `SetGsCrt` (`02h`) writes the full 7-write NTSC PCRTC initialization
+  sequence (`SMODE1` reset, `SYNCH1`, `SYNCH2`, `SYNCV`, `SMODE2`, `SRFSH`, `SMODE1` run) observed at the
+  I/O boundary for `display_mode = 2`, while PAL (`display_mode = 3`) and VESA/DTV timing register values,
+  individual `SMODE1`/`SRFSH`/`SYNCH1`/`SYNCH2`/`SYNCV` bit fields, two-circuit blending, background color
+  compositing, and feedback write-back (`EXTBUF`/`EXTDATA`/`EXTWRITE`) await a public specification or
+  hardware test programs.
 - **Pixel order and undocumented registers:** the sources of [the block tables](#the-order-of-pixels-in-memory) and of
   [the bit layouts](#registers-without-a-documented-bit-layout) that the code uses, and how `DIMX` and `DTHE` dither.
   Known of dithering: it is for 16-bit targets and happens after the blend, where the pixel is formatted (US 6,891,544 B2).
