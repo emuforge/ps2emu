@@ -893,9 +893,15 @@ impl Ps2Console {
         });
 
         let worker_shared = Arc::clone(&shared);
+        #[cfg(target_os = "android")]
+        let app_thread = forge_app::android_perf::current_thread();
+        #[cfg(not(target_os = "android"))]
+        let app_thread = 0;
         let worker = thread::Builder::new()
             .name("ps2emu-worker".into())
-            .spawn(move || worker_loop(worker_shared, frame_duration, samples_per_frame))
+            .spawn(move || {
+                worker_loop(worker_shared, frame_duration, samples_per_frame, app_thread);
+            })
             .map_err(|e| format!("cannot start PlayStation 2 worker thread: {e}"))?;
 
         Ok(Box::new(Self {
@@ -1184,8 +1190,54 @@ fn wait_until(shared: &Shared, at: Instant) {
     }
 }
 
+/// What Android is told about the frames: the threads that make one are the worker, the app's own,
+/// the GS and VU1. The last two start late, so they are looked for until both are there.
+#[cfg(target_os = "android")]
+struct FrameHints {
+    hints: Option<forge_app::android_perf::PerfHints>,
+    app_thread: i32,
+    frames: u32,
+    helpers: usize,
+}
+
+#[cfg(target_os = "android")]
+impl FrameHints {
+    const HELPERS: [&str; 2] = ["ps2-gs-vk", "ps2-vu1-gif"];
+
+    const fn new(app_thread: i32) -> Self {
+        Self { hints: None, app_thread, frames: 0, helpers: 0 }
+    }
+
+    fn frame(&mut self, work: Duration, target: Duration) {
+        use forge_app::android_perf::{PerfHints, current_thread, threads_named};
+        if self.frames == 0 {
+            self.hints = PerfHints::new(target, &[current_thread(), self.app_thread]);
+        }
+        if let Some(hints) = &mut self.hints {
+            if self.helpers < Self::HELPERS.len() && self.frames.is_multiple_of(60) {
+                let helpers = threads_named(&Self::HELPERS);
+                self.helpers = helpers.into_iter().filter(|&t| hints.add_thread(t)).count();
+            }
+            hints.frame(work, target);
+        }
+        self.frames = self.frames.wrapping_add(1).max(1);
+    }
+
+    /// The game was paused: the hints start again with its next frame.
+    fn rest(&mut self) {
+        *self = Self::new(self.app_thread);
+    }
+}
+
 /// Background live-core execution loop for [`Ps2Console`].
-fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame: usize) {
+fn worker_loop(
+    shared: Arc<Shared>,
+    frame_duration: Duration,
+    samples_per_frame: usize,
+    app_thread: i32,
+) {
+    #[cfg(not(target_os = "android"))]
+    let _ = app_thread;
     let mut local_rgba = vec![0u8; MAX_FRAME_BYTES];
     let mut pcm = [0i16; ps2_spu2::SAMPLE_RING_CAPACITY];
     let mut cached_feed: Option<SoundFeed> = None;
@@ -1198,27 +1250,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
     let mut card_dirty_age = [0u32; 2];
     let mut card_staging: [Option<Vec<u8>>; 2] = [None, None];
     #[cfg(target_os = "android")]
-    let android_perf = {
-        let (ahb_on, scale) = {
-            let live = shared.live.lock().unwrap_or_else(PoisonError::into_inner);
-            (shared.ahb_enabled.load(Ordering::Acquire), live.render_config.render_scale)
-        };
-        let vk_tid = {
-            let mut machine = shared.machine.lock().unwrap_or_else(PoisonError::into_inner);
-            machine
-                .gs
-                .backend_mut()
-                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
-                .and_then(|vk| vk.worker_tid())
-        };
-        let extra_tids: Vec<i32> = vk_tid.into_iter().collect();
-        forge_app::android_perf::AndroidPerfSession::enter_prime(
-            "ps2emu",
-            frame_duration.as_nanos() as i64,
-            &extra_tids,
-            &format!("ahb_zero_copy={ahb_on} scale={scale}x"),
-        )
-    };
+    let mut hints = FrameHints::new(app_thread);
 
     loop {
         {
@@ -1234,6 +1266,8 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                 return;
             }
             if waited {
+                #[cfg(target_os = "android")]
+                hints.rest();
                 next_deadline = Instant::now();
                 let at = started.elapsed().as_micros() as u64;
                 shared.audio_drained_at.store(at, Ordering::Release);
@@ -1569,7 +1603,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
         }
         shared.waker.wake();
         #[cfg(target_os = "android")]
-        android_perf.report_frame_work(frame_began.elapsed());
+        hints.frame(frame_began.elapsed(), frame_duration);
 
         // While a sound device takes sound, `FrameClock` says when the next frame starts.
         // Without one, the wall clock does alone.
@@ -1840,7 +1874,8 @@ impl Console for Ps2Console {
         #[cfg(target_os = "android")]
         if !ahb_q.is_empty() {
             let mut iter = ahb_q.into_iter();
-            let mut latest = iter.next_back();
+            // Without a window yet, every picture goes back, and the next one is tried.
+            let mut latest = if screen.awaits_window() { None } else { iter.next_back() };
             let mut superseded = Vec::new();
             for stale in iter {
                 superseded.push((stale.id, None));

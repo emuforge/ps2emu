@@ -802,6 +802,23 @@ both 512-frame and 960-frame audio periods):
   N97 system do not measure external VA-API encoder contention, discrete GPUs, or higher internal
   resolutions.
 
+## Android: performance hints and pictures without a copy
+
+The threads that a frame waits for (`ps2emu-worker`, `ps2-gs-vk`, `ps2-vu1-gif` and the app's) are in
+one of the system's performance hint sessions (`forge_app::android_perf`), and the GS's pictures go
+to the screen as `AHardwareBuffer`s. Measured on 2026-12-27 on a Pixel 8 Pro, in Soulcalibur II, the
+same stage, by hand:
+
+| | Without hints | With hints |
+|---|---|---|
+| Frames a second | 16 to 21 | 34 to 50 |
+| Middle cores, mean clock | 1,063 MHz | 2,107 MHz |
+| Fastest core, mean clock | 1,140 MHz | 2,091 MHz |
+
+These are two runs by hand and not the same moment of the game. The phone was on USB, so what the
+hints cost in battery is not known. `adb shell setprop debug.emuforge.hints 0` turns them off from
+the next start of a game.
+
 ## Next performance milestones
 
 - Checks of stores against pages with compiled code, and address checks, in EE code. Keeping EE registers across

@@ -150,6 +150,10 @@ impl PictureFormat {
     }
 }
 
+/// How long a frame may take, for Android's performance hints.
+#[cfg(target_os = "android")]
+const HINT_FRAME: std::time::Duration = std::time::Duration::from_micros(16_683);
+
 fn write_picture(path: &str, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
     let bytes = PictureFormat::of(path)?.encode(w, h, rgba).map_err(|e| format!("{path}: {e}"))?;
     std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))
@@ -1528,14 +1532,12 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                     machine.gs.set_backend(Some(Box::new(vk)));
                 }
                 #[cfg(target_os = "android")]
-                let _android_perf = if std::env::var_os("PS2EMU_NO_ANDROID_PERF").is_none() {
-                    let extra_tids: Vec<i32> = vk_tid.into_iter().collect();
-                    Some(forge_app::android_perf::AndroidPerfSession::enter_prime(
-                        "ps2emu-dev",
-                        16_683_333,
-                        &extra_tids,
-                        &format!("vk={}", opts.use_vulkan),
-                    ))
+                let mut hints = if std::env::var_os("PS2EMU_NO_ANDROID_PERF").is_none() {
+                    let threads: Vec<i32> = [forge_app::android_perf::current_thread()]
+                        .into_iter()
+                        .chain(vk_tid)
+                        .collect();
+                    forge_app::android_perf::PerfHints::new(HINT_FRAME, &threads)
                 } else {
                     None
                 };
@@ -1610,8 +1612,8 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                         }
                         ran = f + 1;
                         #[cfg(target_os = "android")]
-                        if let Some(ref perf) = _android_perf {
-                            perf.report_frame_work(ft0.elapsed());
+                        if let Some(hints) = &mut hints {
+                            hints.frame(ft0.elapsed(), HINT_FRAME);
                         }
                         let run_ms = ft0.elapsed().as_secs_f64() * 1e3;
                         let mut audio_peak = 0u16;

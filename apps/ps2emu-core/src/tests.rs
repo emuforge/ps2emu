@@ -302,6 +302,13 @@ fn pace_own_memcard_persistence_across_savestate_and_unload_reload_in_one_proces
         accepts_dmabuf_ring: None,
         show_dmabuf_async: None,
         wait_dmabuf: None,
+        accepts_iosurface: None,
+        show_iosurface: None,
+        accepts_iosurface_ring: None,
+        show_iosurface_async: None,
+        wait_iosurface: None,
+        accepts_hardware: None,
+        show_hardware: None,
     };
     // SAFETY: `session` and `host` are valid.
     assert_eq!(unsafe { emuforge_present(session, &raw const host) }, 1);
