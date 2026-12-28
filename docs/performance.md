@@ -806,7 +806,7 @@ both 512-frame and 960-frame audio periods):
 
 The threads that a frame waits for (`ps2emu-worker`, `ps2-gs-vk`, `ps2-vu1-gif` and the app's) are in
 one of the system's performance hint sessions (`forge_app::android_perf`), and the GS's pictures go
-to the screen as `AHardwareBuffer`s. Measured on 2026-12-27 on a Pixel 8 Pro, in Soulcalibur II, the
+to the screen as `AHardwareBuffer`s (`forge-gpu-picture`). No thread is bound to a core. Measured on 2026-12-27 on a Pixel 8 Pro, in Soulcalibur II, the
 same stage, by hand:
 
 | | Without hints | With hints |
@@ -818,6 +818,12 @@ same stage, by hand:
 These are two runs by hand and not the same moment of the game. The phone was on USB, so what the
 hints cost in battery is not known. `adb shell setprop debug.emuforge.hints 0` turns them off from
 the next start of a game.
+
+## macOS: pictures without a copy
+
+The GS draws into `IOSurface`s that MoltenVK makes (`forge-gpu-picture`), and the app's Metal window,
+or a front end's, shows them from there. The CPU does not copy a picture, which is 18 MB a frame at
+4x. The effect on speed is not measured.
 
 ## Next performance milestones
 

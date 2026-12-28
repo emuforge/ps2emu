@@ -19,8 +19,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use forge_app::desktop;
-#[cfg(target_os = "android")]
-use forge_app::screen::HardwarePicture;
 use forge_app::screen::Screen;
 #[cfg(unix)]
 use forge_app::screen::{
@@ -596,12 +594,10 @@ struct SharedFrame {
     pending_dmabuf: VecDeque<ps2_gs_vk::DmabufFrame>,
     #[cfg(unix)]
     dmabuf_released_ids: Vec<u32>,
-    #[cfg(target_os = "android")]
-    pending_ahb: VecDeque<ps2_gs_vk::AhbFrame>,
+    /// The newest picture that the system shows from where it is.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    picture: Option<forge_app::gpu_picture::Frame>,
 }
-
-#[cfg(target_os = "android")]
-type AhbReleaseQueue = Arc<Mutex<Vec<(u32, Option<OwnedFd>)>>>;
 
 /// Debounced memory card snapshot mailbox passed from worker to host via O(1)
 /// `Vec<u8>` buffer swap, avoiding `with_machine()` stalls and 8.25 MiB copies
@@ -632,12 +628,12 @@ struct Shared {
     dmabuf_enabled: AtomicBool,
     #[cfg(unix)]
     dmabuf_disable_req: AtomicBool,
-    #[cfg(target_os = "android")]
-    ahb_enabled: AtomicBool,
-    #[cfg(target_os = "android")]
-    ahb_disable_req: AtomicBool,
-    #[cfg(target_os = "android")]
-    ahb_released: AhbReleaseQueue,
+    /// Whether the GS can make pictures that the system shows from where they are.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    can_show_pictures: AtomicBool,
+    /// Whether the screen takes them.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures_wanted: AtomicBool,
     waker: Waker,
 }
 
@@ -690,6 +686,8 @@ pub struct Ps2Console {
     /// True once `present()` has probed `screen.accepts_dmabuf()`.
     #[cfg(unix)]
     dmabuf_probed: bool,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures: forge_app::gpu_picture::GpuPictures,
     /// DMA-BUF frames currently queued in an ABI 0.5 streaming encoder ring (max 2 in-flight).
     #[cfg(unix)]
     dmabuf_in_flight: VecDeque<(u32, Arc<OwnedFd>)>,
@@ -769,8 +767,8 @@ impl Ps2Console {
         let mut vk_sharing_ids: Option<([u8; 16], [u8; 16])> = None;
         #[cfg(unix)]
         let mut dmabuf_supported = false;
-        #[cfg(target_os = "android")]
-        let mut ahb_supported = false;
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let mut can_show_pictures = false;
         match gpu_setting {
             1 => {
                 let vk = VulkanGsBackend::new(render_config)?;
@@ -782,9 +780,9 @@ impl Ps2Console {
                 {
                     dmabuf_supported = vk.supports_dmabuf();
                 }
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_os = "macos"))]
                 {
-                    ahb_supported = vk.supports_android_ahb();
+                    can_show_pictures = vk.shows_pictures();
                 }
                 machine.gs.set_backend(Some(Box::new(vk)));
             }
@@ -798,9 +796,9 @@ impl Ps2Console {
                     {
                         dmabuf_supported = vk.supports_dmabuf();
                     }
-                    #[cfg(target_os = "android")]
+                    #[cfg(any(target_os = "android", target_os = "macos"))]
                     {
-                        ahb_supported = vk.supports_android_ahb();
+                        can_show_pictures = vk.shows_pictures();
                     }
                     machine.gs.set_backend(Some(Box::new(vk)));
                 }
@@ -867,8 +865,8 @@ impl Ps2Console {
                 pending_dmabuf: VecDeque::new(),
                 #[cfg(unix)]
                 dmabuf_released_ids: Vec::new(),
-                #[cfg(target_os = "android")]
-                pending_ahb: VecDeque::new(),
+                #[cfg(any(target_os = "android", target_os = "macos"))]
+                picture: None,
             }),
             cards: Mutex::new(SharedCards { snapshots: [None, None], dirty: [false, false] }),
             card_snapshot_ready: AtomicBool::new(false),
@@ -883,12 +881,10 @@ impl Ps2Console {
             dmabuf_enabled: AtomicBool::new(false),
             #[cfg(unix)]
             dmabuf_disable_req: AtomicBool::new(false),
-            #[cfg(target_os = "android")]
-            ahb_enabled: AtomicBool::new(ahb_supported),
-            #[cfg(target_os = "android")]
-            ahb_disable_req: AtomicBool::new(false),
-            #[cfg(target_os = "android")]
-            ahb_released: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            can_show_pictures: AtomicBool::new(can_show_pictures),
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures_wanted: AtomicBool::new(false),
             waker: start.waker(),
         });
 
@@ -922,6 +918,8 @@ impl Ps2Console {
             dmabuf_supported,
             #[cfg(unix)]
             dmabuf_probed: false,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures: forge_app::gpu_picture::GpuPictures::default(),
             #[cfg(unix)]
             dmabuf_in_flight: VecDeque::with_capacity(4),
             card_snapshots,
@@ -1251,6 +1249,8 @@ fn worker_loop(
     let mut card_staging: [Option<Vec<u8>>; 2] = [None, None];
     #[cfg(target_os = "android")]
     let mut hints = FrameHints::new(app_thread);
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    let mut pictures_made = false;
 
     loop {
         {
@@ -1360,16 +1360,22 @@ fn worker_loop(
             let mut shared_present: Option<ps2_gs_vk::SharedPresent> = None;
             #[cfg(unix)]
             let mut dmabuf_present: Option<ps2_gs_vk::DmabufFrame> = None;
-            #[cfg(target_os = "android")]
-            let mut ahb_present: Option<ps2_gs_vk::AhbFrame> = None;
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            let mut picture = None;
             #[cfg(unix)]
             {
-                #[cfg(target_os = "android")]
-                if shared.ahb_disable_req.swap(false, Ordering::AcqRel)
+                #[cfg(any(target_os = "android", target_os = "macos"))]
+                let show_pictures = shared.can_show_pictures.load(Ordering::Acquire)
+                    && shared.pictures_wanted.load(Ordering::Acquire);
+                #[cfg(not(any(target_os = "android", target_os = "macos")))]
+                let show_pictures = false;
+                #[cfg(any(target_os = "android", target_os = "macos"))]
+                if std::mem::replace(&mut pictures_made, show_pictures)
+                    && !show_pictures
                     && let Some(backend) = machine.gs.backend_mut()
                     && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGsBackend>()
                 {
-                    vk.disable_android_ahb();
+                    vk.disable_pictures();
                 }
                 if shared.sharing_disable_req.swap(false, Ordering::AcqRel)
                     && let Some(backend) = machine.gs.backend_mut()
@@ -1383,36 +1389,21 @@ fn worker_loop(
                 {
                     vk.disable_dmabuf();
                 }
-                #[cfg(target_os = "android")]
-                let ahb_active = shared.ahb_enabled.load(Ordering::Acquire);
-                #[cfg(all(unix, not(target_os = "android")))]
-                let ahb_active = false;
-                if ahb_active {
-                    #[cfg(target_os = "android")]
+                if show_pictures {
+                    #[cfg(any(target_os = "android", target_os = "macos"))]
                     {
-                        let released = {
-                            let mut rel =
-                                shared.ahb_released.lock().unwrap_or_else(PoisonError::into_inner);
-                            std::mem::take(&mut *rel)
-                        };
                         let (circuit, interlaced, odd) = machine.gs.prepare_display_backend();
                         if let Some(backend) = machine.gs.backend_mut()
                             && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGsBackend>()
                         {
-                            for (id, release_fd) in released {
-                                vk.mark_ahb_released(id, release_fd);
-                            }
-                            match vk.render_display_android_ahb(circuit, interlaced, odd) {
-                                Ok(present) => {
+                            match vk.render_display_picture(circuit, interlaced, odd) {
+                                Ok(made) => {
                                     used_shared = true;
-                                    ahb_present = present;
+                                    picture = made;
                                 }
                                 Err(e) => {
-                                    log::warn!(
-                                        "Android AHardwareBuffer zero-copy unavailable ({e}), falling back to memory"
-                                    );
-                                    shared.ahb_enabled.store(false, Ordering::Release);
-                                    vk.disable_android_ahb();
+                                    log::warn!("pictures are copied from now on: {e}");
+                                    shared.can_show_pictures.store(false, Ordering::Release);
                                 }
                             }
                         }
@@ -1474,8 +1465,8 @@ fn worker_loop(
             let shared_present: Option<()> = None;
             #[cfg(not(unix))]
             let dmabuf_present: Option<()> = None;
-            #[cfg(not(target_os = "android"))]
-            let ahb_present: Option<()> = None;
+            #[cfg(not(any(target_os = "android", target_os = "macos")))]
+            let picture: Option<()> = None;
 
             let (w, h, len) = if used_shared {
                 (0, 0, 0)
@@ -1531,7 +1522,7 @@ fn worker_loop(
 
             (
                 len > 0,
-                (used_shared, shared_present, dmabuf_present, ahb_present),
+                (used_shared, shared_present, dmabuf_present, picture),
                 w,
                 h,
                 len,
@@ -1539,14 +1530,13 @@ fn worker_loop(
             )
         };
 
-        let (used_shared, shared_present, dmabuf_present, ahb_present) = published_shared;
-        #[cfg(target_os = "android")]
-        if let Some(present) = ahb_present {
-            let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-            frame.pending_ahb.push_back(present);
+        let (used_shared, shared_present, dmabuf_present, picture) = published_shared;
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        if picture.is_some() {
+            shared.frame.lock().unwrap_or_else(PoisonError::into_inner).picture = picture;
         }
-        #[cfg(not(target_os = "android"))]
-        let _ = ahb_present;
+        #[cfg(not(any(target_os = "android", target_os = "macos")))]
+        let _ = picture;
         #[cfg(unix)]
         if let Some(present) = dmabuf_present {
             let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1804,12 +1794,15 @@ impl Console for Ps2Console {
             self.dmabuf_in_flight.clear();
         }
 
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let pictures_wanted = self.pictures.wanted(screen);
+        #[cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))]
+        let pictures_wanted = false;
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        self.shared.pictures_wanted.store(pictures_wanted, Ordering::Release);
+
         #[cfg(unix)]
         {
-            #[cfg(target_os = "android")]
-            let ahb_on = self.shared.ahb_enabled.load(Ordering::Acquire);
-            #[cfg(all(unix, not(target_os = "android")))]
-            let ahb_on = false;
             match screen.sharing() {
                 // The app also asks for a picture before its window can share one.
                 None if self.shared.sharing_enabled.load(Ordering::Acquire) => {
@@ -1820,7 +1813,7 @@ impl Console for Ps2Console {
                 }
                 Some(app)
                     if !self.sharing_probed
-                        && !ahb_on
+                        && !pictures_wanted
                         && !self.shared.dmabuf_enabled.load(Ordering::Acquire) =>
                 {
                     self.sharing_probed = true;
@@ -1837,15 +1830,11 @@ impl Console for Ps2Console {
         }
 
         #[cfg(unix)]
-        let (new_bufs, shared_q, dmabuf_q, ahb_q, shown_cpu) = {
+        let (new_bufs, shared_q, dmabuf_q, shown_cpu) = {
             let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
             let new_bufs = std::mem::take(&mut frame.new_buffers);
             let shared_q = std::mem::take(&mut frame.pending_shared);
             let dmabuf_q = std::mem::take(&mut frame.pending_dmabuf);
-            #[cfg(target_os = "android")]
-            let ahb_q = std::mem::take(&mut frame.pending_ahb);
-            #[cfg(not(target_os = "android"))]
-            let ahb_q: VecDeque<()> = VecDeque::new();
             let shown_cpu = if !frame.ready {
                 None
             } else {
@@ -1854,10 +1843,8 @@ impl Console for Ps2Console {
                 frame.ready = false;
                 Some(size)
             };
-            (new_bufs, shared_q, dmabuf_q, ahb_q, shown_cpu)
+            (new_bufs, shared_q, dmabuf_q, shown_cpu)
         };
-        #[cfg(all(unix, not(target_os = "android")))]
-        let _ = ahb_q;
         #[cfg(not(unix))]
         let shown_cpu = {
             let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1871,58 +1858,15 @@ impl Console for Ps2Console {
             }
         };
 
-        #[cfg(target_os = "android")]
-        if !ahb_q.is_empty() {
-            let mut iter = ahb_q.into_iter();
-            // Without a window yet, every picture goes back, and the next one is tried.
-            let mut latest = if screen.awaits_window() { None } else { iter.next_back() };
-            let mut superseded = Vec::new();
-            for stale in iter {
-                superseded.push((stale.id, None));
-            }
-            if !superseded.is_empty() {
-                self.shared
-                    .ahb_released
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .extend(superseded);
-            }
-            if let Some(pic) = latest.take() {
-                let slot_id = pic.id;
-                let released_sink = Arc::clone(&self.shared.ahb_released);
-                if let Some(raw_ahb) = std::ptr::NonNull::new(pic.ahb) {
-                    let give_back = Box::new(move |release_fd: Option<OwnedFd>| {
-                        released_sink
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push((slot_id, release_fd));
-                    });
-                    // SAFETY: `AhbFrame` holds an acquired `AHardwareBuffer` reference until
-                    // `pic` drops, and `HardwarePicture::rgba_from_raw` acquires its own NDK
-                    // reference before returning; `give_back` returns the slot when GLES ends.
-                    #[allow(unsafe_code)]
-                    let hw_pic = unsafe {
-                        HardwarePicture::rgba_from_raw(raw_ahb, pic.size, pic.ready_fd, give_back)
-                    };
-                    match screen.hardware(hw_pic) {
-                        Ok(()) => {
-                            self.last_size = pic.size;
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "Android HardwarePicture present failed ({e}), falling back to memory"
-                            );
-                            self.shared.ahb_enabled.store(false, Ordering::Release);
-                            self.shared.ahb_disable_req.store(true, Ordering::Release);
-                        }
-                    }
-                } else {
-                    released_sink
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push((slot_id, None));
-                    self.shared.ahb_enabled.store(false, Ordering::Release);
-                    self.shared.ahb_disable_req.store(true, Ordering::Release);
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        {
+            let picture =
+                self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner).picture.take();
+            if let Some(picture) = picture {
+                let size = picture.size;
+                match self.pictures.show(screen, picture) {
+                    Ok(()) => self.last_size = size,
+                    Err(e) => log::warn!("pictures are copied from now on: {e}"),
                 }
             }
         }

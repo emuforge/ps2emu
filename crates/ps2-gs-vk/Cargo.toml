@@ -16,6 +16,9 @@ workspace = true
 ash = "0.38.0"
 ps2-gs = { path = "../ps2-gs" }
 
+[target.'cfg(any(target_os = "android", target_os = "macos"))'.dependencies]
+forge-gpu-picture.workspace = true
+
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "0.2"
 

@@ -6,21 +6,19 @@
 //! display deinterlacing/readback across two host cores.
 
 use std::collections::HashMap;
-#[cfg(target_os = "android")]
-use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle, ThreadId};
 
 use ash::vk;
+#[cfg(any(target_os = "android", target_os = "macos"))]
+use forge_gpu_picture::Frame;
 use ps2_gs::backend::{GsDeinterlaceMode, GsRenderConfig};
 use ps2_gs::crtc::DisplayCircuit;
 use ps2_gs::vram::{Psm, VRAM_LEN};
 use ps2_gs::words::WordList;
 
-#[cfg(target_os = "android")]
-use crate::share::{AhbFrame, AhbRing};
 #[cfg(unix)]
 use crate::share::{DmabufFrame, DmabufRing, SharedFrame, SharedPresent, SharedRing};
 use crate::vulkan::{
@@ -116,7 +114,7 @@ pub(crate) struct WorkerInitInfo {
     pub(crate) driver_uuid: [u8; 16],
     pub(crate) supports_sharing: bool,
     pub(crate) supports_dmabuf: bool,
-    pub(crate) supports_android_ahb: bool,
+    pub(crate) shows_pictures: bool,
     pub(crate) thread_id: ThreadId,
     pub(crate) worker_tid: Option<i32>,
 }
@@ -203,19 +201,18 @@ pub(crate) enum GsCmd {
     /// Tear down the Unix Linux DMA-BUF ring cleanly.
     #[cfg(unix)]
     DisableDmabuf { reply: mpsc::SyncSender<()> },
-    /// Asynchronous zero-copy Android `AHardwareBuffer` render into a 4-slot ring.
-    #[cfg(target_os = "android")]
-    RenderDisplayAndroidAhb {
+    /// Renders a picture that the system shows from where it is.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    RenderDisplayPicture {
         batch: FrameBatch,
         circuit: DisplayCircuit,
         interlaced_frame: bool,
         odd_field: bool,
-        released: Vec<(u32, Option<OwnedFd>)>,
-        reply: mpsc::SyncSender<Result<Option<AhbFrame>, String>>,
+        reply: mpsc::SyncSender<Result<Option<Frame>, String>>,
     },
-    /// Tear down the Android `AHardwareBuffer` ring cleanly.
-    #[cfg(target_os = "android")]
-    DisableAndroidAhb { reply: mpsc::SyncSender<()> },
+    /// Frees those pictures.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    DisablePictures { reply: mpsc::SyncSender<()> },
     /// Clean worker shutdown and Vulkan resource teardown.
     /// Ends the thread. `batches` are all there are, with the memory they were lent.
     Shutdown { batches: Vec<FrameBatch> },
@@ -495,8 +492,8 @@ struct GpuWorker {
     shared_ring: SharedRing,
     #[cfg(unix)]
     dmabuf_ring: DmabufRing,
-    #[cfg(target_os = "android")]
-    ahb_ring: AhbRing,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures: Option<forge_gpu_picture::Ring>,
     compiled_gfx_count: Arc<AtomicUsize>,
     recycle_tx: mpsc::Sender<FrameBatch>,
 }
@@ -713,6 +710,12 @@ impl GpuWorker {
         ctx.write_desc_ssbo(ds_blit, 2, &depth_stage);
         ctx.write_desc_sampler(ds_blit, 3, &tex_cache.dummy_tex, tex_cache.samplers[3]);
 
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let pictures = ctx.picture_ring();
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let shows_pictures = pictures.is_some();
+        #[cfg(not(any(target_os = "android", target_os = "macos")))]
+        let shows_pictures = false;
         let info = WorkerInitInfo {
             device_name: ctx.device_name.clone(),
             device_kind: ctx.device_kind,
@@ -721,13 +724,10 @@ impl GpuWorker {
             driver_uuid: ctx.driver_uuid,
             supports_sharing: ctx.supports_external_fd(),
             supports_dmabuf: ctx.supports_dmabuf(),
-            supports_android_ahb: ctx.supports_android_ahb(),
+            shows_pictures,
             thread_id: thread::current().id(),
             #[cfg(target_os = "android")]
-            worker_tid: Some(configure_android_worker_thread(
-                ctx.supports_android_ahb(),
-                ctx.dynamic_state,
-            )),
+            worker_tid: Some(thread_id()),
             #[cfg(not(target_os = "android"))]
             worker_tid: None,
         };
@@ -770,8 +770,8 @@ impl GpuWorker {
             shared_ring: SharedRing::new(),
             #[cfg(unix)]
             dmabuf_ring: DmabufRing::new(),
-            #[cfg(target_os = "android")]
-            ahb_ring: AhbRing::new(),
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures,
             compiled_gfx_count,
             recycle_tx,
         };
@@ -824,8 +824,8 @@ impl GpuWorker {
                         if reset_shared {
                             self.shared_ring.destroy_all(&self.ctx);
                             self.dmabuf_ring.destroy_all(&self.ctx);
-                            #[cfg(target_os = "android")]
-                            self.ahb_ring.destroy_all(&self.ctx);
+                            #[cfg(any(target_os = "android", target_os = "macos"))]
+                            self.free_pictures();
                         }
                         self.active_scale = config.render_scale;
                     } else if let Some(b) = &mut batch
@@ -957,19 +957,15 @@ impl GpuWorker {
                     self.dmabuf_ring.destroy_all(&self.ctx);
                     let _ = reply.send(());
                 }
-                #[cfg(target_os = "android")]
-                GsCmd::RenderDisplayAndroidAhb {
+                #[cfg(any(target_os = "android", target_os = "macos"))]
+                GsCmd::RenderDisplayPicture {
                     mut batch,
                     circuit,
                     interlaced_frame,
                     odd_field,
-                    released,
                     reply,
                 } => {
-                    for (id, release_fd) in released {
-                        self.ahb_ring.mark_released(id, release_fd);
-                    }
-                    let res = self.render_display_android_ahb(
+                    let res = self.render_display_picture(
                         &mut batch,
                         circuit,
                         interlaced_frame,
@@ -978,10 +974,10 @@ impl GpuWorker {
                     self.recycle(batch);
                     let _ = reply.send(res);
                 }
-                #[cfg(target_os = "android")]
-                GsCmd::DisableAndroidAhb { reply } => {
+                #[cfg(any(target_os = "android", target_os = "macos"))]
+                GsCmd::DisablePictures { reply } => {
                     self.wait_all_in_flight();
-                    self.ahb_ring.destroy_all(&self.ctx);
+                    self.free_pictures();
                     let _ = reply.send(());
                 }
                 GsCmd::Shutdown { batches } => {
@@ -2187,30 +2183,32 @@ impl GpuWorker {
         Ok(Some(DmabufFrame { id: ring_id, fd: ring_fd, size: (out_w, out_h), offset: 0, stride }))
     }
 
-    #[cfg(target_os = "android")]
-    fn render_display_android_ahb(
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    fn free_pictures(&mut self) {
+        if let Some(ring) = &mut self.pictures {
+            ring.destroy();
+        }
+    }
+
+    /// Renders into the next picture of the ring. While all are shown or wait to be, this one is
+    /// only drawn into the GS's memory.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    fn render_display_picture(
         &mut self,
         batch: &mut FrameBatch,
         circuit: DisplayCircuit,
         interlaced_frame: bool,
         odd_field: bool,
-    ) -> Result<Option<AhbFrame>, String> {
+    ) -> Result<Option<Frame>, String> {
         let scale = self.active_scale;
         let out_w = (u32::from(circuit.width).max(64) * scale).min(8192);
         let out_h = (u32::from(circuit.height).max(64) * scale).min(8192);
-        let pixels = (out_w as usize) * (out_h as usize);
-        self.ensure_out_buffers(pixels)?;
+        self.ensure_out_buffers((out_w as usize) * (out_h as usize))?;
 
-        if !self.ahb_ring.has_dimensions(out_w, out_h) {
-            self.wait_all_in_flight();
-            self.ahb_ring.ensure_dimensions(&self.ctx, out_w, out_h)?;
-        }
-
-        let Some((ring_id, ahb_image, old_layout, ahb_ptr, ready_sem, wait_sem, release_fd)) =
-            self.ahb_ring.acquire_free_slot()
-        else {
-            let s = self.cur_slot;
-            self.wait_slot_if_in_flight(s)?;
+        let s = self.cur_slot;
+        self.wait_slot_if_in_flight(s)?;
+        let ring = self.pictures.as_mut().ok_or("the GPU shares no pictures")?;
+        let Some(target) = ring.begin((out_w, out_h))? else {
             if self.prepare_and_record_draws(s, batch)? {
                 self.ctx.submit_async()?;
                 self.slots[s].in_flight = true;
@@ -2218,18 +2216,6 @@ impl GpuWorker {
             }
             return Ok(None);
         };
-
-        let wait_opt = if let Some(fd) = release_fd {
-            match self.ctx.import_sync_fd(wait_sem, fd) {
-                Ok(()) => Some(wait_sem),
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
-
-        let s = self.cur_slot;
-        self.wait_slot_if_in_flight(s)?;
         let final_buf = self.record_display_passes(
             s,
             batch,
@@ -2240,31 +2226,16 @@ impl GpuWorker {
             out_h,
             None,
         )?;
-        self.ctx.cmd_transition_raw_color_image(
-            ahb_image,
-            old_layout,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::AccessFlags::empty(),
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::TRANSFER,
-        );
-        self.ctx.cmd_copy_buffer_to_raw_color_image(final_buf, ahb_image, out_w, out_h);
-        self.ctx.cmd_transition_raw_color_image(
-            ahb_image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::GENERAL,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::AccessFlags::MEMORY_READ,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-        );
-        self.ctx.submit_async_semaphores(wait_opt, Some(ready_sem))?;
-        let ready_fd = self.ctx.export_sync_fd(ready_sem)?;
+        let ring = self.pictures.as_mut().ok_or("the GPU shares no pictures")?;
+        self.ctx.cmd_copy_to_picture(ring, &target, final_buf);
+        self.ctx.submit_async_semaphores(target.wait, target.signal)?;
         self.slots[s].in_flight = true;
         self.cur_slot = 1 - s;
-
-        Ok(Some(AhbFrame::new(ring_id, ahb_ptr, (out_w, out_h), ready_fd)))
+        let frame = ring.finish(target)?;
+        // The compositor waits for Android's fence. An `IOSurface` has none.
+        #[cfg(target_os = "macos")]
+        self.wait_slot_if_in_flight(s)?;
+        Ok(Some(frame))
     }
 
     fn render_display_readback(
@@ -2321,8 +2292,8 @@ impl Drop for GpuWorker {
         {
             self.shared_ring.destroy_all(&self.ctx);
             self.dmabuf_ring.destroy_all(&self.ctx);
-            #[cfg(target_os = "android")]
-            self.ahb_ring.destroy_all(&self.ctx);
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            self.free_pictures();
         }
         self.destroy_all_rts();
         self.tex_cache.destroy_all(&self.ctx);
@@ -2350,88 +2321,10 @@ impl Drop for GpuWorker {
     }
 }
 
-/// Pins the Android Vulkan GS worker thread onto the big/mid CPU cluster
-/// (leaving the prime core for EE/VU emulation and avoiding little efficiency
-/// cores), boosts thread priority (`nice -4`), logs one concise `logcat` line,
-/// and returns the thread's Linux kernel TID for ADPF registration.
+/// This thread, as Android's performance hints name it.
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
-fn configure_android_worker_thread(ahb_zero_copy: bool, dyn_level: DynamicStateLevel) -> i32 {
-    use std::ffi::{CString, c_char, c_int};
-
-    #[link(name = "log")]
-    unsafe extern "C" {
-        fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
-    }
-
-    // SAFETY: `SYS_gettid` is a read-only syscall returning the calling thread's Linux TID.
-    let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
-    let skip_pin = std::env::var_os("PS2EMU_NO_ANDROID_PERF").is_some();
-
-    let mut pinned = false;
-    let mut big_cpus: Vec<usize> = Vec::new();
-    let mut metric = String::from("unpinned");
-
-    if !skip_pin {
-        // SAFETY: `sysconf(_SC_NPROCESSORS_CONF)` queries a read-only kernel constant.
-        let ncpus = usize::try_from(unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) })
-            .ok()
-            .filter(|&v| v > 0)
-            .unwrap_or(1)
-            .min(128);
-
-        let read_u64 = |path: &str| -> Option<u64> {
-            std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
-        };
-
-        let mut caps: Vec<(usize, u64)> = Vec::new();
-        for cpu in 0..ncpus {
-            if let Some(c) = read_u64(&format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity")) {
-                caps.push((cpu, c));
-            }
-        }
-        if let Some(&(_, max_cap)) = caps.iter().max_by_key(|&&(_, c)| c)
-            && let Some(&(_, min_cap)) = caps.iter().min_by_key(|&&(_, c)| c)
-            && min_cap < max_cap
-        {
-            let mid = caps.iter().filter(|&&(_, c)| c < max_cap).map(|&(_, c)| c).max();
-            let target = mid.filter(|&c| c > min_cap).unwrap_or(max_cap);
-            big_cpus =
-                caps.into_iter().filter_map(|(cpu, c)| (c == target).then_some(cpu)).collect();
-            metric = format!("cap={target}");
-        } else if ncpus >= 8 {
-            big_cpus = (4..(ncpus - 1)).collect();
-            metric = format!("fallback_mid_of_{ncpus}");
-        }
-
-        if !big_cpus.is_empty() {
-            // SAFETY: `cpu_set_t` is zero-initialized before setting valid CPU indices `< CPU_SETSIZE`.
-            pinned = unsafe {
-                let mut set: libc::cpu_set_t = std::mem::zeroed();
-                libc::CPU_ZERO(&mut set);
-                for &cpu in &big_cpus {
-                    if cpu < libc::CPU_SETSIZE {
-                        libc::CPU_SET(cpu, &mut set);
-                    }
-                }
-                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set)
-                    == 0
-            };
-        }
-        // SAFETY: `setpriority(PRIO_PROCESS, 0, -4)` adjusts only the calling thread's nice value.
-        unsafe {
-            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -4);
-        }
-    }
-
-    let msg = format!(
-        "[ps2-gs-vk] android worker: tid={tid} pinned={pinned} big_cpus={big_cpus:?} ({metric}) ahb_zero_copy={ahb_zero_copy} dyn={dyn_level:?}"
-    );
-    if let Ok(text) = CString::new(msg) {
-        // SAFETY: Both C strings are valid NUL-terminated strings for Android `liblog`.
-        unsafe {
-            let _ = __android_log_write(4, c"ps2emu".as_ptr(), text.as_ptr());
-        }
-    }
-    tid
+fn thread_id() -> i32 {
+    // SAFETY: it reads the thread's own number.
+    unsafe { libc::gettid() }
 }
