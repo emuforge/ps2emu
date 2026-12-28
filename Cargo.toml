@@ -17,15 +17,15 @@ publish = false
 
 [workspace.dependencies]
 # What every emuforge emulator shares, pinned to one commit of emuforge/forge.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "5280dab8d2a3144dfad8d5a9d216750ea32506e8" }
-forge-c = { git = "https://github.com/emuforge/forge", rev = "5280dab8d2a3144dfad8d5a9d216750ea32506e8" }
-forge-disc = { git = "https://github.com/emuforge/forge", rev = "5280dab8d2a3144dfad8d5a9d216750ea32506e8" }
-forge-firmware = { git = "https://github.com/emuforge/forge", rev = "5280dab8d2a3144dfad8d5a9d216750ea32506e8" }
-forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "5280dab8d2a3144dfad8d5a9d216750ea32506e8" }
-forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "5280dab8d2a3144dfad8d5a9d216750ea32506e8" }
-forge-lab = { git = "https://github.com/emuforge/forge", rev = "5280dab8d2a3144dfad8d5a9d216750ea32506e8" }
-forge-r3000 = { git = "https://github.com/emuforge/forge", rev = "5280dab8d2a3144dfad8d5a9d216750ea32506e8" }
-forge-state = { git = "https://github.com/emuforge/forge", rev = "5280dab8d2a3144dfad8d5a9d216750ea32506e8" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-firmware = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-lab = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-r3000 = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
 jpeg-encoder = "0.7"
 sha1 = "0.10"
 ps2-types = { path = "crates/ps2-types" }
