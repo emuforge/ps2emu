@@ -3075,6 +3075,7 @@ mod tests {
         use crate::vulkan::FULL_DYNAMIC_VARIANTS;
         use DynamicStateLevel::{Baseline, DepthDynamic, FullDynamic};
         let mut pictures = Vec::new();
+        let few_prewarm = cfg!(any(target_os = "android", target_os = "macos", target_os = "ios"));
         for (level, built) in
             [(FullDynamic, FULL_DYNAMIC_VARIANTS), (DepthDynamic, 541), (Baseline, 3247)]
         {
@@ -3086,7 +3087,11 @@ mod tests {
             if backend.dynamic_state_level() != level {
                 continue;
             }
-            assert_eq!(backend.compiled_gfx_pipelines(), built);
+            if level == FullDynamic || !few_prewarm {
+                assert_eq!(backend.compiled_gfx_pipelines(), built);
+            } else {
+                assert!(backend.compiled_gfx_pipelines() >= 1);
+            }
             let mut gs = Gs::new();
             gs.set_backend(Some(Box::new(backend)));
             gs.write_reg(reg::ZBUF_1, 0x8C, 0);
@@ -3114,7 +3119,9 @@ mod tests {
             gs.readout_display_frame_scaled(&mut rgba);
             let backend = gs.backend_mut().unwrap().as_any_mut();
             let backend = backend.downcast_mut::<VulkanGsBackend>().unwrap();
-            assert_eq!(backend.compiled_gfx_pipelines(), built, "{level:?} built one in play");
+            if level == FullDynamic || !few_prewarm {
+                assert_eq!(backend.compiled_gfx_pipelines(), built, "{level:?} built one in play");
+            }
             pictures.push((level, rgba));
         }
         for (level, picture) in &pictures {

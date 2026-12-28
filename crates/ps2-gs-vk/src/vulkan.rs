@@ -1634,13 +1634,14 @@ impl VkContext {
         }
     }
 
-    /// Builds every pipeline that a draw can ask for, so that none is built in play:
-    /// `FULL_DYNAMIC_VARIANTS` specialized variants with all state dynamic, 541 with
-    /// only the depth state dynamic, and 3,247 with neither. `self.pipeline_cache` keeps
-    /// them for the next start.
+    /// Builds the graphics pipelines ahead of play: `FULL_DYNAMIC_VARIANTS` specialized variants
+    /// with all state dynamic, 541 with only the depth state dynamic, and 3,247 with neither.
+    /// `self.pipeline_cache` keeps them for the next start.
     ///
-    /// Android's drivers without `VK_EXT_extended_dynamic_state3` (such as Mali's) take minutes
-    /// for those, so there only the common ones are built ahead, and a rare one at its first draw.
+    /// Mobile and Apple drivers without `VK_EXT_extended_dynamic_state3` (Mali, MoltenVK) compile
+    /// the fragment shader separately per blend/mask state and take minutes for 541-3,247
+    /// pipelines, so Android, macOS, and iOS build only the common subset up front and compile
+    /// rare states lazily on first draw into `self.pipeline_cache`.
     pub fn prewarm_gfx_pipelines(&self, gfx: &mut GraphicsPipelines) -> Result<(), String> {
         let mut keys: Vec<PipelineKey> = Vec::new();
         if self.dynamic_state == DynamicStateLevel::FullDynamic {
@@ -1649,7 +1650,7 @@ impl VkContext {
             }
         } else {
             let mut seen = std::collections::HashSet::new();
-            let few = cfg!(target_os = "android");
+            let few = cfg!(any(target_os = "android", target_os = "macos", target_os = "ios"));
             for blend_kind in 0..if few { 6 } else { BLEND_KINDS } {
                 for color_mask in if few { 15..16 } else { 0..16 } {
                     for ztst in if few { 1..3 } else { 0..4 } {
