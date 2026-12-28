@@ -3937,3 +3937,333 @@ fn ps2_bios_early_sdk_cdvdfsv_0596_292b_search_udnl_ver_and_padman_end_to_end() 
         "PADMAN SDK 1.5 PadPortOpen must DMA live DualShock 2 state (PAD_STATE_STABLE = 6)"
     );
 }
+
+#[test]
+fn ps2_bios_cdvdfsv_ncmd_read_supports_non_16b_aligned_ee_destinations() {
+    // 17-sector patterned blob (34,816 bytes): exercises both single-chunk and
+    // multi-chunk (>15-sector) carry-buffer stitching on unaligned EE destinations.
+    let total_sectors = 17usize;
+    let total_bytes = total_sectors * 2048;
+    let mut blob = vec![0u8; total_bytes];
+    for (i, byte) in blob.iter_mut().enumerate() {
+        let sec = (i / 2048) as u8;
+        let off = (i % 2048) as u32;
+        *byte =
+            sec.wrapping_mul(37).wrapping_add((off & 0xFF) as u8).wrapping_add((off >> 8) as u8);
+    }
+    let (iso_bytes, lbas) = build_synthetic_iso(&[("STREAM.BIN;1", &blob)]);
+    let stream_lba = lbas[0].1;
+    let (_iso_path, disc) = open_temp_iso("cdvdfsv-unaligned", &iso_bytes);
+
+    let mut m = Machine::new(PowerOn::default(), false);
+    m.attach_disc(disc);
+
+    let entry = 0x0010_0000u32;
+    let ee_rx_rend = 0x0021_0000u32;
+    let ee_rx_reply = 0x0021_0200u32;
+    let pkt_init = 0x0020_0000u32;
+    let pkt_bind = 0x0020_0080u32;
+    let pkt_call = 0x0020_0100u32;
+    let payload_buf = 0x0020_0200u32;
+    let sdd_init = 0x0020_0600u32;
+    let sdd_bind = 0x0020_0640u32;
+    let sdd_call = 0x0020_0680u32;
+    let pkt_other_rend = 0x0020_0700u32;
+    let sdd_other_reply = 0x0020_0780u32;
+    let out_base = 0x0022_0000u32;
+
+    // Two unaligned EE destinations surrounded by sentinel bytes:
+    // - `dst_mis8`: +8 misalignment (4B-aligned word-shift fast path, like Final Fantasy X).
+    // - `dst_mis5`: +5 odd misalignment (byte-shift path across 17 sectors / 2 chunks).
+    let dst_mis8_base = 0x0030_0000u32;
+    let dst_mis8 = dst_mis8_base + 8;
+    let dst_mis5_base = 0x0031_0000u32;
+    let dst_mis5 = dst_mis5_base + 5;
+
+    let emit_tx_wait = |p: &mut Assembler, sdd_addr: u32, count: i16, wait_rend: bool| {
+        if wait_rend {
+            p.li32(reg::T0, ee_rx_rend);
+            p.sw(reg::ZERO, reg::T0, 8);
+            p.li32(reg::T0, 0xB000_E010);
+            p.addiu(reg::T1, reg::ZERO, 1 << 5);
+            p.sw(reg::T1, reg::T0, 0);
+            p.addiu(reg::V1, reg::ZERO, 0x78); // SifSetDChain
+            p.syscall();
+        }
+        p.li32(reg::A0, sdd_addr);
+        p.addiu(reg::A1, reg::ZERO, count);
+        p.addiu(reg::V1, reg::ZERO, 0x77);
+        p.syscall();
+        p.mov(reg::S0, reg::V0);
+        let wait_tx = p.here();
+        p.mov(reg::A0, reg::S0);
+        p.addiu(reg::V1, reg::ZERO, 0x76);
+        p.syscall();
+        p.bgez(reg::V0, wait_tx);
+        p.nop();
+        if wait_rend {
+            let wait = p.here();
+            let done = p.new_label();
+            // Wait for SIF0 ch 5 completion (`D_STAT` bit 5).
+            p.li32(reg::T0, 0xB000_E010);
+            p.lw(reg::T1, reg::T0, 0);
+            p.andi(reg::T1, reg::T1, 1 << 5);
+            p.beq(reg::T1, reg::ZERO, wait);
+            p.nop();
+            p.sw(reg::T1, reg::T0, 0);
+            // Service IOP -> EE `8000000Ch` (`OTHER_DATA`) packets issued by
+            // `CDVDFSV` `SIFCMD 17h` when pulling head/tail quadwords from EE RAM.
+            p.li32(reg::T0, ee_rx_rend);
+            p.lw(reg::T1, reg::T0, 8);
+            p.li32(reg::T2, 0x8000_000C);
+            p.bne(reg::T1, reg::T2, done);
+            p.nop();
+            p.lw(reg::T3, reg::T0, 28); // receive (rd)
+            p.lw(reg::T4, reg::T0, 32); // src (EE)
+            p.lw(reg::T5, reg::T0, 36); // dest (IOP)
+            p.lw(reg::T6, reg::T0, 40); // size
+            p.sw(reg::ZERO, reg::T0, 8);
+            // Re-arm SIF0 destination chain (`78h`) BEFORE replying to IOP.
+            p.addiu(reg::V1, reg::ZERO, 0x78);
+            p.syscall();
+            // Populate 48-byte REND reply packet.
+            p.li32(reg::T7, pkt_other_rend);
+            p.addiu(reg::T8, reg::ZERO, 48);
+            p.sw(reg::T8, reg::T7, 0);
+            p.sw(reg::ZERO, reg::T7, 4);
+            p.li32(reg::T8, 0x8000_0008); // SIF_CMD_RPC_END
+            p.sw(reg::T8, reg::T7, 8);
+            p.sw(reg::ZERO, reg::T7, 12);
+            p.sw(reg::ZERO, reg::T7, 16);
+            p.sw(reg::ZERO, reg::T7, 20);
+            p.sw(reg::ZERO, reg::T7, 24);
+            p.sw(reg::T3, reg::T7, 28); // receive = rd
+            p.sw(reg::T2, reg::T7, 32); // trigger_cid = OTHER_DATA
+            // Build 2-descriptor SIF1 batch: [data (src -> dest, size), REND (48B -> SMCOM)].
+            p.li32(reg::T8, sdd_other_reply);
+            p.sw(reg::T4, reg::T8, 0);
+            p.sw(reg::T5, reg::T8, 4);
+            p.sw(reg::T6, reg::T8, 8);
+            p.sw(reg::ZERO, reg::T8, 12);
+            p.sw(reg::T7, reg::T8, 16);
+            p.li32(reg::T9, 0xB000_F210); // SMCOM
+            p.lw(reg::T9, reg::T9, 0);
+            p.sw(reg::T9, reg::T8, 20);
+            p.addiu(reg::T9, reg::ZERO, 48);
+            p.sw(reg::T9, reg::T8, 24);
+            p.sw(reg::ZERO, reg::T8, 28);
+            p.mov(reg::A0, reg::T8);
+            p.addiu(reg::A1, reg::ZERO, 2);
+            p.addiu(reg::V1, reg::ZERO, 0x77);
+            p.syscall();
+            p.mov(reg::S0, reg::V0);
+            let wait_otx = p.here();
+            p.mov(reg::A0, reg::S0);
+            p.addiu(reg::V1, reg::ZERO, 0x76);
+            p.syscall();
+            p.bgez(reg::V0, wait_otx);
+            p.nop();
+            p.beq(reg::ZERO, reg::ZERO, wait);
+            p.nop();
+            p.bind(done);
+        }
+    };
+    let emit_bind = |p: &mut Assembler, sid: u32| {
+        p.li32(reg::T0, pkt_bind);
+        p.li32(reg::T1, sid);
+        p.sw(reg::T1, reg::T0, 32);
+        emit_tx_wait(p, sdd_bind, 1, true);
+        p.li32(reg::T0, ee_rx_rend);
+        p.lw(reg::T1, reg::T0, 36); // server
+        p.lw(reg::T2, reg::T0, 40); // buff
+        p.li32(reg::T3, pkt_call);
+        p.sw(reg::T1, reg::T3, 52);
+        p.li32(reg::T4, sdd_call);
+        p.sw(reg::T2, reg::T4, 4);
+    };
+    let emit_call = |p: &mut Assembler, fno: u32, send_size: u32, recv_size: u32| {
+        p.li32(reg::T0, pkt_call);
+        p.li32(reg::T1, fno);
+        p.sw(reg::T1, reg::T0, 32);
+        p.li32(reg::T1, send_size);
+        p.sw(reg::T1, reg::T0, 36);
+        p.li32(reg::T1, recv_size);
+        p.sw(reg::T1, reg::T0, 44);
+        p.li32(reg::T2, sdd_call);
+        p.li32(reg::T1, send_size);
+        p.sw(reg::T1, reg::T2, 8);
+        emit_tx_wait(p, sdd_call, 2, true);
+    };
+
+    let mut p = Assembler::new(entry);
+    emit_tx_wait(&mut p, sdd_init, 1, false);
+    p.addiu(reg::T3, reg::ZERO, 4000);
+    let wait_init = p.here();
+    p.addiu(reg::T3, reg::T3, -1);
+    p.bne(reg::T3, reg::ZERO, wait_init);
+    p.nop();
+    // Pre-seed ee_rx_reply[0..16] with non-zero sentinels to prove CdInit zeros +4/+8/+12.
+    p.li32(reg::T0, ee_rx_reply);
+    p.li32(reg::T1, 0xDEAD_BEEF);
+    for off in [0i16, 4, 8, 12] {
+        p.sw(reg::T1, reg::T0, off);
+    }
+    emit_bind(&mut p, SID_CDVDFSV_INIT);
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 0);
+    emit_call(&mut p, 0, 16, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.li32(reg::T2, out_base);
+    for off in [0i16, 4, 8, 12] {
+        p.lw(reg::T1, reg::T0, off);
+        p.sw(reg::T1, reg::T2, off);
+    }
+
+    // Bind CDVDFSV N-cmd (`0x80000595`) and issue both unaligned `fno = 0x01` reads.
+    emit_bind(&mut p, SID_CDVDFSV_NCMD);
+
+    // Read 1: 2 sectors from `stream_lba` to `dst_mis8` (`+8` misaligned).
+    p.li32(reg::T0, payload_buf);
+    p.li32(reg::T1, stream_lba);
+    p.sw(reg::T1, reg::T0, 0);
+    p.addiu(reg::T1, reg::ZERO, 2);
+    p.sw(reg::T1, reg::T0, 4);
+    p.li32(reg::T1, dst_mis8);
+    p.sw(reg::T1, reg::T0, 8);
+    emit_call(&mut p, 0x01, 32, 16);
+
+    // Read 2: 17 sectors from `stream_lba` to `dst_mis5` (`+5` odd misaligned, multi-chunk).
+    p.li32(reg::T0, payload_buf);
+    p.li32(reg::T1, stream_lba);
+    p.sw(reg::T1, reg::T0, 0);
+    p.addiu(reg::T1, reg::ZERO, total_sectors as i16);
+    p.sw(reg::T1, reg::T0, 4);
+    p.li32(reg::T1, dst_mis5);
+    p.sw(reg::T1, reg::T0, 8);
+    emit_call(&mut p, 0x01, 32, 16);
+
+    p.jr(reg::RA);
+    p.nop();
+
+    let elf = wrap_ee_elf(entry, &p.finish());
+    let (_, exit_pc) =
+        m.load_elf_with_bios(&elf, PowerOn::default(), DEFAULT_SIDELOAD_SP).expect("bios boot");
+    let iop_recv = m.read32(0x1000_F210, m.now).0;
+    let wr = |ram: &mut [u8], addr: u32, bytes: &[u8]| {
+        ram[addr as usize..addr as usize + bytes.len()].copy_from_slice(bytes);
+    };
+    wr(&mut m.bus.ram, pkt_init, &encode_init_pkt(0, ee_rx_rend));
+    wr(
+        &mut m.bus.ram,
+        pkt_bind,
+        &SifRpcBindPkt { rec_id: 1, pkt_addr: pkt_bind, rpc_id: 1, client: 0x0018_0000, sid: 0 }
+            .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        pkt_call,
+        &SifRpcCallPkt {
+            rec_id: 2,
+            pkt_addr: pkt_call,
+            rpc_id: 2,
+            client: 0x0018_0000,
+            rpc_number: 0,
+            send_size: 16,
+            receive: ee_rx_reply,
+            recv_size: 16,
+            rmode: 0,
+            server: 0,
+        }
+        .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_init,
+        &SifDmaTransfer { src: pkt_init, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_bind,
+        &SifDmaTransfer { src: pkt_bind, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call,
+        &SifDmaTransfer { src: payload_buf, dest: 0, size: 32, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call + 16,
+        &SifDmaTransfer { src: pkt_call, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+    );
+
+    // Fill head/tail guard regions around both unaligned EE destinations with distinct sentinels.
+    for i in 0..8usize {
+        m.bus.ram[dst_mis8_base as usize + i] = 0xA0 + i as u8;
+    }
+    for i in 0..8usize {
+        m.bus.ram[dst_mis8 as usize + 4096 + i] = 0xB0 + i as u8;
+    }
+    for i in 0..5usize {
+        m.bus.ram[dst_mis5_base as usize + i] = 0xC0 + i as u8;
+    }
+    for i in 0..11usize {
+        m.bus.ram[dst_mis5 as usize + total_bytes + i] = 0xD0 + i as u8;
+    }
+
+    let run = m.run_until_pc(exit_pc, 90, Some(450_000_000));
+    assert_eq!(
+        run.stop,
+        StopReason::ReachedPc,
+        "CDVDFSV unaligned read test stalled at EE 0x{:08X} (IOP 0x{:08X})",
+        run.pc,
+        m.iop.cpu.pc,
+    );
+
+    let rd32 = |buf: &[u8], addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes([buf[a], buf[a + 1], buf[a + 2], buf[a + 3]])
+    };
+    assert_eq!(rd32(&m.bus.ram, out_base), 1, "CDVDFSV Init +0 must be 1");
+    assert_eq!(
+        rd32(&m.bus.ram, out_base + 4),
+        u32::from(ps2_cdvd::disc_type::PS2_DVD),
+        "cold-boot CDVDFSV Init +4 preserves disc_type"
+    );
+    assert_eq!(rd32(&m.bus.ram, out_base + 8), 0, "cold-boot CDVDFSV Init +8 must be 0");
+    assert_eq!(rd32(&m.bus.ram, out_base + 12), 0, "cold-boot CDVDFSV Init +12 must be 0");
+
+    // Verify Case A (+8 misalignment, 2 sectors = 4096 bytes) + head/tail preservation.
+    assert_eq!(
+        &m.bus.ram[dst_mis8_base as usize..dst_mis8 as usize],
+        &[0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7],
+        "head bytes before +8 unaligned EE destination must be preserved"
+    );
+    assert_eq!(
+        &m.bus.ram[dst_mis8 as usize..dst_mis8 as usize + 4096],
+        &blob[..4096],
+        "+8 unaligned 2-sector sceCdRead payload must match disc bytes exactly"
+    );
+    assert_eq!(
+        &m.bus.ram[dst_mis8 as usize + 4096..dst_mis8 as usize + 4096 + 8],
+        &[0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7],
+        "tail bytes after +8 unaligned EE destination must be preserved"
+    );
+
+    // Verify Case B (+5 odd misalignment, 17 sectors = 34816 bytes across 2 chunks) + head/tail.
+    assert_eq!(
+        &m.bus.ram[dst_mis5_base as usize..dst_mis5 as usize],
+        &[0xC0, 0xC1, 0xC2, 0xC3, 0xC4],
+        "head bytes before +5 odd unaligned EE destination must be preserved"
+    );
+    assert_eq!(
+        &m.bus.ram[dst_mis5 as usize..dst_mis5 as usize + total_bytes],
+        &blob[..],
+        "+5 odd unaligned 17-sector multi-chunk sceCdRead payload must match disc bytes exactly"
+    );
+    assert_eq!(
+        &m.bus.ram[dst_mis5 as usize + total_bytes..dst_mis5 as usize + total_bytes + 11],
+        &[0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA],
+        "tail bytes after +5 odd unaligned EE destination must be preserved"
+    );
+}

@@ -1033,8 +1033,10 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.bind(ic_kseg1);
     b.asm.mfc0(reg::T3, cop0::STATUS);
+    b.asm.addiu(reg::T4, reg::ZERO, -2); // ~1: clears IEc while cache is isolated (fills mfc0 delay slot)
+    b.asm.and(reg::T5, reg::T3, reg::T4);
     b.asm.li32(reg::T4, 0x0001_0000); // SR.IsC
-    b.asm.or(reg::T5, reg::T3, reg::T4);
+    b.asm.or(reg::T5, reg::T5, reg::T4);
     b.asm.ori(reg::T2, reg::T1, 0x0004); // TAG_TEST
     b.asm.sw(reg::T2, reg::T0, 0);
     b.asm.mtc0(reg::T5, cop0::STATUS);
@@ -1046,8 +1048,9 @@ pub fn build_loadcore_irx() -> Vec<u8> {
     b.asm.addiu(reg::T6, reg::T6, 16);
     b.asm.bne(reg::T6, reg::T7, ic_loop);
     b.asm.nop();
-    b.asm.mtc0(reg::T3, cop0::STATUS);
     b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.mtc0(reg::T3, cop0::STATUS);
+    b.asm.nop();
     b.asm.bind(ic_done);
     b.asm.jr(reg::RA);
     b.asm.nop();
@@ -7835,3 +7838,23 @@ pub fn build_eesync_irx() -> Vec<u8> {
 /// Unused-import guard for `IOP_ROM_BASE` (used indirectly via `iop_state`).
 #[allow(dead_code)]
 const _ROM_BASE_CHECK: u32 = IOP_ROM_BASE;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::irx::relocate_irx_elf;
+
+    #[test]
+    fn loadcore_flush_icache_masks_iec_during_cache_isolation() {
+        let lc = relocate_irx_elf(&build_loadcore_irx(), 0x0001_0000).expect("LOADCORE");
+        let words: Vec<u32> =
+            lc.image.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        // `addiu $t4, $zero, -2` (`~1`) clears `COP0.SR.IEc` before setting `SR.IsC` (`0x10000`).
+        let addiu_t4_neg2 = 0x240C_FFFEu32;
+        let and_t5_t3_t4 = 0x016C_6824u32;
+        assert!(
+            words.windows(2).any(|w| w == [addiu_t4_neg2, and_t5_t3_t4]),
+            "LOADCORE FlushIcache must mask COP0.SR.IEc while SR.IsC is active"
+        );
+    }
+}

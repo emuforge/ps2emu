@@ -21,7 +21,7 @@ use crate::iop_state::{
     IOP_DMA_DMACINTEN, IOP_DMA_DPCR, IOP_DMA_DPCR2, IOP_DMA_HI_BASE, IOP_DMA_LO_BASE, IOP_DMA_SIF0,
     IOP_SIO2_BASE, IOP_SPU2_BASE, STATE_CDVD_CALLBACK_FN, STATE_CDVD_READ_BUF, STATE_CDVD_READ_FN,
     STATE_CDVD_SEARCH_FN, STATE_CDVD_STREAM_LSN, STATE_CDVD_YIELD_FN, STATE_INTR_DEPTH,
-    STATE_PAD_STATE_PTR, STATE_TH_CUR_TID, emit_wait_sif0_idle,
+    STATE_PAD_STATE_PTR, STATE_REBOOT_CMD, STATE_TH_CUR_TID, emit_wait_sif0_idle,
 };
 use crate::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LIBSD,
@@ -3360,12 +3360,14 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let lbl_rpc_0596 = b.asm.new_label();
     let lbl_rpc_search = b.asm.new_label();
     let lbl_rpc_ready = b.asm.new_label();
+    let sub_cd_read_to_ee = b.asm.new_label();
     let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x04]);
     let imp_alloc = sm_stubs[0];
-    let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11, 0x13, 0x16]);
+    let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11, 0x13, 0x16, 0x17]);
     let imp_reg_rpc = sc_stubs[0];
     let imp_set_queue = sc_stubs[1];
     let imp_rpc_loop = sc_stubs[2];
+    let imp_get_other_data = sc_stubs[3];
     let th_stubs = b.emit_import_table(EXPORT_NAME_THBASE, 0x0101, &[0x04, 0x06, 0x14, 0x21]);
     let imp_create_th = th_stubs[0];
     let imp_start_th = th_stubs[1];
@@ -3544,7 +3546,15 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 80000592h CdInit RPC -> [1, disc_type].
+    // 80000592h CdInit RPC:
+    // - Cold boot (`STATE_REBOOT_CMD[0] == 0`): `[1, disc_type, 0, 0]`.
+    // - Post-`SIF_CMD_RESET` (`STATE_REBOOT_CMD[0] != 0`): `[1, 0x0250, 0x0250, 0]`
+    //   (`cdvdfsv_ver` and `cdvdman_ver` 16-bit non-zero version halfwords at
+    //   `+4..+5` and `+8..+9`, `0` at `+12`), observed via boundary comparisons
+    //   on Suikoden III (`IOPRP23`) and Castlevania - Lament of Innocence
+    //   (`IOPRP250`), where Konami's `sceCdInit` wrapper retries `BIND`+`CALL
+    //   0x80000592` until post-reboot version halfwords are non-zero. Exact
+    //   retail BCD version values across `IOPRP` revisions are not known.
     b.asm.bind(lbl_rpc_init);
     b.asm.addiu(reg::SP, reg::SP, -16);
     b.asm.sw(reg::S0, reg::SP, 0);
@@ -3555,9 +3565,25 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.jal_reloc(imp_cd_init);
     b.asm.nop();
     b.asm.sw(reg::V0, reg::S0, 0);
+    let init_post_reboot = b.asm.new_label();
+    let init_done = b.asm.new_label();
+    b.asm.lbu(reg::T0, reg::ZERO, STATE_REBOOT_CMD);
+    b.asm.nop();
+    b.asm.bne(reg::T0, reg::ZERO, init_post_reboot);
+    b.asm.nop();
     b.jal_reloc(imp_cd_type);
     b.asm.nop();
     b.asm.sw(reg::V0, reg::S0, 4);
+    b.asm.sw(reg::ZERO, reg::S0, 8);
+    b.asm.sw(reg::ZERO, reg::S0, 12);
+    b.asm.beq(reg::ZERO, reg::ZERO, init_done);
+    b.asm.nop();
+    b.asm.bind(init_post_reboot);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x0250);
+    b.asm.sw(reg::T0, reg::S0, 4);
+    b.asm.sw(reg::T0, reg::S0, 8);
+    b.asm.sw(reg::ZERO, reg::S0, 12);
+    b.asm.bind(init_done);
     b.asm.mov(reg::V0, reg::S0);
     b.asm.lw(reg::S0, reg::SP, 0);
     b.asm.lw(reg::RA, reg::SP, 4);
@@ -3695,58 +3721,20 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let ncmd_ret = b.asm.new_label();
 
     // fno = 0x01: sceCdRead `{ lbn (+0), sectors (+4), ee_buf (+8), ... }`.
-    // Chunk up to 16 sectors (32 KB) per `CDVDMAN 06h` + `SIFMAN 07h` transfer
-    // when `STATE_CDVD_READ_BUF` is available, falling back to 1-sector reads.
+    // Delegates to `sub_cd_read_to_ee` which streams 16-sector (32 KB) chunks
+    // for 16-byte-aligned EE destinations and performs 16-byte-aligned RMW
+    // head/tail staging via `SIFCMD 17h` (`sceSifGetOtherData`) for unaligned
+    // EE destinations so surrounding EE bytes are preserved and sector bytes
+    // land at the exact unaligned byte address.
     b.asm.addiu(reg::T0, reg::ZERO, 0x01);
     b.asm.bne(reg::A0, reg::T0, ncmd_try_05);
     b.asm.nop();
-    b.asm.lw(reg::S1, reg::S0, 0); // lbn
-    b.asm.lw(reg::S2, reg::S0, 4); // sectors
-    b.asm.lw(reg::S3, reg::S0, 8); // ee_buf
+    b.asm.lw(reg::A0, reg::S0, 0); // lbn
+    b.asm.lw(reg::A1, reg::S0, 4); // sectors
+    b.asm.lw(reg::A2, reg::S0, 8); // ee_buf
     b.asm.nop();
-    let nrd_done = b.asm.new_label();
-    let nrd_loop = b.asm.here();
-    b.asm.blez(reg::S2, nrd_done);
+    b.jal_reloc(sub_cd_read_to_ee);
     b.asm.nop();
-    b.asm.lw(reg::T0, reg::ZERO, STATE_CDVD_READ_BUF);
-    b.asm.addiu(reg::S4, reg::ZERO, 16);
-    let nrd_have_buf = b.asm.new_label();
-    b.asm.bne(reg::T0, reg::ZERO, nrd_have_buf);
-    b.asm.nop();
-    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
-    b.asm.addiu(reg::S4, reg::ZERO, 1);
-    b.asm.bind(nrd_have_buf);
-    // chunk ($s4) = min($s2, max_sectors)
-    b.asm.slt(reg::T1, reg::S2, reg::S4);
-    let nrd_cap_ok = b.asm.new_label();
-    b.asm.beq(reg::T1, reg::ZERO, nrd_cap_ok);
-    b.asm.nop();
-    b.asm.mov(reg::S4, reg::S2);
-    b.asm.bind(nrd_cap_ok);
-    b.asm.sw(reg::T0, reg::SP, 0); // save buf in SifDmaTransfer.src
-    b.asm.mov(reg::A0, reg::S1);
-    b.asm.mov(reg::A1, reg::S4);
-    b.asm.mov(reg::A2, reg::T0);
-    b.asm.mov(reg::A3, reg::ZERO);
-    b.jal_reloc(imp_cd_read);
-    b.asm.nop();
-    // Build SifDmaTransfer at SP+0..+16: { src=buf, dest=ee_buf, size=chunk*2048, attr=0 }.
-    b.asm.sll(reg::T0, reg::S4, 11); // chunk * 2048
-    b.asm.sw(reg::S3, reg::SP, 4);
-    b.asm.sw(reg::T0, reg::SP, 8);
-    b.asm.sw(reg::ZERO, reg::SP, 12);
-    b.asm.mov(reg::A0, reg::SP);
-    b.asm.addiu(reg::A1, reg::ZERO, 1);
-    b.jal_reloc(imp_sif_set_dma);
-    b.asm.nop();
-    emit_wait_sif0_idle(&mut b.asm);
-    b.asm.sll(reg::T0, reg::S4, 11);
-    b.asm.addu(reg::S1, reg::S1, reg::S4);
-    b.asm.subu(reg::S2, reg::S2, reg::S4);
-    b.asm.addu(reg::S3, reg::S3, reg::T0);
-    b.asm.beq(reg::ZERO, reg::ZERO, nrd_loop);
-    b.asm.nop();
-    b.asm.bind(nrd_done);
     b.asm.beq(reg::ZERO, reg::ZERO, ncmd_ok1);
     b.asm.nop();
 
@@ -3837,62 +3825,19 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.lw(reg::S2, reg::S0, 4); // sectors
     b.asm.lw(reg::S3, reg::S0, 8); // ee_buf
     b.asm.nop();
-    b.asm.mov(reg::S4, reg::S2); // original requested count
     let st_read_zero = b.asm.new_label();
-    let st_read_done = b.asm.new_label();
     b.asm.blez(reg::S2, st_read_zero);
     b.asm.nop();
     b.asm.beq(reg::S3, reg::ZERO, st_read_zero);
     b.asm.nop();
-
-    let st_rd_loop = b.asm.here();
-    b.asm.blez(reg::S2, st_read_done);
-    b.asm.nop();
-    b.asm.lw(reg::T0, reg::ZERO, STATE_CDVD_READ_BUF);
-    b.asm.addiu(reg::T2, reg::ZERO, 16);
-    let st_have_buf = b.asm.new_label();
-    b.asm.bne(reg::T0, reg::ZERO, st_have_buf);
-    b.asm.nop();
-    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
-    b.asm.addiu(reg::T2, reg::ZERO, 1);
-    b.asm.bind(st_have_buf);
-    b.asm.slt(reg::T1, reg::S2, reg::T2);
-    let st_cap_ok = b.asm.new_label();
-    b.asm.beq(reg::T1, reg::ZERO, st_cap_ok);
-    b.asm.nop();
-    b.asm.mov(reg::T2, reg::S2);
-    b.asm.bind(st_cap_ok);
-    b.asm.sw(reg::T0, reg::SP, 0); // src = buf
-    b.asm.sw(reg::T2, reg::SP, 40); // save chunk count across jal
     b.asm.mov(reg::A0, reg::S1);
-    b.asm.mov(reg::A1, reg::T2);
-    b.asm.mov(reg::A2, reg::T0);
-    b.asm.mov(reg::A3, reg::ZERO);
-    b.jal_reloc(imp_cd_read);
+    b.asm.mov(reg::A1, reg::S2);
+    b.asm.mov(reg::A2, reg::S3);
+    b.jal_reloc(sub_cd_read_to_ee);
     b.asm.nop();
-    b.asm.lw(reg::T2, reg::SP, 40);
-    b.asm.nop();
-    b.asm.sll(reg::T0, reg::T2, 11); // chunk * 2048
-    b.asm.sw(reg::S3, reg::SP, 4);
-    b.asm.sw(reg::T0, reg::SP, 8);
-    b.asm.sw(reg::ZERO, reg::SP, 12);
-    b.asm.mov(reg::A0, reg::SP);
-    b.asm.addiu(reg::A1, reg::ZERO, 1);
-    b.jal_reloc(imp_sif_set_dma);
-    b.asm.nop();
-    emit_wait_sif0_idle(&mut b.asm);
-    b.asm.lw(reg::T2, reg::SP, 40);
-    b.asm.nop();
-    b.asm.sll(reg::T0, reg::T2, 11);
-    b.asm.addu(reg::S1, reg::S1, reg::T2);
-    b.asm.subu(reg::S2, reg::S2, reg::T2);
-    b.asm.addu(reg::S3, reg::S3, reg::T0);
-    b.asm.beq(reg::ZERO, reg::ZERO, st_rd_loop);
-    b.asm.nop();
-
-    b.asm.bind(st_read_done);
+    b.asm.addu(reg::S1, reg::S1, reg::S2);
     b.asm.sw(reg::S1, reg::ZERO, STATE_CDVD_STREAM_LSN);
-    b.asm.sw(reg::S4, reg::S0, 0); // sectors read
+    b.asm.sw(reg::S2, reg::S0, 0); // sectors read
     b.asm.sw(reg::ZERO, reg::S0, 4); // SCECdErNO
     b.asm.beq(reg::ZERO, reg::ZERO, ncmd_ret);
     b.asm.nop();
@@ -3942,6 +3887,245 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.lw(reg::S4, reg::SP, 32);
     b.asm.lw(reg::RA, reg::SP, 36);
     b.asm.addiu(reg::SP, reg::SP, 48);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // Helper `sub_cd_read_to_ee($a0 = lbn, $a1 = sectors, $a2 = ee_buf)`:
+    // Reads `sectors` 2048-byte disc sectors starting at `lbn` into EE RAM at
+    // `ee_buf`.
+    // - When `(ee_buf & 0xF) == 0`, streams up to 16 sectors (32 KB) per
+    //   `CDVDMAN 06h` + `SIFMAN 07h` (`attr = 0`) transfer.
+    // - When `(ee_buf & 0xF) != 0` (observed on Final Fantasy X `0x0064fae8`,
+    //   `0x00654ae8`), pulls the 16-byte head and tail quadwords from EE RAM
+    //   via `SIFCMD 17h` (`sceSifGetOtherData`), splices up to 15 sectors per
+    //   chunk into the 32 KB `STATE_CDVD_READ_BUF` at offset `mis = ee_buf & 0xF`,
+    //   and DMAs 16-byte-aligned quadwords back over SIF0 while preserving
+    //   surrounding EE head/tail bytes verbatim.
+    b.asm.bind(sub_cd_read_to_ee);
+    b.asm.addiu(reg::SP, reg::SP, -64);
+    b.asm.sw(reg::S0, reg::SP, 20);
+    b.asm.sw(reg::S1, reg::SP, 24);
+    b.asm.sw(reg::S2, reg::SP, 28);
+    b.asm.sw(reg::S3, reg::SP, 32);
+    b.asm.sw(reg::S4, reg::SP, 36);
+    b.asm.sw(reg::S5, reg::SP, 40);
+    b.asm.sw(reg::S6, reg::SP, 44);
+    b.asm.sw(reg::S7, reg::SP, 48);
+    b.asm.sw(reg::RA, reg::SP, 52);
+    b.asm.mov(reg::S0, reg::A0); // lbn
+    b.asm.mov(reg::S1, reg::A1); // rem_sectors
+    b.asm.mov(reg::S2, reg::A2); // ee_buf
+
+    let rd_ee_ret = b.asm.new_label();
+    let rd_ee_aligned_loop = b.asm.new_label();
+    b.asm.blez(reg::S1, rd_ee_ret);
+    b.asm.nop();
+    b.asm.andi(reg::S3, reg::S2, 0x000F); // mis = ee_buf & 0xF
+    b.asm.lw(reg::S4, reg::ZERO, STATE_CDVD_READ_BUF);
+    b.asm.nop();
+    b.asm.beq(reg::S3, reg::ZERO, rd_ee_aligned_loop);
+    b.asm.nop();
+    b.asm.beq(reg::S4, reg::ZERO, rd_ee_aligned_loop);
+    b.asm.nop();
+
+    // Unaligned EE destination path (`1 <= mis <= 15`, `S4 = 32 KB read_buf`).
+    // Top of `read_buf` holds aligned scratch buffers:
+    //   `S4 + 0x7FA0`: 48 B `SifRpcReceiveData`
+    //   `S4 + 0x7FE0`: 16 B `head_qw`
+    //   `S4 + 0x7FF0`: 16 B `tail_qw`
+    b.asm.addiu(reg::T0, reg::ZERO, -16);
+    b.asm.and(reg::S2, reg::S2, reg::T0); // ee_aligned = ee_buf & !0xF
+
+    // 1. Pull head 16 B at `ee_aligned` into `S4 + 0x7FE0`.
+    b.asm.addiu(reg::A0, reg::S4, 0x7FA0);
+    b.asm.mov(reg::A1, reg::S2);
+    b.asm.addiu(reg::A2, reg::S4, 0x7FE0);
+    b.asm.addiu(reg::A3, reg::ZERO, 16);
+    b.asm.sw(reg::ZERO, reg::SP, 16); // mode = 0
+    b.jal_reloc(imp_get_other_data);
+    b.asm.nop();
+
+    // 2. Pull tail 16 B at `ee_aligned + sectors * 2048` into `S4 + 0x7FF0`.
+    b.asm.sll(reg::T0, reg::S1, 11);
+    b.asm.addiu(reg::A0, reg::S4, 0x7FA0);
+    b.asm.addu(reg::A1, reg::S2, reg::T0);
+    b.asm.addiu(reg::A2, reg::S4, 0x7FF0);
+    b.asm.addiu(reg::A3, reg::ZERO, 16);
+    b.asm.sw(reg::ZERO, reg::SP, 16); // mode = 0
+    b.jal_reloc(imp_get_other_data);
+    b.asm.nop();
+
+    // 3. Seed `read_buf[0..mis]` from `head_qw[0..mis]`.
+    b.asm.addiu(reg::T0, reg::S4, 0x7FE0);
+    b.asm.mov(reg::T1, reg::S4);
+    b.asm.mov(reg::T2, reg::S3);
+    let ua_head_cp = b.asm.here();
+    b.asm.lbu(reg::T3, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.sb(reg::T3, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 1);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, ua_head_cp);
+    b.asm.nop();
+
+    // 4. Stream chunks of up to 15 sectors (`15 * 2048 + 16 = 30736 <= 0x7FA0`).
+    let ua_loop = b.asm.here();
+    b.asm.blez(reg::S1, rd_ee_ret);
+    b.asm.nop();
+    b.asm.addiu(reg::S5, reg::ZERO, 15);
+    b.asm.slt(reg::T0, reg::S1, reg::S5);
+    let ua_cap_ok = b.asm.new_label();
+    b.asm.beq(reg::T0, reg::ZERO, ua_cap_ok);
+    b.asm.nop();
+    b.asm.mov(reg::S5, reg::S1);
+    b.asm.bind(ua_cap_ok);
+
+    // Read `S5` sectors into `read_buf + 16` (16B aligned for fast word copies).
+    b.asm.mov(reg::A0, reg::S0);
+    b.asm.mov(reg::A1, reg::S5);
+    b.asm.addiu(reg::A2, reg::S4, 16);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(imp_cd_read);
+    b.asm.nop();
+
+    // Shift `S6 = S5 * 2048` bytes left from `S4 + 16` to `S4 + mis` (overlap-safe: dst < src).
+    b.asm.sll(reg::S6, reg::S5, 11);
+    b.asm.addiu(reg::T0, reg::S4, 16); // src
+    b.asm.addu(reg::T1, reg::S4, reg::S3); // dst
+    b.asm.mov(reg::T2, reg::S6); // rem bytes
+    b.asm.andi(reg::T3, reg::S3, 3);
+    let ua_shift_byte = b.asm.new_label();
+    let ua_shift_done = b.asm.new_label();
+    b.asm.bne(reg::T3, reg::ZERO, ua_shift_byte);
+    b.asm.nop();
+    let ua_shift_word = b.asm.here();
+    b.asm.lw(reg::T4, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 4);
+    b.asm.sw(reg::T4, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 4);
+    b.asm.addiu(reg::T2, reg::T2, -4);
+    b.asm.bne(reg::T2, reg::ZERO, ua_shift_word);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, ua_shift_done);
+    b.asm.nop();
+
+    b.asm.bind(ua_shift_byte);
+    b.asm.lbu(reg::T4, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.sb(reg::T4, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 1);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, ua_shift_byte);
+    b.asm.nop();
+
+    // If final chunk (`S1 == S5`), append `tail_qw[mis..16]` and DMA `S6 + 16` B;
+    // otherwise DMA `S6` B and carry `read_buf[S6..S6+mis]` into `read_buf[0..mis]`.
+    b.asm.bind(ua_shift_done);
+    b.asm.mov(reg::S7, reg::S6); // dma_bytes = chunk_bytes
+    let ua_do_dma = b.asm.new_label();
+    b.asm.bne(reg::S1, reg::S5, ua_do_dma);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::S4, 0x7FF0);
+    b.asm.addu(reg::T0, reg::T0, reg::S3); // tail_qw + mis
+    b.asm.addu(reg::T1, reg::S4, reg::S6);
+    b.asm.addu(reg::T1, reg::T1, reg::S3); // read_buf + chunk_bytes + mis
+    b.asm.addiu(reg::T2, reg::ZERO, 16);
+    b.asm.subu(reg::T2, reg::T2, reg::S3); // 16 - mis
+    let ua_tail_cp = b.asm.here();
+    b.asm.lbu(reg::T3, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.sb(reg::T3, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 1);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, ua_tail_cp);
+    b.asm.nop();
+    b.asm.addiu(reg::S7, reg::S6, 16); // final chunk includes trailing quadword
+
+    b.asm.bind(ua_do_dma);
+    b.asm.sw(reg::S4, reg::SP, 0); // src = read_buf
+    b.asm.sw(reg::S2, reg::SP, 4); // dest = ee_aligned
+    b.asm.sw(reg::S7, reg::SP, 8); // size
+    b.asm.sw(reg::ZERO, reg::SP, 12); // attr = 0
+    b.asm.mov(reg::A0, reg::SP);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
+
+    b.asm.addu(reg::S0, reg::S0, reg::S5);
+    b.asm.subu(reg::S1, reg::S1, reg::S5);
+    b.asm.addu(reg::S2, reg::S2, reg::S6);
+    b.asm.blez(reg::S1, rd_ee_ret);
+    b.asm.nop();
+
+    // Copy carry bytes `read_buf[chunk_bytes .. chunk_bytes + mis]` -> `read_buf[0..mis]`.
+    b.asm.addu(reg::T0, reg::S4, reg::S6);
+    b.asm.mov(reg::T1, reg::S4);
+    b.asm.mov(reg::T2, reg::S3);
+    let ua_carry_cp = b.asm.here();
+    b.asm.lbu(reg::T3, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.sb(reg::T3, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 1);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, ua_carry_cp);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, ua_loop);
+    b.asm.nop();
+
+    // Aligned fast path (`(ee_buf & 0xF) == 0`, or fallback if `read_buf == 0`):
+    // stream up to 16 sectors (32 KB) per `CDVDMAN 06h` + `SIFMAN 07h` transfer.
+    b.asm.bind(rd_ee_aligned_loop);
+    b.asm.blez(reg::S1, rd_ee_ret);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::ZERO, STATE_CDVD_READ_BUF);
+    b.asm.addiu(reg::S5, reg::ZERO, 16);
+    let nrd_have_buf = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::ZERO, nrd_have_buf);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_CDVD_SECTOR_BUF);
+    b.asm.addiu(reg::S5, reg::ZERO, 1);
+    b.asm.bind(nrd_have_buf);
+    b.asm.slt(reg::T1, reg::S1, reg::S5);
+    let nrd_cap_ok = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::ZERO, nrd_cap_ok);
+    b.asm.nop();
+    b.asm.mov(reg::S5, reg::S1);
+    b.asm.bind(nrd_cap_ok);
+    b.asm.sw(reg::T0, reg::SP, 0); // save buf in SifDmaTransfer.src
+    b.asm.mov(reg::A0, reg::S0);
+    b.asm.mov(reg::A1, reg::S5);
+    b.asm.mov(reg::A2, reg::T0);
+    b.asm.mov(reg::A3, reg::ZERO);
+    b.jal_reloc(imp_cd_read);
+    b.asm.nop();
+    b.asm.sll(reg::T0, reg::S5, 11); // chunk * 2048
+    b.asm.sw(reg::S2, reg::SP, 4);
+    b.asm.sw(reg::T0, reg::SP, 8);
+    b.asm.sw(reg::ZERO, reg::SP, 12);
+    b.asm.mov(reg::A0, reg::SP);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
+    b.asm.sll(reg::T0, reg::S5, 11);
+    b.asm.addu(reg::S0, reg::S0, reg::S5);
+    b.asm.subu(reg::S1, reg::S1, reg::S5);
+    b.asm.addu(reg::S2, reg::S2, reg::T0);
+    b.asm.beq(reg::ZERO, reg::ZERO, rd_ee_aligned_loop);
+    b.asm.nop();
+
+    b.asm.bind(rd_ee_ret);
+    b.asm.lw(reg::S0, reg::SP, 20);
+    b.asm.lw(reg::S1, reg::SP, 24);
+    b.asm.lw(reg::S2, reg::SP, 28);
+    b.asm.lw(reg::S3, reg::SP, 32);
+    b.asm.lw(reg::S4, reg::SP, 36);
+    b.asm.lw(reg::S5, reg::SP, 40);
+    b.asm.lw(reg::S6, reg::SP, 44);
+    b.asm.lw(reg::S7, reg::SP, 48);
+    b.asm.lw(reg::RA, reg::SP, 52);
+    b.asm.addiu(reg::SP, reg::SP, 64);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -5905,6 +6089,29 @@ mod tests {
         assert!(
             pad_words.windows(2).any(|w| w == [lui_t1_8000, ori_t1_0101]),
             "PADMAN must dispatch SDK 1.5 PadPortClose cmd 0x80000101"
+        );
+    }
+
+    #[test]
+    fn cdvdfsv_imports_sifcmd_17h_and_clears_cdinit_tail_words() {
+        let cdvdfsv = relocate_irx_elf(&build_cdvdfsv_irx(), 0x0001_0000).expect("CDVDFSV");
+        let words: Vec<u32> =
+            cdvdfsv.image.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        // `sifcmd` import stub `0x17` (`sceSifGetOtherData`): `jr $ra; addiu $zero, $zero, 0x0017`.
+        let jr_ra = 0x03E0_0008u32;
+        let stub_17 = 0x2400_0017u32;
+        assert!(
+            words.windows(2).any(|w| w == [jr_ra, stub_17]),
+            "CDVDFSV must import sifcmd 17h (sceSifGetOtherData) for unaligned EE staging"
+        );
+        // `lbl_rpc_init` returns 16-bit non-zero versions at `S0+4`/`S0+8` and `0` at `S0+12`.
+        let addiu_t0_0250 = 0x2408_0250u32;
+        let sw_t0_s0_4 = 0xAE08_0004u32;
+        let sw_t0_s0_8 = 0xAE08_0008u32;
+        let sw_zero_s0_12 = 0xAE00_000Cu32;
+        assert!(
+            words.windows(4).any(|w| w == [addiu_t0_0250, sw_t0_s0_4, sw_t0_s0_8, sw_zero_s0_12]),
+            "CDVDFSV 0x80000592 CdInit must return version halfwords at +4/+8 and 0 at +12"
         );
     }
 }
