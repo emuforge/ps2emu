@@ -3921,21 +3921,22 @@ impl Machine {
     }
 
     /// Sideloads an ELF32 little-endian MIPS executable straight into EE main
-    /// RAM (no BIOS required) using default power-on RAM fill (`0`) and
-    /// [`DEFAULT_SIDELOAD_SP`].
+    /// RAM and scratchpad (no BIOS required) using default power-on RAM fill
+    /// (`0`) and [`DEFAULT_SIDELOAD_SP`].
     ///
-    /// Validation completes before resetting or writing RAM, so a refused ELF
-    /// leaves the console unchanged.
+    /// Validation completes before resetting or writing memory, so a refused
+    /// ELF leaves the console unchanged.
     ///
     /// # Errors
     /// Returns [`ElfError`] if the image is not a valid ELF32 little-endian
-    /// MIPS executable targeting EE main RAM.
+    /// MIPS executable targeting EE main RAM and scratchpad.
     pub fn load_elf(&mut self, bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         self.load_elf_with_options(bytes, PowerOn::default(), DEFAULT_SIDELOAD_SP)
     }
 
     /// Sideloads an ELF32 little-endian MIPS executable straight into EE main
-    /// RAM (no BIOS required) with explicit [`PowerOn`] fill and initial `$sp`.
+    /// RAM and scratchpad (no BIOS required) with explicit [`PowerOn`] fill
+    /// and initial `$sp`.
     ///
     /// Configures the Emotion Engine with `pc = e_entry`, `next_pc = e_entry + 4`,
     /// `$sp = initial_sp`, COP0 `Status` in kernel mode with coprocessors 0..2
@@ -3944,7 +3945,7 @@ impl Machine {
     ///
     /// # Errors
     /// Returns [`ElfError`] if the image is not a valid ELF32 little-endian
-    /// MIPS executable targeting EE main RAM.
+    /// MIPS executable targeting EE main RAM and scratchpad.
     pub fn load_elf_with_options(
         &mut self,
         bytes: &[u8],
@@ -3953,7 +3954,7 @@ impl Machine {
     ) -> Result<LoadedElf, ElfError> {
         let _ = elf::parse(bytes)?;
         self.reset(power_on);
-        let loaded = elf::load_into_ram(bytes, &mut self.bus.ram)?;
+        let loaded = elf::load_into_memory(bytes, &mut self.bus.ram, &mut self.bus.scratchpad)?;
         self.ee_jit.invalidate_all();
         self.bus.dma_dirty_pages.clear();
         self.ee.pc = loaded.entry;
@@ -3972,7 +3973,8 @@ impl Machine {
 
     /// Boots our built-in `ps2-bios` on both EE and IOP until its launcher wait
     /// loop, then loads an ELF32 little-endian MIPS executable into EE main RAM
-    /// with EE kernel vectors, syscall table, TLB, and IOP services live.
+    /// and scratchpad with EE kernel vectors, syscall table, TLB, and IOP
+    /// services live.
     ///
     /// Validation completes before resetting or mutating console state, so a
     /// refused ELF leaves the console untouched. Returns `(loaded, exit_pc)`
@@ -3981,7 +3983,7 @@ impl Machine {
     ///
     /// # Errors
     /// Returns [`ElfError`] if the image is not a valid ELF32 little-endian
-    /// MIPS executable targeting EE main RAM.
+    /// MIPS executable targeting EE main RAM and scratchpad.
     ///
     /// # Panics
     /// Panics if the built-in `ps2-bios` fails to reach its launcher wait loop
@@ -4016,7 +4018,7 @@ impl Machine {
             self.sif.smflg,
         );
 
-        let loaded = elf::load_into_ram(bytes, &mut self.bus.ram)?;
+        let loaded = elf::load_into_memory(bytes, &mut self.bus.ram, &mut self.bus.scratchpad)?;
         self.ee_jit.invalidate_all();
         self.bus.dma_dirty_pages.clear();
         self.ee.pc = loaded.entry;
@@ -6072,6 +6074,69 @@ mod tests {
         );
         assert_eq!(u32::from_le_bytes(machine.scratchpad()[0..4].try_into().unwrap()), 15);
         assert_eq!(machine.kputchar_output(), b"OK\n");
+    }
+
+    #[test]
+    fn elf_with_scratchpad_pt_load_and_overlapping_bss_executes_on_interpreter_and_jit() {
+        // Entry at 0x0010_0000 calls a helper at 0x0020_1000 that sits inside a
+        // trailing filesz=0 BSS segment (0x0020_0000..0x0020_2000). The helper
+        // reads an initialized word from scratchpad 0x7000_0000, adds a zeroed
+        // BSS word at 0x7000_0004, writes the sum to 0x0020_0000, and returns.
+        let entry = 0x0010_0000u32;
+        let helper = 0x0020_1000u32;
+        let jal = |target: u32| -> u32 { (3u32 << 26) | ((target >> 2) & 0x03FF_FFFF) };
+        let lw = |rt: u32, rs: u32, imm: i16| -> u32 {
+            (0x23u32 << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
+        };
+        let jr = |rs: u32| -> u32 { (rs << 21) | 8 };
+
+        let main_code = encode_words(&[
+            jal(helper),   // 00: call helper inside overlapped RAM segment
+            0,             // 04: nop
+            beq(0, 0, -1), // 08: spin
+            0,             // 0C: nop
+        ]);
+        let helper_code = encode_words(&[
+            lui(8, 0x7000),  // $t0 = 0x7000_0000 (scratchpad)
+            lw(9, 8, 0),     // $t1 = [0x7000_0000] (initialized = 0x1234_5678)
+            lw(10, 8, 4),    // $t2 = [0x7000_0004] (BSS = 0)
+            addu(11, 9, 10), // $t3 = $t1 + $t2
+            lui(12, 0x0020), // $t4 = 0x0020_0000
+            sw(11, 12, 0),   // [0x0020_0000] = $t3
+            jr(31),          // return
+            0,               // nop
+        ]);
+        let spr_init = 0x1234_5678u32.to_le_bytes();
+        let elf = elf::build_test_elf(
+            entry,
+            &[
+                (entry, &main_code, main_code.len() as u32),
+                (helper, &helper_code, helper_code.len() as u32),
+                (0x0020_0000, &[], 0x2000),
+                (0x7000_0000, &spr_init, 0x100),
+            ],
+        );
+
+        for mode in [CpuMode::Interpreter, CpuMode::Jit] {
+            let mut m = Machine::new(PowerOn { ram_fill: 0xAA, seed: 0 }, false);
+            m.set_cpu_mode(mode);
+            m.load_elf_with_options(&elf, PowerOn { ram_fill: 0xAA, seed: 0 }, DEFAULT_SIDELOAD_SP)
+                .expect("ELF with scratchpad + overlapping BSS loads");
+            let summary = m.run_until_pc(entry + 8, 1, Some(10_000));
+            assert_eq!(summary.stop, StopReason::ReachedPc, "mode={mode:?}");
+            assert_eq!(m.ee.gpr[9].lo_u32(), 0x1234_5678, "mode={mode:?}");
+            assert_eq!(m.ee.gpr[10].lo_u32(), 0, "mode={mode:?}");
+            assert_eq!(
+                u32::from_le_bytes(m.ram()[0x0020_0000..0x0020_0004].try_into().unwrap()),
+                0x1234_5678,
+                "mode={mode:?}"
+            );
+            assert_eq!(
+                u32::from_le_bytes(m.ram()[0x0020_0004..0x0020_0008].try_into().unwrap()),
+                0,
+                "surrounding BSS zeroed, mode={mode:?}"
+            );
+        }
     }
 
     #[test]

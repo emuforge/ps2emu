@@ -1,16 +1,18 @@
-//! ELF32 little-endian MIPS loader for sideloading executables into EE main RAM.
+//! ELF32 little-endian MIPS loader for sideloading executables into EE main RAM
+//! and EE scratchpad RAM.
 //!
 //! Every constant and field layout in this module is from the public Tool
 //! Interface Standard (TIS) Executable and Linking Format (ELF) Specification,
 //! Version 1.2 (May 1995), Book I ("ELF Header" and "Program Header").
 //!
-//! EE virtual-to-physical main RAM address ranges are from ps2tek ("Memory Map")
-//! and [`ps2_ee::kseg_physical`].
+//! EE virtual-to-physical main RAM and scratchpad (`0x7000_0000..0x7000_4000`,
+//! 16 KB) address ranges are from ps2tek ("Memory Map") and
+//! [`ps2_ee::kseg_physical`].
 
 use std::fmt;
 
 use ps2_ee::kseg_physical;
-use ps2_types::map::{REGIONS, Region};
+use ps2_types::map::{REGIONS, Region, SCRATCHPAD_LEN, SCRATCHPAD_VIRTUAL};
 
 /// Minimum size of an `Elf32_Ehdr`, in bytes (TIS ELF v1.2, "ELF Header").
 pub const EHDR_SIZE: usize = 52;
@@ -39,6 +41,21 @@ pub const EE_RAM_LEN: usize = {
     span.len as usize
 };
 
+/// Virtual base address of Emotion Engine scratchpad RAM (`0x7000_0000`, ps2tek "Memory Map").
+pub const EE_SCRATCHPAD_VIRTUAL: u32 = SCRATCHPAD_VIRTUAL;
+
+/// Size of Emotion Engine scratchpad RAM: 16 KB (`ps2_types::map::SCRATCHPAD_LEN`, ps2tek "Memory Map").
+pub const EE_SCRATCHPAD_LEN: usize = SCRATCHPAD_LEN as usize;
+
+/// Destination memory region for a validated `PT_LOAD` segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentTarget {
+    /// Physical byte offset within the 32 MB EE main RAM.
+    Ram(usize),
+    /// Byte offset within the 16 KB EE scratchpad (`0x7000_0000..0x7000_4000`).
+    Scratchpad(usize),
+}
+
 /// A parsed ELF32 file header (TIS ELF v1.2, `Elf32_Ehdr`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ElfHeader {
@@ -63,7 +80,11 @@ pub struct LoadSegment {
     pub vaddr: u32,
     /// Physical address recorded in the header (`p_paddr`).
     pub paddr: u32,
-    /// Physical byte offset in EE main RAM where this segment is copied.
+    /// Destination EE memory region and byte offset (`Ram` or `Scratchpad`).
+    pub target: SegmentTarget,
+    /// Physical byte offset in EE main RAM for [`SegmentTarget::Ram`], or
+    /// `EE_SCRATCHPAD_VIRTUAL + offset` (`0x7000_0000..0x7000_4000`) for
+    /// [`SegmentTarget::Scratchpad`].
     pub ram_offset: usize,
     /// Number of bytes copied from the ELF file (`p_filesz`).
     pub filesz: usize,
@@ -73,25 +94,25 @@ pub struct LoadSegment {
     pub flags: u32,
 }
 
-/// A validated ELF32 MIPS executable ready to load into EE main RAM.
+/// A validated ELF32 MIPS executable ready to load into EE main RAM and scratchpad.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElfImage {
     /// Parsed ELF32 header.
     pub header: ElfHeader,
-    /// Non-empty `PT_LOAD` segments mapped into EE main RAM, in header order.
+    /// Non-empty `PT_LOAD` segments mapped into EE main RAM or scratchpad, in header order.
     pub segments: Vec<LoadSegment>,
 }
 
-/// Summary of an ELF image after it has been copied into EE main RAM.
+/// Summary of an ELF image after it has been copied into EE memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadedElf {
     /// Entry point virtual address (`e_entry`).
     pub entry: u32,
-    /// Number of `PT_LOAD` segments copied into main RAM.
+    /// Number of `PT_LOAD` segments copied into EE main RAM and scratchpad.
     pub segments_loaded: usize,
-    /// Total file bytes copied into main RAM.
+    /// Total file bytes copied into EE main RAM and scratchpad.
     pub bytes_loaded: usize,
-    /// Total BSS tail bytes zero-filled in main RAM.
+    /// Total BSS tail bytes zero-filled in EE main RAM and scratchpad.
     pub bss_bytes: usize,
 }
 
@@ -134,7 +155,7 @@ pub enum ElfError {
         /// Program header index.
         index: usize,
     },
-    /// A `PT_LOAD` segment does not fit inside the 32 MB EE main RAM.
+    /// A `PT_LOAD` segment does not fit inside EE main RAM or EE scratchpad.
     SegmentOutOfRam {
         /// Program header index.
         index: usize,
@@ -147,6 +168,17 @@ pub enum ElfError {
     NoLoadableSegments,
     /// Destination RAM buffer does not match the 32 MB EE main RAM size.
     WrongRamSize(usize),
+    /// Destination scratchpad buffer does not match the 16 KB EE scratchpad size.
+    WrongScratchpadSize(usize),
+    /// [`load_into_ram`] was called on an ELF containing a scratchpad `PT_LOAD` segment.
+    ScratchpadBufferRequired {
+        /// Program header index.
+        index: usize,
+        /// `p_vaddr`.
+        vaddr: u32,
+        /// `p_memsz`.
+        memsz: u32,
+    },
 }
 
 impl fmt::Display for ElfError {
@@ -179,10 +211,17 @@ impl fmt::Display for ElfError {
             }
             Self::SegmentOutOfRam { index, vaddr, memsz } => write!(
                 f,
-                "ELF segment {index} (vaddr 0x{vaddr:08x}, memsz 0x{memsz:x}) is outside EE main RAM"
+                "ELF segment {index} (vaddr 0x{vaddr:08x}, memsz 0x{memsz:x}) is outside EE main RAM and scratchpad"
             ),
             Self::NoLoadableSegments => write!(f, "ELF has no non-empty PT_LOAD segments"),
             Self::WrongRamSize(n) => write!(f, "EE RAM buffer is {n} bytes; expected {EE_RAM_LEN}"),
+            Self::WrongScratchpadSize(n) => {
+                write!(f, "EE scratchpad buffer is {n} bytes; expected {EE_SCRATCHPAD_LEN}")
+            }
+            Self::ScratchpadBufferRequired { index, vaddr, memsz } => write!(
+                f,
+                "ELF segment {index} (vaddr 0x{vaddr:08x}, memsz 0x{memsz:x}) targets EE scratchpad; use load_into_memory"
+            ),
         }
     }
 }
@@ -218,6 +257,34 @@ pub const fn virtual_ram_offset(vaddr: u32, len: u32) -> Option<usize> {
         || (vaddr >= 0xA000_0000 && end <= 0xA000_0000 + ram_len)
     {
         return Some(kseg_physical(vaddr) as usize);
+    }
+    None
+}
+
+/// Maps an EE virtual address range `[vaddr, vaddr + len)` into a byte offset
+/// inside the 16 KB EE scratchpad (`0x7000_0000..0x7000_4000`, ps2tek
+/// "Memory Map").
+#[must_use]
+pub const fn virtual_scratchpad_offset(vaddr: u32, len: u32) -> Option<usize> {
+    let Some(end) = vaddr.checked_add(len) else {
+        return None;
+    };
+    if vaddr >= SCRATCHPAD_VIRTUAL && end <= SCRATCHPAD_VIRTUAL + SCRATCHPAD_LEN {
+        Some((vaddr - SCRATCHPAD_VIRTUAL) as usize)
+    } else {
+        None
+    }
+}
+
+/// Maps an EE virtual address range `[vaddr, vaddr + len)` into either EE main
+/// RAM ([`SegmentTarget::Ram`]) or EE scratchpad ([`SegmentTarget::Scratchpad`]).
+#[must_use]
+pub const fn virtual_segment_target(vaddr: u32, len: u32) -> Option<SegmentTarget> {
+    if let Some(off) = virtual_ram_offset(vaddr, len) {
+        return Some(SegmentTarget::Ram(off));
+    }
+    if let Some(off) = virtual_scratchpad_offset(vaddr, len) {
+        return Some(SegmentTarget::Scratchpad(off));
     }
     None
 }
@@ -350,8 +417,12 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
         {
             continue;
         }
-        let Some(ram_offset) = virtual_ram_offset(p_vaddr, p_memsz) else {
+        let Some(target) = virtual_segment_target(p_vaddr, p_memsz) else {
             return Err(ElfError::SegmentOutOfRam { index, vaddr: p_vaddr, memsz: p_memsz });
+        };
+        let ram_offset = match target {
+            SegmentTarget::Ram(off) => off,
+            SegmentTarget::Scratchpad(off) => (SCRATCHPAD_VIRTUAL as usize) + off,
         };
         let memsz = usize::try_from(p_memsz).map_err(|_| ElfError::SegmentOutOfRam {
             index,
@@ -362,6 +433,7 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
             file_offset,
             vaddr: p_vaddr,
             paddr: p_paddr,
+            target,
             ram_offset,
             filesz,
             memsz,
@@ -376,38 +448,120 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
     Ok(ElfImage { header: ElfHeader { entry, phoff, flags, phentsize, phnum }, segments })
 }
 
-/// Validates and copies an ELF32 MIPS executable into the 32 MB EE main RAM.
+/// Copies a validated [`ElfImage`] into EE main RAM and scratchpad in two passes:
 ///
-/// Validation completes before any byte of `ram` is written, so a refused ELF
-/// leaves `ram` untouched. Bytes between `p_filesz` and `p_memsz` are zeroed as
-/// required by TIS ELF v1.2 ("Program Header").
+/// 1. Zero every segment's BSS tail (`p_filesz..p_memsz`).
+/// 2. Copy every segment's initialized file bytes (`0..p_filesz`).
+///
+/// Doing BSS zeroing before file-data copies gives identical bytes for disjoint
+/// segments while preventing a trailing `p_filesz == 0` reservation/BSS segment
+/// that overlaps an earlier initialized `PT_LOAD` segment from wiping its code
+/// or data (observed on *Tekken 5* `SLUS-21059`: segment 3 at
+/// `0x00d05700..0x00d56800` with `filesz = 0x51100` followed by segment 4 at
+/// `0x00488000..0x01bca460` with `filesz = 0`).
+fn copy_segments(
+    bytes: &[u8],
+    image: &ElfImage,
+    ram: &mut [u8],
+    mut scratchpad: Option<&mut [u8]>,
+) -> LoadedElf {
+    let mut bss_bytes = 0usize;
+    for seg in &image.segments {
+        let bss = seg.memsz - seg.filesz;
+        if bss > 0 {
+            match seg.target {
+                SegmentTarget::Ram(off) => {
+                    ram[off + seg.filesz..off + seg.memsz].fill(0);
+                }
+                SegmentTarget::Scratchpad(off) => {
+                    if let Some(spr) = scratchpad.as_deref_mut() {
+                        spr[off + seg.filesz..off + seg.memsz].fill(0);
+                    }
+                }
+            }
+            bss_bytes += bss;
+        }
+    }
+
+    let mut bytes_loaded = 0usize;
+    for seg in &image.segments {
+        if seg.filesz > 0 {
+            let src = &bytes[seg.file_offset..seg.file_offset + seg.filesz];
+            match seg.target {
+                SegmentTarget::Ram(off) => {
+                    ram[off..off + seg.filesz].copy_from_slice(src);
+                }
+                SegmentTarget::Scratchpad(off) => {
+                    if let Some(spr) = scratchpad.as_deref_mut() {
+                        spr[off..off + seg.filesz].copy_from_slice(src);
+                    }
+                }
+            }
+            bytes_loaded += seg.filesz;
+        }
+    }
+
+    LoadedElf {
+        entry: image.header.entry,
+        segments_loaded: image.segments.len(),
+        bytes_loaded,
+        bss_bytes,
+    }
+}
+
+/// Validates and copies an ELF32 MIPS executable into EE main RAM (32 MB) and
+/// EE scratchpad RAM (16 KB at `0x7000_0000..0x7000_4000`).
+///
+/// Validation completes before any byte of `ram` or `scratchpad` is written, so
+/// a refused ELF leaves both buffers untouched. Bytes between `p_filesz` and
+/// `p_memsz` are zeroed before file bytes are copied (TIS ELF v1.2, "Program
+/// Header").
 ///
 /// # Errors
-/// Returns an [`ElfError`] if `ram.len() != EE_RAM_LEN` or if [`parse`] refuses
-/// the image.
+/// Returns an [`ElfError`] if `ram.len() != EE_RAM_LEN`,
+/// `scratchpad.len() != EE_SCRATCHPAD_LEN`, or [`parse`] refuses the image.
+pub fn load_into_memory(
+    bytes: &[u8],
+    ram: &mut [u8],
+    scratchpad: &mut [u8],
+) -> Result<LoadedElf, ElfError> {
+    if ram.len() != EE_RAM_LEN {
+        return Err(ElfError::WrongRamSize(ram.len()));
+    }
+    if scratchpad.len() != EE_SCRATCHPAD_LEN {
+        return Err(ElfError::WrongScratchpadSize(scratchpad.len()));
+    }
+    let image = parse(bytes)?;
+    Ok(copy_segments(bytes, &image, ram, Some(scratchpad)))
+}
+
+/// Validates and copies a main-RAM-only ELF32 MIPS executable into the 32 MB
+/// EE main RAM.
+///
+/// Validation completes before any byte of `ram` is written, so a refused ELF
+/// leaves `ram` untouched. ELFs containing `PT_LOAD` segments targeting EE
+/// scratchpad (`0x7000_0000..0x7000_4000`) are refused with
+/// [`ElfError::ScratchpadBufferRequired`]; use [`load_into_memory`] to load
+/// them.
+///
+/// # Errors
+/// Returns an [`ElfError`] if `ram.len() != EE_RAM_LEN`, if [`parse`] refuses
+/// the image, or if any `PT_LOAD` segment targets EE scratchpad.
 pub fn load_into_ram(bytes: &[u8], ram: &mut [u8]) -> Result<LoadedElf, ElfError> {
     if ram.len() != EE_RAM_LEN {
         return Err(ElfError::WrongRamSize(ram.len()));
     }
     let image = parse(bytes)?;
-    let mut bytes_loaded = 0usize;
-    let mut bss_bytes = 0usize;
-    for seg in &image.segments {
-        let src = &bytes[seg.file_offset..seg.file_offset + seg.filesz];
-        ram[seg.ram_offset..seg.ram_offset + seg.filesz].copy_from_slice(src);
-        let bss = seg.memsz - seg.filesz;
-        if bss > 0 {
-            ram[seg.ram_offset + seg.filesz..seg.ram_offset + seg.memsz].fill(0);
+    for (index, seg) in image.segments.iter().enumerate() {
+        if matches!(seg.target, SegmentTarget::Scratchpad(_)) {
+            return Err(ElfError::ScratchpadBufferRequired {
+                index,
+                vaddr: seg.vaddr,
+                memsz: seg.memsz as u32,
+            });
         }
-        bytes_loaded += seg.filesz;
-        bss_bytes += bss;
     }
-    Ok(LoadedElf {
-        entry: image.header.entry,
-        segments_loaded: image.segments.len(),
-        bytes_loaded,
-        bss_bytes,
-    })
+    Ok(copy_segments(bytes, &image, ram, None))
 }
 
 /// Builds a minimal valid ELF32 little-endian MIPS executable for tests.
@@ -527,5 +681,152 @@ mod tests {
             parse(&elf),
             Err(ElfError::FileSizeExceedsMemSize { index: 0, filesz: 8, memsz: 4 })
         );
+    }
+
+    #[test]
+    fn scratchpad_virtual_address_mapping_checks_16kb_bounds() {
+        assert_eq!(virtual_scratchpad_offset(0x7000_0000, 0x2720), Some(0));
+        assert_eq!(virtual_scratchpad_offset(0x7000_0000, 0x4000), Some(0));
+        assert_eq!(virtual_scratchpad_offset(0x7000_1000, 0x3000), Some(0x1000));
+        assert_eq!(virtual_scratchpad_offset(0x7000_0000, 0x4001), None);
+        assert_eq!(virtual_scratchpad_offset(0x7000_3FF0, 0x20), None);
+        assert_eq!(virtual_scratchpad_offset(0x6FFF_FFFC, 4), None);
+        assert_eq!(virtual_scratchpad_offset(0x7000_4000, 4), None);
+        assert_eq!(virtual_scratchpad_offset(0xFFFF_FFFC, 8), None);
+
+        assert_eq!(
+            virtual_segment_target(0x0010_0000, 0x100),
+            Some(SegmentTarget::Ram(0x0010_0000))
+        );
+        assert_eq!(
+            virtual_segment_target(0x7000_0080, 0x6B8),
+            Some(SegmentTarget::Scratchpad(0x80))
+        );
+        assert_eq!(virtual_segment_target(0x7000_0000, 0x4001), None);
+    }
+
+    #[test]
+    fn scratchpad_pt_load_segments_load_data_and_zero_bss_in_load_into_memory() {
+        let code = [0x08, 0x00, 0xE0, 0x03, 0x00, 0x00, 0x00, 0x00];
+        let spr_data = [0xDE, 0xAD, 0xBE, 0xEF];
+        let elf = build_test_elf(
+            0x0010_0000,
+            &[(0x0010_0000, &code, 16), (0x7000_0000, &[], 0x6B8), (0x7000_1000, &spr_data, 0x20)],
+        );
+        let parsed = parse(&elf).expect("scratchpad segments parse cleanly");
+        assert_eq!(parsed.segments.len(), 3);
+        assert_eq!(parsed.segments[0].target, SegmentTarget::Ram(0x0010_0000));
+        assert_eq!(parsed.segments[1].target, SegmentTarget::Scratchpad(0));
+        assert_eq!(parsed.segments[1].ram_offset, 0x7000_0000);
+        assert_eq!(parsed.segments[2].target, SegmentTarget::Scratchpad(0x1000));
+        assert_eq!(parsed.segments[2].ram_offset, 0x7000_1000);
+
+        let mut ram = vec![0xAA; EE_RAM_LEN];
+        let mut spr = vec![0xBB; EE_SCRATCHPAD_LEN];
+        let info = load_into_memory(&elf, &mut ram, &mut spr).expect("loads into RAM + SPR");
+        assert_eq!(
+            info,
+            LoadedElf {
+                entry: 0x0010_0000,
+                segments_loaded: 3,
+                bytes_loaded: 12,
+                bss_bytes: 8 + 0x6B8 + 0x1C,
+            }
+        );
+        assert_eq!(&ram[0x0010_0000..0x0010_0008], &code);
+        assert_eq!(&ram[0x0010_0008..0x0010_0010], &[0u8; 8]);
+        assert!(spr[0..0x6B8].iter().all(|&b| b == 0));
+        assert_eq!(spr[0x6B8], 0xBB);
+        assert_eq!(&spr[0x1000..0x1004], &spr_data);
+        assert!(spr[0x1004..0x1020].iter().all(|&b| b == 0));
+        assert_eq!(spr[0x1020], 0xBB);
+
+        // Legacy RAM-only loader refuses scratchpad segments atomically.
+        let mut ram_only = vec![0xCC; EE_RAM_LEN];
+        assert_eq!(
+            load_into_ram(&elf, &mut ram_only),
+            Err(ElfError::ScratchpadBufferRequired { index: 1, vaddr: 0x7000_0000, memsz: 0x6B8 })
+        );
+        assert_eq!(&ram_only[0x0010_0000..0x0010_0008], &[0xCC; 8]);
+    }
+
+    #[test]
+    fn load_into_memory_validates_atomically_before_writing_ram_or_scratchpad() {
+        let mut ram = vec![0x55; EE_RAM_LEN];
+        let mut spr = vec![0x66; EE_SCRATCHPAD_LEN];
+
+        let bad_spr_size = build_test_elf(
+            0x0010_0000,
+            &[(0x7000_0000, &[1, 2, 3, 4], 4), (0x7000_2000, &[], 0x2001)],
+        );
+        assert_eq!(
+            load_into_memory(&bad_spr_size, &mut ram, &mut spr),
+            Err(ElfError::SegmentOutOfRam { index: 1, vaddr: 0x7000_2000, memsz: 0x2001 })
+        );
+        assert_eq!(&spr[0..4], &[0x66; 4]);
+
+        let valid = build_test_elf(0x0010_0000, &[(0x0010_0000, &[1, 2, 3, 4], 4)]);
+        let mut short_spr = vec![0x77; EE_SCRATCHPAD_LEN - 1];
+        assert_eq!(
+            load_into_memory(&valid, &mut ram, &mut short_spr),
+            Err(ElfError::WrongScratchpadSize(EE_SCRATCHPAD_LEN - 1))
+        );
+        assert_eq!(&ram[0x0010_0000..0x0010_0004], &[0x55; 4]);
+    }
+
+    #[test]
+    fn trailing_overlapping_bss_segment_does_not_wipe_earlier_initialized_segment() {
+        // Mirrors retail packed ELF layouts (e.g. Tekken 5 SLUS-21059) where an
+        // initialized PT_LOAD segment sits inside a trailing filesz=0 BSS
+        // reservation segment.
+        let payload = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let spr_payload = [0xA1, 0xB2, 0xC3, 0xD4];
+        let elf = build_test_elf(
+            0x0010_0000,
+            &[
+                (0x0010_0000, &[0x00, 0x00, 0x00, 0x00], 4),
+                (0x00D0_5700, &payload, payload.len() as u32),
+                (0x0048_8000, &[], 0x0090_0000),
+                (0x7000_0100, &spr_payload, spr_payload.len() as u32),
+                (0x7000_0000, &[], 0x400),
+            ],
+        );
+        let mut ram = vec![0xEE; EE_RAM_LEN];
+        let mut spr = vec![0xDD; EE_SCRATCHPAD_LEN];
+
+        let info = load_into_memory(&elf, &mut ram, &mut spr).expect("overlapping segments load");
+        assert_eq!(info.segments_loaded, 5);
+        assert_eq!(info.bytes_loaded, 4 + payload.len() + spr_payload.len());
+        // Initialized payload in RAM is preserved while surrounding BSS is zeroed.
+        assert_eq!(&ram[0x00D0_5700..0x00D0_5708], &payload);
+        assert_eq!(ram[0x0048_8000], 0);
+        assert_eq!(ram[0x00D0_56FF], 0);
+        assert_eq!(ram[0x00D0_5708], 0);
+        assert_eq!(ram[0x00D8_7FFF], 0);
+        assert_eq!(ram[0x00D8_8000], 0xEE);
+        // Same guarantee inside EE scratchpad.
+        assert_eq!(&spr[0x0100..0x0104], &spr_payload);
+        assert_eq!(spr[0x0000], 0);
+        assert_eq!(spr[0x00FF], 0);
+        assert_eq!(spr[0x0104], 0);
+        assert_eq!(spr[0x03FF], 0);
+        assert_eq!(spr[0x0400], 0xDD);
+    }
+
+    #[test]
+    fn load_into_ram_also_preserves_initialized_segment_overlapped_by_bss() {
+        let payload = [0x10, 0x20, 0x30, 0x40];
+        let elf = build_test_elf(
+            0x0010_0000,
+            &[(0x0010_0000, &[0; 4], 4), (0x0020_0100, &payload, 4), (0x0020_0000, &[], 0x400)],
+        );
+        let mut ram = vec![0xFF; EE_RAM_LEN];
+        load_into_ram(&elf, &mut ram).expect("RAM-only ELF with overlapping BSS loads");
+        assert_eq!(&ram[0x0020_0100..0x0020_0104], &payload);
+        assert_eq!(ram[0x0020_0000], 0);
+        assert_eq!(ram[0x0020_00FF], 0);
+        assert_eq!(ram[0x0020_0104], 0);
+        assert_eq!(ram[0x0020_03FF], 0);
+        assert_eq!(ram[0x0020_0400], 0xFF);
     }
 }

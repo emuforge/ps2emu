@@ -459,7 +459,8 @@ fn overlay_user_elf(
 ) -> Result<LoadedElf, String> {
     let _ = validate_user_elf(elf_bytes)?;
     let loaded =
-        elf::load_into_ram(elf_bytes, &mut machine.bus.ram).map_err(|e| format!("refused: {e}"))?;
+        elf::load_into_memory(elf_bytes, &mut machine.bus.ram, &mut machine.bus.scratchpad)
+            .map_err(|e| format!("refused: {e}"))?;
     invalidate_ee_caches(machine, |phys| (EE_USER_RAM_BASE..EE_RAM_END).contains(&phys));
     machine.invalidate_jit();
     machine.ee.pc = loaded.entry;
@@ -548,7 +549,8 @@ fn launch_user_elf_in_firmware(
     // passing `argc = 1, argv = [boot_path, NULL]` when booting a disc image so games
     // that inspect `argv[0]` (e.g. `cdrom0:\SLUS_...;1`) never dereference NULL.
     let loaded =
-        elf::load_into_ram(elf_bytes, &mut machine.bus.ram).map_err(|e| format!("refused: {e}"))?;
+        elf::load_into_memory(elf_bytes, &mut machine.bus.ram, &mut machine.bus.scratchpad)
+            .map_err(|e| format!("refused: {e}"))?;
     let mut argc_val = 0u32;
     let mut argv_val = 0u32;
     if let Some(path) = boot_path {
