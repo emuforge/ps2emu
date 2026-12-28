@@ -1730,6 +1730,17 @@ impl Asm {
         self.fixups.push(Fixup { offset, label, kind: FixupKind::Tbz14 });
     }
 
+    /// Long-range `TBZ Wt, #bit, <label>` (`bit < 32`) using `TST Wt, #(1 << bit)` +
+    /// `B.EQ <label>` (PC-relative ±1 MiB `Cond19` range instead of `TBZ`'s ±32 KiB `imm14`).
+    /// Clobbers NZCV flags.
+    #[inline]
+    pub fn tbz_far(&mut self, rt: Reg, bit: u8, label: Label) {
+        assert!(bit < 32, "tbz_far bit out of range: {bit}");
+        let ok = self.try_tst_imm32(rt, 1u32 << bit);
+        debug_assert!(ok, "single-bit mask must always encode in logical imm32");
+        self.b_cond(Cond::Eq, label);
+    }
+
     // -------------------------------------------------------------------------
     // GPR Loads & Stores (Unsigned Scaled Offset, Unscaled LDUR/STUR, Reg Offset, Pairs)
     // -------------------------------------------------------------------------

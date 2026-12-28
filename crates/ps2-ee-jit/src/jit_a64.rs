@@ -5496,7 +5496,7 @@ fn emit_ram_address(a: &mut Asm, cur_pc: u32, align_mask: u32, kuseg_ram: bool, 
     let outside = OUTSIDE | align_mask;
     let encoded = if cur_pc >= KSEG0 {
         if !kuseg_ram {
-            a.tbz(SCR0, 31, lbl_cold);
+            a.tbz_far(SCR0, 31, lbl_cold);
         }
         a.try_and_imm32(SCR1, SCR0, !KSEG0) && a.try_tst_imm32(SCR1, outside)
     } else if kuseg_ram {
@@ -5536,7 +5536,7 @@ fn emit_cold_addr_dispatch(
     a.cmp_reg32(SCR2, SCR3);
     a.b_cond(Cond::Cs, lbl_check_kseg);
     a.ldrb_imm(SCR1, REG_CTX, OFF_FAST_RAM_FLAGS);
-    a.tbz(SCR1, 5, lbl_slow);
+    a.tbz_far(SCR1, 5, lbl_slow);
     a.b(lbl_io);
 
     // 2. KSEG0/KSEG1 (`0x8000_0000..0xBFFF_FFFF`, i.e. top 2 bits == 0b10).
@@ -5545,7 +5545,7 @@ fn emit_cold_addr_dispatch(
     a.cmp_imm32(SCR1, 2);
     a.b_cond(Cond::Ne, lbl_check_uncached);
     a.ldrb_imm(SCR1, REG_CTX, OFF_FAST_RAM_FLAGS);
-    a.tbz(SCR1, 2, lbl_slow);
+    a.tbz_far(SCR1, 2, lbl_slow);
     let _ = a.try_and_imm32(SCR2, SCR0, 0x1FFF_FFFF);
     a.mov_imm32(SCR3, RAM_LEN as u32);
     a.cmp_reg32(SCR2, SCR3);
@@ -5570,7 +5570,7 @@ fn emit_cold_addr_dispatch(
     a.cmp_reg32(SCR2, SCR3);
     a.b_cond(Cond::Cs, lbl_check_ucab);
     a.ldrb_imm(SCR1, REG_CTX, OFF_FAST_RAM_FLAGS);
-    a.tbz(SCR1, 1, lbl_slow);
+    a.tbz_far(SCR1, 1, lbl_slow);
     a.mov_reg32(SCR0, SCR2);
     a.b(lbl_ram);
 
@@ -5582,7 +5582,7 @@ fn emit_cold_addr_dispatch(
     a.cmp_reg32(SCR2, SCR3);
     a.b_cond(Cond::Cs, lbl_check_spr);
     a.ldrb_imm(SCR1, REG_CTX, OFF_FAST_RAM_FLAGS);
-    a.tbz(SCR1, 4, lbl_slow);
+    a.tbz_far(SCR1, 4, lbl_slow);
     a.mov_imm32(SCR1, 0x0010_0000);
     a.add_reg32(SCR0, SCR2, SCR1);
     a.b(lbl_ram);
@@ -5595,7 +5595,7 @@ fn emit_cold_addr_dispatch(
     a.cmp_reg32(SCR2, SCR3);
     a.b_cond(Cond::Cs, lbl_slow);
     a.ldrb_imm(SCR1, REG_CTX, OFF_FAST_RAM_FLAGS);
-    a.tbz(SCR1, 3, lbl_slow); // the TLB maps the scratchpad
+    a.tbz_far(SCR1, 3, lbl_slow); // the TLB maps the scratchpad
     a.mov_reg32(SCR0, SCR2);
     a.b(lbl_spr);
 }
@@ -6637,7 +6637,7 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
         a.cmp_reg32(SCR0, SCR1);
         a.b_cond(Cond::Cs, lbl_not_kuseg);
         a.ldrb_imm(SCR1, REG_CTX, OFF_FAST_RAM_FLAGS);
-        a.tbz(SCR1, 0, stub.lbl_slow);
+        a.tbz_far(SCR1, 0, stub.lbl_slow);
         a.b(stub.lbl_ram);
         a.bind(lbl_not_kuseg);
     }
