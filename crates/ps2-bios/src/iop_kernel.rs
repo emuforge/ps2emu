@@ -16,7 +16,7 @@
 //! here and in `docs/hw/bios.md`.
 
 use crate::iop_boot::{
-    STATE_MODLOAD_GP_TABLE, STATE_REBOOT_CMD, STATE_REBOOT_MODE, STATE_REBOOT_RP_VER,
+    PT_IOPMOD, STATE_MODLOAD_GP_TABLE, STATE_REBOOT_CMD, STATE_REBOOT_MODE, STATE_REBOOT_RP_VER,
     STATE_UDNL_IMG_COUNT, STATE_UDNL_IMG_TABLE, emit_overlay_romdir_find_subroutine,
     emit_scan_irx_phdrs_subroutine,
 };
@@ -43,9 +43,9 @@ use crate::iop_state::{
 };
 use crate::irx::{
     EXPORT_MAGIC, EXPORT_NAME_CDVDMAN, EXPORT_NAME_DMACMAN, EXPORT_NAME_EXCEPMAN,
-    EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LOADCORE, EXPORT_NAME_MODLOAD,
-    EXPORT_NAME_SECRMAN, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN, EXPORT_NAME_SYSMEM,
-    EXPORT_NAME_THBASE, EXPORT_NAME_THSEMAP, EXPORT_NAME_TIMRMAN, IrxBuilder,
+    EXPORT_NAME_HEAPLIB, EXPORT_NAME_INTRMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LOADCORE,
+    EXPORT_NAME_MODLOAD, EXPORT_NAME_SECRMAN, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN,
+    EXPORT_NAME_SYSMEM, EXPORT_NAME_THBASE, EXPORT_NAME_THSEMAP, EXPORT_NAME_TIMRMAN, IrxBuilder,
 };
 use crate::mips::{Label, cop0, reg};
 use crate::sif_rpc::{
@@ -84,6 +84,12 @@ pub fn build_sysmem_irx() -> Vec<u8> {
     let lbl_query_size = b.asm.new_label();
     let lbl_kprintf = b.asm.new_label();
     let lbl_kprintf_set = b.asm.new_label();
+    let lbl_hl_ret_zero = b.asm.new_label();
+    let lbl_hl_create = b.asm.new_label();
+    let lbl_hl_delete = b.asm.new_label();
+    let lbl_hl_alloc = b.asm.new_label();
+    let lbl_hl_free = b.asm.new_label();
+    let lbl_hl_total_free = b.asm.new_label();
     let sub_first_fit = b.asm.new_label();
 
     let exports = sparse_exports(&[
@@ -100,6 +106,19 @@ pub fn build_sysmem_irx() -> Vec<u8> {
     ]);
     let exp_tbl = b.emit_export_table(EXPORT_NAME_SYSMEM, 0x0101, &exports);
 
+    // `HEAPLIB` (`v0101`, `ps2tek`, "BIOS IOP HEAPLIB"): co-resident with
+    // `SYSMEM` so its `04h..=08h` exports are available from early IOP boot
+    // without requiring an extra `IOPBTCONF` module entry.
+    let heap_exports = sparse_exports(&[
+        (0x00, lbl_hl_ret_zero),
+        (0x04, lbl_hl_create),
+        (0x05, lbl_hl_delete),
+        (0x06, lbl_hl_alloc),
+        (0x07, lbl_hl_free),
+        (0x08, lbl_hl_total_free),
+    ]);
+    let heap_exp_tbl = b.emit_export_table(EXPORT_NAME_HEAPLIB, 0x0101, &heap_exports);
+
     // 00h _start(mem_size)
     b.asm.bind(lbl_start);
     b.asm.sw(reg::A0, reg::ZERO, STATE_SYSMEM_TOTAL);
@@ -108,6 +127,11 @@ pub fn build_sysmem_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.sw(reg::T1, reg::T0, 4);
     b.asm.sw(reg::T0, reg::ZERO, STATE_LC_EXPORT_HEAD);
+    // Register `"heaplib"` (`v0101`) right behind `"sysmem"` so `"sysmem"`
+    // remains the first node while `"heaplib"` is linked for all modules.
+    b.la_reloc(reg::T2, heap_exp_tbl);
+    b.asm.sw(reg::T1, reg::T2, 4);
+    b.asm.sw(reg::T2, reg::T0, 4);
     b.asm.addiu(reg::V0, reg::ZERO, SYSMEM_TABLE_ADDR);
     b.asm.jr(reg::RA);
     b.asm.nop();
@@ -512,6 +536,320 @@ pub fn build_sysmem_irx() -> Vec<u8> {
     b.asm.bind(lbl_kprintf_set);
     b.asm.sw(reg::A0, reg::ZERO, STATE_SYSMEM_KPRINTF_FN);
     b.asm.sw(reg::A1, reg::ZERO, STATE_SYSMEM_KPRINTF_CTX);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // HEAPLIB 00h: no-op returning 0.
+    b.asm.bind(lbl_hl_ret_zero);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // HEAPLIB 04h CreateHeap($a0 = heapblocksize, $a1 = flag) -> heap handle.
+    // Allocates a 256-byte-rounded SYSMEM block with a 16-byte heap header
+    // `{ magic="HEAP", total_size, flag, first_chunk }` followed by a single
+    // free 16-byte-aligned doubly linked chunk `{ size, used, next, prev }`.
+    // Exact retail `flag` bit meanings are not known (`docs/hw/bios.md`).
+    const HEAP_MAGIC: u32 = 0x4845_4150;
+    b.asm.bind(lbl_hl_create);
+    b.asm.addiu(reg::SP, reg::SP, -24);
+    b.asm.sw(reg::S0, reg::SP, 0);
+    b.asm.sw(reg::S1, reg::SP, 4);
+    b.asm.sw(reg::RA, reg::SP, 8);
+    let hl_cr_fail = b.asm.new_label();
+    b.asm.bltz(reg::A0, hl_cr_fail);
+    b.asm.nop();
+    let hl_cr_nonzero = b.asm.new_label();
+    let hl_cr_alloc = b.asm.new_label();
+    b.asm.bne(reg::A0, reg::ZERO, hl_cr_nonzero);
+    b.asm.nop();
+    b.asm.addiu(reg::S0, reg::ZERO, 256);
+    b.asm.beq(reg::ZERO, reg::ZERO, hl_cr_alloc);
+    b.asm.nop();
+    b.asm.bind(hl_cr_nonzero);
+    b.asm.addiu(reg::T0, reg::A0, 287); // +32 header overhead +255 round-up
+    b.asm.addiu(reg::T1, reg::ZERO, -256);
+    b.asm.and(reg::S0, reg::T0, reg::T1);
+    b.asm.blez(reg::S0, hl_cr_fail);
+    b.asm.nop();
+    b.asm.bind(hl_cr_alloc);
+    b.asm.mov(reg::S1, reg::A1); // flag
+    b.asm.mov(reg::A0, reg::ZERO); // mode 0 (first-fit)
+    b.asm.mov(reg::A1, reg::S0);
+    b.asm.mov(reg::A2, reg::ZERO);
+    b.jal_reloc(lbl_alloc);
+    b.asm.nop();
+    b.asm.beq(reg::V0, reg::ZERO, hl_cr_fail);
+    b.asm.nop();
+    b.asm.li32(reg::T0, HEAP_MAGIC);
+    b.asm.addiu(reg::T1, reg::V0, 16); // first_chunk
+    b.asm.addiu(reg::T2, reg::S0, -32); // initial free payload size
+    b.asm.sw(reg::T0, reg::V0, 0); // magic
+    b.asm.sw(reg::S0, reg::V0, 4); // total_size
+    b.asm.sw(reg::S1, reg::V0, 8); // flag
+    b.asm.sw(reg::T1, reg::V0, 12); // first_chunk
+    b.asm.sw(reg::T2, reg::T1, 0); // chunk.size
+    b.asm.sw(reg::ZERO, reg::T1, 4); // chunk.used = 0
+    b.asm.sw(reg::ZERO, reg::T1, 8); // chunk.next = 0
+    b.asm.sw(reg::ZERO, reg::T1, 12); // chunk.prev = 0
+    let hl_cr_ret = b.asm.new_label();
+    b.asm.beq(reg::ZERO, reg::ZERO, hl_cr_ret);
+    b.asm.nop();
+    b.asm.bind(hl_cr_fail);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.bind(hl_cr_ret);
+    b.asm.lw(reg::S0, reg::SP, 0);
+    b.asm.lw(reg::S1, reg::SP, 4);
+    b.asm.lw(reg::RA, reg::SP, 8);
+    b.asm.addiu(reg::SP, reg::SP, 24);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // HEAPLIB 05h DeleteHeap($a0 = heap) -> 0 on success, -1 on error.
+    b.asm.bind(lbl_hl_delete);
+    let hl_del_fail = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, hl_del_fail);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::A0, 0);
+    b.asm.li32(reg::T1, HEAP_MAGIC); // fills load-delay slot of $t0
+    b.asm.bne(reg::T0, reg::T1, hl_del_fail);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::A0, 0);
+    b.j_reloc(lbl_free);
+    b.asm.nop();
+    b.asm.bind(hl_del_fail);
+    b.asm.addiu(reg::V0, reg::ZERO, -1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // HEAPLIB 06h AllocHeapMemory($a0 = heap, $a1 = nbytes) -> 16B-aligned ptr or 0.
+    b.asm.bind(lbl_hl_alloc);
+    let hl_al_fail = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, hl_al_fail);
+    b.asm.nop();
+    b.asm.bltz(reg::A1, hl_al_fail);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::A0, 0);
+    b.asm.li32(reg::T1, HEAP_MAGIC);
+    b.asm.bne(reg::T0, reg::T1, hl_al_fail);
+    b.asm.nop();
+    let hl_al_nz = b.asm.new_label();
+    let hl_al_req_ok = b.asm.new_label();
+    b.asm.bne(reg::A1, reg::ZERO, hl_al_nz);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::ZERO, 16);
+    b.asm.beq(reg::ZERO, reg::ZERO, hl_al_req_ok);
+    b.asm.nop();
+    b.asm.bind(hl_al_nz);
+    b.asm.addiu(reg::T0, reg::A1, 15);
+    b.asm.addiu(reg::T1, reg::ZERO, -16);
+    b.asm.and(reg::T0, reg::T0, reg::T1); // $t0 = 16-byte-aligned request
+    b.asm.blez(reg::T0, hl_al_fail);
+    b.asm.nop();
+    b.asm.bind(hl_al_req_ok);
+
+    // Mask COP0.STATUS.IEc across chunk list mutation.
+    b.asm.mfc0(reg::T8, cop0::STATUS);
+    b.asm.li32(reg::T9, 0xFFFF_FFFE); // fills mfc0 load-delay slot
+    b.asm.and(reg::T9, reg::T8, reg::T9);
+    b.asm.mtc0(reg::T9, cop0::STATUS);
+    b.asm.nop();
+
+    b.asm.lw(reg::T1, reg::A0, 12); // cur = heap->first_chunk
+    b.asm.nop();
+    let hl_al_loop = b.asm.here();
+    let hl_al_next = b.asm.new_label();
+    let hl_al_oom = b.asm.new_label();
+    let hl_al_no_split = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::ZERO, hl_al_oom);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::T1, 0); // cur->size
+    b.asm.lw(reg::T3, reg::T1, 4); // cur->used
+    b.asm.nop();
+    b.asm.bne(reg::T3, reg::ZERO, hl_al_next);
+    b.asm.nop();
+    b.asm.sltu(reg::T4, reg::T2, reg::T0); // cur->size < req?
+    b.asm.bne(reg::T4, reg::ZERO, hl_al_next);
+    b.asm.nop();
+
+    // Mark allocated; split if `cur->size >= req + 32`.
+    b.asm.addiu(reg::T3, reg::ZERO, 1);
+    b.asm.sw(reg::T3, reg::T1, 4);
+    b.asm.addiu(reg::T4, reg::T0, 32);
+    b.asm.sltu(reg::T5, reg::T2, reg::T4);
+    b.asm.bne(reg::T5, reg::ZERO, hl_al_no_split);
+    b.asm.nop();
+    b.asm.addu(reg::T5, reg::T1, reg::T0);
+    b.asm.addiu(reg::T5, reg::T5, 16); // split = cur + 16 + req
+    b.asm.subu(reg::T6, reg::T2, reg::T0);
+    b.asm.addiu(reg::T6, reg::T6, -16); // split->size
+    b.asm.lw(reg::T7, reg::T1, 8); // old_next = cur->next
+    b.asm.nop();
+    b.asm.sw(reg::T6, reg::T5, 0);
+    b.asm.sw(reg::ZERO, reg::T5, 4);
+    b.asm.sw(reg::T7, reg::T5, 8);
+    b.asm.sw(reg::T1, reg::T5, 12);
+    let hl_al_no_next = b.asm.new_label();
+    b.asm.beq(reg::T7, reg::ZERO, hl_al_no_next);
+    b.asm.nop();
+    b.asm.sw(reg::T5, reg::T7, 12); // old_next->prev = split
+    b.asm.bind(hl_al_no_next);
+    b.asm.sw(reg::T0, reg::T1, 0);
+    b.asm.sw(reg::T5, reg::T1, 8);
+    b.asm.bind(hl_al_no_split);
+    b.asm.addiu(reg::V0, reg::T1, 16);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
+    b.asm.nop();
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.asm.bind(hl_al_next);
+    b.asm.lw(reg::T1, reg::T1, 8);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, hl_al_loop);
+    b.asm.nop();
+
+    b.asm.bind(hl_al_oom);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
+    b.asm.nop();
+    b.asm.bind(hl_al_fail);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // HEAPLIB 07h FreeHeapMemory($a0 = heap, $a1 = ptr) -> 0 or -1.
+    b.asm.bind(lbl_hl_free);
+    let hl_fr_fail = b.asm.new_label();
+    let hl_fr_fail_irq = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, hl_fr_fail);
+    b.asm.nop();
+    b.asm.beq(reg::A1, reg::ZERO, hl_fr_fail);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::A0, 0);
+    b.asm.li32(reg::T1, HEAP_MAGIC);
+    b.asm.bne(reg::T0, reg::T1, hl_fr_fail);
+    b.asm.nop();
+
+    b.asm.mfc0(reg::T8, cop0::STATUS);
+    b.asm.li32(reg::T9, 0xFFFF_FFFE);
+    b.asm.and(reg::T9, reg::T8, reg::T9);
+    b.asm.mtc0(reg::T9, cop0::STATUS);
+    b.asm.nop();
+
+    b.asm.addiu(reg::T1, reg::A1, -16); // chunk = ptr - 16
+    b.asm.addiu(reg::T2, reg::A0, 16); // heap_start
+    b.asm.sltu(reg::T3, reg::T1, reg::T2);
+    b.asm.bne(reg::T3, reg::ZERO, hl_fr_fail_irq);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::A0, 4); // total_size
+    b.asm.nop();
+    b.asm.addu(reg::T2, reg::A0, reg::T2); // heap_end
+    b.asm.sltu(reg::T3, reg::T1, reg::T2);
+    b.asm.beq(reg::T3, reg::ZERO, hl_fr_fail_irq);
+    b.asm.nop();
+    b.asm.lw(reg::T3, reg::T1, 4); // chunk->used
+    b.asm.nop();
+    b.asm.beq(reg::T3, reg::ZERO, hl_fr_fail_irq);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::T1, 4); // chunk->used = 0
+
+    // Forward coalesce with `chunk->next` if free.
+    let hl_fr_chk_prev = b.asm.new_label();
+    b.asm.lw(reg::T4, reg::T1, 8); // next
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, hl_fr_chk_prev);
+    b.asm.nop();
+    b.asm.lw(reg::T5, reg::T4, 4); // next->used
+    b.asm.nop();
+    b.asm.bne(reg::T5, reg::ZERO, hl_fr_chk_prev);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::T1, 0); // cur->size
+    b.asm.lw(reg::T3, reg::T4, 0); // next->size
+    b.asm.lw(reg::T6, reg::T4, 8); // next->next
+    b.asm.nop();
+    b.asm.addu(reg::T2, reg::T2, reg::T3);
+    b.asm.addiu(reg::T2, reg::T2, 16);
+    b.asm.sw(reg::T2, reg::T1, 0);
+    b.asm.sw(reg::T6, reg::T1, 8);
+    b.asm.beq(reg::T6, reg::ZERO, hl_fr_chk_prev);
+    b.asm.nop();
+    b.asm.sw(reg::T1, reg::T6, 12); // (next->next)->prev = cur
+
+    // Backward coalesce with `chunk->prev` if free.
+    b.asm.bind(hl_fr_chk_prev);
+    let hl_fr_ok = b.asm.new_label();
+    b.asm.lw(reg::T4, reg::T1, 12); // prev
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, hl_fr_ok);
+    b.asm.nop();
+    b.asm.lw(reg::T5, reg::T4, 4); // prev->used
+    b.asm.nop();
+    b.asm.bne(reg::T5, reg::ZERO, hl_fr_ok);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::T4, 0); // prev->size
+    b.asm.lw(reg::T3, reg::T1, 0); // cur->size
+    b.asm.lw(reg::T6, reg::T1, 8); // cur->next
+    b.asm.nop();
+    b.asm.addu(reg::T2, reg::T2, reg::T3);
+    b.asm.addiu(reg::T2, reg::T2, 16);
+    b.asm.sw(reg::T2, reg::T4, 0);
+    b.asm.sw(reg::T6, reg::T4, 8);
+    b.asm.beq(reg::T6, reg::ZERO, hl_fr_ok);
+    b.asm.nop();
+    b.asm.sw(reg::T4, reg::T6, 12); // (cur->next)->prev = prev
+
+    b.asm.bind(hl_fr_ok);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
+    b.asm.nop();
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.asm.bind(hl_fr_fail_irq);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
+    b.asm.nop();
+    b.asm.bind(hl_fr_fail);
+    b.asm.addiu(reg::V0, reg::ZERO, -1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // HEAPLIB 08h HeapTotalFreeSize($a0 = heap) -> total free payload bytes.
+    b.asm.bind(lbl_hl_total_free);
+    let hl_tf_bad = b.asm.new_label();
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.beq(reg::A0, reg::ZERO, hl_tf_bad);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::A0, 0);
+    b.asm.li32(reg::T1, HEAP_MAGIC);
+    b.asm.bne(reg::T0, reg::T1, hl_tf_bad);
+    b.asm.nop();
+    b.asm.mfc0(reg::T8, cop0::STATUS);
+    b.asm.li32(reg::T9, 0xFFFF_FFFE);
+    b.asm.and(reg::T9, reg::T8, reg::T9);
+    b.asm.mtc0(reg::T9, cop0::STATUS);
+    b.asm.nop();
+    b.asm.lw(reg::T1, reg::A0, 12);
+    b.asm.nop();
+    let hl_tf_loop = b.asm.here();
+    let hl_tf_next = b.asm.new_label();
+    let hl_tf_done = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::ZERO, hl_tf_done);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::T1, 0); // size
+    b.asm.lw(reg::T3, reg::T1, 4); // used
+    b.asm.nop();
+    b.asm.bne(reg::T3, reg::ZERO, hl_tf_next);
+    b.asm.nop();
+    b.asm.addu(reg::V0, reg::V0, reg::T2);
+    b.asm.bind(hl_tf_next);
+    b.asm.lw(reg::T1, reg::T1, 8);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, hl_tf_loop);
+    b.asm.nop();
+    b.asm.bind(hl_tf_done);
+    b.asm.mtc0(reg::T8, cop0::STATUS);
+    b.asm.nop();
+    b.asm.bind(hl_tf_bad);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -2738,10 +3076,15 @@ pub fn build_ioman_irx() -> Vec<u8> {
     let lbl_read = b.asm.new_label();
     let lbl_write = b.asm.new_label();
     let lbl_lseek = b.asm.new_label();
+    let lbl_getstat = b.asm.new_label();
     let lbl_add_drv = b.asm.new_label();
     let lbl_del_drv = b.asm.new_label();
+    let lbl_ret_zero = b.asm.new_label();
+    let lbl_ret_neg1 = b.asm.new_label();
     let sub_find_romdir = b.asm.new_label();
 
+    // `IOMAN` `v0104` (`ps2tek`, "BIOS IOP IOMAN"): adds `10h getstat` plus
+    // newer `17h`/`19h..=22h` exports observed in retail `ioman@0x0104` imports.
     let exports = sparse_exports(&[
         (0x00, lbl_start),
         (0x04, lbl_open),
@@ -2749,10 +3092,31 @@ pub fn build_ioman_irx() -> Vec<u8> {
         (0x06, lbl_read),
         (0x07, lbl_write),
         (0x08, lbl_lseek),
+        (0x09, lbl_ret_neg1), // ioctl (not implemented)
+        (0x0A, lbl_ret_neg1), // remove
+        (0x0B, lbl_ret_neg1), // mkdir
+        (0x0C, lbl_ret_neg1), // rmdir
+        (0x0D, lbl_ret_neg1), // dopen
+        (0x0E, lbl_ret_neg1), // dclose
+        (0x0F, lbl_ret_neg1), // dread
+        (0x10, lbl_getstat),  // getstat
+        (0x11, lbl_ret_neg1), // chstat
+        (0x12, lbl_ret_neg1), // format
         (0x14, lbl_add_drv),
         (0x15, lbl_del_drv),
+        (0x17, lbl_ret_zero), // StdioInit
+        (0x19, lbl_ret_neg1), // rename
+        (0x1A, lbl_ret_zero), // chdir
+        (0x1B, lbl_ret_zero), // sync
+        (0x1C, lbl_ret_neg1), // mount
+        (0x1D, lbl_ret_neg1), // umount
+        (0x1E, lbl_ret_neg1), // lseek64
+        (0x1F, lbl_ret_zero), // devctl
+        (0x20, lbl_ret_neg1), // symlink
+        (0x21, lbl_ret_neg1), // readlink
+        (0x22, lbl_ret_neg1), // ioctl2
     ]);
-    let exp_tbl = b.emit_export_table(EXPORT_NAME_IOMAN, 0x0101, &exports);
+    let exp_tbl = b.emit_export_table(EXPORT_NAME_IOMAN, 0x0104, &exports);
     let lc_stubs = b.emit_import_table(EXPORT_NAME_LOADCORE, 0x0101, &[0x06]);
     let imp_reg_lib = lc_stubs[0];
 
@@ -3133,6 +3497,115 @@ pub fn build_ioman_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
+    // 10h getstat($a0 = path, $a1 = stat_ptr): resolves `cdrom0:`/`cdrom:` via
+    // `STATE_CDVD_SEARCH_FN` and `rom0:`/bare names via `ROMDIR`, filling a
+    // 64-byte `IOStat` struct (`+0 mode` provisional `0x2124` regular readable
+    // file, `+4 attr = 0`, `+8 size`, `+36 hisize = 0`; exact retail `mode`/
+    // `attr`/timestamp bit layouts not known). Returns `0` or `-2` (`-ENOENT`).
+    b.asm.bind(lbl_getstat);
+    b.asm.addiu(reg::SP, reg::SP, -64);
+    b.asm.sw(reg::S0, reg::SP, 40);
+    b.asm.sw(reg::S1, reg::SP, 44);
+    b.asm.sw(reg::RA, reg::SP, 48);
+    let gs_fail = b.asm.new_label();
+    let gs_ret = b.asm.new_label();
+    let gs_colon_scan = b.asm.new_label();
+    let gs_no_colon = b.asm.new_label();
+    let gs_after_prefix = b.asm.new_label();
+    let gs_cdrom = b.asm.new_label();
+    let gs_fill = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, gs_fail);
+    b.asm.nop();
+    b.asm.beq(reg::A1, reg::ZERO, gs_fail);
+    b.asm.nop();
+    b.asm.mov(reg::S0, reg::A0); // path
+    b.asm.mov(reg::S1, reg::A1); // stat_ptr
+
+    // Zero all 64 bytes of `*stat_ptr`.
+    b.asm.mov(reg::T0, reg::S1);
+    b.asm.addiu(reg::T1, reg::S1, 64);
+    let gs_zloop = b.asm.here();
+    b.asm.addiu(reg::T0, reg::T0, 4);
+    b.asm.bne(reg::T0, reg::T1, gs_zloop);
+    b.asm.sw(reg::ZERO, reg::T0, -4);
+
+    // Scan path for device separator `':'`.
+    b.asm.mov(reg::T0, reg::S0);
+    b.asm.bind(gs_colon_scan);
+    b.asm.lbu(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.beq(reg::T1, reg::ZERO, gs_no_colon);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b':' as i16);
+    b.asm.beq(reg::T1, reg::T2, gs_after_prefix);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, gs_colon_scan);
+    b.asm.nop();
+
+    b.asm.bind(gs_after_prefix);
+    b.asm.lbu(reg::T1, reg::S0, 0);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'c' as i16);
+    b.asm.beq(reg::T1, reg::T2, gs_cdrom);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::ZERO, b'C' as i16);
+    b.asm.beq(reg::T1, reg::T2, gs_cdrom);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::T0, 1); // after ':' for rom0:
+    b.asm.bind(gs_no_colon);
+    b.asm.bal(sub_find_romdir);
+    b.asm.nop();
+    b.asm.beq(reg::V0, reg::ZERO, gs_fail);
+    b.asm.nop();
+    b.asm.mov(reg::T0, reg::V1); // rom0 file size
+    b.asm.beq(reg::ZERO, reg::ZERO, gs_fill);
+    b.asm.nop();
+
+    b.asm.bind(gs_cdrom);
+    b.asm.lw(reg::T2, reg::ZERO, STATE_CDVD_SEARCH_FN);
+    b.asm.nop();
+    b.asm.beq(reg::T2, reg::ZERO, gs_fail);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::SP); // 36-byte sceCdlFILE at SP+0..+36
+    b.asm.mov(reg::A1, reg::S0);
+    b.asm.jalr(reg::RA, reg::T2);
+    b.asm.nop();
+    b.asm.beq(reg::V0, reg::ZERO, gs_fail);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::SP, 4); // file_size
+    b.asm.nop();
+
+    b.asm.bind(gs_fill);
+    b.asm.addiu(reg::T1, reg::ZERO, 0x2124); // provisional FIO_S_IFREG | 0444
+    b.asm.sw(reg::T1, reg::S1, 0); // mode
+    b.asm.sw(reg::ZERO, reg::S1, 4); // attr
+    b.asm.sw(reg::T0, reg::S1, 8); // size
+    b.asm.sw(reg::ZERO, reg::S1, 36); // hisize
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.beq(reg::ZERO, reg::ZERO, gs_ret);
+    b.asm.nop();
+
+    b.asm.bind(gs_fail);
+    b.asm.addiu(reg::V0, reg::ZERO, -2); // -ENOENT
+    b.asm.bind(gs_ret);
+    b.asm.lw(reg::S0, reg::SP, 40);
+    b.asm.lw(reg::S1, reg::SP, 44);
+    b.asm.lw(reg::RA, reg::SP, 48);
+    b.asm.addiu(reg::SP, reg::SP, 64);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.asm.bind(lbl_ret_zero);
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.asm.bind(lbl_ret_neg1);
+    b.asm.addiu(reg::V0, reg::ZERO, -1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
     // 14h int AddDrv(IODevice *device): records `(device->name, device)` in
     // the first free `STATE_IOMAN_DRVS` slot (`ps2tek`, "BIOS IOP IOMAN";
     // `device->name` at `+0`, `device->ops` at `+16`).
@@ -3271,6 +3744,10 @@ pub fn build_modload_irx() -> Vec<u8> {
     let lbl_start_mod = b.asm.new_label();
     let lbl_load_buf_addr = b.asm.new_label();
     let lbl_load_buf = b.asm.new_label();
+    let lbl_stop_mod = b.asm.new_label();
+    let lbl_unload_mod = b.asm.new_label();
+    let lbl_search_by_name = b.asm.new_label();
+    let lbl_search_by_addr = b.asm.new_label();
     let lbl_ret_zero = b.asm.new_label();
 
     let sub_find_romdir = b.asm.new_label();
@@ -3291,6 +3768,17 @@ pub fn build_modload_irx() -> Vec<u8> {
         (0x0C, lbl_ret_zero),
         (0x0D, lbl_ret_zero),
         (0x11, lbl_ret_zero),
+        // Provisional `12h`/`13h` exports observed in retail `modload@0x0106..0x0107`
+        // imports (exact behavior not known; safe zero stubs).
+        (0x12, lbl_ret_zero),
+        (0x13, lbl_ret_zero),
+        // `14h` StopModule, `15h` UnloadModule, `16h` SearchModuleByName,
+        // `17h` SearchModuleByAddress (observed in `modload@0x0106` imports and
+        // `LOADFILE` `fno = 7..=0xA`).
+        (0x14, lbl_stop_mod),
+        (0x15, lbl_unload_mod),
+        (0x16, lbl_search_by_name),
+        (0x17, lbl_search_by_addr),
     ]);
     let exp_tbl = b.emit_export_table(EXPORT_NAME_MODLOAD, 0x0108, &exports);
     let lc_stubs = b.emit_import_table(EXPORT_NAME_LOADCORE, 0x0101, &[0x04, 0x06]);
@@ -3305,6 +3793,15 @@ pub fn build_modload_irx() -> Vec<u8> {
 
     let str_iopboot = b.asm.here();
     b.asm.emit_bytes_padded(b"IOPBOOT\0");
+
+    // Module-private metadata table for module IDs `1..=32` (32 x 32 B = 1024 B):
+    //   +0:  `p_memsz` (u32, 0 if slot free)
+    //   +4:  `status` (0=free, 1=loaded, 2=started, 3=stopped)
+    //   +8:  `name[24]` (NUL-terminated ASCII name from `PT_IOPMOD` or path basename)
+    let lbl_mod_meta = b.asm.here();
+    for _ in 0..(32 * 8) {
+        b.asm.emit(0);
+    }
 
     // 00h _start
     b.asm.bind(lbl_start);
@@ -3516,6 +4013,40 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.addiu(reg::V0, reg::ZERO, -203); // KE_NOFILE
 
     b.asm.bind(lm_ret);
+    // If `lbl_load_buf` succeeded (`1 <= V0 <= 32`) and `meta[id - 1].name[0]`
+    // is still empty (no `PT_IOPMOD` name), populate it from `STATE_SCRATCH_NAME`.
+    let lm_skip_name = b.asm.new_label();
+    b.asm.blez(reg::V0, lm_skip_name);
+    b.asm.nop();
+    b.asm.sltiu(reg::T0, reg::V0, 33);
+    b.asm.beq(reg::T0, reg::ZERO, lm_skip_name);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::V0, -1);
+    b.asm.sll(reg::T1, reg::T1, 5); // * 32
+    b.la_reloc(reg::T2, lbl_mod_meta);
+    b.asm.addu(reg::T2, reg::T2, reg::T1);
+    b.asm.lbu(reg::T3, reg::T2, 8);
+    b.asm.nop();
+    b.asm.bne(reg::T3, reg::ZERO, lm_skip_name);
+    b.asm.nop();
+    b.asm.addiu(reg::T3, reg::ZERO, STATE_SCRATCH_NAME);
+    b.asm.addiu(reg::T4, reg::T2, 8);
+    b.asm.addiu(reg::T5, reg::ZERO, 23);
+    let lm_ncp = b.asm.here();
+    let lm_ncp_done = b.asm.new_label();
+    b.asm.beq(reg::T5, reg::ZERO, lm_ncp_done);
+    b.asm.nop();
+    b.asm.lbu(reg::T6, reg::T3, 0);
+    b.asm.addiu(reg::T3, reg::T3, 1);
+    b.asm.sb(reg::T6, reg::T4, 0);
+    b.asm.beq(reg::T6, reg::ZERO, lm_skip_name);
+    b.asm.addiu(reg::T4, reg::T4, 1);
+    b.asm.addiu(reg::T5, reg::T5, -1);
+    b.asm.beq(reg::ZERO, reg::ZERO, lm_ncp);
+    b.asm.nop();
+    b.asm.bind(lm_ncp_done);
+    b.asm.sb(reg::ZERO, reg::T4, 0);
+    b.asm.bind(lm_skip_name);
     b.asm.lw(reg::S0, reg::SP, 36);
     b.asm.lw(reg::S1, reg::SP, 40);
     b.asm.lw(reg::S2, reg::SP, 44);
@@ -3656,6 +4187,13 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.mov(reg::V1, reg::V0);
     b.asm.mov(reg::V0, reg::S0);
+    // Mark module slot status = 2 (started).
+    b.asm.addiu(reg::T0, reg::S0, -1);
+    b.asm.sll(reg::T0, reg::T0, 5);
+    b.la_reloc(reg::T1, lbl_mod_meta);
+    b.asm.addu(reg::T1, reg::T1, reg::T0);
+    b.asm.addiu(reg::T2, reg::ZERO, 2);
+    b.asm.sw(reg::T2, reg::T1, 4);
     b.asm.lw(reg::S0, reg::SP, 144);
     b.asm.lw(reg::RA, reg::SP, 148);
     b.asm.lw(reg::GP, reg::SP, 152);
@@ -3684,7 +4222,8 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.sw(reg::S2, reg::SP, 8);
     b.asm.sw(reg::S3, reg::SP, 12);
     b.asm.sw(reg::S4, reg::SP, 16);
-    b.asm.sw(reg::RA, reg::SP, 20);
+    b.asm.sw(reg::S5, reg::SP, 20);
+    b.asm.sw(reg::RA, reg::SP, 24);
     b.asm.mov(reg::S0, reg::A0); // elf buffer
     b.asm.mov(reg::S4, reg::A1); // requested fixed addr (0 = first-fit)
 
@@ -3694,7 +4233,7 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.beq(reg::V0, reg::ZERO, lb_fail);
     b.asm.nop();
-    b.asm.mov(reg::T1, reg::V0); // p_memsz
+    b.asm.mov(reg::S5, reg::V0); // p_memsz
     b.asm.mov(reg::S3, reg::V1); // gp_off (0 if no PT_IOPMOD)
 
     // Allocate via SYSMEM (`mode = 2` if `addr != 0`, else `mode = 0`).
@@ -3703,13 +4242,13 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.beq(reg::S4, reg::ZERO, use_mode0);
     b.asm.nop();
     b.asm.addiu(reg::A0, reg::ZERO, 2);
-    b.asm.mov(reg::A1, reg::T1);
+    b.asm.mov(reg::A1, reg::S5);
     b.asm.mov(reg::A2, reg::S4);
     b.asm.beq(reg::ZERO, reg::ZERO, do_alloc);
     b.asm.nop();
     b.asm.bind(use_mode0);
     b.asm.mov(reg::A0, reg::ZERO);
-    b.asm.mov(reg::A1, reg::T1);
+    b.asm.mov(reg::A1, reg::S5);
     b.asm.mov(reg::A2, reg::ZERO);
     b.asm.bind(do_alloc);
     b.jal_reloc(imp_sysmem_alloc);
@@ -3735,7 +4274,7 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.jal_reloc(imp_flush_icache);
     b.asm.nop();
 
-    // Assign module ID (`1..=32`) and record `{ base, entry }` + `mod_gp`.
+    // Assign module ID (`1..=32`) and record `{ base, entry }` + `mod_gp` + metadata.
     b.asm.lw(reg::V0, reg::ZERO, STATE_MODLOAD_NEXT_ID);
     b.asm.nop();
     b.asm.sltiu(reg::T0, reg::V0, 33);
@@ -3760,12 +4299,66 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.addiu(reg::T4, reg::T4, STATE_MODLOAD_GP_TABLE);
     b.asm.sw(reg::T3, reg::T4, 0);
 
+    // Populate `lbl_mod_meta[id - 1]`: `{ size = p_memsz, status = 1, name[24] }`.
+    b.asm.sll(reg::T4, reg::T2, 5); // * 32
+    b.la_reloc(reg::T5, lbl_mod_meta);
+    b.asm.addu(reg::T5, reg::T5, reg::T4);
+    b.asm.sw(reg::S5, reg::T5, 0); // size
+    b.asm.addiu(reg::T6, reg::ZERO, 1);
+    b.asm.sw(reg::T6, reg::T5, 4); // status = loaded
+    b.asm.sb(reg::ZERO, reg::T5, 8); // name[0] = '\0'
+
+    // If the ELF carries a `PT_IOPMOD` header, copy its name (`+0x1A`) into `meta.name`.
+    b.asm.lw(reg::T0, reg::S0, 28); // e_phoff
+    b.asm.lhu(reg::T1, reg::S0, 42); // e_phentsize
+    b.asm.lhu(reg::T2, reg::S0, 44); // e_phnum
+    b.asm.nop();
+    b.asm.addu(reg::T0, reg::S0, reg::T0);
+    let lb_pm_loop = b.asm.here();
+    let lb_pm_next = b.asm.new_label();
+    let lb_pm_done = b.asm.new_label();
+    b.asm.beq(reg::T2, reg::ZERO, lb_pm_done);
+    b.asm.nop();
+    b.asm.lw(reg::T3, reg::T0, 0); // p_type
+    b.asm.li32(reg::T4, PT_IOPMOD); // fills load-delay slot
+    b.asm.bne(reg::T3, reg::T4, lb_pm_next);
+    b.asm.nop();
+    b.asm.lw(reg::T3, reg::T0, 4); // p_offset
+    b.asm.nop();
+    b.asm.addu(reg::T3, reg::S0, reg::T3);
+    b.asm.addiu(reg::T3, reg::T3, 0x1A); // iopmod.name
+    b.asm.addiu(reg::T4, reg::T5, 8); // meta.name
+    b.asm.addiu(reg::T6, reg::ZERO, 23);
+    let lb_pm_cp = b.asm.here();
+    let lb_pm_term = b.asm.new_label();
+    b.asm.beq(reg::T6, reg::ZERO, lb_pm_term);
+    b.asm.nop();
+    b.asm.lbu(reg::T7, reg::T3, 0);
+    b.asm.addiu(reg::T3, reg::T3, 1);
+    b.asm.sb(reg::T7, reg::T4, 0);
+    b.asm.beq(reg::T7, reg::ZERO, lb_pm_done);
+    b.asm.addiu(reg::T4, reg::T4, 1);
+    b.asm.addiu(reg::T6, reg::T6, -1);
+    b.asm.beq(reg::ZERO, reg::ZERO, lb_pm_cp);
+    b.asm.nop();
+    b.asm.bind(lb_pm_term);
+    b.asm.sb(reg::ZERO, reg::T4, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, lb_pm_done);
+    b.asm.nop();
+    b.asm.bind(lb_pm_next);
+    b.asm.addu(reg::T0, reg::T0, reg::T1);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.beq(reg::ZERO, reg::ZERO, lb_pm_loop);
+    b.asm.nop();
+    b.asm.bind(lb_pm_done);
+
     b.asm.lw(reg::S0, reg::SP, 0);
     b.asm.lw(reg::S1, reg::SP, 4);
     b.asm.lw(reg::S2, reg::SP, 8);
     b.asm.lw(reg::S3, reg::SP, 12);
     b.asm.lw(reg::S4, reg::SP, 16);
-    b.asm.lw(reg::RA, reg::SP, 20);
+    b.asm.lw(reg::S5, reg::SP, 20);
+    b.asm.lw(reg::RA, reg::SP, 24);
     b.asm.addiu(reg::SP, reg::SP, 32);
     b.asm.jr(reg::RA);
     b.asm.nop();
@@ -3777,8 +4370,305 @@ pub fn build_modload_irx() -> Vec<u8> {
     b.asm.lw(reg::S2, reg::SP, 8);
     b.asm.lw(reg::S3, reg::SP, 12);
     b.asm.lw(reg::S4, reg::SP, 16);
-    b.asm.lw(reg::RA, reg::SP, 20);
+    b.asm.lw(reg::S5, reg::SP, 20);
+    b.asm.lw(reg::RA, reg::SP, 24);
     b.asm.addiu(reg::SP, reg::SP, 32);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 14h StopModule($a0 = id, $a1 = arglen, $a2 = args, $a3 = result_ptr):
+    // marks active module slot stopped, writes `1` (`MODULE_NO_RESIDENT_END`)
+    // to `*result_ptr` when non-null, and returns `$v0 = id`, `$v1 = 1` (or
+    // `-202` `KE_UNKNOWN_MODULE` if invalid/inactive).
+    b.asm.bind(lbl_stop_mod);
+    let stp_bad = b.asm.new_label();
+    b.asm.blez(reg::A0, stp_bad);
+    b.asm.nop();
+    b.asm.sltiu(reg::T0, reg::A0, 33);
+    b.asm.beq(reg::T0, reg::ZERO, stp_bad);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::A0, -1);
+    b.asm.sll(reg::T0, reg::T2, 3);
+    b.asm.addiu(reg::T0, reg::T0, STATE_MODLOAD_TABLE);
+    b.asm.lw(reg::T1, reg::T0, 0); // base
+    b.asm.nop();
+    b.asm.beq(reg::T1, reg::ZERO, stp_bad);
+    b.asm.nop();
+    b.asm.sll(reg::T3, reg::T2, 5);
+    b.la_reloc(reg::T4, lbl_mod_meta);
+    b.asm.addu(reg::T4, reg::T4, reg::T3);
+    b.asm.addiu(reg::T5, reg::ZERO, 3); // status = stopped
+    b.asm.sw(reg::T5, reg::T4, 4);
+    b.asm.addiu(reg::V1, reg::ZERO, 1); // MODULE_NO_RESIDENT_END
+    let stp_no_res = b.asm.new_label();
+    b.asm.beq(reg::A3, reg::ZERO, stp_no_res);
+    b.asm.nop();
+    b.asm.sw(reg::V1, reg::A3, 0);
+    b.asm.bind(stp_no_res);
+    b.asm.mov(reg::V0, reg::A0);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+    b.asm.bind(stp_bad);
+    b.asm.addiu(reg::V0, reg::ZERO, -202); // KE_UNKNOWN_MODULE
+    b.asm.mov(reg::V1, reg::ZERO);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 15h UnloadModule($a0 = id): clears `STATE_MODLOAD_TABLE`,
+    // `STATE_MODLOAD_GP_TABLE`, and `lbl_mod_meta` for active slot `id`
+    // without freeing backing memory (which may still be referenced by linked
+    // kernel export/RPC lists). Returns `id` or `-202`.
+    b.asm.bind(lbl_unload_mod);
+    let ul_bad = b.asm.new_label();
+    b.asm.blez(reg::A0, ul_bad);
+    b.asm.nop();
+    b.asm.sltiu(reg::T0, reg::A0, 33);
+    b.asm.beq(reg::T0, reg::ZERO, ul_bad);
+    b.asm.nop();
+    b.asm.addiu(reg::T2, reg::A0, -1);
+    b.asm.sll(reg::T0, reg::T2, 3);
+    b.asm.addiu(reg::T0, reg::T0, STATE_MODLOAD_TABLE);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.beq(reg::T1, reg::ZERO, ul_bad);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::T0, 0);
+    b.asm.sw(reg::ZERO, reg::T0, 4);
+    b.asm.sll(reg::T3, reg::T2, 2);
+    b.asm.addiu(reg::T3, reg::T3, STATE_MODLOAD_GP_TABLE);
+    b.asm.sw(reg::ZERO, reg::T3, 0);
+    b.asm.sll(reg::T3, reg::T2, 5);
+    b.la_reloc(reg::T4, lbl_mod_meta);
+    b.asm.addu(reg::T4, reg::T4, reg::T3);
+    b.asm.sw(reg::ZERO, reg::T4, 0);
+    b.asm.sw(reg::ZERO, reg::T4, 4);
+    b.asm.sb(reg::ZERO, reg::T4, 8);
+    b.asm.mov(reg::V0, reg::A0);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+    b.asm.bind(ul_bad);
+    b.asm.addiu(reg::V0, reg::ZERO, -202);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 16h SearchModuleByName($a0 = name): searches active `MODLOAD` slots
+    // (`lbl_mod_meta`) first, then `STATE_LC_EXPORT_HEAD` 8-byte export names
+    // (case-insensitive). Returns positive module ID or `-202` (`KE_UNKNOWN_MODULE`).
+    b.asm.bind(lbl_search_by_name);
+    let sbn_miss = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, sbn_miss);
+    b.asm.nop();
+    b.asm.lbu(reg::T0, reg::A0, 0);
+    b.asm.nop();
+    b.asm.beq(reg::T0, reg::ZERO, sbn_miss);
+    b.asm.nop();
+
+    // Pass 1: active `MODLOAD` slots `0..32` (`STATE_MODLOAD_TABLE` + `lbl_mod_meta`).
+    b.asm.mov(reg::T0, reg::ZERO); // slot idx 0..31
+    b.la_reloc(reg::T1, lbl_mod_meta);
+    let sbn_m_loop = b.asm.here();
+    let sbn_m_next = b.asm.new_label();
+    let sbn_pass2 = b.asm.new_label();
+    b.asm.sltiu(reg::T2, reg::T0, 32);
+    b.asm.beq(reg::T2, reg::ZERO, sbn_pass2);
+    b.asm.nop();
+    b.asm.sll(reg::T2, reg::T0, 3);
+    b.asm.addiu(reg::T2, reg::T2, STATE_MODLOAD_TABLE);
+    b.asm.lw(reg::T3, reg::T2, 0); // base
+    b.asm.nop();
+    b.asm.beq(reg::T3, reg::ZERO, sbn_m_next);
+    b.asm.nop();
+    b.asm.addiu(reg::T4, reg::T1, 8); // meta.name
+    b.asm.mov(reg::T5, reg::A0); // query name
+    let sbn_m_cmp = b.asm.here();
+    let sbn_m_hit = b.asm.new_label();
+    b.asm.lbu(reg::T6, reg::T4, 0);
+    b.asm.lbu(reg::T7, reg::T5, 0);
+    b.asm.nop();
+    // Case-fold ASCII 'a'..='z' -> 'A'..='Z' on both bytes.
+    let sbn_m_c1 = b.asm.new_label();
+    b.asm.sltiu(reg::T8, reg::T6, b'a' as i16);
+    b.asm.bne(reg::T8, reg::ZERO, sbn_m_c1);
+    b.asm.nop();
+    b.asm.sltiu(reg::T8, reg::T6, (b'z' + 1) as i16);
+    b.asm.beq(reg::T8, reg::ZERO, sbn_m_c1);
+    b.asm.nop();
+    b.asm.addiu(reg::T6, reg::T6, -32);
+    b.asm.bind(sbn_m_c1);
+    let sbn_m_c2 = b.asm.new_label();
+    b.asm.sltiu(reg::T8, reg::T7, b'a' as i16);
+    b.asm.bne(reg::T8, reg::ZERO, sbn_m_c2);
+    b.asm.nop();
+    b.asm.sltiu(reg::T8, reg::T7, (b'z' + 1) as i16);
+    b.asm.beq(reg::T8, reg::ZERO, sbn_m_c2);
+    b.asm.nop();
+    b.asm.addiu(reg::T7, reg::T7, -32);
+    b.asm.bind(sbn_m_c2);
+    b.asm.bne(reg::T6, reg::T7, sbn_m_next);
+    b.asm.nop();
+    b.asm.beq(reg::T6, reg::ZERO, sbn_m_hit);
+    b.asm.nop();
+    b.asm.addiu(reg::T4, reg::T4, 1);
+    b.asm.addiu(reg::T5, reg::T5, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sbn_m_cmp);
+    b.asm.nop();
+    b.asm.bind(sbn_m_hit);
+    b.asm.addiu(reg::V0, reg::T0, 1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+    b.asm.bind(sbn_m_next);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.addiu(reg::T1, reg::T1, 32);
+    b.asm.beq(reg::ZERO, reg::ZERO, sbn_m_loop);
+    b.asm.nop();
+
+    // Pass 2: walk `STATE_LC_EXPORT_HEAD` 8-byte export names (case-insensitive).
+    b.asm.bind(sbn_pass2);
+    b.asm.lw(reg::T1, reg::ZERO, STATE_LC_EXPORT_HEAD);
+    b.asm.addiu(reg::T0, reg::ZERO, 33); // synthetic resident ID >= 33
+    let sbn_e_loop = b.asm.here();
+    let sbn_e_next = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::ZERO, sbn_miss);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::T1, 0);
+    b.asm.li32(reg::T3, EXPORT_MAGIC);
+    b.asm.bne(reg::T2, reg::T3, sbn_e_next);
+    b.asm.nop();
+    b.asm.addiu(reg::T4, reg::T1, 12); // exp->name[8]
+    b.asm.mov(reg::T5, reg::A0); // query name
+    b.asm.mov(reg::T9, reg::ZERO); // char idx 0..8
+    let sbn_e_cmp = b.asm.here();
+    let sbn_e_hit = b.asm.new_label();
+    let sbn_e_len8 = b.asm.new_label();
+    b.asm.addiu(reg::T2, reg::ZERO, 8);
+    b.asm.beq(reg::T9, reg::T2, sbn_e_len8);
+    b.asm.nop();
+    b.asm.lbu(reg::T6, reg::T4, 0);
+    b.asm.lbu(reg::T7, reg::T5, 0);
+    b.asm.nop();
+    let sbn_e_c1 = b.asm.new_label();
+    b.asm.sltiu(reg::T8, reg::T6, b'a' as i16);
+    b.asm.bne(reg::T8, reg::ZERO, sbn_e_c1);
+    b.asm.nop();
+    b.asm.sltiu(reg::T8, reg::T6, (b'z' + 1) as i16);
+    b.asm.beq(reg::T8, reg::ZERO, sbn_e_c1);
+    b.asm.nop();
+    b.asm.addiu(reg::T6, reg::T6, -32);
+    b.asm.bind(sbn_e_c1);
+    let sbn_e_c2 = b.asm.new_label();
+    b.asm.sltiu(reg::T8, reg::T7, b'a' as i16);
+    b.asm.bne(reg::T8, reg::ZERO, sbn_e_c2);
+    b.asm.nop();
+    b.asm.sltiu(reg::T8, reg::T7, (b'z' + 1) as i16);
+    b.asm.beq(reg::T8, reg::ZERO, sbn_e_c2);
+    b.asm.nop();
+    b.asm.addiu(reg::T7, reg::T7, -32);
+    b.asm.bind(sbn_e_c2);
+    b.asm.bne(reg::T6, reg::T7, sbn_e_next);
+    b.asm.nop();
+    b.asm.beq(reg::T6, reg::ZERO, sbn_e_hit);
+    b.asm.nop();
+    b.asm.addiu(reg::T4, reg::T4, 1);
+    b.asm.addiu(reg::T5, reg::T5, 1);
+    b.asm.addiu(reg::T9, reg::T9, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sbn_e_cmp);
+    b.asm.nop();
+    b.asm.bind(sbn_e_len8);
+    // Matched all 8 bytes of `exp->name`; query must also end at NUL.
+    b.asm.lbu(reg::T7, reg::T5, 0);
+    b.asm.nop();
+    b.asm.bne(reg::T7, reg::ZERO, sbn_e_next);
+    b.asm.nop();
+    b.asm.bind(sbn_e_hit);
+    // If `exp` (`T1`) belongs to a `MODLOAD` slot, return that slot's `1..=32` ID;
+    // otherwise return the positive synthetic resident ID (`T0 >= 33`).
+    b.asm.mov(reg::A0, reg::T1);
+    // Inline address scan so `$t0` (synthetic ID) is preserved on miss.
+    b.asm.mov(reg::T2, reg::ZERO); // slot 0..31
+    b.la_reloc(reg::T3, lbl_mod_meta);
+    let sbn_a_loop = b.asm.here();
+    let sbn_a_next = b.asm.new_label();
+    let sbn_a_synth = b.asm.new_label();
+    b.asm.sltiu(reg::T4, reg::T2, 32);
+    b.asm.beq(reg::T4, reg::ZERO, sbn_a_synth);
+    b.asm.nop();
+    b.asm.sll(reg::T4, reg::T2, 3);
+    b.asm.addiu(reg::T4, reg::T4, STATE_MODLOAD_TABLE);
+    b.asm.lw(reg::T5, reg::T4, 0); // base
+    b.asm.lw(reg::T6, reg::T3, 0); // size
+    b.asm.nop();
+    b.asm.beq(reg::T5, reg::ZERO, sbn_a_next);
+    b.asm.nop();
+    b.asm.beq(reg::T6, reg::ZERO, sbn_a_next);
+    b.asm.nop();
+    b.asm.sltu(reg::T7, reg::A0, reg::T5);
+    b.asm.bne(reg::T7, reg::ZERO, sbn_a_next);
+    b.asm.nop();
+    b.asm.addu(reg::T8, reg::T5, reg::T6);
+    b.asm.sltu(reg::T7, reg::A0, reg::T8);
+    b.asm.beq(reg::T7, reg::ZERO, sbn_a_next);
+    b.asm.nop();
+    b.asm.addiu(reg::V0, reg::T2, 1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+    b.asm.bind(sbn_a_next);
+    b.asm.addiu(reg::T2, reg::T2, 1);
+    b.asm.addiu(reg::T3, reg::T3, 32);
+    b.asm.beq(reg::ZERO, reg::ZERO, sbn_a_loop);
+    b.asm.nop();
+    b.asm.bind(sbn_a_synth);
+    b.asm.mov(reg::V0, reg::T0);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    b.asm.bind(sbn_e_next);
+    b.asm.lw(reg::T1, reg::T1, 4); // exp->next
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.beq(reg::ZERO, reg::ZERO, sbn_e_loop);
+    b.asm.nop();
+
+    b.asm.bind(sbn_miss);
+    b.asm.addiu(reg::V0, reg::ZERO, -202); // KE_UNKNOWN_MODULE
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 17h SearchModuleByAddress($a0 = addr): returns `1..=32` if `addr` lies
+    // inside `[base, base + size)` of an active `MODLOAD` slot, else `-202`.
+    b.asm.bind(lbl_search_by_addr);
+    b.asm.mov(reg::T0, reg::ZERO);
+    b.la_reloc(reg::T1, lbl_mod_meta);
+    let sba_loop = b.asm.here();
+    let sba_next = b.asm.new_label();
+    let sba_miss = b.asm.new_label();
+    b.asm.sltiu(reg::T2, reg::T0, 32);
+    b.asm.beq(reg::T2, reg::ZERO, sba_miss);
+    b.asm.nop();
+    b.asm.sll(reg::T2, reg::T0, 3);
+    b.asm.addiu(reg::T2, reg::T2, STATE_MODLOAD_TABLE);
+    b.asm.lw(reg::T3, reg::T2, 0); // base
+    b.asm.lw(reg::T4, reg::T1, 0); // size
+    b.asm.nop();
+    b.asm.beq(reg::T3, reg::ZERO, sba_next);
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, sba_next);
+    b.asm.nop();
+    b.asm.sltu(reg::T5, reg::A0, reg::T3);
+    b.asm.bne(reg::T5, reg::ZERO, sba_next);
+    b.asm.nop();
+    b.asm.addu(reg::T6, reg::T3, reg::T4);
+    b.asm.sltu(reg::T5, reg::A0, reg::T6);
+    b.asm.beq(reg::T5, reg::ZERO, sba_next);
+    b.asm.nop();
+    b.asm.addiu(reg::V0, reg::T0, 1);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+    b.asm.bind(sba_next);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.addiu(reg::T1, reg::T1, 32);
+    b.asm.beq(reg::ZERO, reg::ZERO, sba_loop);
+    b.asm.nop();
+    b.asm.bind(sba_miss);
+    b.asm.addiu(reg::V0, reg::ZERO, -202);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -5579,16 +6469,36 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
 
     // Default version word = "...." (0x2E2E2E2E, the unversioned `rom0:`
     // wildcard accepted by commercial EE `LOADFILE`/`FILEIO` version checks).
+    // Scans for either `"IOPRP"` or `"DNAS"` (case-insensitive) followed by
+    // 1..=4 ASCII digits (e.g. `"IOPRP250.IMG"` -> `"2500"`, `"DNAS300.IMG"` -> `"3000"`).
     b.asm.li32(reg::T7, u32::from_le_bytes(*b"...."));
     b.asm.lw(reg::T1, reg::S0, 16); // arglen
     b.asm.addiu(reg::T2, reg::S0, 24); // arg cursor
-    b.asm.addiu(reg::T1, reg::T1, -6); // need at least 6 bytes ("IOPRPd")
+    b.asm.addiu(reg::T1, reg::T1, -5); // need at least 5 bytes ("DNASd")
     let rp_done = b.asm.new_label();
+    let rp_parse_digits = b.asm.new_label();
     let rp_loop = b.asm.here();
     b.asm.bltz(reg::T1, rp_done);
     b.asm.nop();
+    let rp_try_dnas = b.asm.new_label();
     let rp_next = b.asm.new_label();
+    // Need at least 6 remaining bytes (`T1 >= 1`) to match `"IOPRPd"`.
+    b.asm.beq(reg::T1, reg::ZERO, rp_try_dnas);
+    b.asm.nop();
     for (off, ch) in [(0i16, b'I'), (1, b'O'), (2, b'P'), (3, b'R'), (4, b'P')] {
+        b.asm.lbu(reg::T3, reg::T2, off);
+        b.asm.nop();
+        b.asm.andi(reg::T3, reg::T3, 0xDF); // ASCII uppercase
+        b.asm.addiu(reg::T4, reg::ZERO, ch as i16);
+        b.asm.bne(reg::T3, reg::T4, rp_try_dnas);
+        b.asm.nop();
+    }
+    b.asm.addiu(reg::T5, reg::T2, 5); // digit cursor after "IOPRP"
+    b.asm.beq(reg::ZERO, reg::ZERO, rp_parse_digits);
+    b.asm.nop();
+
+    b.asm.bind(rp_try_dnas);
+    for (off, ch) in [(0i16, b'D'), (1, b'N'), (2, b'A'), (3, b'S')] {
         b.asm.lbu(reg::T3, reg::T2, off);
         b.asm.nop();
         b.asm.andi(reg::T3, reg::T3, 0xDF); // ASCII uppercase
@@ -5596,15 +6506,17 @@ pub fn build_sifcmd_irx() -> Vec<u8> {
         b.asm.bne(reg::T3, reg::T4, rp_next);
         b.asm.nop();
     }
-    // Extract 1..=4 ASCII digits immediately after "IOPRP", right-padding with
-    // '0' only when at least one digit is present (so "IOPRP250.IMG" -> "2500",
-    // while "IOPRP.IMG" or non-IOPRP paths keep "....").
-    b.asm.addiu(reg::T5, reg::T2, 5); // digit cursor
+    b.asm.addiu(reg::T5, reg::T2, 4); // digit cursor after "DNAS"
+
+    // Extract 1..=4 ASCII digits immediately after "IOPRP"/"DNAS", right-padding
+    // with '0' only when at least one digit is present (so "IOPRP250.IMG" ->
+    // "2500" and "DNAS300.IMG" -> "3000", while "IOPRP.IMG" keeps "....").
+    b.asm.bind(rp_parse_digits);
     b.asm.lbu(reg::T3, reg::T5, 0);
     b.asm.nop();
     b.asm.addiu(reg::T4, reg::T3, -(b'0' as i16));
     b.asm.sltiu(reg::T4, reg::T4, 10);
-    b.asm.beq(reg::T4, reg::ZERO, rp_done);
+    b.asm.beq(reg::T4, reg::ZERO, rp_next);
     b.asm.nop();
     b.asm.li32(reg::T7, 0x3030_3030);
     b.asm.mov(reg::T6, reg::ZERO); // shift = 0, 8, 16, 24
@@ -6092,10 +7004,18 @@ pub fn build_loadfile_irx() -> Vec<u8> {
     let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x04, 0x05]);
     let imp_alloc = sm_stubs[0];
     let imp_free = sm_stubs[1];
-    let ml_stubs = b.emit_import_table(EXPORT_NAME_MODLOAD, 0x0101, &[0x07, 0x08, 0x0A]);
+    let ml_stubs = b.emit_import_table(
+        EXPORT_NAME_MODLOAD,
+        0x0101,
+        &[0x07, 0x08, 0x0A, 0x14, 0x15, 0x16, 0x17],
+    );
     let imp_load_start = ml_stubs[0];
     let imp_start_mod = ml_stubs[1];
     let imp_load_buf = ml_stubs[2];
+    let imp_stop_mod = ml_stubs[3];
+    let imp_unload_mod = ml_stubs[4];
+    let imp_search_name = ml_stubs[5];
+    let imp_search_addr = ml_stubs[6];
     let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11, 0x13, 0x16]);
     let imp_reg_rpc = sc_stubs[0];
     let imp_set_queue = sc_stubs[1];
@@ -6616,7 +7536,11 @@ pub fn build_loadfile_irx() -> Vec<u8> {
     // and returns `{ mod_id (+0), start_ret (+4) }`.
     b.asm.bind(try_f6);
     b.asm.addiu(reg::T0, reg::ZERO, 6);
-    b.asm.bne(reg::A0, reg::T0, try_fff);
+    let try_f7 = b.asm.new_label();
+    let try_f8 = b.asm.new_label();
+    let try_f9 = b.asm.new_label();
+    let try_fa = b.asm.new_label();
+    b.asm.bne(reg::A0, reg::T0, try_f7);
     b.asm.nop();
     b.asm.lw(reg::A0, reg::S0, 0); // iop_buf_ptr
     b.asm.nop();
@@ -6638,6 +7562,75 @@ pub fn build_loadfile_irx() -> Vec<u8> {
     b.asm.bind(f6_bad);
     b.asm.sw(reg::V0, reg::S0, 0);
     b.asm.sw(reg::ZERO, reg::S0, 4);
+    b.asm.beq(reg::ZERO, reg::ZERO, f_ret);
+    b.asm.nop();
+
+    // 07h SifStopModule: `{ mod_id (+0), arglen (+4), ..., args (+0x104) }`.
+    // Observed in Final Fantasy XII (`send=512`, `recv_size=8`). Returns
+    // `{ mod_id_or_err (+0), stop_ret (+4) }`.
+    b.asm.bind(try_f7);
+    b.asm.addiu(reg::T0, reg::ZERO, 7);
+    b.asm.bne(reg::A0, reg::T0, try_f8);
+    b.asm.nop();
+    b.asm.lw(reg::A0, reg::S0, 0); // mod_id
+    b.asm.lw(reg::A1, reg::S0, 4); // arglen
+    b.asm.addiu(reg::A2, reg::S0, 0x104); // args
+    b.asm.addiu(reg::A3, reg::S0, 4); // result_ptr
+    b.jal_reloc(imp_stop_mod);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.sw(reg::V1, reg::S0, 4);
+    b.asm.beq(reg::ZERO, reg::ZERO, f_ret);
+    b.asm.nop();
+
+    // 08h SifUnloadModule: `{ mod_id (+0) }` -> `MODLOAD 15h`, returns `mod_id` or `-202`.
+    b.asm.bind(try_f8);
+    b.asm.addiu(reg::T0, reg::ZERO, 8);
+    b.asm.bne(reg::A0, reg::T0, try_f9);
+    b.asm.nop();
+    b.asm.lw(reg::A0, reg::S0, 0);
+    b.asm.nop();
+    b.jal_reloc(imp_unload_mod);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, f_ret);
+    b.asm.nop();
+
+    // 09h SifSearchModuleByName: observed in SSX 3, Killzone, and NFS:MW
+    // (`send=512`, `recv_size=4`, NUL-terminated name at `buf+8`; shorter unit
+    // test buffers `< 260` read name from `buf+0`). Returns positive module ID
+    // or `-202` (`KE_UNKNOWN_MODULE`).
+    b.asm.bind(try_f9);
+    b.asm.addiu(reg::T0, reg::ZERO, 9);
+    b.asm.bne(reg::A0, reg::T0, try_fa);
+    b.asm.nop();
+    let f9_short = b.asm.new_label();
+    let f9_call = b.asm.new_label();
+    b.asm.sltiu(reg::T0, reg::A2, 260);
+    b.asm.bne(reg::T0, reg::ZERO, f9_short);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::S0, 8);
+    b.asm.beq(reg::ZERO, reg::ZERO, f9_call);
+    b.asm.nop();
+    b.asm.bind(f9_short);
+    b.asm.mov(reg::A0, reg::S0);
+    b.asm.bind(f9_call);
+    b.jal_reloc(imp_search_name);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, f_ret);
+    b.asm.nop();
+
+    // 0Ah SifSearchModuleByAddress: `{ addr (+0) }` -> `MODLOAD 17h`.
+    b.asm.bind(try_fa);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x0A);
+    b.asm.bne(reg::A0, reg::T0, try_fff);
+    b.asm.nop();
+    b.asm.lw(reg::A0, reg::S0, 0);
+    b.asm.nop();
+    b.jal_reloc(imp_search_addr);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0);
     b.asm.beq(reg::ZERO, reg::ZERO, f_ret);
     b.asm.nop();
 
@@ -7101,18 +8094,30 @@ pub fn build_fileio_irx() -> Vec<u8> {
     let fio_chk_read = b.asm.new_label();
     let fio_chk_write = b.asm.new_label();
     let fio_chk_lseek = b.asm.new_label();
+    let fio_chk_getstat = b.asm.new_label();
     let fio_chk_init = b.asm.new_label();
     let fio_send_intr = b.asm.new_label();
     let fio_unknown = b.asm.new_label();
     let fio_ret = b.asm.new_label();
 
-    // fno == 0: open
+    // fno == 0: open. Take retail async open when `send_size >= 1044` OR when
+    // EE completed the `fno = 0xFF` init handshake (`STATE_FIO_INTR_DATA != 0`)
+    // and sent a trimmed packet (`send_size >= 21`, observed in Jak and Daxter
+    // with `send = 32` for `"rom0:ROMVER"`). Otherwise keep legacy `{ mode, path }`.
     b.asm.bne(reg::A0, reg::ZERO, fio_chk_close);
     b.asm.nop();
+    let fio_open_retail = b.asm.new_label();
     let fio_open_legacy = b.asm.new_label();
     b.asm.sltiu(reg::T0, reg::S7, 1044);
+    b.asm.beq(reg::T0, reg::ZERO, fio_open_retail);
+    b.asm.nop();
+    b.asm.lw(reg::T1, reg::ZERO, STATE_FIO_INTR_DATA);
+    b.asm.sltiu(reg::T0, reg::S7, 21); // fills load-delay slot of $t1
+    b.asm.beq(reg::T1, reg::ZERO, fio_open_legacy);
+    b.asm.nop();
     b.asm.bne(reg::T0, reg::ZERO, fio_open_legacy);
     b.asm.nop();
+    b.asm.bind(fio_open_retail);
     // Retail open: copy `{ sema, fno=0, ee_res, res_sz }` into `intr_struct` (`S0+1280`).
     b.asm.lw(reg::T0, reg::S0, 0);
     b.asm.lw(reg::T1, reg::S0, 4);
@@ -7142,15 +8147,23 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
     b.asm.nop();
 
-    // fno == 1: close
+    // fno == 1: close (retail when `send_size >= 20` or `STATE_FIO_INTR_DATA != 0 && send_size >= 16`).
     b.asm.bind(fio_chk_close);
     b.asm.addiu(reg::T0, reg::ZERO, 1);
     b.asm.bne(reg::A0, reg::T0, fio_chk_read);
     b.asm.nop();
+    let fio_close_retail = b.asm.new_label();
     let fio_close_legacy = b.asm.new_label();
     b.asm.sltiu(reg::T0, reg::S7, 20);
+    b.asm.beq(reg::T0, reg::ZERO, fio_close_retail);
+    b.asm.nop();
+    b.asm.lw(reg::T1, reg::ZERO, STATE_FIO_INTR_DATA);
+    b.asm.sltiu(reg::T0, reg::S7, 16);
+    b.asm.beq(reg::T1, reg::ZERO, fio_close_legacy);
+    b.asm.nop();
     b.asm.bne(reg::T0, reg::ZERO, fio_close_legacy);
     b.asm.nop();
+    b.asm.bind(fio_close_retail);
     b.asm.lw(reg::T0, reg::S0, 0);
     b.asm.lw(reg::T1, reg::S0, 4);
     b.asm.lw(reg::T2, reg::S0, 8);
@@ -7495,7 +8508,7 @@ pub fn build_fileio_irx() -> Vec<u8> {
     // fno == 4: lseek `{ sema, ee_res, res_sz, fd, offset, whence }`
     b.asm.bind(fio_chk_lseek);
     b.asm.addiu(reg::T0, reg::ZERO, 4);
-    b.asm.bne(reg::A0, reg::T0, fio_chk_init);
+    b.asm.bne(reg::A0, reg::T0, fio_chk_getstat);
     b.asm.nop();
     b.asm.lw(reg::T0, reg::S0, 0);
     b.asm.lw(reg::T1, reg::S0, 4);
@@ -7512,6 +8525,119 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.jal_reloc(imp_lseek);
     b.asm.nop();
     b.asm.sw(reg::V0, reg::S0, 1296);
+    b.asm.addiu(reg::A0, reg::ZERO, 32);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_send_intr);
+    b.asm.nop();
+
+    // fno == 0x0C: getstat `{ sema (+0), ee_res (+4), res_sz (+8), ee_stat_buf (+12), path (+16) }`
+    // Observed in Shadow of the Colossus (`send=38`, `ee_stat_buf=0x01fffc00`).
+    // Probes `path` via `IOMAN 04h`/`08h(SEEK_END)`/`05h`, populates 64-byte
+    // `IOStat` at `S0+1536`, DMAs it back to `ee_stat_buf` (direct 64 B DMA if
+    // 16-byte aligned; 80 B RMW via `SIFCMD 17h` if unaligned), and completes
+    // via `SIF_CMD_FIO`.
+    b.asm.bind(fio_chk_getstat);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x0C);
+    b.asm.bne(reg::A0, reg::T0, fio_chk_init);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::S0, 0);
+    b.asm.lw(reg::T1, reg::S0, 4);
+    b.asm.lw(reg::T2, reg::S0, 8);
+    b.asm.addiu(reg::T3, reg::ZERO, 0x0C);
+    b.asm.sw(reg::T0, reg::S0, 1280);
+    b.asm.sw(reg::T3, reg::S0, 1284);
+    b.asm.sw(reg::T1, reg::S0, 1288);
+    b.asm.sw(reg::T2, reg::S0, 1292);
+    b.asm.lw(reg::S1, reg::S0, 12); // ee_stat_buf
+    b.asm.addiu(reg::A0, reg::S0, 16); // path at buf+16
+    b.asm.addiu(reg::A1, reg::ZERO, 1); // O_RDONLY
+    b.jal_reloc(imp_open);
+    b.asm.nop();
+    let fio_gs_miss = b.asm.new_label();
+    let fio_gs_done = b.asm.new_label();
+    let fio_gs_unaligned = b.asm.new_label();
+    b.asm.bltz(reg::V0, fio_gs_miss);
+    b.asm.nop();
+    b.asm.mov(reg::S2, reg::V0); // fd
+    b.asm.mov(reg::A0, reg::S2);
+    b.asm.mov(reg::A1, reg::ZERO);
+    b.asm.addiu(reg::A2, reg::ZERO, 2); // SEEK_END -> file_size
+    b.jal_reloc(imp_lseek);
+    b.asm.nop();
+    b.asm.mov(reg::S5, reg::V0); // file_size
+    b.asm.mov(reg::A0, reg::S2);
+    b.jal_reloc(imp_close);
+    b.asm.nop();
+    // Zero 64-byte `IOStat` at `S0+1536` and populate `{ mode=0x2124, attr=0, size, hisize=0 }`.
+    b.asm.addiu(reg::T0, reg::S0, 1536);
+    b.asm.addiu(reg::T1, reg::S0, 1600);
+    let fio_gs_z = b.asm.here();
+    b.asm.addiu(reg::T0, reg::T0, 4);
+    b.asm.bne(reg::T0, reg::T1, fio_gs_z);
+    b.asm.sw(reg::ZERO, reg::T0, -4);
+    b.asm.addiu(reg::T0, reg::ZERO, 0x2124);
+    b.asm.sw(reg::T0, reg::S0, 1536); // mode
+    b.asm.sw(reg::S5, reg::S0, 1544); // size
+    b.asm.mov(reg::S2, reg::ZERO); // ret = 0
+    b.asm.beq(reg::S1, reg::ZERO, fio_gs_done);
+    b.asm.nop();
+    b.asm.andi(reg::S3, reg::S1, 15);
+    b.asm.bne(reg::S3, reg::ZERO, fio_gs_unaligned);
+    b.asm.nop();
+    // 16-byte-aligned fast path: DMA 64 bytes directly from `S0+1536` to `ee_stat_buf`.
+    b.asm.addiu(reg::T0, reg::S0, 1536);
+    b.asm.sw(reg::T0, reg::SP, 0);
+    b.asm.sw(reg::S1, reg::SP, 4);
+    b.asm.addiu(reg::T0, reg::ZERO, 64);
+    b.asm.sw(reg::T0, reg::SP, 8);
+    b.asm.sw(reg::ZERO, reg::SP, 12);
+    b.asm.mov(reg::A0, reg::SP);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_gs_done);
+    b.asm.nop();
+    // Non-16-byte-aligned RMW path: pull 80 B from `ee_stat_buf & !15` into
+    // `S0+1600`, splice 64 B at `+S3`, and DMA 80 B back.
+    b.asm.bind(fio_gs_unaligned);
+    b.asm.addiu(reg::T0, reg::ZERO, -16);
+    b.asm.and(reg::S4, reg::S1, reg::T0); // aligned_ee
+    b.asm.addiu(reg::A0, reg::S0, 1488); // rd
+    b.asm.mov(reg::A1, reg::S4); // src (EE)
+    b.asm.addiu(reg::A2, reg::S0, 1600); // dst (IOP)
+    b.asm.addiu(reg::A3, reg::ZERO, 80); // size
+    b.asm.sw(reg::ZERO, reg::SP, 16); // mode = 0
+    b.jal_reloc(imp_get_other_data);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::S0, 1536); // src
+    b.asm.addiu(reg::T1, reg::S0, 1600);
+    b.asm.addu(reg::T1, reg::T1, reg::S3); // dst + off
+    b.asm.addiu(reg::T2, reg::ZERO, 64);
+    let fio_gs_cp = b.asm.here();
+    b.asm.lbu(reg::T3, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.sb(reg::T3, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 1);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, fio_gs_cp);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::S0, 1600);
+    b.asm.sw(reg::T0, reg::SP, 0);
+    b.asm.sw(reg::S4, reg::SP, 4);
+    b.asm.addiu(reg::T0, reg::ZERO, 80);
+    b.asm.sw(reg::T0, reg::SP, 8);
+    b.asm.sw(reg::ZERO, reg::SP, 12);
+    b.asm.mov(reg::A0, reg::SP);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_gs_done);
+    b.asm.nop();
+    b.asm.bind(fio_gs_miss);
+    b.asm.addiu(reg::S2, reg::ZERO, -2); // -ENOENT
+    b.asm.bind(fio_gs_done);
+    b.asm.sw(reg::S2, reg::S0, 1296); // result_val = 0 or -2
     b.asm.addiu(reg::A0, reg::ZERO, 32);
     b.asm.beq(reg::ZERO, reg::ZERO, fio_send_intr);
     b.asm.nop();
@@ -7567,7 +8693,30 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
     b.asm.nop();
 
+    // Unhandled fno: if EE completed `fno = 0xFF` init and sent a retail async
+    // packet (`send_size >= 16`), signal `SIF_CMD_FIO` with `result = -1` so EE
+    // callers never deadlock on their completion semaphore.
     b.asm.bind(fio_unknown);
+    let fio_unk_legacy = b.asm.new_label();
+    b.asm.lw(reg::T1, reg::ZERO, STATE_FIO_INTR_DATA);
+    b.asm.sltiu(reg::T0, reg::S7, 16);
+    b.asm.beq(reg::T1, reg::ZERO, fio_unk_legacy);
+    b.asm.nop();
+    b.asm.bne(reg::T0, reg::ZERO, fio_unk_legacy);
+    b.asm.nop();
+    b.asm.lw(reg::T0, reg::S0, 0);
+    b.asm.lw(reg::T1, reg::S0, 4);
+    b.asm.lw(reg::T2, reg::S0, 8);
+    b.asm.addiu(reg::T3, reg::ZERO, -1);
+    b.asm.sw(reg::T0, reg::S0, 1280);
+    b.asm.sw(reg::A0, reg::S0, 1284);
+    b.asm.sw(reg::T1, reg::S0, 1288);
+    b.asm.sw(reg::T2, reg::S0, 1292);
+    b.asm.sw(reg::T3, reg::S0, 1296);
+    b.asm.addiu(reg::A0, reg::ZERO, 32);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_send_intr);
+    b.asm.nop();
+    b.asm.bind(fio_unk_legacy);
     b.asm.sw(reg::ZERO, reg::S0, 0);
 
     b.asm.bind(fio_ret);

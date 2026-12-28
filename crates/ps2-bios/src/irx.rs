@@ -65,6 +65,9 @@ pub const EXPORT_NAME_TIMRMAN: &str = "timrman";
 // not known (`docs/hw/bios.md`) and will be settled by test IRXs / compare runs.
 /// Provisional export-table name for `SYSMEM` (exact retail name not known).
 pub const EXPORT_NAME_SYSMEM: &str = "sysmem";
+/// Export-table name for `HEAPLIB` (`ps2tek`, "BIOS IOP HEAPLIB"; observed in
+/// retail `heaplib@0x0101` imports).
+pub const EXPORT_NAME_HEAPLIB: &str = "heaplib";
 /// Provisional export-table name for `LOADCORE` (exact retail name not known).
 pub const EXPORT_NAME_LOADCORE: &str = "loadcore";
 /// Provisional export-table name for `EXCEPMAN` (exact retail name not known).

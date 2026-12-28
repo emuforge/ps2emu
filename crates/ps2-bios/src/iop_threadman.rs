@@ -8799,4 +8799,190 @@ mod tests {
         assert_eq!(vm.r32(usr_log + 4), 0x40);
         assert_eq!(vm.r32(usr_log + 8), 0xCAFE_BABE);
     }
+
+    #[test]
+    fn heaplib_v0101_create_alloc_free_coalesce_and_delete() {
+        let mut vm = IopTestVm::new();
+        // Verify `"heaplib"` is linked directly in `STATE_LC_EXPORT_HEAD` by `SYSMEM._start`.
+        let mut cur = vm.r32(crate::iop_state::STATE_LC_EXPORT_HEAD as u32);
+        let mut found_heaplib = false;
+        while cur != 0 {
+            if export_name(&vm.ram, cur) == "heaplib" {
+                found_heaplib = true;
+                assert_eq!(vm.r32(cur + 8) & 0xFFFF, 0x0101);
+                break;
+            }
+            cur = vm.r32(cur + 4);
+        }
+        assert!(found_heaplib, "SYSMEM._start must link heaplib v0101 into STATE_LC_EXPORT_HEAD");
+
+        let heap = vm.call_export("heaplib", 0x04, &[1024, 0, 0, 0]) as u32;
+        assert_ne!(heap, 0, "CreateHeap(1024, 0) must return non-null handle");
+        assert_eq!(heap & 0xFF, 0, "CreateHeap backing block must be 256-byte aligned");
+        let initial_free = vm.call_export("heaplib", 0x08, &[heap, 0, 0, 0]) as u32;
+        assert!(initial_free >= 1024, "initial HeapTotalFreeSize must cover requested 1024 bytes");
+
+        // Allocate three blocks and verify 16-byte alignment and non-overlap.
+        vm.cop0_sr = 0x0401;
+        let a = vm.call_export("heaplib", 0x06, &[heap, 48, 0, 0]) as u32;
+        assert_eq!(vm.cop0_sr, 0x0401, "AllocHeapMemory must restore COP0.Status");
+        let b = vm.call_export("heaplib", 0x06, &[heap, 64, 0, 0]) as u32;
+        let c = vm.call_export("heaplib", 0x06, &[heap, 32, 0, 0]) as u32;
+        assert!(a != 0 && b != 0 && c != 0);
+        assert_eq!(a & 15, 0);
+        assert_eq!(b & 15, 0);
+        assert_eq!(c & 15, 0);
+        assert!(a + 48 <= b && b + 64 <= c);
+
+        let mid_free = vm.call_export("heaplib", 0x08, &[heap, 0, 0, 0]) as u32;
+        assert!(mid_free < initial_free);
+
+        // Free middle (`b`), then `a` (forward coalesce), then `c` (backward coalesce).
+        assert_eq!(vm.call_export("heaplib", 0x07, &[heap, b, 0, 0]), 0);
+        assert_eq!(vm.call_export("heaplib", 0x07, &[heap, a, 0, 0]), 0);
+        assert_eq!(vm.call_export("heaplib", 0x07, &[heap, c, 0, 0]), 0);
+        assert_eq!(
+            vm.call_export("heaplib", 0x08, &[heap, 0, 0, 0]) as u32,
+            initial_free,
+            "full coalescing must restore exact initial free size"
+        );
+        // Double-free must fail cleanly with -1.
+        assert_eq!(vm.call_export("heaplib", 0x07, &[heap, c, 0, 0]), -1);
+
+        // Allocate the entire coalesced free area in one request.
+        let big = vm.call_export("heaplib", 0x06, &[heap, initial_free, 0, 0]) as u32;
+        assert_eq!(big, a, "coalesced single block must satisfy full-size allocation");
+        assert_eq!(vm.call_export("heaplib", 0x08, &[heap, 0, 0, 0]), 0);
+        assert_eq!(vm.call_export("heaplib", 0x07, &[heap, big, 0, 0]), 0);
+
+        // DeleteHeap frees the SYSMEM block and rejects a second delete.
+        assert_eq!(vm.call_export("heaplib", 0x05, &[heap, 0, 0, 0]), 0);
+        assert_eq!(vm.call_export("heaplib", 0x05, &[heap, 0, 0, 0]), -1);
+    }
+
+    #[test]
+    fn ioman_v0104_getstat_and_modload_12_to_17_exports() {
+        let mut vm = IopTestVm::new();
+
+        // Load IOMAN v0104 and verify 10h getstat + 19h/1Ah/1Bh/1Fh exports.
+        let ioman_entry = vm.load_irx(0x0002_6000, &crate::iop_kernel::build_ioman_irx());
+        assert_eq!(vm.call(ioman_entry, &[0, 0, 0, 0]), 0);
+        assert_eq!(vm.call_export("ioman", 0x17, &[0, 0, 0, 0]), 0); // StdioInit
+        assert_eq!(vm.call_export("ioman", 0x19, &[0, 0, 0, 0]), -1); // rename
+        assert_eq!(vm.call_export("ioman", 0x1A, &[0, 0, 0, 0]), 0); // chdir
+        assert_eq!(vm.call_export("ioman", 0x1B, &[0, 0, 0, 0]), 0); // sync
+        assert_eq!(vm.call_export("ioman", 0x1F, &[0, 0, 0, 0]), 0); // devctl
+
+        // Install a mock `STATE_CDVD_SEARCH_FN` returning `file_size = 0x1234` for `"cdrom0:\\TEST.BIN;1"`.
+        let mut mock_search = Assembler::new(0x001D_E380);
+        let ms_miss = mock_search.new_label();
+        mock_search.lbu(reg::T0, reg::A1, 8); // char after "cdrom0:\"
+        mock_search.nop();
+        mock_search.addiu(reg::T1, reg::ZERO, b'T' as i16);
+        mock_search.bne(reg::T0, reg::T1, ms_miss);
+        mock_search.nop();
+        mock_search.addiu(reg::T0, reg::ZERO, 42);
+        mock_search.sw(reg::T0, reg::A0, 0); // lsn
+        mock_search.addiu(reg::T0, reg::ZERO, 0x1234);
+        mock_search.sw(reg::T0, reg::A0, 4); // size
+        mock_search.addiu(reg::V0, reg::ZERO, 1);
+        mock_search.jr(reg::RA);
+        mock_search.nop();
+        mock_search.bind(ms_miss);
+        mock_search.mov(reg::V0, reg::ZERO);
+        mock_search.jr(reg::RA);
+        mock_search.nop();
+        let mock_search_addr = vm.install_code(0x001D_E380, &mock_search.finish());
+        vm.w32(crate::iop_state::STATE_CDVD_SEARCH_FN as u32, mock_search_addr);
+
+        let path_ok = SCRATCH_BASE + 0xA00;
+        let path_miss = SCRATCH_BASE + 0xA40;
+        let stat_buf = SCRATCH_BASE + 0xA80;
+        for (i, &b) in b"cdrom0:\\TEST.BIN;1\0".iter().enumerate() {
+            vm.w8(path_ok + i as u32, b);
+        }
+        for (i, &b) in b"cdrom0:\\NOPE.BIN;1\0".iter().enumerate() {
+            vm.w8(path_miss + i as u32, b);
+        }
+        assert_eq!(vm.call_export("ioman", 0x10, &[path_ok, stat_buf, 0, 0]), 0);
+        assert_eq!(vm.r32(stat_buf), 0x2124, "getstat mode");
+        assert_eq!(vm.r32(stat_buf + 4), 0, "getstat attr");
+        assert_eq!(vm.r32(stat_buf + 8), 0x1234, "getstat size");
+        assert_eq!(vm.r32(stat_buf + 36), 0, "getstat hisize");
+        assert_eq!(vm.call_export("ioman", 0x10, &[path_miss, stat_buf, 0, 0]), -2);
+
+        // Load MODLOAD v0108 (stubbing cdvdman imports with a 0-returning helper).
+        let ml_base = 0x0002_C000u32;
+        let ml_rel =
+            relocate_irx_elf(&crate::iop_kernel::build_modload_irx(), ml_base).expect("MODLOAD");
+        vm.ram[ml_base as usize..ml_base as usize + ml_rel.image.len()]
+            .copy_from_slice(&ml_rel.image);
+        for exp in find_magic(&ml_rel.image, ml_base, EXPORT_MAGIC) {
+            assert!(vm.linker.register_export(&mut vm.ram, exp));
+            vm.exports.push((export_name(&vm.ram, exp), exp));
+        }
+        let mut s_noop = Assembler::new(0x001D_E3E0);
+        s_noop.mov(reg::V0, reg::ZERO);
+        s_noop.jr(reg::RA);
+        s_noop.nop();
+        let s_noop_addr = vm.install_code(0x001D_E3E0, &s_noop.finish());
+        for imp in find_magic(&ml_rel.image, ml_base, IMPORT_MAGIC) {
+            let name = export_name(&vm.ram, imp);
+            if name == "loadcore" || name == "sysmem" {
+                assert!(vm.linker.link_import(&mut vm.ram, imp) > 0);
+            } else {
+                let mut cur = imp + 20;
+                while vm.r32(cur) != 0 {
+                    vm.w32(cur, 0x0800_0000 | ((s_noop_addr >> 2) & 0x03FF_FFFF));
+                    vm.w32(cur + 4, 0);
+                    cur += 8;
+                }
+            }
+        }
+        vm.w32(crate::iop_state::STATE_MODLOAD_NEXT_ID as u32, 1);
+        assert_eq!(vm.call(ml_rel.entry_addr, &[0, 0, 0, 0]), 0);
+
+        // 12h/13h provisional stubs return 0.
+        assert_eq!(vm.call_export("modload", 0x12, &[0, 0, 0, 0]), 0);
+        assert_eq!(vm.call_export("modload", 0x13, &[0, 0, 0, 0]), 0);
+
+        // Build a minimal relocatable dummy IRX in scratch RAM and load via MODLOAD 0Ah.
+        let mut dummy = crate::irx::IrxBuilder::new();
+        let d_start = dummy.asm.here();
+        dummy.asm.mov(reg::V0, reg::ZERO);
+        dummy.asm.jr(reg::RA);
+        dummy.asm.nop();
+        let dummy_elf = dummy.finish_elf(d_start);
+        let elf_addr = SCRATCH_BASE + 0xB00;
+        vm.ram[elf_addr as usize..elf_addr as usize + dummy_elf.len()].copy_from_slice(&dummy_elf);
+        let mod_id = vm.call_export("modload", 0x0A, &[elf_addr, 0, 0, 0]);
+        assert_eq!(mod_id, 1, "first LoadModuleBuffer must allocate module ID 1");
+        let mod_base = vm.r32(crate::iop_state::STATE_MODLOAD_TABLE as u32);
+        assert_ne!(mod_base, 0);
+
+        // 17h SearchModuleByAddress finds mod_id for an interior address and -202 outside.
+        assert_eq!(vm.call_export("modload", 0x17, &[mod_base + 4, 0, 0, 0]), 1);
+        assert_eq!(vm.call_export("modload", 0x17, &[0x001F_0000, 0, 0, 0]), -202);
+
+        // 16h SearchModuleByName finds registered export `"heaplib"` and rejects unknown `"dev9"`.
+        let nm_heap = SCRATCH_BASE + 0xA20;
+        let nm_dev9 = SCRATCH_BASE + 0xA30;
+        for (i, &b) in b"heaplib\0".iter().enumerate() {
+            vm.w8(nm_heap + i as u32, b);
+        }
+        for (i, &b) in b"dev9\0".iter().enumerate() {
+            vm.w8(nm_dev9 + i as u32, b);
+        }
+        assert!(vm.call_export("modload", 0x16, &[nm_heap, 0, 0, 0]) > 0);
+        assert_eq!(vm.call_export("modload", 0x16, &[nm_dev9, 0, 0, 0]), -202);
+
+        // 14h StopModule + 15h UnloadModule lifecycle.
+        let res_ptr = SCRATCH_BASE + 0xAF0;
+        vm.w32(res_ptr, 0);
+        assert_eq!(vm.call_export("modload", 0x14, &[1, 0, 0, res_ptr]), 1);
+        assert_eq!(vm.r32(res_ptr), 1, "StopModule must write MODULE_NO_RESIDENT_END (1)");
+        assert_eq!(vm.call_export("modload", 0x15, &[1, 0, 0, 0]), 1);
+        assert_eq!(vm.call_export("modload", 0x14, &[1, 0, 0, res_ptr]), -202);
+        assert_eq!(vm.call_export("modload", 0x17, &[mod_base + 4, 0, 0, 0]), -202);
+    }
 }

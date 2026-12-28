@@ -4267,3 +4267,412 @@ fn ps2_bios_cdvdfsv_ncmd_read_supports_non_16b_aligned_ee_destinations() {
         "tail bytes after +5 odd unaligned EE destination must be preserved"
     );
 }
+
+#[test]
+fn ps2_bios_loadfile_fno7_8_9_and_fileio_short_open_and_getstat() {
+    // End-to-end Wave P3-4 boundary test over real SIF1/SIF0 RPC:
+    // 1. FILEIO 0x80000001 fno=0xFF init + short 32-byte retail fno=0x0 open
+    //    ("rom0:ROMVER", Jak and Daxter layout) + fno=0x1 close.
+    // 2. FILEIO 0x80000001 fno=0xC getstat ("cdrom0:\STARTUP.XFF;1", Shadow of
+    //    the Colossus layout) for both 16-byte-aligned and +4 unaligned EE buffers
+    //    plus -ENOENT on a missing file.
+    // 3. LOADFILE 0x80000006 fno=0x0 load ("rom0:SIO2MAN"), fno=0x9 search by name
+    //    ("sio2man" -> >0, "dev9" -> -202), fno=0x7 stop -> {mod_id, 1}, and
+    //    fno=0x8 unload -> mod_id (followed by -202 on second stop).
+    let startup_blob = vec![0x5Au8; 2500];
+    let (iso_bytes, _) = build_synthetic_iso(&[("STARTUP.XFF;1", &startup_blob)]);
+    let (_iso_path, disc) = open_temp_iso("p3-4-loadfile-fileio", &iso_bytes);
+
+    let mut m = Machine::new(PowerOn::default(), false);
+    m.attach_disc(disc);
+
+    let entry = 0x0010_0000u32;
+    let ee_rx_rend = 0x0021_0000u32;
+    let ee_rx_reply = 0x0021_0200u32;
+    let ee_fio_intr = 0x0021_0400u32;
+    let pkt_init = 0x0020_0000u32;
+    let pkt_bind = 0x0020_0080u32;
+    let pkt_call = 0x0020_0100u32;
+    let payload_buf = 0x0020_0200u32;
+    let sdd_init = 0x0020_0600u32;
+    let sdd_bind = 0x0020_0640u32;
+    let sdd_call = 0x0020_0680u32;
+    let pkt_other_rend = 0x0020_0700u32;
+    let sdd_other_reply = 0x0020_0780u32;
+    let out_base = 0x0022_0000u32;
+
+    let stat_aligned = 0x0030_0000u32;
+    let stat_mis4_base = 0x0030_0100u32;
+    let stat_mis4 = stat_mis4_base + 4;
+
+    // Pre-populated request payloads in EE RAM:
+    let req_fio_init = 0x0024_0000u32; // 16 B
+    let req_fio_open = 0x0024_0040u32; // 32 B (Jak and Daxter trimmed packet)
+    let req_fio_close = 0x0024_0080u32; // 32 B (fd patched at runtime)
+    let req_fio_stat_ok = 0x0024_00C0u32; // 48 B (aligned stat)
+    let req_fio_stat_mis = 0x0024_0100u32; // 48 B (+4 misaligned stat)
+    let req_fio_stat_miss = 0x0024_0140u32; // 48 B (missing file)
+    let req_lf_load = 0x0024_0200u32; // 512 B ("rom0:SIO2MAN")
+    let req_lf_search_ok = 0x0024_0400u32; // 512 B ("sio2man")
+    let req_lf_search_miss = 0x0024_0600u32; // 512 B ("dev9")
+    let req_lf_stop = 0x0024_0800u32; // 512 B (mod_id patched at runtime)
+
+    let emit_tx_wait = |p: &mut Assembler, sdd_addr: u32, count: i16, wait_rend: bool| {
+        if wait_rend {
+            p.li32(reg::T0, ee_rx_rend);
+            p.sw(reg::ZERO, reg::T0, 8);
+            p.li32(reg::T0, 0xB000_E010);
+            p.addiu(reg::T1, reg::ZERO, 1 << 5);
+            p.sw(reg::T1, reg::T0, 0);
+            p.addiu(reg::V1, reg::ZERO, 0x78); // SifSetDChain
+            p.syscall();
+        }
+        p.li32(reg::A0, sdd_addr);
+        p.addiu(reg::A1, reg::ZERO, count);
+        p.addiu(reg::V1, reg::ZERO, 0x77);
+        p.syscall();
+        p.mov(reg::S0, reg::V0);
+        let wait_tx = p.here();
+        p.mov(reg::A0, reg::S0);
+        p.addiu(reg::V1, reg::ZERO, 0x76);
+        p.syscall();
+        p.bgez(reg::V0, wait_tx);
+        p.nop();
+        if wait_rend {
+            let wait = p.here();
+            let check_other = p.new_label();
+            let done = p.new_label();
+            p.li32(reg::T0, 0xB000_E010);
+            p.lw(reg::T1, reg::T0, 0);
+            p.andi(reg::T1, reg::T1, 1 << 5);
+            p.beq(reg::T1, reg::ZERO, wait);
+            p.nop();
+            p.sw(reg::T1, reg::T0, 0);
+            p.li32(reg::T0, ee_rx_rend);
+            p.lw(reg::T1, reg::T0, 8);
+            // Ignore `SIF_CMD_FIO` (`0x8000_0011`), re-arm SIF0, and wait for `REND`.
+            p.li32(reg::T2, 0x8000_0011);
+            p.bne(reg::T1, reg::T2, check_other);
+            p.nop();
+            p.sw(reg::ZERO, reg::T0, 8);
+            p.addiu(reg::V1, reg::ZERO, 0x78);
+            p.syscall();
+            p.beq(reg::ZERO, reg::ZERO, wait);
+            p.nop();
+            // Service `OTHER_DATA` (`0x8000_000C`) for unaligned getstat RMW.
+            p.bind(check_other);
+            p.li32(reg::T2, 0x8000_000C);
+            p.bne(reg::T1, reg::T2, done);
+            p.nop();
+            p.lw(reg::T3, reg::T0, 28);
+            p.lw(reg::T4, reg::T0, 32);
+            p.lw(reg::T5, reg::T0, 36);
+            p.lw(reg::T6, reg::T0, 40);
+            p.sw(reg::ZERO, reg::T0, 8);
+            p.addiu(reg::V1, reg::ZERO, 0x78);
+            p.syscall();
+            p.li32(reg::T7, pkt_other_rend);
+            p.addiu(reg::T8, reg::ZERO, 48);
+            p.sw(reg::T8, reg::T7, 0);
+            p.sw(reg::ZERO, reg::T7, 4);
+            p.li32(reg::T8, 0x8000_0008);
+            p.sw(reg::T8, reg::T7, 8);
+            p.sw(reg::ZERO, reg::T7, 12);
+            p.sw(reg::ZERO, reg::T7, 16);
+            p.sw(reg::ZERO, reg::T7, 20);
+            p.sw(reg::ZERO, reg::T7, 24);
+            p.sw(reg::T3, reg::T7, 28);
+            p.sw(reg::T2, reg::T7, 32);
+            p.li32(reg::T8, sdd_other_reply);
+            p.sw(reg::T4, reg::T8, 0);
+            p.sw(reg::T5, reg::T8, 4);
+            p.sw(reg::T6, reg::T8, 8);
+            p.sw(reg::ZERO, reg::T8, 12);
+            p.sw(reg::T7, reg::T8, 16);
+            p.li32(reg::T9, 0xB000_F210);
+            p.lw(reg::T9, reg::T9, 0);
+            p.sw(reg::T9, reg::T8, 20);
+            p.addiu(reg::T9, reg::ZERO, 48);
+            p.sw(reg::T9, reg::T8, 24);
+            p.sw(reg::ZERO, reg::T8, 28);
+            p.mov(reg::A0, reg::T8);
+            p.addiu(reg::A1, reg::ZERO, 2);
+            p.addiu(reg::V1, reg::ZERO, 0x77);
+            p.syscall();
+            p.mov(reg::S0, reg::V0);
+            let wait_otx = p.here();
+            p.mov(reg::A0, reg::S0);
+            p.addiu(reg::V1, reg::ZERO, 0x76);
+            p.syscall();
+            p.bgez(reg::V0, wait_otx);
+            p.nop();
+            p.beq(reg::ZERO, reg::ZERO, wait);
+            p.nop();
+            p.bind(done);
+        }
+    };
+    let emit_bind = |p: &mut Assembler, sid: u32| {
+        p.li32(reg::T0, pkt_bind);
+        p.li32(reg::T1, sid);
+        p.sw(reg::T1, reg::T0, 32);
+        emit_tx_wait(p, sdd_bind, 1, true);
+        p.li32(reg::T0, ee_rx_rend);
+        p.lw(reg::T1, reg::T0, 36);
+        p.lw(reg::T2, reg::T0, 40);
+        p.li32(reg::T3, pkt_call);
+        p.sw(reg::T1, reg::T3, 52);
+        p.li32(reg::T4, sdd_call);
+        p.sw(reg::T2, reg::T4, 4);
+    };
+    let emit_call_src =
+        |p: &mut Assembler, fno: u32, src_addr: u32, send_size: u32, recv_size: u32| {
+            p.li32(reg::T0, pkt_call);
+            p.li32(reg::T1, fno);
+            p.sw(reg::T1, reg::T0, 32);
+            p.li32(reg::T1, send_size);
+            p.sw(reg::T1, reg::T0, 36);
+            p.li32(reg::T1, recv_size);
+            p.sw(reg::T1, reg::T0, 44);
+            p.li32(reg::T2, sdd_call);
+            p.li32(reg::T1, src_addr);
+            p.sw(reg::T1, reg::T2, 0);
+            p.li32(reg::T1, (send_size + 15) & !15);
+            p.sw(reg::T1, reg::T2, 8);
+            emit_tx_wait(p, sdd_call, 2, true);
+        };
+
+    let mut p = Assembler::new(entry);
+    emit_tx_wait(&mut p, sdd_init, 1, false);
+    p.addiu(reg::T3, reg::ZERO, 4000);
+    let wait_init = p.here();
+    p.addiu(reg::T3, reg::T3, -1);
+    p.bne(reg::T3, reg::ZERO, wait_init);
+    p.nop();
+
+    // 1. Bind FILEIO (`0x80000001`), register `ee_fio_intr` via `fno = 0xFF`.
+    emit_bind(&mut p, SID_FILEIO_80000001);
+    emit_call_src(&mut p, 0xFF, req_fio_init, 8, 8);
+    // Short 32-byte retail `fno = 0x0` open ("rom0:ROMVER").
+    emit_call_src(&mut p, 0x00, req_fio_open, 32, 4);
+    p.li32(reg::T0, ee_fio_intr);
+    p.lw(reg::T1, reg::T0, 16); // opened fd
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 0);
+    // Retail `fno = 0x1` close using the opened fd.
+    p.li32(reg::T3, req_fio_close);
+    p.sw(reg::T1, reg::T3, 12);
+    emit_call_src(&mut p, 0x01, req_fio_close, 20, 4);
+    p.li32(reg::T0, ee_fio_intr);
+    p.lw(reg::T1, reg::T0, 16);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 4);
+
+    // 2. FILEIO `fno = 0xC` getstat (aligned, +4 misaligned, and missing).
+    emit_call_src(&mut p, 0x0C, req_fio_stat_ok, 38, 4);
+    p.li32(reg::T0, ee_fio_intr);
+    p.lw(reg::T1, reg::T0, 16);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 8);
+
+    emit_call_src(&mut p, 0x0C, req_fio_stat_mis, 38, 4);
+    p.li32(reg::T0, ee_fio_intr);
+    p.lw(reg::T1, reg::T0, 16);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 12);
+
+    emit_call_src(&mut p, 0x0C, req_fio_stat_miss, 38, 4);
+    p.li32(reg::T0, ee_fio_intr);
+    p.lw(reg::T1, reg::T0, 16);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 16);
+
+    // 3. Bind LOADFILE (`0x80000006`): load `rom0:SIO2MAN`, search by name, stop, unload.
+    emit_bind(&mut p, SID_LOADFILE);
+    emit_call_src(&mut p, 0x00, req_lf_load, 512, 8);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::S1, reg::T0, 0); // mod_id
+    p.li32(reg::T2, out_base);
+    p.sw(reg::S1, reg::T2, 20);
+
+    emit_call_src(&mut p, 0x09, req_lf_search_ok, 512, 4);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 24);
+
+    emit_call_src(&mut p, 0x09, req_lf_search_miss, 512, 4);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 28);
+
+    // Stop loaded module (`fno = 0x7`) -> `{ mod_id, 1 }`.
+    p.li32(reg::T3, req_lf_stop);
+    p.sw(reg::S1, reg::T3, 0);
+    emit_call_src(&mut p, 0x07, req_lf_stop, 512, 8);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.lw(reg::T4, reg::T0, 4);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 32);
+    p.sw(reg::T4, reg::T2, 36);
+
+    // Unload module (`fno = 0x8`) -> `mod_id`, then second stop -> `-202`.
+    emit_call_src(&mut p, 0x08, req_lf_stop, 16, 4);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 40);
+
+    emit_call_src(&mut p, 0x07, req_lf_stop, 512, 8);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 44);
+
+    p.jr(reg::RA);
+    p.nop();
+
+    let elf = wrap_ee_elf(entry, &p.finish());
+    let (_, exit_pc) =
+        m.load_elf_with_bios(&elf, PowerOn::default(), DEFAULT_SIDELOAD_SP).expect("bios boot");
+    let iop_recv = m.read32(0x1000_F210, m.now).0;
+    let wr = |ram: &mut [u8], addr: u32, bytes: &[u8]| {
+        ram[addr as usize..addr as usize + bytes.len()].copy_from_slice(bytes);
+    };
+    let wr32_ee = |ram: &mut [u8], addr: u32, val: u32| {
+        ram[addr as usize..addr as usize + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    wr(&mut m.bus.ram, pkt_init, &encode_init_pkt(0, ee_rx_rend));
+    wr(
+        &mut m.bus.ram,
+        pkt_bind,
+        &SifRpcBindPkt { rec_id: 1, pkt_addr: pkt_bind, rpc_id: 1, client: 0x0018_0000, sid: 0 }
+            .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        pkt_call,
+        &SifRpcCallPkt {
+            rec_id: 2,
+            pkt_addr: pkt_call,
+            rpc_id: 2,
+            client: 0x0018_0000,
+            rpc_number: 0,
+            send_size: 16,
+            receive: ee_rx_reply,
+            recv_size: 16,
+            rmode: 0,
+            server: 0,
+        }
+        .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_init,
+        &SifDmaTransfer { src: pkt_init, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_bind,
+        &SifDmaTransfer { src: pkt_bind, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call,
+        &SifDmaTransfer { src: payload_buf, dest: 0, size: 16, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call + 16,
+        &SifDmaTransfer { src: pkt_call, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+    );
+
+    // Populate request payloads in EE RAM.
+    wr32_ee(&mut m.bus.ram, req_fio_init, ee_fio_intr);
+    // Jak and Daxter trimmed 32B open: [sema=5, ee_res, res_sz=4, flags=1, mode=0x400, "rom0:ROMVER\0"]
+    wr32_ee(&mut m.bus.ram, req_fio_open, 5);
+    wr32_ee(&mut m.bus.ram, req_fio_open + 4, 0x0023_0000);
+    wr32_ee(&mut m.bus.ram, req_fio_open + 8, 4);
+    wr32_ee(&mut m.bus.ram, req_fio_open + 12, 1);
+    wr32_ee(&mut m.bus.ram, req_fio_open + 16, 0x400);
+    wr(&mut m.bus.ram, req_fio_open + 20, b"rom0:ROMVER\0");
+    // Close header.
+    wr32_ee(&mut m.bus.ram, req_fio_close, 5);
+    wr32_ee(&mut m.bus.ram, req_fio_close + 4, 0x0023_0000);
+    wr32_ee(&mut m.bus.ram, req_fio_close + 8, 4);
+    // Shadow of the Colossus getstat payloads.
+    for (req, stat_dst, path) in [
+        (req_fio_stat_ok, stat_aligned, b"cdrom0:\\STARTUP.XFF;1\0".as_slice()),
+        (req_fio_stat_mis, stat_mis4, b"cdrom0:\\STARTUP.XFF;1\0".as_slice()),
+        (req_fio_stat_miss, stat_aligned, b"cdrom0:\\MISSING.XFF;1\0".as_slice()),
+    ] {
+        wr32_ee(&mut m.bus.ram, req, 14);
+        wr32_ee(&mut m.bus.ram, req + 4, 0x0023_0000);
+        wr32_ee(&mut m.bus.ram, req + 8, 4);
+        wr32_ee(&mut m.bus.ram, req + 12, stat_dst);
+        wr(&mut m.bus.ram, req + 16, path);
+    }
+    // Guard bytes around +4 unaligned stat destination.
+    wr(&mut m.bus.ram, stat_mis4_base, &[0xE1, 0xE2, 0xE3, 0xE4]);
+    wr(&mut m.bus.ram, stat_mis4 + 64, &[0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8]);
+    // LOADFILE payloads.
+    wr(&mut m.bus.ram, req_lf_load + 8, b"rom0:SIO2MAN\0");
+    wr(&mut m.bus.ram, req_lf_search_ok + 8, b"sio2man\0");
+    wr(&mut m.bus.ram, req_lf_search_miss + 8, b"dev9\0");
+
+    let run = m.run_until_pc(exit_pc, 90, Some(450_000_000));
+    assert_eq!(
+        run.stop,
+        StopReason::ReachedPc,
+        "Wave P3-4 LOADFILE/FILEIO test stalled at EE 0x{:08X} (IOP 0x{:08X})",
+        run.pc,
+        m.iop.cpu.pc,
+    );
+
+    let rd32 = |buf: &[u8], addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes([buf[a], buf[a + 1], buf[a + 2], buf[a + 3]])
+    };
+    let opened_fd = rd32(&m.bus.ram, out_base) as i32;
+    assert!(opened_fd >= 3, "trimmed 32B FILEIO open must return valid fd >= 3, got {opened_fd}");
+    assert_eq!(rd32(&m.bus.ram, out_base + 4) as i32, 0, "FILEIO close must return 0");
+    assert_eq!(rd32(&m.bus.ram, out_base + 8) as i32, 0, "aligned getstat must succeed");
+    assert_eq!(rd32(&m.bus.ram, stat_aligned), 0x2124, "aligned IOStat.mode");
+    assert_eq!(rd32(&m.bus.ram, stat_aligned + 8), 2500, "aligned IOStat.size");
+    assert_eq!(rd32(&m.bus.ram, out_base + 12) as i32, 0, "+4 unaligned getstat must succeed");
+    assert_eq!(rd32(&m.bus.ram, stat_mis4), 0x2124, "+4 unaligned IOStat.mode");
+    assert_eq!(rd32(&m.bus.ram, stat_mis4 + 8), 2500, "+4 unaligned IOStat.size");
+    assert_eq!(
+        &m.bus.ram[stat_mis4_base as usize..stat_mis4 as usize],
+        &[0xE1, 0xE2, 0xE3, 0xE4],
+        "head guard bytes before +4 unaligned IOStat must be preserved"
+    );
+    assert_eq!(
+        &m.bus.ram[(stat_mis4 + 64) as usize..(stat_mis4 + 72) as usize],
+        &[0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8],
+        "tail guard bytes after +4 unaligned IOStat must be preserved"
+    );
+    assert_eq!(rd32(&m.bus.ram, out_base + 16) as i32, -2, "missing file getstat must return -2");
+
+    let mod_id = rd32(&m.bus.ram, out_base + 20) as i32;
+    assert!(mod_id > 0, "LOADFILE fno=0x0 rom0:SIO2MAN must return positive mod_id");
+    assert_eq!(
+        rd32(&m.bus.ram, out_base + 24) as i32,
+        mod_id,
+        "LOADFILE fno=0x9 search \"sio2man\" must find loaded mod_id"
+    );
+    assert_eq!(
+        rd32(&m.bus.ram, out_base + 28) as i32,
+        -202,
+        "LOADFILE fno=0x9 search \"dev9\" must return -202"
+    );
+    assert_eq!(rd32(&m.bus.ram, out_base + 32) as i32, mod_id, "LOADFILE fno=0x7 stop mod_id");
+    assert_eq!(rd32(&m.bus.ram, out_base + 36) as i32, 1, "LOADFILE fno=0x7 stop result");
+    assert_eq!(rd32(&m.bus.ram, out_base + 40) as i32, mod_id, "LOADFILE fno=0x8 unload mod_id");
+    assert_eq!(
+        rd32(&m.bus.ram, out_base + 44) as i32,
+        -202,
+        "second LOADFILE fno=0x7 stop after unload must return -202"
+    );
+}
