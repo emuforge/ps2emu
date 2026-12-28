@@ -54,6 +54,23 @@ pub const EE_HANDLER_NODE_COUNT: u32 = 64;
 /// Size of one handler node in bytes (`idx << 5`).
 pub const EE_HANDLER_NODE_SIZE: u32 = 32;
 
+/// Maps a KSEG0 kernel RAM address (`800x_xxxxh`) to its uncached KSEG1 alias
+/// (`A00x_xxxxh`) so kernel table and scalar accesses never evict user-RAM
+/// D-cache lines during syscalls or interrupts.
+const fn kseg1(kseg0: u32) -> u32 {
+    0xA000_0000 | (kseg0 & 0x1FFF_FFFF)
+}
+
+const EE_TCB_TABLE_UC: u32 = kseg1(EE_TCB_TABLE_ADDR);
+const EE_READY_QUEUE_UC: u32 = kseg1(EE_READY_QUEUE_ADDR);
+const EE_SEMA_TABLE_UC: u32 = kseg1(EE_SEMA_TABLE_ADDR);
+const EE_HANDLER_TABLE_UC: u32 = kseg1(EE_HANDLER_TABLE_ADDR);
+const EE_INTC_HEADS_UC: u32 = kseg1(EE_INTC_HEADS_ADDR);
+const EE_INTC_NODES_UC: u32 = kseg1(EE_INTC_NODES_ADDR);
+const EE_DMAC_HEADS_UC: u32 = kseg1(EE_DMAC_HEADS_ADDR);
+const EE_DMAC_NODES_UC: u32 = kseg1(EE_DMAC_NODES_ADDR);
+const EE_KERNEL_DATA_UC: u32 = kseg1(EE_KERNEL_DATA_ADDR);
+
 // ---------------------------------------------------------------------------
 // Thread status flags (`ps2tek`, "BIOS EE Threading").
 // ---------------------------------------------------------------------------
@@ -157,6 +174,10 @@ pub const TCB_ROOT: i16 = 0x40;
 pub const TCB_HEAP_BASE: i16 = 0x44;
 /// Non-zero while linked in `EE_READY_QUEUE_ADDR[current_priority]`.
 pub const TCB_IN_READY: i16 = 0x48;
+/// Initial `argc` recorded by `ExecPS2` (`07h`) for `InitMainThread` (`3Ch`).
+pub const TCB_ARGC: i16 = 0x4C;
+/// Initial `argv` pointer recorded by `ExecPS2` (`07h`) for `InitMainThread` (`3Ch`).
+pub const TCB_ARGV: i16 = 0x50;
 
 // ---------------------------------------------------------------------------
 // Internal Semaphore field offsets (64 bytes per entry at `EE_SEMA_TABLE_ADDR`).
@@ -321,8 +342,8 @@ pub fn alloc_stage3_labels(a: &mut Assembler) -> Stage3Labels {
 /// INTC/DMAC handler tables.
 pub fn emit_stage3_boot_init(a: &mut Assembler, lbl_reset_tables: Label) {
     // 1. Zero 32 software SIF registers (`8001_1100h..8001_117Fh`).
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR + 0x100);
-    a.li32(reg::T1, EE_KERNEL_DATA_ADDR + 0x180);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC + 0x100);
+    a.li32(reg::T1, EE_KERNEL_DATA_UC + 0x180);
     let zero_sreg = a.here();
     a.sw(reg::ZERO, reg::T0, 0);
     a.addiu(reg::T0, reg::T0, 4);
@@ -343,8 +364,8 @@ pub fn emit_stage3_boot_init(a: &mut Assembler, lbl_reset_tables: Label) {
 pub fn emit_stage3_reset_tables_subroutine(a: &mut Assembler, lbl_reset_tables: Label) {
     a.bind(lbl_reset_tables);
     // 1. Zero TCB table (`8002_0000h..8002_7FFFh`).
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR);
-    a.li32(reg::T1, EE_TCB_TABLE_ADDR + EE_MAX_THREADS * EE_TCB_SIZE);
+    a.li32(reg::T0, EE_TCB_TABLE_UC);
+    a.li32(reg::T1, EE_TCB_TABLE_UC + EE_MAX_THREADS * EE_TCB_SIZE);
     let zero_tcb = a.here();
     a.sw(reg::ZERO, reg::T0, 0);
     a.addiu(reg::T0, reg::T0, 4);
@@ -352,8 +373,8 @@ pub fn emit_stage3_reset_tables_subroutine(a: &mut Assembler, lbl_reset_tables: 
     a.nop();
 
     // 2. Initialize all 128 ready queues (`8002_8000h..8002_83FFh`) to `-1`.
-    a.li32(reg::T0, EE_READY_QUEUE_ADDR);
-    a.li32(reg::T1, EE_READY_QUEUE_ADDR + EE_PRIORITY_COUNT * 8);
+    a.li32(reg::T0, EE_READY_QUEUE_UC);
+    a.li32(reg::T1, EE_READY_QUEUE_UC + EE_PRIORITY_COUNT * 8);
     a.addiu(reg::T2, reg::ZERO, -1);
     let init_rq = a.here();
     a.sw(reg::T2, reg::T0, 0);
@@ -362,8 +383,8 @@ pub fn emit_stage3_reset_tables_subroutine(a: &mut Assembler, lbl_reset_tables: 
     a.nop();
 
     // 3. Zero Semaphore table (`8003_0000h..8003_3FFFh`).
-    a.li32(reg::T0, EE_SEMA_TABLE_ADDR);
-    a.li32(reg::T1, EE_SEMA_TABLE_ADDR + EE_MAX_SEMAS * EE_SEMA_SIZE);
+    a.li32(reg::T0, EE_SEMA_TABLE_UC);
+    a.li32(reg::T1, EE_SEMA_TABLE_UC + EE_MAX_SEMAS * EE_SEMA_SIZE);
     let zero_sema = a.here();
     a.sw(reg::ZERO, reg::T0, 0);
     a.addiu(reg::T0, reg::T0, 4);
@@ -372,8 +393,8 @@ pub fn emit_stage3_reset_tables_subroutine(a: &mut Assembler, lbl_reset_tables: 
 
     // 4. Zero INTC/DMAC handler tables (`8003_4000h..8003_583Fh`), then set the
     //    16 INTC heads and 16 DMAC heads to `-1`.
-    a.li32(reg::T0, EE_HANDLER_TABLE_ADDR);
-    a.li32(reg::T1, EE_DMAC_NODES_ADDR + EE_HANDLER_NODE_COUNT * EE_HANDLER_NODE_SIZE);
+    a.li32(reg::T0, EE_HANDLER_TABLE_UC);
+    a.li32(reg::T1, EE_DMAC_NODES_UC + EE_HANDLER_NODE_COUNT * EE_HANDLER_NODE_SIZE);
     let zero_hdl = a.here();
     a.sw(reg::ZERO, reg::T0, 0);
     a.addiu(reg::T0, reg::T0, 4);
@@ -381,16 +402,16 @@ pub fn emit_stage3_reset_tables_subroutine(a: &mut Assembler, lbl_reset_tables: 
     a.nop();
 
     a.addiu(reg::T2, reg::ZERO, -1);
-    a.li32(reg::T0, EE_INTC_HEADS_ADDR);
-    a.li32(reg::T1, EE_INTC_HEADS_ADDR + EE_HANDLER_CAUSE_COUNT * 4);
+    a.li32(reg::T0, EE_INTC_HEADS_UC);
+    a.li32(reg::T1, EE_INTC_HEADS_UC + EE_HANDLER_CAUSE_COUNT * 4);
     let init_ih = a.here();
     a.sw(reg::T2, reg::T0, 0);
     a.addiu(reg::T0, reg::T0, 4);
     a.bne(reg::T0, reg::T1, init_ih);
     a.nop();
 
-    a.li32(reg::T0, EE_DMAC_HEADS_ADDR);
-    a.li32(reg::T1, EE_DMAC_HEADS_ADDR + EE_HANDLER_CAUSE_COUNT * 4);
+    a.li32(reg::T0, EE_DMAC_HEADS_UC);
+    a.li32(reg::T1, EE_DMAC_HEADS_UC + EE_HANDLER_CAUSE_COUNT * 4);
     let init_dh = a.here();
     a.sw(reg::T2, reg::T0, 0);
     a.addiu(reg::T0, reg::T0, 4);
@@ -398,7 +419,7 @@ pub fn emit_stage3_reset_tables_subroutine(a: &mut Assembler, lbl_reset_tables: 
     a.nop();
 
     // 5. Initialize TCB 0 (`EENULL` idle thread at `8008_1FC0h`).
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T0, EE_TCB_TABLE_UC);
     a.addiu(reg::T1, reg::ZERO, -1);
     a.sw(reg::T1, reg::T0, TCB_PREV);
     a.sw(reg::T1, reg::T0, TCB_NEXT);
@@ -413,7 +434,7 @@ pub fn emit_stage3_reset_tables_subroutine(a: &mut Assembler, lbl_reset_tables: 
     a.sw(reg::T1, reg::T0, TCB_SEMA_ID);
 
     // 6. Initialize TCB 1 (main thread, `THS_RUN`, priority `0`).
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR + EE_TCB_SIZE);
+    a.li32(reg::T0, EE_TCB_TABLE_UC + EE_TCB_SIZE);
     a.sw(reg::T1, reg::T0, TCB_PREV);
     a.sw(reg::T1, reg::T0, TCB_NEXT);
     a.addiu(reg::T2, reg::ZERO, THS_RUN as i16);
@@ -577,29 +598,29 @@ pub fn emit_stage3_handlers(
 
     // Syscall `10h` (`AddIntcHandler($a0=cause, $a1=fn, $a2=next, $a3=arg, $t0=flag)`).
     a.bind(lbls.sys_10);
-    a.li32(reg::T1, EE_INTC_HEADS_ADDR);
-    a.li32(reg::T2, EE_INTC_NODES_ADDR);
+    a.li32(reg::T1, EE_INTC_HEADS_UC);
+    a.li32(reg::T2, EE_INTC_NODES_UC);
     a.j(sub_add_handler);
     a.nop();
 
     // Syscall `11h` (`RemoveIntcHandler($a0=cause, $a1=handler_id)`).
     a.bind(lbls.sys_11);
-    a.li32(reg::T1, EE_INTC_HEADS_ADDR);
-    a.li32(reg::T2, EE_INTC_NODES_ADDR);
+    a.li32(reg::T1, EE_INTC_HEADS_UC);
+    a.li32(reg::T2, EE_INTC_NODES_UC);
     a.j(sub_remove_handler);
     a.nop();
 
     // Syscall `12h` (`AddDmacHandler($a0=ch, $a1=fn, $a2=next, $a3=arg, $t0=flag)`).
     a.bind(lbls.sys_12);
-    a.li32(reg::T1, EE_DMAC_HEADS_ADDR);
-    a.li32(reg::T2, EE_DMAC_NODES_ADDR);
+    a.li32(reg::T1, EE_DMAC_HEADS_UC);
+    a.li32(reg::T2, EE_DMAC_NODES_UC);
     a.j(sub_add_handler);
     a.nop();
 
     // Syscall `13h` (`RemoveDmacHandler($a0=ch, $a1=handler_id)`).
     a.bind(lbls.sys_13);
-    a.li32(reg::T1, EE_DMAC_HEADS_ADDR);
-    a.li32(reg::T2, EE_DMAC_NODES_ADDR);
+    a.li32(reg::T1, EE_DMAC_HEADS_UC);
+    a.li32(reg::T2, EE_DMAC_NODES_UC);
     a.j(sub_remove_handler);
     a.nop();
 
@@ -713,7 +734,7 @@ pub fn emit_stage3_handlers(
     a.sw(reg::T3, reg::T5, 0);
 
     a.bind(add_commit);
-    a.li32(reg::T6, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T6, EE_KERNEL_DATA_UC);
     a.lw(reg::V0, reg::T6, DATA_NEXT_HANDLER_ID);
     a.addiu(reg::T7, reg::V0, 1);
     let add_id_ok = a.new_label();
@@ -799,7 +820,7 @@ pub fn emit_stage3_handlers(
     let rqt_done = a.new_label();
     let rqt_empty = a.new_label();
     a.sll(reg::T0, reg::A0, 7);
-    a.li32(reg::T6, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T6, EE_TCB_TABLE_UC);
     a.addu(reg::T0, reg::T6, reg::T0); // tcb
     a.lw(reg::T1, reg::T0, TCB_IN_READY);
     a.bne(reg::T1, reg::ZERO, rqt_done);
@@ -810,7 +831,7 @@ pub fn emit_stage3_handlers(
     a.sw(reg::T1, reg::T0, TCB_NEXT);
     a.lw(reg::T1, reg::T0, TCB_CUR_PRIO);
     a.sll(reg::T2, reg::T1, 3);
-    a.li32(reg::T5, EE_READY_QUEUE_ADDR);
+    a.li32(reg::T5, EE_READY_QUEUE_UC);
     a.addu(reg::T2, reg::T5, reg::T2); // q
     a.lw(reg::T3, reg::T2, 4); // old tail
     a.sw(reg::T3, reg::T0, TCB_PREV);
@@ -834,7 +855,7 @@ pub fn emit_stage3_handlers(
     let rqh_done = a.new_label();
     let rqh_empty = a.new_label();
     a.sll(reg::T0, reg::A0, 7);
-    a.li32(reg::T6, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T6, EE_TCB_TABLE_UC);
     a.addu(reg::T0, reg::T6, reg::T0);
     a.lw(reg::T1, reg::T0, TCB_IN_READY);
     a.bne(reg::T1, reg::ZERO, rqh_done);
@@ -845,7 +866,7 @@ pub fn emit_stage3_handlers(
     a.sw(reg::T1, reg::T0, TCB_PREV);
     a.lw(reg::T1, reg::T0, TCB_CUR_PRIO);
     a.sll(reg::T2, reg::T1, 3);
-    a.li32(reg::T5, EE_READY_QUEUE_ADDR);
+    a.li32(reg::T5, EE_READY_QUEUE_UC);
     a.addu(reg::T2, reg::T5, reg::T2);
     a.lw(reg::T3, reg::T2, 0); // old head
     a.sw(reg::T3, reg::T0, TCB_NEXT);
@@ -872,7 +893,7 @@ pub fn emit_stage3_handlers(
     let rqr_no_next = a.new_label();
     let rqr_after_next = a.new_label();
     a.sll(reg::T0, reg::A0, 7);
-    a.li32(reg::T6, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T6, EE_TCB_TABLE_UC);
     a.addu(reg::T0, reg::T6, reg::T0);
     a.lw(reg::T1, reg::T0, TCB_IN_READY);
     a.beq(reg::T1, reg::ZERO, rqr_done);
@@ -880,7 +901,7 @@ pub fn emit_stage3_handlers(
     a.sw(reg::ZERO, reg::T0, TCB_IN_READY);
     a.lw(reg::T1, reg::T0, TCB_CUR_PRIO);
     a.sll(reg::T2, reg::T1, 3);
-    a.li32(reg::T5, EE_READY_QUEUE_ADDR);
+    a.li32(reg::T5, EE_READY_QUEUE_UC);
     a.addu(reg::T2, reg::T5, reg::T2);
     a.lw(reg::T3, reg::T0, TCB_PREV);
     a.lw(reg::T4, reg::T0, TCB_NEXT);
@@ -919,10 +940,10 @@ pub fn emit_stage3_handlers(
     let swe_empty = a.new_label();
     let swe_after = a.new_label();
     a.sll(reg::T0, reg::A0, 6);
-    a.li32(reg::T5, EE_SEMA_TABLE_ADDR);
+    a.li32(reg::T5, EE_SEMA_TABLE_UC);
     a.addu(reg::T0, reg::T5, reg::T0); // sema
     a.sll(reg::T1, reg::A1, 7);
-    a.li32(reg::T6, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T6, EE_TCB_TABLE_UC);
     a.addu(reg::T1, reg::T6, reg::T1); // tcb
     a.lw(reg::T2, reg::T0, SEMA_WAIT_TAIL);
     a.sw(reg::T2, reg::T1, TCB_PREV);
@@ -954,10 +975,10 @@ pub fn emit_stage3_handlers(
     let swr_after_next = a.new_label();
     let swr_wt_ok = a.new_label();
     a.sll(reg::T0, reg::A0, 6);
-    a.li32(reg::T5, EE_SEMA_TABLE_ADDR);
+    a.li32(reg::T5, EE_SEMA_TABLE_UC);
     a.addu(reg::T0, reg::T5, reg::T0); // sema
     a.sll(reg::T1, reg::A1, 7);
-    a.li32(reg::T6, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T6, EE_TCB_TABLE_UC);
     a.addu(reg::T1, reg::T6, reg::T1); // tcb
     a.lw(reg::T2, reg::T1, TCB_PREV);
     a.lw(reg::T3, reg::T1, TCB_NEXT);
@@ -1011,7 +1032,7 @@ pub fn emit_stage3_handlers(
     let sub_copy_frame_to_user_stack = a.new_label();
 
     a.mov(reg::S1, reg::K0); // $s1 = src_frame
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.sw(reg::ZERO, reg::T0, DATA_NEED_RESCHED);
     a.sw(reg::ZERO, reg::T0, DATA_IRQ_RESCHED);
     a.lw(reg::S0, reg::T0, DATA_CUR_TID); // $s0 = old_tid
@@ -1019,7 +1040,7 @@ pub fn emit_stage3_handlers(
     // Scan ready queues `0..128` for highest-priority (lowest index) READY thread.
     a.mov(reg::S2, reg::ZERO); // $s2 = best_prio
     a.addiu(reg::S3, reg::ZERO, -1); // $s3 = best_tid (-1 if none)
-    a.li32(reg::T0, EE_READY_QUEUE_ADDR);
+    a.li32(reg::T0, EE_READY_QUEUE_UC);
     a.addiu(reg::T1, reg::ZERO, EE_PRIORITY_COUNT as i16);
     let resched_scan = a.here();
     a.lw(reg::T2, reg::T0, 0); // head
@@ -1045,7 +1066,7 @@ pub fn emit_stage3_handlers(
 
     // Load `old_tcb` (`$s4`) and inspect `old_tcb.status`.
     a.sll(reg::S4, reg::S0, 7);
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T0, EE_TCB_TABLE_UC);
     a.addu(reg::S4, reg::T0, reg::S4);
     a.lw(reg::T1, reg::S4, TCB_STATUS);
     a.addiu(reg::T2, reg::ZERO, THS_RUN as i16);
@@ -1109,7 +1130,7 @@ pub fn emit_stage3_handlers(
 
     a.bind(resched_old_is_null);
     // Mark `EENULL` (`tid = 0`) back to `THS_READY` before switching out.
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T0, EE_TCB_TABLE_UC);
     a.addiu(reg::T1, reg::ZERO, THS_READY as i16);
     a.sw(reg::T1, reg::T0, TCB_STATUS);
 
@@ -1120,10 +1141,10 @@ pub fn emit_stage3_handlers(
     a.mov(reg::A0, reg::S3);
     a.jal(sub_ready_remove);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.sw(reg::S3, reg::T0, DATA_CUR_TID);
     a.sll(reg::T1, reg::S3, 7);
-    a.li32(reg::T2, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T2, EE_TCB_TABLE_UC);
     a.addu(reg::T1, reg::T2, reg::T1); // best_tcb
     a.addiu(reg::T3, reg::ZERO, THS_RUN as i16);
     a.sw(reg::T3, reg::T1, TCB_STATUS);
@@ -1135,8 +1156,8 @@ pub fn emit_stage3_handlers(
     // RUN/READY/WAIT/SUSPEND (`status & 0x0F != 0`). If so, run `EENULL` with
     // interrupts enabled; otherwise jump cleanly to `lbl_launcher_wait`!
     a.bind(resched_no_ready);
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR + EE_TCB_SIZE); // tid = 1
-    a.li32(reg::T1, EE_TCB_TABLE_ADDR + EE_MAX_THREADS * EE_TCB_SIZE);
+    a.li32(reg::T0, EE_TCB_TABLE_UC + EE_TCB_SIZE); // tid = 1
+    a.li32(reg::T1, EE_TCB_TABLE_UC + EE_MAX_THREADS * EE_TCB_SIZE);
     let check_alive = a.here();
     a.lw(reg::T2, reg::T0, TCB_STATUS);
     a.andi(reg::T2, reg::T2, 0x0F);
@@ -1147,16 +1168,16 @@ pub fn emit_stage3_handlers(
     a.nop();
 
     // Zero active/waiting/suspended user threads remain: clean launcher exit.
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.sw(reg::ZERO, reg::T0, DATA_CUR_TID);
     a.j(lbl_launcher_wait);
     a.nop();
 
     // At least one user thread is WAIT/SUSPEND: idle in `EENULL` with IRQs on.
     a.bind(resched_idle_null);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.sw(reg::ZERO, reg::T0, DATA_CUR_TID);
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T0, EE_TCB_TABLE_UC);
     a.addiu(reg::T1, reg::ZERO, THS_RUN as i16);
     a.sw(reg::T1, reg::T0, TCB_STATUS);
     a.li32(reg::K0, EE_KERNEL_BASE | EE_NULL_PHYS);
@@ -1210,7 +1231,7 @@ pub fn emit_stage3_handlers(
 
     // Find first free TCB in `1..=255`.
     a.addiu(reg::T3, reg::ZERO, 1); // tid
-    a.li32(reg::T4, EE_TCB_TABLE_ADDR + EE_TCB_SIZE);
+    a.li32(reg::T4, EE_TCB_TABLE_UC + EE_TCB_SIZE);
     a.addiu(reg::T5, reg::ZERO, EE_MAX_THREADS as i16);
     let s20_scan = a.here();
     a.lw(reg::T6, reg::T4, TCB_STATUS);
@@ -1255,14 +1276,14 @@ pub fn emit_stage3_handlers(
     a.sw(reg::ZERO, reg::T4, TCB_IN_READY);
 
     // Inherit parent thread's `heap_base` (`ps2tek`, "BIOS EE Syscalls" 20h).
-    a.li32(reg::T5, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T5, EE_KERNEL_DATA_UC);
     a.lw(reg::T6, reg::T5, DATA_CUR_TID);
     let s20_heap_fallback = a.new_label();
     let s20_heap_store = a.new_label();
     a.beq(reg::T6, reg::ZERO, s20_heap_fallback);
     a.nop();
     a.sll(reg::T6, reg::T6, 7);
-    a.li32(reg::T7, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T7, EE_TCB_TABLE_UC);
     a.addu(reg::T6, reg::T7, reg::T6);
     a.lw(reg::T6, reg::T6, TCB_HEAP_BASE);
     a.beq(reg::ZERO, reg::ZERO, s20_heap_store);
@@ -1289,12 +1310,12 @@ pub fn emit_stage3_handlers(
     a.sltiu(reg::T0, reg::A0, EE_MAX_THREADS as i16);
     a.beq(reg::T0, reg::ZERO, s21_fail);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_CUR_TID);
     a.beq(reg::A0, reg::T1, s21_fail);
     a.nop();
     a.sll(reg::T2, reg::A0, 7);
-    a.li32(reg::T3, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T3, EE_TCB_TABLE_UC);
     a.addu(reg::T2, reg::T3, reg::T2);
     a.lw(reg::T4, reg::T2, TCB_STATUS);
     a.addiu(reg::T5, reg::ZERO, THS_DORMANT as i16);
@@ -1324,12 +1345,12 @@ pub fn emit_stage3_handlers(
     a.sltiu(reg::T0, reg::A0, EE_MAX_THREADS as i16);
     a.beq(reg::T0, reg::ZERO, s22_fail);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_CUR_TID);
     a.beq(reg::A0, reg::T1, s22_fail);
     a.nop();
     a.sll(reg::T2, reg::A0, 7);
-    a.li32(reg::T3, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T3, EE_TCB_TABLE_UC);
     a.addu(reg::T2, reg::T3, reg::T2); // tcb
     a.lw(reg::T4, reg::T2, TCB_STATUS);
     a.addiu(reg::T5, reg::ZERO, THS_DORMANT as i16);
@@ -1384,7 +1405,7 @@ pub fn emit_stage3_handlers(
     a.jal(sub_ready_enq_tail); // `$a0` still holds `tid`
     a.nop();
 
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_NEED_RESCHED);
     // Return started thread ID on success (`ps2autotests` `exit.elf`, `terminate.elf`).
@@ -1405,12 +1426,12 @@ pub fn emit_stage3_handlers(
     a.bind(lbls.sys_23);
     a.addiu(reg::SP, reg::SP, -16);
     a.sw(reg::RA, reg::SP, 0);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::A0, reg::T0, DATA_CUR_TID);
     a.jal(sub_ready_remove);
     a.nop();
     a.sll(reg::T1, reg::A0, 7);
-    a.li32(reg::T2, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T2, EE_TCB_TABLE_UC);
     a.addu(reg::T1, reg::T2, reg::T1);
     a.addiu(reg::T3, reg::ZERO, THS_DORMANT as i16);
     a.sw(reg::T3, reg::T1, TCB_STATUS);
@@ -1422,7 +1443,7 @@ pub fn emit_stage3_handlers(
     a.addiu(reg::T3, reg::ZERO, -1);
     a.sw(reg::T3, reg::T1, TCB_SEMA_ID);
     a.sw(reg::ZERO, reg::T1, TCB_WAKEUP_COUNT);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T3, reg::ZERO, 1);
     a.sw(reg::T3, reg::T0, DATA_NEED_RESCHED);
     a.mov(reg::V0, reg::ZERO);
@@ -1435,19 +1456,19 @@ pub fn emit_stage3_handlers(
     a.bind(lbls.sys_24);
     a.addiu(reg::SP, reg::SP, -16);
     a.sw(reg::RA, reg::SP, 0);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::A0, reg::T0, DATA_CUR_TID);
     a.jal(sub_ready_remove);
     a.nop();
     a.sll(reg::T1, reg::A0, 7);
-    a.li32(reg::T2, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T2, EE_TCB_TABLE_UC);
     a.addu(reg::T1, reg::T2, reg::T1);
     a.sw(reg::ZERO, reg::T1, TCB_STATUS);
     a.sw(reg::ZERO, reg::T1, TCB_IN_READY);
     a.addiu(reg::T3, reg::ZERO, -1);
     a.sw(reg::T3, reg::T1, TCB_PREV);
     a.sw(reg::T3, reg::T1, TCB_NEXT);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T3, reg::ZERO, 1);
     a.sw(reg::T3, reg::T0, DATA_NEED_RESCHED);
     a.mov(reg::V0, reg::ZERO);
@@ -1465,7 +1486,7 @@ pub fn emit_stage3_handlers(
     let s25_done = a.new_label();
     a.bltz(reg::V0, s25_done);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_NEED_RESCHED);
     a.bind(s25_done);
@@ -1490,14 +1511,14 @@ pub fn emit_stage3_handlers(
     a.sltiu(reg::T0, reg::A0, EE_MAX_THREADS as i16);
     a.beq(reg::T0, reg::ZERO, s26_fail);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_CUR_TID);
     a.beq(reg::A0, reg::T1, s26_fail);
     a.nop();
 
     a.mov(reg::S0, reg::A0); // tid
     a.sll(reg::S1, reg::S0, 7);
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T0, EE_TCB_TABLE_UC);
     a.addu(reg::S1, reg::T0, reg::S1); // tcb
     a.lw(reg::T1, reg::S1, TCB_STATUS);
     a.beq(reg::T1, reg::ZERO, s26_fail);
@@ -1544,7 +1565,7 @@ pub fn emit_stage3_handlers(
     a.sw(reg::T0, reg::S1, TCB_SEMA_ID);
     a.sw(reg::ZERO, reg::S1, TCB_WAKEUP_COUNT);
 
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_IRQ_DEPTH);
     a.beq(reg::T1, reg::ZERO, s26_no_irq);
     a.nop();
@@ -1580,7 +1601,7 @@ pub fn emit_stage3_handlers(
     a.mov(reg::S0, reg::A0);
     a.bne(reg::S0, reg::ZERO, s29_not_self);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::S0, reg::T0, DATA_CUR_TID);
     a.bind(s29_not_self);
     a.mov(reg::A0, reg::S0);
@@ -1591,12 +1612,12 @@ pub fn emit_stage3_handlers(
     a.mov(reg::S1, reg::V0); // save old_prio
     // If target is current running thread, move it to READY at tail of its new priority queue.
     let s29_mark_resched = a.new_label();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_CUR_TID);
     a.bne(reg::S0, reg::T1, s29_mark_resched);
     a.nop();
     a.sll(reg::T2, reg::S0, 7);
-    a.li32(reg::T3, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T3, EE_TCB_TABLE_UC);
     a.addu(reg::T2, reg::T3, reg::T2);
     a.lw(reg::T4, reg::T2, TCB_STATUS);
     a.addiu(reg::T5, reg::ZERO, THS_RUN as i16);
@@ -1608,7 +1629,7 @@ pub fn emit_stage3_handlers(
     a.jal(sub_ready_enq_tail);
     a.nop();
     a.bind(s29_mark_resched);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_NEED_RESCHED);
     a.mov(reg::V0, reg::S1);
@@ -1636,7 +1657,7 @@ pub fn emit_stage3_handlers(
     a.mov(reg::S0, reg::A0);
     a.bne(reg::S0, reg::ZERO, s2a_have_tid);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::S0, reg::T0, DATA_CUR_TID);
     a.bind(s2a_have_tid);
 
@@ -1650,7 +1671,7 @@ pub fn emit_stage3_handlers(
     a.nop();
 
     a.sll(reg::S1, reg::S0, 7);
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T0, EE_TCB_TABLE_UC);
     a.addu(reg::S1, reg::T0, reg::S1); // tcb
     a.lw(reg::T1, reg::S1, TCB_STATUS);
     a.beq(reg::T1, reg::ZERO, s2a_fail);
@@ -1677,7 +1698,7 @@ pub fn emit_stage3_handlers(
     a.sw(reg::A1, reg::S1, TCB_CUR_PRIO);
     a.bind(s2a_after_move);
 
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_IRQ_DEPTH);
     a.beq(reg::T1, reg::ZERO, s2a_no_irq);
     a.nop();
@@ -1719,12 +1740,12 @@ pub fn emit_stage3_handlers(
     a.mov(reg::S0, reg::A0); // prio
 
     // If `cur_tid` is `THS_RUN` at this priority, move `cur_tid` to tail of this queue.
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_CUR_TID);
     a.beq(reg::T1, reg::ZERO, s2b_other_prio);
     a.nop();
     a.sll(reg::T2, reg::T1, 7);
-    a.li32(reg::T3, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T3, EE_TCB_TABLE_UC);
     a.addu(reg::T2, reg::T3, reg::T2);
     a.lw(reg::T4, reg::T2, TCB_STATUS);
     a.addiu(reg::T5, reg::ZERO, THS_RUN as i16);
@@ -1747,7 +1768,7 @@ pub fn emit_stage3_handlers(
     a.nop();
 
     a.bind(s2b_done);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_NEED_RESCHED);
     a.mov(reg::V0, reg::S0);
@@ -1781,7 +1802,7 @@ pub fn emit_stage3_handlers(
     a.mov(reg::S0, reg::A0); // prio
 
     a.sll(reg::T0, reg::S0, 3);
-    a.li32(reg::T1, EE_READY_QUEUE_ADDR);
+    a.li32(reg::T1, EE_READY_QUEUE_UC);
     a.addu(reg::T0, reg::T1, reg::T0);
     a.lw(reg::S1, reg::T0, 0); // head
     a.lw(reg::T2, reg::T0, 4); // tail
@@ -1797,7 +1818,7 @@ pub fn emit_stage3_handlers(
     a.nop();
     a.bind(s2c_no_rot);
 
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_IRQ_DEPTH);
     a.beq(reg::T1, reg::ZERO, s2c_no_irq);
     a.nop();
@@ -1831,7 +1852,7 @@ pub fn emit_stage3_handlers(
     let s2d_done = a.new_label();
     a.bltz(reg::V0, s2d_done);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_NEED_RESCHED);
     a.bind(s2d_done);
@@ -1861,7 +1882,7 @@ pub fn emit_stage3_handlers(
     a.nop();
     a.mov(reg::S0, reg::A0); // tid
     a.sll(reg::S1, reg::S0, 7);
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T0, EE_TCB_TABLE_UC);
     a.addu(reg::S1, reg::T0, reg::S1); // tcb
     a.lw(reg::S2, reg::S1, TCB_STATUS); // old status
     a.addiu(reg::T0, reg::ZERO, THS_WAIT as i16);
@@ -1902,7 +1923,7 @@ pub fn emit_stage3_handlers(
     a.sw(reg::T0, reg::S1, TCB_STATUS);
     a.bind(s2e_after_state);
 
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_IRQ_DEPTH);
     a.beq(reg::T1, reg::ZERO, s2e_no_irq);
     a.nop();
@@ -1931,7 +1952,7 @@ pub fn emit_stage3_handlers(
 
     // Syscall `2Fh` (`GetThreadId() -> cur_tid`).
     a.bind(lbls.sys_2f);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::V0, reg::T0, DATA_CUR_TID);
     a.jr(reg::RA);
     a.nop();
@@ -1951,14 +1972,14 @@ pub fn emit_stage3_handlers(
     a.mov(reg::T0, reg::A0);
     a.bne(reg::T0, reg::ZERO, s30_have_tid);
     a.nop();
-    a.li32(reg::T1, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T1, EE_KERNEL_DATA_UC);
     a.lw(reg::T0, reg::T1, DATA_CUR_TID);
     a.bind(s30_have_tid);
     a.sltiu(reg::T1, reg::T0, EE_MAX_THREADS as i16);
     a.beq(reg::T1, reg::ZERO, s30_fail);
     a.nop();
     a.sll(reg::T1, reg::T0, 7);
-    a.li32(reg::T2, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T2, EE_TCB_TABLE_UC);
     a.addu(reg::T1, reg::T2, reg::T1);
     a.lw(reg::V0, reg::T1, TCB_STATUS);
     a.beq(reg::A1, reg::ZERO, s30_done);
@@ -2003,10 +2024,10 @@ pub fn emit_stage3_handlers(
     let s32_done = a.new_label();
     a.addiu(reg::SP, reg::SP, -16);
     a.sw(reg::RA, reg::SP, 0);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::A0, reg::T0, DATA_CUR_TID);
     a.sll(reg::T1, reg::A0, 7);
-    a.li32(reg::T2, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T2, EE_TCB_TABLE_UC);
     a.addu(reg::T1, reg::T2, reg::T1);
     a.lw(reg::T3, reg::T1, TCB_WAKEUP_COUNT);
     a.blez(reg::T3, s32_block);
@@ -2028,7 +2049,7 @@ pub fn emit_stage3_handlers(
     a.jal(sub_ready_remove);
     a.nop();
     a.sll(reg::T1, reg::A0, 7);
-    a.li32(reg::T2, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T2, EE_TCB_TABLE_UC);
     a.addu(reg::T1, reg::T2, reg::T1);
     a.addiu(reg::T3, reg::ZERO, THS_WAIT as i16);
     a.sw(reg::T3, reg::T1, TCB_STATUS);
@@ -2036,7 +2057,7 @@ pub fn emit_stage3_handlers(
     a.sw(reg::T3, reg::T1, TCB_WAIT_TYPE);
     a.addiu(reg::T3, reg::ZERO, -1);
     a.sw(reg::T3, reg::T1, TCB_SEMA_ID);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T3, reg::ZERO, 1);
     a.sw(reg::T3, reg::T0, DATA_NEED_RESCHED);
 
@@ -2058,7 +2079,7 @@ pub fn emit_stage3_handlers(
     let s33_done = a.new_label();
     a.bltz(reg::V0, s33_done);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_NEED_RESCHED);
     a.bind(s33_done);
@@ -2086,7 +2107,7 @@ pub fn emit_stage3_handlers(
     a.nop();
     a.mov(reg::S0, reg::A0); // tid
     a.sll(reg::S1, reg::S0, 7);
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T0, EE_TCB_TABLE_UC);
     a.addu(reg::S1, reg::T0, reg::S1);
     a.lw(reg::T1, reg::S1, TCB_STATUS);
     a.beq(reg::T1, reg::ZERO, s34_fail);
@@ -2136,7 +2157,7 @@ pub fn emit_stage3_handlers(
     a.sw(reg::T0, reg::S1, TCB_WAKEUP_COUNT);
 
     a.bind(s34_ok);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_IRQ_DEPTH);
     a.beq(reg::T1, reg::ZERO, s34_no_irq);
     a.nop();
@@ -2168,7 +2189,7 @@ pub fn emit_stage3_handlers(
     a.mov(reg::T0, reg::A0);
     a.bne(reg::T0, reg::ZERO, s35_have_tid);
     a.nop();
-    a.li32(reg::T1, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T1, EE_KERNEL_DATA_UC);
     a.lw(reg::T0, reg::T1, DATA_CUR_TID);
     a.bind(s35_have_tid);
     a.blez(reg::T0, s35_fail);
@@ -2177,7 +2198,7 @@ pub fn emit_stage3_handlers(
     a.beq(reg::T1, reg::ZERO, s35_fail);
     a.nop();
     a.sll(reg::T1, reg::T0, 7);
-    a.li32(reg::T2, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T2, EE_TCB_TABLE_UC);
     a.addu(reg::T1, reg::T2, reg::T1);
     a.lw(reg::T3, reg::T1, TCB_STATUS);
     a.beq(reg::T3, reg::ZERO, s35_fail);
@@ -2212,7 +2233,7 @@ pub fn emit_stage3_handlers(
     a.nop();
     a.mov(reg::S0, reg::A0);
     a.sll(reg::S1, reg::S0, 7);
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T0, EE_TCB_TABLE_UC);
     a.addu(reg::S1, reg::T0, reg::S1);
     a.lw(reg::T1, reg::S1, TCB_STATUS);
 
@@ -2273,7 +2294,7 @@ pub fn emit_stage3_handlers(
     let s39_done = a.new_label();
     a.bltz(reg::V0, s39_done);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_NEED_RESCHED);
     a.bind(s39_done);
@@ -2302,7 +2323,7 @@ pub fn emit_stage3_handlers(
     a.nop();
     a.mov(reg::S0, reg::A0);
     a.sll(reg::S1, reg::S0, 7);
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T0, EE_TCB_TABLE_UC);
     a.addu(reg::S1, reg::T0, reg::S1);
     a.lw(reg::T1, reg::S1, TCB_STATUS);
 
@@ -2316,7 +2337,7 @@ pub fn emit_stage3_handlers(
     a.nop();
 
     a.bind(s3a_susp);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_CUR_TID);
     a.beq(reg::S0, reg::T1, s3a_susp_self);
     a.nop();
@@ -2338,7 +2359,7 @@ pub fn emit_stage3_handlers(
     a.sw(reg::T0, reg::S1, TCB_STATUS);
 
     a.bind(s3a_ok);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_IRQ_DEPTH);
     a.beq(reg::T1, reg::ZERO, s3a_no_irq);
     a.nop();
@@ -2364,11 +2385,15 @@ pub fn emit_stage3_handlers(
     a.nop();
 
     // Syscall `3Ch` (`SetupThread($a0=gp, $a1=stack, $a2=stack_size, $a3=args, $t0=root)`).
-    // Observed at the boundary across all 5 retail games (`SC2`, `THPS3`, `MGS2`,
-    // `GTA III`, `RE4`): when `stack == -1`, reserves the top 4 KB of 32 MB RAM
-    // (`stack_top = RDRAM_END - 0x1000`, `stack_base = stack_top - stack_size`);
-    // otherwise `stack_base = stack`, `stack_top = stack + stack_size`. Always
-    // returns `stack_top - 0x2A0` (reserving the 672-byte initial stack/arg frame).
+    // Observed at the boundary across 66 retail titles: when `stack == -1`,
+    // reserves the top 4 KB of 32 MB RAM (`stack_top = RDRAM_END - 0x1000`,
+    // `stack_base = stack_top - stack_size`); otherwise `stack_base = stack`,
+    // `stack_top = stack + stack_size`. Always returns `stack_top - 0x2A0`
+    // (reserving the 672-byte initial stack/arg frame). When `args` (`$a3`) is
+    // non-NULL and `ExecPS2` (`07h`) recorded `(argc, argv)` in the current
+    // TCB, copies `{ argc: u32, argv: [u32; 16], payload: ... }` into `*args`
+    // (`+0x00`, `+0x04..+0x43`, `+0x44..`; confirmed byte-for-byte at the
+    // boundary on Twisted Metal: Black).
     a.bind(lbls.sys_3c);
     let stack_explicit = a.new_label();
     let stack_store = a.new_label();
@@ -2384,20 +2409,92 @@ pub fn emit_stage3_handlers(
     a.addu(reg::V0, reg::A1, reg::A2);
     a.bind(stack_store);
     a.addiu(reg::V0, reg::V0, -0x02A0); // reserve 0x2A0-byte initial frame
-    a.li32(reg::T1, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T1, EE_KERNEL_DATA_UC);
     a.sw(reg::T2, reg::T1, DATA_MAIN_STACK_BASE);
     a.lw(reg::T3, reg::T1, DATA_CUR_TID);
-    let s3c_no_tcb = a.new_label();
-    a.beq(reg::T3, reg::ZERO, s3c_no_tcb);
+    let s3c_done = a.new_label();
+    a.beq(reg::T3, reg::ZERO, s3c_done);
     a.nop();
     a.sll(reg::T3, reg::T3, 7);
-    a.li32(reg::T4, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T4, EE_TCB_TABLE_UC);
     a.addu(reg::T3, reg::T4, reg::T3);
     a.sw(reg::A0, reg::T3, TCB_GP);
     a.sw(reg::T2, reg::T3, TCB_INIT_STACK);
     a.sw(reg::A2, reg::T3, TCB_STACK_SIZE);
     a.sw(reg::T0, reg::T3, TCB_ROOT);
-    a.bind(s3c_no_tcb);
+
+    // Populate caller's `args` buffer (`$a3`) when non-NULL without touching `$v0`.
+    a.beq(reg::A3, reg::ZERO, s3c_done);
+    a.nop();
+    a.lw(reg::T4, reg::T3, TCB_ARGC);
+    a.lw(reg::T5, reg::T3, TCB_ARGV);
+    let s3c_args_empty = a.new_label();
+    a.blez(reg::T4, s3c_args_empty);
+    a.nop();
+    a.beq(reg::T5, reg::ZERO, s3c_args_empty);
+    a.nop();
+
+    // Clamp `argc` to 16 entries (matching the 16-slot `argv[16]` table at `+0x04..+0x43`).
+    a.sltiu(reg::T0, reg::T4, 17);
+    let s3c_argc_ok = a.new_label();
+    a.bne(reg::T0, reg::ZERO, s3c_argc_ok);
+    a.nop();
+    a.addiu(reg::T4, reg::ZERO, 16);
+    a.bind(s3c_argc_ok);
+    a.sw(reg::T4, reg::A3, 0); // args->argc
+
+    // Zero all 16 `argv` slots (`args + 0x04..0x44`).
+    a.addiu(reg::T0, reg::A3, 4);
+    a.addiu(reg::T1, reg::A3, 0x44);
+    let s3c_zero_argv = a.here();
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.addiu(reg::T0, reg::T0, 4);
+    a.bne(reg::T0, reg::T1, s3c_zero_argv);
+    a.nop();
+
+    // Copy each `argv[i]` string into `args + 0x44..` (clamped to 255 payload bytes + NUL).
+    a.mov(reg::T0, reg::ZERO); // i = 0
+    a.addiu(reg::T6, reg::A3, 0x44); // dst_str cursor
+    a.addiu(reg::T7, reg::T6, 255); // last byte reserved for NUL
+    let s3c_arg_loop = a.here();
+    let s3c_arg_next = a.new_label();
+    a.sll(reg::T1, reg::T0, 2);
+    a.addu(reg::T2, reg::T5, reg::T1);
+    a.lw(reg::T8, reg::T2, 0); // src_str = argv[i]
+    a.beq(reg::T8, reg::ZERO, s3c_arg_next);
+    a.nop();
+    a.addiu(reg::T2, reg::A3, 4);
+    a.addu(reg::T2, reg::T2, reg::T1);
+    a.sw(reg::T6, reg::T2, 0); // args->argv[i] = dst_str
+    let s3c_str_end = a.new_label();
+    let s3c_str_loop = a.here();
+    a.sltu(reg::T9, reg::T6, reg::T7);
+    a.beq(reg::T9, reg::ZERO, s3c_str_end);
+    a.nop();
+    a.lbu(reg::T9, reg::T8, 0);
+    a.beq(reg::T9, reg::ZERO, s3c_str_end);
+    a.nop();
+    a.sb(reg::T9, reg::T6, 0);
+    a.addiu(reg::T8, reg::T8, 1);
+    a.addiu(reg::T6, reg::T6, 1);
+    a.beq(reg::ZERO, reg::ZERO, s3c_str_loop);
+    a.nop();
+    a.bind(s3c_str_end);
+    a.sb(reg::ZERO, reg::T6, 0);
+    a.sltu(reg::T9, reg::T6, reg::T7);
+    a.beq(reg::T9, reg::ZERO, s3c_arg_next);
+    a.nop();
+    a.addiu(reg::T6, reg::T6, 1);
+    a.bind(s3c_arg_next);
+    a.addiu(reg::T0, reg::T0, 1);
+    a.bne(reg::T0, reg::T4, s3c_arg_loop);
+    a.nop();
+    a.beq(reg::ZERO, reg::ZERO, s3c_done);
+    a.nop();
+
+    a.bind(s3c_args_empty);
+    a.sw(reg::ZERO, reg::A3, 0);
+    a.bind(s3c_done);
     a.jr(reg::RA);
     a.nop();
 
@@ -2415,17 +2512,17 @@ pub fn emit_stage3_handlers(
     a.beq(reg::ZERO, reg::ZERO, heap_store);
     a.nop();
     a.bind(heap_use_stack);
-    a.li32(reg::T1, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T1, EE_KERNEL_DATA_UC);
     a.lw(reg::V0, reg::T1, DATA_MAIN_STACK_BASE);
     a.bind(heap_store);
-    a.li32(reg::T1, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T1, EE_KERNEL_DATA_UC);
     a.sw(reg::V0, reg::T1, DATA_HEAP_END);
     a.lw(reg::T2, reg::T1, DATA_CUR_TID);
     let s3d_no_tcb = a.new_label();
     a.beq(reg::T2, reg::ZERO, s3d_no_tcb);
     a.nop();
     a.sll(reg::T2, reg::T2, 7);
-    a.li32(reg::T3, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T3, EE_TCB_TABLE_UC);
     a.addu(reg::T2, reg::T3, reg::T2);
     a.sw(reg::V0, reg::T2, TCB_HEAP_BASE);
     a.bind(s3d_no_tcb);
@@ -2435,12 +2532,12 @@ pub fn emit_stage3_handlers(
     // Syscall `3Eh` (`EndOfHeap()`): returns current thread's `heap_base`.
     a.bind(lbls.sys_3e);
     let s3e_fallback = a.new_label();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_CUR_TID);
     a.beq(reg::T1, reg::ZERO, s3e_fallback);
     a.nop();
     a.sll(reg::T1, reg::T1, 7);
-    a.li32(reg::T2, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T2, EE_TCB_TABLE_UC);
     a.addu(reg::T1, reg::T2, reg::T1);
     a.lw(reg::V0, reg::T1, TCB_HEAP_BASE);
     a.jr(reg::RA);
@@ -2471,9 +2568,11 @@ pub fn emit_stage3_handlers(
     a.bne(reg::T2, reg::ZERO, s40_fail);
     a.nop();
 
-    // Scan `1..=255` first so IDs are strictly positive, then fallback to `0`.
-    a.addiu(reg::T3, reg::ZERO, 1); // sid
-    a.li32(reg::T4, EE_SEMA_TABLE_ADDR + EE_SEMA_SIZE);
+    // Scan `0..=255` from lowest free slot (`sid = 0` first; confirmed at the
+    // boundary across Twisted Metal: Black, Jak II, Shadow of the Colossus,
+    // and Final Fantasy X).
+    a.mov(reg::T3, reg::ZERO); // sid = 0
+    a.li32(reg::T4, EE_SEMA_TABLE_UC);
     a.addiu(reg::T5, reg::ZERO, EE_MAX_SEMAS as i16);
     let s40_scan = a.here();
     a.lw(reg::T6, reg::T4, SEMA_IN_USE);
@@ -2483,11 +2582,7 @@ pub fn emit_stage3_handlers(
     a.addiu(reg::T4, reg::T4, EE_SEMA_SIZE as i16);
     a.bne(reg::T3, reg::T5, s40_scan);
     a.nop();
-    // Try slot 0 as the 256th slot.
-    a.mov(reg::T3, reg::ZERO);
-    a.li32(reg::T4, EE_SEMA_TABLE_ADDR);
-    a.lw(reg::T6, reg::T4, SEMA_IN_USE);
-    a.bne(reg::T6, reg::ZERO, s40_fail);
+    a.beq(reg::ZERO, reg::ZERO, s40_fail);
     a.nop();
 
     a.bind(s40_found);
@@ -2529,7 +2624,7 @@ pub fn emit_stage3_handlers(
     a.nop();
     a.mov(reg::S0, reg::A0); // sid
     a.sll(reg::S1, reg::S0, 6);
-    a.li32(reg::T0, EE_SEMA_TABLE_ADDR);
+    a.li32(reg::T0, EE_SEMA_TABLE_UC);
     a.addu(reg::S1, reg::T0, reg::S1); // sema
     a.lw(reg::T1, reg::S1, SEMA_IN_USE);
     a.beq(reg::T1, reg::ZERO, s41_fail);
@@ -2545,7 +2640,7 @@ pub fn emit_stage3_handlers(
     a.jal(sub_sema_wait_remove);
     a.nop();
     a.sll(reg::T0, reg::S2, 7);
-    a.li32(reg::T1, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T1, EE_TCB_TABLE_UC);
     a.addu(reg::T0, reg::T1, reg::T0); // tcb
     a.sw(reg::ZERO, reg::T0, TCB_WAIT_TYPE);
     a.addiu(reg::T2, reg::ZERO, -1);
@@ -2573,7 +2668,7 @@ pub fn emit_stage3_handlers(
     a.addiu(reg::T0, reg::ZERO, -1);
     a.sw(reg::T0, reg::S1, SEMA_WAIT_HEAD);
     a.sw(reg::T0, reg::S1, SEMA_WAIT_TAIL);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_NEED_RESCHED);
     a.mov(reg::V0, reg::S0);
@@ -2609,7 +2704,7 @@ pub fn emit_stage3_handlers(
     a.addiu(reg::T0, reg::ZERO, -2);
     a.bne(reg::V0, reg::T0, s42_done);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_NEED_RESCHED);
     a.mov(reg::V0, reg::S0);
@@ -2638,7 +2733,7 @@ pub fn emit_stage3_handlers(
     a.nop();
     a.mov(reg::S0, reg::A0); // sid
     a.sll(reg::S1, reg::S0, 6);
-    a.li32(reg::T0, EE_SEMA_TABLE_ADDR);
+    a.li32(reg::T0, EE_SEMA_TABLE_UC);
     a.addu(reg::S1, reg::T0, reg::S1); // sema
     a.lw(reg::T1, reg::S1, SEMA_IN_USE);
     a.beq(reg::T1, reg::ZERO, s43_fail);
@@ -2654,7 +2749,7 @@ pub fn emit_stage3_handlers(
     a.jal(sub_sema_wait_remove);
     a.nop();
     a.sll(reg::T0, reg::S2, 7);
-    a.li32(reg::T1, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T1, EE_TCB_TABLE_UC);
     a.addu(reg::T0, reg::T1, reg::T0); // tcb
     a.sw(reg::ZERO, reg::T0, TCB_WAIT_TYPE);
     a.addiu(reg::T2, reg::ZERO, -1);
@@ -2675,7 +2770,7 @@ pub fn emit_stage3_handlers(
     a.sw(reg::T4, reg::T0, TCB_STATUS);
 
     a.bind(s43_after_rel);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_IRQ_DEPTH);
     a.beq(reg::T1, reg::ZERO, s43_no_irq);
     a.nop();
@@ -2734,7 +2829,7 @@ pub fn emit_stage3_handlers(
     a.nop();
     a.mov(reg::S0, reg::A0); // sid
     a.sll(reg::T1, reg::S0, 6);
-    a.li32(reg::T2, EE_SEMA_TABLE_ADDR);
+    a.li32(reg::T2, EE_SEMA_TABLE_UC);
     a.addu(reg::T1, reg::T2, reg::T1); // sema
     a.lw(reg::T3, reg::T1, SEMA_IN_USE);
     a.beq(reg::T3, reg::ZERO, s44_fail);
@@ -2755,13 +2850,13 @@ pub fn emit_stage3_handlers(
 
     // `count == 0`: put current thread into `THS_WAIT` on `sid` and reschedule.
     a.bind(s44_block);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::S1, reg::T0, DATA_CUR_TID); // cur_tid
     a.mov(reg::A0, reg::S1);
     a.jal(sub_ready_remove);
     a.nop();
     a.sll(reg::T0, reg::S1, 7);
-    a.li32(reg::T1, EE_TCB_TABLE_ADDR);
+    a.li32(reg::T1, EE_TCB_TABLE_UC);
     a.addu(reg::T0, reg::T1, reg::T0);
     a.addiu(reg::T2, reg::ZERO, THS_WAIT as i16);
     a.sw(reg::T2, reg::T0, TCB_STATUS);
@@ -2772,7 +2867,7 @@ pub fn emit_stage3_handlers(
     a.mov(reg::A1, reg::S1);
     a.jal(sub_sema_wait_enq);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_NEED_RESCHED);
     a.mov(reg::V0, reg::S0);
@@ -2799,7 +2894,7 @@ pub fn emit_stage3_handlers(
     a.beq(reg::T0, reg::ZERO, s45_fail);
     a.nop();
     a.sll(reg::T1, reg::A0, 6);
-    a.li32(reg::T2, EE_SEMA_TABLE_ADDR);
+    a.li32(reg::T2, EE_SEMA_TABLE_UC);
     a.addu(reg::T1, reg::T2, reg::T1);
     a.lw(reg::T3, reg::T1, SEMA_IN_USE);
     a.beq(reg::T3, reg::ZERO, s45_fail);
@@ -2826,7 +2921,7 @@ pub fn emit_stage3_handlers(
     a.beq(reg::T0, reg::ZERO, s47_fail);
     a.nop();
     a.sll(reg::T1, reg::A0, 6);
-    a.li32(reg::T2, EE_SEMA_TABLE_ADDR);
+    a.li32(reg::T2, EE_SEMA_TABLE_UC);
     a.addu(reg::T1, reg::T2, reg::T1);
     a.lw(reg::T3, reg::T1, SEMA_IN_USE);
     a.beq(reg::T3, reg::ZERO, s47_fail);
@@ -2992,9 +3087,10 @@ mod tests {
         }
 
         // Valid case observed in SLUS_212.62: max_count == 0, init_count == 0.
+        // First allocated semaphore ID is 0 (lowest free slot in 0..=255).
         vm.write_sema_param(param, 0, 0);
         let sid = vm.call_syscall(0x40, param);
-        assert_eq!(sid, 1);
+        assert_eq!(sid, 0);
         let sema = EE_SEMA_TABLE_ADDR + (sid as u32) * EE_SEMA_SIZE;
         assert_eq!(vm.rd32(sema + SEMA_IN_USE as u32), 1);
         assert_eq!(vm.rd32(sema + SEMA_COUNT as u32), 0);

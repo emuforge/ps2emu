@@ -30,9 +30,9 @@
 
 use crate::ee_threads::{
     CTX_RA, CTX_V0, EE_DMAC_HEADS_ADDR, EE_DMAC_NODES_ADDR, EE_INTC_HEADS_ADDR, EE_INTC_NODES_ADDR,
-    EE_TCB_SIZE, EE_TCB_TABLE_ADDR, HNODE_ARG, HNODE_HANDLER, HNODE_ID, HNODE_NEXT, TCB_ENTRY_FUNC,
-    TCB_FUNC, TCB_GP, alloc_stage3_labels, emit_context_switch_helpers, emit_stage3_boot_init,
-    emit_stage3_handlers,
+    EE_TCB_SIZE, EE_TCB_TABLE_ADDR, HNODE_ARG, HNODE_HANDLER, HNODE_ID, HNODE_NEXT, TCB_ARGC,
+    TCB_ARGV, TCB_ENTRY_FUNC, TCB_FUNC, TCB_GP, alloc_stage3_labels, emit_context_switch_helpers,
+    emit_stage3_boot_init, emit_stage3_handlers,
 };
 use crate::mips::{Assembler, Label, cop0, reg};
 use crate::sif_rpc::{
@@ -96,6 +96,27 @@ const DATA_SIF_TAIL: i16 = 0x48;
 
 /// 16-entry table of transfer IDs for each EE SIF1 ring slot (`8001_1200h..8001_123Fh`).
 const EE_SIF_SLOT_IDS_ADDR: u32 = 0x8001_1200;
+
+/// Maps a KSEG0 kernel RAM address (`800x_xxxxh`) to its uncached KSEG1 alias
+/// (`A00x_xxxxh`) so kernel stacks, register save frames, and tables never
+/// evict user-RAM D-cache lines during syscalls or interrupts.
+const fn kseg1(kseg0: u32) -> u32 {
+    0xA000_0000 | (kseg0 & 0x1FFF_FFFF)
+}
+
+const EE_SYSCALL_TABLE_UC: u32 = kseg1(EE_SYSCALL_TABLE_ADDR);
+const EE_KERNEL_DATA_UC: u32 = kseg1(EE_KERNEL_DATA_ADDR);
+const EE_SIF_SREG_UC: u32 = kseg1(EE_SIF_SREG_ADDR);
+const EE_SYSCALL_FRAME_UC: u32 = kseg1(EE_SYSCALL_FRAME_ADDR);
+const EE_IRQ_FRAME_UC: u32 = kseg1(EE_IRQ_FRAME_ADDR);
+const EE_IRQ_STACK_TOP_UC: u32 = kseg1(EE_IRQ_STACK_TOP);
+const EE_KERNEL_STACK_TOP_UC: u32 = kseg1(EE_KERNEL_STACK_TOP);
+const EE_SIF_SLOT_IDS_UC: u32 = kseg1(EE_SIF_SLOT_IDS_ADDR);
+const EE_TCB_TABLE_UC: u32 = kseg1(EE_TCB_TABLE_ADDR);
+const EE_INTC_HEADS_UC: u32 = kseg1(EE_INTC_HEADS_ADDR);
+const EE_INTC_NODES_UC: u32 = kseg1(EE_INTC_NODES_ADDR);
+const EE_DMAC_HEADS_UC: u32 = kseg1(EE_DMAC_HEADS_ADDR);
+const EE_DMAC_NODES_UC: u32 = kseg1(EE_DMAC_NODES_ADDR);
 /// Number of 4 KB chain slots in the EE SIF1 ring buffer (power of two).
 const EE_SIF_RING_SLOTS: u32 = 16;
 const EE_SIF_RING_MASK: u32 = EE_SIF_RING_SLOTS - 1;
@@ -438,6 +459,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let lbl_sys_79 = a.new_label();
     let lbl_sys_7a = a.new_label();
     let lbl_sys_7b = a.new_label();
+    let lbl_sys_7c = a.new_label();
     let lbl_sys_7f = a.new_label();
 
     // Stage 3 syscall & scheduler labels (`10h..13h`, `20h..26h`, `29h..3Ah`,
@@ -515,11 +537,12 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.mtc0(reg::T0, cop0::WIRED);
 
     // Install idle thread stub (`EENULL`: `beq $zero, $zero, -1; nop`) at
-    // `8008_1FC0h` (`ps2tek`, "BIOS Boot Process").
+    // `8008_1FC0h` (`ps2tek`, "BIOS Boot Process") via uncached KSEG1 so
+    // I-cache fetches see the stub directly in RAM without a D-cache flush.
     let null_stub = assemble_ee_null();
     let null_w0 = u32::from_le_bytes([null_stub[0], null_stub[1], null_stub[2], null_stub[3]]);
     let null_w1 = u32::from_le_bytes([null_stub[4], null_stub[5], null_stub[6], null_stub[7]]);
-    a.li32(reg::T0, EE_KERNEL_BASE | EE_NULL_PHYS);
+    a.li32(reg::T0, kseg1(EE_KERNEL_BASE | EE_NULL_PHYS));
     a.li32(reg::T1, null_w0);
     a.sw(reg::T1, reg::T0, 0);
     if null_w1 == 0 {
@@ -530,7 +553,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     }
 
     // Initialize kernel scalar data block (`EE_KERNEL_DATA_ADDR`).
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.sw(reg::ZERO, reg::T0, DATA_SAVED_USER_SP);
     a.sw(reg::ZERO, reg::T0, DATA_NEG_SAVED_RA);
     a.li32(reg::T1, 0x01FF_0000);
@@ -610,12 +633,12 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // ready (`MSFLG |= 0x20000`) and mark boot complete.
     a.li32(reg::T2, EE_SIF_SMCOM);
     a.lw(reg::T3, reg::T2, 0);
-    a.li32(reg::T2, EE_SIF_SREG_ADDR);
+    a.li32(reg::T2, EE_SIF_SREG_UC);
     a.sw(reg::T3, reg::T2, 0);
 
     a.li32(reg::T1, 0x0002_0000);
     a.sw(reg::T1, reg::T0, 0);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.li32(reg::T1, 1);
     a.sw(reg::T1, reg::T0, DATA_BOOT_DONE);
 
@@ -667,19 +690,19 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // Positive `$v1`: save full 128-bit user context into `EE_SYSCALL_FRAME_ADDR`,
     // switch to `EE_KERNEL_STACK_TOP`, dispatch via syscall table, store `$v0`
     // into saved frame, and reschedule if `DATA_NEED_RESCHED != 0`.
-    a.li32(reg::K0, EE_SYSCALL_FRAME_ADDR);
+    a.li32(reg::K0, EE_SYSCALL_FRAME_UC);
     a.sq(reg::RA, reg::K0, CTX_RA);
     a.jal(lbl_save_context_body);
     a.nop();
 
-    a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::K0, EE_KERNEL_DATA_UC);
     a.sw(reg::SP, reg::K0, DATA_SAVED_USER_SP);
     a.sw(reg::ZERO, reg::K0, DATA_NEED_RESCHED);
-    a.li32(reg::SP, EE_KERNEL_STACK_TOP);
+    a.li32(reg::SP, EE_KERNEL_STACK_TOP_UC);
 
     a.andi(reg::K0, reg::V1, 0xFF);
     a.sll(reg::K0, reg::K0, 2);
-    a.li32(reg::K1, EE_SYSCALL_TABLE_ADDR);
+    a.li32(reg::K1, EE_SYSCALL_TABLE_UC);
     a.addu(reg::K1, reg::K1, reg::K0);
     a.lw(reg::K0, reg::K1, 0);
     let pos_null_slot = a.new_label();
@@ -703,9 +726,9 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.addiu(reg::V0, reg::ZERO, -1);
     a.bind(pos_after_call);
 
-    a.li32(reg::K0, EE_SYSCALL_FRAME_ADDR);
+    a.li32(reg::K0, EE_SYSCALL_FRAME_UC);
     a.sq(reg::V0, reg::K0, CTX_V0);
-    a.li32(reg::K1, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::K1, EE_KERNEL_DATA_UC);
     a.lw(reg::K1, reg::K1, DATA_NEED_RESCHED);
     a.bne(reg::K1, reg::ZERO, s3.reschedule_from_frame);
     a.nop();
@@ -714,12 +737,12 @@ pub fn build_ee_kernel() -> EeKernelBuild {
 
     // Negative `$v1`: run on current stack without switching or rescheduling.
     a.bind(neg_syscall);
-    a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::K0, EE_KERNEL_DATA_UC);
     a.sw(reg::RA, reg::K0, DATA_NEG_SAVED_RA);
     a.subu(reg::K0, reg::ZERO, reg::V1);
     a.andi(reg::K0, reg::K0, 0xFF);
     a.sll(reg::K0, reg::K0, 2);
-    a.li32(reg::K1, EE_SYSCALL_TABLE_ADDR);
+    a.li32(reg::K1, EE_SYSCALL_TABLE_UC);
     a.addu(reg::K1, reg::K1, reg::K0);
     a.lw(reg::K0, reg::K1, 0);
     let neg_null_slot = a.new_label();
@@ -734,7 +757,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.addiu(reg::V0, reg::ZERO, -1);
     a.bind(neg_after_call);
 
-    a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::K0, EE_KERNEL_DATA_UC);
     a.lw(reg::RA, reg::K0, DATA_NEG_SAVED_RA);
     a.eret();
     a.nop();
@@ -774,14 +797,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.andi(reg::K0, reg::K1, 1 << 2);
     a.beq(reg::K0, reg::ZERO, irq_after_vsync);
     a.nop();
-    a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::K0, EE_KERNEL_DATA_UC);
     a.lw(reg::K1, reg::K0, DATA_VSYNC_FLAG_PTR);
     a.beq(reg::K1, reg::ZERO, irq_after_vsync);
     a.nop();
     a.sw(reg::ZERO, reg::K0, DATA_VSYNC_FLAG_PTR);
     a.addiu(reg::K0, reg::ZERO, 1);
     a.sw(reg::K0, reg::K1, 0);
-    a.li32(reg::K0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::K0, EE_KERNEL_DATA_UC);
     a.lw(reg::K1, reg::K0, DATA_VSYNC_CSR_PTR);
     a.sw(reg::ZERO, reg::K0, DATA_VSYNC_CSR_PTR);
     a.beq(reg::K1, reg::ZERO, irq_after_vsync);
@@ -792,14 +815,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bind(irq_after_vsync);
 
     // Save full 128-bit context into `EE_IRQ_FRAME_ADDR` (user stack untouched).
-    a.li32(reg::K0, EE_IRQ_FRAME_ADDR);
+    a.li32(reg::K0, EE_IRQ_FRAME_UC);
     a.sq(reg::RA, reg::K0, CTX_RA);
     a.jal(lbl_save_context_body);
     a.nop();
 
     // Switch to dedicated interrupt stack and mark interrupt depth = 1.
-    a.li32(reg::SP, EE_IRQ_STACK_TOP);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::SP, EE_IRQ_STACK_TOP_UC);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.addiu(reg::T1, reg::ZERO, 1);
     a.sw(reg::T1, reg::T0, DATA_IRQ_DEPTH);
     a.sw(reg::ZERO, reg::T0, DATA_IRQ_RESCHED);
@@ -837,7 +860,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let int0_no_patch = a.new_label();
     a.addiu(reg::T0, reg::S1, 0x120);
     a.sll(reg::T0, reg::T0, 2);
-    a.li32(reg::T1, EE_SYSCALL_TABLE_ADDR);
+    a.li32(reg::T1, EE_SYSCALL_TABLE_UC);
     a.addu(reg::T0, reg::T1, reg::T0);
     a.lw(reg::T9, reg::T0, 0);
     a.beq(reg::T9, reg::ZERO, int0_no_patch);
@@ -856,14 +879,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bind(int0_no_patch);
     // Walk handler chain at `EE_INTC_HEADS_ADDR[$s1]`.
     a.sll(reg::T0, reg::S1, 2);
-    a.li32(reg::T1, EE_INTC_HEADS_ADDR);
+    a.li32(reg::T1, EE_INTC_HEADS_UC);
     a.addu(reg::T0, reg::T1, reg::T0);
     a.lw(reg::S2, reg::T0, 0); // node_idx
     let int0_chain = a.here();
     a.bltz(reg::S2, int0_next);
     a.nop();
     a.sll(reg::T0, reg::S2, 5);
-    a.li32(reg::T1, EE_INTC_NODES_ADDR);
+    a.li32(reg::T1, EE_INTC_NODES_UC);
     a.addu(reg::T0, reg::T1, reg::T0);
     a.lw(reg::T1, reg::T0, HNODE_ID);
     a.beq(reg::T1, reg::ZERO, int0_next);
@@ -892,7 +915,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bltz(reg::V0, int0_next);
     a.nop();
     a.sll(reg::T0, reg::S2, 5);
-    a.li32(reg::T1, EE_INTC_NODES_ADDR);
+    a.li32(reg::T1, EE_INTC_NODES_UC);
     a.addu(reg::T0, reg::T1, reg::T0);
     a.lw(reg::T1, reg::T0, HNODE_ID);
     let int0_use_saved = a.new_label();
@@ -934,14 +957,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.sw(reg::T0, reg::T1, 0);
     // Walk handler chain at `EE_DMAC_HEADS_ADDR[$s1]`.
     a.sll(reg::T0, reg::S1, 2);
-    a.li32(reg::T1, EE_DMAC_HEADS_ADDR);
+    a.li32(reg::T1, EE_DMAC_HEADS_UC);
     a.addu(reg::T0, reg::T1, reg::T0);
     a.lw(reg::S2, reg::T0, 0); // node_idx
     let int1_chain = a.here();
     a.bltz(reg::S2, int1_next);
     a.nop();
     a.sll(reg::T0, reg::S2, 5);
-    a.li32(reg::T1, EE_DMAC_NODES_ADDR);
+    a.li32(reg::T1, EE_DMAC_NODES_UC);
     a.addu(reg::T0, reg::T1, reg::T0);
     a.lw(reg::T1, reg::T0, HNODE_ID);
     a.beq(reg::T1, reg::ZERO, int1_next);
@@ -970,7 +993,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bltz(reg::V0, int1_next);
     a.nop();
     a.sll(reg::T0, reg::S2, 5);
-    a.li32(reg::T1, EE_DMAC_NODES_ADDR);
+    a.li32(reg::T1, EE_DMAC_NODES_UC);
     a.addu(reg::T0, reg::T1, reg::T0);
     a.lw(reg::T1, reg::T0, HNODE_ID);
     let int1_use_saved = a.new_label();
@@ -993,14 +1016,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.nop();
 
     // Interrupt epilogue: leave interrupt depth, re-assert `EXL = 1`, check reschedule.
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.sw(reg::ZERO, reg::T0, DATA_IRQ_DEPTH);
     a.li32(reg::T1, EE_IRQ_HANDLER_STATUS | 0x0002); // EXL = 1
     a.mtc0(reg::T1, cop0::STATUS);
     a.sync();
 
     a.lw(reg::K1, reg::T0, DATA_IRQ_RESCHED);
-    a.li32(reg::K0, EE_IRQ_FRAME_ADDR);
+    a.li32(reg::K0, EE_IRQ_FRAME_UC);
     a.bne(reg::K1, reg::ZERO, s3.reschedule_from_frame);
     a.nop();
     a.j(lbl_restore_context_eret);
@@ -1197,7 +1220,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.beq(reg::A0, reg::ZERO, sys4a_null);
     a.nop();
     a.lw(reg::T0, reg::A0, 0);
-    a.li32(reg::T1, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T1, EE_KERNEL_DATA_UC);
     a.sw(reg::T0, reg::T1, DATA_CONFIG_WORD);
     a.mov(reg::V0, reg::ZERO);
     a.jr(reg::RA);
@@ -1215,7 +1238,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let sys4b_null = a.new_label();
     a.beq(reg::A0, reg::ZERO, sys4b_null);
     a.nop();
-    a.li32(reg::T1, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T1, EE_KERNEL_DATA_UC);
     a.lw(reg::T0, reg::T1, DATA_CONFIG_WORD);
     a.sw(reg::T0, reg::A0, 0);
     a.mov(reg::V0, reg::ZERO);
@@ -1322,7 +1345,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
 
     // Syscall `70h` (Read tracked `GS_IMR`; `ps2tek`, "BIOS EE Syscalls" 70h).
     a.bind(lbl_sys_70);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.ld(reg::V0, reg::T0, DATA_GS_IMR_LO);
     a.jr(reg::RA);
     a.nop();
@@ -1330,7 +1353,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // Syscall `71h` (Write `GS_IMR` at `1200_1010h`, returning previous value;
     // `ps2tek`, "BIOS EE Syscalls" 71h, "GS Privileged Registers").
     a.bind(lbl_sys_71);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.ld(reg::V0, reg::T0, DATA_GS_IMR_LO);
     a.sd(reg::A0, reg::T0, DATA_GS_IMR_LO);
     a.li32(reg::T1, EE_GS_IMR);
@@ -1341,7 +1364,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // Syscall `73h` (Register GS VSync flag and CSR pointers; `ps2tek`,
     // "BIOS EE Syscalls" 73h).
     a.bind(lbl_sys_73);
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.sw(reg::A0, reg::T0, DATA_VSYNC_FLAG_PTR);
     a.sw(reg::A1, reg::T0, DATA_VSYNC_CSR_PTR);
     a.mov(reg::V0, reg::ZERO);
@@ -1354,7 +1377,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // return; confirmed by `boundary-diff --trace-syscalls` on Devil May Cry).
     a.bind(lbl_sys_74);
     a.sll(reg::T0, reg::A0, 2);
-    a.li32(reg::T1, EE_SYSCALL_TABLE_ADDR);
+    a.li32(reg::T1, EE_SYSCALL_TABLE_UC);
     a.addu(reg::T1, reg::T1, reg::T0);
     a.sw(reg::A1, reg::T1, 0);
     a.jr(reg::RA);
@@ -1366,7 +1389,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // queued slot (if any) on channel 6.
     a.bind(sub_sif1_pump);
     let pump_ret = a.new_label();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     // Guard against uninitialized `DATA_SIF_HEAD`/`DATA_SIF_TAIL` when overlaid
     // via `overlay_ee_kernel` (`DATA_SIF_LAST_ID == 0` means no transfers yet).
     a.lw(reg::T1, reg::T0, DATA_SIF_LAST_ID);
@@ -1433,7 +1456,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.nop();
     a.mov(reg::RA, reg::T8);
     let sys76_done = a.new_label();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_SIF_LAST_ID);
     a.beq(reg::T1, reg::ZERO, sys76_done);
     a.nop();
@@ -1444,7 +1467,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // Active transfer ID is `EE_SIF_SLOT_IDS_ADDR[HEAD & 15]`.
     a.andi(reg::T3, reg::T1, EE_SIF_RING_MASK as u16);
     a.sll(reg::T3, reg::T3, 2);
-    a.li32(reg::T4, EE_SIF_SLOT_IDS_ADDR);
+    a.li32(reg::T4, EE_SIF_SLOT_IDS_UC);
     a.addu(reg::T4, reg::T4, reg::T3);
     a.lw(reg::T3, reg::T4, 0); // active_id
     let sys76_not_active = a.new_label();
@@ -1481,7 +1504,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.nop();
     // Initialize `HEAD`/`TAIL` to 0 on the first transfer after boot or
     // `overlay_ee_kernel` (`DATA_SIF_LAST_ID == 0`).
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_SIF_LAST_ID);
     let sys77_ring_inited = a.new_label();
     a.bne(reg::T1, reg::ZERO, sys77_ring_inited);
@@ -1497,7 +1520,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
 
     // Check if the 16-slot ring buffer has space (`TAIL - HEAD < 16`). If full,
     // wait briefly for the active slot to finish; return 0 only if still full.
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_SIF_HEAD);
     a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
     a.subu(reg::T3, reg::T2, reg::T1);
@@ -1545,7 +1568,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // 64 * 48 = 3,072-byte max descriptor area) used to snapshot small `SMCOM`
     // command packets (`<= 128 B`) so caller/IRQ stack reuse cannot clobber
     // queued or asynchronously draining `sceSifSendCmd` / `isceSifSendCmd` data.
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
     a.andi(reg::T2, reg::T2, EE_SIF_RING_MASK as u16);
     a.sll(reg::T2, reg::T2, 12);
@@ -1672,7 +1695,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.nop();
 
     // Allocate a non-zero positive transfer ID and record it in slot `TAIL & 15`.
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::V0, reg::T0, DATA_SIF_DMA_ID);
     a.sw(reg::V0, reg::T0, DATA_SIF_LAST_ID);
     a.addiu(reg::T1, reg::V0, 1);
@@ -1686,7 +1709,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
     a.andi(reg::T3, reg::T2, EE_SIF_RING_MASK as u16); // slot = TAIL & 15
     a.sll(reg::T4, reg::T3, 2);
-    a.li32(reg::T5, EE_SIF_SLOT_IDS_ADDR);
+    a.li32(reg::T5, EE_SIF_SLOT_IDS_UC);
     a.addu(reg::T5, reg::T5, reg::T4);
     a.sw(reg::V0, reg::T5, 0);
 
@@ -1745,7 +1768,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.mov(reg::RA, reg::T8);
     // If more than one slot is still pending (`TAIL - HEAD > 1`), enable CIM6
     // (`D_STAT` bit 22) if currently 0 so ch 6 completion wakes `sub_sif1_pump`.
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T1, reg::T0, DATA_SIF_HEAD);
     a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
     a.subu(reg::T3, reg::T2, reg::T1);
@@ -1848,7 +1871,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.beq(reg::T0, reg::ZERO, s79_zero);
     a.nop();
     a.sll(reg::T0, reg::T1, 2);
-    a.li32(reg::T2, EE_SIF_SREG_ADDR);
+    a.li32(reg::T2, EE_SIF_SREG_UC);
     a.addu(reg::T2, reg::T2, reg::T0);
     a.sw(reg::A1, reg::T2, 0);
     a.mov(reg::V0, reg::A1);
@@ -1913,13 +1936,45 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.beq(reg::T0, reg::ZERO, s7a_zero);
     a.nop();
     a.sll(reg::T0, reg::T1, 2);
-    a.li32(reg::T2, EE_SIF_SREG_ADDR);
+    a.li32(reg::T2, EE_SIF_SREG_UC);
     a.addu(reg::T2, reg::T2, reg::T0);
     a.lw(reg::V0, reg::T2, 0);
     a.jr(reg::RA);
     a.nop();
     a.bind(s7a_zero);
     a.mov(reg::V0, reg::ZERO);
+    a.jr(reg::RA);
+    a.nop();
+
+    // Syscall `7Ch` (`Deci2Call($a0 = func, $a1 = param) -> i32`):
+    // Non-debug retail console behavior. Confirmed at the boundary across 14
+    // retail titles (including Final Fantasy X, Jak II, and Shadow of the
+    // Colossus): `a0 == 1` (open) returns a positive descriptor handle (`1`),
+    // `a0 == 2` (close) returns `0`, while `a0 == 3` (req_send), `a0 == 0x10`,
+    // and all other function codes return `-1` so callers do not stall waiting
+    // for a non-existent DECI2 host callback.
+    // Not known: exact DECI2 protocol callback dispatch and retail handle
+    // allocation scheme (`docs/hw/bios.md`).
+    a.bind(lbl_sys_7c);
+    let s7c_not_open = a.new_label();
+    let s7c_fail = a.new_label();
+    a.addiu(reg::T0, reg::ZERO, 1);
+    a.bne(reg::A0, reg::T0, s7c_not_open);
+    a.nop();
+    a.addiu(reg::V0, reg::ZERO, 1);
+    a.jr(reg::RA);
+    a.nop();
+
+    a.bind(s7c_not_open);
+    a.addiu(reg::T0, reg::ZERO, 2);
+    a.bne(reg::A0, reg::T0, s7c_fail);
+    a.nop();
+    a.mov(reg::V0, reg::ZERO);
+    a.jr(reg::RA);
+    a.nop();
+
+    a.bind(s7c_fail);
+    a.addiu(reg::V0, reg::ZERO, -1);
     a.jr(reg::RA);
     a.nop();
 
@@ -2025,6 +2080,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         (0x79, lbl_sys_79),
         (0x7A, lbl_sys_7a),
         (0x7B, lbl_sys_7b),
+        (0x7C, lbl_sys_7c),
         (0x7F, lbl_sys_7f),
     ];
     let mut syscall_table = [unimpl_addr; EE_SYSCALL_TABLE_LEN];
@@ -2033,8 +2089,8 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     }
 
     a.bind(lbl_init_table);
-    a.li32(reg::T0, EE_SYSCALL_TABLE_ADDR);
-    a.li32(reg::T1, EE_SYSCALL_TABLE_ADDR + (EE_SYSCALL_TABLE_LEN as u32) * 4);
+    a.li32(reg::T0, EE_SYSCALL_TABLE_UC);
+    a.li32(reg::T1, EE_SYSCALL_TABLE_UC + (EE_SYSCALL_TABLE_LEN as u32) * 4);
     a.li32(reg::T2, unimpl_addr);
     let fill_loop = a.here();
     a.sw(reg::T2, reg::T0, 0);
@@ -2042,15 +2098,15 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bne(reg::T0, reg::T1, fill_loop);
     a.nop();
 
-    a.li32(reg::T0, EE_SYSCALL_TABLE_ADDR);
+    a.li32(reg::T0, EE_SYSCALL_TABLE_UC);
     for &(num, _) in installed {
         let addr = syscall_table[num];
         a.li32(reg::T2, addr);
         a.sw(reg::T2, reg::T0, (num * 4) as i16);
     }
     // Clear the 16 out-of-bounds INTC kernel patch slots (`0x120..0x130`).
-    a.li32(reg::T0, EE_SYSCALL_TABLE_ADDR + 0x120 * 4);
-    a.li32(reg::T1, EE_SYSCALL_TABLE_ADDR + 0x130 * 4);
+    a.li32(reg::T0, EE_SYSCALL_TABLE_UC + 0x120 * 4);
+    a.li32(reg::T1, EE_SYSCALL_TABLE_UC + 0x130 * 4);
     let clear_intc_patch = a.here();
     a.sw(reg::ZERO, reg::T0, 0);
     a.addiu(reg::T0, reg::T0, 4);
@@ -2168,7 +2224,7 @@ fn emit_kernel_sif_helpers(
     a.andi(reg::T1, reg::T1, 0x0100);
     a.bne(reg::T1, reg::ZERO, init_wait_d6);
     a.nop();
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.sw(reg::ZERO, reg::T0, DATA_SIF_HEAD);
     a.sw(reg::ZERO, reg::T0, DATA_SIF_TAIL);
     a.li32(reg::T0, EE_D_CTRL);
@@ -2474,7 +2530,7 @@ fn emit_sys_07_execps2(
     a.nop();
 
     // Reset user kernel scalar state.
-    a.li32(reg::T0, EE_KERNEL_DATA_ADDR);
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.sw(reg::ZERO, reg::T0, DATA_SAVED_USER_SP);
     a.sw(reg::ZERO, reg::T0, DATA_NEG_SAVED_RA);
     a.li32(reg::T1, EE_DEFAULT_MAIN_SP);
@@ -2489,11 +2545,13 @@ fn emit_sys_07_execps2(
     a.sw(reg::ZERO, reg::T0, DATA_IRQ_RESCHED);
     a.sw(reg::ZERO, reg::T0, DATA_IRQ_DEPTH);
 
-    // Seed TCB 1 (`entry`, `gp`).
-    a.li32(reg::T0, EE_TCB_TABLE_ADDR + EE_TCB_SIZE);
+    // Seed TCB 1 (`entry`, `gp`, `argc`, `argv`).
+    a.li32(reg::T0, EE_TCB_TABLE_UC + EE_TCB_SIZE);
     a.sw(reg::S0, reg::T0, TCB_FUNC);
     a.sw(reg::S0, reg::T0, TCB_ENTRY_FUNC);
     a.sw(reg::S1, reg::T0, TCB_GP);
+    a.sw(reg::S2, reg::T0, TCB_ARGC);
+    a.sw(reg::S3, reg::T0, TCB_ARGV);
 
     // Set COP0.EPC = entry and COP0.Status = EE_BOOT_STATUS | EXL so ERET
     // clears EXL and enters user `entry` with interrupts enabled.
@@ -2509,7 +2567,7 @@ fn emit_sys_07_execps2(
     a.mtsa(reg::ZERO);
 
     // Zero a 16-byte quadword at `EE_SYSCALL_FRAME_ADDR` so `lq` clears all 128 bits.
-    a.li32(reg::K0, EE_SYSCALL_FRAME_ADDR);
+    a.li32(reg::K0, EE_SYSCALL_FRAME_UC);
     a.sw(reg::ZERO, reg::K0, 0);
     a.sw(reg::ZERO, reg::K0, 4);
     a.sw(reg::ZERO, reg::K0, 8);
@@ -3197,8 +3255,8 @@ mod tests {
                 "patch slot 0x{slot:02X} must remain unimplemented at boot"
             );
         }
-        // Core P2-5A handlers (`02h`, `74h`, `77h`, `78h`) must be populated.
-        for &slot in &[0x02usize, 0x70, 0x71, 0x74, 0x76, 0x77, 0x78] {
+        // Core handlers (`02h`, `70h`, `71h`, `74h`, `76h`..`78h`, `7Ch`) must be populated.
+        for &slot in &[0x02usize, 0x70, 0x71, 0x74, 0x76, 0x77, 0x78, 0x7C] {
             assert_ne!(
                 built.syscall_table[slot], unimpl,
                 "syscall slot 0x{slot:02X} must be populated"

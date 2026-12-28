@@ -1200,14 +1200,14 @@ fn ps2_bios_syscall_06h_loadexecps2_resets_kernel_and_passes_argv() {
     p2.li32(reg::T8, out_base);
     p2.sw(reg::V0, reg::T8, 32); // out[8] = ReferThreadStatus(256, NULL) (== -1)
 
-    // PollSema (45h) on old semaphore sid=1 -> must fail (-1).
-    p2.addiu(reg::A0, reg::ZERO, 1);
+    // PollSema (45h) on old semaphore sid=0 -> must fail (-1).
+    p2.mov(reg::A0, reg::ZERO);
     p2.addiu(reg::V1, reg::ZERO, 0x45);
     p2.syscall();
     p2.li32(reg::T8, out_base);
-    p2.sw(reg::V0, reg::T8, 20); // out[5] = PollSema(1) (-1)
+    p2.sw(reg::V0, reg::T8, 20); // out[5] = PollSema(0) (-1)
 
-    // CreateSema (40h) -> must allocate fresh sid=1.
+    // CreateSema (40h) -> must allocate fresh sid=0.
     p2.li32(reg::T0, out_base + 0x40);
     p2.sw(reg::ZERO, reg::T0, 0); // count = 0
     p2.addiu(reg::T1, reg::ZERO, 1);
@@ -1217,7 +1217,7 @@ fn ps2_bios_syscall_06h_loadexecps2_resets_kernel_and_passes_argv() {
     p2.addiu(reg::V1, reg::ZERO, 0x40);
     p2.syscall();
     p2.li32(reg::T8, out_base);
-    p2.sw(reg::V0, reg::T8, 24); // out[6] = fresh sid (1)
+    p2.sw(reg::V0, reg::T8, 24); // out[6] = fresh sid (0)
 
     // Marker + clean SYSCALL 04h exit.
     p2.li32(reg::T0, 0xC4A1_0002);
@@ -1331,8 +1331,8 @@ fn ps2_bios_syscall_06h_loadexecps2_resets_kernel_and_passes_argv() {
     assert_eq!(rd32(out_base + 12), 1, "GetThreadId() == 1 after LoadExecPS2");
     assert_eq!(rd32(out_base + 16), 0, "old helper tid 2 cleared (status == 0)");
     assert_eq!(rd32(out_base + 32) as i32, -1, "out-of-range ReferThreadStatus(256) == -1");
-    assert_eq!(rd32(out_base + 20) as i32, -1, "old semaphore 1 cleared");
-    assert_eq!(rd32(out_base + 24), 1, "fresh CreateSema allocates sid 1");
+    assert_eq!(rd32(out_base + 20) as i32, -1, "old semaphore 0 cleared");
+    assert_eq!(rd32(out_base + 24), 0, "fresh CreateSema allocates sid 0");
     assert_eq!(rd32(bss_addr), 0, "PT_LOAD BSS region zeroed by LoadExecPS2");
 
     let _ = std::fs::remove_file(iso_path);
@@ -1366,18 +1366,18 @@ fn ps2_bios_syscall_07h_execps2_resets_state_and_sets_registers() {
     p.sw(reg::S7, reg::T0, 24); // out[6] = $s7 (must be 0)
     p.sw(reg::T5, reg::T0, 28); // out[7] = $t5 (must be 0)
 
-    // Verify old semaphore 1 was cleared and GetThreadId() == 1.
+    // Verify old semaphore 0 was cleared and GetThreadId() == 1.
     p.mov(reg::S1, reg::RA);
     p.addiu(reg::V1, reg::ZERO, 0x2F);
     p.syscall();
     p.li32(reg::T0, out_base);
     p.sw(reg::V0, reg::T0, 32); // out[8] = tid (1)
 
-    p.addiu(reg::A0, reg::ZERO, 1);
-    p.addiu(reg::V1, reg::ZERO, 0x45); // PollSema(1)
+    p.mov(reg::A0, reg::ZERO);
+    p.addiu(reg::V1, reg::ZERO, 0x45); // PollSema(0)
     p.syscall();
     p.li32(reg::T0, out_base);
-    p.sw(reg::V0, reg::T0, 36); // out[9] = PollSema(1) (-1)
+    p.sw(reg::V0, reg::T0, 36); // out[9] = PollSema(0) (-1)
 
     p.li32(reg::T1, 0xE7EC_0007);
     p.sw(reg::T1, reg::T0, 40); // out[10] = marker
@@ -4675,4 +4675,317 @@ fn ps2_bios_loadfile_fno7_8_9_and_fileio_short_open_and_getstat() {
         -202,
         "second LOADFILE fno=0x7 stop after unload must return -202"
     );
+}
+
+#[test]
+fn ps2_bios_wave_p3_5b_init_main_thread_args_and_zero_based_semaphores() {
+    let entry = 0x0010_0000u32;
+    let out_base = 0x0028_0000u32;
+    let args_buf = 0x0028_0400u32;
+    let argv_src = 0x0028_0800u32;
+    let str0_src = 0x0028_0840u32;
+    let str1_src = 0x0028_0880u32;
+    let sema_param = 0x0028_0900u32;
+    let sema_stat = 0x0028_0940u32;
+
+    let mut p = Assembler::new(entry);
+    let lbl_target = p.new_label();
+    let lbl_after_target = p.new_label();
+
+    p.beq(reg::ZERO, reg::ZERO, lbl_after_target);
+    p.nop();
+
+    // Target entered via SYSCALL 07h (`ExecPS2`).
+    p.bind(lbl_target);
+    let target_addr = entry + p.byte_len() as u32;
+    p.mov(reg::S1, reg::RA);
+
+    // 1. Call `3Ch` (`InitMainThread`) with explicit stack, stack_size=0, non-NULL args.
+    p.li32(reg::A0, 0x0018_4000); // gp
+    p.li32(reg::A1, 0x008F_F800); // stack
+    p.mov(reg::A2, reg::ZERO); // stack_size = 0
+    p.li32(reg::A3, args_buf); // args
+    p.li32(reg::T0, 0x0010_00B8); // root
+    p.addiu(reg::V1, reg::ZERO, 0x3C);
+    p.syscall();
+    p.li32(reg::S0, out_base);
+    p.sw(reg::V0, reg::S0, 0x00); // expected 0x008F_F800 - 0x2A0
+
+    // 2. Call `3Ch` with stack=-1, stack_size=0x10000, args=NULL.
+    p.li32(reg::A0, 0x0018_4000);
+    p.addiu(reg::A1, reg::ZERO, -1);
+    p.li32(reg::A2, 0x0001_0000);
+    p.mov(reg::A3, reg::ZERO);
+    p.mov(reg::T0, reg::ZERO);
+    p.addiu(reg::V1, reg::ZERO, 0x3C);
+    p.syscall();
+    p.sw(reg::V0, reg::S0, 0x04); // expected 0x01FF_ED60
+
+    // 3. Allocate semaphores via `40h`: must yield 0, then 1, preserve attr/option,
+    //    and reuse 0 after `41h` (`DeleteSema(0)`).
+    p.li32(reg::T0, sema_param);
+    p.sw(reg::ZERO, reg::T0, 0x00); // count
+    p.addiu(reg::T1, reg::ZERO, 4);
+    p.sw(reg::T1, reg::T0, 0x04); // max_count
+    p.addiu(reg::T1, reg::ZERO, 2);
+    p.sw(reg::T1, reg::T0, 0x08); // init_count
+    p.sw(reg::ZERO, reg::T0, 0x0C); // wait_threads
+    p.li32(reg::T1, 0x1357_2468);
+    p.sw(reg::T1, reg::T0, 0x10); // attr
+    p.li32(reg::T1, 0xCAFE_BABE);
+    p.sw(reg::T1, reg::T0, 0x14); // option
+
+    p.mov(reg::A0, reg::T0);
+    p.addiu(reg::V1, reg::ZERO, 0x40);
+    p.syscall();
+    p.sw(reg::V0, reg::S0, 0x08); // sid0 == 0
+
+    p.li32(reg::A0, sema_param);
+    p.addiu(reg::V1, reg::ZERO, 0x40);
+    p.syscall();
+    p.sw(reg::V0, reg::S0, 0x0C); // sid1 == 1
+
+    // ReferSemaStatus(0, sema_stat) -> 0
+    p.mov(reg::A0, reg::ZERO);
+    p.li32(reg::A1, sema_stat);
+    p.addiu(reg::V1, reg::ZERO, 0x47);
+    p.syscall();
+    p.sw(reg::V0, reg::S0, 0x10); // 0
+
+    // DeleteSema(0) -> 0, DeleteSema(0) again -> -1
+    p.mov(reg::A0, reg::ZERO);
+    p.addiu(reg::V1, reg::ZERO, 0x41);
+    p.syscall();
+    p.sw(reg::V0, reg::S0, 0x14); // 0
+
+    p.mov(reg::A0, reg::ZERO);
+    p.addiu(reg::V1, reg::ZERO, 0x41);
+    p.syscall();
+    p.sw(reg::V0, reg::S0, 0x18); // -1
+
+    // CreateSema again -> reuses slot 0
+    p.li32(reg::A0, sema_param);
+    p.addiu(reg::V1, reg::ZERO, 0x40);
+    p.syscall();
+    p.sw(reg::V0, reg::S0, 0x1C); // 0
+
+    p.li32(reg::T0, 0x5B00_0001);
+    p.sw(reg::T0, reg::S0, 0x20);
+    p.jr(reg::S1);
+    p.nop();
+
+    // Entry: invoke SYSCALL 07h (`ExecPS2(target_addr, 0x0018_4000, 2, argv_src)`).
+    p.bind(lbl_after_target);
+    p.li32(reg::A0, target_addr);
+    p.li32(reg::A1, 0x0018_4000);
+    p.addiu(reg::A2, reg::ZERO, 2);
+    p.li32(reg::A3, argv_src);
+    p.addiu(reg::V1, reg::ZERO, 0x07);
+    p.syscall();
+    p.nop();
+
+    let elf = wrap_ee_elf(entry, &p.finish());
+    let mut m = Machine::new(PowerOn::default(), false);
+    let (_, exit_pc) =
+        m.load_elf_with_bios(&elf, PowerOn::default(), DEFAULT_SIDELOAD_SP).expect("load elf");
+
+    let wr = |ram: &mut [u8], addr: u32, bytes: &[u8]| {
+        ram[addr as usize..addr as usize + bytes.len()].copy_from_slice(bytes);
+    };
+    wr(&mut m.bus.ram, str0_src, b"cdrom0:\\TEST.ELF;1\0");
+    wr(&mut m.bus.ram, str1_src, b"--flag\0");
+    wr(&mut m.bus.ram, argv_src, &str0_src.to_le_bytes());
+    wr(&mut m.bus.ram, argv_src + 4, &str1_src.to_le_bytes());
+    wr(&mut m.bus.ram, argv_src + 8, &0u32.to_le_bytes());
+
+    let run = m.run_until_pc(exit_pc, 10, Some(50_000_000));
+    assert_eq!(run.stop, StopReason::ReachedPc, "p3-5b test stalled at 0x{:08X}", run.pc);
+
+    let rd32 = |addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes([m.bus.ram[a], m.bus.ram[a + 1], m.bus.ram[a + 2], m.bus.ram[a + 3]])
+    };
+    assert_eq!(rd32(out_base + 0x20), 0x5B00_0001, "target ran to completion");
+    assert_eq!(rd32(out_base), 0x008F_F800 - 0x2A0, "3Ch explicit stack_size=0 return");
+    assert_eq!(rd32(out_base + 0x04), 0x01FF_ED60, "3Ch stack=-1 return");
+
+    // Verify `3Ch` populated `args_buf` (`+0x00 argc`, `+0x04..+0x43 argv[16]`, `+0x44` payload).
+    assert_eq!(rd32(args_buf), 2, "args->argc == 2");
+    let dst_arg0 = rd32(args_buf + 4);
+    let dst_arg1 = rd32(args_buf + 8);
+    assert_eq!(dst_arg0, args_buf + 0x44, "args->argv[0] starts at args + 0x44");
+    assert_eq!(dst_arg1, args_buf + 0x44 + 19, "args->argv[1] follows NUL-terminated argv[0]");
+    assert_eq!(rd32(args_buf + 12), 0, "args->argv[2] == NULL");
+    assert_eq!(read_cstr_ee(&m.bus.ram, dst_arg0), "cdrom0:\\TEST.ELF;1");
+    assert_eq!(read_cstr_ee(&m.bus.ram, dst_arg1), "--flag");
+
+    // Verify 0-based semaphore allocation, status fields, delete, and slot reuse.
+    assert_eq!(rd32(out_base + 0x08), 0, "first CreateSema allocates sid 0");
+    assert_eq!(rd32(out_base + 0x0C), 1, "second CreateSema allocates sid 1");
+    assert_eq!(rd32(out_base + 0x10), 0, "ReferSemaStatus(0) returns 0");
+    assert_eq!(rd32(sema_stat), 2, "sema count");
+    assert_eq!(rd32(sema_stat + 0x04), 4, "sema max_count");
+    assert_eq!(rd32(sema_stat + 0x08), 2, "sema init_count");
+    assert_eq!(rd32(sema_stat + 0x10), 0x1357_2468, "sema attr preserved");
+    assert_eq!(rd32(sema_stat + 0x14), 0xCAFE_BABE, "sema option preserved");
+    assert_eq!(rd32(out_base + 0x14), 0, "DeleteSema(0) returns 0");
+    assert_eq!(rd32(out_base + 0x18) as i32, -1, "double DeleteSema(0) returns -1");
+    assert_eq!(rd32(out_base + 0x1C), 0, "CreateSema reuses freed sid 0");
+}
+
+#[test]
+fn ps2_bios_wave_p3_5b_deci2call_sif_regs_and_uncached_kernel_dcache_isolation() {
+    let entry = 0x0010_0000u32;
+    let out_base = 0x0029_0000u32;
+    // Two cached user-RAM addresses sharing DCache set index `0x400` with
+    // `EE_SYSCALL_FRAME_ADDR` (`0x8001_1400`, 64-byte lines, 64 sets = 4 KB/way).
+    let dcache_way0 = 0x0024_1400u32;
+    let dcache_way1 = 0x0024_2400u32;
+
+    let mut p = Assembler::new(entry);
+    p.li32(reg::S0, out_base);
+
+    // 1. Exercise `7Ch` (`Deci2Call`): open (1), close (2), req_send (3), poll (4), 0x10, 0x99.
+    for (i, func) in [1i16, 1, 2, 3, 4, 0x10, 0x99].iter().enumerate() {
+        p.addiu(reg::A0, reg::ZERO, *func);
+        p.mov(reg::A1, reg::ZERO);
+        p.addiu(reg::V1, reg::ZERO, 0x7C);
+        p.syscall();
+        p.sw(reg::V0, reg::S0, (i * 4) as i16);
+    }
+
+    // 2. Exercise `79h`/`7Ah` (`SifSetReg`/`SifGetReg`) software SREGs and out-of-range.
+    p.li32(reg::A0, 0x8000_0002);
+    p.li32(reg::A1, 0x1234_5678);
+    p.addiu(reg::V1, reg::ZERO, 0x79);
+    p.syscall();
+    p.sw(reg::V0, reg::S0, 0x1C);
+
+    p.li32(reg::A0, 0x8000_0002);
+    p.addiu(reg::V1, reg::ZERO, 0x7A);
+    p.syscall();
+    p.sw(reg::V0, reg::S0, 0x20);
+
+    p.li32(reg::A0, 0x8000_001F);
+    p.li32(reg::A1, 0x9ABC_DEF0);
+    p.addiu(reg::V1, reg::ZERO, 0x79);
+    p.syscall();
+    p.li32(reg::A0, 0x8000_001F);
+    p.addiu(reg::V1, reg::ZERO, 0x7A);
+    p.syscall();
+    p.sw(reg::V0, reg::S0, 0x24);
+
+    p.li32(reg::A0, 0x8000_0020);
+    p.addiu(reg::V1, reg::ZERO, 0x7A);
+    p.syscall();
+    p.sw(reg::V0, reg::S0, 0x28); // out-of-range -> 0
+
+    // 3. Verify uncached KSEG1 kernel data/frame accesses do not evict dirty
+    //    user-RAM DCache lines colliding on set index `0x400`.
+    // Flush D-cache first, zero both backing words via uncached KUSEG (`0x20xx_xxxx`),
+    // then dirty both ways of set `0x400` via cached KUSEG (`0x00xx_xxxx`).
+    p.mov(reg::A0, reg::ZERO);
+    p.addiu(reg::V1, reg::ZERO, 0x64); // FlushCache(0)
+    p.syscall();
+
+    p.li32(reg::T0, 0x2000_0000 | dcache_way0);
+    p.sw(reg::ZERO, reg::T0, 0);
+    p.li32(reg::T0, 0x2000_0000 | dcache_way1);
+    p.sw(reg::ZERO, reg::T0, 0);
+
+    p.li32(reg::T0, dcache_way0);
+    p.li32(reg::T1, 0xAAAA_1111);
+    p.sw(reg::T1, reg::T0, 0);
+    p.li32(reg::T0, dcache_way1);
+    p.li32(reg::T1, 0xBBBB_2222);
+    p.sw(reg::T1, reg::T0, 0);
+
+    // Invoke several positive syscalls (`2Fh`, `4Ah`/`4Bh`, `7Ah`, `7Ch`).
+    p.addiu(reg::V1, reg::ZERO, 0x2F);
+    p.syscall();
+    p.li32(reg::A0, out_base + 0x80);
+    p.li32(reg::T1, 0x0000_2000);
+    p.sw(reg::T1, reg::A0, 0);
+    p.addiu(reg::V1, reg::ZERO, 0x4A);
+    p.syscall();
+    p.li32(reg::A0, out_base + 0x84);
+    p.addiu(reg::V1, reg::ZERO, 0x4B);
+    p.syscall();
+    p.li32(reg::A0, 0x8000_0002);
+    p.addiu(reg::V1, reg::ZERO, 0x7A);
+    p.syscall();
+    p.addiu(reg::A0, reg::ZERO, 3);
+    p.mov(reg::A1, reg::ZERO);
+    p.addiu(reg::V1, reg::ZERO, 0x7C);
+    p.syscall();
+
+    // Read physical RAM directly via uncached KUSEG (`0x20xx_xxxx`): neither
+    // dirty line should have been evicted by kernel save-frame/data accesses.
+    p.li32(reg::T0, 0x2000_0000 | dcache_way0);
+    p.lw(reg::T1, reg::T0, 0);
+    p.sw(reg::T1, reg::S0, 0x2C);
+    p.li32(reg::T0, 0x2000_0000 | dcache_way1);
+    p.lw(reg::T1, reg::T0, 0);
+    p.sw(reg::T1, reg::S0, 0x30);
+
+    // Flush D-cache and verify cached values now appear in physical RAM.
+    p.mov(reg::A0, reg::ZERO);
+    p.addiu(reg::V1, reg::ZERO, 0x64);
+    p.syscall();
+    p.li32(reg::T0, 0x2000_0000 | dcache_way0);
+    p.lw(reg::T1, reg::T0, 0);
+    p.sw(reg::T1, reg::S0, 0x34);
+    p.li32(reg::T0, 0x2000_0000 | dcache_way1);
+    p.lw(reg::T1, reg::T0, 0);
+    p.sw(reg::T1, reg::S0, 0x38);
+
+    p.li32(reg::T0, 0x5B00_0002);
+    p.sw(reg::T0, reg::S0, 0x3C);
+    // Write back all cached `out_base` writes before exiting so host `m.bus.ram` reads see them.
+    p.mov(reg::A0, reg::ZERO);
+    p.addiu(reg::V1, reg::ZERO, 0x64);
+    p.syscall();
+    p.addiu(reg::V1, reg::ZERO, 0x04);
+    p.syscall();
+    p.nop();
+
+    let elf = wrap_ee_elf(entry, &p.finish());
+    let mut m = Machine::new(PowerOn::default(), false);
+    let (_, exit_pc) =
+        m.load_elf_with_bios(&elf, PowerOn::default(), DEFAULT_SIDELOAD_SP).expect("load elf");
+    // Enable EE D-cache (`COP0.Config.DCE`) to exercise KSEG1 eviction isolation.
+    m.ee.cop0.config |= ps2_ee::cop0::config::DCE;
+
+    let run = m.run_until_pc(exit_pc, 10, Some(50_000_000));
+    assert_eq!(
+        run.stop,
+        StopReason::ReachedPc,
+        "p3-5b deci2/dcache test stalled at 0x{:08X}",
+        run.pc
+    );
+
+    let rd32 = |addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes([m.bus.ram[a], m.bus.ram[a + 1], m.bus.ram[a + 2], m.bus.ram[a + 3]])
+    };
+    assert_eq!(rd32(out_base + 0x3C), 0x5B00_0002, "test completed");
+    assert_eq!(rd32(out_base), 1, "Deci2Call(1) open handle == 1");
+    assert_eq!(rd32(out_base + 0x04), 1, "Deci2Call(1) second open handle == 1");
+    assert_eq!(rd32(out_base + 0x08), 0, "Deci2Call(2) close == 0");
+    assert_eq!(rd32(out_base + 0x0C) as i32, -1, "Deci2Call(3) req_send == -1 (no host)");
+    assert_eq!(rd32(out_base + 0x10) as i32, -1, "Deci2Call(4) poll == -1 (no host)");
+    assert_eq!(rd32(out_base + 0x14) as i32, -1, "Deci2Call(0x10) == -1");
+    assert_eq!(rd32(out_base + 0x18) as i32, -1, "Deci2Call(0x99) == -1");
+
+    assert_eq!(rd32(out_base + 0x1C), 0x1234_5678, "SifSetReg(0x80000002) returns written value");
+    assert_eq!(rd32(out_base + 0x20), 0x1234_5678, "SifGetReg(0x80000002) reads back value");
+    assert_eq!(rd32(out_base + 0x24), 0x9ABC_DEF0, "SifGetReg(0x8000001F) reads back value");
+    assert_eq!(rd32(out_base + 0x28), 0, "SifGetReg(0x80000020) out-of-range returns 0");
+    assert_eq!(rd32(out_base + 0x84), 0x0000_2000, "4Ah/4Bh round-trip preserved");
+
+    // Verify neither dirty line was evicted by positive syscalls before FlushCache(0).
+    assert_eq!(rd32(out_base + 0x2C), 0, "dcache_way0 not evicted by syscalls");
+    assert_eq!(rd32(out_base + 0x30), 0, "dcache_way1 not evicted by syscalls");
+    assert_eq!(rd32(out_base + 0x34), 0xAAAA_1111, "dcache_way0 written back by FlushCache(0)");
+    assert_eq!(rd32(out_base + 0x38), 0xBBBB_2222, "dcache_way1 written back by FlushCache(0)");
 }
