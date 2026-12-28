@@ -44,6 +44,10 @@ pub const SID_LOADFILE: u32 = 0x8000_0006;
 pub const SID_PADMAN_0: u32 = 0x8000_0100;
 /// System SIF RPC server ID for `PADMAN` extension server (`ps2tek`).
 pub const SID_PADMAN_1: u32 = 0x8000_0101;
+/// Early SDK 1.5 `PADMAN` primary SIF RPC server ID (observed on `Ridge Racer V`, `IOPRP15.IMG`).
+pub const SID_PADMAN_EARLY_0: u32 = 0x8000_010F;
+/// Early SDK 1.5 `PADMAN` extension SIF RPC server ID (observed on `Ridge Racer V`, `IOPRP15.IMG`).
+pub const SID_PADMAN_EARLY_1: u32 = 0x8000_011F;
 /// System SIF RPC server ID for `MCSERV` (`ps2tek`).
 pub const SID_MCSERV: u32 = 0x8000_0400;
 /// System SIF RPC server ID for `CDVDFSV` Init (`ps2tek`).
@@ -52,6 +56,9 @@ pub const SID_CDVDFSV_INIT: u32 = 0x8000_0592;
 pub const SID_CDVDFSV_SCMD: u32 = 0x8000_0593;
 /// System SIF RPC server ID for `CDVDFSV` N-commands (`ps2tek`).
 pub const SID_CDVDFSV_NCMD: u32 = 0x8000_0595;
+/// System SIF RPC server ID `80000596h` (probed by early SDK 1.6..2.2 titles
+/// during `sceCdInit` immediately after `80000592h`).
+pub const SID_CDVDFSV_0596: u32 = 0x8000_0596;
 /// System SIF RPC server ID for `CDVDFSV` SearchFile (`ps2tek`).
 pub const SID_CDVDFSV_SEARCH: u32 = 0x8000_0597;
 /// System SIF RPC server ID for `CDVDFSV` DiskReady (`ps2tek`).

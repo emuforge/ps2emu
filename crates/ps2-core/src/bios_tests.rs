@@ -12,16 +12,17 @@ use ps2_bios::iop_state::{
 };
 use ps2_bios::irx::{
     EXPORT_NAME_CDVDMAN, EXPORT_NAME_DMACMAN, EXPORT_NAME_IOMAN, EXPORT_NAME_LOADCORE,
-    EXPORT_NAME_SECRMAN, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN, EXPORT_NAME_STDIO,
-    EXPORT_NAME_SYSCLIB, EXPORT_NAME_SYSMEM, EXPORT_NAME_THBASE, EXPORT_NAME_THSEMAP,
-    EXPORT_NAME_TIMRMAN, EXPORT_NAME_VBLANK, IrxBuilder,
+    EXPORT_NAME_SECRMAN, EXPORT_NAME_SIFCMD, EXPORT_NAME_SIFMAN, EXPORT_NAME_SIO2MAN,
+    EXPORT_NAME_STDIO, EXPORT_NAME_SYSCLIB, EXPORT_NAME_SYSMEM, EXPORT_NAME_THBASE,
+    EXPORT_NAME_THSEMAP, EXPORT_NAME_TIMRMAN, EXPORT_NAME_VBLANK, IrxBuilder,
 };
 use ps2_bios::mips::{Assembler, reg};
 use ps2_bios::sif_rpc::{
-    SID_CDVDFSV_INIT, SID_CDVDFSV_NCMD, SID_CDVDFSV_SCMD, SID_CDVDFSV_SEARCH, SID_FILEIO_80000001,
-    SID_FILEIO_80000003, SID_LOADFILE, SID_PADMAN_0, SID_SDRDRV, SIF_CMD_RESET, SIF_CMD_RPC_BIND,
-    SIF_CMD_RPC_CALL, SIF_CMD_RPC_END, SifCmdHeader, SifDmaTransfer, SifRpcBindPkt, SifRpcCallPkt,
-    SifRpcRendPkt, encode_init_pkt,
+    SID_CDVDFSV_0596, SID_CDVDFSV_INIT, SID_CDVDFSV_NCMD, SID_CDVDFSV_SCMD, SID_CDVDFSV_SEARCH,
+    SID_FILEIO_80000001, SID_FILEIO_80000003, SID_LOADFILE, SID_PADMAN_0, SID_PADMAN_EARLY_0,
+    SID_PADMAN_EARLY_1, SID_SDRDRV, SIF_CMD_RESET, SIF_CMD_RPC_BIND, SIF_CMD_RPC_CALL,
+    SIF_CMD_RPC_END, SifCmdHeader, SifDmaTransfer, SifRpcBindPkt, SifRpcCallPkt, SifRpcRendPkt,
+    encode_init_pkt,
 };
 use ps2_types::bus::Device;
 
@@ -3595,4 +3596,344 @@ fn ps2_bios_sifcmd_iop_to_ee_blocking_rpc_yields_via_sema_to_lower_prio_server()
         "T_cli must wake from WaitSema and complete blocking CallRpc"
     );
     assert_eq!(rd32(&m.iop.ram, iop_out + 4), ee_srv_ptr, "T_cli cd->server must be populated");
+}
+
+// === HOM-3109 Wave P3-1 / Early-SDK CDVDFSV, UDNL, SIO2MAN, PADMAN ===
+
+#[test]
+fn ps2_bios_early_sdk_cdvdfsv_0596_292b_search_udnl_ver_and_padman_end_to_end() {
+    // 1. Build a synthetic early-SDK `MTAP.IRX` that imports `sio2man` v0101
+    //    slot `33h` as `Sio2MtapChangeSlotSet(void *func)` and passes a MIPS
+    //    function pointer whose `+0x6C`/`+0x70` words hold `0x2463FFFC` (~610M).
+    let iop_mtap_out = 0x001E_0400u32;
+    let mut mb = IrxBuilder::new();
+    let m_start = mb.asm.new_label();
+    let m_cb = mb.asm.new_label();
+    let sio_stubs = mb.emit_import_table(EXPORT_NAME_SIO2MAN, 0x0101, &[0x33]);
+    let imp_sio_33 = sio_stubs[0];
+
+    mb.asm.bind(m_start);
+    mb.asm.addiu(reg::SP, reg::SP, -24);
+    mb.asm.sw(reg::RA, reg::SP, 16);
+    mb.la_reloc(reg::A0, m_cb);
+    mb.jal_reloc(imp_sio_33);
+    mb.asm.nop();
+    mb.asm.li32(reg::T0, iop_mtap_out);
+    mb.asm.li32(reg::T1, 0x3353_4F4B);
+    mb.asm.sw(reg::T1, reg::T0, 0);
+    mb.asm.mov(reg::V0, reg::ZERO);
+    mb.asm.lw(reg::RA, reg::SP, 16);
+    mb.asm.addiu(reg::SP, reg::SP, 24);
+    mb.asm.jr(reg::RA);
+    mb.asm.nop();
+
+    // Callback function starting with MIPS prologue `addiu $sp, $sp, -32` (`0x27BDFFE0`),
+    // padded with `0x2463FFFC` past offset `+0x74` so an unguarded `33h` transfer would spin.
+    mb.asm.bind(m_cb);
+    mb.asm.addiu(reg::SP, reg::SP, -32);
+    mb.asm.addiu(reg::SP, reg::SP, 32);
+    mb.asm.jr(reg::RA);
+    mb.asm.nop();
+    for _ in 0..32 {
+        mb.asm.emit(0x2463_FFFC);
+    }
+    let mtap_irx = mb.finish_elf(m_start);
+
+    // 2. Build an early-SDK `IOPRP20.IMG` containing `LOADFILE` and `FILEIO`
+    //    entries so `UDNL` exercises `rd_mark_wildcard` and preserves `"2000"`.
+    let eesync_irx = ps2_bios::iop_kernel::build_eesync_irx();
+    let dummy_lf = [0u8; 16];
+    let dummy_fio = [0u8; 16];
+    let align16 = |n: usize| (n + 15) & !15;
+    let romdir_entries: [(&str, u32); 6] = [
+        ("RESET", 0),
+        ("ROMDIR", 6 * 16),
+        ("LOADFILE", dummy_lf.len() as u32),
+        ("FILEIO", dummy_fio.len() as u32),
+        ("EESYNC", eesync_irx.len() as u32),
+        ("", 0),
+    ];
+    let mut ioprp20 = Vec::new();
+    for (name, size) in romdir_entries {
+        let mut rec = [0u8; 16];
+        rec[..name.len()].copy_from_slice(name.as_bytes());
+        rec[12..16].copy_from_slice(&size.to_le_bytes());
+        ioprp20.extend_from_slice(&rec);
+    }
+    ioprp20.extend_from_slice(&dummy_lf);
+    ioprp20.extend_from_slice(&dummy_fio);
+    ioprp20.extend_from_slice(&eesync_irx);
+    ioprp20.resize(align16(ioprp20.len()), 0);
+
+    let data_blob = b"EARLY-SDK-292B!\0";
+    let (iso, table) = build_synthetic_iso(&[
+        ("IOPRP20.IMG;1", &ioprp20),
+        ("MTAP.IRX;1", &mtap_irx),
+        ("DATA.BIN;1", data_blob),
+    ]);
+    let data_lba = table.iter().find(|e| e.0 == "DATA.BIN;1").expect("DATA.BIN entry").1;
+    let disc = Disc::from_iso_bytes(iso).expect("synthetic ISO");
+
+    let mut m = Machine::new(PowerOn::default(), false);
+    m.sio2 = ps2_sio2::Sio2::with_default_devices();
+    m.attach_disc(disc);
+
+    let entry = 0x0010_0000u32;
+    let ee_rx_rend = 0x0021_0000u32;
+    let ee_rx_reply = 0x0022_0000u32;
+    let ee_cdlfile_dst = 0x0022_1000u32;
+    let ee_pad_buf = 0x0022_2000u32;
+    let out_base = 0x0023_0000u32;
+    let pkt_init = 0x0020_0000u32;
+    let pkt_reset = 0x0020_0080u32;
+    let pkt_bind = 0x0020_0100u32;
+    let pkt_call = 0x0020_0180u32;
+    let payload_buf = 0x0020_1000u32;
+    let sdd_init = 0x0020_4000u32;
+    let sdd_reset = 0x0020_4040u32;
+    let sdd_bind = 0x0020_4080u32;
+    let sdd_call = 0x0020_40C0u32;
+
+    let emit_bind = |p: &mut Assembler, sid: u32| {
+        p.li32(reg::T0, pkt_bind);
+        p.li32(reg::T1, sid);
+        p.sw(reg::T1, reg::T0, 32);
+        emit_ee_sif_tx(p, sdd_bind, 1, true);
+        p.li32(reg::T0, ee_rx_rend);
+        p.lw(reg::T1, reg::T0, 36); // server
+        p.lw(reg::T2, reg::T0, 40); // buff
+        p.li32(reg::T3, pkt_call);
+        p.sw(reg::T1, reg::T3, 52);
+        p.li32(reg::T4, sdd_call);
+        p.sw(reg::T2, reg::T4, 4);
+    };
+    let emit_call = |p: &mut Assembler, fno: u32, send_size: u32, dma_size: u32, recv_size: u32| {
+        p.li32(reg::T0, pkt_call);
+        p.li32(reg::T1, fno);
+        p.sw(reg::T1, reg::T0, 32);
+        p.li32(reg::T1, send_size);
+        p.sw(reg::T1, reg::T0, 36);
+        p.li32(reg::T1, recv_size);
+        p.sw(reg::T1, reg::T0, 44);
+        p.li32(reg::T2, sdd_call);
+        p.li32(reg::T1, dma_size);
+        p.sw(reg::T1, reg::T2, 8);
+        let ndesc = if dma_size > 0 { 2 } else { 1 };
+        let sdd = if dma_size > 0 { sdd_call } else { sdd_call + 16 };
+        emit_ee_sif_tx(p, sdd, ndesc, true);
+    };
+
+    let mut p = Assembler::new(entry);
+    emit_ee_sif_tx(&mut p, sdd_init, 1, false);
+
+    // A. Reboot IOP with `IOPRP20.IMG` and verify `LOADFILE fno=0xFF` returns `"2000"`.
+    p.li32(reg::T0, 0xB000_F230); // SMFLG
+    p.li32(reg::T1, 0x0007_0000);
+    p.sw(reg::T1, reg::T0, 0); // W1C
+    emit_ee_sif_tx(&mut p, sdd_reset, 1, false);
+    let wait_smflg = p.here();
+    p.li32(reg::T0, 0xB000_F230);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, 0x0007_0000);
+    p.and(reg::T1, reg::T1, reg::T2);
+    p.bne(reg::T1, reg::T2, wait_smflg);
+    p.nop();
+    emit_ee_sif_tx(&mut p, sdd_init, 1, false);
+    p.addiu(reg::T3, reg::ZERO, 2000);
+    let sp_init = p.here();
+    p.addiu(reg::T3, reg::T3, -1);
+    p.bne(reg::T3, reg::ZERO, sp_init);
+    p.nop();
+
+    emit_bind(&mut p, SID_LOADFILE);
+    emit_call(&mut p, 0xFF, 0, 0, 4);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 0); // out[0] = "2000"
+
+    // B. Load `rom0:SIO2MAN`, `rom0:PADMAN`, and `cdrom0:\MTAP.IRX;1`.
+    for path in [b"rom0:SIO2MAN\0\0\0\0" as &[u8], b"rom0:PADMAN\0"] {
+        p.li32(reg::T0, payload_buf);
+        for (i, chunk) in path.chunks(4).enumerate() {
+            p.li32(reg::T1, u32::from_le_bytes(chunk.try_into().unwrap()));
+            p.sw(reg::T1, reg::T0, (i * 4) as i16);
+        }
+        emit_call(&mut p, 0x00, 32, 32, 16);
+    }
+    p.li32(reg::T0, payload_buf);
+    p.sw(reg::ZERO, reg::T0, 0); // arglen = 0
+    for (i, chunk) in b"cdrom0:\\MTAP.IRX;1\0\0".chunks(4).enumerate() {
+        p.li32(reg::T1, u32::from_le_bytes(chunk.try_into().unwrap()));
+        p.sw(reg::T1, reg::T0, (8 + i * 4) as i16);
+    }
+    emit_call(&mut p, 0x00, 512, 512, 16);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 4); // out[1] = MTAP.IRX mod id
+
+    // C. Bind and call `CDVDFSV` `0x80000596`.
+    emit_bind(&mut p, SID_CDVDFSV_0596);
+    emit_call(&mut p, 1, 16, 16, 4);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 8); // out[2] = 1
+
+    // D. Bind and call `CDVDFSV` `0x80000597` with early-SDK 292-byte (`0x124`)
+    //    wire: path `"\\DATA.BIN;1"` at `buf+32`, `ee_dest` at `buf+288`.
+    emit_bind(&mut p, SID_CDVDFSV_SEARCH);
+    p.li32(reg::T0, payload_buf);
+    for off in (0..304i16).step_by(4) {
+        p.sw(reg::ZERO, reg::T0, off);
+    }
+    for (i, chunk) in b"\\DATA.BIN;1\0".chunks(4).enumerate() {
+        p.li32(reg::T1, u32::from_le_bytes(chunk.try_into().unwrap()));
+        p.sw(reg::T1, reg::T0, (32 + i * 4) as i16);
+    }
+    p.li32(reg::T1, ee_cdlfile_dst);
+    p.sw(reg::T1, reg::T0, 288);
+    emit_call(&mut p, 0, 292, 304, 4);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 0);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 12); // out[3] = SearchFile found (1)
+
+    // E. Bind SDK 1.5 `PADMAN` `0x8000011F` and `0x8000010F` (also verifying
+    //    IOP DMA ch 10 stayed armed after threaded `0x80000597`) and open port 0
+    //    with SDK 1.5 `cmd = 0x80000100`.
+    emit_bind(&mut p, SID_PADMAN_EARLY_1);
+    p.li32(reg::T0, ee_rx_rend);
+    p.lw(reg::T1, reg::T0, 36);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 16); // out[4] = 0x8000011F server ptr
+
+    emit_bind(&mut p, SID_PADMAN_EARLY_0);
+    p.li32(reg::T0, payload_buf);
+    p.li32(reg::T1, 0x8000_0100); // SDK 1.5 PadPortOpen
+    p.sw(reg::T1, reg::T0, 0);
+    p.sw(reg::ZERO, reg::T0, 4); // port = 0
+    p.sw(reg::ZERO, reg::T0, 8); // slot = 0
+    p.sw(reg::ZERO, reg::T0, 12);
+    p.li32(reg::T1, ee_pad_buf);
+    p.sw(reg::T1, reg::T0, 16); // ee_buf
+    emit_call(&mut p, 1, 32, 32, 32);
+    p.li32(reg::T0, ee_rx_reply);
+    p.lw(reg::T1, reg::T0, 12);
+    p.li32(reg::T2, out_base);
+    p.sw(reg::T1, reg::T2, 20); // out[5] = PadPortOpen reply (1)
+
+    p.jr(reg::RA);
+    p.nop();
+
+    let elf = wrap_ee_elf(entry, &p.finish());
+    let (_, exit_pc) =
+        m.load_elf_with_bios(&elf, PowerOn::default(), DEFAULT_SIDELOAD_SP).expect("bios boot");
+
+    let iop_recv = m.read32(0x1000_F210, m.now).0;
+    let wr = |ram: &mut [u8], addr: u32, bytes: &[u8]| {
+        ram[addr as usize..addr as usize + bytes.len()].copy_from_slice(bytes);
+    };
+    wr(&mut m.bus.ram, pkt_init, &encode_init_pkt(0, ee_rx_rend));
+    let mut reset_pkt = [0u8; 96];
+    reset_pkt[0..16].copy_from_slice(
+        &SifCmdHeader { psize: 96, dsize: 0, dest: 0, cid: SIF_CMD_RESET, opt: 0 }.to_bytes(),
+    );
+    let reset_cmd = b"rom0:UDNL cdrom0:\\IOPRP20.IMG;1\0";
+    reset_pkt[16..20].copy_from_slice(&(reset_cmd.len() as u32).to_le_bytes());
+    reset_pkt[24..24 + reset_cmd.len()].copy_from_slice(reset_cmd);
+    wr(&mut m.bus.ram, pkt_reset, &reset_pkt);
+    wr(
+        &mut m.bus.ram,
+        pkt_bind,
+        &SifRpcBindPkt { rec_id: 1, pkt_addr: pkt_bind, rpc_id: 1, client: 0x0018_0000, sid: 0 }
+            .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        pkt_call,
+        &SifRpcCallPkt {
+            rec_id: 2,
+            pkt_addr: pkt_call,
+            rpc_id: 2,
+            client: 0x0018_0000,
+            rpc_number: 0,
+            send_size: 16,
+            receive: ee_rx_reply,
+            recv_size: 16,
+            rmode: 0,
+            server: 0,
+        }
+        .to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_init,
+        &SifDmaTransfer { src: pkt_init, dest: iop_recv, size: 32, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_reset,
+        &SifDmaTransfer { src: pkt_reset, dest: iop_recv, size: 96, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_bind,
+        &SifDmaTransfer { src: pkt_bind, dest: iop_recv, size: 48, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call,
+        &SifDmaTransfer { src: payload_buf, dest: 0, size: 16, attr: 0 }.to_bytes(),
+    );
+    wr(
+        &mut m.bus.ram,
+        sdd_call + 16,
+        &SifDmaTransfer { src: pkt_call, dest: iop_recv, size: 64, attr: 0 }.to_bytes(),
+    );
+
+    let run = m.run_until_pc(exit_pc, 90, Some(450_000_000));
+    assert_eq!(
+        run.stop,
+        StopReason::ReachedPc,
+        "early-SDK Wave P3-1 test stalled at EE 0x{:08X} (IOP 0x{:08X})",
+        run.pc,
+        m.iop.cpu.pc,
+    );
+
+    let rd32 = |buf: &[u8], addr: u32| -> u32 {
+        let a = addr as usize;
+        u32::from_le_bytes([buf[a], buf[a + 1], buf[a + 2], buf[a + 3]])
+    };
+    assert_eq!(
+        rd32(&m.bus.ram, out_base),
+        u32::from_le_bytes(*b"2000"),
+        "post-IOPRP20 LOADFILE fno=0xFF must preserve \"2000\" instead of \"....\""
+    );
+    assert!((rd32(&m.bus.ram, out_base + 4) as i32) > 0, "MTAP.IRX must load cleanly");
+    assert_eq!(
+        rd32(&m.iop.ram, iop_mtap_out),
+        0x3353_4F4B,
+        "SIO2MAN 33h must return cleanly on early MTAPMAN function pointer"
+    );
+    assert_eq!(rd32(&m.bus.ram, out_base + 8), 1, "CDVDFSV 0x80000596 must return 1");
+    assert_eq!(rd32(&m.bus.ram, out_base + 12), 1, "CDVDFSV 0x80000597 292B search must find file");
+    assert_eq!(
+        rd32(&m.bus.ram, ee_cdlfile_dst),
+        data_lba,
+        "CDVDFSV 292B search must DMA exact LBA to *(buf+288)"
+    );
+    assert_eq!(
+        rd32(&m.bus.ram, ee_cdlfile_dst + 4),
+        data_blob.len() as u32,
+        "CDVDFSV 292B search must DMA exact file size to *(buf+288)"
+    );
+    assert_ne!(rd32(&m.bus.ram, out_base + 16), 0, "PADMAN SDK 1.5 0x8000011F must bind");
+    assert_eq!(rd32(&m.bus.ram, out_base + 20), 1, "PADMAN SDK 1.5 PadPortOpen must return 1");
+    assert_eq!(
+        m.bus.ram[(ee_pad_buf + 0x70) as usize],
+        6,
+        "PADMAN SDK 1.5 PadPortOpen must DMA live DualShock 2 state (PAD_STATE_STABLE = 6)"
+    );
 }

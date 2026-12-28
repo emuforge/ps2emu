@@ -30,8 +30,9 @@ use crate::irx::{
 };
 use crate::mips::reg;
 use crate::sif_rpc::{
-    SID_CDVDFSV_DISKREADY, SID_CDVDFSV_DISKREADY_V2, SID_CDVDFSV_INIT, SID_CDVDFSV_NCMD,
-    SID_CDVDFSV_SCMD, SID_CDVDFSV_SEARCH, SID_PADMAN_0, SID_PADMAN_1, SID_SDRDRV,
+    SID_CDVDFSV_0596, SID_CDVDFSV_DISKREADY, SID_CDVDFSV_DISKREADY_V2, SID_CDVDFSV_INIT,
+    SID_CDVDFSV_NCMD, SID_CDVDFSV_SCMD, SID_CDVDFSV_SEARCH, SID_PADMAN_0, SID_PADMAN_1,
+    SID_PADMAN_EARLY_0, SID_PADMAN_EARLY_1, SID_SDRDRV,
 };
 
 /// Builds the `rom0:SIO2MAN` relocatable ELF32 IRX (`ps2tek`, "BIOS IOP
@@ -261,23 +262,54 @@ pub fn build_sio2man_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 19h Sio2StartTransfer($a0 = provisional Sio2Transfer*):
-    // `{ port (+0), len (+4), in_buf (+8), out_buf (+12), recv1 (+16) }`.
+    // 19h Sio2StartTransfer($a0 = Sio2Transfer*):
+    // Retail IOP modules (e.g. early-SDK `MTAPMAN.IRX`) pass the standard
+    // 148-byte `Sio2Transfer` struct (identical to `33h` `Sio2StartTransfer2`),
+    // whereas our built-in `rom0:PADMAN` and `rom0:MCMAN` pass the compact
+    // 20-byte struct `{ port (+0), len (+4), in_buf (+8), out_buf (+12),
+    // recv1 (+16) }`. Detect the compact struct (`port < 4`, `1 <= len <= 256`,
+    // non-null IOP RAM `in_buf`/`out_buf`, `recv1 == 0`) and route all retail
+    // 148-byte transfers directly to `lbl_start_xfer2`.
     // Masks IOP interrupts (COP0 Status IEc bit 0) for the duration of the
     // non-reentrant SIO2 FIFO transfer so PADMAN's VBlank IRQ cannot preempt
     // MCMAN mid-transfer, reset SIO2 FIFOs, or steal ISTAT.
     b.asm.bind(lbl_start_xfer);
+    b.asm.beq(reg::A0, reg::ZERO, lbl_start_xfer2);
+    b.asm.nop();
+    b.asm.lw(reg::T1, reg::A0, 0); // port (or stat6c)
+    b.asm.lw(reg::T2, reg::A0, 4); // len (or port_ctrl1[0])
+    b.asm.lw(reg::T3, reg::A0, 8); // in_buf (or port_ctrl1[1])
+    b.asm.lw(reg::T4, reg::A0, 12); // out_buf (or port_ctrl1[2])
+    b.asm.lw(reg::T5, reg::A0, 16); // recv1 (or port_ctrl1[3])
+    b.asm.nop();
+    b.asm.sltiu(reg::T6, reg::T1, 4);
+    b.asm.beq(reg::T6, reg::ZERO, lbl_start_xfer2);
+    b.asm.nop();
+    b.asm.blez(reg::T2, lbl_start_xfer2);
+    b.asm.nop();
+    b.asm.sltiu(reg::T6, reg::T2, 257);
+    b.asm.beq(reg::T6, reg::ZERO, lbl_start_xfer2);
+    b.asm.nop();
+    b.asm.beq(reg::T3, reg::ZERO, lbl_start_xfer2);
+    b.asm.nop();
+    b.asm.beq(reg::T4, reg::ZERO, lbl_start_xfer2);
+    b.asm.nop();
+    b.asm.li32(reg::T6, 0x0020_0000);
+    b.asm.sltu(reg::T7, reg::T3, reg::T6);
+    b.asm.beq(reg::T7, reg::ZERO, lbl_start_xfer2);
+    b.asm.nop();
+    b.asm.sltu(reg::T7, reg::T4, reg::T6);
+    b.asm.beq(reg::T7, reg::ZERO, lbl_start_xfer2);
+    b.asm.nop();
+    b.asm.bne(reg::T5, reg::ZERO, lbl_start_xfer2);
+    b.asm.nop();
+
     b.asm.mfc0(reg::T7, 12);
     b.asm.addiu(reg::T8, reg::ZERO, !1i16);
     b.asm.and(reg::T8, reg::T7, reg::T8);
     b.asm.mtc0(reg::T8, 12);
     b.asm.nop();
     b.asm.li32(reg::T0, IOP_SIO2_BASE);
-    b.asm.lw(reg::T1, reg::A0, 0); // port
-    b.asm.lw(reg::T2, reg::A0, 4); // len
-    b.asm.lw(reg::T3, reg::A0, 8); // in_buf
-    b.asm.lw(reg::T4, reg::A0, 12); // out_buf
-    b.asm.nop();
 
     // Reset FIFOs & ack ISTAT.
     b.asm.addiu(reg::T5, reg::ZERO, 0x3BC);
@@ -385,6 +417,26 @@ pub fn build_sio2man_irx() -> Vec<u8> {
     let x2_null = b.asm.new_label();
     b.asm.beq(reg::A0, reg::ZERO, x2_null);
     b.asm.nop();
+    // Early SDK 1.65 `MTAPMAN.IRX` (`IOPRP165.IMG`: Tekken Tag Tournament,
+    // TimeSplitters) imports `sio2man` slot `33h` as `Sio2MtapChangeSlotSet`
+    // and passes an IOP function pointer (prologue `addiu $sp, $sp, -N`,
+    // `0x27BDxxxx`) instead of a 148-byte `Sio2Transfer*` struct. Detect a
+    // function pointer or out-of-range PIO sizes (`> 4096`) and route to
+    // `lbl_mtap_set_change` instead of spinning in `x2_pio_in_loop`.
+    b.asm.lw(reg::T1, reg::A0, 0x00); // stat6c (or first instruction)
+    b.asm.lw(reg::T2, reg::A0, 0x6C); // in_size
+    b.asm.lw(reg::T3, reg::A0, 0x70); // out_size
+    b.asm.nop();
+    b.asm.srl(reg::T4, reg::T1, 16);
+    b.asm.addiu(reg::T5, reg::ZERO, 0x27BD);
+    b.asm.beq(reg::T4, reg::T5, lbl_mtap_set_change);
+    b.asm.nop();
+    b.asm.sltiu(reg::T4, reg::T2, 4097);
+    b.asm.beq(reg::T4, reg::ZERO, lbl_mtap_set_change);
+    b.asm.nop();
+    b.asm.sltiu(reg::T4, reg::T3, 4097);
+    b.asm.beq(reg::T4, reg::ZERO, lbl_mtap_set_change);
+    b.asm.nop();
     b.asm.mfc0(reg::T7, 12);
     b.asm.addiu(reg::T8, reg::ZERO, !1i16);
     b.asm.and(reg::T8, reg::T7, reg::T8);
@@ -454,6 +506,12 @@ pub fn build_sio2man_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.blez(reg::T5, x2_dma_in_done);
     b.asm.nop();
+    b.asm.sltiu(reg::T6, reg::T4, 1025);
+    b.asm.beq(reg::T6, reg::ZERO, x2_dma_in_done);
+    b.asm.nop();
+    b.asm.sltiu(reg::T6, reg::T5, 65);
+    b.asm.beq(reg::T6, reg::ZERO, x2_dma_in_done);
+    b.asm.nop();
     b.asm.sll(reg::T4, reg::T4, 2); // bytes per block = words * 4
     let x2_dma_in_blk = b.asm.here();
     b.asm.mov(reg::T2, reg::T4);
@@ -470,14 +528,31 @@ pub fn build_sio2man_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.bind(x2_dma_in_done);
 
-    // Guard against hanging `ISTAT` poll when `SEND3[0] != 0` but 0 input bytes were supplied.
-    b.asm.lw(reg::T1, reg::A0, 0x28);
+    // Guard against hanging `ISTAT` poll when active `SEND3` descriptors
+    // declare more input bytes than PIO + DMA supplied (`ps2-sio2` keeps
+    // `transfer_busy` armed waiting for `SIO2in` DMA when `have < expected`).
+    b.asm.addiu(reg::T1, reg::A0, 0x28);
+    b.asm.addiu(reg::T2, reg::ZERO, 16);
+    b.asm.mov(reg::T3, reg::ZERO); // expected total bytes
+    let x2_exp_loop = b.asm.here();
+    let x2_exp_done = b.asm.new_label();
+    b.asm.lw(reg::T4, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 4); // fills load-delay slot
+    b.asm.srl(reg::T4, reg::T4, 18);
+    b.asm.andi(reg::T4, reg::T4, 0x1FF);
+    b.asm.beq(reg::T4, reg::ZERO, x2_exp_done);
+    b.asm.nop();
+    b.asm.addu(reg::T3, reg::T3, reg::T4);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, x2_exp_loop);
+    b.asm.nop();
+    b.asm.bind(x2_exp_done);
     let x2_do_start = b.asm.new_label();
     let x2_skip_hw = b.asm.new_label();
+    b.asm.beq(reg::T3, reg::ZERO, x2_do_start);
     b.asm.nop();
-    b.asm.beq(reg::T1, reg::ZERO, x2_do_start);
-    b.asm.nop();
-    b.asm.beq(reg::T9, reg::ZERO, x2_skip_hw);
+    b.asm.sltu(reg::T4, reg::T9, reg::T3); // T9 < expected?
+    b.asm.bne(reg::T4, reg::ZERO, x2_skip_hw);
     b.asm.nop();
 
     // Start transfer (`CTRL = 1`), poll `ISTAT` bit 0, W1C `ISTAT`.
@@ -531,6 +606,12 @@ pub fn build_sio2man_irx() -> Vec<u8> {
     b.asm.blez(reg::T4, x2_dma_out_done);
     b.asm.nop();
     b.asm.blez(reg::T5, x2_dma_out_done);
+    b.asm.nop();
+    b.asm.sltiu(reg::T6, reg::T4, 1025);
+    b.asm.beq(reg::T6, reg::ZERO, x2_dma_out_done);
+    b.asm.nop();
+    b.asm.sltiu(reg::T6, reg::T5, 65);
+    b.asm.beq(reg::T6, reg::ZERO, x2_dma_out_done);
     b.asm.nop();
     b.asm.sll(reg::T4, reg::T4, 2); // bytes per block = words * 4
     let x2_dma_out_blk = b.asm.here();
@@ -665,7 +746,7 @@ pub fn build_padman_irx() -> Vec<u8> {
     let vb_stubs = b.emit_import_table(EXPORT_NAME_VBLANK, 0x0101, &[0x08]);
     let imp_reg_vblank = vb_stubs[0];
 
-    // State block layout (`0xE00` = 3584 bytes allocated via SYSMEM):
+    // State block layout (`0x1000` = 4096 bytes allocated via SYSMEM):
     // +0x000..+0x1FF: SID_PADMAN_0 server data + 256 B RPC buffer
     // +0x200..+0x3FF: SID_PADMAN_1 server data + 256 B RPC buffer
     // +0x400..+0x41F: 8 x u32 registered EE pad DMA buffers `(port*4 + slot)`
@@ -686,7 +767,9 @@ pub fn build_padman_irx() -> Vec<u8> {
     // +0x500..+0x57F: IOP ch 9 (SIF0) chain tags (up to 8 open slots x 2 tags = 128 B)
     // +0x580..+0x5FF: EE cnt DMAtag quadwords (up to 8 open slots x 16 B = 128 B)
     // +0x600..+0xDFF: 8 x 256-byte per-slot dual pad DMA staging buffers (`idx * 0x100`)
-    const STATE_SIZE: i16 = 0x0E00;
+    // +0xE00..+0xFFF: SID_PADMAN_EARLY_0 (0x8000010F) server data + 256 B RPC buffer
+    // +0x1000..+0x11FF: SID_PADMAN_EARLY_1 (0x8000011F) server data + 256 B RPC buffer
+    const STATE_SIZE: i16 = 0x1200;
     const OFF_EE_BUFS: i16 = 0x400;
     const OFF_FRAME: i16 = 0x420;
     const OFF_DS2_MASK: i16 = 0x424;
@@ -730,7 +813,12 @@ pub fn build_padman_irx() -> Vec<u8> {
     b.asm.addiu(reg::T0, reg::ZERO, 1);
     b.asm.sw(reg::T0, reg::S0, OFF_FRAME);
 
-    for (slot_off, sid) in [(0i16, SID_PADMAN_0), (0x200i16, SID_PADMAN_1)] {
+    for (slot_off, sid) in [
+        (0i16, SID_PADMAN_0),
+        (0x200i16, SID_PADMAN_1),
+        (0x0E00i16, SID_PADMAN_EARLY_0),
+        (0x1000i16, SID_PADMAN_EARLY_1),
+    ] {
         b.asm.addiu(reg::A0, reg::S0, slot_off);
         b.asm.li32(reg::A1, sid);
         b.la_reloc(reg::A2, lbl_rpc);
@@ -1537,10 +1625,15 @@ pub fn build_padman_irx() -> Vec<u8> {
     let try_get_modver = b.asm.new_label();
     let rpc_ok1 = b.asm.new_label();
 
-    // 0x01 PadPortOpen(port=buf[4], slot=buf[8], ee_buf=buf[16])
+    // 0x01 / 0x80000100 (SDK 1.5) PadPortOpen(port=buf[4], slot=buf[8], ee_buf=buf[16])
+    let do_open = b.asm.new_label();
     b.asm.addiu(reg::T1, reg::ZERO, 0x01);
+    b.asm.beq(reg::T0, reg::T1, do_open);
+    b.asm.nop();
+    b.asm.li32(reg::T1, 0x8000_0100);
     b.asm.bne(reg::T0, reg::T1, try_close);
     b.asm.nop();
+    b.asm.bind(do_open);
     b.asm.lw(reg::T2, reg::S0, 4); // port
     b.asm.lw(reg::T3, reg::S0, 8); // slot
     b.asm.lw(reg::T4, reg::S0, 16); // ee_buf
@@ -1558,10 +1651,15 @@ pub fn build_padman_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, rpc_ok1);
     b.asm.nop();
 
-    // 0x00 PadPortClose(port=buf[4], slot=buf[8])
+    // 0x00 / 0x80000101 (SDK 1.5) PadPortClose(port=buf[4], slot=buf[8])
     b.asm.bind(try_close);
-    b.asm.bne(reg::T0, reg::ZERO, try_info);
+    let do_close = b.asm.new_label();
+    b.asm.beq(reg::T0, reg::ZERO, do_close);
     b.asm.nop();
+    b.asm.li32(reg::T1, 0x8000_0101);
+    b.asm.bne(reg::T0, reg::T1, try_info);
+    b.asm.nop();
+    b.asm.bind(do_close);
     b.asm.lw(reg::T2, reg::S0, 4);
     b.asm.lw(reg::T3, reg::S0, 8);
     b.asm.nop();
@@ -3241,9 +3339,12 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
 /// Builds the `rom0:CDVDFSV` relocatable ELF32 IRX (`ps2tek`, "BIOS IOP
 /// CDVDFSV", "SIF RPC System Servers").
 ///
-/// Registers all five documented SIF RPC servers: `80000592h` (Init),
-/// `80000593h` (SCmd), `80000595h` (NCmd), `80000597h` (SearchFile), and
-/// `8000059Ah` (DiskReady).
+/// Registers the documented SIF RPC servers (`80000592h` Init, `80000593h`
+/// SCmd, `80000595h` NCmd, `80000597h` SearchFile, `8000059Ah` DiskReady,
+/// `8000059Ch` DiskReady v2) plus the early-SDK server `80000596h` probed
+/// during `sceCdInit` on `IOPRP15..22` titles. Both `80000595h` and
+/// `80000597h` run on a priority-32 `THREADMAN` worker thread so CDVD
+/// operations serialize cleanly and keep IOP DMA ch 10 (`SIF1`) armed.
 ///
 /// **Not known:** exact retail RPC payload structs (`docs/hw/bios.md`).
 /// Minimal provisional handlers bridge directly to `CDVDMAN`.
@@ -3256,9 +3357,9 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let lbl_rpc_init = b.asm.new_label();
     let lbl_rpc_scmd = b.asm.new_label();
     let lbl_rpc_ncmd = b.asm.new_label();
+    let lbl_rpc_0596 = b.asm.new_label();
     let lbl_rpc_search = b.asm.new_label();
     let lbl_rpc_ready = b.asm.new_label();
-
     let sm_stubs = b.emit_import_table(EXPORT_NAME_SYSMEM, 0x0101, &[0x04]);
     let imp_alloc = sm_stubs[0];
     let sc_stubs = b.emit_import_table(EXPORT_NAME_SIFCMD, 0x0101, &[0x11, 0x13, 0x16]);
@@ -3292,8 +3393,7 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     // 00h _start: register the 5 fast non-blocking servers inline, install the
     // `STATE_CDVD_YIELD_FN` helper, allocate the 32 KB multi-sector read buffer,
     // and spawn a priority-32 `THREADMAN` RPC server thread for `80000595h`
-    // (`CdNCmd`) so long disc reads never block VBlank, PADMAN, SPU2 audio
-    // drivers, or other SIF RPCs.
+    // (`CdNCmd`) and `80000597h` (`CdSearchFile`).
     b.asm.bind(lbl_start);
     b.asm.addiu(reg::SP, reg::SP, -40);
     b.asm.sw(reg::S0, reg::SP, 32);
@@ -3311,7 +3411,7 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     for (idx, (sid, handler)) in [
         (SID_CDVDFSV_INIT, lbl_rpc_init),
         (SID_CDVDFSV_SCMD, lbl_rpc_scmd),
-        (SID_CDVDFSV_SEARCH, lbl_rpc_search),
+        (SID_CDVDFSV_0596, lbl_rpc_0596),
         (SID_CDVDFSV_DISKREADY, lbl_rpc_ready),
         (SID_CDVDFSV_DISKREADY_V2, lbl_rpc_ready),
     ]
@@ -3384,13 +3484,17 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // Priority-32 RPC server thread for `SID_CDVDFSV_NCMD` (`80000595h`).
+    // Priority-32 RPC server thread for `SID_CDVDFSV_NCMD` (`80000595h`) and
+    // `SID_CDVDFSV_SEARCH` (`80000597h`). Running both on the worker queue
+    // serializes CDVD hardware access, keeps IOP DMA ch 10 (`SIF1`) armed, and
+    // lets `CDVDMAN` yield cleanly via `DelayThread(10)` without stalling
+    // VBlank, SPU2 AutoDMA, or other SIF1 packets.
     b.asm.bind(lbl_ncmd_thread);
     b.asm.addiu(reg::SP, reg::SP, -32);
     b.asm.sw(reg::S0, reg::SP, 0);
     b.asm.sw(reg::RA, reg::SP, 4);
     b.asm.mov(reg::A0, reg::ZERO);
-    b.asm.addiu(reg::A1, reg::ZERO, 1024); // qd (+0), sd (+64), 512 B buff (+256)
+    b.asm.addiu(reg::A1, reg::ZERO, 1536); // qd (+0), 2x80B sds (+64,+144), 2x512B buffs (+256,+768)
     b.asm.mov(reg::A2, reg::ZERO);
     b.jal_reloc(imp_alloc);
     b.asm.nop();
@@ -3404,15 +3508,20 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.mov(reg::A1, reg::V0); // thread_id
     b.jal_reloc(imp_set_queue);
     b.asm.nop();
-    b.asm.addiu(reg::A0, reg::S0, 64); // sd
-    b.asm.li32(reg::A1, SID_CDVDFSV_NCMD);
-    b.la_reloc(reg::A2, lbl_rpc_ncmd);
-    b.asm.addiu(reg::A3, reg::S0, 256); // buff
-    b.asm.sw(reg::ZERO, reg::SP, 16); // cfunc
-    b.asm.sw(reg::ZERO, reg::SP, 20); // cbuf
-    b.asm.sw(reg::S0, reg::SP, 24); // qd
-    b.jal_reloc(imp_reg_rpc);
-    b.asm.nop();
+    for (sd_off, sid, handler, buf_off) in [
+        (64i16, SID_CDVDFSV_NCMD, lbl_rpc_ncmd, 256i16),
+        (144i16, SID_CDVDFSV_SEARCH, lbl_rpc_search, 768i16),
+    ] {
+        b.asm.addiu(reg::A0, reg::S0, sd_off);
+        b.asm.li32(reg::A1, sid);
+        b.la_reloc(reg::A2, handler);
+        b.asm.addiu(reg::A3, reg::S0, buf_off);
+        b.asm.sw(reg::ZERO, reg::SP, 16); // cfunc
+        b.asm.sw(reg::ZERO, reg::SP, 20); // cbuf
+        b.asm.sw(reg::S0, reg::SP, 24); // qd
+        b.jal_reloc(imp_reg_rpc);
+        b.asm.nop();
+    }
     b.asm.mov(reg::A0, reg::S0);
     b.jal_reloc(imp_rpc_loop);
     b.asm.nop();
@@ -3420,6 +3529,18 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.lw(reg::S0, reg::SP, 0);
     b.asm.lw(reg::RA, reg::SP, 4);
     b.asm.addiu(reg::SP, reg::SP, 32);
+    b.asm.jr(reg::RA);
+    b.asm.nop();
+
+    // 80000596h early-SDK CDVDFSV server (observed bound and called during
+    // `sceCdInit` on `IOPRP15..22` titles such as DOA2 - Hardcore, Tekken Tag
+    // Tournament, TimeSplitters, Onimusha, Armored Core 2, Klonoa 2, and
+    // Resident Evil CVX). Exact subcommand table beyond returning `1` in
+    // `buf[0]` is not known.
+    b.asm.bind(lbl_rpc_0596);
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::A1, 0);
+    b.asm.mov(reg::V0, reg::A1);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -3583,8 +3704,9 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.lw(reg::S2, reg::S0, 4); // sectors
     b.asm.lw(reg::S3, reg::S0, 8); // ee_buf
     b.asm.nop();
+    let nrd_done = b.asm.new_label();
     let nrd_loop = b.asm.here();
-    b.asm.blez(reg::S2, ncmd_ok1);
+    b.asm.blez(reg::S2, nrd_done);
     b.asm.nop();
     b.asm.lw(reg::T0, reg::ZERO, STATE_CDVD_READ_BUF);
     b.asm.addiu(reg::S4, reg::ZERO, 16);
@@ -3623,6 +3745,9 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.subu(reg::S2, reg::S2, reg::S4);
     b.asm.addu(reg::S3, reg::S3, reg::T0);
     b.asm.beq(reg::ZERO, reg::ZERO, nrd_loop);
+    b.asm.nop();
+    b.asm.bind(nrd_done);
+    b.asm.beq(reg::ZERO, reg::ZERO, ncmd_ok1);
     b.asm.nop();
 
     // fno = 0x05: sceCdSeek(buf[0]) + sync.
@@ -3825,8 +3950,14 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     //   path[256] (+36), ee_dest (+292), layer (+296) }`, `recv_size = 4`: DMAs
     //   the 36-byte `sceCdlFILE` to `ee_dest` via `SIFMAN 07h` (`attr = 0`) and
     //   returns `found` (`1` or `0`) at `buf+0`.
-    // - Short test wire (`send_size < 296`): fills `sceCdlFILE` at `buf+0..32`
-    //   and writes `found` at `buf+32`.
+    // - Early-SDK 292-byte (`0x124`) retail wire (`send_size >= 292` with
+    //   non-NUL path byte at `buf+32`, observed on `IOPRP15..22` titles):
+    //   `{ sceCdlFILE[32] (+0), path[256] (+32), ee_dest (+288) }`, `recv_size = 4`:
+    //   DMAs the 32-byte `sceCdlFILE` to `ee_dest` via `SIFMAN 07h` (`attr = 0`)
+    //   and returns `found` (`1` or `0`) at `buf+0`.
+    // - Short / kernel wire (`send_size < 292` or `buf[32] == 0`, used by
+    //   `ee_kernel.rs` and unit tests): path at `buf+36`, fills `sceCdlFILE`
+    //   at `buf+0..32`, and writes `found` at `buf+32`.
     b.asm.bind(lbl_rpc_search);
     b.asm.addiu(reg::SP, reg::SP, -40);
     b.asm.sw(reg::S0, reg::SP, 16);
@@ -3835,31 +3966,55 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.asm.sw(reg::RA, reg::SP, 28);
     b.asm.mov(reg::S0, reg::A1); // buf
     b.asm.mov(reg::S1, reg::A2); // send_size
-    b.asm.mov(reg::A0, reg::S0); // fp_out at +0
-    b.asm.addiu(reg::A1, reg::S0, 36); // path at +0x24
+
+    let srch_check_early = b.asm.new_label();
+    let srch_short = b.asm.new_label();
+    let srch_dma = b.asm.new_label();
+    let srch_no_dma = b.asm.new_label();
+    let srch_done = b.asm.new_label();
+
+    b.asm.sltiu(reg::T0, reg::S1, 296);
+    b.asm.bne(reg::T0, reg::ZERO, srch_check_early);
+    b.asm.nop();
+
+    // 300-byte retail wire: path at +36, 36-byte DMA to `*(buf+292)`.
+    b.asm.mov(reg::A0, reg::S0);
+    b.asm.addiu(reg::A1, reg::S0, 36);
     b.jal_reloc(imp_cd_search);
     b.asm.nop();
-    b.asm.mov(reg::S2, reg::V0); // found (1 / 0)
-
-    let srch_short = b.asm.new_label();
-    let srch_done = b.asm.new_label();
-    let srch_no_dma = b.asm.new_label();
-    b.asm.sltiu(reg::T0, reg::S1, 296);
-    b.asm.bne(reg::T0, reg::ZERO, srch_short);
-    b.asm.nop();
-
-    // Retail 300-byte packet: clear pad word at +32, DMA 36 bytes to `ee_dest`
-    // (`buf+292`) if found and non-null, then write `found` at `buf+0`.
+    b.asm.mov(reg::S2, reg::V0);
     b.asm.sw(reg::ZERO, reg::S0, 32);
     b.asm.beq(reg::S2, reg::ZERO, srch_no_dma);
     b.asm.nop();
     b.asm.lw(reg::T1, reg::S0, 292); // ee_dest (+0x124)
+    b.asm.addiu(reg::T0, reg::ZERO, 36);
+    b.asm.beq(reg::ZERO, reg::ZERO, srch_dma);
     b.asm.nop();
+
+    // Early-SDK 292-byte retail wire if `send_size >= 292 && buf[32] != 0`.
+    b.asm.bind(srch_check_early);
+    b.asm.sltiu(reg::T0, reg::S1, 292);
+    b.asm.bne(reg::T0, reg::ZERO, srch_short);
+    b.asm.nop();
+    b.asm.lbu(reg::T0, reg::S0, 32);
+    b.asm.nop();
+    b.asm.beq(reg::T0, reg::ZERO, srch_short);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S0);
+    b.asm.addiu(reg::A1, reg::S0, 32);
+    b.jal_reloc(imp_cd_search);
+    b.asm.nop();
+    b.asm.mov(reg::S2, reg::V0);
+    b.asm.beq(reg::S2, reg::ZERO, srch_no_dma);
+    b.asm.nop();
+    b.asm.lw(reg::T1, reg::S0, 288); // ee_dest (+0x120)
+    b.asm.addiu(reg::T0, reg::ZERO, 32);
+
+    b.asm.bind(srch_dma);
     b.asm.beq(reg::T1, reg::ZERO, srch_no_dma);
     b.asm.nop();
     b.asm.sw(reg::S0, reg::SP, 0);
     b.asm.sw(reg::T1, reg::SP, 4);
-    b.asm.addiu(reg::T0, reg::ZERO, 36);
     b.asm.sw(reg::T0, reg::SP, 8);
     b.asm.sw(reg::ZERO, reg::SP, 12); // attr = 0 (cnt, keep EE D5 armed)
     b.asm.mov(reg::A0, reg::SP);
@@ -3867,13 +4022,18 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     b.jal_reloc(imp_sif_set_dma);
     b.asm.nop();
     emit_wait_sif0_idle(&mut b.asm);
+
     b.asm.bind(srch_no_dma);
     b.asm.sw(reg::S2, reg::S0, 0);
     b.asm.beq(reg::ZERO, reg::ZERO, srch_done);
     b.asm.nop();
 
     b.asm.bind(srch_short);
-    b.asm.sw(reg::S2, reg::S0, 32);
+    b.asm.mov(reg::A0, reg::S0);
+    b.asm.addiu(reg::A1, reg::S0, 36);
+    b.jal_reloc(imp_cd_search);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 32);
 
     b.asm.bind(srch_done);
     b.asm.mov(reg::V0, reg::S0);
@@ -5644,6 +5804,73 @@ mod tests {
         assert!(
             !words.contains(&sw_v0_cdvd_buf),
             "PADMAN must not allocate or overwrite STATE_CDVD_READ_BUF"
+        );
+    }
+
+    #[test]
+    fn cdvdfsv_registers_0596_and_early_292_byte_searchfile_wire() {
+        let cdvdfsv = relocate_irx_elf(&build_cdvdfsv_irx(), 0x0001_0000).expect("CDVDFSV");
+        let words: Vec<u32> =
+            cdvdfsv.image.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        // `li32 $a1, 0x8000_0596` -> `lui $a1, 0x8000; ori $a1, $a1, 0x0596`.
+        let lui_a1_8000 = 0x3C05_8000u32;
+        let ori_a1_0596 = 0x34A5_0596u32;
+        assert!(
+            words.windows(2).any(|w| w == [lui_a1_8000, ori_a1_0596]),
+            "CDVDFSV must register SID_CDVDFSV_0596 (0x80000596)"
+        );
+        // Early-SDK 292-byte SearchFile checks `sltiu $t0, $s1, 292` and loads `ee_dest` at `288($s0)`.
+        let sltiu_t0_s1_292 = 0x2E28_0124u32;
+        let lw_t1_288_s0 = 0x8E09_0120u32;
+        assert!(words.contains(&sltiu_t0_s1_292), "CDVDFSV SearchFile must detect 292-byte wire");
+        assert!(
+            words.contains(&lw_t1_288_s0),
+            "CDVDFSV SearchFile 292-byte wire must read ee_dest from offset +288"
+        );
+    }
+
+    #[test]
+    fn sio2man_33h_guards_early_mtapman_fn_pointer_and_padman_exposes_sdk15_sids() {
+        let sio2man = relocate_irx_elf(&build_sio2man_irx(), 0x0001_0000).expect("SIO2MAN");
+        let sio_words: Vec<u32> =
+            sio2man.image.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        // `addiu $t5, $zero, 0x27BD` prologue guard + `sltiu $t4, $t2, 4097` PIO bound.
+        let addiu_t5_27bd = 0x240D_27BDu32;
+        let sltiu_t4_t2_4097 = 0x2D4C_1001u32;
+        assert!(
+            sio_words.contains(&addiu_t5_27bd),
+            "SIO2MAN 33h must detect MIPS prologue 0x27BDxxxx from early MTAPMAN"
+        );
+        assert!(
+            sio_words.contains(&sltiu_t4_t2_4097),
+            "SIO2MAN 33h must bound PIO size before entering x2_pio_in_loop"
+        );
+
+        let padman = relocate_irx_elf(&build_padman_irx(), 0x0001_0000).expect("PADMAN");
+        let pad_words: Vec<u32> =
+            padman.image.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let lui_a1_8000 = 0x3C05_8000u32;
+        let ori_a1_010f = 0x34A5_010Fu32;
+        let ori_a1_011f = 0x34A5_011Fu32;
+        assert!(
+            pad_words.windows(2).any(|w| w == [lui_a1_8000, ori_a1_010f]),
+            "PADMAN must register SDK 1.5 SID 0x8000010F"
+        );
+        assert!(
+            pad_words.windows(2).any(|w| w == [lui_a1_8000, ori_a1_011f]),
+            "PADMAN must register SDK 1.5 SID 0x8000011F"
+        );
+        // SDK 1.5 PadPortOpen (`0x80000100`) and PadPortClose (`0x80000101`).
+        let lui_t1_8000 = 0x3C09_8000u32;
+        let ori_t1_0100 = 0x3529_0100u32;
+        let ori_t1_0101 = 0x3529_0101u32;
+        assert!(
+            pad_words.windows(2).any(|w| w == [lui_t1_8000, ori_t1_0100]),
+            "PADMAN must dispatch SDK 1.5 PadPortOpen cmd 0x80000100"
+        );
+        assert!(
+            pad_words.windows(2).any(|w| w == [lui_t1_8000, ori_t1_0101]),
+            "PADMAN must dispatch SDK 1.5 PadPortClose cmd 0x80000101"
         );
     }
 }

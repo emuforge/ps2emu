@@ -6925,6 +6925,22 @@ pub fn build_udnl_irx() -> Vec<u8> {
     b.asm.nop();
 
     b.asm.bind(rd_mark_wildcard);
+    // Preserve parsed `1xxx` / `20xx..22xx` version words for early-SDK EE
+    // `LOADFILE`/`FILEIO` clients that reject the SDK 2.4+ `"...."` wildcard.
+    b.asm.lbu(reg::T4, reg::ZERO, STATE_REBOOT_RP_VER);
+    b.asm.lbu(reg::T5, reg::ZERO, STATE_REBOOT_RP_VER + 1);
+    b.asm.addiu(reg::T6, reg::ZERO, b'1' as i16);
+    b.asm.beq(reg::T4, reg::T6, rd_ent_next);
+    b.asm.nop();
+    let rd_set_dots = b.asm.new_label();
+    b.asm.addiu(reg::T6, reg::ZERO, b'2' as i16);
+    b.asm.bne(reg::T4, reg::T6, rd_set_dots);
+    b.asm.nop();
+    b.asm.addiu(reg::T5, reg::T5, -(b'0' as i16));
+    b.asm.sltiu(reg::T6, reg::T5, 3); // '0', '1', or '2' -> 20xx..22xx
+    b.asm.bne(reg::T6, reg::ZERO, rd_ent_next);
+    b.asm.nop();
+    b.asm.bind(rd_set_dots);
     b.asm.li32(reg::T5, u32::from_le_bytes(*b"...."));
     b.asm.sw(reg::T5, reg::ZERO, STATE_REBOOT_RP_VER);
     b.asm.beq(reg::ZERO, reg::ZERO, rd_ent_next);
