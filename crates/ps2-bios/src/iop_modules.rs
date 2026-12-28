@@ -4742,11 +4742,22 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.andi(reg::T1, reg::A1, 1);
     b.asm.xori(reg::T1, reg::T1, 1);
     let vt_small = b.asm.new_label();
+    let vt_slice = b.asm.new_label();
     let vt_go = b.asm.new_label();
+    // Use burst mode (exact 32-bit word count) for transfers < 64 B or non-64-byte-aligned
+    // transfers <= 256 KB so DMA never over-transfers past the caller's buffer.
     b.asm.sltiu(reg::T3, reg::T7, 64);
     b.asm.bne(reg::T3, reg::ZERO, vt_small);
     b.asm.nop();
+    b.asm.andi(reg::T3, reg::T7, 63);
+    b.asm.beq(reg::T3, reg::ZERO, vt_slice);
+    b.asm.nop();
+    b.asm.li32(reg::T4, 0x0004_0001);
+    b.asm.sltu(reg::T3, reg::T7, reg::T4);
+    b.asm.bne(reg::T3, reg::ZERO, vt_small);
+    b.asm.nop();
     // Slice mode: BS = 16 words (64 bytes), BA = (size + 63) >> 6, CHCR sync=1 (0x0100_0200).
+    b.asm.bind(vt_slice);
     b.asm.addiu(reg::T6, reg::T7, 63);
     b.asm.srl(reg::T6, reg::T6, 6);
     b.asm.sll(reg::T6, reg::T6, 16);
@@ -4984,7 +4995,15 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.li32(reg::T4, 0x001F_FFFF);
     b.asm.and(reg::T4, reg::A2, reg::T4);
     b.asm.sw(reg::T4, reg::T1, 44); // sd_block_buf[chan] = addr & 0x1FFFFF
+    // Double-buffer (`size / 2`) when `SD_TRANS_LOOP` (`mode & 0x10`) is set;
+    // transfer the full `size` in one shot when non-looping.
+    b.asm.mov(reg::T5, reg::A3);
+    b.asm.andi(reg::T6, reg::A1, 0x10);
+    let bt_chunk_ok = b.asm.new_label();
+    b.asm.beq(reg::T6, reg::ZERO, bt_chunk_ok);
+    b.asm.nop();
     b.asm.srl(reg::T5, reg::A3, 1); // half_size = size / 2
+    b.asm.bind(bt_chunk_ok);
     b.asm.sw(reg::T5, reg::T1, 52); // sd_block_half_size[chan]
     b.asm.sw(reg::A1, reg::T1, 60); // sd_block_mode[chan]
     b.asm.sw(reg::ZERO, reg::T1, 68); // sd_block_half_idx[chan] = 0
@@ -5360,6 +5379,22 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.bind(lbl_spu2_irq);
     b.asm.addiu(reg::SP, reg::SP, -24);
     b.asm.sw(reg::RA, reg::SP, 16);
+    // Build core bitmask (`bit 0` = Core 0, `bit 1` = Core 1) from each core's
+    // `ATTR` IRQ-enable bit (`0x0040`), falling back to `1` if neither is set.
+    b.asm.li32(reg::T1, IOP_SPU2_BASE);
+    b.asm.lhu(reg::T2, reg::T1, 0x19A); // Core 0 ATTR
+    b.asm.lhu(reg::T3, reg::T1, 0x59A); // Core 1 ATTR
+    b.asm.nop();
+    b.asm.srl(reg::T2, reg::T2, 6);
+    b.asm.andi(reg::T2, reg::T2, 1);
+    b.asm.srl(reg::T3, reg::T3, 5);
+    b.asm.andi(reg::T3, reg::T3, 2);
+    b.asm.or(reg::A0, reg::T2, reg::T3);
+    let spu_mask_ok = b.asm.new_label();
+    b.asm.bne(reg::A0, reg::ZERO, spu_mask_ok);
+    b.asm.nop();
+    b.asm.addiu(reg::A0, reg::ZERO, 1);
+    b.asm.bind(spu_mask_ok);
     b.la_reloc(reg::T0, lbl_sd_data);
     let spu_try_old = b.asm.new_label();
     let spu_done = b.asm.new_label();
@@ -5368,7 +5403,6 @@ pub fn build_libsd_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.beq(reg::T4, reg::ZERO, spu_try_old);
     b.asm.nop();
-    b.asm.addiu(reg::A0, reg::ZERO, 1);
     b.asm.jalr(reg::RA, reg::T4);
     b.asm.nop();
     b.asm.beq(reg::ZERO, reg::ZERO, spu_done);
