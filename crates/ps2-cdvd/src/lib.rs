@@ -1142,7 +1142,7 @@ impl CdvdDrive {
                 let _ = udf::has_udf(&mut disc);
                 disc_type::PS2_DVD
             }
-            DiscKind::Cd => disc_type::PS2_CD,
+            DiscKind::Cd | DiscKind::GdRom => disc_type::PS2_CD,
         };
         self.state.set_disc_metadata(disc_type_code, sectors, layer_break, is_dvd);
         self.disc = Some(disc);

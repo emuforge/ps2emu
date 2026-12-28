@@ -16,6 +16,9 @@ workspace = true
 ash = "0.38.0"
 ps2-gs = { path = "../ps2-gs" }
 
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 forge-disc.workspace = true
 forge-state.workspace = true

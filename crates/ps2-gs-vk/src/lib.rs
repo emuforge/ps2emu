@@ -39,6 +39,8 @@ use ps2_gs::regs::{PrimType, TestConfig, Tex0Config, Vertex};
 use ps2_gs::texture::{ClampConfig, ClutCache};
 use ps2_gs::vram::{Psm, VRAM_LEN, rect_page_mask};
 
+#[cfg(target_os = "android")]
+pub use crate::share::AhbFrame;
 #[cfg(unix)]
 pub use crate::share::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
 use crate::vulkan::PipelineKey;
@@ -199,6 +201,7 @@ pub struct VulkanGsBackend {
     recycle_rx: mpsc::Receiver<FrameBatch>,
     worker_handle: Option<JoinHandle<()>>,
     worker_thread_id: ThreadId,
+    worker_tid: Option<i32>,
 
     config: GsRenderConfig,
     active_scale: u32,
@@ -209,6 +212,7 @@ pub struct VulkanGsBackend {
     driver_uuid: [u8; 16],
     supports_sharing: bool,
     supports_dmabuf: bool,
+    supports_android_ahb: bool,
     compiled_gfx_count: Arc<AtomicUsize>,
 
     // Pending async frame replies from the dedicated GS worker thread.
@@ -224,6 +228,10 @@ pub struct VulkanGsBackend {
     pending_dmabuf_released_ids: Vec<u32>,
     #[cfg(unix)]
     dmabuf_pipeline_depth: usize,
+    #[cfg(target_os = "android")]
+    pending_ahb: Option<mpsc::Receiver<Result<Option<AhbFrame>, String>>>,
+    #[cfg(target_os = "android")]
+    pending_ahb_released: Vec<(u32, Option<std::os::fd::OwnedFd>)>,
 
     // EE-thread RT metadata mirror and CPU-side draw/VRAM batch staging.
     rt_meta: HashMap<RtKey, RtMeta>,
@@ -322,6 +330,7 @@ impl VulkanGsBackend {
             recycle_rx,
             worker_handle: Some(worker_handle),
             worker_thread_id: info.thread_id,
+            worker_tid: info.worker_tid,
             config,
             active_scale: config.render_scale,
             device_name: info.device_name,
@@ -331,6 +340,7 @@ impl VulkanGsBackend {
             driver_uuid: info.driver_uuid,
             supports_sharing: info.supports_sharing,
             supports_dmabuf: info.supports_dmabuf,
+            supports_android_ahb: info.supports_android_ahb,
             compiled_gfx_count,
             pending_pipelined: None,
             spare_rgba_buf: Vec::new(),
@@ -344,6 +354,10 @@ impl VulkanGsBackend {
             pending_dmabuf_released_ids: Vec::with_capacity(8),
             #[cfg(unix)]
             dmabuf_pipeline_depth: 1,
+            #[cfg(target_os = "android")]
+            pending_ahb: None,
+            #[cfg(target_os = "android")]
+            pending_ahb_released: Vec::with_capacity(8),
             rt_meta: HashMap::new(),
             zb_meta: HashMap::new(),
             open_targets: None,
@@ -406,6 +420,20 @@ impl VulkanGsBackend {
         self.worker_thread_id
     }
 
+    /// Returns the Linux/Android kernel thread ID (`gettid`) of the dedicated
+    /// Vulkan GS worker thread when running on Android (for ADPF session registration).
+    #[must_use]
+    pub fn worker_tid(&self) -> Option<i32> {
+        self.worker_tid
+    }
+
+    /// Returns `true` when Android `AHardwareBuffer` + `SYNC_FD` zero-copy
+    /// presentation is supported on this Vulkan device.
+    #[must_use]
+    pub fn supports_android_ahb(&self) -> bool {
+        self.supports_android_ahb
+    }
+
     /// Returns the Vulkan physical device UUID (`VkPhysicalDeviceIDProperties`).
     #[must_use]
     pub fn device_uuid(&self) -> [u8; 16] {
@@ -453,6 +481,23 @@ impl VulkanGsBackend {
         self.dmabuf_pipeline_depth = depth.clamp(1, 2);
     }
 
+    /// Marks an Android `AHardwareBuffer` ring slot as released by OpenGL ES so it may be reused.
+    #[cfg(target_os = "android")]
+    pub fn mark_ahb_released(&mut self, id: u32, release_fd: Option<std::os::fd::OwnedFd>) {
+        self.pending_ahb_released.push((id, release_fd));
+    }
+
+    /// Tears down the Android `AHardwareBuffer` ring and waits for GPU idle.
+    #[cfg(target_os = "android")]
+    pub fn disable_android_ahb(&mut self) {
+        let _ = self.drain_pending_async();
+        self.pending_ahb_released.clear();
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.cmd_tx.send(GsCmd::DisableAndroidAhb { reply: tx }).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
     /// Tears down the external-memory shared buffer ring and waits for GPU idle.
     #[cfg(unix)]
     pub fn disable_sharing(&mut self) {
@@ -491,6 +536,12 @@ impl VulkanGsBackend {
         self.drain_pipelined();
         #[cfg(unix)]
         {
+            #[cfg(target_os = "android")]
+            if let Some(rx) = self.pending_ahb.take()
+                && let Ok(Ok(Some(frame))) = rx.recv()
+            {
+                self.pending_ahb_released.push((frame.id, None));
+            }
             while let Some(rx) = self.pending_dmabuf.pop_front() {
                 if let Ok(Ok(Some(frame))) = rx.recv() {
                     self.pending_dmabuf_released_ids.push(frame.id);
@@ -1016,6 +1067,49 @@ impl VulkanGsBackend {
             }
         }
         Ok(None)
+    }
+
+    /// Pipelined zero-copy Android `AHardwareBuffer` render directly into a 4-slot
+    /// exported image ring on the dedicated GS worker thread (1-frame pipelined with
+    /// explicit `SYNC_FD` GPU-to-GPU fencing).
+    ///
+    /// # Errors
+    /// Returns an error if Android AHB export is unavailable, allocation fails, or
+    /// Vulkan submission fails.
+    #[cfg(target_os = "android")]
+    pub fn render_display_android_ahb(
+        &mut self,
+        circuit: DisplayCircuit,
+        interlaced_frame: bool,
+        odd_field: bool,
+    ) -> Result<Option<AhbFrame>, String> {
+        if let Some(rx) = self.pending_pipelined.take()
+            && let Ok(Some((_, _, buf))) = rx.recv()
+        {
+            self.spare_rgba_buf = buf;
+        }
+        let batch = self.take_batch();
+        let released = std::mem::take(&mut self.pending_ahb_released);
+        let prev_rx = self.pending_ahb.take();
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(GsCmd::RenderDisplayAndroidAhb {
+                batch,
+                circuit,
+                interlaced_frame,
+                odd_field,
+                released,
+                reply: reply_tx,
+            })
+            .map_err(|_| "ps2-gs-vk worker thread disconnected".to_string())?;
+        self.pending_ahb = Some(reply_rx);
+
+        if let Some(rx) = prev_rx {
+            rx.recv().map_err(|_| "ps2-gs-vk worker thread disconnected".to_string())?
+        } else {
+            Ok(None)
+        }
     }
 
     fn render_display_impl(

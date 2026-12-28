@@ -1517,10 +1517,28 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                 if !opts.presses.is_empty() && first.is_none() {
                     machine.sio2.pads[0] = Pad::dualshock2();
                 }
+                #[cfg(target_os = "android")]
+                let mut vk_tid: Option<i32> = None;
                 if opts.use_vulkan {
                     let vk = VulkanGsBackend::new(opts.render_config)?;
+                    #[cfg(target_os = "android")]
+                    {
+                        vk_tid = vk.worker_tid();
+                    }
                     machine.gs.set_backend(Some(Box::new(vk)));
                 }
+                #[cfg(target_os = "android")]
+                let _android_perf = if std::env::var_os("PS2EMU_NO_ANDROID_PERF").is_none() {
+                    let extra_tids: Vec<i32> = vk_tid.into_iter().collect();
+                    Some(forge_app::android_perf::AndroidPerfSession::enter_prime(
+                        "ps2emu-dev",
+                        16_683_333,
+                        &extra_tids,
+                        &format!("vk={}", opts.use_vulkan),
+                    ))
+                } else {
+                    None
+                };
                 let mut kputchar_sink = opts.kputchar.then(Vec::new);
                 machine.set_gfx_mode(opts.gfx);
                 machine.set_fast_math(opts.fast_math);
@@ -1591,6 +1609,10 @@ fn dispatch(opts: &Options, elf_bytes: &[u8], disc_path: Option<&Path>) -> Resul
                             let _ = machine.gs.readout_display_frame_pipelined(&mut rgba_tmp);
                         }
                         ran = f + 1;
+                        #[cfg(target_os = "android")]
+                        if let Some(ref perf) = _android_perf {
+                            perf.report_frame_work(ft0.elapsed());
+                        }
                         let run_ms = ft0.elapsed().as_secs_f64() * 1e3;
                         let mut audio_peak = 0u16;
                         let mut drained = 0usize;

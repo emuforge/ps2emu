@@ -440,6 +440,10 @@ pub struct VkContext {
     ext_sem_fd: Option<ash::khr::external_semaphore_fd::Device>,
     #[cfg(unix)]
     can_export_dmabuf: bool,
+    #[cfg(target_os = "android")]
+    ext_ahb: Option<ash::android::external_memory_android_hardware_buffer::Device>,
+    #[cfg(target_os = "android")]
+    can_export_ahb: bool,
 }
 
 // SAFETY: `VkContext` is owned exclusively by `VulkanGsBackend` (`&mut self` access).
@@ -516,6 +520,10 @@ impl VkContext {
         let mut can_export_dmabuf = false;
         #[cfg(unix)]
         let mut enable_mem_fd = false;
+        #[cfg(target_os = "android")]
+        let mut can_export_ahb = false;
+        #[cfg(unix)]
+        let mut enable_sem_fd = false;
 
         // SAFETY: `pd` is a valid physical device owned by `instance`.
         if let Ok(avail) = unsafe { instance.enumerate_device_extension_properties(pd) } {
@@ -608,8 +616,40 @@ impl VkContext {
 
                     if buf_exportable && sem_exportable {
                         enable_mem_fd = true;
-                        enabled_exts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
+                        enable_sem_fd = true;
                         can_share_fd = true;
+                    }
+                }
+                #[cfg(target_os = "android")]
+                {
+                    let has_ahb =
+                        has_ext(ash::android::external_memory_android_hardware_buffer::NAME);
+                    if has_ahb && has_sem_fd {
+                        let sync_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+                            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+                        let mut sync_props = vk::ExternalSemaphoreProperties::default();
+                        // SAFETY: `pd` is valid (Vulkan 1.1 core).
+                        unsafe {
+                            instance.get_physical_device_external_semaphore_properties(
+                                pd,
+                                &sync_info,
+                                &mut sync_props,
+                            );
+                        }
+                        let sync_ok = sync_props
+                            .external_semaphore_features
+                            .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+                            && sync_props
+                                .external_semaphore_features
+                                .contains(vk::ExternalSemaphoreFeatureFlags::IMPORTABLE);
+                        if sync_ok {
+                            enabled_exts.push(
+                                ash::android::external_memory_android_hardware_buffer::NAME
+                                    .as_ptr(),
+                            );
+                            enable_sem_fd = true;
+                            can_export_ahb = true;
+                        }
                     }
                 }
                 if has_mem_fd && has_ext(ash::ext::external_memory_dma_buf::NAME) {
@@ -641,6 +681,9 @@ impl VkContext {
                 }
                 if enable_mem_fd {
                     enabled_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+                }
+                if enable_sem_fd {
+                    enabled_exts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
                 }
             }
         }
@@ -698,8 +741,13 @@ impl VkContext {
         #[cfg(unix)]
         let (ext_mem_fd, ext_sem_fd) = (
             enable_mem_fd.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device)),
-            can_share_fd.then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device)),
+            (can_share_fd || enable_sem_fd)
+                .then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device)),
         );
+        #[cfg(target_os = "android")]
+        let ext_ahb = can_export_ahb.then(|| {
+            ash::android::external_memory_android_hardware_buffer::Device::new(&instance, &device)
+        });
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(qfam)
@@ -776,6 +824,10 @@ impl VkContext {
             ext_sem_fd,
             #[cfg(unix)]
             can_export_dmabuf,
+            #[cfg(target_os = "android")]
+            ext_ahb,
+            #[cfg(target_os = "android")]
+            can_export_ahb,
         })
     }
 
@@ -788,6 +840,20 @@ impl VkContext {
             self.ext_mem_fd.is_some() && self.ext_sem_fd.is_some()
         }
         #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Returns `true` when Android `AHardwareBuffer` + `SYNC_FD` export is
+    /// enabled for zero-copy Vulkan-to-GLES presentation.
+    #[must_use]
+    pub fn supports_android_ahb(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.can_export_ahb && self.ext_ahb.is_some() && self.ext_sem_fd.is_some()
+        }
+        #[cfg(not(target_os = "android"))]
         {
             false
         }
@@ -1199,6 +1265,308 @@ impl VkContext {
         Ok((buffer, fd))
     }
 
+    /// Allocates an Android Vulkan `VkImage` (`R8G8B8A8_UNORM`) backed by a dedicated
+    /// `AHardwareBuffer` (`VK_ANDROID_external_memory_android_hardware_buffer`) plus a
+    /// `SYNC_FD`-exportable ready semaphore and a release wait semaphore.
+    ///
+    /// Returns `(image, memory, ahb_ptr, ready_sem, wait_sem)`.
+    #[cfg(target_os = "android")]
+    #[allow(clippy::type_complexity)]
+    pub fn create_ahb_image(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<
+        (vk::Image, vk::DeviceMemory, *mut std::ffi::c_void, vk::Semaphore, vk::Semaphore),
+        String,
+    > {
+        let Some(ext_ahb) = &self.ext_ahb else {
+            return Err("VK_ANDROID_external_memory_android_hardware_buffer not enabled".into());
+        };
+        if self.ext_sem_fd.is_none() {
+            return Err("VK_KHR_external_semaphore_fd not enabled".into());
+        }
+        let w = width.max(1);
+        let h = height.max(1);
+        let mut ext_img = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::SAMPLED,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_img);
+        // SAFETY: `self.device` is valid and `ext_img` stays live for this call.
+        let handle = unsafe { self.device.create_image(&info, None) }
+            .map_err(|e| format!("vkCreateImage(AHB) failed: {e}"))?;
+        // SAFETY: `handle` is valid.
+        let req = unsafe { self.device.get_image_memory_requirements(handle) };
+        let mem_type = match self.find_memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+            0,
+        ) {
+            Ok(mt) => mt,
+            Err(e) => {
+                // SAFETY: Clean up image handle on memory-type lookup failure.
+                unsafe { self.device.destroy_image(handle, None) };
+                return Err(e);
+            }
+        };
+        let mut export_info = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+        let mut ded_info = vk::MemoryDedicatedAllocateInfo::default().image(handle);
+        // Per Vulkan spec VUID-VkMemoryAllocateInfo-pNext-01874, dedicated AHB export
+        // allocations MUST set `allocation_size = 0`.
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(0)
+            .memory_type_index(mem_type)
+            .push_next(&mut export_info)
+            .push_next(&mut ded_info);
+        // SAFETY: `alloc` and chained structs stay live for this call.
+        let memory = unsafe { self.device.allocate_memory(&alloc, None) }.map_err(|e| {
+            // SAFETY: Clean up image handle on allocation failure.
+            unsafe { self.device.destroy_image(handle, None) };
+            format!("vkAllocateMemory(AHB) failed: {e}")
+        })?;
+        // SAFETY: `handle` and `memory` match requirements.
+        if let Err(e) = unsafe { self.device.bind_image_memory(handle, memory, 0) } {
+            // SAFETY: Clean up image and memory on bind failure.
+            unsafe {
+                self.device.destroy_image(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(format!("vkBindImageMemory(AHB) failed: {e}"));
+        }
+
+        let ahb_info = vk::MemoryGetAndroidHardwareBufferInfoANDROID::default().memory(memory);
+        // SAFETY: `memory` was allocated with `ANDROID_HARDWARE_BUFFER_ANDROID` export flag.
+        let raw_ahb = match unsafe { ext_ahb.get_memory_android_hardware_buffer(&ahb_info) } {
+            Ok(ptr) if !ptr.is_null() => ptr.cast::<std::ffi::c_void>(),
+            Ok(_) => {
+                // SAFETY: Clean up image and memory if driver returned a null AHB pointer.
+                unsafe {
+                    self.device.destroy_image(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err("vkGetMemoryAndroidHardwareBufferANDROID returned null".into());
+            }
+            Err(e) => {
+                // SAFETY: Clean up image and memory on AHB export failure.
+                unsafe {
+                    self.device.destroy_image(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(format!("vkGetMemoryAndroidHardwareBufferANDROID failed: {e}"));
+            }
+        };
+
+        let mut exp_sem = vk::ExportSemaphoreCreateInfo::default()
+            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        let ready_info = vk::SemaphoreCreateInfo::default().push_next(&mut exp_sem);
+        // SAFETY: `self.device` is valid and `exp_sem` stays live for this call.
+        let ready_sem = match unsafe { self.device.create_semaphore(&ready_info, None) } {
+            Ok(s) => s,
+            Err(e) => {
+                release_ahb(raw_ahb);
+                // SAFETY: Clean up image and memory on semaphore creation failure.
+                unsafe {
+                    self.device.destroy_image(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(format!("vkCreateSemaphore(SYNC_FD ready) failed: {e}"));
+            }
+        };
+
+        let wait_info = vk::SemaphoreCreateInfo::default();
+        // SAFETY: `self.device` is valid.
+        let wait_sem = match unsafe { self.device.create_semaphore(&wait_info, None) } {
+            Ok(s) => s,
+            Err(e) => {
+                release_ahb(raw_ahb);
+                // SAFETY: Clean up semaphore, image, and memory on failure.
+                unsafe {
+                    self.device.destroy_semaphore(ready_sem, None);
+                    self.device.destroy_image(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(format!("vkCreateSemaphore(SYNC_FD wait) failed: {e}"));
+            }
+        };
+
+        Ok((handle, memory, raw_ahb, ready_sem, wait_sem))
+    }
+
+    /// Destroys an Android `AhbRing` slot (`AHardwareBuffer_release`, semaphores, image, memory).
+    #[cfg(target_os = "android")]
+    pub(crate) fn destroy_ahb_image(
+        &self,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        ahb: *mut std::ffi::c_void,
+        ready_sem: vk::Semaphore,
+        wait_sem: vk::Semaphore,
+    ) {
+        release_ahb(ahb);
+        // SAFETY: Device is idle and caller exclusively owns all handles.
+        unsafe {
+            self.device.destroy_semaphore(ready_sem, None);
+            self.device.destroy_semaphore(wait_sem, None);
+            self.device.destroy_image(image, None);
+            self.device.free_memory(memory, None);
+        }
+    }
+
+    /// Exports a `SYNC_FD` file descriptor from `sem` after a `vkQueueSubmit` signaling it.
+    ///
+    /// Returns `Ok(None)` when Vulkan reports `-1` (semaphore already signaled).
+    #[cfg(target_os = "android")]
+    pub fn export_sync_fd(
+        &self,
+        sem: vk::Semaphore,
+    ) -> Result<Option<std::os::fd::OwnedFd>, String> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let Some(ext_sem) = &self.ext_sem_fd else {
+            return Err("VK_KHR_external_semaphore_fd not enabled".into());
+        };
+        let info = vk::SemaphoreGetFdInfoKHR::default()
+            .semaphore(sem)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        // SAFETY: `sem` was created with `SYNC_FD` export support and has a pending/completed signal.
+        let raw_fd = unsafe { ext_sem.get_semaphore_fd(&info) }
+            .map_err(|e| format!("vkGetSemaphoreFdKHR(SYNC_FD) failed: {e}"))?;
+        if raw_fd < 0 {
+            Ok(None)
+        } else {
+            // SAFETY: Vulkan transfers ownership of the newly exported sync_file FD to us.
+            Ok(Some(unsafe { OwnedFd::from_raw_fd(raw_fd) }))
+        }
+    }
+
+    /// Imports an OpenGL ES release `SYNC_FD` temporarily into `sem` so the next
+    /// `vkQueueSubmit` waiting on `sem` stalls on the GPU until presentation finishes.
+    #[cfg(target_os = "android")]
+    pub fn import_sync_fd(
+        &self,
+        sem: vk::Semaphore,
+        fd: std::os::fd::OwnedFd,
+    ) -> Result<(), String> {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+
+        let Some(ext_sem) = &self.ext_sem_fd else {
+            return Err("VK_KHR_external_semaphore_fd not enabled".into());
+        };
+        let raw_fd = fd.as_raw_fd();
+        let info = vk::ImportSemaphoreFdInfoKHR::default()
+            .semaphore(sem)
+            .flags(vk::SemaphoreImportFlags::TEMPORARY)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+            .fd(raw_fd);
+        // SAFETY: `sem` is valid; on success Vulkan assumes ownership of `raw_fd`.
+        match unsafe { ext_sem.import_semaphore_fd(&info) } {
+            Ok(()) => {
+                let _ = fd.into_raw_fd();
+                Ok(())
+            }
+            Err(e) => {
+                drop(fd);
+                Err(format!("vkImportSemaphoreFdKHR(SYNC_FD) failed: {e}"))
+            }
+        }
+    }
+
+    /// Transitions a raw color `vk::Image` layout with a pipeline barrier on `self.cmd_buf`.
+    #[cfg(target_os = "android")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmd_transition_raw_color_image(
+        &self,
+        image: vk::Image,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        src_access: vk::AccessFlags,
+        dst_access: vk::AccessFlags,
+        src_stage: vk::PipelineStageFlags,
+        dst_stage: vk::PipelineStageFlags,
+    ) {
+        let barrier = vk::ImageMemoryBarrier::default()
+            .old_layout(old_layout)
+            .new_layout(new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access);
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and `image` is valid.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                src_stage,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+        }
+    }
+
+    /// Copies a tightly packed RGBA8 linear buffer into a raw color `vk::Image`
+    /// currently in `TRANSFER_DST_OPTIMAL` layout.
+    #[cfg(target_os = "android")]
+    pub fn cmd_copy_buffer_to_raw_color_image(
+        &self,
+        src: vk::Buffer,
+        dst: vk::Image,
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let region = [vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: width,
+            buffer_image_height: height,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: vk::Extent3D { width, height, depth: 1 },
+        }];
+        // SAFETY: `src` holds at least `width * height * 4` bytes and `dst` is in `TRANSFER_DST_OPTIMAL`.
+        unsafe {
+            self.device.cmd_copy_buffer_to_image(
+                self.cmd_buf,
+                src,
+                dst,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &region,
+            );
+        }
+    }
+
     /// Destroys a Vulkan semaphore after GPU work referencing it has completed.
     #[cfg(unix)]
     pub fn destroy_semaphore(&self, sem: vk::Semaphore) {
@@ -1589,9 +1957,12 @@ impl VkContext {
     }
 
     /// Builds every pipeline that a draw can ask for, so that none is built in play:
-    /// `FULL_DYNAMIC_VARIANTS` (9) specialized variants with all state dynamic, 541 with
+    /// `FULL_DYNAMIC_VARIANTS` specialized variants with all state dynamic, 541 with
     /// only the depth state dynamic, and 3,247 with neither. `self.pipeline_cache` keeps
     /// them for the next start.
+    ///
+    /// Android's drivers without `VK_EXT_extended_dynamic_state3` (such as Mali's) take minutes
+    /// for those, so there only the common ones are built ahead, and a rare one at its first draw.
     pub fn prewarm_gfx_pipelines(&self, gfx: &mut GraphicsPipelines) -> Result<(), String> {
         let mut keys: Vec<PipelineKey> = Vec::new();
         if self.dynamic_state == DynamicStateLevel::FullDynamic {
@@ -1600,9 +1971,10 @@ impl VkContext {
             }
         } else {
             let mut seen = std::collections::HashSet::new();
-            for blend_kind in 0..BLEND_KINDS {
-                for color_mask in 0..16 {
-                    for ztst in 0..4 {
+            let few = cfg!(target_os = "android");
+            for blend_kind in 0..if few { 6 } else { BLEND_KINDS } {
+                for color_mask in if few { 15..16 } else { 0..16 } {
+                    for ztst in if few { 1..3 } else { 0..4 } {
                         for depth_write in [false, true] {
                             let key = PipelineKey {
                                 blend_kind,
@@ -2808,6 +3180,32 @@ fn save_pipeline_cache_bytes(bytes: &[u8]) {
         let _ = std::fs::rename(&tmp, &path);
     } else {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Increments the NDK reference count on a non-null Android `AHardwareBuffer*`.
+#[cfg(target_os = "android")]
+pub(crate) fn acquire_ahb(ahb: *mut std::ffi::c_void) {
+    #[link(name = "android")]
+    unsafe extern "C" {
+        fn AHardwareBuffer_acquire(buffer: *mut std::ffi::c_void);
+    }
+    if !ahb.is_null() {
+        // SAFETY: `ahb` is a live `AHardwareBuffer*` owned by `AhbRing`.
+        unsafe { AHardwareBuffer_acquire(ahb) };
+    }
+}
+
+/// Decrements the NDK reference count on a non-null Android `AHardwareBuffer*`.
+#[cfg(target_os = "android")]
+pub(crate) fn release_ahb(ahb: *mut std::ffi::c_void) {
+    #[link(name = "android")]
+    unsafe extern "C" {
+        fn AHardwareBuffer_release(buffer: *mut std::ffi::c_void);
+    }
+    if !ahb.is_null() {
+        // SAFETY: `ahb` holds an acquired NDK reference being balanced exactly once.
+        unsafe { AHardwareBuffer_release(ahb) };
     }
 }
 

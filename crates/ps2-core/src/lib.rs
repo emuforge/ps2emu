@@ -1466,7 +1466,9 @@ fn apply_disc_source_metadata(cdvd: &mut ps2_cdvd::Cdvd, source: &DiscSource) {
                     let _ = forge_disc::udf::has_udf(&mut cached.disc);
                     ps2_cdvd::disc_type::PS2_DVD
                 }
-                forge_disc::DiscKind::Cd => ps2_cdvd::disc_type::PS2_CD,
+                forge_disc::DiscKind::Cd | forge_disc::DiscKind::GdRom => {
+                    ps2_cdvd::disc_type::PS2_CD
+                }
             };
             cdvd.set_disc_metadata(disc_type_code, sectors, layer_break, is_dvd);
         }
