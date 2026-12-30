@@ -15,7 +15,7 @@ use ps2_types::Cycle;
 use ps2_types::sched::Timed;
 use ps2_vu::float::{ONE, POS_ZERO};
 use ps2_vu::isa::{Bc, EfuOp, FieldMask, LowerOp, UpperCtrl, UpperOp, decode_lower, decode_upper};
-use ps2_vu::pipeline::update_status_from_mac;
+use ps2_vu::pipeline::{FmacWrite, update_status_from_mac};
 use ps2_vu::{Unit, Vu, eval_efu, for_each_fmac_read, for_each_fmac_write};
 
 use crate::VuJitStats;
@@ -284,6 +284,63 @@ struct ReleaseAtEnd {
     delay_uses: u32,
 }
 
+/// Union of VF register indices read in the first `FMAC_LATENCY - 1` cycles starting at `tpc`.
+/// Returns `u32::MAX` if a cycle-0 indirect branch (`JR`/`JALR`) can reach an unknown target.
+fn entry_reads_mask(code: &[u8], tpc: u16) -> u32 {
+    let mask = (code.len() - 1) as u16;
+    let mut reads = 0u32;
+    let mut add_pair = |pc: u16| -> LowerOp {
+        let off = usize::from(pc & mask);
+        let lw = u32::from_le_bytes([code[off], code[off + 1], code[off + 2], code[off + 3]]);
+        let uw = u32::from_le_bytes([code[off + 4], code[off + 5], code[off + 6], code[off + 7]]);
+        let (ctrl, upper) = decode_upper(uw);
+        let lower = if ctrl.i { LowerOp::Nop } else { decode_lower(lw) };
+        for_each_fmac_read(upper.unwrap_or(UpperOp::Nop), lower, |reg, m| {
+            if m != 0 {
+                reads |= 1u32 << (reg & 0x1F);
+            }
+        });
+        lower
+    };
+    let lower0 = add_pair(tpc);
+    for i in 1..3u16 {
+        let _ = add_pair(tpc.wrapping_add(i * 8));
+    }
+    if is_lower_branch(lower0) {
+        match static_branch_target(lower0, tpc, mask) {
+            Some(target) => {
+                let _ = add_pair(target);
+            }
+            None => return u32::MAX,
+        }
+    }
+    reads
+}
+
+/// Checks whether `vu` has any pending FMAC write hazards and whether any of them
+/// touch a VF register in `reads_mask`. Returns `(any_haz, conflicts)`.
+#[inline]
+fn entry_hazard_conflicts(vu: &Vu, reads_mask: u32) -> (bool, bool) {
+    let hs = &vu.fmac.hazards;
+    if (hs[0].cycles_left
+        | hs[1].cycles_left
+        | hs[2].cycles_left
+        | hs[3].cycles_left
+        | hs[4].cycles_left
+        | hs[5].cycles_left)
+        == 0
+    {
+        return (false, false);
+    }
+    let mut haz_mask = 0u32;
+    for h in hs {
+        if h.cycles_left != 0 {
+            haz_mask |= 1u32 << (h.reg & 0x1F);
+        }
+    }
+    (true, (haz_mask & reads_mask) != 0)
+}
+
 /// One content-hashed compiled VU microprogram sharing the parent `CodeMemory`.
 struct CachedProgram {
     /// When it was last chosen, for [`VuJit::select_or_create_program`].
@@ -292,6 +349,10 @@ struct CachedProgram {
     code_snapshot: Vec<u8>,
     dispatch: Vec<*const u8>,
     block_cycles: Vec<u8>,
+    /// Union of VF register indices read in the first `FMAC_LATENCY - 1` cycles of each slot
+    /// (`u32::MAX` when uncompiled or unknown indirect branch), so VU0 fast paths skip
+    /// `catch_up_inner` when pending FMAC hazards do not collide with entry reads.
+    entry_reads: Vec<u32>,
     /// Flat per-slot table (VU0 only) of single-block programs eligible for
     /// [`VuJit::run_to_end_with_release`] (`cycles == 0` means ineligible).
     release_at_end: Vec<ReleaseAtEnd>,
@@ -842,6 +903,7 @@ impl VuJit {
             }
             prog.dispatch[slot] = self.exit_uncompiled_trampoline;
             prog.block_cycles[slot] = 0;
+            prog.entry_reads[slot] = u32::MAX;
             if let Some(rel) = prog.release_at_end.get_mut(slot) {
                 *rel = ReleaseAtEnd::default();
             }
@@ -898,6 +960,7 @@ impl VuJit {
             code_snapshot: code.to_vec(),
             dispatch: vec![self.exit_uncompiled_trampoline; self.slots],
             block_cycles: vec![0u8; self.slots],
+            entry_reads: vec![u32::MAX; self.slots],
             release_at_end: if self.unit == Unit::Vu0 {
                 vec![ReleaseAtEnd::default(); self.slots]
             } else {
@@ -1043,13 +1106,7 @@ impl VuJit {
         {
             return None;
         }
-        let any_haz = (vu.fmac.hazards[0].cycles_left
-            | vu.fmac.hazards[1].cycles_left
-            | vu.fmac.hazards[2].cycles_left
-            | vu.fmac.hazards[3].cycles_left
-            | vu.fmac.hazards[4].cycles_left
-            | vu.fmac.hazards[5].cycles_left)
-            != 0;
+        let (any_haz, haz_conflicts) = entry_hazard_conflicts(vu, prog.entry_reads[slot]);
         let any_flags = (vu.fmac.flags[0].cycles_left
             | vu.fmac.flags[1].cycles_left
             | vu.fmac.flags[2].cycles_left
@@ -1060,13 +1117,13 @@ impl VuJit {
                 | vu.fmac.flags[1].update_clip
                 | vu.fmac.flags[2].update_clip
                 | vu.fmac.flags[3].update_clip);
-        if !any_haz && !any_clip {
+        if !haz_conflicts && !any_clip {
             let ptr = prog.dispatch[slot];
             if ptr != self.exit_uncompiled_trampoline && ptr != self.exit_interp_trampoline {
                 if any_flags {
                     self.load_pending_mac_flags(vu, start_at);
                 }
-                self.run_vu0_single_block_fast(vu, ptr, tpc, end, min_commit_at);
+                self.run_vu0_single_block_fast(vu, ptr, tpc, start_at, end, min_commit_at, any_haz);
                 debug_assert!(!vu.running && vu.at >= end);
                 return Some(release_at);
             }
@@ -1139,16 +1196,6 @@ impl VuJit {
         {
             return false;
         }
-        let any_haz = (vu.fmac.hazards[0].cycles_left
-            | vu.fmac.hazards[1].cycles_left
-            | vu.fmac.hazards[2].cycles_left
-            | vu.fmac.hazards[3].cycles_left
-            | vu.fmac.hazards[4].cycles_left
-            | vu.fmac.hazards[5].cycles_left)
-            != 0;
-        if any_haz {
-            return false;
-        }
         let any_flags = (vu.fmac.flags[0].cycles_left
             | vu.fmac.flags[1].cycles_left
             | vu.fmac.flags[2].cycles_left
@@ -1169,27 +1216,34 @@ impl VuJit {
         if ptr == self.exit_uncompiled_trampoline || ptr == self.exit_interp_trampoline {
             return false;
         }
-        if vu.at.saturating_add(u64::from(prog.block_cycles[slot])) > to {
+        let (any_haz, haz_conflicts) = entry_hazard_conflicts(vu, prog.entry_reads[slot]);
+        if haz_conflicts {
+            return false;
+        }
+        let start_at = vu.at;
+        if start_at.saturating_add(u64::from(prog.block_cycles[slot])) > to {
             return false;
         }
         if any_flags {
-            let start_at = vu.at;
             self.load_pending_mac_flags(vu, start_at);
         }
-        self.run_vu0_single_block_fast(vu, ptr, tpc, to, min_commit_at);
+        self.run_vu0_single_block_fast(vu, ptr, tpc, start_at, to, min_commit_at, any_haz);
         !vu.running && (!wait_fdiv || !vu.fdiv.busy)
     }
 
     /// Zero-marshalling fast entry for clean compiled VU0 microprograms
-    /// (`!fdiv.busy`, no pending hazards or clip flags, `!e_delay`, `!branch_pending`).
+    /// (`!fdiv.busy`, no colliding hazards or clip flags, `!e_delay`, `!branch_pending`).
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn run_vu0_single_block_fast(
         &mut self,
         vu: &mut Vu,
         ptr: *const u8,
         tpc: u16,
+        start_at: Cycle,
         end: Cycle,
         min_commit_at: Cycle,
+        any_haz: bool,
     ) {
         vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
         vu.vi[0] = 0;
@@ -1285,6 +1339,21 @@ impl VuJit {
         } else {
             end_at
         };
+        if any_haz {
+            let delta = commit_at.saturating_sub(start_at);
+            if delta >= 4 {
+                vu.fmac.hazards = [FmacWrite::default(); 6];
+            } else if delta > 0 {
+                let d = delta as u8;
+                for h in &mut vu.fmac.hazards {
+                    if h.cycles_left <= d {
+                        *h = FmacWrite::default();
+                    } else {
+                        h.cycles_left -= d;
+                    }
+                }
+            }
+        }
         if self.ctx.mac_p_at[0] != u64::MAX {
             let mut next_slot = 0usize;
             for k in (0..4).rev() {
@@ -2948,6 +3017,7 @@ impl VuJit {
 
         prog.dispatch[slot] = ptr;
         prog.block_cycles[slot] = effective_count as u8;
+        prog.entry_reads[slot] = entry_reads_mask(code, (slot as u16) << 3);
         if let Some(release) = release_at_end
             && let Some(dst) = prog.release_at_end.get_mut(slot)
         {

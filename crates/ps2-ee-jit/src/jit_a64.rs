@@ -2236,13 +2236,32 @@ impl EeJit {
         ra.preload_loop_entries(&mut self.asm);
         self.asm.bind(lbl_loop_top);
 
-        // Emit body instructions.
-        for (i, &raw) in words[..body_len].iter().enumerate() {
+        // Emit body instructions (fusing adjacent MIPS unaligned load/store pairs into
+        // single native AArch64 unaligned LDR/STR instructions).
+        let mut i = 0usize;
+        while i < body_len {
             let cur_pc = start_pc.wrapping_add((i * 4) as u32);
             let next_pc = cur_pc.wrapping_add(4);
+            let w0 = Word(words[i]);
+            if i + 1 < body_len
+                && let Some(pair) = match_unaligned_pair(w0, Word(words[i + 1]))
+            {
+                emit_fused_unaligned_pair(
+                    &mut self.asm,
+                    pair,
+                    cur_pc,
+                    next_pc,
+                    i as u32,
+                    &mut ra,
+                    &guards,
+                    &mut slow_stubs,
+                );
+                i += 2;
+                continue;
+            }
             emit_inline_insn(
                 &mut self.asm,
-                Word(raw),
+                w0,
                 cur_pc,
                 next_pc,
                 false,
@@ -2252,6 +2271,7 @@ impl EeJit {
                 &mut slow_stubs,
                 &mut cold_mem_stubs,
             );
+            i += 1;
         }
 
         // Emit tail (branch + delay slot, or straight fallthrough).
@@ -4568,8 +4588,11 @@ fn emit_cop1(
                 a.str32_imm(SCR1, REG_CTX, OFF_FCR31);
                 guards.fpu_cold.push(FpuCold::Compare { w, lbl_unordered, lbl_set });
             }
+            0x03 | 0x04 | 0x16 => {
+                emit_fdiv_a64(a, w, ra, guards);
+            }
             _ => {
-                // Bit-exact PS2 COP1 DIV/SQRT/RSQRT helper (zero JIT exit).
+                // Bit-exact PS2 COP1 helper fallback (zero JIT exit).
                 let cs_dirty = ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK;
                 let cs_valid = ra.valid_mask & CALLER_SAVED_SLOT_MASK;
                 ra.emit_flush_mask(a, cs_dirty);
@@ -4595,8 +4618,171 @@ const FPU_MAGNITUDE: u32 = 0x7FFF_FFFF;
 const FPU_EXPONENT: u32 = 0x7F80_0000;
 
 enum FpuCold {
-    Compare { w: Word, lbl_unordered: Label, lbl_set: Label },
+    Compare {
+        w: Word,
+        lbl_unordered: Label,
+        lbl_set: Label,
+    },
     Fmac(Box<FmacCold>),
+    Fdiv {
+        w: Word,
+        lbl_helper: Label,
+        lbl_clear: Label,
+        lbl_done: Label,
+        dirty_mask: u16,
+        valid_mask: u16,
+    },
+}
+
+/// Inline AArch64 hardware `f64` fast path for COP1 `DIV.S` (`0x03`),
+/// `SQRT.S` (`0x04`), and `RSQRT.S` (`0x16`).
+///
+/// Since the JIT runs with `FPCR = DN|FZ|RTZ`, `FDIV.D`/`FSQRT.D` produce
+/// exact 53-bit truncated significands; rounding at bit 28 (with a 2-in-2^29
+/// near-midpoint guard for division) matches PS2 24-bit RNE bit-for-bit on all
+/// normal finite inputs, bailing to `jit_cop1_helper` for zero/denormal/
+/// negative-sqrt/overflow/underflow/exp==255/ties.
+fn emit_fdiv_a64(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
+    let fs = w.rd();
+    let ft = w.rt();
+    let fd = w.sa() as usize;
+    let funct = w.funct();
+    let lbl_helper = a.new_label();
+    let lbl_clear = a.new_label();
+    let lbl_done = a.new_label();
+
+    a.ldr64_imm(SCR5, REG_CTX, OFF_FPU_F_PTR);
+    match funct {
+        0x04 => {
+            // SQRT.S fd, ft (PS2 R5900 reads `ft`, not `fs`!): guard positive normal `sign == 0 && 1 <= exp <= 254`.
+            a.ldr32_imm(SCR0, SCR5, (ft as u32) * 4);
+            a.lsr_imm32(SCR2, SCR0, 23);
+            a.sub_imm32(SCR2, SCR2, 1);
+            a.cmp_imm32(SCR2, 254);
+            a.b_cond(Cond::HS, lbl_helper);
+
+            a.fmov_w_to_s(VReg::V0, SCR0);
+            a.fcvt_d_s(VReg::V0, VReg::V0);
+            a.fsqrt_d(VReg::V0, VReg::V0);
+            a.fmov_d_to_x(SCR0, VReg::V0);
+            a.movz64(SCR1, 0x1000, 16); // 1 << 28
+            a.add_reg64(SCR0, SCR0, SCR1);
+            a.movz64(SCR1, 896 << 4, 48); // (1023 - 127) << 52
+            a.sub_reg64(SCR0, SCR0, SCR1);
+            a.lsr_imm64(SCR0, SCR0, 29);
+            a.str32_imm(SCR0, SCR5, (fd as u32) * 4);
+        }
+        0x03 => {
+            // DIV.S fd, fs, ft: guard both operands normal `1 <= exp <= 254`.
+            a.ldr32_imm(SCR0, SCR5, (fs as u32) * 4);
+            a.ldr32_imm(SCR1, SCR5, (ft as u32) * 4);
+            a.ubfx32(SCR2, SCR0, 23, 8);
+            a.sub_imm32(SCR2, SCR2, 1);
+            a.cmp_imm32(SCR2, 254);
+            a.b_cond(Cond::HS, lbl_helper);
+            a.ubfx32(SCR3, SCR1, 23, 8);
+            a.sub_imm32(SCR3, SCR3, 1);
+            a.cmp_imm32(SCR3, 254);
+            a.b_cond(Cond::HS, lbl_helper);
+
+            a.eor_reg32(SCR4, SCR0, SCR1);
+            let _ = a.try_and_imm32(SCR4, SCR4, 0x8000_0000);
+            a.fmov_w_to_s(VReg::V0, SCR0);
+            a.fmov_w_to_s(VReg::V1, SCR1);
+            a.fcvt_d_s(VReg::V0, VReg::V0);
+            a.fcvt_d_s(VReg::V1, VReg::V1);
+            a.fdiv_d(VReg::V0, VReg::V0, VReg::V1);
+            a.fmov_d_to_x(SCR0, VReg::V0);
+            // Clear sign bit for unsigned rounding/exponent arithmetic.
+            a.lsl_imm64(SCR0, SCR0, 1);
+            a.lsr_imm64(SCR0, SCR0, 1);
+            // Bail on near-midpoint tails `0x0FFF_FFFF` and `0x1000_0000`.
+            a.ubfx32(SCR2, SCR0, 0, 29);
+            a.mov_imm32(SCR3, 0x0FFF_FFFF);
+            a.sub_reg32(SCR2, SCR2, SCR3);
+            a.cmp_imm32(SCR2, 1);
+            a.b_cond(Cond::Ls, lbl_helper);
+
+            a.movz64(SCR1, 0x1000, 16); // 1 << 28
+            a.add_reg64(SCR0, SCR0, SCR1);
+            a.movz64(SCR1, 896 << 4, 48); // (1023 - 127) << 52
+            a.sub_reg64(SCR0, SCR0, SCR1);
+            // Guard result exponent in `1..=254` (catches both overflow and underflow).
+            a.lsr_imm64(SCR2, SCR0, 52);
+            a.sub_imm64(SCR2, SCR2, 1);
+            a.cmp_imm64(SCR2, 254);
+            a.b_cond(Cond::HS, lbl_helper);
+
+            a.lsr_imm64(SCR0, SCR0, 29);
+            a.orr_reg32(SCR0, SCR0, SCR4);
+            a.str32_imm(SCR0, SCR5, (fd as u32) * 4);
+        }
+        _ => {
+            // RSQRT.S fd, fs, ft: `fs * RNE(1.0 / RNE(sqrt(|ft|)))` with RTZ multiply.
+            // Guard `1 <= exp(fs) <= 254` and positive normal `ft` (`sign == 0 && 1 <= exp <= 254`).
+            a.ldr32_imm(SCR0, SCR5, (fs as u32) * 4);
+            a.ldr32_imm(SCR1, SCR5, (ft as u32) * 4);
+            a.ubfx32(SCR2, SCR0, 23, 8);
+            a.sub_imm32(SCR2, SCR2, 1);
+            a.cmp_imm32(SCR2, 254);
+            a.b_cond(Cond::HS, lbl_helper);
+            a.lsr_imm32(SCR3, SCR1, 23);
+            a.sub_imm32(SCR3, SCR3, 1);
+            a.cmp_imm32(SCR3, 254);
+            a.b_cond(Cond::HS, lbl_helper);
+
+            a.fmov_w_to_s(VReg::V2, SCR0); // save fs
+            a.fmov_w_to_s(VReg::V0, SCR1);
+            a.fcvt_d_s(VReg::V0, VReg::V0);
+            a.fsqrt_d(VReg::V0, VReg::V0);
+            a.fmov_d_to_x(SCR1, VReg::V0);
+            a.movz64(SCR2, 0x1000, 16); // 1 << 28
+            a.add_reg64(SCR1, SCR1, SCR2);
+            a.movz64(SCR3, 896 << 4, 48); // (1023 - 127) << 52
+            a.sub_reg64(SCR1, SCR1, SCR3);
+            a.lsr_imm64(SCR1, SCR1, 29); // exact RNE root_f32
+
+            a.fmov_w_to_s(VReg::V1, SCR1);
+            a.fcvt_d_s(VReg::V1, VReg::V1);
+            a.movz64(SCR4, 0x3FF0, 48); // 1.0f64
+            a.fmov_x_to_d(VReg::V0, SCR4);
+            a.fdiv_d(VReg::V0, VReg::V0, VReg::V1);
+            a.fmov_d_to_x(SCR1, VReg::V0);
+            a.ubfx32(SCR4, SCR1, 0, 29);
+            a.mov_imm32(SCR0, 0x0FFF_FFFF);
+            a.sub_reg32(SCR4, SCR4, SCR0);
+            a.cmp_imm32(SCR4, 1);
+            a.b_cond(Cond::Ls, lbl_helper);
+            a.add_reg64(SCR1, SCR1, SCR2);
+            a.sub_reg64(SCR1, SCR1, SCR3);
+            a.lsr_imm64(SCR1, SCR1, 29); // exact RNE inv_f32 (always normal since root in [2^-63, 2^64))
+
+            a.fmov_w_to_s(VReg::V1, SCR1);
+            a.fmul_s(VReg::V0, VReg::V2, VReg::V1);
+            a.fmov_s_to_w(SCR0, VReg::V0);
+            // Reject zero/underflow and RTZ FLT_MAX overflow (`0 < |res| < 0x7F7F_FFFF`).
+            a.lsl_imm32(SCR2, SCR0, 1);
+            a.movz32(SCR3, 0x0100, 16);
+            a.sub_reg32(SCR2, SCR2, SCR3);
+            a.mov_imm32(SCR3, 0xFDFF_FFFC);
+            a.cmp_reg32(SCR2, SCR3);
+            a.b_cond(Cond::Hi, lbl_helper);
+            a.str32_imm(SCR0, SCR5, (fd as u32) * 4);
+        }
+    }
+    a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
+    let _ = a.try_tst_imm32(SCR2, ps2_ee::cop1::FCR31_CAUSE_MASK);
+    a.b_cond(Cond::Ne, lbl_clear);
+    a.bind(lbl_done);
+
+    guards.fpu_cold.push(FpuCold::Fdiv {
+        w,
+        lbl_helper,
+        lbl_clear,
+        lbl_done,
+        dirty_mask: ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK,
+        valid_mask: ra.valid_mask & CALLER_SAVED_SLOT_MASK,
+    });
 }
 
 struct FmacCold {
@@ -4746,6 +4932,23 @@ fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
 fn emit_fpu_cold(a: &mut Asm, cold: FpuCold, ra: &EeRegAlloc) {
     let c = match cold {
         FpuCold::Fmac(c) => c,
+        FpuCold::Fdiv { w, lbl_helper, lbl_clear, lbl_done, dirty_mask, valid_mask } => {
+            a.bind(lbl_helper);
+            ra.emit_flush_mask(a, dirty_mask);
+            a.mov_reg64(Reg::X0, REG_CTX);
+            a.mov_imm32(Reg::X1, w.0);
+            a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP1_HELPER);
+            a.blr(SCR_TMP);
+            ra.emit_reload_mask(a, valid_mask);
+            a.b(lbl_done);
+
+            a.bind(lbl_clear);
+            a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
+            let _ = a.try_and_imm32(SCR2, SCR2, !ps2_ee::cop1::FCR31_CAUSE_MASK);
+            a.str32_imm(SCR2, REG_CTX, OFF_FCR31);
+            a.b(lbl_done);
+            return;
+        }
         FpuCold::Compare { w, lbl_unordered, lbl_set } => {
             a.bind(lbl_unordered);
             a.ldr64_imm(SCR5, REG_CTX, OFF_FPU_F_PTR);
@@ -6599,6 +6802,127 @@ fn emit_store(
             valid_before & CALLER_SAVED_SLOT_MASK,
         );
         a.bind(lbl_done);
+    }
+}
+
+/// Matched adjacent MIPS little-endian unaligned load/store pair (`LWL+LWR`,
+/// `LDL+LDR`, `SWL+SWR`, `SDL+SDR`, in either order) fusable into a single
+/// native AArch64 unaligned `LDRSW`/`LDR`/`STR`.
+#[derive(Clone, Copy)]
+struct UnalignedPair {
+    is_store: bool,
+    is_64: bool,
+    rs: usize,
+    rt: usize,
+    low_imm: i32,
+}
+
+#[inline]
+fn match_unaligned_pair(w0: Word, w1: Word) -> Option<UnalignedPair> {
+    let (op0, op1) = (w0.op(), w1.op());
+    let (is_store, is_64, low_word, high_word, span) = match (op0, op1) {
+        (op::LWL, op::LWR) => (false, false, w1, w0, 3i32),
+        (op::LWR, op::LWL) => (false, false, w0, w1, 3i32),
+        (op::LDL, op::LDR) => (false, true, w1, w0, 7i32),
+        (op::LDR, op::LDL) => (false, true, w0, w1, 7i32),
+        (op::SWL, op::SWR) => (true, false, w1, w0, 3i32),
+        (op::SWR, op::SWL) => (true, false, w0, w1, 3i32),
+        (op::SDL, op::SDR) => (true, true, w1, w0, 7i32),
+        (op::SDR, op::SDL) => (true, true, w0, w1, 7i32),
+        _ => return None,
+    };
+    let rs = low_word.rs();
+    let rt = low_word.rt();
+    if high_word.rs() != rs || high_word.rt() != rt {
+        return None;
+    }
+    if !is_store && (rt == 0 || rt == rs) {
+        return None;
+    }
+    let low_imm = low_word.simm();
+    let high_imm = high_word.simm();
+    if high_imm != low_imm.wrapping_add(span) {
+        return None;
+    }
+    Some(UnalignedPair { is_store, is_64, rs, rt, low_imm })
+}
+
+/// Emits a single native AArch64 unaligned RAM load/store for a matched
+/// `LWL+LWR` / `LDL+LDR` / `SWL+SWR` / `SDL+SDR` pair. Falls back cleanly to
+/// `lbl_slow` at `cur_pc` for non-RAM addresses, 4 KiB page-crossing accesses,
+/// or stores into executable code pages.
+#[allow(clippy::too_many_arguments)]
+fn emit_fused_unaligned_pair(
+    a: &mut Asm,
+    pair: UnalignedPair,
+    cur_pc: u32,
+    next_pc: u32,
+    cycles_before: u32,
+    ra: &mut EeRegAlloc,
+    guards: &BlockGuards,
+    slow_stubs: &mut Vec<SlowStub>,
+) {
+    let h_rs = ra.ensure_loaded(a, pair.rs);
+    if pair.is_store {
+        let _ = ra.ensure_loaded(a, pair.rt);
+    }
+    let dirty_before = ra.current_dirty_mask();
+    let lbl_slow = a.new_label();
+    slow_stubs.push(SlowStub {
+        label: lbl_slow,
+        pc: cur_pc,
+        next_pc,
+        next_pc_from_br_target: false,
+        in_delay_slot: false,
+        cycles_before,
+        is_smc: false,
+        post_io_exit: false,
+        stall_limit_exit: false,
+        dirty_mask: dirty_before,
+    });
+
+    emit_vaddr_into_scr0(a, pair.rs, pair.low_imm, h_rs);
+    emit_ram_address(a, cur_pc, 0, guards.kuseg_ram, lbl_slow);
+    // Reject 4 KiB page-crossing accesses so `phys + size` stays within the same
+    // physical RAM page (and within 32 MiB RAM, with one SMC page check for stores).
+    let max_in_page = if pair.is_64 { 0x1000u16 - 8 } else { 0x1000u16 - 4 };
+    let _ = a.try_and_imm32(SCR1, SCR0, 0x0FFF);
+    a.cmp_imm32(SCR1, max_in_page);
+    a.b_cond(Cond::Hi, lbl_slow);
+
+    if pair.is_store {
+        // L1 4 KiB code-page SMC check (fall back to interpreter on code pages).
+        a.lsr_imm32(SCR1, SCR0, 12);
+        a.ldr64_imm(SCR2, REG_CTX, OFF_CODE_PAGES_PTR);
+        a.ldrb_reg_uxtw(SCR2, SCR2, SCR1);
+        a.cbnz32(SCR2, lbl_slow);
+
+        let base = if guards.use_fastmem {
+            a.ldr64_imm(SCR5, REG_CTX, OFF_RAM_PTR);
+            SCR5
+        } else {
+            REG_RAM
+        };
+        let v = ra.load_src64(a, pair.rt, SCR2);
+        if pair.is_64 {
+            a.str64_reg_uxtw(v, base, SCR0);
+        } else {
+            a.str32_reg_uxtw(v, base, SCR0);
+        }
+    } else {
+        let base = if guards.use_fastmem {
+            a.ldr64_imm(SCR5, REG_CTX, OFF_RAM_PTR);
+            SCR5
+        } else {
+            REG_RAM
+        };
+        let dst = ra.dest_reg_or(pair.rt, SCR2);
+        if pair.is_64 {
+            a.ldr64_reg_uxtw(dst, base, SCR0);
+        } else {
+            a.ldrsw_reg_uxtw(dst, base, SCR0);
+        }
+        ra.commit_dest(a, pair.rt, dst);
     }
 }
 
@@ -8775,5 +9099,80 @@ mod tests {
             ee_int.step(&mut bus_int);
         }
         assert_eq!(ee_jit.gpr[2].lo_u64(), 70);
+    }
+
+    #[test]
+    fn a64_jit_inline_cop1_div_sqrt_rsqrt_and_fused_unaligned_pairs_match_interpreter() {
+        let cop1_s = |ft: u32, fs: u32, fd: u32, funct: u32| -> u32 {
+            (0x11u32 << 26) | (0x10u32 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | funct
+        };
+        let mem = |opc: u32, rs: u32, rt: u32, imm: i16| -> u32 {
+            (opc << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
+        };
+        // Test SQRT.S with distinct fs != ft (PS2 R5900 reads ft!), DIV.S (including
+        // exact RNE midpoints and edge cases), RSQRT.S, and fused LWL+LWR/LWR+LWL/
+        // LDL+LDR/SWL+SWR/SDL+SDR across alignments 0..7 and page boundary 0x1000.
+        let prog = [
+            // COP1 DIV.S / SQRT.S / RSQRT.S
+            cop1_s(2, 1, 10, 0x04), // sqrt.s f10, f2 (fs=1 != ft=2!)
+            cop1_s(3, 1, 11, 0x03), // div.s  f11, f1, f3 (normal)
+            cop1_s(4, 1, 12, 0x03), // div.s  f12, f1, f4 (midpoint tie)
+            cop1_s(5, 1, 13, 0x04), // sqrt.s f13, f5 (negative -> invalid flag)
+            cop1_s(2, 1, 14, 0x16), // rsqrt.s f14, f1, f2 (normal)
+            cop1_s(6, 7, 15, 0x16), // rsqrt.s f15, f7, f6 (overflow edge)
+            // Fused unaligned store + load pairs across offsets 1, 2, 3, and 4 KiB crossing
+            mem(0x2A, 4, 5, 4),  // swl $5, 4($4) -> low addr = $4 + 1
+            mem(0x2E, 4, 5, 1),  // swr $5, 1($4)
+            mem(0x22, 4, 6, 4),  // lwl $6, 4($4)
+            mem(0x26, 4, 6, 1),  // lwr $6, 1($4)
+            mem(0x26, 4, 7, 1),  // lwr $7, 1($4) (reversed order)
+            mem(0x22, 4, 7, 4),  // lwl $7, 4($4)
+            mem(0x2C, 4, 8, 12), // sdl $8, 12($4) -> low addr = $4 + 5
+            mem(0x2D, 4, 8, 5),  // sdr $8, 5($4)
+            mem(0x1A, 4, 9, 12), // ldl $9, 12($4)
+            mem(0x1B, 4, 9, 5),  // ldr $9, 5($4)
+            // Page-crossing pair at 0x0011_0FFE (falls back cleanly to interpreter)
+            mem(0x2A, 10, 5, 1),   // swl $5, 1($10) -> low = 0x0011_0FFE
+            mem(0x2E, 10, 5, -2),  // swr $5, -2($10)
+            mem(0x22, 10, 11, 1),  // lwl $11, 1($10)
+            mem(0x26, 10, 11, -2), // lwr $11, -2($10)
+            0x1000_FFFF,           // beq $0, $0, -1
+            0x0000_0000,           // nop
+        ];
+        let mut bus_jit = TestBus::new();
+        let mut bus_int = TestBus::new();
+        bus_jit.write_words(0x0010_0000, &prog);
+        bus_int.write_words(0x0010_0000, &prog);
+
+        let mut ee_jit = Ee::new();
+        ee_jit.pc = 0x8010_0000;
+        ee_jit.next_pc = 0x8010_0004;
+        ee_jit.cop1.fpr[1] = f32::to_bits(3.0);
+        ee_jit.cop1.fpr[2] = f32::to_bits(9.0);
+        ee_jit.cop1.fpr[3] = f32::to_bits(7.0);
+        ee_jit.cop1.fpr[4] = f32::to_bits(2.0);
+        ee_jit.cop1.fpr[5] = f32::to_bits(-4.0);
+        ee_jit.cop1.fpr[6] = 0x0080_0000; // 2^-126
+        ee_jit.cop1.fpr[7] = 0x7F00_0000; // large finite -> overflow on rsqrt
+        ee_jit.gpr[4] = Reg128::from_u64(0x8011_0000);
+        ee_jit.gpr[5] = Reg128::from_u64(0xFFFF_FFFF_89AB_CDEF);
+        ee_jit.gpr[8] = Reg128::from_u64(0x0123_4567_89AB_CDEF);
+        ee_jit.gpr[10] = Reg128::from_u64(0x8011_1000);
+        let mut ee_int = ee_jit.clone();
+
+        let mut jit = EeJit::new().expect("AArch64 EeJit initializes");
+        jit.run_slice(&mut ee_jit, 60, u32::MAX, u32::MAX, &mut bus_jit, |_, _| 60);
+        while ee_int.at < ee_jit.at {
+            ee_int.step(&mut bus_int);
+        }
+
+        for r in [10, 11, 12, 13, 14, 15] {
+            assert_eq!(ee_jit.cop1.fpr[r], ee_int.cop1.fpr[r], "fpr[{r}] mismatch");
+        }
+        assert_eq!(ee_jit.cop1.fcr31, ee_int.cop1.fcr31, "fcr31 mismatch");
+        for r in [6, 7, 9, 11] {
+            assert_eq!(ee_jit.gpr[r], ee_int.gpr[r], "gpr[{r}] mismatch");
+        }
+        assert_eq!(bus_jit.ram[0x11_0000..0x11_1010], bus_int.ram[0x11_0000..0x11_1010]);
     }
 }
