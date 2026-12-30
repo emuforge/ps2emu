@@ -974,6 +974,17 @@ struct Cop2ColdStub {
 }
 
 /// Block-local invariant flags so repeated guards inside a block are emitted once.
+/// Fastmem base-register group whose alignment and user-space range are verified
+/// once at the first access in the group instead of per load/store.
+#[derive(Clone, Copy)]
+struct FastmemGroup {
+    base: usize,
+    align: u32,
+    min_simm: i32,
+    max_simm: i32,
+    all: u64,
+}
+
 #[derive(Default)]
 struct BlockGuards {
     /// Whether user addresses below [`RAM_LEN`] are RAM. A change drops all blocks.
@@ -984,6 +995,8 @@ struct BlockGuards {
     use_fastmem: bool,
     /// Base-register access groups hoisted to one test per group.
     groups: Vec<Group>,
+    /// Fastmem alignment/range groups hoisted to one check per group.
+    fastmem_groups: Vec<FastmemGroup>,
     /// Cold stubs for refused group guards.
     refused: Vec<RefusedStub>,
     /// Cold stubs for scratchpad group accesses during SPR DMA.
@@ -998,6 +1011,10 @@ struct BlockGuards {
     fast_math: bool,
     /// Bitmask of instruction indices in the block whose COP2 FMAC MAC/Status flags are dead.
     cop2_skip_flags: u64,
+    /// Bitmask of instruction indices in the block whose COP1 `FCR31_CAUSE_MASK` clear is dead.
+    cop1_skip_fcr31_clear: u64,
+    /// Bitmask of `ctx.vu0_busy` flags already verified to be zero at this point in the block.
+    vu0_idle_mask: u8,
     cu1_checked: bool,
     cu2_checked: bool,
     cop0_checked: bool,
@@ -1007,6 +1024,11 @@ impl BlockGuards {
     /// The [`Group`] covering instruction `at`, if any.
     fn group(&self, at: u32) -> Option<Group> {
         self.groups.iter().find(|g| g.all & (1u64 << at) != 0).copied()
+    }
+
+    /// The [`FastmemGroup`] covering instruction `at`, if any.
+    fn fastmem_group(&self, at: u32) -> Option<FastmemGroup> {
+        self.fastmem_groups.iter().find(|g| g.all & (1u64 << at) != 0).copied()
     }
 }
 
@@ -2210,19 +2232,24 @@ impl EeJit {
         let mut ra = EeRegAlloc::analyze(&words[..count], ends_with_branch, is_self_loop_candidate);
         let cop2_skip_flags =
             if self.fast_math { compute_cop2_skip_flags(&words[..body_len]) } else { 0 };
+        let cop1_skip_fcr31_clear = compute_cop1_skip_fcr31_clear(&words[..body_len]);
         let mut guards = BlockGuards {
             kuseg_ram: (self.cached_fast_flags & FAST_KUSEG_RAM) != 0,
             is_kernel: start_pc >= 0x8000_0000,
             use_fastmem: self.use_fastmem,
             fast_math: self.fast_math,
             cop2_skip_flags,
+            cop1_skip_fcr31_clear,
             ..BlockGuards::default()
         };
+        let refused = self.refused.get(&start_pc).map_or(&[][..], Vec::as_slice);
         if !guards.use_fastmem {
-            let refused = self.refused.get(&start_pc).map_or(&[][..], Vec::as_slice);
             let registers = ee.gpr.map(|r| r.lo as u32);
             guards.groups = bases::groups(&words[..count], registers, start_pc, refused);
             guards.groups.retain(|g| g.region != bases::RAM || guards.kuseg_ram);
+        } else {
+            guards.fastmem_groups =
+                compute_fastmem_groups(&words[..count], ends_with_branch, guards.is_kernel, refused);
         }
         let mut slow_stubs: Vec<SlowStub> = Vec::new();
         let mut cold_mem_stubs: Vec<ColdMemStub> = Vec::new();
@@ -3642,10 +3669,14 @@ fn emit_inline_insn(
                     let valid_after = ra.valid_mask;
                     let lbl_helper = a.new_label();
                     let lbl_cop2_done = a.new_label();
-                    a.ldrb_imm(SCR0, REG_CTX, OFF_VU0_BUSY);
-                    emit_tst_mask32(a, SCR0, u32::from(unless), SCR1);
-                    a.b_cond(Cond::Ne, lbl_helper);
+                    let check_bits = unless & !guards.vu0_idle_mask;
+                    if check_bits != 0 {
+                        a.ldrb_imm(SCR0, REG_CTX, OFF_VU0_BUSY);
+                        emit_tst_mask32(a, SCR0, u32::from(check_bits), SCR1);
+                        a.b_cond(Cond::Ne, lbl_helper);
+                    }
                     emit_vu0_call(a, w.0, cycles_before, lbl_helper);
+                    guards.vu0_idle_mask = 0;
                     a.bind(lbl_cop2_done);
                     guards.cop2_cold.push(Cop2ColdStub {
                         label: lbl_helper,
@@ -3666,12 +3697,15 @@ fn emit_inline_insn(
                     let dirty_before = ra.current_dirty_mask();
                     let lbl_helper = a.new_label();
                     let lbl_cop2_done = a.new_label();
-                    a.ldrb_imm(SCR0, REG_CTX, OFF_VU0_BUSY);
-                    if unless == VU0_RUNS {
-                        a.tbnz(SCR0, 0, lbl_helper);
-                    } else {
-                        emit_tst_mask32(a, SCR0, u32::from(unless), SCR1);
-                        a.b_cond(Cond::Ne, lbl_helper);
+                    let check_bits = unless & !guards.vu0_idle_mask;
+                    if check_bits != 0 {
+                        a.ldrb_imm(SCR0, REG_CTX, OFF_VU0_BUSY);
+                        if check_bits == VU0_RUNS {
+                            a.tbnz(SCR0, 0, lbl_helper);
+                        } else {
+                            emit_tst_mask32(a, SCR0, u32::from(check_bits), SCR1);
+                            a.b_cond(Cond::Ne, lbl_helper);
+                        }
                     }
                     let skip_flags = !in_delay_slot
                         && guards.fast_math
@@ -3679,6 +3713,11 @@ fn emit_inline_insn(
                     emit_cop2_neon(a, w.0, lbl_helper, skip_flags, ra);
                     let valid_after = ra.valid_mask;
                     a.bind(lbl_cop2_done);
+                    if fmt >= 0x10 || ((w.0 & 1) != 0 && matches!(fmt, 0x01 | 0x02)) {
+                        guards.vu0_idle_mask |= unless;
+                    } else if fmt == 0x06 {
+                        guards.vu0_idle_mask = 0;
+                    }
                     guards.cop2_cold.push(Cop2ColdStub {
                         label: lbl_helper,
                         lbl_done: lbl_cop2_done,
@@ -3691,6 +3730,7 @@ fn emit_inline_insn(
                     });
                 }
             } else {
+                guards.vu0_idle_mask = 0;
                 ra.flush_and_invalidate_all(a);
                 a.mov_reg64(Reg::X0, REG_CTX);
                 a.mov_imm32(Reg::X1, w.0);
@@ -4596,7 +4636,9 @@ fn emit_cop1(
             0x00..=0x02 | 0x18..=0x1A | 0x1C..=0x1F => {
                 // Exact inline AArch64 scalar FP for ADD.S/SUB.S/MUL.S/ADDA.S/SUBA.S/MULA.S/
                 // MADD.S/MSUB.S/MADDA.S/MSUBA.S (hardware VU_FPCR is already FZ | RTZ).
-                emit_fmac(a, w, ra, guards);
+                let skip_fcr31 =
+                    !in_delay_slot && ((guards.cop1_skip_fcr31_clear >> cycles_before) & 1 != 0);
+                emit_fmac(a, w, ra, guards, skip_fcr31);
             }
             0x24 => {
                 // CVT.W.S fd, fs: exact RTZ f32 -> i32 with PS2 saturation for |x| >= 2^31
@@ -4676,7 +4718,9 @@ fn emit_cop1(
                 guards.fpu_cold.push(FpuCold::Compare { w, lbl_unordered, lbl_set });
             }
             0x03 | 0x04 | 0x16 => {
-                emit_fdiv_a64(a, w, ra, guards);
+                let skip_fcr31 =
+                    !in_delay_slot && ((guards.cop1_skip_fcr31_clear >> cycles_before) & 1 != 0);
+                emit_fdiv_a64(a, w, ra, guards, skip_fcr31);
             }
             _ => {
                 // Bit-exact PS2 COP1 helper fallback (zero JIT exit).
@@ -4714,7 +4758,7 @@ enum FpuCold {
     Fdiv {
         w: Word,
         lbl_helper: Label,
-        lbl_clear: Label,
+        lbl_clear: Option<Label>,
         lbl_done: Label,
         dirty_mask: u16,
         valid_mask: u16,
@@ -4729,13 +4773,19 @@ enum FpuCold {
 /// near-midpoint guard for division) matches PS2 24-bit RNE bit-for-bit on all
 /// normal finite inputs, bailing to `jit_cop1_helper` for zero/denormal/
 /// negative-sqrt/overflow/underflow/exp==255/ties.
-fn emit_fdiv_a64(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
+fn emit_fdiv_a64(
+    a: &mut Asm,
+    w: Word,
+    ra: &EeRegAlloc,
+    guards: &mut BlockGuards,
+    skip_fcr31: bool,
+) {
     let fs = w.rd();
     let ft = w.rt();
     let fd = w.sa() as usize;
     let funct = w.funct();
     let lbl_helper = a.new_label();
-    let lbl_clear = a.new_label();
+    let lbl_clear = (!skip_fcr31).then(|| a.new_label());
     let lbl_done = a.new_label();
 
     a.ldr64_imm(SCR5, REG_CTX, OFF_FPU_F_PTR);
@@ -4857,9 +4907,11 @@ fn emit_fdiv_a64(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards
             a.str32_imm(SCR0, SCR5, (fd as u32) * 4);
         }
     }
-    a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
-    let _ = a.try_tst_imm32(SCR2, ps2_ee::cop1::FCR31_CAUSE_MASK);
-    a.b_cond(Cond::Ne, lbl_clear);
+    if let Some(lbl_c) = lbl_clear {
+        a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
+        let _ = a.try_tst_imm32(SCR2, ps2_ee::cop1::FCR31_CAUSE_MASK);
+        a.b_cond(Cond::Ne, lbl_c);
+    }
     a.bind(lbl_done);
 
     guards.fpu_cold.push(FpuCold::Fdiv {
@@ -4876,7 +4928,7 @@ struct FmacCold {
     w: Word,
     lbl_helper: Label,
     carry: Option<(Label, Label)>,
-    lbl_clear: Label,
+    lbl_clear: Option<Label>,
     lbl_done: Label,
     product: Option<FpuSpecial>,
     sum: Option<(FpuSpecial, FpuSumCold)>,
@@ -4948,7 +5000,13 @@ fn emit_aligned_sum_a64(a: &mut Asm) {
     a.fadd_s(VReg::V0, VReg::V0, VReg::V2);
 }
 
-fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
+fn emit_fmac(
+    a: &mut Asm,
+    w: Word,
+    ra: &EeRegAlloc,
+    guards: &mut BlockGuards,
+    skip_fcr31: bool,
+) {
     let fs = w.rd();
     let ft = w.rt();
     let fd = w.sa() as usize;
@@ -4958,7 +5016,7 @@ fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
     let multiplies = matches!(f, 0x02 | 0x1A | 0x1C..=0x1F);
     let adds = !matches!(f, 0x02 | 0x1A);
     let lbl_helper = a.new_label();
-    let lbl_clear = a.new_label();
+    let lbl_clear = (!skip_fcr31).then(|| a.new_label());
     let lbl_done = a.new_label();
 
     if guards.fast_math {
@@ -4992,9 +5050,11 @@ fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
         } else {
             a.str_s_imm(VReg::V0, SCR5, (fd as u32) * 4);
         }
-        a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
-        let _ = a.try_tst_imm32(SCR2, ps2_ee::cop1::FCR31_CAUSE_MASK);
-        a.b_cond(Cond::Ne, lbl_clear);
+        if let Some(lbl_c) = lbl_clear {
+            a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
+            let _ = a.try_tst_imm32(SCR2, ps2_ee::cop1::FCR31_CAUSE_MASK);
+            a.b_cond(Cond::Ne, lbl_c);
+        }
         a.bind(lbl_done);
         guards.fpu_cold.push(FpuCold::Fmac(Box::new(FmacCold {
             w,
@@ -5047,9 +5107,11 @@ fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
     } else {
         a.str_s_imm(result, SCR5, (fd as u32) * 4);
     }
-    a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
-    let _ = a.try_tst_imm32(SCR2, ps2_ee::cop1::FCR31_CAUSE_MASK);
-    a.b_cond(Cond::Ne, lbl_clear);
+    if let Some(lbl_c) = lbl_clear {
+        a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
+        let _ = a.try_tst_imm32(SCR2, ps2_ee::cop1::FCR31_CAUSE_MASK);
+        a.b_cond(Cond::Ne, lbl_c);
+    }
     a.bind(lbl_done);
 
     guards.fpu_cold.push(FpuCold::Fmac(Box::new(FmacCold {
@@ -5078,11 +5140,13 @@ fn emit_fpu_cold(a: &mut Asm, cold: FpuCold, ra: &EeRegAlloc) {
             ra.emit_reload_mask(a, valid_mask);
             a.b(lbl_done);
 
-            a.bind(lbl_clear);
-            a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
-            let _ = a.try_and_imm32(SCR2, SCR2, !ps2_ee::cop1::FCR31_CAUSE_MASK);
-            a.str32_imm(SCR2, REG_CTX, OFF_FCR31);
-            a.b(lbl_done);
+            if let Some(lbl_c) = lbl_clear {
+                a.bind(lbl_c);
+                a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
+                let _ = a.try_and_imm32(SCR2, SCR2, !ps2_ee::cop1::FCR31_CAUSE_MASK);
+                a.str32_imm(SCR2, REG_CTX, OFF_FCR31);
+                a.b(lbl_done);
+            }
             return;
         }
         FpuCold::Compare { w, lbl_unordered, lbl_set } => {
@@ -5149,11 +5213,263 @@ fn emit_fpu_cold(a: &mut Asm, cold: FpuCold, ra: &EeRegAlloc) {
     ra.emit_reload_mask(a, c.valid_mask);
     a.b(c.lbl_done);
 
-    a.bind(c.lbl_clear);
-    a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
-    let _ = a.try_and_imm32(SCR2, SCR2, !ps2_ee::cop1::FCR31_CAUSE_MASK);
-    a.str32_imm(SCR2, REG_CTX, OFF_FCR31);
-    a.b(c.lbl_done);
+    if let Some(lbl_c) = c.lbl_clear {
+        a.bind(lbl_c);
+        a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
+        let _ = a.try_and_imm32(SCR2, SCR2, !ps2_ee::cop1::FCR31_CAUSE_MASK);
+        a.str32_imm(SCR2, REG_CTX, OFF_FCR31);
+        a.b(c.lbl_done);
+    }
+}
+
+/// Backward liveness over non-exiting ALU/FPU instructions: marks COP1 FMAC/DIV/
+/// SQRT/RSQRT ops whose `FCR31_CAUSE_MASK` clear is unconditionally overwritten
+/// by a later COP1 arithmetic op before any `CFC1`/`CTC1` or possible block exit.
+fn compute_cop1_skip_fcr31_clear(words: &[u32]) -> u64 {
+    let mut skip = 0u64;
+    let mut cause_live = true;
+    for (i, &raw) in words.iter().enumerate().rev() {
+        let w = Word(raw);
+        match w.op() {
+            op::ADDIU
+            | op::DADDIU
+            | op::SLTI
+            | op::SLTIU
+            | op::ANDI
+            | op::ORI
+            | op::XORI
+            | op::LUI
+            | op::PREF => {}
+            op::SPECIAL => {
+                if !matches!(
+                    w.funct(),
+                    special::SLL
+                        | special::SRL
+                        | special::SRA
+                        | special::SLLV
+                        | special::SRLV
+                        | special::SRAV
+                        | special::MOVZ
+                        | special::MOVN
+                        | special::SYNC
+                        | special::MFHI
+                        | special::MTHI
+                        | special::MFLO
+                        | special::MTLO
+                        | special::DSLLV
+                        | special::DSRLV
+                        | special::DSRAV
+                        | special::MULT
+                        | special::MULTU
+                        | special::ADDU
+                        | special::SUBU
+                        | special::AND
+                        | special::OR
+                        | special::XOR
+                        | special::NOR
+                        | special::SLT
+                        | special::SLTU
+                        | special::DADDU
+                        | special::DSUBU
+                        | special::MFSA
+                        | special::MTSA
+                        | special::DSLL
+                        | special::DSRL
+                        | special::DSRA
+                        | special::DSLL32
+                        | special::DSRL32
+                        | special::DSRA32
+                ) {
+                    cause_live = true;
+                }
+            }
+            op::COP1 => match w.rs() {
+                0x00 | 0x04 | 0x14 => {}
+                0x02 | 0x06 => cause_live = true,
+                0x10 => match w.funct() {
+                    0x00..=0x04 | 0x16 | 0x18..=0x1A | 0x1C..=0x1F => {
+                        if !cause_live {
+                            skip |= 1u64 << i;
+                        }
+                        cause_live = false;
+                    }
+                    0x05..=0x07 | 0x24 | 0x28 | 0x29 | 0x30 | 0x32 | 0x34 | 0x36 => {}
+                    _ => cause_live = true,
+                },
+                _ => cause_live = true,
+            },
+            _ => cause_live = true,
+        }
+    }
+    skip
+}
+
+/// Groups runs of 2+ aligned fastmem loads/stores sharing an unmodified base
+/// register so alignment and user-space bit-31 checks are emitted once per group.
+fn compute_fastmem_groups(
+    words: &[u32],
+    ends_with_branch: bool,
+    is_kernel: bool,
+    refused: &[(u8, Option<Region>)],
+) -> Vec<FastmemGroup> {
+    let mut groups: Vec<FastmemGroup> = Vec::new();
+    let mut active: [Option<usize>; 32] = [None; 32];
+    let delay_idx = if ends_with_branch { words.len().saturating_sub(1) } else { usize::MAX };
+
+    for (i, &raw) in words.iter().enumerate() {
+        let w = Word(raw);
+        let opc = w.op();
+        let align_opt = match opc {
+            op::LB | op::LBU | op::LQ | op::LQC2 | op::SB | op::SQ | op::SQC2 => Some(0u32),
+            op::LH | op::LHU | op::SH => Some(1u32),
+            op::LW | op::LWU | op::LWC1 | op::SW | op::SWC1 => Some(3u32),
+            op::LD | op::SD => Some(7u32),
+            _ => None,
+        };
+        if let Some(align) = align_opt {
+            let rs = w.rs();
+            let simm = w.simm();
+            let is_refused = refused.iter().any(|&(a, _)| a as usize == i);
+            if rs != 0
+                && ((simm as u32) & align) == 0
+                && !is_refused
+                && !(i == delay_idx && active[rs].is_none())
+            {
+                if let Some(gi) = active[rs] {
+                    let g = &mut groups[gi];
+                    g.align |= align;
+                    g.min_simm = g.min_simm.min(simm);
+                    g.max_simm = g.max_simm.max(simm);
+                    g.all |= 1u64 << i;
+                } else {
+                    let gi = groups.len();
+                    groups.push(FastmemGroup {
+                        base: rs,
+                        align,
+                        min_simm: simm,
+                        max_simm: simm,
+                        all: 1u64 << i,
+                    });
+                    active[rs] = Some(gi);
+                }
+            }
+            if matches!(
+                opc,
+                op::LB | op::LBU | op::LH | op::LHU | op::LW | op::LWU | op::LD | op::LQ
+            ) {
+                active[w.rt()] = None;
+            }
+            continue;
+        }
+        match opc {
+            op::ADDI
+            | op::ADDIU
+            | op::DADDI
+            | op::DADDIU
+            | op::SLTI
+            | op::SLTIU
+            | op::ANDI
+            | op::ORI
+            | op::XORI
+            | op::LUI
+            | op::LWL
+            | op::LWR
+            | op::LDL
+            | op::LDR => {
+                active[w.rt()] = None;
+            }
+            op::SWL | op::SWR | op::SDL | op::SDR | op::PREF | op::BEQ | op::BNE | op::BLEZ
+            | op::BGTZ | op::BEQL | op::BNEL | op::BLEZL | op::BGTZL | op::J => {}
+            op::JAL => active[31] = None,
+            op::REGIMM => {
+                if matches!(
+                    w.rt(),
+                    regimm::BLTZAL | regimm::BGEZAL | regimm::BLTZALL | regimm::BGEZALL
+                ) {
+                    active[31] = None;
+                }
+            }
+            op::SPECIAL => match w.funct() {
+                special::SYSCALL | special::BREAK => active = [None; 32],
+                special::JR
+                | special::SYNC
+                | special::MTHI
+                | special::MTLO
+                | special::MTSA
+                | special::DIV
+                | special::DIVU => {}
+                special::JALR => active[w.rd()] = None,
+                _ => active[w.rd()] = None,
+            },
+            op::COP1 => match w.rs() {
+                0x00 | 0x02 => active[w.rt()] = None,
+                _ => {}
+            },
+            op::COP2 => match w.rs() {
+                0x01 | 0x02 => active[w.rt()] = None,
+                0x05 | 0x06 | 0x08 | 0x10..=0x1F => {}
+                _ => active = [None; 32],
+            },
+            op::COP0 => match w.rs() {
+                0x00 => active[w.rt()] = None,
+                _ => active = [None; 32],
+            },
+            _ => active = [None; 32],
+        }
+    }
+
+    groups.retain(|g| {
+        g.all.count_ones() >= 2 && (g.align | if is_kernel { 0 } else { 0x8000_0000 }) != 0
+    });
+    groups
+}
+
+/// Emits a single alignment + user-space bit-31 guard covering all accesses in `fg`.
+/// Preserves `SCR0` (`vaddr` of the first instruction) and all allocated host GPRs.
+fn emit_fastmem_group_guard(
+    a: &mut Asm,
+    fg: FastmemGroup,
+    h_rs: Option<Reg>,
+    is_kernel: bool,
+    lbl_refused: Label,
+) {
+    let base_reg = if let Some(h) = h_rs {
+        h
+    } else {
+        a.ldr32_imm(SCR1, REG_GPR, gpr_lo(fg.base));
+        SCR1
+    };
+    if is_kernel {
+        let encoded = a.try_tst_imm32(base_reg, fg.align);
+        debug_assert!(encoded);
+        a.b_cond(Cond::Ne, lbl_refused);
+        return;
+    }
+    let emit_add_simm = |a: &mut Asm, dst: Reg, simm: i32| {
+        if simm == 0 {
+            a.mov_reg32(dst, base_reg);
+        } else if (1..=0x0FFF).contains(&simm) {
+            a.add_imm32(dst, base_reg, simm as u16);
+        } else if (-0x0FFF..0).contains(&simm) {
+            a.sub_imm32(dst, base_reg, (-simm) as u16);
+        } else {
+            a.mov_imm32(dst, simm as u32);
+            a.add_reg32(dst, base_reg, dst);
+        }
+    };
+    emit_add_simm(a, SCR2, fg.min_simm);
+    if fg.min_simm != fg.max_simm {
+        emit_add_simm(a, SCR3, fg.max_simm);
+        a.orr_reg32(SCR2, SCR2, SCR3);
+    }
+    if fg.align != 0 {
+        let _ = a.try_and_imm32(SCR2, SCR2, 0x8000_0000);
+        let _ = a.try_and_imm32(SCR3, base_reg, fg.align);
+        a.orr_reg32(SCR2, SCR2, SCR3);
+        a.cbnz32(SCR2, lbl_refused);
+    } else {
+        a.tbnz(SCR2, 31, lbl_refused);
+    }
 }
 
 // =============================================================================
@@ -6715,12 +7031,28 @@ fn emit_load(
         _ => 0u32,
     };
     let is_unaligned = matches!(opc, op::LWL | op::LWR | op::LDL | op::LDR);
+    if opc != op::LQC2 {
+        guards.vu0_idle_mask = 0;
+    }
     if guards.use_fastmem && !is_unaligned {
+        let mut group_checked = false;
+        if let Some(fg) = guards.fastmem_group(cycles_before) {
+            if fg.all.trailing_zeros() == cycles_before {
+                let lbl_refused = a.new_label();
+                guards.refused.push(RefusedStub {
+                    label: lbl_refused,
+                    cycles_before,
+                    dirty_mask: dirty_before,
+                });
+                emit_fastmem_group_guard(a, fg, h_rs, guards.is_kernel, lbl_refused);
+            }
+            group_checked = true;
+        }
         // User-space blocks (`start_pc < 0x8000_0000`) may run in either Kernel or
         // User privilege; folding bit 31 into the single `tst` mask rejects KSEG0/1
         // in user mode with zero extra instructions and zero `mprotect` churn on ERET.
         let check_mask = align_mask | if guards.is_kernel { 0 } else { 0x8000_0000 };
-        if check_mask != 0 {
+        if check_mask != 0 && !group_checked {
             let encoded = a.try_tst_imm32(SCR0, check_mask);
             debug_assert!(encoded);
             a.b_cond(Cond::Ne, lbl_cold);
@@ -6974,15 +7306,31 @@ fn emit_store(
     }
 
     let is_unaligned = matches!(opc, op::SWL | op::SWR | op::SDL | op::SDR);
+    if opc != op::SQC2 {
+        guards.vu0_idle_mask = 0;
+    }
     if guards.use_fastmem && !is_unaligned {
-        if opc == op::SQC2 {
+        let mut group_checked = false;
+        if let Some(fg) = guards.fastmem_group(cycles_before) {
+            if fg.all.trailing_zeros() == cycles_before {
+                let lbl_refused = a.new_label();
+                guards.refused.push(RefusedStub {
+                    label: lbl_refused,
+                    cycles_before,
+                    dirty_mask: dirty_before,
+                });
+                emit_fastmem_group_guard(a, fg, h_rs, guards.is_kernel, lbl_refused);
+            }
+            group_checked = true;
+        }
+        if opc == op::SQC2 && (guards.vu0_idle_mask & VU0_RUNS) == 0 {
             // Only take the direct arena store when VU0 is not running so a fault
             // never re-invokes `sqc2_helper` with side effects.
             a.ldrb_imm(SCR1, REG_CTX, OFF_VU0_BUSY);
             a.tbnz(SCR1, 0, lbl_cold);
         }
         let check_mask = align_mask | if guards.is_kernel { 0 } else { 0x8000_0000 };
-        if check_mask != 0 {
+        if check_mask != 0 && !group_checked {
             let encoded = a.try_tst_imm32(SCR0, check_mask);
             debug_assert!(encoded);
             a.b_cond(Cond::Ne, lbl_cold);
