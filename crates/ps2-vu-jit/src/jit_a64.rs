@@ -89,6 +89,13 @@ struct VuJitContext {
     short_dispatch_ptr: *const *const u8,
     exit_trampoline: *const u8,
     efu_helper: *const u8,
+    xgkick_helper: *const u8,
+    xgkick_thunk: *const u8,
+    xgkick_pipe_ptr: *mut (),
+    xgkick_ready_ptr: *mut bool,
+    xgkick_data_len: usize,
+    xgkick_sink_fn: *const u8,
+    xgkick_sink_data: *mut (),
     cycles: u64,
     limit: u64,
     fdiv_ready_at: u64,
@@ -141,6 +148,8 @@ const OFF_DISPATCH_PTR: u32 = offset_of!(VuJitContext, dispatch_ptr) as u32;
 const OFF_SHORT_DISPATCH_PTR: u32 = offset_of!(VuJitContext, short_dispatch_ptr) as u32;
 const OFF_EXIT_TRAMPOLINE: u32 = offset_of!(VuJitContext, exit_trampoline) as u32;
 const OFF_EFU_HELPER: u32 = offset_of!(VuJitContext, efu_helper) as u32;
+const OFF_XGKICK_HELPER: u32 = offset_of!(VuJitContext, xgkick_helper) as u32;
+const OFF_XGKICK_THUNK: u32 = offset_of!(VuJitContext, xgkick_thunk) as u32;
 const OFF_CYCLES: u32 = offset_of!(VuJitContext, cycles) as u32;
 const OFF_LIMIT: u32 = offset_of!(VuJitContext, limit) as u32;
 const OFF_FDIV_READY_AT: u32 = offset_of!(VuJitContext, fdiv_ready_at) as u32;
@@ -263,6 +272,62 @@ unsafe extern "C" fn jit_efu_helper(src_vf: *const [u32; 4], op_tag: u32, fsf: u
     eval_efu(op, fs, bc)
 }
 
+/// Type-erased trampoline for invoking a `&mut F` PATH1 slice sink from `jit_xgkick_helper`.
+///
+/// # Safety
+/// `data` must point to a valid, exclusively borrowed `F` for the duration of the call.
+unsafe fn invoke_path1_sink<F: FnMut(&[u8]) -> usize>(data: *mut (), bytes: &[u8]) -> usize {
+    // SAFETY: Caller guarantees `data` is a live `&mut F` set by `catch_up_inner`.
+    let f = unsafe { &mut *(data.cast::<F>()) };
+    f(bytes)
+}
+
+/// Executes a VU1 `XGKICK` from inside compiled AArch64 code, streaming the entire
+/// GIF packet straight from VU1 data memory into the PATH1 sink without exiting JIT.
+///
+/// # Safety
+/// `ctx` must be the active `VuJitContext` with valid `data_ptr`, `xgkick_pipe_ptr`,
+/// `xgkick_ready_ptr`, and (when `xgkick_sink_fn` is non-null) matching `xgkick_sink_data`.
+unsafe extern "C" fn jit_xgkick_helper(ctx: *mut VuJitContext, addr: u32) {
+    // SAFETY: `catch_up_inner` initializes these pointers to disjoint fields of `Vu`
+    // and the local `path1_sink` before entering compiled code and clears them on return.
+    let ctx = unsafe { &mut *ctx };
+    if ctx.xgkick_pipe_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `xgkick_pipe_ptr` points to `vu.xgkick`, disjoint from `vf`/`vi`/`acc`/`data`.
+    let xgkick = unsafe { &mut *ctx.xgkick_pipe_ptr.cast::<ps2_vu::pipeline::XgKickPipe>() };
+    // SAFETY: `data_ptr` and `xgkick_data_len` describe `vu.data` (read-only during this call).
+    let data = unsafe { core::slice::from_raw_parts(ctx.data_ptr, ctx.xgkick_data_len) };
+    // SAFETY: `xgkick_ready_ptr` points to `vu.signals.gif_path1_ready`, disjoint from other ptrs.
+    let ready = unsafe { &mut *ctx.xgkick_ready_ptr };
+    if !ctx.xgkick_sink_fn.is_null() {
+        // SAFETY: `xgkick_sink_fn` was set to `invoke_path1_sink::<F>` in `catch_up_inner`.
+        let sink_fn: unsafe fn(*mut (), &[u8]) -> usize =
+            unsafe { core::mem::transmute(ctx.xgkick_sink_fn) };
+        let sink_data = ctx.xgkick_sink_data;
+        let mut call_sink = |bytes: &[u8]| {
+            // SAFETY: `sink_data` matches `F` of `sink_fn` and stays borrowed during `enter_fn`.
+            unsafe { sink_fn(sink_data, bytes) }
+        };
+        if xgkick.active {
+            let _ = xgkick.stream_direct_bytes(data, 16384, &mut call_sink);
+        }
+        xgkick.kick(addr as u16);
+        if xgkick.active {
+            let spent = xgkick.stream_direct_bytes(data, 16384, &mut call_sink);
+            if spent == 0 && xgkick.active {
+                *ready = false;
+            }
+        }
+    } else {
+        xgkick.kick(addr as u16);
+        if xgkick.active {
+            xgkick.tick(data, *ready);
+        }
+    }
+}
+
 /// Fast 64-bit content hash over 8-byte aligned VU microcode memory (4 KiB VU0 / 16 KiB VU1).
 #[inline]
 fn hash_vu_code(code: &[u8]) -> u64 {
@@ -383,6 +448,7 @@ pub struct VuJit {
     chosen: u64,
     active_reads_mac: bool,
     active_reads_status: bool,
+    fast_math: bool,
     ctx: Box<VuJitContext>,
     asm: Asm,
     cached_code_gen: u64,
@@ -754,6 +820,7 @@ impl VuJit {
             exit_uncompiled_trampoline,
             exit_interp_trampoline,
             exit_near_limit_trampoline,
+            xgkick_thunk,
         ) = emit_trampolines(&mut code.memory, &mut asm)?;
         code.begin();
 
@@ -781,6 +848,13 @@ impl VuJit {
             short_dispatch_ptr: core::ptr::null(),
             exit_trampoline,
             efu_helper: jit_efu_helper as *const () as *const u8,
+            xgkick_helper: jit_xgkick_helper as *const () as *const u8,
+            xgkick_thunk,
+            xgkick_pipe_ptr: core::ptr::null_mut(),
+            xgkick_ready_ptr: core::ptr::null_mut(),
+            xgkick_data_len: 0,
+            xgkick_sink_fn: core::ptr::null(),
+            xgkick_sink_data: core::ptr::null_mut(),
             cycles: 0,
             limit: 0,
             fdiv_ready_at: u64::MAX,
@@ -826,6 +900,7 @@ impl VuJit {
             chosen: 0,
             active_reads_mac: unit == Unit::Vu0,
             active_reads_status: unit == Unit::Vu0,
+            fast_math: false,
             ctx,
             asm,
             cached_code_gen: u64::MAX,
@@ -839,13 +914,18 @@ impl VuJit {
         self.stats
     }
 
-    /// Enables or disables fast approximate math and inline `XGKICK` (no-op on AArch64).
-    pub fn set_fast_math(&mut self, _on: bool) {}
+    /// Enables or disables fast approximate math and inline VU1 `XGKICK`.
+    pub fn set_fast_math(&mut self, on: bool) {
+        if self.fast_math != on {
+            self.fast_math = on;
+            self.invalidate_all();
+        }
+    }
 
     /// Returns whether fast approximate math is enabled.
     #[must_use]
     pub const fn fast_math(&self) -> bool {
-        false
+        self.fast_math
     }
 
     /// Invalidates all compiled microprogram blocks and resets the code cache.
@@ -857,6 +937,7 @@ impl VuJit {
             exit_uncompiled_trampoline,
             exit_interp_trampoline,
             exit_near_limit_trampoline,
+            xgkick_thunk,
         ) = emit_trampolines(&mut self.code.memory, &mut self.asm)
             .expect("vu-jit a64 trampolines fit in code cache");
         self.code.begin();
@@ -866,6 +947,7 @@ impl VuJit {
         self.exit_interp_trampoline = exit_interp_trampoline;
         self.exit_near_limit_trampoline = exit_near_limit_trampoline;
         self.ctx.exit_trampoline = exit_trampoline;
+        self.ctx.xgkick_thunk = xgkick_thunk;
         self.ctx.dispatch_ptr = core::ptr::null();
         self.ctx.short_dispatch_ptr = core::ptr::null();
         self.programs.clear();
@@ -1903,12 +1985,31 @@ impl VuJit {
             let mut start_at = start_at;
             loop {
                 self.stats.entries += 1;
+                if IS_VU1 && self.fast_math {
+                    self.ctx.xgkick_pipe_ptr = (&raw mut vu.xgkick).cast::<()>();
+                    self.ctx.xgkick_ready_ptr = &raw mut vu.signals.gif_path1_ready;
+                    self.ctx.xgkick_data_len = vu.data.len();
+                    if let Some(sink) = path1_sink.as_mut() {
+                        self.ctx.xgkick_sink_fn = invoke_path1_sink::<F> as *const () as *const u8;
+                        self.ctx.xgkick_sink_data = (sink as *mut F).cast::<()>();
+                    } else {
+                        self.ctx.xgkick_sink_fn = core::ptr::null();
+                        self.ctx.xgkick_sink_data = core::ptr::null_mut();
+                    }
+                }
                 let ctx_ptr: *mut VuJitContext = &mut *self.ctx;
                 // SAFETY: `enter_fn` and `ptr` are valid AArch64/NEON machine code in
                 // `self.code`, and all pointers inside `ctx_ptr` remain uniquely
                 // borrowed and valid until `enter_fn` returns synchronously.
                 unsafe {
                     (self.enter_fn)(ctx_ptr, ptr);
+                }
+                if IS_VU1 && self.fast_math {
+                    self.ctx.xgkick_pipe_ptr = core::ptr::null_mut();
+                    self.ctx.xgkick_ready_ptr = core::ptr::null_mut();
+                    self.ctx.xgkick_data_len = 0;
+                    self.ctx.xgkick_sink_fn = core::ptr::null();
+                    self.ctx.xgkick_sink_data = core::ptr::null_mut();
                 }
 
                 let end_at = self.ctx.cycles;
@@ -2292,6 +2393,7 @@ impl VuJit {
 
         let mask = self.code_mask;
         let is_vu1 = self.unit == Unit::Vu1;
+        let inline_xgkick = is_vu1 && self.fast_math;
 
         let mut pairs: [(u16, UpperCtrl, UpperOp, LowerOp); MAX_BLOCK_PAIRS] =
             [(0, UpperCtrl::default(), UpperOp::Nop, LowerOp::Nop); MAX_BLOCK_PAIRS];
@@ -2319,7 +2421,7 @@ impl VuJit {
             if ctrl.e {
                 if count + 2 <= MAX_BLOCK_PAIRS
                     && !is_lower_branch(lower)
-                    && can_inline_lower(lower, is_vu1)
+                    && can_inline_lower(lower, is_vu1, inline_xgkick)
                 {
                     let ds_pc = pc.wrapping_add(8) & mask;
                     let ds_off = usize::from(ds_pc);
@@ -2342,7 +2444,7 @@ impl VuJit {
                         && !ds_ctrl.t
                         && can_inline_upper(ds_u)
                         && !is_lower_branch(ds_l)
-                        && can_inline_lower(ds_l, is_vu1)
+                        && can_inline_lower(ds_l, is_vu1, inline_xgkick)
                     {
                         pairs[count] = (pc, ctrl, upper, lower);
                         pairs[count + 1] = (ds_pc, ds_ctrl, ds_u, ds_l);
@@ -2354,7 +2456,7 @@ impl VuJit {
                 stopped_interp = true;
                 break;
             }
-            if is_vu1 && matches!(lower, LowerOp::XgKick { .. }) {
+            if is_vu1 && !inline_xgkick && matches!(lower, LowerOp::XgKick { .. }) {
                 pairs[count] = (pc, ctrl, upper, lower);
                 count += 1;
                 ends_with_xgkick = true;
@@ -2388,7 +2490,7 @@ impl VuJit {
                 }
                 break;
             }
-            if !can_inline_lower(lower, is_vu1) {
+            if !can_inline_lower(lower, is_vu1, inline_xgkick) {
                 stopped_interp = true;
                 break;
             }
@@ -2436,7 +2538,7 @@ impl VuJit {
                 && !ds_ctrl.t
                 && can_inline_upper(ds_upper)
                 && !is_lower_branch(ds_lower)
-                && can_inline_lower(ds_lower, is_vu1);
+                && can_inline_lower(ds_lower, is_vu1, inline_xgkick);
             ds_ok && static_branch_target(br_lower, br_pc, mask) == Some(start_tpc)
         } else {
             false
@@ -2487,7 +2589,7 @@ impl VuJit {
                 && !ds_ctrl.t
                 && can_inline_upper(ds_upper)
                 && !is_lower_branch(ds_lower)
-                && can_inline_lower(ds_lower, is_vu1)
+                && can_inline_lower(ds_lower, is_vu1, inline_xgkick)
         } else {
             false
         };
@@ -3063,7 +3165,7 @@ fn emit_reload_pinned_neon(a: &mut Asm) {
 fn emit_trampolines(
     code: &mut CodeMemory,
     asm: &mut Asm,
-) -> Result<(EnterFn, *const u8, *const u8, *const u8, *const u8), String> {
+) -> Result<(EnterFn, *const u8, *const u8, *const u8, *const u8, *const u8), String> {
     // 1. Exit trampoline: save cycles + live ACC, restore host FPCR (only if changed), D8..D15, X19..X30, ret.
     asm.clear();
     asm.str64_imm(REG_CYCLES, REG_CTX, OFF_CYCLES);
@@ -3162,7 +3264,80 @@ fn emit_trampolines(
     // SAFETY: `enter_ptr` points to the AAPCS64 entry trampoline just emitted
     // into W^X executable memory in `code`.
     let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
-    Ok((enter_fn, exit_ptr, uncompiled_ptr, interp_ptr, near_limit_ptr))
+
+    // 6. Inline VU1 `XGKICK` thunk (`W1 = aligned byte address`): preserves all
+    //    live caller-saved VI (`X7..=X15`), VF (`V16..=V31`), `V_ACC`, and
+    //    pinned NEON constants (`V8..=V14`) across `jit_xgkick_helper(ctx, addr)`.
+    // Stack frame (352 B, 16B-aligned):
+    //   [SP +   0.. 80]: X30, X7..=X15
+    //   [SP +  80.. 96]: V_ACC (Q12)
+    //   [SP +  96..352]: V16..=V31
+    asm.clear();
+    asm.sub_imm64(Reg::Sp, Reg::Sp, 352);
+    asm.stp64_imm(Reg::X30, Reg::X7, Reg::Sp, 0);
+    asm.stp64_imm(Reg::X8, Reg::X9, Reg::Sp, 16);
+    asm.stp64_imm(Reg::X10, Reg::X11, Reg::Sp, 32);
+    asm.stp64_imm(Reg::X12, Reg::X13, Reg::Sp, 48);
+    asm.stp64_imm(Reg::X14, Reg::X15, Reg::Sp, 64);
+    asm.str_q_imm(V_ACC, Reg::Sp, 80);
+    const THUNK_VFS: [VReg; 16] = [
+        VReg::V16,
+        VReg::V17,
+        VReg::V18,
+        VReg::V19,
+        VReg::V20,
+        VReg::V21,
+        VReg::V22,
+        VReg::V23,
+        VReg::V24,
+        VReg::V25,
+        VReg::V26,
+        VReg::V27,
+        VReg::V28,
+        VReg::V29,
+        VReg::V30,
+        VReg::V31,
+    ];
+    for (i, &v) in THUNK_VFS.iter().enumerate() {
+        asm.str_q_imm(v, Reg::Sp, 96 + (i as u32) * 16);
+    }
+    asm.mov_imm32(Reg::X0, VU_FPCR);
+    let lbl_skip_host_fpcr = asm.new_label();
+    asm.cmp_reg32(REG_SAVED_FPCR, Reg::X0);
+    asm.b_cond(Cond::Eq, lbl_skip_host_fpcr);
+    asm.msr_fpcr(REG_SAVED_FPCR);
+    asm.bind(lbl_skip_host_fpcr);
+    asm.mov_reg64(Reg::X0, REG_CTX);
+    asm.ldr64_imm(Reg::X16, REG_CTX, OFF_XGKICK_HELPER);
+    asm.blr(Reg::X16);
+    asm.mov_imm32(Reg::X0, VU_FPCR);
+    let lbl_skip_vu_fpcr = asm.new_label();
+    asm.cmp_reg32(REG_SAVED_FPCR, Reg::X0);
+    asm.b_cond(Cond::Eq, lbl_skip_vu_fpcr);
+    asm.msr_fpcr(Reg::X0);
+    asm.bind(lbl_skip_vu_fpcr);
+    asm.ldr_q_imm(V_EXP_MASK, REG_CTX, OFF_EXP_MASK);
+    asm.ldr_q_imm(V_MAX_FINITE, REG_CTX, OFF_MAX_FINITE_MASK);
+    asm.ldr_q_imm(V_SIGN_MASK, REG_CTX, OFF_SIGN_MASK);
+    asm.ldr_q_imm(V_ABS_MASK, REG_CTX, OFF_ABS_MASK);
+    asm.ldr_q_imm(V_MAC_Z_W, REG_CTX, OFF_MAC_Z_WEIGHTS);
+    asm.ldr_q_imm(V_MAC_S_W, REG_CTX, OFF_MAC_S_WEIGHTS);
+    asm.ldr_q_imm(V_ACC, Reg::Sp, 80);
+    for (i, &v) in THUNK_VFS.iter().enumerate() {
+        asm.ldr_q_imm(v, Reg::Sp, 96 + (i as u32) * 16);
+    }
+    asm.ldp64_imm(Reg::X14, Reg::X15, Reg::Sp, 64);
+    asm.ldp64_imm(Reg::X12, Reg::X13, Reg::Sp, 48);
+    asm.ldp64_imm(Reg::X10, Reg::X11, Reg::Sp, 32);
+    asm.ldp64_imm(Reg::X8, Reg::X9, Reg::Sp, 16);
+    asm.ldp64_imm(Reg::X30, Reg::X7, Reg::Sp, 0);
+    asm.add_imm64(Reg::Sp, Reg::Sp, 352);
+    asm.ret();
+    code.align(16);
+    let xgkick_thunk =
+        code.push(asm.finish()).ok_or("failed to allocate vu a64 xgkick thunk")?;
+
+    Ok((enter_fn, exit_ptr, uncompiled_ptr, interp_ptr, near_limit_ptr, xgkick_thunk))
 }
 
 fn emit_chain_dispatch_const(a: &mut Asm, target_tpc: u16, pending_links: &mut Vec<VuPendingLink>) {
@@ -3250,7 +3425,7 @@ const fn is_lower_branch(op: LowerOp) -> bool {
 }
 
 #[inline]
-const fn can_inline_lower(op: LowerOp, is_vu1: bool) -> bool {
+const fn can_inline_lower(op: LowerOp, is_vu1: bool, inline_xgkick: bool) -> bool {
     match op {
         LowerOp::Nop
         | LowerOp::Loi(_)
@@ -3291,6 +3466,7 @@ const fn can_inline_lower(op: LowerOp, is_vu1: bool) -> bool {
         | LowerOp::Xitop { .. }
         | LowerOp::Xtop { .. } => true,
         LowerOp::Mfp { .. } | LowerOp::WaitP | LowerOp::Efu { .. } => is_vu1,
+        LowerOp::XgKick { .. } => inline_xgkick,
         _ => false,
     }
 }
@@ -4416,7 +4592,7 @@ fn emit_pair(
                 *dirty_vi |= 1u16 << ir;
             }
         }
-        LowerOp::Efu { .. } => {
+        LowerOp::Efu { .. } | LowerOp::XgKick { .. } => {
             vfc.clear_all();
         }
         LowerOp::Move { dest, ft, fs } => {
@@ -5979,6 +6155,14 @@ fn emit_lower(
             emit_reload_pinned_neon(a);
             a.add_imm64(Reg::X0, REG_CYCLES, cycle_idx + u16::from(op.latency()));
             a.str64_imm(Reg::X0, REG_CTX, OFF_EFU_READY_AT);
+        }
+        LowerOp::XgKick { is } => {
+            let src = emit_read_vi(a, Reg::X1, is, alloc);
+            a.mov_imm32(Reg::X2, data_qw_mask);
+            a.and_reg32(Reg::X1, src, Reg::X2);
+            a.lsl_imm32(Reg::X1, Reg::X1, 4);
+            a.ldr64_imm(Reg::X16, REG_CTX, OFF_XGKICK_THUNK);
+            a.blr(Reg::X16);
         }
         _ => unreachable!("non-inlineable lower op"),
     }
