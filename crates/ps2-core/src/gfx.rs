@@ -32,6 +32,9 @@ const EPOCH: Cycle = 8192;
 const LAG: usize = 4;
 /// How many it may be behind while the EE neither asks nor can be interrupted.
 const FAR_LAG: usize = 64;
+/// Maximum number of warm staging buffers kept in `Queue::free` and `Link::spare`.
+const MAX_SPARE: usize = 16;
+
 /// How many batches the EE keeps back while the worker sleeps, so that one wake-up
 /// serves them all. Only the host's time depends on it. It is less than [`LAG`], so
 /// that the worker has begun before the EE needs the first answer.
@@ -132,7 +135,9 @@ impl Queue {
         self.head += bytes;
         if self.blocks.front().is_some_and(|b| b.len() == self.head) {
             self.head = 0;
-            if let Some(mut b) = self.blocks.pop_front() {
+            if let Some(mut b) = self.blocks.pop_front()
+                && self.free.len() < MAX_SPARE
+            {
                 b.clear();
                 self.free.push(b);
             }
@@ -1210,16 +1215,8 @@ impl Link {
     }
 
     fn reclaim_spare(spare_pool: &mut Vec<Batch>, cur_batch: &mut Batch, mut spare: Batch) {
-        if spare.vif.data.capacity() == 0
-            && spare.gif.data.capacity() == 0
-            && spare.vif.items.capacity() == 0
-            && spare.gif.items.capacity() == 0
-            && spare.events.capacity() == 0
-        {
-            return;
-        }
-        // If `cur_batch` currently holds no queued bytes and no buffer,
-        // promote the freshly-drained hot buffer directly onto the EE thread.
+        // Promote freshly-drained hot buffers directly onto the EE thread when
+        // `cur_batch` currently holds no queued bytes and no buffer.
         if cur_batch.vif.data.is_empty()
             && cur_batch.vif.data.capacity() == 0
             && spare.vif.data.capacity() > 0
@@ -1232,8 +1229,20 @@ impl Link {
         {
             std::mem::swap(&mut cur_batch.gif.data, &mut spare.gif.data);
         }
-        // LIFO stack keeps the hottest 2-4 buffers at the top in L2/L3 while
-        // keeping burst buffers alive without `mmap`/`munmap` page-fault churn.
+        if cur_batch.events.capacity() == 0 && spare.events.capacity() > 0 {
+            std::mem::swap(&mut cur_batch.events, &mut spare.events);
+        }
+        if spare_pool.len() >= MAX_SPARE {
+            return;
+        }
+        if spare.vif.data.capacity() == 0
+            && spare.gif.data.capacity() == 0
+            && spare.vif.items.capacity() == 0
+            && spare.gif.items.capacity() == 0
+        {
+            return;
+        }
+        // Bounded LIFO stack keeps hot buffers in L2/L3 without unbounded growth.
         spare_pool.push(spare);
     }
 
@@ -1297,8 +1306,16 @@ impl Link {
         self.events.extend(r.events.drain(..));
         self.deliver(gs);
         let mut spare = std::mem::take(&mut r.spare);
-        if spare.events.capacity() == 0 && r.events.capacity() > 0 {
-            spare.events = std::mem::take(&mut r.events);
+        if r.events.capacity() > 0 {
+            if self.batch.events.capacity() == 0 {
+                self.batch.events = std::mem::take(&mut r.events);
+            } else if spare.events.capacity() == 0 {
+                spare.events = std::mem::take(&mut r.events);
+            } else if let Some(top) = self.spare.last_mut()
+                && top.events.capacity() == 0
+            {
+                top.events = std::mem::take(&mut r.events);
+            }
         }
         Self::reclaim_spare(&mut self.spare, &mut self.batch, spare);
         r
