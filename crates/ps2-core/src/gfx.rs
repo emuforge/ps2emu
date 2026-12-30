@@ -35,7 +35,7 @@ const FAR_LAG: usize = 64;
 /// How many batches the EE keeps back while the worker sleeps, so that one wake-up
 /// serves them all. Only the host's time depends on it. It is less than [`LAG`], so
 /// that the worker has begun before the EE needs the first answer.
-const HOLD: usize = 3;
+const HOLD: usize = 1;
 /// Quadwords that may wait in front of VIF1, and of PATH3, before the DMAC stalls.
 const CREDIT: u64 = 65536;
 /// How many quadwords of a transfer to the EE one answer brings.
@@ -221,6 +221,8 @@ struct Batch {
     vif: Half,
     gif: Half,
     ops: Vec<(Cycle, Op)>,
+    /// Recycled empty GS event buffer returned from previous replies.
+    events: Vec<(u8, u64)>,
     to: Cycle,
     ask: Option<Ask>,
     home: bool,
@@ -803,6 +805,9 @@ impl Pipe {
     fn run(&mut self, mut batch: Batch) -> Reply {
         let mut r = Reply::default();
         batch.home = false;
+        if self.gs.events.capacity() == 0 && batch.events.capacity() > 0 {
+            std::mem::swap(&mut self.gs.events, &mut batch.events);
+        }
         self.vif_in.append(&mut batch.vif);
         self.gif_in.append(&mut batch.gif);
         for (at, op) in batch.ops.drain(..) {
@@ -1209,6 +1214,7 @@ impl Link {
             && spare.gif.data.capacity() == 0
             && spare.vif.items.capacity() == 0
             && spare.gif.items.capacity() == 0
+            && spare.events.capacity() == 0
         {
             return;
         }
@@ -1290,7 +1296,10 @@ impl Link {
         self.vu_irqs |= r.vu_irqs;
         self.events.extend(r.events.drain(..));
         self.deliver(gs);
-        let spare = std::mem::take(&mut r.spare);
+        let mut spare = std::mem::take(&mut r.spare);
+        if spare.events.capacity() == 0 && r.events.capacity() > 0 {
+            spare.events = std::mem::take(&mut r.events);
+        }
         Self::reclaim_spare(&mut self.spare, &mut self.batch, spare);
         r
     }
@@ -1466,7 +1475,7 @@ impl Link {
     fn push(half: &mut Half, bytes: &[u8], at: Cycle, after: u64) {
         let n = (bytes.len() / 16) as u32;
         if half.data.capacity() == 0 {
-            half.data.reserve(bytes.len().max(4096));
+            half.data.reserve(bytes.len().max(65536));
         }
         half.data.extend_from_slice(bytes);
         if let Some(Item { at: from, after: a, kind: Kind::Data(have) }) = half.items.last_mut()
