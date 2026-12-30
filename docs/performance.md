@@ -867,8 +867,64 @@ frames, 2x Vulkan pixel-identical PPM verified at frame 60, identical final EE R
   - Enlarging `ps2_core::gfx::Reply` with a recycled `Vec<Batch>` for `Msg::RunMany` regressed
     Apple M2 CPU time (`+0.04 ms/f`) due to larger per-reply copies across 53k batches; reverted.
 - **What these numbers do not show:** Apple M2 uses MoltenVK over Apple TBDR silicon rather than a
-  mobile Android Mali/Adreno driver; on-device Android APK A/B measurements remain to be collected
-  against the saved `4e2c82b` baseline APK.
+  mobile Android Mali/Adreno driver; on-device Android Pixel 8 Pro measurements for the full
+  mobile optimization series are recorded below.
+
+### Pixel 8 Pro Android ARM64 JIT, VU, and core scheduler rounds (`5d6ccf6` through `3499148`)
+
+Fourteen additional verified local optimization commits targeted mobile Android ARM64 (Google
+Pixel 8 Pro, Tensor G3: 1x Cortex-X3 + 4x Cortex-A715 + 4x Cortex-A510, Mali-G715 Vulkan) while
+preserving `#![forbid(unsafe_code)]`, 60 Hz internal rendering, and game compatibility:
+
+1. **EE COP2/COP1 codegen, `fast_math`, and register allocation (`5d6ccf6`, `7e708b7`, `2b0e74b`, `1b84ac6`, `cf863ed`, `d305906`, `2641d6f`, `88d3cd9`; `ps2-ee-jit`):**
+   - Inlined COP2 `VCLIP`, `CFC2 vi`, `CFC2.I`, and `VNOP`; moved cold COP2 stubs out-of-line;
+     and added countdown and idempotent poll-loop fast-forward.
+   - Implemented `fast_math` for EE COP1 FMAC and dead COP2 MAC/Status flag elimination, hoisted
+     fastmem base-group alignment/range guards, eliminated dead COP1 `FCR31` cause clears, and
+     elided redundant `vu0_busy` checks within a block.
+   - Hoisted the `FastmemGuard` and `VU_FPCR` (`DN|FZ|RTZ`) scope across the EE frame loop in
+     `GfxMode::Threaded` mode so per-slice trampolines avoid serializing `MSR FPCR` instructions.
+   - Lazily hoisted hot COP2 NEON constants (`abs_mask`, `exp_mask`, `ovf_guard_max`,
+     `mac_bit_weights`) into unused caller-saved `V28..=V31` (preloaded across self-loops).
+   - Added a per-block and self-loop write-back COP1 FPR + `ACC` register allocator (`EeFprAlloc`)
+     in unused caller-saved `V16..=V27` with direct fastmem `LDR/STR S` loads/stores.
+   - Added a COP2 busy-sync NEON retry path (`VNOP`/`VWAITQ` drain -> jump back to inline NEON
+     instead of executing the macro vector op in software float) and kept callee-saved GPRs
+     resident across non-inline macro-mode COP2 ops.
+2. **AArch64 VU0/VU1 JIT `fast_math`, `XGKICK`, and static flag tracking (`605273a`, `cb58a96`, `1b84ac6`; `ps2-vu-jit`):**
+   - Implemented `fast_math` and inlined the VU1 `XGKICK` thunk in `ps2-vu-jit/src/jit_a64.rs`.
+   - Added static MAC/Status sticky flag tracking, O(1) idle `FdivPipe` drain, and paired `LDP Q`
+     trampoline loads.
+3. **Threaded graphics pipeline and scheduler overhead cuts (`2f4ceaf`, `4c10ffb`, `cf94558`, `3499148`; `ps2-core`):**
+   - Eliminated redundant `gfx` pipeline joins during active unmasked GS `SIGNAL`/`FINISH` IRQs
+     (`-88.9%` joins on Soulcalibur II, `45 -> 5` joins/frame while preserving 100% 60 Hz internal
+     rendering at `LAG = 4`).
+   - Lowered `gfx` `HOLD` from `3` to `1`, pre-reserved 64 KiB DMA staging buffers, recycled GS
+     event vectors, and strictly bounded `Queue::free` and `Link::spare` pools (`MAX_SPARE = 16`)
+     to keep RSS flat (~517 MiB).
+   - Added a self-validating `spu2.next_event()` cache (`CachedSpu2Next`) and skipped idle
+     stand-in `vu1`/`vif1`/`gif` event checks in `Machine::catch_up_inner` and `refresh_deadline`
+     while `self.gfx.away` is active.
+
+Measured on `2026-12-30` on a Google Pixel 8 Pro (Android, Mali-G715 Vulkan 1x, live release APK
+launched directly into the same Soulcalibur II `SLUS-20643` Stage 1 battle savestate, ADPF
+performance hints active, Thermal Status `0`, 60 Hz internal rendering verified at ~95K
+vertices/frame):
+
+| Build / milestone | Live APK sustained FPS (peak / range) | Notes |
+|---|---|---|
+| `4e2c82b` (baseline) | `~37.5 fps` (`35-44`) | `ps2emu-dev` 240f `us = 38.57 ms/f` |
+| `605273a` (Wave 2: VIF/Vulkan/COP1/VU `fast_math`) | `41.2 fps` sustained over 30s (`39-45`) | `ps2emu-dev` 240f `us = 31.32 ms/f` |
+| `2f4ceaf` (Wave 3: VU static flags + `-88.9%` gfx joins) | `46.1 fps` sustained over 34s (`44-49`) | `ps2emu-worker` cycles `-20.8%` |
+| `3499148` (Final: frame FPCR/fastmem, COP2 consts, COP1 FPR alloc, busy-sync NEON retry, scheduler cache, bounded pools) | **`50.5 fps` sustained over 60s (`48-59`, `3,031` frames / `60.05s`)** | **`+34.7%` live FPS**, `Thermal Status: 0`, flat `VmRSS = 517 MiB`, bit-exact parity (`ram = 50de187b4b47ff52` fast-math / `3aa2ae3af661becb` exact on 60f) |
+
+- **Rejected experiment during mobile tuning:** Increasing `gfx::LAG` from `4` to `16` dropped
+  headless `us` to `21.8 ms/f` only because delayed GS `SIGNAL` IRQs forced Soulcalibur II down
+  to 30 Hz internal rendering (alternating `20K` / `76K` vertices per frame); rejected immediately
+  to preserve full 60 Hz internal accuracy.
+- **What these numbers do not show:** Live measurements cover one 3D fighting battle scene on one
+  Pixel 8 Pro over 60 seconds at 1x Vulkan on USB power. Other games, higher internal scales,
+  Adreno GPUs, and longer thermal-soak sessions will vary.
 
 ## Android: performance hints and pictures without a copy
 
