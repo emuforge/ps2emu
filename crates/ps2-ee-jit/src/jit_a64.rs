@@ -1214,13 +1214,7 @@ impl EeFprAlloc {
     }
 
     #[inline]
-    fn load_into_w32_with_base(
-        &mut self,
-        a: &mut Asm,
-        dst: Reg,
-        f: usize,
-        base_loaded: &mut bool,
-    ) {
+    fn load_into_w32_with_base(&mut self, a: &mut Asm, dst: Reg, f: usize, base_loaded: &mut bool) {
         if let Some(vf) = self.ensure_loaded_with_base(a, f, base_loaded) {
             a.fmov_s_to_w(dst, vf);
         } else if f == FPR_ACC {
@@ -2777,8 +2771,12 @@ impl EeJit {
             guards.groups = bases::groups(&words[..count], registers, start_pc, refused);
             guards.groups.retain(|g| g.region != bases::RAM || guards.kuseg_ram);
         } else {
-            guards.fastmem_groups =
-                compute_fastmem_groups(&words[..count], ends_with_branch, guards.is_kernel, refused);
+            guards.fastmem_groups = compute_fastmem_groups(
+                &words[..count],
+                ends_with_branch,
+                guards.is_kernel,
+                refused,
+            );
         }
         let mut slow_stubs: Vec<SlowStub> = Vec::new();
         let mut cold_mem_stubs: Vec<ColdMemStub> = Vec::new();
@@ -2869,8 +2867,11 @@ impl EeJit {
 
         // Emit tail (branch + delay slot, or straight fallthrough).
         let mut mark_phys_start = phys_start;
-        let mut mark_words =
-            if ds_extra_phys.is_some() { block_len.saturating_sub(1) as u16 } else { block_len as u16 };
+        let mut mark_words = if ds_extra_phys.is_some() {
+            block_len.saturating_sub(1) as u16
+        } else {
+            block_len as u16
+        };
         if ends_with_branch {
             let br = Word(words[body_len]);
             let ds = Word(words[body_len + 1]);
@@ -5733,13 +5734,7 @@ fn emit_aligned_sum_a64(a: &mut Asm) {
     a.fadd_s(VReg::V0, VReg::V0, VReg::V2);
 }
 
-fn emit_fmac(
-    a: &mut Asm,
-    w: Word,
-    ra: &EeRegAlloc,
-    guards: &mut BlockGuards,
-    skip_fcr31: bool,
-) {
+fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards, skip_fcr31: bool) {
     let fs = w.rd();
     let ft = w.rt();
     let fd = w.sa() as usize;
@@ -5764,14 +5759,10 @@ fn emit_fmac(
             None
         };
         let fpr_dirty_mask = guards.fpr.current_dirty_mask();
-        let can_write_direct = dst_fpr != fs
-            && dst_fpr != ft
-            && !(multiplies && adds && dst_fpr == FPR_ACC);
-        let out_reg = if can_write_direct {
-            guards.fpr.dest_reg_or(dst_fpr, VReg::V0)
-        } else {
-            VReg::V0
-        };
+        let can_write_direct =
+            dst_fpr != fs && dst_fpr != ft && !(multiplies && adds && dst_fpr == FPR_ACC);
+        let out_reg =
+            if can_write_direct { guards.fpr.dest_reg_or(dst_fpr, VReg::V0) } else { VReg::V0 };
         match (multiplies, adds, subtract) {
             (false, true, false) => a.fadd_s(out_reg, vs, vt),
             (false, true, true) => a.fsub_s(out_reg, vs, vt),
@@ -5952,11 +5943,7 @@ fn emit_fpu_cold(a: &mut Asm, cold: FpuCold, ra: &EeRegAlloc, fpr: &EeFprAlloc) 
         a.bind(special.label);
         let _ = a.try_tst_imm32(SCR0, FPU_MAGNITUDE);
         a.b_cond(Cond::Ne, c.lbl_helper);
-        fpr.load_into_w32_assumed_valid(
-            a,
-            SCR0,
-            if sum.first_is_acc { FPR_ACC } else { c.w.rd() },
-        );
+        fpr.load_into_w32_assumed_valid(a, SCR0, if sum.first_is_acc { FPR_ACC } else { c.w.rd() });
         a.fmov_s_to_w(SCR2, VReg::V1);
         if !sum.subtract {
             let _ = a.try_eor_imm32(SCR2, SCR2, 0x8000_0000);
@@ -6146,8 +6133,20 @@ fn compute_fastmem_groups(
             | op::LDR => {
                 active[w.rt()] = None;
             }
-            op::SWL | op::SWR | op::SDL | op::SDR | op::PREF | op::BEQ | op::BNE | op::BLEZ
-            | op::BGTZ | op::BEQL | op::BNEL | op::BLEZL | op::BGTZL | op::J => {}
+            op::SWL
+            | op::SWR
+            | op::SDL
+            | op::SDR
+            | op::PREF
+            | op::BEQ
+            | op::BNE
+            | op::BLEZ
+            | op::BGTZ
+            | op::BEQL
+            | op::BNEL
+            | op::BLEZL
+            | op::BGTZL
+            | op::J => {}
             op::JAL => active[31] = None,
             op::REGIMM => {
                 if matches!(
@@ -6298,7 +6297,7 @@ fn cop2_inline_unless(word: u32) -> Option<u8> {
         0x10..=0x1F => {
             let func = (word & 0x3F) as u8;
             match func {
-                0x38 => Some(VU0_RUNS | VU0_DIVIDES),                  // VCALLMS
+                0x38 => Some(VU0_RUNS | VU0_DIVIDES), // VCALLMS
                 0x10..=0x17 | 0x1D | 0x1F | 0x2B | 0x2F => Some(MOVES), // VMAX*, VMINI*
                 0x00..=0x2F => Some(fmac(func)),
                 0x3C..=0x3F => match (func & 3) | ((((word >> 6) & 0x1F) as u8) << 2) {
@@ -6517,12 +6516,7 @@ fn emit_vu0_guard_and_flags(
 
 /// Exact PS2 sign-magnitude vector `VMAX`/`VMIN` on `V0` and `V1` -> `V0`
 /// (flushes denormals to signed zero; ties pick `V0`). Uses `V0..=V6` and cached `V_COP2_*`.
-fn emit_cop2_ps2_minmax(
-    a: &mut Asm,
-    is_min: bool,
-    in_delay_slot: bool,
-    guards: &mut BlockGuards,
-) {
+fn emit_cop2_ps2_minmax(a: &mut Asm, is_min: bool, in_delay_slot: bool, guards: &mut BlockGuards) {
     ensure_cop2_consts(a, guards, in_delay_slot);
     a.v_movi_zero(VReg::V6);
 
@@ -11338,14 +11332,14 @@ mod tests {
             (0x11 << 26) | (0x10 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | funct
         };
         let prog = [
-            cop1(2, 1, 3, 0x00),      // add.s $f3, $f1, $f2
-            cop1(2, 1, 4, 0x02),      // mul.s $f4, $f1, $f2
-            cop1(4, 3, 0, 0x18),      // adda.s $f3, $f4
-            cop1(2, 1, 5, 0x1C),      // madd.s $f5, $f1, $f2
+            cop1(2, 1, 3, 0x00),         // add.s $f3, $f1, $f2
+            cop1(2, 1, 4, 0x02),         // mul.s $f4, $f1, $f2
+            cop1(4, 3, 0, 0x18),         // adda.s $f3, $f4
+            cop1(2, 1, 5, 0x1C),         // madd.s $f5, $f1, $f2
             cop2_s1(0xF, 2, 1, 3, 0x28), // VADD vf3, vf1, vf2 (dead flags!)
             cop2_s1(0xF, 2, 3, 4, 0x2A), // VMUL vf4, vf3, vf2 (live flags!)
-            0x1000_FFFF,              // beq $0, $0, -1
-            0x0000_0000,              // nop
+            0x1000_FFFF,                 // beq $0, $0, -1
+            0x0000_0000,                 // nop
         ];
         bus.write_words(0x0010_0000, &prog);
 

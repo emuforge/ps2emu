@@ -3484,10 +3484,7 @@ impl EeBus for BusView<'_> {
                         };
                         if let Some(value) = val {
                             return (
-                                Cop2Outcome::WriteGpr32 {
-                                    rt: ((word >> 16) & 0x1F) as u8,
-                                    value,
-                                },
+                                Cop2Outcome::WriteGpr32 { rt: ((word >> 16) & 0x1F) as u8, value },
                                 cur_now,
                             );
                         }

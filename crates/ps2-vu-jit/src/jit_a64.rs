@@ -2673,15 +2673,14 @@ impl VuJit {
                         MacTrackMode::CommitSingleStatus
                     };
                 }
-            } else if exit_reaches_mac
-                && let Some(lc) = last_committed
-            {
+            } else if exit_reaches_mac && let Some(lc) = last_committed {
                 m[lc] = MacTrackMode::CommitFinalMacOnly;
             }
             if reaches_status || exit_reaches_mac {
                 let mut tail = [0usize; 3];
                 let mut tail_len = 0usize;
-                for (k, p) in pairs.iter().enumerate().take(effective_count).skip(effective_count - 3)
+                for (k, p) in
+                    pairs.iter().enumerate().take(effective_count).skip(effective_count - 3)
                 {
                     if is_fmac_upper(p.2) {
                         tail[tail_len] = k;
@@ -3441,8 +3440,7 @@ fn emit_trampolines(
     asm.add_imm64(Reg::Sp, Reg::Sp, 352);
     asm.ret();
     code.align(16);
-    let xgkick_thunk =
-        code.push(asm.finish()).ok_or("failed to allocate vu a64 xgkick thunk")?;
+    let xgkick_thunk = code.push(asm.finish()).ok_or("failed to allocate vu a64 xgkick thunk")?;
 
     Ok((enter_fn, exit_ptr, uncompiled_ptr, interp_ptr, near_limit_ptr, xgkick_thunk))
 }

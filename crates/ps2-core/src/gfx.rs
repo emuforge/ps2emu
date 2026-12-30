@@ -1387,8 +1387,7 @@ impl Link {
         self.last_csr_read = now;
         let csr = gs.privileged_reg(ps2_gs::Privileged::Csr);
         let imr = gs.privileged_reg(ps2_gs::Privileged::Imr);
-        let pending_irq =
-            ((!imr) >> 8) & csr & (ps2_gs::CSR_SIGNAL | ps2_gs::CSR_FINISH) != 0;
+        let pending_irq = ((!imr) >> 8) & csr & (ps2_gs::CSR_SIGNAL | ps2_gs::CSR_FINISH) != 0;
         if !pending_irq {
             self.join_for_poll(first, now, gs);
         }
