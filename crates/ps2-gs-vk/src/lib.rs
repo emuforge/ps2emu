@@ -23,6 +23,7 @@ mod vulkan;
 mod worker;
 
 use core::any::Any;
+use core::hash::{BuildHasherDefault, Hasher};
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::collections::VecDeque;
@@ -30,6 +31,73 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::{JoinHandle, ThreadId};
+
+/// Fast non-cryptographic Fx-style hasher for internal GPU metadata, render-target,
+/// framebuffer, pipeline, and texture-cache hash maps (avoids per-lookup SipHash).
+#[derive(Default)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517C_C1B7_2722_0A95;
+
+    #[inline(always)]
+    fn mix(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (head, tail) = bytes.split_at(8);
+            self.mix(u64::from_ne_bytes(head.try_into().unwrap()));
+            bytes = tail;
+        }
+        if bytes.len() >= 4 {
+            let (head, tail) = bytes.split_at(4);
+            self.mix(u64::from(u32::from_ne_bytes(head.try_into().unwrap())));
+            bytes = tail;
+        }
+        for &b in bytes {
+            self.mix(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[cfg(any(target_os = "android", target_os = "macos"))]
 use forge_gpu_picture::Frame;
@@ -232,8 +300,8 @@ pub struct VulkanGsBackend {
     pending_picture: Option<mpsc::Receiver<Result<Option<Frame>, String>>>,
 
     // EE-thread RT metadata mirror and CPU-side draw/VRAM batch staging.
-    rt_meta: HashMap<RtKey, RtMeta>,
-    zb_meta: HashMap<ZbKey, ZbMeta>,
+    rt_meta: FastMap<RtKey, RtMeta>,
+    zb_meta: FastMap<ZbKey, ZbMeta>,
     open_targets: Option<OpenTargets>,
     /// The largest vertex Y (12.4) drawn to `open_targets`.
     open_max_sy: i32,
@@ -252,7 +320,7 @@ pub struct VulkanGsBackend {
     /// For more triangles like the last one, without its lists ([`GsBackend::open_triangles`]).
     next_lane: Option<Box<TriangleLane>>,
     /// Render targets with queued draws not yet synced back to `vram_buf`: `(psm, max_height_1x)`.
-    pending_dirty_rts: HashMap<RtKey, (Psm, u32)>,
+    pending_dirty_rts: FastMap<RtKey, (Psm, u32)>,
     /// 512-bit summary mask of VRAM pages covered by any dirty RT in
     /// `pending_dirty_rts` or `rt_meta` (for O(1) `find_overlapping_dirty_rt` rejection).
     dirty_rt_pages: [u64; 8],
@@ -354,8 +422,8 @@ impl VulkanGsBackend {
             dmabuf_pipeline_depth: 1,
             #[cfg(any(target_os = "android", target_os = "macos"))]
             pending_picture: None,
-            rt_meta: HashMap::new(),
-            zb_meta: HashMap::new(),
+            rt_meta: FastMap::default(),
+            zb_meta: FastMap::default(),
             open_targets: None,
             open_max_sy: i32::MIN,
             target_seq: 0,
@@ -369,7 +437,7 @@ impl VulkanGsBackend {
             last_zb_mark: None,
             last_meta: None,
             next_lane: None,
-            pending_dirty_rts: HashMap::new(),
+            pending_dirty_rts: FastMap::default(),
             dirty_rt_pages: [0; 8],
             cmd_run_cursor: 0,
             initial_vram_upload_pending: true,
@@ -550,30 +618,9 @@ impl VulkanGsBackend {
         {
             return self.last_clut_slot;
         }
-        // 4-way unrolled 64-bit lane FNV-1a hash across the lower 256 words
-        // (`h_lo`, directly reused for 8-bit `csa_off == 0` texture keys) and
-        // upper 256 words (`h_full`, used to deduplicate full 512-word slots).
         const PRIME: u64 = 0x0000_0100_0000_01B3;
-        let hash_256 = |slice: &[u32; 256]| -> u64 {
-            let mut h0 = 0xCBF2_9CE4_8422_2325u64;
-            let mut h1 = 0x8422_2325_CBF2_9CE4u64;
-            let mut h2 = 0x9E37_79B9_7F4A_7C15u64;
-            let mut h3 = 0xBF58_476D_1CE4_E5B9u64;
-            for chunk in slice.as_chunks::<8>().0 {
-                let a = u64::from(chunk[0]) | (u64::from(chunk[1]) << 32);
-                let b = u64::from(chunk[2]) | (u64::from(chunk[3]) << 32);
-                let c = u64::from(chunk[4]) | (u64::from(chunk[5]) << 32);
-                let d = u64::from(chunk[6]) | (u64::from(chunk[7]) << 32);
-                h0 = (h0 ^ a).wrapping_mul(PRIME);
-                h1 = (h1 ^ b).wrapping_mul(PRIME);
-                h2 = (h2 ^ c).wrapping_mul(PRIME);
-                h3 = (h3 ^ d).wrapping_mul(PRIME);
-            }
-            ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME))
-                ^ ((h2 ^ h3.rotate_left(31)).wrapping_mul(PRIME))
-        };
-        let h_lo = hash_256(&clut.entries);
-        let h_hi = hash_256(&clut.entries_hi);
+        let h_lo = vulkan::hash_u32_words(&clut.entries);
+        let h_hi = vulkan::hash_u32_words(&clut.entries_hi);
         let h = (h_lo ^ h_hi.rotate_left(23)).wrapping_mul(PRIME);
         for (idx, &(existing, _)) in self.clut_hashes.iter().enumerate() {
             if existing == h {
@@ -625,24 +672,13 @@ impl VulkanGsBackend {
         let first_end = (start + count).min(limit);
         let wrap_len = (start + count).saturating_sub(limit);
         let table = &self.batch.clut_staging[base..base + limit];
-        let mut h0 = 0xCBF2_9CE4_8422_2325u64;
-        let mut h1 = 0x8422_2325_CBF2_9CE4u64;
-        let mut h2 = 0x9E37_79B9_7F4A_7C15u64;
-        let mut h3 = 0xBF58_476D_1CE4_E5B9u64;
-        for slice in [&table[start..first_end], &table[..wrap_len]] {
-            for chunk in slice.as_chunks::<8>().0 {
-                let a = u64::from(chunk[0]) | (u64::from(chunk[1]) << 32);
-                let b = u64::from(chunk[2]) | (u64::from(chunk[3]) << 32);
-                let c = u64::from(chunk[4]) | (u64::from(chunk[5]) << 32);
-                let d = u64::from(chunk[6]) | (u64::from(chunk[7]) << 32);
-                h0 = (h0 ^ a).wrapping_mul(PRIME);
-                h1 = (h1 ^ b).wrapping_mul(PRIME);
-                h2 = (h2 ^ c).wrapping_mul(PRIME);
-                h3 = (h3 ^ d).wrapping_mul(PRIME);
-            }
-        }
-        let h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME))
-            ^ ((h2 ^ h3.rotate_left(31)).wrapping_mul(PRIME));
+        let h_first = vulkan::hash_u32_words(&table[start..first_end]);
+        let h = if wrap_len == 0 {
+            h_first
+        } else {
+            let h_wrap = vulkan::hash_u32_words(&table[..wrap_len]);
+            (h_first ^ h_wrap.rotate_left(23)).wrapping_mul(PRIME)
+        };
         self.last_clut_slice_hash = Some((clut_slot, csa_off, is_16bit_clut, is_4bit, h));
         h
     }
@@ -691,6 +727,10 @@ impl VulkanGsBackend {
     /// hardware color-rendered depth/stencil effects such as `Ct16S -> Z16S`.
     #[inline]
     fn find_color_aliased_depth_rt(&self, zb_key: ZbKey, zpsm: Psm) -> Option<(RtKey, Psm, u32)> {
+        let p = zb_key.zbp_pages as usize;
+        if p >= 512 || (self.dirty_rt_pages[p >> 6] & (1u64 << (p & 63))) == 0 {
+            return None;
+        }
         let rk = RtKey { fbp_pages: zb_key.zbp_pages, fbw_blocks: zb_key.fbw_blocks };
         let z_is_16 = matches!(zpsm, Psm::Z16 | Psm::Z16S);
         let psm_matches = |c_psm: Psm| matches!(c_psm, Psm::Ct16 | Psm::Ct16S) == z_is_16;
@@ -1494,6 +1534,8 @@ impl GsBackend for VulkanGsBackend {
             self.rt_meta.clear();
             self.zb_meta.clear();
             self.open_targets = None;
+            self.last_rt_mark = None;
+            self.last_zb_mark = None;
             self.pending_dirty_rts.clear();
             self.dirty_rt_pages = [0; 8];
             self.active_scale = config.render_scale;
@@ -1695,7 +1737,10 @@ impl GsBackend for VulkanGsBackend {
 
         // If CPU VRAM writes overwrote this RT since its last GPU draw, schedule
         // an inline VRAM -> RT blit inside the same command buffer before drawing.
-        if self.rt_meta.get(&rt_key).is_some_and(|rt| rt.needs_vram_upload) {
+        // Skip the hash lookup on the common case where `rt_key` matches `last_rt_mark`
+        // (every CPU write invalidates `last_rt_mark`).
+        let rt_already_marked = self.last_rt_mark.is_some_and(|(k, _, _)| k == rt_key);
+        if !rt_already_marked && self.rt_meta.get(&rt_key).is_some_and(|rt| rt.needs_vram_upload) {
             self.note_drawn_lines();
             if let Some(rt) = self.rt_meta.get_mut(&rt_key) {
                 rt.needs_vram_upload = false;
@@ -1822,7 +1867,7 @@ impl GsBackend for VulkanGsBackend {
             self.mark_depth_target(zb_key, zpsm, base_depth_write);
             self.last_zb_mark = Some(zb_mark);
         }
-        if !self.rt_meta.contains_key(&rt_key) {
+        if !rt_already_marked && !self.rt_meta.contains_key(&rt_key) {
             self.start_color_target(rt_key, fb_psm);
         }
 

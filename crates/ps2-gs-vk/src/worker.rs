@@ -5,7 +5,6 @@
 //! emulation overlaps Vulkan command recording, VRAM uploads, GPU submission, and
 //! display deinterlacing/readback across two host cores.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -26,10 +25,10 @@ use crate::vulkan::{
     RenderPassBarrierBatch, RenderPassState, VkContext,
 };
 use crate::{
-    CLUT_SLOT_WORDS, DrawRun, FrameCmd, INITIAL_CLUT_SLOTS, INITIAL_IDX_CAP, INITIAL_META_CAP,
-    INITIAL_VTX_CAP, META_BYTES, META_WORDS, RT_HEIGHT_1X, RtKey, SyncTarget, TexCacheKey,
-    TexCacheRef, VTX_BYTES, VTX_WORDS, VulkanGsBackend, ZbKey, pack_u32s, page_range_mask,
-    page_span,
+    CLUT_SLOT_WORDS, DrawRun, FastMap, FrameCmd, INITIAL_CLUT_SLOTS, INITIAL_IDX_CAP,
+    INITIAL_META_CAP, INITIAL_VTX_CAP, META_BYTES, META_WORDS, RT_HEIGHT_1X, RtKey, SyncTarget,
+    TexCacheKey, TexCacheRef, VTX_BYTES, VTX_WORDS, VulkanGsBackend, ZbKey, pack_u32s,
+    page_range_mask, page_span,
 };
 
 /// The lists of a [`FrameBatch`] and the buffers of a [`FrameSlot`] that the GPU reads them from.
@@ -271,10 +270,10 @@ struct TextureCache {
     samplers: [vk::Sampler; 8],
     dummy_tex: Image2D,
     dummy_tex_ds: vk::DescriptorSet,
-    entries: HashMap<TexCacheKey, CachedTex>,
+    entries: FastMap<TexCacheKey, CachedTex>,
     /// Idle `(tw, th)` images + sampler descriptor sets recycled from retired
     /// textures so streaming texture uploads incur zero `vkAllocateMemory` calls.
-    pool: HashMap<(u16, u16), Vec<PooledTex>>,
+    pool: FastMap<(u16, u16), Vec<PooledTex>>,
     pooled_count: usize,
     /// Retired textures tagged with a 2-bit mask of command-buffer slots that
     /// may still reference them (bit 0 = slot 0, bit 1 = slot 1).
@@ -317,8 +316,8 @@ impl TextureCache {
             samplers,
             dummy_tex,
             dummy_tex_ds,
-            entries: HashMap::with_capacity(MAX_CACHED_TEXTURES),
-            pool: HashMap::with_capacity(32),
+            entries: FastMap::with_capacity_and_hasher(MAX_CACHED_TEXTURES, Default::default()),
+            pool: FastMap::with_capacity_and_hasher(32, Default::default()),
             pooled_count: 0,
             retired_tex: Vec::with_capacity(64),
             decode_ds_pool: Vec::with_capacity(64),
@@ -475,9 +474,9 @@ struct GpuWorker {
     cur_slot: usize,
     ds_blit: vk::DescriptorSet,
 
-    color_rts: HashMap<RtKey, ColorRt>,
-    depth_rts: HashMap<ZbKey, DepthRt>,
-    framebuffers: HashMap<(RtKey, ZbKey), vk::Framebuffer>,
+    color_rts: FastMap<RtKey, ColorRt>,
+    depth_rts: FastMap<ZbKey, DepthRt>,
+    framebuffers: FastMap<(RtKey, ZbKey), vk::Framebuffer>,
     dummy_rt: Image2D,
     tex_cache: TextureCache,
 
@@ -755,9 +754,9 @@ impl GpuWorker {
             slots,
             cur_slot: 0,
             ds_blit,
-            color_rts: HashMap::new(),
-            depth_rts: HashMap::new(),
-            framebuffers: HashMap::new(),
+            color_rts: FastMap::default(),
+            depth_rts: FastMap::default(),
+            framebuffers: FastMap::default(),
             dummy_rt,
             tex_cache,
             copy_batch_scratch: Vec::with_capacity(128),
@@ -1327,11 +1326,13 @@ impl GpuWorker {
         }
 
         for rt in self.color_rts.values_mut() {
+            rt.needs_gfx_barrier = false;
             if rt.image.layout == vk::ImageLayout::UNDEFINED {
                 self.ctx.cmd_clear_color_image(&mut rt.image);
             }
         }
         for zb in self.depth_rts.values_mut() {
+            zb.needs_gfx_barrier = false;
             if zb.image.layout == vk::ImageLayout::UNDEFINED {
                 self.ctx.cmd_clear_depth_image(&mut zb.image);
             }
@@ -1339,6 +1340,7 @@ impl GpuWorker {
 
         let live_mask = (1u8 << s) | if self.slots[1 - s].in_flight { 1u8 << (1 - s) } else { 0 };
         let cur_cmd_stamp = self.tex_cache.use_stamp.wrapping_add(1);
+        let mut vram_read_by_gfx = false;
 
         let mut ci = 0usize;
         while ci < batch.frame_cmds.len() {
@@ -1353,6 +1355,10 @@ impl GpuWorker {
                     ci += 1;
                 }
                 FrameCmd::VramCopy { .. } => {
+                    if vram_read_by_gfx {
+                        self.ctx.cmd_vram_war_barrier(&self.vram_buf);
+                        vram_read_by_gfx = false;
+                    }
                     self.copy_batch_scratch.clear();
                     let mut dirty_pages = [0u64; 8];
                     while ci < batch.frame_cmds.len() {
@@ -1388,6 +1394,10 @@ impl GpuWorker {
                     ci += 1;
                 }
                 FrameCmd::SyncRtToVram { rt_key, height_1x, psm } => {
+                    if vram_read_by_gfx {
+                        self.ctx.cmd_vram_war_barrier(&self.vram_buf);
+                        vram_read_by_gfx = false;
+                    }
                     let span = VulkanGsBackend::rt_page_span(rt_key.fbw_blocks, psm, height_1x);
                     let written = page_range_mask(rt_key.fbp_pages, span);
                     self.tex_cache.invalidate_pages(&written, live_mask);
@@ -1398,6 +1408,10 @@ impl GpuWorker {
                     ci += 1;
                 }
                 FrameCmd::SyncDepthToVram { zb_key, height_1x, psm } => {
+                    if vram_read_by_gfx {
+                        self.ctx.cmd_vram_war_barrier(&self.vram_buf);
+                        vram_read_by_gfx = false;
+                    }
                     let span = page_span(zb_key.fbw_blocks, psm, height_1x);
                     let written = page_range_mask(zb_key.zbp_pages, span);
                     self.tex_cache.invalidate_pages(&written, live_mask);
@@ -1626,13 +1640,7 @@ impl GpuWorker {
                         }
                         self.ctx.cmd_end_render_pass();
                     }
-                    self.ctx.cmd_gfx_to_read_barrier();
-                    for rt in self.color_rts.values_mut() {
-                        rt.needs_gfx_barrier = false;
-                    }
-                    for zb in self.depth_rts.values_mut() {
-                        zb.needs_gfx_barrier = false;
-                    }
+                    vram_read_by_gfx = true;
                     ci += 1;
                 }
             }

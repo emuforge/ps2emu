@@ -4,8 +4,9 @@
 //! wrappers with explicit `// SAFETY:` justifications.
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+
+use crate::FastMap;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -395,7 +396,7 @@ pub struct GraphicsPipelines {
     pub layout: vk::PipelineLayout,
     vert_mod: vk::ShaderModule,
     frag_mod: vk::ShaderModule,
-    cache: HashMap<PipelineKey, vk::Pipeline>,
+    cache: FastMap<PipelineKey, vk::Pipeline>,
 }
 
 impl GraphicsPipelines {
@@ -1602,7 +1603,7 @@ impl VkContext {
             layout,
             vert_mod,
             frag_mod,
-            cache: HashMap::new(),
+            cache: FastMap::default(),
         })
     }
 
@@ -2174,40 +2175,27 @@ impl VkContext {
         }
     }
 
-    /// Records a targeted barrier synchronizing graphics render-pass writes
-    /// (color/depth) and fragment-shader VRAM reads (WAR) for subsequent
-    /// fragment/compute/transfer/render-pass stages.
-    pub fn cmd_gfx_to_read_barrier(&self) {
-        let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            )
-            .dst_access_mask(
-                vk::AccessFlags::SHADER_READ
-                    | vk::AccessFlags::SHADER_WRITE
-                    | vk::AccessFlags::TRANSFER_READ
-                    | vk::AccessFlags::TRANSFER_WRITE
-                    | vk::AccessFlags::COLOR_ATTACHMENT_READ
-                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            )];
-        // SAFETY: `self.cmd_buf` is in recording state outside a render pass.
+    /// Records a targeted WAR barrier on `vram_buf` ensuring prior fragment/compute
+    /// shader reads from VRAM complete before subsequent transfer or compute writes
+    /// overwrite `vram_buf` (without flushing color or depth attachment caches).
+    pub fn cmd_vram_war_barrier(&self, vram_buf: &Buffer) {
+        let barrier = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(vram_buf.handle)
+            .offset(0)
+            .size(vk::WHOLE_SIZE)];
+        // SAFETY: `self.cmd_buf` is in recording state outside a render pass and `vram_buf` is valid.
         unsafe {
             self.device.cmd_pipeline_barrier(
                 self.cmd_buf,
-                vk::PipelineStageFlags::FRAGMENT_SHADER
-                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                vk::PipelineStageFlags::FRAGMENT_SHADER
-                    | vk::PipelineStageFlags::COMPUTE_SHADER
-                    | vk::PipelineStageFlags::TRANSFER
-                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
-                &barrier,
                 &[],
+                &barrier,
                 &[],
             );
         }
@@ -3112,4 +3100,63 @@ pub(crate) fn fence_staging_writes() {
     unsafe {
         core::arch::x86_64::_mm_sfence();
     }
+}
+
+/// Fast 64-bit hash over a slice of `u32` CLUT entries, using ARM64 hardware
+/// CRC32C (`__crc32cd`) when supported and falling back to 4-way unrolled 64-bit
+/// FNV-1a otherwise. Used strictly for in-memory CLUT/texture-cache deduplication.
+#[inline]
+pub(crate) fn hash_u32_words(words: &[u32]) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: Runtime feature check confirmed ARMv8 CRC32 support.
+            return unsafe { hash_u32_words_a64_crc(words) };
+        }
+    }
+    hash_u32_words_fnv(words)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn hash_u32_words_a64_crc(words: &[u32]) -> u64 {
+    use core::arch::aarch64::{__crc32cd, __crc32cw};
+    let mut h0 = 0xCBF2_9CE4u32;
+    let mut h1 = 0x8422_2325u32;
+    let (chunks, rem) = words.as_chunks::<4>();
+    for c in chunks {
+        let a = u64::from(c[0]) | (u64::from(c[1]) << 32);
+        let b = u64::from(c[2]) | (u64::from(c[3]) << 32);
+        h0 = __crc32cd(h0, a);
+        h1 = __crc32cd(h1, b);
+    }
+    for &w in rem {
+        h0 = __crc32cw(h0, w);
+    }
+    u64::from(h0) | (u64::from(h1) << 32)
+}
+
+#[inline]
+fn hash_u32_words_fnv(words: &[u32]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01B3;
+    let mut h0 = 0xCBF2_9CE4_8422_2325u64;
+    let mut h1 = 0x8422_2325_CBF2_9CE4u64;
+    let mut h2 = 0x9E37_79B9_7F4A_7C15u64;
+    let mut h3 = 0xBF58_476D_1CE4_E5B9u64;
+    let (chunks, rem) = words.as_chunks::<8>();
+    for chunk in chunks {
+        let a = u64::from(chunk[0]) | (u64::from(chunk[1]) << 32);
+        let b = u64::from(chunk[2]) | (u64::from(chunk[3]) << 32);
+        let c = u64::from(chunk[4]) | (u64::from(chunk[5]) << 32);
+        let d = u64::from(chunk[6]) | (u64::from(chunk[7]) << 32);
+        h0 = (h0 ^ a).wrapping_mul(PRIME);
+        h1 = (h1 ^ b).wrapping_mul(PRIME);
+        h2 = (h2 ^ c).wrapping_mul(PRIME);
+        h3 = (h3 ^ d).wrapping_mul(PRIME);
+    }
+    for &w in rem {
+        h0 = (h0 ^ u64::from(w)).wrapping_mul(PRIME);
+    }
+    ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME))
+        ^ ((h2 ^ h3.rotate_left(31)).wrapping_mul(PRIME))
 }
