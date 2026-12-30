@@ -802,6 +802,74 @@ both 512-frame and 960-frame audio periods):
   N97 system do not measure external VA-API encoder contention, discrete GPUs, or higher internal
   resolutions.
 
+### ARM64 JIT, VIF1 streaming, mobile TBDR Vulkan, and division-free scheduler rounds (`f910ae6` to `5e44439`)
+
+Five bit-exact optimization rounds targeting ARM64 (Apple Silicon / Android) and shared core paths,
+preserving `#![forbid(unsafe_code)]` across all safe core crates:
+
+1. **AArch64 deferred `VCALLMS` fusion and VU0 `min_commit_at` fast paths (`f910ae6`; `ps2-ee-jit`, `ps2-vu-jit`):**
+   - Ported deferred `VCALLMS` with temporary `REG_LIM` clamping and fused `vu0_start_and_exec_cop2`
+     into `ps2-ee-jit/src/jit_a64.rs`.
+   - Replaced `HashMap<u16, ReleaseAtEnd>` with a flat `Vec<ReleaseAtEnd>`, implemented real
+     `code_has_m_bit` / `vu0_has_m_bit` scanning, and ported `min_commit_at` flag-commit fast paths
+     in `ps2-vu-jit/src/jit_a64.rs` (eliminating `FmacPipe::advance_by` from Apple M2 sampling).
+2. **Zero-copy VIF1 FIFO borrow, O(1) refill math, and stride-1 slice unpacks (`e2f7dad`; `ps2-vif`):**
+   - Replaced the per-call 256-byte `self.fifo` copy in `Vif::run_stream` with a zero-copy borrow via
+     disjoint field references (`StreamRegs`).
+   - Replaced runtime hardware divisions in `Unit::read` and `stream_unpack` with division-free
+     `ReadRate` / shift dispatch and an O(1) closed-form fast path in `Progress::advance` when every
+     refill tops the 16-quadword FIFO back to full.
+   - Added contiguous non-wrapping slice writes (`write_chunks_stride1`) with `[u32; 4]` lane merges
+     so LLVM auto-vectorizes stride-1 unpacks in safe Rust.
+3. **Mobile TBDR Vulkan barriers, `FxHashMap`, O(1) draw-meta guards, and ARM64 CRC32 CLUT hashing (`714d91d`; `ps2-gs-vk`):**
+   - Replaced default SipHash `HashMap` instances across `VulkanGsBackend`, `GpuWorker`,
+     `TextureCache`, and `GraphicsPipelines` with a zero-dependency `FxHasher`-backed `FastMap`.
+   - Added O(1) `dirty_rt_pages` early-out in `find_color_aliased_depth_rt` and `last_rt_mark`
+     fast-path guards in `on_draw` to skip repeated hash lookups on steady render targets.
+   - Replaced the unconditional global `cmd_gfx_to_read_barrier()` after every `FrameCmd::DrawRuns`
+     with a lazy `vram_buf`-scoped WAR `VkBufferMemoryBarrier` (`cmd_vram_war_barrier`) emitted only
+     before subsequent `VramCopy` / `SyncRtToVram` / `SyncDepthToVram` writes, avoiding unnecessary
+     mobile TBDR color/depth tile flushes.
+   - Added ARM64 hardware CRC32C (`__crc32cd`, runtime-detected via `crc`) for CLUT deduplication
+     and active-slice texture-cache hashing in `vulkan::hash_u32_words`.
+4. **Inline AArch64 COP1 `DIV.S`/`SQRT.S`/`RSQRT.S`, unaligned load/store pair fusion, and VU0 `entry_reads` (`c4bf05c`; `ps2-ee-jit`, `ps2-vu-jit`):**
+   - Inlined bit-exact AArch64 `f64` `FSQRT.D`/`FDIV.D` fast paths for COP1 `DIV.S`, `SQRT.S`
+     (reading `ft`), and `RSQRT.S` with near-midpoint and overflow/underflow cold fallbacks.
+   - Fused adjacent MIPS unaligned load/store pairs (`LWL+LWR`, `LDL+LDR`, `SWL+SWR`, `SDL+SDR` in
+     either order) into single native AArch64 unaligned `LDRSW`/`LDR`/`STR` instructions within
+     non-page-crossing RAM.
+   - Ported `entry_reads` FMAC hazard bitmask filtering to `ps2-vu-jit/src/jit_a64.rs` so
+     non-colliding pending hazards stay on `run_vu0_single_block_fast`.
+5. **Division-free IOP timer and DMAC turn fast paths (`5e44439`; `ps2-iop`, `ps2-bus`):**
+   - Added `< den` and `< 2 * den` fast paths before 64-bit hardware division in
+     `ps2_iop::timers::Timer::advance`, and power-of-two bitmask fast paths for 2-channel and
+     4-channel turns in `ps2_bus::dmac::channel_on_turn`.
+
+Measured in alternating A/B runs against baseline `4e2c82b` (`ps2emu-dev run --load-state`, 180
+frames, 2x Vulkan pixel-identical PPM verified at frame 60, identical final EE RAM hashes):
+
+| Host & Scene | Baseline (`4e2c82b`) | Optimized (`5e44439`) | Parity |
+|---|---|---|---|
+| Apple M2 (macOS ARM64, MoltenVK) Soulcalibur II 1x (`vk_1x`) | `9.61–9.66 ms/f` procCPU (`9.14 ms/f` steady) | **`9.43–9.45 ms/f` procCPU (`-2.1%` CPU)** | RAM `1c87334e2a143d28`, PPM identical |
+| Apple M2 (macOS ARM64, MoltenVK) Soulcalibur II 2x (`vk_2x`) | `9.69–9.70 ms/f` procCPU (`10.15 ms/f` steady) | **`9.47–9.48 ms/f` procCPU (`-2.3%` CPU, `10.06 ms/f` steady)** | RAM `1c87334e2a143d28`, PPM identical |
+| Linux `x86_64` (Ryzen 9 5950X, Vulkan) Soulcalibur II 2x | `34.47B` retired insns | **`34.28B` retired insns (`-189M` insns)** | RAM `78fcf967c63d2932`, PPM identical |
+| Linux `x86_64` (Ryzen 9 5950X, Vulkan) Grand Theft Auto III 2x | `1.22–1.23 ms/f` procCPU (`2.18–2.25B` cyc) | **`1.18–1.20 ms/f` procCPU (`-2.5%` cyc)** | RAM `94c9ded33eed7d5f`, PPM identical |
+
+- **Experiments tested and rejected during this series:**
+  - Enabling 16 KiB host-page `FastmemArena` on Apple M2 (`fastmem_page_size() <= 16384`) was
+    **5.7% slower** (`9.66 -> 10.26 ms/f` procCPU) because disabling `bases.rs` base-register groups
+    while adding 16 KiB false-shared `SIGBUS`/backpatch traps outweighed fastmem savings.
+  - Triplicating `ps2_vif::stream::Target::all` across all stride modes bloated `Target::unpack`
+    code size and regressed Apple M2 CPU time; keeping the specialization scoped to `src.more`
+    stride-1 delivered the net win.
+  - Recording a per-vertex ADC bitmask in `ps2_gs::Gs::add_strip_of` added `+121M` retired
+    instructions because most strips have zero ADC skips; reverted.
+  - Enlarging `ps2_core::gfx::Reply` with a recycled `Vec<Batch>` for `Msg::RunMany` regressed
+    Apple M2 CPU time (`+0.04 ms/f`) due to larger per-reply copies across 53k batches; reverted.
+- **What these numbers do not show:** Apple M2 uses MoltenVK over Apple TBDR silicon rather than a
+  mobile Android Mali/Adreno driver; on-device Android APK A/B measurements remain to be collected
+  against the saved `4e2c82b` baseline APK.
+
 ## Android: performance hints and pictures without a copy
 
 The threads that a frame waits for (`ps2emu-worker`, `ps2-gs-vk`, `ps2-vu1-gif` and the app's) are in
