@@ -130,6 +130,18 @@ mod stub {
             false
         }
 
+        /// Installs a frame-scoped fastmem guard (no-op on unsupported hosts).
+        pub fn begin_frame_fastmem(&mut self, _arena_base: Option<*mut u8>) {}
+
+        /// Releases any frame-scoped fastmem guard (no-op on unsupported hosts).
+        pub fn end_frame_fastmem(&mut self) {}
+
+        /// Runs `f` inside a frame FP-control scope (no-op on unsupported hosts).
+        #[inline]
+        pub fn with_vu_fpcr_scope<R>(_active: bool, f: impl FnOnce() -> R) -> R {
+            f()
+        }
+
         /// Invalidates any compiled blocks on 4 KiB pages marked in `dirty`.
         pub fn invalidate_dirty_pages(&mut self, _dirty: &[u64; 128]) {}
 

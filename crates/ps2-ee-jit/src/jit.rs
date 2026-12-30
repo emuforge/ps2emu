@@ -1247,6 +1247,18 @@ impl EeJit {
         self.fast_math
     }
 
+    /// Installs a frame-scoped fastmem guard (no-op on x86_64).
+    pub fn begin_frame_fastmem(&mut self, _arena_base: Option<*mut u8>) {}
+
+    /// Releases any frame-scoped fastmem guard (no-op on x86_64).
+    pub fn end_frame_fastmem(&mut self) {}
+
+    /// Runs `f` inside a frame FP-control scope (no-op on x86_64).
+    #[inline]
+    pub fn with_vu_fpcr_scope<R>(_active: bool, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+
     /// Returns diagnostic statistics accumulated by this JIT instance.
     #[must_use]
     pub const fn stats(&self) -> JitStats {

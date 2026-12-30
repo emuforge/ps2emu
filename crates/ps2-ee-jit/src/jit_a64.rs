@@ -1071,6 +1071,8 @@ pub struct EeJit {
     dirty_prot_pages: Vec<usize>,
     /// Currently enabled fastmem alias window mask (`KUSEG|UNCACHED|ACCEL|KSEG|SPR`).
     arena_window_mask: u8,
+    /// Optional frame-scoped fastmem fault guard (dropped before `ctx`).
+    active_fastmem_guard: Option<(*mut u8, FastmemGuard)>,
     ctx: Box<JitContext>,
     asm: Asm,
     cached_tlb_ctx: u64,
@@ -1240,6 +1242,7 @@ impl EeJit {
             host_page_is_ro: Vec::new(),
             dirty_prot_pages: Vec::new(),
             arena_window_mask: 0x17,
+            active_fastmem_guard: None,
             ctx,
             asm,
             cached_tlb_ctx: u64::MAX,
@@ -1275,6 +1278,57 @@ impl EeJit {
     #[must_use]
     pub const fn fast_math(&self) -> bool {
         self.fast_math
+    }
+
+    /// Installs a frame-scoped fastmem `SIGSEGV` guard so repeated `run_slice`
+    /// calls in a frame avoid per-slice TLS guard churn.
+    pub fn begin_frame_fastmem(&mut self, arena_base: Option<*mut u8>) {
+        if let Some(base) = arena_base {
+            if self.active_fastmem_guard.as_ref().is_some_and(|(b, _)| *b == base) {
+                return;
+            }
+            let ctx_guard_ptr: *mut () = (&raw mut *self.ctx).cast();
+            // SAFETY: `self.ctx` is boxed at a stable heap address and declared
+            // after `active_fastmem_guard` so the guard always drops before `ctx`.
+            self.active_fastmem_guard =
+                unsafe { FastmemGuard::enter(base, fastmem_fault_callback, ctx_guard_ptr).ok() }
+                    .map(|g| (base, g));
+        } else {
+            self.active_fastmem_guard = None;
+        }
+    }
+
+    /// Releases any active frame-scoped fastmem guard.
+    pub fn end_frame_fastmem(&mut self) {
+        self.active_fastmem_guard = None;
+    }
+
+    /// Executes `f` with hardware `VU_FPCR` (`DN|FZ|RTZ`) active on the current
+    /// thread when `active` is `true`, restoring the host `FPCR` on exit or panic.
+    pub fn with_vu_fpcr_scope<R>(active: bool, f: impl FnOnce() -> R) -> R {
+        if !active {
+            return f();
+        }
+        struct FpcrRestore(u64);
+        impl Drop for FpcrRestore {
+            #[inline]
+            fn drop(&mut self) {
+                // SAFETY: Restoring the thread's prior `FPCR` only affects local FP state.
+                unsafe { core::arch::asm!("msr fpcr, {}", in(reg) self.0, options(nomem, nostack)) }
+            }
+        }
+        let saved: u64;
+        // SAFETY: Reading `FPCR` has no side effects.
+        unsafe { core::arch::asm!("mrs {}, fpcr", out(reg) saved, options(nomem, nostack)) };
+        let vu_fpcr = u64::from(VU_FPCR_HI16) << 16;
+        if (saved as u32) != (vu_fpcr as u32) {
+            // SAFETY: Switching `FPCR` to `DN|FZ|RTZ` is scoped by `FpcrRestore`.
+            unsafe { core::arch::asm!("msr fpcr, {}", in(reg) vu_fpcr, options(nomem, nostack)) };
+            let _restore = FpcrRestore(saved);
+            f()
+        } else {
+            f()
+        }
     }
 
     /// Enables or disables automatic wait-loop round skipping (used by tests).
@@ -1701,20 +1755,25 @@ impl EeJit {
 
         {
             let ctx = &mut *self.ctx;
-            ctx.cop2_helper = jit_cop2_helper::<B> as *const () as *const u8;
-            ctx.lqc2_helper = jit_lqc2_helper::<B> as *const () as *const u8;
-            ctx.sqc2_helper = jit_sqc2_helper::<B> as *const () as *const u8;
-            ctx.io_load_helper = jit_io_load_helper::<B> as *const () as *const u8;
-            ctx.io_store_helper = jit_io_store_helper::<B> as *const () as *const u8;
+            let cop2_fn = jit_cop2_helper::<B> as *const () as *const u8;
+            if ctx.cop2_helper != cop2_fn {
+                ctx.cop2_helper = cop2_fn;
+                ctx.lqc2_helper = jit_lqc2_helper::<B> as *const () as *const u8;
+                ctx.sqc2_helper = jit_sqc2_helper::<B> as *const () as *const u8;
+                ctx.io_load_helper = jit_io_load_helper::<B> as *const () as *const u8;
+                ctx.io_store_helper = jit_io_store_helper::<B> as *const () as *const u8;
+            }
             ctx.stop_pc0 = stop_pc0;
             ctx.stop_pc1 = stop_pc1;
             ctx.no_stop_pc = u8::from(no_stop_pc);
         }
 
-        // Install the thread-local fastmem fault handler ONCE per `run_slice`
-        // rather than per block entry.
+        // Install the thread-local fastmem fault handler only if no matching
+        // frame-scoped guard is already active.
         let ctx_guard_ptr: *mut () = (&raw mut *self.ctx).cast();
-        let _fastmem_guard = if let Some(base) = arena_base {
+        let _fastmem_guard = if let Some(base) = arena_base
+            && !self.active_fastmem_guard.as_ref().is_some_and(|(b, _)| *b == base)
+        {
             // SAFETY: `self.ctx` is boxed at a stable heap address for the entire
             // duration of `run_slice`, and `fastmem_fault_callback` is async-signal-safe.
             unsafe { FastmemGuard::enter(base, fastmem_fault_callback, ctx_guard_ptr).ok() }
@@ -2637,11 +2696,16 @@ fn emit_trampolines(
     code: &mut CodeMemory,
     asm: &mut Asm,
 ) -> Result<(EnterFn, *const u8, *const u8, *const u8), String> {
-    // 1. Exit trampoline: save X22 -> ctx.cycles, restore host FPCR & X19..X30, ret.
+    // 1. Exit trampoline: save X22 -> ctx.cycles, restore host FPCR (only if changed) & X19..X30, ret.
     asm.clear();
     asm.str64_imm(REG_CYC, REG_CTX, OFF_CYCLES);
     asm.ldr64_imm(SCR0, Reg::SP, 96);
+    asm.movz64(SCR1, VU_FPCR_HI16, 16);
+    let lbl_skip_restore_fpcr = asm.new_label();
+    asm.cmp_reg32(SCR0, SCR1);
+    asm.b_cond(Cond::Eq, lbl_skip_restore_fpcr);
     asm.msr_fpcr(SCR0);
+    asm.bind(lbl_skip_restore_fpcr);
     asm.ldp64_imm(Reg::X19, Reg::X20, Reg::SP, 16);
     asm.ldp64_imm(Reg::X21, Reg::X22, Reg::SP, 32);
     asm.ldp64_imm(Reg::X23, Reg::X24, Reg::SP, 48);
@@ -2691,8 +2755,12 @@ fn emit_trampolines(
     asm.stp64_imm(Reg::X27, Reg::X28, Reg::SP, 80);
     asm.mrs_fpcr(SCR4);
     asm.str64_imm(SCR4, Reg::SP, 96);
-    asm.movz64(SCR4, VU_FPCR_HI16, 16);
-    asm.msr_fpcr(SCR4);
+    asm.movz64(SCR5, VU_FPCR_HI16, 16);
+    let lbl_skip_set_fpcr = asm.new_label();
+    asm.cmp_reg32(SCR4, SCR5);
+    asm.b_cond(Cond::Eq, lbl_skip_set_fpcr);
+    asm.msr_fpcr(SCR5);
+    asm.bind(lbl_skip_set_fpcr);
     asm.mov_reg64(REG_CTX, Reg::X0);
     asm.ldr64_imm(REG_GPR, REG_CTX, OFF_GPR_PTR);
     asm.ldr64_imm(REG_RAM, REG_CTX, OFF_ARENA_PTR);
@@ -2713,12 +2781,22 @@ fn emit_trampolines(
 /// all callee-saved registers (`X19..=X28`).
 #[inline]
 fn emit_blr_with_host_fpcr(a: &mut Asm, helper_off: u32) {
+    let lbl_skip_pre = a.new_label();
+    let lbl_skip_post = a.new_label();
     a.ldr64_imm(Reg::X17, Reg::SP, 96);
+    a.movz64(SCR_TMP, VU_FPCR_HI16, 16);
+    a.cmp_reg32(Reg::X17, SCR_TMP);
+    a.b_cond(Cond::Eq, lbl_skip_pre);
     a.msr_fpcr(Reg::X17);
+    a.bind(lbl_skip_pre);
     a.ldr64_imm(SCR_TMP, REG_CTX, helper_off);
     a.blr(SCR_TMP);
-    a.movz64(Reg::X17, VU_FPCR_HI16, 16);
-    a.msr_fpcr(Reg::X17);
+    a.ldr64_imm(Reg::X17, Reg::SP, 96);
+    a.movz64(SCR_TMP, VU_FPCR_HI16, 16);
+    a.cmp_reg32(Reg::X17, SCR_TMP);
+    a.b_cond(Cond::Eq, lbl_skip_post);
+    a.msr_fpcr(SCR_TMP);
+    a.bind(lbl_skip_post);
 }
 
 #[inline]

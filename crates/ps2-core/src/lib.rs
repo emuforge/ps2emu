@@ -5292,19 +5292,34 @@ impl Machine {
     /// using the machine's own hardware DMA peers.
     pub fn run_ee_until(&mut self, target: Cycle) -> Cycle {
         self.gfx_leave();
-        self.ee.at = self.now;
-        self.sync_ee_signals();
-        self.refresh_deadline();
-        if self.deadline.reached(self.now) {
-            self.catch_up_due();
+        let arena_base = (self.cpu_mode == CpuMode::Jit && self.bus.fastmem_page_size() <= 4096)
+            .then(|| ps2_types::bus::EeBus::fastmem_arena_base(&mut self.bus))
+            .flatten();
+        if self.cpu_mode == CpuMode::Jit
+            && let Some(jit) = self.ee_jit.get_or_init()
+        {
+            jit.begin_frame_fastmem(arena_base);
         }
-        while self.now < target {
-            let reached = self.run_ee_slice(target, u32::MAX, u32::MAX, None);
-            self.now = reached;
+        let keep_fpcr =
+            self.cpu_mode == CpuMode::Jit && self.gfx.away && self.gfx.mode == GfxMode::Threaded;
+        ps2_ee_jit::EeJit::with_vu_fpcr_scope(keep_fpcr, || {
             self.ee.at = self.now;
+            self.sync_ee_signals();
+            self.refresh_deadline();
             if self.deadline.reached(self.now) {
                 self.catch_up_due();
             }
+            while self.now < target {
+                let reached = self.run_ee_slice(target, u32::MAX, u32::MAX, None);
+                self.now = reached;
+                self.ee.at = self.now;
+                if self.deadline.reached(self.now) {
+                    self.catch_up_due();
+                }
+            }
+        });
+        if let Some(jit) = self.ee_jit.jit.as_deref_mut() {
+            jit.end_frame_fastmem();
         }
         self.gfx_home();
         self.now
@@ -5404,7 +5419,22 @@ impl Machine {
         if external_peers.is_none() {
             self.gfx_leave();
         }
-        let summary = self.run_headless_loop(opts, external_peers);
+        let arena_base = (self.cpu_mode == CpuMode::Jit && self.bus.fastmem_page_size() <= 4096)
+            .then(|| ps2_types::bus::EeBus::fastmem_arena_base(&mut self.bus))
+            .flatten();
+        if self.cpu_mode == CpuMode::Jit
+            && let Some(jit) = self.ee_jit.get_or_init()
+        {
+            jit.begin_frame_fastmem(arena_base);
+        }
+        let keep_fpcr =
+            self.cpu_mode == CpuMode::Jit && self.gfx.away && self.gfx.mode == GfxMode::Threaded;
+        let summary = ps2_ee_jit::EeJit::with_vu_fpcr_scope(keep_fpcr, || {
+            self.run_headless_loop(opts, external_peers)
+        });
+        if let Some(jit) = self.ee_jit.jit.as_deref_mut() {
+            jit.end_frame_fastmem();
+        }
         self.gfx_home();
         summary
     }
