@@ -994,6 +994,10 @@ struct BlockGuards {
     fpu_cold: Vec<FpuCold>,
     /// Cold COP2 slow-path stubs emitted at the end of the block.
     cop2_cold: Vec<Cop2ColdStub>,
+    /// Whether fast approximate COP1/COP2 math is active for this block.
+    fast_math: bool,
+    /// Bitmask of instruction indices in the block whose COP2 FMAC MAC/Status flags are dead.
+    cop2_skip_flags: u64,
     cu1_checked: bool,
     cu2_checked: bool,
     cop0_checked: bool,
@@ -1045,6 +1049,7 @@ pub struct EeJit {
     has_uncached_blocks: bool,
     has_nonlinear_blocks: bool,
     compiled_no_stop_pc: bool,
+    fast_math: bool,
     code_page_summary: [u64; 2],
     stats: JitStats,
 }
@@ -1213,6 +1218,7 @@ impl EeJit {
             has_uncached_blocks: false,
             has_nonlinear_blocks: false,
             compiled_no_stop_pc: true,
+            fast_math: false,
             code_page_summary: [0; 2],
             stats: JitStats::default(),
         })
@@ -1227,13 +1233,19 @@ impl EeJit {
         stats
     }
 
-    /// Enables or disables fast approximate COP1/COP2 math (no-op on AArch64).
-    pub fn set_fast_math(&mut self, _on: bool) {}
+    /// Enables or disables fast approximate COP1/COP2 math (direct IEEE NEON +
+    /// `exp == 255` guard and dead COP2 MAC/Status flag elimination).
+    pub fn set_fast_math(&mut self, on: bool) {
+        if self.fast_math != on {
+            self.fast_math = on;
+            self.invalidate_all();
+        }
+    }
 
     /// Returns whether fast approximate COP1/COP2 math is enabled.
     #[must_use]
     pub const fn fast_math(&self) -> bool {
-        false
+        self.fast_math
     }
 
     /// Enables or disables automatic wait-loop round skipping (used by tests).
@@ -2196,10 +2208,14 @@ impl EeJit {
         };
 
         let mut ra = EeRegAlloc::analyze(&words[..count], ends_with_branch, is_self_loop_candidate);
+        let cop2_skip_flags =
+            if self.fast_math { compute_cop2_skip_flags(&words[..body_len]) } else { 0 };
         let mut guards = BlockGuards {
             kuseg_ram: (self.cached_fast_flags & FAST_KUSEG_RAM) != 0,
             is_kernel: start_pc >= 0x8000_0000,
             use_fastmem: self.use_fastmem,
+            fast_math: self.fast_math,
+            cop2_skip_flags,
             ..BlockGuards::default()
         };
         if !guards.use_fastmem {
@@ -3657,7 +3673,10 @@ fn emit_inline_insn(
                         emit_tst_mask32(a, SCR0, u32::from(unless), SCR1);
                         a.b_cond(Cond::Ne, lbl_helper);
                     }
-                    emit_cop2_neon(a, w.0, lbl_helper, ra);
+                    let skip_flags = !in_delay_slot
+                        && guards.fast_math
+                        && ((guards.cop2_skip_flags >> cycles_before) & 1 != 0);
+                    emit_cop2_neon(a, w.0, lbl_helper, skip_flags, ra);
                     let valid_after = ra.valid_mask;
                     a.bind(lbl_cop2_done);
                     guards.cop2_cold.push(Cop2ColdStub {
@@ -4942,6 +4961,55 @@ fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards) {
     let lbl_clear = a.new_label();
     let lbl_done = a.new_label();
 
+    if guards.fast_math {
+        a.ldr64_imm(SCR5, REG_CTX, OFF_FPU_F_PTR);
+        a.ldr_s_imm(VReg::V0, SCR5, (fs as u32) * 4);
+        a.ldr_s_imm(VReg::V1, SCR5, (ft as u32) * 4);
+        match (multiplies, adds, subtract) {
+            (false, true, false) => a.fadd_s(VReg::V0, VReg::V0, VReg::V1),
+            (false, true, true) => a.fsub_s(VReg::V0, VReg::V0, VReg::V1),
+            (true, false, _) => a.fmul_s(VReg::V0, VReg::V0, VReg::V1),
+            (true, true, false) => {
+                a.fmul_s(VReg::V0, VReg::V0, VReg::V1);
+                a.ldr_s_imm(VReg::V1, REG_CTX, OFF_FPU_ACC);
+                a.fadd_s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            (true, true, true) => {
+                a.fmul_s(VReg::V1, VReg::V0, VReg::V1);
+                a.ldr_s_imm(VReg::V0, REG_CTX, OFF_FPU_ACC);
+                a.fsub_s(VReg::V0, VReg::V0, VReg::V1);
+            }
+            _ => unreachable!(),
+        }
+        // Guard against exp == 255 / Inf / NaN / overflow without touching normal zeros.
+        a.fmov_s_to_w(SCR0, VReg::V0);
+        a.add_reg32(SCR1, SCR0, SCR0);
+        a.mov_imm32(SCR2, 0xFEFF_FFFC);
+        a.cmp_reg32(SCR1, SCR2);
+        a.b_cond(Cond::Hi, lbl_helper);
+        if to_acc {
+            a.str_s_imm(VReg::V0, REG_CTX, OFF_FPU_ACC);
+        } else {
+            a.str_s_imm(VReg::V0, SCR5, (fd as u32) * 4);
+        }
+        a.ldr32_imm(SCR2, REG_CTX, OFF_FCR31);
+        let _ = a.try_tst_imm32(SCR2, ps2_ee::cop1::FCR31_CAUSE_MASK);
+        a.b_cond(Cond::Ne, lbl_clear);
+        a.bind(lbl_done);
+        guards.fpu_cold.push(FpuCold::Fmac(Box::new(FmacCold {
+            w,
+            lbl_helper,
+            carry: None,
+            lbl_clear,
+            lbl_done,
+            product: None,
+            sum: None,
+            dirty_mask: ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK,
+            valid_mask: ra.valid_mask & CALLER_SAVED_SLOT_MASK,
+        })));
+        return;
+    }
+
     a.ldr64_imm(SCR5, REG_CTX, OFF_FPU_F_PTR);
     a.ldr32_imm(SCR0, SCR5, (fs as u32) * 4);
     a.ldr32_imm(SCR1, SCR5, (ft as u32) * 4);
@@ -5180,14 +5248,68 @@ fn emit_and_mask32(a: &mut Asm, reg: Reg, mask: u32, tmp: Reg) {
     }
 }
 
+/// Computes a bitmask of instruction indices in `words` whose COP2 FMAC
+/// `mac_flags`/`status_flags` updates are dead (overwritten by a later COP2 FMAC
+/// in the same block before any `CFC2(16/17)`, `CTC2(16)`, `VCALLMS`, non-inlineable
+/// COP2 op, or block exit can observe them).
+fn compute_cop2_skip_flags(words: &[u32]) -> u64 {
+    let mut skip = 0u64;
+    let mut flags_live = true;
+    for (i, &raw) in words.iter().enumerate().rev() {
+        let w = Word(raw);
+        if w.op() != op::COP2 {
+            continue;
+        }
+        let fmt = ((raw >> 21) & 0x1F) as u8;
+        let rd = ((raw >> 11) & 0x1F) as u8;
+        match fmt {
+            0x02 if matches!(rd, 16 | 17) => flags_live = true,
+            0x06 if rd == 16 => flags_live = true,
+            0x01 | 0x02 | 0x05 | 0x06 => {
+                if cop2_inline_unless(raw).is_none() {
+                    flags_live = true;
+                }
+            }
+            0x10..=0x1F => {
+                let func = (raw & 0x3F) as u8;
+                let is_fmac = if func < 0x3C {
+                    func <= 0x2F && !matches!(func, 0x10..=0x17 | 0x1D | 0x1F | 0x2B | 0x2F)
+                } else {
+                    let op2 = (func & 3) | ((((raw >> 6) & 0x1F) as u8) << 2);
+                    matches!(op2, 0x00..=0x2A | 0x2C..=0x2E)
+                };
+                if is_fmac {
+                    if !flags_live {
+                        skip |= 1u64 << i;
+                    }
+                    flags_live = false;
+                } else if is_vcallms(raw) || cop2_inline_unless(raw).is_none() {
+                    flags_live = true;
+                }
+            }
+            _ => flags_live = true,
+        }
+    }
+    skip
+}
+
 /// Guards a 128-bit NEON FMAC result `val` against IEEE overflow/Inf/NaN or PS2
 /// finite `exp == 0xFF` (`|val| > 0x7F7F_FFFE`) in any active lane of `dest`
 /// (jumping to `lbl_helper` BEFORE writing `vf`/`acc`), then updates
-/// `vu0.mac_flags` (`Z`, `S`, `O=0`) and `vu0.status_flags`.
+/// `vu0.mac_flags` (`Z`, `S`, `O=0`) and `vu0.status_flags` unless `skip_flags`.
 /// Preserves `val` and `SCR5` (`vu0_vf_ptr`); uses caller-saved `V3..=V6` only.
-fn emit_vu0_guard_and_flags(a: &mut Asm, val: VReg, dest: u8, lbl_helper: Label) {
+fn emit_vu0_guard_and_flags(
+    a: &mut Asm,
+    val: VReg,
+    dest: u8,
+    lbl_helper: Label,
+    skip_flags: bool,
+) {
     let d = u32::from(dest & 0x0F);
     if d == 0 {
+        if skip_flags {
+            return;
+        }
         a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_MAC_PTR);
         a.strh_imm(Reg::Xzr, SCR2, 0);
         a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_STATUS_PTR);
@@ -5212,6 +5334,10 @@ fn emit_vu0_guard_and_flags(a: &mut Asm, val: VReg, dest: u8, lbl_helper: Label)
     } else {
         emit_tst_mask32(a, SCR0, d, SCR1);
         a.b_cond(Cond::Ne, lbl_helper);
+    }
+
+    if skip_flags {
+        return;
     }
 
     // 2. Zero (`Z`, bits 3..0) and Sign (`S`, bits 7..4) in PS2 x..w order fused into
@@ -5289,7 +5415,13 @@ fn emit_cop2_ps2_minmax(a: &mut Asm, is_min: bool) {
 /// Emits native AArch64 + 128-bit NEON for an inlineable VU0 COP2 macro-mode
 /// instruction directly against `ctx.vu0_*_ptr` (called only when `vu0_idle != 0`).
 /// Uses caller-saved `V0..=V7` only; never touches `V8..=V15` or `X18`.
-fn emit_cop2_neon(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc) {
+fn emit_cop2_neon(
+    a: &mut Asm,
+    word: u32,
+    lbl_helper: Label,
+    skip_flags: bool,
+    ra: &mut EeRegAlloc,
+) {
     let fmt = ((word >> 21) & 0x1F) as u8;
     let rt = ((word >> 16) & 0x1F) as usize;
     let rd = ((word >> 11) & 0x1F) as usize;
@@ -5423,7 +5555,7 @@ fn emit_cop2_neon(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
             a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
             a.ldr_q_imm(VReg::V1, SCR2, 0);
             a.v_fsub_4s(VReg::V0, VReg::V1, VReg::V0);
-            emit_vu0_guard_and_flags(a, VReg::V0, 0x0E, lbl_helper);
+            emit_vu0_guard_and_flags(a, VReg::V0, 0x0E, lbl_helper, skip_flags);
             if fd != 0 {
                 store_masked(a, SCR5, (fd as u32) * 16, 0x0E, VReg::V0);
             }
@@ -5466,7 +5598,7 @@ fn emit_cop2_neon(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
             return;
         }
         if dest == 0 {
-            emit_vu0_guard_and_flags(a, VReg::V0, 0, lbl_helper);
+            emit_vu0_guard_and_flags(a, VReg::V0, 0, lbl_helper, skip_flags);
             return;
         }
         a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
@@ -5578,7 +5710,7 @@ fn emit_cop2_neon(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
             }
             _ => unreachable!(),
         }
-        emit_vu0_guard_and_flags(a, VReg::V0, dest, lbl_helper);
+        emit_vu0_guard_and_flags(a, VReg::V0, dest, lbl_helper, skip_flags);
         if fd != 0 {
             store_masked(a, SCR5, (fd as u32) * 16, dest, VReg::V0);
         }
@@ -5631,7 +5763,7 @@ fn emit_cop2_neon(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
             a.v_ins_elem(VecSize::S4, VReg::V3, 1, VReg::V1, 0);
             a.v_ins_elem(VecSize::S4, VReg::V3, 2, VReg::V1, 1);
             a.v_fmul_4s(VReg::V0, VReg::V2, VReg::V3);
-            emit_vu0_guard_and_flags(a, VReg::V0, 0x0E, lbl_helper);
+            emit_vu0_guard_and_flags(a, VReg::V0, 0x0E, lbl_helper, skip_flags);
             a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
             store_masked(a, SCR2, 0, 0x0E, VReg::V0);
         }
@@ -5705,7 +5837,7 @@ fn emit_cop2_neon(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
         }
         _ => {
             if dest == 0 {
-                emit_vu0_guard_and_flags(a, VReg::V0, 0, lbl_helper);
+                emit_vu0_guard_and_flags(a, VReg::V0, 0, lbl_helper, skip_flags);
                 return;
             }
             a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
@@ -5816,7 +5948,7 @@ fn emit_cop2_neon(a: &mut Asm, word: u32, lbl_helper: Label, ra: &mut EeRegAlloc
                 }
                 _ => unreachable!(),
             }
-            emit_vu0_guard_and_flags(a, VReg::V0, dest, lbl_helper);
+            emit_vu0_guard_and_flags(a, VReg::V0, dest, lbl_helper, skip_flags);
             a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
             store_masked(a, SCR2, 0, dest, VReg::V0);
         }
@@ -9791,5 +9923,55 @@ mod tests {
         assert_eq!(ee.gpr[7].lo, 0x100 + 500 * 4);
         assert_eq!(ee.gpr[8].lo, 0);
         assert!(ee.at >= 9_000, "poll loop must fast-forward past limit, got {}", ee.at);
+    }
+
+    #[test]
+    fn a64_ee_fast_math_cop1_cop2_dead_flags_and_cycle_costs() {
+        let mut bus = Vu0TestBus::new();
+        bus.vf[1] = [f32::to_bits(1.5), f32::to_bits(-2.0), f32::to_bits(0.0), f32::to_bits(4.0)];
+        bus.vf[2] = [f32::to_bits(0.5), f32::to_bits(2.0), f32::to_bits(3.0), f32::to_bits(-1.0)];
+
+        let cop1 = |ft: u32, fs: u32, fd: u32, funct: u32| {
+            (0x11 << 26) | (0x10 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | funct
+        };
+        let prog = [
+            cop1(2, 1, 3, 0x00),      // add.s $f3, $f1, $f2
+            cop1(2, 1, 4, 0x02),      // mul.s $f4, $f1, $f2
+            cop1(4, 3, 0, 0x18),      // adda.s $f3, $f4
+            cop1(2, 1, 5, 0x1C),      // madd.s $f5, $f1, $f2
+            cop2_s1(0xF, 2, 1, 3, 0x28), // VADD vf3, vf1, vf2 (dead flags!)
+            cop2_s1(0xF, 2, 3, 4, 0x2A), // VMUL vf4, vf3, vf2 (live flags!)
+            0x1000_FFFF,              // beq $0, $0, -1
+            0x0000_0000,              // nop
+        ];
+        bus.write_words(0x0010_0000, &prog);
+
+        let run_case = |fast_math: bool| {
+            let mut b = Vu0TestBus::new();
+            b.ram = bus.ram.clone();
+            b.vf = bus.vf;
+            let mut ee = Ee::new();
+            ee.cop0.status |= status::CU1 | status::CU2;
+            ee.pc = 0x8010_0000;
+            ee.next_pc = 0x8010_0004;
+            ee.cop1.fpr[1] = f32::to_bits(2.5);
+            ee.cop1.fpr[2] = f32::to_bits(-1.25);
+            let mut jit = EeJit::new().expect("AArch64 EeJit initializes");
+            jit.set_fast_math(fast_math);
+            assert_eq!(jit.fast_math(), fast_math);
+            jit.run_slice(&mut ee, 20, u32::MAX, u32::MAX, &mut b, |_, _| 20);
+            (ee, b)
+        };
+
+        let (ee_exact, b_exact) = run_case(false);
+        let (ee_fast, b_fast) = run_case(true);
+        assert_eq!(b_fast.helper_calls, 0);
+        assert_eq!(ee_fast.at, ee_exact.at, "fast_math must preserve exact cycle count");
+        for r in [3, 4, 5] {
+            assert_eq!(ee_fast.cop1.fpr[r], ee_exact.cop1.fpr[r], "fpr[{r}]");
+        }
+        assert_eq!(b_fast.vf[3], b_exact.vf[3]);
+        assert_eq!(b_fast.vf[4], b_exact.vf[4]);
+        assert_eq!(b_fast.mac, b_exact.mac);
     }
 }
