@@ -1359,12 +1359,33 @@ impl Link {
     pub(crate) fn csr_read(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) {
         let first = self.last_csr_read == 0 || now >= self.last_csr_read + POLL;
         self.last_csr_read = now;
-        self.join_for_poll(first, now, gs);
+        let csr = gs.privileged_reg(ps2_gs::Privileged::Csr);
+        let imr = gs.privileged_reg(ps2_gs::Privileged::Imr);
+        let pending_irq =
+            ((!imr) >> 8) & csr & (ps2_gs::CSR_SIGNAL | ps2_gs::CSR_FINISH) != 0;
+        if !pending_irq {
+            self.join_for_poll(first, now, gs);
+        }
         self.settle(gs);
     }
 
     /// Brings the labels of `SIGNAL` and `LABEL` up to date for a read of `SIGLBLID`.
-    pub(crate) fn siglblid_read(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) {
+    pub(crate) fn siglblid_read(&mut self, offset: u32, now: Cycle, gs: &mut ps2_gs::Gs) {
+        // When an unmasked `SIGNAL` interrupt is active (`CSR.SIGNAL == 1` and
+        // `IMR.SIGMSK == 0`), the EE is servicing that interrupt and reading `SIGID`
+        // at offset `0x80`. No later `SIGNAL` can overwrite `SIGID` until `CSR.SIGNAL`
+        // is cleared, and any preceding `LABEL` was already delivered in order.
+        let csr = gs.privileged_reg(ps2_gs::Privileged::Csr);
+        let imr = gs.privileged_reg(ps2_gs::Privileged::Imr);
+        let lblid = gs.privileged_reg(ps2_gs::Privileged::Siglblid) >> 32;
+        if offset == ps2_gs::Privileged::Siglblid.offset()
+            && (csr & ps2_gs::CSR_SIGNAL) != 0
+            && (imr & ps2_gs::IMR_SIGMSK) == 0
+            && lblid == 0
+            && !self.events.iter().any(|&(reg, _)| reg == 0x62)
+        {
+            return;
+        }
         if self.busy || self.outstanding() {
             let _ = self.join(now, None, gs);
         }

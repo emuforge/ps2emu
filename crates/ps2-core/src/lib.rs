@@ -2749,7 +2749,7 @@ impl BusView<'_> {
             } else if offset & !7 == ps2_gs::Privileged::Siglblid.offset() {
                 self.catch_up_bus_if_dma_runnable(now);
                 if let Some(link) = self.link.as_deref_mut() {
-                    link.siglblid_read(now, self.gs);
+                    link.siglblid_read(offset, now, self.gs);
                     link.raise(&mut self.vifs.vif1, &mut self.vus.vu1);
                 }
             }
