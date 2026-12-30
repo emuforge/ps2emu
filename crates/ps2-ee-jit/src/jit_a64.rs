@@ -352,6 +352,22 @@ const OFF_ABS_MASK: u32 = offset_of!(JitContext, abs_mask) as u32;
 const OFF_EXP_MASK: u32 = offset_of!(JitContext, exp_mask) as u32;
 const OFF_OVF_GUARD_MAX: u32 = offset_of!(JitContext, ovf_guard_max) as u32;
 const OFF_MAC_BIT_WEIGHTS: u32 = offset_of!(JitContext, mac_bit_weights) as u32;
+const _: () = {
+    assert!(OFF_EXP_MASK == OFF_ABS_MASK + 16);
+    assert!(OFF_MAC_BIT_WEIGHTS == OFF_OVF_GUARD_MAX + 16);
+};
+
+// Block-local caller-saved NEON registers caching hot COP2 vector constants.
+const V_COP2_ABS: VReg = VReg::V28;
+const V_COP2_EXP: VReg = VReg::V29;
+const V_COP2_OVF: VReg = VReg::V30;
+const V_COP2_MAC_W: VReg = VReg::V31;
+
+#[inline]
+fn emit_load_cop2_consts(a: &mut Asm) {
+    a.ldp_q_imm(V_COP2_ABS, V_COP2_EXP, REG_CTX, OFF_ABS_MASK as i16);
+    a.ldp_q_imm(V_COP2_OVF, V_COP2_MAC_W, REG_CTX, OFF_OVF_GUARD_MAX as i16);
+}
 const OFF_CLIP_POS_WEIGHTS: u32 = offset_of!(JitContext, clip_pos_weights) as u32;
 const OFF_ITOF4_SCALE: u32 = offset_of!(JitContext, itof4_scale) as u32;
 const OFF_ITOF12_SCALE: u32 = offset_of!(JitContext, itof12_scale) as u32;
@@ -946,6 +962,7 @@ struct ColdMemStub {
     is_store: bool,
     dirty_mask: u16,
     reload_mask: u16,
+    reload_cop2_consts: bool,
 }
 
 /// Cold exit when a [`Group`]'s region, alignment, or code-page guard fails.
@@ -966,6 +983,7 @@ struct GroupIoStub {
     is_store: bool,
     dirty_mask: u16,
     reload_mask: u16,
+    reload_cop2_consts: bool,
 }
 
 /// Out-of-line slow-path stub for an inlineable COP2 instruction (VU0 busy / exp==255).
@@ -978,6 +996,7 @@ struct Cop2ColdStub {
     cycles_before: u32,
     dirty_before: u16,
     valid_after: u16,
+    reload_cop2_consts: bool,
 }
 
 /// Block-local invariant flags so repeated guards inside a block are emitted once.
@@ -1022,6 +1041,8 @@ struct BlockGuards {
     cop1_skip_fcr31_clear: u64,
     /// Bitmask of `ctx.vu0_busy` flags already verified to be zero at this point in the block.
     vu0_idle_mask: u8,
+    /// Whether `V_COP2_ABS..=V_COP2_MAC_W` (`V28..=V31`) hold `ctx`'s COP2 constants.
+    cop2_consts_loaded: bool,
     cu1_checked: bool,
     cu2_checked: bool,
     cop0_checked: bool,
@@ -2359,6 +2380,10 @@ impl EeJit {
 
         self.asm.bind(lbl_loop_preload);
         ra.preload_loop_entries(&mut self.asm);
+        if ra.is_self_loop && should_preload_cop2_consts(&words[..count]) {
+            emit_load_cop2_consts(&mut self.asm);
+            guards.cop2_consts_loaded = true;
+        }
         self.asm.bind(lbl_loop_top);
 
         // Emit body instructions (fusing adjacent MIPS unaligned load/store pairs into
@@ -2473,6 +2498,9 @@ impl EeJit {
             self.asm.ldr64_imm(SCR1, REG_CTX, OFF_STALL_DELTA);
             self.asm.add_reg64(REG_CYC, REG_CYC, SCR1);
             ra.emit_reload_mask(&mut self.asm, cstub.valid_after);
+            if cstub.reload_cop2_consts {
+                emit_load_cop2_consts(&mut self.asm);
+            }
             self.asm.b(cstub.lbl_done);
         }
 
@@ -3638,7 +3666,7 @@ fn emit_inline_insn(
             a.str32_imm(SCR0, REG_CTX, OFF_SA);
         }
         op::MMI => {
-            emit_mmi(a, w, rs, rt, rd, ra);
+            emit_mmi(a, w, rs, rt, rd, ra, guards);
         }
         op::COP0 => {
             emit_cop0(
@@ -3694,6 +3722,7 @@ fn emit_inline_insn(
                 a.ldr64_imm(SCR_TMP, REG_CTX, OFF_CACHE_HELPER);
                 a.blr(SCR_TMP);
                 a.cbnz32(Reg::X0, slow);
+                guards.cop2_consts_loaded = false;
             }
         }
         op::COP1 => {
@@ -3772,6 +3801,7 @@ fn emit_inline_insn(
                         cycles_before,
                         dirty_before,
                         valid_after,
+                        reload_cop2_consts: guards.cop2_consts_loaded,
                     });
                 } else {
                     let fmt = ((w.0 >> 21) & 0x1F) as u8;
@@ -3795,7 +3825,7 @@ fn emit_inline_insn(
                     let skip_flags = !in_delay_slot
                         && guards.fast_math
                         && ((guards.cop2_skip_flags >> cycles_before) & 1 != 0);
-                    emit_cop2_neon(a, w.0, lbl_helper, skip_flags, ra);
+                    emit_cop2_neon(a, w.0, lbl_helper, skip_flags, in_delay_slot, ra, guards);
                     let valid_after = ra.valid_mask;
                     a.bind(lbl_cop2_done);
                     if fmt >= 0x10 || ((w.0 & 1) != 0 && matches!(fmt, 0x01 | 0x02)) {
@@ -3812,10 +3842,12 @@ fn emit_inline_insn(
                         cycles_before,
                         dirty_before,
                         valid_after,
+                        reload_cop2_consts: guards.cop2_consts_loaded,
                     });
                 }
             } else {
                 guards.vu0_idle_mask = 0;
+                guards.cop2_consts_loaded = false;
                 ra.flush_and_invalidate_all(a);
                 a.mov_reg64(Reg::X0, REG_CTX);
                 a.mov_imm32(Reg::X1, w.0);
@@ -4267,7 +4299,16 @@ fn emit_special(
 // 128-bit NEON MMI Emission
 // =============================================================================
 
-fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize, ra: &mut EeRegAlloc) {
+#[allow(clippy::too_many_arguments)]
+fn emit_mmi(
+    a: &mut Asm,
+    w: Word,
+    rs: usize,
+    rt: usize,
+    rd: usize,
+    ra: &mut EeRegAlloc,
+    guards: &mut BlockGuards,
+) {
     match w.funct() {
         0x00 | 0x01 | 0x20 | 0x21 => {
             // MADD / MADDU / MADD1 / MADDU1
@@ -4488,6 +4529,7 @@ fn emit_mmi(a: &mut Asm, w: Word, rs: usize, rt: usize, rd: usize, ra: &mut EeRe
             a.mov_imm32(Reg::X1, w.0);
             a.ldr64_imm(SCR_TMP, REG_CTX, OFF_MMI_HELPER);
             a.blr(SCR_TMP);
+            guards.cop2_consts_loaded = false;
         }
     }
 }
@@ -4609,6 +4651,7 @@ fn emit_cop0(
         }
         a.ldr64_imm(SCR_TMP, REG_CTX, OFF_MFC0_HELPER);
         a.blr(SCR_TMP);
+        guards.cop2_consts_loaded = false;
         let dst = ra.dest_reg_or(rt, SCR0);
         let reload = match ra.slot_of(rt) {
             Some(s) => cs_valid & !(1u16 << s),
@@ -4817,6 +4860,7 @@ fn emit_cop1(
                 a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP1_HELPER);
                 a.blr(SCR_TMP);
                 ra.emit_reload_mask(a, cs_valid);
+                guards.cop2_consts_loaded = false;
             }
         },
         0x14 => {
@@ -4847,6 +4891,7 @@ enum FpuCold {
         lbl_done: Label,
         dirty_mask: u16,
         valid_mask: u16,
+        reload_cop2_consts: bool,
     },
 }
 
@@ -5006,6 +5051,7 @@ fn emit_fdiv_a64(
         lbl_done,
         dirty_mask: ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK,
         valid_mask: ra.valid_mask & CALLER_SAVED_SLOT_MASK,
+        reload_cop2_consts: guards.cop2_consts_loaded,
     });
 }
 
@@ -5019,6 +5065,7 @@ struct FmacCold {
     sum: Option<(FpuSpecial, FpuSumCold)>,
     dirty_mask: u16,
     valid_mask: u16,
+    reload_cop2_consts: bool,
 }
 
 struct FpuSpecial {
@@ -5151,6 +5198,7 @@ fn emit_fmac(
             sum: None,
             dirty_mask: ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK,
             valid_mask: ra.valid_mask & CALLER_SAVED_SLOT_MASK,
+            reload_cop2_consts: guards.cop2_consts_loaded,
         })));
         return;
     }
@@ -5209,13 +5257,22 @@ fn emit_fmac(
         sum,
         dirty_mask: ra.current_dirty_mask() & CALLER_SAVED_SLOT_MASK,
         valid_mask: ra.valid_mask & CALLER_SAVED_SLOT_MASK,
+        reload_cop2_consts: guards.cop2_consts_loaded,
     })));
 }
 
 fn emit_fpu_cold(a: &mut Asm, cold: FpuCold, ra: &EeRegAlloc) {
     let c = match cold {
         FpuCold::Fmac(c) => c,
-        FpuCold::Fdiv { w, lbl_helper, lbl_clear, lbl_done, dirty_mask, valid_mask } => {
+        FpuCold::Fdiv {
+            w,
+            lbl_helper,
+            lbl_clear,
+            lbl_done,
+            dirty_mask,
+            valid_mask,
+            reload_cop2_consts,
+        } => {
             a.bind(lbl_helper);
             ra.emit_flush_mask(a, dirty_mask);
             a.mov_reg64(Reg::X0, REG_CTX);
@@ -5223,6 +5280,9 @@ fn emit_fpu_cold(a: &mut Asm, cold: FpuCold, ra: &EeRegAlloc) {
             a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP1_HELPER);
             a.blr(SCR_TMP);
             ra.emit_reload_mask(a, valid_mask);
+            if reload_cop2_consts {
+                emit_load_cop2_consts(a);
+            }
             a.b(lbl_done);
 
             if let Some(lbl_c) = lbl_clear {
@@ -5296,6 +5356,9 @@ fn emit_fpu_cold(a: &mut Asm, cold: FpuCold, ra: &EeRegAlloc) {
     a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP1_HELPER);
     a.blr(SCR_TMP);
     ra.emit_reload_mask(a, c.valid_mask);
+    if c.reload_cop2_consts {
+        emit_load_cop2_consts(a);
+    }
     a.b(c.lbl_done);
 
     if let Some(lbl_c) = c.lbl_clear {
@@ -5694,17 +5757,77 @@ fn compute_cop2_skip_flags(words: &[u32]) -> u64 {
     skip
 }
 
+/// Returns true if a self-loop block uses COP2 NEON constants (`V28..=V31`) and
+/// has no inline `BLR` helpers that would clobber them across loop iterations.
+fn should_preload_cop2_consts(words: &[u32]) -> bool {
+    let mut uses_consts = false;
+    for &raw in words {
+        let w = Word(raw);
+        match w.op() {
+            op::CACHE | op::COP0 => return false,
+            op::MMI if !is_inline_neon_mmi(w) => return false,
+            op::COP1 => {
+                // Only inline COP1 ops that never emit an inline `BLR`.
+                let ok = match w.rs() {
+                    0x00 | 0x02 | 0x04 | 0x06 | 0x08 | 0x14 => true,
+                    0x10 => matches!(
+                        w.funct(),
+                        0x00..=0x07 | 0x16 | 0x18..=0x1A | 0x1C..=0x1F | 0x24 | 0x28 | 0x29
+                            | 0x30 | 0x32 | 0x34 | 0x36
+                    ),
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            op::COP2 => {
+                if cop2_inline_unless(raw).is_none() {
+                    return false;
+                }
+                let fmt = ((raw >> 21) & 0x1F) as u8;
+                if fmt >= 0x10 && !is_vcallms(raw) {
+                    let func = (raw & 0x3F) as u8;
+                    if func < 0x3C {
+                        uses_consts = true;
+                    } else {
+                        let op2 = (func & 3) | ((((raw >> 6) & 0x1F) as u8) << 2);
+                        if !matches!(op2, 0x10..=0x13 | 0x2F..=0x31 | 0x3B) {
+                            uses_consts = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    uses_consts
+}
+
+#[inline]
+fn ensure_cop2_consts(a: &mut Asm, guards: &mut BlockGuards, in_delay_slot: bool) {
+    if !guards.cop2_consts_loaded {
+        emit_load_cop2_consts(a);
+        if !in_delay_slot {
+            guards.cop2_consts_loaded = true;
+        }
+    }
+}
+
 /// Guards a 128-bit NEON FMAC result `val` against IEEE overflow/Inf/NaN or PS2
 /// finite `exp == 0xFF` (`|val| > 0x7F7F_FFFE`) in any active lane of `dest`
 /// (jumping to `lbl_helper` BEFORE writing `vf`/`acc`), then updates
 /// `vu0.mac_flags` (`Z`, `S`, `O=0`) and `vu0.status_flags` unless `skip_flags`.
-/// Preserves `val` and `SCR5` (`vu0_vf_ptr`); uses caller-saved `V3..=V6` only.
+/// Preserves `val` and `SCR5` (`vu0_vf_ptr`); uses caller-saved `V3..=V6` and
+/// cached `V_COP2_*` (`V28..=V31`).
 fn emit_vu0_guard_and_flags(
     a: &mut Asm,
     val: VReg,
     dest: u8,
     lbl_helper: Label,
     skip_flags: bool,
+    in_delay_slot: bool,
+    guards: &mut BlockGuards,
 ) {
     let d = u32::from(dest & 0x0F);
     if d == 0 {
@@ -5720,14 +5843,13 @@ fn emit_vu0_guard_and_flags(
         return;
     }
 
+    ensure_cop2_consts(a, guards, in_delay_slot);
+
     // 1. Guard: if ANY active lane has `|val| > 0x7F7F_FFFE` (NEON RTZ overflow
     //    clamp, Inf, NaN, or PS2 finite `exp == 0xFF`), bail to exact `jit_cop2_helper`.
-    a.ldr_q_imm(VReg::V6, REG_CTX, OFF_ABS_MASK);
-    a.v_and(VReg::V3, val, VReg::V6);
-    a.ldr_q_imm(VReg::V4, REG_CTX, OFF_OVF_GUARD_MAX);
-    a.v_cmgt(VecSize::S4, VReg::V5, VReg::V3, VReg::V4);
-    a.ldr_q_imm(VReg::V4, REG_CTX, OFF_MAC_BIT_WEIGHTS);
-    a.v_and(VReg::V5, VReg::V5, VReg::V4);
+    a.v_and(VReg::V3, val, V_COP2_ABS);
+    a.v_cmgt(VecSize::S4, VReg::V5, VReg::V3, V_COP2_OVF);
+    a.v_and(VReg::V5, VReg::V5, V_COP2_MAC_W);
     a.v_addv_4s(VReg::V5, VReg::V5);
     a.fmov_s_to_w(SCR0, VReg::V5);
     if d == 0x0F {
@@ -5743,14 +5865,13 @@ fn emit_vu0_guard_and_flags(
 
     // 2. Zero (`Z`, bits 3..0) and Sign (`S`, bits 7..4) in PS2 x..w order fused into
     //    one `ADDV.4S` + one `FMOV` cross-domain transfer.
-    a.ldr_q_imm(VReg::V6, REG_CTX, OFF_EXP_MASK);
-    a.v_and(VReg::V3, VReg::V3, VReg::V6);
+    a.v_and(VReg::V3, VReg::V3, V_COP2_EXP);
     a.v_movi_zero(VReg::V5);
     a.v_cmeq(VecSize::S4, VReg::V5, VReg::V3, VReg::V5);
-    a.v_and(VReg::V5, VReg::V5, VReg::V4);
+    a.v_and(VReg::V5, VReg::V5, V_COP2_MAC_W);
 
     a.v_sshr_imm(VecSize::S4, VReg::V3, val, 31);
-    a.v_and(VReg::V3, VReg::V3, VReg::V4);
+    a.v_and(VReg::V3, VReg::V3, V_COP2_MAC_W);
     a.v_shl_imm(VecSize::S4, VReg::V3, VReg::V3, 4);
     a.v_orr(VReg::V5, VReg::V5, VReg::V3);
     a.v_addv_4s(VReg::V5, VReg::V5);
@@ -5772,32 +5893,36 @@ fn emit_vu0_guard_and_flags(
 }
 
 /// Exact PS2 sign-magnitude vector `VMAX`/`VMIN` on `V0` and `V1` -> `V0`
-/// (flushes denormals to signed zero; ties pick `V0`). Uses `V0..=V7` only.
-fn emit_cop2_ps2_minmax(a: &mut Asm, is_min: bool) {
+/// (flushes denormals to signed zero; ties pick `V0`). Uses `V0..=V6` and cached `V_COP2_*`.
+fn emit_cop2_ps2_minmax(
+    a: &mut Asm,
+    is_min: bool,
+    in_delay_slot: bool,
+    guards: &mut BlockGuards,
+) {
+    ensure_cop2_consts(a, guards, in_delay_slot);
     a.v_movi_zero(VReg::V6);
-    a.ldr_q_imm(VReg::V7, REG_CTX, OFF_EXP_MASK);
-    a.ldr_q_imm(VReg::V5, REG_CTX, OFF_ABS_MASK);
 
     // Flush input denormals in V0 to signed zero (preserve bit 31).
-    a.v_and(VReg::V2, VReg::V0, VReg::V7);
+    a.v_and(VReg::V2, VReg::V0, V_COP2_EXP);
     a.v_cmeq(VecSize::S4, VReg::V2, VReg::V2, VReg::V6);
-    a.v_and(VReg::V2, VReg::V2, VReg::V5);
+    a.v_and(VReg::V2, VReg::V2, V_COP2_ABS);
     a.v_bic(VReg::V0, VReg::V0, VReg::V2);
 
     // Flush input denormals in V1 to signed zero (preserve bit 31).
-    a.v_and(VReg::V2, VReg::V1, VReg::V7);
+    a.v_and(VReg::V2, VReg::V1, V_COP2_EXP);
     a.v_cmeq(VecSize::S4, VReg::V2, VReg::V2, VReg::V6);
-    a.v_and(VReg::V2, VReg::V2, VReg::V5);
+    a.v_and(VReg::V2, VReg::V2, V_COP2_ABS);
     a.v_bic(VReg::V1, VReg::V1, VReg::V2);
 
     // Sign-magnitude -> signed 2's-complement ordering keys (`-0 == +0 == 0`).
     a.v_sshr_imm(VecSize::S4, VReg::V4, VReg::V0, 31);
-    a.v_and(VReg::V2, VReg::V0, VReg::V5);
+    a.v_and(VReg::V2, VReg::V0, V_COP2_ABS);
     a.v_eor(VReg::V2, VReg::V2, VReg::V4);
     a.v_sub(VecSize::S4, VReg::V2, VReg::V2, VReg::V4);
 
     a.v_sshr_imm(VecSize::S4, VReg::V4, VReg::V1, 31);
-    a.v_and(VReg::V3, VReg::V1, VReg::V5);
+    a.v_and(VReg::V3, VReg::V1, V_COP2_ABS);
     a.v_eor(VReg::V3, VReg::V3, VReg::V4);
     a.v_sub(VecSize::S4, VReg::V3, VReg::V3, VReg::V4);
 
@@ -5815,13 +5940,15 @@ fn emit_cop2_ps2_minmax(a: &mut Asm, is_min: bool) {
 
 /// Emits native AArch64 + 128-bit NEON for an inlineable VU0 COP2 macro-mode
 /// instruction directly against `ctx.vu0_*_ptr` (called only when `vu0_idle != 0`).
-/// Uses caller-saved `V0..=V7` only; never touches `V8..=V15` or `X18`.
+/// Uses caller-saved `V0..=V7` and cached `V28..=V31`; never touches `V8..=V15` or `X18`.
 fn emit_cop2_neon(
     a: &mut Asm,
     word: u32,
     lbl_helper: Label,
     skip_flags: bool,
+    in_delay_slot: bool,
     ra: &mut EeRegAlloc,
+    guards: &mut BlockGuards,
 ) {
     let fmt = ((word >> 21) & 0x1F) as u8;
     let rt = ((word >> 16) & 0x1F) as usize;
@@ -5956,7 +6083,15 @@ fn emit_cop2_neon(
             a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
             a.ldr_q_imm(VReg::V1, SCR2, 0);
             a.v_fsub_4s(VReg::V0, VReg::V1, VReg::V0);
-            emit_vu0_guard_and_flags(a, VReg::V0, 0x0E, lbl_helper, skip_flags);
+            emit_vu0_guard_and_flags(
+                a,
+                VReg::V0,
+                0x0E,
+                lbl_helper,
+                skip_flags,
+                in_delay_slot,
+                guards,
+            );
             if fd != 0 {
                 store_masked(a, SCR5, (fd as u32) * 16, 0x0E, VReg::V0);
             }
@@ -5994,12 +6129,12 @@ fn emit_cop2_neon(
                 }
                 _ => unreachable!(),
             };
-            emit_cop2_ps2_minmax(a, is_min);
+            emit_cop2_ps2_minmax(a, is_min, in_delay_slot, guards);
             store_masked(a, SCR5, (fd as u32) * 16, dest, VReg::V0);
             return;
         }
         if dest == 0 {
-            emit_vu0_guard_and_flags(a, VReg::V0, 0, lbl_helper, skip_flags);
+            emit_vu0_guard_and_flags(a, VReg::V0, 0, lbl_helper, skip_flags, in_delay_slot, guards);
             return;
         }
         a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
@@ -6111,7 +6246,7 @@ fn emit_cop2_neon(
             }
             _ => unreachable!(),
         }
-        emit_vu0_guard_and_flags(a, VReg::V0, dest, lbl_helper, skip_flags);
+        emit_vu0_guard_and_flags(a, VReg::V0, dest, lbl_helper, skip_flags, in_delay_slot, guards);
         if fd != 0 {
             store_masked(a, SCR5, (fd as u32) * 16, dest, VReg::V0);
         }
@@ -6125,15 +6260,14 @@ fn emit_cop2_neon(
         0x1F => {
             // VCLIP: compares |x|, |y|, |z| of fs with |w| of ft as 32-bit integers.
             // Exponent 0 is zero. SCR5 points to vf.
+            ensure_cop2_consts(a, guards, in_delay_slot);
             a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
             a.ldr_q_imm(VReg::V1, SCR5, (ft as u32) * 16);
             a.v_dup_elem(VecSize::S4, VReg::V1, VReg::V1, 3);
-            a.ldr_q_imm(VReg::V6, REG_CTX, OFF_ABS_MASK);
-            a.v_and(VReg::V2, VReg::V0, VReg::V6);
-            a.v_and(VReg::V1, VReg::V1, VReg::V6);
+            a.v_and(VReg::V2, VReg::V0, V_COP2_ABS);
+            a.v_and(VReg::V1, VReg::V1, V_COP2_ABS);
             a.v_cmgt(VecSize::S4, VReg::V3, VReg::V2, VReg::V1);
-            a.ldr_q_imm(VReg::V4, REG_CTX, OFF_EXP_MASK);
-            a.v_and(VReg::V2, VReg::V2, VReg::V4);
+            a.v_and(VReg::V2, VReg::V2, V_COP2_EXP);
             a.v_movi_zero(VReg::V5);
             a.v_cmeq(VecSize::S4, VReg::V5, VReg::V2, VReg::V5);
             a.v_bic(VReg::V3, VReg::V3, VReg::V5);
@@ -6164,7 +6298,15 @@ fn emit_cop2_neon(
             a.v_ins_elem(VecSize::S4, VReg::V3, 1, VReg::V1, 0);
             a.v_ins_elem(VecSize::S4, VReg::V3, 2, VReg::V1, 1);
             a.v_fmul_4s(VReg::V0, VReg::V2, VReg::V3);
-            emit_vu0_guard_and_flags(a, VReg::V0, 0x0E, lbl_helper, skip_flags);
+            emit_vu0_guard_and_flags(
+                a,
+                VReg::V0,
+                0x0E,
+                lbl_helper,
+                skip_flags,
+                in_delay_slot,
+                guards,
+            );
             a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
             store_masked(a, SCR2, 0, 0x0E, VReg::V0);
         }
@@ -6196,13 +6338,12 @@ fn emit_cop2_neon(
                 0x16 => (Some(OFF_FTOI12_SCALE), OFF_FTOI12_LIMIT),
                 _ => (Some(OFF_FTOI15_SCALE), OFF_FTOI15_LIMIT),
             };
+            ensure_cop2_consts(a, guards, in_delay_slot);
             a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
-            a.ldr_q_imm(VReg::V3, REG_CTX, OFF_ABS_MASK);
-            a.v_and(VReg::V2, VReg::V0, VReg::V3);
+            a.v_and(VReg::V2, VReg::V0, V_COP2_ABS);
             a.ldr_q_imm(VReg::V3, REG_CTX, limit_off);
             a.v_cmgt(VecSize::S4, VReg::V2, VReg::V2, VReg::V3);
-            a.ldr_q_imm(VReg::V3, REG_CTX, OFF_MAC_BIT_WEIGHTS);
-            a.v_and(VReg::V2, VReg::V2, VReg::V3);
+            a.v_and(VReg::V2, VReg::V2, V_COP2_MAC_W);
             a.v_addv_4s(VReg::V2, VReg::V2);
             a.fmov_s_to_w(SCR0, VReg::V2);
             let d = u32::from(dest & 0x0F);
@@ -6223,12 +6364,14 @@ fn emit_cop2_neon(
             if ft == 0 || dest == 0 {
                 return;
             }
+            if op2 == 0x1D {
+                ensure_cop2_consts(a, guards, in_delay_slot);
+            }
             a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
             match op2 {
                 0x1D => {
                     // VABS: pure bitwise sign-bit clear (preserves denormals).
-                    a.ldr_q_imm(VReg::V1, REG_CTX, OFF_ABS_MASK);
-                    a.v_and(VReg::V0, VReg::V0, VReg::V1);
+                    a.v_and(VReg::V0, VReg::V0, V_COP2_ABS);
                 }
                 0x30 => {}                                        // VMOVE
                 0x31 => a.v_ext(VReg::V0, VReg::V0, VReg::V0, 4), // VMR32 ([y, z, w, x])
@@ -6238,7 +6381,15 @@ fn emit_cop2_neon(
         }
         _ => {
             if dest == 0 {
-                emit_vu0_guard_and_flags(a, VReg::V0, 0, lbl_helper, skip_flags);
+                emit_vu0_guard_and_flags(
+                    a,
+                    VReg::V0,
+                    0,
+                    lbl_helper,
+                    skip_flags,
+                    in_delay_slot,
+                    guards,
+                );
                 return;
             }
             a.ldr_q_imm(VReg::V0, SCR5, (fs as u32) * 16);
@@ -6349,7 +6500,15 @@ fn emit_cop2_neon(
                 }
                 _ => unreachable!(),
             }
-            emit_vu0_guard_and_flags(a, VReg::V0, dest, lbl_helper, skip_flags);
+            emit_vu0_guard_and_flags(
+                a,
+                VReg::V0,
+                dest,
+                lbl_helper,
+                skip_flags,
+                in_delay_slot,
+                guards,
+            );
             a.ldr64_imm(SCR2, REG_CTX, OFF_VU0_ACC_PTR);
             store_masked(a, SCR2, 0, dest, VReg::V0);
         }
@@ -6490,6 +6649,7 @@ fn emit_read_from_base(
     ra: &EeRegAlloc,
     caller_dirty: u16,
     caller_valid: u16,
+    reload_cop2_consts: bool,
 ) {
     match opc {
         op::LB => {
@@ -6662,6 +6822,9 @@ fn emit_read_from_base(
             a.ldr64_imm(SCR_TMP, REG_CTX, OFF_LQC2_HELPER);
             a.blr(SCR_TMP);
             ra.emit_reload_mask(a, caller_valid);
+            if reload_cop2_consts {
+                emit_load_cop2_consts(a);
+            }
             a.bind(lbl_done);
         }
         _ => unreachable!(),
@@ -6678,6 +6841,7 @@ fn emit_write_to_base(
     ra: &EeRegAlloc,
     caller_dirty: u16,
     caller_valid: u16,
+    reload_cop2_consts: bool,
 ) {
     emit_write_to_base_with_reload(
         a,
@@ -6689,6 +6853,7 @@ fn emit_write_to_base(
         ra,
         caller_dirty,
         caller_valid,
+        reload_cop2_consts,
     );
 }
 
@@ -6703,6 +6868,7 @@ fn emit_write_to_base_with_reload(
     ra: &EeRegAlloc,
     caller_dirty: u16,
     caller_valid: u16,
+    reload_cop2_consts: bool,
 ) {
     match opc {
         op::SB => {
@@ -6833,6 +6999,9 @@ fn emit_write_to_base_with_reload(
             a.ldr64_imm(SCR_TMP, REG_CTX, OFF_SQC2_HELPER);
             a.blr(SCR_TMP);
             ra.emit_reload_mask(a, caller_valid);
+            if reload_cop2_consts {
+                emit_load_cop2_consts(a);
+            }
             a.ldr32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
             a.ldr_q_imm(VReg::V0, REG_CTX, OFF_TMP_QWORD);
             a.bind(lbl_write);
@@ -6964,6 +7133,9 @@ fn emit_group_io_stub(a: &mut Asm, stub: GroupIoStub, ra: &EeRegAlloc) {
     let helper_off = if stub.is_store { OFF_IO_STORE_HELPER } else { OFF_IO_LOAD_HELPER };
     emit_blr_with_host_fpcr(a, helper_off);
     ra.emit_reload_mask(a, stub.reload_mask);
+    if stub.reload_cop2_consts {
+        emit_load_cop2_consts(a);
+    }
     a.cbnz32(Reg::X0, stub.lbl_io_exit);
     a.b(stub.lbl_done);
 }
@@ -7034,6 +7206,7 @@ fn emit_load(
             ra,
             dirty_before & CALLER_SAVED_SLOT_MASK,
             ra.valid_mask & CALLER_SAVED_SLOT_MASK,
+            guards.cop2_consts_loaded,
         );
         if matches!(opc, op::LB | op::LBU | op::LH | op::LHU | op::LW | op::LWU | op::LD) && rt != 0
         {
@@ -7065,6 +7238,7 @@ fn emit_load(
                 is_store: false,
                 dirty_mask: dirty_before,
                 reload_mask: ra.valid_mask,
+                reload_cop2_consts: guards.cop2_consts_loaded,
             });
         }
         return;
@@ -7163,6 +7337,7 @@ fn emit_load(
                 ra,
                 dirty_before & CALLER_SAVED_SLOT_MASK,
                 ra.valid_mask & CALLER_SAVED_SLOT_MASK,
+                guards.cop2_consts_loaded,
             );
         }
         a.bind(lbl_done);
@@ -7184,6 +7359,7 @@ fn emit_load(
             ra,
             dirty_before & CALLER_SAVED_SLOT_MASK,
             ra.valid_mask & CALLER_SAVED_SLOT_MASK,
+            guards.cop2_consts_loaded,
         );
         a.bind(lbl_done);
     }
@@ -7204,6 +7380,7 @@ fn emit_load(
         is_store: false,
         dirty_mask: dirty_before,
         reload_mask: ra.valid_mask,
+        reload_cop2_consts: guards.cop2_consts_loaded,
     });
 }
 
@@ -7278,6 +7455,7 @@ fn emit_store(
                 ra,
                 dirty_before & CALLER_SAVED_SLOT_MASK,
                 valid_before & CALLER_SAVED_SLOT_MASK,
+                guards.cop2_consts_loaded,
             );
             if let Some(lbl_io) = ga.lbl_io {
                 let lbl_done = a.new_label();
@@ -7305,6 +7483,7 @@ fn emit_store(
                     is_store: true,
                     dirty_mask: dirty_before,
                     reload_mask: valid_before,
+                    reload_cop2_consts: guards.cop2_consts_loaded,
                 });
             }
             return;
@@ -7383,6 +7562,7 @@ fn emit_store(
         is_store: true,
         dirty_mask: dirty_before,
         reload_mask: valid_before,
+        reload_cop2_consts: guards.cop2_consts_loaded,
     });
 
     emit_vaddr_into_scr0(a, rs, w.simm(), h_rs);
@@ -7493,6 +7673,7 @@ fn emit_store(
             ra,
             dirty_before & CALLER_SAVED_SLOT_MASK,
             valid_before & CALLER_SAVED_SLOT_MASK,
+            guards.cop2_consts_loaded,
         );
         a.bind(lbl_done);
     }
@@ -7693,6 +7874,7 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
                 ra,
                 stub.dirty_mask & CALLER_SAVED_SLOT_MASK,
                 stub.reload_mask & CALLER_SAVED_SLOT_MASK,
+                stub.reload_cop2_consts,
             );
             a.b(stub.lbl_done);
         }
@@ -7710,6 +7892,9 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
         a.mov_reg64(Reg::X0, REG_CTX);
         emit_blr_with_host_fpcr(a, OFF_BACKPATCH_HELPER);
         ra.emit_reload_mask(a, stub.reload_mask & CALLER_SAVED_SLOT_MASK);
+        if stub.reload_cop2_consts {
+            emit_load_cop2_consts(a);
+        }
         a.ldr32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
         a.bind(lbl_no_spr_bp);
     }
@@ -7725,6 +7910,7 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
             ra,
             stub.dirty_mask & CALLER_SAVED_SLOT_MASK,
             stub.reload_mask & CALLER_SAVED_SLOT_MASK,
+            stub.reload_cop2_consts,
         );
     } else {
         emit_read_from_base(
@@ -7736,6 +7922,7 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
             ra,
             stub.dirty_mask & CALLER_SAVED_SLOT_MASK,
             stub.reload_mask & CALLER_SAVED_SLOT_MASK,
+            stub.reload_cop2_consts,
         );
     }
     a.b(stub.lbl_done);
@@ -7775,6 +7962,9 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
             stub.reload_mask & CALLER_SAVED_SLOT_MASK
         };
         ra.emit_reload_mask(a, reload);
+        if stub.reload_cop2_consts {
+            emit_load_cop2_consts(a);
+        }
         a.b(stub.lbl_done);
     }
 
@@ -7820,6 +8010,9 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
             a.mov_reg64(Reg::X0, REG_CTX);
             emit_blr_with_host_fpcr(a, OFF_BACKPATCH_HELPER);
             ra.emit_reload_mask(a, stub.reload_mask & CALLER_SAVED_SLOT_MASK);
+            if stub.reload_cop2_consts {
+                emit_load_cop2_consts(a);
+            }
             a.ldr32_imm(SCR0, REG_CTX, OFF_TMP_ADDR);
             a.bind(lbl_no_bp);
             a.ldr64_imm(SCR5, REG_CTX, OFF_RAM_PTR);
@@ -7833,6 +8026,7 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, use_fastm
                 ra,
                 stub.dirty_mask & CALLER_SAVED_SLOT_MASK,
                 stub.reload_mask & CALLER_SAVED_SLOT_MASK,
+                stub.reload_cop2_consts,
             );
             a.b(stub.lbl_done);
         }
