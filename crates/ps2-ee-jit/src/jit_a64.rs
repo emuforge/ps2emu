@@ -1411,6 +1411,10 @@ struct GroupIoStub {
 /// Out-of-line slow-path stub for an inlineable COP2 instruction (VU0 busy / exp==255).
 struct Cop2ColdStub {
     label: Label,
+    /// Optional busy-sync entry (`lbl_sync`, `lbl_inline_neon`, `sync_word`, `unless`, `reload_consts_before`)
+    /// that drains VU0 via `VNOP`/`VWAITQ` and jumps back to the inline NEON path instead of
+    /// executing the vector op in the Rust software float interpreter.
+    sync_retry: Option<(Label, Label, u32, u8, bool)>,
     lbl_done: Label,
     slow_helper: Label,
     stall_limit: Label,
@@ -2920,9 +2924,47 @@ impl EeJit {
 
         // Emit cold COP2 slow-path stubs (VU0 busy / exp==255 fallback).
         for cstub in guards.cop2_cold {
+            let lbl_helper_post_flush = self.asm.new_label();
+            if let Some((lbl_sync, lbl_inline, sync_word, unless, reload_consts_before)) =
+                cstub.sync_retry
+            {
+                self.asm.bind(lbl_sync);
+                ra.emit_flush_mask(&mut self.asm, cstub.dirty_before);
+                guards.fpr.emit_flush_mask(&mut self.asm, cstub.fpr_dirty_before);
+                self.asm.mov_reg64(Reg::X0, REG_CTX);
+                self.asm.mov_imm32(Reg::X1, sync_word);
+                if cstub.cycles_before > 0 {
+                    self.asm.add_imm64(Reg::X2, REG_CYC, cstub.cycles_before as u16);
+                } else {
+                    self.asm.mov_reg64(Reg::X2, REG_CYC);
+                }
+                self.asm.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP2_HELPER);
+                self.asm.blr(SCR_TMP);
+                self.asm.cmp_imm32(Reg::X0, 1);
+                self.asm.b_cond(Cond::Eq, cstub.slow_helper);
+                self.asm.b_cond(Cond::Hi, cstub.stall_limit);
+                self.asm.ldr64_imm(REG_LIM, REG_CTX, OFF_LIMIT);
+                self.asm.ldr64_imm(SCR1, REG_CTX, OFF_STALL_DELTA);
+                self.asm.add_reg64(REG_CYC, REG_CYC, SCR1);
+                self.asm.ldrb_imm(SCR0, REG_CTX, OFF_VU0_BUSY);
+                if unless == VU0_RUNS {
+                    self.asm.tbnz(SCR0, 0, lbl_helper_post_flush);
+                } else {
+                    emit_tst_mask32(&mut self.asm, SCR0, u32::from(unless), SCR1);
+                    self.asm.b_cond(Cond::Ne, lbl_helper_post_flush);
+                }
+                ra.emit_reload_mask(&mut self.asm, cstub.valid_after & CALLER_SAVED_SLOT_MASK);
+                guards.fpr.emit_reload_mask(&mut self.asm, cstub.fpr_valid_after);
+                if reload_consts_before {
+                    emit_load_cop2_consts(&mut self.asm);
+                }
+                self.asm.b(lbl_inline);
+            }
+
             self.asm.bind(cstub.label);
             ra.emit_flush_mask(&mut self.asm, cstub.dirty_before);
             guards.fpr.emit_flush_mask(&mut self.asm, cstub.fpr_dirty_before);
+            self.asm.bind(lbl_helper_post_flush);
             self.asm.mov_reg64(Reg::X0, REG_CTX);
             self.asm.mov_imm32(Reg::X1, cstub.word);
             if cstub.cycles_before > 0 {
@@ -4249,6 +4291,7 @@ fn emit_inline_insn(
                     a.bind(lbl_cop2_done);
                     guards.cop2_cold.push(Cop2ColdStub {
                         label: lbl_helper,
+                        sync_retry: None,
                         lbl_done: lbl_cop2_done,
                         slow_helper,
                         stall_limit,
@@ -4269,17 +4312,40 @@ fn emit_inline_insn(
                     let dirty_before = ra.current_dirty_mask();
                     let fpr_dirty_before = guards.fpr.current_dirty_mask();
                     let fpr_valid_after = guards.fpr.valid_mask;
+                    let reload_consts_before = guards.cop2_consts_loaded;
                     let lbl_helper = a.new_label();
                     let lbl_cop2_done = a.new_label();
                     let check_bits = unless & !guards.vu0_idle_mask;
+                    // For inlineable VU0 macro-mode vector ops (`fmt >= 0x10`, excluding
+                    // `VNOP`/`VWAITQ`), drain VU0 via `VNOP`/`VWAITQ` and jump back to
+                    // execute the vector op in hardware NEON instead of Rust software float.
+                    let func = (w.0 & 0x3F) as u8;
+                    let is_nop_or_waitq = func >= 0x3C
+                        && matches!((func & 3) | ((((w.0 >> 6) & 0x1F) as u8) << 2), 0x2F | 0x3B);
+                    let sync_retry = if check_bits != 0 && fmt >= 0x10 && !is_nop_or_waitq {
+                        let lbl_sync = a.new_label();
+                        let lbl_inline = a.new_label();
+                        let sync_word = if (unless & VU0_DIVIDES) != 0 {
+                            0x4A00_03BFu32 // VWAITQ
+                        } else {
+                            0x4A00_02FFu32 // VNOP
+                        };
+                        Some((lbl_sync, lbl_inline, sync_word, unless, reload_consts_before))
+                    } else {
+                        None
+                    };
+                    let busy_target = sync_retry.map_or(lbl_helper, |(lbl_sync, ..)| lbl_sync);
                     if check_bits != 0 {
                         a.ldrb_imm(SCR0, REG_CTX, OFF_VU0_BUSY);
                         if check_bits == VU0_RUNS {
-                            a.tbnz(SCR0, 0, lbl_helper);
+                            a.tbnz(SCR0, 0, busy_target);
                         } else {
                             emit_tst_mask32(a, SCR0, u32::from(check_bits), SCR1);
-                            a.b_cond(Cond::Ne, lbl_helper);
+                            a.b_cond(Cond::Ne, busy_target);
                         }
+                    }
+                    if let Some((_, lbl_inline, ..)) = sync_retry {
+                        a.bind(lbl_inline);
                     }
                     let skip_flags = !in_delay_slot
                         && guards.fast_math
@@ -4294,6 +4360,7 @@ fn emit_inline_insn(
                     }
                     guards.cop2_cold.push(Cop2ColdStub {
                         label: lbl_helper,
+                        sync_retry,
                         lbl_done: lbl_cop2_done,
                         slow_helper,
                         stall_limit,
@@ -4307,26 +4374,63 @@ fn emit_inline_insn(
                     });
                 }
             } else {
+                let fmt = ((w.0 >> 21) & 0x1F) as u8;
                 guards.vu0_idle_mask = 0;
                 guards.cop2_consts_loaded = false;
-                ra.flush_and_invalidate_all(a);
-                guards.fpr.flush_and_invalidate_all(a);
-                a.mov_reg64(Reg::X0, REG_CTX);
-                a.mov_imm32(Reg::X1, w.0);
-                if cycles_before > 0 {
-                    a.add_imm64(Reg::X2, REG_CYC, cycles_before as u16);
+                if fmt >= 0x10 {
+                    // Macro-mode COP2 ops never read or write EE GPRs/FPRs: flush before `BLR`
+                    // so `slow_helper`/`stall_limit` see clean state, then reload caller-saved
+                    // GPRs and FPRs while keeping callee-saved `X25..=X28` resident.
+                    let dirty_ra = ra.current_dirty_mask();
+                    let valid_cs = ra.valid_mask & CALLER_SAVED_SLOT_MASK;
+                    let dirty_fpr = guards.fpr.current_dirty_mask();
+                    let valid_fpr = guards.fpr.valid_mask;
+                    ra.emit_flush_mask(a, dirty_ra);
+                    guards.fpr.emit_flush_mask(a, dirty_fpr);
+                    if !ra.is_self_loop {
+                        ra.dirty_mask = 0;
+                    }
+                    if !guards.fpr.is_self_loop {
+                        guards.fpr.dirty_mask = 0;
+                    }
+                    a.mov_reg64(Reg::X0, REG_CTX);
+                    a.mov_imm32(Reg::X1, w.0);
+                    if cycles_before > 0 {
+                        a.add_imm64(Reg::X2, REG_CYC, cycles_before as u16);
+                    } else {
+                        a.mov_reg64(Reg::X2, REG_CYC);
+                    }
+                    a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP2_HELPER);
+                    a.blr(SCR_TMP);
+                    a.cmp_imm32(Reg::X0, 1);
+                    a.b_cond(Cond::Eq, slow_helper);
+                    a.b_cond(Cond::Hi, stall_limit);
+                    // Status 0: fold any VU0 interlock stall delta and updated limit.
+                    a.ldr64_imm(REG_LIM, REG_CTX, OFF_LIMIT);
+                    a.ldr64_imm(SCR1, REG_CTX, OFF_STALL_DELTA);
+                    a.add_reg64(REG_CYC, REG_CYC, SCR1);
+                    ra.emit_reload_mask(a, valid_cs);
+                    guards.fpr.emit_reload_mask(a, valid_fpr);
                 } else {
-                    a.mov_reg64(Reg::X2, REG_CYC);
+                    ra.flush_and_invalidate_all(a);
+                    guards.fpr.flush_and_invalidate_all(a);
+                    a.mov_reg64(Reg::X0, REG_CTX);
+                    a.mov_imm32(Reg::X1, w.0);
+                    if cycles_before > 0 {
+                        a.add_imm64(Reg::X2, REG_CYC, cycles_before as u16);
+                    } else {
+                        a.mov_reg64(Reg::X2, REG_CYC);
+                    }
+                    a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP2_HELPER);
+                    a.blr(SCR_TMP);
+                    a.cmp_imm32(Reg::X0, 1);
+                    a.b_cond(Cond::Eq, slow_helper);
+                    a.b_cond(Cond::Hi, stall_limit);
+                    // Status 0: fold any VU0 interlock stall delta and updated limit.
+                    a.ldr64_imm(REG_LIM, REG_CTX, OFF_LIMIT);
+                    a.ldr64_imm(SCR1, REG_CTX, OFF_STALL_DELTA);
+                    a.add_reg64(REG_CYC, REG_CYC, SCR1);
                 }
-                a.ldr64_imm(SCR_TMP, REG_CTX, OFF_COP2_HELPER);
-                a.blr(SCR_TMP);
-                a.cmp_imm32(Reg::X0, 1);
-                a.b_cond(Cond::Eq, slow_helper);
-                a.b_cond(Cond::Hi, stall_limit);
-                // Status 0: fold any VU0 interlock stall delta and updated limit.
-                a.ldr64_imm(REG_LIM, REG_CTX, OFF_LIMIT);
-                a.ldr64_imm(SCR1, REG_CTX, OFF_STALL_DELTA);
-                a.add_reg64(REG_CYC, REG_CYC, SCR1);
             }
         }
         op::LB
