@@ -226,6 +226,8 @@ struct JitContext {
     cycles: u64,
     synced_cycles: u64,
     limit: u64,
+    /// Unclamped slice deadline before a deferred `VCALLMS` temporarily clamps `limit`/`REG_LIM`.
+    end: u64,
     stall_delta: u64,
     poll_last_cycle: u64,
     poll_phys: u32,
@@ -303,6 +305,11 @@ impl JitContext {
             self.vu0_call_due = 0;
             let called = bus.vu0_call(self.vu0_call_addr as u16, self.vu0_call_at);
             debug_assert!(called, "VU0 was free when compiled code put the call off");
+            let d = bus.jit_signal_state().1;
+            if d < self.end {
+                self.end = d;
+                self.limit = self.limit.min(d);
+            }
         }
     }
 
@@ -1102,6 +1109,7 @@ impl EeJit {
             cycles: 0,
             synced_cycles: 0,
             limit: 0,
+            end: 0,
             stall_delta: 0,
             poll_last_cycle: 0,
             poll_phys: 0,
@@ -1811,6 +1819,7 @@ impl EeJit {
                 ctx.cycles = start_cycles;
                 ctx.synced_cycles = start_cycles;
                 ctx.limit = jit_limit;
+                ctx.end = jit_limit;
                 ctx.stall_delta = 0;
                 ctx.hi = ee.hi;
                 ctx.lo = ee.lo;
@@ -2979,7 +2988,10 @@ const fn vcallms_addr(word: u32) -> u16 {
     (((word >> 6) as u16) & 0x7FFF).wrapping_mul(8)
 }
 
-/// Defers a `VCALLMS` when VU0 is idle and its slice does not tighten `REG_LIM`.
+/// Defers a `VCALLMS` unconditionally when VU0 is idle and `vu0_slice != 0`,
+/// clamping live `REG_LIM` and `ctx.limit` to `min(REG_LIM, call_at + vu0_slice)`
+/// while leaving `ctx.end` intact so a subsequent fused `vu0_start_and_exec_cop2`
+/// avoids phantom deadline shortenings when VU0 finishes within the slice.
 fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: u32, lbl_helper: Label) {
     a.ldr64_imm(SCR1, REG_CTX, OFF_VU0_SLICE);
     a.cbz64(SCR1, lbl_helper);
@@ -2989,14 +3001,18 @@ fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: u32, lbl_helper: Label) 
         a.mov_reg64(SCR0, REG_CYC);
     }
     a.add_reg64(SCR2, SCR0, SCR1);
-    a.cmp_reg64(SCR2, REG_LIM);
-    a.b_cond(Cond::Cc, lbl_helper);
     a.str64_imm(SCR0, REG_CTX, OFF_VU0_CALL_AT);
     a.movz32(SCR1, vcallms_addr(word), 0);
     a.str32_imm(SCR1, REG_CTX, OFF_VU0_CALL_ADDR);
     a.movz32(SCR1, 1, 0);
     a.strb_imm(SCR1, REG_CTX, OFF_VU0_CALL_DUE);
     a.strb_imm(Reg::Xzr, REG_CTX, OFF_VU0_IDLE);
+    let lbl_keep_limit = a.new_label();
+    a.cmp_reg64(SCR2, REG_LIM);
+    a.b_cond(Cond::Cs, lbl_keep_limit);
+    a.mov_reg64(REG_LIM, SCR2);
+    a.str64_imm(SCR2, REG_CTX, OFF_LIMIT);
+    a.bind(lbl_keep_limit);
 }
 
 #[inline]
@@ -7351,11 +7367,80 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     let ctx = unsafe { &mut *ctx_ptr };
     // SAFETY: `ctx.bus_ptr` points to the `B` passed into `EeJit::run_slice`.
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
-    ctx.run_vu0_call(bus);
     // SAFETY: `ctx.gpr_ptr` points to `Ee::gpr` (`[Reg128; 32]`).
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
 
+    // Only `CFC2` and `CTC2` reach other parts than VU0.
+    let control = matches!((raw_word >> 21) & 0x1F, 0x02 | 0x06);
     ctx.stall_delta = 0;
+
+    // Fused deferred `VCALLMS` + COP2 execution: start VU0 and resolve the
+    // following COP2 instruction in one call without prematurely shortening
+    // the machine deadline when VU0 finishes within `ctx.end`.
+    if !control && ctx.vu0_call_due != 0 {
+        ctx.vu0_call_due = 0;
+        let call_addr = ctx.vu0_call_addr as u16;
+        let call_at = ctx.vu0_call_at;
+        let before = bus.jit_signal_state();
+        let rt_idx = Word(raw_word).rt();
+        let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
+        let eff_end = if ctx.vu0_slice != 0 {
+            ctx.end.min(call_at.saturating_add(ctx.vu0_slice))
+        } else {
+            ctx.end
+        };
+        let (outcome, cur_now) =
+            bus.vu0_start_and_exec_cop2(call_addr, call_at, raw_word, rt_val, now, eff_end);
+        let adv = cur_now.saturating_sub(now);
+        if adv > 0 {
+            ctx.stall_delta = adv;
+            if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= eff_end {
+                ctx.sync_vu0_fast_ptrs(bus);
+                let after = bus.jit_signal_state();
+                if after.1 != before.1 && after.1 < ctx.end {
+                    ctx.end = after.1;
+                    ctx.limit = after.1;
+                }
+                return 2;
+            }
+        }
+        let status = match outcome {
+            Cop2Outcome::Completed => 0,
+            Cop2Outcome::WriteGpr { rt, value } => {
+                let idx = usize::from(rt) & 0x1F;
+                if idx != 0 {
+                    gprs[idx] = Reg128::from_u32s(value);
+                }
+                0
+            }
+            Cop2Outcome::WriteGpr32 { rt, value } => {
+                let idx = usize::from(rt) & 0x1F;
+                if idx != 0 {
+                    gprs[idx].set_lo_i32(value);
+                }
+                0
+            }
+            Cop2Outcome::Stalled => {
+                if ctx.stall_delta > 0 {
+                    2
+                } else {
+                    1
+                }
+            }
+            Cop2Outcome::Reserved(_)
+            | Cop2Outcome::Branch { .. }
+            | Cop2Outcome::UnknownControlReg { .. } => 1,
+        };
+        ctx.sync_vu0_fast_ptrs(bus);
+        let after_deadline = bus.jit_signal_state().1;
+        if after_deadline != before.1 && after_deadline < ctx.end {
+            ctx.end = after_deadline;
+        }
+        ctx.limit = ctx.end;
+        return status;
+    }
+
+    ctx.run_vu0_call(bus);
     let before = bus.jit_signal_state();
     let rt_idx = Word(raw_word).rt();
     let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
@@ -7363,26 +7448,24 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     if is_vcallms(raw_word) && bus.vu0_call(vcallms_addr(raw_word), now) {
         ctx.sync_vu0_fast_ptrs(bus);
         let after = bus.jit_signal_state();
-        if after.1 != before.1 && after.1 < ctx.limit {
+        if after.1 != before.1 && after.1 < ctx.end {
+            ctx.end = after.1;
             ctx.limit = after.1;
-            if ctx.exact_limit != 0 && now.saturating_add(MAX_BLOCK_INSNS as u64) > ctx.limit {
-                return 2;
-            }
         }
         return 0;
     }
 
-    let (outcome, cur_now) = bus.exec_cop2_with_limit(raw_word, rt_val, now, ctx.limit);
+    let (outcome, cur_now) = bus.exec_cop2_with_limit(raw_word, rt_val, now, ctx.end);
     let adv = cur_now.saturating_sub(now);
     if adv > 0 {
         ctx.stall_delta = adv;
-        if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= ctx.limit {
+        if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= ctx.end {
             ctx.sync_vu0_fast_ptrs(bus);
             return 2;
         }
     }
 
-    let mut status = match outcome {
+    let status = match outcome {
         Cop2Outcome::Completed => 0,
         Cop2Outcome::WriteGpr { rt, value } => {
             let idx = usize::from(rt) & 0x1F;
@@ -7410,16 +7493,21 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         | Cop2Outcome::UnknownControlReg { .. } => 1,
     };
     ctx.sync_vu0_fast_ptrs(bus);
-    if status == 0 {
+    if control {
+        ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
         let after = bus.jit_signal_state();
         if after.0 != before.0 {
             ctx.limit = cur_now;
-            status = 2;
-        } else if after.1 != before.1 && after.1 < ctx.limit {
+            ctx.end = cur_now;
+        } else if after.1 != before.1 && after.1 < ctx.end {
+            ctx.end = after.1;
             ctx.limit = after.1;
-            if ctx.exact_limit != 0 && cur_now.saturating_add(MAX_BLOCK_INSNS as u64) > ctx.limit {
-                status = 2;
-            }
+        }
+    } else {
+        let after_deadline = bus.jit_signal_state().1;
+        if after_deadline != before.1 && after_deadline < ctx.end {
+            ctx.end = after_deadline;
+            ctx.limit = after_deadline;
         }
     }
     status

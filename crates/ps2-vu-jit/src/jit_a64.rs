@@ -275,9 +275,12 @@ fn hash_vu_code(code: &[u8]) -> u64 {
 }
 
 /// What [`VuJit::run_to_end_with_release`] has to know of a block.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ReleaseAtEnd {
+    /// Total cycles of the single-block program (`0` means ineligible).
     cycles: u8,
+    /// `1` when `M` sits on the `E`-bit pair (releases 1 cycle early), `0` when no `M` bit.
+    early: u8,
     delay_uses: u32,
 }
 
@@ -289,7 +292,11 @@ struct CachedProgram {
     code_snapshot: Vec<u8>,
     dispatch: Vec<*const u8>,
     block_cycles: Vec<u8>,
-    release_at_end: std::collections::HashMap<u16, ReleaseAtEnd>,
+    /// Flat per-slot table (VU0 only) of single-block programs eligible for
+    /// [`VuJit::run_to_end_with_release`] (`cycles == 0` means ineligible).
+    release_at_end: Vec<ReleaseAtEnd>,
+    /// VU0 only: whether any upper instruction in `code_snapshot` has the `M` bit set.
+    code_has_m_bit: bool,
     short_dispatch: Vec<*const u8>,
     incoming_links: Vec<Vec<VuLinkSite>>,
     code_reads_mac: bool,
@@ -835,7 +842,9 @@ impl VuJit {
             }
             prog.dispatch[slot] = self.exit_uncompiled_trampoline;
             prog.block_cycles[slot] = 0;
-            prog.release_at_end.remove(&(key as u16));
+            if let Some(rel) = prog.release_at_end.get_mut(slot) {
+                *rel = ReleaseAtEnd::default();
+            }
             for link in &prog.incoming_links[slot] {
                 // SAFETY: compiled code does not run while blocks are compiled, and `site` is a
                 // jump in a block that stays.
@@ -874,6 +883,14 @@ impl VuJit {
         }
         let (code_reads_mac, code_reads_status, code_has_fsset) =
             if self.unit == Unit::Vu1 { scan_code_flag_reads(code) } else { (true, true, true) };
+        let code_has_m_bit = if self.unit == Unit::Vu0 {
+            code.as_chunks::<8>().0.iter().any(|pair| {
+                let upper = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
+                UpperCtrl::from_word(upper).m
+            })
+        } else {
+            false
+        };
         self.chosen += 1;
         let prog = CachedProgram {
             chosen: self.chosen,
@@ -881,7 +898,12 @@ impl VuJit {
             code_snapshot: code.to_vec(),
             dispatch: vec![self.exit_uncompiled_trampoline; self.slots],
             block_cycles: vec![0u8; self.slots],
-            release_at_end: std::collections::HashMap::new(),
+            release_at_end: if self.unit == Unit::Vu0 {
+                vec![ReleaseAtEnd::default(); self.slots]
+            } else {
+                Vec::new()
+            },
+            code_has_m_bit,
             short_dispatch: vec![self.exit_near_limit_trampoline; self.slots],
             incoming_links: vec![Vec::new(); self.slots],
             code_reads_mac,
@@ -911,7 +933,7 @@ impl VuJit {
         if self.unit == Unit::Vu1 {
             self.catch_up_inner::<true, _>(vu, to, None::<fn(&[u8]) -> usize>, StopMode::None);
         } else {
-            if self.run_vu0_fast(vu, to, true) {
+            if self.run_vu0_fast(vu, to, to, true) {
                 if vu.at < to {
                     if vu.fmac.is_active() {
                         vu.fmac.advance_by(
@@ -934,37 +956,60 @@ impl VuJit {
         self.catch_up_until_cop2_ready_ex(vu, to, true);
     }
 
-    /// Conservatively reports that VU0 code may contain an `M` bit on AArch64.
+    /// Returns whether the VU0 microprogram has any upper `M` bit, populating
+    /// program metadata on demand so cold caches match warm caches after reload.
     #[inline]
-    pub fn vu0_has_m_bit(&mut self, _vu: &Vu) -> bool {
-        true
+    pub fn vu0_has_m_bit(&mut self, vu: &Vu) -> bool {
+        if vu.code.len() != self.unit.mem_len() {
+            return true;
+        }
+        if self.cached_code_gen != vu.code_gen.0 || self.programs.is_empty() {
+            self.select_or_create_program(&vu.code);
+            self.cached_code_gen = vu.code_gen.0;
+        }
+        self.programs.get(self.active_prog).is_none_or(|p| p.code_has_m_bit)
     }
 
-    /// Same as [`Self::catch_up_until_cop2_ready_ex`] (accepting `min_commit_at` for API parity).
+    /// Same as [`Self::catch_up_until_cop2_ready_ex`], additionally advancing
+    /// post-exit FMAC MAC flags directly to `min_commit_at` when VU0 finishes
+    /// before `min_commit_at` with `!fdiv.busy` and no pending clip flags.
     pub fn catch_up_until_cop2_ready_at(
         &mut self,
         vu: &mut Vu,
-        _min_commit_at: Cycle,
+        min_commit_at: Cycle,
         to: Cycle,
         wait_fdiv: bool,
     ) {
-        self.catch_up_until_cop2_ready_ex(vu, to, wait_fdiv);
+        if to <= vu.at || (!vu.running && (!wait_fdiv || !vu.fdiv.busy)) {
+            return;
+        }
+        if self.run_vu0_fast(vu, min_commit_at, to, wait_fdiv) {
+            return;
+        }
+        self.catch_up_inner::<false, _>(
+            vu,
+            to,
+            None::<fn(&[u8]) -> usize>,
+            StopMode::Cop2Ready { wait_fdiv },
+        );
     }
 
-    /// Same as [`Self::run_to_end_with_release`] (accepting `min_commit_at` for API parity).
+    /// Runs VU0 to its program's end when that is one block and a waiting `QMTC2.I` to `vf`
+    /// can proceed after the `E`-bit pair (or after the block ends when it has no `M` bit).
+    /// Returns the cycle at which `QMTC2.I` may proceed.
+    pub fn run_to_end_with_release(&mut self, vu: &mut Vu, vf: u8, limit: Cycle) -> Option<Cycle> {
+        self.run_to_end_with_release_at(vu, vf, 0, limit)
+    }
+
+    /// Same as [`Self::run_to_end_with_release`], advancing post-exit FMAC state
+    /// directly to `min_commit_at` when `min_commit_at > end`.
     pub fn run_to_end_with_release_at(
         &mut self,
         vu: &mut Vu,
         vf: u8,
-        _min_commit_at: Cycle,
+        min_commit_at: Cycle,
         limit: Cycle,
     ) -> Option<Cycle> {
-        self.run_to_end_with_release(vu, vf, limit)
-    }
-
-    /// Runs VU0 to its program's end when that is one block and a waiting `QMTC2.I` to `vf`
-    /// can proceed after the `E`-bit pair. Returns the cycle at which `QMTC2.I` may proceed.
-    pub fn run_to_end_with_release(&mut self, vu: &mut Vu, vf: u8, limit: Cycle) -> Option<Cycle> {
         if !vu.running
             || vu.interlock_released
             || vu.e_delay
@@ -984,22 +1029,88 @@ impl VuJit {
         if self.programs[self.active_prog].dispatch[slot] == self.exit_uncompiled_trampoline {
             let _ = self.compile_block(&vu.code, tpc);
         }
-        let block = *self.programs.get(self.active_prog)?.release_at_end.get(&tpc)?;
-        let end = vu.at + u64::from(block.cycles);
-        if end > limit || ((block.delay_uses >> (vf & 0x1F)) & 1) != 0 {
+        let prog = self.programs.get(self.active_prog)?;
+        let block = *prog.release_at_end.get(slot)?;
+        if block.cycles == 0 {
             return None;
         }
-        if !vu.fmac.is_active() {
-            let ptr = self.programs[self.active_prog].dispatch[slot];
+        let start_at = vu.at;
+        let end = start_at + u64::from(block.cycles);
+        let release_at = end - u64::from(block.early);
+        if end > limit
+            || release_at >= limit
+            || (block.early != 0 && ((block.delay_uses >> (vf & 0x1F)) & 1) != 0)
+        {
+            return None;
+        }
+        let any_haz = (vu.fmac.hazards[0].cycles_left
+            | vu.fmac.hazards[1].cycles_left
+            | vu.fmac.hazards[2].cycles_left
+            | vu.fmac.hazards[3].cycles_left
+            | vu.fmac.hazards[4].cycles_left
+            | vu.fmac.hazards[5].cycles_left)
+            != 0;
+        let any_flags = (vu.fmac.flags[0].cycles_left
+            | vu.fmac.flags[1].cycles_left
+            | vu.fmac.flags[2].cycles_left
+            | vu.fmac.flags[3].cycles_left)
+            != 0;
+        let any_clip = any_flags
+            && (vu.fmac.flags[0].update_clip
+                | vu.fmac.flags[1].update_clip
+                | vu.fmac.flags[2].update_clip
+                | vu.fmac.flags[3].update_clip);
+        if !any_haz && !any_clip {
+            let ptr = prog.dispatch[slot];
             if ptr != self.exit_uncompiled_trampoline && ptr != self.exit_interp_trampoline {
-                self.run_vu0_single_block_fast(vu, ptr, tpc, end);
-                debug_assert!(!vu.running && vu.at == end);
-                return Some(end - 1);
+                if any_flags {
+                    self.load_pending_mac_flags(vu, start_at);
+                }
+                self.run_vu0_single_block_fast(vu, ptr, tpc, end, min_commit_at);
+                debug_assert!(!vu.running && vu.at >= end);
+                return Some(release_at);
             }
         }
-        self.catch_up_until_cop2_ready_ex(vu, end, false);
-        debug_assert!(!vu.running && vu.at == end);
-        Some(end - 1)
+        self.catch_up_until_cop2_ready_at(vu, min_commit_at, end, false);
+        debug_assert!(!vu.running && vu.at >= end);
+        Some(release_at)
+    }
+
+    #[inline]
+    fn load_pending_mac_flags(&mut self, vu: &mut Vu, start_at: Cycle) {
+        let mut pending = [(0u8, 0u32); 4];
+        let mut n = 0usize;
+        for f in &mut vu.fmac.flags {
+            if f.cycles_left > 0 {
+                if f.update_mac || f.update_status {
+                    let mut encoded =
+                        if f.update_mac { u32::from(f.mac) } else { MAC_ENTRY_NO_MAC };
+                    if f.update_status {
+                        encoded |= MAC_ENTRY_FSSET | (u32::from(f.status_sticky & 0x0FC0) << 16);
+                    }
+                    pending[n] = (f.cycles_left, encoded);
+                    n += 1;
+                }
+                *f = ps2_vu::pipeline::FlagWrite::default();
+            }
+        }
+        if n > 0 {
+            for i in 1..n {
+                let cur = pending[i];
+                let mut j = i;
+                while j > 0 && pending[j - 1].0 < cur.0 {
+                    pending[j] = pending[j - 1];
+                    j -= 1;
+                }
+                pending[j] = cur;
+            }
+            self.ctx.mac_p_at = [u64::MAX; 4];
+            self.ctx.mac_p_val = [0; 4];
+            for (i, &(rem, val)) in pending.iter().take(n).enumerate() {
+                self.ctx.mac_p_at[i] = start_at.saturating_add(u64::from(rem));
+                self.ctx.mac_p_val[i] = val;
+            }
+        }
     }
 
     /// Zero-marshalling fast path for compiled VU0 microprograms (single-block
@@ -1008,8 +1119,15 @@ impl VuJit {
     /// or clips). Returns `true` when VU0 stopped with `!vu.running` and
     /// satisfied `wait_fdiv`.
     #[inline]
-    fn run_vu0_fast(&mut self, vu: &mut Vu, to: Cycle, wait_fdiv: bool) -> bool {
-        if to <= vu.at
+    fn run_vu0_fast(
+        &mut self,
+        vu: &mut Vu,
+        min_commit_at: Cycle,
+        to: Cycle,
+        wait_fdiv: bool,
+    ) -> bool {
+        if self.unit != Unit::Vu0
+            || to <= vu.at
             || !vu.running
             || vu.e_delay
             || vu.branch_pending
@@ -1031,11 +1149,17 @@ impl VuJit {
         if any_haz {
             return false;
         }
-        let any_clip = vu.fmac.flags[0].update_clip
-            | vu.fmac.flags[1].update_clip
-            | vu.fmac.flags[2].update_clip
-            | vu.fmac.flags[3].update_clip;
-        if any_clip {
+        let any_flags = (vu.fmac.flags[0].cycles_left
+            | vu.fmac.flags[1].cycles_left
+            | vu.fmac.flags[2].cycles_left
+            | vu.fmac.flags[3].cycles_left)
+            != 0;
+        if any_flags
+            && (vu.fmac.flags[0].update_clip
+                | vu.fmac.flags[1].update_clip
+                | vu.fmac.flags[2].update_clip
+                | vu.fmac.flags[3].update_clip)
+        {
             return false;
         }
         let tpc = vu.tpc & self.code_mask;
@@ -1048,64 +1172,36 @@ impl VuJit {
         if vu.at.saturating_add(u64::from(prog.block_cycles[slot])) > to {
             return false;
         }
-        let any_flags = (vu.fmac.flags[0].cycles_left
-            | vu.fmac.flags[1].cycles_left
-            | vu.fmac.flags[2].cycles_left
-            | vu.fmac.flags[3].cycles_left)
-            != 0;
         if any_flags {
-            let mut pending = [(0u8, 0u32); 4];
-            let mut n = 0usize;
-            for f in &mut vu.fmac.flags {
-                if f.cycles_left > 0 {
-                    if f.update_mac || f.update_status {
-                        let mut encoded =
-                            if f.update_mac { u32::from(f.mac) } else { MAC_ENTRY_NO_MAC };
-                        if f.update_status {
-                            encoded |=
-                                MAC_ENTRY_FSSET | (u32::from(f.status_sticky & 0x0FC0) << 16);
-                        }
-                        pending[n] = (f.cycles_left, encoded);
-                        n += 1;
-                    }
-                    *f = ps2_vu::pipeline::FlagWrite::default();
-                }
-            }
-            if n > 0 {
-                for i in 1..n {
-                    let cur = pending[i];
-                    let mut j = i;
-                    while j > 0 && pending[j - 1].0 < cur.0 {
-                        pending[j] = pending[j - 1];
-                        j -= 1;
-                    }
-                    pending[j] = cur;
-                }
-                let start_at = vu.at;
-                self.ctx.mac_p_at = [u64::MAX; 4];
-                self.ctx.mac_p_val = [0; 4];
-                for (i, &(rem, val)) in pending.iter().take(n).enumerate() {
-                    self.ctx.mac_p_at[i] = start_at.saturating_add(u64::from(rem));
-                    self.ctx.mac_p_val[i] = val;
-                }
-            }
+            let start_at = vu.at;
+            self.load_pending_mac_flags(vu, start_at);
         }
-        self.run_vu0_single_block_fast(vu, ptr, tpc, to);
+        self.run_vu0_single_block_fast(vu, ptr, tpc, to, min_commit_at);
         !vu.running && (!wait_fdiv || !vu.fdiv.busy)
     }
 
     /// Zero-marshalling fast entry for clean compiled VU0 microprograms
-    /// (`!fdiv.busy`, `!fmac.is_active()`, `!e_delay`, `!branch_pending`).
+    /// (`!fdiv.busy`, no pending hazards or clip flags, `!e_delay`, `!branch_pending`).
     #[inline]
-    fn run_vu0_single_block_fast(&mut self, vu: &mut Vu, ptr: *const u8, tpc: u16, end: Cycle) {
+    fn run_vu0_single_block_fast(
+        &mut self,
+        vu: &mut Vu,
+        ptr: *const u8,
+        tpc: u16,
+        end: Cycle,
+        min_commit_at: Cycle,
+    ) {
         vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
         vu.vi[0] = 0;
         {
             let ctx = &mut *self.ctx;
-            ctx.vf_ptr = vu.vf.as_mut_ptr();
-            ctx.vi_ptr = vu.vi.as_mut_ptr();
+            let vf_ptr = vu.vf.as_mut_ptr();
+            if ctx.vf_ptr != vf_ptr {
+                ctx.vf_ptr = vf_ptr;
+                ctx.vi_ptr = vu.vi.as_mut_ptr();
+                ctx.acc_ptr = &raw mut vu.acc;
+            }
             ctx.data_ptr = vu.data.as_mut_ptr();
-            ctx.acc_ptr = &raw mut vu.acc;
             ctx.cycles = vu.at;
             ctx.limit = end;
             ctx.fdiv_ready_at = u64::MAX;
@@ -1164,6 +1260,31 @@ impl VuJit {
                 vu.fdiv.cycles_left = (self.ctx.fdiv_ready_at - end_at).min(255) as u8;
             }
         }
+        if self.ctx.exit_reason == EXIT_EBIT_DONE {
+            vu.running = false;
+            vu.e_delay = false;
+        }
+        if vu.running && self.ctx.vi_branch_delay_at == end_at {
+            vu.vi_branch_delay_reg = self.ctx.vi_branch_delay_reg as u8;
+            vu.vi_branch_delay_val = self.ctx.vi_branch_delay_val;
+        } else {
+            vu.vi_branch_delay_reg = 0;
+            vu.vi_branch_delay_val = 0;
+        }
+        // When VU0 has already finished before `min_commit_at` with no active FDIV
+        // or pending CLIP flags, advance MAC flags directly to `min_commit_at` so
+        // callers skip `FmacPipe::advance_by`.
+        let commit_at = if min_commit_at > end_at
+            && !vu.running
+            && !vu.fdiv.busy
+            && self.ctx.clip_p_at[0] == u64::MAX
+        {
+            vu.at = min_commit_at;
+            vu.fmac.flags = [ps2_vu::pipeline::FlagWrite::default(); 4];
+            min_commit_at
+        } else {
+            end_at
+        };
         if self.ctx.mac_p_at[0] != u64::MAX {
             let mut next_slot = 0usize;
             for k in (0..4).rev() {
@@ -1176,7 +1297,7 @@ impl VuJit {
                 let val = raw as u16;
                 let has_status = (raw & MAC_ENTRY_FSSET) != 0;
                 let sticky = ((raw >> 16) as u16) & 0x0FC0;
-                if at <= end_at {
+                if at <= commit_at {
                     if has_mac {
                         vu.mac_flags = val;
                         update_status_from_mac(&mut vu.status_flags, val);
@@ -1186,7 +1307,7 @@ impl VuJit {
                     }
                 } else if next_slot < 4 {
                     let s = &mut vu.fmac.flags[next_slot];
-                    s.cycles_left = (at - end_at).min(4) as u8;
+                    s.cycles_left = (at - commit_at).min(4) as u8;
                     s.update_mac = has_mac;
                     s.mac = if has_mac { val } else { 0 };
                     s.update_clip = false;
@@ -1227,30 +1348,11 @@ impl VuJit {
             self.ctx.clip_p_at = [u64::MAX; 4];
             self.ctx.clip_p_bits = [0; 4];
         }
-        if self.ctx.exit_reason == EXIT_EBIT_DONE {
-            vu.running = false;
-            vu.e_delay = false;
-        }
-        if vu.running && self.ctx.vi_branch_delay_at == end_at {
-            vu.vi_branch_delay_reg = self.ctx.vi_branch_delay_reg as u8;
-            vu.vi_branch_delay_val = self.ctx.vi_branch_delay_val;
-        } else {
-            vu.vi_branch_delay_reg = 0;
-            vu.vi_branch_delay_val = 0;
-        }
     }
 
     /// Advances VU0 up to `to`, stopping when VU0 micro-mode (and optionally FDIV) finishes.
     pub fn catch_up_until_cop2_ready_ex(&mut self, vu: &mut Vu, to: Cycle, wait_fdiv: bool) {
-        if self.run_vu0_fast(vu, to, wait_fdiv) {
-            return;
-        }
-        self.catch_up_inner::<false, _>(
-            vu,
-            to,
-            None::<fn(&[u8]) -> usize>,
-            StopMode::Cop2Ready { wait_fdiv },
-        );
+        self.catch_up_until_cop2_ready_at(vu, 0, to, wait_fdiv);
     }
 
     /// Advances VU1 to `to`, streaming `XGKICK` PATH1 quadwords as contiguous slices.
@@ -1651,7 +1753,7 @@ impl VuJit {
                                 }
                             }
                             if !f.update_mac && !f.update_clip && !f.update_status {
-                                f.cycles_left = 0;
+                                *f = ps2_vu::pipeline::FlagWrite::default();
                             } else {
                                 any_left = true;
                             }
@@ -2846,8 +2948,10 @@ impl VuJit {
 
         prog.dispatch[slot] = ptr;
         prog.block_cycles[slot] = effective_count as u8;
-        if let Some(release) = release_at_end {
-            prog.release_at_end.insert(start_tpc, release);
+        if let Some(release) = release_at_end
+            && let Some(dst) = prog.release_at_end.get_mut(slot)
+        {
+            *dst = release;
         }
 
         for (link, target_tpc) in links {
@@ -3604,8 +3708,9 @@ fn emit_store_vf(a: &mut Asm, reg: u8, dest: FieldMask, src: VReg, alloc: &VuReg
     }
 }
 
-/// Returns `ReleaseAtEnd` metadata for a single-block VU0 program whose first
-/// `M` bit sits on the `E`-bit pair and that executes no FDIV/WaitQ stalls.
+/// Returns `ReleaseAtEnd` metadata for a single-block VU0 program with no
+/// FDIV/WaitQ stalls or internal FMAC RAW stalls whose first `M` bit sits on
+/// the `E`-bit pair (early release) or that has no `M` bit at all.
 fn compute_release_at_end(block: &[(u16, UpperCtrl, UpperOp, LowerOp)]) -> Option<ReleaseAtEnd> {
     let [before @ .., end, delay] = block else { return None };
     let is_fdiv = |lower| {
@@ -3614,13 +3719,41 @@ fn compute_release_at_end(block: &[(u16, UpperCtrl, UpperOp, LowerOp)]) -> Optio
             LowerOp::WaitQ | LowerOp::Div { .. } | LowerOp::Sqrt { .. } | LowerOp::Rsqrt { .. }
         )
     };
-    if !end.1.m || before.iter().any(|p| p.1.m) || block.iter().any(|p| is_fdiv(p.3)) {
+    if before.iter().any(|p| p.1.m) || block.iter().any(|p| is_fdiv(p.3)) {
         return None;
     }
-    let mut delay_uses = 0u32;
-    for_each_fmac_read(delay.2, delay.3, |reg, _| delay_uses |= 1u32 << (reg & 0x1F));
-    for_each_fmac_write(delay.2, delay.3, |reg, _| delay_uses |= 1u32 << (reg & 0x1F));
-    Some(ReleaseAtEnd { cycles: block.len() as u8, delay_uses })
+    if end.1.m {
+        // Reject blocks with internal 4-cycle FMAC RAW stalls so `end` matches exact cycles.
+        for i in 0..block.len() {
+            let mut w_mask = [0u8; 32];
+            for_each_fmac_write(block[i].2, block[i].3, |reg, m| {
+                let r = usize::from(reg & 0x1F);
+                if r != 0 {
+                    w_mask[r] |= m;
+                }
+            });
+            for next in &block[(i + 1)..(i + 4).min(block.len())] {
+                let mut haz = false;
+                for_each_fmac_read(next.2, next.3, |reg, m| {
+                    let r = usize::from(reg & 0x1F);
+                    if r != 0 && (w_mask[r] & m) != 0 {
+                        haz = true;
+                    }
+                });
+                if haz {
+                    return None;
+                }
+            }
+        }
+        let mut delay_uses = 0u32;
+        for_each_fmac_read(delay.2, delay.3, |reg, _| delay_uses |= 1u32 << (reg & 0x1F));
+        for_each_fmac_write(delay.2, delay.3, |reg, _| delay_uses |= 1u32 << (reg & 0x1F));
+        Some(ReleaseAtEnd { cycles: block.len() as u8, early: 1, delay_uses })
+    } else if !delay.1.m && block.len() <= u8::MAX as usize {
+        Some(ReleaseAtEnd { cycles: block.len() as u8, early: 0, delay_uses: 0 })
+    } else {
+        None
+    }
 }
 
 const fn static_branch_target(br: LowerOp, br_pc: u16, code_mask: u16) -> Option<u16> {
