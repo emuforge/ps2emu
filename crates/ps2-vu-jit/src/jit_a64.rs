@@ -78,16 +78,13 @@ struct VuJitContext {
     ftoi15_scale: [u32; 4],
     /// Pre-upper snapshot of a single VF register when lower reads upper's dest VF.
     snap_vf: [u32; 4],
-    /// 256-entry LUT mapping low byte of `mac_flags` (`Z`/`S`) to `Status`
-    /// current + sticky bits (`cur | (cur << 6)`).
-    mac_to_status_lut: [u16; 256],
     vf_ptr: *mut [u32; 4],
     vi_ptr: *mut u16,
     data_ptr: *mut u8,
     acc_ptr: *mut [u32; 4],
     dispatch_ptr: *const *const u8,
-    short_dispatch_ptr: *const *const u8,
     exit_trampoline: *const u8,
+    short_dispatch_ptr: *const *const u8,
     efu_helper: *const u8,
     xgkick_helper: *const u8,
     xgkick_thunk: *const u8,
@@ -123,6 +120,9 @@ struct VuJitContext {
     vi_branch_delay_at: u64,
     branch_pending: u8,
     interlock_released: u8,
+    /// 256-entry LUT mapping low byte of `mac_flags` (`Z`/`S`) to `Status`
+    /// current + sticky bits (`cur | (cur << 6)`).
+    mac_to_status_lut: [u16; 256],
 }
 
 const OFF_LANE_MASKS: u32 = offset_of!(VuJitContext, lane_masks) as u32;
@@ -145,8 +145,16 @@ const OFF_VI_PTR: u32 = offset_of!(VuJitContext, vi_ptr) as u32;
 const OFF_DATA_PTR: u32 = offset_of!(VuJitContext, data_ptr) as u32;
 const OFF_ACC_PTR: u32 = offset_of!(VuJitContext, acc_ptr) as u32;
 const OFF_DISPATCH_PTR: u32 = offset_of!(VuJitContext, dispatch_ptr) as u32;
-const OFF_SHORT_DISPATCH_PTR: u32 = offset_of!(VuJitContext, short_dispatch_ptr) as u32;
 const OFF_EXIT_TRAMPOLINE: u32 = offset_of!(VuJitContext, exit_trampoline) as u32;
+const OFF_SHORT_DISPATCH_PTR: u32 = offset_of!(VuJitContext, short_dispatch_ptr) as u32;
+const _: () = {
+    assert!(OFF_VI_PTR == OFF_VF_PTR + 8);
+    assert!(OFF_ACC_PTR == OFF_DATA_PTR + 8);
+    assert!(OFF_EXIT_TRAMPOLINE == OFF_DISPATCH_PTR + 8);
+    assert!(OFF_MAX_FINITE_MASK == OFF_EXP_MASK + 16);
+    assert!(OFF_ABS_MASK == OFF_SIGN_MASK + 16);
+    assert!(OFF_MAC_S_WEIGHTS == OFF_MAC_Z_WEIGHTS + 16);
+};
 const OFF_EFU_HELPER: u32 = offset_of!(VuJitContext, efu_helper) as u32;
 const OFF_XGKICK_HELPER: u32 = offset_of!(VuJitContext, xgkick_helper) as u32;
 const OFF_XGKICK_THUNK: u32 = offset_of!(VuJitContext, xgkick_thunk) as u32;
@@ -1151,6 +1159,15 @@ impl VuJit {
         if self.run_vu0_fast(vu, min_commit_at, to, wait_fdiv) {
             return;
         }
+        if !vu.running && vu.fdiv.busy && wait_fdiv && !vu.fmac.is_active() && to > vu.at {
+            let need = u64::from(vu.fdiv.cycles_left).max(1);
+            let step = (to - vu.at).min(need);
+            if step > 0 {
+                vu.fdiv.advance(step, &mut vu.q, &mut vu.status_flags);
+                vu.at += step;
+            }
+            return;
+        }
         self.catch_up_inner::<false, _>(
             vu,
             to,
@@ -1394,8 +1411,6 @@ impl VuJit {
         let end_at = self.ctx.cycles;
         vu.at = end_at;
         vu.tpc = (self.ctx.tpc as u16) & self.code_mask;
-        vu.vf[0] = [POS_ZERO, POS_ZERO, POS_ZERO, ONE];
-        vu.vi[0] = 0;
         vu.q = self.ctx.q;
         vu.i = self.ctx.i_reg;
         vu.clip_flags = self.ctx.clip_flags & 0x00FF_FFFF;
@@ -1416,6 +1431,7 @@ impl VuJit {
                 vu.fdiv.pending_q = self.ctx.pending_q;
                 vu.fdiv.cycles_left = (self.ctx.fdiv_ready_at - end_at).min(255) as u8;
             }
+            self.ctx.fdiv_ready_at = u64::MAX;
         }
         if self.ctx.exit_reason == EXIT_EBIT_DONE {
             vu.running = false;
@@ -3245,12 +3261,9 @@ impl VuJit {
 }
 
 fn emit_reload_pinned_neon(a: &mut Asm) {
-    a.ldr_q_imm(V_EXP_MASK, REG_CTX, OFF_EXP_MASK);
-    a.ldr_q_imm(V_MAX_FINITE, REG_CTX, OFF_MAX_FINITE_MASK);
-    a.ldr_q_imm(V_SIGN_MASK, REG_CTX, OFF_SIGN_MASK);
-    a.ldr_q_imm(V_ABS_MASK, REG_CTX, OFF_ABS_MASK);
-    a.ldr_q_imm(V_MAC_Z_W, REG_CTX, OFF_MAC_Z_WEIGHTS);
-    a.ldr_q_imm(V_MAC_S_W, REG_CTX, OFF_MAC_S_WEIGHTS);
+    a.ldp_q_imm(V_EXP_MASK, V_MAX_FINITE, REG_CTX, OFF_EXP_MASK as i32);
+    a.ldp_q_imm(V_SIGN_MASK, V_ABS_MASK, REG_CTX, OFF_SIGN_MASK as i32);
+    a.ldp_q_imm(V_MAC_Z_W, V_MAC_S_W, REG_CTX, OFF_MAC_Z_WEIGHTS as i32);
     a.ldr64_imm(Reg::X0, REG_CTX, OFF_ACC_PTR);
     a.ldr_q_imm(V_ACC, Reg::X0, 0);
 }
@@ -3342,14 +3355,15 @@ fn emit_trampolines(
     asm.b_cond(Cond::Eq, lbl_skip_set_fpcr);
     asm.msr_fpcr(Reg::X0);
     asm.bind(lbl_skip_set_fpcr);
-    asm.ldr64_imm(REG_VF, REG_CTX, OFF_VF_PTR);
-    asm.ldr64_imm(REG_VI, REG_CTX, OFF_VI_PTR);
+    asm.ldp64_imm(REG_VF, REG_VI, REG_CTX, OFF_VF_PTR as i32);
+    asm.ldp64_imm(REG_DATA, Reg::X0, REG_CTX, OFF_DATA_PTR as i32);
+    asm.ldp64_imm(REG_DISPATCH, REG_EXIT, REG_CTX, OFF_DISPATCH_PTR as i32);
     asm.ldr64_imm(REG_CYCLES, REG_CTX, OFF_CYCLES);
     asm.ldr64_imm(REG_LIMIT, REG_CTX, OFF_LIMIT);
-    asm.ldr64_imm(REG_DATA, REG_CTX, OFF_DATA_PTR);
-    asm.ldr64_imm(REG_DISPATCH, REG_CTX, OFF_DISPATCH_PTR);
-    asm.ldr64_imm(REG_EXIT, REG_CTX, OFF_EXIT_TRAMPOLINE);
-    emit_reload_pinned_neon(asm);
+    asm.ldp_q_imm(V_EXP_MASK, V_MAX_FINITE, REG_CTX, OFF_EXP_MASK as i32);
+    asm.ldp_q_imm(V_SIGN_MASK, V_ABS_MASK, REG_CTX, OFF_SIGN_MASK as i32);
+    asm.ldp_q_imm(V_MAC_Z_W, V_MAC_S_W, REG_CTX, OFF_MAC_Z_WEIGHTS as i32);
+    asm.ldr_q_imm(V_ACC, Reg::X0, 0);
     asm.br(Reg::X16);
     code.align(16);
     let enter_ptr = code.push(asm.finish()).ok_or("failed to allocate vu a64 enter trampoline")?;

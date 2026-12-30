@@ -651,6 +651,13 @@ impl Asm {
         self.emit(0x6D40_0000 | (imm7 << 15) | (vt2.enc() << 10) | (rn.enc() << 5) | vt1.enc());
     }
 
+    /// `LDP Qt1, Qt2, [Xn, #off]` (`off` multiple of 16 in `-1024..=1008`).
+    pub(crate) fn ldp_q_imm(&mut self, vt1: VReg, vt2: VReg, rn: Reg, off: i32) {
+        debug_assert!(off % 16 == 0 && (-1024..=1008).contains(&off));
+        let imm7 = ((off / 16) as u32) & 0x7F;
+        self.emit(0xAD40_0000 | (imm7 << 15) | (vt2.enc() << 10) | (rn.enc() << 5) | vt1.enc());
+    }
+
     /// `LDR Qt, [Xn, #off]` (`off` multiple of 16, `< 65536`).
     pub(crate) fn ldr_q_imm(&mut self, vt: VReg, rn: Reg, off: u32) {
         debug_assert!(off.is_multiple_of(16) && off / 16 < 4096);

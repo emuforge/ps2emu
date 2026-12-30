@@ -335,8 +335,15 @@ impl JitContext {
             self.vu0_busy = bus.vu0_busy();
             self.vu0_slice = bus.vu0_slice();
         } else {
+            self.vu0_vf_ptr = core::ptr::null_mut();
             self.vu0_busy = VU0_RUNS;
         }
+    }
+
+    /// Fast in-slice refresh of `vu0_busy` when VU0 register pointers are already valid.
+    #[inline(always)]
+    fn sync_vu0_busy<B: EeBus>(&mut self, bus: &mut B) {
+        self.vu0_busy = if self.vu0_vf_ptr.is_null() { VU0_RUNS } else { bus.vu0_busy() };
     }
 }
 
@@ -8755,7 +8762,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         if adv > 0 {
             ctx.stall_delta = adv;
             if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= eff_end {
-                ctx.sync_vu0_fast_ptrs(bus);
+                ctx.sync_vu0_busy(bus);
                 let after = bus.jit_signal_state();
                 if after.1 != before.1 && after.1 < ctx.end {
                     ctx.end = after.1;
@@ -8791,7 +8798,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
             | Cop2Outcome::Branch { .. }
             | Cop2Outcome::UnknownControlReg { .. } => 1,
         };
-        ctx.sync_vu0_fast_ptrs(bus);
+        ctx.sync_vu0_busy(bus);
         let after_deadline = bus.jit_signal_state().1;
         if after_deadline != before.1 && after_deadline < ctx.end {
             ctx.end = after_deadline;
@@ -8806,7 +8813,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
 
     if is_vcallms(raw_word) && bus.vu0_call(vcallms_addr(raw_word), now) {
-        ctx.sync_vu0_fast_ptrs(bus);
+        ctx.sync_vu0_busy(bus);
         let after = bus.jit_signal_state();
         if after.1 != before.1 && after.1 < ctx.end {
             ctx.end = after.1;
@@ -8820,7 +8827,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     if adv > 0 {
         ctx.stall_delta = adv;
         if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= ctx.end {
-            ctx.sync_vu0_fast_ptrs(bus);
+            ctx.sync_vu0_busy(bus);
             return 2;
         }
     }
@@ -8852,7 +8859,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         | Cop2Outcome::Branch { .. }
         | Cop2Outcome::UnknownControlReg { .. } => 1,
     };
-    ctx.sync_vu0_fast_ptrs(bus);
+    ctx.sync_vu0_busy(bus);
     if control {
         ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
         let after = bus.jit_signal_state();
@@ -8881,7 +8888,7 @@ unsafe extern "C" fn jit_lqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
     ctx.run_vu0_call(bus);
     bus.lqc2(ft as u8, ctx.tmp_qword, now);
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
-    ctx.sync_vu0_fast_ptrs(bus);
+    ctx.sync_vu0_busy(bus);
 }
 
 unsafe extern "C" fn jit_sqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32, now: u64) {
@@ -8891,7 +8898,7 @@ unsafe extern "C" fn jit_sqc2_helper<B: EeBus>(ctx_ptr: *mut JitContext, ft: u32
     let bus = unsafe { &mut *(ctx.bus_ptr.cast::<B>()) };
     ctx.run_vu0_call(bus);
     ctx.tmp_qword = bus.sqc2(ft as u8, now);
-    ctx.sync_vu0_fast_ptrs(bus);
+    ctx.sync_vu0_busy(bus);
 }
 
 unsafe extern "C" fn jit_system_helper(
@@ -9209,7 +9216,7 @@ unsafe extern "C" fn jit_io_load_helper<B: EeBus>(
         return u32::from(bus.has_dirty_ram_pages());
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
-    ctx.sync_vu0_fast_ptrs(bus);
+    ctx.sync_vu0_busy(bus);
     let after = bus.jit_signal_state();
     if after != before || bus.has_dirty_ram_pages() {
         ctx.poll_streak = 0;
@@ -9299,7 +9306,7 @@ unsafe extern "C" fn jit_io_store_helper<B: EeBus>(
         return u32::from(bus.has_dirty_ram_pages());
     }
     ctx.scratchpad_ptr = scratchpad::direct_ptr(bus);
-    ctx.sync_vu0_fast_ptrs(bus);
+    ctx.sync_vu0_busy(bus);
     let after = bus.jit_signal_state();
     u32::from(after != before || cost != 0 || bus.has_dirty_ram_pages())
 }

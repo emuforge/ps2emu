@@ -3445,6 +3445,28 @@ impl EeBus for BusView<'_> {
                             cur_now,
                         );
                     }
+                    if rs == 0x02 {
+                        let rd = ((word >> 11) & 0x1F) as usize;
+                        let val = match rd {
+                            0 => Some(0i32),
+                            1..=15 => Some(i32::from(self.vus.vu0.vi[rd])),
+                            16 => Some(i32::from(self.vus.vu0.status_flags & 0x0FFF)),
+                            17 => Some(i32::from(self.vus.vu0.mac_flags)),
+                            18 => Some((self.vus.vu0.clip_flags & 0x00FF_FFFF) as i32),
+                            21 => Some(self.vus.vu0.i as i32),
+                            22 => Some(self.vus.vu0.q as i32),
+                            _ => None,
+                        };
+                        if let Some(value) = val {
+                            return (
+                                Cop2Outcome::WriteGpr32 {
+                                    rt: ((word >> 16) & 0x1F) as u8,
+                                    value,
+                                },
+                                cur_now,
+                            );
+                        }
+                    }
                     if (word >> 25) == 0x25 && func == 0x38 {
                         let byte_addr = (((word >> 6) & 0x7FFF) as u16).wrapping_mul(8);
                         self.vus.vu0.start_micro(byte_addr);
@@ -3453,7 +3475,7 @@ impl EeBus for BusView<'_> {
                         self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
                         return (Cop2Outcome::Completed, cur_now);
                     }
-                    if (rs & 0x10) != 0 && func >= 0x3C && op2 == 0x3B {
+                    if (rs & 0x10) != 0 && func >= 0x3C && matches!(op2, 0x2F | 0x3B) {
                         return (Cop2Outcome::Completed, cur_now);
                     }
                 }
