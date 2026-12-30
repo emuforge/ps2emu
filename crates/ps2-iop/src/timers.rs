@@ -259,8 +259,17 @@ impl Timer {
                 total >> shift
             } else {
                 let den64 = u64::from(den);
-                self.sub_tick = (total % den64) as u32;
-                total / den64
+                if total < den64 {
+                    self.sub_tick = total as u32;
+                    return false;
+                }
+                if total < (den64 << 1) {
+                    self.sub_tick = (total - den64) as u32;
+                    1
+                } else {
+                    self.sub_tick = (total % den64) as u32;
+                    total / den64
+                }
             }
         } else {
             let total = u128::from(self.sub_tick) + u128::from(delta_iop) * u128::from(num);

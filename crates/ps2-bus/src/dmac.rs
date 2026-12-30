@@ -804,8 +804,14 @@ fn channel_on_turn(
         return None;
     }
     let count = runnable.count_ones();
-    if count > 1 {
-        for _ in 0..(bus / TURN) % u64::from(count) {
+    if count == 2 {
+        if ((bus / TURN) & 1) != 0 {
+            runnable &= runnable - 1;
+        }
+    } else if count > 2 {
+        let slot = bus / TURN;
+        let skip = if count == 4 { slot & 3 } else { slot % u64::from(count) };
+        for _ in 0..skip {
             runnable &= runnable - 1;
         }
     }
