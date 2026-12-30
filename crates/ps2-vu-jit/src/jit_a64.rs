@@ -497,6 +497,16 @@ enum MacTrackMode {
     None,
     MacOnly,
     MacAndStatus,
+    /// Accumulate Z/S bits into `REG_STEP_REM` (`W28`) with a single `ORR`.
+    StickyAccum,
+    /// Final committed FMAC (`k <= N - 4`) with prior `StickyAccum` in `W28`.
+    CommitFinalStatus,
+    /// Single committed FMAC (`k <= N - 4`) with no prior `StickyAccum`.
+    CommitSingleStatus,
+    /// Final committed FMAC (`k <= N - 4`) when only `mac_flags` is live.
+    CommitFinalMacOnly,
+    /// Final 3 cycles (`k > N - 4`): write directly into static FIFO slot `0..=2`.
+    StaticTail(u8),
 }
 
 fn scan_code_flag_reads(code: &[u8]) -> (bool, bool, bool) {
@@ -1128,6 +1138,16 @@ impl VuJit {
         if to <= vu.at || (!vu.running && (!wait_fdiv || !vu.fdiv.busy)) {
             return;
         }
+        if !vu.running && vu.fdiv.busy && wait_fdiv && !vu.fmac.is_active() {
+            let need = u64::from(vu.fdiv.cycles_left).max(1);
+            let avail = to - vu.at;
+            let step = avail.min(need);
+            if step > 0 {
+                vu.fdiv.advance(step, &mut vu.q, &mut vu.status_flags);
+                vu.at += step;
+            }
+            return;
+        }
         if self.run_vu0_fast(vu, min_commit_at, to, wait_fdiv) {
             return;
         }
@@ -1332,12 +1352,13 @@ impl VuJit {
         {
             let ctx = &mut *self.ctx;
             let vf_ptr = vu.vf.as_mut_ptr();
-            if ctx.vf_ptr != vf_ptr {
+            let data_ptr = vu.data.as_mut_ptr();
+            if ctx.vf_ptr != vf_ptr || ctx.data_ptr != data_ptr {
                 ctx.vf_ptr = vf_ptr;
                 ctx.vi_ptr = vu.vi.as_mut_ptr();
                 ctx.acc_ptr = &raw mut vu.acc;
+                ctx.data_ptr = data_ptr;
             }
-            ctx.data_ptr = vu.data.as_mut_ptr();
             ctx.cycles = vu.at;
             ctx.limit = end;
             ctx.fdiv_ready_at = u64::MAX;
@@ -2595,7 +2616,68 @@ impl VuJit {
         };
         let effective_count =
             if ends_with_branch && !branch_ds_inlineable { count - 1 } else { count };
-        let mac_modes = if step_checked && reaches_mac && exit_reaches_mac && !reaches_status {
+        let can_fast_mac = !step_checked
+            && !is_self_loop
+            && (reaches_mac || reaches_status)
+            && effective_count >= 4
+            && !pairs[..effective_count].iter().any(|p| {
+                matches!(
+                    p.3,
+                    LowerOp::Fmand { .. }
+                        | LowerOp::Fmeq { .. }
+                        | LowerOp::Fmor { .. }
+                        | LowerOp::Fsand { .. }
+                        | LowerOp::Fseq { .. }
+                        | LowerOp::Fsor { .. }
+                        | LowerOp::Fsset { .. }
+                        | LowerOp::WaitQ
+                        | LowerOp::Div { .. }
+                        | LowerOp::Sqrt { .. }
+                        | LowerOp::Rsqrt { .. }
+                        | LowerOp::WaitP
+                        | LowerOp::Efu { .. }
+                )
+            });
+        let mut has_sticky_accum = false;
+        let mac_modes = if can_fast_mac {
+            let mut m = [MacTrackMode::None; MAX_BLOCK_PAIRS];
+            let last_committed =
+                (0..=effective_count - 4).rev().find(|&k| is_fmac_upper(pairs[k].2));
+            if reaches_status {
+                if let Some(lc) = last_committed {
+                    for k in 0..lc {
+                        if is_fmac_upper(pairs[k].2) {
+                            m[k] = MacTrackMode::StickyAccum;
+                            has_sticky_accum = true;
+                        }
+                    }
+                    m[lc] = if has_sticky_accum {
+                        MacTrackMode::CommitFinalStatus
+                    } else {
+                        MacTrackMode::CommitSingleStatus
+                    };
+                }
+            } else if exit_reaches_mac
+                && let Some(lc) = last_committed
+            {
+                m[lc] = MacTrackMode::CommitFinalMacOnly;
+            }
+            if reaches_status || exit_reaches_mac {
+                let mut tail = [0usize; 3];
+                let mut tail_len = 0usize;
+                for (k, p) in pairs.iter().enumerate().take(effective_count).skip(effective_count - 3)
+                {
+                    if is_fmac_upper(p.2) {
+                        tail[tail_len] = k;
+                        tail_len += 1;
+                    }
+                }
+                for (i, &k) in tail.iter().take(tail_len).enumerate() {
+                    m[k] = MacTrackMode::StaticTail((tail_len - 1 - i) as u8);
+                }
+            }
+            m
+        } else if step_checked && reaches_mac && exit_reaches_mac && !reaches_status {
             let mut m = [MacTrackMode::None; MAX_BLOCK_PAIRS];
             for (k, mode) in m.iter_mut().enumerate().take(effective_count) {
                 if is_fmac_upper(pairs[k].2) {
@@ -2660,6 +2742,17 @@ impl VuJit {
             self.asm.add_imm64(Reg::X0, REG_CYCLES, effective_count as u16);
             self.asm.cmp_reg64(Reg::X0, REG_LIMIT);
             self.asm.b_cond(Cond::Hi, lbl_near_limit);
+            if can_fast_mac {
+                let lbl_no_pre_mac = self.asm.new_label();
+                self.asm.ldr64_imm(Reg::X1, REG_CTX, OFF_MAC_P_AT);
+                self.asm.cmn_imm64(Reg::X1, 1);
+                self.asm.b_cond(Cond::Eq, lbl_no_pre_mac);
+                emit_commit_mac(&mut self.asm, effective_count as u16, reaches_status);
+                self.asm.bind(lbl_no_pre_mac);
+                if has_sticky_accum {
+                    self.asm.mov_imm32(REG_STEP_REM, 0);
+                }
+            }
         } else {
             self.asm.sub_reg64(REG_STEP_REM, REG_LIMIT, REG_CYCLES);
         }
@@ -3722,9 +3815,10 @@ fn emit_push_mac_entry_w6(a: &mut Asm, cycle_idx: u16, update_status: bool) {
 
 /// Computes FMAC `MAC` flags (`Z` bits 3..0, `S` bits 7..4 masked by `dest`)
 /// using weighted horizontal `ADDV` (zero LUT loads, exact `[x,y,z,w]` order)
-/// and pushes into the 4-cycle FIFO ready at `cycles + cycle_idx + 4`.
+/// and applies `mac_mode` (sticky register accumulation, direct final commit,
+/// static tail slot placement, or 4-cycle FIFO push).
 /// Preserves `val` (`V0`/`V1`), `V6..V14`, and `V16..V31`.
-fn emit_schedule_mac(a: &mut Asm, val: VReg, dest: u8, cycle_idx: u16, update_status: bool) {
+fn emit_schedule_mac(a: &mut Asm, val: VReg, dest: u8, cycle_idx: u16, mac_mode: MacTrackMode) {
     let d = u32::from(dest & 0x0F);
     if d == 0 {
         a.mov_imm32(Reg::X6, 0);
@@ -3741,11 +3835,58 @@ fn emit_schedule_mac(a: &mut Asm, val: VReg, dest: u8, cycle_idx: u16, update_st
         a.v_orr(VReg::V2, VReg::V2, VReg::V3);
         a.v_addv_4s(VReg::V2, VReg::V2);
         a.fmov_s_to_w(Reg::X6, VReg::V2);
-        a.mov_imm32(Reg::X0, d | (d << 4));
-        a.and_reg32(Reg::X6, Reg::X6, Reg::X0);
+        if d != 0x0F {
+            a.mov_imm32(Reg::X0, d | (d << 4));
+            a.and_reg32(Reg::X6, Reg::X6, Reg::X0);
+        }
     }
 
-    emit_push_mac_entry_w6(a, cycle_idx, update_status);
+    match mac_mode {
+        MacTrackMode::None => {}
+        MacTrackMode::StickyAccum => {
+            if d != 0 {
+                a.orr_reg32(REG_STEP_REM, REG_STEP_REM, Reg::X6);
+            }
+        }
+        MacTrackMode::CommitFinalStatus => {
+            a.str32_imm(Reg::X6, REG_CTX, OFF_MAC_FLAGS);
+            a.orr_reg32(REG_STEP_REM, REG_STEP_REM, Reg::X6);
+            a.add_imm64(Reg::X3, REG_CTX, OFF_MAC_TO_STATUS_LUT as u16);
+            a.ldrh_reg_lsl1(Reg::X1, Reg::X3, Reg::X6);
+            a.mov_imm32(Reg::X2, 0x000F);
+            a.and_reg32(Reg::X1, Reg::X1, Reg::X2);
+            a.ldrh_reg_lsl1(Reg::X2, Reg::X3, REG_STEP_REM);
+            a.mov_imm32(Reg::X0, 0x00C0);
+            a.and_reg32(Reg::X2, Reg::X2, Reg::X0);
+            a.orr_reg32(Reg::X1, Reg::X1, Reg::X2);
+            a.ldr32_imm(Reg::X0, REG_CTX, OFF_STATUS_FLAGS);
+            a.mov_imm32(Reg::X2, 0x000F);
+            a.bic_reg32(Reg::X0, Reg::X0, Reg::X2);
+            a.orr_reg32(Reg::X0, Reg::X0, Reg::X1);
+            a.str32_imm(Reg::X0, REG_CTX, OFF_STATUS_FLAGS);
+        }
+        MacTrackMode::CommitSingleStatus => {
+            a.str32_imm(Reg::X6, REG_CTX, OFF_MAC_FLAGS);
+            a.add_imm64(Reg::X3, REG_CTX, OFF_MAC_TO_STATUS_LUT as u16);
+            a.ldrh_reg_lsl1(Reg::X1, Reg::X3, Reg::X6);
+            a.ldr32_imm(Reg::X0, REG_CTX, OFF_STATUS_FLAGS);
+            a.mov_imm32(Reg::X2, 0x000F);
+            a.bic_reg32(Reg::X0, Reg::X0, Reg::X2);
+            a.orr_reg32(Reg::X0, Reg::X0, Reg::X1);
+            a.str32_imm(Reg::X0, REG_CTX, OFF_STATUS_FLAGS);
+        }
+        MacTrackMode::CommitFinalMacOnly => {
+            a.str32_imm(Reg::X6, REG_CTX, OFF_MAC_FLAGS);
+        }
+        MacTrackMode::StaticTail(slot) => {
+            let s = u32::from(slot);
+            a.add_imm64(Reg::X0, REG_CYCLES, cycle_idx + 4);
+            a.str64_imm(Reg::X0, REG_CTX, OFF_MAC_P_AT + s * 8);
+            a.str32_imm(Reg::X6, REG_CTX, OFF_MAC_P_VAL + s * 4);
+        }
+        MacTrackMode::MacOnly => emit_push_mac_entry_w6(a, cycle_idx, false),
+        MacTrackMode::MacAndStatus => emit_push_mac_entry_w6(a, cycle_idx, true),
+    }
 }
 
 struct SanTrack {
@@ -4969,13 +5110,7 @@ fn emit_upper(
         }
         a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V1);
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                VReg::V0,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, VReg::V0, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, VReg::V0, true, vfc);
         if let Some(r) = fd {
@@ -4999,13 +5134,7 @@ fn emit_upper(
         }
         a.v_fsub_4s(VReg::V0, VReg::V0, VReg::V1);
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                VReg::V0,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, VReg::V0, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, VReg::V0, true, vfc);
         if let Some(r) = fd {
@@ -5029,13 +5158,7 @@ fn emit_upper(
         }
         a.v_fmul_4s(VReg::V0, VReg::V0, VReg::V1);
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                VReg::V0,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, VReg::V0, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, VReg::V0, true, vfc);
         if let Some(r) = fd {
@@ -5066,13 +5189,7 @@ fn emit_upper(
             a.v_fadd_4s(VReg::V0, VReg::V0, VReg::V1);
         }
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                VReg::V0,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, VReg::V0, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, VReg::V0, true, vfc);
         if let Some(r) = fd {
@@ -5103,13 +5220,7 @@ fn emit_upper(
             a.v_fsub_4s(VReg::V1, VReg::V1, VReg::V0);
         }
         if mac_mode != MacTrackMode::None {
-            emit_schedule_mac(
-                a,
-                VReg::V1,
-                dest.0,
-                cycle_idx,
-                mac_mode == MacTrackMode::MacAndStatus,
-            );
+            emit_schedule_mac(a, VReg::V1, dest.0, cycle_idx, mac_mode);
         }
         write_vf_or_acc(a, dest, fd, VReg::V1, true, vfc);
         if let Some(r) = fd {
