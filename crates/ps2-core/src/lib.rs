@@ -367,6 +367,20 @@ impl PartialEq for CachedIopNext {
 
 impl Eq for CachedIopNext {}
 
+/// Self-validating cache `(spu2.at, iop.at, next_ev)` for `spu2.next_event()`
+/// (excluded from savestates and `Machine` equality).
+#[derive(Clone, Copy, Debug, Default)]
+struct CachedSpu2Next(Option<(Cycle, Cycle, Cycle)>);
+
+impl PartialEq for CachedSpu2Next {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedSpu2Next {}
+
 /// The console: every hardware part, the master EE cycle, the one [`Deadline`]
 /// the EE loop compares with, and the slice rule for the other processors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,6 +412,8 @@ pub struct Machine {
     iop_jit: IopJitSlot,
     /// Self-validating cache for `iop_next_event()` (excluded from savestates).
     iop_next_cache: CachedIopNext,
+    /// Self-validating cache `(spu2.at, iop.at, next_ev)` for `spu2.next_event()`.
+    spu2_next_cache: CachedSpu2Next,
     /// Where VIF1, VU1, the GIF and the GS front end run (excluded from savestates).
     gfx: gfx::Link,
     /// The Emotion Engine's processor (R5900, COP0, COP1).
@@ -572,6 +588,7 @@ impl Default for Machine {
             vu_jits: VuJitSlot::default(),
             iop_jit: IopJitSlot::default(),
             iop_next_cache: CachedIopNext::default(),
+            spu2_next_cache: CachedSpu2Next::default(),
             gfx: gfx::Link::new(),
             ee: ps2_ee::Ee::default(),
             bus: ps2_bus::Bus::default(),
@@ -601,6 +618,7 @@ state_struct!(
         vu_jits,
         iop_jit,
         iop_next_cache,
+        spu2_next_cache,
         gfx,
         ee,
         bus,
@@ -1884,6 +1902,13 @@ const fn words_to_qword(words: [u32; 4]) -> Qword {
 }
 
 /// Refreshes plain-data cross-unit signals between VIF0/VIF1, VU0/VU1, and GIF.
+#[inline]
+fn sync_vif0_and_vu0_signals(vu0: &mut ps2_vu::Vu, vif0: &mut ps2_vif::Vif) {
+    vif0.signals.vu_running = vu0.running;
+    vu0.signals.vif_itop = vif0.itop as u16;
+    vu0.vu1_running = false;
+}
+
 fn sync_vif_and_vu_signals(vus: &mut ps2_vu::Vus, vifs: &mut ps2_vif::Vifs, gif: &ps2_gif::Gif) {
     vifs.vif0.signals.vu_running = vus.vu0.running;
     let active = gif.arbiter.active();
@@ -3820,6 +3845,7 @@ impl Machine {
             vu_jits: VuJitSlot::default(),
             iop_jit: IopJitSlot::default(),
             iop_next_cache: CachedIopNext::default(),
+            spu2_next_cache: CachedSpu2Next::default(),
             gfx: gfx::Link::new(),
             ee: ps2_ee::Ee::new(),
             bus,
@@ -3876,6 +3902,7 @@ impl Machine {
         self.vu0_micro_active = false;
         self.vu1_micro_active = false;
         self.iop_next_cache = CachedIopNext::default();
+        self.spu2_next_cache = CachedSpu2Next::default();
         self.ee.reset();
         self.bus.reset(power_on.ram_fill);
         self.bus.dma_dirty_pages.clear();
@@ -4284,6 +4311,7 @@ impl Machine {
         self.sif.state_section(io);
         self.iop.state_section(io);
         self.spu2.state_section(io);
+        self.spu2_next_cache = CachedSpu2Next::default();
         self.cdvd.state_section(io);
         self.sio2.state_section(io);
     }
@@ -4323,6 +4351,7 @@ impl Machine {
         }
         staged.frame_clock = FrameClock::at_cycle(staged.now, staged.video_standard());
         staged.iop_next_cache = CachedIopNext::default();
+        staged.spu2_next_cache = CachedSpu2Next::default();
         staged.refresh_deadline();
         staged.ee_jit = std::mem::take(&mut self.ee_jit);
         staged.ee_jit.invalidate_all();
@@ -4556,25 +4585,44 @@ impl Machine {
         base_ev
     }
 
+    #[inline]
+    fn spu2_next_event_cached(&mut self) -> Cycle {
+        let spu2_at = self.spu2.at;
+        let iop_at = self.iop.at;
+        if let Some((c_spu2, c_iop, ev)) = self.spu2_next_cache.0
+            && c_spu2 == spu2_at
+            && c_iop == iop_at
+        {
+            return ev;
+        }
+        let ev = self.spu2.next_event();
+        self.spu2_next_cache = CachedSpu2Next(Some((spu2_at, iop_at, ev)));
+        ev
+    }
+
     /// Recomputes [`Machine::deadline`] as the earliest next event across all
     /// timed parts and active sliced processors.
     pub fn refresh_deadline(&mut self) {
         let iop_next = self.iop_next_event_cached();
+        let spu2_next = self.spu2.next_event();
+        self.spu2_next_cache = CachedSpu2Next(Some((self.spu2.at, self.iop.at, spu2_next)));
         self.deadline.clear();
         self.deadline.earlier(self.frame_clock.next_event());
         self.deadline.earlier(self.bus.next_event());
         self.deadline.earlier(self.vu0_next_event());
-        self.deadline.earlier(self.vu1_next_event());
         self.deadline
             .earlier(self.vif_next_event_for_tte(EeChannel::Vif0, self.vifs.vif0.next_event()));
-        self.deadline
-            .earlier(self.vif_next_event_for_tte(EeChannel::Vif1, self.vifs.vif1.next_event()));
-        self.deadline.earlier(self.gif.next_event());
+        if !self.gfx.away {
+            self.deadline.earlier(self.vu1_next_event());
+            self.deadline
+                .earlier(self.vif_next_event_for_tte(EeChannel::Vif1, self.vifs.vif1.next_event()));
+            self.deadline.earlier(self.gif.next_event());
+        }
         self.deadline.earlier(self.gs.next_event());
         self.deadline.earlier(self.ipu.next_event());
         self.deadline.earlier(self.sif.next_event());
         self.deadline.earlier(iop_next);
-        self.deadline.earlier(self.spu2.next_event());
+        self.deadline.earlier(spu2_next);
         self.deadline.earlier(self.cdvd.next_event());
         self.deadline.earlier(self.sio2.next_event());
         self.deadline.earlier(self.gfx.next);
@@ -4646,12 +4694,17 @@ impl Machine {
         }
 
         // 4. VU: VU0 and VU1 (sliced when running in micro mode)
+        let gfx_away = self.gfx.away && !force_all && external_peers.is_none();
         let vu0_ev_before = self.vu0_next_event();
-        let vu1_ev_before = self.vu1_next_event();
+        let vu1_ev_before = if gfx_away { NEVER } else { self.vu1_next_event() };
         let vu0_due = force_all || vu0_ev_before <= now;
-        let vu1_due = force_all || vu1_ev_before <= now;
+        let vu1_due = !gfx_away && (force_all || vu1_ev_before <= now);
         if vu0_due || vu1_due {
-            sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+            if gfx_away {
+                sync_vif0_and_vu0_signals(&mut self.vus.vu0, &mut self.vifs.vif0);
+            } else {
+                sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+            }
         }
         if vu0_due {
             let was_running = self.vus.vu0.running;
@@ -4676,12 +4729,16 @@ impl Machine {
             }
         }
         let mut gfx_pipe_touched = bus_ran || vu0_due || vu1_due;
-        if self.vus.vu1.xgkick.out_len > 0 {
+        if !gfx_away && self.vus.vu1.xgkick.out_len > 0 {
             drain_vu1_path1(&mut self.vus.vu1, &mut self.gif, &mut self.gs, now);
             sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
             gfx_pipe_touched = true;
         } else if gfx_pipe_touched {
-            sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+            if gfx_away {
+                sync_vif0_and_vu0_signals(&mut self.vus.vu0, &mut self.vifs.vif0);
+            } else {
+                sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+            }
         }
 
         // 5. VIF: VIF0 and VIF1 (`catch_up_vif_to` refreshes each VIF's signals)
@@ -4700,8 +4757,8 @@ impl Machine {
             vif0_ev = self.vifs.vif0.next_event();
             gfx_pipe_touched = true;
         }
-        let mut vif1_ev = self.vifs.vif1.next_event();
-        if force_all || self.vifs.vif1.actions_len > 0 || vif1_ev <= now {
+        let mut vif1_ev = if gfx_away { NEVER } else { self.vifs.vif1.next_event() };
+        if !gfx_away && (force_all || self.vifs.vif1.actions_len > 0 || vif1_ev <= now) {
             catch_up_vif_to(
                 &mut self.vifs.vif1,
                 &mut self.vus.vu1,
@@ -4720,16 +4777,18 @@ impl Machine {
         }
 
         // 6. GIF
-        let mut gif_ev = self.gif.next_event();
-        if force_all || gif_ev <= now {
-            self.gif.catch_up(now);
-            gif_ev = self.gif.next_event();
-            gfx_pipe_touched = true;
-        }
-        if self.gif.fifo_len > 0 || self.gif.dir_gs_to_ee {
-            drain_gif_to_gs(&mut self.gif, &mut self.gs, now);
-            gif_ev = self.gif.next_event();
-            gfx_pipe_touched = true;
+        let mut gif_ev = if gfx_away { NEVER } else { self.gif.next_event() };
+        if !gfx_away {
+            if force_all || gif_ev <= now {
+                self.gif.catch_up(now);
+                gif_ev = self.gif.next_event();
+                gfx_pipe_touched = true;
+            }
+            if self.gif.fifo_len > 0 || self.gif.dir_gs_to_ee {
+                drain_gif_to_gs(&mut self.gif, &mut self.gs, now);
+                gif_ev = self.gif.next_event();
+                gfx_pipe_touched = true;
+            }
         }
 
         // 7. GS (CRT timing and VBlank IRQs)
@@ -4756,11 +4815,12 @@ impl Machine {
         }
 
         // 11..=13. SPU2, CDVD, SIO2 (catch up before IOP so IOP sees due IRQs)
-        let mut spu2_ev = self.spu2.next_event();
+        let mut spu2_ev = self.spu2_next_event_cached();
         let mut iop_periph_ran = gs_ran;
         if force_all || spu2_ev <= now {
             self.spu2.catch_up(now);
-            spu2_ev = self.spu2.next_event();
+            self.spu2_next_cache = CachedSpu2Next::default();
+            spu2_ev = self.spu2_next_event_cached();
             iop_periph_ran = true;
         }
         let mut cdvd_ev = self.cdvd.next_event();
@@ -4814,7 +4874,8 @@ impl Machine {
                 | self.cdvd.take_irqs().take()
                 | self.sio2.take_irqs().take();
             sif_ev = self.sif.next_event();
-            spu2_ev = self.spu2.next_event();
+            self.spu2_next_cache = CachedSpu2Next::default();
+            spu2_ev = self.spu2_next_event_cached();
             cdvd_ev = self.cdvd.next_event();
             sio2_ev = self.sio2.next_event();
             iop_ev = self.iop_next_event_cached();
@@ -4870,26 +4931,38 @@ impl Machine {
             gfx_pipe_touched = true;
             // `poll_dma_peers` may have caught up VIF/VU/GIF/IPU/SIF.
             vif0_ev = self.vifs.vif0.next_event();
-            vif1_ev = self.vifs.vif1.next_event();
-            gif_ev = self.gif.next_event();
+            if !gfx_away {
+                vif1_ev = self.vifs.vif1.next_event();
+                gif_ev = self.gif.next_event();
+            }
             ipu_ev = self.ipu.next_event();
             sif_ev = self.sif.next_event();
         }
 
-        if self.gif.fifo_len > 0 || self.gif.dir_gs_to_ee {
+        if !gfx_away && (self.gif.fifo_len > 0 || self.gif.dir_gs_to_ee) {
             drain_gif_to_gs(&mut self.gif, &mut self.gs, now);
             gif_ev = self.gif.next_event();
             gfx_pipe_touched = true;
         }
         if gfx_pipe_touched {
-            sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+            if gfx_away {
+                sync_vif0_and_vu0_signals(&mut self.vus.vu0, &mut self.vifs.vif0);
+            } else {
+                sync_vif_and_vu_signals(&mut self.vus, &mut self.vifs, &self.gif);
+            }
         }
         self.sync_ee_signals();
 
         // Fused deadline refresh reusing already-computed event timestamps.
         let bus_ev = if bus_touched { self.bus.next_event() } else { bus_ev_before };
         let vu0_ev = if gfx_pipe_touched { self.vu0_next_event() } else { vu0_ev_before };
-        let vu1_ev = if gfx_pipe_touched { self.vu1_next_event() } else { vu1_ev_before };
+        let vu1_ev = if gfx_away {
+            NEVER
+        } else if gfx_pipe_touched {
+            self.vu1_next_event()
+        } else {
+            vu1_ev_before
+        };
         if !iop_ran && (bus_touched || iop_periph_ran) {
             iop_ev = self.iop_next_event_cached();
         }
@@ -4899,8 +4972,10 @@ impl Machine {
         self.deadline.earlier(vu0_ev);
         self.deadline.earlier(vu1_ev);
         self.deadline.earlier(self.vif_next_event_for_tte(EeChannel::Vif0, vif0_ev));
-        self.deadline.earlier(self.vif_next_event_for_tte(EeChannel::Vif1, vif1_ev));
-        self.deadline.earlier(gif_ev);
+        if !gfx_away {
+            self.deadline.earlier(self.vif_next_event_for_tte(EeChannel::Vif1, vif1_ev));
+            self.deadline.earlier(gif_ev);
+        }
         self.deadline.earlier(gs_ev);
         self.deadline.earlier(ipu_ev);
         self.deadline.earlier(sif_ev);
