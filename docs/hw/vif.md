@@ -73,6 +73,10 @@ Supported commands (ps2tek, "VIF Commands", "VIF UNPACK"):
   without stalling (`ps2autotests` `97469ff`, `dma/vif/intstall.elf`).
 - Direct CPU FIFO writes: EE bus blocks `Vif0Fifo` (`10004000h`) and `Vif1Fifo` (`10005000h`) route to
   `Vif::fifo_device()` (`ps2autotests` `97469ff`, `dma/vif/basic.elf`).
+- `FLUSHA` (`13h`, VIF1) and masked PATH3: `FLUSHA` waits for VU1 and any active GIF PATH1/PATH2/PATH3
+  transfer, plus an unmasked queued PATH3 request. A queued PATH3 FIFO held behind `MSKPATH3(1)` or
+  `GIF_MODE.M3R` does not hold `FLUSHA`, allowing a subsequent `MSKPATH3(0)` in the same VIF1 stream to
+  unmask PATH3 (observable in *SSX 3* (`SLUS-20772`)).
 
 **An example: VIF1 `DIRECTHL` during PATH3 IMAGE transfer.** DMA channel 1 pushes quadwords into VIF1's
 16-quadword FIFO. VIF1 decodes `MSKPATH3` (emitting `SetPath3Mask(true)` to [the GIF](gif.md)) and then

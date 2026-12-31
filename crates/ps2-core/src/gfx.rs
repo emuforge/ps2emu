@@ -231,6 +231,7 @@ struct Batch {
     to: Cycle,
     ask: Option<Ask>,
     home: bool,
+    vu_data_spare: Option<Vec<u8>>,
 }
 
 /// What the EE learns from one batch.
@@ -246,10 +247,12 @@ struct Reply {
     vif_irqs: u32,
     vu_irqs: u32,
     vu_running: bool,
+    vif_busy: bool,
     busy: bool,
     value: [u8; 16],
     qwords: Vec<Qword>,
     ahead: Option<Ahead>,
+    vu_data_snap: Option<Vec<u8>>,
     home: Option<Box<Pipe>>,
 }
 
@@ -831,6 +834,16 @@ impl Pipe {
                         8 => widen(self.read::<8>(region, off, to)),
                         _ => self.read::<16>(region, off, to),
                     };
+                    if region == Region::Vu1Data
+                        && !self.vu_busy()
+                        && !self.vif.can_step()
+                        && self.vif_in.items.is_empty()
+                    {
+                        let mut snap = batch.vu_data_spare.take().unwrap_or_default();
+                        snap.clear();
+                        snap.extend_from_slice(&self.vu.data);
+                        r.vu_data_snap = Some(snap);
+                    }
                 }
             }
             Some(Ask::VuRunning) => {}
@@ -850,10 +863,8 @@ impl Pipe {
         r.vif_taken = self.vif_in.taken;
         r.gif_taken = self.gif_in.taken;
         r.vu_running = self.vu.running;
-        r.busy = self.vu_busy()
-            || self.vif.can_step()
-            || !self.vif_in.items.is_empty()
-            || !self.gif_in.items.is_empty();
+        r.vif_busy = self.vu_busy() || self.vif.can_step() || !self.vif_in.items.is_empty();
+        r.busy = r.vif_busy || !self.gif_in.items.is_empty();
         r.vif_stat = u32::from_le_bytes(device_read_bytes::<4, _>(&mut self.vif, 0, to).0);
         r.gif_stat = self.gif.stat_value();
         if !self.vif_in.items.is_empty() {
@@ -981,11 +992,24 @@ pub(crate) struct Link {
     vif_stat: u32,
     gif_stat: u32,
     vu_running: bool,
+    vif_busy: bool,
     busy: bool,
     /// Batches until the answers include the last register write.
     dirty: usize,
+    /// Batches until the answers include the last VIF1/VU1 input or register op.
+    vif_dirty: usize,
     reverse: bool,
     ahead: Option<Ahead>,
+    /// Snapshot of VU1 data memory taken while VU1 and VIF1 were idle, invalidated
+    /// before any VIF1/VU1 transfer or write.
+    vu_data_cache: Vec<u8>,
+    vu_data_valid: bool,
+    /// Tracks whether queued/in-flight GIF PATH3 data (with VIF1/VU1 idle and GIF
+    /// unmasked/unpaused) ends cleanly on an `EOP = 1` GIFtag boundary.
+    gif_track_ok: bool,
+    gif_track_in_packet: bool,
+    gif_track_eop: bool,
+    gif_track_rem_qw: u32,
     /// Whether the next [`Op::Taken`] may be one with the last.
     same_taken: bool,
     vif_irqs: u32,
@@ -1067,10 +1091,15 @@ impl Link {
         self.last_poll = 0;
         self.quiet = 0;
         self.same_taken = false;
-        self.busy = pipe.vu_busy()
-            || pipe.vif.can_step()
-            || !pipe.vif_in.items.is_empty()
-            || !pipe.gif_in.items.is_empty();
+        self.dirty = 0;
+        self.vif_dirty = 0;
+        self.vu_data_valid = false;
+        self.vif_busy = pipe.vu_busy() || pipe.vif.can_step() || !pipe.vif_in.items.is_empty();
+        self.busy = self.vif_busy || !pipe.gif_in.items.is_empty();
+        self.gif_track_ok = !self.busy && self.gif_stat == 0 && !self.reverse;
+        self.gif_track_in_packet = false;
+        self.gif_track_eop = false;
+        self.gif_track_rem_qw = 0;
         self.vif_taken = pipe.vif_in.taken;
         self.gif_taken = pipe.gif_in.taken;
         self.next = if self.busy { now + EPOCH } else { NEVER };
@@ -1101,6 +1130,8 @@ impl Link {
         let mut pipe = reply.home.take().or_else(|| self.pipe.take()).expect("the worker is alive");
         self.away = false;
         self.next = NEVER;
+        self.vu_data_valid = false;
+        self.gif_track_ok = false;
         copy_display(gs, &mut pipe.gs.gs);
         *gs = std::mem::take(&mut pipe.gs.gs);
         *vu = std::mem::take(&mut pipe.vu);
@@ -1203,6 +1234,71 @@ impl Link {
             || !self.only_taken()
     }
 
+    /// Whether any VIF1/VU1 input or register operation is queued or in flight.
+    fn vif_outstanding(&self) -> bool {
+        self.vif_dirty > 0 || !self.batch.vif.items.is_empty() || !self.only_taken()
+    }
+
+    /// Advances the EE-side PATH3 GIFtag boundary tracker across contiguous 16-byte
+    /// quadwords pushed to `batch.gif` while VIF1/VU1 are idle and GIF is unmasked.
+    fn track_gif_bytes(&mut self, bytes: &[u8]) {
+        let total_qw = bytes.len() >> 4;
+        let mut i = 0usize;
+        while i < total_qw {
+            if self.gif_track_rem_qw > 0 {
+                let skip = (total_qw - i).min(self.gif_track_rem_qw as usize);
+                i += skip;
+                self.gif_track_rem_qw -= skip as u32;
+                if self.gif_track_rem_qw == 0 && self.gif_track_eop {
+                    self.gif_track_in_packet = false;
+                }
+                continue;
+            }
+            let off = i << 4;
+            let lo = u64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]);
+            i += 1;
+            let nloop = (lo & 0x7FFF) as u32;
+            let eop = ((lo >> 15) & 1) != 0;
+            let flg = ((lo >> 58) & 3) as u8;
+            let nreg_raw = ((lo >> 60) & 0xF) as u32;
+            let nregs = if nreg_raw == 0 { 16 } else { nreg_raw };
+            self.gif_track_eop = eop;
+            if nloop == 0 {
+                self.gif_track_rem_qw = 0;
+                self.gif_track_in_packet = !eop;
+            } else {
+                self.gif_track_rem_qw = match flg {
+                    0 => nloop * nregs,
+                    1 => (nloop * nregs).div_ceil(2),
+                    _ => nloop,
+                };
+                self.gif_track_in_packet = true;
+            }
+        }
+    }
+
+    /// Whether draining queued/in-flight PATH3 data to `now` is guaranteed to leave
+    /// `GIF_STAT == 0` (idle) without blocking on the worker thread.
+    fn gif_will_be_idle(&self) -> bool {
+        self.gif_track_ok
+            && self.gif_track_rem_qw == 0
+            && !self.gif_track_in_packet
+            && self.gif_stat == 0
+            && !self.vif_busy
+            && !self.vif_outstanding()
+            && self.dirty == 0
+            && !self.reverse
+    }
+
     /// Whether the batch has no register writes. What the EE took is not work to wait for.
     fn only_taken(&self) -> bool {
         self.batch.ops.iter().all(|(_, op)| matches!(op, Op::Taken { .. }))
@@ -1239,6 +1335,7 @@ impl Link {
             && spare.gif.data.capacity() == 0
             && spare.vif.items.capacity() == 0
             && spare.gif.items.capacity() == 0
+            && spare.vu_data_spare.is_none()
         {
             return;
         }
@@ -1295,12 +1392,27 @@ impl Link {
         };
         self.in_flight -= 1;
         self.dirty = self.dirty.saturating_sub(1);
+        self.vif_dirty = self.vif_dirty.saturating_sub(1);
         self.vif_taken = r.vif_taken;
         self.gif_taken = r.gif_taken;
         self.vif_stat = r.vif_stat;
         self.gif_stat = r.gif_stat;
         self.vu_running = r.vu_running;
+        self.vif_busy = r.vif_busy;
         self.busy = r.busy;
+        if r.vif_busy || r.gif_stat != 0 || self.reverse {
+            self.gif_track_ok = false;
+        } else if !self.busy
+            && self.in_flight == 0
+            && self.batch.gif.items.is_empty()
+            && self.batch.vif.items.is_empty()
+            && self.only_taken()
+        {
+            self.gif_track_ok = true;
+            self.gif_track_in_packet = false;
+            self.gif_track_eop = false;
+            self.gif_track_rem_qw = 0;
+        }
         self.vif_irqs |= r.vif_irqs;
         self.vu_irqs |= r.vu_irqs;
         self.events.extend(r.events.drain(..));
@@ -1510,8 +1622,11 @@ impl Link {
         let n = if self.reverse { 0 } else { (bytes.len() / 16).min(self.vif_room()) };
         if n > 0 {
             self.ahead = None;
+            self.vu_data_valid = false;
+            self.gif_track_ok = false;
             Self::push(&mut self.batch.vif, &bytes[..n * 16], now, self.gif_ended);
             self.vif_added += n as u64;
+            self.vif_dirty = self.in_flight + 1;
             self.mark(now);
         }
         n
@@ -1522,6 +1637,18 @@ impl Link {
         let n = (bytes.len() / 16).min(self.gif_room());
         if n > 0 {
             self.ahead = None;
+            if self.gif_track_ok {
+                if self.vif_busy
+                    || self.vif_outstanding()
+                    || self.dirty > 0
+                    || self.reverse
+                    || self.gif_stat != 0
+                {
+                    self.gif_track_ok = false;
+                } else {
+                    self.track_gif_bytes(&bytes[..n * 16]);
+                }
+            }
             Self::push(&mut self.batch.gif, &bytes[..n * 16], now, self.vif_ended);
             self.gif_added += n as u64;
             self.mark(now);
@@ -1533,8 +1660,11 @@ impl Link {
         if self.reverse || self.vif_room() == 0 {
             return false;
         }
+        self.vu_data_valid = false;
+        self.gif_track_ok = false;
         self.batch.vif.items.push(Item { at: now, after: self.gif_ended, kind: Kind::Tag(upper) });
         self.vif_added += 1;
+        self.vif_dirty = self.in_flight + 1;
         self.mark(now);
         true
     }
@@ -1542,7 +1672,10 @@ impl Link {
     pub(crate) fn vif_end(&mut self, now: Cycle) {
         self.vif_ended = self.vif_added;
         self.same_taken = false;
+        self.vu_data_valid = false;
+        self.gif_track_ok = false;
         self.batch.vif.items.push(Item { at: now, after: 0, kind: Kind::End });
+        self.vif_dirty = self.in_flight + 1;
         self.mark(now);
     }
 
@@ -1572,8 +1705,11 @@ impl Link {
 
     fn op(&mut self, op: Op, now: Cycle) {
         self.ahead = None;
+        self.vu_data_valid = false;
+        self.gif_track_ok = false;
         self.batch.ops.push((now, op));
         self.dirty = self.in_flight + 1;
+        self.vif_dirty = self.in_flight + 1;
         self.mark(now);
     }
 
@@ -1587,11 +1723,14 @@ impl Link {
 
     pub(crate) fn write<const N: usize>(&mut self, phys: u32, bytes: [u8; N], now: Cycle) {
         self.ahead = None;
+        self.gif_track_ok = false;
         if let Some((Region::Io, off)) = map::decode(phys) {
             match map::decode_io(off) {
                 Some((IoBlock::Vif1Fifo, _)) => {
+                    self.vu_data_valid = false;
                     Self::push(&mut self.batch.vif, &widen(bytes), now, self.gif_ended);
                     self.vif_added += 1;
+                    self.vif_dirty = self.in_flight + 1;
                     self.mark(now);
                     return;
                 }
@@ -1620,16 +1759,22 @@ impl Link {
         if self.dirty > 0 {
             return self.join(now, Some(Ask::VuRunning), gs).vu_running;
         }
-        self.refresh(now, gs);
-        self.vu_running || self.outstanding()
+        self.refresh_for(self.vif_busy || self.vif_outstanding(), now, gs);
+        self.vu_running || self.vif_outstanding()
     }
 
-    /// Brings the status up to date for a read on its own, and in a loop now and then.
-    fn refresh(&mut self, now: Cycle, gs: &mut ps2_gs::Gs) {
+    /// Brings the status up to date for a read on its own, and in a loop now and then,
+    /// when `active` indicates that relevant work is running or queued.
+    fn refresh_for(&mut self, active: bool, now: Cycle, gs: &mut ps2_gs::Gs) {
         self.stats.polls += 1;
+        if !active {
+            return;
+        }
         let first = self.last_poll == 0 || now >= self.last_poll + POLL_GAP;
         self.last_poll = now;
-        self.join_for_poll(first, now, gs);
+        if first || now >= self.last_join + POLL_JOIN {
+            let _ = self.join(now, None, gs);
+        }
     }
 
     /// Brings everything up to `now` for the first read of a poll, and then once in
@@ -1657,13 +1802,18 @@ impl Link {
             Some((IoBlock::Gif, 0x20)) => IoBlock::Gif,
             _ => return None,
         };
-        self.refresh(now, gs);
-        let (stat, busy) = if block == IoBlock::Vif1 {
-            (self.vif_stat, VIF_STAT_BUSY)
+        let active = if block == IoBlock::Vif1 {
+            self.vif_busy || self.vif_outstanding()
         } else {
-            (self.gif_stat, GIF_STAT_BUSY)
+            !self.gif_will_be_idle() && (self.busy || self.outstanding())
         };
-        let v = if self.outstanding() { stat | busy } else { stat };
+        self.refresh_for(active, now, gs);
+        let (stat, busy, out) = if block == IoBlock::Vif1 {
+            (self.vif_stat, VIF_STAT_BUSY, self.vif_outstanding())
+        } else {
+            (self.gif_stat, GIF_STAT_BUSY, !self.gif_will_be_idle() && self.outstanding())
+        };
+        let v = if out { stat | busy } else { stat };
         let mut out = [0u8; N];
         out.copy_from_slice(&u128::from(v).to_le_bytes()[..N]);
         Some(out)
@@ -1678,14 +1828,34 @@ impl Link {
         if let Some(v) = self.poll::<N>(phys, now, gs) {
             return v;
         }
+        if self.vu_data_valid
+            && let Some((Region::Vu1Data, off)) = map::decode(phys)
+        {
+            let idx = off as usize;
+            let mut out = [0u8; N];
+            if let Some(slice) = idx.checked_add(N).and_then(|end| self.vu_data_cache.get(idx..end))
+            {
+                out.copy_from_slice(slice);
+            }
+            return out;
+        }
         // A read of a FIFO takes from it.
         if let Some((Region::Io, off)) = map::decode(phys)
             && !matches!(map::decode_io(off), Some((IoBlock::Vif1 | IoBlock::Gif, _)))
         {
             self.ahead = None;
         }
+        if matches!(map::decode(phys), Some((Region::Vu1Data, _)))
+            && self.vu_data_cache.capacity() > 0
+        {
+            self.batch.vu_data_spare = Some(std::mem::take(&mut self.vu_data_cache));
+        }
         let mut out = [0u8; N];
-        let r = self.join(now, Some(Ask::Read { phys, len: N as u8 }), gs);
+        let mut r = self.join(now, Some(Ask::Read { phys, len: N as u8 }), gs);
+        if let Some(snap) = r.vu_data_snap.take() {
+            self.vu_data_cache = snap;
+            self.vu_data_valid = true;
+        }
         out.copy_from_slice(&r.value[..N]);
         out
     }
@@ -2082,5 +2252,121 @@ mod tests {
         assert_ne!(played.save_state(), fresh.save_state());
         played.load_all(&old).expect("an old state loads");
         assert!(played.save_state() == fresh.save_state());
+    }
+
+    #[test]
+    fn flusha_completes_when_gif_path3_is_masked() {
+        let mut pipe = Pipe {
+            vif: ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1),
+            vu: ps2_vu::Vu::new(ps2_vu::Unit::Vu1),
+            ..Pipe::default()
+        };
+        // Mask PATH3 via VIF1_FIFO before pushing PATH3 data, then send FLUSHA + MSKPATH3(0).
+        let msk_on = [0x0600_8000u32, 0, 0, 0].map(u32::to_le_bytes).concat();
+        let flusha_and_unmask = [0x1300_0000u32, 0x0600_0000, 0, 0].map(u32::to_le_bytes).concat();
+        let mut vif_half = Half::default();
+        let mut gif_half = Half::default();
+        Link::push(&mut vif_half, &msk_on, 0, 0);
+        Link::push(&mut gif_half, &label(1), 16, 0);
+        Link::push(&mut vif_half, &flusha_and_unmask, 32, 0);
+        pipe.vif_in.append(&mut vif_half);
+        pipe.gif_in.append(&mut gif_half);
+        pipe.run_to(500);
+        // FLUSHA must not deadlock on the masked PATH3 FIFO; MSKPATH3(0) must run and let PATH3 drain.
+        assert!(!pipe.gif.arbiter.path3_masked);
+        assert_eq!(pipe.vif.fifo_len, 0);
+        assert_eq!(pipe.gif.fifo_len, 0);
+        assert_eq!(pipe.gs.events.iter().map(|&(_, v)| v & 0xFF).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn vif1_stat_poll_skips_join_when_only_gif_path3_is_queued() {
+        let mut link = Link { mode: GfxMode::Inline, ..Link::new() };
+        link.pipe = Some(Box::new(Pipe {
+            vif: ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1),
+            vu: ps2_vu::Vu::new(ps2_vu::Unit::Vu1),
+            ..Pipe::default()
+        }));
+        link.away = true;
+        let mut gs = ps2_gs::Gs::default();
+        // Queue GIF PATH3 work while VIF1 and VU1 remain completely idle.
+        assert_eq!(link.gif_data(&label(7), 100), 2);
+        let joins_before = link.stats.joins;
+        let stat = u32::from_le_bytes(link.read::<4>(VIF1_STAT, 300, &mut gs));
+        assert_eq!(link.stats.joins, joins_before);
+        assert_eq!(stat & VIF_STAT_BUSY, 0);
+        // Queuing VIF1 data must still trigger a join on a fresh VIF1_STAT poll.
+        assert_eq!(link.vif_data(&[0u8; 16], 320), 1);
+        let _ = link.read::<4>(VIF1_STAT, 500, &mut gs);
+        assert_eq!(link.stats.joins, joins_before + 1);
+    }
+
+    #[test]
+    fn vu1_data_read_cache_avoids_repeated_joins_when_idle() {
+        const VU1_DATA_BASE: u32 = 0x1100_C000;
+        let mut link = Link { mode: GfxMode::Inline, ..Link::new() };
+        let mut pipe = Pipe {
+            vif: ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1),
+            vu: ps2_vu::Vu::new(ps2_vu::Unit::Vu1),
+            ..Pipe::default()
+        };
+        pipe.vu.data[0x2000..0x2004].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        pipe.vu.data[0x2010..0x2014].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        link.pipe = Some(Box::new(pipe));
+        link.away = true;
+        let mut gs = ps2_gs::Gs::default();
+
+        let joins_before = link.stats.joins;
+        let a = u32::from_le_bytes(link.read::<4>(VU1_DATA_BASE + 0x2000, 100, &mut gs));
+        let b = u32::from_le_bytes(link.read::<4>(VU1_DATA_BASE + 0x2010, 110, &mut gs));
+        assert_eq!((a, b), (0x1122_3344, 0x5566_7788));
+        assert_eq!(link.stats.joins, joins_before + 1);
+
+        // A direct VU1 data write invalidates the cache so the next read sees the new word.
+        link.write(VU1_DATA_BASE + 0x2010, 0xAABB_CCDDu32.to_le_bytes(), 120);
+        let c = u32::from_le_bytes(link.read::<4>(VU1_DATA_BASE + 0x2010, 130, &mut gs));
+        assert_eq!(c, 0xAABB_CCDD);
+        assert_eq!(link.stats.joins, joins_before + 2);
+    }
+
+    #[test]
+    fn gif_stat_poll_skips_join_for_complete_path3_packet_when_idle() {
+        const GIF_STAT: u32 = 0x1000_3020;
+        let mut link = Link { mode: GfxMode::Inline, ..Link::new() };
+        link.pipe = Some(Box::new(Pipe {
+            vif: ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1),
+            vu: ps2_vu::Vu::new(ps2_vu::Unit::Vu1),
+            ..Pipe::default()
+        }));
+        link.away = true;
+        link.gif_track_ok = true;
+        let mut gs = ps2_gs::Gs::default();
+
+        // Complete EOP=1 PACKED packet: GIF_STAT poll returns 0 without joining.
+        let pkt = label(3);
+        assert_eq!(link.gif_data(&pkt, 100), 2);
+        let joins_before = link.stats.joins;
+        let stat = u32::from_le_bytes(link.read::<4>(GIF_STAT, 300, &mut gs));
+        assert_eq!(stat, 0);
+        assert_eq!(link.stats.joins, joins_before);
+
+        // Partial (mid-packet) transfer: GIF_STAT poll must join and report active PATH3.
+        assert_eq!(link.gif_data(&pkt[..16], 320), 1);
+        let stat_mid = u32::from_le_bytes(link.read::<4>(GIF_STAT, 500, &mut gs));
+        assert_ne!(stat_mid & GIF_STAT_BUSY, 0);
+        assert_eq!(link.stats.joins, joins_before + 1);
+
+        // Finishing the packet restores idle tracking after the next idle reply.
+        assert_eq!(link.gif_data(&pkt[16..], 520), 1);
+        let stat_done = u32::from_le_bytes(link.read::<4>(GIF_STAT, 700, &mut gs));
+        assert_eq!(stat_done, 0);
+        assert_eq!(link.stats.joins, joins_before + 2);
+        assert!(link.gif_track_ok);
+
+        // Next complete EOP=1 packet skips joins again.
+        assert_eq!(link.gif_data(&pkt, 720), 2);
+        let stat_next = u32::from_le_bytes(link.read::<4>(GIF_STAT, 900, &mut gs));
+        assert_eq!(stat_next, 0);
+        assert_eq!(link.stats.joins, joins_before + 2);
     }
 }

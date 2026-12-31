@@ -1921,7 +1921,8 @@ fn sync_vif_and_vu_signals(vus: &mut ps2_vu::Vus, vifs: &mut ps2_vif::Vifs, gif:
         gif_path2_ready: !gif_paused
             && !gif.dir_gs_to_ee
             && matches!(active, None | Some(GifPath::Path2)),
-        gif_path3_pending: gif.arbiter.is_queued(GifPath::Path3) || active == Some(GifPath::Path3),
+        gif_path3_pending: active == Some(GifPath::Path3)
+            || (gif.arbiter.is_queued(GifPath::Path3) && !gif.arbiter.path3_masked),
         gif_path3_image_mode: gif.path3_in_image_mode(),
     };
     vus.vu0.signals.vif_itop = vifs.vif0.itop as u16;
@@ -1947,8 +1948,8 @@ fn refresh_single_vif_signals(vif: &mut ps2_vif::Vif, vu: &ps2_vu::Vu, gif: &ps2
         vif.signals.gif_path2_active = active == Some(GifPath::Path2);
         vif.signals.gif_path2_ready =
             !gif_paused && !gif.dir_gs_to_ee && matches!(active, None | Some(GifPath::Path2));
-        vif.signals.gif_path3_pending =
-            gif.arbiter.is_queued(GifPath::Path3) || active == Some(GifPath::Path3);
+        vif.signals.gif_path3_pending = active == Some(GifPath::Path3)
+            || (gif.arbiter.is_queued(GifPath::Path3) && !gif.arbiter.path3_masked);
         vif.signals.gif_path3_image_mode = gif.path3_in_image_mode();
     }
 }
