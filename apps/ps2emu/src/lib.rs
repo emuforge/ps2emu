@@ -638,6 +638,72 @@ struct Shared {
 }
 
 /// Runs `f` with exclusive access to `shared.machine` at a clean frame boundary.
+/// Publishes a refreshed display frame after a host-side `reset` or `load_state`
+/// transition without mixing CPU `Screen::pixels` frames into an active GPU
+/// sharing or DMA-BUF ring (which would release a shared slot without signaling
+/// its external Vulkan `released` semaphore).
+fn refresh_frame_after_host_transition(shared: &Shared, machine: &mut Machine) {
+    #[cfg(unix)]
+    let released = {
+        let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+        frame.ready = false;
+        let stale: Vec<u32> = frame.pending_dmabuf.drain(..).map(|pic| pic.id).collect();
+        frame.dmabuf_released_ids.extend(stale);
+        std::mem::take(&mut frame.released_ids)
+    };
+    #[cfg(not(unix))]
+    {
+        let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+        frame.ready = false;
+    }
+
+    #[cfg(unix)]
+    if shared.dmabuf_enabled.load(Ordering::Acquire) {
+        return;
+    }
+
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    if shared.can_show_pictures.load(Ordering::Acquire)
+        && shared.pictures_wanted.load(Ordering::Acquire)
+    {
+        return;
+    }
+
+    #[cfg(unix)]
+    if shared.sharing_enabled.load(Ordering::Acquire) {
+        let (circuit, interlaced, odd) = machine.gs.prepare_display_backend();
+        if let Some(backend) = machine.gs.backend_mut()
+            && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGsBackend>()
+        {
+            for id in released {
+                vk.mark_shared_released(id);
+            }
+            match vk.render_display_shared(circuit, interlaced, odd) {
+                Ok(Some(present)) => {
+                    let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                    frame.new_buffers.extend(present.new_buffers);
+                    frame.pending_shared.push_back(present.frame);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("pictures are copied from now on: {e}");
+                    shared.sharing_enabled.store(false, Ordering::Release);
+                    vk.disable_sharing();
+                }
+            }
+        }
+        return;
+    }
+
+    let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+    let (w, h, len) = readout_display_immediate(machine, &mut frame.rgba);
+    if len > 0 {
+        frame.width = w;
+        frame.height = h;
+        frame.ready = true;
+    }
+}
+
 fn with_machine<R>(shared: &Shared, f: impl FnOnce(&mut Machine) -> R) -> R {
     {
         let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1772,26 +1838,7 @@ impl Console for Ps2Console {
         let res = with_machine(&self.shared, |machine| {
             let boot = boot_machine(machine, boot_elf.as_deref(), is_disc);
             if boot.is_ok() {
-                let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                frame.ready = false;
-                #[cfg(unix)]
-                {
-                    let stale: Vec<u32> =
-                        frame.pending_dmabuf.drain(..).map(|pic| pic.id).collect();
-                    frame.dmabuf_released_ids.extend(stale);
-                }
-                #[cfg(unix)]
-                let dmabuf_active = self.shared.dmabuf_enabled.load(Ordering::Acquire);
-                #[cfg(not(unix))]
-                let dmabuf_active = false;
-                if !dmabuf_active {
-                    let (w, h, len) = readout_display_immediate(machine, &mut frame.rgba);
-                    if len > 0 {
-                        frame.width = w;
-                        frame.height = h;
-                        frame.ready = true;
-                    }
-                }
+                refresh_frame_after_host_transition(&self.shared, machine);
             }
             boot
         });
@@ -1831,6 +1878,8 @@ impl Console for Ps2Console {
         self.shared.pictures_wanted.store(pictures_wanted, Ordering::Release);
 
         #[cfg(unix)]
+        let mut sharing_dropped = false;
+        #[cfg(unix)]
         {
             match screen.sharing() {
                 // The app also asks for a picture before its window can share one.
@@ -1839,6 +1888,7 @@ impl Console for Ps2Console {
                     self.shared.sharing_enabled.store(false, Ordering::Release);
                     self.shared.sharing_disable_req.store(true, Ordering::Release);
                     self.held_shared_id = None;
+                    sharing_dropped = true;
                 }
                 Some(app)
                     if !self.sharing_probed
@@ -2023,7 +2073,24 @@ impl Console for Ps2Console {
         }
 
         #[cfg(unix)]
-        let skip_cpu = self.shared.dmabuf_enabled.load(Ordering::Acquire);
+        let shown_cpu = if sharing_dropped && shown_cpu.is_none() {
+            let (w, h, len) = with_machine(&self.shared, |machine| {
+                if self.shared.sharing_disable_req.swap(false, Ordering::AcqRel)
+                    && let Some(backend) = machine.gs.backend_mut()
+                    && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGsBackend>()
+                {
+                    vk.disable_sharing();
+                }
+                readout_display_immediate(machine, &mut self.present_rgba)
+            });
+            (len > 0).then_some((w, h))
+        } else {
+            shown_cpu
+        };
+
+        #[cfg(unix)]
+        let skip_cpu = self.shared.dmabuf_enabled.load(Ordering::Acquire)
+            || self.shared.sharing_enabled.load(Ordering::Acquire);
         #[cfg(not(unix))]
         let skip_cpu = false;
         if let Some((w, h)) = shown_cpu
@@ -2102,25 +2169,7 @@ impl Console for Ps2Console {
     fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
         let result = with_machine(&self.shared, |machine| {
             machine.load_all(state)?;
-            let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-            frame.ready = false;
-            #[cfg(unix)]
-            {
-                let stale: Vec<u32> = frame.pending_dmabuf.drain(..).map(|pic| pic.id).collect();
-                frame.dmabuf_released_ids.extend(stale);
-            }
-            #[cfg(unix)]
-            let dmabuf_active = self.shared.dmabuf_enabled.load(Ordering::Acquire);
-            #[cfg(not(unix))]
-            let dmabuf_active = false;
-            if !dmabuf_active {
-                let (w, h, len) = readout_display_immediate(machine, &mut frame.rgba);
-                if len > 0 {
-                    frame.width = w;
-                    frame.height = h;
-                    frame.ready = true;
-                }
-            }
+            refresh_frame_after_host_transition(&self.shared, machine);
             Ok::<(), String>(())
         });
         self.sync_cards_from_machine();
@@ -2852,9 +2901,28 @@ mod tests {
             "must present 2x (1280x896) shared picture after scale switch"
         );
 
-        // Pause, reset (which produces an immediate CPU frame), and verify
-        // fallback to Screen::pixels when the host stops offering sharing.
+        // Pause and soft-reset while sharing remains active: must present a
+        // fresh `Screen::shared` picture without calling `Screen::pixels`
+        // (which would release `held_shared_id` without signaling its external
+        // Vulkan `released` semaphore).
         session.console().run(false);
+        let shared_before_reset = host.shown_shared.len();
+        let pixels_before_shared_reset = host.pixel_calls;
+        assert!(session.console().reset());
+        {
+            let mut screen = Screen::with_host(&mut host, &mut mem, &mut scratch);
+            session.console().present(&mut screen).expect("post-shared-reset present");
+        }
+        assert!(
+            host.shown_shared.len() > shared_before_reset,
+            "soft reset while sharing is active must present via Screen::shared"
+        );
+        assert_eq!(
+            host.pixel_calls, pixels_before_shared_reset,
+            "soft reset while sharing is active must not call Screen::pixels"
+        );
+
+        // Now withdraw sharing and verify fallback to Screen::pixels cleanly.
         assert!(session.console().reset());
         host.sharing = None;
         let pixels_before = host.pixel_calls;
