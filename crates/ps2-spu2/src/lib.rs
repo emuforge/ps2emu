@@ -106,6 +106,10 @@ pub mod attr {
     pub const SPU_ENABLE: u16 = 1 << 15;
     /// Bit 14: SPU2 core unmute (`1` = unmuted, `0` = muted while voices and DMA still advance).
     pub const UNMUTE: u16 = 1 << 14;
+    /// Bit 6: `IRQA` sound-RAM address-match interrupt enable (`1` = enabled;
+    /// observed toggled between `0xC080` and `0xC0C0` around Core 1 `IRQA`
+    /// interrupts on retail *Klonoa 2*).
+    pub const IRQ_ENABLE: u16 = 1 << 6;
     /// Both `SPU_ENABLE` and `UNMUTE` must be set for a core to emit audible output.
     pub const ENABLE_UNMUTE: u16 = SPU_ENABLE | UNMUTE;
 }
@@ -1165,14 +1169,12 @@ impl Spu2 {
         count
     }
 
-    /// Raises [`IopIrq::Spu2`] if `halfword_addr` matches either core's `IRQA`.
-    ///
-    /// Note: `core.irqa != 0` is a temporary guard until `ATTR`'s IRQ-enable bit is settled from
-    /// an approved document or test (`docs/hw/spu2.md`).
+    /// Raises [`IopIrq::Spu2`] if `halfword_addr` matches either core's `IRQA`
+    /// while that core's `ATTR` bit 6 ([`attr::IRQ_ENABLE`]) is set.
     fn check_irqa(&mut self, halfword_addr: u32) {
         let masked = halfword_addr & (RAM_HALFWORDS - 1);
         for core in &self.cores {
-            if core.irqa != 0 && (core.irqa & (RAM_HALFWORDS - 1)) == masked {
+            if (core.attr & attr::IRQ_ENABLE) != 0 && (core.irqa & (RAM_HALFWORDS - 1)) == masked {
                 let mut lines = Lines(self.irq_lines);
                 lines.raise_iop(IopIrq::Spu2);
                 self.irq_lines = lines.0;
@@ -1181,12 +1183,13 @@ impl Spu2 {
     }
 
     /// Raises [`IopIrq::Spu2`] if any address in `[start_hw, start_hw + len_hw)` matches
-    /// either core's `IRQA` (caller guarantees `start_hw + len_hw <= RAM_HALFWORDS`).
+    /// either core's `IRQA` while that core's `ATTR` bit 6 ([`attr::IRQ_ENABLE`]) is set
+    /// (caller guarantees `start_hw + len_hw <= RAM_HALFWORDS`).
     #[inline]
     fn check_irqa_range(&mut self, start_hw: u32, len_hw: u32) {
         let end_hw = start_hw + len_hw;
         for core in &self.cores {
-            if core.irqa != 0 {
+            if (core.attr & attr::IRQ_ENABLE) != 0 {
                 let irqa = core.irqa & (RAM_HALFWORDS - 1);
                 if irqa >= start_hw && irqa < end_hw {
                     let mut lines = Lines(self.irq_lines);
@@ -2621,10 +2624,12 @@ impl Timed for Spu2 {
     fn next_event(&self) -> Cycle {
         let mut earliest_samples: Option<u64> = None;
         let irqa_in_memin = self.cores.iter().any(|k| {
-            let a = k.irqa & (RAM_HALFWORDS - 1);
-            (memin::CORE0_LEFT_0..memin::CORE1_RIGHT_1 + ADMA_BLOCK_SAMPLES as u32).contains(&a)
+            (k.attr & attr::IRQ_ENABLE) != 0 && {
+                let a = k.irqa & (RAM_HALFWORDS - 1);
+                (memin::CORE0_LEFT_0..memin::CORE1_RIGHT_1 + ADMA_BLOCK_SAMPLES as u32).contains(&a)
+            }
         });
-        let any_irqa = self.cores.iter().any(|k| k.irqa != 0);
+        let any_irqa = self.cores.iter().any(|k| (k.attr & attr::IRQ_ENABLE) != 0);
 
         for (core_idx, c) in self.cores.iter().enumerate() {
             if c.adma_write_active(core_idx) {
@@ -2919,7 +2924,8 @@ mod tests {
     #[test]
     fn normal_dma_writes_ram_and_triggers_irqa_interrupt() {
         let mut spu2 = Spu2::new();
-        // Set Core 0 TSA = 0x01_0000 and IRQA = 0x01_0002.
+        // Set Core 0 TSA = 0x01_0000, IRQA = 0x01_0002, and enable ATTR IRQ_ENABLE (bit 6).
+        spu2.write16(reg::ATTR, attr::ENABLE_UNMUTE | attr::IRQ_ENABLE, 0);
         spu2.write16(reg::TSA_HI, 0x0001, 0);
         spu2.write16(reg::TSA_LO, 0x0000, 0);
         spu2.write16(reg::IRQA_HI, 0x0001, 0);
@@ -3279,6 +3285,7 @@ mod tests {
         }
 
         // Configure IRQA + TSA on Core 0 and write through manual DATA register to trigger IRQA.
+        original.cores[0].attr |= attr::IRQ_ENABLE;
         original.write16(reg::IRQA_HI, 0x0002, original.at);
         original.write16(reg::IRQA_LO, 0x0004, original.at);
         original.write16(reg::TSA_HI, 0x0002, original.at);
@@ -3435,7 +3442,7 @@ mod tests {
 
         // Core 1 setup: enabled + unmuted, Core 0 -> Core 1 AVOL routing, AutoDMA across buffer flip,
         // plus sweeping C1_MVOL_L and IRQA inside Core 1 MEMIN buffer 1.
-        base.cores[1].attr = attr::ENABLE_UNMUTE;
+        base.cores[1].attr = attr::ENABLE_UNMUTE | attr::IRQ_ENABLE;
         base.cores[1].mmix =
             mmix::SINL | mmix::SINR | mmix::MINL | mmix::MINR | mmix::MSNDL | mmix::MSNDR;
         base.cores[1].vmixl = 0b0011;
@@ -3756,6 +3763,7 @@ mod tests {
         spu2.write16(CORE_STRIDE + 8, 0x1FC0, 0); // ADSR2
         spu2.write16(CORE_STRIDE + reg::VOICE_ADDRS_START + 2, 0x1000, 0); // SSA
         spu2.write16(CORE_STRIDE + reg::VOICE_ADDRS_START + 6, 0x1000, 0); // LSA
+        spu2.write16(CORE_STRIDE + reg::ATTR, attr::ENABLE_UNMUTE | attr::IRQ_ENABLE, 0);
         spu2.write16(CORE_STRIDE + reg::IRQA_HI, 0x0000, 0);
         spu2.write16(CORE_STRIDE + reg::IRQA_LO, 0x100D, 0);
         spu2.write16(CORE_STRIDE + reg::KON_LO, 0x0001, 0);
@@ -3905,5 +3913,55 @@ mod tests {
         assert_eq!(loaded.cores[0].effect_regs, [0; 45]);
         assert_eq!(loaded.cores[1].effect_coefs, [0; 10]);
         assert_eq!(loaded.spdif_regs, [0; 8]);
+    }
+
+    #[test]
+    fn irqa_is_gated_by_attr_irq_enable_bit_and_matches_zero_address() {
+        let mut spu2 = Spu2::new();
+
+        // With ATTR bit 6 clear (0xC080), IRQA matches on DMA, manual DATA, and BRR fetches
+        // must not raise IopIrq::Spu2 or force per-block next_event wakeups.
+        spu2.write16(CORE_STRIDE + reg::ATTR, 0xC080, 0);
+        spu2.write16(CORE_STRIDE + reg::IRQA_HI, 0x0000, 0);
+        spu2.write16(CORE_STRIDE + reg::IRQA_LO, 0x1000, 0);
+        spu2.write16(CORE_STRIDE + reg::TSA_HI, 0x0000, 0);
+        spu2.write16(CORE_STRIDE + reg::TSA_LO, 0x1000, 0);
+        spu2.write16(CORE_STRIDE + reg::DATA, 0x1234, 0);
+        assert_eq!(spu2.take_irqs().0, 0, "IRQA must stay silent when ATTR bit 6 is clear");
+
+        let b0 = 0x1000usize * 2;
+        spu2.ram[b0] = 0x00;
+        spu2.ram[b0 + 1] = 0x03;
+        spu2.ram[b0 + 2..b0 + 16].fill(0x22);
+        spu2.write16(CORE_STRIDE, 0x3FFF, 0);
+        spu2.write16(CORE_STRIDE + 2, 0x3FFF, 0);
+        spu2.write16(CORE_STRIDE + 4, 0x1000, 0);
+        spu2.write16(CORE_STRIDE + 6, 0x000F, 0);
+        spu2.write16(CORE_STRIDE + 8, 0x1FC0, 0);
+        spu2.write16(CORE_STRIDE + reg::VOICE_ADDRS_START + 2, 0x1000, 0);
+        spu2.write16(CORE_STRIDE + reg::VOICE_ADDRS_START + 6, 0x1000, 0);
+        spu2.write16(CORE_STRIDE + reg::KON_LO, 0x0001, 0);
+        assert_eq!(spu2.next_event(), NEVER, "disabled IRQA must not schedule voice wakeups");
+        spu2.catch_up(SAMPLE_DOMAIN.ee_at(4));
+        assert_eq!(spu2.take_irqs().0, 0);
+
+        // Enabling ATTR bit 6 (0xC0C0, as observed on retail Klonoa 2) schedules exact wakeups
+        // and raises IopIrq::Spu2 on the next BRR block fetch matching IRQA.
+        let t0 = spu2.at;
+        spu2.write16(CORE_STRIDE + reg::ATTR, 0xC0C0, t0);
+        let ev = spu2.next_event();
+        assert_ne!(ev, NEVER);
+        assert!(lazy_matches_stepped(&spu2, t0, ev + SAMPLE_DOMAIN.ee_at(2)));
+        spu2.catch_up(ev);
+        assert_eq!(spu2.take_irqs().0, 1 << (IopIrq::Spu2 as u32));
+
+        // Enabling ATTR bit 6 also allows IRQA == 0x00000 to fire.
+        spu2.write16(reg::ATTR, attr::ENABLE_UNMUTE | attr::IRQ_ENABLE, ev);
+        spu2.write16(reg::IRQA_HI, 0x0000, ev);
+        spu2.write16(reg::IRQA_LO, 0x0000, ev);
+        spu2.write16(reg::TSA_HI, 0x0000, ev);
+        spu2.write16(reg::TSA_LO, 0x0000, ev);
+        spu2.write16(reg::DATA, 0xBEEF, ev);
+        assert_eq!(spu2.take_irqs().0, 1 << (IopIrq::Spu2 as u32));
     }
 }

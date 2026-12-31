@@ -32,11 +32,17 @@ use ps2_types::sched::{NEVER, Timed};
 
 /// The savestate section's tag.
 pub const SECTION: [u8; 4] = *b"IOP ";
-/// The savestate section's version.
-pub const VERSION: u32 = 1;
+/// The savestate section's version (`v2` adds the 1 KiB IOP scratchpad; `v1`
+/// loads cleanly with zeroed scratchpad).
+pub const VERSION: u32 = 2;
 
 /// The I/O processor's RAM: 2 MB at `0000_0000h` (ps2tek, "Memory Map").
 pub const RAM_LEN: usize = 2 << 20;
+/// The I/O processor's 1 KB fast scratchpad at `1F80_0000h..=1F80_03FFh`
+/// (inherited from the R3000A / PS1 memory map; accessed via KUSEG, KSEG0, and KSEG1).
+pub const SCRATCHPAD_BASE: u32 = 0x1F80_0000;
+/// Size of the I/O processor's scratchpad in bytes (1 KiB).
+pub const SCRATCHPAD_LEN: usize = 1024;
 /// The SIF's registers, as the I/O processor sees them (ps2tek, "Memory Map").
 pub const SIF_BASE: u32 = 0x1D00_0000;
 /// The I/O registers: 64 KB (ps2tek, "Memory Map").
@@ -160,10 +166,14 @@ pub struct NoPeripherals;
 impl IopPeripherals for NoPeripherals {}
 
 /// Extended R3000A bus view exposed to an [`IopCpuRunner`] (such as a JIT)
-/// for direct 2 MiB IOP RAM access and DMA/EE RAM dirty-page tracking.
+/// for direct 2 MiB IOP RAM and 1 KiB scratchpad access plus DMA/EE RAM
+/// dirty-page tracking.
 pub trait IopJitBus: Bus {
     /// Mutable slice of the 2 MiB IOP Main RAM.
     fn ram_mut(&mut self) -> &mut [u8];
+
+    /// Mutable reference to the 1 KiB IOP scratchpad (`0x1F80_0000..=0x1F80_03FF`).
+    fn scratchpad_mut(&mut self) -> &mut [u8; SCRATCHPAD_LEN];
 
     /// Returns `true` when an external data-read observer is attached and RAM
     /// loads must fall back to [`Bus::read8`]/`read16`/`read32`.
@@ -214,6 +224,8 @@ pub struct Iop {
     pub cpu: Cpu,
     /// 2 MB IOP RAM.
     pub ram: Vec<u8>,
+    /// 1 KB IOP scratchpad (`0x1F80_0000..=0x1F80_03FF`).
+    pub scratchpad: [u8; SCRATCHPAD_LEN],
     /// `I_STAT` (`1F80_1070h`).
     pub i_stat: u32,
     /// `I_MASK` (`1F80_1074h`).
@@ -243,6 +255,7 @@ impl PartialEq for Iop {
             && self.pal == other.pal
             && self.cpu == other.cpu
             && self.ram == other.ram
+            && self.scratchpad == other.scratchpad
             && self.i_stat == other.i_stat
             && self.i_mask == other.i_mask
             && self.i_ctrl == other.i_ctrl
@@ -263,6 +276,7 @@ state_struct!(Iop {
     pal,
     cpu,
     ram,
+    scratchpad,
     i_stat,
     i_mask,
     i_ctrl,
@@ -290,6 +304,7 @@ impl Iop {
             pal: false,
             cpu: Cpu::with_prid(IOP_PRID_PS2),
             ram: vec![0; RAM_LEN],
+            scratchpad: [0; SCRATCHPAD_LEN],
             i_stat: 0,
             i_mask: 0,
             i_ctrl: 0,
@@ -314,6 +329,7 @@ impl Iop {
             self.ram.resize(RAM_LEN, 0);
         }
         self.ram.fill(0);
+        self.scratchpad.fill(0);
         self.i_stat = 0;
         self.i_mask = 0;
         self.i_ctrl = 0;
@@ -361,6 +377,26 @@ impl Iop {
         mark_dirty_page(&mut self.dirty_ram_pages, a);
     }
 
+    /// Reads a 32-bit little-endian word from the 1 KB IOP scratchpad at `offset`.
+    #[inline]
+    #[must_use]
+    pub fn read_scratchpad32(&self, offset: u32) -> u32 {
+        let a = (offset as usize) & (SCRATCHPAD_LEN - 4);
+        u32::from_le_bytes([
+            self.scratchpad[a],
+            self.scratchpad[a + 1],
+            self.scratchpad[a + 2],
+            self.scratchpad[a + 3],
+        ])
+    }
+
+    /// Writes a 32-bit little-endian word to the 1 KB IOP scratchpad at `offset`.
+    #[inline]
+    pub fn write_scratchpad32(&mut self, offset: u32, value: u32) {
+        let a = (offset as usize) & (SCRATCHPAD_LEN - 4);
+        self.scratchpad[a..a + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
     /// Returns the Emotion Engine's [`Device`] view of IOP RAM
     /// ([`ps2_types::map::Region::IopRam`] at `1C00_0000h`) with no external
     /// peripherals attached (for standalone tests).
@@ -378,26 +414,45 @@ impl Iop {
         IopRamDevice { iop: self, periph: Some(periph) }
     }
 
-    /// Saves or loads the I/O processor's section, validating lengths and
-    /// indices on load so a damaged state can never panic.
+    /// Saves or loads the I/O processor's section (`v2` current; `v1` loads with
+    /// zeroed scratchpad), validating lengths and indices on load so a damaged
+    /// state can never panic.
     pub fn state_section(&mut self, io: &mut StateIo) {
-        io.section(SECTION, VERSION, |io, _version| {
-            io.io(self);
-            if io.loading() {
-                self.dirty_ram_pages = [u64::MAX; 8];
-                if self.ram.len() != RAM_LEN {
-                    io.fail("IOP RAM length mismatch");
-                    self.ram.resize(RAM_LEN, 0);
-                }
-                for ch in &mut self.channels {
-                    if ch.header_len > 4 || ch.header_pos > ch.header_len {
-                        io.fail("IOP DMA header state out of range");
-                        ch.header_pos = 0;
-                        ch.header_len = 0;
-                    }
+        io.section(SECTION, VERSION, |io, version| match version {
+            VERSION => io.io(self),
+            1 => {
+                io.io(&mut self.at);
+                io.io(&mut self.iop_cycle);
+                io.io(&mut self.ps1_mode);
+                io.io(&mut self.pal);
+                io.io(&mut self.cpu);
+                io.io(&mut self.ram);
+                self.scratchpad.fill(0);
+                io.io(&mut self.i_stat);
+                io.io(&mut self.i_mask);
+                io.io(&mut self.i_ctrl);
+                io.io(&mut self.raised);
+                io.io(&mut self.channels);
+                io.io(&mut self.dma_control);
+                io.io(&mut self.dma_irq_prev);
+                io.io(&mut self.timers);
+            }
+            _ => io.fail(format!("unsupported IOP section version {version}")),
+        });
+        if io.loading() && io.failed().is_none() {
+            self.dirty_ram_pages = [u64::MAX; 8];
+            if self.ram.len() != RAM_LEN {
+                io.fail("IOP RAM length mismatch");
+                self.ram.resize(RAM_LEN, 0);
+            }
+            for ch in &mut self.channels {
+                if ch.header_len > 4 || ch.header_pos > ch.header_len {
+                    io.fail("IOP DMA header state out of range");
+                    ch.header_pos = 0;
+                    ch.header_len = 0;
                 }
             }
-        });
+        }
     }
 
     /// Earliest IOP cycle at which any timer can raise an interrupt, or `u64::MAX`.
@@ -497,6 +552,7 @@ impl Iop {
                     let Self {
                         cpu,
                         ram,
+                        scratchpad,
                         i_stat,
                         i_mask,
                         i_ctrl,
@@ -514,6 +570,7 @@ impl Iop {
                     let timer_cycle = *iop_cycle;
                     let mut bus = IopBusView {
                         ram,
+                        scratchpad,
                         i_stat,
                         i_mask,
                         i_ctrl,
@@ -714,6 +771,7 @@ const fn decode_internal(phys_addr: u32) -> Option<InternalReg> {
 /// [`forge_r3000::Cpu::run_until`].
 struct IopBusView<'a, P: IopPeripherals> {
     ram: &'a mut [u8],
+    scratchpad: &'a mut [u8; SCRATCHPAD_LEN],
     i_stat: &'a mut u32,
     i_mask: &'a mut u32,
     i_ctrl: &'a mut u32,
@@ -877,9 +935,8 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
     }
 
     #[inline(always)]
-    fn is_scratchpad(&self, _phys_addr: u32) -> bool {
-        // ps2tek does not document a PS1-style 1 KB scratchpad on the IOP.
-        false
+    fn is_scratchpad(&self, phys_addr: u32) -> bool {
+        (SCRATCHPAD_BASE..SCRATCHPAD_BASE + SCRATCHPAD_LEN as u32).contains(&phys_addr)
     }
 
     #[inline(always)]
@@ -889,7 +946,7 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
 
     #[inline(always)]
     fn is_mmio(&self, phys_addr: u32) -> bool {
-        phys_addr >= 0x1000_0000 && !self.is_bios_rom(phys_addr)
+        phys_addr >= 0x1000_0000 && !self.is_bios_rom(phys_addr) && !self.is_scratchpad(phys_addr)
     }
 
     #[inline(always)]
@@ -937,10 +994,52 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
         self.ram[a..a + 4].copy_from_slice(&value.to_le_bytes());
     }
 
+    #[inline(always)]
+    fn scratchpad_read8(&mut self, phys_addr: u32) -> u8 {
+        self.scratchpad[(phys_addr as usize) & (SCRATCHPAD_LEN - 1)]
+    }
+
+    #[inline(always)]
+    fn scratchpad_read16(&mut self, phys_addr: u32) -> u16 {
+        let a = (phys_addr as usize) & (SCRATCHPAD_LEN - 2);
+        u16::from_le_bytes([self.scratchpad[a], self.scratchpad[a + 1]])
+    }
+
+    #[inline(always)]
+    fn scratchpad_read32(&mut self, phys_addr: u32) -> u32 {
+        let a = (phys_addr as usize) & (SCRATCHPAD_LEN - 4);
+        u32::from_le_bytes([
+            self.scratchpad[a],
+            self.scratchpad[a + 1],
+            self.scratchpad[a + 2],
+            self.scratchpad[a + 3],
+        ])
+    }
+
+    #[inline(always)]
+    fn scratchpad_write8(&mut self, phys_addr: u32, value: u8) {
+        self.scratchpad[(phys_addr as usize) & (SCRATCHPAD_LEN - 1)] = value;
+    }
+
+    #[inline(always)]
+    fn scratchpad_write16(&mut self, phys_addr: u32, value: u16) {
+        let a = (phys_addr as usize) & (SCRATCHPAD_LEN - 2);
+        self.scratchpad[a..a + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[inline(always)]
+    fn scratchpad_write32(&mut self, phys_addr: u32, value: u32) {
+        let a = (phys_addr as usize) & (SCRATCHPAD_LEN - 4);
+        self.scratchpad[a..a + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
     fn read8(&mut self, phys_addr: u32) -> u8 {
         if phys_addr < RAM_LEN as u32 {
             self.periph.on_data_read(phys_addr, 1);
             return self.ram_read8(phys_addr);
+        }
+        if self.is_scratchpad(phys_addr) {
+            return self.scratchpad_read8(phys_addr);
         }
         if self.is_bios_rom(phys_addr) {
             self.periph.on_data_read(phys_addr, 1);
@@ -959,6 +1058,9 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
             self.periph.on_data_read(phys_addr, 2);
             return self.ram_read16(phys_addr);
         }
+        if self.is_scratchpad(phys_addr) {
+            return self.scratchpad_read16(phys_addr);
+        }
         if self.is_bios_rom(phys_addr) {
             self.periph.on_data_read(phys_addr, 2);
             return self.periph.read_rom16(phys_addr - ROM_BASE);
@@ -976,6 +1078,9 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
             self.periph.on_data_read(phys_addr, 4);
             return self.ram_read32(phys_addr);
         }
+        if self.is_scratchpad(phys_addr) {
+            return self.scratchpad_read32(phys_addr);
+        }
         if self.is_bios_rom(phys_addr) {
             self.periph.on_data_read(phys_addr, 4);
             return self.periph.read_rom32(phys_addr - ROM_BASE);
@@ -990,6 +1095,10 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
     fn write8(&mut self, phys_addr: u32, value: u8) {
         if phys_addr < RAM_LEN as u32 {
             self.ram_write8(phys_addr, value);
+            return;
+        }
+        if self.is_scratchpad(phys_addr) {
+            self.scratchpad_write8(phys_addr, value);
             return;
         }
         if self.is_bios_rom(phys_addr) {
@@ -1009,6 +1118,10 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
             self.ram_write16(phys_addr, value);
             return;
         }
+        if self.is_scratchpad(phys_addr) {
+            self.scratchpad_write16(phys_addr, value);
+            return;
+        }
         if self.is_bios_rom(phys_addr) {
             return;
         }
@@ -1024,6 +1137,10 @@ impl<P: IopPeripherals> Bus for IopBusView<'_, P> {
     fn write32(&mut self, phys_addr: u32, value: u32) {
         if phys_addr < RAM_LEN as u32 {
             self.ram_write32(phys_addr, value);
+            return;
+        }
+        if self.is_scratchpad(phys_addr) {
+            self.scratchpad_write32(phys_addr, value);
             return;
         }
         if self.is_bios_rom(phys_addr) {
@@ -1100,6 +1217,11 @@ impl<P: IopPeripherals> IopJitBus for IopBusView<'_, P> {
     #[inline(always)]
     fn ram_mut(&mut self) -> &mut [u8] {
         self.ram
+    }
+
+    #[inline(always)]
+    fn scratchpad_mut(&mut self) -> &mut [u8; SCRATCHPAD_LEN] {
+        self.scratchpad
     }
 
     #[inline(always)]
@@ -1251,7 +1373,8 @@ mod tests {
         );
         let channel_shape = format!("{}1,1,1,1,1,", "4,".repeat(9));
         let expected = format!(
-            "IOP v1{{8,8,1,1,{cpu_shape}seq(1,){}{}{}1,{}}}",
+            "IOP v2{{8,8,1,1,{cpu_shape}seq(1,){}{}{}{}1,{}}}",
+            "1,".repeat(SCRATCHPAD_LEN),
             "4,".repeat(4),
             channel_shape.repeat(13),
             "4,".repeat(6),
@@ -1865,5 +1988,101 @@ mod tests {
         assert_eq!(periph.ended[0], 1);
         assert_ne!(iop.dma_control[dma::IDX_DICR] & (1 << 28), 0);
         assert_ne!(iop.i_stat & (1 << (IopIrq::Dma as u32)), 0);
+    }
+
+    #[test]
+    fn iop_scratchpad_reads_and_writes_across_kuseg_kseg0_kseg1_without_aliasing_ram() {
+        let mut iop = Iop::new();
+        // Seed IOP RAM low addresses with known sentinel values to prove scratchpad
+        // stores at 0x1F80_0000 / 0x9F80_0000 / 0xBF80_0000 never overwrite RAM.
+        iop.write_ram32(0x0000, 0xAAAA_0000);
+        iop.write_ram32(0x0080, 0xBBBB_0080);
+        iop.write_ram32(0x03FC, 0xCCCC_03FC);
+
+        // Program at 0x8000_0100:
+        // - Write word via KUSEG 0x1F80_0080, read back via KSEG0 0x9F80_0080
+        // - Write halfword via KSEG0 0x9F80_0102, read back unsigned via KSEG1 0xBF80_0102
+        // - Write byte via KSEG1 0xBF80_03FF, read back signed via KUSEG 0x1F80_03FF
+        // - Verify KSEG1 word write/read at 0xBF80_0000 and spin.
+        let prog: &[u32] = &[
+            0x3C01_1F80, // lui   $1, 0x1F80  (KUSEG scratchpad)
+            0x3C02_9F80, // lui   $2, 0x9F80  (KSEG0 scratchpad)
+            0x3C03_BF80, // lui   $3, 0xBF80  (KSEG1 scratchpad)
+            0x3C04_DEAD, // lui   $4, 0xDEAD
+            0x3484_BEEF, // ori   $4, $4, 0xBEEF
+            0xAC24_0080, // sw    $4, 0x0080($1)
+            0x8C45_0080, // lw    $5, 0x0080($2)  -> 0xDEAD_BEEF
+            0x3406_CAFE, // ori   $6, $0, 0xCAFE
+            0xA446_0102, // sh    $6, 0x0102($2)
+            0x9467_0102, // lhu   $7, 0x0102($3)  -> 0x0000_CAFE
+            0x2408_00FE, // addiu $8, $0, 0x00FE
+            0xA068_03FF, // sb    $8, 0x03FF($3)
+            0x8029_03FF, // lb    $9, 0x03FF($1)  -> 0xFFFF_FFFE
+            0x3C0A_1234, // lui   $10, 0x1234
+            0x354A_5678, // ori   $10, $10, 0x5678
+            0xAC6A_0000, // sw    $10, 0x0000($3)
+            0x8C2B_0000, // lw    $11, 0x0000($1) -> 0x1234_5678
+            0x0800_0051, // j     0x0000_0144 (spin)
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in prog.iter().enumerate() {
+            iop.write_ram32(0x0100 + (i as u32) * 4, w);
+        }
+        iop.cpu.icache.control = 1 << 11;
+        iop.cpu.set_pc(0x8000_0100);
+        iop.catch_up(8 * 128);
+
+        assert_eq!(iop.cpu.regs[5], 0xDEAD_BEEF);
+        assert_eq!(iop.cpu.regs[7], 0x0000_CAFE);
+        assert_eq!(iop.cpu.regs[9], 0xFFFF_FFFE);
+        assert_eq!(iop.cpu.regs[11], 0x1234_5678);
+        assert_eq!(iop.read_scratchpad32(0x0000), 0x1234_5678);
+        assert_eq!(iop.read_scratchpad32(0x0080), 0xDEAD_BEEF);
+        assert_eq!(iop.scratchpad[0x03FF], 0xFE);
+        // Main RAM must remain completely untouched.
+        assert_eq!(iop.read_ram32(0x0000), 0xAAAA_0000);
+        assert_eq!(iop.read_ram32(0x0080), 0xBBBB_0080);
+        assert_eq!(iop.read_ram32(0x03FC), 0xCCCC_03FC);
+    }
+
+    #[test]
+    fn iop_savestate_v1_loads_cleanly_with_zeroed_scratchpad() {
+        let mut src = Iop::new();
+        src.write_ram32(0x200, 0x1357_2468);
+        src.write_scratchpad32(0x80, 0xABCD_EF01);
+        src.i_stat = 0x20;
+        src.i_mask = 0x24;
+        src.i_ctrl = 1;
+
+        // Synthesize a genuine v1 section payload (same layout as before v2).
+        let mut save_v1 = StateIo::save();
+        save_v1.section(SECTION, 1, |io, _| {
+            io.io(&mut src.at);
+            io.io(&mut src.iop_cycle);
+            io.io(&mut src.ps1_mode);
+            io.io(&mut src.pal);
+            io.io(&mut src.cpu);
+            io.io(&mut src.ram);
+            io.io(&mut src.i_stat);
+            io.io(&mut src.i_mask);
+            io.io(&mut src.i_ctrl);
+            io.io(&mut src.raised);
+            io.io(&mut src.channels);
+            io.io(&mut src.dma_control);
+            io.io(&mut src.dma_irq_prev);
+            io.io(&mut src.timers);
+        });
+        let bytes = save_v1.into_bytes();
+
+        let mut loaded = Iop::new();
+        loaded.write_scratchpad32(0x80, 0xFFFF_FFFF);
+        let mut load = StateIo::load(bytes);
+        loaded.state_section(&mut load);
+        assert!(load.failed().is_none(), "v1 load failed: {:?}", load.failed());
+        assert_eq!(loaded.read_ram32(0x200), 0x1357_2468);
+        assert_eq!(loaded.i_stat, 0x20);
+        assert_eq!(loaded.i_mask, 0x24);
+        assert_eq!(loaded.i_ctrl, 1);
+        assert_eq!(loaded.scratchpad, [0u8; SCRATCHPAD_LEN]);
     }
 }

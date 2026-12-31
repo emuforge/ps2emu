@@ -16,9 +16,12 @@ in PlayStation mode. Crate: `ps2-iop`, built on `forge-r3000` (moved from `ps1em
 - **It runs in slices,** caught up when the EE touches the SIF or its RAM (`IopRamDevice`) and at least once
   per slice (`DEFAULT_SLICE_EE_CYCLES = 1024`, a guess); what it does to the EE's side is seen at most one
   slice late ([architecture](../architecture.md#what-runs-late-and-what-can-see-it)).
-- **Its map:** RAM, 2 MB at 00000000h; the SIF at 1D000000h; I/O at 1F800000h (64 KB); SPU2 at 1F900000h; the
-  BIOS ROM at 1FC00000h, the same 4 MB that the EE sees; the drive from 1F402004h; SIO2 from 1F808200h
-  (ps2tek, "Memory Map", "I/O Maps"). The EE sees its RAM at 1C000000h through `IopRamDevice`.
+- **Its map:** RAM, 2 MB at 00000000h; the SIF at 1D000000h; 1 KB fast scratchpad at 1F800000h..=1F8003FFh
+  (accessible via KUSEG, KSEG0, and KSEG1; observed used by retail IOP modules such as *Jak II*'s `OVERLORD.IRX`
+  and *Tekken 5*); I/O registers in 1F800400h..1F810000h; SPU2 at 1F900000h; the BIOS ROM at 1FC00000h, the same
+  4 MB that the EE sees; the drive from 1F402004h; SIO2 from 1F808200h (ps2tek, "Memory Map", "I/O Maps"). The EE
+  sees its RAM at 1C000000h through `IopRamDevice`. Savestate section `IOP ` is v2 (`v1` loads cleanly with zeroed
+  scratchpad).
 - **Its DMA** has 13 channels (`IopChannel`): 0 to 6 from 1F801080h, 7 to 12 from 1F801500h, each with `MADR`,
   `BCR`, `CHCR` and `TADR`, plus `DPCR` (PS2 reset 07777777h, PS1 reset 07654321h), `DICR`, `DPCR2`, `DICR2`,
   `DMACEN` and `DMACINTEN` (ps2tek, "IOP DMA"). Supports Burst (mode 0), Slice (mode 1, hanging if `CHCR.8` is
@@ -51,8 +54,8 @@ in PlayStation mode. Crate: `ps2-iop`, built on `forge-r3000` (moved from `ps1em
   `DMACEN`, and `DMACINTEN`** (ps2tek gives `DPCR`'s only; `DPCR2 = 0`, `DMACEN = 1`, `DMACINTEN = 1` are
   guesses), and **how `DICR.15` (bus error) is cleared** (implemented as write-1-to-clear like bits 24..30):
   hardware tests would settle each.
-- **EE access cost to IOP RAM** (`EE_IOP_RAM_COST = 0` is a guess) and **whether IOP RAM mirrors above 2 MB
-  or keeps PS1's 1 KB scratchpad at 1F800000h:** hardware tests would settle them.
+- **EE access cost to IOP RAM** (`EE_IOP_RAM_COST = 0` is a guess) and **whether IOP RAM mirrors above 2 MB:**
+  hardware tests would settle them.
 - **Timer gate modes (`mode` bits 0..2) on PS2:** ps2tek names the bits without detailing PS2 gate sources; a
   hardware timer test would settle them.
 - **What the `I_STAT` lines that ps2tek names with a question mark are** (`Bit12`, `Bit18..21`, `Bit23`,

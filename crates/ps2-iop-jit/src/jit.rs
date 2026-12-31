@@ -13,7 +13,7 @@ use core::mem::offset_of;
 use forge_jit_memory::CodeMemory;
 use forge_r3000::cop0::{SR_IEC, SR_ISC, SR_KUC};
 use forge_r3000::{Cop0, Cpu, virt_to_phys};
-use ps2_iop::{IopCpuRunner, IopJitBus, RAM_LEN};
+use ps2_iop::{IopCpuRunner, IopJitBus, RAM_LEN, SCRATCHPAD_BASE, SCRATCHPAD_LEN};
 
 use crate::IopJitStats;
 use crate::x64::{Asm, Cc, Label, Reg};
@@ -70,6 +70,7 @@ impl Default for DispatchEntry {
 struct IopJitContext {
     regs_ptr: *mut u32,
     ram_ptr: *mut u8,
+    scratchpad_ptr: *mut u8,
     dispatch_ptr: *const DispatchEntry,
     exit_trampoline: *const u8,
     bus_ptr: *mut (),
@@ -112,6 +113,7 @@ struct IopJitContext {
 
 const OFF_REGS_PTR: i32 = offset_of!(IopJitContext, regs_ptr) as i32;
 const OFF_RAM_PTR: i32 = offset_of!(IopJitContext, ram_ptr) as i32;
+const OFF_SCRATCHPAD_PTR: i32 = offset_of!(IopJitContext, scratchpad_ptr) as i32;
 const OFF_DISPATCH_PTR: i32 = offset_of!(IopJitContext, dispatch_ptr) as i32;
 const OFF_EXIT_TRAMPOLINE: i32 = offset_of!(IopJitContext, exit_trampoline) as i32;
 const OFF_COP0_PTR: i32 = offset_of!(IopJitContext, cop0_ptr) as i32;
@@ -757,9 +759,11 @@ impl IopCpuRunner for IopJit {
             }
 
             let ram_ptr = bus.ram_mut().as_mut_ptr();
+            let scratchpad_ptr = bus.scratchpad_mut().as_mut_ptr();
             let mut ctx = IopJitContext {
                 regs_ptr: cpu.regs.as_mut_ptr(),
                 ram_ptr,
+                scratchpad_ptr,
                 dispatch_ptr: self.dispatch.as_ptr(),
                 exit_trampoline: self.exit_trampoline,
                 bus_ptr: core::ptr::from_mut(bus).cast::<()>(),
@@ -1985,6 +1989,41 @@ fn emit_cold_stubs(
 
     for stub in io_stubs {
         a.bind(stub.label);
+        // Inline fast path for the 1 KiB IOP scratchpad (`0x1F80_0000..=0x1F80_03FF`
+        // in KUSEG, KSEG0 `0x9F80_0000..=0x9F80_03FF`, and KSEG1 `0xBF80_0000..=0xBF80_03FF`),
+        // avoiding any helper FFI call while never aliasing into main RAM.
+        // Entry invariants: `ESI = vaddr`, `EAX = vaddr & 0x7FFF_FFFF`, `EDX = val` (for writes).
+        let lbl_spad = a.new_label();
+        let lbl_slow_io = a.new_label();
+        a.mov_rr32(Reg::Rcx, Reg::Rax);
+        a.add_ri32(Reg::Rcx, -(SCRATCHPAD_BASE as i32));
+        a.cmp_ri32(Reg::Rcx, SCRATCHPAD_LEN as i32);
+        a.jcc(Cc::B, lbl_spad);
+        a.mov_rr32(Reg::Rcx, Reg::Rsi);
+        a.add_ri32(Reg::Rcx, -((0xA000_0000u32 | SCRATCHPAD_BASE) as i32));
+        a.cmp_ri32(Reg::Rcx, SCRATCHPAD_LEN as i32);
+        a.jcc(Cc::Ae, lbl_slow_io);
+
+        a.bind(lbl_spad);
+        a.mov_rm64(Reg::R8, Reg::Rbp, OFF_SCRATCHPAD_PTR);
+        if stub.is_write {
+            match stub.kind {
+                0 => a.mov_mr8_sib(Reg::R8, Reg::Rcx, Reg::Rdx),
+                1 => a.mov_mr16_sib(Reg::R8, Reg::Rcx, Reg::Rdx),
+                _ => a.mov_mr32_sib(Reg::R8, Reg::Rcx, Reg::Rdx),
+            }
+        } else {
+            match stub.kind {
+                0 => a.movsx_rm8_sib(Reg::Rax, Reg::R8, Reg::Rcx),
+                1 => a.movzx_rm8_sib(Reg::Rax, Reg::R8, Reg::Rcx),
+                2 => a.movsx_rm16_sib(Reg::Rax, Reg::R8, Reg::Rcx),
+                3 => a.movzx_rm16_sib(Reg::Rax, Reg::R8, Reg::Rcx),
+                _ => a.mov_rm32_sib(Reg::Rax, Reg::R8, Reg::Rcx),
+            }
+        }
+        a.jmp(stub.resume);
+
+        a.bind(lbl_slow_io);
         let next_phys =
             if stub.in_delay_slot { block_end_phys } else { stub.insn_phys.wrapping_add(4) };
         a.mov_mi32(Reg::Rbp, OFF_CUR_NEXT_PHYS, next_phys);
@@ -2414,12 +2453,13 @@ unsafe extern "sysv64" fn jit_iop_div_helper(
 #[cfg(test)]
 mod tests {
     use forge_r3000::{Bus, Cpu};
-    use ps2_iop::{IopCpuRunner, IopJitBus, RAM_LEN};
+    use ps2_iop::{IopCpuRunner, IopJitBus, RAM_LEN, SCRATCHPAD_BASE, SCRATCHPAD_LEN};
 
     use super::IopJit;
 
     struct TestBus {
         ram: Vec<u8>,
+        scratchpad: [u8; SCRATCHPAD_LEN],
         mmio: u32,
         irq: bool,
         dirty: [u64; 8],
@@ -2427,7 +2467,13 @@ mod tests {
 
     impl TestBus {
         fn new() -> Self {
-            Self { ram: vec![0; RAM_LEN], mmio: 0x1234_5678, irq: false, dirty: [0; 8] }
+            Self {
+                ram: vec![0; RAM_LEN],
+                scratchpad: [0; SCRATCHPAD_LEN],
+                mmio: 0x1234_5678,
+                irq: false,
+                dirty: [0; 8],
+            }
         }
 
         fn write_word(&mut self, addr: u32, val: u32) {
@@ -2443,18 +2489,20 @@ mod tests {
         fn ram_region_end(&self) -> u32 {
             RAM_LEN as u32
         }
-        fn is_scratchpad(&self, _phys_addr: u32) -> bool {
-            false
+        fn is_scratchpad(&self, phys_addr: u32) -> bool {
+            (SCRATCHPAD_BASE..SCRATCHPAD_BASE + SCRATCHPAD_LEN as u32).contains(&phys_addr)
         }
         fn is_bios_rom(&self, _phys_addr: u32) -> bool {
             false
         }
         fn is_mmio(&self, phys_addr: u32) -> bool {
-            phys_addr >= 0x1000_0000
+            phys_addr >= 0x1000_0000 && !self.is_scratchpad(phys_addr)
         }
         fn read8(&mut self, phys_addr: u32) -> u8 {
             if phys_addr < RAM_LEN as u32 {
                 self.ram[phys_addr as usize]
+            } else if self.is_scratchpad(phys_addr) {
+                self.scratchpad[(phys_addr as usize) & (SCRATCHPAD_LEN - 1)]
             } else {
                 (self.mmio >> ((phys_addr & 3) * 8)) as u8
             }
@@ -2463,6 +2511,9 @@ mod tests {
             if phys_addr < RAM_LEN as u32 {
                 let a = phys_addr as usize;
                 u16::from_le_bytes([self.ram[a], self.ram[a + 1]])
+            } else if self.is_scratchpad(phys_addr) {
+                let a = (phys_addr as usize) & (SCRATCHPAD_LEN - 2);
+                u16::from_le_bytes([self.scratchpad[a], self.scratchpad[a + 1]])
             } else {
                 (self.mmio >> ((phys_addr & 2) * 8)) as u16
             }
@@ -2471,6 +2522,14 @@ mod tests {
             if phys_addr < RAM_LEN as u32 {
                 let a = phys_addr as usize;
                 u32::from_le_bytes([self.ram[a], self.ram[a + 1], self.ram[a + 2], self.ram[a + 3]])
+            } else if self.is_scratchpad(phys_addr) {
+                let a = (phys_addr as usize) & (SCRATCHPAD_LEN - 4);
+                u32::from_le_bytes([
+                    self.scratchpad[a],
+                    self.scratchpad[a + 1],
+                    self.scratchpad[a + 2],
+                    self.scratchpad[a + 3],
+                ])
             } else {
                 self.mmio
             }
@@ -2478,18 +2537,26 @@ mod tests {
         fn write8(&mut self, phys_addr: u32, value: u8) {
             if phys_addr < RAM_LEN as u32 {
                 self.ram[phys_addr as usize] = value;
+            } else if self.is_scratchpad(phys_addr) {
+                self.scratchpad[(phys_addr as usize) & (SCRATCHPAD_LEN - 1)] = value;
             }
         }
         fn write16(&mut self, phys_addr: u32, value: u16) {
             if phys_addr < RAM_LEN as u32 {
                 let a = phys_addr as usize;
                 self.ram[a..a + 2].copy_from_slice(&value.to_le_bytes());
+            } else if self.is_scratchpad(phys_addr) {
+                let a = (phys_addr as usize) & (SCRATCHPAD_LEN - 2);
+                self.scratchpad[a..a + 2].copy_from_slice(&value.to_le_bytes());
             }
         }
         fn write32(&mut self, phys_addr: u32, value: u32) {
             if phys_addr < RAM_LEN as u32 {
                 let a = phys_addr as usize;
                 self.ram[a..a + 4].copy_from_slice(&value.to_le_bytes());
+            } else if self.is_scratchpad(phys_addr) {
+                let a = (phys_addr as usize) & (SCRATCHPAD_LEN - 4);
+                self.scratchpad[a..a + 4].copy_from_slice(&value.to_le_bytes());
             } else {
                 self.mmio = value;
             }
@@ -2502,6 +2569,9 @@ mod tests {
     impl IopJitBus for TestBus {
         fn ram_mut(&mut self) -> &mut [u8] {
             &mut self.ram
+        }
+        fn scratchpad_mut(&mut self) -> &mut [u8; SCRATCHPAD_LEN] {
+            &mut self.scratchpad
         }
         fn has_data_read_hook(&self) -> bool {
             false
@@ -3166,5 +3236,68 @@ mod tests {
             "true backward-branch spin loop should fast-forward after 4 iterations (got {})",
             cpu.regs[4]
         );
+    }
+
+    #[test]
+    fn iop_jit_scratchpad_matches_interpreter_and_never_aliases_ram() {
+        let mut bus_jit = TestBus::new();
+        let mut bus_interp = TestBus::new();
+        for bus in [&mut bus_jit, &mut bus_interp] {
+            bus.write_word(0x0000, 0xAAAA_0000);
+            bus.write_word(0x0080, 0xBBBB_0080);
+            bus.write_word(0x03FC, 0xCCCC_03FC);
+
+            let prog: &[u32] = &[
+                0x3C01_1F80, // lui   $1, 0x1F80  (KUSEG)
+                0x3C02_9F80, // lui   $2, 0x9F80  (KSEG0)
+                0x3C03_BF80, // lui   $3, 0xBF80  (KSEG1)
+                0x3C04_DEAD, // lui   $4, 0xDEAD
+                0x3484_BEEF, // ori   $4, $4, 0xBEEF
+                0xAC24_0080, // sw    $4, 0x0080($1)
+                0x8C45_0080, // lw    $5, 0x0080($2)  -> 0xDEAD_BEEF
+                0x3406_80FE, // ori   $6, $0, 0x80FE
+                0xA446_0102, // sh    $6, 0x0102($2)
+                0x8467_0102, // lh    $7, 0x0102($3)  -> 0xFFFF_80FE
+                0x9468_0102, // lhu   $8, 0x0102($3)  -> 0x0000_80FE
+                0x2409_0081, // addiu $9, $0, 0x0081
+                0xA069_03FF, // sb    $9, 0x03FF($3)
+                0x802A_03FF, // lb    $10, 0x03FF($1) -> 0xFFFF_FF81
+                0x904B_03FF, // lbu   $11, 0x03FF($2) -> 0x0000_0081
+                0x3C0C_1234, // lui   $12, 0x1234
+                0x358C_5678, // ori   $12, $12, 0x5678
+                0xAC6C_0000, // sw    $12, 0x0000($3)
+                0x8C2D_0000, // lw    $13, 0x0000($1) -> 0x1234_5678
+                // Verify 0x1F80_0400 (just past scratchpad end) falls through to MMIO.
+                0x8C2E_0400, // lw    $14, 0x0400($1) -> 0x1234_5678 (TestBus.mmio)
+                0x0000_0000, // nop
+                0x1000_FFFF, // beq   $0, $0, -1 (spin)
+                0x0000_0000, // nop
+            ];
+            for (i, &w) in prog.iter().enumerate() {
+                bus.write_word(0x1000 + (i as u32) * 4, w);
+            }
+        }
+
+        let mut cpu_jit = Cpu::new();
+        let mut cpu_interp = Cpu::new();
+        cpu_jit.set_pc(0x8000_1000);
+        cpu_interp.set_pc(0x8000_1000);
+
+        let mut jit = IopJit::new().expect("IopJit::new");
+        jit.run_until(&mut cpu_jit, &mut bus_jit, 200);
+        cpu_interp.run_until(&mut bus_interp, 200);
+
+        assert_eq!(cpu_jit.regs, cpu_interp.regs);
+        assert_eq!(cpu_jit.regs[5], 0xDEAD_BEEF);
+        assert_eq!(cpu_jit.regs[7], 0xFFFF_80FE);
+        assert_eq!(cpu_jit.regs[8], 0x0000_80FE);
+        assert_eq!(cpu_jit.regs[10], 0xFFFF_FF81);
+        assert_eq!(cpu_jit.regs[11], 0x0000_0081);
+        assert_eq!(cpu_jit.regs[13], 0x1234_5678);
+        assert_eq!(cpu_jit.regs[14], 0x1234_5678);
+        assert_eq!(bus_jit.scratchpad, bus_interp.scratchpad);
+        assert_eq!(bus_jit.ram[0x0000..0x0004], 0xAAAA_0000u32.to_le_bytes());
+        assert_eq!(bus_jit.ram[0x0080..0x0084], 0xBBBB_0080u32.to_le_bytes());
+        assert_eq!(bus_jit.ram[0x03FC..0x0400], 0xCCCC_03FCu32.to_le_bytes());
     }
 }

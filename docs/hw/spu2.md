@@ -17,10 +17,11 @@ The sound processor: two cores of 24 voices each, Core 1 `400h` after Core 0 fro
   (`1F9007C0h`-`1F9007CEh`) observed read/written by retail `LIBSD`.
 - **2 MB sound memory, normal DMA, `STATX`, & `IRQA`:** manual FIFO (`DATA`), normal IOP DMA channels 4 and 7
   (`CoreDma`, `IopDmaPeer`), AutoDMA reads, and voice BRR block fetches (all 8 halfwords of each 16-byte block) read or
-  write 16-bit halfwords modulo `0x10_0000` halfwords, raising `IopIrq::Spu2` when `IRQA` matches an accessed halfword
-  address. `STATX` (`+0x344`) mirrors `ATTR` bits `0..=5`, clears bit 7 (`DMA_READY`) when normal DMA write/read mode
-  (`ATTR[5:4] == 2` or `3`) is armed, and sets bit 7 while clearing bit 10 (`DMA_BUSY`) on `CoreDma::end` (observed on
-  retail `LIBSD.IRX` ch 4 completion handlers).
+  write 16-bit halfwords modulo `0x10_0000` halfwords, raising `IopIrq::Spu2` when a core's `ATTR` bit 6 (`IRQ_ENABLE`,
+  `0x0040`, observed toggled between `0xC080` and `0xC0C0` on retail *Klonoa 2*) is set and `IRQA` matches an accessed
+  halfword address. `STATX` (`+0x344`) mirrors `ATTR` bits `0..=5`, clears bit 7 (`DMA_READY`) when normal DMA
+  write/read mode (`ATTR[5:4] == 2` or `3`) is armed, and sets bit 7 while clearing bit 10 (`DMA_BUSY`) on
+  `CoreDma::end` (observed on retail `LIBSD.IRX` ch 4 completion handlers).
 - **AutoDMA (`MEMIN`) streaming:** double-buffered 1,024-byte signed 16-bit stereo PCM blocks (512 bytes left,
   512 bytes right) and partial blocks into `2000h-23FFh` (Core 0) and `2400h-27FFh` (Core 1), mutually exclusive
   with normal DMA on the same core, mixed at 48 kHz (`SAMPLE_DOMAIN`, 6,144 EE cycles/sample) or 44.1 kHz
@@ -32,9 +33,9 @@ The sound processor: two cores of 24 voices each, Core 1 `400h` after Core 0 fro
   `VMIXL`/`VMIXR` and `MMIX` dry routing (`SINL`/`SINR`, `MINL`/`MINR`, `MSNDL`/`MSNDR`), `BVOL` AutoDMA scaling,
   Core 0-to-Core 1 `C1_AVOL` routing, and `ATTR` enable/unmute (`bits 15..14`) output gating (voices and AutoDMA
   continue advancing while muted).
-- **Timing & savestates:** implements `Timed` (`next_event` wakes on AutoDMA buffer flips and active-voice BRR block
-  fetches when `IRQA` is armed, tested with `lazy_matches_stepped`) and savestate section `SPU2` v5 (with `v1`..=`v4`
-  load compatibility and pinned layout test).
+- **Timing & savestates:** implements `Timed` (`next_event` wakes on AutoDMA buffer flips and, when `ATTR` bit 6
+  `IRQ_ENABLE` is set, on active-voice BRR block fetches and `MEMIN` `IRQA` hits, tested with `lazy_matches_stepped`)
+  and savestate section `SPU2` v5 (with `v1`..=`v4` load compatibility and pinned layout test).
 
 ## Sources
 
@@ -55,8 +56,7 @@ The sound processor: two cores of 24 voices each, Core 1 `400h` after Core 0 fro
   `0x7C0..=0x7CE` are stored for register readback based on retail software accesses, but their exact hardware bitfield
   definitions and reverb processing pipeline are not known.
 - **AutoDMA reads (`SPU_ADMA_CTRL` bit 2):** ps2tek explicitly states it is unknown how ADMA reads work.
-- **Partial AutoDMA block L/R split (`< 1,024` bytes) and `ATTR` IRQ-enable bit:** ps2tek notes partial AutoDMA blocks
-  exist without specifying their exact L/R channel split; `check_irqa` temporarily guards on `irqa != 0` until
-  `ATTR`'s IRQ-enable bit is settled by an approved document or test.
+- **Partial AutoDMA block L/R split (`< 1,024` bytes):** ps2tek notes partial AutoDMA blocks exist without specifying
+  their exact L/R channel split.
 - **44.1 kHz PS1-mode switch:** ps2tek does not say which hardware register bit switches between 48 kHz and 44.1 kHz.
 - **Bus access costs** in EE cycles.
