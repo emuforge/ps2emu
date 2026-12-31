@@ -944,7 +944,12 @@ impl VulkanGsBackend {
     /// and resets per-batch frontend staging caches.
     fn take_batch(&mut self) -> FrameBatch {
         self.close_open_draw_runs();
-        if !self.batch.vram_stage.is_empty() && self.batch.vram_stage.is_in_lent() {
+        let has_lent_writes = (!self.batch.vram_stage.is_empty()
+            && self.batch.vram_stage.is_in_lent())
+            || (!self.batch.vtx_staging.is_empty() && self.batch.vtx_staging.is_in_lent())
+            || (!self.batch.idx_staging.is_empty() && self.batch.idx_staging.is_in_lent())
+            || (!self.batch.meta_staging.is_empty() && self.batch.meta_staging.is_in_lent());
+        if has_lent_writes {
             vulkan::fence_staging_writes();
         }
         if !self.batch.frame_cmds.is_empty() {
@@ -5124,5 +5129,176 @@ mod tests {
             )
         });
         assert!(!synced_rt0, "UV Sprite sampling 0..448 at page 392 must not wrap onto RT (0, 8)");
+    }
+
+    #[test]
+    fn deinterlace_specialized_variants_cover_progressive_blend_weave_and_strided_dmabuf() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        // Verify progressive RT bypass (variant 1), Blend bypass (variant 2), and
+        // Weave fallback (variant 0) at 1x and 2x produce expected pixel values.
+        for scale in [1u32, 2u32] {
+            let cfg = GsRenderConfig {
+                render_scale: scale,
+                fxaa: false,
+                anisotropy: 1,
+                texture_filter: GsTextureFilter::Native,
+                deinterlace: GsDeinterlaceMode::Blend,
+            };
+            let backend = VulkanGsBackend::new(cfg).expect("init VulkanGsBackend");
+            let mut gs = Gs::new();
+            gs.set_backend(Some(Box::new(backend)));
+            gs.set_privileged_reg(ps2_gs::Privileged::Smode2, 0x0);
+            gs.set_privileged_reg(ps2_gs::Privileged::Pmode, 0x2);
+            gs.set_privileged_reg(ps2_gs::Privileged::Dispfb2, 10u64 << 9);
+            gs.set_privileged_reg(
+                ps2_gs::Privileged::Display2,
+                (3u64 << 23) | (2559u64 << 32) | (447u64 << 44),
+            );
+            gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+            gs.write_reg(reg::ZBUF_1, (1u64 << 32) | 0x8C, 0);
+            gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+            gs.write_reg(reg::XYOFFSET_1, 0, 0);
+            gs.write_reg(reg::TEST_1, 0, 0);
+            gs.write_reg(reg::PRIM, 6, 0);
+            gs.write_reg(reg::RGBAQ, 0x4012_3456, 0);
+            gs.write_reg(reg::XYZ2, 0, 0);
+            gs.write_reg(reg::XYZ2, (640u64 * 16) | ((448u64 * 16) << 16), 0);
+
+            let mut out = Vec::new();
+            let (w, h) = gs.readout_display_frame_scaled(&mut out);
+            assert_eq!((w, h), (640 * scale, 448 * scale));
+            let center = ((h / 2) * w + (w / 2)) as usize * 4;
+            assert_eq!(
+                &out[center..center + 4],
+                &[0x56, 0x34, 0x12, 0xFF],
+                "progressive RT bypass must preserve exact RGB and force alpha=0xFF at {scale}x"
+            );
+
+            // Switch to interlaced Blend (variant 2) and verify solid color stays exact.
+            gs.set_privileged_reg(ps2_gs::Privileged::Smode2, 0x3);
+            gs.odd_field = false;
+            gs.readout_display_frame_scaled(&mut out);
+            assert_eq!(
+                &out[center..center + 4],
+                &[0x56, 0x34, 0x12, 0xFF],
+                "interlaced Blend bypass must preserve solid color at {scale}x"
+            );
+
+            // Switch to Weave (variant 0) across alternating fields.
+            let mut weave_cfg = cfg;
+            weave_cfg.deinterlace = GsDeinterlaceMode::Weave;
+            gs.backend_mut().unwrap().set_config(weave_cfg);
+            gs.odd_field = false;
+            gs.readout_display_frame_scaled(&mut out);
+            gs.odd_field = true;
+            gs.readout_display_frame_scaled(&mut out);
+            assert_eq!(
+                &out[center..center + 4],
+                &[0x56, 0x34, 0x12, 0xFF],
+                "interlaced Weave must preserve solid color at {scale}x"
+            );
+        }
+
+        // Verify non-64-aligned strided DMA-BUF width (600 px -> row_bytes=2400, stride=2560)
+        // renders cleanly in 1 pass both with and without FXAA under async DMA-BUF submission.
+        #[cfg(unix)]
+        for fxaa in [false, true] {
+            let cfg = GsRenderConfig {
+                render_scale: 1,
+                fxaa,
+                anisotropy: 1,
+                texture_filter: GsTextureFilter::Native,
+                deinterlace: GsDeinterlaceMode::Bob,
+            };
+            let backend = VulkanGsBackend::new(cfg).expect("init VulkanGsBackend");
+            if !backend.supports_dmabuf() {
+                continue;
+            }
+            let mut gs = Gs::new();
+            gs.set_backend(Some(Box::new(backend)));
+            gs.set_privileged_reg(ps2_gs::Privileged::Smode2, 0x0);
+            gs.set_privileged_reg(ps2_gs::Privileged::Pmode, 0x2);
+            gs.set_privileged_reg(ps2_gs::Privileged::Dispfb2, 10u64 << 9);
+            // DW = 600 * 4 - 1 = 2399 with MAGH = 3 -> 600 px wide (non-multiple of 64).
+            gs.set_privileged_reg(
+                ps2_gs::Privileged::Display2,
+                (3u64 << 23) | (2399u64 << 32) | (447u64 << 44),
+            );
+            gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+            gs.write_reg(reg::ZBUF_1, (1u64 << 32) | 0x8C, 0);
+            gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+            gs.write_reg(reg::PRIM, 6, 0);
+            gs.write_reg(reg::RGBAQ, 0x8033_6699, 0);
+            gs.write_reg(reg::XYZ2, 0, 0);
+            gs.write_reg(reg::XYZ2, (640u64 * 16) | ((448u64 * 16) << 16), 0);
+
+            let (circuit, interlaced, odd) = gs.prepare_display_backend();
+            assert_eq!(circuit.width, 600);
+            let vk = gs
+                .backend_mut()
+                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                .expect("VulkanGsBackend");
+            assert!(vk.render_display_dmabuf(circuit, interlaced, odd).unwrap().is_none());
+            for _ in 0..4 {
+                let f = vk
+                    .render_display_dmabuf(circuit, interlaced, odd)
+                    .expect("strided async dmabuf")
+                    .expect("strided dmabuf frame");
+                assert_eq!(f.size, (600, 448));
+                assert_eq!(f.stride, 2560);
+                vk.mark_dmabuf_released(f.id);
+            }
+            vk.disable_dmabuf();
+        }
+    }
+
+    #[test]
+    fn batched_rt_and_depth_vram_syncs_preserve_disjoint_and_overlapping_order() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let backend =
+            VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0); // ZTE=1, ALWAYS
+        gs.write_reg(reg::SCISSOR_1, (63u64 << 16) | (63u64 << 48), 0);
+
+        // Draw to two disjoint color RTs (page 0 = red, page 32 = green) plus depth at page 64.
+        gs.write_reg(reg::FRAME_1, 1u64 << 16, 0);
+        gs.write_reg(reg::ZBUF_1, 64 | (1u64 << 24), 0); // Z24 at page 64
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x8000_00FF, 0);
+        gs.write_reg(reg::XYZ2, 0x1234u64 << 32, 0);
+        gs.write_reg(reg::XYZ2, (64u64 * 16) | ((64u64 * 16) << 16) | (0x1234u64 << 32), 0);
+
+        gs.write_reg(reg::FRAME_1, 32 | (1u64 << 16), 0);
+        gs.write_reg(reg::ZBUF_1, 64 | (1u64 << 24) | (1u64 << 32), 0); // ZMSK=1
+        gs.write_reg(reg::RGBAQ, 0x8000_FF00, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (64u64 * 16) | ((64u64 * 16) << 16), 0);
+
+        // Snapshot VRAM triggers SyncRtToVram + SyncDepthToVram across all dirty targets.
+        let vram = gs.vram.clone();
+        let vk = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend");
+        let snap = vk.snapshot_vram(&vram).expect("snapshot_vram");
+        assert_eq!(ps2_gs::vram::read_pixel_raw(&snap, 0, 1, Psm::Ct32, 16, 16), 0x8000_00FF);
+        assert_eq!(ps2_gs::vram::read_pixel_raw(&snap, 32 * 32, 1, Psm::Ct32, 16, 16), 0x8000_FF00);
+        assert_eq!(
+            ps2_gs::vram::read_pixel_raw(&snap, 64 * 32, 1, Psm::Z24, 16, 16) & 0x00FF_FFFF,
+            0x1234
+        );
     }
 }

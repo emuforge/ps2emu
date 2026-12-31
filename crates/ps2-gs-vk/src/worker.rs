@@ -497,6 +497,9 @@ struct GpuWorker {
     run_pipes_scratch: Vec<(vk::Pipeline, Option<vk::Pipeline>)>,
     run_tex_ds_scratch: Vec<Option<vk::DescriptorSet>>,
     decoded_tex_scratch: Vec<vk::Image>,
+    sync_img_barriers_scratch: Vec<vk::ImageMemoryBarrier<'static>>,
+    sync_dispatches_scratch: Vec<(vk::DescriptorSet, [u8; 32], u32, u32)>,
+    sync_rt_keys_scratch: Vec<RtKey>,
 
     active_scale: u32,
     #[cfg(unix)]
@@ -777,6 +780,9 @@ impl GpuWorker {
             run_pipes_scratch: Vec::with_capacity(256),
             run_tex_ds_scratch: Vec::with_capacity(256),
             decoded_tex_scratch: Vec::with_capacity(32),
+            sync_img_barriers_scratch: Vec::with_capacity(16),
+            sync_dispatches_scratch: Vec::with_capacity(16),
+            sync_rt_keys_scratch: Vec::with_capacity(16),
             active_scale: config.render_scale,
             #[cfg(unix)]
             shared_ring: SharedRing::new(),
@@ -1142,7 +1148,9 @@ impl GpuWorker {
 
     /// Has slot `s` read what is in the batch's lists. A list that is in a buffer of the
     /// batch changes places with the slot's, which the GPU is done with, and any other one is
-    /// copied. The batch gets lent memory for its next lists where the host reads it fast.
+    /// copied. Write-only lists (`VTX`, `IDX`, `META`, `VRAM`) stream straight into any
+    /// persistently mapped Vulkan upload buffer (cached or write-combined); `CLUT` requires
+    /// host-cached memory because the EE thread hashes and compares it on reads.
     fn take_uploads(&mut self, s: usize, batch: &mut FrameBatch) -> Result<(), String> {
         self.wait_slot_if_in_flight(s)?;
         for (k, (list, spare)) in batch.lists().into_iter().enumerate() {
@@ -1354,6 +1362,8 @@ impl GpuWorker {
         let live_mask = (1u8 << s) | if self.slots[1 - s].in_flight { 1u8 << (1 - s) } else { 0 };
         let cur_cmd_stamp = self.tex_cache.use_stamp.wrapping_add(1);
         let mut vram_read_by_gfx = false;
+        let mut vram_transfer_pending = false;
+        let mut depth_stage_read_by_transfer = false;
 
         let mut ci = 0usize;
         while ci < batch.frame_cmds.len() {
@@ -1368,6 +1378,9 @@ impl GpuWorker {
                     ci += 1;
                 }
                 FrameCmd::VramCopy { .. } => {
+                    if vram_transfer_pending {
+                        self.ctx.cmd_vram_transfer_barrier(&self.vram_buf);
+                    }
                     if vram_read_by_gfx {
                         self.ctx.cmd_vram_war_barrier(&self.vram_buf);
                         vram_read_by_gfx = false;
@@ -1400,39 +1413,264 @@ impl GpuWorker {
                         &self.vram_buf,
                         &self.copy_batch_scratch,
                     );
-                    self.ctx.cmd_transfer_to_shader_barrier();
+                    vram_transfer_pending = true;
                 }
-                FrameCmd::UploadVramToRt { rt_key, psm, height_1x } => {
-                    self.record_color_blit(0, rt_key, psm, height_1x);
-                    ci += 1;
+                FrameCmd::UploadVramToRt { .. } => {
+                    // Batch consecutive distinct-RT `UploadVramToRt` transitions (and
+                    // any pending `VramCopy` barrier on `vram_buf`) into one pipeline
+                    // barrier, then dispatch all blits back-to-back without a trailing
+                    // global compute barrier (the RT's next transition from `GENERAL`
+                    // synchronizes `COMPUTE_SHADER / SHADER_WRITE` automatically).
+                    self.sync_img_barriers_scratch.clear();
+                    self.sync_dispatches_scratch.clear();
+                    self.sync_rt_keys_scratch.clear();
+                    let mut src_stage = vk::PipelineStageFlags::empty();
+                    let mut dst_stage = vk::PipelineStageFlags::empty();
+                    let mut buf_barriers = [vk::BufferMemoryBarrier::default(); 1];
+                    let mut buf_count = 0usize;
+                    if vram_transfer_pending {
+                        src_stage |= vk::PipelineStageFlags::TRANSFER;
+                        dst_stage |= vk::PipelineStageFlags::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags::COMPUTE_SHADER
+                            | vk::PipelineStageFlags::TRANSFER;
+                        buf_barriers[0] = vk::BufferMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(
+                                vk::AccessFlags::SHADER_READ
+                                    | vk::AccessFlags::SHADER_WRITE
+                                    | vk::AccessFlags::TRANSFER_READ
+                                    | vk::AccessFlags::TRANSFER_WRITE,
+                            )
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .buffer(self.vram_buf.handle)
+                            .offset(0)
+                            .size(vk::WHOLE_SIZE);
+                        buf_count = 1;
+                        vram_transfer_pending = false;
+                    }
+                    while ci < batch.frame_cmds.len() {
+                        let FrameCmd::UploadVramToRt { rt_key, psm, height_1x } =
+                            batch.frame_cmds[ci]
+                        else {
+                            break;
+                        };
+                        if self.sync_rt_keys_scratch.contains(&rt_key) {
+                            break;
+                        }
+                        self.sync_rt_keys_scratch.push(rt_key);
+                        if let Some(rt) = self.color_rts.get_mut(&rt_key) {
+                            let width_1x = rt.width_1x;
+                            let h_1x = height_1x.clamp(1, rt.height_1x);
+                            let force_same = rt.image.layout == vk::ImageLayout::GENERAL;
+                            if let Some((ss, ds, barrier)) =
+                                VkContext::build_image_transition_barrier(
+                                    &mut rt.image,
+                                    vk::ImageLayout::GENERAL,
+                                    force_same,
+                                )
+                            {
+                                src_stage |= ss;
+                                dst_stage |= ds;
+                                self.sync_img_barriers_scratch.push(barrier);
+                            }
+                            rt.needs_gfx_barrier = false;
+                            let push = pack_u32s::<32>(&[
+                                0,
+                                rt_key.fbp_pages * 32,
+                                rt_key.fbw_blocks.max(1),
+                                psm as u32,
+                                width_1x,
+                                h_1x,
+                                scale,
+                                0,
+                            ]);
+                            self.sync_dispatches_scratch.push((
+                                rt.ds_blit,
+                                push,
+                                (width_1x * scale).div_ceil(16),
+                                (h_1x * scale).div_ceil(16),
+                            ));
+                        }
+                        ci += 1;
+                    }
+                    self.ctx.cmd_sync_batch_barrier(
+                        src_stage,
+                        dst_stage,
+                        &buf_barriers[..buf_count],
+                        &self.sync_img_barriers_scratch,
+                    );
+                    for &(ds_blit, ref push, gx, gy) in &self.sync_dispatches_scratch {
+                        self.ctx.cmd_dispatch_compute(&self.cp_vram_blit, ds_blit, push, gx, gy);
+                    }
+                    if !self.sync_dispatches_scratch.is_empty() {
+                        vram_read_by_gfx = true;
+                    }
                 }
-                FrameCmd::SyncRtToVram { rt_key, height_1x, psm } => {
-                    if vram_read_by_gfx {
-                        self.ctx.cmd_vram_war_barrier(&self.vram_buf);
-                        vram_read_by_gfx = false;
+                FrameCmd::SyncRtToVram { .. } | FrameCmd::SyncDepthToVram { .. } => {
+                    // Batch consecutive `SyncRtToVram` and `SyncDepthToVram` targets whose
+                    // destination VRAM page ranges do not overlap: combine any `vram_buf`
+                    // WAR/transfer barrier with all `-> SHADER_READ_ONLY_OPTIMAL` image
+                    // transitions into one barrier, dispatch all blits back-to-back, and
+                    // emit a single `vram_buf`-scoped compute write barrier at the end.
+                    self.sync_img_barriers_scratch.clear();
+                    self.sync_dispatches_scratch.clear();
+                    let mut src_stage = vk::PipelineStageFlags::empty();
+                    let mut dst_stage = vk::PipelineStageFlags::empty();
+                    let mut buf_barriers = [vk::BufferMemoryBarrier::default(); 1];
+                    let mut buf_count = 0usize;
+                    if vram_read_by_gfx || vram_transfer_pending {
+                        let mut b_src_stage = vk::PipelineStageFlags::empty();
+                        let mut b_src_access = vk::AccessFlags::empty();
+                        if vram_read_by_gfx {
+                            b_src_stage |= vk::PipelineStageFlags::FRAGMENT_SHADER
+                                | vk::PipelineStageFlags::COMPUTE_SHADER;
+                            b_src_access |= vk::AccessFlags::SHADER_READ;
+                            vram_read_by_gfx = false;
+                        }
+                        if vram_transfer_pending {
+                            b_src_stage |= vk::PipelineStageFlags::TRANSFER;
+                            b_src_access |= vk::AccessFlags::TRANSFER_WRITE;
+                            vram_transfer_pending = false;
+                        }
+                        src_stage |= b_src_stage;
+                        dst_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+                        buf_barriers[0] = vk::BufferMemoryBarrier::default()
+                            .src_access_mask(b_src_access)
+                            .dst_access_mask(
+                                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                            )
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .buffer(self.vram_buf.handle)
+                            .offset(0)
+                            .size(vk::WHOLE_SIZE);
+                        buf_count = 1;
                     }
-                    let span = VulkanGsBackend::rt_page_span(rt_key.fbw_blocks, psm, height_1x);
-                    let written = page_range_mask(rt_key.fbp_pages, span);
-                    self.tex_cache.invalidate_pages(&written, live_mask);
-                    self.record_color_blit(1, rt_key, psm, height_1x);
-                    if let Some(rt) = self.color_rts.get_mut(&rt_key) {
-                        rt.dirty_in_vram = false;
+                    let mut batch_written = [0u64; 8];
+                    while ci < batch.frame_cmds.len() {
+                        match batch.frame_cmds[ci] {
+                            FrameCmd::SyncRtToVram { rt_key, height_1x, psm } => {
+                                let span = VulkanGsBackend::rt_page_span(
+                                    rt_key.fbw_blocks,
+                                    psm,
+                                    height_1x,
+                                );
+                                let written = page_range_mask(rt_key.fbp_pages, span);
+                                if !self.sync_dispatches_scratch.is_empty()
+                                    && (0..8).any(|w| (batch_written[w] & written[w]) != 0)
+                                {
+                                    break;
+                                }
+                                for w in 0..8 {
+                                    batch_written[w] |= written[w];
+                                }
+                                if let Some(rt) = self.color_rts.get_mut(&rt_key) {
+                                    let width_1x = rt.width_1x;
+                                    let h_1x = height_1x.clamp(1, rt.height_1x);
+                                    if let Some((ss, ds, barrier)) =
+                                        VkContext::build_image_transition_barrier(
+                                            &mut rt.image,
+                                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                            false,
+                                        )
+                                    {
+                                        src_stage |= ss;
+                                        dst_stage |= ds;
+                                        self.sync_img_barriers_scratch.push(barrier);
+                                    }
+                                    rt.needs_gfx_barrier = false;
+                                    rt.dirty_in_vram = false;
+                                    let push = pack_u32s::<32>(&[
+                                        1,
+                                        rt_key.fbp_pages * 32,
+                                        rt_key.fbw_blocks.max(1),
+                                        psm as u32,
+                                        width_1x,
+                                        h_1x,
+                                        scale,
+                                        0,
+                                    ]);
+                                    self.sync_dispatches_scratch.push((
+                                        rt.ds_blit,
+                                        push,
+                                        width_1x.div_ceil(16),
+                                        h_1x.div_ceil(16),
+                                    ));
+                                }
+                                ci += 1;
+                            }
+                            FrameCmd::SyncDepthToVram { zb_key, height_1x, psm } => {
+                                let span = page_span(zb_key.fbw_blocks, psm, height_1x);
+                                let written = page_range_mask(zb_key.zbp_pages, span);
+                                if !self.sync_dispatches_scratch.is_empty()
+                                    && (0..8).any(|w| (batch_written[w] & written[w]) != 0)
+                                {
+                                    break;
+                                }
+                                for w in 0..8 {
+                                    batch_written[w] |= written[w];
+                                }
+                                if let Some(zb) = self.depth_rts.get_mut(&zb_key) {
+                                    let width_1x = target_width_1x(zb_key.fbw_blocks);
+                                    let h_1x = height_1x.clamp(1, RT_HEIGHT_1X);
+                                    if let Some((ss, ds, barrier)) =
+                                        VkContext::build_image_transition_barrier(
+                                            &mut zb.image,
+                                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                            false,
+                                        )
+                                    {
+                                        src_stage |= ss;
+                                        dst_stage |= ds;
+                                        self.sync_img_barriers_scratch.push(barrier);
+                                    }
+                                    zb.needs_gfx_barrier = false;
+                                    let push = pack_u32s::<32>(&[
+                                        3,
+                                        zb_key.zbp_pages * 32,
+                                        zb_key.fbw_blocks.max(1),
+                                        psm as u32,
+                                        width_1x,
+                                        h_1x,
+                                        scale,
+                                        0,
+                                    ]);
+                                    self.sync_dispatches_scratch.push((
+                                        zb.ds_blit,
+                                        push,
+                                        width_1x.div_ceil(16),
+                                        h_1x.div_ceil(16),
+                                    ));
+                                }
+                                ci += 1;
+                            }
+                            _ => break,
+                        }
                     }
-                    ci += 1;
-                }
-                FrameCmd::SyncDepthToVram { zb_key, height_1x, psm } => {
-                    if vram_read_by_gfx {
-                        self.ctx.cmd_vram_war_barrier(&self.vram_buf);
-                        vram_read_by_gfx = false;
+                    self.tex_cache.invalidate_pages(&batch_written, live_mask);
+                    self.ctx.cmd_sync_batch_barrier(
+                        src_stage,
+                        dst_stage,
+                        &buf_barriers[..buf_count],
+                        &self.sync_img_barriers_scratch,
+                    );
+                    for &(ds_blit, ref push, gx, gy) in &self.sync_dispatches_scratch {
+                        self.ctx.cmd_dispatch_compute(&self.cp_vram_blit, ds_blit, push, gx, gy);
                     }
-                    let span = page_span(zb_key.fbw_blocks, psm, height_1x);
-                    let written = page_range_mask(zb_key.zbp_pages, span);
-                    self.tex_cache.invalidate_pages(&written, live_mask);
-                    self.record_depth_to_vram(zb_key, psm, height_1x);
-                    ci += 1;
+                    if !self.sync_dispatches_scratch.is_empty() {
+                        self.ctx.cmd_vram_compute_write_barrier(&self.vram_buf);
+                    }
                 }
                 FrameCmd::SyncVramToDepth { zb_key, zpsm, width_1x, height_1x } => {
+                    if vram_transfer_pending {
+                        self.ctx.cmd_vram_transfer_barrier(&self.vram_buf);
+                        vram_transfer_pending = false;
+                    }
                     if let Some(zb) = self.depth_rts.get_mut(&zb_key) {
+                        if depth_stage_read_by_transfer {
+                            self.ctx.cmd_depth_stage_war_barrier(&self.depth_stage);
+                        }
                         let w_px = width_1x * scale;
                         let h_px = height_1x.min(RT_HEIGHT_1X) * scale;
                         let push = pack_u32s::<32>(&[
@@ -1452,18 +1690,27 @@ impl GpuWorker {
                             w_px.div_ceil(16),
                             h_px.div_ceil(16),
                         );
-                        self.ctx.cmd_compute_barrier();
+                        vram_read_by_gfx = true;
+                        self.ctx.cmd_depth_stage_to_transfer_and_image_barrier(
+                            &self.depth_stage,
+                            &mut zb.image,
+                        );
+                        zb.needs_gfx_barrier = false;
                         self.ctx.cmd_copy_buffer_to_depth_image(
                             &self.depth_stage,
                             &mut zb.image,
                             w_px,
                             h_px,
                         );
-                        self.ctx.cmd_transfer_to_shader_barrier();
+                        depth_stage_read_by_transfer = true;
                     }
                     ci += 1;
                 }
                 FrameCmd::DrawRuns { run_start, run_end } => {
+                    if vram_transfer_pending {
+                        self.ctx.cmd_vram_transfer_barrier(&self.vram_buf);
+                        vram_transfer_pending = false;
+                    }
                     let mut idx = run_start;
                     while idx < run_end {
                         let rt_key = batch.runs[idx].rt_key;
@@ -1658,6 +1905,9 @@ impl GpuWorker {
                 }
             }
         }
+        if vram_transfer_pending {
+            self.ctx.cmd_vram_transfer_barrier(&self.vram_buf);
+        }
         Ok(true)
     }
 
@@ -1766,25 +2016,19 @@ impl GpuWorker {
         Ok(ds_sample_set)
     }
 
-    /// Records a copy between a color target and VRAM: `mode` 0 fills the target
-    /// (`GENERAL` storage image), `mode` 1 writes it to VRAM (`SHADER_READ_ONLY_OPTIMAL`
-    /// sampled image, preserving framebuffer compression).
-    fn record_color_blit(&mut self, mode: u32, rt_key: RtKey, psm: Psm, height_1x: u32) {
+    /// Records a `vram_blit` read of a color target (`mode = 1`, `SHADER_READ_ONLY_OPTIMAL`)
+    /// into 1x swizzled VRAM with a targeted `vram_buf` compute write barrier.
+    fn record_color_to_vram_sync(&mut self, rt_key: RtKey, psm: Psm, height_1x: u32) {
         let Some(rt) = self.color_rts.get_mut(&rt_key) else {
             return;
         };
         let width_1x = rt.width_1x;
         let height_1x = height_1x.clamp(1, rt.height_1x);
         let ds_blit = rt.ds_blit;
-        let layout = if mode == 0 {
-            vk::ImageLayout::GENERAL
-        } else {
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-        };
-        self.ctx.cmd_transition_image(&mut rt.image, layout);
+        self.ctx.cmd_transition_image(&mut rt.image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         rt.needs_gfx_barrier = false;
         let push = pack_u32s::<32>(&[
-            mode,
+            1,
             rt_key.fbp_pages * 32,
             rt_key.fbw_blocks.max(1),
             psm as u32,
@@ -1793,15 +2037,14 @@ impl GpuWorker {
             self.active_scale,
             0,
         ]);
-        let per_px = if mode == 0 { self.active_scale } else { 1 };
         self.ctx.cmd_dispatch_compute(
             &self.cp_vram_blit,
             ds_blit,
             &push,
-            (width_1x * per_px).div_ceil(16),
-            (height_1x * per_px).div_ceil(16),
+            width_1x.div_ceil(16),
+            height_1x.div_ceil(16),
         );
-        self.ctx.cmd_compute_barrier();
+        self.ctx.cmd_vram_compute_write_barrier(&self.vram_buf);
     }
 
     /// Records a direct compute write of a depth target to 1x swizzled VRAM by
@@ -1835,7 +2078,7 @@ impl GpuWorker {
             width_1x.div_ceil(16),
             height_1x.div_ceil(16),
         );
-        self.ctx.cmd_compute_barrier();
+        self.ctx.cmd_vram_compute_write_barrier(&self.vram_buf);
     }
 
     /// Returns VRAM with `targets` written to it, and leaves the GPU's own VRAM
@@ -1863,7 +2106,7 @@ impl GpuWorker {
         for &target in targets {
             match target {
                 SyncTarget::Color { key, height_1x, psm } => {
-                    self.record_color_blit(1, key, psm, height_1x);
+                    self.record_color_to_vram_sync(key, psm, height_1x);
                 }
                 SyncTarget::Depth { key, height_1x, psm } => {
                     self.record_depth_to_vram(key, psm, height_1x);

@@ -1010,12 +1010,26 @@ impl Gs {
             }
             lane.max_sy = lane.max_sy.max(common.max_y);
         } else {
+            let xy_of = |slot: usize| -> (i32, i32) {
+                if slot < queued {
+                    let v = &self.vtx_queue[slot];
+                    (v.sx, v.sy)
+                } else {
+                    let v = &vertices[slot - queued];
+                    let base = xyz_idx * 16;
+                    let x = u32::from_le_bytes([v[base], v[base + 1], v[base + 2], v[base + 3]]);
+                    let y =
+                        u32::from_le_bytes([v[base + 4], v[base + 5], v[base + 6], v[base + 7]]);
+                    ((x & 0xFFFF) as i32 - offset_x, (y & 0xFFFF) as i32 - offset_y)
+                }
+            };
             let later = (2..count).map(|i| Some([new(i - 2), new(i - 1), new(i)]));
             for (i, triangle) in ends.into_iter().chain(later).enumerate() {
                 if let Some(triangle) = triangle
                     && draws(i)
                 {
-                    lane.add_if_drawable(triangle);
+                    let c = queued + i;
+                    lane.add_if_drawable_xy(triangle, [xy_of(c - 2), xy_of(c - 1), xy_of(c)]);
                 }
             }
         }

@@ -1287,7 +1287,8 @@ impl VkContext {
     }
 
     /// Lends the mapping of a buffer, until [`Self::give_back`] has it again. Only one that the
-    /// host reads fast is lent, and the caller sees to it that the GPU does not use it meanwhile.
+    /// host reads fast (`HOST_CACHED`) is lent, and the caller sees to it that the GPU does not
+    /// use it meanwhile.
     pub fn lend(&self, buf: &mut Buffer) -> Option<&'static mut [u32]> {
         let ptr = buf.mapped.filter(|_| buf.cached && !buf.lent)?;
         buf.lent = true;
@@ -2306,18 +2307,24 @@ impl VkContext {
         }
     }
 
-    /// Records a targeted barrier synchronizing transfer writes for subsequent
-    /// fragment/compute shader reads and transfer operations.
-    pub fn cmd_transfer_to_shader_barrier(&self) {
-        let barrier = [vk::MemoryBarrier::default()
+    /// Records a `vram_buf`-scoped barrier synchronizing transfer writes for
+    /// subsequent fragment/compute shader reads and transfer operations without
+    /// flushing unrelated image or attachment caches.
+    pub fn cmd_vram_transfer_barrier(&self, vram_buf: &Buffer) {
+        let barrier = [vk::BufferMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(
                 vk::AccessFlags::SHADER_READ
                     | vk::AccessFlags::SHADER_WRITE
                     | vk::AccessFlags::TRANSFER_READ
                     | vk::AccessFlags::TRANSFER_WRITE,
-            )];
-        // SAFETY: `self.cmd_buf` is in recording state outside a render pass.
+            )
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(vram_buf.handle)
+            .offset(0)
+            .size(vk::WHOLE_SIZE)];
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and `vram_buf` is valid.
         unsafe {
             self.device.cmd_pipeline_barrier(
                 self.cmd_buf,
@@ -2326,11 +2333,175 @@ impl VkContext {
                     | vk::PipelineStageFlags::COMPUTE_SHADER
                     | vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
-                &barrier,
                 &[],
+                &barrier,
                 &[],
             );
         }
+    }
+
+    /// Records a `vram_buf`-scoped barrier synchronizing compute writes (from
+    /// `SyncRtToVram` / `SyncDepthToVram`) for subsequent fragment/compute/transfer
+    /// accesses without stalling `COLOR_ATTACHMENT_OUTPUT`.
+    pub fn cmd_vram_compute_write_barrier(&self, vram_buf: &Buffer) {
+        let barrier = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            )
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(vram_buf.handle)
+            .offset(0)
+            .size(vk::WHOLE_SIZE)];
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and `vram_buf` is valid.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &barrier,
+                &[],
+            );
+        }
+    }
+
+    /// Emits a single combined pipeline barrier for batched buffer barriers and
+    /// image layout transitions.
+    pub fn cmd_sync_batch_barrier(
+        &self,
+        src_stage: vk::PipelineStageFlags,
+        dst_stage: vk::PipelineStageFlags,
+        buf_barriers: &[vk::BufferMemoryBarrier<'_>],
+        img_barriers: &[vk::ImageMemoryBarrier<'_>],
+    ) {
+        if buf_barriers.is_empty() && img_barriers.is_empty() {
+            return;
+        }
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and all handles are valid.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                src_stage,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                buf_barriers,
+                img_barriers,
+            );
+        }
+    }
+
+    /// Records a single combined barrier synchronizing compute writes to
+    /// `depth_stage` for transfer read and transitioning `zb_img` into
+    /// `TRANSFER_DST_OPTIMAL` for `vkCmdCopyBufferToImage`.
+    pub fn cmd_depth_stage_to_transfer_and_image_barrier(
+        &self,
+        depth_stage: &Buffer,
+        zb_img: &mut Image2D,
+    ) {
+        let buf_barrier = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(depth_stage.handle)
+            .offset(0)
+            .size(vk::WHOLE_SIZE)];
+        let (img_src_stage, img_src_access) = Self::layout_sync(zb_img.layout, false);
+        let img_barrier = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(img_src_access)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .old_layout(zb_img.layout)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(zb_img.handle)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: zb_img.aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and handles are valid.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER | img_src_stage,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &buf_barrier,
+                &img_barrier,
+            );
+        }
+        zb_img.layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+    }
+
+    /// Records a WAR barrier on `depth_stage` ensuring a prior transfer read
+    /// completes before a subsequent `SyncVramToDepth` compute shader overwrites it.
+    pub fn cmd_depth_stage_war_barrier(&self, depth_stage: &Buffer) {
+        let barrier = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+            .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(depth_stage.handle)
+            .offset(0)
+            .size(vk::WHOLE_SIZE)];
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and `depth_stage` is valid.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &barrier,
+                &[],
+            );
+        }
+    }
+
+    /// Builds an `ImageMemoryBarrier` transitioning `img` to `new_layout` (or a
+    /// same-layout barrier when `force_same_layout` is true) and returns
+    /// `(src_stage, dst_stage, barrier)`.
+    pub fn build_image_transition_barrier(
+        img: &mut Image2D,
+        new_layout: vk::ImageLayout,
+        force_same_layout: bool,
+    ) -> Option<(vk::PipelineStageFlags, vk::PipelineStageFlags, vk::ImageMemoryBarrier<'static>)>
+    {
+        if img.layout == new_layout && !force_same_layout {
+            return None;
+        }
+        let (src_stage, src_access) = Self::layout_sync(img.layout, false);
+        let (dst_stage, dst_access) = Self::layout_sync(new_layout, true);
+        let barrier = vk::ImageMemoryBarrier::default()
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access)
+            .old_layout(img.layout)
+            .new_layout(new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(img.handle)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: img.aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        img.layout = new_layout;
+        Some((src_stage, dst_stage, barrier))
     }
 
     /// Records a targeted buffer barrier synchronizing compute writes to `buffer`
@@ -2379,36 +2550,6 @@ impl VkContext {
                 vk::DependencyFlags::empty(),
                 &[],
                 &barrier,
-                &[],
-            );
-        }
-    }
-
-    /// Records a targeted barrier synchronizing compute shader writes and reads
-    /// for subsequent compute/fragment/transfer/attachment stages.
-    pub fn cmd_compute_barrier(&self) {
-        let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(
-                vk::AccessFlags::SHADER_READ
-                    | vk::AccessFlags::SHADER_WRITE
-                    | vk::AccessFlags::TRANSFER_READ
-                    | vk::AccessFlags::TRANSFER_WRITE
-                    | vk::AccessFlags::COLOR_ATTACHMENT_READ
-                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-            )];
-        // SAFETY: `self.cmd_buf` is in recording state outside a render pass.
-        unsafe {
-            self.device.cmd_pipeline_barrier(
-                self.cmd_buf,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::COMPUTE_SHADER
-                    | vk::PipelineStageFlags::FRAGMENT_SHADER
-                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                    | vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &barrier,
-                &[],
                 &[],
             );
         }
