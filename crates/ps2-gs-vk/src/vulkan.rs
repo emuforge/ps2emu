@@ -370,6 +370,13 @@ pub struct ComputePipeline {
     pub pipeline: vk::Pipeline,
 }
 
+/// Family of `N` specialized compute pipelines sharing one descriptor set and pipeline layout.
+pub struct ComputePipelineVariants<const N: usize> {
+    pub set_layout: vk::DescriptorSetLayout,
+    pub layout: vk::PipelineLayout,
+    pub pipelines: [vk::Pipeline; N],
+}
+
 /// Tracks dynamic graphics state already bound inside an active render pass so
 /// consecutive draw runs skip redundant Vulkan bind/state commands.
 #[derive(Clone, Copy, Default)]
@@ -1481,6 +1488,105 @@ impl VkContext {
         cp.set_layout = vk::DescriptorSetLayout::null();
     }
 
+    /// Creates `N` compute pipeline variants from one SPIR-V module specialized by
+    /// `constant_id = 0` (`u32`) values in `variant_ids`.
+    pub fn create_compute_pipeline_variants<const N: usize>(
+        &self,
+        spv_bytes: &[u8],
+        bindings: &[vk::DescriptorType],
+        push_bytes: u32,
+        variant_ids: [u32; N],
+    ) -> Result<ComputePipelineVariants<N>, String> {
+        let words = to_words(spv_bytes);
+        let mod_info = vk::ShaderModuleCreateInfo::default().code(&words);
+        // SAFETY: `words` is valid SPIR-V.
+        let module = unsafe { self.device.create_shader_module(&mod_info, None) }
+            .map_err(|e| format!("vkCreateShaderModule(comp) failed: {e}"))?;
+
+        let layout_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = bindings
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i as u32)
+                    .descriptor_type(ty)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&layout_bindings);
+        // SAFETY: `self.device` is valid.
+        let set_layout = unsafe { self.device.create_descriptor_set_layout(&dsl_info, None) }
+            .map_err(|e| format!("vkCreateDescriptorSetLayout(comp) failed: {e}"))?;
+
+        let push_ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::COMPUTE,
+            offset: 0,
+            size: push_bytes,
+        }];
+        let layouts = [set_layout];
+        let pl_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&layouts)
+            .push_constant_ranges(if push_bytes > 0 { &push_ranges } else { &[] });
+        // SAFETY: `set_layout` is valid.
+        let layout = unsafe { self.device.create_pipeline_layout(&pl_info, None) }
+            .map_err(|e| format!("vkCreatePipelineLayout(comp) failed: {e}"))?;
+
+        const SPEC_MAP: [vk::SpecializationMapEntry; 1] =
+            [vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 }];
+        let spec_bytes: [[u8; 4]; N] = variant_ids.map(u32::to_le_bytes);
+        let spec_infos: Vec<vk::SpecializationInfo<'_>> = spec_bytes
+            .iter()
+            .map(|b| vk::SpecializationInfo::default().map_entries(&SPEC_MAP).data(b))
+            .collect();
+        let entry = c"main";
+        let cp_infos: Vec<vk::ComputePipelineCreateInfo<'_>> = spec_infos
+            .iter()
+            .map(|spec| {
+                let stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(entry)
+                    .specialization_info(spec);
+                vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)
+            })
+            .collect();
+        // SAFETY: `module`, `layout`, `spec_infos`, and `pipeline_cache` stay live for this call.
+        let pipes =
+            unsafe { self.device.create_compute_pipelines(self.pipeline_cache, &cp_infos, None) }
+                .map_err(|(_, e)| format!("vkCreateComputePipelines(variants) failed: {e}"))?;
+        self.pipeline_cache_dirty.store(true, Ordering::Relaxed);
+
+        // SAFETY: Shader module is no longer needed after pipeline creation.
+        unsafe { self.device.destroy_shader_module(module, None) };
+        let mut pipelines = [vk::Pipeline::null(); N];
+        pipelines.copy_from_slice(&pipes);
+        Ok(ComputePipelineVariants { set_layout, layout, pipelines })
+    }
+
+    /// Destroys a specialized compute pipeline set and its layouts in place.
+    pub fn destroy_compute_pipeline_variants_in_place<const N: usize>(
+        &self,
+        cp: &mut ComputePipelineVariants<N>,
+    ) {
+        if cp.layout == vk::PipelineLayout::null() {
+            return;
+        }
+        // SAFETY: Caller guarantees GPU work referencing `cp` has completed.
+        unsafe {
+            for p in &mut cp.pipelines {
+                if *p != vk::Pipeline::null() {
+                    self.device.destroy_pipeline(*p, None);
+                    *p = vk::Pipeline::null();
+                }
+            }
+            self.device.destroy_pipeline_layout(cp.layout, None);
+            self.device.destroy_descriptor_set_layout(cp.set_layout, None);
+        }
+        cp.layout = vk::PipelineLayout::null();
+        cp.set_layout = vk::DescriptorSetLayout::null();
+    }
+
     /// Creates the graphics render pass, layouts, and shader modules for GS rasterization.
     pub fn create_graphics_pipelines(
         &self,
@@ -2029,6 +2135,88 @@ impl VkContext {
         unsafe { self.device.update_descriptor_sets(&[write], &[]) };
     }
 
+    /// Updates `deinterlace.comp` descriptor bindings in a single batched
+    /// `vkUpdateDescriptorSets` call: binding 1 (`rt_img` sampler), binding 2
+    /// (`out_rgba` SSBO), and optionally bindings 3..=5 (`field_hist` SSBOs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_deinterlace_descriptors(
+        &self,
+        set: vk::DescriptorSet,
+        src_img: &Image2D,
+        sampler: vk::Sampler,
+        out_buf: vk::Buffer,
+        out_size: u64,
+        hist: Option<(&Buffer, &Buffer, &Buffer)>,
+    ) {
+        let img_info = [vk::DescriptorImageInfo {
+            sampler,
+            image_view: src_img.view,
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }];
+        let out_info = [vk::DescriptorBufferInfo { buffer: out_buf, offset: 0, range: out_size }];
+        if let Some((prev_opp, prev_same, cur_field)) = hist {
+            let b3 = [vk::DescriptorBufferInfo {
+                buffer: prev_opp.handle,
+                offset: 0,
+                range: prev_opp.size,
+            }];
+            let b4 = [vk::DescriptorBufferInfo {
+                buffer: prev_same.handle,
+                offset: 0,
+                range: prev_same.size,
+            }];
+            let b5 = [vk::DescriptorBufferInfo {
+                buffer: cur_field.handle,
+                offset: 0,
+                range: cur_field.size,
+            }];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&img_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&out_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&b3),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(4)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&b4),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(5)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&b5),
+            ];
+            // SAFETY: `set` and all descriptor infos remain live for this call.
+            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        } else {
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&img_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&out_info),
+            ];
+            // SAFETY: `set` and all descriptor infos remain live for this call.
+            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        }
+    }
+
     /// Waits for the device to become idle.
     pub fn wait_idle(&self) {
         // SAFETY: `self.device` is valid.
@@ -2140,6 +2328,57 @@ impl VkContext {
                 vk::DependencyFlags::empty(),
                 &barrier,
                 &[],
+                &[],
+            );
+        }
+    }
+
+    /// Records a targeted buffer barrier synchronizing compute writes to `buffer`
+    /// for subsequent compute shader reads or transfer copies (without stalling
+    /// graphics color/depth attachment pipelines).
+    pub fn cmd_compute_buffer_read_barrier(&self, buffer: vk::Buffer, size: u64) {
+        let barrier = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buffer)
+            .offset(0)
+            .size(size)];
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and `buffer` is valid.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &barrier,
+                &[],
+            );
+        }
+    }
+
+    /// Records a targeted buffer barrier making compute writes to `buffer`
+    /// visible to subsequent host reads after fence completion.
+    pub fn cmd_compute_to_host_barrier(&self, buffer: vk::Buffer, size: u64) {
+        let barrier = [vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buffer)
+            .offset(0)
+            .size(size)];
+        // SAFETY: `self.cmd_buf` is recording outside a render pass and `buffer` is valid.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[],
+                &barrier,
                 &[],
             );
         }
@@ -2548,17 +2787,38 @@ impl VkContext {
         gx: u32,
         gy: u32,
     ) {
-        // SAFETY: `self.cmd_buf` is recording outside a render pass; `cp` and `set` match.
+        self.cmd_dispatch_compute_raw(cp.pipeline, cp.layout, set, push, gx, gy);
+    }
+
+    /// Dispatches one variant of a specialized compute pipeline set.
+    pub fn cmd_dispatch_compute_variant<const N: usize>(
+        &self,
+        cp: &ComputePipelineVariants<N>,
+        variant: usize,
+        set: vk::DescriptorSet,
+        push: &[u8],
+        gx: u32,
+        gy: u32,
+    ) {
+        self.cmd_dispatch_compute_raw(cp.pipelines[variant], cp.layout, set, push, gx, gy);
+    }
+
+    fn cmd_dispatch_compute_raw(
+        &self,
+        pipeline: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        set: vk::DescriptorSet,
+        push: &[u8],
+        gx: u32,
+        gy: u32,
+    ) {
+        // SAFETY: `self.cmd_buf` is recording outside a render pass; `pipeline`, `layout`, and `set` match.
         unsafe {
-            self.device.cmd_bind_pipeline(
-                self.cmd_buf,
-                vk::PipelineBindPoint::COMPUTE,
-                cp.pipeline,
-            );
+            self.device.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.device.cmd_bind_descriptor_sets(
                 self.cmd_buf,
                 vk::PipelineBindPoint::COMPUTE,
-                cp.layout,
+                layout,
                 0,
                 &[set],
                 &[],
@@ -2566,7 +2826,7 @@ impl VkContext {
             if !push.is_empty() {
                 self.device.cmd_push_constants(
                     self.cmd_buf,
-                    cp.layout,
+                    layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
                     push,

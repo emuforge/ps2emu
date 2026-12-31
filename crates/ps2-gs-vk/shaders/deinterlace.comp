@@ -1,11 +1,20 @@
 #version 450
 
 // Display readout and deinterlacing compute shader.
-// Reads the active upscaled hardware RT image (or falls back to canonical swizzled
-// VRAM SSBO when the displayed framebuffer was only written via CPU DMA), applies
-// Bob / Blend / Weave deinterlacing for interlaced FRAME mode, and packs RGBA8888.
+// Samples the active upscaled hardware RT image in `SHADER_READ_ONLY_OPTIMAL`
+// (or falls back to canonical swizzled VRAM SSBO when the displayed framebuffer
+// was only written via CPU DMA), applies Bob / Blend / Weave deinterlacing for
+// interlaced FRAME mode, and packs RGBA8888 directly at `pc.out_stride`.
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Specialization constant selecting dead-code-eliminated fast paths:
+// - 0: generic (VRAM fallback, Weave, or general interlaced)
+// - 1: 1-pass progressive RT bypass (`interlaced == 0 && use_rt == 1`)
+// - 2: 1-pass stateless RT Bob / Blend bypass (`interlaced == 1 && use_rt == 1`, no history reads)
+// - 3: 1x RT adaptive Bob/Weave (`interlaced == 1 && use_rt == 1 && scale == 1 && deinterlace == 0 && has_prev == 3`)
+// - 4: upscaled RT adaptive Bob/Weave (`interlaced == 1 && use_rt == 1 && scale > 1 && deinterlace == 0 && has_prev == 3`)
+layout(constant_id = 0) const uint SPEC_VARIANT = 0u;
 
 layout(set = 0, binding = 0, std430) readonly buffer VramBuf {
     uint vram[];
@@ -98,12 +107,15 @@ vec3 read_vram_rgb(uint x1, uint y1) {
     }
 }
 
+vec3 fetch_rt_clamped(uint sx, uint sy, uvec2 rt_max) {
+    return texelFetch(rt_img, ivec2(min(sx, rt_max.x), min(sy, rt_max.y)), 0).rgb;
+}
+
 vec3 sample_src(uint sx, uint sy) {
     if (pc.use_rt != 0u) {
         ivec2 sz = textureSize(rt_img, 0);
-        uint cx = min(sx, uint(max(sz.x - 1, 0)));
-        uint cy = min(sy, uint(max(sz.y - 1, 0)));
-        return texelFetch(rt_img, ivec2(cx, cy), 0).rgb;
+        uvec2 rt_max = uvec2(uint(max(sz.x - 1, 0)), uint(max(sz.y - 1, 0)));
+        return fetch_rt_clamped(sx, sy, rt_max);
     } else {
         return read_vram_rgb(sx / pc.scale, sy / pc.scale);
     }
@@ -122,13 +134,13 @@ vec3 sample_field_line(uint sx, uint field_line_1x, uint sub_y, uint scale) {
     return sample_src(sx, sy);
 }
 
-vec3 sample_rt_linear_y(uint sx, float y_f, uint max_y) {
+vec3 sample_rt_linear_y(uint sx, float y_f, uint max_y, uvec2 rt_max) {
     float cy = clamp(y_f, 0.0, float(max_y));
     uint y0 = uint(floor(cy));
     uint y1 = min(y0 + 1u, max_y);
     float frac = cy - float(y0);
-    vec3 c0 = sample_src(sx, pc.src_y_px + y0);
-    vec3 c1 = sample_src(sx, pc.src_y_px + y1);
+    vec3 c0 = fetch_rt_clamped(sx, pc.src_y_px + y0, rt_max);
+    vec3 c1 = fetch_rt_clamped(sx, pc.src_y_px + y1, rt_max);
     return mix(c0, c1, frac);
 }
 
@@ -148,6 +160,170 @@ void main() {
     if (ux >= pc.out_width || uy >= pc.out_height) return;
 
     uint sx = pc.src_x_px + ux;
+
+    // Variant 1: 1-pass progressive RT bypass (zero history/VRAM bindings touched).
+    if (SPEC_VARIANT == 1u) {
+        ivec2 sz = textureSize(rt_img, 0);
+        uvec2 rt_max = uvec2(uint(max(sz.x - 1, 0)), uint(max(sz.y - 1, 0)));
+        vec3 rgb = fetch_rt_clamped(sx, pc.src_y_px + uy, rt_max);
+        out_rgba[uy * pc.out_stride + ux] = pack_rgba(rgb);
+        return;
+    }
+
+    // Variant 2: 1-pass stateless RT Bob / Blend bypass (no temporal history reads).
+    if (SPEC_VARIANT == 2u) {
+        ivec2 sz = textureSize(rt_img, 0);
+        uvec2 rt_max = uvec2(uint(max(sz.x - 1, 0)), uint(max(sz.y - 1, 0)));
+        uint scale = max(pc.scale, 1u);
+        uint field_parity = pc.odd_field & 1u;
+        vec3 rgb;
+        if (scale > 1u) {
+            uint max_y = max(pc.src_height_px, 1u) - 1u;
+            if (pc.deinterlace != 1u && (uy & 1u) == 0u) {
+                uint r = uy >> 1u;
+                if (r < pc.src_height_px) {
+                    cur_field[r * pc.out_width + ux] = pack_rgba(fetch_rt_clamped(sx, pc.src_y_px + r, rt_max));
+                }
+            }
+            float y_curr = (float(uy) + 0.5 - float(field_parity * scale)) * 0.5 - 0.5;
+            if (pc.deinterlace == 1u) {
+                vec3 above;
+                vec3 curr;
+                vec3 below;
+                if (y_curr >= 1.0 && y_curr <= float(max_y) - 1.0) {
+                    uint y0 = uint(floor(y_curr));
+                    float frac = y_curr - float(y0);
+                    vec3 cm1 = fetch_rt_clamped(sx, pc.src_y_px + (y0 - 1u), rt_max);
+                    vec3 c0 = fetch_rt_clamped(sx, pc.src_y_px + y0, rt_max);
+                    vec3 c1 = fetch_rt_clamped(sx, pc.src_y_px + (y0 + 1u), rt_max);
+                    vec3 c2 = fetch_rt_clamped(sx, pc.src_y_px + min(y0 + 2u, max_y), rt_max);
+                    above = mix(cm1, c0, frac);
+                    curr = mix(c0, c1, frac);
+                    below = mix(c1, c2, frac);
+                } else {
+                    curr = sample_rt_linear_y(sx, y_curr, max_y, rt_max);
+                    above = sample_rt_linear_y(sx, y_curr - 1.0, max_y, rt_max);
+                    below = sample_rt_linear_y(sx, y_curr + 1.0, max_y, rt_max);
+                }
+                rgb = 0.25 * above + 0.5 * curr + 0.25 * below;
+            } else {
+                rgb = sample_rt_linear_y(sx, y_curr, max_y, rt_max);
+            }
+        } else {
+            uint src_h = max(pc.src_height_px, 1u);
+            uint k_raw = uy >> 1u;
+            uint k = min(k_raw, src_h - 1u);
+            if ((uy & 1u) == field_parity) {
+                vec3 curr = fetch_rt_clamped(sx, pc.src_y_px + k, rt_max);
+                if (pc.deinterlace != 1u && k_raw < src_h) {
+                    cur_field[k * pc.out_width + ux] = pack_rgba(curr);
+                }
+                if (pc.deinterlace == 1u) {
+                    uint k_prev = (k > 0u) ? (k - 1u) : 0u;
+                    uint k_next = min(k + 1u, src_h - 1u);
+                    vec3 above = fetch_rt_clamped(sx, pc.src_y_px + k_prev, rt_max);
+                    vec3 below = fetch_rt_clamped(sx, pc.src_y_px + k_next, rt_max);
+                    rgb = 0.25 * above + 0.5 * curr + 0.25 * below;
+                } else {
+                    rgb = curr;
+                }
+            } else {
+                uint k_above = (field_parity == 0u) ? k : ((k > 0u) ? (k - 1u) : 0u);
+                uint k_below = (field_parity == 0u) ? min(k + 1u, src_h - 1u) : k;
+                vec3 curr_above = fetch_rt_clamped(sx, pc.src_y_px + k_above, rt_max);
+                vec3 curr_below = fetch_rt_clamped(sx, pc.src_y_px + k_below, rt_max);
+                rgb = 0.5 * (curr_above + curr_below);
+            }
+        }
+        out_rgba[uy * pc.out_stride + ux] = pack_rgba(rgb);
+        return;
+    }
+
+    // Variant 3: 1x RT adaptive Bob/Weave (scale == 1, no VRAM swizzle or scale divisions).
+    if (SPEC_VARIANT == 3u) {
+        ivec2 sz = textureSize(rt_img, 0);
+        uvec2 rt_max = uvec2(uint(max(sz.x - 1, 0)), uint(max(sz.y - 1, 0)));
+        uint field_parity = pc.odd_field & 1u;
+        uint src_h = max(pc.src_height_px, 1u);
+        uint k_raw = uy >> 1u;
+        uint k = min(k_raw, src_h - 1u);
+        uint field_idx = k * pc.out_width + ux;
+        vec3 rgb;
+        if ((uy & 1u) == field_parity) {
+            vec3 curr = fetch_rt_clamped(sx, pc.src_y_px + k, rt_max);
+            if (k_raw < src_h) {
+                cur_field[field_idx] = pack_rgba(curr);
+            }
+            rgb = curr;
+        } else {
+            uint k_above = (field_parity == 0u) ? k : ((k > 0u) ? (k - 1u) : 0u);
+            uint k_below = (field_parity == 0u) ? min(k + 1u, src_h - 1u) : k;
+            vec3 curr_above = fetch_rt_clamped(sx, pc.src_y_px + k_above, rt_max);
+            vec3 curr_below = fetch_rt_clamped(sx, pc.src_y_px + k_below, rt_max);
+            vec3 bob = 0.5 * (curr_above + curr_below);
+            vec3 prev_mid = unpack_rgb(prev_opp[field_idx]);
+            vec3 prev_above = unpack_rgb(prev_same[k_above * pc.out_width + ux]);
+            vec3 prev_below = unpack_rgb(prev_same[k_below * pc.out_width + ux]);
+            vec3 da = abs(curr_above - prev_above);
+            vec3 db = abs(curr_below - prev_below);
+            float motion = max(da.r + da.g + da.b, db.r + db.g + db.b);
+            float t = smoothstep(0.03, 0.16, motion);
+            rgb = mix(prev_mid, bob, t);
+        }
+        out_rgba[uy * pc.out_stride + ux] = pack_rgba(rgb);
+        return;
+    }
+
+    // Variant 4: Upscaled (`scale > 1`) RT adaptive Bob/Weave (deduplicated 4-tap fetch).
+    if (SPEC_VARIANT == 4u) {
+        ivec2 sz = textureSize(rt_img, 0);
+        uvec2 rt_max = uvec2(uint(max(sz.x - 1, 0)), uint(max(sz.y - 1, 0)));
+        uint scale = max(pc.scale, 1u);
+        uint field_parity = pc.odd_field & 1u;
+        uint max_y = max(pc.src_height_px, 1u) - 1u;
+        if ((uy & 1u) == 0u) {
+            uint r = uy >> 1u;
+            if (r < pc.src_height_px) {
+                cur_field[r * pc.out_width + ux] = pack_rgba(fetch_rt_clamped(sx, pc.src_y_px + r, rt_max));
+            }
+        }
+        float y_curr = (float(uy) + 0.5 - float(field_parity * scale)) * 0.5 - 0.5;
+        float y_opp = (float(uy) + 0.5 - float((1u - field_parity) * scale)) * 0.5 - 0.5;
+        vec3 prev_opp_c = sample_hist_linear_y(ux, y_opp, max_y, false);
+        vec3 prev_same_c = sample_hist_linear_y(ux, y_curr, max_y, true);
+        vec3 curr;
+        vec3 curr_up;
+        vec3 curr_dn;
+        if (y_curr >= 1.0 && y_curr <= float(max_y) - 1.0) {
+            uint y0 = uint(floor(y_curr));
+            float frac = y_curr - float(y0);
+            vec3 cm1 = fetch_rt_clamped(sx, pc.src_y_px + (y0 - 1u), rt_max);
+            vec3 c0 = fetch_rt_clamped(sx, pc.src_y_px + y0, rt_max);
+            vec3 c1 = fetch_rt_clamped(sx, pc.src_y_px + (y0 + 1u), rt_max);
+            vec3 c2 = fetch_rt_clamped(sx, pc.src_y_px + min(y0 + 2u, max_y), rt_max);
+            curr_up = mix(cm1, c0, frac);
+            curr = mix(c0, c1, frac);
+            curr_dn = mix(c1, c2, frac);
+        } else {
+            curr = sample_rt_linear_y(sx, y_curr, max_y, rt_max);
+            curr_up = sample_rt_linear_y(sx, y_curr - 1.0, max_y, rt_max);
+            curr_dn = sample_rt_linear_y(sx, y_curr + 1.0, max_y, rt_max);
+        }
+        vec3 lo = min(curr, min(curr_up, curr_dn));
+        vec3 hi = max(curr, max(curr_up, curr_dn));
+        vec3 opp_out = max(lo - prev_opp_c, vec3(0.0)) + max(prev_opp_c - hi, vec3(0.0));
+        vec3 diff = abs(curr - prev_same_c);
+        float motion = max(
+            diff.r + diff.g + diff.b,
+            opp_out.r + opp_out.g + opp_out.b
+        );
+        float t = smoothstep(0.03, 0.16, motion);
+        vec3 rgb = mix(0.5 * (curr + prev_opp_c), curr, t);
+        out_rgba[uy * pc.out_stride + ux] = pack_rgba(rgb);
+        return;
+    }
+
+    // Variant 0: generic fallback (VRAM readout, Weave mode, etc.).
     vec3 rgb;
     if (pc.interlaced != 0u) {
         // Interlaced FRAME mode: active field has height `src_height_px` (= out_height / 2).
@@ -157,56 +333,48 @@ void main() {
         uint field_parity = pc.odd_field & 1u;
 
         if (scale > 1u && pc.use_rt != 0u) {
-            // Upscaled hardware RT deinterlacing: each field RT already holds `src_height_px`
-            // (`224 * scale`) continuous upscaled rows, with odd fields shifted by `+scale`
-            // output rows (`+0.5 * scale` field rows) to match PS2 half-scanline field parity.
-            // Recording raw field rows into `cur_field` at `(uy >> 1)` avoids `scale`-row
-            // sawtooth striping while preserving exact temporal motion-adaptive stabilization.
+            ivec2 sz = textureSize(rt_img, 0);
+            uvec2 rt_max = uvec2(uint(max(sz.x - 1, 0)), uint(max(sz.y - 1, 0)));
             uint max_y = max(pc.src_height_px, 1u) - 1u;
             if (pc.deinterlace != 1u && (uy & 1u) == 0u) {
                 uint r = uy >> 1u;
                 if (r < pc.src_height_px) {
-                    cur_field[r * pc.out_width + ux] = pack_rgba(sample_src(sx, pc.src_y_px + r));
+                    cur_field[r * pc.out_width + ux] = pack_rgba(fetch_rt_clamped(sx, pc.src_y_px + r, rt_max));
                 }
             }
 
             float y_curr = (float(uy) + 0.5 - float(field_parity * scale)) * 0.5 - 0.5;
             bool interior = (y_curr >= 1.0 && y_curr <= float(max_y) - 1.0);
             if (pc.deinterlace == 1u) {
-                // Blend: vertical 0.25 / 0.5 / 0.25 anti-flicker filter across upscaled field rows.
                 vec3 above;
                 vec3 curr;
                 vec3 below;
                 if (interior) {
                     uint y0 = uint(floor(y_curr));
                     float frac = y_curr - float(y0);
-                    vec3 cm1 = sample_src(sx, pc.src_y_px + (y0 - 1u));
-                    vec3 c0 = sample_src(sx, pc.src_y_px + y0);
-                    vec3 c1 = sample_src(sx, pc.src_y_px + (y0 + 1u));
-                    vec3 c2 = sample_src(sx, pc.src_y_px + min(y0 + 2u, max_y));
+                    vec3 cm1 = fetch_rt_clamped(sx, pc.src_y_px + (y0 - 1u), rt_max);
+                    vec3 c0 = fetch_rt_clamped(sx, pc.src_y_px + y0, rt_max);
+                    vec3 c1 = fetch_rt_clamped(sx, pc.src_y_px + (y0 + 1u), rt_max);
+                    vec3 c2 = fetch_rt_clamped(sx, pc.src_y_px + min(y0 + 2u, max_y), rt_max);
                     above = mix(cm1, c0, frac);
                     curr = mix(c0, c1, frac);
                     below = mix(c1, c2, frac);
                 } else {
-                    curr = sample_rt_linear_y(sx, y_curr, max_y);
-                    above = sample_rt_linear_y(sx, y_curr - 1.0, max_y);
-                    below = sample_rt_linear_y(sx, y_curr + 1.0, max_y);
+                    curr = sample_rt_linear_y(sx, y_curr, max_y, rt_max);
+                    above = sample_rt_linear_y(sx, y_curr - 1.0, max_y, rt_max);
+                    below = sample_rt_linear_y(sx, y_curr + 1.0, max_y, rt_max);
                 }
                 rgb = 0.25 * above + 0.5 * curr + 0.25 * below;
             } else if ((pc.has_prev & 1u) == 0u) {
-                rgb = sample_rt_linear_y(sx, y_curr, max_y);
+                rgb = sample_rt_linear_y(sx, y_curr, max_y, rt_max);
             } else if (pc.deinterlace == 2u) {
-                vec3 curr = sample_rt_linear_y(sx, y_curr, max_y);
+                vec3 curr = sample_rt_linear_y(sx, y_curr, max_y, rt_max);
                 float y_opp = (float(uy) + 0.5 - float((1u - field_parity) * scale)) * 0.5 - 0.5;
                 vec3 opp = sample_hist_linear_y(ux, y_opp, max_y, false);
                 rgb = ((uy & 1u) == field_parity) ? curr : opp;
             } else if ((pc.has_prev & 2u) == 0u) {
-                rgb = sample_rt_linear_y(sx, y_curr, max_y);
+                rgb = sample_rt_linear_y(sx, y_curr, max_y, rt_max);
             } else {
-                // Motion-adaptive temporal stabilization on aligned even/odd upscaled fields:
-                // static regions blend the aligned opposite field to remove residual field shimmer,
-                // while moving regions (including 1-field transients detected via vertical
-                // clamping of `prev_opp_c`) switch smoothly to `curr` with zero ghosting or sawtooth.
                 float y_opp = (float(uy) + 0.5 - float((1u - field_parity) * scale)) * 0.5 - 0.5;
                 vec3 prev_opp_c = sample_hist_linear_y(ux, y_opp, max_y, false);
                 vec3 prev_same_c = sample_hist_linear_y(ux, y_curr, max_y, true);
@@ -216,17 +384,17 @@ void main() {
                 if (interior) {
                     uint y0 = uint(floor(y_curr));
                     float frac = y_curr - float(y0);
-                    vec3 cm1 = sample_src(sx, pc.src_y_px + (y0 - 1u));
-                    vec3 c0 = sample_src(sx, pc.src_y_px + y0);
-                    vec3 c1 = sample_src(sx, pc.src_y_px + (y0 + 1u));
-                    vec3 c2 = sample_src(sx, pc.src_y_px + min(y0 + 2u, max_y));
+                    vec3 cm1 = fetch_rt_clamped(sx, pc.src_y_px + (y0 - 1u), rt_max);
+                    vec3 c0 = fetch_rt_clamped(sx, pc.src_y_px + y0, rt_max);
+                    vec3 c1 = fetch_rt_clamped(sx, pc.src_y_px + (y0 + 1u), rt_max);
+                    vec3 c2 = fetch_rt_clamped(sx, pc.src_y_px + min(y0 + 2u, max_y), rt_max);
                     curr_up = mix(cm1, c0, frac);
                     curr = mix(c0, c1, frac);
                     curr_dn = mix(c1, c2, frac);
                 } else {
-                    curr = sample_rt_linear_y(sx, y_curr, max_y);
-                    curr_up = sample_rt_linear_y(sx, y_curr - 1.0, max_y);
-                    curr_dn = sample_rt_linear_y(sx, y_curr + 1.0, max_y);
+                    curr = sample_rt_linear_y(sx, y_curr, max_y, rt_max);
+                    curr_up = sample_rt_linear_y(sx, y_curr - 1.0, max_y, rt_max);
+                    curr_dn = sample_rt_linear_y(sx, y_curr + 1.0, max_y, rt_max);
                 }
                 vec3 lo = min(curr, min(curr_up, curr_dn));
                 vec3 hi = max(curr, max(curr_up, curr_dn));
@@ -253,7 +421,6 @@ void main() {
                     cur_field[field_idx] = pack_rgba(curr);
                 }
                 if (pc.deinterlace == 1u) {
-                    // Blend: 0.25 / 0.5 / 0.25 anti-flicker vertical filter.
                     uint k_prev = (k > 0u) ? (k - 1u) : 0u;
                     uint k_next = min(k + 1u, src_h_1x - 1u);
                     vec3 above = sample_field_line(sx, k_prev, sub_y, scale);
@@ -276,9 +443,6 @@ void main() {
                 } else if ((pc.has_prev & 2u) == 0u) {
                     rgb = bob;
                 } else {
-                    // Same-parity temporal motion-adaptive Bob/Weave: compare the current raw field
-                    // against the previous raw field of the same parity (`prev_same`) so static
-                    // high-contrast horizontal edges weave cleanly with zero feedback oscillation.
                     vec3 prev_mid = unpack_rgb(prev_opp[field_idx]);
                     vec3 prev_above = unpack_rgb(prev_same[(k_above * scale + sub_y) * pc.out_width + ux]);
                     vec3 prev_below = unpack_rgb(prev_same[(k_below * scale + sub_y) * pc.out_width + ux]);

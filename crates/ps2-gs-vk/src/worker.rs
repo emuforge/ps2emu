@@ -21,8 +21,8 @@ use ps2_gs::words::WordList;
 #[cfg(unix)]
 use crate::share::{DmabufFrame, DmabufRing, SharedFrame, SharedPresent, SharedRing};
 use crate::vulkan::{
-    Buffer, BufferMem, ComputePipeline, DeviceKind, DynamicStateLevel, GraphicsPipelines, Image2D,
-    RenderPassBarrierBatch, RenderPassState, VkContext,
+    Buffer, BufferMem, ComputePipeline, ComputePipelineVariants, DeviceKind, DynamicStateLevel,
+    GraphicsPipelines, Image2D, RenderPassBarrierBatch, RenderPassState, VkContext,
 };
 use crate::{
     CLUT_SLOT_WORDS, DrawRun, FastMap, FrameCmd, INITIAL_CLUT_SLOTS, INITIAL_IDX_CAP,
@@ -442,6 +442,7 @@ struct DirectDisplayOut {
     buffer: vk::Buffer,
     size: u64,
     stride_px: u32,
+    host_readback: bool,
     #[cfg(unix)]
     needs_acquire: bool,
     #[cfg(unix)]
@@ -463,7 +464,7 @@ struct GpuWorker {
     gfx: GraphicsPipelines,
     cp_vram_blit: ComputePipeline,
     cp_tex_decode: ComputePipeline,
-    cp_deinterlace: ComputePipeline,
+    cp_deinterlace: ComputePipelineVariants<5>,
     cp_fxaa: ComputePipeline,
 
     vram_buf: Buffer,
@@ -598,7 +599,7 @@ impl GpuWorker {
             ],
             32,
         )?;
-        let cp_deinterlace = ctx.create_compute_pipeline(
+        let cp_deinterlace = ctx.create_compute_pipeline_variants(
             crate::shaders::DEINTERLACE_COMP,
             &[
                 vk::DescriptorType::STORAGE_BUFFER,
@@ -609,6 +610,7 @@ impl GpuWorker {
                 vk::DescriptorType::STORAGE_BUFFER,
             ],
             60,
+            [0, 1, 2, 3, 4],
         )?;
         let cp_fxaa = ctx.create_compute_pipeline(
             crate::shaders::FXAA_COMP,
@@ -689,7 +691,7 @@ impl GpuWorker {
             let uploads = [upload(VTX)?, upload(IDX)?, upload(META)?, upload(CLUT)?, upload(VRAM)?];
             let out_readback = ctx.create_buffer(
                 out_bytes,
-                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
                 BufferMem::HostReadback,
             )?;
             let ds_gfx = ctx.alloc_descriptor_set(gfx.set_layout)?;
@@ -1077,12 +1079,12 @@ impl GpuWorker {
         ];
         let new_rb0 = self.ctx.create_buffer(
             bytes,
-            vk::BufferUsageFlags::TRANSFER_DST,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             BufferMem::HostReadback,
         )?;
         let new_rb1 = self.ctx.create_buffer(
             bytes,
-            vk::BufferUsageFlags::TRANSFER_DST,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             BufferMem::HostReadback,
         )?;
         let old_a = std::mem::replace(&mut self.out_buf_a, new_a);
@@ -1937,37 +1939,38 @@ impl GpuWorker {
 
         let ds_deint = self.slots[s].ds_deint;
         let ds_fxaa = self.slots[s].ds_fxaa;
-        if use_rt {
-            let rt = &self.color_rts[&rt_key];
-            self.ctx.write_desc_sampler(ds_deint, 1, &rt.image, self.tex_cache.samplers[3]);
-        } else {
-            self.ctx.write_desc_sampler(
-                ds_deint,
-                1,
-                &self.tex_cache.dummy_tex,
-                self.tex_cache.samplers[3],
-            );
-        }
 
         let deint_direct_out = if !self.config.fxaa { direct_out } else { None };
         let fxaa_direct_out = if self.config.fxaa { direct_out } else { None };
-        let deint_out_stride = if let Some(d) = deint_direct_out {
-            self.ctx.write_desc_ssbo_raw(ds_deint, 2, d.buffer, d.size);
-            d.stride_px
+        let (deint_out_buf, deint_out_size, deint_out_stride) = if let Some(d) = deint_direct_out {
+            (d.buffer, d.size, d.stride_px)
         } else {
-            self.ctx.write_desc_ssbo(ds_deint, 2, &self.out_buf_a);
-            out_w
+            (self.out_buf_a.handle, self.out_buf_a.size, out_w)
         };
 
         let cur_hist = self.field_hist_idx;
         let needs_history = interlaced_frame && self.config.deinterlace != GsDeinterlaceMode::Blend;
-        if needs_history {
+        let hist_bufs = if needs_history {
             let prev_opp_hist = (cur_hist + 2) % 3;
             let prev_same_hist = (cur_hist + 1) % 3;
-            self.ctx.write_desc_ssbo(ds_deint, 3, &self.field_hist[prev_opp_hist]);
-            self.ctx.write_desc_ssbo(ds_deint, 4, &self.field_hist[prev_same_hist]);
-            self.ctx.write_desc_ssbo(ds_deint, 5, &self.field_hist[cur_hist]);
-        }
+            Some((
+                &self.field_hist[prev_opp_hist],
+                &self.field_hist[prev_same_hist],
+                &self.field_hist[cur_hist],
+            ))
+        } else {
+            None
+        };
+        let src_img =
+            if use_rt { &self.color_rts[&rt_key].image } else { &self.tex_cache.dummy_tex };
+        self.ctx.write_deinterlace_descriptors(
+            ds_deint,
+            src_img,
+            self.tex_cache.samplers[3],
+            deint_out_buf,
+            deint_out_size,
+            hist_bufs,
+        );
 
         let src_h_1x = if interlaced_frame {
             (out_h / (2 * scale)).max(1)
@@ -1986,6 +1989,19 @@ impl GpuWorker {
             u32::from(self.prev_deint_fields >= 1) | (u32::from(self.prev_deint_fields >= 2) << 1)
         } else {
             0u32
+        };
+        let deint_variant = if !use_rt {
+            0
+        } else if !interlaced_frame {
+            1
+        } else if self.config.deinterlace == GsDeinterlaceMode::Blend
+            || (self.config.deinterlace == GsDeinterlaceMode::Bob && has_prev_mask < 3)
+        {
+            2
+        } else if self.config.deinterlace == GsDeinterlaceMode::Bob && has_prev_mask == 3 {
+            if scale == 1 { 3 } else { 4 }
+        } else {
+            0
         };
         let push_deint = pack_u32s::<60>(&[
             out_w,
@@ -2023,8 +2039,9 @@ impl GpuWorker {
         {
             self.ctx.cmd_acquire_from_external_compute(d.buffer, d.size);
         }
-        self.ctx.cmd_dispatch_compute(
+        self.ctx.cmd_dispatch_compute_variant(
             &self.cp_deinterlace,
+            deint_variant,
             ds_deint,
             &push_deint,
             out_w.div_ceil(16),
@@ -2035,11 +2052,21 @@ impl GpuWorker {
             && d.release_external
         {
             self.ctx.cmd_release_to_external_compute(d.buffer, d.size);
+        } else if let Some(d) = deint_direct_out
+            && d.host_readback
+        {
+            self.ctx.cmd_compute_to_host_barrier(d.buffer, d.size);
         } else {
-            self.ctx.cmd_compute_barrier();
+            self.ctx.cmd_compute_buffer_read_barrier(deint_out_buf, deint_out_size);
         }
         #[cfg(not(unix))]
-        self.ctx.cmd_compute_barrier();
+        if let Some(d) = deint_direct_out
+            && d.host_readback
+        {
+            self.ctx.cmd_compute_to_host_barrier(d.buffer, d.size);
+        } else {
+            self.ctx.cmd_compute_buffer_read_barrier(deint_out_buf, deint_out_size);
+        }
 
         if needs_history {
             self.prev_deint_fields =
@@ -2053,12 +2080,12 @@ impl GpuWorker {
         }
 
         if self.config.fxaa {
-            let fxaa_out_stride = if let Some(d) = fxaa_direct_out {
+            let (fxaa_out_buf, fxaa_out_size, fxaa_out_stride) = if let Some(d) = fxaa_direct_out {
                 self.ctx.write_desc_ssbo_raw(ds_fxaa, 1, d.buffer, d.size);
-                d.stride_px
+                (d.buffer, d.size, d.stride_px)
             } else {
                 self.ctx.write_desc_ssbo(ds_fxaa, 1, &self.out_buf_b);
-                out_w
+                (self.out_buf_b.handle, self.out_buf_b.size, out_w)
             };
             #[cfg(unix)]
             if let Some(d) = fxaa_direct_out
@@ -2082,15 +2109,16 @@ impl GpuWorker {
                 self.ctx.cmd_release_to_external_compute(d.buffer, d.size);
                 return Ok(d.buffer);
             }
-            self.ctx.cmd_compute_barrier();
-            if let Some(d) = fxaa_direct_out {
+            if let Some(d) = fxaa_direct_out
+                && d.host_readback
+            {
+                self.ctx.cmd_compute_to_host_barrier(d.buffer, d.size);
                 return Ok(d.buffer);
             }
-            Ok(self.out_buf_b.handle)
-        } else if let Some(d) = deint_direct_out {
-            Ok(d.buffer)
+            self.ctx.cmd_compute_buffer_read_barrier(fxaa_out_buf, fxaa_out_size);
+            Ok(fxaa_out_buf)
         } else {
-            Ok(self.out_buf_a.handle)
+            Ok(deint_out_buf)
         }
     }
 
@@ -2141,6 +2169,7 @@ impl GpuWorker {
                 buffer: ring_handle,
                 size: ring_size,
                 stride_px: out_w,
+                host_readback: false,
                 needs_acquire,
                 release_external: true,
             }),
@@ -2204,6 +2233,7 @@ impl GpuWorker {
                 buffer: ring_handle,
                 size: ring_size,
                 stride_px: stride / 4,
+                host_readback: false,
                 needs_acquire: false,
                 release_external: false,
             }),
@@ -2292,6 +2322,23 @@ impl GpuWorker {
         let s = self.cur_slot;
         self.wait_slot_if_in_flight(s).ok()?;
 
+        // On unified-memory / integrated GPUs, write compute display output straight
+        // into `out_readback` (1 pass, eliminating the `out_buf_a -> out_readback` DRAM copy).
+        let direct_readback = self.ctx.device_kind == DeviceKind::Integrated;
+        let direct_out = if direct_readback {
+            Some(DirectDisplayOut {
+                buffer: self.slots[s].out_readback.handle,
+                size: self.slots[s].out_readback.size,
+                stride_px: out_w,
+                host_readback: true,
+                #[cfg(unix)]
+                needs_acquire: false,
+                #[cfg(unix)]
+                release_external: false,
+            })
+        } else {
+            None
+        };
         let final_buf = self
             .record_display_passes(
                 s,
@@ -2301,11 +2348,17 @@ impl GpuWorker {
                 odd_field,
                 out_w,
                 out_h,
-                None,
+                direct_out,
             )
             .ok()?;
 
-        self.ctx.cmd_copy_buffer_raw(final_buf, self.slots[s].out_readback.handle, byte_len as u64);
+        if !direct_readback {
+            self.ctx.cmd_copy_buffer_raw(
+                final_buf,
+                self.slots[s].out_readback.handle,
+                byte_len as u64,
+            );
+        }
         self.ctx.submit_and_wait().ok()?;
         self.tex_cache.reclaim_slot(&self.ctx, s);
         let src = self.slots[s].out_readback.as_slice()?;
@@ -2347,7 +2400,7 @@ impl Drop for GpuWorker {
         }
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_vram_blit);
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_tex_decode);
-        self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_deinterlace);
+        self.ctx.destroy_compute_pipeline_variants_in_place(&mut self.cp_deinterlace);
         self.ctx.destroy_compute_pipeline_in_place(&mut self.cp_fxaa);
         self.ctx.destroy_graphics_pipelines_in_place(&mut self.gfx);
     }
