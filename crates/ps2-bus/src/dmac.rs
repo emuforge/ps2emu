@@ -730,7 +730,13 @@ fn next_event_for_channel(
                 // One quadword from SPR_FROM advances MADR and un-stalls the MFIFO drain.
                 1
             } else if !state.tte_pending && state.qwc > 0 {
-                u64::from(state.qwc)
+                if state.mode() == 1 && !state.tag_end && (state.chcr & CHCR_TIE) == 0 {
+                    // Include the 1-cycle chain tag fetch in the same DMAC wake-up so
+                    // chain transfers do not exit EE JIT for 2 cycles on every tag boundary.
+                    u64::from(state.qwc) + 1
+                } else {
+                    u64::from(state.qwc)
+                }
             } else {
                 1
             }
@@ -1382,10 +1388,41 @@ fn step_data_slow<P: DmaPeers + ?Sized>(
 
             let moved = peers.transfer_qwords(ch, dir, buf_slice, now).unwrap_or(0).min(batch);
             if moved > 0 && dir == Direction::FromPeer {
-                let mut addr = channels[idx].madr;
-                for &q in &buf_slice[..moved] {
-                    write_dma_qword(ram, scratchpad, dirty_pages, addr, q);
-                    addr = advance_addr(dmac, addr, 16, mfifo_wrap);
+                let addr = channels[idx].madr;
+                let byte_len = moved * 16;
+                if !mfifo_wrap
+                    && (addr & ADDR_SPR_BIT) == 0
+                    && (addr as usize).checked_add(byte_len).is_some_and(|end| end <= ram.len())
+                {
+                    let base = (addr as usize) & !0xF;
+                    let dst = &mut ram[base..base + byte_len];
+                    let (chunks, _) = dst.as_chunks_mut::<16>();
+                    for (slot, &q) in chunks.iter_mut().zip(&buf_slice[..moved]) {
+                        *slot = q.to_le_bytes();
+                    }
+                    for page in (base & !0xFFF..base + byte_len).step_by(0x1000) {
+                        dirty_pages.mark_offset(page);
+                    }
+                } else if !mfifo_wrap && (addr & ADDR_SPR_BIT) != 0 && scratchpad.len() >= SPR_LEN {
+                    let off = (addr & SADR_MASK) as usize;
+                    let first_qws = ((SPR_LEN - off) >> 4).min(moved);
+                    let (c0, _) = scratchpad[off..off + first_qws * 16].as_chunks_mut::<16>();
+                    for (slot, &q) in c0.iter_mut().zip(&buf_slice[..first_qws]) {
+                        *slot = q.to_le_bytes();
+                    }
+                    let rem_qws = moved - first_qws;
+                    if rem_qws > 0 {
+                        let (c1, _) = scratchpad[..rem_qws * 16].as_chunks_mut::<16>();
+                        for (slot, &q) in c1.iter_mut().zip(&buf_slice[first_qws..moved]) {
+                            *slot = q.to_le_bytes();
+                        }
+                    }
+                } else {
+                    let mut cur = addr;
+                    for &q in &buf_slice[..moved] {
+                        write_dma_qword(ram, scratchpad, dirty_pages, cur, q);
+                        cur = advance_addr(dmac, cur, 16, mfifo_wrap);
+                    }
                 }
             }
             moved

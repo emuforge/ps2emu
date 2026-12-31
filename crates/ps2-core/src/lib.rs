@@ -1111,6 +1111,7 @@ impl DmaPeers for MachineDmaPeers<'_> {
                 }
                 if total > 0 { Some(total) } else { None }
             }
+            EeChannel::IpuTo => Some(self.ipu.push_in_bytes_fast(bytes, now)),
             _ => None,
         }
     }

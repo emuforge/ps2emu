@@ -479,6 +479,64 @@ impl Ipu {
         IpuFifoDevice { ipu: self }
     }
 
+    /// Pushes little-endian 16-byte quadwords from `bytes` directly into the IPU
+    /// input path (matching [`IpuToDma::transfer_qwords`] without staging copies).
+    #[inline]
+    pub fn push_in_bytes_fast(&mut self, bytes: &[u8], now: Cycle) -> usize {
+        self.catch_up(now);
+        let (chunks, _) = bytes.as_chunks::<16>();
+        let mut moved = 0usize;
+        while moved < chunks.len() {
+            let batch_start = moved;
+            if self.in_fifo.is_empty() && usize::from(self.fp) < INTERNAL_QWORDS {
+                while moved < chunks.len() && usize::from(self.fp) < INTERNAL_QWORDS {
+                    let (halves, _) = chunks[moved].as_chunks::<8>();
+                    let idx = usize::from(self.fp);
+                    self.internal_lo[idx] = u64::from_le_bytes(halves[0]);
+                    self.internal_hi[idx] = u64::from_le_bytes(halves[1]);
+                    self.fp += 1;
+                    moved += 1;
+                }
+            }
+            let free = FIFO_QWORDS.saturating_sub(self.in_fifo.len());
+            let take = (chunks.len() - moved).min(free);
+            if take > 0 {
+                let mut tail = (usize::from(self.in_fifo.head) + usize::from(self.in_fifo.len))
+                    & (FIFO_QWORDS - 1);
+                for chunk in &chunks[moved..moved + take] {
+                    let (halves, _) = chunk.as_chunks::<8>();
+                    self.in_fifo.lo[tail] = u64::from_le_bytes(halves[0]);
+                    self.in_fifo.hi[tail] = u64::from_le_bytes(halves[1]);
+                    tail = (tail + 1) & (FIFO_QWORDS - 1);
+                }
+                self.in_fifo.len += take as u8;
+                moved += take;
+            }
+            if moved == batch_start {
+                break;
+            }
+            if usize::from(self.fp) < INTERNAL_QWORDS && !self.in_fifo.is_empty() {
+                self.refill_internal();
+            }
+            self.waiting_for_input = false;
+            self.schedule_if_runnable();
+            if moved >= chunks.len() {
+                break;
+            }
+            // Catch up through the bus cycles already spent transferring `moved` qwords
+            // so the IPU can consume input FIFO space without a 2-cycle DREQ stall.
+            let drain_to = now.saturating_add((moved.saturating_sub(1) as u64) * 2);
+            if self.event_at > drain_to {
+                break;
+            }
+            self.catch_up(drain_to);
+            if self.in_fifo.is_full() {
+                break;
+            }
+        }
+        moved
+    }
+
     /// Returns a [`DmaPeer`] handle for `IPU_FROM` (EE DMA channel 3).
     pub fn dma_from(&mut self) -> IpuFromDma<'_> {
         IpuFromDma { ipu: self }
@@ -889,6 +947,7 @@ impl Ipu {
     }
 
     /// Checks whether the currently active command can make forward progress right now.
+    #[inline]
     fn can_step(&self) -> bool {
         match self.active_cmd {
             ActiveCmd::Idle => false,
@@ -922,6 +981,7 @@ impl Ipu {
         }
     }
 
+    #[inline(always)]
     fn schedule_if_runnable(&mut self) {
         if self.can_step() {
             if self.event_at == NEVER {
@@ -1544,12 +1604,58 @@ impl Ipu {
         }
 
         // Gather input bytes for the next macroblock (16 bytes per quadword).
-        while usize::from(self.progress_bytes) < in_size && self.available_bits() >= 128 {
-            let dst = usize::from(self.progress_bytes);
-            let mut q = [0u8; 16];
-            self.pop_bitstream_qword_bytes(&mut q);
-            self.mb_in[dst..dst + 16].copy_from_slice(&q);
-            self.progress_bytes += 16;
+        if self.bp == 0 {
+            let need_qw = (in_size.saturating_sub(usize::from(self.progress_bytes))) >> 4;
+            let avail_qw = usize::from(self.fp) + self.in_fifo.len();
+            let take_qw = need_qw.min(avail_qw);
+            if take_qw > 0 {
+                let mut dst = usize::from(self.progress_bytes);
+                let mut rem = take_qw;
+                let from_internal = rem.min(usize::from(self.fp));
+                for i in 0..from_internal {
+                    self.mb_in[dst..dst + 8].copy_from_slice(&self.internal_lo[i].to_le_bytes());
+                    self.mb_in[dst + 8..dst + 16]
+                        .copy_from_slice(&self.internal_hi[i].to_le_bytes());
+                    dst += 16;
+                }
+                if from_internal == 1 && self.fp == 2 {
+                    self.internal_lo[0] = self.internal_lo[1];
+                    self.internal_hi[0] = self.internal_hi[1];
+                    self.internal_lo[1] = 0;
+                    self.internal_hi[1] = 0;
+                    self.fp = 1;
+                } else if from_internal > 0 {
+                    self.internal_lo = [0; INTERNAL_QWORDS];
+                    self.internal_hi = [0; INTERNAL_QWORDS];
+                    self.fp -= from_internal as u8;
+                }
+                rem -= from_internal;
+                if rem > 0 {
+                    let mut head = usize::from(self.in_fifo.head);
+                    for _ in 0..rem {
+                        self.mb_in[dst..dst + 8]
+                            .copy_from_slice(&self.in_fifo.lo[head].to_le_bytes());
+                        self.mb_in[dst + 8..dst + 16]
+                            .copy_from_slice(&self.in_fifo.hi[head].to_le_bytes());
+                        head = (head + 1) & (FIFO_QWORDS - 1);
+                        dst += 16;
+                    }
+                    self.in_fifo.head = head as u8;
+                    self.in_fifo.len -= rem as u8;
+                }
+                if usize::from(self.fp) < INTERNAL_QWORDS && !self.in_fifo.is_empty() {
+                    self.refill_internal();
+                }
+                self.progress_bytes = dst as u16;
+            }
+        } else {
+            while usize::from(self.progress_bytes) < in_size && self.available_bits() >= 128 {
+                let dst = usize::from(self.progress_bytes);
+                let mut q = [0u8; 16];
+                self.pop_bitstream_qword_bytes(&mut q);
+                self.mb_in[dst..dst + 16].copy_from_slice(&q);
+                self.progress_bytes += 16;
+            }
         }
         if usize::from(self.progress_bytes) < in_size {
             return;
@@ -1598,79 +1704,11 @@ impl Ipu {
         if !ofm_rgb16 && !sgn {
             let out_pixels = mb_out[..1024].as_chunks_mut::<4>().0;
             if th0 == 0 && th1 == 0 {
-                for cy in 0..8usize {
-                    let mut r_chr = [0i32; 16];
-                    let mut g_chr = [0i32; 16];
-                    let mut b_chr = [0i32; 16];
-                    let cb_row = &cb_plane[cy * 8..cy * 8 + 8];
-                    let cr_row = &cr_plane[cy * 8..cy * 8 + 8];
-                    for cx in 0..8usize {
-                        let cb = i32::from(cb_row[cx]) - 128;
-                        let cr = i32::from(cr_row[cx]) - 128;
-                        let rc = 409 * cr + 128;
-                        let gc = -100 * cb - 208 * cr + 128;
-                        let bc = 516 * cb + 128;
-                        r_chr[cx * 2] = rc;
-                        r_chr[cx * 2 + 1] = rc;
-                        g_chr[cx * 2] = gc;
-                        g_chr[cx * 2 + 1] = gc;
-                        b_chr[cx * 2] = bc;
-                        b_chr[cx * 2 + 1] = bc;
-                    }
-                    for row in 0..2usize {
-                        let ry = cy * 2 + row;
-                        let y_row = &y_plane[ry * 16..ry * 16 + 16];
-                        let dst_row = &mut out_pixels[ry * 16..ry * 16 + 16];
-                        for px in 0..16usize {
-                            let c = (i32::from(y_row[px]) - 16).max(0) * 298;
-                            let r = ((c + r_chr[px]) >> 8).clamp(0, 255) as u8;
-                            let g = ((c + g_chr[px]) >> 8).clamp(0, 255) as u8;
-                            let b = ((c + b_chr[px]) >> 8).clamp(0, 255) as u8;
-                            dst_row[px] = [r, g, b, 0x80];
-                        }
-                    }
-                }
+                convert_csc_rgba32_fast(y_plane, cb_plane, cr_plane, out_pixels);
             } else {
-                for cy in 0..8usize {
-                    let mut r_chr = [0i32; 16];
-                    let mut g_chr = [0i32; 16];
-                    let mut b_chr = [0i32; 16];
-                    let cb_row = &cb_plane[cy * 8..cy * 8 + 8];
-                    let cr_row = &cr_plane[cy * 8..cy * 8 + 8];
-                    for cx in 0..8usize {
-                        let cb = i32::from(cb_row[cx]) - 128;
-                        let cr = i32::from(cr_row[cx]) - 128;
-                        let rc = 409 * cr + 128;
-                        let gc = -100 * cb - 208 * cr + 128;
-                        let bc = 516 * cb + 128;
-                        r_chr[cx * 2] = rc;
-                        r_chr[cx * 2 + 1] = rc;
-                        g_chr[cx * 2] = gc;
-                        g_chr[cx * 2 + 1] = gc;
-                        b_chr[cx * 2] = bc;
-                        b_chr[cx * 2 + 1] = bc;
-                    }
-                    for row in 0..2usize {
-                        let ry = cy * 2 + row;
-                        let y_row = &y_plane[ry * 16..ry * 16 + 16];
-                        let dst_row = &mut out_pixels[ry * 16..ry * 16 + 16];
-                        for px in 0..16usize {
-                            let c = (i32::from(y_row[px]) - 16).max(0) * 298;
-                            let r = ((c + r_chr[px]) >> 8).clamp(0, 255) as u8;
-                            let g = ((c + g_chr[px]) >> 8).clamp(0, 255) as u8;
-                            let b = ((c + b_chr[px]) >> 8).clamp(0, 255) as u8;
-                            let lum = u16::from(r.max(g).max(b));
-                            let alpha = if lum < th0 {
-                                0x00u8
-                            } else if lum < th1 {
-                                0x40u8
-                            } else {
-                                0x80u8
-                            };
-                            dst_row[px] = [r, g, b, alpha];
-                        }
-                    }
-                }
+                convert_csc_rgba32_threshold_fast(
+                    y_plane, cb_plane, cr_plane, out_pixels, th0, th1,
+                );
             }
             return;
         }
@@ -1723,6 +1761,178 @@ impl Ipu {
             }
         }
     }
+}
+
+/// Auto-vectorized 16-pixel YCbCr -> RGBA32 row kernel (`alpha = 0x80`).
+/// Kept out-of-line so LLVM vectorizes the 16-lane `i32` -> `u8` math with
+/// AVX2/NEON instead of scalar-unrolling chroma pairs.
+#[inline(never)]
+fn csc_row_rgba32(
+    y_row: &[u8; 16],
+    r_chr: &[i32; 16],
+    g_chr: &[i32; 16],
+    b_chr: &[i32; 16],
+    dst_row: &mut [[u8; 4]; 16],
+) {
+    let mut y_c = [0i32; 16];
+    let mut r_row = [0u8; 16];
+    let mut g_row = [0u8; 16];
+    let mut b_row = [0u8; 16];
+    for i in 0..16usize {
+        y_c[i] = i32::from(y_row[i].saturating_sub(16)) * 298;
+    }
+    for i in 0..16usize {
+        r_row[i] = ((y_c[i] + r_chr[i]) >> 8).clamp(0, 255) as u8;
+    }
+    for i in 0..16usize {
+        g_row[i] = ((y_c[i] + g_chr[i]) >> 8).clamp(0, 255) as u8;
+    }
+    for i in 0..16usize {
+        b_row[i] = ((y_c[i] + b_chr[i]) >> 8).clamp(0, 255) as u8;
+    }
+    for i in 0..16usize {
+        dst_row[i] = [r_row[i], g_row[i], b_row[i], 0x80];
+    }
+}
+
+/// Auto-vectorized planar 16x16 YCbCr 4:2:0 to RGBA32 converter
+/// (alpha = `0x80`), bit-for-bit identical to the BT.601 scalar reference.
+#[inline]
+fn convert_csc_rgba32_fast(
+    y_plane: &[u8],
+    cb_plane: &[u8],
+    cr_plane: &[u8],
+    out_pixels: &mut [[u8; 4]],
+) {
+    let (y_rows, _) = y_plane.as_chunks::<16>();
+    let (cb_rows, _) = cb_plane.as_chunks::<8>();
+    let (cr_rows, _) = cr_plane.as_chunks::<8>();
+    let (dst_rows, _) = out_pixels.as_chunks_mut::<16>();
+    for cy in 0..8usize {
+        let cb_row = &cb_rows[cy];
+        let cr_row = &cr_rows[cy];
+        let mut r_chr = [0i32; 16];
+        let mut g_chr = [0i32; 16];
+        let mut b_chr = [0i32; 16];
+        for cx in 0..8usize {
+            let cb = i32::from(cb_row[cx]) - 128;
+            let cr = i32::from(cr_row[cx]) - 128;
+            let rc = 409 * cr + 128;
+            let gc = -100 * cb - 208 * cr + 128;
+            let bc = 516 * cb + 128;
+            r_chr[cx * 2] = rc;
+            r_chr[cx * 2 + 1] = rc;
+            g_chr[cx * 2] = gc;
+            g_chr[cx * 2 + 1] = gc;
+            b_chr[cx * 2] = bc;
+            b_chr[cx * 2 + 1] = bc;
+        }
+        csc_row_rgba32(&y_rows[cy * 2], &r_chr, &g_chr, &b_chr, &mut dst_rows[cy * 2]);
+        csc_row_rgba32(&y_rows[cy * 2 + 1], &r_chr, &g_chr, &b_chr, &mut dst_rows[cy * 2 + 1]);
+    }
+}
+
+/// Auto-vectorized 16-pixel YCbCr -> RGBA32 row kernel with `SETTH` thresholds.
+#[inline(never)]
+fn csc_row_rgba32_threshold(
+    y_row: &[u8; 16],
+    r_chr: &[i32; 16],
+    g_chr: &[i32; 16],
+    b_chr: &[i32; 16],
+    dst_row: &mut [[u8; 4]; 16],
+    t0: u16,
+    t1: u16,
+) {
+    let mut y_c = [0i32; 16];
+    let mut r_row = [0u8; 16];
+    let mut g_row = [0u8; 16];
+    let mut b_row = [0u8; 16];
+    let mut a_row = [0u8; 16];
+    for i in 0..16usize {
+        y_c[i] = i32::from(y_row[i].saturating_sub(16)) * 298;
+    }
+    for i in 0..16usize {
+        r_row[i] = ((y_c[i] + r_chr[i]) >> 8).clamp(0, 255) as u8;
+    }
+    for i in 0..16usize {
+        g_row[i] = ((y_c[i] + g_chr[i]) >> 8).clamp(0, 255) as u8;
+    }
+    for i in 0..16usize {
+        b_row[i] = ((y_c[i] + b_chr[i]) >> 8).clamp(0, 255) as u8;
+    }
+    for i in 0..16usize {
+        let lum = u16::from(r_row[i].max(g_row[i]).max(b_row[i]));
+        a_row[i] = if lum < t0 {
+            0x00
+        } else if lum < t1 {
+            0x40
+        } else {
+            0x80
+        };
+    }
+    for i in 0..16usize {
+        dst_row[i] = [r_row[i], g_row[i], b_row[i], a_row[i]];
+    }
+}
+
+/// Auto-vectorized planar 16x16 YCbCr 4:2:0 to RGBA32 converter with `SETTH`
+/// alpha thresholds (`th0`/`th1`), bit-for-bit identical to the scalar reference.
+#[inline]
+fn convert_csc_rgba32_threshold_fast(
+    y_plane: &[u8],
+    cb_plane: &[u8],
+    cr_plane: &[u8],
+    out_pixels: &mut [[u8; 4]],
+    th0: u16,
+    th1: u16,
+) {
+    let t0 = th0.min(256);
+    let t1 = th1.min(256);
+    let (y_rows, _) = y_plane.as_chunks::<16>();
+    let (cb_rows, _) = cb_plane.as_chunks::<8>();
+    let (cr_rows, _) = cr_plane.as_chunks::<8>();
+    let (dst_rows, _) = out_pixels.as_chunks_mut::<16>();
+    for cy in 0..8usize {
+        let cb_row = &cb_rows[cy];
+        let cr_row = &cr_rows[cy];
+        let mut r_chr = [0i32; 16];
+        let mut g_chr = [0i32; 16];
+        let mut b_chr = [0i32; 16];
+        for cx in 0..8usize {
+            let cb = i32::from(cb_row[cx]) - 128;
+            let cr = i32::from(cr_row[cx]) - 128;
+            let rc = 409 * cr + 128;
+            let gc = -100 * cb - 208 * cr + 128;
+            let bc = 516 * cb + 128;
+            r_chr[cx * 2] = rc;
+            r_chr[cx * 2 + 1] = rc;
+            g_chr[cx * 2] = gc;
+            g_chr[cx * 2 + 1] = gc;
+            b_chr[cx * 2] = bc;
+            b_chr[cx * 2 + 1] = bc;
+        }
+        csc_row_rgba32_threshold(
+            &y_rows[cy * 2],
+            &r_chr,
+            &g_chr,
+            &b_chr,
+            &mut dst_rows[cy * 2],
+            t0,
+            t1,
+        );
+        csc_row_rgba32_threshold(
+            &y_rows[cy * 2 + 1],
+            &r_chr,
+            &g_chr,
+            &b_chr,
+            &mut dst_rows[cy * 2 + 1],
+            t0,
+            t1,
+        );
+    }
+}
+
+impl Ipu {
 
     /// Converts one 16×16 RGB32 macroblock in `mb_in[0..1024]` into `RGB16` (`ofm == true`,
     /// 512 bytes) or `INDX4` (`ofm == false`, 128 bytes using `vq_clut`).
@@ -1798,15 +2008,25 @@ impl Timed for Ipu {
         self.event_at
     }
 
+    #[inline(always)]
     fn catch_up(&mut self, to: Cycle) {
         if to <= self.at {
             return;
         }
+        if self.event_at <= to {
+            self.catch_up_steps(to);
+        }
+        self.at = to;
+    }
+}
+
+impl Ipu {
+    #[inline(never)]
+    fn catch_up_steps(&mut self, to: Cycle) {
         while self.event_at <= to {
             self.at = self.event_at;
             self.step_command();
         }
-        self.at = to;
     }
 }
 
@@ -1970,15 +2190,34 @@ impl DmaPeer for IpuFromDma<'_> {
             return 0;
         }
         let mut moved = 0usize;
-        for slot in data.iter_mut() {
-            let Some(q) = self.ipu.out_fifo.pop() else {
+        while moved < data.len() {
+            let take = (data.len() - moved).min(self.ipu.out_fifo.len());
+            if take == 0 {
                 break;
-            };
-            *slot = q;
-            moved += 1;
-        }
-        if moved > 0 {
+            }
+            let mut head = usize::from(self.ipu.out_fifo.head);
+            for slot in &mut data[moved..moved + take] {
+                *slot = u128::from(self.ipu.out_fifo.lo[head])
+                    | (u128::from(self.ipu.out_fifo.hi[head]) << 64);
+                head = (head + 1) & (FIFO_QWORDS - 1);
+            }
+            self.ipu.out_fifo.head = head as u8;
+            self.ipu.out_fifo.len -= take as u8;
+            moved += take;
             self.ipu.schedule_if_runnable();
+            if moved >= data.len() {
+                break;
+            }
+            // Advance IPU through the bus cycles already consumed by `moved` qwords
+            // so buffered macroblock output refills `out_fifo` in the same burst.
+            let drain_to = now.saturating_add((moved.saturating_sub(1) as u64) * 2);
+            if self.ipu.event_at > drain_to {
+                break;
+            }
+            self.ipu.catch_up(drain_to);
+            if self.ipu.out_fifo.is_empty() {
+                break;
+            }
         }
         moved
     }
