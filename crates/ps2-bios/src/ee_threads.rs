@@ -53,6 +53,17 @@ pub const EE_HANDLER_CAUSE_COUNT: u32 = 16;
 pub const EE_HANDLER_NODE_COUNT: u32 = 64;
 /// Size of one handler node in bytes (`idx << 5`).
 pub const EE_HANDLER_NODE_SIZE: u32 = 32;
+/// Base address of the 32-entry built-in EE Timer 3 alarm table (`8003_6000h..8003_63FFh`).
+pub const EE_ALARM_TABLE_ADDR: u32 = 0x8003_6000;
+/// Maximum concurrent EE kernel alarms (`SetAlarm` `18h` / `ReleaseAlarm` `19h`).
+pub const EE_ALARM_COUNT: u32 = 32;
+/// Size of one EE kernel alarm slot in bytes (`id << 5`).
+pub const EE_ALARM_SIZE: u32 = 32;
+/// Fallback kernel-RAM context buffer for small-stack EE threads (`stack_size < 0x400`)
+/// whose 640-byte (`0x280`) `thread_context` frame would otherwise underflow below
+/// `init_stack` into adjacent user RAM (`256 x 0x280 = 160 KB`, `8009_0000h..800B_7FFFh`,
+/// clear of game-patch areas `8007_6000h..8007_FFFFh` and `8008_1FC0h..8008_2FFFh`).
+pub const EE_CTX_FALLBACK_ADDR: u32 = 0x8009_0000;
 
 /// Maps a KSEG0 kernel RAM address (`800x_xxxxh`) to its uncached KSEG1 alias
 /// (`A00x_xxxxh`) so kernel table and scalar accesses never evict user-RAM
@@ -69,6 +80,8 @@ const EE_INTC_HEADS_UC: u32 = kseg1(EE_INTC_HEADS_ADDR);
 const EE_INTC_NODES_UC: u32 = kseg1(EE_INTC_NODES_ADDR);
 const EE_DMAC_HEADS_UC: u32 = kseg1(EE_DMAC_HEADS_ADDR);
 const EE_DMAC_NODES_UC: u32 = kseg1(EE_DMAC_NODES_ADDR);
+const EE_ALARM_TABLE_UC: u32 = kseg1(EE_ALARM_TABLE_ADDR);
+const EE_CTX_FALLBACK_UC: u32 = kseg1(EE_CTX_FALLBACK_ADDR);
 const EE_KERNEL_DATA_UC: u32 = kseg1(EE_KERNEL_DATA_ADDR);
 
 // ---------------------------------------------------------------------------
@@ -391,10 +404,11 @@ pub fn emit_stage3_reset_tables_subroutine(a: &mut Assembler, lbl_reset_tables: 
     a.bne(reg::T0, reg::T1, zero_sema);
     a.nop();
 
-    // 4. Zero INTC/DMAC handler tables (`8003_4000h..8003_583Fh`), then set the
-    //    16 INTC heads and 16 DMAC heads to `-1`.
+    // 4. Zero INTC/DMAC handler tables (`8003_4000h..8003_583Fh`) and built-in
+    //    Timer 3 alarm table (`8003_6000h..8003_63FFh`), then set the 16 INTC
+    //    heads and 16 DMAC heads to `-1`.
     a.li32(reg::T0, EE_HANDLER_TABLE_UC);
-    a.li32(reg::T1, EE_DMAC_NODES_UC + EE_HANDLER_NODE_COUNT * EE_HANDLER_NODE_SIZE);
+    a.li32(reg::T1, EE_ALARM_TABLE_UC + EE_ALARM_COUNT * EE_ALARM_SIZE);
     let zero_hdl = a.here();
     a.sw(reg::ZERO, reg::T0, 0);
     a.addiu(reg::T0, reg::T0, 4);
@@ -1190,12 +1204,32 @@ pub fn emit_stage3_handlers(
 
     // Helper `sub_copy_frame_to_user_stack`: copies `CTX_SIZE` (640 B) from
     // `$s1` (`src_frame`) onto `$s4`'s user stack (`(user_sp & !0xF) - CTX_SIZE`),
-    // updating `old_tcb.current_stack` and `old_tcb.func`.
+    // falling back to `EE_CTX_FALLBACK_UC + old_tid * CTX_SIZE` if pushing
+    // `CTX_SIZE` would underflow below `old_tcb.init_stack` (e.g. early-SDK
+    // 512-byte `cdvd` callback threads), and updates `old_tcb.current_stack`
+    // and `old_tcb.func`.
     a.bind(sub_copy_frame_to_user_stack);
-    a.lw(reg::T0, reg::S1, CTX_SP); // user_sp (low 32 bits)
+    let copy_dst_ok = a.new_label();
+    a.lw(reg::T5, reg::S1, CTX_SP); // user_sp (low 32 bits)
     a.addiu(reg::T1, reg::ZERO, -16);
-    a.and(reg::T0, reg::T0, reg::T1);
-    a.addiu(reg::T0, reg::T0, -CTX_SIZE); // dst frame on user stack
+    a.and(reg::T0, reg::T5, reg::T1);
+    a.addiu(reg::T0, reg::T0, -CTX_SIZE); // candidate dst frame on user stack
+    a.lw(reg::T2, reg::S4, TCB_INIT_STACK);
+    a.beq(reg::T2, reg::ZERO, copy_dst_ok);
+    a.nop();
+    // Only redirect when `user_sp >= init_stack` and `dst < init_stack`.
+    a.sltu(reg::T3, reg::T5, reg::T2);
+    a.bne(reg::T3, reg::ZERO, copy_dst_ok);
+    a.nop();
+    a.sltu(reg::T3, reg::T0, reg::T2);
+    a.beq(reg::T3, reg::ZERO, copy_dst_ok);
+    a.nop();
+    a.sll(reg::T0, reg::S0, 9); // old_tid * 512
+    a.sll(reg::T3, reg::S0, 7); // old_tid * 128
+    a.addu(reg::T0, reg::T0, reg::T3); // old_tid * 640 (`0x280`)
+    a.li32(reg::T3, EE_CTX_FALLBACK_UC);
+    a.addu(reg::T0, reg::T3, reg::T0);
+    a.bind(copy_dst_ok);
     a.sw(reg::T0, reg::S4, TCB_CUR_STACK);
     a.lw(reg::T1, reg::S1, CTX_EPC);
     a.sw(reg::T1, reg::S4, TCB_FUNC);
@@ -1357,13 +1391,27 @@ pub fn emit_stage3_handlers(
     a.bne(reg::T4, reg::T5, s22_fail);
     a.nop();
 
-    // Build initial `thread_context` at `((init_stack + stack_size) & !0xF) - CTX_SIZE`.
-    a.lw(reg::T4, reg::T2, TCB_INIT_STACK);
+    // Build initial `thread_context` at `((init_stack + stack_size) & !0xF) - CTX_SIZE`,
+    // or in `EE_CTX_FALLBACK_UC + tid * CTX_SIZE` when `frame_ptr < init_stack`
+    // (small-stack threads with `stack_size < 0x280`, e.g. 512-byte callback threads).
+    let s22_frame_ok = a.new_label();
+    a.lw(reg::T6, reg::T2, TCB_INIT_STACK);
     a.lw(reg::T5, reg::T2, TCB_STACK_SIZE);
-    a.addu(reg::T4, reg::T4, reg::T5);
+    a.addu(reg::T4, reg::T6, reg::T5);
     a.addiu(reg::T5, reg::ZERO, -16);
     a.and(reg::T4, reg::T4, reg::T5); // stack_top
-    a.addiu(reg::T5, reg::T4, -CTX_SIZE); // frame_ptr
+    a.addiu(reg::T5, reg::T4, -CTX_SIZE); // candidate frame_ptr on user stack
+    a.beq(reg::T6, reg::ZERO, s22_frame_ok);
+    a.nop();
+    a.sltu(reg::T7, reg::T5, reg::T6);
+    a.beq(reg::T7, reg::ZERO, s22_frame_ok);
+    a.nop();
+    a.sll(reg::T5, reg::A0, 9);
+    a.sll(reg::T7, reg::A0, 7);
+    a.addu(reg::T5, reg::T5, reg::T7);
+    a.li32(reg::T7, EE_CTX_FALLBACK_UC);
+    a.addu(reg::T5, reg::T7, reg::T5);
+    a.bind(s22_frame_ok);
 
     // Zero all 640 bytes of the initial frame.
     a.mov(reg::T6, reg::T5);
@@ -2978,12 +3026,17 @@ mod tests {
             self.ram[off..off + 4].copy_from_slice(&val.to_le_bytes());
         }
 
-        /// Executes one assembled EE kernel semaphore syscall handler (`40h..46h`)
-        /// directly from `EE_KERNEL_BASE` until it returns to `SENTINEL_RA`.
+        /// Executes one assembled EE kernel syscall handler directly from
+        /// `EE_KERNEL_BASE` until it returns to `SENTINEL_RA`.
         fn call_syscall(&mut self, num: usize, a0: u32) -> i32 {
+            self.call_syscall2(num, a0, 0)
+        }
+
+        fn call_syscall2(&mut self, num: usize, a0: u32, a1: u32) -> i32 {
             const SENTINEL_RA: u32 = 0x800F_FFFC;
             let mut regs = [0u32; 32];
             regs[reg::A0 as usize] = a0;
+            regs[reg::A1 as usize] = a1;
             regs[reg::SP as usize] = 0x8009_0000;
             regs[reg::RA as usize] = SENTINEL_RA;
 
@@ -3010,8 +3063,10 @@ mod tests {
                         0x00 => regs[rd] = regs[rt].wrapping_shl(shamt), // SLL / NOP
                         0x08 => branch_target = regs[rs],                // JR
                         0x21 => regs[rd] = regs[rs].wrapping_add(regs[rt]), // ADDU
+                        0x24 => regs[rd] = regs[rs] & regs[rt],          // AND
                         0x25 => regs[rd] = regs[rs] | regs[rt],          // OR / MOV
                         0x2A => regs[rd] = u32::from((regs[rs] as i32) < (regs[rt] as i32)), // SLT
+                        0x2B => regs[rd] = u32::from(regs[rs] < regs[rt]), // SLTU
                         other => panic!("unexpected SPECIAL funct 0x{other:02X} at 0x{pc:08X}"),
                     },
                     0x01 if rt == 0x00 => {
@@ -3049,6 +3104,14 @@ mod tests {
                     0x0F => regs[rt] = imm << 16,                   // LUI
                     0x23 => regs[rt] = self.rd32(regs[rs].wrapping_add(simm)), // LW
                     0x2B => self.wr32(regs[rs].wrapping_add(simm), regs[rt]), // SW
+                    0x3F => {
+                        // SD (stores 32-bit value sign-extended to 64 bits)
+                        let addr = regs[rs].wrapping_add(simm);
+                        let val = regs[rt];
+                        let hi = if (val as i32) < 0 { 0xFFFF_FFFF } else { 0 };
+                        self.wr32(addr, val);
+                        self.wr32(addr.wrapping_add(4), hi);
+                    }
                     other => panic!("unexpected opcode 0x{other:02X} at 0x{pc:08X}"),
                 }
                 regs[0] = 0;
@@ -3150,5 +3213,53 @@ mod tests {
         assert_eq!(vm.rd32(tcb1 + TCB_STATUS as u32), THS_READY);
         assert_eq!(vm.rd32(sema + SEMA_IN_USE as u32), 0);
         assert_eq!(vm.rd32(need_resched), 1);
+    }
+
+    #[test]
+    fn small_stack_thread_uses_kernel_fallback_context_without_underflow() {
+        let mut vm = EeSemaVm::new();
+        // Place sentinel words directly below a 512-byte user stack (smaller than
+        // the 640-byte saved context frame `CTX_SIZE`).
+        let guard_addr = 0x000E_0000u32;
+        let stack_base = 0x000E_0100u32;
+        let stack_size = 0x0000_0200u32; // 512 bytes (< 0x280)
+        for off in (0..0x100).step_by(4) {
+            vm.wr32(guard_addr + off, 0xA5A5_5A5A);
+        }
+
+        let param = 0x8008_8100u32;
+        vm.wr32(param, 0); // status
+        vm.wr32(param + 0x04, 0x0012_3450); // func
+        vm.wr32(param + 0x08, stack_base); // stack
+        vm.wr32(param + 0x0C, stack_size); // stack_size
+        vm.wr32(param + 0x10, 0x0018_0000); // gp_reg
+        vm.wr32(param + 0x14, 1); // initial_priority
+        vm.wr32(param + 0x18, 0); // current_priority
+        vm.wr32(param + 0x1C, 0); // attr
+        vm.wr32(param + 0x20, 0); // option
+
+        let tid = vm.call_syscall(0x20, param);
+        assert!(tid >= 2, "CreateThread must allocate tid >= 2, got {tid}");
+        assert_eq!(vm.call_syscall2(0x22, tid as u32, 0xCAFE_BABE), tid);
+
+        let tcb = EE_TCB_TABLE_ADDR + (tid as u32) * EE_TCB_SIZE;
+        let cur_stack = vm.rd32(tcb + TCB_CUR_STACK as u32);
+        let expected_ctx = EE_CTX_FALLBACK_UC + (tid as u32) * (CTX_SIZE as u32);
+        assert_eq!(
+            cur_stack, expected_ctx,
+            "small-stack thread context must live in EE_CTX_FALLBACK_UC, not underflow below init_stack"
+        );
+        assert_eq!(vm.rd32(cur_stack + CTX_EPC as u32), 0x0012_3450);
+        assert_eq!(vm.rd32(cur_stack + CTX_SP as u32), stack_base + stack_size);
+        assert_eq!(vm.rd32(cur_stack + CTX_A0 as u32), 0xCAFE_BABE);
+
+        for off in (0..0x100).step_by(4) {
+            assert_eq!(
+                vm.rd32(guard_addr + off),
+                0xA5A5_5A5A,
+                "memory below small user stack at 0x{:08X} must remain untouched",
+                guard_addr + off
+            );
+        }
     }
 }

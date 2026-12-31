@@ -5348,18 +5348,25 @@ pub fn build_vblank_irx() -> Vec<u8> {
         b.asm.and(reg::T3, reg::S0, reg::T1);
         b.asm.beq(reg::T3, reg::ZERO, next_tmr);
         b.asm.nop();
-        // Ack I_STAT bit and read timer mode register (+4) to clear CMP/OVF flags.
+        // Ack I_STAT bit. Only pre-read timer mode (+4, which clears hardware
+        // CMP bit 11 / OVF bit 12 on read) when `TIMEMANI` owns the interrupt
+        // (`cmp_fn != 0 || ovf_fn != 0`) or when no handler is registered at
+        // all; direct `INTRMANI` timer handlers (such as Tekken Tag Tournament's
+        // `RSPU2DRV`) call `timrman 08h` (`GetTimerStatus`) themselves and rely
+        // on bit 11 (`0x800`) remaining intact until they read it.
         b.asm.li32(reg::T0, IOP_I_STAT);
         b.asm.li32(reg::T1, !(1u32 << irq_bit));
         b.asm.sw(reg::T1, reg::T0, 0);
-        b.asm.li32(reg::T0, tmr_base);
-        b.asm.lw(reg::S1, reg::T0, 4); // clears hardware CMP (bit 11) / OVF (bit 12)
-        b.asm.mov(reg::S2, reg::ZERO); // handled_by_timr = 0
-        // Dispatch TIMEMANI compare handler (`+0/+4`) and/or overflow handler (`+8/+12`).
         let h_off = STATE_TIMR_HANDLERS + (ti as i16) * 16;
         b.asm.lw(reg::T4, reg::ZERO, h_off); // cmp_fn
         b.asm.lw(reg::A0, reg::ZERO, h_off + 4); // cmp_arg
         b.asm.lw(reg::T6, reg::ZERO, h_off + 8); // ovf_fn
+        b.asm.mov(reg::S2, reg::ZERO); // handled_by_timr = 0 (fills load-delay slot)
+        b.asm.or(reg::T5, reg::T4, reg::T6);
+        b.asm.beq(reg::T5, reg::ZERO, try_intr);
+        b.asm.nop();
+        b.asm.li32(reg::T0, tmr_base);
+        b.asm.lw(reg::S1, reg::T0, 4); // clears hardware CMP (bit 11) / OVF (bit 12)
         b.asm.nop();
         b.asm.beq(reg::T4, reg::ZERO, try_ovf);
         b.asm.nop();
@@ -5398,15 +5405,22 @@ pub fn build_vblank_irx() -> Vec<u8> {
         b.asm.bind(try_intr);
         b.asm.bne(reg::S2, reg::ZERO, next_tmr);
         b.asm.nop();
+        let clear_unhandled_tmr = b.asm.new_label();
         b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_TABLE + (irq_bit as i16) * 8);
         b.asm.lw(reg::A0, reg::ZERO, STATE_INTR_TABLE + (irq_bit as i16) * 8 + 4);
         b.asm.nop();
-        b.asm.beq(reg::T4, reg::ZERO, next_tmr);
+        b.asm.beq(reg::T4, reg::ZERO, clear_unhandled_tmr);
         b.asm.nop();
         emit_intr_depth_inc(&mut b.asm);
         b.asm.jalr(reg::RA, reg::T4);
         b.asm.nop();
         emit_intr_depth_dec(&mut b.asm);
+        b.asm.beq(reg::ZERO, reg::ZERO, next_tmr);
+        b.asm.nop();
+        b.asm.bind(clear_unhandled_tmr);
+        b.asm.li32(reg::T0, tmr_base);
+        b.asm.lw(reg::T1, reg::T0, 4); // clear unhandled CMP/OVF flag
+        b.asm.nop();
         b.asm.bind(next_tmr);
     }
 
@@ -5636,6 +5650,7 @@ mod tests {
         cop0_sr: u32,
         cop0_epc: u32,
         tmr5_count: u32,
+        tmr1_mode: core::cell::Cell<u32>,
         dicr_reads: u32,
         dicr2_reads: u32,
         sio2_fifo: Vec<u8>,
@@ -5697,6 +5712,7 @@ mod tests {
                 cop0_sr: 0,
                 cop0_epc: 0,
                 tmr5_count: 0,
+                tmr1_mode: core::cell::Cell::new(0),
                 dicr_reads: 0,
                 dicr2_reads: 0,
                 sio2_fifo: Vec::new(),
@@ -5759,6 +5775,12 @@ mod tests {
             if addr == IOP_TMR5_MODE {
                 return 0x0400;
             }
+            // Model IOP Timer 1 mode/status (`0xBF80_1114`): reading clears bits 11 & 12 (CMP/OVF).
+            if addr == 0xBF80_1114 {
+                let v = self.tmr1_mode.get();
+                self.tmr1_mode.set(v & !0x1800);
+                return v;
+            }
             if addr == crate::iop_state::IOP_SIO2_BASE + 0x6C {
                 return 0x0000_1100; // RECV1 connected
             }
@@ -5783,6 +5805,10 @@ mod tests {
             }
             if addr == IOP_TMR5_MODE {
                 self.tmr5_count = 0;
+                return;
+            }
+            if addr == 0xBF80_1114 {
+                self.tmr1_mode.set(val);
                 return;
             }
             // Model SIO2 CTRL (+0x68) and ISTAT (+0x80) for unit-testing SIO2MAN transfers.
@@ -8984,5 +9010,98 @@ mod tests {
         assert_eq!(vm.call_export("modload", 0x15, &[1, 0, 0, 0]), 1);
         assert_eq!(vm.call_export("modload", 0x14, &[1, 0, 0, res_ptr]), -202);
         assert_eq!(vm.call_export("modload", 0x17, &[mod_base + 4, 0, 0, 0]), -202);
+    }
+
+    #[test]
+    fn vblank_poll_preserves_timer_cmp_flag_for_direct_intrmani_handler() {
+        let mut vm = IopTestVm::new();
+        let vb_entry = vm.load_irx(0x0002_6000, &build_vblank_irx());
+        assert_eq!(vm.call(vb_entry, &[0, 0, 0, 0]), 0);
+        let poll_fn = vm.r32(STATE_VBLANK_POLL_FN as u32);
+        assert_ne!(poll_fn, 0);
+
+        // Install a direct `INTRMANI` handler on Timer 1 (`irq 5`, `STATE_INTR_TABLE[5]`)
+        // that reads `0xBF80_1114` (`T1_MODE`) and stores the observed value at `*arg`,
+        // mirroring Tekken Tag Tournament's `RSPU2DRV` timer handler.
+        let out_addr = SCRATCH_BASE + 0xB40;
+        let mut isr = Assembler::new(0x001D_E400);
+        isr.li32(reg::T0, 0xBF80_1114);
+        isr.lw(reg::T1, reg::T0, 0);
+        isr.nop();
+        isr.sw(reg::T1, reg::A0, 0);
+        isr.addiu(reg::V0, reg::ZERO, 1);
+        isr.jr(reg::RA);
+        isr.nop();
+        let isr_addr = vm.install_code(0x001D_E400, &isr.finish());
+
+        // Ensure TIMEMANI Timer 1 slot is empty and register direct INTRMANI handler.
+        for off in (0..16).step_by(4) {
+            vm.w32(STATE_TIMR_HANDLERS as u32 + 16 + off, 0);
+        }
+        vm.w32(STATE_INTR_TABLE as u32 + 5 * 8, isr_addr);
+        vm.w32(STATE_INTR_TABLE as u32 + 5 * 8 + 4, out_addr);
+        vm.w32(out_addr, 0);
+        vm.tmr1_mode.set(0x0858); // CMP flag (bit 11 = 0x800) set
+        wr32(&mut vm.ram, (IOP_I_STAT & 0x001F_FFFF) as usize, 1 << 5);
+        wr32(&mut vm.ram, (IOP_I_MASK & 0x001F_FFFF) as usize, 1 << 5);
+
+        vm.call(poll_fn, &[0, 0, 0, 0]);
+        assert_eq!(
+            vm.r32(out_addr) & 0x0800,
+            0x0800,
+            "direct INTRMANI timer handler must observe hardware CMP bit 11 intact"
+        );
+        assert_eq!(
+            vm.tmr1_mode.get() & 0x0800,
+            0,
+            "handler's own T1_MODE read must have cleared CMP bit 11"
+        );
+    }
+
+    #[test]
+    fn cdvdman_2c_returns_zero_and_sifman_init_enables_dma_irq_mask() {
+        let mut vm = IopTestVm::new();
+        let ioman_entry = vm.load_irx(0x0002_6000, &crate::iop_kernel::build_ioman_irx());
+        assert_eq!(vm.call(ioman_entry, &[0, 0, 0, 0]), 0);
+        let cdvd_entry = vm.load_irx(0x0002_9000, &crate::iop_modules::build_cdvdman_irx());
+        assert_eq!(vm.call(cdvd_entry, &[0, 0, 0, 0]), 0);
+        assert_eq!(
+            vm.call_export("cdvdman", 0x2C, &[0, 0, 0, 0]),
+            0,
+            "CDVDMAN 2Ch (sceCdGetReadPos) must return 0 when idle, not -1"
+        );
+
+        let sifman_entry = vm.load_irx(0x0002_E000, &crate::iop_kernel::build_sifman_irx());
+        wr32(&mut vm.ram, (IOP_I_MASK & 0x001F_FFFF) as usize, 0);
+        assert_eq!(vm.call(sifman_entry, &[0, 0, 0, 0]), 0);
+        let imask = rd32(&vm.ram, (IOP_I_MASK & 0x001F_FFFF) as usize);
+        assert_ne!(
+            imask & (1 << 3),
+            0,
+            "SIFMAN 05h (sceSifInit) must enable IOP I_MASK bit 3 (IopIrq::Dma)"
+        );
+
+        // INTRMAN 11h/12h (CpuSuspendIntr/CpuResumeIntr): nested suspend/resume
+        // and CpuResumeIntr(0) while I_CTRL == 1 (DOA2 - Hardcore pattern).
+        let _intrman_entry = vm.load_irx(0x0003_2000, &build_intrmani_irx());
+        let ictrl_off = (crate::iop_state::IOP_I_CTRL & 0x001F_FFFF) as usize;
+        let s1_ptr = SCRATCH_BASE + 0xB60;
+        let s2_ptr = SCRATCH_BASE + 0xB64;
+        wr32(&mut vm.ram, ictrl_off, 1);
+        assert_eq!(vm.call_export("intrman", 0x11, &[s1_ptr, 0, 0, 0]), 0);
+        assert_eq!(vm.r32(s1_ptr), 1);
+        assert_eq!(rd32(&vm.ram, ictrl_off), 0);
+        assert_eq!(vm.call_export("intrman", 0x11, &[s2_ptr, 0, 0, 0]), 0);
+        assert_eq!(vm.r32(s2_ptr), 0);
+        assert_eq!(vm.call_export("intrman", 0x12, &[0, 0, 0, 0]), 0);
+        assert_eq!(rd32(&vm.ram, ictrl_off), 0, "nested CpuResumeIntr(0) keeps I_CTRL=0");
+        assert_eq!(vm.call_export("intrman", 0x12, &[1, 0, 0, 0]), 0);
+        assert_eq!(rd32(&vm.ram, ictrl_off), 1, "outer CpuResumeIntr(1) restores I_CTRL=1");
+        assert_eq!(vm.call_export("intrman", 0x12, &[0, 0, 0, 0]), 0);
+        assert_eq!(
+            rd32(&vm.ram, ictrl_off),
+            1,
+            "CpuResumeIntr(0) must not clear an already-active I_CTRL=1"
+        );
     }
 }

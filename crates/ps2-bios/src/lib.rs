@@ -817,18 +817,25 @@ mod tests {
             );
         }
 
-        // `77h` (`SifSetDma`) stages small `SMCOM` command packets (`<= 128 B`) into
-        // each ring slot's `0x0C00..0x1000` KSEG1 staging area (`addiu $v1, $t2, 0x0C00`
-        // and `addiu $a2, $t2, 0x1000`).
+        // `77h` (`SifSetDma`) stages small descriptors (`<= 256 B`, both `SMCOM`
+        // command packets and small RPC argument payloads) into each ring slot's
+        // `0x0C00..0x1000` KSEG1 staging area (`addiu $v1, $t2, 0x0C00` and
+        // `addiu $a2, $t2, 0x1000`) BEFORE checking `dest == SMCOM` for END|IRQ.
         let s77_idx = ((table[0x77] - EE_KERNEL_BASE) / 4) as usize;
         let s77_slice = &words[s77_idx..(s77_idx + 140).min(words.len())];
+        assert!(s77_slice.contains(&0x2543_0C00), "SifSetDma missing slot + 0x0C00 staging cursor");
+        assert!(s77_slice.contains(&0x2546_1000), "SifSetDma missing slot + 0x1000 staging bound");
+        let snap_pos = s77_slice
+            .iter()
+            .position(|&w| w == 0x2DAF_0011) // sltiu $t7, $t5, 17
+            .expect("SifSetDma missing <= 256 B (16 QW) snapshot bound");
+        let smcom_pos = s77_slice
+            .iter()
+            .position(|&w| (w & 0xFFFF_0000) == 0x1199_0000) // beq $t4, $t9, ...
+            .expect("SifSetDma missing dest == SMCOM END|IRQ check");
         assert!(
-            s77_slice.contains(&0x2543_0C00),
-            "SifSetDma missing slot + 0x0C00 SMCOM staging cursor"
-        );
-        assert!(
-            s77_slice.contains(&0x2546_1000),
-            "SifSetDma missing slot + 0x1000 SMCOM staging bound"
+            snap_pos < smcom_pos,
+            "SifSetDma must snapshot small payloads before gating END|IRQ on SMCOM"
         );
     }
 

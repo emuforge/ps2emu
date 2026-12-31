@@ -2146,10 +2146,20 @@ pub fn build_intrmani_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // 12h CpuResumeIntr(state)
+    // 12h CpuResumeIntr(state): restore `I_CTRL = 1` only when `state != 0`
+    // (interrupts were enabled before the matching `CpuSuspendIntr`). Leaving
+    // `I_CTRL` untouched when `state == 0` preserves nested suspend sections
+    // (where `I_CTRL` is already 0) and prevents callers that pass a 0 status
+    // from `DisableIntr` into `CpuResumeIntr` (observed in DOA2 - Hardcore)
+    // from clearing an active `I_CTRL = 1`.
     b.asm.bind(lbl_resume);
+    let res_skip = b.asm.new_label();
+    b.asm.beq(reg::A0, reg::ZERO, res_skip);
+    b.asm.nop();
     b.asm.li32(reg::T0, IOP_I_CTRL);
-    b.asm.sw(reg::A0, reg::T0, 0);
+    b.asm.addiu(reg::T1, reg::ZERO, 1);
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.bind(res_skip);
     b.asm.mov(reg::V0, reg::ZERO);
     b.asm.jr(reg::RA);
     b.asm.nop();
@@ -4785,14 +4795,22 @@ pub fn build_sifman_irx() -> Vec<u8> {
     b.asm.or(reg::T1, reg::T1, reg::T2);
     b.asm.sw(reg::T1, reg::T0, 0);
 
-    // Enable master DMA IRQ in DICR and SIF1 IQE (bit 10) + SIF1 mask (bit 19)
-    // in DICR2 (`0x0008_0400`). Leave SIF0 mask (bit 18) clear so unacknowledged
-    // SIF0 completions never pin `DICR.31 = 1` and mask SPU2 ch 4/7 DMA IRQs.
+    // Enable master DMA IRQ in DICR, SIF1 IQE (bit 10) + SIF1 mask (bit 19)
+    // in DICR2 (`0x0008_0400`), and `I_MASK` bit 3 (`IopIrq::Dma`) so SIF1
+    // packets are serviced from DMA IRQ context even when a higher-priority
+    // IOP thread busy-loops without yielding to `LOADCORE`'s idle thread.
+    // Leave SIF0 mask (bit 18) clear so unacknowledged SIF0 completions never
+    // pin `DICR.31 = 1` and mask SPU2 ch 4/7 DMA IRQs.
     b.asm.li32(reg::T0, IOP_DMA_DICR);
     b.asm.li32(reg::T1, 1 << 23);
     b.asm.sw(reg::T1, reg::T0, 0);
     b.asm.li32(reg::T0, IOP_DMA_DICR2);
     b.asm.li32(reg::T1, (1 << 10) | (1 << 19));
+    b.asm.sw(reg::T1, reg::T0, 0);
+    b.asm.li32(reg::T0, IOP_I_MASK);
+    b.asm.lw(reg::T1, reg::T0, 0);
+    b.asm.nop();
+    b.asm.ori(reg::T1, reg::T1, 1 << 3);
     b.asm.sw(reg::T1, reg::T0, 0);
 
     // Publish IOP SIF1 receive buffer address (`0x0000_3000`) in `SMCOM`.
@@ -7030,9 +7048,14 @@ pub fn build_loadfile_irx() -> Vec<u8> {
     let sf_stubs = b.emit_import_table(EXPORT_NAME_SIFMAN, 0x0101, &[0x07]);
     let imp_sif_set_dma = sf_stubs[0];
 
-    // 00h _start: spawn the priority-8 LOADFILE RPC server thread (16 KB stack)
+    // 00h _start: spawn the priority-88 LOADFILE RPC server thread (16 KB stack)
     // and start it immediately so it registers `80000006h` and sleeps in
-    // `sceSifRpcLoop` before `_start` returns.
+    // `sceSifRpcLoop` before `_start` returns. Using priority 88 (above the
+    // priority-126 idle thread, below typical game IRX service threads at
+    // priorities 9..=64) lets modules loaded via `LOADFILE` start and register
+    // their RPC servers before `LOADFILE` returns `REND` to the EE, avoiding
+    // premature `BIND` misses when DMA IRQ (`I_MASK.3`) services `SIF1`
+    // immediately.
     b.asm.bind(lbl_start);
     b.asm.addiu(reg::SP, reg::SP, -40);
     b.asm.sw(reg::RA, reg::SP, 24);
@@ -7043,7 +7066,7 @@ pub fn build_loadfile_irx() -> Vec<u8> {
     b.asm.sw(reg::T0, reg::SP, 8); // entry
     b.asm.li32(reg::T0, 0x4000); // 16 KB stack
     b.asm.sw(reg::T0, reg::SP, 12); // stacksize
-    b.asm.addiu(reg::T0, reg::ZERO, 8); // priority 8
+    b.asm.addiu(reg::T0, reg::ZERO, 88); // priority 88
     b.asm.sw(reg::T0, reg::SP, 16); // priority
     b.asm.mov(reg::A0, reg::SP);
     b.jal_reloc(imp_create_th);
@@ -7062,7 +7085,7 @@ pub fn build_loadfile_irx() -> Vec<u8> {
     b.asm.jr(reg::RA);
     b.asm.nop();
 
-    // Priority-8 RPC server thread: allocates 1024 B (`qd` at +0, `sd` at +64,
+    // Priority-88 RPC server thread: allocates 1024 B (`qd` at +0, `sd` at +64,
     // 768-byte RPC buffer at +256), binds queue to own TID, registers
     // `80000006h`, and enters `sceSifRpcLoop`.
     b.asm.bind(lbl_server_thread);
@@ -8077,7 +8100,7 @@ pub fn build_fileio_irx() -> Vec<u8> {
     // - `S0 + 1472` (`cmd_pkt`, 16 B)
     // - `S0 + 1536` (`io_chunk`, 2048 B)
     b.asm.bind(lbl_fio_rpc);
-    b.asm.addiu(reg::SP, reg::SP, -64);
+    b.asm.addiu(reg::SP, reg::SP, -80);
     b.asm.sw(reg::S0, reg::SP, 20);
     b.asm.sw(reg::S1, reg::SP, 24);
     b.asm.sw(reg::S2, reg::SP, 28);
@@ -8190,11 +8213,35 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
     b.asm.nop();
 
-    // fno == 2: read `{ sema, ee_res, res_sz, fd, ee_ptr, size, ... }`
+    // fno == 2: read.
+    // - Retail async (`STATE_FIO_INTR_DATA != 0 && send_size >= 24`):
+    //   `{ sema, ee_res, res_sz, fd, ee_ptr, size }` -> completes via `SIF_CMD_FIO`.
+    // - Early-SDK sync (`STATE_FIO_INTR_DATA == 0 || send_size < 24`):
+    //   `{ fd (+0), ee_ptr (+4), size (+8), ee_read_data (+12) }` -> DMAs
+    //   144-byte `FioReadData { size1, size2, dest1, dest2, buf1[64], buf2[64] }`
+    //   to `ee_read_data` via `SIFMAN 07h` (`attr = 0`) and returns `total_read`
+    //   in `buf[0]`. Observed on Fantavision (`SCUS-97105`) and Smuggler's Run
+    //   (`SLUS-20065`).
     b.asm.bind(fio_chk_read);
     b.asm.addiu(reg::T0, reg::ZERO, 2);
     b.asm.bne(reg::A0, reg::T0, fio_chk_write);
     b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::S0, 1300); // size1 = 0
+    b.asm.sw(reg::ZERO, reg::S0, 1304); // size2 = 0
+    b.asm.sw(reg::ZERO, reg::S0, 1308); // dest1 = 0
+    b.asm.sw(reg::ZERO, reg::S0, 1312); // dest2 = 0
+
+    let fio_rd_legacy_hdr = b.asm.new_label();
+    let fio_rd_body = b.asm.new_label();
+    b.asm.lw(reg::T1, reg::ZERO, STATE_FIO_INTR_DATA);
+    b.asm.sltiu(reg::T0, reg::S7, 24); // fills load-delay slot of $t1
+    b.asm.beq(reg::T1, reg::ZERO, fio_rd_legacy_hdr);
+    b.asm.nop();
+    b.asm.bne(reg::T0, reg::ZERO, fio_rd_legacy_hdr);
+    b.asm.nop();
+
+    // Retail async read header.
+    b.asm.sw(reg::ZERO, reg::SP, 68); // is_legacy = 0
     b.asm.lw(reg::T0, reg::S0, 0);
     b.asm.lw(reg::T1, reg::S0, 4);
     b.asm.lw(reg::T2, reg::S0, 8);
@@ -8203,14 +8250,24 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.sw(reg::T3, reg::S0, 1284);
     b.asm.sw(reg::T1, reg::S0, 1288);
     b.asm.sw(reg::T2, reg::S0, 1292);
-    b.asm.sw(reg::ZERO, reg::S0, 1300); // size1 = 0
-    b.asm.sw(reg::ZERO, reg::S0, 1304); // size2 = 0
-    b.asm.sw(reg::ZERO, reg::S0, 1308); // dest1 = 0
-    b.asm.sw(reg::ZERO, reg::S0, 1312); // dest2 = 0
-
     b.asm.lw(reg::S1, reg::S0, 12); // fd
     b.asm.lw(reg::S2, reg::S0, 16); // ee_ptr
     b.asm.lw(reg::S3, reg::S0, 20); // req_size
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_rd_body);
+    b.asm.nop();
+
+    // Early-SDK sync read header (`send_size = 16`).
+    b.asm.bind(fio_rd_legacy_hdr);
+    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.sw(reg::T0, reg::SP, 68); // is_legacy = 1
+    b.asm.lw(reg::S1, reg::S0, 0); // fd
+    b.asm.lw(reg::S2, reg::S0, 4); // ee_ptr
+    b.asm.lw(reg::S3, reg::S0, 8); // req_size
+    b.asm.lw(reg::T1, reg::S0, 12); // ee_read_data
+    b.asm.nop();
+    b.asm.sw(reg::T1, reg::SP, 64);
+
+    b.asm.bind(fio_rd_body);
     b.asm.mov(reg::S4, reg::ZERO); // total_read = 0
     let fio_rd_finish = b.asm.new_label();
     b.asm.blez(reg::S3, fio_rd_finish);
@@ -8347,9 +8404,50 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.addu(reg::S4, reg::S4, reg::V0);
 
     b.asm.bind(fio_rd_finish);
+    let fio_rd_legacy_done = b.asm.new_label();
+    b.asm.lw(reg::T0, reg::SP, 68); // is_legacy
+    b.asm.nop();
+    b.asm.bne(reg::T0, reg::ZERO, fio_rd_legacy_done);
+    b.asm.nop();
     b.asm.sw(reg::S4, reg::S0, 1296); // result_val = total bytes read
     b.asm.addiu(reg::A0, reg::ZERO, 176); // full 164 B struct rounded up to 16 B
     b.asm.beq(reg::ZERO, reg::ZERO, fio_send_intr);
+    b.asm.nop();
+
+    // Early-SDK sync read completion: copy 144-byte `FioReadData` (`S0+1300..+1444`)
+    // to 16-byte-aligned `S0+1536`, DMA it to `ee_read_data` (`SP+64`) if non-null,
+    // and return `total_read` in `buf[0]`.
+    b.asm.bind(fio_rd_legacy_done);
+    let fio_rd_leg_skip_dma = b.asm.new_label();
+    b.asm.lw(reg::S5, reg::SP, 64); // ee_read_data
+    b.asm.nop();
+    b.asm.beq(reg::S5, reg::ZERO, fio_rd_leg_skip_dma);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::S0, 1300); // src = size1..buf2[64] (144 B = 36 words)
+    b.asm.addiu(reg::T1, reg::S0, 1536); // dst = 16-byte aligned io_chunk
+    b.asm.addiu(reg::T2, reg::ZERO, 36);
+    let leg_rd_cp = b.asm.here();
+    b.asm.lw(reg::T3, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 4); // fills load-delay slot of $t3
+    b.asm.sw(reg::T3, reg::T1, 0);
+    b.asm.addiu(reg::T1, reg::T1, 4);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, leg_rd_cp);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::S0, 1536);
+    b.asm.sw(reg::T0, reg::SP, 0);
+    b.asm.sw(reg::S5, reg::SP, 4);
+    b.asm.addiu(reg::T0, reg::ZERO, 144);
+    b.asm.sw(reg::T0, reg::SP, 8);
+    b.asm.sw(reg::ZERO, reg::SP, 12); // attr = 0
+    b.asm.mov(reg::A0, reg::SP);
+    b.asm.addiu(reg::A1, reg::ZERO, 1);
+    b.jal_reloc(imp_sif_set_dma);
+    b.asm.nop();
+    emit_wait_sif0_idle(&mut b.asm);
+    b.asm.bind(fio_rd_leg_skip_dma);
+    b.asm.sw(reg::S4, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
     b.asm.nop();
 
     // fno == 3: write (retail 48-byte `{ sema, ee_res, res_sz, fd, ee_ptr, size,
@@ -8505,10 +8603,21 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
     b.asm.nop();
 
-    // fno == 4: lseek `{ sema, ee_res, res_sz, fd, offset, whence }`
+    // fno == 4: lseek.
+    // - Retail async (`STATE_FIO_INTR_DATA != 0 && send_size >= 24`):
+    //   `{ sema, ee_res, res_sz, fd, offset, whence }` -> completes via `SIF_CMD_FIO`.
+    // - Early-SDK sync (`STATE_FIO_INTR_DATA == 0 || send_size < 24`, `send_size = 12`):
+    //   `{ fd (+0), offset (+4), whence (+8) }` -> returns new offset in `buf[0]`.
     b.asm.bind(fio_chk_lseek);
     b.asm.addiu(reg::T0, reg::ZERO, 4);
     b.asm.bne(reg::A0, reg::T0, fio_chk_getstat);
+    b.asm.nop();
+    let fio_lseek_legacy = b.asm.new_label();
+    b.asm.lw(reg::T1, reg::ZERO, STATE_FIO_INTR_DATA);
+    b.asm.sltiu(reg::T0, reg::S7, 24); // fills load-delay slot of $t1
+    b.asm.beq(reg::T1, reg::ZERO, fio_lseek_legacy);
+    b.asm.nop();
+    b.asm.bne(reg::T0, reg::ZERO, fio_lseek_legacy);
     b.asm.nop();
     b.asm.lw(reg::T0, reg::S0, 0);
     b.asm.lw(reg::T1, reg::S0, 4);
@@ -8527,6 +8636,17 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.sw(reg::V0, reg::S0, 1296);
     b.asm.addiu(reg::A0, reg::ZERO, 32);
     b.asm.beq(reg::ZERO, reg::ZERO, fio_send_intr);
+    b.asm.nop();
+
+    b.asm.bind(fio_lseek_legacy);
+    b.asm.lw(reg::A0, reg::S0, 0); // fd
+    b.asm.lw(reg::A1, reg::S0, 4); // offset
+    b.asm.lw(reg::A2, reg::S0, 8); // whence
+    b.asm.nop();
+    b.jal_reloc(imp_lseek);
+    b.asm.nop();
+    b.asm.sw(reg::V0, reg::S0, 0);
+    b.asm.beq(reg::ZERO, reg::ZERO, fio_ret);
     b.asm.nop();
 
     // fno == 0x0C: getstat `{ sema (+0), ee_res (+4), res_sz (+8), ee_stat_buf (+12), path (+16) }`
@@ -8730,7 +8850,7 @@ pub fn build_fileio_irx() -> Vec<u8> {
     b.asm.lw(reg::S6, reg::SP, 44);
     b.asm.lw(reg::S7, reg::SP, 48);
     b.asm.lw(reg::RA, reg::SP, 52);
-    b.asm.addiu(reg::SP, reg::SP, 64);
+    b.asm.addiu(reg::SP, reg::SP, 80);
     b.asm.jr(reg::RA);
     b.asm.nop();
 

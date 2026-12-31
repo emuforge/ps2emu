@@ -29,10 +29,11 @@
 //! ("BIOS EE Syscalls") and uses our own descriptive Rust names (`ATTRIBUTION.md`).
 
 use crate::ee_threads::{
-    CTX_RA, CTX_V0, EE_DMAC_HEADS_ADDR, EE_DMAC_NODES_ADDR, EE_INTC_HEADS_ADDR, EE_INTC_NODES_ADDR,
-    EE_TCB_SIZE, EE_TCB_TABLE_ADDR, HNODE_ARG, HNODE_HANDLER, HNODE_ID, HNODE_NEXT, TCB_ARGC,
-    TCB_ARGV, TCB_ENTRY_FUNC, TCB_FUNC, TCB_GP, alloc_stage3_labels, emit_context_switch_helpers,
-    emit_stage3_boot_init, emit_stage3_handlers,
+    CTX_RA, CTX_V0, EE_ALARM_COUNT, EE_ALARM_SIZE, EE_ALARM_TABLE_ADDR, EE_DMAC_HEADS_ADDR,
+    EE_DMAC_NODES_ADDR, EE_INTC_HEADS_ADDR, EE_INTC_NODES_ADDR, EE_TCB_SIZE, EE_TCB_TABLE_ADDR,
+    HNODE_ARG, HNODE_HANDLER, HNODE_ID, HNODE_NEXT, TCB_ARGC, TCB_ARGV, TCB_ENTRY_FUNC, TCB_FUNC,
+    TCB_GP, alloc_stage3_labels, emit_context_switch_helpers, emit_stage3_boot_init,
+    emit_stage3_handlers,
 };
 use crate::mips::{Assembler, Label, cop0, reg};
 use crate::sif_rpc::{
@@ -117,6 +118,14 @@ const EE_INTC_HEADS_UC: u32 = kseg1(EE_INTC_HEADS_ADDR);
 const EE_INTC_NODES_UC: u32 = kseg1(EE_INTC_NODES_ADDR);
 const EE_DMAC_HEADS_UC: u32 = kseg1(EE_DMAC_HEADS_ADDR);
 const EE_DMAC_NODES_UC: u32 = kseg1(EE_DMAC_NODES_ADDR);
+const EE_ALARM_TABLE_UC: u32 = kseg1(EE_ALARM_TABLE_ADDR);
+
+// Offsets inside each 32-byte EE kernel Timer 3 alarm slot (`EE_ALARM_TABLE_ADDR + id * 32`).
+const ALARM_ACTIVE: i16 = 0x00;
+const ALARM_TARGET: i16 = 0x04;
+const ALARM_CB: i16 = 0x08;
+const ALARM_ARG: i16 = 0x0C;
+const ALARM_TIME: i16 = 0x10;
 /// Number of 4 KB chain slots in the EE SIF1 ring buffer (power of two).
 const EE_SIF_RING_SLOTS: u32 = 16;
 const EE_SIF_RING_MASK: u32 = EE_SIF_RING_SLOTS - 1;
@@ -158,6 +167,7 @@ const EE_DEFAULT_MAIN_SP: u32 = 0x01FF_0000;
 // EE hardware register addresses (KSEG1 uncached; `ps2tek`, "I/O Maps").
 const EE_T3_COUNT: u32 = 0xB000_1800;
 const EE_T3_MODE: u32 = 0xB000_1810;
+const EE_T3_COMP: u32 = 0xB000_1820;
 const EE_D_CTRL: u32 = 0xB000_E000;
 const EE_D_STAT: u32 = 0xB000_E010;
 const EE_D_ENABLER: u32 = 0xB000_F520;
@@ -444,6 +454,9 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let lbl_sys_15 = a.new_label();
     let lbl_sys_16 = a.new_label();
     let lbl_sys_17 = a.new_label();
+    let lbl_sys_18 = a.new_label();
+    let lbl_sys_19 = a.new_label();
+    let sub_alarm_rearm = a.new_label();
     let lbl_sys_4a = a.new_label();
     let lbl_sys_4b = a.new_label();
     let lbl_sys_64 = a.new_label();
@@ -857,7 +870,10 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.sw(reg::T0, reg::T1, 0);
     // Check patched kernel INTC handler slot at `EE_SYSCALL_TABLE_ADDR + (0x120 + cause) * 4`
     // (used by Sony's alarm patch, which calls `SetSyscall(0x12C, handler)` for Timer 3).
+    // When `cause == 12` (Timer 3) and no patch is installed at `0x12C`, run our
+    // built-in `SetAlarm` (`18h`) / `ReleaseAlarm` (`19h`) dispatcher.
     let int0_no_patch = a.new_label();
+    let int0_after_t3_alarm = a.new_label();
     a.addiu(reg::T0, reg::S1, 0x120);
     a.sll(reg::T0, reg::T0, 2);
     a.li32(reg::T1, EE_SYSCALL_TABLE_UC);
@@ -876,7 +892,65 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.lw(reg::S0, reg::SP, 16);
     a.lw(reg::S1, reg::SP, 20);
     a.addiu(reg::SP, reg::SP, 32);
+    a.beq(reg::ZERO, reg::ZERO, int0_after_t3_alarm);
+    a.nop();
+
     a.bind(int0_no_patch);
+    a.addiu(reg::T0, reg::ZERO, 12);
+    a.bne(reg::S1, reg::T0, int0_after_t3_alarm);
+    a.nop();
+    // Built-in Timer 3 (`INTC` cause 12) alarm dispatch: acknowledge `T3_MODE` EQUF
+    // (`0x0483`), fire every active alarm whose 16-bit target has been reached
+    // (`((now - target) & 0xFFFF) < 0x8000`), and reprogram `T3_COMP` via
+    // `sub_alarm_rearm`.
+    a.li32(reg::T0, EE_T3_MODE);
+    a.addiu(reg::T1, reg::ZERO, 0x0483);
+    a.sw(reg::T1, reg::T0, 0);
+    a.li32(reg::T0, EE_T3_COUNT);
+    a.lw(reg::S3, reg::T0, 0);
+    a.andi(reg::S3, reg::S3, 0xFFFF); // $s3 = now (16-bit)
+    a.mov(reg::S2, reg::ZERO); // $s2 = alarm_id (0..31)
+    let t3_alarm_loop = a.here();
+    let t3_alarm_next = a.new_label();
+    a.sll(reg::T0, reg::S2, 5);
+    a.li32(reg::T1, EE_ALARM_TABLE_UC);
+    a.addu(reg::T0, reg::T1, reg::T0);
+    a.lw(reg::T2, reg::T0, ALARM_ACTIVE);
+    a.beq(reg::T2, reg::ZERO, t3_alarm_next);
+    a.nop();
+    a.lw(reg::T3, reg::T0, ALARM_TARGET);
+    a.subu(reg::T4, reg::S3, reg::T3);
+    a.andi(reg::T5, reg::T4, 0x8000);
+    a.bne(reg::T5, reg::ZERO, t3_alarm_next);
+    a.nop();
+    // Mark inactive before invoking callback so the callback may call `iSetAlarm`.
+    a.sw(reg::ZERO, reg::T0, ALARM_ACTIVE);
+    a.lw(reg::T9, reg::T0, ALARM_CB);
+    a.lw(reg::A1, reg::T0, ALARM_TIME);
+    a.lw(reg::A2, reg::T0, ALARM_ARG);
+    a.beq(reg::T9, reg::ZERO, t3_alarm_next);
+    a.nop();
+    a.mov(reg::A0, reg::S2);
+    a.addiu(reg::SP, reg::SP, -32);
+    a.sw(reg::S0, reg::SP, 16);
+    a.sw(reg::S1, reg::SP, 20);
+    a.sw(reg::S2, reg::SP, 24);
+    a.sw(reg::S3, reg::SP, 28);
+    a.jalr(reg::RA, reg::T9);
+    a.nop();
+    a.lw(reg::S0, reg::SP, 16);
+    a.lw(reg::S1, reg::SP, 20);
+    a.lw(reg::S2, reg::SP, 24);
+    a.lw(reg::S3, reg::SP, 28);
+    a.addiu(reg::SP, reg::SP, 32);
+    a.bind(t3_alarm_next);
+    a.addiu(reg::S2, reg::S2, 1);
+    a.addiu(reg::T0, reg::ZERO, EE_ALARM_COUNT as i16);
+    a.bne(reg::S2, reg::T0, t3_alarm_loop);
+    a.nop();
+    a.jal(sub_alarm_rearm);
+    a.nop();
+    a.bind(int0_after_t3_alarm);
     // Walk handler chain at `EE_INTC_HEADS_ADDR[$s1]`.
     a.sll(reg::T0, reg::S1, 2);
     a.li32(reg::T1, EE_INTC_HEADS_UC);
@@ -1208,6 +1282,152 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.nop();
     a.bind(dmac_dis_same);
     a.mov(reg::V0, reg::ZERO);
+    a.jr(reg::RA);
+    a.nop();
+
+    // Helper `sub_alarm_rearm`: scans `EE_ALARM_TABLE_UC` for the earliest active
+    // alarm relative to current 16-bit `T3_COUNT`, programs `T3_COMP` and enables
+    // Timer 3 compare IRQ (`T3_MODE = 0x0583`), or disables compare IRQ (`0x0483`)
+    // when no alarms remain. Leaf routine: clobbers only `$t0..$t7`, preserves
+    // `$v0`, `$a*`, and `$s*`.
+    a.bind(sub_alarm_rearm);
+    let rearm_disable = a.new_label();
+    a.li32(reg::T0, EE_T3_COUNT);
+    a.lw(reg::T1, reg::T0, 0);
+    a.andi(reg::T1, reg::T1, 0xFFFF); // now
+    a.li32(reg::T2, EE_ALARM_TABLE_UC);
+    a.li32(reg::T3, 0x0001_0000); // best_delta = sentinel (> 0xFFFF)
+    a.mov(reg::T4, reg::ZERO); // best_target
+    a.addiu(reg::T5, reg::ZERO, EE_ALARM_COUNT as i16);
+    let rearm_loop = a.here();
+    let rearm_next = a.new_label();
+    a.lw(reg::T6, reg::T2, ALARM_ACTIVE);
+    a.beq(reg::T6, reg::ZERO, rearm_next);
+    a.nop();
+    a.lw(reg::T6, reg::T2, ALARM_TARGET);
+    a.subu(reg::T7, reg::T6, reg::T1);
+    a.andi(reg::T7, reg::T7, 0xFFFF);
+    let rearm_nz = a.new_label();
+    a.bne(reg::T7, reg::ZERO, rearm_nz);
+    a.nop();
+    a.addiu(reg::T7, reg::ZERO, 1);
+    a.addiu(reg::T6, reg::T1, 1);
+    a.andi(reg::T6, reg::T6, 0xFFFF);
+    a.bind(rearm_nz);
+    a.sltu(reg::T0, reg::T7, reg::T3);
+    a.beq(reg::T0, reg::ZERO, rearm_next);
+    a.nop();
+    a.mov(reg::T3, reg::T7);
+    a.mov(reg::T4, reg::T6);
+    a.bind(rearm_next);
+    a.addiu(reg::T2, reg::T2, EE_ALARM_SIZE as i16);
+    a.addiu(reg::T5, reg::T5, -1);
+    a.bne(reg::T5, reg::ZERO, rearm_loop);
+    a.nop();
+
+    a.li32(reg::T0, 0x0001_0000);
+    a.beq(reg::T3, reg::T0, rearm_disable);
+    a.nop();
+    a.li32(reg::T0, EE_T3_COMP);
+    a.sw(reg::T4, reg::T0, 0);
+    a.li32(reg::T0, EE_T3_MODE);
+    a.addiu(reg::T1, reg::ZERO, 0x0583); // HBLANK | CUE | CMPE | W1C EQUF
+    a.sw(reg::T1, reg::T0, 0);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(rearm_disable);
+    a.li32(reg::T0, EE_T3_MODE);
+    a.addiu(reg::T1, reg::ZERO, 0x0483); // HBLANK | CUE | W1C EQUF (CMPE=0)
+    a.sw(reg::T1, reg::T0, 0);
+    a.jr(reg::RA);
+    a.nop();
+
+    // Syscalls `18h` / `-18h` / `FCh` / `-FDh` (`SetAlarm` / `iSetAlarm`):
+    // `($a0 = time_hblanks, $a1 = callback(id, time, arg), $a2 = arg) -> id | -1`.
+    // Preserves `$s*` so negative (`iSetAlarm`) calls from IRQ handlers are safe.
+    a.bind(lbl_sys_18);
+    let s18_fail = a.new_label();
+    let s18_found = a.new_label();
+    a.beq(reg::A1, reg::ZERO, s18_fail);
+    a.nop();
+    a.andi(reg::T0, reg::A0, 0xFFFF);
+    let s18_time_ok = a.new_label();
+    a.bne(reg::T0, reg::ZERO, s18_time_ok);
+    a.nop();
+    a.addiu(reg::T0, reg::ZERO, 1);
+    a.bind(s18_time_ok);
+    a.mov(reg::T1, reg::ZERO); // id = 0..31
+    a.li32(reg::T2, EE_ALARM_TABLE_UC);
+    a.addiu(reg::T3, reg::ZERO, EE_ALARM_COUNT as i16);
+    let s18_scan = a.here();
+    a.lw(reg::T4, reg::T2, ALARM_ACTIVE);
+    a.beq(reg::T4, reg::ZERO, s18_found);
+    a.nop();
+    a.addiu(reg::T1, reg::T1, 1);
+    a.addiu(reg::T2, reg::T2, EE_ALARM_SIZE as i16);
+    a.bne(reg::T1, reg::T3, s18_scan);
+    a.nop();
+    a.bind(s18_fail);
+    a.addiu(reg::V0, reg::ZERO, -1);
+    a.jr(reg::RA);
+    a.nop();
+
+    a.bind(s18_found);
+    a.li32(reg::T4, EE_T3_COUNT);
+    a.lw(reg::T5, reg::T4, 0);
+    a.addu(reg::T5, reg::T5, reg::T0);
+    a.andi(reg::T5, reg::T5, 0xFFFF); // target = (now + time) & 0xFFFF
+    a.addiu(reg::T6, reg::ZERO, 1);
+    a.sw(reg::T6, reg::T2, ALARM_ACTIVE);
+    a.sw(reg::T5, reg::T2, ALARM_TARGET);
+    a.sw(reg::A1, reg::T2, ALARM_CB);
+    a.sw(reg::A2, reg::T2, ALARM_ARG);
+    a.sw(reg::T0, reg::T2, ALARM_TIME);
+    // Ensure `INTC_MASK` bit 12 (`Timer3`) is enabled.
+    let s18_t3_en = a.new_label();
+    a.li32(reg::T4, EE_INTC_MASK);
+    a.lw(reg::T5, reg::T4, 0);
+    a.andi(reg::T6, reg::T5, 1 << 12);
+    a.bne(reg::T6, reg::ZERO, s18_t3_en);
+    a.nop();
+    a.addiu(reg::T6, reg::ZERO, 1 << 12);
+    a.sw(reg::T6, reg::T4, 0);
+    a.bind(s18_t3_en);
+    a.mov(reg::V0, reg::T1);
+    a.addiu(reg::SP, reg::SP, -16);
+    a.sw(reg::RA, reg::SP, 0);
+    a.jal(sub_alarm_rearm);
+    a.nop();
+    a.lw(reg::RA, reg::SP, 0);
+    a.addiu(reg::SP, reg::SP, 16);
+    a.jr(reg::RA);
+    a.nop();
+
+    // Syscalls `19h` / `-19h` / `FEh` / `-FFh` (`ReleaseAlarm` / `iReleaseAlarm`):
+    // `($a0 = alarm_id) -> 0 | -1`. Preserves `$s*`.
+    a.bind(lbl_sys_19);
+    let s19_fail = a.new_label();
+    a.sltiu(reg::T0, reg::A0, EE_ALARM_COUNT as i16);
+    a.beq(reg::T0, reg::ZERO, s19_fail);
+    a.nop();
+    a.sll(reg::T1, reg::A0, 5);
+    a.li32(reg::T2, EE_ALARM_TABLE_UC);
+    a.addu(reg::T2, reg::T2, reg::T1);
+    a.lw(reg::T3, reg::T2, ALARM_ACTIVE);
+    a.beq(reg::T3, reg::ZERO, s19_fail);
+    a.nop();
+    a.sw(reg::ZERO, reg::T2, ALARM_ACTIVE);
+    a.mov(reg::V0, reg::ZERO);
+    a.addiu(reg::SP, reg::SP, -16);
+    a.sw(reg::RA, reg::SP, 0);
+    a.jal(sub_alarm_rearm);
+    a.nop();
+    a.lw(reg::RA, reg::SP, 0);
+    a.addiu(reg::SP, reg::SP, 16);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(s19_fail);
+    a.addiu(reg::V0, reg::ZERO, -1);
     a.jr(reg::RA);
     a.nop();
 
@@ -1565,16 +1785,18 @@ pub fn build_ee_kernel() -> EeKernelBuild {
 
     // Compute KSEG1 chain write cursor for slot `(TAIL & 15)`, plus the
     // 1,024-byte inline staging cursor (`slot + 0xC00..0xFFF`, free after the
-    // 64 * 48 = 3,072-byte max descriptor area) used to snapshot small `SMCOM`
-    // command packets (`<= 128 B`) so caller/IRQ stack reuse cannot clobber
-    // queued or asynchronously draining `sceSifSendCmd` / `isceSifSendCmd` data.
+    // 64 * 48 = 3,072-byte max descriptor area) used to snapshot small
+    // descriptors (`<= 256 B`: both `SMCOM` command packets and small RPC
+    // argument payloads) so caller/IRQ stack or shared-buffer reuse cannot
+    // clobber queued or asynchronously draining `sceSifSendCmd` / `sceSifCallRpc`
+    // data before DMAC ch 6 finishes draining the slot.
     a.li32(reg::T0, EE_KERNEL_DATA_UC);
     a.lw(reg::T2, reg::T0, DATA_SIF_TAIL);
     a.andi(reg::T2, reg::T2, EE_SIF_RING_MASK as u16);
     a.sll(reg::T2, reg::T2, 12);
     a.li32(reg::T7, EE_SIF_CHAIN_ADDR);
     a.or(reg::T2, reg::T2, reg::T7); // chain write cursor
-    a.addiu(reg::V1, reg::T2, 0x0C00); // inline SMCOM staging cursor (KSEG1)
+    a.addiu(reg::V1, reg::T2, 0x0C00); // inline staging cursor (KSEG1)
     a.addiu(reg::A2, reg::T2, 0x1000); // exclusive end of slot staging area
     a.mov(reg::T0, reg::A0); // sdd pointer
     let sys77_loop = a.here();
@@ -1585,7 +1807,8 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.srl(reg::T5, reg::T5, 4); // qwc = (size + 15) >> 4
     a.sll(reg::T6, reg::T5, 2); // words = qwc * 4
     // Preserve 16-byte-aligned caller virtual `src` pointer in `$a3` for inline
-    // `SMCOM` packet staging before converting `$t3` to a DMAC physical address.
+    // staging (used directly for SPR `7000_xxxxh`; overridden with KSEG1
+    // physical RAM mirror for main-RAM descriptors below).
     a.addiu(reg::T7, reg::ZERO, -16);
     a.and(reg::A3, reg::T3, reg::T7);
 
@@ -1605,35 +1828,28 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bind(sys77_not_spr);
     a.li32(reg::T7, 0x01FF_FFF0);
     a.and(reg::T3, reg::T3, reg::T7);
+    a.lui(reg::T7, 0xA000);
+    a.or(reg::A3, reg::T3, reg::T7);
     a.bind(sys77_addr_ok);
 
-    // Mask IOP destination address to 24 bits; set END (bit 31) + IRQ (bit 30)
-    // only on descriptors targeting `SMCOM` (SIFCMD/RPC packets that `LOADCORE`
-    // must dispatch before the next command overwrites `SMCOM`) or carrying
-    // `SIF_DMA_ERT` (`0x40`). Raw EE->IOP data transfers (e.g. CRI_ADXI/NUSOUND
-    // streaming buffers) leave END/IRQ clear so IOP ch 10 stays armed continuously.
-    a.li32(reg::T7, 0x00FF_FFFF);
-    a.and(reg::T4, reg::T4, reg::T7);
-    let sys77_set_end_irq = a.new_label();
-    let sys77_not_last_tag = a.new_label();
-    let sys77_not_smcom = a.new_label();
-    a.bne(reg::T4, reg::T9, sys77_not_smcom);
+    // Snapshot any small descriptor (`1..=16` QWs / `<= 256 B`) into this slot's
+    // KSEG1 staging area (`$v1..$a2`) before returning from `SifSetDma`, so
+    // async `sceSifCallRpc` / `sceSifSendCmd` callers that immediately reuse
+    // their send buffer cannot overwrite queued payloads before DMAC ch 6 reads
+    // them.
+    let sys77_no_snapshot = a.new_label();
+    a.beq(reg::T5, reg::ZERO, sys77_no_snapshot);
     a.nop();
-    // Descriptor targets `SMCOM`: snapshot `1..=8` QWs (`<= 128 B`) into this
-    // slot's KSEG1 staging area (`$v1..$a2`) so volatile stack buffers stay
-    // intact until DMAC ch 6 finishes draining the slot.
-    a.beq(reg::T5, reg::ZERO, sys77_set_end_irq);
-    a.nop();
-    a.sltiu(reg::T7, reg::T5, 9);
-    a.beq(reg::T7, reg::ZERO, sys77_set_end_irq);
+    a.sltiu(reg::T7, reg::T5, 17);
+    a.beq(reg::T7, reg::ZERO, sys77_no_snapshot);
     a.nop();
     a.sll(reg::T7, reg::T5, 4); // bytes = qwc * 16
     a.addu(reg::T8, reg::V1, reg::T7); // next staging cursor
     a.sltu(reg::T7, reg::A2, reg::T8); // end < next? (overflow)
-    a.bne(reg::T7, reg::ZERO, sys77_set_end_irq);
+    a.bne(reg::T7, reg::ZERO, sys77_no_snapshot);
     a.nop();
     // Point DMAC `ADDR` at the physical address of `$v1`, copy `$t6` words
-    // from caller virtual `$a3` into uncached `$v1`, and advance `$v1 = $t8`.
+    // from `$a3` into uncached `$v1`, and advance `$v1 = $t8`.
     a.li32(reg::T7, 0x01FF_FFF0);
     a.and(reg::T3, reg::V1, reg::T7);
     a.mov(reg::T7, reg::T6); // remaining words
@@ -1645,9 +1861,19 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.addiu(reg::T7, reg::T7, -1);
     a.bne(reg::T7, reg::ZERO, sys77_cp_loop);
     a.nop();
-    a.beq(reg::ZERO, reg::ZERO, sys77_set_end_irq);
+    a.bind(sys77_no_snapshot);
+
+    // Mask IOP destination address to 24 bits; set END (bit 31) + IRQ (bit 30)
+    // only on descriptors targeting `SMCOM` (SIFCMD/RPC packets that `LOADCORE`
+    // must dispatch before the next command overwrites `SMCOM`) or carrying
+    // `SIF_DMA_ERT` (`0x40`). Raw EE->IOP data transfers (e.g. CRI_ADXI/NUSOUND
+    // streaming buffers) leave END/IRQ clear so IOP ch 10 stays armed continuously.
+    a.li32(reg::T7, 0x00FF_FFFF);
+    a.and(reg::T4, reg::T4, reg::T7);
+    let sys77_set_end_irq = a.new_label();
+    let sys77_not_last_tag = a.new_label();
+    a.beq(reg::T4, reg::T9, sys77_set_end_irq);
     a.nop();
-    a.bind(sys77_not_smcom);
     a.lw(reg::T8, reg::T0, 12); // attr
     a.andi(reg::T8, reg::T8, 0x0040); // SIF_DMA_ERT
     a.beq(reg::T8, reg::ZERO, sys77_not_last_tag);
@@ -2025,6 +2251,8 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         (0x15, lbl_sys_15),
         (0x16, lbl_sys_16),
         (0x17, lbl_sys_17),
+        (0x18, lbl_sys_18),
+        (0x19, lbl_sys_19),
         (0x1A, lbl_sys_14),
         (0x1B, lbl_sys_15),
         (0x1C, lbl_sys_16),
@@ -2082,6 +2310,10 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         (0x7B, lbl_sys_7b),
         (0x7C, lbl_sys_7c),
         (0x7F, lbl_sys_7f),
+        (0xFC, lbl_sys_18),
+        (0xFD, lbl_sys_18),
+        (0xFE, lbl_sys_19),
+        (0xFF, lbl_sys_19),
     ];
     let mut syscall_table = [unimpl_addr; EE_SYSCALL_TABLE_LEN];
     for &(num, lbl) in installed {
@@ -3255,13 +3487,20 @@ mod tests {
                 "patch slot 0x{slot:02X} must remain unimplemented at boot"
             );
         }
-        // Core handlers (`02h`, `70h`, `71h`, `74h`, `76h`..`78h`, `7Ch`) must be populated.
-        for &slot in &[0x02usize, 0x70, 0x71, 0x74, 0x76, 0x77, 0x78, 0x7C] {
+        // Core handlers (`02h`, `18h`, `19h`, `70h`, `71h`, `74h`, `76h`..`78h`, `7Ch`) must be populated.
+        for &slot in &[0x02usize, 0x18, 0x19, 0x70, 0x71, 0x74, 0x76, 0x77, 0x78, 0x7C, 0xFC, 0xFF]
+        {
             assert_ne!(
                 built.syscall_table[slot], unimpl,
                 "syscall slot 0x{slot:02X} must be populated"
             );
         }
+        assert_eq!(built.syscall_table[0x18], built.syscall_table[0xFC]);
+        assert_eq!(built.syscall_table[0x18], built.syscall_table[0xFD]);
+        assert_eq!(built.syscall_table[0x19], built.syscall_table[0xFE]);
+        assert_eq!(built.syscall_table[0x19], built.syscall_table[0xFF]);
+        assert_ne!(built.syscall_table[0x18], built.syscall_table[0x1A]);
+        assert_ne!(built.syscall_table[0x19], built.syscall_table[0x1B]);
     }
 
     #[test]
