@@ -2478,20 +2478,6 @@ impl VkContext {
         unsafe { self.device.cmd_copy_buffer(self.cmd_buf, src, dst, &region) };
     }
 
-    /// Records a multi-region buffer-to-buffer copy between raw handles.
-    pub fn cmd_copy_buffer_regions_raw(
-        &self,
-        src: vk::Buffer,
-        dst: vk::Buffer,
-        regions: &[vk::BufferCopy],
-    ) {
-        if regions.is_empty() {
-            return;
-        }
-        // SAFETY: `src` and `dst` are valid and caller ensures every region fits in both.
-        unsafe { self.device.cmd_copy_buffer(self.cmd_buf, src, dst, regions) };
-    }
-
     /// Acquires ownership of a shared external buffer from `VK_QUEUE_FAMILY_EXTERNAL`
     /// before writing into it via compute shader (`SHADER_WRITE`).
     #[cfg(unix)]

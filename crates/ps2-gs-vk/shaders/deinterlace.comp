@@ -11,7 +11,7 @@ layout(set = 0, binding = 0, std430) readonly buffer VramBuf {
     uint vram[];
 };
 
-layout(set = 0, binding = 1, rgba8) readonly uniform image2D rt_img;
+layout(set = 0, binding = 1) uniform sampler2D rt_img;
 
 layout(set = 0, binding = 2, std430) writeonly buffer OutBuf {
     uint out_rgba[];
@@ -44,6 +44,7 @@ layout(push_constant) uniform Push {
     uint fbw_blocks;    // fbw_blocks
     uint psm;           // 0=CT32, 1=CT24, 2=CT16, 10=CT16S
     uint has_prev;      // bit 0 = prev_opp valid, bit 1 = prev_same valid
+    uint out_stride;    // output row stride in pixels (>= out_width)
 } pc;
 
 const uint BLOCK_32[32] = uint[32](
@@ -98,27 +99,22 @@ vec3 read_vram_rgb(uint x1, uint y1) {
 }
 
 vec3 sample_src(uint sx, uint sy) {
-    ivec2 sz = imageSize(rt_img);
-    uint cx = min(sx, uint(max(sz.x - 1, 0)));
-    uint cy = min(sy, uint(max(sz.y - 1, 0)));
     if (pc.use_rt != 0u) {
-        return imageLoad(rt_img, ivec2(cx, cy)).rgb;
+        ivec2 sz = textureSize(rt_img, 0);
+        uint cx = min(sx, uint(max(sz.x - 1, 0)));
+        uint cy = min(sy, uint(max(sz.y - 1, 0)));
+        return texelFetch(rt_img, ivec2(cx, cy), 0).rgb;
     } else {
         return read_vram_rgb(sx / pc.scale, sy / pc.scale);
     }
 }
 
 vec3 unpack_rgb(uint rgba) {
-    return vec3(
-        float(rgba & 255u),
-        float((rgba >> 8u) & 255u),
-        float((rgba >> 16u) & 255u)
-    ) * (1.0 / 255.0);
+    return unpackUnorm4x8(rgba).rgb;
 }
 
 uint pack_rgba(vec3 rgb) {
-    uvec3 c = uvec3(clamp(round(rgb * 255.0), vec3(0.0), vec3(255.0)));
-    return c.r | (c.g << 8u) | (c.b << 16u) | 0xFF000000u;
+    return packUnorm4x8(vec4(rgb, 1.0));
 }
 
 vec3 sample_field_line(uint sx, uint field_line_1x, uint sub_y, uint scale) {
@@ -167,7 +163,7 @@ void main() {
             // Recording raw field rows into `cur_field` at `(uy >> 1)` avoids `scale`-row
             // sawtooth striping while preserving exact temporal motion-adaptive stabilization.
             uint max_y = max(pc.src_height_px, 1u) - 1u;
-            if ((uy & 1u) == 0u) {
+            if (pc.deinterlace != 1u && (uy & 1u) == 0u) {
                 uint r = uy >> 1u;
                 if (r < pc.src_height_px) {
                     cur_field[r * pc.out_width + ux] = pack_rgba(sample_src(sx, pc.src_y_px + r));
@@ -175,21 +171,37 @@ void main() {
             }
 
             float y_curr = (float(uy) + 0.5 - float(field_parity * scale)) * 0.5 - 0.5;
-            vec3 curr = sample_rt_linear_y(sx, y_curr, max_y);
-
+            bool interior = (y_curr >= 1.0 && y_curr <= float(max_y) - 1.0);
             if (pc.deinterlace == 1u) {
                 // Blend: vertical 0.25 / 0.5 / 0.25 anti-flicker filter across upscaled field rows.
-                vec3 above = sample_rt_linear_y(sx, y_curr - 1.0, max_y);
-                vec3 below = sample_rt_linear_y(sx, y_curr + 1.0, max_y);
+                vec3 above;
+                vec3 curr;
+                vec3 below;
+                if (interior) {
+                    uint y0 = uint(floor(y_curr));
+                    float frac = y_curr - float(y0);
+                    vec3 cm1 = sample_src(sx, pc.src_y_px + (y0 - 1u));
+                    vec3 c0 = sample_src(sx, pc.src_y_px + y0);
+                    vec3 c1 = sample_src(sx, pc.src_y_px + (y0 + 1u));
+                    vec3 c2 = sample_src(sx, pc.src_y_px + min(y0 + 2u, max_y));
+                    above = mix(cm1, c0, frac);
+                    curr = mix(c0, c1, frac);
+                    below = mix(c1, c2, frac);
+                } else {
+                    curr = sample_rt_linear_y(sx, y_curr, max_y);
+                    above = sample_rt_linear_y(sx, y_curr - 1.0, max_y);
+                    below = sample_rt_linear_y(sx, y_curr + 1.0, max_y);
+                }
                 rgb = 0.25 * above + 0.5 * curr + 0.25 * below;
             } else if ((pc.has_prev & 1u) == 0u) {
-                rgb = curr;
+                rgb = sample_rt_linear_y(sx, y_curr, max_y);
             } else if (pc.deinterlace == 2u) {
+                vec3 curr = sample_rt_linear_y(sx, y_curr, max_y);
                 float y_opp = (float(uy) + 0.5 - float((1u - field_parity) * scale)) * 0.5 - 0.5;
                 vec3 opp = sample_hist_linear_y(ux, y_opp, max_y, false);
                 rgb = ((uy & 1u) == field_parity) ? curr : opp;
             } else if ((pc.has_prev & 2u) == 0u) {
-                rgb = curr;
+                rgb = sample_rt_linear_y(sx, y_curr, max_y);
             } else {
                 // Motion-adaptive temporal stabilization on aligned even/odd upscaled fields:
                 // static regions blend the aligned opposite field to remove residual field shimmer,
@@ -198,8 +210,24 @@ void main() {
                 float y_opp = (float(uy) + 0.5 - float((1u - field_parity) * scale)) * 0.5 - 0.5;
                 vec3 prev_opp_c = sample_hist_linear_y(ux, y_opp, max_y, false);
                 vec3 prev_same_c = sample_hist_linear_y(ux, y_curr, max_y, true);
-                vec3 curr_up = sample_rt_linear_y(sx, y_curr - 1.0, max_y);
-                vec3 curr_dn = sample_rt_linear_y(sx, y_curr + 1.0, max_y);
+                vec3 curr;
+                vec3 curr_up;
+                vec3 curr_dn;
+                if (interior) {
+                    uint y0 = uint(floor(y_curr));
+                    float frac = y_curr - float(y0);
+                    vec3 cm1 = sample_src(sx, pc.src_y_px + (y0 - 1u));
+                    vec3 c0 = sample_src(sx, pc.src_y_px + y0);
+                    vec3 c1 = sample_src(sx, pc.src_y_px + (y0 + 1u));
+                    vec3 c2 = sample_src(sx, pc.src_y_px + min(y0 + 2u, max_y));
+                    curr_up = mix(cm1, c0, frac);
+                    curr = mix(c0, c1, frac);
+                    curr_dn = mix(c1, c2, frac);
+                } else {
+                    curr = sample_rt_linear_y(sx, y_curr, max_y);
+                    curr_up = sample_rt_linear_y(sx, y_curr - 1.0, max_y);
+                    curr_dn = sample_rt_linear_y(sx, y_curr + 1.0, max_y);
+                }
                 vec3 lo = min(curr, min(curr_up, curr_dn));
                 vec3 hi = max(curr, max(curr_up, curr_dn));
                 vec3 opp_out = max(lo - prev_opp_c, vec3(0.0)) + max(prev_opp_c - hi, vec3(0.0));
@@ -221,7 +249,7 @@ void main() {
 
             if ((line_1x & 1u) == field_parity) {
                 vec3 curr = sample_field_line(sx, k, sub_y, scale);
-                if (k_raw < src_h_1x) {
+                if (pc.deinterlace != 1u && k_raw < src_h_1x) {
                     cur_field[field_idx] = pack_rgba(curr);
                 }
                 if (pc.deinterlace == 1u) {
@@ -266,5 +294,5 @@ void main() {
         rgb = sample_src(sx, pc.src_y_px + uy);
     }
 
-    out_rgba[uy * pc.out_width + ux] = pack_rgba(rgb);
+    out_rgba[uy * pc.out_stride + ux] = pack_rgba(rgb);
 }
