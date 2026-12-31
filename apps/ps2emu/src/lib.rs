@@ -1175,17 +1175,20 @@ fn advance_frame_deadline(
 }
 
 /// Sleeps until `at`, or until the app pauses the game, wants the machine or shuts down.
-fn wait_until(shared: &Shared, at: Instant) {
+/// Returns `true` if the session remained running uninterrupted through the wait.
+fn wait_until(shared: &Shared, at: Instant) -> bool {
     if at <= Instant::now() {
-        return;
+        let gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        return gate.running && !gate.shutdown && !gate.host_wants_machine;
     }
     let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
     while let Some(remaining) = at.checked_duration_since(Instant::now()) {
         if !gate.running || gate.shutdown || gate.host_wants_machine {
-            return;
+            return false;
         }
         gate = shared.cvar.wait_timeout(gate, remaining).unwrap_or_else(PoisonError::into_inner).0;
     }
+    gate.running && !gate.shutdown && !gate.host_wants_machine
 }
 
 /// What Android is told about the frames: the threads that make one are the worker, the app's own,
@@ -1531,6 +1534,59 @@ fn worker_loop(
         };
 
         let (used_shared, shared_present, dmabuf_present, picture) = published_shared;
+
+        {
+            let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            gate.worker_in_frame = false;
+            if gate.host_wants_machine || !gate.running || gate.shutdown {
+                shared.cvar.notify_all();
+            }
+        }
+
+        // Wake the host when a frame was published. On the initial CPU-readback
+        // Vulkan priming frame (`!used_shared && byte_len == 0`), skip sleeping
+        // and immediately proceed to frame 1.
+        if !used_shared && byte_len == 0 {
+            next_deadline = Instant::now();
+            continue;
+        }
+        let mut publish = true;
+        if let Some(ref feed) = cached_feed
+            && pushed_stereo_frames > 0
+            && feed.capacity() > 0
+        {
+            let target = audio_pace_target(feed.period(), feed.capacity(), samples_per_frame);
+            // Android's compositor evens the pictures out, and holding one back drops frames there.
+            if !cfg!(target_os = "android") && !clock.filling && feed.queued() >= target {
+                let show = frame_began + clock.show_after(frame_began.elapsed(), frame_duration);
+                publish = wait_until(&shared, show);
+            }
+        }
+
+        if !publish {
+            #[cfg(unix)]
+            if let Some(present) = dmabuf_present {
+                shared
+                    .frame
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .dmabuf_released_ids
+                    .push(present.id);
+            }
+            #[cfg(unix)]
+            if let Some(present) = shared_present {
+                shared
+                    .frame
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .released_ids
+                    .push(present.frame.id);
+            }
+            continue;
+        }
+
+        // Publish into `shared.frame` after the `show_after` wait so polling hosts
+        // (such as `emuserver-session`) cannot steal frames ahead of the smoothed schedule.
         #[cfg(any(target_os = "android", target_os = "macos"))]
         if picture.is_some() {
             shared.frame.lock().unwrap_or_else(PoisonError::into_inner).picture = picture;
@@ -1563,33 +1619,6 @@ fn worker_loop(
             frame.width = width;
             frame.height = height;
             frame.ready = true;
-        }
-
-        {
-            let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
-            gate.worker_in_frame = false;
-            if gate.host_wants_machine || !gate.running || gate.shutdown {
-                shared.cvar.notify_all();
-            }
-        }
-
-        // Wake the host when a frame was published. On the initial CPU-readback
-        // Vulkan priming frame (`!used_shared && byte_len == 0`), skip sleeping
-        // and immediately proceed to frame 1.
-        if !used_shared && byte_len == 0 {
-            next_deadline = Instant::now();
-            continue;
-        }
-        if let Some(ref feed) = cached_feed
-            && pushed_stereo_frames > 0
-            && feed.capacity() > 0
-        {
-            let target = audio_pace_target(feed.period(), feed.capacity(), samples_per_frame);
-            // Android's compositor evens the pictures out, and holding one back drops frames there.
-            if !cfg!(target_os = "android") && !clock.filling && feed.queued() >= target {
-                let show = frame_began + clock.show_after(frame_began.elapsed(), frame_duration);
-                wait_until(&shared, show);
-            }
         }
         shared.waker.wake();
         #[cfg(target_os = "android")]
