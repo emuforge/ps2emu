@@ -198,10 +198,17 @@ struct JitContext {
     no_stop_pc: u8,
     /// Whether compiled code has put off a `VCALLMS`, and [`JitContext::bus`] has to run it.
     vu0_call_due: u8,
-    _pad: [u8; 5],
+    /// Latency (7 or 13) of a deferred inline VU0 `VDIV`/`VSQRT`/`VRSQRT`.
+    vu0_fdiv_latency: u8,
+    _pad: [u8; 4],
     /// Its address, and the cycle that it belongs to.
     vu0_call_addr: u32,
+    /// Computed `Q` result of a deferred inline VU0 FDIV.
+    vu0_fdiv_q: u32,
     vu0_call_at: u64,
+    /// Cycle when a deferred inline VU0 FDIV was issued, and when it completes (`0` = none).
+    vu0_fdiv_start_at: u64,
+    vu0_fdiv_ready_at: u64,
     /// [`EeBus::vu0_slice`].
     vu0_slice: u64,
     /// 4 KiB physical RAM page bitmap marking pages that hold compiled blocks.
@@ -317,9 +324,20 @@ impl JitContext {
         bus
     }
 
-    /// Runs a `VCALLMS` that compiled code has put off.
+    /// Flushes a deferred inline VU0 `VDIV`/`VSQRT`/`VRSQRT` into `bus` before
+    /// any external helper or slice exit can observe `vu0.fdiv`.
+    #[inline]
+    fn flush_vu0_fdiv<B: EeBus>(&mut self, bus: &mut B) {
+        if self.vu0_fdiv_ready_at != 0 {
+            self.vu0_fdiv_ready_at = 0;
+            bus.vu0_start_fdiv(self.vu0_fdiv_start_at, self.vu0_fdiv_latency, self.vu0_fdiv_q);
+        }
+    }
+
+    /// Runs a `VCALLMS` that compiled code has put off (and flushes any deferred inline FDIV).
     #[inline]
     fn run_vu0_call<B: EeBus>(&mut self, bus: &mut B) {
+        self.flush_vu0_fdiv(bus);
         if self.vu0_call_due != 0 {
             self.vu0_call_due = 0;
             let called = bus.vu0_call(self.vu0_call_addr as u16, self.vu0_call_at);
@@ -431,8 +449,12 @@ const OFF_COP0_USABLE: i32 = offset_of!(JitContext, cop0_usable) as i32;
 const OFF_EI_DI_ENABLED: i32 = offset_of!(JitContext, ei_di_enabled) as i32;
 const OFF_VU0_BUSY: i32 = offset_of!(JitContext, vu0_busy) as i32;
 const OFF_VU0_CALL_DUE: i32 = offset_of!(JitContext, vu0_call_due) as i32;
+const OFF_VU0_FDIV_LATENCY: i32 = offset_of!(JitContext, vu0_fdiv_latency) as i32;
 const OFF_VU0_CALL_ADDR: i32 = offset_of!(JitContext, vu0_call_addr) as i32;
+const OFF_VU0_FDIV_Q: i32 = offset_of!(JitContext, vu0_fdiv_q) as i32;
 const OFF_VU0_CALL_AT: i32 = offset_of!(JitContext, vu0_call_at) as i32;
+const OFF_VU0_FDIV_START_AT: i32 = offset_of!(JitContext, vu0_fdiv_start_at) as i32;
+const OFF_VU0_FDIV_READY_AT: i32 = offset_of!(JitContext, vu0_fdiv_ready_at) as i32;
 const OFF_VU0_SLICE: i32 = offset_of!(JitContext, vu0_slice) as i32;
 const OFF_NO_STOP_PC: i32 = offset_of!(JitContext, no_stop_pc) as i32;
 const OFF_CODE_PAGES: i32 = offset_of!(JitContext, code_pages) as i32;
@@ -1189,9 +1211,13 @@ impl EeJit {
             vu0_busy: VU0_RUNS,
             no_stop_pc: 1,
             vu0_call_due: 0,
-            _pad: [0; 5],
+            vu0_fdiv_latency: 0,
+            _pad: [0; 4],
             vu0_call_addr: 0,
+            vu0_fdiv_q: 0,
             vu0_call_at: 0,
+            vu0_fdiv_start_at: 0,
+            vu0_fdiv_ready_at: 0,
             vu0_slice: 0,
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
             code_page_summary: [0; 2],
@@ -1944,6 +1970,7 @@ impl EeJit {
                 ctx.pc = pc;
                 ctx.next_pc = ee.next_pc;
                 ctx.in_delay_slot = 0;
+                ctx.vu0_fdiv_ready_at = 0;
                 ctx.exit_reason = EXIT_LIMIT;
                 ctx.smc_phys = 0;
                 ctx.fast_ram_flags = self.cached_fast_flags;
@@ -4327,10 +4354,35 @@ fn emit_inline_insn(
                 let dirty_before = ra.current_dirty_mask();
                 let lbl_helper = a.new_label();
                 let lbl_cop2_done = a.new_label();
-                a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, unless);
-                a.jcc(Cc::Ne, lbl_helper);
+                let is_fdiv_op = fmt >= 0x10
+                    && (w.0 & 0x3F) >= 0x3C
+                    && matches!(
+                        ((w.0 & 3) | (((w.0 >> 6) & 0x1F) << 2)) as u8,
+                        0x38..=0x3A
+                    );
+                let is_vwaitq = fmt >= 0x10
+                    && (w.0 & 0x3F) >= 0x3C
+                    && (((w.0 & 3) | (((w.0 >> 6) & 0x1F) << 2)) as u8) == 0x3B;
+                if (unless & VU0_DIVIDES) != 0 && !is_vcallms(w.0) && fmt != 0x06 {
+                    let other_busy = unless & !VU0_DIVIDES;
+                    if other_busy != 0 {
+                        a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, other_busy);
+                        a.jcc(Cc::Ne, lbl_helper);
+                    }
+                    emit_vu0_fdiv_commit_inline(
+                        a,
+                        cycles_before,
+                        is_fdiv_op || is_vwaitq,
+                        lbl_helper,
+                    );
+                } else {
+                    a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, unless);
+                    a.jcc(Cc::Ne, lbl_helper);
+                }
                 if is_vcallms(w.0) {
                     emit_vu0_call(a, w.0, cycles_before, lbl_helper);
+                } else if is_fdiv_op {
+                    emit_vu0_fdiv_inline(a, w.0, cycles_before, lbl_helper);
                 } else {
                     let skip_flags =
                         guards.fast_math && ((guards.cop2_skip_flags >> cycles_before) & 1 != 0);
@@ -6077,6 +6129,7 @@ fn cop2_inline_unless(word: u32) -> Option<u8> {
                     // VITOF*, VFTOI*, VABS, VNOP, VMOVE, VMR32
                     0x10..=0x17 | 0x1D | 0x2F..=0x31 => Some(MOVES),
                     0x1F => Some(VU0_RUNS | VU0_FLAGS_DUE), // VCLIP
+                    0x38..=0x3A => Some(VU0_RUNS | VU0_DIVIDES), // VDIV, VSQRT, VRSQRT
                     0x3B => Some(VU0_RUNS | VU0_DIVIDES),   // VWAITQ
                     code @ (0x00..=0x2A | 0x2C..=0x2E) => Some(fmac(code)),
                     _ => None,
@@ -6135,6 +6188,150 @@ fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: i32, lbl_helper: Label) 
     a.mov_mr64(Reg::Rbp, OFF_LIMIT, Reg::Rdx);
     a.mov_rr64(Reg::R14, Reg::Rdx);
     a.bind(lbl_keep_limit);
+}
+
+/// Resolves an in-flight deferred inline VU0 FDIV (`VDIV`/`VSQRT`/`VRSQRT`)
+/// without calling `jit_cop2_helper`. When `stall` is true (`VWAITQ`, `VDIV`,
+/// `VSQRT`, `VRSQRT`), advances `R13` to `vu0_fdiv_ready_at` (as long as it
+/// stays strictly below `R14`) before committing `Q` and clearing `I`/`D`.
+/// When `stall` is false (Q-reading FMAC / `CFC2`), commits only if already
+/// ready (`cur >= ready_at`), falling back to `lbl_helper` otherwise.
+fn emit_vu0_fdiv_commit_inline(a: &mut Asm, cycles_before: i32, stall: bool, lbl_helper: Label) {
+    let lbl_done = a.new_label();
+    a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, VU0_DIVIDES);
+    a.jcc(Cc::E, lbl_done);
+    a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_VU0_FDIV_READY_AT);
+    a.test_rr64(Reg::Rax, Reg::Rax);
+    a.jcc(Cc::E, lbl_helper);
+    a.lea_mem(Reg::Rcx, Reg::R13, cycles_before);
+    if stall {
+        let lbl_ready = a.new_label();
+        a.cmp_rr64(Reg::Rcx, Reg::Rax);
+        a.jcc(Cc::Ae, lbl_ready);
+        a.cmp_rr64(Reg::Rax, Reg::R14);
+        a.jcc(Cc::Ae, lbl_helper);
+        a.sub_rr64(Reg::Rax, Reg::Rcx);
+        a.add_rr64(Reg::R13, Reg::Rax);
+        a.bind(lbl_ready);
+    } else {
+        a.cmp_rr64(Reg::Rcx, Reg::Rax);
+        a.jcc(Cc::B, lbl_helper);
+    }
+    // Commit `Q`, clear current `I`/`D` (bits 4..5) while preserving sticky bits,
+    // and clear deferred FDIV state + `VU0_DIVIDES`.
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_Q_PTR);
+    a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_VU0_FDIV_Q);
+    a.mov_mr32(Reg::Rdx, 0, Reg::Rcx);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_STATUS_PTR);
+    a.movzx_rm16(Reg::Rcx, Reg::Rdx, 0);
+    a.and_ri32(Reg::Rcx, !0x0030u32);
+    a.mov_mr16(Reg::Rdx, 0, Reg::Rcx);
+    a.mov_mi64_sext32(Reg::Rbp, OFF_VU0_FDIV_READY_AT, 0);
+    a.movzx_rm8(Reg::Rcx, Reg::Rbp, OFF_VU0_BUSY);
+    a.and_ri32(Reg::Rcx, !u32::from(VU0_DIVIDES));
+    a.mov_mr8(Reg::Rbp, OFF_VU0_BUSY, Reg::Rcx);
+    a.bind(lbl_done);
+}
+
+/// Emits native SSE2 `VDIV` (`0x38`), `VSQRT` (`0x39`), and `VRSQRT` (`0x3A`)
+/// matching `ps2_vu::float::ps2_{div,sqrt,rsqrt}` bit-for-bit on normal
+/// non-zero (and strictly positive for sqrt/rsqrt) inputs whose output stays
+/// within normal PS2 float exponents `1..=254`, deferring the 7/13-cycle
+/// pipeline into `JitContext` with zero `extern "C"` calls.
+fn emit_vu0_fdiv_inline(a: &mut Asm, word: u32, cycles_before: i32, lbl_helper: Label) {
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_SLICE);
+    a.test_rr64(Reg::Rdx, Reg::Rdx);
+    a.jcc(Cc::E, lbl_helper);
+
+    let op2 = ((word & 3) | (((word >> 6) & 0x1F) << 2)) as u8;
+    let fs = ((word >> 11) & 0x1F) as usize;
+    let ft = ((word >> 16) & 0x1F) as usize;
+    let fsf = ((word >> 21) & 3) as usize;
+    let ftf = ((word >> 23) & 3) as usize;
+    let latency: u8 = if op2 == 0x3A { 13 } else { 7 };
+
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU0_VF_PTR);
+    // Load denominator (`ft.ftf`) into `Rcx`.
+    if ft == 0 {
+        if ftf != 3 {
+            // `vf0.xyz == 0.0` (div-by-zero or sqrt(0)): handle via helper.
+            a.jmp(lbl_helper);
+            return;
+        }
+        a.mov_ri32(Reg::Rcx, 0x3F80_0000);
+    } else {
+        a.mov_rm32(Reg::Rcx, Reg::Rdx, (ft as i32) * 16 + (ftf as i32) * 4);
+    }
+
+    if op2 == 0x39 {
+        // VSQRT: require strictly positive normal (`0x0080_0000..0x7F80_0000`).
+        a.mov_rr32(Reg::Rax, Reg::Rcx);
+        a.add_ri32(Reg::Rax, -0x0080_0000);
+        a.cmp_ri32(Reg::Rax, 0x7F00_0000);
+        a.jcc(Cc::Ae, lbl_helper);
+        a.movd_xr(Xmm::Xmm0, Reg::Rcx);
+        a.cvtss2sd_xx(Xmm::Xmm0, Xmm::Xmm0);
+        a.sqrtsd_xx(Xmm::Xmm0, Xmm::Xmm0);
+    } else {
+        // VDIV (`0x38`) or VRSQRT (`0x3A`): load numerator (`fs.fsf`) into `Rax`.
+        if fs == 0 {
+            if fsf != 3 {
+                a.jmp(lbl_helper);
+                return;
+            }
+            a.mov_ri32(Reg::Rax, 0x3F80_0000);
+        } else {
+            a.mov_rm32(Reg::Rax, Reg::Rdx, (fs as i32) * 16 + (fsf as i32) * 4);
+        }
+        // Validate numerator `exp in 1..=254`.
+        a.mov_rr32(Reg::Rdx, Reg::Rax);
+        a.and_ri32(Reg::Rdx, 0x7F80_0000);
+        a.add_ri32(Reg::Rdx, -0x0080_0000);
+        a.cmp_ri32(Reg::Rdx, 0x7F00_0000);
+        a.jcc(Cc::Ae, lbl_helper);
+        // Validate denominator (`exp in 1..=254`, and strictly positive for VRSQRT).
+        a.mov_rr32(Reg::Rdx, Reg::Rcx);
+        if op2 == 0x38 {
+            a.and_ri32(Reg::Rdx, 0x7F80_0000);
+        }
+        a.add_ri32(Reg::Rdx, -0x0080_0000);
+        a.cmp_ri32(Reg::Rdx, 0x7F00_0000);
+        a.jcc(Cc::Ae, lbl_helper);
+
+        a.movd_xr(Xmm::Xmm0, Reg::Rax);
+        a.movd_xr(Xmm::Xmm1, Reg::Rcx);
+        a.cvtss2sd_xx(Xmm::Xmm0, Xmm::Xmm0);
+        a.cvtss2sd_xx(Xmm::Xmm1, Xmm::Xmm1);
+        if op2 == 0x3A {
+            a.sqrtsd_xx(Xmm::Xmm1, Xmm::Xmm1);
+        }
+        a.divsd_xx(Xmm::Xmm0, Xmm::Xmm1);
+    }
+
+    // Validate the exact `f64` exponent BEFORE `cvtsd2ss` (under RZ mode, `cvtsd2ss`
+    // would saturate overflow to `FLT_MAX` instead of PS2 `MAX_MAGNITUDE`):
+    // `exp32 = exp64 - 896` must stay in `1..=254` (`exp64` in `897..=1150`, i.e.
+    // high-word bits `0x3810_0000..=0x47E0_0000`).
+    a.pshufd_xxi(Xmm::Xmm1, Xmm::Xmm0, 0x01);
+    a.movd_rx(Reg::Rcx, Xmm::Xmm1);
+    a.and_ri32(Reg::Rcx, 0x7FF0_0000);
+    a.add_ri32(Reg::Rcx, -0x3810_0000);
+    a.cmp_ri32(Reg::Rcx, 0x0FE0_0000);
+    a.jcc(Cc::Ae, lbl_helper);
+
+    a.cvtsd2ss_xx(Xmm::Xmm0, Xmm::Xmm0);
+    a.movd_rx(Reg::Rax, Xmm::Xmm0);
+
+    // Record deferred FDIV completion in `JitContext` and set `VU0_DIVIDES`.
+    a.mov_mr32(Reg::Rbp, OFF_VU0_FDIV_Q, Reg::Rax);
+    a.lea_mem(Reg::Rcx, Reg::R13, cycles_before);
+    a.mov_mr64(Reg::Rbp, OFF_VU0_FDIV_START_AT, Reg::Rcx);
+    a.add_ri64(Reg::Rcx, i32::from(latency));
+    a.mov_mr64(Reg::Rbp, OFF_VU0_FDIV_READY_AT, Reg::Rcx);
+    a.mov_mi8(Reg::Rbp, OFF_VU0_FDIV_LATENCY, latency);
+    a.movzx_rm8(Reg::Rcx, Reg::Rbp, OFF_VU0_BUSY);
+    a.or_ri32(Reg::Rcx, u32::from(VU0_DIVIDES));
+    a.mov_mr8(Reg::Rbp, OFF_VU0_BUSY, Reg::Rcx);
 }
 
 /// Computes a bitmask of instruction indices in `words` whose COP2 FMAC
@@ -6844,6 +7041,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         let call_at = ctx.vu0_call_at;
         // SAFETY: `bus_ptr` points to `B` for `run_slice`, and `vu0_call_due` was just consumed.
         let bus = unsafe { &mut *ctx.bus_ptr.cast::<B>() };
+        ctx.flush_vu0_fdiv(bus);
         let before_deadline = bus.jit_signal_state().1;
         let rt_idx = Word(raw_word).rt();
         let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
@@ -10945,6 +11143,101 @@ mod tests {
             // `QMFC2.I` path honors that exact deadline identically to non-deferred execution.
             let expected_end = start + 500;
             assert!((expected_end..expected_end + 10).contains(&ee.at), "stopped at {}", ee.at);
+        }
+    }
+
+    #[test]
+    fn jit_inline_sse2_vdiv_vsqrt_vrsqrt_and_vwaitq_match_reference() {
+        // COP2 Special2 FDIV encoding:
+        // op=0x12, CO=1 (bit 25), ftf (bits 24..23), fsf (bits 22..21),
+        // ft (bits 20..16), fs (bits 15..11), op2_hi (bits 10..6), func=0x3C|op2_lo
+        let mk_fdiv = |op2: u32, fs: u32, fsf: u32, ft: u32, ftf: u32| -> u32 {
+            (0x12 << 26)
+                | (1 << 25)
+                | ((ftf & 3) << 23)
+                | ((fsf & 3) << 21)
+                | ((ft & 31) << 16)
+                | ((fs & 31) << 11)
+                | ((op2 >> 2) << 6)
+                | (0x3C | (op2 & 3))
+        };
+        let vwaitq = mk_fdiv(0x3B, 0, 0, 0, 0);
+        // VMULq.xyzw vf3, vf1, Q (dest=0xF, func=0x1C)
+        let vmulq = (0x12 << 26) | (1 << 25) | (0x0F << 21) | (1 << 11) | (3 << 6) | 0x1C;
+        // Jump to `0x8000_2000` (well past `STOP_PC_GUARD` so the block compiles in JIT).
+        let stop_pc = 0x8000_2000u32;
+        let jump_stop = 0x0800_0000 | ((stop_pc >> 2) & 0x03FF_FFFF);
+
+        let mut bus = Vu0MockBus::new();
+        bus.vu0_slice = 512;
+        bus.deadline = Cycle::MAX;
+        let mut jit = EeJit::new().expect("EeJit initializes");
+
+        let cases: &[(u32, u32, u32, u64)] = &[
+            (0x38, 3.5f32.to_bits(), 1.25f32.to_bits(), 7), // VDIV
+            (0x38, (-7.25f32).to_bits(), 0.375f32.to_bits(), 7), // VDIV neg
+            (0x39, 0, 17.75f32.to_bits(), 7),              // VSQRT
+            (0x3A, 2.5f32.to_bits(), 9.25f32.to_bits(), 13), // VRSQRT
+            (0x3A, (-5.0f32).to_bits(), 0.125f32.to_bits(), 13), // VRSQRT neg num
+        ];
+
+        for (idx, &(op2, num, den, latency)) in cases.iter().enumerate() {
+            let base = 0x1000 + (idx as u32) * 0x40;
+            let op = mk_fdiv(op2, 1, 0, 2, 1);
+            // Issue FDIV, 2 NOPs, VWAITQ (stalls latency-3 cycles), VMULq, then jump to stop_pc.
+            bus.write_words(base, &[op, 0, 0, vwaitq, vmulq, jump_stop, 0]);
+            bus.vf[1] = [num, 2.0f32.to_bits(), 3.0f32.to_bits(), 4.0f32.to_bits()];
+            bus.vf[2] = [0, den, 0, 0];
+            bus.vf[3] = [0; 4];
+            bus.q = 0xDEAD_BEEF;
+            // Set current I/D (0x0030) and sticky IS/DS (0x0C00): inline commit must
+            // clear 0x0030 while preserving 0x0C00.
+            bus.status = 0x0C30;
+            let mut ee = Ee::new();
+            ee.cop0.status = status::CU2;
+            ee.pc = 0x8000_0000 | base;
+            ee.next_pc = ee.pc + 4;
+            jit.run_slice(&mut ee, 200, stop_pc, u32::MAX, &mut bus, |_, b| b.deadline);
+
+            let (expected_q, _) = match op2 {
+                0x38 => ps2_vu::float::ps2_div(num, den),
+                0x39 => ps2_vu::float::ps2_sqrt(den),
+                _ => ps2_vu::float::ps2_rsqrt(num, den),
+            };
+            assert_eq!(
+                bus.q, expected_q,
+                "case {idx} op2={op2:#x} Q mismatch (ee.at={} ee.pc={:#x} helper_calls={} vf3={:08x?})",
+                ee.at, ee.pc, bus.helper_calls, bus.vf[3]
+            );
+            assert_eq!(bus.status & 0x0C30, 0x0C00, "case {idx} status I/D flags");
+            // 1 (op) + 2 (nops) + (latency - 3) stall + 1 (vwaitq) + 1 (vmulq) + 2 (j + nop) = latency + 4
+            assert_eq!(ee.at, latency + 4, "case {idx} exact stall cycles");
+            let expected_x = ps2_vu::float::ps2_mul(num, expected_q).0;
+            assert_eq!(bus.vf[3][0], expected_x, "case {idx} VMULq result");
+        }
+        assert_eq!(bus.helper_calls, 0, "normal FDIV + VWAITQ + VMULq must stay 100% inline");
+
+        // Edge cases (div by zero, negative sqrt, overflow) must fall back to helper.
+        for (idx, &(op2, num, den)) in [
+            (0x38u32, 1.0f32.to_bits(), 0.0f32.to_bits()),
+            (0x39, 0, (-4.0f32).to_bits()),
+            (0x38, 1e35f32.to_bits(), 1e-20f32.to_bits()),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let base = 0x1400 + (idx as u32) * 0x40;
+            let op = mk_fdiv(op2, 1, 0, 2, 1);
+            bus.write_words(base, &[op, jump_stop, 0]);
+            bus.vf[1] = [num, 0, 0, 0];
+            bus.vf[2] = [0, den, 0, 0];
+            let before = bus.helper_calls;
+            let mut ee = Ee::new();
+            ee.cop0.status = status::CU2;
+            ee.pc = 0x8000_0000 | base;
+            ee.next_pc = ee.pc + 4;
+            jit.run_slice(&mut ee, 200, stop_pc, u32::MAX, &mut bus, |_, b| b.deadline);
+            assert_eq!(bus.helper_calls, before + 1, "edge case {idx} must hit helper");
         }
     }
 

@@ -396,6 +396,16 @@ impl Asm {
         self.emit(imm);
     }
 
+    pub fn mov_mr8(&mut self, base: Reg, disp: i32, src: Reg) {
+        if src as u8 >= 4 {
+            self.rex_always(false, src.hi(), 0, base.hi());
+        } else {
+            self.rex(false, src.hi(), 0, base.hi());
+        }
+        self.emit(0x88);
+        self.modrm_mem(src.lo(), base, disp);
+    }
+
     pub fn movzx_rm8(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.rex(false, dst.hi(), 0, base.hi());
         self.emit(0x0F);
@@ -1351,6 +1361,34 @@ impl Asm {
         self.emit(0xF3);
         self.emit(0x0F);
         self.emit(0x59);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn cvtss2sd_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0xF3);
+        self.emit(0x0F);
+        self.emit(0x5A);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn cvtsd2ss_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0xF2);
+        self.emit(0x0F);
+        self.emit(0x5A);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn divsd_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0xF2);
+        self.emit(0x0F);
+        self.emit(0x5E);
+        self.modrm_reg(dst as u8, src as u8);
+    }
+
+    pub fn sqrtsd_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.emit(0xF2);
+        self.emit(0x0F);
+        self.emit(0x51);
         self.modrm_reg(dst as u8, src as u8);
     }
 

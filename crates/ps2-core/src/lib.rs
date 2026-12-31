@@ -3359,6 +3359,23 @@ impl EeBus for BusView<'_> {
     }
 
     #[inline]
+    fn vu0_start_fdiv(&mut self, start_at: Cycle, latency: u8, q: u32) {
+        let vu0 = &mut self.vus.vu0;
+        if start_at > vu0.at {
+            if vu0.fmac.is_active() {
+                vu0.fmac.advance_by(
+                    (start_at - vu0.at).min(4),
+                    &mut vu0.mac_flags,
+                    &mut vu0.clip_flags,
+                    &mut vu0.status_flags,
+                );
+            }
+            vu0.at = start_at;
+        }
+        vu0.fdiv.start(latency, q, false, false);
+    }
+
+    #[inline]
     fn vu0_start_and_exec_cop2(
         &mut self,
         call_addr: u16,

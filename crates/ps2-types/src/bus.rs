@@ -263,6 +263,11 @@ pub trait EeBus: Device {
         false
     }
 
+    /// Commits a deferred inline VU0 `VDIV`/`VSQRT`/`VRSQRT` into `vu0.fdiv` at
+    /// `start_at` when compiled code exits or invokes a bus helper before `VWAITQ`.
+    #[inline]
+    fn vu0_start_fdiv(&mut self, _start_at: Cycle, _latency: u8, _q: u32) {}
+
     /// Brings VU0 up to `now` for a `QMTC2.I`, and says whether that can go on without a wait
     /// because no microprogram runs any more. Compiled code then writes the register.
     #[inline]
