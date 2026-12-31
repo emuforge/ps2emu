@@ -193,6 +193,9 @@ pub const STATE_TH_NEXT_EXP_LO: i16 = 0x0CD8;
 /// High 32 bits of the earliest pending `THREADMAN` alarm or `DelayThread` expiration
 /// timestamp (`0x0CDC`).
 pub const STATE_TH_NEXT_EXP_HI: i16 = 0x0CDC;
+/// Highest allocated `THREADMAN` thread ID (`1..=59`, `0x0CE0`), used to bound
+/// scheduler ready-queue scans without traversing unused TCB slots.
+pub const STATE_TH_MAX_TID: i16 = 0x0CE0;
 /// `INTRMANI` per-channel IOP DMA IRQ handler table: 13 entries x 8 bytes
 /// `{ fn, arg }` for DMA channels `0..=12` (`irq 32..=38` -> ch `0..=6` in
 /// `DICR`, `irq 40..=45` -> ch `7..=12` in `DICR2`; `0x0E00..0x0E68`).

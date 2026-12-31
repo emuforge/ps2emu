@@ -17,12 +17,13 @@ use crate::iop_state::{
     IOP_DMA_DICR, IOP_DMA_DICR2, IOP_DMA_SIF1, IOP_I_MASK, IOP_I_STAT, IOP_TMR5_COUNT,
     IOP_TMR5_MODE, STATE_DMA_INTR_TABLE, STATE_EXCEP_TABLE, STATE_INTR_DEPTH, STATE_INTR_TABLE,
     STATE_SIF_DMA_CB_ARG, STATE_SIF_DMA_CB_FN, STATE_TH_ALARM_TABLE, STATE_TH_CUR_TID,
-    STATE_TH_EF_TABLE, STATE_TH_FPL_TABLE, STATE_TH_HAS_TIMERS, STATE_TH_MBX_TABLE,
-    STATE_TH_NEXT_EXP_HI, STATE_TH_NEXT_EXP_LO, STATE_TH_READY_SEQ, STATE_TH_SEMA_TABLE,
-    STATE_TH_SYS_STATUS, STATE_TH_SYSTIME_HI, STATE_TH_SYSTIME_HW_LAST, STATE_TH_SYSTIME_LO,
-    STATE_TH_TCB_TABLE, STATE_TH_TICK_FN, STATE_TH_VPL_TABLE, STATE_TH_WAIT_AUX,
-    STATE_TIMR_ALLOC_MASK, STATE_TIMR_HANDLERS, STATE_VBLANK_END_CNT, STATE_VBLANK_HANDLERS,
-    STATE_VBLANK_POLL_FN, STATE_VBLANK_START_CNT, STATE_VBLANK_STATE, STATE_VBLANK_WAITERS,
+    STATE_TH_EF_TABLE, STATE_TH_FPL_TABLE, STATE_TH_HAS_TIMERS, STATE_TH_MAX_TID,
+    STATE_TH_MBX_TABLE, STATE_TH_NEXT_EXP_HI, STATE_TH_NEXT_EXP_LO, STATE_TH_READY_SEQ,
+    STATE_TH_SEMA_TABLE, STATE_TH_SYS_STATUS, STATE_TH_SYSTIME_HI, STATE_TH_SYSTIME_HW_LAST,
+    STATE_TH_SYSTIME_LO, STATE_TH_TCB_TABLE, STATE_TH_TICK_FN, STATE_TH_VPL_TABLE,
+    STATE_TH_WAIT_AUX, STATE_TIMR_ALLOC_MASK, STATE_TIMR_HANDLERS, STATE_VBLANK_END_CNT,
+    STATE_VBLANK_HANDLERS, STATE_VBLANK_POLL_FN, STATE_VBLANK_START_CNT, STATE_VBLANK_STATE,
+    STATE_VBLANK_WAITERS,
 };
 use crate::irx::{
     EXPORT_NAME_LOADCORE, EXPORT_NAME_SYSMEM, EXPORT_NAME_THBASE, EXPORT_NAME_THEVENT,
@@ -595,6 +596,7 @@ pub fn build_threadman_irx() -> Vec<u8> {
 
     b.asm.addiu(reg::T1, reg::ZERO, 1);
     b.asm.sw(reg::T1, reg::ZERO, STATE_TH_CUR_TID);
+    b.asm.sw(reg::T1, reg::ZERO, STATE_TH_MAX_TID);
     b.asm.sw(reg::T1, reg::ZERO, STATE_TH_READY_SEQ);
 
     b.la_reloc(reg::T0, lbl_tick);
@@ -738,6 +740,15 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.sw(reg::T3, reg::S3, TCB_INIT_PRIO);
     b.asm.sw(reg::ZERO, reg::S3, TCB_CUR_PRIO); // 0 until StartThread
     b.asm.sw(reg::GP, reg::S3, TCB_CTX_GP);
+
+    b.asm.lw(reg::T4, reg::ZERO, STATE_TH_MAX_TID);
+    b.asm.nop();
+    b.asm.sltu(reg::T5, reg::T4, reg::S2);
+    let ct_no_max = b.asm.new_label();
+    b.asm.beq(reg::T5, reg::ZERO, ct_no_max);
+    b.asm.nop();
+    b.asm.sw(reg::S2, reg::ZERO, STATE_TH_MAX_TID);
+    b.asm.bind(ct_no_max);
 
     b.asm.mov(reg::V0, reg::S2); // return tid
     b.asm.beq(reg::ZERO, reg::ZERO, ct_fail_code);
@@ -2398,20 +2409,27 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.mov(reg::T2, reg::ZERO); // best_tid
     b.asm.addiu(reg::T3, reg::ZERO, 0x7FFF); // best_prio
     b.asm.addiu(reg::T4, reg::ZERO, -1); // best_seq
-    b.asm.addiu(reg::T0, reg::ZERO, 1); // tid = 1..=59
+    b.asm.lw(reg::T9, reg::ZERO, STATE_TH_MAX_TID);
+    b.asm.addiu(reg::T1, reg::ZERO, STATE_TH_TCB_TABLE + 128); // &TCB[1] (fills load-delay slot)
+    b.asm.sll(reg::T9, reg::T9, 7);
+    b.asm.addiu(reg::T9, reg::T9, STATE_TH_TCB_TABLE + 128); // &TCB[max_tid + 1]
     let sch_scan = b.asm.here();
-    let sch_next = b.asm.new_label();
+    let sch_check = b.asm.new_label();
     let sch_done = b.asm.new_label();
-    b.asm.sltiu(reg::T5, reg::T0, MAX_THREADS);
-    b.asm.beq(reg::T5, reg::ZERO, sch_done);
-    b.asm.nop();
-    b.asm.sll(reg::T1, reg::T0, 7);
-    b.asm.addiu(reg::T1, reg::T1, STATE_TH_TCB_TABLE);
     b.asm.lw(reg::T5, reg::T1, TCB_STATUS);
-    b.asm.lw(reg::T6, reg::T1, TCB_CUR_PRIO);
-    b.asm.lw(reg::T7, reg::T1, TCB_READY_SEQ);
+    b.asm.addiu(reg::T1, reg::T1, 128); // advance ptr in load-delay slot
     b.asm.andi(reg::T8, reg::T5, (THS_RUN | THS_READY) as u16);
-    b.asm.beq(reg::T8, reg::ZERO, sch_next);
+    b.asm.bne(reg::T8, reg::ZERO, sch_check);
+    b.asm.sltu(reg::T0, reg::T1, reg::T9); // fills branch delay slot
+    let sch_continue = b.asm.here();
+    b.asm.bne(reg::T0, reg::ZERO, sch_scan);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, sch_done);
+    b.asm.nop();
+
+    b.asm.bind(sch_check);
+    b.asm.lw(reg::T6, reg::T1, TCB_CUR_PRIO - 128);
+    b.asm.lw(reg::T7, reg::T1, TCB_READY_SEQ - 128);
     b.asm.nop();
     let sch_take = b.asm.new_label();
     let sch_tie = b.asm.new_label();
@@ -2420,19 +2438,18 @@ pub fn build_threadman_irx() -> Vec<u8> {
     b.asm.nop();
     b.asm.beq(reg::T6, reg::T3, sch_tie);
     b.asm.nop();
-    b.asm.beq(reg::ZERO, reg::ZERO, sch_next);
+    b.asm.beq(reg::ZERO, reg::ZERO, sch_continue);
     b.asm.nop();
     b.asm.bind(sch_tie);
     b.asm.sltu(reg::T8, reg::T7, reg::T4); // ready_seq < best_seq?
-    b.asm.beq(reg::T8, reg::ZERO, sch_next);
+    b.asm.beq(reg::T8, reg::ZERO, sch_continue);
     b.asm.nop();
     b.asm.bind(sch_take);
-    b.asm.mov(reg::T2, reg::T0);
+    b.asm.addiu(reg::T2, reg::T1, -(STATE_TH_TCB_TABLE + 128));
+    b.asm.srl(reg::T2, reg::T2, 7);
     b.asm.mov(reg::T3, reg::T6);
     b.asm.mov(reg::T4, reg::T7);
-    b.asm.bind(sch_next);
-    b.asm.addiu(reg::T0, reg::T0, 1);
-    b.asm.beq(reg::ZERO, reg::ZERO, sch_scan);
+    b.asm.beq(reg::ZERO, reg::ZERO, sch_continue);
     b.asm.nop();
 
     b.asm.bind(sch_done);
@@ -5673,6 +5690,8 @@ mod tests {
         tick_fn: u32,
         /// Helper thread procedures installed in RAM.
         helper_addrs: Vec<u32>,
+        /// Total instructions executed by `call()`.
+        steps: u64,
     }
 
     const HALT_RA: u32 = 0x001E_FFF0;
@@ -5734,6 +5753,7 @@ mod tests {
                 linker,
                 tick_fn: 0,
                 helper_addrs: Vec::new(),
+                steps: 0,
             };
             vm.regs[reg::SP as usize] = IOP_STACK_TOP;
             // Start SYSMEM and THREADMAN.
@@ -5890,6 +5910,7 @@ mod tests {
                     return self.regs[reg::V0 as usize] as i32;
                 }
                 self.step();
+                self.steps += 1;
             }
             panic!("IopTestVm exceeded instruction budget at pc={:#010x}", self.pc);
         }
@@ -9111,6 +9132,79 @@ mod tests {
             rd32(&vm.ram, ictrl_off),
             1,
             "CpuResumeIntr(0) must not clear an already-active I_CTRL=1"
+        );
+    }
+
+    #[test]
+    fn threadman_resched_bounds_scan_by_max_tid_and_preserves_fifo_order() {
+        let mut vm = IopTestVm::new();
+        assert_eq!(
+            vm.r32(STATE_TH_MAX_TID as u32),
+            1,
+            "STATE_TH_MAX_TID must start at 1 after THREADMAN._start"
+        );
+
+        let param = SCRATCH_BASE + 0x100;
+        let log_buf = SCRATCH_BASE + 0x300;
+        let log_cnt = SCRATCH_BASE + 0x2F0;
+        vm.w32(log_cnt, 0);
+
+        // Worker proc: appends `$a0` to `log_buf[log_cnt++]` and exits.
+        let mut a = Assembler::new(0x001D_2000);
+        a.li32(reg::T0, log_cnt);
+        a.lw(reg::T1, reg::T0, 0);
+        a.li32(reg::T2, log_buf); // fills load-delay slot
+        a.sll(reg::T3, reg::T1, 2);
+        a.addu(reg::T2, reg::T2, reg::T3);
+        a.sw(reg::A0, reg::T2, 0);
+        a.addiu(reg::T1, reg::T1, 1);
+        a.sw(reg::T1, reg::T0, 0);
+        a.jr(reg::RA);
+        a.nop();
+        let proc_addr = vm.install_code(0x001D_2000, &a.finish());
+
+        let create = |vm: &mut IopTestVm, prio: u32| -> u32 {
+            vm.w32(param, 0x0200_0000);
+            vm.w32(param + 4, 0);
+            vm.w32(param + 8, proc_addr);
+            vm.w32(param + 12, 0x800);
+            vm.w32(param + 16, prio);
+            let r = vm.call_export("thbase", 0x04, &[param, 0, 0, 0]);
+            assert!(r >= 2, "CreateThread failed: {r}");
+            r as u32
+        };
+
+        let t2 = create(&mut vm, 10);
+        let t3 = create(&mut vm, 20);
+        let t4 = create(&mut vm, 20);
+        assert_eq!((t2, t3, t4), (2, 3, 4));
+        assert_eq!(vm.r32(STATE_TH_MAX_TID as u32), 4);
+
+        // Delete t2 and recreate: slot 2 is reused while STATE_TH_MAX_TID stays 4.
+        assert_eq!(vm.call_export("thbase", 0x05, &[t2, 0, 0, 0]), 0);
+        let t2_reused = create(&mut vm, 10);
+        assert_eq!(t2_reused, 2);
+        assert_eq!(vm.r32(STATE_TH_MAX_TID as u32), 4);
+
+        // Run t4 (prio 20), t3 (prio 20), and t2 (prio 10) from idle Thread 1:
+        // StartThread immediately preempts Thread 1 (prio 126) in call order.
+        assert_eq!(vm.call_export("thbase", 0x06, &[t4, 0x44, 0, 0]), 0);
+        assert_eq!(vm.call_export("thbase", 0x06, &[t3, 0x33, 0, 0]), 0);
+        assert_eq!(vm.call_export("thbase", 0x06, &[t2_reused, 0x22, 0, 0]), 0);
+        assert_eq!(vm.r32(log_cnt), 3);
+        assert_eq!(vm.r32(log_buf), 0x44);
+        assert_eq!(vm.r32(log_buf + 4), 0x33);
+        assert_eq!(vm.r32(log_buf + 8), 0x22);
+
+        // Verify a bounded resched via ChangeThreadPriority(0, 126) does not
+        // scan all 59 TCB slots (old scan took >800 instructions; bounded scan
+        // with STATE_TH_MAX_TID == 4 completes well under 150 steps).
+        let before = vm.steps;
+        assert_eq!(vm.call_export("thbase", 0x0E, &[0, 126, 0, 0]), 0);
+        let elapsed = vm.steps - before;
+        assert!(
+            elapsed < 150,
+            "bounded THREADMAN resched with max_tid=4 took {elapsed} steps (expected < 150)"
         );
     }
 }
