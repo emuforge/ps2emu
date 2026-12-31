@@ -599,6 +599,24 @@ struct SharedFrame {
     picture: Option<forge_app::gpu_picture::Frame>,
 }
 
+#[cfg(unix)]
+impl SharedFrame {
+    /// Queues one Vulkan-exported shared frame for OpenGL presentation in FIFO order.
+    ///
+    /// Once `VulkanGsBackend::render_display_shared` produces a `SharedPresent`,
+    /// the slot's external `ready` semaphore has already been signaled by Vulkan, so
+    /// the frame must always be delivered to `Screen::shared` (never pushed directly
+    /// into `released_ids` without OpenGL signaling `released`).
+    fn enqueue_shared_present(&mut self, present: ps2_gs_vk::SharedPresent) {
+        if !present.new_buffers.is_empty() {
+            self.new_buffers = present.new_buffers;
+            self.pending_shared.clear();
+            self.released_ids.clear();
+        }
+        self.pending_shared.push_back(present.frame);
+    }
+}
+
 /// Debounced memory card snapshot mailbox passed from worker to host via O(1)
 /// `Vec<u8>` buffer swap, avoiding `with_machine()` stalls and 8.25 MiB copies
 /// on the UI thread during gameplay saves.
@@ -681,8 +699,7 @@ fn refresh_frame_after_host_transition(shared: &Shared, machine: &mut Machine) {
             match vk.render_display_shared(circuit, interlaced, odd) {
                 Ok(Some(present)) => {
                     let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                    frame.new_buffers.extend(present.new_buffers);
-                    frame.pending_shared.push_back(present.frame);
+                    frame.enqueue_shared_present(present);
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -1639,14 +1656,19 @@ fn worker_loop(
                     .dmabuf_released_ids
                     .push(present.id);
             }
+            // A `SharedPresent` already transitioned its Vulkan ring slot to
+            // `InUseByHost` and signaled its external `ready` semaphore. Never
+            // push its ID directly into `released_ids` without OpenGL presenting
+            // it, or Vulkan will wait forever on an unsignaled `released` semaphore
+            // two frames later (e.g. when Save State or Pause interrupts `wait_until`).
             #[cfg(unix)]
             if let Some(present) = shared_present {
                 shared
                     .frame
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .released_ids
-                    .push(present.frame.id);
+                    .enqueue_shared_present(present);
+                shared.waker.wake();
             }
             continue;
         }
@@ -1669,12 +1691,7 @@ fn worker_loop(
         #[cfg(unix)]
         if let Some(present) = shared_present {
             let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-            if !present.new_buffers.is_empty() {
-                frame.new_buffers = present.new_buffers;
-                frame.pending_shared.clear();
-                frame.released_ids.clear();
-            }
-            frame.pending_shared.push_back(present.frame);
+            frame.enqueue_shared_present(present);
         }
         #[cfg(not(unix))]
         let _ = shared_present;
