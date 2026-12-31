@@ -467,6 +467,17 @@ impl DmaPeer for EeDmaPort<'_> {
 }
 
 impl Sif {
+    /// Non-mutating EE-side DMA readiness snapshot for `port`.
+    #[inline]
+    #[must_use]
+    pub fn ee_dreq_ready(&self, port: Port) -> bool {
+        match port {
+            Port::Sif0 => self.sif0.available_qwords() > 0,
+            Port::Sif1 => self.sif1.free_qwords() > 0,
+            Port::Sif2 => self.sif2.available_qwords() > 0 || self.sif2.free_qwords() > 0,
+        }
+    }
+
     /// Non-mutating IOP-side DMA readiness snapshot for `port`.
     #[inline]
     #[must_use]

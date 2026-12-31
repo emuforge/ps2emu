@@ -1020,6 +1020,13 @@ impl Bus {
         self.dma_spr_cached = CachedBool(spr);
     }
 
+    /// Bitmask of active external DMA channels currently waiting on DREQ.
+    #[inline]
+    #[must_use]
+    pub const fn dma_waiting_mask(&self) -> u16 {
+        self.dma_waiting_mask.0
+    }
+
     /// Whether any active external DMA channel is currently waiting on DREQ.
     #[inline]
     #[must_use]
@@ -1166,10 +1173,11 @@ impl Bus {
                 self.timers[1].latch_hold();
             }
             if self.dma_runnable_cached.0 {
-                let remaining_active = dmac::advance_with_mask(
+                let (remaining_active, cache_dirty) = dmac::advance_with_masks(
                     &mut self.dmac,
                     &mut self.channels,
                     self.dma_active_mask.0,
+                    self.dma_runnable_mask.0,
                     &mut self.ram,
                     &mut self.scratchpad,
                     &mut self.dma_dirty_pages,
@@ -1177,7 +1185,9 @@ impl Bus {
                     to,
                     peers,
                 );
-                self.refresh_dma_runnable_cache_for_mask(remaining_active);
+                if cache_dirty {
+                    self.refresh_dma_runnable_cache_for_mask(remaining_active);
+                }
             }
             self.at = to;
         } else if sbus_pending {

@@ -4919,15 +4919,28 @@ impl Machine {
                 | self.gs.take_ee_irqs()
                 | self.ipu.take_irqs().take(),
         );
-        let any_waiting = self.bus.any_dma_waiting();
-        let bus_touched = bus_ran || ee_lines.0 != 0 || any_waiting;
-        if ee_lines.0 != 0 || any_waiting {
+        let waiting_mask = self.bus.dma_waiting_mask();
+        let need_poll = if waiting_mask == 0 {
+            false
+        } else if external_peers.is_none()
+            && waiting_mask == (1u16 << (EeChannel::Sif0 as u16))
+        {
+            // Fast-skip polling when only SIF0 is parked waiting on IOP->EE RPCs
+            // and the SIF0 FIFO is still empty (avoids redundant peer construction
+            // and deadline recomputation on every IOP/gfx/VU0 catch-up).
+            self.sif.ee_dreq_ready(ps2_sif::Port::Sif0)
+        } else {
+            true
+        };
+        let mut bus_touched = bus_ran || ee_lines.0 != 0;
+        if ee_lines.0 != 0 || need_poll {
+            let mut woke = false;
             if let Some(peers) = external_peers {
                 if ee_lines.0 != 0 {
                     self.bus.absorb_lines_with_peers(&mut ee_lines, now, peers);
                 }
-                if any_waiting {
-                    self.bus.poll_dma_peers(now, peers);
+                if need_poll {
+                    woke = self.bus.poll_dma_peers(now, peers);
                 }
             } else {
                 let mut internal = MachineDmaPeers {
@@ -4952,19 +4965,26 @@ impl Machine {
                 if ee_lines.0 != 0 {
                     self.bus.absorb_lines_with_peers(&mut ee_lines, now, &mut internal);
                 }
-                if any_waiting {
-                    self.bus.poll_dma_peers(now, &mut internal);
+                if need_poll {
+                    woke = self.bus.poll_dma_peers(now, &mut internal);
                 }
             }
-            gfx_pipe_touched = true;
-            // `poll_dma_peers` may have caught up VIF/VU/GIF/IPU/SIF.
-            vif0_ev = self.vifs.vif0.next_event();
-            if !gfx_away {
-                vif1_ev = self.vifs.vif1.next_event();
-                gif_ev = self.gif.next_event();
+            let polled_gfx =
+                need_poll && (waiting_mask & ((1 << 0) | (1 << 1) | (1 << 2))) != 0;
+            if woke {
+                bus_touched = true;
             }
-            ipu_ev = self.ipu.next_event();
-            sif_ev = self.sif.next_event();
+            if woke || ee_lines.0 != 0 || polled_gfx {
+                gfx_pipe_touched = true;
+                // `poll_dma_peers` may have caught up VIF/VU/GIF/IPU/SIF.
+                vif0_ev = self.vifs.vif0.next_event();
+                if !gfx_away {
+                    vif1_ev = self.vifs.vif1.next_event();
+                    gif_ev = self.gif.next_event();
+                }
+                ipu_ev = self.ipu.next_event();
+                sif_ev = self.sif.next_event();
+            }
         }
 
         if !gfx_away && (self.gif.fifo_len > 0 || self.gif.dir_gs_to_ee) {
