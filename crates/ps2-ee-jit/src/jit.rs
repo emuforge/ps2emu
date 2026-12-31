@@ -527,17 +527,15 @@ const ABI_ARG2: Reg = Reg::R8;
 #[cfg(windows)]
 const ABI_ARG3: Reg = Reg::R9;
 
-/// Number of allocatable host GPR slots for intra-block and self-loop
-/// write-back MIPS GPR register allocation: 2 callee-saved (`R14`, `R15`, which
-/// survive non-GPR-mutating C helpers) plus 4 caller-saved (`R10`, `R11`, `R8`,
-/// `R9`).
-const MAX_ALLOC_SLOTS: usize = 6;
-const ALLOC_REGS: [Reg; MAX_ALLOC_SLOTS] =
-    [Reg::R14, Reg::R15, Reg::R10, Reg::R11, Reg::R8, Reg::R9];
+/// Number of allocatable caller-saved host GPR slots for intra-block and
+/// self-loop write-back MIPS GPR register allocation (`R10`, `R11`, `R8`, `R9`).
+/// `R14` (`limit`) and `R15` (`dispatch_ptr`) stay dedicated across blocks so
+/// block exits, self-loops, and `JR`/`JALR` incur zero extra memory loads.
+const MAX_ALLOC_SLOTS: usize = 4;
+const ALLOC_REGS: [Reg; MAX_ALLOC_SLOTS] = [Reg::R10, Reg::R11, Reg::R8, Reg::R9];
 
-/// Bitmask of caller-saved slots in [`ALLOC_REGS`] (`R10`, `R11`, `R8`, `R9`).
-/// Slots 0 and 1 (`R14`, `R15`) are callee-saved in both System V and Win64.
-const CALLER_SAVED_SLOT_MASK: u8 = 0b0011_1100;
+/// Bitmask of caller-saved slots in [`ALLOC_REGS`] (all 4 slots).
+const CALLER_SAVED_SLOT_MASK: u8 = 0b0000_1111;
 
 /// Write-back intra-block and self-loop MIPS GPR register allocator.
 ///
@@ -842,7 +840,7 @@ impl EeRegAlloc {
         }
 
         let is_self_loop = is_self_loop_candidate && !has_helper_call;
-        let max_slots = if has_r8_r9_scratch { 4 } else { MAX_ALLOC_SLOTS };
+        let max_slots = if has_r8_r9_scratch { 2 } else { MAX_ALLOC_SLOTS };
         let mut ra = Self::empty();
         ra.is_self_loop = is_self_loop;
 
@@ -2933,6 +2931,7 @@ impl EeJit {
                 self.asm.jcc(Cc::E, cstub.stall_limit);
                 self.asm.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
                 self.asm.add_rr64(Reg::R13, Reg::Rdx);
+                self.asm.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
                 self.asm.test_mi8(Reg::Rbp, OFF_VU0_BUSY, unless);
                 self.asm.jcc(Cc::Ne, lbl_helper_post_flush);
                 ra.emit_reload_mask(&mut self.asm, cstub.valid_after & CALLER_SAVED_SLOT_MASK);
@@ -2953,13 +2952,8 @@ impl EeJit {
             self.asm.jcc(Cc::E, cstub.stall_limit);
             self.asm.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
             self.asm.add_rr64(Reg::R13, Reg::Rdx);
-            let fmt = ((cstub.word >> 21) & 0x1F) as u8;
-            let reload = if fmt == 0x02 {
-                cstub.valid_after
-            } else {
-                cstub.valid_after & CALLER_SAVED_SLOT_MASK
-            };
-            ra.emit_reload_mask(&mut self.asm, reload);
+            self.asm.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
+            ra.emit_reload_mask(&mut self.asm, cstub.valid_after);
             guards.fpr.emit_reload_mask(&mut self.asm, cstub.fpr_valid_after);
             self.asm.jmp(cstub.lbl_done);
         }
@@ -3550,8 +3544,8 @@ fn emit_frame_copy(a: &mut Asm, no_stop_pc: bool) {
         a.cmp_mi8_sib(Reg::Rbp, Reg::Rax, 0, OFF_CODE_PAGES, 0);
         a.jcc(Cc::Ne, lbl_block);
     }
-    // At most as many passes as end before limit.
-    a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_LIMIT);
+    // At most as many passes as end before r14.
+    a.mov_rr64(Reg::Rax, Reg::R14);
     a.sub_rr64(Reg::Rax, Reg::R13);
     a.jcc(Cc::Be, lbl_block);
     a.shr_ri32(Reg::Rcx, 3);
@@ -3683,19 +3677,19 @@ fn emit_countdown_fast_forward(
         a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
         a.jcc(Cc::E, lbl_loop_top);
     }
-    a.cmp_rm64(Reg::R13, Reg::Rbp, OFF_LIMIT);
-    a.jcc(Cc::Ae, lbl_loop_top);
+    a.cmp_rr64(Reg::R14, Reg::R13);
+    a.jcc(Cc::Be, lbl_loop_top);
     a.mov_rm64(Reg::Rax, Reg::Rbx, gpr_lo(info.ctr));
     a.cmp_ri64(Reg::Rax, 1);
     a.jcc(Cc::L, lbl_loop_top);
     a.cmp_ri64(Reg::Rax, 0x1000_0000);
     a.jcc(Cc::G, lbl_loop_top);
 
-    // rdx = c0 * block_len; rcx = limit - r13; if rdx > rcx -> partial fast-forward.
+    // rdx = c0 * block_len; rcx = r14 - r13; if rdx > rcx -> partial fast-forward.
     a.mov_rr64(Reg::Rdx, Reg::Rax);
     a.mov_ri32(Reg::Rcx, block_len);
     a.imul_rr64(Reg::Rdx, Reg::Rcx);
-    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_LIMIT);
+    a.mov_rr64(Reg::Rcx, Reg::R14);
     a.sub_rr64(Reg::Rcx, Reg::R13);
     a.cmp_rr64(Reg::Rdx, Reg::Rcx);
     a.jcc(Cc::A, lbl_partial);
@@ -3899,6 +3893,8 @@ fn emit_trampolines(code: &mut CodeMemory, asm: &mut Asm) -> Result<Trampolines,
     asm.mov_rm64(Reg::Rbx, Reg::Rbp, OFF_GPR_PTR);
     asm.mov_rm64(Reg::R12, Reg::Rbp, OFF_RAM_PTR);
     asm.mov_rm64(Reg::R13, Reg::Rbp, OFF_CYCLES);
+    asm.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
+    asm.mov_rm64(Reg::R15, Reg::Rbp, OFF_DISPATCH_PTR);
     asm.jmp_reg(ABI_ARG1);
     code.align(16);
     let enter_ptr = code.push(asm.finish()).ok_or("failed to allocate enter trampoline")?;
@@ -3940,7 +3936,7 @@ fn emit_chain_dispatch_const(
         a.jcc(Cc::E, lbl_limit);
     }
 
-    a.cmp_rm64(Reg::R13, Reg::Rbp, OFF_LIMIT);
+    a.cmp_rr64(Reg::R13, Reg::R14);
     a.jcc(Cc::Ae, lbl_limit);
 
     let site_off = a.jmp_patchable(lbl_uncompiled);
@@ -3991,7 +3987,7 @@ fn emit_chain_dispatch_pair(
         a.bind(lbl_priv_ok);
     }
 
-    a.cmp_rm64(Reg::R13, Reg::Rbp, OFF_LIMIT);
+    a.cmp_rr64(Reg::R13, Reg::R14);
     a.jcc(Cc::Ae, lbl_limit);
 
     a.cmp_ri32(Reg::Rdi, taken_pc as i32);
@@ -4049,18 +4045,17 @@ fn emit_chain_dispatch(a: &mut Asm, no_stop_pc: bool) {
     a.bind(lbl_priv_ok);
 
     // Check cycle budget.
-    a.cmp_rm64(Reg::R13, Reg::Rbp, OFF_LIMIT);
+    a.cmp_rr64(Reg::R13, Reg::R14);
     a.jcc(Cc::Ae, lbl_limit);
 
     // Direct-mapped tag lookup: slot = (edi >> 2) & DISPATCH_MASK; off = slot << 4.
-    a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_DISPATCH_PTR);
     a.mov_rr32(Reg::Rax, Reg::Rdi);
     a.shr_ri32(Reg::Rax, 2);
     a.and_ri32(Reg::Rax, DISPATCH_MASK);
     a.shl_ri64(Reg::Rax, 4);
-    a.cmp_mr32_sib(Reg::Rsi, Reg::Rax, 0, 0, Reg::Rdi);
+    a.cmp_mr32_sib(Reg::R15, Reg::Rax, 0, 0, Reg::Rdi);
     a.jcc(Cc::Ne, lbl_uncompiled);
-    a.jmp_sib(Reg::Rsi, Reg::Rax, 0, 8);
+    a.jmp_sib(Reg::R15, Reg::Rax, 0, 8);
 
     a.bind(lbl_limit);
     a.jmp_mem(Reg::Rbp, exit_at_rdi(EXIT_LIMIT));
@@ -4876,6 +4871,7 @@ fn emit_inline_insn(
                 a.jcc(Cc::E, stall_limit);
                 a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
                 a.add_rr64(Reg::R13, Reg::Rdx);
+                a.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
             }
         }
         op::PREF => {}
@@ -7052,6 +7048,7 @@ fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: i32, lbl_helper: Label) 
     a.jcc(Cc::A, lbl_exact);
     a.mov_mi8(Reg::Rbp, OFF_EXACT_LIMIT, 0);
     a.mov_mr64(Reg::Rbp, OFF_LIMIT, Reg::Rdx);
+    a.mov_rr64(Reg::R14, Reg::Rdx);
     a.jmp(lbl_keep_limit);
     a.bind(lbl_exact);
     a.mov_mi8(Reg::Rbp, OFF_EXACT_LIMIT, 1);
@@ -7060,13 +7057,14 @@ fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: i32, lbl_helper: Label) 
     a.xor_rr32(Reg::Rdx, Reg::Rdx);
     a.bind(lbl_no_underflow);
     a.mov_mr64(Reg::Rbp, OFF_LIMIT, Reg::Rdx);
+    a.mov_rr64(Reg::R14, Reg::Rdx);
     a.bind(lbl_keep_limit);
 }
 
 /// Resolves an in-flight deferred inline VU0 FDIV (`VDIV`/`VSQRT`/`VRSQRT`)
 /// without calling `jit_cop2_helper`. When `stall` is true (`VWAITQ`, `VDIV`,
 /// `VSQRT`, `VRSQRT`), advances `R13` to `vu0_fdiv_ready_at` (as long as it
-/// stays strictly below `ctx.limit`) before committing `Q` and clearing `I`/`D`.
+/// stays strictly below `R14`) before committing `Q` and clearing `I`/`D`.
 /// When `stall` is false (Q-reading FMAC / `CFC2`), commits only if already
 /// ready (`cur >= ready_at`), falling back to `lbl_helper` otherwise.
 fn emit_vu0_fdiv_commit_inline(a: &mut Asm, cycles_before: i32, stall: bool, lbl_helper: Label) {
@@ -7081,7 +7079,7 @@ fn emit_vu0_fdiv_commit_inline(a: &mut Asm, cycles_before: i32, stall: bool, lbl
         let lbl_ready = a.new_label();
         a.cmp_rr64(Reg::Rcx, Reg::Rax);
         a.jcc(Cc::Ae, lbl_ready);
-        a.cmp_rm64(Reg::Rax, Reg::Rbp, OFF_LIMIT);
+        a.cmp_rr64(Reg::Rax, Reg::R14);
         a.jcc(Cc::Ae, lbl_helper);
         a.sub_rr64(Reg::Rax, Reg::Rcx);
         a.add_rr64(Reg::R13, Reg::Rax);
@@ -9010,6 +9008,7 @@ fn emit_read_from_base(
             a.mov_ri32(ABI_ARG1, rt as u32);
             a.lea_mem(ABI_ARG2, Reg::R13, cycles_before);
             a.call_mem(Reg::Rbp, OFF_LQC2_HELPER);
+            a.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
             ra.emit_reload_mask(a, reload_mask & CALLER_SAVED_SLOT_MASK);
             fpr_alloc.emit_reload_mask(a, fpr_reload_mask);
             a.bind(lbl_lqc2_done);
@@ -9176,6 +9175,7 @@ fn emit_write_to_base(
             a.mov_ri32(ABI_ARG1, rt as u32);
             a.lea_mem(ABI_ARG2, Reg::R13, cycles_before);
             a.call_mem(Reg::Rbp, OFF_SQC2_HELPER);
+            a.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
             ra.emit_reload_mask(a, reload_mask & CALLER_SAVED_SLOT_MASK);
             fpr_alloc.emit_reload_mask(a, fpr_reload_mask);
             a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_TMP_ADDR);
@@ -9387,6 +9387,7 @@ fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, fpr_alloc
         if stub.is_store {
             a.test_rr32(Reg::Rax, Reg::Rax);
             a.jcc(Cc::Ne, stub.lbl_io_exit);
+            a.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
         } else {
             let lbl_io_rejoin = a.new_label();
             a.cmp_ri32(Reg::Rax, 1);
@@ -10001,11 +10002,11 @@ fn emit_branch_and_delay(
                     let lbl_stop_chain = a.new_label();
                     a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
                     a.jcc(Cc::E, lbl_stop_chain);
-                    a.cmp_rm64(Reg::R13, Reg::Rbp, OFF_LIMIT);
+                    a.cmp_rr64(Reg::R13, Reg::R14);
                     a.jcc(Cc::B, lbl_loop_top);
                     a.bind(lbl_stop_chain);
                 } else {
-                    a.cmp_rm64(Reg::R13, Reg::Rbp, OFF_LIMIT);
+                    a.cmp_rr64(Reg::R13, Reg::R14);
                     a.jcc(Cc::B, lbl_loop_top);
                     ra.emit_flush_mask(a, dirty_after_ds);
                     fpr_alloc.emit_flush_mask(a, fpr_dirty_after_ds);
@@ -10038,14 +10039,14 @@ fn emit_branch_and_delay(
             }
             a.test_mi8(Reg::Rbp, OFF_EXACT_LIMIT, 1);
             a.jcc(Cc::Ne, lbl_no_poll_ff);
-            a.cmp_rm64(Reg::R13, Reg::Rbp, OFF_LIMIT);
+            a.cmp_rr64(Reg::R13, Reg::R14);
             a.jcc(Cc::Ae, lbl_no_poll_ff);
 
             if ra.is_self_loop {
                 ra.emit_flush_mask(a, dirty_after_ds);
                 fpr_alloc.emit_flush_mask(a, fpr_dirty_after_ds);
             }
-            a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_LIMIT);
+            a.mov_rr64(Reg::Rax, Reg::R14);
             a.sub_rr64(Reg::Rax, Reg::R13);
             a.add_ri64(Reg::Rax, (iter_cycles - 1) as i32);
             a.xor_rr32(Reg::Rdx, Reg::Rdx);
@@ -10069,11 +10070,11 @@ fn emit_branch_and_delay(
                 let lbl_stop_chain = a.new_label();
                 a.test_mi8(Reg::Rbp, OFF_NO_STOP_PC, 1);
                 a.jcc(Cc::E, lbl_stop_chain);
-                a.cmp_rm64(Reg::R13, Reg::Rbp, OFF_LIMIT);
+                a.cmp_rr64(Reg::R13, Reg::R14);
                 a.jcc(Cc::B, lbl_loop_top);
                 a.bind(lbl_stop_chain);
             } else {
-                a.cmp_rm64(Reg::R13, Reg::Rbp, OFF_LIMIT);
+                a.cmp_rr64(Reg::R13, Reg::R14);
                 a.jcc(Cc::B, lbl_loop_top);
             }
             if ra.is_self_loop {

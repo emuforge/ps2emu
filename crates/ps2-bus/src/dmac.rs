@@ -1174,8 +1174,7 @@ fn step_data<P: DmaPeers + ?Sized>(
         && !matches!(ch, EeChannel::SprFrom | EeChannel::SprTo)
         && !channels[idx].mfifo_packet
     {
-        let max_batch: u64 = BATCH_QWORDS as u64;
-        let batch = limit.min(max_batch) as usize;
+        let batch = limit.min(4096) as usize;
         let addr = channels[idx].madr;
         let byte_len = batch * 16;
         if batch > 0
