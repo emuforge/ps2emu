@@ -7,9 +7,9 @@
 //! and the MIPS III/IV & Toshiba TX79 Rev. 2.0 ISA manuals (`ATTRIBUTION.md`).
 
 use crate::ee_kernel::{
-    DATA_CUR_TID, DATA_HEAP_END, DATA_IRQ_DEPTH, DATA_IRQ_RESCHED, DATA_MAIN_STACK_BASE,
-    DATA_NEED_RESCHED, DATA_NEXT_HANDLER_ID, EE_BOOT_STATUS, EE_KERNEL_BASE, EE_KERNEL_DATA_ADDR,
-    EE_MAIN_RAM_SIZE, EE_NULL_PHYS,
+    DATA_BOOT_DONE, DATA_CUR_TID, DATA_HEAP_END, DATA_IRQ_DEPTH, DATA_IRQ_RESCHED,
+    DATA_MAIN_STACK_BASE, DATA_NEED_RESCHED, DATA_NEXT_HANDLER_ID, EE_BOOT_STATUS, EE_KERNEL_BASE,
+    EE_KERNEL_DATA_ADDR, EE_MAIN_RAM_SIZE, EE_NULL_PHYS, EE_SIF_SMFLG,
 };
 use crate::mips::{Assembler, Label, cop0, reg};
 
@@ -587,6 +587,7 @@ pub fn emit_stage3_handlers(
     lbls: &Stage3Labels,
     lbl_restore_eret: Label,
     lbl_launcher_wait: Label,
+    lbl_stage_boot_argv: Label,
 ) {
     let sub_ready_enq_tail = a.new_label();
     let sub_ready_enq_head = a.new_label();
@@ -2472,15 +2473,55 @@ pub fn emit_stage3_handlers(
     a.sw(reg::T0, reg::T3, TCB_ROOT);
 
     // Populate caller's `args` buffer (`$a3`) when non-NULL without touching `$v0`.
+    // When sideloaded via `load_elf_with_bios` (`TCB_ARGC == 0`, full BIOS boot
+    // completed with `DATA_BOOT_DONE == 1`, and IOP booted with `SMFLG & 0x40000`),
+    // lazily stage `BOOT2` from `\SYSTEM.CNF;1` once so titles whose `crt0`
+    // builds IRX paths from `argv[0]` (God of War I/II, Silent Hill 3) receive
+    // the disc boot path just as after `rom0:OSDSYS` -> `LoadExecPS2`.
     a.beq(reg::A3, reg::ZERO, s3c_done);
     a.nop();
     a.lw(reg::T4, reg::T3, TCB_ARGC);
     a.lw(reg::T5, reg::T3, TCB_ARGV);
     let s3c_args_empty = a.new_label();
+    let s3c_have_args = a.new_label();
+    let s3c_skip_lazy = a.new_label();
+    a.blez(reg::T4, s3c_skip_lazy);
+    a.nop();
+    a.bne(reg::T5, reg::ZERO, s3c_have_args);
+    a.nop();
+    a.bind(s3c_skip_lazy);
+    a.li32(reg::T1, EE_KERNEL_DATA_UC);
+    a.lw(reg::T0, reg::T1, DATA_BOOT_DONE);
+    a.addiu(reg::T2, reg::ZERO, 1);
+    a.bne(reg::T0, reg::T2, s3c_args_empty);
+    a.nop();
+    a.li32(reg::T2, EE_SIF_SMFLG);
+    a.lw(reg::T2, reg::T2, 0);
+    a.lui(reg::T6, 0x0004);
+    a.and(reg::T2, reg::T2, reg::T6);
+    a.beq(reg::T2, reg::ZERO, s3c_args_empty);
+    a.nop();
+    a.addiu(reg::T0, reg::ZERO, 3);
+    a.sw(reg::T0, reg::T1, DATA_BOOT_DONE);
+    a.addiu(reg::SP, reg::SP, -32);
+    a.sw(reg::RA, reg::SP, 0);
+    a.sw(reg::V0, reg::SP, 4);
+    a.sw(reg::A3, reg::SP, 8);
+    a.sw(reg::T3, reg::SP, 12);
+    a.jal(lbl_stage_boot_argv);
+    a.nop();
+    a.lw(reg::RA, reg::SP, 0);
+    a.lw(reg::V0, reg::SP, 4);
+    a.lw(reg::A3, reg::SP, 8);
+    a.lw(reg::T3, reg::SP, 12);
+    a.addiu(reg::SP, reg::SP, 32);
+    a.lw(reg::T4, reg::T3, TCB_ARGC);
+    a.lw(reg::T5, reg::T3, TCB_ARGV);
     a.blez(reg::T4, s3c_args_empty);
     a.nop();
     a.beq(reg::T5, reg::ZERO, s3c_args_empty);
     a.nop();
+    a.bind(s3c_have_args);
 
     // Clamp `argc` to 16 entries (matching the 16-slot `argv[16]` table at `+0x04..+0x43`).
     a.sltiu(reg::T0, reg::T4, 17);

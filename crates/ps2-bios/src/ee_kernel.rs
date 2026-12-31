@@ -81,7 +81,7 @@ const DATA_GS_IMR_LO: i16 = 0x10;
 const DATA_GS_IMR_HI: i16 = 0x14;
 const DATA_VSYNC_FLAG_PTR: i16 = 0x18;
 const DATA_VSYNC_CSR_PTR: i16 = 0x1C;
-const DATA_BOOT_DONE: i16 = 0x20;
+pub(crate) const DATA_BOOT_DONE: i16 = 0x20;
 const DATA_SIF_DMA_ID: i16 = 0x24;
 const DATA_SIF_LAST_ID: i16 = 0x28;
 pub(crate) const DATA_CUR_TID: i16 = 0x2C;
@@ -182,7 +182,7 @@ const EE_INTC_MASK: u32 = 0xB000_F010;
 const EE_SIF_MSCOM: u32 = 0xB000_F200;
 const EE_SIF_SMCOM: u32 = 0xB000_F210;
 const EE_SIF_MSFLG: u32 = 0xB000_F220;
-const EE_SIF_SMFLG: u32 = 0xB000_F230;
+pub(crate) const EE_SIF_SMFLG: u32 = 0xB000_F230;
 const EE_GS_SMODE1: u32 = 0xB200_0010;
 const EE_GS_SMODE2: u32 = 0xB200_0020;
 const EE_GS_SRFSH: u32 = 0xB200_0030;
@@ -2214,7 +2214,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // ------------------------------------------------------------------------
     // Stage 3 INTC/DMAC handler, thread, semaphore, and scheduler emitters.
     // ------------------------------------------------------------------------
-    emit_stage3_handlers(&mut a, &s3, lbl_restore_context_eret, lbl_launcher_wait);
+    let lbl_stage_boot_argv = a.new_label();
+    emit_stage3_handlers(
+        &mut a,
+        &s3,
+        lbl_restore_context_eret,
+        lbl_launcher_wait,
+        lbl_stage_boot_argv,
+    );
 
     // ------------------------------------------------------------------------
     // Kernel SIF/CDVDFSV helpers, `LoadExecPS2` (`06h`), `ExecPS2` (`07h`),
@@ -2230,7 +2237,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         lbl_launcher_wait,
         &sif_helpers,
     );
-    emit_osdsys_launcher(&mut a, lbl_osdsys, lbl_launcher_wait, &sif_helpers);
+    emit_osdsys_launcher(&mut a, lbl_osdsys, lbl_launcher_wait, lbl_stage_boot_argv, &sif_helpers);
 
     // ------------------------------------------------------------------------
     // Now all handler labels are bound: emit `lbl_init_table` to populate the
@@ -3217,23 +3224,36 @@ fn emit_sys_06_loadexecps2(
     a.nop();
 }
 
-/// Emits the standalone `rom0:OSDSYS` minimal disc/ELF launcher entered on cold
-/// boot immediately after `boot_ready_addr`.
+/// Emits the shared disc `BOOT2` lookup subroutine, the lazy `SYSCALL 3Ch`
+/// `argv[0]` staging helper (`lbl_stage_boot_argv`), and the standalone
+/// `rom0:OSDSYS` minimal disc/ELF launcher entered on cold boot immediately
+/// after `boot_ready_addr`.
 ///
 /// 1. Queries `CDVDFSV` `80000593h` `fno = 03h` (`sceCdGetDiskType`); if `0`
-///    (no disc), jumps immediately to `launcher_wait_addr`.
+///    (no disc), returns `0` immediately without spinning up the drive.
 /// 2. Searches `\SYSTEM.CNF;1` via `80000597h` and reads 1 sector via `80000595h`.
 /// 3. Parses `BOOT2 = <path>` line-by-line (case-insensitive key, ASCII whitespace
-///    trimmed, ignores PS1 `BOOT`-only configs).
-/// 4. Invokes `SYSCALL 06h` (`LoadExecPS2(boot2_path, 1, &boot2_ptr)`).
+///    trimmed, ignores PS1 `BOOT`-only configs) into `SCRATCH_PATH_UC`.
+/// 4. `rom0:OSDSYS` invokes `SYSCALL 06h` (`LoadExecPS2(boot2_path, 1, &boot2_ptr)`);
+///    `lbl_stage_boot_argv` stages `{ SCRATCH_PATH_UC, 0 }` into the current TCB
+///    and restores clean post-boot EE DMAC/SIF state.
 fn emit_osdsys_launcher(
     a: &mut Assembler,
     lbl_osdsys: Label,
     lbl_launcher_wait: Label,
+    lbl_stage_boot_argv: Label,
     sif: &KernelSifHelpers,
 ) {
-    a.bind(lbl_osdsys);
-    a.li32(reg::SP, EE_DEFAULT_MAIN_SP);
+    let sub_find_disc_boot2 = a.new_label();
+
+    // `sub_find_disc_boot2() -> $v0 = 1 (SCRATCH_PATH_UC populated) | 0`.
+    a.bind(sub_find_disc_boot2);
+    a.addiu(reg::SP, reg::SP, -32);
+    a.sw(reg::RA, reg::SP, 0);
+    a.sw(reg::S0, reg::SP, 4);
+    a.sw(reg::S1, reg::SP, 8);
+    let boot2_miss = a.new_label();
+    let boot2_ret = a.new_label();
 
     // 1. Initialize SIF0/SIF1 and query `sceCdGetDiskType` (`80000593h`, `fno = 03h`).
     a.jal(sif.kernel_sif_init);
@@ -3241,7 +3261,7 @@ fn emit_osdsys_launcher(
     a.li32(reg::A0, SID_CDVDFSV_SCMD);
     a.jal(sif.sif_rpc_bind);
     a.nop();
-    a.beq(reg::V0, reg::ZERO, lbl_launcher_wait);
+    a.beq(reg::V0, reg::ZERO, boot2_miss);
     a.nop();
 
     a.li32(reg::T0, SCRATCH_PAYLOAD_UC);
@@ -3256,7 +3276,7 @@ fn emit_osdsys_launcher(
 
     a.li32(reg::T0, SCRATCH_REPLY_UC);
     a.lw(reg::T1, reg::T0, 0);
-    a.beq(reg::T1, reg::ZERO, lbl_launcher_wait); // no disc -> idle immediately
+    a.beq(reg::T1, reg::ZERO, boot2_miss); // no disc -> return 0 immediately
     a.nop();
 
     // 2. Search `\SYSTEM.CNF;1` via `CDVDFSV` `80000597h`.
@@ -3268,13 +3288,13 @@ fn emit_osdsys_launcher(
     }
     a.jal(sif.cd_search_scratch_path);
     a.nop();
-    a.beq(reg::V0, reg::ZERO, lbl_launcher_wait);
+    a.beq(reg::V0, reg::ZERO, boot2_miss);
     a.nop();
 
     a.li32(reg::T0, SCRATCH_REPLY_UC);
     a.lw(reg::S0, reg::T0, 0); // lsn
     a.lw(reg::S1, reg::T0, 4); // size
-    a.beq(reg::S1, reg::ZERO, lbl_launcher_wait);
+    a.beq(reg::S1, reg::ZERO, boot2_miss);
     a.nop();
 
     // 3. Read 1 sector (`2048` B) of `SYSTEM.CNF` into `SCRATCH_SYSCNF_PHYS`.
@@ -3283,7 +3303,7 @@ fn emit_osdsys_launcher(
     a.li32(reg::A2, SCRATCH_SYSCNF_PHYS);
     a.jal(sif.cd_read_sectors);
     a.nop();
-    a.beq(reg::V0, reg::ZERO, lbl_launcher_wait);
+    a.beq(reg::V0, reg::ZERO, boot2_miss);
     a.nop();
 
     // Guarantee NUL termination at `min(size, 2048)` inside `SCRATCH_SYSCNF_UC`.
@@ -3306,7 +3326,7 @@ fn emit_osdsys_launcher(
     // Skip leading ASCII spaces, tabs, and '\r'.
     let skip_lead = a.here();
     a.lbu(reg::T0, reg::S0, 0);
-    a.beq(reg::T0, reg::ZERO, lbl_launcher_wait);
+    a.beq(reg::T0, reg::ZERO, boot2_miss);
     a.nop();
     let adv_lead = a.new_label();
     a.addiu(reg::T1, reg::ZERO, b' ' as i16);
@@ -3440,7 +3460,7 @@ fn emit_osdsys_launcher(
     a.bind(skip_line);
     let skip_eol = a.here();
     a.lbu(reg::T0, reg::S0, 0);
-    a.beq(reg::T0, reg::ZERO, lbl_launcher_wait);
+    a.beq(reg::T0, reg::ZERO, boot2_miss);
     a.nop();
     a.addiu(reg::S0, reg::S0, 1);
     a.addiu(reg::T1, reg::ZERO, b'\n' as i16);
@@ -3449,8 +3469,99 @@ fn emit_osdsys_launcher(
     a.beq(reg::ZERO, reg::ZERO, line_loop);
     a.nop();
 
-    // 5. Invoke `SYSCALL 06h` (`LoadExecPS2(boot2_path, 1, &boot2_ptr)`).
     a.bind(found_boot2);
+    a.addiu(reg::V0, reg::ZERO, 1);
+    a.beq(reg::ZERO, reg::ZERO, boot2_ret);
+    a.nop();
+
+    a.bind(boot2_miss);
+    a.mov(reg::V0, reg::ZERO);
+
+    a.bind(boot2_ret);
+    a.lw(reg::RA, reg::SP, 0);
+    a.lw(reg::S0, reg::SP, 4);
+    a.lw(reg::S1, reg::SP, 8);
+    a.addiu(reg::SP, reg::SP, 32);
+    a.jr(reg::RA);
+    a.nop();
+
+    // `lbl_stage_boot_argv`: invoked lazily from `SYSCALL 3Ch` (`InitMainThread`)
+    // when a sideloaded disc ELF has `TCB_ARGC == 0`. Populates `TCB[cur_tid]`
+    // with `argc = 1, argv = [SCRATCH_PATH_UC, NULL]` and restores clean EE
+    // DMAC/SIF state before returning to `3Ch`.
+    a.bind(lbl_stage_boot_argv);
+    a.addiu(reg::SP, reg::SP, -16);
+    a.sw(reg::RA, reg::SP, 0);
+    a.jal(sub_find_disc_boot2);
+    a.nop();
+    let sba_cleanup = a.new_label();
+    a.beq(reg::V0, reg::ZERO, sba_cleanup);
+    a.nop();
+
+    a.li32(reg::T0, SCRATCH_ARGV_PTR_UC);
+    a.li32(reg::T1, SCRATCH_PATH_UC);
+    a.sw(reg::T1, reg::T0, 0);
+    a.sw(reg::ZERO, reg::T0, 4);
+
+    a.li32(reg::T2, EE_KERNEL_DATA_UC);
+    a.lw(reg::T3, reg::T2, DATA_CUR_TID);
+    a.sll(reg::T3, reg::T3, 7);
+    a.li32(reg::T4, EE_TCB_TABLE_UC);
+    a.addu(reg::T3, reg::T4, reg::T3);
+    a.addiu(reg::T5, reg::ZERO, 1);
+    a.sw(reg::T5, reg::T3, TCB_ARGC);
+    a.sw(reg::T0, reg::T3, TCB_ARGV);
+
+    // Restore clean EE DMAC ch 5/6, `D_STAT`, `MSCOM`, ring scalars, and `SREG[0]`.
+    a.bind(sba_cleanup);
+    a.li32(reg::T0, EE_D6_CHCR);
+    let sba_wait_d6 = a.here();
+    a.lw(reg::T1, reg::T0, 0);
+    a.andi(reg::T1, reg::T1, 0x0100);
+    a.bne(reg::T1, reg::ZERO, sba_wait_d6);
+    a.nop();
+
+    a.sw(reg::ZERO, reg::T0, 0); // D6_CHCR = 0
+    a.li32(reg::T0, EE_D6_QWC);
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.li32(reg::T0, EE_D6_TADR);
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.li32(reg::T0, EE_D5_CHCR);
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.li32(reg::T0, EE_D5_QWC);
+    a.sw(reg::ZERO, reg::T0, 0);
+    a.li32(reg::T0, EE_D_STAT);
+    a.addiu(reg::T1, reg::ZERO, (1 << 5) | (1 << 6)); // W1C CIS5 | CIS6
+    a.sw(reg::T1, reg::T0, 0);
+    a.li32(reg::T0, EE_SIF_MSCOM);
+    a.sw(reg::ZERO, reg::T0, 0);
+
+    a.li32(reg::T0, EE_KERNEL_DATA_UC);
+    a.addiu(reg::T1, reg::ZERO, 1);
+    a.sw(reg::T1, reg::T0, DATA_SIF_DMA_ID);
+    a.sw(reg::ZERO, reg::T0, DATA_SIF_LAST_ID);
+    a.sw(reg::ZERO, reg::T0, DATA_SIF_HEAD);
+    a.sw(reg::ZERO, reg::T0, DATA_SIF_TAIL);
+
+    a.li32(reg::T0, EE_SIF_SMCOM);
+    a.lw(reg::T1, reg::T0, 0);
+    a.li32(reg::T2, EE_SIF_SREG_UC);
+    a.sw(reg::T1, reg::T2, 0);
+
+    a.lw(reg::RA, reg::SP, 0);
+    a.addiu(reg::SP, reg::SP, 16);
+    a.jr(reg::RA);
+    a.nop();
+
+    // Standalone `rom0:OSDSYS` launcher entry: locate disc `BOOT2` and invoke
+    // `SYSCALL 06h` (`LoadExecPS2(boot2_path, 1, &boot2_ptr)`).
+    a.bind(lbl_osdsys);
+    a.li32(reg::SP, EE_DEFAULT_MAIN_SP);
+    a.jal(sub_find_disc_boot2);
+    a.nop();
+    a.beq(reg::V0, reg::ZERO, lbl_launcher_wait);
+    a.nop();
+
     a.li32(reg::T0, SCRATCH_ARGV_PTR_UC);
     a.li32(reg::T1, SCRATCH_PATH_UC);
     a.sw(reg::T1, reg::T0, 0);

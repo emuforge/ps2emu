@@ -5383,6 +5383,15 @@ pub fn build_vblank_irx() -> Vec<u8> {
         b.asm.jalr(reg::RA, reg::T4);
         b.asm.nop();
         emit_intr_depth_dec(&mut b.asm);
+        // If a `TIMEMANI` compare handler returns a non-zero tick count in `$v0`
+        // (observed on MGS3 `tmr3` returning `0x2d000` and Shadow Hearts `tmr1`
+        // returning `37000` / `count + 0x600`), reprogram hardware compare (`+8`).
+        let skip_rearm_cmp = b.asm.new_label();
+        b.asm.beq(reg::V0, reg::ZERO, skip_rearm_cmp);
+        b.asm.nop();
+        b.asm.li32(reg::T0, tmr_base);
+        b.asm.sw(reg::V0, reg::T0, 8);
+        b.asm.bind(skip_rearm_cmp);
         b.asm.bind(try_ovf);
         b.asm.lw(reg::T4, reg::ZERO, h_off + 8); // ovf_fn
         b.asm.lw(reg::A0, reg::ZERO, h_off + 12); // ovf_arg

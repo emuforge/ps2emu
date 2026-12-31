@@ -95,6 +95,12 @@ pub const EXPORT_NAME_CDVDMAN: &str = "cdvdman";
 pub const EXPORT_NAME_LIBSD: &str = "libsd";
 /// Export-table name for `SDRDRV` (observed in retail `sdrdrv@0x0101` imports).
 pub const EXPORT_NAME_SDRDRV: &str = "sdrdrv";
+/// Export-table name for minimal offline `DEV9` stub (observed in retail `dev9@0x0109` imports).
+pub const EXPORT_NAME_DEV9: &str = "dev9";
+/// Export-table name for minimal offline `NETCNF` stub (observed in retail `netcnf@0x0120` imports).
+pub const EXPORT_NAME_NETCNF: &str = "netcnf";
+/// Export-table name for minimal offline `INETCTL` stub (observed in retail `inetctl@0x0101` imports).
+pub const EXPORT_NAME_INETCTL: &str = "inetctl";
 /// Export-table name for `THREADMAN` basic threading (`ps2tek`, `ps2autotests`).
 pub const EXPORT_NAME_THBASE: &str = "thbase";
 /// Export-table name for `THREADMAN` semaphores (`ps2tek`, `ps2autotests`).

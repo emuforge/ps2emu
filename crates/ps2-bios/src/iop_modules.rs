@@ -3618,9 +3618,18 @@ pub fn build_cdvdfsv_irx() -> Vec<u8> {
     let scmd_ok1 = b.asm.new_label();
     let scmd_ret = b.asm.new_label();
 
-    // fno = 0x00 (provisional test wire) or 0x0B (sceCdApplySCmd): raw S-cmd forwarding.
-    b.asm.beq(reg::A0, reg::ZERO, scmd_raw);
+    // fno = 0x00 (provisional test wire when `send_size >= 8`, else safe ok=1
+    // for short late-SDK status probes such as FFXII `send=4`) or 0x0B
+    // (`sceCdApplySCmd`): raw S-cmd forwarding.
+    let scmd_not_00 = b.asm.new_label();
+    b.asm.bne(reg::A0, reg::ZERO, scmd_not_00);
     b.asm.nop();
+    b.asm.sltiu(reg::T0, reg::A2, 8);
+    b.asm.bne(reg::T0, reg::ZERO, scmd_ok1);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, scmd_raw);
+    b.asm.nop();
+    b.asm.bind(scmd_not_00);
 
     // fno = 0x01: sceCdReadClock -> S-cmd 08h into buf+4, ret=1 at buf+0.
     b.asm.addiu(reg::T0, reg::ZERO, 0x01);

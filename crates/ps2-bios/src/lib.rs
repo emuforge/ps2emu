@@ -54,7 +54,7 @@ const ROMVER_BYTES: &[u8; 16] = b"0100EC20261216\n\0";
 /// Includes `SYSCLIB`, `THREADMAN`, `VBLANK`, `STDIO`, `CDVDMAN`, and
 /// `CDVDFSV` as boot-resident services in strict dependency order so every
 /// boot module resolves its imports immediately (`docs/hw/bios.md`).
-const IOPBTCONF_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nEXCEPMAN\nINTRMANI\nDMACMAN\nTIMEMANI\nSYSCLIB\nTHREADMAN\nVBLANK\nIOMAN\nROMDRV\nSTDIO\nCDVDMAN\nMODLOAD\nSECRMAN\nSIFMAN\nSIFCMD\nLOADFILE\nFILEIO\nCDVDFSV\nEESYNC\n";
+const IOPBTCONF_BYTES: &[u8] = b"@800\nSYSMEM\nLOADCORE\nEXCEPMAN\nINTRMANI\nDMACMAN\nTIMEMANI\nSYSCLIB\nTHREADMAN\nVBLANK\nIOMAN\nROMDRV\nSTDIO\nCDVDMAN\nMODLOAD\nSECRMAN\nSIFMAN\nSIFCMD\nLOADFILE\nFILEIO\nCDVDFSV\nNETSTUB\nEESYNC\n";
 
 /// `IOPBTCON2` reboot script (`ps2tek`, "BIOS IOP REBOOT", "BIOS IOP IOPBOOT").
 const IOPBTCON2_BYTES: &[u8] =
@@ -137,6 +137,7 @@ pub fn build() -> BiosBuild {
         RomFile { name: "SIFCMD", data: iop_kernel::build_sifcmd_irx() },
         RomFile { name: "LOADFILE", data: iop_kernel::build_loadfile_irx() },
         RomFile { name: "FILEIO", data: iop_kernel::build_fileio_irx() },
+        RomFile { name: "NETSTUB", data: iop_kernel::build_netstubs_irx() },
         RomFile { name: "EESYNC", data: iop_kernel::build_eesync_irx() },
         RomFile { name: "SIO2MAN", data: iop_modules::build_sio2man_irx() },
         RomFile { name: "PADMAN", data: iop_modules::build_padman_irx() },
@@ -955,6 +956,122 @@ mod tests {
         assert_eq!(
             thsemap_patched, 4,
             "SIFCMD must link CreateSema/DeleteSema/iSignalSema/WaitSema from thsemap"
+        );
+    }
+
+    #[test]
+    fn wave_p4_3_sifcmd_buf_loadfile_yield_fileio_heap_queries_and_netstubs_emitted() {
+        let mut ram = vec![0u8; iop_state::IOP_RAM_SIZE as usize];
+        let rd32 =
+            |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let find_magic = |buf: &[u8], base: u32, magic: u32| -> Vec<u32> {
+            (0..buf.len().saturating_sub(20))
+                .step_by(4)
+                .filter(|&off| rd32(buf, off) == magic)
+                .map(|off| base + off as u32)
+                .collect()
+        };
+
+        let sysmem = irx::relocate_irx_elf(&iop_kernel::build_sysmem_irx(), 0x0001_0000)
+            .expect("SYSMEM relocates");
+        let thman = irx::relocate_irx_elf(&iop_threadman::build_threadman_irx(), 0x0001_4000)
+            .expect("THREADMAN relocates");
+        let sifcmd = irx::relocate_irx_elf(&iop_kernel::build_sifcmd_irx(), 0x0002_8000)
+            .expect("SIFCMD relocates");
+        let loadfile = irx::relocate_irx_elf(&iop_kernel::build_loadfile_irx(), 0x0003_4000)
+            .expect("LOADFILE relocates");
+        let fileio = irx::relocate_irx_elf(&iop_kernel::build_fileio_irx(), 0x0003_C000)
+            .expect("FILEIO relocates");
+        let netstubs = irx::relocate_irx_elf(&iop_kernel::build_netstubs_irx(), 0x0004_4000)
+            .expect("NETSTUB relocates");
+
+        for rel in [&sysmem, &thman, &sifcmd, &loadfile, &fileio, &netstubs] {
+            let b = rel.load_base as usize;
+            ram[b..b + rel.image.len()].copy_from_slice(&rel.image);
+        }
+
+        let mut linker = irx::LoadCoreLinker::default();
+        for rel in [&sysmem, &thman, &sifcmd, &netstubs] {
+            for exp in find_magic(&rel.image, rel.load_base, irx::EXPORT_MAGIC) {
+                assert!(linker.register_export(&mut ram, exp));
+            }
+        }
+
+        // 1. SIFCMD exports `08h` (`sceSifSetCmdBuffer`) and `09h` (`sceSifSetSysCmdBuffer`).
+        let sc_exp = find_magic(&sifcmd.image, sifcmd.load_base, irx::EXPORT_MAGIC)[0] as usize;
+        let sc_unimpl = rd32(&ram, sc_exp + 20 + 4);
+        assert_ne!(rd32(&ram, sc_exp + 20 + 0x08 * 4), sc_unimpl, "SIFCMD 08h exported");
+        assert_ne!(rd32(&ram, sc_exp + 20 + 0x09 * 4), sc_unimpl, "SIFCMD 09h exported");
+
+        // 2. LOADFILE links all 4 `thbase` stubs (`04h`, `06h`, `0Eh` ChangeThreadPriority, `14h`).
+        let lf_th_imps: Vec<u32> =
+            find_magic(&loadfile.image, loadfile.load_base, irx::IMPORT_MAGIC)
+                .into_iter()
+                .filter(|&imp| &ram[imp as usize + 12..imp as usize + 20] == b"thbase\0\0")
+                .collect();
+        let lf_th_patched: usize =
+            lf_th_imps.into_iter().map(|imp| linker.link_import(&mut ram, imp)).sum();
+        assert_eq!(lf_th_patched, 4, "LOADFILE must link thbase 04h/06h/0Eh/14h");
+
+        // 3. FILEIO links all 4 `sysmem` stubs (`04h`, `05h`, `07h`, `08h`) for IOP Heap `fno=5/6`.
+        let fio_sm_imps: Vec<u32> = find_magic(&fileio.image, fileio.load_base, irx::IMPORT_MAGIC)
+            .into_iter()
+            .filter(|&imp| &ram[imp as usize + 12..imp as usize + 20] == b"sysmem\0\0")
+            .collect();
+        let fio_sm_patched: usize =
+            fio_sm_imps.into_iter().map(|imp| linker.link_import(&mut ram, imp)).sum();
+        assert_eq!(fio_sm_patched, 4, "FILEIO must link sysmem 04h/05h/07h/08h");
+
+        // 4. NETSTUB exports `dev9`, `netcnf`, and `inetctl` at version `0x0100`
+        //    so higher-minor game IRXs (`0x0109`, `0x0120`, `0x0101`) override them cleanly.
+        for (lib, slots) in [
+            ("dev9", &[0x04usize, 0x05, 0x07, 0x08, 0x09, 0x0C, 0x0D][..]),
+            ("netcnf", &[0x0D, 0x0E, 0x10][..]),
+            ("inetctl", &[0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A][..]),
+        ] {
+            let tbl = *linker
+                .exports
+                .iter()
+                .find(|&&e| {
+                    let s = &ram[e as usize + 12..e as usize + 20];
+                    let end = s.iter().position(|&b| b == 0).unwrap_or(8);
+                    &s[..end] == lib.as_bytes()
+                })
+                .unwrap_or_else(|| panic!("missing NETSTUB export `{lib}`"));
+            assert_eq!(
+                rd32(&ram, tbl as usize + 8) & 0xFFFF,
+                0x0100,
+                "{lib} version must be 0x0100"
+            );
+            let unimpl = rd32(&ram, tbl as usize + 20 + 4);
+            for &slot in slots {
+                assert_ne!(
+                    rd32(&ram, tbl as usize + 20 + slot * 4),
+                    unimpl,
+                    "{lib} slot {slot:#x} must be populated"
+                );
+            }
+        }
+
+        // 5. ROM includes `NETSTUB` in `ROMDIR` and `IOPBTCONF`.
+        let bios = build();
+        let (_, entries) = romdir::parse_romdir(&bios.rom).expect("ROMDIR parses");
+        assert!(entries.iter().any(|e| e.name == "NETSTUB"), "NETSTUB missing from ROMDIR");
+        let btconf_entry = entries.iter().find(|e| e.name == "IOPBTCONF").expect("IOPBTCONF");
+        let start = btconf_entry.offset;
+        let end = start + btconf_entry.file_size as usize;
+        let btconf = std::str::from_utf8(&bios.rom[start..end]).expect("IOPBTCONF utf8");
+        assert!(btconf.lines().any(|l| l == "NETSTUB"), "NETSTUB missing from IOPBTCONF");
+
+        // 6. VBLANK timer compare loop reprograms `TMR_COMP` (`sw $v0, 8($t0)`) on non-zero return.
+        let vblank = irx::relocate_irx_elf(&iop_threadman::build_vblank_irx(), 0x0005_0000)
+            .expect("VBLANK relocates");
+        let vb_words: Vec<u32> =
+            vblank.image.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let sw_v0_8_t0 = 0xAD02_0008u32;
+        assert!(
+            vb_words.contains(&sw_v0_8_t0),
+            "VBLANK timer compare poll must reprogram TMR_COMP from handler return $v0"
         );
     }
 }
