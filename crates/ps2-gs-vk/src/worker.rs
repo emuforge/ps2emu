@@ -1148,9 +1148,7 @@ impl GpuWorker {
 
     /// Has slot `s` read what is in the batch's lists. A list that is in a buffer of the
     /// batch changes places with the slot's, which the GPU is done with, and any other one is
-    /// copied. Write-only lists (`VTX`, `IDX`, `META`, `VRAM`) stream straight into any
-    /// persistently mapped Vulkan upload buffer (cached or write-combined); `CLUT` requires
-    /// host-cached memory because the EE thread hashes and compares it on reads.
+    /// copied. The batch gets lent memory for its next lists where the host reads it fast.
     fn take_uploads(&mut self, s: usize, batch: &mut FrameBatch) -> Result<(), String> {
         self.wait_slot_if_in_flight(s)?;
         for (k, (list, spare)) in batch.lists().into_iter().enumerate() {
