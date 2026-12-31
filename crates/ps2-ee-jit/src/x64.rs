@@ -1336,6 +1336,22 @@ impl Asm {
         self.modrm_reg(src as u8, dst.lo());
     }
 
+    pub fn movq_xr(&mut self, dst: Xmm, src: Reg) {
+        self.emit(0x66);
+        self.rex(true, 0, 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0x6E);
+        self.modrm_reg(dst as u8, src.lo());
+    }
+
+    pub fn movq_rx(&mut self, dst: Reg, src: Xmm) {
+        self.emit(0x66);
+        self.rex(true, 0, 0, dst.hi());
+        self.emit(0x0F);
+        self.emit(0x7E);
+        self.modrm_reg(src as u8, dst.lo());
+    }
+
     pub fn ucomiss_xm(&mut self, a: Xmm, base: Reg, disp: i32) {
         self.rex(false, 0, 0, base.hi());
         self.emit(0x0F);
