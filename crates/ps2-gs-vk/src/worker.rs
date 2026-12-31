@@ -243,8 +243,8 @@ const MAX_CACHED_TEXTURES: usize = 256;
 
 /// Maximum number of idle `VkImage` textures retained in the size-bucketed pool
 /// to avoid per-frame `vkAllocateMemory` / `vkFreeMemory` kernel ioctls when
-/// titles stream dynamic textures through VRAM.
-const MAX_POOLED_TEXTURES: usize = 256;
+/// titles stream dynamic textures across two in-flight pipelined frames.
+const MAX_POOLED_TEXTURES: usize = 512;
 
 struct PooledTex {
     image: Image2D,

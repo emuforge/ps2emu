@@ -2083,7 +2083,7 @@ impl GsBackend for VulkanGsBackend {
         // Resolve PS2 `ATE` + `AFAIL` into 1 pass (fast path) or 2 exact passes
         // (`(ate_discard, atst, depth_write, color_mask)`).
         let (pass1, pass2) = resolve_alpha_test_passes(test, base_depth_write, base_color_mask);
-        let (ate_discard, atst_p1, depth_write, color_mask) = pass1;
+        let (ate_discard, atst_p1, depth_write, base_pass1_color_mask) = pass1;
 
         // Decode PS2 ALPHA blending equation `((A - B) * C) >> 7 + D`.
         let (alpha_a, alpha_b, alpha_c, alpha_d, alpha_fix) = prim.ctx.alpha_params();
@@ -2092,26 +2092,58 @@ impl GsBackend for VulkanGsBackend {
         let last_a = vertices[vertices.len() - 1].a;
         let vertex_alpha = !prim.attrs.textured || !tex0.tcc_rgba;
         let one_alpha = !prim.attrs.gouraud || vertices.iter().all(|v| v.a == last_a);
+
+        // When `ALPHA` computes `((A - B) * As) >> 7 + Cd` with `PABE = 0` and pixel
+        // alpha is provably 0 (`v.a == 0` everywhere, and either untextured, `TCC = 0`,
+        // or `TFX = MODULATE`), `RGB_out == Cd` regardless of texture contents. With no
+        // Z write and no alpha-test discard, drop pure no-ops or write alpha-only
+        // without sampling textures or blending RGB.
+        let zero_a_rgb_noop_state = prim.attrs.alpha_blend
+            && (prim.pabe & 1) == 0
+            && alpha_c == 0
+            && alpha_d == 1
+            && !depth_write
+            && pass2.is_none()
+            && !ate_discard
+            && (!prim.attrs.textured || !tex0.tcc_rgba || tex0.tfx == 0);
+        let zero_a_prim = zero_a_rgb_noop_state && one_alpha && last_a == 0;
+        if zero_a_prim && ((base_pass1_color_mask & 8) == 0 || fb_psm == Psm::Ct24) {
+            self.next_lane = None;
+            return true;
+        }
+        let color_mask = if zero_a_prim { 8u8 } else { base_pass1_color_mask };
+        let eff_textured = prim.attrs.textured && !zero_a_prim;
+        let eff_alpha_blend = prim.attrs.alpha_blend && !zero_a_prim;
+        let eff_fog = prim.attrs.fog && !zero_a_prim;
+        let sampled_rt = if zero_a_prim { None } else { sampled_rt };
+
         let known_c = match alpha_c {
             2 => Some(alpha_fix),
             0 if vertex_alpha && one_alpha => Some(last_a),
             _ => None,
         };
-        let shaded = if prim.attrs.alpha_blend && prim.pabe & 1 == 0 {
+        let shaded = if eff_alpha_blend && prim.pabe & 1 == 0 {
             shaded_blend(alpha_a, alpha_b, alpha_c, alpha_d, known_c)
         } else {
             None
         };
         let source_form = shaded.map_or(SourceForm::Color, |blend| blend.source);
         // The next triangle can only join this one's run if its alpha blends alike.
-        let alpha_rule = if (alpha_a, alpha_b, alpha_c, alpha_d) != (0, 1, 0, 1) || !vertex_alpha {
-            AlphaRule::Any
-        } else if one_alpha && last_a > 0x80 {
-            AlphaRule::Is(last_a)
+        let alpha_rule = if zero_a_prim {
+            AlphaRule::Is(0)
         } else {
-            AlphaRule::UpTo80
+            let base_rule = if (alpha_a, alpha_b, alpha_c, alpha_d) != (0, 1, 0, 1)
+                || !vertex_alpha
+            {
+                AlphaRule::Any
+            } else if one_alpha && last_a > 0x80 {
+                AlphaRule::Is(last_a)
+            } else {
+                AlphaRule::UpTo80
+            };
+            if zero_a_rgb_noop_state { base_rule.exclude_zero() } else { base_rule }
         };
-        let (blend_kind, alpha_scale_src, blend_fix) = if !prim.attrs.alpha_blend {
+        let (blend_kind, alpha_scale_src, blend_fix) = if !eff_alpha_blend {
             (0u8, false, 1.0f32)
         } else if let Some(blend) = shaded {
             (blend.kind, matches!(blend.kind, 32 | 34), blend.constant)
@@ -2126,7 +2158,7 @@ impl GsBackend for VulkanGsBackend {
         let aniso = if bilinear && !prim.attrs.use_uv { self.config.anisotropy } else { 1 };
 
         // Allocate CLUT snapshot slot if this draw uses an indexed texture.
-        let clut_slot = if prim.attrs.textured && tex0.psm.is_indexed() {
+        let clut_slot = if eff_textured && tex0.psm.is_indexed() {
             self.alloc_clut_slot(clut)
         } else {
             0
@@ -2143,8 +2175,12 @@ impl GsBackend for VulkanGsBackend {
         let ta1 = ((prim.texa >> 32) & 0xFF) as u32;
         let aem = ((prim.texa >> 15) & 1) as u32;
 
-        let tex_cache = if !tex_is_hot
-            && prim.attrs.textured
+        // Streaming VRAM pages bypass `TextureCache` only for large textures
+        // (> 256x256) where per-frame decode outweighs software-swizzled SSBO
+        // sampling; small/medium textures stay in the pooled hardware cache.
+        let small_streaming_tex = u64::from(tex0.width) * u64::from(tex0.height) <= 65_536;
+        let tex_cache = if (!tex_is_hot || small_streaming_tex)
+            && eff_textured
             && sampled_rt.is_none()
             && clamp.wms <= 1
             && clamp.wmt <= 1
@@ -2192,7 +2228,7 @@ impl GsBackend for VulkanGsBackend {
             | (u32::from(tex0.tcc_rgba) << 27)
             | ((u32::from(tex0.tfx) & 3) << 28)
             | (u32::from(prim.attrs.use_uv) << 30)
-            | (u32::from(prim.attrs.textured) << 31);
+            | (u32::from(eff_textured) << 31);
         let w1 = (tex0.width & 0xFFFF) | ((tex0.height & 0xFFFF) << 16);
         let w2 = u32::from(clamp.wms & 3)
             | (u32::from(clamp.wmt & 3) << 2)
@@ -2206,7 +2242,7 @@ impl GsBackend for VulkanGsBackend {
             | ((csa_off & 0x1FF) << 20)
             | (u32::from(is_16bit_clut) << 29)
             | (((prim.colclamp & 1) as u32) << 30)
-            | (u32::from(prim.attrs.fog) << 31);
+            | (u32::from(eff_fog) << 31);
         let w4 = ta0
             | (ta1 << 8)
             | (aem << 16)
@@ -2215,7 +2251,7 @@ impl GsBackend for VulkanGsBackend {
             | (u32::from(test.afail & 3) << 21)
             | (u32::from(test.aref) << 24);
         let w5 = ((prim.fogcol as u32) & 0x00FF_FFFF)
-            | (u32::from(prim.attrs.alpha_blend) << 24)
+            | (u32::from(eff_alpha_blend) << 24)
             | (u32::from(alpha_scale_src) << 25)
             | (((prim.pabe & 1) as u32) << 26)
             | (((prim.scanmsk & 3) as u32) << 27)
@@ -2367,8 +2403,8 @@ impl GsBackend for VulkanGsBackend {
         // up for it. Only the second pass writes Z and alpha, which the first reads.
         let doubled = matches!(blend_kind, 10 | 22) && pass2.is_none();
         let allow_discard = ate_discard || (prim.scanmsk & 3) >= 2;
-        let allow_fog_form = prim.attrs.fog || source_form != SourceForm::Color;
-        let shader_variant = if !prim.attrs.textured {
+        let allow_fog_form = eff_fog || source_form != SourceForm::Color;
+        let shader_variant = if !eff_textured {
             if allow_discard || allow_fog_form { 2 } else { 1 }
         } else if sampled_rt.is_some() {
             if allow_discard { 10 } else { 9 }
@@ -2723,6 +2759,7 @@ struct ShadedBlend {
 enum AlphaRule {
     Any,
     UpTo80,
+    Range(u8, u8),
     Is(u8),
 }
 
@@ -2732,8 +2769,16 @@ impl AlphaRule {
         match self {
             Self::Any => (0, 255),
             Self::UpTo80 => (0, 0x80),
+            Self::Range(lo, hi) => (lo, hi),
             Self::Is(alpha) => (alpha, alpha),
         }
+    }
+
+    /// Raises the minimum allowed alpha to `1` so zero-alpha triangles break out
+    /// of the lane and enter the zero-alpha RGB no-op fast path.
+    fn exclude_zero(self) -> Self {
+        let (lo, hi) = self.range();
+        if lo == 0 && hi > 0 { Self::Range(1, hi) } else { self }
     }
 }
 
@@ -4974,8 +5019,12 @@ mod tests {
             }
             let _ = gs.prepare_display_backend();
         };
-        let draw_tex = |gs: &mut Gs, page: u64| {
-            gs.write_reg(reg::TEX0_1, (page * 32) | (1u64 << 14) | (6u64 << 26) | (5u64 << 30), 0);
+        let draw_tex = |gs: &mut Gs, page: u64, tw_log2: u64, th_log2: u64| {
+            gs.write_reg(
+                reg::TEX0_1,
+                (page * 32) | (1u64 << 14) | (tw_log2 << 26) | (th_log2 << 30),
+                0,
+            );
             gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8), 0);
             gs.write_reg(reg::UV, 0, 0);
             gs.write_reg(reg::XYZ2, 0, 0);
@@ -4989,23 +5038,31 @@ mod tests {
         upload_64x32(&mut gs, 320, 0x8044_5566_8044_5566);
         upload_64x32(&mut gs, 320, 0x8077_8899_8077_8899);
 
-        draw_tex(&mut gs, 300);
-        draw_tex(&mut gs, 320);
+        draw_tex(&mut gs, 300, 9, 8); // 512x256 resident -> cached
+        draw_tex(&mut gs, 320, 6, 5); // 64x32 streaming -> stays in pooled TextureCache
+        draw_tex(&mut gs, 320, 9, 8); // 512x256 streaming -> bypasses TextureCache
 
         let vk = gs
             .backend_mut()
             .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
             .expect("VulkanGsBackend");
         let batch = vk.take_batch();
-        assert_eq!(batch.runs.len(), 2);
+        assert_eq!(batch.runs.len(), 3);
         assert!(batch.runs[0].tex_cache.is_some(), "resident page 300 must stay hardware-cached");
-        assert!(batch.runs[1].tex_cache.is_none(), "streaming page 320 must bypass TextureCache");
+        assert!(
+            batch.runs[1].tex_cache.is_some(),
+            "small streaming texture on page 320 must stay in pooled TextureCache"
+        );
+        assert!(
+            batch.runs[2].tex_cache.is_none(),
+            "large streaming texture on page 320 must bypass TextureCache"
+        );
 
         // After 30 quiet display frames without rewrites, page 320 cools down and re-enables cache.
         for _ in 0..31 {
             vk.advance_tex_frame();
         }
-        draw_tex(&mut gs, 320);
+        draw_tex(&mut gs, 320, 9, 8);
         let vk = gs
             .backend_mut()
             .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
@@ -5015,6 +5072,117 @@ mod tests {
             cooled.runs.last().is_some_and(|r| r.tex_cache.is_some()),
             "cooled-down page 320 must re-enable TextureCache"
         );
+    }
+
+    #[test]
+    fn zero_alpha_rgb_noop_strips_texture_and_matches_software_for_rgb_and_alpha() {
+        let Some((mut software, mut vulkan)) = software_and_vulkan() else {
+            return;
+        };
+        let setup_and_draw = |gs: &mut Gs, fbmsk: u64, fba: u64| {
+            // 64x32 PSMCT32 target at page 0, ZBUF at page 100 with ZMSK=1 (no Z write).
+            gs.write_reg(reg::FRAME_1, (1u64 << 16) | (fbmsk << 32), 0);
+            gs.write_reg(reg::ZBUF_1, 100 | (1u64 << 32), 0);
+            gs.write_reg(reg::SCISSOR_1, (63u64 << 16) | (31u64 << 48), 0);
+            gs.write_reg(reg::XYOFFSET_1, 0, 0);
+            gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0); // ZTE=1, ZTST=ALWAYS, ATE=0
+            gs.write_reg(reg::FBA_1, fba, 0);
+            gs.write_reg(reg::PABE, 0, 0);
+            // Upload a bright green 32x32 PSMCT32 texture at page 200.
+            gs.write_reg(reg::BITBLTBUF, (200u64 * 32) << 32 | (1u64 << 48), 0);
+            gs.write_reg(reg::TRXPOS, 0, 0);
+            gs.write_reg(reg::TRXREG, 32 | (32u64 << 32), 0);
+            gs.write_reg(reg::TRXDIR, 0, 0);
+            for _ in 0..(32 * 32 / 2) {
+                gs.write_reg(reg::HWREG, 0x8000_FF00_8000_FF00, 0);
+            }
+            // Fill target with blue (R=0x10, G=0x20, B=0xC0, A=0x60) without alpha mask.
+            gs.write_reg(reg::FRAME_1, 1u64 << 16, 0);
+            gs.write_reg(reg::FBA_1, 0, 0);
+            gs.write_reg(reg::PRIM, 6, 0);
+            gs.write_reg(reg::RGBAQ, 0x60C0_2010, 0);
+            gs.write_reg(reg::XYZ2, 0, 0);
+            gs.write_reg(reg::XYZ2, (64u64 * 16) | ((32u64 * 16) << 16), 0);
+
+            // Now draw a textured blended triangle strip (Cs*As + Cd*(1-As), TFX=MODULATE, TCC=1)
+            // with first triangle A=0x40 (left half) and second triangle A=0x00 (right half).
+            gs.write_reg(reg::FRAME_1, (1u64 << 16) | (fbmsk << 32), 0);
+            gs.write_reg(reg::FBA_1, fba, 0);
+            gs.write_reg(reg::ALPHA_1, 0x44, 0); // (Cs - Cd) * As + Cd
+            gs.write_reg(
+                reg::TEX0_1,
+                (200u64 * 32) | (1u64 << 14) | (5u64 << 26) | (5u64 << 30) | (1u64 << 34),
+                0,
+            );
+            // Triangle: TME=1, ABE=1, IIP=1 (gouraud)
+            gs.write_reg(reg::PRIM, 3 | (1 << 3) | (1 << 4) | (1 << 6), 0);
+            // Triangle 1: A = 0x40 (50% green over blue) on x=0..32
+            gs.write_reg(reg::RGBAQ, 0x4080_8080, 0);
+            gs.write_reg(reg::ST, 0, 0);
+            gs.write_reg(reg::XYZ2, 0, 0);
+            gs.write_reg(reg::XYZ2, 32u64 * 16, 0);
+            gs.write_reg(reg::XYZ2, (32u64 * 16) | ((32u64 * 16) << 16), 0);
+            // Triangle 2: A = 0x00 (RGB no-op, writes A=0 or A=0x80 if FBA=1) on x=32..64
+            gs.write_reg(reg::RGBAQ, 0x0080_8080, 0);
+            gs.write_reg(reg::XYZ2, 32u64 * 16, 0);
+            gs.write_reg(reg::XYZ2, 64u64 * 16, 0);
+            gs.write_reg(reg::XYZ2, (64u64 * 16) | ((32u64 * 16) << 16), 0);
+        };
+
+        let snap = |gs: &mut Gs| {
+            let base = gs.vram.clone();
+            gs.backend_mut().unwrap().snapshot_vram(&base).expect("snapshot_vram")
+        };
+
+        // Case 1: unmasked CT32 with FBA=0 -> Triangle 2 takes untextured alpha-only (color_mask=8).
+        setup_and_draw(&mut software, 0, 0);
+        setup_and_draw(&mut vulkan, 0, 0);
+        {
+            let vk = vulkan
+                .backend_mut()
+                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                .expect("VulkanGsBackend");
+            let last = vk.batch.runs.last().expect("alpha-only run present");
+            assert_eq!(last.key.color_mask, 8, "zero-alpha CT32 run must write alpha only");
+            assert_eq!(last.key.blend_kind, 0, "zero-alpha CT32 run must disable blending");
+            assert_eq!(last.key.shader_variant, 1, "zero-alpha CT32 run must strip texturing");
+        }
+        let sw_vram = software.vram.clone();
+        let vk_vram = snap(&mut vulkan);
+        for (x, y) in [(24u32, 8u32), (56u32, 8u32)] {
+            let sw_px = ps2_gs::vram::read_pixel_raw(&sw_vram, 0, 1, Psm::Ct32, x, y);
+            let vk_px = ps2_gs::vram::read_pixel_raw(&vk_vram, 0, 1, Psm::Ct32, x, y);
+            assert_eq!(vk_px, sw_px, "FBA=0 mismatch at ({x},{y}): vk={vk_px:#010x} sw={sw_px:#010x}");
+        }
+
+        // Case 2: unmasked CT32 with FBA=1 -> Triangle 2 preserves RGB and writes A=0x80.
+        setup_and_draw(&mut software, 0, 1);
+        setup_and_draw(&mut vulkan, 0, 1);
+        let sw_vram = software.vram.clone();
+        let vk_vram = snap(&mut vulkan);
+        let sw_px = ps2_gs::vram::read_pixel_raw(&sw_vram, 0, 1, Psm::Ct32, 56, 8);
+        let vk_px = ps2_gs::vram::read_pixel_raw(&vk_vram, 0, 1, Psm::Ct32, 56, 8);
+        assert_eq!(vk_px, sw_px, "FBA=1 mismatch at (56,8): vk={vk_px:#010x} sw={sw_px:#010x}");
+
+        // Case 3: alpha-masked CT32 (FBMSK=0xFF00_0000) -> Triangle 2 is dropped completely.
+        setup_and_draw(&mut software, 0xFF00_0000, 0);
+        setup_and_draw(&mut vulkan, 0xFF00_0000, 0);
+        {
+            let vk = vulkan
+                .backend_mut()
+                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                .expect("VulkanGsBackend");
+            let last = vk.batch.runs.last().expect("run present");
+            assert_ne!(
+                last.key.color_mask, 8,
+                "alpha-masked zero-alpha triangle must be dropped rather than queued"
+            );
+        }
+        let sw_vram = software.vram.clone();
+        let vk_vram = snap(&mut vulkan);
+        let sw_px = ps2_gs::vram::read_pixel_raw(&sw_vram, 0, 1, Psm::Ct32, 56, 8);
+        let vk_px = ps2_gs::vram::read_pixel_raw(&vk_vram, 0, 1, Psm::Ct32, 56, 8);
+        assert_eq!(vk_px, sw_px, "FBMSK alpha-masked mismatch: vk={vk_px:#010x} sw={sw_px:#010x}");
     }
 
     #[cfg(unix)]
