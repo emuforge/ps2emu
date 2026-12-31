@@ -28,7 +28,7 @@ use crate::{
     CLUT_SLOT_WORDS, DrawRun, FastMap, FrameCmd, INITIAL_CLUT_SLOTS, INITIAL_IDX_CAP,
     INITIAL_META_CAP, INITIAL_VTX_CAP, META_BYTES, META_WORDS, RT_HEIGHT_1X, RtKey, SyncTarget,
     TexCacheKey, TexCacheRef, VTX_BYTES, VTX_WORDS, VulkanGsBackend, ZbKey, pack_u32s,
-    page_range_mask, page_span,
+    page_range_mask, page_span, required_rt_height_1x,
 };
 
 /// The lists of a [`FrameBatch`] and the buffers of a [`FrameSlot`] that the GPU reads them from.
@@ -233,6 +233,7 @@ struct ColorRt {
 struct DepthRt {
     image: Image2D,
     ds_blit: vk::DescriptorSet,
+    height_1x: u32,
     needs_gfx_barrier: bool,
 }
 
@@ -1204,22 +1205,96 @@ impl GpuWorker {
         }
     }
 
+    fn grow_color_rt(&mut self, rt_key: RtKey, new_height_1x: u32) -> Result<(), String> {
+        let scale = self.active_scale;
+        let width_1x = target_width_1x(rt_key.fbw_blocks);
+        let w_px = width_1x * scale;
+        let h_px = new_height_1x * scale;
+        self.wait_all_in_flight();
+        self.ctx.wait_idle();
+        self.framebuffers.retain(|&(rk, _), &mut fb| {
+            if rk == rt_key {
+                self.ctx.destroy_framebuffer(fb);
+                false
+            } else {
+                true
+            }
+        });
+        let img = self.ctx.create_image_2d(
+            w_px,
+            h_px,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        let rt = self.color_rts.get_mut(&rt_key).expect("color_rt present");
+        let old_img = std::mem::replace(&mut rt.image, img);
+        self.ctx.destroy_image_2d(old_img);
+        self.ctx.write_desc_storage_image(rt.ds_blit, 1, &rt.image);
+        self.ctx.write_desc_sampler(rt.ds_blit, 3, &rt.image, self.tex_cache.samplers[3]);
+        self.ctx.write_desc_sampler(rt.ds_gfx[0], 3, &rt.image, self.tex_cache.samplers[7]);
+        self.ctx.write_desc_sampler(rt.ds_gfx[1], 3, &rt.image, self.tex_cache.samplers[7]);
+        rt.height_1x = new_height_1x;
+        rt.needs_gfx_barrier = false;
+        Ok(())
+    }
+
+    fn grow_depth_rt(&mut self, zb_key: ZbKey, new_height_1x: u32) -> Result<(), String> {
+        let scale = self.active_scale;
+        let width_1x = target_width_1x(zb_key.fbw_blocks);
+        let w_px = width_1x * scale;
+        let h_px = new_height_1x * scale;
+        self.wait_all_in_flight();
+        self.ctx.wait_idle();
+        self.framebuffers.retain(|&(_, zk), &mut fb| {
+            if zk == zb_key {
+                self.ctx.destroy_framebuffer(fb);
+                false
+            } else {
+                true
+            }
+        });
+        let img = self.ctx.create_image_2d(
+            w_px,
+            h_px,
+            vk::Format::D32_SFLOAT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageAspectFlags::DEPTH,
+        )?;
+        let zb = self.depth_rts.get_mut(&zb_key).expect("depth_rt present");
+        let old_img = std::mem::replace(&mut zb.image, img);
+        self.ctx.destroy_image_2d(old_img);
+        self.ctx.write_desc_sampler(zb.ds_blit, 3, &zb.image, self.tex_cache.samplers[3]);
+        zb.height_1x = new_height_1x;
+        zb.needs_gfx_barrier = false;
+        Ok(())
+    }
+
     fn ensure_rt_and_depth(
         &mut self,
         rt_key: RtKey,
         zb_key: ZbKey,
         fb_psm: Psm,
+        req_rt_h: u32,
+        req_zb_h: u32,
     ) -> Result<vk::Framebuffer, String> {
         let scale = self.active_scale;
         let width_1x = target_width_1x(rt_key.fbw_blocks);
-        let height_1x = RT_HEIGHT_1X;
+        let rt_h = req_rt_h.max(RT_HEIGHT_1X);
+        let zb_h = req_zb_h.max(rt_h);
         let w_px = width_1x * scale;
-        let h_px = height_1x * scale;
 
         if !self.color_rts.contains_key(&rt_key) {
             let img = self.ctx.create_image_2d(
                 w_px,
-                h_px,
+                rt_h * scale,
                 vk::Format::R8G8B8A8_UNORM,
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
                     | vk::ImageUsageFlags::STORAGE
@@ -1252,7 +1327,7 @@ impl GpuWorker {
                     ds_blit,
                     ds_gfx: [ds_gfx0, ds_gfx1],
                     width_1x,
-                    height_1x,
+                    height_1x: rt_h,
                     used_height_1x: 0,
                     psm: fb_psm,
                     dirty_in_vram: false,
@@ -1260,11 +1335,13 @@ impl GpuWorker {
                     needs_gfx_barrier: false,
                 },
             );
+        } else if self.color_rts[&rt_key].height_1x < rt_h {
+            self.grow_color_rt(rt_key, rt_h)?;
         }
         if !self.depth_rts.contains_key(&zb_key) {
             let img = self.ctx.create_image_2d(
                 w_px,
-                h_px,
+                zb_h * scale,
                 vk::Format::D32_SFLOAT,
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                     | vk::ImageUsageFlags::SAMPLED
@@ -1277,21 +1354,26 @@ impl GpuWorker {
             self.ctx.write_desc_storage_image(ds_blit, 1, &self.dummy_rt);
             self.ctx.write_desc_ssbo(ds_blit, 2, &self.depth_stage);
             self.ctx.write_desc_sampler(ds_blit, 3, &img, self.tex_cache.samplers[3]);
-            self.depth_rts
-                .insert(zb_key, DepthRt { image: img, ds_blit, needs_gfx_barrier: false });
+            self.depth_rts.insert(
+                zb_key,
+                DepthRt { image: img, ds_blit, height_1x: zb_h, needs_gfx_barrier: false },
+            );
+        } else if self.depth_rts[&zb_key].height_1x < zb_h {
+            self.grow_depth_rt(zb_key, zb_h)?;
         }
 
         if let Some(&fb) = self.framebuffers.get(&(rt_key, zb_key)) {
             return Ok(fb);
         }
-        let color_view = self.color_rts[&rt_key].image.view;
-        let depth_view = self.depth_rts[&zb_key].image.view;
+        let color_rt = &self.color_rts[&rt_key];
+        let depth_rt = &self.depth_rts[&zb_key];
+        let fb_h_px = color_rt.height_1x.min(depth_rt.height_1x) * scale;
         let fb = self.ctx.create_framebuffer(
             self.gfx.render_pass,
-            color_view,
-            depth_view,
+            color_rt.image.view,
+            depth_rt.image.view,
             w_px,
-            h_px,
+            fb_h_px,
         )?;
         self.framebuffers.insert((rt_key, zb_key), fb);
         Ok(fb)
@@ -1311,9 +1393,22 @@ impl GpuWorker {
         let scale = self.active_scale;
         let mut max_depth_pixels = 0usize;
         for &cmd in &batch.frame_cmds {
-            if let FrameCmd::SyncVramToDepth { width_1x, height_1x, .. } = cmd {
-                let px = (width_1x * scale) as usize * (height_1x * scale) as usize;
-                max_depth_pixels = max_depth_pixels.max(px);
+            match cmd {
+                FrameCmd::UploadVramToRt { rt_key, height_1x, .. } => {
+                    let req_h = required_rt_height_1x(height_1x);
+                    if self.color_rts.get(&rt_key).is_some_and(|rt| rt.height_1x < req_h) {
+                        self.grow_color_rt(rt_key, req_h)?;
+                    }
+                }
+                FrameCmd::SyncVramToDepth { zb_key, width_1x, height_1x, .. } => {
+                    let req_h = required_rt_height_1x(height_1x);
+                    if self.depth_rts.get(&zb_key).is_some_and(|zb| zb.height_1x < req_h) {
+                        self.grow_depth_rt(zb_key, req_h)?;
+                    }
+                    let px = (width_1x * scale) as usize * (height_1x * scale) as usize;
+                    max_depth_pixels = max_depth_pixels.max(px);
+                }
+                _ => {}
             }
         }
         if max_depth_pixels > 0 {
@@ -1324,7 +1419,13 @@ impl GpuWorker {
         self.run_fbs_scratch.clear();
         self.run_pipes_scratch.clear();
         for &run in &batch.runs {
-            let fb = self.ensure_rt_and_depth(run.rt_key, run.zb_key, run.fb_psm)?;
+            let fb = self.ensure_rt_and_depth(
+                run.rt_key,
+                run.zb_key,
+                run.fb_psm,
+                run.rt_height_1x,
+                run.zb_height_1x,
+            )?;
             let pipe = self.ctx.get_or_create_gfx_pipeline(&mut self.gfx, run.key)?;
             let pipe2 = match run.pass2_key {
                 Some(k2) => Some(self.ctx.get_or_create_gfx_pipeline(&mut self.gfx, k2)?),
@@ -1611,7 +1712,7 @@ impl GpuWorker {
                                 }
                                 if let Some(zb) = self.depth_rts.get_mut(&zb_key) {
                                     let width_1x = target_width_1x(zb_key.fbw_blocks);
-                                    let h_1x = height_1x.clamp(1, RT_HEIGHT_1X);
+                                    let h_1x = height_1x.clamp(1, zb.height_1x);
                                     if let Some((ss, ds, barrier)) =
                                         VkContext::build_image_transition_barrier(
                                             &mut zb.image,
@@ -1669,15 +1770,16 @@ impl GpuWorker {
                         if depth_stage_read_by_transfer {
                             self.ctx.cmd_depth_stage_war_barrier(&self.depth_stage);
                         }
+                        let h_1x = height_1x.clamp(1, zb.height_1x);
                         let w_px = width_1x * scale;
-                        let h_px = height_1x.min(RT_HEIGHT_1X) * scale;
+                        let h_px = h_1x * scale;
                         let push = pack_u32s::<32>(&[
                             2,
                             zb_key.zbp_pages * 32,
                             zb_key.fbw_blocks.max(1),
                             zpsm as u32,
                             width_1x,
-                            height_1x.min(RT_HEIGHT_1X),
+                            h_1x,
                             scale,
                             0,
                         ]);
@@ -1717,6 +1819,10 @@ impl GpuWorker {
                         let fb = self.run_fbs_scratch[idx];
                         let group_start = idx;
 
+                        let (w_1x, h_1x) = {
+                            let rt = &self.color_rts[&rt_key];
+                            (rt.width_1x, rt.height_1x)
+                        };
                         let mut batch_max_y = 0u32;
                         let mut group_writes_depth = false;
                         let mut group_end = idx;
@@ -1726,7 +1832,7 @@ impl GpuWorker {
                             && batch.runs[group_end].sampled_rt == sampled_rt
                         {
                             let run = &batch.runs[group_end];
-                            let sy1 = (run.scissor_1x[3] + 1).clamp(1, RT_HEIGHT_1X as i32) as u32;
+                            let sy1 = (run.scissor_1x[3] + 1).clamp(1, h_1x as i32) as u32;
                             batch_max_y = batch_max_y.max(sy1);
                             if run.key.depth_write || run.pass2_key.is_some_and(|k| k.depth_write) {
                                 group_writes_depth = true;
@@ -1736,10 +1842,6 @@ impl GpuWorker {
 
                         // Compute tight render_area from the union of draw scissors in this
                         // group so tile load/store only touches rendered pixels.
-                        let (w_1x, h_1x) = {
-                            let rt = &self.color_rts[&rt_key];
-                            (rt.width_1x, rt.height_1x)
-                        };
                         let w_px = w_1x * scale;
                         let h_px = h_1x * scale;
                         let mut ra_x0 = w_px;
@@ -2050,14 +2152,13 @@ impl GpuWorker {
     fn record_depth_to_vram(&mut self, zb_key: ZbKey, psm: Psm, height_1x: u32) {
         let scale = self.active_scale;
         let width_1x = target_width_1x(zb_key.fbw_blocks);
-        let height_1x = height_1x.clamp(1, RT_HEIGHT_1X);
-        let ds_blit = {
+        let (ds_blit, height_1x) = {
             let Some(zb) = self.depth_rts.get_mut(&zb_key) else {
                 return;
             };
             self.ctx.cmd_transition_image(&mut zb.image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
             zb.needs_gfx_barrier = false;
-            zb.ds_blit
+            (zb.ds_blit, height_1x.clamp(1, zb.height_1x))
         };
         let push = pack_u32s::<32>(&[
             3,

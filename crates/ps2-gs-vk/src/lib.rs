@@ -117,6 +117,18 @@ use crate::worker::{FrameBatch, GsCmd, ReadbackReply, SpawnedWorker, spawn_worke
 
 /// Default render target height in 1x GS pixels (covers NTSC 448 and PAL 512).
 pub(crate) const RT_HEIGHT_1X: u32 = 512;
+/// Maximum dynamic render target height in 1x GS pixels (matches 11-bit GS `SCISSOR`
+/// and supports tall format-reinterpreted `PSMCT16` passes such as `512x896`).
+pub(crate) const MAX_RT_HEIGHT_1X: u32 = 2048;
+
+#[inline]
+pub(crate) fn required_rt_height_1x(bottom_1x: u32) -> u32 {
+    if bottom_1x <= RT_HEIGHT_1X {
+        RT_HEIGHT_1X
+    } else {
+        bottom_1x.next_power_of_two().min(MAX_RT_HEIGHT_1X)
+    }
+}
 /// Initial vertex buffer capacity (65,536 vertices = 2 MiB).
 pub(crate) const INITIAL_VTX_CAP: usize = 65_536;
 /// Initial index buffer capacity (65,536 triangles = 768 KiB).
@@ -177,6 +189,7 @@ struct RtMeta {
 #[derive(Clone, Copy)]
 struct ZbMeta {
     psm: Psm,
+    height_1x: u32,
     drawn_height_1x: u32,
     /// Holds Z that VRAM does not have.
     dirty_in_vram: bool,
@@ -232,6 +245,8 @@ type LastTex0State = (u64, RtKey, [u32; 4], Option<RtKey>, bool);
 pub(crate) struct DrawRun {
     pub(crate) rt_key: RtKey,
     pub(crate) zb_key: ZbKey,
+    pub(crate) rt_height_1x: u32,
+    pub(crate) zb_height_1x: u32,
     /// Optional upscaled GPU RT sampled directly via `rt_tex` (binding 3) instead
     /// of downsampling to 1x `vram_buf`.
     pub(crate) sampled_rt: Option<RtKey>,
@@ -315,7 +330,7 @@ pub struct VulkanGsBackend {
     last_clut_slice_hash: Option<(u32, u16, bool, bool, u64)>,
     last_tex0_state: Option<LastTex0State>,
     last_rt_mark: Option<(RtKey, Psm, i32)>,
-    last_zb_mark: Option<(ZbKey, Psm, bool)>,
+    last_zb_mark: Option<(ZbKey, Psm, bool, u32)>,
     last_meta: Option<([u32; 8], u32)>,
     /// For more triangles like the last one, without its lists ([`GsBackend::open_triangles`]).
     next_lane: Option<Box<TriangleLane>>,
@@ -686,7 +701,7 @@ impl VulkanGsBackend {
     /// Returns the page count occupied by a color RT using its active `used_height_1x`.
     pub(crate) fn rt_page_span(fbw_blocks: u32, psm: Psm, height_1x: u32) -> u32 {
         let pages_w = fbw_blocks.max(1);
-        let h = height_1x.clamp(32, RT_HEIGHT_1X);
+        let h = height_1x.clamp(32, MAX_RT_HEIGHT_1X);
         let pages_h = match psm {
             Psm::Ct16 | Psm::Ct16S => h.div_ceil(64),
             _ => h.div_ceil(32),
@@ -1207,12 +1222,12 @@ impl VulkanGsBackend {
         // top-left triangles exclude their exact bottom coordinate; points/lines add 16).
         let bottom = ((self.open_max_sy.saturating_sub(1)) >> 4).min(open.scissor_y1) + 1;
         self.open_max_sy = i32::MIN;
-        let lines = bottom.clamp(0, RT_HEIGHT_1X as i32) as u32;
+        let lines = bottom.clamp(0, MAX_RT_HEIGHT_1X as i32) as u32;
         if let Some(rt) = self.rt_meta.get_mut(&open.rt_key) {
-            rt.drawn_height_1x = rt.drawn_height_1x.max(lines);
+            rt.drawn_height_1x = rt.drawn_height_1x.max(lines.min(rt.height_1x));
         }
         if let Some(zb) = open.zb_key.and_then(|key| self.zb_meta.get_mut(&key)) {
-            zb.drawn_height_1x = zb.drawn_height_1x.max(lines);
+            zb.drawn_height_1x = zb.drawn_height_1x.max(lines.min(zb.height_1x));
         }
     }
 
@@ -1421,34 +1436,32 @@ impl VulkanGsBackend {
     }
 
     /// Fills a color target that the GPU does not hold yet from VRAM.
-    fn start_color_target(&mut self, rt_key: RtKey, psm: Psm) {
-        let span = Self::rt_page_span(rt_key.fbw_blocks, psm, RT_HEIGHT_1X);
+    fn start_color_target(&mut self, rt_key: RtKey, psm: Psm, height_1x: u32) {
+        let span = Self::rt_page_span(rt_key.fbw_blocks, psm, height_1x);
         self.sync_dirty_targets(&page_range_mask(rt_key.fbp_pages, span));
         self.close_open_draw_runs();
-        self.batch.frame_cmds.push(FrameCmd::UploadVramToRt {
-            rt_key,
-            psm,
-            height_1x: RT_HEIGHT_1X,
-        });
+        self.batch.frame_cmds.push(FrameCmd::UploadVramToRt { rt_key, psm, height_1x });
     }
 
     /// Notes a draw with `zb_key` as its Z-buffer, and fills one that the GPU
     /// does not hold yet from VRAM.
-    fn mark_depth_target(&mut self, zb_key: ZbKey, psm: Psm, writes: bool) {
+    fn mark_depth_target(&mut self, zb_key: ZbKey, psm: Psm, writes: bool, min_height_1x: u32) {
+        let min_h = min_height_1x.clamp(RT_HEIGHT_1X, MAX_RT_HEIGHT_1X);
         if !self.zb_meta.contains_key(&zb_key) {
-            let span = page_span(zb_key.fbw_blocks, psm, RT_HEIGHT_1X);
+            let span = page_span(zb_key.fbw_blocks, psm, min_h);
             self.sync_dirty_targets(&page_range_mask(zb_key.zbp_pages, span));
             self.close_open_draw_runs();
             self.batch.frame_cmds.push(FrameCmd::SyncVramToDepth {
                 zb_key,
                 zpsm: psm,
                 width_1x: (zb_key.fbw_blocks.max(1) * 64).min(1024),
-                height_1x: RT_HEIGHT_1X,
+                height_1x: min_h,
             });
         }
         self.target_seq += 1;
         let zb = self.zb_meta.entry(zb_key).or_insert(ZbMeta {
             psm,
+            height_1x: min_h,
             drawn_height_1x: 0,
             dirty_in_vram: false,
             seq: 0,
@@ -1465,6 +1478,8 @@ impl VulkanGsBackend {
         &mut self,
         rt_key: RtKey,
         zb_key: ZbKey,
+        rt_height_1x: u32,
+        zb_height_1x: u32,
         sampled_rt: Option<RtKey>,
         tex_cache: Option<TexCacheRef>,
         fb_psm: Psm,
@@ -1481,6 +1496,8 @@ impl VulkanGsBackend {
             && let Some(last) = self.batch.runs.last_mut()
             && last.rt_key == rt_key
             && last.zb_key == zb_key
+            && last.rt_height_1x == rt_height_1x
+            && last.zb_height_1x == zb_height_1x
             && last.sampled_rt == sampled_rt
             && last.tex_cache.map(|t| (t.key, t.sampler_idx))
                 == tex_cache.map(|t| (t.key, t.sampler_idx))
@@ -1496,6 +1513,8 @@ impl VulkanGsBackend {
             self.batch.runs.push(DrawRun {
                 rt_key,
                 zb_key,
+                rt_height_1x,
+                zb_height_1x,
                 sampled_rt,
                 tex_cache,
                 fb_psm,
@@ -1866,14 +1885,130 @@ impl GsBackend for VulkanGsBackend {
         if sx0 > sx1 || sy0 > sy1 {
             return true;
         }
+        let sy_pad = if matches!(
+            prim.attrs.prim_type,
+            PrimType::Point | PrimType::Line | PrimType::LineStrip
+        ) {
+            16
+        } else {
+            0
+        };
+        let mut prim_max_sy = i32::MIN;
+        for v in &prim.vertices[..usize::from(prim.vertex_count).min(3)] {
+            prim_max_sy = prim_max_sy.max(v.sy.saturating_add(sy_pad));
+        }
+        let drawn_bottom = if prim_max_sy > 0 {
+            (((prim_max_sy.saturating_sub(1)) >> 4).min(sy1) + 1)
+                .clamp(32, MAX_RT_HEIGHT_1X as i32) as u32
+        } else {
+            (sy1 + 1).clamp(32, RT_HEIGHT_1X as i32) as u32
+        };
+        let req_h = required_rt_height_1x(drawn_bottom);
+
+        // Handle format reinterpretation (e.g. `PSMCT32` -> `PSMCT16` on the same
+        // base page) and dynamic RT/depth height growth past 512 lines (e.g. `512x896`
+        // `PSMCT16` depth-fog passes). Height growth submits the prior batch first so
+        // the worker resizes Vulkan images cleanly between batches without hazards.
+        let rt_existing = self.rt_meta.get(&rt_key).copied();
+        let zb_existing = self.zb_meta.get(&zb_key).copied();
+        let rt_psm_changed = rt_existing.is_some_and(|rt| rt.psm != fb_psm);
+        let rt_height_grew = rt_existing.is_some_and(|rt| req_h > rt.height_1x);
+        let target_rt_h = rt_existing.map_or(req_h, |rt| rt.height_1x.max(req_h));
+        let zb_height_grew = zb_existing.is_some_and(|zb| target_rt_h > zb.height_1x);
+
+        if rt_psm_changed || rt_height_grew || zb_height_grew {
+            self.note_drawn_lines();
+            if (rt_psm_changed || rt_height_grew)
+                && let Some(rt) = self.rt_meta.get_mut(&rt_key)
+                && rt.dirty_in_vram
+                && rt.drawn_height_1x > 0
+            {
+                let old_psm = rt.psm;
+                let old_h = rt.drawn_height_1x;
+                rt.dirty_in_vram = false;
+                self.pending_dirty_rts.remove(&rt_key);
+                self.close_open_draw_runs();
+                self.batch.frame_cmds.push(FrameCmd::SyncRtToVram {
+                    rt_key,
+                    height_1x: old_h,
+                    psm: old_psm,
+                });
+                self.mark_gpu_vram_overwritten(rt_key, old_psm, old_h);
+            }
+            if zb_height_grew
+                && let Some(zb) = self.zb_meta.get_mut(&zb_key)
+                && zb.dirty_in_vram
+                && zb.drawn_height_1x > 0
+            {
+                let old_psm = zb.psm;
+                let old_h = zb.drawn_height_1x;
+                zb.dirty_in_vram = false;
+                self.close_open_draw_runs();
+                self.batch.frame_cmds.push(FrameCmd::SyncDepthToVram {
+                    zb_key,
+                    height_1x: old_h,
+                    psm: old_psm,
+                });
+                let span = page_span(zb_key.fbw_blocks, old_psm, old_h);
+                let written = page_range_mask(zb_key.zbp_pages, span);
+                self.note_vram_pages_written(&written);
+                for (dst, src) in self.gpu_overwritten_vram_pages.iter_mut().zip(written) {
+                    *dst |= src;
+                }
+            }
+            if rt_height_grew || zb_height_grew {
+                self.submit_batch_async();
+            }
+            if rt_psm_changed || rt_height_grew {
+                let upload_h = if rt_height_grew {
+                    target_rt_h
+                } else {
+                    (sy1 + 1).clamp(RT_HEIGHT_1X as i32, target_rt_h as i32) as u32
+                };
+                let span = Self::rt_page_span(rt_key.fbw_blocks, fb_psm, upload_h);
+                self.sync_dirty_targets(&page_range_mask(rt_key.fbp_pages, span));
+                if let Some(rt) = self.rt_meta.get_mut(&rt_key) {
+                    rt.height_1x = target_rt_h;
+                    rt.psm = fb_psm;
+                    rt.needs_vram_upload = false;
+                    rt.drawn_height_1x = 0;
+                    rt.used_height_1x = 0;
+                }
+                self.close_open_draw_runs();
+                self.batch.frame_cmds.push(FrameCmd::UploadVramToRt {
+                    rt_key,
+                    psm: fb_psm,
+                    height_1x: upload_h,
+                });
+            }
+            if zb_height_grew {
+                let zb_psm_reload = self.zb_meta.get(&zb_key).map_or(zpsm, |zb| zb.psm);
+                let span = page_span(zb_key.fbw_blocks, zb_psm_reload, target_rt_h);
+                self.sync_dirty_targets(&page_range_mask(zb_key.zbp_pages, span));
+                if let Some(zb) = self.zb_meta.get_mut(&zb_key) {
+                    zb.height_1x = target_rt_h;
+                }
+                self.close_open_draw_runs();
+                self.batch.frame_cmds.push(FrameCmd::SyncVramToDepth {
+                    zb_key,
+                    zpsm: zb_psm_reload,
+                    width_1x: (zb_key.fbw_blocks.max(1) * 64).min(1024),
+                    height_1x: target_rt_h,
+                });
+            }
+            self.last_rt_mark = None;
+            self.last_zb_mark = None;
+            self.rebuild_dirty_rt_pages();
+        }
+
         // A target that the GPU does not hold yet starts with what is in VRAM.
-        let zb_mark = (zb_key, zpsm, base_depth_write);
+        let zb_mark = (zb_key, zpsm, base_depth_write, target_rt_h);
         if self.last_zb_mark != Some(zb_mark) {
-            self.mark_depth_target(zb_key, zpsm, base_depth_write);
+            self.mark_depth_target(zb_key, zpsm, base_depth_write, target_rt_h);
             self.last_zb_mark = Some(zb_mark);
         }
         if !rt_already_marked && !self.rt_meta.contains_key(&rt_key) {
-            self.start_color_target(rt_key, fb_psm);
+            self.start_color_target(rt_key, fb_psm, target_rt_h);
         }
 
         // Record queued RT pages and pending dirty RT state for O(1) RTT/depth sync.
@@ -1881,7 +2016,7 @@ impl GsBackend for VulkanGsBackend {
         if self.last_rt_mark != Some(rt_mark) {
             self.target_seq += 1;
             let seq = self.target_seq;
-            let rt_h = (sy1 + 1).clamp(32, RT_HEIGHT_1X as i32) as u32;
+            let rt_h = (sy1 + 1).clamp(32, target_rt_h as i32) as u32;
             let rt_span = Self::rt_page_span(rt_key.fbw_blocks, fb_psm, rt_h) as usize;
             let rt_start = rt_key.fbp_pages as usize;
             let rt_end = (rt_start + rt_span).min(512);
@@ -1900,6 +2035,7 @@ impl GsBackend for VulkanGsBackend {
             self.rt_meta
                 .entry(rt_key)
                 .and_modify(|rt| {
+                    rt.height_1x = rt.height_1x.max(target_rt_h);
                     rt.psm = fb_psm;
                     rt.used_height_1x = rt.used_height_1x.max(rt_h).min(rt.height_1x);
                     rt.dirty_in_vram = true;
@@ -1908,8 +2044,8 @@ impl GsBackend for VulkanGsBackend {
                     rt.seq = seq;
                 })
                 .or_insert(RtMeta {
-                    height_1x: RT_HEIGHT_1X,
-                    used_height_1x: rt_h.min(RT_HEIGHT_1X),
+                    height_1x: target_rt_h,
+                    used_height_1x: rt_h.min(target_rt_h),
                     psm: fb_psm,
                     dirty_in_vram: true,
                     has_gpu_draws: true,
@@ -1926,17 +2062,7 @@ impl GsBackend for VulkanGsBackend {
             self.note_drawn_lines();
             self.open_targets = Some(open);
         }
-        let sy_pad = if matches!(
-            prim.attrs.prim_type,
-            PrimType::Point | PrimType::Line | PrimType::LineStrip
-        ) {
-            16
-        } else {
-            0
-        };
-        for v in &prim.vertices[..usize::from(prim.vertex_count).min(3)] {
-            self.open_max_sy = self.open_max_sy.max(v.sy.saturating_add(sy_pad));
-        }
+        self.open_max_sy = self.open_max_sy.max(prim_max_sy);
 
         // Compute base color write mask from `FRAME.FBMSK`.
         let fb_mask = prim.ctx.frame_mask();
@@ -2273,9 +2399,12 @@ impl GsBackend for VulkanGsBackend {
             shader_variant,
         });
         let pass2_key = if doubled { Some(whole_key) } else { pass2_key };
+        let zb_alloc_h = self.zb_meta.get(&zb_key).map_or(target_rt_h, |zb| zb.height_1x);
         self.push_draw_run(
             rt_key,
             zb_key,
+            target_rt_h,
+            zb_alloc_h,
             sampled_rt,
             tex_cache,
             fb_psm,
@@ -5300,5 +5429,71 @@ mod tests {
             ps2_gs::vram::read_pixel_raw(&snap, 64 * 32, 1, Psm::Z24, 16, 16) & 0x00FF_FFFF,
             0x1234
         );
+    }
+
+    #[test]
+    fn tall_ct16_reinterpreted_rt_draws_and_syncs_above_512_lines() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let backend =
+            VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0); // ZTE=1, ALWAYS
+        gs.write_reg(reg::TEXA, 0xFFu64 << 32, 0); // TA0=0, TA1=0xFF
+
+        // Step 1: Fill a 512x448 PSMCT32 scratch RT at page 0x188 (112 pages) with G=0xE0.
+        gs.write_reg(reg::FRAME_1, 0x188 | (8u64 << 16), 0);
+        gs.write_reg(reg::ZBUF_1, 0xE0 | (1u64 << 24) | (1u64 << 32), 0); // Z24, ZMSK=1
+        gs.write_reg(reg::SCISSOR_1, (511u64 << 16) | (447u64 << 48), 0);
+        gs.write_reg(reg::PRIM, 6, 0); // untextured Sprite
+        gs.write_reg(reg::RGBAQ, 0x0000_E000, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (512u64 * 16) | ((448u64 * 16) << 16), 0);
+
+        // Step 2: Reinterpret the same 112 pages as 512x896 PSMCT16 (tbp=0x3100) and
+        // shift +8px right to copy each 32-bit pixel's G byte into its A byte (RE4 fog pass).
+        let fb_ct16 = 0x188 | (8u64 << 16) | (2u64 << 24) | (0x3FFFu64 << 32);
+        let tex0_ct16 = 0x3100u64
+            | (8u64 << 14)
+            | (2u64 << 20)
+            | (9u64 << 26)
+            | (10u64 << 30)
+            | (1u64 << 34)
+            | (1u64 << 35); // 512x1024 Ct16, TCC=RGBA, TFX=DECAL
+        let clamp_896 = 0xAu64 | (511u64 << 14) | (895u64 << 34);
+        gs.write_reg(reg::FRAME_1, fb_ct16, 0);
+        gs.write_reg(reg::TEX0_1, tex0_ct16, 0);
+        gs.write_reg(reg::TEX1_1, 0, 0);
+        gs.write_reg(reg::CLAMP_1, clamp_896, 0);
+        gs.write_reg(reg::SCISSOR_1, (511u64 << 16) | (895u64 << 48), 0);
+        gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8), 0); // textured UV Sprite
+        gs.write_reg(reg::UV, 8u64 | (8u64 << 16), 0);
+        gs.write_reg(reg::XYZ2, 8u64 * 16, 0);
+        gs.write_reg(reg::UV, (512u64 * 16 + 8) | ((896u64 * 16 + 8) << 16), 0);
+        gs.write_reg(reg::XYZ2, (520u64 * 16) | ((896u64 * 16) << 16), 0);
+
+        let vram = gs.vram.clone();
+        let vk = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend");
+        let snap = vk.snapshot_vram(&vram).expect("snapshot_vram");
+
+        // Both above (y=100) and below (y=256, y=400) the old 512-line Ct16 / 256-line Ct32
+        // boundary must have received A=0xE0 from the +8px Ct16 copy.
+        for &y in &[100u32, 255, 256, 400] {
+            let px = ps2_gs::vram::read_pixel_raw(&snap, 0x188 * 32, 8, Psm::Ct32, 32, y);
+            assert_eq!(
+                (px >> 24) & 0xFF,
+                0xE0,
+                "alpha byte at y={y} must reflect tall Ct16 pass (got {px:#010x})"
+            );
+        }
     }
 }
