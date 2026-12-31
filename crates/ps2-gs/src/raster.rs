@@ -256,6 +256,16 @@ fn draw_sprite(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vertex
         return;
     }
 
+    let self_overlap = env.attrs.textured
+        && state.fbp == state.tex0.tbp0
+        && state.fbw == state.tex0.tbw
+        && state.fpsm == state.tex0.psm;
+    let mut row_texels = if self_overlap {
+        Vec::with_capacity((x_end - x_start) as usize)
+    } else {
+        Vec::new()
+    };
+
     for py in y_start..y_end {
         if (state.scanmsk == 2 && (py & 1) == 0) || (state.scanmsk == 3 && (py & 1) == 1) {
             continue;
@@ -267,6 +277,45 @@ fn draw_sprite(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vertex
         let mut cur_s = s0 + (s1 - s0) * tx0;
         let cur_t = t0 + (t1 - t0) * ty;
         let tv_stq = cur_t * inv_q1_h;
+        if self_overlap {
+            // Mirror GS on-chip texture-cache reads across a self-overlapping horizontal
+            // sprite strip (e.g. +8px PSMCT16 channel shifts) so earlier writes on the
+            // same scanline do not corrupt later texel fetches in the same strip.
+            row_texels.clear();
+            for _ in x_start..x_end {
+                let (tu, tv, tq) = if env.attrs.use_uv {
+                    let res = (cur_u, cur_v, 1.0);
+                    cur_u += du_dx;
+                    res
+                } else {
+                    let res = (cur_s * inv_q1_w, tv_stq, q1);
+                    cur_s += ds_dx;
+                    res
+                };
+                let texel = if env.vram.len() >= VRAM_LEN {
+                    let vram_words = env.vram[..VRAM_LEN].as_chunks::<4>().0;
+                    state.sampler.sample_words(vram_words, env.clut, tu, tv, tq)
+                } else {
+                    sample_texture_decoded(
+                        env.vram,
+                        env.clut,
+                        state.tex0,
+                        state.tex1,
+                        state.clamp,
+                        state.texa,
+                        tu,
+                        tv,
+                        tq,
+                    )
+                };
+                row_texels.push(texel);
+            }
+            for (i, px) in (x_start..x_end).enumerate() {
+                let frag = Fragment { x: px, y: py, z, rgba, fog, u: 0.0, v: 0.0, q: 1.0 };
+                shade_pixel_clipped_with_texel(env, state, frag, Some(row_texels[i]));
+            }
+            continue;
+        }
         for px in x_start..x_end {
             let (tu, tv, tq) = if !env.attrs.textured {
                 (0.0, 0.0, 1.0)
@@ -1849,6 +1898,16 @@ fn shade_pixel(env: &mut DrawEnv<'_>, state: &ShadeState, frag: Fragment) {
 /// Per-pixel pipeline for fragments already clipped to `SCISSOR` and `SCANMSK`.
 #[inline]
 fn shade_pixel_clipped(env: &mut DrawEnv<'_>, state: &ShadeState, frag: Fragment) {
+    shade_pixel_clipped_with_texel(env, state, frag, None);
+}
+
+#[inline]
+fn shade_pixel_clipped_with_texel(
+    env: &mut DrawEnv<'_>,
+    state: &ShadeState,
+    frag: Fragment,
+    pre_sampled_texel: Option<[u8; 4]>,
+) {
     let px = frag.x as u32;
     let py = frag.y as u32;
 
@@ -1875,7 +1934,9 @@ fn shade_pixel_clipped(env: &mut DrawEnv<'_>, state: &ShadeState, frag: Fragment
     // 2. Texture mapping & color function (ps2tek, "GS Textures").
     let mut color = frag.rgba;
     if env.attrs.textured {
-        let texel = if env.vram.len() >= VRAM_LEN {
+        let texel = if let Some(t) = pre_sampled_texel {
+            t
+        } else if env.vram.len() >= VRAM_LEN {
             let vram_words = env.vram[..VRAM_LEN].as_chunks::<4>().0;
             state.sampler.sample_words(vram_words, env.clut, frag.u, frag.v, frag.q)
         } else {
@@ -2530,5 +2591,57 @@ mod tests {
                 "fast triangle mismatch for tpsm={tpsm:?} bilin={bilinear} const_q={const_q}"
             );
         }
+    }
+
+    #[test]
+    fn self_overlapping_ct16_sprite_preserves_pre_row_texels() {
+        let mut vram = vec![0u8; VRAM_LEN];
+        // Write distinct G bytes in 32-bit block 0 (x=0..7: G=0x1F) vs block 2 (x=8..15: G=0xE0)
+        // in PSMCT32 at page 0 (fbw=1). In PSMCT16, block 0 low16 is x=0..7, high16 is x=8..15,
+        // and block 2 low16 is x=16..23, high16 is x=24..31.
+        for x in 0..8u32 {
+            write_pixel_raw(&mut vram, 0, 1, Psm::Ct32, x, 0, 0x0000_1F00);
+            write_pixel_raw(&mut vram, 0, 1, Psm::Ct32, x, 8, 0x0000_E000);
+        }
+        let ctx = Context {
+            frame: (1u64 << 16) | (2u64 << 24) | (0x3FFFu64 << 32), // page 0, fbw=1, Ct16, fbmsk=0x3fff
+            tex0: (1u64 << 14)
+                | (2u64 << 20)
+                | (6u64 << 26)
+                | (6u64 << 30)
+                | (1u64 << 34)
+                | (1u64 << 35), // tbp=0, tbw=1, Ct16, 64x64, RGBA, DECAL
+            clamp: 0xAu64 | (63u64 << 14) | (63u64 << 34),
+            scissor: (31u64 << 16) | (7u64 << 48),
+            ..Context::default()
+        };
+        let attrs = DrawAttrs {
+            prim_type: PrimType::Sprite,
+            textured: true,
+            use_uv: true,
+            ..DrawAttrs::default()
+        };
+        let clut = ClutCache::default();
+        let mut env = DrawEnv {
+            vram: &mut vram,
+            clut: &clut,
+            ctx,
+            attrs,
+            texa: 0xFFu64 << 32,
+            fogcol: 0,
+            colclamp: 1,
+            pabe: 0,
+            scanmsk: 0,
+        };
+        let v0 = Vertex { sx: 8 * 16, sy: 0, u: 8, v: 8, ..Vertex::default() };
+        let v1 = Vertex { sx: 40 * 16, sy: 8 * 16, u: 32 * 16 + 8, v: 8 * 16 + 8, ..Vertex::default() };
+        draw_primitive(&mut env, &[v0, v1, Vertex::default()], 2);
+
+        // Block 0 (y=0) must copy 0x1F -> alpha, and block 2 (y=8) must copy its own 0xE0 -> alpha
+        // without being smeared by block 0's 0x1F written into x=16..23 earlier on the same scanline.
+        let p0 = read_pixel_raw(&vram, 0, 1, Psm::Ct32, 0, 0);
+        let p2 = read_pixel_raw(&vram, 0, 1, Psm::Ct32, 0, 8);
+        assert_eq!((p0 >> 24) & 0xFF, 0x1F, "block 0 alpha should be 0x1F, got {p0:#010x}");
+        assert_eq!((p2 >> 24) & 0xFF, 0xE0, "block 2 alpha should be 0xE0, got {p2:#010x}");
     }
 }
