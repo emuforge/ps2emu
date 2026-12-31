@@ -5892,6 +5892,10 @@ mod tests {
                 self.sio2_fifo.push(val ^ 0x5A);
                 return;
             }
+            if addr == crate::iop_state::IOP_CDVD_BASE + 0x01 {
+                // CDVD `N_PARAM` (+0x01 write) is a separate FIFO from `N_STATUS` (+0x01 read).
+                return;
+            }
             self.ram[(addr & 0x001F_FFFF) as usize] = val;
         }
 
@@ -9206,5 +9210,161 @@ mod tests {
             elapsed < 150,
             "bounded THREADMAN resched with max_tid=4 took {elapsed} steps (expected < 150)"
         );
+    }
+
+    #[test]
+    fn cdvdman_lock_serializes_concurrent_ncmds_across_delay_thread_yields() {
+        use crate::iop_modules::build_cdvdman_irx;
+        use crate::iop_state::{
+            IOP_CDVD_BASE, IOP_DMA_LO_BASE, STATE_CDVD_LOCK, STATE_CDVD_YIELD_FN,
+        };
+
+        let mut vm = IopTestVm::new();
+        let cd_base = 0x0004_0000u32;
+        let cd_rel = relocate_irx_elf(&build_cdvdman_irx(), cd_base).expect("CDVDMAN relocates");
+        vm.ram[cd_base as usize..cd_base as usize + cd_rel.image.len()]
+            .copy_from_slice(&cd_rel.image);
+        let cd_exp = find_magic(&cd_rel.image, cd_base, EXPORT_MAGIC)[0];
+        let fn_start = rd32(&vm.ram, cd_exp as usize + 20);
+        let fn_read = rd32(&vm.ram, cd_exp as usize + 20 + 0x06 * 4);
+        let fn_seek = rd32(&vm.ram, cd_exp as usize + 20 + 0x07 * 4);
+
+        // Stub `loadcore` and `ioman` imports to no-op.
+        let mut s_nop = Assembler::new(0x001D_7000);
+        s_nop.mov(reg::V0, reg::ZERO);
+        s_nop.jr(reg::RA);
+        s_nop.nop();
+        let s_nop_addr = vm.install_code(0x001D_7000, &s_nop.finish());
+        for imp in find_magic(&cd_rel.image, cd_base, IMPORT_MAGIC) {
+            let mut cur = imp + 20;
+            while vm.r32(cur) != 0 {
+                vm.w32(cur, 0x0800_0000 | ((s_nop_addr >> 2) & 0x03FF_FFFF));
+                vm.w32(cur + 4, 0);
+                cur += 8;
+            }
+        }
+        let _ = vm.call(fn_start, &[0, 0, 0, 0]);
+
+        // Install a `STATE_CDVD_YIELD_FN` that calls `thbase 21h` (`DelayThread(10)`),
+        // matching `CDVDFSV`'s runtime yield hook.
+        let fn_delay = vm.export_fn("thbase", 0x21);
+        let mut y = Assembler::new(0x001D_7100);
+        y.addiu(reg::SP, reg::SP, -32);
+        y.sw(reg::RA, reg::SP, 16);
+        y.addiu(reg::A0, reg::ZERO, 10);
+        y.li32(reg::T0, fn_delay);
+        y.jalr(reg::RA, reg::T0);
+        y.nop();
+        y.lw(reg::RA, reg::SP, 16);
+        y.addiu(reg::SP, reg::SP, 32);
+        y.jr(reg::RA);
+        y.nop();
+        let yield_addr = vm.install_code(0x001D_7100, &y.finish());
+        vm.w32(STATE_CDVD_YIELD_FN as u32, yield_addr);
+
+        let res_a = SCRATCH_BASE + 0x400;
+        let res_b = SCRATCH_BASE + 0x404;
+        let read_dst = SCRATCH_BASE + 0x1000;
+        vm.w32(res_a, 0);
+        vm.w32(res_b, 0);
+
+        // Thread A (prio 40): calls `sceCdRead(100, 1, read_dst, 0)`.
+        let mut pa = Assembler::new(0x001D_7200);
+        pa.addiu(reg::SP, reg::SP, -32);
+        pa.sw(reg::RA, reg::SP, 16);
+        pa.addiu(reg::A0, reg::ZERO, 100);
+        pa.addiu(reg::A1, reg::ZERO, 1);
+        pa.li32(reg::A2, read_dst);
+        pa.mov(reg::A3, reg::ZERO);
+        pa.li32(reg::T0, fn_read);
+        pa.jalr(reg::RA, reg::T0);
+        pa.nop();
+        pa.li32(reg::T0, res_a);
+        pa.sw(reg::V0, reg::T0, 0);
+        pa.lw(reg::RA, reg::SP, 16);
+        pa.addiu(reg::SP, reg::SP, 32);
+        pa.jr(reg::RA);
+        pa.nop();
+        let proc_a = vm.install_code(0x001D_7200, &pa.finish());
+
+        // Thread B (prio 20, higher priority): calls `sceCdSeek(200)`.
+        let mut pb = Assembler::new(0x001D_7300);
+        pb.addiu(reg::SP, reg::SP, -32);
+        pb.sw(reg::RA, reg::SP, 16);
+        pb.addiu(reg::A0, reg::ZERO, 200);
+        pb.mov(reg::A1, reg::ZERO);
+        pb.mov(reg::A2, reg::ZERO);
+        pb.mov(reg::A3, reg::ZERO);
+        pb.li32(reg::T0, fn_seek);
+        pb.jalr(reg::RA, reg::T0);
+        pb.nop();
+        pb.li32(reg::T0, res_b);
+        pb.sw(reg::V0, reg::T0, 0);
+        pb.lw(reg::RA, reg::SP, 16);
+        pb.addiu(reg::SP, reg::SP, 32);
+        pb.jr(reg::RA);
+        pb.nop();
+        let proc_b = vm.install_code(0x001D_7300, &pb.finish());
+
+        let param = SCRATCH_BASE + 0x100;
+        let create = |vm: &mut IopTestVm, entry: u32, prio: u32| -> u32 {
+            vm.w32(param, 0x0200_0000);
+            vm.w32(param + 4, 0);
+            vm.w32(param + 8, entry);
+            vm.w32(param + 12, 0x800);
+            vm.w32(param + 16, prio);
+            let r = vm.call_export("thbase", 0x04, &[param, 0, 0, 0]);
+            assert!(r >= 2, "CreateThread failed: {r}");
+            r as u32
+        };
+
+        let tid_a = create(&mut vm, proc_a, 40);
+        let tid_b = create(&mut vm, proc_b, 20);
+        let ncmd_off = (IOP_CDVD_BASE & 0x001F_FFFF) as usize;
+        let d3_chcr = IOP_DMA_LO_BASE + 0x38;
+
+        // Model CDVD N_STATUS BUSY (bit 7) while the read command is in flight.
+        vm.ram[ncmd_off + 1] = 0x80;
+
+        // Start Thread A: it acquires STATE_CDVD_LOCK, issues ReadCd (0x06),
+        // arms D3_CHCR (bit 24 = 1), and yields via DelayThread(10).
+        assert_eq!(vm.call_export("thbase", 0x06, &[tid_a, 0, 0, 0]), 0);
+        assert_eq!(vm.r32(STATE_CDVD_LOCK as u32), 1);
+        assert_eq!(vm.ram[ncmd_off], 0x06, "Thread A must issue ReadCd (0x06)");
+        assert_ne!(vm.r32(d3_chcr) & 0x0100_0000, 0, "Thread A must arm DMA ch 3");
+
+        // Start higher-priority Thread B while Thread A is mid-transfer: it must
+        // yield on STATE_CDVD_LOCK without overwriting N_CMD (0x06 -> 0x05).
+        assert_eq!(vm.call_export("thbase", 0x06, &[tid_b, 0, 0, 0]), 0);
+        assert_eq!(vm.r32(STATE_CDVD_LOCK as u32), 1);
+        assert_eq!(
+            vm.ram[ncmd_off], 0x06,
+            "Thread B must not clobber N_CMD while Thread A holds STATE_CDVD_LOCK"
+        );
+
+        // Even after a scheduler tick wakes Thread B first (prio 20 < prio 40),
+        // N_CMD must still remain untouched while DMA ch 3 is active.
+        vm.call(vm.tick_fn, &[0, 0, 0, 0]);
+        assert_eq!(vm.ram[ncmd_off], 0x06);
+
+        // Complete DMA ch 3 and clear N_STATUS BUSY: Thread A finishes, releases
+        // STATE_CDVD_LOCK, and Thread B then acquires the lock, issues Seek (0x05),
+        // and completes.
+        vm.w32(d3_chcr, 0);
+        vm.ram[ncmd_off + 1] = 0x00;
+        let tcb_a = STATE_TH_TCB_TABLE as u32 + tid_a * 128;
+        let tcb_b = STATE_TH_TCB_TABLE as u32 + tid_b * 128;
+        for _ in 0..32 {
+            if vm.r32(tcb_a) == THS_DORMANT as u32 && vm.r32(tcb_b) == THS_DORMANT as u32 {
+                break;
+            }
+            vm.call(vm.tick_fn, &[0, 0, 0, 0]);
+        }
+        assert_eq!(vm.r32(tcb_a), THS_DORMANT as u32, "Thread A did not finish");
+        assert_eq!(vm.r32(tcb_b), THS_DORMANT as u32, "Thread B did not finish");
+        assert_eq!(vm.r32(res_a), 1, "Thread A sceCdRead must return 1");
+        assert_eq!(vm.r32(res_b), 1, "Thread B sceCdSeek must return 1");
+        assert_eq!(vm.ram[ncmd_off], 0x05, "Thread B Seek must run after Thread A unlocks");
+        assert_eq!(vm.r32(STATE_CDVD_LOCK as u32), 0, "STATE_CDVD_LOCK must be released");
     }
 }
