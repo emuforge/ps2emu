@@ -2044,6 +2044,8 @@ impl GpuWorker {
         let key = tref.key;
         let tw = u32::from(key.tw).max(1);
         let th = u32::from(key.th).max(1);
+        let u_off = u32::from(key.u_off);
+        let v_off = u32::from(key.v_off);
         let dims = (tw as u16, th as u16);
 
         let mut pooled = if let Some(list) = self.tex_cache.pool.get_mut(&dims)
@@ -2076,8 +2078,8 @@ impl GpuWorker {
             u32::from(key.tbp0),
             u32::from(key.tbw),
             u32::from(key.tpsm),
-            tw,
-            th,
+            tw | (u_off << 16),
+            th | (v_off << 16),
             key.texa_bits,
             clut_info,
             tref.clut_slot,
@@ -2105,8 +2107,8 @@ impl GpuWorker {
             u32::from(key.tbp0),
             u32::from(key.tbw),
             psm,
-            0,
-            0,
+            u_off,
+            v_off,
             tw,
             th,
         );

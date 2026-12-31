@@ -19,8 +19,8 @@ layout(push_constant) uniform Push {
     uint tbp0;
     uint tbw;
     uint tpsm;
-    uint tw;
-    uint th;
+    uint tw; // rw (0..15) | u_off (16..31)
+    uint th; // rh (0..15) | v_off (16..31)
     uint texa_bits; // ta0 (0..7) | ta1 (8..15) | aem (16)
     uint clut_info; // csa_off (0..8) | is_16bit_clut (9)
     uint clut_slot;
@@ -129,11 +129,15 @@ uint read_vram_pixel(uint base_blocks, uint bw_blocks, uint psm, uint x, uint y)
 void main() {
     uint x = gl_GlobalInvocationID.x;
     uint y = gl_GlobalInvocationID.y;
-    if (x >= pc.tw || y >= pc.th) {
+    uint rw = pc.tw & 0xFFFFu;
+    uint u_off = pc.tw >> 16u;
+    uint rh = pc.th & 0xFFFFu;
+    uint v_off = pc.th >> 16u;
+    if (x >= rw || y >= rh) {
         return;
     }
 
-    uint raw = read_vram_pixel(pc.tbp0, pc.tbw, pc.tpsm, x, y);
+    uint raw = read_vram_pixel(pc.tbp0, pc.tbw, pc.tpsm, x + u_off, y + v_off);
     uint rgba;
     if (pc.tpsm == 0x00u || pc.tpsm == 0x30u) {
         rgba = raw;

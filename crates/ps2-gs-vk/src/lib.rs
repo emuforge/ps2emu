@@ -175,6 +175,9 @@ struct RtMeta {
     used_height_1x: u32,
     psm: Psm,
     dirty_in_vram: bool,
+    /// Inclusive 1x pixel bounding box `[min_x, min_y, max_x, max_y]` of draws
+    /// into this RT since its last `SyncRtToVram` (`None` when clean).
+    dirty_rect_1x: Option<[i32; 4]>,
     has_gpu_draws: bool,
     needs_vram_upload: bool,
     /// Lines from the top that were drawn to. A scissor rectangle can reach far
@@ -220,6 +223,8 @@ pub(crate) struct TexCacheKey {
     pub(crate) tbp0: u16,
     pub(crate) tbw: u8,
     pub(crate) tpsm: u8,
+    pub(crate) u_off: u16,
+    pub(crate) v_off: u16,
     pub(crate) tw: u16,
     pub(crate) th: u16,
     pub(crate) texa_bits: u32,
@@ -1292,6 +1297,7 @@ impl VulkanGsBackend {
     ) -> [u32; 4] {
         let is_uv_sprite =
             prim.attrs.prim_type == PrimType::Sprite && prim.attrs.use_uv && prim.vertex_count >= 2;
+        let (sc_x0, sc_y0, sc_x1, sc_y1) = prim.ctx.scissor_rect();
         let axis = |mode: u8,
                     cmin: u32,
                     cmax: u32,
@@ -1299,27 +1305,52 @@ impl VulkanGsBackend {
                     uv0: u16,
                     uv1: u16,
                     s0: i32,
-                    s1: i32|
+                    s1: i32,
+                    sc0: i32,
+                    sc1: i32|
          -> (u32, u32) {
             if dim == 0 {
                 return (0, 0);
             }
             if is_uv_sprite && mode <= 2 {
-                let lo_16 = u32::from(uv0.min(uv1));
-                let hi_16 = u32::from(uv0.max(uv1));
-                let max_16 = dim << 4;
-                let magnifying = s1.abs_diff(s0) > u32::from(uv1.abs_diff(uv0));
-                let wraps_neg = mode == 0 && bilinear && lo_16 < 16 && magnifying;
-                if hi_16 <= max_16 && !wraps_neg {
-                    let pad = u32::from(bilinear);
-                    let mut x0 = (lo_16 >> 4).saturating_sub(pad).min(dim - 1);
-                    let mut x1 = ((hi_16.saturating_sub(1) >> 4) + 1 + pad).min(dim);
-                    if mode == 2 && cmin <= cmax && cmax < dim {
-                        x0 = x0.clamp(cmin, cmax);
-                        x1 = (x1.saturating_sub(1).clamp(cmin, cmax) + 1).min(dim);
-                    }
-                    if x1 > x0 {
-                        return (x0, x1 - x0);
+                let (r0_16, r1_16, t0_16, t1_16) =
+                    if s0 <= s1 { (s0, s1, uv0, uv1) } else { (s1, s0, uv1, uv0) };
+                let p0 = ((r0_16 + 15) >> 4).max(sc0);
+                let p1 = ((r1_16 + 15) >> 4).min(sc1 + 1);
+                let span_16 = r1_16 - r0_16;
+                if p1 > p0 && span_16 > 0 {
+                    let r0 = r0_16 as f32 * (1.0 / 16.0);
+                    let t0 = f32::from(t0_16) * (1.0 / 16.0);
+                    let t1 = f32::from(t1_16) * (1.0 / 16.0);
+                    let slope = (t1 - t0) / (span_16 as f32 * (1.0 / 16.0));
+                    let u_first = t0 + (p0 as f32 - r0) * slope;
+                    let u_last = t0 + ((p1 - 1) as f32 - r0) * slope;
+                    let u_lo = u_first.min(u_last);
+                    let u_hi = u_first.max(u_last);
+                    let (ix_lo, ix_hi) = if bilinear {
+                        (
+                            (u_lo - 0.5 - 1e-4).floor() as i32,
+                            (u_hi - 0.5 + 1e-4).floor() as i32 + 1,
+                        )
+                    } else {
+                        (
+                            (u_lo + (1.0 / 512.0) - 1e-4).floor() as i32,
+                            (u_hi + (1.0 / 512.0) + 1e-4).floor() as i32,
+                        )
+                    };
+                    let dim_i = dim as i32;
+                    let wraps_repeat = mode == 0 && (ix_lo < 0 || ix_hi >= dim_i);
+                    if !wraps_repeat {
+                        let (lo_bound, hi_bound) = if mode == 2 && cmin <= cmax && cmax < dim {
+                            (cmin as i32, cmax as i32)
+                        } else {
+                            (0, dim_i - 1)
+                        };
+                        let x0 = ix_lo.clamp(lo_bound, hi_bound) as u32;
+                        let x1 = ix_hi.clamp(lo_bound, hi_bound) as u32;
+                        if x1 >= x0 {
+                            return (x0, x1 - x0 + 1);
+                        }
                     }
                 }
             }
@@ -1333,10 +1364,30 @@ impl VulkanGsBackend {
         } else {
             (Vertex::default(), Vertex::default())
         };
-        let (sx, sw) =
-            axis(clamp.wms, clamp.minu, clamp.maxu, tex0.width, v0.u, v1.u, v0.sx, v1.sx);
-        let (sy, sh) =
-            axis(clamp.wmt, clamp.minv, clamp.maxv, tex0.height, v0.v, v1.v, v0.sy, v1.sy);
+        let (sx, sw) = axis(
+            clamp.wms,
+            clamp.minu,
+            clamp.maxu,
+            tex0.width,
+            v0.u,
+            v1.u,
+            v0.sx,
+            v1.sx,
+            sc_x0,
+            sc_x1,
+        );
+        let (sy, sh) = axis(
+            clamp.wmt,
+            clamp.minv,
+            clamp.maxv,
+            tex0.height,
+            v0.v,
+            v1.v,
+            v0.sy,
+            v1.sy,
+            sc_y0,
+            sc_y1,
+        );
         [sx, sy, sw, sh]
     }
 
@@ -1408,6 +1459,7 @@ impl VulkanGsBackend {
                     self.pending_dirty_rts.remove(&key);
                     if let Some(rt) = self.rt_meta.get_mut(&key) {
                         rt.dirty_in_vram = false;
+                        rt.dirty_rect_1x = None;
                     }
                 }
                 SyncTarget::Depth { key, height_1x, psm } => {
@@ -1660,6 +1712,7 @@ impl GsBackend for VulkanGsBackend {
                 let was_dirty = rt.dirty_in_vram;
                 let had_gpu = rt.has_gpu_draws;
                 rt.dirty_in_vram = false;
+                rt.dirty_rect_1x = None;
                 rt.needs_vram_upload = true;
                 let clear_gpu = hit_pages * 2 >= total.max(1);
                 if clear_gpu {
@@ -1807,6 +1860,7 @@ impl GsBackend for VulkanGsBackend {
             } else {
                 let direct = self.find_direct_sample_rt(tex0, rt_key);
                 let mut is_hot = false;
+                let mut self_alias = false;
                 if direct.is_none() {
                     let tex_mask = ps2_gs::vram::rect_page_mask(
                         tex0.tbp0,
@@ -1818,10 +1872,9 @@ impl GsBackend for VulkanGsBackend {
                         tex_rect[3],
                     );
                     let hits_dirty_rt = (0..8).any(|w| (self.dirty_rt_pages[w] & tex_mask[w]) != 0);
-                    let mut hits_dirty_zb = false;
-                    if !hits_dirty_rt && self.zb_meta.values().any(|zb| zb.dirty_in_vram) {
+                    let hits_dirty_zb = self.zb_meta.values().any(|zb| zb.dirty_in_vram) && {
                         self.note_drawn_lines();
-                        hits_dirty_zb = self.zb_meta.iter().any(|(&zk, zb)| {
+                        self.zb_meta.iter().any(|(&zk, zb)| {
                             if !zb.dirty_in_vram || zb.drawn_height_1x == 0 {
                                 return false;
                             }
@@ -1829,9 +1882,48 @@ impl GsBackend for VulkanGsBackend {
                             let end = (zk.zbp_pages + span).min(512);
                             (zk.zbp_pages..end)
                                 .any(|p| (tex_mask[(p >> 6) as usize] & (1u64 << (p & 63))) != 0)
+                        })
+                    };
+                    self_alias = (tex0.tbp0 & 31) == 0
+                        && (tex0.tbp0 / 32) == rt_key.fbp_pages
+                        && tex0.tbw.max(1) == rt_key.fbw_blocks;
+                    let skip_self_sync = hits_dirty_rt
+                        && !hits_dirty_zb
+                        && self_alias
+                        && tex_rect[2] > 0
+                        && tex_rect[3] > 0
+                        && self.rt_meta.get(&rt_key).is_some_and(|rt| {
+                            if rt.psm != tex0.psm {
+                                return false;
+                            }
+                            let overlaps_dirty = rt.dirty_rect_1x.is_some_and(|[dx0, dy0, dx1, dy1]| {
+                                let tx0 = tex_rect[0] as i32;
+                                let ty0 = tex_rect[1] as i32;
+                                let tx1 = (tex_rect[0] + tex_rect[2] - 1) as i32;
+                                let ty1 = (tex_rect[1] + tex_rect[3] - 1) as i32;
+                                !(tx1 < dx0 || tx0 > dx1 || ty1 < dy0 || ty0 > dy1)
+                            });
+                            if overlaps_dirty {
+                                return false;
+                            }
+                            // Ensure no other dirty RT overlaps `tex_mask`.
+                            let other_dirty = self.rt_meta.iter().any(|(&ok, ort)| {
+                                if ok == rt_key || !ort.dirty_in_vram {
+                                    return false;
+                                }
+                                let h = if ort.used_height_1x > 0 {
+                                    ort.used_height_1x
+                                } else {
+                                    ort.height_1x
+                                };
+                                let span = Self::rt_page_span(ok.fbw_blocks, ort.psm, h);
+                                let end = (ok.fbp_pages + span).min(512);
+                                (ok.fbp_pages..end)
+                                    .any(|p| (tex_mask[(p >> 6) as usize] & (1u64 << (p & 63))) != 0)
+                            });
+                            !other_dirty
                         });
-                    }
-                    if hits_dirty_rt || hits_dirty_zb {
+                    if (hits_dirty_rt && !skip_self_sync) || hits_dirty_zb {
                         self.sync_dirty_targets(&tex_mask);
                     }
                     is_hot = (0..8).any(|w| (self.hot_vram_pages[w] & tex_mask[w]) != 0);
@@ -1840,7 +1932,11 @@ impl GsBackend for VulkanGsBackend {
                         *dst |= src;
                     }
                 }
-                self.last_tex0_state = Some((prim.ctx.tex0, rt_key, tex_rect, direct, is_hot));
+                self.last_tex0_state = if self_alias {
+                    None
+                } else {
+                    Some((prim.ctx.tex0, rt_key, tex_rect, direct, is_hot))
+                };
                 (direct, is_hot)
             }
         } else {
@@ -1877,6 +1973,7 @@ impl GsBackend for VulkanGsBackend {
             self.last_rt_mark = None;
             if let Some(rt) = self.rt_meta.get_mut(&alias_rk) {
                 rt.dirty_in_vram = false;
+                rt.dirty_rect_1x = None;
             }
             self.rebuild_dirty_rt_pages();
         }
@@ -1926,6 +2023,7 @@ impl GsBackend for VulkanGsBackend {
                 let old_psm = rt.psm;
                 let old_h = rt.drawn_height_1x;
                 rt.dirty_in_vram = false;
+                rt.dirty_rect_1x = None;
                 self.pending_dirty_rts.remove(&rt_key);
                 self.close_open_draw_runs();
                 self.batch.frame_cmds.push(FrameCmd::SyncRtToVram {
@@ -2011,6 +2109,26 @@ impl GsBackend for VulkanGsBackend {
             self.start_color_target(rt_key, fb_psm, target_rt_h);
         }
 
+        let draw_rect = if prim.attrs.prim_type == PrimType::Sprite && prim.vertex_count >= 2 {
+            let v0 = prim.vertices[0];
+            let v1 = prim.vertices[1];
+            let x0 = ((v0.sx.min(v1.sx) + 15) >> 4).max(sx0);
+            let y0 = ((v0.sy.min(v1.sy) + 15) >> 4).max(sy0);
+            let x1 = (((v0.sx.max(v1.sx) + 15) >> 4) - 1).min(sx1);
+            let y1 = (((v0.sy.max(v1.sy) + 15) >> 4) - 1).min(sy1);
+            (x0 <= x1 && y0 <= y1).then_some([x0, y0, x1, y1])
+        } else {
+            Some([sx0, sy0, sx1, sy1])
+        };
+        let union_rect = |cur: Option<[i32; 4]>, add: Option<[i32; 4]>| match (cur, add) {
+            (Some([ax0, ay0, ax1, ay1]), Some([bx0, by0, bx1, by1])) => {
+                Some([ax0.min(bx0), ay0.min(by0), ax1.max(bx1), ay1.max(by1)])
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
         // Record queued RT pages and pending dirty RT state for O(1) RTT/depth sync.
         let rt_mark = (rt_key, fb_psm, sy1);
         if self.last_rt_mark != Some(rt_mark) {
@@ -2039,6 +2157,7 @@ impl GsBackend for VulkanGsBackend {
                     rt.psm = fb_psm;
                     rt.used_height_1x = rt.used_height_1x.max(rt_h).min(rt.height_1x);
                     rt.dirty_in_vram = true;
+                    rt.dirty_rect_1x = union_rect(rt.dirty_rect_1x, draw_rect);
                     rt.has_gpu_draws = true;
                     rt.needs_vram_upload = false;
                     rt.seq = seq;
@@ -2048,12 +2167,15 @@ impl GsBackend for VulkanGsBackend {
                     used_height_1x: rt_h.min(target_rt_h),
                     psm: fb_psm,
                     dirty_in_vram: true,
+                    dirty_rect_1x: draw_rect,
                     has_gpu_draws: true,
                     needs_vram_upload: false,
                     drawn_height_1x: 0,
                     seq,
                 });
             self.last_rt_mark = Some(rt_mark);
+        } else if let Some(rt) = self.rt_meta.get_mut(&rt_key) {
+            rt.dirty_rect_1x = union_rect(rt.dirty_rect_1x, draw_rect);
         }
 
         let open =
@@ -2175,17 +2297,33 @@ impl GsBackend for VulkanGsBackend {
         let ta1 = ((prim.texa >> 32) & 0xFF) as u32;
         let aem = ((prim.texa >> 15) & 1) as u32;
 
-        // Streaming VRAM pages bypass `TextureCache` only for large textures
-        // (> 256x256) where per-frame decode outweighs software-swizzled SSBO
-        // sampling; small/medium textures stay in the pooled hardware cache.
-        let small_streaming_tex = u64::from(tex0.width) * u64::from(tex0.height) <= 65_536;
+        // Support `REPEAT`, `CLAMP`, and in-bounds `REGION_CLAMP` sub-rects in the
+        // pooled hardware `TextureCache`. Decoding only `[minu..=maxu, minv..=maxv]`
+        // keeps atlas sub-textures small (typically 32x32..128x128) and eligible for
+        // pooled caching even on frequently rewritten VRAM pages.
+        let region_clamp_valid = (clamp.wms <= 1
+            || (clamp.wms == 2 && clamp.minu <= clamp.maxu && clamp.maxu < tex0.width))
+            && (clamp.wmt <= 1
+                || (clamp.wmt == 2 && clamp.minv <= clamp.maxv && clamp.maxv < tex0.height));
+        let (tc_u_off, tc_w) = if clamp.wms == 2 {
+            (clamp.minu, clamp.maxu.saturating_sub(clamp.minu) + 1)
+        } else {
+            (0, tex0.width)
+        };
+        let (tc_v_off, tc_h) = if clamp.wmt == 2 {
+            (clamp.minv, clamp.maxv.saturating_sub(clamp.minv) + 1)
+        } else {
+            (0, tex0.height)
+        };
+        let small_streaming_tex = u64::from(tc_w) * u64::from(tc_h) <= 65_536;
         let tex_cache = if (!tex_is_hot || small_streaming_tex)
             && eff_textured
             && sampled_rt.is_none()
-            && clamp.wms <= 1
-            && clamp.wmt <= 1
+            && region_clamp_valid
             && (1..=1024).contains(&tex0.width)
             && (1..=1024).contains(&tex0.height)
+            && (1..=1024).contains(&tc_w)
+            && (1..=1024).contains(&tc_h)
             && aniso <= 1
         {
             let texa_bits = match tex0.psm {
@@ -2200,16 +2338,18 @@ impl GsBackend for VulkanGsBackend {
             } else {
                 (0, false, 0)
             };
-            let sampler_idx = u8::from(clamp.wms == 1)
-                | (u8::from(clamp.wmt == 1) << 1)
+            let sampler_idx = u8::from(clamp.wms >= 1)
+                | (u8::from(clamp.wmt >= 1) << 1)
                 | (u8::from(bilinear) << 2);
             Some(TexCacheRef {
                 key: TexCacheKey {
                     tbp0: (tex0.tbp0 & 0x3FFF) as u16,
                     tbw: (tex0.tbw & 0x3F) as u8,
                     tpsm: tex0.psm as u8,
-                    tw: tex0.width as u16,
-                    th: tex0.height as u16,
+                    u_off: tc_u_off as u16,
+                    v_off: tc_v_off as u16,
+                    tw: tc_w as u16,
+                    th: tc_h as u16,
                     texa_bits,
                     csa_off: key_csa_off,
                     is_16bit_clut: key_is_16bit,
@@ -5183,6 +5323,210 @@ mod tests {
         let sw_px = ps2_gs::vram::read_pixel_raw(&sw_vram, 0, 1, Psm::Ct32, 56, 8);
         let vk_px = ps2_gs::vram::read_pixel_raw(&vk_vram, 0, 1, Psm::Ct32, 56, 8);
         assert_eq!(vk_px, sw_px, "FBMSK alpha-masked mismatch: vk={vk_px:#010x} sw={sw_px:#010x}");
+    }
+
+    #[test]
+    fn region_clamp_subrect_uses_texture_cache_and_matches_software() {
+        let Some((mut software, mut vulkan)) = software_and_vulkan() else {
+            return;
+        };
+        // Upload a 128x128 PSMCT32 atlas at page 200 where [32..=63, 16..=47] is green
+        // and the border outside that sub-rect is bright red.
+        let setup_and_draw = |gs: &mut Gs| {
+            gs.write_reg(reg::FRAME_1, 1u64 << 16, 0); // 64x32 page 0
+            gs.write_reg(reg::ZBUF_1, 100 | (1u64 << 32), 0);
+            gs.write_reg(reg::SCISSOR_1, (63u64 << 16) | (31u64 << 48), 0);
+            gs.write_reg(reg::XYOFFSET_1, 0, 0);
+            gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0);
+            gs.write_reg(reg::BITBLTBUF, ((200u64 * 32) << 32) | (2u64 << 48), 0);
+            gs.write_reg(reg::TRXPOS, 0, 0);
+            gs.write_reg(reg::TRXREG, 128 | (128u64 << 32), 0);
+            gs.write_reg(reg::TRXDIR, 0, 0);
+            for y in 0..128u32 {
+                for x in (0..128u32).step_by(2) {
+                    let px = |px_x: u32| -> u32 {
+                        if (32..=63).contains(&px_x) && (16..=47).contains(&y) {
+                            0x8000_E020
+                        } else {
+                            0x8000_00FF
+                        }
+                    };
+                    let word = u64::from(px(x)) | (u64::from(px(x + 1)) << 32);
+                    gs.write_reg(reg::HWREG, word, 0);
+                }
+            }
+            // Draw a bilinear UV sprite covering [0..64, 0..32] with UVs extending
+            // outside the REGION_CLAMP sub-rect [32..=63, 16..=47]; clamping must keep
+            // every sampled pixel strictly green (no red bleed from outside the region).
+            gs.write_reg(
+                reg::TEX0_1,
+                (200u64 * 32) | (2u64 << 14) | (7u64 << 26) | (7u64 << 30) | (1u64 << 35),
+                0,
+            );
+            gs.write_reg(reg::TEX1_1, (1u64 << 5) | (1u64 << 6), 0); // bilinear
+            gs.write_reg(
+                reg::CLAMP_1,
+                2 | (2 << 2) | (32u64 << 4) | (63u64 << 14) | (16u64 << 24) | (47u64 << 34),
+                0,
+            );
+            gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8), 0);
+            gs.write_reg(reg::UV, 0, 0);
+            gs.write_reg(reg::XYZ2, 0, 0);
+            gs.write_reg(reg::UV, (128u64 * 16) | ((128u64 * 16) << 16), 0);
+            gs.write_reg(reg::XYZ2, (64u64 * 16) | ((32u64 * 16) << 16), 0);
+        };
+        setup_and_draw(&mut software);
+        setup_and_draw(&mut vulkan);
+        {
+            let vk = vulkan
+                .backend_mut()
+                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                .expect("VulkanGsBackend");
+            let tc = vk
+                .batch
+                .runs
+                .last()
+                .and_then(|r| r.tex_cache)
+                .expect("REGION_CLAMP sub-rect must use TextureCache");
+            assert_eq!((tc.key.u_off, tc.key.v_off, tc.key.tw, tc.key.th), (32, 16, 32, 32));
+        }
+        let sw_vram = software.vram.clone();
+        let base = vulkan.vram.clone();
+        let vk_vram = vulkan.backend_mut().unwrap().snapshot_vram(&base).expect("snapshot_vram");
+        for (x, y) in [(0u32, 0u32), (31, 15), (63, 31)] {
+            let sw_px = ps2_gs::vram::read_pixel_raw(&sw_vram, 0, 1, Psm::Ct32, x, y);
+            let vk_px = ps2_gs::vram::read_pixel_raw(&vk_vram, 0, 1, Psm::Ct32, x, y);
+            assert_eq!(vk_px, sw_px, "REGION_CLAMP mismatch at ({x},{y}): vk={vk_px:#010x} sw={sw_px:#010x}");
+        }
+    }
+
+    #[test]
+    fn non_overlapping_self_sampling_strips_coalesce_without_redundant_rt_syncs() {
+        let Some((_, mut vulkan)) = software_and_vulkan() else {
+            return;
+        };
+        // Use nearest filtering so each pixel at x copies strictly from (x - 1, y)
+        // with no intra-strip (x-1, y-1) bilinear feedback in the software rasterizer.
+        let setup_and_shift = |gs: &mut Gs| {
+            // 128x32 PSMCT32 target at page 0 (fbw=2).
+            gs.write_reg(reg::FRAME_1, 2u64 << 16, 0);
+            gs.write_reg(reg::ZBUF_1, 100 | (1u64 << 32), 0);
+            gs.write_reg(reg::SCISSOR_1, (127u64 << 16) | (31u64 << 48), 0);
+            gs.write_reg(reg::XYOFFSET_1, 0, 0);
+            gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0);
+            // Draw 4 distinct vertical color bands [0..32]=red, [32..64]=green, [64..96]=blue, [96..128]=yellow.
+            let bands = [
+                (0u64, 32u64, 0x8000_00F0u64),
+                (32, 64, 0x8000_F000),
+                (64, 96, 0x80F0_0000),
+                (96, 128, 0x8000_F0F0),
+            ];
+            for (x0, x1, rgba) in bands {
+                gs.write_reg(reg::PRIM, 6, 0);
+                gs.write_reg(reg::RGBAQ, rgba, 0);
+                gs.write_reg(reg::XYZ2, x0 * 16, 0);
+                gs.write_reg(reg::XYZ2, (x1 * 16) | ((32u64 * 16) << 16), 0);
+            }
+            // Pass 1: Shift right by 1px in 4 right-to-left 32px UV strips (MGS2 blur pattern).
+            gs.write_reg(reg::TEX0_1, (2u64 << 14) | (7u64 << 26) | (5u64 << 30) | (1u64 << 35), 0);
+            gs.write_reg(reg::TEX1_1, 0, 0);
+            gs.write_reg(
+                reg::CLAMP_1,
+                2 | (2 << 2) | (127u64 << 14) | (31u64 << 34),
+                0,
+            );
+            for strip in (0..4u64).rev() {
+                let x0 = strip * 32 + 1;
+                let x1 = (strip + 1) * 32 + 1;
+                let u0 = strip * 32;
+                let u1 = (strip + 1) * 32;
+                gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8), 0);
+                gs.write_reg(reg::UV, u0 * 16, 0);
+                gs.write_reg(reg::XYZ2, x0 * 16, 0);
+                gs.write_reg(reg::UV, (u1 * 16) | ((32u64 * 16) << 16), 0);
+                gs.write_reg(reg::XYZ2, (x1 * 16) | ((32u64 * 16) << 16), 0);
+            }
+        };
+        let shift_back = |gs: &mut Gs| {
+            // Pass 2: Shift left by 1px in 4 left-to-right 32px UV strips.
+            for strip in 0..4u64 {
+                let x0 = strip * 32;
+                let x1 = (strip + 1) * 32;
+                let u0 = strip * 32 + 1;
+                let u1 = (strip + 1) * 32 + 1;
+                gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8), 0);
+                gs.write_reg(reg::UV, u0 * 16, 0);
+                gs.write_reg(reg::XYZ2, x0 * 16, 0);
+                gs.write_reg(reg::UV, (u1 * 16) | ((32u64 * 16) << 16), 0);
+                gs.write_reg(reg::XYZ2, (x1 * 16) | ((32u64 * 16) << 16), 0);
+            }
+        };
+        setup_and_shift(&mut vulkan);
+        {
+            let vk = vulkan
+                .backend_mut()
+                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                .expect("VulkanGsBackend");
+            let syncs = vk
+                .batch
+                .frame_cmds
+                .iter()
+                .filter(|c| matches!(c, FrameCmd::SyncRtToVram { .. }))
+                .count();
+            assert_eq!(
+                syncs, 1,
+                "4 non-overlapping right-to-left self-sample strips must emit 1 SyncRtToVram, got {syncs}"
+            );
+        }
+        let base = vulkan.vram.clone();
+        let vk_vram = vulkan.backend_mut().unwrap().snapshot_vram(&base).expect("snapshot_vram");
+        for (x, expected) in [
+            (10u32, 0x8000_00F0u32),
+            (32, 0x8000_00F0),
+            (33, 0x8000_F000),
+            (64, 0x8000_F000),
+            (65, 0x80F0_0000),
+            (96, 0x80F0_0000),
+            (97, 0x8000_F0F0),
+            (120, 0x8000_F0F0),
+        ] {
+            let vk_px = ps2_gs::vram::read_pixel_raw(&vk_vram, 0, 2, Psm::Ct32, x, 16);
+            assert_eq!(vk_px, expected, "pass 1 strip mismatch at x={x}: vk={vk_px:#010x} exp={expected:#010x}");
+        }
+
+        // Now run Pass 2 (left-to-right): overlapping dirty_rect_1x triggers exactly 1 new sync.
+        shift_back(&mut vulkan);
+        {
+            let vk = vulkan
+                .backend_mut()
+                .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+                .expect("VulkanGsBackend");
+            let syncs = vk
+                .batch
+                .frame_cmds
+                .iter()
+                .filter(|c| matches!(c, FrameCmd::SyncRtToVram { .. }))
+                .count();
+            assert_eq!(
+                syncs, 1,
+                "4 non-overlapping left-to-right strips must emit exactly 1 SyncRtToVram, got {syncs}"
+            );
+        }
+        let base2 = vulkan.vram.clone();
+        let vk_vram2 = vulkan.backend_mut().unwrap().snapshot_vram(&base2).expect("snapshot_vram");
+        for (x, expected) in [
+            (10u32, 0x8000_00F0u32),
+            (31, 0x8000_00F0),
+            (32, 0x8000_F000),
+            (63, 0x8000_F000),
+            (64, 0x80F0_0000),
+            (95, 0x80F0_0000),
+            (96, 0x8000_F0F0),
+            (120, 0x8000_F0F0),
+        ] {
+            let vk_px = ps2_gs::vram::read_pixel_raw(&vk_vram2, 0, 2, Psm::Ct32, x, 16);
+            assert_eq!(vk_px, expected, "pass 2 strip mismatch at x={x}: vk={vk_px:#010x} exp={expected:#010x}");
+        }
     }
 
     #[cfg(unix)]

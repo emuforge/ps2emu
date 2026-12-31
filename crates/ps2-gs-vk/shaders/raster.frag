@@ -420,19 +420,34 @@ bool alpha_test_pass(float a_255, uint atst, float aref) {
 vec4 sample_cached_tex(DrawMeta m, bool use_uv) {
     uint tw = m.tex_dims & 0xFFFFu;
     uint th = m.tex_dims >> 16u;
-    vec2 inv_dims = vec2(1.0 / float(tw), 1.0 / float(th));
-    vec2 norm_uv;
+    uint wms = m.clamp_u_info & 3u;
+    uint wmt = (m.clamp_u_info >> 2u) & 3u;
+    vec2 uv_px;
     if (use_uv) {
-        norm_uv = v_stq.xy * inv_dims;
+        uv_px = v_stq.xy;
     } else {
         float inv_q = (abs(v_stq.z) > 1e-12) ? (1.0 / v_stq.z) : 1.0;
-        norm_uv = v_stq.xy * inv_q;
+        uv_px = v_stq.xy * (inv_q * vec2(float(tw), float(th)));
     }
     uint filter_mode = (m.clamp_u_info >> 24u) & 3u;
     if (filter_mode == 0u) {
-        norm_uv += vec2(1.0 / 512.0) * inv_dims;
+        uv_px += vec2(1.0 / 512.0);
     }
-    return textureLod(cached_tex, norm_uv, 0.0) * 255.0;
+    float rw = float(tw);
+    float rh = float(th);
+    if (wms == 2u) {
+        uint minu = (m.clamp_u_info >> 4u) & 0x3FFu;
+        uint maxu = (m.clamp_u_info >> 14u) & 0x3FFu;
+        uv_px.x -= float(minu);
+        rw = float(maxu - minu + 1u);
+    }
+    if (wmt == 2u) {
+        uint minv = m.clamp_v_clut & 0x3FFu;
+        uint maxv = (m.clamp_v_clut >> 10u) & 0x3FFu;
+        uv_px.y -= float(minv);
+        rh = float(maxv - minv + 1u);
+    }
+    return textureLod(cached_tex, uv_px / vec2(rw, rh), 0.0) * 255.0;
 }
 
 void main() {
