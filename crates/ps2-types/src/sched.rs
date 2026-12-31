@@ -47,6 +47,13 @@ impl Deadline {
         self.0
     }
 
+    /// Mutable access to the deadline cycle (used by direct JIT bridges to clamp
+    /// the deadline inline without crossing back into Rust).
+    #[inline]
+    pub fn at_mut(&mut self) -> &mut Cycle {
+        &mut self.0
+    }
+
     /// Makes it `t` if that is earlier, as when a write gives a part an
     /// earlier next event.
     pub const fn earlier(&mut self, t: Cycle) {

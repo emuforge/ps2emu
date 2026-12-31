@@ -127,6 +127,23 @@ impl VuJit {
         None
     }
 
+    /// `None`: direct EE->VU0 bridge is only implemented on x86-64.
+    pub fn prepare_direct_bridge(
+        &mut self,
+        _vu: &mut ps2_vu::Vu,
+        _deadline_ptr: *mut u64,
+        _slice_cycles: ps2_types::Cycle,
+        _clean: bool,
+    ) -> Option<ps2_types::bus::Vu0DirectBridge> {
+        None
+    }
+
+    /// No-op on fallback targets.
+    pub fn flush_direct_deferred(&mut self, _vu: &mut ps2_vu::Vu) {}
+
+    /// No-op on fallback targets.
+    pub fn clear_direct_ready(&mut self) {}
+
     /// Same as [`Self::catch_up_until_cop2_ready_ex`].
     pub fn catch_up_until_cop2_ready_at(
         &mut self,

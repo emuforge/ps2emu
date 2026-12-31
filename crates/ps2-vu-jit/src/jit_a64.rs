@@ -1195,6 +1195,23 @@ impl VuJit {
         self.run_to_end_with_release_at(vu, vf, min_commit_at, limit)
     }
 
+    /// `None`: direct EE->VU0 bridge is currently implemented on x86-64 only.
+    pub fn prepare_direct_bridge(
+        &mut self,
+        _vu: &mut Vu,
+        _deadline_ptr: *mut u64,
+        _slice_cycles: Cycle,
+        _clean: bool,
+    ) -> Option<ps2_types::bus::Vu0DirectBridge> {
+        None
+    }
+
+    /// No-op on AArch64.
+    pub fn flush_direct_deferred(&mut self, _vu: &mut Vu) {}
+
+    /// No-op on AArch64.
+    pub fn clear_direct_ready(&mut self) {}
+
     /// Same as [`Self::run_to_end_with_release`], advancing post-exit FMAC state
     /// directly to `min_commit_at` when `min_commit_at > end`.
     pub fn run_to_end_with_release_at(

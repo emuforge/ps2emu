@@ -11,6 +11,9 @@ use core::mem::offset_of;
 use forge_jit_memory::CodeMemory;
 use ps2_code_parts::{CodeParts, Dropped};
 use ps2_types::Cycle;
+use ps2_types::bus::{
+    VU0_DIRECT_PENDING, VU0_FLAGS_DUE, Vu0DirectBridge, Vu0DirectReq, Vu0DirectSlot,
+};
 use ps2_types::sched::Timed;
 use ps2_vu::float;
 use ps2_vu::float::{ONE, POS_ZERO};
@@ -160,6 +163,28 @@ struct VuJitContext {
     vi_branch_delay_reg: u8,
     branch_pending: u8,
     interlock_released: u8,
+    /// Direct EE->VU0 bridge: cached `enter_from_ee_fn` pointer and `Vu` field pointers.
+    enter_from_ee_ptr: *const u8,
+    vu_direct_slots_ptr: *const Vu0DirectSlot,
+    vu_at_ptr: *mut u64,
+    vu_tpc_ptr: *mut u16,
+    vu_mac_ptr: *mut u16,
+    vu_status_ptr: *mut u16,
+    vu_q_ptr: *mut u32,
+    vu_i_ptr: *mut u32,
+    vu_clip_ptr: *mut u32,
+    vu_interlock_released_ptr: *mut u8,
+    vu_stats_entries_ptr: *mut u64,
+    vu_deadline_ptr: *mut u64,
+    vu_slice_cycles: u64,
+    /// Non-zero when a direct EE->VU0 call left uncommitted `exit_writes`/`mac_p`/`clip_p`
+    /// in this `VuJitContext` (ending at `vu_deferred_end_at`).
+    vu_deferred_end_at: u64,
+    vu_deferred_commit_at: u64,
+    vu_deferred_exit_mask: u32,
+    vu_deferred_flags: u8,
+    /// `1` when VU0 is clean and eligible for direct EE->VU0 assembly dispatch.
+    vu_direct_ready: u8,
 }
 
 const OFF_LANE_MASKS: i32 = offset_of!(VuJitContext, lane_masks) as i32;
@@ -236,6 +261,44 @@ const OFF_VI_BRANCH_DELAY_VAL: i32 = offset_of!(VuJitContext, vi_branch_delay_va
 const OFF_VI_BRANCH_DELAY_REG: i32 = offset_of!(VuJitContext, vi_branch_delay_reg) as i32;
 const OFF_BRANCH_PENDING: i32 = offset_of!(VuJitContext, branch_pending) as i32;
 const OFF_INTERLOCK_RELEASED: i32 = offset_of!(VuJitContext, interlock_released) as i32;
+const OFF_ENTER_FROM_EE_PTR: i32 = offset_of!(VuJitContext, enter_from_ee_ptr) as i32;
+const OFF_VU_DIRECT_SLOTS_PTR: i32 = offset_of!(VuJitContext, vu_direct_slots_ptr) as i32;
+const OFF_VU_AT_PTR: i32 = offset_of!(VuJitContext, vu_at_ptr) as i32;
+const OFF_VU_TPC_PTR: i32 = offset_of!(VuJitContext, vu_tpc_ptr) as i32;
+const OFF_VU_MAC_PTR: i32 = offset_of!(VuJitContext, vu_mac_ptr) as i32;
+const OFF_VU_STATUS_PTR: i32 = offset_of!(VuJitContext, vu_status_ptr) as i32;
+const OFF_VU_Q_PTR: i32 = offset_of!(VuJitContext, vu_q_ptr) as i32;
+const OFF_VU_I_PTR: i32 = offset_of!(VuJitContext, vu_i_ptr) as i32;
+const OFF_VU_CLIP_PTR: i32 = offset_of!(VuJitContext, vu_clip_ptr) as i32;
+const OFF_VU_INTERLOCK_RELEASED_PTR: i32 =
+    offset_of!(VuJitContext, vu_interlock_released_ptr) as i32;
+const OFF_VU_STATS_ENTRIES_PTR: i32 = offset_of!(VuJitContext, vu_stats_entries_ptr) as i32;
+const OFF_VU_DEADLINE_PTR: i32 = offset_of!(VuJitContext, vu_deadline_ptr) as i32;
+const OFF_VU_SLICE_CYCLES: i32 = offset_of!(VuJitContext, vu_slice_cycles) as i32;
+const OFF_VU_DEFERRED_END_AT: i32 = offset_of!(VuJitContext, vu_deferred_end_at) as i32;
+const OFF_VU_DEFERRED_COMMIT_AT: i32 = offset_of!(VuJitContext, vu_deferred_commit_at) as i32;
+const OFF_VU_DEFERRED_EXIT_MASK: i32 = offset_of!(VuJitContext, vu_deferred_exit_mask) as i32;
+const OFF_VU_DEFERRED_FLAGS: i32 = offset_of!(VuJitContext, vu_deferred_flags) as i32;
+const OFF_VU_DIRECT_READY: i32 = offset_of!(VuJitContext, vu_direct_ready) as i32;
+
+const SLOT_CODE: i32 = offset_of!(Vu0DirectSlot, code) as i32;
+const SLOT_DELAY_USES: i32 = offset_of!(Vu0DirectSlot, delay_uses) as i32;
+const SLOT_ENTRY_READS: i32 = offset_of!(Vu0DirectSlot, entry_reads) as i32;
+const SLOT_EXIT_WRITES: i32 = offset_of!(Vu0DirectSlot, exit_writes) as i32;
+const SLOT_CYCLES: i32 = offset_of!(Vu0DirectSlot, cycles) as i32;
+const SLOT_EARLY: i32 = offset_of!(Vu0DirectSlot, early) as i32;
+const SLOT_FLAGS: i32 = offset_of!(Vu0DirectSlot, flags) as i32;
+const _: () = assert!(core::mem::size_of::<Vu0DirectSlot>() == 32);
+
+const REQ_CALL_AT: i32 = offset_of!(Vu0DirectReq, call_at) as i32;
+const REQ_NOW: i32 = offset_of!(Vu0DirectReq, now) as i32;
+const REQ_END: i32 = offset_of!(Vu0DirectReq, end) as i32;
+const REQ_STALL_DELTA: i32 = offset_of!(Vu0DirectReq, stall_delta) as i32;
+const REQ_CALL_ADDR: i32 = offset_of!(Vu0DirectReq, call_addr) as i32;
+const REQ_IS_QMTC2_I: i32 = offset_of!(Vu0DirectReq, is_qmtc2_i) as i32;
+const REQ_RD: i32 = offset_of!(Vu0DirectReq, rd) as i32;
+const REQ_OUT_VU0_BUSY: i32 = offset_of!(Vu0DirectReq, out_vu0_busy) as i32;
+const REQ_CALL_DUE: i32 = offset_of!(Vu0DirectReq, call_due) as i32;
 
 /// Host C ABI integer argument registers (`System V` on Unix, `Win64` on Windows).
 #[cfg(unix)]
@@ -434,6 +497,8 @@ struct CachedProgram {
     /// Flat per-slot table (VU0 only) of single-block programs eligible for
     /// [`VuJit::run_to_end_with_release`] (`cycles == 0` means ineligible).
     release_at_end: Vec<ReleaseAtEnd>,
+    /// Flat per-slot direct-call table (VU0 only) read by the EE->VU0 ASM bridge.
+    direct_slots: Vec<Vu0DirectSlot>,
     /// VU0 only: whether any upper instruction in `code_snapshot` has the `M` bit set.
     code_has_m_bit: bool,
     short_dispatch: Vec<*const u8>,
@@ -464,6 +529,7 @@ pub struct VuJit {
     code: CodeParts,
     enter_fn: EnterFn,
     enter_from_ee_fn: EnterFn,
+    direct_from_ee_trampoline: *const u8,
     exit_trampoline: *const u8,
     exit_uncompiled_trampoline: *const u8,
     exit_interp_trampoline: *const u8,
@@ -1419,6 +1485,8 @@ impl VuJit {
         let (
             enter_fn,
             enter_from_ee_fn,
+            enter_from_ee_ptr,
+            direct_from_ee_trampoline,
             exit_trampoline,
             exit_uncompiled_trampoline,
             exit_interp_trampoline,
@@ -1505,6 +1573,24 @@ impl VuJit {
             vi_branch_delay_reg: 0,
             branch_pending: 0,
             interlock_released: 0,
+            enter_from_ee_ptr,
+            vu_direct_slots_ptr: core::ptr::null(),
+            vu_at_ptr: core::ptr::null_mut(),
+            vu_tpc_ptr: core::ptr::null_mut(),
+            vu_mac_ptr: core::ptr::null_mut(),
+            vu_status_ptr: core::ptr::null_mut(),
+            vu_q_ptr: core::ptr::null_mut(),
+            vu_i_ptr: core::ptr::null_mut(),
+            vu_clip_ptr: core::ptr::null_mut(),
+            vu_interlock_released_ptr: core::ptr::null_mut(),
+            vu_stats_entries_ptr: core::ptr::null_mut(),
+            vu_deadline_ptr: core::ptr::null_mut(),
+            vu_slice_cycles: 0,
+            vu_deferred_end_at: 0,
+            vu_deferred_commit_at: 0,
+            vu_deferred_exit_mask: 0,
+            vu_deferred_flags: 0,
+            vu_direct_ready: 0,
         });
 
         Ok(Self {
@@ -1515,6 +1601,7 @@ impl VuJit {
             code,
             enter_fn,
             enter_from_ee_fn,
+            direct_from_ee_trampoline,
             exit_trampoline,
             exit_uncompiled_trampoline,
             exit_interp_trampoline,
@@ -1559,6 +1646,8 @@ impl VuJit {
         let (
             enter_fn,
             enter_from_ee_fn,
+            enter_from_ee_ptr,
+            direct_from_ee_trampoline,
             exit_trampoline,
             exit_uncompiled_trampoline,
             exit_interp_trampoline,
@@ -1571,13 +1660,19 @@ impl VuJit {
         self.code.begin();
         self.enter_fn = enter_fn;
         self.enter_from_ee_fn = enter_from_ee_fn;
+        self.direct_from_ee_trampoline = direct_from_ee_trampoline;
         self.exit_trampoline = exit_trampoline;
         self.exit_uncompiled_trampoline = exit_uncompiled_trampoline;
         self.exit_interp_trampoline = exit_interp_trampoline;
         self.exit_near_limit_trampoline = exit_near_limit_trampoline;
+        self.ctx.enter_from_ee_ptr = enter_from_ee_ptr;
         self.ctx.exit_trampoline = exit_trampoline;
         self.ctx.dispatch_ptr = core::ptr::null();
         self.ctx.short_dispatch_ptr = core::ptr::null();
+        self.ctx.vu_direct_slots_ptr = core::ptr::null();
+        self.ctx.vu_direct_ready = 0;
+        self.ctx.vu_deferred_end_at = 0;
+        self.ctx.vu_deferred_commit_at = 0;
         self.ctx.mac_p_at = [u64::MAX; 4];
         self.ctx.clip_p_at = [u64::MAX; 4];
         self.programs.clear();
@@ -1619,6 +1714,9 @@ impl VuJit {
             if let Some(rel) = prog.release_at_end.get_mut(slot) {
                 *rel = ReleaseAtEnd::default();
             }
+            if let Some(ds) = prog.direct_slots.get_mut(slot) {
+                *ds = Vu0DirectSlot::EMPTY;
+            }
             for link in &prog.incoming_links[slot] {
                 // SAFETY: compiled code does not run while blocks are compiled, and `site` is a
                 // jump in a block that stays.
@@ -1639,6 +1737,8 @@ impl VuJit {
             if cur.hash == hash && cur.code_snapshot.as_slice() == code {
                 self.ctx.dispatch_ptr = cur.dispatch.as_ptr();
                 self.ctx.short_dispatch_ptr = cur.short_dispatch.as_ptr();
+                self.ctx.vu_direct_slots_ptr =
+                    if self.unit == Unit::Vu0 { cur.direct_slots.as_ptr() } else { core::ptr::null() };
                 return;
             }
             if let Some(idx) = self
@@ -1654,6 +1754,8 @@ impl VuJit {
                 self.active_reads_status = prog.code_reads_status;
                 self.ctx.dispatch_ptr = prog.dispatch.as_ptr();
                 self.ctx.short_dispatch_ptr = prog.short_dispatch.as_ptr();
+                self.ctx.vu_direct_slots_ptr =
+                    if self.unit == Unit::Vu0 { prog.direct_slots.as_ptr() } else { core::ptr::null() };
                 return;
             }
         }
@@ -1677,6 +1779,11 @@ impl VuJit {
             entry_reads: vec![u32::MAX; self.slots],
             release_at_end: if self.unit == Unit::Vu0 {
                 vec![ReleaseAtEnd::default(); self.slots]
+            } else {
+                Vec::new()
+            },
+            direct_slots: if self.unit == Unit::Vu0 {
+                vec![Vu0DirectSlot::EMPTY; self.slots]
             } else {
                 Vec::new()
             },
@@ -1705,6 +1812,8 @@ impl VuJit {
         self.active_reads_status = prog.code_reads_status;
         self.ctx.dispatch_ptr = prog.dispatch.as_ptr();
         self.ctx.short_dispatch_ptr = prog.short_dispatch.as_ptr();
+        self.ctx.vu_direct_slots_ptr =
+            if self.unit == Unit::Vu0 { prog.direct_slots.as_ptr() } else { core::ptr::null() };
     }
 
     /// Advances `vu` to `to` using native x86_64/SSE2 compiled blocks whenever
@@ -1715,6 +1824,7 @@ impl VuJit {
             self.catch_up_inner::<true, _>(vu, to, None::<fn(&[u8]) -> usize>, StopMode::None);
             return;
         }
+        self.flush_direct_deferred(vu);
         if to <= vu.at {
             return;
         }
@@ -1778,6 +1888,7 @@ impl VuJit {
         to: Cycle,
         wait_fdiv: bool,
     ) {
+        self.flush_direct_deferred(vu);
         if to <= vu.at || (!vu.running && (!wait_fdiv || !vu.fdiv.busy)) {
             return;
         }
@@ -1823,6 +1934,202 @@ impl VuJit {
         self.run_to_end_with_release_at_inner(vu, vf, min_commit_at, limit, true)
     }
 
+    /// Prepares raw direct-bridge handles for `EeJit` to run compiled single-block
+    /// VU0 microprograms directly in assembly without crossing back into Rust.
+    #[inline]
+    pub fn prepare_direct_bridge(
+        &mut self,
+        vu: &mut Vu,
+        deadline_ptr: *mut u64,
+        slice_cycles: Cycle,
+        clean: bool,
+    ) -> Option<Vu0DirectBridge> {
+        if self.unit != Unit::Vu0
+            || vu.code.len() != self.unit.mem_len()
+            || vu.data.len() != self.unit.mem_len()
+        {
+            return None;
+        }
+        if self.cached_code_gen != vu.code_gen.0 || self.programs.is_empty() {
+            self.select_or_create_program(&vu.code);
+            self.cached_code_gen = vu.code_gen.0;
+        }
+        let slots_ptr = self.programs[self.active_prog].direct_slots.as_ptr();
+        let entries_ptr: *mut u64 = &raw mut self.stats.entries;
+        let ready = clean
+            && !vu.running
+            && !vu.fdiv.busy
+            && !vu.efu.busy
+            && !vu.e_delay
+            && !vu.branch_pending
+            && vu.vi_branch_delay_reg == 0
+            && !vu.fmac.is_active();
+        let ctx = &mut *self.ctx;
+        let vf_ptr = vu.vf.as_mut_ptr();
+        let data_ptr = vu.data.as_mut_ptr();
+        if ctx.vf_ptr != vf_ptr || ctx.data_ptr != data_ptr || ctx.vu_at_ptr != &raw mut vu.at {
+            ctx.vf_ptr = vf_ptr;
+            ctx.vi_ptr = vu.vi.as_mut_ptr();
+            ctx.acc_ptr = &raw mut vu.acc;
+            ctx.data_ptr = data_ptr;
+            ctx.vu_at_ptr = &raw mut vu.at;
+            ctx.vu_tpc_ptr = &raw mut vu.tpc;
+            ctx.vu_mac_ptr = &raw mut vu.mac_flags;
+            ctx.vu_status_ptr = &raw mut vu.status_flags;
+            ctx.vu_q_ptr = &raw mut vu.q;
+            ctx.vu_i_ptr = &raw mut vu.i;
+            ctx.vu_clip_ptr = &raw mut vu.clip_flags;
+            ctx.vu_interlock_released_ptr = (&raw mut vu.interlock_released).cast::<u8>();
+            ctx.vu_stats_entries_ptr = entries_ptr;
+        }
+        ctx.vu_deadline_ptr = deadline_ptr;
+        ctx.vu_slice_cycles = slice_cycles;
+        ctx.vu_direct_slots_ptr = slots_ptr;
+        ctx.vu_direct_ready = u8::from(ready);
+        Some(Vu0DirectBridge {
+            vu_ctx: (&raw mut *self.ctx).cast::<()>(),
+            trampoline: self.direct_from_ee_trampoline,
+        })
+    }
+
+    /// Marks the direct EE->VU0 bridge ineligible until the next `prepare_direct_bridge`.
+    #[inline]
+    pub fn clear_direct_ready(&mut self) {
+        self.ctx.vu_direct_ready = 0;
+    }
+
+    /// Drains any deferred FMAC/MAC/CLIP pipeline state left in `VuJitContext`
+    /// by a direct EE->VU0 microprogram call into `vu.fmac` (bit-identical to
+    /// [`Self::run_vu0_release_fast`] + post-call `fmac.advance_by`).
+    #[inline]
+    pub fn flush_direct_deferred(&mut self, vu: &mut Vu) {
+        let end_at = self.ctx.vu_deferred_end_at;
+        if end_at == 0 {
+            return;
+        }
+        let cur_now = self.ctx.vu_deferred_commit_at;
+        let flags = self.ctx.vu_deferred_flags;
+        self.ctx.vu_deferred_end_at = 0;
+        self.ctx.vu_deferred_commit_at = 0;
+        let has_clip_pending = (flags & REL_USES_CLIP) != 0 && self.ctx.clip_p_at[0] != u64::MAX;
+        let commit_at = if !has_clip_pending && cur_now > end_at { cur_now } else { end_at };
+        vu.at = commit_at;
+        if self.ctx.exit_writes[0] != 0 {
+            self.take_exit_writes(vu, commit_at);
+        }
+        if self.ctx.mac_p_at[0] != u64::MAX {
+            if self.ctx.mac_p_at[1] == u64::MAX {
+                let at = self.ctx.mac_p_at[0];
+                let val = self.ctx.mac_p_val[0] as u16;
+                self.ctx.mac_p_at[0] = u64::MAX;
+                if at <= commit_at {
+                    vu.mac_flags = val;
+                    update_status_from_mac(&mut vu.status_flags, val);
+                } else {
+                    let s = &mut vu.fmac.flags[0];
+                    s.cycles_left = (at - commit_at).min(4) as u8;
+                    s.update_mac = true;
+                    s.mac = val;
+                    s.update_clip = false;
+                    s.clip_bits = 0;
+                    s.update_status = false;
+                    s.status_sticky = 0;
+                }
+            } else {
+                let mut next_slot = 0usize;
+                for k in (0..4).rev() {
+                    let at = self.ctx.mac_p_at[k];
+                    if at == u64::MAX {
+                        continue;
+                    }
+                    let val = self.ctx.mac_p_val[k] as u16;
+                    if at <= commit_at {
+                        vu.mac_flags = val;
+                        update_status_from_mac(&mut vu.status_flags, val);
+                    } else if next_slot < 4 {
+                        let s = &mut vu.fmac.flags[next_slot];
+                        s.cycles_left = (at - commit_at).min(4) as u8;
+                        s.update_mac = true;
+                        s.mac = val;
+                        s.update_clip = false;
+                        s.clip_bits = 0;
+                        s.update_status = false;
+                        s.status_sticky = 0;
+                        next_slot += 1;
+                    }
+                }
+                self.ctx.mac_p_at = [u64::MAX; 4];
+                self.ctx.mac_p_val = [0; 4];
+            }
+        }
+        if has_clip_pending {
+            if self.ctx.clip_p_at[1] == u64::MAX {
+                let at = self.ctx.clip_p_at[0];
+                let bits = (self.ctx.clip_p_bits[0] & 0x3F) as u8;
+                self.ctx.clip_p_at[0] = u64::MAX;
+                if at <= end_at {
+                    vu.clip_flags = ((vu.clip_flags << 6) | u32::from(bits)) & 0x00FF_FFFF;
+                } else {
+                    let rem = (at - end_at).min(4) as u8;
+                    let idx = vu
+                        .fmac
+                        .flags
+                        .iter()
+                        .position(|e| e.cycles_left == rem && !e.update_clip)
+                        .or_else(|| vu.fmac.flags.iter().position(|e| e.cycles_left == 0));
+                    if let Some(idx) = idx {
+                        let s = &mut vu.fmac.flags[idx];
+                        s.cycles_left = rem;
+                        s.update_clip = true;
+                        s.clip_bits = bits;
+                    }
+                }
+            } else {
+                for k in (0..4).rev() {
+                    let at = self.ctx.clip_p_at[k];
+                    if at == u64::MAX {
+                        continue;
+                    }
+                    let bits = (self.ctx.clip_p_bits[k] & 0x3F) as u8;
+                    if at <= end_at {
+                        vu.clip_flags = ((vu.clip_flags << 6) | u32::from(bits)) & 0x00FF_FFFF;
+                    } else {
+                        let rem = (at - end_at).min(4) as u8;
+                        let idx = vu
+                            .fmac
+                            .flags
+                            .iter()
+                            .position(|e| e.cycles_left == rem && !e.update_clip)
+                            .or_else(|| vu.fmac.flags.iter().position(|e| e.cycles_left == 0));
+                        if let Some(idx) = idx {
+                            let s = &mut vu.fmac.flags[idx];
+                            s.cycles_left = rem;
+                            s.update_clip = true;
+                            s.clip_bits = bits;
+                        }
+                    }
+                }
+                self.ctx.clip_p_at = [u64::MAX; 4];
+                self.ctx.clip_p_bits = [0; 4];
+            }
+        }
+        if cur_now > vu.at {
+            if vu.fmac.is_active() {
+                let steps = (cur_now - vu.at).min(4);
+                vu.fmac.advance_by(
+                    steps,
+                    &mut vu.mac_flags,
+                    &mut vu.clip_flags,
+                    &mut vu.status_flags,
+                );
+            }
+            vu.at = cur_now;
+        }
+        if vu.fmac.is_active() {
+            self.ctx.vu_direct_ready = 0;
+        }
+    }
+
     #[inline]
     fn run_to_end_with_release_at_inner(
         &mut self,
@@ -1832,6 +2139,7 @@ impl VuJit {
         limit: Cycle,
         from_ee_jit: bool,
     ) -> Option<Cycle> {
+        self.flush_direct_deferred(vu);
         if !vu.running
             || vu.interlock_released
             || vu.e_delay
@@ -4376,11 +4684,32 @@ impl VuJit {
 
         prog.dispatch[slot] = ptr;
         prog.block_cycles[slot] = effective_count as u8;
-        prog.entry_reads[slot] = entry_reads_mask(code, start_tpc);
+        let entry_reads = entry_reads_mask(code, start_tpc);
+        prog.entry_reads[slot] = entry_reads;
         if let Some(release) = release_at_end
             && let Some(dst) = prog.release_at_end.get_mut(slot)
         {
             *dst = release;
+            if (release.flags & (REL_USES_FS | REL_USES_XITOP)) == 0
+                && let Some(ds) = prog.direct_slots.get_mut(slot)
+            {
+                let mut exit_writes = 0u32;
+                for &(reg, _, at) in &schedule.writes {
+                    if reg & 0x1F != 0 && at + FMAC_LATENCY > count {
+                        exit_writes |= 1u32 << (reg & 0x1F);
+                    }
+                }
+                *ds = Vu0DirectSlot {
+                    code: ptr,
+                    delay_uses: release.delay_uses,
+                    entry_reads,
+                    exit_writes,
+                    cycles: release.cycles,
+                    early: release.early,
+                    flags: release.flags,
+                    _pad: [0; 9],
+                };
+            }
         }
 
         for (link, target_tpc) in links {
@@ -4408,10 +4737,14 @@ impl VuJit {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn emit_trampolines(
     code: &mut CodeMemory,
     asm: &mut Asm,
-) -> Result<(EnterFn, EnterFn, *const u8, *const u8, *const u8, *const u8), String> {
+) -> Result<
+    (EnterFn, EnterFn, *const u8, *const u8, *const u8, *const u8, *const u8, *const u8),
+    String,
+> {
     // Pinned XMM registers live across all chained VU JIT blocks:
     //   Xmm8  = ctx.abs_mask     ([0x7FFF_FFFF; 4])
     //   Xmm9  = ctx.exp_24       ([24 << 23; 4]) with AVX2, else ctx.ieee_limit ([0x7F7F_FFFE; 4])
@@ -4637,13 +4970,519 @@ fn emit_trampolines(
     let enter_from_ee_ptr =
         code.push(asm.finish()).ok_or("failed to allocate vu ee-entry trampoline")?;
 
+    // 7. Zero-Rust direct EE->VU0 microprogram bridge trampoline:
+    //    `extern "C" fn(vu_ctx: *mut VuJitContext, req: *mut Vu0DirectReq) -> u32`
+    //    Returns `0` on direct completion (or deferred-FMAC flush), `1` to fall back to Rust.
+    let direct_from_ee_ptr = emit_direct_from_ee_trampoline(code, asm)?;
+
     // SAFETY: `enter_ptr` points to the host-ABI entry trampoline just emitted
     // into W^X executable memory in `code`.
     let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
     // SAFETY: `enter_from_ee_ptr` points to the host-ABI EE-entry trampoline
     // just emitted into W^X executable memory in `code`.
     let enter_from_ee_fn: EnterFn = unsafe { core::mem::transmute(enter_from_ee_ptr) };
-    Ok((enter_fn, enter_from_ee_fn, exit_ptr, uncompiled_ptr, interp_ptr, near_limit_ptr))
+    Ok((
+        enter_fn,
+        enter_from_ee_fn,
+        enter_from_ee_ptr,
+        direct_from_ee_ptr,
+        exit_ptr,
+        uncompiled_ptr,
+        interp_ptr,
+        near_limit_ptr,
+    ))
+}
+
+/// Emits inline x86_64 code committing 16-bit MAC value in `Eax` into `*vu_mac_ptr`
+/// and updating `*vu_status_ptr` via `mac_to_status_lut` (bit-identical to
+/// `ps2_vu::pipeline::update_status_from_mac`). Clobbers `Rax`, `Rcx`, `Rdx`, `R10`.
+fn emit_commit_vu_mac_eax(a: &mut Asm) {
+    a.mov_rm64(Reg::R10, Reg::Rbp, OFF_VU_MAC_PTR);
+    a.mov_mr16(Reg::R10, 0, Reg::Rax);
+    a.mov_rr32(Reg::Rdx, Reg::Rax);
+    a.and_ri32(Reg::Rdx, 0x00FF);
+    a.movzx_rm16_sib(Reg::Rdx, Reg::Rbp, Reg::Rdx, 1, OFF_MAC_TO_STATUS_LUT);
+    let lbl_no_uo = a.new_label();
+    a.test_ri32(Reg::Rax, 0xFF00);
+    a.jcc(Cc::E, lbl_no_uo);
+    let lbl_no_u = a.new_label();
+    a.test_ri32(Reg::Rax, 0x0F00);
+    a.jcc(Cc::E, lbl_no_u);
+    a.or_ri32(Reg::Rdx, 0x0104);
+    a.bind(lbl_no_u);
+    let lbl_no_o = a.new_label();
+    a.test_ri32(Reg::Rax, 0xF000);
+    a.jcc(Cc::E, lbl_no_o);
+    a.or_ri32(Reg::Rdx, 0x0208);
+    a.bind(lbl_no_o);
+    a.bind(lbl_no_uo);
+    a.mov_rm64(Reg::R10, Reg::Rbp, OFF_VU_STATUS_PTR);
+    a.movzx_rm16(Reg::Rcx, Reg::R10, 0);
+    a.and_ri32(Reg::Rcx, !0x000F);
+    a.or_rr32(Reg::Rcx, Reg::Rdx);
+    a.mov_mr16(Reg::R10, 0, Reg::Rcx);
+}
+
+/// Emits inline x86_64 code committing all expired (`at < cur`) pending
+/// `exit_writes`, `mac_p_at[3..0]`, and `clip_p_at[3..0]` in `Rbp = vu_ctx`
+/// directly into `Vu` and resetting the queues.
+/// Clobbers `Rax`, `Rcx`, `Rdx`, `R8`, `R9`, `R10`; preserves `Rbp`, `Rbx`, `R12..R14`, `Rsi`, `Rdi`.
+fn emit_commit_all_pending(a: &mut Asm) {
+    a.mov_mi32(Reg::Rbp, OFF_EXIT_WRITES, 0);
+
+    // MAC pending queue.
+    let lbl_no_mac = a.new_label();
+    let lbl_multi_mac = a.new_label();
+    a.cmp_mi64(Reg::Rbp, OFF_MAC_P_AT, -1);
+    a.jcc(Cc::E, lbl_no_mac);
+    a.cmp_mi64(Reg::Rbp, OFF_MAC_P_AT + 8, -1);
+    a.jcc(Cc::Ne, lbl_multi_mac);
+    // Fast 1-entry case.
+    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_MAC_P_VAL);
+    a.mov_mi64_sext32(Reg::Rbp, OFF_MAC_P_AT, -1);
+    emit_commit_vu_mac_eax(a);
+    a.jmp(lbl_no_mac);
+
+    a.bind(lbl_multi_mac);
+    for k in (0..4i32).rev() {
+        let lbl_skip = a.new_label();
+        a.cmp_mi64(Reg::Rbp, OFF_MAC_P_AT + k * 8, -1);
+        a.jcc(Cc::E, lbl_skip);
+        a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_MAC_P_VAL + k * 4);
+        emit_commit_vu_mac_eax(a);
+        a.bind(lbl_skip);
+    }
+    for k in 0..4i32 {
+        a.mov_mi64_sext32(Reg::Rbp, OFF_MAC_P_AT + k * 8, -1);
+        a.mov_mi32(Reg::Rbp, OFF_MAC_P_VAL + k * 4, 0);
+    }
+    a.bind(lbl_no_mac);
+
+    // CLIP pending queue.
+    let lbl_no_clip = a.new_label();
+    a.cmp_mi64(Reg::Rbp, OFF_CLIP_P_AT, -1);
+    a.jcc(Cc::E, lbl_no_clip);
+    a.mov_rm64(Reg::R9, Reg::Rbp, OFF_VU_CLIP_PTR);
+    a.mov_rm32(Reg::Rax, Reg::R9, 0);
+    for k in (0..4i32).rev() {
+        let lbl_skip = a.new_label();
+        a.cmp_mi64(Reg::Rbp, OFF_CLIP_P_AT + k * 8, -1);
+        a.jcc(Cc::E, lbl_skip);
+        a.shl_ri32(Reg::Rax, 6);
+        a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_CLIP_P_BITS + k * 4);
+        a.and_ri32(Reg::Rcx, 0x3F);
+        a.or_rr32(Reg::Rax, Reg::Rcx);
+        a.bind(lbl_skip);
+    }
+    a.and_ri32(Reg::Rax, 0x00FF_FFFF);
+    a.mov_mr32(Reg::R9, 0, Reg::Rax);
+    for k in 0..4i32 {
+        a.mov_mi64_sext32(Reg::Rbp, OFF_CLIP_P_AT + k * 8, -1);
+        a.mov_mi32(Reg::Rbp, OFF_CLIP_P_BITS + k * 4, 0);
+    }
+    a.bind(lbl_no_clip);
+}
+
+    /// Emits inline x86_64 code draining `mac_p_at[k] <= R9` (or all if `all = true`)
+    /// and `clip_p_at[3..0]` in `Rbp = vu_ctx` into `Vu`, resetting drained slots.
+    /// Clobbers `Rax`, `Rcx`, `Rdx`, `R8`, `R10`; preserves `Rbp`, `Rbx`, `R9`, `R12..R14`, `Rsi`, `Rdi`.
+    fn emit_drain_pending_le_r9(a: &mut Asm) {
+        a.mov_mi32(Reg::Rbp, OFF_EXIT_WRITES, 0);
+
+        let lbl_no_mac = a.new_label();
+        a.cmp_mi64(Reg::Rbp, OFF_MAC_P_AT, -1);
+        a.jcc(Cc::E, lbl_no_mac);
+        for k in (0..4i32).rev() {
+            let lbl_skip = a.new_label();
+            a.mov_rm64(Reg::R8, Reg::Rbp, OFF_MAC_P_AT + k * 8);
+            a.cmp_ri64(Reg::R8, -1);
+            a.jcc(Cc::E, lbl_skip);
+            a.cmp_rr64(Reg::R8, Reg::R9);
+            a.jcc(Cc::A, lbl_skip);
+            a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_MAC_P_VAL + k * 4);
+            a.mov_mi64_sext32(Reg::Rbp, OFF_MAC_P_AT + k * 8, -1);
+            a.mov_mi32(Reg::Rbp, OFF_MAC_P_VAL + k * 4, 0);
+            emit_commit_vu_mac_eax(a);
+            a.bind(lbl_skip);
+        }
+        a.bind(lbl_no_mac);
+
+        let lbl_no_clip = a.new_label();
+        a.cmp_mi64(Reg::Rbp, OFF_CLIP_P_AT, -1);
+        a.jcc(Cc::E, lbl_no_clip);
+        a.mov_rm64(Reg::R8, Reg::Rbp, OFF_VU_CLIP_PTR);
+        a.mov_rm32(Reg::Rax, Reg::R8, 0);
+        for k in (0..4i32).rev() {
+            let lbl_skip = a.new_label();
+            a.cmp_mi64(Reg::Rbp, OFF_CLIP_P_AT + k * 8, -1);
+            a.jcc(Cc::E, lbl_skip);
+            a.shl_ri32(Reg::Rax, 6);
+            a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_CLIP_P_BITS + k * 4);
+            a.and_ri32(Reg::Rcx, 0x3F);
+            a.or_rr32(Reg::Rax, Reg::Rcx);
+            a.bind(lbl_skip);
+        }
+        a.and_ri32(Reg::Rax, 0x00FF_FFFF);
+        a.mov_mr32(Reg::R8, 0, Reg::Rax);
+        for k in 0..4i32 {
+            a.mov_mi64_sext32(Reg::Rbp, OFF_CLIP_P_AT + k * 8, -1);
+            a.mov_mi32(Reg::Rbp, OFF_CLIP_P_BITS + k * 4, 0);
+        }
+        a.bind(lbl_no_clip);
+    }
+
+/// Emits the zero-Rust direct EE->VU0 microprogram bridge trampoline.
+fn emit_direct_from_ee_trampoline(code: &mut CodeMemory, a: &mut Asm) -> Result<*const u8, String> {
+    a.clear();
+    let lbl_fail_fast = a.new_label();
+    let lbl_flush_only = a.new_label();
+    let lbl_deferred_ok = a.new_label();
+    let lbl_check_release_end = a.new_label();
+
+    // Fast pre-checks (touching only caller-saved `Rax, R8..R11` on Unix & Win64).
+    a.cmp_mi8(ABI_ARG0, OFF_VU_DIRECT_READY, 0);
+    a.jcc(Cc::E, lbl_fail_fast);
+    a.cmp_mi8(ABI_ARG1, REQ_CALL_DUE, 0);
+    a.jcc(Cc::E, lbl_flush_only);
+
+    // Lookup 32-byte `Vu0DirectSlot` at `((call_addr & 0xFF8) << 2)`.
+    a.mov_rm32(Reg::Rax, ABI_ARG1, REQ_CALL_ADDR);
+    a.and_ri32(Reg::Rax, 0x0FF8);
+    a.shl_ri32(Reg::Rax, 2);
+    a.mov_rm64(Reg::R8, ABI_ARG0, OFF_VU_DIRECT_SLOTS_PTR);
+    a.test_rr64(Reg::R8, Reg::R8);
+    a.jcc(Cc::E, lbl_fail_fast);
+    a.add_rr64(Reg::R8, Reg::Rax);
+    a.mov_rm64(Reg::R9, Reg::R8, SLOT_CODE);
+    a.test_rr64(Reg::R9, Reg::R9);
+    a.jcc(Cc::E, lbl_fail_fast);
+
+    // `end_at = call_at + slot.cycles`, require `end_at <= req.end`.
+    a.mov_rm64(Reg::R10, ABI_ARG1, REQ_CALL_AT);
+    a.movzx_rm8(Reg::Rax, Reg::R8, SLOT_CYCLES);
+    a.mov_rr64(Reg::R11, Reg::R10);
+    a.add_rr64(Reg::R11, Reg::Rax);
+    a.cmp_rm64(Reg::R11, ABI_ARG1, REQ_END);
+    a.jcc(Cc::A, lbl_fail_fast);
+
+    // Check deferred FMAC state from a previous direct call.
+    // - If `call_at >= deferred_end_at + 4`: all hazards & flags expired.
+    // - If `call_at < deferred_end_at + 4`: still eligible when no pending CLIP,
+    //   `end_at >= deferred_end_at + 4` (old exit_writes expire before this block ends),
+    //   and `(vu_deferred_exit_mask & slot.entry_reads) == 0` (proven zero RAW stall).
+    a.mov_rm64(Reg::Rax, ABI_ARG0, OFF_VU_DEFERRED_END_AT);
+    a.test_rr64(Reg::Rax, Reg::Rax);
+    a.jcc(Cc::E, lbl_deferred_ok);
+    a.add_ri64(Reg::Rax, 4);
+    a.cmp_rr64(Reg::R10, Reg::Rax);
+    a.jcc(Cc::Ae, lbl_deferred_ok);
+    a.cmp_rr64(Reg::R11, Reg::Rax);
+    a.jcc(Cc::B, lbl_fail_fast);
+    a.cmp_mi64(ABI_ARG0, OFF_CLIP_P_AT, -1);
+    a.jcc(Cc::Ne, lbl_fail_fast);
+    a.mov_rm32(Reg::Rax, ABI_ARG0, OFF_VU_DEFERRED_EXIT_MASK);
+    a.and_rr32(Reg::Rax, Reg::Rax); // keep Rax in 32-bit
+    a.mov_rm32(Reg::R10, Reg::R8, SLOT_ENTRY_READS);
+    a.test_rr32(Reg::Rax, Reg::R10);
+    a.jcc(Cc::Ne, lbl_fail_fast);
+    a.bind(lbl_deferred_ok);
+
+    // `release_at = end_at - (is_qmtc2_i && early ? 1 : 0)`, checking `delay_uses`.
+    a.mov_rr64(Reg::Rax, Reg::R11);
+    a.cmp_mi8(ABI_ARG1, REQ_IS_QMTC2_I, 0);
+    a.jcc(Cc::E, lbl_check_release_end);
+    a.cmp_mi8(Reg::R8, SLOT_EARLY, 0);
+    a.jcc(Cc::E, lbl_check_release_end);
+    a.movzx_rm8(Reg::Rax, ABI_ARG1, REQ_RD);
+    a.and_ri32(Reg::Rax, 31);
+    a.bt_mr32(Reg::R8, SLOT_DELAY_USES, Reg::Rax);
+    a.jcc(Cc::B, lbl_fail_fast); // CF == 1 (`Cc::B` == `JB`/`JC`) -> delay slot uses `rd`!
+    a.lea_mem(Reg::Rax, Reg::R11, -1);
+
+    a.bind(lbl_check_release_end);
+    // Require `release_at < req.end`.
+    a.cmp_rm64(Reg::Rax, ABI_ARG1, REQ_END);
+    a.jcc(Cc::Ae, lbl_fail_fast);
+
+    // Committed to fast path! Save callee-saved regs (16-byte aligned RSP).
+    a.push(Reg::Rbp);
+    a.push(Reg::Rbx);
+    a.push(Reg::R12);
+    a.push(Reg::R13);
+    a.push(Reg::R14);
+    #[cfg(windows)]
+    {
+        a.push(Reg::Rdi);
+        a.push(Reg::Rsi);
+        a.sub_ri64(Reg::Rsp, 32);
+    }
+    a.mov_rr64(Reg::Rbp, ABI_ARG0); // vu_ctx
+    a.mov_rr64(Reg::R12, ABI_ARG1); // req
+    a.mov_rr64(Reg::R13, Reg::R8); // &slot
+    a.mov_rr64(Reg::R14, Reg::Rax); // release_at
+    a.mov_rr64(Reg::Rbx, Reg::R9); // slot.code
+
+    // 1. Drain any due (`<= call_at`) deferred MAC/CLIP flags from a previous direct VU0 call,
+    //    leaving `mac_p_at[k] > call_at` live in `vu_ctx` for the next compiled block.
+    let lbl_deferred_clean = a.new_label();
+    a.cmp_mi64(Reg::Rbp, OFF_VU_DEFERRED_END_AT, 0);
+    a.jcc(Cc::E, lbl_deferred_clean);
+    a.mov_rm64(Reg::R9, Reg::R12, REQ_CALL_AT);
+    emit_drain_pending_le_r9(a);
+    a.mov_mi64_sext32(Reg::Rbp, OFF_VU_DEFERRED_END_AT, 0);
+    a.mov_mi64_sext32(Reg::Rbp, OFF_VU_DEFERRED_COMMIT_AT, 0);
+    a.mov_mi32(Reg::Rbp, OFF_VU_DEFERRED_EXIT_MASK, 0);
+    a.bind(lbl_deferred_clean);
+
+    // 2. Keep `Machine::deadline` in lockstep (`deadline.earlier(call_at + slice)`).
+    let lbl_deadline_ok = a.new_label();
+    a.mov_rm64(Reg::Rax, Reg::R12, REQ_CALL_AT);
+    a.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU_SLICE_CYCLES);
+    a.add_rr64(Reg::Rax, Reg::Rcx);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_DEADLINE_PTR);
+    a.cmp_rm64(Reg::Rax, Reg::Rdx, 0);
+    a.jcc(Cc::Ae, lbl_deadline_ok);
+    a.mov_mr64(Reg::Rdx, 0, Reg::Rax);
+    a.bind(lbl_deadline_ok);
+
+    // 3. Marshal minimal `slot.flags` state into `vu_ctx`.
+    a.mov_rm64(Reg::Rax, Reg::R12, REQ_CALL_AT);
+    a.mov_mr64(Reg::Rbp, OFF_CYCLES, Reg::Rax);
+    a.movzx_rm8(Reg::Rcx, Reg::R13, SLOT_CYCLES);
+    a.add_rr64(Reg::Rax, Reg::Rcx);
+    a.mov_mr64(Reg::Rbp, OFF_LIMIT, Reg::Rax);
+
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_MAC_PTR);
+    a.movzx_rm16(Reg::Rax, Reg::Rdx, 0);
+    a.mov_mr32(Reg::Rbp, OFF_MAC_FLAGS, Reg::Rax);
+
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_STATUS_PTR);
+    a.movzx_rm16(Reg::Rcx, Reg::Rdx, 0);
+    a.mov_mr32(Reg::Rbp, OFF_STATUS_FLAGS, Reg::Rcx);
+
+    a.movzx_rm8(Reg::Rsi, Reg::R13, SLOT_FLAGS);
+    let lbl_no_in_q = a.new_label();
+    a.test_ri32(Reg::Rsi, u32::from(REL_USES_Q));
+    a.jcc(Cc::E, lbl_no_in_q);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_Q_PTR);
+    a.mov_rm32(Reg::Rax, Reg::Rdx, 0);
+    a.mov_mr32(Reg::Rbp, OFF_Q, Reg::Rax);
+    a.and_ri32(Reg::Rcx, FDIV_FLAGS);
+    a.mov_mr32(Reg::Rbp, OFF_Q + 4, Reg::Rcx);
+    a.mov_mr32(Reg::Rbp, OFF_PENDING_FDIV_FLAGS, Reg::Rcx);
+    a.bind(lbl_no_in_q);
+
+    let lbl_no_in_i = a.new_label();
+    a.test_ri32(Reg::Rsi, u32::from(REL_USES_I));
+    a.jcc(Cc::E, lbl_no_in_i);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_I_PTR);
+    a.mov_rm32(Reg::Rax, Reg::Rdx, 0);
+    a.mov_mr32(Reg::Rbp, OFF_I_REG, Reg::Rax);
+    a.bind(lbl_no_in_i);
+
+    let lbl_no_in_clip = a.new_label();
+    a.test_ri32(Reg::Rsi, u32::from(REL_USES_CLIP));
+    a.jcc(Cc::E, lbl_no_in_clip);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_CLIP_PTR);
+    a.mov_rm32(Reg::Rax, Reg::Rdx, 0);
+    a.and_ri32(Reg::Rax, 0x00FF_FFFF);
+    a.mov_mr32(Reg::Rbp, OFF_CLIP_FLAGS, Reg::Rax);
+    a.bind(lbl_no_in_clip);
+
+    // Increment `vu0_jit.stats.entries += 1`.
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_STATS_ENTRIES_PTR);
+    a.add_mi64_i8(Reg::Rdx, 0, 1);
+
+    // 4. Enter compiled VU0 block directly (MXCSR already `VU_MXCSR`).
+    a.mov_rr64(ABI_ARG0, Reg::Rbp);
+    a.mov_rr64(ABI_ARG1, Reg::Rbx);
+    a.call_mem(Reg::Rbp, OFF_ENTER_FROM_EE_PTR);
+
+    // 5. Commit VU0 architectural registers back into `Vu`.
+    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_TPC);
+    a.and_ri32(Reg::Rax, 0x0FF8);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_TPC_PTR);
+    a.mov_mr16(Reg::Rdx, 0, Reg::Rax);
+
+    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_MAC_FLAGS);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_MAC_PTR);
+    a.mov_mr16(Reg::Rdx, 0, Reg::Rax);
+
+    a.movzx_rm8(Reg::Rsi, Reg::R13, SLOT_FLAGS);
+    let lbl_no_out_i = a.new_label();
+    a.test_ri32(Reg::Rsi, u32::from(REL_USES_I));
+    a.jcc(Cc::E, lbl_no_out_i);
+    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_I_REG);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_I_PTR);
+    a.mov_mr32(Reg::Rdx, 0, Reg::Rax);
+    a.bind(lbl_no_out_i);
+
+    let lbl_no_out_clip = a.new_label();
+    a.test_ri32(Reg::Rsi, u32::from(REL_USES_CLIP));
+    a.jcc(Cc::E, lbl_no_out_clip);
+    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_CLIP_FLAGS);
+    a.and_ri32(Reg::Rax, 0x00FF_FFFF);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_CLIP_PTR);
+    a.mov_mr32(Reg::Rdx, 0, Reg::Rax);
+    a.bind(lbl_no_out_clip);
+
+    let lbl_no_out_q = a.new_label();
+    let lbl_out_status_store = a.new_label();
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_STATUS_PTR);
+    a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_STATUS_FLAGS);
+    a.and_ri32(Reg::Rax, !FDIV_FLAGS);
+    a.test_ri32(Reg::Rsi, u32::from(REL_USES_Q));
+    a.jcc(Cc::E, lbl_no_out_q);
+    a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_Q + 4);
+    a.and_ri32(Reg::Rcx, FDIV_FLAGS);
+    a.or_rr32(Reg::Rax, Reg::Rcx);
+    a.mov_rm64(Reg::R8, Reg::Rbp, OFF_VU_Q_PTR);
+    a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_Q);
+    a.mov_mr32(Reg::R8, 0, Reg::Rcx);
+    a.cmp_mi64(Reg::Rbp, OFF_FDIV_READY_AT, -1);
+    a.jcc(Cc::E, lbl_out_status_store);
+    a.mov_mi64_sext32(Reg::Rbp, OFF_FDIV_READY_AT, -1);
+    a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_Q);
+    a.mov_mr32(Reg::R8, 0, Reg::Rcx);
+    a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_PENDING_FDIV_FLAGS);
+    a.and_ri32(Reg::Rcx, FDIV_CURRENT);
+    a.and_ri32(Reg::Rax, !FDIV_CURRENT);
+    a.or_rr32(Reg::Rax, Reg::Rcx);
+    a.shl_ri32(Reg::Rcx, 6);
+    a.or_rr32(Reg::Rax, Reg::Rcx);
+    a.jmp(lbl_out_status_store);
+
+    a.bind(lbl_no_out_q);
+    a.movzx_rm16(Reg::Rcx, Reg::Rdx, 0);
+    a.and_ri32(Reg::Rcx, FDIV_FLAGS);
+    a.or_rr32(Reg::Rax, Reg::Rcx);
+    a.bind(lbl_out_status_store);
+    a.mov_mr16(Reg::Rdx, 0, Reg::Rax);
+
+    // `vu.interlock_released = if is_qmtc2_i != 0 { 0 } else { slot.early }`.
+    let lbl_store_interlock = a.new_label();
+    a.xor_rr32(Reg::Rax, Reg::Rax);
+    a.cmp_mi8(Reg::R12, REQ_IS_QMTC2_I, 0);
+    a.jcc(Cc::Ne, lbl_store_interlock);
+    a.movzx_rm8(Reg::Rax, Reg::R13, SLOT_EARLY);
+    a.bind(lbl_store_interlock);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_INTERLOCK_RELEASED_PTR);
+    a.mov_mr8(Reg::Rdx, 0, Reg::Rax);
+
+    // `cur_now = max(req.now, release_at)` in `Rax`, `stall_delta = cur_now - req.now` in `Rcx`.
+    let lbl_has_stall = a.new_label();
+    let lbl_got_cur_now = a.new_label();
+    a.mov_rm64(Reg::Rax, Reg::R12, REQ_NOW);
+    a.mov_rr64(Reg::Rcx, Reg::R14);
+    a.cmp_rr64(Reg::Rcx, Reg::Rax);
+    a.jcc(Cc::A, lbl_has_stall);
+    a.xor_rr32(Reg::Rcx, Reg::Rcx);
+    a.jmp(lbl_got_cur_now);
+    a.bind(lbl_has_stall);
+    a.sub_rr64(Reg::Rcx, Reg::Rax);
+    a.mov_rr64(Reg::Rax, Reg::R14);
+    a.bind(lbl_got_cur_now);
+    a.mov_mr64(Reg::R12, REQ_STALL_DELTA, Reg::Rcx);
+
+    // Check if any pending `exit_writes` / `mac_p` / `clip_p` remain in `vu_ctx`.
+    let lbl_has_pending = a.new_label();
+    let lbl_no_pending = a.new_label();
+    let lbl_defer_pending = a.new_label();
+    let lbl_success = a.new_label();
+    a.mov_rm64(Reg::R8, Reg::Rbp, OFF_CYCLES); // r8 = end_at
+    a.cmp_mi32(Reg::Rbp, OFF_EXIT_WRITES, 0);
+    a.jcc(Cc::Ne, lbl_has_pending);
+    a.cmp_mi64(Reg::Rbp, OFF_MAC_P_AT, -1);
+    a.jcc(Cc::Ne, lbl_has_pending);
+    a.test_ri32(Reg::Rsi, u32::from(REL_USES_CLIP));
+    a.jcc(Cc::E, lbl_no_pending);
+    a.cmp_mi64(Reg::Rbp, OFF_CLIP_P_AT, -1);
+    a.jcc(Cc::Ne, lbl_has_pending);
+
+    a.bind(lbl_no_pending);
+    a.mov_rr64(Reg::Rcx, Reg::R8);
+    a.cmp_rr64(Reg::Rax, Reg::Rcx);
+    a.cmovcc64(Cc::A, Reg::Rcx, Reg::Rax);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_AT_PTR);
+    a.mov_mr64(Reg::Rdx, 0, Reg::Rcx);
+    a.mov_mi8(Reg::R12, REQ_OUT_VU0_BUSY, 0);
+    a.jmp(lbl_success);
+
+    a.bind(lbl_has_pending);
+    a.lea_mem(Reg::Rcx, Reg::R8, 4);
+    a.cmp_rr64(Reg::Rax, Reg::Rcx);
+    a.jcc(Cc::B, lbl_defer_pending);
+    // `cur_now >= end_at + 4`: commit all expired pending state right now -> busy = 0!
+    a.mov_rr64(Reg::R14, Reg::Rax);
+    emit_commit_all_pending(a);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_AT_PTR);
+    a.mov_mr64(Reg::Rdx, 0, Reg::R14);
+    a.mov_mi8(Reg::R12, REQ_OUT_VU0_BUSY, 0);
+    a.jmp(lbl_success);
+
+    a.bind(lbl_defer_pending);
+    a.mov_mr64(Reg::Rbp, OFF_VU_DEFERRED_END_AT, Reg::R8);
+    a.mov_mr64(Reg::Rbp, OFF_VU_DEFERRED_COMMIT_AT, Reg::Rax);
+    a.mov_rm32(Reg::Rcx, Reg::R13, SLOT_EXIT_WRITES);
+    a.mov_mr32(Reg::Rbp, OFF_VU_DEFERRED_EXIT_MASK, Reg::Rcx);
+    a.mov_mr8(Reg::Rbp, OFF_VU_DEFERRED_FLAGS, Reg::Rsi);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_AT_PTR);
+    a.mov_mr64(Reg::Rdx, 0, Reg::R8);
+    a.mov_mi8(Reg::R12, REQ_OUT_VU0_BUSY, VU0_FLAGS_DUE | VU0_DIRECT_PENDING);
+
+    a.bind(lbl_success);
+    a.xor_rr32(Reg::Rax, Reg::Rax);
+    #[cfg(windows)]
+    {
+        a.add_ri64(Reg::Rsp, 32);
+        a.pop(Reg::Rsi);
+        a.pop(Reg::Rdi);
+    }
+    a.pop(Reg::R14);
+    a.pop(Reg::R13);
+    a.pop(Reg::R12);
+    a.pop(Reg::Rbx);
+    a.pop(Reg::Rbp);
+    a.ret();
+
+    // Flush-only path (`req.call_due == 0`): commit expired deferred FMAC state if `now >= end + 4`.
+    a.bind(lbl_flush_only);
+    a.mov_rm64(Reg::R10, ABI_ARG0, OFF_VU_DEFERRED_END_AT);
+    a.test_rr64(Reg::R10, Reg::R10);
+    a.jcc(Cc::E, lbl_fail_fast);
+    a.add_ri64(Reg::R10, 4);
+    a.mov_rm64(Reg::R11, ABI_ARG1, REQ_NOW);
+    a.cmp_rr64(Reg::R11, Reg::R10);
+    a.jcc(Cc::B, lbl_fail_fast);
+    a.push(Reg::Rbp);
+    a.push(Reg::Rbx);
+    a.push(Reg::R12);
+    a.push(Reg::R13);
+    a.push(Reg::R14);
+    #[cfg(windows)]
+    {
+        a.push(Reg::Rdi);
+        a.push(Reg::Rsi);
+        a.sub_ri64(Reg::Rsp, 32);
+    }
+    a.mov_rr64(Reg::Rbp, ABI_ARG0);
+    a.mov_rr64(Reg::R12, ABI_ARG1);
+    a.mov_rr64(Reg::R14, Reg::R11); // req.now
+    emit_commit_all_pending(a);
+    a.mov_mi64_sext32(Reg::Rbp, OFF_VU_DEFERRED_END_AT, 0);
+    a.mov_mi64_sext32(Reg::Rbp, OFF_VU_DEFERRED_COMMIT_AT, 0);
+    a.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_VU_AT_PTR);
+    a.mov_mr64(Reg::Rdx, 0, Reg::R14);
+    a.mov_mi64_sext32(Reg::R12, REQ_STALL_DELTA, 0);
+    a.mov_mi8(Reg::R12, REQ_OUT_VU0_BUSY, 0);
+    a.jmp(lbl_success);
+
+    a.bind(lbl_fail_fast);
+    a.mov_ri32(Reg::Rax, 1);
+    a.ret();
+
+    code.align(16);
+    code.push(a.finish()).ok_or_else(|| "failed to allocate vu direct bridge trampoline".to_string())
 }
 
 /// Direct O(1) constant-target `jmp rel32` block chaining for `target_tpc` (8-byte aligned).

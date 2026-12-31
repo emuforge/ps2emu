@@ -25,7 +25,7 @@ use ps2_ee::decode::{Word, decode_mmi, op, regimm, special};
 use ps2_ee::mmi::MmiRegs;
 use ps2_ee::reg::Reg128;
 use ps2_types::Cycle;
-use ps2_types::bus::{EeBus, VU0_DIVIDES, VU0_FLAGS_DUE, VU0_RUNS};
+use ps2_types::bus::{EeBus, VU0_DIRECT_PENDING, VU0_DIVIDES, VU0_FLAGS_DUE, VU0_RUNS, Vu0DirectReq};
 use ps2_types::map::SCRATCHPAD_LEN;
 
 /// Size of EE Main RAM in bytes (32 MiB).
@@ -211,6 +211,11 @@ struct JitContext {
     vu0_fdiv_ready_at: u64,
     /// [`EeBus::vu0_slice`].
     vu0_slice: u64,
+    /// Direct zero-Rust EE->VU0 bridge handles (`VuJitContext` + ASM trampoline + shared EE stub).
+    vu0_direct_ctx: *mut (),
+    vu0_direct_trampoline: *const u8,
+    vu0_direct_stub: *const u8,
+    vu0_direct_req: Vu0DirectReq,
     /// 4 KiB physical RAM page bitmap marking pages that hold compiled blocks.
     code_page_bitmap: [u64; CODE_BITMAP_WORDS],
     /// Two-word 128-bit summary mask where bit `w` is set iff `code_page_bitmap[w] != 0`.
@@ -303,11 +308,29 @@ impl JitContext {
     /// Notes VU0's state after an access that reached VU0 only, and syncs `end`/`limit`
     /// to the machine's current deadline (also restoring any temporary `emit_vu0_call`
     /// clamp once VU0 finishes). Interrupt lines and scratchpad DMA are not VU0's to change.
-    fn follow_vu0<B: EeBus>(&mut self, bus: &B, _before: Cycle) {
+    fn follow_vu0<B: EeBus>(&mut self, bus: &mut B, _before: Cycle) {
         self.vu0_busy = bus.vu0_busy();
+        self.refresh_vu0_direct(bus);
         let want = self.hard_cap.min(bus.jit_signal_state().1);
         if want != self.end {
             self.set_end(want);
+        }
+    }
+
+    /// Refreshes the zero-Rust EE->VU0 direct bridge handles from `bus` only
+    /// when `vu0_busy == 0` (completely clean), avoiding redundant calls when busy.
+    #[inline]
+    fn refresh_vu0_direct<B: EeBus>(&mut self, bus: &mut B) {
+        if self.vu0_busy != 0 {
+            self.vu0_direct_trampoline = core::ptr::null();
+            return;
+        }
+        if let Some(bridge) = bus.vu0_direct_bridge() {
+            self.vu0_direct_ctx = bridge.vu_ctx;
+            self.vu0_direct_trampoline = bridge.trampoline;
+        } else {
+            self.vu0_direct_ctx = core::ptr::null_mut();
+            self.vu0_direct_trampoline = core::ptr::null();
         }
     }
 
@@ -334,9 +357,14 @@ impl JitContext {
         }
     }
 
-    /// Runs a `VCALLMS` that compiled code has put off (and flushes any deferred inline FDIV).
+    /// Runs a `VCALLMS` that compiled code has put off (and flushes any deferred
+    /// direct VU0 FMAC state and deferred inline FDIV).
     #[inline]
     fn run_vu0_call<B: EeBus>(&mut self, bus: &mut B) {
+        if (self.vu0_busy & VU0_DIRECT_PENDING) != 0 {
+            bus.vu0_flush_direct_deferred();
+            self.vu0_busy &= !VU0_DIRECT_PENDING;
+        }
         self.flush_vu0_fdiv(bus);
         if self.vu0_call_due != 0 {
             self.vu0_call_due = 0;
@@ -363,8 +391,11 @@ impl JitContext {
             }
             self.vu0_busy = bus.vu0_busy();
             self.vu0_slice = bus.vu0_slice();
+            self.refresh_vu0_direct(bus);
         } else {
             self.vu0_busy = VU0_RUNS;
+            self.vu0_direct_ctx = core::ptr::null_mut();
+            self.vu0_direct_trampoline = core::ptr::null();
         }
     }
 }
@@ -456,6 +487,17 @@ const OFF_VU0_CALL_AT: i32 = offset_of!(JitContext, vu0_call_at) as i32;
 const OFF_VU0_FDIV_START_AT: i32 = offset_of!(JitContext, vu0_fdiv_start_at) as i32;
 const OFF_VU0_FDIV_READY_AT: i32 = offset_of!(JitContext, vu0_fdiv_ready_at) as i32;
 const OFF_VU0_SLICE: i32 = offset_of!(JitContext, vu0_slice) as i32;
+const OFF_VU0_DIRECT_CTX: i32 = offset_of!(JitContext, vu0_direct_ctx) as i32;
+const OFF_VU0_DIRECT_TRAMPOLINE: i32 = offset_of!(JitContext, vu0_direct_trampoline) as i32;
+const OFF_VU0_DIRECT_STUB: i32 = offset_of!(JitContext, vu0_direct_stub) as i32;
+const OFF_VU0_DIRECT_REQ: i32 = offset_of!(JitContext, vu0_direct_req) as i32;
+const REQ_CALL_AT: i32 = offset_of!(Vu0DirectReq, call_at) as i32;
+const REQ_NOW: i32 = offset_of!(Vu0DirectReq, now) as i32;
+const REQ_END: i32 = offset_of!(Vu0DirectReq, end) as i32;
+const REQ_STALL_DELTA: i32 = offset_of!(Vu0DirectReq, stall_delta) as i32;
+const REQ_CALL_ADDR: i32 = offset_of!(Vu0DirectReq, call_addr) as i32;
+const REQ_IS_QMTC2_I: i32 = offset_of!(Vu0DirectReq, is_qmtc2_i) as i32;
+const REQ_OUT_VU0_BUSY: i32 = offset_of!(Vu0DirectReq, out_vu0_busy) as i32;
 const OFF_NO_STOP_PC: i32 = offset_of!(JitContext, no_stop_pc) as i32;
 const OFF_CODE_PAGES: i32 = offset_of!(JitContext, code_pages) as i32;
 const OFF_COP0_INDEX: i32 = offset_of!(Cop0, index) as i32;
@@ -1453,8 +1495,13 @@ impl EeJit {
         let mut code = CodeParts::new(count, part_len)
             .map_err(|e| format!("forge-jit-memory allocation failed: {e}"))?;
         let mut asm = Asm::new();
-        let Trampolines { enter: enter_fn, exit: exit_trampoline, at_rdi, address: address_stub } =
-            emit_trampolines(&mut code.memory, &mut asm)?;
+        let Trampolines {
+            enter: enter_fn,
+            exit: exit_trampoline,
+            at_rdi,
+            address: address_stub,
+            vu0_direct: vu0_direct_stub,
+        } = emit_trampolines(&mut code.memory, &mut asm)?;
         code.begin();
         let exit_interp_trampoline = at_rdi[EXIT_INTERP_STEP as usize];
         let watch_trampoline = at_rdi[EXIT_UNCOMPILED as usize];
@@ -1549,6 +1596,10 @@ impl EeJit {
             vu0_fdiv_start_at: 0,
             vu0_fdiv_ready_at: 0,
             vu0_slice: 0,
+            vu0_direct_ctx: core::ptr::null_mut(),
+            vu0_direct_trampoline: core::ptr::null(),
+            vu0_direct_stub,
+            vu0_direct_req: Vu0DirectReq::default(),
             code_page_bitmap: [0u64; CODE_BITMAP_WORDS],
             code_page_summary: [0; 2],
             code_pages: [0; RAM_PAGES + 1],
@@ -1628,9 +1679,14 @@ impl EeJit {
     /// entry/exit trampolines).
     pub fn invalidate_all(&mut self) {
         self.code.memory.reset();
-        let Trampolines { enter: enter_fn, exit: exit_trampoline, at_rdi, address: address_stub } =
-            emit_trampolines(&mut self.code.memory, &mut self.asm)
-                .expect("trampolines fit in code cache");
+        let Trampolines {
+            enter: enter_fn,
+            exit: exit_trampoline,
+            at_rdi,
+            address: address_stub,
+            vu0_direct: vu0_direct_stub,
+        } = emit_trampolines(&mut self.code.memory, &mut self.asm)
+            .expect("trampolines fit in code cache");
         self.code.begin();
         self.watch_trampoline = at_rdi[EXIT_UNCOMPILED as usize];
         self.enter_fn = enter_fn;
@@ -1638,6 +1694,7 @@ impl EeJit {
         self.exit_interp_trampoline = at_rdi[EXIT_INTERP_STEP as usize];
         self.ctx.exits_at_rdi = at_rdi;
         self.ctx.address_stub = address_stub;
+        self.ctx.vu0_direct_stub = vu0_direct_stub;
         self.ctx.exit_trampoline = exit_trampoline;
         self.dispatch.fill(DispatchEntry::empty(self.exit_interp_trampoline));
         for slots in &mut self.page_slots {
@@ -2914,29 +2971,52 @@ impl EeJit {
         // Out-of-line COP2 slow-path helper stubs (VU0 busy / exp==255 fallback).
         for cstub in core::mem::take(&mut guards.cop2_cold) {
             let lbl_helper_post_flush = self.asm.new_label();
-            if let Some((lbl_sync, lbl_inline, unless)) = cstub.sync_retry {
-                // Drain VU0 via `VNOP` (`0x4A00_02FF`) and jump back into the
-                // inline SSE2 path instead of executing the vector op in the
-                // Rust software float interpreter.
-                self.asm.bind(lbl_sync);
+            if let Some(ds) = cstub.direct_sync {
+                self.asm.bind(ds.lbl_sync);
                 ra.emit_flush_mask(&mut self.asm, cstub.dirty_before);
                 guards.fpr.emit_flush_mask(&mut self.asm, cstub.fpr_dirty_before);
-                self.asm.mov_rr64(ABI_ARG0, Reg::Rbp);
-                self.asm.mov_ri32(ABI_ARG1, 0x4A00_02FF);
-                self.asm.lea_mem(ABI_ARG2, Reg::R13, cstub.cycles_before);
-                self.asm.call_mem(Reg::Rbp, OFF_COP2_HELPER);
-                self.asm.cmp_ri32(Reg::Rax, 1);
-                self.asm.jcc(Cc::E, cstub.slow_helper);
-                self.asm.cmp_ri32(Reg::Rax, 2);
-                self.asm.jcc(Cc::E, cstub.stall_limit);
-                self.asm.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
-                self.asm.add_rr64(Reg::R13, Reg::Rdx);
-                self.asm.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
-                self.asm.test_mi8(Reg::Rbp, OFF_VU0_BUSY, unless);
+                let lbl_direct_fallback =
+                    if ds.vnop_fallback { self.asm.new_label() } else { lbl_helper_post_flush };
+
+                // Zero-Rust direct EE->VU0 microprogram bridge attempt via shared stub
+                // (keeps per-block `ColdCop2Stub` compact in L1i).
+                let packed_arg = (cstub.cycles_before as u32 & 0xFFFF)
+                    | (u32::from(ds.is_qmtc2_i) << 16)
+                    | (u32::from(ds.rd) << 24);
+                self.asm.mov_ri32(Reg::Rsi, packed_arg);
+                self.asm.call_mem(Reg::Rbp, OFF_VU0_DIRECT_STUB);
+                self.asm.test_rr32(Reg::Rax, Reg::Rax);
+                self.asm.jcc(Cc::Ne, lbl_direct_fallback);
+
+                // Direct bridge succeeded: check if inline retry condition is now satisfied.
+                self.asm.test_mi8(Reg::Rbp, OFF_VU0_BUSY, ds.inline_unless);
                 self.asm.jcc(Cc::Ne, lbl_helper_post_flush);
                 ra.emit_reload_mask(&mut self.asm, cstub.valid_after & CALLER_SAVED_SLOT_MASK);
                 guards.fpr.emit_reload_mask(&mut self.asm, cstub.fpr_valid_after);
-                self.asm.jmp(lbl_inline);
+                self.asm.jmp(ds.lbl_inline);
+
+                if ds.vnop_fallback {
+                    // Drain VU0 via `VNOP` (`0x4A00_02FF`) and jump back into the
+                    // inline SSE2 path instead of executing the vector op in the
+                    // Rust software float interpreter.
+                    self.asm.bind(lbl_direct_fallback);
+                    self.asm.mov_rr64(ABI_ARG0, Reg::Rbp);
+                    self.asm.mov_ri32(ABI_ARG1, 0x4A00_02FF);
+                    self.asm.lea_mem(ABI_ARG2, Reg::R13, cstub.cycles_before);
+                    self.asm.call_mem(Reg::Rbp, OFF_COP2_HELPER);
+                    self.asm.cmp_ri32(Reg::Rax, 1);
+                    self.asm.jcc(Cc::E, cstub.slow_helper);
+                    self.asm.cmp_ri32(Reg::Rax, 2);
+                    self.asm.jcc(Cc::E, cstub.stall_limit);
+                    self.asm.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
+                    self.asm.add_rr64(Reg::R13, Reg::Rdx);
+                    self.asm.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
+                    self.asm.test_mi8(Reg::Rbp, OFF_VU0_BUSY, ds.inline_unless);
+                    self.asm.jcc(Cc::Ne, lbl_helper_post_flush);
+                    ra.emit_reload_mask(&mut self.asm, cstub.valid_after & CALLER_SAVED_SLOT_MASK);
+                    guards.fpr.emit_reload_mask(&mut self.asm, cstub.fpr_valid_after);
+                    self.asm.jmp(ds.lbl_inline);
+                }
             }
             self.asm.bind(cstub.label);
             ra.emit_flush_mask(&mut self.asm, cstub.dirty_before);
@@ -3152,12 +3232,21 @@ struct BlockGuards {
     refused: Vec<RefusedStub>,
 }
 
+#[derive(Clone, Copy)]
+struct DirectVu0Sync {
+    lbl_sync: Label,
+    lbl_inline: Label,
+    inline_unless: u8,
+    is_qmtc2_i: bool,
+    rd: u8,
+    vnop_fallback: bool,
+}
+
 struct ColdCop2Stub {
     label: Label,
-    /// Optional `(lbl_sync, lbl_inline, unless)` busy-sync entry that drains
-    /// VU0 via `VNOP` and retries the inline SSE2 path instead of falling back
-    /// to Rust software float.
-    sync_retry: Option<(Label, Label, u8)>,
+    /// Optional direct EE->VU0 sync/retry entry for interlocked COP2 instructions
+    /// (`QMTC2.I`, `QMFC2.I`, `VNOP`, and VU0 macro ops).
+    direct_sync: Option<DirectVu0Sync>,
     lbl_done: Label,
     slow_helper: Label,
     stall_limit: Label,
@@ -3773,6 +3862,8 @@ struct Trampolines {
     at_rdi: [*const u8; EXIT_REASONS],
     /// [`emit_address_stub`].
     address: *const u8,
+    /// Shared EE->VU0 direct-bridge invocation stub (`Esi = cycles_before | (is_qmtc2_i << 16) | (rd << 24)`).
+    vu0_direct: *const u8,
 }
 
 /// Emits the shared host-ABI (`System V` on Unix, `Win64` on Windows) entry,
@@ -3849,6 +3940,64 @@ fn emit_trampolines(code: &mut CodeMemory, asm: &mut Asm) -> Result<Trampolines,
     code.align(16);
     let address = code.push(asm.finish()).ok_or("failed to allocate the address stub")?;
 
+    // 3b. Shared EE->VU0 direct-bridge stub (`Rbp = ee_ctx`, `R13 = cycles`,
+    //     `Esi = cycles_before | (is_qmtc2_i << 16) | (rd << 24)` -> `Eax = 0` on hit).
+    asm.clear();
+    {
+        let lbl_fail = asm.new_label();
+        asm.mov_rm64(Reg::Rax, Reg::Rbp, OFF_VU0_DIRECT_TRAMPOLINE);
+        asm.test_rr64(Reg::Rax, Reg::Rax);
+        asm.jcc(Cc::E, lbl_fail);
+        asm.cmp_mi64(Reg::Rbp, OFF_VU0_FDIV_READY_AT, 0);
+        asm.jcc(Cc::Ne, lbl_fail);
+
+        asm.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_VU0_CALL_AT);
+        asm.mov_mr64(Reg::Rbp, OFF_VU0_DIRECT_REQ + REQ_CALL_AT, Reg::Rcx);
+        asm.mov_rr32(Reg::Rdx, Reg::Rsi);
+        asm.and_ri32(Reg::Rdx, 0xFFFF);
+        asm.add_rr64(Reg::Rdx, Reg::R13);
+        asm.mov_mr64(Reg::Rbp, OFF_VU0_DIRECT_REQ + REQ_NOW, Reg::Rdx);
+        asm.mov_rm64(Reg::Rcx, Reg::Rbp, OFF_END);
+        asm.mov_mr64(Reg::Rbp, OFF_VU0_DIRECT_REQ + REQ_END, Reg::Rcx);
+        asm.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_VU0_CALL_ADDR);
+        asm.mov_mr32(Reg::Rbp, OFF_VU0_DIRECT_REQ + REQ_CALL_ADDR, Reg::Rcx);
+        // Pack `(is_qmtc2_i, rd, out_vu0_busy=0, call_due)`:
+        // `Esi >> 16` puts `is_qmtc2_i` in bits 0..7 and `rd` in bits 8..15.
+        asm.shr_ri32(Reg::Rsi, 16);
+        asm.movzx_rm8(Reg::Rcx, Reg::Rbp, OFF_VU0_CALL_DUE);
+        asm.shl_ri32(Reg::Rcx, 24);
+        asm.or_rr32(Reg::Rcx, Reg::Rsi);
+        asm.mov_mr32(Reg::Rbp, OFF_VU0_DIRECT_REQ + REQ_IS_QMTC2_I, Reg::Rcx);
+
+        #[cfg(unix)]
+        asm.sub_ri64(Reg::Rsp, 8);
+        #[cfg(windows)]
+        asm.sub_ri64(Reg::Rsp, 40);
+        asm.mov_rm64(ABI_ARG0, Reg::Rbp, OFF_VU0_DIRECT_CTX);
+        asm.lea_mem(ABI_ARG1, Reg::Rbp, OFF_VU0_DIRECT_REQ);
+        asm.call_reg(Reg::Rax);
+        #[cfg(unix)]
+        asm.add_ri64(Reg::Rsp, 8);
+        #[cfg(windows)]
+        asm.add_ri64(Reg::Rsp, 40);
+
+        let lbl_ret = asm.new_label();
+        asm.test_rr32(Reg::Rax, Reg::Rax);
+        asm.jcc(Cc::Ne, lbl_ret);
+        asm.mov_mi8(Reg::Rbp, OFF_VU0_CALL_DUE, 0);
+        asm.movzx_rm8(Reg::Rcx, Reg::Rbp, OFF_VU0_DIRECT_REQ + REQ_OUT_VU0_BUSY);
+        asm.mov_mr8(Reg::Rbp, OFF_VU0_BUSY, Reg::Rcx);
+        asm.add_rm64(Reg::R13, Reg::Rbp, OFF_VU0_DIRECT_REQ + REQ_STALL_DELTA);
+        asm.bind(lbl_ret);
+        asm.ret();
+
+        asm.bind(lbl_fail);
+        asm.mov_ri32(Reg::Rax, 1);
+        asm.ret();
+    }
+    code.align(16);
+    let vu0_direct = code.push(asm.finish()).ok_or("failed to allocate vu0 direct stub")?;
+
     // 4. Entry trampoline: ABI_ARG0 = ctx, ABI_ARG1 = block_ptr.
     asm.clear();
     asm.push(Reg::Rbx);
@@ -3902,7 +4051,7 @@ fn emit_trampolines(code: &mut CodeMemory, asm: &mut Asm) -> Result<Trampolines,
     // SAFETY: `enter_ptr` points to the host-ABI entry trampoline just emitted
     // into W^X executable memory inside `code`.
     let enter_fn: EnterFn = unsafe { core::mem::transmute(enter_ptr) };
-    Ok(Trampolines { enter: enter_fn, exit: exit_ptr, at_rdi, address })
+    Ok(Trampolines { enter: enter_fn, exit: exit_ptr, at_rdi, address, vu0_direct })
 }
 
 /// Emits direct block-to-block `jmp rel32` chaining for a compile-time constant
@@ -4802,20 +4951,64 @@ fn emit_inline_insn(
                 let is_fdiv_op = fmt >= 0x10 && func >= 0x3C && matches!(op2, 0x38..=0x3A);
                 let is_vwaitq = fmt >= 0x10 && func >= 0x3C && op2 == 0x3B;
                 let is_vnop = fmt >= 0x10 && func >= 0x3C && op2 == 0x2F;
-                let sync_retry = if fmt >= 0x10
+                let skip_flags =
+                    guards.fast_math && ((guards.cop2_skip_flags >> cycles_before) & 1 != 0);
+                let is_qmtc2_i = fmt == 0x05 && (w.0 & 1) != 0;
+                let is_qmfc2_i = fmt == 0x01 && (w.0 & 1) != 0;
+                let is_macro_sync = fmt >= 0x10
                     && !is_vcallms(w.0)
                     && !is_fdiv_op
                     && !is_vwaitq
                     && !is_vnop
-                    && (unless == VU0_RUNS || unless == (VU0_RUNS | VU0_DIVIDES))
-                {
-                    Some((a.new_label(), a.new_label(), unless))
+                    && (unless == VU0_RUNS || unless == (VU0_RUNS | VU0_DIVIDES));
+                let is_macro_flag_writer = is_macro_sync
+                    && !skip_flags
+                    && !matches!(func, 0x10..=0x17 | 0x1D | 0x1F | 0x2B | 0x2F)
+                    && !(func >= 0x3C && matches!(op2, 0x10..=0x17 | 0x1D | 0x2F..=0x31));
+                let eff_unless =
+                    if is_macro_flag_writer { unless | VU0_DIRECT_PENDING } else { unless };
+                let direct_sync = if is_qmtc2_i {
+                    Some(DirectVu0Sync {
+                        lbl_sync: a.new_label(),
+                        lbl_inline: a.new_label(),
+                        inline_unless: VU0_RUNS,
+                        is_qmtc2_i: true,
+                        rd: w.rd() as u8,
+                        vnop_fallback: false,
+                    })
+                } else if is_qmfc2_i {
+                    Some(DirectVu0Sync {
+                        lbl_sync: a.new_label(),
+                        lbl_inline: a.new_label(),
+                        inline_unless: VU0_RUNS,
+                        is_qmtc2_i: false,
+                        rd: 0,
+                        vnop_fallback: false,
+                    })
+                } else if is_vnop {
+                    Some(DirectVu0Sync {
+                        lbl_sync: a.new_label(),
+                        lbl_inline: lbl_cop2_done,
+                        inline_unless: VU0_RUNS,
+                        is_qmtc2_i: false,
+                        rd: 0,
+                        vnop_fallback: false,
+                    })
+                } else if is_macro_sync {
+                    Some(DirectVu0Sync {
+                        lbl_sync: a.new_label(),
+                        lbl_inline: a.new_label(),
+                        inline_unless: eff_unless,
+                        is_qmtc2_i: false,
+                        rd: 0,
+                        vnop_fallback: true,
+                    })
                 } else {
                     None
                 };
-                let busy_target = sync_retry.map_or(lbl_helper, |(lbl_sync, _, _)| lbl_sync);
-                if (unless & VU0_DIVIDES) != 0 && !is_vcallms(w.0) && fmt != 0x06 {
-                    let other_busy = unless & !VU0_DIVIDES;
+                let busy_target = direct_sync.map_or(lbl_helper, |ds| ds.lbl_sync);
+                if (eff_unless & VU0_DIVIDES) != 0 && !is_vcallms(w.0) && fmt != 0x06 {
+                    let other_busy = eff_unless & !VU0_DIVIDES;
                     if other_busy != 0 {
                         a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, other_busy);
                         a.jcc(Cc::Ne, busy_target);
@@ -4827,19 +5020,19 @@ fn emit_inline_insn(
                         lbl_helper,
                     );
                 } else {
-                    a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, unless);
+                    a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, eff_unless);
                     a.jcc(Cc::Ne, busy_target);
                 }
-                if let Some((_, lbl_inline, _)) = sync_retry {
-                    a.bind(lbl_inline);
+                if let Some(ds) = direct_sync
+                    && ds.lbl_inline != lbl_cop2_done
+                {
+                    a.bind(ds.lbl_inline);
                 }
                 if is_vcallms(w.0) {
                     emit_vu0_call(a, w.0, cycles_before, lbl_helper);
                 } else if is_fdiv_op {
                     emit_vu0_fdiv_inline(a, w.0, cycles_before, lbl_helper);
                 } else {
-                    let skip_flags =
-                        guards.fast_math && ((guards.cop2_skip_flags >> cycles_before) & 1 != 0);
                     emit_cop2_sse2(a, w.0, lbl_helper, guards.fast_math, skip_flags, ra);
                 }
                 let valid_after = ra.valid_mask;
@@ -4847,7 +5040,7 @@ fn emit_inline_insn(
                 a.bind(lbl_cop2_done);
                 guards.cop2_cold.push(ColdCop2Stub {
                     label: lbl_helper,
-                    sync_retry,
+                    direct_sync,
                     lbl_done: lbl_cop2_done,
                     slow_helper,
                     stall_limit,
@@ -7034,7 +7227,9 @@ fn emit_vu0_call(a: &mut Asm, word: u32, cycles_before: i32, lbl_helper: Label) 
     a.mov_mr64(Reg::Rbp, OFF_VU0_CALL_AT, Reg::Rax);
     a.mov_mi32(Reg::Rbp, OFF_VU0_CALL_ADDR, u32::from(vcallms_addr(word)));
     a.mov_mi8(Reg::Rbp, OFF_VU0_CALL_DUE, 1);
-    a.mov_mi8(Reg::Rbp, OFF_VU0_BUSY, VU0_RUNS);
+    a.movzx_rm8(Reg::Rcx, Reg::Rbp, OFF_VU0_BUSY);
+    a.or_ri32(Reg::Rcx, u32::from(VU0_RUNS));
+    a.mov_mr8(Reg::Rbp, OFF_VU0_BUSY, Reg::Rcx);
     let lbl_keep_limit = a.new_label();
     let lbl_exact = a.new_label();
     let lbl_no_underflow = a.new_label();
@@ -7913,6 +8108,10 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         let call_at = ctx.vu0_call_at;
         // SAFETY: `bus_ptr` points to `B` for `run_slice`, and `vu0_call_due` was just consumed.
         let bus = unsafe { &mut *ctx.bus_ptr.cast::<B>() };
+        if (ctx.vu0_busy & VU0_DIRECT_PENDING) != 0 {
+            bus.vu0_flush_direct_deferred();
+            ctx.vu0_busy &= !VU0_DIRECT_PENDING;
+        }
         ctx.flush_vu0_fdiv(bus);
         let rt_val = if rs == 5 {
             let rt_idx = Word(raw_word).rt();

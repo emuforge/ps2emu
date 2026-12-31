@@ -58,6 +58,83 @@ pub const VU0_DIVIDES: u8 = 2;
 /// In [`EeBus::vu0_busy`]: MAC, status or clip flags of a microprogram that has ended are
 /// on their way.
 pub const VU0_FLAGS_DUE: u8 = 4;
+/// Internal EE JIT busy bit: a direct EE->VU0 microprogram call left deferred
+/// FMAC/MAC/CLIP pipeline state inside `VuJitContext` (not yet drained into
+/// `Vu::fmac`). Never returned by [`EeBus::vu0_busy`].
+pub const VU0_DIRECT_PENDING: u8 = 8;
+
+/// Per-entry metadata for the direct zero-Rust EE JIT -> VU0 JIT bridge (one
+/// 32-byte slot per 8-byte VU0 microprogram PC in `0..512`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Vu0DirectSlot {
+    /// Compiled native VU0 block entry pointer, or null if not direct-eligible.
+    pub code: *const u8,
+    /// VF register bitmask touched in the E-bit delay slot when `early != 0`.
+    pub delay_uses: u32,
+    /// Conservative VF register bitmask read in the first 3 cycles of the block.
+    pub entry_reads: u32,
+    /// Conservative VF register bitmask written in the last 3 cycles of the block.
+    pub exit_writes: u32,
+    /// Total execution cycles of the single-block microprogram (`1..=255`).
+    pub cycles: u8,
+    /// `1` if the E-bit pair has `M`-bit (early interlock release for `QMTC2.I`).
+    pub early: u8,
+    /// `REL_USES_*` resource bitmask (`I`, `Q`, `CLIP`; never `FS` or `XITOP`).
+    pub flags: u8,
+    /// Alignment padding to 32 bytes.
+    pub _pad: [u8; 9],
+}
+
+impl Vu0DirectSlot {
+    /// Empty / ineligible slot sentinel.
+    pub const EMPTY: Self = Self {
+        code: core::ptr::null(),
+        delay_uses: 0,
+        entry_reads: u32::MAX,
+        exit_writes: 0,
+        cycles: 0,
+        early: 0,
+        flags: 0,
+        _pad: [0; 9],
+    };
+}
+
+/// Request/response packet exchanged between the EE JIT and the VU0 JIT's
+/// direct-bridge trampoline without crossing back into Rust.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Vu0DirectReq {
+    /// EE cycle at which the deferred `VCALLMS` was issued.
+    pub call_at: u64,
+    /// EE cycle of the waiting COP2 instruction.
+    pub now: u64,
+    /// Current EE JIT slice end (`ctx.end`).
+    pub end: u64,
+    /// Output: interlock stall cycles to add to EE's cycle counter.
+    pub stall_delta: u64,
+    /// Byte address of the deferred `VCALLMS` target (`0x000..=0xFF8`).
+    pub call_addr: u32,
+    /// `1` for `QMTC2.I` (eligible for `M`-bit early release), `0` otherwise.
+    pub is_qmtc2_i: u8,
+    /// Target `vf` register index for `QMTC2.I` delay-slot hazard check.
+    pub rd: u8,
+    /// Output: new `JitContext::vu0_busy` value (`0` or `VU0_FLAGS_DUE | VU0_DIRECT_PENDING`).
+    pub out_vu0_busy: u8,
+    /// Input: `1` to run deferred `VCALLMS`, `0` to flush expired deferred FMAC state only.
+    pub call_due: u8,
+}
+
+/// Raw handles returned by [`EeBus::vu0_direct_bridge`] so the EE JIT can
+/// dispatch compiled single-block VU0 microprograms directly in assembly.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Vu0DirectBridge {
+    /// Pointer to `VuJitContext` (passed as arg 0 to `trampoline`).
+    pub vu_ctx: *mut (),
+    /// Compiled direct-bridge trampoline (`extern "C" fn(*mut (), *mut Vu0DirectReq) -> u32`).
+    pub trampoline: *const u8,
+}
 
 /// A part that answers reads and writes at offsets in its region.
 ///
@@ -281,6 +358,18 @@ pub trait EeBus: Device {
     fn vu0_slice(&self) -> Cycle {
         0
     }
+
+    /// Returns direct-call handles allowing the EE JIT to run compiled single-block
+    /// VU0 microprograms without crossing back into Rust, or `None` when unavailable.
+    #[inline]
+    fn vu0_direct_bridge(&mut self) -> Option<Vu0DirectBridge> {
+        None
+    }
+
+    /// Drains any deferred FMAC/MAC/CLIP pipeline state left in `VuJitContext` by
+    /// a direct EE->VU0 microprogram call into `Vu::fmac`.
+    #[inline]
+    fn vu0_flush_direct_deferred(&mut self) {}
 
     /// Snapshot of `(irq_and_cpcond0_bits, deadline_cycle)` used by zero-exit
     /// JIT MMIO helpers to detect whether an I/O access changed `INT0`, `INT1`,

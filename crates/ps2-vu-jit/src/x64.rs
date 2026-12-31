@@ -486,6 +486,22 @@ impl Asm {
         self.emit(imm);
     }
 
+    /// `mov qword ptr [base + disp], sign_extend(imm32)`
+    pub fn mov_mi64_sext32(&mut self, base: Reg, disp: i32, imm: i32) {
+        self.rex(true, 0, 0, base.hi());
+        self.emit(0xC7);
+        self.modrm_mem(0, base, disp);
+        self.emit32(imm as u32);
+    }
+
+    /// `add qword ptr [base + disp], sign_extend(imm8)`
+    pub fn add_mi64_i8(&mut self, base: Reg, disp: i32, imm: i8) {
+        self.rex(true, 0, 0, base.hi());
+        self.emit(0x83);
+        self.modrm_mem(0, base, disp);
+        self.emit(imm as u8);
+    }
+
     // --- GPR ALU ---
 
     pub fn lea_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
@@ -600,6 +616,75 @@ impl Asm {
 
     pub fn cmp_ri32(&mut self, a: Reg, imm: i32) {
         self.alu_ri32(7, a, imm);
+    }
+
+    pub fn cmp_ri64(&mut self, a: Reg, imm: i32) {
+        self.alu_ri64(7, a, imm);
+    }
+
+    /// `cmp reg64, [base + disp]`
+    pub fn cmp_rm64(&mut self, reg: Reg, base: Reg, disp: i32) {
+        self.rex(true, reg.hi(), 0, base.hi());
+        self.emit(0x3B);
+        self.modrm_mem(reg.lo(), base, disp);
+    }
+
+    /// `cmp qword ptr [base + disp], sign_extend(imm32)`
+    pub fn cmp_mi64(&mut self, base: Reg, disp: i32, imm: i32) {
+        self.rex(true, 0, 0, base.hi());
+        if let Ok(i8v) = i8::try_from(imm) {
+            self.emit(0x83);
+            self.modrm_mem(7, base, disp);
+            self.emit(i8v as u8);
+        } else {
+            self.emit(0x81);
+            self.modrm_mem(7, base, disp);
+            self.emit32(imm as u32);
+        }
+    }
+
+    /// `cmp dword ptr [base + disp], imm32`
+    pub fn cmp_mi32(&mut self, base: Reg, disp: i32, imm: i32) {
+        self.rex(false, 0, 0, base.hi());
+        if let Ok(i8v) = i8::try_from(imm) {
+            self.emit(0x83);
+            self.modrm_mem(7, base, disp);
+            self.emit(i8v as u8);
+        } else {
+            self.emit(0x81);
+            self.modrm_mem(7, base, disp);
+            self.emit32(imm as u32);
+        }
+    }
+
+    /// `cmp byte ptr [base + disp], imm8`
+    pub fn cmp_mi8(&mut self, base: Reg, disp: i32, imm: u8) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x80);
+        self.modrm_mem(7, base, disp);
+        self.emit(imm);
+    }
+
+    /// `bt dword ptr [base + disp], bit_reg` (`CF = bit`)
+    pub fn bt_mr32(&mut self, base: Reg, disp: i32, bit_reg: Reg) {
+        self.rex(false, bit_reg.hi(), 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0xA3);
+        self.modrm_mem(bit_reg.lo(), base, disp);
+    }
+
+    /// `cmovcc r64, r64`
+    pub fn cmovcc64(&mut self, cc: Cc, dst: Reg, src: Reg) {
+        self.rex(true, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0x40 + cc as u8);
+        self.modrm_reg(dst.lo(), src.lo());
+    }
+
+    pub fn test_rr64(&mut self, a: Reg, b: Reg) {
+        self.rex(true, b.hi(), 0, a.hi());
+        self.emit(0x85);
+        self.modrm_reg(b.lo(), a.lo());
     }
 
     pub fn test_rr32(&mut self, a: Reg, b: Reg) {

@@ -2617,6 +2617,14 @@ impl BusView<'_> {
             if *self.vu0_micro_active || self.vus.vu0.running {
                 self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
             }
+            if (self.vus.vu0.running
+                || self.vus.vu0.fdiv.busy
+                || self.vus.vu0.efu.busy
+                || self.vus.vu0.fmac.is_active())
+                && let Some(jit) = self.vu0_jit.as_deref_mut()
+            {
+                jit.clear_direct_ready();
+            }
         }
     }
 
@@ -3253,6 +3261,11 @@ impl BusView<'_> {
                         self.deadline.earlier(self.bus.next_event());
                         if matches!(block, IoBlock::DmacChannels | IoBlock::Dmac) {
                             self.pump_graphics_pipeline(now);
+                            if self.vif0_has_pending_work()
+                                && let Some(jit) = self.vu0_jit.as_deref_mut()
+                            {
+                                jit.clear_direct_ready();
+                            }
                             if self.iop_active && self.sif.iop_dreq_ready(ps2_sif::Port::Sif1) {
                                 self.deadline.earlier(self.iop.at.saturating_add(8));
                             }
@@ -3266,6 +3279,9 @@ impl BusView<'_> {
                         device_write_bytes::<N, _>(&mut dev, block_off, bytes, now)
                     }
                     IoBlock::Vif0 => {
+                        if let Some(jit) = self.vu0_jit.as_deref_mut() {
+                            jit.clear_direct_ready();
+                        }
                         self.catch_up_bus_if_dma_runnable(now);
                         self.catch_up_vu0_on_access(now);
                         sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
@@ -3284,6 +3300,9 @@ impl BusView<'_> {
                         cost
                     }
                     IoBlock::Vif0Fifo => {
+                        if let Some(jit) = self.vu0_jit.as_deref_mut() {
+                            jit.clear_direct_ready();
+                        }
                         self.catch_up_bus_if_dma_runnable(now);
                         self.catch_up_vu0_on_access(now);
                         sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
@@ -3334,6 +3353,9 @@ impl BusView<'_> {
                 }
             }
             Region::Vu0Code => {
+                if let Some(jit) = self.vu0_jit.as_deref_mut() {
+                    jit.clear_direct_ready();
+                }
                 self.catch_up_bus_if_dma_runnable(now);
                 sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
                 catch_up_vif_to(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
@@ -3559,6 +3581,9 @@ impl EeBus for BusView<'_> {
 
     #[inline]
     fn vu0_start_fdiv(&mut self, start_at: Cycle, latency: u8, q: u32) {
+        if let Some(jit) = self.vu0_jit.as_deref_mut() {
+            jit.clear_direct_ready();
+        }
         let vu0 = &mut self.vus.vu0;
         if start_at > vu0.at {
             if vu0.fmac.is_active() {
@@ -3727,6 +3752,9 @@ impl EeBus for BusView<'_> {
             vu0.at = now;
         }
         vu0.start_micro(addr);
+        if let Some(jit) = self.vu0_jit.as_deref_mut() {
+            jit.clear_direct_ready();
+        }
         self.signals_dirty = true;
         *self.vu0_micro_active = true;
         self.deadline.earlier(vu0.at.saturating_add(self.slice_cycles));
@@ -3778,6 +3806,30 @@ impl EeBus for BusView<'_> {
             return 0;
         }
         self.slice_cycles
+    }
+
+    #[inline]
+    fn vu0_direct_bridge(&mut self) -> Option<ps2_types::bus::Vu0DirectBridge> {
+        #[cfg(test)]
+        if tests::VU0_AT_ONCE.get() {
+            return None;
+        }
+        let clean = !self.vif0_has_pending_work();
+        let deadline_ptr: *mut u64 = self.deadline.at_mut();
+        let slice_cycles = self.slice_cycles;
+        self.vu0_jit.as_deref_mut()?.prepare_direct_bridge(
+            &mut self.vus.vu0,
+            deadline_ptr,
+            slice_cycles,
+            clean,
+        )
+    }
+
+    #[inline]
+    fn vu0_flush_direct_deferred(&mut self) {
+        if let Some(jit) = self.vu0_jit.as_deref_mut() {
+            jit.flush_direct_deferred(&mut self.vus.vu0);
+        }
     }
 
     fn lqc2(&mut self, ft: u8, value: [u32; 4], now: Cycle) {
