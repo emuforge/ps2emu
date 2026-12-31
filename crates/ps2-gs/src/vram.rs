@@ -296,6 +296,258 @@ pub(crate) const fn col_32(row: usize, x: usize) -> usize {
     COL_32[row][x] as usize
 }
 
+/// Precomputed per-scanline swizzle offsets for 32-bit VRAM formats
+/// (`PSMCT32`, `PSMCT24`, `PSMZ32`, `PSMZ24`, `PSMT8H`, `PSMT4HL`, `PSMT4HH`).
+#[derive(Clone, Copy)]
+pub(crate) struct RowCt32 {
+    row_base: usize,
+    blk_off: [usize; 8],
+    col_off: [usize; 8],
+}
+
+impl RowCt32 {
+    /// Builds scanline `y` swizzle offsets for `(base_blocks, bw_blocks)` with
+    /// optional Z-buffer block XOR (`24` for Z formats, `0` for color).
+    #[inline(always)]
+    pub(crate) const fn new(base_blocks: u32, bw_blocks: u32, y: u32, z_xor: usize) -> Self {
+        let bw_b = if bw_blocks == 0 { 1 } else { bw_blocks };
+        let page_y = ((y >> 5) * bw_b) as usize;
+        let by = ((y & 31) >> 3) as usize;
+        let ly = (y & 7) as usize;
+        let col = ly >> 1;
+        let cr = ly & 1;
+        let row_base =
+            (base_blocks as usize * WORDS_PER_BLOCK) + (page_y * WORDS_PER_PAGE) + (col << 4);
+        let b = BLOCK_32[by];
+        let blk_off = [
+            ((b[0] as usize) ^ z_xor) * WORDS_PER_BLOCK,
+            ((b[1] as usize) ^ z_xor) * WORDS_PER_BLOCK,
+            ((b[2] as usize) ^ z_xor) * WORDS_PER_BLOCK,
+            ((b[3] as usize) ^ z_xor) * WORDS_PER_BLOCK,
+            ((b[4] as usize) ^ z_xor) * WORDS_PER_BLOCK,
+            ((b[5] as usize) ^ z_xor) * WORDS_PER_BLOCK,
+            ((b[6] as usize) ^ z_xor) * WORDS_PER_BLOCK,
+            ((b[7] as usize) ^ z_xor) * WORDS_PER_BLOCK,
+        ];
+        let c = COL_32[cr];
+        let col_off = [
+            c[0] as usize,
+            c[1] as usize,
+            c[2] as usize,
+            c[3] as usize,
+            c[4] as usize,
+            c[5] as usize,
+            c[6] as usize,
+            c[7] as usize,
+        ];
+        Self { row_base, blk_off, col_off }
+    }
+
+    /// Returns the wrapped 32-bit word address for column `x` on this scanline.
+    #[inline(always)]
+    pub(crate) const fn word_addr(&self, x: u32) -> usize {
+        (self.row_base
+            + ((x >> 6) as usize * WORDS_PER_PAGE)
+            + self.blk_off[((x & 63) >> 3) as usize]
+            + self.col_off[(x & 7) as usize])
+            & (VRAM_WORDS - 1)
+    }
+
+    /// Returns the wrapped 32-bit word base for the 8-pixel block containing `x`
+    /// (add `self.col_off[k]` for `k in 0..8`, wrapping at `VRAM_WORDS - 1`).
+    #[inline(always)]
+    pub(crate) const fn block_col_base(&self, x: u32) -> usize {
+        (self.row_base
+            + ((x >> 6) as usize * WORDS_PER_PAGE)
+            + self.blk_off[((x & 63) >> 3) as usize])
+            & (VRAM_WORDS - 1)
+    }
+
+    /// Returns the column word offset (`0..16`) for `lx = x & 7`.
+    #[inline(always)]
+    pub(crate) const fn col(&self, lx: usize) -> usize {
+        self.col_off[lx]
+    }
+}
+
+/// Precomputed per-scanline swizzle offsets for 16-bit VRAM formats
+/// (`PSMCT16`, `PSMCT16S`, `PSMZ16`, `PSMZ16S`).
+#[derive(Clone, Copy)]
+pub(crate) struct RowCt16 {
+    row_base: usize,
+    blk_off: [usize; 4],
+    col_off: [usize; 8],
+}
+
+impl RowCt16 {
+    /// Builds scanline `y` swizzle offsets for 16-bit format `psm`.
+    #[inline(always)]
+    pub(crate) const fn new(base_blocks: u32, bw_blocks: u32, y: u32, psm: Psm) -> Self {
+        let bw_b = if bw_blocks == 0 { 1 } else { bw_blocks };
+        let page_y = ((y >> 6) * bw_b) as usize;
+        let by = ((y & 63) >> 3) as usize;
+        let ly = (y & 7) as usize;
+        let col = ly >> 1;
+        let cr = ly & 1;
+        let row_base =
+            (base_blocks as usize * WORDS_PER_BLOCK) + (page_y * WORDS_PER_PAGE) + (col << 4);
+        let z_xor = if matches!(psm, Psm::Z16 | Psm::Z16S) { 24usize } else { 0usize };
+        let b = if matches!(psm, Psm::Ct16S | Psm::Z16S) { BLOCK_16S[by] } else { BLOCK_16[by] };
+        let blk_off = [
+            ((b[0] as usize) ^ z_xor) * WORDS_PER_BLOCK,
+            ((b[1] as usize) ^ z_xor) * WORDS_PER_BLOCK,
+            ((b[2] as usize) ^ z_xor) * WORDS_PER_BLOCK,
+            ((b[3] as usize) ^ z_xor) * WORDS_PER_BLOCK,
+        ];
+        let c = COL_32[cr];
+        let col_off = [
+            c[0] as usize,
+            c[1] as usize,
+            c[2] as usize,
+            c[3] as usize,
+            c[4] as usize,
+            c[5] as usize,
+            c[6] as usize,
+            c[7] as usize,
+        ];
+        Self { row_base, blk_off, col_off }
+    }
+
+    /// Returns `(word_addr, half_shift)` (`0` or `16`) for column `x`.
+    #[inline(always)]
+    pub(crate) const fn word_and_shift(&self, x: u32) -> (usize, u32) {
+        let w = (self.row_base
+            + ((x >> 6) as usize * WORDS_PER_PAGE)
+            + self.blk_off[((x & 63) >> 4) as usize]
+            + self.col_off[(x & 7) as usize])
+            & (VRAM_WORDS - 1);
+        let shift = ((x & 15) >> 3) * 16;
+        (w, shift)
+    }
+}
+
+/// Precomputed per-scanline swizzle offsets for `PSMT8` textures.
+#[derive(Clone, Copy)]
+pub(crate) struct RowCt8 {
+    row_base: usize,
+    blk_off: [usize; 8],
+    col_off: [usize; 8],
+    sub_base: usize,
+}
+
+impl RowCt8 {
+    /// Builds scanline `y` swizzle offsets for `PSMT8`.
+    #[inline(always)]
+    pub(crate) const fn new(base_blocks: u32, bw_blocks: u32, y: u32) -> Self {
+        let bw_b = if bw_blocks == 0 { 1 } else { bw_blocks };
+        let ppr_raw = bw_b >> 1;
+        let pages_per_row = if ppr_raw == 0 { 1 } else { ppr_raw };
+        let page_y = ((y >> 6) * pages_per_row) as usize;
+        let by = ((y & 63) >> 4) as usize;
+        let ly = (y & 15) as usize;
+        let col = ly >> 2;
+        let cy = ly & 3;
+        let xor = ((col ^ (cy >> 1)) & 1) << 2;
+        let cr = cy & 1;
+        let row_base =
+            (base_blocks as usize * WORDS_PER_BLOCK) + (page_y * WORDS_PER_PAGE) + (col << 4);
+        let b = BLOCK_32[by];
+        let blk_off = [
+            (b[0] as usize) * WORDS_PER_BLOCK,
+            (b[1] as usize) * WORDS_PER_BLOCK,
+            (b[2] as usize) * WORDS_PER_BLOCK,
+            (b[3] as usize) * WORDS_PER_BLOCK,
+            (b[4] as usize) * WORDS_PER_BLOCK,
+            (b[5] as usize) * WORDS_PER_BLOCK,
+            (b[6] as usize) * WORDS_PER_BLOCK,
+            (b[7] as usize) * WORDS_PER_BLOCK,
+        ];
+        let c = COL_32[cr];
+        let col_off = [
+            c[xor] as usize,
+            c[1 ^ xor] as usize,
+            c[2 ^ xor] as usize,
+            c[3 ^ xor] as usize,
+            c[4 ^ xor] as usize,
+            c[5 ^ xor] as usize,
+            c[6 ^ xor] as usize,
+            c[7 ^ xor] as usize,
+        ];
+        Self { row_base, blk_off, col_off, sub_base: cy >> 1 }
+    }
+
+    /// Reads the 8-bit texel index at column `x` from `vram_words`.
+    #[inline(always)]
+    pub(crate) fn read(&self, vram_words: &[[u8; 4]], x: u32) -> u8 {
+        let w = (self.row_base
+            + ((x >> 7) as usize * WORDS_PER_PAGE)
+            + self.blk_off[((x & 127) >> 4) as usize]
+            + self.col_off[(x & 7) as usize])
+            & (VRAM_WORDS - 1);
+        let byte_idx = ((((x & 15) >> 3) as usize) << 1) | self.sub_base;
+        vram_words[w][byte_idx]
+    }
+}
+
+/// Precomputed per-scanline swizzle offsets for `PSMT4` textures.
+#[derive(Clone, Copy)]
+pub(crate) struct RowCt4 {
+    row_base: usize,
+    blk_off: [usize; 4],
+    col_off: [usize; 8],
+    sub_shift: u32,
+}
+
+impl RowCt4 {
+    /// Builds scanline `y` swizzle offsets for `PSMT4`.
+    #[inline(always)]
+    pub(crate) const fn new(base_blocks: u32, bw_blocks: u32, y: u32) -> Self {
+        let bw_b = if bw_blocks == 0 { 1 } else { bw_blocks };
+        let ppr_raw = bw_b >> 1;
+        let pages_per_row = if ppr_raw == 0 { 1 } else { ppr_raw };
+        let page_y = ((y >> 7) * pages_per_row) as usize;
+        let by = ((y & 127) >> 4) as usize;
+        let ly = (y & 15) as usize;
+        let col = ly >> 2;
+        let cy = ly & 3;
+        let xor = ((col ^ (cy >> 1)) & 1) << 2;
+        let cr = cy & 1;
+        let row_base =
+            (base_blocks as usize * WORDS_PER_BLOCK) + (page_y * WORDS_PER_PAGE) + (col << 4);
+        let b = BLOCK_16[by];
+        let blk_off = [
+            (b[0] as usize) * WORDS_PER_BLOCK,
+            (b[1] as usize) * WORDS_PER_BLOCK,
+            (b[2] as usize) * WORDS_PER_BLOCK,
+            (b[3] as usize) * WORDS_PER_BLOCK,
+        ];
+        let c = COL_32[cr];
+        let col_off = [
+            c[xor] as usize,
+            c[1 ^ xor] as usize,
+            c[2 ^ xor] as usize,
+            c[3 ^ xor] as usize,
+            c[4 ^ xor] as usize,
+            c[5 ^ xor] as usize,
+            c[6 ^ xor] as usize,
+            c[7 ^ xor] as usize,
+        ];
+        Self { row_base, blk_off, col_off, sub_shift: (cy as u32 >> 1) * 4 }
+    }
+
+    /// Reads the 4-bit texel index at column `x` from `vram_words`.
+    #[inline(always)]
+    pub(crate) fn read(&self, vram_words: &[[u8; 4]], x: u32) -> u8 {
+        let w = (self.row_base
+            + ((x >> 7) as usize * WORDS_PER_PAGE)
+            + self.blk_off[((x & 127) >> 5) as usize]
+            + self.col_off[(x & 7) as usize])
+            & (VRAM_WORDS - 1);
+        let byte_idx = ((x & 31) >> 3) as usize;
+        (vram_words[w][byte_idx] >> self.sub_shift) & 0x0F
+    }
+}
+
 /// Fast VRAM 32-bit word address for `PSMCT32` / `PSMCT24` / `PSMT8H` / `PSMT4HL` / `PSMT4HH`.
 #[inline(always)]
 #[must_use]

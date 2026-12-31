@@ -797,3 +797,16 @@ fn run_one_persists_last_pc_and_leaves_no_temp_files() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sweep_inspection_cadence_covers_both_odd_and_even_frames() {
+    for total_frames in [60u32, 1500, 1800] {
+        let sampled: Vec<u32> =
+            (1..=total_frames).filter(|&f| sweep::should_inspect_frame(f, total_frames)).collect();
+        let odd_count = sampled.iter().filter(|&&f| f % 2 == 1).count();
+        let even_count = sampled.iter().filter(|&&f| f % 2 == 0).count();
+        assert!(odd_count > 0, "cadence never sampled odd frames for total={total_frames}");
+        assert!(even_count > 0, "cadence never sampled even frames for total={total_frames}");
+        assert_eq!(sampled.last().copied(), Some(total_frames));
+    }
+}

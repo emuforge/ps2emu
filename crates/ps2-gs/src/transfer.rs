@@ -6,8 +6,8 @@
 
 use crate::regs::TransferState;
 use crate::vram::{
-    Psm, read_pixel_raw, write_ct4_hex, write_ct8_oct, write_ct16_quad, write_ct32_pair,
-    write_pixel_raw,
+    Psm, RowCt16, RowCt32, VRAM_LEN, read_pixel_raw, write_ct4_hex, write_ct8_oct, write_ct16_quad,
+    write_ct32_pair, write_pixel_raw,
 };
 
 /// Starts a transfer when `TRXDIR` (`53h`) is written (ps2tek, "GS
@@ -739,6 +739,48 @@ fn exec_local_to_local(vram: &mut [u8], tr: &TransferState) {
 
     let rev_x = (dir & 2) != 0;
     let rev_y = (dir & 1) != 0;
+
+    if vram.len() >= VRAM_LEN
+        && matches!(spsm, Psm::Ct32 | Psm::Z32)
+        && matches!(dpsm, Psm::Ct32 | Psm::Z32)
+    {
+        let s_xor = if spsm == Psm::Z32 { 24 } else { 0 };
+        let d_xor = if dpsm == Psm::Z32 { 24 } else { 0 };
+        let words = vram[..VRAM_LEN].as_chunks_mut::<4>().0;
+        for row in 0..h {
+            let dy = if rev_y { h - 1 - row } else { row };
+            let srow = RowCt32::new(sbp, sbw, (ssay + dy) & 0x7FF, s_xor);
+            let drow = RowCt32::new(dbp, dbw, (dsay + dy) & 0x7FF, d_xor);
+            for col in 0..w {
+                let dx = if rev_x { w - 1 - col } else { col };
+                let sw = srow.word_addr((ssax + dx) & 0x7FF);
+                let dw = drow.word_addr((dsax + dx) & 0x7FF);
+                words[dw] = words[sw];
+            }
+        }
+        return;
+    }
+
+    if vram.len() >= VRAM_LEN
+        && matches!(spsm, Psm::Ct16 | Psm::Ct16S | Psm::Z16 | Psm::Z16S)
+        && matches!(dpsm, Psm::Ct16 | Psm::Ct16S | Psm::Z16 | Psm::Z16S)
+    {
+        let words = vram[..VRAM_LEN].as_chunks_mut::<4>().0;
+        for row in 0..h {
+            let dy = if rev_y { h - 1 - row } else { row };
+            let srow = RowCt16::new(sbp, sbw, (ssay + dy) & 0x7FF, spsm);
+            let drow = RowCt16::new(dbp, dbw, (dsay + dy) & 0x7FF, dpsm);
+            for col in 0..w {
+                let dx = if rev_x { w - 1 - col } else { col };
+                let (sw, ss) = srow.word_and_shift((ssax + dx) & 0x7FF);
+                let (dw, ds) = drow.word_and_shift((dsax + dx) & 0x7FF);
+                let px = (u32::from_le_bytes(words[sw]) >> ss) & 0xFFFF;
+                let old = u32::from_le_bytes(words[dw]);
+                words[dw] = ((old & !(0xFFFF << ds)) | (px << ds)).to_le_bytes();
+            }
+        }
+        return;
+    }
 
     for row in 0..h {
         let dy = if rev_y { h - 1 - row } else { row };

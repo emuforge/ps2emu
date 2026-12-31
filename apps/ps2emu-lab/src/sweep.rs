@@ -30,7 +30,19 @@ pub(crate) const COMMIT: &str = env!("PS2EMU_LAB_COMMIT");
 /// Per-run record filename inside each run folder.
 const RECORD_FILE: &str = "sweep.json";
 /// How often to inspect the framebuffer during a sweep, in frames.
-const LOOK_EVERY: u32 = 30;
+///
+/// Chosen odd (~0.5 s at 60 Hz) so consecutive inspections alternate between
+/// odd and even frames, ensuring titles that alternate interlaced fields or
+/// double-buffered `DISPFB` pages with one blank buffer are never hidden from
+/// even-only sampling.
+const LOOK_EVERY: u32 = 29;
+
+/// Returns whether sweep frame `frame` (`1..=total_frames`) should inspect the
+/// display framebuffer and persist a checkpoint.
+#[must_use]
+pub(crate) const fn should_inspect_frame(frame: u32, total_frames: u32) -> bool {
+    frame.is_multiple_of(LOOK_EVERY) || frame == total_frames
+}
 /// Frames after the first picture before unattended presses begin.
 const FIRST_PRESS: u32 = 240;
 /// Mean greyscale distance above which a picture counts as a new scene.
@@ -301,7 +313,7 @@ pub(crate) fn run_one_with_commit(
         session.step_frame();
         record.seconds = f64::from(frame) / rate;
 
-        if frame.is_multiple_of(LOOK_EVERY) || frame == total_frames {
+        if should_inspect_frame(frame, total_frames) {
             if let Some(print) = session.print().filter(|p| !p.is_blank()) {
                 if first_frame.is_none() {
                     first_frame = Some(frame);

@@ -8,7 +8,8 @@
 
 use crate::regs::{Context, Tex0Config};
 use crate::vram::{
-    Psm, VRAM_LEN, VRAM_WORDS, block_32, col_32, read_pixel_raw, rgb24_to_rgba32_texa,
+    Psm, RowCt4, RowCt8, RowCt16, RowCt32, VRAM_LEN, VRAM_WORDS, WORDS_PER_BLOCK, WORDS_PER_PAGE,
+    block_16, block_16s, block_32, col_32, read_pixel_raw, rgb24_to_rgba32_texa,
     rgba5551_to_rgba32_texa,
 };
 use forge_state::state_struct;
@@ -497,6 +498,7 @@ pub fn select_bilinear(tex1: u64, q: f32) -> bool {
 /// - `1` Decal: `C = Ct`, `A = Av` (RGB) or `At` (RGBA)
 /// - `2` Highlight: `C = ((Cv * Ct) >> 7) + Av`, `A = Av` (RGB) or `At + Av` (RGBA)
 /// - `3` Highlight2: `C = ((Cv * Ct) >> 7) + Av`, `A = Av` (RGB) or `At` (RGBA)
+#[inline(always)]
 #[must_use]
 pub fn apply_color_function(tfx: u8, tcc_rgba: bool, vtx: [u8; 4], tex: [u8; 4]) -> [u8; 4] {
     let rv = u32::from(vtx[0]);
@@ -590,4 +592,890 @@ fn fetch_texel(
         ((rgba32 >> 16) & 0xFF) as u8,
         ((rgba32 >> 24) & 0xFF) as u8,
     ]
+}
+
+/// Compact texture PSM tag for compile-time monomorphized inner loops.
+pub(crate) const FAST_PSM_CT32: u8 = 0;
+/// Compact tag for `PSMT8`.
+pub(crate) const FAST_PSM_CT8: u8 = 1;
+/// Compact tag for `PSMT4`.
+pub(crate) const FAST_PSM_CT4: u8 = 2;
+/// Compact tag for `PSMCT16` / `PSMCT16S`.
+pub(crate) const FAST_PSM_CT16: u8 = 3;
+/// Compact tag for remaining texture formats (`Ct24`, `Ct8H`, `Ct4Hl`, `Ct4Hh`, `Z*`).
+pub(crate) const FAST_PSM_OTHER: u8 = 4;
+
+/// Pre-decoded per-primitive texture sampler that hoists CLUT offset/mask,
+/// power-of-two wrap masks, and LOD filter invariance out of the pixel loop.
+#[derive(Clone, Copy)]
+pub(crate) struct TexSampler {
+    pub(crate) tex0: Tex0Config,
+    pub(crate) clamp: ClampConfig,
+    pub(crate) texa: u64,
+    w_mask: u32,
+    h_mask: u32,
+    clut_base: usize,
+    clut_mask: usize,
+    /// `Some(bilinear)` when filtering mode does not depend on per-pixel `Q`.
+    pub(crate) fixed_bilinear: Option<bool>,
+    /// Precomputed `|Q|` threshold for `lod < 0.0` when `fixed_bilinear` is `None`.
+    q_threshold: f64,
+    mmag: bool,
+    min_bilinear: bool,
+    k_neg: bool,
+}
+
+/// Precomputed per-row VRAM swizzle state for fast horizontal UV texture sampling.
+#[derive(Clone, Copy)]
+pub(crate) enum TexRow {
+    Ct32(RowCt32),
+    Ct24(RowCt32),
+    Ct16(RowCt16),
+    Ct8(RowCt8),
+    Ct4(RowCt4),
+    Ct8H(RowCt32),
+    Ct4Hl(RowCt32),
+    Ct4Hh(RowCt32),
+    Z32(RowCt32),
+    Z24(RowCt32),
+    Z16(RowCt16),
+}
+
+impl TexRow {
+    #[inline(always)]
+    pub(crate) const fn new(tex0: Tex0Config, y: u32) -> Self {
+        match tex0.psm {
+            Psm::Ct32 => Self::Ct32(RowCt32::new(tex0.tbp0, tex0.tbw, y, 0)),
+            Psm::Ct24 => Self::Ct24(RowCt32::new(tex0.tbp0, tex0.tbw, y, 0)),
+            Psm::Ct16 | Psm::Ct16S => Self::Ct16(RowCt16::new(tex0.tbp0, tex0.tbw, y, tex0.psm)),
+            Psm::Ct8 => Self::Ct8(RowCt8::new(tex0.tbp0, tex0.tbw, y)),
+            Psm::Ct4 => Self::Ct4(RowCt4::new(tex0.tbp0, tex0.tbw, y)),
+            Psm::Ct8H => Self::Ct8H(RowCt32::new(tex0.tbp0, tex0.tbw, y, 0)),
+            Psm::Ct4Hl => Self::Ct4Hl(RowCt32::new(tex0.tbp0, tex0.tbw, y, 0)),
+            Psm::Ct4Hh => Self::Ct4Hh(RowCt32::new(tex0.tbp0, tex0.tbw, y, 0)),
+            Psm::Z32 => Self::Z32(RowCt32::new(tex0.tbp0, tex0.tbw, y, 24)),
+            Psm::Z24 => Self::Z24(RowCt32::new(tex0.tbp0, tex0.tbw, y, 24)),
+            Psm::Z16 | Psm::Z16S => Self::Z16(RowCt16::new(tex0.tbp0, tex0.tbw, y, tex0.psm)),
+        }
+    }
+
+    /// Fetches one RGBA8888 texel at column `x` along this precomputed row.
+    #[inline(always)]
+    pub(crate) fn fetch(
+        &self,
+        vram_words: &[[u8; 4]],
+        clut: &ClutCache,
+        sampler: &TexSampler,
+        x: u32,
+    ) -> [u8; 4] {
+        let rgba32 = match *self {
+            Self::Ct32(row) | Self::Z32(row) => u32::from_le_bytes(vram_words[row.word_addr(x)]),
+            Self::Ct24(row) | Self::Z24(row) => {
+                let raw = u32::from_le_bytes(vram_words[row.word_addr(x)]) & 0x00FF_FFFF;
+                rgb24_to_rgba32_texa(raw, sampler.texa)
+            }
+            Self::Ct16(row) | Self::Z16(row) => {
+                let (w, shift) = row.word_and_shift(x);
+                let raw = ((u32::from_le_bytes(vram_words[w]) >> shift) & 0xFFFF) as u16;
+                rgba5551_to_rgba32_texa(raw, sampler.texa)
+            }
+            Self::Ct8(row) => {
+                let raw = usize::from(row.read(vram_words, x));
+                clut.get((sampler.clut_base + raw) & sampler.clut_mask)
+            }
+            Self::Ct4(row) => {
+                let raw = usize::from(row.read(vram_words, x));
+                clut.get((sampler.clut_base + raw) & sampler.clut_mask)
+            }
+            Self::Ct8H(row) => {
+                let raw = usize::from(vram_words[row.word_addr(x)][3]);
+                clut.get((sampler.clut_base + raw) & sampler.clut_mask)
+            }
+            Self::Ct4Hl(row) => {
+                let raw = usize::from(vram_words[row.word_addr(x)][3] & 0x0F);
+                clut.get((sampler.clut_base + raw) & sampler.clut_mask)
+            }
+            Self::Ct4Hh(row) => {
+                let raw = usize::from(vram_words[row.word_addr(x)][3] >> 4);
+                clut.get((sampler.clut_base + raw) & sampler.clut_mask)
+            }
+        };
+        rgba32.to_le_bytes()
+    }
+}
+
+impl TexSampler {
+    /// Pre-decodes per-primitive texture state.
+    #[inline]
+    #[must_use]
+    pub(crate) fn new(tex0: Tex0Config, tex1: u64, clamp: ClampConfig, texa: u64) -> Self {
+        let is_16bit = matches!(tex0.cpsm, Psm::Ct16 | Psm::Ct16S);
+        let clut_mask = if is_16bit { 0x1FF } else { 0xFF };
+        let clut_base = if tex0.csm2 {
+            0
+        } else {
+            let csa = if is_16bit { tex0.csa as usize } else { (tex0.csa & 0x0F) as usize };
+            csa * 16
+        };
+        let mmag = ((tex1 >> 5) & 1) != 0;
+        let mmin = ((tex1 >> 6) & 0x7) as u8;
+        let min_bilinear = matches!(mmin, 1 | 4 | 5);
+        let lcm = (tex1 & 1) != 0;
+        let k_raw = ((tex1 >> 32) & 0xFFF) as u16;
+        let k_signed = ((k_raw as i16) << 4) >> 4;
+        let k_neg = k_signed < 0;
+        let (fixed_bilinear, q_threshold) = if mmag == min_bilinear {
+            (Some(mmag), 0.0)
+        } else if lcm {
+            (Some(if k_neg { mmag } else { min_bilinear }), 0.0)
+        } else {
+            let l = ((tex1 >> 19) & 0x3) as u32;
+            let k = f64::from(k_signed) / 16.0;
+            let thresh = 2.0f64.powf(k / f64::from(1u32 << l));
+            (None, thresh)
+        };
+        Self {
+            tex0,
+            clamp,
+            texa,
+            w_mask: tex0.width.saturating_sub(1),
+            h_mask: tex0.height.saturating_sub(1),
+            clut_base,
+            clut_mask,
+            fixed_bilinear,
+            q_threshold,
+            mmag,
+            min_bilinear,
+            k_neg,
+        }
+    }
+
+    /// Returns the compact monomorphization tag for `tex0.psm`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn fast_psm(&self) -> u8 {
+        match self.tex0.psm {
+            Psm::Ct32 => FAST_PSM_CT32,
+            Psm::Ct8 => FAST_PSM_CT8,
+            Psm::Ct4 => FAST_PSM_CT4,
+            Psm::Ct16 | Psm::Ct16S => FAST_PSM_CT16,
+            _ => FAST_PSM_OTHER,
+        }
+    }
+
+    /// Evaluates bilinear vs nearest selection for `q` without per-pixel `log2`.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn is_bilinear_for_q(&self, q: f32) -> bool {
+        if let Some(b) = self.fixed_bilinear {
+            return b;
+        }
+        if q == 0.0 || !q.is_finite() {
+            return if self.k_neg { self.mmag } else { self.min_bilinear };
+        }
+        if f64::from(q.abs()) > self.q_threshold { self.mmag } else { self.min_bilinear }
+    }
+
+    /// Fast CLUT lookup avoiding the `entries_hi` branch for 32-bit palettes.
+    #[inline(always)]
+    fn clut_rgba(&self, clut: &ClutCache, raw: usize) -> [u8; 4] {
+        if self.clut_mask == 0xFF {
+            clut.entries[(self.clut_base + raw) & 0xFF].to_le_bytes()
+        } else {
+            clut.get((self.clut_base + raw) & self.clut_mask).to_le_bytes()
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn clamp_u(&self, coord: i32) -> u32 {
+        match self.clamp.wms & 3 {
+            0 => (coord as u32) & self.w_mask,
+            1 => {
+                let max = self.w_mask as i32;
+                if coord < 0 {
+                    0
+                } else if coord > max {
+                    max as u32
+                } else {
+                    coord as u32
+                }
+            }
+            2 => {
+                let min_v = self.clamp.minu as i32;
+                let max_v = self.clamp.maxu as i32;
+                let c = if coord < min_v {
+                    min_v
+                } else if coord > max_v {
+                    max_v
+                } else {
+                    coord
+                };
+                if c < 0 { 0 } else { c as u32 }
+            }
+            _ => ((coord as u32) & self.clamp.minu) | self.clamp.maxu,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn clamp_v(&self, coord: i32) -> u32 {
+        match self.clamp.wmt & 3 {
+            0 => (coord as u32) & self.h_mask,
+            1 => {
+                let max = self.h_mask as i32;
+                if coord < 0 {
+                    0
+                } else if coord > max {
+                    max as u32
+                } else {
+                    coord as u32
+                }
+            }
+            2 => {
+                let min_v = self.clamp.minv as i32;
+                let max_v = self.clamp.maxv as i32;
+                let c = if coord < min_v {
+                    min_v
+                } else if coord > max_v {
+                    max_v
+                } else {
+                    coord
+                };
+                if c < 0 { 0 } else { c as u32 }
+            }
+            _ => ((coord as u32) & self.clamp.minv) | self.clamp.maxv,
+        }
+    }
+
+    /// Monomorphized row-hoisted sprite sampling specialized on `PSM` and
+    /// `BILINEAR`, avoiding per-pixel `TexRow` enum dispatch.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sample_row_psm<const PSM: u8, const BILINEAR: bool>(
+        &self,
+        vram_words: &[[u8; 4]],
+        clut: &ClutCache,
+        row0: &TexRow,
+        row1: &TexRow,
+        u: f32,
+        fy: u32,
+    ) -> [u8; 4] {
+        if !BILINEAR {
+            let tx = self.clamp_u(fast_floor_i32(u));
+            return self.fetch_row_psm::<PSM>(vram_words, clut, row0, tx);
+        }
+        let uf = u - 0.5;
+        let x0_i = fast_floor_i32(uf);
+        let fx = (((uf - x0_i as f32) * 16.0) as i32).clamp(0, 16) as u32;
+        let ix0 = self.clamp_u(x0_i);
+        if fx == 0 {
+            let c00 = self.fetch_row_psm::<PSM>(vram_words, clut, row0, ix0);
+            if fy == 0 {
+                return c00;
+            }
+            let c01 = self.fetch_row_psm::<PSM>(vram_words, clut, row1, ix0);
+            return blend_2(c00, c01, fy);
+        }
+        let ix1 = self.clamp_u(x0_i + 1);
+        let c00 = self.fetch_row_psm::<PSM>(vram_words, clut, row0, ix0);
+        let c10 =
+            if ix1 == ix0 { c00 } else { self.fetch_row_psm::<PSM>(vram_words, clut, row0, ix1) };
+        if fy == 0 {
+            return blend_2(c00, c10, fx);
+        }
+        let c01 = self.fetch_row_psm::<PSM>(vram_words, clut, row1, ix0);
+        let c11 =
+            if ix1 == ix0 { c01 } else { self.fetch_row_psm::<PSM>(vram_words, clut, row1, ix1) };
+        blend_bilinear(c00, c10, c01, c11, fx, fy)
+    }
+
+    #[inline(always)]
+    fn fetch_row_psm<const PSM: u8>(
+        &self,
+        vram_words: &[[u8; 4]],
+        clut: &ClutCache,
+        row: &TexRow,
+        x: u32,
+    ) -> [u8; 4] {
+        match (PSM, *row) {
+            (FAST_PSM_CT32, TexRow::Ct32(r)) => vram_words[r.word_addr(x)],
+            (FAST_PSM_CT8, TexRow::Ct8(r)) => {
+                self.clut_rgba(clut, usize::from(r.read(vram_words, x)))
+            }
+            (FAST_PSM_CT4, TexRow::Ct4(r)) => {
+                self.clut_rgba(clut, usize::from(r.read(vram_words, x)))
+            }
+            (FAST_PSM_CT16, TexRow::Ct16(r)) => {
+                let (w, shift) = r.word_and_shift(x);
+                let raw = ((u32::from_le_bytes(vram_words[w]) >> shift) & 0xFFFF) as u16;
+                rgba5551_to_rgba32_texa(raw, self.texa).to_le_bytes()
+            }
+            _ => row.fetch(vram_words, clut, self, x),
+        }
+    }
+
+    /// Monomorphized 2D texture sampling specialized on `PSM` and `BILINEAR`,
+    /// eliminating per-pixel PSM and filter-mode switches in triangle loops.
+    #[inline(always)]
+    pub(crate) fn sample_words_psm<const PSM: u8, const BILINEAR: bool>(
+        &self,
+        vram_words: &[[u8; 4]],
+        clut: &ClutCache,
+        u: f32,
+        v: f32,
+    ) -> [u8; 4] {
+        if !BILINEAR {
+            let tx = self.clamp_u(fast_floor_i32(u));
+            let ty = self.clamp_v(fast_floor_i32(v));
+            return self.fetch_one_psm::<PSM>(vram_words, clut, tx, ty);
+        }
+        let uf = u - 0.5;
+        let vf = v - 0.5;
+        let x0_i = fast_floor_i32(uf);
+        let y0_i = fast_floor_i32(vf);
+        let fx = (((uf - x0_i as f32) * 16.0) as i32).clamp(0, 16) as u32;
+        let fy = (((vf - y0_i as f32) * 16.0) as i32).clamp(0, 16) as u32;
+        let ix0 = self.clamp_u(x0_i);
+        let iy0 = self.clamp_v(y0_i);
+        if fx == 0 {
+            let c00 = self.fetch_one_psm::<PSM>(vram_words, clut, ix0, iy0);
+            if fy == 0 {
+                return c00;
+            }
+            let iy1 = self.clamp_v(y0_i + 1);
+            if iy1 == iy0 {
+                return c00;
+            }
+            let c01 = self.fetch_one_psm::<PSM>(vram_words, clut, ix0, iy1);
+            return blend_2(c00, c01, fy);
+        }
+        let ix1 = self.clamp_u(x0_i + 1);
+        let (c00, c10) = self.fetch_pair_psm::<PSM>(vram_words, clut, ix0, ix1, iy0);
+        if fy == 0 {
+            return blend_2(c00, c10, fx);
+        }
+        let iy1 = self.clamp_v(y0_i + 1);
+        if iy1 == iy0 {
+            return blend_2(c00, c10, fx);
+        }
+        let (c01, c11) = self.fetch_pair_psm::<PSM>(vram_words, clut, ix0, ix1, iy1);
+        blend_bilinear(c00, c10, c01, c11, fx, fy)
+    }
+
+    #[inline(always)]
+    fn fetch_one_psm<const PSM: u8>(
+        &self,
+        vram_words: &[[u8; 4]],
+        clut: &ClutCache,
+        x: u32,
+        y: u32,
+    ) -> [u8; 4] {
+        const MASK: usize = VRAM_WORDS - 1;
+        let base = (self.tex0.tbp0 as usize) * WORDS_PER_BLOCK;
+        let bw = if self.tex0.tbw == 0 { 1 } else { self.tex0.tbw };
+        match PSM {
+            FAST_PSM_CT32 => {
+                let page = ((y >> 5) * bw + (x >> 6)) as usize;
+                let blk = block_32(((y & 31) >> 3) as usize, ((x & 63) >> 3) as usize);
+                let ly = (y & 7) as usize;
+                let w = (base
+                    + page * WORDS_PER_PAGE
+                    + blk * WORDS_PER_BLOCK
+                    + ((ly >> 1) << 4)
+                    + col_32(ly & 1, (x & 7) as usize))
+                    & MASK;
+                vram_words[w]
+            }
+            FAST_PSM_CT8 => {
+                let ppr = (bw >> 1).max(1);
+                let page = ((y >> 6) * ppr + (x >> 7)) as usize;
+                let blk = block_32(((y & 63) >> 4) as usize, ((x & 127) >> 4) as usize);
+                let ly = (y & 15) as usize;
+                let col = ly >> 2;
+                let cy = ly & 3;
+                let xor = ((col ^ (cy >> 1)) & 1) << 2;
+                let w = (base
+                    + page * WORDS_PER_PAGE
+                    + blk * WORDS_PER_BLOCK
+                    + (col << 4)
+                    + col_32(cy & 1, ((x & 7) as usize) ^ xor))
+                    & MASK;
+                let byte_idx = ((((x & 15) >> 3) as usize) << 1) | (cy >> 1);
+                self.clut_rgba(clut, usize::from(vram_words[w][byte_idx]))
+            }
+            FAST_PSM_CT4 => {
+                let ppr = (bw >> 1).max(1);
+                let page = ((y >> 7) * ppr + (x >> 7)) as usize;
+                let blk = block_16(((y & 127) >> 4) as usize, ((x & 127) >> 5) as usize);
+                let ly = (y & 15) as usize;
+                let col = ly >> 2;
+                let cy = ly & 3;
+                let xor = ((col ^ (cy >> 1)) & 1) << 2;
+                let w = (base
+                    + page * WORDS_PER_PAGE
+                    + blk * WORDS_PER_BLOCK
+                    + (col << 4)
+                    + col_32(cy & 1, ((x & 7) as usize) ^ xor))
+                    & MASK;
+                let byte_idx = ((x & 31) >> 3) as usize;
+                let raw = usize::from((vram_words[w][byte_idx] >> ((cy as u32 >> 1) * 4)) & 0x0F);
+                self.clut_rgba(clut, raw)
+            }
+            FAST_PSM_CT16 => {
+                let page = ((y >> 6) * bw + (x >> 6)) as usize;
+                let by = ((y & 63) >> 3) as usize;
+                let bx = ((x & 63) >> 4) as usize;
+                let blk =
+                    if self.tex0.psm == Psm::Ct16 { block_16(by, bx) } else { block_16s(by, bx) };
+                let ly = (y & 7) as usize;
+                let w = (base
+                    + page * WORDS_PER_PAGE
+                    + blk * WORDS_PER_BLOCK
+                    + ((ly >> 1) << 4)
+                    + col_32(ly & 1, (x & 7) as usize))
+                    & MASK;
+                let shift = ((x & 15) >> 3) * 16;
+                let raw = ((u32::from_le_bytes(vram_words[w]) >> shift) & 0xFFFF) as u16;
+                rgba5551_to_rgba32_texa(raw, self.texa).to_le_bytes()
+            }
+            _ => self.fetch_one_words(vram_words, clut, x, y),
+        }
+    }
+
+    #[inline(always)]
+    fn fetch_pair_psm<const PSM: u8>(
+        &self,
+        vram_words: &[[u8; 4]],
+        clut: &ClutCache,
+        x0: u32,
+        x1: u32,
+        y: u32,
+    ) -> ([u8; 4], [u8; 4]) {
+        if x0 == x1 {
+            let c = self.fetch_one_psm::<PSM>(vram_words, clut, x0, y);
+            return (c, c);
+        }
+        const MASK: usize = VRAM_WORDS - 1;
+        let base = (self.tex0.tbp0 as usize) * WORDS_PER_BLOCK;
+        let bw = if self.tex0.tbw == 0 { 1 } else { self.tex0.tbw };
+        match PSM {
+            FAST_PSM_CT32 => {
+                let page_y = ((y >> 5) * bw) as usize;
+                let by = ((y & 31) >> 3) as usize;
+                let ly = (y & 7) as usize;
+                let cr = ly & 1;
+                let row_base = base + page_y * WORDS_PER_PAGE + ((ly >> 1) << 4);
+                let blk0 = block_32(by, ((x0 & 63) >> 3) as usize);
+                let b0 = row_base + ((x0 >> 6) as usize) * WORDS_PER_PAGE + blk0 * WORDS_PER_BLOCK;
+                let c0 = vram_words[(b0 + col_32(cr, (x0 & 7) as usize)) & MASK];
+                let c1 = if (x0 ^ x1) < 8 {
+                    vram_words[(b0 + col_32(cr, (x1 & 7) as usize)) & MASK]
+                } else {
+                    let blk1 = block_32(by, ((x1 & 63) >> 3) as usize);
+                    let b1 =
+                        row_base + ((x1 >> 6) as usize) * WORDS_PER_PAGE + blk1 * WORDS_PER_BLOCK;
+                    vram_words[(b1 + col_32(cr, (x1 & 7) as usize)) & MASK]
+                };
+                (c0, c1)
+            }
+            FAST_PSM_CT8 => {
+                let ppr = (bw >> 1).max(1);
+                let page_y = ((y >> 6) * ppr) as usize;
+                let by = ((y & 63) >> 4) as usize;
+                let ly = (y & 15) as usize;
+                let col = ly >> 2;
+                let cy = ly & 3;
+                let xor = ((col ^ (cy >> 1)) & 1) << 2;
+                let cr = cy & 1;
+                let sub_base = cy >> 1;
+                let row_base = base + page_y * WORDS_PER_PAGE + (col << 4);
+                let blk0 = block_32(by, ((x0 & 127) >> 4) as usize);
+                let b0 = row_base + ((x0 >> 7) as usize) * WORDS_PER_PAGE + blk0 * WORDS_PER_BLOCK;
+                let w0 = (b0 + col_32(cr, ((x0 & 7) as usize) ^ xor)) & MASK;
+                let idx0 =
+                    usize::from(vram_words[w0][((((x0 & 15) >> 3) as usize) << 1) | sub_base]);
+                let c0 = self.clut_rgba(clut, idx0);
+                let b1 = if (x0 ^ x1) < 16 {
+                    b0
+                } else {
+                    let blk1 = block_32(by, ((x1 & 127) >> 4) as usize);
+                    row_base + ((x1 >> 7) as usize) * WORDS_PER_PAGE + blk1 * WORDS_PER_BLOCK
+                };
+                let w1 = (b1 + col_32(cr, ((x1 & 7) as usize) ^ xor)) & MASK;
+                let idx1 =
+                    usize::from(vram_words[w1][((((x1 & 15) >> 3) as usize) << 1) | sub_base]);
+                let c1 = self.clut_rgba(clut, idx1);
+                (c0, c1)
+            }
+            FAST_PSM_CT4 => {
+                let ppr = (bw >> 1).max(1);
+                let page_y = ((y >> 7) * ppr) as usize;
+                let by = ((y & 127) >> 4) as usize;
+                let ly = (y & 15) as usize;
+                let col = ly >> 2;
+                let cy = ly & 3;
+                let xor = ((col ^ (cy >> 1)) & 1) << 2;
+                let cr = cy & 1;
+                let sh = (cy as u32 >> 1) * 4;
+                let row_base = base + page_y * WORDS_PER_PAGE + (col << 4);
+                let blk0 = block_16(by, ((x0 & 127) >> 5) as usize);
+                let b0 = row_base + ((x0 >> 7) as usize) * WORDS_PER_PAGE + blk0 * WORDS_PER_BLOCK;
+                let w0 = (b0 + col_32(cr, ((x0 & 7) as usize) ^ xor)) & MASK;
+                let idx0 = usize::from((vram_words[w0][((x0 & 31) >> 3) as usize] >> sh) & 0x0F);
+                let c0 = self.clut_rgba(clut, idx0);
+                let b1 = if (x0 ^ x1) < 32 {
+                    b0
+                } else {
+                    let blk1 = block_16(by, ((x1 & 127) >> 5) as usize);
+                    row_base + ((x1 >> 7) as usize) * WORDS_PER_PAGE + blk1 * WORDS_PER_BLOCK
+                };
+                let w1 = (b1 + col_32(cr, ((x1 & 7) as usize) ^ xor)) & MASK;
+                let idx1 = usize::from((vram_words[w1][((x1 & 31) >> 3) as usize] >> sh) & 0x0F);
+                let c1 = self.clut_rgba(clut, idx1);
+                (c0, c1)
+            }
+            FAST_PSM_CT16 => {
+                let page_y = ((y >> 6) * bw) as usize;
+                let by = ((y & 63) >> 3) as usize;
+                let ly = (y & 7) as usize;
+                let cr = ly & 1;
+                let row_base = base + page_y * WORDS_PER_PAGE + ((ly >> 1) << 4);
+                let is_s = self.tex0.psm == Psm::Ct16S;
+                let bx0 = ((x0 & 63) >> 4) as usize;
+                let blk0 = if is_s { block_16s(by, bx0) } else { block_16(by, bx0) };
+                let b0 = row_base + ((x0 >> 6) as usize) * WORDS_PER_PAGE + blk0 * WORDS_PER_BLOCK;
+                let w0 = (b0 + col_32(cr, (x0 & 7) as usize)) & MASK;
+                let raw0 = ((u32::from_le_bytes(vram_words[w0]) >> (((x0 & 15) >> 3) * 16))
+                    & 0xFFFF) as u16;
+                let c0 = rgba5551_to_rgba32_texa(raw0, self.texa).to_le_bytes();
+                let b1 = if (x0 ^ x1) < 16 {
+                    b0
+                } else {
+                    let bx1 = ((x1 & 63) >> 4) as usize;
+                    let blk1 = if is_s { block_16s(by, bx1) } else { block_16(by, bx1) };
+                    row_base + ((x1 >> 6) as usize) * WORDS_PER_PAGE + blk1 * WORDS_PER_BLOCK
+                };
+                let w1 = (b1 + col_32(cr, (x1 & 7) as usize)) & MASK;
+                let raw1 = ((u32::from_le_bytes(vram_words[w1]) >> (((x1 & 15) >> 3) * 16))
+                    & 0xFFFF) as u16;
+                let c1 = rgba5551_to_rgba32_texa(raw1, self.texa).to_le_bytes();
+                (c0, c1)
+            }
+            _ => self.fetch_pair_words(vram_words, clut, x0, x1, y),
+        }
+    }
+
+    /// Samples a texel directly from the 4 MB `vram_words` slice without
+    /// building per-row lookup tables, sharing scalar `y` swizzle across
+    /// horizontal bilinear pairs.
+    #[inline]
+    pub(crate) fn sample_words(
+        &self,
+        vram_words: &[[u8; 4]],
+        clut: &ClutCache,
+        u: f32,
+        v: f32,
+        q: f32,
+    ) -> [u8; 4] {
+        let bilinear = self.is_bilinear_for_q(q);
+        if !bilinear {
+            let tx = self.clamp_u(fast_floor_i32(u));
+            let ty = self.clamp_v(fast_floor_i32(v));
+            return self.fetch_one_words(vram_words, clut, tx, ty);
+        }
+        let uf = u - 0.5;
+        let vf = v - 0.5;
+        let x0_i = fast_floor_i32(uf);
+        let y0_i = fast_floor_i32(vf);
+        let fx = (((uf - x0_i as f32) * 16.0) as i32).clamp(0, 16) as u32;
+        let fy = (((vf - y0_i as f32) * 16.0) as i32).clamp(0, 16) as u32;
+        let ix0 = self.clamp_u(x0_i);
+        let iy0 = self.clamp_v(y0_i);
+        if fx == 0 {
+            let c00 = self.fetch_one_words(vram_words, clut, ix0, iy0);
+            if fy == 0 {
+                return c00;
+            }
+            let iy1 = self.clamp_v(y0_i + 1);
+            if iy1 == iy0 {
+                return c00;
+            }
+            let c01 = self.fetch_one_words(vram_words, clut, ix0, iy1);
+            return blend_2(c00, c01, fy);
+        }
+        let ix1 = self.clamp_u(x0_i + 1);
+        let (c00, c10) = self.fetch_pair_words(vram_words, clut, ix0, ix1, iy0);
+        if fy == 0 {
+            return blend_2(c00, c10, fx);
+        }
+        let iy1 = self.clamp_v(y0_i + 1);
+        if iy1 == iy0 {
+            return blend_2(c00, c10, fx);
+        }
+        let (c01, c11) = self.fetch_pair_words(vram_words, clut, ix0, ix1, iy1);
+        blend_bilinear(c00, c10, c01, c11, fx, fy)
+    }
+
+    #[inline(always)]
+    fn fetch_one_words(&self, vram_words: &[[u8; 4]], clut: &ClutCache, x: u32, y: u32) -> [u8; 4] {
+        const MASK: usize = VRAM_WORDS - 1;
+        let base = (self.tex0.tbp0 as usize) * WORDS_PER_BLOCK;
+        let bw = if self.tex0.tbw == 0 { 1 } else { self.tex0.tbw };
+        let rgba32 = match self.tex0.psm {
+            Psm::Ct32 | Psm::Z32 => {
+                let z_xor = if self.tex0.psm == Psm::Z32 { 24usize } else { 0usize };
+                let page = ((y >> 5) * bw + (x >> 6)) as usize;
+                let blk = block_32(((y & 31) >> 3) as usize, ((x & 63) >> 3) as usize) ^ z_xor;
+                let ly = (y & 7) as usize;
+                let w = (base
+                    + page * WORDS_PER_PAGE
+                    + blk * WORDS_PER_BLOCK
+                    + ((ly >> 1) << 4)
+                    + col_32(ly & 1, (x & 7) as usize))
+                    & MASK;
+                u32::from_le_bytes(vram_words[w])
+            }
+            Psm::Ct8 => {
+                let ppr = (bw >> 1).max(1);
+                let page = ((y >> 6) * ppr + (x >> 7)) as usize;
+                let blk = block_32(((y & 63) >> 4) as usize, ((x & 127) >> 4) as usize);
+                let ly = (y & 15) as usize;
+                let col = ly >> 2;
+                let cy = ly & 3;
+                let xor = ((col ^ (cy >> 1)) & 1) << 2;
+                let w = (base
+                    + page * WORDS_PER_PAGE
+                    + blk * WORDS_PER_BLOCK
+                    + (col << 4)
+                    + col_32(cy & 1, ((x & 7) as usize) ^ xor))
+                    & MASK;
+                let byte_idx = ((((x & 15) >> 3) as usize) << 1) | (cy >> 1);
+                let raw = usize::from(vram_words[w][byte_idx]);
+                clut.get((self.clut_base + raw) & self.clut_mask)
+            }
+            Psm::Ct4 => {
+                let ppr = (bw >> 1).max(1);
+                let page = ((y >> 7) * ppr + (x >> 7)) as usize;
+                let blk = block_16(((y & 127) >> 4) as usize, ((x & 127) >> 5) as usize);
+                let ly = (y & 15) as usize;
+                let col = ly >> 2;
+                let cy = ly & 3;
+                let xor = ((col ^ (cy >> 1)) & 1) << 2;
+                let w = (base
+                    + page * WORDS_PER_PAGE
+                    + blk * WORDS_PER_BLOCK
+                    + (col << 4)
+                    + col_32(cy & 1, ((x & 7) as usize) ^ xor))
+                    & MASK;
+                let byte_idx = ((x & 31) >> 3) as usize;
+                let raw = usize::from((vram_words[w][byte_idx] >> ((cy as u32 >> 1) * 4)) & 0x0F);
+                clut.get((self.clut_base + raw) & self.clut_mask)
+            }
+            Psm::Ct16 | Psm::Ct16S | Psm::Z16 | Psm::Z16S => {
+                let page = ((y >> 6) * bw + (x >> 6)) as usize;
+                let by = ((y & 63) >> 3) as usize;
+                let bx = ((x & 63) >> 4) as usize;
+                let blk = match self.tex0.psm {
+                    Psm::Ct16 => block_16(by, bx),
+                    Psm::Ct16S => block_16s(by, bx),
+                    Psm::Z16 => block_16(by, bx) ^ 24,
+                    _ => block_16s(by, bx) ^ 24,
+                };
+                let ly = (y & 7) as usize;
+                let w = (base
+                    + page * WORDS_PER_PAGE
+                    + blk * WORDS_PER_BLOCK
+                    + ((ly >> 1) << 4)
+                    + col_32(ly & 1, (x & 7) as usize))
+                    & MASK;
+                let shift = ((x & 15) >> 3) * 16;
+                let raw = ((u32::from_le_bytes(vram_words[w]) >> shift) & 0xFFFF) as u16;
+                rgba5551_to_rgba32_texa(raw, self.texa)
+            }
+            Psm::Ct24 | Psm::Z24 => {
+                let z_xor = if self.tex0.psm == Psm::Z24 { 24usize } else { 0usize };
+                let page = ((y >> 5) * bw + (x >> 6)) as usize;
+                let blk = block_32(((y & 31) >> 3) as usize, ((x & 63) >> 3) as usize) ^ z_xor;
+                let ly = (y & 7) as usize;
+                let w = (base
+                    + page * WORDS_PER_PAGE
+                    + blk * WORDS_PER_BLOCK
+                    + ((ly >> 1) << 4)
+                    + col_32(ly & 1, (x & 7) as usize))
+                    & MASK;
+                let raw = u32::from_le_bytes(vram_words[w]) & 0x00FF_FFFF;
+                rgb24_to_rgba32_texa(raw, self.texa)
+            }
+            Psm::Ct8H | Psm::Ct4Hl | Psm::Ct4Hh => {
+                let page = ((y >> 5) * bw + (x >> 6)) as usize;
+                let blk = block_32(((y & 31) >> 3) as usize, ((x & 63) >> 3) as usize);
+                let ly = (y & 7) as usize;
+                let w = (base
+                    + page * WORDS_PER_PAGE
+                    + blk * WORDS_PER_BLOCK
+                    + ((ly >> 1) << 4)
+                    + col_32(ly & 1, (x & 7) as usize))
+                    & MASK;
+                let b3 = vram_words[w][3];
+                let raw = match self.tex0.psm {
+                    Psm::Ct8H => usize::from(b3),
+                    Psm::Ct4Hl => usize::from(b3 & 0x0F),
+                    _ => usize::from(b3 >> 4),
+                };
+                clut.get((self.clut_base + raw) & self.clut_mask)
+            }
+        };
+        rgba32.to_le_bytes()
+    }
+
+    /// Fetches two horizontally adjacent texels `(x0, y)` and `(x1, y)` sharing
+    /// scalar `y` swizzle math (and same-block base when `x0` and `x1` share a
+    /// block).
+    #[inline(always)]
+    fn fetch_pair_words(
+        &self,
+        vram_words: &[[u8; 4]],
+        clut: &ClutCache,
+        x0: u32,
+        x1: u32,
+        y: u32,
+    ) -> ([u8; 4], [u8; 4]) {
+        const MASK: usize = VRAM_WORDS - 1;
+        let base = (self.tex0.tbp0 as usize) * WORDS_PER_BLOCK;
+        let bw = if self.tex0.tbw == 0 { 1 } else { self.tex0.tbw };
+        match self.tex0.psm {
+            Psm::Ct32 | Psm::Z32 => {
+                let z_xor = if self.tex0.psm == Psm::Z32 { 24usize } else { 0usize };
+                let page_y = ((y >> 5) * bw) as usize;
+                let by = ((y & 31) >> 3) as usize;
+                let ly = (y & 7) as usize;
+                let cr = ly & 1;
+                let row_base = base + page_y * WORDS_PER_PAGE + ((ly >> 1) << 4);
+                let blk0 = block_32(by, ((x0 & 63) >> 3) as usize) ^ z_xor;
+                let b0 = row_base + ((x0 >> 6) as usize) * WORDS_PER_PAGE + blk0 * WORDS_PER_BLOCK;
+                let c0 = vram_words[(b0 + col_32(cr, (x0 & 7) as usize)) & MASK];
+                let c1 = if (x0 ^ x1) < 8 {
+                    vram_words[(b0 + col_32(cr, (x1 & 7) as usize)) & MASK]
+                } else {
+                    let blk1 = block_32(by, ((x1 & 63) >> 3) as usize) ^ z_xor;
+                    let b1 =
+                        row_base + ((x1 >> 6) as usize) * WORDS_PER_PAGE + blk1 * WORDS_PER_BLOCK;
+                    vram_words[(b1 + col_32(cr, (x1 & 7) as usize)) & MASK]
+                };
+                (c0, c1)
+            }
+            Psm::Ct8 => {
+                let ppr = (bw >> 1).max(1);
+                let page_y = ((y >> 6) * ppr) as usize;
+                let by = ((y & 63) >> 4) as usize;
+                let ly = (y & 15) as usize;
+                let col = ly >> 2;
+                let cy = ly & 3;
+                let xor = ((col ^ (cy >> 1)) & 1) << 2;
+                let cr = cy & 1;
+                let sub_base = cy >> 1;
+                let row_base = base + page_y * WORDS_PER_PAGE + (col << 4);
+                let blk0 = block_32(by, ((x0 & 127) >> 4) as usize);
+                let b0 = row_base + ((x0 >> 7) as usize) * WORDS_PER_PAGE + blk0 * WORDS_PER_BLOCK;
+                let w0 = (b0 + col_32(cr, ((x0 & 7) as usize) ^ xor)) & MASK;
+                let idx0 =
+                    usize::from(vram_words[w0][((((x0 & 15) >> 3) as usize) << 1) | sub_base]);
+                let c0 = clut.get((self.clut_base + idx0) & self.clut_mask).to_le_bytes();
+                let b1 = if (x0 ^ x1) < 16 {
+                    b0
+                } else {
+                    let blk1 = block_32(by, ((x1 & 127) >> 4) as usize);
+                    row_base + ((x1 >> 7) as usize) * WORDS_PER_PAGE + blk1 * WORDS_PER_BLOCK
+                };
+                let w1 = (b1 + col_32(cr, ((x1 & 7) as usize) ^ xor)) & MASK;
+                let idx1 =
+                    usize::from(vram_words[w1][((((x1 & 15) >> 3) as usize) << 1) | sub_base]);
+                let c1 = clut.get((self.clut_base + idx1) & self.clut_mask).to_le_bytes();
+                (c0, c1)
+            }
+            Psm::Ct4 => {
+                let ppr = (bw >> 1).max(1);
+                let page_y = ((y >> 7) * ppr) as usize;
+                let by = ((y & 127) >> 4) as usize;
+                let ly = (y & 15) as usize;
+                let col = ly >> 2;
+                let cy = ly & 3;
+                let xor = ((col ^ (cy >> 1)) & 1) << 2;
+                let cr = cy & 1;
+                let sh = (cy as u32 >> 1) * 4;
+                let row_base = base + page_y * WORDS_PER_PAGE + (col << 4);
+                let blk0 = block_16(by, ((x0 & 127) >> 5) as usize);
+                let b0 = row_base + ((x0 >> 7) as usize) * WORDS_PER_PAGE + blk0 * WORDS_PER_BLOCK;
+                let w0 = (b0 + col_32(cr, ((x0 & 7) as usize) ^ xor)) & MASK;
+                let idx0 = usize::from((vram_words[w0][((x0 & 31) >> 3) as usize] >> sh) & 0x0F);
+                let c0 = clut.get((self.clut_base + idx0) & self.clut_mask).to_le_bytes();
+                let b1 = if (x0 ^ x1) < 32 {
+                    b0
+                } else {
+                    let blk1 = block_16(by, ((x1 & 127) >> 5) as usize);
+                    row_base + ((x1 >> 7) as usize) * WORDS_PER_PAGE + blk1 * WORDS_PER_BLOCK
+                };
+                let w1 = (b1 + col_32(cr, ((x1 & 7) as usize) ^ xor)) & MASK;
+                let idx1 = usize::from((vram_words[w1][((x1 & 31) >> 3) as usize] >> sh) & 0x0F);
+                let c1 = clut.get((self.clut_base + idx1) & self.clut_mask).to_le_bytes();
+                (c0, c1)
+            }
+            _ => (
+                self.fetch_one_words(vram_words, clut, x0, y),
+                self.fetch_one_words(vram_words, clut, x1, y),
+            ),
+        }
+    }
+
+    /// Prepares `(row0, row1, fy)` for a sprite scanline at texel coordinate `v`.
+    #[inline(always)]
+    pub(crate) fn prepare_bilinear_rows(&self, v: f32) -> (TexRow, TexRow, u32) {
+        let vf = v - 0.5;
+        let y0_i = fast_floor_i32(vf);
+        let fy = (((vf - y0_i as f32) * 16.0) as i32).clamp(0, 16) as u32;
+        let iy0 = self.clamp_v(y0_i);
+        let iy1 = self.clamp_v(y0_i + 1);
+        let row0 = TexRow::new(self.tex0, iy0);
+        let row1 = if iy1 == iy0 { row0 } else { TexRow::new(self.tex0, iy1) };
+        (row0, row1, fy)
+    }
+
+    /// Prepares `row` for a nearest-filtered sprite scanline at texel coordinate `v`.
+    #[inline(always)]
+    pub(crate) fn prepare_nearest_row(&self, v: f32) -> TexRow {
+        TexRow::new(self.tex0, self.clamp_v(fast_floor_i32(v)))
+    }
+}
+
+#[inline(always)]
+fn unpack4(c: [u8; 4]) -> u64 {
+    u64::from(c[0]) | (u64::from(c[1]) << 16) | (u64::from(c[2]) << 32) | (u64::from(c[3]) << 48)
+}
+
+#[inline(always)]
+fn blend_2(c0: [u8; 4], c1: [u8; 4], f: u32) -> [u8; 4] {
+    let w0 = u64::from((16 - f) << 4);
+    let w1 = u64::from(f << 4);
+    let sum = unpack4(c0) * w0 + unpack4(c1) * w1 + 0x0080_0080_0080_0080;
+    [(sum >> 8) as u8, (sum >> 24) as u8, (sum >> 40) as u8, (sum >> 56) as u8]
+}
+
+#[inline(always)]
+fn blend_bilinear(
+    c00: [u8; 4],
+    c10: [u8; 4],
+    c01: [u8; 4],
+    c11: [u8; 4],
+    fx: u32,
+    fy: u32,
+) -> [u8; 4] {
+    let w00 = u64::from((16 - fx) * (16 - fy));
+    let w10 = u64::from(fx * (16 - fy));
+    let w01 = u64::from((16 - fx) * fy);
+    let w11 = u64::from(fx * fy);
+    let sum = unpack4(c00) * w00
+        + unpack4(c10) * w10
+        + unpack4(c01) * w01
+        + unpack4(c11) * w11
+        + 0x0080_0080_0080_0080;
+    [(sum >> 8) as u8, (sum >> 24) as u8, (sum >> 40) as u8, (sum >> 56) as u8]
 }

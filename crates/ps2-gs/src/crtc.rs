@@ -16,7 +16,7 @@
 //! blending in `PMODE`, `DISPLAY` `DX`/`DY` positioning, `BGCOLOR`, and
 //! `EXTBUF`/`EXTDATA`/`EXTWRITE`) are not yet decoded.
 
-use crate::vram::{Psm, read_fb_rgba32};
+use crate::vram::{Psm, RowCt16, RowCt32, VRAM_LEN, read_fb_rgba32};
 use forge_state::state_enum;
 use ps2_types::Cycle;
 use ps2_types::clock::Domain;
@@ -191,18 +191,160 @@ pub fn readout_rgba8(vram: &[u8], circuit: DisplayCircuit, out_rgba: &mut [u8]) 
     let dbx = u32::from(circuit.dbx);
     let dby = u32::from(circuit.dby);
 
-    let mut dst = 0usize;
-    for y in 0..h {
-        let sy = dby + (y as u32);
-        for x in 0..w {
-            let sx = dbx + (x as u32);
-            let px = read_fb_rgba32(vram, base_blocks, fbw, circuit.psm, sx, sy);
-            out_rgba[dst] = (px & 0xFF) as u8;
-            out_rgba[dst + 1] = ((px >> 8) & 0xFF) as u8;
-            out_rgba[dst + 2] = ((px >> 16) & 0xFF) as u8;
-            out_rgba[dst + 3] = 0xFF;
-            dst += 4;
+    if vram.len() < VRAM_LEN {
+        for px in out_rgba[..needed].as_chunks_mut::<4>().0 {
+            *px = [0, 0, 0, 0xFF];
+        }
+        return needed;
+    }
+
+    let vram_words = vram[..VRAM_LEN].as_chunks::<4>().0;
+    let out_px = out_rgba[..needed].as_chunks_mut::<4>().0;
+
+    match circuit.psm {
+        Psm::Ct32 | Psm::Ct24 => {
+            for y in 0..h {
+                let row = RowCt32::new(base_blocks, fbw, dby + (y as u32), 0);
+                let dst_row = &mut out_px[y * w..(y + 1) * w];
+                let mut x = 0usize;
+                while x < w && ((dbx + (x as u32)) & 7) != 0 {
+                    let p = vram_words[row.word_addr(dbx + (x as u32))];
+                    dst_row[x] = [p[0], p[1], p[2], 0xFF];
+                    x += 1;
+                }
+                while x + 8 <= w {
+                    let base = row.block_col_base(dbx + (x as u32));
+                    for k in 0..8 {
+                        let p = vram_words[base + row.col(k)];
+                        dst_row[x + k] = [p[0], p[1], p[2], 0xFF];
+                    }
+                    x += 8;
+                }
+                while x < w {
+                    let p = vram_words[row.word_addr(dbx + (x as u32))];
+                    dst_row[x] = [p[0], p[1], p[2], 0xFF];
+                    x += 1;
+                }
+            }
+        }
+        Psm::Ct16 | Psm::Ct16S => {
+            for y in 0..h {
+                let row = RowCt16::new(base_blocks, fbw, dby + (y as u32), circuit.psm);
+                let dst_row = &mut out_px[y * w..(y + 1) * w];
+                for (x, dst) in dst_row.iter_mut().enumerate() {
+                    let (waddr, shift) = row.word_and_shift(dbx + (x as u32));
+                    let word = u32::from_le_bytes(vram_words[waddr]);
+                    let c = ((word >> shift) & 0xFFFF) as u16;
+                    let r = ((c & 0x001F) as u8) << 3;
+                    let g = (((c >> 5) & 0x001F) as u8) << 3;
+                    let b = (((c >> 10) & 0x001F) as u8) << 3;
+                    *dst = [r, g, b, 0xFF];
+                }
+            }
+        }
+        _ => {
+            for y in 0..h {
+                let sy = dby + (y as u32);
+                let dst_row = &mut out_px[y * w..(y + 1) * w];
+                for (x, dst) in dst_row.iter_mut().enumerate() {
+                    let sx = dbx + (x as u32);
+                    let px = read_fb_rgba32(vram, base_blocks, fbw, circuit.psm, sx, sy);
+                    *dst = [
+                        (px & 0xFF) as u8,
+                        ((px >> 8) & 0xFF) as u8,
+                        ((px >> 16) & 0xFF) as u8,
+                        0xFF,
+                    ];
+                }
+            }
         }
     }
     needed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vram::{VRAM_LEN, write_pixel_raw};
+
+    #[test]
+    fn fast_readout_rgba8_matches_pixel_by_pixel_across_formats_and_wrapping() {
+        let mut vram = vec![0u8; VRAM_LEN];
+        let mut seed = 0x1357_9BDF_2468_ACE0u64;
+        for i in (0..VRAM_LEN).step_by(4) {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let w = (seed >> 32) as u32;
+            vram[i..i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // Explicitly write known pixels across page wrap (fbp=0x1f6, dby=32 -> page 0).
+        write_pixel_raw(&mut vram, 0, 10, Psm::Ct32, 7, 5, 0x8033_2211);
+
+        let circuits = [
+            DisplayCircuit {
+                fbp_pages: 0x1F6,
+                fbw_blocks: 10,
+                psm: Psm::Ct32,
+                dbx: 3,
+                dby: 32,
+                width: 67,
+                height: 19,
+            },
+            DisplayCircuit {
+                fbp_pages: 0x10,
+                fbw_blocks: 8,
+                psm: Psm::Ct24,
+                dbx: 0,
+                dby: 1,
+                width: 64,
+                height: 16,
+            },
+            DisplayCircuit {
+                fbp_pages: 0x0,
+                fbw_blocks: 10,
+                psm: Psm::Ct16,
+                dbx: 5,
+                dby: 2,
+                width: 73,
+                height: 15,
+            },
+            DisplayCircuit {
+                fbp_pages: 0x0,
+                fbw_blocks: 10,
+                psm: Psm::Ct16S,
+                dbx: 0,
+                dby: 1,
+                width: 64,
+                height: 17,
+            },
+        ];
+
+        for circuit in circuits {
+            let n = usize::from(circuit.width) * usize::from(circuit.height) * 4;
+            let mut fast = vec![0u8; n];
+            let mut reference = vec![0u8; n];
+            assert_eq!(readout_rgba8(&vram, circuit, &mut fast), n);
+
+            let base_blocks = u32::from(circuit.fbp_pages) * 32;
+            let fbw = u32::from(circuit.fbw_blocks);
+            let mut dst = 0usize;
+            for y in 0..usize::from(circuit.height) {
+                for x in 0..usize::from(circuit.width) {
+                    let px = read_fb_rgba32(
+                        &vram,
+                        base_blocks,
+                        fbw,
+                        circuit.psm,
+                        u32::from(circuit.dbx) + x as u32,
+                        u32::from(circuit.dby) + y as u32,
+                    );
+                    reference[dst] = (px & 0xFF) as u8;
+                    reference[dst + 1] = ((px >> 8) & 0xFF) as u8;
+                    reference[dst + 2] = ((px >> 16) & 0xFF) as u8;
+                    reference[dst + 3] = 0xFF;
+                    dst += 4;
+                }
+            }
+            assert_eq!(fast, reference, "readout mismatch for {circuit:?}");
+        }
+    }
 }
