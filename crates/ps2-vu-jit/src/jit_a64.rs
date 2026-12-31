@@ -1185,6 +1185,18 @@ impl VuJit {
 
     /// Same as [`Self::run_to_end_with_release`], advancing post-exit FMAC state
     /// directly to `min_commit_at` when `min_commit_at > end`.
+    pub fn run_to_end_with_release_at_from_ee(
+        &mut self,
+        vu: &mut Vu,
+        vf: u8,
+        min_commit_at: Cycle,
+        limit: Cycle,
+    ) -> Option<Cycle> {
+        self.run_to_end_with_release_at(vu, vf, min_commit_at, limit)
+    }
+
+    /// Same as [`Self::run_to_end_with_release`], advancing post-exit FMAC state
+    /// directly to `min_commit_at` when `min_commit_at > end`.
     pub fn run_to_end_with_release_at(
         &mut self,
         vu: &mut Vu,

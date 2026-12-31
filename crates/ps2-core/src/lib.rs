@@ -2657,6 +2657,7 @@ impl BusView<'_> {
         now: Cycle,
         limit: Cycle,
         skip_vif0_check: bool,
+        from_ee_jit: bool,
     ) -> (Cop2Outcome, Cycle) {
         if !skip_vif0_check && self.vif0_has_pending_work() {
             self.catch_up_vif0_before_vu0(now);
@@ -2675,9 +2676,12 @@ impl BusView<'_> {
                 self.vus.vu0.signals.vif_itop = self.vifs.vif0.itop as u16;
                 self.vus.vu0.vu1_running = self.vus.vu1.running;
                 if let Some(jit) = self.vu0_jit.as_deref_mut() {
-                    if let Some(at) =
+                    let release = if from_ee_jit {
+                        jit.run_to_end_with_release_at_from_ee(&mut self.vus.vu0, rd, now, limit)
+                    } else {
                         jit.run_to_end_with_release_at(&mut self.vus.vu0, rd, now, limit)
-                    {
+                    };
+                    if let Some(at) = release {
                         *self.vu0_micro_active = false;
                         let cur_now = at.max(now);
                         if cur_now > self.vus.vu0.at {
@@ -3600,11 +3604,11 @@ impl EeBus for BusView<'_> {
             vu0.at = call_at;
         }
         vu0.start_micro(call_addr);
-        self.signals_dirty = true;
         *self.vu0_micro_active = true;
         self.deadline.earlier(call_at.saturating_add(self.slice_cycles));
-        let res = self.exec_cop2_with_limit_inner(word, rt_value, now, limit, !vif0_pending);
+        let res = self.exec_cop2_with_limit_inner(word, rt_value, now, limit, !vif0_pending, true);
         if self.vus.vu0.running {
+            self.signals_dirty = true;
             self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
         }
         res
@@ -3617,7 +3621,7 @@ impl EeBus for BusView<'_> {
         now: Cycle,
         limit: Cycle,
     ) -> (Cop2Outcome, Cycle) {
-        self.exec_cop2_with_limit_inner(word, rt_value, now, limit, false)
+        self.exec_cop2_with_limit_inner(word, rt_value, now, limit, false, false)
     }
 
     #[cold]

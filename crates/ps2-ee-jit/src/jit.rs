@@ -300,14 +300,14 @@ impl JitContext {
         }
     }
 
-    /// Notes VU0's state after an access that reached VU0 only, and moves `limit` when it
-    /// moved the machine's deadline from `before`. Interrupt lines and the scratchpad's
-    /// DMA are not VU0's to change.
-    fn follow_vu0<B: EeBus>(&mut self, bus: &B, before: Cycle) {
+    /// Notes VU0's state after an access that reached VU0 only, and syncs `end`/`limit`
+    /// to the machine's current deadline (also restoring any temporary `emit_vu0_call`
+    /// clamp once VU0 finishes). Interrupt lines and scratchpad DMA are not VU0's to change.
+    fn follow_vu0<B: EeBus>(&mut self, bus: &B, _before: Cycle) {
         self.vu0_busy = bus.vu0_busy();
-        let deadline = bus.jit_signal_state().1;
-        if deadline != before {
-            self.follow_deadline(deadline);
+        let want = self.hard_cap.min(bus.jit_signal_state().1);
+        if want != self.end {
+            self.set_end(want);
         }
     }
 
@@ -7415,7 +7415,6 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         // SAFETY: `bus_ptr` points to `B` for `run_slice`, and `vu0_call_due` was just consumed.
         let bus = unsafe { &mut *ctx.bus_ptr.cast::<B>() };
         ctx.flush_vu0_fdiv(bus);
-        let before_deadline = bus.jit_signal_state().1;
         let rt_val = if rs == 5 {
             let rt_idx = Word(raw_word).rt();
             if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() }
@@ -7433,7 +7432,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         if adv > 0 {
             ctx.stall_delta = adv;
             if matches!(outcome, Cop2Outcome::Stalled) && cur_now >= eff_end {
-                ctx.follow_vu0(bus, before_deadline);
+                ctx.follow_vu0(bus, 0);
                 return 2;
             }
         }
@@ -7464,7 +7463,7 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
             | Cop2Outcome::Branch { .. }
             | Cop2Outcome::UnknownControlReg { .. } => 1,
         };
-        ctx.follow_vu0(bus, before_deadline);
+        ctx.follow_vu0(bus, 0);
         return status;
     }
 
