@@ -2552,8 +2552,32 @@ impl EeJit {
 
         // Out-of-line COP2 slow-path helper stubs (VU0 busy / exp==255 fallback).
         for cstub in core::mem::take(&mut guards.cop2_cold) {
+            let lbl_helper_post_flush = self.asm.new_label();
+            if let Some((lbl_sync, lbl_inline, unless)) = cstub.sync_retry {
+                // Drain VU0 via `VNOP` (`0x4A00_02FF`) and jump back into the
+                // inline SSE2 path instead of executing the vector op in the
+                // Rust software float interpreter.
+                self.asm.bind(lbl_sync);
+                ra.emit_flush_mask(&mut self.asm, cstub.dirty_before);
+                self.asm.mov_rr64(ABI_ARG0, Reg::Rbp);
+                self.asm.mov_ri32(ABI_ARG1, 0x4A00_02FF);
+                self.asm.lea_mem(ABI_ARG2, Reg::R13, cstub.cycles_before);
+                self.asm.call_mem(Reg::Rbp, OFF_COP2_HELPER);
+                self.asm.cmp_ri32(Reg::Rax, 1);
+                self.asm.jcc(Cc::E, cstub.slow_helper);
+                self.asm.cmp_ri32(Reg::Rax, 2);
+                self.asm.jcc(Cc::E, cstub.stall_limit);
+                self.asm.mov_rm64(Reg::Rdx, Reg::Rbp, OFF_STALL_DELTA);
+                self.asm.add_rr64(Reg::R13, Reg::Rdx);
+                self.asm.mov_rm64(Reg::R14, Reg::Rbp, OFF_LIMIT);
+                self.asm.test_mi8(Reg::Rbp, OFF_VU0_BUSY, unless);
+                self.asm.jcc(Cc::Ne, lbl_helper_post_flush);
+                ra.emit_reload_mask(&mut self.asm, cstub.valid_after & CALLER_SAVED_SLOT_MASK);
+                self.asm.jmp(lbl_inline);
+            }
             self.asm.bind(cstub.label);
             ra.emit_flush_mask(&mut self.asm, cstub.dirty_before);
+            self.asm.bind(lbl_helper_post_flush);
             self.asm.mov_rr64(ABI_ARG0, Reg::Rbp);
             self.asm.mov_ri32(ABI_ARG1, cstub.word);
             self.asm.lea_mem(ABI_ARG2, Reg::R13, cstub.cycles_before);
@@ -2760,6 +2784,10 @@ struct BlockGuards {
 
 struct ColdCop2Stub {
     label: Label,
+    /// Optional `(lbl_sync, lbl_inline, unless)` busy-sync entry that drains
+    /// VU0 via `VNOP` and retries the inline SSE2 path instead of falling back
+    /// to Rust software float.
+    sync_retry: Option<(Label, Label, u8)>,
     lbl_done: Label,
     slow_helper: Label,
     stall_limit: Label,
@@ -4354,20 +4382,28 @@ fn emit_inline_insn(
                 let dirty_before = ra.current_dirty_mask();
                 let lbl_helper = a.new_label();
                 let lbl_cop2_done = a.new_label();
-                let is_fdiv_op = fmt >= 0x10
-                    && (w.0 & 0x3F) >= 0x3C
-                    && matches!(
-                        ((w.0 & 3) | (((w.0 >> 6) & 0x1F) << 2)) as u8,
-                        0x38..=0x3A
-                    );
-                let is_vwaitq = fmt >= 0x10
-                    && (w.0 & 0x3F) >= 0x3C
-                    && (((w.0 & 3) | (((w.0 >> 6) & 0x1F) << 2)) as u8) == 0x3B;
+                let func = (w.0 & 0x3F) as u8;
+                let op2 = (func & 3) | ((((w.0 >> 6) & 0x1F) as u8) << 2);
+                let is_fdiv_op = fmt >= 0x10 && func >= 0x3C && matches!(op2, 0x38..=0x3A);
+                let is_vwaitq = fmt >= 0x10 && func >= 0x3C && op2 == 0x3B;
+                let is_vnop = fmt >= 0x10 && func >= 0x3C && op2 == 0x2F;
+                let sync_retry = if fmt >= 0x10
+                    && !is_vcallms(w.0)
+                    && !is_fdiv_op
+                    && !is_vwaitq
+                    && !is_vnop
+                    && (unless == VU0_RUNS || unless == (VU0_RUNS | VU0_DIVIDES))
+                {
+                    Some((a.new_label(), a.new_label(), unless))
+                } else {
+                    None
+                };
+                let busy_target = sync_retry.map_or(lbl_helper, |(lbl_sync, _, _)| lbl_sync);
                 if (unless & VU0_DIVIDES) != 0 && !is_vcallms(w.0) && fmt != 0x06 {
                     let other_busy = unless & !VU0_DIVIDES;
                     if other_busy != 0 {
                         a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, other_busy);
-                        a.jcc(Cc::Ne, lbl_helper);
+                        a.jcc(Cc::Ne, busy_target);
                     }
                     emit_vu0_fdiv_commit_inline(
                         a,
@@ -4377,7 +4413,10 @@ fn emit_inline_insn(
                     );
                 } else {
                     a.test_mi8(Reg::Rbp, OFF_VU0_BUSY, unless);
-                    a.jcc(Cc::Ne, lbl_helper);
+                    a.jcc(Cc::Ne, busy_target);
+                }
+                if let Some((_, lbl_inline, _)) = sync_retry {
+                    a.bind(lbl_inline);
                 }
                 if is_vcallms(w.0) {
                     emit_vu0_call(a, w.0, cycles_before, lbl_helper);
@@ -4392,6 +4431,7 @@ fn emit_inline_insn(
                 a.bind(lbl_cop2_done);
                 guards.cop2_cold.push(ColdCop2Stub {
                     label: lbl_helper,
+                    sync_retry,
                     lbl_done: lbl_cop2_done,
                     slow_helper,
                     stall_limit,
@@ -7029,7 +7069,8 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
     let gprs = unsafe { core::slice::from_raw_parts_mut(ctx.gpr_ptr, 32) };
 
     // Only `CFC2` and `CTC2` reach other parts than VU0.
-    let control = matches!((raw_word >> 21) & 0x1F, 0x02 | 0x06);
+    let rs = (raw_word >> 21) & 0x1F;
+    let control = matches!(rs, 0x02 | 0x06);
     ctx.stall_delta = 0;
 
     // Fused deferred `VCALLMS` + COP2 execution: start VU0 and resolve the
@@ -7043,8 +7084,12 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         let bus = unsafe { &mut *ctx.bus_ptr.cast::<B>() };
         ctx.flush_vu0_fdiv(bus);
         let before_deadline = bus.jit_signal_state().1;
-        let rt_idx = Word(raw_word).rt();
-        let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
+        let rt_val = if rs == 5 {
+            let rt_idx = Word(raw_word).rt();
+            if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() }
+        } else {
+            [0; 4]
+        };
         let eff_end = if ctx.vu0_slice != 0 {
             ctx.end.min(call_at.saturating_add(ctx.vu0_slice))
         } else {
@@ -7111,8 +7156,12 @@ unsafe extern "C" fn jit_cop2_helper<B: EeBus>(
         ctx.follow_vu0(bus, before.1);
         return 0;
     }
-    let rt_idx = Word(raw_word).rt();
-    let rt_val = if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() };
+    let rt_val = if rs == 5 || rs == 6 {
+        let rt_idx = Word(raw_word).rt();
+        if rt_idx == 0 { [0; 4] } else { gprs[rt_idx].to_u32s() }
+    } else {
+        [0; 4]
+    };
 
     let (outcome, cur_now) = bus.exec_cop2_with_limit(raw_word, rt_val, now, ctx.end);
     let adv = cur_now.saturating_sub(now);
@@ -11003,7 +11052,10 @@ mod tests {
             (VU0_DIVIDES, 6),
             (VU0_FLAGS_DUE, 5),
             (VU0_DIVIDES | VU0_FLAGS_DUE, 9),
-            (VU0_RUNS, 14),
+            // On a mock bus that keeps `VU0_RUNS` permanently pinned, the 5
+            // `sync_retry` macro ops (`VMAXi`, `VMUL`, `VMULq`, `VADDAq`,
+            // `VSUB`) issue a `VNOP` drain probe before falling back to the op.
+            (VU0_RUNS, 19),
         ] {
             let mut bus = Vu0MockBus::new();
             bus.busy = busy;

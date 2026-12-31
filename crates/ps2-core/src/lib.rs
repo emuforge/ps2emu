@@ -2622,11 +2622,12 @@ impl BusView<'_> {
 
     /// Runs VU0 until an `M` bit lets a waiting `QMTC2.I` or `CTC2.I` go on, or its program
     /// ends, and at most to `limit`. Returns the cycle in which `word` goes on.
-    fn advance_vu0_to_release(&mut self, word: u32, limit: Cycle) -> Cycle {
+    fn advance_vu0_to_release(&mut self, word: u32, limit: Cycle, try_release: bool) -> Cycle {
         self.vus.vu0.signals.vif_itop = self.vifs.vif0.itop as u16;
         self.vus.vu0.vu1_running = self.vus.vu1.running;
         let vu0 = &mut self.vus.vu0;
-        if (word >> 21) & 0x1F == 5
+        if try_release
+            && (word >> 21) & 0x1F == 5
             && let Some(jit) = self.vu0_jit.as_deref_mut()
             && let Some(at) = jit.run_to_end_with_release(vu0, (word >> 11) as u8 & 0x1F, limit)
         {
@@ -2646,6 +2647,200 @@ impl BusView<'_> {
             *self.vu0_micro_active = false;
         }
         vu0.at
+    }
+
+    #[inline]
+    fn exec_cop2_with_limit_inner(
+        &mut self,
+        word: u32,
+        rt_value: [u32; 4],
+        now: Cycle,
+        limit: Cycle,
+        skip_vif0_check: bool,
+    ) -> (Cop2Outcome, Cycle) {
+        if !skip_vif0_check && self.vif0_has_pending_work() {
+            self.catch_up_vif0_before_vu0(now);
+        }
+        let mut tried_release = false;
+        // Single-shot VU0 interlock catch-up: when VU0 is running micro-mode and
+        // this COP2 instruction unconditionally interlocks until `!vu0.running`
+        // (`QMFC2.I`, `CFC2.I`, `VCALLMS`, `VCALLMSR`, or any CO=1 macro op) or
+        // until release (`QMTC2.I`), advance VU0 in ONE call up to `limit`,
+        // avoiding a mid-E-bit split and eliminating the second `exec_cop2`.
+        if self.vus.vu0.running && limit > now {
+            let rs = (word >> 21) & 0x1F;
+            if rs == 0x05 && (word & 1) != 0 {
+                tried_release = true;
+                let rd = ((word >> 11) & 0x1F) as u8;
+                self.vus.vu0.signals.vif_itop = self.vifs.vif0.itop as u16;
+                self.vus.vu0.vu1_running = self.vus.vu1.running;
+                if let Some(jit) = self.vu0_jit.as_deref_mut() {
+                    if let Some(at) =
+                        jit.run_to_end_with_release_at(&mut self.vus.vu0, rd, now, limit)
+                    {
+                        *self.vu0_micro_active = false;
+                        let cur_now = at.max(now);
+                        if cur_now > self.vus.vu0.at {
+                            if self.vus.vu0.fmac.is_active() {
+                                let steps = (cur_now - self.vus.vu0.at).min(4);
+                                self.vus.vu0.fmac.advance_by(
+                                    steps,
+                                    &mut self.vus.vu0.mac_flags,
+                                    &mut self.vus.vu0.clip_flags,
+                                    &mut self.vus.vu0.status_flags,
+                                );
+                            }
+                            self.vus.vu0.at = cur_now;
+                        }
+                        self.vus.vu0.interlock_released = false;
+                        if rd != 0 {
+                            self.vus.vu0.vf[usize::from(rd)] = rt_value;
+                        }
+                        return (Cop2Outcome::Completed, cur_now);
+                    }
+                    if !self.vus.vu0.interlock_released && !jit.vu0_has_m_bit(&self.vus.vu0) {
+                        jit.catch_up_until_cop2_ready_at(&mut self.vus.vu0, now, limit, false);
+                        if !self.vus.vu0.running {
+                            *self.vu0_micro_active = false;
+                        }
+                        if self.vus.vu0.running {
+                            return (Cop2Outcome::Stalled, self.vus.vu0.at.max(now));
+                        }
+                        let cur_now = self.vus.vu0.at.max(now);
+                        if cur_now >= limit {
+                            return (Cop2Outcome::Stalled, cur_now);
+                        }
+                        if self.vus.vu0.fdiv.busy {
+                            let outcome = self.exec_cop2(word, rt_value, cur_now);
+                            return (outcome, cur_now);
+                        }
+                        if cur_now > self.vus.vu0.at {
+                            if self.vus.vu0.fmac.is_active() {
+                                let steps = (cur_now - self.vus.vu0.at).min(4);
+                                self.vus.vu0.fmac.advance_by(
+                                    steps,
+                                    &mut self.vus.vu0.mac_flags,
+                                    &mut self.vus.vu0.clip_flags,
+                                    &mut self.vus.vu0.status_flags,
+                                );
+                            }
+                            self.vus.vu0.at = cur_now;
+                        }
+                        self.vus.vu0.interlock_released = false;
+                        if rd != 0 {
+                            self.vus.vu0.vf[usize::from(rd)] = rt_value;
+                        }
+                        return (Cop2Outcome::Completed, cur_now);
+                    }
+                }
+            } else if (matches!(rs, 0x01 | 0x02) && (word & 1) != 0) || (rs & 0x10) != 0 {
+                let func = word & 0x3F;
+                let op2 = (func & 3) | (((word >> 6) & 0x1F) << 2);
+                let wait_fdiv = (rs & 0x10) != 0 && func >= 0x3C && matches!(op2, 0x38..=0x3B);
+                self.vus.vu0.signals.vif_itop = self.vifs.vif0.itop as u16;
+                self.vus.vu0.vu1_running = self.vus.vu1.running;
+                if let Some(jit) = self.vu0_jit.as_deref_mut() {
+                    jit.catch_up_until_cop2_ready_at(&mut self.vus.vu0, now, limit, wait_fdiv);
+                } else {
+                    while self.vus.vu0.at < limit
+                        && (self.vus.vu0.running || (wait_fdiv && self.vus.vu0.fdiv.busy))
+                    {
+                        self.vus.vu0.step_one_cycle();
+                    }
+                }
+                if !self.vus.vu0.running {
+                    *self.vu0_micro_active = false;
+                }
+                if self.vus.vu0.running || (wait_fdiv && self.vus.vu0.fdiv.busy) {
+                    return (Cop2Outcome::Stalled, self.vus.vu0.at.max(now));
+                }
+                let cur_now = self.vus.vu0.at.max(now);
+                if cur_now >= limit {
+                    return (Cop2Outcome::Stalled, cur_now);
+                }
+                if !self.vus.vu0.fdiv.busy {
+                    if cur_now > self.vus.vu0.at {
+                        if self.vus.vu0.fmac.is_active() {
+                            let steps = (cur_now - self.vus.vu0.at).min(4);
+                            self.vus.vu0.fmac.advance_by(
+                                steps,
+                                &mut self.vus.vu0.mac_flags,
+                                &mut self.vus.vu0.clip_flags,
+                                &mut self.vus.vu0.status_flags,
+                            );
+                        }
+                        self.vus.vu0.at = cur_now;
+                    }
+                    if rs == 0x01 {
+                        let rd = ((word >> 11) & 0x1F) as usize;
+                        let value = if rd == 0 {
+                            [
+                                ps2_vu::float::POS_ZERO,
+                                ps2_vu::float::POS_ZERO,
+                                ps2_vu::float::POS_ZERO,
+                                ps2_vu::float::ONE,
+                            ]
+                        } else {
+                            self.vus.vu0.vf[rd]
+                        };
+                        return (
+                            Cop2Outcome::WriteGpr { rt: ((word >> 16) & 0x1F) as u8, value },
+                            cur_now,
+                        );
+                    }
+                    if rs == 0x02 {
+                        let rd = ((word >> 11) & 0x1F) as usize;
+                        let val = match rd {
+                            0 => Some(0i32),
+                            1..=15 => Some(i32::from(self.vus.vu0.vi[rd])),
+                            16 => Some(i32::from(self.vus.vu0.status_flags & 0x0FFF)),
+                            17 => Some(i32::from(self.vus.vu0.mac_flags)),
+                            18 => Some((self.vus.vu0.clip_flags & 0x00FF_FFFF) as i32),
+                            21 => Some(self.vus.vu0.i as i32),
+                            22 => Some(self.vus.vu0.q as i32),
+                            _ => None,
+                        };
+                        if let Some(value) = val {
+                            return (
+                                Cop2Outcome::WriteGpr32 { rt: ((word >> 16) & 0x1F) as u8, value },
+                                cur_now,
+                            );
+                        }
+                    }
+                    if (word >> 25) == 0x25 && func == 0x38 {
+                        let byte_addr = (((word >> 6) & 0x7FFF) as u16).wrapping_mul(8);
+                        self.vus.vu0.start_micro(byte_addr);
+                        self.signals_dirty = true;
+                        *self.vu0_micro_active = true;
+                        self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
+                        return (Cop2Outcome::Completed, cur_now);
+                    }
+                    if (rs & 0x10) != 0 && func >= 0x3C && matches!(op2, 0x2F | 0x3B) {
+                        return (Cop2Outcome::Completed, cur_now);
+                    }
+                }
+                let outcome = self.exec_cop2(word, rt_value, cur_now);
+                return (outcome, cur_now);
+            }
+        }
+        let mut cur_now = now;
+        let mut outcome = self.exec_cop2(word, rt_value, cur_now);
+        if matches!(outcome, Cop2Outcome::Stalled) && limit > cur_now {
+            // `QMTC2.I` and `CTC2.I`
+            let until_released = matches!((word >> 21) & 0x1F, 5 | 6) && (word & 1) != 0;
+            let next_now = if until_released {
+                self.advance_vu0_to_release(word, limit, !tried_release).max(cur_now)
+            } else {
+                self.cop2_stall_advance(cur_now, limit)
+            };
+            if next_now > cur_now {
+                cur_now = next_now;
+                if cur_now < limit {
+                    outcome = self.exec_cop2(word, rt_value, cur_now);
+                }
+            }
+        }
+        (outcome, cur_now)
     }
 
     /// Catches up VU1 to `now` on access to VU1 memory or VIF1 registers.
@@ -3385,7 +3580,8 @@ impl EeBus for BusView<'_> {
         now: Cycle,
         limit: Cycle,
     ) -> (Cop2Outcome, Cycle) {
-        if self.vif0_has_pending_work() {
+        let vif0_pending = self.vif0_has_pending_work();
+        if vif0_pending {
             self.catch_up_vif0_before_vu0(call_at);
         }
         if self.vus.vu0.running {
@@ -3407,7 +3603,7 @@ impl EeBus for BusView<'_> {
         self.signals_dirty = true;
         *self.vu0_micro_active = true;
         self.deadline.earlier(call_at.saturating_add(self.slice_cycles));
-        let res = self.exec_cop2_with_limit(word, rt_value, now, limit);
+        let res = self.exec_cop2_with_limit_inner(word, rt_value, now, limit, !vif0_pending);
         if self.vus.vu0.running {
             self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
         }
@@ -3421,191 +3617,7 @@ impl EeBus for BusView<'_> {
         now: Cycle,
         limit: Cycle,
     ) -> (Cop2Outcome, Cycle) {
-        if self.vif0_has_pending_work() {
-            self.catch_up_vif0_before_vu0(now);
-        }
-        // Single-shot VU0 interlock catch-up: when VU0 is running micro-mode and
-        // this COP2 instruction unconditionally interlocks until `!vu0.running`
-        // (`QMFC2.I`, `CFC2.I`, `VCALLMS`, `VCALLMSR`, or any CO=1 macro op),
-        // advance VU0 in ONE call up to `limit`, avoiding a mid-E-bit split
-        // (`now` landing 1 cycle before E-bit completion) and eliminating the
-        // second `exec_cop2` + interpreter fallback!
-        if self.vus.vu0.running && limit > now {
-            let rs = (word >> 21) & 0x1F;
-            let interlocks_until_done =
-                (matches!(rs, 0x01 | 0x02) && (word & 1) != 0) || (rs & 0x10) != 0;
-            if interlocks_until_done {
-                let func = word & 0x3F;
-                let op2 = (func & 3) | (((word >> 6) & 0x1F) << 2);
-                let wait_fdiv = (rs & 0x10) != 0 && func >= 0x3C && matches!(op2, 0x38..=0x3B);
-                self.vus.vu0.signals.vif_itop = self.vifs.vif0.itop as u16;
-                self.vus.vu0.vu1_running = self.vus.vu1.running;
-                if let Some(jit) = self.vu0_jit.as_deref_mut() {
-                    jit.catch_up_until_cop2_ready_at(&mut self.vus.vu0, now, limit, wait_fdiv);
-                } else {
-                    while self.vus.vu0.at < limit
-                        && (self.vus.vu0.running || (wait_fdiv && self.vus.vu0.fdiv.busy))
-                    {
-                        self.vus.vu0.step_one_cycle();
-                    }
-                }
-                if !self.vus.vu0.running {
-                    *self.vu0_micro_active = false;
-                }
-                if self.vus.vu0.running || (wait_fdiv && self.vus.vu0.fdiv.busy) {
-                    return (Cop2Outcome::Stalled, self.vus.vu0.at.max(now));
-                }
-                let cur_now = self.vus.vu0.at.max(now);
-                if cur_now >= limit {
-                    return (Cop2Outcome::Stalled, cur_now);
-                }
-                if !self.vus.vu0.fdiv.busy {
-                    if cur_now > self.vus.vu0.at {
-                        if self.vus.vu0.fmac.is_active() {
-                            let steps = (cur_now - self.vus.vu0.at).min(4);
-                            self.vus.vu0.fmac.advance_by(
-                                steps,
-                                &mut self.vus.vu0.mac_flags,
-                                &mut self.vus.vu0.clip_flags,
-                                &mut self.vus.vu0.status_flags,
-                            );
-                        }
-                        self.vus.vu0.at = cur_now;
-                    }
-                    if rs == 0x01 {
-                        let rd = ((word >> 11) & 0x1F) as usize;
-                        let value = if rd == 0 {
-                            [
-                                ps2_vu::float::POS_ZERO,
-                                ps2_vu::float::POS_ZERO,
-                                ps2_vu::float::POS_ZERO,
-                                ps2_vu::float::ONE,
-                            ]
-                        } else {
-                            self.vus.vu0.vf[rd]
-                        };
-                        return (
-                            Cop2Outcome::WriteGpr { rt: ((word >> 16) & 0x1F) as u8, value },
-                            cur_now,
-                        );
-                    }
-                    if rs == 0x02 {
-                        let rd = ((word >> 11) & 0x1F) as usize;
-                        let val = match rd {
-                            0 => Some(0i32),
-                            1..=15 => Some(i32::from(self.vus.vu0.vi[rd])),
-                            16 => Some(i32::from(self.vus.vu0.status_flags & 0x0FFF)),
-                            17 => Some(i32::from(self.vus.vu0.mac_flags)),
-                            18 => Some((self.vus.vu0.clip_flags & 0x00FF_FFFF) as i32),
-                            21 => Some(self.vus.vu0.i as i32),
-                            22 => Some(self.vus.vu0.q as i32),
-                            _ => None,
-                        };
-                        if let Some(value) = val {
-                            return (
-                                Cop2Outcome::WriteGpr32 { rt: ((word >> 16) & 0x1F) as u8, value },
-                                cur_now,
-                            );
-                        }
-                    }
-                    if (word >> 25) == 0x25 && func == 0x38 {
-                        let byte_addr = (((word >> 6) & 0x7FFF) as u16).wrapping_mul(8);
-                        self.vus.vu0.start_micro(byte_addr);
-                        self.signals_dirty = true;
-                        *self.vu0_micro_active = true;
-                        self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
-                        return (Cop2Outcome::Completed, cur_now);
-                    }
-                    if (rs & 0x10) != 0 && func >= 0x3C && matches!(op2, 0x2F | 0x3B) {
-                        return (Cop2Outcome::Completed, cur_now);
-                    }
-                }
-                let outcome = self.exec_cop2(word, rt_value, cur_now);
-                return (outcome, cur_now);
-            }
-            if rs == 0x05 && (word & 1) != 0 {
-                let rd = ((word >> 11) & 0x1F) as u8;
-                self.vus.vu0.signals.vif_itop = self.vifs.vif0.itop as u16;
-                self.vus.vu0.vu1_running = self.vus.vu1.running;
-                if let Some(jit) = self.vu0_jit.as_deref_mut() {
-                    if let Some(at) =
-                        jit.run_to_end_with_release_at(&mut self.vus.vu0, rd, now, limit)
-                    {
-                        *self.vu0_micro_active = false;
-                        let cur_now = at.max(now);
-                        if cur_now > self.vus.vu0.at {
-                            if self.vus.vu0.fmac.is_active() {
-                                let steps = (cur_now - self.vus.vu0.at).min(4);
-                                self.vus.vu0.fmac.advance_by(
-                                    steps,
-                                    &mut self.vus.vu0.mac_flags,
-                                    &mut self.vus.vu0.clip_flags,
-                                    &mut self.vus.vu0.status_flags,
-                                );
-                            }
-                            self.vus.vu0.at = cur_now;
-                        }
-                        self.vus.vu0.interlock_released = false;
-                        if rd != 0 {
-                            self.vus.vu0.vf[usize::from(rd)] = rt_value;
-                        }
-                        return (Cop2Outcome::Completed, cur_now);
-                    }
-                    if !self.vus.vu0.interlock_released && !jit.vu0_has_m_bit(&self.vus.vu0) {
-                        jit.catch_up_until_cop2_ready_at(&mut self.vus.vu0, now, limit, false);
-                        if !self.vus.vu0.running {
-                            *self.vu0_micro_active = false;
-                        }
-                        if self.vus.vu0.running {
-                            return (Cop2Outcome::Stalled, self.vus.vu0.at.max(now));
-                        }
-                        let cur_now = self.vus.vu0.at.max(now);
-                        if cur_now >= limit {
-                            return (Cop2Outcome::Stalled, cur_now);
-                        }
-                        if self.vus.vu0.fdiv.busy {
-                            let outcome = self.exec_cop2(word, rt_value, cur_now);
-                            return (outcome, cur_now);
-                        }
-                        if cur_now > self.vus.vu0.at {
-                            if self.vus.vu0.fmac.is_active() {
-                                let steps = (cur_now - self.vus.vu0.at).min(4);
-                                self.vus.vu0.fmac.advance_by(
-                                    steps,
-                                    &mut self.vus.vu0.mac_flags,
-                                    &mut self.vus.vu0.clip_flags,
-                                    &mut self.vus.vu0.status_flags,
-                                );
-                            }
-                            self.vus.vu0.at = cur_now;
-                        }
-                        self.vus.vu0.interlock_released = false;
-                        if rd != 0 {
-                            self.vus.vu0.vf[usize::from(rd)] = rt_value;
-                        }
-                        return (Cop2Outcome::Completed, cur_now);
-                    }
-                }
-            }
-        }
-        let mut cur_now = now;
-        let mut outcome = self.exec_cop2(word, rt_value, cur_now);
-        if matches!(outcome, Cop2Outcome::Stalled) && limit > cur_now {
-            // `QMTC2.I` and `CTC2.I`
-            let until_released = matches!((word >> 21) & 0x1F, 5 | 6) && (word & 1) != 0;
-            let next_now = if until_released {
-                self.advance_vu0_to_release(word, limit).max(cur_now)
-            } else {
-                self.cop2_stall_advance(cur_now, limit)
-            };
-            if next_now > cur_now {
-                cur_now = next_now;
-                if cur_now < limit {
-                    outcome = self.exec_cop2(word, rt_value, cur_now);
-                }
-            }
-        }
-        (outcome, cur_now)
+        self.exec_cop2_with_limit_inner(word, rt_value, now, limit, false)
     }
 
     #[cold]
