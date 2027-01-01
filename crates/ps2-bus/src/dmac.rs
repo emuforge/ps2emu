@@ -757,12 +757,12 @@ fn next_event_for_channel(
         EeChannel::Vif1 | EeChannel::Gif => {
             let irq_watched = (dmac.stat & (1u32 << (16 + ch as u32))) != 0;
             let cpc_watched = (dmac.pcr & (1u32 << (ch as u32))) != 0;
-            if (!irq_watched && !cpc_watched)
-                || (state.mode() == 1 && !state.tag_end && (state.chcr & CHCR_TIE) == 0)
-            {
+            if !irq_watched && !cpc_watched {
                 2048
+            } else if state.mode() == 1 && !state.tag_end && (state.chcr & CHCR_TIE) == 0 {
+                512
             } else if state.qwc > 0 || state.tte_pending {
-                (u64::from(state.qwc) + u64::from(state.tte_pending)).min(2048)
+                (u64::from(state.qwc) + u64::from(state.tte_pending)).min(512)
             } else {
                 1
             }
@@ -928,15 +928,16 @@ pub fn advance_with_masks<P: DmaPeers + ?Sized>(
             cache_dirty = true;
             break;
         }
-        let on_turn = channel_on_turn_runnable(runnable_mask, bus_start + done).and_then(|(ch, s)| {
-            if can_run(dmac, channels, ch) {
-                Some((ch, s))
-            } else {
-                runnable_mask = compute_runnable_mask(active_mask, dmac, channels);
-                cache_dirty = true;
-                channel_on_turn_runnable(runnable_mask, bus_start + done)
-            }
-        });
+        let on_turn =
+            channel_on_turn_runnable(runnable_mask, bus_start + done).and_then(|(ch, s)| {
+                if can_run(dmac, channels, ch) {
+                    Some((ch, s))
+                } else {
+                    runnable_mask = compute_runnable_mask(active_mask, dmac, channels);
+                    cache_dirty = true;
+                    channel_on_turn_runnable(runnable_mask, bus_start + done)
+                }
+            });
         let Some((ch, shared)) = on_turn else {
             let cur_bus = bus_start + done;
             let ee_now = Domain::BUS.ee_at(cur_bus);
@@ -1181,7 +1182,7 @@ fn step_data<P: DmaPeers + ?Sized>(
 
     // Fast path for the overwhelmingly common external linear RAM `ToPeer`
     // transfer (non-SPR, non-MFIFO, non-interleave): skip SQWC/RBSR/RBOR
-    // decoding and keep the hot `dmac::advance_with_mask` body compact in L1i.
+    // decoding and keep the hot `dmac::advance_with_masks` body compact in L1i.
     if !is_interleave
         && dir == Direction::ToPeer
         && !matches!(ch, EeChannel::SprFrom | EeChannel::SprTo)

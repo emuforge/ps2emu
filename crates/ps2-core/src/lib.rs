@@ -2488,18 +2488,35 @@ impl BusView<'_> {
 
     /// Forwards any pending IOP interrupt lines from GS/SPU2/CDVD/SIO2 into `ps2-iop`.
     fn forward_iop_irqs(&mut self) {
-        self.iop.raised |= self.gs.take_iop_irqs()
+        let new_lines = self.gs.take_iop_irqs()
             | self.spu2.take_irqs().take()
             | self.cdvd.take_irqs().take()
             | self.sio2.take_irqs().take();
+        if new_lines != 0 {
+            self.iop.raised |= new_lines;
+            if self.iop_active
+                && (self.iop.raised & self.iop.i_mask) != 0
+                && (self.iop.i_ctrl & 1) != 0
+            {
+                self.deadline.earlier(self.iop.at.saturating_add(8));
+            }
+        }
     }
 
     /// Pumps VIF actions, VU1 PATH1, and GIF PATH3 into the GS and tightens
     /// the deadline for any newly runnable part.
     fn pump_graphics_pipeline(&mut self, now: Cycle) {
+        let vu0_code_gen_before = self.vus.vu0.code_gen;
         sync_vif_and_vu_signals(self.vus, self.vifs, self.gif);
         drain_vif_actions(&mut self.vifs.vif0, &mut self.vus.vu0, self.gif, self.gs, now);
         drain_vif_actions(&mut self.vifs.vif1, &mut self.vus.vu1, self.gif, self.gs, now);
+        if (self.vus.vu0.code_gen != vu0_code_gen_before
+            || self.vus.vu0.running
+            || self.vif0_has_pending_work())
+            && let Some(jit) = self.vu0_jit.as_deref_mut()
+        {
+            jit.clear_direct_ready();
+        }
         if self.vus.vu0.running {
             *self.vu0_micro_active = true;
             self.deadline.earlier(self.vus.vu0.at.saturating_add(self.slice_cycles));
@@ -3264,8 +3281,7 @@ impl BusView<'_> {
                                 jit.clear_direct_ready();
                             }
                             if self.iop_active
-                                && (self.iop.channels[IopChannel::Sif1 as usize].chcr
-                                    & 0x0100_0000)
+                                && (self.iop.channels[IopChannel::Sif1 as usize].chcr & 0x0100_0000)
                                     != 0
                                 && self.sif.iop_dreq_ready(ps2_sif::Port::Sif1)
                             {
@@ -4987,9 +5003,7 @@ impl Machine {
         let waiting_mask = self.bus.dma_waiting_mask();
         let need_poll = if waiting_mask == 0 {
             false
-        } else if external_peers.is_none()
-            && waiting_mask == (1u16 << (EeChannel::Sif0 as u16))
-        {
+        } else if external_peers.is_none() && waiting_mask == (1u16 << (EeChannel::Sif0 as u16)) {
             // Fast-skip polling when only SIF0 is parked waiting on IOP->EE RPCs
             // and the SIF0 FIFO is still empty (avoids redundant peer construction
             // and deadline recomputation on every IOP/gfx/VU0 catch-up).
@@ -5034,8 +5048,7 @@ impl Machine {
                     woke = self.bus.poll_dma_peers(now, &mut internal);
                 }
             }
-            let polled_gfx =
-                need_poll && (waiting_mask & ((1 << 0) | (1 << 1) | (1 << 2))) != 0;
+            let polled_gfx = need_poll && (waiting_mask & ((1 << 0) | (1 << 1) | (1 << 2))) != 0;
             if woke {
                 bus_touched = true;
             }

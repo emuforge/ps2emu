@@ -688,6 +688,16 @@ fn refresh_frame_after_host_transition(shared: &Shared, machine: &mut Machine) {
     }
 
     #[cfg(unix)]
+    if shared.sharing_disable_req.swap(false, Ordering::AcqRel) {
+        if let Some(backend) = machine.gs.backend_mut()
+            && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGsBackend>()
+        {
+            vk.disable_sharing();
+        }
+        shared.sharing_enabled.store(false, Ordering::Release);
+    }
+
+    #[cfg(unix)]
     if shared.sharing_enabled.load(Ordering::Acquire) {
         let (circuit, interlaced, odd) = machine.gs.prepare_display_backend();
         if let Some(backend) = machine.gs.backend_mut()
@@ -700,16 +710,18 @@ fn refresh_frame_after_host_transition(shared: &Shared, machine: &mut Machine) {
                 Ok(Some(present)) => {
                     let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
                     frame.enqueue_shared_present(present);
+                    return;
                 }
-                Ok(None) => {}
+                Ok(None) => return,
                 Err(e) => {
                     log::warn!("pictures are copied from now on: {e}");
                     shared.sharing_enabled.store(false, Ordering::Release);
                     vk.disable_sharing();
                 }
             }
+        } else {
+            return;
         }
-        return;
     }
 
     let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);

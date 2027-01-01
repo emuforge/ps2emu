@@ -86,7 +86,7 @@ catches up, so no clock can drift. Time is counted in EE cycles everywhere, on t
   processor's RAM, a vector unit's memory or registers), and at least once per slice. **What one of them does
   to another part is seen at most one slice late.** This is the one place where the design is not exact. How
   short a slice has to be is **not known**: custom SIF ELFs, ps2autotests' VU tests and games will settle it,
-  and the value goes here with the test that set it. The defaults, in EE cycles, are 4,096 for VU0, 8,192 for the
+  and the value goes here with the test that set it. The defaults, in EE cycles, are 4,096 for VU0, 32,768 for the
   I/O processor, and 256 for VU1 while it runs with the DMAC (`GfxMode::Lockstep` and the interpreters). With 4,096
   for VU1, a game that sends many short programs took 99 % of a field to draw a picture instead of 65 %, and made one
   every two fields.
@@ -115,9 +115,12 @@ stays with the EE. The two sides share no memory.
 - **What goes over.** The DMAC's bursts for VIF1 and PATH3 are copied out of memory when they are read, and
   each burst and register write carries its simulated time. A batch ends every 8,192 cycles while there is work.
   It goes over at once while the worker is awake. While it sleeps, up to 3 go over together, for one wake-up.
-- **What comes back.** The answer to a batch is taken 4 batches later, or 64 when neither VIF1 nor SIGNAL or
-  FINISH can interrupt the EE. The EE waits there if the worker is behind. So an event reaches the EE late by a
-  simulated time that does not depend on the host.
+- **What comes back.** The answer to a batch is taken 4 batches later (`LAG = 4`) when VIF1 or SIGNAL can
+  interrupt the EE (`WatchMode::Tight`), 32 batches later (`FINISH_LAG = 32`) when only FINISH is watched
+  (`WatchMode::FinishOnly`, letting the EE pipeline across multi-pass scenes without stalling on every batch),
+  or 64 (`FAR_LAG = 64`) when none of VIF1, SIGNAL, or FINISH can interrupt the EE (`WatchMode::None`).
+  The EE waits there if the worker is behind. So an event reaches the EE late by a simulated time that does
+  not depend on the host.
 - **DMA end** comes when the data has left memory, with up to 65,536 quadwords waiting in front of each of VIF1
   and PATH3. A burst names how much of the other stream has to be taken before it, which keeps their order.
 - **Known gap: two errors that nearly cancel.** An interrupt for SIGNAL or FINISH reaches the EE up to 5 batches late,

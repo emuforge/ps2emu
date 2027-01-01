@@ -1737,8 +1737,11 @@ impl VuJit {
             if cur.hash == hash && cur.code_snapshot.as_slice() == code {
                 self.ctx.dispatch_ptr = cur.dispatch.as_ptr();
                 self.ctx.short_dispatch_ptr = cur.short_dispatch.as_ptr();
-                self.ctx.vu_direct_slots_ptr =
-                    if self.unit == Unit::Vu0 { cur.direct_slots.as_ptr() } else { core::ptr::null() };
+                self.ctx.vu_direct_slots_ptr = if self.unit == Unit::Vu0 {
+                    cur.direct_slots.as_ptr()
+                } else {
+                    core::ptr::null()
+                };
                 return;
             }
             if let Some(idx) = self
@@ -1754,8 +1757,11 @@ impl VuJit {
                 self.active_reads_status = prog.code_reads_status;
                 self.ctx.dispatch_ptr = prog.dispatch.as_ptr();
                 self.ctx.short_dispatch_ptr = prog.short_dispatch.as_ptr();
-                self.ctx.vu_direct_slots_ptr =
-                    if self.unit == Unit::Vu0 { prog.direct_slots.as_ptr() } else { core::ptr::null() };
+                self.ctx.vu_direct_slots_ptr = if self.unit == Unit::Vu0 {
+                    prog.direct_slots.as_ptr()
+                } else {
+                    core::ptr::null()
+                };
                 return;
             }
         }
@@ -1931,6 +1937,24 @@ impl VuJit {
         min_commit_at: Cycle,
         limit: Cycle,
     ) -> Option<Cycle> {
+        #[cfg(debug_assertions)]
+        {
+            let mut mxcsr = 0u32;
+            // SAFETY: `stmxcsr` stores the calling thread's 32-bit SSE MXCSR
+            // register into `mxcsr`; all x86_64 CPUs support SSE.
+            unsafe {
+                std::arch::asm!(
+                    "stmxcsr [{}]",
+                    in(reg) &mut mxcsr,
+                    options(nostack, preserves_flags),
+                );
+            }
+            debug_assert_eq!(
+                mxcsr & !0x3F,
+                VU_MXCSR,
+                "run_to_end_with_release_at_from_ee requires host MXCSR == VU_MXCSR"
+            );
+        }
         self.run_to_end_with_release_at_inner(vu, vf, min_commit_at, limit, true)
     }
 
@@ -2467,11 +2491,8 @@ impl VuJit {
             vu.vi_branch_delay_val = 0;
         }
         let has_clip_pending = (flags & REL_USES_CLIP) != 0 && self.ctx.clip_p_at[0] != u64::MAX;
-        let commit_at = if !has_clip_pending && min_commit_at > end_at {
-            min_commit_at
-        } else {
-            end_at
-        };
+        let commit_at =
+            if !has_clip_pending && min_commit_at > end_at { min_commit_at } else { end_at };
         vu.at = commit_at;
         if any_haz {
             let delta = commit_at.saturating_sub(start_at);
@@ -5083,53 +5104,53 @@ fn emit_commit_all_pending(a: &mut Asm) {
     a.bind(lbl_no_clip);
 }
 
-    /// Emits inline x86_64 code draining `mac_p_at[k] <= R9` (or all if `all = true`)
-    /// and `clip_p_at[3..0]` in `Rbp = vu_ctx` into `Vu`, resetting drained slots.
-    /// Clobbers `Rax`, `Rcx`, `Rdx`, `R8`, `R10`; preserves `Rbp`, `Rbx`, `R9`, `R12..R14`, `Rsi`, `Rdi`.
-    fn emit_drain_pending_le_r9(a: &mut Asm) {
-        a.mov_mi32(Reg::Rbp, OFF_EXIT_WRITES, 0);
+/// Emits inline x86_64 code draining `mac_p_at[k] <= R9` and all pending
+/// `clip_p_at[3..0]` in `Rbp = vu_ctx` into `Vu`, resetting drained slots.
+/// Clobbers `Rax`, `Rcx`, `Rdx`, `R8`, `R10`; preserves `Rbp`, `Rbx`, `R9`, `R12..R14`, `Rsi`, `Rdi`.
+fn emit_drain_pending_le_r9(a: &mut Asm) {
+    a.mov_mi32(Reg::Rbp, OFF_EXIT_WRITES, 0);
 
-        let lbl_no_mac = a.new_label();
-        a.cmp_mi64(Reg::Rbp, OFF_MAC_P_AT, -1);
-        a.jcc(Cc::E, lbl_no_mac);
-        for k in (0..4i32).rev() {
-            let lbl_skip = a.new_label();
-            a.mov_rm64(Reg::R8, Reg::Rbp, OFF_MAC_P_AT + k * 8);
-            a.cmp_ri64(Reg::R8, -1);
-            a.jcc(Cc::E, lbl_skip);
-            a.cmp_rr64(Reg::R8, Reg::R9);
-            a.jcc(Cc::A, lbl_skip);
-            a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_MAC_P_VAL + k * 4);
-            a.mov_mi64_sext32(Reg::Rbp, OFF_MAC_P_AT + k * 8, -1);
-            a.mov_mi32(Reg::Rbp, OFF_MAC_P_VAL + k * 4, 0);
-            emit_commit_vu_mac_eax(a);
-            a.bind(lbl_skip);
-        }
-        a.bind(lbl_no_mac);
-
-        let lbl_no_clip = a.new_label();
-        a.cmp_mi64(Reg::Rbp, OFF_CLIP_P_AT, -1);
-        a.jcc(Cc::E, lbl_no_clip);
-        a.mov_rm64(Reg::R8, Reg::Rbp, OFF_VU_CLIP_PTR);
-        a.mov_rm32(Reg::Rax, Reg::R8, 0);
-        for k in (0..4i32).rev() {
-            let lbl_skip = a.new_label();
-            a.cmp_mi64(Reg::Rbp, OFF_CLIP_P_AT + k * 8, -1);
-            a.jcc(Cc::E, lbl_skip);
-            a.shl_ri32(Reg::Rax, 6);
-            a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_CLIP_P_BITS + k * 4);
-            a.and_ri32(Reg::Rcx, 0x3F);
-            a.or_rr32(Reg::Rax, Reg::Rcx);
-            a.bind(lbl_skip);
-        }
-        a.and_ri32(Reg::Rax, 0x00FF_FFFF);
-        a.mov_mr32(Reg::R8, 0, Reg::Rax);
-        for k in 0..4i32 {
-            a.mov_mi64_sext32(Reg::Rbp, OFF_CLIP_P_AT + k * 8, -1);
-            a.mov_mi32(Reg::Rbp, OFF_CLIP_P_BITS + k * 4, 0);
-        }
-        a.bind(lbl_no_clip);
+    let lbl_no_mac = a.new_label();
+    a.cmp_mi64(Reg::Rbp, OFF_MAC_P_AT, -1);
+    a.jcc(Cc::E, lbl_no_mac);
+    for k in (0..4i32).rev() {
+        let lbl_skip = a.new_label();
+        a.mov_rm64(Reg::R8, Reg::Rbp, OFF_MAC_P_AT + k * 8);
+        a.cmp_ri64(Reg::R8, -1);
+        a.jcc(Cc::E, lbl_skip);
+        a.cmp_rr64(Reg::R8, Reg::R9);
+        a.jcc(Cc::A, lbl_skip);
+        a.mov_rm32(Reg::Rax, Reg::Rbp, OFF_MAC_P_VAL + k * 4);
+        a.mov_mi64_sext32(Reg::Rbp, OFF_MAC_P_AT + k * 8, -1);
+        a.mov_mi32(Reg::Rbp, OFF_MAC_P_VAL + k * 4, 0);
+        emit_commit_vu_mac_eax(a);
+        a.bind(lbl_skip);
     }
+    a.bind(lbl_no_mac);
+
+    let lbl_no_clip = a.new_label();
+    a.cmp_mi64(Reg::Rbp, OFF_CLIP_P_AT, -1);
+    a.jcc(Cc::E, lbl_no_clip);
+    a.mov_rm64(Reg::R8, Reg::Rbp, OFF_VU_CLIP_PTR);
+    a.mov_rm32(Reg::Rax, Reg::R8, 0);
+    for k in (0..4i32).rev() {
+        let lbl_skip = a.new_label();
+        a.cmp_mi64(Reg::Rbp, OFF_CLIP_P_AT + k * 8, -1);
+        a.jcc(Cc::E, lbl_skip);
+        a.shl_ri32(Reg::Rax, 6);
+        a.mov_rm32(Reg::Rcx, Reg::Rbp, OFF_CLIP_P_BITS + k * 4);
+        a.and_ri32(Reg::Rcx, 0x3F);
+        a.or_rr32(Reg::Rax, Reg::Rcx);
+        a.bind(lbl_skip);
+    }
+    a.and_ri32(Reg::Rax, 0x00FF_FFFF);
+    a.mov_mr32(Reg::R8, 0, Reg::Rax);
+    for k in 0..4i32 {
+        a.mov_mi64_sext32(Reg::Rbp, OFF_CLIP_P_AT + k * 8, -1);
+        a.mov_mi32(Reg::Rbp, OFF_CLIP_P_BITS + k * 4, 0);
+    }
+    a.bind(lbl_no_clip);
+}
 
 /// Emits the zero-Rust direct EE->VU0 microprogram bridge trampoline.
 fn emit_direct_from_ee_trampoline(code: &mut CodeMemory, a: &mut Asm) -> Result<*const u8, String> {
@@ -5482,7 +5503,8 @@ fn emit_direct_from_ee_trampoline(code: &mut CodeMemory, a: &mut Asm) -> Result<
     a.ret();
 
     code.align(16);
-    code.push(a.finish()).ok_or_else(|| "failed to allocate vu direct bridge trampoline".to_string())
+    code.push(a.finish())
+        .ok_or_else(|| "failed to allocate vu direct bridge trampoline".to_string())
 }
 
 /// Direct O(1) constant-target `jmp rel32` block chaining for `target_tpc` (8-byte aligned).
@@ -8874,13 +8896,24 @@ fn emit_lower(
                             vfc,
                         );
                         let lbl_nz = a.new_label();
+                        let lbl_fin = a.new_label();
                         let lbl_done = a.new_label();
                         a.test_ri32(Reg::Rax, 0x7F80_0000);
                         a.jcc(Cc::Ne, lbl_nz);
+                        // Zero input: return finite `±FLT_MAX` (never IEEE NaN) in fast-math.
                         a.and_ri32(Reg::Rax, 0x8000_0000);
-                        a.or_ri32(Reg::Rax, 0x7FFF_FFFF);
+                        a.or_ri32(Reg::Rax, 0x7F7F_FFFF);
                         a.jmp(lbl_done);
                         a.bind(lbl_nz);
+                        // PS2 `exp == 0xFF` (`±3.4e38..±6.8e38`, IEEE Inf/NaN): reciprocal
+                        // underflows to signed zero (`±0.0`) under FTZ rather than NaN.
+                        a.mov_rr32(Reg::Rdx, Reg::Rax);
+                        a.and_ri32(Reg::Rdx, 0x7F80_0000);
+                        a.cmp_ri32(Reg::Rdx, 0x7F80_0000);
+                        a.jcc(Cc::Ne, lbl_fin);
+                        a.and_ri32(Reg::Rax, 0x8000_0000);
+                        a.jmp(lbl_done);
+                        a.bind(lbl_fin);
                         a.mov_ri32(Reg::Rdx, ONE);
                         a.movd_xr32(Xmm::Xmm0, Reg::Rdx);
                         a.movd_xr32(Xmm::Xmm1, Reg::Rax);
@@ -8903,12 +8936,17 @@ fn emit_lower(
                         );
                         a.and_ri32(Reg::Rax, 0x7FFF_FFFF);
                         let lbl_nz = a.new_label();
+                        let lbl_fin = a.new_label();
                         let lbl_done = a.new_label();
                         a.test_ri32(Reg::Rax, 0x7F80_0000);
                         a.jcc(Cc::Ne, lbl_nz);
                         a.xor_rr32(Reg::Rax, Reg::Rax);
                         a.jmp(lbl_done);
                         a.bind(lbl_nz);
+                        a.cmp_ri32(Reg::Rax, 0x7F80_0000);
+                        a.jcc(Cc::B, lbl_fin);
+                        a.mov_ri32(Reg::Rax, 0x7F7F_FFFF);
+                        a.bind(lbl_fin);
                         a.movd_xr32(Xmm::Xmm0, Reg::Rax);
                         a.sqrtss_xx(Xmm::Xmm0, Xmm::Xmm0);
                         clamp_max(a, Xmm::Xmm0, Xmm::Xmm1);
@@ -8929,12 +8967,17 @@ fn emit_lower(
                         );
                         a.and_ri32(Reg::Rax, 0x7FFF_FFFF);
                         let lbl_nz = a.new_label();
+                        let lbl_fin = a.new_label();
                         let lbl_done = a.new_label();
                         a.test_ri32(Reg::Rax, 0x7F80_0000);
                         a.jcc(Cc::Ne, lbl_nz);
-                        a.mov_ri32(Reg::Rax, 0x7FFF_FFFF);
+                        a.mov_ri32(Reg::Rax, 0x7F7F_FFFF);
                         a.jmp(lbl_done);
                         a.bind(lbl_nz);
+                        a.cmp_ri32(Reg::Rax, 0x7F80_0000);
+                        a.jcc(Cc::B, lbl_fin);
+                        a.mov_ri32(Reg::Rax, 0x7F7F_FFFF);
+                        a.bind(lbl_fin);
                         a.movd_xr32(Xmm::Xmm1, Reg::Rax);
                         a.sqrtss_xx(Xmm::Xmm1, Xmm::Xmm1);
                         a.mov_ri32(Reg::Rdx, ONE);
@@ -8974,7 +9017,7 @@ fn emit_lower(
                                 let lbl_done = a.new_label();
                                 a.test_ri32(Reg::Rax, 0x7F80_0000);
                                 a.jcc(Cc::Ne, lbl_nz);
-                                a.mov_ri32(Reg::Rax, 0x7FFF_FFFF);
+                                a.mov_ri32(Reg::Rax, 0x7F7F_FFFF);
                                 a.jmp(lbl_done);
                                 a.bind(lbl_nz);
                                 if matches!(op, EfuOp::Erleng) {
@@ -10837,7 +10880,8 @@ mod tests {
     fn vu1_fast_math_inline_efu_matches_interpreter() {
         let mut vu_i = Vu::new(Unit::Vu1);
         vu_i.vf[1] = [f(3.0), f(4.0), f(12.0), f(-5.0)]; // x^2+y^2+z^2=169, len=13, sum=14
-        vu_i.vf[2] = [f(-9.0), f(0.0), f(0.0), f(0.0)]; // negative and zero inputs
+        // Negative, +0.0, -0.0, and PS2 -MAX (`exp == 0xFF`) inputs.
+        vu_i.vf[2] = [f(-9.0), f(0.0), 0x8000_0000, 0xFFFF_FFFF];
 
         let u_nop = enc_u_nop(UpperCtrl::default());
         let u_nop_e = enc_u_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
@@ -10879,12 +10923,21 @@ mod tests {
             (u_nop, l_s2(0, 0, 2, 0x7A)), // ERCPR(-9) = -1/9
             (u_nop, l_waitp),
             (u_nop, l_mfp(10)),
-            (u_nop, l_s2(1, 0, 2, 0x7A)), // ERCPR(0.0) = MAX_MAGNITUDE (fsf=Y)
+            (u_nop, l_s2(1, 0, 2, 0x7A)), // ERCPR(+0.0) = +FLT_MAX (fsf=Y)
             (u_nop, l_waitp),
             (u_nop, l_mfp(11)),
-            (u_nop, l_s2(1, 0, 2, 0x79)), // ERSQRT(0.0) = MAX_MAGNITUDE (fsf=Y)
+            (u_nop, l_s2(1, 0, 2, 0x79)), // ERSQRT(+0.0) = +FLT_MAX (fsf=Y)
             (u_nop, l_waitp),
             (u_nop, l_mfp(12)),
+            (u_nop, l_s2(2, 0, 2, 0x7A)), // ERCPR(-0.0) = -FLT_MAX (fsf=Z)
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(13)),
+            (u_nop, l_s2(3, 0, 2, 0x7A)), // ERCPR(0xFFFF_FFFF) = -0.0 (fsf=W)
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(14)),
+            (u_nop, l_s2(3, 0, 2, 0x78)), // ESQRT(|0xFFFF_FFFF|) = sqrt(FLT_MAX) (fsf=W)
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(15)),
             (u_nop_e, l_nop),
             (u_nop, l_nop),
         ];
@@ -10901,7 +10954,7 @@ mod tests {
         jit.catch_up(&mut vu_j, vu_i.at);
         assert!(!vu_j.running, "VU1 must halt by interpreter completion cycle");
         assert_eq!(jit.stats().interp_cycles, 0);
-        for reg in 3..=12usize {
+        for reg in 3..=10usize {
             let a = vu_j.vf[reg][0];
             let b = vu_i.vf[reg][0];
             let ulp = a.abs_diff(b);
@@ -10912,6 +10965,17 @@ mod tests {
                 f32::from_bits(b)
             );
         }
+        // Zero-input EFU clamps to finite IEEE `±FLT_MAX` (never IEEE NaN `0x7FFF_FFFF`).
+        assert_eq!(vu_j.vf[11][0], 0x7F7F_FFFF, "ERCPR(+0.0) must return +FLT_MAX");
+        assert_eq!(vu_j.vf[12][0], 0x7F7F_FFFF, "ERSQRT(+0.0) must return +FLT_MAX");
+        assert_eq!(vu_j.vf[13][0], 0xFF7F_FFFF, "ERCPR(-0.0) must return -FLT_MAX");
+        // Negative PS2 `exp == 0xFF` reciprocal underflows to signed `-0.0` (not `+FLT_MAX`).
+        assert_eq!(vu_j.vf[14][0], 0x8000_0000, "ERCPR(-MAX) must return -0.0");
+        assert!(
+            f32::from_bits(vu_j.vf[15][0]).is_finite() && f32::from_bits(vu_j.vf[15][0]) > 1e19,
+            "ESQRT(|-MAX|) must return finite sqrt(FLT_MAX), got {:#010x}",
+            vu_j.vf[15][0]
+        );
     }
 
     #[test]

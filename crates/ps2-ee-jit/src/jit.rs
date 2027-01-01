@@ -25,7 +25,9 @@ use ps2_ee::decode::{Word, decode_mmi, op, regimm, special};
 use ps2_ee::mmi::MmiRegs;
 use ps2_ee::reg::Reg128;
 use ps2_types::Cycle;
-use ps2_types::bus::{EeBus, VU0_DIRECT_PENDING, VU0_DIVIDES, VU0_FLAGS_DUE, VU0_RUNS, Vu0DirectReq};
+use ps2_types::bus::{
+    EeBus, VU0_DIRECT_PENDING, VU0_DIVIDES, VU0_FLAGS_DUE, VU0_RUNS, Vu0DirectReq,
+};
 use ps2_types::map::SCRATCHPAD_LEN;
 
 /// Size of EE Main RAM in bytes (32 MiB).
@@ -815,7 +817,8 @@ impl EeRegAlloc {
             }
         };
 
-        let mut fused_pairs: [Option<UnalignedPair>; MAX_BLOCK_INSNS / 2] = [None; MAX_BLOCK_INSNS / 2];
+        let mut fused_pairs: [Option<UnalignedPair>; MAX_BLOCK_INSNS / 2] =
+            [None; MAX_BLOCK_INSNS / 2];
         let mut n_fused = 0usize;
         let mut i = 0usize;
         while i < body_len {
@@ -1092,16 +1095,8 @@ impl EeRegAlloc {
 /// COP1 FPR + `ACC` register allocation (`Xmm8..=Xmm15`).
 const MAX_FPR_SLOTS: usize = 8;
 const FPR_ACC: usize = 32;
-const FPR_ALLOC_REGS: [Xmm; MAX_FPR_SLOTS] = [
-    Xmm::Xmm8,
-    Xmm::Xmm9,
-    Xmm::Xmm10,
-    Xmm::Xmm11,
-    Xmm::Xmm12,
-    Xmm::Xmm13,
-    Xmm::Xmm14,
-    Xmm::Xmm15,
-];
+const FPR_ALLOC_REGS: [Xmm; MAX_FPR_SLOTS] =
+    [Xmm::Xmm8, Xmm::Xmm9, Xmm::Xmm10, Xmm::Xmm11, Xmm::Xmm12, Xmm::Xmm13, Xmm::Xmm14, Xmm::Xmm15];
 
 #[inline(always)]
 const fn fpr_off(f: usize) -> i32 {
@@ -2981,16 +2976,10 @@ impl EeJit {
                 self.asm.bind(ds.lbl_sync);
                 ra.emit_flush_mask(&mut self.asm, cstub.dirty_before & CALLER_SAVED_SLOT_MASK);
                 guards.fpr.emit_flush_mask(&mut self.asm, cstub.fpr_dirty_before);
-                let lbl_callee_flush_helper = if callee_dirty != 0 {
-                    self.asm.new_label()
-                } else {
-                    lbl_helper_post_flush
-                };
-                let lbl_direct_fallback = if ds.vnop_fallback {
-                    self.asm.new_label()
-                } else {
-                    lbl_callee_flush_helper
-                };
+                let lbl_callee_flush_helper =
+                    if callee_dirty != 0 { self.asm.new_label() } else { lbl_helper_post_flush };
+                let lbl_direct_fallback =
+                    if ds.vnop_fallback { self.asm.new_label() } else { lbl_callee_flush_helper };
 
                 // Zero-Rust direct EE->VU0 microprogram bridge attempt via shared stub
                 // (keeps per-block `ColdCop2Stub` compact in L1i).
@@ -3983,6 +3972,11 @@ fn emit_trampolines(code: &mut CodeMemory, asm: &mut Asm) -> Result<Trampolines,
         asm.mov_mr32(Reg::Rbp, OFF_VU0_DIRECT_REQ + REQ_CALL_ADDR, Reg::Rcx);
         // Pack `(is_qmtc2_i, rd, out_vu0_busy=0, call_due)`:
         // `Esi >> 16` puts `is_qmtc2_i` in bits 0..7 and `rd` in bits 8..15.
+        const {
+            assert!(offset_of!(Vu0DirectReq, rd) as i32 == REQ_IS_QMTC2_I + 1);
+            assert!(REQ_OUT_VU0_BUSY == REQ_IS_QMTC2_I + 2);
+            assert!(offset_of!(Vu0DirectReq, call_due) as i32 == REQ_IS_QMTC2_I + 3);
+        }
         asm.shr_ri32(Reg::Rsi, 16);
         asm.movzx_rm8(Reg::Rcx, Reg::Rbp, OFF_VU0_CALL_DUE);
         asm.shl_ri32(Reg::Rcx, 24);
@@ -6743,13 +6737,7 @@ fn compute_cop1_skip_fcr31_clear(words: &[u32]) -> u64 {
 
 /// Emits ADD.S, SUB.S, MUL.S, MADD.S, MSUB.S and the same to the accumulator, as
 /// `ps2_ee::cop1` computes them (or via direct IEEE SSE2 + exp==255 guard in `fast_math`).
-fn emit_fmac(
-    a: &mut Asm,
-    w: Word,
-    ra: &EeRegAlloc,
-    guards: &mut BlockGuards,
-    skip_fcr31: bool,
-) {
+fn emit_fmac(a: &mut Asm, w: Word, ra: &EeRegAlloc, guards: &mut BlockGuards, skip_fcr31: bool) {
     let (fs, ft, fd) = (w.rd(), w.rt(), w.sa() as usize);
     let f = w.funct();
     let to_acc = matches!(f, 0x18..=0x1A | 0x1E | 0x1F);
@@ -12594,7 +12582,7 @@ mod tests {
         let cases: &[(u32, u32, u32, u64)] = &[
             (0x38, 3.5f32.to_bits(), 1.25f32.to_bits(), 7), // VDIV
             (0x38, (-7.25f32).to_bits(), 0.375f32.to_bits(), 7), // VDIV neg
-            (0x39, 0, 17.75f32.to_bits(), 7),              // VSQRT
+            (0x39, 0, 17.75f32.to_bits(), 7),               // VSQRT
             (0x3A, 2.5f32.to_bits(), 9.25f32.to_bits(), 13), // VRSQRT
             (0x3A, (-5.0f32).to_bits(), 0.125f32.to_bits(), 13), // VRSQRT neg num
         ];

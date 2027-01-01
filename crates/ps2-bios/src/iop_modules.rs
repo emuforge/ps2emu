@@ -1980,9 +1980,12 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
 
     // 05h sceCdStandby(): N-command 02h (`Standby`) + completion callback (5).
     b.asm.bind(lbl_standby);
+    let standby_ret = b.asm.new_label();
     b.asm.addiu(reg::SP, reg::SP, -32);
     b.asm.sw(reg::RA, reg::SP, 16);
     b.jal_reloc(lbl_cdvd_lock);
+    b.asm.nop();
+    b.asm.beq(reg::V0, reg::ZERO, standby_ret);
     b.asm.nop();
     b.asm.li32(reg::T0, IOP_CDVD_BASE);
     b.asm.addiu(reg::T1, reg::ZERO, 0x02);
@@ -1990,6 +1993,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::A0, reg::ZERO, 5); // SCECdFuncStandby
     b.jal_reloc(lbl_wait_ncmd_and_cb);
     b.asm.nop();
+    b.asm.bind(standby_ret);
     b.asm.lw(reg::RA, reg::SP, 16);
     b.asm.addiu(reg::SP, reg::SP, 32);
     b.asm.jr(reg::RA);
@@ -2047,6 +2051,9 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.blez(reg::S1, rd_done);
     b.asm.nop();
     b.jal_reloc(lbl_cdvd_lock);
+    b.asm.nop();
+    let rd_busy = b.asm.new_label();
+    b.asm.beq(reg::V0, reg::ZERO, rd_busy);
     b.asm.nop();
     b.asm.li32(reg::S5, IOP_CDVD_BASE);
     b.asm.lbu(reg::T1, reg::S5, 0x0B); // DISC_TYPE
@@ -2196,6 +2203,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
 
     b.asm.bind(rd_done);
     b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.bind(rd_busy);
     b.asm.lw(reg::S0, reg::SP, 16);
     b.asm.lw(reg::S1, reg::SP, 20);
     b.asm.lw(reg::S2, reg::SP, 24);
@@ -2211,11 +2219,14 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
 
     // 07h sceCdSeek($a0 = lbn): 4-byte LE lbn + N-cmd 05h + callback (4).
     b.asm.bind(lbl_seek);
+    let seek_ret = b.asm.new_label();
     b.asm.addiu(reg::SP, reg::SP, -32);
     b.asm.sw(reg::S0, reg::SP, 16);
     b.asm.sw(reg::RA, reg::SP, 20);
     b.asm.mov(reg::S0, reg::A0);
     b.jal_reloc(lbl_cdvd_lock);
+    b.asm.nop();
+    b.asm.beq(reg::V0, reg::ZERO, seek_ret);
     b.asm.nop();
     b.asm.li32(reg::T0, IOP_CDVD_BASE);
     b.asm.sb(reg::S0, reg::T0, 0x01);
@@ -2230,6 +2241,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::A0, reg::ZERO, 4); // SCECdFuncSeek
     b.jal_reloc(lbl_wait_ncmd_and_cb);
     b.asm.nop();
+    b.asm.bind(seek_ret);
     b.asm.lw(reg::S0, reg::SP, 16);
     b.asm.lw(reg::RA, reg::SP, 20);
     b.asm.addiu(reg::SP, reg::SP, 32);
@@ -2246,9 +2258,18 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
 
     // 09h sceCdGetToc($a0 = toc_buf): arms ch 3 for 516 words (2064 B) and runs N-cmd 09h.
     b.asm.bind(lbl_get_toc);
+    let toc_ret = b.asm.new_label();
+    b.asm.addiu(reg::SP, reg::SP, -32);
+    b.asm.sw(reg::S0, reg::SP, 16);
+    b.asm.sw(reg::RA, reg::SP, 20);
+    b.asm.mov(reg::S0, reg::A0);
+    b.jal_reloc(lbl_cdvd_lock);
+    b.asm.nop();
+    b.asm.beq(reg::V0, reg::ZERO, toc_ret);
+    b.asm.nop();
     b.asm.li32(reg::T5, IOP_DMA_LO_BASE + 0x30);
     b.asm.li32(reg::T6, 0x001F_FFFF);
-    b.asm.and(reg::T6, reg::A0, reg::T6);
+    b.asm.and(reg::T6, reg::S0, reg::T6);
     b.asm.sw(reg::T6, reg::T5, 0x0);
     b.asm.li32(reg::T6, (1 << 16) | 516);
     b.asm.sw(reg::T6, reg::T5, 0x4);
@@ -2257,7 +2278,37 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.li32(reg::T0, IOP_CDVD_BASE);
     b.asm.addiu(reg::T1, reg::ZERO, 0x09);
     b.asm.sb(reg::T1, reg::T0, 0x00);
+    let toc_wait = b.asm.here();
+    let toc_done = b.asm.new_label();
+    b.asm.lbu(reg::T1, reg::T0, 0x01); // N_STATUS
+    b.asm.nop();
+    b.asm.andi(reg::T1, reg::T1, 0x80); // BUSY
+    b.asm.beq(reg::T1, reg::ZERO, toc_done);
+    b.asm.nop();
+    b.asm.lw(reg::T8, reg::ZERO, STATE_TH_CUR_TID);
+    b.asm.lw(reg::T9, reg::ZERO, STATE_CDVD_YIELD_FN);
+    b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_DEPTH);
+    b.asm.sltiu(reg::T8, reg::T8, 2);
+    b.asm.bne(reg::T8, reg::ZERO, toc_wait);
+    b.asm.nop();
+    b.asm.bne(reg::T4, reg::ZERO, toc_wait);
+    b.asm.nop();
+    b.asm.beq(reg::T9, reg::ZERO, toc_wait);
+    b.asm.nop();
+    b.asm.jalr(reg::RA, reg::T9);
+    b.asm.nop();
+    b.asm.li32(reg::T0, IOP_CDVD_BASE);
+    b.asm.beq(reg::ZERO, reg::ZERO, toc_wait);
+    b.asm.nop();
+    b.asm.bind(toc_done);
+    b.asm.addiu(reg::T1, reg::ZERO, 0x03);
+    b.asm.sb(reg::T1, reg::T0, 0x04); // ack CDVD I_STAT
+    b.asm.sw(reg::ZERO, reg::ZERO, STATE_CDVD_LOCK);
     b.asm.addiu(reg::V0, reg::ZERO, 1);
+    b.asm.bind(toc_ret);
+    b.asm.lw(reg::S0, reg::SP, 16);
+    b.asm.lw(reg::RA, reg::SP, 20);
+    b.asm.addiu(reg::SP, reg::SP, 32);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -3177,9 +3228,12 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
 
     // 0Fh sceCdStop(): N-cmd 03h + completion callback (6).
     b.asm.bind(lbl_stop);
+    let stop_ret = b.asm.new_label();
     b.asm.addiu(reg::SP, reg::SP, -32);
     b.asm.sw(reg::RA, reg::SP, 16);
     b.jal_reloc(lbl_cdvd_lock);
+    b.asm.nop();
+    b.asm.beq(reg::V0, reg::ZERO, stop_ret);
     b.asm.nop();
     b.asm.li32(reg::T0, IOP_CDVD_BASE);
     b.asm.addiu(reg::T1, reg::ZERO, 0x03);
@@ -3187,6 +3241,7 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.addiu(reg::A0, reg::ZERO, 6); // SCECdFuncStop
     b.jal_reloc(lbl_wait_ncmd_and_cb);
     b.asm.nop();
+    b.asm.bind(stop_ret);
     b.asm.lw(reg::RA, reg::SP, 16);
     b.asm.addiu(reg::SP, reg::SP, 32);
     b.asm.jr(reg::RA);
@@ -3215,12 +3270,14 @@ pub fn build_cdvdman_irx() -> Vec<u8> {
     b.asm.sw(reg::T2, reg::ZERO, STATE_CDVD_LOCK);
     b.asm.mtc0(reg::T0, cop0::STATUS);
     b.asm.nop();
+    b.asm.addiu(reg::V0, reg::ZERO, 1);
     b.asm.beq(reg::ZERO, reg::ZERO, lock_done);
     b.asm.nop();
 
     b.asm.bind(lock_yield);
     b.asm.mtc0(reg::T0, cop0::STATUS);
     b.asm.nop();
+    b.asm.mov(reg::V0, reg::ZERO);
     b.asm.lw(reg::T8, reg::ZERO, STATE_TH_CUR_TID);
     b.asm.lw(reg::T9, reg::ZERO, STATE_CDVD_YIELD_FN);
     b.asm.lw(reg::T4, reg::ZERO, STATE_INTR_DEPTH);

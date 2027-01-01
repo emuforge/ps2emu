@@ -1933,7 +1933,6 @@ fn convert_csc_rgba32_threshold_fast(
 }
 
 impl Ipu {
-
     /// Converts one 16×16 RGB32 macroblock in `mb_in[0..1024]` into `RGB16` (`ofm == true`,
     /// 512 bytes) or `INDX4` (`ofm == false`, 128 bytes using `vq_clut`).
     fn convert_pack(&mut self, ofm_rgb16: bool) {

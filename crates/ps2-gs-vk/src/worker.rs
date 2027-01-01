@@ -1517,6 +1517,7 @@ impl GpuWorker {
                 FrameCmd::VramLocalCopy { .. } => {
                     if vram_transfer_pending {
                         self.ctx.cmd_vram_transfer_barrier(&self.vram_buf);
+                        vram_transfer_pending = false;
                     }
                     if vram_read_by_gfx {
                         self.ctx.cmd_vram_war_barrier(&self.vram_buf);
@@ -2480,6 +2481,10 @@ impl GpuWorker {
         }
 
         if needs_history {
+            self.ctx.cmd_compute_buffer_read_barrier(
+                self.field_hist[cur_hist].handle,
+                self.field_hist[cur_hist].size,
+            );
             self.prev_deint_fields =
                 if alternating_interlaced { (self.prev_deint_fields + 1).min(2) } else { 1 };
             self.prev_deint_dims = Some((out_w, out_h));

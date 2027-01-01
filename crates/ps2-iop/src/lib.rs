@@ -466,10 +466,16 @@ impl Iop {
         earliest
     }
 
-    /// Earliest IOP cycle at which any timer or ready DMA channel needs service.
+    /// Earliest IOP cycle at which any unmasked external IRQ, timer, or ready DMA
+    /// channel needs service.
     #[inline]
     #[must_use]
     fn next_hw_event_iop_with(&self, dreq: impl FnMut(IopChannel) -> bool) -> u64 {
+        if (self.raised & self.i_mask) != 0 && (self.i_ctrl & 1) != 0 {
+            // Advance by 1 IOP cycle (8 EE cycles) so `to > self.at` holds and
+            // `catch_up_with_runner` latches and clears `self.raised`.
+            return self.iop_cycle.saturating_add(1);
+        }
         let mut earliest = self.next_timer_event_iop();
         if dma::any_channel_ready(&self.channels, &self.dma_control, dreq) {
             // Wake the EE in 256-word IOP DMA bursts (2048 EE cycles) instead of every

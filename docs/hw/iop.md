@@ -14,8 +14,9 @@ in PlayStation mode. Crate: `ps2-iop`, built on `forge-r3000` (moved from `ps1em
   33.8688 MHz in PlayStation mode (`Domain::IOP_PS1`; ps2tek, "BIOS PlayStation Compatibility"). Its time is
   counted in EE cycles.
 - **It runs in slices,** caught up when the EE touches the SIF or its RAM (`IopRamDevice`) and at least once
-  per slice (`DEFAULT_SLICE_EE_CYCLES = 1024`, a guess); what it does to the EE's side is seen at most one
-  slice late ([architecture](../architecture.md#what-runs-late-and-what-can-see-it)).
+  per slice (`DEFAULT_SLICE_EE_CYCLES = 32_768`, with external hardware IRQs waking the IOP at the next IOP
+  cycle); what it does to the EE's side is seen at most one slice late
+  ([architecture](../architecture.md#what-runs-late-and-what-can-see-it)).
 - **Its map:** RAM, 2 MB at 00000000h; the SIF at 1D000000h; 1 KB fast scratchpad at 1F800000h..=1F8003FFh
   (accessible via KUSEG, KSEG0, and KSEG1; observed used by retail IOP modules such as *Jak II*'s `OVERLORD.IRX`
   and *Tekken 5*); I/O registers in 1F800400h..1F810000h; SPU2 at 1F900000h; the BIOS ROM at 1FC00000h, the same
@@ -42,8 +43,8 @@ in PlayStation mode. Crate: `ps2-iop`, built on `forge-r3000` (moved from `ps1em
 
 ## Not known yet
 
-- **Slice length** (`DEFAULT_SLICE_EE_CYCLES = 1024` EE cycles is a guess): SIF and IOP tests in ps2autotests
-  and games will settle it.
+- **Slice length** (`DEFAULT_SLICE_EE_CYCLES = 32_768` EE cycles): SIF and IOP tests in ps2autotests
+  and games continue to refine it.
 - **Exact `COP0.PRId` revision in PS2 mode** (`IOP_PRID_PS2 = 0x0000_0010` is a guess): ps2tek places it in
   `0x0F..0x59` ("BIOS Boot Process", "BIOS PlayStation Compatibility"); reading `COP0.PRId` on hardware would
   settle it.

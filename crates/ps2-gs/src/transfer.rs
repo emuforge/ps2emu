@@ -1212,7 +1212,8 @@ mod tests {
             };
             let total_bytes = (w as usize * h as usize * bpp as usize) / 8;
             let mut data = vec![0u8; total_bytes];
-            let mut seed = 0xCAFE_BABE_1234_5678u64 ^ u64::from(psm as u8) ^ (u64::from(dsay) << 16);
+            let mut seed =
+                0xCAFE_BABE_1234_5678u64 ^ u64::from(psm as u8) ^ (u64::from(dsay) << 16);
             for chunk in data.as_chunks_mut::<8>().0 {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 *chunk = seed.to_le_bytes();

@@ -227,12 +227,19 @@ fn draw_sprite(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vertex
     let inv_q1_w = if q1 != 0.0 && q1.is_finite() { (tex0.width as f32) / q1 } else { 0.0 };
     let inv_q1_h = if q1 != 0.0 && q1.is_finite() { (tex0.height as f32) / q1 } else { 0.0 };
 
+    let self_overlap = env.attrs.textured
+        && state.fbp == state.tex0.tbp0
+        && state.fbw == state.tex0.tbw.max(1)
+        && state.fpsm == state.tex0.psm;
+
     // Fast path 2: textured UV or STQ sprites into 32-bit FB with unconditional
     // Z test and no fog (supports DATE). Because sprite Q is constant (`q1`),
     // STQ coordinates are linear in (x, y) just like UV. Hoists texture row
-    // swizzle, PSM dispatch, and bilinear selection per primitive/scanline while
-    // preserving exact self-overlapping VRAM read-before-write.
+    // swizzle, PSM dispatch, and bilinear selection per primitive/scanline.
+    // Self-overlapping sprites fall through to the scanline-buffered loop below
+    // so read-before-write matches hardware.
     if env.attrs.textured
+        && !self_overlap
         && !env.attrs.fog
         && state.fpsm == Psm::Ct32
         && (!state.test.zte || state.test.ztst == 1)
@@ -256,15 +263,8 @@ fn draw_sprite(env: &mut DrawEnv<'_>, state: &ShadeState, v0: Vertex, v1: Vertex
         return;
     }
 
-    let self_overlap = env.attrs.textured
-        && state.fbp == state.tex0.tbp0
-        && state.fbw == state.tex0.tbw
-        && state.fpsm == state.tex0.psm;
-    let mut row_texels = if self_overlap {
-        Vec::with_capacity((x_end - x_start) as usize)
-    } else {
-        Vec::new()
-    };
+    let mut row_texels =
+        if self_overlap { Vec::with_capacity((x_end - x_start) as usize) } else { Vec::new() };
 
     for py in y_start..y_end {
         if (state.scanmsk == 2 && (py & 1) == 0) || (state.scanmsk == 3 && (py & 1) == 1) {
@@ -2634,7 +2634,8 @@ mod tests {
             scanmsk: 0,
         };
         let v0 = Vertex { sx: 8 * 16, sy: 0, u: 8, v: 8, ..Vertex::default() };
-        let v1 = Vertex { sx: 40 * 16, sy: 8 * 16, u: 32 * 16 + 8, v: 8 * 16 + 8, ..Vertex::default() };
+        let v1 =
+            Vertex { sx: 40 * 16, sy: 8 * 16, u: 32 * 16 + 8, v: 8 * 16 + 8, ..Vertex::default() };
         draw_primitive(&mut env, &[v0, v1, Vertex::default()], 2);
 
         // Block 0 (y=0) must copy 0x1F -> alpha, and block 2 (y=8) must copy its own 0xE0 -> alpha
