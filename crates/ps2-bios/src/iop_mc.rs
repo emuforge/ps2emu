@@ -38,6 +38,14 @@ const P_ALLOC_END: i16 = 0x14;
 const P_ROOT_CLUSTER: i16 = 0x18;
 const P_CWD_CLUSTER: i16 = 0x1C;
 
+// Per-port McGetDir continuation state: 2 ports x 64 bytes (`0x0080..0x00FF`).
+const OFF_GETDIR_STATE: i16 = 0x0080;
+const GD_ACTIVE: i16 = 0x00;
+const GD_CUR_CLUST: i16 = 0x04;
+const GD_NEXT_IDX: i16 = 0x08;
+const GD_TOTAL: i16 = 0x0C;
+const GD_PAT: i16 = 0x10; // 48-byte NUL-terminated saved leaf wildcard pattern
+
 // Open file handles: 8 handles x 64 bytes (`0x0100..0x02FF`).
 const OFF_HANDLES: i16 = 0x0100;
 const MAX_HANDLES: i16 = 8;
@@ -787,8 +795,12 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.nop();
 
     b.asm.bind(ec_nocard);
-    b.asm.sltiu(reg::T0, reg::S1, 2);
     let ec_nc_ret = b.asm.new_label();
+    // Only slot 0 owns the per-port cached state; probing slot >= 1 must not
+    // wipe slot 0's P_DETECTED / P_FORMATTED / P_SEEN flags.
+    b.asm.bne(reg::S2, reg::ZERO, ec_nc_ret);
+    b.asm.nop();
+    b.asm.sltiu(reg::T0, reg::S1, 2);
     b.asm.beq(reg::T0, reg::ZERO, ec_nc_ret);
     b.asm.nop();
     b.asm.sll(reg::T0, reg::S1, 6);
@@ -796,6 +808,7 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.sw(reg::ZERO, reg::T0, P_DETECTED);
     b.asm.sw(reg::ZERO, reg::T0, P_FORMATTED);
     b.asm.sw(reg::ZERO, reg::T0, P_SEEN);
+    b.asm.sw(reg::ZERO, reg::T0, OFF_GETDIR_STATE + GD_ACTIVE);
     b.asm.bind(ec_nc_ret);
     b.asm.addiu(reg::V0, reg::ZERO, MC_RES_NO_CARD);
 
@@ -1350,6 +1363,7 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.sw(reg::T1, reg::T0, P_ALLOC_END);
     b.asm.sw(reg::ZERO, reg::T0, P_ROOT_CLUSTER);
     b.asm.sw(reg::ZERO, reg::T0, P_CWD_CLUSTER);
+    b.asm.sw(reg::ZERO, reg::T0, OFF_GETDIR_STATE + GD_ACTIVE);
 
     b.asm.mov(reg::V0, reg::ZERO);
     let fmt_ret = b.asm.new_label();
@@ -1388,6 +1402,7 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.addu(reg::T0, reg::S0, reg::T0);
     b.asm.sw(reg::ZERO, reg::T0, P_FORMATTED);
     b.asm.sw(reg::ZERO, reg::T0, P_FREE_CLUSTERS);
+    b.asm.sw(reg::ZERO, reg::T0, OFF_GETDIR_STATE + GD_ACTIVE);
     b.asm.mov(reg::V0, reg::ZERO);
     let unf_ret = b.asm.new_label();
     b.asm.beq(reg::ZERO, reg::ZERO, unf_ret);
@@ -2741,9 +2756,11 @@ pub fn build_mcman_irx() -> Vec<u8> {
     // 0Ch McGetDir($a0 = port, $a1 = slot, $a2 = pattern_path, $a3 = flags,
     //              SP+16 = maxent, SP+20 = table_buf) -> matched count (>= 0) or error
     // Populates 64-byte `sceMcTblGetDir` entries in `table_buf`.
+    // Supports `flags == 0` (start new search) and `flags != 0` (continue
+    // previous search from the per-port cursor stored in OFF_GETDIR_STATE).
     // -----------------------------------------------------------------------
     b.asm.bind(lbl_getdir);
-    b.asm.addiu(reg::SP, reg::SP, -48);
+    b.asm.addiu(reg::SP, reg::SP, -56);
     b.asm.sw(reg::S0, reg::SP, 0);
     b.asm.sw(reg::S1, reg::SP, 4);
     b.asm.sw(reg::S2, reg::SP, 8);
@@ -2758,14 +2775,34 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.mov(reg::S1, reg::A0); // port
     b.asm.mov(reg::S2, reg::A1); // slot
     b.asm.mov(reg::S3, reg::A2); // pattern path
-    b.asm.lw(reg::S6, reg::SP, 48 + 16); // maxent
-    b.asm.lw(reg::S7, reg::SP, 48 + 20); // table_buf cursor
+    b.asm.sw(reg::A3, reg::SP, 44); // flags (0 = new, != 0 = continue)
+    b.asm.lw(reg::S6, reg::SP, 56 + 16); // maxent
+    b.asm.lw(reg::S7, reg::SP, 56 + 20); // table_buf cursor
+
+    // Per-port continuation state pointer -> SP+40.
+    b.asm.andi(reg::T0, reg::S1, 1);
+    b.asm.sll(reg::T0, reg::T0, 6);
+    b.asm.addu(reg::T0, reg::S0, reg::T0);
+    b.asm.addiu(reg::T0, reg::T0, OFF_GETDIR_STATE);
+    b.asm.sw(reg::T0, reg::SP, 40);
 
     let gd_ret = b.asm.new_label();
+    let gd_continue = b.asm.new_label();
+    let gd_loop_entry = b.asm.new_label();
     b.jal_reloc(sub_ensure_card);
     b.asm.nop();
     b.asm.bltz(reg::V0, gd_ret);
     b.asm.nop();
+
+    b.asm.lw(reg::T0, reg::SP, 44); // flags
+    b.asm.nop();
+    b.asm.bne(reg::T0, reg::ZERO, gd_continue);
+    b.asm.nop();
+
+    // flags == 0: start a fresh directory search.
+    b.asm.lw(reg::T1, reg::SP, 40);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::T1, GD_ACTIVE);
 
     // Resolve parent directory and leaf wildcard pattern.
     b.asm.mov(reg::A0, reg::S1);
@@ -2787,7 +2824,25 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.sb(reg::ZERO, reg::V1, 1);
     b.asm.bind(gd_pat_ok);
 
-    // Read entry 0 ('.') to get total entry count (SP+36).
+    // Save pattern into per-port GD_PAT (up to 47 bytes + NUL) for mode=1 continuation.
+    b.asm.lw(reg::T1, reg::SP, 40);
+    b.asm.mov(reg::T0, reg::V1);
+    b.asm.addiu(reg::T1, reg::T1, GD_PAT);
+    b.asm.addiu(reg::T2, reg::ZERO, 47);
+    let gd_pat_done = b.asm.new_label();
+    let gd_pat_cp = b.asm.here();
+    b.asm.lbu(reg::T3, reg::T0, 0);
+    b.asm.addiu(reg::T0, reg::T0, 1);
+    b.asm.sb(reg::T3, reg::T1, 0);
+    b.asm.beq(reg::T3, reg::ZERO, gd_pat_done);
+    b.asm.addiu(reg::T1, reg::T1, 1);
+    b.asm.addiu(reg::T2, reg::T2, -1);
+    b.asm.bne(reg::T2, reg::ZERO, gd_pat_cp);
+    b.asm.nop();
+    b.asm.sb(reg::ZERO, reg::T1, 0);
+    b.asm.bind(gd_pat_done);
+
+    // Read entry 0 ('.') to get total entry count (SP+36 and GD_TOTAL).
     b.asm.mov(reg::A0, reg::S1);
     b.asm.mov(reg::A1, reg::S3);
     b.jal_reloc(sub_cluster_page);
@@ -2799,20 +2854,46 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.jal_reloc(lbl_read_page);
     b.asm.nop();
     b.asm.lw(reg::T0, reg::S0, OFF_PAGE_A + 4);
-    b.asm.nop();
+    b.asm.lw(reg::T1, reg::SP, 40);
     b.asm.sw(reg::T0, reg::SP, 36); // total entries
+    b.asm.sw(reg::T0, reg::T1, GD_TOTAL);
+    b.asm.addiu(reg::T2, reg::ZERO, 1);
+    b.asm.sw(reg::T2, reg::T1, GD_ACTIVE);
     b.asm.mov(reg::S4, reg::ZERO); // entry idx
     b.asm.mov(reg::S5, reg::ZERO); // matched count
+    b.asm.beq(reg::ZERO, reg::ZERO, gd_loop_entry);
+    b.asm.nop();
 
-    let gd_done = b.asm.new_label();
+    // flags != 0: resume from saved per-port cursor.
+    b.asm.bind(gd_continue);
+    b.asm.lw(reg::T1, reg::SP, 40);
+    b.asm.nop();
+    b.asm.lw(reg::T2, reg::T1, GD_ACTIVE);
+    b.asm.nop();
+    let gd_cont_active = b.asm.new_label();
+    b.asm.bne(reg::T2, reg::ZERO, gd_cont_active);
+    b.asm.nop();
+    b.asm.mov(reg::V0, reg::ZERO);
+    b.asm.beq(reg::ZERO, reg::ZERO, gd_ret);
+    b.asm.nop();
+    b.asm.bind(gd_cont_active);
+    b.asm.lw(reg::S3, reg::T1, GD_CUR_CLUST);
+    b.asm.lw(reg::S4, reg::T1, GD_NEXT_IDX);
+    b.asm.lw(reg::T0, reg::T1, GD_TOTAL);
+    b.asm.mov(reg::S5, reg::ZERO); // matched count
+    b.asm.sw(reg::T0, reg::SP, 36);
+
+    let gd_exhausted = b.asm.new_label();
+    let gd_paused = b.asm.new_label();
+    b.asm.bind(gd_loop_entry);
     let gd_loop = b.asm.here();
     b.asm.lw(reg::T0, reg::SP, 36);
     b.asm.nop();
     b.asm.sltu(reg::T1, reg::S4, reg::T0);
-    b.asm.beq(reg::T1, reg::ZERO, gd_done);
+    b.asm.beq(reg::T1, reg::ZERO, gd_exhausted);
     b.asm.nop();
     b.asm.slt(reg::T1, reg::S5, reg::S6);
-    b.asm.beq(reg::T1, reg::ZERO, gd_done);
+    b.asm.beq(reg::T1, reg::ZERO, gd_paused);
     b.asm.nop();
 
     b.asm.mov(reg::A0, reg::S1);
@@ -2834,8 +2915,9 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.beq(reg::T0, reg::ZERO, gd_next);
     b.asm.nop();
 
-    b.asm.addiu(reg::A0, reg::S0, OFF_NAME_SCRATCH);
+    b.asm.lw(reg::A0, reg::SP, 40);
     b.asm.addiu(reg::A1, reg::S0, OFF_PAGE_A + 64);
+    b.asm.addiu(reg::A0, reg::A0, GD_PAT);
     b.jal_reloc(sub_wildcard_match);
     b.asm.nop();
     b.asm.beq(reg::V0, reg::ZERO, gd_next);
@@ -2887,7 +2969,7 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.lw(reg::T0, reg::SP, 36);
     b.asm.nop();
     b.asm.sltu(reg::T1, reg::S4, reg::T0);
-    b.asm.beq(reg::T1, reg::ZERO, gd_done);
+    b.asm.beq(reg::T1, reg::ZERO, gd_exhausted);
     b.asm.nop();
     b.asm.mov(reg::A0, reg::S1);
     b.asm.mov(reg::A1, reg::S2);
@@ -2895,14 +2977,30 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.jal_reloc(sub_fat_get);
     b.asm.nop();
     b.asm.addiu(reg::T0, reg::ZERO, -1);
-    b.asm.beq(reg::V0, reg::T0, gd_done);
+    b.asm.beq(reg::V0, reg::T0, gd_exhausted);
+    b.asm.nop();
+    b.asm.bgez(reg::V0, gd_exhausted);
     b.asm.nop();
     b.asm.li32(reg::T0, 0x7FFF_FFFF);
     b.asm.and(reg::S3, reg::V0, reg::T0);
     b.asm.beq(reg::ZERO, reg::ZERO, gd_loop);
     b.asm.nop();
 
-    b.asm.bind(gd_done);
+    b.asm.bind(gd_exhausted);
+    b.asm.lw(reg::T1, reg::SP, 40);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::T1, GD_ACTIVE);
+    b.asm.sw(reg::S3, reg::T1, GD_CUR_CLUST);
+    b.asm.sw(reg::S4, reg::T1, GD_NEXT_IDX);
+    b.asm.mov(reg::V0, reg::S5);
+    b.asm.beq(reg::ZERO, reg::ZERO, gd_ret);
+    b.asm.nop();
+
+    b.asm.bind(gd_paused);
+    b.asm.lw(reg::T1, reg::SP, 40);
+    b.asm.nop();
+    b.asm.sw(reg::S3, reg::T1, GD_CUR_CLUST);
+    b.asm.sw(reg::S4, reg::T1, GD_NEXT_IDX);
     b.asm.mov(reg::V0, reg::S5);
 
     b.asm.bind(gd_ret);
@@ -2915,7 +3013,7 @@ pub fn build_mcman_irx() -> Vec<u8> {
     b.asm.lw(reg::S6, reg::SP, 24);
     b.asm.lw(reg::S7, reg::SP, 28);
     b.asm.lw(reg::RA, reg::SP, 32);
-    b.asm.addiu(reg::SP, reg::SP, 48);
+    b.asm.addiu(reg::SP, reg::SP, 56);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -3196,30 +3294,171 @@ pub fn build_mcman_irx() -> Vec<u8> {
 
     // -----------------------------------------------------------------------
     // 26h McGetEntSpace($a0 = port, $a1 = slot, $a2 = path) -> free entry slots
+    // Resolves `path` to an existing directory (returning MC_RES_NO_ENTRY -4 if
+    // missing or not a directory) and counts reusable/free entry slots inside
+    // its allocated clusters (deleted entries + odd-length trailing slot).
     // -----------------------------------------------------------------------
     b.asm.bind(lbl_get_ent_space);
-    b.asm.addiu(reg::SP, reg::SP, -24);
+    b.asm.addiu(reg::SP, reg::SP, -40);
     b.asm.sw(reg::S0, reg::SP, 0);
     b.asm.sw(reg::S1, reg::SP, 4);
-    b.asm.sw(reg::RA, reg::SP, 8);
+    b.asm.sw(reg::S2, reg::SP, 8);
+    b.asm.sw(reg::S3, reg::SP, 12);
+    b.asm.sw(reg::S4, reg::SP, 16);
+    b.asm.sw(reg::S5, reg::SP, 20);
+    b.asm.sw(reg::S6, reg::SP, 24);
+    b.asm.sw(reg::RA, reg::SP, 28);
+
     b.asm.lw(reg::S0, reg::ZERO, STATE_MC_STATE_PTR);
-    b.asm.mov(reg::S1, reg::A0);
+    b.asm.mov(reg::S1, reg::A0); // port
+    b.asm.mov(reg::S2, reg::A1); // slot
+    b.asm.mov(reg::S3, reg::A2); // path
+
+    let ges_ret = b.asm.new_label();
+    let ges_no_entry = b.asm.new_label();
+    let ges_have_dir = b.asm.new_label();
     b.jal_reloc(sub_ensure_card);
     b.asm.nop();
-    let ges_ret = b.asm.new_label();
     b.asm.bltz(reg::V0, ges_ret);
     b.asm.nop();
+
+    // Null or empty path targets the port's root directory.
+    let ges_use_root = b.asm.new_label();
+    b.asm.beq(reg::S3, reg::ZERO, ges_use_root);
+    b.asm.nop();
+    b.asm.lbu(reg::T0, reg::S3, 0);
+    b.asm.nop();
+    b.asm.beq(reg::T0, reg::ZERO, ges_use_root);
+    b.asm.nop();
+
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.mov(reg::A1, reg::S2);
+    b.asm.mov(reg::A2, reg::S3);
+    b.jal_reloc(sub_resolve_parent);
+    b.asm.nop();
+    b.asm.bltz(reg::V0, ges_ret);
+    b.asm.nop();
+    b.asm.mov(reg::S3, reg::V0); // parent_dir_cluster
+
+    // Empty leaf (e.g. "/") or "." refers directly to parent_dir_cluster.
+    b.asm.lbu(reg::T0, reg::V1, 0);
+    b.asm.nop();
+    b.asm.beq(reg::T0, reg::ZERO, ges_have_dir);
+    b.asm.nop();
+    b.asm.addiu(reg::T1, reg::ZERO, b'.' as i16);
+    let ges_lookup_leaf = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::T1, ges_lookup_leaf);
+    b.asm.nop();
+    b.asm.lbu(reg::T2, reg::V1, 1);
+    b.asm.nop();
+    b.asm.beq(reg::T2, reg::ZERO, ges_have_dir);
+    b.asm.nop();
+
+    b.asm.bind(ges_lookup_leaf);
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.mov(reg::A1, reg::S2);
+    b.asm.mov(reg::A2, reg::S3);
+    b.asm.mov(reg::A3, reg::V1);
+    b.jal_reloc(sub_dir_find);
+    b.asm.nop();
+    b.asm.bltz(reg::V0, ges_no_entry);
+    b.asm.nop();
+    // Verify entry is a directory (mode & 0x0020 != 0) and take its cluster.
+    b.asm.lhu(reg::T0, reg::S0, OFF_PAGE_A);
+    b.asm.lw(reg::S3, reg::S0, OFF_PAGE_A + 16);
+    b.asm.andi(reg::T0, reg::T0, 0x0020);
+    b.asm.beq(reg::T0, reg::ZERO, ges_no_entry);
+    b.asm.nop();
+    b.asm.beq(reg::ZERO, reg::ZERO, ges_have_dir);
+    b.asm.nop();
+
+    b.asm.bind(ges_use_root);
     b.asm.andi(reg::T0, reg::S1, 1);
     b.asm.sll(reg::T0, reg::T0, 6);
     b.asm.addu(reg::T0, reg::S0, reg::T0);
-    b.asm.lw(reg::V0, reg::T0, P_FREE_CLUSTERS);
+    b.asm.lw(reg::S3, reg::T0, P_ROOT_CLUSTER);
     b.asm.nop();
-    b.asm.sll(reg::V0, reg::V0, 1); // 2 entries per free cluster
+
+    // Count free/reusable entry slots inside target directory S3.
+    b.asm.bind(ges_have_dir);
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.mov(reg::A1, reg::S3);
+    b.jal_reloc(sub_cluster_page);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.mov(reg::A1, reg::S2);
+    b.asm.mov(reg::A2, reg::V0);
+    b.asm.addiu(reg::A3, reg::S0, OFF_PAGE_A);
+    b.jal_reloc(lbl_read_page);
+    b.asm.nop();
+    b.asm.lw(reg::S5, reg::S0, OFF_PAGE_A + 4); // total entries
+    b.asm.mov(reg::S4, reg::ZERO); // idx
+    b.asm.andi(reg::S6, reg::S5, 1); // +1 if last cluster has an unused odd slot
+
+    let ges_done = b.asm.new_label();
+    let ges_scan = b.asm.here();
+    b.asm.sltu(reg::T0, reg::S4, reg::S5);
+    b.asm.beq(reg::T0, reg::ZERO, ges_done);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.mov(reg::A1, reg::S3);
+    b.jal_reloc(sub_cluster_page);
+    b.asm.nop();
+    b.asm.andi(reg::T0, reg::S4, 1);
+    b.asm.addu(reg::A2, reg::V0, reg::T0);
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.mov(reg::A1, reg::S2);
+    b.asm.addiu(reg::A3, reg::S0, OFF_PAGE_A);
+    b.jal_reloc(lbl_read_page);
+    b.asm.nop();
+    b.asm.lhu(reg::T0, reg::S0, OFF_PAGE_A);
+    b.asm.nop();
+    b.asm.andi(reg::T0, reg::T0, 0x8000);
+    let ges_next = b.asm.new_label();
+    b.asm.bne(reg::T0, reg::ZERO, ges_next);
+    b.asm.nop();
+    b.asm.addiu(reg::S6, reg::S6, 1); // deleted entry slot is reusable
+    b.asm.bind(ges_next);
+    b.asm.addiu(reg::S4, reg::S4, 1);
+    b.asm.andi(reg::T0, reg::S4, 1);
+    b.asm.bne(reg::T0, reg::ZERO, ges_scan);
+    b.asm.nop();
+    b.asm.sltu(reg::T0, reg::S4, reg::S5);
+    b.asm.beq(reg::T0, reg::ZERO, ges_done);
+    b.asm.nop();
+    b.asm.mov(reg::A0, reg::S1);
+    b.asm.mov(reg::A1, reg::S2);
+    b.asm.mov(reg::A2, reg::S3);
+    b.jal_reloc(sub_fat_get);
+    b.asm.nop();
+    b.asm.addiu(reg::T0, reg::ZERO, -1);
+    b.asm.beq(reg::V0, reg::T0, ges_done);
+    b.asm.nop();
+    b.asm.bgez(reg::V0, ges_done);
+    b.asm.nop();
+    b.asm.li32(reg::T0, 0x7FFF_FFFF);
+    b.asm.and(reg::S3, reg::V0, reg::T0);
+    b.asm.beq(reg::ZERO, reg::ZERO, ges_scan);
+    b.asm.nop();
+
+    b.asm.bind(ges_done);
+    b.asm.mov(reg::V0, reg::S6);
+    b.asm.beq(reg::ZERO, reg::ZERO, ges_ret);
+    b.asm.nop();
+
+    b.asm.bind(ges_no_entry);
+    b.asm.addiu(reg::V0, reg::ZERO, MC_RES_NO_ENTRY);
+
     b.asm.bind(ges_ret);
     b.asm.lw(reg::S0, reg::SP, 0);
     b.asm.lw(reg::S1, reg::SP, 4);
-    b.asm.lw(reg::RA, reg::SP, 8);
-    b.asm.addiu(reg::SP, reg::SP, 24);
+    b.asm.lw(reg::S2, reg::SP, 8);
+    b.asm.lw(reg::S3, reg::SP, 12);
+    b.asm.lw(reg::S4, reg::SP, 16);
+    b.asm.lw(reg::S5, reg::SP, 20);
+    b.asm.lw(reg::S6, reg::SP, 24);
+    b.asm.lw(reg::RA, reg::SP, 28);
+    b.asm.addiu(reg::SP, reg::SP, 40);
     b.asm.jr(reg::RA);
     b.asm.nop();
 
@@ -3540,7 +3779,19 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.nop();
 
     // fno = 0xFE / 0x70: mcInit -> `[0, 0x0220, 0x0220]` (satisfies SDK 1.x..3.x version checks).
+    // Resets per-port P_SEEN and McGetDir cursor so a fresh mcInit always observes
+    // initial card-change detection cleanly.
     b.asm.bind(h_init);
+    b.asm.lw(reg::T1, reg::ZERO, STATE_MC_STATE_PTR);
+    b.asm.nop();
+    let init_no_ws = b.asm.new_label();
+    b.asm.beq(reg::T1, reg::ZERO, init_no_ws);
+    b.asm.nop();
+    b.asm.sw(reg::ZERO, reg::T1, P_SEEN);
+    b.asm.sw(reg::ZERO, reg::T1, 64 + P_SEEN);
+    b.asm.sw(reg::ZERO, reg::T1, OFF_GETDIR_STATE + GD_ACTIVE);
+    b.asm.sw(reg::ZERO, reg::T1, OFF_GETDIR_STATE + 64 + GD_ACTIVE);
+    b.asm.bind(init_no_ws);
     b.asm.sw(reg::ZERO, reg::S0, 0);
     b.asm.addiu(reg::T0, reg::ZERO, 0x0220);
     b.asm.sw(reg::T0, reg::S0, 4);
@@ -3550,7 +3801,8 @@ pub fn build_mcserv_irx() -> Vec<u8> {
 
     // fno = 0x01 / 0x78: mcGetInfo (mcDescParam_t: port=+4, slot=+8, param=+28).
     // Calls MCMAN::McGetInfo, populates 192-byte mcEndParam_t (type=+0, free=+4,
-    // format=+8 for xmcserv AND format=+144/+0x90 for SDK 2.x mcserv, res=+12),
+    // format=+8 for xmcserv, format=+48/+0x30 for 64-byte early mcEndParam_t,
+    // and format=+144/+0x90 for SDK 2.x/3.x mcserv, res=+12),
     // DMAs 192 bytes to EE `param` if non-null, and returns `[res, type, free]`.
     b.asm.bind(h_getinfo);
     for off in (0..192i16).step_by(4) {
@@ -3565,7 +3817,8 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.mov(reg::S3, reg::V0); // res
     b.asm.lw(reg::T2, reg::S0, OFF_END_PARAM + 8); // format (0 or 1)
     b.asm.nop();
-    b.asm.sw(reg::T2, reg::S0, OFF_END_PARAM + 144); // format at +0x90 for SDK 2.x mcserv
+    b.asm.sw(reg::T2, reg::S0, OFF_END_PARAM + 48); // format at +0x30 for 64-byte mcEndParam_t
+    b.asm.sw(reg::T2, reg::S0, OFF_END_PARAM + 144); // format at +0x90 for SDK 2.x/3.x mcserv
     b.asm.sw(reg::S3, reg::S0, OFF_END_PARAM + 12);
     b.asm.addiu(reg::A0, reg::S0, OFF_END_PARAM);
     b.asm.mov(reg::A1, reg::S2);
@@ -4041,9 +4294,11 @@ pub fn build_mcserv_irx() -> Vec<u8> {
     b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
     b.asm.nop();
 
-    // fno = 0x15: mcGetSlotMax -> 1 slot per port.
+    // fno = 0x15: mcGetSlotMax (port at +4) -> 1 slot for ports 0..1, 0 otherwise.
     b.asm.bind(h_slotmax);
-    b.asm.addiu(reg::T0, reg::ZERO, 1);
+    b.asm.lw(reg::T1, reg::S0, 4);
+    b.asm.nop();
+    b.asm.sltiu(reg::T0, reg::T1, 2);
     b.asm.sw(reg::T0, reg::S0, 0);
     b.asm.beq(reg::ZERO, reg::ZERO, h_ret);
     b.asm.nop();
