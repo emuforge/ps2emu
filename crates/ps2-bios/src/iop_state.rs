@@ -201,6 +201,9 @@ pub const STATE_TH_MAX_TID: i16 = 0x0CE0;
 /// `sceCdSearchFile` / `sceCdSeek` / `sceCdStop` / `sceCdStandby` calls across
 /// `DelayThread` yields.
 pub const STATE_CDVD_LOCK: i16 = 0x0CE4;
+/// Last logical block address cached in `IOMAN`'s private 2048-byte `cdrom0:`
+/// sector cache (`0x0CE8`, `0xFFFF_FFFF` = empty/invalid).
+pub const STATE_IOMAN_CD_CACHED_LBA: i16 = 0x0CE8;
 /// `INTRMANI` per-channel IOP DMA IRQ handler table: 13 entries x 8 bytes
 /// `{ fn, arg }` for DMA channels `0..=12` (`irq 32..=38` -> ch `0..=6` in
 /// `DICR`, `irq 40..=45` -> ch `7..=12` in `DICR2`; `0x0E00..0x0E68`).
@@ -510,7 +513,7 @@ pub fn emit_elf32_relocate_subroutine(a: &mut Assembler) {
     let try_rlo = a.new_label();
     let done = a.new_label();
 
-    a.addiu(reg::SP, reg::SP, -32);
+    a.addiu(reg::SP, reg::SP, -160);
     a.sw(reg::S0, reg::SP, 0);
     a.sw(reg::S1, reg::SP, 4);
     a.sw(reg::S2, reg::SP, 8);
@@ -627,7 +630,7 @@ pub fn emit_elf32_relocate_subroutine(a: &mut Assembler) {
     a.lhu(reg::S2, reg::A0, 48); // e_shnum
     a.nop();
     a.addu(reg::S0, reg::A0, reg::S0);
-    a.mov(reg::S4, reg::ZERO); // pending R_MIPS_HI16 address (0 = none)
+    a.mov(reg::S4, reg::ZERO); // pending R_MIPS_HI16 count (0..=32, slots at SP+32..SP+160)
 
     a.bind(sh_loop);
     a.beq(reg::S2, reg::ZERO, done);
@@ -682,16 +685,25 @@ pub fn emit_elf32_relocate_subroutine(a: &mut Assembler) {
     a.beq(reg::ZERO, reg::ZERO, rel_next);
     a.nop();
 
-    // R_MIPS_HI16 (5): remember HI16 instruction address in $s4 until paired LO16
+    // R_MIPS_HI16 (5): push HI16 instruction address onto the 32-entry pending
+    // stack at `SP+32..SP+160` until the paired `R_MIPS_LO16` arrives (System V
+    // MIPS psABI consecutive-HI16 extension used by GCC MIPS codegen).
     a.bind(try_rhi);
     a.addiu(reg::T7, reg::ZERO, i16::from(R_MIPS_HI16));
     a.bne(reg::T5, reg::T7, try_rlo);
     a.nop();
-    a.mov(reg::S4, reg::T6);
+    a.sltiu(reg::T7, reg::S4, 32);
+    a.beq(reg::T7, reg::ZERO, rel_next);
+    a.nop();
+    a.sll(reg::T7, reg::S4, 2);
+    a.addu(reg::T7, reg::SP, reg::T7);
+    a.sw(reg::T6, reg::T7, 32);
+    a.addiu(reg::S4, reg::S4, 1);
     a.beq(reg::ZERO, reg::ZERO, rel_next);
     a.nop();
 
-    // R_MIPS_LO16 (6): resolve pending HI16 (if any) + LO16 with signed carry!
+    // R_MIPS_LO16 (6): resolve all pending HI16 entries (if any) + LO16 with
+    // signed 16-bit carry (`new_hi = ((ahi + alo + load_base + 0x8000) >> 16)`).
     a.bind(try_rlo);
     a.addiu(reg::T7, reg::ZERO, i16::from(R_MIPS_LO16));
     a.bne(reg::T5, reg::T7, rel_next);
@@ -704,20 +716,27 @@ pub fn emit_elf32_relocate_subroutine(a: &mut Assembler) {
     let skip_hi = a.new_label();
     a.beq(reg::S4, reg::ZERO, skip_hi);
     a.nop();
-    a.lw(reg::T9, reg::S4, 0); // hi_insn
+    let hi_loop = a.here();
+    a.addiu(reg::S4, reg::S4, -1);
+    a.sll(reg::T1, reg::S4, 2);
+    a.addu(reg::T1, reg::SP, reg::T1);
+    a.lw(reg::T7, reg::T1, 32); // hi_addr
+    a.nop();
+    a.lw(reg::T9, reg::T7, 0); // hi_insn
     a.nop();
     a.sll(reg::T1, reg::T9, 16); // ahi = (hi_insn & 0xFFFF) << 16
     a.addu(reg::T1, reg::T1, reg::T0); // ahl = ahi + alo
     a.addu(reg::T1, reg::T1, reg::A1); // sum = ahl + load_base
     // new_hi = ((sum + 0x8000) >> 16) & 0xFFFF
-    a.li32(reg::T7, 0x0000_8000);
-    a.addu(reg::T1, reg::T1, reg::T7);
+    a.li32(reg::T5, 0x0000_8000);
+    a.addu(reg::T1, reg::T1, reg::T5);
     a.srl(reg::T1, reg::T1, 16);
-    a.li32(reg::T7, 0xFFFF_0000);
-    a.and(reg::T9, reg::T9, reg::T7);
+    a.li32(reg::T5, 0xFFFF_0000);
+    a.and(reg::T9, reg::T9, reg::T5);
     a.or(reg::T9, reg::T9, reg::T1);
-    a.sw(reg::T9, reg::S4, 0);
-    a.mov(reg::S4, reg::ZERO);
+    a.sw(reg::T9, reg::T7, 0);
+    a.bne(reg::S4, reg::ZERO, hi_loop);
+    a.nop();
     a.bind(skip_hi);
     a.addu(reg::T0, reg::T0, reg::A1);
     a.andi(reg::T0, reg::T0, 0xFFFF);
@@ -731,7 +750,32 @@ pub fn emit_elf32_relocate_subroutine(a: &mut Assembler) {
     a.beq(reg::ZERO, reg::ZERO, rel_loop);
     a.nop();
 
+    // Flush any orphaned R_MIPS_HI16 entries at section end with `alo = 0` so
+    // an unpaired `lui` still shifts by `load_base` instead of staying near 0.
     a.bind(sh_next);
+    let orphan_done = a.new_label();
+    a.beq(reg::S4, reg::ZERO, orphan_done);
+    a.nop();
+    let orphan_loop = a.here();
+    a.addiu(reg::S4, reg::S4, -1);
+    a.sll(reg::T1, reg::S4, 2);
+    a.addu(reg::T1, reg::SP, reg::T1);
+    a.lw(reg::T7, reg::T1, 32);
+    a.nop();
+    a.lw(reg::T9, reg::T7, 0);
+    a.nop();
+    a.sll(reg::T1, reg::T9, 16);
+    a.addu(reg::T1, reg::T1, reg::A1);
+    a.li32(reg::T5, 0x0000_8000);
+    a.addu(reg::T1, reg::T1, reg::T5);
+    a.srl(reg::T1, reg::T1, 16);
+    a.li32(reg::T5, 0xFFFF_0000);
+    a.and(reg::T9, reg::T9, reg::T5);
+    a.or(reg::T9, reg::T9, reg::T1);
+    a.sw(reg::T9, reg::T7, 0);
+    a.bne(reg::S4, reg::ZERO, orphan_loop);
+    a.nop();
+    a.bind(orphan_done);
     a.addu(reg::S0, reg::S0, reg::S1);
     a.addiu(reg::S2, reg::S2, -1);
     a.beq(reg::ZERO, reg::ZERO, sh_loop);
@@ -749,7 +793,7 @@ pub fn emit_elf32_relocate_subroutine(a: &mut Assembler) {
     a.lw(reg::S4, reg::SP, 16);
     a.lw(reg::S5, reg::SP, 20);
     a.lw(reg::RA, reg::SP, 24);
-    a.addiu(reg::SP, reg::SP, 32);
+    a.addiu(reg::SP, reg::SP, 160);
     a.jr(reg::RA);
     a.nop();
 
@@ -763,7 +807,7 @@ pub fn emit_elf32_relocate_subroutine(a: &mut Assembler) {
     a.lw(reg::S4, reg::SP, 16);
     a.lw(reg::S5, reg::SP, 20);
     a.lw(reg::RA, reg::SP, 24);
-    a.addiu(reg::SP, reg::SP, 32);
+    a.addiu(reg::SP, reg::SP, 160);
     a.jr(reg::RA);
     a.nop();
 }
