@@ -121,10 +121,15 @@ pub(crate) struct WorkerInitInfo {
 /// Completed CPU readback payload `(width, height, rgba_bytes)` returned by the GS worker.
 pub(crate) type ReadbackReply = Option<(u32, u32, Vec<u8>)>;
 
+/// Maximum number of idle [`FrameBatch`] instances (each holding lent host-visible
+/// Vulkan staging buffers) retained in the recycle queue at once.
+const MAX_RECYCLED_BATCHES: usize = 3;
+
 /// Handle bundle returned by [`spawn_worker`].
 pub(crate) struct SpawnedWorker {
     pub(crate) cmd_tx: mpsc::SyncSender<GsCmd>,
     pub(crate) recycle_rx: mpsc::Receiver<FrameBatch>,
+    pub(crate) recycled_batches: Arc<AtomicUsize>,
     pub(crate) handle: JoinHandle<()>,
     pub(crate) info: WorkerInitInfo,
 }
@@ -511,6 +516,7 @@ struct GpuWorker {
     pictures: Option<forge_gpu_picture::Ring>,
     compiled_gfx_count: Arc<AtomicUsize>,
     recycle_tx: mpsc::Sender<FrameBatch>,
+    recycled_batches: Arc<AtomicUsize>,
 }
 
 /// Width of a render target in 1x pixels.
@@ -533,6 +539,8 @@ pub(crate) fn spawn_worker(
     // Pre-seed 2 empty batches so the EE thread swaps without heap allocations.
     let _ = recycle_tx.send(FrameBatch::new());
     let _ = recycle_tx.send(FrameBatch::new());
+    let recycled_batches = Arc::new(AtomicUsize::new(2));
+    let worker_recycled = Arc::clone(&recycled_batches);
 
     let handle = thread::Builder::new()
         .name("ps2-gs-vk".into())
@@ -543,6 +551,7 @@ pub(crate) fn spawn_worker(
                 config,
                 compiled_gfx_count,
                 recycle_tx,
+                worker_recycled,
             ) {
                 Ok((w, info)) => {
                     let _ = init_tx.send(Ok(info));
@@ -558,7 +567,7 @@ pub(crate) fn spawn_worker(
         .map_err(|e| format!("failed to spawn ps2-gs-vk worker thread: {e}"))?;
 
     match init_rx.recv() {
-        Ok(Ok(info)) => Ok(SpawnedWorker { cmd_tx, recycle_rx, handle, info }),
+        Ok(Ok(info)) => Ok(SpawnedWorker { cmd_tx, recycle_rx, recycled_batches, handle, info }),
         Ok(Err(e)) => {
             let _ = handle.join();
             Err(e)
@@ -577,6 +586,7 @@ impl GpuWorker {
         config: GsRenderConfig,
         compiled_gfx_count: Arc<AtomicUsize>,
         recycle_tx: mpsc::Sender<FrameBatch>,
+        recycled_batches: Arc<AtomicUsize>,
     ) -> Result<(Self, WorkerInitInfo), String> {
         let ctx = VkContext::new(preferred_device, most_dynamic)?;
         let mut gfx = ctx
@@ -793,6 +803,7 @@ impl GpuWorker {
             pictures,
             compiled_gfx_count,
             recycle_tx,
+            recycled_batches,
         };
         worker.ctx.begin_cmd()?;
         worker.ctx.cmd_clear_color_image(&mut worker.dummy_rt);
@@ -807,8 +818,20 @@ impl GpuWorker {
     }
 
     fn recycle(&self, mut batch: FrameBatch) {
+        if self.recycled_batches.load(Ordering::Acquire) >= MAX_RECYCLED_BATCHES {
+            for (list, buf) in batch.lists() {
+                self.retire(list, buf);
+            }
+            return;
+        }
         batch.clear_for_recycle();
-        let _ = self.recycle_tx.send(batch);
+        self.recycled_batches.fetch_add(1, Ordering::AcqRel);
+        if let Err(mpsc::SendError(mut batch)) = self.recycle_tx.send(batch) {
+            self.recycled_batches.fetch_sub(1, Ordering::AcqRel);
+            for (list, buf) in batch.lists() {
+                self.retire(list, buf);
+            }
+        }
     }
 
     fn run_loop(&mut self, cmd_rx: mpsc::Receiver<GsCmd>) {
@@ -1005,6 +1028,11 @@ impl GpuWorker {
                             self.retire(list, buf);
                         }
                     }
+                    debug_assert_eq!(
+                        self.ctx.lent_count(),
+                        0,
+                        "all lent upload buffers must be returned before Vulkan shutdown"
+                    );
                     break;
                 }
             }

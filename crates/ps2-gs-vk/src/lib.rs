@@ -316,6 +316,7 @@ pub(crate) enum FrameCmd {
 pub struct VulkanGsBackend {
     cmd_tx: mpsc::SyncSender<GsCmd>,
     recycle_rx: mpsc::Receiver<FrameBatch>,
+    recycled_batches: Arc<AtomicUsize>,
     worker_handle: Option<JoinHandle<()>>,
     worker_thread_id: ThreadId,
     worker_tid: Option<i32>,
@@ -440,12 +441,13 @@ impl VulkanGsBackend {
         config.anisotropy = config.anisotropy.clamp(1, 16);
 
         let compiled_gfx_count = Arc::new(AtomicUsize::new(0));
-        let SpawnedWorker { cmd_tx, recycle_rx, handle: worker_handle, info } =
+        let SpawnedWorker { cmd_tx, recycle_rx, recycled_batches, handle: worker_handle, info } =
             spawn_worker(preferred_device, most_dynamic, config, Arc::clone(&compiled_gfx_count))?;
 
         Ok(Self {
             cmd_tx,
             recycle_rx,
+            recycled_batches,
             worker_handle: Some(worker_handle),
             worker_thread_id: info.thread_id,
             worker_tid: info.worker_tid,
@@ -1033,16 +1035,22 @@ impl VulkanGsBackend {
         self.sampled_vram_pages = [0; 8];
         self.queued_rt_pages = [0; 8];
 
-        let fresh = self.recycle_rx.try_recv().unwrap_or_else(|_| FrameBatch::new());
+        let fresh = match self.recycle_rx.try_recv() {
+            Ok(batch) => {
+                self.recycled_batches.fetch_sub(1, Ordering::AcqRel);
+                batch
+            }
+            Err(_) => FrameBatch::new(),
+        };
         std::mem::replace(&mut self.batch, fresh)
     }
 
     /// Submits the current batch asynchronously to the GS worker thread without blocking.
     fn submit_batch_async(&mut self) {
-        let batch = self.take_batch();
-        if batch.is_empty() {
+        if self.batch.is_empty() {
             return;
         }
+        let batch = self.take_batch();
         let _ = self.cmd_tx.send(GsCmd::SubmitDraws { batch });
     }
 
@@ -6727,5 +6735,57 @@ mod tests {
         );
         let hud = (16 * 640 + 16) * 4;
         assert_eq!(&rgba[hud..hud + 3], &[0xEE, 0x00, 0x00], "HUD sprite must render on top");
+    }
+
+    #[test]
+    fn empty_async_batch_submits_do_not_leak_lent_upload_buffers_or_vulkan_device() {
+        let Ok(backend) = VulkanGsBackend::new(GsRenderConfig::default()) else {
+            return;
+        };
+        let mut gs = Gs::default();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (447u64 << 48), 0);
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x8022_4466, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (64u64 << 4) | ((64u64 << 4) << 16), 0);
+        gs.set_privileged_reg(ps2_gs::Privileged::Pmode, 0x1);
+        gs.set_privileged_reg(ps2_gs::Privileged::Dispfb1, 10u64 << 9);
+        gs.set_privileged_reg(
+            ps2_gs::Privileged::Display1,
+            (3u64 << 23) | ((640u64 * 4 - 1) << 32) | (447u64 << 44),
+        );
+        let mut rgba = Vec::new();
+        // Run two frames so recycled batches acquire lent host-visible Vulkan buffers.
+        for _ in 0..2 {
+            gs.write_reg(reg::XYZ2, 0, 0);
+            gs.write_reg(reg::XYZ2, (64u64 << 4) | ((64u64 << 4) << 16), 0);
+            let _ = gs.readout_display_frame_scaled(&mut rgba);
+        }
+        let vk = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend");
+        let had_lent_before = vk.batch.vtx_staging.is_in_lent()
+            || vk.batch.idx_staging.is_in_lent()
+            || vk.batch.meta_staging.is_in_lent()
+            || vk.batch.vram_stage.is_in_lent();
+        // Repeated empty async flushes must not swap out and drop batches holding lent buffers.
+        for _ in 0..32 {
+            vk.submit_batch_async();
+        }
+        let has_lent_after = vk.batch.vtx_staging.is_in_lent()
+            || vk.batch.idx_staging.is_in_lent()
+            || vk.batch.meta_staging.is_in_lent()
+            || vk.batch.vram_stage.is_in_lent();
+        assert_eq!(
+            has_lent_after, had_lent_before,
+            "empty submit_batch_async must preserve the active batch and its lent Vulkan buffers"
+        );
+        // Dropping `gs` triggers `VulkanGsBackend::drop` -> `GsCmd::Shutdown`, where
+        // `debug_assert_eq!(self.ctx.lent_count(), 0)` verifies zero leaked buffers and clean
+        // `VkDevice` teardown.
+        drop(gs);
     }
 }

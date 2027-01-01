@@ -1298,6 +1298,12 @@ impl VkContext {
         })
     }
 
+    /// Number of Vulkan upload buffer mappings currently lent to `FrameBatch` lists.
+    #[must_use]
+    pub fn lent_count(&self) -> usize {
+        self.lent.get()
+    }
+
     /// Takes back what [`Self::lend`] gave away for `buf`.
     pub fn give_back(&self, buf: &mut Buffer, words: &'static mut [u32]) {
         if buf.lent && buf.mapped.is_some_and(|p| p.as_ptr().cast_const() == words.as_ptr().cast())

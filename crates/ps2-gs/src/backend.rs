@@ -375,7 +375,9 @@ pub(crate) struct BackendSlot {
 
 impl BackendSlot {
     pub(crate) fn new(backend: Option<Box<dyn GsBackend>>) -> Self {
-        Self { backend, ..Self::default() }
+        let mut slot = Self::default();
+        slot.backend = backend;
+        slot
     }
 
     pub(crate) fn is_some(&self) -> bool {
@@ -418,6 +420,14 @@ impl BackendSlot {
         }
         self.dirty_pages = [0; 8];
         self.transfer_marked = false;
+    }
+}
+
+impl Drop for BackendSlot {
+    fn drop(&mut self) {
+        if let (Some(backend), Some(lane)) = (self.backend.as_deref_mut(), self.lane.take()) {
+            backend.close_triangles(lane);
+        }
     }
 }
 
