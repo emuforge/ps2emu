@@ -180,6 +180,10 @@ struct RtMeta {
     dirty_rect_1x: Option<[i32; 4]>,
     has_gpu_draws: bool,
     needs_vram_upload: bool,
+    /// Cumulative 512-bit mask of pages inside this RT overwritten in VRAM
+    /// since the last GPU draw targeting it (so chunked uploads/blits clear
+    /// `has_gpu_draws` once at least half of the RT has been replaced).
+    overwritten_pages: [u64; 8],
     /// Lines from the top that were drawn to. A scissor rectangle can reach far
     /// below that, into memory that belongs to something else.
     drawn_height_1x: u32,
@@ -276,6 +280,7 @@ pub(crate) struct DrawRun {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FrameCmd {
     VramCopy { src_off: u64, dst_off: u64, size: u64 },
+    VramLocalCopy { src_off: u64, dst_off: u64, size: u64 },
     DrawRuns { run_start: usize, run_end: usize },
     SyncRtToVram { rt_key: RtKey, height_1x: u32, psm: Psm },
     UploadVramToRt { rt_key: RtKey, psm: Psm, height_1x: u32 },
@@ -1530,6 +1535,148 @@ impl VulkanGsBackend {
         }
     }
 
+    /// Invalidates cached GPU color and depth render targets whose active VRAM
+    /// pages overlap `changed`. When `force_clear_gpu` is true (used by GPU-side
+    /// `TRXDIR = 2` copies after any partially-overwritten dirty RT has been
+    /// synced to VRAM), any hit RT immediately clears `has_gpu_draws` so display
+    /// readout reflects the fresh VRAM contents.
+    fn invalidate_targets_for_vram_write(&mut self, changed: &[u64; 8], force_clear_gpu: bool) {
+        let mut invalidated_stack = [(RtKey { fbp_pages: 0, fbw_blocks: 0 }, false); 16];
+        let mut invalidated_len = 0usize;
+        let mut invalidated_overflow: Option<Vec<(RtKey, bool)>> = None;
+        let mut record_inv = |rk: RtKey, clear_gpu: bool| {
+            if invalidated_len < invalidated_stack.len() {
+                invalidated_stack[invalidated_len] = (rk, clear_gpu);
+                invalidated_len += 1;
+            } else {
+                invalidated_overflow.get_or_insert_with(Vec::new).push((rk, clear_gpu));
+            }
+        };
+        let mut any_rt_hit = false;
+        for (&rk, rt) in &mut self.rt_meta {
+            if !rt.dirty_in_vram && !rt.has_gpu_draws {
+                continue;
+            }
+            let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
+            let total = Self::rt_page_span(rk.fbw_blocks, rt.psm, eff_h) as usize;
+            let start = rk.fbp_pages as usize;
+            let end = (start + total).min(512);
+            let mut hit_pages = 0usize;
+            for page in start..end {
+                let bit = 1u64 << (page & 63);
+                if (changed[page >> 6] & bit) != 0 {
+                    rt.overwritten_pages[page >> 6] |= bit;
+                    hit_pages += 1;
+                }
+            }
+            if hit_pages > 0 {
+                any_rt_hit = true;
+                let was_dirty = rt.dirty_in_vram;
+                let had_gpu = rt.has_gpu_draws;
+                rt.dirty_in_vram = false;
+                rt.dirty_rect_1x = None;
+                rt.needs_vram_upload = true;
+                let cum_hit: usize =
+                    rt.overwritten_pages.iter().map(|w| w.count_ones() as usize).sum();
+                let clear_gpu = force_clear_gpu || cum_hit * 2 >= total.max(1);
+                if clear_gpu {
+                    rt.has_gpu_draws = false;
+                }
+                if was_dirty || (clear_gpu && had_gpu) {
+                    record_inv(rk, clear_gpu);
+                }
+            }
+        }
+        for (&rk, &(psm, used_h)) in &self.pending_dirty_rts {
+            let eff_h = if used_h > 0 { used_h } else { RT_HEIGHT_1X };
+            let total = Self::rt_page_span(rk.fbw_blocks, psm, eff_h) as usize;
+            let start = rk.fbp_pages as usize;
+            let end = (start + total).min(512);
+            for page in start..end {
+                if (changed[page >> 6] & (1u64 << (page & 63))) != 0 {
+                    record_inv(rk, false);
+                    break;
+                }
+            }
+        }
+        if invalidated_len > 0 {
+            self.close_open_draw_runs();
+            for &(rk, clear_gpu) in &invalidated_stack[..invalidated_len] {
+                self.pending_dirty_rts.remove(&rk);
+                self.batch
+                    .frame_cmds
+                    .push(FrameCmd::InvalidateRt { rt_key: rk, clear_has_gpu_draws: clear_gpu });
+            }
+            if let Some(extra) = invalidated_overflow {
+                for (rk, clear_gpu) in extra {
+                    self.pending_dirty_rts.remove(&rk);
+                    self.batch.frame_cmds.push(FrameCmd::InvalidateRt {
+                        rt_key: rk,
+                        clear_has_gpu_draws: clear_gpu,
+                    });
+                }
+            }
+            self.rebuild_dirty_rt_pages();
+        }
+        if any_rt_hit || invalidated_len > 0 {
+            self.last_rt_mark = None;
+        }
+        // VRAM writes that overlap a GPU depth target make VRAM newer than that
+        // depth target: drop its `zb_meta` entry so a subsequent textured draw
+        // over those pages never overwrites fresh VRAM with stale depth data via
+        // `SyncDepthToVram`, and any later depth-buffered draw re-syncs fresh
+        // VRAM via `SyncVramToDepth`.
+        if !self.zb_meta.is_empty() {
+            self.note_drawn_lines();
+            let prev_zb_len = self.zb_meta.len();
+            self.zb_meta.retain(|&zk, zb| {
+                let eff_h = if zb.drawn_height_1x > 0 { zb.drawn_height_1x } else { RT_HEIGHT_1X };
+                let span = page_span(zk.fbw_blocks, zb.psm, eff_h);
+                let end = (zk.zbp_pages + span).min(512);
+                !(zk.zbp_pages..end).any(|p| (changed[(p >> 6) as usize] & (1u64 << (p & 63))) != 0)
+            });
+            if self.zb_meta.len() != prev_zb_len {
+                self.close_open_draw_runs();
+                self.last_zb_mark = None;
+            }
+        }
+    }
+
+    /// Reads back any GPU-newer VRAM pages covered by `read` into CPU `vram`.
+    fn sync_gpu_pages_to_cpu(&mut self, vram: &mut [u8], read: [u64; 8], drain_all_if_empty: bool) {
+        if vram.len() < VRAM_LEN {
+            return;
+        }
+        self.ensure_initial_vram_uploaded(vram);
+        // Color and Z that only a target holds go to the GPU's VRAM first.
+        self.sync_dirty_targets(&read);
+        let newer = self.gpu_overwritten_vram_pages;
+        let mut pages = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| read[i] & newer[i]);
+        // `vram` is up to date then, and the draws in the batch need not be done first.
+        if pages == [0; 8] {
+            return;
+        }
+        // Nothing was drawn since the last readback: this one goes on with the same picture,
+        // so what is left of it comes at once.
+        if drain_all_if_empty && self.batch.is_empty() {
+            pages = newer;
+        }
+        // A picture still on its way has a channel of its own, and stays.
+        let batch = self.take_batch();
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.cmd_tx.send(GsCmd::ReadPages { batch, pages, reply: tx }).is_err() {
+            return;
+        }
+        let Ok(Ok(fresh)) = rx.recv() else {
+            return;
+        };
+        let covered = (0..512usize).filter(|p| pages[p >> 6] >> (p & 63) & 1 != 0);
+        for (page, bytes) in covered.zip(fresh.as_chunks::<8192>().0) {
+            vram[page * 8192..][..8192].copy_from_slice(bytes);
+            self.gpu_overwritten_vram_pages[page >> 6] &= !(1 << (page & 63));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_draw_run(
         &mut self,
@@ -1688,97 +1835,7 @@ impl GsBackend for VulkanGsBackend {
         // CPU VRAM is now newer than any cached GPU RT whose active page range was
         // overwritten: clear `dirty_in_vram` and mark `needs_vram_upload` so future
         // GPU draws on that RT composite over the fresh CPU pixels.
-        let mut invalidated_stack = [(RtKey { fbp_pages: 0, fbw_blocks: 0 }, false); 16];
-        let mut invalidated_len = 0usize;
-        let mut invalidated_overflow: Option<Vec<(RtKey, bool)>> = None;
-        let mut record_inv = |rk: RtKey, clear_gpu: bool| {
-            if invalidated_len < invalidated_stack.len() {
-                invalidated_stack[invalidated_len] = (rk, clear_gpu);
-                invalidated_len += 1;
-            } else {
-                invalidated_overflow.get_or_insert_with(Vec::new).push((rk, clear_gpu));
-            }
-        };
-        for (&rk, rt) in &mut self.rt_meta {
-            if !rt.dirty_in_vram && !rt.has_gpu_draws {
-                continue;
-            }
-            let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
-            let total = Self::rt_page_span(rk.fbw_blocks, rt.psm, eff_h) as usize;
-            let start = rk.fbp_pages as usize;
-            let end = (start + total).min(512);
-            let mut hit_pages = 0usize;
-            for page in start..end {
-                if (changed[page >> 6] & (1u64 << (page & 63))) != 0 {
-                    hit_pages += 1;
-                }
-            }
-            if hit_pages > 0 {
-                let was_dirty = rt.dirty_in_vram;
-                let had_gpu = rt.has_gpu_draws;
-                rt.dirty_in_vram = false;
-                rt.dirty_rect_1x = None;
-                rt.needs_vram_upload = true;
-                let clear_gpu = hit_pages * 2 >= total.max(1);
-                if clear_gpu {
-                    rt.has_gpu_draws = false;
-                }
-                if was_dirty || (clear_gpu && had_gpu) {
-                    record_inv(rk, clear_gpu);
-                }
-            }
-        }
-        for (&rk, &(psm, used_h)) in &self.pending_dirty_rts {
-            let eff_h = if used_h > 0 { used_h } else { RT_HEIGHT_1X };
-            let total = Self::rt_page_span(rk.fbw_blocks, psm, eff_h) as usize;
-            let start = rk.fbp_pages as usize;
-            let end = (start + total).min(512);
-            for page in start..end {
-                if (changed[page >> 6] & (1u64 << (page & 63))) != 0 {
-                    record_inv(rk, false);
-                    break;
-                }
-            }
-        }
-        if invalidated_len > 0 {
-            self.close_open_draw_runs();
-            for &(rk, clear_gpu) in &invalidated_stack[..invalidated_len] {
-                self.pending_dirty_rts.remove(&rk);
-                self.batch
-                    .frame_cmds
-                    .push(FrameCmd::InvalidateRt { rt_key: rk, clear_has_gpu_draws: clear_gpu });
-            }
-            if let Some(extra) = invalidated_overflow {
-                for (rk, clear_gpu) in extra {
-                    self.pending_dirty_rts.remove(&rk);
-                    self.batch.frame_cmds.push(FrameCmd::InvalidateRt {
-                        rt_key: rk,
-                        clear_has_gpu_draws: clear_gpu,
-                    });
-                }
-            }
-            self.last_rt_mark = None;
-            self.rebuild_dirty_rt_pages();
-        }
-        // CPU VRAM writes that overlap a GPU depth target make CPU VRAM newer than
-        // that depth target: drop its `zb_meta` entry so a subsequent textured draw
-        // over those pages never overwrites the freshly uploaded CPU texture with
-        // stale depth data via `SyncDepthToVram`, and any later depth-buffered draw
-        // re-syncs fresh VRAM via `SyncVramToDepth`.
-        if !self.zb_meta.is_empty() {
-            self.note_drawn_lines();
-            let prev_zb_len = self.zb_meta.len();
-            self.zb_meta.retain(|&zk, zb| {
-                let eff_h = if zb.drawn_height_1x > 0 { zb.drawn_height_1x } else { RT_HEIGHT_1X };
-                let span = page_span(zk.fbw_blocks, zb.psm, eff_h);
-                let end = (zk.zbp_pages + span).min(512);
-                !(zk.zbp_pages..end).any(|p| (changed[(p >> 6) as usize] & (1u64 << (p & 63))) != 0)
-            });
-            if self.zb_meta.len() != prev_zb_len {
-                self.close_open_draw_runs();
-                self.last_zb_mark = None;
-            }
-        }
+        self.invalidate_targets_for_vram_write(&changed, false);
         // Stage modified 256-byte block runs directly from hot `Gs::vram` into
         // the lent Vulkan `HostUpload` buffer (zero `cpu_vram_shadow` copy).
         self.note_vram_pages_written(&changed);
@@ -2203,6 +2260,7 @@ impl GsBackend for VulkanGsBackend {
                     rt.dirty_rect_1x = union_rect(rt.dirty_rect_1x, draw_rect);
                     rt.has_gpu_draws = true;
                     rt.needs_vram_upload = false;
+                    rt.overwritten_pages = [0; 8];
                     rt.seq = seq;
                 })
                 .or_insert(RtMeta {
@@ -2213,6 +2271,7 @@ impl GsBackend for VulkanGsBackend {
                     dirty_rect_1x: draw_rect,
                     has_gpu_draws: true,
                     needs_vram_upload: false,
+                    overwritten_pages: [0; 8],
                     drawn_height_1x: 0,
                     seq,
                 });
@@ -2653,38 +2712,125 @@ impl GsBackend for VulkanGsBackend {
         w: u32,
         h: u32,
     ) {
-        if vram.len() < VRAM_LEN {
-            return;
-        }
         let read = rect_page_mask(sbp, sbw, spsm, sx, sy, w, h);
-        self.ensure_initial_vram_uploaded(vram);
-        // Color and Z that only a target holds go to the GPU's VRAM first.
-        self.sync_dirty_targets(&read);
-        let newer = self.gpu_overwritten_vram_pages;
-        let mut pages = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| read[i] & newer[i]);
-        // `vram` is up to date then, and the draws in the batch need not be done first.
-        if pages == [0; 8] {
-            return;
+        self.sync_gpu_pages_to_cpu(vram, read, true);
+    }
+
+    fn on_local_to_local(
+        &mut self,
+        vram: &mut [u8],
+        sbp: u32,
+        sbw: u32,
+        spsm: Psm,
+        sx: u32,
+        sy: u32,
+        dbp: u32,
+        dbw: u32,
+        dpsm: Psm,
+        dx: u32,
+        dy: u32,
+        w: u32,
+        h: u32,
+        _dir_bits: u8,
+    ) -> bool {
+        if vram.len() < VRAM_LEN || w == 0 || h == 0 {
+            return false;
         }
-        // Nothing was drawn since the last readback: this one goes on with the same picture,
-        // so what is left of it comes at once.
-        if self.batch.is_empty() {
-            pages = newer;
+        if let Some((src_p, dst_p, num_pages)) =
+            try_local_page_copy(sbp, sbw, spsm, sx, sy, dbp, dbw, dpsm, dx, dy, w, h)
+        {
+            self.ensure_initial_vram_uploaded(vram);
+            self.note_drawn_lines();
+            let src_mask = page_range_mask(src_p, num_pages);
+            let dst_mask = page_range_mask(dst_p, num_pages);
+
+            // Check whether source pages have GPU-authored data newer than CPU `vram`.
+            let mut src_is_gpu_newer = (0..8).any(|i| {
+                (src_mask[i] & (self.dirty_rt_pages[i] | self.gpu_overwritten_vram_pages[i])) != 0
+            });
+            if !src_is_gpu_newer {
+                for (&zk, zb) in &self.zb_meta {
+                    if zb.dirty_in_vram && zb.drawn_height_1x > 0 {
+                        let span = page_span(zk.fbw_blocks, zb.psm, zb.drawn_height_1x);
+                        let zmask = page_range_mask(zk.zbp_pages, span);
+                        if (0..8).any(|i| (src_mask[i] & zmask[i]) != 0) {
+                            src_is_gpu_newer = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Sync dirty targets overlapping `src_mask`, plus any dirty target only
+            // partially overwritten by `dst_mask` so its untouched pages stay intact
+            // in GPU `vram_buf` after `InvalidateRt`.
+            let mut sync_mask = src_mask;
+            for (&rk, rt) in &self.rt_meta {
+                if rt.dirty_in_vram && rt.drawn_height_1x > 0 {
+                    let span = page_span(rk.fbw_blocks, rt.psm, rt.drawn_height_1x);
+                    let rmask = page_range_mask(rk.fbp_pages, span);
+                    let overlaps_dst = (0..8).any(|i| (rmask[i] & dst_mask[i]) != 0);
+                    let has_uncovered = (0..8).any(|i| (rmask[i] & !dst_mask[i]) != 0);
+                    if overlaps_dst && has_uncovered {
+                        for i in 0..8 {
+                            sync_mask[i] |= rmask[i] & !dst_mask[i];
+                        }
+                    }
+                }
+            }
+            for (&zk, zb) in &self.zb_meta {
+                if zb.dirty_in_vram && zb.drawn_height_1x > 0 {
+                    let span = page_span(zk.fbw_blocks, zb.psm, zb.drawn_height_1x);
+                    let zmask = page_range_mask(zk.zbp_pages, span);
+                    let overlaps_dst = (0..8).any(|i| (zmask[i] & dst_mask[i]) != 0);
+                    let has_uncovered = (0..8).any(|i| (zmask[i] & !dst_mask[i]) != 0);
+                    if overlaps_dst && has_uncovered {
+                        for i in 0..8 {
+                            sync_mask[i] |= zmask[i] & !dst_mask[i];
+                        }
+                    }
+                }
+            }
+
+            self.sync_dirty_targets(&sync_mask);
+            self.next_lane = None;
+            self.last_tex0_state = None;
+            self.close_open_draw_runs();
+            self.invalidate_targets_for_vram_write(&dst_mask, true);
+            self.batch.frame_cmds.push(FrameCmd::VramLocalCopy {
+                src_off: u64::from(src_p) * 8192,
+                dst_off: u64::from(dst_p) * 8192,
+                size: u64::from(num_pages) * 8192,
+            });
+            self.note_vram_pages_written(&dst_mask);
+
+            if src_is_gpu_newer {
+                for (dst, src) in self.gpu_overwritten_vram_pages.iter_mut().zip(dst_mask) {
+                    *dst |= src;
+                }
+            } else {
+                // Source pages are CPU-identical; mirror the copy into CPU `vram`
+                // so CLUT reloads and future CPU reads see the copied bytes without
+                // needing any CPU->GPU upload.
+                let s_off = (src_p as usize) * 8192;
+                let d_off = (dst_p as usize) * 8192;
+                let len = (num_pages as usize) * 8192;
+                vram.copy_within(s_off..s_off + len, d_off);
+                for (dst, src) in self.gpu_overwritten_vram_pages.iter_mut().zip(dst_mask) {
+                    *dst &= !src;
+                }
+            }
+            return true;
         }
-        // A picture still on its way has a channel of its own, and stays.
-        let batch = self.take_batch();
-        let (tx, rx) = mpsc::sync_channel(1);
-        if self.cmd_tx.send(GsCmd::ReadPages { batch, pages, reply: tx }).is_err() {
-            return;
-        }
-        let Ok(Ok(fresh)) = rx.recv() else {
-            return;
-        };
-        let covered = (0..512usize).filter(|p| pages[p >> 6] >> (p & 63) & 1 != 0);
-        for (page, bytes) in covered.zip(fresh.as_chunks::<8192>().0) {
-            vram[page * 8192..][..8192].copy_from_slice(bytes);
-            self.gpu_overwritten_vram_pages[page >> 6] &= !(1 << (page & 63));
-        }
+
+        // General fallback (sub-rect, overlapping, or format-converting copy):
+        // sync any GPU-newer source or destination pages into CPU `vram` first so
+        // `exec_local_to_local` operates on fresh pixels.
+        let src_mask = rect_page_mask(sbp, sbw, spsm, sx, sy, w, h);
+        let dst_mask = rect_page_mask(dbp, dbw, dpsm, dx, dy, w, h);
+        let combined = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| src_mask[i] | dst_mask[i]);
+        self.sync_gpu_pages_to_cpu(vram, combined, false);
+        false
     }
 
     fn snapshot_vram(&mut self, vram: &[u8]) -> Option<Vec<u8>> {
@@ -2790,6 +2936,85 @@ impl Drop for VulkanGsBackend {
             let _ = handle.join();
         }
     }
+}
+
+/// Returns `Some((src_page, dst_page, num_pages))` when a `TRXDIR = 2`
+/// (Local->Local) transfer copies a contiguous range of whole 8 KiB VRAM pages
+/// between non-overlapping page ranges with identical full-coverage pixel
+/// storage format, eligible for a zero-stall GPU `vkCmdCopyBuffer`.
+#[allow(clippy::too_many_arguments)]
+fn try_local_page_copy(
+    sbp: u32,
+    sbw: u32,
+    spsm: Psm,
+    sx: u32,
+    sy: u32,
+    dbp: u32,
+    dbw: u32,
+    dpsm: Psm,
+    dx: u32,
+    dy: u32,
+    w: u32,
+    h: u32,
+) -> Option<(u32, u32, u32)> {
+    if spsm != dpsm
+        || !matches!(
+            spsm,
+            Psm::Ct32
+                | Psm::Z32
+                | Psm::Ct16
+                | Psm::Ct16S
+                | Psm::Z16
+                | Psm::Z16S
+                | Psm::Ct8
+                | Psm::Ct4
+        )
+    {
+        return None;
+    }
+    if (sbp & 31) != 0 || (dbp & 31) != 0 {
+        return None;
+    }
+    let (pw, ph) = spsm.page_dims();
+    if !sx.is_multiple_of(pw)
+        || !sy.is_multiple_of(ph)
+        || !dx.is_multiple_of(pw)
+        || !dy.is_multiple_of(ph)
+        || !w.is_multiple_of(pw)
+        || !h.is_multiple_of(ph)
+    {
+        return None;
+    }
+    if sx + w > 2048 || sy + h > 2048 || dx + w > 2048 || dy + h > 2048 {
+        return None;
+    }
+    let sbw_b = sbw.max(1);
+    let dbw_b = dbw.max(1);
+    let s_ppr = match spsm {
+        Psm::Ct8 | Psm::Ct4 => (sbw_b >> 1).max(1),
+        _ => sbw_b,
+    };
+    let d_ppr = match dpsm {
+        Psm::Ct8 | Psm::Ct4 => (dbw_b >> 1).max(1),
+        _ => dbw_b,
+    };
+    let px_cols = w / pw;
+    let px_rows = h / ph;
+    if px_rows > 1 && !(sx == 0 && dx == 0 && px_cols == s_ppr && s_ppr == d_ppr) {
+        return None;
+    }
+    let num_pages = px_cols * px_rows;
+    let src_p = (sbp >> 5) + (sy / ph) * s_ppr + (sx / pw);
+    let dst_p = (dbp >> 5) + (dy / ph) * d_ppr + (dx / pw);
+    if num_pages == 0 || src_p + num_pages > 512 || dst_p + num_pages > 512 {
+        return None;
+    }
+    // Non-overlapping page ranges (scan order `dir_bits` is irrelevant and
+    // Vulkan `vkCmdCopyBuffer` requires non-overlapping src/dst regions).
+    if src_p < dst_p + num_pages && dst_p < src_p + num_pages {
+        return None;
+    }
+    Some((src_p, dst_p, num_pages))
 }
 
 /// The number of 8 KiB pages from its base that a color or Z target covers.
@@ -6047,5 +6272,102 @@ mod tests {
                 "alpha byte at y={y} must reflect tall Ct16 pass (got {px:#010x})"
             );
         }
+    }
+
+    #[test]
+    fn local_to_local_copies_gpu_rt_on_gpu_and_falls_back_for_subrects() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let backend =
+            VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, (1u64 << 16) | (1u64 << 17), 0); // ZTE=1, ALWAYS
+        gs.write_reg(reg::SCISSOR_1, (511u64 << 16) | (447u64 << 48), 0);
+        gs.write_reg(reg::ZBUF_1, 0x180 | (1u64 << 24) | (1u64 << 32), 0);
+
+        // Draw black into fbp=0x00 so `color_rts[0x00].has_gpu_draws == true`.
+        gs.write_reg(reg::FRAME_1, 8u64 << 16, 0);
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x8000_0000, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (512u64 * 16) | ((448u64 * 16) << 16), 0);
+
+        // Draw solid color 0x8033_66CC (R=0xCC, G=0x66, B=0x33) into fbp=0x80.
+        gs.write_reg(reg::FRAME_1, 0x80 | (8u64 << 16), 0);
+        gs.write_reg(reg::RGBAQ, 0x8033_66CC, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (512u64 * 16) | ((448u64 * 16) << 16), 0);
+
+        let upload_before = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend")
+            .total_vram_upload_bytes;
+
+        // Copy all 112 pages from fbp=0x80 (block 0x1000) to fbp=0x00 in 4 x 28-page
+        // 64x896 Ct32 strips (matching MGS2's intro fade TRXDIR=2 pattern).
+        for strip in 0..4u64 {
+            let sbp = 0x1000 + strip * 0x380;
+            let dbp = strip * 0x380;
+            let bitblt = sbp | (1u64 << 16) | (dbp << 32) | (1u64 << 48);
+            gs.write_reg(reg::BITBLTBUF, bitblt, 0);
+            gs.write_reg(reg::TRXPOS, 0, 0);
+            gs.write_reg(reg::TRXREG, 64u64 | (896u64 << 32), 0);
+            gs.write_reg(reg::TRXDIR, 2, 0);
+        }
+
+        let upload_after = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend")
+            .total_vram_upload_bytes;
+        assert_eq!(
+            upload_before, upload_after,
+            "whole-page TRXDIR=2 must copy on GPU without CPU->GPU VRAM upload"
+        );
+
+        // Display readout of fbp=0x00 must show the freshly copied color (not old black RT).
+        gs.set_privileged_reg(ps2_gs::Privileged::Smode2, 0x0);
+        gs.set_privileged_reg(ps2_gs::Privileged::Pmode, 0x1);
+        gs.set_privileged_reg(ps2_gs::Privileged::Dispfb1, 8u64 << 9); // fbp=0x00, fbw=8, Ct32
+        gs.set_privileged_reg(
+            ps2_gs::Privileged::Display1,
+            (3u64 << 23) | ((512u64 * 4 - 1) << 32) | (447u64 << 44),
+        );
+        let mut rgba = Vec::new();
+        let (w, h) = gs.readout_display_frame_scaled(&mut rgba);
+        assert_eq!((w, h), (512, 448));
+        let center = (224 * 512 + 256) * 4;
+        assert_eq!(
+            &rgba[center..center + 3],
+            &[0xCC, 0x66, 0x33],
+            "display of fbp=0x00 must reflect GPU TRXDIR=2 copy"
+        );
+
+        // Snapshot VRAM must also see the copied pixels at fbp=0x00.
+        let vram = gs.vram.clone();
+        let snap = gs
+            .backend_mut()
+            .and_then(|b| b.as_any_mut().downcast_mut::<VulkanGsBackend>())
+            .expect("VulkanGsBackend")
+            .snapshot_vram(&vram)
+            .expect("snapshot_vram");
+        assert_eq!(ps2_gs::vram::read_pixel_raw(&snap, 0, 8, Psm::Ct32, 256, 224), 0x8033_66CC);
+
+        // Sub-rect fallback (16x16 at (8, 8) -> fbp=0x100 (16, 16)) must sync GPU
+        // pixels and copy fresh data rather than stale CPU VRAM.
+        let sub_bitblt = (0x1000u64) | (8u64 << 16) | ((0x2000u64) << 32) | (8u64 << 48);
+        gs.write_reg(reg::BITBLTBUF, sub_bitblt, 0);
+        gs.write_reg(reg::TRXPOS, 8u64 | (8u64 << 16) | (16u64 << 32) | (16u64 << 48), 0);
+        gs.write_reg(reg::TRXREG, 16u64 | (16u64 << 32), 0);
+        gs.write_reg(reg::TRXDIR, 2, 0);
+        let sub_px = ps2_gs::vram::read_pixel_raw(&gs.vram, 0x2000, 8, Psm::Ct32, 20, 20);
+        assert_eq!(sub_px, 0x8033_66CC, "sub-rect TRXDIR=2 fallback must copy fresh GPU pixels");
     }
 }

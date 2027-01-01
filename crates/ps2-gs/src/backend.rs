@@ -282,6 +282,33 @@ pub trait GsBackend: Send + Any {
         h: u32,
     );
 
+    /// Handles or synchronizes a `TRXDIR = 2` (Local->Local) VRAM copy.
+    ///
+    /// Returns `true` when the backend executed the copy directly on GPU VRAM
+    /// (skipping CPU `exec_local_to_local` and CPU->GPU re-upload). Returns
+    /// `false` after syncing any GPU-resident source/destination pages into
+    /// `vram` so CPU `exec_local_to_local` can run on fresh pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn on_local_to_local(
+        &mut self,
+        _vram: &mut [u8],
+        _sbp: u32,
+        _sbw: u32,
+        _spsm: Psm,
+        _sx: u32,
+        _sy: u32,
+        _dbp: u32,
+        _dbw: u32,
+        _dpsm: Psm,
+        _dx: u32,
+        _dy: u32,
+        _w: u32,
+        _h: u32,
+        _dir_bits: u8,
+    ) -> bool {
+        false
+    }
+
     /// Returns the 4 MB local memory as the console would have it now: `vram`
     /// with everything on it that only the GPU holds, color and Z. `None` means
     /// that `vram` is already complete.

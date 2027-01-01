@@ -1613,13 +1613,11 @@ impl GsInput for Gs {
                 let dir = (value & 0x3) as u8;
                 if dir == 1 && self.backend.is_some() {
                     self.flush_dirty_vram_to_backend();
-                    let sbp = (self.transfer.bitbltbuf & 0x3FFF) as u32;
-                    let sbw = (((self.transfer.bitbltbuf >> 16) & 0x3F) as u32).max(1);
-                    let spsm = vram::Psm::from_u8(((self.transfer.bitbltbuf >> 24) & 0x3F) as u8);
-                    let sx = (self.transfer.trxpos & 0x7FF) as u32;
-                    let sy = ((self.transfer.trxpos >> 16) & 0x7FF) as u32;
-                    let w = (self.transfer.trxreg & 0xFFF) as u32;
-                    let h = ((self.transfer.trxreg >> 32) & 0xFFF) as u32;
+                    let sbp = self.transfer.sbp();
+                    let sbw = self.transfer.sbw().max(1);
+                    let spsm = self.transfer.spsm();
+                    let (sx, sy) = self.transfer.src_pos();
+                    let (w, h) = self.transfer.size();
                     if let Some(backend) = self.backend.get() {
                         backend.on_local_to_host_readback(
                             &mut self.vram,
@@ -1633,6 +1631,51 @@ impl GsInput for Gs {
                         );
                         self.backend.clut_dirty_pages = [u64::MAX; 8];
                         self.backend.last_clut_reload = None;
+                    }
+                }
+                if dir == 2 && self.backend.is_some() {
+                    self.flush_dirty_vram_to_backend();
+                    let sbp = self.transfer.sbp();
+                    let sbw = self.transfer.sbw().max(1);
+                    let spsm = self.transfer.spsm();
+                    let (sx, sy) = self.transfer.src_pos();
+                    let dbp = self.transfer.dbp();
+                    let dbw = self.transfer.dbw().max(1);
+                    let dpsm = self.transfer.dpsm();
+                    let (dx, dy) = self.transfer.dst_pos();
+                    let (w, h) = self.transfer.size();
+                    let dir_bits = self.transfer.local_dir();
+                    let handled = self.backend.get().is_some_and(|backend| {
+                        backend.on_local_to_local(
+                            &mut self.vram,
+                            sbp,
+                            sbw,
+                            spsm,
+                            sx,
+                            sy,
+                            dbp,
+                            dbw,
+                            dpsm,
+                            dx,
+                            dy,
+                            w,
+                            h,
+                            dir_bits,
+                        )
+                    });
+                    if handled {
+                        self.transfer.trxdir = 3;
+                        self.transfer.tx = 0;
+                        self.transfer.ty = 0;
+                        self.transfer.carry = [0; 3];
+                        self.transfer.carry_len = 0;
+                        self.backend.transfer_marked = false;
+                        let dst_mask = vram::rect_page_mask(dbp, dbw, dpsm, dx, dy, w, h);
+                        for (dst, src) in self.backend.clut_dirty_pages.iter_mut().zip(dst_mask) {
+                            *dst |= src;
+                        }
+                        self.backend.last_clut_reload = None;
+                        return;
                     }
                 }
                 self.backend.transfer_marked = false;

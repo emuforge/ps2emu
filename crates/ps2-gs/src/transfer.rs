@@ -1213,16 +1213,16 @@ mod tests {
             let total_bytes = (w as usize * h as usize * bpp as usize) / 8;
             let mut data = vec![0u8; total_bytes];
             let mut seed = 0xCAFE_BABE_1234_5678u64 ^ u64::from(psm as u8) ^ (u64::from(dsay) << 16);
-            for chunk in data.chunks_exact_mut(8) {
+            for chunk in data.as_chunks_mut::<8>().0 {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                chunk.copy_from_slice(&seed.to_le_bytes());
+                *chunk = seed.to_le_bytes();
             }
             let mut tr_fast = tr_init;
             write_hwreg_bytes(&mut vram_fast, &mut tr_fast, &data);
 
             let mut tr_ref = tr_init;
-            for chunk in data.chunks_exact(8) {
-                write_hwreg(&mut vram_ref, &mut tr_ref, u64::from_le_bytes(chunk.try_into().unwrap()));
+            for chunk in data.as_chunks::<8>().0 {
+                write_hwreg(&mut vram_ref, &mut tr_ref, u64::from_le_bytes(*chunk));
             }
             assert_eq!(tr_fast.trxdir, tr_ref.trxdir, "trxdir mismatch for {psm:?}");
             assert_eq!(vram_fast, vram_ref, "VRAM mismatch for {psm:?} ({dsax},{dsay})");

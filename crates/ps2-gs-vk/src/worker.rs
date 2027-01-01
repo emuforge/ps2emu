@@ -1514,6 +1514,73 @@ impl GpuWorker {
                     );
                     vram_transfer_pending = true;
                 }
+                FrameCmd::VramLocalCopy { .. } => {
+                    if vram_transfer_pending {
+                        self.ctx.cmd_vram_transfer_barrier(&self.vram_buf);
+                    }
+                    if vram_read_by_gfx {
+                        self.ctx.cmd_vram_war_barrier(&self.vram_buf);
+                        vram_read_by_gfx = false;
+                    }
+                    self.copy_batch_scratch.clear();
+                    let mut batch_src_pages = [0u64; 8];
+                    let mut batch_dst_pages = [0u64; 8];
+                    while ci < batch.frame_cmds.len() {
+                        let FrameCmd::VramLocalCopy { src_off, dst_off, size } =
+                            batch.frame_cmds[ci]
+                        else {
+                            break;
+                        };
+                        if size == 0 {
+                            ci += 1;
+                            continue;
+                        }
+                        let sp0 = (src_off / 8192) as u32;
+                        let sp_span = (size.div_ceil(8192) as u32).min(512 - sp0);
+                        let dp0 = (dst_off / 8192) as u32;
+                        let dp_span = (size.div_ceil(8192) as u32).min(512 - dp0);
+                        let src_mask = page_range_mask(sp0, sp_span);
+                        let dst_mask = page_range_mask(dp0, dp_span);
+                        // Vulkan `vkCmdCopyBuffer` requires the union of src regions and
+                        // the union of dst regions not to overlap, and disjoint dst regions
+                        // preserve exact write order across batched copies.
+                        if !self.copy_batch_scratch.is_empty()
+                            && (0..8).any(|w| {
+                                (src_mask[w] & batch_dst_pages[w]) != 0
+                                    || (dst_mask[w] & (batch_src_pages[w] | batch_dst_pages[w]))
+                                        != 0
+                            })
+                        {
+                            break;
+                        }
+                        for w in 0..8 {
+                            batch_src_pages[w] |= src_mask[w];
+                            batch_dst_pages[w] |= dst_mask[w];
+                        }
+                        if let Some(last) = self.copy_batch_scratch.last_mut()
+                            && last.src_offset + last.size == src_off
+                            && last.dst_offset + last.size == dst_off
+                        {
+                            last.size += size;
+                        } else {
+                            self.copy_batch_scratch.push(vk::BufferCopy {
+                                src_offset: src_off,
+                                dst_offset: dst_off,
+                                size,
+                            });
+                        }
+                        ci += 1;
+                    }
+                    if !self.copy_batch_scratch.is_empty() {
+                        self.tex_cache.invalidate_pages(&batch_dst_pages, live_mask);
+                        self.ctx.cmd_copy_buffer_regions(
+                            &self.vram_buf,
+                            &self.vram_buf,
+                            &self.copy_batch_scratch,
+                        );
+                        vram_transfer_pending = true;
+                    }
+                }
                 FrameCmd::UploadVramToRt { .. } => {
                     // Batch consecutive distinct-RT `UploadVramToRt` transitions (and
                     // any pending `VramCopy` barrier on `vram_buf`) into one pipeline
