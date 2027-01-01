@@ -65,12 +65,10 @@ pub const INTC_BASE: u32 = 0x1F80_1070;
 /// hardware would settle it.
 pub const IOP_PRID_PS2: u32 = 0x0000_0010;
 
-/// Guess for the IOP execution slice length in EE cycles (128 IOP cycles in
-/// PS2 mode).
-///
-/// Not known: `docs/architecture.md` and `docs/hw/iop.md` note that slice
-/// length will be settled by ps2autotests' `sif/` and `iop/` suites and games.
-pub const DEFAULT_SLICE_EE_CYCLES: Cycle = 8192;
+/// Default IOP execution slice length in EE cycles (4,096 IOP cycles in PS2 mode).
+/// Hardware IRQs, IOP DMA DREQ, IOP timers, and EE SIF accesses still wake the IOP
+/// at the exact cycle.
+pub const DEFAULT_SLICE_EE_CYCLES: Cycle = 32_768;
 
 /// Extra EE cycles charged when the EE accesses IOP RAM at `1C00_0000h`.
 ///

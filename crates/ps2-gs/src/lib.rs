@@ -908,7 +908,7 @@ impl Gs {
         let out = out.as_chunks_mut::<{ backend::HW_VERTEX_WORDS }>().0;
         let use_uv = format.use_uv;
         let mut skipped = 0usize;
-        let mut adc_bits = [0u64; 8];
+        let mut adc_bits = 0u64;
         for (vi, (vertex, out)) in vertices.iter().zip(out).enumerate() {
             let qwords = vertex.as_chunks::<16>().0;
             let xyz_qw = &qwords[xyz_idx];
@@ -943,11 +943,10 @@ impl Gs {
             };
             let (sx, sy) = (x - offset_x, y - offset_y);
             common.add(sx, sy, a);
-            if skip {
-                skipped += 1;
-                if vi < 512 {
-                    adc_bits[vi >> 6] |= 1u64 << (vi & 63);
-                }
+            let skip_u = usize::from(skip);
+            skipped += skip_u;
+            if vi < 64 {
+                adc_bits |= (skip_u as u64) << vi;
             }
             *out = [(sx as u32 & 0x00FF_FFFF) | fog, sy as u32, z, rgba, tex0, t, vq, format.word];
         }
@@ -959,11 +958,10 @@ impl Gs {
         // The first vertices only draw with those in the queue.
         let count = vertices.len();
         let draws = |i: usize| {
-            if i < 512 {
-                (adc_bits[i >> 6] & (1u64 << (i & 63))) == 0
+            if i < 64 {
+                (adc_bits & (1u64 << i)) == 0
             } else {
-                let v = &vertices[i];
-                (v[BYTES - 3] & 0x80) == 0
+                (vertices[i][BYTES - 3] & 0x80) == 0
             }
         };
         let new = |i: usize| first + i as u32;
@@ -1001,9 +999,9 @@ impl Gs {
                         written += 3;
                     }
                 }
-                if count <= 512 {
+                if count <= 64 {
                     for i in 2..count {
-                        if (adc_bits[i >> 6] & (1u64 << (i & 63))) == 0 {
+                        if (adc_bits & (1u64 << i)) == 0 {
                             let at = first + (i as u32) - 2;
                             out_buf[written] = at;
                             out_buf[written + 1] = at + 1;

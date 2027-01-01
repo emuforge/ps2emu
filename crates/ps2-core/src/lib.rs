@@ -122,12 +122,12 @@ pub const DEFAULT_PROCESSOR_SLICE: Cycle = 4096;
 /// of short programs takes so long that games miss fields.
 const DEFAULT_VU1_SLICE: Cycle = 256;
 
-/// Default EE-cycle slice between unsolicited IOP catch-ups (`1,024` IOP cycles
-/// at 8:1, matching `ps2-iop`'s `DEFAULT_SLICE_EE_CYCLES`, ~600 slices/frame
-/// instead of ~1,199). Hardware IRQs, IOP DMA DREQ, IOP timers, and any EE SIF
+/// Default EE-cycle slice between unsolicited IOP catch-ups (`4,096` IOP cycles
+/// at 8:1, matching `ps2-iop`'s `DEFAULT_SLICE_EE_CYCLES`, ~150 slices/frame
+/// instead of ~600). Hardware IRQs, IOP DMA DREQ, IOP timers, and any EE SIF
 /// access still wake the IOP at the exact cycle. Explicit
 /// [`Machine::set_slice_cycles`] overrides remain honored verbatim.
-const DEFAULT_IOP_SLICE: Cycle = 8_192;
+const DEFAULT_IOP_SLICE: Cycle = 32_768;
 
 #[inline]
 const fn effective_iop_slice(slice_cycles: Cycle) -> Cycle {

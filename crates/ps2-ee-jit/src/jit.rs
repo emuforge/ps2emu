@@ -2972,11 +2972,20 @@ impl EeJit {
         for cstub in core::mem::take(&mut guards.cop2_cold) {
             let lbl_helper_post_flush = self.asm.new_label();
             if let Some(ds) = cstub.direct_sync {
+                let callee_dirty = cstub.dirty_before & !CALLER_SAVED_SLOT_MASK;
                 self.asm.bind(ds.lbl_sync);
-                ra.emit_flush_mask(&mut self.asm, cstub.dirty_before);
+                ra.emit_flush_mask(&mut self.asm, cstub.dirty_before & CALLER_SAVED_SLOT_MASK);
                 guards.fpr.emit_flush_mask(&mut self.asm, cstub.fpr_dirty_before);
-                let lbl_direct_fallback =
-                    if ds.vnop_fallback { self.asm.new_label() } else { lbl_helper_post_flush };
+                let lbl_callee_flush_helper = if callee_dirty != 0 {
+                    self.asm.new_label()
+                } else {
+                    lbl_helper_post_flush
+                };
+                let lbl_direct_fallback = if ds.vnop_fallback {
+                    self.asm.new_label()
+                } else {
+                    lbl_callee_flush_helper
+                };
 
                 // Zero-Rust direct EE->VU0 microprogram bridge attempt via shared stub
                 // (keeps per-block `ColdCop2Stub` compact in L1i).
@@ -2990,7 +2999,7 @@ impl EeJit {
 
                 // Direct bridge succeeded: check if inline retry condition is now satisfied.
                 self.asm.test_mi8(Reg::Rbp, OFF_VU0_BUSY, ds.inline_unless);
-                self.asm.jcc(Cc::Ne, lbl_helper_post_flush);
+                self.asm.jcc(Cc::Ne, lbl_callee_flush_helper);
                 ra.emit_reload_mask(&mut self.asm, cstub.valid_after & CALLER_SAVED_SLOT_MASK);
                 guards.fpr.emit_reload_mask(&mut self.asm, cstub.fpr_valid_after);
                 self.asm.jmp(ds.lbl_inline);
@@ -3000,6 +3009,7 @@ impl EeJit {
                     // inline SSE2 path instead of executing the vector op in the
                     // Rust software float interpreter.
                     self.asm.bind(lbl_direct_fallback);
+                    ra.emit_flush_mask(&mut self.asm, callee_dirty);
                     self.asm.mov_rr64(ABI_ARG0, Reg::Rbp);
                     self.asm.mov_ri32(ABI_ARG1, 0x4A00_02FF);
                     self.asm.lea_mem(ABI_ARG2, Reg::R13, cstub.cycles_before);
@@ -3016,6 +3026,11 @@ impl EeJit {
                     ra.emit_reload_mask(&mut self.asm, cstub.valid_after & CALLER_SAVED_SLOT_MASK);
                     guards.fpr.emit_reload_mask(&mut self.asm, cstub.fpr_valid_after);
                     self.asm.jmp(ds.lbl_inline);
+                }
+                if callee_dirty != 0 {
+                    self.asm.bind(lbl_callee_flush_helper);
+                    ra.emit_flush_mask(&mut self.asm, callee_dirty);
+                    self.asm.jmp(lbl_helper_post_flush);
                 }
             }
             self.asm.bind(cstub.label);

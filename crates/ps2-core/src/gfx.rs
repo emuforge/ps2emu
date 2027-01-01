@@ -32,8 +32,9 @@ const EPOCH: Cycle = 8192;
 const LAG: usize = 4;
 /// How many it may be behind while the EE neither asks nor can be interrupted.
 const FAR_LAG: usize = 64;
-/// Maximum number of warm staging buffers kept in `Queue::free` and `Link::spare`.
-const MAX_SPARE: usize = 16;
+/// Maximum number of warm staging buffers kept in `Queue::free` and `Link::spare`
+/// (small enough to stay hot in L2 cache on constrained CPUs).
+const MAX_SPARE: usize = 4;
 
 /// How many batches the EE keeps back while the worker sleeps, so that one wake-up
 /// serves them all. Only the host's time depends on it. It is less than [`LAG`], so
@@ -1603,7 +1604,7 @@ impl Link {
     fn push(half: &mut Half, bytes: &[u8], at: Cycle, after: u64) {
         let n = (bytes.len() / 16) as u32;
         if half.data.capacity() == 0 {
-            half.data.reserve(bytes.len().max(65536));
+            half.data.reserve(bytes.len().max(16384));
         }
         half.data.extend_from_slice(bytes);
         if let Some(Item { at: from, after: a, kind: Kind::Data(have) }) = half.items.last_mut()
