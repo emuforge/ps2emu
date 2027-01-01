@@ -10478,8 +10478,8 @@ mod tests {
             let _ = m.run_headless(1, Some(20_000), None);
 
             assert!(
-                matches!(m.pc(), 0x8000_0000 | 0x8000_0004),
-                "{mode:?}: unhandled TLB Refill must halt in 0x8000_0000 loop instead of storming (got 0x{:08x})",
+                (0x8000_0000..0x8000_0080).contains(&m.pc()),
+                "{mode:?}: unhandled TLB Refill must halt inside 0x8000_0000..0x8000_0080 vector instead of storming (got 0x{:08x})",
                 m.pc()
             );
             assert_eq!(m.ee.cop0.epc, entry + 4, "{mode:?}: COP0.EPC must preserve faulting PC");

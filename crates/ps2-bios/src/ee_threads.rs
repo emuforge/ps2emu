@@ -110,8 +110,9 @@ const WAIT_SEMA: i16 = 2;
 // Matches `ps2tek`, "BIOS EE Threading" `struct thread_context`.
 // ---------------------------------------------------------------------------
 
-/// Total byte size of a saved 128-bit EE thread/interrupt context frame.
-pub const CTX_SIZE: i16 = 0x280;
+/// Total byte size of a saved 128-bit EE thread/interrupt context frame
+/// (`0x280` standard `thread_context` plus 16-byte `$k1` slot at `0x280`).
+pub const CTX_SIZE: i16 = 0x290;
 /// `SA` shift-amount register (`u32`).
 pub const CTX_SA: i16 = 0x000;
 /// `FCR31` FPU control/status register (`u32`).
@@ -144,6 +145,8 @@ pub const CTX_FP: i16 = 0x1E0;
 pub const CTX_RA: i16 = 0x1F0;
 /// `$f0..$f31` (32 x `u32`).
 pub const CTX_FPR_BASE: i16 = 0x200;
+/// `$k1` (`$27`, 128-bit) preserved across syscalls, interrupts, and switches.
+pub const CTX_K1: i16 = 0x280;
 
 // ---------------------------------------------------------------------------
 // Internal TCB field offsets (128 bytes per entry at `EE_TCB_TABLE_ADDR`).
@@ -222,6 +225,10 @@ pub const HNODE_ARG: i16 = 0x0C;
 pub const HNODE_FLAG: i16 = 0x10;
 /// Cause/channel index (`0..15`).
 pub const HNODE_CAUSE: i16 = 0x14;
+/// Caller `$gp` captured at `AddIntcHandler`/`AddDmacHandler` time so handlers
+/// run with a valid global pointer even when `EENULL` or a `$gp == 0` thread
+/// is interrupted.
+pub const HNODE_GP: i16 = 0x18;
 
 /// Labels exported by Stage 3 emitters back to `ee_kernel.rs`.
 pub struct Stage3Labels {
@@ -404,9 +411,10 @@ pub fn emit_stage3_reset_tables_subroutine(a: &mut Assembler, lbl_reset_tables: 
     a.bne(reg::T0, reg::T1, zero_sema);
     a.nop();
 
-    // 4. Zero INTC/DMAC handler tables (`8003_4000h..8003_583Fh`) and built-in
-    //    Timer 3 alarm table (`8003_6000h..8003_63FFh`), then set the 16 INTC
-    //    heads and 16 DMAC heads to `-1`.
+    // 4. Zero INTC/DMAC handler tables (`8003_4000h..8003_583Fh`, which also
+    //    covers the `0Dh`/`0Eh`/`0Fh` exception vector tables at `8003_4E00h`)
+    //    and built-in Timer 3 alarm table (`8003_6000h..8003_63FFh`), then set
+    //    the 16 INTC heads and 16 DMAC heads to `-1`.
     a.li32(reg::T0, EE_HANDLER_TABLE_UC);
     a.li32(reg::T1, EE_ALARM_TABLE_UC + EE_ALARM_COUNT * EE_ALARM_SIZE);
     let zero_hdl = a.here();
@@ -575,6 +583,7 @@ pub fn emit_context_switch_helpers(
     a.lq(reg::SP, reg::K0, CTX_SP);
     a.lq(reg::FP, reg::K0, CTX_FP);
     a.lq(reg::RA, reg::K0, CTX_RA);
+    a.lq(reg::K1, reg::K0, CTX_K1);
     a.eret();
     a.nop();
 }
@@ -764,6 +773,17 @@ pub fn emit_stage3_handlers(
     a.sw(reg::A3, reg::T4, HNODE_ARG);
     a.sw(reg::T0, reg::T4, HNODE_FLAG);
     a.sw(reg::A0, reg::T4, HNODE_CAUSE);
+    // Capture caller `$gp` (falling back to main thread TCB 1 `$gp` when 0)
+    // so INTC/DMAC handlers run with a valid global pointer even when `EENULL`
+    // or a zero-`$gp` thread is interrupted.
+    let add_gp_ok = a.new_label();
+    a.mov(reg::T7, reg::GP);
+    a.bne(reg::T7, reg::ZERO, add_gp_ok);
+    a.nop();
+    a.li32(reg::T6, EE_TCB_TABLE_UC + EE_TCB_SIZE);
+    a.lw(reg::T7, reg::T6, TCB_GP);
+    a.bind(add_gp_ok);
+    a.sw(reg::T7, reg::T4, HNODE_GP);
     a.jr(reg::RA);
     a.nop();
 
@@ -1195,6 +1215,7 @@ pub fn emit_stage3_handlers(
     a.li32(reg::T0, EE_TCB_TABLE_UC);
     a.addiu(reg::T1, reg::ZERO, THS_RUN as i16);
     a.sw(reg::T1, reg::T0, TCB_STATUS);
+    a.lw(reg::GP, reg::T0, EE_TCB_SIZE as i16 + TCB_GP);
     a.li32(reg::K0, EE_KERNEL_BASE | EE_NULL_PHYS);
     a.mtc0(reg::K0, cop0::EPC);
     a.li32(reg::K1, EE_BOOT_STATUS | 0x0002); // EXL=1, ERET clears EXL -> IRQs enabled
@@ -1203,7 +1224,7 @@ pub fn emit_stage3_handlers(
     a.eret();
     a.nop();
 
-    // Helper `sub_copy_frame_to_user_stack`: copies `CTX_SIZE` (640 B) from
+    // Helper `sub_copy_frame_to_user_stack`: copies `CTX_SIZE` (656 B) from
     // `$s1` (`src_frame`) onto `$s4`'s user stack (`(user_sp & !0xF) - CTX_SIZE`),
     // falling back to `EE_CTX_FALLBACK_UC + old_tid * CTX_SIZE` if pushing
     // `CTX_SIZE` would underflow below `old_tcb.init_stack` (e.g. early-SDK
@@ -1227,7 +1248,9 @@ pub fn emit_stage3_handlers(
     a.nop();
     a.sll(reg::T0, reg::S0, 9); // old_tid * 512
     a.sll(reg::T3, reg::S0, 7); // old_tid * 128
-    a.addu(reg::T0, reg::T0, reg::T3); // old_tid * 640 (`0x280`)
+    a.addu(reg::T0, reg::T0, reg::T3); // old_tid * 640
+    a.sll(reg::T3, reg::S0, 4); // old_tid * 16
+    a.addu(reg::T0, reg::T0, reg::T3); // old_tid * 656 (`0x290`)
     a.li32(reg::T3, EE_CTX_FALLBACK_UC);
     a.addu(reg::T0, reg::T3, reg::T0);
     a.bind(copy_dst_ok);
@@ -1409,6 +1432,8 @@ pub fn emit_stage3_handlers(
     a.nop();
     a.sll(reg::T5, reg::A0, 9);
     a.sll(reg::T7, reg::A0, 7);
+    a.addu(reg::T5, reg::T5, reg::T7);
+    a.sll(reg::T7, reg::A0, 4);
     a.addu(reg::T5, reg::T5, reg::T7);
     a.li32(reg::T7, EE_CTX_FALLBACK_UC);
     a.addu(reg::T5, reg::T7, reg::T5);

@@ -29,10 +29,10 @@
 //! ("BIOS EE Syscalls") and uses our own descriptive Rust names (`ATTRIBUTION.md`).
 
 use crate::ee_threads::{
-    CTX_RA, CTX_V0, EE_ALARM_COUNT, EE_ALARM_SIZE, EE_ALARM_TABLE_ADDR, EE_DMAC_HEADS_ADDR,
+    CTX_K1, CTX_RA, CTX_V0, EE_ALARM_COUNT, EE_ALARM_SIZE, EE_ALARM_TABLE_ADDR, EE_DMAC_HEADS_ADDR,
     EE_DMAC_NODES_ADDR, EE_INTC_HEADS_ADDR, EE_INTC_NODES_ADDR, EE_TCB_SIZE, EE_TCB_TABLE_ADDR,
-    HNODE_ARG, HNODE_HANDLER, HNODE_ID, HNODE_NEXT, TCB_ARGC, TCB_ARGV, TCB_ENTRY_FUNC, TCB_FUNC,
-    TCB_GP, alloc_stage3_labels, emit_context_switch_helpers, emit_stage3_boot_init,
+    HNODE_ARG, HNODE_GP, HNODE_HANDLER, HNODE_ID, HNODE_NEXT, TCB_ARGC, TCB_ARGV, TCB_ENTRY_FUNC,
+    TCB_FUNC, TCB_GP, alloc_stage3_labels, emit_context_switch_helpers, emit_stage3_boot_init,
     emit_stage3_handlers,
 };
 use crate::mips::{Assembler, Label, cop0, reg};
@@ -94,9 +94,25 @@ pub(crate) const DATA_CONFIG_WORD: i16 = 0x40;
 const DATA_SIF_HEAD: i16 = 0x44;
 /// Monotonic tail index of the EE SIF1 DMA ring queue.
 const DATA_SIF_TAIL: i16 = 0x48;
+/// 16-byte-aligned scratch slot preserving full 128-bit `$k1` across `8000_0180h`
+/// common exceptions and negative syscalls (`8001_1080h..8001_108Fh`).
+const DATA_EXC_TMP_K1: i16 = 0x80;
+/// 16-byte-aligned scratch slot preserving full 128-bit `$k1` across `8000_0000h`
+/// TLB Refill vector dispatch (`8001_1090h..8001_109Fh`).
+const DATA_TLB_TMP_K1: i16 = 0x90;
 
 /// 16-entry table of transfer IDs for each EE SIF1 ring slot (`8001_1200h..8001_123Fh`).
 const EE_SIF_SLOT_IDS_ADDR: u32 = 0x8001_1200;
+/// 16-entry `SetVTLBRefillHandler` (`0Dh`) vector table (`8003_4E00h..8003_4E3Fh`,
+/// inside the `8003_4000h..8003_583Fh` handler region zeroed by both `reset_tables`
+/// and `overlay_ee_kernel`).
+pub const EE_VTLB_TABLE_ADDR: u32 = 0x8003_4E00;
+/// 16-entry `SetVCommonHandler` (`0Eh`) vector table (`8003_4E40h..8003_4E7Fh`).
+pub const EE_VCOMMON_TABLE_ADDR: u32 = 0x8003_4E40;
+/// 16-entry `SetVInterruptHandler` (`0Fh`) vector table (`8003_4E80h..8003_4EBFh`).
+pub const EE_VINT_TABLE_ADDR: u32 = 0x8003_4E80;
+/// Number of `ExcCode` slots in `0Dh`/`0Eh`/`0Fh` exception vector tables (`0..15`).
+const EE_VEC_TABLE_LEN: u32 = 16;
 
 /// Maps a KSEG0 kernel RAM address (`800x_xxxxh`) to its uncached KSEG1 alias
 /// (`A00x_xxxxh`) so kernel stacks, register save frames, and tables never
@@ -113,6 +129,9 @@ const EE_IRQ_FRAME_UC: u32 = kseg1(EE_IRQ_FRAME_ADDR);
 const EE_IRQ_STACK_TOP_UC: u32 = kseg1(EE_IRQ_STACK_TOP);
 const EE_KERNEL_STACK_TOP_UC: u32 = kseg1(EE_KERNEL_STACK_TOP);
 const EE_SIF_SLOT_IDS_UC: u32 = kseg1(EE_SIF_SLOT_IDS_ADDR);
+const EE_VTLB_TABLE_UC: u32 = kseg1(EE_VTLB_TABLE_ADDR);
+const EE_VCOMMON_TABLE_UC: u32 = kseg1(EE_VCOMMON_TABLE_ADDR);
+const EE_VINT_TABLE_UC: u32 = kseg1(EE_VINT_TABLE_ADDR);
 const EE_TCB_TABLE_UC: u32 = kseg1(EE_TCB_TABLE_ADDR);
 const EE_INTC_HEADS_UC: u32 = kseg1(EE_INTC_HEADS_ADDR);
 const EE_INTC_NODES_UC: u32 = kseg1(EE_INTC_NODES_ADDR);
@@ -126,6 +145,7 @@ const ALARM_TARGET: i16 = 0x04;
 const ALARM_CB: i16 = 0x08;
 const ALARM_ARG: i16 = 0x0C;
 const ALARM_TIME: i16 = 0x10;
+const ALARM_GP: i16 = 0x14;
 /// Number of 4 KB chain slots in the EE SIF1 ring buffer (power of two).
 const EE_SIF_RING_SLOTS: u32 = 16;
 const EE_SIF_RING_MASK: u32 = EE_SIF_RING_SLOTS - 1;
@@ -156,12 +176,13 @@ const SCRATCH_SYSCNF_PHYS: u32 = EE_LOADEXEC_SCRATCH_PHYS + 0x1000;
 const SCRATCH_SYSCNF_UC: u32 = 0xA000_0000 | SCRATCH_SYSCNF_PHYS;
 const SCRATCH_ARGV_TMP_K0: u32 = EE_KERNEL_BASE | (EE_LOADEXEC_SCRATCH_PHYS + 0x2000);
 
-/// Top user RAM area (`01FF_E000h..01FF_FFFFh`, 8 KB) where `LoadExecPS2` stages
-/// `(argc, argv)` above the default `01FF_0000h` stack so loading a new ELF
-/// never clobbers its arguments.
-const EE_ARGV_STAGE_USER: u32 = 0x01FF_E000;
+/// Top reserved user RAM area (`01FF_F000h..01FF_FFFFh`, 4 KB) above the
+/// `01FF_F000h` stack top reserved by `SetupThread` (`3Ch`) where `LoadExecPS2`
+/// stages `(argc, argv)` so neither loading a new ELF nor the main thread's
+/// stack can overwrite its arguments.
+const EE_ARGV_STAGE_USER: u32 = 0x01FF_F000;
 const EE_ARGV_STAGE_K0: u32 = EE_KERNEL_BASE | EE_ARGV_STAGE_USER;
-const EE_ARGV_STAGE_MAX: u32 = 0x2000;
+const EE_ARGV_STAGE_MAX: u32 = 0x1000;
 const EE_DEFAULT_MAIN_SP: u32 = 0x01FF_0000;
 
 // EE hardware register addresses (KSEG1 uncached; `ps2tek`, "I/O Maps").
@@ -450,6 +471,9 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     let lbl_sys_04 = a.new_label();
     let lbl_sys_06 = a.new_label();
     let lbl_sys_07 = a.new_label();
+    let lbl_sys_0d = a.new_label();
+    let lbl_sys_0e = a.new_label();
+    let lbl_sys_0f = a.new_label();
     let lbl_sys_14 = a.new_label();
     let lbl_sys_15 = a.new_label();
     let lbl_sys_16 = a.new_label();
@@ -484,9 +508,33 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     // ------------------------------------------------------------------------
 
     // 8000_0000h: Level-1 TLB Refill
-    // Halt cleanly in an idle self-loop on an unhandled TLB Refill so
-    // `COP0.EPC`/`Cause`/`BadVAddr` remain intact and an unmapped fault cannot
-    // enter an infinite `ERET` exception storm.
+    // Dispatch any handler registered via `SetVTLBRefillHandler` (`0Dh`) for
+    // `ExcCode = (COP0.Cause >> 2) & 0x1F` (`0..15`) while preserving full
+    // 128-bit `$k1` and all other user GPRs (clobbering only `$k0`). When no
+    // handler is registered, restore `$k1` and halt cleanly so `COP0.EPC`,
+    // `Cause`, and `BadVAddr` remain intact.
+    let lbl_tlb_unhandled = a.new_label();
+    a.li32(reg::K0, EE_KERNEL_DATA_UC);
+    a.sq(reg::K1, reg::K0, DATA_TLB_TMP_K1);
+    a.mfc0(reg::K0, cop0::CAUSE);
+    a.srl(reg::K0, reg::K0, 2);
+    a.andi(reg::K0, reg::K0, 0x1F);
+    a.sltiu(reg::K1, reg::K0, EE_VEC_TABLE_LEN as i16);
+    a.beq(reg::K1, reg::ZERO, lbl_tlb_unhandled);
+    a.nop();
+    a.sll(reg::K0, reg::K0, 2);
+    a.li32(reg::K1, EE_VTLB_TABLE_UC);
+    a.addu(reg::K1, reg::K1, reg::K0);
+    a.lw(reg::K0, reg::K1, 0);
+    a.beq(reg::K0, reg::ZERO, lbl_tlb_unhandled);
+    a.nop();
+    a.li32(reg::K1, EE_KERNEL_DATA_UC);
+    a.lq(reg::K1, reg::K1, DATA_TLB_TMP_K1);
+    a.jr(reg::K0);
+    a.nop();
+    a.bind(lbl_tlb_unhandled);
+    a.li32(reg::K0, EE_KERNEL_DATA_UC);
+    a.lq(reg::K1, reg::K0, DATA_TLB_TMP_K1);
     let lbl_tlb_halt = a.here();
     a.beq(reg::ZERO, reg::ZERO, lbl_tlb_halt);
     a.nop();
@@ -679,8 +727,13 @@ pub fn build_ee_kernel() -> EeKernelBuild {
 
     // ------------------------------------------------------------------------
     // Common Exception dispatcher (`8000_0180h` target; `ps2tek`, "BIOS EE Syscalls").
+    // Preserves full 128-bit `$k1` across positive syscalls, negative syscalls,
+    // `SetVCommonHandler` (`0Eh`) dispatch, and default non-SYSCALL returns
+    // (observed at the boundary and relied upon by titles such as Quake III).
     // ------------------------------------------------------------------------
     a.bind(lbl_common_exc);
+    a.li32(reg::K0, EE_KERNEL_DATA_UC);
+    a.sq(reg::K1, reg::K0, DATA_EXC_TMP_K1);
     // Check COP0.Cause.ExcCode == 08h (SYSCALL).
     let not_syscall = a.new_label();
     a.mfc0(reg::K0, cop0::CAUSE);
@@ -700,10 +753,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bltz(reg::V1, neg_syscall);
     a.nop();
 
-    // Positive `$v1`: save full 128-bit user context into `EE_SYSCALL_FRAME_ADDR`,
-    // switch to `EE_KERNEL_STACK_TOP`, dispatch via syscall table, store `$v0`
-    // into saved frame, and reschedule if `DATA_NEED_RESCHED != 0`.
+    // Positive `$v1`: save full 128-bit user context (including `$k1`) into
+    // `EE_SYSCALL_FRAME_ADDR`, switch to `EE_KERNEL_STACK_TOP`, dispatch via
+    // syscall table, store `$v0` into saved frame, and reschedule if
+    // `DATA_NEED_RESCHED != 0`.
+    a.li32(reg::K0, EE_KERNEL_DATA_UC);
+    a.lq(reg::K1, reg::K0, DATA_EXC_TMP_K1);
     a.li32(reg::K0, EE_SYSCALL_FRAME_UC);
+    a.sq(reg::K1, reg::K0, CTX_K1);
     a.sq(reg::RA, reg::K0, CTX_RA);
     a.jal(lbl_save_context_body);
     a.nop();
@@ -772,14 +829,34 @@ pub fn build_ee_kernel() -> EeKernelBuild {
 
     a.li32(reg::K0, EE_KERNEL_DATA_UC);
     a.lw(reg::RA, reg::K0, DATA_NEG_SAVED_RA);
+    a.lq(reg::K1, reg::K0, DATA_EXC_TMP_K1);
     a.eret();
     a.nop();
 
-    // Non-SYSCALL common exception: advance EPC by 4 and return cleanly.
+    // Non-SYSCALL common exception: dispatch any handler registered via
+    // `SetVCommonHandler` (`0Eh`) for `ExcCode` (`$k0`, `0..15`) with `$k1`
+    // restored; otherwise advance EPC by 4, restore `$k1`, and return cleanly.
     a.bind(not_syscall);
+    let not_syscall_default = a.new_label();
+    a.sltiu(reg::K1, reg::K0, EE_VEC_TABLE_LEN as i16);
+    a.beq(reg::K1, reg::ZERO, not_syscall_default);
+    a.nop();
+    a.sll(reg::K0, reg::K0, 2);
+    a.li32(reg::K1, EE_VCOMMON_TABLE_UC);
+    a.addu(reg::K1, reg::K1, reg::K0);
+    a.lw(reg::K0, reg::K1, 0);
+    a.beq(reg::K0, reg::ZERO, not_syscall_default);
+    a.nop();
+    a.li32(reg::K1, EE_KERNEL_DATA_UC);
+    a.lq(reg::K1, reg::K1, DATA_EXC_TMP_K1);
+    a.jr(reg::K0);
+    a.nop();
+    a.bind(not_syscall_default);
     a.mfc0(reg::K0, cop0::EPC);
     a.addiu(reg::K0, reg::K0, 4);
     a.mtc0(reg::K0, cop0::EPC);
+    a.li32(reg::K0, EE_KERNEL_DATA_UC);
+    a.lq(reg::K1, reg::K0, DATA_EXC_TMP_K1);
     a.eret();
     a.nop();
 
@@ -796,6 +873,9 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     //    thread (or while idling in `EENULL`), otherwise restore and `ERET`.
     // ------------------------------------------------------------------------
     a.bind(lbl_interrupt);
+    // Save full 128-bit `$k1` before touching `$k1` in early VSync or context save.
+    a.li32(reg::K0, EE_IRQ_FRAME_UC);
+    a.sq(reg::K1, reg::K0, CTX_K1);
     let irq_after_vsync = a.new_label();
     // Fast early `73h` VSync pointer update using only `$k0`/`$k1` so `GS_CSR`
     // is captured as early as possible on `VBlankStart` (`ps2tek`, 73h).
@@ -884,6 +964,12 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.mov(reg::A0, reg::S1);
     a.mov(reg::A1, reg::ZERO);
     a.mov(reg::A2, reg::T9);
+    let int0_patch_gp_ok = a.new_label();
+    a.bne(reg::GP, reg::ZERO, int0_patch_gp_ok);
+    a.nop();
+    a.li32(reg::T0, EE_TCB_TABLE_UC + EE_TCB_SIZE);
+    a.lw(reg::GP, reg::T0, TCB_GP);
+    a.bind(int0_patch_gp_ok);
     a.addiu(reg::SP, reg::SP, -32);
     a.sw(reg::S0, reg::SP, 16);
     a.sw(reg::S1, reg::SP, 20);
@@ -928,8 +1014,15 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.lw(reg::T9, reg::T0, ALARM_CB);
     a.lw(reg::A1, reg::T0, ALARM_TIME);
     a.lw(reg::A2, reg::T0, ALARM_ARG);
+    a.lw(reg::GP, reg::T0, ALARM_GP);
     a.beq(reg::T9, reg::ZERO, t3_alarm_next);
     a.nop();
+    let t3_gp_ok = a.new_label();
+    a.bne(reg::GP, reg::ZERO, t3_gp_ok);
+    a.nop();
+    a.li32(reg::T1, EE_TCB_TABLE_UC + EE_TCB_SIZE);
+    a.lw(reg::GP, reg::T1, TCB_GP);
+    a.bind(t3_gp_ok);
     a.mov(reg::A0, reg::S2);
     a.addiu(reg::SP, reg::SP, -32);
     a.sw(reg::S0, reg::SP, 16);
@@ -968,6 +1061,13 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.lw(reg::S3, reg::T0, HNODE_NEXT);
     a.lw(reg::T9, reg::T0, HNODE_HANDLER);
     a.lw(reg::A1, reg::T0, HNODE_ARG);
+    a.lw(reg::GP, reg::T0, HNODE_GP);
+    let int0_gp_ok = a.new_label();
+    a.bne(reg::GP, reg::ZERO, int0_gp_ok);
+    a.nop();
+    a.li32(reg::T1, EE_TCB_TABLE_UC + EE_TCB_SIZE);
+    a.lw(reg::GP, reg::T1, TCB_GP);
+    a.bind(int0_gp_ok);
     a.mov(reg::A0, reg::S1); // cause
     a.mov(reg::A2, reg::T9); // handler addr
     // Reserve 0($sp)..12($sp) as the 16-byte MIPS ABI argument save area.
@@ -1046,6 +1146,13 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.lw(reg::S3, reg::T0, HNODE_NEXT);
     a.lw(reg::T9, reg::T0, HNODE_HANDLER);
     a.lw(reg::A1, reg::T0, HNODE_ARG);
+    a.lw(reg::GP, reg::T0, HNODE_GP);
+    let int1_gp_ok = a.new_label();
+    a.bne(reg::GP, reg::ZERO, int1_gp_ok);
+    a.nop();
+    a.li32(reg::T1, EE_TCB_TABLE_UC + EE_TCB_SIZE);
+    a.lw(reg::GP, reg::T1, TCB_GP);
+    a.bind(int1_gp_ok);
     a.mov(reg::A0, reg::S1); // channel
     a.mov(reg::A2, reg::T9); // handler addr
     // Reserve 0($sp)..12($sp) as the 16-byte MIPS ABI argument save area.
@@ -1201,6 +1308,70 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.bind(lbl_sys_04);
     a.bind(lbl_sys_7b);
     a.j(lbl_launcher_wait);
+    a.nop();
+
+    // Syscall `0Dh` (`SetVTLBRefillHandler($a0 = cause, $a1 = handler) -> old_handler`):
+    // Installs a raw level-1 TLB Refill vector handler for `ExcCode` (`0..15`),
+    // returning the previously registered handler pointer (or `0` if out of range).
+    // Observed on `SLUS-20167` (Quake III: Revolution, `a0 = 1..3`, `a1 = 0x002FEB40`).
+    a.bind(lbl_sys_0d);
+    let s0d_invalid = a.new_label();
+    a.sltiu(reg::T0, reg::A0, EE_VEC_TABLE_LEN as i16);
+    a.beq(reg::T0, reg::ZERO, s0d_invalid);
+    a.nop();
+    a.sll(reg::T0, reg::A0, 2);
+    a.li32(reg::T1, EE_VTLB_TABLE_UC);
+    a.addu(reg::T1, reg::T1, reg::T0);
+    a.lw(reg::V0, reg::T1, 0);
+    a.sw(reg::A1, reg::T1, 0);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(s0d_invalid);
+    a.mov(reg::V0, reg::ZERO);
+    a.jr(reg::RA);
+    a.nop();
+
+    // Syscall `0Eh` (`SetVCommonHandler($a0 = cause, $a1 = handler) -> old_handler`):
+    // Installs a raw level-1 Common Exception vector handler for `ExcCode` (`0..15`),
+    // returning the previously registered handler pointer (or `0` if out of range).
+    // Observed across 6 retail titles including `SLUS-20167`.
+    a.bind(lbl_sys_0e);
+    let s0e_invalid = a.new_label();
+    a.sltiu(reg::T0, reg::A0, EE_VEC_TABLE_LEN as i16);
+    a.beq(reg::T0, reg::ZERO, s0e_invalid);
+    a.nop();
+    a.sll(reg::T0, reg::A0, 2);
+    a.li32(reg::T1, EE_VCOMMON_TABLE_UC);
+    a.addu(reg::T1, reg::T1, reg::T0);
+    a.lw(reg::V0, reg::T1, 0);
+    a.sw(reg::A1, reg::T1, 0);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(s0e_invalid);
+    a.mov(reg::V0, reg::ZERO);
+    a.jr(reg::RA);
+    a.nop();
+
+    // Syscall `0Fh` (`SetVInterruptHandler($a0 = cause, $a1 = handler) -> old_handler`):
+    // Stores and returns the previous interrupt vector handler slot (`0..15`).
+    // Not known: exact `cause` bit mapping for overriding `INT0`/`INT1`/`INT5`
+    // in `8000_0200h`; dispatch remains on the standard INTC/DMAC path until
+    // a title or test requires custom `0Fh` vector override.
+    a.bind(lbl_sys_0f);
+    let s0f_invalid = a.new_label();
+    a.sltiu(reg::T0, reg::A0, EE_VEC_TABLE_LEN as i16);
+    a.beq(reg::T0, reg::ZERO, s0f_invalid);
+    a.nop();
+    a.sll(reg::T0, reg::A0, 2);
+    a.li32(reg::T1, EE_VINT_TABLE_UC);
+    a.addu(reg::T1, reg::T1, reg::T0);
+    a.lw(reg::V0, reg::T1, 0);
+    a.sw(reg::A1, reg::T1, 0);
+    a.jr(reg::RA);
+    a.nop();
+    a.bind(s0f_invalid);
+    a.mov(reg::V0, reg::ZERO);
+    a.jr(reg::RA);
     a.nop();
 
     // Syscall `14h` (Enable INTC_MASK bit `$a0`, returning 1 if changed else 0;
@@ -1383,6 +1554,14 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.sw(reg::A1, reg::T2, ALARM_CB);
     a.sw(reg::A2, reg::T2, ALARM_ARG);
     a.sw(reg::T0, reg::T2, ALARM_TIME);
+    let s18_gp_ok = a.new_label();
+    a.mov(reg::T6, reg::GP);
+    a.bne(reg::T6, reg::ZERO, s18_gp_ok);
+    a.nop();
+    a.li32(reg::T4, EE_TCB_TABLE_UC + EE_TCB_SIZE);
+    a.lw(reg::T6, reg::T4, TCB_GP);
+    a.bind(s18_gp_ok);
+    a.sw(reg::T6, reg::T2, ALARM_GP);
     // Ensure `INTC_MASK` bit 12 (`Timer3`) is enabled.
     let s18_t3_en = a.new_label();
     a.li32(reg::T4, EE_INTC_MASK);
@@ -1559,7 +1738,7 @@ pub fn build_ee_kernel() -> EeKernelBuild {
     a.nop();
 
     a.bind(flush_done);
-    a.mov(reg::V0, reg::ZERO);
+    // `FlushCache` has `void` return; preserve `$v0` (observed at boundary on SLUS-20527).
     a.jr(reg::RA);
     a.nop();
 
@@ -2250,6 +2429,9 @@ pub fn build_ee_kernel() -> EeKernelBuild {
         (0x04, lbl_sys_04),
         (0x06, lbl_sys_06),
         (0x07, lbl_sys_07),
+        (0x0D, lbl_sys_0d),
+        (0x0E, lbl_sys_0e),
+        (0x0F, lbl_sys_0f),
         (0x10, s3.sys_10),
         (0x11, s3.sys_11),
         (0x12, s3.sys_12),
@@ -2910,14 +3092,27 @@ fn emit_sys_06_loadexecps2(
 
     // 2. Stage `(argc = $a1, argv = $a2)` into `SCRATCH_ARGV_TMP_K0` first (so
     //    caller-provided pointers anywhere in user RAM cannot self-overlap),
-    //    then copy to top user RAM `EE_ARGV_STAGE_K0` (`01FF_E000h..01FF_FFFFh`).
+    //    then copy to reserved top user RAM `EE_ARGV_STAGE_K0` (`01FF_F000h..01FF_FFFFh`).
+    //    When the caller passes `argc <= 0` or `argv == NULL` (e.g. `SLUS-20374`
+    //    `SCE_DD.ELF` chaining after `InitTLB` unmaps `0000_0000h..0007_FFFFh`),
+    //    stage `[path]` (`argc = 1`, `argv = [path_copy, NULL]`) so the loaded
+    //    ELF never receives a NULL `argv[0]`.
     a.mov(reg::S6, reg::ZERO); // staged_argc
     a.mov(reg::S7, reg::ZERO); // staged_argv
-    let argv_done = a.new_label();
-    a.blez(reg::A1, argv_done);
+    let argv_default_path = a.new_label();
+    let argv_have_list = a.new_label();
+    a.blez(reg::A1, argv_default_path);
     a.nop();
-    a.beq(reg::A2, reg::ZERO, argv_done);
+    a.bne(reg::A2, reg::ZERO, argv_have_list);
     a.nop();
+    a.bind(argv_default_path);
+    a.li32(reg::T0, SCRATCH_ARGV_PTR_UC);
+    a.li32(reg::T1, SCRATCH_PATH_UC);
+    a.sw(reg::T1, reg::T0, 0);
+    a.sw(reg::ZERO, reg::T0, 4);
+    a.addiu(reg::A1, reg::ZERO, 1);
+    a.mov(reg::A2, reg::T0);
+    a.bind(argv_have_list);
 
     // Clamp `argc` to 64 entries so the pointer table is at most 260 bytes.
     a.mov(reg::S6, reg::A1);
@@ -2999,7 +3194,6 @@ fn emit_sys_06_loadexecps2(
     a.addiu(reg::T1, reg::T1, 1);
     a.bne(reg::T0, reg::T2, argv_commit);
     a.nop();
-    a.bind(argv_done);
 
     // 3. Initialize SIF0/SIF1 (`SIF_CMD_INIT` opt=0 & opt=1) and `CDVDFSV` Init (`80000592h`).
     a.jal(sif.kernel_sif_init);
@@ -3132,10 +3326,24 @@ fn emit_sys_06_loadexecps2(
     a.nop();
 
     a.addu(reg::T5, reg::S0, reg::T1); // src = elf_base + p_offset
+    // Keep Scratchpad `PT_LOAD` targets (`7000_0000h..7000_3FFFh`) intact; map
+    // main-RAM targets via KSEG0 (`8000_0000h | (p_vaddr & 01FF_FFFFh)`).
+    let ph_not_spr = a.new_label();
+    let ph_dst_ready = a.new_label();
+    a.li32(reg::T6, 0xFFFF_C000);
+    a.and(reg::T7, reg::T2, reg::T6);
+    a.li32(reg::T6, 0x7000_0000);
+    a.bne(reg::T7, reg::T6, ph_not_spr);
+    a.nop();
+    a.mov(reg::T6, reg::T2);
+    a.beq(reg::ZERO, reg::ZERO, ph_dst_ready);
+    a.nop();
+    a.bind(ph_not_spr);
     a.li32(reg::T6, 0x01FF_FFFF);
     a.and(reg::T6, reg::T2, reg::T6);
     a.li32(reg::T7, EE_KERNEL_BASE);
     a.or(reg::T6, reg::T6, reg::T7); // dst = 0x8000_0000 | (p_vaddr & 0x01FF_FFFF)
+    a.bind(ph_dst_ready);
     a.subu(reg::T4, reg::T4, reg::T3); // bss_len = p_memsz - p_filesz
 
     // Copy `p_filesz` (`$t3`) bytes (4-byte word fast path when aligned).
