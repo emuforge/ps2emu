@@ -143,9 +143,6 @@ const fn effective_vu1_slice(slice_cycles: Cycle) -> Cycle {
 /// has not yet defined its own timing cost (not known; waits on timing tests).
 const CORE_ACCESS_COST: Cost = 0;
 
-/// `IMR`'s masks of SIGNAL and FINISH.
-const GS_EVENT_MASKS: u64 = ps2_gs::IMR_SIGMSK | ps2_gs::IMR_FINISHMSK;
-
 /// Every section of a savestate, in the order in which they are saved and
 /// caught up at a deadline (`docs/architecture.md`, `docs/savestates.md`).
 pub const SECTIONS: [[u8; 4]; 13] = [
@@ -4732,11 +4729,18 @@ impl Machine {
         }
 
         if self.gfx.next <= now {
-            let gs_unmasked =
-                !self.gs.privileged_reg(ps2_gs::Privileged::Imr) & GS_EVENT_MASKS != 0;
-            let watched = (gs_unmasked && self.bus.intc_mask & (1 << EeIrq::Gs as u32) != 0)
-                || self.bus.intc_mask & (1 << EeIrq::Vif1 as u32) != 0;
-            self.gfx.tick(now, watched, &mut self.vifs.vif1, &mut self.vus.vu1, &mut self.gs);
+            let imr = self.gs.privileged_reg(ps2_gs::Privileged::Imr);
+            let gs_intc = self.bus.intc_mask & (1 << EeIrq::Gs as u32) != 0;
+            let watch = if self.bus.intc_mask & (1 << EeIrq::Vif1 as u32) != 0
+                || (gs_intc && (!imr & ps2_gs::IMR_SIGMSK) != 0)
+            {
+                gfx::WatchMode::Tight
+            } else if gs_intc && (!imr & ps2_gs::IMR_FINISHMSK) != 0 {
+                gfx::WatchMode::FinishOnly
+            } else {
+                gfx::WatchMode::None
+            };
+            self.gfx.tick(now, watch, &mut self.vifs.vif1, &mut self.vus.vu1, &mut self.gs);
         }
 
         // 3. EBUS: timers, DMAC, INTC

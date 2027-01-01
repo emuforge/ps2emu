@@ -922,6 +922,13 @@ vertices/frame):
   headless `us` to `21.8 ms/f` only because delayed GS `SIGNAL` IRQs forced Soulcalibur II down
   to 30 Hz internal rendering (alternating `20K` / `76K` vertices per frame); rejected immediately
   to preserve full 60 Hz internal accuracy.
+- **Follow-up (`WatchMode::FinishOnly`, `ps2-core`):** Separating `SIGNAL`/`VIF1`-unmasked watching
+  (`WatchMode::Tight`, `LAG = 4`) from `FINISH`-only watching (`WatchMode::FinishOnly`,
+  `FINISH_LAG = 32`, ~5.3% of an NTSC frame, while `CSR` reads still settle immediately to `LAG`)
+  keeps Soulcalibur II bit-identical at full 60 Hz while eliminating ~111 mid-frame EE/`ps2-vu1-gif`
+  stalls per frame on `FINISH`-only games such as Metal Gear Solid 2 (live Intel N97 container
+  `SLUS-20144` tanker deck: `47.0 fps` / 50 audio underruns in 300f -> `59.9 fps` steady-state /
+  0 steady-state audio underruns across frames 301-600).
 - **What these numbers do not show:** Live measurements cover one 3D fighting battle scene on one
   Pixel 8 Pro over 60 seconds at 1x Vulkan on USB power. Other games, higher internal scales,
   Adreno GPUs, and longer thermal-soak sessions will vary.

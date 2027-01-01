@@ -28,8 +28,13 @@ use super::{
 /// EE cycles between two batches while there is work.
 const EPOCH: Cycle = 8192;
 /// How many batches the worker may be behind what the EE asks about, or can be
-/// interrupted by.
+/// interrupted by (`VIF1` or GS `SIGNAL`).
 const LAG: usize = 4;
+/// How many batches the worker may be behind when only GS `FINISH` is unmasked
+/// (`SIGNAL` and `VIF1` are masked). `FINISH` is a coarse end-of-list marker
+/// (~5.3% of an NTSC frame at 32 epochs), and `CSR` reads still settle/join
+/// immediately on polling.
+const FINISH_LAG: usize = 32;
 /// How many it may be behind while the EE neither asks nor can be interrupted.
 const FAR_LAG: usize = 64;
 /// Maximum number of warm staging buffers kept in `Queue::free` and `Link::spare`
@@ -60,6 +65,18 @@ const POLL_GAP: Cycle = 128;
 const VIF_STAT_BUSY: u32 = 0x0100_0007;
 const GIF_STAT_BUSY: u32 = 0x0100_0C00;
 const VIF_FDR: u32 = 1 << 23;
+
+/// How tightly the graphics link must stay behind the EE for interrupts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchMode {
+    /// `VIF1` or GS `SIGNAL` can interrupt the EE: stay within [`LAG`].
+    Tight,
+    /// Only GS `FINISH` can interrupt the EE: allow [`FINISH_LAG`] epochs of
+    /// overlap while `CSR` reads still settle/join immediately.
+    FinishOnly,
+    /// Neither `VIF1` nor GS `SIGNAL`/`FINISH` can interrupt the EE: [`FAR_LAG`].
+    None,
+}
 
 /// How VIF1, VU1 and the GIF are run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1449,16 +1466,21 @@ impl Link {
     }
 
     /// Sends what has gathered, and takes the answers that are due at `now`.
-    /// `watched` says whether VIF1 or the GS can interrupt the EE.
+    /// `watch` sets the maximum epoch lag based on which graphics interrupts
+    /// are currently unmasked.
     pub(crate) fn tick(
         &mut self,
         now: Cycle,
-        watched: bool,
+        watch: WatchMode,
         vif: &mut ps2_vif::Vif,
         vu: &mut ps2_vu::Vu,
         gs: &mut ps2_gs::Gs,
     ) {
-        let lag = if watched { LAG } else { FAR_LAG };
+        let lag = match watch {
+            WatchMode::Tight => LAG,
+            WatchMode::FinishOnly => FINISH_LAG,
+            WatchMode::None => FAR_LAG,
+        };
         if self.batch.vif.items.is_empty() && self.batch.gif.items.is_empty() && self.only_taken() {
             self.quiet += 1;
         } else {
@@ -2369,5 +2391,60 @@ mod tests {
         let stat_next = u32::from_le_bytes(link.read::<4>(GIF_STAT, 900, &mut gs));
         assert_eq!(stat_next, 0);
         assert_eq!(link.stats.joins, joins_before + 2);
+    }
+
+    #[test]
+    fn watch_mode_sets_epoch_lag_and_settles_on_tight_or_csr_read() {
+        let mut link = Link { mode: GfxMode::Inline, ..Link::new() };
+        link.pipe = Some(Box::new(Pipe {
+            vif: ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1),
+            vu: ps2_vu::Vu::new(ps2_vu::Unit::Vu1),
+            ..Pipe::default()
+        }));
+        link.away = true;
+        let mut vif = ps2_vif::Vif::new(ps2_vif::VifUnit::Vif1);
+        let mut vu = ps2_vu::Vu::new(ps2_vu::Unit::Vu1);
+        let mut gs = ps2_gs::Gs::default();
+
+        // Tight mode caps in-flight batches at LAG.
+        let mut now = EPOCH;
+        for _ in 0..10 {
+            link.gif_data(&label(1), now - 16);
+            link.tick(now, WatchMode::Tight, &mut vif, &mut vu, &mut gs);
+            now += EPOCH;
+        }
+        assert_eq!(link.in_flight, LAG);
+
+        // FinishOnly mode allows up to FINISH_LAG batches in flight.
+        for _ in 0..(FINISH_LAG + 4) {
+            link.gif_data(&label(2), now - 16);
+            link.tick(now, WatchMode::FinishOnly, &mut vif, &mut vu, &mut gs);
+            now += EPOCH;
+        }
+        assert_eq!(link.in_flight, FINISH_LAG);
+
+        // A CSR read immediately settles in-flight batches back down to LAG.
+        link.csr_read(now, &mut gs);
+        assert!(link.in_flight <= LAG);
+
+        // Rebuild to FINISH_LAG, then switch to Tight: tick drains back to LAG.
+        for _ in 0..FINISH_LAG {
+            link.gif_data(&label(3), now - 16);
+            link.tick(now, WatchMode::FinishOnly, &mut vif, &mut vu, &mut gs);
+            now += EPOCH;
+        }
+        assert_eq!(link.in_flight, FINISH_LAG);
+        link.gif_data(&label(4), now - 16);
+        link.tick(now, WatchMode::Tight, &mut vif, &mut vu, &mut gs);
+        assert_eq!(link.in_flight, LAG);
+
+        // None mode allows up to FAR_LAG batches in flight.
+        now += EPOCH;
+        for _ in 0..(FAR_LAG + 4) {
+            link.gif_data(&label(5), now - 16);
+            link.tick(now, WatchMode::None, &mut vif, &mut vu, &mut gs);
+            now += EPOCH;
+        }
+        assert_eq!(link.in_flight, FAR_LAG);
     }
 }
