@@ -695,6 +695,59 @@ impl Gif {
                             }
                             continue;
                         }
+                    } else if self.tag_nregs > 1 {
+                        // Fast path for multi-register PACKED tags consisting solely of
+                        // `A+D` (`0xE`) and `NOP` (`0xF`) slots (e.g. `0xFFFEEEE`).
+                        let nregs = usize::from(self.tag_nregs);
+                        let mut ad_mask = 0u16;
+                        let mut all_ad_or_nop = true;
+                        for i in 0..nregs {
+                            match ((self.tag_regs >> (4 * i)) & 0xF) as u8 {
+                                0xE => ad_mask |= 1u16 << i,
+                                0xF => {}
+                                _ => {
+                                    all_ad_or_nop = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_ad_or_nop {
+                            let loops = ((total_qw - consumed) / nregs)
+                                .min(usize::from(self.tag_nloop_rem));
+                            if loops > 0 {
+                                for lp in 0..loops {
+                                    let base_qw = consumed + lp * nregs;
+                                    let mut mask = ad_mask;
+                                    while mask != 0 {
+                                        let slot = mask.trailing_zeros() as usize;
+                                        mask &= mask - 1;
+                                        let off = (base_qw + slot) << 4;
+                                        let lo = u64::from_le_bytes([
+                                            bytes[off],
+                                            bytes[off + 1],
+                                            bytes[off + 2],
+                                            bytes[off + 3],
+                                            bytes[off + 4],
+                                            bytes[off + 5],
+                                            bytes[off + 6],
+                                            bytes[off + 7],
+                                        ]);
+                                        let addr = bytes[off + 8];
+                                        if addr == gs_reg::HWREG {
+                                            gs.write_image(lo, now);
+                                        } else {
+                                            gs.write_reg(addr, lo, now);
+                                        }
+                                    }
+                                }
+                                consumed += loops * nregs;
+                                self.tag_nloop_rem -= loops as u16;
+                                if self.tag_nloop_rem == 0 {
+                                    self.finish_tag();
+                                }
+                                continue;
+                            }
+                        }
                     }
                 } else if self.tag_flg == 1 {
                     // REGLIST batch loop: 2 doublewords per quadword without u128 packing.
@@ -2308,5 +2361,40 @@ mod tests {
         assert_eq!(p2_fast_gs.regs, p2_ref_gs.regs);
         assert_eq!(p2_fast_gs.images, p2_ref_gs.images);
         assert_eq!(p2_fast_gif.stat_value(), p2_ref_gif.stat_value());
+
+        // 3. MGS2-style NOP-padded vertex layouts (`0x41FF2`, `0x412FF`) and
+        //    multi-register A+D+NOP (`0xFFFEEEE`) tags match scalar `feed_qword`.
+        assert!(VertexLayout::of(5, 0x4_1FF2).is_some());
+        assert!(VertexLayout::of(5, 0x4_12FF).is_some());
+        // `ST` after `RGBAQ` must be rejected since `ST` updates `internal_q` for `RGBAQ`.
+        assert!(VertexLayout::of(3, 0x421).is_none());
+
+        let tag_v1 = make_tag(2, false, true, 0x15, 0, 5, 0x4_1FF2);
+        let tag_v2 = make_tag(2, false, false, 0, 0, 5, 0x4_12FF);
+        let tag_ad_nop = make_tag(2, true, false, 0, 0, 7, 0x0FFF_EEEE);
+        let mgs_qwords = [
+            tag_v1, stq0, nop_qw, nop_qw, rgba0, xyzf0, stq0, nop_qw, nop_qw, rgba0, xyzf1, tag_v2,
+            nop_qw, nop_qw, stq0, rgba0, xyzf0, nop_qw, nop_qw, stq0, rgba0, xyzf1, tag_ad_nop,
+            ad0, ad1, ad0, ad1, nop_qw, nop_qw, nop_qw, ad1, ad0, ad1, ad0, nop_qw, nop_qw, nop_qw,
+        ];
+        let mut mgs_bytes = Vec::with_capacity(mgs_qwords.len() * 16);
+        for &q in &mgs_qwords {
+            mgs_bytes.extend_from_slice(&q.to_le_bytes());
+        }
+        let mut mgs_ref_gif = Gif::new();
+        let mut mgs_ref_gs = MockGs::default();
+        for &q in &mgs_qwords {
+            assert!(mgs_ref_gif.feed_qword(GifPath::Path1, q, &mut mgs_ref_gs, 500));
+        }
+        let mut mgs_fast_gif = Gif::new();
+        let mut mgs_fast_gs = MockGs::default();
+        assert_eq!(
+            mgs_fast_gif.feed_path1_bytes(&mgs_bytes, &mut mgs_fast_gs, 500),
+            mgs_qwords.len()
+        );
+        mgs_fast_gif.finish_burst();
+        assert_eq!(mgs_fast_gs.regs, mgs_ref_gs.regs);
+        assert_eq!(mgs_fast_gs.images, mgs_ref_gs.images);
+        assert_eq!(mgs_fast_gif.stat_value(), mgs_ref_gif.stat_value());
     }
 }

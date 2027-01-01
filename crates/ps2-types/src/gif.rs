@@ -52,25 +52,54 @@ pub struct VertexLayout {
 }
 
 impl VertexLayout {
-    /// The layout of a register list (`NREG` and `REGS` of a GIFtag), if it is one of those
-    /// that vertices usually come in.
+    /// The layout of a register list (`NREG` and `REGS` of a GIFtag), if it is
+    /// a `PACKED` vertex ending in `XYZF2` or `XYZ2` with one `RGBAQ`, optional
+    /// `ST` (before `RGBAQ` so GIF's `Q` updates first) or `UV`, and any number
+    /// of `NOP` (`0xF`) padding slots.
     #[must_use]
     pub fn of(nregs: u8, regs: u64) -> Option<Self> {
-        let regs = regs & (1u64 << (4 * u32::from(nregs.min(15)))).wrapping_sub(1);
-        let (texture, texture_at, rgba_at) =
-            match (nregs, regs & !(0xF << (4 * (nregs.max(1) - 1)))) {
-                (3, 0x012) => (VertexTexture::Stq, 0, 1),
-                (3, 0x013) => (VertexTexture::Uv, 0, 1),
-                (2, 0x01) => (VertexTexture::None, 0, 0),
-                (5, 0x01F2F) => (VertexTexture::Stq, 1, 3),
-                _ => return None,
-            };
-        let fog = match regs >> (4 * (nregs - 1)) {
+        let n = usize::from(nregs);
+        if !(2..=16).contains(&n) {
+            return None;
+        }
+        let fog = match ((regs >> (4 * (n - 1))) & 0xF) as u8 {
             4 => true,
             5 => false,
             _ => return None,
         };
-        Some(Self { qwords: usize::from(nregs), texture, texture_at, rgba_at, fog })
+        let mut texture = VertexTexture::None;
+        let mut texture_at = 0usize;
+        let mut rgba_at = None;
+        for i in 0..(n - 1) {
+            match ((regs >> (4 * i)) & 0xF) as u8 {
+                0xF => {} // NOP padding
+                0x1 => {
+                    if rgba_at.is_some() {
+                        return None;
+                    }
+                    rgba_at = Some(i);
+                }
+                0x2 => {
+                    // `ST` updates GIF's `internal_q`, which `RGBAQ` consumes,
+                    // so `ST` must precede `RGBAQ`.
+                    if texture != VertexTexture::None || rgba_at.is_some() {
+                        return None;
+                    }
+                    texture = VertexTexture::Stq;
+                    texture_at = i;
+                }
+                0x3 => {
+                    if texture != VertexTexture::None {
+                        return None;
+                    }
+                    texture = VertexTexture::Uv;
+                    texture_at = i;
+                }
+                _ => return None,
+            }
+        }
+        let rgba_at = rgba_at?;
+        Some(Self { qwords: n, texture, texture_at, rgba_at, fog })
     }
 
     /// The register writes of one vertex: `UV` or `ST`, `RGBAQ`, and the position. `q` is

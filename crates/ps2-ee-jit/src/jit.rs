@@ -2779,6 +2779,7 @@ impl EeJit {
         self.asm.clear();
         let mut slow_stubs: Vec<SlowStub> = Vec::new();
         let mut cold_mem_stubs: Vec<ColdMemStub> = Vec::new();
+        let mut cold_unaligned_stubs: Vec<ColdUnalignedPairStub> = Vec::new();
         let mut pending_links: Vec<PendingLink> = Vec::new();
         let lbl_loop_preload = self.asm.new_label();
         let lbl_loop_top = self.asm.new_label();
@@ -2884,6 +2885,7 @@ impl EeJit {
                     &mut ra,
                     &guards,
                     &mut slow_stubs,
+                    &mut cold_unaligned_stubs,
                 );
                 i += 2;
                 continue;
@@ -2966,6 +2968,9 @@ impl EeJit {
         // kept separate from hot KUSEG RAM code for compact L1 instruction-cache footprint.
         for mstub in cold_mem_stubs {
             emit_cold_mem_stub(&mut self.asm, mstub, &ra, &guards.fpr);
+        }
+        for ustub in cold_unaligned_stubs {
+            emit_cold_unaligned_pair_stub(&mut self.asm, ustub);
         }
 
         // Out-of-line COP2 slow-path helper stubs (VU0 busy / exp==255 fallback).
@@ -9448,10 +9453,24 @@ fn match_unaligned_pair(w0: Word, w1: Word) -> Option<UnalignedPair> {
     Some(UnalignedPair { is_store, is_64, rs, rt, low_imm })
 }
 
-/// Emits a single native x86_64 unaligned RAM load/store for a matched
-/// `LWL+LWR` / `LDL+LDR` / `SWL+SWR` / `SDL+SDR` pair. Falls back cleanly to
-/// `lbl_slow` at `cur_pc` for non-RAM addresses, 4 KiB page-crossing accesses,
-/// or stores into executable code pages.
+/// Out-of-line scratchpad/uncached-RAM handler for [`emit_fused_unaligned_pair`].
+struct ColdUnalignedPairStub {
+    label: Label,
+    lbl_ram: Label,
+    lbl_done: Label,
+    lbl_slow: Label,
+    pair: UnalignedPair,
+    /// For loads: destination host register (committed after `lbl_done`).
+    /// For stores: host register holding `pair.rt` at emit time, if allocated.
+    reg: Option<Reg>,
+}
+
+/// Emits a single native x86_64 unaligned RAM/scratchpad load/store for a
+/// matched `LWL+LWR` / `LDL+LDR` / `SWL+SWR` / `SDL+SDR` pair. Non-KUSEG RAM
+/// (uncached `0x2000_0000`, UCAB `0x3000_0000`, KSEG0/KSEG1, TLB RAM) and
+/// scratchpad (`0x7000_0000`) are handled out-of-line via `cold_unaligned_stubs`;
+/// only 4 KiB RAM page crossings, non-RAM/non-SPR addresses, DMA-owned SPR, or
+/// stores into executable code pages fall back to `lbl_slow`.
 #[allow(clippy::too_many_arguments)]
 fn emit_fused_unaligned_pair(
     a: &mut Asm,
@@ -9462,12 +9481,16 @@ fn emit_fused_unaligned_pair(
     ra: &mut EeRegAlloc,
     guards: &BlockGuards,
     slow_stubs: &mut Vec<SlowStub>,
+    cold_unaligned_stubs: &mut Vec<ColdUnalignedPairStub>,
 ) {
     let h_rs = ra.ensure_loaded(a, pair.rs);
     if pair.is_store {
         let _ = ra.ensure_loaded(a, pair.rt);
     }
     let lbl_slow = a.new_label();
+    let lbl_cold = a.new_label();
+    let lbl_ram = a.new_label();
+    let lbl_done = a.new_label();
     slow_stubs.push(SlowStub {
         label: lbl_slow,
         pc: cur_pc,
@@ -9492,7 +9515,8 @@ fn emit_fused_unaligned_pair(
             a.add_ri32(Reg::Rax, pair.low_imm);
         }
     }
-    emit_ram_address(a, cur_pc, 0, guards.kuseg_ram, lbl_slow);
+    emit_ram_address(a, cur_pc, 0, guards.kuseg_ram, lbl_cold);
+    a.bind(lbl_ram);
     let max_in_page = if pair.is_64 { 0x1000i32 - 8 } else { 0x1000i32 - 4 };
     a.mov_rr32(Reg::Rcx, Reg::Rax);
     a.and_ri32(Reg::Rcx, 0x0FFF);
@@ -9500,11 +9524,12 @@ fn emit_fused_unaligned_pair(
     a.jcc(Cc::A, lbl_slow);
 
     if pair.is_store {
+        let src_reg = ra.reg_of(pair.rt);
         a.mov_rr32(Reg::Rcx, Reg::Rax);
         a.shr_ri32(Reg::Rcx, 12);
         a.cmp_mi8_sib(Reg::Rbp, Reg::Rcx, 0, OFF_CODE_PAGES, 0);
         a.jcc(Cc::Ne, lbl_slow);
-        if let Some(h) = ra.reg_of(pair.rt) {
+        if let Some(h) = src_reg {
             if pair.is_64 {
                 a.mov_mr64_sib(Reg::R12, Reg::Rax, 0, 0, h);
             } else {
@@ -9524,6 +9549,15 @@ fn emit_fused_unaligned_pair(
                 a.mov_mr32_sib(Reg::R12, Reg::Rax, 0, 0, Reg::Rcx);
             }
         }
+        a.bind(lbl_done);
+        cold_unaligned_stubs.push(ColdUnalignedPairStub {
+            label: lbl_cold,
+            lbl_ram,
+            lbl_done,
+            lbl_slow,
+            pair,
+            reg: src_reg,
+        });
     } else {
         let dst = ra.dest_reg_or(pair.rt, Reg::Rcx);
         if pair.is_64 {
@@ -9531,8 +9565,60 @@ fn emit_fused_unaligned_pair(
         } else {
             a.movsxd_rm_sib(dst, Reg::R12, Reg::Rax, 0, 0);
         }
+        a.bind(lbl_done);
         ra.commit_dest(a, pair.rt, dst);
+        cold_unaligned_stubs.push(ColdUnalignedPairStub {
+            label: lbl_cold,
+            lbl_ram,
+            lbl_done,
+            lbl_slow,
+            pair,
+            reg: Some(dst),
+        });
     }
+}
+
+fn emit_cold_unaligned_pair_stub(a: &mut Asm, stub: ColdUnalignedPairStub) {
+    let lbl_spr = a.new_label();
+    a.bind(stub.label);
+    emit_cold_addr_dispatch(a, stub.lbl_ram, lbl_spr, stub.lbl_slow, stub.lbl_slow);
+
+    a.bind(lbl_spr);
+    a.mov_rm64(Reg::Rsi, Reg::Rbp, OFF_SCRATCHPAD_PTR);
+    a.test_rr64(Reg::Rsi, Reg::Rsi);
+    a.jcc(Cc::E, stub.lbl_slow);
+    let max_spr = SCRATCHPAD_LEN as i32 - if stub.pair.is_64 { 8 } else { 4 };
+    a.cmp_ri32(Reg::Rax, max_spr);
+    a.jcc(Cc::A, stub.lbl_slow);
+    if stub.pair.is_store {
+        if let Some(h) = stub.reg {
+            if stub.pair.is_64 {
+                a.mov_mr64_sib(Reg::Rsi, Reg::Rax, 0, 0, h);
+            } else {
+                a.mov_mr32_sib(Reg::Rsi, Reg::Rax, 0, 0, h);
+            }
+        } else {
+            if stub.pair.rt == 0 {
+                a.xor_rr32(Reg::Rcx, Reg::Rcx);
+            } else if stub.pair.is_64 {
+                a.mov_rm64(Reg::Rcx, Reg::Rbx, gpr_lo(stub.pair.rt));
+            } else {
+                a.mov_rm32(Reg::Rcx, Reg::Rbx, gpr_lo(stub.pair.rt));
+            }
+            if stub.pair.is_64 {
+                a.mov_mr64_sib(Reg::Rsi, Reg::Rax, 0, 0, Reg::Rcx);
+            } else {
+                a.mov_mr32_sib(Reg::Rsi, Reg::Rax, 0, 0, Reg::Rcx);
+            }
+        }
+    } else if let Some(dst) = stub.reg {
+        if stub.pair.is_64 {
+            a.mov_rm64_sib(dst, Reg::Rsi, Reg::Rax, 0, 0);
+        } else {
+            a.movsxd_rm_sib(dst, Reg::Rsi, Reg::Rax, 0, 0);
+        }
+    }
+    a.jmp(stub.lbl_done);
 }
 
 fn emit_cold_mem_stub(a: &mut Asm, stub: ColdMemStub, ra: &EeRegAlloc, fpr_alloc: &EeFprAlloc) {
@@ -13332,6 +13418,82 @@ mod tests {
             &ee_int,
             &bus_int.ram,
             "page-straddling branch after delay-slot SMC",
+        );
+    }
+
+    #[test]
+    fn fused_unaligned_pairs_on_scratchpad_and_uncached_ram_avoid_slow_exits() {
+        let mut bus_jit = Vu0MockBus::new();
+        let mut bus_int = Vu0MockBus::new();
+
+        // Populate scratchpad (`0x7000_0000`) and KSEG1 uncached RAM (`0xA010_4000`)
+        // with distinct unaligned byte patterns.
+        for i in 0..64usize {
+            let b = (0xA0u8).wrapping_add(i as u8);
+            bus_jit.scratchpad[i] = b;
+            bus_int.scratchpad[i] = b;
+            let c = (0x30u8).wrapping_add(i as u8);
+            bus_jit.ram[0x0010_4000 + i] = c;
+            bus_int.ram[0x0010_4000 + i] = c;
+        }
+
+        let prog = [
+            // Load 64-bit unaligned from scratchpad (`$a0 = 0x7000_0003`) via LDL+LDR,
+            // store to scratchpad (`0x7000_0025`) via SDL+SDR.
+            0x3C04_7000, // lui   $a0, 0x7000
+            0x3484_0003, // ori   $a0, $a0, 0x0003
+            0x6882_0007, // ldl   $v0, 7($a0)
+            0x6C82_0000, // ldr   $v0, 0($a0)
+            0xB082_0029, // sdl   $v0, 0x29($a0)  (dst = 0x7000_0025..0x2C)
+            0xB482_0022, // sdr   $v0, 0x22($a0)
+            // Load 64-bit unaligned from KSEG1 uncached RAM (`$a1 = 0xA010_4005`) via LDL+LDR,
+            // store to KSEG1 uncached RAM (`0xA010_4023`) via SDL+SDR.
+            0x3C05_A010, // lui   $a1, 0xA010
+            0x34A5_4005, // ori   $a1, $a1, 0x4005
+            0x68A3_0007, // ldl   $v1, 7($a1)
+            0x6CA3_0000, // ldr   $v1, 0($a1)
+            0xB0A3_0025, // sdl   $v1, 0x25($a1)  (dst = 0xA010_4023..0x2A)
+            0xB4A3_001E, // sdr   $v1, 0x1E($a1)
+            // Load/store 32-bit unaligned from scratchpad via LWL+LWR / SWL+SWR.
+            0x8886_000B, // lwl   $a2, 0x0B($a0)
+            0x9886_0008, // lwr   $a2, 0x08($a0)
+            0xA886_0033, // swl   $a2, 0x33($a0)
+            0xB886_0030, // swr   $a2, 0x30($a0)
+            0x1000_FFFF, // beq   $0, $0, -1
+            0x0000_0000, // nop
+        ];
+        bus_jit.write_words(0x0010_0000, &prog);
+        bus_int.write_words(0x0010_0000, &prog);
+
+        let mut ee_jit = Ee::new();
+        ee_jit.pc = 0x8010_0000;
+        ee_jit.next_pc = 0x8010_0004;
+        // Enable KSEG0/KSEG1 + scratchpad fast path (Status.EXL=0, ERL=0, KSU=0 + SPR TLB).
+        ee_jit.cop0.status = 0;
+        ee_jit.cop0.entry_hi = 0x7000_0000;
+        ee_jit.cop0.entry_lo0 = 0x8000_0006; // S, D, V
+        ee_jit.cop0.entry_lo1 = 0x0000_0006;
+        ee_jit.cop0.tlbwi();
+        let mut ee_int = ee_jit.clone();
+
+        let mut jit = EeJit::new().expect("EeJit initializes");
+        jit.run_slice(&mut ee_jit, 200, u32::MAX, u32::MAX, &mut bus_jit, |_, _| 200);
+        while ee_int.at < ee_jit.at {
+            ee_int.step(&mut bus_int);
+        }
+
+        assert_eq!(
+            jit.stats().exit_interp_step,
+            0,
+            "fused unaligned pairs on scratchpad and uncached RAM must not exit to interpreter"
+        );
+        assert_eq!(bus_jit.scratchpad, bus_int.scratchpad);
+        assert_ee_and_ram_identical(
+            &ee_jit,
+            &bus_jit.ram,
+            &ee_int,
+            &bus_int.ram,
+            "fused unaligned pairs on scratchpad and uncached RAM",
         );
     }
 }
