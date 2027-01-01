@@ -3266,7 +3266,12 @@ impl BusView<'_> {
                             {
                                 jit.clear_direct_ready();
                             }
-                            if self.iop_active && self.sif.iop_dreq_ready(ps2_sif::Port::Sif1) {
+                            if self.iop_active
+                                && (self.iop.channels[IopChannel::Sif1 as usize].chcr
+                                    & 0x0100_0000)
+                                    != 0
+                                && self.sif.iop_dreq_ready(ps2_sif::Port::Sif1)
+                            {
                                 self.deadline.earlier(self.iop.at.saturating_add(8));
                             }
                         }

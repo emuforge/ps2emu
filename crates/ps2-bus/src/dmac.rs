@@ -741,7 +741,7 @@ fn next_event_for_channel(
                 1
             }
         }
-        EeChannel::Vif0 | EeChannel::Vif1 | EeChannel::Gif => {
+        EeChannel::Vif0 => {
             let irq_watched = (dmac.stat & (1u32 << (16 + ch as u32))) != 0;
             let cpc_watched = (dmac.pcr & (1u32 << (ch as u32))) != 0;
             if (!irq_watched && !cpc_watched)
@@ -750,6 +750,19 @@ fn next_event_for_channel(
                 512
             } else if state.qwc > 0 || state.tte_pending {
                 (u64::from(state.qwc) + u64::from(state.tte_pending)).min(512)
+            } else {
+                1
+            }
+        }
+        EeChannel::Vif1 | EeChannel::Gif => {
+            let irq_watched = (dmac.stat & (1u32 << (16 + ch as u32))) != 0;
+            let cpc_watched = (dmac.pcr & (1u32 << (ch as u32))) != 0;
+            if (!irq_watched && !cpc_watched)
+                || (state.mode() == 1 && !state.tag_end && (state.chcr & CHCR_TIE) == 0)
+            {
+                2048
+            } else if state.qwc > 0 || state.tte_pending {
+                (u64::from(state.qwc) + u64::from(state.tte_pending)).min(2048)
             } else {
                 1
             }

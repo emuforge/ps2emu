@@ -46,7 +46,7 @@ const AHEAD: usize = 4096;
 /// Two reads of `CSR` within so many cycles wait for something in it.
 const POLL: Cycle = 4096;
 /// The longest run of quadwords merged into one item.
-const MERGE: u32 = 64;
+const MERGE: u32 = 512;
 /// How far VU1 may be behind VIF1 while neither waits for the other.
 const VU_SLICE: Cycle = 2048;
 /// A status poll joins when the last join is this old: the EE only waits then, so
