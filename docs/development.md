@@ -25,7 +25,7 @@ Build and run the standalone app (`apps/ps2emu`) with a PlayStation 2 disc image
 cargo run --release -p ps2emu -- path/to/game.iso
 ```
 
-Build the pure `forge-c` v0.2 live core shared library (`apps/ps2emu-core`, outputting
+Build the pure `forge-c` live core shared library (`apps/ps2emu-core`, outputting
 `libps2emu_core.so`, `libps2emu_core.dylib`, or `ps2emu_core.dll` under `target/release/`):
 
 ```text
@@ -43,15 +43,23 @@ IOP `.irx` module (auto-detected by `.irx` extension or forced with `--irx`) and
 headless. It exits with status `3` when the core refuses the ELF or IRX.
 
 ```text
-ps2emu-dev run GAME.elf [--bios | --with-bios] [--frames N] [--until-pc HEX | --stop-pc HEX]
-                        [--max-cycles N | --cycles N] [--pal] [--headless] [--times N]
-                        [--ram-fill BYTE] [--seed N] [--sp HEX] [--regs] [--dump-addr HEX:LEN]
-                        [--kputchar] [--trace-syscalls]
+ps2emu-dev run GAME.elf|GAME.iso [--bios | --with-bios] [--frames N]
+               [--until-pc HEX | --stop-pc HEX] [--until-word ADDR:VALUE]
+               [--max-cycles N | --cycles N] [--pal] [--headless] [--times N]
+               [--ram-fill BYTE] [--seed N] [--sp HEX] [--regs] [--dump-addr HEX:LEN]
+               [--dump-ram PATH] [--dump-frame PATH] [--dump-audio PATH]
+               [--kputchar] [--trace-syscalls] [--trace-sif]
+               [--load-state PATH] [--load-after N] [--play-from PATH] [--save-state PATH]
+               [--slice N] [--cpu auto|jit|interpreter] [--gfx threaded|inline|lockstep]
+               [--fast-math] [--gpu software|vulkan] [--scale 1..8] [--fxaa]
+               [--aniso 1|2|4|8|16] [--filter native|bilinear|nearest]
+               [--deinterlace bob|blend|weave] [--memcard] [--memcard-file PATH]
+               [--dump-memcard PATH] [--press FRAME:BTN:LEN] [--diag-last N]
 ps2emu-dev run MODULE.irx [--irx] [--bios | --with-bios] [--frames N] [--max-cycles N | --cycles N]
                           [--pal] [--headless] [--ram-fill BYTE] [--seed N] [--regs] [--kputchar]
-ps2emu-dev verify GAME.elf --out FILE [--frames N] [--pal] [--ram-fill BYTE] [--seed N] [--sp HEX]
-ps2emu-dev core GAME.elf --out FILE [--frames N] [--pal] [--headless] [--ram-fill BYTE] [--seed N] [--sp HEX]
-ps2emu-dev reload GAME.elf [--frames N] [--pal] [--ram-fill BYTE] [--seed N] [--sp HEX]
+ps2emu-dev verify GAME.elf --out FILE [--frames N] [--pal] [--ram-fill BYTE] [--seed N] [--sp HEX] [--cpu MODE]
+ps2emu-dev core GAME.elf --out FILE [--frames N] [--pal] [--headless] [--ram-fill BYTE] [--seed N] [--sp HEX] [--cpu MODE]
+ps2emu-dev reload GAME.elf [--frames N] [--pal] [--ram-fill BYTE] [--seed N] [--sp HEX] [--cpu MODE]
 ps2emu-dev info GAME.elf
 ```
 
@@ -66,11 +74,19 @@ ps2emu-dev info GAME.elf
   `--until-pc HEX` (or `--stop-pc HEX`) is given and the target PC is not reached within the frame
   or cycle budget, it exits with status `1`. Optional `--regs`, `--dump-addr HEX:LEN`, `--kputchar`
   (streaming `KPUTCHAR` `1000F180h` plus, under `--bios` or `.irx`, read-only IOP `IOMAN` TTY ring
-  output beyond any fixed cap), and `--trace-syscalls` (bounded EE `SYSCALL` and SIF1 `BIND`/`CALL`
-  trace) write to stderr so the last stdout line stays parseable JSON.
+  output beyond any fixed cap), `--trace-syscalls` (bounded EE `SYSCALL` and SIF1 `BIND`/`CALL`
+  trace), `--trace-sif` (SIF1 `RESET`/`BIND`/`CALL` trace without syscall spam), and `--diag-last N`
+  (per-frame GS/SPU2/timing diagnostics for the last `N` frames) write to stderr so the last stdout
+  line stays parseable JSON.
 - `--dump-frame PATH` writes a picture: `.ppm` keeps every pixel, for comparing two builds, and `.jpg`
-  is smaller, for looking at. Use the same options for both builds: deinterlacing depends on the
-  picture that was read out before, so reading the same field again gives another one.
+  is smaller, for looking at (with `--diag-last`, `{f}` in `PATH` expands to the frame number). Use
+  the same options for both builds: deinterlacing depends on the picture that was read out before, so
+  reading the same field again gives another one. `--dump-audio PATH` writes drained stereo SPU2
+  audio as a 48 kHz WAV file, `--save-state PATH` saves a savestate at the end of the run, and
+  `--memcard` / `--memcard-file PATH` / `--dump-memcard PATH` attach or dump an 8 MB port 1 memory
+  card. `--press FRAME:BTN:LEN` holds pad 1 button `BTN` starting at frame `FRAME` for `LEN` frames.
+  `--gpu`, `--scale`, `--fxaa`, `--aniso`, `--filter`, and `--deinterlace` select and configure the
+  Vulkan renderer, and `--fast-math` enables the live-play fast-math JIT mode.
 - `run --load-state STATE --load-after N` plays N frames first and then loads the state into the same
   machine, as the app does. The JSON line at the end has to be the same as without `--load-after`,
   apart from `us`. `--play-from STATE` plays another savestate before that, so that code of another
@@ -161,10 +177,12 @@ reading or disassembling it ([the BIOS](hw/bios.md),
 `apps/ps2emu-dev` has an opt-in `firmware` Cargo feature that is **off by default**:
 
 ```text
-cargo run -p ps2emu-dev --features firmware -- compare GAME.elf --firmware PATH [--frames N] [--detail N] [--only HEX]
+cargo run -p ps2emu-dev --features firmware -- compare GAME.elf --firmware PATH \
+    [--frames N] [--load-fw-state FILE | --save-fw-state FILE] \
+    [--max-calls-per-entry N] [--detail N] [--only HEX]
 cargo run -p ps2emu-dev --features firmware -- boundary-diff GAME.iso|GAME.elf --firmware PATH \
     [--frames N] [--boot-frames N] [--direct-boot] [--gpu software|vulkan] [--memcard] \
-    [--press START:END:BTN] [--trace-syscalls] [--detail N] \
+    [--press FRAME:BTN:LEN] [--trace-syscalls | --no-count-syscalls] [--detail N] \
     [--save-fw-state FILE | --load-fw-state FILE] \
     [--dump-fw-frame FILE] [--dump-ours-frame FILE]
 ```
@@ -197,15 +215,16 @@ ps2emu-lab summary [--out DIR]
 ps2emu-lab pack FOLDER --database DIR [--out DIR]
 ps2emu-lab serve GAME [--out DIR]
 ps2emu-lab ask SOCKET COMMAND...
-ps2emu-lab reload GAME [--seconds N]
+ps2emu-lab reload GAME [--seconds N] [--frames N]
 ```
 
 - `identify` prints canonical title identity (`ps2_core::identify::identify_path`: lowercase serial
   for retail PS2 discs, `BOOT2` SHA-1 for homebrew discs, or raw ELF SHA-1) for one or more files or
   folders.
 - `sweep` runs each discovered title in an isolated per-title subprocess with wall-clock timeout,
-  records up to two representative JPEG frames and peak audio level, and writes run records under
-  `--out`. Use `--again OUTCOME` to re-run only titles matching a prior outcome.
+  preserving completed entries across interrupted or resumed runs, records up to two representative
+  JPEG frames and peak audio level, and writes run records under `--out`. Use `--again OUTCOME` to
+  re-run only titles matching a prior outcome.
 - `summary` groups recorded sweep outcomes and failure signatures (`forge_lab::report::signature`).
 - `pack` validates sweep output against `DIR/titles.json` and writes a compatibility database batch
   (`forge_lab::batch::write`); it refuses builds stamped `-dirty` by `build.rs`.

@@ -20,9 +20,9 @@ was built and checked.
 
 It rests on the work of people who documented the PlayStation 2 hardware publicly, and on
 emuforge's own shared code in `forge`: `forge-r3000` (generalized from `ps1emu`'s MPL-2.0
-PlayStation processor for the PlayStation 2's I/O processor), `forge-disc` (CD, DVD, and UDF
-images), `forge-state`, `forge-firmware`, `forge-jit-memory`, `forge-app`, `forge-c`, and
-`forge-lab`.
+PlayStation processor for the PlayStation 2's I/O processor), `forge-disc` (CD, DVD, v5 DVD CHD,
+and UDF images), `forge-gpu-picture` (zero-copy GPU shared picture rings on Android and macOS),
+`forge-state`, `forge-firmware`, `forge-jit-memory`, `forge-app`, `forge-c`, and `forge-lab`.
 
 If somebody is missing or something is wrong, please say so: that comes first.
 
@@ -46,8 +46,9 @@ If somebody is missing or something is wrong, please say so: that comes first.
   ([Architecture](architecture.md), [Status](status.md), [Performance](performance.md)).
 - **Standalone app, `forge-c` live core, and lab:** desktop (Linux, macOS Apple Silicon, Windows)
   and Android (`arm64-v8a`) app (`apps/ps2emu`) with DualShock 2 button mapping, flat settings, ten
-  savestate slots, and 8 MB memory cards stored outside savestates so loading a state never
-  overwrites player saves; native `forge-c` v0.2 shared library (`apps/ps2emu-core`) with embedded
+  savestate slots, Android `AHardwareBuffer` / macOS shared GPU picture rings, Android ADPF
+  performance hints, and 8 MB memory cards stored outside savestates so loading a state never
+  overwrites player saves; native `forge-c` shared library (`apps/ps2emu-core`) with embedded
   black DualShock 2 controller SVG, 24-hotspot layout TOML, and canonical title identification; and
   unattended batch testing (`apps/ps2emu-lab`) ([Using ps2emu](using.md),
   [Development](development.md)).

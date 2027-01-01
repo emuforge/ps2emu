@@ -25,24 +25,24 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 | Ten savestate slots for each game, with pictures, and starting from a state | done |
 | Settings kept between runs, and changed while a game runs where the console allows it | done |
 | Rewind and fast forward | not for this console: a live core has no replay standard |
-| Render scale, antialiasing (FXAA) and anisotropic filtering (the console draws in 3D) | done (Vulkan 1.1 hardware renderer on a dedicated MTGS worker thread with `1x` to `8x` internal resolution, 3-tier `EDS1`/`EDS3` dynamic state with 9 specialized shader variants, pooled hardware `VkImage` texture cache with streaming-page cooldown filter, disk-persisted `VkPipelineCache` across Linux/Windows/macOS/Android, MoltenVK portability on macOS/iOS, FXAA, up to `16x` anisotropic filtering, texture filtering override, `Bob`/`Blend`/`Weave` deinterlacing, 4-slot zero-copy Unix direct-to-ring `Screen::share`, and 5-slot adaptive 2-deep Linux DMA-BUF streaming ring, alongside the exact 1x software renderer) |
+| Render scale, antialiasing (FXAA) and anisotropic filtering (the console draws in 3D) | done (Vulkan 1.1 hardware renderer on a dedicated MTGS worker thread with `1x` to `8x` internal resolution, 3-tier `EDS1`/`EDS3` dynamic state with 9 specialized shader variants, pooled 512-entry hardware `VkImage` texture cache with streaming-page cooldown filter and `REGION_CLAMP` sub-rect caching, whole-page GPU `TRXDIR=2` local copies, dynamic render-target growth past 512 lines, disk-persisted `VkPipelineCache` across Linux/Windows/macOS/Android, MoltenVK portability on macOS/iOS, FXAA, up to `16x` anisotropic filtering, texture filtering override, 1-pass progressive/Bob and `Blend`/`Weave` deinterlacing, 4-slot zero-copy Unix direct-to-ring `Screen::share`, `forge-gpu-picture` shared picture ring on Android `AHardwareBuffer` and macOS, and 5-slot adaptive 2-deep Linux DMA-BUF streaming ring, alongside the exact 1x software renderer) |
 | Rumble, with a setting to turn it off | done (the DualShock 2's two motors including bit-0 small-motor activation; pauses while menu is open) |
 | The drive's own speed, or fast loading | done (`Console` and `Fast` modes wired end-to-end to `Cdvd::fast_disc`) |
 | A choice of ways to run the CPUs, and `--cpu` (interpreter, then recompilers for the EE and VUs) | done (`Automatic`, native `x86_64` and `AArch64` (+ 128-bit NEON) JIT recompilers for EE, VU0/VU1, and IOP on `forge-jit-memory` across Linux, macOS, Windows, Android, and iOS, and `Interpreter`) |
-| Asking the host for its performance profile | planned |
+| Asking the host for its performance profile | done on Android (ADPF `PerfHints` across worker, app, GS, and VU1 threads via `forge-app`); desktop profiles planned |
 | A widescreen setting of the console's own | not for this console: the console has none; games that offer 16:9 set it themselves |
 
 ## The console's hardware
 
 | Hardware | State |
 |---|---|
-| Disc images: ISO (DVD), BIN with CUE (CD), and CHD, through `forge-disc` | done (including ISO 9660 and UDF filesystem readers) |
+| Disc images: ISO (DVD), BIN with CUE (CD), and CHD, through `forge-disc` | done (including v5 DVD CHD, ISO 9660, and UDF filesystem readers) |
 | ELF programs, started without a disc | done |
 | Each region (NTSC-J, NTSC-U/C, PAL), and 50 Hz and 60 Hz output | done |
 | The Emotion Engine (R5900 with its FPU), VU0 and VU1, the VIFs, the GIF, the DMAC, the IPU, timers and interrupts | done (including IPU MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding) |
 | The Graphics Synthesizer and its CRT controller (interlaced and progressive output) | done (exact 1x software renderer with CSM1 CLUT swizzle and Vulkan 1.1 hardware renderer up to `8x` with direct upscaled RT sampling and monotonic upscaled deinterlacing; intra-page VRAM swizzle planned) |
-| The I/O processor, its DMA, timers and interrupts, and the SIF between the two processors | done (including `CHCR.30` `SIF1` chain mode and 4-word quadword `SIF0`/`SIF1` alignment) |
-| The SPU2 (two sound cores) | done except reverb (48-voice BRR ADPCM, ADSR, 4.12 fixed-point pitch interpolation, hardware mixing/sweeps, register map, 2 MB RAM, normal DMA, and AutoDMA done; reverb planned) |
+| The I/O processor, its DMA, timers and interrupts, and the SIF between the two processors | done (including 1 KB IOP fast scratchpad, `CHCR.30` `SIF1` chain mode, and 4-word quadword `SIF0`/`SIF1` alignment) |
+| The SPU2 (two sound cores) | done except reverb (48-voice BRR ADPCM, ADSR, 4.12 fixed-point pitch interpolation, hardware mixing/sweeps, register map with effect/SPDIF readback storage, `ATTR` bit 6 gated voice/DMA/ADMA `IRQA`, 2 MB RAM, normal DMA, and AutoDMA done; reverb DSP planned) |
 | The CDVD drive: CD and DVD, single and dual layer | done (including `ForbidDVD` scoped to `DVDV` and `fast_disc` override) |
 | DualShock 2, with its analog sticks, pressure-sensitive buttons and two motors, on both ports | done (including mode/pressure reporting and bit-0 small-motor rumble) |
 | Memory cards (8 MB, the console's own size), one in each slot | done (8 KB SIO2 FIFOs, strided multi-descriptor DMA, multi-page `42h`/`43h` transfers, standard `0x150`/`0x151` superblock with Hamming ECC and automatic legacy card migration, and PS1 memory card probe no-ack `0xFF`) |
@@ -50,7 +50,7 @@ are not in its base, and it exports `forge-c` from `apps/ps2emu-core`.
 | GunCon 2 light gun, best effort | to be decided |
 | USB devices (wheels, keyboard, and others that games use) | to be decided |
 | The network adapter and hard disk (DEV9) | to be decided |
-| Our own BIOS, `ps2-bios`: the EE kernel, the I/O processor's kernel and the `rom0:` modules | done (Stage 3 complete: EE syscalls including `LoadExecPS2`/`ExecPS2`, `SetupThread` stack reservation, `ReferThreadStatus`/`ReferSemaStatus`, and standalone `rom0:OSDSYS`; hardware-preemptive IOP R3000A IRQs with `TIMEMANI` overflow and `STATE_INTR_DEPTH`/`IEc` nesting guards; full 6-table `THREADMAN` with Timer-5 36.864 MHz `GetSystemTime`; `SYSCLIB`, streaming `STDIO`, `VBLANK`, `UDNL`/`IOPRP` reboot, ISO 9660 + UDF `CDVDMAN`, `CDVDFSV` including `sceCdReadIOPm`, threaded `LOADFILE`/`SIFCMD` including IOP-to-EE SIF RPC, multi-port `PADMAN` VBlank DMA, `SDRDRV` 18-command forwarding to `LIBSD`, and on-demand `rom0:` modules including `MCMAN` with Hamming ECC; remaining commercial-disc RPC subfunctions grown from boundary runs) |
+| Our own BIOS, `ps2-bios`: the EE kernel, the I/O processor's kernel and the `rom0:` modules | done (Stage 3 complete: EE syscalls including `SetGsCrt`, `LoadExecPS2`/`ExecPS2`, `0Dh..0Fh` exception vectors, EE alarms, `Deci2Call`, `SetupThread` stack reservation, 0-based `CreateSema`, `ReferThreadStatus`/`ReferSemaStatus`, `BOOT2` argv, and standalone `rom0:OSDSYS`; hardware-preemptive IOP R3000A IRQs with `TIMEMANI` overflow/rearm and `STATE_INTR_DEPTH`/`IEc` nesting guards; full 6-table `THREADMAN` with Timer-5 36.864 MHz `GetSystemTime`; `SYSCLIB`, `HEAPLIB v0101`, `IOMAN v0104`, streaming `STDIO`, `VBLANK`, `UDNL`/`IOPRP` reboot/reclaim, ISO 9660 + UDF `CDVDMAN`, early-SDK & retail `CDVDFSV` (`ReadChain`, `SearchFile`, `sceCdStream`, `sceCdReadIOPm`), `MODLOAD 12h..17h`, threaded `LOADFILE 00h..0Ah`/`SIFCMD` including blocking IOP-to-EE SIF RPC, `IOPHEAP`, SDK 1.5/2.x multi-port `PADMAN` VBlank DMA, `SIO2MAN 19h`/`33h`, `SDRDRV` 18-command forwarding to `LIBSD`, and on-demand `rom0:` modules including `MCMAN`/`MCSERV` with Hamming ECC and `McGetDir`/`McGetEntSpace`; remaining commercial-disc RPC subfunctions grown from boundary runs) |
 
 ## Extras
 

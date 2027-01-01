@@ -119,8 +119,10 @@ A test program with recorded console output, which writes in one format and read
 (registers, vertex queue, transfers, CLUT cache), so a fault there is in both.
 
 With Vulkan, color and Z that were drawn are on the GPU until something needs them in memory. A savestate, a texture
-in the same place and a transfer to the EE write them back. A savestate reads a complete copy, and nothing that is
-drawn later depends on it.
+in the same place (including dirty depth targets and format reinterpretations), a non-whole-page local transfer, and a
+transfer to the EE write them back. Whole-page non-overlapping local-to-local VRAM copies (`TRXDIR = 2`) execute
+directly on GPU VRAM, and render targets grow dynamically past 512 lines when draws extend further (resetting on full
+reload). A savestate reads a complete copy, and nothing that is drawn later depends on it.
 
 Vertices go to the GPU as the vertex queue has them, 32 bytes each: X and Y in 12.4, Z, 8-bit colors and fog, and
 S, T and Q or U and V. `raster.vert` turns them into floats. Triangles name their vertices by index, so a strip adds one
@@ -160,8 +162,7 @@ Known differences of the Vulkan renderer at 1x:
 | 16-bit targets | keep 8 bits per channel until they are written to memory |
 | 32-bit Z | keeps the upper 24 significant bits |
 | bilinear filtering | uses the whole fraction, and software 4 bits of it; which the GS does is not known |
-| Z read as a texture, and one place used in two formats | written back only when the texture starts inside a color target |
-| a transfer inside local memory | copies what the CPU's memory has, without what only the GPU drew |
+| sub-page Z or format-aliased textures | dirty depth targets (`zb_meta`) and format reinterpretations sync back to VRAM, while exotic partial-page aliasing outside tracked targets can still differ |
 
 ## Not known yet
 

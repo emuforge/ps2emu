@@ -47,11 +47,10 @@ The sound processor: two cores of 24 voices each, Core 1 `400h` after Core 0 fro
 
 ## Not known yet
 
-- **Voice synthesis (ADPCM, ADSR, pitch, interpolation, noise, pitch modulation, reverb) and register bitfields:**
-  ps2tek does not document the bitfields inside each voice's 16-byte register block, the order of start/loop/next
-  inside the 12-byte address block, `ATTR`/`STATX` bits, ADPCM filter coefficients, ADSR rate formulas, or reverb.
-  Needs either an approved public SPU/SPU2 specification, ps2autotests SPU2 tests, or an owner decision before
-  adding those tables/formulas.
+- **Reverb DSP, noise, pitch modulation, and exact voice hardware edge cases:** while 48-voice BRR ADPCM, ADSR,
+  4.12 fixed-point pitch interpolation, volume sweeps, and dry/AutoDMA mixing are implemented, ps2tek does not
+  document the reverb DSP, noise generator, pitch modulation, or every voice register/ADSR edge case. Those
+  details remain pending an approved public specification or hardware tests.
 - **Effect/reverb DSP and SPDIF bitfields:** `+0x2E4..=0x33C`, `0x774..=0x786`, `0x79C..=0x7AE`, and
   `0x7C0..=0x7CE` are stored for register readback based on retail software accesses, but their exact hardware bitfield
   definitions and reverb processing pipeline are not known.

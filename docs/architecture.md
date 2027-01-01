@@ -26,9 +26,9 @@ the standalone app and headless tools.
 | `crates/ps2-vif` | VIF0 and VIF1 |
 | `crates/ps2-gif` | The GIF: PATH1, PATH2 and PATH3, and which runs |
 | `crates/ps2-gs` | The Graphics Synthesizer 1x software renderer, VRAM, and display controller |
-| `crates/ps2-gs-vk` | Vulkan 1.1 hardware GS renderer (`1x` to `8x`, dedicated MTGS worker thread, 3-tier dynamic state with 9 specialized shader variants, pooled `VkImage` texture cache with streaming-page filter, persistent `VkPipelineCache`, MoltenVK portability on macOS/iOS, zero-copy Unix `Screen::share`, and 5-slot adaptive Linux DMA-BUF streaming ring) |
+| `crates/ps2-gs-vk` | Vulkan 1.1 hardware GS renderer (`1x` to `8x`, dedicated MTGS worker thread, 3-tier dynamic state with 9 specialized shader variants, pooled 512-entry `VkImage` texture cache with streaming-page filter, whole-page GPU `TRXDIR=2` local copies, persistent `VkPipelineCache`, MoltenVK portability on macOS/iOS, zero-copy Unix `Screen::share`, `forge-gpu-picture` shared picture ring on Android `AHardwareBuffer` and macOS, and 5-slot adaptive Linux DMA-BUF streaming ring) |
 | `crates/ps2-ipu` | The image processing unit (including MPEG-1/2 `IDEC`/`BDEC`/`VDEC` decoding) |
-| `crates/ps2-iop` | The I/O processor's `forge-r3000` MIPS I core, 2 MB RAM, 13-channel DMA, 26-line interrupt controller and six timers |
+| `crates/ps2-iop` | The I/O processor's `forge-r3000` MIPS I core, 2 MB RAM, 1 KB fast scratchpad, 13-channel DMA, 26-line interrupt controller and six timers |
 | `crates/ps2-iop-jit` | Native `x86_64` and `AArch64` dynamic recompiler for the R3000A I/O processor on `forge-jit-memory` (Linux, macOS, Windows, Android, iOS), with interpreter fallback on other targets |
 | `crates/ps2-sif` | The SIF between the EE and the I/O processor |
 | `crates/ps2-spu2` | SPU2, the sound processor |
@@ -37,9 +37,9 @@ the standalone app and headless tools.
 | `crates/ps2-bios` | Our own BIOS: the EE kernel, the I/O processor's kernel and the `rom0:` modules |
 | `crates/ps2-core` | The pure-Rust core library: owns every part in `Machine`, drives the one `Deadline` and video `FrameClock`, catches parts up at the deadline and on access, enforces the processor slice rule, sideloads ELF32 MIPS executables (`elf`), computes canonical title identity (`identify`), and saves or restores all 13 savestate sections in order |
 | `apps/ps2emu` | Standalone app and `forge-app::standalone` live-core (`Pace::Own`) adapter: worker thread, DualShock 2 controls, flat settings, 8 MB memory card persistence, Linux desktop integration, and Android `android_main` ([Using ps2emu](using.md)) |
-| `apps/ps2emu-core` | Thin `cdylib` crate exporting the `forge-c` v0.2 C ABI (`forge_c::export!(ps2emu::CORE, ps2emu::ASSETS)`) with embedded DualShock 2 controller SVG, normalized layout TOML, icon PNG, and canonical `identify` |
+| `apps/ps2emu-core` | Thin `cdylib` crate exporting the `forge-c` C ABI (`forge_c::export!(ps2emu::CORE, ps2emu::ASSETS)`) with embedded DualShock 2 controller SVG, normalized layout TOML, icon PNG, and canonical `identify` |
 | `apps/ps2emu-lab` | Unattended batch runner and interactive Unix-socket session tool on `forge-lab` (`identify`, `sweep`, `summary`, `pack`, `serve`, `ask`, `reload`; [Development](development.md)) |
-| `apps/ps2emu-dev` | Headless developer CLI for sideloading ELFs and running `run`, `verify`, `core`, `reload`, `info`, and opt-in `--features firmware` `compare` ([Development](development.md)) |
+| `apps/ps2emu-dev` | Headless developer CLI for sideloading ELFs, IOP `.irx` modules, and discs and running `run`, `verify`, `core`, `reload`, `info`, and opt-in `--features firmware` `compare` and `boundary-diff` ([Development](development.md)) |
 
 ## Time
 
@@ -114,7 +114,8 @@ stays with the EE. The two sides share no memory.
 
 - **What goes over.** The DMAC's bursts for VIF1 and PATH3 are copied out of memory when they are read, and
   each burst and register write carries its simulated time. A batch ends every 8,192 cycles while there is work.
-  It goes over at once while the worker is awake. While it sleeps, up to 3 go over together, for one wake-up.
+  It goes over at once while the worker is awake. While it sleeps, up to 1 batch is held back (`HOLD = 1`) so
+  that up to 2 go over together for one wake-up.
 - **What comes back.** The answer to a batch is taken 4 batches later (`LAG = 4`) when VIF1 or SIGNAL can
   interrupt the EE (`WatchMode::Tight`), 32 batches later (`FINISH_LAG = 32`) when only FINISH is watched
   (`WatchMode::FinishOnly`, letting the EE pipeline across multi-pass scenes without stalling on every batch),
@@ -143,10 +144,9 @@ stays with the EE. The two sides share no memory.
   other data arrives, PATH3 can go on, VU1's slice is due, or the command does something else. `UNPACK` has one loop for
   each format, sign and way of writing. `MODE` 1 to 3, filling writes and masks that differ between cycles take
   `Vif::catch_up_direct_streaming`, which steps through the FIFO.
-- **VU1 runs behind VIF1,** by up to 256 cycles while VIF1 has something to do. It is brought up to VIF1's time before
-  PATH3 gets data and before a `DIRECT`, so that an earlier `XGKICK` goes first. What VIF1 writes to VU1's memory
-  can reach a running program up to 256 cycles early. In the four scenes compared, VU1 sent the GIF the same data
-  with 4 cycles as with 256.
+- **VU1 runs behind VIF1,** by up to 2,048 cycles (`VU_SLICE = 2048`) while VIF1 has something to do. It is
+  brought up to VIF1's time before PATH3 gets data and before a `DIRECT`, so that an earlier `XGKICK` goes first.
+  What VIF1 writes to VU1's memory can reach a running program up to 2,048 cycles early.
 - **Known gap:** a `DIRECT` within the same 32 cycles after an `MSCAL` or `MPG` can still go before an earlier `XGKICK`.
 - **Checks.** `GfxMode::Inline` does the same on one thread and has to give the same state. `GfxMode::Lockstep`
   runs these parts with the DMAC, as the interpreter always does.
@@ -175,7 +175,7 @@ The delays and the queue lengths are ours, not the console's.
 (`Machine::readout_picture`) and 48 kHz interleaved stereo sample draining from SPU2 (`Machine::drain_sound`).
 `apps/ps2emu` drives `Machine::run_frame` on its live-core (`Pace::Own`) worker thread, pushing audio into
 `SoundFeed`, signaling the host `Waker` when each frame is ready, and sharing the same core adapter with
-`apps/ps2emu-core` (`forge-c` v0.2). `apps/ps2emu-lab` and `apps/ps2emu-dev` consume `ps2-core` directly
+`apps/ps2emu-core` (`forge-c`). `apps/ps2emu-lab` and `apps/ps2emu-dev` consume `ps2-core` directly
 for unattended sweeps and headless verification.
 
 **Savestates** use forge's `forge-state`. Each crate with state has **one section with a version**, saved in
@@ -187,14 +187,14 @@ each crate pins the section's layout (`the_saved_layout_of_..._is_pinned`).
 | 1 | `PS2 ` | 2 | `ps2-core` | the time, slice length, which sliced processors (IOP, VU0/VU1 micro) are active, and the DMA streams and GS events that wait between the EE and the graphics thread (version 1 states remain readable) |
 | 2 | `EE  ` | 1 | `ps2-ee` | its time, PC, delay-slot state, 32 128-bit GPRs, `HI`/`LO`/`HI1`/`LO1`/`SA`, COP0 registers, 48-entry TLB and timer, COP1 registers and FPU state, and visible I-Cache and D-Cache state |
 | 3 | `EBUS` | 4 | `ps2-bus` | its time, main RAM, the scratchpad, `INTC_STAT`, `INTC_MASK`, `int0_assert_at`, raised lines, the DMAC and its ten channels (including in-flight chain/MFIFO/interleave state), the four timers, the PAL/NTSC timing flag, and the `MCH_RICM`/`MCH_DRD` Direct RDRAM chip state, and the cycle that each timer has counted to (version 1 to 3 states remain readable with defaults) |
-| 4 | `VU  ` | 1 | `ps2-vu` | VU0 and VU1 memories, `vf`/`vi`/`ACC`/`Q`/`P`/`I`/`R`/`TPC`/`CMSAR0`, flags, FMAC/FDIV/EFU/XGKICK pipelines, signals, IRQs and slice length |
+| 4 | `VU  ` | 3 | `ps2-vu` | VU0 and VU1 memories, `vf`/`vi`/`ACC`/`Q`/`P`/`I`/`R`/`TPC`/`CMSAR0`/`CMSAR1`, flags, FMAC/FDIV/EFU/XGKICK pipelines, signals, IRQs, slice length, 1-cycle integer branch delay state (`v2`), and FMAC `FSSET` sticky-Status pipeline flags (`v3`; version 1 and 2 states remain readable with defaults) |
 | 5 | `VIF ` | 1 | `ps2-vif` | VIF0 and VIF1 registers, FIFOs, command/UNPACK state, PATH3 mask, signals, IRQs and action queues |
 | 6 | `GIF ` | 1 | `ps2-gif` | its time, registers, arbiter, PATH3 mask/DMA flags, GIFtag parser state, internal `Q` and 16-quadword PATH3 FIFO |
 | 7 | `GS  ` | 2 | `ps2-gs` | its time, 4 MB VRAM, 19 privileged registers, video timing, IRQs, general/context/transfer registers, dual-bank CLUT cache and vertex queue (version 1 states remain readable with defaults) |
 | 8 | `IPU ` | 2 | `ps2-ipu` | its time, control/BP registers, internal and input/output FIFOs, active command state, `IQ`/`VQ` tables, thresholds, macroblock buffers, and MPEG DC predictors / streaming `BDEC`/`IDEC` state (version 1 states remain readable with default MPEG state) |
 | 9 | `SIF ` | 1 | `ps2-sif` | its time, six mailbox/control registers and three fixed-capacity word FIFOs (`sif0`, `sif1`, `sif2`) |
-| 10 | `IOP ` | 1 | `ps2-iop` | its EE/IOP cycles, PS1/PAL flags, `forge-r3000` CPU core, 2 MB RAM, INTC, 13 DMA channels/control registers and six timers |
-| 11 | `SPU2` | 3 | `ps2-spu2` | its time, 2 MB sound memory, both cores' 24-voice BRR ADPCM/ADSR/pitch/sweep and AutoDMA state, global volumes, sample counter, IRQs and sample ring buffer (version 1 and 2 states remain readable with defaults) |
+| 10 | `IOP ` | 2 | `ps2-iop` | its EE/IOP cycles, PS1/PAL flags, `forge-r3000` CPU core, 2 MB RAM, 1 KB fast scratchpad (`v2`), INTC, 13 DMA channels/control registers and six timers (version 1 states remain readable with zeroed scratchpad) |
+| 11 | `SPU2` | 5 | `ps2-spu2` | its time, 2 MB sound memory, both cores' 24-voice BRR ADPCM/ADSR/pitch/sweep and AutoDMA state, `PMON`/`NON`/`ESA` (`v4`), effect/reverb and SPDIF register readback storage (`v5`), global volumes, sample counter, IRQs and sample ring buffer (version 1 to 4 states remain readable with defaults) |
 | 12 | `CDVD` | 1 | `ps2-cdvd` | its time, N/S command registers and FIFOs, drive status, disc metadata, NVRAM config, RTC state, sector/TOC buffers and IRQs |
 | 13 | `SIO2` | 2 | `ps2-sio2` | its time, `SEND3`/`SEND1..2`/`CTRL`/`RECV1..3`/`ISTAT`, 8,192-byte FIFOs, transfer timing and pad/memory-card/multitap protocol state (8 MB card flash excluded; version 1 states remain readable) |
 

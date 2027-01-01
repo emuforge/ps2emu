@@ -103,7 +103,7 @@ with a finding: the game or test that needs it, and what differed.
 
 | What | From | License | Used for |
 |---|---|---|---|
-| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-c`, `forge-lab`, `forge-disc`, `forge-r3000`, `forge-state`, `forge-firmware`, and `forge-jit-memory`) | emuforge | MPL-2.0 | the standalone app (`forge-app`), the `forge-c` v0.2 C core API, the unattended lab (`forge-lab`), CD/DVD discs and UDF (`forge-disc`), the IOP MIPS I core (`forge-r3000`, generalized from `ps1emu`'s MPL-2.0 `ps1-r3000`), versioned savestates (`forge-state`), the opt-in firmware boundary watch (`forge-firmware`), and executable JIT memory (`forge-jit-memory` for `ps2-ee-jit`, `ps2-vu-jit`, and `ps2-iop-jit`) |
+| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-c`, `forge-lab`, `forge-disc`, `forge-gpu-picture`, `forge-r3000`, `forge-state`, `forge-firmware`, and `forge-jit-memory`) | emuforge | MPL-2.0 | the standalone app (`forge-app`), the `forge-c` C core API, the unattended lab (`forge-lab`), CD/DVD discs, v5 DVD CHD, and UDF (`forge-disc`), zero-copy GPU shared picture rings on Android and macOS (`forge-gpu-picture`), the IOP MIPS I core (`forge-r3000`, generalized from `ps1emu`'s MPL-2.0 `ps1-r3000`), versioned savestates (`forge-state`), the opt-in firmware boundary watch (`forge-firmware`), and executable JIT memory (`forge-jit-memory` for `ps2-ee-jit`, `ps2-vu-jit`, and `ps2-iop-jit`) |
 
 ## Crates that it is built with
 
