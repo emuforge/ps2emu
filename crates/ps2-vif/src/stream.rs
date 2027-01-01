@@ -227,11 +227,12 @@ struct Merge {
 #[inline(always)]
 fn write_vec<const MASKED: bool>(to: &mut [u8; 16], v: [u32; 4], m: Merge) {
     let out = if MASKED {
+        let ws = to.as_chunks::<4>().0;
         let cur = [
-            u32::from_le_bytes([to[0], to[1], to[2], to[3]]),
-            u32::from_le_bytes([to[4], to[5], to[6], to[7]]),
-            u32::from_le_bytes([to[8], to[9], to[10], to[11]]),
-            u32::from_le_bytes([to[12], to[13], to[14], to[15]]),
+            u32::from_le_bytes(ws[0]),
+            u32::from_le_bytes(ws[1]),
+            u32::from_le_bytes(ws[2]),
+            u32::from_le_bytes(ws[3]),
         ];
         [
             (cur[0] & m.keep[0]) | (v[0] & m.data[0]) | m.fixed[0],
@@ -242,10 +243,11 @@ fn write_vec<const MASKED: bool>(to: &mut [u8; 16], v: [u32; 4], m: Merge) {
     } else {
         v
     };
-    to[0..4].copy_from_slice(&out[0].to_le_bytes());
-    to[4..8].copy_from_slice(&out[1].to_le_bytes());
-    to[8..12].copy_from_slice(&out[2].to_le_bytes());
-    to[12..16].copy_from_slice(&out[3].to_le_bytes());
+    let dst = to.as_chunks_mut::<4>().0;
+    dst[0] = out[0].to_le_bytes();
+    dst[1] = out[1].to_le_bytes();
+    dst[2] = out[2].to_le_bytes();
+    dst[3] = out[3].to_le_bytes();
 }
 
 /// Where the vectors go.
@@ -342,12 +344,36 @@ impl Target<'_> {
             let chunks = src.more[at - src.len..end - src.len].as_chunks::<WORDS>().0;
             if self.stride == 1 {
                 self.write_chunks_stride1::<MASKED, WORDS, VECTORS>(chunks, &vectors);
-            } else {
+            } else if self.stride > 1 {
+                let stride = self.stride;
+                let merge = self.merge;
+                let mut addr = self.addr;
                 for words in chunks {
                     for v in vectors(words.map(u32::from_le_bytes)) {
-                        self.put::<MASKED>(v);
+                        write_vec::<MASKED>(&mut self.memory[addr & (VU1_QWORDS - 1)], v, merge);
+                        addr += stride;
                     }
                 }
+                self.addr = addr;
+            } else {
+                let wl = self.wl;
+                let skip = self.skip;
+                let merge = self.merge;
+                let mut addr = self.addr;
+                let mut cycle = self.cycle;
+                for words in chunks {
+                    for v in vectors(words.map(u32::from_le_bytes)) {
+                        write_vec::<MASKED>(&mut self.memory[addr & (VU1_QWORDS - 1)], v, merge);
+                        addr += 1;
+                        cycle += 1;
+                        if cycle >= wl {
+                            cycle = 0;
+                            addr += skip;
+                        }
+                    }
+                }
+                self.addr = addr;
+                self.cycle = cycle;
             }
         }
         if tail > 0 {

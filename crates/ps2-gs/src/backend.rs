@@ -264,7 +264,8 @@ pub trait GsBackend: Send + Any {
     }
 
     /// Takes back what [`Self::open_triangles`] lent.
-    fn close_triangles(&mut self, _lane: &mut TriangleLane) {}
+    #[allow(clippy::boxed_local)]
+    fn close_triangles(&mut self, _lane: Box<TriangleLane>) {}
 
     /// Synchronizes a rendered VRAM region back into 1x CPU `vram` before a
     /// `TRXDIR = 1` (Local->Host) VRAM readback completes.
@@ -357,8 +358,8 @@ impl BackendSlot {
     /// The renderer, with every triangle so far.
     pub(crate) fn get(&mut self) -> Option<&mut dyn GsBackend> {
         let backend = self.backend.as_deref_mut()?;
-        if let Some(mut lane) = self.lane.take() {
-            backend.close_triangles(&mut lane);
+        if let Some(lane) = self.lane.take() {
+            backend.close_triangles(lane);
         }
         Some(backend)
     }
@@ -375,8 +376,8 @@ impl BackendSlot {
     pub(crate) fn flush_vram(&mut self, vram: &[u8]) {
         let dirty_pages = self.dirty_pages;
         if let Some(backend) = self.backend.as_deref_mut() {
-            if let Some(mut lane) = self.lane.take() {
-                backend.close_triangles(&mut lane);
+            if let Some(lane) = self.lane.take() {
+                backend.close_triangles(lane);
             }
             backend.on_vram_write(vram, dirty_pages, &self.dirty_blocks);
             for (word_idx, &word) in dirty_pages.iter().enumerate() {

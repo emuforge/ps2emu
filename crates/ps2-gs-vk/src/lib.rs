@@ -245,6 +245,8 @@ pub(crate) struct TexCacheRef {
 
 /// Cached result of the most recent textured draw's RT-alias and hot-VRAM lookup.
 type LastTex0State = (u64, RtKey, [u32; 4], Option<RtKey>, bool);
+/// Cached RT metadata snapshot for O(1) `on_draw` hits without `rt_meta` map lookups.
+type LastRtMark = (RtKey, Psm, i32, u32, Option<[i32; 4]>);
 
 #[derive(Clone, Copy)]
 pub(crate) struct DrawRun {
@@ -334,11 +336,13 @@ pub struct VulkanGsBackend {
     last_clut_slot: u32,
     last_clut_slice_hash: Option<(u32, u16, bool, bool, u64)>,
     last_tex0_state: Option<LastTex0State>,
-    last_rt_mark: Option<(RtKey, Psm, i32)>,
-    last_zb_mark: Option<(ZbKey, Psm, bool, u32)>,
+    last_rt_mark: Option<LastRtMark>,
+    last_zb_mark: Option<(ZbKey, Psm, bool, u32, u32)>,
     last_meta: Option<([u32; 8], u32)>,
     /// For more triangles like the last one, without its lists ([`GsBackend::open_triangles`]).
     next_lane: Option<Box<TriangleLane>>,
+    /// Recycled `Box<TriangleLane>` returned by `close_triangles` to avoid heap allocs per draw.
+    spare_lane: Option<Box<TriangleLane>>,
     /// Render targets with queued draws not yet synced back to `vram_buf`: `(psm, max_height_1x)`.
     pending_dirty_rts: FastMap<RtKey, (Psm, u32)>,
     /// 512-bit summary mask of VRAM pages covered by any dirty RT in
@@ -457,6 +461,7 @@ impl VulkanGsBackend {
             last_zb_mark: None,
             last_meta: None,
             next_lane: None,
+            spare_lane: None,
             pending_dirty_rts: FastMap::default(),
             dirty_rt_pages: [0; 8],
             cmd_run_cursor: 0,
@@ -1790,7 +1795,7 @@ impl GsBackend for VulkanGsBackend {
         Some(lane)
     }
 
-    fn close_triangles(&mut self, lane: &mut TriangleLane) {
+    fn close_triangles(&mut self, mut lane: Box<TriangleLane>) {
         // The run of the triangle that opened the lane is still the last one.
         if let Some(run) = self.batch.runs.last_mut() {
             let added = lane.indices.len() as u32 - (run.first_index + run.index_count);
@@ -1800,6 +1805,7 @@ impl GsBackend for VulkanGsBackend {
         self.open_max_sy = self.open_max_sy.max(lane.max_sy);
         self.batch.vtx_staging = std::mem::take(&mut lane.vertices);
         self.batch.idx_staging = std::mem::take(&mut lane.indices);
+        self.spare_lane = Some(lane);
     }
 
     fn on_draw(&mut self, prim: &GsDrawPrim, vram: &[u8], clut: &ClutCache) -> bool {
@@ -1816,7 +1822,7 @@ impl GsBackend for VulkanGsBackend {
         // an inline VRAM -> RT blit inside the same command buffer before drawing.
         // Skip the hash lookup on the common case where `rt_key` matches `last_rt_mark`
         // (every CPU write invalidates `last_rt_mark`).
-        let rt_already_marked = self.last_rt_mark.is_some_and(|(k, _, _)| k == rt_key);
+        let rt_already_marked = self.last_rt_mark.is_some_and(|(k, _, _, _, _)| k == rt_key);
         if !rt_already_marked && self.rt_meta.get(&rt_key).is_some_and(|rt| rt.needs_vram_upload) {
             self.note_drawn_lines();
             if let Some(rt) = self.rt_meta.get_mut(&rt_key) {
@@ -2006,12 +2012,31 @@ impl GsBackend for VulkanGsBackend {
         // base page) and dynamic RT/depth height growth past 512 lines (e.g. `512x896`
         // `PSMCT16` depth-fog passes). Height growth submits the prior batch first so
         // the worker resizes Vulkan images cleanly between batches without hazards.
-        let rt_existing = self.rt_meta.get(&rt_key).copied();
-        let zb_existing = self.zb_meta.get(&zb_key).copied();
-        let rt_psm_changed = rt_existing.is_some_and(|rt| rt.psm != fb_psm);
-        let rt_height_grew = rt_existing.is_some_and(|rt| req_h > rt.height_1x);
-        let target_rt_h = rt_existing.map_or(req_h, |rt| rt.height_1x.max(req_h));
-        let zb_height_grew = zb_existing.is_some_and(|zb| target_rt_h > zb.height_1x);
+        let (rt_psm_changed, rt_height_grew, target_rt_h) =
+            if let Some((rk, rpsm, _, rh, _)) = self.last_rt_mark
+                && rk == rt_key
+            {
+                (rpsm != fb_psm, req_h > rh, rh.max(req_h))
+            } else {
+                let rt_existing = self.rt_meta.get(&rt_key).copied();
+                (
+                    rt_existing.is_some_and(|rt| rt.psm != fb_psm),
+                    rt_existing.is_some_and(|rt| req_h > rt.height_1x),
+                    rt_existing.map_or(req_h, |rt| rt.height_1x.max(req_h)),
+                )
+            };
+        let (zb_height_grew, mut cached_zb_alloc_h) =
+            if let Some((zk, _, _, _, zh)) = self.last_zb_mark
+                && zk == zb_key
+            {
+                (target_rt_h > zh, Some(zh))
+            } else {
+                let zb_existing = self.zb_meta.get(&zb_key).copied();
+                (
+                    zb_existing.is_some_and(|zb| target_rt_h > zb.height_1x),
+                    zb_existing.map(|z| z.height_1x),
+                )
+            };
 
         if rt_psm_changed || rt_height_grew || zb_height_grew {
             self.note_drawn_lines();
@@ -2096,15 +2121,22 @@ impl GsBackend for VulkanGsBackend {
             }
             self.last_rt_mark = None;
             self.last_zb_mark = None;
+            cached_zb_alloc_h = None;
             self.rebuild_dirty_rt_pages();
         }
 
         // A target that the GPU does not hold yet starts with what is in VRAM.
-        let zb_mark = (zb_key, zpsm, base_depth_write, target_rt_h);
-        if self.last_zb_mark != Some(zb_mark) {
+        let zb_hit = self.last_zb_mark.is_some_and(|(zk, zp, dw, req, _)| {
+            zk == zb_key && zp == zpsm && dw == base_depth_write && req == target_rt_h
+        });
+        let zb_alloc_h = if zb_hit {
+            cached_zb_alloc_h.unwrap_or(target_rt_h)
+        } else {
             self.mark_depth_target(zb_key, zpsm, base_depth_write, target_rt_h);
-            self.last_zb_mark = Some(zb_mark);
-        }
+            let h = self.zb_meta.get(&zb_key).map_or(target_rt_h, |zb| zb.height_1x);
+            self.last_zb_mark = Some((zb_key, zpsm, base_depth_write, target_rt_h, h));
+            h
+        };
         if !rt_already_marked && !self.rt_meta.contains_key(&rt_key) {
             self.start_color_target(rt_key, fb_psm, target_rt_h);
         }
@@ -2130,8 +2162,18 @@ impl GsBackend for VulkanGsBackend {
         };
 
         // Record queued RT pages and pending dirty RT state for O(1) RTT/depth sync.
-        let rt_mark = (rt_key, fb_psm, sy1);
-        if self.last_rt_mark != Some(rt_mark) {
+        let rt_same = self.last_rt_mark.and_then(|(k, p, s, h, dr)| {
+            (k == rt_key && p == fb_psm && s == sy1 && h >= target_rt_h).then_some((h, dr))
+        });
+        if let Some((cached_h, cached_dr)) = rt_same {
+            let merged = union_rect(cached_dr, draw_rect);
+            if merged != cached_dr {
+                if let Some(rt) = self.rt_meta.get_mut(&rt_key) {
+                    rt.dirty_rect_1x = merged;
+                }
+                self.last_rt_mark = Some((rt_key, fb_psm, sy1, cached_h, merged));
+            }
+        } else {
             self.target_seq += 1;
             let seq = self.target_seq;
             let rt_h = (sy1 + 1).clamp(32, target_rt_h as i32) as u32;
@@ -2150,7 +2192,8 @@ impl GsBackend for VulkanGsBackend {
                     *h = (*h).max(rt_h);
                 })
                 .or_insert((fb_psm, rt_h));
-            self.rt_meta
+            let rt_entry = self
+                .rt_meta
                 .entry(rt_key)
                 .and_modify(|rt| {
                     rt.height_1x = rt.height_1x.max(target_rt_h);
@@ -2173,9 +2216,8 @@ impl GsBackend for VulkanGsBackend {
                     drawn_height_1x: 0,
                     seq,
                 });
-            self.last_rt_mark = Some(rt_mark);
-        } else if let Some(rt) = self.rt_meta.get_mut(&rt_key) {
-            rt.dirty_rect_1x = union_rect(rt.dirty_rect_1x, draw_rect);
+            self.last_rt_mark =
+                Some((rt_key, fb_psm, sy1, rt_entry.height_1x, rt_entry.dirty_rect_1x));
         }
 
         let open =
@@ -2425,17 +2467,16 @@ impl GsBackend for VulkanGsBackend {
             PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
                 if prim.vertex_count >= 3 =>
             {
-                let mut lane = Box::new(TriangleLane {
-                    vertices: std::mem::take(&mut self.batch.vtx_staging),
-                    indices: std::mem::take(&mut self.batch.idx_staging),
-                    max_sy: i32::MIN,
-                    state_gen: prim.state_gen,
-                    clut_gen: clut.generation.0,
-                    format,
-                    gouraud,
-                    alphas: alpha_rule.range(),
-                    last: ([u64::MAX; 3], [0; 3]),
-                });
+                let mut lane = self.spare_lane.take().unwrap_or_default();
+                lane.vertices = std::mem::take(&mut self.batch.vtx_staging);
+                lane.indices = std::mem::take(&mut self.batch.idx_staging);
+                lane.max_sy = i32::MIN;
+                lane.state_gen = prim.state_gen;
+                lane.clut_gen = clut.generation.0;
+                lane.format = format;
+                lane.gouraud = gouraud;
+                lane.alphas = alpha_rule.range();
+                lane.last = ([u64::MAX; 3], [0; 3]);
                 lane.push(vs, &prim.vertex_ids);
                 self.batch.vtx_staging = std::mem::take(&mut lane.vertices);
                 self.batch.idx_staging = std::mem::take(&mut lane.indices);
@@ -2575,7 +2616,6 @@ impl GsBackend for VulkanGsBackend {
             shader_variant,
         });
         let pass2_key = if doubled { Some(whole_key) } else { pass2_key };
-        let zb_alloc_h = self.zb_meta.get(&zb_key).map_or(target_rt_h, |zb| zb.height_1x);
         self.push_draw_run(
             rt_key,
             zb_key,

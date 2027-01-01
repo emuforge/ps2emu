@@ -906,49 +906,49 @@ impl Gs {
         let first = (lane.vertices.len() / backend::HW_VERTEX_WORDS) as u32;
         let out = lane.vertices.grow(vertices.len() * backend::HW_VERTEX_WORDS);
         let out = out.as_chunks_mut::<{ backend::HW_VERTEX_WORDS }>().0;
+        let use_uv = format.use_uv;
         let mut skipped = 0usize;
-        for (vertex, out) in vertices.iter().zip(out) {
+        let mut adc_bits = [0u64; 8];
+        for (vi, (vertex, out)) in vertices.iter().zip(out).enumerate() {
             let qwords = vertex.as_chunks::<16>().0;
-            let read_u32 = |qw: &[u8; 16], lane: usize| {
-                let b = lane * 4;
-                u32::from_le_bytes([qw[b], qw[b + 1], qw[b + 2], qw[b + 3]])
-            };
             let xyz_qw = &qwords[xyz_idx];
-            let x = read_u32(xyz_qw, 0);
-            let y = read_u32(xyz_qw, 1);
-            let z_raw = read_u32(xyz_qw, 2);
-            let w = read_u32(xyz_qw, 3);
-            let (z, fog) = if FOG {
-                ((z_raw >> 4) & 0xFF_FFFF, (w << 20) & 0xFF00_0000)
+            let x = i32::from(u16::from_le_bytes([xyz_qw[0], xyz_qw[1]]));
+            let y = i32::from(u16::from_le_bytes([xyz_qw[4], xyz_qw[5]]));
+            let z_raw = u32::from_le_bytes([xyz_qw[8], xyz_qw[9], xyz_qw[10], xyz_qw[11]]);
+            let (z, fog, skip) = if FOG {
+                let w = u32::from_le_bytes([xyz_qw[12], xyz_qw[13], xyz_qw[14], xyz_qw[15]]);
+                ((z_raw >> 4) & 0xFF_FFFF, (w << 20) & 0xFF00_0000, (w & 0x8000) != 0)
             } else {
-                (z_raw, reg_fog)
+                (z_raw, reg_fog, (xyz_qw[13] & 0x80) != 0)
             };
             let rgba_qw = &qwords[rgba_idx];
-            let r = read_u32(rgba_qw, 0);
-            let g = read_u32(rgba_qw, 1);
-            let b = read_u32(rgba_qw, 2);
-            let a = read_u32(rgba_qw, 3) & 0xFF;
-            let rgba = (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16) | (a << 24);
+            let a = u32::from(rgba_qw[12]);
+            let rgba = u32::from_le_bytes([rgba_qw[0], rgba_qw[4], rgba_qw[8], rgba_qw[12]]);
             let (tex0, t, vq) = match TEX {
                 1 => {
                     let tqw = &qwords[tex_idx];
-                    let s = read_u32(tqw, 0) & 0xFFFF_FF00;
-                    let t = read_u32(tqw, 1) & 0xFFFF_FF00;
-                    let vq = read_u32(tqw, 2);
-                    (if format.use_uv { reg_uv } else { s }, t, vq)
+                    let s = u32::from_le_bytes([0, tqw[1], tqw[2], tqw[3]]);
+                    let t = u32::from_le_bytes([0, tqw[5], tqw[6], tqw[7]]);
+                    let vq = u32::from_le_bytes([tqw[8], tqw[9], tqw[10], tqw[11]]);
+                    (if use_uv { reg_uv } else { s }, t, vq)
                 }
                 2 => {
                     let tqw = &qwords[tex_idx];
-                    let u = read_u32(tqw, 0);
-                    let v = read_u32(tqw, 1);
-                    let uv = (u & 0x3FFF) | ((v & 0x3FFF) << 16);
-                    (if format.use_uv { uv } else { reg_s }, reg_t, q)
+                    let u = u32::from(u16::from_le_bytes([tqw[0], tqw[1]])) & 0x3FFF;
+                    let v = u32::from(u16::from_le_bytes([tqw[4], tqw[5]])) & 0x3FFF;
+                    let uv = u | (v << 16);
+                    (if use_uv { uv } else { reg_s }, reg_t, q)
                 }
-                _ => (if format.use_uv { reg_uv } else { reg_s }, reg_t, q),
+                _ => (if use_uv { reg_uv } else { reg_s }, reg_t, q),
             };
-            let (sx, sy) = ((x & 0xFFFF) as i32 - offset_x, (y & 0xFFFF) as i32 - offset_y);
+            let (sx, sy) = (x - offset_x, y - offset_y);
             common.add(sx, sy, a);
-            skipped += usize::from(w & 0x8000 != 0);
+            if skip {
+                skipped += 1;
+                if vi < 512 {
+                    adc_bits[vi >> 6] |= 1u64 << (vi & 63);
+                }
+            }
             *out = [(sx as u32 & 0x00FF_FFFF) | fog, sy as u32, z, rgba, tex0, t, vq, format.word];
         }
         if common.alpha < 0 {
@@ -959,8 +959,12 @@ impl Gs {
         // The first vertices only draw with those in the queue.
         let count = vertices.len();
         let draws = |i: usize| {
-            let v = &vertices[i];
-            (u16::from_le_bytes([v[BYTES - 4], v[BYTES - 3]]) & 0x8000) == 0
+            if i < 512 {
+                (adc_bits[i >> 6] & (1u64 << (i & 63))) == 0
+            } else {
+                let v = &vertices[i];
+                (v[BYTES - 3] & 0x80) == 0
+            }
         };
         let new = |i: usize| first + i as u32;
         let ends = [
@@ -997,13 +1001,25 @@ impl Gs {
                         written += 3;
                     }
                 }
-                for (i, v) in vertices.iter().enumerate().skip(2) {
-                    if (u16::from_le_bytes([v[BYTES - 4], v[BYTES - 3]]) & 0x8000) == 0 {
-                        let at = first + (i as u32) - 2;
-                        out_buf[written] = at;
-                        out_buf[written + 1] = at + 1;
-                        out_buf[written + 2] = at + 2;
-                        written += 3;
+                if count <= 512 {
+                    for i in 2..count {
+                        if (adc_bits[i >> 6] & (1u64 << (i & 63))) == 0 {
+                            let at = first + (i as u32) - 2;
+                            out_buf[written] = at;
+                            out_buf[written + 1] = at + 1;
+                            out_buf[written + 2] = at + 2;
+                            written += 3;
+                        }
+                    }
+                } else {
+                    for (i, v) in vertices.iter().enumerate().skip(2) {
+                        if (v[BYTES - 3] & 0x80) == 0 {
+                            let at = first + (i as u32) - 2;
+                            out_buf[written] = at;
+                            out_buf[written + 1] = at + 1;
+                            out_buf[written + 2] = at + 2;
+                            written += 3;
+                        }
                     }
                 }
                 lane.indices.truncate(base_idx + written);
@@ -1945,7 +1961,7 @@ mod tests {
         fn open_triangles(&mut self) -> Option<Box<TriangleLane>> {
             Some(Box::new(std::mem::take(&mut self.lane)))
         }
-        fn close_triangles(&mut self, lane: &mut TriangleLane) {
+        fn close_triangles(&mut self, lane: Box<TriangleLane>) {
             let vertices = lane.vertices.as_chunks::<{ backend::HW_VERTEX_WORDS }>().0;
             for triangle in lane.indices.as_chunks::<3>().0 {
                 let triangle = triangle.map(|at| vertices[at as usize]);
