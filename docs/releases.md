@@ -5,6 +5,129 @@ Release notes for versioned releases of ps2emu, newest first. Update this page o
 Per-game test outcomes live in the
 [compatibility database](https://emuforge.org/emulators/ps2emu/compatibility/), never here.
 
+## 0.2.1 - Hardware accuracy, BIOS coverage, Vulkan GS, ARM64/x86_64 JIT, and platform stability
+
+Maintenance and milestone cut on the `0.2.x` alpha/work-in-progress line (keeping the in-development
+status notice in `README.md`) bringing 89 commits of built-in BIOS expansion, hardware accuracy
+fixes, Vulkan 1.1 GS correctness and throughput improvements, `x86_64` and `AArch64` JIT
+optimizations, v5 DVD CHD disc support, and zero-copy mobile/desktop presentation upgrades. No
+console BIOS dump is required: your own game disc (`.iso`, `.cue`, `.chd`) or `.elf` executable is
+the only file needed.
+
+### Highlights
+
+- **Built-in BIOS (`ps2-bios`) and disc/ELF loading (`ps2-core`, `forge-disc`):**
+  - Expanded EE kernel syscalls and boot handling: preserved `k1`/`gp` across syscall/exception
+    boundaries, added `0Dh..0Fh` exception vector support, EE alarms, `7Ch` `Deci2Call`, `SetGsCrt`
+    and `SetSyscall` patch dispatch alignment, 0-based `40h` `CreateSema`, `3Ch` `SetupThread`
+    argument alignment, uncached KSEG1 kernel tables, `LoadExecPS2` staging fixes, and `BOOT2`
+    `argv` passing.
+  - Expanded IOP kernel and `rom0:` service modules: added `HEAPLIB v0101`, `IOMAN v0104` (with
+    path/handle caching and `getstat`), `MODLOAD 12h..17h` (with multi-`HI16` ELF relocation and
+    guards), `LOADFILE 07h..0Ah` (with version wildcard handling), `IOPHEAP fno 3..4`, `UDNL`
+    version parsing and memory reclaim, `THREADMAN` `STATE_TH_MAX_TID` scheduler scan bound,
+    `TIMEMANI` rearm, `VBLANK` DMA polling stall fix, async `SIFMAN 07h`, and blocking `SIFCMD`
+    IOP-to-EE RPC yielding via `thsemap`.
+  - Broadened disc, controller, sound, and memory card module coverage: early-SDK and retail
+    `CDVDFSV` (`80000596h`, 292-byte and 300-byte `SearchFile`, `ReadChain`, `sceCdStream`, and
+    unaligned read staging), serialized `CDVDMAN` N-commands across `DelayThread` yields with
+    directory caching, legacy and retail `FILEIO` support, `SIO2MAN 19h`/`33h`, `PADMAN` SDK 1.5
+    and 2.x support, `LIBSD` IRQ/DMA sizing and switch ID fixes, `SDRDRV` exports, and
+    `MCMAN`/`MCSERV` `McGetEntSpace` path resolution, slot probe guards, and `McGetDir`
+    continuation.
+  - Added EE scratchpad `PT_LOAD` segment loading and two-pass overlapping ELF segment loading in
+    `ps2-core`, and updated the `emuforge/forge` pin to `33bd5a57` for v5 DVD CHD disc support and
+    the shared GPU picture ring.
+- **Hardware accuracy and versioned savestates (`ps2-vu`, `ps2-ee`, `ps2-iop`, `ps2-spu2`,
+  `ps2-vif`, `ps2-gif`, `ps2-gs`):**
+  - Emulated the VU 1-cycle integer-write-to-conditional-branch delay hazard (`VU  ` savestate v2)
+    and pipelined `FSSET` sticky-Status writes through the 4-cycle FMAC writeback pipeline (`VU  `
+    savestate v3) across both the interpreter and `x86_64`/`AArch64` VU JITs.
+  - Added the 1 KB IOP fast scratchpad at `1F800000h..=1F8003FFh` (`IOP ` savestate v2) and
+    next-IOP-cycle external IRQ wakeup so widening the default IOP slice never delays hardware
+    IRQs.
+  - Gated SPU2 `IRQA` interrupts on `ATTR` bit 6 (`IRQ_ENABLE`), scheduled active-voice BRR block
+    `IRQA` events, fixed `ENDX` clear semantics, and added `PMON`/`NON`/`ESA` (`SPU2` v4) and
+    per-core effect/reverb plus global SPDIF register readback storage (`SPU2` v5).
+  - Fixed EE VIF0 catch-up before COP2, page-straddling branch compilation, unhandled TLB refill
+    halting, VIF1 `FLUSHA` gating on masked PATH3, EE-side VIF1/GIF EOP state tracking, and
+    software GS scanline texel buffering for self-overlapping textured sprites.
+  - All bumped savestate sections (`VU  ` v3, `IOP ` v2, `SPU2` v5) keep full backward-compatible
+    loaders for older states.
+- **Vulkan 1.1 hardware GS (`ps2-gs-vk`) and platform presentation (`apps/ps2emu`):**
+  - Executed whole-page non-overlapping `TRXDIR=2` local-to-local VRAM copies directly on the GPU
+    (`FrameCmd::VramLocalCopy`) while syncing GPU VRAM back to CPU VRAM on sub-rect, overlapping,
+    or format-converting fallbacks.
+  - Added dynamic render-target height growth past 512 lines (with clean height reset on reload)
+    and VRAM resync on format reinterpretation.
+  - Added `REGION_CLAMP` sub-rect caching, coalesced non-overlapping self-sampling strips,
+    zero-alpha RGB no-op texture-fetch stripping, an expanded 512-entry pooled `VkImage` texture
+    cache keeping small streaming textures cached, O(1) same-state `on_draw` fast paths, specialized
+    1-pass progressive/Bob `deinterlace.comp` sampling in `SHADER_READ_ONLY_OPTIMAL` with direct
+    strided/UMA readback, `FxHashMap`, ARM64 hardware CRC32C CLUT hashing, lazy VRAM WAR and
+    batched RT/VRAM sync barriers, and trimmed fallback startup pipeline prewarm across
+    `DepthDynamic`/`Baseline` drivers (NVIDIA, Mali, MoltenVK).
+  - Added zero-copy `forge-gpu-picture` shared picture rings on Android (`AHardwareBuffer`) and
+    macOS, Android ADPF `PerfHints` across worker, app, GS, and VU1 threads (removing hard core
+    pinning), and fixed shared Vulkan ring synchronization across reset, `load_state`, and
+    interrupted pacing waits.
+- **Native `x86_64` and `AArch64` dynamic recompilers, IPU, DMA, and scheduler (`ps2-ee-jit`,
+  `ps2-vu-jit`, `ps2-iop-jit`, `ps2-bus`, `ps2-vif`, `ps2-gif`, `ps2-ipu`, `ps2-gs`, `ps2-core`):**
+  - **`x86_64` JITs:** added a zero-Rust direct EE->VU0 assembly bridge, an 8-register write-back
+    COP1 FPR allocator (`Xmm8..Xmm15`), inline SSE2 COP1 `DIV`/`SQRT`/`RSQRT` and COP2
+    `VDIV`/`VSQRT`/`VRSQRT` with deferred `VWAITQ`/`Q` commit, fused unaligned load/store pairs
+    across RAM/scratchpad/uncached accesses, pinned `R14`/`R15` register block exits, inline
+    fast-math algebraic EFU ops in SSE2, and generalized VU0 `release_at_end` including
+    non-stalling FDIV.
+  - **`AArch64` JITs:** added a per-block and self-loop COP1 FPR/ACC register allocator
+    (`V16..=V27`), fast-math for EE COP1 FMAC and VU0/VU1 plus inline VU1 `XGKICK` streaming,
+    inline COP1 `DIV`/`SQRT`/`RSQRT` and COP2 `VCLIP`/`CFC2`, fused unaligned load/store pairs,
+    deferred `VCALLMS` fusion, lazily hoisted COP2 NEON constants (`V28..=V31`), hoisted fastmem
+    base guards and `VU_FPCR` scope, `tbz_far` long-range cold-stub branches, and static
+    MAC/Status sticky tracking with O(1) idle FDIV drain.
+  - **Core, DMA, VIF, GIF, IPU, software GS, and IOP:** added planar BT.601 CSC and bulk IPU FIFOs,
+    pre-tracked runnable DMAC mask, inline SPR DMA, widened direct `ToPeer` and bulk `FromPeer`
+    DMAC bursts, division-free IOP `Timer::advance` and DMAC `channel_on_turn`, zero-copy VIF1 FIFO
+    borrow with O(1) refill math and vectorized stride-1 / hoisted strided unpacks, generalized
+    NOP-padded GIF vertex and `A+D` layouts, specialized software GS raster and 64-byte column
+    multi-row swizzle fast paths, `WatchMode::FinishOnly` (`FINISH_LAG = 32`) gfx pipeline overlap,
+    widened `DEFAULT_IOP_SLICE = 32_768`, bounded L2-hot gfx staging pools, cached
+    `spu2.next_event`, `(phys, insn_pc)` IOP MMIO poll fast-forward keying, and improved JIT
+    savestate reload determinism.
+- **Developer tools and lab (`apps/ps2emu-dev`, `apps/ps2emu-lab`):**
+  - Preserved completed sweep progress in `ps2emu-lab` across interrupted or resumed runs and
+    accelerated `ps2emu-dev --features firmware compare` with 4 KiB dirty-page tracking and
+    `--max-calls-per-entry`.
+
+### Published platforms and packaging
+
+Published with clean stable filenames, `SHA256SUMS`, and GitHub build provenance attestations
+([Releasing](releasing.md)):
+
+- **Linux (`x86_64` and `aarch64`, glibc 2.28+ and musl):** standalone AppImage, `.tar.gz`,
+  pure `forge-c` live core (`-core.zip`), and unattended `ps2emu-lab` tarball.
+- **Android (`arm64-v8a`):** signed APK (`org.emuforge.ps2emu`) and pure `forge-c` Android core.
+- **macOS (`arm64`, Apple Silicon, macOS 12+):** ad-hoc signed `ps2emu.app` bundle with bundled
+  MoltenVK and pure `forge-c` macOS core.
+- **Windows (`x86_64`):** portable zip (static MSVC CRT) and pure `forge-c` Windows core.
+
+### Known limitations
+
+- `ps2emu` remains an alpha / work-in-progress emulator; features, performance, and compatibility
+  continue to evolve rapidly.
+- SPU2 reverb DSP, intra-page GS VRAM/CLUT swizzle tables, multitap subcommands, MagicGate `F0h`
+  XOR, and remaining commercial-disc BIOS RPC subfunctions are still in progress.
+- On `AArch64` compiled mode, two `ps2autotests` VU tests (`vu/lower/fdivdelay.elf` and
+  `vu/games/triace.elf`) remain known entries in `tools/autotests.py` (interpreted mode and
+  `x86_64` compiled mode match all 55 EE and 23 IOP tests through `-- TEST END`).
+- WebAssembly remains deferred until interpreter speed is measured; iOS packaging is not enabled in
+  CI yet.
+
+See [Using ps2emu](using.md), [Status](status.md), [Features](features.md),
+[Architecture](architecture.md), [Performance](performance.md), [Savestates](savestates.md),
+[Releasing](releasing.md), and the
+[compatibility database](https://emuforge.org/emulators/ps2emu/compatibility/).
+
 ## 0.2.0 - Performance, Vulkan texture cache, BIOS/memory cards, and streaming stability
 
 Milestone release focused on unified-memory GPU/CPU throughput, Vulkan rendering accuracy,

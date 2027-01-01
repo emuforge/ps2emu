@@ -1938,11 +1938,11 @@ dependencies = [
 
 [[package]]
 name = "ps2-bios"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "ps2-bus"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-jit-memory",
  "forge-state",
@@ -1951,7 +1951,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-cdvd"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-disc",
  "forge-state",
@@ -1960,14 +1960,14 @@ dependencies = [
 
 [[package]]
 name = "ps2-code-parts"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-jit-memory",
 ]
 
 [[package]]
 name = "ps2-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-disc",
  "forge-state",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-ee"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-ee-jit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-jit-memory",
  "ps2-code-parts",
@@ -2012,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-gif"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2020,7 +2020,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-gs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2028,7 +2028,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-gs-vk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ash",
  "forge-disc",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-iop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-r3000",
  "forge-state",
@@ -2052,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-iop-jit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-jit-memory",
  "forge-r3000",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-ipu"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2069,7 +2069,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-sif"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2077,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-sio2"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2085,7 +2085,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-spu2"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2093,11 +2093,11 @@ dependencies = [
 
 [[package]]
 name = "ps2-types"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "ps2-vif"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-vu"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2113,7 +2113,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-vu-jit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-jit-memory",
  "ps2-code-parts",
@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "ps2emu"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-app",
  "forge-c",
@@ -2140,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "ps2emu-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-app",
  "forge-c",
@@ -2153,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "ps2emu-dev"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -2169,7 +2169,7 @@ dependencies = [
 
 [[package]]
 name = "ps2emu-lab"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "forge-disc",
  "forge-lab",
