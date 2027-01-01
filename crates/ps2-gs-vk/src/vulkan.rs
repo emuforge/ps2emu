@@ -9,7 +9,7 @@ use std::ffi::{CStr, CString};
 use crate::FastMap;
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ash::vk;
 
@@ -334,9 +334,6 @@ pub enum DynamicStateLevel {
     /// color blend enable/equation/write-mask are all dynamic (1 universal pipeline total).
     FullDynamic,
 }
-
-/// [`PipelineKey::blend_kind`] is below this.
-const BLEND_KINDS: u8 = 36;
 
 /// Number of specialized fragment shader variants prewarmed on `FullDynamic`.
 pub const FULL_DYNAMIC_VARIANTS: usize = 11;
@@ -1742,14 +1739,15 @@ impl VkContext {
         }
     }
 
-    /// Builds the graphics pipelines ahead of play: `FULL_DYNAMIC_VARIANTS` specialized variants
-    /// with all state dynamic, 541 with only the depth state dynamic, and 3,247 with neither.
-    /// `self.pipeline_cache` keeps them for the next start.
+    /// Builds the graphics pipelines ahead of play: all `FULL_DYNAMIC_VARIANTS` specialized
+    /// variants when `VK_EXT_extended_dynamic_state3` is available, or the common blend/depth
+    /// subset when falling back to `DepthDynamic` (6) or `Baseline` (24).
     ///
-    /// Mobile and Apple drivers without `VK_EXT_extended_dynamic_state3` (Mali, MoltenVK) compile
-    /// the fragment shader separately per blend/mask state and take minutes for 541-3,247
-    /// pipelines, so Android, macOS, and iOS build only the common subset up front and compile
-    /// rare states lazily on first draw into `self.pipeline_cache`.
+    /// Drivers without `VK_EXT_extended_dynamic_state3` (including NVIDIA's shader compiler,
+    /// Mali, MoltenVK, and software Vulkan) compile fragment state per blend/mask/depth
+    /// permutation and can take minutes for all 541-3,247 combinations, so fallback levels
+    /// prewarm only the common subset up front and compile rare states lazily on first draw
+    /// into the disk-persisted `self.pipeline_cache`.
     pub fn prewarm_gfx_pipelines(&self, gfx: &mut GraphicsPipelines) -> Result<(), String> {
         let mut keys: Vec<PipelineKey> = Vec::new();
         if self.dynamic_state == DynamicStateLevel::FullDynamic {
@@ -1758,22 +1756,19 @@ impl VkContext {
             }
         } else {
             let mut seen = std::collections::HashSet::new();
-            let few = cfg!(any(target_os = "android", target_os = "macos", target_os = "ios"));
-            for blend_kind in 0..if few { 6 } else { BLEND_KINDS } {
-                for color_mask in if few { 15..16 } else { 0..16 } {
-                    for ztst in if few { 1..3 } else { 0..4 } {
-                        for depth_write in [false, true] {
-                            let key = PipelineKey {
-                                blend_kind,
-                                ztst,
-                                depth_write,
-                                color_mask,
-                                shader_variant: 0,
-                            };
-                            let key = self.canonical_pipeline_key(key);
-                            if seen.insert(key) {
-                                keys.push(key);
-                            }
+            for blend_kind in 0..6u8 {
+                for ztst in 1..3u8 {
+                    for depth_write in [false, true] {
+                        let key = PipelineKey {
+                            blend_kind,
+                            ztst,
+                            depth_write,
+                            color_mask: 0x0F,
+                            shader_variant: 0,
+                        };
+                        let key = self.canonical_pipeline_key(key);
+                        if seen.insert(key) {
+                            keys.push(key);
                         }
                     }
                 }
@@ -3229,7 +3224,9 @@ fn save_pipeline_cache_bytes(bytes: &[u8]) {
     {
         return;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     if std::fs::write(&tmp, bytes).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     } else {

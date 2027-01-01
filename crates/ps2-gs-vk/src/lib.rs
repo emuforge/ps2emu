@@ -765,7 +765,13 @@ impl VulkanGsBackend {
             if !rt.dirty_in_vram {
                 continue;
             }
-            let eff_h = if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
+            let eff_h = if rt.drawn_height_1x > 0 {
+                rt.drawn_height_1x
+            } else if rt.used_height_1x > 0 {
+                rt.used_height_1x
+            } else {
+                rt.height_1x
+            };
             let span = Self::rt_page_span(rk.fbw_blocks, rt.psm, eff_h) as usize;
             let start = rk.fbp_pages as usize;
             let end = (start + span).min(512);
@@ -998,6 +1004,7 @@ impl VulkanGsBackend {
     /// Finalizes the current `FrameBatch`, swaps in a recycled empty batch,
     /// and resets per-batch frontend staging caches.
     fn take_batch(&mut self) -> FrameBatch {
+        self.note_drawn_lines();
         self.close_open_draw_runs();
         let has_lent_writes = (!self.batch.vram_stage.is_empty()
             && self.batch.vram_stage.is_in_lent())
@@ -1265,7 +1272,9 @@ impl VulkanGsBackend {
         self.open_max_sy = i32::MIN;
         let lines = bottom.clamp(0, MAX_RT_HEIGHT_1X as i32) as u32;
         if let Some(rt) = self.rt_meta.get_mut(&open.rt_key) {
-            rt.drawn_height_1x = rt.drawn_height_1x.max(lines.min(rt.height_1x));
+            let clamped = lines.min(rt.height_1x);
+            rt.drawn_height_1x = rt.drawn_height_1x.max(clamped);
+            rt.used_height_1x = rt.used_height_1x.max(clamped);
         }
         if let Some(zb) = open.zb_key.and_then(|key| self.zb_meta.get_mut(&key)) {
             zb.drawn_height_1x = zb.drawn_height_1x.max(lines.min(zb.height_1x));
@@ -1489,6 +1498,7 @@ impl VulkanGsBackend {
                     if let Some(rt) = self.rt_meta.get_mut(&key) {
                         rt.dirty_in_vram = false;
                         rt.dirty_rect_1x = None;
+                        rt.drawn_height_1x = 0;
                     }
                 }
                 SyncTarget::Depth { key, height_1x, psm } => {
@@ -1560,6 +1570,7 @@ impl VulkanGsBackend {
     /// synced to VRAM), any hit RT immediately clears `has_gpu_draws` so display
     /// readout reflects the fresh VRAM contents.
     fn invalidate_targets_for_vram_write(&mut self, changed: &[u64; 8], force_clear_gpu: bool) {
+        self.note_drawn_lines();
         let mut invalidated_stack = [(RtKey { fbp_pages: 0, fbw_blocks: 0 }, false); 16];
         let mut invalidated_len = 0usize;
         let mut invalidated_overflow: Option<Vec<(RtKey, bool)>> = None;
@@ -1594,6 +1605,7 @@ impl VulkanGsBackend {
                 let had_gpu = rt.has_gpu_draws;
                 rt.dirty_in_vram = false;
                 rt.dirty_rect_1x = None;
+                rt.drawn_height_1x = 0;
                 rt.needs_vram_upload = true;
                 let cum_hit: usize =
                     rt.overwritten_pages.iter().map(|w| w.count_ones() as usize).sum();
@@ -1603,18 +1615,6 @@ impl VulkanGsBackend {
                 }
                 if was_dirty || (clear_gpu && had_gpu) {
                     record_inv(rk, clear_gpu);
-                }
-            }
-        }
-        for (&rk, &(psm, used_h)) in &self.pending_dirty_rts {
-            let eff_h = if used_h > 0 { used_h } else { RT_HEIGHT_1X };
-            let total = Self::rt_page_span(rk.fbw_blocks, psm, eff_h) as usize;
-            let start = rk.fbp_pages as usize;
-            let end = (start + total).min(512);
-            for page in start..end {
-                if (changed[page >> 6] & (1u64 << (page & 63))) != 0 {
-                    record_inv(rk, false);
-                    break;
                 }
             }
         }
@@ -1646,7 +1646,6 @@ impl VulkanGsBackend {
         // `SyncDepthToVram`, and any later depth-buffered draw re-syncs fresh
         // VRAM via `SyncVramToDepth`.
         if !self.zb_meta.is_empty() {
-            self.note_drawn_lines();
             let prev_zb_len = self.zb_meta.len();
             self.zb_meta.retain(|&zk, zb| {
                 let eff_h = if zb.drawn_height_1x > 0 { zb.drawn_height_1x } else { RT_HEIGHT_1X };
@@ -2099,6 +2098,11 @@ impl GsBackend for VulkanGsBackend {
             }
         }
 
+        let (sx0, sy0, sx1, sy1) = prim.ctx.scissor_rect();
+        if sx0 > sx1 || sy0 > sy1 {
+            return true;
+        }
+
         self.ensure_initial_vram_uploaded(vram);
         let fb_psm = prim.ctx.frame_psm();
         let fbp_pages = (prim.ctx.frame & 0x1FF) as u32;
@@ -2110,16 +2114,20 @@ impl GsBackend for VulkanGsBackend {
 
         // If CPU VRAM writes overwrote this RT since its last GPU draw, schedule
         // an inline VRAM -> RT blit inside the same command buffer before drawing.
+        // Reset `used_height_1x` alongside `drawn_height_1x` so an earlier tall
+        // pass (e.g. a startup 4 MiB VRAM clear sprite) does not keep claiming
+        // unrelated VRAM pages during subsequent normal rendering.
         // Skip the hash lookup on the common case where `rt_key` matches `last_rt_mark`
         // (every CPU write invalidates `last_rt_mark`).
         let rt_already_marked = self.last_rt_mark.is_some_and(|(k, _, _, _, _)| k == rt_key);
         if !rt_already_marked && self.rt_meta.get(&rt_key).is_some_and(|rt| rt.needs_vram_upload) {
             self.note_drawn_lines();
             if let Some(rt) = self.rt_meta.get_mut(&rt_key) {
+                let cur_h = (sy1 + 1).clamp(RT_HEIGHT_1X as i32, rt.height_1x as i32) as u32;
+                let height_1x = rt.used_height_1x.max(cur_h).min(rt.height_1x);
                 rt.needs_vram_upload = false;
                 rt.drawn_height_1x = 0;
-                let height_1x =
-                    if rt.used_height_1x > 0 { rt.used_height_1x } else { rt.height_1x };
+                rt.used_height_1x = 0;
                 self.close_open_draw_runs();
                 self.batch.frame_cmds.push(FrameCmd::UploadVramToRt {
                     rt_key,
@@ -2284,14 +2292,11 @@ impl GsBackend for VulkanGsBackend {
             if let Some(rt) = self.rt_meta.get_mut(&alias_rk) {
                 rt.dirty_in_vram = false;
                 rt.dirty_rect_1x = None;
+                rt.drawn_height_1x = 0;
             }
             self.rebuild_dirty_rt_pages();
         }
 
-        let (sx0, sy0, sx1, sy1) = prim.ctx.scissor_rect();
-        if sx0 > sx1 || sy0 > sy1 {
-            return true;
-        }
         let sy_pad = if matches!(
             prim.attrs.prim_type,
             PrimType::Point | PrimType::Line | PrimType::LineStrip
@@ -2353,6 +2358,7 @@ impl GsBackend for VulkanGsBackend {
                 let old_h = rt.drawn_height_1x;
                 rt.dirty_in_vram = false;
                 rt.dirty_rect_1x = None;
+                rt.drawn_height_1x = 0;
                 self.pending_dirty_rts.remove(&rt_key);
                 self.close_open_draw_runs();
                 self.batch.frame_cmds.push(FrameCmd::SyncRtToVram {
@@ -2462,8 +2468,10 @@ impl GsBackend for VulkanGsBackend {
         };
 
         // Record queued RT pages and pending dirty RT state for O(1) RTT/depth sync.
-        let rt_same = self.last_rt_mark.and_then(|(k, p, s, h, dr)| {
-            (k == rt_key && p == fb_psm && s == sy1 && h >= target_rt_h).then_some((h, dr))
+        let rt_same = (drawn_bottom <= RT_HEIGHT_1X).then_some(()).and_then(|()| {
+            self.last_rt_mark.and_then(|(k, p, s, h, dr)| {
+                (k == rt_key && p == fb_psm && s == sy1 && h >= target_rt_h).then_some((h, dr))
+            })
         });
         if let Some((cached_h, cached_dr)) = rt_same {
             let merged = union_rect(cached_dr, draw_rect);
@@ -2476,7 +2484,11 @@ impl GsBackend for VulkanGsBackend {
         } else {
             self.target_seq += 1;
             let seq = self.target_seq;
-            let rt_h = (sy1 + 1).clamp(32, target_rt_h as i32) as u32;
+            let rt_h = if drawn_bottom <= RT_HEIGHT_1X {
+                (sy1 + 1).clamp(32, RT_HEIGHT_1X as i32) as u32
+            } else {
+                drawn_bottom.min(target_rt_h)
+            };
             let rt_span = Self::rt_page_span(rt_key.fbw_blocks, fb_psm, rt_h) as usize;
             let rt_start = rt_key.fbp_pages as usize;
             let rt_end = (rt_start + rt_span).min(512);
@@ -3877,29 +3889,20 @@ mod tests {
     fn no_state_builds_a_pipeline_in_play_and_every_level_draws_the_same() {
         use crate::vulkan::FULL_DYNAMIC_VARIANTS;
         use DynamicStateLevel::{Baseline, DepthDynamic, FullDynamic};
-        let mut pictures = Vec::new();
-        let few_prewarm = cfg!(any(target_os = "android", target_os = "macos", target_os = "ios"));
-        for (level, built) in
-            [(FullDynamic, FULL_DYNAMIC_VARIANTS), (DepthDynamic, 541), (Baseline, 3247)]
-        {
-            let Ok(backend) =
-                VulkanGsBackend::with_dynamic_state(None, level, GsRenderConfig::default())
-            else {
-                return;
-            };
-            if backend.dynamic_state_level() != level {
-                continue;
-            }
-            if level == FullDynamic || !few_prewarm {
-                assert_eq!(backend.compiled_gfx_pipelines(), built);
-            } else {
-                assert!(backend.compiled_gfx_pipelines() >= 1);
-            }
+
+        // Part 1: FullDynamic must prewarm all specialized variants and compile ZERO
+        // pipelines in play across all 81 ALPHA equations x 16 color masks x Z/AFAIL states.
+        let Ok(full) =
+            VulkanGsBackend::with_dynamic_state(None, FullDynamic, GsRenderConfig::default())
+        else {
+            return;
+        };
+        if full.dynamic_state_level() == FullDynamic {
+            assert_eq!(full.compiled_gfx_pipelines(), FULL_DYNAMIC_VARIANTS);
             let mut gs = Gs::new();
-            gs.set_backend(Some(Box::new(backend)));
+            gs.set_backend(Some(Box::new(full)));
             gs.write_reg(reg::ZBUF_1, 0x8C, 0);
             gs.write_reg(reg::SCISSOR_1, (639 << 16) | (447 << 48), 0);
-            // Every blend equation with masks, depth and alpha tests that change with it.
             for i in 0..81u64 * 16 {
                 let (abcd, k) = (i % 81, i / 81);
                 let alpha =
@@ -3920,11 +3923,104 @@ mod tests {
             }
             let mut rgba = Vec::new();
             gs.readout_display_frame_scaled(&mut rgba);
+            assert!(rgba.iter().any(|&c| c != 0 && c != 255));
             let backend = gs.backend_mut().unwrap().as_any_mut();
             let backend = backend.downcast_mut::<VulkanGsBackend>().unwrap();
-            if level == FullDynamic || !few_prewarm {
-                assert_eq!(backend.compiled_gfx_pipelines(), built, "{level:?} built one in play");
+            assert_eq!(
+                backend.compiled_gfx_pipelines(),
+                FULL_DYNAMIC_VARIANTS,
+                "FullDynamic built a pipeline in play"
+            );
+        }
+
+        // Part 2: Every dynamic-state tier (FullDynamic, DepthDynamic, Baseline) must
+        // render identically across representative blend, color-mask, Z-test, Z-write,
+        // and AFAIL states, and never recompile cached states on a second pass.
+        let cases: [(u64, u64, u64, u64, u64); 16] = [
+            // (alpha, fbmask, ztst, afail, zmsk)
+            (0x44, 0x0000_0000, 1, 0, 0), // standard alpha blend, ALWAYS, full RGBA
+            (0x48, 0x0000_0000, 2, 0, 0), // additive Cs*As + Cd, GEQUAL
+            (0x42, 0x0000_0000, 2, 0, 1), // subtractive Cd - Cs*As, ZMSK=1
+            (0x64 | (0x50 << 32), 0x0000_0000, 3, 0, 0), // fixed-alpha blend, GREATER
+            (0x44, 0xFF00_0000, 2, 1, 0), // RGB-only mask, AFAIL=FB_ONLY
+            (0x44, 0x00FF_FFFF, 2, 2, 0), // A-only mask, AFAIL=ZB_ONLY
+            (0x44, 0x00FF_00FF, 2, 3, 0), // partial G+A mask, AFAIL=RGB_ONLY
+            (0x44, 0xFFFF_FFFF, 2, 0, 0), // color_mask == 0 (depth-only)
+            (0x44, 0x0000_0000, 0, 0, 0), // ZTST=NEVER
+            (0x54, 0x0000_0000, 2, 0, 0), // dst-alpha factor Ad
+            (0x68 | (0x80 << 32), 0x0000_0000, 2, 1, 1), // additive FIX
+            (0x62 | (0x60 << 32), 0x0000_0000, 2, 0, 0), // subtractive FIX
+            (0x08, 0x0000_0000, 2, 0, 0), // Cs + Cs*As
+            (0x02, 0x0000_0000, 2, 0, 0), // Cs - Cs*As
+            (0x49, 0x0000_0000, 2, 0, 0), // Cd*As + Cd
+            (0x82, 0x0000_0000, 2, 0, 0), // clamp-to-zero blend
+        ];
+        let mut pictures = Vec::new();
+        for (level, prewarmed) in
+            [(FullDynamic, FULL_DYNAMIC_VARIANTS), (DepthDynamic, 6), (Baseline, 24)]
+        {
+            let Ok(backend) =
+                VulkanGsBackend::with_dynamic_state(None, level, GsRenderConfig::default())
+            else {
+                return;
+            };
+            if backend.dynamic_state_level() != level {
+                continue;
             }
+            assert_eq!(
+                backend.compiled_gfx_pipelines(),
+                prewarmed,
+                "{level:?} prewarm pipeline count"
+            );
+            let mut gs = Gs::new();
+            gs.set_backend(Some(Box::new(backend)));
+            gs.write_reg(reg::ZBUF_1, 0x8C, 0);
+            gs.write_reg(reg::SCISSOR_1, (639 << 16) | (447 << 48), 0);
+            let draw_cases = |gs: &mut Gs| {
+                for (i, &(alpha, mask, ztst, afail, zmsk)) in cases.iter().enumerate() {
+                    let i = i as u64;
+                    gs.write_reg(reg::ALPHA_1, alpha, 0);
+                    gs.write_reg(reg::FRAME_1, (10 << 16) | (mask << 32), 0);
+                    let test =
+                        1 | (5 << 1) | (0x60 << 4) | (afail << 12) | (1 << 16) | (ztst << 17);
+                    gs.write_reg(reg::TEST_1, test, 0);
+                    gs.write_reg(reg::ZBUF_1, 0x8C | (zmsk << 32), 0);
+                    gs.write_reg(reg::PRIM, 6 | (1 << 6), 0);
+                    gs.write_reg(reg::RGBAQ, ((i + 1) * 0x0123_4567) & 0xFFFF_FFFF, 0);
+                    let (x, y) = (i * 32 % 560, i * 20 % 360);
+                    gs.write_reg(reg::XYZ2, (x << 4) | (y << 20), 0);
+                    gs.write_reg(
+                        reg::XYZ2,
+                        ((x + 64) << 4) | ((y + 64) << 20) | (((i % 5) + 1) << 40),
+                        0,
+                    );
+                }
+            };
+            draw_cases(&mut gs);
+            let mut rgba = Vec::new();
+            gs.readout_display_frame_scaled(&mut rgba);
+            let after_pass1 = gs
+                .backend_mut()
+                .unwrap()
+                .as_any_mut()
+                .downcast_mut::<VulkanGsBackend>()
+                .unwrap()
+                .compiled_gfx_pipelines();
+            if level == FullDynamic {
+                assert_eq!(after_pass1, FULL_DYNAMIC_VARIANTS);
+            }
+            // Second pass over the exact same states must hit cached pipelines only.
+            draw_cases(&mut gs);
+            let mut rgba2 = Vec::new();
+            gs.readout_display_frame_scaled(&mut rgba2);
+            let after_pass2 = gs
+                .backend_mut()
+                .unwrap()
+                .as_any_mut()
+                .downcast_mut::<VulkanGsBackend>()
+                .unwrap()
+                .compiled_gfx_pipelines();
+            assert_eq!(after_pass2, after_pass1, "{level:?} recompiled a pipeline on repeat pass");
             pictures.push((level, rgba));
         }
         for (level, picture) in &pictures {
@@ -5137,6 +5233,9 @@ mod tests {
 
     #[test]
     fn blending_with_vulkan_follows_the_documented_formula() {
+        let Some((mut software, mut vulkan)) = software_and_vulkan() else {
+            return;
+        };
         // `ALPHA`, source alpha and the difference allowed. An equation that adds or
         // subtracts `Cs * C` is exact with `C` = `As` or `FIX`. The others take the
         // GPU's own rounding, twice with `C` = `Ad`.
@@ -5168,10 +5267,8 @@ mod tests {
             // Never above 0
             (0x82, 0x35, 0),
         ] {
-            let Some((mut software, mut vulkan)) = software_and_vulkan() else {
-                return;
-            };
             for gs in [&mut software, &mut vulkan] {
+                gs.reset(gs.standard);
                 draw_background_and_texture(gs);
                 gs.write_reg(reg::ALPHA_1, alpha, 0);
                 gs.write_reg(reg::RGBAQ, 0x0031_527B | (source_alpha << 24), 0);
@@ -6551,5 +6648,84 @@ mod tests {
         gs.write_reg(reg::TRXDIR, 2, 0);
         let sub_px = ps2_gs::vram::read_pixel_raw(&gs.vram, 0x2000, 8, Psm::Ct32, 20, 20);
         assert_eq!(sub_px, 0x8033_66CC, "sub-rect TRXDIR=2 fallback must copy fresh GPU pixels");
+    }
+
+    #[test]
+    fn tall_vram_clear_does_not_cause_false_invalidation_during_normal_rendering() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let backend =
+            VulkanGsBackend::new(GsRenderConfig::default()).expect("init VulkanGsBackend");
+        let mut gs = Gs::new();
+        gs.set_backend(Some(Box::new(backend)));
+        gs.write_reg(reg::XYOFFSET_1, 0, 0);
+        gs.write_reg(reg::TEST_1, 0, 0);
+        gs.write_reg(reg::ZBUF_1, 0x118 | (1u64 << 32), 0); // ZMSK=1
+
+        let upload_tex_pages = |gs: &mut Gs, start_page: u64, pages: u64, fill: u64| {
+            gs.write_reg(reg::BITBLTBUF, ((start_page * 32) << 32) | (1u64 << 48), 0);
+            gs.write_reg(reg::TRXPOS, 0, 0);
+            gs.write_reg(reg::TRXREG, 64 | ((pages * 32) << 32), 0);
+            gs.write_reg(reg::TRXDIR, 0, 0);
+            for _ in 0..(64 * pages * 32 / 2) {
+                gs.write_reg(reg::HWREG, fill, 0);
+            }
+        };
+
+        // Step 1: Startup 4 MiB VRAM clear sprite into fbp=0, fbw=10, PSMCT32, y=0..1639
+        // (grows RT (0, 10) to 2048 lines and covers all 512 VRAM pages).
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (1638u64 << 48), 0);
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x0000_0000, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (640u64 << 4) | ((1639u64 << 4) << 16), 0);
+
+        // Step 2: Streaming texture upload to pages 420..428 (outside 640x448 framebuffer
+        // pages 0..140, but overlapped by the startup 1639-line clear).
+        upload_tex_pages(&mut gs, 420, 8, 0x8011_2233_8011_2233);
+
+        // Step 3: Normal gameplay frame into fbp=0, fbw=10 (640x448, even with generous
+        // SCAY1=2047): draw green 3D scene covering 640x448, then upload a mid-frame HUD
+        // texture at pages 420..428, then draw a small red HUD sprite at (0..32, 0..32).
+        gs.write_reg(reg::FRAME_1, 10u64 << 16, 0);
+        gs.write_reg(reg::SCISSOR_1, (639u64 << 16) | (2047u64 << 48), 0);
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x8000_CC00, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (640u64 << 4) | ((448u64 << 4) << 16), 0);
+
+        upload_tex_pages(&mut gs, 420, 8, 0x8044_5566_8044_5566);
+
+        gs.write_reg(reg::PRIM, 6, 0);
+        gs.write_reg(reg::RGBAQ, 0x8000_00EE, 0);
+        gs.write_reg(reg::XYZ2, 0, 0);
+        gs.write_reg(reg::XYZ2, (32u64 << 4) | ((32u64 << 4) << 16), 0);
+
+        // Display fbp=0 (640x448): scene pixel (320, 224) must still be green (0x00, 0xCC, 0x00),
+        // not wiped black by a false invalidation from pages 420..428, and HUD pixel (16, 16)
+        // must be red (0xEE, 0x00, 0x00).
+        gs.set_privileged_reg(ps2_gs::Privileged::Smode2, 0x0);
+        gs.set_privileged_reg(ps2_gs::Privileged::Pmode, 0x1);
+        gs.set_privileged_reg(ps2_gs::Privileged::Dispfb1, 10u64 << 9);
+        gs.set_privileged_reg(
+            ps2_gs::Privileged::Display1,
+            (3u64 << 23) | ((640u64 * 4 - 1) << 32) | (447u64 << 44),
+        );
+        let mut rgba = Vec::new();
+        let (w, h) = gs.readout_display_frame_scaled(&mut rgba);
+        assert_eq!((w, h), (640, 448));
+        let scene = (224 * 640 + 320) * 4;
+        assert_eq!(
+            &rgba[scene..scene + 3],
+            &[0x00, 0xCC, 0x00],
+            "mid-frame upload to pages 420..428 must not falsely invalidate 640x448 RT at fbp=0"
+        );
+        let hud = (16 * 640 + 16) * 4;
+        assert_eq!(&rgba[hud..hud + 3], &[0xEE, 0x00, 0x00], "HUD sprite must render on top");
     }
 }

@@ -130,13 +130,13 @@ The GIF passes on all the vertices of a tag that have come (`GsInput::kick_verti
 are drawn alike, `Gs::add_strip` writes them to the renderer's lists in one loop. Everything else, and a strip with an
 alpha that has to be blended differently, goes through the vertex queue one vertex at a time.
 
-One shader draws every GS state, and reads the state from a buffer. On desktop Vulkan drivers,
-every pipeline that a draw can ask for is built at the start: `FULL_DYNAMIC_VARIANTS` specialized
-variants where depth and blend state are dynamic, 541 where only depth is, and 3,247 where neither
-is (under a second on an Arc A750 without a pipeline cache). On Android, macOS, and iOS (where
-Mali and MoltenVK lack `VK_EXT_extended_dynamic_state3` and compile the fragment shader per blend
-state), only the common subset is built up front and rare states compile lazily on first draw into
-the disk-persisted pipeline cache.
+One shader draws every GS state, and reads the state from a buffer. When
+`VK_EXT_extended_dynamic_state3` is available (`FullDynamic`), all `FULL_DYNAMIC_VARIANTS`
+specialized shader variants are built at startup so no pipelines compile during play. On fallback
+tiers without `VK_EXT_extended_dynamic_state3` (`DepthDynamic` or `Baseline`, where drivers such as
+NVIDIA, Mali, and MoltenVK compile fragment state per blend/mask/depth permutation), only the
+common subset is built up front (6 on `DepthDynamic`, 24 on `Baseline`) and rare states compile
+lazily on first draw into the disk-persisted pipeline cache.
 
 **Comparing the renderers:** `cargo run --release -p ps2-gs-vk --example compare_renderers -- run STATE DISC FRAMES`
 compares the frame buffer on display after each frame. `save` checks that saving changes nothing, and `load` that each
