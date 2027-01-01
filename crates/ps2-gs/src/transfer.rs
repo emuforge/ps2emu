@@ -51,6 +51,164 @@ pub fn write_hwreg_bytes(vram: &mut [u8], tr: &mut TransferState, bytes: &[u8]) 
     write_hwreg_chunks(vram, tr, bytes.as_chunks::<16>().0);
 }
 
+#[inline(always)]
+fn store_col_ct32(
+    dst: &mut [u8; 64],
+    r0_0: &[u8; 16],
+    r0_1: &[u8; 16],
+    r1_0: &[u8; 16],
+    r1_1: &[u8; 16],
+) {
+    let qs = dst.as_chunks_mut::<8>().0;
+    qs[0].copy_from_slice(&r0_0[0..8]);
+    qs[1].copy_from_slice(&r1_0[0..8]);
+    qs[2].copy_from_slice(&r0_0[8..16]);
+    qs[3].copy_from_slice(&r1_0[8..16]);
+    qs[4].copy_from_slice(&r0_1[0..8]);
+    qs[5].copy_from_slice(&r1_1[0..8]);
+    qs[6].copy_from_slice(&r0_1[8..16]);
+    qs[7].copy_from_slice(&r1_1[8..16]);
+}
+
+#[inline(always)]
+fn store_col_ct16(
+    dst: &mut [u8; 64],
+    r0_0: &[u8; 16],
+    r0_1: &[u8; 16],
+    r1_0: &[u8; 16],
+    r1_1: &[u8; 16],
+) {
+    #[inline(always)]
+    fn pair(a: &[u8; 16], b: &[u8; 16], lane: usize) -> [u8; 4] {
+        let i = lane * 2;
+        [a[i], a[i + 1], b[i], b[i + 1]]
+    }
+    let ws = dst.as_chunks_mut::<4>().0;
+    ws[0] = pair(r0_0, r0_1, 0);
+    ws[1] = pair(r0_0, r0_1, 1);
+    ws[2] = pair(r1_0, r1_1, 0);
+    ws[3] = pair(r1_0, r1_1, 1);
+    ws[4] = pair(r0_0, r0_1, 2);
+    ws[5] = pair(r0_0, r0_1, 3);
+    ws[6] = pair(r1_0, r1_1, 2);
+    ws[7] = pair(r1_0, r1_1, 3);
+    ws[8] = pair(r0_0, r0_1, 4);
+    ws[9] = pair(r0_0, r0_1, 5);
+    ws[10] = pair(r1_0, r1_1, 4);
+    ws[11] = pair(r1_0, r1_1, 5);
+    ws[12] = pair(r0_0, r0_1, 6);
+    ws[13] = pair(r0_0, r0_1, 7);
+    ws[14] = pair(r1_0, r1_1, 6);
+    ws[15] = pair(r1_0, r1_1, 7);
+}
+
+#[inline(always)]
+fn store_col_ct8(
+    dst: &mut [u8; 64],
+    r0: &[u8; 16],
+    r1: &[u8; 16],
+    r2: &[u8; 16],
+    r3: &[u8; 16],
+    odd_col: bool,
+) {
+    #[inline(always)]
+    fn pack(a: &[u8; 16], b: &[u8; 16], l0: usize, l1: usize) -> [u8; 4] {
+        [a[l0], b[l1], a[l0 + 8], b[l1 + 8]]
+    }
+    let ws = dst.as_chunks_mut::<4>().0;
+    if odd_col {
+        ws[0] = pack(r0, r2, 4, 0);
+        ws[1] = pack(r0, r2, 5, 1);
+        ws[2] = pack(r1, r3, 4, 0);
+        ws[3] = pack(r1, r3, 5, 1);
+        ws[4] = pack(r0, r2, 6, 2);
+        ws[5] = pack(r0, r2, 7, 3);
+        ws[6] = pack(r1, r3, 6, 2);
+        ws[7] = pack(r1, r3, 7, 3);
+        ws[8] = pack(r0, r2, 0, 4);
+        ws[9] = pack(r0, r2, 1, 5);
+        ws[10] = pack(r1, r3, 0, 4);
+        ws[11] = pack(r1, r3, 1, 5);
+        ws[12] = pack(r0, r2, 2, 6);
+        ws[13] = pack(r0, r2, 3, 7);
+        ws[14] = pack(r1, r3, 2, 6);
+        ws[15] = pack(r1, r3, 3, 7);
+    } else {
+        ws[0] = pack(r0, r2, 0, 4);
+        ws[1] = pack(r0, r2, 1, 5);
+        ws[2] = pack(r1, r3, 0, 4);
+        ws[3] = pack(r1, r3, 1, 5);
+        ws[4] = pack(r0, r2, 2, 6);
+        ws[5] = pack(r0, r2, 3, 7);
+        ws[6] = pack(r1, r3, 2, 6);
+        ws[7] = pack(r1, r3, 3, 7);
+        ws[8] = pack(r0, r2, 4, 0);
+        ws[9] = pack(r0, r2, 5, 1);
+        ws[10] = pack(r1, r3, 4, 0);
+        ws[11] = pack(r1, r3, 5, 1);
+        ws[12] = pack(r0, r2, 6, 2);
+        ws[13] = pack(r0, r2, 7, 3);
+        ws[14] = pack(r1, r3, 6, 2);
+        ws[15] = pack(r1, r3, 7, 3);
+    }
+}
+
+#[inline(always)]
+fn store_col_ct4(
+    dst: &mut [u8; 64],
+    r0: &[u8; 16],
+    r1: &[u8; 16],
+    r2: &[u8; 16],
+    r3: &[u8; 16],
+    odd_col: bool,
+) {
+    #[inline(always)]
+    fn load_u32x4(b: &[u8; 16], rot16: bool) -> [u32; 4] {
+        let mut ws = [
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+        ];
+        if rot16 {
+            ws[0] = ws[0].rotate_right(16);
+            ws[1] = ws[1].rotate_right(16);
+            ws[2] = ws[2].rotate_right(16);
+            ws[3] = ws[3].rotate_right(16);
+        }
+        ws
+    }
+    const ROW0: [usize; 8] = [0, 1, 4, 5, 8, 9, 12, 13];
+    const ROW1: [usize; 8] = [2, 3, 6, 7, 10, 11, 14, 15];
+    let a = load_u32x4(r0, odd_col);
+    let b = load_u32x4(r1, odd_col);
+    let c = load_u32x4(r2, !odd_col);
+    let d = load_u32x4(r3, !odd_col);
+    let ws = dst.as_chunks_mut::<4>().0;
+    for lane in 0..8 {
+        let sh = lane * 4;
+        let lo0 = ((a[0] >> sh) & 0x0F)
+            | (((a[1] >> sh) & 0x0F) << 8)
+            | (((a[2] >> sh) & 0x0F) << 16)
+            | (((a[3] >> sh) & 0x0F) << 24);
+        let hi0 = ((c[0] >> sh) & 0x0F)
+            | (((c[1] >> sh) & 0x0F) << 8)
+            | (((c[2] >> sh) & 0x0F) << 16)
+            | (((c[3] >> sh) & 0x0F) << 24);
+        ws[ROW0[lane]] = (lo0 | (hi0 << 4)).to_le_bytes();
+
+        let lo1 = ((b[0] >> sh) & 0x0F)
+            | (((b[1] >> sh) & 0x0F) << 8)
+            | (((b[2] >> sh) & 0x0F) << 16)
+            | (((b[3] >> sh) & 0x0F) << 24);
+        let hi1 = ((d[0] >> sh) & 0x0F)
+            | (((d[1] >> sh) & 0x0F) << 8)
+            | (((d[2] >> sh) & 0x0F) << 16)
+            | (((d[3] >> sh) & 0x0F) << 24);
+        ws[ROW1[lane]] = (lo1 | (hi1 << 4)).to_le_bytes();
+    }
+}
+
 fn write_hwreg_chunks(vram: &mut [u8], tr: &mut TransferState, qwords: &[[u8; 16]]) {
     if tr.trxdir != 0 || qwords.is_empty() || vram.len() < crate::vram::VRAM_LEN {
         return;
@@ -96,6 +254,44 @@ fn write_hwreg_chunks(vram: &mut [u8], tr: &mut TransferState, qwords: &[[u8; 16
                 let mut tx = u32::from(tr.tx);
                 let ty = u32::from(tr.ty);
                 let x0 = (dsax + tx) & 0x7FF;
+                let y = (dsay + ty) & 0x7FF;
+                if tx == 0
+                    && (dsax & 7) == 0
+                    && (w & 7) == 0
+                    && (y & 1) == 0
+                    && ty + 2 <= h
+                    && qwords.len() - i >= ((w / 4) as usize) * 2
+                {
+                    let row_qws = (w / 4) as usize;
+                    let page_y = ((y >> 5) * bw_b) as usize;
+                    let by = ((y & 31) >> 3) as usize;
+                    let col = ((y & 7) >> 1) as usize;
+                    let blk_col: [usize; 8] = core::array::from_fn(|bx| {
+                        (crate::vram::block_32(by, bx) ^ z_xor) * 4 + col
+                    });
+                    let vram_cols = vram_arr.as_chunks_mut::<64>().0;
+                    let r0 = &qwords[i..i + row_qws];
+                    let r1 = &qwords[i + row_qws..i + row_qws * 2];
+                    let mut cur_x = x0;
+                    let mut k = 0usize;
+                    while k < row_qws {
+                        let p = page_y + (cur_x >> 6) as usize;
+                        let c = &mut vram_cols[(base_cols
+                            + p * 128
+                            + blk_col[((cur_x & 63) >> 3) as usize])
+                            & COL_MASK];
+                        store_col_ct32(c, &r0[k], &r0[k + 1], &r1[k], &r1[k + 1]);
+                        cur_x = (cur_x + 8) & 0x7FF;
+                        k += 2;
+                    }
+                    i += row_qws * 2;
+                    let next_y = ty + 2;
+                    tr.ty = next_y as u16;
+                    if next_y >= h {
+                        tr.trxdir = 3;
+                    }
+                    continue;
+                }
                 if tx + 4 <= w && (x0 & 1) == 0 {
                     let y = (dsay + ty) & 0x7FF;
                     let row_qws = ((w - tx) / 4) as usize;
@@ -216,6 +412,49 @@ fn write_hwreg_chunks(vram: &mut [u8], tr: &mut TransferState, qwords: &[[u8; 16
                 let mut tx = u32::from(tr.tx);
                 let ty = u32::from(tr.ty);
                 let x0 = (dsax + tx) & 0x7FF;
+                let y = (dsay + ty) & 0x7FF;
+                if tx == 0
+                    && (dsax & 15) == 0
+                    && (w & 15) == 0
+                    && (y & 1) == 0
+                    && ty + 2 <= h
+                    && qwords.len() - i >= ((w / 8) as usize) * 2
+                {
+                    let row_qws = (w / 8) as usize;
+                    let page_y = ((y >> 6) * bw_b) as usize;
+                    let by = ((y & 63) >> 3) as usize;
+                    let col = ((y & 7) >> 1) as usize;
+                    let blk_col: [usize; 4] = core::array::from_fn(|bx| {
+                        let b = if is_s {
+                            crate::vram::block_16s(by, bx)
+                        } else {
+                            crate::vram::block_16(by, bx)
+                        };
+                        (b ^ z_xor) * 4 + col
+                    });
+                    let vram_cols = vram_arr.as_chunks_mut::<64>().0;
+                    let r0 = &qwords[i..i + row_qws];
+                    let r1 = &qwords[i + row_qws..i + row_qws * 2];
+                    let mut x = x0;
+                    let mut k = 0usize;
+                    while k < row_qws {
+                        let page = page_y + (x >> 6) as usize;
+                        let c = &mut vram_cols[(base_cols
+                            + page * 128
+                            + blk_col[((x & 63) >> 4) as usize])
+                            & COL_MASK];
+                        store_col_ct16(c, &r0[k], &r0[k + 1], &r1[k], &r1[k + 1]);
+                        x = (x + 16) & 0x7FF;
+                        k += 2;
+                    }
+                    i += row_qws * 2;
+                    let next_y = ty + 2;
+                    tr.ty = next_y as u16;
+                    if next_y >= h {
+                        tr.trxdir = 3;
+                    }
+                    continue;
+                }
                 if tx + 8 <= w && (x0 & 7) == 0 {
                     let y = (dsay + ty) & 0x7FF;
                     let row_qws = ((w - tx) / 8) as usize;
@@ -286,6 +525,44 @@ fn write_hwreg_chunks(vram: &mut [u8], tr: &mut TransferState, qwords: &[[u8; 16
                 let mut tx = u32::from(tr.tx);
                 let ty = u32::from(tr.ty);
                 let x0 = (dsax + tx) & 0x7FF;
+                let y = (dsay + ty) & 0x7FF;
+                if tx == 0
+                    && (dsax & 15) == 0
+                    && (w & 15) == 0
+                    && (y & 3) == 0
+                    && ty + 4 <= h
+                    && qwords.len() - i >= ((w / 16) as usize) * 4
+                {
+                    let row_qws = (w / 16) as usize;
+                    let page_y = ((y >> 6) as usize) * ppr;
+                    let by = ((y & 63) >> 4) as usize;
+                    let col = ((y & 15) >> 2) as usize;
+                    let odd_col = (col & 1) != 0;
+                    let blk_col: [usize; 8] =
+                        core::array::from_fn(|bx| crate::vram::block_32(by, bx) * 4 + col);
+                    let vram_cols = vram_arr.as_chunks_mut::<64>().0;
+                    let r0 = &qwords[i..i + row_qws];
+                    let r1 = &qwords[i + row_qws..i + row_qws * 2];
+                    let r2 = &qwords[i + row_qws * 2..i + row_qws * 3];
+                    let r3 = &qwords[i + row_qws * 3..i + row_qws * 4];
+                    let mut x = x0;
+                    for k in 0..row_qws {
+                        let page = page_y + (x >> 7) as usize;
+                        let c = &mut vram_cols[(base_cols
+                            + page * 128
+                            + blk_col[((x & 127) >> 4) as usize])
+                            & COL_MASK];
+                        store_col_ct8(c, &r0[k], &r1[k], &r2[k], &r3[k], odd_col);
+                        x = (x + 16) & 0x7FF;
+                    }
+                    i += row_qws * 4;
+                    let next_y = ty + 4;
+                    tr.ty = next_y as u16;
+                    if next_y >= h {
+                        tr.trxdir = 3;
+                    }
+                    continue;
+                }
                 if tx + 16 <= w && (x0 & 15) == 0 {
                     let y = (dsay + ty) & 0x7FF;
                     let row_qws = ((w - tx) / 16) as usize;
@@ -371,6 +648,44 @@ fn write_hwreg_chunks(vram: &mut [u8], tr: &mut TransferState, qwords: &[[u8; 16
                 let mut tx = u32::from(tr.tx);
                 let ty = u32::from(tr.ty);
                 let x0 = (dsax + tx) & 0x7FF;
+                let y = (dsay + ty) & 0x7FF;
+                if tx == 0
+                    && (dsax & 31) == 0
+                    && (w & 31) == 0
+                    && (y & 3) == 0
+                    && ty + 4 <= h
+                    && qwords.len() - i >= ((w / 32) as usize) * 4
+                {
+                    let row_qws = (w / 32) as usize;
+                    let page_y = ((y >> 7) as usize) * ppr;
+                    let by = ((y & 127) >> 4) as usize;
+                    let col = ((y & 15) >> 2) as usize;
+                    let odd_col = (col & 1) != 0;
+                    let blk_col: [usize; 4] =
+                        core::array::from_fn(|bx| crate::vram::block_16(by, bx) * 4 + col);
+                    let vram_cols = vram_arr.as_chunks_mut::<64>().0;
+                    let r0 = &qwords[i..i + row_qws];
+                    let r1 = &qwords[i + row_qws..i + row_qws * 2];
+                    let r2 = &qwords[i + row_qws * 2..i + row_qws * 3];
+                    let r3 = &qwords[i + row_qws * 3..i + row_qws * 4];
+                    let mut x = x0;
+                    for k in 0..row_qws {
+                        let page = page_y + (x >> 7) as usize;
+                        let c = &mut vram_cols[(base_cols
+                            + page * 128
+                            + blk_col[((x & 127) >> 5) as usize])
+                            & COL_MASK];
+                        store_col_ct4(c, &r0[k], &r1[k], &r2[k], &r3[k], odd_col);
+                        x = (x + 32) & 0x7FF;
+                    }
+                    i += row_qws * 4;
+                    let next_y = ty + 4;
+                    tr.ty = next_y as u16;
+                    if next_y >= h {
+                        tr.trxdir = 3;
+                    }
+                    continue;
+                }
                 if tx + 32 <= w && (x0 & 31) == 0 {
                     let y = (dsay + ty) & 0x7FF;
                     let row_qws = ((w - tx) / 32) as usize;
@@ -865,6 +1180,52 @@ mod tests {
                 }
             }
             assert_eq!(vram_fast, vram_ref, "VRAM mismatch for {psm:?}");
+        }
+    }
+
+    #[test]
+    fn multi_row_column_hwreg_chunks_match_pixel_by_pixel_for_all_psms() {
+        for (psm, bpp, w, h, dsax, dsay) in [
+            (Psm::Ct32, 32u32, 128u32, 48u32, 16u32, 6u32),
+            (Psm::Z32, 32, 128, 48, 8, 2),
+            (Psm::Ct16, 16, 128, 48, 16, 4),
+            (Psm::Ct16S, 16, 128, 48, 32, 6),
+            (Psm::Z16, 16, 128, 48, 16, 2),
+            (Psm::Z16S, 16, 128, 48, 0, 8),
+            (Psm::Ct8, 8, 256, 64, 32, 4),
+            (Psm::Ct8, 8, 256, 64, 16, 8),
+            (Psm::Ct4, 4, 256, 64, 64, 4),
+            (Psm::Ct4, 4, 256, 64, 32, 12),
+        ] {
+            let mut vram_fast = vec![0x5Au8; VRAM_LEN];
+            let mut vram_ref = vec![0x5Au8; VRAM_LEN];
+            let dbp = 96u32;
+            let dbw = 4u32;
+            let tr_init = TransferState {
+                bitbltbuf: (u64::from(dbp) << 32)
+                    | (u64::from(dbw) << 48)
+                    | (u64::from(psm as u8) << 56),
+                trxpos: (u64::from(dsax) << 32) | (u64::from(dsay) << 48),
+                trxreg: u64::from(w) | (u64::from(h) << 32),
+                trxdir: 0,
+                ..TransferState::default()
+            };
+            let total_bytes = (w as usize * h as usize * bpp as usize) / 8;
+            let mut data = vec![0u8; total_bytes];
+            let mut seed = 0xCAFE_BABE_1234_5678u64 ^ u64::from(psm as u8) ^ (u64::from(dsay) << 16);
+            for chunk in data.chunks_exact_mut(8) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                chunk.copy_from_slice(&seed.to_le_bytes());
+            }
+            let mut tr_fast = tr_init;
+            write_hwreg_bytes(&mut vram_fast, &mut tr_fast, &data);
+
+            let mut tr_ref = tr_init;
+            for chunk in data.chunks_exact(8) {
+                write_hwreg(&mut vram_ref, &mut tr_ref, u64::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            assert_eq!(tr_fast.trxdir, tr_ref.trxdir, "trxdir mismatch for {psm:?}");
+            assert_eq!(vram_fast, vram_ref, "VRAM mismatch for {psm:?} ({dsax},{dsay})");
         }
     }
 }
