@@ -5,6 +5,37 @@ Release notes for versioned releases of ps2emu, newest first. Update this page o
 Per-game test outcomes live in the
 [compatibility database](https://emuforge.org/emulators/ps2emu/compatibility/), never here.
 
+## 0.2.2 - Vulkan upload buffer and device leak fix
+
+Bugfix release on the `0.2.x` line fixing a severe Vulkan host-visible upload buffer and `VkDevice`
+leak in `ps2-gs-vk`, plus shared `forge` `068ffbc` resource cleanup.
+
+### Highlights
+
+- **Vulkan GS upload buffer and device teardown fix (`ps2-gs-vk`, `ps2-gs`):**
+  - Fixed `VulkanGsBackend::submit_batch_async()` to check `self.batch.is_empty()` before calling
+    `take_batch()`, stopping empty async flushes (such as render-target or depth-buffer height
+    growth) from dropping `FrameBatch`es holding ~7.25 MB of lent host-visible Vulkan upload
+    buffers (`VRAM`, vertex, index, and metadata buffers).
+  - Capped recycled batches in `GpuWorker` and retired excess or unsent lent upload buffers cleanly
+    so `VkContext::lent` returns to zero on shutdown and `vkDestroyDevice` / `vkDestroyInstance`
+    always run (previously leaving gigabytes of `/dev/nvidiactl` mappings and Vulkan driver threads
+    behind after closing a PS2 game in multi-system front ends).
+  - Added `Drop` handling in `BackendSlot` to close any open `TriangleLane` borrow back into the
+    backend before teardown.
+- **Shared `forge` `068ffbc` resource cleanup (`forge-app`):**
+  - Updated the `emuforge/forge` pin to `068ffbc7` to reuse a single long-lived `gilrs` gamepad
+    subsystem across sessions and pause-menu opens, release imported GPU interop / DMA-BUF /
+    `AHardwareBuffer` / Metal buffers before core teardown, and trim glibc malloc arenas on Linux
+    after a game ends.
+
+### Documentation
+
+- [Overview](overview.md) | [Using ps2emu](using.md) | [Status](status.md) |
+  [Features](features.md) | [Architecture](architecture.md) | [Savestates](savestates.md) |
+  [Releasing](releasing.md)
+- Live per-game test results: [compatibility database](https://emuforge.org/emulators/ps2emu/compatibility/)
+
 ## 0.2.1 - Hardware accuracy, BIOS coverage, Vulkan GS, ARM64/x86_64 JIT, and platform stability
 
 Maintenance and milestone cut on the `0.2.x` alpha/work-in-progress line (keeping the in-development

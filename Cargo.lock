@@ -623,7 +623,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "forge-app"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8#33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8"
+source = "git+https://github.com/emuforge/forge?rev=068ffbc77ed50970cabe0a45cda899983566a5d5#068ffbc77ed50970cabe0a45cda899983566a5d5"
 dependencies = [
  "ab_glyph",
  "android-activity",
@@ -666,7 +666,7 @@ dependencies = [
 [[package]]
 name = "forge-c"
 version = "0.2.0"
-source = "git+https://github.com/emuforge/forge?rev=33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8#33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8"
+source = "git+https://github.com/emuforge/forge?rev=068ffbc77ed50970cabe0a45cda899983566a5d5#068ffbc77ed50970cabe0a45cda899983566a5d5"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -680,7 +680,7 @@ dependencies = [
 [[package]]
 name = "forge-disc"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8#33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8"
+source = "git+https://github.com/emuforge/forge?rev=068ffbc77ed50970cabe0a45cda899983566a5d5#068ffbc77ed50970cabe0a45cda899983566a5d5"
 dependencies = [
  "chd",
  "crc32fast",
@@ -691,7 +691,7 @@ dependencies = [
 [[package]]
 name = "forge-firmware"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8#33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8"
+source = "git+https://github.com/emuforge/forge?rev=068ffbc77ed50970cabe0a45cda899983566a5d5#068ffbc77ed50970cabe0a45cda899983566a5d5"
 dependencies = [
  "serde_json",
  "sha1",
@@ -700,7 +700,7 @@ dependencies = [
 [[package]]
 name = "forge-gpu-picture"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8#33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8"
+source = "git+https://github.com/emuforge/forge?rev=068ffbc77ed50970cabe0a45cda899983566a5d5#068ffbc77ed50970cabe0a45cda899983566a5d5"
 dependencies = [
  "ash",
 ]
@@ -708,7 +708,7 @@ dependencies = [
 [[package]]
 name = "forge-jit-memory"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8#33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8"
+source = "git+https://github.com/emuforge/forge?rev=068ffbc77ed50970cabe0a45cda899983566a5d5#068ffbc77ed50970cabe0a45cda899983566a5d5"
 dependencies = [
  "libc",
 ]
@@ -716,7 +716,7 @@ dependencies = [
 [[package]]
 name = "forge-lab"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8#33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8"
+source = "git+https://github.com/emuforge/forge?rev=068ffbc77ed50970cabe0a45cda899983566a5d5#068ffbc77ed50970cabe0a45cda899983566a5d5"
 dependencies = [
  "serde",
  "serde_json",
@@ -726,12 +726,12 @@ dependencies = [
 [[package]]
 name = "forge-menu"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8#33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8"
+source = "git+https://github.com/emuforge/forge?rev=068ffbc77ed50970cabe0a45cda899983566a5d5#068ffbc77ed50970cabe0a45cda899983566a5d5"
 
 [[package]]
 name = "forge-pulse"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8#33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8"
+source = "git+https://github.com/emuforge/forge?rev=068ffbc77ed50970cabe0a45cda899983566a5d5#068ffbc77ed50970cabe0a45cda899983566a5d5"
 dependencies = [
  "log",
  "pulseaudio",
@@ -740,7 +740,7 @@ dependencies = [
 [[package]]
 name = "forge-r3000"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8#33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8"
+source = "git+https://github.com/emuforge/forge?rev=068ffbc77ed50970cabe0a45cda899983566a5d5#068ffbc77ed50970cabe0a45cda899983566a5d5"
 dependencies = [
  "forge-state",
 ]
@@ -748,12 +748,12 @@ dependencies = [
 [[package]]
 name = "forge-state"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8#33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8"
+source = "git+https://github.com/emuforge/forge?rev=068ffbc77ed50970cabe0a45cda899983566a5d5#068ffbc77ed50970cabe0a45cda899983566a5d5"
 
 [[package]]
 name = "forge-zip"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8#33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8"
+source = "git+https://github.com/emuforge/forge?rev=068ffbc77ed50970cabe0a45cda899983566a5d5#068ffbc77ed50970cabe0a45cda899983566a5d5"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -1938,11 +1938,11 @@ dependencies = [
 
 [[package]]
 name = "ps2-bios"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "ps2-bus"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-jit-memory",
  "forge-state",
@@ -1951,7 +1951,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-cdvd"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-disc",
  "forge-state",
@@ -1960,14 +1960,14 @@ dependencies = [
 
 [[package]]
 name = "ps2-code-parts"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-jit-memory",
 ]
 
 [[package]]
 name = "ps2-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-disc",
  "forge-state",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-ee"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-ee-jit"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-jit-memory",
  "ps2-code-parts",
@@ -2012,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-gif"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2020,7 +2020,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-gs"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2028,7 +2028,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-gs-vk"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ash",
  "forge-disc",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-iop"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-r3000",
  "forge-state",
@@ -2052,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-iop-jit"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-jit-memory",
  "forge-r3000",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-ipu"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2069,7 +2069,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-sif"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2077,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-sio2"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2085,7 +2085,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-spu2"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2093,11 +2093,11 @@ dependencies = [
 
 [[package]]
 name = "ps2-types"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "ps2-vif"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-vu"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-state",
  "ps2-types",
@@ -2113,7 +2113,7 @@ dependencies = [
 
 [[package]]
 name = "ps2-vu-jit"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-jit-memory",
  "ps2-code-parts",
@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "ps2emu"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-app",
  "forge-c",
@@ -2140,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "ps2emu-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-app",
  "forge-c",
@@ -2153,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "ps2emu-dev"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -2169,7 +2169,7 @@ dependencies = [
 
 [[package]]
 name = "ps2emu-lab"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "forge-disc",
  "forge-lab",
