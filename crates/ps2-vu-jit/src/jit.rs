@@ -8831,36 +8831,221 @@ fn emit_lower(
             }
         }
         LowerOp::Efu { op, fs, fsf } => {
-            // Flush all dirty dynamic VF slots before calling `jit_efu_helper`, which
-            // reads `vf[fs]` from memory and clobbers caller-saved XMMs.
-            vfc.flush_and_clear(a);
-            // Save live `Xmm11` (`acc`) and optional step-checked `R8` before calling
-            // `jit_efu_helper(src_vf_ptr, op_tag, fsf)` (`Rsp % 16 == 0`).
-            a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
-            a.movups_mx(Reg::Rax, 0, Xmm::Xmm11);
-            if step_checked {
-                a.mov_mr64(Reg::Rbp, OFF_SAVED_R8, Reg::R8);
-            }
-            let r = fs & 0x1F;
-            if saved_vf == Some(r) {
-                a.lea_mem(ABI_ARG0, Reg::Rbp, OFF_SNAP_VF);
+            if fast_math
+                && matches!(
+                    op,
+                    EfuOp::Ercpr
+                        | EfuOp::Esqrt
+                        | EfuOp::Ersqrt
+                        | EfuOp::Esadd
+                        | EfuOp::Ersadd
+                        | EfuOp::Eleng
+                        | EfuOp::Erleng
+                        | EfuOp::Esum
+                )
+            {
+                let clamp_max = |a: &mut Asm, xmm: Xmm, scratch: Xmm| {
+                    if a.avx2 {
+                        a.v_xxm(V::Min, xmm, xmm, Reg::Rbp, OFF_IEEE_MAX);
+                    } else {
+                        a.movups_xm(scratch, Reg::Rbp, OFF_IEEE_MAX);
+                        a.minps_xx(xmm, scratch);
+                    }
+                };
+                let clamp_both = |a: &mut Asm, xmm: Xmm, scratch: Xmm| {
+                    clamp_max(a, xmm, scratch);
+                    if a.avx2 {
+                        a.v_xxm(V::Max, xmm, xmm, Reg::Rbp, OFF_IEEE_MIN);
+                    } else {
+                        a.movups_xm(scratch, Reg::Rbp, OFF_IEEE_MIN);
+                        a.maxps_xx(xmm, scratch);
+                    }
+                };
+                match op {
+                    EfuOp::Ercpr => {
+                        emit_load_vf_lane_u32(
+                            a,
+                            Reg::Rax,
+                            fs,
+                            fsf.index(),
+                            saved_vf,
+                            alloc,
+                            dirty_vf,
+                            vfc,
+                        );
+                        let lbl_nz = a.new_label();
+                        let lbl_done = a.new_label();
+                        a.test_ri32(Reg::Rax, 0x7F80_0000);
+                        a.jcc(Cc::Ne, lbl_nz);
+                        a.and_ri32(Reg::Rax, 0x8000_0000);
+                        a.or_ri32(Reg::Rax, 0x7FFF_FFFF);
+                        a.jmp(lbl_done);
+                        a.bind(lbl_nz);
+                        a.mov_ri32(Reg::Rdx, ONE);
+                        a.movd_xr32(Xmm::Xmm0, Reg::Rdx);
+                        a.movd_xr32(Xmm::Xmm1, Reg::Rax);
+                        a.divss_xx(Xmm::Xmm0, Xmm::Xmm1);
+                        clamp_both(a, Xmm::Xmm0, Xmm::Xmm1);
+                        a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+                        a.bind(lbl_done);
+                        a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
+                    }
+                    EfuOp::Esqrt => {
+                        emit_load_vf_lane_u32(
+                            a,
+                            Reg::Rax,
+                            fs,
+                            fsf.index(),
+                            saved_vf,
+                            alloc,
+                            dirty_vf,
+                            vfc,
+                        );
+                        a.and_ri32(Reg::Rax, 0x7FFF_FFFF);
+                        let lbl_nz = a.new_label();
+                        let lbl_done = a.new_label();
+                        a.test_ri32(Reg::Rax, 0x7F80_0000);
+                        a.jcc(Cc::Ne, lbl_nz);
+                        a.xor_rr32(Reg::Rax, Reg::Rax);
+                        a.jmp(lbl_done);
+                        a.bind(lbl_nz);
+                        a.movd_xr32(Xmm::Xmm0, Reg::Rax);
+                        a.sqrtss_xx(Xmm::Xmm0, Xmm::Xmm0);
+                        clamp_max(a, Xmm::Xmm0, Xmm::Xmm1);
+                        a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+                        a.bind(lbl_done);
+                        a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
+                    }
+                    EfuOp::Ersqrt => {
+                        emit_load_vf_lane_u32(
+                            a,
+                            Reg::Rax,
+                            fs,
+                            fsf.index(),
+                            saved_vf,
+                            alloc,
+                            dirty_vf,
+                            vfc,
+                        );
+                        a.and_ri32(Reg::Rax, 0x7FFF_FFFF);
+                        let lbl_nz = a.new_label();
+                        let lbl_done = a.new_label();
+                        a.test_ri32(Reg::Rax, 0x7F80_0000);
+                        a.jcc(Cc::Ne, lbl_nz);
+                        a.mov_ri32(Reg::Rax, 0x7FFF_FFFF);
+                        a.jmp(lbl_done);
+                        a.bind(lbl_nz);
+                        a.movd_xr32(Xmm::Xmm1, Reg::Rax);
+                        a.sqrtss_xx(Xmm::Xmm1, Xmm::Xmm1);
+                        a.mov_ri32(Reg::Rdx, ONE);
+                        a.movd_xr32(Xmm::Xmm0, Reg::Rdx);
+                        a.divss_xx(Xmm::Xmm0, Xmm::Xmm1);
+                        clamp_max(a, Xmm::Xmm0, Xmm::Xmm1);
+                        a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+                        a.bind(lbl_done);
+                        a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
+                    }
+                    EfuOp::Esadd | EfuOp::Ersadd | EfuOp::Eleng | EfuOp::Erleng => {
+                        let src = emit_read_vf_lower(a, fs, saved_vf, alloc, vfc);
+                        if src != Xmm::Xmm0 {
+                            a.movaps_xx(Xmm::Xmm0, src);
+                        }
+                        a.mulps_xx(Xmm::Xmm0, Xmm::Xmm0); // [x^2, y^2, z^2, w^2]
+                        a.movaps_xx(Xmm::Xmm1, Xmm::Xmm0);
+                        a.movaps_xx(Xmm::Xmm2, Xmm::Xmm0);
+                        a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x55); // y^2
+                        a.addps_xx(Xmm::Xmm0, Xmm::Xmm1); // x^2 + y^2
+                        a.shufps_xxi(Xmm::Xmm2, Xmm::Xmm2, 0xAA); // z^2
+                        a.addps_xx(Xmm::Xmm0, Xmm::Xmm2); // x^2 + y^2 + z^2
+                        clamp_max(a, Xmm::Xmm0, Xmm::Xmm1);
+                        match op {
+                            EfuOp::Esadd => {
+                                a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+                                a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
+                            }
+                            EfuOp::Eleng => {
+                                a.sqrtss_xx(Xmm::Xmm0, Xmm::Xmm0);
+                                a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+                                a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
+                            }
+                            EfuOp::Ersadd | EfuOp::Erleng => {
+                                a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+                                let lbl_nz = a.new_label();
+                                let lbl_done = a.new_label();
+                                a.test_ri32(Reg::Rax, 0x7F80_0000);
+                                a.jcc(Cc::Ne, lbl_nz);
+                                a.mov_ri32(Reg::Rax, 0x7FFF_FFFF);
+                                a.jmp(lbl_done);
+                                a.bind(lbl_nz);
+                                if matches!(op, EfuOp::Erleng) {
+                                    a.sqrtss_xx(Xmm::Xmm0, Xmm::Xmm0);
+                                }
+                                a.movaps_xx(Xmm::Xmm1, Xmm::Xmm0);
+                                a.mov_ri32(Reg::Rdx, ONE);
+                                a.movd_xr32(Xmm::Xmm0, Reg::Rdx);
+                                a.divss_xx(Xmm::Xmm0, Xmm::Xmm1);
+                                clamp_max(a, Xmm::Xmm0, Xmm::Xmm1);
+                                a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+                                a.bind(lbl_done);
+                                a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    EfuOp::Esum => {
+                        let src = emit_read_vf_lower(a, fs, saved_vf, alloc, vfc);
+                        if src != Xmm::Xmm0 {
+                            a.movaps_xx(Xmm::Xmm0, src);
+                        }
+                        a.movaps_xx(Xmm::Xmm2, Xmm::Xmm0);
+                        a.movaps_xx(Xmm::Xmm1, Xmm::Xmm2);
+                        a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0x55);
+                        a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                        a.movaps_xx(Xmm::Xmm1, Xmm::Xmm2);
+                        a.shufps_xxi(Xmm::Xmm1, Xmm::Xmm1, 0xAA);
+                        a.addps_xx(Xmm::Xmm0, Xmm::Xmm1);
+                        a.shufps_xxi(Xmm::Xmm2, Xmm::Xmm2, 0xFF);
+                        a.addps_xx(Xmm::Xmm0, Xmm::Xmm2);
+                        clamp_both(a, Xmm::Xmm0, Xmm::Xmm1);
+                        a.movd_r32x(Reg::Rax, Xmm::Xmm0);
+                        a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
+                    }
+                    _ => unreachable!(),
+                }
+                a.lea_mem(Reg::Rcx, Reg::R13, cycle_idx + i32::from(op.latency()));
+                a.mov_mr64(Reg::Rbp, OFF_EFU_READY_AT, Reg::Rcx);
             } else {
-                a.lea_mem(ABI_ARG0, Reg::Rbx, vf_off(r));
+                // Flush all dirty dynamic VF slots before calling `jit_efu_helper`, which
+                // reads `vf[fs]` from memory and clobbers caller-saved XMMs.
+                vfc.flush_and_clear(a);
+                // Save live `Xmm11` (`acc`) and optional step-checked `R8` before calling
+                // `jit_efu_helper(src_vf_ptr, op_tag, fsf)` (`Rsp % 16 == 0`).
+                a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
+                a.movups_mx(Reg::Rax, 0, Xmm::Xmm11);
+                if step_checked {
+                    a.mov_mr64(Reg::Rbp, OFF_SAVED_R8, Reg::R8);
+                }
+                let r = fs & 0x1F;
+                if saved_vf == Some(r) {
+                    a.lea_mem(ABI_ARG0, Reg::Rbp, OFF_SNAP_VF);
+                } else {
+                    a.lea_mem(ABI_ARG0, Reg::Rbx, vf_off(r));
+                }
+                a.mov_ri32(ABI_ARG1, efu_op_tag(op));
+                a.mov_ri32(ABI_ARG2, fsf.index() as u32);
+                a.call_mem(Reg::Rbp, OFF_EFU_HELPER);
+                a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
+                // Restore pinned XMM constants, live `acc` (`Xmm11`), and optional `R8`.
+                a.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_ABS_MASK);
+                emit_load_exp_constants(a);
+                a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
+                a.movups_xm(Xmm::Xmm11, Reg::Rax, 0);
+                if step_checked {
+                    a.mov_rm64(Reg::R8, Reg::Rbp, OFF_SAVED_R8);
+                }
+                a.lea_mem(Reg::Rcx, Reg::R13, cycle_idx + i32::from(op.latency()));
+                a.mov_mr64(Reg::Rbp, OFF_EFU_READY_AT, Reg::Rcx);
             }
-            a.mov_ri32(ABI_ARG1, efu_op_tag(op));
-            a.mov_ri32(ABI_ARG2, fsf.index() as u32);
-            a.call_mem(Reg::Rbp, OFF_EFU_HELPER);
-            a.mov_mr32(Reg::Rbp, OFF_PENDING_P, Reg::Rax);
-            // Restore pinned XMM constants, live `acc` (`Xmm11`), and optional `R8`.
-            a.movups_xm(Xmm::Xmm8, Reg::Rbp, OFF_ABS_MASK);
-            emit_load_exp_constants(a);
-            a.mov_rm64(Reg::Rax, Reg::Rbp, OFF_ACC_PTR);
-            a.movups_xm(Xmm::Xmm11, Reg::Rax, 0);
-            if step_checked {
-                a.mov_rm64(Reg::R8, Reg::Rbp, OFF_SAVED_R8);
-            }
-            a.lea_mem(Reg::Rcx, Reg::R13, cycle_idx + i32::from(op.latency()));
-            a.mov_mr64(Reg::Rbp, OFF_EFU_READY_AT, Reg::Rcx);
         }
         LowerOp::XgKick { is } => {
             let r = is & 0x0F;
@@ -10646,6 +10831,87 @@ mod tests {
         assert_eq!(vu_j.vf[5], [f(9.0); 4]);
         assert_eq!(vu_j.vf[6], vu_i.vf[6]);
         assert_eq!(jit.stats().interp_cycles, 0);
+    }
+
+    #[test]
+    fn vu1_fast_math_inline_efu_matches_interpreter() {
+        let mut vu_i = Vu::new(Unit::Vu1);
+        vu_i.vf[1] = [f(3.0), f(4.0), f(12.0), f(-5.0)]; // x^2+y^2+z^2=169, len=13, sum=14
+        vu_i.vf[2] = [f(-9.0), f(0.0), f(0.0), f(0.0)]; // negative and zero inputs
+
+        let u_nop = enc_u_nop(UpperCtrl::default());
+        let u_nop_e = enc_u_nop(UpperCtrl { e: true, ..UpperCtrl::default() });
+        let l_nop = 0x8000_033Cu32;
+        let l_s2 = |dest: u32, ft: u32, fs: u32, op2: u32| -> u32 {
+            (0x40u32 << 25)
+                | (dest << 21)
+                | (ft << 16)
+                | (fs << 11)
+                | (((op2 >> 2) & 0x1F) << 6)
+                | 0x3C
+                | (op2 & 3)
+        };
+        let l_waitp = l_s2(0, 0, 0, 0x7B);
+        let l_mfp = |ft: u32| l_s2(0xF, ft, 0, 0x64);
+
+        let prog: &[(u32, u32)] = &[
+            (u_nop, l_s2(0, 0, 1, 0x70)), // ESADD(vf1) = 169
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(3)),
+            (u_nop, l_s2(0, 0, 1, 0x71)), // ERSADD(vf1) = 1/169
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(4)),
+            (u_nop, l_s2(0, 0, 1, 0x72)), // ELENG(vf1) = 13
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(5)),
+            (u_nop, l_s2(0, 0, 1, 0x73)), // ERLENG(vf1) = 1/13
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(6)),
+            (u_nop, l_s2(0, 0, 1, 0x76)), // ESUM(vf1) = 14
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(7)),
+            (u_nop, l_s2(0, 0, 2, 0x78)), // ESQRT(|-9|) = 3
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(8)),
+            (u_nop, l_s2(0, 0, 2, 0x79)), // ERSQRT(|-9|) = 1/3
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(9)),
+            (u_nop, l_s2(0, 0, 2, 0x7A)), // ERCPR(-9) = -1/9
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(10)),
+            (u_nop, l_s2(1, 0, 2, 0x7A)), // ERCPR(0.0) = MAX_MAGNITUDE (fsf=Y)
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(11)),
+            (u_nop, l_s2(1, 0, 2, 0x79)), // ERSQRT(0.0) = MAX_MAGNITUDE (fsf=Y)
+            (u_nop, l_waitp),
+            (u_nop, l_mfp(12)),
+            (u_nop_e, l_nop),
+            (u_nop, l_nop),
+        ];
+        for (idx, &(u, l)) in prog.iter().enumerate() {
+            vu_i.write_micro_pair(idx, u, l);
+        }
+        vu_i.start_micro(0);
+        let mut vu_j = vu_i.clone();
+        while vu_i.running {
+            vu_i.step_one_cycle();
+        }
+        let mut jit = VuJit::new(Unit::Vu1).expect("VuJit initializes");
+        jit.set_fast_math(true);
+        jit.catch_up(&mut vu_j, vu_i.at);
+        assert!(!vu_j.running, "VU1 must halt by interpreter completion cycle");
+        assert_eq!(jit.stats().interp_cycles, 0);
+        for reg in 3..=12usize {
+            let a = vu_j.vf[reg][0];
+            let b = vu_i.vf[reg][0];
+            let ulp = a.abs_diff(b);
+            assert!(
+                ulp <= 2,
+                "vf[{reg}] fast-math EFU diverged: jit={a:#010x} ({}) vs interp={b:#010x} ({})",
+                f32::from_bits(a),
+                f32::from_bits(b)
+            );
+        }
     }
 
     #[test]

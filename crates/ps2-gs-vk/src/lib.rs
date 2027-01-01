@@ -252,6 +252,28 @@ type LastTex0State = (u64, RtKey, [u32; 4], Option<RtKey>, bool);
 /// Cached RT metadata snapshot for O(1) `on_draw` hits without `rt_meta` map lookups.
 type LastRtMark = (RtKey, Psm, i32, u32, Option<[i32; 4]>);
 
+/// Cached decoded draw state for consecutive `on_draw` calls sharing an
+/// unchanged `state_gen`, `clut_gen`, and primitive class (e.g. rain lines,
+/// particle sprites, and back-to-back short triangle strips).
+#[derive(Clone, Copy)]
+struct LastDrawFast {
+    state_gen: u64,
+    clut_gen: u64,
+    prim_type: PrimType,
+    is_sprite_uv: bool,
+    target_rt_h: u32,
+    sy1: i32,
+    sx0: i32,
+    sy0: i32,
+    sx1: i32,
+    zpsm: Psm,
+    meta_idx: u32,
+    format: VertexFormat,
+    gouraud: bool,
+    use_uv: bool,
+    alphas: (u8, u8),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DrawRun {
     pub(crate) rt_key: RtKey,
@@ -344,6 +366,7 @@ pub struct VulkanGsBackend {
     last_rt_mark: Option<LastRtMark>,
     last_zb_mark: Option<(ZbKey, Psm, bool, u32, u32)>,
     last_meta: Option<([u32; 8], u32)>,
+    last_draw_fast: Option<LastDrawFast>,
     /// For more triangles like the last one, without its lists ([`GsBackend::open_triangles`]).
     next_lane: Option<Box<TriangleLane>>,
     /// Recycled `Box<TriangleLane>` returned by `close_triangles` to avoid heap allocs per draw.
@@ -465,6 +488,7 @@ impl VulkanGsBackend {
             last_rt_mark: None,
             last_zb_mark: None,
             last_meta: None,
+            last_draw_fast: None,
             next_lane: None,
             spare_lane: None,
             pending_dirty_rts: FastMap::default(),
@@ -863,6 +887,7 @@ impl VulkanGsBackend {
     /// Closes any open range of `self.batch.runs[self.cmd_run_cursor..]` into `self.batch.frame_cmds`.
     fn close_open_draw_runs(&mut self) {
         self.next_lane = None;
+        self.last_draw_fast = None;
         if self.cmd_run_cursor < self.batch.runs.len() {
             self.batch.frame_cmds.push(FrameCmd::DrawRuns {
                 run_start: self.cmd_run_cursor,
@@ -993,6 +1018,7 @@ impl VulkanGsBackend {
         self.last_rt_mark = None;
         self.last_zb_mark = None;
         self.last_meta = None;
+        self.last_draw_fast = None;
         self.next_lane = None;
         self.pending_dirty_rts.clear();
         self.rebuild_dirty_rt_pages();
@@ -1677,6 +1703,135 @@ impl VulkanGsBackend {
         }
     }
 
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn pack_prim_vertices(
+        &mut self,
+        prim: &GsDrawPrim,
+        clut_gen: u64,
+        zpsm: Psm,
+        meta_idx: u32,
+        format: VertexFormat,
+        use_uv: bool,
+        gouraud: bool,
+        alphas: (u8, u8),
+    ) -> Option<Option<Box<TriangleLane>>> {
+        let vs = &prim.vertices;
+        match prim.attrs.prim_type {
+            PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
+                if prim.vertex_count >= 3 =>
+            {
+                let mut lane = self.spare_lane.take().unwrap_or_default();
+                lane.vertices = std::mem::take(&mut self.batch.vtx_staging);
+                lane.indices = std::mem::take(&mut self.batch.idx_staging);
+                lane.max_sy = i32::MIN;
+                lane.state_gen = prim.state_gen;
+                lane.clut_gen = clut_gen;
+                lane.format = format;
+                lane.gouraud = gouraud;
+                lane.alphas = alphas;
+                lane.last = ([u64::MAX; 3], [0; 3]);
+                lane.push(vs, &prim.vertex_ids);
+                self.batch.vtx_staging = std::mem::take(&mut lane.vertices);
+                self.batch.idx_staging = std::mem::take(&mut lane.indices);
+                Some(Some(lane))
+            }
+            PrimType::Sprite if prim.vertex_count >= 2 => {
+                let v0 = vs[0];
+                let v1 = vs[1];
+                let (rx0_16, rx1_16, u0_16, u1_16, s0_bits, s1_bits) = if v0.sx <= v1.sx {
+                    (v0.sx, v1.sx, v0.u, v1.u, v0.s_bits, v1.s_bits)
+                } else {
+                    (v1.sx, v0.sx, v1.u, v0.u, v1.s_bits, v0.s_bits)
+                };
+                let (ry0_16, ry1_16, v0_16, v1_16, t0_bits, t1_bits) = if v0.sy <= v1.sy {
+                    (v0.sy, v1.sy, v0.v, v1.v, v0.t_bits, v1.t_bits)
+                } else {
+                    (v1.sy, v0.sy, v1.v, v0.v, v1.t_bits, v0.t_bits)
+                };
+                let [x0, y0, x1, y1] = [rx0_16, ry0_16, rx1_16, ry1_16].map(|c| (c + 15) >> 4);
+                let (l, r, t, b, q) = if use_uv {
+                    let uv = |c: u16| f32::from(c) * (1.0 / 16.0);
+                    (uv(u0_16), uv(u1_16), uv(v0_16), uv(v1_16), 1.0f32)
+                } else {
+                    let q1 = f32::from_bits(v1.q_bits);
+                    (
+                        f32::from_bits(s0_bits),
+                        f32::from_bits(s1_bits),
+                        f32::from_bits(t0_bits),
+                        f32::from_bits(t1_bits),
+                        if q1 == 0.0 { 1.0 } else { q1 },
+                    )
+                };
+                let (lu, ru) = sprite_tex_axis(rx0_16, rx1_16, x0 as f32, x1 as f32, l, r);
+                let (tv, bv) = sprite_tex_axis(ry0_16, ry1_16, y0 as f32, y1 as f32, t, b);
+                let base = Vertex { q_bits: q.to_bits(), ..v1 };
+                let corners =
+                    [(x0, y0, lu, tv), (x1, y0, ru, tv), (x1, y1, ru, bv), (x0, y1, lu, bv)].map(
+                        |(x, y, s, t)| {
+                            let (s_bits, t_bits) = (s.to_bits(), t.to_bits());
+                            let v = Vertex { sx: x * 16, sy: y * 16, s_bits, t_bits, ..base };
+                            vertex_format(zpsm, false, meta_idx).pack(&v, &v)
+                        },
+                    );
+                self.batch.push_quad(&corners);
+                Some(None)
+            }
+            PrimType::Line | PrimType::LineStrip if prim.vertex_count >= 2 => {
+                let v0 = vs[0];
+                let v1 = vs[1];
+                // One pixel for each step along the longer axis, both ends
+                // included, as the software rasterizer draws a line.
+                let (x0, y0) = ((v0.sx >> 4) as f32 + 0.5, (v0.sy >> 4) as f32 + 0.5);
+                let (x1, y1) = ((v1.sx >> 4) as f32 + 0.5, (v1.sy >> 4) as f32 + 0.5);
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let steps = dx.abs().max(dy.abs());
+                let (nx, ny) = if dx.abs() >= dy.abs() { (0.0, 0.5) } else { (0.5, 0.0) };
+                // Half a step beyond each end, relative to the whole line.
+                let over = if steps > 0.0 { 0.5 / steps } else { 0.0 };
+                let (ex, ey) = if steps > 0.0 { (dx * over, dy * over) } else { (0.5, 0.0) };
+                let ends = |a: f32, b: f32| (a - (b - a) * over, b + (b - a) * over);
+                let c0 = if gouraud {
+                    [f32::from(v0.r), f32::from(v0.g), f32::from(v0.b), f32::from(v0.a)]
+                } else {
+                    [f32::from(v1.r), f32::from(v1.g), f32::from(v1.b), f32::from(v1.a)]
+                };
+                let c1 = [f32::from(v1.r), f32::from(v1.g), f32::from(v1.b), f32::from(v1.a)];
+                let (z0, z1) = ends(normalize_z(v0.z, zpsm), normalize_z(v1.z, zpsm));
+                let (f0, f1) =
+                    ends(f32::from(v0.fog) * (1.0 / 255.0), f32::from(v1.fog) * (1.0 / 255.0));
+                let (mut c0, mut c1) = (c0, c1);
+                for (a, b) in c0.iter_mut().zip(&mut c1) {
+                    (*a, *b) = ends(*a, *b);
+                }
+                let (mut stq0, mut stq1) = (vertex_stq(v0, use_uv), vertex_stq(v1, use_uv));
+                for (a, b) in stq0.iter_mut().zip(&mut stq1) {
+                    (*a, *b) = ends(*a, *b);
+                }
+                let (x0, y0, x1, y1) = (x0 - ex, y0 - ey, x1 + ex, y1 + ey);
+                self.batch.push_wide_quad(
+                    &[
+                        ([x0 - nx, y0 - ny, z0, f0], c0, stq0),
+                        ([x0 + nx, y0 + ny, z0, f0], c0, stq0),
+                        ([x1 + nx, y1 + ny, z1, f1], c1, stq1),
+                        ([x1 - nx, y1 - ny, z1, f1], c1, stq1),
+                    ],
+                    meta_idx,
+                );
+                Some(None)
+            }
+            PrimType::Point if prim.vertex_count >= 1 => {
+                let v0 = vs[0];
+                let (x, y) = (v0.sx & !15, v0.sy & !15);
+                let corners = [(x, y), (x + 16, y), (x + 16, y + 16), (x, y + 16)]
+                    .map(|(sx, sy)| format.pack(&Vertex { sx, sy, ..v0 }, &v0));
+                self.batch.push_quad(&corners);
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_draw_run(
         &mut self,
@@ -1764,6 +1919,7 @@ impl GsBackend for VulkanGsBackend {
             self.open_targets = None;
             self.last_rt_mark = None;
             self.last_zb_mark = None;
+            self.last_draw_fast = None;
             self.pending_dirty_rts.clear();
             self.dirty_rt_pages = [0; 8];
             self.active_scale = config.render_scale;
@@ -1828,6 +1984,7 @@ impl GsBackend for VulkanGsBackend {
         }
         self.next_lane = None;
         self.last_tex0_state = None;
+        self.last_draw_fast = None;
         if overlaps_rt || overlaps_queued {
             self.close_open_draw_runs();
         }
@@ -1866,6 +2023,89 @@ impl GsBackend for VulkanGsBackend {
     }
 
     fn on_draw(&mut self, prim: &GsDrawPrim, vram: &[u8], clut: &ClutCache) -> bool {
+        // O(1) fast path for consecutive draws sharing identical GS draw state,
+        // CLUT generation, and primitive class (rain lines, particles, short strips).
+        if !self.initial_vram_upload_pending
+            && self.batch.runs.len() > self.cmd_run_cursor
+            && let Some(fast) = self.last_draw_fast
+            && prim.state_gen == fast.state_gen
+            && clut.generation.0 == fast.clut_gen
+            && prim.attrs.prim_type == fast.prim_type
+            && !fast.is_sprite_uv
+        {
+            let vcnt = usize::from(prim.vertex_count).clamp(1, 3);
+            let verts = &prim.vertices[..vcnt];
+            let (alo, ahi) = fast.alphas;
+            let last_a = verts[vcnt - 1].a;
+            let alpha_ok = last_a >= alo
+                && last_a <= ahi
+                && (!fast.gouraud || verts.iter().all(|v| v.a >= alo && v.a <= ahi));
+            if alpha_ok {
+                let sy_pad = if matches!(
+                    prim.attrs.prim_type,
+                    PrimType::Point | PrimType::Line | PrimType::LineStrip
+                ) {
+                    16
+                } else {
+                    0
+                };
+                let mut prim_max_sy = i32::MIN;
+                for v in verts {
+                    prim_max_sy = prim_max_sy.max(v.sy.saturating_add(sy_pad));
+                }
+                let drawn_bottom = if prim_max_sy > 0 {
+                    (((prim_max_sy.saturating_sub(1)) >> 4).min(fast.sy1) + 1)
+                        .clamp(32, MAX_RT_HEIGHT_1X as i32) as u32
+                } else {
+                    (fast.sy1 + 1).clamp(32, RT_HEIGHT_1X as i32) as u32
+                };
+                let sprite_rect_ok = if prim.attrs.prim_type == PrimType::Sprite && vcnt >= 2 {
+                    let v0 = verts[0];
+                    let v1 = verts[1];
+                    let x0 = ((v0.sx.min(v1.sx) + 15) >> 4).max(fast.sx0);
+                    let y0 = ((v0.sy.min(v1.sy) + 15) >> 4).max(fast.sy0);
+                    let x1 = (((v0.sx.max(v1.sx) + 15) >> 4) - 1).min(fast.sx1);
+                    let y1 = (((v0.sy.max(v1.sy) + 15) >> 4) - 1).min(fast.sy1);
+                    if x0 > x1 || y0 > y1 {
+                        true
+                    } else {
+                        self.last_rt_mark.is_some_and(|(_, _, _, _, dr)| {
+                            dr.is_some_and(|[dx0, dy0, dx1, dy1]| {
+                                x0 >= dx0 && y0 >= dy0 && x1 <= dx1 && y1 <= dy1
+                            })
+                        })
+                    }
+                } else {
+                    true
+                };
+                if drawn_bottom <= fast.target_rt_h && sprite_rect_ok {
+                    self.open_max_sy = self.open_max_sy.max(prim_max_sy);
+                    let first_index = self.batch.idx_staging.len() as u32;
+                    let Some(next_lane) = self.pack_prim_vertices(
+                        prim,
+                        clut.generation.0,
+                        fast.zpsm,
+                        fast.meta_idx,
+                        fast.format,
+                        fast.use_uv,
+                        fast.gouraud,
+                        fast.alphas,
+                    ) else {
+                        return true;
+                    };
+                    let added = self.batch.idx_staging.len() as u32 - first_index;
+                    if added > 0
+                        && let Some(run) = self.batch.runs.last_mut()
+                    {
+                        run.index_count += added;
+                        self.batch.vertex_count += u64::from(added);
+                    }
+                    self.next_lane = next_lane;
+                    return true;
+                }
+            }
+        }
+
         self.ensure_initial_vram_uploaded(vram);
         let fb_psm = prim.ctx.frame_psm();
         let fbp_pages = (prim.ctx.frame & 0x1FF) as u32;
@@ -2518,120 +2758,20 @@ impl GsBackend for VulkanGsBackend {
         let first_index = self.batch.idx_staging.len() as u32;
         let use_uv = prim.attrs.use_uv;
         let gouraud = prim.attrs.gouraud;
-        let vs = &prim.vertices;
-
         let format = vertex_format(zpsm, use_uv, meta_idx);
-        let mut next_lane = None;
-        match prim.attrs.prim_type {
-            PrimType::Triangle | PrimType::TriangleStrip | PrimType::TriangleFan
-                if prim.vertex_count >= 3 =>
-            {
-                let mut lane = self.spare_lane.take().unwrap_or_default();
-                lane.vertices = std::mem::take(&mut self.batch.vtx_staging);
-                lane.indices = std::mem::take(&mut self.batch.idx_staging);
-                lane.max_sy = i32::MIN;
-                lane.state_gen = prim.state_gen;
-                lane.clut_gen = clut.generation.0;
-                lane.format = format;
-                lane.gouraud = gouraud;
-                lane.alphas = alpha_rule.range();
-                lane.last = ([u64::MAX; 3], [0; 3]);
-                lane.push(vs, &prim.vertex_ids);
-                self.batch.vtx_staging = std::mem::take(&mut lane.vertices);
-                self.batch.idx_staging = std::mem::take(&mut lane.indices);
-                next_lane = Some(lane);
-            }
-            PrimType::Sprite if prim.vertex_count >= 2 => {
-                let v0 = vs[0];
-                let v1 = vs[1];
-                let (rx0_16, rx1_16, u0_16, u1_16, s0_bits, s1_bits) = if v0.sx <= v1.sx {
-                    (v0.sx, v1.sx, v0.u, v1.u, v0.s_bits, v1.s_bits)
-                } else {
-                    (v1.sx, v0.sx, v1.u, v0.u, v1.s_bits, v0.s_bits)
-                };
-                let (ry0_16, ry1_16, v0_16, v1_16, t0_bits, t1_bits) = if v0.sy <= v1.sy {
-                    (v0.sy, v1.sy, v0.v, v1.v, v0.t_bits, v1.t_bits)
-                } else {
-                    (v1.sy, v0.sy, v1.v, v0.v, v1.t_bits, v0.t_bits)
-                };
-                let [x0, y0, x1, y1] = [rx0_16, ry0_16, rx1_16, ry1_16].map(|c| (c + 15) >> 4);
-                let (l, r, t, b, q) = if use_uv {
-                    let uv = |c: u16| f32::from(c) * (1.0 / 16.0);
-                    (uv(u0_16), uv(u1_16), uv(v0_16), uv(v1_16), 1.0f32)
-                } else {
-                    let q1 = f32::from_bits(v1.q_bits);
-                    (
-                        f32::from_bits(s0_bits),
-                        f32::from_bits(s1_bits),
-                        f32::from_bits(t0_bits),
-                        f32::from_bits(t1_bits),
-                        if q1 == 0.0 { 1.0 } else { q1 },
-                    )
-                };
-                let (lu, ru) = sprite_tex_axis(rx0_16, rx1_16, x0 as f32, x1 as f32, l, r);
-                let (tv, bv) = sprite_tex_axis(ry0_16, ry1_16, y0 as f32, y1 as f32, t, b);
-                let base = Vertex { q_bits: q.to_bits(), ..v1 };
-                let corners =
-                    [(x0, y0, lu, tv), (x1, y0, ru, tv), (x1, y1, ru, bv), (x0, y1, lu, bv)].map(
-                        |(x, y, s, t)| {
-                            let (s_bits, t_bits) = (s.to_bits(), t.to_bits());
-                            let v = Vertex { sx: x * 16, sy: y * 16, s_bits, t_bits, ..base };
-                            vertex_format(zpsm, false, meta_idx).pack(&v, &v)
-                        },
-                    );
-                self.batch.push_quad(&corners);
-            }
-            PrimType::Line | PrimType::LineStrip if prim.vertex_count >= 2 => {
-                let v0 = vs[0];
-                let v1 = vs[1];
-                // One pixel for each step along the longer axis, both ends
-                // included, as the software rasterizer draws a line.
-                let (x0, y0) = ((v0.sx >> 4) as f32 + 0.5, (v0.sy >> 4) as f32 + 0.5);
-                let (x1, y1) = ((v1.sx >> 4) as f32 + 0.5, (v1.sy >> 4) as f32 + 0.5);
-                let (dx, dy) = (x1 - x0, y1 - y0);
-                let steps = dx.abs().max(dy.abs());
-                let (nx, ny) = if dx.abs() >= dy.abs() { (0.0, 0.5) } else { (0.5, 0.0) };
-                // Half a step beyond each end, relative to the whole line.
-                let over = if steps > 0.0 { 0.5 / steps } else { 0.0 };
-                let (ex, ey) = if steps > 0.0 { (dx * over, dy * over) } else { (0.5, 0.0) };
-                let ends = |a: f32, b: f32| (a - (b - a) * over, b + (b - a) * over);
-                let c0 = if gouraud {
-                    [f32::from(v0.r), f32::from(v0.g), f32::from(v0.b), f32::from(v0.a)]
-                } else {
-                    [f32::from(v1.r), f32::from(v1.g), f32::from(v1.b), f32::from(v1.a)]
-                };
-                let c1 = [f32::from(v1.r), f32::from(v1.g), f32::from(v1.b), f32::from(v1.a)];
-                let (z0, z1) = ends(normalize_z(v0.z, zpsm), normalize_z(v1.z, zpsm));
-                let (f0, f1) =
-                    ends(f32::from(v0.fog) * (1.0 / 255.0), f32::from(v1.fog) * (1.0 / 255.0));
-                let (mut c0, mut c1) = (c0, c1);
-                for (a, b) in c0.iter_mut().zip(&mut c1) {
-                    (*a, *b) = ends(*a, *b);
-                }
-                let (mut stq0, mut stq1) = (vertex_stq(v0, use_uv), vertex_stq(v1, use_uv));
-                for (a, b) in stq0.iter_mut().zip(&mut stq1) {
-                    (*a, *b) = ends(*a, *b);
-                }
-                let (x0, y0, x1, y1) = (x0 - ex, y0 - ey, x1 + ex, y1 + ey);
-                self.batch.push_wide_quad(
-                    &[
-                        ([x0 - nx, y0 - ny, z0, f0], c0, stq0),
-                        ([x0 + nx, y0 + ny, z0, f0], c0, stq0),
-                        ([x1 + nx, y1 + ny, z1, f1], c1, stq1),
-                        ([x1 - nx, y1 - ny, z1, f1], c1, stq1),
-                    ],
-                    meta_idx,
-                );
-            }
-            PrimType::Point if prim.vertex_count >= 1 => {
-                let v0 = vs[0];
-                let (x, y) = (v0.sx & !15, v0.sy & !15);
-                let corners = [(x, y), (x + 16, y), (x + 16, y + 16), (x, y + 16)]
-                    .map(|(sx, sy)| format.pack(&Vertex { sx, sy, ..v0 }, &v0));
-                self.batch.push_quad(&corners);
-            }
-            _ => return true,
-        }
+        let alphas = alpha_rule.range();
+        let Some(next_lane) = self.pack_prim_vertices(
+            prim,
+            clut.generation.0,
+            zpsm,
+            meta_idx,
+            format,
+            use_uv,
+            gouraud,
+            alphas,
+        ) else {
+            return true;
+        };
 
         let added = self.batch.idx_staging.len() as u32 - first_index;
         if added == 0 {
@@ -2693,6 +2833,25 @@ impl GsBackend for VulkanGsBackend {
         );
 
         self.next_lane = next_lane;
+        self.last_draw_fast = Some(LastDrawFast {
+            state_gen: prim.state_gen,
+            clut_gen: clut.generation.0,
+            prim_type: prim.attrs.prim_type,
+            is_sprite_uv: prim.attrs.prim_type == PrimType::Sprite
+                && prim.attrs.textured
+                && use_uv,
+            target_rt_h,
+            sy1,
+            sx0,
+            sy0,
+            sx1,
+            zpsm,
+            meta_idx,
+            format,
+            gouraud,
+            use_uv,
+            alphas,
+        });
 
         // Flush proactively asynchronously if CLUT pool or run list grows large.
         if self.clut_hashes.len() >= 1024 || self.batch.runs.len() >= 2048 {
@@ -2860,6 +3019,7 @@ impl GsBackend for VulkanGsBackend {
         self.last_rt_mark = None;
         self.last_zb_mark = None;
         self.last_meta = None;
+        self.last_draw_fast = None;
         self.next_lane = None;
         self.rt_meta.clear();
         self.zb_meta.clear();
